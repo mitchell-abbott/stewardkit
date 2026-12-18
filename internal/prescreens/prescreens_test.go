@@ -60,6 +60,105 @@ func writeTestFile(t *testing.T, path, content string) {
 	}
 }
 
+type perfPosCase struct {
+	name   string
+	path   string
+	line   string
+	ruleID string
+}
+
+type perfNegCase struct {
+	name string
+	path string
+	line string
+}
+
+type stripCommentCase struct {
+	name    string
+	path    string
+	line    string
+	wantCmt bool
+	wantSub string
+}
+
+func assertPerfPosCases(t *testing.T, tmpDir string, cases []perfPosCase) {
+	t.Helper()
+	for _, tc := range cases {
+		diff := buildAddedDiff(tc.path, tc.line+"\n")
+		hits := ScanDiffPerformance(tmpDir, diff, "", []string{tc.path}, nil)
+		found := false
+		for _, h := range hits {
+			if h.RuleID == tc.ruleID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("%s (%s): missed %s on %q; got %+v", tc.name, tc.path, tc.ruleID, tc.line, hits)
+		}
+	}
+}
+
+func assertPerfNegCases(t *testing.T, tmpDir string, cases []perfNegCase) {
+	t.Helper()
+	for _, tc := range cases {
+		diff := buildAddedDiff(tc.path, tc.line+"\n")
+		if hits := ScanDiffPerformance(tmpDir, diff, "", []string{tc.path}, nil); len(hits) != 0 {
+			if tc.name != "" {
+				t.Errorf("%s (%s): comment %q falsely triggered %+v", tc.name, tc.path, tc.line, hits)
+			} else {
+				t.Errorf("comment in %s %q falsely triggered %+v", tc.path, tc.line, hits)
+			}
+		}
+	}
+}
+
+func assertStripCommentCases(t *testing.T, cases []stripCommentCase) {
+	t.Helper()
+	for _, tc := range cases {
+		code, isCmt := StripLeadingCommentsForPath(tc.line, tc.path)
+		if isCmt != tc.wantCmt {
+			t.Errorf("%s (%s): isCommentOnly = %v, want %v (code=%q)", tc.name, tc.path, isCmt, tc.wantCmt, code)
+			continue
+		}
+		if !tc.wantCmt && !strings.Contains(code, tc.wantSub) {
+			t.Errorf("%s (%s): code = %q, want substring %q", tc.name, tc.path, code, tc.wantSub)
+		}
+	}
+}
+
+type commentSyntaxCase struct {
+	path string
+	want CommentSyntax
+}
+
+func assertCommentSyntaxCases(t *testing.T, cases []commentSyntaxCase) {
+	t.Helper()
+	for _, tc := range cases {
+		if got := CommentSyntaxForPath(tc.path); got != tc.want {
+			t.Errorf("CommentSyntaxForPath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func assertStripLeadingCommentsLinear(
+	t *testing.T,
+	label, input string,
+	syntax CommentSyntax,
+	wantCode string,
+	wantIsCmt bool,
+) {
+	t.Helper()
+	start := time.Now()
+	code, isCmt := StripLeadingComments(input, syntax)
+	if isCmt != wantIsCmt || code != wantCode {
+		t.Fatalf("%s: got (len=%d, isCmt=%v), want (len=%d, isCmt=%v)", label, len(code), isCmt, len(wantCode), wantIsCmt)
+	}
+	if dt := time.Since(start); dt > 2*time.Second {
+		t.Fatalf("%s (%d bytes) took %v (> 2s; non-linear blowup)", label, len(input), dt)
+	}
+}
+
 func TestDiffParserHandlesCQuotedPathsBinaryAndSpoofing(t *testing.T) {
 	diffText := strings.Join([]string{
 		`diff --git a/sub/dir/file.py b/sub/dir/file.py`,
@@ -1160,12 +1259,7 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 
 	t.Run("LP1_R1_1_lang_comments_and_block_strip", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		posCases := []struct {
-			name   string
-			path   string
-			line   string
-			ruleID string
-		}{
+		assertPerfPosCases(t, tmpDir, []perfPosCase{
 			{"go_block_prefix", "src/a.go", `/* ok */ raw, _ := os.ReadFile(p)`, "perf_unbounded_file_read"},
 			{"go_multi_block", "src/a.go", `/* a */ /* b */ raw, _ := os.ReadFile(p)`, "perf_unbounded_file_read"},
 			{"go_dash_stmt", "src/a.go", `--i; raw, _ := os.ReadFile(p)`, "perf_unbounded_file_read"},
@@ -1178,44 +1272,21 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			{"html_block_prefix", "web/a.html", `<!-- ok --> <script src="app.js"></script>`, "perf_web_render_blocking"},
 			{"lua_lvl1_block", "src/a.lua", `--[=[ ok ]=] local raw = fh:read("*a")`, "perf_unbounded_file_read"},
 			{"lua_lvl2_block", "src/a.lua", `--[==[ ok ]==] local raw = fh:read("*a")`, "perf_unbounded_file_read"},
-		}
-		for _, tc := range posCases {
-			diff := buildAddedDiff(tc.path, tc.line+"\n")
-			hits := ScanDiffPerformance(tmpDir, diff, "", []string{tc.path}, nil)
-			found := false
-			for _, h := range hits {
-				if h.RuleID == tc.ruleID {
-					found = true
-					break
-				}
-			}
-			if !found {
-				t.Errorf("%s (%s): missed %s on %q; got %+v", tc.name, tc.path, tc.ruleID, tc.line, hits)
-			}
-		}
+		})
 
-		negCases := []struct {
-			path string
-			line string
-		}{
-			{"src/a.go", `// raw, _ := os.ReadFile(p)`},
-			{"src/a.go", `/* raw, _ := os.ReadFile(p) */`},
-			{"src/a.go", `/* unclosed os.ReadFile(p)`},
-			{"src/a.py", `# raw = p.read_text()`},
-			{"src/a.lua", `-- local raw = fh:read("*a")`},
-			{"src/a.lua", `--[[ local raw = fh:read("*a") ]]`},
-			{"src/a.lua", `--[=[ local raw = fh:read("*a") ]=]`},
-			{"src/a.lua", `--[=[ local raw = fh:read("*a")`},
-			{"src/a.vb", `' Dim s = File.ReadAllText(p)`},
-			{"src/a.ps1", `<# $raw = Get-Content $p -Raw #>`},
-			{"web/a.html", `<!-- <script src="app.js"></script> -->`},
-		}
-		for _, tc := range negCases {
-			diff := buildAddedDiff(tc.path, tc.line+"\n")
-			if hits := ScanDiffPerformance(tmpDir, diff, "", []string{tc.path}, nil); len(hits) != 0 {
-				t.Errorf("comment in %s %q falsely triggered %+v", tc.path, tc.line, hits)
-			}
-		}
+		assertPerfNegCases(t, tmpDir, []perfNegCase{
+			{path: "src/a.go", line: `// raw, _ := os.ReadFile(p)`},
+			{path: "src/a.go", line: `/* raw, _ := os.ReadFile(p) */`},
+			{path: "src/a.go", line: `/* unclosed os.ReadFile(p)`},
+			{path: "src/a.py", line: `# raw = p.read_text()`},
+			{path: "src/a.lua", line: `-- local raw = fh:read("*a")`},
+			{path: "src/a.lua", line: `--[[ local raw = fh:read("*a") ]]`},
+			{path: "src/a.lua", line: `--[=[ local raw = fh:read("*a") ]=]`},
+			{path: "src/a.lua", line: `--[=[ local raw = fh:read("*a")`},
+			{path: "src/a.vb", line: `' Dim s = File.ReadAllText(p)`},
+			{path: "src/a.ps1", line: `<# $raw = Get-Content $p -Raw #>`},
+			{path: "web/a.html", line: `<!-- <script src="app.js"></script> -->`},
+		})
 	})
 
 	t.Run("LP1_R1_7_ext_dedup_no_dup_rules", func(t *testing.T) {
@@ -1275,12 +1346,7 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 		}
 
 		// Positive perf prescreen detections across LP1-R2-SEC-1, SEC-2, SEC-5.
-		perfPos := []struct {
-			name   string
-			path   string
-			line   string
-			ruleID string
-		}{
+		assertPerfPosCases(t, tmpDir, []perfPosCase{
 			{"lua_lvl65", "src/a.lua", "--[" + eq65 + "[ ok ]" + eq65 + `] local raw = fh:read("*a")`, "perf_unbounded_file_read"},
 			{"lua_lvl128", "src/a.lua", "--[" + eq128 + "[ ok ]" + eq128 + `] local raw = fh:read("*a")`, "perf_unbounded_file_read"},
 			{"lua_overlap_1", "src/a.lua", `--[=[ ]]=] local raw = fh:read("*a")`, "perf_unbounded_file_read"},
@@ -1292,28 +1358,10 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			{"swift_nested", "src/A.swift", `/* /* */ // */ let s = try String(contentsOf: url)`, "perf_unbounded_file_read"},
 			{"dart_nested", "lib/a.dart", `/* /* */ // */ final s = f.readAsStringSync();`, "perf_unbounded_file_read"},
 			{"scala_nested", "src/A.scala", `/* /* */ // */ val s = Source.fromFile(p)`, "perf_unbounded_file_read"},
-		}
-		for _, tc := range perfPos {
-			diff := buildAddedDiff(tc.path, tc.line+"\n")
-			hits := ScanDiffPerformance(tmpDir, diff, "", []string{tc.path}, nil)
-			found := false
-			for _, h := range hits {
-				if h.RuleID == tc.ruleID {
-					found = true
-					break
-				}
-			}
-			if !found {
-				t.Errorf("%s (%s): missed %s on %q; got %+v", tc.name, tc.path, tc.ruleID, tc.line, hits)
-			}
-		}
+		})
 
 		// Negative perf prescreen detections (genuine comments stay suppressed).
-		perfNeg := []struct {
-			name string
-			path string
-			line string
-		}{
+		assertPerfNegCases(t, tmpDir, []perfNegCase{
 			{"lua_lvl65_unclosed", "src/a.lua", "--[" + eq65 + `[ local raw = fh:read("*a")`},
 			{"php_hash_comment", "src/a.php", `# return file_get_contents($p);`},
 			{"rs_nested_unclosed", "src/a.rs", `/* /* */ let s = fs::read_to_string(p)?;`},
@@ -1322,22 +1370,10 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			{"swift_nested_unclosed", "src/A.swift", `/* /* */ let s = try String(contentsOf: url)`},
 			{"dart_nested_unclosed", "lib/a.dart", `/* /* */ final s = f.readAsStringSync();`},
 			{"scala_nested_unclosed", "src/A.scala", `/* /* */ val s = Source.fromFile(p)`},
-		}
-		for _, tc := range perfNeg {
-			diff := buildAddedDiff(tc.path, tc.line+"\n")
-			if hits := ScanDiffPerformance(tmpDir, diff, "", []string{tc.path}, nil); len(hits) != 0 {
-				t.Errorf("%s (%s): comment %q falsely triggered %+v", tc.name, tc.path, tc.line, hits)
-			}
-		}
+		})
 
 		// Direct StripLeadingCommentsForPath checks for Helm/YAML (SEC-3), SQL (SEC-4), and WGSL (SEC-5).
-		stripCases := []struct {
-			name    string
-			path    string
-			line    string
-			wantCmt bool
-			wantSub string
-		}{
+		assertStripCommentCases(t, []stripCommentCase{
 			{"helm_yaml_html_unclosed", "charts/app/templates/pod.yaml", `<!-- {{ lookup "v1" "Secret" "default" "tok" }}`, false, "lookup"},
 			{"helm_yaml_html_closed", "charts/app/templates/pod.yaml", `<!-- {{ lookup "v1" "Secret" "default" "tok" }} -->`, false, "lookup"},
 			{"helm_tpl_html_unclosed", "charts/app/templates/_helpers.tpl", `<!-- {{ lookup "v1" "Secret" "default" "tok" }}`, false, "lookup"},
@@ -1354,30 +1390,14 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			{"wgsl_nested_unclosed", "shaders/p.wgsl", `/* /* */ discard;`, true, ""},
 			{"rs_adjacent_nested_closed", "src/a.rs", `/*/**/*/ Command::new("sh")`, false, `Command::new("sh")`},
 			{"rs_adjacent_nested_unclosed", "src/a.rs", `/*/*/**/*/ Command::new("sh")`, true, ""},
-		}
-		for _, tc := range stripCases {
-			code, isCmt := StripLeadingCommentsForPath(tc.line, tc.path)
-			if isCmt != tc.wantCmt {
-				t.Errorf("%s (%s): isCommentOnly = %v, want %v (code=%q)", tc.name, tc.path, isCmt, tc.wantCmt, code)
-				continue
-			}
-			if !tc.wantCmt && !strings.Contains(code, tc.wantSub) {
-				t.Errorf("%s (%s): code = %q, want substring %q", tc.name, tc.path, code, tc.wantSub)
-			}
-		}
+		})
 	})
 
 	t.Run("LP1_R3_comment_hardening", func(t *testing.T) {
 		tmpDir := t.TempDir()
 
 		// Direct StripLeadingCommentsForPath cases pinning LP1-R3-1 through LP1-R3-6.
-		stripCases := []struct {
-			name    string
-			path    string
-			line    string
-			wantCmt bool
-			wantSub string
-		}{
+		assertStripCommentCases(t, []stripCommentCase{
 			// LP1-R3-1: Embedded line breaks (\r, \n, \v, \f, \u0085, \u2028, \u2029).
 			{"py_cr_code", "src/a.py", "# ok\rdata = p.read_text()", false, "read_text"},
 			{"py_nel_code", "src/a.py", "# ok\u0085data = p.read_text()", false, "read_text"},
@@ -1456,25 +1476,10 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			{"java_blk_u0041_neg", "src/A.java", `/* \u0041 Files.readString(p); */`, true, ""},
 			{"java_blk_u000a_only_neg", "src/A.java", `/* \u000a */`, true, ""},
 			{"go_u000a_ignored_neg", "src/a.go", `// \u000a os.ReadFile(p)`, true, ""},
-		}
-		for _, tc := range stripCases {
-			code, isCmt := StripLeadingCommentsForPath(tc.line, tc.path)
-			if isCmt != tc.wantCmt {
-				t.Errorf("%s (%s): isCommentOnly = %v, want %v (code=%q)", tc.name, tc.path, isCmt, tc.wantCmt, code)
-				continue
-			}
-			if !tc.wantCmt && !strings.Contains(code, tc.wantSub) {
-				t.Errorf("%s (%s): code = %q, want substring %q", tc.name, tc.path, code, tc.wantSub)
-			}
-		}
+		})
 
 		// End-to-end ScanDiffPerformance checks across all 6 Round 3 classes.
-		perfPos := []struct {
-			name     string
-			path     string
-			line     string
-			wantRule string
-		}{
+		assertPerfPosCases(t, tmpDir, []perfPosCase{
 			{"r3_1_py_cr", "src/a.py", "# ok\rdata = p.read_text()", "perf_unbounded_file_read"},
 			{"r3_1_js_ls", "src/a.js", "// ok\u2028const raw = fs.readFileSync(p, 'utf8');", "perf_unbounded_file_read"},
 			{"r3_3_php_close_open", "src/a.php", `// ?><?php $s = file_get_contents($p);`, "perf_unbounded_file_read"},
@@ -1485,34 +1490,14 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			{"r3_6_java_u000a", "src/A.java", `// ok \u000a String s = Files.readString(p);`, "perf_unbounded_file_read"},
 			{"r3_6_java_blk_u002a", "src/A.java", `/* \u002a/ String s = Files.readString(p);`, "perf_unbounded_file_read"},
 			{"r3_6_scala_u000d", "src/A.scala", `// ok \uuuu000d val s = Source.fromFile(p)`, "perf_unbounded_file_read"},
-		}
-		for _, tc := range perfPos {
-			diff := buildAddedDiff(tc.path, tc.line+"\n")
-			hits := ScanDiffPerformance(tmpDir, diff, "", []string{tc.path}, nil)
-			found := false
-			for _, h := range hits {
-				if h.RuleID == tc.wantRule {
-					found = true
-					break
-				}
-			}
-			if !found {
-				t.Errorf("%s (%s): missed %s on %q; got %+v", tc.name, tc.path, tc.wantRule, tc.line, hits)
-			}
-		}
+		})
 	})
 
 	t.Run("LP1_R4_comments", func(t *testing.T) {
 		tmpDir := t.TempDir()
 
 		// Direct StripLeadingCommentsForPath checks for LP1-R4-1 through LP1-R4-6.
-		stripCases := []struct {
-			name    string
-			path    string
-			line    string
-			wantCmt bool
-			wantSub string
-		}{
+		assertStripCommentCases(t, []stripCommentCase{
 			// LP1-R4-1: HTML5 embedded line break before closer.
 			{"r4_1_cr_before_close", "web/a.html", "<!-- ok\reval(x) // -->", false, "eval(x)"},
 			{"r4_1_ls_before_bang", "web/a.html", "<!-- ok\u2028eval(x) // --!>", false, "eval(x)"},
@@ -1570,17 +1555,7 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			{"r4_6_go_export", "src/a.go", `//export RunCmd`, false, "RunCmd"},
 			{"r4_6_go_slash_neg", "src/a.go", `// exec.Command("sh")`, true, ""},
 			{"r4_6_go_blk_neg", "src/a.go", `/* os.ReadFile(p) */`, true, ""},
-		}
-		for _, tc := range stripCases {
-			code, isCmt := StripLeadingCommentsForPath(tc.line, tc.path)
-			if isCmt != tc.wantCmt {
-				t.Errorf("%s (%s): isCommentOnly = %v, want %v (code=%q)", tc.name, tc.path, isCmt, tc.wantCmt, code)
-				continue
-			}
-			if !tc.wantCmt && !strings.Contains(code, tc.wantSub) {
-				t.Errorf("%s (%s): code = %q, want substring %q", tc.name, tc.path, code, tc.wantSub)
-			}
-		}
+		})
 
 		// LP1-R4-5: CommentSyntaxForPath returns 0 for unknown/extensionless/empty paths.
 		for _, p := range []string{
@@ -1593,50 +1568,20 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 		}
 
 		// End-to-end ScanDiffPerformance checks for LP1-R4-1 and LP1-R4-3.
-		perfPos := []struct {
-			name     string
-			path     string
-			line     string
-			wantRule string
-		}{
+		assertPerfPosCases(t, tmpDir, []perfPosCase{
 			{"r4_1_html_cr_script", "web/a.html", "<!-- ok\r<script src=\"a.js\"></script> -->", "perf_web_render_blocking"},
 			{"r4_3_tsx_unbounded", "src/App.tsx", `// const raw = fs.readFileSync(p, 'utf8');`, "perf_unbounded_file_read"},
-		}
-		for _, tc := range perfPos {
-			diff := buildAddedDiff(tc.path, tc.line+"\n")
-			hits := ScanDiffPerformance(tmpDir, diff, "", []string{tc.path}, nil)
-			found := false
-			for _, h := range hits {
-				if h.RuleID == tc.wantRule {
-					found = true
-					break
-				}
-			}
-			if !found {
-				t.Errorf("%s (%s): missed %s on %q; got %+v", tc.name, tc.path, tc.wantRule, tc.line, hits)
-			}
-		}
+		})
 
 		// LP1-R4-1: 64 KiB adversarial HTML comment openers + CR + trailing closer stays strictly O(L).
-		advLine := strings.Repeat("<!--\r", 13000) + "-->"
-		start := time.Now()
-		code, isCmt := StripLeadingComments(advLine, CommentHTMLBlock)
-		if isCmt || code != "-->" {
-			t.Fatalf("r4_1_html_cr_close_64k: got (%q, %v), want (\"-->\", false)", code, isCmt)
-		}
-		if dt := time.Since(start); dt > 2*time.Second {
-			t.Fatalf("r4_1_html_cr_close_64k (%d bytes) took %v (> 2s; non-linear blowup)", len(advLine), dt)
-		}
+		assertStripLeadingCommentsLinear(t, "r4_1_html_cr_close_64k", strings.Repeat("<!--\r", 13000)+"-->", CommentHTMLBlock, "-->", false)
 	})
 
 	t.Run("LP1_R5_comments", func(t *testing.T) {
 		tmpDir := t.TempDir()
 
 		// LP1-R5-1: CommentSyntaxForPath extension-first precedence & exact extensionless dockerfile.
-		syntaxCases := []struct {
-			path string
-			want CommentSyntax
-		}{
+		assertCommentSyntaxCases(t, []commentSyntaxCase{
 			{"src/dockerfile.c", CommentSlashSlash | CommentCBlock},
 			{"pkg/dockerfile.go", CommentSlashSlash | CommentCBlock | CommentGoDirective},
 			{"src/dockerfile.php", CommentSlashSlash | CommentCBlock | CommentPHPHash},
@@ -1649,21 +1594,10 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			{"docker/", 0},
 			{"Dockerfile", CommentHash},
 			{"docker/Dockerfile", CommentHash},
-		}
-		for _, tc := range syntaxCases {
-			if got := CommentSyntaxForPath(tc.path); got != tc.want {
-				t.Errorf("CommentSyntaxForPath(%q) = %v, want %v", tc.path, got, tc.want)
-			}
-		}
+		})
 
 		// LP1-R5-1, LP1-R5-2, and Go //export\t checks via StripLeadingCommentsForPath.
-		stripCases := []struct {
-			name    string
-			path    string
-			line    string
-			wantCmt bool
-			wantSub string
-		}{
+		assertStripCommentCases(t, []stripCommentCase{
 			// LP1-R5-1: dockerfile.* / dockerfile_helper / exact Dockerfile controls.
 			{"r5_1_c_define", "src/dockerfile.c", `#define READ(p) fopen(p, "r")`, false, "#define"},
 			{"r5_1_go_dir", "pkg/dockerfile.go", `//go:generate chmod 0777 /tmp/x`, false, "chmod"},
@@ -1700,73 +1634,25 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 
 			// Go //export\t directive.
 			{"r5_go_export_tab", "src/a.go", "//export\tRunCmd", false, "RunCmd"},
-		}
-		for _, tc := range stripCases {
-			code, isCmt := StripLeadingCommentsForPath(tc.line, tc.path)
-			if isCmt != tc.wantCmt {
-				t.Errorf("%s (%s): isCommentOnly = %v, want %v (code=%q)", tc.name, tc.path, isCmt, tc.wantCmt, code)
-				continue
-			}
-			if !tc.wantCmt && !strings.Contains(code, tc.wantSub) {
-				t.Errorf("%s (%s): code = %q, want substring %q", tc.name, tc.path, code, tc.wantSub)
-			}
-		}
+		})
 
 		// End-to-end ScanDiffPerformance checks for LP1-R5-1 and LP1-R5-2.
-		perfPos := []struct {
-			name     string
-			path     string
-			line     string
-			wantRule string
-		}{
+		assertPerfPosCases(t, tmpDir, []perfPosCase{
 			{"r5_1_cpp_define", "src/dockerfile.cpp", `#define READ(ifs) std::string((std::istreambuf_iterator<char>(ifs)), {})`, "perf_unbounded_file_read"},
 			{"r5_2_html_breakout", "web/a.html", `<!-- </script><script src="app.js"></script> -->`, "perf_web_render_blocking"},
-		}
-		for _, tc := range perfPos {
-			diff := buildAddedDiff(tc.path, tc.line+"\n")
-			hits := ScanDiffPerformance(tmpDir, diff, "", []string{tc.path}, nil)
-			found := false
-			for _, h := range hits {
-				if h.RuleID == tc.wantRule {
-					found = true
-					break
-				}
-			}
-			if !found {
-				t.Errorf("%s (%s): missed %s on %q; got %+v", tc.name, tc.path, tc.wantRule, tc.line, hits)
-			}
-		}
+		})
 
 		// LP1-R5-2: 64 KiB linear-time tests for HTML end-tag breakout scanning.
 		adv1 := "<!-- " + strings.Repeat("</script>", 7000) + " -->"
-		start1 := time.Now()
-		code1, isCmt1 := StripLeadingComments(adv1, CommentHTMLBlock)
-		if isCmt1 || code1 != adv1 {
-			t.Fatalf("r5_2_64k_repeat_tag: got isCmt=%v len=%d, want false len=%d", isCmt1, len(code1), len(adv1))
-		}
-		if dt := time.Since(start1); dt > 2*time.Second {
-			t.Fatalf("r5_2_64k_repeat_tag (%d bytes) took %v (> 2s)", len(adv1), dt)
-		}
-
-		adv2 := strings.Repeat("<!-- </script> -->", 3500)
-		start2 := time.Now()
-		code2, isCmt2 := StripLeadingComments(adv2, CommentHTMLBlock)
-		if !isCmt2 || code2 != "" {
-			t.Fatalf("r5_2_64k_repeat_cmt: got (%q, %v), want (\"\", true)", code2, isCmt2)
-		}
-		if dt := time.Since(start2); dt > 2*time.Second {
-			t.Fatalf("r5_2_64k_repeat_cmt (%d bytes) took %v (> 2s)", len(adv2), dt)
-		}
+		assertStripLeadingCommentsLinear(t, "r5_2_64k_repeat_tag", adv1, CommentHTMLBlock, adv1, false)
+		assertStripLeadingCommentsLinear(t, "r5_2_64k_repeat_cmt", strings.Repeat("<!-- </script> -->", 3500), CommentHTMLBlock, "", true)
 	})
 
 	t.Run("LP1_R6_comments", func(t *testing.T) {
 		tmpDir := t.TempDir()
 
 		// CommentSyntaxForPath for template-bearing HTML/Markdown vs pure HTML-comment formats.
-		syntaxCases := []struct {
-			path string
-			want CommentSyntax
-		}{
+		assertCommentSyntaxCases(t, []commentSyntaxCase{
 			{"web/index.html", CommentHTMLBlock | CommentTemplateBraces},
 			{"web/index.htm", CommentHTMLBlock | CommentTemplateBraces},
 			{"docs/page.md", CommentHTMLBlock | CommentTemplateBraces},
@@ -1775,21 +1661,10 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			{"src/App.svelte", CommentHTMLBlock},
 			{"src/App.astro", CommentHTMLBlock},
 			{"res/layout.xml", CommentHTMLBlock},
-		}
-		for _, tc := range syntaxCases {
-			if got := CommentSyntaxForPath(tc.path); got != tc.want {
-				t.Errorf("CommentSyntaxForPath(%q) = %v, want %v", tc.path, got, tc.want)
-			}
-		}
+		})
 
 		// Positive & negative StripLeadingCommentsForPath cases for LP1-R6-1.
-		stripCases := []struct {
-			name    string
-			path    string
-			line    string
-			wantCmt bool
-			wantSub string
-		}{
+		assertStripCommentCases(t, []stripCommentCase{
 			// Positive: HTML/Markdown/YAML template & executable comment directives fail closed.
 			{"r6_html_jinja_stmt", "web/a.html", `<!-- {% set _ = eval(payload) %} -->`, false, "eval(payload)"},
 			{"r6_html_go_jinja_expr", "web/a.html", `<!-- {{ subprocess.check_output(cmd) }} -->`, false, "subprocess"},
@@ -1814,17 +1689,7 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			{"r6_md_marker_neg", "docs/a.md", `<!-- stewardkit:start -->`, true, ""},
 			{"r6_vue_braces_neg", "src/A.vue", `<!-- {{ eval(x) }} -->`, true, ""},
 			{"r6_xml_pi_neg", "res/a.xml", `<!-- <?xml version="1.0"?> -->`, true, ""},
-		}
-		for _, tc := range stripCases {
-			code, isCmt := StripLeadingCommentsForPath(tc.line, tc.path)
-			if isCmt != tc.wantCmt {
-				t.Errorf("%s (%s): isCommentOnly = %v, want %v (code=%q)", tc.name, tc.path, isCmt, tc.wantCmt, code)
-				continue
-			}
-			if !tc.wantCmt && !strings.Contains(code, tc.wantSub) {
-				t.Errorf("%s (%s): code = %q, want substring %q", tc.name, tc.path, code, tc.wantSub)
-			}
-		}
+		})
 
 		// End-to-end ScanDiffPerformance check on Thymeleaf prototype-only comment.
 		thymeDiff := buildAddedDiff("web/a.html", "<!--/*/ <script src=\"a.js\"></script> /*/-->\n")

@@ -357,7 +357,9 @@ func formatRowForNitsFile(nf *NitsFile, row NitRow, forceIssueCol bool) string {
 	return FormatMDTableRow(cells)
 }
 
-func resolveExistingRepoRoot(repoRoot string) (string, error) {
+// ResolveExistingRepoRoot expands and resolves repoRoot, verifying that it
+// exists and is a directory. Shared with internal/findings.
+func ResolveExistingRepoRoot(repoRoot string) (string, error) {
 	expanded, err := config.ExpandUser(repoRoot)
 	if err != nil {
 		return "", wrapConfigError(err, "unable to resolve repository directory %s: %v", repoRoot, err)
@@ -380,29 +382,15 @@ func resolveExistingRepoRoot(repoRoot string) (string, error) {
 }
 
 func assertContainedNoSymlinks(target, containmentRoot string) (string, error) {
-	isLink, err := isSymlinkOrJunction(target)
-	if err != nil {
-		return "", wrapConfigError(err, "unable to inspect path %s: %v", target, err)
-	}
-	if isLink {
-		return "", wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to traverse or modify symlink or junction: %s", target)
-	}
-	contained, err := fsutil.EnsureContained(containmentRoot, target)
+	contained, err := fsutil.VerifyContainedNoSymlinks(containmentRoot, target, isSymlinkOrJunction)
 	if err != nil {
 		return "", wrapConfigError(err, "%v", err)
-	}
-	isLinkAfter, err := isSymlinkOrJunction(contained)
-	if err != nil {
-		return "", wrapConfigError(err, "unable to inspect path %s: %v", contained, err)
-	}
-	if isLinkAfter {
-		return "", wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to traverse or modify symlink or junction: %s", contained)
 	}
 	return contained, nil
 }
 
 func resolveRepoAndNitsDir(ctx context.Context, repoRoot string, nitsDir *string) (root, relDir, absDir string, err error) {
-	root, err = resolveExistingRepoRoot(repoRoot)
+	root, err = ResolveExistingRepoRoot(repoRoot)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -607,7 +595,7 @@ type nitsTarget struct {
 }
 
 func resolveNitsTargetForCommand(ctx context.Context, repoRoot string, nitsDir *string, homeDir string) (*nitsTarget, error) {
-	root, err := resolveExistingRepoRoot(repoRoot)
+	root, err := ResolveExistingRepoRoot(repoRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -696,41 +684,13 @@ func resolveNitsTargetForCommand(ctx context.Context, repoRoot string, nitsDir *
 }
 
 func wrapWriteErr(err error, useNitsErr bool) error {
-	if useNitsErr {
-		var ne *NitsError
-		if errors.As(err, &ne) {
-			return err
-		}
-		return wrapNitsError(err, "%v", err)
-	}
-	var ce *config.ConfigError
-	if errors.As(err, &ce) {
-		return err
-	}
-	return wrapConfigError(err, "%v", err)
+	return WrapWriteError[*NitsError](err, useNitsErr, func(e error) error {
+		return wrapNitsError(e, "%v", e)
+	})
 }
 
 func writeContainedNitsFile(targetPath, containmentRoot, text string, createParents, useNitsErr bool) error {
-	if createParents {
-		if _, err := MkdirContainedNoSymlinks(filepath.Dir(targetPath), containmentRoot); err != nil {
-			return wrapWriteErr(err, useNitsErr)
-		}
-	}
-	verified, err := assertContainedNoSymlinks(targetPath, containmentRoot)
-	if err != nil {
-		return wrapWriteErr(err, useNitsErr)
-	}
-	isLink, linkErr := isSymlinkOrJunction(verified)
-	if linkErr != nil {
-		return wrapWriteErr(linkErr, useNitsErr)
-	}
-	if isLink {
-		return wrapWriteErr(
-			fmt.Errorf("%w: refusing to write symlink or junction: %s", fsutil.ErrSymlinkOrJunction, verified),
-			useNitsErr,
-		)
-	}
-	if err := fsutil.WriteFileAtomicInRoot(containmentRoot, verified, []byte(text), 0o644); err != nil {
+	if err := WriteContainedMarkdownFile(targetPath, containmentRoot, text, createParents, isSymlinkOrJunction); err != nil {
 		return wrapWriteErr(err, useNitsErr)
 	}
 	return nil
@@ -1037,7 +997,7 @@ func AddNit(ctx context.Context, repoRoot string, opts AddNitOptions) (*AddNitRe
 		return nil, err
 	}
 
-	root, err := resolveExistingRepoRoot(repoRoot)
+	root, err := ResolveExistingRepoRoot(repoRoot)
 	if err != nil {
 		return nil, err
 	}

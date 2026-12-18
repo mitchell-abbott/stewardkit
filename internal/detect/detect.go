@@ -606,13 +606,7 @@ func DiscoverTestsUniversal(root string, limits WalkLimits) WalkResult {
 				continue
 			}
 
-			matchedLang := ""
-			for _, adapter := range allLanguageMatchers {
-				if adapter.matches(root, relPosix, name) {
-					matchedLang = adapter.name
-					break
-				}
-			}
+			matchedLang := matchLanguageInRoot(root, relPosix, name)
 			if matchedLang != "" {
 				detectedTestFiles++
 				detectedLangsSet[matchedLang] = true
@@ -632,9 +626,9 @@ func DiscoverTestsUniversal(root string, limits WalkLimits) WalkResult {
 		rawRoots = append(rawRoots, r)
 	}
 	canonicalLanguages := make([]string, 0, len(detectedLangsSet))
-	for _, adapter := range allLanguageMatchers {
-		if detectedLangsSet[adapter.name] {
-			canonicalLanguages = append(canonicalLanguages, adapter.name)
+	for _, langName := range SupportedLanguageNames() {
+		if detectedLangsSet[langName] {
+			canonicalLanguages = append(canonicalLanguages, langName)
 		}
 	}
 	canonicalCompanions := make([]string, 0, len(detectedCompanionsSet))

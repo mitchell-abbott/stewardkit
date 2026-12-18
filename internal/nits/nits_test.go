@@ -635,20 +635,7 @@ func TestAddNitProjectGlobalExcludedValidationAndSymlinks(t *testing.T) {
 	}
 
 	// Global excluded mode.
-	exclHome := filepath.Join(tmp, "excl_home")
-	if err := os.MkdirAll(exclHome, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	exclUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
-	if err != nil {
-		t.Fatal(err)
-	}
-	exclOpts := config.DefaultUserConfigInitOptions()
-	exclOpts.ExcludePaths = []string{globalRepo}
-	exclOpts.Force = true
-	if _, err := config.WriteUserConfig(exclUCPath, exclOpts); err != nil {
-		t.Fatal(err)
-	}
+	exclHome := writeExcludedUserHome(t, tmp, globalRepo)
 	var ne *NitsError
 	if _, err := AddNit(ctx, globalRepo, AddNitOptions{
 		Category: "refactor",
@@ -2198,6 +2185,25 @@ func TestListNitsProjectModeFilteringCountsArchiveAndEdgeCases(t *testing.T) {
 	}
 }
 
+func writeExcludedUserHome(t *testing.T, baseDir string, excludePaths ...string) string {
+	t.Helper()
+	exclHome := filepath.Join(baseDir, "excl_home")
+	if err := os.MkdirAll(exclHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exclUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exclOpts := config.DefaultUserConfigInitOptions()
+	exclOpts.ExcludePaths = excludePaths
+	exclOpts.Force = true
+	if _, err := config.WriteUserConfig(exclUCPath, exclOpts); err != nil {
+		t.Fatal(err)
+	}
+	return exclHome
+}
+
 func TestListNitsGlobalModesExcludedOverrideAndSymlinkRefusal(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -2213,20 +2219,7 @@ func TestListNitsGlobalModesExcludedOverrideAndSymlinkRefusal(t *testing.T) {
 	), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	exclHome := filepath.Join(tmp, "excl_home")
-	if err := os.MkdirAll(exclHome, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	exclUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
-	if err != nil {
-		t.Fatal(err)
-	}
-	exclOpts := config.DefaultUserConfigInitOptions()
-	exclOpts.ExcludePaths = []string{exclRepo}
-	exclOpts.Force = true
-	if _, err := config.WriteUserConfig(exclUCPath, exclOpts); err != nil {
-		t.Fatal(err)
-	}
+	exclHome := writeExcludedUserHome(t, tmp, exclRepo)
 	exclRes, err := ListNits(ctx, exclRepo, ListNitsOptions{HomeDir: exclHome})
 	if err != nil {
 		t.Fatalf("ListNits excluded: %v", err)

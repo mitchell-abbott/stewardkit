@@ -5,9 +5,9 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
-	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
@@ -29,36 +29,19 @@ func (a *App) newSkillsCommand() *cobra.Command {
 func (a *App) newSkillsListCommand() *cobra.Command {
 	var (
 		harnessFlags   []string
-		homeFlag       string
 		includeManaged bool
-		asJSON         bool
+		common         homeJSONFlags
 	)
 
-	cmd := &cobra.Command{
-		Use:   "list [repo]",
-		Short: "List installed specialist skills discovered across configured harnesses.",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			repo, err := config.FindRepoRoot(repoArg)
+	cmd := a.newRepoHomeCommand(
+		"list [repo]",
+		"List installed specialist skills discovered across configured harnesses.",
+		"skills list",
+		&common,
+		func(cmd *cobra.Command, homeDir, repo string) error {
+			harnesses, err := resolveOptionalHarnesses(cmd.Flags(), harnessFlags)
 			if err != nil {
-				return a.emitError("skills list", err, asJSON)
-			}
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("skills list", err, asJSON)
-			}
-
-			var harnesses []string
-			if cmd.Flags().Changed("harness") {
-				harnesses, err = parseStrictHarnessFlags(harnessFlags)
-				if err != nil {
-					return a.emitError("skills list", err, asJSON)
-				}
+				return a.emitError("skills list", err, common.asJSON)
 			}
 
 			inventory, err := skills.DiscoverSkills(cmd.Context(), skills.DiscoverOptions{
@@ -68,10 +51,10 @@ func (a *App) newSkillsListCommand() *cobra.Command {
 				IncludeManaged: includeManaged,
 			})
 			if err != nil {
-				return a.emitError("skills list", err, asJSON)
+				return a.emitError("skills list", err, common.asJSON)
 			}
 
-			if asJSON {
+			if common.asJSON {
 				return a.emitCommandJSON("skills list", inventory.ToListJSONPayload())
 			}
 
@@ -101,12 +84,11 @@ func (a *App) newSkillsListCommand() *cobra.Command {
 			printTable(a.Stdout, rows)
 			return nil
 		},
-	}
+	)
 
 	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, "Filter to specific harness ID(s) (repeatable or comma-separated).")
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().BoolVar(&includeManaged, "include-managed", false, "Include stewardkit's managed workflow skills (steward-*).")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output discovered skills as JSON.")
+	common.bind(cmd.Flags(), "Output discovered skills as JSON.")
 	return cmd
 }
 
@@ -117,9 +99,8 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 		repoFlag     string
 		limitFlag    int
 		harnessFlags []string
-		homeFlag     string
 		cacheDirFlag string
-		asJSON       bool
+		common       homeJSONFlags
 	)
 
 	cmd := &cobra.Command{
@@ -132,16 +113,16 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 			hasQuery := strings.TrimSpace(query) != ""
 
 			if fromDiff && hasQueryArgs {
-				return a.emitError("skills match", &skills.SkillsError{Msg: "cannot combine positional query with --from-diff"}, asJSON)
+				return a.emitError("skills match", &skills.SkillsError{Msg: "cannot combine positional query with --from-diff"}, common.asJSON)
 			}
 			if !fromDiff && !hasQuery {
 				if hasQueryArgs {
-					return a.emitError("skills match", &skills.SkillsError{Msg: "query must be non-empty"}, asJSON)
+					return a.emitError("skills match", &skills.SkillsError{Msg: "query must be non-empty"}, common.asJSON)
 				}
-				return a.emitError("skills match", &skills.SkillsError{Msg: "provide a non-empty query or pass --from-diff"}, asJSON)
+				return a.emitError("skills match", &skills.SkillsError{Msg: "provide a non-empty query or pass --from-diff"}, common.asJSON)
 			}
 			if cmd.Flags().Changed("base") && !fromDiff {
-				return a.emitError("skills match", &skills.SkillsError{Msg: "--base requires --from-diff"}, asJSON)
+				return a.emitError("skills match", &skills.SkillsError{Msg: "--base requires --from-diff"}, common.asJSON)
 			}
 
 			effectiveLimit := skills.DefaultMatchLimit
@@ -152,24 +133,17 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 				effectiveLimit = limitFlag
 			}
 			if effectiveLimit < 1 {
-				return a.emitError("skills match", &skills.SkillsError{Msg: "limit must be >= 1"}, asJSON)
+				return a.emitError("skills match", &skills.SkillsError{Msg: "limit must be >= 1"}, common.asJSON)
 			}
 
-			repo, err := config.FindRepoRoot(repoFlag)
+			homeDir, repo, err := resolveHomeAndRepoFromArg(repoFlag, common.home)
 			if err != nil {
-				return a.emitError("skills match", err, asJSON)
-			}
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("skills match", err, asJSON)
+				return a.emitError("skills match", err, common.asJSON)
 			}
 
-			var harnesses []string
-			if cmd.Flags().Changed("harness") {
-				harnesses, err = parseStrictHarnessFlags(harnessFlags)
-				if err != nil {
-					return a.emitError("skills match", err, asJSON)
-				}
+			harnesses, err := resolveOptionalHarnesses(cmd.Flags(), harnessFlags)
+			if err != nil {
+				return a.emitError("skills match", err, common.asJSON)
 			}
 
 			if fromDiff {
@@ -179,15 +153,13 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 					Limit:            skills.Int(effectiveLimit),
 					CacheDirOverride: strings.TrimSpace(cacheDirFlag),
 				}
-				if cmd.Flags().Changed("base") {
-					opts.BaseRef = skills.String(baseFlag)
-				}
+				applyChangedFlag(cmd.Flags(), "base", baseFlag, &opts.BaseRef)
 				changedPaths, routing, inventory, err := skills.MatchSkillsFromDiff(cmd.Context(), repo, opts)
 				if err != nil {
-					return a.emitError("skills match", err, asJSON)
+					return a.emitError("skills match", err, common.asJSON)
 				}
 
-				if asJSON {
+				if common.asJSON {
 					return a.emitCommandJSON("skills match", skills.ToDiffMatchJSONPayload(effectiveLimit, changedPaths, routing, inventory))
 				}
 
@@ -312,14 +284,14 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 				IncludeManaged: false,
 			})
 			if err != nil {
-				return a.emitError("skills match", err, asJSON)
+				return a.emitError("skills match", err, common.asJSON)
 			}
 			matches, err := skills.MatchSkills(query, inventory, effectiveLimit)
 			if err != nil {
-				return a.emitError("skills match", err, asJSON)
+				return a.emitError("skills match", err, common.asJSON)
 			}
 
-			if asJSON {
+			if common.asJSON {
 				return a.emitCommandJSON("skills match", inventory.ToMatchJSONPayload(query, effectiveLimit, matches))
 			}
 
@@ -351,48 +323,30 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
 	cmd.Flags().IntVar(&limitFlag, "limit", 0, "Maximum number of ranked matches to return per query/domain (default: 5, or 3 with --from-diff).")
 	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, "Filter to specific harness ID(s) (repeatable or comma-separated).")
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override external tailored specialist cache directory.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output ranked matches as JSON.")
+	common.bind(cmd.Flags(), "Output ranked matches as JSON.")
 	return cmd
 }
 
 func (a *App) newSkillsSyncMetadataCommand() *cobra.Command {
-	var (
-		homeFlag   string
-		dryRunFlag bool
-		asJSON     bool
-	)
+	var common dryRunHomeJSONFlags
 
-	cmd := &cobra.Command{
-		Use:   "sync-metadata [repo]",
-		Short: "Deterministically refresh repo-stored specialist fingerprint metadata while preserving generated_at and Markdown bodies.",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			repo, err := config.FindRepoRoot(repoArg)
-			if err != nil {
-				return a.emitError("skills sync-metadata", err, asJSON)
-			}
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("skills sync-metadata", err, asJSON)
-			}
-
+	cmd := a.newRepoHomeCommand(
+		"sync-metadata [repo]",
+		"Deterministically refresh repo-stored specialist fingerprint metadata while preserving generated_at and Markdown bodies.",
+		"skills sync-metadata",
+		&common.homeJSONFlags,
+		func(cmd *cobra.Command, homeDir, repo string) error {
 			res, err := skills.SyncRepoSpecialistsMetadata(cmd.Context(), skills.SyncMetadataOptions{
 				RepoRoot: repo,
 				HomeDir:  homeDir,
-				DryRun:   dryRunFlag,
+				DryRun:   common.dryRun,
 			})
 			if err != nil {
-				return a.emitError("skills sync-metadata", err, asJSON)
+				return a.emitError("skills sync-metadata", err, common.asJSON)
 			}
 
-			if asJSON {
+			if common.asJSON {
 				return a.emitCommandJSON("skills sync-metadata", res.RedactedCopy())
 			}
 
@@ -428,11 +382,9 @@ func (a *App) newSkillsSyncMetadataCommand() *cobra.Command {
 			printTable(a.Stdout, rows)
 			return nil
 		},
-	}
+	)
 
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
-	cmd.Flags().BoolVar(&dryRunFlag, "dry-run", false, "Plan frontmatter metadata updates without modifying files.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output sync-metadata result as JSON.")
+	common.bind(cmd.Flags(), "Plan frontmatter metadata updates without modifying files.", "Output sync-metadata result as JSON.")
 	return cmd
 }
 
@@ -462,6 +414,13 @@ func appendSkillWarningRows(rows [][3]string, warnings []string) [][3]string {
 		rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(warning))})
 	}
 	return rows
+}
+
+func resolveOptionalHarnesses(flags *pflag.FlagSet, rawValues []string) ([]string, error) {
+	if !flags.Changed("harness") {
+		return nil, nil
+	}
+	return parseStrictHarnessFlags(rawValues)
 }
 
 func parseStrictHarnessFlags(rawValues []string) ([]string, error) {

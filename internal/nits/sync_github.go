@@ -374,50 +374,23 @@ func parseJSONArrayRaw(raw, cmdLabel string) ([]json.RawMessage, error) {
 	return nil, newNitsError("unexpected non-list JSON returned by `%s`", cmdLabel)
 }
 
-// SyncNitsGitHub performs one-way synchronization of categorized nits Markdown tables
-// to GitHub Issues via `gh`, linking issues by `#NN` or embedded fingerprint markers,
-// closing resolved/closed issues, and persisting `#NN` links incrementally.
-func SyncNitsGitHub(ctx context.Context, repoRoot string, opts SyncGitHubOptions) (*SyncGitHubResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	target, err := resolveNitsTargetForCommand(ctx, repoRoot, opts.NitsDir, opts.HomeDir)
+type githubSyncState struct {
+	ctx         context.Context
+	opts        SyncGitHubOptions
+	target      *nitsTarget
+	root        string
+	ownerRepo   string
+	runner      GhRunner
+	issuesByNum map[int]*ghIssue
+	issuesByFP  map[string]*ghIssue
+	updatedSet  map[string]bool
+	result      *SyncGitHubResult
+}
+
+func loadParsedNitsFiles(target *nitsTarget, includeArchive bool) ([]*NitsFile, bool, error) {
+	paths, err := DiscoverNitsFiles(target.containmentRoot, target.absDir, includeArchive)
 	if err != nil {
-		return nil, err
-	}
-	root := target.repoRoot
-
-	runner := opts.Runner
-	if runner == nil {
-		runner = DefaultGhRunner
-	}
-
-	ownerRepo, err := ResolveGitHubRepo(ctx, root, opts.GitHubRepo, runner)
-	if err != nil {
-		return nil, err
-	}
-
-	issueListLimit := opts.IssueListLimit
-	if issueListLimit <= 0 {
-		issueListLimit = DefaultGHIssueListLimit
-	}
-
-	result := &SyncGitHubResult{
-		GitHubRepo:      ownerRepo,
-		NitsDir:         target.nitsDirLabel,
-		DryRun:          opts.DryRun,
-		NoWrite:         opts.NoWrite,
-		LabelsEnsured:   []string{},
-		Created:         []string{},
-		Linked:          []string{},
-		Closed:          []string{},
-		StateMismatches: []string{},
-		FilesUpdated:    []string{},
-	}
-
-	paths, err := DiscoverNitsFiles(target.containmentRoot, target.absDir, opts.IncludeArchive)
-	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	parsedFiles := make([]*NitsFile, 0, len(paths))
@@ -425,42 +398,55 @@ func SyncNitsGitHub(ctx context.Context, repoRoot string, opts SyncGitHubOptions
 	for _, p := range paths {
 		nf, parseErr := parseNitsFileContained(p, target.containmentRoot, target.labelRoot)
 		if parseErr != nil {
-			return nil, parseErr
+			return nil, false, parseErr
 		}
 		if len(nf.Rows) > 0 {
 			hasAnyRows = true
 		}
 		parsedFiles = append(parsedFiles, nf)
 	}
-	if !hasAnyRows {
-		return result, nil
-	}
+	return parsedFiles, hasAnyRows, nil
+}
 
-	// 1. Bulk-fetch existing `nit`-labeled issues.
+func needsNewGitHubIssue(row NitRow, issuesByFP map[string]*ghIssue, backfillClosed bool) bool {
+	if row.IssueNumber != 0 || issuesByFP[row.Fingerprint] != nil {
+		return false
+	}
+	return row.StatusBucket == "open" || (backfillClosed && (row.StatusBucket == "resolved" || row.StatusBucket == "closed"))
+}
+
+func closeReasonAndComment(relPosix, statusBucket string) (reason, comment string) {
+	if statusBucket == "resolved" {
+		return "completed", fmt.Sprintf("Resolved in %s.", relPosix)
+	}
+	return "not planned", fmt.Sprintf("Closed in %s.", relPosix)
+}
+
+func (s *githubSyncState) loadExistingIssues(parsedFiles []*NitsFile, issueListLimit int) error {
 	issuesRaw, err := runChecked(
-		ctx,
-		runner,
+		s.ctx,
+		s.runner,
 		[]string{
 			"gh", "issue", "list",
-			"--repo", ownerRepo,
+			"--repo", s.ownerRepo,
 			"--label", "nit",
 			"--state", "all",
 			"--limit", strconv.Itoa(issueListLimit),
 			"--json", "number,state,stateReason,title,body",
 		},
-		root,
+		s.root,
 	)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	rawIssueItems, err := parseJSONArrayRaw(issuesRaw, "gh issue list")
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	issuesByNum := make(map[int]*ghIssue, len(rawIssueItems))
-	issuesByFP := make(map[string]*ghIssue, len(rawIssueItems))
+	s.issuesByNum = make(map[int]*ghIssue, len(rawIssueItems))
+	s.issuesByFP = make(map[string]*ghIssue, len(rawIssueItems))
 	for _, rawItem := range rawIssueItems {
 		var item ghIssue
 		if unmarshalErr := json.Unmarshal(rawItem, &item); unmarshalErr != nil {
@@ -471,18 +457,18 @@ func SyncNitsGitHub(ctx context.Context, repoRoot string, opts SyncGitHubOptions
 		}
 		num := *item.Number
 		copyItem := item
-		issuesByNum[num] = &copyItem
+		s.issuesByNum[num] = &copyItem
 
 		if m := NitMarkerRE.FindStringSubmatch(copyItem.Body); len(m) == 2 {
 			fp := strings.ToLower(m[1])
-			prev := issuesByFP[fp]
+			prev := s.issuesByFP[fp]
 			if prev == nil {
-				issuesByFP[fp] = &copyItem
+				s.issuesByFP[fp] = &copyItem
 			} else {
 				prevOpen := strings.EqualFold(prev.State, "OPEN")
 				curOpen := strings.EqualFold(copyItem.State, "OPEN")
 				if (curOpen && !prevOpen) || (curOpen == prevOpen && num < *prev.Number) {
-					issuesByFP[fp] = &copyItem
+					s.issuesByFP[fp] = &copyItem
 				}
 			}
 		}
@@ -490,49 +476,42 @@ func SyncNitsGitHub(ctx context.Context, repoRoot string, opts SyncGitHubOptions
 
 	// Fail closed if the issue list hit issueListLimit and any unmatched nit would be created.
 	if len(rawIssueItems) >= issueListLimit {
-		hasUnmatchedToCreate := false
 		for _, nf := range parsedFiles {
 			for _, row := range nf.Rows {
-				if row.IssueNumber == 0 && issuesByFP[row.Fingerprint] == nil &&
-					(row.StatusBucket == "open" || (opts.BackfillClosed && (row.StatusBucket == "resolved" || row.StatusBucket == "closed"))) {
-					hasUnmatchedToCreate = true
-					break
+				if needsNewGitHubIssue(row, s.issuesByFP, s.opts.BackfillClosed) {
+					return newNitsError(
+						"`gh issue list` returned %d issues (limit %d), "+
+							"so unmatched nits cannot be safely deduplicated without risking duplicate GitHub issues; "+
+							"link existing issue numbers explicitly or reduce nit-labeled issues below the limit",
+						len(rawIssueItems),
+						issueListLimit,
+					)
 				}
 			}
-			if hasUnmatchedToCreate {
-				break
-			}
-		}
-		if hasUnmatchedToCreate {
-			return nil, newNitsError(
-				"`gh issue list` returned %d issues (limit %d), "+
-					"so unmatched nits cannot be safely deduplicated without risking duplicate GitHub issues; "+
-					"link existing issue numbers explicitly or reduce nit-labeled issues below the limit",
-				len(rawIssueItems),
-				issueListLimit,
-			)
 		}
 	}
+	return nil
+}
 
-	// 2. Bulk-fetch labels and ensure `nit` + needed `nit:<category>` labels exist.
+func (s *githubSyncState) ensureRequiredLabels(parsedFiles []*NitsFile) error {
 	labelsRaw, err := runChecked(
-		ctx,
-		runner,
+		s.ctx,
+		s.runner,
 		[]string{
 			"gh", "label", "list",
-			"--repo", ownerRepo,
+			"--repo", s.ownerRepo,
 			"--limit", "200",
 			"--json", "name",
 		},
-		root,
+		s.root,
 	)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	rawLabelItems, err := parseJSONArrayRaw(labelsRaw, "gh label list")
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	existingLabels := make(map[string]bool, len(rawLabelItems))
@@ -550,8 +529,7 @@ func SyncNitsGitHub(ctx context.Context, repoRoot string, opts SyncGitHubOptions
 	for _, nf := range parsedFiles {
 		fileNeedsCreate := false
 		for _, row := range nf.Rows {
-			if row.IssueNumber == 0 && issuesByFP[row.Fingerprint] == nil &&
-				(row.StatusBucket == "open" || (opts.BackfillClosed && (row.StatusBucket == "resolved" || row.StatusBucket == "closed"))) {
+			if needsNewGitHubIssue(row, s.issuesByFP, s.opts.BackfillClosed) {
 				fileNeedsCreate = true
 				break
 			}
@@ -568,314 +546,353 @@ func SyncNitsGitHub(ctx context.Context, repoRoot string, opts SyncGitHubOptions
 	}
 
 	for _, lbl := range neededLabels {
-		result.LabelsEnsured = append(result.LabelsEnsured, lbl)
-		if !opts.DryRun {
+		s.result.LabelsEnsured = append(s.result.LabelsEnsured, lbl)
+		if !s.opts.DryRun {
 			color, desc := labelMeta(lbl)
 			if _, err := runChecked(
-				ctx,
-				runner,
+				s.ctx,
+				s.runner,
 				[]string{
 					"gh", "label", "create", lbl,
-					"--repo", ownerRepo,
+					"--repo", s.ownerRepo,
 					"--color", color,
 					"--description", desc,
 					"--force",
 				},
-				root,
+				s.root,
 			); err != nil {
-				return nil, err
+				return err
 			}
 			existingLabels[strings.ToLower(lbl)] = true
 		}
 	}
+	return nil
+}
 
-	updatedSet := make(map[string]bool)
-	flushFile := func(nf *NitsFile) error {
-		if opts.NoWrite || opts.DryRun {
+func (s *githubSyncState) flushFile(nf *NitsFile) error {
+	if s.opts.NoWrite || s.opts.DryRun {
+		return nil
+	}
+	if err := writeContainedNitsFile(
+		nf.Path,
+		s.target.containmentRoot,
+		RenderNitsFile(nf, false),
+		false,
+		s.target.useNitsErr,
+	); err != nil {
+		return err
+	}
+	if !s.updatedSet[nf.RelPosix] {
+		s.updatedSet[nf.RelPosix] = true
+		s.result.FilesUpdated = append(s.result.FilesUpdated, nf.RelPosix)
+	}
+	return nil
+}
+
+func (s *githubSyncState) resolveIssueByNumber(num int) (*ghIssue, error) {
+	if cached, ok := s.issuesByNum[num]; ok {
+		return cached, nil
+	}
+	viewRaw, err := runChecked(
+		s.ctx,
+		s.runner,
+		[]string{
+			"gh", "issue", "view", strconv.Itoa(num),
+			"--repo", s.ownerRepo,
+			"--json", "number,state,stateReason,title,body",
+		},
+		s.root,
+	)
+	if err != nil {
+		return nil, err
+	}
+	trimmedView := strings.TrimSpace(viewRaw)
+	if trimmedView == "" {
+		var syntaxCheck json.RawMessage
+		err := json.Unmarshal([]byte(viewRaw), &syntaxCheck)
+		return nil, wrapNitsError(err, "failed to parse `gh issue view %d` JSON: %v", num, err)
+	}
+	if trimmedView[0] != '{' {
+		if !json.Valid([]byte(trimmedView)) {
+			var syntaxCheck json.RawMessage
+			err := json.Unmarshal([]byte(trimmedView), &syntaxCheck)
+			return nil, wrapNitsError(err, "failed to parse `gh issue view %d` JSON: %v", num, err)
+		}
+		return nil, newNitsError("unexpected JSON returned by `gh issue view %d`", num)
+	}
+	var viewed ghIssue
+	if err := json.Unmarshal([]byte(trimmedView), &viewed); err != nil {
+		var syntaxErr *json.SyntaxError
+		if errors.As(err, &syntaxErr) {
+			return nil, wrapNitsError(err, "failed to parse `gh issue view %d` JSON: %v", num, err)
+		}
+		return nil, newNitsError("unexpected JSON returned by `gh issue view %d`", num)
+	}
+	if viewed.Number == nil {
+		return nil, newNitsError("unexpected JSON returned by `gh issue view %d`", num)
+	}
+	s.issuesByNum[num] = &viewed
+	return &viewed, nil
+}
+
+func (s *githubSyncState) closeIssue(num int, reason, comment string) error {
+	_, err := runChecked(
+		s.ctx,
+		s.runner,
+		[]string{
+			"gh", "issue", "close", strconv.Itoa(num),
+			"--repo", s.ownerRepo,
+			"--reason", reason,
+			"--comment", comment,
+		},
+		s.root,
+	)
+	return err
+}
+
+func (s *githubSyncState) createAndLinkIssue(nf *NitsFile, row *NitRow, title string, fileDirty *bool) (*ghIssue, error) {
+	body := BuildIssueBody(nf, *row)
+	out, err := runChecked(
+		s.ctx,
+		s.runner,
+		[]string{
+			"gh", "issue", "create",
+			"--repo", s.ownerRepo,
+			"--title", title,
+			"--body", body,
+			"--label", "nit",
+			"--label", "nit:" + nf.Category,
+		},
+		s.root,
+	)
+	if err != nil {
+		return nil, err
+	}
+	createdNum := ExtractIssueNumber(out)
+	if createdNum == 0 {
+		return nil, newNitsError("unable to parse issue number from `gh issue create` output: %q", prescreens.SanitizeSubprocessErrorText(strings.TrimSpace(out)))
+	}
+	numCopy := createdNum
+	createdObj := &ghIssue{
+		Number: &numCopy,
+		State:  "OPEN",
+		Title:  title,
+		Body:   body,
+	}
+	s.issuesByNum[createdNum] = createdObj
+	s.issuesByFP[row.Fingerprint] = createdObj
+	row.IssueNumber = createdNum
+	row.Issue = fmt.Sprintf("#%d", createdNum)
+	s.result.Created = append(s.result.Created, fmt.Sprintf("%s: #%d %s", nf.RelPosix, createdNum, title))
+	if err := s.flushFile(nf); err != nil {
+		return nil, err
+	}
+	*fileDirty = false
+	return createdObj, nil
+}
+
+func (s *githubSyncState) reconcileMatchedRow(nf *NitsFile, row *NitRow, matched *ghIssue) error {
+	numLabel := "(new)"
+	if matched.Number != nil {
+		numLabel = fmt.Sprintf("#%d", *matched.Number)
+	}
+	ghState := strings.ToUpper(matched.State)
+	switch row.StatusBucket {
+	case "open":
+		if ghState == "CLOSED" {
+			s.result.StateMismatches = append(
+				s.result.StateMismatches,
+				fmt.Sprintf(
+					"%s: %s is CLOSED on GitHub but Open in markdown (not auto-reopened)",
+					nf.RelPosix, numLabel,
+				),
+			)
+		} else {
+			s.result.Unchanged++
+		}
+	case "resolved", "closed":
+		if ghState == "OPEN" {
+			reason, comment := closeReasonAndComment(nf.RelPosix, row.StatusBucket)
+			if !s.opts.DryRun && matched.Number != nil {
+				if err := s.closeIssue(*matched.Number, reason, comment); err != nil {
+					return err
+				}
+			}
+			matched.State = "CLOSED"
+			s.result.Closed = append(s.result.Closed, fmt.Sprintf("%s: %s (%s)", nf.RelPosix, numLabel, reason))
+		} else {
+			s.result.Unchanged++
+		}
+	default:
+		s.result.Unchanged++
+	}
+	return nil
+}
+
+func (s *githubSyncState) reconcileUnmatchedRow(nf *NitsFile, row *NitRow, fileDirty *bool) error {
+	if row.StatusBucket == "open" {
+		title := BuildIssueTitle(nf.Category, *row)
+		if s.opts.DryRun {
+			s.issuesByFP[row.Fingerprint] = &ghIssue{
+				Number: nil,
+				State:  "OPEN",
+				Title:  title,
+			}
+			s.result.Created = append(s.result.Created, fmt.Sprintf("%s: %s", nf.RelPosix, title))
 			return nil
 		}
-		if err := writeContainedNitsFile(
-			nf.Path,
-			target.containmentRoot,
-			RenderNitsFile(nf, false),
-			false,
-			target.useNitsErr,
-		); err != nil {
+		_, err := s.createAndLinkIssue(nf, row, title, fileDirty)
+		return err
+	}
+
+	if row.StatusBucket == "resolved" || row.StatusBucket == "closed" {
+		if !s.opts.BackfillClosed {
+			s.result.SkippedUnlinkedClosed++
+			return nil
+		}
+		title := BuildIssueTitle(nf.Category, *row)
+		reason, comment := closeReasonAndComment(nf.RelPosix, row.StatusBucket)
+		if s.opts.DryRun {
+			s.issuesByFP[row.Fingerprint] = &ghIssue{
+				Number:      nil,
+				State:       "CLOSED",
+				StateReason: strings.ReplaceAll(strings.ToUpper(reason), " ", "_"),
+				Title:       title,
+			}
+			s.result.Created = append(s.result.Created, fmt.Sprintf("%s: %s", nf.RelPosix, title))
+			s.result.Closed = append(s.result.Closed, fmt.Sprintf("%s: (new) (%s)", nf.RelPosix, reason))
+			return nil
+		}
+		// Persist link incrementally before closing so mid-run close failures never orphan the link.
+		createdObj, err := s.createAndLinkIssue(nf, row, title, fileDirty)
+		if err != nil {
 			return err
 		}
-		if !updatedSet[nf.RelPosix] {
-			updatedSet[nf.RelPosix] = true
-			result.FilesUpdated = append(result.FilesUpdated, nf.RelPosix)
+		if err := s.closeIssue(*createdObj.Number, reason, comment); err != nil {
+			return err
 		}
+		createdObj.State = "CLOSED"
+		s.result.Closed = append(s.result.Closed, fmt.Sprintf("%s: #%d (%s)", nf.RelPosix, *createdObj.Number, reason))
 		return nil
 	}
 
-	resolveIssueByNumber := func(num int) (*ghIssue, error) {
-		if cached, ok := issuesByNum[num]; ok {
-			return cached, nil
-		}
-		viewRaw, err := runChecked(
-			ctx,
-			runner,
-			[]string{
-				"gh", "issue", "view", strconv.Itoa(num),
-				"--repo", ownerRepo,
-				"--json", "number,state,stateReason,title,body",
-			},
-			root,
-		)
+	s.result.Unchanged++
+	return nil
+}
+
+func (s *githubSyncState) reconcileRow(nf *NitsFile, row *NitRow, fileDirty *bool) error {
+	var matched *ghIssue
+	if row.IssueNumber > 0 {
+		var err error
+		matched, err = s.resolveIssueByNumber(row.IssueNumber)
 		if err != nil {
+			return err
+		}
+	} else if fpMatch, ok := s.issuesByFP[row.Fingerprint]; ok {
+		matched = fpMatch
+		if matched.Number != nil {
+			matchedNum := *matched.Number
+			row.IssueNumber = matchedNum
+			row.Issue = fmt.Sprintf("#%d", matchedNum)
+			*fileDirty = true
+			s.result.Linked = append(s.result.Linked, fmt.Sprintf("%s: #%d (%s)", nf.RelPosix, matchedNum, row.Fingerprint))
+		} else {
+			s.result.Linked = append(s.result.Linked, fmt.Sprintf("%s: (new) (%s)", nf.RelPosix, row.Fingerprint))
+		}
+	}
+
+	if matched != nil {
+		return s.reconcileMatchedRow(nf, row, matched)
+	}
+	return s.reconcileUnmatchedRow(nf, row, fileDirty)
+}
+
+func (s *githubSyncState) reconcileFile(nf *NitsFile) error {
+	fileDirty := false
+	for i := range nf.Rows {
+		if err := s.reconcileRow(nf, &nf.Rows[i], &fileDirty); err != nil {
+			return err
+		}
+	}
+	if fileDirty {
+		return s.flushFile(nf)
+	}
+	return nil
+}
+
+// SyncNitsGitHub performs one-way synchronization of categorized nits Markdown tables
+// to GitHub Issues via `gh`, linking issues by `#NN` or embedded fingerprint markers,
+// closing resolved/closed issues, and persisting `#NN` links incrementally.
+func SyncNitsGitHub(ctx context.Context, repoRoot string, opts SyncGitHubOptions) (*SyncGitHubResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	target, err := resolveNitsTargetForCommand(ctx, repoRoot, opts.NitsDir, opts.HomeDir)
+	if err != nil {
+		return nil, err
+	}
+
+	runner := opts.Runner
+	if runner == nil {
+		runner = DefaultGhRunner
+	}
+
+	ownerRepo, err := ResolveGitHubRepo(ctx, target.repoRoot, opts.GitHubRepo, runner)
+	if err != nil {
+		return nil, err
+	}
+
+	issueListLimit := opts.IssueListLimit
+	if issueListLimit <= 0 {
+		issueListLimit = DefaultGHIssueListLimit
+	}
+
+	state := &githubSyncState{
+		ctx:        ctx,
+		opts:       opts,
+		target:     target,
+		root:       target.repoRoot,
+		ownerRepo:  ownerRepo,
+		runner:     runner,
+		updatedSet: make(map[string]bool),
+		result: &SyncGitHubResult{
+			GitHubRepo:      ownerRepo,
+			NitsDir:         target.nitsDirLabel,
+			DryRun:          opts.DryRun,
+			NoWrite:         opts.NoWrite,
+			LabelsEnsured:   []string{},
+			Created:         []string{},
+			Linked:          []string{},
+			Closed:          []string{},
+			StateMismatches: []string{},
+			FilesUpdated:    []string{},
+		},
+	}
+
+	parsedFiles, hasAnyRows, err := loadParsedNitsFiles(target, opts.IncludeArchive)
+	if err != nil {
+		return nil, err
+	}
+	if !hasAnyRows {
+		return state.result, nil
+	}
+
+	// 1. Bulk-fetch existing `nit`-labeled issues.
+	if err := state.loadExistingIssues(parsedFiles, issueListLimit); err != nil {
+		return nil, err
+	}
+
+	// 2. Bulk-fetch labels and ensure `nit` + needed `nit:<category>` labels exist.
+	if err := state.ensureRequiredLabels(parsedFiles); err != nil {
+		return nil, err
+	}
+
+	// 3. Reconcile each nit row and persist markdown issue links.
+	for _, nf := range parsedFiles {
+		if err := state.reconcileFile(nf); err != nil {
 			return nil, err
 		}
-		trimmedView := strings.TrimSpace(viewRaw)
-		if trimmedView == "" {
-			var syntaxCheck json.RawMessage
-			err := json.Unmarshal([]byte(viewRaw), &syntaxCheck)
-			return nil, wrapNitsError(err, "failed to parse `gh issue view %d` JSON: %v", num, err)
-		}
-		if trimmedView[0] != '{' {
-			if !json.Valid([]byte(trimmedView)) {
-				var syntaxCheck json.RawMessage
-				err := json.Unmarshal([]byte(trimmedView), &syntaxCheck)
-				return nil, wrapNitsError(err, "failed to parse `gh issue view %d` JSON: %v", num, err)
-			}
-			return nil, newNitsError("unexpected JSON returned by `gh issue view %d`", num)
-		}
-		var viewed ghIssue
-		if err := json.Unmarshal([]byte(trimmedView), &viewed); err != nil {
-			var syntaxErr *json.SyntaxError
-			if errors.As(err, &syntaxErr) {
-				return nil, wrapNitsError(err, "failed to parse `gh issue view %d` JSON: %v", num, err)
-			}
-			return nil, newNitsError("unexpected JSON returned by `gh issue view %d`", num)
-		}
-		if viewed.Number == nil {
-			return nil, newNitsError("unexpected JSON returned by `gh issue view %d`", num)
-		}
-		issuesByNum[num] = &viewed
-		return &viewed, nil
 	}
 
-	// 3. Reconcile each nit row.
-	for _, nf := range parsedFiles {
-		fileDirty := false
-		for i := range nf.Rows {
-			row := &nf.Rows[i]
-			var matched *ghIssue
-
-			if row.IssueNumber > 0 {
-				var resolveErr error
-				matched, resolveErr = resolveIssueByNumber(row.IssueNumber)
-				if resolveErr != nil {
-					return nil, resolveErr
-				}
-			} else if fpMatch, ok := issuesByFP[row.Fingerprint]; ok {
-				matched = fpMatch
-				if matched.Number != nil {
-					matchedNum := *matched.Number
-					row.IssueNumber = matchedNum
-					row.Issue = fmt.Sprintf("#%d", matchedNum)
-					fileDirty = true
-					result.Linked = append(result.Linked, fmt.Sprintf("%s: #%d (%s)", nf.RelPosix, matchedNum, row.Fingerprint))
-				} else {
-					result.Linked = append(result.Linked, fmt.Sprintf("%s: (new) (%s)", nf.RelPosix, row.Fingerprint))
-				}
-			}
-
-			if matched != nil {
-				numLabel := "(new)"
-				if matched.Number != nil {
-					numLabel = fmt.Sprintf("#%d", *matched.Number)
-				}
-				ghState := strings.ToUpper(matched.State)
-				switch row.StatusBucket {
-				case "open":
-					if ghState == "CLOSED" {
-						result.StateMismatches = append(
-							result.StateMismatches,
-							fmt.Sprintf(
-								"%s: %s is CLOSED on GitHub but Open in markdown (not auto-reopened)",
-								nf.RelPosix, numLabel,
-							),
-						)
-					} else {
-						result.Unchanged++
-					}
-				case "resolved", "closed":
-					if ghState == "OPEN" {
-						reason := "not planned"
-						comment := fmt.Sprintf("Closed in %s.", nf.RelPosix)
-						if row.StatusBucket == "resolved" {
-							reason = "completed"
-							comment = fmt.Sprintf("Resolved in %s.", nf.RelPosix)
-						}
-						if !opts.DryRun && matched.Number != nil {
-							if _, err := runChecked(
-								ctx,
-								runner,
-								[]string{
-									"gh", "issue", "close", strconv.Itoa(*matched.Number),
-									"--repo", ownerRepo,
-									"--reason", reason,
-									"--comment", comment,
-								},
-								root,
-							); err != nil {
-								return nil, err
-							}
-						}
-						matched.State = "CLOSED"
-						result.Closed = append(result.Closed, fmt.Sprintf("%s: %s (%s)", nf.RelPosix, numLabel, reason))
-					} else {
-						result.Unchanged++
-					}
-				default:
-					result.Unchanged++
-				}
-				continue
-			}
-
-			// Unmatched row.
-			if row.StatusBucket == "open" {
-				title := BuildIssueTitle(nf.Category, *row)
-				if opts.DryRun {
-					issuesByFP[row.Fingerprint] = &ghIssue{
-						Number: nil,
-						State:  "OPEN",
-						Title:  title,
-					}
-					result.Created = append(result.Created, fmt.Sprintf("%s: %s", nf.RelPosix, title))
-					continue
-				}
-				body := BuildIssueBody(nf, *row)
-				out, err := runChecked(
-					ctx,
-					runner,
-					[]string{
-						"gh", "issue", "create",
-						"--repo", ownerRepo,
-						"--title", title,
-						"--body", body,
-						"--label", "nit",
-						"--label", "nit:" + nf.Category,
-					},
-					root,
-				)
-				if err != nil {
-					return nil, err
-				}
-				createdNum := ExtractIssueNumber(out)
-				if createdNum == 0 {
-					return nil, newNitsError("unable to parse issue number from `gh issue create` output: %q", prescreens.SanitizeSubprocessErrorText(strings.TrimSpace(out)))
-				}
-				numCopy := createdNum
-				createdObj := &ghIssue{
-					Number: &numCopy,
-					State:  "OPEN",
-					Title:  title,
-					Body:   body,
-				}
-				issuesByNum[createdNum] = createdObj
-				issuesByFP[row.Fingerprint] = createdObj
-				row.IssueNumber = createdNum
-				row.Issue = fmt.Sprintf("#%d", createdNum)
-				result.Created = append(result.Created, fmt.Sprintf("%s: #%d %s", nf.RelPosix, createdNum, title))
-				if err := flushFile(nf); err != nil {
-					return nil, err
-				}
-				fileDirty = false
-				continue
-			}
-
-			if row.StatusBucket == "resolved" || row.StatusBucket == "closed" {
-				if !opts.BackfillClosed {
-					result.SkippedUnlinkedClosed++
-					continue
-				}
-				title := BuildIssueTitle(nf.Category, *row)
-				reason := "not planned"
-				comment := fmt.Sprintf("Closed in %s.", nf.RelPosix)
-				if row.StatusBucket == "resolved" {
-					reason = "completed"
-					comment = fmt.Sprintf("Resolved in %s.", nf.RelPosix)
-				}
-				if opts.DryRun {
-					issuesByFP[row.Fingerprint] = &ghIssue{
-						Number:      nil,
-						State:       "CLOSED",
-						StateReason: strings.ReplaceAll(strings.ToUpper(reason), " ", "_"),
-						Title:       title,
-					}
-					result.Created = append(result.Created, fmt.Sprintf("%s: %s", nf.RelPosix, title))
-					result.Closed = append(result.Closed, fmt.Sprintf("%s: (new) (%s)", nf.RelPosix, reason))
-					continue
-				}
-				body := BuildIssueBody(nf, *row)
-				out, err := runChecked(
-					ctx,
-					runner,
-					[]string{
-						"gh", "issue", "create",
-						"--repo", ownerRepo,
-						"--title", title,
-						"--body", body,
-						"--label", "nit",
-						"--label", "nit:" + nf.Category,
-					},
-					root,
-				)
-				if err != nil {
-					return nil, err
-				}
-				createdNum := ExtractIssueNumber(out)
-				if createdNum == 0 {
-					return nil, newNitsError("unable to parse issue number from `gh issue create` output: %q", prescreens.SanitizeSubprocessErrorText(strings.TrimSpace(out)))
-				}
-				numCopy := createdNum
-				createdObj := &ghIssue{
-					Number: &numCopy,
-					State:  "OPEN",
-					Title:  title,
-					Body:   body,
-				}
-				issuesByNum[createdNum] = createdObj
-				issuesByFP[row.Fingerprint] = createdObj
-				row.IssueNumber = createdNum
-				row.Issue = fmt.Sprintf("#%d", createdNum)
-				result.Created = append(result.Created, fmt.Sprintf("%s: #%d %s", nf.RelPosix, createdNum, title))
-				// Persist link incrementally before closing so mid-run close failures never orphan the link.
-				if err := flushFile(nf); err != nil {
-					return nil, err
-				}
-				fileDirty = false
-
-				if _, err := runChecked(
-					ctx,
-					runner,
-					[]string{
-						"gh", "issue", "close", strconv.Itoa(createdNum),
-						"--repo", ownerRepo,
-						"--reason", reason,
-						"--comment", comment,
-					},
-					root,
-				); err != nil {
-					return nil, err
-				}
-				createdObj.State = "CLOSED"
-				result.Closed = append(result.Closed, fmt.Sprintf("%s: #%d (%s)", nf.RelPosix, createdNum, reason))
-				continue
-			}
-
-			result.Unchanged++
-		}
-
-		if fileDirty {
-			if err := flushFile(nf); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	return result, nil
+	return state.result, nil
 }

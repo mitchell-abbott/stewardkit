@@ -6,7 +6,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/delivery"
 )
 
@@ -15,44 +14,28 @@ func (a *App) newCheckDeliveryCommand() *cobra.Command {
 		baseFlag       string
 		skipCI         bool
 		allowProtected bool
-		homeFlag       string
-		asJSON         bool
+		common         homeJSONFlags
 	)
 
-	cmd := &cobra.Command{
-		Use:   "check-delivery [repo]",
-		Short: "Run deterministic pre-delivery gates (working tree, branch, hygiene, Bar, disk, PR CI checks).",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			repo, err := config.FindRepoRoot(repoArg)
-			if err != nil {
-				return a.emitError("check-delivery", err, asJSON)
-			}
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("check-delivery", err, asJSON)
-			}
-
+	cmd := a.newRepoHomeCommand(
+		"check-delivery [repo]",
+		"Run deterministic pre-delivery gates (working tree, branch, hygiene, Bar, disk, PR CI checks).",
+		"check-delivery",
+		&common,
+		func(cmd *cobra.Command, homeDir, repo string) error {
 			opts := delivery.DeliveryOptions{
 				SkipCI:         skipCI,
 				AllowProtected: allowProtected,
 				HomeDir:        homeDir,
 			}
-			if cmd.Flags().Changed("base") {
-				opts.BaseRef = delivery.String(baseFlag)
-			}
+			applyChangedFlag(cmd.Flags(), "base", baseFlag, &opts.BaseRef)
 
 			report, err := delivery.CheckDelivery(cmd.Context(), repo, opts)
 			if err != nil {
-				return a.emitError("check-delivery", err, asJSON)
+				return a.emitError("check-delivery", err, common.asJSON)
 			}
 
-			if asJSON {
+			if common.asJSON {
 				return a.emitCommandJSONStatus("check-delivery", report.ToJSONPayload(), report.OK)
 			}
 
@@ -64,57 +47,39 @@ func (a *App) newCheckDeliveryCommand() *cobra.Command {
 			printTable(a.Stdout, rows)
 			return statusExitError(report.OK)
 		},
-	}
+	)
 
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to validate against (default: configured git.default_branch).")
 	cmd.Flags().BoolVar(&skipCI, "skip-ci", false, "Skip querying GitHub PR CI/status checks via `gh pr view`.")
 	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output check-delivery results as JSON.")
+	common.bind(cmd.Flags(), "Output check-delivery results as JSON.")
 	return cmd
 }
 
 func (a *App) newCleanupCommand() *cobra.Command {
 	var (
 		scratchFlag string
-		dryRun      bool
-		homeFlag    string
-		asJSON      bool
+		common      dryRunHomeJSONFlags
 	)
 
-	cmd := &cobra.Command{
-		Use:   "cleanup [repo]",
-		Short: "Safely remove allowlisted ephemeral pytest/stewardkit temp artifacts without following symlinks.",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			repo, err := config.FindRepoRoot(repoArg)
-			if err != nil {
-				return a.emitError("cleanup", err, asJSON)
-			}
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("cleanup", err, asJSON)
-			}
-
+	cmd := a.newRepoHomeCommand(
+		"cleanup [repo]",
+		"Safely remove allowlisted ephemeral pytest/stewardkit temp artifacts without following symlinks.",
+		"cleanup",
+		&common.homeJSONFlags,
+		func(cmd *cobra.Command, homeDir, repo string) error {
 			opts := delivery.CleanupOptions{
-				DryRun:  dryRun,
+				DryRun:  common.dryRun,
 				HomeDir: homeDir,
 			}
-			if cmd.Flags().Changed("scratch") {
-				opts.ScratchDir = delivery.String(scratchFlag)
-			}
+			applyChangedFlag(cmd.Flags(), "scratch", scratchFlag, &opts.ScratchDir)
 
 			report, err := delivery.RunCleanup(cmd.Context(), repo, opts)
 			if err != nil {
-				return a.emitError("cleanup", err, asJSON)
+				return a.emitError("cleanup", err, common.asJSON)
 			}
 
-			if asJSON {
+			if common.asJSON {
 				return a.emitCommandJSONStatus("cleanup", report.ToJSONPayload(), report.OK)
 			}
 
@@ -151,11 +116,9 @@ func (a *App) newCleanupCommand() *cobra.Command {
 			printTable(a.Stdout, rows)
 			return statusExitError(report.OK)
 		},
-	}
+	)
 
 	cmd.Flags().StringVar(&scratchFlag, "scratch", "", "Optional external scratch directory to clean allowlisted pytest/stewardkit artifacts from.")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview matched artifacts without deleting anything.")
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output cleanup results as JSON.")
+	common.bind(cmd.Flags(), "Preview matched artifacts without deleting anything.", "Output cleanup results as JSON.")
 	return cmd
 }

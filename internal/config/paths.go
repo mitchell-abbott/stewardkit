@@ -49,6 +49,23 @@ func ExpandUser(p string) (string, error) {
 	return p, nil
 }
 
+// ResolveOptionalHomeDir expands a leading "~" and resolves symlink cycles in
+// an optional home directory override. When homeDir is empty it returns "", nil.
+func ResolveOptionalHomeDir(homeDir string) (string, error) {
+	if homeDir == "" {
+		return "", nil
+	}
+	expanded, err := ExpandUser(homeDir)
+	if err != nil {
+		return "", wrapConfigError(err, "unable to resolve home directory %s: %v", homeDir, err)
+	}
+	resolved, err := fsutil.ResolvePathStrictCycles(expanded)
+	if err != nil {
+		return "", wrapConfigError(err, "unable to resolve home directory %s: %v", homeDir, err)
+	}
+	return resolved, nil
+}
+
 // RawParentDir returns the parent directory of raw without lexically collapsing
 // ".." segments, preserving POSIX roots ("/"), Windows drive roots ("C:\"), and
 // Windows drive-relative prefixes ("C:file.toml" -> "C:").
@@ -137,6 +154,35 @@ func resolveHomeEnv(opts ResolveOptions) (plat string, homePath string, customHo
 	return plat, homePath, customHome, lookupEnv, nil
 }
 
+func resolvePlatformBaseDir(opts ResolveOptions, winEnvVar string, winFallback []string, posixEnvVar string, posixFallback []string) (string, bool, error) {
+	plat, homePath, customHome, lookupEnv, err := resolveHomeEnv(opts)
+	if err != nil {
+		return "", false, err
+	}
+	var raw string
+	var useEnv bool
+	var fallback []string
+	if isWindowsPlatform(plat) {
+		raw = strings.TrimSpace(lookupEnv(winEnvVar))
+		useEnv = fsutil.IsTrulyAbsoluteEnvPath(raw)
+		fallback = winFallback
+	} else {
+		raw = strings.TrimSpace(lookupEnv(posixEnvVar))
+		useEnv = raw != "" && !strings.ContainsRune(raw, 0) && filepath.IsAbs(raw)
+		fallback = posixFallback
+	}
+	if useEnv && opts.Env == nil && customHome && !isContainedInHome(raw, homePath) {
+		useEnv = false
+	}
+	if useEnv {
+		return raw, true, nil
+	}
+	parts := make([]string, 0, 1+len(fallback))
+	parts = append(parts, homePath)
+	parts = append(parts, fallback...)
+	return filepath.Join(parts...), false, nil
+}
+
 // UserConfigPath resolves the cross-OS path to the user-level stewardkit config.toml.
 //
 //   - Windows: %APPDATA%/stewardkit/config.toml when APPDATA is set and truly absolute,
@@ -146,61 +192,32 @@ func resolveHomeEnv(opts ResolveOptions) (plat string, homePath string, customHo
 //   - When a custom HomeDir is passed with ambient env (opts.Env == nil), env vars
 //     pointing outside HomeDir are ignored so sandboxed --home calls stay isolated.
 func UserConfigPath(opts ResolveOptions) (string, error) {
-	plat, homePath, customHome, lookupEnv, err := resolveHomeEnv(opts)
+	base, fromEnv, err := resolvePlatformBaseDir(
+		opts,
+		"APPDATA", []string{"AppData", "Roaming"},
+		"XDG_CONFIG_HOME", []string{".config"},
+	)
 	if err != nil {
 		return "", err
 	}
-	if isWindowsPlatform(plat) {
-		appdata := strings.TrimSpace(lookupEnv("APPDATA"))
-		useAppData := fsutil.IsTrulyAbsoluteEnvPath(appdata)
-		if useAppData && opts.Env == nil && customHome && !isContainedInHome(appdata, homePath) {
-			useAppData = false
-		}
-		if useAppData {
-			return fsutil.JoinPreservingRawSegments(appdata, []string{"stewardkit", UserConfigFilename}), nil
-		}
-		return filepath.Join(homePath, "AppData", "Roaming", "stewardkit", UserConfigFilename), nil
+	if fromEnv {
+		return fsutil.JoinPreservingRawSegments(base, []string{"stewardkit", UserConfigFilename}), nil
 	}
-
-	xdg := strings.TrimSpace(lookupEnv("XDG_CONFIG_HOME"))
-	useXDG := xdg != "" && !strings.ContainsRune(xdg, 0) && filepath.IsAbs(xdg)
-	if useXDG && opts.Env == nil && customHome && !isContainedInHome(xdg, homePath) {
-		useXDG = false
-	}
-	if useXDG {
-		return fsutil.JoinPreservingRawSegments(xdg, []string{"stewardkit", UserConfigFilename}), nil
-	}
-	return filepath.Join(homePath, ".config", "stewardkit", UserConfigFilename), nil
+	return filepath.Join(base, "stewardkit", UserConfigFilename), nil
 }
 
 // ExternalStateBase returns the trusted state-base directory above
 // stewardkit/repos/<slug> for Global Mode. Never creates directories on read.
 func ExternalStateBase(opts ResolveOptions) (string, error) {
-	plat, homePath, customHome, lookupEnv, err := resolveHomeEnv(opts)
+	base, _, err := resolvePlatformBaseDir(
+		opts,
+		"LOCALAPPDATA", []string{"AppData", "Local"},
+		"XDG_STATE_HOME", []string{".local", "state"},
+	)
 	if err != nil {
 		return "", err
 	}
-	if isWindowsPlatform(plat) {
-		localAppData := strings.TrimSpace(lookupEnv("LOCALAPPDATA"))
-		useLocal := fsutil.IsTrulyAbsoluteEnvPath(localAppData)
-		if useLocal && opts.Env == nil && customHome && !isContainedInHome(localAppData, homePath) {
-			useLocal = false
-		}
-		if useLocal {
-			return localAppData, nil
-		}
-		return filepath.Join(homePath, "AppData", "Local"), nil
-	}
-
-	xdgState := strings.TrimSpace(lookupEnv("XDG_STATE_HOME"))
-	useXDG := xdgState != "" && !strings.ContainsRune(xdgState, 0) && filepath.IsAbs(xdgState)
-	if useXDG && opts.Env == nil && customHome && !isContainedInHome(xdgState, homePath) {
-		useXDG = false
-	}
-	if useXDG {
-		return xdgState, nil
-	}
-	return filepath.Join(homePath, ".local", "state"), nil
+	return base, nil
 }
 
 // ExternalStateDir computes the deterministic external state directory for a repo

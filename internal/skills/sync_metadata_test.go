@@ -92,28 +92,33 @@ func makeSyncTestSkillDoc(domain, ver, stackHash, rulesHash, genAt, eol, extraBo
 	return strings.Join(lines, eol) + eol
 }
 
+func writeSyncTestSkill(t *testing.T, repo, domain, content string) string {
+	t.Helper()
+	skillPath := filepath.Join(repo, ".stewardkit", "specialists", domain, "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skillPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return skillPath
+}
+
+func setupSyncTestRepoWithSkill(t *testing.T, domain, ver, stackHash, rulesHash, genAt, eol, extraBody string) (repo, home, skillPath, doc string) {
+	t.Helper()
+	repo, home = makeSyncTestRepo(t, "repo")
+	doc = makeSyncTestSkillDoc(domain, ver, stackHash, rulesHash, genAt, eol, extraBody)
+	skillPath = writeSyncTestSkill(t, repo, domain, doc)
+	return repo, home, skillPath, doc
+}
+
 func TestSyncRepoSpecialistsMetadata(t *testing.T) {
 	t.Run("updates_stale_hashes_preserves_generated_at_comments_body_and_is_idempotent", func(t *testing.T) {
-		repo, home := makeSyncTestRepo(t, "repo")
 		fixedGenAt := "2026-01-15T12:34:56Z"
 		fixedNow := func() time.Time { return time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC) }
-
-		staleDoc := makeSyncTestSkillDoc(
-			"backend",
-			"0.9.0",
-			strings.Repeat("1", 64),
-			strings.Repeat("2", 64),
-			fixedGenAt,
-			"\n",
-			"",
+		repo, home, skillPath, staleDoc := setupSyncTestRepoWithSkill(
+			t, "backend", "0.9.0", strings.Repeat("1", 64), strings.Repeat("2", 64), fixedGenAt, "\n", "",
 		)
-		skillPath := filepath.Join(repo, ".stewardkit", "specialists", "backend", "SKILL.md")
-		if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(skillPath, []byte(staleDoc), 0o644); err != nil {
-			t.Fatal(err)
-		}
 
 		// Dry-run plans update without mutating file on disk.
 		dryRes, err := SyncRepoSpecialistsMetadata(context.Background(), SyncMetadataOptions{
@@ -216,27 +221,12 @@ func TestSyncRepoSpecialistsMetadata(t *testing.T) {
 	})
 
 	t.Run("preserves_crlf_line_endings_and_stale_ttl_generated_at", func(t *testing.T) {
-		repo, home := makeSyncTestRepo(t, "repo")
 		// Intentionally older than 90d TTL to confirm generated_at is preserved and sync succeeds with warning.
 		oldGenAt := "2020-01-01T00:00:00Z"
 		fixedNow := func() time.Time { return time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC) }
-
-		crlfDoc := makeSyncTestSkillDoc(
-			"backend",
-			"0.8.0",
-			strings.Repeat("a", 64),
-			strings.Repeat("b", 64),
-			oldGenAt,
-			"\r\n",
-			"",
+		repo, home, skillPath, _ := setupSyncTestRepoWithSkill(
+			t, "backend", "0.8.0", strings.Repeat("a", 64), strings.Repeat("b", 64), oldGenAt, "\r\n", "",
 		)
-		skillPath := filepath.Join(repo, ".stewardkit", "specialists", "backend", "SKILL.md")
-		if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(skillPath, []byte(crlfDoc), 0o644); err != nil {
-			t.Fatal(err)
-		}
 
 		res, err := SyncRepoSpecialistsMetadata(context.Background(), SyncMetadataOptions{
 			RepoRoot:          repo,
@@ -290,22 +280,11 @@ func TestSyncRepoSpecialistsMetadata(t *testing.T) {
 	})
 
 	t.Run("transactional_rollback_on_mid_write_failure", func(t *testing.T) {
-		repo, home := makeSyncTestRepo(t, "repo")
 		fixedGenAt := "2026-01-15T12:34:56Z"
 		fixedNow := func() time.Time { return time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC) }
-
-		docA := makeSyncTestSkillDoc("backend", "0.9.0", strings.Repeat("1", 64), strings.Repeat("2", 64), fixedGenAt, "\n", "")
+		repo, home, pathA, docA := setupSyncTestRepoWithSkill(t, "backend", "0.9.0", strings.Repeat("1", 64), strings.Repeat("2", 64), fixedGenAt, "\n", "")
 		docB := makeSyncTestSkillDoc("frontend", "0.9.0", strings.Repeat("3", 64), strings.Repeat("4", 64), fixedGenAt, "\n", "")
-		pathA := filepath.Join(repo, ".stewardkit", "specialists", "backend", "SKILL.md")
-		pathB := filepath.Join(repo, ".stewardkit", "specialists", "frontend", "SKILL.md")
-		for p, body := range map[string]string{pathA: docA, pathB: docB} {
-			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
+		pathB := writeSyncTestSkill(t, repo, "frontend", docB)
 
 		origWriter := syncWriteFileAtomicInRoot
 		t.Cleanup(func() { syncWriteFileAtomicInRoot = origWriter })
@@ -347,24 +326,12 @@ func TestSyncRepoSpecialistsMetadata(t *testing.T) {
 	})
 
 	t.Run("transactional_rollback_on_post_write_validation_failure", func(t *testing.T) {
-		repo, home := makeSyncTestRepo(t, "repo")
 		fixedGenAt := "2026-01-15T12:34:56Z"
 		fixedNow := func() time.Time { return time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC) }
-
-		validStale := makeSyncTestSkillDoc("backend", "0.9.0", strings.Repeat("1", 64), strings.Repeat("2", 64), fixedGenAt, "\n", "")
+		repo, home, pathA, validStale := setupSyncTestRepoWithSkill(t, "backend", "0.9.0", strings.Repeat("1", 64), strings.Repeat("2", 64), fixedGenAt, "\n", "")
 		// Second specialist has valid frontmatter keys so planning succeeds, but contains a TODO stub that fails Gate C post-write validation!
 		invalidStale := makeSyncTestSkillDoc("frontend", "0.9.0", strings.Repeat("3", 64), strings.Repeat("4", 64), fixedGenAt, "\n", "- TODO: fill in real rules later")
-
-		pathA := filepath.Join(repo, ".stewardkit", "specialists", "backend", "SKILL.md")
-		pathB := filepath.Join(repo, ".stewardkit", "specialists", "frontend", "SKILL.md")
-		for p, body := range map[string]string{pathA: validStale, pathB: invalidStale} {
-			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
+		pathB := writeSyncTestSkill(t, repo, "frontend", invalidStale)
 
 		_, err := SyncRepoSpecialistsMetadata(context.Background(), SyncMetadataOptions{
 			RepoRoot:          repo,

@@ -28,6 +28,22 @@ func runCLI(t *testing.T, app *cli.App, args ...string) (int, string, string) {
 	return code, stdout.String(), stderr.String()
 }
 
+func runCLIJSONOK(t *testing.T, label string, args ...string) map[string]any {
+	t.Helper()
+	code, out, errOut := runCLI(t, nil, args...)
+	if code != 0 {
+		t.Fatalf("[%s] failed (code=%d): stdout=%s stderr=%s", label, code, out, errOut)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("[%s] invalid JSON: %v\n%s", label, err, out)
+	}
+	if payload["ok"] != true {
+		t.Errorf("[%s] ok = %v, want true", label, payload["ok"])
+	}
+	return payload
+}
+
 func TestVersionFlag(t *testing.T) {
 	t.Parallel()
 	code, out, errOut := runCLI(t, nil, "--version")

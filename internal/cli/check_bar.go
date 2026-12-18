@@ -7,7 +7,6 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
-	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
@@ -33,48 +32,31 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 		baseFlag       string
 		allowProtected bool
 		noPrescreens   bool
-		homeFlag       string
-		asJSON         bool
+		common         homeJSONFlags
 	)
 
-	cmd := &cobra.Command{
-		Use:   "check-bar [repo]",
-		Short: "Verify Bar gates: protected_files, universal doc_readers, no_test_figures_in_docs, specialist_generated_at, repo_specialists_fresh, and intent_propagation.",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("check-bar", err, asJSON)
-			}
-
-			repo, err := config.FindRepoRoot(repoArg)
-			if err != nil {
-				return a.emitError("check-bar", err, asJSON)
-			}
-
+	cmd := a.newRepoHomeCommand(
+		"check-bar [repo]",
+		"Verify Bar gates: protected_files, universal doc_readers, no_test_figures_in_docs, specialist_generated_at, repo_specialists_fresh, and intent_propagation.",
+		"check-bar",
+		&common,
+		func(cmd *cobra.Command, homeDir, repo string) error {
 			opts := checkbar.Options{
 				AllowProtected:    allowProtected,
 				IncludePrescreens: checkbar.Bool(!noPrescreens),
 				HomeDir:           homeDir,
 			}
-			if cmd.Flags().Changed("base") {
-				opts.BaseRef = checkbar.String(baseFlag)
-			}
+			applyChangedFlag(cmd.Flags(), "base", baseFlag, &opts.BaseRef)
 
 			report, err := checkbar.RunCheckBar(cmd.Context(), repo, opts)
 			if err != nil {
-				return a.emitError("check-bar", err, asJSON)
+				return a.emitError("check-bar", err, common.asJSON)
 			}
 
 			redacted := report.RedactedCopy()
 
-			if asJSON {
-				payload := checkBarJSONPayload{
+			if common.asJSON {
+				return a.emitCommandJSONStatus("check-bar", checkBarJSONPayload{
 					OK:                                redacted.OK,
 					Mode:                              redacted.Mode,
 					Repo:                              redacted.RepoRoot,
@@ -88,14 +70,7 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 					RepoSpecialistFreshnessViolations: redacted.RepoSpecialistFreshnessViolations,
 					PrescreenFindings:                 redacted.PrescreenFindings,
 					ParseErrors:                       redacted.ParseErrors,
-				}
-				if err := emitJSON(a.Stdout, payload); err != nil {
-					return a.emitError("check-bar", err, false)
-				}
-				if !redacted.OK {
-					return &exitError{code: 1, reported: true}
-				}
-				return nil
+				}, redacted.OK)
 			}
 
 			rows := make([][3]string, 0,
@@ -166,17 +141,13 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 			}
 
 			printTable(a.Stdout, rows)
-			if !redacted.OK {
-				return &exitError{code: 1, reported: true}
-			}
-			return nil
+			return statusExitError(redacted.OK)
 		},
-	}
+	)
 
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against for protected_files, specialist_generated_at, intent_propagation, and static pre-screens (default: configured git.default_branch).")
 	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
 	cmd.Flags().BoolVar(&noPrescreens, "no-prescreens", false, "Skip static pre-screens (secret_scan, python_compat, perf_prescreen, dedup_prescreen).")
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output check-bar results as JSON.")
+	common.bind(cmd.Flags(), "Output check-bar results as JSON.")
 	return cmd
 }

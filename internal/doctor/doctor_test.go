@@ -1268,6 +1268,18 @@ func makeDoctorTailoredSkill(domain, ver, stackHash, rulesHash, genAt string) st
 	return b.String()
 }
 
+func assertDoctorSpecialistsPassWithout(t *testing.T, label, dir string, opts DoctorOptions, forbiddenSub, reason string) {
+	t.Helper()
+	rep, err := RunDoctor(context.Background(), dir, opts)
+	if err != nil {
+		t.Fatalf("RunDoctor(%s): %v", label, err)
+	}
+	spec := findCheck(t, rep.Checks, "specialists")
+	if !rep.OK || spec.Status != checks.StatusPass || strings.Contains(spec.Detail, forbiddenSub) {
+		t.Errorf("%s, got OK=%v spec=%+v", reason, rep.OK, spec)
+	}
+}
+
 func TestDoctorSpecialistsThreeTierStalenessAndConfigBackfill(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	freshGenAt := now.Add(-24 * time.Hour).Format(time.RFC3339)
@@ -1414,20 +1426,13 @@ func TestDoctorSpecialistsThreeTierStalenessAndConfigBackfill(t *testing.T) {
 		if _, err := config.WriteConfig(cleanRepo, agedCfg, false); err != nil {
 			t.Fatal(err)
 		}
-		repDisabled, err := RunDoctor(context.Background(), cleanRepo, DoctorOptions{
+		assertDoctorSpecialistsPassWithout(t, "installed_stale_days=0", cleanRepo, DoctorOptions{
 			HomeDir:          home,
 			KitRoot:          kit,
 			DiskUsageFn:      ampleDisk,
 			CacheDirOverride: filepath.Join(tmp, "empty_cache"),
 			Now:              &now,
-		})
-		if err != nil {
-			t.Fatalf("RunDoctor(installed_stale_days=0): %v", err)
-		}
-		specDis := findCheck(t, repDisabled.Checks, "specialists")
-		if !repDisabled.OK || specDis.Status != checks.StatusPass || strings.Contains(specDis.Detail, "aged global") {
-			t.Errorf("installed_stale_days=0 should disable age warning, got OK=%v spec=%+v", repDisabled.OK, specDis)
-		}
+		}, "aged global", "installed_stale_days=0 should disable age warning")
 	})
 
 	t.Run("global_mode_ignores_repo_specialists_dir", func(t *testing.T) {
@@ -1438,39 +1443,17 @@ func TestDoctorSpecialistsThreeTierStalenessAndConfigBackfill(t *testing.T) {
 		globalDir := filepath.Join(tmp, "global_scratch")
 		mustWriteFile(t, filepath.Join(globalDir, ".stewardkit", "specialists", "backend", "SKILL.md"), "not valid frontmatter")
 
-		rep, err := RunDoctor(context.Background(), globalDir, DoctorOptions{
+		assertDoctorSpecialistsPassWithout(t, "global", globalDir, DoctorOptions{
 			HomeDir:          home,
 			KitRoot:          kit,
 			DiskUsageFn:      ampleDisk,
 			CacheDirOverride: filepath.Join(tmp, "cache"),
 			Now:              &now,
-		})
-		if err != nil {
-			t.Fatalf("RunDoctor(global): %v", err)
-		}
-		spec := findCheck(t, rep.Checks, "specialists")
-		if !rep.OK || spec.Status != checks.StatusPass || strings.Contains(spec.Detail, "repo=") {
-			t.Errorf("Global Mode must ignore .stewardkit/specialists/, got OK=%v spec=%+v", rep.OK, spec)
-		}
+		}, "repo=", "Global Mode must ignore .stewardkit/specialists/")
 	})
 
 	t.Run("config_backfill_advisory_warn_and_cleared", func(t *testing.T) {
-		tmp := t.TempDir()
-		kit := makeHealthyKit(t, tmp)
-		home := filepath.Join(tmp, "home")
-		xdgCfg := filepath.Join(home, ".config")
-		env := map[string]string{
-			"XDG_CONFIG_HOME": xdgCfg,
-			"APPDATA":         xdgCfg,
-		}
-		if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
-			KitRoot:   kit,
-			HomeDir:   home,
-			Harnesses: []string{"claude"},
-			Mode:      "symlink",
-		}); err != nil {
-			t.Fatal(err)
-		}
+		tmp, kit, home, env := setupDoctorClaudeHomeWithXDG(t)
 
 		// Legacy .stewardkit.toml without [stewardkit.specialists] AND legacy user config without [stewardkit.specialists].
 		repo := filepath.Join(tmp, "legacy_repo")
@@ -1610,21 +1593,14 @@ func TestDoctorSpecialistsThreeTierStalenessAndConfigBackfill(t *testing.T) {
 		if _, err := config.WriteConfig(repo, &cfgOverflow, false); err != nil {
 			t.Fatal(err)
 		}
-		repOverflow, err := RunDoctor(context.Background(), repo, DoctorOptions{
+		assertDoctorSpecialistsPassWithout(t, "overflow stale days", repo, DoctorOptions{
 			HomeDir:          home,
 			KitRoot:          kit,
 			DiskUsageFn:      ampleDisk,
 			CacheDirOverride: filepath.Join(tmp, "empty_overflow_cache"),
 			Env:              hermeticEnv,
 			Now:              &now,
-		})
-		if err != nil {
-			t.Fatalf("RunDoctor(overflow stale days): %v", err)
-		}
-		specOv := findCheck(t, repOverflow.Checks, "specialists")
-		if !repOverflow.OK || specOv.Status != checks.StatusPass || strings.Contains(specOv.Detail, "aged global") {
-			t.Errorf("InstalledStaleDays=200000 must not overflow into false aged warning, got OK=%v spec=%+v", repOverflow.OK, specOv)
-		}
+		}, "aged global", "InstalledStaleDays=200000 must not overflow into false aged warning")
 
 		// S4-F9: Cancelled ctx when a tailored store has entries surfaces an advisory WARN instead of silently swallowing InspectRepoContext error.
 		cancelledCtx, cancel := context.WithCancel(context.Background())
@@ -1658,13 +1634,13 @@ func TestDoctorSpecialistsThreeTierStalenessAndConfigBackfill(t *testing.T) {
 	})
 }
 
-func TestDoctorConfigBackfillSimplifyAndSpecialistsWording(t *testing.T) {
-	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
-	tmp := t.TempDir()
-	kit := makeHealthyKit(t, tmp)
-	home := filepath.Join(tmp, "home")
+func setupDoctorClaudeHomeWithXDG(t *testing.T) (tmp, kit, home string, env map[string]string) {
+	t.Helper()
+	tmp = t.TempDir()
+	kit = makeHealthyKit(t, tmp)
+	home = filepath.Join(tmp, "home")
 	xdgCfg := filepath.Join(home, ".config")
-	env := map[string]string{
+	env = map[string]string{
 		"XDG_CONFIG_HOME": xdgCfg,
 		"APPDATA":         xdgCfg,
 	}
@@ -1676,6 +1652,12 @@ func TestDoctorConfigBackfillSimplifyAndSpecialistsWording(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	return tmp, kit, home, env
+}
+
+func TestDoctorConfigBackfillSimplifyAndSpecialistsWording(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	tmp, kit, home, env := setupDoctorClaudeHomeWithXDG(t)
 
 	makeRepo := func(t *testing.T, name, cfgTOML string) string {
 		t.Helper()

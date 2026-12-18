@@ -371,17 +371,7 @@ func TestStage3Polyglot27AndDogfoodCheckTests(t *testing.T) {
 	repoRoot := findRepoRoot(t)
 
 	// 1. Real stewardkit repository: --doc-readers-only passes with 0 doc readers and 0 parse errors
-	code, dogOut, dogErr := runCLI(t, nil, "check-tests", repoRoot, "--doc-readers-only", "--json")
-	if code != 0 {
-		t.Fatalf("[dogfood --doc-readers-only] failed (code=%d): out=%s err=%s", code, dogOut, dogErr)
-	}
-	var dogPayload map[string]any
-	if err := json.Unmarshal([]byte(dogOut), &dogPayload); err != nil {
-		t.Fatalf("invalid dogfood JSON: %v\n%s", err, dogOut)
-	}
-	if dogPayload["ok"] != true {
-		t.Errorf("dogfood --doc-readers-only ok = %v, want true", dogPayload["ok"])
-	}
+	dogPayload := runCLIJSONOK(t, "dogfood --doc-readers-only", "check-tests", repoRoot, "--doc-readers-only", "--json")
 	if got := len(dogPayload["doc_readers"].([]any)); got != 0 {
 		t.Errorf("dogfood doc_readers = %d, want 0 (%v)", got, dogPayload["doc_readers"])
 	}

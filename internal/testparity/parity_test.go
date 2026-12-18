@@ -191,6 +191,24 @@ func TestCheckTestsParityIgnoreGlobsAndBackslashesAndOverlappingRoots(t *testing
 	}
 }
 
+func assertParityParseError(
+	t *testing.T,
+	repo string,
+	opts testparity.CheckOptions,
+	wantSubstr string,
+	requireZeroDiscovered bool,
+	desc string,
+) {
+	t.Helper()
+	rep, err := testparity.CheckTestsParity(repo, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.OK() || (requireZeroDiscovered && rep.DiscoveredCount != 0) || !anyContains(rep.ParseErrors, wantSubstr) {
+		t.Errorf("expected %s error (%q), got ok=%v disc=%d errs=%+v", desc, wantSubstr, rep.OK(), rep.DiscoveredCount, rep.ParseErrors)
+	}
+}
+
 func TestCheckTestsParityRejectsOutsideAbsoluteAndCyclicTestRoots(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
@@ -202,21 +220,8 @@ func TestCheckTestsParityRejectsOutsideAbsoluteAndCyclicTestRoots(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	relRep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{TestRoots: []string{"../outside"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if relRep.OK() || relRep.DiscoveredCount != 0 || !anyContains(relRep.ParseErrors, "outside") {
-		t.Errorf("expected outside error, got %+v", relRep.ParseErrors)
-	}
-
-	absRep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{TestRoots: []string{outside}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if absRep.OK() || absRep.DiscoveredCount != 0 || !anyContains(absRep.ParseErrors, "relative path") {
-		t.Errorf("expected relative path error, got %+v", absRep.ParseErrors)
-	}
+	assertParityParseError(t, repo, testparity.CheckOptions{TestRoots: []string{"../outside"}}, "outside", true, "outside")
+	assertParityParseError(t, repo, testparity.CheckOptions{TestRoots: []string{outside}}, "relative path", true, "relative path")
 
 	// Non-existent test root is skipped cleanly (0 errors)
 	nonExistRep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{TestRoots: []string{"no_such_dir"}})
@@ -232,13 +237,7 @@ func TestCheckTestsParityRejectsOutsideAbsoluteAndCyclicTestRoots(t *testing.T) 
 	loopB := filepath.Join(repo, "loop_b")
 	requireSymlink(t, loopB, loopA)
 	requireSymlink(t, loopA, loopB)
-	loopRep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{TestRoots: []string{"loop_a"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if loopRep.OK() || !anyContains(loopRep.ParseErrors, "cannot be resolved") {
-		t.Errorf("expected cannot be resolved error for symlink loop, got %+v", loopRep.ParseErrors)
-	}
+	assertParityParseError(t, repo, testparity.CheckOptions{TestRoots: []string{"loop_a"}}, "cannot be resolved", false, "symlink loop")
 }
 
 func TestCheckTestsParityMissingDocsStillDiscoversTestsAndDocReaders(t *testing.T) {
@@ -422,13 +421,7 @@ func TestCheckTestsParityUnsupportedFilesAndOversizedTestFile(t *testing.T) {
 		bigBuf[i] = ' '
 	}
 	writeBytes(t, repo, "tests/test_huge.py", bigBuf)
-	bigRep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bigRep.OK() || !anyContains(bigRep.ParseErrors, "test_huge.py") {
-		t.Errorf("expected oversized file parse error, got %v", bigRep.ParseErrors)
-	}
+	assertParityParseError(t, repo, testparity.CheckOptions{}, "test_huge.py", false, "oversized file parse")
 }
 
 func TestScaffoldPreservesSourceOrderRoundTripsAndSanitizesControls(t *testing.T) {

@@ -999,3 +999,37 @@ func MkdirContainedNoSymlinks(directory, anchor string) (string, error) {
 	}
 	return verified, nil
 }
+
+// WrapWriteError wraps err as either a domain error E (when useDomainErr is true)
+// or a *config.ConfigError (when false), preserving errors that already match
+// the target error type. Shared with internal/findings.
+func WrapWriteError[E error](err error, useDomainErr bool, wrapDomain func(error) error) error {
+	if useDomainErr {
+		var target E
+		if errors.As(err, &target) {
+			return err
+		}
+		return wrapDomain(err)
+	}
+	var ce *config.ConfigError
+	if errors.As(err, &ce) {
+		return err
+	}
+	return wrapConfigError(err, "%v", err)
+}
+
+// WriteContainedMarkdownFile optionally creates parent directories under containmentRoot
+// without traversing symlinks or NTFS junctions and atomically writes text to targetPath.
+// Shared with internal/findings.
+func WriteContainedMarkdownFile(
+	targetPath, containmentRoot, text string,
+	createParents bool,
+	checkLink func(string) (bool, error),
+) error {
+	if createParents {
+		if _, err := MkdirContainedNoSymlinks(filepath.Dir(targetPath), containmentRoot); err != nil {
+			return err
+		}
+	}
+	return fsutil.WriteContainedFileNoSymlinks(containmentRoot, targetPath, []byte(text), 0o644, checkLink)
+}

@@ -99,17 +99,7 @@ func buildLookupTables() {
 		}
 
 		if len(spec.PathGlobs) > 0 {
-			compiled := make([]preparedGlob, 0, len(spec.PathGlobs))
-			for _, g := range spec.PathGlobs {
-				compiled = append(compiled, prepareGlobMatcher(g))
-			}
-			var allowed map[string]bool
-			if len(spec.GlobExtensions) > 0 {
-				allowed = make(map[string]bool, len(spec.GlobExtensions))
-				for _, rawExt := range spec.GlobExtensions {
-					allowed[strings.ToLower(rawExt)] = true
-				}
-			}
+			compiled, allowed := prepareGlobEntry(spec.PathGlobs, spec.GlobExtensions)
 			globSpecs = append(globSpecs, globSpecEntry{
 				globs:       compiled,
 				allowedExts: allowed,
@@ -137,17 +127,7 @@ func buildCompanionLookupTables() {
 			}
 		}
 		if len(spec.PathGlobs) > 0 {
-			compiled := make([]preparedGlob, 0, len(spec.PathGlobs))
-			for _, g := range spec.PathGlobs {
-				compiled = append(compiled, prepareGlobMatcher(g))
-			}
-			var allowed map[string]bool
-			if len(spec.GlobExtensions) > 0 {
-				allowed = make(map[string]bool, len(spec.GlobExtensions))
-				for _, rawExt := range spec.GlobExtensions {
-					allowed[strings.ToLower(rawExt)] = true
-				}
-			}
+			compiled, allowed := prepareGlobEntry(spec.PathGlobs, spec.GlobExtensions)
 			companionGlobSpecs = append(companionGlobSpecs, companionGlobEntry{
 				globs:       compiled,
 				allowedExts: allowed,
@@ -155,6 +135,21 @@ func buildCompanionLookupTables() {
 			})
 		}
 	}
+}
+
+func prepareGlobEntry(pathGlobs, globExtensions []string) ([]preparedGlob, map[string]bool) {
+	compiled := make([]preparedGlob, 0, len(pathGlobs))
+	for _, g := range pathGlobs {
+		compiled = append(compiled, prepareGlobMatcher(g))
+	}
+	var allowed map[string]bool
+	if len(globExtensions) > 0 {
+		allowed = make(map[string]bool, len(globExtensions))
+		for _, rawExt := range globExtensions {
+			allowed[strings.ToLower(rawExt)] = true
+		}
+	}
+	return compiled, allowed
 }
 
 func prepareSegment(seg string) preparedSegment {
@@ -265,9 +260,9 @@ func matchPathSegments(pathParts, globParts []string) bool {
 	return matchPreparedPathSegments(pathParts, segs)
 }
 
-// posixSuffix mirrors Python's `PurePosixPath.suffix`:
+// PosixSuffix mirrors Python's `PurePosixPath.suffix`:
 // leading dots alone (".bashrc", "..foo") and trailing dots ("file.") return "".
-func posixSuffix(name string) string {
+func PosixSuffix(name string) string {
 	trimmed := strings.TrimLeft(name, ".")
 	if trimmed == "" || strings.HasSuffix(name, ".") {
 		return ""
@@ -295,7 +290,7 @@ func normalizeRelPosix(relPath string) (lowerNorm string, parts []string, lowerN
 	}
 	parts = strings.Split(cleaned, "/")
 	lowerName = parts[len(parts)-1]
-	ext = posixSuffix(lowerName)
+	ext = PosixSuffix(lowerName)
 	return cleaned, parts, lowerName, ext
 }
 
@@ -320,70 +315,59 @@ func matchingGlobSpecs(pathParts []string, lowerName, ext string) []LanguagePerf
 	return matched
 }
 
-func collectHunkRules(ext string, matchedGlobs []LanguagePerfSpec) []PerfHunkRule {
-	baseHunk := extToHunkRules[ext]
+func collectScopedRules[T any](
+	base []T,
+	matchedGlobs []LanguagePerfSpec,
+	specRules func(LanguagePerfSpec) []T,
+	ruleKey func(T) [2]string,
+) []T {
 	extraCount := 0
 	for _, spec := range matchedGlobs {
-		extraCount += len(spec.HunkRules)
+		extraCount += len(specRules(spec))
 	}
 	if extraCount == 0 {
-		if len(baseHunk) == 0 {
+		if len(base) == 0 {
 			return nil
 		}
-		hOut := make([]PerfHunkRule, len(baseHunk))
-		copy(hOut, baseHunk)
-		return hOut
+		out := make([]T, len(base))
+		copy(out, base)
+		return out
 	}
 
-	hunkOut := make([]PerfHunkRule, len(baseHunk), len(baseHunk)+extraCount)
-	copy(hunkOut, baseHunk)
-	hunkSeen := make(map[[2]string]bool, len(baseHunk)+extraCount)
-	for _, r := range hunkOut {
-		hunkSeen[[2]string{r.Category, r.Reason}] = true
+	out := make([]T, len(base), len(base)+extraCount)
+	copy(out, base)
+	seen := make(map[[2]string]bool, len(base)+extraCount)
+	for _, r := range out {
+		seen[ruleKey(r)] = true
 	}
 	for _, spec := range matchedGlobs {
-		for _, r := range spec.HunkRules {
-			key := [2]string{r.Category, r.Reason}
-			if !hunkSeen[key] {
-				hunkSeen[key] = true
-				hunkOut = append(hunkOut, r)
+		for _, r := range specRules(spec) {
+			key := ruleKey(r)
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, r)
 			}
 		}
 	}
-	return hunkOut
+	return out
+}
+
+func collectHunkRules(ext string, matchedGlobs []LanguagePerfSpec) []PerfHunkRule {
+	return collectScopedRules(
+		extToHunkRules[ext],
+		matchedGlobs,
+		func(spec LanguagePerfSpec) []PerfHunkRule { return spec.HunkRules },
+		func(r PerfHunkRule) [2]string { return [2]string{r.Category, r.Reason} },
+	)
 }
 
 func collectPrescreenRules(ext string, matchedGlobs []LanguagePerfSpec) []PerfPrescreenRule {
-	basePre := extToPrescreenRules[ext]
-	extraCount := 0
-	for _, spec := range matchedGlobs {
-		extraCount += len(spec.PrescreenRules)
-	}
-	if extraCount == 0 {
-		if len(basePre) == 0 {
-			return nil
-		}
-		pOut := make([]PerfPrescreenRule, len(basePre))
-		copy(pOut, basePre)
-		return pOut
-	}
-
-	preOut := make([]PerfPrescreenRule, len(basePre), len(basePre)+extraCount)
-	copy(preOut, basePre)
-	preSeen := make(map[[2]string]bool, len(basePre)+extraCount)
-	for _, r := range preOut {
-		preSeen[[2]string{r.RuleID, r.Summary}] = true
-	}
-	for _, spec := range matchedGlobs {
-		for _, r := range spec.PrescreenRules {
-			key := [2]string{r.RuleID, r.Summary}
-			if !preSeen[key] {
-				preSeen[key] = true
-				preOut = append(preOut, r)
-			}
-		}
-	}
-	return preOut
+	return collectScopedRules(
+		extToPrescreenRules[ext],
+		matchedGlobs,
+		func(spec LanguagePerfSpec) []PerfPrescreenRule { return spec.PrescreenRules },
+		func(r PerfPrescreenRule) [2]string { return [2]string{r.RuleID, r.Summary} },
+	)
 }
 
 // RulesForPath returns `(hunkRules, prescreenRules)` scoped to relPath in O(1) for extensions,

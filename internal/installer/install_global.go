@@ -1015,17 +1015,25 @@ func harnessHasInstalledArtifacts(
 	return false, nil
 }
 
-// InstallGlobal installs (or cleanly uninstalls) StewardKit globally across selected harnesses.
-//
-//   - In `--mode copy` (or `--mode auto` without `--kit-root` / `STEWARDKIT_ROOT`): copies directly
-//     from the binary's embedded `stewardkit.KitAssets` (or from the validated on-disk `KitRoot`
-//     when explicitly provided).
-//   - In `--mode symlink`: requires a real on-disk kit root (via `--kit-root`, `STEWARDKIT_ROOT`,
-//     or checkout discovery) and fails cleanly if none is found rather than silently falling back.
-//   - Preserves dotfiles-symlinked parent directories while refusing leaf symlinks on global rules
-//     files and broken/cyclic symlink ancestors.
-//   - Never touches `~/.gemini/config/config.json` or any non-stewardkit user skills.
-func InstallGlobal(_ context.Context, opts InstallGlobalOptions) ([]InstallAction, error) {
+type globalInstallEnv struct {
+	mode            string
+	plat            string
+	home            string
+	lookupEnv       func(string) string
+	resolveOpts     config.ResolveOptions
+	explicitKitRoot string
+}
+
+type globalKitSource struct {
+	useEmbedded        bool
+	diskKitRoot        string
+	skillNames         []string
+	effectiveMode      string
+	embeddedPluginSnap map[string][]byte
+	embeddedSkillSnaps map[string]map[string][]byte
+}
+
+func resolveGlobalInstallEnv(opts InstallGlobalOptions) (*globalInstallEnv, error) {
 	mode := opts.Mode
 	if mode == "" {
 		mode = "auto"
@@ -1069,168 +1077,193 @@ func InstallGlobal(_ context.Context, opts InstallGlobalOptions) ([]InstallActio
 		home = resolved
 	}
 
-	resolveOpts := config.ResolveOptions{
-		HomeDir:  home,
-		Env:      opts.Env,
-		Platform: plat,
-	}
-
 	explicitKitRoot := strings.TrimSpace(opts.KitRoot)
 	if explicitKitRoot == "" {
 		explicitKitRoot = strings.TrimSpace(lookupEnv("STEWARDKIT_ROOT"))
 	}
 
-	if opts.Uninstall {
-		managedSet := make(map[string]bool, len(ManagedSkillNames)+4)
-		for _, name := range ManagedSkillNames {
+	return &globalInstallEnv{
+		mode:      mode,
+		plat:      plat,
+		home:      home,
+		lookupEnv: lookupEnv,
+		resolveOpts: config.ResolveOptions{
+			HomeDir:  home,
+			Env:      opts.Env,
+			Platform: plat,
+		},
+		explicitKitRoot: explicitKitRoot,
+	}, nil
+}
+
+func collectManagedUninstallSkills(env *globalInstallEnv) ([]string, error) {
+	managedSet := make(map[string]bool, len(ManagedSkillNames)+4)
+	for _, name := range ManagedSkillNames {
+		managedSet[name] = true
+	}
+	if embSkills, err := discoverEmbeddedKitSkills(stewardkit.KitAssets); err == nil {
+		for _, name := range embSkills {
 			managedSet[name] = true
 		}
-		if embSkills, err := discoverEmbeddedKitSkills(stewardkit.KitAssets); err == nil {
-			for _, name := range embSkills {
-				managedSet[name] = true
-			}
+	}
+	if env.explicitKitRoot != "" {
+		expanded, err := config.ExpandUser(env.explicitKitRoot)
+		if err != nil {
+			return nil, err
 		}
-		if explicitKitRoot != "" {
-			expanded, err := config.ExpandUser(explicitKitRoot)
-			if err != nil {
-				return nil, err
-			}
-			resolvedKit, err := fsutil.ResolveDirStrictCycles(expanded)
-			if err != nil {
-				return nil, err
-			}
-			if !IsKitRoot(resolvedKit) {
-				return nil, fmt.Errorf(
-					"%w: kit_root %s is not a valid stewardkit root (expected plugin.json, .claude-plugin/plugin.json, rules/AGENTS.md, and skills/ directory)",
-					fs.ErrNotExist,
-					resolvedKit,
-				)
-			}
-			diskSkills, err := discoverDiskKitSkills(resolvedKit)
-			if err != nil {
-				return nil, err
-			}
-			for _, name := range diskSkills {
-				managedSet[name] = true
-			}
-		} else {
-			if agSpec, ok := harnesses.Lookup("antigravity"); ok {
-				if agPaths, perr := harnesses.ResolveSpecPaths(agSpec, resolveOpts); perr == nil {
-					if pathIsExistingDir(agPaths.GlobalDir) {
-						if resolvedPlugin, rerr := fsutil.ResolveDirStrictCycles(agPaths.GlobalDir); rerr == nil && IsKitRoot(resolvedPlugin) {
-							if installedSkills, derr := discoverDiskKitSkills(resolvedPlugin); derr == nil {
-								for _, name := range installedSkills {
-									managedSet[name] = true
-								}
-							}
+		resolvedKit, err := fsutil.ResolveDirStrictCycles(expanded)
+		if err != nil {
+			return nil, err
+		}
+		if !IsKitRoot(resolvedKit) {
+			return nil, fmt.Errorf(
+				"%w: kit_root %s is not a valid stewardkit root (expected plugin.json, .claude-plugin/plugin.json, rules/AGENTS.md, and skills/ directory)",
+				fs.ErrNotExist,
+				resolvedKit,
+			)
+		}
+		diskSkills, err := discoverDiskKitSkills(resolvedKit)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range diskSkills {
+			managedSet[name] = true
+		}
+	} else if agSpec, ok := harnesses.Lookup("antigravity"); ok {
+		if agPaths, perr := harnesses.ResolveSpecPaths(agSpec, env.resolveOpts); perr == nil {
+			if pathIsExistingDir(agPaths.GlobalDir) {
+				if resolvedPlugin, rerr := fsutil.ResolveDirStrictCycles(agPaths.GlobalDir); rerr == nil && IsKitRoot(resolvedPlugin) {
+					if installedSkills, derr := discoverDiskKitSkills(resolvedPlugin); derr == nil {
+						for _, name := range installedSkills {
+							managedSet[name] = true
 						}
 					}
 				}
 			}
 		}
+	}
 
-		managedNames := make([]string, 0, len(managedSet))
-		for name := range managedSet {
-			managedNames = append(managedNames, name)
+	managedNames := make([]string, 0, len(managedSet))
+	for name := range managedSet {
+		managedNames = append(managedNames, name)
+	}
+	sort.Strings(managedNames)
+	return managedNames, nil
+}
+
+func resolveUninstallHarnesses(env *globalInstallEnv, opts InstallGlobalOptions, managedNames []string) ([]string, bool, error) {
+	if opts.Harnesses != nil {
+		selected, err := NormalizeHarnesses(opts.Harnesses)
+		return selected, false, err
+	}
+	if opts.InstallAll {
+		return slices.Clone(config.ValidHarnesses), false, nil
+	}
+
+	var selected []string
+	for _, h := range config.ValidHarnesses {
+		spec, ok := harnesses.Lookup(h)
+		if !ok {
+			continue
 		}
-		sort.Strings(managedNames)
-
-		var selected []string
-		var err error
-		if opts.Harnesses != nil {
-			selected, err = NormalizeHarnesses(opts.Harnesses)
-			if err != nil {
-				return nil, err
-			}
-		} else if opts.InstallAll {
-			selected = slices.Clone(config.ValidHarnesses)
-		} else {
-			for _, h := range config.ValidHarnesses {
-				spec, ok := harnesses.Lookup(h)
-				if !ok {
-					continue
-				}
-				paths, perr := harnesses.ResolveSpecPaths(spec, resolveOpts)
-				if perr != nil {
-					return nil, perr
-				}
-				hasArtifacts, herr := harnessHasInstalledArtifacts(spec, paths, managedNames)
-				if herr != nil {
-					return nil, herr
-				}
-				if hasArtifacts {
-					selected = append(selected, h)
-				}
-			}
-			if len(selected) == 0 {
-				return []InstallAction{{
-					Harness: "auto",
-					Action:  "skip",
-					Target:  home,
-					Detail:  "no stewardkit global installation found",
-				}}, nil
-			}
+		paths, perr := harnesses.ResolveSpecPaths(spec, env.resolveOpts)
+		if perr != nil {
+			return nil, false, perr
 		}
+		hasArtifacts, herr := harnessHasInstalledArtifacts(spec, paths, managedNames)
+		if herr != nil {
+			return nil, false, herr
+		}
+		if hasArtifacts {
+			selected = append(selected, h)
+		}
+	}
+	return selected, len(selected) == 0, nil
+}
 
-		actions := make([]InstallAction, 0, len(selected)*len(managedNames))
-		for _, h := range selected {
-			spec, ok := harnesses.Lookup(h)
-			if !ok {
-				continue
-			}
-			paths, err := harnesses.ResolveSpecPaths(spec, resolveOpts)
-			if err != nil {
-				return nil, err
-			}
-			if spec.GlobalKind == harnesses.GlobalKindPlugin {
-				act, err := uninstallEntry(h, paths.GlobalDir, opts.DryRun)
+func uninstallHarnessArtifacts(h string, env *globalInstallEnv, managedNames []string, dryRun bool) ([]InstallAction, error) {
+	spec, ok := harnesses.Lookup(h)
+	if !ok {
+		return nil, nil
+	}
+	paths, err := harnesses.ResolveSpecPaths(spec, env.resolveOpts)
+	if err != nil {
+		return nil, err
+	}
+
+	var actions []InstallAction
+	if spec.GlobalKind == harnesses.GlobalKindPlugin {
+		act, err := uninstallEntry(h, paths.GlobalDir, dryRun)
+		if err != nil {
+			return nil, err
+		}
+		actions = append(actions, act)
+	} else {
+		skillRoots := []string{paths.GlobalDir}
+		if paths.GlobalAltDir != "" && pathIsExistingDir(paths.GlobalAltDir) {
+			skillRoots = append(skillRoots, paths.GlobalAltDir)
+		}
+		for _, sroot := range skillRoots {
+			for _, skillName := range managedNames {
+				act, err := uninstallEntry(h, filepath.Join(sroot, skillName), dryRun)
 				if err != nil {
 					return nil, err
 				}
 				actions = append(actions, act)
-			} else {
-				skillRoots := []string{paths.GlobalDir}
-				if paths.GlobalAltDir != "" && pathIsExistingDir(paths.GlobalAltDir) {
-					skillRoots = append(skillRoots, paths.GlobalAltDir)
-				}
-				for _, sroot := range skillRoots {
-					for _, skillName := range managedNames {
-						act, err := uninstallEntry(h, filepath.Join(sroot, skillName), opts.DryRun)
-						if err != nil {
-							return nil, err
-						}
-						actions = append(actions, act)
-					}
-				}
-			}
-			if paths.GlobalRulesPath != "" {
-				hasRules, rerr := pathIsRegularOrSymlink(paths.GlobalRulesPath)
-				if rerr != nil {
-					return nil, rerr
-				}
-				if hasRules {
-					act, err := uninstallGlobalRuleFile(h, paths.GlobalRulesPath, opts.DryRun)
-					if err != nil {
-						return nil, err
-					}
-					actions = append(actions, act)
-				}
 			}
 		}
-		return actions, nil
 	}
 
-	// Non-uninstall path: resolve kit source (on-disk vs embedded KitAssets).
-	var (
-		useEmbedded   bool
-		diskKitRoot   string
-		skillNames    []string
-		effectiveMode string
-	)
+	if paths.GlobalRulesPath != "" {
+		hasRules, rerr := pathIsRegularOrSymlink(paths.GlobalRulesPath)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if hasRules {
+			act, err := uninstallGlobalRuleFile(h, paths.GlobalRulesPath, dryRun)
+			if err != nil {
+				return nil, err
+			}
+			actions = append(actions, act)
+		}
+	}
+	return actions, nil
+}
 
+func runGlobalUninstall(env *globalInstallEnv, opts InstallGlobalOptions) ([]InstallAction, error) {
+	managedNames, err := collectManagedUninstallSkills(env)
+	if err != nil {
+		return nil, err
+	}
+
+	selected, noInstallFound, err := resolveUninstallHarnesses(env, opts, managedNames)
+	if err != nil {
+		return nil, err
+	}
+	if noInstallFound {
+		return []InstallAction{{
+			Harness: "auto",
+			Action:  "skip",
+			Target:  env.home,
+			Detail:  "no stewardkit global installation found",
+		}}, nil
+	}
+
+	actions := make([]InstallAction, 0, len(selected)*len(managedNames))
+	for _, h := range selected {
+		hActions, err := uninstallHarnessArtifacts(h, env, managedNames, opts.DryRun)
+		if err != nil {
+			return nil, err
+		}
+		actions = append(actions, hActions...)
+	}
+	return actions, nil
+}
+
+func resolveGlobalKitSource(env *globalInstallEnv) (*globalKitSource, error) {
 	switch {
-	case explicitKitRoot != "":
-		expanded, err := config.ExpandUser(explicitKitRoot)
+	case env.explicitKitRoot != "":
+		expanded, err := config.ExpandUser(env.explicitKitRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -1248,13 +1281,15 @@ func InstallGlobal(_ context.Context, opts InstallGlobalOptions) ([]InstallActio
 		if len(skills) == 0 {
 			return nil, fmt.Errorf("%w: no skills with SKILL.md found under %s", fs.ErrNotExist, filepath.Join(kitPath, "skills"))
 		}
-		useEmbedded = false
-		diskKitRoot = kitPath
-		skillNames = skills
-		effectiveMode = mode
+		return &globalKitSource{
+			useEmbedded:   false,
+			diskKitRoot:   kitPath,
+			skillNames:    skills,
+			effectiveMode: env.mode,
+		}, nil
 
-	case mode == "symlink":
-		kitPath, err := FindKitRoot("", lookupEnv)
+	case env.mode == "symlink":
+		kitPath, err := FindKitRoot("", env.lookupEnv)
 		if err != nil {
 			return nil, fmt.Errorf(
 				"%w: --mode symlink requires a real on-disk stewardkit root "+
@@ -1269,10 +1304,12 @@ func InstallGlobal(_ context.Context, opts InstallGlobalOptions) ([]InstallActio
 		if len(skills) == 0 {
 			return nil, fmt.Errorf("%w: no skills with SKILL.md found under %s", fs.ErrNotExist, filepath.Join(kitPath, "skills"))
 		}
-		useEmbedded = false
-		diskKitRoot = kitPath
-		skillNames = skills
-		effectiveMode = "symlink"
+		return &globalKitSource{
+			useEmbedded:   false,
+			diskKitRoot:   kitPath,
+			skillNames:    skills,
+			effectiveMode: "symlink",
+		}, nil
 
 	default:
 		// --mode copy or --mode auto without explicit on-disk kit root: use embedded KitAssets.
@@ -1283,135 +1320,123 @@ func InstallGlobal(_ context.Context, opts InstallGlobalOptions) ([]InstallActio
 		if len(skills) == 0 {
 			return nil, fmt.Errorf("%w: no skills with SKILL.md found in embedded assets", fs.ErrNotExist)
 		}
-		useEmbedded = true
-		skillNames = skills
-		effectiveMode = "copy"
+		return &globalKitSource{
+			useEmbedded:   true,
+			skillNames:    skills,
+			effectiveMode: "copy",
+		}, nil
 	}
+}
 
-	var selected []string
+func (src *globalKitSource) loadEmbeddedSnapshots() error {
+	if !src.useEmbedded {
+		return nil
+	}
+	pluginSnap, err := snapshotEmbeddedSubtree(stewardkit.KitAssets, "", antigravityPluginAssets)
+	if err != nil {
+		return err
+	}
+	skillSnaps := make(map[string]map[string][]byte, len(src.skillNames))
+	for _, skillName := range src.skillNames {
+		snap, serr := snapshotEmbeddedSubtree(stewardkit.KitAssets, path.Join("skills", skillName), nil)
+		if serr != nil {
+			return serr
+		}
+		skillSnaps[skillName] = snap
+	}
+	src.embeddedPluginSnap = pluginSnap
+	src.embeddedSkillSnaps = skillSnaps
+	return nil
+}
+
+func resolveInstallHarnesses(env *globalInstallEnv, opts InstallGlobalOptions) ([]string, bool, error) {
 	if opts.Harnesses != nil {
-		var err error
-		selected, err = NormalizeHarnesses(opts.Harnesses)
-		if err != nil {
-			return nil, err
-		}
-	} else if opts.InstallAll {
-		selected = slices.Clone(config.ValidHarnesses)
-	} else {
-		var err error
-		selected, err = harnesses.DetectGlobalHarnesses(resolveOpts)
-		if err != nil {
-			return nil, err
-		}
-		if len(selected) == 0 {
-			return []InstallAction{{
-				Harness: "auto",
-				Action:  "skip",
-				Target:  home,
-				Detail:  "no supported harness directories detected; pass --harnesses <names> or --all",
-			}}, nil
-		}
+		selected, err := NormalizeHarnesses(opts.Harnesses)
+		return selected, false, err
+	}
+	if opts.InstallAll {
+		return slices.Clone(config.ValidHarnesses), false, nil
+	}
+	selected, err := harnesses.DetectGlobalHarnesses(env.resolveOpts)
+	if err != nil {
+		return nil, false, err
+	}
+	return selected, len(selected) == 0, nil
+}
+
+func installHarnessArtifacts(
+	h string,
+	env *globalInstallEnv,
+	src *globalKitSource,
+	opts InstallGlobalOptions,
+) ([]InstallAction, error) {
+	spec, ok := harnesses.Lookup(h)
+	if !ok {
+		return nil, nil
+	}
+	paths, err := harnesses.ResolveSpecPaths(spec, env.resolveOpts)
+	if err != nil {
+		return nil, err
 	}
 
-	// Pre-load embedded snapshots once when copying from embedded KitAssets.
-	var (
-		embeddedPluginSnap map[string][]byte
-		embeddedSkillSnaps map[string]map[string][]byte
-	)
-	if useEmbedded {
-		var err error
-		embeddedPluginSnap, err = snapshotEmbeddedSubtree(stewardkit.KitAssets, "", antigravityPluginAssets)
+	if spec.GlobalKind == harnesses.GlobalKindPlugin {
+		var act InstallAction
+		if src.useEmbedded {
+			act, err = installSnapshotCopy(
+				h,
+				src.embeddedPluginSnap,
+				paths.GlobalDir,
+				"embedded assets",
+				"",
+				opts.DryRun,
+			)
+		} else {
+			act, err = installDiskDirEntry(
+				h,
+				src.diskKitRoot,
+				paths.GlobalDir,
+				src.effectiveMode,
+				env.plat,
+				opts.DryRun,
+				antigravityPluginAssets,
+			)
+		}
 		if err != nil {
 			return nil, err
 		}
-		embeddedSkillSnaps = make(map[string]map[string][]byte, len(skillNames))
-		for _, skillName := range skillNames {
-			snap, serr := snapshotEmbeddedSubtree(stewardkit.KitAssets, path.Join("skills", skillName), nil)
-			if serr != nil {
-				return nil, serr
-			}
-			embeddedSkillSnaps[skillName] = snap
-		}
+		return []InstallAction{act}, nil
 	}
 
-	actions := make([]InstallAction, 0, len(selected)*len(skillNames))
-	for _, h := range selected {
-		spec, ok := harnesses.Lookup(h)
-		if !ok {
-			continue
-		}
-		paths, err := harnesses.ResolveSpecPaths(spec, resolveOpts)
-		if err != nil {
-			return nil, err
-		}
+	skillRoots := []string{paths.GlobalDir}
+	if paths.GlobalAltDir != "" && pathIsExistingDir(fsutil.RawParentDir(paths.GlobalAltDir)) {
+		skillRoots = append(skillRoots, paths.GlobalAltDir)
+	}
 
-		if spec.GlobalKind == harnesses.GlobalKindPlugin {
+	actions := make([]InstallAction, 0, len(skillRoots)*len(src.skillNames)+1)
+	for _, sroot := range skillRoots {
+		for _, skillName := range src.skillNames {
+			targetDir := filepath.Join(sroot, skillName)
 			var act InstallAction
-			if useEmbedded {
+			if src.useEmbedded {
 				act, err = installSnapshotCopy(
 					h,
-					embeddedPluginSnap,
-					paths.GlobalDir,
-					"embedded assets",
+					src.embeddedSkillSnaps[skillName],
+					targetDir,
+					"embedded assets/skills/"+skillName,
 					"",
 					opts.DryRun,
 				)
 			} else {
 				act, err = installDiskDirEntry(
 					h,
-					diskKitRoot,
-					paths.GlobalDir,
-					effectiveMode,
-					plat,
+					filepath.Join(src.diskKitRoot, "skills", skillName),
+					targetDir,
+					src.effectiveMode,
+					env.plat,
 					opts.DryRun,
-					antigravityPluginAssets,
+					nil,
 				)
 			}
-			if err != nil {
-				return nil, err
-			}
-			actions = append(actions, act)
-			continue
-		}
-
-		skillRoots := []string{paths.GlobalDir}
-		if paths.GlobalAltDir != "" && pathIsExistingDir(fsutil.RawParentDir(paths.GlobalAltDir)) {
-			skillRoots = append(skillRoots, paths.GlobalAltDir)
-		}
-
-		for _, sroot := range skillRoots {
-			for _, skillName := range skillNames {
-				targetDir := filepath.Join(sroot, skillName)
-				var act InstallAction
-				if useEmbedded {
-					act, err = installSnapshotCopy(
-						h,
-						embeddedSkillSnaps[skillName],
-						targetDir,
-						"embedded assets/skills/"+skillName,
-						"",
-						opts.DryRun,
-					)
-				} else {
-					act, err = installDiskDirEntry(
-						h,
-						filepath.Join(diskKitRoot, "skills", skillName),
-						targetDir,
-						effectiveMode,
-						plat,
-						opts.DryRun,
-						nil,
-					)
-				}
-				if err != nil {
-					return nil, err
-				}
-				actions = append(actions, act)
-			}
-		}
-
-		if opts.WithGlobalRules && paths.GlobalRulesPath != "" {
-			act, err := upsertGlobalRuleFile(h, paths.GlobalRulesPath, opts.DryRun)
 			if err != nil {
 				return nil, err
 			}
@@ -1419,5 +1444,64 @@ func InstallGlobal(_ context.Context, opts InstallGlobalOptions) ([]InstallActio
 		}
 	}
 
+	if opts.WithGlobalRules && paths.GlobalRulesPath != "" {
+		act, err := upsertGlobalRuleFile(h, paths.GlobalRulesPath, opts.DryRun)
+		if err != nil {
+			return nil, err
+		}
+		actions = append(actions, act)
+	}
+	return actions, nil
+}
+
+// InstallGlobal installs (or cleanly uninstalls) StewardKit globally across selected harnesses.
+//
+//   - In `--mode copy` (or `--mode auto` without `--kit-root` / `STEWARDKIT_ROOT`): copies directly
+//     from the binary's embedded `stewardkit.KitAssets` (or from the validated on-disk `KitRoot`
+//     when explicitly provided).
+//   - In `--mode symlink`: requires a real on-disk kit root (via `--kit-root`, `STEWARDKIT_ROOT`,
+//     or checkout discovery) and fails cleanly if none is found rather than silently falling back.
+//   - Preserves dotfiles-symlinked parent directories while refusing leaf symlinks on global rules
+//     files and broken/cyclic symlink ancestors.
+//   - Never touches `~/.gemini/config/config.json` or any non-stewardkit user skills.
+func InstallGlobal(_ context.Context, opts InstallGlobalOptions) ([]InstallAction, error) {
+	env, err := resolveGlobalInstallEnv(opts)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Uninstall {
+		return runGlobalUninstall(env, opts)
+	}
+
+	src, err := resolveGlobalKitSource(env)
+	if err != nil {
+		return nil, err
+	}
+
+	selected, noDetected, err := resolveInstallHarnesses(env, opts)
+	if err != nil {
+		return nil, err
+	}
+	if noDetected {
+		return []InstallAction{{
+			Harness: "auto",
+			Action:  "skip",
+			Target:  env.home,
+			Detail:  "no supported harness directories detected; pass --harnesses <names> or --all",
+		}}, nil
+	}
+
+	if err := src.loadEmbeddedSnapshots(); err != nil {
+		return nil, err
+	}
+
+	actions := make([]InstallAction, 0, len(selected)*len(src.skillNames))
+	for _, h := range selected {
+		hActions, err := installHarnessArtifacts(h, env, src, opts)
+		if err != nil {
+			return nil, err
+		}
+		actions = append(actions, hActions...)
+	}
 	return actions, nil
 }

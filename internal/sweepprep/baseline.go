@@ -617,86 +617,73 @@ func isIgnoredByCompiledGlobs(relFile, fname string, compiled []compiledIgnoreGl
 	return false
 }
 
-// PrepareBaselineSweep deterministically partitions tracked non-exempt files
-// into subsystem baseline sweep chunks respecting max_bytes, runs pre-sweep
-// checks, audit surface detection, specialist skill routing, optional tests,
-// and renders (and optionally writes) the Baseline Whole-Repo Sweep Bundle.
-func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOptions) (*BaselineSweepReport, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if len(opts.ScopePaths) > 0 {
-		return nil, &SweepPrepError{Msg: "cannot combine --baseline with --scope"}
-	}
-	maxBytes := defaultBaselineMaxByte
-	if opts.MaxBytes != nil {
-		maxBytes = *opts.MaxBytes
-	}
-	if maxBytes <= 0 {
-		return nil, &SweepPrepError{Msg: "max_bytes must be a positive integer"}
-	}
-	if opts.TestCmd != nil && !opts.RunTests {
-		return nil, &SweepPrepError{Msg: "--test-cmd requires --run-tests"}
-	}
-	testTimeout := defaultTestTimeoutSec
-	if opts.TestTimeout != nil {
-		testTimeout = *opts.TestTimeout
-	}
-	if testTimeout <= 0 {
-		return nil, &SweepPrepError{Msg: "test_timeout must be a positive integer"}
-	}
+type baselineGitAndChecks struct {
+	headSHA    string
+	branch     string
+	dirtyFiles []string
+	dirty      bool
+	checkList  []checks.CheckResult
+	testRun    *TestRunResult
+	ok         bool
+}
 
-	includeSkills := opts.IncludeSkills == nil || *opts.IncludeSkills
+type baselineFileWithSize struct {
+	relPath string
+	size    int
+}
 
-	resolvedHome, skillsHome, err := resolveSweepHomeDirs(opts.HomeDir, opts.SkillsHome)
-	if err != nil {
-		return nil, err
-	}
+type baselineFileInventory struct {
+	totalTrackedFiles     int
+	excludedFilesCount    int
+	totalBytes            int
+	bySubsystem           map[string][]baselineFileWithSize
+	symlinkTriggersByPath map[string][]string
+}
 
-	rootPre, err := resolveSweepRepoRoot(repoRoot)
-	if err != nil {
-		return nil, err
-	}
+type rawBaselineChunk struct {
+	subsystem  string
+	files      []string
+	totalBytes int
+	oversized  bool
+}
 
-	resolvedCfg, err := config.ResolveWithSources(ctx, rootPre, config.LoadOptions{
-		HomeDir: resolvedHome,
-	})
-	if err != nil {
-		return nil, err
-	}
-	cfg := resolvedCfg.Config
-	if cfg.Mode == config.ModeExcluded {
-		return nil, &SweepPrepError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
+type baselineEnrichedChunks struct {
+	chunks                     []BaselineChunk
+	securityAuditEnabled       bool
+	performanceAuditEnabled    bool
+	overallSecurityRequired    bool
+	overallPerformanceRequired bool
+	baselinePerfDomains        []string
+	routingCache               *skills.RoutingCache
+}
 
-	var validatedBaseRef *string
-	if opts.BaseRef != nil {
-		vb, berr := validateBaseRef(*opts.BaseRef, "base ref")
-		if berr != nil {
-			return nil, berr
-		}
-		validatedBaseRef = &vb
-	}
-	effectiveBase := cfg.Git.DefaultBranch
-	if validatedBaseRef != nil {
-		effectiveBase = *validatedBaseRef
-	}
+type baselineSimplifyResult struct {
+	report       *simplify.SimplifyReport
+	routing      *skills.DiffSkillRouting
+	scope        string
+	ownerCheckin bool
+}
 
-	root, gitToplevel, repoSubpath, scope, err := resolveRepoAndGitRoot(ctx, rootPre)
-	if err != nil {
-		return nil, err
-	}
-	caseInsensitive := isGitIgnorecase(ctx, gitToplevel)
-
+func resolveBaselineGitAndChecks(
+	ctx context.Context,
+	root string,
+	gitToplevel string,
+	scope string,
+	repoSubpath string,
+	caseInsensitive bool,
+	cfg *config.Config,
+	effectiveBase string,
+	validatedBaseRef *string,
+	opts BaselineOptions,
+	testTimeout int,
+) (baselineGitAndChecks, error) {
 	headRes, headErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
 	headSHA := strings.TrimSpace(headRes.Stdout)
 	if headErr != nil || headSHA == "" {
-		return nil, &SweepPrepError{Msg: "HEAD has no commits yet", Err: headErr}
+		return baselineGitAndChecks{}, &SweepPrepError{Msg: "HEAD has no commits yet", Err: headErr}
 	}
 	if !oidHexRE.MatchString(headSHA) {
-		return nil, &SweepPrepError{Msg: fmt.Sprintf("unexpected HEAD commit OID: %s", checkbar.PythonReprString(headSHA))}
+		return baselineGitAndChecks{}, &SweepPrepError{Msg: fmt.Sprintf("unexpected HEAD commit OID: %s", checkbar.PythonReprString(headSHA))}
 	}
 
 	branchRes, branchErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--abbrev-ref", "HEAD")
@@ -707,26 +694,17 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		}
 	}
 
-	statusRes, statusErr := gitutil.RunGit(
-		ctx,
-		gitToplevel,
-		"-c", "core.quotepath=false",
-		"status",
-		"--porcelain",
-		"-z",
-		"--",
-		scope,
-	)
+	statusOut, statusErr := runSweepPorcelainStatusZ(ctx, gitToplevel, scope, "")
 	if statusErr != nil {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
-			Err: statusErr,
-		}
+		return baselineGitAndChecks{}, statusErr
 	}
-	dirtyFiles := parsePorcelainZ(statusRes.Stdout, repoSubpath, caseInsensitive)
+	dirtyFiles := parsePorcelainZ(statusOut, repoSubpath, caseInsensitive)
 	dirty := len(dirtyFiles) > 0
 
-	var checkList []checks.CheckResult
+	var (
+		checkList []checks.CheckResult
+		err       error
+	)
 	if opts.SkipChecks {
 		checkList = []checks.CheckResult{}
 	} else {
@@ -744,7 +722,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 			validatedBaseRef,
 		)
 		if err != nil {
-			return nil, err
+			return baselineGitAndChecks{}, err
 		}
 	}
 
@@ -753,13 +731,31 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		var testCheck checks.CheckResult
 		testRun, testCheck, err = runOptInTests(ctx, root, cfg, opts.TestCmd, testTimeout)
 		if err != nil {
-			return nil, err
+			return baselineGitAndChecks{}, err
 		}
 		checkList = append(checkList, testCheck)
 	}
 
-	ok := !checks.HasFailures(checkList)
+	return baselineGitAndChecks{
+		headSHA:    headSHA,
+		branch:     branch,
+		dirtyFiles: dirtyFiles,
+		dirty:      dirty,
+		checkList:  checkList,
+		testRun:    testRun,
+		ok:         !checks.HasFailures(checkList),
+	}, nil
+}
 
+func collectBaselineTrackedFiles(
+	ctx context.Context,
+	root string,
+	gitToplevel string,
+	scope string,
+	repoSubpath string,
+	caseInsensitive bool,
+	cfg *config.Config,
+) (baselineFileInventory, error) {
 	lsRes, lsErr := gitutil.RunGit(
 		ctx,
 		gitToplevel,
@@ -771,29 +767,25 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		scope,
 	)
 	if lsErr != nil {
-		return nil, &SweepPrepError{
+		return baselineFileInventory{}, &SweepPrepError{
 			Msg: fmt.Sprintf("unable to list tracked files: %s", prescreens.FormatGitErrDetail(lsErr, lsRes.Stderr)),
 			Err: lsErr,
 		}
 	}
 
 	tracked := parseLsFilesStageZ(lsRes.Stdout, repoSubpath, caseInsensitive)
-	totalTrackedFiles := len(tracked)
 	exemptPatterns := prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
 	compiledIgnoreGlobs := compileIgnoreGlobs(cfg.Tests.IgnoreGlobs)
 
-	type fileWithSize struct {
-		relPath string
-		size    int
+	inv := baselineFileInventory{
+		totalTrackedFiles:     len(tracked),
+		bySubsystem:           make(map[string][]baselineFileWithSize),
+		symlinkTriggersByPath: make(map[string][]string),
 	}
-	excludedFilesCount := 0
-	bySubsystem := make(map[string][]fileWithSize)
-	symlinkTriggersByPath := make(map[string][]string)
-	totalBytes := 0
 
 	dirCache, openErr := newVerifiedDirRootCache(root, defaultMaxBaselineDirRoots)
 	if openErr != nil {
-		return nil, &SweepPrepError{
+		return baselineFileInventory{}, &SweepPrepError{
 			Msg: fmt.Sprintf("unable to open repository root %s: %v", root, openErr),
 			Err: openErr,
 		}
@@ -806,7 +798,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		posixName := path.Base(relPath)
 		isPolicyFile := nonExemptPolicyFilenames[strings.ToLower(posixName)]
 		if prescreens.IsPathExempt(relPath, exemptPatterns) || (!isPolicyFile && isIgnoredByCompiledGlobs(relPath, posixName, compiledIgnoreGlobs)) {
-			excludedFilesCount++
+			inv.excludedFilesCount++
 			continue
 		}
 
@@ -817,7 +809,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 
 		var size int
 		if gitMode == "120000" {
-			symlinkTriggersByPath[relPath] = append(symlinkTriggersByPath[relPath], "tracked git symlink (mode 120000)")
+			inv.symlinkTriggersByPath[relPath] = append(inv.symlinkTriggersByPath[relPath], "tracked git symlink (mode 120000)")
 			size = 0
 		} else {
 			fileSize, status := dirCache.inspectFile(relPath)
@@ -825,10 +817,10 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 			case baselineInspectRegular:
 				size = fileSize
 			case baselineInspectIntermediateSymlink:
-				symlinkTriggersByPath[relPath] = append(symlinkTriggersByPath[relPath], "working tree path traverses or is a symlink/junction")
+				inv.symlinkTriggersByPath[relPath] = append(inv.symlinkTriggersByPath[relPath], "working tree path traverses or is a symlink/junction")
 				size = 0
 			case baselineInspectLeafSymlink:
-				symlinkTriggersByPath[relPath] = append(symlinkTriggersByPath[relPath], "working tree path is a symlink or junction")
+				inv.symlinkTriggersByPath[relPath] = append(inv.symlinkTriggersByPath[relPath], "working tree path is a symlink or junction")
 				size = 0
 			default:
 				continue
@@ -836,37 +828,14 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		}
 
 		subsystem := baselineSubsystemKey(relPath)
-		bySubsystem[subsystem] = append(bySubsystem[subsystem], fileWithSize{relPath: relPath, size: size})
-		totalBytes += size
+		inv.bySubsystem[subsystem] = append(inv.bySubsystem[subsystem], baselineFileWithSize{relPath: relPath, size: size})
+		inv.totalBytes += size
 	}
-	dirCache.close()
+	return inv, nil
+}
 
-	var (
-		inventory *skills.SkillsInventory
-		liveCtx   *skills.RepoContextPacket
-	)
-	if includeSkills {
-		liveCtx, err = skills.InspectRepoContext(ctx, root, cfg, skills.TailorContextOptions{})
-		if err != nil {
-			return nil, err
-		}
-		inventory, err = skills.DiscoverSkills(ctx, skills.DiscoverOptions{
-			RepoRoot:       root,
-			HomeDir:        skillsHome,
-			IncludeManaged: false,
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	type rawChunk struct {
-		subsystem  string
-		files      []string
-		totalBytes int
-		oversized  bool
-	}
-	var rawChunks []rawChunk
+func partitionBaselineChunks(bySubsystem map[string][]baselineFileWithSize, maxBytes int) []rawBaselineChunk {
+	var rawChunks []rawBaselineChunk
 
 	subsystems := make([]string, 0, len(bySubsystem))
 	for sub := range bySubsystem {
@@ -883,7 +852,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		for _, entry := range entries {
 			if entry.size > maxBytes {
 				if len(curFiles) > 0 {
-					rawChunks = append(rawChunks, rawChunk{
+					rawChunks = append(rawChunks, rawBaselineChunk{
 						subsystem:  subsystem,
 						files:      curFiles,
 						totalBytes: curBytes,
@@ -892,7 +861,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 					curFiles = nil
 					curBytes = 0
 				}
-				rawChunks = append(rawChunks, rawChunk{
+				rawChunks = append(rawChunks, rawBaselineChunk{
 					subsystem:  subsystem,
 					files:      []string{entry.relPath},
 					totalBytes: entry.size,
@@ -901,7 +870,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 				continue
 			}
 			if len(curFiles) > 0 && curBytes+entry.size > maxBytes {
-				rawChunks = append(rawChunks, rawChunk{
+				rawChunks = append(rawChunks, rawBaselineChunk{
 					subsystem:  subsystem,
 					files:      curFiles,
 					totalBytes: curBytes,
@@ -915,7 +884,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 			}
 		}
 		if len(curFiles) > 0 {
-			rawChunks = append(rawChunks, rawChunk{
+			rawChunks = append(rawChunks, rawBaselineChunk{
 				subsystem:  subsystem,
 				files:      curFiles,
 				totalBytes: curBytes,
@@ -923,7 +892,19 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 			})
 		}
 	}
+	return rawChunks
+}
 
+func enrichBaselineChunksAndAudits(
+	root string,
+	cfg *config.Config,
+	skillsHome string,
+	rawChunks []rawBaselineChunk,
+	symlinkTriggersByPath map[string][]string,
+	inventory *skills.SkillsInventory,
+	liveCtx *skills.RepoContextPacket,
+	opts BaselineOptions,
+) (baselineEnrichedChunks, error) {
 	securityAuditEnabled := cfg.Bar.SecurityAudit
 	performanceAuditEnabled := cfg.Bar.PerformanceAudit
 
@@ -982,7 +963,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 				Cache:                routingCache,
 			})
 			if merr != nil {
-				return nil, merr
+				return baselineEnrichedChunks{}, merr
 			}
 			chunkRouting = &routing
 		}
@@ -1021,68 +1002,196 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		}
 	}
 
+	return baselineEnrichedChunks{
+		chunks:                     chunks,
+		securityAuditEnabled:       securityAuditEnabled,
+		performanceAuditEnabled:    performanceAuditEnabled,
+		overallSecurityRequired:    overallSecurityRequired,
+		overallPerformanceRequired: overallPerformanceRequired,
+		baselinePerfDomains:        baselinePerfDomains,
+		routingCache:               routingCache,
+	}, nil
+}
+
+func runBaselineSimplifyPhase(
+	root string,
+	cfg *config.Config,
+	caseInsensitive bool,
+	validatedBaseRef *string,
+	skillsHome string,
+	inventory *skills.SkillsInventory,
+	liveCtx *skills.RepoContextPacket,
+	routingCache *skills.RoutingCache,
+	opts BaselineOptions,
+) (baselineSimplifyResult, error) {
+	if !opts.Simplify {
+		return baselineSimplifyResult{}, nil
+	}
+
+	res := baselineSimplifyResult{
+		scope:        simplify.ScopeBaseline,
+		ownerCheckin: true,
+	}
+	var err error
+	res.report, err = runSimplifyAnalysis(root, simplify.ScopeBaseline, nil, cfg, caseInsensitive)
+	if err != nil {
+		return baselineSimplifyResult{}, err
+	}
+	if inventory != nil {
+		var baseForBrief *string
+		if validatedBaseRef != nil {
+			baseForBrief = skills.String(*validatedBaseRef)
+		}
+		res.routing, err = routeSimplifySpecialists(
+			res.report.ScannedFiles,
+			inventory,
+			root,
+			cfg,
+			liveCtx,
+			baseForBrief,
+			skillsHome,
+			opts.CacheDirOverride,
+			opts.Now,
+			routingCache,
+		)
+		if err != nil {
+			return baselineSimplifyResult{}, err
+		}
+	}
+	return res, nil
+}
+
+// PrepareBaselineSweep deterministically partitions tracked non-exempt files
+// into subsystem baseline sweep chunks respecting max_bytes, runs pre-sweep
+// checks, audit surface detection, specialist skill routing, optional tests,
+// and renders (and optionally writes) the Baseline Whole-Repo Sweep Bundle.
+func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOptions) (*BaselineSweepReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(opts.ScopePaths) > 0 {
+		return nil, &SweepPrepError{Msg: "cannot combine --baseline with --scope"}
+	}
+	maxBytes := defaultBaselineMaxByte
+	if opts.MaxBytes != nil {
+		maxBytes = *opts.MaxBytes
+	}
+	if maxBytes <= 0 {
+		return nil, &SweepPrepError{Msg: "max_bytes must be a positive integer"}
+	}
+	if opts.TestCmd != nil && !opts.RunTests {
+		return nil, &SweepPrepError{Msg: "--test-cmd requires --run-tests"}
+	}
+	testTimeout := defaultTestTimeoutSec
+	if opts.TestTimeout != nil {
+		testTimeout = *opts.TestTimeout
+	}
+	if testTimeout <= 0 {
+		return nil, &SweepPrepError{Msg: "test_timeout must be a positive integer"}
+	}
+
+	includeSkills := opts.IncludeSkills == nil || *opts.IncludeSkills
+
+	resolvedHome, skillsHome, err := resolveSweepHomeDirs(opts.HomeDir, opts.SkillsHome)
+	if err != nil {
+		return nil, err
+	}
+
+	rootPre, err := resolveSweepRepoRoot(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	cfg, err := loadSweepConfig(ctx, rootPre, resolvedHome)
+	if err != nil {
+		return nil, err
+	}
+
+	var validatedBaseRef *string
+	if opts.BaseRef != nil {
+		vb, berr := validateBaseRef(*opts.BaseRef, "base ref")
+		if berr != nil {
+			return nil, berr
+		}
+		validatedBaseRef = &vb
+	}
+	effectiveBase := cfg.Git.DefaultBranch
+	if validatedBaseRef != nil {
+		effectiveBase = *validatedBaseRef
+	}
+
+	root, gitToplevel, repoSubpath, scope, err := resolveRepoAndGitRoot(ctx, rootPre)
+	if err != nil {
+		return nil, err
+	}
+	caseInsensitive := checkbar.IsGitIgnorecase(ctx, gitToplevel)
+
+	gitChecks, err := resolveBaselineGitAndChecks(ctx, root, gitToplevel, scope, repoSubpath, caseInsensitive, cfg, effectiveBase, validatedBaseRef, opts, testTimeout)
+	if err != nil {
+		return nil, err
+	}
+
+	fileInv, err := collectBaselineTrackedFiles(ctx, root, gitToplevel, scope, repoSubpath, caseInsensitive, cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	var (
-		simplifyReport  *simplify.SimplifyReport
-		simplifyRouting *skills.DiffSkillRouting
-		simplifyScope   string
-		ownerCheckin    bool
+		inventory *skills.SkillsInventory
+		liveCtx   *skills.RepoContextPacket
 	)
-	if opts.Simplify {
-		simplifyScope = simplify.ScopeBaseline
-		ownerCheckin = true
-		simplifyReport, err = runSimplifyAnalysis(root, simplify.ScopeBaseline, nil, cfg, caseInsensitive)
+	if includeSkills {
+		liveCtx, err = skills.InspectRepoContext(ctx, root, cfg, skills.TailorContextOptions{})
 		if err != nil {
 			return nil, err
 		}
-		if inventory != nil {
-			var baseForBrief *string
-			if validatedBaseRef != nil {
-				baseForBrief = skills.String(*validatedBaseRef)
-			}
-			simplifyRouting, err = routeSimplifySpecialists(
-				simplifyReport.ScannedFiles,
-				inventory,
-				root,
-				cfg,
-				liveCtx,
-				baseForBrief,
-				skillsHome,
-				opts.CacheDirOverride,
-				opts.Now,
-				routingCache,
-			)
-			if err != nil {
-				return nil, err
-			}
+		inventory, err = skills.DiscoverSkills(ctx, skills.DiscoverOptions{
+			RepoRoot:       root,
+			HomeDir:        skillsHome,
+			IncludeManaged: false,
+		})
+		if err != nil {
+			return nil, err
 		}
+	}
+
+	rawChunks := partitionBaselineChunks(fileInv.bySubsystem, maxBytes)
+	enriched, err := enrichBaselineChunksAndAudits(root, cfg, skillsHome, rawChunks, fileInv.symlinkTriggersByPath, inventory, liveCtx, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	simp, err := runBaselineSimplifyPhase(root, cfg, caseInsensitive, validatedBaseRef, skillsHome, inventory, liveCtx, enriched.routingCache, opts)
+	if err != nil {
+		return nil, err
 	}
 
 	bundleMarkdown := RenderBaselineBundle(BaselineRenderInput{
 		Mode:                     cfg.Mode,
 		Profile:                  cfg.Profile,
-		Branch:                   branch,
-		HeadSHA:                  headSHA,
-		Dirty:                    dirty,
-		DirtyFiles:               dirtyFiles,
-		Checks:                   checkList,
+		Branch:                   gitChecks.branch,
+		HeadSHA:                  gitChecks.headSHA,
+		Dirty:                    gitChecks.dirty,
+		DirtyFiles:               gitChecks.dirtyFiles,
+		Checks:                   gitChecks.checkList,
 		SkipChecks:               opts.SkipChecks,
-		TotalTrackedFiles:        totalTrackedFiles,
-		ExcludedFilesCount:       excludedFilesCount,
-		TotalBytes:               totalBytes,
+		TotalTrackedFiles:        fileInv.totalTrackedFiles,
+		ExcludedFilesCount:       fileInv.excludedFilesCount,
+		TotalBytes:               fileInv.totalBytes,
 		MaxBytes:                 maxBytes,
-		Chunks:                   chunks,
-		SecurityAuditRequired:    overallSecurityRequired,
-		TestRun:                  testRun,
-		SecurityAuditEnabled:     securityAuditEnabled,
-		PerformanceAuditEnabled:  performanceAuditEnabled,
-		PerformanceAuditRequired: overallPerformanceRequired,
+		Chunks:                   enriched.chunks,
+		SecurityAuditRequired:    enriched.overallSecurityRequired,
+		TestRun:                  gitChecks.testRun,
+		SecurityAuditEnabled:     enriched.securityAuditEnabled,
+		PerformanceAuditEnabled:  enriched.performanceAuditEnabled,
+		PerformanceAuditRequired: enriched.overallPerformanceRequired,
 		OrchestrationMode:        cfg.OrchestrationMode,
 		LiveRepoContext:          liveCtx,
 		SimplifyMode:             opts.Simplify,
-		SimplifyScope:            simplifyScope,
-		OwnerCheckinRequired:     ownerCheckin,
-		SimplifyReport:           simplifyReport,
-		SpecialistRouting:        simplifyRouting,
+		SimplifyScope:            simp.scope,
+		OwnerCheckinRequired:     simp.ownerCheckin,
+		SimplifyReport:           simp.report,
+		SpecialistRouting:        simp.routing,
 	})
 
 	var bundlePath *string
@@ -1095,36 +1204,36 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 	}
 
 	return &BaselineSweepReport{
-		OK:                       ok,
+		OK:                       gitChecks.ok,
 		Mode:                     cfg.Mode,
 		RepoRoot:                 root,
 		GitToplevel:              gitToplevel,
-		Branch:                   branch,
-		HeadSHA:                  headSHA,
-		Dirty:                    dirty,
-		DirtyFiles:               dirtyFiles,
-		Checks:                   checkList,
-		TotalTrackedFiles:        totalTrackedFiles,
-		ExcludedFilesCount:       excludedFilesCount,
-		TotalBytes:               totalBytes,
+		Branch:                   gitChecks.branch,
+		HeadSHA:                  gitChecks.headSHA,
+		Dirty:                    gitChecks.dirty,
+		DirtyFiles:               gitChecks.dirtyFiles,
+		Checks:                   gitChecks.checkList,
+		TotalTrackedFiles:        fileInv.totalTrackedFiles,
+		ExcludedFilesCount:       fileInv.excludedFilesCount,
+		TotalBytes:               fileInv.totalBytes,
 		MaxBytes:                 maxBytes,
-		Chunks:                   chunks,
-		SecurityAuditRequired:    overallSecurityRequired,
+		Chunks:                   enriched.chunks,
+		SecurityAuditRequired:    enriched.overallSecurityRequired,
 		BundleMarkdown:           bundleMarkdown,
 		BundlePath:               bundlePath,
-		TestRun:                  testRun,
-		SecurityAuditEnabled:     securityAuditEnabled,
-		PerformanceAuditEnabled:  performanceAuditEnabled,
-		PerformanceAuditRequired: overallPerformanceRequired,
-		PerformanceDomains:       baselinePerfDomains,
+		TestRun:                  gitChecks.testRun,
+		SecurityAuditEnabled:     enriched.securityAuditEnabled,
+		PerformanceAuditEnabled:  enriched.performanceAuditEnabled,
+		PerformanceAuditRequired: enriched.overallPerformanceRequired,
+		PerformanceDomains:       enriched.baselinePerfDomains,
 		OrchestrationMode:        cfg.OrchestrationMode,
 		LiveRepoContext:          liveCtx,
 		SimplifyMode:             opts.Simplify,
-		SimplifyScope:            simplifyScope,
+		SimplifyScope:            simp.scope,
 		SimplifyScopePaths:       []string{},
-		OwnerCheckinRequired:     ownerCheckin,
-		SimplifyReport:           simplifyReport,
-		SpecialistRouting:        simplifyRouting,
+		OwnerCheckinRequired:     simp.ownerCheckin,
+		SimplifyReport:           simp.report,
+		SpecialistRouting:        simp.routing,
 	}, nil
 }
 

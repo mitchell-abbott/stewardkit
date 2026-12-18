@@ -25,6 +25,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
 
 const (
@@ -788,37 +789,11 @@ func checkPRCIChecks(
 }
 
 func validateDeliveryGitRef(ref, label string) (string, error) {
-	if err := gitutil.ValidateGitRef(ref); err != nil {
-		if ref == "" {
-			return "", &DeliveryError{Msg: fmt.Sprintf("%s must be a non-empty git ref", label), Err: err}
-		}
-		if strings.HasPrefix(ref, "-") {
-			return "", &DeliveryError{
-				Msg: fmt.Sprintf("invalid %s %s: must not start with '-'", label, checkbar.PythonReprString(ref)),
-				Err: err,
-			}
-		}
-		return "", &DeliveryError{
-			Msg: fmt.Sprintf("invalid %s %s: must not contain whitespace or control characters", label, checkbar.PythonReprString(ref)),
-			Err: err,
-		}
-	}
-	return ref, nil
-}
-
-func isGitIgnorecase(ctx context.Context, gitToplevel string) bool {
-	res, err := gitutil.RunGit(ctx, gitToplevel, "config", "--bool", "--get", "core.ignorecase")
+	validRef, err := checkbar.ValidateLabeledGitRef(ref, label)
 	if err != nil {
-		return runtime.GOOS == "windows"
+		return "", &DeliveryError{Msg: err.Error(), Err: err}
 	}
-	switch strings.ToLower(strings.TrimSpace(res.Stdout)) {
-	case "true":
-		return true
-	case "false":
-		return false
-	default:
-		return runtime.GOOS == "windows"
-	}
+	return validRef, nil
 }
 
 func parsePorcelainZ(raw, repoSubpath string, caseInsensitive bool) []string {
@@ -860,36 +835,20 @@ func parseDiffNameStatusZ(raw string) []diffNameStatusEntry {
 	if raw == "" {
 		return nil
 	}
-	tokens := strings.Split(raw, "\x00")
 	var entries []diffNameStatusEntry
-	idx := 0
-	total := len(tokens)
-	for idx < total {
-		status := tokens[idx]
-		idx++
-		if status == "" {
-			continue
-		}
-		if status[0] == 'R' || status[0] == 'C' {
-			if idx+1 >= total {
-				break
-			}
+	skills.ForEachDiffNameStatusZEntry(raw, func(_, pathA, pathB string, isRenameOrCopy bool) {
+		if isRenameOrCopy {
 			entries = append(entries, diffNameStatusEntry{
 				isRenameOrCopy: true,
-				oldGit:         tokens[idx],
-				gitPath:        tokens[idx+1],
+				oldGit:         pathA,
+				gitPath:        pathB,
 			})
-			idx += 2
-		} else {
-			if idx >= total {
-				break
-			}
-			entries = append(entries, diffNameStatusEntry{
-				gitPath: tokens[idx],
-			})
-			idx++
+			return
 		}
-	}
+		entries = append(entries, diffNameStatusEntry{
+			gitPath: pathA,
+		})
+	})
 	return entries
 }
 
@@ -1030,13 +989,9 @@ func partitionDiffEntries(entries []diffNameStatusEntry, repoSubpath string, exe
 }
 
 func checkDeliveryProtectedFiles(
+	ctx context.Context,
 	cfg *config.Config,
-	repoSubpath string,
-	effectiveBase string,
-	hasWorktreeChanges bool,
-	loadDiffEntries func(errPrefix string) ([]diffNameStatusEntry, error),
-	loadWorktreeChangedPaths func() ([]string, error),
-	caseInsensitive bool,
+	gitCtx *deliveryGitContext,
 	allowProtected bool,
 ) (checks.CheckResult, error) {
 	if cfg.Mode != config.ModeProject {
@@ -1058,18 +1013,18 @@ func checkDeliveryProtectedFiles(
 	changedPaths := make(map[string]bool)
 
 	// 1. Committed diff merge-base..HEAD (shared with runDeliveryPrescreens)
-	diffEntries, diffErr := loadDiffEntries(fmt.Sprintf("unable to inspect git diff against %s", checkbar.PythonReprString(effectiveBase)))
+	diffEntries, diffErr := gitCtx.loadDiffEntries(ctx, fmt.Sprintf("unable to inspect git diff against %s", checkbar.PythonReprString(gitCtx.effectiveBase)))
 	if diffErr != nil {
 		return checks.CheckResult{}, diffErr
 	}
-	for _, rel := range changedPathsFromDiffEntries(diffEntries, repoSubpath, caseInsensitive) {
+	for _, rel := range changedPathsFromDiffEntries(diffEntries, gitCtx.repoSubpath, gitCtx.caseInsensitive) {
 		changedPaths[rel] = true
 	}
 
 	// 2. Staged index and working tree (including all untracked files inside dirs).
 	// Skip when the working tree status check already proved there are zero dirty/untracked paths.
-	if hasWorktreeChanges {
-		wtPaths, wtErr := loadWorktreeChangedPaths()
+	if gitCtx.hasWorktreeChanges {
+		wtPaths, wtErr := gitCtx.loadWorktreeChangedPaths(ctx)
 		if wtErr != nil {
 			return checks.CheckResult{}, wtErr
 		}
@@ -1080,7 +1035,7 @@ func checkDeliveryProtectedFiles(
 
 	var violations []string
 	for rel := range changedPaths {
-		if isPathProtected(rel, protectedPatterns, caseInsensitive) {
+		if isPathProtected(rel, protectedPatterns, gitCtx.caseInsensitive) {
 			violations = append(violations, rel)
 		}
 	}
@@ -1207,24 +1162,16 @@ func checkDeliveryNoTestFigures(root string, cfg *config.Config) checks.CheckRes
 
 func runDeliveryPrescreens(
 	ctx context.Context,
-	root string,
-	gitToplevel string,
-	scope string,
-	repoSubpath string,
-	diffBase string,
-	headSHA string,
-	loadDiffEntries func(errPrefix string) ([]diffNameStatusEntry, error),
+	cfg *config.Config,
+	gitCtx *deliveryGitContext,
 	exemptPatterns []string,
-	caseInsensitive bool,
-	includePerfPrescreen bool,
-	simplifyCfg config.SimplifyConfig,
 ) ([]checks.CheckResult, []prescreens.PrescreenFinding, error) {
-	diffRange := diffBase + ".." + headSHA
-	diffEntries, nsErr := loadDiffEntries("unable to list git diff paths for prescreens")
+	diffRange := gitCtx.diffBase + ".." + gitCtx.headSHA
+	diffEntries, nsErr := gitCtx.loadDiffEntries(ctx, "unable to list git diff paths for prescreens")
 	if nsErr != nil {
 		return nil, nil, nsErr
 	}
-	reviewableRel, exemptGit := partitionDiffEntries(diffEntries, repoSubpath, exemptPatterns, caseInsensitive)
+	reviewableRel, exemptGit := partitionDiffEntries(diffEntries, gitCtx.repoSubpath, exemptPatterns, gitCtx.caseInsensitive)
 
 	diffText := ""
 	if len(reviewableRel) > 0 {
@@ -1238,12 +1185,12 @@ func runDeliveryPrescreens(
 			"--dst-prefix=b/",
 			diffRange,
 			"--",
-			scope,
+			gitCtx.scope,
 		}
 		for _, p := range exemptGit {
 			diffArgs = append(diffArgs, ":(exclude,literal)"+p)
 		}
-		diffRes, diffErr := gitutil.RunGit(ctx, gitToplevel, diffArgs...)
+		diffRes, diffErr := gitutil.RunGit(ctx, gitCtx.gitToplevel, diffArgs...)
 		if diffErr != nil {
 			return nil, nil, &DeliveryError{
 				Msg: fmt.Sprintf("unable to generate git diff for prescreens: %s", prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
@@ -1253,116 +1200,72 @@ func runDeliveryPrescreens(
 		diffText = diffRes.Stdout
 	}
 
-	psReport := prescreens.RunStaticPrescreens(root, prescreens.Options{
+	psReport := prescreens.RunStaticPrescreens(gitCtx.root, prescreens.Options{
 		DiffText:               diffText,
 		ChangedPaths:           reviewableRel,
-		RepoSubpath:            repoSubpath,
-		CaseInsensitiveSubpath: caseInsensitive,
+		RepoSubpath:            gitCtx.repoSubpath,
+		CaseInsensitiveSubpath: gitCtx.caseInsensitive,
 		ExemptPatterns:         exemptPatterns,
-		EnablePerfPrescreen:    prescreens.Bool(includePerfPrescreen),
-		EnableDedupPrescreen:   prescreens.Bool(simplifyCfg.DedupPrescreen),
-		DedupMinLines:          simplifyCfg.MinLines,
-		DedupTestMinLines:      simplifyCfg.TestMinLines,
-		DedupMinTokens:         simplifyCfg.MinTokens,
-		DedupIgnoreGlobs:       simplifyCfg.IgnoreGlobs,
+		EnablePerfPrescreen:    prescreens.Bool(cfg.Bar.PerformanceAudit),
+		EnableDedupPrescreen:   prescreens.Bool(cfg.Simplify.DedupPrescreen),
+		DedupMinLines:          cfg.Simplify.MinLines,
+		DedupTestMinLines:      cfg.Simplify.TestMinLines,
+		DedupMinTokens:         cfg.Simplify.MinTokens,
+		DedupIgnoreGlobs:       cfg.Simplify.IgnoreGlobs,
 	})
 	return psReport.Checks, psReport.Findings, nil
 }
 
 func resolveExistingDeliveryDir(expandedPath, displayPath, kind, statErrVerb string) (string, error) {
-	resolved, err := fsutil.ResolvePathStrictCycles(expandedPath)
+	resolved, err := checkbar.ResolveExistingDir(expandedPath, displayPath, kind, statErrVerb)
 	if err != nil {
-		return "", &DeliveryError{
-			Msg: fmt.Sprintf("unable to resolve %s directory %s: %v", kind, displayPath, err),
-			Err: err,
-		}
-	}
-	info, statErr := os.Stat(resolved)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return "", &DeliveryError{
-				Msg: fmt.Sprintf("%s directory does not exist: %s", kind, displayPath),
-				Err: statErr,
-			}
-		}
-		return "", &DeliveryError{
-			Msg: fmt.Sprintf("unable to %s %s directory %s: %v", statErrVerb, kind, displayPath, statErr),
-			Err: statErr,
-		}
-	}
-	if !info.IsDir() {
-		return "", &DeliveryError{
-			Msg: fmt.Sprintf("%s path is not a directory: %s", kind, resolved),
-		}
+		return "", &DeliveryError{Msg: err.Error(), Err: err}
 	}
 	return resolved, nil
 }
 
 func resolveDeliveryRepoRoot(repoRoot string) (string, error) {
-	expandedRepo, err := config.ExpandUser(repoRoot)
+	root, err := checkbar.ResolveRepoRoot(repoRoot)
 	if err != nil {
-		return "", &DeliveryError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
+		return "", &DeliveryError{Msg: err.Error(), Err: err}
 	}
-	return resolveExistingDeliveryDir(expandedRepo, repoRoot, "repository", "resolve")
+	return root, nil
 }
 
 func resolveDeliveryHomeDir(homeDir string) (string, error) {
-	if homeDir == "" {
-		return "", nil
-	}
-	expandedHome, err := config.ExpandUser(homeDir)
+	resolvedHome, err := config.ResolveOptionalHomeDir(homeDir)
 	if err != nil {
-		return "", &DeliveryError{
-			Msg: fmt.Sprintf("unable to resolve home directory %s: %v", homeDir, err),
-			Err: err,
-		}
-	}
-	resolvedHome, err := fsutil.ResolvePathStrictCycles(expandedHome)
-	if err != nil {
-		return "", &DeliveryError{
-			Msg: fmt.Sprintf("unable to resolve home directory %s: %v", homeDir, err),
-			Err: err,
-		}
+		return "", &DeliveryError{Msg: err.Error(), Err: err}
 	}
 	return resolvedHome, nil
 }
 
-// CheckDelivery runs deterministic Step 6 pre-delivery gates for repoRoot in
-// exact canonical order across Project Mode, Global Mode, and Excluded Mode.
-func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (*DeliveryCheckReport, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+type deliveryGitContext struct {
+	root               string
+	gitToplevel        string
+	repoSubpath        string
+	effectiveBase      string
+	headSHA            string
+	diffBase           string
+	branch             string
+	caseInsensitive    bool
+	scope              string
+	dirtyFiles         []string
+	dirty              bool
+	hasWorktreeChanges bool
 
-	root, err := resolveDeliveryRepoRoot(repoRoot)
-	if err != nil {
-		return nil, err
-	}
+	diffEntries           []diffNameStatusEntry
+	diffEntriesLoaded     bool
+	worktreeChangedPaths  []string
+	worktreeChangedLoaded bool
+}
 
-	resolvedHome, err := resolveDeliveryHomeDir(opts.HomeDir)
-	if err != nil {
-		return nil, err
-	}
-
-	loadOpts := config.LoadOptions{
-		HomeDir:  resolvedHome,
-		Env:      opts.Env,
-		Platform: opts.Platform,
-	}
-	resolvedCfg, err := config.ResolveWithSources(ctx, root, loadOpts)
-	if err != nil {
-		return nil, err
-	}
-	cfg := resolvedCfg.Config
-	if cfg.Mode == config.ModeExcluded {
-		return nil, &DeliveryError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-
+func resolveDeliveryGitContext(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	baseRefOverride *string,
+) (*deliveryGitContext, error) {
 	topRes, topErr := gitutil.RunGit(ctx, root, "rev-parse", "--show-toplevel")
 	if topErr != nil || strings.TrimSpace(topRes.Stdout) == "" {
 		return nil, &DeliveryError{Msg: "not a git repository", Err: topErr}
@@ -1389,8 +1292,8 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 	}
 
 	rawBase := cfg.Git.DefaultBranch
-	if opts.BaseRef != nil {
-		rawBase = *opts.BaseRef
+	if baseRefOverride != nil {
+		rawBase = *baseRefOverride
 	}
 	effectiveBase, err := validateDeliveryGitRef(rawBase, "base ref")
 	if err != nil {
@@ -1442,7 +1345,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		}
 	}
 
-	caseInsensitive := isGitIgnorecase(ctx, gitToplevel)
+	caseInsensitive := checkbar.IsGitIgnorecase(ctx, gitToplevel)
 
 	scope := "."
 	if repoSubpath != "" {
@@ -1453,180 +1356,179 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		}
 	}
 
-	statusRes, statusErr := gitutil.RunGit(
-		ctx,
-		gitToplevel,
-		"-c", "core.quotepath=false",
-		"status",
-		"--porcelain",
-		"-z",
-		"--untracked-files=normal",
-		"--",
-		scope,
-	)
+	statusOut, statusErr := checkbar.RunPorcelainStatusZ(ctx, gitToplevel, scope, "normal")
 	if statusErr != nil {
-		return nil, &DeliveryError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
-			Err: statusErr,
-		}
+		return nil, &DeliveryError{Msg: statusErr.Error(), Err: statusErr}
 	}
-	dirtyFiles := parsePorcelainZ(statusRes.Stdout, repoSubpath, caseInsensitive)
+	dirtyFiles := parsePorcelainZ(statusOut, repoSubpath, caseInsensitive)
 	dirty := len(dirtyFiles) > 0
-	hasWorktreeChanges := dirty || statusRes.Stdout != ""
 
-	var (
-		diffEntries       []diffNameStatusEntry
-		diffEntriesLoaded bool
+	return &deliveryGitContext{
+		root:               root,
+		gitToplevel:        gitToplevel,
+		repoSubpath:        repoSubpath,
+		effectiveBase:      effectiveBase,
+		headSHA:            headSHA,
+		diffBase:           diffBase,
+		branch:             branch,
+		caseInsensitive:    caseInsensitive,
+		scope:              scope,
+		dirtyFiles:         dirtyFiles,
+		dirty:              dirty,
+		hasWorktreeChanges: dirty || statusOut != "",
+	}, nil
+}
+
+func (g *deliveryGitContext) loadDiffEntries(ctx context.Context, errPrefix string) ([]diffNameStatusEntry, error) {
+	if g.diffEntriesLoaded {
+		return g.diffEntries, nil
+	}
+	nsRes, nsErr := gitutil.RunGit(
+		ctx,
+		g.gitToplevel,
+		"-c", "core.quotepath=false",
+		"diff",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--no-color",
+		"--name-status",
+		"-z",
+		g.diffBase+".."+g.headSHA,
+		"--",
+		g.scope,
 	)
-	loadDiffEntries := func(errPrefix string) ([]diffNameStatusEntry, error) {
-		if diffEntriesLoaded {
-			return diffEntries, nil
+	if nsErr != nil {
+		return nil, &DeliveryError{
+			Msg: fmt.Sprintf("%s: %s", errPrefix, prescreens.FormatGitErrDetail(nsErr, nsRes.Stderr)),
+			Err: nsErr,
 		}
-		nsRes, nsErr := gitutil.RunGit(
+	}
+	g.diffEntries = parseDiffNameStatusZ(nsRes.Stdout)
+	g.diffEntriesLoaded = true
+	return g.diffEntries, nil
+}
+
+func (g *deliveryGitContext) loadWorktreeChangedPaths(ctx context.Context) ([]string, error) {
+	if !g.hasWorktreeChanges {
+		return nil, nil
+	}
+	if g.worktreeChangedLoaded {
+		return g.worktreeChangedPaths, nil
+	}
+	wtOut, wtErr := checkbar.RunPorcelainStatusZ(ctx, g.gitToplevel, g.scope, "all")
+	if wtErr != nil {
+		return nil, &DeliveryError{Msg: wtErr.Error(), Err: wtErr}
+	}
+	g.worktreeChangedPaths = parsePorcelainChangedPathsZ(wtOut, g.repoSubpath, g.caseInsensitive)
+	if g.worktreeChangedPaths == nil {
+		g.worktreeChangedPaths = []string{}
+	}
+	g.worktreeChangedLoaded = true
+	return g.worktreeChangedPaths, nil
+}
+
+func (g *deliveryGitContext) buildResolvedGitInput(ctx context.Context, cfg *config.Config) (checkbar.ResolvedGitInput, error) {
+	var committedChangedPaths []string
+	var wtPaths []string
+	needResolvedPaths := cfg.Mode == config.ModeProject &&
+		((cfg.Specialists.Storage == "repo" && strings.TrimSpace(cfg.Specialists.RepoDir) != "") ||
+			strings.TrimSpace(cfg.Docs.Intent) != "")
+	if needResolvedPaths {
+		resolvedDiffEntries, resolvedDiffErr := g.loadDiffEntries(
 			ctx,
-			gitToplevel,
-			"-c", "core.quotepath=false",
-			"diff",
-			"--no-ext-diff",
-			"--no-textconv",
-			"--no-color",
-			"--name-status",
-			"-z",
-			diffBase+".."+headSHA,
-			"--",
-			scope,
+			fmt.Sprintf("unable to inspect git diff against %s", checkbar.PythonReprString(g.effectiveBase)),
 		)
-		if nsErr != nil {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("%s: %s", errPrefix, prescreens.FormatGitErrDetail(nsErr, nsRes.Stderr)),
-				Err: nsErr,
+		if resolvedDiffErr != nil {
+			return checkbar.ResolvedGitInput{}, resolvedDiffErr
+		}
+		committedChangedPaths = changedPathsFromDiffEntries(resolvedDiffEntries, g.repoSubpath, g.caseInsensitive)
+		if g.hasWorktreeChanges {
+			var wtErr error
+			wtPaths, wtErr = g.loadWorktreeChangedPaths(ctx)
+			if wtErr != nil {
+				return checkbar.ResolvedGitInput{}, wtErr
 			}
 		}
-		diffEntries = parseDiffNameStatusZ(nsRes.Stdout)
-		diffEntriesLoaded = true
-		return diffEntries, nil
 	}
+	return checkbar.ResolvedGitInput{
+		GitToplevel:           g.gitToplevel,
+		RepoSubpath:           g.repoSubpath,
+		EffectiveBase:         g.effectiveBase,
+		DiffBase:              g.diffBase,
+		HeadSHA:               g.headSHA,
+		CaseInsensitive:       g.caseInsensitive,
+		CommittedChangedPaths: committedChangedPaths,
+		HasWorktreeChanges:    g.hasWorktreeChanges,
+		WorktreeChangedPaths:  wtPaths,
+	}, nil
+}
 
-	var (
-		worktreeChangedPaths  []string
-		worktreeChangedLoaded bool
-	)
-	loadWorktreeChangedPaths := func() ([]string, error) {
-		if !hasWorktreeChanges {
-			return nil, nil
-		}
-		if worktreeChangedLoaded {
-			return worktreeChangedPaths, nil
-		}
-		wtRes, wtErr := gitutil.RunGit(
-			ctx,
-			gitToplevel,
-			"-c", "core.quotepath=false",
-			"status",
-			"--porcelain",
-			"-z",
-			"--untracked-files=all",
-			"--",
-			scope,
-		)
-		if wtErr != nil {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(wtErr, wtRes.Stderr)),
-				Err: wtErr,
-			}
-		}
-		worktreeChangedPaths = parsePorcelainChangedPathsZ(wtRes.Stdout, repoSubpath, caseInsensitive)
-		if worktreeChangedPaths == nil {
-			worktreeChangedPaths = []string{}
-		}
-		worktreeChangedLoaded = true
-		return worktreeChangedPaths, nil
-	}
-
-	checkList := make([]checks.CheckResult, 0, 16)
-
-	// 1. working_tree (FAIL if dirty)
+func checkDeliveryWorkingTree(dirty bool, dirtyFiles []string) checks.CheckResult {
 	if !dirty {
-		checkList = append(checkList, checks.CheckResult{
+		return checks.CheckResult{
 			Name:   "working_tree",
 			Status: checks.StatusPass,
 			Detail: "working tree is clean",
-		})
-	} else {
-		checkList = append(checkList, checks.CheckResult{
-			Name:   "working_tree",
-			Status: checks.StatusFail,
-			Detail: fmt.Sprintf("%d uncommitted/untracked path(s) \u2014 commit or clean before delivery", len(dirtyFiles)),
-		})
+		}
 	}
+	return checks.CheckResult{
+		Name:   "working_tree",
+		Status: checks.StatusFail,
+		Detail: fmt.Sprintf("%d uncommitted/untracked path(s) \u2014 commit or clean before delivery", len(dirtyFiles)),
+	}
+}
 
-	// 2. branch_target (FAIL if on base/default branch or detached HEAD)
+func checkDeliveryBranchTarget(
+	ctx context.Context,
+	gitToplevel string,
+	branch string,
+	effectiveBase string,
+	defaultBranch string,
+) (checks.CheckResult, string) {
 	normalizedBase, normErr := gitutil.NormalizeBaseBranchName(ctx, gitToplevel, effectiveBase)
 	if normErr != nil || normalizedBase == "" {
 		normalizedBase = strings.TrimPrefix(effectiveBase, "refs/heads/")
 	}
 	switch {
 	case branch == "HEAD":
-		checkList = append(checkList, checks.CheckResult{
+		return checks.CheckResult{
 			Name:   "branch_target",
 			Status: checks.StatusFail,
 			Detail: "detached HEAD \u2014 checkout a feature branch before delivery",
-		})
-	case branch == normalizedBase || branch == cfg.Git.DefaultBranch:
-		checkList = append(checkList, checks.CheckResult{
+		}, normalizedBase
+	case branch == normalizedBase || branch == defaultBranch:
+		return checks.CheckResult{
 			Name:   "branch_target",
 			Status: checks.StatusFail,
 			Detail: fmt.Sprintf("currently on base/default branch '%s' \u2014 deliver from a feature branch", branch),
-		})
+		}, normalizedBase
 	default:
-		checkList = append(checkList, checks.CheckResult{
+		return checks.CheckResult{
 			Name:   "branch_target",
 			Status: checks.StatusPass,
 			Detail: fmt.Sprintf("feature branch '%s' targeting '%s'", branch, effectiveBase),
-		})
+		}, normalizedBase
 	}
+}
 
-	// 3. git_hygiene
-	checkList = append(checkList, doctor.CheckGitHygiene(ctx, root, cfg))
-
-	// 4. repo_sync, tests_parity / doc_readers, protected_files, no_test_figures_in_docs,
-	//    specialist_generated_at, repo_specialists_fresh, intent_propagation
-	if cfg.Mode == config.ModeProject {
-		sharedCfg, serr := config.Load(ctx, root, config.LoadOptions{
-			DisableLocal: true,
-			DisableUser:  true,
-			HomeDir:      resolvedHome,
-			Env:          opts.Env,
-			Platform:     opts.Platform,
-		})
-		if serr != nil {
-			return nil, serr
-		}
-		checkList = append(checkList, doctor.CheckRepoSync(ctx, root, sharedCfg))
-		if cfg.Bar.RequireTestsDocParity {
-			checkList = append(checkList, doctor.CheckTestsParity(ctx, root, cfg))
-		} else {
-			checkList = append(checkList, doctor.CheckDocReaders(ctx, root, cfg))
-		}
-	} else {
-		checkList = append(checkList, checks.CheckResult{
-			Name:   "repo_sync",
-			Status: checks.StatusPass,
-			Detail: fmt.Sprintf("skipped (global mode \u2014 no %s)", config.ConfigFilename),
-		})
-		checkList = append(checkList, doctor.CheckDocReaders(ctx, root, cfg))
+func runDeliveryBarAndDocGates(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	loadOpts config.LoadOptions,
+	gitCtx *deliveryGitContext,
+	allowProtected bool,
+	checkList []checks.CheckResult,
+) ([]checks.CheckResult, error) {
+	// repo_sync, tests_parity / doc_readers, protected_files, no_test_figures_in_docs,
+	// specialist_generated_at, repo_specialists_fresh, intent_propagation
+	syncDocChecks, serr := checkbar.RunRepoSyncAndDocChecks(ctx, root, cfg, loadOpts)
+	if serr != nil {
+		return nil, serr
 	}
+	checkList = append(checkList, syncDocChecks...)
 
-	protCheck, protErr := checkDeliveryProtectedFiles(
-		cfg,
-		repoSubpath,
-		effectiveBase,
-		hasWorktreeChanges,
-		loadDiffEntries,
-		loadWorktreeChangedPaths,
-		caseInsensitive,
-		opts.AllowProtected,
-	)
+	protCheck, protErr := checkDeliveryProtectedFiles(ctx, cfg, gitCtx, allowProtected)
 	if protErr != nil {
 		return nil, protErr
 	}
@@ -1634,36 +1536,11 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 
 	checkList = append(checkList, checkDeliveryNoTestFigures(root, cfg))
 
-	var committedChangedPaths []string
-	var wtPaths []string
-	needResolvedPaths := cfg.Mode == config.ModeProject &&
-		((cfg.Specialists.Storage == "repo" && strings.TrimSpace(cfg.Specialists.RepoDir) != "") ||
-			strings.TrimSpace(cfg.Docs.Intent) != "")
-	if needResolvedPaths {
-		resolvedDiffEntries, resolvedDiffErr := loadDiffEntries(fmt.Sprintf("unable to inspect git diff against %s", checkbar.PythonReprString(effectiveBase)))
-		if resolvedDiffErr != nil {
-			return nil, resolvedDiffErr
-		}
-		committedChangedPaths = changedPathsFromDiffEntries(resolvedDiffEntries, repoSubpath, caseInsensitive)
-		if hasWorktreeChanges {
-			var wtErr error
-			wtPaths, wtErr = loadWorktreeChangedPaths()
-			if wtErr != nil {
-				return nil, wtErr
-			}
-		}
+	resolvedGitIn, gitInErr := gitCtx.buildResolvedGitInput(ctx, cfg)
+	if gitInErr != nil {
+		return nil, gitInErr
 	}
-	resolvedGitIn := checkbar.ResolvedGitInput{
-		GitToplevel:           gitToplevel,
-		RepoSubpath:           repoSubpath,
-		EffectiveBase:         effectiveBase,
-		DiffBase:              diffBase,
-		HeadSHA:               headSHA,
-		CaseInsensitive:       caseInsensitive,
-		CommittedChangedPaths: committedChangedPaths,
-		HasWorktreeChanges:    hasWorktreeChanges,
-		WorktreeChangedPaths:  wtPaths,
-	}
+
 	var gateErr error
 	specGenCheck, specGenErr := checkbar.CheckSpecialistGeneratedAtWithResolvedGit(ctx, root, cfg, resolvedGitIn)
 	if checkList, gateErr = appendCheckBarGateResult(checkList, specGenCheck, specGenErr); gateErr != nil {
@@ -1680,23 +1557,76 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		return nil, gateErr
 	}
 
+	return checkList, nil
+}
+
+// CheckDelivery runs deterministic Step 6 pre-delivery gates for repoRoot in
+// exact canonical order across Project Mode, Global Mode, and Excluded Mode.
+func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (*DeliveryCheckReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	root, err := resolveDeliveryRepoRoot(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	resolvedHome, err := resolveDeliveryHomeDir(opts.HomeDir)
+	if err != nil {
+		return nil, err
+	}
+
+	loadOpts := config.LoadOptions{
+		HomeDir:  resolvedHome,
+		Env:      opts.Env,
+		Platform: opts.Platform,
+	}
+	resolvedCfg, err := config.ResolveWithSources(ctx, root, loadOpts)
+	if err != nil {
+		return nil, err
+	}
+	cfg := resolvedCfg.Config
+	if cfg.Mode == config.ModeExcluded {
+		return nil, &DeliveryError{
+			Msg: "directory is excluded by user config (projectless.exclude_paths)",
+		}
+	}
+
+	gitCtx, err := resolveDeliveryGitContext(ctx, root, cfg, opts.BaseRef)
+	if err != nil {
+		return nil, err
+	}
+
+	checkList := make([]checks.CheckResult, 0, 16)
+
+	// 1. working_tree (FAIL if dirty)
+	checkList = append(checkList, checkDeliveryWorkingTree(gitCtx.dirty, gitCtx.dirtyFiles))
+
+	// 2. branch_target (FAIL if on base/default branch or detached HEAD)
+	branchCheck, normalizedBase := checkDeliveryBranchTarget(
+		ctx,
+		gitCtx.gitToplevel,
+		gitCtx.branch,
+		gitCtx.effectiveBase,
+		cfg.Git.DefaultBranch,
+	)
+	checkList = append(checkList, branchCheck)
+
+	// 3. git_hygiene
+	checkList = append(checkList, doctor.CheckGitHygiene(ctx, root, cfg))
+
+	// 4. repo_sync, tests_parity / doc_readers, protected_files, no_test_figures_in_docs,
+	//    specialist_generated_at, repo_specialists_fresh, intent_propagation
+	checkList, err = runDeliveryBarAndDocGates(ctx, root, cfg, loadOpts, gitCtx, opts.AllowProtected, checkList)
+	if err != nil {
+		return nil, err
+	}
+
 	prescreenFindings := []prescreens.PrescreenFinding{}
 	if !opts.NoPrescreens {
 		exemptPatterns := prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
-		psChecks, psFindings, psErr := runDeliveryPrescreens(
-			ctx,
-			root,
-			gitToplevel,
-			scope,
-			repoSubpath,
-			diffBase,
-			headSHA,
-			loadDiffEntries,
-			exemptPatterns,
-			caseInsensitive,
-			cfg.Bar.PerformanceAudit,
-			cfg.Simplify,
-		)
+		psChecks, psFindings, psErr := runDeliveryPrescreens(ctx, cfg, gitCtx, exemptPatterns)
 		if psErr != nil {
 			return nil, psErr
 		}
@@ -1713,9 +1643,9 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 	ciCheck, prNumber, prState, prBaseRef, prMergeState := checkPRCIChecks(
 		ctx,
 		root,
-		gitToplevel,
-		branch,
-		effectiveBase,
+		gitCtx.gitToplevel,
+		gitCtx.branch,
+		gitCtx.effectiveBase,
 		normalizedBase,
 		cfg.Git.DeliveryMode,
 		opts.SkipCI,
@@ -1727,14 +1657,14 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		OK:                !checks.HasFailures(checkList),
 		Mode:              cfg.Mode,
 		RepoRoot:          root,
-		GitToplevel:       gitToplevel,
-		Branch:            branch,
-		BaseRef:           effectiveBase,
+		GitToplevel:       gitCtx.gitToplevel,
+		Branch:            gitCtx.branch,
+		BaseRef:           gitCtx.effectiveBase,
 		DeliveryMode:      cfg.Git.DeliveryMode,
 		MergeStrategy:     cfg.Git.MergeStrategy,
 		PushPolicy:        cfg.Git.PushPolicy,
-		Dirty:             dirty,
-		DirtyFiles:        dirtyFiles,
+		Dirty:             gitCtx.dirty,
+		DirtyFiles:        gitCtx.dirtyFiles,
 		PRNumber:          prNumber,
 		PRState:           prState,
 		PRBaseRef:         prBaseRef,

@@ -74,6 +74,36 @@ func findTailorRequired(routing DiffSkillRouting, domain string) (TailorRequired
 	return TailorRequiredDomain{}, false
 }
 
+func writeStage4TailoredSkill(t *testing.T, repo string, cfg *config.Config, storage, cacheDir, domain, content string) string {
+	t.Helper()
+	p, err := WriteTailoredSkill(TailorStoreOptions{
+		RepoRoot:         repo,
+		Config:           cfg,
+		StorageOverride:  storage,
+		CacheDirOverride: cacheDir,
+	}, domain, content)
+	if err != nil {
+		t.Fatalf("WriteTailoredSkill(%s/%s): %v", storage, domain, err)
+	}
+	return p
+}
+
+func matchStage4CmdApp(t *testing.T, repo string, cfg *config.Config, pkt *RepoContextPacket, cacheDir string, now *time.Time, inv *SkillsInventory) DiffSkillRouting {
+	t.Helper()
+	routing, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, inv, MatchFromPathsOptions{
+		Limit:            3,
+		RepoRoot:         repo,
+		Config:           cfg,
+		ContextPacket:    pkt,
+		CacheDirOverride: cacheDir,
+		Now:              now,
+	})
+	if err != nil {
+		t.Fatalf("MatchSkillsFromPaths: %v", err)
+	}
+	return routing
+}
+
 func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	freshGenAt := now.Add(-24 * time.Hour).Format(time.RFC3339)
@@ -103,38 +133,15 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 		cacheDir := t.TempDir()
 
 		repoContent := makeRichDomainSkill("backend", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
-		if _, err := WriteTailoredSkill(TailorStoreOptions{
-			RepoRoot:        repo,
-			Config:          cfg,
-			StorageOverride: string(TailoredStorageRepo),
-		}, "backend", repoContent); err != nil {
-			t.Fatalf("WriteTailoredSkill(repo): %v", err)
-		}
-		if _, err := WriteTailoredSkill(TailorStoreOptions{
-			RepoRoot:         repo,
-			Config:           cfg,
-			StorageOverride:  string(TailoredStorageCache),
-			CacheDirOverride: cacheDir,
-		}, "backend", repoContent); err != nil {
-			t.Fatalf("WriteTailoredSkill(cache): %v", err)
-		}
+		writeStage4TailoredSkill(t, repo, cfg, string(TailoredStorageRepo), "", "backend", repoContent)
+		writeStage4TailoredSkill(t, repo, cfg, string(TailoredStorageCache), cacheDir, "backend", repoContent)
 
 		inv := &SkillsInventory{
 			Skills:                  []DiscoveredSkill{strongBackend, strongReview},
 			RequireSpecialistSkills: true,
 			OrchestrationMode:       "subagents",
 		}
-		routing, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, inv, MatchFromPathsOptions{
-			Limit:            3,
-			RepoRoot:         repo,
-			Config:           cfg,
-			ContextPacket:    pkt,
-			CacheDirOverride: cacheDir,
-			Now:              &now,
-		})
-		if err != nil {
-			t.Fatalf("MatchSkillsFromPaths: %v", err)
-		}
+		routing := matchStage4CmdApp(t, repo, cfg, pkt, cacheDir, &now, inv)
 
 		backend := findDomainMatch(t, routing, "backend")
 		if !backend.Matched || backend.Source != "repo" || backend.TailoredSkill == nil {
@@ -156,14 +163,7 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 		repo, cfg, pkt := setupStage4GoRepoFixture(t, string(TailoredStorageCache))
 		cacheDir := t.TempDir()
 		cacheContent := makeRichDomainSkill("backend", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
-		if _, err := WriteTailoredSkill(TailorStoreOptions{
-			RepoRoot:         repo,
-			Config:           cfg,
-			StorageOverride:  string(TailoredStorageCache),
-			CacheDirOverride: cacheDir,
-		}, "backend", cacheContent); err != nil {
-			t.Fatalf("WriteTailoredSkill(cache): %v", err)
-		}
+		writeStage4TailoredSkill(t, repo, cfg, string(TailoredStorageCache), cacheDir, "backend", cacheContent)
 
 		// Strong installed beats fresh cache.
 		invStrong := &SkillsInventory{
@@ -171,17 +171,7 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 			RequireSpecialistSkills: true,
 			OrchestrationMode:       "subagents",
 		}
-		routingStrong, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, invStrong, MatchFromPathsOptions{
-			Limit:            3,
-			RepoRoot:         repo,
-			Config:           cfg,
-			ContextPacket:    pkt,
-			CacheDirOverride: cacheDir,
-			Now:              &now,
-		})
-		if err != nil {
-			t.Fatalf("MatchSkillsFromPaths(strong): %v", err)
-		}
+		routingStrong := matchStage4CmdApp(t, repo, cfg, pkt, cacheDir, &now, invStrong)
 		if b := findDomainMatch(t, routingStrong, "backend"); !b.Matched || b.Source != "installed" {
 			t.Errorf("expected strong installed to beat cache, got %+v", b)
 		}
@@ -194,34 +184,14 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 			RequireSpecialistSkills: true,
 			OrchestrationMode:       "subagents",
 		}
-		routingCache, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, invWeak, MatchFromPathsOptions{
-			Limit:            3,
-			RepoRoot:         repo,
-			Config:           &cfgHigh,
-			ContextPacket:    pkt,
-			CacheDirOverride: cacheDir,
-			Now:              &now,
-		})
-		if err != nil {
-			t.Fatalf("MatchSkillsFromPaths(weak->cache): %v", err)
-		}
+		routingCache := matchStage4CmdApp(t, repo, &cfgHigh, pkt, cacheDir, &now, invWeak)
 		if b := findDomainMatch(t, routingCache, "backend"); !b.Matched || b.Source != "cache" || b.TailoredSkill == nil {
 			t.Errorf("expected weak installed to fall through to fresh cache, got %+v", b)
 		}
 
 		// With empty cache, weak installed falls through to Tier 4 with reason="weak_match".
 		emptyCache := t.TempDir()
-		routingWeak, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, invWeak, MatchFromPathsOptions{
-			Limit:            3,
-			RepoRoot:         repo,
-			Config:           &cfgHigh,
-			ContextPacket:    pkt,
-			CacheDirOverride: emptyCache,
-			Now:              &now,
-		})
-		if err != nil {
-			t.Fatalf("MatchSkillsFromPaths(weak->tier4): %v", err)
-		}
+		routingWeak := matchStage4CmdApp(t, repo, &cfgHigh, pkt, emptyCache, &now, invWeak)
 		bWeak := findDomainMatch(t, routingWeak, "backend")
 		if bWeak.Matched || bWeak.Source != "tailor_required" || bWeak.TailorReason != "weak_match" {
 			t.Errorf("expected weak_match tailor_required, got %+v", bWeak)

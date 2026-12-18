@@ -58,6 +58,29 @@ func writeFile(t *testing.T, p, content string) {
 	}
 }
 
+func initGitMainAndBranch(t *testing.T, repo, commitMsg, branch string) {
+	t.Helper()
+	runGitTest(t, repo, "init", "-b", "main")
+	runGitTest(t, repo, "config", "user.email", "test@example.com")
+	runGitTest(t, repo, "config", "user.name", "Test Author")
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", commitMsg)
+	runGitTest(t, repo, "checkout", "-b", branch)
+}
+
+func runPreCommitSweep(t *testing.T, repo, home, label string) *SweepPrepReport {
+	t.Helper()
+	rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+		PreCommit:   true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(%s) failed: %v", label, err)
+	}
+	return rep
+}
+
 func initProjectRepo(t *testing.T, baseDir string, mutCfg func(*config.Config)) (home, repo string) {
 	t.Helper()
 	home = filepath.Join(baseDir, "home")
@@ -90,12 +113,7 @@ func initProjectRepo(t *testing.T, baseDir string, mutCfg func(*config.Config)) 
 	writeFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings\n")
 	writeFile(t, filepath.Join(repo, "docs", "nits", "style.md"), "# Style Nits\n")
 
-	runGitTest(t, repo, "init", "-b", "main")
-	runGitTest(t, repo, "config", "user.email", "test@example.com")
-	runGitTest(t, repo, "config", "user.name", "Test Author")
-	runGitTest(t, repo, "add", "-A")
-	runGitTest(t, repo, "commit", "-m", "initial commit")
-	runGitTest(t, repo, "checkout", "-b", "feat/work")
+	initGitMainAndBranch(t, repo, "initial commit", "feat/work")
 
 	return home, repo
 }
@@ -124,6 +142,25 @@ func findCheck(list []checks.CheckResult, name string) (checks.CheckResult, bool
 		}
 	}
 	return checks.CheckResult{}, false
+}
+
+func assertPreCommitSweepFailsCheck(t *testing.T, repo, home, checkName, desc string) *SweepPrepReport {
+	t.Helper()
+	rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+		PreCommit:   true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(%s) failed: %v", desc, err)
+	}
+	if rep.OK {
+		t.Errorf("expected OK=false for %s", desc)
+	}
+	if chk, ok := findCheck(rep.Checks, checkName); !ok || chk.Status != checks.StatusFail {
+		t.Errorf("expected %s FAIL for %s, got %+v (found=%v)", checkName, desc, chk, ok)
+	}
+	return rep
 }
 
 func TestPrepareSweepProjectHappyPathAndExemptFiltering(t *testing.T) {
@@ -1466,106 +1503,55 @@ func TestPrepareSweepFoldedCheckBarProtectedFiles(t *testing.T) {
 		runGitTest(t, fRepo, "add", "app.go")
 		runGitTest(t, fRepo, "commit", "-m", "add app")
 
-		for _, tc := range []struct {
-			name string
-			run  func() (bool, []checks.CheckResult, error)
-		}{
-			{
-				name: "standard",
-				run: func() (bool, []checks.CheckResult, error) {
-					r, err := PrepareSweep(context.Background(), fRepo, SweepOptions{HomeDir: fHome, DiskUsageFn: ampleDisk, IncludeSkills: Bool(false)})
-					if err != nil {
-						return false, nil, err
-					}
-					return r.OK, r.Checks, nil
-				},
-			},
-			{
-				name: "baseline",
-				run: func() (bool, []checks.CheckResult, error) {
-					r, err := PrepareBaselineSweep(context.Background(), fRepo, BaselineOptions{HomeDir: fHome, DiskUsageFn: ampleDisk, IncludeSkills: Bool(false)})
-					if err != nil {
-						return false, nil, err
-					}
-					return r.OK, r.Checks, nil
-				},
-			},
-			{
-				name: "simplify",
-				run: func() (bool, []checks.CheckResult, error) {
-					r, err := PrepareSweep(context.Background(), fRepo, SweepOptions{HomeDir: fHome, DiskUsageFn: ampleDisk, Simplify: true, IncludeSkills: Bool(false)})
-					if err != nil {
-						return false, nil, err
-					}
-					return r.OK, r.Checks, nil
-				},
-			},
-		} {
-			okRep, repChecks, err := tc.run()
+		runMode := func(mode string, allowProtected bool) (bool, []checks.CheckResult, error) {
+			if mode == "baseline" {
+				r, err := PrepareBaselineSweep(context.Background(), fRepo, BaselineOptions{
+					HomeDir:        fHome,
+					DiskUsageFn:    ampleDisk,
+					AllowProtected: allowProtected,
+					IncludeSkills:  Bool(false),
+				})
+				if err != nil {
+					return false, nil, err
+				}
+				return r.OK, r.Checks, nil
+			}
+			r, err := PrepareSweep(context.Background(), fRepo, SweepOptions{
+				HomeDir:        fHome,
+				DiskUsageFn:    ampleDisk,
+				PreCommit:      mode == "precommit",
+				Simplify:       mode == "simplify",
+				AllowProtected: allowProtected,
+				IncludeSkills:  Bool(false),
+			})
 			if err != nil {
-				t.Fatalf("%s stale_ttl PrepareSweep: %v", tc.name, err)
+				return false, nil, err
+			}
+			return r.OK, r.Checks, nil
+		}
+
+		for _, mode := range []string{"standard", "baseline", "simplify"} {
+			okRep, repChecks, err := runMode(mode, false)
+			if err != nil {
+				t.Fatalf("%s stale_ttl PrepareSweep: %v", mode, err)
 			}
 			cf, ok := findCheck(repChecks, "repo_specialists_fresh")
 			if !okRep || !ok || cf.Status != checks.StatusPass {
-				t.Errorf("%s expected repo_specialists_fresh PASS on stale_ttl, got ok=%v check=%+v all=%+v", tc.name, okRep, cf, repChecks)
+				t.Errorf("%s expected repo_specialists_fresh PASS on stale_ttl, got ok=%v check=%+v all=%+v", mode, okRep, cf, repChecks)
 			}
 		}
 
 		// Stale fingerprint -> FAIL across standard, --pre-commit, --baseline, and --simplify (even with AllowProtected=true).
 		writeFile(t, filepath.Join(fRepo, ".stewardkit/specialists/backend/SKILL.md"),
 			makeValidSweepTailoredSkill("backend", fp.StewardKitVersion, strings.Repeat("f", 64), fp.RulesHash, staleTTLGenAt))
-		for _, tc := range []struct {
-			name string
-			run  func() (bool, []checks.CheckResult, error)
-		}{
-			{
-				name: "precommit",
-				run: func() (bool, []checks.CheckResult, error) {
-					r, err := PrepareSweep(context.Background(), fRepo, SweepOptions{HomeDir: fHome, DiskUsageFn: ampleDisk, PreCommit: true, AllowProtected: true, IncludeSkills: Bool(false)})
-					if err != nil {
-						return false, nil, err
-					}
-					return r.OK, r.Checks, nil
-				},
-			},
-			{
-				name: "standard",
-				run: func() (bool, []checks.CheckResult, error) {
-					r, err := PrepareSweep(context.Background(), fRepo, SweepOptions{HomeDir: fHome, DiskUsageFn: ampleDisk, AllowProtected: true, IncludeSkills: Bool(false)})
-					if err != nil {
-						return false, nil, err
-					}
-					return r.OK, r.Checks, nil
-				},
-			},
-			{
-				name: "baseline",
-				run: func() (bool, []checks.CheckResult, error) {
-					r, err := PrepareBaselineSweep(context.Background(), fRepo, BaselineOptions{HomeDir: fHome, DiskUsageFn: ampleDisk, AllowProtected: true, IncludeSkills: Bool(false)})
-					if err != nil {
-						return false, nil, err
-					}
-					return r.OK, r.Checks, nil
-				},
-			},
-			{
-				name: "simplify",
-				run: func() (bool, []checks.CheckResult, error) {
-					r, err := PrepareSweep(context.Background(), fRepo, SweepOptions{HomeDir: fHome, DiskUsageFn: ampleDisk, Simplify: true, AllowProtected: true, IncludeSkills: Bool(false)})
-					if err != nil {
-						return false, nil, err
-					}
-					return r.OK, r.Checks, nil
-				},
-			},
-		} {
-			okRep, repChecks, err := tc.run()
+		for _, mode := range []string{"precommit", "standard", "baseline", "simplify"} {
+			okRep, repChecks, err := runMode(mode, true)
 			if err != nil {
-				t.Fatalf("%s stale_fingerprint PrepareSweep: %v", tc.name, err)
+				t.Fatalf("%s stale_fingerprint PrepareSweep: %v", mode, err)
 			}
 			cf, ok := findCheck(repChecks, "repo_specialists_fresh")
 			if okRep || !ok || cf.Status != checks.StatusFail || !strings.Contains(cf.Detail, "stewardkit skills sync-metadata") {
-				t.Errorf("%s expected repo_specialists_fresh FAIL mentioning sync-metadata, got ok=%v check=%+v", tc.name, okRep, cf)
+				t.Errorf("%s expected repo_specialists_fresh FAIL mentioning sync-metadata, got ok=%v check=%+v", mode, okRep, cf)
 			}
 		}
 
@@ -2623,20 +2609,7 @@ func TestPrepareSweepPreCommitBlockedStagedSymlinkLedgerAndUnbornHead(t *testing
 		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'ok'\n")
 		runGitTest(t, repo, "add", ".env")
 
-		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep failed: %v", err)
-		}
-		if rep.OK {
-			t.Errorf("expected OK=false when blocked file .env is staged")
-		}
-		if ghChk, ok := findCheck(rep.Checks, "git_hygiene"); !ok || ghChk.Status != checks.StatusFail {
-			t.Errorf("expected git_hygiene FAIL for staged .env, got %+v (found=%v)", ghChk, ok)
-		}
+		rep := assertPreCommitSweepFailsCheck(t, repo, home, "git_hygiene", "staged blocked .env")
 		if strings.Contains(rep.DiffText, "STAGED_SECRET") || strings.Contains(rep.BundleMarkdown, "STAGED_SECRET") ||
 			strings.Contains(rep.DiffText, stagedSecret) || strings.Contains(rep.BundleMarkdown, stagedSecret) {
 			t.Errorf("staged blocked .env contents leaked into diff or bundle")
@@ -2656,20 +2629,7 @@ func TestPrepareSweepPreCommitBlockedStagedSymlinkLedgerAndUnbornHead(t *testing
 			t.Skipf("os.Symlink unavailable: %v", err)
 		}
 
-		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep returned hard error instead of fail-closed check: %v", err)
-		}
-		if rep.OK {
-			t.Errorf("expected OK=false when docs/findings.md is a symlink")
-		}
-		if pfChk, ok := findCheck(rep.Checks, "prior_findings"); !ok || pfChk.Status != checks.StatusFail {
-			t.Errorf("expected prior_findings FAIL check for symlink ledger, got %+v (found=%v)", pfChk, ok)
-		}
+		rep := assertPreCommitSweepFailsCheck(t, repo, home, "prior_findings", "symlink docs/findings.md ledger")
 		if rep.PriorFindings == nil || rep.PriorFindings.StorageMode != "error" {
 			t.Errorf("expected PriorFindings.StorageMode=error, got %+v", rep.PriorFindings)
 		}
@@ -2873,22 +2833,10 @@ func TestPrepareSweepPreCommitModesOrchestrationAndLightProfile(t *testing.T) {
 		}
 		writeFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings\n")
 		writeFile(t, filepath.Join(repo, "app.py"), "def run() -> int:\n    return 1\n")
-		runGitTest(t, repo, "init", "-b", "main")
-		runGitTest(t, repo, "config", "user.email", "test@example.com")
-		runGitTest(t, repo, "config", "user.name", "Test Author")
-		runGitTest(t, repo, "add", "-A")
-		runGitTest(t, repo, "commit", "-m", "init")
-		runGitTest(t, repo, "checkout", "-b", "feat/global")
+		initGitMainAndBranch(t, repo, "init", "feat/global")
 		writeFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings\n\nmodified in global mode\n")
 
-		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(global chat) failed: %v", err)
-		}
+		rep := runPreCommitSweep(t, repo, home, "global chat")
 		if !rep.OK || rep.Mode != config.ModeGlobal {
 			t.Fatalf("expected OK=true Mode=global, got ok=%v mode=%q checks=%+v", rep.OK, rep.Mode, rep.Checks)
 		}
@@ -3025,22 +2973,10 @@ func TestPrepareSweepPreCommitModesOrchestrationAndLightProfile(t *testing.T) {
 			t.Fatalf("SyncRepo: %v", err)
 		}
 		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'v1'\n")
-		runGitTest(t, repo, "init", "-b", "main")
-		runGitTest(t, repo, "config", "user.email", "test@example.com")
-		runGitTest(t, repo, "config", "user.name", "Test Author")
-		runGitTest(t, repo, "add", "-A")
-		runGitTest(t, repo, "commit", "-m", "init light")
-		runGitTest(t, repo, "checkout", "-b", "feat/light")
+		initGitMainAndBranch(t, repo, "init light", "feat/light")
 		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'v2'\n")
 
-		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(light) failed: %v", err)
-		}
+		rep := runPreCommitSweep(t, repo, home, "light")
 		if !rep.OK {
 			t.Fatalf("expected OK=true in light profile, checks=%+v", rep.Checks)
 		}
@@ -3069,20 +3005,7 @@ func TestPrepareSweepPreCommitPartiallyStagedDivergentIndexAndAM(t *testing.T) {
 		runGitTest(t, repo, "add", "src/app.py")
 		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'worktree-without-secret'\n")
 
-		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(MM) failed: %v", err)
-		}
-		if rep.OK {
-			t.Fatalf("expected OK=false when secret is staged in index (MM)")
-		}
-		if secChk, ok := findCheck(rep.Checks, "secret_scan"); !ok || secChk.Status != checks.StatusFail {
-			t.Errorf("expected secret_scan FAIL for staged MM secret, got %+v (found=%v)", secChk, ok)
-		}
+		rep := assertPreCommitSweepFailsCheck(t, repo, home, "secret_scan", "MM staged secret in index")
 		if !strings.Contains(rep.DiffText, "# Staged Index Diff (HEAD -> index)") {
 			t.Errorf("expected Staged Index Diff section in DiffText, got:\n%s", rep.DiffText)
 		}
@@ -3113,20 +3036,7 @@ func TestPrepareSweepPreCommitPartiallyStagedDivergentIndexAndAM(t *testing.T) {
 		runGitTest(t, repo, "add", "src/new_staged.py")
 		writeFile(t, filepath.Join(repo, "src", "new_staged.py"), "AWS_KEY = 'clean-worktree-value'\n")
 
-		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(AM) failed: %v", err)
-		}
-		if rep.OK {
-			t.Fatalf("expected OK=false when secret is staged in new file (AM)")
-		}
-		if secChk, ok := findCheck(rep.Checks, "secret_scan"); !ok || secChk.Status != checks.StatusFail {
-			t.Errorf("expected secret_scan FAIL for staged AM secret, got %+v (found=%v)", secChk, ok)
-		}
+		rep := assertPreCommitSweepFailsCheck(t, repo, home, "secret_scan", "AM staged secret in new file")
 		if !strings.Contains(rep.DiffText, "# Staged Index Diff (HEAD -> index)") {
 			t.Errorf("expected Staged Index Diff section for AM state, got:\n%s", rep.DiffText)
 		}
@@ -3148,20 +3058,7 @@ func TestPrepareSweepPreCommitCrossBoundaryBlockedRenameAndMonorepo(t *testing.T
 		runGitTest(t, repo, "commit", "-m", "commit tracked .env fixture")
 		runGitTest(t, repo, "mv", ".env", "src/leaked.py")
 
-		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(git mv .env src/leaked.py) failed: %v", err)
-		}
-		if rep.OK {
-			t.Fatalf("expected OK=false when renamed .env -> src/leaked.py contains secret")
-		}
-		if secChk, ok := findCheck(rep.Checks, "secret_scan"); !ok || secChk.Status != checks.StatusFail {
-			t.Errorf("expected secret_scan FAIL for src/leaked.py, got %+v (found=%v)", secChk, ok)
-		}
+		rep := assertPreCommitSweepFailsCheck(t, repo, home, "secret_scan", "git mv .env src/leaked.py")
 		foundLeaked := false
 		for _, cf := range rep.ReviewableFiles {
 			if cf.Path == ".env" {
@@ -3256,20 +3153,7 @@ func TestPrepareSweepPreCommitCrossBoundaryBlockedRenameAndMonorepo(t *testing.T
 		runGitTest(t, gitRoot, "checkout", "-b", "feat/mono-rename")
 		runGitTest(t, gitRoot, "mv", ".env", "packages/app/config.txt")
 
-		rep, err := PrepareSweep(context.Background(), appRoot, SweepOptions{
-			PreCommit:   true,
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(monorepo git mv) failed: %v", err)
-		}
-		if rep.OK {
-			t.Fatalf("expected OK=false when monorepo config.txt contains secret")
-		}
-		if secChk, ok := findCheck(rep.Checks, "secret_scan"); !ok || secChk.Status != checks.StatusFail {
-			t.Errorf("expected secret_scan FAIL in monorepo, got %+v (found=%v)", secChk, ok)
-		}
+		rep := assertPreCommitSweepFailsCheck(t, appRoot, home, "secret_scan", "monorepo git mv")
 		foundCfg := false
 		for _, cf := range rep.ReviewableFiles {
 			if cf.Path == "config.txt" && cf.Status == "A" {
@@ -3645,33 +3529,52 @@ func TestPrepareSweepPreCommitRenderConfigMatrixAndColonGrepRedaction(t *testing
 }
 
 func TestCollectInteractionRefsMultilineFilenameAndBoundedNULFraming(t *testing.T) {
-	t.Run("readBoundedLine_and_stream_overlong_single_line_with_nul", func(t *testing.T) {
-		longPath := strings.Repeat("a", maxGrepRawLineBytes+128)
-		stream := longPath + "\x001\x00MATCH\nsrc/ok.go\x007\x00MATCH\n"
-
+	assertOverlongBoundedStream := func(t *testing.T, stream string, wantLine1NUL bool, wantLine2 string, wantEOFLine3 bool, wantMatch string) {
+		t.Helper()
 		r := bufio.NewReaderSize(strings.NewReader(stream), maxGrepRawLineBytes)
 		line1, exc1, nul1, err1 := readBoundedLine(r, maxGrepRawLineBytes)
 		if err1 != nil {
 			t.Fatalf("readBoundedLine line1 err = %v", err1)
 		}
-		if len(line1) != maxGrepRawLineBytes {
-			t.Errorf("line1 len = %d, want %d", len(line1), maxGrepRawLineBytes)
+		if len(line1) != maxGrepRawLineBytes || !exc1 || nul1 != wantLine1NUL {
+			t.Errorf("line1 = (len=%d, exc=%v, nul=%v), want (len=%d, true, %v)", len(line1), exc1, nul1, maxGrepRawLineBytes, wantLine1NUL)
 		}
-		if !exc1 || !nul1 {
-			t.Errorf("line1 exceeded=%v hasNUL=%v, want true, true", exc1, nul1)
-		}
-
 		line2, exc2, nul2, err2 := readBoundedLine(r, maxGrepRawLineBytes)
 		if err2 != nil {
 			t.Fatalf("readBoundedLine line2 err = %v", err2)
 		}
-		if string(line2) != "src/ok.go\x007\x00MATCH" || exc2 || !nul2 {
-			t.Errorf("line2 = (%q, exc=%v, nul=%v), want (%q, false, true)", string(line2), exc2, nul2, "src/ok.go\x007\x00MATCH")
+		if string(line2) != wantLine2 || exc2 || !nul2 {
+			t.Errorf("line2 = (%q, exc=%v, nul=%v), want (%q, false, true)", string(line2), exc2, nul2, wantLine2)
+		}
+		if wantEOFLine3 {
+			if _, _, _, err3 := readBoundedLine(r, maxGrepRawLineBytes); !errors.Is(err3, io.EOF) {
+				t.Errorf("line3 err = %v, want io.EOF", err3)
+			}
 		}
 
-		if _, _, _, err3 := readBoundedLine(r, maxGrepRawLineBytes); !errors.Is(err3, io.EOF) {
-			t.Errorf("line3 err = %v, want io.EOF", err3)
+		matches, _, _, _ := parseGrepOutputStream(
+			strings.NewReader(stream),
+			"",
+			"",
+			false,
+			nil,
+			nil,
+			"grep",
+			maxGrepLinesPerQuery,
+			maxInteractionRefBytes,
+		)
+		if len(matches) != 1 || matches[0] != wantMatch {
+			t.Errorf("matches = %#v, want [%q]", matches, wantMatch)
 		}
+	}
+
+	t.Run("readBoundedLine_and_stream_overlong_single_line_with_nul", func(t *testing.T) {
+		longPath := strings.Repeat("a", maxGrepRawLineBytes+128)
+		stream := longPath + "\x001\x00MATCH\nsrc/ok.go\x007\x00MATCH\n"
+
+		// Verify stream parser does NOT latch inMultilinePath on overlong single-line record with NUL,
+		// so the subsequent valid line is preserved.
+		assertOverlongBoundedStream(t, stream, true, "src/ok.go\x007\x00MATCH", true, "src/ok.go:7:MATCH")
 
 		// Also verify NUL detection in discarded tail within a single ReadLine fragment (buffer > maxBytes).
 		smallR := bufio.NewReaderSize(strings.NewReader("0123456789abcdef0123\x001\x00MATCH\n"), 4096)
@@ -3679,61 +3582,15 @@ func TestCollectInteractionRefsMultilineFilenameAndBoundedNULFraming(t *testing.
 		if sErr != nil || string(sLine) != "0123456789abcdef" || !sExc || !sNUL {
 			t.Errorf("single-fragment discard = (%q, exc=%v, nul=%v, err=%v), want (16B, true, true, nil)", string(sLine), sExc, sNUL, sErr)
 		}
-
-		// Verify stream parser does NOT latch inMultilinePath on overlong single-line record with NUL,
-		// so the subsequent valid line is preserved.
-		matches, _, _, _ := parseGrepOutputStream(
-			strings.NewReader(stream),
-			"",
-			"",
-			false,
-			nil,
-			nil,
-			"grep",
-			maxGrepLinesPerQuery,
-			maxInteractionRefBytes,
-		)
-		if len(matches) != 1 || matches[0] != "src/ok.go:7:MATCH" {
-			t.Errorf("matches = %#v, want [\"src/ok.go:7:MATCH\"]", matches)
-		}
 	})
 
 	t.Run("readBoundedLine_and_stream_overlong_multiline_without_nul", func(t *testing.T) {
 		overlongLine1 := strings.Repeat("b", maxGrepRawLineBytes+128)
 		stream := overlongLine1 + "\nfoo.txt\x001\x00SECRET\nsrc/ok.go\x009\x00SAFE\n"
 
-		r := bufio.NewReaderSize(strings.NewReader(stream), maxGrepRawLineBytes)
-		line1, exc1, nul1, err1 := readBoundedLine(r, maxGrepRawLineBytes)
-		if err1 != nil {
-			t.Fatalf("readBoundedLine line1 err = %v", err1)
-		}
-		if len(line1) != maxGrepRawLineBytes || !exc1 || nul1 {
-			t.Errorf("line1 = (len=%d, exc=%v, nul=%v), want (len=%d, true, false)", len(line1), exc1, nul1, maxGrepRawLineBytes)
-		}
-		line2, exc2, nul2, err2 := readBoundedLine(r, maxGrepRawLineBytes)
-		if err2 != nil {
-			t.Fatalf("readBoundedLine line2 err = %v", err2)
-		}
-		if string(line2) != "foo.txt\x001\x00SECRET" || exc2 || !nul2 {
-			t.Errorf("line2 = (%q, exc=%v, nul=%v), want (%q, false, true)", string(line2), exc2, nul2, "foo.txt\x001\x00SECRET")
-		}
-
 		// Verify overlong line 1 latches inMultilinePath=true, dropping line 2 (foo.txt\x001\x00SECRET),
 		// while preserving the subsequent normal line src/ok.go:9:SAFE.
-		matches, _, _, _ := parseGrepOutputStream(
-			strings.NewReader(stream),
-			"",
-			"",
-			false,
-			nil,
-			nil,
-			"grep",
-			maxGrepLinesPerQuery,
-			maxInteractionRefBytes,
-		)
-		if len(matches) != 1 || matches[0] != "src/ok.go:9:SAFE" {
-			t.Errorf("matches = %#v, want [\"src/ok.go:9:SAFE\"]", matches)
-		}
+		assertOverlongBoundedStream(t, stream, false, "foo.txt\x001\x00SECRET", false, "src/ok.go:9:SAFE")
 	})
 
 	t.Run("three_line_multiline_filename_and_strict_headprefix_framing", func(t *testing.T) {
@@ -4920,34 +4777,40 @@ func redundantFlag(x int) bool {
 		assertNoLeak("RenderPreCommitBundle Markdown", pcMD)
 	})
 
-	// 8. Automatic diff-scoped simplification trigger (`simplify.auto_sweep = true`)
-	// on a diff containing clones, hotspots, unused helpers, and redundancies.
-	t.Run("auto_sweep_triggers_on_diff_candidates", func(t *testing.T) {
-		autoHome, autoRepo := initProjectRepo(t, t.TempDir(), nil)
-		installTestSkills(t, autoHome)
-		writeFile(t, filepath.Join(autoHome, ".claude", "skills", "refactor-expert", "SKILL.md"),
+	setupAutoSweepCalcRepo := func(t *testing.T, mutCfg func(*config.Config), commitMsg, label string) (string, string, *SweepPrepReport) {
+		t.Helper()
+		caseHome, caseRepo := initProjectRepo(t, t.TempDir(), mutCfg)
+		installTestSkills(t, caseHome)
+		writeFile(t, filepath.Join(caseHome, ".claude", "skills", "refactor-expert", "SKILL.md"),
 			"---\nname: agency-refactoring-expert\ndescription: Refactoring simplification deduplication complexity reduction specialist.\n---\n# Refactoring\n")
 
-		runGitTest(t, autoRepo, "checkout", "main")
-		writeFile(t, filepath.Join(autoRepo, "pkg", "calc", "base.go"), baseCode)
-		runGitTest(t, autoRepo, "add", "pkg/calc/base.go")
-		runGitTest(t, autoRepo, "commit", "-m", "add base calc")
+		runGitTest(t, caseRepo, "checkout", "main")
+		writeFile(t, filepath.Join(caseRepo, "pkg", "calc", "base.go"), baseCode)
+		runGitTest(t, caseRepo, "add", "pkg/calc/base.go")
+		runGitTest(t, caseRepo, "commit", "-m", "add base calc")
 
-		runGitTest(t, autoRepo, "checkout", "feat/work")
-		runGitTest(t, autoRepo, "merge", "--no-ff", "main", "-m", "sync main")
+		runGitTest(t, caseRepo, "checkout", "feat/work")
+		runGitTest(t, caseRepo, "merge", "--no-ff", "main", "-m", "sync main")
 		cleanFeature := strings.ReplaceAll(featureCode, secret, "clean_token")
-		writeFile(t, filepath.Join(autoRepo, "pkg", "calc", "feature.go"), cleanFeature)
-		runGitTest(t, autoRepo, "add", "pkg/calc/feature.go")
-		runGitTest(t, autoRepo, "commit", "-m", "add feature calc with simplification candidates")
+		writeFile(t, filepath.Join(caseRepo, "pkg", "calc", "feature.go"), cleanFeature)
+		runGitTest(t, caseRepo, "add", "pkg/calc/feature.go")
+		runGitTest(t, caseRepo, "commit", "-m", commitMsg)
 
-		rep, err := PrepareSweep(context.Background(), autoRepo, SweepOptions{
+		rep, err := PrepareSweep(context.Background(), caseRepo, SweepOptions{
 			Simplify:    false,
-			HomeDir:     autoHome,
+			HomeDir:     caseHome,
 			DiskUsageFn: ampleDisk,
 		})
 		if err != nil {
-			t.Fatalf("PrepareSweep(auto_sweep) failed: %v", err)
+			t.Fatalf("PrepareSweep(%s) failed: %v", label, err)
 		}
+		return caseHome, caseRepo, rep
+	}
+
+	// 8. Automatic diff-scoped simplification trigger (`simplify.auto_sweep = true`)
+	// on a diff containing clones, hotspots, unused helpers, and redundancies.
+	t.Run("auto_sweep_triggers_on_diff_candidates", func(t *testing.T) {
+		_, _, rep := setupAutoSweepCalcRepo(t, nil, "add feature calc with simplification candidates", "auto_sweep")
 		if !rep.OK {
 			t.Fatalf("auto_sweep should keep OK=true: checks=%+v", rep.Checks)
 		}
@@ -5125,32 +4988,8 @@ func redundantFlag(x int) bool {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				caseHome, caseRepo := initProjectRepo(t, t.TempDir(), tc.mutCfg)
-				installTestSkills(t, caseHome)
-				writeFile(t, filepath.Join(caseHome, ".claude", "skills", "refactor-expert", "SKILL.md"),
-					"---\nname: agency-refactoring-expert\ndescription: Refactoring simplification deduplication complexity reduction specialist.\n---\n# Refactoring\n")
-
-				runGitTest(t, caseRepo, "checkout", "main")
-				writeFile(t, filepath.Join(caseRepo, "pkg", "calc", "base.go"), baseCode)
-				runGitTest(t, caseRepo, "add", "pkg/calc/base.go")
-				runGitTest(t, caseRepo, "commit", "-m", "add base calc")
-
-				runGitTest(t, caseRepo, "checkout", "feat/work")
-				runGitTest(t, caseRepo, "merge", "--no-ff", "main", "-m", "sync main")
-				cleanFeature := strings.ReplaceAll(featureCode, secret, "clean_token")
-				writeFile(t, filepath.Join(caseRepo, "pkg", "calc", "feature.go"), cleanFeature)
-				runGitTest(t, caseRepo, "add", "pkg/calc/feature.go")
-				runGitTest(t, caseRepo, "commit", "-m", "add feature calc")
-
 				// Normal sweep with auto_sweep disabled must skip simplify entirely.
-				rep, err := PrepareSweep(context.Background(), caseRepo, SweepOptions{
-					Simplify:    false,
-					HomeDir:     caseHome,
-					DiskUsageFn: ampleDisk,
-				})
-				if err != nil {
-					t.Fatalf("PrepareSweep(%s) failed: %v", tc.name, err)
-				}
+				caseHome, caseRepo, rep := setupAutoSweepCalcRepo(t, tc.mutCfg, "add feature calc", tc.name)
 				if rep.SimplifyEnabled || rep.SimplifyRequired || rep.SimplifyMode || rep.SimplifyReport != nil {
 					t.Errorf("%s: expected simplify disabled, got enabled=%v required=%v mode=%v report=%v",
 						tc.name, rep.SimplifyEnabled, rep.SimplifyRequired, rep.SimplifyMode, rep.SimplifyReport)

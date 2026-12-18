@@ -816,9 +816,9 @@ func ParseFrontmatter(text string) map[string]string {
 	return data
 }
 
-// isTruncatedUTF8Tail reports whether tail (1..3 bytes) is a valid incomplete
+// IsTruncatedUTF8Tail reports whether tail (1..3 bytes) is a valid incomplete
 // leading UTF-8 sequence per RFC 3629.
-func isTruncatedUTF8Tail(tail []byte) bool {
+func IsTruncatedUTF8Tail(tail []byte) bool {
 	n := len(tail)
 	if n < 1 || n > 3 {
 		return false
@@ -887,7 +887,7 @@ func decodeBoundedSkillUTF8(skillMD string, raw []byte) (string, string) {
 	}
 	if truncated {
 		badIdx := firstInvalidUTF8Index(data)
-		if badIdx >= 0 && len(data)-badIdx <= 3 && isTruncatedUTF8Tail(data[badIdx:]) {
+		if badIdx >= 0 && len(data)-badIdx <= 3 && IsTruncatedUTF8Tail(data[badIdx:]) {
 			return string(data[:badIdx]), ""
 		}
 	}
@@ -1145,7 +1145,7 @@ func discoverSkillsWithConfig(
 			return
 		}
 
-		text, readWarn := readSkillTextBounded(canonical)
+		text, readWarn := ReadSkillTextBounded(canonical)
 		if readWarn != "" {
 			warn(readWarn)
 			return

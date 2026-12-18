@@ -214,17 +214,7 @@ func TestPR2DogfoodAndEmbeddedKitAssets(t *testing.T) {
 	repoRoot := findRepoRoot(t)
 
 	// 1. `sync --check --json` on real dogfooded stewardkit repo and drifted synthetic repo
-	code, out, errOut := runCLI(t, nil, "sync", repoRoot, "--check", "--json")
-	if code != 0 {
-		t.Fatalf("[sync --check dogfood] failed (code=%d): stdout=%s stderr=%s", code, out, errOut)
-	}
-	var syncPayload map[string]any
-	if err := json.Unmarshal([]byte(out), &syncPayload); err != nil {
-		t.Fatalf("invalid sync JSON: %v\n%s", err, out)
-	}
-	if syncPayload["ok"] != true {
-		t.Errorf("dogfood sync --check ok = %v, want true", syncPayload["ok"])
-	}
+	syncPayload := runCLIJSONOK(t, "sync --check dogfood", "sync", repoRoot, "--check", "--json")
 
 	driftedRepo := t.TempDir()
 	initCode, _, initErr := runCLI(t, nil, "init", driftedRepo, "--harnesses", "antigravity,claude,copilot", "--json")
@@ -237,7 +227,7 @@ func TestPR2DogfoodAndEmbeddedKitAssets(t *testing.T) {
 	if err := os.Remove(filepath.Join(driftedRepo, "CLAUDE.md")); err != nil {
 		t.Fatal(err)
 	}
-	code, out, _ = runCLI(t, nil, "sync", driftedRepo, "--check", "--json")
+	code, out, _ := runCLI(t, nil, "sync", driftedRepo, "--check", "--json")
 	if code != 1 {
 		t.Fatalf("[sync --check drifted] expected exit 1, got %d (%s)", code, out)
 	}

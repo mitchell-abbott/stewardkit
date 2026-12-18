@@ -29,60 +29,68 @@ type syncJSONPayload struct {
 	ConfigBackfillChanges   *[]string        `json:"config_backfill_changes,omitempty"`
 }
 
+func toSyncActionJSON(results []installer.FileSyncResult) []syncActionJSON {
+	actions := make([]syncActionJSON, len(results))
+	for i, res := range results {
+		actions[i] = syncActionJSON{
+			Path:     res.RelPath,
+			Action:   res.Status,
+			ByteSize: res.BytesSize,
+		}
+	}
+	return actions
+}
+
+func appendSyncResultRows(rows [][3]string, prefix string, report *installer.SyncReport, failOnDrift bool) [][3]string {
+	for _, res := range report.Results {
+		status := "PASS"
+		if res.Status == "error" || (failOnDrift && res.Status == "drift") {
+			status = "FAIL"
+		}
+		rows = append(rows, [3]string{
+			status,
+			res.RelPath,
+			fmt.Sprintf("%s%s (%d bytes)", prefix, res.Status, res.BytesSize),
+		})
+	}
+	for _, errMsg := range report.Errors {
+		rows = append(rows, [3]string{"FAIL", "error", errMsg})
+	}
+	return rows
+}
+
 func (a *App) newSyncCommand() *cobra.Command {
 	var (
 		check             bool
 		backfillHarnesses bool
 		backfillConfig    bool
-		dryRun            bool
-		asJSON            bool
+		common            dryRunJSONFlags
 	)
 
-	cmd := &cobra.Command{
-		Use:   "sync [repo]",
-		Short: "Idempotently update managed workflow blocks across configured harness files.",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			repo, err := config.FindRepoRoot(repoArg)
-			if err != nil {
-				return a.emitError("sync", err, asJSON)
-			}
-
+	cmd := a.newRepoCommand(
+		"sync [repo]",
+		"Idempotently update managed workflow blocks across configured harness files.",
+		"sync",
+		&common.asJSON,
+		func(cmd *cobra.Command, repo string) error {
 			report, err := installer.SyncRepo(cmd.Context(), repo, installer.SyncOptions{
 				Check:             check,
-				DryRun:            dryRun,
+				DryRun:            common.dryRun,
 				BackfillHarnesses: backfillHarnesses,
 				BackfillConfig:    backfillConfig,
 			})
 			if err != nil {
-				return a.emitError("sync", err, asJSON)
+				return a.emitError("sync", err, common.asJSON)
 			}
 
-			if asJSON {
-				actions := make([]syncActionJSON, len(report.Results))
-				for i, res := range report.Results {
-					actions[i] = syncActionJSON{
-						Path:     res.RelPath,
-						Action:   res.Status,
-						ByteSize: res.BytesSize,
-					}
-				}
-				errs := report.Errors
-				if errs == nil {
-					errs = []string{}
-				}
+			if common.asJSON {
 				payload := syncJSONPayload{
 					OK:      report.OK(),
 					Repo:    repo,
 					Check:   check,
-					DryRun:  dryRun,
-					Actions: actions,
-					Errors:  errs,
+					DryRun:  common.dryRun,
+					Actions: toSyncActionJSON(report.Results),
+					Errors:  nonNilStrings(report.Errors),
 				}
 				if report.HarnessesBackfill != nil {
 					payload.HarnessesBackfill = report.HarnessesBackfill
@@ -93,23 +101,14 @@ func (a *App) newSyncCommand() *cobra.Command {
 					payload.ConfigBackfill = report.ConfigBackfill
 					detail := report.ConfigBackfillDetail
 					payload.ConfigBackfillDetail = &detail
-					changes := report.ConfigBackfillChanges
-					if changes == nil {
-						changes = []string{}
-					}
+					changes := nonNilStrings(report.ConfigBackfillChanges)
 					payload.ConfigBackfillChanges = &changes
 				}
-				if err := emitJSON(a.Stdout, payload); err != nil {
-					return a.emitError("sync", err, false)
-				}
-				if !report.OK() {
-					return &exitError{code: 1, reported: true}
-				}
-				return nil
+				return a.emitCommandJSONStatus("sync", payload, report.OK())
 			}
 
 			prefix := ""
-			if dryRun {
+			if common.dryRun {
 				prefix = "[dry-run] "
 			}
 			rows := make([][3]string, 0, len(report.Results)+len(report.Errors)+2)
@@ -127,27 +126,11 @@ func (a *App) newSyncCommand() *cobra.Command {
 					fmt.Sprintf("%s%s (%s)", prefix, *report.ConfigBackfill, report.ConfigBackfillDetail),
 				})
 			}
-			for _, res := range report.Results {
-				status := "PASS"
-				if res.Status == "drift" || res.Status == "error" {
-					status = "FAIL"
-				}
-				rows = append(rows, [3]string{
-					status,
-					res.RelPath,
-					fmt.Sprintf("%s%s (%d bytes)", prefix, res.Status, res.BytesSize),
-				})
-			}
-			for _, errMsg := range report.Errors {
-				rows = append(rows, [3]string{"FAIL", "error", errMsg})
-			}
+			rows = appendSyncResultRows(rows, prefix, report, true)
 			printTable(a.Stdout, rows)
-			if !report.OK() {
-				return &exitError{code: 1, reported: true}
-			}
-			return nil
+			return statusExitError(report.OK())
 		},
-	}
+	)
 
 	cmd.Flags().BoolVar(&check, "check", false, "Report drift without writing and exit 1 if out of sync.")
 	cmd.Flags().BoolVar(
@@ -162,7 +145,6 @@ func (a *App) newSyncCommand() *cobra.Command {
 		false,
 		`Surgically backfill missing [stewardkit.specialists] and [stewardkit.simplify] defaults and clear legacy recommended_specialist_catalog in .stewardkit.toml before syncing.`,
 	)
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview without writing.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output sync results as JSON.")
+	common.bind(cmd.Flags(), "", "Output sync results as JSON.")
 	return cmd
 }

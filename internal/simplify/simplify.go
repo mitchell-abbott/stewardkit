@@ -100,7 +100,7 @@ func validateScopeTargetsInRoot(rootHandle *os.Root, rawPaths []string) ([]valid
 		}
 
 		// Reject `..` across both POSIX and Windows separators before any cleaning.
-		for _, seg := range splitScopeSegments(raw) {
+		for _, seg := range fsutil.SplitRawSegments(raw) {
 			if seg == ".." {
 				return nil, &SimplifyError{Msg: fmt.Sprintf("invalid --scope path %q: parent traversal ('..') is not allowed", raw)}
 			}
@@ -110,7 +110,7 @@ func validateScopeTargetsInRoot(rootHandle *os.Root, rawPaths []string) ([]valid
 		// POSIX `.\.` and `.\` (where `\` is a literal filename character) never collapse to `.`.
 		var cleanParts []string
 		if runtime.GOOS == "windows" {
-			for _, seg := range splitScopeSegments(raw) {
+			for _, seg := range fsutil.SplitRawSegments(raw) {
 				if seg == "" || seg == "." {
 					continue
 				}
@@ -145,23 +145,6 @@ func validateScopeTargetsInRoot(rootHandle *os.Root, rawPaths []string) ([]valid
 		return targets[i].relPath < targets[j].relPath
 	})
 	return targets, nil
-}
-
-func splitScopeSegments(raw string) []string {
-	var parts []string
-	start := 0
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '/' || raw[i] == '\\' {
-			if i > start {
-				parts = append(parts, raw[start:i])
-			}
-			start = i + 1
-		}
-	}
-	if start < len(raw) {
-		parts = append(parts, raw[start:])
-	}
-	return parts
 }
 
 func splitPOSIXScopeSegments(raw string) []string {
@@ -688,6 +671,429 @@ func Analyze(repoRoot string, opts Options) (*SimplifyReport, error) {
 	return rep, err
 }
 
+type resolvedSimplifyScope struct {
+	scopeKind        string
+	validatedTargets []validatedScopeTarget
+	cleanScopePaths  []string
+	diffTargetPaths  []string
+	coversWholeRepo  bool
+}
+
+func normalizeSimplifyScopeKind(raw string) (string, error) {
+	scopeKind := strings.TrimSpace(raw)
+	if scopeKind == "" {
+		return ScopeDiff, nil
+	}
+	switch scopeKind {
+	case ScopeDiff, ScopePaths, ScopeBaseline:
+		return scopeKind, nil
+	default:
+		return "", &SimplifyError{Msg: fmt.Sprintf("invalid simplify scope kind %q", scopeKind)}
+	}
+}
+
+func resolveSimplifyScope(
+	rootHandle *os.Root,
+	scopeKind string,
+	rawScopePaths []string,
+) (resolvedSimplifyScope, error) {
+	scope := resolvedSimplifyScope{
+		scopeKind:       scopeKind,
+		cleanScopePaths: []string{},
+	}
+	switch scopeKind {
+	case ScopePaths:
+		targets, err := validateScopeTargetsInRoot(rootHandle, rawScopePaths)
+		if err != nil {
+			return resolvedSimplifyScope{}, err
+		}
+		scope.validatedTargets = targets
+		scope.cleanScopePaths = make([]string, len(targets))
+		for i, t := range targets {
+			scope.cleanScopePaths[i] = t.relPath
+		}
+		scope.coversWholeRepo = hasRootScopeTarget(targets)
+	case ScopeDiff:
+		seen := make(map[string]bool, len(rawScopePaths))
+		for _, p := range rawScopePaths {
+			norm := path.Clean(normalizeRelPathForOS(p))
+			if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "../") {
+				continue
+			}
+			if !seen[norm] {
+				seen[norm] = true
+				scope.diffTargetPaths = append(scope.diffTargetPaths, norm)
+			}
+		}
+		sort.Strings(scope.diffTargetPaths)
+	case ScopeBaseline:
+		scope.coversWholeRepo = true
+	}
+	return scope, nil
+}
+
+func matchesSimplifyLangSpec(relPath string) bool {
+	_, ok := langSpecForPath(relPath)
+	return ok
+}
+
+func newUnusedHelperCandidate(def privateHelperDef) UnusedHelperCandidate {
+	return UnusedHelperCandidate{
+		Path:                 def.path,
+		Symbol:               def.symbol,
+		Line:                 def.line,
+		VerifyBeforeDeleting: true,
+		Note:                 UnusedHelperNote,
+	}
+}
+
+func collectUnusedFromHashes(helperDefs []privateHelperDef, hashes map[uint64]uint8) []UnusedHelperCandidate {
+	var out []UnusedHelperCandidate
+	for _, def := range helperDefs {
+		if int(hashes[hashIdentFNV1aFold(def.symbol, def.foldCase)]) <= def.selfRefCap() {
+			out = append(out, newUnusedHelperCandidate(def))
+		}
+	}
+	return out
+}
+
+func collectUnusedFromCounts(helperDefs []privateHelperDef, counts map[string]*int) []UnusedHelperCandidate {
+	var out []UnusedHelperCandidate
+	for _, def := range helperDefs {
+		if ptr := counts[def.countKey()]; ptr != nil && *ptr <= def.selfRefCap() {
+			out = append(out, newUnusedHelperCandidate(def))
+		}
+	}
+	return out
+}
+
+// simplifyAnalysisState holds streaming accumulator state across Pass 1 and Pass 2
+// for a single AnalyzeWithDiffPrescreen invocation.
+type simplifyAnalysisState struct {
+	rootHandle      *os.Root
+	resolvedRoot    string
+	scope           resolvedSimplifyScope
+	dedupCfg        prescreens.DedupConfig
+	diffOpts        *prescreens.DiffDedupFusionOptions
+	normExempt      []string
+	ignoreMatcher   *gitutil.BlockedGlobMatcher
+	caseInsensitive bool
+	walkState       *walkBudgetState
+
+	hotspots              []ComplexityHotspot
+	redundancies          []RedundancyPattern
+	helperDefs            []privateHelperDef
+	scannedFiles          []string
+	inScopeFileSet        map[string]bool
+	baselineIdentHashes   map[uint64]uint8
+	baselineHashOverflow  bool
+	candidateSymbolCounts map[string]*int
+	hasFoldedCandidate    bool
+	totalRepoFilesScanned int
+	unusedCandidates      []UnusedHelperCandidate
+}
+
+func newSimplifyAnalysisState(
+	rootHandle *os.Root,
+	resolvedRoot string,
+	scope resolvedSimplifyScope,
+	dedupCfg prescreens.DedupConfig,
+	diffOpts *prescreens.DiffDedupFusionOptions,
+	opts Options,
+) *simplifyAnalysisState {
+	caseInsensitive := opts.CaseInsensitive || runtime.GOOS == "windows"
+	s := &simplifyAnalysisState{
+		rootHandle:      rootHandle,
+		resolvedRoot:    resolvedRoot,
+		scope:           scope,
+		dedupCfg:        dedupCfg,
+		diffOpts:        diffOpts,
+		normExempt:      prescreens.NormalizeExemptPatterns(opts.ExemptPatterns),
+		ignoreMatcher:   gitutil.CompileBlockedStagedGlobs(opts.IgnoreGlobs),
+		caseInsensitive: caseInsensitive,
+		walkState:       newWalkBudgetState(caseInsensitive),
+		inScopeFileSet:  make(map[string]bool),
+	}
+	// Identifier counting state for Detector 3 Pass 2.
+	// For ScopeBaseline and `--scope .` (coversWholeRepo): stream FNV-1a hashes during the
+	// single unified repo walk; fall back to a targeted counting walk only if the 250k unique-hash
+	// cap is reached. For ScopeDiff/subset ScopePaths: count only candidate symbols during the
+	// unified repo dedup walk.
+	if scope.coversWholeRepo {
+		s.baselineIdentHashes = make(map[uint64]uint8, 4096)
+	}
+	return s
+}
+
+func (s *simplifyAnalysisState) analyzeInScopeFile(sf loadedSourceFile) {
+	s.totalRepoFilesScanned++
+	s.scannedFiles = append(s.scannedFiles, sf.relPath)
+	s.inScopeFileSet[sf.relPath] = true
+
+	var lines []string
+	if sf.partition == prescreens.PartitionProd &&
+		(sf.spec.id == langGo || sf.spec.id == langRust || sf.spec.id == langDart || sf.spec.id == langElixir) {
+		lines = strings.Split(sf.content, "\n")
+	}
+	var tokens []token
+	var strippedIndent []indentLine
+	if sf.spec.family == familyIndent {
+		strippedIndent = stripIndentLangLines(sf.content)
+	} else if sf.spec.family == familyBrace || sf.spec.family == familyKeyword {
+		tokens = tokenizeFile(sf.content, sf.spec.style)
+	}
+
+	// Detector 2: Structural Complexity Hotspots (periodically pruned to bound memory).
+	if h := scanComplexityHotspots(sf.relPath, sf.spec, tokens, strippedIndent); len(h) > 0 {
+		s.hotspots = append(s.hotspots, h...)
+		if len(s.hotspots) >= 4*maxFindingsPerDetector {
+			s.hotspots = sortAndCapComplexityHotspots(s.hotspots)
+		}
+	}
+
+	// Detector 4: Trivial Redundancy Patterns (periodically pruned to bound memory).
+	if r := scanRedundancyPatterns(sf.relPath, sf.spec, tokens, strippedIndent); len(r) > 0 {
+		s.redundancies = append(s.redundancies, r...)
+		if len(s.redundancies) >= 4*maxFindingsPerDetector {
+			s.redundancies = sortAndCapRedundancyPatterns(s.redundancies)
+		}
+	}
+
+	// Detector 3 Pass 1: Private helper definitions in non-test source files.
+	if sf.partition == prescreens.PartitionProd {
+		if defs := extractPrivateHelpers(sf.relPath, sf.spec, tokens, lines, strippedIndent); len(defs) > 0 {
+			s.helperDefs = append(s.helperDefs, defs...)
+		}
+	}
+
+	if s.scope.coversWholeRepo && !s.baselineHashOverflow {
+		fold := sf.spec.style&lexFoldCase != 0
+		scanIdentifiers(sf.content, sf.spec.style, func(ident string) {
+			if s.baselineHashOverflow {
+				return
+			}
+			h := hashIdentFNV1aFold(ident, fold)
+			cur, exists := s.baselineIdentHashes[h]
+			if !exists {
+				if len(s.baselineIdentHashes) >= maxIdentMapEntries {
+					s.baselineHashOverflow = true
+					return
+				}
+				s.baselineIdentHashes[h] = 1
+			} else if cur < 250 {
+				s.baselineIdentHashes[h] = cur + 1
+			}
+		})
+	}
+}
+
+// runWholeRepoWalk executes a single unified os.Root repository walk feeding Detectors 2, 3, 4
+// and Tier 1 clone clustering (+ fused diff-scoped dedup_prescreen when requested).
+func (s *simplifyAnalysisState) runWholeRepoWalk() ([]prescreens.CloneCluster, []prescreens.PrescreenFinding, bool) {
+	return prescreens.ScanRepoDedupClustersAndDiffWithOptions(
+		s.resolvedRoot,
+		s.dedupCfg,
+		prescreens.RepoDedupScanOptions{
+			CaseInsensitive:  s.caseInsensitive,
+			ExtraFileMatcher: matchesSimplifyLangSpec,
+			DiffPrescreen:    s.diffOpts,
+			OnFile: func(relPath, partition, content string) {
+				spec, ok := langSpecForPath(relPath)
+				if !ok {
+					return
+				}
+				s.analyzeInScopeFile(loadedSourceFile{
+					relPath:   relPath,
+					partition: partition,
+					spec:      spec,
+					content:   content,
+				})
+			},
+			OnWalkComplete: s.finalizeWholeRepoWalk,
+		},
+	)
+}
+
+func (s *simplifyAnalysisState) finalizeWholeRepoWalk() {
+	if len(s.helperDefs) > 0 {
+		if !s.baselineHashOverflow {
+			s.unusedCandidates = collectUnusedFromHashes(s.helperDefs, s.baselineIdentHashes)
+		} else {
+			s.candidateSymbolCounts, s.hasFoldedCandidate = initCandidateSymbolCounts(s.helperDefs)
+			pass2State := newWalkBudgetState(s.caseInsensitive)
+			walkSubtreeStreaming(s.rootHandle, "", pass2State, s.normExempt, s.ignoreMatcher, func(sf loadedSourceFile) {
+				countCandidateIdentifiers(sf.content, sf.spec.style, s.candidateSymbolCounts, s.hasFoldedCandidate)
+			})
+			if pass2State.truncated {
+				s.walkState.truncated = true
+			}
+			s.unusedCandidates = collectUnusedFromCounts(s.helperDefs, s.candidateSymbolCounts)
+		}
+		s.unusedCandidates = sortAndCapUnusedHelpers(s.unusedCandidates)
+	}
+	s.hotspots = sortAndCapComplexityHotspots(s.hotspots)
+	s.redundancies = sortAndCapRedundancyPatterns(s.redundancies)
+	// Release identifier maps and helper definitions before clone hash index allocation.
+	s.baselineIdentHashes = nil
+	s.helperDefs = nil
+	s.candidateSymbolCounts = nil
+}
+
+// analyzeScopedPass1 loads and analyzes only in-scope files strictly via os.Root
+// for ScopeDiff and non-root ScopePaths requests.
+func (s *simplifyAnalysisState) analyzeScopedPass1() {
+	switch s.scope.scopeKind {
+	case ScopeDiff:
+		for _, relPath := range s.scope.diffTargetPaths {
+			if sf, ok := loadVerifiedFilePathInRoot(s.rootHandle, relPath, s.walkState, s.normExempt, s.ignoreMatcher); ok {
+				s.analyzeInScopeFile(sf)
+			}
+		}
+	case ScopePaths:
+		for _, target := range s.scope.validatedTargets {
+			if target.isDir {
+				subRoot, serr := openVerifiedSubdirRoot(s.rootHandle, target.relPath)
+				if serr == nil && subRoot != nil {
+					walkSubtreeStreaming(subRoot, target.relPath, s.walkState, s.normExempt, s.ignoreMatcher, s.analyzeInScopeFile)
+					_ = subRoot.Close()
+				}
+			} else {
+				if sf, ok := loadVerifiedFilePathInRoot(s.rootHandle, target.relPath, s.walkState, s.normExempt, s.ignoreMatcher); ok {
+					s.analyzeInScopeFile(sf)
+				}
+			}
+		}
+	}
+}
+
+// runSeededRepoWalk executes a unified single seed-scoped repo walk for Detector 3 Pass 2
+// caller counting + Detector 1 clone clustering (+ fused diff-scoped dedup_prescreen when requested).
+func (s *simplifyAnalysisState) runSeededRepoWalk() ([]prescreens.CloneCluster, []prescreens.PrescreenFinding, bool) {
+	if len(s.inScopeFileSet) == 0 {
+		if s.diffOpts != nil {
+			// No in-scope source files exist on disk (e.g., deletion-only or non-source diff);
+			// run standalone ScanDiffDedup (O(1) fast path when diff has 0 eligible added lines).
+			diffFindings := prescreens.ScanDiffDedup(
+				s.resolvedRoot,
+				s.diffOpts.DiffText,
+				s.diffOpts.RepoSubpath,
+				s.diffOpts.CaseInsensitiveSubpath,
+				s.dedupCfg,
+			)
+			return nil, diffFindings, false
+		}
+		return nil, nil, false
+	}
+
+	seedPaths := make([]string, 0, len(s.inScopeFileSet))
+	for p := range s.inScopeFileSet {
+		seedPaths = append(seedPaths, p)
+	}
+	sort.Strings(seedPaths)
+
+	var (
+		visitedInScope      map[string]bool
+		inScopeLower        map[string]bool
+		visitedInScopeLower map[string]bool
+		walkOpts            = prescreens.RepoDedupScanOptions{
+			CaseInsensitive: s.caseInsensitive,
+			SeedPaths:       seedPaths,
+			DiffPrescreen:   s.diffOpts,
+		}
+	)
+	if len(s.helperDefs) > 0 {
+		s.candidateSymbolCounts, s.hasFoldedCandidate = initCandidateSymbolCounts(s.helperDefs)
+		visitedInScope = make(map[string]bool, len(s.inScopeFileSet))
+		if s.caseInsensitive {
+			inScopeLower = make(map[string]bool, len(s.inScopeFileSet))
+			visitedInScopeLower = make(map[string]bool, len(s.inScopeFileSet))
+			for p := range s.inScopeFileSet {
+				inScopeLower[strings.ToLower(p)] = true
+			}
+		}
+		walkOpts.ExtraFileMatcher = matchesSimplifyLangSpec
+		walkOpts.OnFile = func(relPath, partition, content string) {
+			spec, ok := langSpecForPath(relPath)
+			if !ok {
+				return
+			}
+			if s.inScopeFileSet[relPath] {
+				visitedInScope[relPath] = true
+				if s.caseInsensitive {
+					visitedInScopeLower[strings.ToLower(relPath)] = true
+				}
+			} else if s.caseInsensitive && inScopeLower[strings.ToLower(relPath)] {
+				visitedInScope[relPath] = true
+				visitedInScopeLower[strings.ToLower(relPath)] = true
+			} else {
+				s.totalRepoFilesScanned++
+			}
+			countCandidateIdentifiers(content, spec.style, s.candidateSymbolCounts, s.hasFoldedCandidate)
+		}
+	}
+	walkOpts.OnWalkComplete = func() {
+		if len(s.helperDefs) > 0 {
+			// Tiny bounded fallback only for in-scope files not visited if repo walk truncated early.
+			if len(visitedInScope) < len(s.scannedFiles) {
+				fallbackState := newWalkBudgetState(s.caseInsensitive)
+				for _, relPath := range s.scannedFiles {
+					if visitedInScope[relPath] || (s.caseInsensitive && visitedInScopeLower[strings.ToLower(relPath)]) {
+						continue
+					}
+					if sf, ok := loadVerifiedFilePathInRoot(s.rootHandle, relPath, fallbackState, s.normExempt, s.ignoreMatcher); ok {
+						countCandidateIdentifiers(sf.content, sf.spec.style, s.candidateSymbolCounts, s.hasFoldedCandidate)
+					}
+				}
+			}
+			s.unusedCandidates = sortAndCapUnusedHelpers(collectUnusedFromCounts(s.helperDefs, s.candidateSymbolCounts))
+		}
+		s.hotspots = sortAndCapComplexityHotspots(s.hotspots)
+		s.redundancies = sortAndCapRedundancyPatterns(s.redundancies)
+		// Release temporary maps before clone hash index allocation.
+		s.helperDefs = nil
+		s.candidateSymbolCounts = nil
+		visitedInScope = nil
+		inScopeLower = nil
+		visitedInScopeLower = nil
+	}
+	return prescreens.ScanRepoDedupClustersAndDiffWithOptions(s.resolvedRoot, s.dedupCfg, walkOpts)
+}
+
+func (s *simplifyAnalysisState) populateReport(
+	report *SimplifyReport,
+	rawClusters []prescreens.CloneCluster,
+	dedupTruncated bool,
+) {
+	if dedupTruncated {
+		s.walkState.truncated = true
+	}
+
+	filteredClusters := filterAndRankCloneClusters(
+		rawClusters,
+		s.scope.scopeKind,
+		s.inScopeFileSet,
+		s.scope.validatedTargets,
+		s.caseInsensitive,
+	)
+
+	// Lazily extract redacted snippets only for the <= 150 winning findings.
+	s.hotspots = sortAndCapComplexityHotspots(s.hotspots)
+	s.unusedCandidates = sortAndCapUnusedHelpers(s.unusedCandidates)
+	s.redundancies = sortAndCapRedundancyPatterns(s.redundancies)
+	populateWinningSnippets(s.rootHandle, s.hotspots, s.unusedCandidates, s.redundancies)
+
+	sort.Strings(s.scannedFiles)
+
+	report.ScannedFiles = nonNilStrings(s.scannedFiles)
+	report.ScannedFileCount = len(s.scannedFiles)
+	report.TotalRepoFilesScanned = s.totalRepoFilesScanned
+	report.Truncated = s.walkState.truncated
+	report.CloneClusters = filteredClusters
+	report.ComplexityHotspots = s.hotspots
+	report.UnusedHelperCandidates = s.unusedCandidates
+	report.RedundancyPatterns = s.redundancies
+}
+
 // AnalyzeWithDiffPrescreen executes all 4 deterministic Tier 2 simplification detectors
 // over repoRoot and, when diffOpts != nil, fuses diff-scoped Tier 1 dedup_prescreen onto
 // the same single os.Root repository walk without changing SimplifyReport's JSON schema.
@@ -696,14 +1102,9 @@ func AnalyzeWithDiffPrescreen(
 	opts Options,
 	diffOpts *prescreens.DiffDedupFusionOptions,
 ) (*SimplifyReport, []prescreens.PrescreenFinding, error) {
-	scopeKind := strings.TrimSpace(opts.ScopeKind)
-	if scopeKind == "" {
-		scopeKind = ScopeDiff
-	}
-	switch scopeKind {
-	case ScopeDiff, ScopePaths, ScopeBaseline:
-	default:
-		return nil, nil, &SimplifyError{Msg: fmt.Sprintf("invalid simplify scope kind %q", scopeKind)}
+	scopeKind, err := normalizeSimplifyScopeKind(opts.ScopeKind)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	resolvedRoot, err := resolveSimplifyRepoRoot(repoRoot)
@@ -719,46 +1120,14 @@ func AnalyzeWithDiffPrescreen(
 	}
 	defer rootHandle.Close()
 
-	normExempt := prescreens.NormalizeExemptPatterns(opts.ExemptPatterns)
-	ignoreMatcher := gitutil.CompileBlockedStagedGlobs(opts.IgnoreGlobs)
-
-	var (
-		validatedTargets []validatedScopeTarget
-		cleanScopePaths  []string
-		diffTargetPaths  []string
-	)
-
-	switch scopeKind {
-	case ScopePaths:
-		validatedTargets, err = validateScopeTargetsInRoot(rootHandle, opts.ScopePaths)
-		if err != nil {
-			return nil, nil, err
-		}
-		cleanScopePaths = make([]string, len(validatedTargets))
-		for i, t := range validatedTargets {
-			cleanScopePaths[i] = t.relPath
-		}
-	case ScopeDiff:
-		seen := make(map[string]bool, len(opts.ScopePaths))
-		for _, p := range opts.ScopePaths {
-			norm := path.Clean(normalizeRelPathForOS(p))
-			if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "../") {
-				continue
-			}
-			if !seen[norm] {
-				seen[norm] = true
-				diffTargetPaths = append(diffTargetPaths, norm)
-			}
-		}
-		sort.Strings(diffTargetPaths)
-		cleanScopePaths = []string{}
-	case ScopeBaseline:
-		cleanScopePaths = []string{}
+	scope, err := resolveSimplifyScope(rootHandle, scopeKind, opts.ScopePaths)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	report := &SimplifyReport{
-		ScopeKind:              scopeKind,
-		ScopePaths:             cleanScopePaths,
+		ScopeKind:              scope.scopeKind,
+		ScopePaths:             scope.cleanScopePaths,
 		ScannedFiles:           []string{},
 		CloneClusters:          []prescreens.CloneCluster{},
 		ComplexityHotspots:     []ComplexityHotspot{},
@@ -774,7 +1143,7 @@ func AnalyzeWithDiffPrescreen(
 		ExemptPatterns: opts.ExemptPatterns,
 	}
 
-	if scopeKind == ScopeDiff && len(diffTargetPaths) == 0 {
+	if scope.scopeKind == ScopeDiff && len(scope.diffTargetPaths) == 0 {
 		var diffFindings []prescreens.PrescreenFinding
 		if diffOpts != nil {
 			diffFindings = prescreens.ScanDiffDedup(
@@ -788,324 +1157,25 @@ func AnalyzeWithDiffPrescreen(
 		return report, diffFindings, nil
 	}
 
-	caseInsensitive := opts.CaseInsensitive || runtime.GOOS == "windows"
-	coversWholeRepo := scopeKind == ScopeBaseline || hasRootScopeTarget(validatedTargets)
-	state := newWalkBudgetState(caseInsensitive)
+	analysis := newSimplifyAnalysisState(rootHandle, resolvedRoot, scope, dedupCfg, diffOpts, opts)
 
 	var (
-		hotspots       []ComplexityHotspot
-		redundancies   []RedundancyPattern
-		helperDefs     []privateHelperDef
-		scannedFiles   []string
-		inScopeFileSet = make(map[string]bool)
+		rawClusters    []prescreens.CloneCluster
+		diffFindings   []prescreens.PrescreenFinding
+		dedupTruncated bool
 	)
-
-	// Identifier counting state for Detector 3 Pass 2.
-	// For ScopeBaseline and `--scope .` (coversWholeRepo): stream FNV-1a hashes during the
-	// single unified repo walk; fall back to a targeted counting walk only if the 250k unique-hash
-	// cap is reached. For ScopeDiff/subset ScopePaths: count only candidate symbols during the
-	// unified repo dedup walk.
-	var (
-		baselineIdentHashes   map[uint64]uint8
-		baselineHashOverflow  bool
-		candidateSymbolCounts map[string]*int
-		hasFoldedCandidate    bool
-		totalRepoFilesScanned int
-		unusedCandidates      []UnusedHelperCandidate
-	)
-	if coversWholeRepo {
-		baselineIdentHashes = make(map[uint64]uint8, 4096)
-	}
-
-	analyzeInScopeFile := func(sf loadedSourceFile) {
-		totalRepoFilesScanned++
-		scannedFiles = append(scannedFiles, sf.relPath)
-		inScopeFileSet[sf.relPath] = true
-
-		var lines []string
-		if sf.partition == prescreens.PartitionProd &&
-			(sf.spec.id == langGo || sf.spec.id == langRust || sf.spec.id == langDart || sf.spec.id == langElixir) {
-			lines = strings.Split(sf.content, "\n")
-		}
-		var tokens []token
-		var strippedIndent []indentLine
-		if sf.spec.family == familyIndent {
-			strippedIndent = stripIndentLangLines(sf.content)
-		} else if sf.spec.family == familyBrace || sf.spec.family == familyKeyword {
-			tokens = tokenizeFile(sf.content, sf.spec.style)
-		}
-
-		// Detector 2: Structural Complexity Hotspots (periodically pruned to bound memory).
-		if h := scanComplexityHotspots(sf.relPath, sf.spec, tokens, strippedIndent); len(h) > 0 {
-			hotspots = append(hotspots, h...)
-			if len(hotspots) >= 4*maxFindingsPerDetector {
-				hotspots = sortAndCapComplexityHotspots(hotspots)
-			}
-		}
-
-		// Detector 4: Trivial Redundancy Patterns (periodically pruned to bound memory).
-		if r := scanRedundancyPatterns(sf.relPath, sf.spec, tokens, strippedIndent); len(r) > 0 {
-			redundancies = append(redundancies, r...)
-			if len(redundancies) >= 4*maxFindingsPerDetector {
-				redundancies = sortAndCapRedundancyPatterns(redundancies)
-			}
-		}
-
-		// Detector 3 Pass 1: Private helper definitions in non-test source files.
-		if sf.partition == prescreens.PartitionProd {
-			if defs := extractPrivateHelpers(sf.relPath, sf.spec, tokens, lines, strippedIndent); len(defs) > 0 {
-				helperDefs = append(helperDefs, defs...)
-			}
-		}
-
-		if coversWholeRepo && !baselineHashOverflow {
-			fold := sf.spec.style&lexFoldCase != 0
-			scanIdentifiers(sf.content, sf.spec.style, func(ident string) {
-				if baselineHashOverflow {
-					return
-				}
-				h := hashIdentFNV1aFold(ident, fold)
-				cur, exists := baselineIdentHashes[h]
-				if !exists {
-					if len(baselineIdentHashes) >= maxIdentMapEntries {
-						baselineHashOverflow = true
-						return
-					}
-					baselineIdentHashes[h] = 1
-				} else if cur < 250 {
-					baselineIdentHashes[h] = cur + 1
-				}
-			})
-		}
-	}
-
-	extraMatcher := func(relPath string) bool {
-		_, ok := langSpecForPath(relPath)
-		return ok
-	}
-
-	var rawClusters []prescreens.CloneCluster
-	var diffFindings []prescreens.PrescreenFinding
-	var dedupTruncated bool
-
-	if coversWholeRepo {
-		// Single unified os.Root repository walk feeding Detectors 2, 3, 4 AND Tier 1 clone clustering.
-		rawClusters, diffFindings, dedupTruncated = prescreens.ScanRepoDedupClustersAndDiffWithOptions(
-			resolvedRoot,
-			dedupCfg,
-			prescreens.RepoDedupScanOptions{
-				CaseInsensitive:  caseInsensitive,
-				ExtraFileMatcher: extraMatcher,
-				DiffPrescreen:    diffOpts,
-				OnFile: func(relPath, partition, content string) {
-					spec, ok := langSpecForPath(relPath)
-					if !ok {
-						return
-					}
-					analyzeInScopeFile(loadedSourceFile{
-						relPath:   relPath,
-						partition: partition,
-						spec:      spec,
-						content:   content,
-					})
-				},
-				OnWalkComplete: func() {
-					if len(helperDefs) > 0 {
-						if !baselineHashOverflow {
-							for _, def := range helperDefs {
-								if int(baselineIdentHashes[hashIdentFNV1aFold(def.symbol, def.foldCase)]) <= def.selfRefCap() {
-									unusedCandidates = append(unusedCandidates, UnusedHelperCandidate{
-										Path:                 def.path,
-										Symbol:               def.symbol,
-										Line:                 def.line,
-										VerifyBeforeDeleting: true,
-										Note:                 UnusedHelperNote,
-									})
-								}
-							}
-						} else {
-							candidateSymbolCounts, hasFoldedCandidate = initCandidateSymbolCounts(helperDefs)
-							pass2State := newWalkBudgetState(caseInsensitive)
-							walkSubtreeStreaming(rootHandle, "", pass2State, normExempt, ignoreMatcher, func(sf loadedSourceFile) {
-								countCandidateIdentifiers(sf.content, sf.spec.style, candidateSymbolCounts, hasFoldedCandidate)
-							})
-							if pass2State.truncated {
-								state.truncated = true
-							}
-							for _, def := range helperDefs {
-								if ptr := candidateSymbolCounts[def.countKey()]; ptr != nil && *ptr <= def.selfRefCap() {
-									unusedCandidates = append(unusedCandidates, UnusedHelperCandidate{
-										Path:                 def.path,
-										Symbol:               def.symbol,
-										Line:                 def.line,
-										VerifyBeforeDeleting: true,
-										Note:                 UnusedHelperNote,
-									})
-								}
-							}
-						}
-						unusedCandidates = sortAndCapUnusedHelpers(unusedCandidates)
-					}
-					hotspots = sortAndCapComplexityHotspots(hotspots)
-					redundancies = sortAndCapRedundancyPatterns(redundancies)
-					// Release identifier maps and helper definitions before clone hash index allocation.
-					baselineIdentHashes = nil
-					helperDefs = nil
-					candidateSymbolCounts = nil
-				},
-			},
-		)
+	if scope.coversWholeRepo {
+		rawClusters, diffFindings, dedupTruncated = analysis.runWholeRepoWalk()
 	} else {
-		// Pass 1: Load and analyze only in-scope files strictly via os.Root.
-		switch scopeKind {
-		case ScopeDiff:
-			for _, relPath := range diffTargetPaths {
-				if sf, ok := loadVerifiedFilePathInRoot(rootHandle, relPath, state, normExempt, ignoreMatcher); ok {
-					analyzeInScopeFile(sf)
-				}
-			}
-		case ScopePaths:
-			for _, target := range validatedTargets {
-				if target.isDir {
-					subRoot, serr := openVerifiedSubdirRoot(rootHandle, target.relPath)
-					if serr == nil && subRoot != nil {
-						walkSubtreeStreaming(subRoot, target.relPath, state, normExempt, ignoreMatcher, analyzeInScopeFile)
-						_ = subRoot.Close()
-					}
-				} else {
-					if sf, ok := loadVerifiedFilePathInRoot(rootHandle, target.relPath, state, normExempt, ignoreMatcher); ok {
-						analyzeInScopeFile(sf)
-					}
-				}
-			}
-		}
-
-		// Unified single seed-scoped repo walk for Detector 3 Pass 2 caller counting +
-		// Detector 1 clone clustering (+ fused diff-scoped dedup_prescreen when requested).
-		if len(inScopeFileSet) > 0 {
-			seedPaths := make([]string, 0, len(inScopeFileSet))
-			for p := range inScopeFileSet {
-				seedPaths = append(seedPaths, p)
-			}
-			sort.Strings(seedPaths)
-
-			var (
-				visitedInScope      map[string]bool
-				inScopeLower        map[string]bool
-				visitedInScopeLower map[string]bool
-				walkOpts            = prescreens.RepoDedupScanOptions{
-					CaseInsensitive: caseInsensitive,
-					SeedPaths:       seedPaths,
-					DiffPrescreen:   diffOpts,
-				}
-			)
-			if len(helperDefs) > 0 {
-				candidateSymbolCounts, hasFoldedCandidate = initCandidateSymbolCounts(helperDefs)
-				visitedInScope = make(map[string]bool, len(inScopeFileSet))
-				if caseInsensitive {
-					inScopeLower = make(map[string]bool, len(inScopeFileSet))
-					visitedInScopeLower = make(map[string]bool, len(inScopeFileSet))
-					for p := range inScopeFileSet {
-						inScopeLower[strings.ToLower(p)] = true
-					}
-				}
-				walkOpts.ExtraFileMatcher = extraMatcher
-				walkOpts.OnFile = func(relPath, partition, content string) {
-					spec, ok := langSpecForPath(relPath)
-					if !ok {
-						return
-					}
-					if inScopeFileSet[relPath] {
-						visitedInScope[relPath] = true
-						if caseInsensitive {
-							visitedInScopeLower[strings.ToLower(relPath)] = true
-						}
-					} else if caseInsensitive && inScopeLower[strings.ToLower(relPath)] {
-						visitedInScope[relPath] = true
-						visitedInScopeLower[strings.ToLower(relPath)] = true
-					} else {
-						totalRepoFilesScanned++
-					}
-					countCandidateIdentifiers(content, spec.style, candidateSymbolCounts, hasFoldedCandidate)
-				}
-			}
-			walkOpts.OnWalkComplete = func() {
-				if len(helperDefs) > 0 {
-					// Tiny bounded fallback only for in-scope files not visited if repo walk truncated early.
-					if len(visitedInScope) < len(scannedFiles) {
-						fallbackState := newWalkBudgetState(caseInsensitive)
-						for _, relPath := range scannedFiles {
-							if visitedInScope[relPath] || (caseInsensitive && visitedInScopeLower[strings.ToLower(relPath)]) {
-								continue
-							}
-							if sf, ok := loadVerifiedFilePathInRoot(rootHandle, relPath, fallbackState, normExempt, ignoreMatcher); ok {
-								countCandidateIdentifiers(sf.content, sf.spec.style, candidateSymbolCounts, hasFoldedCandidate)
-							}
-						}
-					}
-					for _, def := range helperDefs {
-						if ptr := candidateSymbolCounts[def.countKey()]; ptr != nil && *ptr <= def.selfRefCap() {
-							unusedCandidates = append(unusedCandidates, UnusedHelperCandidate{
-								Path:                 def.path,
-								Symbol:               def.symbol,
-								Line:                 def.line,
-								VerifyBeforeDeleting: true,
-								Note:                 UnusedHelperNote,
-							})
-						}
-					}
-					unusedCandidates = sortAndCapUnusedHelpers(unusedCandidates)
-				}
-				hotspots = sortAndCapComplexityHotspots(hotspots)
-				redundancies = sortAndCapRedundancyPatterns(redundancies)
-				// Release temporary maps before clone hash index allocation.
-				helperDefs = nil
-				candidateSymbolCounts = nil
-				visitedInScope = nil
-				inScopeLower = nil
-				visitedInScopeLower = nil
-			}
-			rawClusters, diffFindings, dedupTruncated = prescreens.ScanRepoDedupClustersAndDiffWithOptions(resolvedRoot, dedupCfg, walkOpts)
-		} else if diffOpts != nil {
-			// No in-scope source files exist on disk (e.g., deletion-only or non-source diff);
-			// run standalone ScanDiffDedup (O(1) fast path when diff has 0 eligible added lines).
-			diffFindings = prescreens.ScanDiffDedup(
-				resolvedRoot,
-				diffOpts.DiffText,
-				diffOpts.RepoSubpath,
-				diffOpts.CaseInsensitiveSubpath,
-				dedupCfg,
-			)
-		}
+		analysis.analyzeScopedPass1()
+		rawClusters, diffFindings, dedupTruncated = analysis.runSeededRepoWalk()
 	}
 
 	if diffOpts != nil && diffFindings == nil {
 		diffFindings = []prescreens.PrescreenFinding{}
 	}
 
-	if dedupTruncated {
-		state.truncated = true
-	}
-
-	filteredClusters := filterAndRankCloneClusters(rawClusters, scopeKind, inScopeFileSet, validatedTargets, caseInsensitive)
-
-	// Lazily extract redacted snippets only for the <= 150 winning findings.
-	hotspots = sortAndCapComplexityHotspots(hotspots)
-	unusedCandidates = sortAndCapUnusedHelpers(unusedCandidates)
-	redundancies = sortAndCapRedundancyPatterns(redundancies)
-	populateWinningSnippets(rootHandle, hotspots, unusedCandidates, redundancies)
-
-	sort.Strings(scannedFiles)
-
-	report.ScannedFiles = nonNilStrings(scannedFiles)
-	report.ScannedFileCount = len(scannedFiles)
-	report.TotalRepoFilesScanned = totalRepoFilesScanned
-	report.Truncated = state.truncated
-	report.CloneClusters = filteredClusters
-	report.ComplexityHotspots = hotspots
-	report.UnusedHelperCandidates = unusedCandidates
-	report.RedundancyPatterns = redundancies
-
+	analysis.populateReport(report, rawClusters, dedupTruncated)
 	return report, diffFindings, nil
 }
 

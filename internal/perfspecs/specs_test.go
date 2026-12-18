@@ -7,13 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mitchell-abbott/stewardkit/internal/detect"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
 
 func TestPerfSpecsRegistryContractCoversAllSupportedLanguages(t *testing.T) {
 	adapterNames := testparsers.SupportedLanguageNames()
-	detectNames := detect.SupportedLanguageNames()
 
 	gotLangNames := make([]string, len(LanguagePerfSpecList))
 	for i, spec := range LanguagePerfSpecList {
@@ -23,16 +21,10 @@ func TestPerfSpecsRegistryContractCoversAllSupportedLanguages(t *testing.T) {
 	if !reflect.DeepEqual(gotLangNames, adapterNames) {
 		t.Fatalf("LanguagePerfSpecList order mismatch vs testparsers:\ngot:  %v\nwant: %v", gotLangNames, adapterNames)
 	}
-	if !reflect.DeepEqual(gotLangNames, detectNames) {
-		t.Fatalf("LanguagePerfSpecList order mismatch vs detect:\ngot:  %v\nwant: %v", gotLangNames, detectNames)
-	}
 	if len(LanguagePerfSpecs) != len(adapterNames) || len(LanguagePerfSpecs) != 27 {
 		t.Fatalf("expected 27 language specs, got map=%d adapters=%d", len(LanguagePerfSpecs), len(adapterNames))
 	}
 
-	if !reflect.DeepEqual(CompanionFormatNames, detect.CompanionFormatNames) {
-		t.Fatalf("CompanionFormatNames mismatch vs detect:\ngot:  %v\nwant: %v", CompanionFormatNames, detect.CompanionFormatNames)
-	}
 	if len(ExtraSurfacePerfSpecs) != 9 || len(CompanionFormatNames) != 9 {
 		t.Fatalf("expected 9 companion formats, got specs=%d names=%d", len(ExtraSurfacePerfSpecs), len(CompanionFormatNames))
 	}
@@ -225,10 +217,6 @@ func TestSkillsDomainsAndCompanionFormatLookupParity(t *testing.T) {
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("CompanionFormatNamesForPath(%q) = %v, want %v", tc.path, got, tc.want)
 		}
-		detectGot := detect.CompanionFormatNamesForPath(tc.path)
-		if !reflect.DeepEqual(got, detectGot) {
-			t.Errorf("parity mismatch with detect for %q: perfspecs=%v detect=%v", tc.path, got, detectGot)
-		}
 	}
 
 	bundlerPaths := []string{
@@ -304,15 +292,61 @@ func TestSkillsDomainsAndCompanionFormatLookupParity(t *testing.T) {
 	})
 }
 
-func TestAllHunkRulesPositiveAndNegativeFixtures(t *testing.T) {
-	type fixture struct {
-		path string
-		pos  string
-		neg  string
-	}
+type perfRuleFixture struct {
+	path string
+	pos  string
+	neg  string
+}
 
+func assertAllPerfRuleFixtures[R interface{ Matches(string) bool }](
+	t *testing.T,
+	ruleKind string,
+	lookupFnName string,
+	fixtures map[string]perfRuleFixture,
+	rulesOf func(LanguagePerfSpec) []R,
+	keyOf func(LanguagePerfSpec, R) string,
+	scopedForPath func(string) []R,
+	sameRule func(R, R) bool,
+) {
+	t.Helper()
+	covered := 0
+	for _, spec := range AllPerfSpecs {
+		for _, rule := range rulesOf(spec) {
+			key := keyOf(spec, rule)
+			fx, ok := fixtures[key]
+			if !ok {
+				t.Errorf("missing %s-rule test fixture for %q", ruleKind, key)
+				continue
+			}
+			covered++
+
+			scoped := scopedForPath(fx.path)
+			foundRule := false
+			for _, candidate := range scoped {
+				if sameRule(candidate, rule) {
+					foundRule = true
+					if !candidate.Matches(fx.pos) {
+						t.Errorf("%s rule %q failed to match positive fixture %q", ruleKind, key, fx.pos)
+					}
+					if candidate.Matches(fx.neg) {
+						t.Errorf("%s rule %q false-positived on negative fixture %q", ruleKind, key, fx.neg)
+					}
+					break
+				}
+			}
+			if !foundRule {
+				t.Errorf("%s(%q) did not include rule %q", lookupFnName, fx.path, key)
+			}
+		}
+	}
+	if covered != len(fixtures) {
+		t.Errorf("covered %d %s rules, but fixture map has %d entries (check for stale keys)", covered, ruleKind, len(fixtures))
+	}
+}
+
+func TestAllHunkRulesPositiveAndNegativeFixtures(t *testing.T) {
 	// Keyed by "SpecName|Reason" so every single one of the 175 hunk rules MUST be covered.
-	fixtures := map[string]fixture{
+	fixtures := map[string]perfRuleFixture{
 		// Python (11)
 		"Python|added line matches Pandas iterrows()":                  {"ml/a.py", "for i, r in df.iterrows():", "val = iterrows_count"},
 		"Python|added line matches pd.concat()":                        {"ml/a.py", "out = pd.concat(frames)", "out = concat_frames(frames)"},
@@ -559,50 +593,21 @@ func TestAllHunkRulesPositiveAndNegativeFixtures(t *testing.T) {
 		"Containers & Serverless|added line matches Dockerfile ADD instruction":           {"Dockerfile", "ADD app.tar.gz /app/", "RUN echo ADD"},
 	}
 
-	covered := 0
-	for _, spec := range AllPerfSpecs {
-		for _, rule := range spec.HunkRules {
-			key := spec.Name + "|" + rule.Reason
-			fx, ok := fixtures[key]
-			if !ok {
-				t.Errorf("missing hunk-rule test fixture for %q", key)
-				continue
-			}
-			covered++
-
-			scoped := HunkRulesForPath(fx.path)
-			foundRule := false
-			for _, candidate := range scoped {
-				if candidate.Category == rule.Category && candidate.Reason == rule.Reason {
-					foundRule = true
-					if !candidate.Matches(fx.pos) {
-						t.Errorf("hunk rule %q failed to match positive fixture %q", key, fx.pos)
-					}
-					if candidate.Matches(fx.neg) {
-						t.Errorf("hunk rule %q false-positived on negative fixture %q", key, fx.neg)
-					}
-					break
-				}
-			}
-			if !foundRule {
-				t.Errorf("HunkRulesForPath(%q) did not include rule %q", fx.path, key)
-			}
-		}
-	}
-	if covered != len(fixtures) {
-		t.Errorf("covered %d hunk rules, but fixture map has %d entries (check for stale keys)", covered, len(fixtures))
-	}
+	assertAllPerfRuleFixtures(
+		t,
+		"hunk",
+		"HunkRulesForPath",
+		fixtures,
+		func(spec LanguagePerfSpec) []PerfHunkRule { return spec.HunkRules },
+		func(spec LanguagePerfSpec, rule PerfHunkRule) string { return spec.Name + "|" + rule.Reason },
+		HunkRulesForPath,
+		func(a, b PerfHunkRule) bool { return a.Category == b.Category && a.Reason == b.Reason },
+	)
 }
 
 func TestAllPrescreenRulesPositiveAndNegativeFixtures(t *testing.T) {
-	type fixture struct {
-		path string
-		pos  string
-		neg  string
-	}
-
 	// Keyed by "SpecName|RuleID|Summary" so every single one of the 55 prescreen rules MUST be covered.
-	fixtures := map[string]fixture{
+	fixtures := map[string]perfRuleFixture{
 		// Python (3)
 		"Python|perf_data_antipattern|Pandas iterrows() iterates row-by-row in Python; prefer vectorized ops or itertuples()":                  {"ml/a.py", "for i, r in df.iterrows():", "df.itertuples()"},
 		"Python|perf_data_antipattern|Redis KEYS * blocks the event loop across the entire keyspace; use SCAN instead":                         {"ml/a.py", "redis_client.keys('*')", "d.keys()"},
@@ -725,39 +730,18 @@ func TestAllPrescreenRulesPositiveAndNegativeFixtures(t *testing.T) {
 		"Containers & Serverless|perf_lang_antipattern|Dockerfile 'COPY . .' busts build layer caching if placed before dependency installation; verify dependency manifests and install layers precede it": {"Dockerfile", "COPY . .", "COPY package.json ./"},
 	}
 
-	covered := 0
-	for _, spec := range AllPerfSpecs {
-		for _, rule := range spec.PrescreenRules {
-			key := fmt.Sprintf("%s|%s|%s", spec.Name, rule.RuleID, rule.Summary)
-			fx, ok := fixtures[key]
-			if !ok {
-				t.Errorf("missing prescreen-rule test fixture for %q", key)
-				continue
-			}
-			covered++
-
-			scoped := PrescreenRulesForPath(fx.path)
-			foundRule := false
-			for _, candidate := range scoped {
-				if candidate.RuleID == rule.RuleID && candidate.Summary == rule.Summary {
-					foundRule = true
-					if !candidate.Matches(fx.pos) {
-						t.Errorf("prescreen rule %q failed to match positive fixture %q", key, fx.pos)
-					}
-					if candidate.Matches(fx.neg) {
-						t.Errorf("prescreen rule %q false-positived on negative fixture %q", key, fx.neg)
-					}
-					break
-				}
-			}
-			if !foundRule {
-				t.Errorf("PrescreenRulesForPath(%q) did not include rule %q", fx.path, key)
-			}
-		}
-	}
-	if covered != len(fixtures) {
-		t.Errorf("covered %d prescreen rules, but fixture map has %d entries (check for stale keys)", covered, len(fixtures))
-	}
+	assertAllPerfRuleFixtures(
+		t,
+		"prescreen",
+		"PrescreenRulesForPath",
+		fixtures,
+		func(spec LanguagePerfSpec) []PerfPrescreenRule { return spec.PrescreenRules },
+		func(spec LanguagePerfSpec, rule PerfPrescreenRule) string {
+			return fmt.Sprintf("%s|%s|%s", spec.Name, rule.RuleID, rule.Summary)
+		},
+		PrescreenRulesForPath,
+		func(a, b PerfPrescreenRule) bool { return a.RuleID == b.RuleID && a.Summary == b.Summary },
+	)
 }
 
 func TestLanguageIsolationAndLookaroundParityEdgeCases(t *testing.T) {
@@ -799,10 +783,7 @@ func TestLanguageIsolationAndLookaroundParityEdgeCases(t *testing.T) {
 		}
 	}
 
-	scriptCases := []struct {
-		line string
-		want bool
-	}{
+	assertPrescreenRuleMatches(t, "perf_web_render_blocking", scriptRule, []ruleMatchCase{
 		{`<script src="/blocking.js"></script>`, true},
 		{`<script src="/deferred.js" defer></script>`, false},
 		{`<script src="/async.js" async></script>`, false},
@@ -813,18 +794,10 @@ func TestLanguageIsolationAndLookaroundParityEdgeCases(t *testing.T) {
 		{`<script crossorigin="anonymous" src="/cdn.js"></script>`, true},
 		{`<script src=unquoted src="quoted"></script>`, false}, // Exact Python (?!src\s*+=) parity
 		{`<script>console.log("inline")</script><script src="/b.js"></script>`, true},
-	}
-	for _, tc := range scriptCases {
-		if got := scriptRule.Matches(tc.line); got != tc.want {
-			t.Errorf("perf_web_render_blocking(%q) = %v, want %v", tc.line, got, tc.want)
-		}
-	}
+	})
 
 	// 3. Web <img> dimensions lookahead parity.
-	imgCases := []struct {
-		line string
-		want bool
-	}{
+	assertPrescreenRuleMatches(t, "perf_web_img_dimensions", imgRule, []ruleMatchCase{
 		{`<img src="/hero.png" alt="Hero">`, true},
 		{`<img src="/ok.png" width="640" height="360" alt="OK">`, false},
 		{`<img src="/ok.png" height="360" width="640" alt="OK">`, false},
@@ -833,22 +806,10 @@ func TestLanguageIsolationAndLookaroundParityEdgeCases(t *testing.T) {
 		{`<img src="/only-w.png" width="640">`, true},
 		{`<img src="/only-h.png" height="360">`, true},
 		{`<image src="/svg.png">`, false},
-	}
-	for _, tc := range imgCases {
-		if got := imgRule.Matches(tc.line); got != tc.want {
-			t.Errorf("perf_web_img_dimensions(%q) = %v, want %v", tc.line, got, tc.want)
-		}
-	}
+	})
 
 	// 4. COBOL SEARCH vs SEARCH ALL negative-lookahead parity.
-	cobolRules := PrescreenRulesForPath("mainframe/PAYROLL.cbl")
-	if len(cobolRules) != 1 {
-		t.Fatalf("expected 1 COBOL prescreen rule, got %d", len(cobolRules))
-	}
-	cobolCases := []struct {
-		line string
-		want bool
-	}{
+	assertPrescreenRuleMatches(t, "COBOL SEARCH prescreen", requireSinglePrescreenRule(t, "COBOL", "mainframe/PAYROLL.cbl"), []ruleMatchCase{
 		{"       SEARCH EMP-REC AT END STOP RUN.", true},
 		{"       SEARCH ALL SORTED-REC AT END STOP RUN.", false},
 		{"       SEARCH ALL", false},
@@ -857,32 +818,15 @@ func TestLanguageIsolationAndLookaroundParityEdgeCases(t *testing.T) {
 		{"       SEARCH ALL_REC AT END STOP RUN.", true},
 		{"       SEARCH ALL SORTED-REC SEARCH EMP-REC.", true},
 		{"       RESEARCH EMP-REC.", false},
-	}
-	for _, tc := range cobolCases {
-		if got := cobolRules[0].Matches(tc.line); got != tc.want {
-			t.Errorf("COBOL SEARCH prescreen(%q) = %v, want %v", tc.line, got, tc.want)
-		}
-	}
+	})
 
 	// 5. PowerShell += excludes numeric increments with optional comments.
-	psRules := PrescreenRulesForPath("ops/run.ps1")
-	if len(psRules) != 1 {
-		t.Fatalf("expected 1 PowerShell prescreen rule, got %d", len(psRules))
-	}
-	psCases := []struct {
-		line string
-		want bool
-	}{
+	assertPrescreenRuleMatches(t, "PowerShell += prescreen", requireSinglePrescreenRule(t, "PowerShell", "ops/run.ps1"), []ruleMatchCase{
 		{"$arr += $item", true},
 		{"$count += 1", false},
 		{"$total += 0.5 # comment", false},
 		{"$delta += -2.5", false},
-	}
-	for _, tc := range psCases {
-		if got := psRules[0].Matches(tc.line); got != tc.want {
-			t.Errorf("PowerShell += prescreen(%q) = %v, want %v", tc.line, got, tc.want)
-		}
-	}
+	})
 
 	// 6. Helm lookup requires Go-template first-arg syntax.
 	helmRules := HunkRulesForPath("charts/app/templates/secret.yaml")
@@ -1117,4 +1061,27 @@ func TestAdversarialWildcardsAndReDoSLinearTime(t *testing.T) {
 			t.Errorf("PrescreenRulesForPath(%q) len = %d, want %d", samplePath, len(gotP), len(wantP))
 		}
 	}
+}
+
+type ruleMatchCase struct {
+	line string
+	want bool
+}
+
+func assertPrescreenRuleMatches(t *testing.T, label string, rule PerfPrescreenRule, cases []ruleMatchCase) {
+	t.Helper()
+	for _, tc := range cases {
+		if got := rule.Matches(tc.line); got != tc.want {
+			t.Errorf("%s(%q) = %v, want %v", label, tc.line, got, tc.want)
+		}
+	}
+}
+
+func requireSinglePrescreenRule(t *testing.T, label, relPath string) PerfPrescreenRule {
+	t.Helper()
+	rules := PrescreenRulesForPath(relPath)
+	if len(rules) != 1 {
+		t.Fatalf("expected 1 %s prescreen rule for %s, got %d", label, relPath, len(rules))
+	}
+	return rules[0]
 }

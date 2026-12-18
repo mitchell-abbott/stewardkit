@@ -143,28 +143,47 @@ func findCheck(t *testing.T, list []checks.CheckResult, name string) checks.Chec
 	return checks.CheckResult{}
 }
 
+func setupProjectFeatureRepoTest(
+	t *testing.T,
+	tmp, repoName, featureBranch string,
+	files map[string]string,
+	cfgOpts projectConfigOpts,
+) (home, repo string) {
+	t.Helper()
+	home = filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo = filepath.Join(tmp, repoName)
+	initGitRepoTest(t, repo, "main")
+	keys := make([]string, 0, len(files))
+	for k := range files {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		writeFileTest(t, repo, k, files[k])
+	}
+	writeProjectConfigTest(t, repo, cfgOpts)
+	runGitTest(t, repo, "add", ".")
+	runGitTest(t, repo, "commit", "-m", "initial")
+	runGitTest(t, repo, "checkout", "-b", featureBranch)
+	return home, repo
+}
+
 func TestCheckBarProtectedFilesCommittedStagedRenameAndAllowOverride(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		t.Fatal(err)
-	}
 
 	// 1. Committed diff + --allow-protected override
-	repo := filepath.Join(tmp, "repo")
-	initGitRepoTest(t, repo, "main")
-	writeFileTest(t, repo, "config/policy.toml", "v = 1\n")
-	writeFileTest(t, repo, "src/app.py", "x = 1\n")
-	writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
 	cfgOpts := defaultProjectConfigOpts()
 	cfgOpts.protectedFiles = []string{"config/policy.toml"}
-	writeProjectConfigTest(t, repo, cfgOpts)
-	runGitTest(t, repo, "add", ".")
-	runGitTest(t, repo, "commit", "-m", "initial")
-
-	runGitTest(t, repo, "checkout", "-b", "feat/change")
+	home, repo := setupProjectFeatureRepoTest(t, tmp, "repo", "feat/change", map[string]string{
+		"config/policy.toml": "v = 1\n",
+		"src/app.py":         "x = 1\n",
+		"docs/tests.md":      "# Tests\n",
+	}, cfgOpts)
 
 	// Clean branch passes
 	cleanRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
@@ -527,17 +546,17 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 		t.Errorf("collectTestsDocRelFiles depth cap = %v, want [docs/tests/top.md]", deepFiles)
 	}
 
-	// resolveRepoRoot rejects non-directory repo path with a clean "not a directory" CheckBarError
+	// ResolveRepoRoot rejects non-directory repo path with a clean "not a directory" CheckBarError
 	notADir := filepath.Join(tmp, "plain_file.txt")
 	if err := os.WriteFile(notADir, []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := resolveRepoRoot(notADir); err == nil {
-		t.Errorf("resolveRepoRoot(%q) expected error for regular file", notADir)
+	if _, err := ResolveRepoRoot(notADir); err == nil {
+		t.Errorf("ResolveRepoRoot(%q) expected error for regular file", notADir)
 	} else {
 		var cbErr *CheckBarError
 		if !errors.As(err, &cbErr) || !strings.Contains(err.Error(), "repository path is not a directory") {
-			t.Errorf("resolveRepoRoot(%q) err = %T (%v), want CheckBarError mentioning 'repository path is not a directory'", notADir, err, err)
+			t.Errorf("ResolveRepoRoot(%q) err = %T (%v), want CheckBarError mentioning 'repository path is not a directory'", notADir, err, err)
 		}
 	}
 
@@ -963,20 +982,12 @@ func TestCheckBarPrescreensAndUntrackedAdversarial(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		t.Fatal(err)
-	}
 
-	repo := filepath.Join(tmp, "ps_repo")
-	initGitRepoTest(t, repo, "main")
-	writeFileTest(t, repo, "pyproject.toml", "[project]\nname = \"demo\"\nrequires-python = \">=3.11\"\n")
-	writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
-	writeFileTest(t, repo, "src/app.py", "def ok():\n    return 1\n")
-	writeProjectConfigTest(t, repo, defaultProjectConfigOpts())
-	runGitTest(t, repo, "add", ".")
-	runGitTest(t, repo, "commit", "-m", "initial")
-	runGitTest(t, repo, "checkout", "-b", "feat/prescreens")
+	home, repo := setupProjectFeatureRepoTest(t, tmp, "ps_repo", "feat/prescreens", map[string]string{
+		"pyproject.toml": "[project]\nname = \"demo\"\nrequires-python = \">=3.11\"\n",
+		"docs/tests.md":  "# Tests\n",
+		"src/app.py":     "def ok():\n    return 1\n",
+	}, defaultProjectConfigOpts())
 
 	// Construct fake secret via concatenation so repo self-scan never flags the test file.
 	fakeGH := "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -1273,6 +1284,27 @@ func TestCheckBarReportJSONNonNullEmptySlices(t *testing.T) {
 		credURL := "https://svc:" + urlPw + "@internal.corp/db"
 		lineNo := 7
 
+		assertRedactedMarshaler := func(label string, m json.Marshaler) {
+			t.Helper()
+			marshaled, err := json.Marshal(m)
+			if err != nil {
+				t.Fatalf("json.Marshal(%s): %v", label, err)
+			}
+			marshaledStr := string(marshaled)
+			for _, bad := range []string{pat, urlPw} {
+				if strings.Contains(marshaledStr, bad) {
+					t.Errorf("%s.MarshalJSON leaked %q: %s", label, bad, marshaledStr)
+				}
+			}
+			direct, err := m.MarshalJSON()
+			if err != nil {
+				t.Fatalf("%s.MarshalJSON(): %v", label, err)
+			}
+			if strings.Contains(string(direct), `\u003c`) {
+				t.Errorf("%s.MarshalJSON unexpectedly HTML-escaped output: %s", label, string(direct))
+			}
+		}
+
 		fv := FigureViolation{
 			File:    "docs/tests_" + pat + ".md",
 			Line:    3,
@@ -1280,23 +1312,7 @@ func TestCheckBarReportJSONNonNullEmptySlices(t *testing.T) {
 			Reason:  "assertion_figure",
 			Excerpt: "token=" + pat + " url=" + credURL + " <raw>",
 		}
-		fvJSON, err := json.Marshal(fv)
-		if err != nil {
-			t.Fatalf("json.Marshal(FigureViolation): %v", err)
-		}
-		fvStr := string(fvJSON)
-		for _, bad := range []string{pat, urlPw} {
-			if strings.Contains(fvStr, bad) {
-				t.Errorf("FigureViolation.MarshalJSON leaked %q: %s", bad, fvStr)
-			}
-		}
-		fvDirect, err := fv.MarshalJSON()
-		if err != nil {
-			t.Fatalf("fv.MarshalJSON(): %v", err)
-		}
-		if strings.Contains(string(fvDirect), `\u003c`) {
-			t.Errorf("FigureViolation.MarshalJSON unexpectedly HTML-escaped output: %s", string(fvDirect))
-		}
+		assertRedactedMarshaler("FigureViolation", fv)
 
 		sv := SpecialistGeneratedAtViolation{
 			File:               ".stewardkit/specialists/" + pat + "/SKILL.md",
@@ -1304,23 +1320,7 @@ func TestCheckBarReportJSONNonNullEmptySlices(t *testing.T) {
 			BaseGeneratedAt:    "2026-12-18T02:43:00Z " + pat,
 			CurrentGeneratedAt: "2026-12-18T03:00:00Z " + credURL,
 		}
-		svJSON, err := json.Marshal(sv)
-		if err != nil {
-			t.Fatalf("json.Marshal(SpecialistGeneratedAtViolation): %v", err)
-		}
-		svStr := string(svJSON)
-		for _, bad := range []string{pat, urlPw} {
-			if strings.Contains(svStr, bad) {
-				t.Errorf("SpecialistGeneratedAtViolation.MarshalJSON leaked %q: %s", bad, svStr)
-			}
-		}
-		svDirect, err := sv.MarshalJSON()
-		if err != nil {
-			t.Fatalf("sv.MarshalJSON(): %v", err)
-		}
-		if strings.Contains(string(svDirect), `\u003c`) {
-			t.Errorf("SpecialistGeneratedAtViolation.MarshalJSON unexpectedly HTML-escaped output: %s", string(svDirect))
-		}
+		assertRedactedMarshaler("SpecialistGeneratedAtViolation", sv)
 
 		rv := RepoSpecialistFreshnessViolation{
 			File:      ".stewardkit/specialists/" + pat + "/SKILL.md",
@@ -1328,23 +1328,7 @@ func TestCheckBarReportJSONNonNullEmptySlices(t *testing.T) {
 			Freshness: "stale_fingerprint-" + credURL,
 			Reason:    "stale fingerprint " + credURL + " <raw>",
 		}
-		rvJSON, err := json.Marshal(rv)
-		if err != nil {
-			t.Fatalf("json.Marshal(RepoSpecialistFreshnessViolation): %v", err)
-		}
-		rvStr := string(rvJSON)
-		for _, bad := range []string{pat, urlPw} {
-			if strings.Contains(rvStr, bad) {
-				t.Errorf("RepoSpecialistFreshnessViolation.MarshalJSON leaked %q: %s", bad, rvStr)
-			}
-		}
-		rvDirect, err := rv.MarshalJSON()
-		if err != nil {
-			t.Fatalf("rv.MarshalJSON(): %v", err)
-		}
-		if strings.Contains(string(rvDirect), `\u003c`) {
-			t.Errorf("RepoSpecialistFreshnessViolation.MarshalJSON unexpectedly HTML-escaped output: %s", string(rvDirect))
-		}
+		assertRedactedMarshaler("RepoSpecialistFreshnessViolation", rv)
 
 		dirtyReport := CheckBarReport{
 			OK:       false,
@@ -1423,6 +1407,48 @@ func TestCheckBarReportJSONNonNullEmptySlices(t *testing.T) {
 	})
 }
 
+func setupCommittedSecretTestRepo(t *testing.T, repo, branch string) {
+	t.Helper()
+	initGitRepoTest(t, repo, "main")
+	writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
+	writeFileTest(t, repo, "src/app.py", "x = 1\n")
+	writeProjectConfigTest(t, repo, defaultProjectConfigOpts())
+	runGitTest(t, repo, "add", ".")
+	runGitTest(t, repo, "commit", "-m", "initial")
+	runGitTest(t, repo, "checkout", "-b", branch)
+}
+
+func assertSecretScanFailsRedacted(t *testing.T, ctx context.Context, repo, home, label, wantPath, rawSecret string) *CheckBarReport {
+	t.Helper()
+	rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("%s RunCheckBar failed: %v", label, err)
+	}
+	if rep.OK {
+		t.Fatalf("%s secret bypassed check-bar: checks=%+v", label, rep.Checks)
+	}
+	sec := findCheck(t, rep.Checks, "secret_scan")
+	if sec.Status != checks.StatusFail {
+		t.Fatalf("%s secret_scan = %+v, want FAIL", label, sec)
+	}
+	if strings.Contains(sec.Detail, rawSecret) {
+		t.Errorf("%s secret_scan leaked raw secret in detail", label)
+	}
+	found := false
+	for _, f := range rep.PrescreenFindings {
+		if f.Category == "secret" && f.Path == wantPath {
+			found = true
+		}
+		if strings.Contains(f.Snippet, rawSecret) {
+			t.Errorf("%s finding leaked raw secret in snippet", label)
+		}
+	}
+	if !found {
+		t.Errorf("%s expected secret finding for %s, got %+v", label, wantPath, rep.PrescreenFindings)
+	}
+	return rep
+}
+
 func TestCheckBarDivergentIndexWorkingTreeSecretScan(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -1435,81 +1461,21 @@ func TestCheckBarDivergentIndexWorkingTreeSecretScan(t *testing.T) {
 
 	// 1. Committed repo AD (stage secret, delete working copy) -> secret_scan FAIL
 	adRepo := filepath.Join(tmp, "ad_repo")
-	initGitRepoTest(t, adRepo, "main")
-	writeFileTest(t, adRepo, "docs/tests.md", "# Tests\n")
-	writeFileTest(t, adRepo, "src/app.py", "x = 1\n")
-	writeProjectConfigTest(t, adRepo, defaultProjectConfigOpts())
-	runGitTest(t, adRepo, "add", ".")
-	runGitTest(t, adRepo, "commit", "-m", "initial")
-	runGitTest(t, adRepo, "checkout", "-b", "feat/ad")
-
+	setupCommittedSecretTestRepo(t, adRepo, "feat/ad")
 	writeFileTest(t, adRepo, "src/ad_secret.py", "TOKEN = \""+fakeGH+"\"\n")
 	runGitTest(t, adRepo, "add", "src/ad_secret.py")
 	if err := os.Remove(filepath.Join(adRepo, "src", "ad_secret.py")); err != nil {
 		t.Fatal(err)
 	}
-
-	adRep, err := RunCheckBar(ctx, adRepo, Options{HomeDir: home})
-	if err != nil {
-		t.Fatalf("AD RunCheckBar failed: %v", err)
-	}
-	if adRep.OK {
-		t.Fatalf("AD staged secret bypassed check-bar: checks=%+v", adRep.Checks)
-	}
-	adSec := findCheck(t, adRep.Checks, "secret_scan")
-	if adSec.Status != checks.StatusFail {
-		t.Fatalf("AD secret_scan = %+v, want FAIL", adSec)
-	}
-	if strings.Contains(adSec.Detail, fakeGH) {
-		t.Errorf("AD secret_scan leaked raw token in detail")
-	}
-	foundAD := false
-	for _, f := range adRep.PrescreenFindings {
-		if f.Category == "secret" && f.Path == "src/ad_secret.py" {
-			foundAD = true
-		}
-		if strings.Contains(f.Snippet, fakeGH) {
-			t.Errorf("AD finding leaked raw secret in snippet")
-		}
-	}
-	if !foundAD {
-		t.Errorf("expected secret finding for src/ad_secret.py, got %+v", adRep.PrescreenFindings)
-	}
+	assertSecretScanFailsRedacted(t, ctx, adRepo, home, "AD", "src/ad_secret.py", fakeGH)
 
 	// 2. Committed repo MM (stage secret, overwrite working copy clean) -> secret_scan FAIL
 	mmRepo := filepath.Join(tmp, "mm_repo")
-	initGitRepoTest(t, mmRepo, "main")
-	writeFileTest(t, mmRepo, "docs/tests.md", "# Tests\n")
-	writeFileTest(t, mmRepo, "src/app.py", "x = 1\n")
-	writeProjectConfigTest(t, mmRepo, defaultProjectConfigOpts())
-	runGitTest(t, mmRepo, "add", ".")
-	runGitTest(t, mmRepo, "commit", "-m", "initial")
-	runGitTest(t, mmRepo, "checkout", "-b", "feat/mm")
-
+	setupCommittedSecretTestRepo(t, mmRepo, "feat/mm")
 	writeFileTest(t, mmRepo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
 	runGitTest(t, mmRepo, "add", "src/app.py")
 	writeFileTest(t, mmRepo, "src/app.py", "x = 1\n")
-
-	mmRep, err := RunCheckBar(ctx, mmRepo, Options{HomeDir: home})
-	if err != nil {
-		t.Fatalf("MM RunCheckBar failed: %v", err)
-	}
-	if mmRep.OK {
-		t.Fatalf("MM staged secret bypassed check-bar: checks=%+v", mmRep.Checks)
-	}
-	mmSec := findCheck(t, mmRep.Checks, "secret_scan")
-	if mmSec.Status != checks.StatusFail {
-		t.Fatalf("MM secret_scan = %+v, want FAIL", mmSec)
-	}
-	foundMM := false
-	for _, f := range mmRep.PrescreenFindings {
-		if f.Category == "secret" && f.Path == "src/app.py" {
-			foundMM = true
-		}
-	}
-	if !foundMM {
-		t.Errorf("expected secret finding for src/app.py, got %+v", mmRep.PrescreenFindings)
-	}
+	assertSecretScanFailsRedacted(t, ctx, mmRepo, home, "MM", "src/app.py", fakeGH)
 
 	// 3. Unborn repo AM (stage clean file, add secret in working copy) -> secret_scan FAIL
 	amRepo := filepath.Join(tmp, "unborn_am_repo")
@@ -1519,48 +1485,15 @@ func TestCheckBarDivergentIndexWorkingTreeSecretScan(t *testing.T) {
 	writeProjectConfigTest(t, amRepo, defaultProjectConfigOpts())
 	runGitTest(t, amRepo, "add", "src/app.py")
 	writeFileTest(t, amRepo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
-
-	amRep, err := RunCheckBar(ctx, amRepo, Options{HomeDir: home})
-	if err != nil {
-		t.Fatalf("unborn AM RunCheckBar failed: %v", err)
-	}
-	if amRep.OK {
-		t.Fatalf("unborn AM working-tree secret bypassed check-bar: checks=%+v", amRep.Checks)
-	}
-	amSec := findCheck(t, amRep.Checks, "secret_scan")
-	if amSec.Status != checks.StatusFail {
-		t.Fatalf("unborn AM secret_scan = %+v, want FAIL", amSec)
-	}
-	foundAM := false
-	for _, f := range amRep.PrescreenFindings {
-		if f.Category == "secret" && f.Path == "src/app.py" {
-			foundAM = true
-		}
-	}
-	if !foundAM {
-		t.Errorf("expected secret finding for unborn AM src/app.py, got %+v", amRep.PrescreenFindings)
-	}
+	assertSecretScanFailsRedacted(t, ctx, amRepo, home, "unborn AM", "src/app.py", fakeGH)
 
 	// 4. Normal staged A  file with 1 secret -> reports EXACTLY 1 finding (no double-counting!)
 	normalRepo := filepath.Join(tmp, "normal_a_repo")
-	initGitRepoTest(t, normalRepo, "main")
-	writeFileTest(t, normalRepo, "docs/tests.md", "# Tests\n")
-	writeFileTest(t, normalRepo, "src/app.py", "x = 1\n")
-	writeProjectConfigTest(t, normalRepo, defaultProjectConfigOpts())
-	runGitTest(t, normalRepo, "add", ".")
-	runGitTest(t, normalRepo, "commit", "-m", "initial")
-	runGitTest(t, normalRepo, "checkout", "-b", "feat/normal-a")
-
+	setupCommittedSecretTestRepo(t, normalRepo, "feat/normal-a")
 	writeFileTest(t, normalRepo, "src/staged_secret.py", "TOKEN = \""+fakeGH+"\"\n")
 	runGitTest(t, normalRepo, "add", "src/staged_secret.py")
 
-	normRep, err := RunCheckBar(ctx, normalRepo, Options{HomeDir: home})
-	if err != nil {
-		t.Fatalf("normal A RunCheckBar failed: %v", err)
-	}
-	if normRep.OK {
-		t.Fatalf("normal staged A secret should fail")
-	}
+	normRep := assertSecretScanFailsRedacted(t, ctx, normalRepo, home, "normal A", "src/staged_secret.py", fakeGH)
 	secretCount := 0
 	for _, f := range normRep.PrescreenFindings {
 		if f.Category == "secret" {
@@ -1585,13 +1518,7 @@ func TestCheckBarR2_1DivergentWorktreeRevertDeleteAndIntentToAdd(t *testing.T) {
 			t.Fatal(err)
 		}
 		repo := filepath.Join(tmp, "m_repo")
-		initGitRepoTest(t, repo, "main")
-		writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
-		writeFileTest(t, repo, "src/app.py", "x = 1\n")
-		writeProjectConfigTest(t, repo, defaultProjectConfigOpts())
-		runGitTest(t, repo, "add", ".")
-		runGitTest(t, repo, "commit", "-m", "initial")
-		runGitTest(t, repo, "checkout", "-b", "feat/r2-1-m")
+		setupCommittedSecretTestRepo(t, repo, "feat/r2-1-m")
 
 		// Commit secret to HEAD, then unstaged-revert working tree back to clean (" M").
 		writeFileTest(t, repo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
@@ -1599,32 +1526,7 @@ func TestCheckBarR2_1DivergentWorktreeRevertDeleteAndIntentToAdd(t *testing.T) {
 		runGitTest(t, repo, "commit", "-m", "add secret")
 		writeFileTest(t, repo, "src/app.py", "x = 1\n")
 
-		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
-		if err != nil {
-			t.Fatalf("M RunCheckBar failed: %v", err)
-		}
-		if rep.OK {
-			t.Fatalf("committed secret + unstaged revert ( M) bypassed check-bar: checks=%+v", rep.Checks)
-		}
-		sec := findCheck(t, rep.Checks, "secret_scan")
-		if sec.Status != checks.StatusFail {
-			t.Fatalf("M secret_scan = %+v, want FAIL", sec)
-		}
-		if strings.Contains(sec.Detail, fakeGH) {
-			t.Errorf("M secret_scan leaked raw secret in detail")
-		}
-		found := false
-		for _, f := range rep.PrescreenFindings {
-			if f.Category == "secret" && f.Path == "src/app.py" {
-				found = true
-			}
-			if strings.Contains(f.Snippet, fakeGH) {
-				t.Errorf("M finding leaked raw secret in snippet")
-			}
-		}
-		if !found {
-			t.Errorf("expected secret finding for src/app.py, got %+v", rep.PrescreenFindings)
-		}
+		assertSecretScanFailsRedacted(t, ctx, repo, home, "M", "src/app.py", fakeGH)
 	})
 
 	t.Run("committed_new_secret_file_unstaged_delete_D", func(t *testing.T) {
@@ -1635,13 +1537,7 @@ func TestCheckBarR2_1DivergentWorktreeRevertDeleteAndIntentToAdd(t *testing.T) {
 			t.Fatal(err)
 		}
 		repo := filepath.Join(tmp, "d_repo")
-		initGitRepoTest(t, repo, "main")
-		writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
-		writeFileTest(t, repo, "src/app.py", "x = 1\n")
-		writeProjectConfigTest(t, repo, defaultProjectConfigOpts())
-		runGitTest(t, repo, "add", ".")
-		runGitTest(t, repo, "commit", "-m", "initial")
-		runGitTest(t, repo, "checkout", "-b", "feat/r2-1-d")
+		setupCommittedSecretTestRepo(t, repo, "feat/r2-1-d")
 
 		// Commit new secret file to HEAD, then remove from working tree (" D").
 		writeFileTest(t, repo, "src/head_secret.py", "TOKEN = \""+fakeGH+"\"\n")
@@ -1651,32 +1547,7 @@ func TestCheckBarR2_1DivergentWorktreeRevertDeleteAndIntentToAdd(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
-		if err != nil {
-			t.Fatalf("D RunCheckBar failed: %v", err)
-		}
-		if rep.OK {
-			t.Fatalf("committed new secret file + unstaged delete ( D) bypassed check-bar: checks=%+v", rep.Checks)
-		}
-		sec := findCheck(t, rep.Checks, "secret_scan")
-		if sec.Status != checks.StatusFail {
-			t.Fatalf("D secret_scan = %+v, want FAIL", sec)
-		}
-		if strings.Contains(sec.Detail, fakeGH) {
-			t.Errorf("D secret_scan leaked raw secret in detail")
-		}
-		found := false
-		for _, f := range rep.PrescreenFindings {
-			if f.Category == "secret" && f.Path == "src/head_secret.py" {
-				found = true
-			}
-			if strings.Contains(f.Snippet, fakeGH) {
-				t.Errorf("D finding leaked raw secret in snippet")
-			}
-		}
-		if !found {
-			t.Errorf("expected secret finding for src/head_secret.py, got %+v", rep.PrescreenFindings)
-		}
+		assertSecretScanFailsRedacted(t, ctx, repo, home, "D", "src/head_secret.py", fakeGH)
 	})
 
 	t.Run("unborn_head_intent_to_add_A", func(t *testing.T) {
@@ -1693,32 +1564,7 @@ func TestCheckBarR2_1DivergentWorktreeRevertDeleteAndIntentToAdd(t *testing.T) {
 		writeFileTest(t, repo, "src/ita_secret.py", "TOKEN = \""+fakeGH+"\"\n")
 		runGitTest(t, repo, "add", "-N", "src/ita_secret.py")
 
-		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
-		if err != nil {
-			t.Fatalf("unborn A RunCheckBar failed: %v", err)
-		}
-		if rep.OK {
-			t.Fatalf("unborn HEAD + intent-to-add ( A) secret bypassed check-bar: checks=%+v", rep.Checks)
-		}
-		sec := findCheck(t, rep.Checks, "secret_scan")
-		if sec.Status != checks.StatusFail {
-			t.Fatalf("unborn A secret_scan = %+v, want FAIL", sec)
-		}
-		if strings.Contains(sec.Detail, fakeGH) {
-			t.Errorf("unborn A secret_scan leaked raw secret in detail")
-		}
-		found := false
-		for _, f := range rep.PrescreenFindings {
-			if f.Category == "secret" && f.Path == "src/ita_secret.py" {
-				found = true
-			}
-			if strings.Contains(f.Snippet, fakeGH) {
-				t.Errorf("unborn A finding leaked raw secret in snippet")
-			}
-		}
-		if !found {
-			t.Errorf("expected secret finding for src/ita_secret.py, got %+v", rep.PrescreenFindings)
-		}
+		assertSecretScanFailsRedacted(t, ctx, repo, home, "unborn A", "src/ita_secret.py", fakeGH)
 	})
 }
 
@@ -2098,71 +1944,63 @@ func TestCheckBarR3_1CommittedHeadSecretMaskedByStagedChanges(t *testing.T) {
 		return secretCount
 	}
 
-	// 1. Committed secret + staged revert ("M ") -> secret_scan FAIL
-	t.Run("committed_secret_staged_revert_M", func(t *testing.T) {
-		repo, home := setupBranchRepo(t, "staged-revert")
-		writeFileTest(t, repo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
-		runGitTest(t, repo, "add", "src/app.py")
-		runGitTest(t, repo, "commit", "-m", "commit secret")
+	commitSecretFile := func(t *testing.T, branchName, relPath, commitMsg string) (string, string) {
+		t.Helper()
+		repo, home := setupBranchRepo(t, branchName)
+		writeFileTest(t, repo, relPath, "TOKEN = \""+fakeGH+"\"\n")
+		runGitTest(t, repo, "add", relPath)
+		runGitTest(t, repo, "commit", "-m", commitMsg)
+		return repo, home
+	}
+
+	setupStagedSecretRevert := func(t *testing.T, branchName string) (string, string) {
+		t.Helper()
+		repo, home := commitSecretFile(t, branchName, "src/app.py", "commit secret")
 		writeFileTest(t, repo, "src/app.py", "x = 1\n")
 		runGitTest(t, repo, "add", "src/app.py")
+		return repo, home
+	}
 
+	runAndAssertSecretFail := func(t *testing.T, repo, home, label, wantPath string) int {
+		t.Helper()
 		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
 		if err != nil {
 			t.Fatalf("RunCheckBar failed: %v", err)
 		}
-		assertSecretFail(t, "staged revert (M )", rep, "src/app.py")
+		return assertSecretFail(t, label, rep, wantPath)
+	}
+
+	// 1. Committed secret + staged revert ("M ") -> secret_scan FAIL
+	t.Run("committed_secret_staged_revert_M", func(t *testing.T) {
+		repo, home := setupStagedSecretRevert(t, "staged-revert")
+		runAndAssertSecretFail(t, repo, home, "staged revert (M )", "src/app.py")
 	})
 
 	// 2. Committed new secret file + staged git rm ("D ") -> secret_scan FAIL
 	t.Run("committed_new_secret_staged_rm_D", func(t *testing.T) {
-		repo, home := setupBranchRepo(t, "staged-rm")
-		writeFileTest(t, repo, "src/head_secret.py", "TOKEN = \""+fakeGH+"\"\n")
-		runGitTest(t, repo, "add", "src/head_secret.py")
-		runGitTest(t, repo, "commit", "-m", "commit new secret file")
+		repo, home := commitSecretFile(t, "staged-rm", "src/head_secret.py", "commit new secret file")
 		runGitTest(t, repo, "rm", "src/head_secret.py")
-
-		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
-		if err != nil {
-			t.Fatalf("RunCheckBar failed: %v", err)
-		}
-		assertSecretFail(t, "staged rm (D )", rep, "src/head_secret.py")
+		runAndAssertSecretFail(t, repo, home, "staged rm (D )", "src/head_secret.py")
 	})
 
 	// 3a. Committed new-in-HEAD secret + staged git mv to exempt path docs/nits/moved.md ("R ") -> secret_scan FAIL
 	t.Run("committed_new_secret_staged_mv_to_exempt_R", func(t *testing.T) {
-		repo, home := setupBranchRepo(t, "staged-mv-new-exempt")
-		writeFileTest(t, repo, "src/head_secret.py", "TOKEN = \""+fakeGH+"\"\n")
-		runGitTest(t, repo, "add", "src/head_secret.py")
-		runGitTest(t, repo, "commit", "-m", "commit new secret file")
+		repo, home := commitSecretFile(t, "staged-mv-new-exempt", "src/head_secret.py", "commit new secret file")
 		if err := os.MkdirAll(filepath.Join(repo, "docs", "nits"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		runGitTest(t, repo, "mv", "src/head_secret.py", "docs/nits/moved.md")
-
-		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
-		if err != nil {
-			t.Fatalf("RunCheckBar failed: %v", err)
-		}
-		assertSecretFail(t, "staged mv new-in-HEAD to exempt (R )", rep, "src/head_secret.py")
+		runAndAssertSecretFail(t, repo, home, "staged mv new-in-HEAD to exempt (R )", "src/head_secret.py")
 	})
 
 	// 3b. Committed modified-from-base secret + staged git mv to exempt path docs/nits/moved.md ("R ") -> secret_scan FAIL
 	t.Run("committed_modified_secret_staged_mv_to_exempt_R", func(t *testing.T) {
-		repo, home := setupBranchRepo(t, "staged-mv-mod-exempt")
-		writeFileTest(t, repo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
-		runGitTest(t, repo, "add", "src/app.py")
-		runGitTest(t, repo, "commit", "-m", "commit modified secret")
+		repo, home := commitSecretFile(t, "staged-mv-mod-exempt", "src/app.py", "commit modified secret")
 		if err := os.MkdirAll(filepath.Join(repo, "docs", "nits"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		runGitTest(t, repo, "mv", "src/app.py", "docs/nits/moved.md")
-
-		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
-		if err != nil {
-			t.Fatalf("RunCheckBar failed: %v", err)
-		}
-		assertSecretFail(t, "staged mv modified-from-base to exempt (R )", rep, "src/app.py")
+		runAndAssertSecretFail(t, repo, home, "staged mv modified-from-base to exempt (R )", "src/app.py")
 	})
 
 	// 4. Committed secret overwritten by staged git mv -f src/clean.py src/head_secret.py ("R " via destGit) -> secret_scan FAIL
@@ -2173,48 +2011,23 @@ func TestCheckBarR3_1CommittedHeadSecretMaskedByStagedChanges(t *testing.T) {
 		runGitTest(t, repo, "add", "src/clean.py", "src/head_secret.py")
 		runGitTest(t, repo, "commit", "-m", "commit clean and secret files")
 		runGitTest(t, repo, "mv", "-f", "src/clean.py", "src/head_secret.py")
-
-		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
-		if err != nil {
-			t.Fatalf("RunCheckBar failed: %v", err)
-		}
-		assertSecretFail(t, "staged mv -f overwrite (R via destGit)", rep, "src/head_secret.py")
+		runAndAssertSecretFail(t, repo, home, "staged mv -f overwrite (R via destGit)", "src/head_secret.py")
 	})
 
 	// 5a. Committed secret + staged clean revert + unstaged edit ("MM") -> secret_scan FAIL
 	t.Run("committed_secret_staged_revert_unstaged_edit_MM", func(t *testing.T) {
-		repo, home := setupBranchRepo(t, "staged-revert-mm")
-		writeFileTest(t, repo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
-		runGitTest(t, repo, "add", "src/app.py")
-		runGitTest(t, repo, "commit", "-m", "commit secret")
-		writeFileTest(t, repo, "src/app.py", "x = 1\n")
-		runGitTest(t, repo, "add", "src/app.py")
+		repo, home := setupStagedSecretRevert(t, "staged-revert-mm")
 		writeFileTest(t, repo, "src/app.py", "x = 2\n")
-
-		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
-		if err != nil {
-			t.Fatalf("RunCheckBar failed: %v", err)
-		}
-		assertSecretFail(t, "staged revert + unstaged edit (MM)", rep, "src/app.py")
+		runAndAssertSecretFail(t, repo, home, "staged revert + unstaged edit (MM)", "src/app.py")
 	})
 
 	// 5b. Committed secret + staged clean revert + unstaged delete ("MD") -> secret_scan FAIL
 	t.Run("committed_secret_staged_revert_unstaged_delete_MD", func(t *testing.T) {
-		repo, home := setupBranchRepo(t, "staged-revert-md")
-		writeFileTest(t, repo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
-		runGitTest(t, repo, "add", "src/app.py")
-		runGitTest(t, repo, "commit", "-m", "commit secret")
-		writeFileTest(t, repo, "src/app.py", "x = 1\n")
-		runGitTest(t, repo, "add", "src/app.py")
+		repo, home := setupStagedSecretRevert(t, "staged-revert-md")
 		if err := os.Remove(filepath.Join(repo, "src", "app.py")); err != nil {
 			t.Fatal(err)
 		}
-
-		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
-		if err != nil {
-			t.Fatalf("RunCheckBar failed: %v", err)
-		}
-		assertSecretFail(t, "staged revert + unstaged delete (MD)", rep, "src/app.py")
+		runAndAssertSecretFail(t, repo, home, "staged revert + unstaged delete (MD)", "src/app.py")
 	})
 
 	// 6. Committed secret + staged typechange to symlink ("T ") -> secret_scan FAIL
@@ -2236,50 +2049,28 @@ func TestCheckBarR3_1CommittedHeadSecretMaskedByStagedChanges(t *testing.T) {
 			t.Fatalf("os.Symlink failed: %v", err)
 		}
 		runGitTest(t, repo, "add", "src/app.py")
-
-		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
-		if err != nil {
-			t.Fatalf("RunCheckBar failed: %v", err)
-		}
-		assertSecretFail(t, "staged typechange to symlink (T )", rep, "src/app.py")
+		runAndAssertSecretFail(t, repo, home, "staged typechange to symlink (T )", "src/app.py")
 	})
 
 	// 7. Unstaged delete + untracked exempt copy (" D" + "?? docs/nits/moved.md") -> secret_scan FAIL
 	t.Run("unstaged_delete_plus_untracked_exempt_copy", func(t *testing.T) {
-		repo, home := setupBranchRepo(t, "unstaged-del-exempt-copy")
-		secretContent := "TOKEN = \"" + fakeGH + "\"\n"
-		writeFileTest(t, repo, "src/head_secret.py", secretContent)
-		runGitTest(t, repo, "add", "src/head_secret.py")
-		runGitTest(t, repo, "commit", "-m", "commit secret file")
-
-		writeFileTest(t, repo, "docs/nits/moved.md", secretContent)
+		repo, home := commitSecretFile(t, "unstaged-del-exempt-copy", "src/head_secret.py", "commit secret file")
+		writeFileTest(t, repo, "docs/nits/moved.md", "TOKEN = \""+fakeGH+"\"\n")
 		if err := os.Remove(filepath.Join(repo, "src", "head_secret.py")); err != nil {
 			t.Fatal(err)
 		}
-
-		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
-		if err != nil {
-			t.Fatalf("RunCheckBar failed: %v", err)
-		}
-		assertSecretFail(t, "unstaged delete + untracked exempt copy ( D + ??)", rep, "src/head_secret.py")
+		runAndAssertSecretFail(t, repo, home, "unstaged delete + untracked exempt copy ( D + ??)", "src/head_secret.py")
 	})
 
 	// 8. Committed secret + non-masking staged edit ("M " appending clean line) -> secret_scan FAIL with EXACT count == 1
 	t.Run("committed_secret_non_masking_staged_edit_no_double_count", func(t *testing.T) {
-		repo, home := setupBranchRepo(t, "staged-non-masking")
-		writeFileTest(t, repo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
-		runGitTest(t, repo, "add", "src/app.py")
-		runGitTest(t, repo, "commit", "-m", "commit secret")
+		repo, home := commitSecretFile(t, "staged-non-masking", "src/app.py", "commit secret")
 		writeFileTest(t, repo, "src/app.py", "TOKEN = \""+fakeGH+"\"\ny = 2\n")
 		runGitTest(t, repo, "add", "src/app.py")
 
-		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
-		if err != nil {
-			t.Fatalf("RunCheckBar failed: %v", err)
-		}
-		count := assertSecretFail(t, "non-masking staged edit (M )", rep, "src/app.py")
+		count := runAndAssertSecretFail(t, repo, home, "non-masking staged edit (M )", "src/app.py")
 		if count != 1 {
-			t.Fatalf("non-masking staged edit reported %d secret findings, want exactly 1 (zero double-counting): %+v", count, rep.PrescreenFindings)
+			t.Fatalf("non-masking staged edit reported %d secret findings, want exactly 1 (zero double-counting)", count)
 		}
 	})
 
@@ -3529,7 +3320,7 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 				EffectiveBase:         "main",
 				DiffBase:              baseSHA,
 				HeadSHA:               baseSHA,
-				CaseInsensitive:       isGitIgnorecase(ctx, monoTop),
+				CaseInsensitive:       IsGitIgnorecase(ctx, monoTop),
 				CommittedChangedPaths: nil,
 				HasWorktreeChanges:    false,
 			})
@@ -3572,7 +3363,7 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 				EffectiveBase:         "main",
 				DiffBase:              baseSHA,
 				HeadSHA:               baseSHA,
-				CaseInsensitive:       isGitIgnorecase(ctx, monoTop),
+				CaseInsensitive:       IsGitIgnorecase(ctx, monoTop),
 				CommittedChangedPaths: nil,
 				HasWorktreeChanges:    true,
 			})
@@ -3588,7 +3379,7 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 				EffectiveBase:         "main",
 				DiffBase:              baseSHA,
 				HeadSHA:               baseSHA,
-				CaseInsensitive:       isGitIgnorecase(ctx, monoTop),
+				CaseInsensitive:       IsGitIgnorecase(ctx, monoTop),
 				CommittedChangedPaths: nil,
 				HasWorktreeChanges:    true,
 			})
@@ -3617,7 +3408,7 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 				EffectiveBase:         "main",
 				DiffBase:              baseSHA,
 				HeadSHA:               headSHA,
-				CaseInsensitive:       isGitIgnorecase(ctx, monoTop),
+				CaseInsensitive:       IsGitIgnorecase(ctx, monoTop),
 				CommittedChangedPaths: []string{".stewardkit/specialists/backend/SKILL.md"},
 				HasWorktreeChanges:    false,
 			})

@@ -136,12 +136,7 @@ func (a *App) newInitCommand() *cobra.Command {
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			flags := cmd.Flags()
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			expandedRepo, err := config.ExpandUser(repoArg)
+			expandedRepo, err := config.ExpandUser(resolveRepoArg(args))
 			if err != nil {
 				return a.emitError("init", err, asJSON)
 			}
@@ -327,33 +322,17 @@ func (a *App) newInitCommand() *cobra.Command {
 			}
 
 			if asJSON {
-				actions := make([]syncActionJSON, len(report.Results))
-				for i, res := range report.Results {
-					actions[i] = syncActionJSON{
-						Path:     res.RelPath,
-						Action:   res.Status,
-						ByteSize: res.BytesSize,
-					}
-				}
-				scaffolded := report.Scaffolded
-				if scaffolded == nil {
-					scaffolded = []string{}
-				}
-				errs := report.Errors
-				if errs == nil {
-					errs = []string{}
-				}
 				payload := initJSONPayload{
 					OK:                  report.OK(),
 					Repo:                repo,
 					Profile:             effectiveProfile,
 					Config:              filepath.Join(repo, config.ConfigFilename),
 					DryRun:              dryRun,
-					Scaffolded:          scaffolded,
+					Scaffolded:          nonNilStrings(report.Scaffolded),
 					GitignoreStatus:     report.GitignoreStatus,
 					GitattributesStatus: report.GitattributesStatus,
-					Actions:             actions,
-					Errors:              errs,
+					Actions:             toSyncActionJSON(report.Results),
+					Errors:              nonNilStrings(report.Errors),
 				}
 				return a.emitCommandJSONStatus("init", payload, report.OK())
 			}
@@ -389,20 +368,7 @@ func (a *App) newInitCommand() *cobra.Command {
 					fmt.Sprintf("%s%s (%s)", prefix, *report.GitattributesStatus, gaDetail),
 				})
 			}
-			for _, res := range report.Results {
-				status := "PASS"
-				if res.Status == "error" {
-					status = "FAIL"
-				}
-				rows = append(rows, [3]string{
-					status,
-					res.RelPath,
-					fmt.Sprintf("%s%s (%d bytes)", prefix, res.Status, res.BytesSize),
-				})
-			}
-			for _, errMsg := range report.Errors {
-				rows = append(rows, [3]string{"FAIL", "error", errMsg})
-			}
+			rows = appendSyncResultRows(rows, prefix, report, false)
 			printTable(a.Stdout, rows)
 			return statusExitError(report.OK())
 		},

@@ -91,45 +91,75 @@ func omcInstallMode() string {
 	return "symlink"
 }
 
-func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	tmp := makeTempDirResolved(t)
-	kit := omcMakeKit(t, tmp)
-	home := filepath.Join(tmp, "home")
-
+func omcInstallGlobalAll(t *testing.T, ctx context.Context, kit, home string) {
+	t.Helper()
 	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
 		KitRoot:    kit,
 		HomeDir:    home,
 		Mode:       omcInstallMode(),
 		InstallAll: true,
 	}); err != nil {
-		t.Fatalf("InstallGlobal failed: %v", err)
+		t.Fatalf("InstallGlobal(%s) failed: %v", filepath.Base(home), err)
 	}
+}
+
+func omcInitStrictTailorOffRepo(t *testing.T, ctx context.Context, repo, mode, branch string) {
+	t.Helper()
+	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+		Profile:                 omcStrPtr("strict"),
+		OrchestrationMode:       omcStrPtr(mode),
+		Harnesses:               []string{"claude"},
+		RequireSpecialistSkills: omcBoolPtr(true),
+		RequireTestsDocParity:   omcBoolPtr(false),
+		MinFreeDiskGB:           omcFloatPtr(0.0),
+	}); err != nil {
+		t.Fatalf("InitRepo(%s) failed: %v", mode, err)
+	}
+	repoCfg, err := config.Load(ctx, repo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+	if err != nil {
+		t.Fatalf("Load(%s) failed: %v", mode, err)
+	}
+	repoCfg.Specialists.TailorMissing = "off"
+	if _, err := config.WriteConfig(repo, repoCfg, false); err != nil {
+		t.Fatalf("WriteConfig(%s off) failed: %v", mode, err)
+	}
+	omcInitGitWithFeatureCommit(t, repo, branch)
+}
+
+func omcAssertModeHumanPhrases(t *testing.T, mode, label, output, singleAbsent, autoPresent, subagentsPresent string) {
+	t.Helper()
+	switch mode {
+	case "single-agent":
+		if !strings.Contains(output, "advisory in single-agent mode; specialist skills not required") ||
+			strings.Contains(output, singleAbsent) {
+			t.Errorf("[%s] unexpected %s:\n%s", mode, label, output)
+		}
+	case "auto":
+		if !strings.Contains(output, autoPresent) ||
+			!strings.Contains(output, "Phased Single-Agent Fallback") {
+			t.Errorf("[%s] unexpected %s:\n%s", mode, label, output)
+		}
+	default:
+		if !strings.Contains(output, subagentsPresent) ||
+			strings.Contains(output, "Phased Single-Agent Fallback") {
+			t.Errorf("[%s] unexpected %s:\n%s", mode, label, output)
+		}
+	}
+}
+
+func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := makeTempDirResolved(t)
+	kit := omcMakeKit(t, tmp)
+	home := filepath.Join(tmp, "home")
+	omcInstallGlobalAll(t, ctx, kit, home)
 
 	for _, mode := range []string{"subagents", "auto", "single-agent"} {
 		mode := mode
 		repo := filepath.Join(tmp, "repo_"+strings.ReplaceAll(mode, "-", "_"))
-		if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
-			Profile:                 omcStrPtr("strict"),
-			OrchestrationMode:       omcStrPtr(mode),
-			Harnesses:               []string{"claude"},
-			RequireSpecialistSkills: omcBoolPtr(true),
-			RequireTestsDocParity:   omcBoolPtr(false),
-			MinFreeDiskGB:           omcFloatPtr(0.0),
-		}); err != nil {
-			t.Fatalf("InitRepo(%s) failed: %v", mode, err)
-		}
 		// Explicitly test legacy tailor_missing = "off" pause/fail contract across all orchestration modes.
-		repoCfg, err := config.Load(ctx, repo, config.LoadOptions{DisableLocal: true, DisableUser: true})
-		if err != nil {
-			t.Fatalf("Load(%s) failed: %v", mode, err)
-		}
-		repoCfg.Specialists.TailorMissing = "off"
-		if _, err := config.WriteConfig(repo, repoCfg, false); err != nil {
-			t.Fatalf("WriteConfig(%s off) failed: %v", mode, err)
-		}
-		omcInitGitWithFeatureCommit(t, repo, "feat/mode-contract")
+		omcInitStrictTailorOffRepo(t, ctx, repo, mode, "feat/mode-contract")
 
 		// 0. config & sync honor orchestration_mode cleanly
 		code, cfgJSON, errOut := runCLI(t, nil, "config", repo, "--home", home, "--json")
@@ -306,23 +336,8 @@ func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T)
 		if code != 0 {
 			t.Fatalf("[%s] skills list human failed (%d): %s %s", mode, code, listHuman, errOut)
 		}
-		switch mode {
-		case "single-agent":
-			if !strings.Contains(listHuman, "advisory in single-agent mode; specialist skills not required") ||
-				strings.Contains(listHuman, "require_specialist_skills = true") {
-				t.Errorf("[%s] unexpected skills list human:\n%s", mode, listHuman)
-			}
-		case "auto":
-			if !strings.Contains(listHuman, "when delegating") ||
-				!strings.Contains(listHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected skills list human:\n%s", mode, listHuman)
-			}
-		default:
-			if !strings.Contains(listHuman, "require_specialist_skills = true") ||
-				strings.Contains(listHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected skills list human:\n%s", mode, listHuman)
-			}
-		}
+		omcAssertModeHumanPhrases(t, mode, "skills list human", listHuman,
+			"require_specialist_skills = true", "when delegating", "require_specialist_skills = true")
 
 		// 3. skills match <query> (CLI JSON & human)
 		code, queryOut, errOut := runCLI(t, nil, "skills", "match", "backend", "--repo", repo, "--home", home, "--json")
@@ -341,23 +356,8 @@ func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T)
 		if code != 0 {
 			t.Fatalf("[%s] skills match human failed (%d): %s %s", mode, code, queryHuman, errOut)
 		}
-		switch mode {
-		case "single-agent":
-			if !strings.Contains(queryHuman, "advisory in single-agent mode; specialist skills not required") ||
-				strings.Contains(queryHuman, "pause for owner approval") {
-				t.Errorf("[%s] unexpected skills match human:\n%s", mode, queryHuman)
-			}
-		case "auto":
-			if !strings.Contains(queryHuman, "pause for owner approval when delegating") ||
-				!strings.Contains(queryHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected skills match human:\n%s", mode, queryHuman)
-			}
-		default:
-			if !strings.Contains(queryHuman, "pause for owner approval)") ||
-				strings.Contains(queryHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected skills match human:\n%s", mode, queryHuman)
-			}
-		}
+		omcAssertModeHumanPhrases(t, mode, "skills match human", queryHuman,
+			"pause for owner approval", "pause for owner approval when delegating", "pause for owner approval)")
 
 		// 4. skills match --from-diff (API + CLI JSON & human)
 		_, routing, _, err := skills.MatchSkillsFromDiff(ctx, repo, skills.MatchFromDiffOptions{
@@ -603,15 +603,7 @@ func TestOrchestrationModeLocalAndUserOverridesOnStrictRepo(t *testing.T) {
 	tmp := makeTempDirResolved(t)
 	kit := omcMakeKit(t, tmp)
 	home := filepath.Join(tmp, "home")
-
-	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
-		KitRoot:    kit,
-		HomeDir:    home,
-		Mode:       omcInstallMode(),
-		InstallAll: true,
-	}); err != nil {
-		t.Fatalf("InstallGlobal failed: %v", err)
-	}
+	omcInstallGlobalAll(t, ctx, kit, home)
 
 	repo := filepath.Join(tmp, "strict_team_repo")
 	if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
@@ -821,14 +813,7 @@ func TestOrchestrationModeLocalAndUserOverridesOnStrictRepo(t *testing.T) {
 
 	// 5. User-config (~/.config/stewardkit/config.toml) orchestration_mode fallback & precedence
 	userHome := filepath.Join(tmp, "user_home")
-	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
-		KitRoot:    kit,
-		HomeDir:    userHome,
-		Mode:       omcInstallMode(),
-		InstallAll: true,
-	}); err != nil {
-		t.Fatalf("InstallGlobal(userHome) failed: %v", err)
-	}
+	omcInstallGlobalAll(t, ctx, kit, userHome)
 	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: userHome})
 	if err != nil {
 		t.Fatalf("UserConfigPath failed: %v", err)
@@ -912,25 +897,11 @@ func TestOrchestrationModeSweepPrepPreCommitContract(t *testing.T) {
 
 	// Home with 0 third-party specialist skills (only managed stewardkit skills).
 	emptyHome := filepath.Join(tmp, "empty_home")
-	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
-		KitRoot:    kit,
-		HomeDir:    emptyHome,
-		Mode:       omcInstallMode(),
-		InstallAll: true,
-	}); err != nil {
-		t.Fatalf("InstallGlobal(emptyHome) failed: %v", err)
-	}
+	omcInstallGlobalAll(t, ctx, kit, emptyHome)
 
 	// Home with installed third-party specialists (including triage, git-workflow, code-review, backend).
 	skilledHome := filepath.Join(tmp, "skilled_home")
-	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
-		KitRoot:    kit,
-		HomeDir:    skilledHome,
-		Mode:       omcInstallMode(),
-		InstallAll: true,
-	}); err != nil {
-		t.Fatalf("InstallGlobal(skilledHome) failed: %v", err)
-	}
+	omcInstallGlobalAll(t, ctx, kit, skilledHome)
 	writeFixtureFile(t, skilledHome, ".claude/skills/agency-reality-checker/SKILL.md",
 		"---\nname: agency-reality-checker\ndescription: Reality checker evidence verification QA specialist for independent triage.\n---\n# Reality Checker\n",
 	)
@@ -947,25 +918,7 @@ func TestOrchestrationModeSweepPrepPreCommitContract(t *testing.T) {
 	for _, mode := range []string{"subagents", "auto", "single-agent"} {
 		mode := mode
 		repo := filepath.Join(tmp, "precommit_repo_"+strings.ReplaceAll(mode, "-", "_"))
-		if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
-			Profile:                 omcStrPtr("strict"),
-			OrchestrationMode:       omcStrPtr(mode),
-			Harnesses:               []string{"claude"},
-			RequireSpecialistSkills: omcBoolPtr(true),
-			RequireTestsDocParity:   omcBoolPtr(false),
-			MinFreeDiskGB:           omcFloatPtr(0.0),
-		}); err != nil {
-			t.Fatalf("InitRepo(%s) failed: %v", mode, err)
-		}
-		pcCfg, err := config.Load(ctx, repo, config.LoadOptions{DisableLocal: true, DisableUser: true})
-		if err != nil {
-			t.Fatalf("Load(precommit %s) failed: %v", mode, err)
-		}
-		pcCfg.Specialists.TailorMissing = "off"
-		if _, err := config.WriteConfig(repo, pcCfg, false); err != nil {
-			t.Fatalf("WriteConfig(precommit %s off) failed: %v", mode, err)
-		}
-		omcInitGitWithFeatureCommit(t, repo, "feat/precommit-"+mode)
+		omcInitStrictTailorOffRepo(t, ctx, repo, mode, "feat/precommit-"+mode)
 		// Create uncommitted working-tree fix for --pre-commit bundling.
 		writeFixtureFile(t, repo, "src/service.py", "VALUE = 3\n")
 
@@ -1058,23 +1011,8 @@ func TestOrchestrationModeSweepPrepPreCommitContract(t *testing.T) {
 		if !strings.Contains(emptyHuman, "pre-commit") {
 			t.Errorf("[%s] CLI human output missing pre-commit indicator:\n%s", mode, emptyHuman)
 		}
-		switch mode {
-		case "single-agent":
-			if !strings.Contains(emptyHuman, "advisory in single-agent mode; specialist skills not required") ||
-				strings.Contains(emptyHuman, "WARN  specialists") {
-				t.Errorf("[%s] unexpected single-agent pre-commit human:\n%s", mode, emptyHuman)
-			}
-		case "auto":
-			if !strings.Contains(emptyHuman, "pause required when delegating") ||
-				!strings.Contains(emptyHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected auto pre-commit human:\n%s", mode, emptyHuman)
-			}
-		default:
-			if !strings.Contains(emptyHuman, "(pause required: require_specialist_skills = true)") ||
-				strings.Contains(emptyHuman, "Phased Single-Agent Fallback") {
-				t.Errorf("[%s] unexpected subagents pre-commit human:\n%s", mode, emptyHuman)
-			}
-		}
+		omcAssertModeHumanPhrases(t, mode, "pre-commit human", emptyHuman,
+			"WARN  specialists", "pause required when delegating", "(pause required: require_specialist_skills = true)")
 
 		// B. With installed specialist skills: subagents & auto bind `triage` specialist cleanly (pause_required=false).
 		code, skilledJSONOut, errOut := runCLI(t, nil,

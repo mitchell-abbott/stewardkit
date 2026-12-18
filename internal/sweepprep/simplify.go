@@ -169,17 +169,9 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 		return nil, err
 	}
 
-	resolvedCfg, err := config.ResolveWithSources(ctx, rootPre, config.LoadOptions{
-		HomeDir: resolvedHome,
-	})
+	cfg, err := loadSweepConfig(ctx, rootPre, resolvedHome)
 	if err != nil {
 		return nil, err
-	}
-	cfg := resolvedCfg.Config
-	if cfg.Mode == config.ModeExcluded {
-		return nil, &SweepPrepError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
 	}
 
 	var validatedBaseRef *string
@@ -199,7 +191,7 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 	if err != nil {
 		return nil, err
 	}
-	caseInsensitive := isGitIgnorecase(ctx, gitToplevel)
+	caseInsensitive := checkbar.IsGitIgnorecase(ctx, gitToplevel)
 
 	// Fail closed immediately on invalid/nonexistent/escaping --scope paths before running
 	// potentially expensive pre-sweep checks or opt-in tests. simplify.Analyze re-validates
@@ -236,23 +228,11 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 		}
 	}
 
-	statusRes, statusErr := gitutil.RunGit(
-		ctx,
-		gitToplevel,
-		"-c", "core.quotepath=false",
-		"status",
-		"--porcelain",
-		"-z",
-		"--",
-		scope,
-	)
+	statusOut, statusErr := runSweepPorcelainStatusZ(ctx, gitToplevel, scope, "")
 	if statusErr != nil {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
-			Err: statusErr,
-		}
+		return nil, statusErr
 	}
-	dirtyFiles := parsePorcelainZ(statusRes.Stdout, repoSubpath, caseInsensitive)
+	dirtyFiles := parsePorcelainZ(statusOut, repoSubpath, caseInsensitive)
 	dirty := len(dirtyFiles) > 0
 
 	var checkList []checks.CheckResult

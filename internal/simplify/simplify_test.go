@@ -24,6 +24,103 @@ func writeTestFile(t *testing.T, root, rel, content string) {
 	}
 }
 
+type testSourceFile struct {
+	path    string
+	content string
+}
+
+func writeTestFiles(t *testing.T, root string, files []testSourceFile) {
+	t.Helper()
+	for _, f := range files {
+		writeTestFile(t, root, f.path, f.content)
+	}
+}
+
+func analyzeBaselineFiles(t *testing.T, label string, files ...testSourceFile) *SimplifyReport {
+	t.Helper()
+	repo := t.TempDir()
+	writeTestFiles(t, repo, files)
+	rep, err := Analyze(repo, Options{ScopeKind: ScopeBaseline})
+	if err != nil {
+		t.Fatalf("Analyze(%s): %v", label, err)
+	}
+	return rep
+}
+
+func passthroughSummaries(rep *SimplifyReport) []string {
+	var wrappers []string
+	for _, p := range rep.RedundancyPatterns {
+		if p.RuleID == RuleEmptyPassthroughWrapper {
+			wrappers = append(wrappers, p.Summary)
+		}
+	}
+	return wrappers
+}
+
+func passthroughPathSummaries(rep *SimplifyReport) map[string]bool {
+	got := make(map[string]bool)
+	for _, p := range rep.RedundancyPatterns {
+		if p.RuleID == RuleEmptyPassthroughWrapper {
+			got[p.Path+":"+p.Summary] = true
+		}
+	}
+	return got
+}
+
+func hasPassthroughInPath(got map[string]bool, path, nameSubstr string) (string, bool) {
+	prefix := path + ":"
+	for k := range got {
+		if strings.HasPrefix(k, prefix) && strings.Contains(k, nameSubstr) {
+			return k, true
+		}
+	}
+	return "", false
+}
+
+func assertNoRedundancyRule(t *testing.T, rep *SimplifyReport, ruleID, msg string) {
+	t.Helper()
+	for _, p := range rep.RedundancyPatterns {
+		if p.RuleID == ruleID {
+			t.Errorf("%s: %+v", msg, p)
+		}
+	}
+}
+
+func assertSinglePassthrough(t *testing.T, rep *SimplifyReport, wantName string) {
+	t.Helper()
+	wrappers := passthroughSummaries(rep)
+	if len(wrappers) != 1 || !strings.Contains(wrappers[0], wantName) {
+		t.Errorf("expected only %s passthrough wrapper, got %+v", wantName, wrappers)
+	}
+}
+
+func hasUnusedHelper(rep *SimplifyReport, path, symbol string) bool {
+	for _, u := range rep.UnusedHelperCandidates {
+		if (path == "" || u.Path == path) && u.Symbol == symbol {
+			return true
+		}
+	}
+	return false
+}
+
+func assertBaselineStressBounded(t *testing.T, repo, label string) {
+	t.Helper()
+	t0 := time.Now()
+	rep, err := Analyze(repo, Options{ScopeKind: ScopeBaseline})
+	dt := time.Since(t0)
+	if err != nil {
+		t.Fatalf("Analyze(%s): %v", label, err)
+	}
+	if dt > 10*time.Second {
+		t.Fatalf("%s stress took %v (want < 10s, possible O(N^2) regression)", label, dt)
+	}
+	if len(rep.ComplexityHotspots) > maxFindingsPerDetector ||
+		len(rep.UnusedHelperCandidates) > maxFindingsPerDetector ||
+		len(rep.RedundancyPatterns) > maxFindingsPerDetector {
+		t.Errorf("%s exceeded cap %d", label, maxFindingsPerDetector)
+	}
+}
+
 func makeDeepGoFunc(name string, depth int) string {
 	var b strings.Builder
 	b.WriteString("func " + name + "(x int) int {\n")
@@ -620,8 +717,7 @@ export function entry(v: string): string {
 
 	// S3-R1-4: Brace `else if` Form B chain is excluded from redundant_bool_return.
 	t.Run("brace_else_if_form_b_not_flagged", func(t *testing.T) {
-		r := t.TempDir()
-		writeTestFile(t, r, "pkg/chain.go", `package chain
+		res := analyzeBaselineFiles(t, "chain", testSourceFile{"pkg/chain.go", `package chain
 
 func checkChain(a, b bool) bool {
 	if a {
@@ -631,16 +727,8 @@ func checkChain(a, b bool) bool {
 	}
 	return false
 }
-`)
-		res, err := Analyze(r, Options{ScopeKind: ScopeBaseline})
-		if err != nil {
-			t.Fatalf("Analyze(chain): %v", err)
-		}
-		for _, p := range res.RedundancyPatterns {
-			if p.RuleID == RuleRedundantBoolReturn {
-				t.Errorf("`else if` Form B chain falsely flagged as redundant_bool_return: %+v", p)
-			}
-		}
+`})
+		assertNoRedundancyRule(t, res, RuleRedundantBoolReturn, "`else if` Form B chain falsely flagged as redundant_bool_return")
 	})
 
 	// S3-R1-5: Python triple-quoted string distinctness, column-0 closing docstring, and trailing code indentation.
@@ -892,20 +980,7 @@ func TestSimplifySecretRedactionAndNonNilJSON(t *testing.T) {
 			Snippet:   "if key == \"" + secret + "\" { return true }",
 		}},
 	}
-	for name, val := range map[string]any{
-		"report":     rep,
-		"hotspot":    rep.ComplexityHotspots[0],
-		"unused":     rep.UnusedHelperCandidates[0],
-		"redundancy": rep.RedundancyPatterns[0],
-	} {
-		data, merr := json.Marshal(val)
-		if merr != nil {
-			t.Fatalf("MarshalJSON(%s): %v", name, merr)
-		}
-		if strings.Contains(string(data), secret) || strings.Contains(string(data), "A1b2C3d4E5") {
-			t.Errorf("MarshalJSON(%s) leaked unredacted secret: %s", name, string(data))
-		}
-	}
+	assertSimplifyReportJSONRedactsSecret(t, rep, secret, "leaked unredacted secret")
 
 	// 3. S3-R1-6: Snippet extraction redacts secrets straddling byte 197 and 3-line PEM keys.
 	t.Run("snippet_straddling_byte_197_and_multiline_pem_redacted", func(t *testing.T) {
@@ -962,20 +1037,7 @@ func TestSimplifySecretRedactionAndNonNilJSON(t *testing.T) {
 				Summary: "redundant",
 			}},
 		}
-		for name, val := range map[string]any{
-			"report":     secRep,
-			"hotspot":    secRep.ComplexityHotspots[0],
-			"unused":     secRep.UnusedHelperCandidates[0],
-			"redundancy": secRep.RedundancyPatterns[0],
-		} {
-			data, merr := json.Marshal(val)
-			if merr != nil {
-				t.Fatalf("MarshalJSON(%s): %v", name, merr)
-			}
-			if strings.Contains(string(data), secret) || strings.Contains(string(data), "A1b2C3d4E5") {
-				t.Errorf("MarshalJSON(%s) leaked secret in Path/Symbol/ScopePaths/ScannedFiles/Cluster: %s", name, string(data))
-			}
-		}
+		assertSimplifyReportJSONRedactsSecret(t, secRep, secret, "leaked secret in Path/Symbol/ScopePaths/ScannedFiles/Cluster")
 
 		// SimplifyError.Error() sanitizes tokens and URL credentials.
 		secErr := &SimplifyError{Msg: "invalid --scope path \"" + secret + "\" " + "https://" + "alice:" + "supersecret" + "@db.internal/x"}
@@ -983,6 +1045,24 @@ func TestSimplifySecretRedactionAndNonNilJSON(t *testing.T) {
 			t.Errorf("SimplifyError.Error() leaked secret or URL userinfo: %q", errText)
 		}
 	})
+}
+
+func assertSimplifyReportJSONRedactsSecret(t *testing.T, rep SimplifyReport, secret, leakContext string) {
+	t.Helper()
+	for name, val := range map[string]any{
+		"report":     rep,
+		"hotspot":    rep.ComplexityHotspots[0],
+		"unused":     rep.UnusedHelperCandidates[0],
+		"redundancy": rep.RedundancyPatterns[0],
+	} {
+		data, merr := json.Marshal(val)
+		if merr != nil {
+			t.Fatalf("MarshalJSON(%s): %v", name, merr)
+		}
+		if strings.Contains(string(data), secret) || strings.Contains(string(data), "A1b2C3d4E5") {
+			t.Errorf("MarshalJSON(%s) %s: %s", name, leakContext, string(data))
+		}
+	}
 }
 
 func TestSimplifyBudgetsIgnoreGlobsAndExemptFiles(t *testing.T) {
@@ -1088,21 +1168,7 @@ func TestSimplifyAdversarialLinearTimeStress(t *testing.T) {
 		}
 		pyDeep.WriteString(strings.Repeat("  ", 501) + "return 1\n")
 		writeTestFile(t, advRepo, "py/deep.py", pyDeep.String())
-
-		t0 := time.Now()
-		advRep, aerr := Analyze(advRepo, Options{ScopeKind: ScopeBaseline})
-		dt := time.Since(t0)
-		if aerr != nil {
-			t.Fatalf("Analyze(adversarial R1-8): %v", aerr)
-		}
-		if dt > 10*time.Second {
-			t.Fatalf("adversarial R1-8 stress took %v (want < 10s, possible O(N^2) regression)", dt)
-		}
-		if len(advRep.ComplexityHotspots) > maxFindingsPerDetector ||
-			len(advRep.UnusedHelperCandidates) > maxFindingsPerDetector ||
-			len(advRep.RedundancyPatterns) > maxFindingsPerDetector {
-			t.Errorf("adversarial R1-8 exceeded cap %d", maxFindingsPerDetector)
-		}
+		assertBaselineStressBounded(t, advRepo, "adversarial R1-8")
 	})
 
 	// S3-R1-12: Top-50 bounded cap across > 250 hotspots/redundancies/unused helpers + lazy snippets populated.
@@ -1367,51 +1433,37 @@ func ComputeScoreWindow(values []int, capVal int) int {
 			return false
 		}
 
-		// 1. ScopeDiff must detect z_changed/dup.go <-> a_peer/peer.go without starvation
-		//    and skip untouched test-partition files completely.
-		var diffWalkReads []string
-		restoreDiff := prescreens.ObserveDedupRepoWalkFileReads(repo, func(relPath string) {
-			diffWalkReads = append(diffWalkReads, relPath)
-		})
-		diffRep, err := Analyze(repo, Options{
-			ScopeKind:  ScopeDiff,
-			ScopePaths: []string{"z_changed/dup.go"},
-		})
-		restoreDiff()
-		if err != nil {
-			t.Fatalf("Analyze(ScopeDiff): %v", err)
-		}
-		if !hasTargetCluster(diffRep) {
-			t.Fatalf("ScopeDiff starved target clone (z_changed/dup.go <-> a_peer/peer.go); clusters=%+v", diffRep.CloneClusters)
-		}
-		for _, p := range diffWalkReads {
-			if strings.HasPrefix(p, "tests/") {
-				t.Errorf("ScopeDiff with prod-only seed unexpectedly walked test file %q", p)
+		assertSeedScope := func(label string, kind string, scopePaths []string) {
+			t.Helper()
+			var walkReads []string
+			restore := prescreens.ObserveDedupRepoWalkFileReads(repo, func(relPath string) {
+				walkReads = append(walkReads, relPath)
+			})
+			rep, err := Analyze(repo, Options{
+				ScopeKind:  kind,
+				ScopePaths: scopePaths,
+			})
+			restore()
+			if err != nil {
+				t.Fatalf("Analyze(%s): %v", label, err)
+			}
+			if !hasTargetCluster(rep) {
+				t.Fatalf("%s starved target clone (z_changed/dup.go <-> a_peer/peer.go); clusters=%+v", label, rep.CloneClusters)
+			}
+			for _, p := range walkReads {
+				if strings.HasPrefix(p, "tests/") {
+					t.Errorf("%s with prod-only seed unexpectedly walked test file %q", label, p)
+				}
 			}
 		}
 
+		// 1. ScopeDiff must detect z_changed/dup.go <-> a_peer/peer.go without starvation
+		//    and skip untouched test-partition files completely.
+		assertSeedScope("ScopeDiff", ScopeDiff, []string{"z_changed/dup.go"})
+
 		// 2. Subset ScopePaths must likewise detect z_changed/dup.go <-> a_peer/peer.go
 		//    without starvation and skip untouched test-partition files.
-		var scopeWalkReads []string
-		restoreScope := prescreens.ObserveDedupRepoWalkFileReads(repo, func(relPath string) {
-			scopeWalkReads = append(scopeWalkReads, relPath)
-		})
-		scopeRep, err := Analyze(repo, Options{
-			ScopeKind:  ScopePaths,
-			ScopePaths: []string{"z_changed"},
-		})
-		restoreScope()
-		if err != nil {
-			t.Fatalf("Analyze(ScopePaths): %v", err)
-		}
-		if !hasTargetCluster(scopeRep) {
-			t.Fatalf("ScopePaths starved target clone (z_changed/dup.go <-> a_peer/peer.go); clusters=%+v", scopeRep.CloneClusters)
-		}
-		for _, p := range scopeWalkReads {
-			if strings.HasPrefix(p, "tests/") {
-				t.Errorf("ScopePaths with prod-only seed unexpectedly walked test file %q", p)
-			}
-		}
+		assertSeedScope("ScopePaths", ScopePaths, []string{"z_changed"})
 
 		// 3. Tiny diff file with no qualifying tokens/lines and no private helpers performs 0 repo walk reads.
 		var tinyWalkReads []string
@@ -1546,21 +1598,7 @@ end
 		writeTestFile(t, repo, "adv/rb1.rb", "class X\nprivate\n"+strings.Repeat("def f\n", 5000)+"end\n")
 		writeTestFile(t, repo, "adv/r1.R", strings.Repeat("._h <- function(a) { a }\n", 2500))
 		writeTestFile(t, repo, "adv/h1.html", strings.Repeat("<!--", 16000))
-
-		t0 := time.Now()
-		rep, err := Analyze(repo, Options{ScopeKind: ScopeBaseline})
-		dt := time.Since(t0)
-		if err != nil {
-			t.Fatalf("Analyze(64kib adversarial): %v", err)
-		}
-		if dt > 10*time.Second {
-			t.Fatalf("64 KiB adversarial lexer/scanner stress took %v (want < 10s)", dt)
-		}
-		if len(rep.ComplexityHotspots) > maxFindingsPerDetector ||
-			len(rep.UnusedHelperCandidates) > maxFindingsPerDetector ||
-			len(rep.RedundancyPatterns) > maxFindingsPerDetector {
-			t.Errorf("adversarial output exceeded cap %d", maxFindingsPerDetector)
-		}
+		assertBaselineStressBounded(t, repo, "64 KiB adversarial lexer/scanner")
 	})
 
 	// LP2-R1-1: 65,536-token Ruby `def` flood and 32,768 `do` + 32,768 `private` flood must stay O(N) (< 2s).
@@ -2085,8 +2123,7 @@ End Class
 
 	// LP2-R1-6: PowerShell 0-param `return $true`/`$false`/`$null`/`$val`/`break`/`exit` must NOT trigger passthrough.
 	t.Run("powershell_var_and_stmt_not_passthrough", func(t *testing.T) {
-		psRepo := t.TempDir()
-		writeTestFile(t, psRepo, "ps/neg.ps1", `function _RetTrue() { return $true }
+		r := analyzeBaselineFiles(t, "ps neg", testSourceFile{"ps/neg.ps1", `function _RetTrue() { return $true }
 function _RetFalse() { return $false }
 function _RetNull() { return $null }
 function _RetVar() { return $val }
@@ -2097,26 +2134,14 @@ function _RealZero() { return Get-Date }
 function Invoke-Use {
     _RetTrue; _RetFalse; _RetNull; _RetVar; _DoBreak; _DoContinue; _DoExit; _RealZero
 }
-`)
-		r, err := Analyze(psRepo, Options{ScopeKind: ScopeBaseline})
-		if err != nil {
-			t.Fatalf("Analyze(ps neg): %v", err)
-		}
-		var wrappers []string
-		for _, p := range r.RedundancyPatterns {
-			if p.RuleID == RuleEmptyPassthroughWrapper {
-				wrappers = append(wrappers, p.Summary)
-			}
-		}
-		if len(wrappers) != 1 || !strings.Contains(wrappers[0], "_RealZero") {
-			t.Errorf("expected only _RealZero passthrough wrapper, got %+v", wrappers)
-		}
+`})
+		assertSinglePassthrough(t, r, "_RealZero")
 	})
 
 	// LP2-R1-7: Form B bare-literal negative controls, mixed Form A negative control, and Ruby Form B trailing modifier.
 	t.Run("redundant_bool_form_b_explicit_and_ruby_modifier", func(t *testing.T) {
-		bRepo := t.TempDir()
-		writeTestFile(t, bRepo, "r/bool.R", `neg_r <- function(c) {
+		r := analyzeBaselineFiles(t, "bool forms",
+			testSourceFile{"r/bool.R", `neg_r <- function(c) {
   if (c) { TRUE }
   return(FALSE)
 }
@@ -2124,23 +2149,23 @@ pos_r <- function(c) {
   if (c) { return(TRUE) }
   return(FALSE)
 }
-`)
-		writeTestFile(t, bRepo, "rs/bool.rs", `pub fn neg_form_b(c: bool) -> bool {
+`},
+			testSourceFile{"rs/bool.rs", `pub fn neg_form_b(c: bool) -> bool {
     if c { true }
     return false;
 }
 pub fn neg_mixed_a(c: bool) -> bool {
     if c { return true; } else { false }
 }
-`)
-		writeTestFile(t, bRepo, "scala/Bool.scala", `object BoolNeg {
+`},
+			testSourceFile{"scala/Bool.scala", `object BoolNeg {
   def negFormB(c: Boolean): Boolean = {
     if (c) { true }
     return false
   }
 }
-`)
-		writeTestFile(t, bRepo, "rb/bool.rb", `def neg_bare_b(c)
+`},
+			testSourceFile{"rb/bool.rb", `def neg_bare_b(c)
   if c
     true
   end
@@ -2169,11 +2194,8 @@ def pos_explicit_b(c)
   end
   return false
 end
-`)
-		r, err := Analyze(bRepo, Options{ScopeKind: ScopeBaseline})
-		if err != nil {
-			t.Fatalf("Analyze(bool forms): %v", err)
-		}
+`},
+		)
 		byPath := make(map[string]int)
 		for _, p := range r.RedundancyPatterns {
 			if p.RuleID == RuleRedundantBoolReturn {
@@ -2187,8 +2209,7 @@ end
 
 	// LP2-R1-8: Dart `if (_check(a, b)) { return realCheck(a, b); }` and `while (_step(a)) { return next(a); }` must NOT trigger passthrough.
 	t.Run("dart_control_call_not_passthrough", func(t *testing.T) {
-		dRepo := t.TempDir()
-		writeTestFile(t, dRepo, "dart/ctrl.dart", `int run(int a, int b) {
+		r := analyzeBaselineFiles(t, "dart ctrl", testSourceFile{"dart/ctrl.dart", `int run(int a, int b) {
   if (_check(a, b)) {
     return realCheck(a, b);
   }
@@ -2197,22 +2218,13 @@ end
   }
   return 0;
 }
-`)
-		r, err := Analyze(dRepo, Options{ScopeKind: ScopeBaseline})
-		if err != nil {
-			t.Fatalf("Analyze(dart ctrl): %v", err)
-		}
-		for _, p := range r.RedundancyPatterns {
-			if p.RuleID == RuleEmptyPassthroughWrapper {
-				t.Errorf("Dart control-condition call falsely flagged as passthrough: %+v", p)
-			}
-		}
+`})
+		assertNoRedundancyRule(t, r, RuleEmptyPassthroughWrapper, "Dart control-condition call falsely flagged as passthrough")
 	})
 
 	// LP2-R1-9: Ruby setter `def foo=(v)` and endless `def self.ping = :ok` / `def valid?(x) = x > 0` across Detectors 2, 3, and 4.
 	t.Run("ruby_setter_and_endless_defs_all_detectors", func(t *testing.T) {
-		rbRepo := t.TempDir()
-		writeTestFile(t, rbRepo, "rb/modern.rb", `class Modern
+		r := analyzeBaselineFiles(t, "ruby modern", testSourceFile{"rb/modern.rb", `class Modern
   def foo=(v)
     @foo = v
   end
@@ -2246,11 +2258,7 @@ end
     real_call(a, b)
   end
 end
-`)
-		r, err := Analyze(rbRepo, Options{ScopeKind: ScopeBaseline})
-		if err != nil {
-			t.Fatalf("Analyze(ruby modern): %v", err)
-		}
+`})
 		foundDeep := false
 		for _, h := range r.ComplexityHotspots {
 			if h.Symbol == "deep_after_modern" {
@@ -2263,22 +2271,10 @@ end
 		if !foundDeep {
 			t.Errorf("expected deep_after_modern hotspot, got %+v", r.ComplexityHotspots)
 		}
-		foundOrphan := false
-		for _, u := range r.UnusedHelperCandidates {
-			if u.Symbol == "orphan_after_modern" {
-				foundOrphan = true
-			}
-		}
-		if !foundOrphan {
+		if !hasUnusedHelper(r, "", "orphan_after_modern") {
 			t.Errorf("expected orphan_after_modern unused helper after setter/endless defs, got %+v", r.UnusedHelperCandidates)
 		}
-		foundWrap := false
-		for _, p := range r.RedundancyPatterns {
-			if p.RuleID == RuleEmptyPassthroughWrapper && strings.Contains(p.Summary, "wrap_after_modern") {
-				foundWrap = true
-			}
-		}
-		if !foundWrap {
+		if _, ok := hasPassthroughInPath(passthroughPathSummaries(r), "rb/modern.rb", "wrap_after_modern"); !ok {
 			t.Errorf("expected wrap_after_modern passthrough after setter/endless defs, got %+v", r.RedundancyPatterns)
 		}
 	})
@@ -2346,8 +2342,7 @@ Get-ChildItem -Filter src | ForEach-Object {
 
 	// LP2-R1-12: Scala curried / multi-parameter-list methods must NOT trigger passthrough, while tuple return DOES.
 	t.Run("scala_curried_vs_tuple_passthrough", func(t *testing.T) {
-		sRepo := t.TempDir()
-		writeTestFile(t, sRepo, "scala/Wrap.scala", `class Wrap {
+		r := analyzeBaselineFiles(t, "scala curried", testSourceFile{"scala/Wrap.scala", `class Wrap {
   private def wrapCurried(a: Int)(b: Int) = { real(a) }
   private def wrapImplicit(a: Int)(implicit ctx: Ctx) = { real(a) }
   private def wrapTuple(a: Int): (Int, Int) = { real(a) }
@@ -2357,20 +2352,8 @@ Get-ChildItem -Filter src | ForEach-Object {
     wrapTuple(x)
   }
 }
-`)
-		r, err := Analyze(sRepo, Options{ScopeKind: ScopeBaseline})
-		if err != nil {
-			t.Fatalf("Analyze(scala curried): %v", err)
-		}
-		var wrappers []string
-		for _, p := range r.RedundancyPatterns {
-			if p.RuleID == RuleEmptyPassthroughWrapper {
-				wrappers = append(wrappers, p.Summary)
-			}
-		}
-		if len(wrappers) != 1 || !strings.Contains(wrappers[0], "wrapTuple") {
-			t.Errorf("expected only wrapTuple passthrough wrapper, got %+v", wrappers)
-		}
+`})
+		assertSinglePassthrough(t, r, "wrapTuple")
 	})
 
 	// Sec Nit 1: Defensive bounds in `hasPrecedingDirective`.
@@ -2468,58 +2451,49 @@ Get-ChildItem -Filter src | ForEach-Object {
 	// braced block in Detector 4 (passthrough) or Detector 3 (unused helpers), while valid
 	// signatures like Go `func(int) int` return types remain detected.
 	t.Run("passthrough_and_unused_brace_boundaries", func(t *testing.T) {
-		pRepo := t.TempDir()
-		writeTestFile(t, pRepo, "scala/Expr.scala", `class Expr {
+		rep := analyzeBaselineFiles(t, "brace_boundaries",
+			testSourceFile{"scala/Expr.scala", `class Expr {
   private def first(a: Int): Int = a + 1
   private def second(a: Int): Int = { real(a) }
   private def third(a: Int) = items.map { real(a) }
   private def fourth(a: Int): Int = { other(a) }
   def use(x: Int) = { first(x); second(x); third(x); fourth(x) }
 }
-`)
-		writeTestFile(t, pRepo, "kt/Expr.kt", `class Expr {
+`},
+			testSourceFile{"kt/Expr.kt", `class Expr {
   private fun first(a: Int) = a + 1
   private fun second(a: Int): Int { return real(a) }
   private fun third(a: Int) = run { real(a) }
   fun use(x: Int) { first(x); second(x); third(x) }
 }
-`)
-		writeTestFile(t, pRepo, "r/expr.R", `._first <- function(a) a + 1
+`},
+			testSourceFile{"r/expr.R", `._first <- function(a) a + 1
 ._second <- function(a) { real(a) }
 ._third <- function(a) if (a > 0) { real(a) }
 ._fourth <- function(a) { other(a) }
 run <- function(x) { ._first(x); ._second(x); ._third(x); ._fourth(x) }
-`)
-		writeTestFile(t, pRepo, "cs/Expr.cs", `public class Expr {
+`},
+			testSourceFile{"cs/Expr.cs", `public class Expr {
   private Action Wrap(int a) => () => { Real(a); };
   public void Use(int x) { Wrap(x); }
 }
-`)
-		writeTestFile(t, pRepo, "go/expr.go", `package p
+`},
+			testSourceFile{"go/expr.go", `package p
 func helper(a int) int
 func other(a int) int { return real(a) }
 func wrapFn(a int) func(int) int { return realFn(a) }
 func Use(x int) { _ = helper(x); _ = other(x); _ = wrapFn(x) }
-`)
-		writeTestFile(t, pRepo, "ts/expr.ts", `function wrap(a: string): string
+`},
+			testSourceFile{"ts/expr.ts", `function wrap(a: string): string
 function other(a: string): string { return real(a) }
 export function use(x: string) { return wrap(x) + other(x) }
-`)
-		writeTestFile(t, pRepo, "perl/fwd.pl", `sub run { sub _fwd }
+`},
+			testSourceFile{"perl/fwd.pl", `sub run { sub _fwd }
 sub _real { return 1; }
 print _real();
-`)
-
-		rep, err := Analyze(pRepo, Options{ScopeKind: ScopeBaseline})
-		if err != nil {
-			t.Fatalf("Analyze(brace_boundaries): %v", err)
-		}
-		gotWrap := make(map[string]bool)
-		for _, p := range rep.RedundancyPatterns {
-			if p.RuleID == RuleEmptyPassthroughWrapper {
-				gotWrap[p.Path+":"+p.Summary] = true
-			}
-		}
+`},
+		)
+		gotWrap := passthroughPathSummaries(rep)
 		badSummaries := []struct {
 			path string
 			name string
@@ -2535,25 +2509,15 @@ print _real();
 			{"ts/expr.ts", `"wrap"`},
 		}
 		for _, bad := range badSummaries {
-			for k := range gotWrap {
-				if strings.HasPrefix(k, bad.path+":") && strings.Contains(k, bad.name) {
-					t.Errorf("false-positive passthrough wrapper %s in %s: %s", bad.name, bad.path, k)
-				}
+			if k, ok := hasPassthroughInPath(gotWrap, bad.path, bad.name); ok {
+				t.Errorf("false-positive passthrough wrapper %s in %s: %s", bad.name, bad.path, k)
 			}
 		}
-		foundGoWrapFn := false
-		for k := range gotWrap {
-			if strings.HasPrefix(k, "go/expr.go:") && strings.Contains(k, `"wrapFn"`) {
-				foundGoWrapFn = true
-			}
-		}
-		if !foundGoWrapFn {
+		if _, ok := hasPassthroughInPath(gotWrap, "go/expr.go", `"wrapFn"`); !ok {
 			t.Errorf("expected Go positive control wrapFn(a int) func(int) int to be detected, got %+v", rep.RedundancyPatterns)
 		}
-		for _, u := range rep.UnusedHelperCandidates {
-			if u.Path == "perl/fwd.pl" && u.Symbol == "_fwd" {
-				t.Errorf("Perl block-final forward declaration _fwd falsely flagged as unused: %+v", u)
-			}
+		if hasUnusedHelper(rep, "perl/fwd.pl", "_fwd") {
+			t.Errorf("Perl block-final forward declaration _fwd falsely flagged as unused: %+v", rep.UnusedHelperCandidates)
 		}
 	})
 
@@ -2657,30 +2621,21 @@ pub fn use_zarr(buf: [1 << 4]u8, x: i32) [1 << 4]u8 { return wrap_zarr(buf, x); 
 	// LP2-R3-2: Rust/Zig/Gleam function-pointer / function-type return annotations (`fn(...)`)
 	// remain detected as passthrough wrappers, while `fn next_fn(` still stops bodyless bleed.
 	t.Run("fn_type_return_passthrough_and_bodyless_stop", func(t *testing.T) {
-		cbRepo := t.TempDir()
-		writeTestFile(t, cbRepo, "rs/cb.rs", `fn wrap_cb(a: i32) -> fn(i32) -> i32 { real_cb(a) }
+		rep := analyzeBaselineFiles(t, "fn_type_return",
+			testSourceFile{"rs/cb.rs", `fn wrap_cb(a: i32) -> fn(i32) -> i32 { real_cb(a) }
 pub fn use_cb(x: i32) -> fn(i32) -> i32 { wrap_cb(x) }
-`)
-		writeTestFile(t, cbRepo, "zig/cb.zig", `fn wrap_cb(a: i32) *const fn (i32) i32 { return real_cb(a); }
+`},
+			testSourceFile{"zig/cb.zig", `fn wrap_cb(a: i32) *const fn (i32) i32 { return real_cb(a); }
 pub fn use_cb(x: i32) *const fn (i32) i32 { return wrap_cb(x); }
-`)
-		writeTestFile(t, cbRepo, "gleam/cb.gleam", `@external(erlang, "m", "f")
+`},
+			testSourceFile{"gleam/cb.gleam", `@external(erlang, "m", "f")
 fn bodyless_ext(a: Int) -> Int
 fn next_fn(a: Int) -> Int { real_fn(a) }
 fn wrap_cb(a: Int) -> fn(Int) -> Int { real_cb(a) }
 pub fn use_all(x: Int) { bodyless_ext(x); next_fn(x); wrap_cb(x) }
-`)
-
-		rep, err := Analyze(cbRepo, Options{ScopeKind: ScopeBaseline})
-		if err != nil {
-			t.Fatalf("Analyze(fn_type_return): %v", err)
-		}
-		gotWrap := make(map[string]bool)
-		for _, p := range rep.RedundancyPatterns {
-			if p.RuleID == RuleEmptyPassthroughWrapper {
-				gotWrap[p.Path+":"+p.Summary] = true
-			}
-		}
+`},
+		)
+		gotWrap := passthroughPathSummaries(rep)
 		for _, want := range []struct {
 			path string
 			name string
@@ -2690,46 +2645,25 @@ pub fn use_all(x: Int) { bodyless_ext(x); next_fn(x); wrap_cb(x) }
 			{"gleam/cb.gleam", `"wrap_cb"`},
 			{"gleam/cb.gleam", `"next_fn"`},
 		} {
-			found := false
-			for k := range gotWrap {
-				if strings.HasPrefix(k, want.path+":") && strings.Contains(k, want.name) {
-					found = true
-					break
-				}
-			}
-			if !found {
+			if _, ok := hasPassthroughInPath(gotWrap, want.path, want.name); !ok {
 				t.Errorf("expected passthrough wrapper %s in %s, got %+v", want.name, want.path, rep.RedundancyPatterns)
 			}
 		}
-		for k := range gotWrap {
-			if strings.HasPrefix(k, "gleam/cb.gleam:") && strings.Contains(k, `"bodyless_ext"`) {
-				t.Errorf("bodyless Gleam fn bled past `fn next_fn(` into subsequent body: %s", k)
-			}
+		if k, ok := hasPassthroughInPath(gotWrap, "gleam/cb.gleam", `"bodyless_ext"`); ok {
+			t.Errorf("bodyless Gleam fn bled past `fn next_fn(` into subsequent body: %s", k)
 		}
 	})
 
 	// Folded Code R3 Nit: Shared `isModifierHeaderStopKeyword` scopes `function` to PHP so Java
 	// `throws java.util.function.SomeException` does not prematurely stop unused-helper scanning.
 	t.Run("modifier_header_stop_keyword_java_throws_function_pkg", func(t *testing.T) {
-		jRepo := t.TempDir()
-		writeTestFile(t, jRepo, "java/ThrowsFn.java", `public class ThrowsFn {
+		rep := analyzeBaselineFiles(t, "java throws fn pkg", testSourceFile{"java/ThrowsFn.java", `public class ThrowsFn {
   private void _throwsFnPkg() throws java.util.function.SomeException {
     throw new java.util.function.SomeException();
   }
 }
-`)
-		rep, err := Analyze(jRepo, Options{ScopeKind: ScopeBaseline})
-		if err != nil {
-			t.Fatalf("Analyze(java throws fn pkg): %v", err)
-		}
-		found := false
-		for _, u := range rep.UnusedHelperCandidates {
-			if u.Path == "java/ThrowsFn.java" && u.Symbol == "_throwsFnPkg" {
-				found = true
-				break
-			}
-		}
-		if !found {
+`})
+		if !hasUnusedHelper(rep, "java/ThrowsFn.java", "_throwsFnPkg") {
 			t.Errorf("expected Java unused private helper _throwsFnPkg to be detected, got %+v", rep.UnusedHelperCandidates)
 		}
 	})

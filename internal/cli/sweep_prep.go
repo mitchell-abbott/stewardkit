@@ -7,7 +7,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
@@ -47,20 +46,41 @@ func auditStatusRow(name, configKey string, enabled, required bool, requiredDeta
 	return [3]string{"INFO", name, fmt.Sprintf("no %s-sensitive surfaces detected", name)}
 }
 
-func baselineAuditStatusRow(name, configKey string, enabled, required bool, chunks []sweepprep.BaselineChunk, match func(sweepprep.BaselineChunk) bool) [3]string {
-	return auditStatusRow(name, configKey, enabled, required, func() string {
-		var indices []string
-		for _, ch := range chunks {
-			if match(ch) {
-				indices = append(indices, strconv.Itoa(ch.Index))
-			}
-		}
-		return fmt.Sprintf("audit required for chunk(s): %s", strings.Join(indices, ", "))
-	})
+func auditStatusPairRows(
+	secEnabled, secRequired bool,
+	secDetail func() string,
+	perfEnabled, perfRequired bool,
+	perfDetail func() string,
+) [][3]string {
+	return [][3]string{
+		auditStatusRow("security", "bar.security_audit", secEnabled, secRequired, secDetail),
+		auditStatusRow("performance", "bar.performance_audit", perfEnabled, perfRequired, perfDetail),
+	}
 }
 
-func triggerAuditStatusRow[T any](name, configKey string, enabled, required bool, triggers []T, category func(T) string) [3]string {
-	return auditStatusRow(name, configKey, enabled, required, func() string {
+func baselineAuditStatusRows(bReport *sweepprep.BaselineSweepReport) [][3]string {
+	var secChunks, perfChunks []string
+	for _, ch := range bReport.Chunks {
+		idx := strconv.Itoa(ch.Index)
+		if ch.SecurityAuditRequired {
+			secChunks = append(secChunks, idx)
+		}
+		if ch.PerformanceAuditRequired {
+			perfChunks = append(perfChunks, idx)
+		}
+	}
+	return auditStatusPairRows(
+		bReport.SecurityAuditEnabled,
+		bReport.SecurityAuditRequired,
+		func() string { return fmt.Sprintf("audit required for chunk(s): %s", strings.Join(secChunks, ", ")) },
+		bReport.PerformanceAuditEnabled,
+		bReport.PerformanceAuditRequired,
+		func() string { return fmt.Sprintf("audit required for chunk(s): %s", strings.Join(perfChunks, ", ")) },
+	)
+}
+
+func triggerAuditDetail[T any](triggers []T, category func(T) string) func() string {
+	return func() string {
 		seen := make(map[string]bool)
 		var cats []string
 		for _, t := range triggers {
@@ -71,7 +91,18 @@ func triggerAuditStatusRow[T any](name, configKey string, enabled, required bool
 			}
 		}
 		return fmt.Sprintf("audit required (%d trigger(s): %s)", len(triggers), strings.Join(cats, ", "))
-	})
+	}
+}
+
+func sweepAuditStatusRows(report *sweepprep.SweepPrepReport) [][3]string {
+	return auditStatusPairRows(
+		report.SecurityAuditEnabled,
+		report.SecurityAuditRequired,
+		triggerAuditDetail(report.SecurityTriggers, func(t skills.SecurityTrigger) string { return t.Category }),
+		report.PerformanceAuditEnabled,
+		report.PerformanceAuditRequired,
+		triggerAuditDetail(report.PerformanceTriggers, func(t skills.PerformanceTrigger) string { return t.Category }),
+	)
 }
 
 func (a *App) newSweepPrepCommand() *cobra.Command {
@@ -93,9 +124,8 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 		testTimeout    int
 		outFlag        string
 		skipChecks     bool
-		homeFlag       string
 		cacheDirFlag   string
-		asJSON         bool
+		common         homeJSONFlags
 	)
 
 	cmd := &cobra.Command{
@@ -105,68 +135,55 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			flags := cmd.Flags()
 			if flags.Changed("max-bytes") && !baseline {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "--max-bytes requires --baseline"}, asJSON)
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "--max-bytes requires --baseline"}, common.asJSON)
 			}
 			if len(scopePaths) > 0 && !simplifyMode {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "--scope requires --simplify"}, asJSON)
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "--scope requires --simplify"}, common.asJSON)
 			}
 			if simplifyMode && preCommit {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --simplify with --pre-commit"}, asJSON)
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --simplify with --pre-commit"}, common.asJSON)
 			}
 			if baseline && len(scopePaths) > 0 {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --scope"}, asJSON)
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --scope"}, common.asJSON)
 			}
 			if len(scopePaths) > 0 && flags.Changed("prev-sha") {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --scope with --prev-sha"}, asJSON)
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --scope with --prev-sha"}, common.asJSON)
 			}
 			if preCommit && baseline {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --pre-commit with --baseline"}, asJSON)
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --pre-commit with --baseline"}, common.asJSON)
 			}
 			if preCommit && flags.Changed("prev-sha") {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --pre-commit with --prev-sha"}, asJSON)
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --pre-commit with --prev-sha"}, common.asJSON)
 			}
 			if baseline && flags.Changed("prev-sha") {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --prev-sha"}, asJSON)
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --prev-sha"}, common.asJSON)
 			}
 			if baseline && len(grepPatterns) > 0 {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --grep"}, asJSON)
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --grep"}, common.asJSON)
 			}
 			if baseline && noAutoRefs {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --no-auto-refs"}, asJSON)
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --no-auto-refs"}, common.asJSON)
 			}
 			if baseline && noPrescreens {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --no-prescreens"}, asJSON)
+				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --no-prescreens"}, common.asJSON)
 			}
 
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-			repo, err := config.FindRepoRoot(repoArg)
+			homeDir, repo, err := resolveHomeAndRepo(args, common.home)
 			if err != nil {
-				return a.emitError("sweep-prep", err, asJSON)
-			}
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("sweep-prep", err, asJSON)
+				return a.emitError("sweep-prep", err, common.asJSON)
 			}
 
 			var outPath *string
 			if flags.Changed("out") {
 				if strings.TrimSpace(outFlag) == "" {
-					return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "output path must be non-empty"}, asJSON)
+					return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "output path must be non-empty"}, common.asJSON)
 				}
 				outPath = sweepprep.String(outFlag)
 			}
 
-			var basePtr *string
-			if flags.Changed("base") {
-				basePtr = sweepprep.String(baseFlag)
-			}
-			var testCmdPtr *string
-			if flags.Changed("test-cmd") {
-				testCmdPtr = sweepprep.String(testCmdFlag)
-			}
+			var basePtr, testCmdPtr *string
+			applyChangedFlag(flags, "base", baseFlag, &basePtr)
+			applyChangedFlag(flags, "test-cmd", testCmdFlag, &testCmdPtr)
 
 			if baseline {
 				effectiveMaxBytes := 100_000
@@ -174,14 +191,14 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 					effectiveMaxBytes = maxBytesFlag
 				}
 				bReport, err := sweepprep.PrepareBaselineSweep(cmd.Context(), repo, sweepprep.BaselineOptions{
-					BaseRef:        basePtr,
-					MaxBytes:       sweepprep.Int(effectiveMaxBytes),
-					OutPath:        outPath,
-					SkipChecks:     skipChecks,
-					AllowProtected: allowProtected,
-					IncludeSkills:  sweepprep.Bool(!noSkills),
-					RunTests:       runTests,
-					TestCmd:        testCmdPtr,
+					BaseRef:          basePtr,
+					MaxBytes:         sweepprep.Int(effectiveMaxBytes),
+					OutPath:          outPath,
+					SkipChecks:       skipChecks,
+					AllowProtected:   allowProtected,
+					IncludeSkills:    sweepprep.Bool(!noSkills),
+					RunTests:         runTests,
+					TestCmd:          testCmdPtr,
 					TestTimeout:      sweepprep.Int(testTimeout),
 					HomeDir:          homeDir,
 					CacheDirOverride: strings.TrimSpace(cacheDirFlag),
@@ -189,10 +206,10 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 					ScopePaths:       scopePaths,
 				})
 				if err != nil {
-					return a.emitError("sweep-prep", err, asJSON)
+					return a.emitError("sweep-prep", err, common.asJSON)
 				}
 
-				if asJSON {
+				if common.asJSON {
 					return a.emitCommandJSONStatus("sweep-prep", bReport.ToJSONPayload(), bReport.OK)
 				}
 
@@ -221,24 +238,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 					bRows = append(bRows, simplifySummaryRow(bReport.SimplifyScope, bReport.OwnerCheckinRequired, bReport.SimplifyReport))
 				}
 
-				bRows = append(bRows,
-					baselineAuditStatusRow(
-						"security",
-						"bar.security_audit",
-						bReport.SecurityAuditEnabled,
-						bReport.SecurityAuditRequired,
-						bReport.Chunks,
-						func(ch sweepprep.BaselineChunk) bool { return ch.SecurityAuditRequired },
-					),
-					baselineAuditStatusRow(
-						"performance",
-						"bar.performance_audit",
-						bReport.PerformanceAuditEnabled,
-						bReport.PerformanceAuditRequired,
-						bReport.Chunks,
-						func(ch sweepprep.BaselineChunk) bool { return ch.PerformanceAuditRequired },
-					),
-				)
+				bRows = append(bRows, baselineAuditStatusRows(bReport)...)
 
 				for _, ch := range bReport.Chunks {
 					chDetail := fmt.Sprintf("%s: %d file(s), %d bytes", prescreens.RedactSecretsInText(ch.Subsystem), len(ch.Files), ch.TotalBytes)
@@ -264,9 +264,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 			}
 
 			var prevSHAPtr *string
-			if flags.Changed("prev-sha") {
-				prevSHAPtr = sweepprep.String(prevSHAFlag)
-			}
+			applyChangedFlag(flags, "prev-sha", prevSHAFlag, &prevSHAPtr)
 
 			report, err := sweepprep.PrepareSweep(cmd.Context(), repo, sweepprep.SweepOptions{
 				BaseRef:           basePtr,
@@ -288,10 +286,10 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				CacheDirOverride:  strings.TrimSpace(cacheDirFlag),
 			})
 			if err != nil {
-				return a.emitError("sweep-prep", err, asJSON)
+				return a.emitError("sweep-prep", err, common.asJSON)
 			}
 
-			if asJSON {
+			if common.asJSON {
 				return a.emitCommandJSONStatus("sweep-prep", report.ToJSONPayload(), report.OK)
 			}
 
@@ -361,24 +359,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				rows = append(rows, [3]string{"INFO", "prior_findings", pfDetail})
 			}
 
-			rows = append(rows,
-				triggerAuditStatusRow(
-					"security",
-					"bar.security_audit",
-					report.SecurityAuditEnabled,
-					report.SecurityAuditRequired,
-					report.SecurityTriggers,
-					func(t skills.SecurityTrigger) string { return t.Category },
-				),
-				triggerAuditStatusRow(
-					"performance",
-					"bar.performance_audit",
-					report.PerformanceAuditEnabled,
-					report.PerformanceAuditRequired,
-					report.PerformanceTriggers,
-					func(t skills.PerformanceTrigger) string { return t.Category },
-				),
-			)
+			rows = append(rows, sweepAuditStatusRows(report)...)
 
 			if !report.PreCommit {
 				switch {
@@ -501,8 +482,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 	cmd.Flags().IntVar(&testTimeout, "test-timeout", 300, "Timeout in seconds for --run-tests execution (default: 300).")
 	cmd.Flags().StringVar(&outFlag, "out", "", "Write the frozen review handoff bundle Markdown to this file path.")
 	cmd.Flags().BoolVar(&skipChecks, "skip-checks", false, "Skip standard pre-sweep checks (disk space, repo sync, tests parity, git hygiene, Bar gates, working tree, branch target).")
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override tailored-specialist cache root directory.")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output sweep-prep summary as JSON.")
+	common.bind(cmd.Flags(), "Output sweep-prep summary as JSON.")
 	return cmd
 }

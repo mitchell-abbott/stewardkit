@@ -797,285 +797,305 @@ func TestDocReadersAcrossAllLanguagesAndEdgeCases(t *testing.T) {
 	}
 }
 
+type docReaderCaseExpect struct {
+	line int
+	ref  string
+}
+
+type docReaderScanCase struct {
+	desc string
+	src  string
+	lang string
+	path string
+	want []docReaderCaseExpect
+}
+
+func assertDocReaderScanCases(t *testing.T, cases []docReaderScanCase) {
+	t.Helper()
+	for _, tc := range cases {
+		got := ScanSourceForDocReaders(tc.src, tc.lang, tc.path)
+		if len(got) != len(tc.want) {
+			t.Fatalf("%s findings = %+v, want %d entries (%+v)", tc.desc, got, len(tc.want), tc.want)
+		}
+		for i, w := range tc.want {
+			if w.line != 0 && got[i].Line != w.line {
+				t.Fatalf("%s finding[%d] = %+v, want line %d", tc.desc, i, got[i], w.line)
+			}
+			if w.ref != "" && got[i].DocRef != w.ref {
+				t.Fatalf("%s finding[%d] = %+v, want DocRef %q", tc.desc, i, got[i], w.ref)
+			}
+		}
+	}
+}
+
 func TestDocReadersVariableTrackingShadowingAndRebinding(t *testing.T) {
-	// 1. Go: `_, err := os.ReadFile(tmp)` must not taint `err` or `_`; subsequent repo read is caught.
-	goSrc := "package svc\n" +
-		"func TestErrNotTainted(t *testing.T) {\n" +
-		"    dir := t.TempDir()\n" +
-		"    _, err := os.ReadFile(filepath.Join(dir, \"README.md\"))\n" +
-		"    if err != nil { t.Fatal(err) }\n" +
-		"    if _, err := os.ReadFile(\"README.md\"); err != nil {}\n" +
-		"}\n"
-	goFindings := ScanSourceForDocReaders(goSrc, "Go", "tests/svc_test.go")
-	if len(goFindings) != 1 || goFindings[0].Line != 6 || goFindings[0].DocRef != "README.md" {
-		t.Fatalf("Go err-taint findings = %+v, want line 6 README.md", goFindings)
-	}
-
-	// 2. Rust: self-shadowing doc read uses pre-assignment docVars, then clears binding.
-	rustShadow := "#[test]\n" +
-		"fn test_doc_shadow() {\n" +
-		"    let doc = \"README.md\";\n" +
-		"    let doc = std::fs::read_to_string(doc).unwrap();\n" +
-		"    let _ = std::fs::read_to_string(doc);\n" +
-		"}\n"
-	shadowFindings := ScanSourceForDocReaders(rustShadow, "Rust", "tests/shadow_test.rs")
-	if len(shadowFindings) != 1 || shadowFindings[0].Line != 4 || shadowFindings[0].DocRef != "README.md" {
-		t.Fatalf("Rust self-shadow findings = %+v, want line 4 README.md", shadowFindings)
-	}
-
-	// 3. Rust: lifetime annotation in LHS binds docVars and clears tempVars.
-	rustLifetime := "#[test]\n" +
-		"fn test_lifetime() {\n" +
-		"    let doc: &'a str = \"README.md\";\n" +
-		"    let _ = std::fs::read_to_string(doc);\n" +
-		"    let dir = tempfile::tempdir().unwrap();\n" +
-		"    let dir: &'a str = get_repo_root();\n" +
-		"    let _ = std::fs::read_to_string(format!(\"{}/README.md\", dir));\n" +
-		"}\n"
-	ltFindings := ScanSourceForDocReaders(rustLifetime, "Rust", "tests/lifetime_test.rs")
-	if len(ltFindings) != 2 || ltFindings[0].Line != 4 || ltFindings[1].Line != 7 {
-		t.Fatalf("Rust lifetime findings = %+v, want lines 4 and 7", ltFindings)
-	}
-
-	// 4. Quoted "tmpDir" in assertion must NOT suppress a real doc read.
-	jsQuotedTmp := "expect(fs.readFileSync(\"README.md\", \"utf8\")).toContain(\"tmpDir\");\n"
-	qtFindings := ScanSourceForDocReaders(jsQuotedTmp, "JS/TS/TSX", "tests/q.test.ts")
-	if len(qtFindings) != 1 || qtFindings[0].DocRef != "README.md" {
-		t.Fatalf("JS quoted tmpDir findings = %+v, want 1 finding", qtFindings)
-	}
-
-	// 5. Rust raw strings with trailing `\` and embedded `"` + temp_dir.
-	rustRaw := "fn reads_raw() {\n" +
-		"    let _ = r#\"\\\"#; let _ = std::fs::read_to_string(\"README.md\");\n" +
-		"    let _ = br#\"a \" temp_dir\"#; let _ = std::fs::read_to_string(\"README.md\");\n" +
-		"}\n"
-	rrFindings := ScanSourceForDocReaders(rustRaw, "Rust", "tests/rr_test.rs")
-	if len(rrFindings) != 2 || rrFindings[0].Line != 2 || rrFindings[1].Line != 3 {
-		t.Fatalf("Rust raw findings = %+v, want lines 2 and 3", rrFindings)
-	}
-
-	// 6. Multi-byte UTF-8 before read API keeps byte offsets aligned.
-	utf8JS := "const label = \"café 😀 \u202ebidi\"; fs.readFileSync(\"docs/intent.md\", \"utf8\");\n"
-	utf8Findings := ScanSourceForDocReaders(utf8JS, "JS/TS/TSX", "tests/utf8.test.ts")
-	if len(utf8Findings) != 1 || utf8Findings[0].DocRef != "docs/intent.md" {
-		t.Fatalf("UTF-8 offset findings = %+v, want docs/intent.md", utf8Findings)
-	}
+	assertDocReaderScanCases(t, []docReaderScanCase{
+		{
+			// 1. Go: `_, err := os.ReadFile(tmp)` must not taint `err` or `_`; subsequent repo read is caught.
+			desc: "Go err-taint",
+			src: "package svc\n" +
+				"func TestErrNotTainted(t *testing.T) {\n" +
+				"    dir := t.TempDir()\n" +
+				"    _, err := os.ReadFile(filepath.Join(dir, \"README.md\"))\n" +
+				"    if err != nil { t.Fatal(err) }\n" +
+				"    if _, err := os.ReadFile(\"README.md\"); err != nil {}\n" +
+				"}\n",
+			lang: "Go",
+			path: "tests/svc_test.go",
+			want: []docReaderCaseExpect{{line: 6, ref: "README.md"}},
+		},
+		{
+			// 2. Rust: self-shadowing doc read uses pre-assignment docVars, then clears binding.
+			desc: "Rust self-shadow",
+			src: "#[test]\n" +
+				"fn test_doc_shadow() {\n" +
+				"    let doc = \"README.md\";\n" +
+				"    let doc = std::fs::read_to_string(doc).unwrap();\n" +
+				"    let _ = std::fs::read_to_string(doc);\n" +
+				"}\n",
+			lang: "Rust",
+			path: "tests/shadow_test.rs",
+			want: []docReaderCaseExpect{{line: 4, ref: "README.md"}},
+		},
+		{
+			// 3. Rust: lifetime annotation in LHS binds docVars and clears tempVars.
+			desc: "Rust lifetime",
+			src: "#[test]\n" +
+				"fn test_lifetime() {\n" +
+				"    let doc: &'a str = \"README.md\";\n" +
+				"    let _ = std::fs::read_to_string(doc);\n" +
+				"    let dir = tempfile::tempdir().unwrap();\n" +
+				"    let dir: &'a str = get_repo_root();\n" +
+				"    let _ = std::fs::read_to_string(format!(\"{}/README.md\", dir));\n" +
+				"}\n",
+			lang: "Rust",
+			path: "tests/lifetime_test.rs",
+			want: []docReaderCaseExpect{{line: 4}, {line: 7}},
+		},
+		{
+			// 4. Quoted "tmpDir" in assertion must NOT suppress a real doc read.
+			desc: "JS quoted tmpDir",
+			src:  "expect(fs.readFileSync(\"README.md\", \"utf8\")).toContain(\"tmpDir\");\n",
+			lang: "JS/TS/TSX",
+			path: "tests/q.test.ts",
+			want: []docReaderCaseExpect{{ref: "README.md"}},
+		},
+		{
+			// 5. Rust raw strings with trailing `\` and embedded `"` + temp_dir.
+			desc: "Rust raw",
+			src: "fn reads_raw() {\n" +
+				"    let _ = r#\"\\\"#; let _ = std::fs::read_to_string(\"README.md\");\n" +
+				"    let _ = br#\"a \" temp_dir\"#; let _ = std::fs::read_to_string(\"README.md\");\n" +
+				"}\n",
+			lang: "Rust",
+			path: "tests/rr_test.rs",
+			want: []docReaderCaseExpect{{line: 2}, {line: 3}},
+		},
+		{
+			// 6. Multi-byte UTF-8 before read API keeps byte offsets aligned.
+			desc: "UTF-8 offset",
+			src:  "const label = \"café 😀 \u202ebidi\"; fs.readFileSync(\"docs/intent.md\", \"utf8\");\n",
+			lang: "JS/TS/TSX",
+			path: "tests/utf8.test.ts",
+			want: []docReaderCaseExpect{{ref: "docs/intent.md"}},
+		},
+	})
 
 	t.Run("B12_multi_call_and_statement_bounded_windows", func(t *testing.T) {
-		// 1. Second read on same line after a temp read must be caught.
-		goTwoReads := "package svc\n" +
-			"func TestTwoReads(t *testing.T) {\n" +
-			"    a := os.ReadFile(filepath.Join(t.TempDir(), \"tmp.md\")); b := os.ReadFile(\"README.md\")\n" +
-			"    _, _ = a, b\n" +
-			"}\n"
-		got1 := ScanSourceForDocReaders(goTwoReads, "Go", "tests/b12_1_test.go")
-		if len(got1) != 1 || got1[0].Line != 3 || got1[0].DocRef != "README.md" {
-			t.Fatalf("multi-call line findings = %+v, want line 3 README.md", got1)
-		}
+		assertDocReaderScanCases(t, []docReaderScanCase{
+			{
+				// 1. Second read on same line after a temp read must be caught.
+				desc: "multi-call line",
+				src: "package svc\n" +
+					"func TestTwoReads(t *testing.T) {\n" +
+					"    a := os.ReadFile(filepath.Join(t.TempDir(), \"tmp.md\")); b := os.ReadFile(\"README.md\")\n" +
+					"    _, _ = a, b\n" +
+					"}\n",
+				lang: "Go",
+				path: "tests/b12_1_test.go",
+				want: []docReaderCaseExpect{{line: 3, ref: "README.md"}},
+			},
+			{
+				// 2. Temp var in second statement on the same line must NOT suppress first statement's repo read.
+				desc: "trailing-temp statement",
+				src: "package svc\n" +
+					"func TestTrailingTemp(t *testing.T) {\n" +
+					"    tmp := t.TempDir()\n" +
+					"    doc := os.ReadFile(\"README.md\"); os.WriteFile(filepath.Join(tmp, \"out.md\"), doc, 0o644)\n" +
+					"}\n",
+				lang: "Go",
+				path: "tests/b12_2_test.go",
+				want: []docReaderCaseExpect{{line: 4, ref: "README.md"}},
+			},
+			{
+				// 3. Multi-argument single-statement temp read remains cleanly allowed.
+				desc: "single-statement temp read",
+				src: "package svc\n" +
+					"func TestSingleTemp(t *testing.T) {\n" +
+					"    _, _ = os.ReadFile(filepath.Join(t.TempDir(), \"README.md\"))\n" +
+					"}\n",
+				lang: "Go",
+				path: "tests/b12_3_test.go",
+				want: nil,
+			},
+			{
+				// 4. Two distinct repo doc reads on one line report both refs.
+				desc: "two repo reads",
+				src: "package svc\n" +
+					"func TestBothRepo(t *testing.T) {\n" +
+					"    a := os.ReadFile(\"README.md\"); b := os.ReadFile(\"AGENTS.md\")\n" +
+					"    _, _ = a, b\n" +
+					"}\n",
+				lang: "Go",
+				path: "tests/b12_4_test.go",
+				want: []docReaderCaseExpect{{ref: "README.md"}, {ref: "AGENTS.md"}},
+			},
+			{
+				// 5. Continuation line ending in `;` before a temp statement still catches repo read.
+				desc: "continuation statement-bounded",
+				src: "package svc\n" +
+					"func TestCont(t *testing.T) {\n" +
+					"    tmp := t.TempDir()\n" +
+					"    doc := os.ReadFile(\n" +
+					"        \"README.md\",\n" +
+					"    ); os.WriteFile(filepath.Join(tmp, \"out.md\"), doc, 0o644)\n" +
+					"}\n",
+				lang: "Go",
+				path: "tests/b12_5_test.go",
+				want: []docReaderCaseExpect{{line: 4, ref: "README.md"}},
+			},
+			{
+				// 6. Bats & PowerShell without space after `;` still catch second read.
+				desc: "Bats multi-statement",
+				src:  "cat \"$TMPDIR/README.md\";cat README.md\n",
+				lang: "Bats",
+				path: "tests/b12.bats",
+				want: []docReaderCaseExpect{{ref: "README.md"}},
+			},
+			{
+				desc: "PowerShell multi-statement",
+				src:  "gc TestDrive:\\a.md;gc README.md\n",
+				lang: "PowerShell",
+				path: "tests/b12.Tests.ps1",
+				want: []docReaderCaseExpect{{ref: "README.md"}},
+			},
+			{
+				// 7. Second call opening a multiline continuation after a balanced-paren wrapper must not be skipped.
+				desc: "multiline second-call both-doc",
+				src: "package svc\n" +
+					"func TestMultiContBoth(t *testing.T) {\n" +
+					"    x := foo(os.ReadFile(\"README.md\")) + os.ReadFile(\n" +
+					"        \"AGENTS.md\",\n" +
+					"    )\n" +
+					"    _ = x\n" +
+					"}\n",
+				lang: "Go",
+				path: "tests/b12_7a_test.go",
+				want: []docReaderCaseExpect{{ref: "README.md"}, {ref: "AGENTS.md"}},
+			},
+			{
+				desc: "multiline second-call after safe read",
+				src: "package svc\n" +
+					"func TestMultiContSafeFirst(t *testing.T) {\n" +
+					"    x := foo(os.ReadFile(\"safe.txt\")) + os.ReadFile(\n" +
+					"        \"AGENTS.md\",\n" +
+					"    )\n" +
+					"    _ = x\n" +
+					"}\n",
+				lang: "Go",
+				path: "tests/b12_7b_test.go",
+				want: []docReaderCaseExpect{{line: 3, ref: "AGENTS.md"}},
+			},
+			{
+				// 8. Same-statement dual docVars reads must report BOTH doc refs.
+				desc: "dual docVars same-statement",
+				src: "package svc\n" +
+					"func TestDualDocVars(t *testing.T) {\n" +
+					"    d1 := \"README.md\"\n" +
+					"    d2 := \"AGENTS.md\"\n" +
+					"    a, b := os.ReadFile(d1), os.ReadFile(d2)\n" +
+					"    _, _ = a, b\n" +
+					"}\n",
+				lang: "Go",
+				path: "tests/b12_8a_test.go",
+				want: []docReaderCaseExpect{{ref: "README.md"}, {ref: "AGENTS.md"}},
+			},
+			{
+				// 9. Same-statement literal + path-join reads (with and without `;` / trailing line) must report BOTH refs.
+				desc: "literal + path-join same-statement",
+				src: "package svc\n" +
+					"func TestLitPlusJoin(t *testing.T) {\n" +
+					"    a, b := os.ReadFile(\"README.md\"), os.ReadFile(filepath.Join(\"docs\", \"intent.md\"))\n" +
+					"    _, _ = a, b\n" +
+					"}\n",
+				lang: "Go",
+				path: "tests/b12_8b_test.go",
+				want: []docReaderCaseExpect{{ref: "README.md"}, {ref: "docs/intent.md"}},
+			},
+			{
+				desc: "literal + path-join semicolon-terminated",
+				src:  "a, b := os.ReadFile(\"README.md\"), os.ReadFile(filepath.Join(\"docs\", \"intent.md\"));",
+				lang: "Go",
+				path: "tests/b12_8c_test.go",
+				want: []docReaderCaseExpect{{ref: "README.md"}, {ref: "docs/intent.md"}},
+			},
+			{
+				// 10. R3-1 Bypass 1: outer chained receiver read spanning before an inner non-doc read
+				// (both `;`-terminated and EOF without `;`) must NOT be skipped.
+				desc: "Dart chained receiver (`;`)",
+				src:  "File(\"README.md\").renameSync(File(\"other.txt\").readAsStringSync()).readAsStringSync();\n",
+				lang: "Dart",
+				path: "tests/r31_1a_test.dart",
+				want: []docReaderCaseExpect{{ref: "README.md"}},
+			},
+			{
+				desc: "Dart chained receiver (EOF)",
+				src:  "File(\"README.md\").renameSync(File(\"other.txt\").readAsStringSync()).readAsStringSync()",
+				lang: "Dart",
+				path: "tests/r31_1b_test.dart",
+				want: []docReaderCaseExpect{{ref: "README.md"}},
+			},
+			{
+				// 11. R3-1 Bypass 2: wrapped paren lowering Span 1's continuation depth must NOT suppress
+				// Span 2's deeper multiline continuation reaching README.md on line 3.
+				desc: "JS wrapped-paren continuation",
+				src: "String(fs.readFileSync(\"a.txt\")) + fs.readFileSync(resolve(\n" +
+					"    base),\n" +
+					"    \"README.md\")\n",
+				lang: "JS/TS/TSX",
+				path: "tests/r31_2.test.js",
+				want: []docReaderCaseExpect{{line: 1, ref: "README.md"}},
+			},
+		})
 
-		// 2. Temp var in second statement on the same line must NOT suppress first statement's repo read.
-		goTrailingTemp := "package svc\n" +
-			"func TestTrailingTemp(t *testing.T) {\n" +
-			"    tmp := t.TempDir()\n" +
-			"    doc := os.ReadFile(\"README.md\"); os.WriteFile(filepath.Join(tmp, \"out.md\"), doc, 0o644)\n" +
-			"}\n"
-		got2 := ScanSourceForDocReaders(goTrailingTemp, "Go", "tests/b12_2_test.go")
-		if len(got2) != 1 || got2[0].Line != 4 || got2[0].DocRef != "README.md" {
-			t.Fatalf("trailing-temp statement findings = %+v, want line 4 README.md", got2)
+		// 12–17. R4-1 quote/escape/delimiter cases across JS/TS, C++, PowerShell, VB.NET, and Lua.
+		r41Cases := []struct {
+			desc    string
+			src     string
+			lang    string
+			path    string
+			wantRef string
+		}{
+			{"JS single-quote escape (1-call)", "fs.readFileSync(cond ? 'it\\'s' : 'README.md')\n", "JS/TS/TSX", "tests/r41_1a.test.js", "README.md"},
+			{"JS single-quote escape (2-call)", "fs.readFileSync(\"a.txt\") + '\\'' + fs.readFileSync(\"README.md\");\n", "JS/TS/TSX", "tests/r41_1b.test.js", "README.md"},
+			{"C++14 digit sep (1-call)", "fopen(n > 1'000 ? \"README.md\" : \"x\", \"r\");\n", "C/C++", "tests/r41_2a_test.cpp", "README.md"},
+			{"C++14 digit sep (2-call)", "auto a = fopen(\"a.txt\", \"r\"), b = 1'000, c = fopen(\"README.md\", \"r\");\n", "C/C++", "tests/r41_2b_test.cpp", "README.md"},
+			{"PS backtick-quote escape", "(Get-Content \"a.txt\") + \"`\"\" + (Get-Content \"README.md\")\n", "PowerShell", "tests/r41_3a.Tests.ps1", "README.md"},
+			{"PS bare backtick", "(Get-Content \"a.txt\") + ` + (Get-Content \"README.md\")\n", "PowerShell", "tests/r41_3b.Tests.ps1", "README.md"},
+			{"PS trailing backslash", "(Get-Content \"C:\\dir\\\") + (Get-Content \"README.md\")\n", "PowerShell", "tests/r41_3c.Tests.ps1", "README.md"},
+			{"PS doubled single quote", "(Get-Content 'it''s') + (Get-Content \"README.md\")\n", "PowerShell", "tests/r41_3d.Tests.ps1", "README.md"},
+			{"VB trailing backslash", "Dim x = File.ReadAllText(\"a.txt\") & \"C:\\\" & File.ReadAllText(\"README.md\")\n", "VB.NET", "tests/r41_4aTests.vb", "README.md"},
+			{"VB trailing backslash path-join", "Dim y = File.ReadAllText(\"docs\\\" & \"intent.md\")\n", "VB.NET", "tests/r41_4bTests.vb", "docs/intent.md"},
+			{"Lua [[README.md]]", "io.open([[README.md]], 'r')\n", "Lua", "tests/r41_5a_test.lua", "README.md"},
+			{"Lua [==[docs/intent.md]==]", "io.open([==[docs/intent.md]==], 'r')\n", "Lua", "tests/r41_5b_test.lua", "docs/intent.md"},
+			{"Lua [[\"]] before README.md", "local x = io.open(\"a.txt\") and [[\"]] and io.open(\"README.md\")\n", "Lua", "tests/r41_5c_test.lua", "README.md"},
+			{"JS unclosed quote (a'b)", "fs.readFileSync(a'b) + fs.readFileSync(\"README.md\")\n", "JS/TS/TSX", "tests/r41_6a.test.js", "README.md"},
+			{"JS unclosed quote ( ' )", "fs.readFileSync( ' + x) + fs.readFileSync(\"README.md\")\n", "JS/TS/TSX", "tests/r41_6b.test.js", "README.md"},
 		}
-
-		// 3. Multi-argument single-statement temp read remains cleanly allowed.
-		goSingleTemp := "package svc\n" +
-			"func TestSingleTemp(t *testing.T) {\n" +
-			"    _, _ = os.ReadFile(filepath.Join(t.TempDir(), \"README.md\"))\n" +
-			"}\n"
-		if got3 := ScanSourceForDocReaders(goSingleTemp, "Go", "tests/b12_3_test.go"); len(got3) != 0 {
-			t.Fatalf("single-statement temp read produced unexpected findings: %+v", got3)
-		}
-
-		// 4. Two distinct repo doc reads on one line report both refs.
-		goBothRepo := "package svc\n" +
-			"func TestBothRepo(t *testing.T) {\n" +
-			"    a := os.ReadFile(\"README.md\"); b := os.ReadFile(\"AGENTS.md\")\n" +
-			"    _, _ = a, b\n" +
-			"}\n"
-		got4 := ScanSourceForDocReaders(goBothRepo, "Go", "tests/b12_4_test.go")
-		if len(got4) != 2 || got4[0].DocRef != "README.md" || got4[1].DocRef != "AGENTS.md" {
-			t.Fatalf("two repo reads findings = %+v, want README.md and AGENTS.md", got4)
-		}
-
-		// 5. Continuation line ending in `;` before a temp statement still catches repo read.
-		goCont := "package svc\n" +
-			"func TestCont(t *testing.T) {\n" +
-			"    tmp := t.TempDir()\n" +
-			"    doc := os.ReadFile(\n" +
-			"        \"README.md\",\n" +
-			"    ); os.WriteFile(filepath.Join(tmp, \"out.md\"), doc, 0o644)\n" +
-			"}\n"
-		got5 := ScanSourceForDocReaders(goCont, "Go", "tests/b12_5_test.go")
-		if len(got5) != 1 || got5[0].Line != 4 || got5[0].DocRef != "README.md" {
-			t.Fatalf("continuation statement-bounded findings = %+v, want line 4 README.md", got5)
-		}
-
-		// 6. Bats & PowerShell without space after `;` still catch second read.
-		batsSrc := "cat \"$TMPDIR/README.md\";cat README.md\n"
-		gotBats := ScanSourceForDocReaders(batsSrc, "Bats", "tests/b12.bats")
-		if len(gotBats) != 1 || gotBats[0].DocRef != "README.md" {
-			t.Fatalf("Bats multi-statement findings = %+v, want README.md", gotBats)
-		}
-		psSrc := "gc TestDrive:\\a.md;gc README.md\n"
-		gotPS := ScanSourceForDocReaders(psSrc, "PowerShell", "tests/b12.Tests.ps1")
-		if len(gotPS) != 1 || gotPS[0].DocRef != "README.md" {
-			t.Fatalf("PowerShell multi-statement findings = %+v, want README.md", gotPS)
-		}
-
-		// 7. Second call opening a multiline continuation after a balanced-paren wrapper must not be skipped.
-		goMultiBoth := "package svc\n" +
-			"func TestMultiContBoth(t *testing.T) {\n" +
-			"    x := foo(os.ReadFile(\"README.md\")) + os.ReadFile(\n" +
-			"        \"AGENTS.md\",\n" +
-			"    )\n" +
-			"    _ = x\n" +
-			"}\n"
-		gotMultiBoth := ScanSourceForDocReaders(goMultiBoth, "Go", "tests/b12_7a_test.go")
-		if len(gotMultiBoth) != 2 || gotMultiBoth[0].DocRef != "README.md" || gotMultiBoth[1].DocRef != "AGENTS.md" {
-			t.Fatalf("multiline second-call both-doc findings = %+v, want README.md and AGENTS.md", gotMultiBoth)
-		}
-
-		goMultiSafeFirst := "package svc\n" +
-			"func TestMultiContSafeFirst(t *testing.T) {\n" +
-			"    x := foo(os.ReadFile(\"safe.txt\")) + os.ReadFile(\n" +
-			"        \"AGENTS.md\",\n" +
-			"    )\n" +
-			"    _ = x\n" +
-			"}\n"
-		gotMultiSafe := ScanSourceForDocReaders(goMultiSafeFirst, "Go", "tests/b12_7b_test.go")
-		if len(gotMultiSafe) != 1 || gotMultiSafe[0].Line != 3 || gotMultiSafe[0].DocRef != "AGENTS.md" {
-			t.Fatalf("multiline second-call after safe read findings = %+v, want line 3 AGENTS.md", gotMultiSafe)
-		}
-
-		// 8. Same-statement dual docVars reads must report BOTH doc refs.
-		goDualDocVars := "package svc\n" +
-			"func TestDualDocVars(t *testing.T) {\n" +
-			"    d1 := \"README.md\"\n" +
-			"    d2 := \"AGENTS.md\"\n" +
-			"    a, b := os.ReadFile(d1), os.ReadFile(d2)\n" +
-			"    _, _ = a, b\n" +
-			"}\n"
-		gotDualVars := ScanSourceForDocReaders(goDualDocVars, "Go", "tests/b12_8a_test.go")
-		if len(gotDualVars) != 2 || gotDualVars[0].DocRef != "README.md" || gotDualVars[1].DocRef != "AGENTS.md" {
-			t.Fatalf("dual docVars same-statement findings = %+v, want README.md and AGENTS.md", gotDualVars)
-		}
-
-		// 9. Same-statement literal + path-join reads (with and without `;` / trailing line) must report BOTH refs.
-		goLitPlusJoin := "package svc\n" +
-			"func TestLitPlusJoin(t *testing.T) {\n" +
-			"    a, b := os.ReadFile(\"README.md\"), os.ReadFile(filepath.Join(\"docs\", \"intent.md\"))\n" +
-			"    _, _ = a, b\n" +
-			"}\n"
-		gotLitJoin := ScanSourceForDocReaders(goLitPlusJoin, "Go", "tests/b12_8b_test.go")
-		if len(gotLitJoin) != 2 || gotLitJoin[0].DocRef != "README.md" || gotLitJoin[1].DocRef != "docs/intent.md" {
-			t.Fatalf("literal + path-join same-statement findings = %+v, want README.md and docs/intent.md", gotLitJoin)
-		}
-		goLitPlusJoinSemi := "a, b := os.ReadFile(\"README.md\"), os.ReadFile(filepath.Join(\"docs\", \"intent.md\"));"
-		gotLitJoinSemi := ScanSourceForDocReaders(goLitPlusJoinSemi, "Go", "tests/b12_8c_test.go")
-		if len(gotLitJoinSemi) != 2 || gotLitJoinSemi[0].DocRef != "README.md" || gotLitJoinSemi[1].DocRef != "docs/intent.md" {
-			t.Fatalf("literal + path-join semicolon-terminated findings = %+v, want README.md and docs/intent.md", gotLitJoinSemi)
-		}
-
-		// 10. R3-1 Bypass 1: outer chained receiver read spanning before an inner non-doc read
-		// (both `;`-terminated and EOF without `;`) must NOT be skipped.
-		dartChainedSemi := "File(\"README.md\").renameSync(File(\"other.txt\").readAsStringSync()).readAsStringSync();\n"
-		gotDartSemi := ScanSourceForDocReaders(dartChainedSemi, "Dart", "tests/r31_1a_test.dart")
-		if len(gotDartSemi) != 1 || gotDartSemi[0].DocRef != "README.md" {
-			t.Fatalf("Dart chained receiver (`;`) findings = %+v, want README.md", gotDartSemi)
-		}
-		dartChainedEOF := "File(\"README.md\").renameSync(File(\"other.txt\").readAsStringSync()).readAsStringSync()"
-		gotDartEOF := ScanSourceForDocReaders(dartChainedEOF, "Dart", "tests/r31_1b_test.dart")
-		if len(gotDartEOF) != 1 || gotDartEOF[0].DocRef != "README.md" {
-			t.Fatalf("Dart chained receiver (EOF) findings = %+v, want README.md", gotDartEOF)
-		}
-
-		// 11. R3-1 Bypass 2: wrapped paren lowering Span 1's continuation depth must NOT suppress
-		// Span 2's deeper multiline continuation reaching README.md on line 3.
-		jsWrappedCont := "String(fs.readFileSync(\"a.txt\")) + fs.readFileSync(resolve(\n" +
-			"    base),\n" +
-			"    \"README.md\")\n"
-		gotJSCont := ScanSourceForDocReaders(jsWrappedCont, "JS/TS/TSX", "tests/r31_2.test.js")
-		if len(gotJSCont) != 1 || gotJSCont[0].Line != 1 || gotJSCont[0].DocRef != "README.md" {
-			t.Fatalf("JS wrapped-paren continuation findings = %+v, want line 1 README.md", gotJSCont)
-		}
-
-		// 12. R4-1 (1): JS/TS `\'` inside single-quoted strings (single-call and 2-call).
-		jsSingleEsc1 := "fs.readFileSync(cond ? 'it\\'s' : 'README.md')\n"
-		if got := ScanSourceForDocReaders(jsSingleEsc1, "JS/TS/TSX", "tests/r41_1a.test.js"); len(got) != 1 || got[0].DocRef != "README.md" {
-			t.Fatalf("JS single-quote escape (1-call) findings = %+v, want README.md", got)
-		}
-		jsSingleEsc2 := "fs.readFileSync(\"a.txt\") + '\\'' + fs.readFileSync(\"README.md\");\n"
-		if got := ScanSourceForDocReaders(jsSingleEsc2, "JS/TS/TSX", "tests/r41_1b.test.js"); len(got) != 1 || got[0].DocRef != "README.md" {
-			t.Fatalf("JS single-quote escape (2-call) findings = %+v, want README.md", got)
-		}
-
-		// 13. R4-1 (2): C++14 digit separator `1'000` (single-call and 2-call).
-		cppSep1 := "fopen(n > 1'000 ? \"README.md\" : \"x\", \"r\");\n"
-		if got := ScanSourceForDocReaders(cppSep1, "C/C++", "tests/r41_2a_test.cpp"); len(got) != 1 || got[0].DocRef != "README.md" {
-			t.Fatalf("C++14 digit sep (1-call) findings = %+v, want README.md", got)
-		}
-		cppSep2 := "auto a = fopen(\"a.txt\", \"r\"), b = 1'000, c = fopen(\"README.md\", \"r\");\n"
-		if got := ScanSourceForDocReaders(cppSep2, "C/C++", "tests/r41_2b_test.cpp"); len(got) != 1 || got[0].DocRef != "README.md" {
-			t.Fatalf("C++14 digit sep (2-call) findings = %+v, want README.md", got)
-		}
-
-		// 14. R4-1 (3): PowerShell backtick escapes (`"`), bare `, trailing \, and '' before README.md.
-		psEsc1 := "(Get-Content \"a.txt\") + \"`\"\" + (Get-Content \"README.md\")\n"
-		if got := ScanSourceForDocReaders(psEsc1, "PowerShell", "tests/r41_3a.Tests.ps1"); len(got) != 1 || got[0].DocRef != "README.md" {
-			t.Fatalf("PS backtick-quote escape findings = %+v, want README.md", got)
-		}
-		psBareBacktick := "(Get-Content \"a.txt\") + ` + (Get-Content \"README.md\")\n"
-		if got := ScanSourceForDocReaders(psBareBacktick, "PowerShell", "tests/r41_3b.Tests.ps1"); len(got) != 1 || got[0].DocRef != "README.md" {
-			t.Fatalf("PS bare backtick findings = %+v, want README.md", got)
-		}
-		psTrailingSlash := "(Get-Content \"C:\\dir\\\") + (Get-Content \"README.md\")\n"
-		if got := ScanSourceForDocReaders(psTrailingSlash, "PowerShell", "tests/r41_3c.Tests.ps1"); len(got) != 1 || got[0].DocRef != "README.md" {
-			t.Fatalf("PS trailing backslash findings = %+v, want README.md", got)
-		}
-		psDoubledSingle := "(Get-Content 'it''s') + (Get-Content \"README.md\")\n"
-		if got := ScanSourceForDocReaders(psDoubledSingle, "PowerShell", "tests/r41_3d.Tests.ps1"); len(got) != 1 || got[0].DocRef != "README.md" {
-			t.Fatalf("PS doubled single quote findings = %+v, want README.md", got)
-		}
-
-		// 15. R4-1 (4): VB.NET isDoubled literal trailing `\` and path-join.
-		vbSlash1 := "Dim x = File.ReadAllText(\"a.txt\") & \"C:\\\" & File.ReadAllText(\"README.md\")\n"
-		if got := ScanSourceForDocReaders(vbSlash1, "VB.NET", "tests/r41_4aTests.vb"); len(got) != 1 || got[0].DocRef != "README.md" {
-			t.Fatalf("VB trailing backslash findings = %+v, want README.md", got)
-		}
-		vbSlashJoin := "Dim y = File.ReadAllText(\"docs\\\" & \"intent.md\")\n"
-		if got := ScanSourceForDocReaders(vbSlashJoin, "VB.NET", "tests/r41_4bTests.vb"); len(got) != 1 || got[0].DocRef != "docs/intent.md" {
-			t.Fatalf("VB trailing backslash path-join findings = %+v, want docs/intent.md", got)
-		}
-
-		// 16. R4-1 (5): Lua long-bracket strings [[...]] and [==[...]==].
-		luaLong1 := "io.open([[README.md]], 'r')\n"
-		if got := ScanSourceForDocReaders(luaLong1, "Lua", "tests/r41_5a_test.lua"); len(got) != 1 || got[0].DocRef != "README.md" {
-			t.Fatalf("Lua [[README.md]] findings = %+v, want README.md", got)
-		}
-		luaLong2 := "io.open([==[docs/intent.md]==], 'r')\n"
-		if got := ScanSourceForDocReaders(luaLong2, "Lua", "tests/r41_5b_test.lua"); len(got) != 1 || got[0].DocRef != "docs/intent.md" {
-			t.Fatalf("Lua [==[docs/intent.md]==] findings = %+v, want docs/intent.md", got)
-		}
-		luaLongQuote := "local x = io.open(\"a.txt\") and [[\"]] and io.open(\"README.md\")\n"
-		if got := ScanSourceForDocReaders(luaLongQuote, "Lua", "tests/r41_5c_test.lua"); len(got) != 1 || got[0].DocRef != "README.md" {
-			t.Fatalf("Lua [[\"]] before README.md findings = %+v, want README.md", got)
-		}
-
-		// 17. R4-1 (6): Unclosed quote in Span 1 before Span 2 must not swallow README.md.
-		jsUnclosed1 := "fs.readFileSync(a'b) + fs.readFileSync(\"README.md\")\n"
-		if got := ScanSourceForDocReaders(jsUnclosed1, "JS/TS/TSX", "tests/r41_6a.test.js"); len(got) != 1 || got[0].DocRef != "README.md" {
-			t.Fatalf("JS unclosed quote (a'b) findings = %+v, want README.md", got)
-		}
-		jsUnclosed2 := "fs.readFileSync( ' + x) + fs.readFileSync(\"README.md\")\n"
-		if got := ScanSourceForDocReaders(jsUnclosed2, "JS/TS/TSX", "tests/r41_6b.test.js"); len(got) != 1 || got[0].DocRef != "README.md" {
-			t.Fatalf("JS unclosed quote ( ' ) findings = %+v, want README.md", got)
+		for _, tc := range r41Cases {
+			if got := ScanSourceForDocReaders(tc.src, tc.lang, tc.path); len(got) != 1 || got[0].DocRef != tc.wantRef {
+				t.Fatalf("%s findings = %+v, want %s", tc.desc, got, tc.wantRef)
+			}
 		}
 	})
 }

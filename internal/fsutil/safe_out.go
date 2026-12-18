@@ -9,58 +9,13 @@ import (
 	"strings"
 )
 
-func splitRawPathPartsOS(p string, isWin bool) []string {
-	var parts []string
-	start := 0
-	for i := 0; i < len(p); i++ {
-		if p[i] == '/' || (isWin && p[i] == '\\') {
-			if i > start {
-				parts = append(parts, p[start:i])
-			}
-			start = i + 1
-		}
-	}
-	if start < len(p) {
-		parts = append(parts, p[start:])
-	}
-	return parts
-}
-
 func splitAnchorForSafeWalk(raw, defaultBase string) (string, []string) {
-	isWin := runtime.GOOS == "windows"
-	if filepath.IsAbs(raw) {
-		vol := filepath.VolumeName(raw)
-		rest := raw[len(vol):]
-		for len(rest) > 0 && (rest[0] == '/' || (isWin && rest[0] == '\\')) {
-			rest = rest[1:]
+	return splitAnchorForWalkWithResolver(raw, defaultBase, func(driveCwd string) string {
+		if resolved, rerr := ResolvePathStrictCycles(driveCwd); rerr == nil {
+			return stripWinExtendedPrefix(resolved)
 		}
-		return vol + string(os.PathSeparator), splitRawPathPartsOS(rest, isWin)
-	}
-	if isWin {
-		vol := filepath.VolumeName(raw)
-		rest := raw[len(vol):]
-		hasRoot := len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\')
-		if vol != "" {
-			driveCwd, err := filepath.Abs(vol)
-			if err != nil {
-				driveCwd = vol + string(os.PathSeparator)
-			} else if resolved, rerr := ResolvePathStrictCycles(driveCwd); rerr == nil {
-				driveCwd = stripWinExtendedPrefix(resolved)
-			}
-			for len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\') {
-				rest = rest[1:]
-			}
-			return driveCwd, splitRawPathPartsOS(rest, true)
-		}
-		if hasRoot {
-			baseVol := filepath.VolumeName(defaultBase)
-			for len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\') {
-				rest = rest[1:]
-			}
-			return baseVol + string(os.PathSeparator), splitRawPathPartsOS(rest, true)
-		}
-	}
-	return defaultBase, splitRawPathPartsOS(raw, isWin)
+		return driveCwd
+	})
 }
 
 func findRepoAncestor(p, resolvedRepo string, repoInfo os.FileInfo) string {
@@ -117,14 +72,14 @@ func WriteFileSafelyForRepo(outPath, repoRoot string, data []byte) (string, erro
 		return "", fmt.Errorf("%w: output path must reference a regular file: %s", ErrInvalidPath, outPath)
 	}
 
-	// Reject paths whose final non-empty segment is "." or ".." upfront.
-	rawParts := splitRawPathPartsOS(rawOut[len(filepath.VolumeName(rawOut)):], isWin)
+	// Reject bare root paths upfront; defer "." / ".." leaf rejection until after
+	// segment walking so symlink/non-directory traversals (e.g. symlink/x/..) report
+	// the underlying symlink/traversal error first while still failing closed before any write.
+	rawParts := SplitRawSegmentsOS(rawOut[len(filepath.VolumeName(rawOut)):])
 	if len(rawParts) == 0 {
 		return "", fmt.Errorf("%w: output path must reference a regular file: %s", ErrInvalidPath, outPath)
 	}
-	if lastSeg := rawParts[len(rawParts)-1]; lastSeg == "." || lastSeg == ".." {
-		return "", fmt.Errorf("%w: output path must reference a regular file, not %q: %s", ErrInvalidPath, lastSeg, outPath)
-	}
+	lastSeg := rawParts[len(rawParts)-1]
 
 	resolvedRepo := ""
 	var repoInfo os.FileInfo
@@ -242,6 +197,10 @@ func WriteFileSafelyForRepo(outPath, repoRoot string, data []byte) (string, erro
 		current = candidate
 	}
 
+	if lastSeg == "." || lastSeg == ".." {
+		return "", fmt.Errorf("%w: output path must reference a regular file, not %q: %s", ErrInvalidPath, lastSeg, outPath)
+	}
+
 	if info, lerr := os.Lstat(current); lerr == nil {
 		if isInfoSymlinkOrJunction(info) {
 			return "", fmt.Errorf("%w: refusing to write output through symlink: %s", ErrSymlinkOrJunction, current)
@@ -264,7 +223,7 @@ func WriteFileSafelyForRepo(outPath, repoRoot string, data []byte) (string, erro
 		if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
 			return "", fmt.Errorf("%w: %s (root %s)", ErrPathEscapesRoot, outPath, resolvedRepo)
 		}
-		relParts := splitRawPathPartsOS(rel, isWin)
+		relParts := SplitRawSegmentsOS(rel)
 		writtenPath, werr := writeFileAtomicInRootSegments(resolvedRepo, relParts, data, 0o644)
 		if werr != nil {
 			return "", fmt.Errorf("unable to write output to %s: %w", filepath.Join(resolvedRepo, rel), werr)
@@ -285,192 +244,5 @@ func writeFileAtomicInRootSegments(rootResolved string, relParts []string, data 
 	if len(relParts) == 0 {
 		return "", fmt.Errorf("%w: empty relative path", ErrInvalidPath)
 	}
-	rootHandle, err := os.OpenRoot(rootResolved)
-	if err != nil {
-		return "", fmt.Errorf("open root %s: %w", rootResolved, err)
-	}
-	defer rootHandle.Close()
-
-	stack := make([]string, 0, len(relParts))
-	for _, part := range relParts {
-		if part == "" || part == "." {
-			continue
-		}
-		if part == ".." {
-			if len(stack) == 0 {
-				return "", fmt.Errorf("%w: path escapes root %s", ErrPathEscapesRoot, rootResolved)
-			}
-			stack = stack[:len(stack)-1]
-			continue
-		}
-		stack = append(stack, part)
-		relSlash := strings.Join(stack, "/")
-		fullComp := filepath.Join(append([]string{rootResolved}, stack...)...)
-		info, lstatErr := rootHandle.Lstat(relSlash)
-		if lstatErr != nil {
-			if errors.Is(lstatErr, os.ErrNotExist) || isNotDirErr(lstatErr) {
-				continue
-			}
-			return "", fmt.Errorf("inspect path component %s: %w", fullComp, lstatErr)
-		}
-		if isInfoSymlinkOrJunction(info) {
-			return "", fmt.Errorf("%w: %s", ErrSymlinkOrJunction, fullComp)
-		}
-	}
-	if len(stack) == 0 {
-		return "", fmt.Errorf("%w: empty relative path", ErrInvalidPath)
-	}
-
-	// Create missing parent directories inside rootHandle one segment at a time.
-	for i := 0; i < len(stack)-1; i++ {
-		segSlash := strings.Join(stack[:i+1], "/")
-		fullSeg := filepath.Join(append([]string{rootResolved}, stack[:i+1]...)...)
-		info, lstatErr := rootHandle.Lstat(segSlash)
-		switch {
-		case lstatErr == nil:
-			if isInfoSymlinkOrJunction(info) {
-				return "", fmt.Errorf("%w: %s", ErrSymlinkOrJunction, fullSeg)
-			}
-			if !info.IsDir() {
-				return "", fmt.Errorf("parent path is not a directory: %s", fullSeg)
-			}
-		case errors.Is(lstatErr, os.ErrNotExist):
-			if mkErr := rootHandle.Mkdir(segSlash, 0o755); mkErr != nil {
-				if errors.Is(mkErr, os.ErrExist) {
-					reInfo, reErr := rootHandle.Lstat(segSlash)
-					if reErr != nil {
-						return "", reErr
-					}
-					if isInfoSymlinkOrJunction(reInfo) {
-						return "", fmt.Errorf("%w: %s", ErrSymlinkOrJunction, fullSeg)
-					}
-					if !reInfo.IsDir() {
-						return "", fmt.Errorf("parent path is not a directory: %s", fullSeg)
-					}
-				} else {
-					return "", mkErr
-				}
-			}
-		default:
-			return "", lstatErr
-		}
-	}
-
-	leafRel := strings.Join(stack, "/")
-	fullTarget := filepath.Join(append([]string{rootResolved}, stack...)...)
-	if !IsWithinRoot(rootResolved, fullTarget) {
-		return "", fmt.Errorf("%w: %s resolves outside %s", ErrPathEscapesRoot, fullTarget, rootResolved)
-	}
-
-	targetPerm := perm.Perm()
-	existingInfo, statErr := rootHandle.Lstat(leafRel)
-	switch {
-	case statErr == nil:
-		if isInfoSymlinkOrJunction(existingInfo) {
-			return "", fmt.Errorf("%w: %s", ErrSymlinkOrJunction, fullTarget)
-		}
-		if !existingInfo.Mode().IsRegular() {
-			return "", fmt.Errorf("%w: %s", ErrNotRegularFile, fullTarget)
-		}
-		if targetPerm == 0 {
-			targetPerm = existingInfo.Mode().Perm()
-		}
-	case errors.Is(statErr, os.ErrNotExist):
-		if targetPerm == 0 {
-			targetPerm = 0o644
-		}
-	default:
-		return "", statErr
-	}
-
-	parentRel := strings.Join(stack[:len(stack)-1], "/")
-	base := stack[len(stack)-1]
-	var (
-		tmp     *os.File
-		tmpRel  string
-		tmpBase string
-	)
-	const maxTmpAttempts = 16
-	for attempt := 0; attempt < maxTmpAttempts; attempt++ {
-		suffix, randErr := randomTempSuffix()
-		if randErr != nil {
-			return "", fmt.Errorf("generate temp filename: %w", randErr)
-		}
-		tmpBase = fmt.Sprintf(".%s.%s.tmp", base, suffix)
-		if parentRel == "" {
-			tmpRel = tmpBase
-		} else {
-			tmpRel = parentRel + "/" + tmpBase
-		}
-		f, openErr := rootHandle.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if openErr == nil {
-			tmp = f
-			break
-		}
-		if errors.Is(openErr, os.ErrExist) {
-			continue
-		}
-		return "", openErr
-	}
-	if tmp == nil {
-		return "", fmt.Errorf("failed to create unique temporary file for %s", fullTarget)
-	}
-
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = rootHandle.Remove(tmpRel)
-		}
-	}()
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
-	if err := tmp.Chmod(targetPerm); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return "", err
-	}
-
-	// Narrow TOCTOU re-check before atomic rename.
-	for i := 0; i < len(stack)-1; i++ {
-		segSlash := strings.Join(stack[:i+1], "/")
-		fullSeg := filepath.Join(append([]string{rootResolved}, stack[:i+1]...)...)
-		info, reErr := rootHandle.Lstat(segSlash)
-		if reErr != nil {
-			return "", reErr
-		}
-		if isInfoSymlinkOrJunction(info) {
-			return "", fmt.Errorf("%w: %s", ErrSymlinkOrJunction, fullSeg)
-		}
-		if !info.IsDir() {
-			return "", fmt.Errorf("parent path is not a directory: %s", fullSeg)
-		}
-	}
-	if reLeafInfo, reLeafErr := rootHandle.Lstat(leafRel); reLeafErr == nil {
-		if isInfoSymlinkOrJunction(reLeafInfo) {
-			return "", fmt.Errorf("%w: %s", ErrSymlinkOrJunction, fullTarget)
-		}
-		if !reLeafInfo.Mode().IsRegular() {
-			return "", fmt.Errorf("%w: %s", ErrNotRegularFile, fullTarget)
-		}
-	} else if !errors.Is(reLeafErr, os.ErrNotExist) {
-		return "", reLeafErr
-	}
-
-	tmpParts := append([]string{rootResolved}, stack[:len(stack)-1]...)
-	tmpParts = append(tmpParts, tmpBase)
-	fullTmp := filepath.Join(tmpParts...)
-	if err := os.Rename(fullTmp, fullTarget); err != nil {
-		return "", err
-	}
-	renamed = true
-	return fullTarget, nil
+	return writeFileAtomicInResolvedRoot(rootResolved, "", relParts, false, data, perm)
 }

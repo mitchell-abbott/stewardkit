@@ -1179,55 +1179,40 @@ func TestWriteFileAtomic(t *testing.T) {
 	tmp := t.TempDir()
 	target := filepath.Join(tmp, "nested", "data.txt")
 
+	assertFileContentAndMode := func(label, wantContent string, wantPerm os.FileMode) {
+		t.Helper()
+		got, err := os.ReadFile(target)
+		if err != nil || string(got) != wantContent {
+			t.Fatalf("read after %s = (%q, %v), want (%q, nil)", label, string(got), err, wantContent)
+		}
+		if runtime.GOOS != "windows" {
+			info, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != wantPerm {
+				t.Fatalf("mode after %s = %o, want %04o", label, info.Mode().Perm(), wantPerm)
+			}
+		}
+	}
+
 	// Initial atomic creation with explicit permissions
 	if err := WriteFileAtomic(target, []byte("v1\n"), 0o600); err != nil {
 		t.Fatalf("WriteFileAtomic(create) failed: %v", err)
 	}
-	got, err := os.ReadFile(target)
-	if err != nil || string(got) != "v1\n" {
-		t.Fatalf("read after create = (%q, %v), want (%q, nil)", string(got), err, "v1\n")
-	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm() != 0o600 {
-			t.Fatalf("mode after create = %o, want 0600", info.Mode().Perm())
-		}
-	}
+	assertFileContentAndMode("create", "v1\n", 0o600)
 
 	// Overwrite with perm=0 preserves existing mode (0600)
 	if err := WriteFileAtomic(target, []byte("v2\n"), 0); err != nil {
 		t.Fatalf("WriteFileAtomic(preserve mode) failed: %v", err)
 	}
-	got, err = os.ReadFile(target)
-	if err != nil || string(got) != "v2\n" {
-		t.Fatalf("read after update = (%q, %v), want (%q, nil)", string(got), err, "v2\n")
-	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm() != 0o600 {
-			t.Fatalf("mode after preserve update = %o, want 0600", info.Mode().Perm())
-		}
-	}
+	assertFileContentAndMode("preserve update", "v2\n", 0o600)
 
 	// Overwrite with explicit non-zero perm updates mode
 	if err := WriteFileAtomic(target, []byte("v3\n"), 0o644); err != nil {
 		t.Fatalf("WriteFileAtomic(override mode) failed: %v", err)
 	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm() != 0o644 {
-			t.Fatalf("mode after override = %o, want 0644", info.Mode().Perm())
-		}
-	}
+	assertFileContentAndMode("override", "v3\n", 0o644)
 
 	// Ensure no leftover temp files exist in parent dir
 	entries, err := os.ReadDir(filepath.Dir(target))

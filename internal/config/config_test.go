@@ -648,14 +648,41 @@ profile = "strict"
 	})
 }
 
+type namedStringCase struct {
+	name  string
+	value string
+}
+
+func runParallelNamedCases(t *testing.T, cases []namedStringCase, fn func(t *testing.T, value string)) {
+	t.Helper()
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fn(t, tc.value)
+		})
+	}
+}
+
+func assertConfigLoadFails(t *testing.T, ctx context.Context, body string) error {
+	t.Helper()
+	repo := t.TempDir()
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+	if err == nil {
+		t.Fatalf("expected validation error for:\n%s", body)
+	}
+	return err
+}
+
 func TestValidationRejectsBadTypesUnknownKeysAndSymlinks(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	badTOMLs := []struct {
-		name string
-		body string
-	}{
+	runParallelNamedCases(t, []namedStringCase{
 		{"unknown top-level key", "extra = 1\n[stewardkit]\nprofile = \"standard\"\n"},
 		{"unknown stewardkit key", "[stewardkit]\nunknown_key = true\n"},
 		{"unknown bar key", "[stewardkit]\n[stewardkit.bar]\nfoo = 1\n"},
@@ -671,22 +698,9 @@ func TestValidationRejectsBadTypesUnknownKeysAndSymlinks(t *testing.T) {
 		{"invalid timezone", "[stewardkit]\n[stewardkit.docs]\ntimezone = \"Mars/Olympus\"\n"},
 		{"mixed all harnesses", "[stewardkit]\nharnesses = [\"all\", \"claude\"]\n"},
 		{"schema_version zero", "[stewardkit]\nschema_version = 0\n"},
-	}
-
-	for _, tc := range badTOMLs {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			repo := t.TempDir()
-			home := t.TempDir()
-			if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte(tc.body), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home}); err == nil {
-				t.Fatalf("expected validation error for %s, got nil", tc.name)
-			}
-		})
-	}
+	}, func(t *testing.T, body string) {
+		assertConfigLoadFails(t, ctx, body)
+	})
 
 	t.Run("forward compat newer schema_version warns instead of failing", func(t *testing.T) {
 		t.Parallel()
@@ -870,6 +884,47 @@ func TestPathsCrossOSAndFindRepoRoot(t *testing.T) {
 	if foundInner != innerSubReal {
 		t.Errorf("FindRepoRoot(innerSub) = %q, want %q (must stop at .git boundary)", foundInner, innerSubReal)
 	}
+
+	t.Run("ResolveOptionalHomeDir", func(t *testing.T) {
+		gotEmpty, err := config.ResolveOptionalHomeDir("")
+		if err != nil || gotEmpty != "" {
+			t.Fatalf("ResolveOptionalHomeDir(\"\") = (%q, %v), want (\"\", nil)", gotEmpty, err)
+		}
+
+		wantHome, err := fsutil.ResolvePathStrictCycles(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotHome, err := config.ResolveOptionalHomeDir(home)
+		if err != nil {
+			t.Fatalf("ResolveOptionalHomeDir(home) unexpected error: %v", err)
+		}
+		if gotHome != wantHome {
+			t.Errorf("ResolveOptionalHomeDir(home) = %q, want %q", gotHome, wantHome)
+		}
+
+		if runtime.GOOS != "windows" {
+			cycA := filepath.Join(home, "opt_cyc_a")
+			cycB := filepath.Join(home, "opt_cyc_b")
+			if err := os.Symlink(cycB, cycA); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(cycA, cycB); err != nil {
+				t.Fatal(err)
+			}
+			_, err := config.ResolveOptionalHomeDir(cycA)
+			if err == nil {
+				t.Fatal("ResolveOptionalHomeDir(cycle) succeeded, want wrapped error")
+			}
+			var cfgErr *config.ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Errorf("ResolveOptionalHomeDir(cycle) error = %T, want *config.ConfigError", err)
+			}
+			if !errors.Is(err, fsutil.ErrSymlinkLoop) {
+				t.Errorf("ResolveOptionalHomeDir(cycle) error = %v, want wrapped fsutil.ErrSymlinkLoop", err)
+			}
+		}
+	})
 }
 
 func TestSerializationRoundTrip(t *testing.T) {
@@ -1274,10 +1329,7 @@ func TestGitDefaultBranchRejectsOptionsWhitespaceAndControlChars(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	badBranches := []struct {
-		name   string
-		branch string
-	}{
+	runParallelNamedCases(t, []namedStringCase{
 		{"option flag", "--output=/tmp/pwn"},
 		{"short flag", "-u"},
 		{"nul byte", "main\x00"},
@@ -1288,48 +1340,34 @@ func TestGitDefaultBranchRejectsOptionsWhitespaceAndControlChars(t *testing.T) {
 		{"del char", "main\x7f"},
 		{"ascii space", "main branch"},
 		{"unicode nbsp", "main\u00a0branch"},
-	}
+	}, func(t *testing.T, branch string) {
+		g := config.DefaultGitConfig()
+		g.DefaultBranch = branch
+		err := g.Validate()
+		if err == nil {
+			t.Fatalf("GitConfig.Validate(%q): expected error, got nil", branch)
+		}
+		var cfgErr *config.ConfigError
+		if !errors.As(err, &cfgErr) {
+			t.Fatalf("GitConfig.Validate(%q): expected *ConfigError, got %T: %v", branch, err, err)
+		}
 
-	for _, tc := range badBranches {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			g := config.DefaultGitConfig()
-			g.DefaultBranch = tc.branch
-			err := g.Validate()
-			if err == nil {
-				t.Fatalf("GitConfig.Validate(%q): expected error, got nil", tc.branch)
-			}
-			var cfgErr *config.ConfigError
-			if !errors.As(err, &cfgErr) {
-				t.Fatalf("GitConfig.Validate(%q): expected *ConfigError, got %T: %v", tc.branch, err, err)
-			}
-
-			// Also verify loading via .stewardkit.toml fails closed with *ConfigError.
-			repo := t.TempDir()
-			home := t.TempDir()
-			escaped := strings.NewReplacer(
-				`\`, `\\`,
-				`"`, `\"`,
-				"\x00", `\u0000`,
-				"\x1b", `\u001b`,
-				"\n", `\n`,
-				"\r", `\r`,
-				"\x7f", `\u007f`,
-			).Replace(tc.branch)
-			body := "[stewardkit]\n[stewardkit.git]\ndefault_branch = \"" + escaped + "\"\n"
-			if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte(body), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			_, loadErr := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
-			if loadErr == nil {
-				t.Fatalf("config.Load(default_branch=%q): expected error, got nil", tc.branch)
-			}
-			if !errors.As(loadErr, &cfgErr) {
-				t.Fatalf("config.Load(default_branch=%q): expected *ConfigError, got %T: %v", tc.branch, loadErr, loadErr)
-			}
-		})
-	}
+		// Also verify loading via .stewardkit.toml fails closed with *ConfigError.
+		escaped := strings.NewReplacer(
+			`\`, `\\`,
+			`"`, `\"`,
+			"\x00", `\u0000`,
+			"\x1b", `\u001b`,
+			"\n", `\n`,
+			"\r", `\r`,
+			"\x7f", `\u007f`,
+		).Replace(branch)
+		body := "[stewardkit]\n[stewardkit.git]\ndefault_branch = \"" + escaped + "\"\n"
+		loadErr := assertConfigLoadFails(t, ctx, body)
+		if !errors.As(loadErr, &cfgErr) {
+			t.Fatalf("config.Load(default_branch=%q): expected *ConfigError, got %T: %v", branch, loadErr, loadErr)
+		}
+	})
 }
 
 func TestRawParentDirPreservesDriveRootAndDotDot(t *testing.T) {
@@ -1360,6 +1398,26 @@ func TestRawParentDirPreservesDriveRootAndDotDot(t *testing.T) {
 	}
 }
 
+func setupSymlinkDotDotDecoyFixture(t *testing.T) (tmp, home, otherDir, dirLink string) {
+	t.Helper()
+	tmp = t.TempDir()
+	home = t.TempDir()
+	otherDir = filepath.Join(tmp, "other")
+	nestedDir := filepath.Join(otherDir, "nested")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirLink = filepath.Join(tmp, "dir_link")
+	if err := os.Symlink(nestedDir, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	// Decoy config in <tmp> (what lexical filepath.Abs/Clean would wrongly read).
+	if err := os.WriteFile(filepath.Join(tmp, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"light\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return tmp, home, otherDir, dirLink
+}
+
 func TestSymlinkDotDotResolutionAndCyclicValidation(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink traversal tests require POSIX symlinks")
@@ -1368,22 +1426,7 @@ func TestSymlinkDotDotResolutionAndCyclicValidation(t *testing.T) {
 
 	t.Run("Load dir_link/.. resolves symlink target parent instead of lexical collapse", func(t *testing.T) {
 		t.Parallel()
-		tmp := t.TempDir()
-		home := t.TempDir()
-		otherDir := filepath.Join(tmp, "other")
-		nestedDir := filepath.Join(otherDir, "nested")
-		if err := os.MkdirAll(nestedDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		dirLink := filepath.Join(tmp, "dir_link")
-		if err := os.Symlink(nestedDir, dirLink); err != nil {
-			t.Fatal(err)
-		}
-
-		// Decoy config in <tmp> (what lexical filepath.Abs/Clean would wrongly read).
-		if err := os.WriteFile(filepath.Join(tmp, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"light\"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		tmp, home, otherDir, dirLink := setupSymlinkDotDotDecoyFixture(t)
 		if err := os.WriteFile(filepath.Join(tmp, config.LocalConfigFilename), []byte("[stewardkit]\norchestration_mode = \"single-agent\"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -1434,22 +1477,9 @@ func TestSymlinkDotDotResolutionAndCyclicValidation(t *testing.T) {
 
 	t.Run("dir_link/.. preserves leaf symlink and dangling config fail-closed guarantees", func(t *testing.T) {
 		t.Parallel()
-		tmp := t.TempDir()
-		home := t.TempDir()
-		otherDir := filepath.Join(tmp, "other")
-		nestedDir := filepath.Join(otherDir, "nested")
-		if err := os.MkdirAll(nestedDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		dirLink := filepath.Join(tmp, "dir_link")
-		if err := os.Symlink(nestedDir, dirLink); err != nil {
-			t.Fatal(err)
-		}
+		tmp, home, otherDir, dirLink := setupSymlinkDotDotDecoyFixture(t)
 
-		// Valid decoy config in <tmp>, dangling symlink leaf in <tmp>/other.
-		if err := os.WriteFile(filepath.Join(tmp, config.ConfigFilename), []byte("[stewardkit]\nprofile = \"light\"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		// Dangling symlink leaf in <tmp>/other alongside valid decoy config in <tmp>.
 		if err := os.Symlink(filepath.Join(tmp, "missing.toml"), filepath.Join(otherDir, config.ConfigFilename)); err != nil {
 			t.Fatal(err)
 		}
@@ -3275,6 +3305,36 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 	// 2b. Surgical backfill of ONLY missing auto_sweep into an existing v1.2 [stewardkit.simplify]
 	//     table for BOTH project .stewardkit.toml and user config.toml across light/standard/strict.
 	t.Run("surgical_auto_sweep_into_existing_simplify_table", func(t *testing.T) {
+		assertSurgicalAutoSweep := func(
+			t *testing.T,
+			label string,
+			in string,
+			wantAutoSweep bool,
+			wantSubstrings []string,
+			backfill func(string, string) (*config.BackfillResult, error),
+			filename string,
+		) *config.BackfillResult {
+			t.Helper()
+			res, err := backfill(in, filename)
+			if err != nil {
+				t.Fatalf("%s backfill failed: %v", label, err)
+			}
+			wantChange := fmt.Sprintf("added simplify.auto_sweep = %t", wantAutoSweep)
+			if res.Action != "updated" || !slices.Equal(res.Changes, []string{wantChange}) {
+				t.Fatalf("%s: action=%q changes=%v, want [%q]", label, res.Action, res.Changes, wantChange)
+			}
+			for _, sub := range wantSubstrings {
+				if !strings.Contains(res.Content, sub) {
+					t.Errorf("%s surgical insert did not preserve comments/values/EOL (missing %q):\n%q", label, sub, res.Content)
+				}
+			}
+			res2, err := backfill(res.Content, filename)
+			if err != nil || res2.Action != "unchanged" || len(res2.Changes) != 0 || res2.Content != res.Content {
+				t.Errorf("%s second run not idempotent: res=%+v err=%v", label, res2, err)
+			}
+			return res
+		}
+
 		for _, tc := range []struct {
 			profile       string
 			wantAutoSweep bool
@@ -3286,39 +3346,43 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 		} {
 			t.Run("project_"+tc.profile, func(t *testing.T) {
 				eol := tc.eol
-				in := "# Existing project config" + eol +
-					"[stewardkit]" + eol +
-					"schema_version = 1" + eol +
-					"profile = \"" + tc.profile + "\"" + eol + eol +
-					"[stewardkit.specialists]" + eol +
-					"tailor_missing = \"auto\"" + eol +
-					"storage = \"cache\"" + eol +
-					"repo_dir = \".stewardkit/specialists\"" + eol +
-					"min_match_score = 5.0" + eol +
-					"ttl_days = 30" + eol +
-					"installed_stale_days = 90" + eol + eol +
-					"[stewardkit.simplify]" + eol +
-					"# Existing simplify comment" + eol +
-					"dedup_prescreen = true" + eol +
-					"min_lines = 10 # custom threshold" + eol +
-					"test_min_lines = 20" + eol +
-					"min_tokens = 60" + eol +
-					"ignore_globs = [\"*.pb.go\"]" + eol
+				in := strings.Join([]string{
+					"# Existing project config",
+					"[stewardkit]",
+					"schema_version = 1",
+					`profile = "` + tc.profile + `"`,
+					"",
+					"[stewardkit.specialists]",
+					`tailor_missing = "auto"`,
+					`storage = "cache"`,
+					`repo_dir = ".stewardkit/specialists"`,
+					"min_match_score = 5.0",
+					"ttl_days = 30",
+					"installed_stale_days = 90",
+					"",
+					"[stewardkit.simplify]",
+					"# Existing simplify comment",
+					"dedup_prescreen = true",
+					"min_lines = 10 # custom threshold",
+					"test_min_lines = 20",
+					"min_tokens = 60",
+					`ignore_globs = ["*.pb.go"]`,
+				}, eol) + eol
 
-				res, err := config.BackfillProjectConfigTOML(in, config.ConfigFilename)
-				if err != nil {
-					t.Fatalf("BackfillProjectConfigTOML(%s): %v", tc.profile, err)
-				}
-				wantChange := fmt.Sprintf("added simplify.auto_sweep = %t", tc.wantAutoSweep)
-				if res.Action != "updated" || !slices.Equal(res.Changes, []string{wantChange}) {
-					t.Fatalf("project %s: action=%q changes=%v, want [%q]", tc.profile, res.Action, res.Changes, wantChange)
-				}
-				wantTail := "ignore_globs = [\"*.pb.go\"]" + eol + fmt.Sprintf("auto_sweep = %t", tc.wantAutoSweep) + eol
-				if !strings.Contains(res.Content, "# Existing simplify comment"+eol) ||
-					!strings.Contains(res.Content, "min_lines = 10 # custom threshold"+eol) ||
-					!strings.Contains(res.Content, wantTail) {
-					t.Errorf("project %s surgical insert did not preserve comments/values/EOL:\n%q", tc.profile, res.Content)
-				}
+				wantTail := `ignore_globs = ["*.pb.go"]` + eol + fmt.Sprintf("auto_sweep = %t", tc.wantAutoSweep) + eol
+				res := assertSurgicalAutoSweep(
+					t,
+					"project "+tc.profile,
+					in,
+					tc.wantAutoSweep,
+					[]string{
+						"# Existing simplify comment" + eol,
+						"min_lines = 10 # custom threshold" + eol,
+						wantTail,
+					},
+					config.BackfillProjectConfigTOML,
+					config.ConfigFilename,
+				)
 				if res.Config == nil ||
 					res.Config.Simplify.AutoSweep != tc.wantAutoSweep ||
 					!res.Config.Simplify.DedupPrescreen ||
@@ -3327,51 +3391,48 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 					res.Config.Simplify.MinTokens != 60 {
 					t.Errorf("project %s validated Simplify mismatch: %+v", tc.profile, res.Config.Simplify)
 				}
-				res2, err := config.BackfillProjectConfigTOML(res.Content, config.ConfigFilename)
-				if err != nil || res2.Action != "unchanged" || len(res2.Changes) != 0 || res2.Content != res.Content {
-					t.Errorf("project %s second run not idempotent: res=%+v err=%v", tc.profile, res2, err)
-				}
 			})
 
 			t.Run("user_"+tc.profile, func(t *testing.T) {
 				eol := tc.eol
-				in := "# Existing user config" + eol +
-					"[stewardkit]" + eol +
-					"schema_version = 1" + eol +
-					"profile = \"" + tc.profile + "\"" + eol + eol +
-					"[stewardkit.git]" + eol +
-					"push_policy = \"on-delivery\"" + eol + eol +
-					"[stewardkit.specialists]" + eol +
-					"tailor_missing = \"auto\"" + eol +
-					"min_match_score = 5.0" + eol +
-					"ttl_days = 30" + eol +
-					"installed_stale_days = 90" + eol + eol +
-					"[stewardkit.simplify]" + eol +
-					"# Existing user simplify comment" + eol +
-					"dedup_prescreen = false" + eol +
-					"min_lines = 11" + eol +
-					"test_min_lines = 18" + eol +
-					"min_tokens = 55" + eol +
-					"ignore_globs = [\"vendor/**\"]" + eol
+				in := strings.Join([]string{
+					"# Existing user config",
+					"[stewardkit]",
+					"schema_version = 1",
+					`profile = "` + tc.profile + `"`,
+					"",
+					"[stewardkit.git]",
+					`push_policy = "on-delivery"`,
+					"",
+					"[stewardkit.specialists]",
+					`tailor_missing = "auto"`,
+					"min_match_score = 5.0",
+					"ttl_days = 30",
+					"installed_stale_days = 90",
+					"",
+					"[stewardkit.simplify]",
+					"# Existing user simplify comment",
+					"dedup_prescreen = false",
+					"min_lines = 11",
+					"test_min_lines = 18",
+					"min_tokens = 55",
+					`ignore_globs = ["vendor/**"]`,
+				}, eol) + eol
 
-				res, err := config.BackfillUserConfigTOML(in, config.UserConfigFilename)
-				if err != nil {
-					t.Fatalf("BackfillUserConfigTOML(%s): %v", tc.profile, err)
-				}
-				wantChange := fmt.Sprintf("added simplify.auto_sweep = %t", tc.wantAutoSweep)
-				if res.Action != "updated" || !slices.Equal(res.Changes, []string{wantChange}) {
-					t.Fatalf("user %s: action=%q changes=%v, want [%q]", tc.profile, res.Action, res.Changes, wantChange)
-				}
-				wantTail := "ignore_globs = [\"vendor/**\"]" + eol + fmt.Sprintf("auto_sweep = %t", tc.wantAutoSweep) + eol
-				if !strings.Contains(res.Content, "# Existing user simplify comment"+eol) ||
-					!strings.Contains(res.Content, "dedup_prescreen = false"+eol) ||
-					!strings.Contains(res.Content, wantTail) {
-					t.Errorf("user %s surgical insert did not preserve comments/values/EOL:\n%q", tc.profile, res.Content)
-				}
-				res2, err := config.BackfillUserConfigTOML(res.Content, config.UserConfigFilename)
-				if err != nil || res2.Action != "unchanged" || len(res2.Changes) != 0 || res2.Content != res.Content {
-					t.Errorf("user %s second run not idempotent: res=%+v err=%v", tc.profile, res2, err)
-				}
+				wantTail := `ignore_globs = ["vendor/**"]` + eol + fmt.Sprintf("auto_sweep = %t", tc.wantAutoSweep) + eol
+				assertSurgicalAutoSweep(
+					t,
+					"user "+tc.profile,
+					in,
+					tc.wantAutoSweep,
+					[]string{
+						"# Existing user simplify comment" + eol,
+						"dedup_prescreen = false" + eol,
+						wantTail,
+					},
+					config.BackfillUserConfigTOML,
+					config.UserConfigFilename,
+				)
 			})
 		}
 	})

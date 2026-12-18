@@ -97,7 +97,7 @@ func ListFindings(ctx context.Context, repo string, opts ListOptions) (*Findings
 		return nil, err
 	}
 
-	root, err := resolveExistingRepoRoot(repo)
+	root, err := nits.ResolveExistingRepoRoot(repo)
 	if err != nil {
 		return nil, err
 	}
@@ -122,41 +122,11 @@ func ListFindings(ctx context.Context, repo string, opts ListOptions) (*Findings
 	}
 
 	if cfg.Mode == config.ModeGlobal && cfg.Projectless.StateMode == "chat" {
-		var chatBranch string
-		if opts.Branch != nil {
-			chatBranch, err = sanitizeFindingsInput(*opts.Branch, "branch", false)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return newEmptyListResult(
-			config.ModeGlobal,
-			"chat",
-			"chat",
-			"",
-			chatBranch,
-			normFilter,
-			maxFollowups,
-		), nil
+		return emptyListResultWithOptionalBranch(config.ModeGlobal, "chat", "chat", opts.Branch, normFilter, maxFollowups)
 	}
 
 	if cfg.Mode == config.ModeProject && cfg.Docs.Findings == "" {
-		var disabledBranch string
-		if opts.Branch != nil {
-			disabledBranch, err = sanitizeFindingsInput(*opts.Branch, "branch", false)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return newEmptyListResult(
-			config.ModeProject,
-			"",
-			"disabled",
-			"",
-			disabledBranch,
-			normFilter,
-			maxFollowups,
-		), nil
+		return emptyListResultWithOptionalBranch(config.ModeProject, "", "disabled", opts.Branch, normFilter, maxFollowups)
 	}
 
 	var rawBranch string
@@ -316,56 +286,27 @@ func ListFindings(ctx context.Context, repo string, opts ListOptions) (*Findings
 	), nil
 }
 
-func findFindingsTablesInRange(lines []string, start, end int) []*mdTable {
-	inFencePrefix := ""
-	limit := min(end, len(lines))
-	var tables []*mdTable
-	for idx := max(0, start); idx < limit-1; idx++ {
-		rawLine := lines[idx]
-		if inFencePrefix != "" {
-			if isFenceClose(rawLine, inFencePrefix) {
-				inFencePrefix = ""
-			}
-			continue
+func emptyListResultWithOptionalBranch(
+	mode, stateMode, storageMode string,
+	branchOpt *string,
+	normFilter string,
+	maxFollowups int,
+) (*FindingsListResult, error) {
+	var cleanBranch string
+	if branchOpt != nil {
+		var err error
+		cleanBranch, err = sanitizeFindingsInput(*branchOpt, "branch", false)
+		if err != nil {
+			return nil, err
 		}
-		if fenceSeq, _, ok := nits.MatchFenceOpen(rawLine); ok {
-			inFencePrefix = fenceSeq
-			continue
-		}
-
-		hdr, ok := nits.SplitMDTableRow(rawLine)
-		if !ok || len(hdr) < 2 {
-			continue
-		}
-		sep, ok := nits.SplitMDTableRow(lines[idx+1])
-		if !ok || len(sep) != len(hdr) || !nits.IsSeparatorRow(sep) {
-			continue
-		}
-
-		rows := make([][]string, 0)
-		rowIdx := idx + 2
-		for rowIdx < limit {
-			cells, rowOK := nits.SplitMDTableRow(lines[rowIdx])
-			if !rowOK || len(cells) != len(hdr) {
-				break
-			}
-			rows = append(rows, cells)
-			rowIdx++
-		}
-
-		if colIndex(hdr, []string{"id"}) >= 0 && colIndex(hdr, []string{"status"}) >= 0 {
-			tables = append(tables, &mdTable{
-				headerIdx:   idx,
-				sepIdx:      idx + 1,
-				endIdx:      rowIdx,
-				headerCells: hdr,
-				sepCells:    sep,
-				rows:        rows,
-			})
-		}
-		idx = rowIdx - 1
 	}
-	return tables
+	return newEmptyListResult(mode, stateMode, storageMode, "", cleanBranch, normFilter, maxFollowups), nil
+}
+
+func findFindingsTablesInRange(lines []string, start, end int) []*mdTable {
+	return scanTablesInRange(lines, start, end, false, func(hdr []string) bool {
+		return colIndex(hdr, []string{"id"}) >= 0 && colIndex(hdr, []string{"status"}) >= 0
+	})
 }
 
 func cleanFindingCell(cell string) string {

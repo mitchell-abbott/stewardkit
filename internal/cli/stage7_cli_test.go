@@ -35,6 +35,22 @@ func TestStage7SubcommandsAndHelp(t *testing.T) {
 	}
 }
 
+func stage7SetupProjectRepoWithFindingsConfig(t *testing.T, dirName, newFindingsValue string) string {
+	t.Helper()
+	repo := filepath.Join(makeTempDirResolved(t), dirName)
+	setupProjectGitRepo(t, repo)
+	cfgPath := filepath.Join(repo, config.ConfigFilename)
+	cfgBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read %s config: %v", dirName, err)
+	}
+	cfgText := strings.Replace(string(cfgBytes), `findings = "docs/findings.md"`, `findings = "`+newFindingsValue+`"`, 1)
+	if err := os.WriteFile(cfgPath, []byte(cfgText), 0o644); err != nil {
+		t.Fatalf("write %s config: %v", dirName, err)
+	}
+	return repo
+}
+
 func TestStage7FindingsListProjectCLI(t *testing.T) {
 	t.Parallel()
 	home := makeTempDirResolved(t)
@@ -186,17 +202,7 @@ func TestStage7FindingsListProjectCLI(t *testing.T) {
 	}
 
 	// 2. Project per-branch directory mode (`docs.findings = "docs/findings"`).
-	dirRepo := filepath.Join(makeTempDirResolved(t), "findings_dir_repo")
-	setupProjectGitRepo(t, dirRepo)
-	dirCfgPath := filepath.Join(dirRepo, config.ConfigFilename)
-	dirCfgBytes, err := os.ReadFile(dirCfgPath)
-	if err != nil {
-		t.Fatalf("read dir config: %v", err)
-	}
-	dirCfgText := strings.Replace(string(dirCfgBytes), `findings = "docs/findings.md"`, `findings = "docs/findings"`, 1)
-	if err := os.WriteFile(dirCfgPath, []byte(dirCfgText), 0o644); err != nil {
-		t.Fatalf("write dir config: %v", err)
-	}
+	dirRepo := stage7SetupProjectRepoWithFindingsConfig(t, "findings_dir_repo", "docs/findings")
 
 	code, recOut, recErr := runCLI(t, nil,
 		"findings", "record", dirRepo,
@@ -250,17 +256,7 @@ func TestStage7FindingsListProjectCLI(t *testing.T) {
 	}
 
 	// 3. Project disabled findings ledger (`docs.findings = ""`).
-	disabledRepo := filepath.Join(makeTempDirResolved(t), "findings_disabled_repo")
-	setupProjectGitRepo(t, disabledRepo)
-	disCfgPath := filepath.Join(disabledRepo, config.ConfigFilename)
-	disCfgBytes, err := os.ReadFile(disCfgPath)
-	if err != nil {
-		t.Fatalf("read disabled config: %v", err)
-	}
-	disCfgText := strings.Replace(string(disCfgBytes), `findings = "docs/findings.md"`, `findings = ""`, 1)
-	if err := os.WriteFile(disCfgPath, []byte(disCfgText), 0o644); err != nil {
-		t.Fatalf("write disabled config: %v", err)
-	}
+	disabledRepo := stage7SetupProjectRepoWithFindingsConfig(t, "findings_disabled_repo", "")
 
 	code, disHuman, disErr := runCLI(t, nil, "findings", "list", disabledRepo, "--home", home)
 	if code != 0 || !strings.Contains(disHuman, "findings ledger disabled") {
@@ -268,37 +264,27 @@ func TestStage7FindingsListProjectCLI(t *testing.T) {
 	}
 }
 
-func TestStage7FindingsListGlobalExcludedAndErrorsCLI(t *testing.T) {
-	t.Parallel()
+func stage7SetupGlobalAndExcludedListEnv(t *testing.T, cmdName, excludedName string, checkStorageMode bool) (chatHome, globalDir, extHome, excludedDir string) {
+	t.Helper()
+	chatHome = makeTempDirResolved(t)
+	globalDir = makeTempDirResolved(t)
 
-	// 1. Global chat mode (no user config -> default state_mode = "chat").
-	chatHome := makeTempDirResolved(t)
-	globalDir := makeTempDirResolved(t)
-
-	code, chatJSON, errOut := runCLI(t, nil, "findings", "list", globalDir, "--home", chatHome, "--json")
-	if code != 0 {
-		t.Fatalf("global chat findings list --json failed: code=%d out=%s err=%s", code, chatJSON, errOut)
-	}
-	var chatPayload map[string]any
-	if err := json.Unmarshal([]byte(chatJSON), &chatPayload); err != nil {
-		t.Fatalf("invalid JSON: %v", err)
-	}
+	chatPayload := cmRunJSONMap(t, "global chat "+cmdName+" list --json", cmdName, "list", globalDir, "--home", chatHome, "--json")
 	if chatPayload["ok"] != true ||
 		chatPayload["mode"] != "global" ||
 		chatPayload["state_mode"] != "chat" ||
-		chatPayload["storage_mode"] != "chat" ||
-		chatPayload["exists"] != false {
-		t.Errorf("unexpected global chat payload: %v", chatPayload)
+		chatPayload["exists"] != false ||
+		(checkStorageMode && chatPayload["storage_mode"] != "chat") {
+		t.Errorf("unexpected global chat %s payload: %v", cmdName, chatPayload)
 	}
 
-	code, chatHuman, errOut := runCLI(t, nil, "findings", "list", globalDir, "--home", chatHome)
+	code, chatHuman, errOut := runCLI(t, nil, cmdName, "list", globalDir, "--home", chatHome)
 	if code != 0 || !strings.Contains(chatHuman, "global chat mode") {
-		t.Errorf("global chat human failed: code=%d out=%q err=%q", code, chatHuman, errOut)
+		t.Errorf("global chat %s human failed: code=%d out=%q err=%q", cmdName, code, chatHuman, errOut)
 	}
 
-	// 2. Global external mode + Excluded mode.
-	extHome := makeTempDirResolved(t)
-	excludedDir := filepath.Join(makeTempDirResolved(t), "excluded_proj")
+	extHome = makeTempDirResolved(t)
+	excludedDir = filepath.Join(makeTempDirResolved(t), excludedName)
 	if err := os.MkdirAll(excludedDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -314,18 +300,35 @@ func TestStage7FindingsListGlobalExcludedAndErrorsCLI(t *testing.T) {
 		t.Fatalf("user-config init failed: code=%d out=%s err=%s", code, initOut, initErr)
 	}
 
-	// Before any external finding is recorded: exists=false.
-	code, preExtJSON, errOut := runCLI(t, nil, "findings", "list", globalDir, "--home", extHome, "--json")
-	if code != 0 {
-		t.Fatalf("global external pre-record list failed: code=%d out=%s err=%s", code, preExtJSON, errOut)
-	}
-	var preExt map[string]any
-	if err := json.Unmarshal([]byte(preExtJSON), &preExt); err != nil {
-		t.Fatal(err)
-	}
+	preExt := cmRunJSONMap(t, "global external pre-record "+cmdName+" list", cmdName, "list", globalDir, "--home", extHome, "--json")
 	if preExt["mode"] != "global" || preExt["state_mode"] != "external" || preExt["exists"] != false {
-		t.Errorf("unexpected pre-record external payload: %v", preExt)
+		t.Errorf("unexpected pre-record external %s payload: %v", cmdName, preExt)
 	}
+
+	return chatHome, globalDir, extHome, excludedDir
+}
+
+func stage7AssertExcludedList(t *testing.T, cmdName, excludedDir, extHome string, checkStorageMode bool) {
+	t.Helper()
+	exclPayload := cmRunJSONMap(t, "excluded "+cmdName+" list --json", cmdName, "list", excludedDir, "--home", extHome, "--json")
+	if exclPayload["ok"] != true ||
+		exclPayload["mode"] != "excluded" ||
+		exclPayload["state_mode"] != "excluded" ||
+		exclPayload["exists"] != false ||
+		(checkStorageMode && exclPayload["storage_mode"] != "excluded") {
+		t.Errorf("unexpected excluded %s payload: %v", cmdName, exclPayload)
+	}
+	code, exclHuman, errOut := runCLI(t, nil, cmdName, "list", excludedDir, "--home", extHome)
+	if code != 0 || !strings.Contains(exclHuman, "excluded mode") {
+		t.Errorf("excluded %s human failed: code=%d out=%q err=%q", cmdName, code, exclHuman, errOut)
+	}
+}
+
+func TestStage7FindingsListGlobalExcludedAndErrorsCLI(t *testing.T) {
+	t.Parallel()
+
+	// 1 & 2. Global chat mode, external-state user config, and pre-record external list.
+	chatHome, globalDir, extHome, excludedDir := stage7SetupGlobalAndExcludedListEnv(t, "findings", "excluded_proj", true)
 
 	// Record into external ledger and list back.
 	code, recOut, recErr := runCLI(t, nil,
@@ -341,14 +344,7 @@ func TestStage7FindingsListGlobalExcludedAndErrorsCLI(t *testing.T) {
 		t.Fatalf("global external record failed: code=%d out=%s err=%s", code, recOut, recErr)
 	}
 
-	code, extJSON, errOut := runCLI(t, nil, "findings", "list", globalDir, "--home", extHome, "--json")
-	if code != 0 {
-		t.Fatalf("global external list --json failed: code=%d out=%s err=%s", code, extJSON, errOut)
-	}
-	var extPayload map[string]any
-	if err := json.Unmarshal([]byte(extJSON), &extPayload); err != nil {
-		t.Fatal(err)
-	}
+	extPayload := cmRunJSONMap(t, "global external list --json", "findings", "list", globalDir, "--home", extHome, "--json")
 	if extPayload["mode"] != "global" ||
 		extPayload["state_mode"] != "external" ||
 		extPayload["exists"] != true ||
@@ -362,25 +358,7 @@ func TestStage7FindingsListGlobalExcludedAndErrorsCLI(t *testing.T) {
 	}
 
 	// Excluded mode.
-	code, exclJSON, errOut := runCLI(t, nil, "findings", "list", excludedDir, "--home", extHome, "--json")
-	if code != 0 {
-		t.Fatalf("excluded findings list --json failed: code=%d out=%s err=%s", code, exclJSON, errOut)
-	}
-	var exclPayload map[string]any
-	if err := json.Unmarshal([]byte(exclJSON), &exclPayload); err != nil {
-		t.Fatal(err)
-	}
-	if exclPayload["ok"] != true ||
-		exclPayload["mode"] != "excluded" ||
-		exclPayload["state_mode"] != "excluded" ||
-		exclPayload["storage_mode"] != "excluded" ||
-		exclPayload["exists"] != false {
-		t.Errorf("unexpected excluded payload: %v", exclPayload)
-	}
-	code, exclHuman, errOut := runCLI(t, nil, "findings", "list", excludedDir, "--home", extHome)
-	if code != 0 || !strings.Contains(exclHuman, "excluded mode") {
-		t.Errorf("excluded human failed: code=%d out=%q err=%q", code, exclHuman, errOut)
-	}
+	stage7AssertExcludedList(t, "findings", excludedDir, extHome, true)
 
 	// 3. Invalid filters, unknown flags, and nonexistent repo path.
 	code, badStatusJSON, _ := runCLI(t, nil, "findings", "list", globalDir, "--status", "bogus", "--home", chatHome, "--json")
@@ -561,59 +539,8 @@ func TestStage7NitsListProjectArchiveAndFiltersCLI(t *testing.T) {
 func TestStage7NitsListGlobalExcludedAndErrorsCLI(t *testing.T) {
 	t.Parallel()
 
-	// 1. Global chat mode.
-	chatHome := makeTempDirResolved(t)
-	globalDir := makeTempDirResolved(t)
-
-	code, chatJSON, errOut := runCLI(t, nil, "nits", "list", globalDir, "--home", chatHome, "--json")
-	if code != 0 {
-		t.Fatalf("global chat nits list --json failed: code=%d out=%s err=%s", code, chatJSON, errOut)
-	}
-	var chatPayload map[string]any
-	if err := json.Unmarshal([]byte(chatJSON), &chatPayload); err != nil {
-		t.Fatal(err)
-	}
-	if chatPayload["ok"] != true ||
-		chatPayload["mode"] != "global" ||
-		chatPayload["state_mode"] != "chat" ||
-		chatPayload["exists"] != false {
-		t.Errorf("unexpected global chat nits payload: %v", chatPayload)
-	}
-	code, chatHuman, errOut := runCLI(t, nil, "nits", "list", globalDir, "--home", chatHome)
-	if code != 0 || !strings.Contains(chatHuman, "global chat mode") {
-		t.Errorf("global chat nits human failed: code=%d out=%q err=%q", code, chatHuman, errOut)
-	}
-
-	// 2. Global external mode + Excluded mode.
-	extHome := makeTempDirResolved(t)
-	excludedDir := filepath.Join(makeTempDirResolved(t), "excluded_nits_proj")
-	if err := os.MkdirAll(excludedDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	code, initOut, initErr := runCLI(t, nil,
-		"user-config", "init",
-		"--home", extHome,
-		"--state-mode", "external",
-		"--exclude-path", excludedDir,
-		"--json",
-	)
-	if code != 0 {
-		t.Fatalf("user-config init failed: code=%d out=%s err=%s", code, initOut, initErr)
-	}
-
-	// Before adding any nits: exists=false.
-	code, preExtJSON, errOut := runCLI(t, nil, "nits", "list", globalDir, "--home", extHome, "--json")
-	if code != 0 {
-		t.Fatalf("global external pre-add nits list failed: code=%d out=%s err=%s", code, preExtJSON, errOut)
-	}
-	var preExt map[string]any
-	if err := json.Unmarshal([]byte(preExtJSON), &preExt); err != nil {
-		t.Fatal(err)
-	}
-	if preExt["mode"] != "global" || preExt["state_mode"] != "external" || preExt["exists"] != false {
-		t.Errorf("unexpected pre-add external payload: %v", preExt)
-	}
+	// 1 & 2. Global chat mode, external-state user config, and pre-add external list.
+	chatHome, globalDir, extHome, excludedDir := stage7SetupGlobalAndExcludedListEnv(t, "nits", "excluded_nits_proj", false)
 
 	// Add an open nit and a resolved nit in external mode, then archive and list.
 	for _, args := range [][]string{
@@ -627,14 +554,7 @@ func TestStage7NitsListGlobalExcludedAndErrorsCLI(t *testing.T) {
 		}
 	}
 
-	code, extJSON, errOut := runCLI(t, nil, "nits", "list", globalDir, "--include-archive", "--home", extHome, "--json")
-	if code != 0 {
-		t.Fatalf("global external nits list --json failed: code=%d out=%s err=%s", code, extJSON, errOut)
-	}
-	var extPayload map[string]any
-	if err := json.Unmarshal([]byte(extJSON), &extPayload); err != nil {
-		t.Fatal(err)
-	}
+	extPayload := cmRunJSONMap(t, "global external nits list --json", "nits", "list", globalDir, "--include-archive", "--home", extHome, "--json")
 	if extPayload["mode"] != "global" ||
 		extPayload["state_mode"] != "external" ||
 		extPayload["exists"] != true ||
@@ -649,24 +569,7 @@ func TestStage7NitsListGlobalExcludedAndErrorsCLI(t *testing.T) {
 	}
 
 	// Excluded mode.
-	code, exclJSON, errOut := runCLI(t, nil, "nits", "list", excludedDir, "--home", extHome, "--json")
-	if code != 0 {
-		t.Fatalf("excluded nits list --json failed: code=%d out=%s err=%s", code, exclJSON, errOut)
-	}
-	var exclPayload map[string]any
-	if err := json.Unmarshal([]byte(exclJSON), &exclPayload); err != nil {
-		t.Fatal(err)
-	}
-	if exclPayload["ok"] != true ||
-		exclPayload["mode"] != "excluded" ||
-		exclPayload["state_mode"] != "excluded" ||
-		exclPayload["exists"] != false {
-		t.Errorf("unexpected excluded nits payload: %v", exclPayload)
-	}
-	code, exclHuman, errOut := runCLI(t, nil, "nits", "list", excludedDir, "--home", extHome)
-	if code != 0 || !strings.Contains(exclHuman, "excluded mode") {
-		t.Errorf("excluded nits human failed: code=%d out=%q err=%q", code, exclHuman, errOut)
-	}
+	stage7AssertExcludedList(t, "nits", excludedDir, extHome, false)
 
 	// 3. Invalid filters, reserved/invalid categories, path traversal --nits-dir, unknown flag, nonexistent repo.
 	errorCases := [][]string{

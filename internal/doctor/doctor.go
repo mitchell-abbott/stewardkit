@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -248,7 +249,14 @@ func CheckDiskSpaceWithOptions(
 
 	usageFn := diskUsageFn
 	if usageFn == nil {
-		usageFn = freeDiskGB
+		usageFn = func(path string) (float64, error) {
+			for {
+				gb, err := fsutil.FreeDiskGB(path)
+				if !errors.Is(err, syscall.EINTR) {
+					return gb, err
+				}
+			}
+		}
 	}
 	freeGB, err := usageFn(target)
 	if err != nil {
@@ -438,8 +446,8 @@ func ValidateKitManifests(kitRoot string) []string {
 			if len(rawBytes) > harnesses.AntigravityMaxRuleBytes {
 				errs = append(errs, fmt.Sprintf(
 					"rules/AGENTS.md is %s bytes (exceeds max rule size of %s bytes)",
-					formatIntWithCommas(len(rawBytes)),
-					formatIntWithCommas(harnesses.AntigravityMaxRuleBytes),
+					installer.FormatIntWithCommas(len(rawBytes)),
+					installer.FormatIntWithCommas(harnesses.AntigravityMaxRuleBytes),
 				))
 			}
 			text := string(rawBytes)
@@ -1304,6 +1312,61 @@ func formatTierCounts(label string, total, fresh, stale, invalid int) string {
 	return fmt.Sprintf("%s=%d (%s)", label, total, strings.Join(parts, ", "))
 }
 
+type tailoredStoreSummary struct {
+	total          int
+	fresh          int
+	stale          int
+	invalid        int
+	staleDomains   []string
+	invalidDetails []string
+}
+
+func inspectTailoredStore(
+	ctx context.Context,
+	present bool,
+	preErr error,
+	storeOpts skills.TailorStoreOptions,
+	liveCtx *skills.RepoContextPacket,
+) tailoredStoreSummary {
+	var sum tailoredStoreSummary
+	if !present {
+		return sum
+	}
+	if preErr != nil {
+		sum.invalid++
+		sum.invalidDetails = append(sum.invalidDetails, skills.SanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(preErr.Error())))
+		return sum
+	}
+	records, warnings, err := skills.ValidateAllTailoredSkillsInStore(ctx, storeOpts, liveCtx)
+	if err != nil {
+		sum.invalid++
+		sum.invalidDetails = append(sum.invalidDetails, skills.SanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(err.Error())))
+		return sum
+	}
+	sum.total = len(records)
+	for _, rec := range records {
+		switch {
+		case !rec.Valid:
+			sum.invalid++
+			msg := rec.Domain
+			if len(rec.Errors) > 0 {
+				msg = fmt.Sprintf("%s (%s)", rec.Domain, skills.SanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(rec.Errors[0].Message)))
+			}
+			sum.invalidDetails = append(sum.invalidDetails, msg)
+		case rec.Freshness != skills.FreshnessFresh:
+			sum.stale++
+			sum.staleDomains = append(sum.staleDomains, fmt.Sprintf("%s (%s)", rec.Domain, rec.Freshness))
+		default:
+			sum.fresh++
+		}
+	}
+	for _, w := range warnings {
+		sum.invalid++
+		sum.invalidDetails = append(sum.invalidDetails, skills.SanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(w)))
+	}
+	return sum
+}
+
 func checkSpecialists(
 	ctx context.Context,
 	repoRoot string,
@@ -1458,100 +1521,27 @@ func checkSpecialists(
 		}
 	}
 
-	var (
-		repoTotal, repoFresh, repoStale, repoInvalid     int
-		repoStaleDomains, repoInvalidDetails             []string
-		cacheTotal, cacheFresh, cacheStale, cacheInvalid int
-		cacheStaleDomains, cacheInvalidDetails           []string
-	)
-
 	// Repo-stored team specialists (Project Mode ONLY — Global Mode is zero-footprint).
-	if checkRepoStore && repoPresent {
-		if repoPreErr != nil {
-			repoInvalid++
-			repoInvalidDetails = append(repoInvalidDetails, skills.SanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(repoPreErr.Error())))
-		} else {
-			repoRecords, repoWarnings, repoErr := skills.ValidateAllTailoredSkillsInStore(ctx, repoStoreOpts, liveCtx)
-			if repoErr != nil {
-				repoInvalid++
-				repoInvalidDetails = append(repoInvalidDetails, skills.SanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(repoErr.Error())))
-			} else {
-				repoTotal = len(repoRecords)
-				for _, rec := range repoRecords {
-					switch {
-					case !rec.Valid:
-						repoInvalid++
-						msg := rec.Domain
-						if len(rec.Errors) > 0 {
-							msg = fmt.Sprintf("%s (%s)", rec.Domain, skills.SanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(rec.Errors[0].Message)))
-						}
-						repoInvalidDetails = append(repoInvalidDetails, msg)
-					case rec.Freshness != skills.FreshnessFresh:
-						repoStale++
-						repoStaleDomains = append(repoStaleDomains, fmt.Sprintf("%s (%s)", rec.Domain, rec.Freshness))
-					default:
-						repoFresh++
-					}
-				}
-				for _, w := range repoWarnings {
-					repoInvalid++
-					repoInvalidDetails = append(repoInvalidDetails, skills.SanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(w)))
-				}
-			}
-		}
-	}
+	repoSummary := inspectTailoredStore(ctx, checkRepoStore && repoPresent, repoPreErr, repoStoreOpts, liveCtx)
 
 	// External per-repo cached tailored specialists.
-	if cachePresent {
-		if cachePreErr != nil {
-			cacheInvalid++
-			cacheInvalidDetails = append(cacheInvalidDetails, skills.SanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(cachePreErr.Error())))
-		} else {
-			cacheRecords, cacheWarnings, cacheErr := skills.ValidateAllTailoredSkillsInStore(ctx, cacheStoreOpts, liveCtx)
-			if cacheErr != nil {
-				cacheInvalid++
-				cacheInvalidDetails = append(cacheInvalidDetails, skills.SanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(cacheErr.Error())))
-			} else {
-				cacheTotal = len(cacheRecords)
-				for _, rec := range cacheRecords {
-					switch {
-					case !rec.Valid:
-						cacheInvalid++
-						msg := rec.Domain
-						if len(rec.Errors) > 0 {
-							msg = fmt.Sprintf("%s (%s)", rec.Domain, skills.SanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(rec.Errors[0].Message)))
-						}
-						cacheInvalidDetails = append(cacheInvalidDetails, msg)
-					case rec.Freshness != skills.FreshnessFresh:
-						cacheStale++
-						cacheStaleDomains = append(cacheStaleDomains, fmt.Sprintf("%s (%s)", rec.Domain, rec.Freshness))
-					default:
-						cacheFresh++
-					}
-				}
-				for _, w := range cacheWarnings {
-					cacheInvalid++
-					cacheInvalidDetails = append(cacheInvalidDetails, skills.SanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(w)))
-				}
-			}
-		}
-	}
+	cacheSummary := inspectTailoredStore(ctx, cachePresent, cachePreErr, cacheStoreOpts, liveCtx)
 
 	var problems []string
 	if contextErr != "" {
 		problems = append(problems, fmt.Sprintf("unable to inspect live repo context for tailored freshness: %s", contextErr))
 	}
-	if repoInvalid > 0 {
-		problems = append(problems, fmt.Sprintf("invalid repo specialist(s): %s (fix or refresh via `stewardkit skills tailor-brief`)", strings.Join(repoInvalidDetails, "; ")))
+	if repoSummary.invalid > 0 {
+		problems = append(problems, fmt.Sprintf("invalid repo specialist(s): %s (fix or refresh via `stewardkit skills tailor-brief`)", strings.Join(repoSummary.invalidDetails, "; ")))
 	}
-	if repoStale > 0 {
-		problems = append(problems, fmt.Sprintf("stale repo specialist(s): %s (refresh via `stewardkit skills tailor-brief` and commit via PR)", strings.Join(repoStaleDomains, ", ")))
+	if repoSummary.stale > 0 {
+		problems = append(problems, fmt.Sprintf("stale repo specialist(s): %s (refresh via `stewardkit skills tailor-brief` and commit via PR)", strings.Join(repoSummary.staleDomains, ", ")))
 	}
-	if cacheInvalid > 0 {
-		problems = append(problems, fmt.Sprintf("invalid cached specialist(s): %s (run `stewardkit skills cache clear`)", strings.Join(cacheInvalidDetails, "; ")))
+	if cacheSummary.invalid > 0 {
+		problems = append(problems, fmt.Sprintf("invalid cached specialist(s): %s (run `stewardkit skills cache clear`)", strings.Join(cacheSummary.invalidDetails, "; ")))
 	}
-	if cacheStale > 0 {
-		problems = append(problems, fmt.Sprintf("stale cached specialist(s): %s (auto-refreshes on next sweep or run `stewardkit skills cache prune`)", strings.Join(cacheStaleDomains, ", ")))
+	if cacheSummary.stale > 0 {
+		problems = append(problems, fmt.Sprintf("stale cached specialist(s): %s (auto-refreshes on next sweep or run `stewardkit skills cache prune`)", strings.Join(cacheSummary.staleDomains, ", ")))
 	}
 	if len(agedInstalled) > 0 {
 		problems = append(problems, fmt.Sprintf("aged global specialist(s) (>%dd): %s", cfg.Specialists.InstalledStaleDays, strings.Join(agedInstalled, ", ")))
@@ -1565,9 +1555,9 @@ func checkSpecialists(
 			parts = append(parts, "installed=0")
 		}
 		if cfg.Mode == config.ModeProject && sharedConfigError == "" {
-			parts = append(parts, formatTierCounts("repo", repoTotal, repoFresh, repoStale, repoInvalid))
+			parts = append(parts, formatTierCounts("repo", repoSummary.total, repoSummary.fresh, repoSummary.stale, repoSummary.invalid))
 		}
-		parts = append(parts, formatTierCounts("cache", cacheTotal, cacheFresh, cacheStale, cacheInvalid))
+		parts = append(parts, formatTierCounts("cache", cacheSummary.total, cacheSummary.fresh, cacheSummary.stale, cacheSummary.invalid))
 		parts = append(parts, fmt.Sprintf("tailor_missing=%s, storage=%s", tailorMissing, effectiveStorage))
 		if len(problems) > 0 {
 			parts = append(parts, strings.Join(problems, "; "))
@@ -1588,7 +1578,7 @@ func checkSpecialists(
 	}
 
 	// Legacy tailor_missing = "off" semantics (with repo-stored team skills counted as valid specialists).
-	if len(uniqueSkills) > 0 || repoFresh > 0 {
+	if len(uniqueSkills) > 0 || repoSummary.fresh > 0 {
 		status := checks.StatusPass
 		if len(problems) > 0 {
 			status = checks.StatusWarn
@@ -2119,38 +2109,6 @@ func readRegularUTF8FollowingSymlinks(p string, maxBytes int64) (string, error) 
 		return "", fmt.Errorf("%w: %s", fsutil.ErrInvalidUTF8, p)
 	}
 	return string(data), nil
-}
-
-func formatIntWithCommas(n int) string {
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	s := strconv.Itoa(n)
-	if len(s) <= 3 {
-		if neg {
-			return "-" + s
-		}
-		return s
-	}
-	var b strings.Builder
-	if neg {
-		b.WriteByte('-')
-	}
-	rem := len(s) % 3
-	if rem > 0 {
-		b.WriteString(s[:rem])
-		if len(s) > rem {
-			b.WriteByte(',')
-		}
-	}
-	for i := rem; i < len(s); i += 3 {
-		if i > rem {
-			b.WriteByte(',')
-		}
-		b.WriteString(s[i : i+3])
-	}
-	return b.String()
 }
 
 func formatGeneralFloat(v float64) string {

@@ -7,7 +7,6 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
-	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
 )
 
@@ -20,34 +19,21 @@ type doctorCLIJSONPayload struct {
 func (a *App) newDoctorCommand() *cobra.Command {
 	var (
 		kitRootFlag             string
-		homeFlag                string
 		cacheDirFlag            string
 		minFreeDiskGB           float64
 		allowMissingSpecialists bool
-		asJSON                  bool
+		common                  homeJSONFlags
 	)
 
-	cmd := &cobra.Command{
-		Use:   "doctor [repo]",
-		Short: "Run environment, kit manifest, global install, repo sync, git, and test checks.",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg := "."
-			if len(args) == 1 {
-				repoArg = args[0]
-			}
-
-			repo, err := config.FindRepoRoot(repoArg)
-			if err != nil {
-				return a.emitError("doctor", err, asJSON)
-			}
-			homeDir, err := resolveHomeFlag(homeFlag)
-			if err != nil {
-				return a.emitError("doctor", err, asJSON)
-			}
+	cmd := a.newRepoHomeCommand(
+		"doctor [repo]",
+		"Run environment, kit manifest, global install, repo sync, git, and test checks.",
+		"doctor",
+		&common,
+		func(cmd *cobra.Command, homeDir, repo string) error {
 			kitRoot, err := resolvePathFlag(kitRootFlag)
 			if err != nil {
-				return a.emitError("doctor", err, asJSON)
+				return a.emitError("doctor", err, common.asJSON)
 			}
 
 			opts := doctor.DoctorOptions{
@@ -60,7 +46,7 @@ func (a *App) newDoctorCommand() *cobra.Command {
 
 			report, err := doctor.RunDoctor(cmd.Context(), repo, opts)
 			if err != nil {
-				return a.emitError("doctor", err, asJSON)
+				return a.emitError("doctor", err, common.asJSON)
 			}
 
 			results := report.Checks
@@ -69,19 +55,12 @@ func (a *App) newDoctorCommand() *cobra.Command {
 			}
 			ok := !doctor.HasFailures(results)
 
-			if asJSON {
-				payload := doctorCLIJSONPayload{
+			if common.asJSON {
+				return a.emitCommandJSONStatus("doctor", doctorCLIJSONPayload{
 					OK:     ok,
 					Repo:   repo,
 					Checks: results,
-				}
-				if err := emitJSON(a.Stdout, payload); err != nil {
-					return a.emitError("doctor", err, false)
-				}
-				if !ok {
-					return &exitError{code: 1, reported: true}
-				}
-				return nil
+				}, ok)
 			}
 
 			rows := make([][3]string, len(results))
@@ -89,12 +68,9 @@ func (a *App) newDoctorCommand() *cobra.Command {
 				rows[i] = [3]string{r.Status, r.Name, r.Detail}
 			}
 			printTable(a.Stdout, rows)
-			if !ok {
-				return &exitError{code: 1, reported: true}
-			}
-			return nil
+			return statusExitError(ok)
 		},
-	}
+	)
 
 	cmd.Flags().SetNormalizeFunc(func(_ *pflag.FlagSet, name string) pflag.NormalizedName {
 		if name == "min-free-gb" {
@@ -104,7 +80,6 @@ func (a *App) newDoctorCommand() *cobra.Command {
 	})
 
 	cmd.Flags().StringVar(&kitRootFlag, "kit-root", "", "Optional explicit stewardkit root directory.")
-	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override tailored-specialist cache root directory.")
 	cmd.Flags().Float64Var(&minFreeDiskGB, "min-free-disk-gb", 0, "Override configured hygiene.min_free_disk_gb threshold (0 disables; alias: --min-free-gb).")
 	cmd.Flags().BoolVar(
@@ -113,6 +88,6 @@ func (a *App) newDoctorCommand() *cobra.Command {
 		false,
 		"Downgrade missing user-level specialist skills from FAIL to WARN when require_specialist_skills = true (useful for headless CI runners).",
 	)
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Output doctor diagnostics as JSON.")
+	common.bind(cmd.Flags(), "Output doctor diagnostics as JSON.")
 	return cmd
 }

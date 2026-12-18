@@ -67,17 +67,13 @@ func (a *App) newInstallGlobalCommand() *cobra.Command {
 				if actions == nil {
 					actions = []installer.InstallAction{}
 				}
-				payload := installGlobalJSONPayload{
+				return a.emitCommandJSON("install-global", installGlobalJSONPayload{
 					OK:        true,
 					Mode:      mode,
 					DryRun:    dryRun,
 					Uninstall: uninstall,
 					Actions:   actions,
-				}
-				if err := emitJSON(a.Stdout, payload); err != nil {
-					return a.emitError("install-global", err, false)
-				}
-				return nil
+				})
 			}
 
 			prefix := ""

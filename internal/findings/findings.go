@@ -360,9 +360,10 @@ func findSections(lines []string) []mdSection {
 	return sections
 }
 
-func findTableInRange(lines []string, start, end int) *mdTable {
+func scanTablesInRange(lines []string, start, end int, firstOnly bool, match func(hdr []string) bool) []*mdTable {
 	inFencePrefix := ""
 	limit := min(end, len(lines))
+	var tables []*mdTable
 	for idx := max(0, start); idx < limit-1; idx++ {
 		rawLine := lines[idx]
 		if inFencePrefix != "" {
@@ -397,16 +398,30 @@ func findTableInRange(lines []string, start, end int) *mdTable {
 			rowIdx++
 		}
 
-		return &mdTable{
-			headerIdx:   idx,
-			sepIdx:      idx + 1,
-			endIdx:      rowIdx,
-			headerCells: hdr,
-			sepCells:    sep,
-			rows:        rows,
+		if match == nil || match(hdr) {
+			tables = append(tables, &mdTable{
+				headerIdx:   idx,
+				sepIdx:      idx + 1,
+				endIdx:      rowIdx,
+				headerCells: hdr,
+				sepCells:    sep,
+				rows:        rows,
+			})
+			if firstOnly {
+				return tables
+			}
 		}
+		idx = rowIdx - 1
 	}
-	return nil
+	return tables
+}
+
+func findTableInRange(lines []string, start, end int) *mdTable {
+	tables := scanTablesInRange(lines, start, end, true, nil)
+	if len(tables) == 0 {
+		return nil
+	}
+	return tables[0]
 }
 
 func replaceTableRows(lines []string, table *mdTable, newRows [][]string) []string {
@@ -465,46 +480,10 @@ func detectGitBranch(ctx context.Context, repoRoot string) string {
 	return nits.DetectCurrentGitBranch(ctx, repoRoot)
 }
 
-func resolveExistingRepoRoot(repoRoot string) (string, error) {
-	expanded, err := config.ExpandUser(repoRoot)
-	if err != nil {
-		return "", wrapConfigError(err, "unable to resolve repository directory %s: %v", repoRoot, err)
-	}
-	root, err := fsutil.ResolvePathStrictCycles(expanded)
-	if err != nil {
-		return "", wrapConfigError(err, "unable to resolve repository directory %s: %v", repoRoot, err)
-	}
-	info, statErr := os.Stat(root)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return "", newConfigError("repository directory does not exist: %s", repoRoot)
-		}
-		return "", wrapConfigError(statErr, "unable to resolve repository directory %s: %v", repoRoot, statErr)
-	}
-	if !info.IsDir() {
-		return "", newConfigError("repository path is not a directory: %s", root)
-	}
-	return root, nil
-}
-
 func assertContainedNoSymlinks(target, containmentRoot string) (string, error) {
-	isLink, err := isSymlinkOrJunction(target)
-	if err != nil {
-		return "", wrapConfigError(err, "unable to inspect path %s: %v", target, err)
-	}
-	if isLink {
-		return "", wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to traverse or modify symlink or junction: %s", target)
-	}
-	contained, err := fsutil.EnsureContained(containmentRoot, target)
+	contained, err := fsutil.VerifyContainedNoSymlinks(containmentRoot, target, isSymlinkOrJunction)
 	if err != nil {
 		return "", wrapConfigError(err, "%v", err)
-	}
-	isLinkAfter, err := isSymlinkOrJunction(contained)
-	if err != nil {
-		return "", wrapConfigError(err, "unable to inspect path %s: %v", contained, err)
-	}
-	if isLinkAfter {
-		return "", wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to traverse or modify symlink or junction: %s", contained)
 	}
 	return contained, nil
 }
@@ -533,7 +512,7 @@ func resolveFindingsContext(
 	homeDir string,
 	requireBranch bool,
 ) (*findingsContext, error) {
-	root, err := resolveExistingRepoRoot(repoRoot)
+	root, err := nits.ResolveExistingRepoRoot(repoRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -727,39 +706,13 @@ func readExistingOrScaffold(fctx *findingsContext) ([]string, bool, error) {
 }
 
 func wrapWriteErr(err error, useFindingsErr bool) error {
-	if useFindingsErr {
-		var fe *FindingsError
-		if errors.As(err, &fe) {
-			return err
-		}
-		return wrapFindingsError(err, "%v", err)
-	}
-	var ce *config.ConfigError
-	if errors.As(err, &ce) {
-		return err
-	}
-	return wrapConfigError(err, "%v", err)
+	return nits.WrapWriteError[*FindingsError](err, useFindingsErr, func(e error) error {
+		return wrapFindingsError(e, "%v", e)
+	})
 }
 
 func writeContainedFile(targetPath, containmentRoot, text string, useFindingsErr bool) error {
-	if _, err := nits.MkdirContainedNoSymlinks(filepath.Dir(targetPath), containmentRoot); err != nil {
-		return wrapWriteErr(err, useFindingsErr)
-	}
-	verified, err := assertContainedNoSymlinks(targetPath, containmentRoot)
-	if err != nil {
-		return wrapWriteErr(err, useFindingsErr)
-	}
-	isLink, linkErr := isSymlinkOrJunction(verified)
-	if linkErr != nil {
-		return wrapWriteErr(linkErr, useFindingsErr)
-	}
-	if isLink {
-		return wrapWriteErr(
-			fmt.Errorf("%w: refusing to write symlink or junction: %s", fsutil.ErrSymlinkOrJunction, verified),
-			useFindingsErr,
-		)
-	}
-	if err := fsutil.WriteFileAtomicInRoot(containmentRoot, verified, []byte(text), 0o644); err != nil {
+	if err := nits.WriteContainedMarkdownFile(targetPath, containmentRoot, text, true, isSymlinkOrJunction); err != nil {
 		return wrapWriteErr(err, useFindingsErr)
 	}
 	return nil
@@ -1038,19 +991,89 @@ func formatTimestampForCfg(cfg *config.Config, now *time.Time) (string, error) {
 	return ts, nil
 }
 
-// RecordFinding records or updates a finding row in the configured findings log
-// without ever deleting rows.
-func RecordFinding(ctx context.Context, repoRoot string, opts RecordOptions) (*FindingsActionResult, error) {
+type findingsFieldSpec struct {
+	dst      *string
+	value    string
+	name     string
+	required bool
+}
+
+func sanitizeFindingsFields(fields ...findingsFieldSpec) error {
+	for _, f := range fields {
+		cleaned, err := sanitizeFindingsInput(f.value, f.name, f.required)
+		if err != nil {
+			return err
+		}
+		*f.dst = cleaned
+	}
+	return nil
+}
+
+func prepareFindingsMutation(
+	ctx context.Context,
+	repoRoot string,
+	branch *string,
+	homeDir string,
+	now *time.Time,
+	requireBranch bool,
+) (*findingsContext, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	fctx, err := resolveFindingsContext(ctx, repoRoot, branch, homeDir, requireBranch)
+	if err != nil {
+		return nil, "", err
+	}
+	timestamp, err := formatTimestampForCfg(fctx.cfg, now)
+	if err != nil {
+		return nil, "", err
+	}
+	return fctx, timestamp, nil
+}
 
-	cleanID, err := sanitizeFindingsInput(opts.FindingID, "id", true)
+func persistFindingsLines(fctx *findingsContext, lines []string, dryRun bool) (bool, error) {
+	if dryRun {
+		return false, nil
+	}
+	useFindingsErr := fctx.mode == config.ModeGlobal
+	if err := writeContainedFile(fctx.targetPath, fctx.containmentRoot, renderLines(lines), useFindingsErr); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func appendMarkdownTableSection(lines []string, heading, headerLine, sepLine, rowLine string) []string {
+	out := make([]string, 0, len(lines)+6)
+	out = append(out, lines...)
+	if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
+		out = append(out, "")
+	}
+	return append(out, heading, "", headerLine, sepLine, rowLine)
+}
+
+func persistAndBuildActionResult(fctx *findingsContext, lines []string, dryRun bool, res FindingsActionResult) (*FindingsActionResult, error) {
+	written, err := persistFindingsLines(fctx, lines, dryRun)
 	if err != nil {
 		return nil, err
 	}
-	cleanStatus, err := sanitizeFindingsInput(opts.Status, "status", true)
-	if err != nil {
+	res.Mode = fctx.mode
+	res.StateMode = fctx.stateMode
+	res.StorageMode = fctx.storageMode
+	res.File = fctx.fileLabel
+	res.Branch = fctx.branch
+	res.Written = written
+	res.DryRun = dryRun
+	return &res, nil
+}
+
+// RecordFinding records or updates a finding row in the configured findings log
+// without ever deleting rows.
+func RecordFinding(ctx context.Context, repoRoot string, opts RecordOptions) (*FindingsActionResult, error) {
+	var cleanID, cleanStatus, cleanSummary, cleanTriage, cleanBar, cleanBranchStatus, cleanStep string
+	if err := sanitizeFindingsFields(
+		findingsFieldSpec{&cleanID, opts.FindingID, "id", true},
+		findingsFieldSpec{&cleanStatus, opts.Status, "status", true},
+	); err != nil {
 		return nil, err
 	}
 	normStatus := strings.ToLower(strings.TrimSpace(strings.Trim(cleanStatus, "`")))
@@ -1059,32 +1082,17 @@ func RecordFinding(ctx context.Context, repoRoot string, opts RecordOptions) (*F
 			"findings rows are never deleted; use `stewardkit findings drop --reason ...` to mark a finding Dropped",
 		)
 	}
-	cleanSummary, err := sanitizeFindingsInput(opts.Summary, "summary", true)
-	if err != nil {
-		return nil, err
-	}
-	cleanTriage, err := sanitizeFindingsInput(opts.Triage, "triage", false)
-	if err != nil {
-		return nil, err
-	}
-	cleanBar, err := sanitizeFindingsInput(opts.Bar, "bar", false)
-	if err != nil {
-		return nil, err
-	}
-	cleanBranchStatus, err := sanitizeFindingsInput(opts.BranchStatus, "branch_status", false)
-	if err != nil {
-		return nil, err
-	}
-	cleanStep, err := sanitizeFindingsInput(opts.Step, "step", false)
-	if err != nil {
+	if err := sanitizeFindingsFields(
+		findingsFieldSpec{&cleanSummary, opts.Summary, "summary", true},
+		findingsFieldSpec{&cleanTriage, opts.Triage, "triage", false},
+		findingsFieldSpec{&cleanBar, opts.Bar, "bar", false},
+		findingsFieldSpec{&cleanBranchStatus, opts.BranchStatus, "branch_status", false},
+		findingsFieldSpec{&cleanStep, opts.Step, "step", false},
+	); err != nil {
 		return nil, err
 	}
 
-	fctx, err := resolveFindingsContext(ctx, repoRoot, opts.Branch, opts.HomeDir, false)
-	if err != nil {
-		return nil, err
-	}
-	timestamp, err := formatTimestampForCfg(fctx.cfg, opts.Now)
+	fctx, timestamp, err := prepareFindingsMutation(ctx, repoRoot, opts.Branch, opts.HomeDir, opts.Now, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1227,13 +1235,7 @@ func RecordFinding(ctx context.Context, repoRoot string, opts RecordOptions) (*F
 			out = append(out, lines[insertAt:]...)
 			lines = out
 		} else {
-			out := make([]string, 0, len(lines)+6)
-			out = append(out, lines...)
-			if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
-				out = append(out, "")
-			}
-			out = append(out, "## Kept Findings", "", hdrLine, sepLine, renderedRow)
-			lines = out
+			lines = appendMarkdownTableSection(lines, "## Kept Findings", hdrLine, sepLine, renderedRow)
 		}
 	}
 
@@ -1244,64 +1246,35 @@ func RecordFinding(ctx context.Context, repoRoot string, opts RecordOptions) (*F
 		}
 	}
 
-	updatedText := renderLines(lines)
-	written := false
-	if !opts.DryRun {
-		useFindingsErr := fctx.mode == config.ModeGlobal
-		if err := writeContainedFile(fctx.targetPath, fctx.containmentRoot, updatedText, useFindingsErr); err != nil {
-			return nil, err
-		}
-		written = true
-	}
-
 	verb := "recorded"
 	if updatedExisting {
 		verb = "updated"
 	}
-	return &FindingsActionResult{
+	return persistAndBuildActionResult(fctx, lines, opts.DryRun, FindingsActionResult{
 		Action:           "record",
-		Mode:             fctx.mode,
-		StateMode:        fctx.stateMode,
-		StorageMode:      fctx.storageMode,
-		File:             fctx.fileLabel,
-		Branch:           fctx.branch,
 		FindingID:        cleanID,
 		Status:           cleanStatus,
 		Timestamp:        timestamp,
 		CreatedFile:      createdFile,
 		UpdatedExisting:  updatedExisting,
-		Written:          written,
-		DryRun:           opts.DryRun,
 		RenderedMarkdown: renderedRow,
 		Detail:           fmt.Sprintf("%s finding %s (%s)", verb, cleanID, cleanStatus),
-	}, nil
+	})
 }
 
 // DropFinding marks a finding `Dropped` with a mandatory reason and timestamp
 // (never deletes rows).
 func DropFinding(ctx context.Context, repoRoot string, opts DropOptions) (*FindingsActionResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	cleanID, err := sanitizeFindingsInput(opts.FindingID, "id", true)
-	if err != nil {
-		return nil, err
-	}
-	cleanReason, err := sanitizeFindingsInput(opts.Reason, "reason", true)
-	if err != nil {
-		return nil, err
-	}
-	cleanSummary, err := sanitizeFindingsInput(opts.Summary, "summary", false)
-	if err != nil {
+	var cleanID, cleanReason, cleanSummary string
+	if err := sanitizeFindingsFields(
+		findingsFieldSpec{&cleanID, opts.FindingID, "id", true},
+		findingsFieldSpec{&cleanReason, opts.Reason, "reason", true},
+		findingsFieldSpec{&cleanSummary, opts.Summary, "summary", false},
+	); err != nil {
 		return nil, err
 	}
 
-	fctx, err := resolveFindingsContext(ctx, repoRoot, opts.Branch, opts.HomeDir, false)
-	if err != nil {
-		return nil, err
-	}
-	timestamp, err := formatTimestampForCfg(fctx.cfg, opts.Now)
+	fctx, timestamp, err := prepareFindingsMutation(ctx, repoRoot, opts.Branch, opts.HomeDir, opts.Now, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1435,58 +1408,31 @@ func DropFinding(ctx context.Context, repoRoot string, opts DropOptions) (*Findi
 			lines = replaceTableRows(lines, targetTable, newRows)
 		} else {
 			renderedRow = nits.FormatMDTableRow([]string{idCell, "Dropped", droppedDetailCell})
-			out := make([]string, 0, len(lines)+6)
-			out = append(out, lines...)
-			if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
-				out = append(out, "")
-			}
-			out = append(out,
+			lines = appendMarkdownTableSection(
+				lines,
 				"## Dropped Findings",
-				"",
 				"| ID | Status | Reason |",
 				"| --- | --- | --- |",
 				renderedRow,
 			)
-			lines = out
 		}
 	}
 
-	updatedText := renderLines(lines)
-	written := false
-	if !opts.DryRun {
-		useFindingsErr := fctx.mode == config.ModeGlobal
-		if err := writeContainedFile(fctx.targetPath, fctx.containmentRoot, updatedText, useFindingsErr); err != nil {
-			return nil, err
-		}
-		written = true
-	}
-
-	return &FindingsActionResult{
+	return persistAndBuildActionResult(fctx, lines, opts.DryRun, FindingsActionResult{
 		Action:           "drop",
-		Mode:             fctx.mode,
-		StateMode:        fctx.stateMode,
-		StorageMode:      fctx.storageMode,
-		File:             fctx.fileLabel,
-		Branch:           fctx.branch,
 		FindingID:        cleanID,
 		Status:           "Dropped",
 		Timestamp:        timestamp,
 		CreatedFile:      createdFile,
 		UpdatedExisting:  updatedExisting,
-		Written:          written,
-		DryRun:           opts.DryRun,
 		RenderedMarkdown: renderedRow,
 		Detail:           fmt.Sprintf("marked finding %s Dropped", cleanID),
-	}, nil
+	})
 }
 
 // CompleteBranch records branch completion with timestamp, optional merge commit SHA,
 // and summary.
 func CompleteBranch(ctx context.Context, repoRoot string, opts CompleteOptions) (*FindingsActionResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
 	cleanSummary, err := sanitizeFindingsInput(opts.Summary, "summary", true)
 	if err != nil {
 		return nil, err
@@ -1496,11 +1442,7 @@ func CompleteBranch(ctx context.Context, repoRoot string, opts CompleteOptions) 
 		return nil, err
 	}
 
-	fctx, err := resolveFindingsContext(ctx, repoRoot, opts.Branch, opts.HomeDir, true)
-	if err != nil {
-		return nil, err
-	}
-	timestamp, err := formatTimestampForCfg(fctx.cfg, opts.Now)
+	fctx, timestamp, err := prepareFindingsMutation(ctx, repoRoot, opts.Branch, opts.HomeDir, opts.Now, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1595,47 +1537,24 @@ func CompleteBranch(ctx context.Context, repoRoot string, opts CompleteOptions) 
 		} else {
 			compRow := []string{branchCell, startedVal, timestamp, shaCell, summaryCell}
 			renderedRow = nits.FormatMDTableRow(compRow)
-			out := make([]string, 0, len(lines)+6)
-			out = append(out, lines...)
-			if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
-				out = append(out, "")
-			}
-			out = append(out,
+			lines = appendMarkdownTableSection(
+				lines,
 				"## Completed Branches",
-				"",
 				"| Branch | Started | Completed | Merge Commit | Summary |",
 				"| --- | --- | --- | --- | --- |",
 				renderedRow,
 			)
-			lines = out
 		}
 	}
 
-	updatedText := renderLines(lines)
-	written := false
-	if !opts.DryRun {
-		useFindingsErr := fctx.mode == config.ModeGlobal
-		if err := writeContainedFile(fctx.targetPath, fctx.containmentRoot, updatedText, useFindingsErr); err != nil {
-			return nil, err
-		}
-		written = true
-	}
-
-	return &FindingsActionResult{
+	return persistAndBuildActionResult(fctx, lines, opts.DryRun, FindingsActionResult{
 		Action:           "complete",
-		Mode:             fctx.mode,
-		StateMode:        fctx.stateMode,
-		StorageMode:      fctx.storageMode,
-		File:             fctx.fileLabel,
-		Branch:           fctx.branch,
 		Status:           statusLabel,
 		Timestamp:        timestamp,
 		CreatedFile:      createdFile,
-		Written:          written,
-		DryRun:           opts.DryRun,
 		RenderedMarkdown: renderedRow,
 		Detail:           fmt.Sprintf("completed branch %s", fctx.branch),
-	}, nil
+	})
 }
 
 func indexArchiveHeaders(normHeaders []string) (map[string]int, map[int]int) {

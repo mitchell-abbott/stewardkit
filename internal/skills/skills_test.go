@@ -106,40 +106,26 @@ func TestParseFrontmatterVariantsAndEdgeCases(t *testing.T) {
 	}
 
 	// Single quotes, escaped '', double quotes, multi-quote preservation
-	quotes := ParseFrontmatter("---\nname: 'single-quoted'\nsgl: 'Architect''s toolkit'\ndbl: \"Handles \\\"quoted\\\" & single's values\"\nmulti_dbl: \"foo\" and \"bar\"\nmulti_sgl: 'foo' and 'bar'\n---\n")
-	if quotes == nil {
-		t.Fatal("expected valid quotes frontmatter")
-	}
-	if quotes["sgl"] != "Architect's toolkit" {
-		t.Fatalf("sgl = %q", quotes["sgl"])
-	}
-	if quotes["dbl"] != `Handles "quoted" & single's values` {
-		t.Fatalf("dbl = %q", quotes["dbl"])
-	}
-	if quotes["multi_dbl"] != `"foo" and "bar"` {
-		t.Fatalf("multi_dbl = %q", quotes["multi_dbl"])
-	}
-	if quotes["multi_sgl"] != `'foo' and 'bar'` {
-		t.Fatalf("multi_sgl = %q", quotes["multi_sgl"])
-	}
+	assertFrontmatterFields(t, "quotes",
+		"---\nname: 'single-quoted'\nsgl: 'Architect''s toolkit'\ndbl: \"Handles \\\"quoted\\\" & single's values\"\nmulti_dbl: \"foo\" and \"bar\"\nmulti_sgl: 'foo' and 'bar'\n---\n",
+		map[string]string{
+			"sgl":       "Architect's toolkit",
+			"dbl":       `Handles "quoted" & single's values`,
+			"multi_dbl": `"foo" and "bar"`,
+			"multi_sgl": `'foo' and 'bar'`,
+		},
+	)
 
 	// Unpaired UTF-16 surrogates preserved raw vs valid surrogate pair decoded to emoji
-	surr := ParseFrontmatter("---\nname: \"surrogate-\\uD800-skill\"\ndesc_low: \"Contains lone \\uDFFF surrogate\"\ndesc_pair: \"Valid surrogate pair \\uD83D\\uDE80 launch\"\ndesc_esc: \"\\\\uD800 literal\"\n---\n")
-	if surr == nil {
-		t.Fatal("expected valid surrogate frontmatter")
-	}
-	if surr["name"] != `surrogate-\uD800-skill` {
-		t.Fatalf("name = %q, want raw unpaired high surrogate", surr["name"])
-	}
-	if surr["desc_low"] != `Contains lone \uDFFF surrogate` {
-		t.Fatalf("desc_low = %q, want raw unpaired low surrogate", surr["desc_low"])
-	}
-	if surr["desc_pair"] != "Valid surrogate pair 🚀 launch" {
-		t.Fatalf("desc_pair = %q, want decoded emoji", surr["desc_pair"])
-	}
-	if surr["desc_esc"] != `\uD800 literal` {
-		t.Fatalf("desc_esc = %q, want decoded escaped backslash", surr["desc_esc"])
-	}
+	assertFrontmatterFields(t, "surrogate",
+		"---\nname: \"surrogate-\\uD800-skill\"\ndesc_low: \"Contains lone \\uDFFF surrogate\"\ndesc_pair: \"Valid surrogate pair \\uD83D\\uDE80 launch\"\ndesc_esc: \"\\\\uD800 literal\"\n---\n",
+		map[string]string{
+			"name":      `surrogate-\uD800-skill`,
+			"desc_low":  `Contains lone \uDFFF surrogate`,
+			"desc_pair": "Valid surrogate pair 🚀 launch",
+			"desc_esc":  `\uD800 literal`,
+		},
+	)
 
 	// Valid empty frontmatter returns non-nil empty map
 	emptyFM := ParseFrontmatter("---\n---\n# Body\n")
@@ -159,6 +145,36 @@ func TestParseFrontmatterVariantsAndEdgeCases(t *testing.T) {
 			t.Fatalf("ParseFrontmatter(%q) = %#v, want nil", bad, got)
 		}
 	}
+}
+
+func assertFrontmatterFields(t *testing.T, label, input string, want map[string]string) {
+	t.Helper()
+	got := ParseFrontmatter(input)
+	if got == nil {
+		t.Fatalf("expected valid %s frontmatter", label)
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Fatalf("%s[%q] = %q, want %q", label, k, got[k], w)
+		}
+	}
+}
+
+func assertWarningContainsAll(t *testing.T, warnings []string, label string, substrs ...string) {
+	t.Helper()
+	for _, w := range warnings {
+		matched := true
+		for _, sub := range substrs {
+			if !strings.Contains(w, sub) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return
+		}
+	}
+	t.Fatalf("expected %s warning containing %v, got %v", label, substrs, warnings)
 }
 
 func TestDiscoverSkillsFlatNestedHermesAltDirAndManagedFiltering(t *testing.T) {
@@ -1006,11 +1022,7 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 	}
 
 	t.Run("LP1_R1_1_lang_comments_and_block_strip", func(t *testing.T) {
-		secPos := []struct {
-			name string
-			path string
-			line string
-		}{
+		assertSecurityDiffTriggers(t, buildDiff, []secDiffCase{
 			{"go_block", "src/a.go", `/* ok */ exec.Command("sh", "-c", cmd)`},
 			{"go_multi_block", "src/a.go", `/* a */ /* b */ exec.Command("sh")`},
 			{"ps_block", "src/a.ps1", `<# ok #> Invoke-Expression $payload`},
@@ -1023,13 +1035,7 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			{"lua_block_code", "src/a.lua", `--[[ ok ]] os.execute(cmd)`},
 			{"lua_lvl1_code", "src/a.lua", `--[=[ ok ]=] os.execute(cmd)`},
 			{"lua_lvl2_code", "src/a.lua", `--[==[ ok ]==] os.execute(cmd)`},
-		}
-		for _, tc := range secPos {
-			hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), "")
-			if len(hits) == 0 {
-				t.Errorf("%s (%s): missed security hunk on %q", tc.name, tc.path, tc.line)
-			}
-		}
+		})
 
 		// Perf hunk: `--i; os.ReadFile(p)` must not be suppressed in Go.
 		if hits := DetectPerformanceSurfaces(nil, buildDiff("src/a.go", `--i; os.ReadFile(p)`), ""); len(hits) == 0 {
@@ -1037,33 +1043,24 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 		}
 
 		// Genuine language-accurate full-line comments stay suppressed.
-		secNeg := [][2]string{
-			{"src/a.go", `// exec.Command("sh")`},
-			{"src/a.go", `/* exec.Command("sh") */`},
-			{"src/a.go", `/* unclosed exec.Command("sh")`},
-			{"src/a.py", `# subprocess.run(["id"])`},
-			{"src/a.lua", `-- os.execute(cmd)`},
-			{"src/a.lua", `--[[ os.execute(cmd) ]]`},
-			{"src/a.lua", `--[=[ os.execute(cmd) ]=]`},
-			{"src/a.lua", `--[=[ os.execute(cmd)`},
-			{"src/a.vb", `' Process.Start(cmd)`},
-			{"src/a.cbl", `      *> CALL 'SYSTEM' USING CMD.`},
-			{"src/a.cbl", `      * CALL 'SYSTEM' USING CMD.`},
-			{"src/a.ps1", `<# Invoke-Expression $payload #>`},
-		}
-		for _, tc := range secNeg {
-			if hits := DetectSecuritySurfaces(nil, buildDiff(tc[0], tc[1]), ""); len(hits) != 0 {
-				t.Errorf("comment %q in %s falsely triggered security: %+v", tc[1], tc[0], hits)
-			}
-		}
+		assertSecurityDiffSuppressed(t, buildDiff, []secDiffCase{
+			{"go_slash", "src/a.go", `// exec.Command("sh")`},
+			{"go_block", "src/a.go", `/* exec.Command("sh") */`},
+			{"go_unclosed", "src/a.go", `/* unclosed exec.Command("sh")`},
+			{"py_hash", "src/a.py", `# subprocess.run(["id"])`},
+			{"lua_dash", "src/a.lua", `-- os.execute(cmd)`},
+			{"lua_block", "src/a.lua", `--[[ os.execute(cmd) ]]`},
+			{"lua_lvl1", "src/a.lua", `--[=[ os.execute(cmd) ]=]`},
+			{"lua_lvl1_unclosed", "src/a.lua", `--[=[ os.execute(cmd)`},
+			{"vb_quote", "src/a.vb", `' Process.Start(cmd)`},
+			{"cbl_free", "src/a.cbl", `      *> CALL 'SYSTEM' USING CMD.`},
+			{"cbl_fixed", "src/a.cbl", `      * CALL 'SYSTEM' USING CMD.`},
+			{"ps_block", "src/a.ps1", `<# Invoke-Expression $payload #>`},
+		})
 	})
 
 	t.Run("LP1_R1_3_all_5_needle_fixes", func(t *testing.T) {
-		cases := []struct {
-			name string
-			path string
-			line string
-		}{
+		assertSecurityDiffTriggers(t, buildDiff, []secDiffCase{
 			{"kt_setJSEnabled", "src/Web.kt", `webView.settings.setJavaScriptEnabled(true)`},
 			{"kt_jsEnabledProp", "src/Web.kt", `webView.settings.javaScriptEnabled = true`},
 			{"swift_nstask", "src/Run.swift", `let task = NSTask()`},
@@ -1073,13 +1070,7 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			{"helm_hostnet_spaces", "charts/app/templates/pod.yaml", `hostNetwork:  true`},
 			{"helm_hostnet_compact", "charts/app/templates/pod.yaml", `hostNetwork:true`},
 			{"helm_hostnet_tab", "charts/app/templates/pod.yaml", "hostNetwork:\ttrue"},
-		}
-		for _, tc := range cases {
-			hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), "")
-			if len(hits) == 0 {
-				t.Errorf("%s (%s): missed security hunk for %q", tc.name, tc.path, tc.line)
-			}
-		}
+		})
 	})
 
 	t.Run("LP1_R1_6_loop_header_precision", func(t *testing.T) {
@@ -1125,11 +1116,7 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 		eq65 := strings.Repeat("=", 65)
 		eq128 := strings.Repeat("=", 128)
 
-		secPos := []struct {
-			name string
-			path string
-			line string
-		}{
+		assertSecurityDiffTriggers(t, buildDiff, []secDiffCase{
 			// LP1-R2-SEC-1: Lua arbitrary long-bracket levels & overlapping closers.
 			{"lua_lvl65_exec", "src/a.lua", "--[" + eq65 + "[ ok ]" + eq65 + `] os.execute(cmd)`},
 			{"lua_lvl128_exec", "src/a.lua", "--[" + eq128 + "[ ok ]" + eq128 + `] os.execute(cmd)`},
@@ -1155,24 +1142,14 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			{"swift_nested_proc", "src/A.swift", `/* /* */ // */ Process()`},
 			{"dart_nested_proc", "lib/a.dart", `/* /* */ // */ Process.run("sh", [])`},
 			{"scala_nested_proc", "src/A.scala", `/* /* */ // */ ProcessBuilder("sh")`},
-		}
-		for _, tc := range secPos {
-			hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), "")
-			if len(hits) == 0 {
-				t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
-			}
-		}
+		})
 
 		// LP1-R2-SEC-5: WGSL nested `/* /* */ // */` followed by live shader sink.
 		if hits := DetectPerformanceSurfaces(nil, buildDiff("shaders/p.wgsl", `/* /* */ // */ discard;`), ""); len(hits) == 0 {
 			t.Errorf("wgsl_nested_discard: missed performance trigger on nested block comment")
 		}
 
-		secNeg := []struct {
-			name string
-			path string
-			line string
-		}{
+		assertSecurityDiffSuppressed(t, buildDiff, []secDiffCase{
 			{"lua_lvl65_unclosed", "src/a.lua", "--[" + eq65 + `[ os.execute(cmd)`},
 			{"php_hash_comment", "src/a.php", `# shell_exec($cmd);`},
 			{"helm_yaml_hash_cmt", "charts/app/templates/pod.yaml", `# privileged: true`},
@@ -1183,12 +1160,7 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			{"swift_nested_unclosed", "src/A.swift", `/* /* */ Process()`},
 			{"dart_nested_unclosed", "lib/a.dart", `/* /* */ Process.run("sh", [])`},
 			{"scala_nested_unclosed", "src/A.scala", `/* /* */ ProcessBuilder("sh")`},
-		}
-		for _, tc := range secNeg {
-			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
-				t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
-			}
-		}
+		})
 
 		if hits := DetectPerformanceSurfaces(nil, buildDiff("shaders/p.wgsl", `/* /* */ discard;`), ""); len(hits) != 0 {
 			t.Errorf("wgsl_nested_unclosed: unclosed nested comment falsely triggered perf: %+v", hits)
@@ -1196,11 +1168,7 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 	})
 
 	t.Run("LP1_R3_sec_comment_hardening", func(t *testing.T) {
-		secPos := []struct {
-			name string
-			path string
-			line string
-		}{
+		assertSecurityDiffTriggers(t, buildDiff, []secDiffCase{
 			// LP1-R3-1: Embedded line breaks (\r, \v, \f, \u0085, \u2028, \u2029).
 			{"py_cr_subproc", "src/a.py", "# ok\rsubprocess.run(['id'])"},
 			{"py_nel_eval", "src/a.py", "# ok\u0085eval(user_input)"},
@@ -1244,19 +1212,10 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			{"scala_uuuu000d_proc", "src/A.scala", `// ok \uuuu000d ProcessBuilder("sh")`},
 			{"scala_blk_u002a_proc", "src/A.scala", `/* \u002a/ ProcessBuilder("sh")`},
 			{"scala_nested_u002a_proc", "src/A.scala", `/* /* \u002a/ */ ProcessBuilder("sh")`},
-		}
-		for _, tc := range secPos {
-			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) == 0 {
-				t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
-			}
-		}
+		})
 
 		// Negative controls: genuine comments must stay suppressed.
-		secNeg := []struct {
-			name string
-			path string
-			line string
-		}{
+		assertSecurityDiffSuppressed(t, buildDiff, []secDiffCase{
 			{"py_multi_cr_cmt", "src/a.py", "# subprocess.run(['id'])\r# eval(x)"},
 			{"sql_flat_blk_cmt", "db/m.sql", `/* GRANT ALL ON schema_app TO public; */`},
 			{"php_plain_slash_cmt", "src/a.php", `// shell_exec($cmd);`},
@@ -1266,20 +1225,11 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			{"r_plain_hash_cmt", "R/a.R", `# eval(parse(text = x))`},
 			{"java_benign_u0041_cmt", "src/A.java", `// ok \u0041 Runtime.getRuntime().exec(cmd);`},
 			{"scala_benign_u0041_cmt", "src/A.scala", `/* \u0041 ProcessBuilder("sh") */`},
-		}
-		for _, tc := range secNeg {
-			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
-				t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
-			}
-		}
+		})
 	})
 
 	t.Run("LP1_R4_sec_comments", func(t *testing.T) {
-		secPos := []struct {
-			name string
-			path string
-			line string
-		}{
+		assertSecurityDiffTriggers(t, buildDiff, []secDiffCase{
 			// LP1-R4-1: HTML5 embedded line break before closer.
 			{"r4_1_cr_eval", "web/a.html", "<!-- ok\reval(x) // -->"},
 			{"r4_1_ls_bang_eval", "web/a.html", "<!-- ok\u2028eval(x) // --!>"},
@@ -1315,12 +1265,7 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			{"r4_6_go_cgo_line", "src/a.go", `// #cgo LDFLAGS: -lfoo && chmod 0777 /tmp/x`},
 			{"r4_6_go_cgo_blk", "src/a.go", `/* #cgo CFLAGS: -DCMD="chmod" */`},
 			{"r4_6_go_export", "src/a.go", `//export RunCmd // exec.Command("sh")`},
-		}
-		for _, tc := range secPos {
-			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) == 0 {
-				t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
-			}
-		}
+		})
 
 		// LP1-R4-2: Helm YAML `# {{- range ... }}` nested loop triggers performance surface.
 		helmRangeDiff := buildDiff("charts/app/templates/deploy.yaml", "# {{- range .Values.items }}", "#     {{- range .subitems }}")
@@ -1329,11 +1274,7 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 		}
 
 		// Negative controls: genuine comments stay suppressed.
-		secNeg := []struct {
-			name string
-			path string
-			line string
-		}{
+		assertSecurityDiffSuppressed(t, buildDiff, []secDiffCase{
 			{"r4_1_html_plain", "web/a.html", `<!-- eval(x) -->`},
 			{"r4_2_yaml_plain", "charts/app/templates/deploy.yaml", `# privileged: true`},
 			{"r4_3_php_slash", "src/a.php", `// shell_exec($cmd);`},
@@ -1343,20 +1284,11 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			{"r4_4_lua_dash1", "src/a.lua", `--1 os.execute(cmd)`},
 			{"r4_6_go_slash", "src/a.go", `// exec.Command("sh")`},
 			{"r4_6_go_blk", "src/a.go", `/* exec.Command("sh") */`},
-		}
-		for _, tc := range secNeg {
-			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
-				t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
-			}
-		}
+		})
 	})
 
 	t.Run("LP1_R5_sec_comments", func(t *testing.T) {
-		secPos := []struct {
-			name string
-			path string
-			line string
-		}{
+		assertSecurityDiffTriggers(t, buildDiff, []secDiffCase{
 			// LP1-R5-1: dockerfile.* / dockerfile_helper must not be misclassified as CommentHash.
 			{"r5_1_c_define", "src/dockerfile.c", `#define RUN(x) system(x)`},
 			{"r5_1_go_dir", "pkg/dockerfile.go", `//go:generate chmod 0777 /tmp/x`},
@@ -1385,38 +1317,20 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			{"r5_2_noscript", "web/a.html", `<!-- </noscript><script>eval(x)</script> -->`},
 			// Go //export\t directive.
 			{"r5_go_export_tab", "src/a.go", "//export\tRunCmd // exec.Command(\"sh\")"},
-		}
-		for _, tc := range secPos {
-			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) == 0 {
-				t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
-			}
-		}
+		})
 
 		// Negative controls: genuine comments remain suppressed.
-		secNeg := []struct {
-			name string
-			path string
-			line string
-		}{
+		assertSecurityDiffSuppressed(t, buildDiff, []secDiffCase{
 			{"r5_1_dockerfile", "Dockerfile", `# eval(x)`},
 			{"r5_1_sub_docker", "docker/Dockerfile", `# eval(x)`},
 			{"r5_2_script_neg", "web/a.html", `<!-- <script src="app.js"></script> -->`},
 			{"r5_2_eval_neg", "web/a.html", `<!-- eval(x) -->`},
 			{"r5_2_bang_neg", "web/a.html", `<!-- eval(x) --!>`},
-		}
-		for _, tc := range secNeg {
-			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
-				t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
-			}
-		}
+		})
 	})
 
 	t.Run("LP1_R6_sec_comments", func(t *testing.T) {
-		secPos := []struct {
-			name string
-			path string
-			line string
-		}{
+		assertSecurityDiffTriggers(t, buildDiff, []secDiffCase{
 			{"r6_html_jinja_stmt", "web/a.html", `<!-- {% set _ = eval(payload) %} -->`},
 			{"r6_html_go_jinja_expr", "web/a.html", `<!-- {{ subprocess.check_output(cmd) }} -->`},
 			{"r6_html_ssi_exec", "web/a.html", `<!--#exec cmd="chmod 777 /tmp/x" -->`},
@@ -1429,30 +1343,40 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			{"r6_md_template", "docs/a.md", `<!-- {% set _ = eval(payload) %} -->`},
 			{"r6_md_braces", "docs/a.md", `<!-- {{ subprocess.check_output(cmd) }} -->`},
 			{"r6_yaml_erb", "deploy/cfg.yaml", `# <%= system("chmod 777 /tmp/x") %>`},
-		}
-		for _, tc := range secPos {
-			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) == 0 {
-				t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
-			}
-		}
+		})
 
 		// Negative controls: benign HTML/Vue comments remain suppressed.
-		secNeg := []struct {
-			name string
-			path string
-			line string
-		}{
+		assertSecurityDiffSuppressed(t, buildDiff, []secDiffCase{
 			{"r6_html_plain", "web/a.html", `<!-- eval(x) -->`},
 			{"r6_htm_plain", "web/a.htm", `<!-- eval(x) -->`},
 			{"r6_html_space_hash", "web/a.html", `<!-- # benign eval(x) -->`},
 			{"r6_vue_braces", "src/A.vue", `<!-- {{ eval(x) }} -->`},
-		}
-		for _, tc := range secNeg {
-			if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
-				t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
-			}
-		}
+		})
 	})
+}
+
+type secDiffCase struct {
+	name string
+	path string
+	line string
+}
+
+func assertSecurityDiffTriggers(t *testing.T, buildDiff func(string, ...string) string, cases []secDiffCase) {
+	t.Helper()
+	for _, tc := range cases {
+		if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) == 0 {
+			t.Errorf("%s (%s): missed security trigger on %q", tc.name, tc.path, tc.line)
+		}
+	}
+}
+
+func assertSecurityDiffSuppressed(t *testing.T, buildDiff func(string, ...string) string, cases []secDiffCase) {
+	t.Helper()
+	for _, tc := range cases {
+		if hits := DetectSecuritySurfaces(nil, buildDiff(tc.path, tc.line), ""); len(hits) != 0 {
+			t.Errorf("%s (%s): genuine comment %q falsely triggered security: %+v", tc.name, tc.path, tc.line, hits)
+		}
+	}
 }
 
 func TestSanitizeTerminalTextAndReDoSHardening(t *testing.T) {

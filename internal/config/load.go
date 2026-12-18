@@ -237,17 +237,101 @@ func parseOptionalEnumStringField(raw map[string]any, key, fieldName string, val
 	return nil
 }
 
-func parseOptionalStringFieldWithErr(raw map[string]any, key, fieldName, errMsg string, dst *string) error {
+func firstError(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func parseOptionalFieldWithErr[T any](
+	raw map[string]any,
+	key, fieldName string,
+	parse func(any, string) (T, error),
+	errMsg string,
+	dst *T,
+) error {
 	v, ok := raw[key]
 	if !ok {
 		return nil
 	}
-	s, err := parseStringStrict(v, fieldName)
+	parsed, err := parse(v, fieldName)
 	if err != nil {
 		return newConfigError("%s", errMsg)
 	}
-	*dst = s
+	*dst = parsed
 	return nil
+}
+
+func parseOptionalStringFieldWithErr(raw map[string]any, key, fieldName, errMsg string, dst *string) error {
+	return parseOptionalFieldWithErr(raw, key, fieldName, parseStringStrict, errMsg, dst)
+}
+
+func parseProfileValue(raw any) (string, error) {
+	pStr, err := parseStringStrict(raw, "profile")
+	if err != nil {
+		return "", newConfigError("profile must be one of %s (got %v)", strings.Join(ValidProfiles, ", "), raw)
+	}
+	return validateProfileValue(pStr)
+}
+
+func bindFieldParser[T any](fieldName string, parse func(any, string) (T, error)) func(any) (T, error) {
+	return func(raw any) (T, error) {
+		return parse(raw, fieldName)
+	}
+}
+
+func parseEnumStringStrict(fieldName string, validValues []string) func(any) (string, error) {
+	return func(raw any) (string, error) {
+		s, err := parseStringStrict(raw, fieldName)
+		if err != nil {
+			return "", newConfigError("%s must be one of %s (got %v)", fieldName, strings.Join(validValues, ", "), raw)
+		}
+		return s, nil
+	}
+}
+
+func parseStringStrictWithErr(fieldName, errMsg string) func(any) (string, error) {
+	return func(raw any) (string, error) {
+		s, err := parseStringStrict(raw, fieldName)
+		if err != nil {
+			return "", newConfigError("%s", errMsg)
+		}
+		return s, nil
+	}
+}
+
+func resolveLayeredInto[T any](
+	errp *error,
+	sharedMap, userMap map[string]any,
+	key, overrideName string,
+	parseShared func(any) (T, error),
+	fallbackVal T,
+	fallbackSrc string,
+	userOverrides *[]string,
+	dst *T,
+	src *string,
+) {
+	if *errp != nil {
+		return
+	}
+	if raw, ok := sharedMap[key]; ok {
+		v, err := parseShared(raw)
+		if err != nil {
+			*errp = err
+			return
+		}
+		*dst, *src = v, "shared"
+		return
+	}
+	if uVal, ok := userMap[key].(T); ok {
+		*userOverrides = append(*userOverrides, overrideName)
+		*dst, *src = uVal, "user"
+		return
+	}
+	*dst, *src = fallbackVal, fallbackSrc
 }
 
 type validatedField struct {
@@ -255,18 +339,48 @@ type validatedField struct {
 	val any
 }
 
+func derefValidatedValue(v any) any {
+	switch p := v.(type) {
+	case *string:
+		return *p
+	case *bool:
+		return *p
+	case *int:
+		return *p
+	case *float64:
+		return *p
+	case *[]string:
+		return slices.Clone(*p)
+	case []string:
+		return slices.Clone(p)
+	default:
+		return v
+	}
+}
+
 func collectPresentFields(raw map[string]any, fields ...validatedField) map[string]any {
 	out := make(map[string]any, len(fields))
 	for _, f := range fields {
 		if _, ok := raw[f.key]; ok {
-			if sl, isSlice := f.val.([]string); isSlice {
-				out[f.key] = slices.Clone(sl)
-			} else {
-				out[f.key] = f.val
-			}
+			out[f.key] = derefValidatedValue(f.val)
 		}
 	}
 	return out
+}
+
+func validateAndCollectUserSection(
+	raw map[string]any,
+	parseErr error,
+	validate func() error,
+	fields ...validatedField,
+) (map[string]any, error) {
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	if err := validate(); err != nil {
+		return nil, err
+	}
+	return collectPresentFields(raw, fields...), nil
 }
 
 func parseSchemaHeaderAndRootKeys(data map[string]any, cfgFile string) (int, bool, []string, error) {
@@ -372,46 +486,23 @@ func extractLocalTableOverrides(
 }
 
 func parseSharedSpecialistsFields(raw map[string]any, dst *SpecialistsConfig) error {
-	if err := parseOptionalEnumStringField(raw, "tailor_missing", "specialists.tailor_missing", ValidSpecialistsTailorMissing, &dst.TailorMissing); err != nil {
-		return err
-	}
-	if err := parseOptionalField(raw, "min_match_score", "specialists.min_match_score", parseFloatStrict, &dst.MinMatchScore); err != nil {
-		return err
-	}
-	if rawTTL, ok := raw["ttl_days"]; ok {
-		n, err := parseIntStrict(rawTTL, "specialists.ttl_days")
-		if err != nil {
-			return newConfigError("specialists.ttl_days must be an integer >= 0")
-		}
-		dst.TTLDays = n
-	}
-	if rawStale, ok := raw["installed_stale_days"]; ok {
-		n, err := parseIntStrict(rawStale, "specialists.installed_stale_days")
-		if err != nil {
-			return newConfigError("specialists.installed_stale_days must be an integer >= 0")
-		}
-		dst.InstalledStaleDays = n
-	}
-	return nil
+	return firstError(
+		parseOptionalEnumStringField(raw, "tailor_missing", "specialists.tailor_missing", ValidSpecialistsTailorMissing, &dst.TailorMissing),
+		parseOptionalField(raw, "min_match_score", "specialists.min_match_score", parseFloatStrict, &dst.MinMatchScore),
+		parseOptionalFieldWithErr(raw, "ttl_days", "specialists.ttl_days", parseIntStrict, "specialists.ttl_days must be an integer >= 0", &dst.TTLDays),
+		parseOptionalFieldWithErr(raw, "installed_stale_days", "specialists.installed_stale_days", parseIntStrict, "specialists.installed_stale_days must be an integer >= 0", &dst.InstalledStaleDays),
+	)
 }
 
 func parseSimplifyFields(raw map[string]any, dst *SimplifyConfig) error {
-	if err := parseOptionalField(raw, "auto_sweep", "simplify.auto_sweep", parseBoolStrict, &dst.AutoSweep); err != nil {
-		return err
-	}
-	if err := parseOptionalField(raw, "dedup_prescreen", "simplify.dedup_prescreen", parseBoolStrict, &dst.DedupPrescreen); err != nil {
-		return err
-	}
-	if err := parseOptionalField(raw, "min_lines", "simplify.min_lines", parseIntStrict, &dst.MinLines); err != nil {
-		return err
-	}
-	if err := parseOptionalField(raw, "test_min_lines", "simplify.test_min_lines", parseIntStrict, &dst.TestMinLines); err != nil {
-		return err
-	}
-	if err := parseOptionalField(raw, "min_tokens", "simplify.min_tokens", parseIntStrict, &dst.MinTokens); err != nil {
-		return err
-	}
-	return parseOptionalField(raw, "ignore_globs", "simplify.ignore_globs", parseStringSliceStrict, &dst.IgnoreGlobs)
+	return firstError(
+		parseOptionalField(raw, "auto_sweep", "simplify.auto_sweep", parseBoolStrict, &dst.AutoSweep),
+		parseOptionalField(raw, "dedup_prescreen", "simplify.dedup_prescreen", parseBoolStrict, &dst.DedupPrescreen),
+		parseOptionalField(raw, "min_lines", "simplify.min_lines", parseIntStrict, &dst.MinLines),
+		parseOptionalField(raw, "test_min_lines", "simplify.test_min_lines", parseIntStrict, &dst.TestMinLines),
+		parseOptionalField(raw, "min_tokens", "simplify.min_tokens", parseIntStrict, &dst.MinTokens),
+		parseOptionalField(raw, "ignore_globs", "simplify.ignore_globs", parseStringSliceStrict, &dst.IgnoreGlobs),
+	)
 }
 
 func parseHarnessesRaw(raw any) ([]string, error) {
@@ -549,6 +640,195 @@ func parseUserConfigTOML(rawText, ucFile string) (*UserConfig, error) {
 	return parseUserConfigTOMLMap(data, ucFile)
 }
 
+type userRawTables struct {
+	git         map[string]any
+	hygiene     map[string]any
+	bar         map[string]any
+	docs        map[string]any
+	specialists map[string]any
+	simplify    map[string]any
+	projectless map[string]any
+}
+
+func extractUserRawTables(
+	wk map[string]any,
+	ucFile string,
+	isNewerSchema bool,
+	warnings *[]string,
+	schemaVersion int,
+) (userRawTables, error) {
+	var tables userRawTables
+	specs := []struct {
+		key      string
+		allowed  map[string]bool
+		repoOnly map[string]bool
+		dst      *map[string]any
+	}{
+		{"git", UserAllowedGitKeys, userRepoOnlyGitKeys, &tables.git},
+		{"hygiene", UserAllowedHygieneKeys, nil, &tables.hygiene},
+		{"bar", UserAllowedBarKeys, userRepoOnlyBarKeys, &tables.bar},
+		{"docs", UserAllowedDocsKeys, userRepoOnlyDocsKeys, &tables.docs},
+		{"specialists", UserAllowedSpecialistsKeys, userRepoOnlySpecialistsKeys, &tables.specialists},
+		{"simplify", UserAllowedSimplifyKeys, userRepoOnlySimplifyKeys, &tables.simplify},
+		{"projectless", UserAllowedProjectlessKeys, nil, &tables.projectless},
+	}
+	for _, spec := range specs {
+		tbl, err := expectUserTable(wk, spec.key, spec.allowed, spec.repoOnly, ucFile, isNewerSchema, warnings, schemaVersion)
+		if err != nil {
+			return userRawTables{}, err
+		}
+		*spec.dst = tbl
+	}
+	return tables, nil
+}
+
+func parseUserCoreSection(wk map[string]any, schemaVersion int) (map[string]any, error) {
+	wkValid := make(map[string]any)
+	if _, ok := wk["schema_version"]; ok {
+		wkValid["schema_version"] = schemaVersion
+	}
+	if rawProfile, ok := wk["profile"]; ok {
+		pStr, err := parseProfileValue(rawProfile)
+		if err != nil {
+			return nil, err
+		}
+		wkValid["profile"] = pStr
+	}
+	if rawOM, ok := wk["orchestration_mode"]; ok {
+		om, err := parseStringStrict(rawOM, "orchestration_mode")
+		if err != nil || !slices.Contains(ValidOrchestrationModes, om) {
+			return nil, newConfigError(
+				"orchestration_mode must be one of %s (got %v)",
+				strings.Join(ValidOrchestrationModes, ", "), rawOM,
+			)
+		}
+		wkValid["orchestration_mode"] = om
+	}
+	if rawReq, ok := wk["require_specialist_skills"]; ok {
+		b, err := parseBoolStrict(rawReq, "require_specialist_skills")
+		if err != nil {
+			return nil, err
+		}
+		wkValid["require_specialist_skills"] = b
+	}
+	if rawCat, ok := wk["recommended_specialist_catalog"]; ok {
+		s, err := parseStringStrict(rawCat, "recommended_specialist_catalog")
+		if err != nil {
+			return nil, err
+		}
+		wkValid["recommended_specialist_catalog"] = strings.TrimSpace(s)
+	}
+	return wkValid, nil
+}
+
+func parseUserGitAndHygiene(gitRaw, hygieneRaw map[string]any) (map[string]any, map[string]any, error) {
+	gitChecked := DefaultGitConfig()
+	gitValid, err := validateAndCollectUserSection(gitRaw, firstError(
+		parseOptionalEnumStringField(gitRaw, "delivery_mode", "git.delivery_mode", ValidDeliveryModes, &gitChecked.DeliveryMode),
+		parseOptionalEnumStringField(gitRaw, "push_policy", "git.push_policy", ValidPushPolicies, &gitChecked.PushPolicy),
+		parseOptionalField(gitRaw, "blocked_staged_globs", "git.blocked_staged_globs", parseStringSliceStrict, &gitChecked.BlockedStagedGlobs),
+	), gitChecked.Validate,
+		validatedField{"delivery_mode", &gitChecked.DeliveryMode},
+		validatedField{"push_policy", &gitChecked.PushPolicy},
+		validatedField{"blocked_staged_globs", &gitChecked.BlockedStagedGlobs},
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	hygChecked := DefaultHygieneConfig()
+	hygValid, err := validateAndCollectUserSection(hygieneRaw, firstError(
+		parseOptionalField(hygieneRaw, "min_free_disk_gb", "hygiene.min_free_disk_gb", parseFloatStrict, &hygChecked.MinFreeDiskGB),
+		parseOptionalField(hygieneRaw, "disk_check_path", "hygiene.disk_check_path", parseStringStrict, &hygChecked.DiskCheckPath),
+		parseOptionalFieldWithErr(hygieneRaw, "max_followups_before_checkin", "hygiene.max_followups_before_checkin", parseIntStrict, "hygiene.max_followups_before_checkin must be an integer >= 0", &hygChecked.MaxFollowupsBeforeCheckin),
+		parseOptionalField(hygieneRaw, "allow_overnight_loops", "hygiene.allow_overnight_loops", parseBoolStrict, &hygChecked.AllowOvernightLoops),
+	), hygChecked.Validate,
+		validatedField{"min_free_disk_gb", &hygChecked.MinFreeDiskGB},
+		validatedField{"disk_check_path", &hygChecked.DiskCheckPath},
+		validatedField{"max_followups_before_checkin", &hygChecked.MaxFollowupsBeforeCheckin},
+		validatedField{"allow_overnight_loops", &hygChecked.AllowOvernightLoops},
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return gitValid, hygValid, nil
+}
+
+func parseUserBarAndDocs(barRaw, docsRaw map[string]any) (map[string]any, map[string]any, error) {
+	barChecked := DefaultBarConfig()
+	barValid, err := validateAndCollectUserSection(barRaw, firstError(
+		parseOptionalField(barRaw, "security_audit", "bar.security_audit", parseBoolStrict, &barChecked.SecurityAudit),
+		parseOptionalField(barRaw, "performance_audit", "bar.performance_audit", parseBoolStrict, &barChecked.PerformanceAudit),
+	), barChecked.Validate,
+		validatedField{"security_audit", &barChecked.SecurityAudit},
+		validatedField{"performance_audit", &barChecked.PerformanceAudit},
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	docsChecked := DefaultDocsConfig()
+	docsValid, err := validateAndCollectUserSection(docsRaw, firstError(
+		parseOptionalStringFieldWithErr(docsRaw, "timezone", "docs.timezone", "docs.timezone must be a non-empty string", &docsChecked.Timezone),
+		parseOptionalEnumStringField(docsRaw, "clock_format", "docs.clock_format", ValidClockFormats, &docsChecked.ClockFormat),
+	), docsChecked.Validate,
+		validatedField{"timezone", &docsChecked.Timezone},
+		validatedField{"clock_format", &docsChecked.ClockFormat},
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return barValid, docsValid, nil
+}
+
+func parseUserSpecialistsAndSimplify(specialistsRaw, simplifyRaw map[string]any) (map[string]any, map[string]any, error) {
+	specChecked := DefaultSpecialistsConfig()
+	specValid, err := validateAndCollectUserSection(
+		specialistsRaw,
+		parseSharedSpecialistsFields(specialistsRaw, &specChecked),
+		specChecked.Validate,
+		validatedField{"tailor_missing", &specChecked.TailorMissing},
+		validatedField{"min_match_score", &specChecked.MinMatchScore},
+		validatedField{"ttl_days", &specChecked.TTLDays},
+		validatedField{"installed_stale_days", &specChecked.InstalledStaleDays},
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	simpChecked := DefaultSimplifyConfig("standard")
+	simpValid, err := validateAndCollectUserSection(
+		simplifyRaw,
+		parseSimplifyFields(simplifyRaw, &simpChecked),
+		simpChecked.Validate,
+		validatedField{"auto_sweep", &simpChecked.AutoSweep},
+		validatedField{"dedup_prescreen", &simpChecked.DedupPrescreen},
+		validatedField{"min_lines", &simpChecked.MinLines},
+		validatedField{"test_min_lines", &simpChecked.TestMinLines},
+		validatedField{"min_tokens", &simpChecked.MinTokens},
+		validatedField{"ignore_globs", &simpChecked.IgnoreGlobs},
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return specValid, simpValid, nil
+}
+
+func parseUserProjectless(projRaw map[string]any) (map[string]any, ProjectlessConfig, error) {
+	projChecked := DefaultProjectlessConfig()
+	projValid, err := validateAndCollectUserSection(projRaw, firstError(
+		parseOptionalEnumStringField(projRaw, "state_mode", "projectless.state_mode", ValidStateModes, &projChecked.StateMode),
+		parseOptionalField(projRaw, "exclude_paths", "projectless.exclude_paths", parseStringSliceStrict, &projChecked.ExcludePaths),
+	), projChecked.Validate,
+		validatedField{"state_mode", &projChecked.StateMode},
+		validatedField{"exclude_paths", &projChecked.ExcludePaths},
+	)
+	if err != nil {
+		return nil, ProjectlessConfig{}, err
+	}
+	return projValid, projChecked, nil
+}
+
 func parseUserConfigTOMLMap(data map[string]any, ucFile string) (*UserConfig, error) {
 	schemaVersion, isNewerSchema, warnings, err := parseSchemaHeaderAndRootKeys(data, ucFile)
 	if err != nil {
@@ -584,195 +864,32 @@ func parseUserConfigTOMLMap(data map[string]any, ucFile string) (*UserConfig, er
 		return nil, err
 	}
 
-	gitRaw, err := expectUserTable(wk, "git", UserAllowedGitKeys, userRepoOnlyGitKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
-	if err != nil {
-		return nil, err
-	}
-	hygieneRaw, err := expectTable(wk, "hygiene", UserAllowedHygieneKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
-	if err != nil {
-		return nil, err
-	}
-	barRaw, err := expectUserTable(wk, "bar", UserAllowedBarKeys, userRepoOnlyBarKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
-	if err != nil {
-		return nil, err
-	}
-	docsRaw, err := expectUserTable(wk, "docs", UserAllowedDocsKeys, userRepoOnlyDocsKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
-	if err != nil {
-		return nil, err
-	}
-	specialistsRaw, err := expectUserTable(wk, "specialists", UserAllowedSpecialistsKeys, userRepoOnlySpecialistsKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
-	if err != nil {
-		return nil, err
-	}
-	simplifyRaw, err := expectUserTable(wk, "simplify", UserAllowedSimplifyKeys, userRepoOnlySimplifyKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
-	if err != nil {
-		return nil, err
-	}
-	projRaw, err := expectTable(wk, "projectless", UserAllowedProjectlessKeys, ucFile, isNewerSchema, &warnings, schemaVersion)
+	tables, err := extractUserRawTables(wk, ucFile, isNewerSchema, &warnings, schemaVersion)
 	if err != nil {
 		return nil, err
 	}
 
 	// Eagerly validate all present fields so invalid user config fails closed.
-	wkValid := make(map[string]any)
-	if _, ok := wk["schema_version"]; ok {
-		wkValid["schema_version"] = schemaVersion
-	}
-	if rawProfile, ok := wk["profile"]; ok {
-		pStr, err := parseStringStrict(rawProfile, "profile")
-		if err != nil {
-			return nil, newConfigError("profile must be one of %s (got %v)", strings.Join(ValidProfiles, ", "), rawProfile)
-		}
-		if _, err := validateProfileValue(pStr); err != nil {
-			return nil, err
-		}
-		wkValid["profile"] = pStr
-	}
-	if rawOM, ok := wk["orchestration_mode"]; ok {
-		om, err := parseStringStrict(rawOM, "orchestration_mode")
-		if err != nil || !slices.Contains(ValidOrchestrationModes, om) {
-			return nil, newConfigError(
-				"orchestration_mode must be one of %s (got %v)",
-				strings.Join(ValidOrchestrationModes, ", "), rawOM,
-			)
-		}
-		wkValid["orchestration_mode"] = om
-	}
-	if rawReq, ok := wk["require_specialist_skills"]; ok {
-		b, err := parseBoolStrict(rawReq, "require_specialist_skills")
-		if err != nil {
-			return nil, err
-		}
-		wkValid["require_specialist_skills"] = b
-	}
-	if rawCat, ok := wk["recommended_specialist_catalog"]; ok {
-		s, err := parseStringStrict(rawCat, "recommended_specialist_catalog")
-		if err != nil {
-			return nil, err
-		}
-		wkValid["recommended_specialist_catalog"] = strings.TrimSpace(s)
-	}
-
-	gitChecked := DefaultGitConfig()
-	if err := parseOptionalEnumStringField(gitRaw, "delivery_mode", "git.delivery_mode", ValidDeliveryModes, &gitChecked.DeliveryMode); err != nil {
+	wkValid, err := parseUserCoreSection(wk, schemaVersion)
+	if err != nil {
 		return nil, err
 	}
-	if err := parseOptionalEnumStringField(gitRaw, "push_policy", "git.push_policy", ValidPushPolicies, &gitChecked.PushPolicy); err != nil {
+	gitValid, hygValid, err := parseUserGitAndHygiene(tables.git, tables.hygiene)
+	if err != nil {
 		return nil, err
 	}
-	if err := parseOptionalField(gitRaw, "blocked_staged_globs", "git.blocked_staged_globs", parseStringSliceStrict, &gitChecked.BlockedStagedGlobs); err != nil {
+	barValid, docsValid, err := parseUserBarAndDocs(tables.bar, tables.docs)
+	if err != nil {
 		return nil, err
 	}
-	if err := gitChecked.Validate(); err != nil {
+	specValid, simpValid, err := parseUserSpecialistsAndSimplify(tables.specialists, tables.simplify)
+	if err != nil {
 		return nil, err
 	}
-	gitValid := collectPresentFields(gitRaw,
-		validatedField{"delivery_mode", gitChecked.DeliveryMode},
-		validatedField{"push_policy", gitChecked.PushPolicy},
-		validatedField{"blocked_staged_globs", gitChecked.BlockedStagedGlobs},
-	)
-
-	hygChecked := DefaultHygieneConfig()
-	if err := parseOptionalField(hygieneRaw, "min_free_disk_gb", "hygiene.min_free_disk_gb", parseFloatStrict, &hygChecked.MinFreeDiskGB); err != nil {
+	projValid, projChecked, err := parseUserProjectless(tables.projectless)
+	if err != nil {
 		return nil, err
 	}
-	if err := parseOptionalField(hygieneRaw, "disk_check_path", "hygiene.disk_check_path", parseStringStrict, &hygChecked.DiskCheckPath); err != nil {
-		return nil, err
-	}
-	if rawMax, ok := hygieneRaw["max_followups_before_checkin"]; ok {
-		n, err := parseIntStrict(rawMax, "hygiene.max_followups_before_checkin")
-		if err != nil {
-			return nil, newConfigError("hygiene.max_followups_before_checkin must be an integer >= 0")
-		}
-		hygChecked.MaxFollowupsBeforeCheckin = n
-	}
-	if err := parseOptionalField(hygieneRaw, "allow_overnight_loops", "hygiene.allow_overnight_loops", parseBoolStrict, &hygChecked.AllowOvernightLoops); err != nil {
-		return nil, err
-	}
-	if err := hygChecked.Validate(); err != nil {
-		return nil, err
-	}
-	hygValid := collectPresentFields(hygieneRaw,
-		validatedField{"min_free_disk_gb", hygChecked.MinFreeDiskGB},
-		validatedField{"disk_check_path", hygChecked.DiskCheckPath},
-		validatedField{"max_followups_before_checkin", hygChecked.MaxFollowupsBeforeCheckin},
-		validatedField{"allow_overnight_loops", hygChecked.AllowOvernightLoops},
-	)
-
-	barChecked := DefaultBarConfig()
-	if err := parseOptionalField(barRaw, "security_audit", "bar.security_audit", parseBoolStrict, &barChecked.SecurityAudit); err != nil {
-		return nil, err
-	}
-	if err := parseOptionalField(barRaw, "performance_audit", "bar.performance_audit", parseBoolStrict, &barChecked.PerformanceAudit); err != nil {
-		return nil, err
-	}
-	if err := barChecked.Validate(); err != nil {
-		return nil, err
-	}
-	barValid := collectPresentFields(barRaw,
-		validatedField{"security_audit", barChecked.SecurityAudit},
-		validatedField{"performance_audit", barChecked.PerformanceAudit},
-	)
-
-	docsChecked := DefaultDocsConfig()
-	if err := parseOptionalStringFieldWithErr(docsRaw, "timezone", "docs.timezone", "docs.timezone must be a non-empty string", &docsChecked.Timezone); err != nil {
-		return nil, err
-	}
-	if err := parseOptionalEnumStringField(docsRaw, "clock_format", "docs.clock_format", ValidClockFormats, &docsChecked.ClockFormat); err != nil {
-		return nil, err
-	}
-	if err := docsChecked.Validate(); err != nil {
-		return nil, err
-	}
-	docsValid := collectPresentFields(docsRaw,
-		validatedField{"timezone", docsChecked.Timezone},
-		validatedField{"clock_format", docsChecked.ClockFormat},
-	)
-
-	specChecked := DefaultSpecialistsConfig()
-	if err := parseSharedSpecialistsFields(specialistsRaw, &specChecked); err != nil {
-		return nil, err
-	}
-	if err := specChecked.Validate(); err != nil {
-		return nil, err
-	}
-	specValid := collectPresentFields(specialistsRaw,
-		validatedField{"tailor_missing", specChecked.TailorMissing},
-		validatedField{"min_match_score", specChecked.MinMatchScore},
-		validatedField{"ttl_days", specChecked.TTLDays},
-		validatedField{"installed_stale_days", specChecked.InstalledStaleDays},
-	)
-
-	simpChecked := DefaultSimplifyConfig("standard")
-	if err := parseSimplifyFields(simplifyRaw, &simpChecked); err != nil {
-		return nil, err
-	}
-	if err := simpChecked.Validate(); err != nil {
-		return nil, err
-	}
-	simpValid := collectPresentFields(simplifyRaw,
-		validatedField{"auto_sweep", simpChecked.AutoSweep},
-		validatedField{"dedup_prescreen", simpChecked.DedupPrescreen},
-		validatedField{"min_lines", simpChecked.MinLines},
-		validatedField{"test_min_lines", simpChecked.TestMinLines},
-		validatedField{"min_tokens", simpChecked.MinTokens},
-		validatedField{"ignore_globs", simpChecked.IgnoreGlobs},
-	)
-
-	projChecked := DefaultProjectlessConfig()
-	if err := parseOptionalEnumStringField(projRaw, "state_mode", "projectless.state_mode", ValidStateModes, &projChecked.StateMode); err != nil {
-		return nil, err
-	}
-	if err := parseOptionalField(projRaw, "exclude_paths", "projectless.exclude_paths", parseStringSliceStrict, &projChecked.ExcludePaths); err != nil {
-		return nil, err
-	}
-	if err := projChecked.Validate(); err != nil {
-		return nil, err
-	}
-	projValid := collectPresentFields(projRaw,
-		validatedField{"state_mode", projChecked.StateMode},
-		validatedField{"exclude_paths", projChecked.ExcludePaths},
-	)
 
 	return &UserConfig{
 		Path:           ucFile,
@@ -1412,29 +1529,70 @@ func parseProjectConfigTOML(rawText, cfgFile string, userData *UserConfig) (*Con
 	return parseProjectConfigTOMLMap(data, cfgFile, userData)
 }
 
-func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *UserConfig) (*Config, map[string]string, error) {
-	schemaVersion, isNewerSchema, configWarnings, err := parseSchemaHeaderAndRootKeys(data, cfgFile)
-	if err != nil {
-		return nil, nil, err
-	}
+type projectRawTables struct {
+	wk          map[string]any
+	git         map[string]any
+	hygiene     map[string]any
+	bar         map[string]any
+	docs        map[string]any
+	tests       map[string]any
+	specialists map[string]any
+	simplify    map[string]any
+}
 
+type projectLayeredValues struct {
+	orchMode     string
+	srcOrch      string
+	catalog      string
+	srcCat       string
+	pushPolicy   string
+	srcPush      string
+	timezone     string
+	srcTZ        string
+	clockFormat  string
+	srcClock     string
+	diskGB       float64
+	srcDiskGB    string
+	diskPath     string
+	srcDiskPath  string
+	overnight    bool
+	srcOvernight string
+	overrides    []string
+}
+
+type projectCoreFields struct {
+	requireSpecialistSkills bool
+	harnesses               []string
+	antigravityFile         string
+	junieLegacyGuidelines   bool
+	copilotApplyTo          string
+	skillsMode              string
+}
+
+func extractProjectRawTables(
+	data map[string]any,
+	cfgFile string,
+	schemaVersion int,
+	isNewerSchema bool,
+	warnings *[]string,
+) (projectRawTables, string, error) {
 	rawWK, hasWK := data["stewardkit"]
 	if !hasWK {
-		return nil, nil, newConfigError("missing required [stewardkit] table in %s", cfgFile)
+		return projectRawTables{}, "", newConfigError("missing required [stewardkit] table in %s", cfgFile)
 	}
 	wk, ok := rawWK.(map[string]any)
 	if !ok {
-		return nil, nil, newConfigError("[stewardkit] in %s must be a table", cfgFile)
+		return projectRawTables{}, "", newConfigError("[stewardkit] in %s must be a table", cfgFile)
 	}
 	unknownWK := sortedUnknownKeys(wk, stewardkitKeys)
 	if len(unknownWK) > 0 {
 		if isNewerSchema {
-			configWarnings = append(configWarnings, fmt.Sprintf(
+			*warnings = append(*warnings, fmt.Sprintf(
 				"%s: ignoring unknown [stewardkit] key(s) for schema_version %d: %s",
 				cfgFile, schemaVersion, strings.Join(unknownWK, ", "),
 			))
 		} else {
-			return nil, nil, newConfigError(
+			return projectRawTables{}, "", newConfigError(
 				"unknown [stewardkit] key(s) in %s: %s",
 				cfgFile, strings.Join(unknownWK, ", "),
 			)
@@ -1443,233 +1601,109 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 
 	profile := "standard"
 	if rawProfile, hasProf := wk["profile"]; hasProf {
-		pStr, pErr := parseStringStrict(rawProfile, "profile")
-		if pErr != nil {
-			return nil, nil, newConfigError("profile must be one of %s (got %v)", strings.Join(ValidProfiles, ", "), rawProfile)
-		}
-		profile, err = validateProfileValue(pStr)
+		var err error
+		profile, err = parseProfileValue(rawProfile)
 		if err != nil {
-			return nil, nil, err
+			return projectRawTables{}, "", err
 		}
 	}
-	pdef := ProfileDefaults[profile]
 
-	gitRaw, err := expectTable(wk, "git", gitKeys, cfgFile, isNewerSchema, &configWarnings, schemaVersion)
-	if err != nil {
-		return nil, nil, err
+	tables := projectRawTables{wk: wk}
+	specs := []struct {
+		key     string
+		allowed map[string]bool
+		dst     *map[string]any
+	}{
+		{"git", gitKeys, &tables.git},
+		{"hygiene", hygieneKeys, &tables.hygiene},
+		{"bar", barKeys, &tables.bar},
+		{"docs", docsKeys, &tables.docs},
+		{"tests", testsKeys, &tables.tests},
+		{"specialists", specialistsKeys, &tables.specialists},
+		{"simplify", simplifyKeys, &tables.simplify},
 	}
-	hygieneRaw, err := expectTable(wk, "hygiene", hygieneKeys, cfgFile, isNewerSchema, &configWarnings, schemaVersion)
-	if err != nil {
-		return nil, nil, err
+	for _, spec := range specs {
+		tbl, err := expectTable(wk, spec.key, spec.allowed, cfgFile, isNewerSchema, warnings, schemaVersion)
+		if err != nil {
+			return projectRawTables{}, "", err
+		}
+		*spec.dst = tbl
 	}
-	barRaw, err := expectTable(wk, "bar", barKeys, cfgFile, isNewerSchema, &configWarnings, schemaVersion)
-	if err != nil {
-		return nil, nil, err
-	}
-	docsRaw, err := expectTable(wk, "docs", docsKeys, cfgFile, isNewerSchema, &configWarnings, schemaVersion)
-	if err != nil {
-		return nil, nil, err
-	}
-	testsRaw, err := expectTable(wk, "tests", testsKeys, cfgFile, isNewerSchema, &configWarnings, schemaVersion)
-	if err != nil {
-		return nil, nil, err
-	}
-	specialistsRaw, err := expectTable(wk, "specialists", specialistsKeys, cfgFile, isNewerSchema, &configWarnings, schemaVersion)
-	if err != nil {
-		return nil, nil, err
-	}
-	simplifyRaw, err := expectTable(wk, "simplify", simplifyKeys, cfgFile, isNewerSchema, &configWarnings, schemaVersion)
-	if err != nil {
-		return nil, nil, err
-	}
+	return tables, profile, nil
+}
 
-	uWK := map[string]any{}
-	uGit := map[string]any{}
-	uHyg := map[string]any{}
-	uDocs := map[string]any{}
-	uProjRaw := map[string]any{}
-	userProj := DefaultProjectlessConfig()
-	ucPathStr := ""
+func resolveProjectLayeredFields(
+	tables projectRawTables,
+	pdef ProfilePreset,
+	userData *UserConfig,
+) (projectLayeredValues, error) {
+	uWK, uGit, uHyg, uDocs := map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}
 	if userData != nil {
-		uWK = userData.WK
-		uGit = userData.Git
-		uHyg = userData.Hygiene
-		uDocs = userData.Docs
-		uProjRaw = userData.ProjectlessRaw
-		userProj = userData.Projectless
-		ucPathStr = userData.Path
-		if len(userData.Warnings) > 0 {
-			configWarnings = append(configWarnings, userData.Warnings...)
-		}
+		uWK, uGit, uHyg, uDocs = userData.WK, userData.Git, userData.Hygiene, userData.Docs
 	}
 
-	userOverrides := []string{}
-
-	var effOrch, srcOrch string
-	if rawOM, ok := wk["orchestration_mode"]; ok {
-		s, err := parseStringStrict(rawOM, "orchestration_mode")
-		if err != nil {
-			return nil, nil, newConfigError("orchestration_mode must be one of %s (got %v)", strings.Join(ValidOrchestrationModes, ", "), rawOM)
-		}
-		effOrch, srcOrch = s, "shared"
-	} else if uOM, ok := uWK["orchestration_mode"].(string); ok {
-		effOrch, srcOrch = uOM, "user"
-		userOverrides = append(userOverrides, "orchestration_mode")
-	} else {
-		effOrch, srcOrch = pdef.OrchestrationMode, "profile"
+	vals := projectLayeredValues{overrides: []string{}}
+	var err error
+	resolveLayeredInto(&err, tables.wk, uWK, "orchestration_mode", "orchestration_mode", parseEnumStringStrict("orchestration_mode", ValidOrchestrationModes), pdef.OrchestrationMode, "profile", &vals.overrides, &vals.orchMode, &vals.srcOrch)
+	resolveLayeredInto(&err, tables.wk, uWK, "recommended_specialist_catalog", "recommended_specialist_catalog", bindFieldParser("recommended_specialist_catalog", parseStringStrict), DefaultSpecialistCatalog, "default", &vals.overrides, &vals.catalog, &vals.srcCat)
+	resolveLayeredInto(&err, tables.git, uGit, "push_policy", "git.push_policy", parseEnumStringStrict("git.push_policy", ValidPushPolicies), DefaultGitPushPolicy, "default", &vals.overrides, &vals.pushPolicy, &vals.srcPush)
+	resolveLayeredInto(&err, tables.docs, uDocs, "timezone", "docs.timezone", parseStringStrictWithErr("docs.timezone", "docs.timezone must be a non-empty string"), "local", "default", &vals.overrides, &vals.timezone, &vals.srcTZ)
+	resolveLayeredInto(&err, tables.docs, uDocs, "clock_format", "docs.clock_format", parseEnumStringStrict("docs.clock_format", ValidClockFormats), "12h", "default", &vals.overrides, &vals.clockFormat, &vals.srcClock)
+	resolveLayeredInto(&err, tables.hygiene, uHyg, "min_free_disk_gb", "hygiene.min_free_disk_gb", bindFieldParser("hygiene.min_free_disk_gb", parseFloatStrict), 5.0, "default", &vals.overrides, &vals.diskGB, &vals.srcDiskGB)
+	resolveLayeredInto(&err, tables.hygiene, uHyg, "disk_check_path", "hygiene.disk_check_path", bindFieldParser("hygiene.disk_check_path", parseStringStrict), "", "default", &vals.overrides, &vals.diskPath, &vals.srcDiskPath)
+	resolveLayeredInto(&err, tables.hygiene, uHyg, "allow_overnight_loops", "hygiene.allow_overnight_loops", bindFieldParser("hygiene.allow_overnight_loops", parseBoolStrict), pdef.HygieneAllowOvernightLoops, "profile", &vals.overrides, &vals.overnight, &vals.srcOvernight)
+	if err != nil {
+		return projectLayeredValues{}, err
 	}
+	return vals, nil
+}
 
-	var effCat, srcCat string
-	if rawCat, ok := wk["recommended_specialist_catalog"]; ok {
-		s, err := parseStringStrict(rawCat, "recommended_specialist_catalog")
-		if err != nil {
-			return nil, nil, err
-		}
-		effCat, srcCat = s, "shared"
-	} else if uCat, ok := uWK["recommended_specialist_catalog"].(string); ok {
-		effCat, srcCat = uCat, "user"
-		userOverrides = append(userOverrides, "recommended_specialist_catalog")
-	} else {
-		effCat, srcCat = DefaultSpecialistCatalog, "default"
-	}
-
-	var effPushPolicy, srcPushPolicy string
-	if rawPP, ok := gitRaw["push_policy"]; ok {
-		s, err := parseStringStrict(rawPP, "git.push_policy")
-		if err != nil {
-			return nil, nil, newConfigError("git.push_policy must be one of %s (got %v)", strings.Join(ValidPushPolicies, ", "), rawPP)
-		}
-		effPushPolicy, srcPushPolicy = s, "shared"
-	} else if uPP, ok := uGit["push_policy"].(string); ok {
-		effPushPolicy, srcPushPolicy = uPP, "user"
-		userOverrides = append(userOverrides, "git.push_policy")
-	} else {
-		effPushPolicy, srcPushPolicy = DefaultGitPushPolicy, "default"
-	}
-
-	var effTZ, srcTZ string
-	if rawTZ, ok := docsRaw["timezone"]; ok {
-		s, err := parseStringStrict(rawTZ, "docs.timezone")
-		if err != nil {
-			return nil, nil, newConfigError("docs.timezone must be a non-empty string")
-		}
-		effTZ, srcTZ = s, "shared"
-	} else if uTZ, ok := uDocs["timezone"].(string); ok {
-		effTZ, srcTZ = uTZ, "user"
-		userOverrides = append(userOverrides, "docs.timezone")
-	} else {
-		effTZ, srcTZ = "local", "default"
-	}
-
-	var effClock, srcClock string
-	if rawCF, ok := docsRaw["clock_format"]; ok {
-		s, err := parseStringStrict(rawCF, "docs.clock_format")
-		if err != nil {
-			return nil, nil, newConfigError("docs.clock_format must be one of %s (got %v)", strings.Join(ValidClockFormats, ", "), rawCF)
-		}
-		effClock, srcClock = s, "shared"
-	} else if uCF, ok := uDocs["clock_format"].(string); ok {
-		effClock, srcClock = uCF, "user"
-		userOverrides = append(userOverrides, "docs.clock_format")
-	} else {
-		effClock, srcClock = "12h", "default"
-	}
-
-	var effDiskGB float64
-	var srcDiskGB string
-	if rawGB, ok := hygieneRaw["min_free_disk_gb"]; ok {
-		f, err := parseFloatStrict(rawGB, "hygiene.min_free_disk_gb")
-		if err != nil {
-			return nil, nil, err
-		}
-		effDiskGB, srcDiskGB = f, "shared"
-	} else if uGB, ok := uHyg["min_free_disk_gb"].(float64); ok {
-		effDiskGB, srcDiskGB = uGB, "user"
-		userOverrides = append(userOverrides, "hygiene.min_free_disk_gb")
-	} else {
-		effDiskGB, srcDiskGB = 5.0, "default"
-	}
-
-	var effDiskPath, srcDiskPath string
-	if rawDP, ok := hygieneRaw["disk_check_path"]; ok {
-		s, err := parseStringStrict(rawDP, "hygiene.disk_check_path")
-		if err != nil {
-			return nil, nil, err
-		}
-		effDiskPath, srcDiskPath = s, "shared"
-	} else if uDP, ok := uHyg["disk_check_path"].(string); ok {
-		effDiskPath, srcDiskPath = uDP, "user"
-		userOverrides = append(userOverrides, "hygiene.disk_check_path")
-	} else {
-		effDiskPath, srcDiskPath = "", "default"
-	}
-
-	var effOvernight bool
-	var srcOvernight string
-	if rawOV, ok := hygieneRaw["allow_overnight_loops"]; ok {
-		b, err := parseBoolStrict(rawOV, "hygiene.allow_overnight_loops")
-		if err != nil {
-			return nil, nil, err
-		}
-		effOvernight, srcOvernight = b, "shared"
-	} else if uOV, ok := uHyg["allow_overnight_loops"].(bool); ok {
-		effOvernight, srcOvernight = uOV, "user"
-		userOverrides = append(userOverrides, "hygiene.allow_overnight_loops")
-	} else {
-		effOvernight, srcOvernight = pdef.HygieneAllowOvernightLoops, "profile"
-	}
-
+func parseProjectGitAndHygiene(
+	gitRaw, hygieneRaw map[string]any,
+	pdef ProfilePreset,
+	layered projectLayeredValues,
+) (GitConfig, HygieneConfig, error) {
 	gitCfg := DefaultGitConfig()
 	gitCfg.DeliveryMode = pdef.GitDeliveryMode
-	gitCfg.PushPolicy = effPushPolicy
-	if err := parseOptionalStringFieldWithErr(gitRaw, "default_branch", "git.default_branch", "git.default_branch must be a non-empty string", &gitCfg.DefaultBranch); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalEnumStringField(gitRaw, "delivery_mode", "git.delivery_mode", ValidDeliveryModes, &gitCfg.DeliveryMode); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalEnumStringField(gitRaw, "merge_strategy", "git.merge_strategy", ValidMergeStrategies, &gitCfg.MergeStrategy); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalField(gitRaw, "blocked_staged_globs", "git.blocked_staged_globs", parseStringSliceStrict, &gitCfg.BlockedStagedGlobs); err != nil {
-		return nil, nil, err
-	}
-
+	gitCfg.PushPolicy = layered.pushPolicy
 	hygCfg := HygieneConfig{
-		MinFreeDiskGB:             effDiskGB,
-		DiskCheckPath:             effDiskPath,
+		MinFreeDiskGB:             layered.diskGB,
+		DiskCheckPath:             layered.diskPath,
 		MaxFollowupsBeforeCheckin: pdef.HygieneMaxFollowupsCheckin,
-		AllowOvernightLoops:       effOvernight,
+		AllowOvernightLoops:       layered.overnight,
 	}
-	if rawMax, ok := hygieneRaw["max_followups_before_checkin"]; ok {
-		n, err := parseIntStrict(rawMax, "hygiene.max_followups_before_checkin")
-		if err != nil {
-			return nil, nil, newConfigError("hygiene.max_followups_before_checkin must be an integer >= 0")
-		}
-		hygCfg.MaxFollowupsBeforeCheckin = n
+	if err := firstError(
+		parseOptionalStringFieldWithErr(gitRaw, "default_branch", "git.default_branch", "git.default_branch must be a non-empty string", &gitCfg.DefaultBranch),
+		parseOptionalEnumStringField(gitRaw, "delivery_mode", "git.delivery_mode", ValidDeliveryModes, &gitCfg.DeliveryMode),
+		parseOptionalEnumStringField(gitRaw, "merge_strategy", "git.merge_strategy", ValidMergeStrategies, &gitCfg.MergeStrategy),
+		parseOptionalField(gitRaw, "blocked_staged_globs", "git.blocked_staged_globs", parseStringSliceStrict, &gitCfg.BlockedStagedGlobs),
+		parseOptionalFieldWithErr(hygieneRaw, "max_followups_before_checkin", "hygiene.max_followups_before_checkin", parseIntStrict, "hygiene.max_followups_before_checkin must be an integer >= 0", &hygCfg.MaxFollowupsBeforeCheckin),
+	); err != nil {
+		return GitConfig{}, HygieneConfig{}, err
 	}
+	return gitCfg, hygCfg, nil
+}
 
+func parseProjectDocsAndBar(
+	docsRaw, barRaw map[string]any,
+	pdef ProfilePreset,
+	layered projectLayeredValues,
+) (DocsConfig, BarConfig, error) {
 	docsCfg := DefaultDocsConfig()
-	docsCfg.Timezone = effTZ
-	docsCfg.ClockFormat = effClock
-	if err := parseOptionalStringFieldWithErr(docsRaw, "intent", "docs.intent", "docs.intent must be a non-empty relative path string", &docsCfg.Intent); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalStringFieldWithErr(docsRaw, "how_it_works", "docs.how_it_works", "docs.how_it_works must be a non-empty relative path string", &docsCfg.HowItWorks); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalStringFieldWithErr(docsRaw, "tests", "docs.tests", "docs.tests must be a non-empty relative path string", &docsCfg.Tests); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalStringFieldWithErr(docsRaw, "findings", "docs.findings", "docs.findings must be a relative path string or empty string to disable", &docsCfg.Findings); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalStringFieldWithErr(docsRaw, "nits_dir", "docs.nits_dir", "docs.nits_dir must be a relative path string or empty string to disable", &docsCfg.NitsDir); err != nil {
-		return nil, nil, err
+	docsCfg.Timezone = layered.timezone
+	docsCfg.ClockFormat = layered.clockFormat
+	if err := firstError(
+		parseOptionalStringFieldWithErr(docsRaw, "intent", "docs.intent", "docs.intent must be a non-empty relative path string", &docsCfg.Intent),
+		parseOptionalStringFieldWithErr(docsRaw, "how_it_works", "docs.how_it_works", "docs.how_it_works must be a non-empty relative path string", &docsCfg.HowItWorks),
+		parseOptionalStringFieldWithErr(docsRaw, "tests", "docs.tests", "docs.tests must be a non-empty relative path string", &docsCfg.Tests),
+		parseOptionalStringFieldWithErr(docsRaw, "findings", "docs.findings", "docs.findings must be a relative path string or empty string to disable", &docsCfg.Findings),
+		parseOptionalStringFieldWithErr(docsRaw, "nits_dir", "docs.nits_dir", "docs.nits_dir must be a relative path string or empty string to disable", &docsCfg.NitsDir),
+	); err != nil {
+		return DocsConfig{}, BarConfig{}, err
 	}
 	// Validate docsCfg early so normalized docs.intent / findings / nits_dir feed bar defaults.
 	if err := docsCfg.Validate(); err != nil {
-		return nil, nil, err
+		return DocsConfig{}, BarConfig{}, err
 	}
 
 	defaultExempt := []string{}
@@ -1688,114 +1722,197 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 		ProtectedFiles:        []string{docsCfg.Intent},
 		ExemptReviewFiles:     defaultExempt,
 	}
-	if err := parseOptionalField(barRaw, "real_cases_only", "bar.real_cases_only", parseBoolStrict, &barCfg.RealCasesOnly); err != nil {
-		return nil, nil, err
+	if err := firstError(
+		parseOptionalField(barRaw, "real_cases_only", "bar.real_cases_only", parseBoolStrict, &barCfg.RealCasesOnly),
+		parseOptionalField(barRaw, "no_test_figures_in_docs", "bar.no_test_figures_in_docs", parseBoolStrict, &barCfg.NoTestFiguresInDocs),
+		parseOptionalField(barRaw, "require_tests_doc_parity", "bar.require_tests_doc_parity", parseBoolStrict, &barCfg.RequireTestsDocParity),
+		parseOptionalField(barRaw, "security_audit", "bar.security_audit", parseBoolStrict, &barCfg.SecurityAudit),
+		parseOptionalField(barRaw, "performance_audit", "bar.performance_audit", parseBoolStrict, &barCfg.PerformanceAudit),
+		parseOptionalField(barRaw, "protected_files", "bar.protected_files", parseStringSliceStrict, &barCfg.ProtectedFiles),
+		parseOptionalField(barRaw, "exempt_review_files", "bar.exempt_review_files", parseStringSliceStrict, &barCfg.ExemptReviewFiles),
+	); err != nil {
+		return DocsConfig{}, BarConfig{}, err
 	}
-	if err := parseOptionalField(barRaw, "no_test_figures_in_docs", "bar.no_test_figures_in_docs", parseBoolStrict, &barCfg.NoTestFiguresInDocs); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalField(barRaw, "require_tests_doc_parity", "bar.require_tests_doc_parity", parseBoolStrict, &barCfg.RequireTestsDocParity); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalField(barRaw, "security_audit", "bar.security_audit", parseBoolStrict, &barCfg.SecurityAudit); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalField(barRaw, "performance_audit", "bar.performance_audit", parseBoolStrict, &barCfg.PerformanceAudit); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalField(barRaw, "protected_files", "bar.protected_files", parseStringSliceStrict, &barCfg.ProtectedFiles); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalField(barRaw, "exempt_review_files", "bar.exempt_review_files", parseStringSliceStrict, &barCfg.ExemptReviewFiles); err != nil {
-		return nil, nil, err
-	}
+	return docsCfg, barCfg, nil
+}
 
+func parseProjectTestsAndSpecialists(
+	testsRaw, specialistsRaw, simplifyRaw map[string]any,
+	profile string,
+) (TestsConfig, SpecialistsConfig, SimplifyConfig, error) {
 	testsCfg := DefaultTestsConfig()
-	if err := parseOptionalField(testsRaw, "roots", "tests.roots", parseStringSliceStrict, &testsCfg.Roots); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalField(testsRaw, "check_doc_readers", "tests.check_doc_readers", parseBoolStrict, &testsCfg.CheckDocReaders); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalField(testsRaw, "ignore_globs", "tests.ignore_globs", parseStringSliceStrict, &testsCfg.IgnoreGlobs); err != nil {
-		return nil, nil, err
-	}
-	if rawCmd, ok := testsRaw["command"]; ok {
-		sl, err := parseStringSliceStrict(rawCmd, "tests.command")
-		if err != nil {
-			return nil, nil, newConfigError("tests.command must be a list of non-empty strings")
-		}
-		testsCfg.Command = sl
-	}
-
-	// Project Mode owns [stewardkit.specialists] policy; user config never overrides it.
+	// Project Mode owns [stewardkit.specialists] and [stewardkit.simplify] policy; user config never overrides them.
 	specCfg := DefaultSpecialistsConfig()
-	if err := parseSharedSpecialistsFields(specialistsRaw, &specCfg); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalEnumStringField(specialistsRaw, "storage", "specialists.storage", ValidSpecialistsStorages, &specCfg.Storage); err != nil {
-		return nil, nil, err
-	}
-	if err := parseOptionalStringFieldWithErr(specialistsRaw, "repo_dir", "specialists.repo_dir", "specialists.repo_dir must be a non-empty relative path string", &specCfg.RepoDir); err != nil {
-		return nil, nil, err
-	}
-
-	// Project Mode owns [stewardkit.simplify] policy; user config never overrides it.
 	simpCfg := DefaultSimplifyConfig(profile)
-	if err := parseSimplifyFields(simplifyRaw, &simpCfg); err != nil {
-		return nil, nil, err
+	if err := firstError(
+		parseOptionalField(testsRaw, "roots", "tests.roots", parseStringSliceStrict, &testsCfg.Roots),
+		parseOptionalField(testsRaw, "check_doc_readers", "tests.check_doc_readers", parseBoolStrict, &testsCfg.CheckDocReaders),
+		parseOptionalField(testsRaw, "ignore_globs", "tests.ignore_globs", parseStringSliceStrict, &testsCfg.IgnoreGlobs),
+		parseOptionalFieldWithErr(testsRaw, "command", "tests.command", parseStringSliceStrict, "tests.command must be a list of non-empty strings", &testsCfg.Command),
+		parseSharedSpecialistsFields(specialistsRaw, &specCfg),
+		parseOptionalEnumStringField(specialistsRaw, "storage", "specialists.storage", ValidSpecialistsStorages, &specCfg.Storage),
+		parseOptionalStringFieldWithErr(specialistsRaw, "repo_dir", "specialists.repo_dir", "specialists.repo_dir must be a non-empty relative path string", &specCfg.RepoDir),
+		parseSimplifyFields(simplifyRaw, &simpCfg),
+	); err != nil {
+		return TestsConfig{}, SpecialistsConfig{}, SimplifyConfig{}, err
 	}
+	return testsCfg, specCfg, simpCfg, nil
+}
 
-	reqSpec := pdef.RequireSpecialistSkills
-	if err := parseOptionalField(wk, "require_specialist_skills", "require_specialist_skills", parseBoolStrict, &reqSpec); err != nil {
-		return nil, nil, err
+func parseProjectCoreSection(wk map[string]any, pdef ProfilePreset) (projectCoreFields, error) {
+	core := projectCoreFields{
+		requireSpecialistSkills: pdef.RequireSpecialistSkills,
+		harnesses:               slices.Clone(ValidHarnesses),
+		antigravityFile:         "AGENTS.md",
+		junieLegacyGuidelines:   false,
+		copilotApplyTo:          "**",
+		skillsMode:              "global",
 	}
-
-	harnesses := slices.Clone(ValidHarnesses)
+	if err := parseOptionalField(wk, "require_specialist_skills", "require_specialist_skills", parseBoolStrict, &core.requireSpecialistSkills); err != nil {
+		return projectCoreFields{}, err
+	}
 	if rawH, ok := wk["harnesses"]; ok {
-		harnesses, err = parseHarnessesRaw(rawH)
+		harnesses, err := parseHarnessesRaw(rawH)
 		if err != nil {
-			return nil, nil, err
+			return projectCoreFields{}, err
 		}
+		core.harnesses = harnesses
 	}
-
-	agFile := "AGENTS.md"
-	if err := parseOptionalEnumStringField(wk, "antigravity_file", "antigravity_file", ValidAntigravityFiles, &agFile); err != nil {
-		return nil, nil, err
+	if err := firstError(
+		parseOptionalEnumStringField(wk, "antigravity_file", "antigravity_file", ValidAntigravityFiles, &core.antigravityFile),
+		parseOptionalField(wk, "junie_legacy_guidelines", "junie_legacy_guidelines", parseBoolStrict, &core.junieLegacyGuidelines),
+		parseOptionalStringFieldWithErr(wk, "copilot_apply_to", "copilot_apply_to", "copilot_apply_to must be a non-empty string", &core.copilotApplyTo),
+	); err != nil {
+		return projectCoreFields{}, err
 	}
-
-	junieLegacy := false
-	if err := parseOptionalField(wk, "junie_legacy_guidelines", "junie_legacy_guidelines", parseBoolStrict, &junieLegacy); err != nil {
-		return nil, nil, err
-	}
-
-	copilotApply := "**"
-	if err := parseOptionalStringFieldWithErr(wk, "copilot_apply_to", "copilot_apply_to", "copilot_apply_to must be a non-empty string", &copilotApply); err != nil {
-		return nil, nil, err
-	}
-
-	skillsMode := "global"
 	if rawSM, ok := wk["skills_mode"]; ok {
 		s, err := parseStringStrict(rawSM, "skills_mode")
 		if err != nil {
-			return nil, nil, newConfigError(
+			return projectCoreFields{}, newConfigError(
 				"skills_mode must be 'global' (user specialist skills are never copied into repos; got %v)", rawSM,
 			)
 		}
-		skillsMode = s
+		core.skillsMode = s
+	}
+	return core, nil
+}
+
+func buildProjectConfigSources(
+	tables projectRawTables,
+	layered projectLayeredValues,
+	uProjRaw map[string]any,
+) map[string]string {
+	return map[string]string{
+		"schema_version":                       srcIf(tables.wk, "schema_version", "shared", "default"),
+		"profile":                              srcIf(tables.wk, "profile", "shared", "default"),
+		"orchestration_mode":                   layered.srcOrch,
+		"require_specialist_skills":            srcIf(tables.wk, "require_specialist_skills", "shared", "profile"),
+		"harnesses":                            srcIf(tables.wk, "harnesses", "shared", "default"),
+		"antigravity_file":                     srcIf(tables.wk, "antigravity_file", "shared", "default"),
+		"junie_legacy_guidelines":              srcIf(tables.wk, "junie_legacy_guidelines", "shared", "default"),
+		"copilot_apply_to":                     srcIf(tables.wk, "copilot_apply_to", "shared", "default"),
+		"skills_mode":                          srcIf(tables.wk, "skills_mode", "shared", "default"),
+		"recommended_specialist_catalog":       layered.srcCat,
+		"git.default_branch":                   srcIf(tables.git, "default_branch", "shared", "default"),
+		"git.delivery_mode":                    srcIf(tables.git, "delivery_mode", "shared", "profile"),
+		"git.merge_strategy":                   srcIf(tables.git, "merge_strategy", "shared", "default"),
+		"git.push_policy":                      layered.srcPush,
+		"git.blocked_staged_globs":             srcIf(tables.git, "blocked_staged_globs", "shared", "default"),
+		"hygiene.min_free_disk_gb":             layered.srcDiskGB,
+		"hygiene.disk_check_path":              layered.srcDiskPath,
+		"hygiene.max_followups_before_checkin": srcIf(tables.hygiene, "max_followups_before_checkin", "shared", "profile"),
+		"hygiene.allow_overnight_loops":        layered.srcOvernight,
+		"bar.real_cases_only":                  srcIf(tables.bar, "real_cases_only", "shared", "profile"),
+		"bar.no_test_figures_in_docs":          srcIf(tables.bar, "no_test_figures_in_docs", "shared", "profile"),
+		"bar.require_tests_doc_parity":         srcIf(tables.bar, "require_tests_doc_parity", "shared", "profile"),
+		"bar.security_audit":                   srcIf(tables.bar, "security_audit", "shared", "default"),
+		"bar.performance_audit":                srcIf(tables.bar, "performance_audit", "shared", "default"),
+		"bar.protected_files":                  srcIf(tables.bar, "protected_files", "shared", "default"),
+		"bar.exempt_review_files":              srcIf(tables.bar, "exempt_review_files", "shared", "default"),
+		"docs.intent":                          srcIf(tables.docs, "intent", "shared", "default"),
+		"docs.how_it_works":                    srcIf(tables.docs, "how_it_works", "shared", "default"),
+		"docs.tests":                           srcIf(tables.docs, "tests", "shared", "default"),
+		"docs.findings":                        srcIf(tables.docs, "findings", "shared", "default"),
+		"docs.nits_dir":                        srcIf(tables.docs, "nits_dir", "shared", "default"),
+		"docs.timezone":                        layered.srcTZ,
+		"docs.clock_format":                    layered.srcClock,
+		"tests.roots":                          srcIf(tables.tests, "roots", "shared", "default"),
+		"tests.check_doc_readers":              srcIf(tables.tests, "check_doc_readers", "shared", "default"),
+		"tests.ignore_globs":                   srcIf(tables.tests, "ignore_globs", "shared", "default"),
+		"tests.command":                        srcIf(tables.tests, "command", "shared", "default"),
+		"specialists.tailor_missing":           srcIf(tables.specialists, "tailor_missing", "shared", "default"),
+		"specialists.storage":                  srcIf(tables.specialists, "storage", "shared", "default"),
+		"specialists.repo_dir":                 srcIf(tables.specialists, "repo_dir", "shared", "default"),
+		"specialists.min_match_score":          srcIf(tables.specialists, "min_match_score", "shared", "default"),
+		"specialists.ttl_days":                 srcIf(tables.specialists, "ttl_days", "shared", "default"),
+		"specialists.installed_stale_days":     srcIf(tables.specialists, "installed_stale_days", "shared", "default"),
+		"simplify.auto_sweep":                  srcIf(tables.simplify, "auto_sweep", "shared", "profile"),
+		"simplify.dedup_prescreen":             srcIf(tables.simplify, "dedup_prescreen", "shared", "profile"),
+		"simplify.min_lines":                   srcIf(tables.simplify, "min_lines", "shared", "default"),
+		"simplify.test_min_lines":              srcIf(tables.simplify, "test_min_lines", "shared", "default"),
+		"simplify.min_tokens":                  srcIf(tables.simplify, "min_tokens", "shared", "default"),
+		"simplify.ignore_globs":                srcIf(tables.simplify, "ignore_globs", "shared", "default"),
+		"projectless.state_mode":               srcIf(uProjRaw, "state_mode", "user", "default"),
+		"projectless.exclude_paths":            srcIf(uProjRaw, "exclude_paths", "user", "default"),
+	}
+}
+
+func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *UserConfig) (*Config, map[string]string, error) {
+	schemaVersion, isNewerSchema, configWarnings, err := parseSchemaHeaderAndRootKeys(data, cfgFile)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	tables, profile, err := extractProjectRawTables(data, cfgFile, schemaVersion, isNewerSchema, &configWarnings)
+	if err != nil {
+		return nil, nil, err
+	}
+	pdef := ProfileDefaults[profile]
+
+	uProjRaw := map[string]any{}
+	userProj := DefaultProjectlessConfig()
+	ucPathStr := ""
+	if userData != nil {
+		uProjRaw = userData.ProjectlessRaw
+		userProj = userData.Projectless
+		ucPathStr = userData.Path
+		if len(userData.Warnings) > 0 {
+			configWarnings = append(configWarnings, userData.Warnings...)
+		}
+	}
+
+	layered, err := resolveProjectLayeredFields(tables, pdef, userData)
+	if err != nil {
+		return nil, nil, err
+	}
+	gitCfg, hygCfg, err := parseProjectGitAndHygiene(tables.git, tables.hygiene, pdef, layered)
+	if err != nil {
+		return nil, nil, err
+	}
+	docsCfg, barCfg, err := parseProjectDocsAndBar(tables.docs, tables.bar, pdef, layered)
+	if err != nil {
+		return nil, nil, err
+	}
+	testsCfg, specCfg, simpCfg, err := parseProjectTestsAndSpecialists(tables.tests, tables.specialists, tables.simplify, profile)
+	if err != nil {
+		return nil, nil, err
+	}
+	core, err := parseProjectCoreSection(tables.wk, pdef)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	sharedCfg := &Config{
 		SchemaVersion:                schemaVersion,
 		Profile:                      profile,
-		OrchestrationMode:            effOrch,
-		RequireSpecialistSkills:      reqSpec,
-		Harnesses:                    harnesses,
-		AntigravityFile:              agFile,
-		JunieLegacyGuidelines:        junieLegacy,
-		CopilotApplyTo:               copilotApply,
-		SkillsMode:                   skillsMode,
-		RecommendedSpecialistCatalog: effCat,
+		OrchestrationMode:            layered.orchMode,
+		RequireSpecialistSkills:      core.requireSpecialistSkills,
+		Harnesses:                    core.harnesses,
+		AntigravityFile:              core.antigravityFile,
+		JunieLegacyGuidelines:        core.junieLegacyGuidelines,
+		CopilotApplyTo:               core.copilotApplyTo,
+		SkillsMode:                   core.skillsMode,
+		RecommendedSpecialistCatalog: layered.catalog,
 		Git:                          gitCfg,
 		Hygiene:                      hygCfg,
 		Bar:                          barCfg,
@@ -1808,66 +1925,13 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 		Mode:                         ModeProject,
 		Projectless:                  userProj,
 		UserConfigPath:               ucPathStr,
-		UserOverrides:                userOverrides,
+		UserOverrides:                layered.overrides,
 	}
 	if err := sharedCfg.Validate(); err != nil {
 		return nil, nil, err
 	}
 
-	sources := map[string]string{
-		"schema_version":                       srcIf(wk, "schema_version", "shared", "default"),
-		"profile":                              srcIf(wk, "profile", "shared", "default"),
-		"orchestration_mode":                   srcOrch,
-		"require_specialist_skills":            srcIf(wk, "require_specialist_skills", "shared", "profile"),
-		"harnesses":                            srcIf(wk, "harnesses", "shared", "default"),
-		"antigravity_file":                     srcIf(wk, "antigravity_file", "shared", "default"),
-		"junie_legacy_guidelines":              srcIf(wk, "junie_legacy_guidelines", "shared", "default"),
-		"copilot_apply_to":                     srcIf(wk, "copilot_apply_to", "shared", "default"),
-		"skills_mode":                          srcIf(wk, "skills_mode", "shared", "default"),
-		"recommended_specialist_catalog":       srcCat,
-		"git.default_branch":                   srcIf(gitRaw, "default_branch", "shared", "default"),
-		"git.delivery_mode":                    srcIf(gitRaw, "delivery_mode", "shared", "profile"),
-		"git.merge_strategy":                   srcIf(gitRaw, "merge_strategy", "shared", "default"),
-		"git.push_policy":                      srcPushPolicy,
-		"git.blocked_staged_globs":             srcIf(gitRaw, "blocked_staged_globs", "shared", "default"),
-		"hygiene.min_free_disk_gb":             srcDiskGB,
-		"hygiene.disk_check_path":              srcDiskPath,
-		"hygiene.max_followups_before_checkin": srcIf(hygieneRaw, "max_followups_before_checkin", "shared", "profile"),
-		"hygiene.allow_overnight_loops":        srcOvernight,
-		"bar.real_cases_only":                  srcIf(barRaw, "real_cases_only", "shared", "profile"),
-		"bar.no_test_figures_in_docs":          srcIf(barRaw, "no_test_figures_in_docs", "shared", "profile"),
-		"bar.require_tests_doc_parity":         srcIf(barRaw, "require_tests_doc_parity", "shared", "profile"),
-		"bar.security_audit":                   srcIf(barRaw, "security_audit", "shared", "default"),
-		"bar.performance_audit":                srcIf(barRaw, "performance_audit", "shared", "default"),
-		"bar.protected_files":                  srcIf(barRaw, "protected_files", "shared", "default"),
-		"bar.exempt_review_files":              srcIf(barRaw, "exempt_review_files", "shared", "default"),
-		"docs.intent":                          srcIf(docsRaw, "intent", "shared", "default"),
-		"docs.how_it_works":                    srcIf(docsRaw, "how_it_works", "shared", "default"),
-		"docs.tests":                           srcIf(docsRaw, "tests", "shared", "default"),
-		"docs.findings":                        srcIf(docsRaw, "findings", "shared", "default"),
-		"docs.nits_dir":                        srcIf(docsRaw, "nits_dir", "shared", "default"),
-		"docs.timezone":                        srcTZ,
-		"docs.clock_format":                    srcClock,
-		"tests.roots":                          srcIf(testsRaw, "roots", "shared", "default"),
-		"tests.check_doc_readers":              srcIf(testsRaw, "check_doc_readers", "shared", "default"),
-		"tests.ignore_globs":                   srcIf(testsRaw, "ignore_globs", "shared", "default"),
-		"tests.command":                        srcIf(testsRaw, "command", "shared", "default"),
-		"specialists.tailor_missing":           srcIf(specialistsRaw, "tailor_missing", "shared", "default"),
-		"specialists.storage":                  srcIf(specialistsRaw, "storage", "shared", "default"),
-		"specialists.repo_dir":                 srcIf(specialistsRaw, "repo_dir", "shared", "default"),
-		"specialists.min_match_score":          srcIf(specialistsRaw, "min_match_score", "shared", "default"),
-		"specialists.ttl_days":                 srcIf(specialistsRaw, "ttl_days", "shared", "default"),
-		"specialists.installed_stale_days":     srcIf(specialistsRaw, "installed_stale_days", "shared", "default"),
-		"simplify.auto_sweep":                  srcIf(simplifyRaw, "auto_sweep", "shared", "profile"),
-		"simplify.dedup_prescreen":             srcIf(simplifyRaw, "dedup_prescreen", "shared", "profile"),
-		"simplify.min_lines":                   srcIf(simplifyRaw, "min_lines", "shared", "default"),
-		"simplify.test_min_lines":              srcIf(simplifyRaw, "test_min_lines", "shared", "default"),
-		"simplify.min_tokens":                  srcIf(simplifyRaw, "min_tokens", "shared", "default"),
-		"simplify.ignore_globs":                srcIf(simplifyRaw, "ignore_globs", "shared", "default"),
-		"projectless.state_mode":               srcIf(uProjRaw, "state_mode", "user", "default"),
-		"projectless.exclude_paths":            srcIf(uProjRaw, "exclude_paths", "user", "default"),
-	}
-
+	sources := buildProjectConfigSources(tables, layered, uProjRaw)
 	return sharedCfg, sources, nil
 }
 

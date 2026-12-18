@@ -19,9 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
@@ -38,7 +36,6 @@ import (
 )
 
 const (
-	maxSymlinkHops         = 40
 	maxAutoSymbols         = 20
 	maxGrepLinesPerQuery   = 25
 	maxGrepLineChars       = 512
@@ -615,73 +612,43 @@ func clonePerformanceTriggers(src []skills.PerformanceTrigger) []skills.Performa
 }
 
 func validateBaseRef(ref, label string) (string, error) {
-	if ref == "" {
-		return "", &SweepPrepError{Msg: fmt.Sprintf("%s must be a non-empty git ref", label)}
+	validRef, err := checkbar.ValidateLabeledGitRef(ref, label)
+	if err != nil {
+		return "", &SweepPrepError{Msg: err.Error(), Err: err}
 	}
-	if strings.HasPrefix(ref, "-") {
-		return "", &SweepPrepError{
-			Msg: fmt.Sprintf("invalid %s %s: must not start with '-'", label, checkbar.PythonReprString(ref)),
-		}
-	}
-	for _, r := range ref {
-		if unicode.IsSpace(r) || r < 0x20 || r == 0x7F {
-			return "", &SweepPrepError{
-				Msg: fmt.Sprintf("invalid %s %s: must not contain whitespace or control characters", label, checkbar.PythonReprString(ref)),
-			}
-		}
-	}
-	return ref, nil
+	return validRef, nil
 }
 
-func isGitIgnorecase(ctx context.Context, gitToplevel string) bool {
-	res, err := gitutil.RunGit(ctx, gitToplevel, "config", "--bool", "--get", "core.ignorecase")
+func runSweepPorcelainStatusZ(ctx context.Context, gitToplevel, scope, untrackedMode string) (string, error) {
+	out, err := checkbar.RunPorcelainStatusZ(ctx, gitToplevel, scope, untrackedMode)
 	if err != nil {
-		return runtime.GOOS == "windows"
+		return "", &SweepPrepError{Msg: err.Error(), Err: err}
 	}
-	switch strings.ToLower(strings.TrimSpace(res.Stdout)) {
-	case "true":
-		return true
-	case "false":
-		return false
-	default:
-		return runtime.GOOS == "windows"
-	}
+	return out, nil
 }
 
 func resolveSweepRepoRoot(repoRoot string) (string, error) {
-	expandedRepo, err := config.ExpandUser(repoRoot)
+	root, err := checkbar.ResolveRepoRoot(repoRoot)
 	if err != nil {
-		return "", &SweepPrepError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	root, err := fsutil.ResolvePathStrictCycles(expandedRepo)
-	if err != nil {
-		return "", &SweepPrepError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, err),
-			Err: err,
-		}
-	}
-	info, statErr := os.Stat(root)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return "", &SweepPrepError{
-				Msg: fmt.Sprintf("repository directory does not exist: %s", repoRoot),
-				Err: statErr,
-			}
-		}
-		return "", &SweepPrepError{
-			Msg: fmt.Sprintf("unable to resolve repository directory %s: %v", repoRoot, statErr),
-			Err: statErr,
-		}
-	}
-	if !info.IsDir() {
-		return "", &SweepPrepError{
-			Msg: fmt.Sprintf("repository path is not a directory: %s", root),
-		}
+		return "", wrapCheckBarError(err)
 	}
 	return root, nil
+}
+
+func loadSweepConfig(ctx context.Context, rootPre, resolvedHome string) (*config.Config, error) {
+	resolvedCfg, err := config.ResolveWithSources(ctx, rootPre, config.LoadOptions{
+		HomeDir: resolvedHome,
+	})
+	if err != nil {
+		return nil, err
+	}
+	cfg := resolvedCfg.Config
+	if cfg.Mode == config.ModeExcluded {
+		return nil, &SweepPrepError{
+			Msg: "directory is excluded by user config (projectless.exclude_paths)",
+		}
+	}
+	return cfg, nil
 }
 
 func resolveRepoAndGitRoot(ctx context.Context, repoRoot string) (root, gitToplevel, repoSubpath, scope string, err error) {
@@ -721,22 +688,9 @@ func resolveRepoAndGitRoot(ctx context.Context, repoRoot string) (root, gitTople
 }
 
 func resolveOptionalHomeDir(homeDir string) (string, error) {
-	if homeDir == "" {
-		return "", nil
-	}
-	expanded, err := config.ExpandUser(homeDir)
+	resolved, err := config.ResolveOptionalHomeDir(homeDir)
 	if err != nil {
-		return "", &SweepPrepError{
-			Msg: fmt.Sprintf("unable to resolve home directory %s: %v", homeDir, err),
-			Err: err,
-		}
-	}
-	resolved, err := fsutil.ResolvePathStrictCycles(expanded)
-	if err != nil {
-		return "", &SweepPrepError{
-			Msg: fmt.Sprintf("unable to resolve home directory %s: %v", homeDir, err),
-			Err: err,
-		}
+		return "", &SweepPrepError{Msg: err.Error(), Err: err}
 	}
 	return resolved, nil
 }
@@ -832,27 +786,14 @@ func parseDiffNameStatusZ(
 	exemptPatterns []string,
 	caseInsensitive bool,
 ) (reviewable, exempt []ChangedFile, exemptGitPaths []string) {
-	tokens := strings.Split(raw, "\x00")
 	reviewable = make([]ChangedFile, 0)
 	exempt = make([]ChangedFile, 0)
 	reviewableGitPaths := make(map[string]bool)
 	var exemptGitCandidates []string
 
-	idx := 0
-	total := len(tokens)
-	for idx < total {
-		status := tokens[idx]
-		idx++
-		if status == "" {
-			continue
-		}
-		if status[0] == 'R' || status[0] == 'C' {
-			if idx+1 >= total {
-				break
-			}
-			oldGit := tokens[idx]
-			newGit := tokens[idx+1]
-			idx += 2
+	skills.ForEachDiffNameStatusZEntry(raw, func(status, pathA, pathB string, isRenameOrCopy bool) {
+		if isRenameOrCopy {
+			oldGit, newGit := pathA, pathB
 			oldRel, oldInside := prescreens.ToRepoRel(oldGit, repoSubpath, caseInsensitive)
 			newRel, newInside := prescreens.ToRepoRel(newGit, repoSubpath, caseInsensitive)
 			isExempt := oldInside && newInside &&
@@ -868,24 +809,20 @@ func parseDiffNameStatusZ(
 				reviewableGitPaths[oldGit] = true
 				reviewableGitPaths[newGit] = true
 			}
-		} else {
-			if idx >= total {
-				break
-			}
-			gitPath := tokens[idx]
-			idx++
-			rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-			isExempt := inside && prescreens.IsPathExempt(rel, exemptPatterns)
-			cf := ChangedFile{Status: status, Path: rel, OldPath: nil, Exempt: isExempt}
-			if isExempt {
-				exempt = append(exempt, cf)
-				exemptGitCandidates = append(exemptGitCandidates, gitPath)
-			} else {
-				reviewable = append(reviewable, cf)
-				reviewableGitPaths[gitPath] = true
-			}
+			return
 		}
-	}
+		gitPath := pathA
+		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+		isExempt := inside && prescreens.IsPathExempt(rel, exemptPatterns)
+		cf := ChangedFile{Status: status, Path: rel, OldPath: nil, Exempt: isExempt}
+		if isExempt {
+			exempt = append(exempt, cf)
+			exemptGitCandidates = append(exemptGitCandidates, gitPath)
+		} else {
+			reviewable = append(reviewable, cf)
+			reviewableGitPaths[gitPath] = true
+		}
+	})
 
 	seenExempt := make(map[string]bool)
 	for _, p := range exemptGitCandidates {
@@ -940,28 +877,11 @@ func runPreSweepChecks(
 	results := make([]checks.CheckResult, 0, 11)
 	results = append(results, doctor.CheckDiskSpaceWithOptions(repoRoot, cfg, nil, diskUsageFn))
 
-	if cfg.Mode == config.ModeProject {
-		sharedCfg, err := config.Load(ctx, repoRoot, config.LoadOptions{
-			DisableLocal: true,
-			DisableUser:  true,
-		})
-		if err != nil {
-			return nil, err
-		}
-		results = append(results, doctor.CheckRepoSync(ctx, repoRoot, sharedCfg))
-		if cfg.Bar.RequireTestsDocParity {
-			results = append(results, doctor.CheckTestsParity(ctx, repoRoot, cfg))
-		} else {
-			results = append(results, doctor.CheckDocReaders(ctx, repoRoot, cfg))
-		}
-	} else {
-		results = append(results, checks.CheckResult{
-			Name:   "repo_sync",
-			Status: checks.StatusPass,
-			Detail: fmt.Sprintf("skipped (global mode \u2014 no %s)", config.ConfigFilename),
-		})
-		results = append(results, doctor.CheckDocReaders(ctx, repoRoot, cfg))
+	syncDocChecks, err := checkbar.RunRepoSyncAndDocChecks(ctx, repoRoot, cfg, config.LoadOptions{})
+	if err != nil {
+		return nil, err
 	}
+	results = append(results, syncDocChecks...)
 
 	results = append(results, doctor.CheckGitHygiene(ctx, repoRoot, cfg))
 
@@ -2188,110 +2108,6 @@ func runOptInTests(
 	return res, checks.CheckResult{Name: "test_suite", Status: status, Detail: detail}, nil
 }
 
-func stripWinExtendedPrefix(p string) string {
-	if runtime.GOOS != "windows" {
-		return p
-	}
-	if strings.HasPrefix(p, `\\?\UNC\`) || strings.HasPrefix(p, `\\?\unc\`) {
-		return `\\` + p[8:]
-	}
-	if strings.HasPrefix(p, `\\?\`) && len(p) >= 6 && p[5] == ':' {
-		return p[4:]
-	}
-	return p
-}
-
-func findRepoAncestor(p, resolvedRepo string) string {
-	if fsutil.IsWithinRoot(resolvedRepo, p) {
-		return resolvedRepo
-	}
-	repoInfo, repoErr := os.Stat(resolvedRepo)
-	if repoErr != nil {
-		return ""
-	}
-	cur := filepath.Clean(p)
-	for {
-		isLink, linkErr := fsutil.IsSymlinkOrJunction(cur)
-		if linkErr == nil && !isLink {
-			if info, err := os.Stat(cur); err == nil && os.SameFile(info, repoInfo) {
-				return cur
-			}
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	return ""
-}
-
-func splitRawPathParts(p string) []string {
-	var parts []string
-	start := 0
-	isWin := runtime.GOOS == "windows"
-	for i := 0; i < len(p); i++ {
-		if p[i] == '/' || (isWin && p[i] == '\\') {
-			if i > start {
-				parts = append(parts, p[start:i])
-			}
-			start = i + 1
-		}
-	}
-	if start < len(p) {
-		parts = append(parts, p[start:])
-	}
-	return parts
-}
-
-func splitWalkAnchor(raw, defaultBase string) (string, []string) {
-	if filepath.IsAbs(raw) {
-		vol := filepath.VolumeName(raw)
-		rest := raw[len(vol):]
-		isWin := runtime.GOOS == "windows"
-		for len(rest) > 0 && (rest[0] == '/' || (isWin && rest[0] == '\\')) {
-			rest = rest[1:]
-		}
-		return vol + string(os.PathSeparator), splitRawPathParts(rest)
-	}
-	if runtime.GOOS == "windows" {
-		vol := filepath.VolumeName(raw)
-		rest := raw[len(vol):]
-		hasRoot := len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\')
-		if vol != "" {
-			driveCwd, err := filepath.Abs(vol)
-			if err != nil {
-				driveCwd = vol + string(os.PathSeparator)
-			} else if resolved, rerr := fsutil.ResolvePathStrictCycles(driveCwd); rerr == nil {
-				driveCwd = stripWinExtendedPrefix(resolved)
-			}
-			for len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\') {
-				rest = rest[1:]
-			}
-			return driveCwd, splitRawPathParts(rest)
-		}
-		if hasRoot {
-			baseVol := filepath.VolumeName(defaultBase)
-			for len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\') {
-				rest = rest[1:]
-			}
-			return baseVol + string(os.PathSeparator), splitRawPathParts(rest)
-		}
-	}
-	return defaultBase, splitRawPathParts(raw)
-}
-
-func isNotDirError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, syscall.ENOTDIR) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "not a directory")
-}
-
 // writeBundleSafely atomically writes bundleMarkdown to outPath while rejecting
 // symlinks/junctions inside repoRoot, symlink leaf targets, dangling/cyclic
 // symlinks, non-regular targets, and repository containment escapes.
@@ -2307,216 +2123,659 @@ func writeBundleSafely(outPath, repoRoot, bundleMarkdown string) (string, error)
 	if err != nil {
 		return "", &SweepPrepError{Msg: fmt.Sprintf("unable to resolve output path %s: %v", outPath, err), Err: err}
 	}
-	rawOut := stripWinExtendedPrefix(expandedOut)
-	if strings.HasSuffix(outPath, "/") || strings.HasSuffix(rawOut, "/") ||
-		(runtime.GOOS == "windows" && (strings.HasSuffix(outPath, `\`) || strings.HasSuffix(rawOut, `\`))) {
+	if strings.HasSuffix(outPath, "/") || (runtime.GOOS == "windows" && strings.HasSuffix(outPath, `\`)) {
 		return "", &SweepPrepError{Msg: fmt.Sprintf("output path must not end with a path separator: %s", outPath)}
 	}
 
-	resolvedRepo, err := fsutil.ResolvePathStrictCycles(repoRoot)
+	written, err := fsutil.WriteFileSafelyForRepo(expandedOut, repoRoot, []byte(bundleMarkdown))
 	if err != nil {
-		return "", &SweepPrepError{Msg: fmt.Sprintf("unable to resolve repository root %s: %v", repoRoot, err), Err: err}
+		return "", &SweepPrepError{Msg: err.Error(), Err: err}
 	}
-	resolvedRepo = stripWinExtendedPrefix(resolvedRepo)
+	return written, nil
+}
 
-	cwd, err := os.Getwd()
+type sweepGitState struct {
+	headSHA         string
+	baseSHA         string
+	resolvedPrevSHA *string
+	branch          string
+	mergeBase       *string
+	dirtyFiles      []string
+	dirty           bool
+}
+
+type sweepRangeDiff struct {
+	reviewable []ChangedFile
+	exempt     []ChangedFile
+	diffStat   string
+	diffText   string
+	diffBytes  int
+}
+
+type sweepCollectedDiffs struct {
+	reviewableFiles      []ChangedFile
+	exemptFiles          []ChangedFile
+	diffStat             string
+	diffText             string
+	diffBytes            int
+	zeroChangeExit       bool
+	incrementalDiffStat  string
+	incrementalDiffText  string
+	incrementalDiffBytes int
+}
+
+type sweepAuditResult struct {
+	reviewablePaths          []string
+	securityAuditEnabled     bool
+	performanceAuditEnabled  bool
+	securityTriggers         []skills.SecurityTrigger
+	securityAuditRequired    bool
+	performanceTriggers      []skills.PerformanceTrigger
+	performanceAuditRequired bool
+	performanceDomains       []string
+	prescreenFindings        []prescreens.PrescreenFinding
+	checkList                []checks.CheckResult
+	ok                       bool
+	fusedSimplifyReport      *simplify.SimplifyReport
+	fusedSimplifyRan         bool
+}
+
+type sweepSimplifyResult struct {
+	enabled      bool
+	required     bool
+	triggers     []string
+	triggerFiles []string
+	scope        string
+	report       *simplify.SimplifyReport
+}
+
+func collectReviewablePaths(reviewableFiles []ChangedFile, exemptPatterns []string) []string {
+	reviewablePaths := make([]string, 0, len(reviewableFiles))
+	seenReviewable := make(map[string]bool)
+	for _, cf := range reviewableFiles {
+		if cf.Path != "" && !seenReviewable[cf.Path] {
+			seenReviewable[cf.Path] = true
+			reviewablePaths = append(reviewablePaths, cf.Path)
+		}
+		if cf.OldPath != nil && *cf.OldPath != "" &&
+			!prescreens.IsPathExempt(*cf.OldPath, exemptPatterns) &&
+			!seenReviewable[*cf.OldPath] {
+			seenReviewable[*cf.OldPath] = true
+			reviewablePaths = append(reviewablePaths, *cf.OldPath)
+		}
+	}
+	return reviewablePaths
+}
+
+func resolvePerformanceTriggersAndDomains(
+	performanceAuditEnabled bool,
+	hasReviewableFiles bool,
+	surfacePerfTriggers []skills.PerformanceTrigger,
+	perfPrescreenFindings []prescreens.PrescreenFinding,
+) ([]skills.PerformanceTrigger, bool, []string) {
+	performanceTriggers := []skills.PerformanceTrigger{}
+	if performanceAuditEnabled && hasReviewableFiles {
+		var prescreenPerfTriggers []skills.PerformanceTrigger
+		if len(perfPrescreenFindings) > 0 {
+			perfByPath := make(map[string][]string)
+			for _, pf := range perfPrescreenFindings {
+				loc := pf.Path
+				if pf.Line != nil {
+					loc = fmt.Sprintf("%s:%d", pf.Path, *pf.Line)
+				}
+				reason := fmt.Sprintf("perf_prescreen [%s] at %s: %s", pf.RuleID, loc, pf.Summary)
+				bucket := perfByPath[pf.Path]
+				if !containsString(bucket, reason) {
+					perfByPath[pf.Path] = append(bucket, reason)
+				}
+			}
+			paths := make([]string, 0, len(perfByPath))
+			for p := range perfByPath {
+				paths = append(paths, p)
+			}
+			sort.Strings(paths)
+			for _, p := range paths {
+				prescreenPerfTriggers = append(prescreenPerfTriggers, skills.PerformanceTrigger{
+					Category: "perf_prescreen",
+					Path:     p,
+					Reasons:  perfByPath[p],
+				})
+			}
+		}
+		performanceTriggers = mergePerformanceTriggers(surfacePerfTriggers, prescreenPerfTriggers)
+	}
+	performanceAuditRequired := len(performanceTriggers) > 0
+
+	performanceDomains := []string{}
+	if performanceAuditRequired {
+		for _, fd := range perfspecs.ResolvePerfFocusDomains(toPerfTriggerInputs(performanceTriggers)) {
+			performanceDomains = append(performanceDomains, fd[0])
+		}
+	}
+	return performanceTriggers, performanceAuditRequired, performanceDomains
+}
+
+func resolveSweepGitState(
+	ctx context.Context,
+	gitToplevel string,
+	scope string,
+	repoSubpath string,
+	caseInsensitive bool,
+	effectiveBase string,
+	prevSHA *string,
+) (sweepGitState, error) {
+	headRes, headErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+	headSHA := strings.TrimSpace(headRes.Stdout)
+	if headErr != nil || headSHA == "" {
+		return sweepGitState{}, &SweepPrepError{Msg: "HEAD has no commits yet", Err: headErr}
+	}
+	if !oidHexRE.MatchString(headSHA) {
+		return sweepGitState{}, &SweepPrepError{Msg: fmt.Sprintf("unexpected HEAD commit OID: %s", checkbar.PythonReprString(headSHA))}
+	}
+
+	baseRes, baseErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", effectiveBase+"^{commit}")
+	baseSHA := strings.TrimSpace(baseRes.Stdout)
+	if baseErr != nil || baseSHA == "" {
+		return sweepGitState{}, &SweepPrepError{
+			Msg: fmt.Sprintf("base ref %s could not be resolved; pass --base <ref>", checkbar.PythonReprString(effectiveBase)),
+			Err: baseErr,
+		}
+	}
+	if !oidHexRE.MatchString(baseSHA) {
+		return sweepGitState{}, &SweepPrepError{
+			Msg: fmt.Sprintf("unexpected base commit OID for %s: %s", checkbar.PythonReprString(effectiveBase), checkbar.PythonReprString(baseSHA)),
+		}
+	}
+
+	var resolvedPrevSHA *string
+	if prevSHA != nil {
+		validatedPrev, perr := validateBaseRef(*prevSHA, "prev sha")
+		if perr != nil {
+			return sweepGitState{}, perr
+		}
+		prevRes, prevErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", validatedPrev+"^{commit}")
+		prevOID := strings.TrimSpace(prevRes.Stdout)
+		if prevErr != nil || prevOID == "" {
+			return sweepGitState{}, &SweepPrepError{
+				Msg: fmt.Sprintf("prev ref %s could not be resolved to a commit", checkbar.PythonReprString(validatedPrev)),
+				Err: prevErr,
+			}
+		}
+		if !oidHexRE.MatchString(prevOID) {
+			return sweepGitState{}, &SweepPrepError{
+				Msg: fmt.Sprintf("unexpected prev commit OID for %s: %s", checkbar.PythonReprString(validatedPrev), checkbar.PythonReprString(prevOID)),
+			}
+		}
+		resolvedPrevSHA = &prevOID
+	}
+
+	branchRes, branchErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--abbrev-ref", "HEAD")
+	branch := "HEAD"
+	if branchErr == nil {
+		if b := strings.TrimSpace(branchRes.Stdout); b != "" {
+			branch = b
+		}
+	}
+
+	var mergeBase *string
+	mbRes, mbErr := gitutil.RunGit(ctx, gitToplevel, "merge-base", baseSHA, headSHA)
+	if mbErr == nil {
+		mbText := strings.TrimSpace(mbRes.Stdout)
+		if oidHexRE.MatchString(mbText) {
+			mergeBase = &mbText
+		}
+	}
+
+	statusOut, statusErr := runSweepPorcelainStatusZ(ctx, gitToplevel, scope, "")
+	if statusErr != nil {
+		return sweepGitState{}, statusErr
+	}
+	dirtyFiles := parsePorcelainZ(statusOut, repoSubpath, caseInsensitive)
+
+	return sweepGitState{
+		headSHA:         headSHA,
+		baseSHA:         baseSHA,
+		resolvedPrevSHA: resolvedPrevSHA,
+		branch:          branch,
+		mergeBase:       mergeBase,
+		dirtyFiles:      dirtyFiles,
+		dirty:           len(dirtyFiles) > 0,
+	}, nil
+}
+
+func runSweepPreChecksAndTests(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	gitState sweepGitState,
+	effectiveBase string,
+	opts SweepOptions,
+	testTimeout int,
+) ([]checks.CheckResult, *TestRunResult, bool, error) {
+	var (
+		checkList []checks.CheckResult
+		err       error
+	)
+	if opts.SkipChecks {
+		checkList = []checks.CheckResult{}
+	} else {
+		checkList, err = runPreSweepChecks(
+			ctx,
+			root,
+			cfg,
+			gitState.branch,
+			effectiveBase,
+			gitState.dirty,
+			gitState.dirtyFiles,
+			opts.AllowProtected,
+			opts.DiskUsageFn,
+			false,
+			nil,
+		)
+		if err != nil {
+			return nil, nil, false, err
+		}
+	}
+
+	var testResult *TestRunResult
+	if opts.RunTests {
+		var testCheck checks.CheckResult
+		testResult, testCheck, err = runOptInTests(ctx, root, cfg, opts.TestCmd, testTimeout)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		checkList = append(checkList, testCheck)
+	}
+
+	return checkList, testResult, !checks.HasFailures(checkList), nil
+}
+
+func collectRangeDiff(
+	ctx context.Context,
+	gitToplevel string,
+	diffRange string,
+	scope string,
+	repoSubpath string,
+	exemptPatterns []string,
+	caseInsensitive bool,
+	listLabel string,
+	statLabel string,
+	diffLabel string,
+) (sweepRangeDiff, error) {
+	nsRes, nsErr := gitutil.RunGit(
+		ctx,
+		gitToplevel,
+		"-c", "core.quotepath=false",
+		"diff",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--no-color",
+		"--name-status",
+		"-z",
+		diffRange,
+		"--",
+		scope,
+	)
+	if nsErr != nil {
+		return sweepRangeDiff{}, &SweepPrepError{
+			Msg: fmt.Sprintf("unable to list %s: %s", listLabel, prescreens.FormatGitErrDetail(nsErr, nsRes.Stderr)),
+			Err: nsErr,
+		}
+	}
+
+	reviewable, exempt, exemptGitPaths := parseDiffNameStatusZ(
+		nsRes.Stdout,
+		repoSubpath,
+		exemptPatterns,
+		caseInsensitive,
+	)
+	out := sweepRangeDiff{
+		reviewable: reviewable,
+		exempt:     exempt,
+	}
+	if len(reviewable) == 0 {
+		return out, nil
+	}
+
+	pathspecs := make([]string, 0, 2+len(exemptGitPaths))
+	pathspecs = append(pathspecs, "--", scope)
+	for _, p := range exemptGitPaths {
+		pathspecs = append(pathspecs, ":(exclude,literal)"+p)
+	}
+
+	statArgs := append([]string{
+		"-c", "core.quotepath=false",
+		"diff",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--no-color",
+		"--stat",
+		diffRange,
+	}, pathspecs...)
+	statRes, statErr := gitutil.RunGit(ctx, gitToplevel, statArgs...)
+	if statErr != nil {
+		return sweepRangeDiff{}, &SweepPrepError{
+			Msg: fmt.Sprintf("unable to generate %s: %s", statLabel, prescreens.FormatGitErrDetail(statErr, statRes.Stderr)),
+			Err: statErr,
+		}
+	}
+	out.diffStat = strings.TrimRight(statRes.Stdout, "\r\n")
+
+	diffArgs := append([]string{
+		"-c", "core.quotepath=false",
+		"diff",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--no-color",
+		"--src-prefix=a/",
+		"--dst-prefix=b/",
+		diffRange,
+	}, pathspecs...)
+	diffRes, diffErr := gitutil.RunGit(ctx, gitToplevel, diffArgs...)
+	if diffErr != nil {
+		return sweepRangeDiff{}, &SweepPrepError{
+			Msg: fmt.Sprintf("unable to generate %s: %s", diffLabel, prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
+			Err: diffErr,
+		}
+	}
+	out.diffText = diffRes.Stdout
+	out.diffBytes = len(out.diffText)
+	return out, nil
+}
+
+func collectSweepDiffs(
+	ctx context.Context,
+	gitToplevel string,
+	scope string,
+	repoSubpath string,
+	exemptPatterns []string,
+	caseInsensitive bool,
+	gitState sweepGitState,
+) (sweepCollectedDiffs, error) {
+	mainDiff, err := collectRangeDiff(
+		ctx,
+		gitToplevel,
+		gitState.baseSHA+".."+gitState.headSHA,
+		scope,
+		repoSubpath,
+		exemptPatterns,
+		caseInsensitive,
+		"changed files",
+		"diff stat",
+		"frozen diff",
+	)
 	if err != nil {
-		return "", &SweepPrepError{Msg: fmt.Sprintf("unable to resolve output path %s: %v", rawOut, err), Err: err}
+		return sweepCollectedDiffs{}, err
 	}
-	cwdResolved, err := fsutil.ResolvePathStrictCycles(cwd)
-	if err != nil {
-		return "", &SweepPrepError{Msg: fmt.Sprintf("unable to resolve output path %s: %v", rawOut, err), Err: err}
+
+	collected := sweepCollectedDiffs{
+		reviewableFiles: mainDiff.reviewable,
+		exemptFiles:     mainDiff.exempt,
+		diffStat:        mainDiff.diffStat,
+		diffText:        mainDiff.diffText,
+		diffBytes:       mainDiff.diffBytes,
+		zeroChangeExit:  len(mainDiff.reviewable) == 0,
 	}
-	cwdResolved = stripWinExtendedPrefix(cwdResolved)
 
-	current, initialParts := splitWalkAnchor(rawOut, cwdResolved)
-	pending := make([]string, len(initialParts))
-	copy(pending, initialParts)
-	symlinkHops := 0
+	if gitState.resolvedPrevSHA != nil {
+		incDiff, incErr := collectRangeDiff(
+			ctx,
+			gitToplevel,
+			*gitState.resolvedPrevSHA+".."+gitState.headSHA,
+			scope,
+			repoSubpath,
+			exemptPatterns,
+			caseInsensitive,
+			"incremental changed files",
+			"incremental diff stat",
+			"incremental diff",
+		)
+		if incErr != nil {
+			return sweepCollectedDiffs{}, incErr
+		}
+		collected.incrementalDiffStat = incDiff.diffStat
+		collected.incrementalDiffText = incDiff.diffText
+		collected.incrementalDiffBytes = incDiff.diffBytes
+	}
 
-	for len(pending) > 0 {
-		part := pending[0]
-		pending = pending[1:]
-		if part == "" || part == "." {
-			continue
-		}
-		if part == ".." {
-			curSt, statErr := os.Stat(current)
-			if statErr != nil {
-				if errors.Is(statErr, os.ErrNotExist) || isNotDirError(statErr) {
-					return "", &SweepPrepError{
-						Msg: fmt.Sprintf("cannot traverse parent '..' from non-directory path: %s", current),
-						Err: statErr,
-					}
-				}
-				return "", &SweepPrepError{
-					Msg: fmt.Sprintf("unable to inspect output path %s: %v", current, statErr),
-					Err: statErr,
-				}
-			}
-			if !curSt.IsDir() {
-				return "", &SweepPrepError{
-					Msg: fmt.Sprintf("cannot traverse parent '..' from non-directory path: %s", current),
-				}
-			}
-			current = filepath.Dir(current)
-			continue
-		}
+	return collected, nil
+}
 
-		curSt, statErr := os.Stat(current)
-		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-			if isNotDirError(statErr) {
-				return "", &SweepPrepError{
-					Msg: fmt.Sprintf("path component is not a directory: %s", current),
-					Err: statErr,
-				}
-			}
-			return "", &SweepPrepError{
-				Msg: fmt.Sprintf("unable to inspect output path %s: %v", current, statErr),
-				Err: statErr,
-			}
-		}
-		if statErr == nil && !curSt.IsDir() {
-			return "", &SweepPrepError{
-				Msg: fmt.Sprintf("path component is not a directory: %s", current),
-			}
-		}
+func runSweepPrescreensAndAudits(
+	root string,
+	cfg *config.Config,
+	repoSubpath string,
+	caseInsensitive bool,
+	exemptPatterns []string,
+	diffs sweepCollectedDiffs,
+	checkList []checks.CheckResult,
+	ok bool,
+	opts SweepOptions,
+	includePrescreens bool,
+) (sweepAuditResult, error) {
+	reviewablePaths := collectReviewablePaths(diffs.reviewableFiles, exemptPatterns)
 
-		candidate := filepath.Join(current, part)
-		isLink, linkErr := fsutil.IsSymlinkOrJunction(candidate)
-		if linkErr != nil {
-			return "", &SweepPrepError{
-				Msg: fmt.Sprintf("unable to inspect output path %s: %v", candidate, linkErr),
-				Err: linkErr,
-			}
-		}
+	securityAuditEnabled := cfg.Bar.SecurityAudit
+	performanceAuditEnabled := cfg.Bar.PerformanceAudit
 
-		insideRepo := findRepoAncestor(current, resolvedRepo) != ""
-		isFinalLeaf := true
-		for _, rem := range pending {
-			if rem != "" && rem != "." {
-				isFinalLeaf = false
+	securityTriggers := []skills.SecurityTrigger{}
+	surfacePerfTriggers := []skills.PerformanceTrigger{}
+	if len(diffs.reviewableFiles) > 0 && (securityAuditEnabled || performanceAuditEnabled) {
+		securityTriggers, surfacePerfTriggers = skills.DetectAuditSurfaces(
+			reviewablePaths,
+			diffs.diffText,
+			skills.AuditSurfaceOptions{
+				RepoSubpath:        repoSubpath,
+				IncludeSecurity:    securityAuditEnabled,
+				IncludePerformance: performanceAuditEnabled,
+			},
+		)
+	}
+	securityAuditRequired := len(securityTriggers) > 0
+
+	prescreenFindings := []prescreens.PrescreenFinding{}
+	perfPrescreenFindings := []prescreens.PrescreenFinding{}
+	runPrescreens := !opts.SkipChecks && includePrescreens && !diffs.zeroChangeExit
+	wantDiffSimplify := opts.Simplify || (!diffs.zeroChangeExit && cfg.Simplify.AutoSweep && len(reviewablePaths) > 0)
+	fuseDedupAndSimplify := runPrescreens && cfg.Simplify.DedupPrescreen && wantDiffSimplify
+
+	var (
+		fusedSimplifyReport *simplify.SimplifyReport
+		fusedSimplifyRan    bool
+	)
+	if fuseDedupAndSimplify {
+		var (
+			fusedDedupFindings []prescreens.PrescreenFinding
+			err                error
+		)
+		fusedSimplifyReport, fusedDedupFindings, err = runSimplifyAnalysisWithDiffPrescreen(
+			root,
+			simplify.ScopeDiff,
+			reviewablePaths,
+			cfg,
+			caseInsensitive,
+			&prescreens.DiffDedupFusionOptions{
+				DiffText:               diffs.diffText,
+				RepoSubpath:            repoSubpath,
+				CaseInsensitiveSubpath: caseInsensitive,
+			},
+		)
+		if err != nil {
+			return sweepAuditResult{}, err
+		}
+		fusedSimplifyRan = true
+
+		psReport := runSweepPrescreensWithDedup(root, diffs.diffText, diffs.reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg, false)
+		dedupCheck := prescreens.AdvisoryDedupPrescreenCheck(fusedDedupFindings)
+		replaced := false
+		for i := range psReport.Checks {
+			if psReport.Checks[i].Name == "dedup_prescreen" {
+				psReport.Checks[i] = dedupCheck
+				replaced = true
 				break
 			}
 		}
-
-		if isLink {
-			if insideRepo {
-				return "", &SweepPrepError{
-					Msg: fmt.Sprintf("refusing to traverse or write through symlink inside repository: %s", candidate),
-				}
-			}
-			if isFinalLeaf {
-				return "", &SweepPrepError{
-					Msg: fmt.Sprintf("refusing to write bundle through symlink: %s", candidate),
-				}
-			}
-
-			linkSt, lerr := os.Stat(candidate)
-			if lerr != nil {
-				if isSymlinkLoopErr(lerr) {
-					return "", &SweepPrepError{
-						Msg: fmt.Sprintf("symlink loop detected in output path: %s", outPath),
-						Err: lerr,
-					}
-				}
-				if errors.Is(lerr, os.ErrNotExist) || isNotDirError(lerr) {
-					return "", &SweepPrepError{
-						Msg: fmt.Sprintf("refusing to traverse dangling or non-directory symlink: %s", candidate),
-						Err: lerr,
-					}
-				}
-				return "", &SweepPrepError{
-					Msg: fmt.Sprintf("unable to inspect symlink %s: %v", candidate, lerr),
-					Err: lerr,
-				}
-			}
-			if !linkSt.IsDir() {
-				return "", &SweepPrepError{
-					Msg: fmt.Sprintf("refusing to traverse dangling or non-directory symlink: %s", candidate),
-				}
-			}
-
-			symlinkHops++
-			if symlinkHops > maxSymlinkHops {
-				return "", &SweepPrepError{
-					Msg: fmt.Sprintf("symlink loop detected in output path: %s", outPath),
-				}
-			}
-
-			rawTarget, rerr := os.Readlink(candidate)
-			if rerr != nil {
-				return "", &SweepPrepError{
-					Msg: fmt.Sprintf("unable to resolve symlink %s: %v", candidate, rerr),
-					Err: rerr,
-				}
-			}
-			rawTarget = stripWinExtendedPrefix(rawTarget)
-			targetBase, targetParts := splitWalkAnchor(rawTarget, current)
-			current = targetBase
-			nextPending := make([]string, 0, len(targetParts)+len(pending))
-			nextPending = append(nextPending, targetParts...)
-			nextPending = append(nextPending, pending...)
-			pending = nextPending
-			continue
+		if !replaced {
+			psReport.Checks = append(psReport.Checks, dedupCheck)
 		}
+		prescreenFindings = append(psReport.Findings, fusedDedupFindings...)
+		perfPrescreenFindings = psReport.PerfFindings
+		checkList = append(checkList, psReport.Checks...)
+		ok = !checks.HasFailures(checkList)
+	} else if runPrescreens {
+		psReport := runSweepPrescreens(root, diffs.diffText, diffs.reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg)
+		prescreenFindings = psReport.Findings
+		perfPrescreenFindings = psReport.PerfFindings
+		checkList = append(checkList, psReport.Checks...)
+		ok = !checks.HasFailures(checkList)
+	}
 
-		if resolved, rerr := filepath.EvalSymlinks(candidate); rerr == nil {
-			current = stripWinExtendedPrefix(resolved)
-		} else {
-			current = candidate
+	performanceTriggers, performanceAuditRequired, performanceDomains := resolvePerformanceTriggersAndDomains(
+		performanceAuditEnabled,
+		len(diffs.reviewableFiles) > 0,
+		surfacePerfTriggers,
+		perfPrescreenFindings,
+	)
+
+	return sweepAuditResult{
+		reviewablePaths:          reviewablePaths,
+		securityAuditEnabled:     securityAuditEnabled,
+		performanceAuditEnabled:  performanceAuditEnabled,
+		securityTriggers:         securityTriggers,
+		securityAuditRequired:    securityAuditRequired,
+		performanceTriggers:      performanceTriggers,
+		performanceAuditRequired: performanceAuditRequired,
+		performanceDomains:       performanceDomains,
+		prescreenFindings:        prescreenFindings,
+		checkList:                checkList,
+		ok:                       ok,
+		fusedSimplifyReport:      fusedSimplifyReport,
+		fusedSimplifyRan:         fusedSimplifyRan,
+	}, nil
+}
+
+func runSweepSimplifyPhase(
+	root string,
+	cfg *config.Config,
+	caseInsensitive bool,
+	zeroChangeExit bool,
+	audit sweepAuditResult,
+	opts SweepOptions,
+) (sweepSimplifyResult, error) {
+	res := sweepSimplifyResult{
+		enabled:  cfg.Simplify.AutoSweep || opts.Simplify,
+		triggers: []string{},
+	}
+	if !opts.Simplify && (zeroChangeExit || !cfg.Simplify.AutoSweep || len(audit.reviewablePaths) == 0) {
+		return res, nil
+	}
+
+	var (
+		report *simplify.SimplifyReport
+		err    error
+	)
+	if audit.fusedSimplifyRan {
+		report = audit.fusedSimplifyReport
+	} else {
+		report, err = runSimplifyAnalysis(root, simplify.ScopeDiff, audit.reviewablePaths, cfg, caseInsensitive)
+		if err != nil {
+			return sweepSimplifyResult{}, err
 		}
 	}
 
-	isLink, linkErr := fsutil.IsSymlinkOrJunction(current)
-	if linkErr != nil {
-		return "", &SweepPrepError{
-			Msg: fmt.Sprintf("unable to inspect output path %s: %v", current, linkErr),
-			Err: linkErr,
+	triggers, triggerFiles := collectSimplifyTriggers(report, audit.prescreenFindings)
+	if opts.Simplify {
+		if len(triggers) == 0 {
+			triggers = []string{"explicit --simplify flag"}
 		}
-	}
-	if isLink {
-		return "", &SweepPrepError{Msg: fmt.Sprintf("refusing to write bundle through symlink: %s", current)}
-	}
-	if info, lerr := os.Lstat(current); lerr == nil {
-		if info.IsDir() {
-			return "", &SweepPrepError{Msg: fmt.Sprintf("output path must be a regular file, not a directory: %s", current)}
-		}
-		if !info.Mode().IsRegular() {
-			return "", &SweepPrepError{Msg: fmt.Sprintf("output path must be a regular file: %s", current)}
-		}
-	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return "", &SweepPrepError{
-			Msg: fmt.Sprintf("unable to inspect output path %s: %v", current, lerr),
-			Err: lerr,
-		}
+		res.required = true
+		res.triggers = triggers
+		res.triggerFiles = triggerFiles
+		res.scope = simplify.ScopeDiff
+		res.report = report
+		return res, nil
 	}
 
-	if matchedAnc := findRepoAncestor(current, resolvedRepo); matchedAnc != "" {
-		rel, rerr := filepath.Rel(matchedAnc, current)
-		if rerr != nil {
-			return "", &SweepPrepError{Msg: fmt.Sprintf("unable to write bundle to %s: %v", current, rerr), Err: rerr}
+	res.triggers = triggers
+	res.triggerFiles = triggerFiles
+	if len(triggers) > 0 {
+		res.required = true
+		res.scope = simplify.ScopeDiff
+		res.report = report
+	}
+	return res, nil
+}
+
+func routeSweepSpecialistsPhase(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	skillsHome string,
+	effectiveBase string,
+	audit sweepAuditResult,
+	simp sweepSimplifyResult,
+	opts SweepOptions,
+) (*skills.DiffSkillRouting, *skills.RepoContextPacket, error) {
+	liveCtx, ctxErr := skills.InspectRepoContext(ctx, root, cfg, skills.TailorContextOptions{})
+	if ctxErr != nil {
+		return nil, nil, ctxErr
+	}
+	inventory, serr := skills.DiscoverSkills(ctx, skills.DiscoverOptions{
+		RepoRoot:       root,
+		HomeDir:        skillsHome,
+		IncludeManaged: false,
+	})
+	if serr != nil {
+		return nil, nil, serr
+	}
+	if opts.Simplify {
+		routing, err := routeSimplifySpecialists(
+			audit.reviewablePaths,
+			inventory,
+			root,
+			cfg,
+			liveCtx,
+			skills.String(effectiveBase),
+			skillsHome,
+			opts.CacheDirOverride,
+			opts.Now,
+			nil,
+		)
+		if err != nil {
+			return nil, nil, err
 		}
-		current = filepath.Join(resolvedRepo, rel)
-		contained, cerr := fsutil.EnsureContained(resolvedRepo, current)
-		if cerr != nil {
-			return "", &SweepPrepError{Msg: cerr.Error(), Err: cerr}
-		}
-		current = contained
-		relInRoot, rerr := filepath.Rel(resolvedRepo, current)
-		if rerr != nil {
-			return "", &SweepPrepError{Msg: fmt.Sprintf("unable to write bundle to %s: %v", current, rerr), Err: rerr}
-		}
-		if werr := fsutil.WriteFileAtomicInRoot(resolvedRepo, relInRoot, []byte(bundleMarkdown), 0o644); werr != nil {
-			return "", &SweepPrepError{Msg: fmt.Sprintf("unable to write bundle to %s: %v", current, werr), Err: werr}
-		}
-		return current, nil
+		return routing, liveCtx, nil
 	}
 
-	if werr := fsutil.WriteFileAtomic(current, []byte(bundleMarkdown), 0o600); werr != nil {
-		return "", &SweepPrepError{Msg: fmt.Sprintf("unable to write bundle to %s: %v", current, werr), Err: werr}
+	secFiles := uniqueSecurityTriggerPaths(audit.securityTriggers)
+	perfFiles := sortedUniquePerfTriggerPaths(audit.performanceTriggers)
+	var simpFiles []string
+	if simp.required {
+		simpFiles = prescreens.RedactStringSlice(simp.triggerFiles)
 	}
-	return current, nil
+	routing, merr := skills.MatchSkillsFromPaths(audit.reviewablePaths, inventory, skills.MatchFromPathsOptions{
+		SecuritySensitive:    audit.securityAuditRequired,
+		SecurityFiles:        secFiles,
+		PerformanceSensitive: audit.performanceAuditRequired,
+		PerformanceFiles:     perfFiles,
+		SimplifySensitive:    simp.required,
+		SimplifyFiles:        simpFiles,
+		IncludeCodeReview:    skills.Bool(true),
+		IncludeGitWorkflow:   cfg.OrchestrationMode != "single-agent",
+		IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
+		Limit:                3,
+		BaseRef:              skills.String(effectiveBase),
+		RepoRoot:             root,
+		Config:               cfg,
+		ContextPacket:        liveCtx,
+		CacheDirOverride:     opts.CacheDirOverride,
+		Now:                  opts.Now,
+		HomeDir:              skillsHome,
+	})
+	if merr != nil {
+		return nil, nil, merr
+	}
+	return &routing, liveCtx, nil
 }
 
 // PrepareSweep runs folded pre-sweep checks, diff-scoped static pre-screens,
@@ -2569,24 +2828,16 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		return nil, err
 	}
 
-	resolvedCfg, err := config.ResolveWithSources(ctx, rootPre, config.LoadOptions{
-		HomeDir: resolvedHome,
-	})
+	cfg, err := loadSweepConfig(ctx, rootPre, resolvedHome)
 	if err != nil {
 		return nil, err
-	}
-	cfg := resolvedCfg.Config
-	if cfg.Mode == config.ModeExcluded {
-		return nil, &SweepPrepError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
 	}
 
 	root, gitToplevel, repoSubpath, scope, err := resolveRepoAndGitRoot(ctx, rootPre)
 	if err != nil {
 		return nil, err
 	}
-	caseInsensitive := isGitIgnorecase(ctx, gitToplevel)
+	caseInsensitive := checkbar.IsGitIgnorecase(ctx, gitToplevel)
 
 	rawBase := cfg.Git.DefaultBranch
 	if opts.BaseRef != nil {
@@ -2597,424 +2848,39 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		return nil, err
 	}
 
-	headRes, headErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-	headSHA := strings.TrimSpace(headRes.Stdout)
-	if headErr != nil || headSHA == "" {
-		return nil, &SweepPrepError{Msg: "HEAD has no commits yet", Err: headErr}
-	}
-	if !oidHexRE.MatchString(headSHA) {
-		return nil, &SweepPrepError{Msg: fmt.Sprintf("unexpected HEAD commit OID: %s", checkbar.PythonReprString(headSHA))}
+	gitState, err := resolveSweepGitState(ctx, gitToplevel, scope, repoSubpath, caseInsensitive, effectiveBase, opts.PrevSHA)
+	if err != nil {
+		return nil, err
 	}
 
-	baseRes, baseErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", effectiveBase+"^{commit}")
-	baseSHA := strings.TrimSpace(baseRes.Stdout)
-	if baseErr != nil || baseSHA == "" {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("base ref %s could not be resolved; pass --base <ref>", checkbar.PythonReprString(effectiveBase)),
-			Err: baseErr,
-		}
-	}
-	if !oidHexRE.MatchString(baseSHA) {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unexpected base commit OID for %s: %s", checkbar.PythonReprString(effectiveBase), checkbar.PythonReprString(baseSHA)),
-		}
-	}
-
-	var resolvedPrevSHA *string
-	if opts.PrevSHA != nil {
-		validatedPrev, perr := validateBaseRef(*opts.PrevSHA, "prev sha")
-		if perr != nil {
-			return nil, perr
-		}
-		prevRes, prevErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", validatedPrev+"^{commit}")
-		prevOID := strings.TrimSpace(prevRes.Stdout)
-		if prevErr != nil || prevOID == "" {
-			return nil, &SweepPrepError{
-				Msg: fmt.Sprintf("prev ref %s could not be resolved to a commit", checkbar.PythonReprString(validatedPrev)),
-				Err: prevErr,
-			}
-		}
-		if !oidHexRE.MatchString(prevOID) {
-			return nil, &SweepPrepError{
-				Msg: fmt.Sprintf("unexpected prev commit OID for %s: %s", checkbar.PythonReprString(validatedPrev), checkbar.PythonReprString(prevOID)),
-			}
-		}
-		resolvedPrevSHA = &prevOID
-	}
-
-	branchRes, branchErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--abbrev-ref", "HEAD")
-	branch := "HEAD"
-	if branchErr == nil {
-		if b := strings.TrimSpace(branchRes.Stdout); b != "" {
-			branch = b
-		}
-	}
-
-	var mergeBase *string
-	mbRes, mbErr := gitutil.RunGit(ctx, gitToplevel, "merge-base", baseSHA, headSHA)
-	if mbErr == nil {
-		mbText := strings.TrimSpace(mbRes.Stdout)
-		if oidHexRE.MatchString(mbText) {
-			mergeBase = &mbText
-		}
-	}
-
-	statusRes, statusErr := gitutil.RunGit(
-		ctx,
-		gitToplevel,
-		"-c", "core.quotepath=false",
-		"status",
-		"--porcelain",
-		"-z",
-		"--",
-		scope,
-	)
-	if statusErr != nil {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
-			Err: statusErr,
-		}
-	}
-	dirtyFiles := parsePorcelainZ(statusRes.Stdout, repoSubpath, caseInsensitive)
-	dirty := len(dirtyFiles) > 0
-
-	var checkList []checks.CheckResult
-	if opts.SkipChecks {
-		checkList = []checks.CheckResult{}
-	} else {
-		checkList, err = runPreSweepChecks(
-			ctx,
-			root,
-			cfg,
-			branch,
-			effectiveBase,
-			dirty,
-			dirtyFiles,
-			opts.AllowProtected,
-			opts.DiskUsageFn,
-			false,
-			nil,
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	var testResult *TestRunResult
-	if opts.RunTests {
-		var testCheck checks.CheckResult
-		testResult, testCheck, err = runOptInTests(ctx, root, cfg, opts.TestCmd, testTimeout)
-		if err != nil {
-			return nil, err
-		}
-		checkList = append(checkList, testCheck)
-	}
-
-	ok := !checks.HasFailures(checkList)
-
-	diffRange := baseSHA + ".." + headSHA
-	nsRes, nsErr := gitutil.RunGit(
-		ctx,
-		gitToplevel,
-		"-c", "core.quotepath=false",
-		"diff",
-		"--no-ext-diff",
-		"--no-textconv",
-		"--no-color",
-		"--name-status",
-		"-z",
-		diffRange,
-		"--",
-		scope,
-	)
-	if nsErr != nil {
-		return nil, &SweepPrepError{
-			Msg: fmt.Sprintf("unable to list changed files: %s", prescreens.FormatGitErrDetail(nsErr, nsRes.Stderr)),
-			Err: nsErr,
-		}
+	checkList, testResult, ok, err := runSweepPreChecksAndTests(ctx, root, cfg, gitState, effectiveBase, opts, testTimeout)
+	if err != nil {
+		return nil, err
 	}
 
 	exemptPatterns := prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
-	reviewableFiles, exemptFiles, exemptGitPaths := parseDiffNameStatusZ(
-		nsRes.Stdout,
-		repoSubpath,
-		exemptPatterns,
-		caseInsensitive,
-	)
-
-	var (
-		diffStat       string
-		diffText       string
-		diffBytes      int
-		zeroChangeExit bool
-	)
-	if len(reviewableFiles) == 0 {
-		zeroChangeExit = true
-	} else {
-		pathspecs := make([]string, 0, 2+len(exemptGitPaths))
-		pathspecs = append(pathspecs, "--", scope)
-		for _, p := range exemptGitPaths {
-			pathspecs = append(pathspecs, ":(exclude,literal)"+p)
-		}
-
-		statArgs := append([]string{
-			"-c", "core.quotepath=false",
-			"diff",
-			"--no-ext-diff",
-			"--no-textconv",
-			"--no-color",
-			"--stat",
-			diffRange,
-		}, pathspecs...)
-		statRes, statErr := gitutil.RunGit(ctx, gitToplevel, statArgs...)
-		if statErr != nil {
-			return nil, &SweepPrepError{
-				Msg: fmt.Sprintf("unable to generate diff stat: %s", prescreens.FormatGitErrDetail(statErr, statRes.Stderr)),
-				Err: statErr,
-			}
-		}
-		diffStat = strings.TrimRight(statRes.Stdout, "\r\n")
-
-		diffArgs := append([]string{
-			"-c", "core.quotepath=false",
-			"diff",
-			"--no-ext-diff",
-			"--no-textconv",
-			"--no-color",
-			"--src-prefix=a/",
-			"--dst-prefix=b/",
-			diffRange,
-		}, pathspecs...)
-		diffRes, diffErr := gitutil.RunGit(ctx, gitToplevel, diffArgs...)
-		if diffErr != nil {
-			return nil, &SweepPrepError{
-				Msg: fmt.Sprintf("unable to generate frozen diff: %s", prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
-				Err: diffErr,
-			}
-		}
-		diffText = diffRes.Stdout
-		diffBytes = len(diffText)
+	diffs, err := collectSweepDiffs(ctx, gitToplevel, scope, repoSubpath, exemptPatterns, caseInsensitive, gitState)
+	if err != nil {
+		return nil, err
 	}
 
-	var (
-		incrementalDiffStat  string
-		incrementalDiffText  string
-		incrementalDiffBytes int
-	)
-	if resolvedPrevSHA != nil {
-		incRange := *resolvedPrevSHA + ".." + headSHA
-		incNSRes, incNSErr := gitutil.RunGit(
-			ctx,
-			gitToplevel,
-			"-c", "core.quotepath=false",
-			"diff",
-			"--no-ext-diff",
-			"--no-textconv",
-			"--no-color",
-			"--name-status",
-			"-z",
-			incRange,
-			"--",
-			scope,
-		)
-		if incNSErr != nil {
-			return nil, &SweepPrepError{
-				Msg: fmt.Sprintf("unable to list incremental changed files: %s", prescreens.FormatGitErrDetail(incNSErr, incNSRes.Stderr)),
-				Err: incNSErr,
-			}
-		}
-		incReviewable, _, incExemptGitPaths := parseDiffNameStatusZ(
-			incNSRes.Stdout,
-			repoSubpath,
-			exemptPatterns,
-			caseInsensitive,
-		)
-		if len(incReviewable) > 0 {
-			incPathspecs := make([]string, 0, 2+len(incExemptGitPaths))
-			incPathspecs = append(incPathspecs, "--", scope)
-			for _, p := range incExemptGitPaths {
-				incPathspecs = append(incPathspecs, ":(exclude,literal)"+p)
-			}
-
-			incStatArgs := append([]string{
-				"-c", "core.quotepath=false",
-				"diff",
-				"--no-ext-diff",
-				"--no-textconv",
-				"--no-color",
-				"--stat",
-				incRange,
-			}, incPathspecs...)
-			incStatRes, incStatErr := gitutil.RunGit(ctx, gitToplevel, incStatArgs...)
-			if incStatErr != nil {
-				return nil, &SweepPrepError{
-					Msg: fmt.Sprintf("unable to generate incremental diff stat: %s", prescreens.FormatGitErrDetail(incStatErr, incStatRes.Stderr)),
-					Err: incStatErr,
-				}
-			}
-			incrementalDiffStat = strings.TrimRight(incStatRes.Stdout, "\r\n")
-
-			incDiffArgs := append([]string{
-				"-c", "core.quotepath=false",
-				"diff",
-				"--no-ext-diff",
-				"--no-textconv",
-				"--no-color",
-				"--src-prefix=a/",
-				"--dst-prefix=b/",
-				incRange,
-			}, incPathspecs...)
-			incDiffRes, incDiffErr := gitutil.RunGit(ctx, gitToplevel, incDiffArgs...)
-			if incDiffErr != nil {
-				return nil, &SweepPrepError{
-					Msg: fmt.Sprintf("unable to generate incremental diff: %s", prescreens.FormatGitErrDetail(incDiffErr, incDiffRes.Stderr)),
-					Err: incDiffErr,
-				}
-			}
-			incrementalDiffText = incDiffRes.Stdout
-			incrementalDiffBytes = len(incrementalDiffText)
-		}
-	}
-
-	reviewablePaths := make([]string, 0, len(reviewableFiles))
-	seenReviewable := make(map[string]bool)
-	for _, cf := range reviewableFiles {
-		if cf.Path != "" && !seenReviewable[cf.Path] {
-			seenReviewable[cf.Path] = true
-			reviewablePaths = append(reviewablePaths, cf.Path)
-		}
-		if cf.OldPath != nil && *cf.OldPath != "" &&
-			!prescreens.IsPathExempt(*cf.OldPath, exemptPatterns) &&
-			!seenReviewable[*cf.OldPath] {
-			seenReviewable[*cf.OldPath] = true
-			reviewablePaths = append(reviewablePaths, *cf.OldPath)
-		}
-	}
-
-	securityAuditEnabled := cfg.Bar.SecurityAudit
-	performanceAuditEnabled := cfg.Bar.PerformanceAudit
-
-	securityTriggers := []skills.SecurityTrigger{}
-	surfacePerfTriggers := []skills.PerformanceTrigger{}
-	if len(reviewableFiles) > 0 && (securityAuditEnabled || performanceAuditEnabled) {
-		securityTriggers, surfacePerfTriggers = skills.DetectAuditSurfaces(
-			reviewablePaths,
-			diffText,
-			skills.AuditSurfaceOptions{
-				RepoSubpath:        repoSubpath,
-				IncludeSecurity:    securityAuditEnabled,
-				IncludePerformance: performanceAuditEnabled,
-			},
-		)
-	}
-	securityAuditRequired := len(securityTriggers) > 0
-
-	prescreenFindings := []prescreens.PrescreenFinding{}
-	perfPrescreenFindings := []prescreens.PrescreenFinding{}
-	runPrescreens := !opts.SkipChecks && includePrescreens && !zeroChangeExit
-	wantDiffSimplify := opts.Simplify || (!zeroChangeExit && cfg.Simplify.AutoSweep && len(reviewablePaths) > 0)
-	fuseDedupAndSimplify := runPrescreens && cfg.Simplify.DedupPrescreen && wantDiffSimplify
-
-	var (
-		fusedSimplifyReport *simplify.SimplifyReport
-		fusedSimplifyRan    bool
-	)
-	if fuseDedupAndSimplify {
-		var fusedDedupFindings []prescreens.PrescreenFinding
-		fusedSimplifyReport, fusedDedupFindings, err = runSimplifyAnalysisWithDiffPrescreen(
-			root,
-			simplify.ScopeDiff,
-			reviewablePaths,
-			cfg,
-			caseInsensitive,
-			&prescreens.DiffDedupFusionOptions{
-				DiffText:               diffText,
-				RepoSubpath:            repoSubpath,
-				CaseInsensitiveSubpath: caseInsensitive,
-			},
-		)
-		if err != nil {
-			return nil, err
-		}
-		fusedSimplifyRan = true
-
-		psReport := runSweepPrescreensWithDedup(root, diffText, reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg, false)
-		dedupCheck := prescreens.AdvisoryDedupPrescreenCheck(fusedDedupFindings)
-		replaced := false
-		for i := range psReport.Checks {
-			if psReport.Checks[i].Name == "dedup_prescreen" {
-				psReport.Checks[i] = dedupCheck
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			psReport.Checks = append(psReport.Checks, dedupCheck)
-		}
-		prescreenFindings = append(psReport.Findings, fusedDedupFindings...)
-		perfPrescreenFindings = psReport.PerfFindings
-		checkList = append(checkList, psReport.Checks...)
-		ok = !checks.HasFailures(checkList)
-	} else if runPrescreens {
-		psReport := runSweepPrescreens(root, diffText, reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg)
-		prescreenFindings = psReport.Findings
-		perfPrescreenFindings = psReport.PerfFindings
-		checkList = append(checkList, psReport.Checks...)
-		ok = !checks.HasFailures(checkList)
-	}
-
-	performanceTriggers := []skills.PerformanceTrigger{}
-	if performanceAuditEnabled && len(reviewableFiles) > 0 {
-		var prescreenPerfTriggers []skills.PerformanceTrigger
-		if len(perfPrescreenFindings) > 0 {
-			perfByPath := make(map[string][]string)
-			for _, pf := range perfPrescreenFindings {
-				loc := pf.Path
-				if pf.Line != nil {
-					loc = fmt.Sprintf("%s:%d", pf.Path, *pf.Line)
-				}
-				reason := fmt.Sprintf("perf_prescreen [%s] at %s: %s", pf.RuleID, loc, pf.Summary)
-				bucket := perfByPath[pf.Path]
-				if !containsString(bucket, reason) {
-					perfByPath[pf.Path] = append(bucket, reason)
-				}
-			}
-			paths := make([]string, 0, len(perfByPath))
-			for p := range perfByPath {
-				paths = append(paths, p)
-			}
-			sort.Strings(paths)
-			for _, p := range paths {
-				prescreenPerfTriggers = append(prescreenPerfTriggers, skills.PerformanceTrigger{
-					Category: "perf_prescreen",
-					Path:     p,
-					Reasons:  perfByPath[p],
-				})
-			}
-		}
-		performanceTriggers = mergePerformanceTriggers(surfacePerfTriggers, prescreenPerfTriggers)
-	}
-	performanceAuditRequired := len(performanceTriggers) > 0
-
-	performanceDomains := []string{}
-	if performanceAuditRequired {
-		for _, fd := range perfspecs.ResolvePerfFocusDomains(toPerfTriggerInputs(performanceTriggers)) {
-			performanceDomains = append(performanceDomains, fd[0])
-		}
+	audit, err := runSweepPrescreensAndAudits(root, cfg, repoSubpath, caseInsensitive, exemptPatterns, diffs, checkList, ok, opts, includePrescreens)
+	if err != nil {
+		return nil, err
 	}
 
 	// Unconditionally redact matched secrets ONCE after static pre-screens complete,
 	// releasing raw unredacted diff buffers so GC can reclaim them.
-	redactedDiffStat := prescreens.RedactSecretsInText(diffStat)
-	redactedDiffText := prescreens.RedactSecretsInText(diffText)
-	redactedIncStat := prescreens.RedactSecretsInText(incrementalDiffStat)
-	redactedIncText := prescreens.RedactSecretsInText(incrementalDiffText)
-	diffStat = ""
-	diffText = ""
-	incrementalDiffStat = ""
-	incrementalDiffText = ""
-	diffBytes = len(redactedDiffText)
-	incrementalDiffBytes = len(redactedIncText)
+	redactedDiffStat := prescreens.RedactSecretsInText(diffs.diffStat)
+	redactedDiffText := prescreens.RedactSecretsInText(diffs.diffText)
+	redactedIncStat := prescreens.RedactSecretsInText(diffs.incrementalDiffStat)
+	redactedIncText := prescreens.RedactSecretsInText(diffs.incrementalDiffText)
+	diffs.diffStat = ""
+	diffs.diffText = ""
+	diffs.incrementalDiffStat = ""
+	diffs.incrementalDiffText = ""
+	diffBytes := len(redactedDiffText)
+	incrementalDiffBytes := len(redactedIncText)
 
 	diffForAutoRefs := ""
 	if autoRefs && redactedDiffText != "" {
@@ -3023,7 +2889,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	interactionRefs, err := collectInteractionRefs(
 		ctx,
 		gitToplevel,
-		headSHA,
+		gitState.headSHA,
 		scope,
 		repoSubpath,
 		exemptPatterns,
@@ -3036,151 +2902,61 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		return nil, err
 	}
 
-	simplifyEnabled := cfg.Simplify.AutoSweep || opts.Simplify
-	simplifyRequired := false
-	simplifyTriggers := []string{}
-	var simplifyTriggerFiles []string
-	simplifyScope := ""
-	var simplifyReport *simplify.SimplifyReport
-	if opts.Simplify {
-		if fusedSimplifyRan {
-			simplifyReport = fusedSimplifyReport
-		} else {
-			simplifyReport, err = runSimplifyAnalysis(root, simplify.ScopeDiff, reviewablePaths, cfg, caseInsensitive)
-			if err != nil {
-				return nil, err
-			}
-		}
-		simplifyTriggers, simplifyTriggerFiles = collectSimplifyTriggers(simplifyReport, prescreenFindings)
-		if len(simplifyTriggers) == 0 {
-			simplifyTriggers = []string{"explicit --simplify flag"}
-		}
-		simplifyRequired = true
-		simplifyScope = simplify.ScopeDiff
-	} else if !zeroChangeExit && cfg.Simplify.AutoSweep && len(reviewablePaths) > 0 {
-		if fusedSimplifyRan {
-			simplifyReport = fusedSimplifyReport
-		} else {
-			simplifyReport, err = runSimplifyAnalysis(root, simplify.ScopeDiff, reviewablePaths, cfg, caseInsensitive)
-			if err != nil {
-				return nil, err
-			}
-		}
-		simplifyTriggers, simplifyTriggerFiles = collectSimplifyTriggers(simplifyReport, prescreenFindings)
-		if len(simplifyTriggers) > 0 {
-			simplifyRequired = true
-			simplifyScope = simplify.ScopeDiff
-		} else {
-			simplifyReport = nil
-		}
+	simp, err := runSweepSimplifyPhase(root, cfg, caseInsensitive, diffs.zeroChangeExit, audit, opts)
+	if err != nil {
+		return nil, err
 	}
 
 	var (
 		specialistRouting *skills.DiffSkillRouting
 		liveCtx           *skills.RepoContextPacket
 	)
-	if includeSkills && !zeroChangeExit {
-		var ctxErr error
-		liveCtx, ctxErr = skills.InspectRepoContext(ctx, root, cfg, skills.TailorContextOptions{})
-		if ctxErr != nil {
-			return nil, ctxErr
-		}
-		inventory, serr := skills.DiscoverSkills(ctx, skills.DiscoverOptions{
-			RepoRoot:       root,
-			HomeDir:        skillsHome,
-			IncludeManaged: false,
-		})
-		if serr != nil {
-			return nil, serr
-		}
-		if opts.Simplify {
-			specialistRouting, err = routeSimplifySpecialists(
-				reviewablePaths,
-				inventory,
-				root,
-				cfg,
-				liveCtx,
-				skills.String(effectiveBase),
-				skillsHome,
-				opts.CacheDirOverride,
-				opts.Now,
-				nil,
-			)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			secFiles := uniqueSecurityTriggerPaths(securityTriggers)
-			perfFiles := sortedUniquePerfTriggerPaths(performanceTriggers)
-			var simpFiles []string
-			if simplifyRequired {
-				simpFiles = prescreens.RedactStringSlice(simplifyTriggerFiles)
-			}
-			routing, merr := skills.MatchSkillsFromPaths(reviewablePaths, inventory, skills.MatchFromPathsOptions{
-				SecuritySensitive:    securityAuditRequired,
-				SecurityFiles:        secFiles,
-				PerformanceSensitive: performanceAuditRequired,
-				PerformanceFiles:     perfFiles,
-				SimplifySensitive:    simplifyRequired,
-				SimplifyFiles:        simpFiles,
-				IncludeCodeReview:    skills.Bool(true),
-				IncludeGitWorkflow:   cfg.OrchestrationMode != "single-agent",
-				IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
-				Limit:                3,
-				BaseRef:              skills.String(effectiveBase),
-				RepoRoot:             root,
-				Config:               cfg,
-				ContextPacket:        liveCtx,
-				CacheDirOverride:     opts.CacheDirOverride,
-				Now:                  opts.Now,
-				HomeDir:              skillsHome,
-			})
-			if merr != nil {
-				return nil, merr
-			}
-			specialistRouting = &routing
+	if includeSkills && !diffs.zeroChangeExit {
+		specialistRouting, liveCtx, err = routeSweepSpecialistsPhase(ctx, root, cfg, skillsHome, effectiveBase, audit, simp, opts)
+		if err != nil {
+			return nil, err
 		}
 	}
 
 	bundleMarkdown := renderHandoffBundle(HandoffRenderInput{
 		Mode:                     cfg.Mode,
 		Profile:                  cfg.Profile,
-		Branch:                   branch,
+		Branch:                   gitState.branch,
 		BaseRef:                  effectiveBase,
-		BaseSHA:                  baseSHA,
-		HeadSHA:                  headSHA,
-		MergeBase:                mergeBase,
-		Dirty:                    dirty,
-		DirtyFiles:               dirtyFiles,
-		Checks:                   checkList,
+		BaseSHA:                  gitState.baseSHA,
+		HeadSHA:                  gitState.headSHA,
+		MergeBase:                gitState.mergeBase,
+		Dirty:                    gitState.dirty,
+		DirtyFiles:               gitState.dirtyFiles,
+		Checks:                   audit.checkList,
 		SkipChecks:               opts.SkipChecks,
-		ReviewableFiles:          reviewableFiles,
-		ExemptFiles:              exemptFiles,
+		ReviewableFiles:          diffs.reviewableFiles,
+		ExemptFiles:              diffs.exemptFiles,
 		DiffStat:                 redactedDiffStat,
 		DiffText:                 redactedDiffText,
-		ZeroChangeExit:           zeroChangeExit,
-		PrevSHA:                  resolvedPrevSHA,
+		ZeroChangeExit:           diffs.zeroChangeExit,
+		PrevSHA:                  gitState.resolvedPrevSHA,
 		IncrementalDiffStat:      redactedIncStat,
 		IncrementalDiffText:      redactedIncText,
-		SecurityAuditEnabled:     securityAuditEnabled,
-		SecurityAuditRequired:    securityAuditRequired,
-		SecurityTriggers:         securityTriggers,
-		PerformanceAuditEnabled:  performanceAuditEnabled,
-		PerformanceAuditRequired: performanceAuditRequired,
-		PerformanceTriggers:      performanceTriggers,
+		SecurityAuditEnabled:     audit.securityAuditEnabled,
+		SecurityAuditRequired:    audit.securityAuditRequired,
+		SecurityTriggers:         audit.securityTriggers,
+		PerformanceAuditEnabled:  audit.performanceAuditEnabled,
+		PerformanceAuditRequired: audit.performanceAuditRequired,
+		PerformanceTriggers:      audit.performanceTriggers,
 		InteractionRefs:          interactionRefs,
 		SpecialistRouting:        specialistRouting,
 		LiveRepoContext:          liveCtx,
 		TestResult:               testResult,
-		PrescreenFindings:        prescreenFindings,
+		PrescreenFindings:        audit.prescreenFindings,
 		OrchestrationMode:        cfg.OrchestrationMode,
-		SimplifyEnabled:          simplifyEnabled,
-		SimplifyRequired:         simplifyRequired,
-		SimplifyTriggers:         simplifyTriggers,
+		SimplifyEnabled:          simp.enabled,
+		SimplifyRequired:         simp.required,
+		SimplifyTriggers:         simp.triggers,
 		SimplifyMode:             opts.Simplify,
-		SimplifyScope:            simplifyScope,
+		SimplifyScope:            simp.scope,
 		OwnerCheckinRequired:     false,
-		SimplifyReport:           simplifyReport,
+		SimplifyReport:           simp.report,
 	}, true)
 
 	var bundlePath *string
@@ -3193,51 +2969,51 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	}
 
 	return &SweepPrepReport{
-		OK:                       ok,
+		OK:                       audit.ok,
 		Mode:                     cfg.Mode,
 		RepoRoot:                 root,
 		GitToplevel:              gitToplevel,
-		Branch:                   branch,
+		Branch:                   gitState.branch,
 		BaseRef:                  effectiveBase,
-		BaseSHA:                  baseSHA,
-		HeadSHA:                  headSHA,
-		MergeBase:                mergeBase,
-		Dirty:                    dirty,
-		DirtyFiles:               dirtyFiles,
-		Checks:                   checkList,
-		ReviewableFiles:          reviewableFiles,
-		ExemptFiles:              exemptFiles,
+		BaseSHA:                  gitState.baseSHA,
+		HeadSHA:                  gitState.headSHA,
+		MergeBase:                gitState.mergeBase,
+		Dirty:                    gitState.dirty,
+		DirtyFiles:               gitState.dirtyFiles,
+		Checks:                   audit.checkList,
+		ReviewableFiles:          diffs.reviewableFiles,
+		ExemptFiles:              diffs.exemptFiles,
 		DiffStat:                 redactedDiffStat,
 		DiffText:                 redactedDiffText,
 		DiffBytes:                diffBytes,
-		ZeroChangeExit:           zeroChangeExit,
+		ZeroChangeExit:           diffs.zeroChangeExit,
 		BundleMarkdown:           bundleMarkdown,
 		BundlePath:               bundlePath,
-		PrevSHA:                  resolvedPrevSHA,
+		PrevSHA:                  gitState.resolvedPrevSHA,
 		IncrementalDiffStat:      redactedIncStat,
 		IncrementalDiffText:      redactedIncText,
 		IncrementalDiffBytes:     incrementalDiffBytes,
-		SecurityAuditEnabled:     securityAuditEnabled,
-		SecurityAuditRequired:    securityAuditRequired,
-		SecurityTriggers:         securityTriggers,
-		PerformanceAuditEnabled:  performanceAuditEnabled,
-		PerformanceAuditRequired: performanceAuditRequired,
-		PerformanceTriggers:      performanceTriggers,
-		PerformanceDomains:       performanceDomains,
+		SecurityAuditEnabled:     audit.securityAuditEnabled,
+		SecurityAuditRequired:    audit.securityAuditRequired,
+		SecurityTriggers:         audit.securityTriggers,
+		PerformanceAuditEnabled:  audit.performanceAuditEnabled,
+		PerformanceAuditRequired: audit.performanceAuditRequired,
+		PerformanceTriggers:      audit.performanceTriggers,
+		PerformanceDomains:       audit.performanceDomains,
 		InteractionRefs:          interactionRefs,
 		SpecialistRouting:        specialistRouting,
 		LiveRepoContext:          liveCtx,
 		TestResult:               testResult,
-		PrescreenFindings:        prescreenFindings,
+		PrescreenFindings:        audit.prescreenFindings,
 		OrchestrationMode:        cfg.OrchestrationMode,
-		SimplifyEnabled:          simplifyEnabled,
-		SimplifyRequired:         simplifyRequired,
-		SimplifyTriggers:         simplifyTriggers,
+		SimplifyEnabled:          simp.enabled,
+		SimplifyRequired:         simp.required,
+		SimplifyTriggers:         simp.triggers,
 		SimplifyMode:             opts.Simplify,
-		SimplifyScope:            simplifyScope,
+		SimplifyScope:            simp.scope,
 		SimplifyScopePaths:       []string{},
 		OwnerCheckinRequired:     false,
-		SimplifyReport:           simplifyReport,
+		SimplifyReport:           simp.report,
 	}, nil
 }
 
