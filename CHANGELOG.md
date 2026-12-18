@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-18
+
 ### Added
 
 - **StewardKit Logo & Visual Assets:** Added embedded `assets/logo.svg` wired into `embed.go`, `plugin.json`, `README.md`, `stewardkit install-global` (5-asset Antigravity copy allowlist), and `embed_test.go`.
