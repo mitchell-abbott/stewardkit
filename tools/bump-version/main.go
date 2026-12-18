@@ -1,5 +1,6 @@
 // Command bump-version performs strict SemVer bumping, consistency checking, and
-// changelog release-notes extraction across StewardKit's 7 managed Go-era files.
+// changelog release-notes extraction across StewardKit's managed files and any
+// repo-stored specialist skills under .stewardkit/specialists/.
 package main
 
 import "os"

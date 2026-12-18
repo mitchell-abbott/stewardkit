@@ -21,14 +21,14 @@ This specialist owns StewardKit's CI/CD pipelines, release automation, supply-ch
   - Operating mode in this repository: **Project Mode**, **`strict` profile**, `orchestration_mode = "auto"`, `git.default_branch = "main"`, `git.delivery_mode = "pull-request"`, `git.merge_strategy = "squash"`.
 - **Owned DevOps & Release Surface**:
   - **GitHub Actions workflows** (`.github/workflows/`):
-    - `ci.yml` — cross-OS verification (`ubuntu-latest`, `macos-latest`, `windows-latest`), 6-target static cross-vet/cross-build, version consistency check, `install.sh` syntax check, unit tests (`-race` on Unix), and static binary dogfood/outside-repo smoke checks.
+    - `ci.yml` — cross-OS verification (`ubuntu-latest`, `macos-latest`, `windows-latest`), 6-target static cross-vet/cross-build, version consistency check, `install.sh` syntax check, unit tests (`-race` on Unix), static binary dogfood/outside-repo smoke checks, and 3-OS fail-closed repo-stored specialist `skills validate --domain <domain> --json` checks (`ok == true`, `freshness` in `"fresh"` | `"stale_ttl"`).
     - `release.yml` — exclusive `workflow_dispatch`-only rolling release pipeline on `release/next` with 7 isolated jobs (`validate-dispatch`, `check-release-env`, `check-homebrew-env`, `prepare-and-build`, `commit-bump`, `publish-github-release`, `update-homebrew`), supporting `dry_run` mode.
     - `pr-target-branch.yml` — rolling release target-branch enforcement invoking `go run ./tools/check-pr-target` from the trusted PR base SHA.
     - `sync-release.yml` — automated rebase of `release/next` onto `main` after pushes to `main`, with automatic `release-sync-conflict` issue creation/closure on conflicts.
     - `sync-nits.yml` — one-way sync of `docs/nits/**` to GitHub Issues via `go run ./cmd/stewardkit nits sync-github --repo "$GITHUB_REPOSITORY" --include-archive --no-write`.
     - `codeql.yml` — weekly and push/PR static analysis for both `actions` (`build-mode: none`) and `go` (`build-mode: autobuild`).
   - **Release & Policy Go Tooling** (`tools/`):
-    - `tools/bump-version/` (`bump.go`, `main.go`) — strict SemVer bumping, `--check` consistency validation, and `--extract-notes` across the 7 managed release files (`internal/version/version.go`, `plugin.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `README.md`, `SECURITY.md`, `CHANGELOG.md`).
+    - `tools/bump-version/` (`bump.go`, `main.go`) — strict SemVer bumping, `--check` consistency validation, and `--extract-notes` across the 7 core managed release files (`internal/version/version.go`, `plugin.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `README.md`, `SECURITY.md`, `CHANGELOG.md`) plus repo-stored specialist skills under `.stewardkit/specialists/<domain>/SKILL.md` (`stewardkit_version` YAML frontmatter).
     - `tools/check-pr-target/` (`check.go`, `main.go`) — fail-safe target-branch classification and override label enforcement (`allow-main`, `hotfix`, `allow-release`).
     - `tools/render-manifests/` (`manifests.go`, `main.go`) — archive verification and deterministic generation of `checksums.txt` and `Formula/stewardkit.rb`.
   - **Distribution & Consumer CI Surface**:
@@ -72,7 +72,7 @@ This specialist owns StewardKit's CI/CD pipelines, release automation, supply-ch
 - **Unsolicited Rebase Loops & Concurrent Push Races**: Rebasing `release/next` on every push to `release/next` (instead of only on pushes to `main` or `workflow_dispatch`), omitting `--force-with-lease="refs/heads/release/next:${OLD_LEASE}"`, or omitting the shared `release-next-mutation` concurrency group risks overwriting commits or looping workflows.
 - **Merged Fork PR Token Failures**: `sync-nits.yml` guards against read-only `GITHUB_TOKEN` failures on merged fork PRs by requiring `github.event.pull_request.head.repo.full_name == github.repository` on `pull_request` events and supporting manual `workflow_dispatch` on `main` or `release/next`.
 - **Insecure Installer Fallbacks**: Allowing `install.sh` or `install.ps1` to proceed when `sha256sum`/`shasum` is missing, accepting HTTP downgrades on redirects, OR'ing legacy TLS protocols in PowerShell 5.1 (`Tls` / `Tls11`), or extracting tar/zip members without rejecting symlinks or path traversal breaks StewardKit's zero-tap trust model.
-- **Unbounded Timeouts & Dirty Working Trees**: Leaving jobs without `timeout-minutes`, running `gh api` without `timeout` wrappers, or allowing untracked/unmanaged files into `commit-bump` (which enforces an exact 7-file managed diff via `git status --porcelain -z`) causes hung runners or polluted release commits.
+- **Unbounded Timeouts & Dirty Working Trees**: Leaving jobs without `timeout-minutes`, running `gh api` without `timeout` wrappers, or allowing untracked/unmanaged files into `commit-bump` (which enforces an exact managed diff covering the 7 core managed release files plus `.stewardkit/specialists/<domain>/SKILL.md` via `git status --porcelain -z`) causes hung runners or polluted release commits.
 
 ## Security & Performance Pitfalls
 
@@ -134,7 +134,7 @@ Run local verification commands before committing DevOps, CI, release-tool, or i
   ```
   Also verify outside-repo Global Mode behavior (`env -u STEWARDKIT_ROOT "$BIN" config --home <tmp> --json` and `install-global --dry-run --home <tmp> --json`) from a temporary directory outside the checkout, then clean up temporary files.
 - **Release Dry-Run Validation**:
-  - Before cutting a live release or after editing `.github/workflows/release.yml`, run the **Release** workflow via `workflow_dispatch` on `release/next` with `dry_run: true` to verify the 7-file bump diff, 6-target archive build, `linux/amd64` smoke test, `checksums.txt`, and Homebrew formula rendering without mutating git, tags, releases, or the Homebrew tap.
+  - Before cutting a live release or after editing `.github/workflows/release.yml`, run the **Release** workflow via `workflow_dispatch` on `release/next` with `dry_run: true` to verify the managed bump diff (the 7 core managed release files plus repo-stored specialist skills under `.stewardkit/specialists/*/SKILL.md`), post-bump `skills validate` freshness/Gate A–E checks, 6-target archive build, `linux/amd64` smoke test, `checksums.txt`, and Homebrew formula rendering without mutating git, tags, releases, or the Homebrew tap.
 - **Workflow & Action Pinning Audit**:
   - Verify every `uses:` line in `.github/workflows/*.yml` and `internal/scaffoldci/scaffoldci.go` uses a 40-hex commit SHA, every checkout sets `persist-credentials: false`, every job defines `timeout-minutes`, and `permissions:` are minimal.
 

@@ -248,6 +248,43 @@ jobs:
           "$DOGFOOD_BIN" doctor --allow-missing-specialists --json
           go run ./tools/bump-version --check
 
+          shopt -s nullglob
+          if [ -L .stewardkit ] || [ ! -d .stewardkit ] || [ -L .stewardkit/specialists ] || [ ! -d .stewardkit/specialists ]; then
+            echo "::error::Missing or symlinked .stewardkit/specialists directory."
+            exit 1
+          fi
+          if [ -n "$(find .stewardkit/specialists -maxdepth 2 -type l -print -quit)" ]; then
+            echo "::error::Symlink rejected inside .stewardkit/specialists."
+            exit 1
+          fi
+          spec_files=(.stewardkit/specialists/*/SKILL.md)
+          if [ "${#spec_files[@]}" -eq 0 ]; then
+            echo "::error::Expected at least one repo specialist under .stewardkit/specialists/*/SKILL.md."
+            exit 1
+          fi
+          for spec in "${spec_files[@]}"; do
+            spec_dir="$(dirname "$spec")"
+            if ! [[ "$spec" =~ ^\.stewardkit/specialists/[a-z0-9][a-z0-9-]*/SKILL\.md$ ]] || [ -L "$spec_dir" ] || [ ! -d "$spec_dir" ] || [ -L "$spec" ] || [ ! -f "$spec" ]; then
+              echo "::error::Invalid or symlinked repo specialist path: ${spec}"
+              exit 1
+            fi
+          done
+          sorted_specs=()
+          while IFS= read -r spec; do
+            [ -n "$spec" ] || continue
+            sorted_specs+=("$spec")
+          done < <(printf '%s\n' "${spec_files[@]}" | LC_ALL=C sort)
+          for spec in "${sorted_specs[@]}"; do
+            domain="$(basename "$(dirname "$spec")")"
+            val_rc=0
+            val_json="$("$DOGFOOD_BIN" skills validate --domain "$domain" --json "$spec")" || val_rc=$?
+            if [ "$val_rc" -ne 0 ] || ! printf '%s\n' "$val_json" | jq -e '.ok == true and (.freshness == "fresh" or .freshness == "stale_ttl")' >/dev/null 2>&1; then
+              echo "::error::Repo specialist validation failed for domain '${domain}' (${spec}, exit ${val_rc}): ${val_json}"
+              exit 1
+            fi
+          done
+          echo "Validated ${#sorted_specs[@]} repo specialist(s) against stewardkit v${NEW_VERSION}."
+
       - name: Extract release notes
         shell: bash
         env:
@@ -400,10 +437,8 @@ jobs:
               .claude-plugin/marketplace.json|.claude-plugin/plugin.json|CHANGELOG.md|README.md|SECURITY.md|internal/version/version.go|plugin.json)
                 return 0
                 ;;
-              *)
-                return 1
-                ;;
             esac
+            [[ "$1" =~ ^\.stewardkit/specialists/[a-z0-9][a-z0-9-]*/SKILL\.md$ ]]
           }
 
           unexpected=()
@@ -430,25 +465,67 @@ jobs:
             exit 1
           fi
 
-          BUMP_MANIFEST_SHA256="$(
-            for rel in \
-              .claude-plugin/marketplace.json \
-              .claude-plugin/plugin.json \
-              CHANGELOG.md \
-              README.md \
-              SECURITY.md \
-              internal/version/version.go \
-              plugin.json; do
-              if [ -L "$rel" ] || [ ! -f "$rel" ]; then
-                echo "::error::Invalid managed bump file: ${rel}" >&2
+          shopt -s nullglob
+          if [ -L .stewardkit ]; then
+            echo "::error::Refusing symlinked .stewardkit directory."
+            exit 1
+          fi
+          sorted_specs=()
+          if [ -e .stewardkit/specialists ] || [ -L .stewardkit/specialists ]; then
+            if [ -L .stewardkit/specialists ] || [ ! -d .stewardkit/specialists ]; then
+              echo "::error::Invalid or symlinked .stewardkit/specialists directory."
+              exit 1
+            fi
+            if [ -n "$(find .stewardkit/specialists -maxdepth 2 -type l -print -quit)" ]; then
+              echo "::error::Symlink rejected inside .stewardkit/specialists."
+              exit 1
+            fi
+            spec_files=(.stewardkit/specialists/*/SKILL.md)
+            if [ "${#spec_files[@]}" -eq 0 ]; then
+              echo "::error::Expected at least one repo specialist under .stewardkit/specialists/*/SKILL.md."
+              exit 1
+            fi
+            for spec in "${spec_files[@]}"; do
+              spec_dir="$(dirname "$spec")"
+              if ! [[ "$spec" =~ ^\.stewardkit/specialists/[a-z0-9][a-z0-9-]*/SKILL\.md$ ]] || [ -L "$spec_dir" ] || [ ! -d "$spec_dir" ] || [ -L "$spec" ] || [ ! -f "$spec" ]; then
+                echo "::error::Invalid or symlinked repo specialist file: ${spec}"
                 exit 1
               fi
+            done
+            while IFS= read -r spec; do
+              [ -n "$spec" ] || continue
+              sorted_specs+=("$spec")
+            done < <(printf '%s\n' "${spec_files[@]}" | LC_ALL=C sort)
+          fi
+
+          managed_files=(
+            .claude-plugin/marketplace.json
+            .claude-plugin/plugin.json
+            CHANGELOG.md
+            README.md
+            SECURITY.md
+            internal/version/version.go
+            plugin.json
+          )
+          if [ "${#sorted_specs[@]}" -gt 0 ]; then
+            managed_files+=("${sorted_specs[@]}")
+          fi
+
+          for rel in "${managed_files[@]}"; do
+            if [ -L "$rel" ] || [ ! -f "$rel" ]; then
+              echo "::error::Invalid managed bump file: ${rel}"
+              exit 1
+            fi
+          done
+
+          BUMP_MANIFEST_SHA256="$(
+            for rel in "${managed_files[@]}"; do
               sha256sum -- "$rel"
             done | sha256sum | awk '{print $1}'
           )"
 
           echo "bump_manifest_sha256=${BUMP_MANIFEST_SHA256}" >> "$GITHUB_OUTPUT"
-          echo "Verified clean 7-file bump diff (manifest SHA-256: ${BUMP_MANIFEST_SHA256})."
+          echo "Verified clean bump diff across 7 static + ${#sorted_specs[@]} specialist file(s) (manifest SHA-256: ${BUMP_MANIFEST_SHA256})."
 
       - name: Upload release-dist artifact
         if: ${{ !inputs.dry_run }}
@@ -594,10 +671,8 @@ jobs:
               .claude-plugin/marketplace.json|.claude-plugin/plugin.json|CHANGELOG.md|README.md|SECURITY.md|internal/version/version.go|plugin.json)
                 return 0
                 ;;
-              *)
-                return 1
-                ;;
             esac
+            [[ "$1" =~ ^\.stewardkit/specialists/[a-z0-9][a-z0-9-]*/SKILL\.md$ ]]
           }
 
           unexpected=()
@@ -624,19 +699,61 @@ jobs:
             exit 1
           fi
 
-          ACTUAL_MANIFEST_SHA256="$(
-            for rel in \
-              .claude-plugin/marketplace.json \
-              .claude-plugin/plugin.json \
-              CHANGELOG.md \
-              README.md \
-              SECURITY.md \
-              internal/version/version.go \
-              plugin.json; do
-              if [ -L "$rel" ] || [ ! -f "$rel" ]; then
-                echo "::error::Invalid local managed bump file: ${rel}" >&2
+          shopt -s nullglob
+          if [ -L .stewardkit ]; then
+            echo "::error::Refusing symlinked .stewardkit directory."
+            exit 1
+          fi
+          sorted_specs=()
+          if [ -e .stewardkit/specialists ] || [ -L .stewardkit/specialists ]; then
+            if [ -L .stewardkit/specialists ] || [ ! -d .stewardkit/specialists ]; then
+              echo "::error::Invalid or symlinked .stewardkit/specialists directory."
+              exit 1
+            fi
+            if [ -n "$(find .stewardkit/specialists -maxdepth 2 -type l -print -quit)" ]; then
+              echo "::error::Symlink rejected inside .stewardkit/specialists."
+              exit 1
+            fi
+            spec_files=(.stewardkit/specialists/*/SKILL.md)
+            if [ "${#spec_files[@]}" -eq 0 ]; then
+              echo "::error::Expected at least one repo specialist under .stewardkit/specialists/*/SKILL.md."
+              exit 1
+            fi
+            for spec in "${spec_files[@]}"; do
+              spec_dir="$(dirname "$spec")"
+              if ! [[ "$spec" =~ ^\.stewardkit/specialists/[a-z0-9][a-z0-9-]*/SKILL\.md$ ]] || [ -L "$spec_dir" ] || [ ! -d "$spec_dir" ] || [ -L "$spec" ] || [ ! -f "$spec" ]; then
+                echo "::error::Invalid or symlinked local repo specialist file: ${spec}"
                 exit 1
               fi
+            done
+            while IFS= read -r spec; do
+              [ -n "$spec" ] || continue
+              sorted_specs+=("$spec")
+            done < <(printf '%s\n' "${spec_files[@]}" | LC_ALL=C sort)
+          fi
+
+          managed_files=(
+            .claude-plugin/marketplace.json
+            .claude-plugin/plugin.json
+            CHANGELOG.md
+            README.md
+            SECURITY.md
+            internal/version/version.go
+            plugin.json
+          )
+          if [ "${#sorted_specs[@]}" -gt 0 ]; then
+            managed_files+=("${sorted_specs[@]}")
+          fi
+
+          for rel in "${managed_files[@]}"; do
+            if [ -L "$rel" ] || [ ! -f "$rel" ]; then
+              echo "::error::Invalid local managed bump file: ${rel}"
+              exit 1
+            fi
+          done
+
+          ACTUAL_MANIFEST_SHA256="$(
+            for rel in "${managed_files[@]}"; do
               sha256sum -- "$rel"
             done | sha256sum | awk '{print $1}'
           )"
@@ -646,7 +763,7 @@ jobs:
             exit 1
           fi
 
-          echo "Verified zero-trust local regeneration parity across all 7 managed bump files for v${VERSION}."
+          echo "Verified zero-trust local regeneration parity across 7 static + ${#sorted_specs[@]} specialist file(s) for v${VERSION}."
 
       - name: Check retry idempotency (tag already promoted on origin/main)
         id: check_promoted
@@ -719,14 +836,51 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add -- \
-            internal/version/version.go \
-            plugin.json \
-            .claude-plugin/plugin.json \
-            .claude-plugin/marketplace.json \
-            README.md \
-            SECURITY.md \
+          shopt -s nullglob
+          if [ -L .stewardkit ] || [ ! -d .stewardkit ] || [ -L .stewardkit/specialists ] || [ ! -d .stewardkit/specialists ]; then
+            echo "::error::Missing or symlinked .stewardkit/specialists directory."
+            exit 1
+          fi
+          if [ -n "$(find .stewardkit/specialists -maxdepth 2 -type l -print -quit)" ]; then
+            echo "::error::Symlink rejected inside .stewardkit/specialists."
+            exit 1
+          fi
+          spec_files=(.stewardkit/specialists/*/SKILL.md)
+          if [ "${#spec_files[@]}" -eq 0 ]; then
+            echo "::error::Expected at least one repo specialist under .stewardkit/specialists/*/SKILL.md."
+            exit 1
+          fi
+          for spec in "${spec_files[@]}"; do
+            spec_dir="$(dirname "$spec")"
+            if ! [[ "$spec" =~ ^\.stewardkit/specialists/[a-z0-9][a-z0-9-]*/SKILL\.md$ ]] || [ -L "$spec_dir" ] || [ ! -d "$spec_dir" ] || [ -L "$spec" ] || [ ! -f "$spec" ]; then
+              echo "::error::Invalid or symlinked repo specialist file: ${spec}"
+              exit 1
+            fi
+          done
+          sorted_specs=()
+          while IFS= read -r spec; do
+            [ -n "$spec" ] || continue
+            sorted_specs+=("$spec")
+          done < <(printf '%s\n' "${spec_files[@]}" | LC_ALL=C sort)
+
+          stage_files=(
+            internal/version/version.go
+            plugin.json
+            .claude-plugin/plugin.json
+            .claude-plugin/marketplace.json
+            README.md
+            SECURITY.md
             CHANGELOG.md
+            "${sorted_specs[@]}"
+          )
+          for rel in "${stage_files[@]}"; do
+            if [ -L "$rel" ] || [ ! -f "$rel" ]; then
+              echo "::error::Invalid file to stage for release commit: ${rel}"
+              exit 1
+            fi
+          done
+
+          git add -- "${stage_files[@]}"
 
           UNSTAGED_OR_UNTRACKED="$(git status --porcelain | grep -E '^(.[^ ]|\?\?)' || true)"
           if [ -n "$UNSTAGED_OR_UNTRACKED" ]; then
