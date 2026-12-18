@@ -5,7 +5,7 @@ tailored: true
 domain: devops
 stewardkit_version: "1.2.1"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "dec5c965c71c6b1b073531293b7709479a226b7ee27a896e3c3e7032f801ae5a"
+rules_hash: "0416b7bde2f458f3d4fcbcbdf1f8c4082587b27b75dbb66b25c320c1b8863246"
 generated_at: "2026-12-18T04:24:00Z"
 ---
 

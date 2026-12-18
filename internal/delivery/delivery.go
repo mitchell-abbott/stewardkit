@@ -1096,14 +1096,12 @@ func partitionDiffEntries(entries []diffNameStatusEntry, repoSubpath string, exe
 }
 
 func checkDeliveryProtectedFiles(
-	ctx context.Context,
 	cfg *config.Config,
-	gitToplevel string,
 	repoSubpath string,
-	scope string,
 	effectiveBase string,
 	hasWorktreeChanges bool,
 	loadDiffEntries func(errPrefix string) ([]diffNameStatusEntry, error),
+	loadWorktreeChangedPaths func() ([]string, error),
 	caseInsensitive bool,
 	allowProtected bool,
 ) (checks.CheckResult, error) {
@@ -1137,24 +1135,11 @@ func checkDeliveryProtectedFiles(
 	// 2. Staged index and working tree (including all untracked files inside dirs).
 	// Skip when the working tree status check already proved there are zero dirty/untracked paths.
 	if hasWorktreeChanges {
-		statusRes, statusErr := gitutil.RunGit(
-			ctx,
-			gitToplevel,
-			"-c", "core.quotepath=false",
-			"status",
-			"--porcelain",
-			"-z",
-			"--untracked-files=all",
-			"--",
-			scope,
-		)
-		if statusErr != nil {
-			return checks.CheckResult{}, &DeliveryError{
-				Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
-				Err: statusErr,
-			}
+		wtPaths, wtErr := loadWorktreeChangedPaths()
+		if wtErr != nil {
+			return checks.CheckResult{}, wtErr
 		}
-		for _, rel := range parsePorcelainChangedPathsZ(statusRes.Stdout, repoSubpath, caseInsensitive) {
+		for _, rel := range wtPaths {
 			changedPaths[rel] = true
 		}
 	}
@@ -1586,7 +1571,43 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		return diffEntries, nil
 	}
 
-	checkList := make([]checks.CheckResult, 0, 14)
+	var (
+		worktreeChangedPaths  []string
+		worktreeChangedLoaded bool
+	)
+	loadWorktreeChangedPaths := func() ([]string, error) {
+		if !hasWorktreeChanges {
+			return nil, nil
+		}
+		if worktreeChangedLoaded {
+			return worktreeChangedPaths, nil
+		}
+		wtRes, wtErr := gitutil.RunGit(
+			ctx,
+			gitToplevel,
+			"-c", "core.quotepath=false",
+			"status",
+			"--porcelain",
+			"-z",
+			"--untracked-files=all",
+			"--",
+			scope,
+		)
+		if wtErr != nil {
+			return nil, &DeliveryError{
+				Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(wtErr, wtRes.Stderr)),
+				Err: wtErr,
+			}
+		}
+		worktreeChangedPaths = parsePorcelainChangedPathsZ(wtRes.Stdout, repoSubpath, caseInsensitive)
+		if worktreeChangedPaths == nil {
+			worktreeChangedPaths = []string{}
+		}
+		worktreeChangedLoaded = true
+		return worktreeChangedPaths, nil
+	}
+
+	checkList := make([]checks.CheckResult, 0, 16)
 
 	// 1. working_tree (FAIL if dirty)
 	if !dirty {
@@ -1632,7 +1653,8 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 	// 3. git_hygiene
 	checkList = append(checkList, doctor.CheckGitHygiene(ctx, root, cfg))
 
-	// 4. repo_sync, tests_parity / doc_readers, protected_files, no_test_figures_in_docs, specialist_generated_at
+	// 4. repo_sync, tests_parity / doc_readers, protected_files, no_test_figures_in_docs,
+	//    specialist_generated_at, repo_specialists_fresh, intent_propagation
 	if cfg.Mode == config.ModeProject {
 		sharedCfg, serr := config.Load(ctx, root, config.LoadOptions{
 			DisableLocal: true,
@@ -1660,14 +1682,12 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 	}
 
 	protCheck, protErr := checkDeliveryProtectedFiles(
-		ctx,
 		cfg,
-		gitToplevel,
 		repoSubpath,
-		scope,
 		effectiveBase,
 		hasWorktreeChanges,
 		loadDiffEntries,
+		loadWorktreeChangedPaths,
 		caseInsensitive,
 		opts.AllowProtected,
 	)
@@ -1678,24 +1698,37 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 
 	checkList = append(checkList, checkDeliveryNoTestFigures(root, cfg))
 
-	var committedSpecPaths []string
-	if cfg.Mode == config.ModeProject && cfg.Specialists.Storage == "repo" && strings.TrimSpace(cfg.Specialists.RepoDir) != "" {
-		specDiffEntries, specDiffErr := loadDiffEntries(fmt.Sprintf("unable to inspect git diff against %s", checkbar.PythonReprString(effectiveBase)))
-		if specDiffErr != nil {
-			return nil, specDiffErr
+	var committedChangedPaths []string
+	var wtPaths []string
+	needResolvedPaths := cfg.Mode == config.ModeProject &&
+		((cfg.Specialists.Storage == "repo" && strings.TrimSpace(cfg.Specialists.RepoDir) != "") ||
+			strings.TrimSpace(cfg.Docs.Intent) != "")
+	if needResolvedPaths {
+		resolvedDiffEntries, resolvedDiffErr := loadDiffEntries(fmt.Sprintf("unable to inspect git diff against %s", checkbar.PythonReprString(effectiveBase)))
+		if resolvedDiffErr != nil {
+			return nil, resolvedDiffErr
 		}
-		committedSpecPaths = changedPathsFromDiffEntries(specDiffEntries, repoSubpath, caseInsensitive)
+		committedChangedPaths = changedPathsFromDiffEntries(resolvedDiffEntries, repoSubpath, caseInsensitive)
+		if hasWorktreeChanges {
+			var wtErr error
+			wtPaths, wtErr = loadWorktreeChangedPaths()
+			if wtErr != nil {
+				return nil, wtErr
+			}
+		}
 	}
-	specGenCheck, specGenErr := checkbar.CheckSpecialistGeneratedAtWithResolvedGit(ctx, root, cfg, checkbar.ResolvedGitInput{
+	resolvedGitIn := checkbar.ResolvedGitInput{
 		GitToplevel:           gitToplevel,
 		RepoSubpath:           repoSubpath,
 		EffectiveBase:         effectiveBase,
 		DiffBase:              diffBase,
 		HeadSHA:               headSHA,
 		CaseInsensitive:       caseInsensitive,
-		CommittedChangedPaths: committedSpecPaths,
+		CommittedChangedPaths: committedChangedPaths,
 		HasWorktreeChanges:    hasWorktreeChanges,
-	})
+		WorktreeChangedPaths:  wtPaths,
+	}
+	specGenCheck, specGenErr := checkbar.CheckSpecialistGeneratedAtWithResolvedGit(ctx, root, cfg, resolvedGitIn)
 	if specGenErr != nil {
 		var cbErr *checkbar.CheckBarError
 		if errors.As(specGenErr, &cbErr) {
@@ -1704,6 +1737,26 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		return nil, &DeliveryError{Msg: specGenErr.Error(), Err: specGenErr}
 	}
 	checkList = append(checkList, specGenCheck)
+
+	specFreshCheck, specFreshErr := checkbar.CheckRepoSpecialistsFreshGate(ctx, root, cfg)
+	if specFreshErr != nil {
+		var cbErr *checkbar.CheckBarError
+		if errors.As(specFreshErr, &cbErr) {
+			return nil, &DeliveryError{Msg: cbErr.Error(), Err: cbErr}
+		}
+		return nil, &DeliveryError{Msg: specFreshErr.Error(), Err: specFreshErr}
+	}
+	checkList = append(checkList, specFreshCheck)
+
+	intentPropCheck, intentPropErr := checkbar.CheckIntentPropagationWithResolvedGit(ctx, root, cfg, resolvedGitIn)
+	if intentPropErr != nil {
+		var cbErr *checkbar.CheckBarError
+		if errors.As(intentPropErr, &cbErr) {
+			return nil, &DeliveryError{Msg: cbErr.Error(), Err: cbErr}
+		}
+		return nil, &DeliveryError{Msg: intentPropErr.Error(), Err: intentPropErr}
+	}
+	checkList = append(checkList, intentPropCheck)
 
 	prescreenFindings := []prescreens.PrescreenFinding{}
 	if !opts.NoPrescreens {

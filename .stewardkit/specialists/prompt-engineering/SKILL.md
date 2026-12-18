@@ -5,8 +5,8 @@ tailored: true
 domain: prompt-engineering
 stewardkit_version: "1.2.1"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "dec5c965c71c6b1b073531293b7709479a226b7ee27a896e3c3e7032f801ae5a"
-generated_at: "2026-12-18T04:24:00Z"
+rules_hash: "0416b7bde2f458f3d4fcbcbdf1f8c4082587b27b75dbb66b25c320c1b8863246"
+generated_at: "2026-12-18T05:34:00Z"
 ---
 
 # Prompt & Agent Skill Engineering Specialist (`stewardkit`)
@@ -23,7 +23,7 @@ This specialist governs authoring, refactoring, and reviewing all agent-facing i
   - Managed-block workflow contract template and Copilot YAML frontmatter rendering in `internal/templates/templates.go` (`rulesBlockTemplate`, `RenderRulesBlock`, `RenderCopilotFrontmatter`, `SyncCopilotFrontmatter`) and marker mechanics in `internal/markers/markers.go`.
   - Embedded plugin asset packaging in `embed.go` (`KitAssets`) and dual-native manifests (`plugin.json` for Antigravity, `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` for Claude Code).
   - Repo-level canonical rules (`AGENTS.md`) and synced harness shims (`CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, `.github/instructions/stewardkit.instructions.md`, plus optional `.junie/guidelines.md`).
-  - Tailored specialist brief rendering, domain blueprints, sanitization, and Gate A–E validation in `internal/skills/blueprints.go`, `internal/skills/tailor_context.go`, `internal/skills/sanitize.go`, and `internal/skills/validate.go`, as well as repo-stored tailored specialists under `.stewardkit/specialists/*/SKILL.md`.
+  - Tailored specialist brief rendering, domain blueprints, sanitization, deterministic metadata syncing, and Gate A–E validation in `internal/skills/blueprints.go`, `internal/skills/tailor_context.go`, `internal/skills/sanitize.go`, `internal/skills/sync_metadata.go`, and `internal/skills/validate.go`, as well as repo-stored tailored specialists under `.stewardkit/specialists/*/SKILL.md`.
 
 ## Core Invariants & Architecture Rules
 
@@ -121,4 +121,4 @@ Verify every edit to bundled skills, standing rules, managed templates, blueprin
 - **Read-Only Sweep & Repo-Skill Freeze Discipline:** Never edit `.stewardkit/specialists/*/SKILL.md` or any tracked file during a frozen read-only review sweep. Under `storage = "repo"`, refresh or add team specialists intentionally on a feature branch before freezing. In Global Mode, never create `.stewardkit/specialists/` or any kit file inside the repository.
 - **Rolling Release Branch Targeting (`AGENTS.md`):** Releasable changes to `skills/`, `rules/AGENTS.md`, `internal/templates/`, `internal/skills/`, `embed.go`, `embed_test.go`, manifests, synced shims, and user/technical docs MUST target **`release/next`** (not `main`, which is reserved for non-releasable maintenance PRs).
 - **Gate E Non-Goal Blocker (`docs/intent.md` 1.17):** Immediately reject or drop requests and review findings proposing semantic English NLP parsing or double-negation inversion heuristics in `internal/skills/validate.go` as out-of-bar unless the owner explicitly approves a design change.
-- **Specialist `generated_at` Hard Rule (`AGENTS.md`):** `generated_at` in `.stewardkit/specialists/<domain>/SKILL.md` strictly tracks Markdown body updates — update `generated_at` ONLY when creating a new specialist or editing its Markdown body; never modify `generated_at` on version-only or frontmatter-only refreshes (enforced deterministically by the `specialist_generated_at` gate in `check-bar`, `sweep-prep`, and `check-delivery`).
+- **Specialist `generated_at` Hard Rule & Deterministic Metadata Sync (`AGENTS.md`, `internal/skills/sync_metadata.go`):** `generated_at` in `.stewardkit/specialists/<domain>/SKILL.md` strictly tracks Markdown body updates — update `generated_at` ONLY when creating a new specialist or editing its Markdown body; never modify `generated_at` on version-only or frontmatter-only refreshes (enforced deterministically by the `specialist_generated_at` gate in `check-bar`, `sweep-prep`, and `check-delivery`). Use `stewardkit skills sync-metadata` for deterministic metadata-only specialist refreshes across `.stewardkit/specialists/*/SKILL.md`: it updates `stewardkit_version`, `stack_manifest_hash`, and `rules_hash` against the live repository fingerprint while preserving `generated_at` and Markdown bodies verbatim.

@@ -885,7 +885,7 @@ func runPreSweepChecks(
 	baselineMode bool,
 	explicitBaseRef *string,
 ) ([]checks.CheckResult, error) {
-	results := make([]checks.CheckResult, 0, 9)
+	results := make([]checks.CheckResult, 0, 11)
 	results = append(results, doctor.CheckDiskSpaceWithOptions(repoRoot, cfg, nil, diskUsageFn))
 
 	if cfg.Mode == config.ModeProject {
@@ -920,7 +920,15 @@ func runPreSweepChecks(
 		b := effectiveBase
 		protBaseRef = &b
 	}
-	protCheck, specGenCheck, err := checkbar.CheckFoldedGitBarGates(ctx, repoRoot, cfg, allowProtected, protBaseRef)
+	protCheck, specGenCheck, intentPropCheck, err := checkbar.CheckFoldedGitBarGates(ctx, repoRoot, cfg, allowProtected, protBaseRef)
+	if err != nil {
+		var cbErr *checkbar.CheckBarError
+		if errors.As(err, &cbErr) {
+			return nil, &SweepPrepError{Msg: cbErr.Error(), Err: cbErr}
+		}
+		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
+	}
+	specFreshCheck, err := checkbar.CheckRepoSpecialistsFreshGate(ctx, repoRoot, cfg)
 	if err != nil {
 		var cbErr *checkbar.CheckBarError
 		if errors.As(err, &cbErr) {
@@ -929,7 +937,7 @@ func runPreSweepChecks(
 		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
 	}
 	figCheck := checkbar.CheckNoTestFiguresGate(repoRoot, cfg)
-	results = append(results, protCheck, figCheck, specGenCheck)
+	results = append(results, protCheck, figCheck, specGenCheck, specFreshCheck, intentPropCheck)
 
 	if !dirty {
 		results = append(results, checks.CheckResult{

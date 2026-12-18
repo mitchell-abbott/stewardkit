@@ -90,6 +90,10 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestMultiValueNargsPlusFlagsAndDetectRecommendedCommand`: Verifies multi-value CLI flags and `init --detect` recommended-command output generation.
 - `TestInstallGlobalRejectsEmptyAndInvalidMode`: Verifies that `install-global` rejects empty and unsupported `--mode` flag values with a clean usage error.
 
+### internal/cli/security_invariants_contract_test.go
+
+- `TestSecurityAndGitInvariantsContract`: Enforces AST-level security and git hygiene invariants across `internal/` and `tools/`, rejecting porcelain `git show` calls without `--no-textconv`, unredacted `%q` diagnostic formatting and missing `config.ModeExcluded` enforcement in `checkbar`, `delivery`, and `sweepprep`, and unconditional backslash-to-slash replacements outside config normalizers in `internal/checkbar`.
+
 ### internal/cli/skills_tailor_cli_test.go
 
 - `TestSkillsMissingSubcommandListsAllSix`: Verifies that invoking bare `stewardkit skills` exits with a stderr error listing all available subcommands (`list`, `match`, `tailor-brief`, `validate`, `promote`, `cache`) and that `--help` succeeds across every tailored-skill subcommand.
@@ -397,6 +401,10 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 ### internal/skills/skills_unix_test.go
 
 - `TestDiscoverSkillsSkipsRealFIFOWithoutBlocking`: Verifies that skill discovery skips POSIX FIFOs without blocking.
+
+### internal/skills/sync_metadata_test.go
+
+- `TestSyncRepoSpecialistsMetadata`: Verifies `SyncRepoSpecialistsMetadata` dry-run planning, surgical frontmatter fingerprint updates preserving `generated_at`, comments, Markdown body, and `CRLF` line endings, strict idempotency, advisory warnings for stale TTL timestamps and missing specialist directories, full transactional rollback on mid-write or post-write validation failures, and fail-closed rejection of Excluded Mode, Global Mode, cache storage, symlinks, invalid slugs, stray or non-regular entries, and malformed, missing, or duplicate frontmatter keys.
 
 ### internal/skills/tailor_routing_test.go
 
