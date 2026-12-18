@@ -80,6 +80,20 @@ func evalConstStringExpr(expr ast.Expr) (string, bool) {
 	}
 }
 
+func isGitExeArg(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return isGitExeArg(e.X)
+	case *ast.Ident:
+		return strings.Contains(strings.ToLower(e.Name), "git")
+	case *ast.SelectorExpr:
+		return strings.Contains(strings.ToLower(e.Sel.Name), "git")
+	default:
+		exe, ok := evalConstStringExpr(expr)
+		return ok && exe == "git"
+	}
+}
+
 func isGitRunnerCall(call *ast.CallExpr) (bool, int) {
 	switch fn := call.Fun.(type) {
 	case *ast.Ident:
@@ -93,19 +107,56 @@ func isGitRunnerCall(call *ast.CallExpr) (bool, int) {
 			return true, 0
 		case "Command":
 			if id, ok := fn.X.(*ast.Ident); ok && id.Name == "exec" && len(call.Args) >= 1 {
-				if exe, ok := evalConstStringExpr(call.Args[0]); ok && exe == "git" {
+				if isGitExeArg(call.Args[0]) {
 					return true, 1
 				}
 			}
 		case "CommandContext":
 			if id, ok := fn.X.(*ast.Ident); ok && id.Name == "exec" && len(call.Args) >= 2 {
-				if exe, ok := evalConstStringExpr(call.Args[1]); ok && exe == "git" {
+				if isGitExeArg(call.Args[1]) {
 					return true, 2
 				}
 			}
 		}
 	}
 	return false, 0
+}
+
+func extractConstStringsFromExpr(expr ast.Expr, localSlices map[string][]string) []string {
+	if lit, ok := evalConstStringExpr(expr); ok {
+		return []string{lit}
+	}
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return extractConstStringsFromExpr(e.X, localSlices)
+	case *ast.Ident:
+		if vals, ok := localSlices[e.Name]; ok {
+			out := make([]string, len(vals))
+			copy(out, vals)
+			return out
+		}
+		return nil
+	case *ast.CompositeLit:
+		var out []string
+		for _, elt := range e.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				elt = kv.Value
+			}
+			out = append(out, extractConstStringsFromExpr(elt, localSlices)...)
+		}
+		return out
+	case *ast.CallExpr:
+		if id, ok := e.Fun.(*ast.Ident); ok && id.Name == "append" {
+			var out []string
+			for _, arg := range e.Args {
+				out = append(out, extractConstStringsFromExpr(arg, localSlices)...)
+			}
+			return out
+		}
+		return nil
+	default:
+		return nil
+	}
 }
 
 // extractPercentQArgIndices parses a Go fmt format string and returns the
@@ -226,10 +277,11 @@ func isSafeDiagnosticArg(expr ast.Expr) bool {
 		}
 		lower := strings.ToLower(fnName)
 		if strings.HasPrefix(lower, "redact") ||
-			strings.HasPrefix(lower, "sanitize") ||
-			strings.HasPrefix(lower, "truncate") ||
-			fnName == "PythonReprString" {
+			strings.HasPrefix(lower, "sanitize") {
 			return true
+		}
+		if strings.HasPrefix(lower, "truncate") || fnName == "PythonReprString" {
+			return len(e.Args) >= 1 && isSafeDiagnosticArg(e.Args[0])
 		}
 		return false
 	case *ast.Ident:
@@ -242,22 +294,128 @@ func isSafeDiagnosticArg(expr ast.Expr) bool {
 	}
 }
 
+func extractFormatCall(call *ast.CallExpr, inSkillsPkg bool) (fnLabel string, fmtIdx int, ok bool) {
+	switch fn := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		pkgID, isIdent := fn.X.(*ast.Ident)
+		if !isIdent || pkgID.Name != "fmt" {
+			return "", 0, false
+		}
+		switch fn.Sel.Name {
+		case "Sprintf":
+			return "fmt.Sprintf", 0, true
+		case "Errorf":
+			return "fmt.Errorf", 0, true
+		case "Fprintf":
+			return "fmt.Fprintf", 1, true
+		}
+	case *ast.Ident:
+		if !inSkillsPkg {
+			return "", 0, false
+		}
+		switch fn.Name {
+		case "newSkillsError":
+			return "newSkillsError", 0, true
+		case "wrapSkillsError":
+			return "wrapSkillsError", 1, true
+		}
+	}
+	return "", 0, false
+}
+
+func isConfigPtrExpr(expr ast.Expr) bool {
+	star, ok := expr.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := star.X.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkgID, ok := sel.X.(*ast.Ident)
+	return ok && pkgID.Name == "config" && sel.Sel.Name == "Config"
+}
+
 func hasConfigPtrParam(params *ast.FieldList) bool {
 	if params == nil {
 		return false
 	}
 	for _, field := range params.List {
-		star, ok := field.Type.(*ast.StarExpr)
-		if !ok {
-			continue
-		}
-		sel, ok := star.X.(*ast.SelectorExpr)
-		if !ok {
-			continue
-		}
-		pkgID, ok := sel.X.(*ast.Ident)
-		if ok && pkgID.Name == "config" && sel.Sel.Name == "Config" {
+		if isConfigPtrExpr(field.Type) {
 			return true
+		}
+	}
+	return false
+}
+
+func collectConfigStructTypes(files []*ast.File) map[string]bool {
+	direct := make(map[string]bool)
+	structFields := make(map[string][]string)
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				ts, ok := spec.(*ast.TypeSpec)
+				if !ok {
+					continue
+				}
+				st, ok := ts.Type.(*ast.StructType)
+				if !ok || st.Fields == nil {
+					continue
+				}
+				for _, field := range st.Fields.List {
+					if isConfigPtrExpr(field.Type) {
+						direct[ts.Name.Name] = true
+					}
+					switch ft := field.Type.(type) {
+					case *ast.Ident:
+						structFields[ts.Name.Name] = append(structFields[ts.Name.Name], ft.Name)
+					case *ast.StarExpr:
+						if id, ok := ft.X.(*ast.Ident); ok {
+							structFields[ts.Name.Name] = append(structFields[ts.Name.Name], id.Name)
+						}
+					}
+				}
+			}
+		}
+	}
+	// Fixed-point closure for embedded/nested option structs carrying *config.Config.
+	changed := true
+	for changed {
+		changed = false
+		for name, deps := range structFields {
+			if direct[name] {
+				continue
+			}
+			for _, dep := range deps {
+				if direct[dep] {
+					direct[name] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return direct
+}
+
+func hasConfigStructParam(params *ast.FieldList, configStructs map[string]bool) bool {
+	if params == nil || len(configStructs) == 0 {
+		return false
+	}
+	for _, field := range params.List {
+		switch ft := field.Type.(type) {
+		case *ast.Ident:
+			if configStructs[ft.Name] {
+				return true
+			}
+		case *ast.StarExpr:
+			if id, ok := ft.X.(*ast.Ident); ok && configStructs[id.Name] {
+				return true
+			}
 		}
 	}
 	return false
@@ -308,96 +466,160 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse %s: %v", file, err)
 			}
-			ast.Inspect(parsed, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
+			// Package-level string slice declarations (var gitArgs = []string{...}).
+			pkgSlices := make(map[string][]string)
+			for _, decl := range parsed.Decls {
+				gd, ok := decl.(*ast.GenDecl)
+				if !ok || gd.Tok != token.VAR {
+					continue
 				}
-				isGit, argOffset := isGitRunnerCall(call)
-				if !isGit || argOffset >= len(call.Args) {
-					return true
-				}
-				hasShow := false
-				hasNoTextconv := false
-				for _, arg := range call.Args[argOffset:] {
-					lit, ok := evalConstStringExpr(arg)
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
 					if !ok {
 						continue
 					}
-					if lit == "show" {
-						hasShow = true
-					}
-					if lit == "--no-textconv" {
-						hasNoTextconv = true
+					for i, name := range vs.Names {
+						if i < len(vs.Values) {
+							if vals := extractConstStringsFromExpr(vs.Values[i], pkgSlices); len(vals) > 0 {
+								pkgSlices[name.Name] = vals
+							}
+						}
 					}
 				}
-				if hasShow && !hasNoTextconv {
-					pos := fset.Position(call.Pos())
-					t.Errorf(
-						"%s:%d: porcelain git \"show\" invocation without \"--no-textconv\"; use plumbing \"git cat-file blob\" or pass \"--no-textconv\"",
-						pos.Filename,
-						pos.Line,
-					)
+			}
+
+			inspectBlock := func(rootNode ast.Node) {
+				localSlices := make(map[string][]string, len(pkgSlices))
+				for k, v := range pkgSlices {
+					localSlices[k] = v
 				}
-				return true
-			})
+				ast.Inspect(rootNode, func(n ast.Node) bool {
+					switch stmt := n.(type) {
+					case *ast.ValueSpec:
+						for i, name := range stmt.Names {
+							if i < len(stmt.Values) {
+								vals := extractConstStringsFromExpr(stmt.Values[i], localSlices)
+								if len(vals) > 0 {
+									localSlices[name.Name] = vals
+								} else {
+									delete(localSlices, name.Name)
+								}
+							}
+						}
+					case *ast.AssignStmt:
+						if stmt.Tok == token.DEFINE || stmt.Tok == token.ASSIGN {
+							for i, lhs := range stmt.Lhs {
+								id, ok := lhs.(*ast.Ident)
+								if !ok || i >= len(stmt.Rhs) {
+									continue
+								}
+								vals := extractConstStringsFromExpr(stmt.Rhs[i], localSlices)
+								if len(vals) > 0 {
+									localSlices[id.Name] = vals
+								} else {
+									delete(localSlices, id.Name)
+								}
+							}
+						}
+					case *ast.CallExpr:
+						isGit, argOffset := isGitRunnerCall(stmt)
+						if !isGit || argOffset >= len(stmt.Args) {
+							return true
+						}
+						hasShow := false
+						hasNoTextconv := false
+						for _, arg := range stmt.Args[argOffset:] {
+							for _, lit := range extractConstStringsFromExpr(arg, localSlices) {
+								if lit == "show" {
+									hasShow = true
+								}
+								if lit == "--no-textconv" {
+									hasNoTextconv = true
+								}
+							}
+						}
+						if hasShow && !hasNoTextconv {
+							pos := fset.Position(stmt.Pos())
+							t.Errorf(
+								"%s:%d: porcelain git \"show\" invocation without \"--no-textconv\"; use plumbing \"git cat-file blob\" or pass \"--no-textconv\"",
+								pos.Filename,
+								pos.Line,
+							)
+						}
+					}
+					return true
+				})
+			}
+
+			for _, decl := range parsed.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				inspectBlock(fn.Body)
+			}
 		}
 	})
 
 	t.Run("NoUnredactedPercentQInDiagnostics", func(t *testing.T) {
-		pkgDirs := []string{
-			filepath.Join(root, "internal", "checkbar"),
-			filepath.Join(root, "internal", "delivery"),
-			filepath.Join(root, "internal", "sweepprep"),
-		}
-		files := collectNonTestGoFiles(t, pkgDirs...)
-		if len(files) == 0 {
-			t.Fatal("no Go source files found in checkbar/delivery/sweepprep")
+		pkgDirs := []struct {
+			dir         string
+			inSkillsPkg bool
+		}{
+			{dir: filepath.Join(root, "internal", "checkbar"), inSkillsPkg: false},
+			{dir: filepath.Join(root, "internal", "delivery"), inSkillsPkg: false},
+			{dir: filepath.Join(root, "internal", "sweepprep"), inSkillsPkg: false},
+			{dir: filepath.Join(root, "internal", "skills"), inSkillsPkg: true},
 		}
 		fset := token.NewFileSet()
-		for _, file := range files {
-			parsed, err := parser.ParseFile(fset, file, nil, 0)
-			if err != nil {
-				t.Fatalf("parse %s: %v", file, err)
+		totalFiles := 0
+		for _, pkg := range pkgDirs {
+			files := collectNonTestGoFiles(t, pkg.dir)
+			totalFiles += len(files)
+			for _, file := range files {
+				parsed, err := parser.ParseFile(fset, file, nil, 0)
+				if err != nil {
+					t.Fatalf("parse %s: %v", file, err)
+				}
+				ast.Inspect(parsed, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok || len(call.Args) < 1 {
+						return true
+					}
+					fnLabel, fmtIdx, matched := extractFormatCall(call, pkg.inSkillsPkg)
+					if !matched || fmtIdx >= len(call.Args) {
+						return true
+					}
+					fmtLit, ok := evalConstStringExpr(call.Args[fmtIdx])
+					if !ok || !strings.Contains(fmtLit, "%") {
+						return true
+					}
+					qIndices := extractPercentQArgIndices(fmtLit)
+					if len(qIndices) == 0 {
+						return true
+					}
+					fmtArgs := call.Args[fmtIdx+1:]
+					for _, idx := range qIndices {
+						if idx < 0 || idx >= len(fmtArgs) {
+							continue
+						}
+						if !isSafeDiagnosticArg(fmtArgs[idx]) {
+							pos := fset.Position(call.Pos())
+							t.Errorf(
+								"%s:%d: %s with %%q uses unredacted argument #%d; wrap with Redact*/Sanitize* (or Truncate*/PythonReprString of a redacted arg) or use a safe*/redacted*/sanitized* identifier",
+								pos.Filename,
+								pos.Line,
+								fnLabel,
+								idx+1,
+							)
+						}
+					}
+					return true
+				})
 			}
-			ast.Inspect(parsed, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok || len(call.Args) < 1 {
-					return true
-				}
-				sel, ok := call.Fun.(*ast.SelectorExpr)
-				if !ok || sel.Sel.Name != "Sprintf" {
-					return true
-				}
-				pkgID, ok := sel.X.(*ast.Ident)
-				if !ok || pkgID.Name != "fmt" {
-					return true
-				}
-				fmtLit, ok := evalConstStringExpr(call.Args[0])
-				if !ok || !strings.Contains(fmtLit, "%") {
-					return true
-				}
-				qIndices := extractPercentQArgIndices(fmtLit)
-				if len(qIndices) == 0 {
-					return true
-				}
-				fmtArgs := call.Args[1:]
-				for _, idx := range qIndices {
-					if idx < 0 || idx >= len(fmtArgs) {
-						continue
-					}
-					if !isSafeDiagnosticArg(fmtArgs[idx]) {
-						pos := fset.Position(call.Pos())
-						t.Errorf(
-							"%s:%d: fmt.Sprintf with %%q uses unredacted argument #%d; wrap with Redact*/Sanitize*/Truncate*/PythonReprString or use a safe*/redacted*/sanitized* identifier",
-							pos.Filename,
-							pos.Line,
-							idx+1,
-						)
-					}
-				}
-				return true
-			})
+		}
+		if totalFiles == 0 {
+			t.Fatal("no Go source files found in checkbar/delivery/sweepprep/skills")
 		}
 	})
 
@@ -406,19 +628,25 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			filepath.Join(root, "internal", "checkbar"),
 			filepath.Join(root, "internal", "delivery"),
 			filepath.Join(root, "internal", "sweepprep"),
+			filepath.Join(root, "internal", "skills"),
 		}
 		checkedFuncs := 0
 		for _, dir := range pkgDirs {
 			files := collectNonTestGoFiles(t, dir)
 			fset := token.NewFileSet()
-			funcBodies := make(map[string]*ast.BlockStmt)
-			var exportedGates []*ast.FuncDecl
-
+			parsedFiles := make([]*ast.File, 0, len(files))
 			for _, file := range files {
 				parsed, err := parser.ParseFile(fset, file, nil, 0)
 				if err != nil {
 					t.Fatalf("parse %s: %v", file, err)
 				}
+				parsedFiles = append(parsedFiles, parsed)
+			}
+			configStructs := collectConfigStructTypes(parsedFiles)
+			funcBodies := make(map[string]*ast.BlockStmt)
+			var exportedGates []*ast.FuncDecl
+
+			for _, parsed := range parsedFiles {
 				for _, decl := range parsed.Decls {
 					fn, ok := decl.(*ast.FuncDecl)
 					if !ok || fn.Recv != nil || fn.Body == nil {
@@ -431,10 +659,15 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 					name := fn.Name.Name
 					if !strings.HasPrefix(name, "Check") &&
 						!strings.HasPrefix(name, "Run") &&
-						!strings.HasPrefix(name, "Prepare") {
+						!strings.HasPrefix(name, "Prepare") &&
+						!strings.HasPrefix(name, "Sync") &&
+						!strings.HasPrefix(name, "Validate") &&
+						!strings.HasPrefix(name, "Inspect") {
 						continue
 					}
-					if hasConfigPtrParam(fn.Type.Params) || bodyCallsConfigLoader(fn.Body) {
+					if hasConfigPtrParam(fn.Type.Params) ||
+						hasConfigStructParam(fn.Type.Params, configStructs) ||
+						bodyCallsConfigLoader(fn.Body) {
 						exportedGates = append(exportedGates, fn)
 					}
 				}
@@ -520,30 +753,150 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 				}
 				ast.Inspect(fn.Body, func(n ast.Node) bool {
 					call, ok := n.(*ast.CallExpr)
-					if !ok || len(call.Args) != 3 {
+					if !ok {
 						return true
 					}
 					sel, ok := call.Fun.(*ast.SelectorExpr)
-					if !ok || sel.Sel.Name != "ReplaceAll" {
+					if !ok {
 						return true
 					}
 					pkgID, ok := sel.X.(*ast.Ident)
 					if !ok || pkgID.Name != "strings" {
 						return true
 					}
-					oldLit, oldOK := evalConstStringExpr(call.Args[1])
-					newLit, newOK := evalConstStringExpr(call.Args[2])
-					if oldOK && newOK && oldLit == `\` && newLit == "/" {
-						pos := fset.Position(call.Pos())
-						t.Errorf(
-							"%s:%d: unconditional strings.ReplaceAll(..., \"\\\\\", \"/\") in %s is forbidden outside config-normalization functions (POSIX git paths may contain literal backslashes)",
-							pos.Filename,
-							pos.Line,
-							fn.Name.Name,
-						)
+					switch sel.Sel.Name {
+					case "ReplaceAll":
+						if len(call.Args) == 3 {
+							oldLit, oldOK := evalConstStringExpr(call.Args[1])
+							newLit, newOK := evalConstStringExpr(call.Args[2])
+							if oldOK && newOK && oldLit == `\` && newLit == "/" {
+								pos := fset.Position(call.Pos())
+								t.Errorf(
+									"%s:%d: unconditional strings.ReplaceAll(..., \"\\\\\", \"/\") in %s is forbidden outside config-normalization functions (POSIX git paths may contain literal backslashes)",
+									pos.Filename,
+									pos.Line,
+									fn.Name.Name,
+								)
+							}
+						}
+					case "Replace":
+						if len(call.Args) == 4 {
+							oldLit, oldOK := evalConstStringExpr(call.Args[1])
+							newLit, newOK := evalConstStringExpr(call.Args[2])
+							if oldOK && newOK && oldLit == `\` && newLit == "/" {
+								pos := fset.Position(call.Pos())
+								t.Errorf(
+									"%s:%d: unconditional strings.Replace(..., \"\\\\\", \"/\", ...) in %s is forbidden outside config-normalization functions (POSIX git paths may contain literal backslashes)",
+									pos.Filename,
+									pos.Line,
+									fn.Name.Name,
+								)
+							}
+						}
+					case "NewReplacer":
+						for i := 0; i+1 < len(call.Args); i += 2 {
+							oldLit, oldOK := evalConstStringExpr(call.Args[i])
+							newLit, newOK := evalConstStringExpr(call.Args[i+1])
+							if oldOK && newOK && oldLit == `\` && newLit == "/" {
+								pos := fset.Position(call.Pos())
+								t.Errorf(
+									"%s:%d: unconditional strings.NewReplacer(\"\\\\\", \"/\") in %s is forbidden outside config-normalization functions (POSIX git paths may contain literal backslashes)",
+									pos.Filename,
+									pos.Line,
+									fn.Name.Name,
+								)
+								break
+							}
+						}
 					}
 					return true
 				})
+			}
+		}
+	})
+
+	t.Run("TightenedASTHelpersSelfCheck", func(t *testing.T) {
+		src := `package sample
+import (
+	"context"
+	"os/exec"
+)
+func demo(ctx context.Context, gitBin, raw, safeVal string) {
+	_ = TruncateExcerptRunes(raw, 64)
+	_ = TruncateExcerptRunes(safeVal, 64)
+	_ = PythonReprString(raw)
+	_ = PythonReprString(redactText(raw))
+	args := []string{"show", "HEAD:foo"}
+	_ = exec.CommandContext(ctx, gitBin, args...)
+	_ = exec.Command(gitBin, []string{"show", "HEAD:bar"}...)
+}
+`
+		fset := token.NewFileSet()
+		parsed, err := parser.ParseFile(fset, "sample.go", src, 0)
+		if err != nil {
+			t.Fatalf("parse sample: %v", err)
+		}
+		var truncateRaw, truncateSafe, reprRaw, reprRedacted *ast.CallExpr
+		var gitCalls []*ast.CallExpr
+		localSlices := map[string][]string{}
+		ast.Inspect(parsed, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				if len(x.Lhs) == 1 && len(x.Rhs) == 1 {
+					if id, ok := x.Lhs[0].(*ast.Ident); ok && id.Name == "args" {
+						localSlices[id.Name] = extractConstStringsFromExpr(x.Rhs[0], localSlices)
+					}
+				}
+			case *ast.CallExpr:
+				if id, ok := x.Fun.(*ast.Ident); ok {
+					switch id.Name {
+					case "TruncateExcerptRunes":
+						if truncateRaw == nil {
+							truncateRaw = x
+						} else {
+							truncateSafe = x
+						}
+					case "PythonReprString":
+						if reprRaw == nil {
+							reprRaw = x
+						} else {
+							reprRedacted = x
+						}
+					}
+				}
+				if ok, _ := isGitRunnerCall(x); ok {
+					gitCalls = append(gitCalls, x)
+				}
+			}
+			return true
+		})
+		if isSafeDiagnosticArg(truncateRaw) {
+			t.Errorf("TruncateExcerptRunes(raw, 64) must NOT be treated as safe")
+		}
+		if !isSafeDiagnosticArg(truncateSafe) {
+			t.Errorf("TruncateExcerptRunes(safeVal, 64) must be treated as safe")
+		}
+		if isSafeDiagnosticArg(reprRaw) {
+			t.Errorf("PythonReprString(raw) must NOT be treated as safe")
+		}
+		if !isSafeDiagnosticArg(reprRedacted) {
+			t.Errorf("PythonReprString(redactText(raw)) must be treated as safe")
+		}
+		if len(gitCalls) != 2 {
+			t.Fatalf("expected 2 exec.Command* gitBin calls detected, got %d", len(gitCalls))
+		}
+		for i, c := range gitCalls {
+			_, off := isGitRunnerCall(c)
+			foundShow := false
+			for _, arg := range c.Args[off:] {
+				for _, lit := range extractConstStringsFromExpr(arg, localSlices) {
+					if lit == "show" {
+						foundShow = true
+					}
+				}
+			}
+			if !foundShow {
+				t.Errorf("git call #%d failed to expand \"show\" from composite literal / local slice variable", i+1)
 			}
 		}
 	})

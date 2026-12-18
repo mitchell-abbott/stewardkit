@@ -3874,6 +3874,88 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 		if _, err := CheckRepoSpecialistsFreshGate(ctx, r, exclCfg); err == nil {
 			t.Errorf("ModeExcluded must fail closed")
 		}
+
+		// 10. R1-1: Whitespace-padded specialist directory entry must FAIL closed (POSIX)
+		t.Run("whitespace_padded_domain_dir_fails_closed", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("Windows strips trailing spaces from directory names")
+			}
+			hPad, rPad, cfgPad, pktPad := setupFreshRepo(t, "repo")
+			fpPad := pktPad.Fingerprint
+			writeFileTest(t, rPad, ".stewardkit/specialists/ backend /SKILL.md",
+				renderValidSkill("backend", fpPad.StewardKitVersion, fpPad.StackManifestHash, fpPad.RulesHash, nowGenAt))
+			resPad, err := CheckRepoSpecialistsFreshGate(ctx, rPad, cfgPad)
+			if err != nil {
+				t.Fatalf("CheckRepoSpecialistsFreshGate unexpected error: %v", err)
+			}
+			if resPad.Status != checks.StatusFail || !strings.Contains(resPad.Detail, "invalid specialist domain slug") {
+				t.Errorf("whitespace-padded specialist dir expected FAIL with invalid domain slug, got res=%+v", resPad)
+			}
+			repPad, err := RunCheckBar(ctx, rPad, Options{HomeDir: hPad, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("whitespace-padded RunCheckBar: %v", err)
+			}
+			if repPad.OK || len(repPad.RepoSpecialistFreshnessViolations) != 1 ||
+				repPad.RepoSpecialistFreshnessViolations[0].Freshness != string(skills.FreshnessInvalid) {
+				t.Errorf("whitespace-padded RunCheckBar expected 1 invalid violation, got ok=%v viols=%+v",
+					repPad.OK, repPad.RepoSpecialistFreshnessViolations)
+			}
+		})
+
+		// 11. R1-4: Anchored and empty-normalizing specialists.repo_dir values must FAIL closed
+		t.Run("anchored_and_empty_normalized_repo_dir_fails_closed", func(t *testing.T) {
+			cases := []struct {
+				name       string
+				repoDir    string
+				wantStatus string
+				wantSubstr string
+			}{
+				{
+					name:       "root_slash",
+					repoDir:    "/",
+					wantStatus: checks.StatusFail,
+					wantSubstr: "repository-relative path",
+				},
+				{
+					name:       "root_backslash",
+					repoDir:    `\`,
+					wantStatus: checks.StatusFail,
+					wantSubstr: "repository-relative path",
+				},
+				{
+					name:       "dot_slash",
+					repoDir:    "./",
+					wantStatus: checks.StatusFail,
+					wantSubstr: "non-empty repository-relative directory",
+				},
+				{
+					name:       "dot",
+					repoDir:    ".",
+					wantStatus: checks.StatusFail,
+					wantSubstr: "invalid path segment",
+				},
+				{
+					name:       "empty_passes_skip",
+					repoDir:    "",
+					wantStatus: checks.StatusPass,
+					wantSubstr: "skipped (specialists.repo_dir is empty)",
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					cfgCopy := *cfgLoaded
+					cfgCopy.Specialists.RepoDir = tc.repoDir
+					res, err := CheckRepoSpecialistsFreshGate(ctx, r, &cfgCopy)
+					if err != nil {
+						t.Fatalf("CheckRepoSpecialistsFreshGate(RepoDir=%q) unexpected error: %v", tc.repoDir, err)
+					}
+					if res.Status != tc.wantStatus || !strings.Contains(res.Detail, tc.wantSubstr) {
+						t.Errorf("CheckRepoSpecialistsFreshGate(RepoDir=%q) = %+v, want status=%s containing %q",
+							tc.repoDir, res, tc.wantStatus, tc.wantSubstr)
+					}
+				})
+			}
+		})
 	})
 
 	t.Run("intent_propagation_gate", func(t *testing.T) {

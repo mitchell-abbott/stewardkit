@@ -3,6 +3,7 @@ package skills
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -549,6 +550,173 @@ func TestSyncRepoSpecialistsMetadata(t *testing.T) {
 					t.Fatalf("got err=%v, want substring %q", err, tc.wantErr)
 				}
 			})
+		}
+	})
+
+	t.Run("r1_1_rejects_whitespace_padded_domain_dir_alongside_real_domain", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX trailing-space directory name test")
+		}
+		repo, home := makeSyncTestRepo(t, "repo")
+		outside := t.TempDir()
+		outsideFile := filepath.Join(outside, "SKILL.md")
+		if err := os.WriteFile(outsideFile, []byte("outside secret"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		realSkill := filepath.Join(repo, ".stewardkit", "specialists", "backend", "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(realSkill), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		origDoc := makeSyncTestSkillDoc("backend", "0.9.0", strings.Repeat("1", 64), strings.Repeat("2", 64), "2026-01-15T12:34:56Z", "\n", "")
+		if err := os.WriteFile(realSkill, []byte(origDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		paddedDir := filepath.Join(repo, ".stewardkit", "specialists", " backend ")
+		if err := os.MkdirAll(paddedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, filepath.Join(paddedDir, "SKILL.md")); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := SyncRepoSpecialistsMetadata(context.Background(), SyncMetadataOptions{
+			RepoRoot:          repo,
+			HomeDir:           home,
+			StewardKitVersion: "1.2.3",
+		})
+		if err == nil || !strings.Contains(err.Error(), "invalid specialist domain directory") {
+			t.Fatalf("expected whitespace-padded domain directory rejection, got err=%v", err)
+		}
+		gotReal, readErr := os.ReadFile(realSkill)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(gotReal) != origDoc {
+			t.Fatalf("real backend SKILL.md must not be mutated when invalid sibling entry is rejected")
+		}
+	})
+
+	t.Run("r1_2_redacts_secrets_in_result_copy_and_marshal_json", func(t *testing.T) {
+		ghTok := "ghp_" + strings.Repeat("Q7w8", 10)
+		urlPass := strings.Repeat("Z9x8", 3)
+		urlCred := "https://alice:" + urlPass + "@git.acme-internal.org/repo.git"
+
+		// Nil receiver returns non-nil slices so JSON emits [] rather than null.
+		var nilRes *SyncMetadataResult
+		nilCopy := nilRes.RedactedCopy()
+		if nilCopy.UpdatedFiles == nil || nilCopy.UnchangedFiles == nil || nilCopy.Warnings == nil {
+			t.Fatalf("expected non-nil slices from nil RedactedCopy, got %+v", nilCopy)
+		}
+
+		// Direct MarshalJSON redacts all secret-bearing fields and preserves HTML chars (SetEscapeHTML(false)).
+		rawRes := &SyncMetadataResult{
+			OK:       true,
+			RepoRoot: "/tmp/" + ghTok + "/repo",
+			DryRun:   true,
+			Fingerprint: TailorFingerprint{
+				StewardKitVersion: "1.2.3-" + ghTok,
+				StackManifestHash: strings.Repeat("a", 64),
+				RulesHash:         strings.Repeat("b", 64),
+			},
+			UpdatedFiles:   []string{".stewardkit/" + ghTok + "/backend/SKILL.md"},
+			UnchangedFiles: []string{".stewardkit/" + urlCred + "/frontend/SKILL.md"},
+			Warnings:       []string{"remote " + urlCred + " & <tag> token " + ghTok},
+		}
+		directBytes, err := rawRes.MarshalJSON()
+		if err != nil {
+			t.Fatalf("MarshalJSON() failed: %v", err)
+		}
+		if !strings.Contains(string(directBytes), "& <tag>") {
+			t.Errorf("MarshalJSON() should disable HTML escaping: %s", string(directBytes))
+		}
+		marshaledPtr, err := json.Marshal(rawRes)
+		if err != nil {
+			t.Fatalf("json.Marshal(ptr) failed: %v", err)
+		}
+		marshaledVal, err := json.Marshal(*rawRes)
+		if err != nil {
+			t.Fatalf("json.Marshal(val) failed: %v", err)
+		}
+		for label, blob := range map[string]string{
+			"direct": string(directBytes),
+			"ptr":    string(marshaledPtr),
+			"val":    string(marshaledVal),
+		} {
+			if strings.Contains(blob, ghTok) {
+				t.Errorf("MarshalJSON(%s) leaked raw token: %s", label, blob)
+			}
+			if strings.Contains(blob, urlPass) {
+				t.Errorf("MarshalJSON(%s) leaked raw URL password: %s", label, blob)
+			}
+		}
+
+		// End-to-end SyncRepoSpecialistsMetadata with synthetic token in specialists.repo_dir.
+		repo, home := makeSyncTestRepo(t, "repo")
+		secretRepoDir := ".stewardkit/" + ghTok + "/specialists"
+		tomlBody := "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"subagents\"\n" +
+			"\n[stewardkit.specialists]\nstorage = \"repo\"\nrepo_dir = \"" + secretRepoDir + "\"\n"
+		if err := os.WriteFile(filepath.Join(repo, ".stewardkit.toml"), []byte(tomlBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		skillPath := filepath.Join(repo, filepath.FromSlash(secretRepoDir), "backend", "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		staleDoc := makeSyncTestSkillDoc("backend", "0.9.0", strings.Repeat("1", 64), strings.Repeat("2", 64), "2020-01-01T00:00:00Z", "\n", "")
+		if err := os.WriteFile(skillPath, []byte(staleDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := SyncRepoSpecialistsMetadata(context.Background(), SyncMetadataOptions{
+			RepoRoot:          repo,
+			HomeDir:           home,
+			StewardKitVersion: "1.2.3",
+			Now:               func() time.Time { return time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC) },
+		})
+		if err != nil {
+			t.Fatalf("SyncRepoSpecialistsMetadata with secret repo_dir failed: %v", err)
+		}
+		blobBytes, err := json.Marshal(res)
+		if err != nil {
+			t.Fatalf("json.Marshal(res) failed: %v", err)
+		}
+		if strings.Contains(string(blobBytes), ghTok) {
+			t.Fatalf("SyncMetadataResult.MarshalJSON leaked raw token from specialists.repo_dir: %s", string(blobBytes))
+		}
+	})
+
+	t.Run("r1_3_rejects_intermediate_ancestor_symlink_in_multi_segment_repo_dir", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX symlink intermediate ancestor test")
+		}
+		repo, home := makeSyncTestRepo(t, "repo")
+		tomlBody := "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"subagents\"\n" +
+			"\n[stewardkit.specialists]\nstorage = \"repo\"\nrepo_dir = \"team/specialists\"\n"
+		if err := os.WriteFile(filepath.Join(repo, ".stewardkit.toml"), []byte(tomlBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outside := t.TempDir()
+		outsideSkill := filepath.Join(outside, "specialists", "backend", "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(outsideSkill), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		staleDoc := makeSyncTestSkillDoc("backend", "0.9.0", strings.Repeat("1", 64), strings.Repeat("2", 64), "2026-01-15T12:34:56Z", "\n", "")
+		if err := os.WriteFile(outsideSkill, []byte(staleDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(repo, "team")); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := SyncRepoSpecialistsMetadata(context.Background(), SyncMetadataOptions{
+			RepoRoot:          repo,
+			HomeDir:           home,
+			StewardKitVersion: "1.2.3",
+		})
+		if err == nil || !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("expected ErrSymlinkOrJunction for symlinked intermediate segment 'team', got err=%v", err)
 		}
 	})
 }

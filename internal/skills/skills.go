@@ -910,7 +910,7 @@ func normalizeSelectedHarnesses(selected []string) ([]string, error) {
 		if !allowedSet[cleaned] {
 			return nil, newSkillsError(
 				"unknown harness %q; allowed values: %s",
-				raw,
+				redactSkillsText(raw),
 				strings.Join(canonical, ", "),
 			)
 		}

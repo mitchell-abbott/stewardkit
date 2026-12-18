@@ -259,16 +259,16 @@ func repoCacheIDForOS(repoRoot, goos string) (string, error) {
 	}
 	expanded, err := config.ExpandUser(trimmed)
 	if err != nil {
-		return "", wrapSkillsError(err, "unable to expand repository root %q: %v", repoRoot, err)
+		return "", wrapSkillsError(err, "unable to expand repository root %q: %v", redactSkillsText(repoRoot), err)
 	}
 	resolved, resErr := fsutil.ResolvePathStrictCycles(expanded)
 	if resErr != nil {
 		if errors.Is(resErr, fsutil.ErrSymlinkLoop) || errors.Is(resErr, fsutil.ErrInvalidPath) {
-			return "", wrapSkillsError(resErr, "unable to resolve repository root %q: %v", repoRoot, resErr)
+			return "", wrapSkillsError(resErr, "unable to resolve repository root %q: %v", redactSkillsText(repoRoot), resErr)
 		}
 		absPath, absErr := filepath.Abs(expanded)
 		if absErr != nil {
-			return "", wrapSkillsError(resErr, "unable to resolve repository root %q: %v", repoRoot, resErr)
+			return "", wrapSkillsError(resErr, "unable to resolve repository root %q: %v", redactSkillsText(repoRoot), resErr)
 		}
 		resolved = absPath
 	}
@@ -498,18 +498,18 @@ func InspectRepoContext(
 	}
 	expanded, err := config.ExpandUser(trimmedRoot)
 	if err != nil {
-		return nil, wrapSkillsError(err, "unable to expand repository root %q: %v", repoRoot, err)
+		return nil, wrapSkillsError(err, "unable to expand repository root %q: %v", redactSkillsText(repoRoot), err)
 	}
 	resolvedRoot, err := fsutil.ResolveDirStrictCycles(expanded)
 	if err != nil {
-		return nil, wrapSkillsError(err, "unable to resolve repository directory %q: %v", repoRoot, err)
+		return nil, wrapSkillsError(err, "unable to resolve repository directory %q: %v", redactSkillsText(repoRoot), err)
 	}
 	info, statErr := os.Stat(resolvedRoot)
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
 			return nil, newSkillsError("repository directory does not exist: %s", repoRoot)
 		}
-		return nil, wrapSkillsError(statErr, "unable to inspect repository directory %q: %v", repoRoot, statErr)
+		return nil, wrapSkillsError(statErr, "unable to inspect repository directory %q: %v", redactSkillsText(repoRoot), statErr)
 	}
 	if !info.IsDir() {
 		return nil, newSkillsError("repository path is not a directory: %s", resolvedRoot)
@@ -522,7 +522,7 @@ func InspectRepoContext(
 
 	rootHandle, err := os.OpenRoot(resolvedRoot)
 	if err != nil {
-		return nil, wrapSkillsError(err, "unable to open repository root %q: %v", resolvedRoot, err)
+		return nil, wrapSkillsError(err, "unable to open repository root %q: %v", redactSkillsText(resolvedRoot), err)
 	}
 	defer rootHandle.Close()
 

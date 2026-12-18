@@ -1503,7 +1503,7 @@ func MatchSkillsFromDiff(
 		effectiveBase = *opts.BaseRef
 	}
 	if err := gitutil.ValidateGitRef(effectiveBase); err != nil {
-		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "invalid base ref %q: %v", effectiveBase, err)
+		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "invalid base ref %q: %v", redactSkillsText(effectiveBase), err)
 	}
 
 	headRes, err := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
@@ -1512,16 +1512,16 @@ func MatchSkillsFromDiff(
 		return nil, DiffSkillRouting{}, nil, newSkillsError("HEAD has no commits yet")
 	}
 	if !oidHexRE.MatchString(headSHA) {
-		return nil, DiffSkillRouting{}, nil, newSkillsError("unexpected HEAD commit OID: %q", headSHA)
+		return nil, DiffSkillRouting{}, nil, newSkillsError("unexpected HEAD commit OID: %q", redactSkillsText(headSHA))
 	}
 
 	baseRes, err := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", effectiveBase+"^{commit}")
 	baseSHA := strings.TrimSpace(baseRes.Stdout)
 	if err != nil || baseRes.ExitCode != 0 || baseSHA == "" {
-		return nil, DiffSkillRouting{}, nil, newSkillsError("base ref %q could not be resolved; pass --base <ref>", effectiveBase)
+		return nil, DiffSkillRouting{}, nil, newSkillsError("base ref %q could not be resolved; pass --base <ref>", redactSkillsText(effectiveBase))
 	}
 	if !oidHexRE.MatchString(baseSHA) {
-		return nil, DiffSkillRouting{}, nil, newSkillsError("unexpected base commit OID for %q: %q", effectiveBase, baseSHA)
+		return nil, DiffSkillRouting{}, nil, newSkillsError("unexpected base commit OID for %q: %q", redactSkillsText(effectiveBase), redactSkillsText(baseSHA))
 	}
 
 	nameStatusRes, err := gitutil.RunGit(
@@ -1779,7 +1779,7 @@ func CollectTailorChangedFiles(
 	}
 	if explicitBase {
 		if err := gitutil.ValidateGitRef(effectiveBase); err != nil {
-			return nil, wrapSkillsError(err, "invalid base ref %q: %v", effectiveBase, err)
+			return nil, wrapSkillsError(err, "invalid base ref %q: %v", redactSkillsText(effectiveBase), err)
 		}
 	}
 
@@ -1813,7 +1813,7 @@ func CollectTailorChangedFiles(
 		hasBase := baseErr == nil && baseRes.ExitCode == 0 && oidHexRE.MatchString(baseSHA)
 		if !hasBase {
 			if explicitBase {
-				return nil, newSkillsError("base ref %q could not be resolved; pass --base <ref>", effectiveBase)
+				return nil, newSkillsError("base ref %q could not be resolved; pass --base <ref>", redactSkillsText(effectiveBase))
 			}
 		} else {
 			nameStatusRes, diffErr := gitutil.RunGit(

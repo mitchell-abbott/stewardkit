@@ -661,7 +661,7 @@ func BlueprintForDomain(domain string) DomainBlueprint {
 		Domain:  norm,
 		Title:   title + " Specialist",
 		Kind:    DomainKindCustom,
-		Mission: fmt.Sprintf("Deliver high-craft, repo-grounded engineering guidance, implementation, and verification for the %q domain anchored in this repository's live stack, runtimes, and StewardKit workflow contract.", norm),
+		Mission: fmt.Sprintf("Deliver high-craft, repo-grounded engineering guidance, implementation, and verification for the %q domain anchored in this repository's live stack, runtimes, and StewardKit workflow contract.", redactSkillsText(norm)),
 		CoreMethodology: []string{
 			fmt.Sprintf("Ground every %s design and implementation decision in the repository's detected languages, runtimes, dependencies, and docs.intent requirements.", norm),
 			"Enforce clear module boundaries, explicit contracts, deterministic error handling (fail closed), and maintainable abstractions without premature over-engineering.",
@@ -730,7 +730,7 @@ func RenderTailorBrief(opts TailorBriefOptions) (string, error) {
 			return "", newSkillsError("tailor brief storage 'repo' requires Project Mode (.stewardkit.toml)")
 		}
 	default:
-		return "", newSkillsError("invalid tailor brief storage %q: must be 'cache' or 'repo'", opts.Storage)
+		return "", newSkillsError("invalid tailor brief storage %q: must be 'cache' or 'repo'", redactSkillsText(string(opts.Storage)))
 	}
 
 	bp := BlueprintForDomain(slug)

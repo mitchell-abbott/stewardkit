@@ -506,7 +506,7 @@ func readVerifiedRegularSkillFile(rawPath string) (string, string, error) {
 	}
 	expanded, err := config.ExpandUser(trimmed)
 	if err != nil {
-		return "", "", wrapSkillsError(err, "unable to expand skill path %q: %v", rawPath, err)
+		return "", "", wrapSkillsError(err, "unable to expand skill path %q: %v", redactSkillsText(rawPath), err)
 	}
 	if strings.HasSuffix(expanded, "/") || (runtime.GOOS == "windows" && strings.HasSuffix(expanded, `\`)) {
 		return "", "", newSkillsError("skill file path must not end with a path separator: %s", rawPath)
@@ -1107,7 +1107,7 @@ func validateStrictFrontmatter(
 		} else {
 			out.meta.Domain = slug
 			if expectedDomain != "" && slug != expectedDomain {
-				addErr("domain_mismatch", "", fmt.Sprintf("frontmatter domain %q does not match expected domain %q", slug, expectedDomain))
+				addErr("domain_mismatch", "", fmt.Sprintf("frontmatter domain %q does not match expected domain %q", redactSkillsText(slug), redactSkillsText(expectedDomain)))
 				fieldErr = true
 			}
 		}

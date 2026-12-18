@@ -442,7 +442,7 @@ func (a *App) newSkillsSyncMetadataCommand() *cobra.Command {
 			}
 
 			if asJSON {
-				if err := emitJSON(a.Stdout, res); err != nil {
+				if err := emitJSON(a.Stdout, res.RedactedCopy()); err != nil {
 					return a.emitError("skills sync-metadata", err, false)
 				}
 				return nil
@@ -454,17 +454,17 @@ func (a *App) newSkillsSyncMetadataCommand() *cobra.Command {
 				updateStatus = "WOULD_UPDATE"
 			}
 			for _, rel := range res.UpdatedFiles {
-				rows = append(rows, [3]string{updateStatus, "specialist", sanitizeTerminalPath(rel)})
+				rows = append(rows, [3]string{updateStatus, "specialist", sanitizeTerminalPath(prescreens.RedactSecretsInText(rel))})
 			}
 			for _, rel := range res.UnchangedFiles {
-				rows = append(rows, [3]string{"UNCHANGED", "specialist", sanitizeTerminalPath(rel)})
+				rows = append(rows, [3]string{"UNCHANGED", "specialist", sanitizeTerminalPath(prescreens.RedactSecretsInText(rel))})
 			}
 			rows = append(rows, [3]string{
 				"INFO",
 				"fingerprint",
 				fmt.Sprintf(
 					"version=%s stack=%s rules=%s",
-					sanitizeTerminalText(res.Fingerprint.StewardKitVersion),
+					sanitizeTerminalText(prescreens.RedactSecretsInText(res.Fingerprint.StewardKitVersion)),
 					shortHashDisplay(res.Fingerprint.StackManifestHash),
 					shortHashDisplay(res.Fingerprint.RulesHash),
 				),
@@ -475,7 +475,7 @@ func (a *App) newSkillsSyncMetadataCommand() *cobra.Command {
 			}
 			rows = append(rows, [3]string{"INFO", "summary", summary})
 			for _, w := range res.Warnings {
-				rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(w))})
+				rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(prescreens.RedactSecretsInText(w))})
 			}
 			printTable(a.Stdout, rows)
 			return nil

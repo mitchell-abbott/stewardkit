@@ -905,4 +905,71 @@ func TestSkillsTailorRound2CLIRegressions(t *testing.T) {
 			t.Errorf("expected storage=cache repo to fail closed, got code=%d out=%s", code, out)
 		}
 	})
+
+	t.Run("r1_2_sync_metadata_cli_redacts_secrets_in_json_and_table_output", func(t *testing.T) {
+		ghTok := "ghp_" + strings.Repeat("R5t6", 10)
+		secretRepoDir := ".stewardkit/" + ghTok + "/specialists"
+		secHome := t.TempDir()
+		secRepo := t.TempDir()
+		mustWrite := func(rel, body string) {
+			t.Helper()
+			full := filepath.Join(secRepo, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mustWrite(".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"subagents\"\n\n[stewardkit.specialists]\nstorage = \"repo\"\nrepo_dir = \""+secretRepoDir+"\"\n")
+		mustWrite("go.mod", "module example.com/cli-sync-secret-test\n\ngo 1.24.0\n\nrequire github.com/spf13/cobra v1.9.1\n")
+		mustWrite("AGENTS.md", "# Repo Rules\nKeep generated_at immutable on metadata sync.\n")
+		mustWrite("docs/intent.md", "# Owner Intent\nSingle static Go CLI.\n")
+
+		// Use an old generated_at so post-write validation also emits a ttl_days warning containing relPath!
+		oldGenAt := "2020-01-01T00:00:00Z"
+		staleDoc := makeCLITailoredSkillDoc("backend", "0.9.0", strings.Repeat("1", 64), strings.Repeat("2", 64), oldGenAt)
+		skillRel := secretRepoDir + "/backend/SKILL.md"
+		mustWrite(skillRel, staleDoc)
+
+		// 1. --dry-run --json must redact secret token from updated_files.
+		code, dryOut, dryErr := runCLI(t, nil, "skills", "sync-metadata", secRepo, "--home", secHome, "--dry-run", "--json")
+		if code != 0 {
+			t.Fatalf("dry-run --json failed (%d): out=%s err=%s", code, dryOut, dryErr)
+		}
+		if strings.Contains(dryOut+dryErr, ghTok) {
+			t.Fatalf("skills sync-metadata --dry-run --json leaked raw token: out=%s err=%s", dryOut, dryErr)
+		}
+
+		// 2. Live --json must redact secret token from updated_files and warnings.
+		code, jsonOut, jsonErr := runCLI(t, nil, "skills", "sync-metadata", secRepo, "--home", secHome, "--json")
+		if code != 0 {
+			t.Fatalf("live --json failed (%d): out=%s err=%s", code, jsonOut, jsonErr)
+		}
+		if strings.Contains(jsonOut+jsonErr, ghTok) {
+			t.Fatalf("skills sync-metadata --json leaked raw token: out=%s err=%s", jsonOut, jsonErr)
+		}
+
+		// 3. Human table output on UNCHANGED row must redact secret token.
+		code, unchOut, unchErr := runCLI(t, nil, "skills", "sync-metadata", secRepo, "--home", secHome)
+		if code != 0 {
+			t.Fatalf("human unchanged run failed (%d): out=%s err=%s", code, unchOut, unchErr)
+		}
+		if strings.Contains(unchOut+unchErr, ghTok) {
+			t.Fatalf("skills sync-metadata human output (UNCHANGED) leaked raw token: out=%s err=%s", unchOut, unchErr)
+		}
+
+		// 4. Reset to stale and run human table mode to exercise UPDATED + WARN rows.
+		mustWrite(skillRel, staleDoc)
+		code, updOut, updErr := runCLI(t, nil, "skills", "sync-metadata", secRepo, "--home", secHome)
+		if code != 0 {
+			t.Fatalf("human update run failed (%d): out=%s err=%s", code, updOut, updErr)
+		}
+		if strings.Contains(updOut+updErr, ghTok) {
+			t.Fatalf("skills sync-metadata human output (UPDATED/WARN) leaked raw token: out=%s err=%s", updOut, updErr)
+		}
+		if !strings.Contains(updOut, "UPDATED") || !strings.Contains(updOut, "WARN") {
+			t.Errorf("expected UPDATED and WARN rows in human table output, got:\n%s", updOut)
+		}
+	})
 }

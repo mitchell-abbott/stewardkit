@@ -6,15 +6,22 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/deterministic-guardrails` | Dec 17, 2026, 11:17 PM CST | Round 1 Implementation | Round 1 Frozen Review Sweep (`release/next` @ `cad1796`) |
+| `feat/deterministic-guardrails` | Dec 17, 2026, 11:17 PM CST | Round 2 Fixes Applied | Round 2 Pre-Commit Triage & Fresh Re-Sweep |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Deterministic Guardrails Implementation & Same-Turn Doc Propagation (`Dec 17, 2026, 11:17 PM CST`):** Branched `feat/deterministic-guardrails` off `release/next` @ `cad1796` (targeting `release/next`). Scope: add `repo_specialists_fresh` and `intent_propagation` Bar gates across `check-bar`, `sweep-prep`, and `check-delivery`, add deterministic `stewardkit skills sync-metadata`, add `stewardkit-check-bar` to `.pre-commit-hooks.yaml`, add Go AST security-invariant contract tests in `internal/cli/security_invariants_contract_test.go`, and propagate owner-approved docs across `docs/intent.md`, `README.md`, `docs/how-it-works.md`, `docs/configuration.md`, `CHANGELOG.md`, and bundled skills in Round 1.
+- **Step 2 — Round 1 Frozen Review Sweep & Round 2 Fixes (`Dec 17, 2026, 11:46 PM CST`):** Round 1 Performance Audit returned CLEAN (`0 Critical | 0 High | 0 Medium | 0 Low`), Code Review surfaced `3` kept findings, and Security Audit surfaced `5` kept findings, independently triaged and deduplicated to `7` total kept findings (`DG-R1-1`–`DG-R1-7`, all fixed in Round 2) plus `4` non-blocking nits logged under `docs/nits/{performance,wording,style}.md`.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | Round 1 implementation in progress; no sweep findings recorded yet. |
+| `DG-R1-1` | Keep | Bug / Safety bypass | Fixed | R1-1 (CR-1 + SEC-1, Medium) — Fixed in Round 2 with pinning regression coverage. |
+| `DG-R1-2` | Keep | Safety bypass | Fixed | R1-2 (SEC-2, Medium) — Fixed in Round 2 with pinning regression coverage. |
+| `DG-R1-3` | Keep | Safety bypass | Fixed | R1-3 (SEC-3, Low) — Fixed in Round 2 with pinning regression coverage. |
+| `DG-R1-4` | Keep | Safety bypass | Fixed | R1-4 (SEC-4, Low) — Fixed in Round 2 with pinning regression coverage. |
+| `DG-R1-5` | Keep | Safety bypass | Fixed | R1-5 (SEC-5, Low) — Tightened all four AST security-invariant checks in internal/cli/security_invariants_contract_test.go (slice-literal spreads and git executable variables, internal/skills %q and ModeExcluded coverage plus Truncate*/PythonReprString recursion, and strings.Replace/strings.NewReplacer backslash checks) in Round 2. |
+| `DG-R1-6` | Keep | Wrong docs | Fixed | R1-6 (CR-2, Medium) — Updated docs/how-it-works.md (TestSecurityAndGitInvariantsContract) to match the exact four AST checks and package scopes in Round 2. |
+| `DG-R1-7` | Keep | Wrong docs | Fixed | R1-7 (CR-3, Low) — Updated docs/tests.md (TestCheckProtectedFilesGate, TestSecurityAndGitInvariantsContract, TestSkillsMissingSubcommandListsAllSix, TestSkillsTailorRound2CLIRegressions) to reflect added subtests and sync-metadata coverage in Round 2. |
 
 ## Completed Branches
 

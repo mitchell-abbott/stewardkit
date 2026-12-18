@@ -2428,6 +2428,14 @@ func checkSpecialistGeneratedAt(
 	cfg *config.Config,
 	gitCache *gitContextCache,
 ) (checks.CheckResult, []SpecialistGeneratedAtViolation, error) {
+	if cfg == nil {
+		return checks.CheckResult{}, nil, &CheckBarError{Msg: "config must not be nil"}
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return checks.CheckResult{}, nil, &CheckBarError{
+			Msg: "directory is excluded by user config (projectless.exclude_paths)",
+		}
+	}
 	if cfg.Mode != config.ModeProject {
 		return checks.CheckResult{
 			Name:   "specialist_generated_at",
@@ -2622,17 +2630,13 @@ func checkRepoSpecialistsFresh(
 	}
 
 	rawRepoDir := strings.TrimSpace(cfg.Specialists.RepoDir)
-	repoDir := normalizeRepoRelDir(rawRepoDir)
-	if repoDir == "" {
+	if rawRepoDir == "" {
 		return checks.CheckResult{
 			Name:   "repo_specialists_fresh",
 			Status: checks.StatusPass,
 			Detail: "skipped (specialists.repo_dir is empty)",
 		}, []RepoSpecialistFreshnessViolation{}, nil
 	}
-
-	safeRepoDir := prescreens.RedactSecretsInText(repoDir)
-	dirSegs := strings.Split(repoDir, "/")
 	if fsutil.IsAnchoredPath(rawRepoDir) {
 		viols := []RepoSpecialistFreshnessViolation{{
 			File:      prescreens.RedactSecretsInText(rawRepoDir),
@@ -2641,6 +2645,19 @@ func checkRepoSpecialistsFresh(
 		}}
 		return formatRepoSpecialistsFreshResult(viols, 0), viols, nil
 	}
+
+	repoDir := normalizeRepoRelDir(rawRepoDir)
+	if repoDir == "" {
+		viols := []RepoSpecialistFreshnessViolation{{
+			File:      prescreens.RedactSecretsInText(rawRepoDir),
+			Freshness: string(skills.FreshnessInvalid),
+			Reason:    "specialists.repo_dir must resolve to a non-empty repository-relative directory",
+		}}
+		return formatRepoSpecialistsFreshResult(viols, 0), viols, nil
+	}
+
+	safeRepoDir := prescreens.RedactSecretsInText(repoDir)
+	dirSegs := strings.Split(repoDir, "/")
 	for _, seg := range dirSegs {
 		if seg == "" || seg == "." || seg == ".." || strings.ContainsRune(seg, 0) {
 			viols := []RepoSpecialistFreshnessViolation{{
@@ -2853,11 +2870,15 @@ func checkRepoSpecialistsFresh(
 		}
 
 		slug, slugErr := skills.ValidateDomainSlug(name)
-		if slugErr != nil {
+		if slugErr != nil || slug != name {
+			reason := "invalid specialist domain slug: directory name must match canonical domain slug exactly (no leading/trailing whitespace)"
+			if slugErr != nil {
+				reason = fmt.Sprintf("invalid specialist domain slug: %s", prescreens.RedactSecretsInText(slugErr.Error()))
+			}
 			violations = append(violations, RepoSpecialistFreshnessViolation{
 				File:      safeEntryRel,
 				Freshness: string(skills.FreshnessInvalid),
-				Reason:    fmt.Sprintf("invalid specialist domain slug: %s", prescreens.RedactSecretsInText(slugErr.Error())),
+				Reason:    reason,
 			})
 			continue
 		}
