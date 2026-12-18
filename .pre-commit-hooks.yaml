@@ -14,6 +14,14 @@
   pass_filenames: false
   always_run: true
 
+- id: stewardkit-check-bar
+  name: stewardkit check-bar
+  description: Verify Bar gates (protected_files, doc_readers, no_test_figures_in_docs, specialist_generated_at, repo_specialists_fresh, intent_propagation) and static pre-screens.
+  entry: stewardkit check-bar
+  language: system
+  pass_filenames: false
+  always_run: true
+
 - id: stewardkit-doctor
   name: stewardkit doctor
   description: Run stewardkit environment, manifest, sync, git hygiene, and test-parity diagnostics.

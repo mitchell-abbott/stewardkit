@@ -20,6 +20,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
 
 func ampleDisk(_ string) (float64, error) {
@@ -180,6 +181,8 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 		"protected_files",
 		"no_test_figures_in_docs",
 		"specialist_generated_at",
+		"repo_specialists_fresh",
+		"intent_propagation",
 		"secret_scan",
 		"python_compat",
 		"perf_prescreen",
@@ -774,6 +777,41 @@ func TestCheckDelivery_ModesProtectedSecretsAndPrescreens(t *testing.T) {
 	}
 
 	t.Run("specialist_generated_at_gate", func(t *testing.T) {
+		renderValidDeliverySkill := func(ver, stackHash, rulesHash, genAt string, edited bool) string {
+			extra := ""
+			if edited {
+				extra = " Updated backend guidance."
+			}
+			return "---\n" +
+				"name: stewardkit-tailored-backend\n" +
+				"description: \"Repo-tailored backend specialist grounded in Go 1.24 (go.mod) and StewardKit Hard Bans\"\n" +
+				"tailored: true\n" +
+				"domain: backend\n" +
+				"stewardkit_version: \"" + ver + "\"\n" +
+				"stack_manifest_hash: \"" + stackHash + "\"\n" +
+				"rules_hash: \"" + rulesHash + "\"\n" +
+				"generated_at: \"" + genAt + "\"\n" +
+				"---\n\n" +
+				"## Scope & Stack Context\n\n" +
+				"- Ground all backend work in Go 1.24 (`go.mod`), `AGENTS.md`, and repository intent.\n" +
+				"- Verify changes with `go test -race ./...` and `go vet ./...` while keeping `CGO_ENABLED=0` static portability." + extra + "\n\n" +
+				"## Core Invariants & Architecture Rules\n\n" +
+				"- Enforce fail-closed validation, deterministic sorted outputs, and narrow package boundaries across all backend paths.\n" +
+				"- Propagate `context.Context` cancellation and explicit timeouts through every subprocess and I/O operation.\n\n" +
+				"## Domain Failure Modes & Anti-Patterns\n\n" +
+				"- Operate strictly read-only during reviews: never edit repository files, never run git commit or push, and never read `.git/` directly.\n" +
+				"- Avoid partial fixes that leave sibling defect instances unaddressed; eliminate the full failure class in one round.\n\n" +
+				"## Security & Performance Pitfalls\n\n" +
+				"- Enforce secret redaction on logs and error text; never embed real credentials (use placeholders like `API_TOKEN=${API_TOKEN}`).\n" +
+				"- Prevent ReDoS with linear-time RE2 patterns, bound all file reads, and reject symlinks, NTFS junctions, and FIFOs.\n\n" +
+				"## Testing & Verification Idioms\n\n" +
+				"- Write hermetic table-driven regression tests covering boundary conditions, `-race`, and negative security paths.\n" +
+				"- Run `go vet ./...`, `go test -race ./...`, and `stewardkit check-tests` to confirm 1:1 `docs/tests.md` parity.\n\n" +
+				"## Workflow & Bar Guardrails\n\n" +
+				"- NEVER bypass Hard Bans, never skip independent triage, never force-push, and never weaken safety guards.\n" +
+				"- Never edit `bar.protected_files` without explicit owner approval, and never merge PRs before required CI passes.\n"
+		}
+
 		specHome, specRepo := setupDeliveryRepo(t, "pull-request", "main")
 		cfg, err := config.Load(ctx, specRepo, config.LoadOptions{DisableLocal: true, DisableUser: true})
 		if err != nil {
@@ -784,31 +822,24 @@ func TestCheckDelivery_ModesProtectedSecretsAndPrescreens(t *testing.T) {
 		if _, err := config.WriteConfig(specRepo, cfg, false); err != nil {
 			t.Fatal(err)
 		}
-		makeSkill := func(ver, genAt, body string) string {
-			return "---\n" +
-				"name: stewardkit-tailored-backend\n" +
-				"description: \"Repo-tailored Backend Specialist\"\n" +
-				"tailored: true\n" +
-				"domain: backend\n" +
-				"stewardkit_version: \"" + ver + "\"\n" +
-				"stack_manifest_hash: \"" + strings.Repeat("a", 64) + "\"\n" +
-				"rules_hash: \"" + strings.Repeat("b", 64) + "\"\n" +
-				"generated_at: \"" + genAt + "\"\n" +
-				"---\n\n" +
-				body
+		writeTestFile(t, filepath.Join(specRepo, "go.mod"), "module example.com/deliveryspec\n\ngo 1.24.0\n")
+		pkt, err := skills.InspectRepoContext(ctx, specRepo, cfg, skills.TailorContextOptions{})
+		if err != nil {
+			t.Fatal(err)
 		}
-		baseGenAt := "2026-12-18T02:43:00Z"
-		updatedGenAt := "2026-12-18T05:00:00Z"
-		baseBody := "# Backend Specialist\n\n## Scope & Stack Context\n\n- Go 1.24 backend.\n"
-		editedBody := "# Backend Specialist\n\n## Scope & Stack Context\n\n- Go 1.24 backend updated.\n"
+		fp := pkt.Fingerprint
+		baseGenAt := time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339)
+		updatedGenAt := time.Now().UTC().Add(-1 * time.Hour).Format(time.RFC3339)
 
-		writeTestFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.1", baseGenAt, baseBody))
+		writeTestFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"),
+			renderValidDeliverySkill(fp.StewardKitVersion, fp.StackManifestHash, fp.RulesHash, baseGenAt, false))
 		runGitTest(t, specRepo, "add", ".")
 		runGitTest(t, specRepo, "commit", "-m", "enable repo storage and add specialist")
 
 		runGitTest(t, specRepo, "checkout", "-b", "feat/spec-delivery")
 		// Violating frontmatter-only generated_at bump -> CheckDelivery FAILS even with AllowProtected=true
-		writeTestFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.2", updatedGenAt, baseBody))
+		writeTestFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"),
+			renderValidDeliverySkill(fp.StewardKitVersion, fp.StackManifestHash, fp.RulesHash, updatedGenAt, false))
 		runGitTest(t, specRepo, "add", ".stewardkit/specialists/backend/SKILL.md")
 		runGitTest(t, specRepo, "commit", "-m", "bump generated_at without body change")
 
@@ -827,7 +858,8 @@ func TestCheckDelivery_ModesProtectedSecretsAndPrescreens(t *testing.T) {
 		}
 
 		// Compliant body edit + valid RFC3339 generated_at -> CheckDelivery PASSES
-		writeTestFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.2", updatedGenAt, editedBody))
+		writeTestFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"),
+			renderValidDeliverySkill(fp.StewardKitVersion, fp.StackManifestHash, fp.RulesHash, updatedGenAt, true))
 		runGitTest(t, specRepo, "add", ".stewardkit/specialists/backend/SKILL.md")
 		runGitTest(t, specRepo, "commit", "-m", "update body along with generated_at")
 
@@ -859,11 +891,12 @@ func TestCheckDelivery_ModesProtectedSecretsAndPrescreens(t *testing.T) {
 		}
 		bnClean := checksByName(repCleanNoSpec.Checks)
 		if !repCleanNoSpec.OK || bnClean["specialist_generated_at"].Status != checks.StatusPass {
-			t.Fatalf("expected PASS on clean non-specialist delivery, got ok=%v check=%+v", repCleanNoSpec.OK, bnClean["specialist_generated_at"])
+			t.Fatalf("expected PASS on clean non-specialist delivery, got ok=%v check=%+v all=%+v", repCleanNoSpec.OK, bnClean["specialist_generated_at"], repCleanNoSpec.Checks)
 		}
 
 		// Dirty uncommitted violating specialist edit -> specialist_generated_at FAILS via HasWorktreeChanges
-		writeTestFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.2", updatedGenAt, baseBody))
+		writeTestFile(t, filepath.Join(specRepo, ".stewardkit/specialists/backend/SKILL.md"),
+			renderValidDeliverySkill(fp.StewardKitVersion, fp.StackManifestHash, fp.RulesHash, updatedGenAt, false))
 		repDirtyFail, err := CheckDelivery(ctx, specRepo, DeliveryOptions{
 			SkipCI:      true,
 			HomeDir:     specHome,
@@ -908,11 +941,19 @@ func TestCheckDelivery_ModesProtectedSecretsAndPrescreens(t *testing.T) {
 		if _, err := installer.SyncRepo(ctx, monoSub, installer.SyncOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		writeTestFile(t, filepath.Join(monoSub, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.1", baseGenAt, baseBody))
+		writeTestFile(t, filepath.Join(monoSub, "go.mod"), "module example.com/monosvc\n\ngo 1.24.0\n")
+		monoPkt, err := skills.InspectRepoContext(ctx, monoSub, monoCfg, skills.TailorContextOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		monoFP := monoPkt.Fingerprint
+		writeTestFile(t, filepath.Join(monoSub, ".stewardkit/specialists/backend/SKILL.md"),
+			renderValidDeliverySkill(monoFP.StewardKitVersion, monoFP.StackManifestHash, monoFP.RulesHash, baseGenAt, false))
 		runGitTest(t, monoTop, "add", ".")
 		runGitTest(t, monoTop, "commit", "-m", "initial mono delivery specialist")
 		runGitTest(t, monoTop, "checkout", "-b", "feat/mono-delivery-spec")
-		writeTestFile(t, filepath.Join(monoSub, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.2", updatedGenAt, baseBody))
+		writeTestFile(t, filepath.Join(monoSub, ".stewardkit/specialists/backend/SKILL.md"),
+			renderValidDeliverySkill(monoFP.StewardKitVersion, monoFP.StackManifestHash, monoFP.RulesHash, updatedGenAt, false))
 		runGitTest(t, monoTop, "add", ".")
 		runGitTest(t, monoTop, "commit", "-m", "violating mono bump")
 
@@ -929,7 +970,8 @@ func TestCheckDelivery_ModesProtectedSecretsAndPrescreens(t *testing.T) {
 			t.Fatalf("expected monorepo delivery FAIL on violating bump, got ok=%v check=%+v", repMonoFail.OK, bnMonoFail["specialist_generated_at"])
 		}
 
-		writeTestFile(t, filepath.Join(monoSub, ".stewardkit/specialists/backend/SKILL.md"), makeSkill("1.2.2", updatedGenAt, editedBody))
+		writeTestFile(t, filepath.Join(monoSub, ".stewardkit/specialists/backend/SKILL.md"),
+			renderValidDeliverySkill(monoFP.StewardKitVersion, monoFP.StackManifestHash, monoFP.RulesHash, updatedGenAt, true))
 		runGitTest(t, monoTop, "add", ".")
 		runGitTest(t, monoTop, "commit", "-m", "compliant mono body edit")
 		repMonoPass, err := CheckDelivery(ctx, monoSub, DeliveryOptions{
@@ -943,6 +985,165 @@ func TestCheckDelivery_ModesProtectedSecretsAndPrescreens(t *testing.T) {
 		bnMonoPass := checksByName(repMonoPass.Checks)
 		if !repMonoPass.OK || bnMonoPass["specialist_generated_at"].Status != checks.StatusPass {
 			t.Fatalf("expected monorepo delivery PASS on compliant edit, got ok=%v check=%+v all=%+v", repMonoPass.OK, bnMonoPass["specialist_generated_at"], repMonoPass.Checks)
+		}
+	})
+
+	t.Run("repo_specialists_fresh_and_intent_propagation_gates", func(t *testing.T) {
+		renderValidSkill := func(ver, stackHash, rulesHash, genAt string) string {
+			return "---\n" +
+				"name: stewardkit-tailored-backend\n" +
+				"description: \"Repo-tailored backend specialist grounded in Go 1.24 (go.mod) and StewardKit Hard Bans\"\n" +
+				"tailored: true\n" +
+				"domain: backend\n" +
+				"stewardkit_version: \"" + ver + "\"\n" +
+				"stack_manifest_hash: \"" + stackHash + "\"\n" +
+				"rules_hash: \"" + rulesHash + "\"\n" +
+				"generated_at: \"" + genAt + "\"\n" +
+				"---\n\n" +
+				"## Scope & Stack Context\n\n" +
+				"- Ground all backend work in Go 1.24 (`go.mod`), `AGENTS.md`, and repository intent.\n" +
+				"- Verify changes with `go test -race ./...` and `go vet ./...` while keeping `CGO_ENABLED=0` static portability.\n\n" +
+				"## Core Invariants & Architecture Rules\n\n" +
+				"- Enforce fail-closed validation, deterministic sorted outputs, and narrow package boundaries across all backend paths.\n" +
+				"- Propagate `context.Context` cancellation and explicit timeouts through every subprocess and I/O operation.\n\n" +
+				"## Domain Failure Modes & Anti-Patterns\n\n" +
+				"- Operate strictly read-only during reviews: never edit repository files, never run git commit or push, and never read `.git/` directly.\n" +
+				"- Avoid partial fixes that leave sibling defect instances unaddressed; eliminate the full failure class in one round.\n\n" +
+				"## Security & Performance Pitfalls\n\n" +
+				"- Enforce secret redaction on logs and error text; never embed real credentials (use placeholders like `API_TOKEN=${API_TOKEN}`).\n" +
+				"- Prevent ReDoS with linear-time RE2 patterns, bound all file reads, and reject symlinks, NTFS junctions, and FIFOs.\n\n" +
+				"## Testing & Verification Idioms\n\n" +
+				"- Write hermetic table-driven regression tests covering boundary conditions, `-race`, and negative security paths.\n" +
+				"- Run `go vet ./...`, `go test -race ./...`, and `stewardkit check-tests` to confirm 1:1 `docs/tests.md` parity.\n\n" +
+				"## Workflow & Bar Guardrails\n\n" +
+				"- NEVER bypass Hard Bans, never skip independent triage, never force-push, and never weaken safety guards.\n" +
+				"- Never edit `bar.protected_files` without explicit owner approval, and never merge PRs before required CI passes.\n"
+		}
+
+		dHome, dRepo := setupDeliveryRepo(t, "pull-request", "main")
+		cfg, err := config.Load(ctx, dRepo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Specialists.Storage = "repo"
+		cfg.Specialists.RepoDir = ".stewardkit/specialists"
+		cfg.Docs.Intent = "docs/intent.md"
+		cfg.Docs.HowItWorks = "docs/how-it-works.md"
+		if _, err := config.WriteConfig(dRepo, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(dRepo, "go.mod"), "module example.com/deliveryfresh\n\ngo 1.24.0\n")
+		writeTestFile(t, filepath.Join(dRepo, "README.md"), "# Delivery Repo\nInitial.\n")
+		writeTestFile(t, filepath.Join(dRepo, "docs/how-it-works.md"), "# How It Works\nInitial.\n")
+		pkt, err := skills.InspectRepoContext(ctx, dRepo, cfg, skills.TailorContextOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fp := pkt.Fingerprint
+		staleTTLGenAt := time.Now().UTC().Add(-(45 * 24 * time.Hour)).Format(time.RFC3339)
+
+		// Commit stale_ttl (>30d) valid specialist on main -> PASS (no time bomb!)
+		writeTestFile(t, filepath.Join(dRepo, ".stewardkit/specialists/backend/SKILL.md"),
+			renderValidSkill(fp.StewardKitVersion, fp.StackManifestHash, fp.RulesHash, staleTTLGenAt))
+		runGitTest(t, dRepo, "add", ".")
+		runGitTest(t, dRepo, "commit", "-m", "add valid stale_ttl specialist and docs")
+
+		// 1. Clean branch with stale_ttl specialist and untouched intent -> PASS
+		runGitTest(t, dRepo, "checkout", "-b", "feat/delivery-fresh")
+		writeTestFile(t, filepath.Join(dRepo, "app.go"), "package main\nfunc main() {}\n")
+		runGitTest(t, dRepo, "add", "app.go")
+		runGitTest(t, dRepo, "commit", "-m", "add app")
+		repTTL, err := CheckDelivery(ctx, dRepo, DeliveryOptions{
+			SkipCI:      true,
+			HomeDir:     dHome,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery stale_ttl: %v", err)
+		}
+		bnTTL := checksByName(repTTL.Checks)
+		if !repTTL.OK || bnTTL["repo_specialists_fresh"].Status != checks.StatusPass || bnTTL["intent_propagation"].Status != checks.StatusPass {
+			t.Fatalf("expected PASS on stale_ttl + untouched intent, got ok=%v fresh=%+v intent=%+v", repTTL.OK, bnTTL["repo_specialists_fresh"], bnTTL["intent_propagation"])
+		}
+
+		// 2. Stale fingerprint -> FAIL even with AllowProtected=true (mentions sync-metadata)
+		writeTestFile(t, filepath.Join(dRepo, ".stewardkit/specialists/backend/SKILL.md"),
+			renderValidSkill(fp.StewardKitVersion, strings.Repeat("e", 64), fp.RulesHash, staleTTLGenAt))
+		runGitTest(t, dRepo, "add", ".stewardkit/specialists/backend/SKILL.md")
+		runGitTest(t, dRepo, "commit", "-m", "stale specialist hash")
+		repStale, err := CheckDelivery(ctx, dRepo, DeliveryOptions{
+			SkipCI:         true,
+			AllowProtected: true,
+			HomeDir:        dHome,
+			DiskUsageFn:    ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery stale_fingerprint: %v", err)
+		}
+		bnStale := checksByName(repStale.Checks)
+		if repStale.OK || bnStale["repo_specialists_fresh"].Status != checks.StatusFail ||
+			!strings.Contains(bnStale["repo_specialists_fresh"].Detail, "stewardkit skills sync-metadata") {
+			t.Fatalf("expected delivery FAIL on stale_fingerprint, got ok=%v check=%+v", repStale.OK, bnStale["repo_specialists_fresh"])
+		}
+
+		// 3. Edit docs/intent.md (and sync specialist rules_hash for the updated intent); test intent_propagation FAIL -> WARN -> PASS on clean delivery trees
+		writeTestFile(t, filepath.Join(dRepo, "docs/intent.md"), "# Intent\nUpdated intent alone.\n")
+		pktUpdated, err := skills.InspectRepoContext(ctx, dRepo, cfg, skills.TailorContextOptions{})
+		if err != nil {
+			t.Fatalf("re-inspect repo context after docs/intent.md edit: %v", err)
+		}
+		writeTestFile(t, filepath.Join(dRepo, ".stewardkit/specialists/backend/SKILL.md"),
+			renderValidSkill(pktUpdated.Fingerprint.StewardKitVersion, pktUpdated.Fingerprint.StackManifestHash, pktUpdated.Fingerprint.RulesHash, staleTTLGenAt))
+		runGitTest(t, dRepo, "add", ".stewardkit/specialists/backend/SKILL.md", "docs/intent.md")
+		runGitTest(t, dRepo, "commit", "-m", "edit intent alone")
+		repIntentFail, err := CheckDelivery(ctx, dRepo, DeliveryOptions{
+			SkipCI:         true,
+			AllowProtected: true,
+			HomeDir:        dHome,
+			DiskUsageFn:    ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery intent alone: %v", err)
+		}
+		bnIF := checksByName(repIntentFail.Checks)
+		if repIntentFail.OK || bnIF["intent_propagation"].Status != checks.StatusFail {
+			t.Fatalf("expected delivery FAIL on intent alone, got ok=%v check=%+v", repIntentFail.OK, bnIF["intent_propagation"])
+		}
+
+		// Update README.md only -> WARN (non-blocking: OK=true when AllowProtected=true)
+		writeTestFile(t, filepath.Join(dRepo, "README.md"), "# Delivery Repo\nUpdated readme.\n")
+		runGitTest(t, dRepo, "add", "README.md")
+		runGitTest(t, dRepo, "commit", "-m", "propagate to README only")
+		repIntentWarn, err := CheckDelivery(ctx, dRepo, DeliveryOptions{
+			SkipCI:         true,
+			AllowProtected: true,
+			HomeDir:        dHome,
+			DiskUsageFn:    ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery intent+README: %v", err)
+		}
+		bnIW := checksByName(repIntentWarn.Checks)
+		if !repIntentWarn.OK || bnIW["intent_propagation"].Status != checks.StatusWarn {
+			t.Fatalf("expected delivery non-blocking WARN on intent+README only, got ok=%v check=%+v all=%+v", repIntentWarn.OK, bnIW["intent_propagation"], repIntentWarn.Checks)
+		}
+
+		// Update docs/how-it-works.md -> PASS
+		writeTestFile(t, filepath.Join(dRepo, "docs/how-it-works.md"), "# How It Works\nUpdated architecture.\n")
+		runGitTest(t, dRepo, "add", "docs/how-it-works.md")
+		runGitTest(t, dRepo, "commit", "-m", "propagate to how-it-works")
+		repIntentPass, err := CheckDelivery(ctx, dRepo, DeliveryOptions{
+			SkipCI:         true,
+			AllowProtected: true,
+			HomeDir:        dHome,
+			DiskUsageFn:    ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery intent+both: %v", err)
+		}
+		bnIP := checksByName(repIntentPass.Checks)
+		if !repIntentPass.OK || bnIP["intent_propagation"].Status != checks.StatusPass {
+			t.Fatalf("expected delivery PASS on intent+both targets, got ok=%v check=%+v all=%+v", repIntentPass.OK, bnIP["intent_propagation"], repIntentPass.Checks)
 		}
 	})
 }

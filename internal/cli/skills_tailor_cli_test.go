@@ -138,7 +138,7 @@ func TestSkillsMissingSubcommandListsAllSix(t *testing.T) {
 	if code == 0 {
 		t.Fatalf("expected non-zero exit for bare `skills`, got 0")
 	}
-	want := "missing subcommand for skills (available: list, match, tailor-brief, validate, promote, cache)"
+	want := "missing subcommand for skills (available: list, match, tailor-brief, validate, promote, cache, sync-metadata)"
 	if !strings.Contains(errOut, want) {
 		t.Fatalf("stderr = %q, want substring %q", errOut, want)
 	}
@@ -151,6 +151,7 @@ func TestSkillsMissingSubcommandListsAllSix(t *testing.T) {
 		{"skills", "cache", "list", "--help"},
 		{"skills", "cache", "prune", "--help"},
 		{"skills", "cache", "clear", "--help"},
+		{"skills", "sync-metadata", "--help"},
 	}
 	for _, args := range helpCases {
 		c, out, errStr := runCLI(t, nil, args...)
@@ -812,6 +813,163 @@ func TestSkillsTailorRound2CLIRegressions(t *testing.T) {
 			if !strings.Contains(out, filepath.Base(sandboxHome)) || strings.Contains(out, filepath.Base(ambientHome)) {
 				t.Errorf("%v leaked ambient cache: %s", sub, out)
 			}
+		}
+	})
+
+	t.Run("skills_sync_metadata_cli_dry_run_live_and_json", func(t *testing.T) {
+		syncHome := t.TempDir()
+		syncRepo := t.TempDir()
+		mustWrite := func(rel, body string) {
+			t.Helper()
+			full := filepath.Join(syncRepo, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mustWrite(".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"subagents\"\n\n[stewardkit.specialists]\nstorage = \"repo\"\nrepo_dir = \".stewardkit/specialists\"\n")
+		mustWrite("go.mod", "module example.com/cli-sync-test\n\ngo 1.24.0\n\nrequire github.com/spf13/cobra v1.9.1\n")
+		mustWrite("AGENTS.md", "# Repo Rules\nKeep generated_at immutable on metadata sync.\n")
+		mustWrite("docs/intent.md", "# Owner Intent\nSingle static Go CLI.\n")
+
+		fixedGenAt := time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339)
+		staleDoc := makeCLITailoredSkillDoc("backend", "0.9.0", strings.Repeat("1", 64), strings.Repeat("2", 64), fixedGenAt)
+		skillPath := filepath.Join(syncRepo, ".stewardkit", "specialists", "backend", "SKILL.md")
+		mustWrite(".stewardkit/specialists/backend/SKILL.md", staleDoc)
+
+		// 1. --dry-run --json plans updates without writing disk.
+		code, dryOut, dryErr := runCLI(t, nil, "skills", "sync-metadata", syncRepo, "--home", syncHome, "--dry-run", "--json")
+		if code != 0 {
+			t.Fatalf("skills sync-metadata --dry-run --json failed (%d): out=%s err=%s", code, dryOut, dryErr)
+		}
+		var dryPayload map[string]any
+		if err := json.Unmarshal([]byte(dryOut), &dryPayload); err != nil {
+			t.Fatalf("invalid dry-run JSON: %v\n%s", err, dryOut)
+		}
+		for _, k := range []string{"ok", "repo", "dry_run", "fingerprint", "updated_files", "unchanged_files", "warnings"} {
+			if _, exists := dryPayload[k]; !exists {
+				t.Errorf("sync-metadata JSON missing key %q", k)
+			}
+		}
+		if dryPayload["ok"] != true || dryPayload["dry_run"] != true {
+			t.Fatalf("unexpected dry-run payload flags: %+v", dryPayload)
+		}
+		if gotBytes, _ := os.ReadFile(skillPath); string(gotBytes) != staleDoc {
+			t.Fatalf("--dry-run mutated SKILL.md on disk")
+		}
+
+		// 2. Live --json updates hashes while preserving generated_at.
+		code, liveOut, liveErr := runCLI(t, nil, "skills", "sync-metadata", syncRepo, "--home", syncHome, "--json")
+		if code != 0 {
+			t.Fatalf("skills sync-metadata --json failed (%d): out=%s err=%s", code, liveOut, liveErr)
+		}
+		var livePayload struct {
+			OK             bool                     `json:"ok"`
+			DryRun         bool                     `json:"dry_run"`
+			Fingerprint    skills.TailorFingerprint `json:"fingerprint"`
+			UpdatedFiles   []string                 `json:"updated_files"`
+			UnchangedFiles []string                 `json:"unchanged_files"`
+		}
+		if err := json.Unmarshal([]byte(liveOut), &livePayload); err != nil {
+			t.Fatalf("invalid live JSON: %v\n%s", err, liveOut)
+		}
+		if !livePayload.OK || livePayload.DryRun || !slices.Equal(livePayload.UpdatedFiles, []string{".stewardkit/specialists/backend/SKILL.md"}) {
+			t.Fatalf("unexpected live sync payload: %+v", livePayload)
+		}
+		afterBytes, err := os.ReadFile(skillPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		after := string(afterBytes)
+		if !strings.Contains(after, "generated_at: \""+fixedGenAt+"\"") {
+			t.Errorf("generated_at was altered by CLI sync-metadata")
+		}
+		if !strings.Contains(after, "stewardkit_version: \""+version.Version+"\"") ||
+			!strings.Contains(after, "rules_hash: \""+livePayload.Fingerprint.RulesHash+"\"") {
+			t.Errorf("fingerprint fields were not updated on disk:\n%s", after)
+		}
+
+		// 3. Second run in table mode reports UNCHANGED and updated=0 unchanged=1.
+		code, tblOut, tblErr := runCLI(t, nil, "skills", "sync-metadata", syncRepo, "--home", syncHome)
+		if code != 0 {
+			t.Fatalf("second skills sync-metadata failed (%d): out=%s err=%s", code, tblOut, tblErr)
+		}
+		if !strings.Contains(tblOut, "UNCHANGED") || !strings.Contains(tblOut, "updated=0 unchanged=1") {
+			t.Errorf("expected UNCHANGED idempotent table output, got:\n%s", tblOut)
+		}
+
+		// 4. Project repo with storage = "cache" fails closed.
+		if code, out, _ := runCLI(t, nil, "skills", "sync-metadata", projRepo, "--home", syncHome, "--json"); code == 0 || !strings.Contains(out, `storage = \"repo\"`) {
+			t.Errorf("expected storage=cache repo to fail closed, got code=%d out=%s", code, out)
+		}
+	})
+
+	t.Run("r1_2_sync_metadata_cli_redacts_secrets_in_json_and_table_output", func(t *testing.T) {
+		ghTok := "ghp_" + strings.Repeat("R5t6", 10)
+		secretRepoDir := ".stewardkit/" + ghTok + "/specialists"
+		secHome := t.TempDir()
+		secRepo := t.TempDir()
+		mustWrite := func(rel, body string) {
+			t.Helper()
+			full := filepath.Join(secRepo, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mustWrite(".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"subagents\"\n\n[stewardkit.specialists]\nstorage = \"repo\"\nrepo_dir = \""+secretRepoDir+"\"\n")
+		mustWrite("go.mod", "module example.com/cli-sync-secret-test\n\ngo 1.24.0\n\nrequire github.com/spf13/cobra v1.9.1\n")
+		mustWrite("AGENTS.md", "# Repo Rules\nKeep generated_at immutable on metadata sync.\n")
+		mustWrite("docs/intent.md", "# Owner Intent\nSingle static Go CLI.\n")
+
+		// Use an old generated_at so post-write validation also emits a ttl_days warning containing relPath!
+		oldGenAt := "2020-01-01T00:00:00Z"
+		staleDoc := makeCLITailoredSkillDoc("backend", "0.9.0", strings.Repeat("1", 64), strings.Repeat("2", 64), oldGenAt)
+		skillRel := secretRepoDir + "/backend/SKILL.md"
+		mustWrite(skillRel, staleDoc)
+
+		// 1. --dry-run --json must redact secret token from updated_files.
+		code, dryOut, dryErr := runCLI(t, nil, "skills", "sync-metadata", secRepo, "--home", secHome, "--dry-run", "--json")
+		if code != 0 {
+			t.Fatalf("dry-run --json failed (%d): out=%s err=%s", code, dryOut, dryErr)
+		}
+		if strings.Contains(dryOut+dryErr, ghTok) {
+			t.Fatalf("skills sync-metadata --dry-run --json leaked raw token: out=%s err=%s", dryOut, dryErr)
+		}
+
+		// 2. Live --json must redact secret token from updated_files and warnings.
+		code, jsonOut, jsonErr := runCLI(t, nil, "skills", "sync-metadata", secRepo, "--home", secHome, "--json")
+		if code != 0 {
+			t.Fatalf("live --json failed (%d): out=%s err=%s", code, jsonOut, jsonErr)
+		}
+		if strings.Contains(jsonOut+jsonErr, ghTok) {
+			t.Fatalf("skills sync-metadata --json leaked raw token: out=%s err=%s", jsonOut, jsonErr)
+		}
+
+		// 3. Human table output on UNCHANGED row must redact secret token.
+		code, unchOut, unchErr := runCLI(t, nil, "skills", "sync-metadata", secRepo, "--home", secHome)
+		if code != 0 {
+			t.Fatalf("human unchanged run failed (%d): out=%s err=%s", code, unchOut, unchErr)
+		}
+		if strings.Contains(unchOut+unchErr, ghTok) {
+			t.Fatalf("skills sync-metadata human output (UNCHANGED) leaked raw token: out=%s err=%s", unchOut, unchErr)
+		}
+
+		// 4. Reset to stale and run human table mode to exercise UPDATED + WARN rows.
+		mustWrite(skillRel, staleDoc)
+		code, updOut, updErr := runCLI(t, nil, "skills", "sync-metadata", secRepo, "--home", secHome)
+		if code != 0 {
+			t.Fatalf("human update run failed (%d): out=%s err=%s", code, updOut, updErr)
+		}
+		if strings.Contains(updOut+updErr, ghTok) {
+			t.Fatalf("skills sync-metadata human output (UPDATED/WARN) leaked raw token: out=%s err=%s", updOut, updErr)
+		}
+		if !strings.Contains(updOut, "UPDATED") || !strings.Contains(updOut, "WARN") {
+			t.Errorf("expected UPDATED and WARN rows in human table output, got:\n%s", updOut)
 		}
 	})
 }

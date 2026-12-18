@@ -31,7 +31,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestCheckBarSharedGitContextEdgeCases`: Verifies shared git context handling across unborn HEADs, detached HEADs, missing base refs, and empty diff states.
 - `TestCheckBarR3_1CommittedHeadSecretMaskedByStagedChanges`: Verifies that committed secrets masked by staged reverts, deletions, renames to exempt paths, overwrites, typechanges, or mixed staged/unstaged states remain detected without double-counting non-masking edits.
 - `TestCheckBarSafeTechAndAssertionScannerParity`: Verifies parity across all safe technical token classes and assertion-figure scanner trigger phrases.
-- `TestCheckProtectedFilesGate`: Verifies the standalone `protected_files` gate helper across clean, modified, and override-approved inputs.
+- `TestCheckProtectedFilesGate`: Verifies standalone `protected_files`, `specialist_generated_at`, `repo_specialists_fresh`, and `intent_propagation` gate helper subtests across clean, failing, and override-approved inputs.
 - `TestCheckNoTestFiguresGate`: Verifies the standalone `no_test_figures_in_docs` gate helper across clean, violating, absent, and disabled configurations.
 - `TestRunCheckBar_DanglingAndCyclicHomeDir`: Verifies that `RunCheckBar` fails closed when the resolved home directory or user-config path traverses dangling or cyclic symlinks.
 - `TestCheckBarGitErrDetailRedactsSecretsAndURLUserinfo`: Verifies that git error details surfaced by `check-bar` redact embedded secrets and remote URL credentials.
@@ -90,14 +90,18 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestMultiValueNargsPlusFlagsAndDetectRecommendedCommand`: Verifies multi-value CLI flags and `init --detect` recommended-command output generation.
 - `TestInstallGlobalRejectsEmptyAndInvalidMode`: Verifies that `install-global` rejects empty and unsupported `--mode` flag values with a clean usage error.
 
+### internal/cli/security_invariants_contract_test.go
+
+- `TestSecurityAndGitInvariantsContract`: Enforces Go AST security-invariant subtests: `NoPorcelainGitShowWithoutNoTextconv` across `internal/` and `tools/` (blocking porcelain `git show` calls omitting `--no-textconv`, including slice-literal spreads and git executable variables), `NoUnredactedPercentQInDiagnostics` across `internal/checkbar`, `internal/delivery`, `internal/sweepprep`, and `internal/skills` (requiring redacted or sanitized `%q` diagnostic/error arguments, recursing through `Truncate*`/`PythonReprString` wrappers), `ExportedConfigGatesEnforceModeExcluded` across exported config-gate entrypoints in `internal/checkbar`, `internal/delivery`, `internal/sweepprep`, and `internal/skills` (requiring fail-closed `config.ModeExcluded` checks), and `NoUnconditionalBackslashReplaceInCheckbarPathMatchers` across `internal/checkbar` (blocking unconditional backslash-to-slash replacements via `strings.ReplaceAll`, `strings.Replace`, or `strings.NewReplacer` outside explicit config-path normalizers).
+
 ### internal/cli/skills_tailor_cli_test.go
 
-- `TestSkillsMissingSubcommandListsAllSix`: Verifies that invoking bare `stewardkit skills` exits with a stderr error listing all available subcommands (`list`, `match`, `tailor-brief`, `validate`, `promote`, `cache`) and that `--help` succeeds across every tailored-skill subcommand.
+- `TestSkillsMissingSubcommandListsAllSix`: Verifies that invoking bare `stewardkit skills` exits with a stderr error listing all available subcommands (`list`, `match`, `tailor-brief`, `validate`, `promote`, `cache`, `sync-metadata`) and that `--help` succeeds across every tailored-skill subcommand including `sync-metadata`.
 - `TestSkillsTailorBriefCLI`: Verifies `skills tailor-brief` required `--domain` validation, stdout Markdown rendering, safe `--out` file writing with summary table output, `--json` structured payload serialization, Global Mode `--storage repo` rejection, non-git best-effort versus explicit `--base` handling, symlink `--out` refusal, and Excluded Mode fail-closed errors.
 - `TestSkillsValidateCLI`: Verifies `skills validate` clean pass output in JSON and human modes, domain-mismatch failure, default freshness warning versus `--strict-fingerprint` failure, poisoned and ungrounded skill rejection, `--no-repo` skipping repo grounding and freshness while preserving anti-poisoning checks, and Excluded Mode handling.
 - `TestSkillsPromoteCLI`: Verifies `skills promote` dry-run and real promotion by domain to global harnesses (including `--harness` and the `--harnesses` alias), overwrite gating and `--force` override, explicit file-path promotion to Project Mode repo storage, Global Mode `--to repo` refusal, fail-closed rejection of poisoned skills, and Excluded Mode errors.
 - `TestSkillsCacheCLI`: Verifies `skills cache` default listing in JSON and human table modes (including flags before subcommand), `skills cache prune` removing stale and invalid entries while retaining fresh entries, `skills cache clear` removing cached skills without mutating repository files, subsequent empty-cache listing, and Excluded Mode fail-closed errors.
-- `TestSkillsTailorRound2CLIRegressions`: Verifies CLI regressions covering pre-expansion trailing-separator rejection on `tailor-brief --out` and `validate`, fail-closed empty `--harness` and `--harnesses` handling across `promote`, `list`, and `match`, nonexistent `--repo` failure in `cache clear` and `promote`, CWD file-shadowing immunity for domain promotion, and invalid or reserved domain slug error routing.
+- `TestSkillsTailorRound2CLIRegressions`: Verifies CLI regressions covering hermetic `--home` isolation, pre-expansion trailing-separator rejection on `tailor-brief --out` and `validate`, fail-closed empty `--harness` and `--harnesses` handling across `promote`, `list`, and `match`, nonexistent `--repo` failure in `cache clear` and `promote`, CWD file-shadowing immunity for domain promotion, invalid or reserved domain slug error routing, and `skills sync-metadata` CLI behavior (`--dry-run`, live JSON and table output, idempotency, secret redaction, and `storage = "cache"` fail-closed handling).
 
 ### internal/cli/stage3_cli_test.go
 
@@ -397,6 +401,10 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 ### internal/skills/skills_unix_test.go
 
 - `TestDiscoverSkillsSkipsRealFIFOWithoutBlocking`: Verifies that skill discovery skips POSIX FIFOs without blocking.
+
+### internal/skills/sync_metadata_test.go
+
+- `TestSyncRepoSpecialistsMetadata`: Verifies `SyncRepoSpecialistsMetadata` dry-run planning, surgical frontmatter fingerprint updates preserving `generated_at`, comments, Markdown body, and `CRLF` line endings, strict idempotency, advisory warnings for stale TTL timestamps and missing specialist directories, full transactional rollback on mid-write or post-write validation failures, and fail-closed rejection of Excluded Mode, Global Mode, cache storage, symlinks, invalid slugs, stray or non-regular entries, and malformed, missing, or duplicate frontmatter keys.
 
 ### internal/skills/tailor_routing_test.go
 

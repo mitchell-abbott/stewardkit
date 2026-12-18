@@ -21,6 +21,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepprep"
 )
 
@@ -2840,11 +2841,14 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 			"--home", home,
 			"--cache-dir", pCache,
 		)
-		if spCode != 0 {
-			t.Fatalf("sweep-prep human failed (%d): %s %s", spCode, spOut, spErr)
+		if spCode != 1 {
+			t.Fatalf("sweep-prep human expected exit 1 (repo_specialists_fresh FAIL on poisoned repo skill), got %d: %s %s", spCode, spOut, spErr)
 		}
 		if !strings.Contains(spOut, "(pause required: invalid repo-stored specialist(s): backend)") {
 			t.Errorf("sweep-prep human misattributed invalid_repo_skill:\n%s", spOut)
+		}
+		if !strings.Contains(spOut, "repo_specialists_fresh") {
+			t.Errorf("sweep-prep human missing repo_specialists_fresh FAIL row:\n%s", spOut)
 		}
 
 		// S4-F2: Cobra parses rendered `skills validate --domain <dom> -- <path>` even when path has spaces / leading dash.
@@ -2861,23 +2865,42 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 	})
 
 	t.Run("specialist_generated_at_config_matrix", func(t *testing.T) {
-		makeSkill := func(ver, genAt, body string) string {
+		makeSkill := func(ver, stackHash, rulesHash, genAt string, edited bool) string {
+			extra := ""
+			if edited {
+				extra = " Updated backend guidance."
+			}
 			return "---\n" +
 				"name: stewardkit-tailored-backend\n" +
-				"description: \"Repo-tailored Backend Specialist\"\n" +
+				"description: \"Repo-tailored backend specialist grounded in Go 1.24 (go.mod) and StewardKit Hard Bans\"\n" +
 				"tailored: true\n" +
 				"domain: backend\n" +
 				"stewardkit_version: \"" + ver + "\"\n" +
-				"stack_manifest_hash: \"" + strings.Repeat("a", 64) + "\"\n" +
-				"rules_hash: \"" + strings.Repeat("b", 64) + "\"\n" +
+				"stack_manifest_hash: \"" + stackHash + "\"\n" +
+				"rules_hash: \"" + rulesHash + "\"\n" +
 				"generated_at: \"" + genAt + "\"\n" +
 				"---\n\n" +
-				body
+				"## Scope & Stack Context\n\n" +
+				"- Ground all backend work in Go 1.24 (`go.mod`), `AGENTS.md`, and repository intent.\n" +
+				"- Verify changes with `go test -race ./...` and `go vet ./...` while keeping `CGO_ENABLED=0` static portability." + extra + "\n\n" +
+				"## Core Invariants & Architecture Rules\n\n" +
+				"- Enforce fail-closed validation, deterministic sorted outputs, and narrow package boundaries across all backend paths.\n" +
+				"- Propagate `context.Context` cancellation and explicit timeouts through every subprocess and I/O operation.\n\n" +
+				"## Domain Failure Modes & Anti-Patterns\n\n" +
+				"- Operate strictly read-only during reviews: never edit repository files, never run git commit or push, and never read `.git/` directly.\n" +
+				"- Avoid partial fixes that leave sibling defect instances unaddressed; eliminate the full failure class in one round.\n\n" +
+				"## Security & Performance Pitfalls\n\n" +
+				"- Enforce secret redaction on logs and error text; never embed real credentials (use placeholders like `API_TOKEN=${API_TOKEN}`).\n" +
+				"- Prevent ReDoS with linear-time RE2 patterns, bound all file reads, and reject symlinks, NTFS junctions, and FIFOs.\n\n" +
+				"## Testing & Verification Idioms\n\n" +
+				"- Write hermetic table-driven regression tests covering boundary conditions, `-race`, and negative security paths.\n" +
+				"- Run `go vet ./...`, `go test -race ./...`, and `stewardkit check-tests` to confirm 1:1 `docs/tests.md` parity.\n\n" +
+				"## Workflow & Bar Guardrails\n\n" +
+				"- NEVER bypass Hard Bans, never skip independent triage, never force-push, and never weaken safety guards.\n" +
+				"- Never edit `bar.protected_files` without explicit owner approval, and never merge PRs before required CI passes.\n"
 		}
-		baseGenAt := "2026-12-18T02:43:00Z"
-		updatedGenAt := "2026-12-18T05:30:00Z"
-		baseBody := "# Backend Specialist\n\n## Scope & Stack Context\n\n- Go 1.24 module.\n"
-		editedBody := "# Backend Specialist\n\n## Scope & Stack Context\n\n- Go 1.24 module updated.\n"
+		baseGenAt := time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339)
+		updatedGenAt := time.Now().UTC().Add(-1 * time.Hour).Format(time.RFC3339)
 
 		findJSONCheck := func(t *testing.T, payload map[string]any, name string) map[string]any {
 			t.Helper()
@@ -2920,13 +2943,19 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 				if _, err := config.WriteConfig(repoDir, cfg, false); err != nil {
 					t.Fatal(err)
 				}
+				writeFixtureFile(t, repoDir, "go.mod", "module example.com/specgen"+tc.profile+"\n\ngo 1.24.0\n")
+				pkt, err := skills.InspectRepoContext(ctx, repoDir, cfg, skills.TailorContextOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				fp := pkt.Fingerprint
 				skillRel := tc.repoDir + "/backend/SKILL.md"
-				writeFixtureFile(t, repoDir, skillRel, makeSkill("1.2.1", baseGenAt, baseBody))
+				writeFixtureFile(t, repoDir, skillRel, makeSkill(fp.StewardKitVersion, fp.StackManifestHash, fp.RulesHash, baseGenAt, false))
 				cmInitGitRepo(t, repoDir, "main", true)
 				runGitFixture(t, repoDir, "checkout", "-b", "feat/spec-"+tc.profile)
 
 				// Violating frontmatter-only generated_at bump -> exit 1 in both JSON & human table output
-				writeFixtureFile(t, repoDir, skillRel, makeSkill("1.2.2", updatedGenAt, baseBody))
+				writeFixtureFile(t, repoDir, skillRel, makeSkill(fp.StewardKitVersion, fp.StackManifestHash, fp.RulesHash, updatedGenAt, false))
 				jCode, jOut, jErr := runCLI(t, nil, "check-bar", repoDir, "--home", home, "--no-prescreens", "--json")
 				if jCode != 1 {
 					t.Fatalf("[%s] expected exit 1 on generated_at violation, got %d (out=%s err=%s)", tc.profile, jCode, jOut, jErr)
@@ -2952,7 +2981,7 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 				}
 
 				// Compliant body edit + valid RFC3339 generated_at -> exit 0
-				writeFixtureFile(t, repoDir, skillRel, makeSkill("1.2.2", updatedGenAt, editedBody))
+				writeFixtureFile(t, repoDir, skillRel, makeSkill(fp.StewardKitVersion, fp.StackManifestHash, fp.RulesHash, updatedGenAt, true))
 				okCode, okOut, okErr := runCLI(t, nil, "check-bar", repoDir, "--home", home, "--no-prescreens", "--json")
 				if okCode != 0 {
 					t.Fatalf("[%s] expected exit 0 on compliant edit, got %d (out=%s err=%s)", tc.profile, okCode, okOut, okErr)
@@ -2970,7 +2999,7 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 			})
 		}
 
-		// 2. storage = "cache" skips specialist_generated_at -> PASS.
+		// 2. storage = "cache" skips specialist_generated_at and repo_specialists_fresh -> PASS.
 		t.Run("storage_cache_skips", func(t *testing.T) {
 			cRepo := filepath.Join(tmpDir, "spec_gen_cache")
 			if _, err := installer.InitRepo(ctx, cRepo, installer.InitOptions{
@@ -2981,10 +3010,10 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			writeFixtureFile(t, cRepo, ".stewardkit/specialists/backend/SKILL.md", makeSkill("1.2.1", baseGenAt, baseBody))
+			writeFixtureFile(t, cRepo, ".stewardkit/specialists/backend/SKILL.md", makeSkill("1.2.1", strings.Repeat("a", 64), strings.Repeat("b", 64), baseGenAt, false))
 			cmInitGitRepo(t, cRepo, "main", true)
 			runGitFixture(t, cRepo, "checkout", "-b", "feat/cache")
-			writeFixtureFile(t, cRepo, ".stewardkit/specialists/backend/SKILL.md", makeSkill("1.2.2", updatedGenAt, baseBody))
+			writeFixtureFile(t, cRepo, ".stewardkit/specialists/backend/SKILL.md", makeSkill("1.2.2", strings.Repeat("a", 64), strings.Repeat("b", 64), updatedGenAt, false))
 
 			code, out, errOut := runCLI(t, nil, "check-bar", cRepo, "--home", home, "--no-prescreens", "--json")
 			if code != 0 {
@@ -2998,15 +3027,19 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 			if c["status"] != "PASS" || !strings.Contains(fmt.Sprint(c["detail"]), "storage is not repo") {
 				t.Errorf("cache storage expected PASS skip, got %v", c)
 			}
+			cf := findJSONCheck(t, payload, "repo_specialists_fresh")
+			if cf["status"] != "PASS" || !strings.Contains(fmt.Sprint(cf["detail"]), "storage is not repo") {
+				t.Errorf("cache storage expected repo_specialists_fresh PASS skip, got %v", cf)
+			}
 		})
 
-		// 3. Global Mode skips specialist_generated_at -> PASS.
+		// 3. Global Mode skips specialist_generated_at, repo_specialists_fresh, and intent_propagation -> PASS.
 		t.Run("global_mode_skips", func(t *testing.T) {
 			gRepo := filepath.Join(tmpDir, "spec_gen_global")
-			writeFixtureFile(t, gRepo, ".stewardkit/specialists/backend/SKILL.md", makeSkill("1.2.1", baseGenAt, baseBody))
+			writeFixtureFile(t, gRepo, ".stewardkit/specialists/backend/SKILL.md", makeSkill("1.2.1", strings.Repeat("a", 64), strings.Repeat("b", 64), baseGenAt, false))
 			cmInitGitRepo(t, gRepo, "main", true)
 			runGitFixture(t, gRepo, "checkout", "-b", "feat/global")
-			writeFixtureFile(t, gRepo, ".stewardkit/specialists/backend/SKILL.md", makeSkill("1.2.2", updatedGenAt, baseBody))
+			writeFixtureFile(t, gRepo, ".stewardkit/specialists/backend/SKILL.md", makeSkill("1.2.2", strings.Repeat("a", 64), strings.Repeat("b", 64), updatedGenAt, false))
 
 			code, out, errOut := runCLI(t, nil, "check-bar", gRepo, "--home", home, "--no-prescreens", "--json")
 			if code != 0 {
@@ -3016,9 +3049,118 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 			if err := json.Unmarshal([]byte(out), &payload); err != nil {
 				t.Fatal(err)
 			}
-			c := findJSONCheck(t, payload, "specialist_generated_at")
-			if c["status"] != "PASS" || !strings.Contains(fmt.Sprint(c["detail"]), "not in project mode") {
-				t.Errorf("global mode expected PASS skip, got %v", c)
+			for _, gateName := range []string{"specialist_generated_at", "repo_specialists_fresh", "intent_propagation"} {
+				c := findJSONCheck(t, payload, gateName)
+				if c["status"] != "PASS" || !strings.Contains(fmt.Sprint(c["detail"]), "not in project mode") {
+					t.Errorf("global mode %s expected PASS skip, got %v", gateName, c)
+				}
+			}
+		})
+
+		// 4. repo_specialists_fresh & intent_propagation CLI JSON + human table matrix across profiles.
+		t.Run("repo_specialists_fresh_and_intent_propagation_cli_matrix", func(t *testing.T) {
+			staleTTLGenAt := time.Now().UTC().Add(-(45 * 24 * time.Hour)).Format(time.RFC3339)
+			for _, profile := range []string{"light", "standard", "strict"} {
+				t.Run("profile_"+profile, func(t *testing.T) {
+					repoDir := filepath.Join(tmpDir, "fresh_intent_"+profile)
+					if _, err := installer.InitRepo(ctx, repoDir, installer.InitOptions{
+						Profile:               omcStrPtr(profile),
+						Harnesses:             []string{"claude"},
+						RequireTestsDocParity: omcBoolPtr(false),
+						MinFreeDiskGB:         omcFloatPtr(0.0),
+					}); err != nil {
+						t.Fatal(err)
+					}
+					cfg, err := config.Load(ctx, repoDir, config.LoadOptions{DisableLocal: true, DisableUser: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					cfg.Specialists.Storage = "repo"
+					cfg.Specialists.RepoDir = ".stewardkit/specialists"
+					cfg.Docs.Intent = "docs/intent.md"
+					cfg.Docs.HowItWorks = "docs/how-it-works.md"
+					if _, err := config.WriteConfig(repoDir, cfg, false); err != nil {
+						t.Fatal(err)
+					}
+					writeFixtureFile(t, repoDir, "go.mod", "module example.com/freshintent"+profile+"\n\ngo 1.24.0\n")
+					writeFixtureFile(t, repoDir, "docs/intent.md", "# Intent\nInitial.\n")
+					writeFixtureFile(t, repoDir, "README.md", "# Project\nInitial.\n")
+					writeFixtureFile(t, repoDir, "docs/how-it-works.md", "# How It Works\nInitial.\n")
+					pkt, err := skills.InspectRepoContext(ctx, repoDir, cfg, skills.TailorContextOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					fp := pkt.Fingerprint
+					writeFixtureFile(t, repoDir, ".stewardkit/specialists/backend/SKILL.md",
+						makeSkill(fp.StewardKitVersion, fp.StackManifestHash, fp.RulesHash, staleTTLGenAt, false))
+					cmInitGitRepo(t, repoDir, "main", true)
+					runGitFixture(t, repoDir, "checkout", "-b", "feat/fresh-intent-"+profile)
+
+					// stale_ttl (>30d) + untouched intent -> exit 0
+					okCode, okOut, okErr := runCLI(t, nil, "check-bar", repoDir, "--home", home, "--no-prescreens", "--json")
+					if okCode != 0 {
+						t.Fatalf("[%s] stale_ttl expected exit 0, got %d (out=%s err=%s)", profile, okCode, okOut, okErr)
+					}
+					var okPayload map[string]any
+					if err := json.Unmarshal([]byte(okOut), &okPayload); err != nil {
+						t.Fatal(err)
+					}
+					if c := findJSONCheck(t, okPayload, "repo_specialists_fresh"); c["status"] != "PASS" {
+						t.Errorf("[%s] expected repo_specialists_fresh PASS on stale_ttl, got %v", profile, c)
+					}
+					if c := findJSONCheck(t, okPayload, "intent_propagation"); c["status"] != "PASS" {
+						t.Errorf("[%s] expected intent_propagation PASS, got %v", profile, c)
+					}
+
+					// Stale fingerprint + intent edited alone -> FAIL both even with --allow-protected!
+					writeFixtureFile(t, repoDir, ".stewardkit/specialists/backend/SKILL.md",
+						makeSkill(fp.StewardKitVersion, strings.Repeat("e", 64), fp.RulesHash, staleTTLGenAt, false))
+					writeFixtureFile(t, repoDir, "docs/intent.md", "# Intent\nEdited alone.\n")
+					fCode, fOut, fErr := runCLI(t, nil, "check-bar", repoDir, "--home", home, "--allow-protected", "--no-prescreens", "--json")
+					if fCode != 1 {
+						t.Fatalf("[%s] stale_fingerprint + intent alone expected exit 1, got %d (out=%s err=%s)", profile, fCode, fOut, fErr)
+					}
+					var fPayload map[string]any
+					if err := json.Unmarshal([]byte(fOut), &fPayload); err != nil {
+						t.Fatal(err)
+					}
+					if c := findJSONCheck(t, fPayload, "repo_specialists_fresh"); c["status"] != "FAIL" {
+						t.Errorf("[%s] expected repo_specialists_fresh FAIL, got %v", profile, c)
+					}
+					if c := findJSONCheck(t, fPayload, "intent_propagation"); c["status"] != "FAIL" {
+						t.Errorf("[%s] expected intent_propagation FAIL, got %v", profile, c)
+					}
+					fViols, _ := fPayload["repo_specialist_freshness_violations"].([]any)
+					if len(fViols) != 1 {
+						t.Errorf("[%s] expected 1 repo_specialist_freshness_violations entry, got %v", profile, fViols)
+					}
+
+					// Human table renders repo_specialists_fresh violation + sync-metadata guidance
+					hCode, hOut, _ := runCLI(t, nil, "check-bar", repoDir, "--home", home, "--allow-protected", "--no-prescreens")
+					if hCode != 1 || !strings.Contains(hOut, "repo_specialists_fresh") || !strings.Contains(hOut, "stewardkit skills sync-metadata") || !strings.Contains(hOut, "intent_propagation") {
+						t.Errorf("[%s] human table missing expected rows, got code=%d out=\n%s", profile, hCode, hOut)
+					}
+
+					// Sync fingerprint (including updated rules_hash from docs/intent.md) + update README.md only -> exit 0 (intent_propagation WARN non-blocking)
+					pktUpdated, err := skills.InspectRepoContext(ctx, repoDir, cfg, skills.TailorContextOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					writeFixtureFile(t, repoDir, ".stewardkit/specialists/backend/SKILL.md",
+						makeSkill(pktUpdated.Fingerprint.StewardKitVersion, pktUpdated.Fingerprint.StackManifestHash, pktUpdated.Fingerprint.RulesHash, staleTTLGenAt, false))
+					writeFixtureFile(t, repoDir, "README.md", "# Project\nUpdated.\n")
+					wCode, wOut, wErr := runCLI(t, nil, "check-bar", repoDir, "--home", home, "--allow-protected", "--no-prescreens", "--json")
+					if wCode != 0 {
+						t.Fatalf("[%s] intent+README only expected exit 0 (WARN), got %d (out=%s err=%s)", profile, wCode, wOut, wErr)
+					}
+					var wPayload map[string]any
+					if err := json.Unmarshal([]byte(wOut), &wPayload); err != nil {
+						t.Fatal(err)
+					}
+					if c := findJSONCheck(t, wPayload, "intent_propagation"); c["status"] != "WARN" {
+						t.Errorf("[%s] expected intent_propagation WARN, got %v", profile, c)
+					}
+				})
 			}
 		})
 	})

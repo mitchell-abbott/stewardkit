@@ -441,6 +441,91 @@ func TestInspectRepoContextManifestsFingerprintsAndRender(t *testing.T) {
 			t.Errorf("rockspec single-line = (rt=%q, deps=%v), want (lua >= 5.4, [busted])", rSingle.Runtime, rSingle.KeyDeps)
 		}
 	})
+
+	t.Run("crlf_invariant_fingerprints", func(t *testing.T) {
+		writeRepo := func(goMod, agents, intent string) string {
+			t.Helper()
+			dir := t.TempDir()
+			files := map[string]string{
+				"go.mod":         goMod,
+				"AGENTS.md":      agents,
+				"docs/intent.md": intent,
+			}
+			for rel, body := range files {
+				full := filepath.Join(dir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return dir
+		}
+
+		goModLF := "module example.com/crlf\n\ngo 1.24.0\n\nrequire github.com/spf13/cobra v1.9.1\n"
+		agentsLF := "# Repo Rules\n- Always normalize line endings when hashing.\n"
+		intentLF := "# Owner Intent\nCross-OS deterministic fingerprints.\n"
+
+		lfRepo := writeRepo(goModLF, agentsLF, intentLF)
+		crlfRepo := writeRepo(
+			strings.ReplaceAll(goModLF, "\n", "\r\n"),
+			strings.ReplaceAll(agentsLF, "\n", "\r\n"),
+			strings.ReplaceAll(intentLF, "\n", "\r\n"),
+		)
+		crRepo := writeRepo(
+			strings.ReplaceAll(goModLF, "\n", "\r"),
+			strings.ReplaceAll(agentsLF, "\n", "\r"),
+			strings.ReplaceAll(intentLF, "\n", "\r"),
+		)
+
+		testCfg := makeProjectConfig("repo", ".stewardkit/specialists", 30)
+		opts := TailorContextOptions{StewardKitVersion: "1.2.1"}
+
+		lfPkt, err := InspectRepoContext(context.Background(), lfRepo, testCfg, opts)
+		if err != nil {
+			t.Fatalf("InspectRepoContext(LF) failed: %v", err)
+		}
+		crlfPkt, err := InspectRepoContext(context.Background(), crlfRepo, testCfg, opts)
+		if err != nil {
+			t.Fatalf("InspectRepoContext(CRLF) failed: %v", err)
+		}
+		crPkt, err := InspectRepoContext(context.Background(), crRepo, testCfg, opts)
+		if err != nil {
+			t.Fatalf("InspectRepoContext(CR) failed: %v", err)
+		}
+
+		if lfPkt.Fingerprint.StackManifestHash != crlfPkt.Fingerprint.StackManifestHash {
+			t.Errorf("StackManifestHash differed between LF (%s) and CRLF (%s)", lfPkt.Fingerprint.StackManifestHash, crlfPkt.Fingerprint.StackManifestHash)
+		}
+		if lfPkt.Fingerprint.RulesHash != crlfPkt.Fingerprint.RulesHash {
+			t.Errorf("RulesHash differed between LF (%s) and CRLF (%s)", lfPkt.Fingerprint.RulesHash, crlfPkt.Fingerprint.RulesHash)
+		}
+		if lfPkt.Fingerprint.StackManifestHash != crPkt.Fingerprint.StackManifestHash {
+			t.Errorf("StackManifestHash differed between LF (%s) and standalone CR (%s)", lfPkt.Fingerprint.StackManifestHash, crPkt.Fingerprint.StackManifestHash)
+		}
+		if lfPkt.Fingerprint.RulesHash != crPkt.Fingerprint.RulesHash {
+			t.Errorf("RulesHash differed between LF (%s) and standalone CR (%s)", lfPkt.Fingerprint.RulesHash, crPkt.Fingerprint.RulesHash)
+		}
+
+		// Actual content edits must still change the corresponding hash.
+		if err := os.WriteFile(filepath.Join(crlfRepo, "go.mod"), []byte(strings.ReplaceAll(goModLF+"// edited\n", "\n", "\r\n")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(crlfRepo, "docs", "intent.md"), []byte(strings.ReplaceAll(intentLF+"Updated.\n", "\n", "\r\n")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		editedPkt, err := InspectRepoContext(context.Background(), crlfRepo, testCfg, opts)
+		if err != nil {
+			t.Fatalf("InspectRepoContext(edited CRLF) failed: %v", err)
+		}
+		if editedPkt.Fingerprint.StackManifestHash == lfPkt.Fingerprint.StackManifestHash {
+			t.Error("expected StackManifestHash to change after go.mod content edit")
+		}
+		if editedPkt.Fingerprint.RulesHash == lfPkt.Fingerprint.RulesHash {
+			t.Error("expected RulesHash to change after docs/intent.md content edit")
+		}
+	})
 }
 
 func TestInspectRepoContextContainmentSizeCapAndSecretRedaction(t *testing.T) {
@@ -1236,6 +1321,72 @@ func TestTailoredStoreWriteInspectListAndFreshnessStates(t *testing.T) {
 			t.Fatal("expected security-audit record in ListTailoredSkillsWithWarnings")
 		}
 	})
+
+	t.Run("r1_1_whitespace_padded_domain_dir_skipped_by_validate_all_and_list", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX trailing-space directory name test")
+		}
+		padRepo := filepath.Join(tmp, "pad-repo")
+		if err := os.MkdirAll(padRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(padRepo, "go.mod"), []byte("module example.com/pad\n\ngo 1.24.0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(padRepo, "AGENTS.md"), []byte("# Rules\nAlways validate.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(padRepo, ".stewardkit.toml"), []byte("[stewardkit]\nschema_version = 1\nprofile = \"strict\"\n\n[stewardkit.specialists]\nstorage = \"repo\"\nrepo_dir = \".stewardkit/specialists\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		padCfg, err := config.Load(context.Background(), padRepo, config.LoadOptions{HomeDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkt, err := InspectRepoContext(context.Background(), padRepo, padCfg, TailorContextOptions{StewardKitVersion: "1.2.3"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		storeOpts := TailorStoreOptions{
+			RepoRoot: padRepo,
+			Config:   padCfg,
+			Now:      func() time.Time { return fixedNow },
+		}
+		validDoc := makeSyncTestSkillDoc("backend", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, fixedNow.Format(time.RFC3339), "\n", "")
+		if _, err := WriteTailoredSkill(storeOpts, "backend", validDoc); err != nil {
+			t.Fatal(err)
+		}
+
+		outside := t.TempDir()
+		outsideFile := filepath.Join(outside, "SKILL.md")
+		if err := os.WriteFile(outsideFile, []byte("symlink target"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		paddedDir := filepath.Join(padRepo, ".stewardkit", "specialists", " backend ")
+		if err := os.MkdirAll(paddedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, filepath.Join(paddedDir, "SKILL.md")); err != nil {
+			t.Fatal(err)
+		}
+
+		valRecords, _, err := ValidateAllTailoredSkillsInStore(context.Background(), storeOpts, pkt)
+		if err != nil {
+			t.Fatalf("ValidateAllTailoredSkillsInStore failed: %v", err)
+		}
+		if len(valRecords) != 1 || valRecords[0].Domain != "backend" || !valRecords[0].Valid {
+			t.Fatalf("expected exactly 1 valid 'backend' record (whitespace-padded dir skipped), got %+v", valRecords)
+		}
+
+		listRecords, _, err := ListTailoredSkillsWithWarnings(storeOpts, pkt.Fingerprint)
+		if err != nil {
+			t.Fatalf("ListTailoredSkillsWithWarnings failed: %v", err)
+		}
+		if len(listRecords) != 1 || listRecords[0].Domain != "backend" {
+			t.Fatalf("expected exactly 1 listed 'backend' record (whitespace-padded dir skipped), got %+v", listRecords)
+		}
+	})
 }
 
 func TestPruneAndClearTailoredCacheSymlinkSafe(t *testing.T) {
@@ -1381,6 +1532,74 @@ func TestPruneAndClearTailoredCacheSymlinkSafe(t *testing.T) {
 		}
 		if _, statErr := os.Stat(cDir); !os.IsNotExist(statErr) {
 			t.Fatalf("expected empty repo cache dir %s to be removed after clearing %d domains, statErr=%v", cDir, totalDomains, statErr)
+		}
+	})
+
+	t.Run("r1_1_whitespace_padded_domain_dir_skipped_by_prune_and_clear", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX trailing-space directory name test")
+		}
+		padRepo := filepath.Join(tmp, "pad-cache-repo")
+		padCache := filepath.Join(tmp, "pad-cache-base")
+		padOutside := filepath.Join(tmp, "pad-cache-outside")
+		for _, d := range []string{padRepo, padOutside} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		padPrecious := filepath.Join(padOutside, "SKILL.md")
+		if err := os.WriteFile(padPrecious, []byte("DO NOT TOUCH"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		padOpts := TailorStoreOptions{
+			RepoRoot:         padRepo,
+			Config:           makeGlobalConfig(30),
+			CacheDirOverride: padCache,
+			Now:              func() time.Time { return fixedNow },
+		}
+		if _, err := WriteTailoredSkill(padOpts, "backend", makeTailoredSkillDoc(
+			"stewardkit-tailored-backend", "backend", live.StewardKitVersion, live.StackManifestHash, live.RulesHash, fixedNow.Format(time.RFC3339),
+		)); err != nil {
+			t.Fatal(err)
+		}
+		cDir, _, err := ResolveTailoredStoreDir(padOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		paddedDir := filepath.Join(cDir, " backend ")
+		if err := os.MkdirAll(paddedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(padPrecious, filepath.Join(paddedDir, "SKILL.md")); err != nil {
+			t.Fatal(err)
+		}
+
+		pRes, err := PruneTailoredCache(padOpts, live)
+		if err != nil {
+			t.Fatalf("PruneTailoredCache failed: %v", err)
+		}
+		if !slices.Equal(pRes.KeptDomains, []string{"backend"}) || len(pRes.RemovedDomains) != 0 {
+			t.Fatalf("expected KeptDomains=[backend] RemovedDomains=[], got kept=%v removed=%v", pRes.KeptDomains, pRes.RemovedDomains)
+		}
+		if !slices.Contains(pRes.Skipped, " backend : invalid domain directory") {
+			t.Fatalf("expected whitespace-padded dir skipped as invalid domain directory in prune, got skipped=%v", pRes.Skipped)
+		}
+
+		cRes, err := ClearTailoredCache(padOpts)
+		if err != nil {
+			t.Fatalf("ClearTailoredCache failed: %v", err)
+		}
+		if !slices.Equal(cRes.RemovedDomains, []string{"backend"}) {
+			t.Fatalf("expected ClearTailoredCache RemovedDomains=[backend], got %v", cRes.RemovedDomains)
+		}
+		if !slices.Contains(cRes.Skipped, " backend : invalid domain directory") {
+			t.Fatalf("expected whitespace-padded dir skipped as invalid domain directory in clear, got skipped=%v", cRes.Skipped)
+		}
+		if _, statErr := os.Lstat(filepath.Join(paddedDir, "SKILL.md")); statErr != nil {
+			t.Fatalf("whitespace-padded symlink must remain untouched: %v", statErr)
+		}
+		if _, statErr := os.Stat(padPrecious); statErr != nil {
+			t.Fatalf("outside symlink target must remain untouched: %v", statErr)
 		}
 	})
 }

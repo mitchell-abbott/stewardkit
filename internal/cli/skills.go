@@ -18,7 +18,7 @@ func (a *App) newSkillsCommand() *cobra.Command {
 		Short: "Discover, match, tailor, validate, promote, and manage specialist skills.",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			return fmt.Errorf("missing subcommand for skills (available: list, match, tailor-brief, validate, promote, cache)")
+			return fmt.Errorf("missing subcommand for skills (available: list, match, tailor-brief, validate, promote, cache, sync-metadata)")
 		},
 	}
 
@@ -29,6 +29,7 @@ func (a *App) newSkillsCommand() *cobra.Command {
 		a.newSkillsValidateCommand(),
 		a.newSkillsPromoteCommand(),
 		a.newSkillsCacheCommand(),
+		a.newSkillsSyncMetadataCommand(),
 	)
 	return cmd
 }
@@ -402,6 +403,88 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
 	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override external tailored specialist cache directory.")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output ranked matches as JSON.")
+	return cmd
+}
+
+func (a *App) newSkillsSyncMetadataCommand() *cobra.Command {
+	var (
+		homeFlag   string
+		dryRunFlag bool
+		asJSON     bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "sync-metadata [repo]",
+		Short: "Deterministically refresh repo-stored specialist fingerprint metadata while preserving generated_at and Markdown bodies.",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			repoArg := "."
+			if len(args) == 1 {
+				repoArg = args[0]
+			}
+
+			repo, err := config.FindRepoRoot(repoArg)
+			if err != nil {
+				return a.emitError("skills sync-metadata", err, asJSON)
+			}
+			homeDir, err := resolveHomeFlag(homeFlag)
+			if err != nil {
+				return a.emitError("skills sync-metadata", err, asJSON)
+			}
+
+			res, err := skills.SyncRepoSpecialistsMetadata(cmd.Context(), skills.SyncMetadataOptions{
+				RepoRoot: repo,
+				HomeDir:  homeDir,
+				DryRun:   dryRunFlag,
+			})
+			if err != nil {
+				return a.emitError("skills sync-metadata", err, asJSON)
+			}
+
+			if asJSON {
+				if err := emitJSON(a.Stdout, res.RedactedCopy()); err != nil {
+					return a.emitError("skills sync-metadata", err, false)
+				}
+				return nil
+			}
+
+			rows := make([][3]string, 0, len(res.UpdatedFiles)+len(res.UnchangedFiles)+len(res.Warnings)+2)
+			updateStatus := "UPDATED"
+			if res.DryRun {
+				updateStatus = "WOULD_UPDATE"
+			}
+			for _, rel := range res.UpdatedFiles {
+				rows = append(rows, [3]string{updateStatus, "specialist", sanitizeTerminalPath(prescreens.RedactSecretsInText(rel))})
+			}
+			for _, rel := range res.UnchangedFiles {
+				rows = append(rows, [3]string{"UNCHANGED", "specialist", sanitizeTerminalPath(prescreens.RedactSecretsInText(rel))})
+			}
+			rows = append(rows, [3]string{
+				"INFO",
+				"fingerprint",
+				fmt.Sprintf(
+					"version=%s stack=%s rules=%s",
+					sanitizeTerminalText(prescreens.RedactSecretsInText(res.Fingerprint.StewardKitVersion)),
+					shortHashDisplay(res.Fingerprint.StackManifestHash),
+					shortHashDisplay(res.Fingerprint.RulesHash),
+				),
+			})
+			summary := fmt.Sprintf("updated=%d unchanged=%d", len(res.UpdatedFiles), len(res.UnchangedFiles))
+			if res.DryRun {
+				summary += " (dry-run)"
+			}
+			rows = append(rows, [3]string{"INFO", "summary", summary})
+			for _, w := range res.Warnings {
+				rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(prescreens.RedactSecretsInText(w))})
+			}
+			printTable(a.Stdout, rows)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory.")
+	cmd.Flags().BoolVar(&dryRunFlag, "dry-run", false, "Plan frontmatter metadata updates without modifying files.")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output sync-metadata result as JSON.")
 	return cmd
 }
 

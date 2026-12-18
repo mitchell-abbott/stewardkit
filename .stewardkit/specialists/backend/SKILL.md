@@ -5,8 +5,8 @@ tailored: true
 domain: backend
 stewardkit_version: "1.2.1"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "dec5c965c71c6b1b073531293b7709479a226b7ee27a896e3c3e7032f801ae5a"
-generated_at: "2026-12-18T02:43:00Z"
+rules_hash: "0416b7bde2f458f3d4fcbcbdf1f8c4082587b27b75dbb66b25c320c1b8863246"
+generated_at: "2026-12-18T05:34:00Z"
 ---
 
 # Backend Architecture & Systems Specialist (`stewardkit`)
@@ -22,7 +22,7 @@ generated_at: "2026-12-18T02:43:00Z"
 - **Internal Package Map (`internal/`):**
   - Core platform & security primitives: `internal/config` (schema, 4-layer loader, serializer, backfill, upward repo-root resolution), `internal/fsutil` (`os.Root` containment, symlink/NTFS-junction detection, bounded UTF-8 reads, atomic writes, safe `PATH` executable resolution, process-group/Job-Object teardown, disk-space checks), `internal/gitutil` (shell-free bounded git runner & segment-aware `BlockedGlobMatcher`), `internal/timeutil` (embedded `time/tzdata` IANA validation & formatting), `internal/version`.
   - Plugin, shim, & workflow engines: `internal/cli` (16 Cobra subcommands + shell completions), `internal/harnesses` (19 first-class harness definitions & OS-aware path resolution), `internal/installer` (`init`, `sync`, `uninstall-repo`, `install-global`, `.gitignore`/`.gitattributes` updates), `internal/markers` (fence-aware managed block engine), `internal/templates`, `internal/detect`, `internal/scaffoldci`.
-  - Sweep, Bar, & specialist subsystems: `internal/sweepprep` (diff/pre-commit/baseline/simplify bundles), `internal/skills` (discovery, 4-tier routing, `tailor-brief`, 5-gate `validate.go`, cache/repo store), `internal/prescreens` (secret scan, PEP 701 check, advisory perf pre-screen, advisory `dedup_prescreen`), `internal/perfspecs`, `internal/simplify` (Detectors 1–4 for `sweep-prep --simplify`), `internal/testparity` & `internal/testparsers`, `internal/checkbar`, `internal/checks`, `internal/findings`, `internal/nits`, `internal/delivery`, `internal/doctor`.
+  - Sweep, Bar, & specialist subsystems: `internal/sweepprep` (diff/pre-commit/baseline/simplify bundles), `internal/skills` (discovery, 4-tier routing, `tailor-brief`, 5-gate `validate.go`, `sync_metadata.go` powering `stewardkit skills sync-metadata`, cache/repo store), `internal/prescreens` (secret scan, PEP 701 check, advisory perf pre-screen, advisory `dedup_prescreen`), `internal/perfspecs`, `internal/simplify` (Detectors 1–4 for `sweep-prep --simplify`), `internal/testparity` & `internal/testparsers`, `internal/checkbar` (including `specialist_generated_at`, `repo_specialists_fresh`, and `intent_propagation` gates), `internal/checks`, `internal/findings`, `internal/nits`, `internal/delivery`, `internal/doctor`.
 - **Live Repo Policy Context (`.stewardkit.toml`, `AGENTS.md`):** Project Mode, `strict` profile, `orchestration_mode = "auto"`, `require_specialist_skills = true`, `git.default_branch = "main"`, `git.delivery_mode = "pull-request"`, `bar.require_tests_doc_parity = true`, `bar.no_test_figures_in_docs = true`, `bar.protected_files = ["docs/intent.md"]`, canonical repo rules in `AGENTS.md`, and dual-native Antigravity (`plugin.json`) + Claude Code (`.claude-plugin/plugin.json`) plugin root.
 
 ## Core Invariants & Architecture Rules
@@ -89,7 +89,7 @@ generated_at: "2026-12-18T02:43:00Z"
   - Structure unit tests as table-driven `t.Run` subtests using `t.TempDir()` and `t.Helper()` fixtures.
   - Test CLI subcommands in-process via `cli.NewApp(&stdout, &stderr)` and `cli.Run(args, &stdout, &stderr)` with injected `SyncDriftChecker`, fake disk/gh runners, and deterministic `Now` / `HomeDir` / `Env` / `Platform` options rather than relying on host environment state.
 - **Mandatory Contract & Cross-OS Test Coverage:**
-  - Whenever adding or changing a CLI command, config key, check, or workflow gate, add coverage to `internal/cli/config_matrix_contract_test.go` and `internal/cli/orchestration_mode_contract_test.go` exercising `light`/`standard`/`strict`, `subagents`/`auto`/`single-agent`, `project`/`global`/`excluded`, local 8-key overrides, and user-config fallback layers. Whenever adding or changing a language-aware subsystem, wire its explicit per-language capability registry into `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`, alongside `internal/simplify`'s `SimplifyLanguageRegistry` and `SimplifyCompanionRegistry`) and verify 100% parity across all 27 canonical languages and 9 companion format families.
+  - Whenever adding or changing a CLI command, config key, check, or workflow gate, add coverage to `internal/cli/config_matrix_contract_test.go` and `internal/cli/orchestration_mode_contract_test.go` exercising `light`/`standard`/`strict`, `subagents`/`auto`/`single-agent`, `project`/`global`/`excluded`, local 8-key overrides, and user-config fallback layers. Maintain compile-time AST locks in `internal/cli/security_invariants_contract_test.go` (`TestSecurityAndGitInvariantsContract`: raw git plumbing / `--no-textconv` instead of porcelain `git show`, pre-`%q` secret redaction in `checkbar`/`delivery`/`sweepprep` diagnostics, fail-closed `config.ModeExcluded` guards on exported config gates, and POSIX backslash preservation in `internal/checkbar` path matchers). Whenever adding or changing a language-aware subsystem, wire its explicit per-language capability registry into `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`, alongside `internal/simplify`'s `SimplifyLanguageRegistry` and `SimplifyCompanionRegistry`) and verify 100% parity across all 27 canonical languages and 9 companion format families.
   - Update `embed_test.go` when changing embedded kit assets, and cover POSIX-only negative security cases (symlinks, FIFO non-blocking opens, permission modes) in `*_unix_test.go` (`internal/fsutil/fsutil_unix_test.go`, `internal/fsutil/safe_out_unix_test.go`, `internal/skills/validate_unix_test.go`) alongside Windows path/junction logic in `internal/fsutil/fsutil_test.go` and `internal/fsutil/exec_resolve_test.go`.
   - Keep `docs/tests.md` in strict 1:1 parity (`### <file>` headings) per `bar.require_tests_doc_parity = true` (use `stewardkit check-tests --scaffold` for new test files), never embed concrete test counts or figures in Markdown docs (`bar.no_test_figures_in_docs = true`), and avoid writing tests that parse `.md` docs to assert runtime behavior (`tests.check_doc_readers = true`).
 - **Required Local & CI Verification Commands (matching `.github/workflows/ci.yml`):**
@@ -111,7 +111,7 @@ generated_at: "2026-12-18T02:43:00Z"
       CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -o /dev/null ./cmd/stewardkit
     done
     ```
-  - Dogfood StewardKit CLI gates (using a freshly built static binary):
+  - Dogfood StewardKit CLI gates (using a freshly built static binary; use `stewardkit skills sync-metadata --json` for deterministic metadata-only specialist refreshes preserving `generated_at` and Markdown bodies verbatim):
     ```sh
     stewardkit check-tests --json
     stewardkit sync --check --json
