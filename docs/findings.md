@@ -6,15 +6,16 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `chore/release-bump-specialists` | Dec 17, 2026, 9:14 PM CST | In Progress | Implement `.stewardkit/specialists/*/SKILL.md` version bumping in `tools/bump-version` (`--check` and atomic `--bump`/`--version`), update `.github/workflows/release.yml` (release commit, `BUMP_MANIFEST_SHA256`, post-bump Gate A–E/freshness validation), and add Gate A–E + `stale_version`/`stale_fingerprint` validation to `.github/workflows/ci.yml` (base `release/next` @ `3066334`, targeting `release/next` with `--label allow-release` ahead of `v1.2.1`); then run frozen sweep. |
+| `chore/release-bump-specialists` | Dec 17, 2026, 9:14 PM CST | Round 2 Fixes Applied | Run Round 2 pre-commit fix-verification triage and fresh frozen Code Re-Review on `RBS-R1-1` (`CR-1`) doc/specialist updates (Round 1 Security PASS `0/0/0/0`, Performance CLEAN `0/0/0/0`). |
 
 ## Active Branch Steps & Kept Findings
 
 - **Step 1 — Wire Repo Specialists into Release Bump & CI Validation (`Dec 17, 2026, 9:14 PM CST`):** Branched `chore/release-bump-specialists` off `release/next` @ `3066334` (after PR #272 merged), targeting `release/next` with `--label allow-release` ahead of `v1.2.1`. Scope: wire `.stewardkit/specialists/*/SKILL.md` into `tools/bump-version` (`--check` and atomic `--bump`/`--version`), update `.github/workflows/release.yml` to include repo specialists in the release commit, `BUMP_MANIFEST_SHA256`, and post-bump Gate A–E/freshness validation, and add Gate A–E plus `stale_version`/`stale_fingerprint` validation to `.github/workflows/ci.yml`.
+- **Step 2 — Round 1 Frozen Sweep & Round 2 Class Fix (`Dec 17, 2026, 9:29 PM CST`):** Code Review returned 1 kept finding (`RBS-R1-1` / `CR-1`, Medium, Bar #4, fixed in Round 2 across `docs/how-it-works.md:409,416,422-423` and sibling `.stewardkit/specialists/devops/SKILL.md:24,31,75,137`); Security Audit returned PASS (`0 Critical | 0 High | 0 Medium | 0 Low`); Performance Audit returned CLEAN (`0 Critical | 0 High | 0 Medium | 0 Low`); 8 non-blocking Round 1 nits logged under `docs/nits/{performance,security,coverage,dx,style,refactor}.md`.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None yet |
+| `RBS-R1-1` | Keep (Medium) | Bar #4 (Wrong docs) | Fixed | CR-1 (fixed in Round 2): Updated stale 7-managed-file docs in docs/how-it-works.md:409,416,422-423 and sibling .stewardkit/specialists/devops/SKILL.md:24,31,75,137 to cover repo-stored specialists (.stewardkit/specialists/<domain>/SKILL.md) in tools/bump-version, release.yml (post-bump skills validate, bump_manifest_sha256, commit-bump staging), and 3-OS ci.yml specialist validation. |
 
 ## Completed Branches
 
