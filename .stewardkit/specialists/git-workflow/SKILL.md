@@ -5,8 +5,8 @@ tailored: true
 domain: git-workflow
 stewardkit_version: "1.1.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "12952264eae0a81d31e16f1f06ef006e5244c16018155dcabfa41a763d6dd8f1"
-generated_at: "2026-12-17T04:14:00Z"
+rules_hash: "c048e5b3f9b70d59def1b11c75f9fd359abbb03b29718733d0abba067f315d87"
+generated_at: "2026-12-18T01:16:00Z"
 promoted_from: "cache:6b6f47094b338803/git-workflow"
 promoted_at: "2026-12-16T01:46:39Z"
 ---
@@ -19,7 +19,7 @@ This specialist executes all git branching, staging, committing, pushing, pull r
 
 - **Repository Stack & Packaging:** Go `>= 1.24` (`go.mod`, dependencies `github.com/spf13/cobra` and `github.com/pelletier/go-toml/v2`) built as a single static binary (`CGO_ENABLED=0`, `embed.go`, `cmd/stewardkit/`, `internal/`, `tools/`) alongside a dual-native Antigravity (`plugin.json`) and Claude Code (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`) plugin root and synced multi-harness instruction shims (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.github/copilot-instructions.md`).
 - **Active StewardKit Policy (`.stewardkit.toml`):** Project Mode with `profile = "strict"`, `orchestration_mode = "auto"`, `require_specialist_skills = true`, and `skills_mode = "global"`.
-  - `[stewardkit.git]`: `default_branch = "main"`, `delivery_mode = "pull-request"`, `merge_strategy = "squash"`, `blocked_staged_globs = [".env", ".env.*", "!.env.example", ".stewardkit.local.toml", "*.db", "*.sqlite", "*.sqlite3", "*.pem", "*.key"]`.
+  - `[stewardkit.git]`: `default_branch = "main"`, `delivery_mode = "pull-request"`, `merge_strategy = "squash"`, `push_policy = "on-delivery"` (default; overridable personally via the 8-key `.stewardkit.local.toml` allowlist or user `config.toml`, whereas `default_branch`, `delivery_mode`, `merge_strategy`, and `blocked_staged_globs` remain strictly locked out of `.stewardkit.local.toml` and ignored from user `config.toml` in Project Mode), `blocked_staged_globs = [".env", ".env.*", "!.env.example", ".stewardkit.local.toml", "*.db", "*.sqlite", "*.sqlite3", "*.pem", "*.key"]`.
   - `[stewardkit.bar]`: `protected_files = ["docs/intent.md"]`, `exempt_review_files = ["docs/findings.md", "docs/nits"]`, `no_test_figures_in_docs = true`, `require_tests_doc_parity = true`.
   - `[stewardkit.hygiene]`: `min_free_disk_gb = 5.0`, `max_followups_before_checkin = 2`, `allow_overnight_loops = false`.
   - `[stewardkit.specialists]`: supports both external cache (`storage = "cache"`) and version-controlled team specialists (`storage = "repo"`, `repo_dir = ".stewardkit/specialists"`). Changes to `.stewardkit.toml` and `.stewardkit/specialists/` are releasable product/workflow configuration changes and target `release/next`.
@@ -44,6 +44,10 @@ All PR target branches are enforced deterministically by `.github/workflows/pr-t
 
 - **Feature branch only:** Always fetch the intended upstream base first (`origin/release/next` for releasable work; `origin/main` for main-only maintenance) and branch cleanly with `git switch --no-track -c <branch> <base-ref>`. Never commit or push work directly onto `main` or `release/next`.
 - **Atomic, scoped commits:** Stage explicit paths (`git add -- <files>`) rather than blind wildcard adds. Verify `git diff --cached --name-only` contains zero blocked globs (`git.blocked_staged_globs`, honoring ordered `!` negation rules where last match wins, so `.env.example` is allowed while `.env` and `.env.*` are blocked) and zero untracked build/scratch files (`/stewardkit`, `/stewardkit.exe`, `dist/`, `coverage.out`). Use Conventional Commit subjects (`feat(...)`, `fix(...)`, `chore(...)`, `docs(...)`, `refactor(...)`, `test(...)`).
+- **Push cadence (`[stewardkit.git].push_policy`):** Always inspect the effective `git.push_policy` surfaced via `stewardkit config` and `sweep-prep`'s `## Live Repo-Context Packet` before pushing:
+  - **`"on-delivery"` (default):** Commit checkpoint and Round 2+ fix rounds **locally** on the feature branch (do NOT push intermediate checkpoint or fix-round commits to `origin`); push `<branch>` to `origin` **once** at Step 6 delivery (after the frozen sweep clears cleanly and completion is stamped, right before opening/updating the PR or direct-merging).
+  - **`"every-commit"`:** Push to `origin` after every checkpoint and fix-round commit (when `git remote` lists `origin`).
+  - **In both modes:** Never force-push, never push un-swept post-sweep code or test edits (Hard Ban #2), never stage `git.blocked_staged_globs`, and always run standalone `git`/`gh` commands (never chained).
 - **Delivery mode & squash strategy:** Honor `git.delivery_mode = "pull-request"` and `git.merge_strategy = "squash"`. Open PRs against the validated target branch, document the `squash` merge strategy in the PR summary, verify all required CI checks pass, and squash-merge (`gh pr merge <pr-number> --squash --delete-branch`). If operating under an explicit `direct-merge` override with `squash`, note that `git merge --squash <branch>` leaves changes staged without committing and requires a follow-up `git commit` plus `git branch -D <branch>`.
 
 ### 3. Standalone Command & Deterministic CLI Hygiene
@@ -57,6 +61,7 @@ All PR target branches are enforced deterministically by `.github/workflows/pr-t
 - **Opening a manual `release/next` → `main` PR:** `tools/check-pr-target/check.go` hard-blocks same-repo `release/next` → `main` PRs even with override labels because merging via PR bypasses `tools/bump-version`, 6-platform archive builds, checksum rendering, and tag creation in `.github/workflows/release.yml`.
 - **Branching releasable work off `main` when `release/next` is ahead:** Produces spurious diffs and merge conflicts against queued release commits when targeting `release/next`. Always confirm `origin/release/next` vs `origin/main` before branching.
 - **Staging blocked files, local overrides, or build outputs:** Never run wildcard adds (`git add -A` or `git add .`); inspect `git status --short` and `git diff --cached --name-only` before committing, and never stage `.env`, `.env.*`, `.stewardkit.local.toml`, `*.pem`, `*.key`, `*.db`, `*.sqlite*`, `/stewardkit`, `dist/`, or scratchpad artifacts.
+- **Violating `[stewardkit.git].push_policy` cadence:** Pushing intermediate checkpoint or Round 2+ fix-round commits to `origin` while `git.push_policy = "on-delivery"` (causing unnecessary CI thrash before the sweep clears), or skipping checkpoint/fix-round pushes when `git.push_policy = "every-commit"` and `origin` is configured.
 - **Pushing post-sweep code or test edits without a fresh re-sweep:** Even a 1-line edit to Go code, skills, or tests after a frozen sweep invalidates the review and requires a full fresh re-sweep before pushing or merging.
 - **Merging PRs before required CI/status checks pass:** Merging while `go-test` (`ubuntu-latest`, `macos-latest`, `windows-latest`), `check-target-branch`, or `codeql` checks are pending, queued, in progress, or failing — or while `mergeStateStatus` is `BEHIND`, `DIRTY`, or `UNKNOWN`.
 - **Omitting `--base release/next` on `stewardkit check-delivery`:** Defaulting `--base` to `main` on a `release/next` PR causes `ci_checks` base-mismatch warnings and pulls unrelated queued commits from `release/next` into `protected_files` and prescreen diff scans.
@@ -70,7 +75,7 @@ All PR target branches are enforced deterministically by `.github/workflows/pr-t
 - **Protected-file lock enforcement (`docs/intent.md`):** Never edit or commit modifications to `bar.protected_files` (`docs/intent.md`) without explicit owner approval. `stewardkit check-delivery` checks both `merge-base..HEAD` (including renames/copies) and the working tree/index, failing closed unless owner approval is granted and `--allow-protected` is passed explicitly.
 - **Pre-release security audit gate:** Never trigger a non-dry-run `.github/workflows/release.yml` release until a fresh independent security audit returns **all 0s** (`0 Critical | 0 High | 0 Medium | 0 Low`) after the final fix.
 - **Symlink-safe cleanup & disk headroom:** Never clean ephemeral temp directories with unchecked recursive shell globs; use `stewardkit cleanup` (TOCTOU-hardened, refuses symlinks/junctions) and confirm free disk space at `hygiene.disk_check_path` meets `hygiene.min_free_disk_gb` (`5.0` GB) before large fetches, builds, or sweeps.
-- **Avoiding CI and repository packfile churn:** Batch complete, verified changes into atomic checkpoint commits before pushing so the 3-OS `ci.yml` matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`), `codeql.yml`, and `pr-target-branch.yml` are not thrashed by rapid broken pushes. Never commit compiled binaries or release archives (`dist/`, `/stewardkit`) into git history.
+- **Avoiding CI and repository packfile churn:** Honor `git.push_policy = "on-delivery"` (default) by keeping checkpoint and Round 2+ fix-round commits local until Step 6 delivery—and under `"every-commit"`, batch complete, verified changes into atomic checkpoint commits before pushing—so the 3-OS `ci.yml` matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`), `codeql.yml`, and `pr-target-branch.yml` are not thrashed by rapid broken pushes. Never commit compiled binaries or release archives (`dist/`, `/stewardkit`) into git history.
 
 ## Testing & Verification Idioms
 
@@ -97,8 +102,8 @@ Run every command below as a standalone invocation (no shell chaining or `$(...)
    - `stewardkit sync --check --json`
    - `stewardkit doctor --allow-missing-specialists --json`
    - `stewardkit check-delivery --base release/next --skip-ci --json` (pre-PR local preflight on releasable branches; use `--base main` for main-only maintenance PRs).
-5. **PR creation, live CI verification, squash delivery, and cleanup:**
-   - `git push -u origin <branch>`
+5. **Push cadence, PR creation, live CI verification, squash delivery, and cleanup:**
+   - Honor `git.push_policy` (`stewardkit config` / `sweep-prep` `## Live Repo-Context Packet`): under `"on-delivery"` (default), commit checkpoints and Round 2+ fix rounds locally and run `git push -u origin <branch>` **once** at Step 6 delivery after the sweep clears and completion is stamped; under `"every-commit"`, push to `origin` after each checkpoint and fix-round commit when `git remote` lists `origin`.
    - Releasable PR: `gh pr create --base release/next --title "<conventional title>" --body-file <scratchpad-pr-body.md>`
    - Maintenance PR touching gated files (e.g., `README.md`): `gh pr create --base main --label allow-main --title "<conventional title>" --body-file <scratchpad-pr-body.md>`
    - Check required CI checks: `gh pr checks <pr-number>` and `stewardkit check-delivery --base <target-branch> --json` (without `--skip-ci`; verify `working_tree`, `branch_target`, `git_hygiene`, `repo_sync`, `tests_parity`, `protected_files`, `no_test_figures_in_docs`, prescreens, `disk_space`, and `ci_checks` all pass).

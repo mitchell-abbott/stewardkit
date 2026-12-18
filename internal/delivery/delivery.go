@@ -154,6 +154,7 @@ type DeliveryCheckReport struct {
 	BaseRef           string                        `json:"base_ref"`
 	DeliveryMode      string                        `json:"delivery_mode"`
 	MergeStrategy     string                        `json:"merge_strategy"`
+	PushPolicy        string                        `json:"push_policy"`
 	Dirty             bool                          `json:"dirty"`
 	DirtyFiles        []string                      `json:"dirty_files"`
 	PRNumber          *int                          `json:"pr_number"`
@@ -174,6 +175,7 @@ type DeliveryJSONPayload struct {
 	BaseRef           string                        `json:"base_ref"`
 	DeliveryMode      string                        `json:"delivery_mode"`
 	MergeStrategy     string                        `json:"merge_strategy"`
+	PushPolicy        string                        `json:"push_policy"`
 	Dirty             bool                          `json:"dirty"`
 	DirtyFiles        []string                      `json:"dirty_files"`
 	PRNumber          *int                          `json:"pr_number"`
@@ -224,6 +226,7 @@ func (r *DeliveryCheckReport) ToJSONPayload() DeliveryJSONPayload {
 		BaseRef:           r.BaseRef,
 		DeliveryMode:      r.DeliveryMode,
 		MergeStrategy:     r.MergeStrategy,
+		PushPolicy:        r.PushPolicy,
 		Dirty:             r.Dirty,
 		DirtyFiles:        dirtyFiles,
 		PRNumber:          cloneIntPtr(r.PRNumber),
@@ -288,6 +291,7 @@ func (r *DeliveryCheckReport) ToDict() map[string]any {
 		"base_ref":           p.BaseRef,
 		"delivery_mode":      p.DeliveryMode,
 		"merge_strategy":     p.MergeStrategy,
+		"push_policy":        p.PushPolicy,
 		"dirty":              p.Dirty,
 		"dirty_files":        p.DirtyFiles,
 		"pr_number":          prNumberVal,
@@ -1721,6 +1725,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		BaseRef:           effectiveBase,
 		DeliveryMode:      cfg.Git.DeliveryMode,
 		MergeStrategy:     cfg.Git.MergeStrategy,
+		PushPolicy:        cfg.Git.PushPolicy,
 		Dirty:             dirty,
 		DirtyFiles:        dirtyFiles,
 		PRNumber:          prNumber,

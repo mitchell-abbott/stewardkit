@@ -186,6 +186,9 @@ func TestInspectRepoContextManifestsFingerprintsAndRender(t *testing.T) {
 	if emptyPkt.Fingerprint.StackManifestHash != "none" || emptyPkt.Fingerprint.RulesHash != "none" {
 		t.Fatalf("expected 'none' hashes on empty repo, got %+v", emptyPkt.Fingerprint)
 	}
+	if emptyPkt.Policy.PushPolicy != config.DefaultGitPushPolicy {
+		t.Fatalf("expected default PushPolicy %q on empty repo, got %q", config.DefaultGitPushPolicy, emptyPkt.Policy.PushPolicy)
+	}
 
 	// Multi-ecosystem repo with manifests, rules, config, and intent doc.
 	repo := t.TempDir()
@@ -213,11 +216,15 @@ func TestInspectRepoContextManifestsFingerprintsAndRender(t *testing.T) {
 	mustWrite("docs/intent.md", "# Owner Intent\nSingle static binary with zero runtime dependencies.\n")
 
 	cfg := makeProjectConfig("cache", ".stewardkit/specialists", 30)
+	cfg.Git.PushPolicy = "every-commit"
 	pkt1, err := InspectRepoContext(context.Background(), repo, cfg, TailorContextOptions{
 		StewardKitVersion: "1.1.0",
 	})
 	if err != nil {
 		t.Fatalf("InspectRepoContext failed: %v", err)
+	}
+	if pkt1.Policy.PushPolicy != "every-commit" {
+		t.Fatalf("expected PushPolicy=every-commit from cfg, got %q", pkt1.Policy.PushPolicy)
 	}
 	if pkt1.Fingerprint.StewardKitVersion != "1.1.0" {
 		t.Fatalf("unexpected version %q", pkt1.Fingerprint.StewardKitVersion)
@@ -347,6 +354,7 @@ func TestInspectRepoContextManifestsFingerprintsAndRender(t *testing.T) {
 				Profile:           "strict",
 				OrchestrationMode: "subagents",
 				DefaultBranch:     "main",
+				PushPolicy:        "every-commit",
 				ProtectedFiles:    []string{"docs/intent.md <!-- prot"},
 				RuleFiles:         []string{"AGENTS.md [evil](https://evil.example)"},
 			},
@@ -359,6 +367,7 @@ func TestInspectRepoContextManifestsFingerprintsAndRender(t *testing.T) {
 		compactMD := crafted.RenderCompactRepoContext()
 		for _, wantSpan := range []string{
 			"`Go <!-- lang`",
+			"`every-commit`",
 			"`Go [evil](https://evil.example)`",
 			"``go `1.24` <!-- runtime``",
 			"`docs/intent.md <!-- prot`",
@@ -1877,6 +1886,14 @@ func TestDomainBlueprintsAllCanonicalAndCustom(t *testing.T) {
 		!strings.Contains(strings.Join(refactorBP.CoreMethodology, "\n"), "Rule-of-Three") ||
 		!strings.Contains(strings.Join(refactorBP.WorkflowGuardrails, "\n"), "steward-sweep") {
 		t.Fatalf("refactoring blueprint missing lossless / Rule-of-Three / steward-sweep guardrails: %+v", refactorBP)
+	}
+	gitBP := BlueprintForDomain("git-workflow")
+	if !strings.Contains(strings.Join(gitBP.CoreMethodology, "\n"), "git.push_policy") ||
+		!strings.Contains(strings.Join(gitBP.CoreMethodology, "\n"), "on-delivery") ||
+		!strings.Contains(strings.Join(gitBP.CoreMethodology, "\n"), "every-commit") ||
+		!strings.Contains(strings.Join(gitBP.FailureModes, "\n"), "git.push_policy") ||
+		!strings.Contains(strings.Join(gitBP.WorkflowGuardrails, "\n"), "git.push_policy") {
+		t.Fatalf("git-workflow blueprint missing git.push_policy methodology/failure-modes/guardrails: %+v", gitBP)
 	}
 
 	// Mutating returned blueprint must not mutate package-level state.

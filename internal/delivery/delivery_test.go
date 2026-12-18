@@ -205,13 +205,19 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 	}
 	for _, key := range []string{
 		"ok", "mode", "repo", "git_toplevel", "branch", "base_ref",
-		"delivery_mode", "merge_strategy", "dirty", "dirty_files",
+		"delivery_mode", "merge_strategy", "push_policy", "dirty", "dirty_files",
 		"pr_number", "pr_state", "pr_base_ref", "pr_merge_state",
 		"checks", "prescreen_findings",
 	} {
 		if _, exists := decoded[key]; !exists {
 			t.Errorf("JSON payload missing key %q", key)
 		}
+	}
+	if decoded["push_policy"] != config.DefaultGitPushPolicy {
+		t.Errorf("JSON payload push_policy = %v, want %q", decoded["push_policy"], config.DefaultGitPushPolicy)
+	}
+	if repGreen.ToDict()["push_policy"] != config.DefaultGitPushPolicy {
+		t.Errorf("ToDict push_policy = %v, want %q", repGreen.ToDict()["push_policy"], config.DefaultGitPushPolicy)
 	}
 	if arr, ok := decoded["dirty_files"].([]any); !ok || len(arr) != 0 {
 		t.Errorf("expected dirty_files=[], got %#v", decoded["dirty_files"])

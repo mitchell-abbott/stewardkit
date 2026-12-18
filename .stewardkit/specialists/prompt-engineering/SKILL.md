@@ -5,8 +5,8 @@ tailored: true
 domain: prompt-engineering
 stewardkit_version: "1.1.0"
 stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "12952264eae0a81d31e16f1f06ef006e5244c16018155dcabfa41a763d6dd8f1"
-generated_at: "2026-12-17T04:14:00Z"
+rules_hash: "c048e5b3f9b70d59def1b11c75f9fd359abbb03b29718733d0abba067f315d87"
+generated_at: "2026-12-18T01:16:00Z"
 ---
 
 # Prompt & Agent Skill Engineering Specialist (`stewardkit`)
@@ -39,7 +39,7 @@ This specialist governs authoring, refactoring, and reviewing all agent-facing i
 3. **Standing Global Rules (`rules/AGENTS.md`):**
    - Never add YAML frontmatter to `rules/AGENTS.md`; harnesses load it directly as always-on standing Markdown instructions.
    - Keep the **4 Always-Active Hard Bans** prominent near the top so they survive context compaction: (1) lead never edits repo files or mutates git/PRs when subagents are active, (2) zero un-swept post-sweep pushes, (3) mandatory independent triage plus Round 2+ pre-commit fix-verification triage, and (4) mandatory post-compaction and new-branch re-read of `steward-orchestrate` and `steward-sweep`.
-   - Explicitly distinguish Project Mode (`.stewardkit.toml` present, 7-key user/local override allowlist) from Global Mode (zero repo footprint, never creating kit files in-repo, silent when `mode = "excluded"`).
+   - Explicitly distinguish Project Mode (`.stewardkit.toml` present, 8-key personal/machine user/local override allowlist: `orchestration_mode`, `recommended_specialist_catalog`, `git.push_policy`, `docs.timezone`, `docs.clock_format`, `hygiene.min_free_disk_gb`, `hygiene.disk_check_path`, `hygiene.allow_overnight_loops`, while `git.default_branch`, `git.delivery_mode`, `git.merge_strategy`, and `git.blocked_staged_globs` remain strictly locked out of `.stewardkit.local.toml` and ignored from user `config.toml` in Project Mode) from Global Mode (zero repo footprint, never creating kit files in-repo, silent when `mode = "excluded"`).
 
 4. **Managed Rules Block & Multi-Harness Sync (`internal/templates/templates.go`, `internal/harnesses/harnesses.go`):**
    - Keep `rulesBlockTemplate` strictly **under the 3.5 KB cap** (and well under Antigravity's 24 KB limit, `harnesses.AntigravityMaxRuleBytes`) so every synced harness file stays compact and scannable in system prompts.

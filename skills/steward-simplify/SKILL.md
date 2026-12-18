@@ -66,7 +66,7 @@ Scale ceremony to `[stewardkit].profile`:
 
 ### 5. Mandatory Frozen `steward-sweep` & Delivery
 
-1. Every simplification change MUST clear a full frozen read-only **`steward-sweep`** before delivery: checkpoint commit & push (delegated when subagents active), `stewardkit sweep-prep`, frozen read-only review (plus security/performance audits if triggered), independent triage (`profile != light`), Round 2+ pre-commit Fix-Verification Triage via `stewardkit sweep-prep --pre-commit` for any fix round, and fresh re-review until **0 kept findings** and 0 open owner calls.
+1. Every simplification change MUST clear a full frozen read-only **`steward-sweep`** before delivery: checkpoint commit (pushing per `git.push_policy`; delegated when subagents active), `stewardkit sweep-prep`, frozen read-only review (plus security/performance audits if triggered), independent triage (`profile != light`), Round 2+ pre-commit Fix-Verification Triage via `stewardkit sweep-prep --pre-commit` for any fix round, and fresh re-review until **0 kept findings** and 0 open owner calls.
 2. Never push any post-sweep code or test edit without a fresh re-sweep.
 3. Deliver per `git.delivery_mode` (`pull-request` / `direct-merge`) after `stewardkit check-delivery` passes (never merge PRs before required CI/status checks pass), then run **`stewardkit cleanup`**.
 

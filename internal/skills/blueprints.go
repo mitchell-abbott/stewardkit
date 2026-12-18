@@ -309,15 +309,17 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		Domain:  "git-workflow",
 		Title:   "Git Workflow & Delivery Specialist",
 		Kind:    DomainKindRole,
-		Mission: "Execute clean, policy-compliant branching, staging, commit hygiene, PR delivery, and branch cleanup while strictly honoring StewardKit's git safety invariants and repo-specific branch rules.",
+		Mission: "Execute clean, policy-compliant branching, staging, commit hygiene, push timing, PR delivery, and branch cleanup while strictly honoring StewardKit's git safety invariants and repo-specific branch rules.",
 		CoreMethodology: []string{
 			"Always work on a scoped feature branch; never commit or push directly to git.default_branch.",
 			"Inspect `git status` and staged diffs before every commit; block any file matching git.blocked_staged_globs (.env, .stewardkit.local.toml, *.pem, *.key, *.db, *.sqlite*).",
 			"Craft atomic, descriptive commits (Conventional Commits where adopted) with clean history and zero stray temporary or scratchpad files.",
+			"Honor git.push_policy strictly: under \"on-delivery\" (default), commit checkpoint and fix rounds locally on the feature branch and push to origin once at Step 6 delivery (after the sweep clears cleanly and completion is stamped, right before opening/updating the PR or direct-merging); under \"every-commit\", push to origin after every checkpoint and fix-round commit (when `git remote` lists `origin`).",
 			"Deliver strictly per git.delivery_mode (pull-request vs direct-merge) and git.merge_strategy (no-ff, squash, ff-only), honoring repository PR target-branch and label policies.",
 		},
 		FailureModes: []string{
 			"Accidentally committing secrets, local override files (.stewardkit.local.toml), or temporary scratch files.",
+			"Pushing checkpoint or fix-round commits prematurely when git.push_policy is \"on-delivery\", or failing to push checkpoint/fix commits when git.push_policy is \"every-commit\" (with an origin remote).",
 			"Pushing post-sweep code or test edits without running a fresh re-sweep first (violates Hard Ban #2).",
 			"Merging PRs before required CI/status checks pass, or opening PRs against the wrong target branch (e.g. main vs release/next).",
 			"Force-pushing shared branches or rewriting history without explicit owner approval.",
@@ -331,7 +333,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Confirm post-merge local/remote branch cleanup only deletes merged feature branches and never touches protected branches.",
 		},
 		WorkflowGuardrails: []string{
-			"Hard Ban #2: NEVER push any post-sweep code or test edit (even 1 line) without a fresh re-sweep clearing to 0 kept findings.",
+			"Honor git.push_policy (\"on-delivery\" pushes once at Step 6 delivery; \"every-commit\" pushes after each checkpoint/fix commit when origin exists) — and in BOTH modes enforce Hard Ban #2: NEVER push any post-sweep code or test edit (even 1 line) without a fresh re-sweep clearing to 0 kept findings.",
 			"NEVER force-push or stage files matching git.blocked_staged_globs.",
 			"NEVER merge a PR while required CI/status checks are pending or failing.",
 		},

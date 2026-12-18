@@ -200,7 +200,7 @@ Sync this repository to the latest installed `stewardkit` version on a feature b
 
 1. **Branch & plan (`steward-orchestrate`):** Create a feature branch off `git.default_branch` and check cross-file coherence before editing.
 2. **Implement & test:** Delegate to user-level specialists (or switch hats cleanly in single-agent mode) with unit tests covering the full behavior class.
-3. **Frozen sweep (`steward-sweep`):** Checkpoint-commit, generate the frozen diff handoff with `stewardkit sweep-prep`, freeze the working tree, run diff-scoped read-only review (plus parallel read-only **Security Audit** and **Performance Audit** passes whenever enabled via `bar.security_audit` / `bar.performance_audit` and triggered by surface detection or `perf_prescreen` escalation, reporting `X Critical | X High | X Medium | X Low` and logging micro-optimization polish to `docs/nits/performance.md`) and independent triage against The Bar, fix all kept findings in one round (running **Pre-Commit Fix-Verification Triage** on Round 2+ fixes via `stewardkit sweep-prep --pre-commit` across sibling callers/detectors and prior rounds' fixed findings in `docs.findings` to ensure nothing resurfaced before re-sweeping), and re-review/re-audit with fresh specialists until clean (`0` kept findings) with zero un-swept post-sweep pushes. Performance Auditing covers per-PR sweeps and on-demand Baseline Sweeps, while Security Auditing also remains the mandatory pre-release gate requiring a fresh independent audit returning all 0s (`0 Critical | 0 High | 0 Medium | 0 Low`) after the last fix before cutting any release.
+3. **Frozen sweep (`steward-sweep`):** Checkpoint-commit (honoring `git.push_policy` — default `"on-delivery"` commits locally during sweeps and pushes once at Step 6 delivery; `"every-commit"` pushes each checkpoint/fix commit), generate the frozen diff handoff with `stewardkit sweep-prep`, freeze the working tree, run diff-scoped read-only review (plus parallel read-only **Security Audit** and **Performance Audit** passes whenever enabled via `bar.security_audit` / `bar.performance_audit` and triggered by surface detection or `perf_prescreen` escalation, reporting `X Critical | X High | X Medium | X Low` and logging micro-optimization polish to `docs/nits/performance.md`) and independent triage against The Bar, fix all kept findings in one round (running **Pre-Commit Fix-Verification Triage** on Round 2+ fixes via `stewardkit sweep-prep --pre-commit` across sibling callers/detectors and prior rounds' fixed findings in `docs.findings` to ensure nothing resurfaced before re-sweeping), and re-review/re-audit with fresh specialists until clean (`0` kept findings) with zero un-swept post-sweep pushes. Performance Auditing covers per-PR sweeps and on-demand Baseline Sweeps, while Security Auditing also remains the mandatory pre-release gate requiring a fresh independent audit returning all 0s (`0 Critical | 0 High | 0 Medium | 0 Low`) after the last fix before cutting any release.
 4. **Deliver & clean up:** Run `stewardkit check-delivery` to verify clean tree, branch, Bar/sync/parity gates, disk space, and PR CI checks, open/update a PR (`pull-request`) or merge (`direct-merge`) per `git.delivery_mode`, and remove temporary artifacts safely via `stewardkit cleanup`.
 
 ### Baseline Sweeps (On-Demand Repo Audits)
@@ -249,7 +249,7 @@ Choose a preset with `stewardkit init --profile <light|standard|strict>` (defaul
 | `simplify.dedup_prescreen` | `false` | `true` | `true` |
 | **Relative usage & latency** | Lowest (single-pass) | Moderate (frozen sweep) | Highest (subagents + strict parity) |
 
-- **Effortless profile switching:** By default, `stewardkit init` omits any of the 8 core profile-matching keys above (while emitting `[stewardkit.simplify]` with the profile's `dedup_prescreen` default; omitting `simplify.dedup_prescreen` manually still inherits from `profile`, and `--full` materializes all omitted profile keys plus `bar.security_audit` and `bar.performance_audit`). Editing `profile = "strict"` later switches every omitted key automatically; explicitly written keys stay pinned.
+- **Effortless profile switching:** By default, `stewardkit init` omits any of the 8 core profile-matching keys above (while emitting `[stewardkit.simplify]` with the profile's `dedup_prescreen` default; omitting `simplify.dedup_prescreen` manually still inherits from `profile`; `git.push_policy` is omitted when `"on-delivery"` and emitted when `"every-commit"`; and `--full` materializes all omitted profile keys plus `git.push_policy`, `bar.security_audit`, and `bar.performance_audit`). Editing `profile = "strict"` later switches every omitted key automatically; explicitly written keys stay pinned.
 - **When to run `stewardkit sync`:** Only when changing `harnesses`, `antigravity_file`, `junie_legacy_guidelines`, `copilot_apply_to`, or after upgrading `stewardkit`. Changing `profile`, `git.*`, `hygiene.*`, `bar.*`, `docs.*`, `tests.*`, `specialists.*`, or `simplify.*` requires **no** `sync` because managed blocks reference `.stewardkit.toml` keys generically. In Project Mode, `stewardkit config` runs a non-blocking read-only drift check (reporting `sync_drift` in `--json` and a `stewardkit sync` reminder in `warnings`, always exiting `0`, skipped in Global/Excluded modes), and `steward-orchestrate` / `steward-sweep` verify `stewardkit sync --check` during pre-flight.
 
 ### Usage & Runtime Trade-offs
@@ -268,8 +268,8 @@ StewardKit's `standard` and `strict` profiles intentionally spend **more tokens 
 | File | Scope | Committed? | Purpose |
 | --- | --- | --- | --- |
 | **`.stewardkit.toml`** | Team / CI | **Yes** | Shared policy (`profile`, harnesses, `git`, `bar`, `hygiene`, `docs`, `tests`, `specialists`, `simplify`). |
-| **`.stewardkit.local.toml`** | Per-repo personal | **No** (gitignored) | 7 personal/machine overrides only (`orchestration_mode`, `recommended_specialist_catalog`, `docs.{timezone,clock_format}`, `hygiene.{min_free_disk_gb,disk_check_path,allow_overnight_loops}`). |
-| **`~/.config/stewardkit/config.toml`** | Per-machine user | **No** (user home) | Personal Project Mode fallbacks (same 7 keys) + full Global Mode defaults & `[stewardkit.projectless]`. |
+| **`.stewardkit.local.toml`** | Per-repo personal | **No** (gitignored) | 8 personal/machine overrides only (`orchestration_mode`, `recommended_specialist_catalog`, `git.push_policy`, `docs.{timezone,clock_format}`, `hygiene.{min_free_disk_gb,disk_check_path,allow_overnight_loops}`). |
+| **`~/.config/stewardkit/config.toml`** | Per-machine user | **No** (user home) | Personal Project Mode fallbacks (same 8 keys) + full Global Mode defaults & `[stewardkit.projectless]`. |
 
 **4-Layer Precedence:** `1. Profile defaults` → `2. User config` → `3. Shared .stewardkit.toml` → `4. Local .stewardkit.local.toml` *(inspect effective values and provenance anytime with `stewardkit config [--json]`)*.
 
@@ -283,6 +283,7 @@ harnesses = "all"        # Or an explicit list, e.g. ["claude", "codex"]
 [stewardkit.git]
 default_branch = "main"
 merge_strategy = "no-ff"
+# push_policy = "on-delivery"  # Default: commit locally during sweeps, push at delivery ("every-commit" pushes each commit)
 
 [stewardkit.docs]
 timezone = "local"       # Detects TZ / /etc/localtime, falls back to UTC
@@ -290,9 +291,12 @@ nits_dir = "docs/nits"   # Set "" to disable categorized nits
 ```
 
 ```toml
-# .stewardkit.local.toml (gitignored personal override — 7 allowlisted keys only)
+# .stewardkit.local.toml (gitignored personal override — 8 allowlisted keys only)
 [stewardkit]
 orchestration_mode = "single-agent"
+
+[stewardkit.git]
+push_policy = "on-delivery"       # "on-delivery" (default) or "every-commit" (other git.* keys stay locked)
 
 [stewardkit.docs]
 timezone = "America/Chicago"
@@ -314,7 +318,7 @@ exclude_paths = ["~/scratch"]     # Silence Global Mode in throwaway folders
 
 > **Tip — Disk Guard Threshold (`hygiene.min_free_disk_gb`):** The committed shared default stays at **`5.0 GB`** so hosted CI runners (such as GitHub Actions, which often have only ~14–25 GB free) never fail `stewardkit doctor`. Because `stewardkit init` writes `min_free_disk_gb = 5.0` explicitly into `.stewardkit.toml` (Layer 3), set a higher personal floor (e.g., `20–50 GB`) per-repo in gitignored `.stewardkit.local.toml` (`min_free_disk_gb = 50.0`, Layer 4)—**or** omit `min_free_disk_gb` from `.stewardkit.toml` so CI falls back to `5.0 GB` while your workstation inherits `stewardkit user-config init --min-free-disk-gb 50` (Layer 2, which also applies automatically in Global Mode).
 
-> **See [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md)** for all 47 shared keys, all 26 user-level keys, validation rules, opt-in/opt-out gates (`specialists.*`, `simplify.*`, `real_cases_only`, `security_audit`, `performance_audit`, `nits_dir`, directory docs), and the complete CLI & `doctor` reference.
+> **See [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md)** for all 48 shared keys, all 27 user-level keys, validation rules, opt-in/opt-out gates (`git.push_policy`, `specialists.*`, `simplify.*`, `real_cases_only`, `security_audit`, `performance_audit`, `nits_dir`, directory docs), and the complete CLI & `doctor` reference.
 
 ## Three Operating Modes
 
