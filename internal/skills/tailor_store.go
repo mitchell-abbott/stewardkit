@@ -340,10 +340,6 @@ func ValidateDomainSlug(domain string) (string, error) {
 // Package-local boundary wrappers delegating anti-TOCTOU directory verification
 // and os.Root traversal to stdlib-only fsutil helpers while preserving
 // SkillsError wrapping and secret redaction for sibling files in package skills.
-func pathHasDotDotSegment(p string) bool {
-	return fsutil.PathHasDotDotSegment(p)
-}
-
 func checkSymlinksBeforeDotDot(raw, label string) error {
 	if err := fsutil.CheckSymlinksBeforeDotDot(raw); err != nil {
 		return wrapSkillsError(err, "%s traverses symlink or junction before '..': %s", label, prescreens.RedactSecretsInText(raw))
@@ -357,17 +353,6 @@ func validateDirPathNoSymlinkLeaf(rawPath, label string) (string, error) {
 		return "", wrapSkillsError(err, "invalid %s %q: %s", label, prescreens.RedactSecretsInText(rawPath), prescreens.RedactSecretsInText(err.Error()))
 	}
 	return resolved, nil
-}
-
-func openVerifiedDirRoot(dir string) (*os.Root, error) {
-	rootHandle, err := fsutil.OpenVerifiedDirRoot(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		return nil, wrapSkillsError(err, "%s", prescreens.RedactSecretsInText(err.Error()))
-	}
-	return rootHandle, nil
 }
 
 func openVerifiedSegmentsInRoot(baseDir string, segments []string) (*os.Root, string, error) {
@@ -1455,7 +1440,7 @@ func WriteTailoredSkill(opts TailorStoreOptions, domain, content string) (string
 		}
 		relTarget := path.Join(filepath.ToSlash(relRepoDir), slug, "SKILL.md")
 		if err := fsutil.WriteFileAtomicInRoot(resolvedRepo, relTarget, []byte(content), tailoredRepoFilePerm); err != nil {
-			return "", wrapSkillsError(err, "unable to write repo tailored skill %s: %v", slug, err)
+			return "", wrapSkillsError(err, "unable to write repo tailored skill %s: %s", slug, prescreens.RedactSecretsInText(err.Error()))
 		}
 		return filepath.Join(repoDirPath, slug, "SKILL.md"), nil
 	}
@@ -1472,21 +1457,16 @@ func WriteTailoredSkill(opts TailorStoreOptions, domain, content string) (string
 	if _, err := finishTailoredCacheRoot(cacheBase); err != nil {
 		return "", err
 	}
-	storeRoot, storeDir, err := fsutil.EnsureVerifiedSegmentsInRoot(cacheBase, []string{"stewardkit", "tailored", cacheID}, tailoredCacheDirPerm)
+	slugRoot, slugDir, err := fsutil.EnsureVerifiedSegmentsInRoot(cacheBase, []string{"stewardkit", "tailored", cacheID, slug}, tailoredCacheDirPerm)
 	if err != nil {
-		return "", wrapSkillsError(err, "unable to ensure cache directory %s: %s", prescreens.RedactSecretsInText(cacheBase), prescreens.RedactSecretsInText(err.Error()))
-	}
-	_ = storeRoot.Close()
-	slugRoot, _, err := fsutil.EnsureVerifiedSegmentsInRoot(storeDir, []string{slug}, tailoredCacheDirPerm)
-	if err != nil {
-		return "", wrapSkillsError(err, "unable to ensure cached domain directory %s: %s", prescreens.RedactSecretsInText(filepath.Join(storeDir, slug)), prescreens.RedactSecretsInText(err.Error()))
+		return "", wrapSkillsError(err, "unable to ensure cached domain directory %s: %s", prescreens.RedactSecretsInText(filepath.Join(cacheBase, "stewardkit", "tailored", cacheID, slug)), prescreens.RedactSecretsInText(err.Error()))
 	}
 	_ = slugRoot.Close()
-	relTarget := path.Join(slug, "SKILL.md")
-	if err := fsutil.WriteFileAtomicInRoot(storeDir, relTarget, []byte(content), tailoredCacheFilePerm); err != nil {
-		return "", wrapSkillsError(err, "unable to write cached tailored skill %s: %v", slug, err)
+	relTarget := path.Join("stewardkit", "tailored", cacheID, slug, "SKILL.md")
+	if err := fsutil.WriteFileAtomicInRoot(cacheBase, relTarget, []byte(content), tailoredCacheFilePerm); err != nil {
+		return "", wrapSkillsError(err, "unable to write cached tailored skill %s: %s", slug, prescreens.RedactSecretsInText(err.Error()))
 	}
-	return filepath.Join(storeDir, slug, "SKILL.md"), nil
+	return filepath.Join(slugDir, "SKILL.md"), nil
 }
 
 // PruneTailoredCache removes stale or invalid cached tailored skills for opts.RepoRoot

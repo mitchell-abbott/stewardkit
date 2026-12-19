@@ -2,6 +2,7 @@ package skills
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1392,6 +1393,166 @@ func TestTailoredStoreWriteInspectListAndFreshnessStates(t *testing.T) {
 		if len(listRecords) != 1 || listRecords[0].Domain != "backend" {
 			t.Fatalf("expected exactly 1 listed 'backend' record (whitespace-padded dir skipped), got %+v", listRecords)
 		}
+	})
+
+	t.Run("sec_r5_1_write_tailored_skill_rejects_symlink_segments_and_redacts_errors", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX symlink test")
+		}
+		syntheticTok := "ghp_" + strings.Repeat("S3cR", 9)
+		cacheID, err := RepoCacheID(repo)
+		if err != nil {
+			t.Fatalf("RepoCacheID failed: %v", err)
+		}
+		const slug = "backend"
+		payload := makeTailoredSkillDoc(
+			"stewardkit-tailored-backend",
+			slug,
+			live.StewardKitVersion,
+			live.StackManifestHash,
+			live.RulesHash,
+			fixedNow.Format(time.RFC3339),
+		)
+
+		symlinkCases := []struct {
+			name         string
+			realPrefix   []string
+			linkSegment  string
+			linkToFile   bool
+			expectedDest []string
+		}{
+			{
+				name:         "stewardkit_segment",
+				realPrefix:   nil,
+				linkSegment:  "stewardkit",
+				expectedDest: []string{"tailored", cacheID, slug, "SKILL.md"},
+			},
+			{
+				name:         "tailored_segment",
+				realPrefix:   []string{"stewardkit"},
+				linkSegment:  "tailored",
+				expectedDest: []string{cacheID, slug, "SKILL.md"},
+			},
+			{
+				name:         "cache_id_segment",
+				realPrefix:   []string{"stewardkit", "tailored"},
+				linkSegment:  cacheID,
+				expectedDest: []string{slug, "SKILL.md"},
+			},
+			{
+				name:         "slug_segment",
+				realPrefix:   []string{"stewardkit", "tailored", cacheID},
+				linkSegment:  slug,
+				expectedDest: []string{"SKILL.md"},
+			},
+			{
+				name:        "skill_leaf_file",
+				realPrefix:  []string{"stewardkit", "tailored", cacheID, slug},
+				linkSegment: "SKILL.md",
+				linkToFile:  true,
+			},
+		}
+
+		for _, tc := range symlinkCases {
+			t.Run(tc.name, func(t *testing.T) {
+				caseRoot := t.TempDir()
+				cacheBase := filepath.Join(caseRoot, "cache-"+syntheticTok)
+				parentDir := filepath.Join(append([]string{cacheBase}, tc.realPrefix...)...)
+				if err := os.MkdirAll(parentDir, 0o700); err != nil {
+					t.Fatalf("MkdirAll(%s) failed: %v", parentDir, err)
+				}
+				outsideDir := filepath.Join(caseRoot, "outside-target")
+				if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+					t.Fatalf("MkdirAll(%s) failed: %v", outsideDir, err)
+				}
+				const sentinelContent = "untouched-outside-sentinel"
+				outsideFile := filepath.Join(outsideDir, "sentinel.md")
+				if err := os.WriteFile(outsideFile, []byte(sentinelContent), 0o600); err != nil {
+					t.Fatalf("WriteFile(%s) failed: %v", outsideFile, err)
+				}
+
+				linkTarget := outsideDir
+				if tc.linkToFile {
+					linkTarget = outsideFile
+				}
+				linkPath := filepath.Join(parentDir, tc.linkSegment)
+				if err := os.Symlink(linkTarget, linkPath); err != nil {
+					t.Fatalf("os.Symlink(%s, %s) failed: %v", linkTarget, linkPath, err)
+				}
+
+				opts := TailorStoreOptions{
+					RepoRoot:         repo,
+					Config:           makeGlobalConfig(30),
+					CacheDirOverride: cacheBase,
+					Now:              func() time.Time { return fixedNow },
+				}
+				_, werr := WriteTailoredSkill(opts, slug, payload)
+				if werr == nil {
+					t.Fatalf("expected WriteTailoredSkill to reject symlinked %s", tc.name)
+				}
+				if !errors.Is(werr, fsutil.ErrSymlinkOrJunction) {
+					t.Fatalf("expected errors.Is(err, fsutil.ErrSymlinkOrJunction) for %s, got: %v", tc.name, werr)
+				}
+				if strings.Contains(werr.Error(), syntheticTok) {
+					t.Fatalf("WriteTailoredSkill error leaked raw secret token for %s: %q", tc.name, werr.Error())
+				}
+				if tc.linkToFile {
+					got, rerr := os.ReadFile(outsideFile)
+					if rerr != nil {
+						t.Fatalf("ReadFile(%s) failed: %v", outsideFile, rerr)
+					}
+					if string(got) != sentinelContent {
+						t.Fatalf("outside symlink target file was modified: got %q, want %q", string(got), sentinelContent)
+					}
+				} else {
+					destPath := filepath.Join(append([]string{outsideDir}, tc.expectedDest...)...)
+					if _, serr := os.Lstat(destPath); !errors.Is(serr, os.ErrNotExist) {
+						t.Fatalf("expected no write into outside symlink target %s (lstat err=%v)", destPath, serr)
+					}
+				}
+			})
+		}
+
+		t.Run("repo_storage_symlink_leaf_redacts_path_secret", func(t *testing.T) {
+			caseRoot := t.TempDir()
+			secretRepo := filepath.Join(caseRoot, "repo-"+syntheticTok)
+			specDir := filepath.Join(secretRepo, ".stewardkit", "specialists", slug)
+			if err := os.MkdirAll(specDir, 0o755); err != nil {
+				t.Fatalf("MkdirAll failed: %v", err)
+			}
+			outsideFile := filepath.Join(caseRoot, "outside-repo-target.md")
+			const sentinel = "untouched-repo-sentinel"
+			if err := os.WriteFile(outsideFile, []byte(sentinel), 0o600); err != nil {
+				t.Fatalf("WriteFile failed: %v", err)
+			}
+			if err := os.Symlink(outsideFile, filepath.Join(specDir, "SKILL.md")); err != nil {
+				t.Fatalf("os.Symlink failed: %v", err)
+			}
+
+			repoCfg := makeProjectConfig("repo", ".stewardkit/specialists", 30)
+			opts := TailorStoreOptions{
+				RepoRoot: secretRepo,
+				Config:   repoCfg,
+				Now:      func() time.Time { return fixedNow },
+			}
+			_, werr := WriteTailoredSkill(opts, slug, payload)
+			if werr == nil {
+				t.Fatal("expected WriteTailoredSkill in repo storage to reject symlinked SKILL.md")
+			}
+			if !errors.Is(werr, fsutil.ErrSymlinkOrJunction) {
+				t.Fatalf("expected errors.Is(err, fsutil.ErrSymlinkOrJunction), got: %v", werr)
+			}
+			if strings.Contains(werr.Error(), syntheticTok) {
+				t.Fatalf("repo WriteTailoredSkill error leaked raw secret token: %q", werr.Error())
+			}
+			got, rerr := os.ReadFile(outsideFile)
+			if rerr != nil {
+				t.Fatalf("ReadFile(%s) failed: %v", outsideFile, rerr)
+			}
+			if string(got) != sentinel {
+				t.Fatalf("outside symlink target file was modified: got %q, want %q", string(got), sentinel)
+			}
+		})
 	})
 }
 

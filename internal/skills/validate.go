@@ -568,7 +568,7 @@ func readVerifiedRegularSkillFile(rawPath string) (string, string, error) {
 	if base == "" || base == "." || base == ".." || hasBaseSep {
 		return "", "", newSkillsError("skill file path must reference a regular file: %s", rawPath)
 	}
-	if pathHasDotDotSegment(expanded) {
+	if fsutil.PathHasDotDotSegment(expanded) {
 		if err := checkSymlinksBeforeDotDot(expanded, "skill file path"); err != nil {
 			return "", "", err
 		}
@@ -590,9 +590,9 @@ func readVerifiedRegularSkillFile(rawPath string) (string, string, error) {
 	if err != nil {
 		return "", "", wrapSkillsError(err, "unable to resolve parent directory for %s: %v", rawPath, err)
 	}
-	parentRoot, err := openVerifiedDirRoot(resolvedParent)
+	parentRoot, err := fsutil.OpenVerifiedDirRoot(resolvedParent)
 	if err != nil {
-		return "", "", wrapSkillsError(err, "unable to open verified parent directory for %s: %v", rawPath, err)
+		return "", "", wrapSkillsError(err, "unable to open verified parent directory for %s: %s", prescreens.RedactSecretsInText(rawPath), prescreens.RedactSecretsInText(err.Error()))
 	}
 	defer parentRoot.Close()
 

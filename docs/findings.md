@@ -27,6 +27,9 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `W1-R4-FC4` | Keep | Bar #3 / Simplification (Round 4) | Fixed in Round 5 | internal/fsutil/dir_root.go, internal/skills/tailor_store.go, internal/sweepreceipt/store.go — Lifted shared anti-TOCTOU os.Root directory helpers + real/link/.. symlink-before-.. rejection into stdlib-only internal/fsutil and rooted WriteFileAtomicInRoot at resolvedBase. |
 | `W1-R4-FC5` | Keep | Bar #1 / Performance (Round 4) | Fixed in Round 5 | internal/sweepreceipt/{hash,receipt}.go, internal/sweepprep/sweepprep.go, internal/delivery/delivery.go, internal/cli/sweep_receipt.go — Replaced 2-step diff+ls-tree with single-pass git diff --raw --no-abbrev --no-renames -z (O(C)) and propagated context.Context. |
 | `W1-R4-FC6` | Keep | Bar #4 (Round 4) | Fixed in Round 5 | README.md — Updated CLI subcommand count to 18 and documented sweep-stamp, sweep-verify, sweep_receipt, and --skip-sweep-verify. |
+| `W1-R5-FC1` | Keep | Bar #3 (Round 5) | Fixed in Round 6 | internal/skills/tailor_store.go — Rooted WriteTailoredSkill WriteFileAtomicInRoot at cacheBase across all 4 store segments and redacted error strings. |
+| `W1-R5-FC2` | Keep | Bar #4 (Round 5) | Fixed in Round 6 | docs/how-it-works.md, docs/configuration.md — Synced sweep-prep merge-base..HEAD diff range and Hard Ban #3 non-empty reviewer+triage agent_id requirement. |
+| `W1-R5-FC3` | Keep | Simplification (Round 5) | Fixed in Round 6 | internal/skills/{tailor_store,validate}.go, internal/doctor/doctor.go — Removed empty pathHasDotDotSegment/openVerifiedDirRoot wrappers (redundancy_patterns: 0) and consolidated resolveKitRootsForDoctor. |
 
 ## Completed Branches
 

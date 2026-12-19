@@ -882,80 +882,52 @@ func validateOdysseusHeadings(sname string, foundH2 []string) []string {
 	return nil
 }
 
-func resolveKitRootForDoctor(
+// resolveKitRootsForDoctor resolves both the display/manifest kit root
+// (resolvedKit) and the authoritative on-disk source kit root (sourceKitRoot)
+// for canonical global-install drift checks in a single pass:
+//  1. Explicit --kit-root -> (resolved, resolved, nil).
+//  2. Local stewardkit source checkout at repoRoot -> (repoRoot, repoRoot, nil).
+//  3. STEWARDKIT_ROOT / ancestor / executable lookup via installer.FindKitRoot
+//     -> sourceKitRoot (or "" when absent so checkGlobalInstall compares
+//     against embedded stewardkit.KitAssets).
+//  4. Installed Antigravity plugin directory (agPaths.GlobalDir), when present,
+//     provides resolvedKit ONLY (never sourceKitRoot, so global-install drift
+//     detection never self-compares a stale installed copy against itself);
+//     otherwise resolvedKit falls back to sourceKitRoot.
+func resolveKitRootsForDoctor(
 	repoRoot string,
 	resolveOpts config.ResolveOptions,
 	kitRoot string,
-) (string, error) {
+) (resolvedKit, sourceKitRoot string, err error) {
 	if kitRoot != "" {
 		expanded, err := config.ExpandUser(kitRoot)
 		if err != nil {
-			return "", &config.ConfigError{Msg: fmt.Sprintf("unable to resolve kit root %s: %v", kitRoot, err), Err: err}
+			return "", "", &config.ConfigError{Msg: fmt.Sprintf("unable to resolve kit root %s: %v", kitRoot, err), Err: err}
 		}
 		resolved, err := fsutil.ResolvePathStrictCycles(expanded)
 		if err != nil {
-			return "", &config.ConfigError{Msg: fmt.Sprintf("unable to resolve kit root %s: %v", kitRoot, err), Err: err}
+			return "", "", &config.ConfigError{Msg: fmt.Sprintf("unable to resolve kit root %s: %v", kitRoot, err), Err: err}
 		}
-		return resolved, nil
+		return resolved, resolved, nil
 	}
 	if installer.IsKitRoot(repoRoot) {
-		return repoRoot, nil
+		return repoRoot, repoRoot, nil
 	}
-	if agPaths, err := harnesses.ResolvePaths("antigravity", resolveOpts); err == nil {
+	var lookupEnv func(string) string
+	if resolveOpts.Env != nil {
+		lookupEnv = func(k string) string { return resolveOpts.Env[k] }
+	}
+	if found, ferr := installer.FindKitRoot(repoRoot, lookupEnv); ferr == nil {
+		sourceKitRoot = found
+	}
+	if agPaths, aerr := harnesses.ResolvePaths("antigravity", resolveOpts); aerr == nil {
 		if isDirSafe(agPaths.GlobalDir) {
 			if resolved, rerr := fsutil.ResolvePathStrictCycles(agPaths.GlobalDir); rerr == nil {
-				return resolved, nil
+				return resolved, sourceKitRoot, nil
 			}
 		}
 	}
-	var lookupEnv func(string) string
-	if resolveOpts.Env != nil {
-		lookupEnv = func(k string) string { return resolveOpts.Env[k] }
-	}
-	found, err := installer.FindKitRoot(repoRoot, lookupEnv)
-	if err != nil {
-		return "", nil
-	}
-	return found, nil
-}
-
-// resolveAuthoritativeKitRootForDoctor resolves an authoritative on-disk source
-// kit root for canonical global-install drift checks: explicit --kit-root, a
-// local stewardkit source checkout at repoRoot, or STEWARDKIT_ROOT / ancestor /
-// executable lookup via installer.FindKitRoot. Unlike resolveKitRootForDoctor,
-// it never falls back to the installed Antigravity plugin directory
-// (agPaths.GlobalDir), so global-install drift detection never self-compares a
-// stale installed copy against itself. Returns "" when no authoritative on-disk
-// source checkout exists so checkGlobalInstall compares against embedded
-// stewardkit.KitAssets.
-func resolveAuthoritativeKitRootForDoctor(
-	repoRoot string,
-	resolveOpts config.ResolveOptions,
-	kitRoot string,
-) (string, error) {
-	if kitRoot != "" {
-		expanded, err := config.ExpandUser(kitRoot)
-		if err != nil {
-			return "", &config.ConfigError{Msg: fmt.Sprintf("unable to resolve kit root %s: %v", kitRoot, err), Err: err}
-		}
-		resolved, err := fsutil.ResolvePathStrictCycles(expanded)
-		if err != nil {
-			return "", &config.ConfigError{Msg: fmt.Sprintf("unable to resolve kit root %s: %v", kitRoot, err), Err: err}
-		}
-		return resolved, nil
-	}
-	if installer.IsKitRoot(repoRoot) {
-		return repoRoot, nil
-	}
-	var lookupEnv func(string) string
-	if resolveOpts.Env != nil {
-		lookupEnv = func(k string) string { return resolveOpts.Env[k] }
-	}
-	found, err := installer.FindKitRoot(repoRoot, lookupEnv)
-	if err != nil {
-		return "", nil
-	}
-	return found, nil
+	return sourceKitRoot, sourceKitRoot, nil
 }
 
 func checkKitManifests(resolvedKit string) checks.CheckResult {
@@ -2455,11 +2427,7 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 		Platform: opts.Platform,
 	}
 
-	resolvedKit, err := resolveKitRootForDoctor(root, resolveOpts, opts.KitRoot)
-	if err != nil {
-		return nil, err
-	}
-	sourceKitRoot, err := resolveAuthoritativeKitRootForDoctor(root, resolveOpts, opts.KitRoot)
+	resolvedKit, sourceKitRoot, err := resolveKitRootsForDoctor(root, resolveOpts, opts.KitRoot)
 	if err != nil {
 		return nil, err
 	}
