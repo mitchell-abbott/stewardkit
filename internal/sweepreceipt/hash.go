@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -51,6 +52,130 @@ func ComputeNonExemptTreeHash(
 		return "", false, err
 	}
 	return hash, zero, nil
+}
+
+// ComputeNonExemptTreeHashWithGit computes the deterministic non-exempt tree
+// hash using caller-supplied PreResolvedGit metadata to avoid redundant git
+// rev-parse, merge-base, and core.ignorecase subprocess spawns. When pre is
+// nil, it delegates to ComputeNonExemptTreeHash(ctx, repoRoot, "", "", cfg).
+func ComputeNonExemptTreeHashWithGit(
+	ctx context.Context,
+	repoRoot string,
+	pre *PreResolvedGit,
+	cfg *config.Config,
+) (treeHash string, zeroChangeExit bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg != nil && cfg.Mode == config.ModeExcluded {
+		return "", false, newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	if pre == nil {
+		return ComputeNonExemptTreeHash(ctx, repoRoot, "", "", cfg)
+	}
+	_, _, hash, zero, err := computePreResolvedGitHash(ctx, pre, "", cfg)
+	if err != nil {
+		return "", false, err
+	}
+	return hash, zero, nil
+}
+
+func validatePreResolvedRepoSubpath(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "", newReceiptError("invalid pre-resolved repo_subpath: contains NUL byte")
+	}
+	if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, `\`) || filepath.IsAbs(raw) {
+		return "", newReceiptError("invalid pre-resolved repo_subpath %q: must be relative", prescreens.RedactSecretsInText(raw))
+	}
+	if len(raw) >= 2 && raw[1] == ':' && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) {
+		return "", newReceiptError("invalid pre-resolved repo_subpath %q: must not include drive prefix", prescreens.RedactSecretsInText(raw))
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return "", newReceiptError("invalid pre-resolved repo_subpath %q: must not contain '..'", prescreens.RedactSecretsInText(raw))
+		}
+		for _, sub := range strings.Split(seg, `\`) {
+			if sub == ".." {
+				return "", newReceiptError("invalid pre-resolved repo_subpath %q: must not contain '..'", prescreens.RedactSecretsInText(raw))
+			}
+		}
+	}
+	cleaned := path.Clean(raw)
+	if cleaned == "." {
+		return "", nil
+	}
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", newReceiptError("invalid pre-resolved repo_subpath %q: escapes repository root", prescreens.RedactSecretsInText(raw))
+	}
+	return cleaned, nil
+}
+
+func validatePreResolvedGit(pre *PreResolvedGit, fallbackBaseRef string) (gitToplevel, repoSubpath, baseRef, diffBase, headSHA string, caseInsensitive bool, err error) {
+	if pre == nil {
+		return "", "", "", "", "", false, newReceiptError("pre-resolved git metadata must not be nil")
+	}
+	gitToplevel = strings.TrimSpace(pre.GitToplevel)
+	if gitToplevel == "" {
+		return "", "", "", "", "", false, newReceiptError("pre-resolved git_toplevel must be non-empty")
+	}
+	if strings.ContainsRune(gitToplevel, 0) {
+		return "", "", "", "", "", false, newReceiptError("pre-resolved git_toplevel must not contain NUL bytes")
+	}
+
+	baseRef = strings.TrimSpace(pre.BaseRef)
+	if baseRef == "" {
+		baseRef = strings.TrimSpace(fallbackBaseRef)
+	}
+	if err := gitutil.ValidateGitRef(baseRef); err != nil {
+		return "", "", "", "", "", false, wrapReceiptError(err, "invalid pre-resolved base ref: %v", err)
+	}
+
+	diffBase = strings.TrimSpace(pre.DiffBase)
+	if !oidHexRE.MatchString(diffBase) {
+		return "", "", "", "", "", false, newReceiptError("invalid pre-resolved diff_base OID %q", prescreens.RedactSecretsInText(diffBase))
+	}
+
+	headSHA = strings.TrimSpace(pre.HeadSHA)
+	if !oidHexRE.MatchString(headSHA) {
+		return "", "", "", "", "", false, newReceiptError("invalid pre-resolved head_sha OID %q", prescreens.RedactSecretsInText(headSHA))
+	}
+
+	repoSubpath, err = validatePreResolvedRepoSubpath(pre.RepoSubpath)
+	if err != nil {
+		return "", "", "", "", "", false, err
+	}
+
+	return gitToplevel, repoSubpath, baseRef, diffBase, headSHA, pre.CaseInsensitive, nil
+}
+
+func computePreResolvedGitHash(
+	ctx context.Context,
+	pre *PreResolvedGit,
+	fallbackBaseRef string,
+	cfg *config.Config,
+) (resolvedBaseRef, resolvedHeadSHA, treeHash string, zeroChangeExit bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg != nil && cfg.Mode == config.ModeExcluded {
+		return "", "", "", false, newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", "", "", false, err
+	}
+
+	gitToplevel, repoSubpath, effectiveBase, diffBase, headSHA, caseInsensitive, err := validatePreResolvedGit(pre, fallbackBaseRef)
+	if err != nil {
+		return "", "", "", false, err
+	}
+
+	return computeNonExemptTreeHashFromGit(ctx, gitToplevel, repoSubpath, effectiveBase, diffBase, headSHA, caseInsensitive, cfg)
 }
 
 func computeLiveGitHash(
@@ -147,6 +272,15 @@ func computeLiveGitHash(
 		diffBase = mbSHA
 	}
 
+	return computeNonExemptTreeHashFromGit(ctx, gitToplevel, repoSubpath, effectiveBase, diffBase, resolvedHeadSHA, caseInsensitive, cfg)
+}
+
+func computeNonExemptTreeHashFromGit(
+	ctx context.Context,
+	gitToplevel, repoSubpath, effectiveBase, diffBase, resolvedHeadSHA string,
+	caseInsensitive bool,
+	cfg *config.Config,
+) (resolvedBaseRef, headSHAOut, treeHash string, zeroChangeExit bool, err error) {
 	diffArgs := []string{
 		"-c", "core.quotepath=false",
 		"diff",

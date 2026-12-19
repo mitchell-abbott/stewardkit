@@ -1704,7 +1704,7 @@ func checkDeliverySweepReceipt(
 	ctx context.Context,
 	root string,
 	cfg *config.Config,
-	effectiveBase string,
+	gitCtx *deliveryGitContext,
 	resolvedHome string,
 	env map[string]string,
 	platform string,
@@ -1717,13 +1717,24 @@ func checkDeliverySweepReceipt(
 			Detail: "skipped via --skip-sweep-verify",
 		}
 	}
-	res, err := sweepreceipt.VerifyReceipt(ctx, root, sweepreceipt.VerifyOptions{
-		BaseRef:  effectiveBase,
+	verifyOpts := sweepreceipt.VerifyOptions{
 		HomeDir:  resolvedHome,
 		Config:   cfg,
 		Env:      env,
 		Platform: platform,
-	})
+	}
+	if gitCtx != nil {
+		verifyOpts.BaseRef = gitCtx.effectiveBase
+		verifyOpts.PreResolvedGit = &sweepreceipt.PreResolvedGit{
+			GitToplevel:     gitCtx.gitToplevel,
+			RepoSubpath:     gitCtx.repoSubpath,
+			BaseRef:         gitCtx.effectiveBase,
+			DiffBase:        gitCtx.diffBase,
+			HeadSHA:         gitCtx.headSHA,
+			CaseInsensitive: gitCtx.caseInsensitive,
+		}
+	}
+	res, err := sweepreceipt.VerifyReceipt(ctx, root, verifyOpts)
 	if err != nil {
 		return checks.CheckResult{
 			Name:   "sweep_receipt",
@@ -1886,7 +1897,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		ctx,
 		root,
 		cfg,
-		gitCtx.effectiveBase,
+		gitCtx,
 		resolvedHome,
 		opts.Env,
 		opts.Platform,

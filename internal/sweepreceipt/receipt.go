@@ -373,7 +373,17 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 		}, nil
 	}
 
-	resolvedBase, resolvedHead, treeHash, zeroChangeExit, err := computeLiveGitHash(ctx, repoRoot, opts.BaseRef, "", cfg)
+	var (
+		resolvedBase   string
+		resolvedHead   string
+		treeHash       string
+		zeroChangeExit bool
+	)
+	if opts.PreResolvedGit != nil {
+		resolvedBase, resolvedHead, treeHash, zeroChangeExit, err = computePreResolvedGitHash(ctx, opts.PreResolvedGit, opts.BaseRef, cfg)
+	} else {
+		resolvedBase, resolvedHead, treeHash, zeroChangeExit, err = computeLiveGitHash(ctx, repoRoot, opts.BaseRef, "", cfg)
+	}
 	if err != nil {
 		if errors.Is(err, gitutil.ErrNotGitRepo) && cfg.Mode == config.ModeGlobal {
 			return &VerifyResult{

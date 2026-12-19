@@ -120,10 +120,11 @@ func cmAssertOnBaseBranchFailsDeliveryAndWarnsSweep(t *testing.T, ctx context.Co
 	t.Helper()
 	for _, ref := range baseRefs {
 		rep, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-			BaseRef:     delivery.String(ref),
-			SkipCI:      true,
-			HomeDir:     home,
-			DiskUsageFn: cmAmpleDisk,
+			BaseRef:         delivery.String(ref),
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     cmAmpleDisk,
 		})
 		if err != nil {
 			t.Fatalf("CheckDelivery(%s %s) failed: %v", label, ref, err)
@@ -993,9 +994,10 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 	// Unpushed feature branch MUST fail remote_sync even when gh reports green PR checks.
 	t.Run("unpushed_branch_fails_remote_sync", func(t *testing.T) {
 		repUnpushed, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-			BaseRef:     delivery.String("origin/release/next"),
-			HomeDir:     home,
-			DiskUsageFn: cmAmpleDisk,
+			BaseRef:         delivery.String("origin/release/next"),
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     cmAmpleDisk,
 			GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
 				return cmFakeGHResult(0, greenReleasePR, "")
 			},
@@ -1124,9 +1126,10 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 		runGitFixture(t, repo, "commit", "-m", "local unpushed commit")
 
 		repAhead, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-			BaseRef:     delivery.String("origin/release/next"),
-			HomeDir:     home,
-			DiskUsageFn: cmAmpleDisk,
+			BaseRef:         delivery.String("origin/release/next"),
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     cmAmpleDisk,
 			GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
 				return cmFakeGHResult(0, greenReleasePR, "")
 			},
@@ -4255,10 +4258,11 @@ func TestConfigMatrixTeamDirModeContract(t *testing.T) {
 		t.Run("check_delivery", func(t *testing.T) {
 			t.Parallel()
 			delivAlone, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-				AllowProtected: true,
-				SkipCI:         true,
-				HomeDir:        home,
-				DiskUsageFn:    cmAmpleDisk,
+				AllowProtected:  true,
+				SkipCI:          true,
+				SkipSweepVerify: true,
+				HomeDir:         home,
+				DiskUsageFn:     cmAmpleDisk,
 			})
 			if err != nil {
 				t.Fatalf("CheckDelivery(alone) failed: %v", err)

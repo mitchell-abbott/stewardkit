@@ -260,13 +260,26 @@ func (r StampResult) MarshalJSON() ([]byte, error) {
 	return prescreens.MarshalJSONNoEscape(stampResultAlias(r.RedactedCopy()))
 }
 
+// PreResolvedGit carries already-validated git metadata from callers such as
+// sweepprep and delivery so hash computation and receipt verification skip
+// redundant git rev-parse, merge-base, and core.ignorecase subprocesses.
+type PreResolvedGit struct {
+	GitToplevel     string
+	RepoSubpath     string
+	BaseRef         string
+	DiffBase        string
+	HeadSHA         string
+	CaseInsensitive bool
+}
+
 // VerifyOptions configures VerifyReceipt.
 type VerifyOptions struct {
-	BaseRef  string            `json:"base_ref"`
-	HomeDir  string            `json:"home_dir,omitempty"`
-	Config   *config.Config    `json:"-"`
-	Env      map[string]string `json:"-"`
-	Platform string            `json:"-"`
+	BaseRef        string            `json:"base_ref"`
+	HomeDir        string            `json:"home_dir,omitempty"`
+	Config         *config.Config    `json:"-"`
+	Env            map[string]string `json:"-"`
+	Platform       string            `json:"-"`
+	PreResolvedGit *PreResolvedGit   `json:"-"`
 }
 
 // RedactedCopy returns a non-mutating copy of VerifyOptions with defense-in-depth
@@ -276,11 +289,12 @@ func (o *VerifyOptions) RedactedCopy() VerifyOptions {
 		return VerifyOptions{}
 	}
 	return VerifyOptions{
-		BaseRef:  prescreens.RedactSecretsInText(o.BaseRef),
-		HomeDir:  prescreens.RedactSecretsInText(o.HomeDir),
-		Config:   o.Config,
-		Env:      o.Env,
-		Platform: o.Platform,
+		BaseRef:        prescreens.RedactSecretsInText(o.BaseRef),
+		HomeDir:        prescreens.RedactSecretsInText(o.HomeDir),
+		Config:         o.Config,
+		Env:            o.Env,
+		Platform:       o.Platform,
+		PreResolvedGit: o.PreResolvedGit,
 	}
 }
 

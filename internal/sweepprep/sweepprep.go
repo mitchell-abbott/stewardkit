@@ -3096,7 +3096,14 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	pendingReceiptError := ""
 	hasTreeHash := false
 	if gitState.headSHA != "" && cfg.Mode != config.ModeExcluded {
-		treeHash, hashZeroChange, hashErr := sweepreceipt.ComputeNonExemptTreeHash(ctx, root, effectiveBase, gitState.headSHA, cfg)
+		treeHash, hashZeroChange, hashErr := sweepreceipt.ComputeNonExemptTreeHashWithGit(ctx, root, &sweepreceipt.PreResolvedGit{
+			GitToplevel:     gitToplevel,
+			RepoSubpath:     repoSubpath,
+			BaseRef:         effectiveBase,
+			DiffBase:        resolveSweepDiffBase(gitState),
+			HeadSHA:         gitState.headSHA,
+			CaseInsensitive: caseInsensitive,
+		}, cfg)
 		if hashErr != nil {
 			pendingReceiptError = fmt.Sprintf("unable to compute non-exempt tree hash: %s", prescreens.SanitizeSubprocessErrorText(hashErr.Error()))
 			audit.checkList = append(audit.checkList, checks.CheckResult{

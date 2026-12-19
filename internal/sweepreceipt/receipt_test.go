@@ -461,6 +461,229 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 			t.Errorf("VerifyReceipt(canceled) err = %v, want context.Canceled", err)
 		}
 	})
+
+	t.Run("pre_resolved_git_matches_full_git_and_fails_closed_on_invalid_input", func(t *testing.T) {
+		// 1. Standard repo parity (ComputeNonExemptTreeHashWithGit + VerifyReceipt).
+		repo, home, cfg := initTestRepo(t, "standard", "auto")
+		writeTestFile(t, filepath.Join(repo, "src", "app.go"), "package app\n\nfunc Hello() string { return \"pre-resolved\" }\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "code change for pre-resolved parity")
+
+		top := runGit(t, repo, "rev-parse", "--show-toplevel")
+		headSHA := runGit(t, repo, "rev-parse", "HEAD")
+		baseSHA := runGit(t, repo, "rev-parse", "main")
+		diffBase := runGit(t, repo, "merge-base", baseSHA, headSHA)
+
+		fullHash, fullZero, err := ComputeNonExemptTreeHash(ctx, repo, "main", headSHA, cfg)
+		if err != nil || fullZero {
+			t.Fatalf("ComputeNonExemptTreeHash: hash=%q zero=%v err=%v", fullHash, fullZero, err)
+		}
+
+		pre := &PreResolvedGit{
+			GitToplevel:     top,
+			RepoSubpath:     "",
+			BaseRef:         "main",
+			DiffBase:        diffBase,
+			HeadSHA:         headSHA,
+			CaseInsensitive: false,
+		}
+		preHash, preZero, err := ComputeNonExemptTreeHashWithGit(ctx, repo, pre, cfg)
+		if err != nil {
+			t.Fatalf("ComputeNonExemptTreeHashWithGit: %v", err)
+		}
+		if preHash != fullHash || preZero != fullZero {
+			t.Fatalf("pre-resolved hash mismatch: got (%q, %v), want (%q, %v)", preHash, preZero, fullHash, fullZero)
+		}
+
+		// Nil PreResolvedGit delegates cleanly to full-git resolution.
+		nilPreHash, nilPreZero, err := ComputeNonExemptTreeHashWithGit(ctx, repo, nil, cfg)
+		if err != nil {
+			t.Fatalf("ComputeNonExemptTreeHashWithGit(nil): %v", err)
+		}
+		if nilPreHash != fullHash || nilPreZero != fullZero {
+			t.Fatalf("nil pre-resolved hash mismatch: got (%q, %v), want (%q, %v)", nilPreHash, nilPreZero, fullHash, fullZero)
+		}
+
+		// Record and stamp required passes, then compare full vs pre-resolved VerifyReceipt.
+		required := ComputeRequiredReviewPasses(false, false, false, false, cfg.Profile)
+		if _, err := RecordPendingReceipt(repo, "main", headSHA, fullHash, false, required, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
+			t.Fatalf("RecordPendingReceipt: %v", err)
+		}
+		if _, err := StampPass(ctx, repo, StampOptions{
+			BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-pre", Findings: 0, HomeDir: home, Config: cfg,
+		}); err != nil {
+			t.Fatalf("StampPass(code-review): %v", err)
+		}
+		if _, err := StampPass(ctx, repo, StampOptions{
+			BaseRef: "main", Pass: PassTriage, AgentID: "triager-pre", Findings: 0, HomeDir: home, Config: cfg,
+		}); err != nil {
+			t.Fatalf("StampPass(triage): %v", err)
+		}
+
+		fullVerify, err := VerifyReceipt(ctx, repo, VerifyOptions{
+			BaseRef: "main", HomeDir: home, Config: cfg,
+		})
+		if err != nil {
+			t.Fatalf("VerifyReceipt(full): %v", err)
+		}
+		preVerify, err := VerifyReceipt(ctx, repo, VerifyOptions{
+			BaseRef: "main", HomeDir: home, Config: cfg, PreResolvedGit: pre,
+		})
+		if err != nil {
+			t.Fatalf("VerifyReceipt(pre): %v", err)
+		}
+		if !reflect.DeepEqual(preVerify, fullVerify) {
+			t.Fatalf("VerifyReceipt mismatch:\n pre=%+v\nfull=%+v", preVerify, fullVerify)
+		}
+
+		// VerifyReceipt falls back to VerifyOptions.BaseRef when pre.BaseRef is empty.
+		preEmptyBase := *pre
+		preEmptyBase.BaseRef = ""
+		preFallbackVerify, err := VerifyReceipt(ctx, repo, VerifyOptions{
+			BaseRef: "main", HomeDir: home, Config: cfg, PreResolvedGit: &preEmptyBase,
+		})
+		if err != nil {
+			t.Fatalf("VerifyReceipt(pre empty BaseRef): %v", err)
+		}
+		if !reflect.DeepEqual(preFallbackVerify, fullVerify) {
+			t.Fatalf("VerifyReceipt fallback mismatch:\n pre=%+v\nfull=%+v", preFallbackVerify, fullVerify)
+		}
+
+		// 2. Monorepo subdirectory parity (with core.ignorecase=true).
+		monoTmp := t.TempDir()
+		mono := filepath.Join(monoTmp, "mono")
+		svcDir := filepath.Join(mono, "Packages", "ServiceA")
+		otherDir := filepath.Join(mono, "Packages", "Other")
+		writeTestFile(t, filepath.Join(svcDir, "app.go"), "package svca\n\nvar V = 1\n")
+		writeTestFile(t, filepath.Join(svcDir, "docs", "findings.md"), "# Findings\n")
+		writeTestFile(t, filepath.Join(otherDir, "other.go"), "package other\n\nvar O = 1\n")
+
+		initCmd := exec.Command("git", "init", "-b", "main", mono)
+		if out, initErr := initCmd.CombinedOutput(); initErr != nil {
+			t.Fatalf("git init mono: %v\n%s", initErr, string(out))
+		}
+		runGit(t, mono, "config", "user.email", "test@example.com")
+		runGit(t, mono, "config", "user.name", "Test User")
+		runGit(t, mono, "config", "core.ignorecase", "true")
+		runGit(t, mono, "add", ".")
+		runGit(t, mono, "commit", "-m", "init mono")
+		runGit(t, mono, "checkout", "-b", "feat/svc")
+
+		writeTestFile(t, filepath.Join(svcDir, "app.go"), "package svca\n\nvar V = 2\n")
+		writeTestFile(t, filepath.Join(otherDir, "other.go"), "package other\n\nvar O = 2\n")
+		runGit(t, mono, "add", ".")
+		runGit(t, mono, "commit", "-m", "update svca and other")
+
+		monoTop := runGit(t, mono, "rev-parse", "--show-toplevel")
+		monoHead := runGit(t, mono, "rev-parse", "HEAD")
+		monoBase := runGit(t, mono, "rev-parse", "main")
+		monoDiffBase := runGit(t, mono, "merge-base", monoBase, monoHead)
+
+		monoFullHash, monoFullZero, err := ComputeNonExemptTreeHash(ctx, svcDir, "main", monoHead, cfg)
+		if err != nil || monoFullZero {
+			t.Fatalf("ComputeNonExemptTreeHash(mono): hash=%q zero=%v err=%v", monoFullHash, monoFullZero, err)
+		}
+		monoPre := &PreResolvedGit{
+			GitToplevel:     monoTop,
+			RepoSubpath:     "Packages/ServiceA",
+			BaseRef:         "main",
+			DiffBase:        monoDiffBase,
+			HeadSHA:         monoHead,
+			CaseInsensitive: true,
+		}
+		monoPreHash, monoPreZero, err := ComputeNonExemptTreeHashWithGit(ctx, svcDir, monoPre, cfg)
+		if err != nil {
+			t.Fatalf("ComputeNonExemptTreeHashWithGit(mono): %v", err)
+		}
+		if monoPreHash != monoFullHash || monoPreZero != monoFullZero {
+			t.Fatalf("mono pre-resolved hash mismatch: got (%q, %v), want (%q, %v)", monoPreHash, monoPreZero, monoFullHash, monoFullZero)
+		}
+
+		// 3. ModeExcluded fails closed without git I/O.
+		exclCfg, _ := config.DefaultConfigForProfile("strict")
+		exclCfg.Mode = config.ModeExcluded
+		if _, _, err := ComputeNonExemptTreeHashWithGit(ctx, repo, pre, exclCfg); err == nil {
+			t.Error("ComputeNonExemptTreeHashWithGit must fail closed in ModeExcluded")
+		}
+		exclVerify, err := VerifyReceipt(ctx, repo, VerifyOptions{
+			BaseRef: "main", HomeDir: home, Config: exclCfg, PreResolvedGit: pre,
+		})
+		if err != nil {
+			t.Fatalf("VerifyReceipt(ModeExcluded+pre) unexpected error: %v", err)
+		}
+		if !exclVerify.OK || exclVerify.Mode != config.ModeExcluded {
+			t.Errorf("VerifyReceipt(ModeExcluded+pre) = %+v, want OK=true Mode=excluded", exclVerify)
+		}
+
+		// 4. Invalid PreResolvedGit fails closed with *ReceiptError.
+		badCases := []struct {
+			name string
+			pre  *PreResolvedGit
+		}{
+			{
+				name: "empty_git_toplevel",
+				pre:  &PreResolvedGit{GitToplevel: "   ", BaseRef: "main", DiffBase: diffBase, HeadSHA: headSHA},
+			},
+			{
+				name: "nul_git_toplevel",
+				pre:  &PreResolvedGit{GitToplevel: top + "\x00bad", BaseRef: "main", DiffBase: diffBase, HeadSHA: headSHA},
+			},
+			{
+				name: "option_like_base_ref",
+				pre:  &PreResolvedGit{GitToplevel: top, BaseRef: "--upload-pack=evil", DiffBase: diffBase, HeadSHA: headSHA},
+			},
+			{
+				name: "empty_base_ref",
+				pre:  &PreResolvedGit{GitToplevel: top, BaseRef: "", DiffBase: diffBase, HeadSHA: headSHA},
+			},
+			{
+				name: "invalid_diff_base_oid",
+				pre:  &PreResolvedGit{GitToplevel: top, BaseRef: "main", DiffBase: "not-a-valid-oid", HeadSHA: headSHA},
+			},
+			{
+				name: "invalid_head_sha_oid",
+				pre:  &PreResolvedGit{GitToplevel: top, BaseRef: "main", DiffBase: diffBase, HeadSHA: "HEAD"},
+			},
+			{
+				name: "traversal_subpath_prefix",
+				pre:  &PreResolvedGit{GitToplevel: top, RepoSubpath: "../escape", BaseRef: "main", DiffBase: diffBase, HeadSHA: headSHA},
+			},
+			{
+				name: "traversal_subpath_nested",
+				pre:  &PreResolvedGit{GitToplevel: top, RepoSubpath: "a/../b", BaseRef: "main", DiffBase: diffBase, HeadSHA: headSHA},
+			},
+			{
+				name: "traversal_subpath_backslash",
+				pre:  &PreResolvedGit{GitToplevel: top, RepoSubpath: `..\escape`, BaseRef: "main", DiffBase: diffBase, HeadSHA: headSHA},
+			},
+			{
+				name: "absolute_subpath",
+				pre:  &PreResolvedGit{GitToplevel: top, RepoSubpath: "/etc/passwd", BaseRef: "main", DiffBase: diffBase, HeadSHA: headSHA},
+			},
+			{
+				name: "nul_subpath",
+				pre:  &PreResolvedGit{GitToplevel: top, RepoSubpath: "sub\x00dir", BaseRef: "main", DiffBase: diffBase, HeadSHA: headSHA},
+			},
+			{
+				name: "drive_prefix_subpath",
+				pre:  &PreResolvedGit{GitToplevel: top, RepoSubpath: "C:sub/dir", BaseRef: "main", DiffBase: diffBase, HeadSHA: headSHA},
+			},
+		}
+		for _, bc := range badCases {
+			_, _, err := ComputeNonExemptTreeHashWithGit(ctx, repo, bc.pre, cfg)
+			var recErr *ReceiptError
+			if !errors.As(err, &recErr) {
+				t.Errorf("%s: ComputeNonExemptTreeHashWithGit err = %v, want *ReceiptError", bc.name, err)
+			}
+			_, vErr := VerifyReceipt(ctx, repo, VerifyOptions{
+				BaseRef: "", HomeDir: home, Config: cfg, PreResolvedGit: bc.pre,
+			})
+			var vRecErr *ReceiptError
+			if !errors.As(vErr, &vRecErr) {
+				t.Errorf("%s: VerifyReceipt err = %v, want *ReceiptError", bc.name, vErr)
+			}
+		}
+	})
 }
 
 func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *testing.T) {
