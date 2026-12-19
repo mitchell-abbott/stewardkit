@@ -187,24 +187,10 @@ type DeliveryJSONPayload struct {
 	PrescreenFindings []prescreens.PrescreenFinding `json:"prescreen_findings"`
 }
 
-// MarshalJSON guarantees non-nil slice serialization, defense-in-depth secret
-// redaction, and SetEscapeHTML(false) for direct json.Marshal callers.
-func (p DeliveryJSONPayload) MarshalJSON() ([]byte, error) {
-	type alias DeliveryJSONPayload
-	outChecks := make([]checks.CheckResult, len(p.Checks))
-	for i, c := range p.Checks {
-		c.Detail = prescreens.RedactSecretsInText(c.Detail)
-		outChecks[i] = c
-	}
-	findings := make([]prescreens.PrescreenFinding, len(p.PrescreenFindings))
-	for i, pf := range p.PrescreenFindings {
-		pf.Line = cloneIntPtr(pf.Line)
-		pf.Path = prescreens.RedactSecretsInText(pf.Path)
-		pf.Summary = prescreens.RedactSecretsInText(pf.Summary)
-		pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)
-		findings[i] = pf
-	}
-	out := alias{
+type deliveryJSONPayloadAlias DeliveryJSONPayload
+
+func (p DeliveryJSONPayload) redactedCopy() DeliveryJSONPayload {
+	return DeliveryJSONPayload{
 		OK:                p.OK,
 		Mode:              p.Mode,
 		Repo:              prescreens.RedactSecretsInText(p.Repo),
@@ -217,14 +203,19 @@ func (p DeliveryJSONPayload) MarshalJSON() ([]byte, error) {
 		Dirty:             p.Dirty,
 		DirtyFiles:        prescreens.RedactStringSlice(p.DirtyFiles),
 		PRNumber:          cloneIntPtr(p.PRNumber),
-		PRState:           redactStringPtr(p.PRState),
-		PRBaseRef:         redactStringPtr(p.PRBaseRef),
-		PRHeadRefOid:      redactStringPtr(p.PRHeadRefOid),
-		PRMergeState:      redactStringPtr(p.PRMergeState),
-		Checks:            outChecks,
-		PrescreenFindings: findings,
+		PRState:           prescreens.RedactStringPtr(p.PRState),
+		PRBaseRef:         prescreens.RedactStringPtr(p.PRBaseRef),
+		PRHeadRefOid:      prescreens.RedactStringPtr(p.PRHeadRefOid),
+		PRMergeState:      prescreens.RedactStringPtr(p.PRMergeState),
+		Checks:            prescreens.RedactCheckResults(p.Checks),
+		PrescreenFindings: prescreens.RedactPrescreenFindings(p.PrescreenFindings),
 	}
-	return prescreens.MarshalJSONNoEscape(out)
+}
+
+// MarshalJSON guarantees non-nil slice serialization, defense-in-depth secret
+// redaction, and SetEscapeHTML(false) for direct json.Marshal callers.
+func (p DeliveryJSONPayload) MarshalJSON() ([]byte, error) {
+	return prescreens.MarshalJSONNoEscape(deliveryJSONPayloadAlias(p.redactedCopy()))
 }
 
 // ToJSONPayload converts DeliveryCheckReport into its canonical JSON payload with
@@ -232,55 +223,35 @@ func (p DeliveryJSONPayload) MarshalJSON() ([]byte, error) {
 // dirty files, and prescreen findings.
 func (r *DeliveryCheckReport) ToJSONPayload() DeliveryJSONPayload {
 	if r == nil {
-		return DeliveryJSONPayload{
-			DirtyFiles:        []string{},
-			Checks:            []checks.CheckResult{},
-			PrescreenFindings: []prescreens.PrescreenFinding{},
-		}
+		return DeliveryJSONPayload{}.redactedCopy()
 	}
-	dirtyFiles := prescreens.RedactStringSlice(r.DirtyFiles)
-
-	outChecks := make([]checks.CheckResult, len(r.Checks))
-	for i, c := range r.Checks {
-		c.Detail = prescreens.RedactSecretsInText(c.Detail)
-		outChecks[i] = c
-	}
-
-	findings := make([]prescreens.PrescreenFinding, len(r.PrescreenFindings))
-	for i, pf := range r.PrescreenFindings {
-		pf.Line = cloneIntPtr(pf.Line)
-		pf.Path = prescreens.RedactSecretsInText(pf.Path)
-		pf.Summary = prescreens.RedactSecretsInText(pf.Summary)
-		pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)
-		findings[i] = pf
-	}
-
 	return DeliveryJSONPayload{
 		OK:                r.OK,
 		Mode:              r.Mode,
-		Repo:              prescreens.RedactSecretsInText(r.RepoRoot),
-		GitToplevel:       prescreens.RedactSecretsInText(r.GitToplevel),
-		Branch:            prescreens.RedactSecretsInText(r.Branch),
-		BaseRef:           prescreens.RedactSecretsInText(r.BaseRef),
+		Repo:              r.RepoRoot,
+		GitToplevel:       r.GitToplevel,
+		Branch:            r.Branch,
+		BaseRef:           r.BaseRef,
 		DeliveryMode:      r.DeliveryMode,
 		MergeStrategy:     r.MergeStrategy,
 		PushPolicy:        r.PushPolicy,
 		Dirty:             r.Dirty,
-		DirtyFiles:        dirtyFiles,
-		PRNumber:          cloneIntPtr(r.PRNumber),
-		PRState:           redactStringPtr(r.PRState),
-		PRBaseRef:         redactStringPtr(r.PRBaseRef),
-		PRHeadRefOid:      redactStringPtr(r.PRHeadRefOid),
-		PRMergeState:      redactStringPtr(r.PRMergeState),
-		Checks:            outChecks,
-		PrescreenFindings: findings,
-	}
+		DirtyFiles:        r.DirtyFiles,
+		PRNumber:          r.PRNumber,
+		PRState:           r.PRState,
+		PRBaseRef:         r.PRBaseRef,
+		PRHeadRefOid:      r.PRHeadRefOid,
+		PRMergeState:      r.PRMergeState,
+		Checks:            r.Checks,
+		PrescreenFindings: r.PrescreenFindings,
+	}.redactedCopy()
 }
 
-// MarshalJSON delegates to ToJSONPayload with SetEscapeHTML(false) so direct
-// json.Marshal callers get guaranteed non-nil slices and full secret redaction parity.
+// MarshalJSON delegates to ToJSONPayload with SetEscapeHTML(false) via an alias
+// type so direct json.Marshal callers get guaranteed non-nil slices and single-pass
+// secret redaction without double-redacting.
 func (r DeliveryCheckReport) MarshalJSON() ([]byte, error) {
-	return prescreens.MarshalJSONNoEscape(r.ToJSONPayload())
+	return prescreens.MarshalJSONNoEscape(deliveryJSONPayloadAlias(r.ToJSONPayload()))
 }
 
 // ToDict returns a JSON-compatible map matching Python `check-delivery --json` 1:1.
@@ -345,22 +316,6 @@ func cloneIntPtr(p *int) *int {
 		return nil
 	}
 	v := *p
-	return &v
-}
-
-func cloneStringPtr(p *string) *string {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func redactStringPtr(p *string) *string {
-	if p == nil {
-		return nil
-	}
-	v := prescreens.RedactSecretsInText(*p)
 	return &v
 }
 
@@ -879,14 +834,12 @@ func checkPRCIChecks(
 		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 	}
 
-	if rawHeadOID, hasHeadOID := payload["headRefOid"]; hasHeadOID && rawHeadOID != nil {
-		if _, isStr := rawHeadOID.(string); !isStr {
-			return checks.CheckResult{
-				Name:   "ci_checks",
-				Status: checks.StatusFail,
-				Detail: fmt.Sprintf("%s returned malformed headRefOid payload", prLabel),
-			}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
-		}
+	if _, hasHeadOID := payload["headRefOid"]; hasHeadOID && prHeadRefOid == nil {
+		return checks.CheckResult{
+			Name:   "ci_checks",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("%s returned malformed/empty headRefOid payload", prLabel),
+		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 	}
 	if prHeadRefOid != nil && *prHeadRefOid != "" && !strings.EqualFold(*prHeadRefOid, localHeadSHA) {
 		safePROID := compactErrorText(shortOID(*prHeadRefOid), 64)

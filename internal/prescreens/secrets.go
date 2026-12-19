@@ -146,16 +146,6 @@ var tokenSecretRules = []tokenSecretRule{
 	},
 }
 
-var placeholderMarkers = []string{
-	"PLACEHOLDER",
-	"REDACTED",
-	"EXAMPLE",
-	"YOUR_",
-	"DUMMY",
-	"FAKE",
-	"XXXX",
-}
-
 var urlPlaceholderHosts = map[string]bool{
 	"example.com": true,
 	"example.org": true,
@@ -209,25 +199,7 @@ func distinctRuneCount(s string) int {
 }
 
 func isPlaceholderTokenBody(body string) bool {
-	upper := strings.ToUpper(body)
-	strippedUpper := dashUnderscoreStripper.Replace(upper)
-	if strippedUpper == "" || distinctRuneCount(strippedUpper) <= 1 {
-		return true
-	}
-	for _, marker := range placeholderMarkers {
-		if strings.HasPrefix(upper, marker) {
-			return true
-		}
-	}
-	reduced := upper
-	for _, marker := range placeholderMarkers {
-		reduced = strings.ReplaceAll(reduced, marker, "")
-	}
-	reduced = dashUnderscoreStripper.Replace(reduced)
-	if reduced != strippedUpper {
-		return utf8.RuneCountInString(reduced) < 12 || distinctRuneCount(reduced) < 4
-	}
-	return false
+	return gitutil.IsPlaceholderTokenBody(body)
 }
 
 func isWholeTemplateExpr(val string) bool {

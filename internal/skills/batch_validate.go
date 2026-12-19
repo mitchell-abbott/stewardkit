@@ -276,15 +276,31 @@ func ValidateTailoredStoreBatch(
 		return nil, wrapSkillsError(readErr, "unable to list specialist store %s: %v", prescreens.RedactSecretsInText(targetDir), readErr)
 	}
 
-	warnings := make([]string, 0)
 	if len(entries) > maxStoreDirEntries {
-		entries = entries[:maxStoreDirEntries]
-		warnings = append(warnings, fmt.Sprintf(
-			"specialist store %s exceeds %d entries; listing truncated",
-			prescreens.RedactSecretsInText(targetDir),
-			maxStoreDirEntries,
-		))
+		entry := makeFailedBatchEntry(
+			"(store)",
+			targetDir,
+			"store_entry_limit_exceeded",
+			fmt.Sprintf(
+				"specialist store %s exceeds maximum entry limit (%d)",
+				prescreens.RedactSecretsInText(targetDir),
+				maxStoreDirEntries,
+			),
+		)
+		return &BatchValidationReport{
+			OK:           false,
+			Mode:         cfg.Mode,
+			Storage:      opts.Storage,
+			TargetDir:    prescreens.RedactSecretsInText(targetDir),
+			CheckedCount: 1,
+			PassedCount:  0,
+			FailedCount:  1,
+			Results:      []BatchValidationEntry{entry},
+			Warnings:     []string{},
+		}, nil
 	}
+
+	warnings := make([]string, 0)
 
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].Name() < entries[j].Name()

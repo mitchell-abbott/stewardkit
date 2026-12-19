@@ -121,12 +121,40 @@ var gitPlaceholderMarkers = []string{
 	"XXXX",
 }
 
-func isGitPlaceholderToken(token string) bool {
-	upper := strings.ToUpper(token)
-	for _, m := range gitPlaceholderMarkers {
-		if strings.Contains(upper, m) {
+var gitDashUnderscoreStripper = strings.NewReplacer("-", "", "_", "")
+
+func distinctRuneCount(s string) int {
+	if s == "" {
+		return 0
+	}
+	seen := make(map[rune]struct{}, 16)
+	for _, r := range s {
+		seen[r] = struct{}{}
+	}
+	return len(seen)
+}
+
+// IsPlaceholderTokenBody reports whether a secret token body (excluding its
+// provider prefix) is a low-entropy placeholder rather than a real credential.
+// Single source of truth shared with internal/prescreens.
+func IsPlaceholderTokenBody(body string) bool {
+	upper := strings.ToUpper(body)
+	strippedUpper := gitDashUnderscoreStripper.Replace(upper)
+	if strippedUpper == "" || distinctRuneCount(strippedUpper) <= 1 {
+		return true
+	}
+	for _, marker := range gitPlaceholderMarkers {
+		if strings.HasPrefix(upper, marker) {
 			return true
 		}
+	}
+	reduced := upper
+	for _, marker := range gitPlaceholderMarkers {
+		reduced = strings.ReplaceAll(reduced, marker, "")
+	}
+	reduced = gitDashUnderscoreStripper.Replace(reduced)
+	if reduced != strippedUpper {
+		return utf8.RuneCountInString(reduced) < 12 || distinctRuneCount(reduced) < 4
 	}
 	return false
 }
@@ -207,24 +235,55 @@ func isDisallowedCtrlRune(r rune) bool {
 // are replaced with ASCII space to neutralize line-overwrite spoofing while
 // preserving legitimate multiline text and PEM key blocks.
 func StripTerminalControlsMultiline(s string) string {
-	if s == "" {
+	return stripTerminalControls(s, true)
+}
+
+// StripTerminalControlsSingleLine strips ANSI/C1 escape sequences (CSI, OSC,
+// DCS/SOS/PM/APC, 2-byte ESC Fe, lone ESC), maps all line-break and horizontal
+// tab controls (\t, \n, \r, \v, \f, U+0085, U+2028, U+2029) to ASCII space,
+// drops disallowed C0/C1/BiDi controls, and replaces invalid UTF-8 bytes with
+// U+FFFD in strictly O(N) single-pass time.
+func StripTerminalControlsSingleLine(s string) string {
+	return stripTerminalControls(s, false)
+}
+
+func isCleanASCIIByte(b byte, multiline bool) bool {
+	if b >= 0x20 && b <= 0x7e {
+		return true
+	}
+	return multiline && (b == '\n' || b == '\t')
+}
+
+func stripTerminalControls(s string, multiline bool) string {
+	n := len(s)
+	if n == 0 {
 		return ""
 	}
-	var out strings.Builder
-	out.Grow(len(s))
 
-	n := len(s)
-	for i := 0; i < n; {
+	// Clean-ASCII zero-allocation fast path.
+	i := 0
+	for i < n && isCleanASCIIByte(s[i], multiline) {
+		i++
+	}
+	if i == n {
+		return s
+	}
+
+	var out strings.Builder
+	out.Grow(n)
+	out.WriteString(s[:i])
+
+	for i < n {
 		b := s[i]
-		// Fast path for printable ASCII, LF, and TAB.
-		if (b >= 0x20 && b <= 0x7e) || b == '\n' || b == '\t' {
+		// Fast path for printable ASCII (and LF/TAB in multiline mode).
+		if isCleanASCIIByte(b, multiline) {
 			out.WriteByte(b)
 			i++
 			continue
 		}
 
 		if b == '\r' {
-			if i+1 < n && s[i+1] == '\n' {
+			if multiline && i+1 < n && s[i+1] == '\n' {
 				out.WriteByte('\n')
 				i += 2
 			} else {
@@ -263,7 +322,7 @@ func StripTerminalControlsMultiline(s string) string {
 			continue
 		}
 
-		if b == '\v' || b == '\f' {
+		if b == '\v' || b == '\f' || (!multiline && (b == '\n' || b == '\t')) {
 			out.WriteByte(' ')
 			i++
 			continue
@@ -387,8 +446,7 @@ func redactGitTokens(text string) string {
 			if bodyEnd < len(text) && rule.disallowedR != nil && rule.disallowedR(text[bodyEnd]) {
 				continue
 			}
-			fullTok := text[prefixStart:bodyEnd]
-			if isGitPlaceholderToken(fullTok) {
+			if IsPlaceholderTokenBody(text[prefixEnd:bodyEnd]) {
 				continue
 			}
 			if !changed {

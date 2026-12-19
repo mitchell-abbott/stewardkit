@@ -1276,3 +1276,161 @@ func TestGitSubprocessErrorsSanitizeStderr(t *testing.T) {
 	}
 	assertSanitizedErr(t, "ValidateGitRef", badRefErr)
 }
+
+func TestSanitizeGitErrTextPlaceholderTokenParity(t *testing.T) {
+	t.Parallel()
+
+	// High-entropy tokens whose bodies happen to contain placeholder substrings
+	// ("FaKe", "xXxX", "dUmMy", "ExAmPlE") MUST still be redacted by both
+	// SanitizeGitErrText and FormatGitErrDetail.
+	highEntropyTokens := []struct {
+		name   string
+		prefix string
+		body   string
+	}{
+		{
+			name:   "ghp_with_FaKe",
+			prefix: "ghp_",
+			body:   "9a8b7c6d5e4fFaKe3g2h1i0j9k8l7m6n5o4p",
+		},
+		{
+			name:   "ghp_with_xXxX",
+			prefix: "ghp_",
+			body:   "Ab12Cd34Ef56xXxXGh78Ij90Kl12Mn34Op56",
+		},
+		{
+			name:   "github_pat_with_dUmMy",
+			prefix: "github_pat_",
+			body:   "11A2B3C4D5E6dUmMy7F8G9H0I1J2K3",
+		},
+		{
+			name:   "pypi_with_ExAmPlE",
+			prefix: "pypi-",
+			body:   "AgEIcHlwaS5vcmcCExAmPlE9k8j7h6g5f4d3s2a1q",
+		},
+		{
+			name:   "stripe_live_with_FaKe",
+			prefix: "sk_live_",
+			body:   "51AbCdEfFaKeGhIjKlMnOpQr",
+		},
+		{
+			name:   "ai_provider_with_dUmMy",
+			prefix: "sk-proj-",
+			body:   "9z8y7x6wdUmMy5v4u3t2s1r0q",
+		},
+	}
+
+	for _, tc := range highEntropyTokens {
+		t.Run("redacts_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if IsPlaceholderTokenBody(tc.body) {
+				t.Fatalf("IsPlaceholderTokenBody(%q) = true, want false for high-entropy token body", tc.body)
+			}
+			tok := tc.prefix + tc.body
+			raw := "fatal: auth failed for token " + tok + "\n"
+			wantMarker := tc.prefix + "***REDACTED***"
+
+			gotSanitized := SanitizeGitErrText(raw)
+			if strings.Contains(gotSanitized, tok) || strings.Contains(gotSanitized, tc.body) {
+				t.Errorf("SanitizeGitErrText leaked high-entropy token %q in %q", tok, gotSanitized)
+			}
+			if !strings.Contains(gotSanitized, wantMarker) {
+				t.Errorf("SanitizeGitErrText(%q) = %q, want %q", raw, gotSanitized, wantMarker)
+			}
+
+			gotDetail := FormatGitErrDetail(errors.New("exit status 128"), raw)
+			if strings.Contains(gotDetail, tok) || strings.Contains(gotDetail, tc.body) {
+				t.Errorf("FormatGitErrDetail leaked high-entropy token %q in %q", tok, gotDetail)
+			}
+			if !strings.Contains(gotDetail, wantMarker) {
+				t.Errorf("FormatGitErrDetail(%q) = %q, want %q", raw, gotDetail, wantMarker)
+			}
+		})
+	}
+
+	// Genuine low-entropy placeholder tokens MUST remain exempt from redaction.
+	placeholders := []struct {
+		name  string
+		token string
+		body  string
+	}{
+		{
+			name:  "ghp_repeated_FAKE",
+			token: "ghp_FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE",
+			body:  "FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE",
+		},
+		{
+			name:  "ghp_your_token_here",
+			token: "ghp_your_token_here",
+			body:  "your_token_here",
+		},
+		{
+			name:  "github_pat_your_token_here",
+			token: "github_pat_your_token_here_placeholder",
+			body:  "your_token_here_placeholder",
+		},
+		{
+			name:  "ghp_single_char_repeat",
+			token: "ghp_" + strings.Repeat("a", 36),
+			body:  strings.Repeat("a", 36),
+		},
+		{
+			name:  "aws_doc_example",
+			token: "AKIAIOSFODNN7EXAMPLE",
+			body:  "IOSFODNN7EXAMPLE",
+		},
+	}
+
+	for _, tc := range placeholders {
+		t.Run("exempts_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if !IsPlaceholderTokenBody(tc.body) {
+				t.Fatalf("IsPlaceholderTokenBody(%q) = false, want true for placeholder body", tc.body)
+			}
+			raw := "hint: replace " + tc.token + " with a real token"
+			if got := SanitizeGitErrText(raw); got != raw {
+				t.Errorf("SanitizeGitErrText(%q) = %q, want unchanged placeholder", raw, got)
+			}
+			if got := FormatGitErrDetail(errors.New("exit status 1"), raw+"\n"); got != raw {
+				t.Errorf("FormatGitErrDetail(%q) = %q, want unchanged placeholder", raw, got)
+			}
+		})
+	}
+}
+
+func TestStripTerminalControlsSingleLineAndFastPath(t *testing.T) {
+	// Single-line control normalization parity: \t, \n, \r, \v, \f, NEL, LS, PS -> ' ',
+	// invalid UTF-8 -> U+FFFD, ANSI/C1/OSC/DCS/BiDi stripped.
+	in := "a\tb\nc\r\nd\re\vf\fg\u0085h\u2028i\u2029j\x1b[31mK\x1b[0m\x1b]0;title\x07\u009b1mL\u202eM\xffN"
+	wantSingle := "a b c  d e f g h i jKLM\ufffdN"
+	if got := StripTerminalControlsSingleLine(in); got != wantSingle {
+		t.Fatalf("StripTerminalControlsSingleLine() = %q, want %q", got, wantSingle)
+	}
+
+	// Multiline preserves LF/TAB and normalizes CRLF -> LF while neutralizing lone CR.
+	wantMulti := "a\tb\nc\nd e f g h i jKLM\ufffdN"
+	if got := StripTerminalControlsMultiline(in); got != wantMulti {
+		t.Fatalf("StripTerminalControlsMultiline() = %q, want %q", got, wantMulti)
+	}
+
+	// Clean-ASCII zero-allocation fast path.
+	cleanSingle := "plain clean ASCII text 0123456789 !@#$%^&*()"
+	if got := StripTerminalControlsSingleLine(cleanSingle); got != cleanSingle {
+		t.Fatalf("StripTerminalControlsSingleLine(clean) = %q, want %q", got, cleanSingle)
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		_ = StripTerminalControlsSingleLine(cleanSingle)
+	}); allocs != 0 {
+		t.Fatalf("StripTerminalControlsSingleLine(clean) allocs = %v, want 0", allocs)
+	}
+
+	cleanMulti := "line1\tcol2\nline2\tcol2\n"
+	if got := StripTerminalControlsMultiline(cleanMulti); got != cleanMulti {
+		t.Fatalf("StripTerminalControlsMultiline(clean) = %q, want %q", got, cleanMulti)
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		_ = StripTerminalControlsMultiline(cleanMulti)
+	}); allocs != 0 {
+		t.Fatalf("StripTerminalControlsMultiline(clean) allocs = %v, want 0", allocs)
+	}
+}

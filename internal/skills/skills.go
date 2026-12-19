@@ -106,21 +106,13 @@ type DiscoveredSkill struct {
 	Managed     bool     `json:"managed"`
 }
 
-func redactStringPtr(p *string) *string {
-	if p == nil {
-		return nil
-	}
-	v := prescreens.RedactSecretsInText(*p)
-	return &v
-}
-
 // RedactedCopy returns a deep copy of DiscoveredSkill with guaranteed non-nil
 // Harnesses slice and defense-in-depth secret redaction.
 func (s DiscoveredSkill) RedactedCopy() DiscoveredSkill {
 	return DiscoveredSkill{
 		Name:        prescreens.RedactSecretsInText(s.Name),
 		DirName:     prescreens.RedactSecretsInText(s.DirName),
-		Category:    redactStringPtr(s.Category),
+		Category:    prescreens.RedactStringPtr(s.Category),
 		Description: prescreens.RedactSecretsInText(s.Description),
 		Path:        prescreens.RedactSecretsInText(s.Path),
 		Harnesses:   prescreens.RedactStringSlice(s.Harnesses),
@@ -356,7 +348,7 @@ func (m SkillMatchJSON) RedactedCopy() SkillMatchJSON {
 		MatchedTokens: prescreens.RedactStringSlice(m.MatchedTokens),
 		Name:          prescreens.RedactSecretsInText(m.Name),
 		DirName:       prescreens.RedactSecretsInText(m.DirName),
-		Category:      redactStringPtr(m.Category),
+		Category:      prescreens.RedactStringPtr(m.Category),
 		Description:   prescreens.RedactSecretsInText(m.Description),
 		Path:          prescreens.RedactSecretsInText(m.Path),
 		Harnesses:     prescreens.RedactStringSlice(m.Harnesses),
@@ -568,7 +560,7 @@ func (p DiffMatchJSONPayload) MarshalJSON() ([]byte, error) {
 	return prescreens.MarshalJSONNoEscape(diffMatchJSONPayloadAlias{
 		OK:                           p.OK,
 		Mode:                         p.Mode,
-		BaseRef:                      redactStringPtr(p.BaseRef),
+		BaseRef:                      prescreens.RedactStringPtr(p.BaseRef),
 		Limit:                        p.Limit,
 		Files:                        prescreens.RedactStringSlice(p.Files),
 		HarnessesScanned:             prescreens.RedactStringSlice(p.HarnessesScanned),

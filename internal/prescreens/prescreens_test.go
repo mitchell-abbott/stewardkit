@@ -2924,3 +2924,106 @@ func TestPrescreenJSONNoEscapeNonNilAndRedaction(t *testing.T) {
 		}
 	})
 }
+
+func TestSharedSecretRedactionHelpers(t *testing.T) {
+	t.Parallel()
+
+	classicPAT := "ghp_" + strings.Repeat("Ab12", 10)
+	urlPass := strings.Repeat("Z9x8", 3)
+	urlSecret := "https://alice:" + urlPass + "@git.acme-internal.org/repo.git"
+
+	t.Run("RedactStringPtr", func(t *testing.T) {
+		t.Parallel()
+		if got := RedactStringPtr(nil); got != nil {
+			t.Fatalf("RedactStringPtr(nil) = %v, want nil", got)
+		}
+		orig := "token=" + classicPAT
+		got := RedactStringPtr(&orig)
+		if got == nil {
+			t.Fatal("RedactStringPtr(non-nil) returned nil")
+		}
+		if got == &orig {
+			t.Fatal("RedactStringPtr returned caller pointer instead of newly allocated copy")
+		}
+		if strings.Contains(*got, classicPAT) || !strings.Contains(*got, "ghp_***REDACTED***") {
+			t.Fatalf("RedactStringPtr = %q, want redacted token", *got)
+		}
+		if orig != "token="+classicPAT {
+			t.Fatalf("RedactStringPtr mutated caller string: %q", orig)
+		}
+	})
+
+	t.Run("RedactCheckResults", func(t *testing.T) {
+		t.Parallel()
+		nilOut := RedactCheckResults(nil)
+		if nilOut == nil || len(nilOut) != 0 {
+			t.Fatalf("RedactCheckResults(nil) = %#v, want non-nil empty slice", nilOut)
+		}
+		src := []checks.CheckResult{
+			{
+				Name:   "check_" + classicPAT,
+				Status: "fail_" + classicPAT,
+				Detail: "detail " + urlSecret,
+			},
+		}
+		got := RedactCheckResults(src)
+		if len(got) != 1 {
+			t.Fatalf("len(RedactCheckResults) = %d, want 1", len(got))
+		}
+		if strings.Contains(got[0].Name, classicPAT) || strings.Contains(got[0].Status, classicPAT) || strings.Contains(got[0].Detail, urlPass) {
+			t.Fatalf("RedactCheckResults leaked secret: %+v", got[0])
+		}
+		if !strings.Contains(src[0].Name, classicPAT) || !strings.Contains(src[0].Detail, urlPass) {
+			t.Fatalf("RedactCheckResults mutated caller slice: %+v", src[0])
+		}
+	})
+
+	t.Run("RedactPrescreenFindings", func(t *testing.T) {
+		t.Parallel()
+		nilOut := RedactPrescreenFindings(nil)
+		if nilOut == nil || len(nilOut) != 0 {
+			t.Fatalf("RedactPrescreenFindings(nil) = %#v, want non-nil empty slice", nilOut)
+		}
+		ln := 42
+		src := []PrescreenFinding{
+			{
+				Category: CategorySecret,
+				RuleID:   "github_token",
+				Severity: SeverityFail,
+				Path:     "src/" + classicPAT + ".go",
+				Line:     &ln,
+				Summary:  "found " + classicPAT,
+				Snippet:  urlSecret,
+			},
+			{
+				Category: CategoryPerformance,
+				RuleID:   "perf",
+				Severity: SeverityWarn,
+				Path:     "src/clean.go",
+				Line:     nil,
+				Summary:  "clean",
+				Snippet:  "clean",
+			},
+		}
+		got := RedactPrescreenFindings(src)
+		if len(got) != 2 {
+			t.Fatalf("len(RedactPrescreenFindings) = %d, want 2", len(got))
+		}
+		if strings.Contains(got[0].Path, classicPAT) || strings.Contains(got[0].Summary, classicPAT) || strings.Contains(got[0].Snippet, urlPass) {
+			t.Fatalf("RedactPrescreenFindings leaked secret: %+v", got[0])
+		}
+		if got[0].Line == nil || *got[0].Line != 42 || got[0].Line == src[0].Line {
+			t.Fatalf("RedactPrescreenFindings did not deep-copy Line pointer")
+		}
+		*got[0].Line = 99
+		if *src[0].Line != 42 {
+			t.Fatalf("mutating redacted finding Line mutated caller Line: %d", *src[0].Line)
+		}
+		if got[1].Line != nil {
+			t.Fatalf("RedactPrescreenFindings unexpected non-nil Line on nil input: %v", *got[1].Line)
+		}
+		if !strings.Contains(src[0].Path, classicPAT) || !strings.Contains(src[0].Summary, classicPAT) || !strings.Contains(src[0].Snippet, urlPass) {
+			t.Fatalf("RedactPrescreenFindings mutated caller slice: %+v", src[0])
+		}
+	})
+}

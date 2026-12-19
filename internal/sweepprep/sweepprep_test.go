@@ -5620,3 +5620,170 @@ func TestUntouchedExisting(t *testing.T) {
 		}
 	})
 }
+
+func TestSweepPrepMarshalJSONRedactsSecretsWithoutMutation(t *testing.T) {
+	t.Parallel()
+	tok := "ghp_" + strings.Repeat("Sw33pPr3p", 4) + "42"
+	exitZero := 0
+	oldPath := "old_" + tok + ".go"
+	bundlePath := "/tmp/handoff_" + tok + ".md"
+	lineNum := 12
+
+	// 1. Direct TestRunResult.MarshalJSON redacts Command and OutputExcerpt without mutating caller.
+	tr := TestRunResult{
+		Command:       []string{"pytest", "--token=" + tok},
+		ExitCode:      &exitZero,
+		Passed:        false,
+		OutputExcerpt: "auth failed with " + tok + " and a < b & c",
+	}
+	rawTRNoEsc, err := tr.MarshalJSON()
+	if err != nil {
+		t.Fatalf("tr.MarshalJSON(): %v", err)
+	}
+	sTRNoEsc := string(rawTRNoEsc)
+	if strings.Contains(sTRNoEsc, tok) {
+		t.Fatalf("TestRunResult.MarshalJSON leaked secret: %s", sTRNoEsc)
+	}
+	if strings.Contains(sTRNoEsc, `\u003c`) || strings.Contains(sTRNoEsc, `\u0026`) {
+		t.Fatalf("TestRunResult.MarshalJSON HTML-escaped output: %s", sTRNoEsc)
+	}
+	rawTR, err := json.Marshal(tr)
+	if err != nil {
+		t.Fatalf("json.Marshal(TestRunResult): %v", err)
+	}
+	if strings.Contains(string(rawTR), tok) {
+		t.Fatalf("json.Marshal(TestRunResult) leaked secret: %s", string(rawTR))
+	}
+	if !strings.Contains(tr.Command[1], tok) || !strings.Contains(tr.OutputExcerpt, tok) {
+		t.Fatalf("TestRunResult.MarshalJSON mutated caller struct: %+v", tr)
+	}
+
+	// 2. Direct SweepPrepJSONPayload.MarshalJSON redacts secrets without mutating caller.
+	scopePaths := []string{"pkg/" + tok}
+	sp := SweepPrepJSONPayload{
+		OK:          true,
+		Mode:        "project",
+		Repo:        "/repo/" + tok,
+		GitToplevel: "/top/" + tok,
+		Branch:      "feat/" + tok,
+		BaseRef:     "base/" + tok,
+		DirtyFiles:  []string{"dirty_" + tok + ".txt"},
+		Checks: []checks.CheckResult{{
+			Name:   "check_" + tok,
+			Status: checks.StatusFail,
+			Detail: "detail=" + tok,
+		}},
+		ReviewableFiles: []ChangedFileJSON{{Status: "R", Path: "new_" + tok + ".go", OldPath: &oldPath}},
+		ExemptFiles:     []ChangedFileJSON{{Status: "M", Path: "exempt_" + tok + ".md"}},
+		DiffStat:        "1 file changed " + tok,
+		InteractionRefs: []InteractionRef{{Query: "q_" + tok, Source: "auto", Matches: []string{"m_" + tok}}},
+		TestResult:      &tr,
+		PrescreenFindings: []prescreens.PrescreenFinding{{
+			Category: prescreens.CategorySecret,
+			RuleID:   "github_pat",
+			Severity: prescreens.SeverityFail,
+			Path:     "secret_" + tok + ".go",
+			Line:     &lineNum,
+			Summary:  "found " + tok,
+			Snippet:  "token=" + tok,
+		}},
+		BundlePath: &bundlePath,
+		PriorFindings: &PreCommitPriorFindings{
+			Exists:             true,
+			File:               "docs/findings_" + tok + ".md",
+			MissingDropReasons: []string{"drop_" + tok},
+			Items:              []findings.FindingItem{{ID: "F-1", Summary: "leak " + tok}},
+		},
+		SimplifyTriggers:   []string{"trig_" + tok},
+		SimplifyMode:       true,
+		SimplifyScope:      "scope_" + tok,
+		SimplifyScopePaths: &scopePaths,
+	}
+	rawSP, err := json.Marshal(sp)
+	if err != nil {
+		t.Fatalf("json.Marshal(SweepPrepJSONPayload): %v", err)
+	}
+	sSP := string(rawSP)
+	if strings.Contains(sSP, tok) {
+		t.Fatalf("SweepPrepJSONPayload.MarshalJSON leaked secret: %s", sSP)
+	}
+	if !strings.Contains(sp.Repo, tok) || !strings.Contains(sp.Branch, tok) || !strings.Contains(*sp.BundlePath, tok) || !strings.Contains(sp.Checks[0].Detail, tok) {
+		t.Fatalf("SweepPrepJSONPayload.MarshalJSON mutated caller struct")
+	}
+
+	// 3. Direct BaselineSweepJSONPayload.MarshalJSON redacts secrets without mutating caller.
+	bp := BaselineSweepJSONPayload{
+		OK:          true,
+		Baseline:    true,
+		Mode:        "project",
+		Repo:        "/repo/" + tok,
+		GitToplevel: "/top/" + tok,
+		Branch:      "feat/" + tok,
+		DirtyFiles:  []string{"dirty_" + tok + ".txt"},
+		Checks: []checks.CheckResult{{
+			Name:   "check_" + tok,
+			Status: checks.StatusWarn,
+			Detail: "detail=" + tok,
+		}},
+		Chunks: []BaselineChunkJSON{{
+			Index:     1,
+			Subsystem: "sub_" + tok,
+			Files:     []string{"file_" + tok + ".go"},
+		}},
+		TestRun:            &tr,
+		BundlePath:         &bundlePath,
+		SimplifyMode:       true,
+		SimplifyScope:      "baseline_" + tok,
+		SimplifyScopePaths: &scopePaths,
+	}
+	rawBP, err := json.Marshal(bp)
+	if err != nil {
+		t.Fatalf("json.Marshal(BaselineSweepJSONPayload): %v", err)
+	}
+	sBP := string(rawBP)
+	if strings.Contains(sBP, tok) {
+		t.Fatalf("BaselineSweepJSONPayload.MarshalJSON leaked secret: %s", sBP)
+	}
+	if !strings.Contains(bp.Repo, tok) || !strings.Contains(bp.GitToplevel, tok) || !strings.Contains(*bp.BundlePath, tok) || !strings.Contains(bp.Chunks[0].Files[0], tok) {
+		t.Fatalf("BaselineSweepJSONPayload.MarshalJSON mutated caller struct")
+	}
+
+	// 4. ToJSONPayload on SweepPrepReport and BaselineSweepReport redacts Repo/GitToplevel/Branch/BaseRef/BundlePath.
+	spRep := &SweepPrepReport{
+		RepoRoot:    "/repo/" + tok,
+		GitToplevel: "/top/" + tok,
+		Branch:      "feat/" + tok,
+		BaseRef:     "main_" + tok,
+		BundlePath:  &bundlePath,
+	}
+	spPayload := spRep.ToJSONPayload()
+	for field, val := range map[string]string{
+		"Repo":        spPayload.Repo,
+		"GitToplevel": spPayload.GitToplevel,
+		"Branch":      spPayload.Branch,
+		"BaseRef":     spPayload.BaseRef,
+		"BundlePath":  *spPayload.BundlePath,
+	} {
+		if strings.Contains(val, tok) {
+			t.Fatalf("SweepPrepReport.ToJSONPayload leaked secret in %s: %q", field, val)
+		}
+	}
+
+	bpRep := &BaselineSweepReport{
+		RepoRoot:    "/repo/" + tok,
+		GitToplevel: "/top/" + tok,
+		Branch:      "feat/" + tok,
+		BundlePath:  &bundlePath,
+	}
+	bpPayload := bpRep.ToJSONPayload()
+	for field, val := range map[string]string{
+		"Repo":        bpPayload.Repo,
+		"GitToplevel": bpPayload.GitToplevel,
+		"Branch":      bpPayload.Branch,
+		"BundlePath":  *bpPayload.BundlePath,
+	} {
+		if strings.Contains(val, tok) {
+			t.Fatalf("BaselineSweepReport.ToJSONPayload leaked secret in %s: %q", field, val)
+		}
+	}
+}

@@ -146,33 +146,88 @@ type BaselineSweepJSONPayload struct {
 	SpecialistRouting        *skills.DiffSkillRoutingJSON  `json:"specialist_routing,omitempty"`
 }
 
-// MarshalJSON serializes BaselineSweepJSONPayload with SetEscapeHTML(false) and
-// guaranteed non-nil slices (`[]`, never `null`).
+type baselineSweepJSONPayloadAlias BaselineSweepJSONPayload
+
+func (p BaselineSweepJSONPayload) redactedCopy() BaselineSweepJSONPayload {
+	chunksOut := make([]BaselineChunkJSON, len(p.Chunks))
+	for i, ch := range p.Chunks {
+		chunksOut[i] = BaselineChunkJSON{
+			Index:                    ch.Index,
+			Subsystem:                prescreens.RedactSecretsInText(ch.Subsystem),
+			Files:                    prescreens.RedactStringSlice(ch.Files),
+			TotalBytes:               ch.TotalBytes,
+			Oversized:                ch.Oversized,
+			SecurityAuditRequired:    ch.SecurityAuditRequired,
+			SecurityTriggers:         cloneSecurityTriggers(ch.SecurityTriggers),
+			PerformanceAuditRequired: ch.PerformanceAuditRequired,
+			PerformanceTriggers:      clonePerformanceTriggers(ch.PerformanceTriggers),
+			SpecialistRouting:        ch.SpecialistRouting,
+		}
+	}
+
+	var simplifyScopePathsOut *[]string
+	if p.SimplifyScopePaths != nil {
+		sp := prescreens.RedactStringSlice(*p.SimplifyScopePaths)
+		simplifyScopePathsOut = &sp
+	}
+	var ownerCheckinOut *bool
+	if p.OwnerCheckinRequired != nil {
+		oc := *p.OwnerCheckinRequired
+		ownerCheckinOut = &oc
+	}
+	var simplifyReportOut *simplify.SimplifyReport
+	if p.SimplifyReport != nil {
+		rc := p.SimplifyReport.RedactedCopy()
+		simplifyReportOut = &rc
+	}
+
+	return BaselineSweepJSONPayload{
+		OK:                       p.OK,
+		Baseline:                 p.Baseline,
+		Mode:                     p.Mode,
+		OrchestrationMode:        p.OrchestrationMode,
+		Repo:                     prescreens.RedactSecretsInText(p.Repo),
+		GitToplevel:              prescreens.RedactSecretsInText(p.GitToplevel),
+		Branch:                   prescreens.RedactSecretsInText(p.Branch),
+		HeadSHA:                  prescreens.RedactSecretsInText(p.HeadSHA),
+		Dirty:                    p.Dirty,
+		DirtyFiles:               prescreens.RedactStringSlice(p.DirtyFiles),
+		Checks:                   prescreens.RedactCheckResults(p.Checks),
+		TotalTrackedFiles:        p.TotalTrackedFiles,
+		ExcludedFilesCount:       p.ExcludedFilesCount,
+		TotalBytes:               p.TotalBytes,
+		MaxBytes:                 p.MaxBytes,
+		ChunkCount:               p.ChunkCount,
+		SecurityAuditEnabled:     p.SecurityAuditEnabled,
+		SecurityAuditRequired:    p.SecurityAuditRequired,
+		PerformanceAuditEnabled:  p.PerformanceAuditEnabled,
+		PerformanceAuditRequired: p.PerformanceAuditRequired,
+		PerformanceDomains:       prescreens.RedactStringSlice(p.PerformanceDomains),
+		Chunks:                   chunksOut,
+		LiveRepoContext:          p.LiveRepoContext,
+		TestRun:                  redactTestRunResult(p.TestRun),
+		BundlePath:               prescreens.RedactStringPtr(p.BundlePath),
+		SimplifyMode:             p.SimplifyMode,
+		SimplifyScope:            prescreens.RedactSecretsInText(p.SimplifyScope),
+		SimplifyScopePaths:       simplifyScopePathsOut,
+		OwnerCheckinRequired:     ownerCheckinOut,
+		SimplifyReport:           simplifyReportOut,
+		SpecialistRouting:        p.SpecialistRouting,
+	}
+}
+
+// MarshalJSON serializes BaselineSweepJSONPayload with SetEscapeHTML(false),
+// guaranteed non-nil slices (`[]`, never `null`), and non-mutating defense-in-depth
+// secret redaction.
 func (p BaselineSweepJSONPayload) MarshalJSON() ([]byte, error) {
-	type baselineSweepJSONPayloadAlias BaselineSweepJSONPayload
-	cp := p
-	if cp.DirtyFiles == nil {
-		cp.DirtyFiles = []string{}
-	}
-	if cp.Checks == nil {
-		cp.Checks = []checks.CheckResult{}
-	}
-	if cp.PerformanceDomains == nil {
-		cp.PerformanceDomains = []string{}
-	}
-	if cp.Chunks == nil {
-		cp.Chunks = []BaselineChunkJSON{}
-	}
-	return prescreens.MarshalJSONNoEscape(baselineSweepJSONPayloadAlias(cp))
+	return prescreens.MarshalJSONNoEscape(baselineSweepJSONPayloadAlias(p.redactedCopy()))
 }
 
 // ToJSONPayload returns the exact JSON payload matching Python
-// `stewardkit sweep-prep --baseline --json`.
+// `stewardkit sweep-prep --baseline --json` with defense-in-depth secret redaction.
 func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
-	checksOut := make([]checks.CheckResult, len(r.Checks))
-	for i, c := range r.Checks {
-		c.Detail = prescreens.RedactSecretsInText(c.Detail)
-		checksOut[i] = c
+	if r == nil {
+		return BaselineSweepJSONPayload{Baseline: true}.redactedCopy()
 	}
 
 	chunksOut := make([]BaselineChunkJSON, len(r.Chunks))
@@ -184,21 +239,16 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		}
 		chunksOut[i] = BaselineChunkJSON{
 			Index:                    ch.Index,
-			Subsystem:                prescreens.RedactSecretsInText(ch.Subsystem),
-			Files:                    prescreens.RedactStringSlice(ch.Files),
+			Subsystem:                ch.Subsystem,
+			Files:                    ch.Files,
 			TotalBytes:               ch.TotalBytes,
 			Oversized:                ch.Oversized,
 			SecurityAuditRequired:    ch.SecurityAuditRequired,
-			SecurityTriggers:         cloneSecurityTriggers(ch.SecurityTriggers),
+			SecurityTriggers:         ch.SecurityTriggers,
 			PerformanceAuditRequired: ch.PerformanceAuditRequired,
-			PerformanceTriggers:      clonePerformanceTriggers(ch.PerformanceTriggers),
+			PerformanceTriggers:      ch.PerformanceTriggers,
 			SpecialistRouting:        srOut,
 		}
-	}
-
-	var testRunOut *TestRunResult
-	if r.TestRun != nil {
-		testRunOut = redactTestRunResult(r.TestRun)
 	}
 
 	var (
@@ -208,14 +258,11 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		simplifyRoutingOut    *skills.DiffSkillRoutingJSON
 	)
 	if r.SimplifyMode {
-		sp := prescreens.RedactStringSlice(r.SimplifyScopePaths)
+		sp := r.SimplifyScopePaths
 		simplifyScopePathsOut = &sp
 		oc := r.OwnerCheckinRequired
 		ownerCheckinOut = &oc
-		if r.SimplifyReport != nil {
-			rc := r.SimplifyReport.RedactedCopy()
-			simplifyReportOut = &rc
-		}
+		simplifyReportOut = r.SimplifyReport
 		if r.SpecialistRouting != nil {
 			j := r.SpecialistRouting.ToRoutingJSON()
 			simplifyRoutingOut = &j
@@ -232,8 +279,8 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		Branch:                   r.Branch,
 		HeadSHA:                  r.HeadSHA,
 		Dirty:                    r.Dirty,
-		DirtyFiles:               prescreens.RedactStringSlice(r.DirtyFiles),
-		Checks:                   checksOut,
+		DirtyFiles:               r.DirtyFiles,
+		Checks:                   r.Checks,
 		TotalTrackedFiles:        r.TotalTrackedFiles,
 		ExcludedFilesCount:       r.ExcludedFilesCount,
 		TotalBytes:               r.TotalBytes,
@@ -243,18 +290,18 @@ func (r *BaselineSweepReport) ToJSONPayload() BaselineSweepJSONPayload {
 		SecurityAuditRequired:    r.SecurityAuditRequired,
 		PerformanceAuditEnabled:  r.PerformanceAuditEnabled,
 		PerformanceAuditRequired: r.PerformanceAuditRequired,
-		PerformanceDomains:       nonNilStrings(r.PerformanceDomains),
+		PerformanceDomains:       r.PerformanceDomains,
 		Chunks:                   chunksOut,
 		LiveRepoContext:          r.LiveRepoContext,
-		TestRun:                  testRunOut,
-		BundlePath:               cloneStrPtr(r.BundlePath),
+		TestRun:                  r.TestRun,
+		BundlePath:               r.BundlePath,
 		SimplifyMode:             r.SimplifyMode,
-		SimplifyScope:            prescreens.RedactSecretsInText(r.SimplifyScope),
+		SimplifyScope:            r.SimplifyScope,
 		SimplifyScopePaths:       simplifyScopePathsOut,
 		OwnerCheckinRequired:     ownerCheckinOut,
 		SimplifyReport:           simplifyReportOut,
 		SpecialistRouting:        simplifyRoutingOut,
-	}
+	}.redactedCopy()
 }
 
 func baselineSubsystemKey(relPath string) string {

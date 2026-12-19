@@ -3,6 +3,7 @@ package skills
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -3691,4 +3692,122 @@ func TestSkillsMarshalJSONHardening(t *testing.T) {
 		Domain:  "backend",
 		Mission: htmlExpr + fakeGH,
 	}, []string{`"core_methodology":[]`, `"failure_modes":[]`, htmlExpr})
+}
+
+func TestValidateTailoredStoreBatchFailsClosedOnEntryLimitOverflow(t *testing.T) {
+	t.Parallel()
+
+	populateOverflow := func(t *testing.T, dir string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := range maxStoreDirEntries + 1 {
+			name := fmt.Sprintf("domain-%04d", i)
+			if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", name, err)
+			}
+		}
+	}
+
+	t.Run("repo_store_overflow_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		repo := filepath.Join(tmp, "repo")
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte("[stewardkit]\nschema_version = 1\nprofile = \"strict\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/overflow\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		specDir := filepath.Join(repo, ".stewardkit", "specialists")
+		populateOverflow(t, specDir)
+
+		report, err := ValidateTailoredStoreBatch(context.Background(), BatchValidationOptions{
+			RepoRoot:          repo,
+			Storage:           TailoredStorageRepo,
+			HomeDir:           home,
+			Env:               map[string]string{},
+			StewardKitVersion: "1.2.1",
+		})
+		if err != nil {
+			t.Fatalf("ValidateTailoredStoreBatch(repo overflow) unexpected error: %v", err)
+		}
+		if report.OK {
+			t.Fatalf("expected report.OK == false on store entry limit overflow, got %+v", report)
+		}
+		if report.CheckedCount != 1 || report.PassedCount != 0 || report.FailedCount != 1 {
+			t.Fatalf("expected CheckedCount=1 PassedCount=0 FailedCount=1, got %+v", report)
+		}
+		if len(report.Results) != 1 || report.Results[0].Domain != "(store)" || report.Results[0].OK {
+			t.Fatalf("unexpected overflow results: %+v", report.Results)
+		}
+		if !hasIssueCode(report.Results[0].Errors, "store_entry_limit_exceeded") {
+			t.Fatalf("expected store_entry_limit_exceeded issue, got %+v", report.Results[0].Errors)
+		}
+	})
+
+	t.Run("cache_store_overflow_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		repo := filepath.Join(tmp, "repo")
+		home := filepath.Join(tmp, "home")
+		cacheBase := filepath.Join(tmp, "cache")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/overflow-cache\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(context.Background(), repo, config.LoadOptions{HomeDir: home, Env: map[string]string{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cacheDir, _, err := ResolveTailoredStoreDir(TailorStoreOptions{
+			RepoRoot:         repo,
+			Config:           cfg,
+			CacheDirOverride: cacheBase,
+			StorageOverride:  string(TailoredStorageCache),
+			HomeDir:          home,
+			Env:              map[string]string{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		populateOverflow(t, cacheDir)
+
+		report, err := ValidateTailoredStoreBatch(context.Background(), BatchValidationOptions{
+			RepoRoot:          repo,
+			Storage:           TailoredStorageCache,
+			CacheDirOverride:  cacheBase,
+			HomeDir:           home,
+			Env:               map[string]string{},
+			StewardKitVersion: "1.2.1",
+		})
+		if err != nil {
+			t.Fatalf("ValidateTailoredStoreBatch(cache overflow) unexpected error: %v", err)
+		}
+		if report.OK {
+			t.Fatalf("expected report.OK == false on cache store entry limit overflow, got %+v", report)
+		}
+		if report.CheckedCount != 1 || report.PassedCount != 0 || report.FailedCount != 1 {
+			t.Fatalf("expected CheckedCount=1 PassedCount=0 FailedCount=1, got %+v", report)
+		}
+		if len(report.Results) != 1 || report.Results[0].Domain != "(store)" || report.Results[0].OK {
+			t.Fatalf("unexpected overflow results: %+v", report.Results)
+		}
+		if !hasIssueCode(report.Results[0].Errors, "store_entry_limit_exceeded") {
+			t.Fatalf("expected store_entry_limit_exceeded issue, got %+v", report.Results[0].Errors)
+		}
+	})
 }

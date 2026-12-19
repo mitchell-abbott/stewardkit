@@ -243,15 +243,34 @@ type TestRunResult struct {
 	Truncated     bool     `json:"truncated"`
 }
 
-// MarshalJSON serializes TestRunResult with SetEscapeHTML(false) and a
-// guaranteed non-nil Command slice (`[]`, never `null`).
-func (r TestRunResult) MarshalJSON() ([]byte, error) {
-	type testRunResultAlias TestRunResult
-	cp := r
-	if cp.Command == nil {
-		cp.Command = []string{}
+type testRunResultAlias TestRunResult
+
+func (r TestRunResult) redactedCopy() TestRunResult {
+	cmd := make([]string, len(r.Command))
+	for i, arg := range r.Command {
+		cmd[i] = prescreens.SanitizeSubprocessErrorText(arg)
 	}
-	return prescreens.MarshalJSONNoEscape(testRunResultAlias(cp))
+	var ec *int
+	if r.ExitCode != nil {
+		v := *r.ExitCode
+		ec = &v
+	}
+	return TestRunResult{
+		Command:       cmd,
+		ExitCode:      ec,
+		Passed:        r.Passed,
+		TimedOut:      r.TimedOut,
+		DurationSec:   r.DurationSec,
+		OutputExcerpt: prescreens.SanitizeSubprocessErrorText(r.OutputExcerpt),
+		Truncated:     r.Truncated,
+	}
+}
+
+// MarshalJSON serializes TestRunResult with SetEscapeHTML(false), a guaranteed
+// non-nil Command slice (`[]`, never `null`), and non-mutating defense-in-depth
+// secret redaction across Command and OutputExcerpt.
+func (r TestRunResult) MarshalJSON() ([]byte, error) {
+	return prescreens.MarshalJSONNoEscape(testRunResultAlias(r.redactedCopy()))
 }
 
 // PreCommitPriorFindings summarizes the active findings ledger for pre-commit
@@ -395,81 +414,123 @@ type SweepPrepJSONPayload struct {
 	SimplifyReport           *simplify.SimplifyReport      `json:"simplify_report,omitempty"`
 }
 
-// MarshalJSON serializes SweepPrepJSONPayload with SetEscapeHTML(false) and
-// guaranteed non-nil slices (`[]`, never `null`).
+type sweepPrepJSONPayloadAlias SweepPrepJSONPayload
+
+func (p SweepPrepJSONPayload) redactedCopy() SweepPrepJSONPayload {
+	revOut := make([]ChangedFileJSON, len(p.ReviewableFiles))
+	for i, cf := range p.ReviewableFiles {
+		revOut[i] = ChangedFileJSON{
+			Status:  cf.Status,
+			Path:    prescreens.RedactSecretsInText(cf.Path),
+			OldPath: prescreens.RedactStringPtr(cf.OldPath),
+		}
+	}
+	exOut := make([]ChangedFileJSON, len(p.ExemptFiles))
+	for i, cf := range p.ExemptFiles {
+		exOut[i] = ChangedFileJSON{
+			Status:  cf.Status,
+			Path:    prescreens.RedactSecretsInText(cf.Path),
+			OldPath: prescreens.RedactStringPtr(cf.OldPath),
+		}
+	}
+
+	refsOut := make([]InteractionRef, len(p.InteractionRefs))
+	for i, ref := range p.InteractionRefs {
+		refsOut[i] = InteractionRef{
+			Query:     prescreens.RedactSecretsInText(ref.Query),
+			Source:    ref.Source,
+			Matches:   prescreens.RedactStringSlice(ref.Matches),
+			Truncated: ref.Truncated,
+			TimedOut:  ref.TimedOut,
+		}
+	}
+
+	var simplifyScopePathsOut *[]string
+	if p.SimplifyScopePaths != nil {
+		sp := prescreens.RedactStringSlice(*p.SimplifyScopePaths)
+		simplifyScopePathsOut = &sp
+	}
+	var ownerCheckinOut *bool
+	if p.OwnerCheckinRequired != nil {
+		oc := *p.OwnerCheckinRequired
+		ownerCheckinOut = &oc
+	}
+	var simplifyReportOut *simplify.SimplifyReport
+	if p.SimplifyReport != nil {
+		rc := p.SimplifyReport.RedactedCopy()
+		simplifyReportOut = &rc
+	}
+
+	return SweepPrepJSONPayload{
+		OK:                       p.OK,
+		Mode:                     p.Mode,
+		OrchestrationMode:        p.OrchestrationMode,
+		Repo:                     prescreens.RedactSecretsInText(p.Repo),
+		GitToplevel:              prescreens.RedactSecretsInText(p.GitToplevel),
+		Branch:                   prescreens.RedactSecretsInText(p.Branch),
+		BaseRef:                  prescreens.RedactSecretsInText(p.BaseRef),
+		BaseSHA:                  prescreens.RedactSecretsInText(p.BaseSHA),
+		HeadSHA:                  prescreens.RedactSecretsInText(p.HeadSHA),
+		MergeBase:                prescreens.RedactStringPtr(p.MergeBase),
+		PrevSHA:                  prescreens.RedactStringPtr(p.PrevSHA),
+		Dirty:                    p.Dirty,
+		DirtyFiles:               prescreens.RedactStringSlice(p.DirtyFiles),
+		Checks:                   prescreens.RedactCheckResults(p.Checks),
+		ReviewableFiles:          revOut,
+		ExemptFiles:              exOut,
+		DiffStat:                 prescreens.RedactSecretsInText(p.DiffStat),
+		DiffBytes:                p.DiffBytes,
+		IncrementalDiffStat:      prescreens.RedactSecretsInText(p.IncrementalDiffStat),
+		IncrementalDiffBytes:     p.IncrementalDiffBytes,
+		SecurityAuditEnabled:     p.SecurityAuditEnabled,
+		SecurityAuditRequired:    p.SecurityAuditRequired,
+		SecurityTriggers:         cloneSecurityTriggers(p.SecurityTriggers),
+		PerformanceAuditEnabled:  p.PerformanceAuditEnabled,
+		PerformanceAuditRequired: p.PerformanceAuditRequired,
+		PerformanceDomains:       prescreens.RedactStringSlice(p.PerformanceDomains),
+		PerformanceTriggers:      clonePerformanceTriggers(p.PerformanceTriggers),
+		InteractionRefs:          refsOut,
+		SpecialistRouting:        p.SpecialistRouting,
+		LiveRepoContext:          p.LiveRepoContext,
+		TestResult:               redactTestRunResult(p.TestResult),
+		PrescreenFindings:        prescreens.RedactPrescreenFindings(p.PrescreenFindings),
+		ZeroChangeExit:           p.ZeroChangeExit,
+		BundlePath:               prescreens.RedactStringPtr(p.BundlePath),
+		PreCommit:                p.PreCommit,
+		PriorFindings:            cloneAndRedactPriorFindings(p.PriorFindings),
+		SimplifyEnabled:          p.SimplifyEnabled,
+		SimplifyRequired:         p.SimplifyRequired,
+		SimplifyTriggers:         prescreens.RedactStringSlice(p.SimplifyTriggers),
+		SimplifyMode:             p.SimplifyMode,
+		SimplifyScope:            prescreens.RedactSecretsInText(p.SimplifyScope),
+		SimplifyScopePaths:       simplifyScopePathsOut,
+		OwnerCheckinRequired:     ownerCheckinOut,
+		SimplifyReport:           simplifyReportOut,
+	}
+}
+
+// MarshalJSON serializes SweepPrepJSONPayload with SetEscapeHTML(false),
+// guaranteed non-nil slices (`[]`, never `null`), and non-mutating defense-in-depth
+// secret redaction.
 func (p SweepPrepJSONPayload) MarshalJSON() ([]byte, error) {
-	type sweepPrepJSONPayloadAlias SweepPrepJSONPayload
-	cp := p
-	if cp.DirtyFiles == nil {
-		cp.DirtyFiles = []string{}
-	}
-	if cp.Checks == nil {
-		cp.Checks = []checks.CheckResult{}
-	}
-	if cp.ReviewableFiles == nil {
-		cp.ReviewableFiles = []ChangedFileJSON{}
-	}
-	if cp.ExemptFiles == nil {
-		cp.ExemptFiles = []ChangedFileJSON{}
-	}
-	if cp.SecurityTriggers == nil {
-		cp.SecurityTriggers = []skills.SecurityTrigger{}
-	}
-	if cp.PerformanceDomains == nil {
-		cp.PerformanceDomains = []string{}
-	}
-	if cp.PerformanceTriggers == nil {
-		cp.PerformanceTriggers = []skills.PerformanceTrigger{}
-	}
-	if cp.InteractionRefs == nil {
-		cp.InteractionRefs = []InteractionRef{}
-	}
-	if cp.PrescreenFindings == nil {
-		cp.PrescreenFindings = []prescreens.PrescreenFinding{}
-	}
-	if cp.SimplifyTriggers == nil {
-		cp.SimplifyTriggers = []string{}
-	}
-	return prescreens.MarshalJSONNoEscape(sweepPrepJSONPayloadAlias(cp))
+	return prescreens.MarshalJSONNoEscape(sweepPrepJSONPayloadAlias(p.redactedCopy()))
 }
 
 // ToJSONPayload returns the exact JSON payload matching Python `stewardkit sweep-prep --json`,
-// applying mandatory defense-in-depth secret redaction across interaction_refs, test_result,
-// and prescreen_findings.
+// applying mandatory defense-in-depth secret redaction across repo/git metadata, checks,
+// interaction_refs, test_result, prescreen_findings, and simplify outputs.
 func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
-	dirtyOut := prescreens.RedactStringSlice(r.DirtyFiles)
-	checksOut := make([]checks.CheckResult, len(r.Checks))
-	for i, c := range r.Checks {
-		c.Detail = prescreens.RedactSecretsInText(c.Detail)
-		checksOut[i] = c
+	if r == nil {
+		return SweepPrepJSONPayload{}.redactedCopy()
 	}
 
 	revOut := make([]ChangedFileJSON, len(r.ReviewableFiles))
 	for i, cf := range r.ReviewableFiles {
-		revOut[i] = ChangedFileJSON{Status: cf.Status, Path: prescreens.RedactSecretsInText(cf.Path), OldPath: redactStrPtr(cf.OldPath)}
+		revOut[i] = ChangedFileJSON{Status: cf.Status, Path: cf.Path, OldPath: cf.OldPath}
 	}
 	exOut := make([]ChangedFileJSON, len(r.ExemptFiles))
 	for i, cf := range r.ExemptFiles {
-		exOut[i] = ChangedFileJSON{Status: cf.Status, Path: prescreens.RedactSecretsInText(cf.Path), OldPath: redactStrPtr(cf.OldPath)}
-	}
-
-	secOut := cloneSecurityTriggers(r.SecurityTriggers)
-	perfOut := clonePerformanceTriggers(r.PerformanceTriggers)
-	perfDomainsOut := nonNilStrings(r.PerformanceDomains)
-
-	refsOut := make([]InteractionRef, len(r.InteractionRefs))
-	for i, ref := range r.InteractionRefs {
-		matches := make([]string, len(ref.Matches))
-		for j, m := range ref.Matches {
-			matches[j] = prescreens.RedactSecretsInText(m)
-		}
-		refsOut[i] = InteractionRef{
-			Query:     prescreens.RedactSecretsInText(ref.Query),
-			Source:    ref.Source,
-			Matches:   matches,
-			Truncated: ref.Truncated,
-			TimedOut:  ref.TimedOut,
-		}
+		exOut[i] = ChangedFileJSON{Status: cf.Status, Path: cf.Path, OldPath: cf.OldPath}
 	}
 
 	var srOut *skills.DiffSkillRoutingJSON
@@ -478,39 +539,19 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		srOut = &j
 	}
 
-	var testOut *TestRunResult
-	if r.TestResult != nil {
-		testOut = redactTestRunResult(r.TestResult)
-	}
-
-	psOut := make([]prescreens.PrescreenFinding, len(r.PrescreenFindings))
-	for i, pf := range r.PrescreenFindings {
-		pf.Path = prescreens.RedactSecretsInText(pf.Path)
-		pf.Summary = prescreens.RedactSecretsInText(pf.Summary)
-		pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)
-		psOut[i] = pf
-	}
-
-	var priorOut *PreCommitPriorFindings
-	if r.PriorFindings != nil {
-		priorOut = cloneAndRedactPriorFindings(r.PriorFindings)
-	}
-
-	simplifyTriggersOut := prescreens.RedactStringSlice(r.SimplifyTriggers)
 	var (
 		simplifyScopePathsOut *[]string
 		ownerCheckinOut       *bool
 		simplifyReportOut     *simplify.SimplifyReport
 	)
 	if r.SimplifyMode {
-		sp := prescreens.RedactStringSlice(r.SimplifyScopePaths)
+		sp := r.SimplifyScopePaths
 		simplifyScopePathsOut = &sp
 		oc := r.OwnerCheckinRequired
 		ownerCheckinOut = &oc
 	}
 	if (r.SimplifyMode || r.SimplifyRequired) && r.SimplifyReport != nil {
-		rc := r.SimplifyReport.RedactedCopy()
-		simplifyReportOut = &rc
+		simplifyReportOut = r.SimplifyReport
 	}
 
 	return SweepPrepJSONPayload{
@@ -523,42 +564,42 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		BaseRef:                  r.BaseRef,
 		BaseSHA:                  r.BaseSHA,
 		HeadSHA:                  r.HeadSHA,
-		MergeBase:                cloneStrPtr(r.MergeBase),
-		PrevSHA:                  cloneStrPtr(r.PrevSHA),
+		MergeBase:                r.MergeBase,
+		PrevSHA:                  r.PrevSHA,
 		Dirty:                    r.Dirty,
-		DirtyFiles:               dirtyOut,
-		Checks:                   checksOut,
+		DirtyFiles:               r.DirtyFiles,
+		Checks:                   r.Checks,
 		ReviewableFiles:          revOut,
 		ExemptFiles:              exOut,
-		DiffStat:                 prescreens.RedactSecretsInText(r.DiffStat),
+		DiffStat:                 r.DiffStat,
 		DiffBytes:                r.DiffBytes,
-		IncrementalDiffStat:      prescreens.RedactSecretsInText(r.IncrementalDiffStat),
+		IncrementalDiffStat:      r.IncrementalDiffStat,
 		IncrementalDiffBytes:     r.IncrementalDiffBytes,
 		SecurityAuditEnabled:     r.SecurityAuditEnabled,
 		SecurityAuditRequired:    r.SecurityAuditRequired,
-		SecurityTriggers:         secOut,
+		SecurityTriggers:         r.SecurityTriggers,
 		PerformanceAuditEnabled:  r.PerformanceAuditEnabled,
 		PerformanceAuditRequired: r.PerformanceAuditRequired,
-		PerformanceDomains:       perfDomainsOut,
-		PerformanceTriggers:      perfOut,
-		InteractionRefs:          refsOut,
+		PerformanceDomains:       r.PerformanceDomains,
+		PerformanceTriggers:      r.PerformanceTriggers,
+		InteractionRefs:          r.InteractionRefs,
 		SpecialistRouting:        srOut,
 		LiveRepoContext:          r.LiveRepoContext,
-		TestResult:               testOut,
-		PrescreenFindings:        psOut,
+		TestResult:               r.TestResult,
+		PrescreenFindings:        r.PrescreenFindings,
 		ZeroChangeExit:           r.ZeroChangeExit,
-		BundlePath:               cloneStrPtr(r.BundlePath),
+		BundlePath:               r.BundlePath,
 		PreCommit:                r.PreCommit,
-		PriorFindings:            priorOut,
+		PriorFindings:            r.PriorFindings,
 		SimplifyEnabled:          r.SimplifyEnabled,
 		SimplifyRequired:         r.SimplifyRequired,
-		SimplifyTriggers:         simplifyTriggersOut,
+		SimplifyTriggers:         r.SimplifyTriggers,
 		SimplifyMode:             r.SimplifyMode,
-		SimplifyScope:            prescreens.RedactSecretsInText(r.SimplifyScope),
+		SimplifyScope:            r.SimplifyScope,
 		SimplifyScopePaths:       simplifyScopePathsOut,
 		OwnerCheckinRequired:     ownerCheckinOut,
 		SimplifyReport:           simplifyReportOut,
-	}
+	}.redactedCopy()
 }
 
 func redactFindingItem(item findings.FindingItem) findings.FindingItem {
@@ -582,7 +623,7 @@ func cloneAndRedactPriorFindings(src *PreCommitPriorFindings) *PreCommitPriorFin
 	return &PreCommitPriorFindings{
 		Exists:                  src.Exists,
 		StorageMode:             src.StorageMode,
-		File:                    src.File,
+		File:                    prescreens.RedactSecretsInText(src.File),
 		OpenCount:               src.OpenCount,
 		ClosedCount:             src.ClosedCount,
 		OpenFollowupCount:       src.OpenFollowupCount,
@@ -594,46 +635,17 @@ func cloneAndRedactPriorFindings(src *PreCommitPriorFindings) *PreCommitPriorFin
 }
 
 func redactTestRunResult(tr *TestRunResult) *TestRunResult {
-	cmd := make([]string, len(tr.Command))
-	for i, arg := range tr.Command {
-		cmd[i] = prescreens.SanitizeSubprocessErrorText(arg)
+	if tr == nil {
+		return nil
 	}
-	var ec *int
-	if tr.ExitCode != nil {
-		v := *tr.ExitCode
-		ec = &v
-	}
-	return &TestRunResult{
-		Command:       cmd,
-		ExitCode:      ec,
-		Passed:        tr.Passed,
-		TimedOut:      tr.TimedOut,
-		DurationSec:   tr.DurationSec,
-		OutputExcerpt: prescreens.SanitizeSubprocessErrorText(tr.OutputExcerpt),
-		Truncated:     tr.Truncated,
-	}
+	cp := tr.redactedCopy()
+	return &cp
 }
 
 func nonNilStrings(s []string) []string {
 	out := make([]string, len(s))
 	copy(out, s)
 	return out
-}
-
-func cloneStrPtr(p *string) *string {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func redactStrPtr(p *string) *string {
-	if p == nil {
-		return nil
-	}
-	v := prescreens.RedactSecretsInText(*p)
-	return &v
 }
 
 func cloneSecurityTriggers(src []skills.SecurityTrigger) []skills.SecurityTrigger {

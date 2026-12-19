@@ -220,15 +220,11 @@ func (r *TailorCacheCleanResult) RedactedCopy() TailorCacheCleanResult {
 			KeptDomains:    []string{},
 		}
 	}
-	var skipped []string
-	if len(r.Skipped) > 0 {
-		skipped = prescreens.RedactStringSlice(r.Skipped)
-	}
 	return TailorCacheCleanResult{
 		CacheDir:       prescreens.RedactSecretsInText(r.CacheDir),
 		RemovedDomains: prescreens.RedactStringSlice(r.RemovedDomains),
 		KeptDomains:    prescreens.RedactStringSlice(r.KeptDomains),
-		Skipped:        skipped,
+		Skipped:        redactOptionalStringSlice(r.Skipped),
 	}
 }
 

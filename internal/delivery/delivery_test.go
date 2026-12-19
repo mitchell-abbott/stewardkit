@@ -2383,4 +2383,95 @@ func TestDeliveryAndCleanupJSONMarshalingNoEscapeAndNonNilSlices(t *testing.T) {
 	if strings.Contains(sDeliv, `\u003c`) || strings.Contains(sDeliv, `\u0026`) || strings.Contains(sDeliv, tok) {
 		t.Fatalf("DeliveryJSONPayload.MarshalJSON escaped or leaked secret: %s", sDeliv)
 	}
+	// Verify non-mutation on caller structs.
+	if !strings.Contains(delivPayload.Repo, tok) || !strings.Contains(delivPayload.Checks[0].Detail, tok) {
+		t.Fatalf("DeliveryJSONPayload.MarshalJSON mutated caller struct")
+	}
+	if !strings.Contains(cleanRep.RepoRoot, tok) || !strings.Contains(cleanRep.Items[0].Detail, tok) {
+		t.Fatalf("CleanupReport.MarshalJSON mutated caller struct")
+	}
+}
+
+func TestCheckDeliveryExplicitNullOrEmptyHeadRefOidFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	home, repo := setupDeliveryRepo(t, "pull-request", "feat/head-oid-null")
+
+	originBare := filepath.Join(t.TempDir(), "origin.git")
+	if err := os.MkdirAll(originBare, 0o755); err != nil {
+		t.Fatalf("mkdir origin: %v", err)
+	}
+	runGitTest(t, originBare, "init", "--bare")
+	runGitTest(t, repo, "remote", "add", "origin", originBare)
+	runGitTest(t, repo, "push", "-u", "origin", "main")
+	runGitTest(t, repo, "push", "-u", "origin", "feat/head-oid-null")
+
+	makeRunner := func(payload map[string]any) GhRunner {
+		raw := mustJSON(t, payload)
+		return func(_ context.Context, _ []string, _ string) (*GhResult, error) {
+			return &GhResult{ExitCode: 0, Stdout: raw}, nil
+		}
+	}
+
+	basePayload := func() map[string]any {
+		return map[string]any{
+			"number":           88,
+			"state":            "OPEN",
+			"isDraft":          false,
+			"baseRefName":      "main",
+			"mergeStateStatus": "CLEAN",
+			"statusCheckRollup": []map[string]any{
+				{"__typename": "CheckRun", "name": "ci/test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+			},
+		}
+	}
+
+	failCases := []struct {
+		name string
+		val  any
+	}{
+		{name: "explicit_null", val: nil},
+		{name: "empty_string", val: ""},
+		{name: "whitespace_only", val: "   \t  "},
+		{name: "non_string_number", val: 12345},
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := basePayload()
+			p["headRefOid"] = tc.val
+			rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
+				HomeDir:     home,
+				DiskUsageFn: ampleDisk,
+				GhRunner:    makeRunner(p),
+			})
+			if err != nil {
+				t.Fatalf("CheckDelivery(%s) unexpected err: %v", tc.name, err)
+			}
+			if rep.OK {
+				t.Fatalf("%s: expected OK=false when headRefOid is malformed/empty, checks=%+v", tc.name, rep.Checks)
+			}
+			ci := checksByName(rep.Checks)["ci_checks"]
+			if ci.Status != checks.StatusFail || !strings.Contains(ci.Detail, "headRefOid") {
+				t.Fatalf("%s: expected ci_checks FAIL mentioning headRefOid, got %+v", tc.name, ci)
+			}
+		})
+	}
+
+	t.Run("omitted_key_preserves_fixture_compat", func(t *testing.T) {
+		p := basePayload() // headRefOid key omitted
+		rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+			GhRunner:    makeRunner(p),
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(omitted) unexpected err: %v", err)
+		}
+		if !rep.OK {
+			t.Fatalf("omitted headRefOid should remain compatible for legacy mock fixtures, checks=%+v", rep.Checks)
+		}
+		if ci := checksByName(rep.Checks)["ci_checks"]; ci.Status != checks.StatusPass {
+			t.Fatalf("expected ci_checks PASS when headRefOid key is omitted, got %+v", ci)
+		}
+	})
 }

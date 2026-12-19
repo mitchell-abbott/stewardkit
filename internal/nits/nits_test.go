@@ -2648,3 +2648,411 @@ func TestNitsJSONMarshalingNoEscapeAndNonNilSlices(t *testing.T) {
 		t.Fatalf("AddNitResult.MarshalJSON escaped or leaked secret: %s", sAdd)
 	}
 }
+
+func TestMalformedNitsRowsPreservedLosslesslyAcrossMutations(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+	t.Run("render_nits_file_round_trips_all_malformed_positions_losslessly", func(t *testing.T) {
+		md := strings.Join([]string{
+			"# Style Nits",                                  // line 1
+			"",                                              // line 2
+			"| Status | Location | Note |",                  // line 3
+			"| --- | --- | --- |",                           // line 4
+			"| `Open` | `leading.go:1` | broken | extra |",  // line 5 (before first valid row)
+			"| `Open` | `a.go:1` | First valid row. |",      // line 6
+			"| `Open` | `b.go:2` | missing closing pipe",    // line 7 (truncated row)
+			"interleaved non-pipe commentary inside table",  // line 8 (interleaved non-pipe)
+			"| `Open` | `c.go:3` | bad | unescaped | pipe |", // line 9 (extra unescaped pipes)
+			"| `Open` | `d.go:4` | Second valid row. |",     // line 10
+			"| `Open` | `trailing.go:5` |",                  // line 11 (truncated row at end)
+			"",                                              // line 12
+			"Footer paragraph stays intact.",                // line 13
+		}, "\n") + "\n"
+
+		nf := ParseNitsText(md, "/tmp/style.md", "docs/nits/style.md", "style")
+		if !nf.HasTable || len(nf.Rows) != 2 {
+			t.Fatalf("expected HasTable=true and 2 valid rows, got hasTable=%v rows=%d", nf.HasTable, len(nf.Rows))
+		}
+		wantMalformed := []int{5, 7, 8, 9, 11}
+		if len(nf.MalformedRows) != len(wantMalformed) {
+			t.Fatalf("MalformedRows = %v, want %v", nf.MalformedRows, wantMalformed)
+		}
+		for i, want := range wantMalformed {
+			if nf.MalformedRows[i] != want {
+				t.Fatalf("MalformedRows[%d] = %d, want %d", i, nf.MalformedRows[i], want)
+			}
+		}
+		if len(nf.RawTableLines) != len(wantMalformed) {
+			t.Fatalf("RawTableLines len = %d, want %d", len(nf.RawTableLines), len(wantMalformed))
+		}
+		if got := RenderNitsFile(nf, false); got != md {
+			t.Fatalf("RenderNitsFile round-trip dropped or reordered lines:\ngot:\n%s\nwant:\n%s", got, md)
+		}
+
+		// Upgrading 3-column to 4-column still preserves every malformed/interleaved line in relative order.
+		upgraded := RenderNitsFile(nf, true)
+		wantUpgraded := strings.Join([]string{
+			"# Style Nits",
+			"",
+			"| Status | Issue | Location | Note |",
+			"| --- | --- | --- | --- |",
+			"| `Open` | `leading.go:1` | broken | extra |",
+			"| `Open` |  | `a.go:1` | First valid row. |",
+			"| `Open` | `b.go:2` | missing closing pipe",
+			"interleaved non-pipe commentary inside table",
+			"| `Open` | `c.go:3` | bad | unescaped | pipe |",
+			"| `Open` |  | `d.go:4` | Second valid row. |",
+			"| `Open` | `trailing.go:5` |",
+			"",
+			"Footer paragraph stays intact.",
+		}, "\n") + "\n"
+		if upgraded != wantUpgraded {
+			t.Fatalf("RenderNitsFile 3->4 upgrade mismatch:\ngot:\n%s\nwant:\n%s", upgraded, wantUpgraded)
+		}
+
+		// Table containing ONLY malformed rows (0 valid rows) must also round-trip losslessly.
+		onlyMalformed := strings.Join([]string{
+			"# Only Malformed",
+			"| Status | Location | Note |",
+			"| --- | --- | --- |",
+			"| `Open` | `only.go:1` | truncated",
+			"interleaved prose",
+			"| `Open` | `only.go:2` | extra | pipe |",
+		}, "\n") + "\n"
+		nfOnly := ParseNitsText(onlyMalformed, "/tmp/only.md", "docs/nits/only.md", "style")
+		if !nfOnly.HasTable || len(nfOnly.Rows) != 0 || len(nfOnly.MalformedRows) != 3 {
+			t.Fatalf("unexpected only-malformed parse: hasTable=%v rows=%d malformed=%v", nfOnly.HasTable, len(nfOnly.Rows), nfOnly.MalformedRows)
+		}
+		if got := RenderNitsFile(nfOnly, false); got != onlyMalformed {
+			t.Fatalf("only-malformed round-trip mismatch:\ngot:\n%s\nwant:\n%s", got, onlyMalformed)
+		}
+	})
+
+	t.Run("add_nit_preserves_malformed_and_interleaved_lines", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(home, 0o755)
+		repo := filepath.Join(tmp, "repo")
+		nitsDir := filepath.Join(repo, "docs", "nits")
+		if err := os.MkdirAll(nitsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+
+		initial := strings.Join([]string{
+			"# Style Nits",                                 // 1
+			"",                                             // 2
+			"| Status | Location | Note |",                 // 3
+			"| --- | --- | --- |",                          // 4
+			"| `Open` | `a.go:1` | Valid first. |",         // 5
+			"| `Open` | `b.go:2` | bad | unescaped |",      // 6
+			"interleaved non-pipe line",                    // 7
+			"| `Open` | `c.go:3` | truncated missing pipe", // 8
+			"| `Open` | `d.go:4` | Valid second. |",        // 9
+			"| `Open` | `e.go:5` |",                        // 10
+			"",                                             // 11
+			"Trailing footer.",                             // 12
+		}, "\n") + "\n"
+		stylePath := filepath.Join(nitsDir, "style.md")
+		if err := os.WriteFile(stylePath, []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 3-column append without issue.
+		if _, err := AddNit(ctx, repo, AddNitOptions{
+			Category: "style",
+			Location: "f.go:6",
+			Note:     "Newly appended nit.",
+			Branch:   strPtr("feat/lossless"),
+			HomeDir:  home,
+			Now:      &fixedNow,
+		}); err != nil {
+			t.Fatalf("AddNit 3-col: %v", err)
+		}
+		afterAdd1Bytes, err := os.ReadFile(stylePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterAdd1 := string(afterAdd1Bytes)
+		wantAfterAdd1 := strings.Join([]string{
+			"# Style Nits",
+			"",
+			"| Status | Location | Note |",
+			"| --- | --- | --- |",
+			"| `Open` | `a.go:1` | Valid first. |",
+			"| `Open` | `b.go:2` | bad | unescaped |",
+			"interleaved non-pipe line",
+			"| `Open` | `c.go:3` | truncated missing pipe",
+			"| `Open` | `d.go:4` | Valid second. |",
+			"| `Open` | `e.go:5` |",
+			"| `Open` | `f.go:6` | Newly appended nit. (feat/lossless, logged Dec 18, 2026, 12:00 UTC) |",
+			"",
+			"Trailing footer.",
+		}, "\n") + "\n"
+		if afterAdd1 != wantAfterAdd1 {
+			t.Fatalf("AddNit 3-col corrupted malformed lines:\ngot:\n%s\nwant:\n%s", afterAdd1, wantAfterAdd1)
+		}
+
+		// Re-parse verifies MalformedRows still report exact 1-based line numbers.
+		reparsed := ParseNitsText(afterAdd1, stylePath, "docs/nits/style.md", "style")
+		wantMalformed := []int{6, 7, 8, 10}
+		if len(reparsed.Rows) != 3 || len(reparsed.MalformedRows) != len(wantMalformed) {
+			t.Fatalf("reparsed rows=%d malformed=%v, want 3 / %v", len(reparsed.Rows), reparsed.MalformedRows, wantMalformed)
+		}
+		for i, want := range wantMalformed {
+			if reparsed.MalformedRows[i] != want {
+				t.Fatalf("reparsed MalformedRows[%d] = %d, want %d", i, reparsed.MalformedRows[i], want)
+			}
+		}
+
+		// Append with Issue upgrades 3-col -> 4-col and still preserves every malformed line verbatim.
+		if _, err := AddNit(ctx, repo, AddNitOptions{
+			Category: "style",
+			Location: "g.go:7",
+			Note:     "Issue-linked nit.",
+			Issue:    "#99",
+			Branch:   strPtr("feat/lossless"),
+			HomeDir:  home,
+			Now:      &fixedNow,
+		}); err != nil {
+			t.Fatalf("AddNit 4-col upgrade: %v", err)
+		}
+		afterAdd2Bytes, err := os.ReadFile(stylePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterAdd2 := string(afterAdd2Bytes)
+		for _, mustKeep := range []string{
+			"| Status | Issue | Location | Note |",
+			"| `Open` | `b.go:2` | bad | unescaped |",
+			"interleaved non-pipe line",
+			"| `Open` | `c.go:3` | truncated missing pipe",
+			"| `Open` | `e.go:5` |",
+			"| `Open` | #99 | `g.go:7` | Issue-linked nit. (feat/lossless, logged Dec 18, 2026, 12:00 UTC) |",
+			"Trailing footer.",
+		} {
+			if !strings.Contains(afterAdd2, mustKeep) {
+				t.Fatalf("AddNit 4-col upgrade lost %q:\n%s", mustKeep, afterAdd2)
+			}
+		}
+	})
+
+	t.Run("archive_nits_preserves_malformed_lines_in_relative_order_even_when_rows_archived", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(home, 0o755)
+		repo := filepath.Join(tmp, "repo")
+		nitsDir := filepath.Join(repo, "docs", "nits")
+		if err := os.MkdirAll(filepath.Join(nitsDir, "archive"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+
+		activeMD := strings.Join([]string{
+			"# Coverage Nits",
+			"",
+			"| Status | Location | Note |",
+			"| --- | --- | --- |",
+			"| `Open` | `m0.go:0` | malformed before resolved | extra |",
+			"| `Resolved` | `r1.go:1` | Resolved before open. |",
+			"interleaved non-pipe between resolved and open",
+			"| `Open` | `keep.go:2` | Surviving open row. |",
+			"| `Open` | `m2.go:3` | truncated between open and closed",
+			"| `Closed (by design)` | `c1.go:4` | Closed at bottom. |",
+			"| `Open` | `m3.go:5` |",
+			"",
+			"Active footer.",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(nitsDir, "coverage.md"), []byte(activeMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Also seed an existing archive file with a malformed line to verify append preserves it too.
+		existingArchiveMD := strings.Join([]string{
+			"# Archived Coverage Nits",
+			"",
+			"| Status | Location | Note |",
+			"| --- | --- | --- |",
+			"| `Resolved` | `old.go:1` | Older archived nit. |",
+			"| `Resolved` | `old_bad.go:2` | extra | pipe |",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(nitsDir, "archive", "coverage.md"), []byte(existingArchiveMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Second category where ALL valid rows are archived out, leaving only malformed lines.
+		allArchivedMD := strings.Join([]string{
+			"# DX Nits",
+			"",
+			"| Status | Location | Note |",
+			"| --- | --- | --- |",
+			"| `Resolved` | `done.go:1` | Only valid row is resolved. |",
+			"stray non-pipe kept after all rows archived",
+			"| `Open` | `bad.go:2` | unescaped | pipe |",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(nitsDir, "dx.md"), []byte(allArchivedMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := ArchiveNits(ctx, repo, ArchiveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ArchiveNits: %v", err)
+		}
+		if res.ArchivedCount != 3 || res.OpenRemaining != 1 {
+			t.Fatalf("unexpected archive counts: %+v", res)
+		}
+
+		gotActiveBytes, err := os.ReadFile(filepath.Join(nitsDir, "coverage.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantActive := strings.Join([]string{
+			"# Coverage Nits",
+			"",
+			"| Status | Location | Note |",
+			"| --- | --- | --- |",
+			"| `Open` | `m0.go:0` | malformed before resolved | extra |",
+			"interleaved non-pipe between resolved and open",
+			"| `Open` | `keep.go:2` | Surviving open row. |",
+			"| `Open` | `m2.go:3` | truncated between open and closed",
+			"| `Open` | `m3.go:5` |",
+			"",
+			"Active footer.",
+		}, "\n") + "\n"
+		if string(gotActiveBytes) != wantActive {
+			t.Fatalf("ArchiveNits active file mismatch:\ngot:\n%s\nwant:\n%s", string(gotActiveBytes), wantActive)
+		}
+
+		gotArchBytes, err := os.ReadFile(filepath.Join(nitsDir, "archive", "coverage.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantArch := strings.Join([]string{
+			"# Archived Coverage Nits",
+			"",
+			"| Status | Location | Note |",
+			"| --- | --- | --- |",
+			"| `Resolved` | `old.go:1` | Older archived nit. |",
+			"| `Resolved` | `old_bad.go:2` | extra | pipe |",
+			"| `Resolved` | `r1.go:1` | Resolved before open. |",
+			"| `Closed (by design)` | `c1.go:4` | Closed at bottom. |",
+		}, "\n") + "\n"
+		if string(gotArchBytes) != wantArch {
+			t.Fatalf("ArchiveNits archive file lost malformed line:\ngot:\n%s\nwant:\n%s", string(gotArchBytes), wantArch)
+		}
+
+		gotDXBytes, err := os.ReadFile(filepath.Join(nitsDir, "dx.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantDX := strings.Join([]string{
+			"# DX Nits",
+			"",
+			"| Status | Location | Note |",
+			"| --- | --- | --- |",
+			"stray non-pipe kept after all rows archived",
+			"| `Open` | `bad.go:2` | unescaped | pipe |",
+		}, "\n") + "\n"
+		if string(gotDXBytes) != wantDX {
+			t.Fatalf("ArchiveNits all-archived file dropped malformed lines:\ngot:\n%s\nwant:\n%s", string(gotDXBytes), wantDX)
+		}
+	})
+
+	t.Run("sync_nits_github_flush_preserves_malformed_and_interleaved_lines", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(home, 0o755)
+		repo := filepath.Join(tmp, "repo")
+		nitsDir := filepath.Join(repo, "docs", "nits")
+		if err := os.MkdirAll(nitsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+
+		syncMD := strings.Join([]string{
+			"# Style Nits",
+			"",
+			"| Status | Location | Note |",
+			"| --- | --- | --- |",
+			"| `Open` | `a.go:1` | First sync row. |",
+			"| `Open` | `bad1.go:2` | unescaped | pipe |",
+			"interleaved non-pipe text",
+			"| `Open` | `bad2.go:3` | truncated missing closing pipe",
+			"| `Open` | `b.go:4` | Second sync row. |",
+			"| `Open` | `bad3.go:5` |",
+			"",
+			"Sync footer.",
+		}, "\n") + "\n"
+		stylePath := filepath.Join(nitsDir, "style.md")
+		if err := os.WriteFile(stylePath, []byte(syncMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		gh := &fakeGH{
+			nextNum: 200,
+			labels:  map[string]bool{"nit": true, "nit:style": true},
+			issues:  map[int]*fakeIssue{},
+		}
+		res, err := SyncNitsGitHub(ctx, repo, SyncGitHubOptions{
+			Runner:  gh.run,
+			HomeDir: home,
+		})
+		if err != nil {
+			t.Fatalf("SyncNitsGitHub: %v", err)
+		}
+		if len(res.Created) != 2 || len(res.FilesUpdated) != 1 {
+			t.Fatalf("unexpected sync result: %+v", res)
+		}
+
+		gotBytes, err := os.ReadFile(stylePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantSynced := strings.Join([]string{
+			"# Style Nits",
+			"",
+			"| Status | Issue | Location | Note |",
+			"| --- | --- | --- | --- |",
+			"| `Open` | #200 | `a.go:1` | First sync row. |",
+			"| `Open` | `bad1.go:2` | unescaped | pipe |",
+			"interleaved non-pipe text",
+			"| `Open` | `bad2.go:3` | truncated missing closing pipe",
+			"| `Open` | #201 | `b.go:4` | Second sync row. |",
+			"| `Open` | `bad3.go:5` |",
+			"",
+			"Sync footer.",
+		}, "\n") + "\n"
+		if string(gotBytes) != wantSynced {
+			t.Fatalf("SyncNitsGitHub flushFile dropped or reordered malformed lines:\ngot:\n%s\nwant:\n%s", string(gotBytes), wantSynced)
+		}
+	})
+
+	t.Run("nits_file_json_marshals_non_nil_raw_table_lines_redacted_and_unescaped", func(t *testing.T) {
+		rawZero, err := json.Marshal(NitsFile{})
+		if err != nil {
+			t.Fatalf("json.Marshal(NitsFile{}): %v", err)
+		}
+		if !strings.Contains(string(rawZero), `"RawTableLines":[]`) {
+			t.Fatalf("NitsFile{} did not serialize RawTableLines as []: %s", string(rawZero))
+		}
+
+		tok := "ghp_" + strings.Repeat("R4wL1n3S", 4) + "9876"
+		nf := NitsFile{
+			RawTableLines: []RawTableLine{
+				{AfterRowIndex: 1, Line: "| <script>&> | token=" + tok + " |"},
+			},
+		}
+		rawPop, err := nf.MarshalJSON()
+		if err != nil {
+			t.Fatalf("nf.MarshalJSON(): %v", err)
+		}
+		sPop := string(rawPop)
+		if strings.Contains(sPop, tok) {
+			t.Fatalf("NitsFile.MarshalJSON leaked secret in RawTableLines: %s", sPop)
+		}
+		if strings.Contains(sPop, `\u003c`) || strings.Contains(sPop, `\u003e`) || strings.Contains(sPop, `\u0026`) {
+			t.Fatalf("NitsFile.MarshalJSON HTML-escaped RawTableLines: %s", sPop)
+		}
+	})
+}

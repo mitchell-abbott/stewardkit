@@ -169,20 +169,8 @@ func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 		}
 	}
 
-	var baseRefCopy *string
-	if r.BaseRef != nil {
-		v := prescreens.RedactSecretsInText(*r.BaseRef)
-		baseRefCopy = &v
-	}
-
-	checksOut := make([]checks.CheckResult, len(r.Checks))
-	for i, c := range r.Checks {
-		c.Name = prescreens.RedactSecretsInText(c.Name)
-		c.Status = prescreens.RedactSecretsInText(c.Status)
-		c.Detail = prescreens.RedactSecretsInText(c.Detail)
-		checksOut[i] = c
-	}
-
+	baseRefCopy := prescreens.RedactStringPtr(r.BaseRef)
+	checksOut := prescreens.RedactCheckResults(r.Checks)
 	protOut := prescreens.RedactStringSlice(r.ProtectedViolations)
 
 	docReadersOut := make([]testparsers.DocReaderFinding, len(r.DocReaders))
@@ -220,18 +208,7 @@ func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 		specFreshOut[i] = rv
 	}
 
-	psOut := make([]prescreens.PrescreenFinding, len(r.PrescreenFindings))
-	for i, pf := range r.PrescreenFindings {
-		if pf.Line != nil {
-			ln := *pf.Line
-			pf.Line = &ln
-		}
-		pf.Path = prescreens.RedactSecretsInText(pf.Path)
-		pf.Summary = prescreens.RedactSecretsInText(pf.Summary)
-		pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)
-		psOut[i] = pf
-	}
-
+	psOut := prescreens.RedactPrescreenFindings(r.PrescreenFindings)
 	parseErrOut := prescreens.RedactStringSlice(r.ParseErrors)
 
 	return CheckBarReport{

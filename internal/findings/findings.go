@@ -1526,9 +1526,14 @@ func clearActiveBranchRows(lines []string) ([]string, int) {
 		return lines, 0
 	}
 
+	type tableEdit struct {
+		table    *mdTable
+		keptRows [][]string
+	}
+	edits := make([]tableEdit, 0, len(tables))
 	clearedCount := 0
-	for i := len(tables) - 1; i >= 0; i-- {
-		table := tables[i]
+	deltaLines := 0
+	for _, table := range tables {
 		triageCol := colIndex(table.headerCells, []string{"triage"})
 		statusCol := colIndex(table.headerCells, []string{"status"})
 		if statusCol < 0 {
@@ -1559,9 +1564,28 @@ func clearActiveBranchRows(lines []string) ([]string, int) {
 		if len(keptRows) == 0 {
 			keptRows = [][]string{makePlaceholderRowForTable(table.headerCells)}
 		}
-		lines = replaceTableRows(lines, table, keptRows)
+		deltaLines += len(keptRows) - (table.endIdx - (table.sepIdx + 1))
+		edits = append(edits, tableEdit{table: table, keptRows: keptRows})
 	}
-	return lines, clearedCount
+	if len(edits) == 0 {
+		return lines, 0
+	}
+
+	outCap := len(lines) + deltaLines
+	if outCap < 0 {
+		outCap = 0
+	}
+	out := make([]string, 0, outCap)
+	cursor := 0
+	for _, edit := range edits {
+		out = append(out, lines[cursor:edit.table.sepIdx+1]...)
+		for _, r := range edit.keptRows {
+			out = append(out, nits.FormatMDTableRow(r))
+		}
+		cursor = edit.table.endIdx
+	}
+	out = append(out, lines[cursor:]...)
+	return out, clearedCount
 }
 
 // CompleteBranch records branch completion with timestamp, optional merge commit SHA,

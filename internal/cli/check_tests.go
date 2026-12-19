@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/testparity"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
@@ -44,6 +45,15 @@ func passOrFail(ok bool) string {
 		return "PASS"
 	}
 	return "FAIL"
+}
+
+func redactMissingByFile(raw map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(raw))
+	for k, vals := range raw {
+		rk := prescreens.RedactSecretsInText(k)
+		out[rk] = append(out[rk], prescreens.RedactStringSlice(vals)...)
+	}
+	return out
 }
 
 func (a *App) newCheckTestsCommand() *cobra.Command {
@@ -143,27 +153,28 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 				if drErr != nil {
 					return a.emitError("check-tests", drErr, asJSON)
 				}
-				ok := len(docReaders) == 0 && len(parseErrors) == 0
+				redactedDR := (&testparity.TestParityReport{
+					DocReaders:  docReaders,
+					ParseErrors: parseErrors,
+				}).RedactedCopy()
+				ok := len(redactedDR.DocReaders) == 0 && len(redactedDR.ParseErrors) == 0
 				if asJSON {
-					if docReaders == nil {
-						docReaders = []testparsers.DocReaderFinding{}
-					}
 					return a.emitCommandJSONStatus("check-tests", checkTestsDocReadersJSONPayload{
 						OK:          ok,
 						Mode:        "doc-readers-only",
-						Repo:        repo,
-						DocReaders:  docReaders,
-						ParseErrors: nonNilStrings(parseErrors),
+						Repo:        prescreens.RedactSecretsInText(repo),
+						DocReaders:  redactedDR.DocReaders,
+						ParseErrors: redactedDR.ParseErrors,
 					}, ok)
 				}
 
-				summary := fmt.Sprintf("doc_readers=%d parse_errors=%d", len(docReaders), len(parseErrors))
-				rows := make([][3]string, 0, 1+len(parseErrors)+len(docReaders))
+				summary := fmt.Sprintf("doc_readers=%d parse_errors=%d", len(redactedDR.DocReaders), len(redactedDR.ParseErrors))
+				rows := make([][3]string, 0, 1+len(redactedDR.ParseErrors)+len(redactedDR.DocReaders))
 				rows = append(rows, [3]string{passOrFail(ok), "doc_readers", summary})
-				for _, errMsg := range parseErrors {
+				for _, errMsg := range redactedDR.ParseErrors {
 					rows = append(rows, [3]string{"FAIL", "parse_error", errMsg})
 				}
-				for _, dr := range docReaders {
+				for _, dr := range redactedDR.DocReaders {
 					rows = append(rows, [3]string{
 						"FAIL",
 						"doc_reader",
@@ -188,46 +199,48 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 				return a.emitError("check-tests", err, asJSON)
 			}
 
+			redacted := report.RedactedCopy()
+
 			if asJSON {
 				payload := checkTestsJSONPayload{
-					OK:                   report.OK(),
-					Repo:                 repo,
-					TestsDoc:             docsTests,
-					Discovered:           report.DiscoveredCount,
-					Documented:           report.DocumentedCount,
-					Missing:              report.Missing,
-					Extra:                report.Extra,
-					WrongSection:         report.WrongSection,
-					Duplicates:           report.Duplicates,
-					DocReaders:           report.DocReaders,
-					ParseErrors:          report.ParseErrors,
-					UnsupportedTestFiles: report.UnsupportedTestFiles,
+					OK:                   redacted.OK(),
+					Repo:                 prescreens.RedactSecretsInText(repo),
+					TestsDoc:             prescreens.RedactSecretsInText(docsTests),
+					Discovered:           redacted.DiscoveredCount,
+					Documented:           redacted.DocumentedCount,
+					Missing:              redacted.Missing,
+					Extra:                redacted.Extra,
+					WrongSection:         redacted.WrongSection,
+					Duplicates:           redacted.Duplicates,
+					DocReaders:           redacted.DocReaders,
+					ParseErrors:          redacted.ParseErrors,
+					UnsupportedTestFiles: redacted.UnsupportedTestFiles,
 				}
 				if scaffold {
-					missingByFile := testparity.GroupMissingTestsByFile(report)
-					stubs := testparity.RenderMissingTestStubsFromGroups(missingByFile)
+					missingByFile := redactMissingByFile(testparity.GroupMissingTestsByFile(report))
+					stubs := prescreens.RedactSecretsInText(testparity.RenderMissingTestStubsFromGroups(missingByFile))
 					payload.ScaffoldMarkdown = &stubs
 					payload.MissingByFile = &missingByFile
-					ok := report.OK()
+					ok := redacted.OK()
 					if stubs != "" {
-						ok = len(report.ParseErrors) == 0 && len(report.DocReaders) == 0
+						ok = len(redacted.ParseErrors) == 0 && len(redacted.DocReaders) == 0
 					}
 					return a.emitCommandJSONStatus("check-tests", payload, ok)
 				}
 
-				return a.emitCommandJSONStatus("check-tests", payload, report.OK())
+				return a.emitCommandJSONStatus("check-tests", payload, redacted.OK())
 			}
 
 			if scaffold {
-				missingByFile := testparity.GroupMissingTestsByFile(report)
-				stubs := testparity.RenderMissingTestStubsFromGroups(missingByFile)
+				missingByFile := redactMissingByFile(testparity.GroupMissingTestsByFile(report))
+				stubs := prescreens.RedactSecretsInText(testparity.RenderMissingTestStubsFromGroups(missingByFile))
 				if stubs != "" {
 					fmt.Fprint(a.Stdout, sanitizeMultilineTerminalText(stubs))
-					if len(report.ParseErrors) > 0 || len(report.DocReaders) > 0 {
+					if len(redacted.ParseErrors) > 0 || len(redacted.DocReaders) > 0 {
 						errSummary := sanitizeTerminalText(fmt.Sprintf(
 							"check-tests --scaffold completed with errors: parse_errors=%d doc_readers=%d",
-							len(report.ParseErrors),
-							len(report.DocReaders),
+							len(redacted.ParseErrors),
+							len(redacted.DocReaders),
 						))
 						fmt.Fprintln(a.Stderr, errSummary)
 						return &exitError{code: 1, reported: true}
@@ -235,14 +248,14 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 					return nil
 				}
 				printTable(a.Stdout, [][3]string{{"INFO", "scaffold", "no missing tests to scaffold"}})
-				if !report.OK() {
+				if !redacted.OK() {
 					errSummary := sanitizeTerminalText(fmt.Sprintf(
 						"check-tests --scaffold found non-missing parity issues: extra=%d wrong_section=%d duplicates=%d doc_readers=%d parse_errors=%d",
-						len(report.Extra),
-						len(report.WrongSection),
-						len(report.Duplicates),
-						len(report.DocReaders),
-						len(report.ParseErrors),
+						len(redacted.Extra),
+						len(redacted.WrongSection),
+						len(redacted.Duplicates),
+						len(redacted.DocReaders),
+						len(redacted.ParseErrors),
 					))
 					fmt.Fprintln(a.Stderr, errSummary)
 					return &exitError{code: 1, reported: true}
@@ -252,45 +265,45 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 
 			summary := fmt.Sprintf(
 				"discovered=%d documented=%d missing=%d extra=%d wrong_section=%d duplicates=%d doc_readers=%d parse_errors=%d",
-				report.DiscoveredCount,
-				report.DocumentedCount,
-				len(report.Missing),
-				len(report.Extra),
-				len(report.WrongSection),
-				len(report.Duplicates),
-				len(report.DocReaders),
-				len(report.ParseErrors),
+				redacted.DiscoveredCount,
+				redacted.DocumentedCount,
+				len(redacted.Missing),
+				len(redacted.Extra),
+				len(redacted.WrongSection),
+				len(redacted.Duplicates),
+				len(redacted.DocReaders),
+				len(redacted.ParseErrors),
 			)
-			rows := make([][3]string, 0, 2+len(report.ParseErrors)+len(report.Missing)+len(report.Extra)+len(report.WrongSection)+len(report.Duplicates)+len(report.DocReaders))
-			rows = append(rows, [3]string{passOrFail(report.OK()), "tests_parity", summary})
-			for _, errMsg := range report.ParseErrors {
+			rows := make([][3]string, 0, 2+len(redacted.ParseErrors)+len(redacted.Missing)+len(redacted.Extra)+len(redacted.WrongSection)+len(redacted.Duplicates)+len(redacted.DocReaders))
+			rows = append(rows, [3]string{passOrFail(redacted.OK()), "tests_parity", summary})
+			for _, errMsg := range redacted.ParseErrors {
 				rows = append(rows, [3]string{"FAIL", "parse_error", errMsg})
 			}
-			for _, item := range report.Missing {
+			for _, item := range redacted.Missing {
 				rows = append(rows, [3]string{"FAIL", "missing", item})
 			}
-			for _, item := range report.Extra {
+			for _, item := range redacted.Extra {
 				rows = append(rows, [3]string{"FAIL", "extra", item})
 			}
-			for _, ws := range report.WrongSection {
+			for _, ws := range redacted.WrongSection {
 				rows = append(rows, [3]string{
 					"FAIL",
 					"wrong_section",
 					fmt.Sprintf("%s: code=%s, doc=%s (line %d)", ws.Name, ws.ActualFile, ws.DocumentedFile, ws.DocLine),
 				})
 			}
-			for _, dup := range report.Duplicates {
+			for _, dup := range redacted.Duplicates {
 				rows = append(rows, [3]string{"FAIL", "duplicate", dup})
 			}
-			for _, dr := range report.DocReaders {
+			for _, dr := range redacted.DocReaders {
 				rows = append(rows, [3]string{
 					"FAIL",
 					"doc_reader",
 					fmt.Sprintf("%s::%s (line %d, %s) reads %s", dr.File, dr.TestName, dr.Line, dr.Language, dr.DocRef),
 				})
 			}
-			if report.DiscoveredCount == 0 && len(report.UnsupportedTestFiles) > 0 {
-				sampleSlice := report.UnsupportedTestFiles
+			if redacted.DiscoveredCount == 0 && len(redacted.UnsupportedTestFiles) > 0 {
+				sampleSlice := redacted.UnsupportedTestFiles
 				if len(sampleSlice) > 3 {
 					sampleSlice = sampleSlice[:3]
 				}
@@ -300,14 +313,14 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 					"unsupported_lang",
 					fmt.Sprintf(
 						"0 supported tests discovered, but %d unsupported test file(s) found (%s); check-tests currently parses %s (disable parity checks via bar.require_tests_doc_parity = false)",
-						len(report.UnsupportedTestFiles),
+						len(redacted.UnsupportedTestFiles),
 						sample,
 						testparsers.SupportedLanguageSummary(),
 					),
 				})
 			}
 			printTable(a.Stdout, rows)
-			return statusExitError(report.OK())
+			return statusExitError(redacted.OK())
 		},
 	}
 

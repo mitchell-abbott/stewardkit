@@ -3,17 +3,20 @@ package cli_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
@@ -45,11 +48,52 @@ func repoRootForContractTest(t *testing.T) string {
 	return root
 }
 
-func collectNonTestGoFiles(t *testing.T, roots ...string) []string {
+type parsedRepoGoFile struct {
+	absPath string
+	relPath string
+	topDir  string
+	pkgDir  string
+	imports map[string]string
+	parsed  *ast.File
+}
+
+type repoNonTestASTSnapshot struct {
+	root  string
+	fset  *token.FileSet
+	files []parsedRepoGoFile
+	err   error
+}
+
+var (
+	repoNonTestASTOnce          sync.Once
+	repoNonTestASTSnapshotCache *repoNonTestASTSnapshot
+)
+
+// loadRepoNonTestASTSnapshot walks and parses all non-test Go files under cmd/,
+// internal/, and tools/ once per test binary execution and returns a read-only
+// shared snapshot safe for concurrent AST contract subtests.
+func loadRepoNonTestASTSnapshot(t *testing.T, root string) *repoNonTestASTSnapshot {
 	t.Helper()
-	var files []string
-	for _, root := range roots {
-		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+	cleanRoot := filepath.Clean(root)
+	repoNonTestASTOnce.Do(func() {
+		repoNonTestASTSnapshotCache = buildRepoNonTestASTSnapshot(cleanRoot)
+	})
+	snap := repoNonTestASTSnapshotCache
+	if snap.err != nil {
+		t.Fatalf("load repo non-test Go AST snapshot (%s): %v", cleanRoot, snap.err)
+	}
+	if snap.root != cleanRoot {
+		t.Fatalf("repo non-test Go AST snapshot cached for %q, requested %q", snap.root, cleanRoot)
+	}
+	return snap
+}
+
+func buildRepoNonTestASTSnapshot(root string) *repoNonTestASTSnapshot {
+	topDirs := []string{"cmd", "internal", "tools"}
+	var absFiles []string
+	for _, top := range topDirs {
+		dir := filepath.Join(root, top)
+		err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
@@ -60,16 +104,79 @@ func collectNonTestGoFiles(t *testing.T, roots ...string) []string {
 				return nil
 			}
 			if strings.HasSuffix(d.Name(), ".go") && !strings.HasSuffix(d.Name(), "_test.go") {
-				files = append(files, p)
+				absFiles = append(absFiles, p)
 			}
 			return nil
 		})
 		if err != nil {
-			t.Fatalf("walk %s: %v", root, err)
+			return &repoNonTestASTSnapshot{root: root, err: fmt.Errorf("walk %s: %w", dir, err)}
 		}
 	}
-	sort.Strings(files)
-	return files
+	sort.Strings(absFiles)
+
+	fset := token.NewFileSet()
+	parsedFiles := make([]parsedRepoGoFile, 0, len(absFiles))
+	for _, absPath := range absFiles {
+		parsed, err := parser.ParseFile(fset, absPath, nil, 0)
+		if err != nil {
+			return &repoNonTestASTSnapshot{root: root, err: fmt.Errorf("parse %s: %w", absPath, err)}
+		}
+		relPath := relSlashPath(root, absPath)
+		topDir, _, _ := strings.Cut(relPath, "/")
+		parsedFiles = append(parsedFiles, parsedRepoGoFile{
+			absPath: absPath,
+			relPath: relPath,
+			topDir:  topDir,
+			pkgDir:  path.Dir(relPath),
+			imports: importAliasMap(parsed),
+			parsed:  parsed,
+		})
+	}
+	return &repoNonTestASTSnapshot{
+		root:  root,
+		fset:  fset,
+		files: parsedFiles,
+	}
+}
+
+func (s *repoNonTestASTSnapshot) filesInTopDirs(topDirs ...string) []parsedRepoGoFile {
+	want := make(map[string]bool, len(topDirs))
+	for _, d := range topDirs {
+		want[d] = true
+	}
+	out := make([]parsedRepoGoFile, 0, len(s.files))
+	for _, f := range s.files {
+		if want[f.topDir] {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func (s *repoNonTestASTSnapshot) filesInSubtrees(relPrefixes ...string) []parsedRepoGoFile {
+	out := make([]parsedRepoGoFile, 0, len(s.files))
+	for _, f := range s.files {
+		for _, p := range relPrefixes {
+			if f.pkgDir == p || strings.HasPrefix(f.pkgDir, p+"/") {
+				out = append(out, f)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (s *repoNonTestASTSnapshot) filesByPkgDir() ([]string, map[string][]parsedRepoGoFile) {
+	byDir := make(map[string][]parsedRepoGoFile)
+	for _, f := range s.files {
+		byDir[f.pkgDir] = append(byDir[f.pkgDir], f)
+	}
+	dirs := make([]string, 0, len(byDir))
+	for d := range byDir {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+	return dirs, byDir
 }
 
 func relSlashPath(root, file string) string {
@@ -375,11 +482,11 @@ func hasConfigPtrParam(params *ast.FieldList) bool {
 	return false
 }
 
-func collectConfigStructTypes(files []*ast.File) map[string]bool {
+func collectConfigStructTypes(files []parsedRepoGoFile) map[string]bool {
 	direct := make(map[string]bool)
 	structFields := make(map[string][]string)
-	for _, f := range files {
-		for _, decl := range f.Decls {
+	for _, file := range files {
+		for _, decl := range file.parsed.Decls {
 			gd, ok := decl.(*ast.GenDecl)
 			if !ok || gd.Tok != token.TYPE {
 				continue
@@ -518,39 +625,6 @@ func isSubprocessStderrSanitizer(fnName string, verifiedLocalWrappers map[string
 		return true
 	}
 	return verifiedLocalWrappers[fnName]
-}
-
-func exprContainsSubprocessStderr(expr ast.Expr, tainted map[string]bool) bool {
-	if expr == nil {
-		return false
-	}
-	found := false
-	ast.Inspect(expr, func(n ast.Node) bool {
-		if found {
-			return false
-		}
-		switch x := n.(type) {
-		case *ast.SelectorExpr:
-			if x.Sel.Name == "Stderr" {
-				// Ignore os.Stderr, a.Stderr, app.Stderr, cmd.Stderr.
-				if id, ok := x.X.(*ast.Ident); ok {
-					switch id.Name {
-					case "os", "a", "app", "cmd":
-						return false
-					}
-				}
-				found = true
-				return false
-			}
-		case *ast.Ident:
-			if tainted[x.Name] {
-				found = true
-				return false
-			}
-		}
-		return true
-	})
-	return found
 }
 
 func exprIsWrappedByStderrSanitizer(expr ast.Expr, verifiedLocalWrappers map[string]bool) bool {
@@ -783,18 +857,17 @@ func isPlusOneExpr(expr ast.Expr) bool {
 func TestSecurityAndGitInvariantsContract(t *testing.T) {
 	t.Parallel()
 	root := repoRootForContractTest(t)
+	snap := loadRepoNonTestASTSnapshot(t, root)
+	fset := snap.fset
 
 	t.Run("NoPorcelainGitShowWithoutNoTextconv", func(t *testing.T) {
-		files := collectNonTestGoFiles(t, filepath.Join(root, "internal"), filepath.Join(root, "tools"))
+		t.Parallel()
+		files := snap.filesInTopDirs("internal", "tools")
 		if len(files) == 0 {
 			t.Fatal("no Go source files found under internal/ and tools/")
 		}
-		fset := token.NewFileSet()
 		for _, file := range files {
-			parsed, err := parser.ParseFile(fset, file, nil, 0)
-			if err != nil {
-				t.Fatalf("parse %s: %v", file, err)
-			}
+			parsed := file.parsed
 			// Package-level string slice declarations (var gitArgs = []string{...}).
 			pkgSlices := make(map[string][]string)
 			for _, decl := range parsed.Decls {
@@ -894,35 +967,19 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 	// without FormatGitErrDetail, SanitizeSubprocessErrorText, SanitizeGitErrText,
 	// or RedactSecretsInText.
 	t.Run("NoUnredactedSubprocessStderr", func(t *testing.T) {
-		files := collectNonTestGoFiles(t,
-			filepath.Join(root, "cmd"),
-			filepath.Join(root, "internal"),
-			filepath.Join(root, "tools"),
-		)
-		if len(files) == 0 {
+		t.Parallel()
+		if len(snap.files) == 0 {
 			t.Fatal("no Go source files found under cmd/, internal/, tools/")
 		}
 		// Group files by directory so we can verify package-local sanitizer wrappers.
-		dirFiles := make(map[string][]string)
-		for _, f := range files {
-			dir := filepath.Dir(f)
-			dirFiles[dir] = append(dirFiles[dir], f)
-		}
-		for _, group := range dirFiles {
-			fset := token.NewFileSet()
-			parsedFiles := make([]*ast.File, 0, len(group))
-			for _, file := range group {
-				parsed, err := parser.ParseFile(fset, file, nil, 0)
-				if err != nil {
-					t.Fatalf("parse %s: %v", file, err)
-				}
-				parsedFiles = append(parsedFiles, parsed)
-			}
+		dirs, dirFiles := snap.filesByPkgDir()
+		for _, dir := range dirs {
+			group := dirFiles[dir]
 			// Identify same-package wrappers whose bodies call one of the 4 canonical
 			// sanitizers (e.g. wrapGitErr, wrapLsTreeError, compactErrorText).
 			verifiedLocalWrappers := make(map[string]bool)
-			for _, parsed := range parsedFiles {
-				for _, decl := range parsed.Decls {
+			for _, file := range group {
+				for _, decl := range file.parsed.Decls {
 					fn, ok := decl.(*ast.FuncDecl)
 					if !ok || fn.Recv != nil || fn.Body == nil {
 						continue
@@ -955,8 +1012,8 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 				}
 			}
 
-			for _, parsed := range parsedFiles {
-				for _, decl := range parsed.Decls {
+			for _, file := range group {
+				for _, decl := range file.parsed.Decls {
 					fn, ok := decl.(*ast.FuncDecl)
 					if !ok || fn.Body == nil {
 						continue
@@ -1016,20 +1073,14 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 	// AST-02a: Ban json.Marshal / json.MarshalIndent in internal/ and tools/,
 	// and require SetEscapeHTML(false) on every json.NewEncoder call.
 	t.Run("NoRawJSONMarshalOrEscapingEncoder", func(t *testing.T) {
-		files := collectNonTestGoFiles(t,
-			filepath.Join(root, "internal"),
-			filepath.Join(root, "tools"),
-		)
+		t.Parallel()
+		files := snap.filesInTopDirs("internal", "tools")
 		if len(files) == 0 {
 			t.Fatal("no Go source files found under internal/ and tools/")
 		}
-		fset := token.NewFileSet()
 		for _, file := range files {
-			parsed, err := parser.ParseFile(fset, file, nil, 0)
-			if err != nil {
-				t.Fatalf("parse %s: %v", file, err)
-			}
-			imports := importAliasMap(parsed)
+			parsed := file.parsed
+			imports := file.imports
 			jsonAliases := make(map[string]bool)
 			for alias, pathVal := range imports {
 				if pathVal == "encoding/json" {
@@ -1097,6 +1148,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 	// `<script>&>`-populated instances of every exported JSON *Report, *Payload,
 	// *Result, and MarshalJSON struct across internal/.
 	t.Run("AllJSONReportStructsEmitNonNilArraysAndNoHTMLEscape", func(t *testing.T) {
+		t.Parallel()
 		type jsonContractCase struct {
 			name string
 			zero any
@@ -1195,14 +1247,10 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			"findings", "installer", "nits", "prescreens", "scaffoldci",
 			"simplify", "skills", "sweepprep", "testparity",
 		}
-		fset := token.NewFileSet()
 		for _, pkgName := range targetPkgs {
-			files := collectNonTestGoFiles(t, filepath.Join(root, "internal", pkgName))
+			files := snap.filesInSubtrees("internal/" + pkgName)
 			for _, file := range files {
-				parsed, err := parser.ParseFile(fset, file, nil, 0)
-				if err != nil {
-					t.Fatalf("parse %s: %v", file, err)
-				}
+				parsed := file.parsed
 				for _, decl := range parsed.Decls {
 					switch d := decl.(type) {
 					case *ast.GenDecl:
@@ -1320,6 +1368,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 
 	// AST-03a: Broadened NoUnredactedPercentQInDiagnostics across ALL internal/ packages.
 	t.Run("NoUnredactedPercentQInDiagnostics", func(t *testing.T) {
+		t.Parallel()
 		// Minimal explicit allowlist ONLY for proven non-secret constants/enums/delimiters
 		// in low-level packages below prescreens.
 		allowedSafePercentQ := map[string]bool{
@@ -1331,18 +1380,13 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			"internal/testparsers/terraform.go:tfDiscoverJSON":                 true, // single json.Delim rune
 		}
 
-		internalDir := filepath.Join(root, "internal")
-		files := collectNonTestGoFiles(t, internalDir)
+		files := snap.filesInTopDirs("internal")
 		if len(files) == 0 {
 			t.Fatal("no Go source files found under internal/")
 		}
-		fset := token.NewFileSet()
 		for _, file := range files {
-			parsed, err := parser.ParseFile(fset, file, nil, 0)
-			if err != nil {
-				t.Fatalf("parse %s: %v", file, err)
-			}
-			relFile := relSlashPath(root, file)
+			parsed := file.parsed
+			relFile := file.relPath
 			for _, decl := range parsed.Decls {
 				fn, ok := decl.(*ast.FuncDecl)
 				if !ok || fn.Body == nil {
@@ -1395,15 +1439,16 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 	// AST-03b: Broadened ExportedConfigGatesEnforceModeExcluded across
 	// checkbar, delivery, sweepprep, skills, findings, nits, doctor, simplify.
 	t.Run("ExportedConfigGatesEnforceModeExcluded", func(t *testing.T) {
-		pkgDirs := []string{
-			filepath.Join(root, "internal", "checkbar"),
-			filepath.Join(root, "internal", "delivery"),
-			filepath.Join(root, "internal", "sweepprep"),
-			filepath.Join(root, "internal", "skills"),
-			filepath.Join(root, "internal", "findings"),
-			filepath.Join(root, "internal", "nits"),
-			filepath.Join(root, "internal", "doctor"),
-			filepath.Join(root, "internal", "simplify"),
+		t.Parallel()
+		pkgSubtrees := []string{
+			"internal/checkbar",
+			"internal/delivery",
+			"internal/sweepprep",
+			"internal/skills",
+			"internal/findings",
+			"internal/nits",
+			"internal/doctor",
+			"internal/simplify",
 		}
 		prefixes := []string{
 			"Check", "Run", "Prepare", "Sync", "Validate", "Inspect",
@@ -1420,23 +1465,14 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 		}
 
 		checkedFuncs := 0
-		for _, dir := range pkgDirs {
-			files := collectNonTestGoFiles(t, dir)
-			fset := token.NewFileSet()
-			parsedFiles := make([]*ast.File, 0, len(files))
-			for _, file := range files {
-				parsed, err := parser.ParseFile(fset, file, nil, 0)
-				if err != nil {
-					t.Fatalf("parse %s: %v", file, err)
-				}
-				parsedFiles = append(parsedFiles, parsed)
-			}
-			configStructs := collectConfigStructTypes(parsedFiles)
+		for _, subtree := range pkgSubtrees {
+			files := snap.filesInSubtrees(subtree)
+			configStructs := collectConfigStructTypes(files)
 			funcBodies := make(map[string]*ast.BlockStmt)
 			var exportedGates []*ast.FuncDecl
 
-			for _, parsed := range parsedFiles {
-				for _, decl := range parsed.Decls {
+			for _, file := range files {
+				for _, decl := range file.parsed.Decls {
 					fn, ok := decl.(*ast.FuncDecl)
 					if !ok || fn.Recv != nil || fn.Body == nil {
 						continue
@@ -1445,8 +1481,8 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 				}
 			}
 
-			for _, parsed := range parsedFiles {
-				for _, decl := range parsed.Decls {
+			for _, file := range files {
+				for _, decl := range file.parsed.Decls {
 					fn, ok := decl.(*ast.FuncDecl)
 					if !ok || fn.Recv != nil || fn.Body == nil {
 						continue
@@ -1521,6 +1557,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 	// AST-04: Broadened POSIX Backslash Preservation across checkbar, delivery,
 	// simplify, sweepprep, and skills.
 	t.Run("NoUnconditionalBackslashReplaceInPathMatchers", func(t *testing.T) {
+		t.Parallel()
 		// Explicitly allowlisted config-normalization helpers ONLY (never git/FS path matchers).
 		allowedNormalizers := map[string]bool{
 			"internal/checkbar/checkbar.go:normalizeRepoRelDir":    true,
@@ -1528,24 +1565,19 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			"internal/sweepprep/baseline.go:compileIgnoreGlobs":    true,
 			"internal/skills/tailor_store.go:loadPromotionSource":  true,
 		}
-		pkgDirs := []string{
-			filepath.Join(root, "internal", "checkbar"),
-			filepath.Join(root, "internal", "delivery"),
-			filepath.Join(root, "internal", "simplify"),
-			filepath.Join(root, "internal", "sweepprep"),
-			filepath.Join(root, "internal", "skills"),
-		}
-		files := collectNonTestGoFiles(t, pkgDirs...)
+		files := snap.filesInSubtrees(
+			"internal/checkbar",
+			"internal/delivery",
+			"internal/simplify",
+			"internal/sweepprep",
+			"internal/skills",
+		)
 		if len(files) == 0 {
 			t.Fatal("no Go source files found under checkbar/delivery/simplify/sweepprep/skills")
 		}
-		fset := token.NewFileSet()
 		for _, file := range files {
-			parsed, err := parser.ParseFile(fset, file, nil, 0)
-			if err != nil {
-				t.Fatalf("parse %s: %v", file, err)
-			}
-			relFile := relSlashPath(root, file)
+			parsed := file.parsed
+			relFile := file.relPath
 			for _, decl := range parsed.Decls {
 				fn, ok := decl.(*ast.FuncDecl)
 				if !ok || fn.Body == nil {
@@ -1638,6 +1670,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 	// AST-05: Ban os.ReadFile, os.WriteFile, filepath.Walk, filepath.WalkDir,
 	// unverified os.RemoveAll, and unbounded io.ReadAll.
 	t.Run("NoUnsafeFilesystemOrUnboundedIO", func(t *testing.T) {
+		t.Parallel()
 		allowedRemoveAll := map[string]bool{
 			"internal/installer/install_global.go:removePathNoFollow": true,
 		}
@@ -1648,23 +1681,15 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			"internal/doctor/disk.go:readBoundedRegularFile":                   true, // sets limit = maxBytes+1 when rejectOversize
 		}
 
-		files := collectNonTestGoFiles(t,
-			filepath.Join(root, "cmd"),
-			filepath.Join(root, "internal"),
-			filepath.Join(root, "tools"),
-		)
+		files := snap.files
 		if len(files) == 0 {
 			t.Fatal("no Go source files found under cmd/, internal/, tools/")
 		}
-		fset := token.NewFileSet()
 		for _, file := range files {
-			parsed, err := parser.ParseFile(fset, file, nil, 0)
-			if err != nil {
-				t.Fatalf("parse %s: %v", file, err)
-			}
-			relFile := relSlashPath(root, file)
-			inInternalOrTools := strings.HasPrefix(relFile, "internal/") || strings.HasPrefix(relFile, "tools/")
-			imports := importAliasMap(parsed)
+			parsed := file.parsed
+			relFile := file.relPath
+			inInternalOrTools := file.topDir == "internal" || file.topDir == "tools"
+			imports := file.imports
 
 			for _, decl := range parsed.Decls {
 				fn, ok := decl.(*ast.FuncDecl)
@@ -1745,6 +1770,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 
 	// AST-06: Subprocess hardening invariants across cmd/, internal/, tools/.
 	t.Run("SubprocessHardeningInvariants", func(t *testing.T) {
+		t.Parallel()
 		shellBins := map[string]bool{
 			"sh": true, "bash": true, "zsh": true,
 			"cmd": true, "cmd.exe": true,
@@ -1754,23 +1780,15 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			"-c": true, "/c": true, "/C": true,
 		}
 
-		files := collectNonTestGoFiles(t,
-			filepath.Join(root, "cmd"),
-			filepath.Join(root, "internal"),
-			filepath.Join(root, "tools"),
-		)
+		files := snap.files
 		if len(files) == 0 {
 			t.Fatal("no Go source files found under cmd/, internal/, tools/")
 		}
-		fset := token.NewFileSet()
 		for _, file := range files {
-			parsed, err := parser.ParseFile(fset, file, nil, 0)
-			if err != nil {
-				t.Fatalf("parse %s: %v", file, err)
-			}
-			relFile := relSlashPath(root, file)
-			inInternal := strings.HasPrefix(relFile, "internal/")
-			imports := importAliasMap(parsed)
+			parsed := file.parsed
+			relFile := file.relPath
+			inInternal := file.topDir == "internal"
+			imports := file.imports
 
 			// Pre-collect function bodies in file to allow verifying git runner
 			// helpers that pass gitEnv from caller or build args in a helper.
@@ -1948,12 +1966,13 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 	// inside runtime functions (only package-level var initializers, init(),
 	// and explicitly allowlisted package-var table constructors may compile regexes).
 	t.Run("NoRuntimeRegexpCompileInFunctions", func(t *testing.T) {
+		t.Parallel()
 		allowedPkgVarConstructors := map[string]bool{
-			"internal/perfspecs/types.go:hr":               true,
-			"internal/perfspecs/types.go:pr":               true,
-			"internal/perfspecs/types.go:prExclude":        true,
-			"internal/skills/audit_surfaces.go:secRule":    true,
-			"internal/skills/audit_surfaces.go:secRuleCI":  true,
+			"internal/perfspecs/types.go:hr":              true,
+			"internal/perfspecs/types.go:pr":              true,
+			"internal/perfspecs/types.go:prExclude":       true,
+			"internal/skills/audit_surfaces.go:secRule":   true,
+			"internal/skills/audit_surfaces.go:secRuleCI": true,
 		}
 		compileFns := map[string]bool{
 			"Compile":          true,
@@ -1961,22 +1980,14 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			"CompilePOSIX":     true,
 			"MustCompilePOSIX": true,
 		}
-		files := collectNonTestGoFiles(t,
-			filepath.Join(root, "cmd"),
-			filepath.Join(root, "internal"),
-			filepath.Join(root, "tools"),
-		)
+		files := snap.files
 		if len(files) == 0 {
 			t.Fatal("no Go source files found under cmd/, internal/, tools/")
 		}
-		fset := token.NewFileSet()
 		for _, file := range files {
-			parsed, err := parser.ParseFile(fset, file, nil, 0)
-			if err != nil {
-				t.Fatalf("parse %s: %v", file, err)
-			}
-			relFile := relSlashPath(root, file)
-			imports := importAliasMap(parsed)
+			parsed := file.parsed
+			relFile := file.relPath
+			imports := file.imports
 			regexpAliases := make(map[string]bool)
 			for alias, pathVal := range imports {
 				if pathVal == "regexp" {
@@ -2027,21 +2038,14 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 	// AST-07b: Ban `defer *.Close()` nested directly inside a for/range loop
 	// (not inside an inner func literal).
 	t.Run("NoDeferCloseInsideLoops", func(t *testing.T) {
-		files := collectNonTestGoFiles(t,
-			filepath.Join(root, "cmd"),
-			filepath.Join(root, "internal"),
-			filepath.Join(root, "tools"),
-		)
+		t.Parallel()
+		files := snap.files
 		if len(files) == 0 {
 			t.Fatal("no Go source files found under cmd/, internal/, tools/")
 		}
-		fset := token.NewFileSet()
 		for _, file := range files {
-			parsed, err := parser.ParseFile(fset, file, nil, 0)
-			if err != nil {
-				t.Fatalf("parse %s: %v", file, err)
-			}
-			relFile := relSlashPath(root, file)
+			parsed := file.parsed
+			relFile := file.relPath
 			for _, decl := range parsed.Decls {
 				fn, ok := decl.(*ast.FuncDecl)
 				if !ok || fn.Body == nil {
@@ -2094,6 +2098,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 	})
 
 	t.Run("TightenedASTHelpersSelfCheck", func(t *testing.T) {
+		t.Parallel()
 		src := `package sample
 import (
 	"context"

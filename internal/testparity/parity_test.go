@@ -1,6 +1,7 @@
 package testparity_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -876,6 +877,91 @@ func TestR3PythonDocReaderBudgetOverflowFailsClosed(t *testing.T) {
 	wantErr := relFile + ": " + testparsers.DiscoveredOutputBudgetError
 	if len(parseErrs) != 1 || parseErrs[0] != wantErr {
 		t.Fatalf("FindDocReaderTests parseErrs = %q, want [%q]", parseErrs, wantErr)
+	}
+}
+
+func TestTestParityReportMarshalJSONRedactsSecrets(t *testing.T) {
+	t.Parallel()
+	tok := "ghp_" + strings.Repeat("P4r1tyT3st", 3) + "777777"
+
+	// Zero value must emit non-nil empty [] slices.
+	rawZero, err := json.Marshal(testparity.TestParityReport{})
+	if err != nil {
+		t.Fatalf("json.Marshal(zero TestParityReport): %v", err)
+	}
+	sZero := string(rawZero)
+	for _, want := range []string{
+		`"missing":[]`,
+		`"extra":[]`,
+		`"wrong_section":[]`,
+		`"duplicates":[]`,
+		`"doc_readers":[]`,
+		`"parse_errors":[]`,
+		`"unsupported_test_files":[]`,
+	} {
+		if !strings.Contains(sZero, want) {
+			t.Fatalf("zero TestParityReport JSON missing %s: %s", want, sZero)
+		}
+	}
+
+	rep := testparity.TestParityReport{
+		DiscoveredCount: 1,
+		DocumentedCount: 1,
+		Missing:         []string{"tests/test_" + tok + ".py::test_a"},
+		Extra:           []string{"tests/extra_" + tok + ".py::test_b"},
+		WrongSection: []testparity.WrongSectionEntry{{
+			Name:           "test_" + tok,
+			ActualFile:     "tests/actual_" + tok + ".py",
+			DocumentedFile: "tests/doc_" + tok + ".py",
+			DocLine:        7,
+		}},
+		Duplicates: []string{"tests/dup_" + tok + ".py::test_dup"},
+		DocReaders: []testparsers.DocReaderFinding{{
+			File:     "tests/dr_" + tok + ".py",
+			TestName: "test_dr_" + tok,
+			Line:     9,
+			DocRef:   "docs/" + tok + ".md",
+			Language: "Python",
+		}},
+		ParseErrors:          []string{"syntax error near " + tok + " (<tag>&1)"},
+		UnsupportedTestFiles: []string{"tests/foo_" + tok + ".clj"},
+		DiscoveredByFile: map[string][]string{
+			"tests/test_" + tok + ".py": {"test_a_" + tok},
+		},
+	}
+
+	rawNoEsc, err := rep.MarshalJSON()
+	if err != nil {
+		t.Fatalf("rep.MarshalJSON(): %v", err)
+	}
+	sNoEsc := string(rawNoEsc)
+	if strings.Contains(sNoEsc, tok) {
+		t.Fatalf("TestParityReport.MarshalJSON leaked secret: %s", sNoEsc)
+	}
+	if strings.Contains(sNoEsc, `\u003c`) || strings.Contains(sNoEsc, `\u0026`) {
+		t.Fatalf("TestParityReport.MarshalJSON HTML-escaped output: %s", sNoEsc)
+	}
+	raw, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatalf("json.Marshal(TestParityReport): %v", err)
+	}
+	if strings.Contains(string(raw), tok) {
+		t.Fatalf("json.Marshal(TestParityReport) leaked secret: %s", string(raw))
+	}
+	// Verify caller struct was not mutated.
+	if !strings.Contains(rep.Missing[0], tok) ||
+		!strings.Contains(rep.WrongSection[0].ActualFile, tok) ||
+		!strings.Contains(rep.DocReaders[0].DocRef, tok) ||
+		!strings.Contains(rep.ParseErrors[0], tok) {
+		t.Fatalf("TestParityReport.MarshalJSON mutated caller struct: %+v", rep)
+	}
+
+	// Nil receiver RedactedCopy returns guaranteed non-nil empty slices.
+	var nilRep *testparity.TestParityReport
+	rc := nilRep.RedactedCopy()
+	if rc.Missing == nil || rc.Extra == nil || rc.WrongSection == nil || rc.Duplicates == nil ||
+		rc.DocReaders == nil || rc.ParseErrors == nil || rc.UnsupportedTestFiles == nil {
+		t.Fatalf("(*TestParityReport)(nil).RedactedCopy() returned nil slice: %+v", rc)
 	}
 }
 

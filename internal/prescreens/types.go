@@ -137,33 +137,51 @@ type PrescreenReport struct {
 	PythonMinVersion *PythonVersion       `json:"python_min_version,omitempty"`
 }
 
+// RedactStringPtr returns nil when p is nil, or a newly allocated pointer to
+// RedactSecretsInText(*p) without mutating the caller's value.
+func RedactStringPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := RedactSecretsInText(*p)
+	return &v
+}
+
+// RedactCheckResults returns a newly allocated non-nil slice of checks.CheckResult
+// with RedactSecretsInText applied to Name, Status, and Detail without mutating src.
+func RedactCheckResults(src []checks.CheckResult) []checks.CheckResult {
+	out := make([]checks.CheckResult, len(src))
+	for i, c := range src {
+		c.Name = RedactSecretsInText(c.Name)
+		c.Status = RedactSecretsInText(c.Status)
+		c.Detail = RedactSecretsInText(c.Detail)
+		out[i] = c
+	}
+	return out
+}
+
+// RedactPrescreenFindings returns a newly allocated non-nil slice of PrescreenFinding
+// with deep-copied Line pointers and RedactSecretsInText applied to Path, Summary,
+// and Snippet without mutating src.
+func RedactPrescreenFindings(src []PrescreenFinding) []PrescreenFinding {
+	out := make([]PrescreenFinding, len(src))
+	for i, item := range src {
+		if item.Line != nil {
+			ln := *item.Line
+			item.Line = &ln
+		}
+		item.Path = RedactSecretsInText(item.Path)
+		item.Summary = RedactSecretsInText(item.Summary)
+		item.Snippet = RedactSecretsInText(item.Snippet)
+		out[i] = item
+	}
+	return out
+}
+
 // RedactedCopy returns a deep-copied PrescreenReport with guaranteed non-nil
 // slices and mandatory defense-in-depth secret redaction across every finding
 // and check diagnostic.
 func (r PrescreenReport) RedactedCopy() PrescreenReport {
-	redactFindings := func(items []PrescreenFinding) []PrescreenFinding {
-		out := make([]PrescreenFinding, len(items))
-		for i, item := range items {
-			if item.Line != nil {
-				ln := *item.Line
-				item.Line = &ln
-			}
-			item.Path = RedactSecretsInText(item.Path)
-			item.Summary = RedactSecretsInText(item.Summary)
-			item.Snippet = RedactSecretsInText(item.Snippet)
-			out[i] = item
-		}
-		return out
-	}
-
-	checksOut := make([]checks.CheckResult, len(r.Checks))
-	for i, c := range r.Checks {
-		c.Name = RedactSecretsInText(c.Name)
-		c.Status = RedactSecretsInText(c.Status)
-		c.Detail = RedactSecretsInText(c.Detail)
-		checksOut[i] = c
-	}
-
 	var pyMin *PythonVersion
 	if r.PythonMinVersion != nil {
 		v := *r.PythonMinVersion
@@ -171,12 +189,12 @@ func (r PrescreenReport) RedactedCopy() PrescreenReport {
 	}
 
 	return PrescreenReport{
-		Findings:         redactFindings(r.Findings),
-		SecretFindings:   redactFindings(r.SecretFindings),
-		CompatFindings:   redactFindings(r.CompatFindings),
-		PerfFindings:     redactFindings(r.PerfFindings),
-		DedupFindings:    redactFindings(r.DedupFindings),
-		Checks:           checksOut,
+		Findings:         RedactPrescreenFindings(r.Findings),
+		SecretFindings:   RedactPrescreenFindings(r.SecretFindings),
+		CompatFindings:   RedactPrescreenFindings(r.CompatFindings),
+		PerfFindings:     RedactPrescreenFindings(r.PerfFindings),
+		DedupFindings:    RedactPrescreenFindings(r.DedupFindings),
+		Checks:           RedactCheckResults(r.Checks),
 		PythonMinVersion: pyMin,
 	}
 }

@@ -2551,3 +2551,116 @@ func TestFindingsJSONMarshalingNoEscapeAndNonNilSlices(t *testing.T) {
 		t.Fatalf("FindingsActionResult.MarshalJSON leaked secret: %s", sAction)
 	}
 }
+
+func TestClearActiveBranchRowsLinearTimeManyTables(t *testing.T) {
+	const numTables = 2400
+
+	lines := make([]string, 0, numTables*7+32)
+	lines = append(lines,
+		"# Findings",
+		"",
+		"## Active Branch",
+		"",
+	)
+
+	expectedCleared := 0
+	expectedKeptDropped := 0
+	expectedPlaceholders := 0
+
+	for i := 0; i < numTables; i++ {
+		lines = append(lines,
+			fmt.Sprintf("### Round %d", i+1),
+			"",
+			"| ID | Status | Summary |",
+			"| --- | --- | --- |",
+		)
+		switch i % 3 {
+		case 0:
+			// Mixed: 1 Fixed (cleared) + 1 Dropped (preserved verbatim).
+			lines = append(lines,
+				fmt.Sprintf("| `F-%04d` | Fixed | Fixed issue %d |", i, i),
+				fmt.Sprintf("| `D-%04d` | Dropped | Out-of-bar reason %d |", i, i),
+			)
+			expectedCleared++
+			expectedKeptDropped++
+		case 1:
+			// All-cleared: 1 Open + 1 Fixed -> replaced with placeholder row.
+			lines = append(lines,
+				fmt.Sprintf("| `O-%04d` | Open | Open issue %d |", i, i),
+				fmt.Sprintf("| `C-%04d` | Fixed | Closed issue %d |", i, i),
+			)
+			expectedCleared += 2
+			expectedPlaceholders++
+		case 2:
+			// Unmodified: Dropped-only table must stay untouched.
+			lines = append(lines,
+				fmt.Sprintf("| `U-%04d` | Dropped | Untouched dropped reason %d |", i, i),
+			)
+			expectedKeptDropped++
+		}
+		lines = append(lines, "")
+	}
+
+	tailLines := []string{
+		"## Dropped Findings",
+		"",
+		"| ID | Status | Reason |",
+		"| --- | --- | --- |",
+		"| `SEC-DROP` | Dropped | Dedicated dropped section preserved |",
+		"",
+		"## Completed Branches",
+		"",
+		"| Branch | Started | Completed | Merge Commit | Summary |",
+		"| --- | --- | --- | --- | --- |",
+		"| `feat/old` | Jan 1, 2026 | Jan 2, 2026 | `abc1234` | Completed branch untouched |",
+	}
+	lines = append(lines, tailLines...)
+
+	start := time.Now()
+	out, cleared := clearActiveBranchRows(lines)
+	elapsed := time.Since(start)
+
+	if cleared != expectedCleared {
+		t.Fatalf("clearActiveBranchRows cleared = %d, want %d", cleared, expectedCleared)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("clearActiveBranchRows on %d tables took %v (expected linear-time < 2s)", numTables, elapsed)
+	}
+
+	rendered := strings.Join(out, "\n")
+
+	// Verify tail sections are completely untouched.
+	wantTail := strings.Join(tailLines, "\n")
+	if !strings.HasSuffix(rendered, wantTail) {
+		t.Fatalf("tail sections (Dropped Findings / Completed Branches) were altered")
+	}
+
+	// Verify exact counts and exact content across all 2,400 tables under Active Branch.
+	activePart, _, found := strings.Cut(rendered, "## Dropped Findings")
+	if !found {
+		t.Fatalf("missing ## Dropped Findings boundary in output")
+	}
+	if strings.Contains(activePart, "| Fixed |") || strings.Contains(activePart, "| Open |") {
+		t.Fatalf("found uncleared Fixed/Open row remaining in ## Active Branch")
+	}
+	if gotPlaceholders := strings.Count(activePart, "| \u2014 | \u2014 | None yet |"); gotPlaceholders != expectedPlaceholders {
+		t.Fatalf("placeholder rows = %d, want %d", gotPlaceholders, expectedPlaceholders)
+	}
+	if gotDropped := strings.Count(activePart, "| Dropped |"); gotDropped != expectedKeptDropped {
+		t.Fatalf("preserved Dropped rows = %d, want %d", gotDropped, expectedKeptDropped)
+	}
+
+	// Spot-check exact boundary rows (first, middle, last of each category).
+	for _, wantRow := range []string{
+		"| `D-0000` | Dropped | Out-of-bar reason 0 |",
+		"| `U-0002` | Dropped | Untouched dropped reason 2 |",
+		"| `D-1200` | Dropped | Out-of-bar reason 1200 |",
+		"| `U-1202` | Dropped | Untouched dropped reason 1202 |",
+		"| `D-2397` | Dropped | Out-of-bar reason 2397 |",
+		"| `U-2399` | Dropped | Untouched dropped reason 2399 |",
+	} {
+		if !strings.Contains(activePart, wantRow) {
+			t.Fatalf("expected preserved Dropped row %q not found in output", wantRow)
+		}
+	}
+}

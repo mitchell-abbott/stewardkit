@@ -770,3 +770,125 @@ func TestStage5DoctorKitRootValidationAndCycles(t *testing.T) {
 		}
 	}
 }
+
+func TestDoctorAndCheckTestsCLIRedactSecrets(t *testing.T) {
+	t.Parallel()
+	tok := "ghp_" + strings.Repeat("C1iR3d4ct", 4) + "99"
+
+	tmp := makeTempDirResolved(t)
+	home := filepath.Join(tmp, "home")
+	setupSkillsHome(t, home)
+
+	// Embed a high-confidence secret token in the repo directory name, a test filename/function name,
+	// a doc-reader reference, and a missing tests doc section so both `doctor` and `check-tests`
+	// exercise JSON and human output redaction end-to-end.
+	repo := filepath.Join(tmp, "repo_"+tok)
+	setupProjectGitRepo(t, repo)
+
+	secretTestRel := "tests/test_" + tok + ".py"
+	writeFixtureFile(t, repo, secretTestRel,
+		"from pathlib import Path\n"+
+			"def test_secret_"+tok+"():\n"+
+			"    _ = Path(\"docs/README_"+tok+".md\").read_text()\n",
+	)
+	writeFixtureFile(t, repo, "docs/tests.md",
+		"# Tests\n\n### tests/test_app.py\n\n- `test_add`: basic.\n\n### tests/extra_"+tok+".py\n\n- `test_extra_"+tok+"`: stale.\n",
+	)
+
+	// 1. doctor --json: must preserve exact 3-key {ok, repo, checks} contract AND redact secret.
+	code, docJSON, errOut := runCLI(
+		t, nil,
+		"doctor", repo,
+		"--home", home,
+		"--min-free-gb", "0",
+		"--allow-missing-specialists",
+		"--json",
+	)
+	if code != 0 && code != 1 {
+		t.Fatalf("doctor --json unexpected exit=%d out=%s err=%s", code, docJSON, errOut)
+	}
+	if strings.Contains(docJSON, tok) || strings.Contains(errOut, tok) {
+		t.Fatalf("doctor --json leaked secret token:\nout=%s\nerr=%s", docJSON, errOut)
+	}
+	if !strings.Contains(docJSON, "REDACTED") {
+		t.Fatalf("doctor --json expected redaction marker in output:\nout=%s", docJSON)
+	}
+	var docPayload map[string]any
+	if err := json.Unmarshal([]byte(docJSON), &docPayload); err != nil {
+		t.Fatalf("doctor --json invalid JSON: %v\n%s", err, docJSON)
+	}
+	if len(docPayload) != 3 {
+		t.Fatalf("doctor --json must preserve exact 3-key contract {ok, repo, checks}, got %d: %v", len(docPayload), docPayload)
+	}
+	for _, k := range []string{"ok", "repo", "checks"} {
+		if _, ok := docPayload[k]; !ok {
+			t.Fatalf("doctor --json missing key %q", k)
+		}
+	}
+
+	// 2. doctor human table output: must redact secret from check details.
+	_, docHuman, docHumanErr := runCLI(
+		t, nil,
+		"doctor", repo,
+		"--home", home,
+		"--min-free-gb", "0",
+		"--allow-missing-specialists",
+	)
+	if strings.Contains(docHuman, tok) || strings.Contains(docHumanErr, tok) {
+		t.Fatalf("doctor human output leaked secret token:\nout=%s\nerr=%s", docHuman, docHumanErr)
+	}
+
+	// 3. check-tests --json & human table output: must redact secret across repo, missing, extra, doc_readers.
+	code, ctJSON, ctErr := runCLI(t, nil, "check-tests", repo, "--json")
+	if code != 1 {
+		t.Fatalf("check-tests --json expected exit 1 on parity/doc-reader failures, got %d (out=%s err=%s)", code, ctJSON, ctErr)
+	}
+	if strings.Contains(ctJSON, tok) || strings.Contains(ctErr, tok) {
+		t.Fatalf("check-tests --json leaked secret token:\nout=%s\nerr=%s", ctJSON, ctErr)
+	}
+	if !strings.Contains(ctJSON, "REDACTED") {
+		t.Fatalf("check-tests --json expected redaction marker:\nout=%s", ctJSON)
+	}
+	_, ctHuman, ctHumanErr := runCLI(t, nil, "check-tests", repo)
+	if strings.Contains(ctHuman, tok) || strings.Contains(ctHumanErr, tok) {
+		t.Fatalf("check-tests human output leaked secret token:\nout=%s\nerr=%s", ctHuman, ctHumanErr)
+	}
+	if !strings.Contains(ctHuman, "REDACTED") {
+		t.Fatalf("check-tests human output expected redaction marker:\nout=%s", ctHuman)
+	}
+
+	// 4. check-tests --scaffold (--json and human): must redact secret in scaffold_markdown and missing_by_file.
+	_, scJSON, scErr := runCLI(t, nil, "check-tests", repo, "--scaffold", "--json")
+	if strings.Contains(scJSON, tok) || strings.Contains(scErr, tok) {
+		t.Fatalf("check-tests --scaffold --json leaked secret token:\nout=%s\nerr=%s", scJSON, scErr)
+	}
+	if !strings.Contains(scJSON, "REDACTED") {
+		t.Fatalf("check-tests --scaffold --json expected redaction marker:\nout=%s", scJSON)
+	}
+	_, scHuman, scHumanErr := runCLI(t, nil, "check-tests", repo, "--scaffold")
+	if strings.Contains(scHuman, tok) || strings.Contains(scHumanErr, tok) {
+		t.Fatalf("check-tests --scaffold human output leaked secret token:\nout=%s\nerr=%s", scHuman, scHumanErr)
+	}
+	if !strings.Contains(scHuman, "REDACTED") {
+		t.Fatalf("check-tests --scaffold human output expected redaction marker:\nout=%s", scHuman)
+	}
+
+	// 5. check-tests --doc-readers-only (--json and human): must redact secret.
+	code, drJSON, drErr := runCLI(t, nil, "check-tests", repo, "--doc-readers-only", "--json")
+	if code != 1 {
+		t.Fatalf("check-tests --doc-readers-only --json expected exit 1, got %d (out=%s err=%s)", code, drJSON, drErr)
+	}
+	if strings.Contains(drJSON, tok) || strings.Contains(drErr, tok) {
+		t.Fatalf("check-tests --doc-readers-only --json leaked secret token:\nout=%s\nerr=%s", drJSON, drErr)
+	}
+	if !strings.Contains(drJSON, "REDACTED") {
+		t.Fatalf("check-tests --doc-readers-only --json expected redaction marker:\nout=%s", drJSON)
+	}
+	_, drHuman, drHumanErr := runCLI(t, nil, "check-tests", repo, "--doc-readers-only")
+	if strings.Contains(drHuman, tok) || strings.Contains(drHumanErr, tok) {
+		t.Fatalf("check-tests --doc-readers-only human output leaked secret token:\nout=%s\nerr=%s", drHuman, drHumanErr)
+	}
+	if !strings.Contains(drHuman, "REDACTED") {
+		t.Fatalf("check-tests --doc-readers-only human output expected redaction marker:\nout=%s", drHuman)
+	}
+}

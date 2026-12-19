@@ -1,11 +1,13 @@
 package nits
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,6 +33,14 @@ type NitRow struct {
 	RawCells     []string
 }
 
+// RawTableLine preserves an unparsed (malformed or interleaved non-pipe) line
+// encountered inside a nits Markdown table so RenderNitsFile re-emits it verbatim
+// at its original relative row position instead of dropping it on rewrite.
+type RawTableLine struct {
+	AfterRowIndex int
+	Line          string
+}
+
 // NitsFile represents a parsed `<nits_dir>/<category>.md` (or archive) document.
 type NitsFile struct {
 	Path           string
@@ -46,7 +56,8 @@ type NitsFile struct {
 	LocationCol    int
 	NoteCol        int
 	Rows           []NitRow
-	MalformedRows  []int // 1-based line numbers of malformed/non-pipe rows inside the table
+	MalformedRows  []int          // 1-based line numbers of malformed/non-pipe rows inside the table
+	RawTableLines  []RawTableLine // unparsed lines inside the table preserved verbatim by RenderNitsFile
 }
 
 // MarshalJSON guarantees non-nil slice serialization, defense-in-depth secret redaction,
@@ -64,6 +75,11 @@ func (nf NitsFile) MarshalJSON() ([]byte, error) {
 	}
 	malformed := make([]int, len(nf.MalformedRows))
 	copy(malformed, nf.MalformedRows)
+	rawLines := make([]RawTableLine, len(nf.RawTableLines))
+	for i, rl := range nf.RawTableLines {
+		rl.Line = prescreens.RedactSecretsInText(rl.Line)
+		rawLines[i] = rl
+	}
 	out := alias{
 		Path:           prescreens.RedactSecretsInText(nf.Path),
 		RelPosix:       prescreens.RedactSecretsInText(nf.RelPosix),
@@ -79,6 +95,7 @@ func (nf NitsFile) MarshalJSON() ([]byte, error) {
 		NoteCol:        nf.NoteCol,
 		Rows:           rows,
 		MalformedRows:  malformed,
+		RawTableLines:  rawLines,
 	}
 	return prescreens.MarshalJSONNoEscape(out)
 }
@@ -303,6 +320,7 @@ func ParseNitsText(text, filePath, relPosix, category string) *NitsFile {
 			NoteCol:        2,
 			Rows:           []NitRow{},
 			MalformedRows:  []int{},
+			RawTableLines:  []RawTableLine{},
 		}
 	}
 
@@ -330,10 +348,15 @@ func ParseNitsText(text, filePath, relPosix, category string) *NitsFile {
 
 	rows := make([]NitRow, 0)
 	malformedRows := make([]int, 0)
+	rawTableLines := make([]RawTableLine, 0)
 	for rowIdx := blockStart; rowIdx <= lastPipeIdx; rowIdx++ {
 		cells, ok := SplitMDTableRow(lines[rowIdx])
 		if !ok || len(cells) != expectedWidth {
 			malformedRows = append(malformedRows, rowIdx+1)
+			rawTableLines = append(rawTableLines, RawTableLine{
+				AfterRowIndex: len(rows),
+				Line:          lines[rowIdx],
+			})
 			continue
 		}
 		status := cells[statusCol]
@@ -380,6 +403,7 @@ func ParseNitsText(text, filePath, relPosix, category string) *NitsFile {
 		NoteCol:        noteCol,
 		Rows:           rows,
 		MalformedRows:  malformedRows,
+		RawTableLines:  rawTableLines,
 	}
 }
 
@@ -435,20 +459,50 @@ func RenderNitsFile(nf *NitsFile, forceIssueCol bool) string {
 		}
 	}
 
-	outLines := make([]string, 0, len(nf.PrefixLines)+2+len(nf.Rows)+len(nf.SuffixLines))
+	rawLines := nf.RawTableLines
+	if len(rawLines) > 1 {
+		sorted := true
+		for i := 1; i < len(rawLines); i++ {
+			if rawLines[i].AfterRowIndex < rawLines[i-1].AfterRowIndex {
+				sorted = false
+				break
+			}
+		}
+		if !sorted {
+			cp := make([]RawTableLine, len(rawLines))
+			copy(cp, rawLines)
+			slices.SortStableFunc(cp, func(a, b RawTableLine) int {
+				return cmp.Compare(a.AfterRowIndex, b.AfterRowIndex)
+			})
+			rawLines = cp
+		}
+	}
+
+	outLines := make([]string, 0, len(nf.PrefixLines)+2+len(nf.Rows)+len(rawLines)+len(nf.SuffixLines))
 	outLines = append(outLines, nf.PrefixLines...)
+
+	rawIdx := 0
+	emitRawUpTo := func(limit int) {
+		for rawIdx < len(rawLines) && rawLines[rawIdx].AfterRowIndex <= limit {
+			outLines = append(outLines, rawLines[rawIdx].Line)
+			rawIdx++
+		}
+	}
 
 	if nf.IssueCol < 0 && needsIssueCol {
 		outLines = append(outLines, "| Status | Issue | Location | Note |")
 		outLines = append(outLines, "| --- | --- | --- | --- |")
-		for _, r := range nf.Rows {
+		emitRawUpTo(0)
+		for i, r := range nf.Rows {
 			outLines = append(outLines, FormatMDTableRow([]string{r.Status, r.Issue, r.Location, r.Note}))
+			emitRawUpTo(i + 1)
 		}
 	} else {
 		outLines = append(outLines, FormatMDTableRow(nf.HeaderCells))
 		outLines = append(outLines, FormatMDTableRow(nf.SeparatorCells))
 		width := len(nf.HeaderCells)
-		for _, r := range nf.Rows {
+		emitRawUpTo(0)
+		for i, r := range nf.Rows {
 			cells := make([]string, width)
 			cells[nf.StatusCol] = r.Status
 			if nf.IssueCol >= 0 {
@@ -457,7 +511,12 @@ func RenderNitsFile(nf *NitsFile, forceIssueCol bool) string {
 			cells[nf.LocationCol] = r.Location
 			cells[nf.NoteCol] = r.Note
 			outLines = append(outLines, FormatMDTableRow(cells))
+			emitRawUpTo(i + 1)
 		}
+	}
+	for rawIdx < len(rawLines) {
+		outLines = append(outLines, rawLines[rawIdx].Line)
+		rawIdx++
 	}
 
 	outLines = append(outLines, nf.SuffixLines...)
@@ -876,7 +935,8 @@ func ArchiveNits(ctx context.Context, repoRoot string, opts ArchiveOptions) (*Ar
 
 		kept := make([]NitRow, 0, len(active.Rows))
 		toArchive := make([]NitRow, 0)
-		for _, row := range active.Rows {
+		keptCountAtOrig := make([]int, len(active.Rows)+1)
+		for idx, row := range active.Rows {
 			if row.StatusBucket == "resolved" || row.StatusBucket == "closed" {
 				toArchive = append(toArchive, row)
 			} else {
@@ -885,6 +945,7 @@ func ArchiveNits(ctx context.Context, repoRoot string, opts ArchiveOptions) (*Ar
 					result.OpenRemaining++
 				}
 			}
+			keptCountAtOrig[idx+1] = len(kept)
 		}
 		if len(toArchive) == 0 {
 			continue
@@ -971,6 +1032,7 @@ func ArchiveNits(ctx context.Context, repoRoot string, opts ArchiveOptions) (*Ar
 				NoteCol:        nCol,
 				Rows:           []NitRow{},
 				MalformedRows:  []int{},
+				RawTableLines:  []RawTableLine{},
 			}
 		}
 
@@ -1022,6 +1084,22 @@ func ArchiveNits(ctx context.Context, repoRoot string, opts ArchiveOptions) (*Ar
 		}
 
 		archiveDoc.Rows = append(archiveDoc.Rows, addedRows...)
+		if len(active.RawTableLines) > 0 {
+			remapped := make([]RawTableLine, len(active.RawTableLines))
+			for i, rl := range active.RawTableLines {
+				pos := rl.AfterRowIndex
+				if pos < 0 {
+					pos = 0
+				} else if pos >= len(keptCountAtOrig) {
+					pos = len(keptCountAtOrig) - 1
+				}
+				remapped[i] = RawTableLine{
+					AfterRowIndex: keptCountAtOrig[pos],
+					Line:          rl.Line,
+				}
+			}
+			active.RawTableLines = remapped
+		}
 		active.Rows = kept
 
 		forceArchiveFour := archiveDoc.IssueCol >= 0 || active.IssueCol >= 0
