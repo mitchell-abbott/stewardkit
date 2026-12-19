@@ -2525,7 +2525,7 @@ func TestCheckDeliverySweepReceiptFailClosed(t *testing.T) {
 	}
 
 	// Record a pending receipt requiring code-review, refactoring, and triage.
-	treeHash, zeroExit, err := sweepreceipt.ComputeNonExemptTreeHash(repo, "main", headSHA, cfg)
+	treeHash, zeroExit, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, repo, "main", headSHA, cfg)
 	if err != nil || zeroExit {
 		t.Fatalf("ComputeNonExemptTreeHash: hash=%q zero=%v err=%v", treeHash, zeroExit, err)
 	}
@@ -2539,7 +2539,7 @@ func TestCheckDeliverySweepReceiptFailClosed(t *testing.T) {
 	}
 
 	// 2. Stamp code-review + triage (distinct agents) but OMIT refactoring -> FAIL naming refactoring.
-	if _, err := sweepreceipt.StampPass(repo, sweepreceipt.StampOptions{
+	if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
 		BaseRef:     "main",
 		Pass:        sweepreceipt.PassCodeReview,
 		AgentID:     "reviewer-1",
@@ -2549,7 +2549,7 @@ func TestCheckDeliverySweepReceiptFailClosed(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("StampPass(code-review): %v", err)
 	}
-	if _, err := sweepreceipt.StampPass(repo, sweepreceipt.StampOptions{
+	if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
 		BaseRef:     "main",
 		Pass:        sweepreceipt.PassTriage,
 		AgentID:     "triager-1",
@@ -2577,7 +2577,7 @@ func TestCheckDeliverySweepReceiptFailClosed(t *testing.T) {
 	}
 
 	// 3. Stamp refactoring cleanly -> CheckDelivery PASSES!
-	if _, err := sweepreceipt.StampPass(repo, sweepreceipt.StampOptions{
+	if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
 		BaseRef:     "main",
 		Pass:        sweepreceipt.PassRefactoring,
 		AgentID:     "refactor-1",
@@ -2603,7 +2603,7 @@ func TestCheckDeliverySweepReceiptFailClosed(t *testing.T) {
 	}
 
 	// 4. Hard Ban #3: re-stamping triage with same agent_id as reviewer -> FAIL!
-	if _, err := sweepreceipt.StampPass(repo, sweepreceipt.StampOptions{
+	if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
 		BaseRef:     "main",
 		Pass:        sweepreceipt.PassTriage,
 		AgentID:     "reviewer-1",
@@ -2628,7 +2628,7 @@ func TestCheckDeliverySweepReceiptFailClosed(t *testing.T) {
 		t.Fatalf("expected sweep_receipt FAIL mentioning Hard Ban #3, got %+v", sr)
 	}
 	// Restore distinct triager so receipt is valid again.
-	if _, err := sweepreceipt.StampPass(repo, sweepreceipt.StampOptions{
+	if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
 		BaseRef:     "main",
 		Pass:        sweepreceipt.PassTriage,
 		AgentID:     "triager-1",

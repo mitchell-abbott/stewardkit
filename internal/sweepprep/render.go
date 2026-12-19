@@ -537,6 +537,8 @@ type HandoffRenderInput struct {
 	MergeBase                 *string
 	NonExemptTreeHash         string
 	RequiredReviewPasses      []string
+	PendingReceiptRecorded    bool
+	PendingReceiptError       string
 	Dirty                     bool
 	DirtyFiles                []string
 	Checks                    []checks.CheckResult
@@ -583,10 +585,18 @@ func renderRequiredReviewPassesLines(in HandoffRenderInput) []string {
 	lines = append(lines,
 		fmt.Sprintf("- **Non-Exempt Tree Hash (`non_exempt_tree_hash`):** %s", renderInlineCode(prescreens.RedactSecretsInText(hashLabel))),
 	)
-	if in.Dirty {
+	if strings.TrimSpace(in.PendingReceiptError) != "" {
+		safeErr := prescreens.RedactSecretsInText(strings.TrimSpace(in.PendingReceiptError))
+		lines = append(lines, fmt.Sprintf(
+			"- **Pending Receipt Status:** WARNING — failed to record pending sweep receipt (%s); resolve the store error and re-run `stewardkit sweep-prep` before stamping passes.",
+			renderInlineCode(safeErr),
+		))
+	} else if in.Dirty {
 		lines = append(lines, "- **Pending Receipt Status:** not recorded while working tree is dirty — checkpoint-commit and re-run `stewardkit sweep-prep` before stamping passes.")
-	} else if strings.TrimSpace(in.NonExemptTreeHash) != "" {
+	} else if in.PendingReceiptRecorded {
 		lines = append(lines, "- **Pending Receipt Status:** recorded in external sweep receipt store.")
+	} else if strings.TrimSpace(in.NonExemptTreeHash) != "" {
+		lines = append(lines, "- **Pending Receipt Status:** not recorded — re-run `stewardkit sweep-prep` before stamping passes.")
 	}
 
 	passes := in.RequiredReviewPasses

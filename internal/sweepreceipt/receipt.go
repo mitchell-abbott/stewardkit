@@ -183,8 +183,16 @@ func RecordPendingReceipt(
 
 // StampPass records or updates a review, audit, triage, or fix-verify pass
 // stamp against the live non-exempt diff hash for repoRoot.
-func StampPass(repoRoot string, opts StampOptions) (*StampResult, error) {
-	ctx := context.Background()
+func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
+		return nil, newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	resolveOpts := config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
 		Env:      opts.Env,
@@ -325,8 +333,24 @@ func StampPass(repoRoot string, opts StampOptions) (*StampResult, error) {
 // VerifyReceipt validates that the live non-exempt diff hash for repoRoot has
 // a valid external sweep receipt with every required review pass stamped clean
 // (0 findings, zero non-zero severity counts) and Hard Ban #3 satisfied.
-func VerifyReceipt(repoRoot string, opts VerifyOptions) (*VerifyResult, error) {
-	ctx := context.Background()
+func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*VerifyResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
+		return &VerifyResult{
+			OK:                   true,
+			Mode:                 config.ModeExcluded,
+			RequiredReviewPasses: []string{},
+			CompletedPasses:      []string{},
+			MissingPasses:        []string{},
+			FailedPasses:         []string{},
+			Issues:               []string{},
+		}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	resolveOpts := config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
 		Env:      opts.Env,
@@ -470,27 +494,38 @@ func VerifyReceipt(repoRoot string, opts VerifyOptions) (*VerifyResult, error) {
 		strings.ToLower(strings.TrimSpace(cfg.Profile)) != "light" &&
 		slices.Contains(required, PassTriage)
 	if enforceHardBan3 {
-		if triageStamp, hasTriage := stampsByPass[PassTriage]; hasTriage {
-			triageAgent := strings.TrimSpace(triageStamp.AgentID)
+		triageStamp, hasTriage := stampsByPass[PassTriage]
+		triageAgent := ""
+		if hasTriage {
+			triageAgent = strings.TrimSpace(triageStamp.AgentID)
 			if triageAgent == "" {
 				failedSet[PassTriage] = true
 				issues = append(issues, fmt.Sprintf("Hard Ban #3 violation: triage pass requires a non-empty agent_id under orchestration_mode=%s", cfg.OrchestrationMode))
-			} else {
-				for _, revPass := range reviewerPasses {
-					revStamp, hasRev := stampsByPass[revPass]
-					if !hasRev {
-						continue
-					}
-					if strings.TrimSpace(revStamp.AgentID) == triageAgent {
-						failedSet[PassTriage] = true
-						issues = append(issues, fmt.Sprintf(
-							"Hard Ban #3 violation: triage agent_id %q must differ from %s reviewer agent_id under orchestration_mode=%s",
-							prescreens.RedactSecretsInText(triageAgent),
-							revPass,
-							cfg.OrchestrationMode,
-						))
-					}
-				}
+			}
+		}
+		for _, revPass := range reviewerPasses {
+			revStamp, hasRev := stampsByPass[revPass]
+			if !hasRev {
+				continue
+			}
+			revAgent := strings.TrimSpace(revStamp.AgentID)
+			if revAgent == "" {
+				failedSet[revPass] = true
+				issues = append(issues, fmt.Sprintf(
+					"Hard Ban #3 violation: %s pass requires a non-empty agent_id under orchestration_mode=%s",
+					revPass,
+					cfg.OrchestrationMode,
+				))
+				continue
+			}
+			if hasTriage && triageAgent != "" && revAgent == triageAgent {
+				failedSet[PassTriage] = true
+				issues = append(issues, fmt.Sprintf(
+					"Hard Ban #3 violation: triage agent_id %q must differ from %s reviewer agent_id under orchestration_mode=%s",
+					prescreens.RedactSecretsInText(triageAgent),
+					revPass,
+					cfg.OrchestrationMode,
+				))
 			}
 		}
 	}

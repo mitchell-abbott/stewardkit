@@ -1701,6 +1701,7 @@ func runDeliveryBarAndDocGates(
 }
 
 func checkDeliverySweepReceipt(
+	ctx context.Context,
 	root string,
 	cfg *config.Config,
 	effectiveBase string,
@@ -1716,7 +1717,7 @@ func checkDeliverySweepReceipt(
 			Detail: "skipped via --skip-sweep-verify",
 		}
 	}
-	res, err := sweepreceipt.VerifyReceipt(root, sweepreceipt.VerifyOptions{
+	res, err := sweepreceipt.VerifyReceipt(ctx, root, sweepreceipt.VerifyOptions{
 		BaseRef:  effectiveBase,
 		HomeDir:  resolvedHome,
 		Config:   cfg,
@@ -1882,6 +1883,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 
 	// 8. sweep_receipt (fail-closed verification of required review passes and Hard Ban #3)
 	checkList = append(checkList, checkDeliverySweepReceipt(
+		ctx,
 		root,
 		cfg,
 		gitCtx.effectiveBase,

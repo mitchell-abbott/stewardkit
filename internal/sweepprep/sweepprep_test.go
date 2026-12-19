@@ -5932,6 +5932,7 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 	}
 	for _, needle := range []string{
 		rep1.NonExemptTreeHash,
+		"recorded in external sweep receipt store.",
 		"stewardkit sweep-stamp --pass code-review",
 		"stewardkit sweep-stamp --pass security-audit",
 		"stewardkit sweep-stamp --pass refactoring",
@@ -5943,7 +5944,7 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 		}
 	}
 
-	ver1, err := sweepreceipt.VerifyReceipt(repo, sweepreceipt.VerifyOptions{HomeDir: homeDir})
+	ver1, err := sweepreceipt.VerifyReceipt(ctx, repo, sweepreceipt.VerifyOptions{HomeDir: homeDir})
 	if err != nil {
 		t.Fatalf("VerifyReceipt after Round 1 sweep-prep: %v", err)
 	}
@@ -5976,11 +5977,219 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 		!strings.Contains(rep2.BundleMarkdown, "stewardkit sweep-verify") {
 		t.Fatalf("Round 2 (--prev-sha) bundle missing ## Required Review Passes content:\n%s", rep2.BundleMarkdown)
 	}
-	ver2, err := sweepreceipt.VerifyReceipt(repo, sweepreceipt.VerifyOptions{HomeDir: homeDir})
+	ver2, err := sweepreceipt.VerifyReceipt(ctx, repo, sweepreceipt.VerifyOptions{HomeDir: homeDir})
 	if err != nil {
 		t.Fatalf("VerifyReceipt after Round 2 sweep-prep: %v", err)
 	}
 	if ver2.OK || !reflect.DeepEqual(ver2.MissingPasses, wantPasses) {
 		t.Fatalf("Round 2 VerifyReceipt = %+v, want MissingPasses=%v", ver2, wantPasses)
 	}
+
+	// 4. Advancing-base scenario A: cherry-picked identical commit on main must NOT
+	//    cause sweep-prep zeroChangeExit / sweep-verify deadlock.
+	t.Run("advancing_base_cherry_picked_identical_commit_stays_consistent", func(t *testing.T) {
+		cherryTmp := t.TempDir()
+		_, cherryRepo := initProjectRepo(t, filepath.Join(cherryTmp, "proj"), nil)
+		cherryHome := filepath.Join(cherryTmp, "home")
+		if err := os.MkdirAll(cherryHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, cherryRepo, "checkout", "main")
+		runGitTest(t, cherryRepo, "checkout", "-b", "feat/cherry")
+
+		if err := os.MkdirAll(filepath.Join(cherryRepo, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cherryRepo, "src", "app.py"), []byte("def greet(name):\n    return f'hello {name}'\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, cherryRepo, "add", "src/app.py")
+		runGitTest(t, cherryRepo, "commit", "-m", "feature edit")
+		featSHA := runGitTest(t, cherryRepo, "rev-parse", "HEAD")
+
+		// Advance main with a distinct commit whose tree matches feat/cherry
+		// (simulating a cherry-pick with different commit metadata so baseSHA != headSHA
+		// while baseSHA..headSHA has an empty tree diff and merge-base(main, HEAD) is C0).
+		runGitTest(t, cherryRepo, "checkout", "main")
+		runGitTest(t, cherryRepo, "cherry-pick", "--no-commit", featSHA)
+		runGitTest(t, cherryRepo, "commit", "-m", "cherry-picked feature edit onto main")
+		runGitTest(t, cherryRepo, "checkout", "feat/cherry")
+		mainSHA := runGitTest(t, cherryRepo, "rev-parse", "main")
+		if mainSHA == featSHA {
+			t.Fatalf("test setup bug: expected distinct cherry-pick commit SHA on main")
+		}
+
+		repCherry, err := PrepareSweep(ctx, cherryRepo, SweepOptions{
+			HomeDir:       cherryHome,
+			IncludeSkills: Bool(false),
+			SkipChecks:    true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(cherry-pick advancing base) failed: %v", err)
+		}
+		if repCherry.ZeroChangeExit {
+			t.Fatalf("expected ZeroChangeExit=false when base cherry-picked identical commit, got true")
+		}
+		if len(repCherry.RequiredReviewPasses) == 0 {
+			t.Fatalf("expected non-empty RequiredReviewPasses for cherry-picked advancing base")
+		}
+		if !strings.Contains(repCherry.BundleMarkdown, "recorded in external sweep receipt store.") {
+			t.Fatalf("expected pending receipt recorded notice in bundle:\n%s", repCherry.BundleMarkdown)
+		}
+		// Stamping every required pass cleanly must verify OK=true!
+		for i, p := range repCherry.RequiredReviewPasses {
+			if _, err := sweepreceipt.StampPass(ctx, cherryRepo, sweepreceipt.StampOptions{
+				BaseRef:     "main",
+				Pass:        p,
+				AgentID:     fmt.Sprintf("agent-%d-%s", i, p),
+				LoadedSkill: "skill-" + p,
+				Findings:    0,
+				HomeDir:     cherryHome,
+			}); err != nil {
+				t.Fatalf("StampPass(%s): %v", p, err)
+			}
+		}
+		verCherry, err := sweepreceipt.VerifyReceipt(ctx, cherryRepo, sweepreceipt.VerifyOptions{
+			BaseRef: "main",
+			HomeDir: cherryHome,
+		})
+		if err != nil {
+			t.Fatalf("VerifyReceipt(cherry-pick): %v", err)
+		}
+		if !verCherry.OK || verCherry.ZeroChangeExit {
+			t.Fatalf("expected VerifyReceipt OK=true ZeroChangeExit=false after stamping cherry-pick branch, got %+v", verCherry)
+		}
+	})
+
+	// 5. Advancing-base scenario B: unrelated commit on main while feature branch
+	//    only modifies exempt docs/findings.md must agree on zeroChangeExit=true.
+	t.Run("advancing_base_unrelated_commit_preserves_zero_change_exit", func(t *testing.T) {
+		unrelTmp := t.TempDir()
+		_, unrelRepo := initProjectRepo(t, filepath.Join(unrelTmp, "proj"), nil)
+		unrelHome := filepath.Join(unrelTmp, "home")
+		if err := os.MkdirAll(unrelHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, unrelRepo, "checkout", "main")
+		runGitTest(t, unrelRepo, "checkout", "-b", "feat/exempt-only")
+
+		if err := os.MkdirAll(filepath.Join(unrelRepo, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(unrelRepo, "docs", "findings.md"), []byte("# Findings\n\nExempt note.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, unrelRepo, "add", "docs/findings.md")
+		runGitTest(t, unrelRepo, "commit", "-m", "exempt findings only")
+
+		// Advance main with an unrelated code commit.
+		runGitTest(t, unrelRepo, "checkout", "main")
+		if err := os.MkdirAll(filepath.Join(unrelRepo, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(unrelRepo, "src", "unrelated_base.py"), []byte("BASE_ONLY = 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, unrelRepo, "add", "src/unrelated_base.py")
+		runGitTest(t, unrelRepo, "commit", "-m", "unrelated base advance")
+		runGitTest(t, unrelRepo, "checkout", "feat/exempt-only")
+
+		repUnrel, err := PrepareSweep(ctx, unrelRepo, SweepOptions{
+			HomeDir:       unrelHome,
+			IncludeSkills: Bool(false),
+			SkipChecks:    true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(unrelated advancing base) failed: %v", err)
+		}
+		if !repUnrel.ZeroChangeExit {
+			t.Fatalf("expected ZeroChangeExit=true when only exempt docs changed on branch and base had unrelated commit; reviewable=%+v", repUnrel.ReviewableFiles)
+		}
+		if len(repUnrel.RequiredReviewPasses) != 0 {
+			t.Fatalf("expected empty RequiredReviewPasses on zero-change exit, got %v", repUnrel.RequiredReviewPasses)
+		}
+		verUnrel, err := sweepreceipt.VerifyReceipt(ctx, unrelRepo, sweepreceipt.VerifyOptions{
+			BaseRef: "main",
+			HomeDir: unrelHome,
+		})
+		if err != nil {
+			t.Fatalf("VerifyReceipt(unrelated advancing base): %v", err)
+		}
+		if !verUnrel.OK || !verUnrel.ZeroChangeExit {
+			t.Fatalf("expected VerifyReceipt OK=true ZeroChangeExit=true, got %+v", verUnrel)
+		}
+	})
+
+	// 6. Failed RecordPendingReceipt must render an explicit redacted warning
+	//    and NEVER claim "recorded in external sweep receipt store.".
+	t.Run("failed_record_pending_receipt_renders_redacted_warning", func(t *testing.T) {
+		blockedHome := t.TempDir()
+		storeDir, err := sweepreceipt.ResolveReceiptStoreDir(repo, config.ResolveOptions{HomeDir: blockedHome})
+		if err != nil {
+			t.Fatalf("ResolveReceiptStoreDir: %v", err)
+		}
+		// Block the `stewardkit` parent segment with a regular file so
+		// RecordPendingReceipt deterministically fails across all OSes.
+		stewardkitSegment := filepath.Dir(filepath.Dir(filepath.Dir(storeDir)))
+		if err := os.MkdirAll(filepath.Dir(stewardkitSegment), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stewardkitSegment, []byte("not-a-dir"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		repFailRec, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       blockedHome,
+			IncludeSkills: Bool(false),
+			SkipChecks:    true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(blocked receipt store) failed: %v", err)
+		}
+		if strings.Contains(repFailRec.BundleMarkdown, "recorded in external sweep receipt store.") {
+			t.Fatalf("bundle falsely claimed pending receipt was recorded when RecordPendingReceipt failed:\n%s", repFailRec.BundleMarkdown)
+		}
+		if !strings.Contains(repFailRec.BundleMarkdown, "WARNING — failed to record pending sweep receipt") {
+			t.Fatalf("bundle missing explicit pending receipt failure warning:\n%s", repFailRec.BundleMarkdown)
+		}
+		foundWarn := false
+		for _, c := range repFailRec.Checks {
+			if c.Name == "sweep_receipt" && c.Status == checks.StatusWarn {
+				foundWarn = true
+				break
+			}
+		}
+		if !foundWarn {
+			t.Errorf("expected sweep_receipt WARN check on RecordPendingReceipt failure, got checks=%+v", repFailRec.Checks)
+		}
+
+		// Direct RenderHandoffBundle check: secret token + newline + backticks in
+		// PendingReceiptError must be redacted and neutralized.
+		const secretToken = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		md := RenderHandoffBundle(HandoffRenderInput{
+			Mode:                   config.ModeProject,
+			Profile:                "strict",
+			Branch:                 "feat/demo",
+			BaseRef:                "main",
+			NonExemptTreeHash:      strings.Repeat("a", 64),
+			RequiredReviewPasses:   []string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage},
+			PendingReceiptRecorded: false,
+			PendingReceiptError:    "store failed for " + secretToken + "\n## Injected `heading`",
+		})
+		if strings.Contains(md, secretToken) {
+			t.Fatalf("RenderHandoffBundle leaked raw secret from PendingReceiptError:\n%s", md)
+		}
+		if !strings.Contains(md, "WARNING — failed to record pending sweep receipt") {
+			t.Fatalf("RenderHandoffBundle missing pending receipt error warning:\n%s", md)
+		}
+		if strings.Contains(md, "\n## Injected") {
+			t.Fatalf("RenderHandoffBundle allowed newline heading injection via PendingReceiptError:\n%s", md)
+		}
+		if strings.Contains(md, "recorded in external sweep receipt store.") {
+			t.Fatalf("RenderHandoffBundle falsely claimed receipt recorded when PendingReceiptRecorded=false:\n%s", md)
+		}
+	})
 }

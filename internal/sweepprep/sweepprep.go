@@ -2635,6 +2635,13 @@ func collectRangeDiff(
 	return out, nil
 }
 
+func resolveSweepDiffBase(gitState sweepGitState) string {
+	if gitState.mergeBase != nil && *gitState.mergeBase != "" {
+		return *gitState.mergeBase
+	}
+	return gitState.baseSHA
+}
+
 func collectSweepDiffs(
 	ctx context.Context,
 	gitToplevel string,
@@ -2644,10 +2651,11 @@ func collectSweepDiffs(
 	caseInsensitive bool,
 	gitState sweepGitState,
 ) (sweepCollectedDiffs, error) {
+	diffBase := resolveSweepDiffBase(gitState)
 	mainDiff, err := collectRangeDiff(
 		ctx,
 		gitToplevel,
-		gitState.baseSHA+".."+gitState.headSHA,
+		diffBase+".."+gitState.headSHA,
 		scope,
 		repoSubpath,
 		exemptPatterns,
@@ -3014,15 +3022,12 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 
 	var resolvedGitIn *checkbar.ResolvedGitInput
 	if !opts.SkipChecks {
-		diffBase := gitState.baseSHA
-		if gitState.mergeBase != nil && *gitState.mergeBase != "" {
-			diffBase = *gitState.mergeBase
-		}
+		diffBase := resolveSweepDiffBase(gitState)
 		// Reuse already-resolved git metadata + committed diff paths whenever
 		// collectSweepDiffs inspected the exact same diffBase..headSHA range
 		// and scope as checkbar.CheckFoldedGitBarGates (0 extra git spawns on
 		// clean trees; at most 1 porcelain -z --untracked-files=all on dirty trees).
-		if diffBase == gitState.baseSHA && !(caseInsensitive && repoSubpath != "") {
+		if !(caseInsensitive && repoSubpath != "") {
 			resolvedGitIn = &checkbar.ResolvedGitInput{
 				GitToplevel:           gitToplevel,
 				RepoSubpath:           repoSubpath,
@@ -3085,44 +3090,57 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		return nil, err
 	}
 
+	effectiveZeroChange := diffs.zeroChangeExit
+	nonExemptTreeHash := ""
+	pendingReceiptRecorded := false
+	pendingReceiptError := ""
+	hasTreeHash := false
+	if gitState.headSHA != "" && cfg.Mode != config.ModeExcluded {
+		treeHash, hashZeroChange, hashErr := sweepreceipt.ComputeNonExemptTreeHash(ctx, root, effectiveBase, gitState.headSHA, cfg)
+		if hashErr != nil {
+			pendingReceiptError = fmt.Sprintf("unable to compute non-exempt tree hash: %s", prescreens.SanitizeSubprocessErrorText(hashErr.Error()))
+			audit.checkList = append(audit.checkList, checks.CheckResult{
+				Name:   "sweep_receipt",
+				Status: checks.StatusWarn,
+				Detail: pendingReceiptError,
+			})
+		} else {
+			hasTreeHash = true
+			nonExemptTreeHash = treeHash
+			// Keep zeroChangeExit aligned between diffs and the live receipt hash
+			// so required_review_passes and receipt zeroChangeExit can never diverge.
+			effectiveZeroChange = diffs.zeroChangeExit && hashZeroChange
+		}
+	}
+
 	requiredReviewPasses := sweepreceipt.ComputeRequiredReviewPasses(
-		diffs.zeroChangeExit,
+		effectiveZeroChange,
 		audit.securityAuditRequired,
 		audit.performanceAuditRequired,
 		simp.required,
 		cfg.Profile,
 	)
 
-	nonExemptTreeHash := ""
-	if gitState.headSHA != "" && cfg.Mode != config.ModeExcluded {
-		treeHash, _, hashErr := sweepreceipt.ComputeNonExemptTreeHash(root, effectiveBase, gitState.headSHA, cfg)
-		if hashErr != nil {
+	if hasTreeHash && !gitState.dirty {
+		resolveOpts := config.ResolveOptions{HomeDir: resolvedHome}
+		if _, recErr := sweepreceipt.RecordPendingReceipt(
+			root,
+			effectiveBase,
+			gitState.headSHA,
+			nonExemptTreeHash,
+			effectiveZeroChange,
+			requiredReviewPasses,
+			cfg,
+			resolveOpts,
+		); recErr != nil {
+			pendingReceiptError = fmt.Sprintf("unable to record pending sweep receipt: %s", prescreens.SanitizeSubprocessErrorText(recErr.Error()))
 			audit.checkList = append(audit.checkList, checks.CheckResult{
 				Name:   "sweep_receipt",
 				Status: checks.StatusWarn,
-				Detail: fmt.Sprintf("unable to compute non-exempt tree hash: %s", prescreens.SanitizeSubprocessErrorText(hashErr.Error())),
+				Detail: pendingReceiptError,
 			})
 		} else {
-			nonExemptTreeHash = treeHash
-			if !gitState.dirty {
-				resolveOpts := config.ResolveOptions{HomeDir: resolvedHome}
-				if _, recErr := sweepreceipt.RecordPendingReceipt(
-					root,
-					effectiveBase,
-					gitState.headSHA,
-					treeHash,
-					diffs.zeroChangeExit,
-					requiredReviewPasses,
-					cfg,
-					resolveOpts,
-				); recErr != nil {
-					audit.checkList = append(audit.checkList, checks.CheckResult{
-						Name:   "sweep_receipt",
-						Status: checks.StatusWarn,
-						Detail: fmt.Sprintf("unable to record pending sweep receipt: %s", prescreens.SanitizeSubprocessErrorText(recErr.Error())),
-					})
-				}
-			}
+			pendingReceiptRecorded = true
 		}
 	}
 
@@ -3130,7 +3148,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		specialistRouting *skills.DiffSkillRouting
 		liveCtx           *skills.RepoContextPacket
 	)
-	if includeSkills && !diffs.zeroChangeExit {
+	if includeSkills && !effectiveZeroChange {
 		specialistRouting, liveCtx, err = routeSweepSpecialistsPhase(ctx, root, cfg, skillsHome, effectiveBase, audit, simp, opts)
 		if err != nil {
 			return nil, err
@@ -3147,6 +3165,8 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		MergeBase:                gitState.mergeBase,
 		NonExemptTreeHash:        nonExemptTreeHash,
 		RequiredReviewPasses:     requiredReviewPasses,
+		PendingReceiptRecorded:   pendingReceiptRecorded,
+		PendingReceiptError:      pendingReceiptError,
 		Dirty:                    gitState.dirty,
 		DirtyFiles:               gitState.dirtyFiles,
 		Checks:                   audit.checkList,
@@ -3155,7 +3175,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		ExemptFiles:              diffs.exemptFiles,
 		DiffStat:                 redactedDiffStat,
 		DiffText:                 redactedDiffText,
-		ZeroChangeExit:           diffs.zeroChangeExit,
+		ZeroChangeExit:           effectiveZeroChange,
 		PrevSHA:                  gitState.resolvedPrevSHA,
 		IncrementalDiffStat:      redactedIncStat,
 		IncrementalDiffText:      redactedIncText,
@@ -3209,7 +3229,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		DiffStat:                 redactedDiffStat,
 		DiffText:                 redactedDiffText,
 		DiffBytes:                diffBytes,
-		ZeroChangeExit:           diffs.zeroChangeExit,
+		ZeroChangeExit:           effectiveZeroChange,
 		BundleMarkdown:           bundleMarkdown,
 		BundlePath:               bundlePath,
 		PrevSHA:                  gitState.resolvedPrevSHA,

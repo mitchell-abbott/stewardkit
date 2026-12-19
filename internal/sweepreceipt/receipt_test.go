@@ -1,6 +1,9 @@
 package sweepreceipt
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -76,6 +79,8 @@ func initTestRepo(t *testing.T, profile, orchMode string) (repo, home string, cf
 }
 
 func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
+	ctx := context.Background()
+
 	t.Run("exempt_only_branch_is_zero_change_exit", func(t *testing.T) {
 		repo, home, cfg := initTestRepo(t, "strict", "subagents")
 
@@ -84,7 +89,7 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 		runGit(t, repo, "add", ".")
 		runGit(t, repo, "commit", "-m", "exempt docs only")
 
-		hash, zero, err := ComputeNonExemptTreeHash(repo, "main", "HEAD", cfg)
+		hash, zero, err := ComputeNonExemptTreeHash(ctx, repo, "main", "HEAD", cfg)
 		if err != nil {
 			t.Fatalf("ComputeNonExemptTreeHash: %v", err)
 		}
@@ -95,7 +100,7 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 			t.Errorf("hash = %q, want canonical empty SHA-256 %q", hash, emptySHA256Hex)
 		}
 
-		res, err := VerifyReceipt(repo, VerifyOptions{
+		res, err := VerifyReceipt(ctx, repo, VerifyOptions{
 			BaseRef: "main",
 			HomeDir: home,
 			Config:  cfg,
@@ -117,7 +122,7 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 		runGit(t, repo, "commit", "-m", "code change v2")
 
 		head1 := runGit(t, repo, "rev-parse", "HEAD")
-		hash1, zero1, err := ComputeNonExemptTreeHash(repo, "main", head1, cfg)
+		hash1, zero1, err := ComputeNonExemptTreeHash(ctx, repo, "main", head1, cfg)
 		if err != nil {
 			t.Fatalf("ComputeNonExemptTreeHash #1: %v", err)
 		}
@@ -129,7 +134,7 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 		if _, err := RecordPendingReceipt(repo, "main", head1, hash1, false, required, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
 			t.Fatalf("RecordPendingReceipt: %v", err)
 		}
-		if _, err := StampPass(repo, StampOptions{
+		if _, err := StampPass(ctx, repo, StampOptions{
 			BaseRef:     "main",
 			Pass:        PassCodeReview,
 			AgentID:     "reviewer-1",
@@ -140,7 +145,7 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("StampPass(code-review): %v", err)
 		}
-		if _, err := StampPass(repo, StampOptions{
+		if _, err := StampPass(ctx, repo, StampOptions{
 			BaseRef:     "main",
 			Pass:        PassTriage,
 			AgentID:     "triager-1",
@@ -162,7 +167,7 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 		if head2 == head1 {
 			t.Fatal("expected HEAD to advance after exempt commit")
 		}
-		hash2, zero2, err := ComputeNonExemptTreeHash(repo, "main", head2, cfg)
+		hash2, zero2, err := ComputeNonExemptTreeHash(ctx, repo, "main", head2, cfg)
 		if err != nil {
 			t.Fatalf("ComputeNonExemptTreeHash #2: %v", err)
 		}
@@ -171,7 +176,7 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 		}
 
 		// Existing receipt STILL verifies cleanly after exempt commit.
-		resExempt, err := VerifyReceipt(repo, VerifyOptions{
+		resExempt, err := VerifyReceipt(ctx, repo, VerifyOptions{
 			BaseRef: "main",
 			HomeDir: home,
 			Config:  cfg,
@@ -189,7 +194,7 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 		runGit(t, repo, "commit", "-m", "1-line code edit")
 
 		head3 := runGit(t, repo, "rev-parse", "HEAD")
-		hash3, zero3, err := ComputeNonExemptTreeHash(repo, "main", head3, cfg)
+		hash3, zero3, err := ComputeNonExemptTreeHash(ctx, repo, "main", head3, cfg)
 		if err != nil {
 			t.Fatalf("ComputeNonExemptTreeHash #3: %v", err)
 		}
@@ -197,7 +202,7 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 			t.Fatalf("1-line code edit must change tree hash: hash1=%q hash3=%q zero=%v", hash1, hash3, zero3)
 		}
 
-		resInvalid, err := VerifyReceipt(repo, VerifyOptions{
+		resInvalid, err := VerifyReceipt(ctx, repo, VerifyOptions{
 			BaseRef: "main",
 			HomeDir: home,
 			Config:  cfg,
@@ -223,7 +228,7 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 		runGit(t, repo, "add", ".")
 		runGit(t, repo, "commit", "-m", "literal backslash file")
 
-		hash, zero, err := ComputeNonExemptTreeHash(repo, "main", "HEAD", cfg)
+		hash, zero, err := ComputeNonExemptTreeHash(ctx, repo, "main", "HEAD", cfg)
 		if err != nil {
 			t.Fatalf("ComputeNonExemptTreeHash: %v", err)
 		}
@@ -239,7 +244,7 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 		runGit(t, repo, "commit", "-m", "add script")
 
 		head1 := runGit(t, repo, "rev-parse", "HEAD")
-		hash1, zero1, err := ComputeNonExemptTreeHash(repo, "main", head1, cfg)
+		hash1, zero1, err := ComputeNonExemptTreeHash(ctx, repo, "main", head1, cfg)
 		if err != nil || zero1 {
 			t.Fatalf("ComputeNonExemptTreeHash before chmod: hash=%q zero=%v err=%v", hash1, zero1, err)
 		}
@@ -247,17 +252,17 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 		if _, err := RecordPendingReceipt(repo, "main", head1, hash1, false, required, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
 			t.Fatalf("RecordPendingReceipt: %v", err)
 		}
-		if _, err := StampPass(repo, StampOptions{
+		if _, err := StampPass(ctx, repo, StampOptions{
 			BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-1", Findings: 0, HomeDir: home, Config: cfg,
 		}); err != nil {
 			t.Fatalf("StampPass(code-review): %v", err)
 		}
-		if _, err := StampPass(repo, StampOptions{
+		if _, err := StampPass(ctx, repo, StampOptions{
 			BaseRef: "main", Pass: PassTriage, AgentID: "triage-1", Findings: 0, HomeDir: home, Config: cfg,
 		}); err != nil {
 			t.Fatalf("StampPass(triage): %v", err)
 		}
-		resBefore, err := VerifyReceipt(repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		resBefore, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
 		if err != nil || !resBefore.OK {
 			t.Fatalf("VerifyReceipt before chmod: res=%+v err=%v", resBefore, err)
 		}
@@ -267,14 +272,14 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 		runGit(t, repo, "commit", "-m", "make script executable")
 
 		head2 := runGit(t, repo, "rev-parse", "HEAD")
-		hash2, zero2, err := ComputeNonExemptTreeHash(repo, "main", head2, cfg)
+		hash2, zero2, err := ComputeNonExemptTreeHash(ctx, repo, "main", head2, cfg)
 		if err != nil || zero2 {
 			t.Fatalf("ComputeNonExemptTreeHash after chmod: hash=%q zero=%v err=%v", hash2, zero2, err)
 		}
 		if hash2 == hash1 {
 			t.Fatalf("git chmod +x mode change did not invalidate non_exempt_tree_hash (hash=%q)", hash2)
 		}
-		resAfter, err := VerifyReceipt(repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		resAfter, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
 		if err != nil {
 			t.Fatalf("VerifyReceipt after chmod: %v", err)
 		}
@@ -292,7 +297,7 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 		runGit(t, repo, "add", ".")
 		runGit(t, repo, "commit", "-m", "edit nits without exempting nits_dir")
 
-		hash, zero, err := ComputeNonExemptTreeHash(repo, "main", "HEAD", cfg)
+		hash, zero, err := ComputeNonExemptTreeHash(ctx, repo, "main", "HEAD", cfg)
 		if err != nil {
 			t.Fatalf("ComputeNonExemptTreeHash: %v", err)
 		}
@@ -300,9 +305,167 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 			t.Fatalf("expected docs/nits edit to be non-exempt when omitted from bar.exempt_review_files (zero=%v hash=%q)", zero, hash)
 		}
 	})
+
+	t.Run("parseDiffRawZ_and_canonical_hash_format", func(t *testing.T) {
+		sha1Zero := strings.Repeat("0", 40)
+		sha1A := "1111111111111111111111111111111111111111"
+		sha1B := "2222222222222222222222222222222222222222"
+		sha256A := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		sha256B := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+		raw := strings.Join([]string{
+			":000000 100644 " + sha1Zero + " " + sha1A + " A\x00dir/with space.go\x00",
+			":100644 100755 " + sha1A + " " + sha1A + " M\x00scripts/run.sh\x00",
+			":100644 000000 " + sha1A + " " + sha1Zero + " D\x00deleted/old.go\x00",
+			":100644 120000 " + sha1A + " " + sha1B + " T\x00links/sym\x00",
+			":160000 160000 " + sha256A + " " + sha256B + " M\x00vendor/submod\x00",
+			":000000 100644 " + strings.Repeat("0", 64) + " " + sha256A + " A\x00weird/line\nbreak\\slash.txt\x00",
+		}, "")
+
+		got := parseDiffRawZ(raw)
+		want := []diffRawEntry{
+			{path: "dir/with space.go", status: "A", mode: "100644", oid: sha1A},
+			{path: "scripts/run.sh", status: "M", mode: "100755", oid: sha1A},
+			{path: "deleted/old.go", status: "D", mode: "", oid: ""},
+			{path: "links/sym", status: "T", mode: "120000", oid: sha1B},
+			{path: "vendor/submod", status: "M", mode: "160000", oid: sha256B},
+			{path: "weird/line\nbreak\\slash.txt", status: "A", mode: "100644", oid: sha256A},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("parseDiffRawZ mismatch:\n got=%+v\nwant=%+v", got, want)
+		}
+
+		// Verify live ComputeNonExemptTreeHash emits the exact canonical
+		// `path\0status\0mode\0oid\n` digest for add + modify + delete.
+		repo, _, cfg := initTestRepo(t, "standard", "auto")
+		writeTestFile(t, filepath.Join(repo, "src", "added.go"), "package app\n\nvar Added = 1\n")
+		if err := os.Remove(filepath.Join(repo, "src", "app.go")); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, repo, "add", "-A")
+		runGit(t, repo, "commit", "-m", "add and delete")
+
+		addedOID := runGit(t, repo, "rev-parse", "HEAD:src/added.go")
+		h := sha256.New()
+		_, _ = h.Write([]byte("src/added.go\x00A\x00100644\x00" + addedOID + "\n"))
+		_, _ = h.Write([]byte("src/app.go\x00D\x00\x00\n"))
+		wantDigest := hex.EncodeToString(h.Sum(nil))
+
+		gotDigest, zero, err := ComputeNonExemptTreeHash(ctx, repo, "main", "HEAD", cfg)
+		if err != nil || zero {
+			t.Fatalf("ComputeNonExemptTreeHash: digest=%q zero=%v err=%v", gotDigest, zero, err)
+		}
+		if gotDigest != wantDigest {
+			t.Errorf("canonical tree hash mismatch:\n got=%s\nwant=%s", gotDigest, wantDigest)
+		}
+	})
+
+	t.Run("monorepo_ignorecase_subpath_scopes_diff_and_exempts", func(t *testing.T) {
+		tmp := t.TempDir()
+		mono := filepath.Join(tmp, "mono")
+		svcDir := filepath.Join(mono, "Packages", "ServiceA")
+		otherDir := filepath.Join(mono, "Packages", "Other")
+		writeTestFile(t, filepath.Join(svcDir, "app.go"), "package svca\n\nvar V = 1\n")
+		writeTestFile(t, filepath.Join(svcDir, "docs", "findings.md"), "# Findings\n")
+		writeTestFile(t, filepath.Join(otherDir, "other.go"), "package other\n\nvar O = 1\n")
+
+		cmd := exec.Command("git", "init", "-b", "main", mono)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init: %v\n%s", err, string(out))
+		}
+		runGit(t, mono, "config", "user.email", "test@example.com")
+		runGit(t, mono, "config", "user.name", "Test User")
+		runGit(t, mono, "config", "core.ignorecase", "true")
+		runGit(t, mono, "add", ".")
+		runGit(t, mono, "commit", "-m", "init mono")
+		runGit(t, mono, "checkout", "-b", "feat/svc-a")
+
+		cfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Mode = config.ModeProject
+		cfg.Git.DefaultBranch = "main"
+
+		// Change outside ServiceA only -> zeroChangeExit=true for ServiceA.
+		writeTestFile(t, filepath.Join(otherDir, "other.go"), "package other\n\nvar O = 2\n")
+		runGit(t, mono, "add", ".")
+		runGit(t, mono, "commit", "-m", "touch sibling package only")
+
+		hOutside, zeroOutside, err := ComputeNonExemptTreeHash(ctx, svcDir, "main", "HEAD", cfg)
+		if err != nil {
+			t.Fatalf("ComputeNonExemptTreeHash(outside): %v", err)
+		}
+		if !zeroOutside || hOutside != emptySHA256Hex {
+			t.Fatalf("expected zeroChangeExit=true when only sibling package changed, got zero=%v hash=%q", zeroOutside, hOutside)
+		}
+
+		// Now change inside ServiceA -> non-zero hash scoped to ServiceA.
+		writeTestFile(t, filepath.Join(svcDir, "app.go"), "package svca\n\nvar V = 2\n")
+		runGit(t, mono, "add", ".")
+		runGit(t, mono, "commit", "-m", "touch service a")
+
+		h1, zero1, err := ComputeNonExemptTreeHash(ctx, svcDir, "main", "HEAD", cfg)
+		if err != nil || zero1 {
+			t.Fatalf("ComputeNonExemptTreeHash(svcDir): hash=%q zero=%v err=%v", h1, zero1, err)
+		}
+
+		// Another sibling change + exempt doc inside ServiceA must NOT alter ServiceA hash.
+		writeTestFile(t, filepath.Join(otherDir, "other.go"), "package other\n\nvar O = 3\n")
+		writeTestFile(t, filepath.Join(svcDir, "docs", "findings.md"), "# Findings\n\nUpdated\n")
+		runGit(t, mono, "add", ".")
+		runGit(t, mono, "commit", "-m", "sibling + exempt doc")
+
+		h2, zero2, err := ComputeNonExemptTreeHash(ctx, svcDir, "main", "HEAD", cfg)
+		if err != nil || zero2 {
+			t.Fatalf("ComputeNonExemptTreeHash(svcDir #2): hash=%q zero=%v err=%v", h2, zero2, err)
+		}
+		if h2 != h1 {
+			t.Errorf("sibling/exempt change altered monorepo subpath hash: h1=%q h2=%q", h1, h2)
+		}
+	})
+
+	t.Run("unrelated_histories_fall_back_to_baseSHA", func(t *testing.T) {
+		repo, _, cfg := initTestRepo(t, "standard", "auto")
+		runGit(t, repo, "checkout", "--orphan", "feat/orphan")
+		runGit(t, repo, "rm", "-rf", ".")
+		writeTestFile(t, filepath.Join(repo, "src", "orphan.go"), "package orphan\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "orphan root commit")
+
+		hash, zero, err := ComputeNonExemptTreeHash(ctx, repo, "main", "HEAD", cfg)
+		if err != nil {
+			t.Fatalf("ComputeNonExemptTreeHash(unrelated histories): %v", err)
+		}
+		if zero || !sha256HexRE.MatchString(hash) {
+			t.Fatalf("expected valid non-zero hash via baseSHA fallback, got hash=%q zero=%v", hash, zero)
+		}
+	})
+
+	t.Run("pre_canceled_context_returns_context_canceled", func(t *testing.T) {
+		repo, home, cfg := initTestRepo(t, "standard", "auto")
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if _, _, err := ComputeNonExemptTreeHash(canceledCtx, repo, "main", "HEAD", cfg); !errors.Is(err, context.Canceled) {
+			t.Errorf("ComputeNonExemptTreeHash(canceled) err = %v, want context.Canceled", err)
+		}
+		if _, err := StampPass(canceledCtx, repo, StampOptions{
+			BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-1", HomeDir: home, Config: cfg,
+		}); !errors.Is(err, context.Canceled) {
+			t.Errorf("StampPass(canceled) err = %v, want context.Canceled", err)
+		}
+		if _, err := VerifyReceipt(canceledCtx, repo, VerifyOptions{
+			BaseRef: "main", HomeDir: home, Config: cfg,
+		}); !errors.Is(err, context.Canceled) {
+			t.Errorf("VerifyReceipt(canceled) err = %v, want context.Canceled", err)
+		}
+	})
 }
 
 func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *testing.T) {
+	ctx := context.Background()
+
 	// Verify ComputeRequiredReviewPasses matrix first.
 	if got := ComputeRequiredReviewPasses(true, true, true, true, "strict"); len(got) != 0 || got == nil {
 		t.Errorf("zeroChangeExit should return non-nil empty slice, got %#v", got)
@@ -322,7 +485,7 @@ func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *test
 	runGit(t, repo, "commit", "-m", "feature code")
 
 	head := runGit(t, repo, "rev-parse", "HEAD")
-	treeHash, zero, err := ComputeNonExemptTreeHash(repo, "main", head, cfg)
+	treeHash, zero, err := ComputeNonExemptTreeHash(ctx, repo, "main", head, cfg)
 	if err != nil || zero {
 		t.Fatalf("ComputeNonExemptTreeHash: hash=%q zero=%v err=%v", treeHash, zero, err)
 	}
@@ -333,12 +496,12 @@ func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *test
 	}
 
 	// Reject invalid pass and invalid severity_tally in StampPass.
-	if _, err := StampPass(repo, StampOptions{
+	if _, err := StampPass(ctx, repo, StampOptions{
 		BaseRef: "main", Pass: "bogus-pass", HomeDir: home, Config: cfg,
 	}); err == nil {
 		t.Error("expected error for unknown pass")
 	}
-	if _, err := StampPass(repo, StampOptions{
+	if _, err := StampPass(ctx, repo, StampOptions{
 		BaseRef: "main", Pass: PassSecurityAudit, SeverityTally: "0/0/bad/0", HomeDir: home, Config: cfg,
 	}); err == nil {
 		t.Error("expected error for malformed severity_tally")
@@ -347,7 +510,7 @@ func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *test
 	// Stamp code-review, performance-audit, triage; omit security-audit and refactoring.
 	stamp := func(pass, agent string, findings int, tally string) *StampResult {
 		t.Helper()
-		res, serr := StampPass(repo, StampOptions{
+		res, serr := StampPass(ctx, repo, StampOptions{
 			BaseRef:       "main",
 			Pass:          pass,
 			AgentID:       agent,
@@ -368,7 +531,7 @@ func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *test
 	stamp(PassTriage, "agent-triage", 0, "")
 
 	// Missing security-audit and refactoring -> FAIL closed.
-	resMissing, err := VerifyReceipt(repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+	resMissing, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
 	if err != nil {
 		t.Fatalf("VerifyReceipt(missing): %v", err)
 	}
@@ -381,7 +544,7 @@ func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *test
 
 	// Stamp security-audit with non-zero severity tally 0/0/1/0 (even with Findings=0) -> FAIL closed.
 	stamp(PassSecurityAudit, "agent-sec", 0, "0/0/1/0")
-	resBadTally, err := VerifyReceipt(repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+	resBadTally, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
 	if err != nil {
 		t.Fatalf("VerifyReceipt(bad tally): %v", err)
 	}
@@ -392,7 +555,7 @@ func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *test
 	// Fix security-audit tally to 0/0/0/0, but stamp refactoring with Findings=2 -> FAIL closed.
 	stamp(PassSecurityAudit, "agent-sec", 0, "0/0/0/0")
 	stamp(PassRefactoring, "agent-ref", 2, "")
-	resRefFindings, err := VerifyReceipt(repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+	resRefFindings, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
 	if err != nil {
 		t.Fatalf("VerifyReceipt(ref findings): %v", err)
 	}
@@ -410,7 +573,7 @@ func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *test
 		t.Fatalf("RecordPendingReceipt (preserve stamps): %v", err)
 	}
 
-	resPass, err := VerifyReceipt(repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+	resPass, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
 	if err != nil {
 		t.Fatalf("VerifyReceipt(all clean): %v", err)
 	}
@@ -427,7 +590,7 @@ func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *test
 	runGit(t, repoPre, "add", ".")
 	runGit(t, repoPre, "commit", "-m", "precommit change")
 
-	preRes, err := StampPass(repoPre, StampOptions{
+	preRes, err := StampPass(ctx, repoPre, StampOptions{
 		BaseRef:   "main",
 		Pass:      PassFixVerify,
 		AgentID:   "agent-fix-verify",
@@ -445,68 +608,123 @@ func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *test
 }
 
 func TestSweepReceiptVerifyEnforcesHardBan3DistinctTriager(t *testing.T) {
+	ctx := context.Background()
+
 	cases := []struct {
-		name           string
-		profile        string
-		orchMode       string
-		triageAgent    string
-		reviewerAgent  string
-		wantOK         bool
-		wantFailTriage bool
+		name            string
+		profile         string
+		orchMode        string
+		codeReviewAgent string
+		refactorAgent   string
+		triageAgent     string
+		skipTriageStamp bool
+		wantOK          bool
+		wantFailedPass  string
 	}{
 		{
-			name:           "subagents_same_agent_fails",
-			profile:        "strict",
-			orchMode:       "subagents",
-			triageAgent:    "agent-shared",
-			reviewerAgent:  "agent-shared",
-			wantOK:         false,
-			wantFailTriage: true,
+			name:            "subagents_same_agent_fails",
+			profile:         "strict",
+			orchMode:        "subagents",
+			codeReviewAgent: "agent-cr-other",
+			refactorAgent:   "agent-shared",
+			triageAgent:     "agent-shared",
+			wantOK:          false,
+			wantFailedPass:  PassTriage,
 		},
 		{
-			name:           "auto_same_agent_fails",
-			profile:        "standard",
-			orchMode:       "auto",
-			triageAgent:    "agent-shared",
-			reviewerAgent:  "agent-shared",
-			wantOK:         false,
-			wantFailTriage: true,
+			name:            "auto_same_agent_fails",
+			profile:         "standard",
+			orchMode:        "auto",
+			codeReviewAgent: "agent-cr-other",
+			refactorAgent:   "agent-shared",
+			triageAgent:     "agent-shared",
+			wantOK:          false,
+			wantFailedPass:  PassTriage,
 		},
 		{
-			name:           "subagents_empty_triager_agent_fails",
-			profile:        "strict",
-			orchMode:       "subagents",
-			triageAgent:    "",
-			reviewerAgent:  "agent-rev",
-			wantOK:         false,
-			wantFailTriage: true,
+			name:            "subagents_empty_triager_agent_fails",
+			profile:         "strict",
+			orchMode:        "subagents",
+			codeReviewAgent: "agent-cr-other",
+			refactorAgent:   "agent-rev",
+			triageAgent:     "",
+			wantOK:          false,
+			wantFailedPass:  PassTriage,
 		},
 		{
-			name:           "subagents_distinct_triager_passes",
-			profile:        "strict",
-			orchMode:       "subagents",
-			triageAgent:    "agent-triager",
-			reviewerAgent:  "agent-rev",
-			wantOK:         true,
-			wantFailTriage: false,
+			name:            "subagents_empty_refactoring_reviewer_agent_fails",
+			profile:         "strict",
+			orchMode:        "subagents",
+			codeReviewAgent: "agent-cr",
+			refactorAgent:   "",
+			triageAgent:     "agent-triager",
+			wantOK:          false,
+			wantFailedPass:  PassRefactoring,
 		},
 		{
-			name:           "single_agent_same_agent_passes",
-			profile:        "strict",
-			orchMode:       "single-agent",
-			triageAgent:    "solo-agent",
-			reviewerAgent:  "solo-agent",
-			wantOK:         true,
-			wantFailTriage: false,
+			name:            "auto_whitespace_code_review_agent_fails",
+			profile:         "standard",
+			orchMode:        "auto",
+			codeReviewAgent: "  \t ",
+			refactorAgent:   "agent-ref",
+			triageAgent:     "agent-triager",
+			wantOK:          false,
+			wantFailedPass:  PassCodeReview,
 		},
 		{
-			name:           "light_profile_skips_hard_ban_3",
-			profile:        "light",
-			orchMode:       "subagents",
-			triageAgent:    "agent-shared",
-			reviewerAgent:  "agent-shared",
-			wantOK:         true,
-			wantFailTriage: false,
+			name:            "subagents_empty_code_review_agent_fails_without_triage_stamp",
+			profile:         "strict",
+			orchMode:        "subagents",
+			codeReviewAgent: "",
+			refactorAgent:   "agent-ref",
+			skipTriageStamp: true,
+			wantOK:          false,
+			wantFailedPass:  PassCodeReview,
+		},
+		{
+			name:            "subagents_distinct_triager_passes",
+			profile:         "strict",
+			orchMode:        "subagents",
+			codeReviewAgent: "agent-cr-other",
+			refactorAgent:   "agent-rev",
+			triageAgent:     "agent-triager",
+			wantOK:          true,
+		},
+		{
+			name:            "single_agent_same_agent_passes",
+			profile:         "strict",
+			orchMode:        "single-agent",
+			codeReviewAgent: "solo-agent",
+			refactorAgent:   "solo-agent",
+			triageAgent:     "solo-agent",
+			wantOK:          true,
+		},
+		{
+			name:            "single_agent_empty_reviewer_agent_passes",
+			profile:         "strict",
+			orchMode:        "single-agent",
+			codeReviewAgent: "",
+			refactorAgent:   "   ",
+			triageAgent:     "",
+			wantOK:          true,
+		},
+		{
+			name:            "light_profile_skips_hard_ban_3",
+			profile:         "light",
+			orchMode:        "subagents",
+			codeReviewAgent: "agent-shared",
+			refactorAgent:   "agent-shared",
+			triageAgent:     "agent-shared",
+			wantOK:          true,
+		},
+		{
+			name:            "light_profile_empty_reviewer_agent_passes",
+			profile:         "light",
+			orchMode:        "subagents",
+			codeReviewAgent: "",
+			refactorAgent:   "   ",
+			triageAgent:     "",
+			wantOK:          true,
 		},
 	}
 
@@ -518,7 +736,7 @@ func TestSweepReceiptVerifyEnforcesHardBan3DistinctTriager(t *testing.T) {
 			runGit(t, repo, "commit", "-m", "code edit")
 
 			head := runGit(t, repo, "rev-parse", "HEAD")
-			treeHash, _, err := ComputeNonExemptTreeHash(repo, "main", head, cfg)
+			treeHash, _, err := ComputeNonExemptTreeHash(ctx, repo, "main", head, cfg)
 			if err != nil {
 				t.Fatalf("ComputeNonExemptTreeHash: %v", err)
 			}
@@ -527,34 +745,39 @@ func TestSweepReceiptVerifyEnforcesHardBan3DistinctTriager(t *testing.T) {
 				t.Fatalf("RecordPendingReceipt: %v", err)
 			}
 
-			if _, err := StampPass(repo, StampOptions{
-				BaseRef: "main", Pass: PassCodeReview, AgentID: "agent-cr-other", Findings: 0, HomeDir: home, Config: cfg,
+			if _, err := StampPass(ctx, repo, StampOptions{
+				BaseRef: "main", Pass: PassCodeReview, AgentID: tc.codeReviewAgent, Findings: 0, HomeDir: home, Config: cfg,
 			}); err != nil {
 				t.Fatalf("StampPass(code-review): %v", err)
 			}
-			// Put tc.reviewerAgent on refactoring pass to prove Hard Ban #3 checks ALL reviewer passes!
-			if _, err := StampPass(repo, StampOptions{
-				BaseRef: "main", Pass: PassRefactoring, AgentID: tc.reviewerAgent, Findings: 0, HomeDir: home, Config: cfg,
+			// Put tc.refactorAgent on refactoring pass to prove Hard Ban #3 checks ALL reviewer passes!
+			if _, err := StampPass(ctx, repo, StampOptions{
+				BaseRef: "main", Pass: PassRefactoring, AgentID: tc.refactorAgent, Findings: 0, HomeDir: home, Config: cfg,
 			}); err != nil {
 				t.Fatalf("StampPass(refactoring): %v", err)
 			}
-			if slices.Contains(required, PassTriage) {
-				if _, err := StampPass(repo, StampOptions{
+			if slices.Contains(required, PassTriage) && !tc.skipTriageStamp {
+				if _, err := StampPass(ctx, repo, StampOptions{
 					BaseRef: "main", Pass: PassTriage, AgentID: tc.triageAgent, Findings: 0, HomeDir: home, Config: cfg,
 				}); err != nil {
 					t.Fatalf("StampPass(triage): %v", err)
 				}
 			}
 
-			res, err := VerifyReceipt(repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+			res, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
 			if err != nil {
 				t.Fatalf("VerifyReceipt: %v", err)
 			}
 			if res.OK != tc.wantOK {
 				t.Fatalf("VerifyReceipt.OK = %v, want %v (result=%+v)", res.OK, tc.wantOK, res)
 			}
-			if tc.wantFailTriage && !slices.Contains(res.FailedPasses, PassTriage) {
-				t.Errorf("expected triage in FailedPasses, got %+v", res)
+			if tc.wantFailedPass != "" {
+				if !slices.Contains(res.FailedPasses, tc.wantFailedPass) {
+					t.Errorf("expected %s in FailedPasses, got %+v", tc.wantFailedPass, res)
+				}
+				if !strings.Contains(strings.Join(res.Issues, "; "), "Hard Ban #3") {
+					t.Errorf("expected Hard Ban #3 issue in %+v", res.Issues)
+				}
 			}
 		})
 	}
@@ -566,20 +789,20 @@ func TestSweepReceiptVerifyEnforcesHardBan3DistinctTriager(t *testing.T) {
 		runGit(t, repo, "commit", "-m", "code edit")
 
 		head := runGit(t, repo, "rev-parse", "HEAD")
-		treeHash, _, err := ComputeNonExemptTreeHash(repo, "main", head, cfg)
+		treeHash, _, err := ComputeNonExemptTreeHash(ctx, repo, "main", head, cfg)
 		if err != nil {
 			t.Fatalf("ComputeNonExemptTreeHash: %v", err)
 		}
 		if _, err := RecordPendingReceipt(repo, "main", head, treeHash, false, []string{PassCodeReview}, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
 			t.Fatalf("RecordPendingReceipt: %v", err)
 		}
-		if _, err := StampPass(repo, StampOptions{
+		if _, err := StampPass(ctx, repo, StampOptions{
 			BaseRef: "main", Pass: PassCodeReview, AgentID: "agent-cr", Findings: 0, HomeDir: home, Config: cfg,
 		}); err != nil {
 			t.Fatalf("StampPass(code-review): %v", err)
 		}
 
-		res, err := VerifyReceipt(repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		res, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
 		if err != nil {
 			t.Fatalf("VerifyReceipt: %v", err)
 		}
@@ -593,25 +816,27 @@ func TestSweepReceiptVerifyEnforcesHardBan3DistinctTriager(t *testing.T) {
 }
 
 func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
+	ctx := context.Background()
+
 	t.Run("mode_excluded_fails_closed_without_disk_or_git_io", func(t *testing.T) {
 		nonExistent := filepath.Join(t.TempDir(), "does-not-exist-excluded")
 		home := t.TempDir()
 		exclCfg, _ := config.DefaultConfigForProfile("strict")
 		exclCfg.Mode = config.ModeExcluded
 
-		if _, _, err := ComputeNonExemptTreeHash(nonExistent, "main", "HEAD", exclCfg); err == nil {
+		if _, _, err := ComputeNonExemptTreeHash(ctx, nonExistent, "main", "HEAD", exclCfg); err == nil {
 			t.Error("ComputeNonExemptTreeHash must fail closed in ModeExcluded")
 		}
 		if _, err := RecordPendingReceipt(nonExistent, "main", "deadbeef", emptySHA256Hex, false, []string{PassCodeReview}, exclCfg, config.ResolveOptions{HomeDir: home}); err == nil {
 			t.Error("RecordPendingReceipt must fail closed in ModeExcluded")
 		}
-		if _, err := StampPass(nonExistent, StampOptions{
+		if _, err := StampPass(ctx, nonExistent, StampOptions{
 			BaseRef: "main", Pass: PassCodeReview, HomeDir: home, Config: exclCfg,
 		}); err == nil {
 			t.Error("StampPass must fail closed in ModeExcluded")
 		}
 
-		res, err := VerifyReceipt(nonExistent, VerifyOptions{
+		res, err := VerifyReceipt(ctx, nonExistent, VerifyOptions{
 			BaseRef: "main",
 			HomeDir: home,
 			Config:  exclCfg,
@@ -779,7 +1004,7 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 		runGit(t, repo, "commit", "-m", "sec test")
 
 		head := runGit(t, repo, "rev-parse", "HEAD")
-		treeHash, _, err := ComputeNonExemptTreeHash(repo, "main", head, cfg)
+		treeHash, _, err := ComputeNonExemptTreeHash(ctx, repo, "main", head, cfg)
 		if err != nil {
 			t.Fatalf("ComputeNonExemptTreeHash: %v", err)
 		}
@@ -805,7 +1030,7 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 		if err := os.WriteFile(receiptPath, []byte(oversize), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := VerifyReceipt(repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg}); !errors.Is(err, fsutil.ErrFileTooLarge) {
+		if _, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg}); !errors.Is(err, fsutil.ErrFileTooLarge) {
 			t.Errorf("expected ErrFileTooLarge for >256 KiB receipt, got %v", err)
 		}
 
@@ -817,9 +1042,100 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 			if err := os.Symlink(target, receiptPath); err != nil {
 				t.Fatalf("os.Symlink: %v", err)
 			}
-			if _, err := VerifyReceipt(repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			if _, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
 				t.Errorf("expected ErrSymlinkOrJunction for symlinked receipt, got %v", err)
 			}
+		}
+	})
+
+	t.Run("store_symlink_and_dotdot_traversal_defenses", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX symlink tests require Unix symlinks")
+		}
+		repo, home, cfg := initTestRepo(t, "strict", "subagents")
+		writeTestFile(t, filepath.Join(repo, "src", "app.go"), "package app\n\nfunc Hello() string { return \"store-sec\" }\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "store sec test")
+
+		head := runGit(t, repo, "rev-parse", "HEAD")
+		treeHash, _, err := ComputeNonExemptTreeHash(ctx, repo, "main", head, cfg)
+		if err != nil {
+			t.Fatalf("ComputeNonExemptTreeHash: %v", err)
+		}
+
+		// 1. real/link/.. in XDG_STATE_HOME rejected on BOTH write and read.
+		tmp := t.TempDir()
+		realDir := filepath.Join(tmp, "real")
+		outsideTarget := filepath.Join(tmp, "outside", "nested")
+		if err := os.MkdirAll(realDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outsideTarget, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(realDir, "link")
+		if err := os.Symlink(outsideTarget, linkDir); err != nil {
+			t.Fatalf("os.Symlink: %v", err)
+		}
+		dotDotState := linkDir + string(os.PathSeparator) + ".."
+		dotDotEnv := map[string]string{"XDG_STATE_HOME": dotDotState}
+
+		if _, err := RecordPendingReceipt(repo, "main", head, treeHash, false, []string{PassCodeReview}, cfg, config.ResolveOptions{
+			HomeDir: home,
+			Env:     dotDotEnv,
+		}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Errorf("RecordPendingReceipt(real/link/..) err = %v, want ErrSymlinkOrJunction", err)
+		}
+		if _, err := VerifyReceipt(ctx, repo, VerifyOptions{
+			BaseRef: "main",
+			HomeDir: home,
+			Config:  cfg,
+			Env:     dotDotEnv,
+		}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Errorf("VerifyReceipt(real/link/..) err = %v, want ErrSymlinkOrJunction", err)
+		}
+
+		// 2. Symlinked intermediate store segments (stewardkit, repos, <repoID>, sweeps)
+		//    rejected on BOTH write and read.
+		loc, err := resolveStoreLocation(repo, config.ResolveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("resolveStoreLocation: %v", err)
+		}
+		segments := []string{"stewardkit", "repos", loc.repoID, "sweeps"}
+		for idx, segName := range segments {
+			t.Run("symlink_segment_"+segName, func(t *testing.T) {
+				segBase := filepath.Join(t.TempDir(), "state")
+				decoyTarget := filepath.Join(t.TempDir(), "decoy")
+				if err := os.MkdirAll(decoyTarget, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				parentDir := segBase
+				for i := 0; i < idx; i++ {
+					parentDir = filepath.Join(parentDir, segments[i])
+				}
+				if err := os.MkdirAll(parentDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(decoyTarget, filepath.Join(parentDir, segName)); err != nil {
+					t.Fatalf("os.Symlink(%s): %v", segName, err)
+				}
+				segEnv := map[string]string{"XDG_STATE_HOME": segBase}
+
+				if _, err := RecordPendingReceipt(repo, "main", head, treeHash, false, []string{PassCodeReview}, cfg, config.ResolveOptions{
+					HomeDir: home,
+					Env:     segEnv,
+				}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+					t.Errorf("RecordPendingReceipt(symlink %s) err = %v, want ErrSymlinkOrJunction", segName, err)
+				}
+				if _, err := VerifyReceipt(ctx, repo, VerifyOptions{
+					BaseRef: "main",
+					HomeDir: home,
+					Config:  cfg,
+					Env:     segEnv,
+				}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+					t.Errorf("VerifyReceipt(symlink %s) err = %v, want ErrSymlinkOrJunction", segName, err)
+				}
+			})
 		}
 	})
 }

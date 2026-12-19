@@ -967,42 +967,42 @@ func TestResolveTailorCacheRootAndRepoSpecialistsDir(t *testing.T) {
 
 	t.Run("strip_trailing_dir_markers_os_aware", func(t *testing.T) {
 		// On POSIX, backslash is a literal filename char and must NOT be stripped.
-		if got := stripTrailingDirMarkersForOS(`/tmp/link\`, "linux"); got != `/tmp/link\` {
-			t.Errorf("linux stripTrailingDirMarkersForOS(/tmp/link\\) = %q", got)
+		if got := fsutil.StripTrailingDirMarkersForOS(`/tmp/link\`, "linux"); got != `/tmp/link\` {
+			t.Errorf("linux StripTrailingDirMarkersForOS(/tmp/link\\) = %q", got)
 		}
-		if got := stripTrailingDirMarkersForOS(`/tmp/link\/.`, "linux"); got != `/tmp/link\` {
-			t.Errorf("linux stripTrailingDirMarkersForOS(/tmp/link\\/.) = %q", got)
+		if got := fsutil.StripTrailingDirMarkersForOS(`/tmp/link\/.`, "linux"); got != `/tmp/link\` {
+			t.Errorf("linux StripTrailingDirMarkersForOS(/tmp/link\\/.) = %q", got)
 		}
 		// On Windows, both '/' and '\' are path separators.
-		if got := stripTrailingDirMarkersForOS(`C:\tmp\link\`, "windows"); got != `C:\tmp\link` {
-			t.Errorf("windows stripTrailingDirMarkersForOS(C:\\tmp\\link\\) = %q", got)
+		if got := fsutil.StripTrailingDirMarkersForOS(`C:\tmp\link\`, "windows"); got != `C:\tmp\link` {
+			t.Errorf("windows StripTrailingDirMarkersForOS(C:\\tmp\\link\\) = %q", got)
 		}
-		if got := stripTrailingDirMarkersForOS(`C:\tmp\link\.`, "windows"); got != `C:\tmp\link` {
-			t.Errorf("windows stripTrailingDirMarkersForOS(C:\\tmp\\link\\.) = %q", got)
+		if got := fsutil.StripTrailingDirMarkersForOS(`C:\tmp\link\.`, "windows"); got != `C:\tmp\link` {
+			t.Errorf("windows StripTrailingDirMarkersForOS(C:\\tmp\\link\\.) = %q", got)
 		}
-		if got := stripTrailingDirMarkersForOS(`C:\`, "windows"); got != `C:\` {
-			t.Errorf("windows stripTrailingDirMarkersForOS(C:\\) = %q", got)
+		if got := fsutil.StripTrailingDirMarkersForOS(`C:\`, "windows"); got != `C:\` {
+			t.Errorf("windows StripTrailingDirMarkersForOS(C:\\) = %q", got)
 		}
-		if got := stripTrailingDirMarkersForOS(`\\server\share\`, "windows"); got != `\\server\share\` {
-			t.Errorf("windows stripTrailingDirMarkersForOS(\\\\server\\share\\) = %q", got)
+		if got := fsutil.StripTrailingDirMarkersForOS(`\\server\share\`, "windows"); got != `\\server\share\` {
+			t.Errorf("windows StripTrailingDirMarkersForOS(\\\\server\\share\\) = %q", got)
 		}
-		if got := stripTrailingDirMarkersForOS(`\\?\C:\`, "windows"); got != `\\?\C:\` {
-			t.Errorf("windows stripTrailingDirMarkersForOS(\\\\?\\C:\\) = %q", got)
+		if got := fsutil.StripTrailingDirMarkersForOS(`\\?\C:\`, "windows"); got != `\\?\C:\` {
+			t.Errorf("windows StripTrailingDirMarkersForOS(\\\\?\\C:\\) = %q", got)
 		}
-		if got := stripTrailingDirMarkersForOS(`\\?\UNC\server\share\`, "windows"); got != `\\?\UNC\server\share\` {
-			t.Errorf("windows stripTrailingDirMarkersForOS(\\\\?\\UNC\\server\\share\\) = %q", got)
+		if got := fsutil.StripTrailingDirMarkersForOS(`\\?\UNC\server\share\`, "windows"); got != `\\?\UNC\server\share\` {
+			t.Errorf("windows StripTrailingDirMarkersForOS(\\\\?\\UNC\\server\\share\\) = %q", got)
 		}
-		if got := volumeNameForOS(`\\?\UNC\server\share\sub`, "windows"); got != `\\?\UNC\server\share` {
-			t.Errorf("windows volumeNameForOS(\\\\?\\UNC\\server\\share\\sub) = %q", got)
+		if got := fsutil.StripTrailingDirMarkersForOS(`\\?\UNC\server\share\sub\`, "windows"); got != `\\?\UNC\server\share\sub` {
+			t.Errorf("windows StripTrailingDirMarkersForOS(\\\\?\\UNC\\server\\share\\sub\\) = %q", got)
 		}
-		if got := volumeNameForOS(`\\.\UNC\server\share\sub`, "windows"); got != `\\.\UNC\server\share` {
-			t.Errorf("windows volumeNameForOS(\\\\.\\UNC\\server\\share\\sub) = %q", got)
+		if got := fsutil.StripTrailingDirMarkersForOS(`\\.\UNC\server\share\sub\`, "windows"); got != `\\.\UNC\server\share\sub` {
+			t.Errorf("windows StripTrailingDirMarkersForOS(\\\\.\\UNC\\server\\share\\sub\\) = %q", got)
 		}
-		if pathHasDotDotSegmentForOS(`a\..\b`, "linux") {
-			t.Error("linux pathHasDotDotSegmentForOS must not split on backslash")
+		if fsutil.PathHasDotDotSegmentForOS(`a\..\b`, "linux") {
+			t.Error("linux PathHasDotDotSegmentForOS must not split on backslash")
 		}
-		if !pathHasDotDotSegmentForOS(`a\..\b`, "windows") {
-			t.Error("windows pathHasDotDotSegmentForOS must detect backslash-separated '..'")
+		if !fsutil.PathHasDotDotSegmentForOS(`a\..\b`, "windows") {
+			t.Error("windows PathHasDotDotSegmentForOS must detect backslash-separated '..'")
 		}
 	})
 

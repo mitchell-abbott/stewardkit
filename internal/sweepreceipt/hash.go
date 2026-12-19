@@ -15,33 +15,38 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
-type changedFileEntry struct {
+type diffRawEntry struct {
 	path   string
 	status string
-}
-
-type treeBlobEntry struct {
-	mode string
-	oid  string
+	mode   string
+	oid    string
 }
 
 // ComputeNonExemptTreeHash computes a deterministic 64-hex SHA-256 digest of
-// all non-exempt changed files between merge-base(baseRef, headSHA) and headSHA
-// using O(1) git invocations (a single diff --name-status --no-renames -z and
-// at most one ls-tree -r -z). Exempt files matching cfg.Bar.ExemptReviewFiles
-// are excluded while preserving POSIX literal backslashes and never exempting
-// .stewardkit.toml or .stewardkit.local.toml.
+// all non-exempt changed files between merge-base(baseRef, headSHA) (falling
+// back to baseSHA when histories have no common ancestor) and headSHA using a
+// single `git diff --raw --no-abbrev --no-renames -z` invocation. Exempt files
+// matching cfg.Bar.ExemptReviewFiles are excluded while preserving POSIX
+// literal backslashes and never exempting .stewardkit.toml or
+// .stewardkit.local.toml.
 //
 // When zero non-exempt files changed, returns the canonical empty SHA-256
 // digest and zeroChangeExit=true.
 func ComputeNonExemptTreeHash(
+	ctx context.Context,
 	repoRoot, baseRef, headSHA string,
 	cfg *config.Config,
 ) (treeHash string, zeroChangeExit bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if cfg != nil && cfg.Mode == config.ModeExcluded {
 		return "", false, newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
 	}
-	_, _, hash, zero, err := computeLiveGitHash(context.Background(), repoRoot, baseRef, headSHA, cfg)
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	_, _, hash, zero, err := computeLiveGitHash(ctx, repoRoot, baseRef, headSHA, cfg)
 	if err != nil {
 		return "", false, err
 	}
@@ -58,6 +63,9 @@ func computeLiveGitHash(
 	}
 	if cfg != nil && cfg.Mode == config.ModeExcluded {
 		return "", "", "", false, newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", "", "", false, err
 	}
 
 	expandedRepo, err := config.ExpandUser(repoRoot)
@@ -126,19 +134,17 @@ func computeLiveGitHash(
 		return "", "", "", false, err
 	}
 
+	diffBase := baseSHA
 	mbRes, mbErr := gitutil.RunGit(ctx, gitToplevel, "merge-base", baseSHA, resolvedHeadSHA)
 	if mbErr != nil {
-		return "", "", "", false, wrapReceiptError(
-			mbErr,
-			"unable to determine merge-base for %q and %q: %s",
-			prescreens.RedactSecretsInText(effectiveBase),
-			prescreens.RedactSecretsInText(resolvedHeadSHA),
-			gitutil.FormatGitErrDetail(mbErr, mbRes.Stderr),
-		)
-	}
-	mergeBase := strings.TrimSpace(mbRes.Stdout)
-	if !oidHexRE.MatchString(mergeBase) {
-		return "", "", "", false, newReceiptError("unexpected merge-base OID for %q", prescreens.RedactSecretsInText(effectiveBase))
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", "", "", false, ctxErr
+		}
+		// If base and HEAD share no common ancestor (e.g. orphan branch or
+		// unrelated histories), fall back to baseSHA identically to checkbar,
+		// delivery, and sweepprep.
+	} else if mbSHA := strings.TrimSpace(mbRes.Stdout); oidHexRE.MatchString(mbSHA) {
+		diffBase = mbSHA
 	}
 
 	diffArgs := []string{
@@ -147,10 +153,11 @@ func computeLiveGitHash(
 		"--no-ext-diff",
 		"--no-textconv",
 		"--no-color",
-		"--name-status",
+		"--raw",
+		"--no-abbrev",
 		"--no-renames",
 		"-z",
-		mergeBase + ".." + resolvedHeadSHA,
+		diffBase + ".." + resolvedHeadSHA,
 	}
 	if repoSubpath != "" {
 		if caseInsensitive {
@@ -164,15 +171,15 @@ func computeLiveGitHash(
 		return "", "", "", false, wrapReceiptError(
 			diffErr,
 			"unable to list changed files for %q..%q: %s",
-			prescreens.RedactSecretsInText(mergeBase),
+			prescreens.RedactSecretsInText(diffBase),
 			prescreens.RedactSecretsInText(resolvedHeadSHA),
 			gitutil.FormatGitErrDetail(diffErr, diffRes.Stderr),
 		)
 	}
 
 	normExempt := buildExemptPatterns(cfg)
-	rawEntries := parseNameStatusZ(diffRes.Stdout)
-	nonExempt := make([]changedFileEntry, 0, len(rawEntries))
+	rawEntries := parseDiffRawZ(diffRes.Stdout)
+	nonExempt := make([]diffRawEntry, 0, len(rawEntries))
 	for _, ent := range rawEntries {
 		relPath, inside := prescreens.ToRepoRel(ent.path, repoSubpath, caseInsensitive)
 		if !inside || relPath == "" || relPath == "." {
@@ -181,9 +188,11 @@ func computeLiveGitHash(
 		if len(normExempt) > 0 && prescreens.IsPathExempt(relPath, normExempt) {
 			continue
 		}
-		nonExempt = append(nonExempt, changedFileEntry{
+		nonExempt = append(nonExempt, diffRawEntry{
 			path:   relPath,
 			status: ent.status,
+			mode:   ent.mode,
+			oid:    ent.oid,
 		})
 	}
 
@@ -191,47 +200,28 @@ func computeLiveGitHash(
 		return effectiveBase, resolvedHeadSHA, emptySHA256Hex, true, nil
 	}
 
-	lsArgs := []string{
-		"-c", "core.quotepath=false",
-		"ls-tree",
-		"-r",
-		"-z",
-		resolvedHeadSHA,
-	}
-	// git ls-tree does not support :(icase) pathspec magic; when caseInsensitive
-	// is true for a monorepo subpath, list the full tree once and filter via
-	// prescreens.ToRepoRel(..., true) inside parseLsTreeZ.
-	if repoSubpath != "" && !caseInsensitive {
-		lsArgs = append(lsArgs, "--", ":(literal)"+repoSubpath)
-	}
-	lsRes, lsErr := gitutil.RunGit(ctx, gitToplevel, lsArgs...)
-	if lsErr != nil {
-		return "", "", "", false, wrapReceiptError(
-			lsErr,
-			"unable to inspect tree blobs at %q: %s",
-			prescreens.RedactSecretsInText(resolvedHeadSHA),
-			gitutil.FormatGitErrDetail(lsErr, lsRes.Stderr),
-		)
-	}
-	blobsByRelPath := parseLsTreeZ(lsRes.Stdout, repoSubpath, caseInsensitive)
-
 	sort.Slice(nonExempt, func(i, j int) bool {
 		if nonExempt[i].path != nonExempt[j].path {
 			return nonExempt[i].path < nonExempt[j].path
 		}
-		return nonExempt[i].status < nonExempt[j].status
+		if nonExempt[i].status != nonExempt[j].status {
+			return nonExempt[i].status < nonExempt[j].status
+		}
+		if nonExempt[i].mode != nonExempt[j].mode {
+			return nonExempt[i].mode < nonExempt[j].mode
+		}
+		return nonExempt[i].oid < nonExempt[j].oid
 	})
 
 	h := sha256.New()
 	for _, ch := range nonExempt {
-		blob := blobsByRelPath[ch.path]
 		_, _ = h.Write([]byte(ch.path))
 		_, _ = h.Write([]byte{0})
 		_, _ = h.Write([]byte(ch.status))
 		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(blob.mode))
+		_, _ = h.Write([]byte(ch.mode))
 		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(blob.oid))
+		_, _ = h.Write([]byte(ch.oid))
 		_, _ = h.Write([]byte{'\n'})
 	}
 	return effectiveBase, resolvedHeadSHA, hex.EncodeToString(h.Sum(nil)), false, nil
@@ -245,6 +235,9 @@ func resolveCommitRef(ctx context.Context, gitToplevel, ref string) (string, err
 			return sha, nil
 		}
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
 	if !strings.Contains(ref, "/") {
 		remoteRef := "refs/remotes/origin/" + ref
 		if gitutil.ValidateGitRef(remoteRef) == nil {
@@ -254,6 +247,9 @@ func resolveCommitRef(ctx context.Context, gitToplevel, ref string) (string, err
 				if oidHexRE.MatchString(sha) {
 					return sha, nil
 				}
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
 			}
 		}
 	}
@@ -272,59 +268,93 @@ func buildExemptPatterns(cfg *config.Config) []string {
 	return prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
 }
 
-func parseNameStatusZ(raw string) []changedFileEntry {
+// parseDiffRawZ parses NUL-delimited `git diff --raw --no-abbrev --no-renames -z`
+// records (`:<src-mode> <dst-mode> <src-oid> <dst-oid> <status>\x00<path>\x00`)
+// in strictly O(N) linear time, supporting 40-hex SHA-1 and 64-hex SHA-256 OIDs,
+// A/M/D/T statuses, mode changes, symlinks (120000), submodules (160000), and
+// arbitrary filenames containing spaces, newlines, or literal backslashes.
+// Deletions (`status == "D"` or `dstMode == "000000"`) emit empty mode and oid
+// so the hashed representation `path\0status\0mode\0oid\n` stays canonical.
+func parseDiffRawZ(raw string) []diffRawEntry {
 	if raw == "" {
 		return nil
 	}
-	tokens := strings.Split(raw, "\x00")
-	out := make([]changedFileEntry, 0, len(tokens)/2)
-	for i := 0; i < len(tokens); {
-		status := tokens[i]
-		i++
-		if status == "" {
+	var out []diffRawEntry
+	pos := 0
+	n := len(raw)
+	for pos < n {
+		if raw[pos] == 0 {
+			pos++
 			continue
 		}
-		if i >= len(tokens) {
+		nul1 := strings.IndexByte(raw[pos:], 0)
+		if nul1 < 0 {
 			break
 		}
-		p := tokens[i]
-		i++
-		// Defensive handling if a rename/copy status ever appears despite --no-renames.
-		if (strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C")) && i < len(tokens) {
-			p = tokens[i]
-			i++
+		header := raw[pos : pos+nul1]
+		pos += nul1 + 1
+
+		if pos >= n {
+			break
 		}
-		if p != "" {
-			out = append(out, changedFileEntry{path: p, status: status})
+		nul2 := strings.IndexByte(raw[pos:], 0)
+		var filePath string
+		if nul2 < 0 {
+			filePath = raw[pos:]
+			pos = n
+		} else {
+			filePath = raw[pos : pos+nul2]
+			pos += nul2 + 1
 		}
+
+		if !strings.HasPrefix(header, ":") {
+			continue
+		}
+		fields := strings.Fields(header[1:])
+		if len(fields) < 5 {
+			continue
+		}
+		dstMode := fields[1]
+		dstOID := fields[3]
+		status := fields[4]
+
+		// Defensive handling if a rename/copy status ever appears despite --no-renames:
+		// git diff --raw -z emits <src-path>\x00<dst-path>\x00.
+		if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") {
+			if pos >= n {
+				break
+			}
+			nul3 := strings.IndexByte(raw[pos:], 0)
+			if nul3 < 0 {
+				filePath = raw[pos:]
+				pos = n
+			} else {
+				filePath = raw[pos : pos+nul3]
+				pos += nul3 + 1
+			}
+		}
+
+		if filePath == "" {
+			continue
+		}
+		mode := dstMode
+		oid := dstOID
+		if status == "D" || dstMode == "000000" {
+			mode = ""
+			oid = ""
+		} else {
+			if !oidHexRE.MatchString(oid) {
+				continue
+			}
+			oid = strings.ToLower(oid)
+		}
+
+		out = append(out, diffRawEntry{
+			path:   filePath,
+			status: status,
+			mode:   mode,
+			oid:    oid,
+		})
 	}
 	return out
-}
-
-func parseLsTreeZ(raw, repoSubpath string, caseInsensitive bool) map[string]treeBlobEntry {
-	blobs := make(map[string]treeBlobEntry)
-	if raw == "" {
-		return blobs
-	}
-	for _, record := range strings.Split(raw, "\x00") {
-		if record == "" {
-			continue
-		}
-		meta, gitPath, ok := strings.Cut(record, "\t")
-		if !ok || gitPath == "" {
-			continue
-		}
-		fields := strings.Fields(meta)
-		if len(fields) < 3 {
-			continue
-		}
-		mode := fields[0]
-		oid := fields[2]
-		relPath, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-		if !inside || relPath == "" || relPath == "." {
-			continue
-		}
-		blobs[relPath] = treeBlobEntry{mode: mode, oid: oid}
-	}
-	return blobs
 }

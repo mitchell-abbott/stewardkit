@@ -54,7 +54,7 @@ func (a *App) newSweepStampCommand() *cobra.Command {
 				return a.emitError("sweep-stamp", err, common.asJSON)
 			}
 
-			res, err := sweepreceipt.StampPass(repo, sweepreceipt.StampOptions{
+			res, err := sweepreceipt.StampPass(cmd.Context(), repo, sweepreceipt.StampOptions{
 				BaseRef:       baseFlag,
 				Pass:          passFlag,
 				AgentID:       agentIDFlag,
@@ -122,7 +122,7 @@ func (a *App) newSweepVerifyCommand() *cobra.Command {
 				return a.emitError("sweep-verify", err, common.asJSON)
 			}
 
-			res, err := sweepreceipt.VerifyReceipt(repo, sweepreceipt.VerifyOptions{
+			res, err := sweepreceipt.VerifyReceipt(cmd.Context(), repo, sweepreceipt.VerifyOptions{
 				BaseRef: baseFlag,
 				HomeDir: homeDir,
 			})

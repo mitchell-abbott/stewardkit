@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -22,6 +24,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	stewardkit "github.com/mitchell-abbott/stewardkit"
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
@@ -916,6 +919,45 @@ func resolveKitRootForDoctor(
 	return found, nil
 }
 
+// resolveAuthoritativeKitRootForDoctor resolves an authoritative on-disk source
+// kit root for canonical global-install drift checks: explicit --kit-root, a
+// local stewardkit source checkout at repoRoot, or STEWARDKIT_ROOT / ancestor /
+// executable lookup via installer.FindKitRoot. Unlike resolveKitRootForDoctor,
+// it never falls back to the installed Antigravity plugin directory
+// (agPaths.GlobalDir), so global-install drift detection never self-compares a
+// stale installed copy against itself. Returns "" when no authoritative on-disk
+// source checkout exists so checkGlobalInstall compares against embedded
+// stewardkit.KitAssets.
+func resolveAuthoritativeKitRootForDoctor(
+	repoRoot string,
+	resolveOpts config.ResolveOptions,
+	kitRoot string,
+) (string, error) {
+	if kitRoot != "" {
+		expanded, err := config.ExpandUser(kitRoot)
+		if err != nil {
+			return "", &config.ConfigError{Msg: fmt.Sprintf("unable to resolve kit root %s: %v", kitRoot, err), Err: err}
+		}
+		resolved, err := fsutil.ResolvePathStrictCycles(expanded)
+		if err != nil {
+			return "", &config.ConfigError{Msg: fmt.Sprintf("unable to resolve kit root %s: %v", kitRoot, err), Err: err}
+		}
+		return resolved, nil
+	}
+	if installer.IsKitRoot(repoRoot) {
+		return repoRoot, nil
+	}
+	var lookupEnv func(string) string
+	if resolveOpts.Env != nil {
+		lookupEnv = func(k string) string { return resolveOpts.Env[k] }
+	}
+	found, err := installer.FindKitRoot(repoRoot, lookupEnv)
+	if err != nil {
+		return "", nil
+	}
+	return found, nil
+}
+
 func checkKitManifests(resolvedKit string) checks.CheckResult {
 	if resolvedKit == "" {
 		return checks.CheckResult{
@@ -962,6 +1004,15 @@ func managedSkillNameSet(kitRoot string) map[string]bool {
 				}
 			}
 		}
+	} else if entries, err := stewardkit.KitAssets.ReadDir("skills"); err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				continue
+			}
+			if info, serr := fs.Stat(stewardkit.KitAssets, path.Join("skills", ent.Name(), "SKILL.md")); serr == nil && info.Mode().IsRegular() {
+				names[ent.Name()] = true
+			}
+		}
 	}
 	return names
 }
@@ -975,31 +1026,36 @@ func sortedKeys(m map[string]bool) []string {
 	return out
 }
 
-func checkGlobalInstall(resolveOpts config.ResolveOptions, kitRoot string) checks.CheckResult {
+func checkGlobalInstall(resolveOpts config.ResolveOptions, sourceKitRoot string) checks.CheckResult {
 	var (
 		broken   []string
 		complete []string
 		partial  []string
 		drifted  []string
 	)
-	managed := sortedKeys(managedSkillNameSet(kitRoot))
+	managed := sortedKeys(managedSkillNameSet(sourceKitRoot))
 
 	kitContentCache := make(map[string][]byte)
 	kitUnavailable := make(map[string]bool)
 	fileDiffersFromKit := func(kitRelParts []string, installedPath string) bool {
-		if kitRoot == "" {
-			return false
-		}
-		key := strings.Join(kitRelParts, "/")
+		key := path.Join(kitRelParts...)
 		if kitUnavailable[key] {
 			return false
 		}
 		kitBytes, cached := kitContentCache[key]
 		if !cached {
-			kitPathParts := make([]string, 0, 1+len(kitRelParts))
-			kitPathParts = append(kitPathParts, kitRoot)
-			kitPathParts = append(kitPathParts, kitRelParts...)
-			raw, kerr := readRegularBytesFollowingSymlinks(filepath.Join(kitPathParts...), maxManifestReadBytes, true)
+			var (
+				raw  []byte
+				kerr error
+			)
+			if sourceKitRoot != "" {
+				kitPathParts := make([]string, 0, 1+len(kitRelParts))
+				kitPathParts = append(kitPathParts, sourceKitRoot)
+				kitPathParts = append(kitPathParts, kitRelParts...)
+				raw, kerr = readRegularBytesFollowingSymlinks(filepath.Join(kitPathParts...), maxManifestReadBytes, true)
+			} else {
+				raw, kerr = stewardkit.KitAssets.ReadFile(key)
+			}
 			if kerr != nil {
 				kitUnavailable[key] = true
 				return false
@@ -1100,7 +1156,7 @@ func checkGlobalInstall(resolveOpts config.ResolveOptions, kitRoot string) check
 		if !anyEntry {
 			continue
 		}
-		completeRoot := ""
+		var completeRoots []string
 		for _, rp := range rootPresentSets {
 			allPresent := true
 			for _, name := range managed {
@@ -1110,20 +1166,21 @@ func checkGlobalInstall(resolveOpts config.ResolveOptions, kitRoot string) check
 				}
 			}
 			if allPresent {
-				completeRoot = rp.root
-				break
+				completeRoots = append(completeRoots, rp.root)
 			}
 		}
-		if completeRoot != "" {
+		if len(completeRoots) > 0 {
 			complete = append(complete, spec.ID)
-			var staleHarness []string
-			for _, name := range managed {
-				if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(completeRoot, name, "SKILL.md")) {
-					staleHarness = append(staleHarness, "skills/"+name+"/SKILL.md")
+			staleSet := make(map[string]bool)
+			for _, croot := range completeRoots {
+				for _, name := range managed {
+					if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(croot, name, "SKILL.md")) {
+						staleSet["skills/"+name+"/SKILL.md"] = true
+					}
 				}
 			}
-			if len(staleHarness) > 0 {
-				sort.Strings(staleHarness)
+			if len(staleSet) > 0 {
+				staleHarness := sortedKeys(staleSet)
 				drifted = append(drifted, fmt.Sprintf("%s (stale: %s)", spec.ID, strings.Join(staleHarness, ", ")))
 			}
 		} else {
@@ -2402,6 +2459,10 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 	if err != nil {
 		return nil, err
 	}
+	sourceKitRoot, err := resolveAuthoritativeKitRootForDoctor(root, resolveOpts, opts.KitRoot)
+	if err != nil {
+		return nil, err
+	}
 
 	ucPath, err := config.UserConfigPath(resolveOpts)
 	if err != nil {
@@ -2530,7 +2591,7 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 		checkRuntime(),
 		CheckDiskSpaceWithOptions(root, effectiveCfg, opts.MinFreeGB, opts.DiskUsageFn),
 		checkKitManifests(resolvedKit),
-		checkGlobalInstall(resolveOpts, resolvedKit),
+		checkGlobalInstall(resolveOpts, sourceKitRoot),
 		checkSpecialists(ctx, root, resolveOpts, effectiveCfg, resolvedKit, opts, sharedConfigError),
 		checkUserConfig(ucPath, userConfigLoaded, effectiveCfg.Mode, userConfigError),
 		checkLocalConfig(localOverrides, localConfigError, localOverridesActive),

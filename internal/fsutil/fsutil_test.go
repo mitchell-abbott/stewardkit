@@ -1454,3 +1454,323 @@ func TestFreeDiskGB(t *testing.T) {
 		t.Fatal("FreeDiskGB(nonexistent) unexpectedly succeeded")
 	}
 }
+
+func TestVerifiedDirRootAndSymlinkLeafHelpers(t *testing.T) {
+	t.Parallel()
+
+	t.Run("StripTrailingDirMarkersForOS_and_volumeNameForOS", func(t *testing.T) {
+		t.Parallel()
+
+		stripCases := []struct {
+			goos string
+			in   string
+			want string
+		}{
+			{"linux", "", ""},
+			{"linux", "/", "/"},
+			{"linux", "///", "/"},
+			{"linux", "/.", "/"},
+			{"linux", "/./.", "/"},
+			{"linux", "/tmp/link/", "/tmp/link"},
+			{"linux", "/tmp/link/.", "/tmp/link"},
+			{"linux", "/tmp/link/./", "/tmp/link"},
+			{"linux", `/tmp/link\`, `/tmp/link\`},
+			{"linux", `/tmp/link\/.`, `/tmp/link\`},
+			{"windows", `C:\`, `C:\`},
+			{"windows", `C:\.`, `C:\`},
+			{"windows", `C:\tmp\link\`, `C:\tmp\link`},
+			{"windows", `C:\tmp\link\.`, `C:\tmp\link`},
+			{"windows", `\\server\share\`, `\\server\share\`},
+			{"windows", `\\?\C:\`, `\\?\C:\`},
+			{"windows", `\\?\UNC\server\share\`, `\\?\UNC\server\share\`},
+			{"windows", `\\?\UNC\server\share\sub\`, `\\?\UNC\server\share\sub`},
+			{"windows", `\\?\UNC\server\share\sub\.`, `\\?\UNC\server\share\sub`},
+			{"windows", `\\.\UNC\server\share\sub\`, `\\.\UNC\server\share\sub`},
+		}
+		for _, tc := range stripCases {
+			if got := StripTrailingDirMarkersForOS(tc.in, tc.goos); got != tc.want {
+				t.Errorf("StripTrailingDirMarkersForOS(%q, %q) = %q, want %q", tc.in, tc.goos, got, tc.want)
+			}
+		}
+
+		volCases := []struct {
+			goos string
+			in   string
+			want string
+		}{
+			{"linux", `C:\foo`, ""},
+			{"windows", `C:\foo`, `C:`},
+			{"windows", `\\server\share\sub`, `\\server\share`},
+			{"windows", `\\?\UNC\server\share\sub`, `\\?\UNC\server\share`},
+			{"windows", `\\.\UNC\server\share\sub`, `\\.\UNC\server\share`},
+		}
+		for _, tc := range volCases {
+			if got := volumeNameForOS(tc.in, tc.goos); got != tc.want {
+				t.Errorf("volumeNameForOS(%q, %q) = %q, want %q", tc.in, tc.goos, got, tc.want)
+			}
+		}
+
+		if PathHasDotDotSegmentForOS(`a\..\b`, "linux") {
+			t.Error("linux PathHasDotDotSegmentForOS must not split on literal backslash")
+		}
+		if !PathHasDotDotSegmentForOS(`a\..\b`, "windows") {
+			t.Error("windows PathHasDotDotSegmentForOS must detect backslash-separated '..'")
+		}
+		if !PathHasDotDotSegmentForOS(`a/../b`, "linux") {
+			t.Error("linux PathHasDotDotSegmentForOS must detect slash-separated '..'")
+		}
+	})
+
+	t.Run("VerifyExistingDirNotSymlink_and_ValidateDirPathNoSymlinkLeaf", func(t *testing.T) {
+		t.Parallel()
+
+		tmp := t.TempDir()
+		realParent := filepath.Join(tmp, "real")
+		realSub := filepath.Join(realParent, "sub")
+		outside := filepath.Join(tmp, "outside")
+		if err := os.MkdirAll(filepath.Join(realSub, "nested"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		regFile := filepath.Join(tmp, "regular.txt")
+		if err := os.WriteFile(regFile, []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := VerifyExistingDirNotSymlink(filepath.Join(tmp, "missing")); err != nil {
+			t.Fatalf("VerifyExistingDirNotSymlink(missing) = %v, want nil", err)
+		}
+		if err := VerifyExistingDirNotSymlink(realSub); err != nil {
+			t.Fatalf("VerifyExistingDirNotSymlink(realSub) = %v, want nil", err)
+		}
+		if err := VerifyExistingDirNotSymlink(regFile); err == nil {
+			t.Fatal("VerifyExistingDirNotSymlink(regular file) unexpectedly succeeded")
+		}
+
+		resolvedClean, err := ValidateDirPathNoSymlinkLeaf(realSub)
+		if err != nil {
+			t.Fatalf("ValidateDirPathNoSymlinkLeaf(realSub) failed: %v", err)
+		}
+		wantResolved, err := ResolveDirStrictCycles(realSub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resolvedClean != wantResolved {
+			t.Fatalf("ValidateDirPathNoSymlinkLeaf(realSub) = %q, want %q", resolvedClean, wantResolved)
+		}
+
+		if _, err := ValidateDirPathNoSymlinkLeaf(""); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("ValidateDirPathNoSymlinkLeaf(empty) err = %v, want ErrInvalidPath", err)
+		}
+		if _, err := ValidateDirPathNoSymlinkLeaf(tmp + "\x00bad"); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("ValidateDirPathNoSymlinkLeaf(NUL) err = %v, want ErrInvalidPath", err)
+		}
+		if _, err := ValidateDirPathNoSymlinkLeaf(regFile); err == nil {
+			t.Fatal("ValidateDirPathNoSymlinkLeaf(regular file) unexpectedly succeeded")
+		}
+
+		linkOutside := filepath.Join(realParent, "link_outside")
+		if err := os.Symlink(outside, linkOutside); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		linkSameParent := filepath.Join(realParent, "link_sub")
+		if err := os.Symlink(realSub, linkSameParent); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, bad := range []string{
+			linkOutside,
+			linkOutside + string(os.PathSeparator),
+			filepath.Join(linkOutside, "."),
+			linkOutside + string(os.PathSeparator) + "..",
+			linkSameParent + string(os.PathSeparator) + "..",
+			linkSameParent + string(os.PathSeparator) + "nested" + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "..",
+		} {
+			if got, err := ValidateDirPathNoSymlinkLeaf(bad); !errors.Is(err, ErrSymlinkOrJunction) {
+				t.Errorf("ValidateDirPathNoSymlinkLeaf(%q) = (%q, %v), want ErrSymlinkOrJunction", bad, got, err)
+			}
+		}
+		for _, bad := range []string{
+			linkOutside,
+			linkOutside + string(os.PathSeparator),
+			filepath.Join(linkOutside, "."),
+		} {
+			if err := VerifyExistingDirNotSymlink(bad); !errors.Is(err, ErrSymlinkOrJunction) {
+				t.Errorf("VerifyExistingDirNotSymlink(%q) = %v, want ErrSymlinkOrJunction", bad, err)
+			}
+		}
+	})
+
+	t.Run("OpenVerifiedDirRoot_and_OpenVerifiedSegmentsInRoot", func(t *testing.T) {
+		t.Parallel()
+
+		tmp := t.TempDir()
+		base := filepath.Join(tmp, "base")
+		leaf := filepath.Join(base, "alpha", "beta")
+		if err := os.MkdirAll(leaf, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(leaf, "probe.txt"), []byte("hello"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		regSeg := filepath.Join(base, "notadir")
+		if err := os.WriteFile(regSeg, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Happy path OpenVerifiedDirRoot.
+		baseRoot, err := OpenVerifiedDirRoot(base)
+		if err != nil {
+			t.Fatalf("OpenVerifiedDirRoot(base) failed: %v", err)
+		}
+		_ = baseRoot.Close()
+
+		if _, err := OpenVerifiedDirRoot(filepath.Join(tmp, "does-not-exist")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("OpenVerifiedDirRoot(missing) err = %v, want os.ErrNotExist", err)
+		}
+		if _, err := OpenVerifiedDirRoot(regSeg); err == nil {
+			t.Fatal("OpenVerifiedDirRoot(regular file) unexpectedly succeeded")
+		}
+
+		// Happy path OpenVerifiedSegmentsInRoot.
+		leafRoot, gotPath, err := OpenVerifiedSegmentsInRoot(base, []string{"alpha", "beta"})
+		if err != nil {
+			t.Fatalf("OpenVerifiedSegmentsInRoot(alpha, beta) failed: %v", err)
+		}
+		text, readErr := ReadRegularUTF8InOpenRoot(leafRoot, "probe.txt", filepath.Join(gotPath, "probe.txt"), 1024)
+		_ = leafRoot.Close()
+		if readErr != nil || text != "hello" {
+			t.Fatalf("ReadRegularUTF8InOpenRoot = (%q, %v), want (%q, nil)", text, readErr, "hello")
+		}
+
+		// Missing segment and missing base return os.ErrNotExist.
+		if _, _, err := OpenVerifiedSegmentsInRoot(base, []string{"alpha", "missing"}); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("OpenVerifiedSegmentsInRoot(missing seg) err = %v, want os.ErrNotExist", err)
+		}
+		if _, _, err := OpenVerifiedSegmentsInRoot(filepath.Join(tmp, "missing-base"), []string{"alpha"}); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("OpenVerifiedSegmentsInRoot(missing base) err = %v, want os.ErrNotExist", err)
+		}
+
+		// Invalid segments rejected with ErrInvalidPath.
+		for _, badSeg := range []string{"", ".", "..", "a/b", `a\b`, "bad\x00seg"} {
+			if _, _, err := OpenVerifiedSegmentsInRoot(base, []string{"alpha", badSeg}); !errors.Is(err, ErrInvalidPath) {
+				t.Errorf("OpenVerifiedSegmentsInRoot(badSeg=%q) err = %v, want ErrInvalidPath", badSeg, err)
+			}
+		}
+
+		// Non-directory segment rejected.
+		if _, _, err := OpenVerifiedSegmentsInRoot(base, []string{"notadir"}); err == nil {
+			t.Fatal("OpenVerifiedSegmentsInRoot(regular file seg) unexpectedly succeeded")
+		}
+
+		// Symlink base and symlink segment rejected with ErrSymlinkOrJunction.
+		outside := filepath.Join(tmp, "outside")
+		if err := os.MkdirAll(filepath.Join(outside, "beta"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		symSeg := filepath.Join(base, "sym_alpha")
+		if err := os.Symlink(outside, symSeg); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		symBase := filepath.Join(tmp, "sym_base")
+		if err := os.Symlink(base, symBase); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenVerifiedDirRoot(symBase); !errors.Is(err, ErrSymlinkOrJunction) {
+			t.Fatalf("OpenVerifiedDirRoot(symBase) err = %v, want ErrSymlinkOrJunction", err)
+		}
+		if _, _, err := OpenVerifiedSegmentsInRoot(base, []string{"sym_alpha", "beta"}); !errors.Is(err, ErrSymlinkOrJunction) {
+			t.Fatalf("OpenVerifiedSegmentsInRoot(sym intermediate) err = %v, want ErrSymlinkOrJunction", err)
+		}
+		if _, _, err := OpenVerifiedSegmentsInRoot(base, []string{"sym_alpha"}); !errors.Is(err, ErrSymlinkOrJunction) {
+			t.Fatalf("OpenVerifiedSegmentsInRoot(sym leaf) err = %v, want ErrSymlinkOrJunction", err)
+		}
+		if _, _, err := OpenVerifiedSegmentsInRoot(symBase+string(os.PathSeparator), []string{"alpha"}); !errors.Is(err, ErrSymlinkOrJunction) {
+			t.Fatalf("OpenVerifiedSegmentsInRoot(symBase/) err = %v, want ErrSymlinkOrJunction", err)
+		}
+	})
+
+	t.Run("EnsureVerifiedSegmentsInRoot", func(t *testing.T) {
+		t.Parallel()
+
+		tmp := t.TempDir()
+		newBase := filepath.Join(tmp, "fresh_cache_base")
+
+		leafRoot, leafPath, err := EnsureVerifiedSegmentsInRoot(newBase, []string{"stewardkit", "tailored", "repo123"}, 0o700)
+		if err != nil {
+			t.Fatalf("EnsureVerifiedSegmentsInRoot failed: %v", err)
+		}
+		_ = leafRoot.Close()
+
+		wantLeaf, err := ResolveDirStrictCycles(filepath.Join(newBase, "stewardkit", "tailored", "repo123"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if leafPath != wantLeaf {
+			t.Fatalf("EnsureVerifiedSegmentsInRoot path = %q, want %q", leafPath, wantLeaf)
+		}
+		if runtime.GOOS != "windows" {
+			for _, p := range []string{
+				newBase,
+				filepath.Join(newBase, "stewardkit"),
+				filepath.Join(newBase, "stewardkit", "tailored"),
+				filepath.Join(newBase, "stewardkit", "tailored", "repo123"),
+			} {
+				info, statErr := os.Stat(p)
+				if statErr != nil {
+					t.Fatalf("os.Stat(%q) failed: %v", p, statErr)
+				}
+				if info.Mode().Perm() != 0o700 {
+					t.Errorf("dir %q perm = %o, want 0700", p, info.Mode().Perm())
+				}
+			}
+		}
+
+		// Idempotent re-call on already-created chain.
+		leafRoot2, leafPath2, err := EnsureVerifiedSegmentsInRoot(newBase, []string{"stewardkit", "tailored", "repo123"}, 0o700)
+		if err != nil {
+			t.Fatalf("EnsureVerifiedSegmentsInRoot(idempotent) failed: %v", err)
+		}
+		_ = leafRoot2.Close()
+		if leafPath2 != leafPath {
+			t.Fatalf("idempotent path = %q, want %q", leafPath2, leafPath)
+		}
+
+		// Invalid segment fails upfront before creating any new directory.
+		noCreateBase := filepath.Join(tmp, "should_not_create")
+		for _, badSeg := range []string{"", ".", "..", "a/b", `a\b`} {
+			if _, _, err := EnsureVerifiedSegmentsInRoot(noCreateBase, []string{"good", badSeg}, 0o700); !errors.Is(err, ErrInvalidPath) {
+				t.Errorf("EnsureVerifiedSegmentsInRoot(badSeg=%q) err = %v, want ErrInvalidPath", badSeg, err)
+			}
+		}
+		if _, err := os.Stat(noCreateBase); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("invalid segment created base dir unexpectedly: stat err = %v", err)
+		}
+
+		// Symlink segment and symlink base rejected with ErrSymlinkOrJunction.
+		outside := filepath.Join(tmp, "outside_ensure")
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		symSeg := filepath.Join(newBase, "stewardkit", "sym_tailored")
+		if err := os.Symlink(outside, symSeg); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		if _, _, err := EnsureVerifiedSegmentsInRoot(newBase, []string{"stewardkit", "sym_tailored", "child"}, 0o700); !errors.Is(err, ErrSymlinkOrJunction) {
+			t.Fatalf("EnsureVerifiedSegmentsInRoot(sym intermediate) err = %v, want ErrSymlinkOrJunction", err)
+		}
+		if _, err := os.Stat(filepath.Join(outside, "child")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("directory created inside symlink target outside root: err=%v", err)
+		}
+
+		symBase := filepath.Join(tmp, "sym_ensure_base")
+		if err := os.Symlink(outside, symBase); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := EnsureVerifiedSegmentsInRoot(symBase, []string{"child"}, 0o700); !errors.Is(err, ErrSymlinkOrJunction) {
+			t.Fatalf("EnsureVerifiedSegmentsInRoot(symBase) err = %v, want ErrSymlinkOrJunction", err)
+		}
+	})
+}

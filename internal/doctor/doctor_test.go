@@ -2546,4 +2546,204 @@ func TestCheckGlobalInstallDetectsStaleContentDrift(t *testing.T) {
 			t.Fatalf("expected PASS for symlinked live install, got %+v", res)
 		}
 	})
+
+	t.Run("consumer_repo_no_kit_root_detects_stale_antigravity_and_claude_via_embedded_assets", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(tmp, "consumer-repo")
+		if _, err := installer.InitRepo(context.Background(), repo, installer.InitOptions{}); err != nil {
+			t.Fatalf("InitRepo: %v", err)
+		}
+		initGitRepo(t, repo, "feat/consumer-embedded", "main")
+
+		// Standalone binary install (no KitRoot, no STEWARDKIT_ROOT -> embedded KitAssets).
+		if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
+			HomeDir:   home,
+			Harnesses: []string{"antigravity", "claude"},
+			Mode:      "copy",
+			Env:       map[string]string{},
+		}); err != nil {
+			t.Fatalf("InstallGlobal embedded copy: %v", err)
+		}
+
+		// Clean install passes both global_install and kit_manifests with NO --kit-root.
+		cleanRep, err := RunDoctor(context.Background(), repo, DoctorOptions{
+			HomeDir:                 home,
+			DiskUsageFn:             ampleDisk,
+			AllowMissingSpecialists: true,
+			Env:                     map[string]string{},
+		})
+		if err != nil {
+			t.Fatalf("RunDoctor clean: %v", err)
+		}
+		if gi := findCheck(t, cleanRep.Checks, "global_install"); gi.Status != checks.StatusPass {
+			t.Fatalf("expected PASS for clean embedded install without --kit-root, got %+v", gi)
+		}
+		if km := findCheck(t, cleanRep.Checks, "kit_manifests"); km.Status != checks.StatusPass {
+			t.Fatalf("expected kit_manifests PASS via agPaths.GlobalDir, got %+v", km)
+		}
+
+		// Mutate installed Antigravity plugin AND Claude skill so both drift from embedded KitAssets.
+		// checkGlobalInstall MUST NOT self-compare against agPaths.GlobalDir.
+		agPaths, err := harnesses.ResolvePaths("antigravity", config.ResolveOptions{HomeDir: home, Env: map[string]string{}})
+		if err != nil {
+			t.Fatalf("ResolvePaths(antigravity): %v", err)
+		}
+		mustWriteFile(t, filepath.Join(agPaths.GlobalDir, "plugin.json"), `{"name":"stewardkit","version":"0.0.1","description":"stale ag"}`)
+		mustWriteFile(t, filepath.Join(agPaths.GlobalDir, "rules", "AGENTS.md"), "# Stale Antigravity Rules\n")
+		mustWriteFile(t, filepath.Join(agPaths.GlobalDir, "skills", "steward-sweep", "SKILL.md"), "---\nname: steward-sweep\ndescription: stale ag\n---\n")
+		mustWriteFile(t, filepath.Join(home, ".claude", "skills", "steward-init", "SKILL.md"), "---\nname: steward-init\ndescription: stale claude\n---\n")
+
+		staleRep, err := RunDoctor(context.Background(), repo, DoctorOptions{
+			HomeDir:                 home,
+			DiskUsageFn:             ampleDisk,
+			AllowMissingSpecialists: true,
+			Env:                     map[string]string{},
+		})
+		if err != nil {
+			t.Fatalf("RunDoctor stale: %v", err)
+		}
+		gi := findCheck(t, staleRep.Checks, "global_install")
+		if gi.Status != checks.StatusWarn {
+			t.Fatalf("expected WARN for stale antigravity + claude without --kit-root, got %+v", gi)
+		}
+		for _, want := range []string{
+			"antigravity (stale: plugin.json, rules/AGENTS.md, skills/steward-sweep/SKILL.md)",
+			"claude (stale: skills/steward-init/SKILL.md)",
+			"run 'stewardkit install-global' to refresh",
+		} {
+			if !strings.Contains(gi.Detail, want) {
+				t.Errorf("expected %q in global_install detail, got %q", want, gi.Detail)
+			}
+		}
+	})
+
+	t.Run("consumer_repo_no_kit_root_claude_only_detects_stale_via_embedded_assets", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(tmp, "consumer-repo")
+		if _, err := installer.InitRepo(context.Background(), repo, installer.InitOptions{}); err != nil {
+			t.Fatalf("InitRepo: %v", err)
+		}
+		initGitRepo(t, repo, "feat/claude-only", "main")
+
+		// Install ONLY claude (no Antigravity plugin dir exists).
+		if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
+			HomeDir:   home,
+			Harnesses: []string{"claude"},
+			Mode:      "copy",
+			Env:       map[string]string{},
+		}); err != nil {
+			t.Fatalf("InstallGlobal claude-only embedded copy: %v", err)
+		}
+
+		cleanRep, err := RunDoctor(context.Background(), repo, DoctorOptions{
+			HomeDir:                 home,
+			DiskUsageFn:             ampleDisk,
+			AllowMissingSpecialists: true,
+			Env:                     map[string]string{},
+		})
+		if err != nil {
+			t.Fatalf("RunDoctor claude-only clean: %v", err)
+		}
+		if gi := findCheck(t, cleanRep.Checks, "global_install"); gi.Status != checks.StatusPass {
+			t.Fatalf("expected PASS for clean claude-only embedded install, got %+v", gi)
+		}
+
+		mustWriteFile(t, filepath.Join(home, ".claude", "skills", "steward-sweep", "SKILL.md"), "---\nname: steward-sweep\ndescription: stale claude only\n---\n")
+
+		staleRep, err := RunDoctor(context.Background(), repo, DoctorOptions{
+			HomeDir:                 home,
+			DiskUsageFn:             ampleDisk,
+			AllowMissingSpecialists: true,
+			Env:                     map[string]string{},
+		})
+		if err != nil {
+			t.Fatalf("RunDoctor claude-only stale: %v", err)
+		}
+		gi := findCheck(t, staleRep.Checks, "global_install")
+		if gi.Status != checks.StatusWarn {
+			t.Fatalf("expected WARN for stale claude-only install without --kit-root, got %+v", gi)
+		}
+		for _, want := range []string{
+			"claude (stale: skills/steward-sweep/SKILL.md)",
+			"run 'stewardkit install-global' to refresh",
+		} {
+			if !strings.Contains(gi.Detail, want) {
+				t.Errorf("expected %q in global_install detail, got %q", want, gi.Detail)
+			}
+		}
+	})
+
+	t.Run("dual_root_harnesses_check_all_complete_roots_and_deduplicate_stale_files", func(t *testing.T) {
+		tmp := t.TempDir()
+		kit := makeHealthyKit(t, tmp)
+		home := filepath.Join(tmp, "home")
+		// Pre-create alt parent dirs so InstallGlobal populates both primary and GlobalAltDir roots.
+		for _, dir := range []string{
+			filepath.Join(home, ".codex"),
+			filepath.Join(home, ".windsurf"),
+		} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
+			KitRoot:   kit,
+			HomeDir:   home,
+			Harnesses: []string{"codex", "windsurf"},
+			Mode:      "copy",
+			Env:       map[string]string{},
+		}); err != nil {
+			t.Fatalf("InstallGlobal dual-root copy: %v", err)
+		}
+
+		resolveOpts := config.ResolveOptions{HomeDir: home, Env: map[string]string{}}
+		cleanRes := checkGlobalInstall(resolveOpts, kit)
+		if cleanRes.Status != checks.StatusPass {
+			t.Fatalf("expected PASS for clean dual-root install, got %+v", cleanRes)
+		}
+
+		// Keep primary roots fresh; mutate ONLY GlobalAltDir for both codex and windsurf.
+		mustWriteFile(t, filepath.Join(home, ".codex", "skills", "steward-sweep", "SKILL.md"), "---\nname: steward-sweep\ndescription: stale codex alt\n---\n")
+		mustWriteFile(t, filepath.Join(home, ".windsurf", "skills", "steward-init", "SKILL.md"), "---\nname: steward-init\ndescription: stale windsurf alt\n---\n")
+
+		altRes := checkGlobalInstall(resolveOpts, kit)
+		if altRes.Status != checks.StatusWarn {
+			t.Fatalf("expected WARN when GlobalAltDir is stale while primary root is fresh, got %+v", altRes)
+		}
+		for _, want := range []string{
+			"codex (stale: skills/steward-sweep/SKILL.md)",
+			"windsurf (stale: skills/steward-init/SKILL.md)",
+			"run 'stewardkit install-global' to refresh",
+		} {
+			if !strings.Contains(altRes.Detail, want) {
+				t.Errorf("expected %q in detail, got %q", want, altRes.Detail)
+			}
+		}
+
+		// Also mutate primary codex root with both an overlapping stale skill and a distinct skill
+		// to verify deduplication and deterministic sorting across complete roots.
+		mustWriteFile(t, filepath.Join(home, ".agents", "skills", "steward-sweep", "SKILL.md"), "---\nname: steward-sweep\ndescription: stale codex primary\n---\n")
+		mustWriteFile(t, filepath.Join(home, ".agents", "skills", "steward-init", "SKILL.md"), "---\nname: steward-init\ndescription: stale codex primary init\n---\n")
+
+		bothRes := checkGlobalInstall(resolveOpts, kit)
+		if bothRes.Status != checks.StatusWarn {
+			t.Fatalf("expected WARN for overlapping dual-root staleness, got %+v", bothRes)
+		}
+		wantCodex := "codex (stale: skills/steward-init/SKILL.md, skills/steward-sweep/SKILL.md)"
+		if !strings.Contains(bothRes.Detail, wantCodex) {
+			t.Errorf("expected deduplicated sorted %q in detail, got %q", wantCodex, bothRes.Detail)
+		}
+		if strings.Count(bothRes.Detail, "skills/steward-sweep/SKILL.md") != 1 {
+			t.Errorf("expected steward-sweep to appear once (deduplicated), got %q", bothRes.Detail)
+		}
+	})
 }
