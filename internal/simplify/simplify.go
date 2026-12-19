@@ -60,7 +60,7 @@ func resolveSimplifyRepoRoot(repoRoot string) (string, error) {
 	resolved, err := fsutil.ResolveDirStrictCycles(repoRoot)
 	if err != nil {
 		return "", &SimplifyError{
-			Msg: fmt.Sprintf("unable to resolve repository root %q: %v", repoRoot, err),
+			Msg: fmt.Sprintf("unable to resolve repository root %q: %v", prescreens.RedactSecretsInText(repoRoot), err),
 			Err: err,
 		}
 	}
@@ -92,17 +92,18 @@ func validateScopeTargetsInRoot(rootHandle *os.Root, rawPaths []string) ([]valid
 		if raw == "" || strings.TrimSpace(raw) == "" {
 			return nil, &SimplifyError{Msg: "invalid --scope path: path must be non-empty"}
 		}
+		safeRaw := prescreens.RedactSecretsInText(raw)
 		if hasInvalidScopeRune(raw) {
-			return nil, &SimplifyError{Msg: fmt.Sprintf("invalid --scope path %q: contains control or invisible characters", raw)}
+			return nil, &SimplifyError{Msg: fmt.Sprintf("invalid --scope path %q: contains control or invisible characters", safeRaw)}
 		}
 		if fsutil.IsAnchoredPath(raw) {
-			return nil, &SimplifyError{Msg: fmt.Sprintf("invalid --scope path %q: path must be relative to repository root", raw)}
+			return nil, &SimplifyError{Msg: fmt.Sprintf("invalid --scope path %q: path must be relative to repository root", safeRaw)}
 		}
 
 		// Reject `..` across both POSIX and Windows separators before any cleaning.
 		for _, seg := range fsutil.SplitRawSegments(raw) {
 			if seg == ".." {
-				return nil, &SimplifyError{Msg: fmt.Sprintf("invalid --scope path %q: parent traversal ('..') is not allowed", raw)}
+				return nil, &SimplifyError{Msg: fmt.Sprintf("invalid --scope path %q: parent traversal ('..') is not allowed", safeRaw)}
 			}
 		}
 
@@ -162,6 +163,7 @@ func splitPOSIXScopeSegments(raw string) []string {
 // enforcing Lstat + IsInfoSymlinkOrJunction + OpenRoot/OpenRegular + os.SameFile
 // and closing every intermediate handle immediately.
 func verifyTargetInOpenRoot(rootHandle *os.Root, cleanParts []string, rawLabel string) (bool, error) {
+	safeLabel := prescreens.RedactSecretsInText(rawLabel)
 	cur := rootHandle
 	defer func() {
 		if cur != nil && cur != rootHandle {
@@ -170,22 +172,23 @@ func verifyTargetInOpenRoot(rootHandle *os.Root, cleanParts []string, rawLabel s
 	}()
 
 	for idx, seg := range cleanParts {
+		safeSeg := prescreens.RedactSecretsInText(seg)
 		linfo, lerr := cur.Lstat(seg)
 		if lerr != nil {
 			if errors.Is(lerr, os.ErrNotExist) {
 				return false, &SimplifyError{
-					Msg: fmt.Sprintf("invalid --scope path %q: path does not exist inside repository", rawLabel),
+					Msg: fmt.Sprintf("invalid --scope path %q: path does not exist inside repository", safeLabel),
 					Err: lerr,
 				}
 			}
 			return false, &SimplifyError{
-				Msg: fmt.Sprintf("invalid --scope path %q: unable to inspect path: %v", rawLabel, lerr),
+				Msg: fmt.Sprintf("invalid --scope path %q: unable to inspect path: %v", safeLabel, lerr),
 				Err: lerr,
 			}
 		}
 		if fsutil.IsInfoSymlinkOrJunction(linfo) {
 			return false, &SimplifyError{
-				Msg: fmt.Sprintf("invalid --scope path %q: refusing to traverse symlink or junction", rawLabel),
+				Msg: fmt.Sprintf("invalid --scope path %q: refusing to traverse symlink or junction", safeLabel),
 				Err: fsutil.ErrSymlinkOrJunction,
 			}
 		}
@@ -194,13 +197,13 @@ func verifyTargetInOpenRoot(rootHandle *os.Root, cleanParts []string, rawLabel s
 		if !isLeaf {
 			if !linfo.IsDir() {
 				return false, &SimplifyError{
-					Msg: fmt.Sprintf("invalid --scope path %q: intermediate segment %q is not a directory", rawLabel, seg),
+					Msg: fmt.Sprintf("invalid --scope path %q: intermediate segment %q is not a directory", safeLabel, safeSeg),
 				}
 			}
 			nextRoot, oerr := cur.OpenRoot(seg)
 			if oerr != nil {
 				return false, &SimplifyError{
-					Msg: fmt.Sprintf("invalid --scope path %q: unable to open directory %q: %v", rawLabel, seg, oerr),
+					Msg: fmt.Sprintf("invalid --scope path %q: unable to open directory %q: %v", safeLabel, safeSeg, oerr),
 					Err: oerr,
 				}
 			}
@@ -208,7 +211,7 @@ func verifyTargetInOpenRoot(rootHandle *os.Root, cleanParts []string, rawLabel s
 			if serr != nil || fsutil.IsInfoSymlinkOrJunction(sinfo) || !sinfo.IsDir() || !os.SameFile(linfo, sinfo) {
 				_ = nextRoot.Close()
 				return false, &SimplifyError{
-					Msg: fmt.Sprintf("invalid --scope path %q: directory identity verification failed (possible symlink or junction)", rawLabel),
+					Msg: fmt.Sprintf("invalid --scope path %q: directory identity verification failed (possible symlink or junction)", safeLabel),
 					Err: fsutil.ErrSymlinkOrJunction,
 				}
 			}
@@ -224,7 +227,7 @@ func verifyTargetInOpenRoot(rootHandle *os.Root, cleanParts []string, rawLabel s
 			leafRoot, oerr := cur.OpenRoot(seg)
 			if oerr != nil {
 				return false, &SimplifyError{
-					Msg: fmt.Sprintf("invalid --scope path %q: unable to open directory: %v", rawLabel, oerr),
+					Msg: fmt.Sprintf("invalid --scope path %q: unable to open directory: %v", safeLabel, oerr),
 					Err: oerr,
 				}
 			}
@@ -232,7 +235,7 @@ func verifyTargetInOpenRoot(rootHandle *os.Root, cleanParts []string, rawLabel s
 			_ = leafRoot.Close()
 			if serr != nil || fsutil.IsInfoSymlinkOrJunction(sinfo) || !sinfo.IsDir() || !os.SameFile(linfo, sinfo) {
 				return false, &SimplifyError{
-					Msg: fmt.Sprintf("invalid --scope path %q: directory identity verification failed (possible symlink or junction)", rawLabel),
+					Msg: fmt.Sprintf("invalid --scope path %q: directory identity verification failed (possible symlink or junction)", safeLabel),
 					Err: fsutil.ErrSymlinkOrJunction,
 				}
 			}
@@ -241,28 +244,28 @@ func verifyTargetInOpenRoot(rootHandle *os.Root, cleanParts []string, rawLabel s
 
 		if !linfo.Mode().IsRegular() {
 			return false, &SimplifyError{
-				Msg: fmt.Sprintf("invalid --scope path %q: target is neither a regular file nor a directory", rawLabel),
+				Msg: fmt.Sprintf("invalid --scope path %q: target is neither a regular file nor a directory", safeLabel),
 				Err: fsutil.ErrNotRegularFile,
 			}
 		}
 		f, finfo, oerr := fsutil.OpenRegularInOpenRoot(cur, seg)
 		if oerr != nil {
 			return false, &SimplifyError{
-				Msg: fmt.Sprintf("invalid --scope path %q: unable to open regular file: %v", rawLabel, oerr),
+				Msg: fmt.Sprintf("invalid --scope path %q: unable to open regular file: %v", safeLabel, oerr),
 				Err: oerr,
 			}
 		}
 		_ = f.Close()
 		if !os.SameFile(linfo, finfo) {
 			return false, &SimplifyError{
-				Msg: fmt.Sprintf("invalid --scope path %q: file identity verification failed (possible symlink swap)", rawLabel),
+				Msg: fmt.Sprintf("invalid --scope path %q: file identity verification failed (possible symlink swap)", safeLabel),
 				Err: fsutil.ErrSymlinkOrJunction,
 			}
 		}
 		return false, nil
 	}
 
-	return false, &SimplifyError{Msg: fmt.Sprintf("invalid --scope path %q", rawLabel)}
+	return false, &SimplifyError{Msg: fmt.Sprintf("invalid --scope path %q", safeLabel)}
 }
 
 type walkBudgetState struct {
@@ -530,7 +533,7 @@ func openVerifiedSubdirRoot(rootHandle *os.Root, relDir string) (*os.Root, error
 	for i, seg := range parts {
 		linfo, lerr := cur.Lstat(seg)
 		if lerr != nil || fsutil.IsInfoSymlinkOrJunction(linfo) || !linfo.IsDir() {
-			return nil, fmt.Errorf("cannot open verified directory %q", relDir)
+			return nil, fmt.Errorf("cannot open verified directory %q", prescreens.RedactSecretsInText(relDir))
 		}
 		next, oerr := cur.OpenRoot(seg)
 		if oerr != nil {
@@ -688,7 +691,7 @@ func normalizeSimplifyScopeKind(raw string) (string, error) {
 	case ScopeDiff, ScopePaths, ScopeBaseline:
 		return scopeKind, nil
 	default:
-		return "", &SimplifyError{Msg: fmt.Sprintf("invalid simplify scope kind %q", scopeKind)}
+		return "", &SimplifyError{Msg: fmt.Sprintf("invalid simplify scope kind %q", prescreens.RedactSecretsInText(scopeKind))}
 	}
 }
 

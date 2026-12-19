@@ -1101,3 +1101,97 @@ func TestDefaultCountSpecialistSkillsConfigGate(t *testing.T) {
 		t.Fatalf("corrupt repo fallback skill count = %d, want 2", cntCorrupt)
 	}
 }
+
+func TestDetectMarshalJSONRedactsSecretsWithoutMutation(t *testing.T) {
+	const tok = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+	const htmlMarker = "<script>&>"
+
+	orig := Report{
+		RepoRoot:      "/tmp/repo-" + tok + "/" + htmlMarker,
+		IsGitRepo:     true,
+		DefaultBranch: "main-" + tok,
+		ExistingRuleFiles: []ExistingRuleFile{
+			{Path: "AGENTS-" + tok + "-" + htmlMarker + ".md", Bytes: 42, HasManagedMarkers: true},
+		},
+		ExistingDocs: map[string]bool{
+			"docs/intent-" + tok + ".md": true,
+		},
+		InstalledHarnesses:         []string{"claude-" + tok},
+		DetectedTestRoots:          []string{"tests-" + tok},
+		DetectedLanguages:          []string{"Go-" + tok},
+		DetectedCompanionFormats:   []string{"YAML-" + tok},
+		UnsupportedTestFiles:       []string{"spec-" + tok + ".unknown"},
+		RecommendedProfile:         "strict-" + tok,
+		RecommendedAntigravityFile: "GEMINI-" + tok + ".md",
+		RecommendedDefaultBranch:   "release-" + tok,
+		RecommendedTestRoots:       []string{"unit-" + tok},
+		RecommendedFlags:           []string{"--base-branch", "main-" + tok},
+		RecommendedCommand:         "stewardkit init --token " + tok + " " + htmlMarker,
+	}
+
+	// Verify nil receiver RedactedCopy returns non-nil slices and map.
+	var nilReport *Report
+	nilCopy := nilReport.RedactedCopy()
+	if nilCopy.ExistingRuleFiles == nil || nilCopy.ExistingDocs == nil ||
+		nilCopy.InstalledHarnesses == nil || nilCopy.DetectedTestRoots == nil ||
+		nilCopy.DetectedLanguages == nil || nilCopy.DetectedCompanionFormats == nil ||
+		nilCopy.UnsupportedTestFiles == nil || nilCopy.RecommendedTestRoots == nil ||
+		nilCopy.RecommendedFlags == nil {
+		t.Fatalf("(*Report)(nil).RedactedCopy() returned nil slice or map: %+v", nilCopy)
+	}
+
+	payload := orig.ToJSONPayload()
+	for _, tc := range []struct {
+		name string
+		val  json.Marshaler
+	}{
+		{"ExistingRuleFile", orig.ExistingRuleFiles[0]},
+		{"Report", orig},
+		{"JSONPayloadFromToJSONPayload", payload},
+		{"JSONPayloadDirect", JSONPayload{OK: true, Detect: true, Report: orig}},
+	} {
+		// Verify MarshalJSON directly (so encoding/json.Marshal does not re-escape HTML).
+		rawDirect, err := tc.val.MarshalJSON()
+		if err != nil {
+			t.Fatalf("%s: MarshalJSON failed: %v", tc.name, err)
+		}
+		textDirect := string(rawDirect)
+		if strings.Contains(textDirect, tok) {
+			t.Errorf("%s: MarshalJSON leaked raw secret token: %s", tc.name, textDirect)
+		}
+		if !strings.Contains(textDirect, htmlMarker) {
+			t.Errorf("%s: MarshalJSON HTML-escaped %q: %s", tc.name, htmlMarker, textDirect)
+		}
+		if strings.Contains(textDirect, `\u003c`) || strings.Contains(textDirect, `\u003e`) || strings.Contains(textDirect, `\u0026`) {
+			t.Errorf("%s: MarshalJSON unexpectedly escaped HTML chars: %s", tc.name, textDirect)
+		}
+
+		// Verify standard json.Marshal also redacts every secret.
+		raw, err := json.Marshal(tc.val)
+		if err != nil {
+			t.Fatalf("%s: json.Marshal failed: %v", tc.name, err)
+		}
+		if strings.Contains(string(raw), tok) {
+			t.Errorf("%s: json.Marshal leaked raw secret token: %s", tc.name, string(raw))
+		}
+	}
+
+	// Verify non-mutating semantics on the original Report, its slices, and its map.
+	if !strings.Contains(orig.RepoRoot, tok) ||
+		!strings.Contains(orig.DefaultBranch, tok) ||
+		!strings.Contains(orig.ExistingRuleFiles[0].Path, tok) ||
+		!orig.ExistingDocs["docs/intent-"+tok+".md"] ||
+		!strings.Contains(orig.InstalledHarnesses[0], tok) ||
+		!strings.Contains(orig.DetectedTestRoots[0], tok) ||
+		!strings.Contains(orig.DetectedLanguages[0], tok) ||
+		!strings.Contains(orig.DetectedCompanionFormats[0], tok) ||
+		!strings.Contains(orig.UnsupportedTestFiles[0], tok) ||
+		!strings.Contains(orig.RecommendedProfile, tok) ||
+		!strings.Contains(orig.RecommendedAntigravityFile, tok) ||
+		!strings.Contains(orig.RecommendedDefaultBranch, tok) ||
+		!strings.Contains(orig.RecommendedTestRoots[0], tok) ||
+		!strings.Contains(orig.RecommendedFlags[1], tok) ||
+		!strings.Contains(orig.RecommendedCommand, tok) {
+		t.Fatalf("RedactedCopy / MarshalJSON mutated original Report: %+v", orig)
+	}
+}

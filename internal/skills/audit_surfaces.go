@@ -1,6 +1,7 @@
 package skills
 
 import (
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -22,12 +23,35 @@ type SecurityTrigger struct {
 	Reasons  []string `json:"reasons"`
 }
 
+// MarshalJSON serializes SecurityTrigger with SetEscapeHTML(false), guaranteed
+// non-nil Reasons (`[]`, never `null`), and defense-in-depth secret redaction.
+func (t SecurityTrigger) MarshalJSON() ([]byte, error) {
+	type securityTriggerAlias SecurityTrigger
+	return prescreens.MarshalJSONNoEscape(securityTriggerAlias{
+		Category: prescreens.RedactSecretsInText(t.Category),
+		Path:     prescreens.RedactSecretsInText(t.Path),
+		Reasons:  prescreens.RedactStringSlice(t.Reasons),
+	})
+}
+
 // PerformanceTrigger represents a deterministic performance-sensitive surface
 // trigger detected from diff paths or added diff hunks.
 type PerformanceTrigger struct {
 	Category string   `json:"category"`
 	Path     string   `json:"path"`
 	Reasons  []string `json:"reasons"`
+}
+
+// MarshalJSON serializes PerformanceTrigger with SetEscapeHTML(false),
+// guaranteed non-nil Reasons (`[]`, never `null`), and defense-in-depth secret
+// redaction.
+func (t PerformanceTrigger) MarshalJSON() ([]byte, error) {
+	type performanceTriggerAlias PerformanceTrigger
+	return prescreens.MarshalJSONNoEscape(performanceTriggerAlias{
+		Category: prescreens.RedactSecretsInText(t.Category),
+		Path:     prescreens.RedactSecretsInText(t.Path),
+		Reasons:  prescreens.RedactStringSlice(t.Reasons),
+	})
 }
 
 // AuditSurfaceOptions configures DetectAuditSurfaces.
@@ -688,7 +712,7 @@ var (
 )
 
 func normalizeMatchPath(relPath string) string {
-	norm := strings.ReplaceAll(relPath, `\`, "/")
+	norm := filepath.ToSlash(relPath)
 	for strings.HasPrefix(norm, "./") {
 		norm = norm[2:]
 	}

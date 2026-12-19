@@ -1,0 +1,191 @@
+package cli
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
+)
+
+func resolveOptionalRepoFlagOrArg(cmd *cobra.Command, args []string, repoFlag string) (string, error) {
+	if cmd.Flags().Changed("repo") && len(args) > 0 {
+		return "", fmt.Errorf("cannot specify both positional repo path and --repo")
+	}
+	if len(args) == 1 {
+		return args[0], nil
+	}
+	return repoFlag, nil
+}
+
+func formatReceiptPassList(passes []string) string {
+	if len(passes) == 0 {
+		return "none"
+	}
+	return strings.Join(passes, ", ")
+}
+
+func (a *App) newSweepStampCommand() *cobra.Command {
+	var (
+		repoFlag          string
+		baseFlag          string
+		passFlag          string
+		agentIDFlag       string
+		loadedSkillFlag   string
+		findingsFlag      int
+		severityTallyFlag string
+		preCommitFlag     bool
+		common            homeJSONFlags
+	)
+
+	cmd := &cobra.Command{
+		Use:   "sweep-stamp [repo]",
+		Short: "Stamp a completed review, audit, triage, or fix-verify pass onto the external sweep receipt.",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			repoArg, err := resolveOptionalRepoFlagOrArg(cmd, args, repoFlag)
+			if err != nil {
+				return err
+			}
+			homeDir, repo, err := resolveHomeAndRepoFromArg(repoArg, common.home)
+			if err != nil {
+				return a.emitError("sweep-stamp", err, common.asJSON)
+			}
+
+			res, err := sweepreceipt.StampPass(cmd.Context(), repo, sweepreceipt.StampOptions{
+				BaseRef:       baseFlag,
+				Pass:          passFlag,
+				AgentID:       agentIDFlag,
+				LoadedSkill:   loadedSkillFlag,
+				Findings:      findingsFlag,
+				SeverityTally: severityTallyFlag,
+				PreCommit:     preCommitFlag,
+				HomeDir:       homeDir,
+			})
+			if err != nil {
+				return a.emitError("sweep-stamp", err, common.asJSON)
+			}
+
+			if common.asJSON {
+				return a.emitCommandJSONStatus("sweep-stamp", res, res.OK)
+			}
+
+			redacted := res.RedactedCopy()
+			rows := [][3]string{
+				{
+					"PASS",
+					"sweep_stamp",
+					fmt.Sprintf("pass=%s stamped for tree %s (head %s)", redacted.Pass, shortSHA(redacted.NonExemptTreeHash), shortSHA(redacted.HeadSHA)),
+				},
+				{"INFO", "receipt", sanitizeTerminalPath(redacted.ReceiptPath)},
+				{"INFO", "completed", formatReceiptPassList(redacted.CompletedPasses)},
+				{"INFO", "missing", formatReceiptPassList(redacted.MissingPasses)},
+			}
+			printTable(a.Stdout, rows)
+			return statusExitError(redacted.OK)
+		},
+	}
+
+	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
+	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against (default: configured git.default_branch).")
+	cmd.Flags().StringVar(&passFlag, "pass", "", "Review or verification pass to stamp (required: code-review, security-audit, performance-audit, refactoring, triage, fix-verify).")
+	cmd.Flags().StringVar(&agentIDFlag, "agent-id", "", "Identifier of the agent or hat that executed this pass.")
+	cmd.Flags().StringVar(&loadedSkillFlag, "loaded-skill", "", "Specialist skill cited during this pass.")
+	cmd.Flags().IntVar(&findingsFlag, "findings", 0, "Number of kept findings recorded by this pass (must be 0 to clear delivery).")
+	cmd.Flags().StringVar(&severityTallyFlag, "severity-tally", "", "Optional C/H/M/L severity tally (e.g. 0/0/0/0 for security-audit or performance-audit).")
+	cmd.Flags().BoolVar(&preCommitFlag, "pre-commit", false, "Mark this pass as a Round 2+ pre-commit fix-verification stamp.")
+	common.bind(cmd.Flags(), "Output sweep-stamp results as JSON.")
+	_ = cmd.MarkFlagRequired("pass")
+	return cmd
+}
+
+func (a *App) newSweepVerifyCommand() *cobra.Command {
+	var (
+		repoFlag string
+		baseFlag string
+		common   homeJSONFlags
+	)
+
+	cmd := &cobra.Command{
+		Use:   "sweep-verify [repo]",
+		Short: "Verify that the external sweep receipt satisfies all required review passes and Hard Ban #3.",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			repoArg, err := resolveOptionalRepoFlagOrArg(cmd, args, repoFlag)
+			if err != nil {
+				return err
+			}
+			homeDir, repo, err := resolveHomeAndRepoFromArg(repoArg, common.home)
+			if err != nil {
+				return a.emitError("sweep-verify", err, common.asJSON)
+			}
+
+			res, err := sweepreceipt.VerifyReceipt(cmd.Context(), repo, sweepreceipt.VerifyOptions{
+				BaseRef: baseFlag,
+				HomeDir: homeDir,
+			})
+			if err != nil {
+				return a.emitError("sweep-verify", err, common.asJSON)
+			}
+
+			if common.asJSON {
+				return a.emitCommandJSONStatus("sweep-verify", res, res.OK)
+			}
+
+			redacted := res.RedactedCopy()
+			status := "FAIL"
+			detail := fmt.Sprintf(
+				"verification failed (%d missing, %d failed, %d issue(s))",
+				len(redacted.MissingPasses),
+				len(redacted.FailedPasses),
+				len(redacted.Issues),
+			)
+			if redacted.OK {
+				status = "PASS"
+				switch {
+				case redacted.Mode == config.ModeExcluded:
+					detail = "excluded by user config (projectless.exclude_paths)"
+				case redacted.ZeroChangeExit:
+					detail = "zero-change exit (no non-exempt files changed)"
+				default:
+					detail = fmt.Sprintf(
+						"verified %d required pass(es) (%s) for tree %s",
+						len(redacted.CompletedPasses),
+						formatReceiptPassList(redacted.CompletedPasses),
+						shortSHA(redacted.NonExemptTreeHash),
+					)
+				}
+			}
+
+			rows := make([][3]string, 0, 5+len(redacted.Issues))
+			rows = append(rows, [3]string{status, "sweep_verify", detail})
+			if redacted.NonExemptTreeHash != "" {
+				rows = append(rows, [3]string{"INFO", "tree_hash", redacted.NonExemptTreeHash})
+			}
+			if len(redacted.RequiredReviewPasses) > 0 {
+				rows = append(rows, [3]string{"INFO", "required", formatReceiptPassList(redacted.RequiredReviewPasses)})
+			}
+			if len(redacted.CompletedPasses) > 0 {
+				rows = append(rows, [3]string{"INFO", "completed", formatReceiptPassList(redacted.CompletedPasses)})
+			}
+			if len(redacted.MissingPasses) > 0 {
+				rows = append(rows, [3]string{"FAIL", "missing", formatReceiptPassList(redacted.MissingPasses)})
+			}
+			if len(redacted.FailedPasses) > 0 {
+				rows = append(rows, [3]string{"FAIL", "failed", formatReceiptPassList(redacted.FailedPasses)})
+			}
+			for _, issue := range redacted.Issues {
+				rows = append(rows, [3]string{"FAIL", "issue", issue})
+			}
+			printTable(a.Stdout, rows)
+			return statusExitError(redacted.OK)
+		},
+	}
+
+	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
+	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against (default: configured git.default_branch).")
+	common.bind(cmd.Flags(), "Output sweep-verify results as JSON.")
+	return cmd
+}

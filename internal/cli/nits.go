@@ -10,66 +10,32 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
 )
 
+// Unexported defined types (not `=` aliases) intentionally hide the domain
+// structs' MarshalJSON methods so encoding/json serializes the outer payload's
+// "ok" field alongside all promoted body fields in declaration order.
+type nitsAddBody nits.AddNitResult
+type nitsArchiveBody nits.ArchiveResult
+type nitsSyncGitHubBody nits.SyncGitHubResult
+type nitsListBody nits.NitsListResult
+
 type nitsAddJSONPayload struct {
-	OK          bool   `json:"ok"`
-	Category    string `json:"category"`
-	File        string `json:"file"`
-	Status      string `json:"status"`
-	Issue       string `json:"issue"`
-	Location    string `json:"location"`
-	Note        string `json:"note"`
-	Timestamp   string `json:"timestamp"`
-	RenderedRow string `json:"rendered_row"`
-	CreatedFile bool   `json:"created_file"`
-	Written     bool   `json:"written"`
-	DryRun      bool   `json:"dry_run"`
-	Mode        string `json:"mode"`
-	StateMode   string `json:"state_mode"`
+	OK bool `json:"ok"`
+	nitsAddBody
 }
 
 type nitsArchiveJSONPayload struct {
-	OK                  bool           `json:"ok"`
-	NitsDir             string         `json:"nits_dir"`
-	DryRun              bool           `json:"dry_run"`
-	ArchivedCount       int            `json:"archived_count"`
-	DeduplicatedCount   int            `json:"deduplicated_count"`
-	OpenRemaining       int            `json:"open_remaining"`
-	FilesUpdated        []string       `json:"files_updated"`
-	ArchiveFilesUpdated []string       `json:"archive_files_updated"`
-	ByCategory          map[string]int `json:"by_category"`
+	OK bool `json:"ok"`
+	nitsArchiveBody
 }
 
 type nitsSyncGitHubJSONPayload struct {
-	OK                    bool     `json:"ok"`
-	GitHubRepo            string   `json:"github_repo"`
-	NitsDir               string   `json:"nits_dir"`
-	DryRun                bool     `json:"dry_run"`
-	NoWrite               bool     `json:"no_write"`
-	LabelsEnsured         []string `json:"labels_ensured"`
-	Created               []string `json:"created"`
-	Linked                []string `json:"linked"`
-	Closed                []string `json:"closed"`
-	Unchanged             int      `json:"unchanged"`
-	SkippedUnlinkedClosed int      `json:"skipped_unlinked_closed"`
-	StateMismatches       []string `json:"state_mismatches"`
-	FilesUpdated          []string `json:"files_updated"`
+	OK bool `json:"ok"`
+	nitsSyncGitHubBody
 }
 
 type nitsListJSONPayload struct {
-	OK             bool                          `json:"ok"`
-	Mode           string                        `json:"mode"`
-	StateMode      string                        `json:"state_mode"`
-	NitsDir        string                        `json:"nits_dir"`
-	Exists         bool                          `json:"exists"`
-	StatusFilter   string                        `json:"status_filter"`
-	CategoryFilter string                        `json:"category_filter"`
-	IncludeArchive bool                          `json:"include_archive"`
-	TotalCount     int                           `json:"total_count"`
-	OpenCount      int                           `json:"open_count"`
-	ResolvedCount  int                           `json:"resolved_count"`
-	ArchivedCount  int                           `json:"archived_count"`
-	ByCategory     map[string]nits.CategoryCount `json:"by_category"`
-	Items          []nits.NitListItem            `json:"items"`
+	OK bool `json:"ok"`
+	nitsListBody
 }
 
 func (a *App) newNitsCommand() *cobra.Command {
@@ -204,19 +170,7 @@ func (a *App) newNitsAddCommand() *cobra.Command {
 				func(res *nits.AddNitResult) any {
 					return nitsAddJSONPayload{
 						OK:          true,
-						Category:    res.Category,
-						File:        res.File,
-						Status:      res.Status,
-						Issue:       res.Issue,
-						Location:    res.Location,
-						Note:        res.Note,
-						Timestamp:   res.Timestamp,
-						RenderedRow: res.RenderedRow,
-						CreatedFile: res.CreatedFile,
-						Written:     res.Written,
-						DryRun:      res.DryRun,
-						Mode:        res.Mode,
-						StateMode:   res.StateMode,
+						nitsAddBody: nitsAddBody(res.RedactedCopy()),
 					}
 				},
 				func(res *nits.AddNitResult) [][3]string {
@@ -262,20 +216,9 @@ func (a *App) newNitsArchiveCommand() *cobra.Command {
 					})
 				},
 				func(res *nits.ArchiveResult) any {
-					byCategory := res.ByCategory
-					if byCategory == nil {
-						byCategory = map[string]int{}
-					}
 					return nitsArchiveJSONPayload{
-						OK:                  true,
-						NitsDir:             res.NitsDir,
-						DryRun:              res.DryRun,
-						ArchivedCount:       res.ArchivedCount,
-						DeduplicatedCount:   res.DeduplicatedCount,
-						OpenRemaining:       res.OpenRemaining,
-						FilesUpdated:        nonNilStrings(res.FilesUpdated),
-						ArchiveFilesUpdated: nonNilStrings(res.ArchiveFilesUpdated),
-						ByCategory:          byCategory,
+						OK:              true,
+						nitsArchiveBody: nitsArchiveBody(res.RedactedCopy()),
 					}
 				},
 				func(res *nits.ArchiveResult) [][3]string {
@@ -349,19 +292,8 @@ func (a *App) newNitsSyncGitHubCommand() *cobra.Command {
 				},
 				func(res *nits.SyncGitHubResult) any {
 					return nitsSyncGitHubJSONPayload{
-						OK:                    true,
-						GitHubRepo:            res.GitHubRepo,
-						NitsDir:               res.NitsDir,
-						DryRun:                res.DryRun,
-						NoWrite:               res.NoWrite,
-						LabelsEnsured:         nonNilStrings(res.LabelsEnsured),
-						Created:               nonNilStrings(res.Created),
-						Linked:                nonNilStrings(res.Linked),
-						Closed:                nonNilStrings(res.Closed),
-						Unchanged:             res.Unchanged,
-						SkippedUnlinkedClosed: res.SkippedUnlinkedClosed,
-						StateMismatches:       nonNilStrings(res.StateMismatches),
-						FilesUpdated:          nonNilStrings(res.FilesUpdated),
+						OK:                 true,
+						nitsSyncGitHubBody: nitsSyncGitHubBody(res.RedactedCopy()),
 					}
 				},
 				func(res *nits.SyncGitHubResult) [][3]string {
@@ -432,29 +364,9 @@ func (a *App) newNitsListCommand() *cobra.Command {
 					})
 				},
 				func(res *nits.NitsListResult) any {
-					byCategory := res.ByCategory
-					if byCategory == nil {
-						byCategory = map[string]nits.CategoryCount{}
-					}
-					items := res.Items
-					if items == nil {
-						items = []nits.NitListItem{}
-					}
 					return nitsListJSONPayload{
-						OK:             true,
-						Mode:           res.Mode,
-						StateMode:      res.StateMode,
-						NitsDir:        res.NitsDir,
-						Exists:         res.Exists,
-						StatusFilter:   res.StatusFilter,
-						CategoryFilter: res.CategoryFilter,
-						IncludeArchive: res.IncludeArchive,
-						TotalCount:     res.TotalCount,
-						OpenCount:      res.OpenCount,
-						ResolvedCount:  res.ResolvedCount,
-						ArchivedCount:  res.ArchivedCount,
-						ByCategory:     byCategory,
-						Items:          items,
+						OK:           true,
+						nitsListBody: nitsListBody(res.RedactedCopy()),
 					}
 				},
 				func(res *nits.NitsListResult) [][3]string {

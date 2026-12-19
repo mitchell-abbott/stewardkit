@@ -6,6 +6,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 type uninstallActionJSON struct {
@@ -46,14 +47,14 @@ func (a *App) newUninstallRepoCommand() *cobra.Command {
 				jsonActions := make([]uninstallActionJSON, len(actions))
 				for i, act := range actions {
 					jsonActions[i] = uninstallActionJSON{
-						Path:     act.RelPath,
-						Action:   act.Action,
+						Path:     prescreens.RedactSecretsInText(act.RelPath),
+						Action:   prescreens.RedactSecretsInText(act.Action),
 						ByteSize: act.ByteSize,
 					}
 				}
 				return a.emitCommandJSON("uninstall-repo", uninstallRepoJSONPayload{
 					OK:           true,
-					Repo:         repo,
+					Repo:         prescreens.RedactSecretsInText(repo),
 					DryRun:       common.dryRun,
 					RemoveConfig: removeConfig,
 					Actions:      jsonActions,

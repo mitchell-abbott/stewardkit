@@ -12,6 +12,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 var asciiHspaceSplitRE = regexp.MustCompile(`[ \t]+`)
@@ -109,7 +110,7 @@ func FormatGitattributesPattern(pattern string) (string, error) {
 			return "", &config.ConfigError{
 				Msg: fmt.Sprintf(
 					".gitattributes pattern must not contain newline, line-separator, or NUL characters (got %q)",
-					pattern,
+					prescreens.RedactSecretsInText(pattern),
 				),
 			}
 		}

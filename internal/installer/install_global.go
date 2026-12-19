@@ -23,6 +23,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/markers"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/templates"
 )
 
@@ -1039,7 +1040,7 @@ func resolveGlobalInstallEnv(opts InstallGlobalOptions) (*globalInstallEnv, erro
 		mode = "auto"
 	}
 	if mode != "auto" && mode != "symlink" && mode != "copy" {
-		return nil, fmt.Errorf("mode must be 'auto', 'symlink', or 'copy' (got %q)", mode)
+		return nil, fmt.Errorf("mode must be 'auto', 'symlink', or 'copy' (got %q)", prescreens.RedactSecretsInText(mode))
 	}
 	if opts.Harnesses != nil && opts.InstallAll {
 		return nil, fmt.Errorf("cannot combine harnesses with install_all=True")

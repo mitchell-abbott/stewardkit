@@ -19,6 +19,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/templates"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 	"github.com/mitchell-abbott/stewardkit/internal/timeutil"
@@ -149,6 +150,40 @@ type FindingsActionResult struct {
 	Detail           string `json:"detail"`
 }
 
+// RedactedCopy returns a non-mutating copy of FindingsActionResult with
+// defense-in-depth secret redaction across every string field.
+func (r *FindingsActionResult) RedactedCopy() FindingsActionResult {
+	if r == nil {
+		return FindingsActionResult{}
+	}
+	return FindingsActionResult{
+		Action:           prescreens.RedactSecretsInText(r.Action),
+		Mode:             prescreens.RedactSecretsInText(r.Mode),
+		StateMode:        prescreens.RedactSecretsInText(r.StateMode),
+		StorageMode:      prescreens.RedactSecretsInText(r.StorageMode),
+		File:             prescreens.RedactSecretsInText(r.File),
+		ArchiveFile:      prescreens.RedactSecretsInText(r.ArchiveFile),
+		Branch:           prescreens.RedactSecretsInText(r.Branch),
+		FindingID:        prescreens.RedactSecretsInText(r.FindingID),
+		Status:           prescreens.RedactSecretsInText(r.Status),
+		Timestamp:        prescreens.RedactSecretsInText(r.Timestamp),
+		CreatedFile:      r.CreatedFile,
+		UpdatedExisting:  r.UpdatedExisting,
+		ArchivedCount:    r.ArchivedCount,
+		Deleted:          r.Deleted,
+		Written:          r.Written,
+		DryRun:           r.DryRun,
+		RenderedMarkdown: prescreens.RedactSecretsInText(r.RenderedMarkdown),
+		Detail:           prescreens.RedactSecretsInText(r.Detail),
+	}
+}
+
+// MarshalJSON applies defense-in-depth secret redaction and SetEscapeHTML(false).
+func (r FindingsActionResult) MarshalJSON() ([]byte, error) {
+	type alias FindingsActionResult
+	return prescreens.MarshalJSONNoEscape(alias(r.RedactedCopy()))
+}
+
 // RecordOptions configures RecordFinding.
 type RecordOptions struct {
 	FindingID    string
@@ -180,6 +215,7 @@ type CompleteOptions struct {
 	Summary     string
 	Branch      *string    // nil -> auto-detect current git branch
 	MergeCommit string
+	ClearActive bool
 	DryRun      bool
 	HomeDir     string
 	Now         *time.Time // nil -> time.Now().UTC()
@@ -243,8 +279,8 @@ func SlugifyBranchName(branch string) (string, error) {
 	if slug == "" || reservedBranchSlugs[slug] || len(slug) > 120 {
 		return "", newFindingsError(
 			"branch name %q produces invalid or reserved findings slug %q",
-			branch,
-			slug,
+			prescreens.RedactSecretsInText(branch),
+			prescreens.RedactSecretsInText(slug),
 		)
 	}
 	return slug, nil
@@ -261,7 +297,7 @@ func validateMergeCommit(sha string) (string, error) {
 	if !mergeCommitRE.MatchString(cleaned) {
 		return "", newFindingsError(
 			"invalid merge commit SHA %q: expected 7 to 64 hexadecimal characters",
-			sha,
+			prescreens.RedactSecretsInText(sha),
 		)
 	}
 	return cleaned, nil
@@ -1430,6 +1466,136 @@ func DropFinding(ctx context.Context, repoRoot string, opts DropOptions) (*Findi
 	})
 }
 
+func isUnmergedCommitCell(cell string) bool {
+	norm := strings.ToLower(strings.TrimSpace(normalizeIDCell(cell)))
+	switch norm {
+	case "", "-", "--", "\u2014", "\u2013", "tbd":
+		return true
+	default:
+		return false
+	}
+}
+
+func makePlaceholderRowForTable(headers []string) []string {
+	row := make([]string, len(headers))
+	for i := range row {
+		row[i] = "\u2014"
+	}
+	if sumCol := colIndex(headers, []string{"summary", "reason", "notes"}); sumCol >= 0 {
+		row[sumCol] = "None yet"
+	}
+	return row
+}
+
+// clearActiveBranchRows clears non-dropped active branch finding rows while
+// preserving all Dropped rows and their reasons (and never modifying any
+// `## Dropped Findings` or `## Completed Branches` section).
+func clearActiveBranchRows(lines []string) ([]string, int) {
+	sections := findSections(lines)
+	completedSec := findSectionByKeywords(sections, []string{"completed branches"})
+	activeEnd := len(lines)
+	if completedSec != nil {
+		activeEnd = completedSec.startIdx
+	}
+
+	activeSections := make([]mdSection, 0, len(sections))
+	for _, s := range sections {
+		if s.startIdx < activeEnd {
+			activeSections = append(activeSections, s)
+		}
+	}
+
+	var tables []*mdTable
+	if keptSec := findSectionByKeywords(activeSections, []string{"active branch", "kept findings"}); keptSec != nil {
+		tables = findFindingsTablesInRange(lines, keptSec.startIdx+1, keptSec.endIdx)
+	} else {
+		for i := range activeSections {
+			lower := strings.ToLower(activeSections[i].heading)
+			if strings.Contains(lower, "findings") &&
+				!strings.Contains(lower, "dropped") &&
+				!strings.Contains(lower, "completed") &&
+				!strings.Contains(lower, "archive") {
+				if found := findFindingsTablesInRange(lines, activeSections[i].startIdx+1, activeSections[i].endIdx); len(found) > 0 {
+					tables = found
+					break
+				}
+			}
+		}
+		if len(tables) == 0 {
+			topEnd := activeEnd
+			if len(activeSections) > 0 {
+				topEnd = activeSections[0].startIdx
+			}
+			tables = findFindingsTablesInRange(lines, 0, topEnd)
+		}
+	}
+
+	if len(tables) == 0 {
+		return lines, 0
+	}
+
+	type tableEdit struct {
+		table    *mdTable
+		keptRows [][]string
+	}
+	edits := make([]tableEdit, 0, len(tables))
+	clearedCount := 0
+	deltaLines := 0
+	for _, table := range tables {
+		triageCol := colIndex(table.headerCells, []string{"triage"})
+		statusCol := colIndex(table.headerCells, []string{"status"})
+		if statusCol < 0 {
+			continue
+		}
+
+		keptRows := make([][]string, 0, len(table.rows))
+		tableCleared := 0
+		for _, r := range table.rows {
+			if isPlaceholderRow(r) {
+				continue
+			}
+			triage := ""
+			if triageCol >= 0 {
+				triage = cleanFindingCell(r[triageCol])
+			}
+			status := cleanFindingCell(r[statusCol])
+			if classifyFindingRow(triage, status, false) == "dropped" {
+				keptRows = append(keptRows, r)
+				continue
+			}
+			tableCleared++
+		}
+		if tableCleared == 0 {
+			continue
+		}
+		clearedCount += tableCleared
+		if len(keptRows) == 0 {
+			keptRows = [][]string{makePlaceholderRowForTable(table.headerCells)}
+		}
+		deltaLines += len(keptRows) - (table.endIdx - (table.sepIdx + 1))
+		edits = append(edits, tableEdit{table: table, keptRows: keptRows})
+	}
+	if len(edits) == 0 {
+		return lines, 0
+	}
+
+	outCap := len(lines) + deltaLines
+	if outCap < 0 {
+		outCap = 0
+	}
+	out := make([]string, 0, outCap)
+	cursor := 0
+	for _, edit := range edits {
+		out = append(out, lines[cursor:edit.table.sepIdx+1]...)
+		for _, r := range edit.keptRows {
+			out = append(out, nits.FormatMDTableRow(r))
+		}
+		cursor = edit.table.endIdx
+	}
+	out = append(out, lines[cursor:]...)
+	return out, clearedCount
+}
+
 // CompleteBranch records branch completion with timestamp, optional merge commit SHA,
 // and summary.
 func CompleteBranch(ctx context.Context, repoRoot string, opts CompleteOptions) (*FindingsActionResult, error) {
@@ -1478,7 +1644,10 @@ func CompleteBranch(ctx context.Context, repoRoot string, opts CompleteOptions) 
 		return nil, err
 	}
 
-	var renderedRow string
+	var (
+		renderedRow     string
+		updatedExisting bool
+	)
 	if fctx.storageMode == "per_branch_dir" {
 		notesText := cleanSummary
 		if cleanSHA != "" {
@@ -1525,14 +1694,50 @@ func CompleteBranch(ctx context.Context, repoRoot string, opts CompleteOptions) 
 				compRow[sumCol] = summaryCell
 			}
 
+			// Upsert in-place if Completed Branches already has an unmerged row
+			// for the same branch rather than prepending a duplicate row.
 			newRows := make([][]string, 0, len(compTable.rows)+1)
-			newRows = append(newRows, compRow)
 			for _, r := range compTable.rows {
-				if !isPlaceholderRow(r) {
-					newRows = append(newRows, r)
+				if isPlaceholderRow(r) {
+					continue
 				}
+				if !updatedExisting && bCol >= 0 && mCol >= 0 &&
+					normalizeIDCell(r[bCol]) == fctx.branch &&
+					isUnmergedCommitCell(r[mCol]) {
+					existing := make([]string, len(r))
+					copy(existing, r)
+					existing[bCol] = branchCell
+					if sCol >= 0 {
+						priorStarted := strings.TrimSpace(existing[sCol])
+						if (priorStarted == "" || placeholderMarkers[strings.ToLower(priorStarted)]) && startedVal != "\u2014" {
+							existing[sCol] = startedVal
+						}
+					}
+					if cCol >= 0 {
+						existing[cCol] = timestamp
+					}
+					if cleanSHA != "" {
+						existing[mCol] = shaCell
+					} else if strings.TrimSpace(existing[mCol]) == "" {
+						existing[mCol] = "\u2014"
+					}
+					if sumCol >= 0 {
+						existing[sumCol] = summaryCell
+					}
+					newRows = append(newRows, existing)
+					renderedRow = nits.FormatMDTableRow(existing)
+					updatedExisting = true
+					continue
+				}
+				newRows = append(newRows, r)
 			}
-			renderedRow = nits.FormatMDTableRow(compRow)
+			if !updatedExisting {
+				prepended := make([][]string, 0, len(newRows)+1)
+				prepended = append(prepended, compRow)
+				prepended = append(prepended, newRows...)
+				newRows = prepended
+				renderedRow = nits.FormatMDTableRow(compRow)
+			}
 			lines = replaceTableRows(lines, compTable, newRows)
 		} else {
 			compRow := []string{branchCell, startedVal, timestamp, shaCell, summaryCell}
@@ -1547,13 +1752,24 @@ func CompleteBranch(ctx context.Context, repoRoot string, opts CompleteOptions) 
 		}
 	}
 
+	clearedCount := 0
+	if opts.ClearActive {
+		lines, clearedCount = clearActiveBranchRows(lines)
+	}
+
+	detail := fmt.Sprintf("completed branch %s", fctx.branch)
+	if opts.ClearActive {
+		detail = fmt.Sprintf("completed branch %s (cleared %d active row(s))", fctx.branch, clearedCount)
+	}
+
 	return persistAndBuildActionResult(fctx, lines, opts.DryRun, FindingsActionResult{
 		Action:           "complete",
 		Status:           statusLabel,
 		Timestamp:        timestamp,
 		CreatedFile:      createdFile,
+		UpdatedExisting:  updatedExisting,
 		RenderedMarkdown: renderedRow,
-		Detail:           fmt.Sprintf("completed branch %s", fctx.branch),
+		Detail:           detail,
 	})
 }
 

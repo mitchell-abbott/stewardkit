@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 // readRegularBytesAndModTimeNoFollow performs a single reparse-safe open on
@@ -17,7 +18,7 @@ import (
 // same verified handle.
 func readRegularBytesAndModTimeNoFollow(targetPath string, maxBytes int64, rejectOversize bool) ([]byte, time.Time, error) {
 	if targetPath == "" || strings.ContainsRune(targetPath, 0) {
-		return nil, time.Time{}, fmt.Errorf("%w: %q", fsutil.ErrInvalidPath, targetPath)
+		return nil, time.Time{}, fmt.Errorf("%w: %q", fsutil.ErrInvalidPath, prescreens.RedactSecretsInText(targetPath))
 	}
 	isLink, err := fsutil.IsSymlinkOrJunction(targetPath)
 	if err != nil {

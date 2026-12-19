@@ -13,6 +13,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 const (
@@ -259,7 +260,7 @@ func Lookup(id string) (Spec, bool) {
 func ResolvePaths(id string, opts config.ResolveOptions) (ResolvedPaths, error) {
 	spec, ok := Lookup(id)
 	if !ok {
-		return ResolvedPaths{}, fmt.Errorf("unknown harness %q", id)
+		return ResolvedPaths{}, fmt.Errorf("unknown harness %q", prescreens.RedactSecretsInText(id))
 	}
 	return ResolveSpecPaths(spec, opts)
 }
@@ -400,7 +401,7 @@ func GlobalTargets(harnessIDs []string, opts config.ResolveOptions) ([]GlobalTar
 		id := strings.ToLower(strings.TrimSpace(rawID))
 		spec, ok := Lookup(id)
 		if !ok {
-			return nil, fmt.Errorf("unknown harness %q", rawID)
+			return nil, fmt.Errorf("unknown harness %q", prescreens.RedactSecretsInText(rawID))
 		}
 		if seen[id] {
 			continue

@@ -20,6 +20,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 const (
@@ -75,6 +76,17 @@ type Action struct {
 	Detail   string `json:"detail"`
 }
 
+// MarshalJSON serializes Action with SetEscapeHTML(false) and mandatory
+// defense-in-depth secret redaction across RelPath, Status, and Detail.
+func (a Action) MarshalJSON() ([]byte, error) {
+	type actionAlias Action
+	out := actionAlias(a)
+	out.RelPath = prescreens.RedactSecretsInText(out.RelPath)
+	out.Status = prescreens.RedactSecretsInText(out.Status)
+	out.Detail = prescreens.RedactSecretsInText(out.Detail)
+	return prescreens.MarshalJSONNoEscape(out)
+}
+
 // Report is the structured result returned by ScaffoldCI and serialized directly
 // for `stewardkit scaffold-ci --json`.
 type Report struct {
@@ -84,6 +96,40 @@ type Report struct {
 	DryRun     bool     `json:"dry_run"`
 	Force      bool     `json:"force"`
 	Actions    []Action `json:"actions"`
+}
+
+// RedactedCopy returns a deep-copied Report with a guaranteed non-nil Actions
+// slice (`[]`, never `null`) and mandatory defense-in-depth secret redaction
+// across RepoRoot, BaseBranch, and every Action without mutating the receiver.
+func (r *Report) RedactedCopy() Report {
+	if r == nil {
+		return Report{
+			Actions: []Action{},
+		}
+	}
+	actions := make([]Action, len(r.Actions))
+	for i, a := range r.Actions {
+		a.RelPath = prescreens.RedactSecretsInText(a.RelPath)
+		a.Status = prescreens.RedactSecretsInText(a.Status)
+		a.Detail = prescreens.RedactSecretsInText(a.Detail)
+		actions[i] = a
+	}
+	return Report{
+		OK:         r.OK,
+		RepoRoot:   prescreens.RedactSecretsInText(r.RepoRoot),
+		BaseBranch: prescreens.RedactSecretsInText(r.BaseBranch),
+		DryRun:     r.DryRun,
+		Force:      r.Force,
+		Actions:    actions,
+	}
+}
+
+// MarshalJSON serializes Report with SetEscapeHTML(false), a guaranteed non-nil
+// Actions slice (`[]`, never `null`), and non-mutating defense-in-depth secret
+// redaction.
+func (r Report) MarshalJSON() ([]byte, error) {
+	type reportAlias Report
+	return prescreens.MarshalJSONNoEscape(reportAlias(r.RedactedCopy()))
 }
 
 // Options configures ScaffoldCI behavior.
@@ -119,14 +165,15 @@ func ValidateWorkflowBranch(branch string) (string, error) {
 	if branch == "" {
 		return "", newScaffoldError("workflow base branch must be a non-empty string")
 	}
+	safeBranch := prescreens.RedactSecretsInText(branch)
 	if !workflowBranchRE.MatchString(branch) {
 		return "", newScaffoldError(
 			"invalid workflow base branch %q: only [A-Za-z0-9._/-] characters are allowed",
-			branch,
+			safeBranch,
 		)
 	}
 	if err := gitutil.ValidateGitRef(branch); err != nil {
-		return "", wrapScaffoldError(err, "invalid workflow base branch %q", branch)
+		return "", wrapScaffoldError(err, "invalid workflow base branch %q", safeBranch)
 	}
 	if strings.HasPrefix(branch, "-") ||
 		strings.Contains(branch, "..") ||
@@ -136,11 +183,11 @@ func ValidateWorkflowBranch(branch string) (string, error) {
 		strings.HasSuffix(branch, ".") ||
 		strings.Contains(branch, "//") ||
 		strings.HasSuffix(branch, ".lock") {
-		return "", newScaffoldError("invalid workflow base branch %q", branch)
+		return "", newScaffoldError("invalid workflow base branch %q", safeBranch)
 	}
 	for _, seg := range strings.Split(branch, "/") {
 		if seg == "" || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".lock") {
-			return "", newScaffoldError("invalid workflow base branch %q", branch)
+			return "", newScaffoldError("invalid workflow base branch %q", safeBranch)
 		}
 	}
 	return branch, nil
@@ -158,25 +205,26 @@ func ValidateNitsDirForWorkflow(cfg *config.Config) (string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return "", newScaffoldError(`cannot scaffold sync-nits workflow when docs.nits_dir is disabled ("")`)
 	}
+	safeRaw := prescreens.RedactSecretsInText(raw)
 	if !utf8.ValidString(raw) {
-		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
 	}
 	for _, r := range raw {
 		if r < 0x20 || (r >= 0x7F && r <= 0x9F) || r == '\u2028' || r == '\u2029' {
-			return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+			return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
 		}
 	}
 	stripped := strings.TrimSpace(raw)
 	if fsutil.IsAnchoredPath(stripped) {
-		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
 	}
 	normalized := strings.ReplaceAll(stripped, `\`, "/")
 	if strings.Contains(normalized, "//") {
-		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
 	}
 	normalized = strings.TrimRight(normalized, "/")
 	if normalized == "" {
-		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
 	}
 	for _, seg := range strings.Split(normalized, "/") {
 		if seg == "" ||
@@ -184,7 +232,7 @@ func ValidateNitsDirForWorkflow(cfg *config.Config) (string, error) {
 			seg == ".." ||
 			strings.ContainsRune(seg, ':') ||
 			strings.ContainsAny(seg, nitsDirForbiddenSet) {
-			return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", raw)
+			return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
 		}
 	}
 	return normalized, nil
@@ -597,7 +645,7 @@ func ScaffoldCI(ctx context.Context, repoRoot string, opts Options) (*Report, er
 	if cfg.Mode != config.ModeProject {
 		return nil, newScaffoldError(
 			"scaffold-ci requires Project Mode (got mode=%q); run `stewardkit init` first",
-			cfg.Mode,
+			prescreens.RedactSecretsInText(cfg.Mode),
 		)
 	}
 

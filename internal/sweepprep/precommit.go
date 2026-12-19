@@ -1424,6 +1424,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		BaseSHA:                  gitState.baseSHA,
 		HeadSHA:                  gitState.headSHA,
 		MergeBase:                gitState.mergeBase,
+		RequiredReviewPasses:     []string{},
 		Dirty:                    gitState.dirty,
 		DirtyFiles:               gitState.dirtyFiles,
 		Checks:                   audit.checkList,

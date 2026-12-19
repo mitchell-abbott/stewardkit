@@ -15,6 +15,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
 
@@ -109,6 +110,68 @@ func NewTestParityReport() *TestParityReport {
 		UnsupportedTestFiles: []string{},
 		DiscoveredByFile:     make(map[string][]string),
 	}
+}
+
+// RedactedCopy returns a deep-copied TestParityReport with guaranteed non-nil
+// slices (`[]`, never `null`) and defense-in-depth secret redaction across
+// Missing, Extra, WrongSection, Duplicates, DocReaders, ParseErrors, and
+// UnsupportedTestFiles without mutating the receiver.
+func (r *TestParityReport) RedactedCopy() TestParityReport {
+	if r == nil {
+		return TestParityReport{
+			Missing:              []string{},
+			Extra:                []string{},
+			WrongSection:         []WrongSectionEntry{},
+			Duplicates:           []string{},
+			DocReaders:           []testparsers.DocReaderFinding{},
+			ParseErrors:          []string{},
+			UnsupportedTestFiles: []string{},
+			DiscoveredByFile:     make(map[string][]string),
+		}
+	}
+
+	wrongOut := make([]WrongSectionEntry, len(r.WrongSection))
+	for i, ws := range r.WrongSection {
+		ws.Name = prescreens.RedactSecretsInText(ws.Name)
+		ws.ActualFile = prescreens.RedactSecretsInText(ws.ActualFile)
+		ws.DocumentedFile = prescreens.RedactSecretsInText(ws.DocumentedFile)
+		wrongOut[i] = ws
+	}
+
+	docReadersOut := make([]testparsers.DocReaderFinding, len(r.DocReaders))
+	for i, dr := range r.DocReaders {
+		dr.File = prescreens.RedactSecretsInText(dr.File)
+		dr.TestName = prescreens.RedactSecretsInText(dr.TestName)
+		dr.DocRef = prescreens.RedactSecretsInText(dr.DocRef)
+		dr.Language = prescreens.RedactSecretsInText(dr.Language)
+		docReadersOut[i] = dr
+	}
+
+	byFileOut := make(map[string][]string, len(r.DiscoveredByFile))
+	for k, tests := range r.DiscoveredByFile {
+		rk := prescreens.RedactSecretsInText(k)
+		byFileOut[rk] = append(byFileOut[rk], prescreens.RedactStringSlice(tests)...)
+	}
+
+	return TestParityReport{
+		DiscoveredCount:      r.DiscoveredCount,
+		DocumentedCount:      r.DocumentedCount,
+		Missing:              prescreens.RedactStringSlice(r.Missing),
+		Extra:                prescreens.RedactStringSlice(r.Extra),
+		WrongSection:         wrongOut,
+		Duplicates:           prescreens.RedactStringSlice(r.Duplicates),
+		DocReaders:           docReadersOut,
+		ParseErrors:          prescreens.RedactStringSlice(r.ParseErrors),
+		UnsupportedTestFiles: prescreens.RedactStringSlice(r.UnsupportedTestFiles),
+		DiscoveredByFile:     byFileOut,
+	}
+}
+
+// MarshalJSON serializes TestParityReport with SetEscapeHTML(false), guaranteed
+// non-nil slices (`[]`, never `null`), and defense-in-depth secret redaction.
+func (r TestParityReport) MarshalJSON() ([]byte, error) {
+	type testParityReportAlias TestParityReport
+	return prescreens.MarshalJSONNoEscape(testParityReportAlias(r.RedactedCopy()))
 }
 
 // OK reports whether parity passed with zero missing, extra, wrong-section,

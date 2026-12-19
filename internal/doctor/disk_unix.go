@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 // readRegularBytesAndModTimeNoFollow performs a single non-blocking O_NOFOLLOW
@@ -18,7 +19,7 @@ import (
 // UTC modification timestamp from the same open file descriptor.
 func readRegularBytesAndModTimeNoFollow(targetPath string, maxBytes int64, rejectOversize bool) ([]byte, time.Time, error) {
 	if targetPath == "" || strings.ContainsRune(targetPath, 0) {
-		return nil, time.Time{}, fmt.Errorf("%w: %q", fsutil.ErrInvalidPath, targetPath)
+		return nil, time.Time{}, fmt.Errorf("%w: %q", fsutil.ErrInvalidPath, prescreens.RedactSecretsInText(targetPath))
 	}
 	flags := syscall.O_RDONLY | syscall.O_NONBLOCK | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
 	var fd int

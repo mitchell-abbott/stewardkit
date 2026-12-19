@@ -8,74 +8,31 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
+// Unexported defined types (not `=` aliases) intentionally hide the domain
+// structs' MarshalJSON methods so encoding/json serializes the outer payload's
+// "ok" field alongside all promoted body fields in declaration order.
+type findingsActionBody findings.FindingsActionResult
+type findingsListBody findings.FindingsListResult
+
 type findingsJSONPayload struct {
-	OK               bool   `json:"ok"`
-	Action           string `json:"action"`
-	Mode             string `json:"mode"`
-	StateMode        string `json:"state_mode"`
-	StorageMode      string `json:"storage_mode"`
-	File             string `json:"file"`
-	ArchiveFile      string `json:"archive_file"`
-	Branch           string `json:"branch"`
-	FindingID        string `json:"finding_id"`
-	Status           string `json:"status"`
-	Timestamp        string `json:"timestamp"`
-	CreatedFile      bool   `json:"created_file"`
-	UpdatedExisting  bool   `json:"updated_existing"`
-	ArchivedCount    int    `json:"archived_count"`
-	Deleted          bool   `json:"deleted"`
-	Written          bool   `json:"written"`
-	DryRun           bool   `json:"dry_run"`
-	RenderedMarkdown string `json:"rendered_markdown"`
-	Detail           string `json:"detail"`
+	OK bool `json:"ok"`
+	findingsActionBody
 }
 
 type findingsListJSONPayload struct {
-	OK                        bool                   `json:"ok"`
-	Mode                      string                 `json:"mode"`
-	StateMode                 string                 `json:"state_mode"`
-	StorageMode               string                 `json:"storage_mode"`
-	File                      string                 `json:"file"`
-	Branch                    string                 `json:"branch"`
-	Exists                    bool                   `json:"exists"`
-	StatusFilter              string                 `json:"status_filter"`
-	TotalCount                int                    `json:"total_count"`
-	OpenCount                 int                    `json:"open_count"`
-	ClosedCount               int                    `json:"closed_count"`
-	DroppedCount              int                    `json:"dropped_count"`
-	OpenFollowupCount         int                    `json:"open_followup_count"`
-	MaxFollowupsBeforeCheckin int                    `json:"max_followups_before_checkin"`
-	FollowupCheckinRequired   bool                   `json:"followup_checkin_required"`
-	MissingDropReasons        []string               `json:"missing_drop_reasons"`
-	Items                     []findings.FindingItem `json:"items"`
+	OK bool `json:"ok"`
+	findingsListBody
 }
 
 func (a *App) emitFindingsResult(command string, res *findings.FindingsActionResult, asJSON bool) error {
 	if asJSON {
-		payload := findingsJSONPayload{
-			OK:               true,
-			Action:           res.Action,
-			Mode:             res.Mode,
-			StateMode:        res.StateMode,
-			StorageMode:      res.StorageMode,
-			File:             res.File,
-			ArchiveFile:      res.ArchiveFile,
-			Branch:           res.Branch,
-			FindingID:        res.FindingID,
-			Status:           res.Status,
-			Timestamp:        res.Timestamp,
-			CreatedFile:      res.CreatedFile,
-			UpdatedExisting:  res.UpdatedExisting,
-			ArchivedCount:    res.ArchivedCount,
-			Deleted:          res.Deleted,
-			Written:          res.Written,
-			DryRun:           res.DryRun,
-			RenderedMarkdown: res.RenderedMarkdown,
-			Detail:           res.Detail,
-		}
-		return a.emitCommandJSON(command, payload)
+		return a.emitCommandJSON(command, findingsJSONPayload{
+			OK:                 true,
+			findingsActionBody: findingsActionBody(res.RedactedCopy()),
+		})
 	}
 
 	if res.StorageMode == "chat" {
@@ -85,7 +42,7 @@ func (a *App) emitFindingsResult(command string, res *findings.FindingsActionRes
 		}
 		printTable(a.Stdout, [][3]string{{"INFO", command, detail}})
 		if res.RenderedMarkdown != "" {
-			fmt.Fprintln(a.Stdout, sanitizeMultilineTerminalText(res.RenderedMarkdown))
+			fmt.Fprintln(a.Stdout, prescreens.RedactSecretsInText(sanitizeMultilineTerminalText(prescreens.RedactSecretsInText(res.RenderedMarkdown))))
 		}
 		return nil
 	}
@@ -233,6 +190,7 @@ func (a *App) newFindingsCompleteCommand() *cobra.Command {
 	var (
 		summary     string
 		mergeCommit string
+		clearActive bool
 	)
 
 	return a.newFindingsActionCommand(
@@ -242,6 +200,7 @@ func (a *App) newFindingsCompleteCommand() *cobra.Command {
 		func(cmd *cobra.Command) {
 			cmd.Flags().StringVar(&summary, "summary", "", "Completion summary for the branch.")
 			cmd.Flags().StringVar(&mergeCommit, "merge-commit", "", "Optional hexadecimal merge commit SHA (7-64 hex chars).")
+			cmd.Flags().BoolVar(&clearActive, "clear-active", false, "Clear non-dropped active branch finding rows while preserving Dropped rows and reasons.")
 			_ = cmd.MarkFlagRequired("summary")
 		},
 		func(ctx context.Context, p findingsActionParams) (*findings.FindingsActionResult, error) {
@@ -249,6 +208,7 @@ func (a *App) newFindingsCompleteCommand() *cobra.Command {
 				Summary:     summary,
 				Branch:      p.branch,
 				MergeCommit: mergeCommit,
+				ClearActive: clearActive,
 				DryRun:      p.dryRun,
 				HomeDir:     p.homeDir,
 			})
@@ -307,28 +267,9 @@ func (a *App) newFindingsListCommand() *cobra.Command {
 			}
 
 			if common.asJSON {
-				items := res.Items
-				if items == nil {
-					items = []findings.FindingItem{}
-				}
 				return a.emitCommandJSON("findings list", findingsListJSONPayload{
-					OK:                        true,
-					Mode:                      res.Mode,
-					StateMode:                 res.StateMode,
-					StorageMode:               res.StorageMode,
-					File:                      res.File,
-					Branch:                    res.Branch,
-					Exists:                    res.Exists,
-					StatusFilter:              res.StatusFilter,
-					TotalCount:                res.TotalCount,
-					OpenCount:                 res.OpenCount,
-					ClosedCount:               res.ClosedCount,
-					DroppedCount:              res.DroppedCount,
-					OpenFollowupCount:         res.OpenFollowupCount,
-					MaxFollowupsBeforeCheckin: res.MaxFollowupsBeforeCheckin,
-					FollowupCheckinRequired:   res.FollowupCheckinRequired,
-					MissingDropReasons:        nonNilStrings(res.MissingDropReasons),
-					Items:                     items,
+					OK:               true,
+					findingsListBody: findingsListBody(res.RedactedCopy()),
 				})
 			}
 

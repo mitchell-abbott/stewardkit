@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 // tomlStr encodes s as a TOML basic string with safe escaping (preserving valid UTF-8
@@ -329,7 +330,7 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 			return "", newConfigError(
 				"orchestration_mode must be one of %s (got %q)",
 				strings.Join(ValidOrchestrationModes, ", "),
-				*opts.OrchestrationMode,
+				prescreens.RedactSecretsInText(*opts.OrchestrationMode),
 			)
 		}
 	}

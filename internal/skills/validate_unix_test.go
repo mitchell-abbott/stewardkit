@@ -99,3 +99,122 @@ func TestValidateAndPromoteRejectSymlinkFIFOAndDotDotHopUnix(t *testing.T) {
 		t.Fatalf("expected literal basename 'sym\\..', got %q", resolvedDir)
 	}
 }
+
+func TestValidateTailoredStoreBatchSymlinkRejectionUnix(t *testing.T) {
+	outside := t.TempDir()
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("symlinked_repo_dir_fails_closed", func(t *testing.T) {
+		repo, home, _, _, _ := setupBatchValidationProjectRepo(t, "repo")
+		if err := os.MkdirAll(filepath.Join(repo, ".stewardkit"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(repo, ".stewardkit", "specialists")); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := ValidateTailoredStoreBatch(context.Background(), BatchValidationOptions{
+			RepoRoot:          repo,
+			Storage:           TailoredStorageRepo,
+			HomeDir:           home,
+			Env:               map[string]string{},
+			StewardKitVersion: "1.2.1",
+			Now:               func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("expected structured security failure, got error: %v", err)
+		}
+		if rep.OK || rep.FailedCount != 1 || !hasIssueCode(rep.Results[0].Errors, "store_security_violation") {
+			t.Fatalf("expected store_security_violation on symlinked repo_dir, got %+v", rep)
+		}
+	})
+
+	t.Run("symlinked_domain_dir_and_skill_file_in_repo_fail_closed", func(t *testing.T) {
+		repo, home, _, pkt, _ := setupBatchValidationProjectRepo(t, "repo")
+		specDir := filepath.Join(repo, ".stewardkit", "specialists")
+		if err := os.MkdirAll(filepath.Join(specDir, "backend"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		doc := makeRichDomainSkill("backend", "1.2.1", pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, now.Format(time.RFC3339))
+		outsideSkill := filepath.Join(outside, "SKILL.md")
+		if err := os.WriteFile(outsideSkill, []byte(doc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// 1. Symlinked SKILL.md inside backend/
+		if err := os.Symlink(outsideSkill, filepath.Join(specDir, "backend", "SKILL.md")); err != nil {
+			t.Fatal(err)
+		}
+		// 2. Symlinked domain directory security-audit/
+		outsideDom := filepath.Join(outside, "dom")
+		if err := os.MkdirAll(outsideDom, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDom, filepath.Join(specDir, "security-audit")); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := ValidateTailoredStoreBatch(context.Background(), BatchValidationOptions{
+			RepoRoot:          repo,
+			Storage:           TailoredStorageRepo,
+			HomeDir:           home,
+			Env:               map[string]string{},
+			StewardKitVersion: "1.2.1",
+			Now:               func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("ValidateTailoredStoreBatch: %v", err)
+		}
+		if rep.OK || rep.CheckedCount != 2 || rep.FailedCount != 2 {
+			t.Fatalf("expected 2 symlink failures, got %+v", rep)
+		}
+		for _, r := range rep.Results {
+			if !hasIssueCode(r.Errors, "symlink_rejected") {
+				t.Errorf("domain=%s: expected symlink_rejected, got %+v", r.Domain, r)
+			}
+		}
+	})
+
+	t.Run("symlinked_skill_file_in_cache_fails_closed", func(t *testing.T) {
+		repo, home, cfg, pkt, _ := setupBatchValidationProjectRepo(t, "cache")
+		cacheBase := t.TempDir()
+		storeOpts := TailorStoreOptions{
+			RepoRoot:         repo,
+			Config:           cfg,
+			CacheDirOverride: cacheBase,
+			StorageOverride:  string(TailoredStorageCache),
+			HomeDir:          home,
+			Env:              map[string]string{},
+		}
+		cacheDir, _, err := ResolveTailoredStoreDir(storeOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		domDir := filepath.Join(cacheDir, "backend")
+		if err := os.MkdirAll(domDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outsideSkill := filepath.Join(outside, "cache_skill.md")
+		doc := makeRichDomainSkill("backend", "1.2.1", pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, now.Format(time.RFC3339))
+		if err := os.WriteFile(outsideSkill, []byte(doc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideSkill, filepath.Join(domDir, "SKILL.md")); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := ValidateTailoredStoreBatch(context.Background(), BatchValidationOptions{
+			RepoRoot:          repo,
+			Storage:           TailoredStorageCache,
+			CacheDirOverride:  cacheBase,
+			HomeDir:           home,
+			Env:               map[string]string{},
+			StewardKitVersion: "1.2.1",
+			Now:               func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("ValidateTailoredStoreBatch(cache symlink): %v", err)
+		}
+		if rep.OK || rep.FailedCount != 1 || !hasIssueCode(rep.Results[0].Errors, "symlink_rejected") {
+			t.Fatalf("expected symlink_rejected on cached SKILL.md symlink, got %+v", rep)
+		}
+	})
+}

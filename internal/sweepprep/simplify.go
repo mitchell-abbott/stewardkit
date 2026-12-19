@@ -358,6 +358,7 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 		BaseRef:                  effectiveBase,
 		BaseSHA:                  baseSHA,
 		HeadSHA:                  headSHA,
+		RequiredReviewPasses:     []string{},
 		Dirty:                    dirty,
 		DirtyFiles:               dirtyFiles,
 		Checks:                   checkList,

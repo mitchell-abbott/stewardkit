@@ -33,6 +33,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
 const (
@@ -243,6 +244,36 @@ type TestRunResult struct {
 	Truncated     bool     `json:"truncated"`
 }
 
+type testRunResultAlias TestRunResult
+
+func (r TestRunResult) redactedCopy() TestRunResult {
+	cmd := make([]string, len(r.Command))
+	for i, arg := range r.Command {
+		cmd[i] = prescreens.SanitizeSubprocessErrorText(arg)
+	}
+	var ec *int
+	if r.ExitCode != nil {
+		v := *r.ExitCode
+		ec = &v
+	}
+	return TestRunResult{
+		Command:       cmd,
+		ExitCode:      ec,
+		Passed:        r.Passed,
+		TimedOut:      r.TimedOut,
+		DurationSec:   r.DurationSec,
+		OutputExcerpt: prescreens.SanitizeSubprocessErrorText(r.OutputExcerpt),
+		Truncated:     r.Truncated,
+	}
+}
+
+// MarshalJSON serializes TestRunResult with SetEscapeHTML(false), a guaranteed
+// non-nil Command slice (`[]`, never `null`), and non-mutating defense-in-depth
+// secret redaction across Command and OutputExcerpt.
+func (r TestRunResult) MarshalJSON() ([]byte, error) {
+	return prescreens.MarshalJSONNoEscape(testRunResultAlias(r.redactedCopy()))
+}
+
 // PreCommitPriorFindings summarizes the active findings ledger for pre-commit
 // fix-verification triage (`stewardkit sweep-prep --pre-commit`).
 type PreCommitPriorFindings struct {
@@ -296,6 +327,8 @@ type SweepPrepReport struct {
 	BaseSHA                  string
 	HeadSHA                  string
 	MergeBase                *string
+	NonExemptTreeHash        string
+	RequiredReviewPasses     []string
 	Dirty                    bool
 	DirtyFiles               []string
 	Checks                   []checks.CheckResult
@@ -348,6 +381,8 @@ type SweepPrepJSONPayload struct {
 	BaseSHA                  string                        `json:"base_sha"`
 	HeadSHA                  string                        `json:"head_sha"`
 	MergeBase                *string                       `json:"merge_base"`
+	NonExemptTreeHash        string                        `json:"non_exempt_tree_hash"`
+	RequiredReviewPasses     []string                      `json:"required_review_passes"`
 	PrevSHA                  *string                       `json:"prev_sha"`
 	Dirty                    bool                          `json:"dirty"`
 	DirtyFiles               []string                      `json:"dirty_files"`
@@ -384,43 +419,135 @@ type SweepPrepJSONPayload struct {
 	SimplifyReport           *simplify.SimplifyReport      `json:"simplify_report,omitempty"`
 }
 
+type sweepPrepJSONPayloadAlias SweepPrepJSONPayload
+
+func (p SweepPrepJSONPayload) redactedCopy() SweepPrepJSONPayload {
+	revOut := make([]ChangedFileJSON, len(p.ReviewableFiles))
+	for i, cf := range p.ReviewableFiles {
+		revOut[i] = ChangedFileJSON{
+			Status:  prescreens.RedactSecretsInText(cf.Status),
+			Path:    prescreens.RedactSecretsInText(cf.Path),
+			OldPath: prescreens.RedactStringPtr(cf.OldPath),
+		}
+	}
+	exOut := make([]ChangedFileJSON, len(p.ExemptFiles))
+	for i, cf := range p.ExemptFiles {
+		exOut[i] = ChangedFileJSON{
+			Status:  prescreens.RedactSecretsInText(cf.Status),
+			Path:    prescreens.RedactSecretsInText(cf.Path),
+			OldPath: prescreens.RedactStringPtr(cf.OldPath),
+		}
+	}
+
+	refsOut := make([]InteractionRef, len(p.InteractionRefs))
+	for i, ref := range p.InteractionRefs {
+		refsOut[i] = InteractionRef{
+			Query:     prescreens.RedactSecretsInText(ref.Query),
+			Source:    prescreens.RedactSecretsInText(ref.Source),
+			Matches:   prescreens.RedactStringSlice(ref.Matches),
+			Truncated: ref.Truncated,
+			TimedOut:  ref.TimedOut,
+		}
+	}
+
+	var routingOut *skills.DiffSkillRoutingJSON
+	if p.SpecialistRouting != nil {
+		rc := p.SpecialistRouting.RedactedCopy()
+		routingOut = &rc
+	}
+	var liveCtxOut *skills.RepoContextPacket
+	if p.LiveRepoContext != nil {
+		lc := p.LiveRepoContext.RedactedCopy()
+		liveCtxOut = &lc
+	}
+	var simplifyScopePathsOut *[]string
+	if p.SimplifyScopePaths != nil {
+		sp := prescreens.RedactStringSlice(*p.SimplifyScopePaths)
+		simplifyScopePathsOut = &sp
+	}
+	var ownerCheckinOut *bool
+	if p.OwnerCheckinRequired != nil {
+		oc := *p.OwnerCheckinRequired
+		ownerCheckinOut = &oc
+	}
+	var simplifyReportOut *simplify.SimplifyReport
+	if p.SimplifyReport != nil {
+		rc := p.SimplifyReport.RedactedCopy()
+		simplifyReportOut = &rc
+	}
+
+	return SweepPrepJSONPayload{
+		OK:                       p.OK,
+		Mode:                     prescreens.RedactSecretsInText(p.Mode),
+		OrchestrationMode:        prescreens.RedactSecretsInText(p.OrchestrationMode),
+		Repo:                     prescreens.RedactSecretsInText(p.Repo),
+		GitToplevel:              prescreens.RedactSecretsInText(p.GitToplevel),
+		Branch:                   prescreens.RedactSecretsInText(p.Branch),
+		BaseRef:                  prescreens.RedactSecretsInText(p.BaseRef),
+		BaseSHA:                  prescreens.RedactSecretsInText(p.BaseSHA),
+		HeadSHA:                  prescreens.RedactSecretsInText(p.HeadSHA),
+		MergeBase:                prescreens.RedactStringPtr(p.MergeBase),
+		NonExemptTreeHash:        prescreens.RedactSecretsInText(p.NonExemptTreeHash),
+		RequiredReviewPasses:     prescreens.RedactStringSlice(p.RequiredReviewPasses),
+		PrevSHA:                  prescreens.RedactStringPtr(p.PrevSHA),
+		Dirty:                    p.Dirty,
+		DirtyFiles:               prescreens.RedactStringSlice(p.DirtyFiles),
+		Checks:                   prescreens.RedactCheckResults(p.Checks),
+		ReviewableFiles:          revOut,
+		ExemptFiles:              exOut,
+		DiffStat:                 prescreens.RedactSecretsInText(p.DiffStat),
+		DiffBytes:                p.DiffBytes,
+		IncrementalDiffStat:      prescreens.RedactSecretsInText(p.IncrementalDiffStat),
+		IncrementalDiffBytes:     p.IncrementalDiffBytes,
+		SecurityAuditEnabled:     p.SecurityAuditEnabled,
+		SecurityAuditRequired:    p.SecurityAuditRequired,
+		SecurityTriggers:         cloneSecurityTriggers(p.SecurityTriggers),
+		PerformanceAuditEnabled:  p.PerformanceAuditEnabled,
+		PerformanceAuditRequired: p.PerformanceAuditRequired,
+		PerformanceDomains:       prescreens.RedactStringSlice(p.PerformanceDomains),
+		PerformanceTriggers:      clonePerformanceTriggers(p.PerformanceTriggers),
+		InteractionRefs:          refsOut,
+		SpecialistRouting:        routingOut,
+		LiveRepoContext:          liveCtxOut,
+		TestResult:               redactTestRunResult(p.TestResult),
+		PrescreenFindings:        prescreens.RedactPrescreenFindings(p.PrescreenFindings),
+		ZeroChangeExit:           p.ZeroChangeExit,
+		BundlePath:               prescreens.RedactStringPtr(p.BundlePath),
+		PreCommit:                p.PreCommit,
+		PriorFindings:            cloneAndRedactPriorFindings(p.PriorFindings),
+		SimplifyEnabled:          p.SimplifyEnabled,
+		SimplifyRequired:         p.SimplifyRequired,
+		SimplifyTriggers:         prescreens.RedactStringSlice(p.SimplifyTriggers),
+		SimplifyMode:             p.SimplifyMode,
+		SimplifyScope:            prescreens.RedactSecretsInText(p.SimplifyScope),
+		SimplifyScopePaths:       simplifyScopePathsOut,
+		OwnerCheckinRequired:     ownerCheckinOut,
+		SimplifyReport:           simplifyReportOut,
+	}
+}
+
+// MarshalJSON serializes SweepPrepJSONPayload with SetEscapeHTML(false),
+// guaranteed non-nil slices (`[]`, never `null`), and non-mutating defense-in-depth
+// secret redaction.
+func (p SweepPrepJSONPayload) MarshalJSON() ([]byte, error) {
+	return prescreens.MarshalJSONNoEscape(sweepPrepJSONPayloadAlias(p.redactedCopy()))
+}
+
 // ToJSONPayload returns the exact JSON payload matching Python `stewardkit sweep-prep --json`,
-// applying mandatory defense-in-depth secret redaction across interaction_refs, test_result,
-// and prescreen_findings.
+// applying mandatory defense-in-depth secret redaction across repo/git metadata, checks,
+// interaction_refs, test_result, prescreen_findings, and simplify outputs.
 func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
-	dirtyOut := prescreens.RedactStringSlice(r.DirtyFiles)
-	checksOut := make([]checks.CheckResult, len(r.Checks))
-	for i, c := range r.Checks {
-		c.Detail = prescreens.RedactSecretsInText(c.Detail)
-		checksOut[i] = c
+	if r == nil {
+		return SweepPrepJSONPayload{}.redactedCopy()
 	}
 
 	revOut := make([]ChangedFileJSON, len(r.ReviewableFiles))
 	for i, cf := range r.ReviewableFiles {
-		revOut[i] = ChangedFileJSON{Status: cf.Status, Path: prescreens.RedactSecretsInText(cf.Path), OldPath: redactStrPtr(cf.OldPath)}
+		revOut[i] = ChangedFileJSON{Status: cf.Status, Path: cf.Path, OldPath: cf.OldPath}
 	}
 	exOut := make([]ChangedFileJSON, len(r.ExemptFiles))
 	for i, cf := range r.ExemptFiles {
-		exOut[i] = ChangedFileJSON{Status: cf.Status, Path: prescreens.RedactSecretsInText(cf.Path), OldPath: redactStrPtr(cf.OldPath)}
-	}
-
-	secOut := cloneSecurityTriggers(r.SecurityTriggers)
-	perfOut := clonePerformanceTriggers(r.PerformanceTriggers)
-	perfDomainsOut := nonNilStrings(r.PerformanceDomains)
-
-	refsOut := make([]InteractionRef, len(r.InteractionRefs))
-	for i, ref := range r.InteractionRefs {
-		matches := make([]string, len(ref.Matches))
-		for j, m := range ref.Matches {
-			matches[j] = prescreens.RedactSecretsInText(m)
-		}
-		refsOut[i] = InteractionRef{
-			Query:     prescreens.RedactSecretsInText(ref.Query),
-			Source:    ref.Source,
-			Matches:   matches,
-			Truncated: ref.Truncated,
-			TimedOut:  ref.TimedOut,
-		}
+		exOut[i] = ChangedFileJSON{Status: cf.Status, Path: cf.Path, OldPath: cf.OldPath}
 	}
 
 	var srOut *skills.DiffSkillRoutingJSON
@@ -429,39 +556,19 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		srOut = &j
 	}
 
-	var testOut *TestRunResult
-	if r.TestResult != nil {
-		testOut = redactTestRunResult(r.TestResult)
-	}
-
-	psOut := make([]prescreens.PrescreenFinding, len(r.PrescreenFindings))
-	for i, pf := range r.PrescreenFindings {
-		pf.Path = prescreens.RedactSecretsInText(pf.Path)
-		pf.Summary = prescreens.RedactSecretsInText(pf.Summary)
-		pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)
-		psOut[i] = pf
-	}
-
-	var priorOut *PreCommitPriorFindings
-	if r.PriorFindings != nil {
-		priorOut = cloneAndRedactPriorFindings(r.PriorFindings)
-	}
-
-	simplifyTriggersOut := prescreens.RedactStringSlice(r.SimplifyTriggers)
 	var (
 		simplifyScopePathsOut *[]string
 		ownerCheckinOut       *bool
 		simplifyReportOut     *simplify.SimplifyReport
 	)
 	if r.SimplifyMode {
-		sp := prescreens.RedactStringSlice(r.SimplifyScopePaths)
+		sp := r.SimplifyScopePaths
 		simplifyScopePathsOut = &sp
 		oc := r.OwnerCheckinRequired
 		ownerCheckinOut = &oc
 	}
 	if (r.SimplifyMode || r.SimplifyRequired) && r.SimplifyReport != nil {
-		rc := r.SimplifyReport.RedactedCopy()
-		simplifyReportOut = &rc
+		simplifyReportOut = r.SimplifyReport
 	}
 
 	return SweepPrepJSONPayload{
@@ -474,42 +581,44 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		BaseRef:                  r.BaseRef,
 		BaseSHA:                  r.BaseSHA,
 		HeadSHA:                  r.HeadSHA,
-		MergeBase:                cloneStrPtr(r.MergeBase),
-		PrevSHA:                  cloneStrPtr(r.PrevSHA),
+		MergeBase:                r.MergeBase,
+		NonExemptTreeHash:        r.NonExemptTreeHash,
+		RequiredReviewPasses:     r.RequiredReviewPasses,
+		PrevSHA:                  r.PrevSHA,
 		Dirty:                    r.Dirty,
-		DirtyFiles:               dirtyOut,
-		Checks:                   checksOut,
+		DirtyFiles:               r.DirtyFiles,
+		Checks:                   r.Checks,
 		ReviewableFiles:          revOut,
 		ExemptFiles:              exOut,
-		DiffStat:                 prescreens.RedactSecretsInText(r.DiffStat),
+		DiffStat:                 r.DiffStat,
 		DiffBytes:                r.DiffBytes,
-		IncrementalDiffStat:      prescreens.RedactSecretsInText(r.IncrementalDiffStat),
+		IncrementalDiffStat:      r.IncrementalDiffStat,
 		IncrementalDiffBytes:     r.IncrementalDiffBytes,
 		SecurityAuditEnabled:     r.SecurityAuditEnabled,
 		SecurityAuditRequired:    r.SecurityAuditRequired,
-		SecurityTriggers:         secOut,
+		SecurityTriggers:         r.SecurityTriggers,
 		PerformanceAuditEnabled:  r.PerformanceAuditEnabled,
 		PerformanceAuditRequired: r.PerformanceAuditRequired,
-		PerformanceDomains:       perfDomainsOut,
-		PerformanceTriggers:      perfOut,
-		InteractionRefs:          refsOut,
+		PerformanceDomains:       r.PerformanceDomains,
+		PerformanceTriggers:      r.PerformanceTriggers,
+		InteractionRefs:          r.InteractionRefs,
 		SpecialistRouting:        srOut,
 		LiveRepoContext:          r.LiveRepoContext,
-		TestResult:               testOut,
-		PrescreenFindings:        psOut,
+		TestResult:               r.TestResult,
+		PrescreenFindings:        r.PrescreenFindings,
 		ZeroChangeExit:           r.ZeroChangeExit,
-		BundlePath:               cloneStrPtr(r.BundlePath),
+		BundlePath:               r.BundlePath,
 		PreCommit:                r.PreCommit,
-		PriorFindings:            priorOut,
+		PriorFindings:            r.PriorFindings,
 		SimplifyEnabled:          r.SimplifyEnabled,
 		SimplifyRequired:         r.SimplifyRequired,
-		SimplifyTriggers:         simplifyTriggersOut,
+		SimplifyTriggers:         r.SimplifyTriggers,
 		SimplifyMode:             r.SimplifyMode,
-		SimplifyScope:            prescreens.RedactSecretsInText(r.SimplifyScope),
+		SimplifyScope:            r.SimplifyScope,
 		SimplifyScopePaths:       simplifyScopePathsOut,
 		OwnerCheckinRequired:     ownerCheckinOut,
 		SimplifyReport:           simplifyReportOut,
-	}
+	}.redactedCopy()
 }
 
 func redactFindingItem(item findings.FindingItem) findings.FindingItem {
@@ -532,8 +641,8 @@ func cloneAndRedactPriorFindings(src *PreCommitPriorFindings) *PreCommitPriorFin
 	}
 	return &PreCommitPriorFindings{
 		Exists:                  src.Exists,
-		StorageMode:             src.StorageMode,
-		File:                    src.File,
+		StorageMode:             prescreens.RedactSecretsInText(src.StorageMode),
+		File:                    prescreens.RedactSecretsInText(src.File),
 		OpenCount:               src.OpenCount,
 		ClosedCount:             src.ClosedCount,
 		OpenFollowupCount:       src.OpenFollowupCount,
@@ -545,24 +654,11 @@ func cloneAndRedactPriorFindings(src *PreCommitPriorFindings) *PreCommitPriorFin
 }
 
 func redactTestRunResult(tr *TestRunResult) *TestRunResult {
-	cmd := make([]string, len(tr.Command))
-	for i, arg := range tr.Command {
-		cmd[i] = prescreens.SanitizeSubprocessErrorText(arg)
+	if tr == nil {
+		return nil
 	}
-	var ec *int
-	if tr.ExitCode != nil {
-		v := *tr.ExitCode
-		ec = &v
-	}
-	return &TestRunResult{
-		Command:       cmd,
-		ExitCode:      ec,
-		Passed:        tr.Passed,
-		TimedOut:      tr.TimedOut,
-		DurationSec:   tr.DurationSec,
-		OutputExcerpt: prescreens.SanitizeSubprocessErrorText(tr.OutputExcerpt),
-		Truncated:     tr.Truncated,
-	}
+	cp := tr.redactedCopy()
+	return &cp
 }
 
 func nonNilStrings(s []string) []string {
@@ -571,27 +667,11 @@ func nonNilStrings(s []string) []string {
 	return out
 }
 
-func cloneStrPtr(p *string) *string {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func redactStrPtr(p *string) *string {
-	if p == nil {
-		return nil
-	}
-	v := prescreens.RedactSecretsInText(*p)
-	return &v
-}
-
 func cloneSecurityTriggers(src []skills.SecurityTrigger) []skills.SecurityTrigger {
 	out := make([]skills.SecurityTrigger, len(src))
 	for i, t := range src {
 		out[i] = skills.SecurityTrigger{
-			Category: t.Category,
+			Category: prescreens.RedactSecretsInText(t.Category),
 			Path:     prescreens.RedactSecretsInText(t.Path),
 			Reasons:  prescreens.RedactStringSlice(t.Reasons),
 		}
@@ -603,7 +683,7 @@ func clonePerformanceTriggers(src []skills.PerformanceTrigger) []skills.Performa
 	out := make([]skills.PerformanceTrigger, len(src))
 	for i, t := range src {
 		out[i] = skills.PerformanceTrigger{
-			Category: t.Category,
+			Category: prescreens.RedactSecretsInText(t.Category),
 			Path:     prescreens.RedactSecretsInText(t.Path),
 			Reasons:  prescreens.RedactStringSlice(t.Reasons),
 		}
@@ -2555,6 +2635,13 @@ func collectRangeDiff(
 	return out, nil
 }
 
+func resolveSweepDiffBase(gitState sweepGitState) string {
+	if gitState.mergeBase != nil && *gitState.mergeBase != "" {
+		return *gitState.mergeBase
+	}
+	return gitState.baseSHA
+}
+
 func collectSweepDiffs(
 	ctx context.Context,
 	gitToplevel string,
@@ -2564,10 +2651,11 @@ func collectSweepDiffs(
 	caseInsensitive bool,
 	gitState sweepGitState,
 ) (sweepCollectedDiffs, error) {
+	diffBase := resolveSweepDiffBase(gitState)
 	mainDiff, err := collectRangeDiff(
 		ctx,
 		gitToplevel,
-		gitState.baseSHA+".."+gitState.headSHA,
+		diffBase+".."+gitState.headSHA,
 		scope,
 		repoSubpath,
 		exemptPatterns,
@@ -2934,15 +3022,12 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 
 	var resolvedGitIn *checkbar.ResolvedGitInput
 	if !opts.SkipChecks {
-		diffBase := gitState.baseSHA
-		if gitState.mergeBase != nil && *gitState.mergeBase != "" {
-			diffBase = *gitState.mergeBase
-		}
+		diffBase := resolveSweepDiffBase(gitState)
 		// Reuse already-resolved git metadata + committed diff paths whenever
 		// collectSweepDiffs inspected the exact same diffBase..headSHA range
 		// and scope as checkbar.CheckFoldedGitBarGates (0 extra git spawns on
 		// clean trees; at most 1 porcelain -z --untracked-files=all on dirty trees).
-		if diffBase == gitState.baseSHA && !(caseInsensitive && repoSubpath != "") {
+		if !(caseInsensitive && repoSubpath != "") {
 			resolvedGitIn = &checkbar.ResolvedGitInput{
 				GitToplevel:           gitToplevel,
 				RepoSubpath:           repoSubpath,
@@ -3005,11 +3090,72 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		return nil, err
 	}
 
+	effectiveZeroChange := diffs.zeroChangeExit
+	nonExemptTreeHash := ""
+	pendingReceiptRecorded := false
+	pendingReceiptError := ""
+	hasTreeHash := false
+	if gitState.headSHA != "" && cfg.Mode != config.ModeExcluded {
+		treeHash, hashZeroChange, hashErr := sweepreceipt.ComputeNonExemptTreeHashWithGit(ctx, root, &sweepreceipt.PreResolvedGit{
+			GitToplevel:     gitToplevel,
+			RepoSubpath:     repoSubpath,
+			BaseRef:         effectiveBase,
+			DiffBase:        resolveSweepDiffBase(gitState),
+			HeadSHA:         gitState.headSHA,
+			CaseInsensitive: caseInsensitive,
+		}, cfg)
+		if hashErr != nil {
+			pendingReceiptError = fmt.Sprintf("unable to compute non-exempt tree hash: %s", prescreens.SanitizeSubprocessErrorText(hashErr.Error()))
+			audit.checkList = append(audit.checkList, checks.CheckResult{
+				Name:   "sweep_receipt",
+				Status: checks.StatusWarn,
+				Detail: pendingReceiptError,
+			})
+		} else {
+			hasTreeHash = true
+			nonExemptTreeHash = treeHash
+			// Keep zeroChangeExit aligned between diffs and the live receipt hash
+			// so required_review_passes and receipt zeroChangeExit can never diverge.
+			effectiveZeroChange = diffs.zeroChangeExit && hashZeroChange
+		}
+	}
+
+	requiredReviewPasses := sweepreceipt.ComputeRequiredReviewPasses(
+		effectiveZeroChange,
+		audit.securityAuditRequired,
+		audit.performanceAuditRequired,
+		simp.required,
+		cfg.Profile,
+	)
+
+	if hasTreeHash && !gitState.dirty {
+		resolveOpts := config.ResolveOptions{HomeDir: resolvedHome}
+		if _, recErr := sweepreceipt.RecordPendingReceipt(
+			root,
+			effectiveBase,
+			gitState.headSHA,
+			nonExemptTreeHash,
+			effectiveZeroChange,
+			requiredReviewPasses,
+			cfg,
+			resolveOpts,
+		); recErr != nil {
+			pendingReceiptError = fmt.Sprintf("unable to record pending sweep receipt: %s", prescreens.SanitizeSubprocessErrorText(recErr.Error()))
+			audit.checkList = append(audit.checkList, checks.CheckResult{
+				Name:   "sweep_receipt",
+				Status: checks.StatusWarn,
+				Detail: pendingReceiptError,
+			})
+		} else {
+			pendingReceiptRecorded = true
+		}
+	}
+
 	var (
 		specialistRouting *skills.DiffSkillRouting
 		liveCtx           *skills.RepoContextPacket
 	)
-	if includeSkills && !diffs.zeroChangeExit {
+	if includeSkills && !effectiveZeroChange {
 		specialistRouting, liveCtx, err = routeSweepSpecialistsPhase(ctx, root, cfg, skillsHome, effectiveBase, audit, simp, opts)
 		if err != nil {
 			return nil, err
@@ -3024,6 +3170,10 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		BaseSHA:                  gitState.baseSHA,
 		HeadSHA:                  gitState.headSHA,
 		MergeBase:                gitState.mergeBase,
+		NonExemptTreeHash:        nonExemptTreeHash,
+		RequiredReviewPasses:     requiredReviewPasses,
+		PendingReceiptRecorded:   pendingReceiptRecorded,
+		PendingReceiptError:      pendingReceiptError,
 		Dirty:                    gitState.dirty,
 		DirtyFiles:               gitState.dirtyFiles,
 		Checks:                   audit.checkList,
@@ -3032,7 +3182,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		ExemptFiles:              diffs.exemptFiles,
 		DiffStat:                 redactedDiffStat,
 		DiffText:                 redactedDiffText,
-		ZeroChangeExit:           diffs.zeroChangeExit,
+		ZeroChangeExit:           effectiveZeroChange,
 		PrevSHA:                  gitState.resolvedPrevSHA,
 		IncrementalDiffStat:      redactedIncStat,
 		IncrementalDiffText:      redactedIncText,
@@ -3076,6 +3226,8 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		BaseSHA:                  gitState.baseSHA,
 		HeadSHA:                  gitState.headSHA,
 		MergeBase:                gitState.mergeBase,
+		NonExemptTreeHash:        nonExemptTreeHash,
+		RequiredReviewPasses:     requiredReviewPasses,
 		Dirty:                    gitState.dirty,
 		DirtyFiles:               gitState.dirtyFiles,
 		Checks:                   audit.checkList,
@@ -3084,7 +3236,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		DiffStat:                 redactedDiffStat,
 		DiffText:                 redactedDiffText,
 		DiffBytes:                diffBytes,
-		ZeroChangeExit:           diffs.zeroChangeExit,
+		ZeroChangeExit:           effectiveZeroChange,
 		BundleMarkdown:           bundleMarkdown,
 		BundlePath:               bundlePath,
 		PrevSHA:                  gitState.resolvedPrevSHA,

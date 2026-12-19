@@ -43,7 +43,7 @@ type SyncMetadataResult struct {
 
 // RedactedCopy returns a deep-copied SyncMetadataResult with guaranteed non-nil
 // slices and mandatory defense-in-depth secret redaction applied to RepoRoot,
-// UpdatedFiles, UnchangedFiles, Warnings, and Fingerprint.StewardKitVersion.
+// UpdatedFiles, UnchangedFiles, Warnings, and Fingerprint.
 func (r *SyncMetadataResult) RedactedCopy() SyncMetadataResult {
 	if r == nil {
 		return SyncMetadataResult{
@@ -53,14 +53,11 @@ func (r *SyncMetadataResult) RedactedCopy() SyncMetadataResult {
 		}
 	}
 
-	fp := r.Fingerprint
-	fp.StewardKitVersion = prescreens.RedactSecretsInText(fp.StewardKitVersion)
-
 	return SyncMetadataResult{
 		OK:             r.OK,
 		RepoRoot:       prescreens.RedactSecretsInText(r.RepoRoot),
 		DryRun:         r.DryRun,
-		Fingerprint:    fp,
+		Fingerprint:    r.Fingerprint.RedactedCopy(),
 		UpdatedFiles:   prescreens.RedactStringSlice(r.UpdatedFiles),
 		UnchangedFiles: prescreens.RedactStringSlice(r.UnchangedFiles),
 		Warnings:       prescreens.RedactStringSlice(r.Warnings),
