@@ -65,22 +65,28 @@ func validateTreeHash(treeHash string) error {
 	return nil
 }
 
-func readFileFromStore(loc storeLocation, fileName, label string) (string, string, bool, error) {
-	expectedPath := filepath.Join(loc.storeDir, fileName)
-
-	sweepsRoot, sweepsAbs, err := fsutil.OpenVerifiedSegmentsInRoot(
+func openSweepsStore(loc storeLocation) (sweepsRoot *os.Root, sweepsAbs string, exists bool, err error) {
+	root, abs, openErr := fsutil.OpenVerifiedSegmentsInRoot(
 		loc.stateBase,
 		[]string{"stewardkit", "repos", loc.repoID, "sweeps"},
 	)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", expectedPath, false, nil
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return nil, loc.storeDir, false, nil
 		}
-		return "", expectedPath, false, wrapReceiptError(
-			err,
+		return nil, loc.storeDir, false, wrapReceiptError(
+			openErr,
 			"unable to open sweep receipt store: %s",
-			prescreens.RedactSecretsInText(err.Error()),
+			prescreens.RedactSecretsInText(openErr.Error()),
 		)
+	}
+	return root, abs, true, nil
+}
+
+func readFileFromStore(loc storeLocation, fileName, label string) (string, string, bool, error) {
+	sweepsRoot, sweepsAbs, exists, err := openSweepsStore(loc)
+	if err != nil || !exists {
+		return "", filepath.Join(sweepsAbs, fileName), false, err
 	}
 	defer sweepsRoot.Close()
 
@@ -176,21 +182,9 @@ func removeRegularFileInOpenRoot(sweepsRoot *os.Root, fileName, fullPath, label 
 }
 
 func removeRegularFileFromStore(loc storeLocation, fileName, label string) (string, bool, error) {
-	expectedPath := filepath.Join(loc.storeDir, fileName)
-
-	sweepsRoot, sweepsAbs, err := fsutil.OpenVerifiedSegmentsInRoot(
-		loc.stateBase,
-		[]string{"stewardkit", "repos", loc.repoID, "sweeps"},
-	)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return expectedPath, false, nil
-		}
-		return expectedPath, false, wrapReceiptError(
-			err,
-			"unable to open sweep receipt store: %s",
-			prescreens.RedactSecretsInText(err.Error()),
-		)
+	sweepsRoot, sweepsAbs, exists, err := openSweepsStore(loc)
+	if err != nil || !exists {
+		return filepath.Join(sweepsAbs, fileName), false, err
 	}
 	defer sweepsRoot.Close()
 

@@ -321,6 +321,18 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestDetectGlobalHarnessesRespectsXDGAppDataHermesAndNeverCreatesDirs`: Verifies installed harness auto-detection across environment overrides without creating directories on disk.
 - `TestDetectGlobalHarnessesDisambiguatesGeminiAndWindsurfDualRoots`: Verifies disambiguation of Antigravity versus Gemini CLI markers under `~/.gemini` and dual Windsurf config roots.
 
+### internal/hooks/compact_test.go
+
+- `TestHooksCompactReminderHardeningRegressions`: Verifies `BuildCompactReminder` `hookSpecificOutput` envelope emission, non-mutating deep-copy secret redaction without HTML escaping, Excluded Mode omission, untrusted branch and event ANSI/newline/BiDi sanitization with CommonMark dynamic backtick fencing, and zero-git-spawn Global Mode `InstallHarnessHooks` and `CheckHarnessHooks` execution via `SkipGitContext`.
+
+### internal/hooks/git_run_test.go
+
+- `TestHooksGitRunHardeningRegressions`: Verifies fail-closed `pre-push` handling on empty or nil stdin, `PRE_COMMIT_*` environment fallback, genuine delete/tag-only pass-through, multi-ref duplicate-SHA reporting, single-pass `--no-renames` `pre-commit` move detection for `repo_sync`, `protected_files`, and `blocked_staged_globs`, zero-git-spawn `commit-msg` fast paths, and delegated `fix_verify_receipt` integrity enforcement (schema version, tree hash, Hard Ban attribution, and last-write-wins semantics).
+
+### internal/hooks/guard_test.go
+
+- `TestHooksGuardHardeningRegressions`: Verifies `EvaluateGuard` resistance to shell and git parser bypass vectors (backgrounding, subshells, command substitutions, redirections, shell wrappers, pathspec magic, `git -C`, and mutating subcommand flag precedence), cross-session `git_hook_bypass` blocking (`--no-verify`, `-n`, and `core.hooksPath` overrides), subdirectory `cwd`, Global Mode `.git` root freeze resolution, case-folded prefix and Windows drive/root-relative containment, fail-closed NUL/symlink-loop handling, non-destructive multi-rule `allow-once` token preservation, and zero-git-spawn Global and Excluded Mode evaluation.
+
 ### internal/hooks/hooks_test.go
 
 - `TestGitHooksInstallStatusAndUninstall`: Verifies `InstallGitHooks`, `StatusGitHooks`, and `UninstallGitHooks` across initial missing detection, managed-shim installation and status reporting, custom-hook no-clobber protection and `--force` replacement, selective managed-only removal, custom `core.hooksPath` resolution, Excluded Mode handling, and fail-closed symlinked hooks-directory rejection.

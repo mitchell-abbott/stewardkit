@@ -272,7 +272,7 @@ type PreResolvedGit struct {
 	CaseInsensitive bool
 }
 
-// VerifyOptions configures VerifyReceipt.
+// VerifyOptions configures VerifyReceipt and VerifyPreCommitFixVerify.
 type VerifyOptions struct {
 	BaseRef        string            `json:"base_ref"`
 	HeadRef        string            `json:"head_ref,omitempty"`

@@ -558,6 +558,115 @@ func TestHooksGuardCompactReminderHarnessAndAllowOnceCLI(t *testing.T) {
 			t.Fatalf("expected user-level settings at %s: %v", filepath.Join(home, ".claude", "settings.json"), err)
 		}
 	})
+
+	t.Run("CompactReminderPipedStdinCwdAndHookSpecificOutput", func(t *testing.T) {
+		t.Parallel()
+		repo, home := initHooksCLIRepo(t, makeHooksProjectTOML("strict", "subagents", "on-delivery"))
+		sub := filepath.Join(repo, "sub")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatalf("mkdir sub: %v", err)
+		}
+
+		// Piped stdin provides cwd (<repo>/sub) and hook_event_name (SessionStart)
+		// without any [repo], --repo, or --event flags.
+		stdinPayload := fmt.Sprintf(`{"cwd":%q,"hook_event_name":"SessionStart"}`, sub)
+		code, out, errOut := runCLIWithStdin(t, stdinPayload, "hooks", "compact-reminder", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("compact-reminder piped stdin failed (code=%d): out=%s err=%s", code, out, errOut)
+		}
+		var cr hooks.CompactReminderResult
+		if err := json.Unmarshal([]byte(out), &cr); err != nil {
+			t.Fatalf("compact-reminder piped stdin invalid JSON: %v\n%s", err, out)
+		}
+		if !cr.OK || cr.Mode != config.ModeProject || cr.Profile != "strict" || cr.OrchestrationMode != "subagents" {
+			t.Fatalf("expected resolved Project Mode repo policy from stdin cwd, got %+v", cr)
+		}
+		if cr.Event != hooks.GuardEventSessionStart {
+			t.Fatalf("expected event %q from stdin hook_event_name, got %q", hooks.GuardEventSessionStart, cr.Event)
+		}
+		if cr.HookSpecificOutput == nil ||
+			cr.HookSpecificOutput.HookEventName != hooks.GuardEventSessionStart ||
+			cr.HookSpecificOutput.AdditionalContext == "" ||
+			cr.HookSpecificOutput.AdditionalContext != cr.AdditionalContext ||
+			!strings.Contains(cr.HookSpecificOutput.AdditionalContext, "StewardKit Workflow Reminder (SessionStart)") {
+			t.Fatalf("expected Claude hookSpecificOutput for SessionStart, got %+v", cr.HookSpecificOutput)
+		}
+
+		// Explicit --event flag must take precedence over stdin hook_event_name.
+		code, out, errOut = runCLIWithStdin(t, stdinPayload, "hooks", "compact-reminder", "--event", "PreCompact", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("compact-reminder explicit --event override failed (code=%d): out=%s err=%s", code, out, errOut)
+		}
+		var crOverride hooks.CompactReminderResult
+		if err := json.Unmarshal([]byte(out), &crOverride); err != nil {
+			t.Fatalf("compact-reminder override invalid JSON: %v\n%s", err, out)
+		}
+		if crOverride.Event != hooks.GuardEventPreCompact ||
+			crOverride.HookSpecificOutput == nil ||
+			crOverride.HookSpecificOutput.HookEventName != hooks.GuardEventPreCompact {
+			t.Fatalf("expected explicit --event PreCompact to override stdin hook_event_name, got %+v", crOverride)
+		}
+	})
+
+	t.Run("GuardGlobalModeSubdirActiveFreeze", func(t *testing.T) {
+		t.Parallel()
+		globalRepo, home := initHooksCLIRepo(t, "")
+		runGitFixture(t, globalRepo, "checkout", "-b", "feat/global-freeze-subdir")
+		sub := filepath.Join(globalRepo, "sub")
+		writeFixtureFile(t, globalRepo, "sub/note.go", "package sub\n")
+		runGitFixture(t, globalRepo, "add", "sub/note.go")
+		runGitFixture(t, globalRepo, "commit", "-m", "feat: add sub dir")
+
+		// Acquire freeze lock on the Global Mode repository root.
+		code, spOut, spErr := runCLI(t, nil, "sweep-prep", globalRepo, "--freeze", "--no-skills", "--home", home, "--json")
+		if code != 0 || !strings.Contains(spOut, `"freeze_active": true`) {
+			t.Fatalf("sweep-prep --freeze on Global Mode repo failed (code=%d): out=%s err=%s", code, spOut, spErr)
+		}
+
+		// Guard invoked from <globalRepo>/sub without [repo]/--repo must walk up to
+		// the enclosing .git root, detect active_freeze.json, and deny both relative
+		// writes inside sub and writes targeting the parent repo directory.
+		cases := []struct {
+			name     string
+			filePath string
+		}{
+			{name: "relative_in_subdir", filePath: "note.go"},
+			{name: "parent_repo_file", filePath: filepath.Join(globalRepo, "src", "app.go")},
+		}
+		for _, tc := range cases {
+			payload := fmt.Sprintf(
+				`{"hook_event_name":"PreToolUse","tool_name":"Write","agent_type":"backend","tool_input":{"file_path":%q},"cwd":%q}`,
+				tc.filePath,
+				sub,
+			)
+			code, out, errOut := runCLIWithStdin(t, payload, "hooks", "guard", "--event", "PreToolUse", "--home", home, "--json")
+			if code != 2 {
+				t.Fatalf("%s: expected active_freeze deny (exit 2) from Global Mode subdir, got code=%d out=%s err=%s", tc.name, code, out, errOut)
+			}
+			var dec hooks.GuardDecision
+			if err := json.Unmarshal([]byte(out), &dec); err != nil {
+				t.Fatalf("%s: invalid guard JSON: %v\n%s", tc.name, err, out)
+			}
+			if dec.Decision != hooks.GuardDecisionDeny || dec.Rule != "active_freeze" || dec.Mode != config.ModeGlobal {
+				t.Fatalf("%s: expected Global Mode active_freeze deny, got %+v", tc.name, dec)
+			}
+		}
+
+		// compact-reminder piped from Global Mode subdir must also resolve the .git root
+		// and report freeze_active=true.
+		crStdin := fmt.Sprintf(`{"cwd":%q,"hook_event_name":"SessionStart"}`, sub)
+		code, crOut, crErr := runCLIWithStdin(t, crStdin, "hooks", "compact-reminder", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("Global Mode subdir compact-reminder failed (code=%d): out=%s err=%s", code, crOut, crErr)
+		}
+		var cr hooks.CompactReminderResult
+		if err := json.Unmarshal([]byte(crOut), &cr); err != nil {
+			t.Fatalf("Global Mode subdir compact-reminder invalid JSON: %v\n%s", err, crOut)
+		}
+		if !cr.OK || cr.Mode != config.ModeGlobal || !cr.FreezeActive || cr.Event != hooks.GuardEventSessionStart || cr.HookSpecificOutput == nil {
+			t.Fatalf("expected Global Mode frozen SessionStart reminder, got %+v", cr)
+		}
+	})
 }
 
 func TestHooksConfigMatrixAndOrchestrationModeContract(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -469,6 +470,109 @@ func TestGlobalAndExcludedModesAndUserConfigPrecedence(t *testing.T) {
 				t.Errorf("locked local in excluded dir: mode=%q localOverrides=%v, want excluded and empty",
 					resLocked.Config.Mode, resLocked.Config.LocalOverrides)
 			}
+		}
+	})
+
+	t.Run("SkipGitContext and ModeExcluded skip DetectGitContext", func(t *testing.T) {
+		t.Parallel()
+		makeGitRepoWithOriginTrunk := func(dir string) {
+			t.Helper()
+			for _, sub := range []string{
+				filepath.Join(dir, ".git", "objects"),
+				filepath.Join(dir, ".git", "refs", "heads"),
+				filepath.Join(dir, ".git", "refs", "remotes", "origin"),
+			} {
+				if err := os.MkdirAll(sub, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".git", "HEAD"), []byte("ref: refs/heads/trunk\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".git", "refs", "remotes", "origin", "HEAD"), []byte("ref: refs/remotes/origin/trunk\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		gitGlobalRepo := filepath.Join(home, "work", "global-git-repo")
+		gitExcludedRepo := filepath.Join(excludedDir, "excluded-git-repo")
+		makeGitRepoWithOriginTrunk(gitGlobalRepo)
+		makeGitRepoWithOriginTrunk(gitExcludedRepo)
+
+		// Sanity-check: without SkipGitContext, Global Mode resolves the git repo's
+		// origin/HEAD ("trunk") when git is available on PATH.
+		baselineRes, err := config.ResolveWithSources(ctx, gitGlobalRepo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("Global baseline load failed: %v", err)
+		}
+		if _, lookErr := exec.LookPath("git"); lookErr == nil {
+			if !baselineRes.GitContext.IsGitRepo || baselineRes.Config.Git.DefaultBranch != "trunk" {
+				t.Fatalf("baseline Global Mode = (IsGitRepo=%v, DefaultBranch=%q), want (true, %q)",
+					baselineRes.GitContext.IsGitRepo, baselineRes.Config.Git.DefaultBranch, "trunk")
+			}
+		}
+
+		// SkipGitContext: true in Global Mode skips DetectGitContext and succeeds even with empty PATH.
+		noPathEnv := map[string]string{"PATH": ""}
+		skipRes, err := config.ResolveWithSources(ctx, gitGlobalRepo, config.LoadOptions{
+			HomeDir:        home,
+			Env:            noPathEnv,
+			SkipGitContext: true,
+		})
+		if err != nil {
+			t.Fatalf("Global mode with SkipGitContext failed: %v", err)
+		}
+		if skipRes.Config.Mode != config.ModeGlobal {
+			t.Errorf("SkipGitContext Mode = %q, want %q", skipRes.Config.Mode, config.ModeGlobal)
+		}
+		if skipRes.Config.Git.DefaultBranch != "main" {
+			t.Errorf("SkipGitContext DefaultBranch = %q, want %q", skipRes.Config.Git.DefaultBranch, "main")
+		}
+		if skipRes.GitContext == nil || skipRes.GitContext.IsGitRepo || skipRes.GitContext.InferredDefaultBranch != "main" {
+			t.Errorf("SkipGitContext GitContext = %+v, want &{IsGitRepo:false InferredDefaultBranch:main}", skipRes.GitContext)
+		}
+
+		skipCfg, err := config.Load(ctx, gitGlobalRepo, config.LoadOptions{
+			HomeDir:        home,
+			Env:            noPathEnv,
+			SkipGitContext: true,
+		})
+		if err != nil {
+			t.Fatalf("config.Load with SkipGitContext failed: %v", err)
+		}
+		if skipCfg.Mode != config.ModeGlobal || skipCfg.Git.DefaultBranch != "main" {
+			t.Errorf("config.Load SkipGitContext = (mode=%q, default_branch=%q), want (global, main)",
+				skipCfg.Mode, skipCfg.Git.DefaultBranch)
+		}
+
+		// ModeExcluded always skips DetectGitContext even when SkipGitContext is false and PATH is empty.
+		exclRes, err := config.ResolveWithSources(ctx, gitExcludedRepo, config.LoadOptions{
+			HomeDir: home,
+			Env:     noPathEnv,
+		})
+		if err != nil {
+			t.Fatalf("Excluded mode on git repo failed: %v", err)
+		}
+		if exclRes.Config.Mode != config.ModeExcluded {
+			t.Errorf("Excluded git repo Mode = %q, want %q", exclRes.Config.Mode, config.ModeExcluded)
+		}
+		if exclRes.Config.Git.DefaultBranch != "main" {
+			t.Errorf("Excluded git repo DefaultBranch = %q, want %q", exclRes.Config.Git.DefaultBranch, "main")
+		}
+		if exclRes.GitContext == nil || exclRes.GitContext.IsGitRepo || exclRes.GitContext.InferredDefaultBranch != "main" {
+			t.Errorf("Excluded git repo GitContext = %+v, want &{IsGitRepo:false InferredDefaultBranch:main}", exclRes.GitContext)
+		}
+
+		exclCfg, err := config.Load(ctx, gitExcludedRepo, config.LoadOptions{
+			HomeDir: home,
+			Env:     noPathEnv,
+		})
+		if err != nil {
+			t.Fatalf("config.Load on excluded git repo failed: %v", err)
+		}
+		if exclCfg.Mode != config.ModeExcluded || exclCfg.Git.DefaultBranch != "main" {
+			t.Errorf("config.Load ModeExcluded = (mode=%q, default_branch=%q), want (excluded, main)",
+				exclCfg.Mode, exclCfg.Git.DefaultBranch)
 		}
 	})
 

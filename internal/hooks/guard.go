@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -18,6 +20,11 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
+)
+
+const (
+	maxShellRecursionDepth = 4
+	maxParsedShellCommands = 256
 )
 
 var (
@@ -41,12 +48,28 @@ var (
 
 	shellWrapperBins = map[string]bool{
 		"command": true,
+		"builtin": true,
+		"exec":    true,
 		"env":     true,
 		"sudo":    true,
 		"time":    true,
 		"noglob":  true,
 		"nohup":   true,
 		"nice":    true,
+		"timeout": true,
+	}
+
+	subshellExecBins = map[string]bool{
+		"sh":         true,
+		"bash":       true,
+		"zsh":        true,
+		"dash":       true,
+		"ksh":        true,
+		"ash":        true,
+		"fish":       true,
+		"pwsh":       true,
+		"powershell": true,
+		"cmd":        true,
 	}
 
 	gitGlobalFlagsWithArg = map[string]bool{
@@ -60,23 +83,121 @@ var (
 		"--exec-path":    true,
 	}
 
+	gitPushFlagsWithArg = map[string]bool{
+		"-o":             true,
+		"--push-option":  true,
+		"--repo":         true,
+		"--receive-pack": true,
+		"--exec":         true,
+	}
+
 	gitAlwaysMutatingSubcommands = map[string]bool{
-		"add":         true,
+		"add":          true,
+		"commit":       true,
+		"push":         true,
+		"pull":         true,
+		"switch":       true,
+		"checkout":     true,
+		"merge":        true,
+		"rebase":       true,
+		"reset":        true,
+		"cherry-pick":  true,
+		"rm":           true,
+		"mv":           true,
+		"restore":      true,
+		"clean":        true,
+		"revert":       true,
+		"am":           true,
+		"apply":        true,
+		"update-ref":   true,
+		"update-index": true,
+		"symbolic-ref": true,
+	}
+
+	gitNoVerifyBypassSubcmds = map[string]bool{
 		"commit":      true,
 		"push":        true,
-		"switch":      true,
-		"checkout":    true,
 		"merge":       true,
-		"rebase":      true,
-		"reset":       true,
 		"cherry-pick": true,
-		"rm":          true,
-		"mv":          true,
-		"restore":     true,
-		"clean":       true,
-		"revert":      true,
 		"am":          true,
-		"apply":       true,
+		"rebase":      true,
+	}
+
+	gitHooksPathBypassSubcmds = map[string]bool{
+		"commit":      true,
+		"push":        true,
+		"merge":       true,
+		"cherry-pick": true,
+		"am":          true,
+		"rebase":      true,
+		"checkout":    true,
+		"switch":      true,
+	}
+
+	gitCommitFlagsWithArg = map[string]bool{
+		"-m":                   true,
+		"--message":            true,
+		"-F":                   true,
+		"--file":               true,
+		"-c":                   true,
+		"--reedit-message":     true,
+		"-C":                   true,
+		"--reuse-message":      true,
+		"--fixup":              true,
+		"--squash":             true,
+		"-t":                   true,
+		"--template":           true,
+		"--author":             true,
+		"--date":               true,
+		"--cleanup":            true,
+		"--trailer":            true,
+		"--pathspec-from-file": true,
+	}
+
+	gitMergeFlagsWithArg = map[string]bool{
+		"-m":                true,
+		"-F":                true,
+		"--file":            true,
+		"-s":                true,
+		"--strategy":        true,
+		"-X":                true,
+		"--strategy-option": true,
+		"--into-name":       true,
+		"--cleanup":         true,
+	}
+
+	gitCherryPickFlagsWithArg = map[string]bool{
+		"-m":                true,
+		"--mainline":        true,
+		"-s":                true,
+		"--strategy":        true,
+		"-X":                true,
+		"--strategy-option": true,
+		"--cleanup":         true,
+	}
+
+	gitAmFlagsWithArg = map[string]bool{
+		"-p":             true,
+		"-C":             true,
+		"--directory":    true,
+		"--exclude":      true,
+		"--include":      true,
+		"--whitespace":   true,
+		"--patch-format": true,
+		"--quoted-cr":    true,
+	}
+
+	gitRebaseFlagsWithArg = map[string]bool{
+		"--onto":            true,
+		"-s":                true,
+		"--strategy":        true,
+		"-X":                true,
+		"--strategy-option": true,
+		"-x":                true,
+		"--exec":            true,
+		"--whitespace":      true,
+		"-C":                true,
+		"--empty":           true,
 	}
 
 	ghPRMutatingSubcommands = map[string]bool{
@@ -91,12 +212,43 @@ var (
 	}
 )
 
+type shellToken struct {
+	val    string
+	quoted bool
+}
+
+type parsedGitCmd struct {
+	subcmd      string
+	subArgs     []string
+	workDirs    []string
+	configPairs []string
+}
+
+type parsedShellCmd struct {
+	bin            string
+	gitSub         string
+	gitArgs        []string
+	gitWorkDirs    []string
+	gitConfigPairs []string
+	rawArgs        []string
+}
+
+type requiredAllowOnce struct {
+	action string
+	rule   string
+	reason string
+}
+
 func isCaseInsensitivePlatform(platform string) bool {
 	p := strings.ToLower(strings.TrimSpace(platform))
 	if p == "" {
 		p = runtime.GOOS
 	}
 	return p == "darwin" || p == "windows" || p == "win32"
+}
+
+func isASCIIAlphaByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 
 func allowGuardDecision(mode, event, reason, additionalContext string, allowOnceConsumed bool) *GuardDecision {
@@ -190,57 +342,393 @@ func extractShellCommand(toolInput map[string]any) string {
 	return ""
 }
 
-// resolveTargetRelativeToRepo maps rawTarget against resolvedRoot without
-// spawning subprocesses, returning (repoRelSlash, insideRepo).
-func resolveTargetRelativeToRepo(resolvedRoot, rawTarget, platform string) (string, bool) {
-	trimmed := strings.TrimSpace(rawTarget)
-	if trimmed == "" || resolvedRoot == "" {
-		return "", false
+// findGitRootPureFS walks upward from startDir looking for a `.git` directory
+// or worktree/submodule `.git` file via pure-Go os.Lstat (zero subprocesses),
+// stopping at the filesystem root. Returns "" if no `.git` marker is found.
+func findGitRootPureFS(startDir string) string {
+	trimmed := strings.TrimSpace(startDir)
+	if trimmed == "" {
+		return ""
 	}
-	expanded, err := config.ExpandUser(trimmed)
-	if err != nil {
-		expanded = trimmed
+	cur := filepath.Clean(trimmed)
+	for {
+		if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil {
+			return cur
+		}
+		if fsutil.IsFilesystemRoot(cur) {
+			return ""
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+		cur = parent
 	}
+}
 
-	candidate := expanded
-	if !filepath.IsAbs(candidate) {
-		candidate = fsutil.JoinPreservingRaw(resolvedRoot, candidate)
+func stripWinExtendedPrefixNorm(p string) string {
+	if strings.HasPrefix(p, "//?/") || strings.HasPrefix(p, "//./") {
+		rest := p[4:]
+		if len(rest) > 4 && strings.EqualFold(rest[:3], "unc") && rest[3] == '/' && rest[4] != '/' {
+			afterUNC := rest[4:]
+			if sep := strings.IndexByte(afterUNC, '/'); sep > 0 && sep+1 < len(afterUNC) && afterUNC[sep+1] != '/' {
+				server := afterUNC[:sep]
+				if server != "." && server != ".." && server != "?" {
+					return "//" + afterUNC
+				}
+			}
+		}
+		if len(rest) >= 2 && isASCIIAlphaByte(rest[0]) && rest[1] == ':' && (len(rest) == 2 || rest[2] == '/') {
+			return rest
+		}
 	}
+	return p
+}
 
-	resolvedTarget, err := fsutil.ResolvePathStrictCycles(candidate)
-	if err != nil {
-		resolvedTarget = filepath.Clean(candidate)
+func splitWinVolumeAndRest(slashNorm string) (vol, rest string) {
+	if len(slashNorm) >= 2 && isASCIIAlphaByte(slashNorm[0]) && slashNorm[1] == ':' {
+		return slashNorm[:2], slashNorm[2:]
 	}
-	if !fsutil.IsWithinRoot(resolvedRoot, resolvedTarget) {
+	if strings.HasPrefix(slashNorm, "//") {
+		trimmed := slashNorm[2:]
+		firstSlash := strings.IndexByte(trimmed, '/')
+		if firstSlash > 0 {
+			afterHost := trimmed[firstSlash+1:]
+			secondSlash := strings.IndexByte(afterHost, '/')
+			if secondSlash > 0 {
+				end := 2 + firstSlash + 1 + secondSlash
+				return slashNorm[:end], slashNorm[end:]
+			}
+			if secondSlash < 0 && len(afterHost) > 0 {
+				return slashNorm, ""
+			}
+		}
+	}
+	return "", slashNorm
+}
+
+func splitSlashNonEmpty(p string) []string {
+	raw := strings.Split(p, "/")
+	out := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		if seg != "" {
+			out = append(out, seg)
+		}
+	}
+	return out
+}
+
+// containmentRelativePath checks whether target is lexically contained within
+// root under platform semantics (case-insensitive segment folding on macOS and
+// Windows, case-sensitive on Linux/other POSIX), returning (repoRel, inside).
+func containmentRelativePath(root, target, platform string) (string, bool) {
+	if root == "" || target == "" {
 		return "", false
-	}
-	rel, err := filepath.Rel(resolvedRoot, resolvedTarget)
-	if err != nil {
-		return "", false
-	}
-	if rel == "." {
-		return "", true
 	}
 	if isWinPlatform(platform) {
-		rel = strings.ReplaceAll(rel, `\`, "/")
+		rNorm := stripWinExtendedPrefixNorm(strings.ReplaceAll(root, `\`, "/"))
+		tNorm := stripWinExtendedPrefixNorm(strings.ReplaceAll(target, `\`, "/"))
+
+		rVol, rRest := splitWinVolumeAndRest(rNorm)
+		tVol, tRest := splitWinVolumeAndRest(tNorm)
+		if !strings.EqualFold(rVol, tVol) {
+			return "", false
+		}
+		if rRest == "" {
+			if strings.HasPrefix(rVol, "//") {
+				rRest = "/"
+			} else {
+				rRest = "."
+			}
+		}
+		if tRest == "" {
+			if strings.HasPrefix(tVol, "//") {
+				tRest = "/"
+			} else {
+				tRest = "."
+			}
+		}
+		if strings.HasPrefix(rRest, "/") != strings.HasPrefix(tRest, "/") {
+			return "", false
+		}
+		cr := path.Clean(rRest)
+		ct := path.Clean(tRest)
+		if cr == "." {
+			if ct == "." {
+				return "", true
+			}
+			if ct == ".." || strings.HasPrefix(ct, "../") || strings.HasPrefix(ct, "/") {
+				return "", false
+			}
+			return ct, true
+		}
+		rSegs := splitSlashNonEmpty(cr)
+		tSegs := splitSlashNonEmpty(ct)
+		if len(tSegs) < len(rSegs) {
+			return "", false
+		}
+		for i := range rSegs {
+			if !strings.EqualFold(rSegs[i], tSegs[i]) {
+				return "", false
+			}
+		}
+		return strings.Join(tSegs[len(rSegs):], "/"), true
 	}
-	return rel, true
+
+	cr := filepath.Clean(root)
+	ct := filepath.Clean(target)
+	if !isCaseInsensitivePlatform(platform) {
+		if !fsutil.IsWithinRoot(cr, ct) {
+			return "", false
+		}
+		rel, err := filepath.Rel(cr, ct)
+		if err != nil {
+			return "", false
+		}
+		if rel == "." {
+			return "", true
+		}
+		return rel, true
+	}
+
+	// Case-insensitive POSIX (macOS APFS/HFS+): fold segments via strings.EqualFold
+	// to close prefix-case bypasses while preserving original relative casing.
+	rAbs := strings.HasPrefix(cr, "/")
+	tAbs := strings.HasPrefix(ct, "/")
+	if rAbs != tAbs {
+		return "", false
+	}
+	if !rAbs && cr == "." {
+		if ct == "." {
+			return "", true
+		}
+		if ct == ".." || strings.HasPrefix(ct, "../") {
+			return "", false
+		}
+		return ct, true
+	}
+	rSegs := splitSlashNonEmpty(cr)
+	tSegs := splitSlashNonEmpty(ct)
+	if len(tSegs) < len(rSegs) {
+		return "", false
+	}
+	for i := range rSegs {
+		if !strings.EqualFold(rSegs[i], tSegs[i]) {
+			return "", false
+		}
+	}
+	return strings.Join(tSegs[len(rSegs):], "/"), true
+}
+
+// resolveTargetRelativeToRepo maps rawTarget against baseDir (falling back to
+// resolvedRoot) without spawning subprocesses, returning (repoRel, insideRepo,
+// unresolvable). Fails closed as insideRepo=true, unresolvable=true whenever a
+// target contains NUL bytes, symlink cycles, or cannot be proven outside root.
+func resolveTargetRelativeToRepo(resolvedRoot, baseDir, rawTarget, platform string) (rel string, inside bool, unresolvable bool) {
+	trimmed := strings.TrimSpace(rawTarget)
+	if trimmed == "" || resolvedRoot == "" {
+		return "", false, false
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", true, true
+	}
+	expanded, err := config.ExpandUser(trimmed)
+	if err != nil || strings.ContainsRune(expanded, 0) {
+		return "", true, true
+	}
+
+	base := baseDir
+	if base == "" {
+		base = resolvedRoot
+	}
+
+	var candidate string
+	if isWinPlatform(platform) {
+		switch {
+		case !fsutil.IsAnchoredPath(expanded):
+			candidate = fsutil.JoinPreservingRaw(base, expanded)
+		case len(expanded) >= 2 && isASCIIAlphaByte(expanded[0]) && expanded[1] == ':' &&
+			(len(expanded) == 2 || (expanded[2] != '/' && expanded[2] != '\\')):
+			// Windows drive-relative path (e.g. `C:docs\intent.md`).
+			candVol := expanded[:2]
+			baseVol, _ := splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(base, `\`, "/")))
+			rootVol, _ := splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(resolvedRoot, `\`, "/")))
+			if strings.EqualFold(candVol, baseVol) {
+				candidate = fsutil.JoinPreservingRaw(base, expanded[2:])
+			} else if runtime.GOOS == "windows" {
+				absCand, absErr := filepath.Abs(expanded)
+				if absErr != nil {
+					return "", true, true
+				}
+				candidate = absCand
+			} else if strings.EqualFold(candVol, rootVol) {
+				return "", true, true
+			} else {
+				return "", false, false
+			}
+		case (strings.HasPrefix(expanded, "/") || strings.HasPrefix(expanded, `\`)) &&
+			!strings.HasPrefix(expanded, `\\`) && !strings.HasPrefix(expanded, "//"):
+			// Windows root-relative path (e.g. `\repo\docs\intent.md`).
+			vol, _ := splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(base, `\`, "/")))
+			if vol == "" {
+				vol, _ = splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(resolvedRoot, `\`, "/")))
+			}
+			candidate = vol + expanded
+		default:
+			candidate = expanded
+		}
+
+		if runtime.GOOS != "windows" {
+			relPath, in := containmentRelativePath(resolvedRoot, candidate, platform)
+			return relPath, in, false
+		}
+	} else {
+		if !filepath.IsAbs(expanded) {
+			candidate = fsutil.JoinPreservingRawSegments(base, fsutil.SplitRawSegmentsOS(expanded))
+		} else {
+			candidate = expanded
+		}
+	}
+
+	resolvedTarget, resolveErr := fsutil.ResolvePathStrictCycles(candidate)
+	if resolveErr != nil {
+		lexRel, _ := containmentRelativePath(resolvedRoot, candidate, platform)
+		return lexRel, true, true
+	}
+	relPath, in := containmentRelativePath(resolvedRoot, resolvedTarget, platform)
+	return relPath, in, false
+}
+
+// extractCommandSubstitutions extracts top-level `$(...)`, `<(...)`, `>(...)`,
+// and backtick command substitution payloads outside single quotes, respecting
+// nested parentheses and inner quoting.
+func extractCommandSubstitutions(cmd string) []string {
+	var subs []string
+	inSingle := false
+	inDouble := false
+	escaped := false
+
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if inSingle {
+			continue
+		}
+
+		isParenSub := (ch == '$' && i+1 < len(cmd) && cmd[i+1] == '(') ||
+			(!inDouble && (ch == '<' || ch == '>') && i+1 < len(cmd) && cmd[i+1] == '(')
+		if isParenSub {
+			start := i + 2
+			depth := 1
+			subSingle := false
+			subDouble := false
+			subEsc := false
+			closed := false
+			for j := start; j < len(cmd); j++ {
+				c := cmd[j]
+				if subEsc {
+					subEsc = false
+					continue
+				}
+				if c == '\\' && !subSingle {
+					subEsc = true
+					continue
+				}
+				if c == '\'' && !subDouble {
+					subSingle = !subSingle
+					continue
+				}
+				if c == '"' && !subSingle {
+					subDouble = !subDouble
+					continue
+				}
+				if !subSingle && !subDouble {
+					if c == '(' {
+						depth++
+					} else if c == ')' {
+						depth--
+						if depth == 0 {
+							subs = append(subs, cmd[start:j])
+							i = j
+							closed = true
+							break
+						}
+					}
+				}
+			}
+			if !closed {
+				subs = append(subs, cmd[start:])
+				break
+			}
+			continue
+		}
+
+		if ch == '`' {
+			var sb strings.Builder
+			closed := false
+			for j := i + 1; j < len(cmd); j++ {
+				c := cmd[j]
+				if c == '\\' && j+1 < len(cmd) {
+					next := cmd[j+1]
+					if next == '`' || next == '\\' || next == '$' || (inDouble && next == '"') {
+						sb.WriteByte(next)
+						j++
+						continue
+					}
+				}
+				if c == '`' {
+					subs = append(subs, sb.String())
+					i = j
+					closed = true
+					break
+				}
+				sb.WriteByte(c)
+			}
+			if !closed {
+				subs = append(subs, sb.String())
+				break
+			}
+		}
+	}
+	return subs
 }
 
 // splitShellSegments splits a shell command string into individual command
-// segments on unquoted &&, ||, ;, |, and newline delimiters.
+// segments on unquoted &&, ||, |, |&, ;, single &, and newline delimiters,
+// preserving `>&`, `<&`, and `&>` redirections as well as command substitutions.
 func splitShellSegments(cmd string) []string {
 	var segments []string
 	var cur strings.Builder
 	inSingle := false
 	inDouble := false
+	inBacktick := false
+	subParenDepth := 0
+	subSingle := false
+	subDouble := false
 	escaped := false
+	var prevUnescaped byte
 
 	flush := func() {
 		if s := strings.TrimSpace(cur.String()); s != "" {
 			segments = append(segments, s)
 		}
 		cur.Reset()
+		prevUnescaped = 0
 	}
 
 	for i := 0; i < len(cmd); i++ {
@@ -248,24 +736,79 @@ func splitShellSegments(cmd string) []string {
 		if escaped {
 			cur.WriteByte(ch)
 			escaped = false
+			prevUnescaped = 0
+			continue
+		}
+		if subParenDepth > 0 {
+			if ch == '\\' && !subSingle {
+				cur.WriteByte(ch)
+				escaped = true
+				prevUnescaped = 0
+				continue
+			}
+			if ch == '\'' && !subDouble {
+				subSingle = !subSingle
+				cur.WriteByte(ch)
+				prevUnescaped = ch
+				continue
+			}
+			if ch == '"' && !subSingle {
+				subDouble = !subDouble
+				cur.WriteByte(ch)
+				prevUnescaped = ch
+				continue
+			}
+			if !subSingle && !subDouble {
+				if ch == '(' {
+					subParenDepth++
+				} else if ch == ')' {
+					subParenDepth--
+				}
+			}
+			cur.WriteByte(ch)
+			prevUnescaped = ch
 			continue
 		}
 		if ch == '\\' && !inSingle {
 			cur.WriteByte(ch)
 			escaped = true
+			prevUnescaped = 0
 			continue
 		}
-		if ch == '\'' && !inDouble {
+		if ch == '\'' && !inDouble && !inBacktick {
 			inSingle = !inSingle
 			cur.WriteByte(ch)
+			prevUnescaped = ch
 			continue
 		}
-		if ch == '"' && !inSingle {
+		if ch == '"' && !inSingle && !inBacktick {
 			inDouble = !inDouble
 			cur.WriteByte(ch)
+			prevUnescaped = ch
 			continue
 		}
-		if !inSingle && !inDouble {
+		if !inSingle {
+			if ch == '`' {
+				inBacktick = !inBacktick
+				cur.WriteByte(ch)
+				prevUnescaped = ch
+				continue
+			}
+			if !inBacktick &&
+				((ch == '$' && i+1 < len(cmd) && cmd[i+1] == '(') ||
+					(!inDouble && (ch == '<' || ch == '>') && i+1 < len(cmd) && cmd[i+1] == '(')) {
+				subParenDepth = 1
+				subSingle = false
+				subDouble = false
+				cur.WriteByte(ch)
+				cur.WriteByte('(')
+				i++
+				prevUnescaped = '('
+				continue
+			}
+		}
+
+		if !inSingle && !inDouble && !inBacktick && subParenDepth == 0 {
 			switch ch {
 			case ';', '\n', '\r':
 				flush()
@@ -276,35 +819,162 @@ func splitShellSegments(cmd string) []string {
 					i++
 					continue
 				}
+				if i+1 < len(cmd) && cmd[i+1] == '>' {
+					cur.WriteByte('&')
+					cur.WriteByte('>')
+					i++
+					prevUnescaped = '>'
+					continue
+				}
+				if prevUnescaped == '>' || prevUnescaped == '<' {
+					cur.WriteByte('&')
+					prevUnescaped = '&'
+					continue
+				}
+				flush()
+				continue
 			case '|':
 				flush()
-				if i+1 < len(cmd) && cmd[i+1] == '|' {
+				if i+1 < len(cmd) && (cmd[i+1] == '|' || cmd[i+1] == '&') {
 					i++
 				}
 				continue
 			}
 		}
 		cur.WriteByte(ch)
+		prevUnescaped = ch
 	}
 	flush()
 	return segments
 }
 
+// stripTrailingUnmatchedClosers removes unmatched trailing unquoted `)` and `}`
+// closers (and optionally intervening/trailing whitespace when trimSpaces is
+// true) in a single O(N) quote/escape-aware forward pass plus an O(N) backward
+// tail trim using O(1) extra space.
+func stripTrailingUnmatchedClosers(s string, trimSpaces bool) string {
+	if s == "" {
+		return ""
+	}
+	inSingle := false
+	inDouble := false
+	escaped := false
+	openParen := 0
+	closeParen := 0
+	openBrace := 0
+	closeBrace := 0
+	tailStart := 0
+
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			tailStart = i + 1
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			escaped = true
+			tailStart = i + 1
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			tailStart = i + 1
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			tailStart = i + 1
+			continue
+		}
+		if inSingle || inDouble {
+			tailStart = i + 1
+			continue
+		}
+		switch ch {
+		case '(':
+			openParen++
+			tailStart = i + 1
+		case ')':
+			closeParen++
+		case '{':
+			openBrace++
+			tailStart = i + 1
+		case '}':
+			closeBrace++
+		case ' ', '\t', '\r', '\n':
+			if !trimSpaces {
+				tailStart = i + 1
+			}
+		default:
+			tailStart = i + 1
+		}
+	}
+
+	end := len(s)
+	for end > tailStart {
+		switch s[end-1] {
+		case ')':
+			if closeParen > openParen {
+				closeParen--
+				end--
+				continue
+			}
+		case '}':
+			if closeBrace > openBrace {
+				closeBrace--
+				end--
+				continue
+			}
+		case ' ', '\t', '\r', '\n':
+			if trimSpaces {
+				end--
+				continue
+			}
+		}
+		break
+	}
+	if trimSpaces {
+		return strings.TrimSpace(s[:end])
+	}
+	return s[:end]
+}
+
+// stripSegmentGrouping removes leading unquoted subshell/group/negation tokens
+// (`(`, `)`, `{`, `}`, `!`) and unmatched trailing unquoted `)` / `}` closers
+// while preserving balanced or quoted parens (such as `:(literal).env` or
+// quoted commit messages).
+func stripSegmentGrouping(seg string) string {
+	s := strings.TrimSpace(seg)
+	for len(s) > 0 {
+		switch s[0] {
+		case '(', ')', '{', '}', '!':
+			s = strings.TrimSpace(s[1:])
+		default:
+			return stripTrailingUnmatchedClosers(s, true)
+		}
+	}
+	return ""
+}
+
 // tokenizeShellSegment tokenizes a single shell command segment respecting
-// single quotes, double quotes, and backslash escapes.
-func tokenizeShellSegment(seg string) []string {
-	var tokens []string
+// single quotes, double quotes, and backslash escapes, recording whether each
+// token contained any quoting or escaping.
+func tokenizeShellSegment(seg string) []shellToken {
+	var tokens []shellToken
 	var cur strings.Builder
 	inToken := false
+	tokenQuoted := false
 	inSingle := false
 	inDouble := false
 	escaped := false
 
 	flush := func() {
 		if inToken {
-			tokens = append(tokens, cur.String())
+			tokens = append(tokens, shellToken{val: cur.String(), quoted: tokenQuoted})
 			cur.Reset()
 			inToken = false
+			tokenQuoted = false
 		}
 	}
 
@@ -313,22 +983,26 @@ func tokenizeShellSegment(seg string) []string {
 		if escaped {
 			cur.WriteByte(ch)
 			inToken = true
+			tokenQuoted = true
 			escaped = false
 			continue
 		}
 		if ch == '\\' && !inSingle {
 			escaped = true
 			inToken = true
+			tokenQuoted = true
 			continue
 		}
 		if ch == '\'' && !inDouble {
 			inSingle = !inSingle
 			inToken = true
+			tokenQuoted = true
 			continue
 		}
 		if ch == '"' && !inSingle {
 			inDouble = !inDouble
 			inToken = true
+			tokenQuoted = true
 			continue
 		}
 		if !inSingle && !inDouble && (ch == ' ' || ch == '\t') {
@@ -340,6 +1014,72 @@ func tokenizeShellSegment(seg string) []string {
 	}
 	flush()
 	return tokens
+}
+
+func classifyRedirectionToken(tok string) (isRedir bool, needsTarget bool) {
+	if tok == "" {
+		return false, false
+	}
+	j := 0
+	for j < len(tok) && tok[j] >= '0' && tok[j] <= '9' {
+		j++
+	}
+	rest := tok[j:]
+	if rest == "" {
+		return false, false
+	}
+	switch {
+	case strings.HasPrefix(rest, "<<<"):
+		return true, len(rest) == 3
+	case j == 0 && strings.HasPrefix(rest, "&>>"):
+		return true, len(rest) == 3
+	case j == 0 && strings.HasPrefix(rest, "&>"):
+		return true, len(rest) == 2
+	case strings.HasPrefix(rest, ">>"),
+		strings.HasPrefix(rest, "<>"),
+		strings.HasPrefix(rest, ">|"),
+		strings.HasPrefix(rest, ">&"),
+		strings.HasPrefix(rest, "<&"):
+		return true, len(rest) == 2
+	case rest[0] == '>' || rest[0] == '<':
+		return true, len(rest) == 1
+	default:
+		return false, false
+	}
+}
+
+func stripRedirectionTokens(tokens []shellToken) []string {
+	out := make([]string, 0, len(tokens))
+	lastUnquoted := false
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if !tok.quoted {
+			if isRedir, needsTarget := classifyRedirectionToken(tok.val); isRedir {
+				if needsTarget && i+1 < len(tokens) {
+					i++
+				}
+				continue
+			}
+			if len(out) == 0 {
+				v := strings.TrimLeft(tok.val, "(){}! ")
+				if v == "" {
+					continue
+				}
+				tok.val = v
+			}
+		}
+		out = append(out, tok.val)
+		lastUnquoted = !tok.quoted
+	}
+	if len(out) > 0 && lastUnquoted {
+		last := stripTrailingUnmatchedClosers(out[len(out)-1], false)
+		if last == "" {
+			out = out[:len(out)-1]
+		} else {
+			out[len(out)-1] = last
+		}
+	}
+	return out
 }
 
 func isEnvAssignmentToken(tok string) bool {
@@ -375,8 +1115,9 @@ func commandBaseName(raw string) string {
 }
 
 // unwrapCommandTokens strips leading KEY=VAL env assignments and common shell
-// wrapper commands (`env`, `command`, `sudo`, `time`, `noglob`, `nohup`, `nice`).
-func unwrapCommandTokens(tokens []string) (bin string, args []string) {
+// wrapper commands (`env`, `command`, `builtin`, `exec`, `sudo`, `time`,
+// `noglob`, `nohup`, `nice`, `timeout`).
+func unwrapCommandTokens(tokens []string) (bin string, args []string, extraPayloads []string) {
 	i := 0
 	for i < len(tokens) {
 		tok := tokens[i]
@@ -386,21 +1127,33 @@ func unwrapCommandTokens(tokens []string) (bin string, args []string) {
 		}
 		base := commandBaseName(tok)
 		if !shellWrapperBins[base] {
-			return base, tokens[i+1:]
+			return base, tokens[i+1:], extraPayloads
 		}
 		i++
-		// Skip flags on wrapper (e.g. `env -i FOO=1`, `sudo -E`, `nice -n 10`).
 		for i < len(tokens) {
 			if isEnvAssignmentToken(tokens[i]) {
 				i++
 				continue
 			}
+			if tokens[i] == "--" {
+				i++
+				break
+			}
 			if strings.HasPrefix(tokens[i], "-") {
 				flag := tokens[i]
 				i++
-				if (base == "sudo" && (flag == "-u" || flag == "-g")) ||
-					(base == "env" && (flag == "-u" || flag == "-C")) ||
-					(base == "nice" && flag == "-n") {
+				if base == "env" && flag == "-S" {
+					if i < len(tokens) {
+						extraPayloads = append(extraPayloads, tokens[i])
+						i++
+					}
+					continue
+				}
+				if (base == "sudo" && (flag == "-u" || flag == "-g" || flag == "-C" || flag == "-p" || flag == "-h" || flag == "-r" || flag == "-t" || flag == "-U")) ||
+					(base == "env" && (flag == "-u" || flag == "-C" || flag == "--unset" || flag == "--chdir")) ||
+					(base == "nice" && flag == "-n") ||
+					(base == "exec" && flag == "-a") ||
+					(base == "timeout" && (flag == "-s" || flag == "--signal" || flag == "-k" || flag == "--kill-after")) {
 					if i < len(tokens) {
 						i++
 					}
@@ -409,30 +1162,203 @@ func unwrapCommandTokens(tokens []string) (bin string, args []string) {
 			}
 			break
 		}
+		// `timeout` requires a positional duration before the wrapped command.
+		if base == "timeout" && i+1 < len(tokens) {
+			i++
+		}
 	}
-	return "", nil
+	return "", nil, extraPayloads
 }
 
-// parseGitSubcommand extracts the git subcommand and its arguments while
-// skipping git global options (`-C <dir>`, `-c k=v`, `--git-dir=...`, etc.).
-func parseGitSubcommand(args []string) (subcmd string, subArgs []string) {
+func extractSubshellPayload(bin string, args []string) (string, bool) {
+	switch bin {
+	case "cmd":
+		for i := 0; i < len(args); i++ {
+			lower := strings.ToLower(args[i])
+			if lower == "/c" || lower == "/k" {
+				if i+1 < len(args) {
+					return strings.Join(args[i+1:], " "), true
+				}
+				return "", false
+			}
+			if (strings.HasPrefix(lower, "/c") || strings.HasPrefix(lower, "/k")) && len(args[i]) > 2 {
+				rest := append([]string{args[i][2:]}, args[i+1:]...)
+				return strings.Join(rest, " "), true
+			}
+		}
+		return "", false
+
+	case "pwsh", "powershell":
+		for i := 0; i < len(args); i++ {
+			lower := strings.ToLower(args[i])
+			switch lower {
+			case "-c", "-cmd", "-command", "/c", "/command":
+				if i+1 < len(args) {
+					return strings.Join(args[i+1:], " "), true
+				}
+				return "", false
+			case "-file", "-f":
+				return "", false
+			case "-executionpolicy", "-ep", "-workingdirectory", "-wd", "-inputformat", "-outputformat":
+				i++
+			}
+		}
+		return "", false
+
+	default:
+		// POSIX / Unix shells: sh, bash, zsh, dash, ksh, ash, fish.
+		for i := 0; i < len(args); i++ {
+			arg := args[i]
+			if arg == "--" {
+				return "", false
+			}
+			if arg == "-c" || arg == "--command" {
+				if i+1 < len(args) {
+					return args[i+1], true
+				}
+				return "", false
+			}
+			if payload, ok := strings.CutPrefix(arg, "--command="); ok {
+				return payload, true
+			}
+			if arg == "-o" || arg == "+o" {
+				i++
+				continue
+			}
+			if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 && strings.ContainsRune(arg[1:], 'c') {
+				if i+1 < len(args) {
+					return args[i+1], true
+				}
+				return "", false
+			}
+		}
+		return "", false
+	}
+}
+
+func extractShellCommands(cmd string, depth int, out *[]parsedShellCmd) {
+	if depth > maxShellRecursionDepth || len(*out) >= maxParsedShellCommands {
+		return
+	}
+	if strings.TrimSpace(cmd) == "" {
+		return
+	}
+
+	// 1. Recursively inspect command substitutions `$(...)`, `<(...)`, `>(...)`, and backticks.
+	for _, sub := range extractCommandSubstitutions(cmd) {
+		extractShellCommands(sub, depth+1, out)
+		if len(*out) >= maxParsedShellCommands {
+			return
+		}
+	}
+
+	// 2. Split on unquoted command separators and unwrap each command segment.
+	for _, seg := range splitShellSegments(cmd) {
+		if len(*out) >= maxParsedShellCommands {
+			return
+		}
+		cleanedSeg := stripSegmentGrouping(seg)
+		if cleanedSeg == "" {
+			continue
+		}
+		rawToks := tokenizeShellSegment(cleanedSeg)
+		if len(rawToks) == 0 {
+			continue
+		}
+		toks := stripRedirectionTokens(rawToks)
+		if len(toks) == 0 {
+			continue
+		}
+		bin, args, extraPayloads := unwrapCommandTokens(toks)
+		for _, payload := range extraPayloads {
+			extractShellCommands(payload, depth+1, out)
+		}
+		if bin == "" {
+			continue
+		}
+		if subshellExecBins[bin] {
+			if payload, ok := extractSubshellPayload(bin, args); ok {
+				extractShellCommands(payload, depth+1, out)
+			}
+		}
+		pc := parsedShellCmd{bin: bin, rawArgs: args}
+		if bin == "git" {
+			parsed := parseGitSubcommand(args)
+			pc.gitSub = parsed.subcmd
+			pc.gitArgs = parsed.subArgs
+			pc.gitWorkDirs = parsed.workDirs
+			pc.gitConfigPairs = parsed.configPairs
+		}
+		*out = append(*out, pc)
+	}
+}
+
+func parseGuardShellCommands(cmdStr string) []parsedShellCmd {
+	var out []parsedShellCmd
+	extractShellCommands(cmdStr, 0, &out)
+	return out
+}
+
+// parseGitSubcommand extracts the git subcommand, its arguments, sequential
+// `-C <dir>` working directory overrides, and `-c` / `--config-env` pairs.
+func parseGitSubcommand(args []string) parsedGitCmd {
+	var out parsedGitCmd
 	i := 0
 	for i < len(args) {
 		tok := args[i]
 		if tok == "--" {
-			return "", nil
+			return out
 		}
-		if gitGlobalFlagsWithArg[tok] {
-			i += 2
+		switch {
+		case tok == "-C":
+			if i+1 < len(args) {
+				out.workDirs = append(out.workDirs, args[i+1])
+				i += 2
+			} else {
+				i++
+			}
 			continue
-		}
-		if strings.HasPrefix(tok, "-") {
+		case strings.HasPrefix(tok, "-C") && len(tok) > 2:
+			out.workDirs = append(out.workDirs, tok[2:])
 			i++
 			continue
+		case tok == "-c":
+			if i+1 < len(args) {
+				out.configPairs = append(out.configPairs, args[i+1])
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		case strings.HasPrefix(tok, "-c") && len(tok) > 2:
+			out.configPairs = append(out.configPairs, tok[2:])
+			i++
+			continue
+		case tok == "--config-env":
+			if i+1 < len(args) {
+				out.configPairs = append(out.configPairs, args[i+1])
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		case strings.HasPrefix(tok, "--config-env="):
+			out.configPairs = append(out.configPairs, tok[len("--config-env="):])
+			i++
+			continue
+		case gitGlobalFlagsWithArg[tok]:
+			i += 2
+			continue
+		case strings.HasPrefix(tok, "-"):
+			i++
+			continue
+		default:
+			out.subcmd = strings.ToLower(tok)
+			out.subArgs = args[i+1:]
+			return out
 		}
-		return strings.ToLower(tok), args[i+1:]
 	}
-	return "", nil
+	return out
 }
 
 func isForcePushCommand(subcmd string, subArgs []string) bool {
@@ -440,12 +1366,21 @@ func isForcePushCommand(subcmd string, subArgs []string) bool {
 		return false
 	}
 	afterDoubleDash := false
-	for _, arg := range subArgs {
+	for i := 0; i < len(subArgs); i++ {
+		arg := subArgs[i]
 		if !afterDoubleDash && arg == "--" {
 			afterDoubleDash = true
 			continue
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
+			if gitPushFlagsWithArg[arg] {
+				i++
+				continue
+			}
+			if strings.HasPrefix(arg, "-o") && len(arg) > 2 {
+				// Attached push-option value (`-o<value>`), not a short flag cluster.
+				continue
+			}
 			if arg == "-f" || arg == "--force" || arg == "--force-with-lease" ||
 				strings.HasPrefix(arg, "--force-with-lease=") || arg == "--force-if-includes" {
 				return true
@@ -462,6 +1397,164 @@ func isForcePushCommand(subcmd string, subArgs []string) bool {
 		}
 	}
 	return false
+}
+
+func commitShortClusterHasNoVerify(arg string) (hasN bool, consumesNext bool) {
+	for i := 1; i < len(arg); i++ {
+		switch arg[i] {
+		case 'n':
+			hasN = true
+		case 'm', 'F', 'c', 'C', 't':
+			if i == len(arg)-1 {
+				consumesNext = true
+			}
+			return hasN, consumesNext
+		}
+	}
+	return hasN, false
+}
+
+func gitSubcommandFlagTakesArg(subcmd, flag string) bool {
+	switch subcmd {
+	case "commit":
+		return gitCommitFlagsWithArg[flag]
+	case "push":
+		return gitPushFlagsWithArg[flag]
+	case "merge":
+		return gitMergeFlagsWithArg[flag]
+	case "cherry-pick":
+		return gitCherryPickFlagsWithArg[flag]
+	case "am":
+		return gitAmFlagsWithArg[flag]
+	case "rebase":
+		return gitRebaseFlagsWithArg[flag]
+	default:
+		return false
+	}
+}
+
+func isGitHookBypassCommand(sc parsedShellCmd) (bool, string) {
+	if sc.bin != "git" || sc.gitSub == "" {
+		return false, ""
+	}
+	if gitHooksPathBypassSubcmds[sc.gitSub] {
+		for _, pair := range sc.gitConfigPairs {
+			key, _, _ := strings.Cut(pair, "=")
+			if strings.EqualFold(strings.TrimSpace(key), "core.hookspath") {
+				return true, fmt.Sprintf("overriding core.hooksPath is forbidden on git %s (StewardKit hook bypass ban)", sc.gitSub)
+			}
+		}
+	}
+	if !gitNoVerifyBypassSubcmds[sc.gitSub] {
+		return false, ""
+	}
+	for i := 0; i < len(sc.gitArgs); i++ {
+		arg := sc.gitArgs[i]
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if arg == "--no-verify" {
+			return true, fmt.Sprintf("git %s --no-verify is forbidden by StewardKit workflow rules (never bypass git hooks)", sc.gitSub)
+		}
+		if gitSubcommandFlagTakesArg(sc.gitSub, arg) {
+			i++
+			continue
+		}
+		if sc.gitSub == "commit" && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
+			hasN, consumesNext := commitShortClusterHasNoVerify(arg)
+			if hasN {
+				return true, "git commit -n (--no-verify) is forbidden by StewardKit workflow rules (never bypass git hooks)"
+			}
+			if consumesNext {
+				i++
+			}
+		}
+	}
+	return false, ""
+}
+
+func stripGitPathspecMagic(raw string) (cleaned string, anchoredToRoot bool) {
+	if !strings.HasPrefix(raw, ":") {
+		return raw, false
+	}
+	if strings.HasPrefix(raw, ":(") {
+		if closeIdx := strings.IndexByte(raw[2:], ')'); closeIdx >= 0 {
+			magicBody := strings.ToLower(raw[2 : 2+closeIdx])
+			for _, part := range strings.Split(magicBody, ",") {
+				if strings.TrimSpace(part) == "top" {
+					anchoredToRoot = true
+				}
+			}
+			return raw[2+closeIdx+1:], anchoredToRoot
+		}
+		return raw, false
+	}
+	i := 1
+	matched := false
+	for i < len(raw) {
+		switch raw[i] {
+		case '/':
+			anchoredToRoot = true
+			matched = true
+			i++
+		case '!', '^':
+			matched = true
+			i++
+		default:
+			goto done
+		}
+	}
+done:
+	if !matched {
+		return raw, false
+	}
+	if i < len(raw) && raw[i] == ':' {
+		i++
+	}
+	return raw[i:], anchoredToRoot
+}
+
+func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, platform string) string {
+	base := effectiveCwd
+	if base == "" {
+		base = resolvedRoot
+	}
+	for _, rawDir := range workDirs {
+		dir := strings.TrimSpace(rawDir)
+		if dir == "" {
+			continue
+		}
+		expanded, err := config.ExpandUser(dir)
+		if err != nil {
+			expanded = dir
+		}
+		if isWinPlatform(platform) {
+			if fsutil.IsAnchoredPath(expanded) {
+				base = expanded
+			} else if base != "" {
+				base = fsutil.JoinPreservingRaw(base, expanded)
+			} else {
+				base = expanded
+			}
+		} else {
+			if filepath.IsAbs(expanded) {
+				base = expanded
+			} else if base != "" {
+				base = fsutil.JoinPreservingRawSegments(base, fsutil.SplitRawSegmentsOS(expanded))
+			} else {
+				base = expanded
+			}
+		}
+	}
+	if base != "" && (!isWinPlatform(platform) || runtime.GOOS == "windows") {
+		if r, err := fsutil.ResolvePathStrictCycles(base); err == nil {
+			return r
+		}
+	}
+	return base
 }
 
 func extractGitAddPaths(subcmd string, subArgs []string) []string {
@@ -520,11 +1613,12 @@ func isMutatingGitBranch(subArgs []string) bool {
 			case arg == "-d" || arg == "-D" || arg == "--delete" ||
 				arg == "-m" || arg == "-M" || arg == "--move" ||
 				arg == "-c" || arg == "-C" || arg == "--copy" ||
+				arg == "-f" || arg == "--force" ||
 				arg == "-u" || arg == "--set-upstream-to" ||
 				strings.HasPrefix(arg, "--set-upstream-to=") ||
 				arg == "--unset-upstream" || arg == "--edit-description":
 				return true
-			case !strings.HasPrefix(arg, "--") && strings.ContainsAny(arg[1:], "dDmMcCu"):
+			case !strings.HasPrefix(arg, "--") && strings.ContainsAny(arg[1:], "dDmMcCuf"):
 				return true
 			case readOnlyFlags[arg] || strings.HasPrefix(arg, "--sort=") || strings.HasPrefix(arg, "--format=") ||
 				strings.HasPrefix(arg, "--contains=") || strings.HasPrefix(arg, "--merged=") ||
@@ -545,12 +1639,61 @@ func isMutatingGitTag(subArgs []string) bool {
 	if len(subArgs) == 0 {
 		return false
 	}
-	for _, arg := range subArgs {
-		if arg == "-l" || arg == "--list" || arg == "-v" || arg == "--verify" {
-			return false
-		}
+	tagReadOnlyFlagsWithArg := map[string]bool{
+		"--format":      true,
+		"--sort":        true,
+		"--points-at":   true,
+		"--merged":      true,
+		"--no-merged":   true,
+		"--contains":    true,
+		"--no-contains": true,
+		"--color":       true,
+		"--column":      true,
 	}
-	return true
+	hasReadOnlyFlag := false
+	positionalCount := 0
+	for i := 0; i < len(subArgs); i++ {
+		arg := subArgs[i]
+		if arg == "--" {
+			positionalCount += len(subArgs) - i - 1
+			break
+		}
+		if strings.HasPrefix(arg, "-") {
+			switch {
+			case arg == "-a" || arg == "--annotate" ||
+				arg == "-s" || arg == "--sign" || arg == "--no-sign" ||
+				arg == "-u" || arg == "--local-user" || strings.HasPrefix(arg, "--local-user=") ||
+				arg == "-d" || arg == "--delete" ||
+				arg == "-f" || arg == "--force" ||
+				arg == "-m" || arg == "--message" || strings.HasPrefix(arg, "--message=") ||
+				arg == "-F" || arg == "--file" || strings.HasPrefix(arg, "--file=") ||
+				arg == "-e" || arg == "--edit" || arg == "--create-reflog":
+				return true
+			case !strings.HasPrefix(arg, "--") && len(arg) > 1 && strings.ContainsAny(arg[1:], "asudfmFe"):
+				return true
+			case arg == "-l" || arg == "--list" || arg == "-v" || arg == "--verify":
+				hasReadOnlyFlag = true
+			case !strings.HasPrefix(arg, "--") && len(arg) > 1 && strings.ContainsAny(arg[1:], "lv"):
+				hasReadOnlyFlag = true
+			case tagReadOnlyFlagsWithArg[arg]:
+				hasReadOnlyFlag = true
+				i++
+			case strings.HasPrefix(arg, "--format=") || strings.HasPrefix(arg, "--sort=") ||
+				strings.HasPrefix(arg, "--points-at=") || strings.HasPrefix(arg, "--merged=") ||
+				strings.HasPrefix(arg, "--no-merged=") || strings.HasPrefix(arg, "--contains=") ||
+				strings.HasPrefix(arg, "--no-contains="):
+				hasReadOnlyFlag = true
+			case arg == "-n":
+				hasReadOnlyFlag = true
+				if i+1 < len(subArgs) && len(subArgs[i+1]) > 0 && subArgs[i+1][0] >= '0' && subArgs[i+1][0] <= '9' {
+					i++
+				}
+			}
+			continue
+		}
+		positionalCount++
+	}
+	return positionalCount > 0 && !hasReadOnlyFlag
 }
 
 func isMutatingGitStash(subArgs []string) bool {
@@ -559,6 +1702,66 @@ func isMutatingGitStash(subArgs []string) bool {
 	}
 	first := strings.ToLower(subArgs[0])
 	return first != "list" && first != "show"
+}
+
+func isMutatingGitWorktree(subArgs []string) bool {
+	for _, arg := range subArgs {
+		if arg == "--" {
+			return false
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		return strings.ToLower(arg) != "list"
+	}
+	return false
+}
+
+func isMutatingGitSubmodule(subArgs []string) bool {
+	for _, arg := range subArgs {
+		if arg == "--" {
+			return false
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		action := strings.ToLower(arg)
+		return action != "status" && action != "summary"
+	}
+	return false
+}
+
+func isMutatingGitNotes(subArgs []string) bool {
+	for i := 0; i < len(subArgs); i++ {
+		arg := subArgs[i]
+		if arg == "--" {
+			return false
+		}
+		if arg == "--ref" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		action := strings.ToLower(arg)
+		return action != "list" && action != "show"
+	}
+	return false
+}
+
+func isMutatingGitBisect(subArgs []string) bool {
+	for _, arg := range subArgs {
+		if arg == "--" {
+			return false
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		action := strings.ToLower(arg)
+		return action != "log" && action != "view"
+	}
+	return false
 }
 
 func isMutatingGitSubcommand(subcmd string, subArgs []string) bool {
@@ -572,6 +1775,14 @@ func isMutatingGitSubcommand(subcmd string, subArgs []string) bool {
 		return isMutatingGitTag(subArgs)
 	case "stash":
 		return isMutatingGitStash(subArgs)
+	case "worktree":
+		return isMutatingGitWorktree(subArgs)
+	case "submodule":
+		return isMutatingGitSubmodule(subArgs)
+	case "notes":
+		return isMutatingGitNotes(subArgs)
+	case "bisect":
+		return isMutatingGitBisect(subArgs)
 	default:
 		return false
 	}
@@ -664,9 +1875,287 @@ func extractRepoSpecialistDomain(relPath string, cfg *config.Config, caseInsensi
 	return parts[0], true
 }
 
-func evaluatePostToolUse(
+func checkPreToolUseShellHardBans(
+	shellCmds []parsedShellCmd,
+	resolvedRoot, effectiveCwd string,
+	cfg *config.Config,
+	event, platform string,
+) *GuardDecision {
+	// Rule 1 (force_push — ALL sessions): block any force-push command.
+	for _, sc := range shellCmds {
+		if sc.bin == "git" && isForcePushCommand(sc.gitSub, sc.gitArgs) {
+			return denyGuardDecision(
+				cfg.Mode,
+				event,
+				"force_push",
+				"force-push is forbidden by StewardKit workflow rules (never force-push)",
+			)
+		}
+	}
+
+	// Rule 2 (git_hook_bypass — ALL sessions): block --no-verify, commit -n, and core.hooksPath overrides.
+	for _, sc := range shellCmds {
+		if bypass, reason := isGitHookBypassCommand(sc); bypass {
+			return denyGuardDecision(cfg.Mode, event, "git_hook_bypass", reason)
+		}
+	}
+
+	// Rule 3 (blocked_staged_globs — ALL sessions): block `git add` on blocked globs.
+	if len(cfg.Git.BlockedStagedGlobs) > 0 {
+		matcher := gitutil.CompileBlockedStagedGlobs(cfg.Git.BlockedStagedGlobs)
+		for _, sc := range shellCmds {
+			if sc.bin != "git" || sc.gitSub != "add" {
+				continue
+			}
+			gitBase := resolveGitAddBaseDir(resolvedRoot, effectiveCwd, sc.gitWorkDirs, platform)
+			addPaths := extractGitAddPaths(sc.gitSub, sc.gitArgs)
+			var blocked []string
+			for _, rawPath := range addPaths {
+				stripped, anchoredToRoot := stripGitPathspecMagic(rawPath)
+				if stripped == "" {
+					continue
+				}
+				targetBase := gitBase
+				if anchoredToRoot && resolvedRoot != "" {
+					targetBase = resolvedRoot
+				}
+				cand := stripped
+				if rel, inside, _ := resolveTargetRelativeToRepo(resolvedRoot, targetBase, stripped, platform); inside && rel != "" {
+					cand = rel
+				}
+				if matcher.Match(cand) {
+					blocked = append(blocked, prescreens.RedactSecretsInText(rawPath))
+				}
+			}
+			if len(blocked) > 0 {
+				slices.Sort(blocked)
+				return denyGuardDecision(
+					cfg.Mode,
+					event,
+					"blocked_staged_globs",
+					fmt.Sprintf("git add blocked for path(s) matching git.blocked_staged_globs: %s", strings.Join(blocked, ", ")),
+				)
+			}
+		}
+	}
+
+	return nil
+}
+
+func checkPreToolUseFreeze(
 	ctx context.Context,
 	resolvedRoot string,
+	cfg *config.Config,
+	event string,
+	opts GuardOptions,
+) (*GuardDecision, error) {
+	freezeRes, freezeErr := sweepreceipt.ReadFreezeState(ctx, resolvedRoot, sweepreceipt.FreezeOptions{
+		HomeDir:  opts.HomeDir,
+		Config:   cfg,
+		Env:      opts.Env,
+		Platform: opts.Platform,
+		Now:      opts.Now,
+	})
+	if freezeErr != nil {
+		return nil, wrapHooksError(freezeErr, "unable to verify sweep freeze state: %s", prescreens.RedactSecretsInText(freezeErr.Error()))
+	}
+	if freezeRes != nil && freezeRes.Active {
+		return denyGuardDecision(
+			cfg.Mode,
+			event,
+			"active_freeze",
+			"repository is frozen for an active review sweep; edits and git mutations are blocked until you run 'stewardkit sweep-prep --unfreeze'",
+		), nil
+	}
+	return nil, nil
+}
+
+func collectRequiredAllowOnceActions(
+	insideRepoPaths []string,
+	hasMutatingGit, hasMutatingGhPR bool,
+	resolvedRoot string,
+	cfg *config.Config,
+	input GuardInput,
+	opts GuardOptions,
+	caseInsensitive bool,
+) []requiredAllowOnce {
+	if resolvedRoot == "" {
+		return nil
+	}
+	var required []requiredAllowOnce
+
+	// Rule 4 (protected_files — ALL sessions): block unapproved edits to bar.protected_files.
+	if len(insideRepoPaths) > 0 && len(cfg.Bar.ProtectedFiles) > 0 {
+		protectedHits := matchProtectedFiles(insideRepoPaths, cfg.Bar.ProtectedFiles, caseInsensitive, opts.Platform)
+		if len(protectedHits) > 0 {
+			required = append(required, requiredAllowOnce{
+				action: sweepreceipt.AllowActionProtectedFile,
+				rule:   "protected_files",
+				reason: fmt.Sprintf(
+					"unapproved edit to bar.protected_files (%s) blocked; obtain owner approval and run 'stewardkit hooks allow-once --action protected-file --reason \"...\"'",
+					strings.Join(prescreens.RedactStringSlice(protectedHits), ", "),
+				),
+			})
+		}
+	}
+
+	// Rule 5 (Hard Ban #1): Lead never edits repo files or runs mutating git/PR
+	// commands when subagents are active.
+	isLeadSession := strings.TrimSpace(input.AgentType) == ""
+	if isLeadSession && isSubagentsActive(cfg, opts) {
+		if len(insideRepoPaths) > 0 {
+			required = append(required, requiredAllowOnce{
+				action: sweepreceipt.AllowActionLeadEdit,
+				rule:   "hard_ban_1_lead_edit",
+				reason: "Hard Ban #1: Lead session cannot edit repository files while subagents are active; delegate to a matched specialist or grant a single-use exception via 'stewardkit hooks allow-once --action lead-edit --reason \"...\"'",
+			})
+		}
+		if hasMutatingGit || hasMutatingGhPR {
+			required = append(required, requiredAllowOnce{
+				action: sweepreceipt.AllowActionGitMutate,
+				rule:   "hard_ban_1_lead_git",
+				reason: "Hard Ban #1: Lead session cannot run mutating git/PR commands while subagents are active; delegate to a git-workflow specialist or grant a single-use exception via 'stewardkit hooks allow-once --action git-mutate --reason \"...\"'",
+			})
+		}
+	}
+
+	return required
+}
+
+func evaluatePreToolUse(
+	ctx context.Context,
+	resolvedRoot, effectiveCwd string,
+	cfg *config.Config,
+	event string,
+	input GuardInput,
+	opts GuardOptions,
+	caseInsensitive bool,
+) (*GuardDecision, error) {
+	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
+	isFileWrite := fileWriteTools[toolLower]
+	isShell := shellExecTools[toolLower]
+	if !isFileWrite && !isShell {
+		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
+	}
+
+	var insideRepoPaths []string
+	var unresolvableTargets []string
+	if isFileWrite {
+		for _, rawTarget := range extractFileWriteTargets(input.ToolInput) {
+			rel, inside, unresolvable := resolveTargetRelativeToRepo(resolvedRoot, effectiveCwd, rawTarget, opts.Platform)
+			if inside {
+				insideRepoPaths = append(insideRepoPaths, rel)
+			}
+			if unresolvable {
+				unresolvableTargets = append(unresolvableTargets, prescreens.RedactSecretsInText(rawTarget))
+			}
+		}
+	}
+
+	var shellCmds []parsedShellCmd
+	if isShell {
+		shellCmds = parseGuardShellCommands(extractShellCommand(input.ToolInput))
+	}
+
+	if dec := checkPreToolUseShellHardBans(shellCmds, resolvedRoot, effectiveCwd, cfg, event, opts.Platform); dec != nil {
+		return dec, nil
+	}
+
+	hasMutatingGit := false
+	hasMutatingGhPR := false
+	for _, sc := range shellCmds {
+		if sc.bin == "git" && isMutatingGitSubcommand(sc.gitSub, sc.gitArgs) {
+			hasMutatingGit = true
+		}
+		if sc.bin == "gh" && isMutatingGhPRCommand(sc.rawArgs) {
+			hasMutatingGhPR = true
+		}
+	}
+
+	// Active sweep freeze (ALL sessions): block repo writes and mutating git while frozen.
+	if resolvedRoot != "" && (len(insideRepoPaths) > 0 || hasMutatingGit) {
+		if dec, err := checkPreToolUseFreeze(ctx, resolvedRoot, cfg, event, opts); err != nil || dec != nil {
+			return dec, err
+		}
+	}
+
+	// Fail closed on unresolvable file targets (symlink cycles, NUL bytes) BEFORE
+	// consuming any allow-once token so a denied attempt never burns a valid token.
+	if len(unresolvableTargets) > 0 {
+		slices.Sort(unresolvableTargets)
+		return denyGuardDecision(
+			cfg.Mode,
+			event,
+			"invalid_target_path",
+			fmt.Sprintf("file write target cannot be safely resolved (symlink cycle or invalid path): %s", strings.Join(unresolvableTargets, ", ")),
+		), nil
+	}
+
+	// Non-destructive allow-once resolution: collect ALL triggered rules first.
+	// When >1 distinct rules trigger simultaneously (e.g., Lead editing a protected
+	// file requires BOTH protected-file AND lead-edit), require AllowActionAll so a
+	// denied Lead attempt never burns a valid specialist protected-file token.
+	required := collectRequiredAllowOnceActions(
+		insideRepoPaths,
+		hasMutatingGit,
+		hasMutatingGhPR,
+		resolvedRoot,
+		cfg,
+		input,
+		opts,
+		caseInsensitive,
+	)
+
+	allowOnceConsumed := false
+	if len(required) > 0 {
+		allowOpts := sweepreceipt.AllowOnceOptions{
+			HomeDir:  opts.HomeDir,
+			Config:   cfg,
+			Env:      opts.Env,
+			Platform: opts.Platform,
+			Now:      opts.Now,
+		}
+		requestedAction := required[0].action
+		if len(required) > 1 {
+			requestedAction = sweepreceipt.AllowActionAll
+		}
+		res, cerr := sweepreceipt.ConsumeAllowOnce(ctx, resolvedRoot, requestedAction, allowOpts)
+		if cerr != nil {
+			return nil, wrapHooksError(cerr, "unable to inspect allow-once token: %s", prescreens.RedactSecretsInText(cerr.Error()))
+		}
+		if res != nil && res.Consumed {
+			allowOnceConsumed = true
+		} else {
+			if len(required) == 1 {
+				return denyGuardDecision(cfg.Mode, event, required[0].rule, required[0].reason), nil
+			}
+			ruleNames := make([]string, len(required))
+			for i, r := range required {
+				ruleNames[i] = r.rule
+			}
+			return denyGuardDecision(
+				cfg.Mode,
+				event,
+				required[0].rule,
+				fmt.Sprintf(
+					"multiple guards triggered (%s): %s; delegate to a matched specialist or grant a single-use '--action all' exception via 'stewardkit hooks allow-once --action all --reason \"...\"'",
+					strings.Join(ruleNames, ", "),
+					required[0].reason,
+				),
+			), nil
+		}
+	}
+
+	reason := ""
+	if allowOnceConsumed {
+		reason = "allowed via single-use stewardkit hooks allow-once token"
+	}
+	return allowGuardDecision(cfg.Mode, event, reason, "", allowOnceConsumed), nil
+}
+
+func evaluatePostToolUse(
+	ctx context.Context,
+	resolvedRoot, effectiveCwd string,
 	cfg *config.Config,
 	input GuardInput,
 	opts GuardOptions,
@@ -685,8 +2174,8 @@ func evaluatePostToolUse(
 	checkedConfigSync := false
 
 	for _, rawTarget := range targets {
-		relPath, inside := resolveTargetRelativeToRepo(resolvedRoot, rawTarget, opts.Platform)
-		if !inside || relPath == "" {
+		relPath, inside, unresolvable := resolveTargetRelativeToRepo(resolvedRoot, effectiveCwd, rawTarget, opts.Platform)
+		if !inside || unresolvable || relPath == "" {
 			continue
 		}
 
@@ -776,9 +2265,10 @@ func evaluatePostToolUse(
 
 // EvaluateGuard evaluates a Claude Code / harness PreToolUse or PostToolUse
 // payload in pure Go with zero subprocesses on the PreToolUse fast path.
-// Enforces force-push blocking, blocked_staged_globs, active sweep freeze,
-// protected_files, Hard Ban #1 (Lead edit & git/PR mutation bans), and
-// single-use allow-once escape hatches. Honors config.ModeExcluded silently.
+// Enforces force-push blocking, git hook-bypass bans, blocked_staged_globs,
+// active sweep freeze, protected_files, Hard Ban #1 (Lead edit & git/PR
+// mutation bans), and non-destructive single-use allow-once escape hatches.
+// Honors config.ModeExcluded silently with zero subprocesses.
 func EvaluateGuard(
 	ctx context.Context,
 	repoRoot string,
@@ -807,15 +2297,6 @@ func EvaluateGuard(
 		event = GuardEventPreToolUse
 	}
 
-	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
-		return &GuardDecision{
-			OK:       true,
-			Mode:     config.ModeExcluded,
-			Event:    event,
-			Decision: GuardDecisionAllow,
-		}, nil
-	}
-
 	effectiveRoot := strings.TrimSpace(repoRoot)
 	if effectiveRoot == "" {
 		effectiveRoot = strings.TrimSpace(input.Cwd)
@@ -828,11 +2309,12 @@ func EvaluateGuard(
 	}
 
 	var cfg *config.Config
-	var err error
-	if opts.Config != nil {
-		cfg = opts.Config
-	} else if effectiveRoot != "" {
-		cfg, err = loadEffectiveConfig(ctx, effectiveRoot, nil, resolveOpts)
+	if opts.Config == nil && effectiveRoot == "" {
+		cfg = defaultGlobalConfig()
+	} else {
+		var excluded bool
+		var err error
+		ctx, cfg, excluded, err = prepareHookConfig(ctx, effectiveRoot, opts.Config, resolveOpts, true)
 		if err != nil {
 			if event == GuardEventPostToolUse {
 				note := fmt.Sprintf("Config validation failed (%s): %s", config.ConfigFilename, prescreens.RedactSecretsInText(err.Error()))
@@ -840,233 +2322,54 @@ func EvaluateGuard(
 			}
 			return nil, err
 		}
-	} else {
-		cfg = defaultGlobalConfig()
-	}
-
-	if cfg.Mode == config.ModeExcluded {
-		return &GuardDecision{
-			OK:       true,
-			Mode:     config.ModeExcluded,
-			Event:    event,
-			Decision: GuardDecisionAllow,
-		}, nil
-	}
-
-	resolvedRoot := ""
-	if effectiveRoot != "" {
-		expanded, expErr := config.ExpandUser(effectiveRoot)
-		if expErr != nil {
-			expanded = effectiveRoot
+		if excluded {
+			return &GuardDecision{
+				OK:       true,
+				Mode:     config.ModeExcluded,
+				Event:    event,
+				Decision: GuardDecisionAllow,
+			}, nil
 		}
-		if r, rerr := fsutil.ResolveDirStrictCycles(expanded); rerr == nil {
-			resolvedRoot = r
+	}
+
+	initialRoot := ""
+	if effectiveRoot != "" {
+		if r, rerr := resolveHookRepoRoot(effectiveRoot); rerr == nil {
+			initialRoot = r
 		} else {
-			resolvedRoot = filepath.Clean(expanded)
+			expanded, expErr := config.ExpandUser(effectiveRoot)
+			if expErr != nil {
+				expanded = effectiveRoot
+			}
+			initialRoot = filepath.Clean(expanded)
+		}
+	}
+
+	resolvedRoot := initialRoot
+	if cfg.Mode == config.ModeGlobal && resolvedRoot != "" {
+		if gitRoot := findGitRootPureFS(resolvedRoot); gitRoot != "" {
+			resolvedRoot = gitRoot
+		}
+	}
+
+	effectiveCwd := initialRoot
+	if rawCwd := strings.TrimSpace(input.Cwd); rawCwd != "" {
+		expandedCwd, expErr := config.ExpandUser(rawCwd)
+		if expErr != nil {
+			expandedCwd = rawCwd
+		}
+		if r, rerr := fsutil.ResolvePathStrictCycles(expandedCwd); rerr == nil {
+			effectiveCwd = r
+		} else {
+			effectiveCwd = filepath.Clean(expandedCwd)
 		}
 	}
 
 	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
 
 	if event == GuardEventPostToolUse {
-		return evaluatePostToolUse(ctx, resolvedRoot, cfg, input, opts, caseInsensitive), nil
+		return evaluatePostToolUse(ctx, resolvedRoot, effectiveCwd, cfg, input, opts, caseInsensitive), nil
 	}
 
-	// PreToolUse pure-Go fast path (zero subprocess spawns).
-	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
-	isFileWrite := fileWriteTools[toolLower]
-	isShell := shellExecTools[toolLower]
-	if !isFileWrite && !isShell {
-		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
-	}
-
-	var insideRepoPaths []string
-	if isFileWrite {
-		for _, rawTarget := range extractFileWriteTargets(input.ToolInput) {
-			if rel, inside := resolveTargetRelativeToRepo(resolvedRoot, rawTarget, opts.Platform); inside {
-				insideRepoPaths = append(insideRepoPaths, rel)
-			}
-		}
-	}
-
-	type parsedShellCmd struct {
-		bin     string
-		gitSub  string
-		gitArgs []string
-		rawArgs []string
-	}
-	var shellCmds []parsedShellCmd
-	if isShell {
-		cmdStr := extractShellCommand(input.ToolInput)
-		for _, seg := range splitShellSegments(cmdStr) {
-			toks := tokenizeShellSegment(seg)
-			if len(toks) == 0 {
-				continue
-			}
-			bin, args := unwrapCommandTokens(toks)
-			if bin == "" {
-				continue
-			}
-			pc := parsedShellCmd{bin: bin, rawArgs: args}
-			if bin == "git" {
-				pc.gitSub, pc.gitArgs = parseGitSubcommand(args)
-			}
-			shellCmds = append(shellCmds, pc)
-		}
-	}
-
-	// Rule 1 (force_push — ALL sessions): block any force-push command.
-	for _, sc := range shellCmds {
-		if sc.bin == "git" && isForcePushCommand(sc.gitSub, sc.gitArgs) {
-			return denyGuardDecision(
-				cfg.Mode,
-				event,
-				"force_push",
-				"force-push is forbidden by StewardKit workflow rules (never force-push)",
-			), nil
-		}
-	}
-
-	// Rule 2 (blocked_staged_globs — ALL sessions): block `git add` on blocked globs.
-	if len(cfg.Git.BlockedStagedGlobs) > 0 {
-		for _, sc := range shellCmds {
-			if sc.bin != "git" || sc.gitSub != "add" {
-				continue
-			}
-			addPaths := extractGitAddPaths(sc.gitSub, sc.gitArgs)
-			var blocked []string
-			for _, rawPath := range addPaths {
-				cand := rawPath
-				if rel, inside := resolveTargetRelativeToRepo(resolvedRoot, rawPath, opts.Platform); inside && rel != "" {
-					cand = rel
-				}
-				if gitutil.MatchesBlockedStagedGlob(cand, cfg.Git.BlockedStagedGlobs) {
-					blocked = append(blocked, prescreens.RedactSecretsInText(rawPath))
-				}
-			}
-			if len(blocked) > 0 {
-				slices.Sort(blocked)
-				return denyGuardDecision(
-					cfg.Mode,
-					event,
-					"blocked_staged_globs",
-					fmt.Sprintf("git add blocked for path(s) matching git.blocked_staged_globs: %s", strings.Join(blocked, ", ")),
-				), nil
-			}
-		}
-	}
-
-	hasMutatingGit := false
-	hasMutatingGhPR := false
-	for _, sc := range shellCmds {
-		if sc.bin == "git" && isMutatingGitSubcommand(sc.gitSub, sc.gitArgs) {
-			hasMutatingGit = true
-		}
-		if sc.bin == "gh" && isMutatingGhPRCommand(sc.rawArgs) {
-			hasMutatingGhPR = true
-		}
-	}
-
-	// Rule 3 (active_freeze — ALL sessions): block repo writes and mutating git while frozen.
-	if resolvedRoot != "" && (len(insideRepoPaths) > 0 || hasMutatingGit) {
-		freezeRes, freezeErr := sweepreceipt.ReadFreezeState(ctx, resolvedRoot, sweepreceipt.FreezeOptions{
-			HomeDir:  opts.HomeDir,
-			Config:   cfg,
-			Env:      opts.Env,
-			Platform: opts.Platform,
-			Now:      opts.Now,
-		})
-		if freezeErr != nil {
-			return nil, wrapHooksError(freezeErr, "unable to verify sweep freeze state: %s", prescreens.RedactSecretsInText(freezeErr.Error()))
-		}
-		if freezeRes != nil && freezeRes.Active {
-			return denyGuardDecision(
-				cfg.Mode,
-				event,
-				"active_freeze",
-				"repository is frozen for an active review sweep; edits and git mutations are blocked until you run 'stewardkit sweep-prep --unfreeze'",
-			), nil
-		}
-	}
-
-	allowOpts := sweepreceipt.AllowOnceOptions{
-		HomeDir:  opts.HomeDir,
-		Config:   cfg,
-		Env:      opts.Env,
-		Platform: opts.Platform,
-		Now:      opts.Now,
-	}
-	allowOnceConsumed := false
-	consumedAllAction := false
-
-	// Rule 4 (protected_files — ALL sessions): block unapproved edits to bar.protected_files.
-	if resolvedRoot != "" && len(insideRepoPaths) > 0 && len(cfg.Bar.ProtectedFiles) > 0 {
-		protectedHits := matchProtectedFiles(insideRepoPaths, cfg.Bar.ProtectedFiles, caseInsensitive, opts.Platform)
-		if len(protectedHits) > 0 {
-			res, cerr := sweepreceipt.ConsumeAllowOnce(ctx, resolvedRoot, sweepreceipt.AllowActionProtectedFile, allowOpts)
-			if cerr != nil {
-				return nil, wrapHooksError(cerr, "unable to inspect allow-once token: %s", prescreens.RedactSecretsInText(cerr.Error()))
-			}
-			if res != nil && res.Consumed {
-				allowOnceConsumed = true
-				if res.Token != nil && res.Token.Action == sweepreceipt.AllowActionAll {
-					consumedAllAction = true
-				}
-			} else {
-				return denyGuardDecision(
-					cfg.Mode,
-					event,
-					"protected_files",
-					fmt.Sprintf(
-						"unapproved edit to bar.protected_files (%s) blocked; obtain owner approval and run 'stewardkit hooks allow-once --action protected-file --reason \"...\"'",
-						strings.Join(prescreens.RedactStringSlice(protectedHits), ", "),
-					),
-				), nil
-			}
-		}
-	}
-
-	// Rule 5 (Hard Ban #1): Lead never edits repo files or runs mutating git/PR
-	// commands when subagents are active.
-	isLeadSession := strings.TrimSpace(input.AgentType) == ""
-	if resolvedRoot != "" && isLeadSession && isSubagentsActive(cfg, opts) {
-		if len(insideRepoPaths) > 0 && !consumedAllAction {
-			res, cerr := sweepreceipt.ConsumeAllowOnce(ctx, resolvedRoot, sweepreceipt.AllowActionLeadEdit, allowOpts)
-			if cerr != nil {
-				return nil, wrapHooksError(cerr, "unable to inspect allow-once token: %s", prescreens.RedactSecretsInText(cerr.Error()))
-			}
-			if res != nil && res.Consumed {
-				allowOnceConsumed = true
-			} else {
-				return denyGuardDecision(
-					cfg.Mode,
-					event,
-					"hard_ban_1_lead_edit",
-					"Hard Ban #1: Lead session cannot edit repository files while subagents are active; delegate to a matched specialist or grant a single-use exception via 'stewardkit hooks allow-once --action lead-edit --reason \"...\"'",
-				), nil
-			}
-		}
-		if (hasMutatingGit || hasMutatingGhPR) && !consumedAllAction {
-			res, cerr := sweepreceipt.ConsumeAllowOnce(ctx, resolvedRoot, sweepreceipt.AllowActionGitMutate, allowOpts)
-			if cerr != nil {
-				return nil, wrapHooksError(cerr, "unable to inspect allow-once token: %s", prescreens.RedactSecretsInText(cerr.Error()))
-			}
-			if res != nil && res.Consumed {
-				allowOnceConsumed = true
-			} else {
-				return denyGuardDecision(
-					cfg.Mode,
-					event,
-					"hard_ban_1_lead_git",
-					"Hard Ban #1: Lead session cannot run mutating git/PR commands while subagents are active; delegate to a git-workflow specialist or grant a single-use exception via 'stewardkit hooks allow-once --action git-mutate --reason \"...\"'",
-				), nil
-			}
-		}
-	}
-
-	reason := ""
-	if allowOnceConsumed {
-		reason = "allowed via single-use stewardkit hooks allow-once token"
-	}
-	return allowGuardDecision(cfg.Mode, event, reason, "", allowOnceConsumed), nil
+	return evaluatePreToolUse(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, caseInsensitive)
 }

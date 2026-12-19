@@ -61,13 +61,16 @@ func (s FreezeState) MarshalJSON() ([]byte, error) {
 
 // FreezeOptions configures AcquireFreeze, ReleaseFreeze, and ReadFreezeState.
 type FreezeOptions struct {
-	BaseRef  string            `json:"base_ref,omitempty"`
-	Reason   string            `json:"reason,omitempty"`
-	HomeDir  string            `json:"home_dir,omitempty"`
-	Config   *config.Config    `json:"-"`
-	Env      map[string]string `json:"-"`
-	Platform string            `json:"-"`
-	Now      func() time.Time  `json:"-"`
+	BaseRef           string            `json:"base_ref,omitempty"`
+	Branch            string            `json:"branch,omitempty"`
+	HeadSHA           string            `json:"head_sha,omitempty"`
+	NonExemptTreeHash string            `json:"non_exempt_tree_hash,omitempty"`
+	Reason            string            `json:"reason,omitempty"`
+	HomeDir           string            `json:"home_dir,omitempty"`
+	Config            *config.Config    `json:"-"`
+	Env               map[string]string `json:"-"`
+	Platform          string            `json:"-"`
+	Now               func() time.Time  `json:"-"`
 }
 
 // RedactedCopy returns a non-mutating copy of FreezeOptions with defense-in-depth
@@ -77,13 +80,16 @@ func (o *FreezeOptions) RedactedCopy() FreezeOptions {
 		return FreezeOptions{}
 	}
 	return FreezeOptions{
-		BaseRef:  prescreens.RedactSecretsInText(o.BaseRef),
-		Reason:   prescreens.RedactSecretsInText(o.Reason),
-		HomeDir:  prescreens.RedactSecretsInText(o.HomeDir),
-		Config:   o.Config,
-		Env:      o.Env,
-		Platform: o.Platform,
-		Now:      o.Now,
+		BaseRef:           prescreens.RedactSecretsInText(o.BaseRef),
+		Branch:            prescreens.RedactSecretsInText(o.Branch),
+		HeadSHA:           prescreens.RedactSecretsInText(o.HeadSHA),
+		NonExemptTreeHash: prescreens.RedactSecretsInText(o.NonExemptTreeHash),
+		Reason:            prescreens.RedactSecretsInText(o.Reason),
+		HomeDir:           prescreens.RedactSecretsInText(o.HomeDir),
+		Config:            o.Config,
+		Env:               o.Env,
+		Platform:          o.Platform,
+		Now:               o.Now,
 	}
 }
 
@@ -133,31 +139,20 @@ func (r FreezeResult) MarshalJSON() ([]byte, error) {
 	return prescreens.MarshalJSONNoEscape(freezeResultAlias(r.RedactedCopy()))
 }
 
-// AcquireFreeze computes live branch/HEAD/non_exempt_tree_hash state and
-// atomically writes the external freeze lockfile (`active_freeze.json`) inside
-// the zero-footprint external sweep store. Rejects config.ModeExcluded fail-closed.
+// AcquireFreeze computes live branch/HEAD/non_exempt_tree_hash state (or uses
+// validated caller-supplied pre-resolved HeadSHA, NonExemptTreeHash, and Branch
+// with zero git subprocesses) and atomically writes the external freeze lockfile
+// (`active_freeze.json`) inside the zero-footprint external sweep store.
+// Rejects config.ModeExcluded fail-closed.
 func AcquireFreeze(ctx context.Context, repoRoot string, opts FreezeOptions) (*FreezeResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
-		return nil, newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
 	resolveOpts := config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	}
-	cfg, err := loadEffectiveConfig(ctx, repoRoot, opts.Config, resolveOpts)
+	ctx, cfg, err := prepareMutatingReceiptConfig(ctx, repoRoot, opts.Config, resolveOpts, opts.HeadSHA != "" || opts.NonExemptTreeHash != "")
 	if err != nil {
 		return nil, err
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return nil, newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
 	}
 
 	expandedRepo, err := config.ExpandUser(repoRoot)
@@ -169,13 +164,35 @@ func AcquireFreeze(ctx context.Context, repoRoot string, opts FreezeOptions) (*F
 		return nil, wrapReceiptError(err, "unable to resolve repository root: %v", err)
 	}
 
-	_, resolvedHead, treeHash, _, err := computeLiveGitHash(ctx, resolvedRepo, opts.BaseRef, "", cfg)
-	if err != nil {
-		return nil, err
-	}
-	branch, err := gitutil.CurrentBranch(ctx, resolvedRepo)
-	if err != nil {
-		return nil, wrapReceiptError(err, "unable to determine current branch: %s", prescreens.SanitizeSubprocessErrorText(err.Error()))
+	var (
+		resolvedHead string
+		treeHash     string
+		branch       string
+	)
+	if opts.HeadSHA != "" || opts.NonExemptTreeHash != "" {
+		resolvedHead = strings.TrimSpace(opts.HeadSHA)
+		if !oidHexRE.MatchString(resolvedHead) {
+			return nil, newReceiptError("invalid pre-resolved head_sha OID %q", prescreens.RedactSecretsInText(resolvedHead))
+		}
+		treeHash = strings.TrimSpace(opts.NonExemptTreeHash)
+		if err := validateTreeHash(treeHash); err != nil {
+			return nil, err
+		}
+		branch = strings.TrimSpace(opts.Branch)
+		if branch != "" {
+			if err := gitutil.ValidateGitRef(branch); err != nil {
+				return nil, wrapReceiptError(err, "invalid pre-resolved branch: %s", prescreens.RedactSecretsInText(err.Error()))
+			}
+		}
+	} else {
+		_, resolvedHead, treeHash, _, err = computeLiveGitHash(ctx, resolvedRepo, opts.BaseRef, "", cfg)
+		if err != nil {
+			return nil, err
+		}
+		branch, err = gitutil.CurrentBranch(ctx, resolvedRepo)
+		if err != nil {
+			return nil, wrapReceiptError(err, "unable to determine current branch: %s", prescreens.SanitizeSubprocessErrorText(err.Error()))
+		}
 	}
 
 	loc, err := resolveStoreLocation(resolvedRepo, resolveOpts)
@@ -215,27 +232,14 @@ func AcquireFreeze(ctx context.Context, repoRoot string, opts FreezeOptions) (*F
 // inside the verified os.Root external sweep store. Rejects config.ModeExcluded
 // fail-closed.
 func ReleaseFreeze(ctx context.Context, repoRoot string, opts FreezeOptions) (*FreezeResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
-		return nil, newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
 	resolveOpts := config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	}
-	cfg, err := loadEffectiveConfig(ctx, repoRoot, opts.Config, resolveOpts)
+	_, cfg, err := prepareMutatingReceiptConfig(ctx, repoRoot, opts.Config, resolveOpts, true)
 	if err != nil {
 		return nil, err
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return nil, newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
 	}
 
 	loc, err := resolveStoreLocation(repoRoot, resolveOpts)
@@ -264,31 +268,16 @@ func ReleaseFreeze(ctx context.Context, repoRoot string, opts FreezeOptions) (*F
 // (`active_freeze.json`) if present. Honors config.ModeExcluded zero-footprint
 // exclusion by returning Action="excluded", Active=false without disk I/O.
 func ReadFreezeState(ctx context.Context, repoRoot string, opts FreezeOptions) (*FreezeResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
-		return &FreezeResult{
-			OK:     true,
-			Mode:   config.ModeExcluded,
-			Active: false,
-			Action: FreezeActionExcluded,
-		}, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
 	resolveOpts := config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	}
-	cfg, err := loadEffectiveConfig(ctx, repoRoot, opts.Config, resolveOpts)
+	_, cfg, excluded, err := prepareReceiptConfig(ctx, repoRoot, opts.Config, resolveOpts, true)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Mode == config.ModeExcluded {
+	if excluded {
 		return &FreezeResult{
 			OK:     true,
 			Mode:   config.ModeExcluded,

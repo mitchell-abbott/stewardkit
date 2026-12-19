@@ -158,27 +158,14 @@ func (r AllowOnceResult) MarshalJSON() ([]byte, error) {
 // Rejects config.ModeExcluded fail-closed and requires a non-empty Reason,
 // valid Action, and valid TTL (0 defaults to 10m; must be > 0 and <= 60m).
 func GrantAllowOnce(ctx context.Context, repoRoot string, opts AllowOnceOptions) (*AllowOnceResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
-		return nil, newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
 	resolveOpts := config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	}
-	cfg, err := loadEffectiveConfig(ctx, repoRoot, opts.Config, resolveOpts)
+	_, cfg, err := prepareMutatingReceiptConfig(ctx, repoRoot, opts.Config, resolveOpts, true)
 	if err != nil {
 		return nil, err
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return nil, newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
 	}
 
 	reason := strings.TrimSpace(opts.Reason)
@@ -243,30 +230,16 @@ func GrantAllowOnce(ctx context.Context, repoRoot string, opts AllowOnceOptions)
 // if present, unexpired, and matching action (or AllowActionAll). Removes
 // expired stale tokens automatically. Honors config.ModeExcluded without I/O.
 func ConsumeAllowOnce(ctx context.Context, repoRoot string, action string, opts AllowOnceOptions) (*AllowOnceResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
-		return &AllowOnceResult{
-			OK:       true,
-			Mode:     config.ModeExcluded,
-			Consumed: false,
-		}, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
 	resolveOpts := config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	}
-	cfg, err := loadEffectiveConfig(ctx, repoRoot, opts.Config, resolveOpts)
+	_, cfg, excluded, err := prepareReceiptConfig(ctx, repoRoot, opts.Config, resolveOpts, true)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Mode == config.ModeExcluded {
+	if excluded {
 		return &AllowOnceResult{
 			OK:       true,
 			Mode:     config.ModeExcluded,
@@ -287,26 +260,18 @@ func ConsumeAllowOnce(ctx context.Context, repoRoot string, action string, opts 
 	if err != nil {
 		return nil, err
 	}
-	expectedPath := filepath.Join(loc.storeDir, allowOnceFileName)
 
-	sweepsRoot, sweepsAbs, err := fsutil.OpenVerifiedSegmentsInRoot(
-		loc.stateBase,
-		[]string{"stewardkit", "repos", loc.repoID, "sweeps"},
-	)
+	sweepsRoot, sweepsAbs, exists, err := openSweepsStore(loc)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return &AllowOnceResult{
-				OK:        true,
-				Mode:      cfg.Mode,
-				Consumed:  false,
-				TokenPath: expectedPath,
-			}, nil
-		}
-		return nil, wrapReceiptError(
-			err,
-			"unable to open sweep receipt store: %s",
-			prescreens.RedactSecretsInText(err.Error()),
-		)
+		return nil, err
+	}
+	if !exists {
+		return &AllowOnceResult{
+			OK:        true,
+			Mode:      cfg.Mode,
+			Consumed:  false,
+			TokenPath: filepath.Join(sweepsAbs, allowOnceFileName),
+		}, nil
 	}
 	defer sweepsRoot.Close()
 

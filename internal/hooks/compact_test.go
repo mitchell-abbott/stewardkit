@@ -1,0 +1,358 @@
+package hooks
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
+)
+
+func TestHooksCompactReminderHardeningRegressions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("HookSpecificOutputEnvelopeRedactionAndModeExcluded", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, repo, "checkout", "-b", "feat/hso-envelope")
+		writeTestFile(t, filepath.Join(repo, "service.go"), "package main\nfunc svc() {}\n", 0o644)
+		writeTestFile(
+			t,
+			filepath.Join(repo, "docs", "findings.md"),
+			"# Findings\n\n## Current Branch\n\n| Branch | Status |\n|---|---|\n| `feat/hso-envelope` | In progress |\n\n## Active Findings\n\n| ID | Triage | Bar | Status | Summary |\n|---|---|---|---|---|\n| F-1 | Keep | Bug | Open | Open test finding |\n",
+			0o644,
+		)
+		runTestGit(t, repo, "add", ".")
+		runTestGit(t, repo, "commit", "-m", "add service and open finding")
+
+		// Record and stamp a clean sweep receipt to also exercise the PreResolvedGit path.
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		headSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+		treeHash, zeroChange, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, repo, "main", headSHA, cfg)
+		if err != nil || zeroChange {
+			t.Fatalf("ComputeNonExemptTreeHash = (%q, %v, %v)", treeHash, zeroChange, err)
+		}
+		if _, err := sweepreceipt.RecordPendingReceipt(
+			repo,
+			"main",
+			headSHA,
+			treeHash,
+			false,
+			[]string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage},
+			cfg,
+			config.ResolveOptions{HomeDir: home, Env: env},
+		); err != nil {
+			t.Fatalf("RecordPendingReceipt: %v", err)
+		}
+		if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+			BaseRef:     "main",
+			Pass:        sweepreceipt.PassCodeReview,
+			AgentID:     "reviewer-1",
+			LoadedSkill: "go-reviewer",
+			Findings:    0,
+			HomeDir:     home,
+			Env:         env,
+		}); err != nil {
+			t.Fatalf("StampPass(code-review): %v", err)
+		}
+		if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+			BaseRef:     "main",
+			Pass:        sweepreceipt.PassTriage,
+			AgentID:     "triager-1",
+			LoadedSkill: "triage-specialist",
+			Findings:    0,
+			HomeDir:     home,
+			Env:         env,
+		}); err != nil {
+			t.Fatalf("StampPass(triage): %v", err)
+		}
+
+		for _, tc := range []struct {
+			inputEvent string
+			wantEvent  string
+		}{
+			{inputEvent: "", wantEvent: GuardEventPreCompact},
+			{inputEvent: GuardEventPreCompact, wantEvent: GuardEventPreCompact},
+			{inputEvent: GuardEventSessionStart, wantEvent: GuardEventSessionStart},
+		} {
+			rem, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+				Event:   tc.inputEvent,
+				BaseRef: "main",
+				HomeDir: home,
+				Env:     env,
+			})
+			if err != nil {
+				t.Fatalf("BuildCompactReminder(event=%q): %v", tc.inputEvent, err)
+			}
+			if !rem.OK || rem.ReceiptStatus != ReceiptStatusVerified || rem.OpenFindingsCount != 1 {
+				t.Fatalf("BuildCompactReminder(event=%q) state = %+v, want verified receipt and 1 open finding", tc.inputEvent, rem)
+			}
+			if rem.HookSpecificOutput == nil {
+				t.Fatalf("BuildCompactReminder(event=%q): expected non-nil HookSpecificOutput", tc.inputEvent)
+			}
+			if rem.HookSpecificOutput.HookEventName != tc.wantEvent {
+				t.Errorf("HookSpecificOutput.HookEventName = %q, want %q", rem.HookSpecificOutput.HookEventName, tc.wantEvent)
+			}
+			if rem.HookSpecificOutput.AdditionalContext != rem.ReminderMarkdown || rem.AdditionalContext != rem.ReminderMarkdown {
+				t.Errorf("AdditionalContext mismatch across top-level and HookSpecificOutput")
+			}
+
+			raw, err := json.Marshal(rem)
+			if err != nil {
+				t.Fatalf("json.Marshal(rem): %v", err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("json.Unmarshal(rem): %v", err)
+			}
+			hso, ok := decoded["hookSpecificOutput"].(map[string]any)
+			if !ok {
+				t.Fatalf("JSON missing hookSpecificOutput object: %s", string(raw))
+			}
+			if hso["hookEventName"] != tc.wantEvent {
+				t.Errorf("JSON hookSpecificOutput.hookEventName = %v, want %q", hso["hookEventName"], tc.wantEvent)
+			}
+			if hso["additionalContext"] != rem.ReminderMarkdown {
+				t.Errorf("JSON hookSpecificOutput.additionalContext did not match reminder_markdown")
+			}
+			if decoded["additionalContext"] != rem.ReminderMarkdown || decoded["reminder_markdown"] != rem.ReminderMarkdown {
+				t.Errorf("JSON top-level additionalContext/reminder_markdown not retained")
+			}
+		}
+
+		// Secret redaction in RedactedCopy() and MarshalJSON() including inside HookSpecificOutput.
+		secretToken := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		orig := &CompactReminderResult{
+			OK:                true,
+			Mode:              config.ModeProject,
+			Event:             GuardEventPreCompact,
+			Branch:            "feat/" + secretToken,
+			RequiredReads:     []string{"skills/" + secretToken},
+			ReminderMarkdown:  "reminder <tag> & " + secretToken,
+			AdditionalContext: "context " + secretToken,
+			HookSpecificOutput: &ClaudeHookSpecificOutput{
+				HookEventName:            GuardEventPreCompact + "-" + secretToken,
+				PermissionDecisionReason: "reason " + secretToken,
+				AdditionalContext:        "hook-ctx <tag>& " + secretToken,
+			},
+		}
+		redacted := orig.RedactedCopy()
+		if redacted.HookSpecificOutput == nil || redacted.HookSpecificOutput == orig.HookSpecificOutput {
+			t.Fatalf("RedactedCopy must return a deep copy of HookSpecificOutput")
+		}
+		if !strings.Contains(orig.HookSpecificOutput.AdditionalContext, secretToken) {
+			t.Fatalf("RedactedCopy must not mutate original HookSpecificOutput")
+		}
+		for label, val := range map[string]string{
+			"Branch":                    redacted.Branch,
+			"ReminderMarkdown":          redacted.ReminderMarkdown,
+			"AdditionalContext":         redacted.AdditionalContext,
+			"HSO.HookEventName":         redacted.HookSpecificOutput.HookEventName,
+			"HSO.PermissionReason":      redacted.HookSpecificOutput.PermissionDecisionReason,
+			"HSO.AdditionalContext":     redacted.HookSpecificOutput.AdditionalContext,
+			"RequiredReads[0]":          redacted.RequiredReads[0],
+		} {
+			if strings.Contains(val, secretToken) {
+				t.Errorf("RedactedCopy leaked secret token in %s: %q", label, val)
+			}
+			if !strings.Contains(val, "REDACTED") {
+				t.Errorf("RedactedCopy missing REDACTED marker in %s: %q", label, val)
+			}
+		}
+
+		rawSec, err := orig.MarshalJSON()
+		if err != nil {
+			t.Fatalf("MarshalJSON(secret): %v", err)
+		}
+		secStr := string(rawSec)
+		if strings.Contains(secStr, secretToken) {
+			t.Fatalf("MarshalJSON leaked secret token: %s", secStr)
+		}
+		for _, esc := range []string{`\u003c`, `\u003e`, `\u0026`} {
+			if strings.Contains(secStr, esc) {
+				t.Errorf("MarshalJSON HTML-escaped output (%s) in %s", esc, secStr)
+			}
+		}
+
+		// ModeExcluded must keep HookSpecificOutput nil and omit it in JSON.
+		remExcl, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventPreCompact,
+			Config:  excludedConfig(),
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(ModeExcluded): %v", err)
+		}
+		if !remExcl.OK || remExcl.Mode != config.ModeExcluded || remExcl.HookSpecificOutput != nil {
+			t.Fatalf("ModeExcluded result = %+v, want nil HookSpecificOutput", remExcl)
+		}
+		rawExcl, err := json.Marshal(remExcl)
+		if err != nil {
+			t.Fatalf("json.Marshal(remExcl): %v", err)
+		}
+		var exclMap map[string]any
+		if err := json.Unmarshal(rawExcl, &exclMap); err != nil {
+			t.Fatalf("json.Unmarshal(remExcl): %v", err)
+		}
+		if _, exists := exclMap["hookSpecificOutput"]; exists {
+			t.Errorf("ModeExcluded JSON must omit hookSpecificOutput: %s", string(rawExcl))
+		}
+	})
+
+	t.Run("UntrustedBranchAndEventSanitizationAndDynamicBacktickFencing", func(t *testing.T) {
+		t.Parallel()
+		// 1. Backtick-bearing branch name: feat/`injected`
+		btRepo, btHome, btEnv := initTestGitRepo(t, minimalProjectTOML)
+		btBranch := "feat/`injected`"
+		runTestGit(t, btRepo, "checkout", "-b", btBranch)
+
+		btRem, err := BuildCompactReminder(ctx, btRepo, CompactReminderOptions{
+			Event:   GuardEventPreCompact,
+			BaseRef: "main",
+			HomeDir: btHome,
+			Env:     btEnv,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(backtick branch): %v", err)
+		}
+		if btRem.HookSpecificOutput == nil {
+			t.Fatalf("expected non-nil HookSpecificOutput for backtick branch")
+		}
+		wantFenced := "branch `` feat/`injected` `` @"
+		if !strings.Contains(btRem.ReminderMarkdown, wantFenced) {
+			t.Errorf("ReminderMarkdown missing dynamically fenced branch %q:\n%s", wantFenced, btRem.ReminderMarkdown)
+		}
+		if !strings.Contains(btRem.HookSpecificOutput.AdditionalContext, wantFenced) {
+			t.Errorf("HookSpecificOutput.AdditionalContext missing dynamically fenced branch %q:\n%s", wantFenced, btRem.HookSpecificOutput.AdditionalContext)
+		}
+		if strings.Contains(btRem.ReminderMarkdown, "branch `feat/`injected``") {
+			t.Errorf("ReminderMarkdown broke out of single-backtick code span:\n%s", btRem.ReminderMarkdown)
+		}
+		if btRem.ReceiptStatus != ReceiptStatusZeroChange {
+			t.Errorf("backtick branch with zero diff ReceiptStatus = %q, want %q", btRem.ReceiptStatus, ReceiptStatusZeroChange)
+		}
+
+		// 2. Unicode BiDi (RLO U+202E) branch name + tainted event with ANSI/newline/BiDi.
+		bidiRepo, bidiHome, bidiEnv := initTestGitRepo(t, minimalProjectTOML)
+		bidiBranch := "feat/rlo-\u202e-spoof"
+		runTestGit(t, bidiRepo, "checkout", "-b", bidiBranch)
+
+		bidiRem, err := BuildCompactReminder(ctx, bidiRepo, CompactReminderOptions{
+			Event:   "PreCompact\x1b[31m\n## Evil\u202e",
+			BaseRef: "main",
+			HomeDir: bidiHome,
+			Env:     bidiEnv,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(BiDi branch): %v", err)
+		}
+		if bidiRem.HookSpecificOutput == nil {
+			t.Fatalf("expected non-nil HookSpecificOutput for BiDi branch")
+		}
+		for label, text := range map[string]string{
+			"ReminderMarkdown":      bidiRem.ReminderMarkdown,
+			"AdditionalContext":     bidiRem.AdditionalContext,
+			"HSO.AdditionalContext": bidiRem.HookSpecificOutput.AdditionalContext,
+			"Event":                 bidiRem.Event,
+			"HSO.HookEventName":     bidiRem.HookSpecificOutput.HookEventName,
+		} {
+			if strings.ContainsRune(text, '\u202e') {
+				t.Errorf("%s leaked Unicode RLO U+202E: %q", label, text)
+			}
+			if strings.ContainsRune(text, '\x1b') {
+				t.Errorf("%s leaked ANSI escape byte: %q", label, text)
+			}
+		}
+		if strings.Contains(bidiRem.ReminderMarkdown, "\n## Evil") {
+			t.Errorf("ReminderMarkdown allowed newline heading injection from Event:\n%s", bidiRem.ReminderMarkdown)
+		}
+		if !strings.Contains(bidiRem.ReminderMarkdown, "branch `feat/rlo--spoof` @") {
+			t.Errorf("ReminderMarkdown missing sanitized BiDi branch:\n%s", bidiRem.ReminderMarkdown)
+		}
+
+		// 3. Direct unit checks for CommonMark §6.1 formatMDInlineCode edge cases.
+		for _, tc := range []struct {
+			in   string
+			want string
+		}{
+			{in: "main", want: "`main`"},
+			{in: "feat/`injected`", want: "`` feat/`injected` ``"},
+			{in: "a``b", want: "```a``b```"},
+			{in: "`lead", want: "`` `lead ``"},
+			{in: " padded ", want: "`  padded  `"},
+		} {
+			if got := formatMDInlineCode(tc.in); got != tc.want {
+				t.Errorf("formatMDInlineCode(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("HarnessHooksGlobalModeSucceedWithEmptyPATHAndSkipGitContext", func(t *testing.T) {
+		t.Parallel()
+		globalRepo := t.TempDir()
+		home := t.TempDir()
+
+		// Construct a synthetic git metadata tree whose origin/HEAD points to "trunk"
+		// without invoking git. If SkipGitContext were false, DetectGitContext would
+		// spawn git and infer DefaultBranch == "trunk".
+		for _, sub := range []string{
+			filepath.Join(globalRepo, ".git", "objects"),
+			filepath.Join(globalRepo, ".git", "refs", "heads"),
+			filepath.Join(globalRepo, ".git", "refs", "remotes", "origin"),
+		} {
+			if err := os.MkdirAll(sub, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", sub, err)
+			}
+		}
+		writeTestFile(t, filepath.Join(globalRepo, ".git", "HEAD"), "ref: refs/heads/trunk\n", 0o644)
+		writeTestFile(t, filepath.Join(globalRepo, ".git", "refs", "remotes", "origin", "HEAD"), "ref: refs/remotes/origin/trunk\n", 0o644)
+
+		noPathEnv := testEnv(home)
+		noPathEnv["PATH"] = ""
+		resolveOpts := config.ResolveOptions{HomeDir: home, Env: noPathEnv}
+
+		// Direct check: prepareHookConfig with skipGitContext=true skips DetectGitContext.
+		_, skipCfg, excluded, err := prepareHookConfig(ctx, globalRepo, nil, resolveOpts, true)
+		if err != nil || excluded || skipCfg == nil {
+			t.Fatalf("prepareHookConfig(skipGitContext=true) = (%+v, %v, %v)", skipCfg, excluded, err)
+		}
+		if skipCfg.Mode != config.ModeGlobal || skipCfg.Git.DefaultBranch != "main" {
+			t.Errorf("prepareHookConfig(skipGitContext=true) = (mode=%q, default_branch=%q), want (global, main)",
+				skipCfg.Mode, skipCfg.Git.DefaultBranch)
+		}
+
+		// InstallHarnessHooks & CheckHarnessHooks succeed cleanly in Global Mode with PATH="".
+		chkMissing, err := CheckHarnessHooks(ctx, globalRepo, HarnessHookOptions{
+			HomeDir: home,
+			Env:     noPathEnv,
+		})
+		if err != nil || chkMissing.OK || chkMissing.Mode != config.ModeGlobal || chkMissing.Action != HarnessActionMissing {
+			t.Fatalf("CheckHarnessHooks(Global, PATH=\"\") before install = (%+v, %v), want missing/global", chkMissing, err)
+		}
+
+		inst, err := InstallHarnessHooks(ctx, globalRepo, HarnessHookOptions{
+			HomeDir: home,
+			Env:     noPathEnv,
+		})
+		if err != nil || !inst.OK || inst.Mode != config.ModeGlobal || inst.Action != HarnessActionInstalled || len(inst.Events) != 4 {
+			t.Fatalf("InstallHarnessHooks(Global, PATH=\"\") = (%+v, %v), want installed/global", inst, err)
+		}
+
+		chkOK, err := CheckHarnessHooks(ctx, globalRepo, HarnessHookOptions{
+			HomeDir: home,
+			Env:     noPathEnv,
+		})
+		if err != nil || !chkOK.OK || chkOK.Mode != config.ModeGlobal || chkOK.Action != HarnessActionUpToDate || len(chkOK.Events) != 4 {
+			t.Fatalf("CheckHarnessHooks(Global, PATH=\"\") after install = (%+v, %v), want up_to_date/global", chkOK, err)
+		}
+	})
+}

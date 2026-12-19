@@ -6354,4 +6354,60 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 			t.Fatalf("expected Active=false after ReleaseFreeze, got %+v", afterRel)
 		}
 	})
+
+	// 8. Freeze: true must NOT create active_freeze.json when a pre-sweep check fails (audit.ok == false).
+	t.Run("freeze_not_acquired_when_pre_sweep_checks_fail", func(t *testing.T) {
+		t.Parallel()
+		fTmp := t.TempDir()
+		_, fRepo := initProjectRepo(t, filepath.Join(fTmp, "proj"), func(c *config.Config) {
+			c.Bar.RequireTestsDocParity = true
+		})
+		fHome := filepath.Join(fTmp, "home")
+		if err := os.MkdirAll(fHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, fRepo, "checkout", "main")
+		runGitTest(t, fRepo, "checkout", "-b", "feat/freeze-failing-check")
+		if err := os.MkdirAll(filepath.Join(fRepo, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fRepo, "docs", "tests.md"), []byte("# Tests\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(fRepo, "tests"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fRepo, "tests", "test_undocumented.py"), []byte("def test_one():\n    assert True\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, fRepo, "add", "docs/tests.md", "tests/test_undocumented.py")
+		runGitTest(t, fRepo, "commit", "-m", "add undocumented test triggering tests_parity failure")
+
+		rep, err := PrepareSweep(ctx, fRepo, SweepOptions{
+			HomeDir:       fHome,
+			IncludeSkills: Bool(false),
+			SkipChecks:    false,
+			Freeze:        true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(failing check + Freeze) returned unexpected error: %v", err)
+		}
+		if rep.OK {
+			t.Fatalf("expected PrepareSweep OK=false due to failing tests_parity check, got checks=%+v", rep.Checks)
+		}
+		if rep.FreezeActive || rep.FreezePath != "" {
+			t.Fatalf("expected FreezeActive=false and empty FreezePath when audit.ok=false, got active=%v path=%q", rep.FreezeActive, rep.FreezePath)
+		}
+		if strings.Contains(rep.BundleMarkdown, "**Sweep Freeze Lockfile:** active") {
+			t.Errorf("BundleMarkdown must not report active freeze when audit.ok=false:\n%s", rep.BundleMarkdown)
+		}
+		st, err := sweepreceipt.ReadFreezeState(ctx, fRepo, sweepreceipt.FreezeOptions{HomeDir: fHome})
+		if err != nil {
+			t.Fatalf("ReadFreezeState after failed pre-sweep check: %v", err)
+		}
+		if st.Active {
+			t.Fatalf("expected active_freeze.json NOT created when pre-sweep checks fail, got %+v", st)
+		}
+	})
 }

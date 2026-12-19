@@ -25,24 +25,67 @@ func defaultGlobalConfig() *config.Config {
 	return cfg
 }
 
-func loadEffectiveConfig(
+func prepareHookConfig(
 	ctx context.Context,
 	repoRoot string,
 	provided *config.Config,
 	resolveOpts config.ResolveOptions,
-) (*config.Config, error) {
+	skipGitContext bool,
+) (context.Context, *config.Config, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if provided != nil && provided.Mode == config.ModeExcluded {
+		return ctx, provided, true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return ctx, nil, false, err
+	}
 	if provided != nil {
-		return provided, nil
+		return ctx, provided, false, nil
 	}
 	cfg, err := config.Load(ctx, repoRoot, config.LoadOptions{
-		HomeDir:  resolveOpts.HomeDir,
-		Env:      resolveOpts.Env,
-		Platform: resolveOpts.Platform,
+		SkipGitContext: skipGitContext,
+		HomeDir:        resolveOpts.HomeDir,
+		Env:            resolveOpts.Env,
+		Platform:       resolveOpts.Platform,
 	})
 	if err != nil {
-		return nil, err
+		return ctx, nil, false, err
 	}
-	return cfg, nil
+	if cfg.Mode == config.ModeExcluded {
+		return ctx, cfg, true, nil
+	}
+	return ctx, cfg, false, nil
+}
+
+func prepareMutatingHookConfig(
+	ctx context.Context,
+	repoRoot string,
+	provided *config.Config,
+	resolveOpts config.ResolveOptions,
+	skipGitContext bool,
+) (context.Context, *config.Config, error) {
+	ctx, cfg, excluded, err := prepareHookConfig(ctx, repoRoot, provided, resolveOpts, skipGitContext)
+	if err != nil {
+		return ctx, nil, err
+	}
+	if excluded {
+		return ctx, nil, newHooksError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	return ctx, cfg, nil
+}
+
+func resolveHookRepoRoot(repoRoot string) (string, error) {
+	expandedRepo, err := config.ExpandUser(repoRoot)
+	if err != nil {
+		return "", wrapHooksError(err, "unable to expand repository root: %s", prescreens.RedactSecretsInText(err.Error()))
+	}
+	resolvedRepo, err := fsutil.ResolveDirStrictCycles(expandedRepo)
+	if err != nil {
+		return "", wrapHooksError(err, "unable to resolve repository root: %s", prescreens.RedactSecretsInText(err.Error()))
+	}
+	return resolvedRepo, nil
 }
 
 func resolveTargetHooks(requested []string) ([]string, error) {
@@ -73,13 +116,9 @@ func renderManagedHookScript(hookName string) string {
 }
 
 func resolveGitHooksDir(ctx context.Context, repoRoot string) (gitToplevel, hooksDir string, err error) {
-	expandedRepo, err := config.ExpandUser(repoRoot)
+	resolvedRepo, err := resolveHookRepoRoot(repoRoot)
 	if err != nil {
-		return "", "", wrapHooksError(err, "unable to expand repository root: %s", prescreens.RedactSecretsInText(err.Error()))
-	}
-	resolvedRepo, err := fsutil.ResolveDirStrictCycles(expandedRepo)
-	if err != nil {
-		return "", "", wrapHooksError(err, "unable to resolve repository root: %s", prescreens.RedactSecretsInText(err.Error()))
+		return "", "", err
 	}
 
 	topRaw, err := gitutil.RepoRoot(ctx, resolvedRepo)
@@ -246,27 +285,14 @@ func inspectHookInRoot(hooksRoot *os.Root, hooksDir, hookName string) (status st
 // config.ModeExcluded fail-closed and refuses to overwrite custom hooks unless
 // opts.Force is true.
 func InstallGitHooks(ctx context.Context, repoRoot string, opts GitHookOptions) (*HookInstallResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
-		return nil, newHooksError("directory is excluded by user config (projectless.exclude_paths)")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
 	resolveOpts := config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	}
-	cfg, err := loadEffectiveConfig(ctx, repoRoot, opts.Config, resolveOpts)
+	ctx, cfg, err := prepareMutatingHookConfig(ctx, repoRoot, opts.Config, resolveOpts, true)
 	if err != nil {
 		return nil, err
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return nil, newHooksError("directory is excluded by user config (projectless.exclude_paths)")
 	}
 
 	targets, err := resolveTargetHooks(opts.Hooks)
@@ -335,27 +361,14 @@ func InstallGitHooks(ctx context.Context, repoRoot string, opts GitHookOptions) 
 // Custom user hooks are preserved intact and recorded in Skipped with warnings.
 // Rejects config.ModeExcluded fail-closed.
 func UninstallGitHooks(ctx context.Context, repoRoot string, opts GitHookOptions) (*HookInstallResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
-		return nil, newHooksError("directory is excluded by user config (projectless.exclude_paths)")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
 	resolveOpts := config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	}
-	cfg, err := loadEffectiveConfig(ctx, repoRoot, opts.Config, resolveOpts)
+	ctx, cfg, err := prepareMutatingHookConfig(ctx, repoRoot, opts.Config, resolveOpts, true)
 	if err != nil {
 		return nil, err
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return nil, newHooksError("directory is excluded by user config (projectless.exclude_paths)")
 	}
 
 	targets, err := resolveTargetHooks(opts.Hooks)
@@ -428,30 +441,16 @@ func UninstallGitHooks(ctx context.Context, repoRoot string, opts GitHookOptions
 // directory and classifies it as installed, custom_existing, or missing.
 // Honors config.ModeExcluded zero-footprint exclusion without touching disk.
 func StatusGitHooks(ctx context.Context, repoRoot string, opts GitHookOptions) (*HookStatusResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
-		return &HookStatusResult{
-			OK:      true,
-			Mode:    config.ModeExcluded,
-			Entries: []HookStatusEntry{},
-		}, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
 	resolveOpts := config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	}
-	cfg, err := loadEffectiveConfig(ctx, repoRoot, opts.Config, resolveOpts)
+	ctx, cfg, excluded, err := prepareHookConfig(ctx, repoRoot, opts.Config, resolveOpts, true)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Mode == config.ModeExcluded {
+	if excluded {
 		return &HookStatusResult{
 			OK:      true,
 			Mode:    config.ModeExcluded,

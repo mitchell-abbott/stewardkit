@@ -2,8 +2,6 @@ package hooks
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -56,18 +54,51 @@ func isZeroOID(oid string) bool {
 	return strings.Trim(oid, "0") == ""
 }
 
-func parseNULList(raw string) []string {
+// parseStagedNameStatusZ parses NUL-delimited `git diff --cached --no-renames
+// --name-status --diff-filter=ACMRD -z` output into:
+//   - acmr: added, copied, modified, or renamed destination paths (excludes D)
+//   - acmrd: all affected paths including deletions and rename source+dest paths
+func parseStagedNameStatusZ(raw string) (acmr []string, acmrd []string) {
 	if raw == "" {
-		return nil
+		return nil, nil
 	}
-	parts := strings.Split(raw, "\x00")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if p != "" {
-			out = append(out, p)
+	tokens := strings.Split(raw, "\x00")
+	for i := 0; i < len(tokens); {
+		status := tokens[i]
+		i++
+		if status == "" {
+			continue
+		}
+		if i >= len(tokens) {
+			break
+		}
+		p1 := tokens[i]
+		i++
+		// Defensive handling if a rename/copy status ever appears despite --no-renames:
+		// git diff --name-status -z emits <Rxxx>\0<src>\0<dst>\0.
+		if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") {
+			if p1 != "" {
+				acmrd = append(acmrd, p1)
+			}
+			if i < len(tokens) {
+				p2 := tokens[i]
+				i++
+				if p2 != "" {
+					acmr = append(acmr, p2)
+					acmrd = append(acmrd, p2)
+				}
+			}
+			continue
+		}
+		if p1 == "" {
+			continue
+		}
+		acmrd = append(acmrd, p1)
+		if status != "D" {
+			acmr = append(acmr, p1)
 		}
 	}
-	return out
+	return acmr, acmrd
 }
 
 func resolveEffectiveDefaultBranch(ctx context.Context, gitTop string, cfg *config.Config, explicitBase string) string {
@@ -169,6 +200,7 @@ func toRepoRelativePaths(gitPaths []string, repoSubpath string, caseInsensitive 
 func runCheckBarHookCheck(
 	ctx context.Context,
 	resolvedRepo, gitTop string,
+	cfg *config.Config,
 	effectiveBase string,
 	hasHead bool,
 	allowProtected bool,
@@ -191,9 +223,13 @@ func runCheckBarHookCheck(
 	}
 
 	barRep, err := checkbar.RunCheckBar(ctx, resolvedRepo, checkbar.Options{
-		BaseRef:        basePtr,
-		AllowProtected: allowProtected,
-		HomeDir:        homeDir,
+		BaseRef:                basePtr,
+		AllowProtected:         allowProtected,
+		IncludePrescreens:      checkbar.Bool(true),
+		SkipAdvisoryPrescreens: true,
+		SkipDocReaders:         true,
+		HomeDir:                homeDir,
+		Config:                 cfg,
 	})
 	if err != nil {
 		return checks.CheckResult{
@@ -310,6 +346,217 @@ func summarizeHookChecks(hookName string, list []checks.CheckResult) (blocked bo
 	return false, fmt.Sprintf("%s passed (%d checks)", hookName, len(list))
 }
 
+func checkPreCommitDefaultBranch(ctx context.Context, gitTop, effectiveBase string, allowDefaultBranch bool) checks.CheckResult {
+	branch := currentBranchOrUnborn(ctx, gitTop)
+	if branch != "" && branch != "HEAD" && branch == effectiveBase {
+		if allowDefaultBranch {
+			return checks.CheckResult{
+				Name:   "default_branch",
+				Status: checks.StatusPass,
+				Detail: fmt.Sprintf("direct commit on default branch %s allowed via STEWARDKIT_ALLOW_DEFAULT_BRANCH=1", branch),
+			}
+		}
+		return checks.CheckResult{
+			Name:   "default_branch",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("direct commit on default branch %s is blocked; switch to a feature branch or set STEWARDKIT_ALLOW_DEFAULT_BRANCH=1", branch),
+		}
+	}
+	detail := "not on default branch"
+	if branch != "" {
+		detail = fmt.Sprintf("branch %s != default branch %s", branch, effectiveBase)
+	}
+	return checks.CheckResult{
+		Name:   "default_branch",
+		Status: checks.StatusPass,
+		Detail: detail,
+	}
+}
+
+func checkPreCommitBlockedGlobs(
+	stagedACMR []string,
+	stagedErr error,
+	stagedStderr string,
+	repoSubpath string,
+	caseInsensitive bool,
+	cfg *config.Config,
+) checks.CheckResult {
+	if stagedErr != nil {
+		return checks.CheckResult{
+			Name:   "blocked_staged_globs",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("unable to list staged files: %s", gitutil.FormatGitErrDetail(stagedErr, stagedStderr)),
+		}
+	}
+	candidates := stagedACMR
+	if repoSubpath != "" {
+		candidates = append(slices.Clone(stagedACMR), toRepoRelativePaths(stagedACMR, repoSubpath, caseInsensitive)...)
+	}
+	blocked := gitutil.MatchBlockedStagedGlobs(candidates, cfg.Git.BlockedStagedGlobs)
+	if len(blocked) == 0 {
+		return checks.CheckResult{
+			Name:   "blocked_staged_globs",
+			Status: checks.StatusPass,
+			Detail: "no staged files match git.blocked_staged_globs",
+		}
+	}
+	seen := make(map[string]bool, len(blocked))
+	uniq := make([]string, 0, len(blocked))
+	for _, b := range blocked {
+		if !seen[b] {
+			seen[b] = true
+			uniq = append(uniq, prescreens.RedactSecretsInText(b))
+		}
+	}
+	slices.Sort(uniq)
+	return checks.CheckResult{
+		Name:   "blocked_staged_globs",
+		Status: checks.StatusFail,
+		Detail: fmt.Sprintf("staged file(s) match git.blocked_staged_globs: %s", strings.Join(uniq, ", ")),
+	}
+}
+
+func checkPreCommitProtectedFiles(
+	stagedAll []string,
+	stagedErr error,
+	stagedStderr string,
+	repoSubpath string,
+	caseInsensitive bool,
+	allowProtected bool,
+	platform string,
+	cfg *config.Config,
+) checks.CheckResult {
+	if stagedErr != nil {
+		return checks.CheckResult{
+			Name:   "protected_files",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("unable to inspect staged files for protected_files: %s", gitutil.FormatGitErrDetail(stagedErr, stagedStderr)),
+		}
+	}
+	relStaged := toRepoRelativePaths(stagedAll, repoSubpath, caseInsensitive)
+	hits := matchProtectedFiles(relStaged, cfg.Bar.ProtectedFiles, caseInsensitive, platform)
+	if len(hits) == 0 {
+		return checks.CheckResult{
+			Name:   "protected_files",
+			Status: checks.StatusPass,
+			Detail: "no staged modifications to bar.protected_files",
+		}
+	}
+	redHits := prescreens.RedactStringSlice(hits)
+	if allowProtected {
+		return checks.CheckResult{
+			Name:   "protected_files",
+			Status: checks.StatusPass,
+			Detail: fmt.Sprintf("staged protected file(s) allowed via STEWARDKIT_ALLOW_PROTECTED=1: %s", strings.Join(redHits, ", ")),
+		}
+	}
+	return checks.CheckResult{
+		Name:   "protected_files",
+		Status: checks.StatusFail,
+		Detail: fmt.Sprintf("unapproved staged edit to bar.protected_files: %s (set STEWARDKIT_ALLOW_PROTECTED=1 after owner approval)", strings.Join(redHits, ", ")),
+	}
+}
+
+func checkPreCommitSecretScan(ctx context.Context, gitTop, repoSubpath string) checks.CheckResult {
+	diffRes, diffErr := gitutil.RunGit(
+		ctx, gitTop,
+		"-c", "core.quotepath=false",
+		"diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", "--",
+	)
+	if diffErr != nil {
+		return checks.CheckResult{
+			Name:   "secret_scan",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("unable to inspect staged diff for secrets: %s", gitutil.FormatGitErrDetail(diffErr, diffRes.Stderr)),
+		}
+	}
+	findings := prescreens.ScanDiffSecrets(diffRes.Stdout, repoSubpath, nil)
+	if len(findings) == 0 {
+		return checks.CheckResult{
+			Name:   "secret_scan",
+			Status: checks.StatusPass,
+			Detail: "no secrets detected in staged diff",
+		}
+	}
+	parts := make([]string, 0, len(findings))
+	for _, f := range findings {
+		ln := 0
+		if f.Line != nil {
+			ln = *f.Line
+		}
+		parts = append(parts, fmt.Sprintf("%s:%d (%s)", prescreens.RedactSecretsInText(f.Path), ln, f.RuleID))
+	}
+	return checks.CheckResult{
+		Name:   "secret_scan",
+		Status: checks.StatusFail,
+		Detail: fmt.Sprintf("secret(s) detected in staged diff: %s", strings.Join(parts, ", ")),
+	}
+}
+
+func checkPreCommitRepoSync(
+	ctx context.Context,
+	resolvedRepo string,
+	stagedAll []string,
+	stagedErr error,
+	stagedStderr string,
+	repoSubpath string,
+	caseInsensitive bool,
+	platform string,
+	cfg *config.Config,
+) checks.CheckResult {
+	if cfg.Mode != config.ModeProject {
+		return checks.CheckResult{
+			Name:   "repo_sync",
+			Status: checks.StatusPass,
+			Detail: "global mode: repo sync check not applicable",
+		}
+	}
+	if stagedErr != nil {
+		return checks.CheckResult{
+			Name:   "repo_sync",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("unable to inspect staged files for repo_sync: %s", gitutil.FormatGitErrDetail(stagedErr, stagedStderr)),
+		}
+	}
+	managedSet := make(map[string]bool)
+	managedSet[strings.ToLower(config.ConfigFilename)] = true
+	for _, t := range harnesses.RepoManagedTargets(cfg) {
+		managedSet[strings.ToLower(normalizeConfigRelPath(t.RelPath, platform))] = true
+	}
+	relStaged := toRepoRelativePaths(stagedAll, repoSubpath, caseInsensitive)
+	syncTouched := false
+	for _, p := range relStaged {
+		if managedSet[strings.ToLower(normalizeConfigRelPath(p, platform))] {
+			syncTouched = true
+			break
+		}
+	}
+	if !syncTouched {
+		return checks.CheckResult{
+			Name:   "repo_sync",
+			Status: checks.StatusPass,
+			Detail: "no managed harness instruction files staged",
+		}
+	}
+	drifted, warnings := installer.CheckSyncDrift(ctx, resolvedRepo, cfg)
+	if len(drifted) == 0 && len(warnings) == 0 {
+		return checks.CheckResult{
+			Name:   "repo_sync",
+			Status: checks.StatusPass,
+			Detail: "managed harness instruction files are in sync",
+		}
+	}
+	detail := strings.Join(prescreens.RedactStringSlice(warnings), "; ")
+	if detail == "" {
+		detail = fmt.Sprintf("managed instruction file(s) out of sync: %s — run 'stewardkit sync'", strings.Join(prescreens.RedactStringSlice(drifted), ", "))
+	}
+	return checks.CheckResult{
+		Name:   "repo_sync",
+		Status: checks.StatusFail,
+		Detail: detail,
+	}
+}
+
 func runPreCommitHook(
 	ctx context.Context,
 	resolvedRepo, gitTop, repoSubpath string,
@@ -318,211 +565,27 @@ func runPreCommitHook(
 	caseInsensitive, hasHead bool,
 	opts GitHookOptions,
 ) []checks.CheckResult {
-	results := make([]checks.CheckResult, 0, 7)
-
 	allowDefaultBranch := lookupEnv(opts.Env, "STEWARDKIT_ALLOW_DEFAULT_BRANCH") == "1"
 	allowProtected := lookupEnv(opts.Env, "STEWARDKIT_ALLOW_PROTECTED") == "1"
 
-	// 1. default_branch
-	branch := currentBranchOrUnborn(ctx, gitTop)
-	if branch != "" && branch != "HEAD" && branch == effectiveBase {
-		if allowDefaultBranch {
-			results = append(results, checks.CheckResult{
-				Name:   "default_branch",
-				Status: checks.StatusPass,
-				Detail: fmt.Sprintf("direct commit on default branch %s allowed via STEWARDKIT_ALLOW_DEFAULT_BRANCH=1", branch),
-			})
-		} else {
-			results = append(results, checks.CheckResult{
-				Name:   "default_branch",
-				Status: checks.StatusFail,
-				Detail: fmt.Sprintf("direct commit on default branch %s is blocked; switch to a feature branch or set STEWARDKIT_ALLOW_DEFAULT_BRANCH=1", branch),
-			})
-		}
-	} else {
-		detail := "not on default branch"
-		if branch != "" {
-			detail = fmt.Sprintf("branch %s != default branch %s", branch, effectiveBase)
-		}
-		results = append(results, checks.CheckResult{
-			Name:   "default_branch",
-			Status: checks.StatusPass,
-			Detail: detail,
-		})
-	}
-
-	// Collect staged files (ACMR for blocked globs; ACMRD for protected files & sync).
-	stagedACMR, stagedErr := gitutil.StagedFiles(ctx, gitTop)
-	stagedAllRes, stagedAllErr := gitutil.RunGit(
+	// Single-pass staged file inspection with --no-renames so renames emit both
+	// D <src> and A <dst>, catching renamed/deleted protected & managed files.
+	stagedRes, stagedErr := gitutil.RunGit(
 		ctx, gitTop,
 		"-c", "core.quotepath=false",
-		"diff", "--cached", "--name-only", "--diff-filter=ACMRD", "-z",
+		"diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color",
+		"--no-renames", "--name-status", "--diff-filter=ACMRD", "-z", "--",
 	)
-	stagedAll := parseNULList(stagedAllRes.Stdout)
+	stagedACMR, stagedAll := parseStagedNameStatusZ(stagedRes.Stdout)
 
-	// 2. blocked_staged_globs
-	if stagedErr != nil {
-		results = append(results, checks.CheckResult{
-			Name:   "blocked_staged_globs",
-			Status: checks.StatusFail,
-			Detail: fmt.Sprintf("unable to list staged files: %s", prescreens.SanitizeSubprocessErrorText(stagedErr.Error())),
-		})
-	} else {
-		candidates := stagedACMR
-		if repoSubpath != "" {
-			candidates = append(slices.Clone(stagedACMR), toRepoRelativePaths(stagedACMR, repoSubpath, caseInsensitive)...)
-		}
-		blocked := gitutil.MatchBlockedStagedGlobs(candidates, cfg.Git.BlockedStagedGlobs)
-		if len(blocked) > 0 {
-			seen := make(map[string]bool, len(blocked))
-			uniq := make([]string, 0, len(blocked))
-			for _, b := range blocked {
-				if !seen[b] {
-					seen[b] = true
-					uniq = append(uniq, prescreens.RedactSecretsInText(b))
-				}
-			}
-			slices.Sort(uniq)
-			results = append(results, checks.CheckResult{
-				Name:   "blocked_staged_globs",
-				Status: checks.StatusFail,
-				Detail: fmt.Sprintf("staged file(s) match git.blocked_staged_globs: %s", strings.Join(uniq, ", ")),
-			})
-		} else {
-			results = append(results, checks.CheckResult{
-				Name:   "blocked_staged_globs",
-				Status: checks.StatusPass,
-				Detail: "no staged files match git.blocked_staged_globs",
-			})
-		}
-	}
-
-	// 3. protected_files
-	if stagedAllErr != nil {
-		results = append(results, checks.CheckResult{
-			Name:   "protected_files",
-			Status: checks.StatusFail,
-			Detail: fmt.Sprintf("unable to inspect staged files for protected_files: %s", gitutil.FormatGitErrDetail(stagedAllErr, stagedAllRes.Stderr)),
-		})
-	} else {
-		relStaged := toRepoRelativePaths(stagedAll, repoSubpath, caseInsensitive)
-		hits := matchProtectedFiles(relStaged, cfg.Bar.ProtectedFiles, caseInsensitive, opts.Platform)
-		if len(hits) > 0 {
-			redHits := prescreens.RedactStringSlice(hits)
-			if allowProtected {
-				results = append(results, checks.CheckResult{
-					Name:   "protected_files",
-					Status: checks.StatusPass,
-					Detail: fmt.Sprintf("staged protected file(s) allowed via STEWARDKIT_ALLOW_PROTECTED=1: %s", strings.Join(redHits, ", ")),
-				})
-			} else {
-				results = append(results, checks.CheckResult{
-					Name:   "protected_files",
-					Status: checks.StatusFail,
-					Detail: fmt.Sprintf("unapproved staged edit to bar.protected_files: %s (set STEWARDKIT_ALLOW_PROTECTED=1 after owner approval)", strings.Join(redHits, ", ")),
-				})
-			}
-		} else {
-			results = append(results, checks.CheckResult{
-				Name:   "protected_files",
-				Status: checks.StatusPass,
-				Detail: "no staged modifications to bar.protected_files",
-			})
-		}
-	}
-
-	// 4. secret_scan
-	diffRes, diffErr := gitutil.RunGit(
-		ctx, gitTop,
-		"-c", "core.quotepath=false",
-		"diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", "--",
-	)
-	if diffErr != nil {
-		results = append(results, checks.CheckResult{
-			Name:   "secret_scan",
-			Status: checks.StatusFail,
-			Detail: fmt.Sprintf("unable to inspect staged diff for secrets: %s", gitutil.FormatGitErrDetail(diffErr, diffRes.Stderr)),
-		})
-	} else {
-		findings := prescreens.ScanDiffSecrets(diffRes.Stdout, repoSubpath, nil)
-		if len(findings) > 0 {
-			var parts []string
-			for _, f := range findings {
-				ln := 0
-				if f.Line != nil {
-					ln = *f.Line
-				}
-				parts = append(parts, fmt.Sprintf("%s:%d (%s)", prescreens.RedactSecretsInText(f.Path), ln, f.RuleID))
-			}
-			results = append(results, checks.CheckResult{
-				Name:   "secret_scan",
-				Status: checks.StatusFail,
-				Detail: fmt.Sprintf("secret(s) detected in staged diff: %s", strings.Join(parts, ", ")),
-			})
-		} else {
-			results = append(results, checks.CheckResult{
-				Name:   "secret_scan",
-				Status: checks.StatusPass,
-				Detail: "no secrets detected in staged diff",
-			})
-		}
-	}
-
-	// 5. repo_sync
-	if cfg.Mode == config.ModeProject {
-		managedSet := make(map[string]bool)
-		managedSet[strings.ToLower(config.ConfigFilename)] = true
-		for _, t := range harnesses.RepoManagedTargets(cfg) {
-			managedSet[strings.ToLower(normalizeConfigRelPath(t.RelPath, opts.Platform))] = true
-		}
-		relStaged := toRepoRelativePaths(stagedAll, repoSubpath, caseInsensitive)
-		syncTouched := false
-		for _, p := range relStaged {
-			if managedSet[strings.ToLower(normalizeConfigRelPath(p, opts.Platform))] {
-				syncTouched = true
-				break
-			}
-		}
-		if syncTouched {
-			drifted, warnings := installer.CheckSyncDrift(ctx, resolvedRepo, cfg)
-			if len(drifted) > 0 || len(warnings) > 0 {
-				detail := strings.Join(prescreens.RedactStringSlice(warnings), "; ")
-				if detail == "" {
-					detail = fmt.Sprintf("managed instruction file(s) out of sync: %s — run 'stewardkit sync'", strings.Join(prescreens.RedactStringSlice(drifted), ", "))
-				}
-				results = append(results, checks.CheckResult{
-					Name:   "repo_sync",
-					Status: checks.StatusFail,
-					Detail: detail,
-				})
-			} else {
-				results = append(results, checks.CheckResult{
-					Name:   "repo_sync",
-					Status: checks.StatusPass,
-					Detail: "managed harness instruction files are in sync",
-				})
-			}
-		} else {
-			results = append(results, checks.CheckResult{
-				Name:   "repo_sync",
-				Status: checks.StatusPass,
-				Detail: "no managed harness instruction files staged",
-			})
-		}
-	} else {
-		results = append(results, checks.CheckResult{
-			Name:   "repo_sync",
-			Status: checks.StatusPass,
-			Detail: "global mode: repo sync check not applicable",
-		})
-	}
-
-	// 6. check_bar
-	results = append(results, runCheckBarHookCheck(ctx, resolvedRepo, gitTop, effectiveBase, hasHead, allowProtected, opts.HomeDir))
-
-	// 7. tests_parity
+	results := make([]checks.CheckResult, 0, 7)
+	results = append(results, checkPreCommitDefaultBranch(ctx, gitTop, effectiveBase, allowDefaultBranch))
+	results = append(results, checkPreCommitBlockedGlobs(stagedACMR, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, cfg))
+	results = append(results, checkPreCommitProtectedFiles(stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, allowProtected, opts.Platform, cfg))
+	results = append(results, checkPreCommitSecretScan(ctx, gitTop, repoSubpath))
+	results = append(results, checkPreCommitRepoSync(ctx, resolvedRepo, stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, opts.Platform, cfg))
+	results = append(results, runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, effectiveBase, hasHead, allowProtected, opts.HomeDir))
 	results = append(results, runTestsParityHookCheck(resolvedRepo, cfg))
-
 	return results
 }
 
@@ -572,29 +635,132 @@ func parsePrePushStdin(stdin io.Reader) ([]prePushUpdate, error) {
 	return updates, nil
 }
 
-func runPrePushHook(
+func normalizePreCommitBranchRef(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "refs/") {
+		return s
+	}
+	return "refs/heads/" + s
+}
+
+func resolvePreCommitOID(ctx context.Context, gitTop, raw, envName string) (string, error) {
+	ref := strings.TrimSpace(raw)
+	if ref == "" {
+		return "", nil
+	}
+	if isZeroOID(ref) || oidHexRE.MatchString(ref) {
+		return ref, nil
+	}
+	if err := gitutil.ValidateGitRef(ref); err != nil {
+		return "", wrapHooksError(err, "invalid %s %q: %s", envName, prescreens.RedactSecretsInText(ref), prescreens.RedactSecretsInText(err.Error()))
+	}
+	res, err := gitutil.RunGit(ctx, gitTop, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	if err != nil {
+		return "", wrapHooksError(err, "unable to resolve %s %q: %s", envName, prescreens.RedactSecretsInText(ref), gitutil.FormatGitErrDetail(err, res.Stderr))
+	}
+	oid := strings.TrimSpace(res.Stdout)
+	if !oidHexRE.MatchString(oid) {
+		return "", newHooksError("unexpected commit OID for %s %q", envName, prescreens.RedactSecretsInText(ref))
+	}
+	return oid, nil
+}
+
+func resolvePrePushUpdates(
 	ctx context.Context,
-	resolvedRepo, gitTop string,
-	cfg *config.Config,
-	effectiveBase string,
+	gitTop string,
 	hasHead bool,
+	headSHA string,
 	stdin io.Reader,
 	opts GitHookOptions,
-) ([]checks.CheckResult, error) {
+) ([]prePushUpdate, error) {
 	updates, err := parsePrePushStdin(stdin)
 	if err != nil {
 		return nil, err
 	}
+	if len(updates) > 0 {
+		return updates, nil
+	}
 
-	allowDefaultBranch := lookupEnv(opts.Env, "STEWARDKIT_ALLOW_DEFAULT_BRANCH") == "1"
-	allowProtected := lookupEnv(opts.Env, "STEWARDKIT_ALLOW_PROTECTED") == "1"
+	// Support Python pre-commit framework pre-push environment variables when
+	// stdin is empty (e.g., `stewardkit-pre-push-guard`).
+	toRef := strings.TrimSpace(lookupEnv(opts.Env, "PRE_COMMIT_TO_REF"))
+	fromRef := strings.TrimSpace(lookupEnv(opts.Env, "PRE_COMMIT_FROM_REF"))
+	remoteBranch := strings.TrimSpace(lookupEnv(opts.Env, "PRE_COMMIT_REMOTE_BRANCH"))
+	localBranch := strings.TrimSpace(lookupEnv(opts.Env, "PRE_COMMIT_LOCAL_BRANCH"))
 
-	results := make([]checks.CheckResult, 0, 5)
+	if toRef != "" || remoteBranch != "" {
+		localSHA := ""
+		if toRef != "" {
+			localSHA, err = resolvePreCommitOID(ctx, gitTop, toRef, "PRE_COMMIT_TO_REF")
+			if err != nil {
+				return nil, err
+			}
+		} else if hasHead {
+			localSHA = headSHA
+		}
 
-	// 1. no_force_push
+		remoteSHA := ""
+		if fromRef != "" {
+			remoteSHA, err = resolvePreCommitOID(ctx, gitTop, fromRef, "PRE_COMMIT_FROM_REF")
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		remoteRef := normalizePreCommitBranchRef(remoteBranch)
+		if remoteRef == "" {
+			remoteRef = normalizePreCommitBranchRef(localBranch)
+		}
+		if remoteRef == "" {
+			if branch := currentBranchOrUnborn(ctx, gitTop); branch != "" {
+				remoteRef = "refs/heads/" + branch
+			} else {
+				remoteRef = "refs/heads/HEAD"
+			}
+		}
+
+		localRef := normalizePreCommitBranchRef(localBranch)
+		if localRef == "" {
+			localRef = remoteRef
+		}
+
+		return []prePushUpdate{{
+			LocalRef:  localRef,
+			LocalSHA:  localSHA,
+			RemoteRef: remoteRef,
+			RemoteSHA: remoteSHA,
+		}}, nil
+	}
+
+	// Fail closed on empty stdin without PRE_COMMIT_* by synthesizing the
+	// current branch HEAD update so default_branch_push and sweep_receipt verify HEAD.
+	if hasHead {
+		branch := currentBranchOrUnborn(ctx, gitTop)
+		ref := "refs/heads/HEAD"
+		if branch != "" && branch != "HEAD" {
+			ref = "refs/heads/" + branch
+		}
+		return []prePushUpdate{{
+			LocalRef:  ref,
+			LocalSHA:  headSHA,
+			RemoteRef: ref,
+			RemoteSHA: "",
+		}}, nil
+	}
+
+	return nil, nil
+}
+
+func checkPrePushNoForcePush(ctx context.Context, gitTop string, updates []prePushUpdate) checks.CheckResult {
 	var nonFFRefs []string
 	for _, u := range updates {
-		if isZeroOID(u.LocalSHA) || isZeroOID(u.RemoteSHA) {
+		if u.LocalSHA == "" || u.RemoteSHA == "" || isZeroOID(u.LocalSHA) || isZeroOID(u.RemoteSHA) {
+			continue
+		}
+		if strings.EqualFold(u.LocalSHA, u.RemoteSHA) {
 			continue
 		}
 		if _, ancErr := gitutil.RunGit(ctx, gitTop, "merge-base", "--is-ancestor", u.RemoteSHA, u.LocalSHA); ancErr != nil {
@@ -602,20 +768,20 @@ func runPrePushHook(
 		}
 	}
 	if len(nonFFRefs) > 0 {
-		results = append(results, checks.CheckResult{
+		return checks.CheckResult{
 			Name:   "no_force_push",
 			Status: checks.StatusFail,
 			Detail: fmt.Sprintf("force-push / non-fast-forward update blocked for: %s", strings.Join(nonFFRefs, ", ")),
-		})
-	} else {
-		results = append(results, checks.CheckResult{
-			Name:   "no_force_push",
-			Status: checks.StatusPass,
-			Detail: "no force-push or non-fast-forward ref updates detected",
-		})
+		}
 	}
+	return checks.CheckResult{
+		Name:   "no_force_push",
+		Status: checks.StatusPass,
+		Detail: "no force-push or non-fast-forward ref updates detected",
+	}
+}
 
-	// 2. default_branch_push
+func checkPrePushDefaultBranch(cfg *config.Config, effectiveBase string, allowDefaultBranch bool, updates []prePushUpdate) checks.CheckResult {
 	defaultBranchRef := "refs/heads/" + effectiveBase
 	pushesDefault := false
 	for _, u := range updates {
@@ -624,93 +790,220 @@ func runPrePushHook(
 			break
 		}
 	}
-	if cfg.Git.DeliveryMode == "pull-request" && pushesDefault {
-		if allowDefaultBranch {
-			results = append(results, checks.CheckResult{
-				Name:   "default_branch_push",
-				Status: checks.StatusPass,
-				Detail: fmt.Sprintf("push to default branch %s allowed via STEWARDKIT_ALLOW_DEFAULT_BRANCH=1", effectiveBase),
-			})
-		} else {
-			results = append(results, checks.CheckResult{
-				Name:   "default_branch_push",
-				Status: checks.StatusFail,
-				Detail: fmt.Sprintf("direct push to default branch %s is blocked under git.delivery_mode=pull-request; open a PR or set STEWARDKIT_ALLOW_DEFAULT_BRANCH=1", effectiveBase),
-			})
-		}
-	} else {
-		results = append(results, checks.CheckResult{
+	if cfg.Git.DeliveryMode != "pull-request" || !pushesDefault {
+		return checks.CheckResult{
 			Name:   "default_branch_push",
 			Status: checks.StatusPass,
 			Detail: "no blocked direct push to default branch",
-		})
+		}
 	}
+	if allowDefaultBranch {
+		return checks.CheckResult{
+			Name:   "default_branch_push",
+			Status: checks.StatusPass,
+			Detail: fmt.Sprintf("push to default branch %s allowed via STEWARDKIT_ALLOW_DEFAULT_BRANCH=1", effectiveBase),
+		}
+	}
+	return checks.CheckResult{
+		Name:   "default_branch_push",
+		Status: checks.StatusFail,
+		Detail: fmt.Sprintf("direct push to default branch %s is blocked under git.delivery_mode=pull-request; open a PR or set STEWARDKIT_ALLOW_DEFAULT_BRANCH=1", effectiveBase),
+	}
+}
 
-	// 3. sweep_receipt
+func resolveBaseCommitSHA(ctx context.Context, gitTop, effectiveBase string) (string, error) {
+	if err := gitutil.ValidateGitRef(effectiveBase); err != nil {
+		return "", wrapHooksError(err, "invalid base ref %q: %s", prescreens.RedactSecretsInText(effectiveBase), prescreens.RedactSecretsInText(err.Error()))
+	}
+	res, err := gitutil.RunGit(ctx, gitTop, "rev-parse", "--verify", "--quiet", effectiveBase+"^{commit}")
+	if err == nil {
+		sha := strings.TrimSpace(res.Stdout)
+		if oidHexRE.MatchString(sha) {
+			return sha, nil
+		}
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+	if !strings.Contains(effectiveBase, "/") {
+		remoteRef := "refs/remotes/origin/" + effectiveBase
+		if gitutil.ValidateGitRef(remoteRef) == nil {
+			rRes, rErr := gitutil.RunGit(ctx, gitTop, "rev-parse", "--verify", "--quiet", remoteRef+"^{commit}")
+			if rErr == nil {
+				sha := strings.TrimSpace(rRes.Stdout)
+				if oidHexRE.MatchString(sha) {
+					return sha, nil
+				}
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
+			}
+		}
+	}
+	return "", wrapHooksError(
+		err,
+		"unable to resolve base ref %q: %s",
+		prescreens.RedactSecretsInText(effectiveBase),
+		gitutil.FormatGitErrDetail(err, res.Stderr),
+	)
+}
+
+func formatReceiptVerifyProblem(remoteRef string, vRes *sweepreceipt.VerifyResult, vErr error) string {
+	redRef := prescreens.RedactSecretsInText(remoteRef)
+	if vErr != nil {
+		return fmt.Sprintf("%s: %s", redRef, prescreens.SanitizeSubprocessErrorText(vErr.Error()))
+	}
+	if vRes == nil || vRes.OK {
+		return ""
+	}
+	detail := strings.Join(prescreens.RedactStringSlice(vRes.Issues), "; ")
+	if detail == "" {
+		detail = fmt.Sprintf("missing=%v failed=%v", vRes.MissingPasses, vRes.FailedPasses)
+	}
+	return fmt.Sprintf("%s: %s", redRef, detail)
+}
+
+func checkPrePushSweepReceipt(
+	ctx context.Context,
+	resolvedRepo, gitTop, repoSubpath string,
+	cfg *config.Config,
+	effectiveBase string,
+	caseInsensitive, hasHead bool,
+	updates []prePushUpdate,
+	opts GitHookOptions,
+) checks.CheckResult {
 	if strings.EqualFold(strings.TrimSpace(cfg.Git.PushPolicy), "every-commit") {
-		results = append(results, checks.CheckResult{
+		return checks.CheckResult{
 			Name:   "sweep_receipt",
 			Status: checks.StatusPass,
 			Detail: "push_policy=every-commit: sweep receipt verification deferred until delivery",
-		})
-	} else {
-		var branchUpdates []prePushUpdate
-		for _, u := range updates {
-			if strings.HasPrefix(u.RemoteRef, "refs/heads/") && !isZeroOID(u.LocalSHA) {
-				branchUpdates = append(branchUpdates, u)
-			}
-		}
-		if len(branchUpdates) == 0 {
-			results = append(results, checks.CheckResult{
-				Name:   "sweep_receipt",
-				Status: checks.StatusPass,
-				Detail: "no non-delete branch commits being pushed",
-			})
-		} else {
-			var receiptProblems []string
-			for _, u := range branchUpdates {
-				vRes, vErr := sweepreceipt.VerifyReceipt(ctx, resolvedRepo, sweepreceipt.VerifyOptions{
-					BaseRef:  effectiveBase,
-					HeadRef:  u.LocalSHA,
-					HomeDir:  opts.HomeDir,
-					Config:   cfg,
-					Env:      opts.Env,
-					Platform: opts.Platform,
-				})
-				if vErr != nil {
-					receiptProblems = append(receiptProblems, fmt.Sprintf("%s: %s", prescreens.RedactSecretsInText(u.RemoteRef), prescreens.SanitizeSubprocessErrorText(vErr.Error())))
-					continue
-				}
-				if !vRes.OK {
-					detail := strings.Join(prescreens.RedactStringSlice(vRes.Issues), "; ")
-					if detail == "" {
-						detail = fmt.Sprintf("missing=%v failed=%v", vRes.MissingPasses, vRes.FailedPasses)
-					}
-					receiptProblems = append(receiptProblems, fmt.Sprintf("%s: %s", prescreens.RedactSecretsInText(u.RemoteRef), detail))
-				}
-			}
-			if len(receiptProblems) > 0 {
-				results = append(results, checks.CheckResult{
-					Name:   "sweep_receipt",
-					Status: checks.StatusFail,
-					Detail: fmt.Sprintf("Hard Ban #2 (un-swept push blocked): %s", strings.Join(receiptProblems, " | ")),
-				})
-			} else {
-				results = append(results, checks.CheckResult{
-					Name:   "sweep_receipt",
-					Status: checks.StatusPass,
-					Detail: fmt.Sprintf("verified sweep receipt for %d pushed branch ref(s)", len(branchUpdates)),
-				})
-			}
 		}
 	}
 
-	// 4. check_bar
-	results = append(results, runCheckBarHookCheck(ctx, resolvedRepo, gitTop, effectiveBase, hasHead, allowProtected, opts.HomeDir))
+	var branchUpdates []prePushUpdate
+	for _, u := range updates {
+		if strings.HasPrefix(u.RemoteRef, "refs/heads/") && u.LocalSHA != "" && !isZeroOID(u.LocalSHA) {
+			branchUpdates = append(branchUpdates, u)
+		}
+	}
+	if len(branchUpdates) == 0 {
+		if len(updates) == 0 && hasHead {
+			return checks.CheckResult{
+				Name:   "sweep_receipt",
+				Status: checks.StatusFail,
+				Detail: "Hard Ban #2 (fail-closed): no pre-push ref updates could be determined for HEAD",
+			}
+		}
+		if len(updates) == 0 {
+			return checks.CheckResult{
+				Name:   "sweep_receipt",
+				Status: checks.StatusPass,
+				Detail: "unborn HEAD: no branch commits to verify",
+			}
+		}
+		return checks.CheckResult{
+			Name:   "sweep_receipt",
+			Status: checks.StatusPass,
+			Detail: "no non-delete branch commits being pushed",
+		}
+	}
 
-	// 5. tests_parity
+	baseSHA, baseErr := resolveBaseCommitSHA(ctx, gitTop, effectiveBase)
+	if baseErr != nil {
+		return checks.CheckResult{
+			Name:   "sweep_receipt",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("Hard Ban #2 (un-swept push blocked): %s", prescreens.SanitizeSubprocessErrorText(baseErr.Error())),
+		}
+	}
+
+	type verifyOutcome struct {
+		res *sweepreceipt.VerifyResult
+		err error
+	}
+	verifiedBySHA := make(map[string]verifyOutcome, len(branchUpdates))
+	var receiptProblems []string
+
+	for _, u := range branchUpdates {
+		shaKey := strings.ToLower(u.LocalSHA)
+		outcome, cached := verifiedBySHA[shaKey]
+		if !cached {
+			diffBase := baseSHA
+			mbRes, mbErr := gitutil.RunGit(ctx, gitTop, "merge-base", baseSHA, u.LocalSHA)
+			if mbErr == nil {
+				if mbSHA := strings.TrimSpace(mbRes.Stdout); oidHexRE.MatchString(mbSHA) {
+					diffBase = mbSHA
+				}
+			} else if ctxErr := ctx.Err(); ctxErr != nil {
+				return checks.CheckResult{
+					Name:   "sweep_receipt",
+					Status: checks.StatusFail,
+					Detail: fmt.Sprintf("Hard Ban #2 (un-swept push blocked): %s", prescreens.SanitizeSubprocessErrorText(ctxErr.Error())),
+				}
+			}
+
+			vRes, vErr := sweepreceipt.VerifyReceipt(ctx, resolvedRepo, sweepreceipt.VerifyOptions{
+				BaseRef:  effectiveBase,
+				HeadRef:  u.LocalSHA,
+				HomeDir:  opts.HomeDir,
+				Config:   cfg,
+				Env:      opts.Env,
+				Platform: opts.Platform,
+				PreResolvedGit: &sweepreceipt.PreResolvedGit{
+					GitToplevel:     gitTop,
+					RepoSubpath:     repoSubpath,
+					BaseRef:         effectiveBase,
+					DiffBase:        diffBase,
+					HeadSHA:         u.LocalSHA,
+					CaseInsensitive: caseInsensitive,
+				},
+			})
+			outcome = verifyOutcome{res: vRes, err: vErr}
+			verifiedBySHA[shaKey] = outcome
+		}
+		if problem := formatReceiptVerifyProblem(u.RemoteRef, outcome.res, outcome.err); problem != "" {
+			receiptProblems = append(receiptProblems, problem)
+		}
+	}
+
+	if len(receiptProblems) > 0 {
+		return checks.CheckResult{
+			Name:   "sweep_receipt",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("Hard Ban #2 (un-swept push blocked): %s", strings.Join(receiptProblems, " | ")),
+		}
+	}
+	return checks.CheckResult{
+		Name:   "sweep_receipt",
+		Status: checks.StatusPass,
+		Detail: fmt.Sprintf("verified sweep receipt for %d pushed branch ref(s)", len(branchUpdates)),
+	}
+}
+
+func runPrePushHook(
+	ctx context.Context,
+	resolvedRepo, gitTop, repoSubpath string,
+	cfg *config.Config,
+	effectiveBase string,
+	caseInsensitive, hasHead bool,
+	headSHA string,
+	stdin io.Reader,
+	opts GitHookOptions,
+) ([]checks.CheckResult, error) {
+	updates, err := resolvePrePushUpdates(ctx, gitTop, hasHead, headSHA, stdin, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	allowDefaultBranch := lookupEnv(opts.Env, "STEWARDKIT_ALLOW_DEFAULT_BRANCH") == "1"
+	allowProtected := lookupEnv(opts.Env, "STEWARDKIT_ALLOW_PROTECTED") == "1"
+
+	results := make([]checks.CheckResult, 0, 5)
+	results = append(results, checkPrePushNoForcePush(ctx, gitTop, updates))
+	results = append(results, checkPrePushDefaultBranch(cfg, effectiveBase, allowDefaultBranch, updates))
+	results = append(results, checkPrePushSweepReceipt(ctx, resolvedRepo, gitTop, repoSubpath, cfg, effectiveBase, caseInsensitive, hasHead, updates, opts))
+	results = append(results, runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, effectiveBase, hasHead, allowProtected, opts.HomeDir))
 	results = append(results, runTestsParityHookCheck(resolvedRepo, cfg))
-
 	return results, nil
 }
 
@@ -750,61 +1043,19 @@ func verifyPreCommitFixVerifyStamp(
 	ctx context.Context,
 	resolvedRepo, effectiveBase string,
 	cfg *config.Config,
-	resolveOpts config.ResolveOptions,
+	opts GitHookOptions,
 ) (bool, string) {
-	treeHash, _, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, resolvedRepo, effectiveBase, "", cfg)
+	verified, detail, err := sweepreceipt.VerifyPreCommitFixVerify(ctx, resolvedRepo, sweepreceipt.VerifyOptions{
+		BaseRef:  effectiveBase,
+		HomeDir:  opts.HomeDir,
+		Config:   cfg,
+		Env:      opts.Env,
+		Platform: opts.Platform,
+	})
 	if err != nil {
-		return false, fmt.Sprintf("unable to compute non-exempt tree hash for fix-verify check: %s", prescreens.SanitizeSubprocessErrorText(err.Error()))
+		return false, fmt.Sprintf("pre-commit fix-verify verification failed: %s", prescreens.SanitizeSubprocessErrorText(err.Error()))
 	}
-
-	stateBase, err := config.ExternalStateBase(resolveOpts)
-	if err != nil {
-		return false, fmt.Sprintf("unable to resolve external state directory: %s", prescreens.RedactSecretsInText(err.Error()))
-	}
-	extDir, err := config.ExternalStateDir(resolvedRepo, resolveOpts)
-	if err != nil {
-		return false, fmt.Sprintf("unable to resolve external repo state directory: %s", prescreens.RedactSecretsInText(err.Error()))
-	}
-	repoID := filepath.Base(extDir)
-
-	sweepsRoot, sweepsAbs, err := fsutil.OpenVerifiedSegmentsInRoot(
-		stateBase,
-		[]string{"stewardkit", "repos", repoID, "sweeps"},
-	)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, "missing --pre-commit fix-verify stamp; run 'stewardkit sweep-stamp --pass fix-verify --pre-commit'"
-		}
-		return false, fmt.Sprintf("unable to open sweep receipt store: %s", prescreens.RedactSecretsInText(err.Error()))
-	}
-	defer sweepsRoot.Close()
-
-	fileName := treeHash + ".json"
-	fullPath := filepath.Join(sweepsAbs, fileName)
-	raw, readErr := fsutil.ReadRegularUTF8InOpenRoot(sweepsRoot, fileName, fullPath, maxReceiptReadBytes)
-	if readErr != nil {
-		if errors.Is(readErr, os.ErrNotExist) {
-			return false, fmt.Sprintf("no --pre-commit fix-verify stamp found for current tree (%s); run 'stewardkit sweep-stamp --pass fix-verify --pre-commit'", treeHash[:12])
-		}
-		return false, fmt.Sprintf("unable to read sweep receipt: %s", prescreens.RedactSecretsInText(readErr.Error()))
-	}
-
-	var rec sweepreceipt.SweepReceipt
-	if jerr := json.Unmarshal([]byte(raw), &rec); jerr != nil {
-		return false, fmt.Sprintf("corrupt sweep receipt JSON: %s", prescreens.RedactSecretsInText(jerr.Error()))
-	}
-	for _, st := range rec.Stamps {
-		if st.Pass == sweepreceipt.PassFixVerify && st.PreCommit {
-			if st.Findings != 0 {
-				return false, fmt.Sprintf("pre-commit fix-verify stamp recorded %d finding(s); resolve before committing", st.Findings)
-			}
-			if st.SeverityTally != "" && st.SeverityTally != "0/0/0/0" {
-				return false, fmt.Sprintf("pre-commit fix-verify stamp recorded non-zero severity_tally %q", prescreens.RedactSecretsInText(st.SeverityTally))
-			}
-			return true, fmt.Sprintf("verified clean --pre-commit fix-verify stamp (%s)", treeHash[:12])
-		}
-	}
-	return false, fmt.Sprintf("sweep receipt (%s) is missing a --pre-commit fix-verify stamp; run 'stewardkit sweep-stamp --pass fix-verify --pre-commit'", treeHash[:12])
+	return verified, detail
 }
 
 func runCommitMsgHook(
@@ -812,9 +1063,9 @@ func runCommitMsgHook(
 	resolvedRepo string,
 	cfg *config.Config,
 	effectiveBase string,
+	requireFixVerify bool,
 	hookArgs []string,
 	opts GitHookOptions,
-	resolveOpts config.ResolveOptions,
 ) ([]checks.CheckResult, error) {
 	if len(hookArgs) < 1 || strings.TrimSpace(hookArgs[0]) == "" {
 		return nil, newHooksError("commit-msg requires commit message file path as first argument")
@@ -885,8 +1136,8 @@ func runCommitMsgHook(
 	}
 
 	// 3. fix_verify_receipt
-	if lookupEnv(opts.Env, "STEWARDKIT_REQUIRE_FIX_VERIFY") == "1" && strings.ToLower(strings.TrimSpace(cfg.Profile)) != "light" {
-		ok, detail := verifyPreCommitFixVerifyStamp(ctx, resolvedRepo, effectiveBase, cfg, resolveOpts)
+	if requireFixVerify && strings.ToLower(strings.TrimSpace(cfg.Profile)) != "light" {
+		ok, detail := verifyPreCommitFixVerifyStamp(ctx, resolvedRepo, effectiveBase, cfg, opts)
 		status := checks.StatusPass
 		if !ok {
 			status = checks.StatusFail
@@ -918,9 +1169,6 @@ func RunGitHook(
 	stdin io.Reader,
 	opts GitHookOptions,
 ) (*HookRunResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	cleanHook := strings.TrimSpace(hookName)
 	if !isManagedGitHook(cleanHook) {
 		return nil, newHooksError(
@@ -929,30 +1177,19 @@ func RunGitHook(
 			strings.Join(ManagedGitHooks, ", "),
 		)
 	}
-	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
-		return &HookRunResult{
-			OK:      true,
-			Mode:    config.ModeExcluded,
-			Hook:    cleanHook,
-			Blocked: false,
-			Checks:  []checks.CheckResult{},
-			Summary: "excluded by user config",
-		}, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 
 	resolveOpts := config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	}
-	cfg, err := loadEffectiveConfig(ctx, repoRoot, opts.Config, resolveOpts)
+	requireFixVerify := lookupEnv(opts.Env, "STEWARDKIT_REQUIRE_FIX_VERIFY") == "1"
+	skipGitContext := cleanHook == "commit-msg" && !requireFixVerify
+	ctx, cfg, excluded, err := prepareHookConfig(ctx, repoRoot, opts.Config, resolveOpts, skipGitContext)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Mode == config.ModeExcluded {
+	if excluded {
 		return &HookRunResult{
 			OK:      true,
 			Mode:    config.ModeExcluded,
@@ -963,48 +1200,50 @@ func RunGitHook(
 		}, nil
 	}
 
-	expandedRepo, err := config.ExpandUser(repoRoot)
+	resolvedRepo, err := resolveHookRepoRoot(repoRoot)
 	if err != nil {
-		return nil, wrapHooksError(err, "unable to expand repository root: %s", prescreens.RedactSecretsInText(err.Error()))
+		return nil, err
 	}
-	resolvedRepo, err := fsutil.ResolveDirStrictCycles(expandedRepo)
-	if err != nil {
-		return nil, wrapHooksError(err, "unable to resolve repository root: %s", prescreens.RedactSecretsInText(err.Error()))
-	}
-
-	gitTop, err := gitutil.RepoRoot(ctx, resolvedRepo)
-	if err != nil {
-		return nil, wrapHooksError(err, "unable to locate git repository root: %s", prescreens.SanitizeSubprocessErrorText(err.Error()))
-	}
-	resolvedTop, err := fsutil.ResolveDirStrictCycles(gitTop)
-	if err != nil {
-		resolvedTop = filepath.Clean(gitTop)
-	}
-
-	repoSubpath := ""
-	if rel, relErr := filepath.Rel(resolvedTop, resolvedRepo); relErr == nil && rel != "" && rel != "." &&
-		rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		repoSubpath = filepath.ToSlash(rel)
-	}
-
-	effectiveBase := resolveEffectiveDefaultBranch(ctx, resolvedTop, cfg, opts.BaseRef)
-	caseInsensitive := checkbar.IsGitIgnorecase(ctx, resolvedTop)
-	_, headErr := gitutil.HeadSHA(ctx, resolvedTop)
-	hasHead := headErr == nil
 
 	var checkResults []checks.CheckResult
-	switch cleanHook {
-	case "pre-commit":
-		checkResults = runPreCommitHook(ctx, resolvedRepo, resolvedTop, repoSubpath, cfg, effectiveBase, caseInsensitive, hasHead, opts)
-	case "pre-push":
-		checkResults, err = runPrePushHook(ctx, resolvedRepo, resolvedTop, cfg, effectiveBase, hasHead, stdin, opts)
+	if cleanHook == "commit-msg" {
+		effectiveBase := strings.TrimSpace(opts.BaseRef)
+		if effectiveBase == "" && cfg != nil {
+			effectiveBase = strings.TrimSpace(cfg.Git.DefaultBranch)
+		}
+		checkResults, err = runCommitMsgHook(ctx, resolvedRepo, cfg, effectiveBase, requireFixVerify, hookArgs, opts)
 		if err != nil {
 			return nil, err
 		}
-	case "commit-msg":
-		checkResults, err = runCommitMsgHook(ctx, resolvedRepo, cfg, effectiveBase, hookArgs, opts, resolveOpts)
-		if err != nil {
-			return nil, err
+	} else {
+		gitTop, repoErr := gitutil.RepoRoot(ctx, resolvedRepo)
+		if repoErr != nil {
+			return nil, wrapHooksError(repoErr, "unable to locate git repository root: %s", prescreens.SanitizeSubprocessErrorText(repoErr.Error()))
+		}
+		resolvedTop, topErr := fsutil.ResolveDirStrictCycles(gitTop)
+		if topErr != nil {
+			resolvedTop = filepath.Clean(gitTop)
+		}
+
+		repoSubpath := ""
+		if rel, relErr := filepath.Rel(resolvedTop, resolvedRepo); relErr == nil && rel != "" && rel != "." &&
+			rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			repoSubpath = filepath.ToSlash(rel)
+		}
+
+		effectiveBase := resolveEffectiveDefaultBranch(ctx, resolvedTop, cfg, opts.BaseRef)
+		caseInsensitive := checkbar.IsGitIgnorecase(ctx, resolvedTop)
+		headSHA, headErr := gitutil.HeadSHA(ctx, resolvedTop)
+		hasHead := headErr == nil
+
+		switch cleanHook {
+		case "pre-commit":
+			checkResults = runPreCommitHook(ctx, resolvedRepo, resolvedTop, repoSubpath, cfg, effectiveBase, caseInsensitive, hasHead, opts)
+		case "pre-push":
+			checkResults, err = runPrePushHook(ctx, resolvedRepo, resolvedTop, repoSubpath, cfg, effectiveBase, caseInsensitive, hasHead, headSHA, stdin, opts)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 

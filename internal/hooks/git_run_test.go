@@ -1,0 +1,429 @@
+package hooks
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
+)
+
+func findHookCheck(t *testing.T, list []checks.CheckResult, name string) checks.CheckResult {
+	t.Helper()
+	for _, c := range list {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("check %q not found in %+v", name, list)
+	return checks.CheckResult{}
+}
+
+func stampCleanFeatureReceipt(
+	t *testing.T,
+	ctx context.Context,
+	repo, home string,
+	env map[string]string,
+	cfg *config.Config,
+	headSHA string,
+) {
+	t.Helper()
+	treeHash, zeroExit, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, repo, "main", headSHA, cfg)
+	if err != nil || zeroExit {
+		t.Fatalf("ComputeNonExemptTreeHash = (%q, %v, %v)", treeHash, zeroExit, err)
+	}
+	resolveOpts := config.ResolveOptions{HomeDir: home, Env: env}
+	if _, err := sweepreceipt.RecordPendingReceipt(
+		repo, "main", headSHA, treeHash, false,
+		[]string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage},
+		cfg, resolveOpts,
+	); err != nil {
+		t.Fatalf("RecordPendingReceipt: %v", err)
+	}
+	if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+		BaseRef: "main", Pass: sweepreceipt.PassCodeReview, AgentID: "reviewer-1",
+		LoadedSkill: "backend", Findings: 0, SeverityTally: "0/0/0/0",
+		HomeDir: home, Config: cfg, Env: env,
+	}); err != nil {
+		t.Fatalf("StampPass code-review: %v", err)
+	}
+	if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+		BaseRef: "main", Pass: sweepreceipt.PassTriage, AgentID: "triager-2",
+		LoadedSkill: "triage", Findings: 0, SeverityTally: "0/0/0/0",
+		HomeDir: home, Config: cfg, Env: env,
+	}); err != nil {
+		t.Fatalf("StampPass triage: %v", err)
+	}
+}
+
+func TestHooksGitRunHardeningRegressions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("PrePushEmptyStdinPreCommitEnvDeleteOnlyAndDedup", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		baseSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+
+		// Empty stdin on default branch blocks direct default-branch push.
+		resMainEmpty, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(""), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resMainEmpty.Blocked {
+			t.Fatalf("expected empty-stdin pre-push on main to block, got (%+v, %v)", resMainEmpty, err)
+		}
+		if c := findHookCheck(t, resMainEmpty.Checks, "default_branch_push"); c.Status != checks.StatusFail {
+			t.Errorf("default_branch_push on main empty stdin = %+v, want FAIL", c)
+		}
+
+		// Diverging branch for force-push tests.
+		runTestGit(t, repo, "checkout", "-b", "other-diverge")
+		writeTestFile(t, filepath.Join(repo, "diverge.go"), "package main\nfunc diverge() {}\n", 0o644)
+		runTestGit(t, repo, "add", "diverge.go")
+		runTestGit(t, repo, "commit", "-m", "diverge commit")
+		otherSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+
+		// Feature branch with un-swept code commit.
+		runTestGit(t, repo, "checkout", "-b", "feat/push-hardening", "main")
+		writeTestFile(t, filepath.Join(repo, "hardening.go"), "package main\nfunc harden() {}\n", 0o644)
+		runTestGit(t, repo, "add", "hardening.go")
+		runTestGit(t, repo, "commit", "-m", "add hardening")
+		featSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+		zeroOID := strings.Repeat("0", 40)
+
+		// 1. Empty stdin (both nil and empty reader) fails closed on un-swept HEAD (Hard Ban #2).
+		for _, tc := range []struct {
+			name  string
+			stdin *strings.Reader
+		}{
+			{name: "nil_stdin", stdin: nil},
+			{name: "empty_stdin", stdin: strings.NewReader("")},
+		} {
+			var r *strings.Reader = tc.stdin
+			var res *HookRunResult
+			if r == nil {
+				res, err = RunGitHook(ctx, repo, "pre-push", nil, nil, GitHookOptions{HomeDir: home, Env: env})
+			} else {
+				res, err = RunGitHook(ctx, repo, "pre-push", nil, r, GitHookOptions{HomeDir: home, Env: env})
+			}
+			if err != nil || !res.Blocked {
+				t.Fatalf("%s: expected fail-closed block on un-swept HEAD, got (%+v, %v)", tc.name, res, err)
+			}
+			if c := findHookCheck(t, res.Checks, "sweep_receipt"); c.Status != checks.StatusFail {
+				t.Errorf("%s: sweep_receipt = %+v, want FAIL", tc.name, c)
+			}
+		}
+
+		// 2. PRE_COMMIT_* env vars enforce no_force_push, default_branch_push, and sweep_receipt.
+		envForce := testEnv(home)
+		envForce["PRE_COMMIT_FROM_REF"] = otherSHA
+		envForce["PRE_COMMIT_TO_REF"] = featSHA
+		envForce["PRE_COMMIT_REMOTE_BRANCH"] = "refs/heads/feat/push-hardening"
+		resPCForce, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(""), GitHookOptions{HomeDir: home, Env: envForce})
+		if err != nil || !resPCForce.Blocked {
+			t.Fatalf("PRE_COMMIT_* force-push expected block, got (%+v, %v)", resPCForce, err)
+		}
+		if c := findHookCheck(t, resPCForce.Checks, "no_force_push"); c.Status != checks.StatusFail {
+			t.Errorf("PRE_COMMIT_* no_force_push = %+v, want FAIL", c)
+		}
+		if c := findHookCheck(t, resPCForce.Checks, "sweep_receipt"); c.Status != checks.StatusFail {
+			t.Errorf("PRE_COMMIT_* un-swept sweep_receipt = %+v, want FAIL", c)
+		}
+
+		envDefault := testEnv(home)
+		envDefault["PRE_COMMIT_FROM_REF"] = baseSHA
+		envDefault["PRE_COMMIT_TO_REF"] = featSHA
+		envDefault["PRE_COMMIT_REMOTE_BRANCH"] = "main"
+		resPCDefault, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(""), GitHookOptions{HomeDir: home, Env: envDefault})
+		if err != nil || !resPCDefault.Blocked {
+			t.Fatalf("PRE_COMMIT_* default-branch push expected block, got (%+v, %v)", resPCDefault, err)
+		}
+		if c := findHookCheck(t, resPCDefault.Checks, "default_branch_push"); c.Status != checks.StatusFail {
+			t.Errorf("PRE_COMMIT_* default_branch_push = %+v, want FAIL", c)
+		}
+
+		// 3. Genuine delete-only and tag-only stdin pass cleanly without a sweep receipt.
+		delStdin := "(delete) " + zeroOID + " refs/heads/feat/old " + featSHA + "\n" +
+			"refs/tags/v1.0.0 " + featSHA + " refs/tags/v1.0.0 " + zeroOID + "\n"
+		resDel, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(delStdin), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || resDel.Blocked || !resDel.OK {
+			t.Fatalf("expected genuine delete/tag-only stdin to pass, got (%+v, %v)", resDel, err)
+		}
+		if c := findHookCheck(t, resDel.Checks, "sweep_receipt"); c.Status != checks.StatusPass {
+			t.Errorf("delete/tag-only sweep_receipt = %+v, want PASS", c)
+		}
+
+		// 4. Multi-ref push with duplicate LocalSHA fails cleanly for both refs when un-swept.
+		dupStdin := "refs/heads/feat/push-hardening " + featSHA + " refs/heads/feat/dup-a " + featSHA + "\n" +
+			"refs/heads/feat/push-hardening " + featSHA + " refs/heads/feat/dup-b " + zeroOID + "\n"
+		resDupUnswept, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(dupStdin), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resDupUnswept.Blocked {
+			t.Fatalf("expected un-swept multi-ref push to block, got (%+v, %v)", resDupUnswept, err)
+		}
+		if c := findHookCheck(t, resDupUnswept.Checks, "no_force_push"); c.Status != checks.StatusPass {
+			t.Errorf("no_force_push with LocalSHA==RemoteSHA = %+v, want PASS", c)
+		}
+		dupSweep := findHookCheck(t, resDupUnswept.Checks, "sweep_receipt")
+		if dupSweep.Status != checks.StatusFail || !strings.Contains(dupSweep.Detail, "refs/heads/feat/dup-a") || !strings.Contains(dupSweep.Detail, "refs/heads/feat/dup-b") {
+			t.Errorf("expected sweep_receipt failure listing both dup refs, got %+v", dupSweep)
+		}
+
+		// 5. Stamp receipt for featSHA; empty stdin, PRE_COMMIT_* (with ref name), and multi-ref dedup push all pass.
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		stampCleanFeatureReceipt(t, ctx, repo, home, env, cfg, featSHA)
+
+		resEmptyStamped, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(""), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || resEmptyStamped.Blocked || !resEmptyStamped.OK {
+			t.Fatalf("expected stamped empty-stdin pre-push to pass, got (%+v, %v)", resEmptyStamped, err)
+		}
+
+		envPCValid := testEnv(home)
+		envPCValid["PRE_COMMIT_FROM_REF"] = zeroOID
+		envPCValid["PRE_COMMIT_TO_REF"] = "HEAD"
+		envPCValid["PRE_COMMIT_REMOTE_BRANCH"] = "feat/push-hardening"
+		resPCValid, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(""), GitHookOptions{HomeDir: home, Env: envPCValid})
+		if err != nil || resPCValid.Blocked || !resPCValid.OK {
+			t.Fatalf("expected stamped PRE_COMMIT_* pre-push to pass, got (%+v, %v)", resPCValid, err)
+		}
+
+		resDupStamped, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(dupStdin), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || resDupStamped.Blocked || !resDupStamped.OK {
+			t.Fatalf("expected stamped multi-ref dedup pre-push to pass, got (%+v, %v)", resDupStamped, err)
+		}
+	})
+
+	t.Run("PreCommitSinglePassNoRenamesMoveDetection", func(t *testing.T) {
+		t.Parallel()
+		codexProjectTOML := strings.Replace(minimalProjectTOML, `harnesses = ["claude"]`, `harnesses = ["codex"]`, 1)
+		repo, home, env := initTestGitRepo(t, codexProjectTOML)
+
+		if _, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo: %v", err)
+		}
+		runTestGit(t, repo, "add", ".")
+		runTestGit(t, repo, "commit", "-m", "sync AGENTS.md")
+		runTestGit(t, repo, "checkout", "-b", "feat/rename-guard")
+
+		// 1. git mv AGENTS.md AGENTS_moved.md must trigger repo_sync FAIL via --no-renames D+A emission.
+		runTestGit(t, repo, "mv", "AGENTS.md", "AGENTS_moved.md")
+		resMoveAgents, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resMoveAgents.Blocked {
+			t.Fatalf("expected pre-commit to block git mv AGENTS.md, got (%+v, %v)", resMoveAgents, err)
+		}
+		if c := findHookCheck(t, resMoveAgents.Checks, "repo_sync"); c.Status != checks.StatusFail {
+			t.Errorf("repo_sync after git mv AGENTS.md = %+v, want FAIL", c)
+		}
+		runTestGit(t, repo, "reset", "--hard", "HEAD")
+
+		// 2. git mv docs/intent.md docs/intent_moved.md must trigger protected_files FAIL.
+		runTestGit(t, repo, "mv", "docs/intent.md", "docs/intent_moved.md")
+		resMoveProtected, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resMoveProtected.Blocked {
+			t.Fatalf("expected pre-commit to block git mv docs/intent.md, got (%+v, %v)", resMoveProtected, err)
+		}
+		if c := findHookCheck(t, resMoveProtected.Checks, "protected_files"); c.Status != checks.StatusFail {
+			t.Errorf("protected_files after git mv docs/intent.md = %+v, want FAIL", c)
+		}
+		runTestGit(t, repo, "reset", "--hard", "HEAD")
+
+		// 3. git mv README.md .env must trigger blocked_staged_globs FAIL (destination is A in --no-renames).
+		runTestGit(t, repo, "mv", "README.md", ".env")
+		resMoveBlocked, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resMoveBlocked.Blocked {
+			t.Fatalf("expected pre-commit to block git mv README.md .env, got (%+v, %v)", resMoveBlocked, err)
+		}
+		if c := findHookCheck(t, resMoveBlocked.Checks, "blocked_staged_globs"); c.Status != checks.StatusFail {
+			t.Errorf("blocked_staged_globs after git mv README.md .env = %+v, want FAIL", c)
+		}
+	})
+
+	t.Run("CommitMsgFastPathZeroGitAndDelegatedReceiptIntegrity", func(t *testing.T) {
+		t.Parallel()
+
+		// 1. Fast path without STEWARDKIT_REQUIRE_FIX_VERIFY=1 performs 0 git spawns:
+		// succeeds with PATH="" in a non-git directory (both Project Mode and Global Mode).
+		nonGitProject := t.TempDir()
+		homeNoGit := t.TempDir()
+		writeTestFile(t, filepath.Join(nonGitProject, ".stewardkit.toml"), minimalProjectTOML, 0o644)
+		msgNoGit := filepath.Join(nonGitProject, "COMMIT_EDITMSG")
+		writeTestFile(t, msgNoGit, "feat: zero git fast path\n", 0o644)
+
+		emptyPathEnv := map[string]string{
+			"PATH":            "",
+			"HOME":            homeNoGit,
+			"USERPROFILE":     homeNoGit,
+			"XDG_CONFIG_HOME": filepath.Join(homeNoGit, ".config"),
+			"XDG_STATE_HOME":  filepath.Join(homeNoGit, ".local", "state"),
+			"XDG_CACHE_HOME":  filepath.Join(homeNoGit, ".cache"),
+			"LOCALAPPDATA":    filepath.Join(homeNoGit, "AppData", "Local"),
+			"APPDATA":         filepath.Join(homeNoGit, "AppData", "Roaming"),
+		}
+		resFastProject, err := RunGitHook(ctx, nonGitProject, "commit-msg", []string{msgNoGit}, nil, GitHookOptions{
+			HomeDir: homeNoGit,
+			Env:     emptyPathEnv,
+		})
+		if err != nil || resFastProject.Blocked || !resFastProject.OK {
+			t.Fatalf("project commit-msg fast path with PATH=\"\" in non-git dir failed: (%+v, %v)", resFastProject, err)
+		}
+
+		nonGitGlobal := t.TempDir()
+		msgGlobal := filepath.Join(nonGitGlobal, "COMMIT_EDITMSG")
+		writeTestFile(t, msgGlobal, "chore: global zero git fast path\n", 0o644)
+		resFastGlobal, err := RunGitHook(ctx, nonGitGlobal, "commit-msg", []string{msgGlobal}, nil, GitHookOptions{
+			HomeDir: homeNoGit,
+			Env:     emptyPathEnv,
+		})
+		if err != nil || resFastGlobal.Blocked || !resFastGlobal.OK {
+			t.Fatalf("global commit-msg fast path with PATH=\"\" in non-git dir failed: (%+v, %v)", resFastGlobal, err)
+		}
+
+		// Light profile skips git spawns even when STEWARDKIT_REQUIRE_FIX_VERIFY=1.
+		nonGitLight := t.TempDir()
+		lightTOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "light"`, 1)
+		writeTestFile(t, filepath.Join(nonGitLight, ".stewardkit.toml"), lightTOML, 0o644)
+		msgLight := filepath.Join(nonGitLight, "COMMIT_EDITMSG")
+		writeTestFile(t, msgLight, "fix: light profile skips fix-verify\n", 0o644)
+		lightEnv := make(map[string]string, len(emptyPathEnv)+1)
+		for k, v := range emptyPathEnv {
+			lightEnv[k] = v
+		}
+		lightEnv["STEWARDKIT_REQUIRE_FIX_VERIFY"] = "1"
+		resFastLight, err := RunGitHook(ctx, nonGitLight, "commit-msg", []string{msgLight}, nil, GitHookOptions{
+			HomeDir: homeNoGit,
+			Env:     lightEnv,
+		})
+		if err != nil || resFastLight.Blocked || !resFastLight.OK {
+			t.Fatalf("light-profile commit-msg with STEWARDKIT_REQUIRE_FIX_VERIFY=1 failed: (%+v, %v)", resFastLight, err)
+		}
+
+		// 2. Delegated receipt integrity under STEWARDKIT_REQUIRE_FIX_VERIFY=1 in a real git repo.
+		repo, home, _ := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, repo, "checkout", "-b", "feat/commit-msg-receipt")
+		writeTestFile(t, filepath.Join(repo, "fix.go"), "package main\nfunc fix() {}\n", 0o644)
+		runTestGit(t, repo, "add", "fix.go")
+		runTestGit(t, repo, "commit", "-m", "round 2 fix")
+
+		msgFile := filepath.Join(repo, ".git", "COMMIT_EDITMSG")
+		writeTestFile(t, msgFile, "fix: round 2 class fix\n", 0o644)
+
+		envFix := testEnv(home)
+		envFix["STEWARDKIT_REQUIRE_FIX_VERIFY"] = "1"
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: envFix})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		treeHash, zeroExit, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, repo, "main", "", cfg)
+		if err != nil || zeroExit {
+			t.Fatalf("ComputeNonExemptTreeHash = (%q, %v, %v)", treeHash, zeroExit, err)
+		}
+		storeDir, err := sweepreceipt.ResolveReceiptStoreDir(repo, config.ResolveOptions{HomeDir: home, Env: envFix})
+		if err != nil {
+			t.Fatalf("ResolveReceiptStoreDir: %v", err)
+		}
+		receiptPath := filepath.Join(storeDir, treeHash+".json")
+
+		writeTamperedReceipt := func(rec sweepreceipt.SweepReceipt) {
+			t.Helper()
+			payload, merr := prescreens.MarshalJSONNoEscape(rec)
+			if merr != nil {
+				t.Fatalf("marshal tampered receipt: %v", merr)
+			}
+			writeTestFile(t, receiptPath, string(payload)+"\n", 0o600)
+		}
+
+		cleanStamp := sweepreceipt.PassStamp{
+			Pass:          sweepreceipt.PassFixVerify,
+			AgentID:       "triager-1",
+			LoadedSkill:   "triage",
+			Findings:      0,
+			SeverityTally: "0/0/0/0",
+			PreCommit:     true,
+			StampedAt:     "2026-12-19T23:00:00Z",
+		}
+
+		// 2a. Bad schema_version rejected.
+		writeTamperedReceipt(sweepreceipt.SweepReceipt{
+			SchemaVersion:     999,
+			NonExemptTreeHash: treeHash,
+			Stamps:            []sweepreceipt.PassStamp{cleanStamp},
+		})
+		resBadSchema, err := RunGitHook(ctx, repo, "commit-msg", []string{msgFile}, nil, GitHookOptions{HomeDir: home, Env: envFix})
+		if err != nil || !resBadSchema.Blocked {
+			t.Fatalf("expected bad schema_version receipt to block, got (%+v, %v)", resBadSchema, err)
+		}
+		if c := findHookCheck(t, resBadSchema.Checks, "fix_verify_receipt"); c.Status != checks.StatusFail {
+			t.Errorf("bad schema_version fix_verify_receipt = %+v, want FAIL", c)
+		}
+
+		// 2b. Mismatched non_exempt_tree_hash rejected.
+		writeTamperedReceipt(sweepreceipt.SweepReceipt{
+			SchemaVersion:     sweepreceipt.CurrentSchemaVersion,
+			NonExemptTreeHash: strings.Repeat("a", 64),
+			Stamps:            []sweepreceipt.PassStamp{cleanStamp},
+		})
+		resBadHash, err := RunGitHook(ctx, repo, "commit-msg", []string{msgFile}, nil, GitHookOptions{HomeDir: home, Env: envFix})
+		if err != nil || !resBadHash.Blocked {
+			t.Fatalf("expected mismatched non_exempt_tree_hash receipt to block, got (%+v, %v)", resBadHash, err)
+		}
+		if c := findHookCheck(t, resBadHash.Checks, "fix_verify_receipt"); c.Status != checks.StatusFail {
+			t.Errorf("mismatched tree hash fix_verify_receipt = %+v, want FAIL", c)
+		}
+
+		// 2c. Anonymous agent_id rejected under orchestration_mode=subagents (Hard Ban #3).
+		anonStamp := cleanStamp
+		anonStamp.AgentID = ""
+		writeTamperedReceipt(sweepreceipt.SweepReceipt{
+			SchemaVersion:     sweepreceipt.CurrentSchemaVersion,
+			NonExemptTreeHash: treeHash,
+			Stamps:            []sweepreceipt.PassStamp{anonStamp},
+		})
+		resAnon, err := RunGitHook(ctx, repo, "commit-msg", []string{msgFile}, nil, GitHookOptions{HomeDir: home, Env: envFix})
+		if err != nil || !resAnon.Blocked {
+			t.Fatalf("expected anonymous agent_id fix-verify stamp to block under subagents, got (%+v, %v)", resAnon, err)
+		}
+		if c := findHookCheck(t, resAnon.Checks, "fix_verify_receipt"); c.Status != checks.StatusFail || !strings.Contains(c.Detail, "Hard Ban #3") {
+			t.Errorf("anonymous agent_id fix_verify_receipt = %+v, want Hard Ban #3 FAIL", c)
+		}
+
+		// 2d. Last-write-wins: earlier clean stamp overridden by later dirty stamp is rejected.
+		dirtyStamp := cleanStamp
+		dirtyStamp.Findings = 2
+		writeTamperedReceipt(sweepreceipt.SweepReceipt{
+			SchemaVersion:     sweepreceipt.CurrentSchemaVersion,
+			NonExemptTreeHash: treeHash,
+			Stamps:            []sweepreceipt.PassStamp{cleanStamp, dirtyStamp},
+		})
+		resDirtyLast, err := RunGitHook(ctx, repo, "commit-msg", []string{msgFile}, nil, GitHookOptions{HomeDir: home, Env: envFix})
+		if err != nil || !resDirtyLast.Blocked {
+			t.Fatalf("expected last-write-wins dirty fix-verify stamp to block, got (%+v, %v)", resDirtyLast, err)
+		}
+		if c := findHookCheck(t, resDirtyLast.Checks, "fix_verify_receipt"); c.Status != checks.StatusFail {
+			t.Errorf("last-write-wins dirty fix_verify_receipt = %+v, want FAIL", c)
+		}
+
+		// 2e. Genuine clean stamped receipt passes.
+		_ = os.Remove(receiptPath)
+		if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+			BaseRef: "main", Pass: sweepreceipt.PassFixVerify, AgentID: "triager-1",
+			LoadedSkill: "triage", Findings: 0, SeverityTally: "0/0/0/0",
+			PreCommit: true, HomeDir: home, Config: cfg, Env: envFix,
+		}); err != nil {
+			t.Fatalf("StampPass fix-verify: %v", err)
+		}
+		resValid, err := RunGitHook(ctx, repo, "commit-msg", []string{msgFile}, nil, GitHookOptions{HomeDir: home, Env: envFix})
+		if err != nil || resValid.Blocked || !resValid.OK {
+			t.Fatalf("expected clean attributed fix-verify receipt to pass, got (%+v, %v)", resValid, err)
+		}
+		if c := findHookCheck(t, resValid.Checks, "fix_verify_receipt"); c.Status != checks.StatusPass {
+			t.Errorf("valid fix_verify_receipt = %+v, want PASS", c)
+		}
+	})
+}

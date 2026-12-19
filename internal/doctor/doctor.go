@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -570,18 +571,24 @@ func readBoundedJSONInKitRoot(kitRoot, relPath, label string) (map[string]any, s
 	return data, ""
 }
 
+// winUsersDrivePattern matches any Windows drive-letter user-profile path
+// (e.g., drive letter + `:\users\` or `:/users/`) case-insensitively without
+// embedding forbidden workstation path literals in Go source.
+var winUsersDrivePattern = regexp.MustCompile(`(?i)[A-Za-z]:[/\\]` + `users[/\\]`)
+
+// hookCommandForbiddenMetaChars lists shell chaining, redirection, command
+// substitution, and control characters rejected in hooks.json command strings.
+const hookCommandForbiddenMetaChars = ";&|`$<>()\n\r\x00"
+
 func hasMachineSpecificPathPrefix(s string) bool {
 	lower := strings.ToLower(s)
 	// Assemble user-directory path prefixes without embedding forbidden
 	// workstation path literals directly in production Go source.
 	unixUsers := "/" + "users/"
-	winUsersBack := "c:\\" + "users\\"
-	winUsersSlash := "c:/" + "users/"
 	linuxHome := "/" + "home/"
 	return strings.Contains(lower, unixUsers) ||
-		strings.Contains(lower, winUsersBack) ||
-		strings.Contains(lower, winUsersSlash) ||
-		strings.Contains(lower, linuxHome)
+		strings.Contains(lower, linuxHome) ||
+		winUsersDrivePattern.MatchString(s)
 }
 
 var requiredClaudeHookEvents = []string{
@@ -652,6 +659,12 @@ func validateClaudeHooksManifest(kitRoot, relPath string) []string {
 				}
 				if !strings.HasPrefix(trimmedCmd, "stewardkit hooks ") {
 					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] 'command' must start with 'stewardkit hooks '", label, eventName, idx, cidx))
+				}
+				if strings.ContainsAny(cmdStr, hookCommandForbiddenMetaChars) {
+					errs = append(errs, fmt.Sprintf(
+						"%s hooks.%s[%d].hooks[%d] 'command' %q must not contain shell metacharacters or control characters",
+						label, eventName, idx, cidx, prescreens.RedactSecretsInText(cmdStr),
+					))
 				}
 				if hasMachineSpecificPathPrefix(trimmedCmd) {
 					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] 'command' must not contain hardcoded machine-specific user paths", label, eventName, idx, cidx))

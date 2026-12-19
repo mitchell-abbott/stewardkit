@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/hooks"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
@@ -53,13 +56,9 @@ func (a *App) newHooksInstallCommand() *cobra.Command {
 		Short: "Install StewardKit-managed Git hooks (pre-commit, pre-push, commit-msg).",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg, err := resolveOptionalRepoFlagOrArg(cmd, args, repoFlag)
+			homeDir, repo, err := a.resolveOptionalRepoAndHome(cmd, args, repoFlag, common, "hooks install")
 			if err != nil {
 				return err
-			}
-			homeDir, repo, err := resolveHomeAndRepoFromArg(repoArg, common.home)
-			if err != nil {
-				return a.emitError("hooks install", err, common.asJSON)
 			}
 
 			res, err := hooks.InstallGitHooks(cmd.Context(), repo, hooks.GitHookOptions{
@@ -111,13 +110,9 @@ func (a *App) newHooksUninstallCommand() *cobra.Command {
 		Short: "Remove StewardKit-managed Git hooks while preserving custom user hooks.",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg, err := resolveOptionalRepoFlagOrArg(cmd, args, repoFlag)
+			homeDir, repo, err := a.resolveOptionalRepoAndHome(cmd, args, repoFlag, common, "hooks uninstall")
 			if err != nil {
 				return err
-			}
-			homeDir, repo, err := resolveHomeAndRepoFromArg(repoArg, common.home)
-			if err != nil {
-				return a.emitError("hooks uninstall", err, common.asJSON)
 			}
 
 			res, err := hooks.UninstallGitHooks(cmd.Context(), repo, hooks.GitHookOptions{
@@ -166,13 +161,9 @@ func (a *App) newHooksStatusCommand() *cobra.Command {
 		Short: "Inspect installation status of StewardKit-managed Git hooks.",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg, err := resolveOptionalRepoFlagOrArg(cmd, args, repoFlag)
+			homeDir, repo, err := a.resolveOptionalRepoAndHome(cmd, args, repoFlag, common, "hooks status")
 			if err != nil {
 				return err
-			}
-			homeDir, repo, err := resolveHomeAndRepoFromArg(repoArg, common.home)
-			if err != nil {
-				return a.emitError("hooks status", err, common.asJSON)
 			}
 
 			res, err := hooks.StatusGitHooks(cmd.Context(), repo, hooks.GitHookOptions{
@@ -273,17 +264,63 @@ func (a *App) newHooksRunCommand() *cobra.Command {
 	return cmd
 }
 
-func extractGuardStdinCwd(raw []byte) string {
+type hookStdinMeta struct {
+	Cwd           string `json:"cwd"`
+	HookEventName string `json:"hook_event_name"`
+}
+
+func extractHookStdinMeta(raw []byte) hookStdinMeta {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return ""
+		return hookStdinMeta{}
 	}
-	var probe struct {
-		Cwd string `json:"cwd"`
-	}
+	var probe hookStdinMeta
 	if err := json.Unmarshal(raw, &probe); err != nil {
+		return hookStdinMeta{}
+	}
+	probe.Cwd = strings.TrimSpace(probe.Cwd)
+	probe.HookEventName = strings.TrimSpace(probe.HookEventName)
+	return probe
+}
+
+func isTerminalReader(r io.Reader) bool {
+	if f, ok := r.(*os.File); ok {
+		if fi, err := f.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveGuardRepoRoot resolves the effective repository root for pure-Go hook
+// commands without spawning subprocesses: Project Mode (.stewardkit.toml) wins
+// via config.FindRepoRoot, otherwise Global Mode walks upward to the enclosing
+// .git root (directory or worktree/submodule file), falling back to startDir.
+func resolveGuardRepoRoot(startDir string) string {
+	trimmed := strings.TrimSpace(startDir)
+	if trimmed == "" {
 		return ""
 	}
-	return strings.TrimSpace(probe.Cwd)
+	found, err := config.FindRepoRoot(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	if _, statErr := os.Lstat(filepath.Join(found, config.ConfigFilename)); statErr == nil {
+		return found
+	}
+	cur := found
+	for {
+		if _, statErr := os.Lstat(filepath.Join(cur, ".git")); statErr == nil {
+			return cur
+		}
+		if fsutil.IsFilesystemRoot(cur) {
+			return found
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return found
+		}
+		cur = parent
+	}
 }
 
 func (a *App) newHooksGuardCommand() *cobra.Command {
@@ -324,6 +361,7 @@ func (a *App) newHooksGuardCommand() *cobra.Command {
 				if err != nil {
 					return a.emitError("hooks guard", err, common.asJSON)
 				}
+				repo = resolveGuardRepoRoot(repo)
 			}
 
 			rawStdin, err := io.ReadAll(io.LimitReader(a.stdinReader(), maxGuardStdinBytes+1))
@@ -335,12 +373,10 @@ func (a *App) newHooksGuardCommand() *cobra.Command {
 			}
 
 			if !explicitRepo {
-				if cwd := extractGuardStdinCwd(rawStdin); cwd != "" {
-					if found, ferr := config.FindRepoRoot(cwd); ferr == nil {
-						repo = found
-					}
-				} else if found, ferr := config.FindRepoRoot("."); ferr == nil {
-					repo = found
+				if meta := extractHookStdinMeta(rawStdin); meta.Cwd != "" {
+					repo = resolveGuardRepoRoot(meta.Cwd)
+				} else {
+					repo = resolveGuardRepoRoot(".")
 				}
 			}
 
@@ -392,21 +428,36 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 		Short: "Build a concise Hard Ban #4 workflow reminder for PreCompact or SessionStart hooks.",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg, err := resolveOptionalRepoFlagOrArg(cmd, args, repoFlag)
+			effectiveRepo := repoFlag
+			cleanEvent := strings.TrimSpace(eventFlag)
+			if len(args) == 0 && !cmd.Flags().Changed("repo") {
+				if r := a.stdinReader(); !isTerminalReader(r) {
+					rawStdin, readErr := io.ReadAll(io.LimitReader(r, maxGuardStdinBytes+1))
+					if readErr != nil {
+						return a.emitError("hooks compact-reminder", fmt.Errorf("unable to read compact-reminder stdin: %w", readErr), common.asJSON)
+					}
+					if int64(len(rawStdin)) > maxGuardStdinBytes {
+						return a.emitError("hooks compact-reminder", fmt.Errorf("compact-reminder stdin exceeds %d byte limit", maxGuardStdinBytes), common.asJSON)
+					}
+					meta := extractHookStdinMeta(rawStdin)
+					if meta.Cwd != "" {
+						effectiveRepo = resolveGuardRepoRoot(meta.Cwd)
+					}
+					if !cmd.Flags().Changed("event") && (meta.HookEventName == hooks.GuardEventPreCompact || meta.HookEventName == hooks.GuardEventSessionStart) {
+						cleanEvent = meta.HookEventName
+					}
+				}
+			}
+			homeDir, repo, err := a.resolveOptionalRepoAndHome(cmd, args, effectiveRepo, common, "hooks compact-reminder")
 			if err != nil {
 				return err
 			}
-			cleanEvent := strings.TrimSpace(eventFlag)
 			if cleanEvent != "" && cleanEvent != hooks.GuardEventPreCompact && cleanEvent != hooks.GuardEventSessionStart {
 				return a.emitError(
 					"hooks compact-reminder",
 					fmt.Errorf("invalid --event %q (expected %s or %s)", prescreens.RedactSecretsInText(eventFlag), hooks.GuardEventPreCompact, hooks.GuardEventSessionStart),
 					common.asJSON,
 				)
-			}
-			homeDir, repo, err := resolveHomeAndRepoFromArg(repoArg, common.home)
-			if err != nil {
-				return a.emitError("hooks compact-reminder", err, common.asJSON)
 			}
 
 			res, err := hooks.BuildCompactReminder(cmd.Context(), repo, hooks.CompactReminderOptions{
@@ -433,7 +484,7 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
 	cmd.Flags().StringVar(&eventFlag, "event", "", "Hook event name (PreCompact or SessionStart).")
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to check sweep receipt against (default: configured git.default_branch).")
-	common.bind(cmd.Flags(), "Output compact-reminder payload as JSON (including additionalContext and reminder_markdown).")
+	common.bind(cmd.Flags(), "Output compact-reminder payload as JSON (including hookSpecificOutput, additionalContext, and reminder_markdown).")
 	return cmd
 }
 
@@ -597,13 +648,9 @@ func (a *App) newHooksAllowOnceCommand() *cobra.Command {
 		Short: "Grant a single-use, time-bounded escape-hatch token for an explicit owner-approved exception.",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg, err := resolveOptionalRepoFlagOrArg(cmd, args, repoFlag)
+			homeDir, repo, err := a.resolveOptionalRepoAndHome(cmd, args, repoFlag, common, "hooks allow-once")
 			if err != nil {
 				return err
-			}
-			homeDir, repo, err := resolveHomeAndRepoFromArg(repoArg, common.home)
-			if err != nil {
-				return a.emitError("hooks allow-once", err, common.asJSON)
 			}
 
 			res, err := sweepreceipt.GrantAllowOnce(cmd.Context(), repo, sweepreceipt.AllowOnceOptions{

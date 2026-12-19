@@ -3195,12 +3195,17 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	freezeActive := false
 	freezePath := ""
 	var freezeOpts sweepreceipt.FreezeOptions
-	if opts.Freeze {
+	if opts.Freeze && audit.ok {
 		freezeOpts = sweepreceipt.FreezeOptions{
 			BaseRef: effectiveBase,
 			Reason:  "sweep-prep --freeze",
 			HomeDir: resolvedHome,
 			Config:  cfg,
+		}
+		if hasTreeHash {
+			freezeOpts.Branch = gitState.branch
+			freezeOpts.HeadSHA = gitState.headSHA
+			freezeOpts.NonExemptTreeHash = nonExemptTreeHash
 		}
 		if opts.Now != nil {
 			nowVal := *opts.Now

@@ -76,19 +76,69 @@ func stampIsClean(s PassStamp) bool {
 	return !badFmt && !nonZero
 }
 
-func loadEffectiveConfig(ctx context.Context, repoRoot string, provided *config.Config, resolveOpts config.ResolveOptions) (*config.Config, error) {
+func loadEffectiveConfig(
+	ctx context.Context,
+	repoRoot string,
+	provided *config.Config,
+	resolveOpts config.ResolveOptions,
+	skipGitContext bool,
+) (*config.Config, error) {
 	if provided != nil {
 		return provided, nil
 	}
 	cfg, err := config.Load(ctx, repoRoot, config.LoadOptions{
-		HomeDir:  resolveOpts.HomeDir,
-		Env:      resolveOpts.Env,
-		Platform: resolveOpts.Platform,
+		SkipGitContext: skipGitContext,
+		HomeDir:        resolveOpts.HomeDir,
+		Env:            resolveOpts.Env,
+		Platform:       resolveOpts.Platform,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+func prepareReceiptConfig(
+	ctx context.Context,
+	repoRoot string,
+	provided *config.Config,
+	resolveOpts config.ResolveOptions,
+	skipGitContext bool,
+) (context.Context, *config.Config, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if provided != nil && provided.Mode == config.ModeExcluded {
+		return ctx, provided, true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return ctx, nil, false, err
+	}
+	cfg, err := loadEffectiveConfig(ctx, repoRoot, provided, resolveOpts, skipGitContext)
+	if err != nil {
+		return ctx, nil, false, err
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return ctx, cfg, true, nil
+	}
+	return ctx, cfg, false, nil
+}
+
+func prepareMutatingReceiptConfig(
+	ctx context.Context,
+	repoRoot string,
+	provided *config.Config,
+	resolveOpts config.ResolveOptions,
+	skipGitContext bool,
+) (context.Context, *config.Config, error) {
+	ctx, cfg, excluded, err := prepareReceiptConfig(ctx, repoRoot, provided, resolveOpts, skipGitContext)
+	if err != nil {
+		return ctx, nil, err
+	}
+	if excluded {
+		return ctx, nil, newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	return ctx, cfg, nil
 }
 
 // RecordPendingReceipt writes or updates `<storeDir>/<treeHash>.json` atomically
@@ -184,27 +234,14 @@ func RecordPendingReceipt(
 // StampPass records or updates a review, audit, triage, or fix-verify pass
 // stamp against the live non-exempt diff hash for repoRoot.
 func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
-		return nil, newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	resolveOpts := config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	}
-
-	cfg, err := loadEffectiveConfig(ctx, repoRoot, opts.Config, resolveOpts)
+	ctx, cfg, err := prepareMutatingReceiptConfig(ctx, repoRoot, opts.Config, resolveOpts, false)
 	if err != nil {
 		return nil, err
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return nil, newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
 	}
 
 	pass := strings.TrimSpace(opts.Pass)
@@ -334,34 +371,16 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 // a valid external sweep receipt with every required review pass stamped clean
 // (0 findings, zero non-zero severity counts) and Hard Ban #3 satisfied.
 func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*VerifyResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
-		return &VerifyResult{
-			OK:                   true,
-			Mode:                 config.ModeExcluded,
-			RequiredReviewPasses: []string{},
-			CompletedPasses:      []string{},
-			MissingPasses:        []string{},
-			FailedPasses:         []string{},
-			Issues:               []string{},
-		}, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	resolveOpts := config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	}
-
-	cfg, err := loadEffectiveConfig(ctx, repoRoot, opts.Config, resolveOpts)
+	ctx, cfg, excluded, err := prepareReceiptConfig(ctx, repoRoot, opts.Config, resolveOpts, false)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Mode == config.ModeExcluded {
+	if excluded {
 		return &VerifyResult{
 			OK:                   true,
 			Mode:                 config.ModeExcluded,
@@ -568,4 +587,99 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 		FailedPasses:         failed,
 		Issues:               issues,
 	}, nil
+}
+
+// VerifyPreCommitFixVerify validates that the current non-exempt diff hash for
+// repoRoot has a valid external sweep receipt containing a clean, attributed
+// `--pre-commit` fix-verify pass stamp using last-write-wins semantics.
+// Enforces schema_version and non_exempt_tree_hash integrity via the canonical
+// receipt store reader, verifies stampIsClean, and enforces Hard Ban #3
+// non-empty agent_id when orchestration_mode != "single-agent". Honors
+// config.ModeExcluded with zero I/O.
+func VerifyPreCommitFixVerify(ctx context.Context, repoRoot string, opts VerifyOptions) (verified bool, detail string, err error) {
+	resolveOpts := config.ResolveOptions{
+		HomeDir:  opts.HomeDir,
+		Env:      opts.Env,
+		Platform: opts.Platform,
+	}
+	ctx, cfg, excluded, err := prepareReceiptConfig(ctx, repoRoot, opts.Config, resolveOpts, false)
+	if err != nil {
+		return false, "", err
+	}
+	if excluded {
+		return false, "excluded by user config (projectless.exclude_paths)", nil
+	}
+
+	var treeHash string
+	if opts.PreResolvedGit != nil {
+		_, _, treeHash, _, err = computePreResolvedGitHash(ctx, opts.PreResolvedGit, opts.BaseRef, cfg)
+	} else {
+		_, _, treeHash, _, err = computeLiveGitHash(ctx, repoRoot, opts.BaseRef, opts.HeadRef, cfg)
+	}
+	if err != nil {
+		return false, "", err
+	}
+
+	loc, err := resolveStoreLocation(repoRoot, resolveOpts)
+	if err != nil {
+		return false, "", err
+	}
+
+	rec, _, found, err := readReceiptFromStore(loc, treeHash)
+	if err != nil {
+		return false, "", err
+	}
+	if !found {
+		return false, fmt.Sprintf(
+			"no --pre-commit fix-verify stamp found for current tree (%s); run 'stewardkit sweep-stamp --pass fix-verify --pre-commit'",
+			treeHash[:12],
+		), nil
+	}
+
+	var (
+		latestStamp PassStamp
+		hasFixStamp bool
+	)
+	for _, st := range rec.Stamps {
+		if st.Pass == PassFixVerify {
+			latestStamp = st
+			hasFixStamp = true
+		}
+	}
+	if !hasFixStamp || !latestStamp.PreCommit {
+		return false, fmt.Sprintf(
+			"sweep receipt (%s) is missing a --pre-commit fix-verify stamp; run 'stewardkit sweep-stamp --pass fix-verify --pre-commit'",
+			treeHash[:12],
+		), nil
+	}
+
+	if !stampIsClean(latestStamp) {
+		if latestStamp.Findings != 0 {
+			return false, fmt.Sprintf(
+				"pre-commit fix-verify stamp recorded %d finding(s); resolve before committing",
+				latestStamp.Findings,
+			), nil
+		}
+		badFmt, _ := hasNonZeroSeverityTally(latestStamp.SeverityTally)
+		if badFmt {
+			return false, fmt.Sprintf(
+				"pre-commit fix-verify stamp has invalid severity_tally %q (expected 0/0/0/0)",
+				prescreens.RedactSecretsInText(latestStamp.SeverityTally),
+			), nil
+		}
+		return false, fmt.Sprintf(
+			"pre-commit fix-verify stamp recorded non-zero severity_tally %q (must be 0/0/0/0)",
+			prescreens.RedactSecretsInText(latestStamp.SeverityTally),
+		), nil
+	}
+
+	if strings.ToLower(strings.TrimSpace(cfg.OrchestrationMode)) != "single-agent" &&
+		strings.TrimSpace(latestStamp.AgentID) == "" {
+		return false, fmt.Sprintf(
+			"Hard Ban #3 violation: pre-commit fix-verify pass requires a non-empty agent_id under orchestration_mode=%s",
+			cfg.OrchestrationMode,
+		), nil
+	}
+
+	return true, fmt.Sprintf("verified pre-commit fix-verify stamp (%s)", treeHash[:12]), nil
 }

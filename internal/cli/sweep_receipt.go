@@ -20,6 +20,24 @@ func resolveOptionalRepoFlagOrArg(cmd *cobra.Command, args []string, repoFlag st
 	return repoFlag, nil
 }
 
+func (a *App) resolveOptionalRepoAndHome(
+	cmd *cobra.Command,
+	args []string,
+	repoFlag string,
+	common homeJSONFlags,
+	cmdName string,
+) (homeDir, repo string, err error) {
+	repoArg, err := resolveOptionalRepoFlagOrArg(cmd, args, repoFlag)
+	if err != nil {
+		return "", "", err
+	}
+	homeDir, repo, err = resolveHomeAndRepoFromArg(repoArg, common.home)
+	if err != nil {
+		return "", "", a.emitError(cmdName, err, common.asJSON)
+	}
+	return homeDir, repo, nil
+}
+
 func formatReceiptPassList(passes []string) string {
 	if len(passes) == 0 {
 		return "none"
@@ -45,13 +63,9 @@ func (a *App) newSweepStampCommand() *cobra.Command {
 		Short: "Stamp a completed review, audit, triage, or fix-verify pass onto the external sweep receipt.",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg, err := resolveOptionalRepoFlagOrArg(cmd, args, repoFlag)
+			homeDir, repo, err := a.resolveOptionalRepoAndHome(cmd, args, repoFlag, common, "sweep-stamp")
 			if err != nil {
 				return err
-			}
-			homeDir, repo, err := resolveHomeAndRepoFromArg(repoArg, common.home)
-			if err != nil {
-				return a.emitError("sweep-stamp", err, common.asJSON)
 			}
 
 			res, err := sweepreceipt.StampPass(cmd.Context(), repo, sweepreceipt.StampOptions{
@@ -114,13 +128,9 @@ func (a *App) newSweepVerifyCommand() *cobra.Command {
 		Short: "Verify that the external sweep receipt satisfies all required review passes and Hard Ban #3.",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			repoArg, err := resolveOptionalRepoFlagOrArg(cmd, args, repoFlag)
+			homeDir, repo, err := a.resolveOptionalRepoAndHome(cmd, args, repoFlag, common, "sweep-verify")
 			if err != nil {
 				return err
-			}
-			homeDir, repo, err := resolveHomeAndRepoFromArg(repoArg, common.home)
-			if err != nil {
-				return a.emitError("sweep-verify", err, common.asJSON)
 			}
 
 			res, err := sweepreceipt.VerifyReceipt(cmd.Context(), repo, sweepreceipt.VerifyOptions{

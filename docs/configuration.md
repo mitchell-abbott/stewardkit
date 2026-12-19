@@ -1251,7 +1251,7 @@ Inspect each managed Git hook (`pre-commit`, `pre-push`, `commit-msg`) and class
 Execute a StewardKit Git hook gate deterministically (returns `ok: true` cleanly in `excluded` mode):
 
 - **`pre-commit`** (7 checks): `default_branch`, `blocked_staged_globs`, `protected_files`, `secret_scan`, `repo_sync`, `check_bar`, `tests_parity`.
-- **`pre-push`** (5 checks; reads git pre-push refspecs on stdin up to `1 MiB`): `no_force_push`, `default_branch_push`, `sweep_receipt` (enforces Hard Ban #2 via `sweepreceipt.VerifyReceipt` on each pushed branch ref's `LocalSHA` under default `git.push_policy = "on-delivery"`; deferred under `every-commit`), `check_bar`, `tests_parity`.
+- **`pre-push`** (5 checks; reads git pre-push refspecs on stdin up to `1 MiB`, supports `PRE_COMMIT_FROM_REF`/`PRE_COMMIT_TO_REF`/`PRE_COMMIT_LOCAL_BRANCH`/`PRE_COMMIT_REMOTE_BRANCH`, and fails closed against `HEAD` on empty stdin): `no_force_push`, `default_branch_push`, `sweep_receipt` (enforces Hard Ban #2 via `sweepreceipt.VerifyReceipt` on each pushed branch ref's `LocalSHA` under default `git.push_policy = "on-delivery"`; deferred under `every-commit`), `check_bar`, `tests_parity`.
 - **`commit-msg`** (3 checks; takes the commit message file path as the first hook arg, bounded at `256 KiB`): `no_conflict_markers`, `no_machine_paths`, `fix_verify_receipt` (enforced when `STEWARDKIT_REQUIRE_FIX_VERIFY=1` and `profile != "light"`).
 
 | Flag | Default | Description |
@@ -1265,7 +1265,7 @@ Execute a StewardKit Git hook gate deterministically (returns `ok: true` cleanly
 
 Pure-Go `<10ms` runtime tool-call guard evaluating Claude Code / harness JSON hook payloads on stdin (bounded at `1 MiB`; zero subprocess spawns on the `PreToolUse` fast path). Always writes structured JSON (`GuardDecision` + Claude Code `hookSpecificOutput`) to stdout; on `deny`, also prints a `DENY` summary line to stderr (omitted under `--json`) and exits with code **`2`** (`0` on `allow`, `1` on operational/parse error). Honors `excluded` mode silently.
 
-- **`PreToolUse` ordered rules:** (1) `force_push` (all sessions), (2) `blocked_staged_globs` on `git add` (all sessions), (3) `active_freeze` while `active_freeze.json` is active (all sessions), (4) `protected_files` on `bar.protected_files` writes (all sessions; overridable via single-use `allow-once` token for `protected-file` or `all`), and (5) Hard Ban #1 (`hard_ban_1_lead_edit` / `hard_ban_1_lead_git`) on lead sessions (`agent_type == ""`) whenever subagents are active (`orchestration_mode = "subagents"`, or `"auto"` with `--assume-subagents` / `STEWARDKIT_SUBAGENTS_ACTIVE=1`; overridable via single-use `allow-once` token for `lead-edit`, `git-mutate`, or `all`).
+- **`PreToolUse` ordered rules:** (1) `force_push` (all sessions), (2) `git_hook_bypass` (blocking `--no-verify`, `-n`, and `-c core.hooksPath=...` / `--config-env=core.hooksPath=...` overrides across all sessions), (3) `blocked_staged_globs` on `git add` (all sessions), (4) `active_freeze` while `active_freeze.json` is active (all sessions), (5) `protected_files` on `bar.protected_files` writes (all sessions; overridable via single-use `allow-once` token for `protected-file` or `all`), and (6) Hard Ban #1 (`hard_ban_1_lead_edit` / `hard_ban_1_lead_git`) on lead sessions (`agent_type == ""`) whenever subagents are active (`orchestration_mode = "subagents"`, or `"auto"` with `--assume-subagents` / `STEWARDKIT_SUBAGENTS_ACTIVE=1`; overridable via single-use `allow-once` token for `lead-edit`, `git-mutate`, or `all`).
 - **`PostToolUse` checks:** Appends advisory `additionalContext` on file writes when edited `docs.tests` leaks concrete test figures (`no_test_figures_in_docs`), an edited Project Mode repo specialist (`<repo_dir>/<domain>/SKILL.md`) fails 5-gate validation, or an edited `.stewardkit.toml` fails validation or introduces managed-shim sync drift.
 
 | Flag | Default | Description |
@@ -1278,15 +1278,15 @@ Pure-Go `<10ms` runtime tool-call guard evaluating Claude Code / harness JSON ho
 
 #### `stewardkit hooks compact-reminder [repo]`
 
-Build a concise Hard Ban #4 workflow reminder for `PreCompact` or `SessionStart` (`compact`) hooks containing live config policy, git branch/HEAD, freeze lockfile state, sweep receipt status (`verified`, `zero_change`, `pending`, `missing`), open findings count, all four Hard Bans, and mandatory `steward-orchestrate` / `steward-sweep` re-read paths. Honors `excluded` mode cleanly without disk I/O.
+Build a concise Hard Ban #4 workflow reminder for `PreCompact` or `SessionStart` (`compact`) hooks containing live config policy, git branch/HEAD, freeze lockfile state, sweep receipt status (`verified`, `zero_change`, `pending`, `missing`), open findings count, all four Hard Bans, and mandatory `steward-orchestrate` / `steward-sweep` re-read paths. When `[repo]`/`--repo` is omitted, extracts piped stdin JSON `cwd` (and fallback `hook_event_name` when `--event` is omitted). Honors `excluded` mode cleanly without disk I/O.
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `repo` / `--repo <dir>` | `.` | Target repository directory (walks upward; positional `[repo]` and `--repo` are mutually exclusive). |
-| `--event <PreCompact\|SessionStart>` | `PreCompact` | Compaction/session hook event name. |
+| `repo` / `--repo <dir>` | stdin `cwd` or `.` | Target repository directory (walks upward; positional `[repo]` and `--repo` are mutually exclusive). |
+| `--event <PreCompact\|SessionStart>` | stdin `hook_event_name` or `PreCompact` | Compaction/session hook event name. |
 | `--base <ref>` | configured `git.default_branch` | Base git ref used to check sweep receipt status. |
 | `--home <dir>` | current home | Override user home directory for user-config and external state resolution. |
-| `--json` | `false` | Emit structured JSON (`ok`, `mode`, `event`, `profile`, `orchestration_mode`, `push_policy`, `delivery_mode`, `branch`, `head_sha`, `freeze_active`, `receipt_status`, `open_findings_count`, `required_reads`, `reminder_markdown`, `additionalContext`). |
+| `--json` | `false` | Emit structured JSON (`ok`, `mode`, `event`, `profile`, `orchestration_mode`, `push_policy`, `delivery_mode`, `branch`, `head_sha`, `freeze_active`, `receipt_status`, `open_findings_count`, `required_reads`, `reminder_markdown`, `additionalContext`, and `hookSpecificOutput` `{hookEventName, additionalContext}`). |
 
 #### `stewardkit hooks harness {install, check} [repo]`
 

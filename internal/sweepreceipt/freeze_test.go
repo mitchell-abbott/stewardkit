@@ -420,7 +420,7 @@ func TestSweepReceiptFreezeAndAllowOnceLifecycle(t *testing.T) {
 			m    json.Marshaler
 		}{
 			{"FreezeState", FreezeState{SchemaVersion: 1, RepoRoot: mixed, Branch: mixed, HeadSHA: mixed, NonExemptTreeHash: mixed, FrozenAt: mixed, Reason: mixed}},
-			{"FreezeOptions", FreezeOptions{BaseRef: mixed, Reason: mixed, HomeDir: mixed}},
+			{"FreezeOptions", FreezeOptions{BaseRef: mixed, Branch: mixed, HeadSHA: mixed, NonExemptTreeHash: mixed, Reason: mixed, HomeDir: mixed}},
 			{"FreezeResult", FreezeResult{OK: true, Mode: mixed, Active: true, Action: mixed, FreezePath: mixed, State: &FreezeState{SchemaVersion: 1, Reason: mixed}}},
 			{"AllowOnceToken", AllowOnceToken{SchemaVersion: 1, Action: mixed, Reason: mixed, CreatedAt: mixed, ExpiresAt: mixed}},
 			{"AllowOnceOptions", AllowOnceOptions{Action: mixed, Reason: mixed, TTL: 5 * time.Minute, HomeDir: mixed}},
@@ -453,6 +453,346 @@ func TestSweepReceiptFreezeAndAllowOnceLifecycle(t *testing.T) {
 			if !strings.Contains(s, html) {
 				t.Errorf("%s.MarshalJSON() did not preserve unescaped %q: %s", tc.name, html, s)
 			}
+		}
+	})
+
+	t.Run("pre_resolved_freeze_options_parity_and_validation", func(t *testing.T) {
+		t.Parallel()
+		repo, home, cfg := initTestRepo(t, "strict", "subagents")
+
+		writeTestFile(t, filepath.Join(repo, "src", "app.go"), "package app\n\nfunc Hello() string { return \"preresolved\" }\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "commit for pre-resolved freeze")
+		headSHA := runGit(t, repo, "rev-parse", "HEAD")
+
+		treeHash, zeroChange, err := ComputeNonExemptTreeHash(ctx, repo, "main", headSHA, cfg)
+		if err != nil || zeroChange {
+			t.Fatalf("ComputeNonExemptTreeHash: hash=%q zero=%v err=%v", treeHash, zeroChange, err)
+		}
+
+		fixedNow := time.Date(2026, 12, 19, 23, 15, 0, 0, time.UTC)
+		nowFn := func() time.Time { return fixedNow }
+
+		// 1. Live vs pre-resolved parity.
+		liveRes, err := AcquireFreeze(ctx, repo, FreezeOptions{
+			BaseRef: "main",
+			Reason:  "parity check",
+			HomeDir: home,
+			Config:  cfg,
+			Now:     nowFn,
+		})
+		if err != nil {
+			t.Fatalf("AcquireFreeze(live): %v", err)
+		}
+		liveState := *liveRes.State
+		if _, err := ReleaseFreeze(ctx, repo, FreezeOptions{HomeDir: home, Config: cfg}); err != nil {
+			t.Fatalf("ReleaseFreeze: %v", err)
+		}
+
+		preRes, err := AcquireFreeze(ctx, repo, FreezeOptions{
+			BaseRef:           "main",
+			Branch:            "feat/demo",
+			HeadSHA:           headSHA,
+			NonExemptTreeHash: treeHash,
+			Reason:            "parity check",
+			HomeDir:           home,
+			Config:            cfg,
+			Now:               nowFn,
+		})
+		if err != nil {
+			t.Fatalf("AcquireFreeze(pre-resolved): %v", err)
+		}
+		if preRes.State == nil || *preRes.State != liveState {
+			t.Fatalf("pre-resolved FreezeState mismatch:\n got=%+v\nwant=%+v", preRes.State, liveState)
+		}
+		if _, err := ReleaseFreeze(ctx, repo, FreezeOptions{HomeDir: home, Config: cfg}); err != nil {
+			t.Fatalf("ReleaseFreeze(after pre-resolved): %v", err)
+		}
+
+		// 2. Zero git subprocesses proof: non-git directory succeeds with valid pre-resolved fields.
+		nonGitDir := t.TempDir()
+		nonGitRes, err := AcquireFreeze(ctx, nonGitDir, FreezeOptions{
+			Branch:            "feat/no-git",
+			HeadSHA:           headSHA,
+			NonExemptTreeHash: treeHash,
+			Reason:            "zero-git-spawn proof",
+			HomeDir:           home,
+			Config:            cfg,
+			Now:               nowFn,
+		})
+		if err != nil {
+			t.Fatalf("AcquireFreeze(non-git with pre-resolved fields) should spawn 0 git subprocesses, got err: %v", err)
+		}
+		if !nonGitRes.Active || nonGitRes.State == nil || nonGitRes.State.Branch != "feat/no-git" || nonGitRes.State.HeadSHA != headSHA || nonGitRes.State.NonExemptTreeHash != treeHash {
+			t.Fatalf("unexpected non-git pre-resolved FreezeResult: %+v", nonGitRes)
+		}
+
+		// 3. Fail-closed validation when either HeadSHA or NonExemptTreeHash is set.
+		badCases := []struct {
+			name string
+			opts FreezeOptions
+		}{
+			{
+				name: "head_sha_without_tree_hash",
+				opts: FreezeOptions{HeadSHA: headSHA, Branch: "feat/demo", HomeDir: home, Config: cfg},
+			},
+			{
+				name: "tree_hash_without_head_sha",
+				opts: FreezeOptions{NonExemptTreeHash: treeHash, Branch: "feat/demo", HomeDir: home, Config: cfg},
+			},
+			{
+				name: "invalid_head_sha",
+				opts: FreezeOptions{HeadSHA: "--upload-pack=evil", NonExemptTreeHash: treeHash, Branch: "feat/demo", HomeDir: home, Config: cfg},
+			},
+			{
+				name: "invalid_tree_hash",
+				opts: FreezeOptions{HeadSHA: headSHA, NonExemptTreeHash: "not-a-sha256", Branch: "feat/demo", HomeDir: home, Config: cfg},
+			},
+			{
+				name: "uppercase_tree_hash_rejected",
+				opts: FreezeOptions{HeadSHA: headSHA, NonExemptTreeHash: strings.ToUpper(treeHash), Branch: "feat/demo", HomeDir: home, Config: cfg},
+			},
+			{
+				name: "option_like_branch_rejected",
+				opts: FreezeOptions{HeadSHA: headSHA, NonExemptTreeHash: treeHash, Branch: "--evil", HomeDir: home, Config: cfg},
+			},
+			{
+				name: "branch_with_newline_rejected",
+				opts: FreezeOptions{HeadSHA: headSHA, NonExemptTreeHash: treeHash, Branch: "feat/bad\nbranch", HomeDir: home, Config: cfg},
+			},
+		}
+		for _, tc := range badCases {
+			var recErr *ReceiptError
+			if _, err := AcquireFreeze(ctx, repo, tc.opts); !errors.As(err, &recErr) {
+				t.Errorf("%s: AcquireFreeze err = %v, want *ReceiptError", tc.name, err)
+			}
+		}
+		afterBad, err := ReadFreezeState(ctx, repo, FreezeOptions{HomeDir: home, Config: cfg})
+		if err != nil {
+			t.Fatalf("ReadFreezeState(after invalid cases): %v", err)
+		}
+		if afterBad.Active {
+			t.Fatalf("expected no active_freeze.json created by rejected pre-resolved cases: %+v", afterBad)
+		}
+	})
+
+	t.Run("verify_pre_commit_fix_verify", func(t *testing.T) {
+		t.Parallel()
+		repo, home, cfg := initTestRepo(t, "strict", "subagents")
+
+		writeTestFile(t, filepath.Join(repo, "src", "app.go"), "package app\n\nfunc FixVerify() string { return \"v1\" }\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "commit for fix-verify tests")
+		headSHA := runGit(t, repo, "rev-parse", "HEAD")
+		baseSHA := runGit(t, repo, "rev-parse", "main")
+
+		treeHash, zeroChange, err := ComputeNonExemptTreeHash(ctx, repo, "main", headSHA, cfg)
+		if err != nil || zeroChange {
+			t.Fatalf("ComputeNonExemptTreeHash: hash=%q zero=%v err=%v", treeHash, zeroChange, err)
+		}
+		storeDir, err := ResolveReceiptStoreDir(repo, config.ResolveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ResolveReceiptStoreDir: %v", err)
+		}
+		receiptPath := filepath.Join(storeDir, treeHash+".json")
+
+		// 1. Missing receipt -> (false, clear detail, nil).
+		verified, detail, err := VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{
+			BaseRef: "main", HomeDir: home, Config: cfg,
+		})
+		if err != nil || verified || detail == "" {
+			t.Fatalf("VerifyPreCommitFixVerify(missing receipt) = (%v, %q, %v), want (false, non-empty, nil)", verified, detail, err)
+		}
+
+		// 2. Valid --pre-commit fix-verify stamp -> (true, detail, nil).
+		if _, err := StampPass(ctx, repo, StampOptions{
+			BaseRef:       "main",
+			Pass:          PassFixVerify,
+			AgentID:       "triager-1",
+			LoadedSkill:   "triage",
+			Findings:      0,
+			SeverityTally: "0/0/0/0",
+			PreCommit:     true,
+			HomeDir:       home,
+			Config:        cfg,
+		}); err != nil {
+			t.Fatalf("StampPass(valid pre-commit fix-verify): %v", err)
+		}
+		verified, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{
+			BaseRef: "main", HomeDir: home, Config: cfg,
+		})
+		if err != nil || !verified || !strings.Contains(detail, "verified pre-commit fix-verify stamp") {
+			t.Fatalf("VerifyPreCommitFixVerify(valid) = (%v, %q, %v), want (true, verified..., nil)", verified, detail, err)
+		}
+
+		// 2b. PreResolvedGit path matches live path.
+		verifiedPre, detailPre, err := VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{
+			BaseRef: "main",
+			HomeDir: home,
+			Config:  cfg,
+			PreResolvedGit: &PreResolvedGit{
+				GitToplevel: repo,
+				BaseRef:     "main",
+				DiffBase:    baseSHA,
+				HeadSHA:     headSHA,
+			},
+		})
+		if err != nil || !verifiedPre || detailPre != detail {
+			t.Fatalf("VerifyPreCommitFixVerify(PreResolvedGit) = (%v, %q, %v), want (true, %q, nil)", verifiedPre, detailPre, err, detail)
+		}
+
+		// 3. Receipt missing fix-verify stamp (only code-review) -> (false, detail, nil).
+		writeRawReceipt := func(rec SweepReceipt) {
+			t.Helper()
+			raw, merr := rec.MarshalJSON()
+			if merr != nil {
+				t.Fatalf("MarshalJSON: %v", merr)
+			}
+			if werr := os.WriteFile(receiptPath, raw, 0o600); werr != nil {
+				t.Fatalf("WriteFile(%s): %v", receiptPath, werr)
+			}
+		}
+
+		writeRawReceipt(SweepReceipt{
+			SchemaVersion:     CurrentSchemaVersion,
+			BaseRef:           "main",
+			HeadSHA:           headSHA,
+			NonExemptTreeHash: treeHash,
+			Stamps: []PassStamp{
+				{Pass: PassCodeReview, AgentID: "rev-1", Findings: 0},
+			},
+		})
+		verified, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil || verified || !strings.Contains(detail, "missing") {
+			t.Fatalf("VerifyPreCommitFixVerify(missing stamp) = (%v, %q, %v), want (false, missing..., nil)", verified, detail, err)
+		}
+
+		// 4. Non-pre-commit fix-verify stamp rejected.
+		writeRawReceipt(SweepReceipt{
+			SchemaVersion:     CurrentSchemaVersion,
+			BaseRef:           "main",
+			HeadSHA:           headSHA,
+			NonExemptTreeHash: treeHash,
+			Stamps: []PassStamp{
+				{Pass: PassFixVerify, AgentID: "triager-1", Findings: 0, PreCommit: false},
+			},
+		})
+		verified, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil || verified || detail == "" {
+			t.Fatalf("VerifyPreCommitFixVerify(PreCommit=false) = (%v, %q, %v), want (false, non-empty, nil)", verified, detail, err)
+		}
+
+		// 5. Wrong schema_version -> fails closed with *ReceiptError.
+		writeRawReceipt(SweepReceipt{
+			SchemaVersion:     99,
+			BaseRef:           "main",
+			HeadSHA:           headSHA,
+			NonExemptTreeHash: treeHash,
+			Stamps: []PassStamp{
+				{Pass: PassFixVerify, AgentID: "triager-1", Findings: 0, PreCommit: true},
+			},
+		})
+		var recErr *ReceiptError
+		verified, _, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if verified || !errors.As(err, &recErr) {
+			t.Fatalf("VerifyPreCommitFixVerify(bad schema_version) = (%v, err=%v), want (false, *ReceiptError)", verified, err)
+		}
+
+		// 6. Mismatched non_exempt_tree_hash -> fails closed with *ReceiptError.
+		otherHash := strings.Repeat("a", 64)
+		if otherHash == treeHash {
+			otherHash = strings.Repeat("b", 64)
+		}
+		writeRawReceipt(SweepReceipt{
+			SchemaVersion:     CurrentSchemaVersion,
+			BaseRef:           "main",
+			HeadSHA:           headSHA,
+			NonExemptTreeHash: otherHash,
+			Stamps: []PassStamp{
+				{Pass: PassFixVerify, AgentID: "triager-1", Findings: 0, PreCommit: true},
+			},
+		})
+		verified, _, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if verified || !errors.As(err, &recErr) {
+			t.Fatalf("VerifyPreCommitFixVerify(mismatched tree hash) = (%v, err=%v), want (false, *ReceiptError)", verified, err)
+		}
+
+		// 7. Last-write-wins: older clean + newer dirty (findings > 0) -> rejected.
+		writeRawReceipt(SweepReceipt{
+			SchemaVersion:     CurrentSchemaVersion,
+			BaseRef:           "main",
+			HeadSHA:           headSHA,
+			NonExemptTreeHash: treeHash,
+			Stamps: []PassStamp{
+				{Pass: PassFixVerify, AgentID: "triager-1", Findings: 0, PreCommit: true},
+				{Pass: PassFixVerify, AgentID: "triager-2", Findings: 2, PreCommit: true},
+			},
+		})
+		verified, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil || verified || !strings.Contains(detail, "2 finding") {
+			t.Fatalf("VerifyPreCommitFixVerify(older clean + newer dirty) = (%v, %q, %v), want (false, findings..., nil)", verified, detail, err)
+		}
+
+		// 7b. Last-write-wins: older clean + newer non-zero severity_tally -> rejected.
+		writeRawReceipt(SweepReceipt{
+			SchemaVersion:     CurrentSchemaVersion,
+			BaseRef:           "main",
+			HeadSHA:           headSHA,
+			NonExemptTreeHash: treeHash,
+			Stamps: []PassStamp{
+				{Pass: PassFixVerify, AgentID: "triager-1", Findings: 0, SeverityTally: "0/0/0/0", PreCommit: true},
+				{Pass: PassFixVerify, AgentID: "triager-2", Findings: 0, SeverityTally: "0/1/0/0", PreCommit: true},
+			},
+		})
+		verified, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil || verified || !strings.Contains(detail, "severity_tally") {
+			t.Fatalf("VerifyPreCommitFixVerify(newer non-zero severity_tally) = (%v, %q, %v), want (false, severity_tally..., nil)", verified, detail, err)
+		}
+
+		// 7c. Last-write-wins: older dirty + newer clean -> accepted.
+		writeRawReceipt(SweepReceipt{
+			SchemaVersion:     CurrentSchemaVersion,
+			BaseRef:           "main",
+			HeadSHA:           headSHA,
+			NonExemptTreeHash: treeHash,
+			Stamps: []PassStamp{
+				{Pass: PassFixVerify, AgentID: "triager-1", Findings: 3, PreCommit: true},
+				{Pass: PassFixVerify, AgentID: "triager-2", Findings: 0, SeverityTally: "0/0/0/0", PreCommit: true},
+			},
+		})
+		verified, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil || !verified {
+			t.Fatalf("VerifyPreCommitFixVerify(older dirty + newer clean) = (%v, %q, %v), want (true, ..., nil)", verified, detail, err)
+		}
+
+		// 8. Empty agent_id rejected under subagents (Hard Ban #3), allowed under single-agent.
+		writeRawReceipt(SweepReceipt{
+			SchemaVersion:     CurrentSchemaVersion,
+			BaseRef:           "main",
+			HeadSHA:           headSHA,
+			NonExemptTreeHash: treeHash,
+			Stamps: []PassStamp{
+				{Pass: PassFixVerify, AgentID: "   ", Findings: 0, PreCommit: true},
+			},
+		})
+		verified, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil || verified || !strings.Contains(detail, "agent_id") {
+			t.Fatalf("VerifyPreCommitFixVerify(empty agent_id under subagents) = (%v, %q, %v), want (false, agent_id..., nil)", verified, detail, err)
+		}
+
+		singleCfg := *cfg
+		singleCfg.OrchestrationMode = "single-agent"
+		verified, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: &singleCfg})
+		if err != nil || !verified {
+			t.Fatalf("VerifyPreCommitFixVerify(empty agent_id under single-agent) = (%v, %q, %v), want (true, ..., nil)", verified, detail, err)
+		}
+
+		// 9. ModeExcluded -> (false, excluded detail, nil) with zero I/O.
+		exclCfg := *cfg
+		exclCfg.Mode = config.ModeExcluded
+		verified, detail, err = VerifyPreCommitFixVerify(ctx, t.TempDir(), VerifyOptions{HomeDir: home, Config: &exclCfg})
+		if err != nil || verified || !strings.Contains(detail, "excluded") {
+			t.Fatalf("VerifyPreCommitFixVerify(ModeExcluded) = (%v, %q, %v), want (false, excluded..., nil)", verified, detail, err)
 		}
 	})
 }

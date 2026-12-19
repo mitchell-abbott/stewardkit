@@ -329,11 +329,21 @@ func (r *CheckBarReport) ToDict() map[string]any {
 
 // Options configures RunCheckBar.
 // A nil IncludePrescreens defaults to true.
+// When SkipAdvisoryPrescreens is true (and prescreens are enabled), WARN-only
+// perf_prescreen and dedup_prescreen are skipped while FAIL-capable secret_scan
+// and python_compat remain active.
+// When SkipDocReaders is true, checkDocReadersGate is skipped for callers that
+// run testparity doc-reader checks directly.
+// When Config is non-nil, RunCheckBar reuses it instead of calling config.Load
+// again while still enforcing config.ModeExcluded fail-closed.
 type Options struct {
-	BaseRef           *string
-	AllowProtected    bool
-	IncludePrescreens *bool
-	HomeDir           string
+	BaseRef                *string
+	AllowProtected         bool
+	IncludePrescreens      *bool
+	SkipAdvisoryPrescreens bool
+	SkipDocReaders         bool
+	HomeDir                string
+	Config                 *config.Config
 }
 
 // Bool returns a pointer to v for optional boolean Options fields.
@@ -4995,37 +5005,47 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
+		return nil, &CheckBarError{
+			Msg: "directory is excluded by user config (projectless.exclude_paths)",
+		}
+	}
 
 	root, err := ResolveRepoRoot(repoRoot)
 	if err != nil {
 		return nil, err
 	}
 
-	var resolvedHome string
-	if opts.HomeDir != "" {
-		expandedHome, herr := config.ExpandUser(opts.HomeDir)
-		if herr != nil {
-			return nil, &CheckBarError{
-				Msg: fmt.Sprintf("unable to resolve home directory %s: %v", opts.HomeDir, herr),
-				Err: herr,
+	var cfg *config.Config
+	if opts.Config != nil {
+		cfg = opts.Config
+	} else {
+		var resolvedHome string
+		if opts.HomeDir != "" {
+			expandedHome, herr := config.ExpandUser(opts.HomeDir)
+			if herr != nil {
+				return nil, &CheckBarError{
+					Msg: fmt.Sprintf("unable to resolve home directory %s: %v", opts.HomeDir, herr),
+					Err: herr,
+				}
+			}
+			resolvedHome, herr = fsutil.ResolveDirStrictCycles(expandedHome)
+			if herr != nil {
+				return nil, &CheckBarError{
+					Msg: fmt.Sprintf("unable to resolve home directory %s: %v", opts.HomeDir, herr),
+					Err: herr,
+				}
 			}
 		}
-		resolvedHome, herr = fsutil.ResolveDirStrictCycles(expandedHome)
-		if herr != nil {
-			return nil, &CheckBarError{
-				Msg: fmt.Sprintf("unable to resolve home directory %s: %v", opts.HomeDir, herr),
-				Err: herr,
-			}
-		}
-	}
 
-	resolvedCfg, err := config.ResolveWithSources(ctx, root, config.LoadOptions{
-		HomeDir: resolvedHome,
-	})
-	if err != nil {
-		return nil, err
+		resolvedCfg, err := config.ResolveWithSources(ctx, root, config.LoadOptions{
+			HomeDir: resolvedHome,
+		})
+		if err != nil {
+			return nil, err
+		}
+		cfg = resolvedCfg.Config
 	}
-	cfg := resolvedCfg.Config
 	if cfg.Mode == config.ModeExcluded {
 		return nil, &CheckBarError{
 			Msg: "directory is excluded by user config (projectless.exclude_paths)",
@@ -5053,7 +5073,13 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 	if err != nil {
 		return nil, err
 	}
-	docCheck, docReaders := checkDocReadersGate(root, cfg, &parseErrors)
+	var (
+		docCheck   checks.CheckResult
+		docReaders = []testparsers.DocReaderFinding{}
+	)
+	if !opts.SkipDocReaders {
+		docCheck, docReaders = checkDocReadersGate(root, cfg, &parseErrors)
+	}
 	figCheck, figureViolations := checkNoTestFiguresGate(root, cfg, &parseErrors)
 	specGenCheck, specGenViolations, err := checkSpecialistGeneratedAt(ctx, root, cfg, gitCache)
 	if err != nil {
@@ -5068,7 +5094,12 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 		return nil, err
 	}
 
-	checkList := []checks.CheckResult{protCheck, docCheck, figCheck, specGenCheck, specFreshCheck, intentPropCheck}
+	checkList := make([]checks.CheckResult, 0, 10)
+	checkList = append(checkList, protCheck)
+	if !opts.SkipDocReaders {
+		checkList = append(checkList, docCheck)
+	}
+	checkList = append(checkList, figCheck, specGenCheck, specFreshCheck, intentPropCheck)
 	prescreenFindings := []prescreens.PrescreenFinding{}
 
 	includePrescreens := opts.IncludePrescreens == nil || *opts.IncludePrescreens
@@ -5078,20 +5109,31 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 			return nil, gerr
 		}
 		if gitInputs != nil {
+			enablePerf := cfg.Bar.PerformanceAudit && !opts.SkipAdvisoryPrescreens
+			enableDedup := cfg.Simplify.DedupPrescreen && !opts.SkipAdvisoryPrescreens
 			psReport := prescreens.RunStaticPrescreens(root, prescreens.Options{
 				DiffText:               gitInputs.diffText,
 				ChangedPaths:           gitInputs.changedPaths,
 				RepoSubpath:            gitInputs.repoSubpath,
 				CaseInsensitiveSubpath: gitInputs.caseInsensitive,
 				ExemptPatterns:         gitInputs.exemptPatterns,
-				EnablePerfPrescreen:    prescreens.Bool(cfg.Bar.PerformanceAudit),
-				EnableDedupPrescreen:   prescreens.Bool(cfg.Simplify.DedupPrescreen),
+				EnablePerfPrescreen:    prescreens.Bool(enablePerf),
+				EnableDedupPrescreen:   prescreens.Bool(enableDedup),
 				DedupMinLines:          cfg.Simplify.MinLines,
 				DedupTestMinLines:      cfg.Simplify.TestMinLines,
 				DedupMinTokens:         cfg.Simplify.MinTokens,
 				DedupIgnoreGlobs:       cfg.Simplify.IgnoreGlobs,
 			})
-			checkList = append(checkList, psReport.Checks...)
+			if opts.SkipAdvisoryPrescreens {
+				for _, c := range psReport.Checks {
+					if c.Name == "perf_prescreen" || c.Name == "dedup_prescreen" {
+						continue
+					}
+					checkList = append(checkList, c)
+				}
+			} else {
+				checkList = append(checkList, psReport.Checks...)
+			}
 			prescreenFindings = psReport.Findings
 		}
 	}

@@ -459,21 +459,22 @@ func (o CompactReminderOptions) MarshalJSON() ([]byte, error) {
 
 // CompactReminderResult is returned by BuildCompactReminder.
 type CompactReminderResult struct {
-	OK                bool     `json:"ok"`
-	Mode              string   `json:"mode"`
-	Event             string   `json:"event"`
-	Profile           string   `json:"profile"`
-	OrchestrationMode string   `json:"orchestration_mode"`
-	PushPolicy        string   `json:"push_policy"`
-	DeliveryMode      string   `json:"delivery_mode"`
-	Branch            string   `json:"branch"`
-	HeadSHA           string   `json:"head_sha"`
-	FreezeActive      bool     `json:"freeze_active"`
-	ReceiptStatus     string   `json:"receipt_status"`
-	OpenFindingsCount int      `json:"open_findings_count"`
-	RequiredReads     []string `json:"required_reads"`
-	ReminderMarkdown  string   `json:"reminder_markdown"`
-	AdditionalContext string   `json:"additionalContext"`
+	OK                 bool                      `json:"ok"`
+	Mode               string                    `json:"mode"`
+	Event              string                    `json:"event"`
+	Profile            string                    `json:"profile"`
+	OrchestrationMode  string                    `json:"orchestration_mode"`
+	PushPolicy         string                    `json:"push_policy"`
+	DeliveryMode       string                    `json:"delivery_mode"`
+	Branch             string                    `json:"branch"`
+	HeadSHA            string                    `json:"head_sha"`
+	FreezeActive       bool                      `json:"freeze_active"`
+	ReceiptStatus      string                    `json:"receipt_status"`
+	OpenFindingsCount  int                       `json:"open_findings_count"`
+	RequiredReads      []string                  `json:"required_reads"`
+	ReminderMarkdown   string                    `json:"reminder_markdown"`
+	AdditionalContext  string                    `json:"additionalContext"`
+	HookSpecificOutput *ClaudeHookSpecificOutput `json:"hookSpecificOutput,omitempty"`
 }
 
 // RedactedCopy returns a deep, non-mutating copy of CompactReminderResult with
@@ -484,22 +485,28 @@ func (r *CompactReminderResult) RedactedCopy() CompactReminderResult {
 			RequiredReads: []string{},
 		}
 	}
+	var hookOut *ClaudeHookSpecificOutput
+	if r.HookSpecificOutput != nil {
+		cp := r.HookSpecificOutput.RedactedCopy()
+		hookOut = &cp
+	}
 	return CompactReminderResult{
-		OK:                r.OK,
-		Mode:              prescreens.RedactSecretsInText(r.Mode),
-		Event:             prescreens.RedactSecretsInText(r.Event),
-		Profile:           prescreens.RedactSecretsInText(r.Profile),
-		OrchestrationMode: prescreens.RedactSecretsInText(r.OrchestrationMode),
-		PushPolicy:        prescreens.RedactSecretsInText(r.PushPolicy),
-		DeliveryMode:      prescreens.RedactSecretsInText(r.DeliveryMode),
-		Branch:            prescreens.RedactSecretsInText(r.Branch),
-		HeadSHA:           prescreens.RedactSecretsInText(r.HeadSHA),
-		FreezeActive:      r.FreezeActive,
-		ReceiptStatus:     prescreens.RedactSecretsInText(r.ReceiptStatus),
-		OpenFindingsCount: r.OpenFindingsCount,
-		RequiredReads:     prescreens.RedactStringSlice(r.RequiredReads),
-		ReminderMarkdown:  prescreens.RedactSecretsInText(r.ReminderMarkdown),
-		AdditionalContext: prescreens.RedactSecretsInText(r.AdditionalContext),
+		OK:                 r.OK,
+		Mode:               prescreens.RedactSecretsInText(r.Mode),
+		Event:              prescreens.RedactSecretsInText(r.Event),
+		Profile:            prescreens.RedactSecretsInText(r.Profile),
+		OrchestrationMode:  prescreens.RedactSecretsInText(r.OrchestrationMode),
+		PushPolicy:         prescreens.RedactSecretsInText(r.PushPolicy),
+		DeliveryMode:       prescreens.RedactSecretsInText(r.DeliveryMode),
+		Branch:             prescreens.RedactSecretsInText(r.Branch),
+		HeadSHA:            prescreens.RedactSecretsInText(r.HeadSHA),
+		FreezeActive:       r.FreezeActive,
+		ReceiptStatus:      prescreens.RedactSecretsInText(r.ReceiptStatus),
+		OpenFindingsCount:  r.OpenFindingsCount,
+		RequiredReads:      prescreens.RedactStringSlice(r.RequiredReads),
+		ReminderMarkdown:   prescreens.RedactSecretsInText(r.ReminderMarkdown),
+		AdditionalContext:  prescreens.RedactSecretsInText(r.AdditionalContext),
+		HookSpecificOutput: hookOut,
 	}
 }
 

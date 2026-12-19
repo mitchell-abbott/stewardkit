@@ -18,7 +18,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None yet |
+| `W3-R1-FC1` | Keep | Bar #1/#3 (Round 1) | Fixed in Round 2 | internal/hooks/guard.go — Hardened shell/git parser (single &, subshells, substitutions, wrappers, pathspec magic, git -C, hook-bypass flags), fixed input.Cwd/Global subdir/case-folded containment, prevented destructive allow-once token burn, and decomposed EvaluateGuard. |
+| `W3-R1-FC2` | Keep | Bar #1/#3 / Performance (Round 1) | Fixed in Round 2 | internal/hooks/git_run.go, internal/checkbar/checkbar.go — Closed empty-stdin pre-push fail-open (PRE_COMMIT_* + HEAD fallback), added --no-renames single-pass staged diff, eliminated discarded advisory prescreens & duplicate doc_readers walks, made commit-msg git lazy, delegated fix-verify to sweepreceipt, and decomposed hook runners. |
+| `W3-R1-FC3` | Keep | Bar #1/#3/#4 (Round 1) | Fixed in Round 2 | internal/hooks/{types,compact,git_hooks,harness_install}.go — Added hookSpecificOutput to CompactReminderResult, sanitized/fenced branch names in Markdown, reused PreResolvedGit & Branch, and consolidated internal/hooks config/root preludes. |
+| `W3-R1-FC4` | Keep | Bar #1/#3 / Performance (Round 1) | Fixed in Round 2 | internal/sweepprep/sweepprep.go, internal/sweepreceipt/{types,store,receipt,freeze,allow_once}.go — Gated --freeze on audit.ok, added pre-resolved FreezeOptions, exported VerifyPreCommitFixVerify, and consolidated receipt preludes and store open. |
+| `W3-R1-FC5` | Keep | Bar #1 / Performance (Round 1) | Fixed in Round 2 | internal/config/load.go — Added SkipGitContext to config.LoadOptions and skipped DetectGitContext on ModeExcluded so hooks guard stays pure-Go with zero git spawns. |
+| `W3-R1-FC6` | Keep | Bar #1/#3 (Round 1) | Fixed in Round 2 | internal/cli/{hooks,sweep_receipt,sweep_prep}.go — Added piped stdin cwd extraction in compact-reminder, Global Mode .git root resolution in hooks guard, and deduplicated CLI repo/home prelude and sweep-prep flag-conflict validation. |
+| `W3-R1-FC7` | Keep | Bar #3/#4 (Round 1) | Fixed in Round 2 | internal/doctor/doctor.go, docs/how-it-works.md — Hardened ValidateKitManifests hooks/hooks.json command metacharacter and all-drive Windows path checks, and synced 6-asset copy allowlist docs. |
 
 ## Completed Branches
 

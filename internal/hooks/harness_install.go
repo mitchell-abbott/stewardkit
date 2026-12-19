@@ -299,40 +299,23 @@ func InstallHarnessHooks(
 	repoRoot string,
 	opts HarnessHookOptions,
 ) (*HarnessHookResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
+	resolveOpts := config.ResolveOptions{
+		HomeDir:  opts.HomeDir,
+		Env:      opts.Env,
+		Platform: opts.Platform,
 	}
-	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
-		return nil, newHooksError("directory is excluded by user config (projectless.exclude_paths)")
+	providedCfg := opts.Config
+	if providedCfg == nil && strings.TrimSpace(repoRoot) == "" {
+		providedCfg = defaultGlobalConfig()
 	}
-	if err := ctx.Err(); err != nil {
+	ctx, cfg, err := prepareMutatingHookConfig(ctx, repoRoot, providedCfg, resolveOpts, true)
+	if err != nil {
 		return nil, err
 	}
 
 	harness, err := validateHarnessName(opts.Harness)
 	if err != nil {
 		return nil, err
-	}
-
-	resolveOpts := config.ResolveOptions{
-		HomeDir:  opts.HomeDir,
-		Env:      opts.Env,
-		Platform: opts.Platform,
-	}
-
-	var cfg *config.Config
-	if opts.Config != nil {
-		cfg = opts.Config
-	} else if strings.TrimSpace(repoRoot) != "" {
-		cfg, err = loadEffectiveConfig(ctx, repoRoot, nil, resolveOpts)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		cfg = defaultGlobalConfig()
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return nil, newHooksError("directory is excluded by user config (projectless.exclude_paths)")
 	}
 
 	baseDir, dirPerm, filePerm, err := resolveHarnessSettingsBase(repoRoot, opts)
@@ -447,24 +430,8 @@ func CheckHarnessHooks(
 	repoRoot string,
 	opts HarnessHookOptions,
 ) (*HarnessHookResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	harness, err := validateHarnessName(opts.Harness)
 	if err != nil {
-		return nil, err
-	}
-	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
-		return &HarnessHookResult{
-			OK:      true,
-			Mode:    config.ModeExcluded,
-			Harness: harness,
-			Action:  HarnessActionExcluded,
-			Events:  []string{},
-			Issues:  []string{},
-		}, nil
-	}
-	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
@@ -473,19 +440,15 @@ func CheckHarnessHooks(
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	}
-
-	var cfg *config.Config
-	if opts.Config != nil {
-		cfg = opts.Config
-	} else if strings.TrimSpace(repoRoot) != "" {
-		cfg, err = loadEffectiveConfig(ctx, repoRoot, nil, resolveOpts)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		cfg = defaultGlobalConfig()
+	providedCfg := opts.Config
+	if providedCfg == nil && strings.TrimSpace(repoRoot) == "" {
+		providedCfg = defaultGlobalConfig()
 	}
-	if cfg.Mode == config.ModeExcluded {
+	ctx, cfg, excluded, err := prepareHookConfig(ctx, repoRoot, providedCfg, resolveOpts, true)
+	if err != nil {
+		return nil, err
+	}
+	if excluded {
 		return &HarnessHookResult{
 			OK:      true,
 			Mode:    config.ModeExcluded,
