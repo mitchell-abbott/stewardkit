@@ -3510,7 +3510,8 @@ func TestValidateTailoredStoreBatch(t *testing.T) {
 		if err := os.MkdirAll(exclRepo, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		userCfgDir := filepath.Join(home, ".config", "stewardkit")
+		cfgBase := filepath.Join(home, ".config")
+		userCfgDir := filepath.Join(cfgBase, "stewardkit")
 		if err := os.MkdirAll(userCfgDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -3524,7 +3525,10 @@ func TestValidateTailoredStoreBatch(t *testing.T) {
 				RepoRoot: exclRepo,
 				Storage:  st,
 				HomeDir:  home,
-				Env:      map[string]string{"XDG_CONFIG_HOME": filepath.Join(home, ".config")},
+				Env: map[string]string{
+					"XDG_CONFIG_HOME": cfgBase,
+					"APPDATA":         cfgBase,
+				},
 			})
 			if err == nil || !strings.Contains(err.Error(), "projectless.exclude_paths") {
 				t.Fatalf("storage=%s: expected ModeExcluded error, got err=%v", st, err)

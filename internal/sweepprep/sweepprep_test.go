@@ -165,6 +165,7 @@ func assertPreCommitSweepFailsCheck(t *testing.T, repo, home, checkName, desc st
 }
 
 func TestPrepareSweepProjectHappyPathAndExemptFiltering(t *testing.T) {
+	t.Parallel()
 	home, repo := initProjectRepo(t, t.TempDir(), nil)
 	installTestSkills(t, home)
 
@@ -268,6 +269,7 @@ func TestPrepareSweepProjectHappyPathAndExemptFiltering(t *testing.T) {
 }
 
 func TestPrepareSweepZeroChangeExit(t *testing.T) {
+	t.Parallel()
 	home, repo := initProjectRepo(t, t.TempDir(), nil)
 	writeFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings\n\nOnly exempt change\n")
 	runGitTest(t, repo, "add", "-A")
@@ -301,6 +303,7 @@ func TestPrepareSweepZeroChangeExit(t *testing.T) {
 }
 
 func TestPrepareSweepDirtyTreeDefaultBranchAndDetachedHead(t *testing.T) {
+	t.Parallel()
 	home, repo := initProjectRepo(t, t.TempDir(), nil)
 	runGitTest(t, repo, "checkout", "main")
 	writeFile(t, filepath.Join(repo, "untracked.txt"), "dirty\n")
@@ -342,6 +345,7 @@ func TestPrepareSweepDirtyTreeDefaultBranchAndDetachedHead(t *testing.T) {
 }
 
 func TestPrepareSweepPrevSHAAndGrepValidation(t *testing.T) {
+	t.Parallel()
 	home, repo := initProjectRepo(t, t.TempDir(), nil)
 
 	writeFile(t, filepath.Join(repo, "src", "app.py"), "def first_step() -> str:\n    return 'v1'\n")
@@ -408,6 +412,7 @@ func TestPrepareSweepPrevSHAAndGrepValidation(t *testing.T) {
 }
 
 func TestPrepareSweepSecretRedactionAcrossBundleAndJSON(t *testing.T) {
+	t.Parallel()
 	home, repo := initProjectRepo(t, t.TempDir(), nil)
 	// Construct a synthetic high-confidence GitHub token without embedding it as a single literal.
 	fakeSecret := "ghp_" + strings.Repeat("A1b2C3d4E", 4)
@@ -572,6 +577,7 @@ func TestPrepareSweepSecretRedactionAcrossBundleAndJSON(t *testing.T) {
 }
 
 func TestPrepareSweepAuditTriggersPrescreenEscalationAndToggles(t *testing.T) {
+	t.Parallel()
 	home, repo := initProjectRepo(t, t.TempDir(), nil)
 	installTestSkills(t, home)
 
@@ -727,6 +733,7 @@ func TestPrepareSweepAuditTriggersPrescreenEscalationAndToggles(t *testing.T) {
 }
 
 func TestPrepareSweepOrchestrationModesAndNoSkills(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		mode       string
 		wantSubstr string
@@ -736,6 +743,7 @@ func TestPrepareSweepOrchestrationModesAndNoSkills(t *testing.T) {
 		{"auto", "**Pause Required (when delegating):** `require_specialist_skills = true`"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
+			t.Parallel()
 			home, repo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
 				cfg.OrchestrationMode = tc.mode
 				cfg.RequireSpecialistSkills = true
@@ -777,6 +785,7 @@ func TestPrepareSweepOrchestrationModesAndNoSkills(t *testing.T) {
 }
 
 func TestPrepareSweepGlobalAndExcludedModes(t *testing.T) {
+	t.Parallel()
 	// 1. Global mode in a git repo (no .stewardkit.toml)
 	base := t.TempDir()
 	home := filepath.Join(base, "home")
@@ -848,6 +857,7 @@ func TestPrepareSweepGlobalAndExcludedModes(t *testing.T) {
 }
 
 func TestPrepareSweepOptInTestsAndSplitTestCmd(t *testing.T) {
+	t.Parallel()
 	home, repo := initProjectRepo(t, t.TempDir(), nil)
 	writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'hi'\n")
 	runGitTest(t, repo, "add", "-A")
@@ -924,6 +934,7 @@ func TestPrepareSweepOptInTestsAndSplitTestCmd(t *testing.T) {
 }
 
 func TestPrepareBaselineSweepMultiChunkOutAndJSON(t *testing.T) {
+	t.Parallel()
 	home, repo := initProjectRepo(t, t.TempDir(), nil)
 	installTestSkills(t, home)
 
@@ -1031,6 +1042,7 @@ func TestPrepareBaselineSweepMultiChunkOutAndJSON(t *testing.T) {
 }
 
 func TestWriteBundleSafelySymlinkAndTraversalRejection(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation requires elevated privileges on Windows")
 	}
@@ -1165,6 +1177,7 @@ func TestWriteBundleSafelySymlinkAndTraversalRejection(t *testing.T) {
 }
 
 func TestMarkdownRenderingSafetyAndFences(t *testing.T) {
+	t.Parallel()
 	// Dynamic backtick fence escaping
 	contentWithTicks := "before\n````python\ncode\n````\nafter"
 	fenced := renderFencedBlock(contentWithTicks, "diff")
@@ -1219,6 +1232,7 @@ func TestMarkdownRenderingSafetyAndFences(t *testing.T) {
 }
 
 func TestPrepareSweepFoldedCheckBarProtectedFiles(t *testing.T) {
+	t.Parallel()
 	home, repo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
 		cfg.Bar.ProtectedFiles = []string{"LOCKED.txt"}
 	})
@@ -1265,6 +1279,7 @@ func TestPrepareSweepFoldedCheckBarProtectedFiles(t *testing.T) {
 	}
 
 	t.Run("folded_specialist_generated_at_standard_and_precommit", func(t *testing.T) {
+		t.Parallel()
 		specHome, specRepo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
 			cfg.Specialists.Storage = "repo"
 			cfg.Specialists.RepoDir = ".stewardkit/specialists"
@@ -1467,6 +1482,7 @@ func TestPrepareSweepFoldedCheckBarProtectedFiles(t *testing.T) {
 	})
 
 	t.Run("folded_repo_specialists_fresh_and_intent_propagation", func(t *testing.T) {
+		t.Parallel()
 		fHome, fRepo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
 			cfg.Specialists.Storage = "repo"
 			cfg.Specialists.RepoDir = ".stewardkit/specialists"
@@ -1618,6 +1634,7 @@ func TestPrepareSweepFoldedCheckBarProtectedFiles(t *testing.T) {
 	})
 
 	t.Run("monorepo_untracked_subdir_collapsed_protected_file", func(t *testing.T) {
+		t.Parallel()
 		base := t.TempDir()
 		uHome := filepath.Join(base, "home")
 		if err := os.MkdirAll(uHome, 0o755); err != nil {
@@ -1688,6 +1705,7 @@ func TestPrepareSweepFoldedCheckBarProtectedFiles(t *testing.T) {
 }
 
 func TestPrepareSweepMonorepoBracketedSubdir(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	home := filepath.Join(base, "home")
 	_ = os.MkdirAll(home, 0o755)
@@ -1741,6 +1759,7 @@ func TestPrepareSweepMonorepoBracketedSubdir(t *testing.T) {
 }
 
 func TestPrepareBaselineSweepTrackedSymlinkTrigger(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation requires elevated privileges on Windows")
 	}
@@ -1885,6 +1904,7 @@ func TestPrepareBaselineSweepTrackedSymlinkTrigger(t *testing.T) {
 }
 
 func TestWriteBundleSafelyRejectsTrailingPathSeparator(t *testing.T) {
+	t.Parallel()
 	home, repo := initProjectRepo(t, t.TempDir(), nil)
 	outBase := filepath.Join(t.TempDir(), "nonexistent_dir")
 	candidates := []string{outBase + "/"}
@@ -1911,6 +1931,7 @@ func TestWriteBundleSafelyRejectsTrailingPathSeparator(t *testing.T) {
 }
 
 func TestPosixPathMatchRollingDPParity(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		normRel string
 		pattern string
@@ -1969,6 +1990,7 @@ func TestPosixPathMatchRollingDPParity(t *testing.T) {
 }
 
 func TestBaselineCrossChunkSkillMatchCacheParity(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	freshGenAt := now.Add(-12 * time.Hour).Format(time.RFC3339)
 
@@ -2220,6 +2242,7 @@ func TestRunOptInTestsRedactsSecretsAcross16KiBTailBoundary(t *testing.T) {
 }
 
 func TestSweepPrepGitErrDetailRedactsSecretsAndURLUserinfo(t *testing.T) {
+	t.Parallel()
 	pat := "ghp_" + strings.Repeat("K1l2M3n4P5", 4)
 	emailPass := "MySec" + "ret99"
 	atPass := "p@ss" + "word123"
@@ -2255,6 +2278,7 @@ func TestSweepPrepGitErrDetailRedactsSecretsAndURLUserinfo(t *testing.T) {
 }
 
 func TestSanitizeAndTruncateTailUTF8SplitMultiByteBoundaries(t *testing.T) {
+	t.Parallel()
 	t.Run("split_multibyte_front_and_tail_boundaries", func(t *testing.T) {
 		// 4-byte emoji U+1F600 = F0 9F 98 80; 3-byte euro U+20AC = E2 82 AC.
 		// Simulate headDropped splitting U+1F600 so only its trailing 3 continuation
@@ -2449,6 +2473,7 @@ func TestSanitizeAndTruncateTailUTF8SplitMultiByteBoundaries(t *testing.T) {
 }
 
 func TestPrepareSweepPreCommitDirtyStagedUnstagedUntrackedAndPriorFindings(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	home, repo := initProjectRepo(t, tmp, nil)
 	installTestSkills(t, home)
@@ -2672,6 +2697,7 @@ func TestPrepareSweepPreCommitDirtyStagedUnstagedUntrackedAndPriorFindings(t *te
 }
 
 func TestPrepareSweepPreCommitBlockedStagedSymlinkLedgerAndUnbornHead(t *testing.T) {
+	t.Parallel()
 	t.Run("blocked_staged_file_fails_git_hygiene_and_never_embeds", func(t *testing.T) {
 		home, repo := initProjectRepo(t, t.TempDir(), nil)
 		stagedSecret := "ghp_" + strings.Repeat("S1t2A3g4E5", 4)
@@ -2777,6 +2803,7 @@ func TestPrepareSweepPreCommitBlockedStagedSymlinkLedgerAndUnbornHead(t *testing
 }
 
 func TestPrepareSweepPreCommitCleanTreeExemptOnlyAndPrevSHARejection(t *testing.T) {
+	t.Parallel()
 	home, repo := initProjectRepo(t, t.TempDir(), nil)
 
 	// 1. Clean working tree -> ZeroChangeExit=true, OK=true, working_tree PASS.
@@ -2834,7 +2861,9 @@ func TestPrepareSweepPreCommitCleanTreeExemptOnlyAndPrevSHARejection(t *testing.
 }
 
 func TestPrepareSweepPreCommitModesOrchestrationAndLightProfile(t *testing.T) {
+	t.Parallel()
 	t.Run("single_agent_no_pause_and_triage_hat_note", func(t *testing.T) {
+		t.Parallel()
 		home, repo := initProjectRepo(t, t.TempDir(), func(c *config.Config) {
 			c.OrchestrationMode = "single-agent"
 			c.RequireSpecialistSkills = true
@@ -2868,6 +2897,7 @@ func TestPrepareSweepPreCommitModesOrchestrationAndLightProfile(t *testing.T) {
 	})
 
 	t.Run("subagents_require_specialist_skills_pause", func(t *testing.T) {
+		t.Parallel()
 		home, repo := initProjectRepo(t, t.TempDir(), func(c *config.Config) {
 			c.OrchestrationMode = "subagents"
 			c.RequireSpecialistSkills = true
@@ -2895,6 +2925,7 @@ func TestPrepareSweepPreCommitModesOrchestrationAndLightProfile(t *testing.T) {
 	})
 
 	t.Run("global_chat_zero_exemptions_and_zero_footprint", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		home := filepath.Join(tmp, "home")
 		repo := filepath.Join(tmp, "global_chat_repo")
@@ -2927,6 +2958,7 @@ func TestPrepareSweepPreCommitModesOrchestrationAndLightProfile(t *testing.T) {
 	})
 
 	t.Run("global_external_reads_external_findings_with_zero_exemptions", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		home := filepath.Join(tmp, "home")
 		repo := filepath.Join(tmp, "global_ext_repo")
@@ -2986,6 +3018,7 @@ func TestPrepareSweepPreCommitModesOrchestrationAndLightProfile(t *testing.T) {
 	})
 
 	t.Run("excluded_mode_fails_closed", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		home := filepath.Join(tmp, "home")
 		repo := filepath.Join(tmp, "excluded_repo")
@@ -3018,6 +3051,7 @@ func TestPrepareSweepPreCommitModesOrchestrationAndLightProfile(t *testing.T) {
 	})
 
 	t.Run("light_profile_skips_triage_and_handles_disabled_findings", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		home := filepath.Join(tmp, "home")
 		repo := filepath.Join(tmp, "light_repo")
@@ -3067,6 +3101,7 @@ func TestPrepareSweepPreCommitModesOrchestrationAndLightProfile(t *testing.T) {
 }
 
 func TestPrepareSweepPreCommitPartiallyStagedDivergentIndexAndAM(t *testing.T) {
+	t.Parallel()
 	t.Run("mm_staged_secret_removed_from_worktree", func(t *testing.T) {
 		home, repo := initProjectRepo(t, t.TempDir(), nil)
 		stagedSecret := "ghp_" + strings.Repeat("Z9y8X7w6V5", 4)
@@ -3120,6 +3155,7 @@ func TestPrepareSweepPreCommitPartiallyStagedDivergentIndexAndAM(t *testing.T) {
 }
 
 func TestPrepareSweepPreCommitCrossBoundaryBlockedRenameAndMonorepo(t *testing.T) {
+	t.Parallel()
 	t.Run("blocked_to_reviewable_git_mv", func(t *testing.T) {
 		home, repo := initProjectRepo(t, t.TempDir(), nil)
 		leakedSecret := "ghp_" + strings.Repeat("L1e2A3k4E5", 4)
@@ -3267,6 +3303,7 @@ func TestPrepareSweepPreCommitCrossBoundaryBlockedRenameAndMonorepo(t *testing.T
 }
 
 func TestPrepareSweepPreCommitFailClosedSecondaryGitErrorsAndUnbornPerBranch(t *testing.T) {
+	t.Parallel()
 	t.Run("fail_closed_canceled_context", func(t *testing.T) {
 		home, repo := initProjectRepo(t, t.TempDir(), nil)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -3390,6 +3427,7 @@ func TestPrepareSweepPreCommitFailClosedSecondaryGitErrorsAndUnbornPerBranch(t *
 }
 
 func TestPrepareSweepPreCommitRenderConfigMatrixAndColonGrepRedaction(t *testing.T) {
+	t.Parallel()
 	t.Run("render_light_single_agent_and_no_skills_and_zero_change", func(t *testing.T) {
 		sr := &skills.DiffSkillRouting{
 			OrchestrationMode: "single-agent",
@@ -3983,6 +4021,7 @@ func makeValidSweepTailoredSkill(domain, ver, stackHash, rulesHash, genAt string
 }
 
 func TestPrepareSweepTailoredSpecialistsLiveContextAndOverlay(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	freshGenAt := now.Add(-12 * time.Hour).Format(time.RFC3339)
 
@@ -4558,6 +4597,7 @@ func redundantFlag(x int) bool {
 
 	// 5. ModeExcluded fails closed before touching repo/git/scope paths.
 	t.Run("mode_excluded_fails_closed", func(t *testing.T) {
+		t.Parallel()
 		exclHome := t.TempDir()
 		exclDir := t.TempDir()
 		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
@@ -4880,6 +4920,7 @@ func redundantFlag(x int) bool {
 	// 8. Automatic diff-scoped simplification trigger (`simplify.auto_sweep = true`)
 	// on a diff containing clones, hotspots, unused helpers, and redundancies.
 	t.Run("auto_sweep_triggers_on_diff_candidates", func(t *testing.T) {
+		t.Parallel()
 		_, _, rep := setupAutoSweepCalcRepo(t, nil, "add feature calc with simplification candidates", "auto_sweep")
 		if !rep.OK {
 			t.Fatalf("auto_sweep should keep OK=true: checks=%+v", rep.Checks)
@@ -4964,6 +5005,7 @@ func redundantFlag(x int) bool {
 
 	// 9. Clean minimal diff with auto_sweep = true produces zero candidates and omits refactoring.
 	t.Run("auto_sweep_clean_diff_zero_candidates", func(t *testing.T) {
+		t.Parallel()
 		cleanHome, cleanRepo := initProjectRepo(t, t.TempDir(), nil)
 		installTestSkills(t, cleanHome)
 		writeFile(t, filepath.Join(cleanHome, ".claude", "skills", "refactor-expert", "SKILL.md"),
@@ -5031,6 +5073,7 @@ func redundantFlag(x int) bool {
 	// 10. light profile (default auto_sweep = false) and explicit auto_sweep = false skip auto-simplify,
 	// while explicit --simplify still overrides and runs.
 	t.Run("auto_sweep_disabled_light_and_explicit_false_with_flag_override", func(t *testing.T) {
+		t.Parallel()
 		cases := []struct {
 			name   string
 			mutCfg func(*config.Config)
@@ -5058,6 +5101,7 @@ func redundantFlag(x int) bool {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				// Normal sweep with auto_sweep disabled must skip simplify entirely.
 				caseHome, caseRepo, rep := setupAutoSweepCalcRepo(t, tc.mutCfg, "add feature calc", tc.name)
 				if rep.SimplifyEnabled || rep.SimplifyRequired || rep.SimplifyMode || rep.SimplifyReport != nil {
@@ -5109,6 +5153,7 @@ func redundantFlag(x int) bool {
 
 	// 11. Secret redaction across auto-triggered SimplifyTriggers and SimplifyReport in Markdown & JSON.
 	t.Run("auto_sweep_secret_redaction_in_triggers_and_report", func(t *testing.T) {
+		t.Parallel()
 		secFrag := "W3x4Y5z6A7"
 		secTok := "ghp_" + strings.Repeat(secFrag, 4)
 
@@ -5988,6 +6033,7 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 	// 4. Advancing-base scenario A: cherry-picked identical commit on main must NOT
 	//    cause sweep-prep zeroChangeExit / sweep-verify deadlock.
 	t.Run("advancing_base_cherry_picked_identical_commit_stays_consistent", func(t *testing.T) {
+		t.Parallel()
 		cherryTmp := t.TempDir()
 		_, cherryRepo := initProjectRepo(t, filepath.Join(cherryTmp, "proj"), nil)
 		cherryHome := filepath.Join(cherryTmp, "home")
@@ -6065,6 +6111,7 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 	// 5. Advancing-base scenario B: unrelated commit on main while feature branch
 	//    only modifies exempt docs/findings.md must agree on zeroChangeExit=true.
 	t.Run("advancing_base_unrelated_commit_preserves_zero_change_exit", func(t *testing.T) {
+		t.Parallel()
 		unrelTmp := t.TempDir()
 		_, unrelRepo := initProjectRepo(t, filepath.Join(unrelTmp, "proj"), nil)
 		unrelHome := filepath.Join(unrelTmp, "home")
@@ -6125,6 +6172,7 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 	// 6. Failed RecordPendingReceipt must render an explicit redacted warning
 	//    and NEVER claim "recorded in external sweep receipt store.".
 	t.Run("failed_record_pending_receipt_renders_redacted_warning", func(t *testing.T) {
+		t.Parallel()
 		blockedHome := t.TempDir()
 		storeDir, err := sweepreceipt.ResolveReceiptStoreDir(repo, config.ResolveOptions{HomeDir: blockedHome})
 		if err != nil {

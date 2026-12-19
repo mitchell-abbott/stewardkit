@@ -444,6 +444,48 @@ func TestResolveSafeExecutable_SymlinkContainment(t *testing.T) {
 	}); got != resolvedSafeGitCmd {
 		t.Errorf("NT git symlink fallthrough: got %q, want %q", got, resolvedSafeGitCmd)
 	}
+
+	t.Run("lazy dir verification rejects symlinked blocked dir and skips missing or non-matching PATH entries", func(t *testing.T) {
+		missingDir := filepath.Join(tmp, "missing_path_dir")
+		nonDirFile := filepath.Join(tmp, "regular_file_in_path")
+		createExecTestFile(t, nonDirFile, "not a directory", true)
+
+		nonMatchingDir := filepath.Join(tmp, "non_matching_dir")
+		createExecTestFile(t, filepath.Join(nonMatchingDir, "other_tool"), "#!/bin/sh\nexit 0\n", true)
+		// Subdirectories matching binary names must be ignored (not regular files).
+		if err := os.MkdirAll(filepath.Join(nonMatchingDir, "git"), 0o755); err != nil {
+			t.Fatalf("mkdir non-regular git dir: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(nonMatchingDir, "git.cmd"), 0o755); err != nil {
+			t.Fatalf("mkdir non-regular git.cmd dir: %v", err)
+		}
+
+		// Missing, non-dir, non-matching, and symlinked-blocked PATH dirs without a safe fallback must return "".
+		blockedOnlyPath := strings.Join([]string{missingDir, nonDirFile, nonMatchingDir, dirLinkToTop}, sep)
+		if got := ResolveSafeExecutable("git", cwdRepo, []string{gitToplevel}, "posix", map[string]string{"PATH": blockedOnlyPath}); got != "" {
+			t.Errorf("POSIX missing/non-matching/symlinked-blocked PATH should return empty, got %q", got)
+		}
+		if got := ResolveSafeExecutable("git", cwdRepo, []string{gitToplevel}, "nt", map[string]string{"PATH": blockedOnlyPath}); got != "" {
+			t.Errorf("NT missing/non-matching/symlinked-blocked PATH should return empty, got %q", got)
+		}
+
+		// With safeBin appended after missing, non-dir, non-matching, and symlinked-blocked dirs, resolution falls through cleanly.
+		fallthroughPath := strings.Join([]string{missingDir, nonDirFile, nonMatchingDir, dirLinkToTop, aliasedLinkOutTrailing, safeBin}, sep)
+		if runtime.GOOS != "windows" {
+			if got := ResolveSafeExecutable("git", cwdRepo, []string{gitToplevel}, "posix", map[string]string{"PATH": fallthroughPath}); got != resolvedSafeGit {
+				t.Errorf("POSIX lazy-verify fallthrough: got %q, want %q", got, resolvedSafeGit)
+			}
+			if got := ResolveSafeExecutable("gh", cwdRepo, []string{gitToplevel}, "posix", map[string]string{"PATH": fallthroughPath}); got != resolvedSafeGh {
+				t.Errorf("POSIX lazy-verify gh fallthrough: got %q, want %q", got, resolvedSafeGh)
+			}
+		}
+		if got := ResolveSafeExecutable("git", cwdRepo, []string{gitToplevel}, "nt", map[string]string{"PATH": fallthroughPath}); got != resolvedSafeGitCmd {
+			t.Errorf("NT lazy-verify fallthrough: got %q, want %q", got, resolvedSafeGitCmd)
+		}
+		if got := ResolveSafeExecutable("gh", cwdRepo, []string{gitToplevel}, "nt", map[string]string{"PATH": fallthroughPath}); got != resolvedSafeGhCmd {
+			t.Errorf("NT lazy-verify gh fallthrough: got %q, want %q", got, resolvedSafeGhCmd)
+		}
+	})
 }
 
 func TestResolveSafeExecutable_SkipsEmptyDotAndRelativePATH(t *testing.T) {

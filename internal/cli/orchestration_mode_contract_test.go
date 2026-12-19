@@ -650,132 +650,149 @@ func TestOrchestrationModeLocalAndUserOverridesOnStrictRepo(t *testing.T) {
 			resolved.Config.OrchestrationMode, resolved.Sources["orchestration_mode"])
 	}
 
-	// 1. doctor exits 0 with specialists PASS (skipped) despite profile=strict + 0 skills
-	docRep, err := doctor.RunDoctor(ctx, repo, doctor.DoctorOptions{
-		HomeDir:     home,
-		KitRoot:     kit,
-		DiskUsageFn: omcAmpleDisk,
+	// 1-3. Run doctor, skills match, sweep-prep, and baseline checks in parallel while .stewardkit.local.toml is in place.
+	// Outer subtest is non-parallel so all read-only checks finish before section 4 removes .stewardkit.local.toml.
+	t.Run("local_override_checks", func(t *testing.T) {
+		// 1. doctor exits 0 with specialists PASS (skipped) despite profile=strict + 0 skills
+		t.Run("doctor", func(t *testing.T) {
+			t.Parallel()
+			docRep, err := doctor.RunDoctor(ctx, repo, doctor.DoctorOptions{
+				HomeDir:     home,
+				KitRoot:     kit,
+				DiskUsageFn: omcAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("RunDoctor failed: %v", err)
+			}
+			if doctor.HasFailures(docRep.Checks) {
+				t.Errorf("doctor expected 0 failures with local single-agent override: %+v", docRep.Checks)
+			}
+			specRes := omcFindCheck(t, docRep.Checks, "specialists")
+			if specRes.Status != checks.StatusPass || !strings.Contains(specRes.Detail, "skipped (orchestration_mode = single-agent)") {
+				t.Errorf("unexpected specialists check: %+v", specRes)
+			}
+
+			code, docOut, errOut := runCLI(t, nil,
+				"doctor", repo,
+				"--home", home,
+				"--kit-root", kit,
+				"--min-free-disk-gb", "0",
+				"--json",
+			)
+			if code != 0 {
+				t.Fatalf("doctor --json expected exit 0, got %d (out=%s err=%s)", code, docOut, errOut)
+			}
+			var docJSON struct {
+				OK     bool                 `json:"ok"`
+				Checks []checks.CheckResult `json:"checks"`
+			}
+			if err := json.Unmarshal([]byte(docOut), &docJSON); err != nil {
+				t.Fatalf("invalid doctor JSON: %v", err)
+			}
+			if !docJSON.OK || omcFindCheck(t, docJSON.Checks, "specialists").Status != checks.StatusPass {
+				t.Errorf("doctor JSON mismatch: %+v", docJSON)
+			}
+		})
+
+		// 2. skills match --from-diff reports single-agent, pause_required=false, no WARN
+		t.Run("skills_match", func(t *testing.T) {
+			t.Parallel()
+			_, routing, _, err := skills.MatchSkillsFromDiff(ctx, repo, skills.MatchFromDiffOptions{HomeDir: home})
+			if err != nil {
+				t.Fatalf("MatchSkillsFromDiff failed: %v", err)
+			}
+			doms := omcDomainSet(routing.Domains)
+			if routing.OrchestrationMode != "single-agent" ||
+				!routing.RequireSpecialistSkills ||
+				routing.PauseRequired ||
+				doms["git-workflow"] ||
+				doms["triage"] {
+				t.Errorf("unexpected routing with local single-agent override: %+v", routing)
+			}
+
+			code, diffOut, errOut := runCLI(t, nil, "skills", "match", "--from-diff", "--repo", repo, "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("skills match --from-diff --json failed (%d): %s %s", code, diffOut, errOut)
+			}
+			var diffJSON map[string]any
+			if err := json.Unmarshal([]byte(diffOut), &diffJSON); err != nil {
+				t.Fatal(err)
+			}
+			if diffJSON["orchestration_mode"] != "single-agent" || diffJSON["pause_required"] != false {
+				t.Errorf("unexpected diff JSON: %v", diffJSON)
+			}
+
+			code, diffHuman, errOut := runCLI(t, nil, "skills", "match", "--from-diff", "--repo", repo, "--home", home)
+			if code != 0 {
+				t.Fatalf("skills match --from-diff human failed (%d): %s %s", code, diffHuman, errOut)
+			}
+			if strings.Contains(diffHuman, "WARN") || !strings.Contains(diffHuman, "advisory in single-agent mode; specialist skills not required") {
+				t.Errorf("unexpected diff human:\n%s", diffHuman)
+			}
+		})
+
+		// 3a. sweep-prep succeeds with pause_required=false and no Pause Required banner
+		t.Run("sweep_prep", func(t *testing.T) {
+			t.Parallel()
+			sp, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{HomeDir: home, DiskUsageFn: omcAmpleDisk})
+			if err != nil {
+				t.Fatalf("PrepareSweep failed: %v", err)
+			}
+			if !sp.OK || sp.OrchestrationMode != "single-agent" || sp.SpecialistRouting == nil || sp.SpecialistRouting.PauseRequired || strings.Contains(sp.BundleMarkdown, "**Pause Required") {
+				t.Errorf("unexpected sweep-prep report with local single-agent override: ok=%v mode=%q sr=%+v",
+					sp.OK, sp.OrchestrationMode, sp.SpecialistRouting)
+			}
+
+			code, spOut, errOut := runCLI(t, nil, "sweep-prep", repo, "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("sweep-prep --json failed (%d): %s %s", code, spOut, errOut)
+			}
+			var spJSON map[string]any
+			if err := json.Unmarshal([]byte(spOut), &spJSON); err != nil {
+				t.Fatal(err)
+			}
+			if spJSON["ok"] != true ||
+				spJSON["orchestration_mode"] != "single-agent" ||
+				spJSON["specialist_routing"].(map[string]any)["pause_required"] != false {
+				t.Errorf("unexpected sweep-prep JSON: %v", spJSON)
+			}
+		})
+
+		// 3b. sweep-prep --baseline succeeds with pause_required=false and no Pause Required banner
+		t.Run("sweep_prep_baseline", func(t *testing.T) {
+			t.Parallel()
+			base, err := sweepprep.PrepareBaselineSweep(ctx, repo, sweepprep.BaselineOptions{HomeDir: home, DiskUsageFn: omcAmpleDisk})
+			if err != nil {
+				t.Fatalf("PrepareBaselineSweep failed: %v", err)
+			}
+			if !base.OK || base.OrchestrationMode != "single-agent" || strings.Contains(base.BundleMarkdown, "**Pause Required") {
+				t.Errorf("unexpected baseline report: ok=%v mode=%q", base.OK, base.OrchestrationMode)
+			}
+			for _, ch := range base.Chunks {
+				if ch.SpecialistRouting == nil || ch.SpecialistRouting.PauseRequired {
+					t.Errorf("baseline chunk %d expected pause_required=false: %+v", ch.Index, ch.SpecialistRouting)
+				}
+			}
+
+			code, baseOut, errOut := runCLI(t, nil, "sweep-prep", "--baseline", repo, "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("sweep-prep --baseline --json failed (%d): %s %s", code, baseOut, errOut)
+			}
+			var baseJSON map[string]any
+			if err := json.Unmarshal([]byte(baseOut), &baseJSON); err != nil {
+				t.Fatal(err)
+			}
+			if baseJSON["ok"] != true || baseJSON["orchestration_mode"] != "single-agent" {
+				t.Errorf("unexpected baseline JSON: %v", baseJSON)
+			}
+			for i, rawCh := range baseJSON["chunks"].([]any) {
+				chSR := rawCh.(map[string]any)["specialist_routing"].(map[string]any)
+				if chSR["pause_required"] != false {
+					t.Errorf("baseline JSON chunk %d pause_required=%v, want false", i, chSR["pause_required"])
+				}
+			}
+		})
 	})
-	if err != nil {
-		t.Fatalf("RunDoctor failed: %v", err)
-	}
-	if doctor.HasFailures(docRep.Checks) {
-		t.Errorf("doctor expected 0 failures with local single-agent override: %+v", docRep.Checks)
-	}
-	specRes := omcFindCheck(t, docRep.Checks, "specialists")
-	if specRes.Status != checks.StatusPass || !strings.Contains(specRes.Detail, "skipped (orchestration_mode = single-agent)") {
-		t.Errorf("unexpected specialists check: %+v", specRes)
-	}
-
-	code, docOut, errOut := runCLI(t, nil,
-		"doctor", repo,
-		"--home", home,
-		"--kit-root", kit,
-		"--min-free-disk-gb", "0",
-		"--json",
-	)
-	if code != 0 {
-		t.Fatalf("doctor --json expected exit 0, got %d (out=%s err=%s)", code, docOut, errOut)
-	}
-	var docJSON struct {
-		OK     bool                 `json:"ok"`
-		Checks []checks.CheckResult `json:"checks"`
-	}
-	if err := json.Unmarshal([]byte(docOut), &docJSON); err != nil {
-		t.Fatalf("invalid doctor JSON: %v", err)
-	}
-	if !docJSON.OK || omcFindCheck(t, docJSON.Checks, "specialists").Status != checks.StatusPass {
-		t.Errorf("doctor JSON mismatch: %+v", docJSON)
-	}
-
-	// 2. skills match --from-diff reports single-agent, pause_required=false, no WARN
-	_, routing, _, err := skills.MatchSkillsFromDiff(ctx, repo, skills.MatchFromDiffOptions{HomeDir: home})
-	if err != nil {
-		t.Fatalf("MatchSkillsFromDiff failed: %v", err)
-	}
-	doms := omcDomainSet(routing.Domains)
-	if routing.OrchestrationMode != "single-agent" ||
-		!routing.RequireSpecialistSkills ||
-		routing.PauseRequired ||
-		doms["git-workflow"] ||
-		doms["triage"] {
-		t.Errorf("unexpected routing with local single-agent override: %+v", routing)
-	}
-
-	code, diffOut, errOut := runCLI(t, nil, "skills", "match", "--from-diff", "--repo", repo, "--home", home, "--json")
-	if code != 0 {
-		t.Fatalf("skills match --from-diff --json failed (%d): %s %s", code, diffOut, errOut)
-	}
-	var diffJSON map[string]any
-	if err := json.Unmarshal([]byte(diffOut), &diffJSON); err != nil {
-		t.Fatal(err)
-	}
-	if diffJSON["orchestration_mode"] != "single-agent" || diffJSON["pause_required"] != false {
-		t.Errorf("unexpected diff JSON: %v", diffJSON)
-	}
-
-	code, diffHuman, errOut := runCLI(t, nil, "skills", "match", "--from-diff", "--repo", repo, "--home", home)
-	if code != 0 {
-		t.Fatalf("skills match --from-diff human failed (%d): %s %s", code, diffHuman, errOut)
-	}
-	if strings.Contains(diffHuman, "WARN") || !strings.Contains(diffHuman, "advisory in single-agent mode; specialist skills not required") {
-		t.Errorf("unexpected diff human:\n%s", diffHuman)
-	}
-
-	// 3. sweep-prep & sweep-prep --baseline succeed with pause_required=false and no Pause Required banner
-	sp, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{HomeDir: home, DiskUsageFn: omcAmpleDisk})
-	if err != nil {
-		t.Fatalf("PrepareSweep failed: %v", err)
-	}
-	if !sp.OK || sp.OrchestrationMode != "single-agent" || sp.SpecialistRouting == nil || sp.SpecialistRouting.PauseRequired || strings.Contains(sp.BundleMarkdown, "**Pause Required") {
-		t.Errorf("unexpected sweep-prep report with local single-agent override: ok=%v mode=%q sr=%+v",
-			sp.OK, sp.OrchestrationMode, sp.SpecialistRouting)
-	}
-
-	code, spOut, errOut := runCLI(t, nil, "sweep-prep", repo, "--home", home, "--json")
-	if code != 0 {
-		t.Fatalf("sweep-prep --json failed (%d): %s %s", code, spOut, errOut)
-	}
-	var spJSON map[string]any
-	if err := json.Unmarshal([]byte(spOut), &spJSON); err != nil {
-		t.Fatal(err)
-	}
-	if spJSON["ok"] != true ||
-		spJSON["orchestration_mode"] != "single-agent" ||
-		spJSON["specialist_routing"].(map[string]any)["pause_required"] != false {
-		t.Errorf("unexpected sweep-prep JSON: %v", spJSON)
-	}
-
-	base, err := sweepprep.PrepareBaselineSweep(ctx, repo, sweepprep.BaselineOptions{HomeDir: home, DiskUsageFn: omcAmpleDisk})
-	if err != nil {
-		t.Fatalf("PrepareBaselineSweep failed: %v", err)
-	}
-	if !base.OK || base.OrchestrationMode != "single-agent" || strings.Contains(base.BundleMarkdown, "**Pause Required") {
-		t.Errorf("unexpected baseline report: ok=%v mode=%q", base.OK, base.OrchestrationMode)
-	}
-	for _, ch := range base.Chunks {
-		if ch.SpecialistRouting == nil || ch.SpecialistRouting.PauseRequired {
-			t.Errorf("baseline chunk %d expected pause_required=false: %+v", ch.Index, ch.SpecialistRouting)
-		}
-	}
-
-	code, baseOut, errOut := runCLI(t, nil, "sweep-prep", "--baseline", repo, "--home", home, "--json")
-	if code != 0 {
-		t.Fatalf("sweep-prep --baseline --json failed (%d): %s %s", code, baseOut, errOut)
-	}
-	var baseJSON map[string]any
-	if err := json.Unmarshal([]byte(baseOut), &baseJSON); err != nil {
-		t.Fatal(err)
-	}
-	if baseJSON["ok"] != true || baseJSON["orchestration_mode"] != "single-agent" {
-		t.Errorf("unexpected baseline JSON: %v", baseJSON)
-	}
-	for i, rawCh := range baseJSON["chunks"].([]any) {
-		chSR := rawCh.(map[string]any)["specialist_routing"].(map[string]any)
-		if chSR["pause_required"] != false {
-			t.Errorf("baseline JSON chunk %d pause_required=%v, want false", i, chSR["pause_required"])
-		}
-	}
 
 	// 4. Headless CI without local override (DisableLocal=true, DisableUser=true) still enforces strict policy
 	ciCfg, err := config.Load(ctx, repo, config.LoadOptions{
@@ -823,81 +840,84 @@ func TestOrchestrationModeLocalAndUserOverridesOnStrictRepo(t *testing.T) {
 	}
 
 	// 5. User-config (~/.config/stewardkit/config.toml) orchestration_mode fallback & precedence
-	userHome := filepath.Join(tmp, "user_home")
-	omcInstallGlobalAll(t, ctx, kit, userHome)
-	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: userHome})
-	if err != nil {
-		t.Fatalf("UserConfigPath failed: %v", err)
-	}
-	ucOpts := config.DefaultUserConfigInitOptions()
-	ucOpts.OrchestrationMode = omcStrPtr("single-agent")
-	ucOpts.Force = true
-	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
-		t.Fatalf("WriteUserConfig failed: %v", err)
-	}
+	t.Run("user_config_fallback_and_precedence", func(t *testing.T) {
+		t.Parallel()
+		userHome := filepath.Join(tmp, "user_home")
+		omcInstallGlobalAll(t, ctx, kit, userHome)
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: userHome})
+		if err != nil {
+			t.Fatalf("UserConfigPath failed: %v", err)
+		}
+		ucOpts := config.DefaultUserConfigInitOptions()
+		ucOpts.OrchestrationMode = omcStrPtr("single-agent")
+		ucOpts.Force = true
+		if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+			t.Fatalf("WriteUserConfig failed: %v", err)
+		}
 
-	// 5a. Project repo omitting orchestration_mode inherits user-config single-agent
-	inheritRepo := filepath.Join(tmp, "inherit_repo")
-	writeFixtureFile(t, inheritRepo, config.ConfigFilename, "[stewardkit]\nprofile = \"strict\"\n")
-	resInherit, err := config.ResolveWithSources(ctx, inheritRepo, config.LoadOptions{HomeDir: userHome})
-	if err != nil {
-		t.Fatalf("ResolveWithSources(inherit) failed: %v", err)
-	}
-	if resInherit.Config.OrchestrationMode != "single-agent" || resInherit.Sources["orchestration_mode"] != "user" {
-		t.Errorf("inherit repo orchestration_mode=%q source=%q, want single-agent/user",
-			resInherit.Config.OrchestrationMode, resInherit.Sources["orchestration_mode"])
-	}
+		// 5a. Project repo omitting orchestration_mode inherits user-config single-agent
+		inheritRepo := filepath.Join(tmp, "inherit_repo")
+		writeFixtureFile(t, inheritRepo, config.ConfigFilename, "[stewardkit]\nprofile = \"strict\"\n")
+		resInherit, err := config.ResolveWithSources(ctx, inheritRepo, config.LoadOptions{HomeDir: userHome})
+		if err != nil {
+			t.Fatalf("ResolveWithSources(inherit) failed: %v", err)
+		}
+		if resInherit.Config.OrchestrationMode != "single-agent" || resInherit.Sources["orchestration_mode"] != "user" {
+			t.Errorf("inherit repo orchestration_mode=%q source=%q, want single-agent/user",
+				resInherit.Config.OrchestrationMode, resInherit.Sources["orchestration_mode"])
+		}
 
-	// 5b. Project repo explicitly setting orchestration_mode = "subagents" beats user config,
-	//     but .stewardkit.local.toml beats both.
-	explicitRepo := filepath.Join(tmp, "explicit_repo")
-	writeFixtureFile(t, explicitRepo, config.ConfigFilename, "[stewardkit]\nprofile = \"strict\"\norchestration_mode = \"subagents\"\n")
-	resExplicit, err := config.ResolveWithSources(ctx, explicitRepo, config.LoadOptions{HomeDir: userHome})
-	if err != nil {
-		t.Fatalf("ResolveWithSources(explicit) failed: %v", err)
-	}
-	if resExplicit.Config.OrchestrationMode != "subagents" || resExplicit.Sources["orchestration_mode"] != "shared" {
-		t.Errorf("explicit repo orchestration_mode=%q source=%q, want subagents/shared",
-			resExplicit.Config.OrchestrationMode, resExplicit.Sources["orchestration_mode"])
-	}
+		// 5b. Project repo explicitly setting orchestration_mode = "subagents" beats user config,
+		//     but .stewardkit.local.toml beats both.
+		explicitRepo := filepath.Join(tmp, "explicit_repo")
+		writeFixtureFile(t, explicitRepo, config.ConfigFilename, "[stewardkit]\nprofile = \"strict\"\norchestration_mode = \"subagents\"\n")
+		resExplicit, err := config.ResolveWithSources(ctx, explicitRepo, config.LoadOptions{HomeDir: userHome})
+		if err != nil {
+			t.Fatalf("ResolveWithSources(explicit) failed: %v", err)
+		}
+		if resExplicit.Config.OrchestrationMode != "subagents" || resExplicit.Sources["orchestration_mode"] != "shared" {
+			t.Errorf("explicit repo orchestration_mode=%q source=%q, want subagents/shared",
+				resExplicit.Config.OrchestrationMode, resExplicit.Sources["orchestration_mode"])
+		}
 
-	writeFixtureFile(t, explicitRepo, config.LocalConfigFilename, "[stewardkit]\norchestration_mode = \"single-agent\"\n")
-	resLocalWins, err := config.ResolveWithSources(ctx, explicitRepo, config.LoadOptions{HomeDir: userHome})
-	if err != nil {
-		t.Fatalf("ResolveWithSources(localWins) failed: %v", err)
-	}
-	if resLocalWins.Config.OrchestrationMode != "single-agent" || resLocalWins.Sources["orchestration_mode"] != "local" {
-		t.Errorf("local override orchestration_mode=%q source=%q, want single-agent/local",
-			resLocalWins.Config.OrchestrationMode, resLocalWins.Sources["orchestration_mode"])
-	}
+		writeFixtureFile(t, explicitRepo, config.LocalConfigFilename, "[stewardkit]\norchestration_mode = \"single-agent\"\n")
+		resLocalWins, err := config.ResolveWithSources(ctx, explicitRepo, config.LoadOptions{HomeDir: userHome})
+		if err != nil {
+			t.Fatalf("ResolveWithSources(localWins) failed: %v", err)
+		}
+		if resLocalWins.Config.OrchestrationMode != "single-agent" || resLocalWins.Sources["orchestration_mode"] != "local" {
+			t.Errorf("local override orchestration_mode=%q source=%q, want single-agent/local",
+				resLocalWins.Config.OrchestrationMode, resLocalWins.Sources["orchestration_mode"])
+		}
 
-	// 5c. Global Mode repo (no .stewardkit.toml) honors user-config orchestration_mode across doctor & sweep-prep
-	globalRepo := filepath.Join(tmp, "global_mode_repo")
-	omcInitGitWithFeatureCommit(t, globalRepo, "feat/global-single-agent")
-	gDoc, err := doctor.RunDoctor(ctx, globalRepo, doctor.DoctorOptions{
-		HomeDir:     userHome,
-		KitRoot:     kit,
-		DiskUsageFn: omcAmpleDisk,
+		// 5c. Global Mode repo (no .stewardkit.toml) honors user-config orchestration_mode across doctor & sweep-prep
+		globalRepo := filepath.Join(tmp, "global_mode_repo")
+		omcInitGitWithFeatureCommit(t, globalRepo, "feat/global-single-agent")
+		gDoc, err := doctor.RunDoctor(ctx, globalRepo, doctor.DoctorOptions{
+			HomeDir:     userHome,
+			KitRoot:     kit,
+			DiskUsageFn: omcAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("RunDoctor(global) failed: %v", err)
+		}
+		if gDoc.Mode != config.ModeGlobal || gDoc.OrchestrationMode != "single-agent" {
+			t.Errorf("global doctor mode=%q orch=%q, want global/single-agent", gDoc.Mode, gDoc.OrchestrationMode)
+		}
+		if omcFindCheck(t, gDoc.Checks, "specialists").Status != checks.StatusPass {
+			t.Errorf("global doctor specialists = %+v, want PASS", omcFindCheck(t, gDoc.Checks, "specialists"))
+		}
+		gSP, err := sweepprep.PrepareSweep(ctx, globalRepo, sweepprep.SweepOptions{
+			HomeDir:     userHome,
+			DiskUsageFn: omcAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(global) failed: %v", err)
+		}
+		if gSP.Mode != config.ModeGlobal || gSP.OrchestrationMode != "single-agent" || gSP.SpecialistRouting == nil || gSP.SpecialistRouting.PauseRequired {
+			t.Errorf("global sweep-prep mismatch: mode=%q orch=%q sr=%+v", gSP.Mode, gSP.OrchestrationMode, gSP.SpecialistRouting)
+		}
 	})
-	if err != nil {
-		t.Fatalf("RunDoctor(global) failed: %v", err)
-	}
-	if gDoc.Mode != config.ModeGlobal || gDoc.OrchestrationMode != "single-agent" {
-		t.Errorf("global doctor mode=%q orch=%q, want global/single-agent", gDoc.Mode, gDoc.OrchestrationMode)
-	}
-	if omcFindCheck(t, gDoc.Checks, "specialists").Status != checks.StatusPass {
-		t.Errorf("global doctor specialists = %+v, want PASS", omcFindCheck(t, gDoc.Checks, "specialists"))
-	}
-	gSP, err := sweepprep.PrepareSweep(ctx, globalRepo, sweepprep.SweepOptions{
-		HomeDir:     userHome,
-		DiskUsageFn: omcAmpleDisk,
-	})
-	if err != nil {
-		t.Fatalf("PrepareSweep(global) failed: %v", err)
-	}
-	if gSP.Mode != config.ModeGlobal || gSP.OrchestrationMode != "single-agent" || gSP.SpecialistRouting == nil || gSP.SpecialistRouting.PauseRequired {
-		t.Errorf("global sweep-prep mismatch: mode=%q orch=%q sr=%+v", gSP.Mode, gSP.OrchestrationMode, gSP.SpecialistRouting)
-	}
 }
 
 func TestOrchestrationModeSweepPrepPreCommitContract(t *testing.T) {

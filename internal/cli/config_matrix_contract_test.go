@@ -889,17 +889,56 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 	}
 
 	// 1. CFG-3a: unborn HEAD fails closed with DeliveryError
-	unborn := filepath.Join(tmpDir, "unborn_repo")
-	cmInitGitRepo(t, unborn, "main", false)
-	_, err := delivery.CheckDelivery(ctx, unborn, delivery.DeliveryOptions{
-		SkipCI:      true,
-		HomeDir:     home,
-		DiskUsageFn: cmAmpleDisk,
+	t.Run("unborn_head_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		unborn := filepath.Join(tmpDir, "unborn_repo")
+		cmInitGitRepo(t, unborn, "main", false)
+		_, err := delivery.CheckDelivery(ctx, unborn, delivery.DeliveryOptions{
+			SkipCI:      true,
+			HomeDir:     home,
+			DiskUsageFn: cmAmpleDisk,
+		})
+		var delivErr *delivery.DeliveryError
+		if !errors.As(err, &delivErr) || !strings.Contains(err.Error(), "unborn HEAD") {
+			t.Errorf("unborn HEAD err=%v, want *DeliveryError mentioning 'unborn HEAD'", err)
+		}
 	})
-	var delivErr *delivery.DeliveryError
-	if !errors.As(err, &delivErr) || !strings.Contains(err.Error(), "unborn HEAD") {
-		t.Errorf("unborn HEAD err=%v, want *DeliveryError mentioning 'unborn HEAD'", err)
-	}
+
+	// 3. CFG-5: RunCleanup fails closed on excluded directories without deleting any files
+	t.Run("excluded_cleanup_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		exclHome := filepath.Join(tmpDir, "excl_home")
+		if err := os.MkdirAll(exclHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		exclDir := filepath.Join(tmpDir, "excluded_cleanup_repo")
+		writeFixtureFile(t, exclDir, ".pytest_cache/keep.txt", "must not be deleted\n")
+		if err := os.MkdirAll(filepath.Join(exclDir, "tmp_pytest_run"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		exclUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exclOpts := config.DefaultUserConfigInitOptions()
+		exclOpts.ExcludePaths = []string{exclDir}
+		exclOpts.Force = true
+		if _, err := config.WriteUserConfig(exclUCPath, exclOpts); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = delivery.RunCleanup(ctx, exclDir, delivery.CleanupOptions{HomeDir: exclHome})
+		var delivErr *delivery.DeliveryError
+		if !errors.As(err, &delivErr) || !strings.Contains(strings.ToLower(err.Error()), "excluded") {
+			t.Errorf("RunCleanup(excluded) err=%v, want *DeliveryError mentioning excluded", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(exclDir, ".pytest_cache", "keep.txt")); statErr != nil {
+			t.Errorf("excluded cleanup deleted marker file: %v", statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(exclDir, "tmp_pytest_run")); statErr != nil {
+			t.Errorf("excluded cleanup deleted tmp_pytest_run: %v", statErr)
+		}
+	})
 
 	// 2. CFG-3b: unresolvable --base fails closed with DeliveryError instead of silently skipping prescreens
 	repo := filepath.Join(tmpDir, "delivery_repo")
@@ -917,48 +956,15 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 	runGitFixture(t, repo, "add", "-A")
 	runGitFixture(t, repo, "commit", "-m", "work commit")
 
-	_, err = delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+	_, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
 		BaseRef:     delivery.String("nonexistent/base-branch"),
 		SkipCI:      true,
 		HomeDir:     home,
 		DiskUsageFn: cmAmpleDisk,
 	})
-	delivErr = nil
+	var delivErr *delivery.DeliveryError
 	if !errors.As(err, &delivErr) || !strings.Contains(err.Error(), "could not be resolved") {
 		t.Errorf("unresolvable --base err=%v, want *DeliveryError mentioning 'could not be resolved'", err)
-	}
-
-	// 3. CFG-5: RunCleanup fails closed on excluded directories without deleting any files
-	exclHome := filepath.Join(tmpDir, "excl_home")
-	if err := os.MkdirAll(exclHome, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	exclDir := filepath.Join(tmpDir, "excluded_cleanup_repo")
-	writeFixtureFile(t, exclDir, ".pytest_cache/keep.txt", "must not be deleted\n")
-	if err := os.MkdirAll(filepath.Join(exclDir, "tmp_pytest_run"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	exclUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
-	if err != nil {
-		t.Fatal(err)
-	}
-	exclOpts := config.DefaultUserConfigInitOptions()
-	exclOpts.ExcludePaths = []string{exclDir}
-	exclOpts.Force = true
-	if _, err := config.WriteUserConfig(exclUCPath, exclOpts); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err = delivery.RunCleanup(ctx, exclDir, delivery.CleanupOptions{HomeDir: exclHome})
-	delivErr = nil
-	if !errors.As(err, &delivErr) || !strings.Contains(strings.ToLower(err.Error()), "excluded") {
-		t.Errorf("RunCleanup(excluded) err=%v, want *DeliveryError mentioning excluded", err)
-	}
-	if _, statErr := os.Stat(filepath.Join(exclDir, ".pytest_cache", "keep.txt")); statErr != nil {
-		t.Errorf("excluded cleanup deleted marker file: %v", statErr)
-	}
-	if _, statErr := os.Stat(filepath.Join(exclDir, "tmp_pytest_run")); statErr != nil {
-		t.Errorf("excluded cleanup deleted tmp_pytest_run: %v", statErr)
 	}
 
 	// 4. CFG-6: remote-tracking base refs normalize cleanly in BOTH branch_target and ci_checks
@@ -1007,28 +1013,34 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 	runGitFixture(t, repo, "push", "-u", "origin", "feat/work")
 	runGitFixture(t, repo, "fetch", "origin")
 
-	for _, remoteRef := range []string{"origin/release/next", "refs/remotes/origin/release/next"} {
-		repOK, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-			BaseRef:         delivery.String(remoteRef),
-			SkipSweepVerify: true,
-			HomeDir:         home,
-			DiskUsageFn:     cmAmpleDisk,
-			GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
-				return cmFakeGHResult(0, greenReleasePR, "")
-			},
-		})
-		if err != nil {
-			t.Fatalf("CheckDelivery(%s) failed: %v", remoteRef, err)
+	t.Run("pushed_feat_work_remote_refs", func(t *testing.T) {
+		for _, remoteRef := range []string{"origin/release/next", "refs/remotes/origin/release/next"} {
+			t.Run(strings.ReplaceAll(remoteRef, "/", "_"), func(t *testing.T) {
+				t.Parallel()
+				repOK, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+					BaseRef:         delivery.String(remoteRef),
+					SkipSweepVerify: true,
+					HomeDir:         home,
+					DiskUsageFn:     cmAmpleDisk,
+					GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
+						return cmFakeGHResult(0, greenReleasePR, "")
+					},
+				})
+				if err != nil {
+					t.Fatalf("CheckDelivery(%s) failed: %v", remoteRef, err)
+				}
+				if !repOK.OK ||
+					cmFindCheck(t, repOK.Checks, "branch_target").Status != checks.StatusPass ||
+					cmFindCheck(t, repOK.Checks, "remote_sync").Status != checks.StatusPass ||
+					cmFindCheck(t, repOK.Checks, "ci_checks").Status != checks.StatusPass {
+					t.Errorf("CheckDelivery(%s) expected PASS, got ok=%v checks=%+v", remoteRef, repOK.OK, repOK.Checks)
+				}
+			})
 		}
-		if !repOK.OK ||
-			cmFindCheck(t, repOK.Checks, "branch_target").Status != checks.StatusPass ||
-			cmFindCheck(t, repOK.Checks, "remote_sync").Status != checks.StatusPass ||
-			cmFindCheck(t, repOK.Checks, "ci_checks").Status != checks.StatusPass {
-			t.Errorf("CheckDelivery(%s) expected PASS, got ok=%v checks=%+v", remoteRef, repOK.OK, repOK.Checks)
-		}
-	}
 
-	greenMainPR := `{
+		t.Run("origin_main", func(t *testing.T) {
+			t.Parallel()
+			greenMainPR := `{
   "number": 89,
   "state": "OPEN",
   "baseRefName": "main",
@@ -1037,20 +1049,22 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
     {"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}
   ]
 }`
-	repOriginMain, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-		BaseRef:         delivery.String("origin/main"),
-		SkipSweepVerify: true,
-		HomeDir:         home,
-		DiskUsageFn:     cmAmpleDisk,
-		GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
-			return cmFakeGHResult(0, greenMainPR, "")
-		},
+			repOriginMain, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+				BaseRef:         delivery.String("origin/main"),
+				SkipSweepVerify: true,
+				HomeDir:         home,
+				DiskUsageFn:     cmAmpleDisk,
+				GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
+					return cmFakeGHResult(0, greenMainPR, "")
+				},
+			})
+			if err != nil || !repOriginMain.OK ||
+				cmFindCheck(t, repOriginMain.Checks, "remote_sync").Status != checks.StatusPass ||
+				cmFindCheck(t, repOriginMain.Checks, "ci_checks").Status != checks.StatusPass {
+				t.Errorf("CheckDelivery(origin/main) failed: err=%v rep=%+v", err, repOriginMain)
+			}
+		})
 	})
-	if err != nil || !repOriginMain.OK ||
-		cmFindCheck(t, repOriginMain.Checks, "remote_sync").Status != checks.StatusPass ||
-		cmFindCheck(t, repOriginMain.Checks, "ci_checks").Status != checks.StatusPass {
-		t.Errorf("CheckDelivery(origin/main) failed: err=%v rep=%+v", err, repOriginMain)
-	}
 
 	// Being on release/next with --base origin/release/next or refs/remotes/origin/release/next
 	// MUST FAIL branch_target in CheckDelivery and WARN branch_target in PrepareSweep.
@@ -1063,39 +1077,45 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 
 	// On feature branch feat/work: origin/HEAD -> release/next matches PR baseRefName
 	runGitFixture(t, repo, "checkout", "feat/work")
-	for _, symRef := range []string{"origin/HEAD", "refs/remotes/origin/HEAD"} {
-		repSymFeat, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-			BaseRef:         delivery.String(symRef),
-			SkipSweepVerify: true,
-			HomeDir:         home,
-			DiskUsageFn:     cmAmpleDisk,
-			GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
-				return cmFakeGHResult(0, greenReleasePR, "")
-			},
-		})
-		if err != nil {
-			t.Fatalf("CheckDelivery(sym feat %s) failed: %v", symRef, err)
-		}
-		if !repSymFeat.OK ||
-			cmFindCheck(t, repSymFeat.Checks, "branch_target").Status != checks.StatusPass ||
-			cmFindCheck(t, repSymFeat.Checks, "remote_sync").Status != checks.StatusPass ||
-			cmFindCheck(t, repSymFeat.Checks, "ci_checks").Status != checks.StatusPass {
-			t.Errorf("CheckDelivery(sym feat %s) expected PASS: %+v", symRef, repSymFeat.Checks)
-		}
+	t.Run("sym_feat_work_refs", func(t *testing.T) {
+		for _, symRef := range []string{"origin/HEAD", "refs/remotes/origin/HEAD"} {
+			t.Run(strings.ReplaceAll(symRef, "/", "_"), func(t *testing.T) {
+				t.Parallel()
+				symHome := t.TempDir()
+				repSymFeat, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+					BaseRef:         delivery.String(symRef),
+					SkipSweepVerify: true,
+					HomeDir:         symHome,
+					DiskUsageFn:     cmAmpleDisk,
+					GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
+						return cmFakeGHResult(0, greenReleasePR, "")
+					},
+				})
+				if err != nil {
+					t.Fatalf("CheckDelivery(sym feat %s) failed: %v", symRef, err)
+				}
+				if !repSymFeat.OK ||
+					cmFindCheck(t, repSymFeat.Checks, "branch_target").Status != checks.StatusPass ||
+					cmFindCheck(t, repSymFeat.Checks, "remote_sync").Status != checks.StatusPass ||
+					cmFindCheck(t, repSymFeat.Checks, "ci_checks").Status != checks.StatusPass {
+					t.Errorf("CheckDelivery(sym feat %s) expected PASS: %+v", symRef, repSymFeat.Checks)
+				}
 
-		sweepSymFeat, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
-			BaseRef:       sweepprep.String(symRef),
-			IncludeSkills: sweepprep.Bool(false),
-			HomeDir:       home,
-			DiskUsageFn:   cmAmpleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(sym feat %s) failed: %v", symRef, err)
+				sweepSymFeat, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+					BaseRef:       sweepprep.String(symRef),
+					IncludeSkills: sweepprep.Bool(false),
+					HomeDir:       symHome,
+					DiskUsageFn:   cmAmpleDisk,
+				})
+				if err != nil {
+					t.Fatalf("PrepareSweep(sym feat %s) failed: %v", symRef, err)
+				}
+				if cmFindCheck(t, sweepSymFeat.Checks, "branch_target").Status != checks.StatusPass {
+					t.Errorf("PrepareSweep(sym feat %s) expected branch_target PASS: %+v", symRef, sweepSymFeat.Checks)
+				}
+			})
 		}
-		if cmFindCheck(t, sweepSymFeat.Checks, "branch_target").Status != checks.StatusPass {
-			t.Errorf("PrepareSweep(sym feat %s) expected branch_target PASS: %+v", symRef, sweepSymFeat.Checks)
-		}
-	}
+	})
 
 	// Unpushed local commit on a previously pushed branch MUST fail remote_sync.
 	t.Run("unpushed_local_commit_fails_remote_sync", func(t *testing.T) {
@@ -1122,21 +1142,27 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 
 	// On detached HEAD: PrepareSweep keeps detached-HEAD branch_target PASS for symrefs and HEAD
 	runGitFixture(t, repo, "checkout", "--detach", "HEAD")
-	for _, detRef := range []string{"origin/HEAD", "refs/remotes/origin/HEAD", "HEAD"} {
-		sweepDet, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
-			BaseRef:       sweepprep.String(detRef),
-			IncludeSkills: sweepprep.Bool(false),
-			HomeDir:       home,
-			DiskUsageFn:   cmAmpleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(detached %s) failed: %v", detRef, err)
+	t.Run("detached_head_refs", func(t *testing.T) {
+		for _, detRef := range []string{"origin/HEAD", "refs/remotes/origin/HEAD", "HEAD"} {
+			t.Run(strings.ReplaceAll(detRef, "/", "_"), func(t *testing.T) {
+				t.Parallel()
+				detHome := t.TempDir()
+				sweepDet, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+					BaseRef:       sweepprep.String(detRef),
+					IncludeSkills: sweepprep.Bool(false),
+					HomeDir:       detHome,
+					DiskUsageFn:   cmAmpleDisk,
+				})
+				if err != nil {
+					t.Fatalf("PrepareSweep(detached %s) failed: %v", detRef, err)
+				}
+				detChk := cmFindCheck(t, sweepDet.Checks, "branch_target")
+				if detChk.Status != checks.StatusPass || !strings.Contains(detChk.Detail, "detached HEAD") {
+					t.Errorf("PrepareSweep(detached %s) branch_target = %+v, want PASS with 'detached HEAD'", detRef, detChk)
+				}
+			})
 		}
-		detChk := cmFindCheck(t, sweepDet.Checks, "branch_target")
-		if detChk.Status != checks.StatusPass || !strings.Contains(detChk.Detail, "detached HEAD") {
-			t.Errorf("PrepareSweep(detached %s) branch_target = %+v, want PASS with 'detached HEAD'", detRef, detChk)
-		}
-	}
+	})
 }
 
 // TestConfigMatrixProfilesBarAndAuditToggles verifies profile = light/standard/strict
@@ -1189,62 +1215,71 @@ func TestConfigMatrixProfilesBarAndAuditToggles(t *testing.T) {
 		if !enabled {
 			label = "audit_off"
 		}
-		aRepo := filepath.Join(tmpDir, label)
-		cmSetupAuditToggleRepo(
-			t, ctx, aRepo, label, enabled,
-			"def load_rows(ids):\n    return [cursor.execute('SELECT * FROM items WHERE id=?', (i,)) for i in ids]\n",
-			true,
-		)
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			aHome := filepath.Join(tmpDir, "home_"+label)
+			if err := os.MkdirAll(aHome, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			aRepo := filepath.Join(tmpDir, label)
+			cmSetupAuditToggleRepo(
+				t, ctx, aRepo, label, enabled,
+				"def load_rows(ids):\n    return [cursor.execute('SELECT * FROM items WHERE id=?', (i,)) for i in ids]\n",
+				true,
+			)
 
-		sp, err := sweepprep.PrepareSweep(ctx, aRepo, sweepprep.SweepOptions{
-			IncludeSkills: sweepprep.Bool(false),
-			HomeDir:       home,
-			DiskUsageFn:   cmAmpleDisk,
-		})
-		if err != nil {
-			t.Fatalf("PrepareSweep(%s) failed: %v", label, err)
-		}
-		if sp.SecurityAuditEnabled != enabled || sp.PerformanceAuditEnabled != enabled {
-			t.Errorf("[%s] sweep-prep audit enabled=(%v,%v), want (%v,%v)",
-				label, sp.SecurityAuditEnabled, sp.PerformanceAuditEnabled, enabled, enabled)
-		}
-		if enabled {
-			if !sp.SecurityAuditRequired {
-				t.Errorf("[%s] expected SecurityAuditRequired=true on src/auth.py", label)
+			sp, err := sweepprep.PrepareSweep(ctx, aRepo, sweepprep.SweepOptions{
+				IncludeSkills: sweepprep.Bool(false),
+				HomeDir:       aHome,
+				DiskUsageFn:   cmAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("PrepareSweep(%s) failed: %v", label, err)
 			}
-		} else {
-			if sp.SecurityAuditRequired || sp.PerformanceAuditRequired {
-				t.Errorf("[%s] disabled audit must not require audit: sec=%v perf=%v",
-					label, sp.SecurityAuditRequired, sp.PerformanceAuditRequired)
+			if sp.SecurityAuditEnabled != enabled || sp.PerformanceAuditEnabled != enabled {
+				t.Errorf("[%s] sweep-prep audit enabled=(%v,%v), want (%v,%v)",
+					label, sp.SecurityAuditEnabled, sp.PerformanceAuditEnabled, enabled, enabled)
 			}
-			code, humanOut, _ := runCLI(t, nil, "sweep-prep", aRepo, "--no-skills", "--home", home)
-			if code != 0 ||
-				!strings.Contains(humanOut, "disabled (bar.security_audit = false)") ||
-				!strings.Contains(humanOut, "disabled (bar.performance_audit = false)") {
-				t.Errorf("[%s] human output missing disabled audit notices:\n%s", label, humanOut)
+			if enabled {
+				if !sp.SecurityAuditRequired {
+					t.Errorf("[%s] expected SecurityAuditRequired=true on src/auth.py", label)
+				}
+			} else {
+				if sp.SecurityAuditRequired || sp.PerformanceAuditRequired {
+					t.Errorf("[%s] disabled audit must not require audit: sec=%v perf=%v",
+						label, sp.SecurityAuditRequired, sp.PerformanceAuditRequired)
+				}
+				code, humanOut, _ := runCLI(t, nil, "sweep-prep", aRepo, "--no-skills", "--home", aHome)
+				if code != 0 ||
+					!strings.Contains(humanOut, "disabled (bar.security_audit = false)") ||
+					!strings.Contains(humanOut, "disabled (bar.performance_audit = false)") {
+					t.Errorf("[%s] human output missing disabled audit notices:\n%s", label, humanOut)
+				}
 			}
-		}
 
-		base, err := sweepprep.PrepareBaselineSweep(ctx, aRepo, sweepprep.BaselineOptions{
-			IncludeSkills: sweepprep.Bool(false),
-			HomeDir:       home,
-			DiskUsageFn:   cmAmpleDisk,
+			base, err := sweepprep.PrepareBaselineSweep(ctx, aRepo, sweepprep.BaselineOptions{
+				IncludeSkills: sweepprep.Bool(false),
+				HomeDir:       aHome,
+				DiskUsageFn:   cmAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("PrepareBaselineSweep(%s) failed: %v", label, err)
+			}
+			if base.SecurityAuditEnabled != enabled || base.PerformanceAuditEnabled != enabled {
+				t.Errorf("[%s] baseline audit enabled=(%v,%v), want (%v,%v)",
+					label, base.SecurityAuditEnabled, base.PerformanceAuditEnabled, enabled, enabled)
+			}
+			if !enabled && (base.SecurityAuditRequired || base.PerformanceAuditRequired) {
+				t.Errorf("[%s] baseline disabled audit must not require audit", label)
+			}
 		})
-		if err != nil {
-			t.Fatalf("PrepareBaselineSweep(%s) failed: %v", label, err)
-		}
-		if base.SecurityAuditEnabled != enabled || base.PerformanceAuditEnabled != enabled {
-			t.Errorf("[%s] baseline audit enabled=(%v,%v), want (%v,%v)",
-				label, base.SecurityAuditEnabled, base.PerformanceAuditEnabled, enabled, enabled)
-		}
-		if !enabled && (base.SecurityAuditRequired || base.PerformanceAuditRequired) {
-			t.Errorf("[%s] baseline disabled audit must not require audit", label)
-		}
 	}
 
 	// 3. bar.protected_files + --allow-protected + bar.exempt_review_files + bar.no_test_figures_in_docs = false + bar.real_cases_only = true
-	barRepo := filepath.Join(tmpDir, "bar_matrix_repo")
-	writeFixtureFile(t, barRepo, config.ConfigFilename, `[stewardkit]
+	t.Run("bar_matrix_repo", func(t *testing.T) {
+		t.Parallel()
+		barRepo := filepath.Join(tmpDir, "bar_matrix_repo")
+		writeFixtureFile(t, barRepo, config.ConfigFilename, `[stewardkit]
 profile = "standard"
 harnesses = ["claude"]
 
@@ -1258,92 +1293,93 @@ require_tests_doc_parity = false
 protected_files = ["policy/lock.txt"]
 exempt_review_files = ["docs/findings.md", "docs/nits", "generated/notes.md"]
 `)
-	writeFixtureFile(t, barRepo, "policy/lock.txt", "v1\n")
-	writeFixtureFile(t, barRepo, "generated/notes.md", "auto v1\n")
-	writeFixtureFile(t, barRepo, "src/code.py", "X = 1\n")
-	writeFixtureFile(t, barRepo, "docs/tests.md", "# Tests\n\n### tests/test_x.py\n- `test_x`: expects 999\n")
-	cmInitGitRepo(t, barRepo, "main", true)
-	runGitFixture(t, barRepo, "checkout", "-b", "feat/bar-matrix")
-	writeFixtureFile(t, barRepo, "policy/lock.txt", "v2\n")
-	writeFixtureFile(t, barRepo, "generated/notes.md", "auto v2\n")
-	writeFixtureFile(t, barRepo, "src/code.py", "X = 2\n")
-	runGitFixture(t, barRepo, "add", "-A")
-	runGitFixture(t, barRepo, "commit", "-m", "modify protected and exempt")
+		writeFixtureFile(t, barRepo, "policy/lock.txt", "v1\n")
+		writeFixtureFile(t, barRepo, "generated/notes.md", "auto v1\n")
+		writeFixtureFile(t, barRepo, "src/code.py", "X = 1\n")
+		writeFixtureFile(t, barRepo, "docs/tests.md", "# Tests\n\n### tests/test_x.py\n- `test_x`: expects 999\n")
+		cmInitGitRepo(t, barRepo, "main", true)
+		runGitFixture(t, barRepo, "checkout", "-b", "feat/bar-matrix")
+		writeFixtureFile(t, barRepo, "policy/lock.txt", "v2\n")
+		writeFixtureFile(t, barRepo, "generated/notes.md", "auto v2\n")
+		writeFixtureFile(t, barRepo, "src/code.py", "X = 2\n")
+		runGitFixture(t, barRepo, "add", "-A")
+		runGitFixture(t, barRepo, "commit", "-m", "modify protected and exempt")
 
-	barCfg, err := config.Load(ctx, barRepo, config.LoadOptions{HomeDir: home})
-	if err != nil {
-		t.Fatalf("config.Load(barRepo) failed: %v", err)
-	}
-	if !barCfg.Bar.RealCasesOnly || barCfg.Bar.NoTestFiguresInDocs {
-		t.Errorf("bar flags mismatch: real_cases_only=%v no_test_figures=%v",
-			barCfg.Bar.RealCasesOnly, barCfg.Bar.NoTestFiguresInDocs)
-	}
-
-	// check-bar FAILS protected_files, PASSES no_test_figures_in_docs (disabled)
-	cbFail, err := checkbar.RunCheckBar(ctx, barRepo, checkbar.Options{HomeDir: home})
-	if err != nil {
-		t.Fatalf("RunCheckBar(barRepo) failed: %v", err)
-	}
-	if cbFail.OK ||
-		cmFindCheck(t, cbFail.Checks, "protected_files").Status != checks.StatusFail ||
-		cmFindCheck(t, cbFail.Checks, "no_test_figures_in_docs").Status != checks.StatusPass {
-		t.Errorf("unexpected check-bar fail result: ok=%v checks=%+v", cbFail.OK, cbFail.Checks)
-	}
-
-	// --allow-protected downgrades protected_files FAIL -> WARN (ok=true)
-	cbAllow, err := checkbar.RunCheckBar(ctx, barRepo, checkbar.Options{
-		AllowProtected: true,
-		HomeDir:        home,
-	})
-	if err != nil {
-		t.Fatalf("RunCheckBar(allowProtected) failed: %v", err)
-	}
-	if !cbAllow.OK || cmFindCheck(t, cbAllow.Checks, "protected_files").Status != checks.StatusWarn {
-		t.Errorf("unexpected check-bar allowProtected result: ok=%v checks=%+v", cbAllow.OK, cbAllow.Checks)
-	}
-
-	// custom exempt_review_files moves generated/notes.md to ExemptFiles in sweep-prep and excludes it from baseline
-	spExempt, err := sweepprep.PrepareSweep(ctx, barRepo, sweepprep.SweepOptions{
-		AllowProtected: true,
-		SkipChecks:     true,
-		IncludeSkills:  sweepprep.Bool(false),
-		HomeDir:        home,
-		DiskUsageFn:    cmAmpleDisk,
-	})
-	if err != nil {
-		t.Fatalf("PrepareSweep(exempt) failed: %v", err)
-	}
-	exemptSet := make(map[string]bool)
-	for _, ef := range spExempt.ExemptFiles {
-		exemptSet[ef.Path] = true
-	}
-	if !exemptSet["generated/notes.md"] {
-		t.Errorf("expected generated/notes.md in ExemptFiles, got %+v", spExempt.ExemptFiles)
-	}
-	baseExempt, err := sweepprep.PrepareBaselineSweep(ctx, barRepo, sweepprep.BaselineOptions{
-		AllowProtected: true,
-		SkipChecks:     true,
-		IncludeSkills:  sweepprep.Bool(false),
-		HomeDir:        home,
-		DiskUsageFn:    cmAmpleDisk,
-	})
-	if err != nil {
-		t.Fatalf("PrepareBaselineSweep(exempt) failed: %v", err)
-	}
-	for _, ch := range baseExempt.Chunks {
-		if slices.Contains(ch.Files, "generated/notes.md") {
-			t.Errorf("baseline chunk %d should have excluded exempt file generated/notes.md", ch.Index)
+		barCfg, err := config.Load(ctx, barRepo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load(barRepo) failed: %v", err)
 		}
-	}
+		if !barCfg.Bar.RealCasesOnly || barCfg.Bar.NoTestFiguresInDocs {
+			t.Errorf("bar flags mismatch: real_cases_only=%v no_test_figures=%v",
+				barCfg.Bar.RealCasesOnly, barCfg.Bar.NoTestFiguresInDocs)
+		}
 
-	// Attempting to exempt .stewardkit.toml fails closed with ConfigError
-	badExemptRepo := filepath.Join(tmpDir, "bad_exempt_repo")
-	writeFixtureFile(t, badExemptRepo, config.ConfigFilename,
-		"[stewardkit]\nprofile = \"standard\"\n\n[stewardkit.bar]\nexempt_review_files = [\".stewardkit.toml\"]\n",
-	)
-	if _, err := config.Load(ctx, badExemptRepo, config.LoadOptions{HomeDir: home}); err == nil {
-		t.Errorf("exempting .stewardkit.toml should fail closed")
-	}
+		// check-bar FAILS protected_files, PASSES no_test_figures_in_docs (disabled)
+		cbFail, err := checkbar.RunCheckBar(ctx, barRepo, checkbar.Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("RunCheckBar(barRepo) failed: %v", err)
+		}
+		if cbFail.OK ||
+			cmFindCheck(t, cbFail.Checks, "protected_files").Status != checks.StatusFail ||
+			cmFindCheck(t, cbFail.Checks, "no_test_figures_in_docs").Status != checks.StatusPass {
+			t.Errorf("unexpected check-bar fail result: ok=%v checks=%+v", cbFail.OK, cbFail.Checks)
+		}
+
+		// --allow-protected downgrades protected_files FAIL -> WARN (ok=true)
+		cbAllow, err := checkbar.RunCheckBar(ctx, barRepo, checkbar.Options{
+			AllowProtected: true,
+			HomeDir:        home,
+		})
+		if err != nil {
+			t.Fatalf("RunCheckBar(allowProtected) failed: %v", err)
+		}
+		if !cbAllow.OK || cmFindCheck(t, cbAllow.Checks, "protected_files").Status != checks.StatusWarn {
+			t.Errorf("unexpected check-bar allowProtected result: ok=%v checks=%+v", cbAllow.OK, cbAllow.Checks)
+		}
+
+		// custom exempt_review_files moves generated/notes.md to ExemptFiles in sweep-prep and excludes it from baseline
+		spExempt, err := sweepprep.PrepareSweep(ctx, barRepo, sweepprep.SweepOptions{
+			AllowProtected: true,
+			SkipChecks:     true,
+			IncludeSkills:  sweepprep.Bool(false),
+			HomeDir:        home,
+			DiskUsageFn:    cmAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(exempt) failed: %v", err)
+		}
+		exemptSet := make(map[string]bool)
+		for _, ef := range spExempt.ExemptFiles {
+			exemptSet[ef.Path] = true
+		}
+		if !exemptSet["generated/notes.md"] {
+			t.Errorf("expected generated/notes.md in ExemptFiles, got %+v", spExempt.ExemptFiles)
+		}
+		baseExempt, err := sweepprep.PrepareBaselineSweep(ctx, barRepo, sweepprep.BaselineOptions{
+			AllowProtected: true,
+			SkipChecks:     true,
+			IncludeSkills:  sweepprep.Bool(false),
+			HomeDir:        home,
+			DiskUsageFn:    cmAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep(exempt) failed: %v", err)
+		}
+		for _, ch := range baseExempt.Chunks {
+			if slices.Contains(ch.Files, "generated/notes.md") {
+				t.Errorf("baseline chunk %d should have excluded exempt file generated/notes.md", ch.Index)
+			}
+		}
+
+		// Attempting to exempt .stewardkit.toml fails closed with ConfigError
+		badExemptRepo := filepath.Join(tmpDir, "bad_exempt_repo")
+		writeFixtureFile(t, badExemptRepo, config.ConfigFilename,
+			"[stewardkit]\nprofile = \"standard\"\n\n[stewardkit.bar]\nexempt_review_files = [\".stewardkit.toml\"]\n",
+		)
+		if _, err := config.Load(ctx, badExemptRepo, config.LoadOptions{HomeDir: home}); err == nil {
+			t.Errorf("exempting .stewardkit.toml should fail closed")
+		}
+	})
 }
 
 // TestConfigMatrixDocsGitHygieneAndTestsAxes verifies docs.*, git.*, hygiene.*, and tests.*
@@ -2006,125 +2042,133 @@ func TestConfigMatrixStage7ListAndPreCommitCommands(t *testing.T) {
 	}
 	for _, prof := range []string{"light", "standard", "strict"} {
 		want := profCases[prof]
-		pRepo := filepath.Join(tmpDir, "stage7_prof_"+prof)
-		if _, err := installer.InitRepo(ctx, pRepo, installer.InitOptions{
-			Profile:               omcStrPtr(prof),
-			Harnesses:             []string{"claude"},
-			RequireTestsDocParity: omcBoolPtr(false),
-			MinFreeDiskGB:         omcFloatPtr(0.0),
-		}); err != nil {
-			t.Fatalf("InitRepo(%s) failed: %v", prof, err)
-		}
-		writeFixtureFile(t, pRepo, "src/app.py", "def run() -> int:\n    return 1\n")
-		cmInitGitRepo(t, pRepo, "main", true)
-		runGitFixture(t, pRepo, "checkout", "-b", "feat/stage7-"+prof)
-		writeFixtureFile(t, pRepo, "src/app.py", "def run() -> int:\n    return 2\n")
-
-		// findings list honors profile max_followups_before_checkin.
-		code, flOut, flErr := runCLI(t, nil, "findings", "list", pRepo, "--home", home, "--json")
-		if code != 0 {
-			t.Fatalf("[%s] findings list failed (%d): %s %s", prof, code, flOut, flErr)
-		}
-		var flJSON map[string]any
-		if err := json.Unmarshal([]byte(flOut), &flJSON); err != nil {
-			t.Fatalf("[%s] invalid findings list JSON: %v", prof, err)
-		}
-		if flJSON["ok"] != true ||
-			flJSON["mode"] != "project" ||
-			flJSON["max_followups_before_checkin"] != float64(want.maxFollowups) {
-			t.Errorf("[%s] findings list mismatch: %v", prof, flJSON)
-		}
-
-		// nits list succeeds cleanly across all profiles.
-		code, nlOut, nlErr := runCLI(t, nil, "nits", "list", pRepo, "--home", home, "--json")
-		if code != 0 {
-			t.Fatalf("[%s] nits list failed (%d): %s %s", prof, code, nlOut, nlErr)
-		}
-		var nlJSON map[string]any
-		if err := json.Unmarshal([]byte(nlOut), &nlJSON); err != nil {
-			t.Fatalf("[%s] invalid nits list JSON: %v", prof, err)
-		}
-		if nlJSON["ok"] != true || nlJSON["mode"] != "project" {
-			t.Errorf("[%s] nits list mismatch: %v", prof, nlJSON)
-		}
-
-		// sweep-prep --pre-commit honors profile orchestration default & light triage policy.
-		bundlePath := filepath.Join(tmpDir, "stage7_prof_bundle_"+prof+".md")
-		code, spOut, spErr := runCLI(t, nil,
-			"sweep-prep", pRepo,
-			"--pre-commit",
-			"--out", bundlePath,
-			"--home", home,
-			"--json",
-		)
-		if code != 0 {
-			t.Fatalf("[%s] sweep-prep --pre-commit failed (%d): %s %s", prof, code, spOut, spErr)
-		}
-		var spJSON map[string]any
-		if err := json.Unmarshal([]byte(spOut), &spJSON); err != nil {
-			t.Fatalf("[%s] invalid sweep-prep JSON: %v", prof, err)
-		}
-		if spJSON["ok"] != true || spJSON["pre_commit"] != true || spJSON["orchestration_mode"] != want.orch {
-			t.Errorf("[%s] sweep-prep --pre-commit metadata mismatch: ok=%v pre_commit=%v orch=%v",
-				prof, spJSON["ok"], spJSON["pre_commit"], spJSON["orchestration_mode"])
-		}
-		sr := spJSON["specialist_routing"].(map[string]any)
-		hasTriage := false
-		for _, rawDom := range sr["domains"].([]any) {
-			if rawDom.(map[string]any)["domain"] == "triage" {
-				hasTriage = true
-				break
+		t.Run("profile_"+prof, func(t *testing.T) {
+			t.Parallel()
+			pRepo := filepath.Join(tmpDir, "stage7_prof_"+prof)
+			if _, err := installer.InitRepo(ctx, pRepo, installer.InitOptions{
+				Profile:               omcStrPtr(prof),
+				Harnesses:             []string{"claude"},
+				RequireTestsDocParity: omcBoolPtr(false),
+				MinFreeDiskGB:         omcFloatPtr(0.0),
+			}); err != nil {
+				t.Fatalf("InitRepo(%s) failed: %v", prof, err)
 			}
-		}
-		if hasTriage != want.wantTriage {
-			t.Errorf("[%s] triage domain present=%v, want %v (domains=%v)", prof, hasTriage, want.wantTriage, sr["domains"])
-		}
-		if prof == "light" {
-			bBytes, err := os.ReadFile(bundlePath)
-			if err != nil || !strings.Contains(string(bBytes), "Light profile (`profile = light`): independent triage is skipped by policy") {
-				t.Errorf("[light] expected light triage policy note in bundle (err=%v)", err)
+			writeFixtureFile(t, pRepo, "src/app.py", "def run() -> int:\n    return 1\n")
+			cmInitGitRepo(t, pRepo, "main", true)
+			runGitFixture(t, pRepo, "checkout", "-b", "feat/stage7-"+prof)
+			writeFixtureFile(t, pRepo, "src/app.py", "def run() -> int:\n    return 2\n")
+
+			// findings list honors profile max_followups_before_checkin.
+			code, flOut, flErr := runCLI(t, nil, "findings", "list", pRepo, "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("[%s] findings list failed (%d): %s %s", prof, code, flOut, flErr)
 			}
-		}
+			var flJSON map[string]any
+			if err := json.Unmarshal([]byte(flOut), &flJSON); err != nil {
+				t.Fatalf("[%s] invalid findings list JSON: %v", prof, err)
+			}
+			if flJSON["ok"] != true ||
+				flJSON["mode"] != "project" ||
+				flJSON["max_followups_before_checkin"] != float64(want.maxFollowups) {
+				t.Errorf("[%s] findings list mismatch: %v", prof, flJSON)
+			}
+
+			// nits list succeeds cleanly across all profiles.
+			code, nlOut, nlErr := runCLI(t, nil, "nits", "list", pRepo, "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("[%s] nits list failed (%d): %s %s", prof, code, nlOut, nlErr)
+			}
+			var nlJSON map[string]any
+			if err := json.Unmarshal([]byte(nlOut), &nlJSON); err != nil {
+				t.Fatalf("[%s] invalid nits list JSON: %v", prof, err)
+			}
+			if nlJSON["ok"] != true || nlJSON["mode"] != "project" {
+				t.Errorf("[%s] nits list mismatch: %v", prof, nlJSON)
+			}
+
+			// sweep-prep --pre-commit honors profile orchestration default & light triage policy.
+			bundlePath := filepath.Join(tmpDir, "stage7_prof_bundle_"+prof+".md")
+			code, spOut, spErr := runCLI(t, nil,
+				"sweep-prep", pRepo,
+				"--pre-commit",
+				"--out", bundlePath,
+				"--home", home,
+				"--json",
+			)
+			if code != 0 {
+				t.Fatalf("[%s] sweep-prep --pre-commit failed (%d): %s %s", prof, code, spOut, spErr)
+			}
+			var spJSON map[string]any
+			if err := json.Unmarshal([]byte(spOut), &spJSON); err != nil {
+				t.Fatalf("[%s] invalid sweep-prep JSON: %v", prof, err)
+			}
+			if spJSON["ok"] != true || spJSON["pre_commit"] != true || spJSON["orchestration_mode"] != want.orch {
+				t.Errorf("[%s] sweep-prep --pre-commit metadata mismatch: ok=%v pre_commit=%v orch=%v",
+					prof, spJSON["ok"], spJSON["pre_commit"], spJSON["orchestration_mode"])
+			}
+			sr := spJSON["specialist_routing"].(map[string]any)
+			hasTriage := false
+			for _, rawDom := range sr["domains"].([]any) {
+				if rawDom.(map[string]any)["domain"] == "triage" {
+					hasTriage = true
+					break
+				}
+			}
+			if hasTriage != want.wantTriage {
+				t.Errorf("[%s] triage domain present=%v, want %v (domains=%v)", prof, hasTriage, want.wantTriage, sr["domains"])
+			}
+			if prof == "light" {
+				bBytes, err := os.ReadFile(bundlePath)
+				if err != nil || !strings.Contains(string(bBytes), "Light profile (`profile = light`): independent triage is skipped by policy") {
+					t.Errorf("[light] expected light triage policy note in bundle (err=%v)", err)
+				}
+			}
+		})
 	}
 
 	// 2. Mode axis: project (single-file, per-branch dir, disabled), global (chat, external), excluded.
 	// 2a. Project single-file mode.
-	projSingle := filepath.Join(tmpDir, "stage7_proj_single")
-	if _, err := installer.InitRepo(ctx, projSingle, installer.InitOptions{
-		Profile:               omcStrPtr("standard"),
-		Harnesses:             []string{"claude"},
-		RequireTestsDocParity: omcBoolPtr(false),
-		MinFreeDiskGB:         omcFloatPtr(0.0),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	cmSeedBranchFindingAndNit(
-		t, ctx, projSingle, home, "feat/single-mode",
-		"X = 1\n", "X = 2\n",
-		"SF-1", "Single file open finding", "Single project nit",
-		fixedNow, true,
-	)
+	t.Run("project_single_file", func(t *testing.T) {
+		t.Parallel()
+		projSingle := filepath.Join(tmpDir, "stage7_proj_single")
+		if _, err := installer.InitRepo(ctx, projSingle, installer.InitOptions{
+			Profile:               omcStrPtr("standard"),
+			Harnesses:             []string{"claude"},
+			RequireTestsDocParity: omcBoolPtr(false),
+			MinFreeDiskGB:         omcFloatPtr(0.0),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cmSeedBranchFindingAndNit(
+			t, ctx, projSingle, home, "feat/single-mode",
+			"X = 1\n", "X = 2\n",
+			"SF-1", "Single file open finding", "Single project nit",
+			fixedNow, true,
+		)
 
-	sfJSON := cmRunJSONMap(t, "proj single findings list", "findings", "list", projSingle, "--home", home, "--json")
-	if sfJSON["mode"] != "project" || sfJSON["storage_mode"] != "single_file" || sfJSON["exists"] != true || sfJSON["open_count"] != float64(1) {
-		t.Errorf("proj single findings list mismatch: %v", sfJSON)
-	}
+		sfJSON := cmRunJSONMap(t, "proj single findings list", "findings", "list", projSingle, "--home", home, "--json")
+		if sfJSON["mode"] != "project" || sfJSON["storage_mode"] != "single_file" || sfJSON["exists"] != true || sfJSON["open_count"] != float64(1) {
+			t.Errorf("proj single findings list mismatch: %v", sfJSON)
+		}
 
-	snJSON := cmRunJSONMap(t, "proj single nits list", "nits", "list", projSingle, "--home", home, "--json")
-	if snJSON["mode"] != "project" || snJSON["nits_dir"] != "docs/nits" || snJSON["exists"] != true || snJSON["open_count"] != float64(1) {
-		t.Errorf("proj single nits list mismatch: %v", snJSON)
-	}
+		snJSON := cmRunJSONMap(t, "proj single nits list", "nits", "list", projSingle, "--home", home, "--json")
+		if snJSON["mode"] != "project" || snJSON["nits_dir"] != "docs/nits" || snJSON["exists"] != true || snJSON["open_count"] != float64(1) {
+			t.Errorf("proj single nits list mismatch: %v", snJSON)
+		}
 
-	ssJSON := cmRunJSONMap(t, "proj single sweep-prep --pre-commit", "sweep-prep", projSingle, "--pre-commit", "--no-skills", "--home", home, "--json")
-	ssPF := ssJSON["prior_findings"].(map[string]any)
-	if ssJSON["ok"] != true || ssJSON["mode"] != "project" || ssJSON["pre_commit"] != true ||
-		ssPF["storage_mode"] != "single_file" || ssPF["open_count"] != float64(1) {
-		t.Errorf("proj single sweep-prep --pre-commit mismatch: %v", ssJSON)
-	}
+		ssJSON := cmRunJSONMap(t, "proj single sweep-prep --pre-commit", "sweep-prep", projSingle, "--pre-commit", "--no-skills", "--home", home, "--json")
+		ssPF := ssJSON["prior_findings"].(map[string]any)
+		if ssJSON["ok"] != true || ssJSON["mode"] != "project" || ssJSON["pre_commit"] != true ||
+			ssPF["storage_mode"] != "single_file" || ssPF["open_count"] != float64(1) {
+			t.Errorf("proj single sweep-prep --pre-commit mismatch: %v", ssJSON)
+		}
+	})
 
 	// 2b. Project per-branch directory findings mode (`docs.findings = "docs/findings"`).
-	projDir := filepath.Join(tmpDir, "stage7_proj_dir")
-	writeFixtureFile(t, projDir, config.ConfigFilename, `[stewardkit]
+	t.Run("project_per_branch_dir", func(t *testing.T) {
+		t.Parallel()
+		projDir := filepath.Join(tmpDir, "stage7_proj_dir")
+		writeFixtureFile(t, projDir, config.ConfigFilename, `[stewardkit]
 profile = "standard"
 harnesses = ["claude"]
 
@@ -2138,31 +2182,34 @@ require_tests_doc_parity = false
 [stewardkit.hygiene]
 min_free_disk_gb = 0.0
 `)
-	if _, err := installer.SyncRepo(ctx, projDir, installer.SyncOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	cmSeedBranchFindingAndNit(
-		t, ctx, projDir, home, "feat/dir-matrix",
-		"Y = 1\n", "Y = 2\n",
-		"DF-1", "Per-branch dir open finding", "",
-		fixedNow, true,
-	)
+		if _, err := installer.SyncRepo(ctx, projDir, installer.SyncOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		cmSeedBranchFindingAndNit(
+			t, ctx, projDir, home, "feat/dir-matrix",
+			"Y = 1\n", "Y = 2\n",
+			"DF-1", "Per-branch dir open finding", "",
+			fixedNow, true,
+		)
 
-	dfJSON := cmRunJSONMap(t, "proj dir findings list", "findings", "list", projDir, "--home", home, "--json")
-	if dfJSON["storage_mode"] != "per_branch_dir" || dfJSON["file"] != "docs/findings/feat-dir-matrix.md" || dfJSON["open_count"] != float64(1) {
-		t.Errorf("proj dir findings list mismatch: %v", dfJSON)
-	}
+		dfJSON := cmRunJSONMap(t, "proj dir findings list", "findings", "list", projDir, "--home", home, "--json")
+		if dfJSON["storage_mode"] != "per_branch_dir" || dfJSON["file"] != "docs/findings/feat-dir-matrix.md" || dfJSON["open_count"] != float64(1) {
+			t.Errorf("proj dir findings list mismatch: %v", dfJSON)
+		}
 
-	dsJSON := cmRunJSONMap(t, "proj dir sweep-prep --pre-commit", "sweep-prep", projDir, "--pre-commit", "--no-skills", "--home", home, "--json")
-	dsPF := dsJSON["prior_findings"].(map[string]any)
-	if dsJSON["ok"] != true || dsPF["storage_mode"] != "per_branch_dir" ||
-		dsPF["file"] != "docs/findings/feat-dir-matrix.md" || dsPF["open_count"] != float64(1) {
-		t.Errorf("proj dir sweep-prep --pre-commit mismatch: %v", dsJSON)
-	}
+		dsJSON := cmRunJSONMap(t, "proj dir sweep-prep --pre-commit", "sweep-prep", projDir, "--pre-commit", "--no-skills", "--home", home, "--json")
+		dsPF := dsJSON["prior_findings"].(map[string]any)
+		if dsJSON["ok"] != true || dsPF["storage_mode"] != "per_branch_dir" ||
+			dsPF["file"] != "docs/findings/feat-dir-matrix.md" || dsPF["open_count"] != float64(1) {
+			t.Errorf("proj dir sweep-prep --pre-commit mismatch: %v", dsJSON)
+		}
+	})
 
 	// 2c. Project disabled docs (`docs.findings = ""` & `docs.nits_dir = ""`).
-	projDis := filepath.Join(tmpDir, "stage7_proj_disabled")
-	writeFixtureFile(t, projDis, config.ConfigFilename, `[stewardkit]
+	t.Run("project_disabled_docs", func(t *testing.T) {
+		t.Parallel()
+		projDis := filepath.Join(tmpDir, "stage7_proj_disabled")
+		writeFixtureFile(t, projDis, config.ConfigFilename, `[stewardkit]
 profile = "light"
 harnesses = ["claude"]
 
@@ -2176,145 +2223,152 @@ require_tests_doc_parity = false
 [stewardkit.hygiene]
 min_free_disk_gb = 0.0
 `)
-	if _, err := installer.SyncRepo(ctx, projDis, installer.SyncOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	writeFixtureFile(t, projDis, "src/app.py", "Z = 1\n")
-	cmInitGitRepo(t, projDis, "main", true)
-	runGitFixture(t, projDis, "checkout", "-b", "feat/dis-docs")
-	writeFixtureFile(t, projDis, "src/app.py", "Z = 2\n")
+		if _, err := installer.SyncRepo(ctx, projDis, installer.SyncOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		writeFixtureFile(t, projDis, "src/app.py", "Z = 1\n")
+		cmInitGitRepo(t, projDis, "main", true)
+		runGitFixture(t, projDis, "checkout", "-b", "feat/dis-docs")
+		writeFixtureFile(t, projDis, "src/app.py", "Z = 2\n")
 
-	disF := cmRunJSONMap(t, "disabled findings list", "findings", "list", projDis, "--home", home, "--json")
-	if disF["ok"] != true || disF["storage_mode"] != "disabled" || disF["exists"] != false {
-		t.Errorf("disabled findings list mismatch: %v", disF)
-	}
+		disF := cmRunJSONMap(t, "disabled findings list", "findings", "list", projDis, "--home", home, "--json")
+		if disF["ok"] != true || disF["storage_mode"] != "disabled" || disF["exists"] != false {
+			t.Errorf("disabled findings list mismatch: %v", disF)
+		}
 
-	disN := cmRunJSONMap(t, "disabled nits list", "nits", "list", projDis, "--home", home, "--json")
-	if disN["ok"] != true || disN["exists"] != false || disN["nits_dir"] != "" {
-		t.Errorf("disabled nits list mismatch: %v", disN)
-	}
+		disN := cmRunJSONMap(t, "disabled nits list", "nits", "list", projDis, "--home", home, "--json")
+		if disN["ok"] != true || disN["exists"] != false || disN["nits_dir"] != "" {
+			t.Errorf("disabled nits list mismatch: %v", disN)
+		}
 
-	disS := cmRunJSONMap(t, "disabled sweep-prep --pre-commit", "sweep-prep", projDis, "--pre-commit", "--no-skills", "--home", home, "--json")
-	disSPF := disS["prior_findings"].(map[string]any)
-	disFileVal, disHasFile := disSPF["file"]
-	if disS["ok"] != true || disSPF["storage_mode"] != "disabled" || disSPF["exists"] != false || !disHasFile || disFileVal != "" {
-		t.Errorf("disabled sweep-prep --pre-commit mismatch: %v", disS)
-	}
+		disS := cmRunJSONMap(t, "disabled sweep-prep --pre-commit", "sweep-prep", projDis, "--pre-commit", "--no-skills", "--home", home, "--json")
+		disSPF := disS["prior_findings"].(map[string]any)
+		disFileVal, disHasFile := disSPF["file"]
+		if disS["ok"] != true || disSPF["storage_mode"] != "disabled" || disSPF["exists"] != false || !disHasFile || disFileVal != "" {
+			t.Errorf("disabled sweep-prep --pre-commit mismatch: %v", disS)
+		}
+	})
 
 	// 2d. Global chat mode (`projectless.state_mode = "chat"`).
-	chatHome := filepath.Join(tmpDir, "stage7_chat_home")
-	if err := os.MkdirAll(chatHome, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	chatUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: chatHome})
-	if err != nil {
-		t.Fatal(err)
-	}
-	chatOpts := config.DefaultUserConfigInitOptions()
-	chatOpts.StateMode = "chat"
-	chatOpts.MinFreeDiskGB = 0.0
-	chatOpts.HasMinFreeDiskGB = true
-	chatOpts.Force = true
-	if _, err := config.WriteUserConfig(chatUCPath, chatOpts); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("global_chat", func(t *testing.T) {
+		t.Parallel()
+		chatHome := filepath.Join(tmpDir, "stage7_chat_home")
+		if err := os.MkdirAll(chatHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		chatUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: chatHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chatOpts := config.DefaultUserConfigInitOptions()
+		chatOpts.StateMode = "chat"
+		chatOpts.MinFreeDiskGB = 0.0
+		chatOpts.HasMinFreeDiskGB = true
+		chatOpts.Force = true
+		if _, err := config.WriteUserConfig(chatUCPath, chatOpts); err != nil {
+			t.Fatal(err)
+		}
 
-	globalChatRepo := filepath.Join(tmpDir, "stage7_global_chat_repo")
-	writeFixtureFile(t, globalChatRepo, "src/app.py", "G = 1\n")
-	cmInitGitRepo(t, globalChatRepo, "main", true)
-	runGitFixture(t, globalChatRepo, "checkout", "-b", "feat/global-chat")
-	writeFixtureFile(t, globalChatRepo, "src/app.py", "G = 2\n")
+		globalChatRepo := filepath.Join(tmpDir, "stage7_global_chat_repo")
+		writeFixtureFile(t, globalChatRepo, "src/app.py", "G = 1\n")
+		cmInitGitRepo(t, globalChatRepo, "main", true)
+		runGitFixture(t, globalChatRepo, "checkout", "-b", "feat/global-chat")
+		writeFixtureFile(t, globalChatRepo, "src/app.py", "G = 2\n")
 
-	gcf := cmRunJSONMap(t, "global chat findings list", "findings", "list", globalChatRepo, "--home", chatHome, "--json")
-	if gcf["mode"] != "global" || gcf["state_mode"] != "chat" || gcf["storage_mode"] != "chat" || gcf["exists"] != false {
-		t.Errorf("global chat findings list mismatch: %v", gcf)
-	}
+		gcf := cmRunJSONMap(t, "global chat findings list", "findings", "list", globalChatRepo, "--home", chatHome, "--json")
+		if gcf["mode"] != "global" || gcf["state_mode"] != "chat" || gcf["storage_mode"] != "chat" || gcf["exists"] != false {
+			t.Errorf("global chat findings list mismatch: %v", gcf)
+		}
 
-	gcn := cmRunJSONMap(t, "global chat nits list", "nits", "list", globalChatRepo, "--home", chatHome, "--json")
-	if gcn["mode"] != "global" || gcn["state_mode"] != "chat" || gcn["exists"] != false {
-		t.Errorf("global chat nits list mismatch: %v", gcn)
-	}
+		gcn := cmRunJSONMap(t, "global chat nits list", "nits", "list", globalChatRepo, "--home", chatHome, "--json")
+		if gcn["mode"] != "global" || gcn["state_mode"] != "chat" || gcn["exists"] != false {
+			t.Errorf("global chat nits list mismatch: %v", gcn)
+		}
 
-	gcs := cmRunJSONMap(t, "global chat sweep-prep --pre-commit", "sweep-prep", globalChatRepo, "--pre-commit", "--no-skills", "--home", chatHome, "--json")
-	gcsPF := gcs["prior_findings"].(map[string]any)
-	gcsFileVal, gcsHasFile := gcsPF["file"]
-	if gcs["ok"] != true || gcs["mode"] != "global" || gcs["pre_commit"] != true ||
-		gcsPF["storage_mode"] != "chat" || gcsPF["exists"] != false || !gcsHasFile || gcsFileVal != "" {
-		t.Errorf("global chat sweep-prep --pre-commit mismatch: %v", gcs)
-	}
+		gcs := cmRunJSONMap(t, "global chat sweep-prep --pre-commit", "sweep-prep", globalChatRepo, "--pre-commit", "--no-skills", "--home", chatHome, "--json")
+		gcsPF := gcs["prior_findings"].(map[string]any)
+		gcsFileVal, gcsHasFile := gcsPF["file"]
+		if gcs["ok"] != true || gcs["mode"] != "global" || gcs["pre_commit"] != true ||
+			gcsPF["storage_mode"] != "chat" || gcsPF["exists"] != false || !gcsHasFile || gcsFileVal != "" {
+			t.Errorf("global chat sweep-prep --pre-commit mismatch: %v", gcs)
+		}
+	})
 
 	// 2e. Global external mode (`projectless.state_mode = "external"`) & Excluded mode (`projectless.exclude_paths`).
-	extHome := filepath.Join(tmpDir, "stage7_ext_home")
-	if err := os.MkdirAll(extHome, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	exclRepo := filepath.Join(tmpDir, "stage7_excl_repo")
-	writeFixtureFile(t, exclRepo, "src/app.py", "E = 1\n")
-	cmInitGitRepo(t, exclRepo, "main", true)
-	writeFixtureFile(t, exclRepo, "src/app.py", "E = 2\n")
+	t.Run("global_external_and_excluded", func(t *testing.T) {
+		t.Parallel()
+		extHome := filepath.Join(tmpDir, "stage7_ext_home")
+		if err := os.MkdirAll(extHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		exclRepo := filepath.Join(tmpDir, "stage7_excl_repo")
+		writeFixtureFile(t, exclRepo, "src/app.py", "E = 1\n")
+		cmInitGitRepo(t, exclRepo, "main", true)
+		writeFixtureFile(t, exclRepo, "src/app.py", "E = 2\n")
 
-	extUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: extHome})
-	if err != nil {
-		t.Fatal(err)
-	}
-	extOpts := config.DefaultUserConfigInitOptions()
-	extOpts.StateMode = "external"
-	extOpts.MinFreeDiskGB = 0.0
-	extOpts.HasMinFreeDiskGB = true
-	extOpts.ExcludePaths = []string{exclRepo}
-	extOpts.Force = true
-	if _, err := config.WriteUserConfig(extUCPath, extOpts); err != nil {
-		t.Fatal(err)
-	}
+		extUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: extHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		extOpts := config.DefaultUserConfigInitOptions()
+		extOpts.StateMode = "external"
+		extOpts.MinFreeDiskGB = 0.0
+		extOpts.HasMinFreeDiskGB = true
+		extOpts.ExcludePaths = []string{exclRepo}
+		extOpts.Force = true
+		if _, err := config.WriteUserConfig(extUCPath, extOpts); err != nil {
+			t.Fatal(err)
+		}
 
-	globalExtRepo := filepath.Join(tmpDir, "stage7_global_ext_repo")
-	cmSeedBranchFindingAndNit(
-		t, ctx, globalExtRepo, extHome, "feat/global-ext",
-		"EXT = 1\n", "EXT = 2\n",
-		"EXT-F1", "External global finding", "External global nit",
-		fixedNow, false,
-	)
+		globalExtRepo := filepath.Join(tmpDir, "stage7_global_ext_repo")
+		cmSeedBranchFindingAndNit(
+			t, ctx, globalExtRepo, extHome, "feat/global-ext",
+			"EXT = 1\n", "EXT = 2\n",
+			"EXT-F1", "External global finding", "External global nit",
+			fixedNow, false,
+		)
 
-	extStateDir, err := config.ExternalStateDir(globalExtRepo, config.ResolveOptions{HomeDir: extHome})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantExtFindingsFile := filepath.Join(extStateDir, "findings.md")
+		extStateDir, err := config.ExternalStateDir(globalExtRepo, config.ResolveOptions{HomeDir: extHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantExtFindingsFile := filepath.Join(extStateDir, "findings.md")
 
-	gef := cmRunJSONMap(t, "global ext findings list", "findings", "list", globalExtRepo, "--home", extHome, "--json")
-	if gef["mode"] != "global" || gef["state_mode"] != "external" || gef["storage_mode"] != "single_file" ||
-		gef["file"] != wantExtFindingsFile || gef["exists"] != true || gef["open_count"] != float64(1) {
-		t.Errorf("global ext findings list mismatch: %v", gef)
-	}
+		gef := cmRunJSONMap(t, "global ext findings list", "findings", "list", globalExtRepo, "--home", extHome, "--json")
+		if gef["mode"] != "global" || gef["state_mode"] != "external" || gef["storage_mode"] != "single_file" ||
+			gef["file"] != wantExtFindingsFile || gef["exists"] != true || gef["open_count"] != float64(1) {
+			t.Errorf("global ext findings list mismatch: %v", gef)
+		}
 
-	gen := cmRunJSONMap(t, "global ext nits list", "nits", "list", globalExtRepo, "--home", extHome, "--json")
-	if gen["mode"] != "global" || gen["state_mode"] != "external" || gen["exists"] != true || gen["open_count"] != float64(1) {
-		t.Errorf("global ext nits list mismatch: %v", gen)
-	}
+		gen := cmRunJSONMap(t, "global ext nits list", "nits", "list", globalExtRepo, "--home", extHome, "--json")
+		if gen["mode"] != "global" || gen["state_mode"] != "external" || gen["exists"] != true || gen["open_count"] != float64(1) {
+			t.Errorf("global ext nits list mismatch: %v", gen)
+		}
 
-	ges := cmRunJSONMap(t, "global ext sweep-prep --pre-commit", "sweep-prep", globalExtRepo, "--pre-commit", "--no-skills", "--home", extHome, "--json")
-	gesPF := ges["prior_findings"].(map[string]any)
-	if ges["ok"] != true || ges["mode"] != "global" || ges["pre_commit"] != true ||
-		gesPF["storage_mode"] != "single_file" || gesPF["file"] != wantExtFindingsFile ||
-		gesPF["exists"] != true || gesPF["open_count"] != float64(1) {
-		t.Errorf("global ext sweep-prep --pre-commit mismatch: %v", ges)
-	}
+		ges := cmRunJSONMap(t, "global ext sweep-prep --pre-commit", "sweep-prep", globalExtRepo, "--pre-commit", "--no-skills", "--home", extHome, "--json")
+		gesPF := ges["prior_findings"].(map[string]any)
+		if ges["ok"] != true || ges["mode"] != "global" || ges["pre_commit"] != true ||
+			gesPF["storage_mode"] != "single_file" || gesPF["file"] != wantExtFindingsFile ||
+			gesPF["exists"] != true || gesPF["open_count"] != float64(1) {
+			t.Errorf("global ext sweep-prep --pre-commit mismatch: %v", ges)
+		}
 
-	// Excluded mode: findings list & nits list return ok=true mode=excluded; sweep-prep --pre-commit fails closed.
-	exF := cmRunJSONMap(t, "excluded findings list", "findings", "list", exclRepo, "--home", extHome, "--json")
-	if exF["ok"] != true || exF["mode"] != "excluded" || exF["storage_mode"] != "excluded" || exF["exists"] != false {
-		t.Errorf("excluded findings list mismatch: %v", exF)
-	}
+		// Excluded mode: findings list & nits list return ok=true mode=excluded; sweep-prep --pre-commit fails closed.
+		exF := cmRunJSONMap(t, "excluded findings list", "findings", "list", exclRepo, "--home", extHome, "--json")
+		if exF["ok"] != true || exF["mode"] != "excluded" || exF["storage_mode"] != "excluded" || exF["exists"] != false {
+			t.Errorf("excluded findings list mismatch: %v", exF)
+		}
 
-	exN := cmRunJSONMap(t, "excluded nits list", "nits", "list", exclRepo, "--home", extHome, "--json")
-	if exN["ok"] != true || exN["mode"] != "excluded" || exN["state_mode"] != "excluded" || exN["exists"] != false {
-		t.Errorf("excluded nits list mismatch: %v", exN)
-	}
+		exN := cmRunJSONMap(t, "excluded nits list", "nits", "list", exclRepo, "--home", extHome, "--json")
+		if exN["ok"] != true || exN["mode"] != "excluded" || exN["state_mode"] != "excluded" || exN["exists"] != false {
+			t.Errorf("excluded nits list mismatch: %v", exN)
+		}
 
-	code, out, _ := runCLI(t, nil, "sweep-prep", exclRepo, "--pre-commit", "--home", extHome, "--json")
-	if code != 1 || !strings.Contains(out, `"ok": false`) || !strings.Contains(strings.ToLower(out), "excluded") {
-		t.Errorf("excluded sweep-prep --pre-commit expected exit 1 excluded JSON error, got code=%d out=%q", code, out)
-	}
+		code, out, _ := runCLI(t, nil, "sweep-prep", exclRepo, "--pre-commit", "--home", extHome, "--json")
+		if code != 1 || !strings.Contains(out, `"ok": false`) || !strings.Contains(strings.ToLower(out), "excluded") {
+			t.Errorf("excluded sweep-prep --pre-commit expected exit 1 excluded JSON error, got code=%d out=%q", code, out)
+		}
+	})
 
 	// 3. hygiene.max_followups_before_checkin boundary (0=disabled, 2=at limit, 1=exceeded) with 2 open follow-ups.
 	followupCases := []struct {
@@ -2337,8 +2391,10 @@ min_free_disk_gb = 0.0
 		"",
 	}, "\n")
 	for _, tc := range followupCases {
-		fuRepo := filepath.Join(tmpDir, fmt.Sprintf("stage7_followup_max_%d", tc.maxVal))
-		writeFixtureFile(t, fuRepo, config.ConfigFilename, fmt.Sprintf(`[stewardkit]
+		t.Run(fmt.Sprintf("followup_max_%d", tc.maxVal), func(t *testing.T) {
+			t.Parallel()
+			fuRepo := filepath.Join(tmpDir, fmt.Sprintf("stage7_followup_max_%d", tc.maxVal))
+			writeFixtureFile(t, fuRepo, config.ConfigFilename, fmt.Sprintf(`[stewardkit]
 profile = "standard"
 harnesses = ["claude"]
 
@@ -2349,41 +2405,42 @@ require_tests_doc_parity = false
 min_free_disk_gb = 0.0
 max_followups_before_checkin = %d
 `, tc.maxVal))
-		if _, err := installer.SyncRepo(ctx, fuRepo, installer.SyncOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		writeFixtureFile(t, fuRepo, "src/app.py", "F = 1\n")
-		writeFixtureFile(t, fuRepo, "docs/findings.md", twoFollowupsLedger)
-		cmInitGitRepo(t, fuRepo, "main", true)
-		runGitFixture(t, fuRepo, "checkout", "-b", "feat/followup-boundary")
-		writeFixtureFile(t, fuRepo, "src/app.py", "F = 2\n")
+			if _, err := installer.SyncRepo(ctx, fuRepo, installer.SyncOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			writeFixtureFile(t, fuRepo, "src/app.py", "F = 1\n")
+			writeFixtureFile(t, fuRepo, "docs/findings.md", twoFollowupsLedger)
+			cmInitGitRepo(t, fuRepo, "main", true)
+			runGitFixture(t, fuRepo, "checkout", "-b", "feat/followup-boundary")
+			writeFixtureFile(t, fuRepo, "src/app.py", "F = 2\n")
 
-		code, flOut, flErr := runCLI(t, nil, "findings", "list", fuRepo, "--home", home, "--json")
-		if code != 0 {
-			t.Fatalf("[max=%d] findings list failed (%d): %s %s", tc.maxVal, code, flOut, flErr)
-		}
-		var flJSON map[string]any
-		if err := json.Unmarshal([]byte(flOut), &flJSON); err != nil {
-			t.Fatal(err)
-		}
-		if flJSON["open_followup_count"] != float64(2) ||
-			flJSON["max_followups_before_checkin"] != float64(tc.maxVal) ||
-			flJSON["followup_checkin_required"] != tc.wantCheckin {
-			t.Errorf("[max=%d] findings list followup boundary mismatch: %v", tc.maxVal, flJSON)
-		}
+			code, flOut, flErr := runCLI(t, nil, "findings", "list", fuRepo, "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("[max=%d] findings list failed (%d): %s %s", tc.maxVal, code, flOut, flErr)
+			}
+			var flJSON map[string]any
+			if err := json.Unmarshal([]byte(flOut), &flJSON); err != nil {
+				t.Fatal(err)
+			}
+			if flJSON["open_followup_count"] != float64(2) ||
+				flJSON["max_followups_before_checkin"] != float64(tc.maxVal) ||
+				flJSON["followup_checkin_required"] != tc.wantCheckin {
+				t.Errorf("[max=%d] findings list followup boundary mismatch: %v", tc.maxVal, flJSON)
+			}
 
-		code, spOut, spErr := runCLI(t, nil, "sweep-prep", fuRepo, "--pre-commit", "--no-skills", "--home", home, "--json")
-		if code != 0 {
-			t.Fatalf("[max=%d] sweep-prep --pre-commit failed (%d): %s %s", tc.maxVal, code, spOut, spErr)
-		}
-		var spJSON map[string]any
-		if err := json.Unmarshal([]byte(spOut), &spJSON); err != nil {
-			t.Fatal(err)
-		}
-		spPF := spJSON["prior_findings"].(map[string]any)
-		if spPF["open_followup_count"] != float64(2) || spPF["followup_checkin_required"] != tc.wantCheckin {
-			t.Errorf("[max=%d] sweep-prep --pre-commit followup boundary mismatch: %v", tc.maxVal, spPF)
-		}
+			code, spOut, spErr := runCLI(t, nil, "sweep-prep", fuRepo, "--pre-commit", "--no-skills", "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("[max=%d] sweep-prep --pre-commit failed (%d): %s %s", tc.maxVal, code, spOut, spErr)
+			}
+			var spJSON map[string]any
+			if err := json.Unmarshal([]byte(spOut), &spJSON); err != nil {
+				t.Fatal(err)
+			}
+			spPF := spJSON["prior_findings"].(map[string]any)
+			if spPF["open_followup_count"] != float64(2) || spPF["followup_checkin_required"] != tc.wantCheckin {
+				t.Errorf("[max=%d] sweep-prep --pre-commit followup boundary mismatch: %v", tc.maxVal, spPF)
+			}
+		})
 	}
 
 	// 4. bar.security_audit / bar.performance_audit toggles with sweep-prep --pre-commit.
@@ -2392,46 +2449,49 @@ max_followups_before_checkin = %d
 		if !enabled {
 			label = "precommit_audit_off"
 		}
-		aRepo := filepath.Join(tmpDir, label)
-		// Uncommitted edits hitting both security (auth.py) and performance (SQL query in loop).
-		cmSetupAuditToggleRepo(
-			t, ctx, aRepo, label, enabled,
-			"def load_rows(ids):\n    return []\n",
-			false,
-		)
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			aRepo := filepath.Join(tmpDir, label)
+			// Uncommitted edits hitting both security (auth.py) and performance (SQL query in loop).
+			cmSetupAuditToggleRepo(
+				t, ctx, aRepo, label, enabled,
+				"def load_rows(ids):\n    return []\n",
+				false,
+			)
 
-		code, spOut, spErr := runCLI(t, nil, "sweep-prep", aRepo, "--pre-commit", "--no-skills", "--home", home, "--json")
-		if code != 0 {
-			t.Fatalf("[%s] sweep-prep --pre-commit --json failed (%d): %s %s", label, code, spOut, spErr)
-		}
-		var spJSON map[string]any
-		if err := json.Unmarshal([]byte(spOut), &spJSON); err != nil {
-			t.Fatal(err)
-		}
-		if spJSON["pre_commit"] != true ||
-			spJSON["security_audit_enabled"] != enabled ||
-			spJSON["performance_audit_enabled"] != enabled {
-			t.Errorf("[%s] audit enabled flags mismatch: pre_commit=%v secEn=%v perfEn=%v",
-				label, spJSON["pre_commit"], spJSON["security_audit_enabled"], spJSON["performance_audit_enabled"])
-		}
-		if enabled {
-			if spJSON["security_audit_required"] != true || spJSON["performance_audit_required"] != true {
-				t.Errorf("[%s] expected security & performance audits required, got secReq=%v perfReq=%v",
-					label, spJSON["security_audit_required"], spJSON["performance_audit_required"])
+			code, spOut, spErr := runCLI(t, nil, "sweep-prep", aRepo, "--pre-commit", "--no-skills", "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("[%s] sweep-prep --pre-commit --json failed (%d): %s %s", label, code, spOut, spErr)
 			}
-		} else {
-			if spJSON["security_audit_required"] != false || spJSON["performance_audit_required"] != false {
-				t.Errorf("[%s] disabled audits must not require audit: secReq=%v perfReq=%v",
-					label, spJSON["security_audit_required"], spJSON["performance_audit_required"])
+			var spJSON map[string]any
+			if err := json.Unmarshal([]byte(spOut), &spJSON); err != nil {
+				t.Fatal(err)
 			}
-			code, humanOut, humanErr := runCLI(t, nil, "sweep-prep", aRepo, "--pre-commit", "--no-skills", "--home", home)
-			if code != 0 ||
-				!strings.Contains(humanOut, "disabled (bar.security_audit = false)") ||
-				!strings.Contains(humanOut, "disabled (bar.performance_audit = false)") {
-				t.Errorf("[%s] pre-commit human output missing disabled audit notices: code=%d out=%q err=%q",
-					label, code, humanOut, humanErr)
+			if spJSON["pre_commit"] != true ||
+				spJSON["security_audit_enabled"] != enabled ||
+				spJSON["performance_audit_enabled"] != enabled {
+				t.Errorf("[%s] audit enabled flags mismatch: pre_commit=%v secEn=%v perfEn=%v",
+					label, spJSON["pre_commit"], spJSON["security_audit_enabled"], spJSON["performance_audit_enabled"])
 			}
-		}
+			if enabled {
+				if spJSON["security_audit_required"] != true || spJSON["performance_audit_required"] != true {
+					t.Errorf("[%s] expected security & performance audits required, got secReq=%v perfReq=%v",
+						label, spJSON["security_audit_required"], spJSON["performance_audit_required"])
+				}
+			} else {
+				if spJSON["security_audit_required"] != false || spJSON["performance_audit_required"] != false {
+					t.Errorf("[%s] disabled audits must not require audit: secReq=%v perfReq=%v",
+						label, spJSON["security_audit_required"], spJSON["performance_audit_required"])
+				}
+				code, humanOut, humanErr := runCLI(t, nil, "sweep-prep", aRepo, "--pre-commit", "--no-skills", "--home", home)
+				if code != 0 ||
+					!strings.Contains(humanOut, "disabled (bar.security_audit = false)") ||
+					!strings.Contains(humanOut, "disabled (bar.performance_audit = false)") {
+					t.Errorf("[%s] pre-commit human output missing disabled audit notices: code=%d out=%q err=%q",
+						label, code, humanOut, humanErr)
+				}
+			}
+		})
 	}
 }
 
@@ -2505,25 +2565,13 @@ func TestConfigMatrixSpecialistsPrecedenceAndBackfillContract(t *testing.T) {
 // `orchestration_mode` (subagents/auto/single-agent) × `profile`
 // (light/standard/strict) × `storage` (cache/repo) × Project/Global modes.
 func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	tmpDir := makeTempDirResolved(t)
 	home := filepath.Join(tmpDir, "home")
-	xdgCfg := filepath.Join(home, ".config")
-	xdgCache := filepath.Join(home, ".cache")
-	xdgState := filepath.Join(home, ".local", "state")
-	localAppData := filepath.Join(home, ".local")
-	for _, d := range []string{home, xdgCfg, xdgCache, xdgState, localAppData} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("XDG_CONFIG_HOME", xdgCfg)
-	t.Setenv("APPDATA", xdgCfg)
-	t.Setenv("LOCALAPPDATA", localAppData)
-	t.Setenv("XDG_CACHE_HOME", xdgCache)
-	t.Setenv("XDG_STATE_HOME", xdgState)
 
 	kit := omcMakeKit(t, tmpDir)
 	if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
@@ -2555,6 +2603,7 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 
 	for _, tc := range matrix {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			repo := filepath.Join(tmpDir, "repo_"+tc.name)
 			cacheDir := filepath.Join(tmpDir, "cache_"+tc.name)
 			if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
@@ -2662,6 +2711,7 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 
 	// Global Mode zero-footprint CLI contract: forces storage="cache" and ignores .stewardkit/specialists/.
 	t.Run("global_mode_cli_zero_footprint", func(t *testing.T) {
+		t.Parallel()
 		gRepo := filepath.Join(tmpDir, "global_cli_repo")
 		gCache := filepath.Join(tmpDir, "global_cli_cache")
 		writeFixtureFile(t, gRepo, "go.mod", "module example.com/globalcli\n\ngo 1.24.0\n")
@@ -2721,6 +2771,7 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 	// with a poisoned repo skill (backend) + unmatched domain (triage) must pause fail-closed,
 	// attribute ONLY backend as invalid, and redact single-token URL userinfo in catalog.
 	t.Run("s4_f4_f5_cli_invalid_repo_skill_standard_profile_and_catalog_redaction", func(t *testing.T) {
+		t.Parallel()
 		pRepo := filepath.Join(tmpDir, "poison_std_repo")
 		pCache := filepath.Join(tmpDir, "poison_std_cache")
 		if _, err := installer.InitRepo(ctx, pRepo, installer.InitOptions{
@@ -2782,7 +2833,7 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 		// S4-F2: Cobra parses rendered `skills validate --domain <dom> -- <path>` even when path has spaces / leading dash.
 		specialSkillPath := filepath.Join(tmpDir, "-leading dash dir", "SKILL.md")
 		writeFixtureFile(t, tmpDir, "-leading dash dir/SKILL.md", "invalid minimal content\n")
-		vCode, vOut, vErr := runCLI(t, nil, "skills", "validate", "--domain", "backend", "--json", "--", specialSkillPath)
+		vCode, vOut, vErr := runCLI(t, nil, "skills", "validate", "--domain", "backend", "--home", home, "--json", "--", specialSkillPath)
 		if vCode != 1 {
 			t.Fatalf("skills validate expected exit 1 (validation errors, not CLI arg parse error), got %d (out=%s err=%s)", vCode, vOut, vErr)
 		}
@@ -2793,6 +2844,7 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 	})
 
 	t.Run("specialist_generated_at_config_matrix", func(t *testing.T) {
+		t.Parallel()
 		makeSkill := func(ver, stackHash, rulesHash, genAt string, edited bool) string {
 			extra := ""
 			if edited {
@@ -2853,6 +2905,7 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 			{profile: "strict", repoDir: "custom/specs"},
 		} {
 			t.Run("profile_"+tc.profile, func(t *testing.T) {
+				t.Parallel()
 				repoDir := filepath.Join(tmpDir, "spec_gen_"+tc.profile)
 				if _, err := installer.InitRepo(ctx, repoDir, installer.InitOptions{
 					Profile:               omcStrPtr(tc.profile),
@@ -2929,6 +2982,7 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 
 		// 2. storage = "cache" skips specialist_generated_at and repo_specialists_fresh -> PASS.
 		t.Run("storage_cache_skips", func(t *testing.T) {
+			t.Parallel()
 			cRepo := filepath.Join(tmpDir, "spec_gen_cache")
 			if _, err := installer.InitRepo(ctx, cRepo, installer.InitOptions{
 				Profile:               omcStrPtr("strict"),
@@ -2963,6 +3017,7 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 
 		// 3. Global Mode skips specialist_generated_at, repo_specialists_fresh, and intent_propagation -> PASS.
 		t.Run("global_mode_skips", func(t *testing.T) {
+			t.Parallel()
 			gRepo := filepath.Join(tmpDir, "spec_gen_global")
 			writeFixtureFile(t, gRepo, ".stewardkit/specialists/backend/SKILL.md", makeSkill("1.2.1", strings.Repeat("a", 64), strings.Repeat("b", 64), baseGenAt, false))
 			cmInitGitRepo(t, gRepo, "main", true)
@@ -2987,9 +3042,11 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 
 		// 4. repo_specialists_fresh & intent_propagation CLI JSON + human table matrix across profiles.
 		t.Run("repo_specialists_fresh_and_intent_propagation_cli_matrix", func(t *testing.T) {
+			t.Parallel()
 			staleTTLGenAt := time.Now().UTC().Add(-(45 * 24 * time.Hour)).Format(time.RFC3339)
 			for _, profile := range []string{"light", "standard", "strict"} {
 				t.Run("profile_"+profile, func(t *testing.T) {
+					t.Parallel()
 					repoDir := filepath.Join(tmpDir, "fresh_intent_"+profile)
 					if _, err := installer.InitRepo(ctx, repoDir, installer.InitOptions{
 						Profile:               omcStrPtr(profile),
@@ -4086,58 +4143,72 @@ func TestConfigMatrixTeamDirModeContract(t *testing.T) {
 	runGitFixture(t, repo, "commit", "-m", "update app code")
 
 	// 1. Untouched docs/decisions/ -> PASS across check-bar, sweep-prep, check-delivery, and doctor.
-	barUntouched, err := checkbar.RunCheckBar(ctx, repo, checkbar.Options{HomeDir: home})
-	if err != nil {
-		t.Fatalf("RunCheckBar(untouched) failed: %v", err)
-	}
-	if !barUntouched.OK ||
-		cmFindCheck(t, barUntouched.Checks, "protected_files").Status != checks.StatusPass ||
-		cmFindCheck(t, barUntouched.Checks, "intent_propagation").Status != checks.StatusPass {
-		t.Fatalf("check-bar(untouched) expected PASS, got ok=%v checks=%+v", barUntouched.OK, barUntouched.Checks)
-	}
+	t.Run("stage1_untouched", func(t *testing.T) {
+		t.Run("check_bar", func(t *testing.T) {
+			t.Parallel()
+			barUntouched, err := checkbar.RunCheckBar(ctx, repo, checkbar.Options{HomeDir: home})
+			if err != nil {
+				t.Fatalf("RunCheckBar(untouched) failed: %v", err)
+			}
+			if !barUntouched.OK ||
+				cmFindCheck(t, barUntouched.Checks, "protected_files").Status != checks.StatusPass ||
+				cmFindCheck(t, barUntouched.Checks, "intent_propagation").Status != checks.StatusPass {
+				t.Fatalf("check-bar(untouched) expected PASS, got ok=%v checks=%+v", barUntouched.OK, barUntouched.Checks)
+			}
+		})
 
-	sweepUntouched, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
-		IncludeSkills: sweepprep.Bool(false),
-		HomeDir:       home,
-		DiskUsageFn:   cmAmpleDisk,
-	})
-	if err != nil {
-		t.Fatalf("PrepareSweep(untouched) failed: %v", err)
-	}
-	if cmFindCheck(t, sweepUntouched.Checks, "protected_files").Status != checks.StatusPass ||
-		cmFindCheck(t, sweepUntouched.Checks, "intent_propagation").Status != checks.StatusPass {
-		t.Fatalf("sweep-prep(untouched) expected PASS, got checks=%+v", sweepUntouched.Checks)
-	}
+		t.Run("sweep_prep", func(t *testing.T) {
+			t.Parallel()
+			sweepUntouched, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+				IncludeSkills: sweepprep.Bool(false),
+				HomeDir:       home,
+				DiskUsageFn:   cmAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("PrepareSweep(untouched) failed: %v", err)
+			}
+			if cmFindCheck(t, sweepUntouched.Checks, "protected_files").Status != checks.StatusPass ||
+				cmFindCheck(t, sweepUntouched.Checks, "intent_propagation").Status != checks.StatusPass {
+				t.Fatalf("sweep-prep(untouched) expected PASS, got checks=%+v", sweepUntouched.Checks)
+			}
+		})
 
-	delivUntouched, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-		SkipCI:          true,
-		SkipSweepVerify: true,
-		HomeDir:         home,
-		DiskUsageFn:     cmAmpleDisk,
-	})
-	if err != nil {
-		t.Fatalf("CheckDelivery(untouched) failed: %v", err)
-	}
-	if !delivUntouched.OK ||
-		cmFindCheck(t, delivUntouched.Checks, "protected_files").Status != checks.StatusPass ||
-		cmFindCheck(t, delivUntouched.Checks, "intent_propagation").Status != checks.StatusPass {
-		t.Fatalf("check-delivery(untouched) expected PASS, got ok=%v checks=%+v", delivUntouched.OK, delivUntouched.Checks)
-	}
+		t.Run("check_delivery", func(t *testing.T) {
+			t.Parallel()
+			delivUntouched, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+				SkipCI:          true,
+				SkipSweepVerify: true,
+				HomeDir:         home,
+				DiskUsageFn:     cmAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("CheckDelivery(untouched) failed: %v", err)
+			}
+			if !delivUntouched.OK ||
+				cmFindCheck(t, delivUntouched.Checks, "protected_files").Status != checks.StatusPass ||
+				cmFindCheck(t, delivUntouched.Checks, "intent_propagation").Status != checks.StatusPass {
+				t.Fatalf("check-delivery(untouched) expected PASS, got ok=%v checks=%+v", delivUntouched.OK, delivUntouched.Checks)
+			}
+		})
 
-	docUntouched, err := doctor.RunDoctor(ctx, repo, doctor.DoctorOptions{
-		HomeDir:     home,
-		KitRoot:     kit,
-		DiskUsageFn: cmAmpleDisk,
+		t.Run("doctor", func(t *testing.T) {
+			t.Parallel()
+			docUntouched, err := doctor.RunDoctor(ctx, repo, doctor.DoctorOptions{
+				HomeDir:     home,
+				KitRoot:     kit,
+				DiskUsageFn: cmAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("RunDoctor(untouched) failed: %v", err)
+			}
+			if !docUntouched.OK ||
+				cmFindCheck(t, docUntouched.Checks, "tests_parity").Status != checks.StatusPass ||
+				cmFindCheck(t, docUntouched.Checks, "repo_sync").Status != checks.StatusPass ||
+				cmFindCheck(t, docUntouched.Checks, "kit_manifests").Status != checks.StatusPass {
+				t.Fatalf("doctor(untouched) expected PASS, got ok=%v checks=%+v", docUntouched.OK, docUntouched.Checks)
+			}
+		})
 	})
-	if err != nil {
-		t.Fatalf("RunDoctor(untouched) failed: %v", err)
-	}
-	if !docUntouched.OK ||
-		cmFindCheck(t, docUntouched.Checks, "tests_parity").Status != checks.StatusPass ||
-		cmFindCheck(t, docUntouched.Checks, "repo_sync").Status != checks.StatusPass ||
-		cmFindCheck(t, docUntouched.Checks, "kit_manifests").Status != checks.StatusPass {
-		t.Fatalf("doctor(untouched) expected PASS, got ok=%v checks=%+v", docUntouched.OK, docUntouched.Checks)
-	}
 
 	// 2. Edit docs/decisions/001.md alone -> protected_files FAIL (WARN with --allow-protected)
 	//    and intent_propagation FAIL naming README.md and docs/architecture across check-bar,
@@ -4146,50 +4217,61 @@ func TestConfigMatrixTeamDirModeContract(t *testing.T) {
 	runGitFixture(t, repo, "add", "-A")
 	runGitFixture(t, repo, "commit", "-m", "edit decision alone")
 
-	barAlone, err := checkbar.RunCheckBar(ctx, repo, checkbar.Options{HomeDir: home})
-	if err != nil {
-		t.Fatalf("RunCheckBar(alone) failed: %v", err)
-	}
-	ipBarAlone := cmFindCheck(t, barAlone.Checks, "intent_propagation")
-	if barAlone.OK ||
-		cmFindCheck(t, barAlone.Checks, "protected_files").Status != checks.StatusFail ||
-		ipBarAlone.Status != checks.StatusFail ||
-		!strings.Contains(ipBarAlone.Detail, "README.md or docs/architecture") {
-		t.Fatalf("check-bar(alone) expected protected_files+intent_propagation FAIL, got ok=%v checks=%+v", barAlone.OK, barAlone.Checks)
-	}
+	t.Run("stage2_decision_alone", func(t *testing.T) {
+		t.Run("check_bar", func(t *testing.T) {
+			t.Parallel()
+			barAlone, err := checkbar.RunCheckBar(ctx, repo, checkbar.Options{HomeDir: home})
+			if err != nil {
+				t.Fatalf("RunCheckBar(alone) failed: %v", err)
+			}
+			ipBarAlone := cmFindCheck(t, barAlone.Checks, "intent_propagation")
+			if barAlone.OK ||
+				cmFindCheck(t, barAlone.Checks, "protected_files").Status != checks.StatusFail ||
+				ipBarAlone.Status != checks.StatusFail ||
+				!strings.Contains(ipBarAlone.Detail, "README.md or docs/architecture") {
+				t.Fatalf("check-bar(alone) expected protected_files+intent_propagation FAIL, got ok=%v checks=%+v", barAlone.OK, barAlone.Checks)
+			}
+		})
 
-	sweepAlone, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
-		AllowProtected: true,
-		IncludeSkills:  sweepprep.Bool(false),
-		HomeDir:        home,
-		DiskUsageFn:    cmAmpleDisk,
-	})
-	if err != nil {
-		t.Fatalf("PrepareSweep(alone) failed: %v", err)
-	}
-	ipSweepAlone := cmFindCheck(t, sweepAlone.Checks, "intent_propagation")
-	if cmFindCheck(t, sweepAlone.Checks, "protected_files").Status != checks.StatusWarn ||
-		ipSweepAlone.Status != checks.StatusFail ||
-		!strings.Contains(ipSweepAlone.Detail, "README.md or docs/architecture") {
-		t.Fatalf("sweep-prep(alone) expected protected_files WARN + intent_propagation FAIL, got checks=%+v", sweepAlone.Checks)
-	}
+		t.Run("sweep_prep", func(t *testing.T) {
+			t.Parallel()
+			sweepAlone, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+				AllowProtected: true,
+				IncludeSkills:  sweepprep.Bool(false),
+				HomeDir:        home,
+				DiskUsageFn:    cmAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("PrepareSweep(alone) failed: %v", err)
+			}
+			ipSweepAlone := cmFindCheck(t, sweepAlone.Checks, "intent_propagation")
+			if cmFindCheck(t, sweepAlone.Checks, "protected_files").Status != checks.StatusWarn ||
+				ipSweepAlone.Status != checks.StatusFail ||
+				!strings.Contains(ipSweepAlone.Detail, "README.md or docs/architecture") {
+				t.Fatalf("sweep-prep(alone) expected protected_files WARN + intent_propagation FAIL, got checks=%+v", sweepAlone.Checks)
+			}
+		})
 
-	delivAlone, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-		AllowProtected: true,
-		SkipCI:         true,
-		HomeDir:        home,
-		DiskUsageFn:    cmAmpleDisk,
+		t.Run("check_delivery", func(t *testing.T) {
+			t.Parallel()
+			delivAlone, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+				AllowProtected: true,
+				SkipCI:         true,
+				HomeDir:        home,
+				DiskUsageFn:    cmAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("CheckDelivery(alone) failed: %v", err)
+			}
+			ipDelivAlone := cmFindCheck(t, delivAlone.Checks, "intent_propagation")
+			if delivAlone.OK ||
+				cmFindCheck(t, delivAlone.Checks, "protected_files").Status != checks.StatusWarn ||
+				ipDelivAlone.Status != checks.StatusFail ||
+				!strings.Contains(ipDelivAlone.Detail, "README.md or docs/architecture") {
+				t.Fatalf("check-delivery(alone) expected intent_propagation FAIL, got ok=%v checks=%+v", delivAlone.OK, delivAlone.Checks)
+			}
+		})
 	})
-	if err != nil {
-		t.Fatalf("CheckDelivery(alone) failed: %v", err)
-	}
-	ipDelivAlone := cmFindCheck(t, delivAlone.Checks, "intent_propagation")
-	if delivAlone.OK ||
-		cmFindCheck(t, delivAlone.Checks, "protected_files").Status != checks.StatusWarn ||
-		ipDelivAlone.Status != checks.StatusFail ||
-		!strings.Contains(ipDelivAlone.Detail, "README.md or docs/architecture") {
-		t.Fatalf("check-delivery(alone) expected intent_propagation FAIL, got ok=%v checks=%+v", delivAlone.OK, delivAlone.Checks)
-	}
 
 	// 3. Propagate into docs/architecture/overview.md (without README.md yet) -> intent_propagation WARN (non-blocking)
 	//    across check-bar, sweep-prep, and check-delivery.
@@ -4197,43 +4279,54 @@ func TestConfigMatrixTeamDirModeContract(t *testing.T) {
 	runGitFixture(t, repo, "add", "-A")
 	runGitFixture(t, repo, "commit", "-m", "propagate decision to docs/architecture")
 
-	barArch, err := checkbar.RunCheckBar(ctx, repo, checkbar.Options{AllowProtected: true, HomeDir: home})
-	if err != nil {
-		t.Fatalf("RunCheckBar(arch) failed: %v", err)
-	}
-	ipBarArch := cmFindCheck(t, barArch.Checks, "intent_propagation")
-	if !barArch.OK || ipBarArch.Status != checks.StatusWarn ||
-		!strings.Contains(ipBarArch.Detail, "docs/architecture updated") ||
-		!strings.Contains(ipBarArch.Detail, "README.md") {
-		t.Fatalf("check-bar(arch) expected intent_propagation WARN, got ok=%v check=%+v", barArch.OK, ipBarArch)
-	}
+	t.Run("stage3_arch_propagated", func(t *testing.T) {
+		t.Run("check_bar", func(t *testing.T) {
+			t.Parallel()
+			barArch, err := checkbar.RunCheckBar(ctx, repo, checkbar.Options{AllowProtected: true, HomeDir: home})
+			if err != nil {
+				t.Fatalf("RunCheckBar(arch) failed: %v", err)
+			}
+			ipBarArch := cmFindCheck(t, barArch.Checks, "intent_propagation")
+			if !barArch.OK || ipBarArch.Status != checks.StatusWarn ||
+				!strings.Contains(ipBarArch.Detail, "docs/architecture updated") ||
+				!strings.Contains(ipBarArch.Detail, "README.md") {
+				t.Fatalf("check-bar(arch) expected intent_propagation WARN, got ok=%v check=%+v", barArch.OK, ipBarArch)
+			}
+		})
 
-	sweepArch, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
-		AllowProtected: true,
-		IncludeSkills:  sweepprep.Bool(false),
-		HomeDir:        home,
-		DiskUsageFn:    cmAmpleDisk,
-	})
-	if err != nil {
-		t.Fatalf("PrepareSweep(arch) failed: %v", err)
-	}
-	if ipSweepArch := cmFindCheck(t, sweepArch.Checks, "intent_propagation"); ipSweepArch.Status != checks.StatusWarn {
-		t.Fatalf("sweep-prep(arch) expected intent_propagation WARN, got %+v", ipSweepArch)
-	}
+		t.Run("sweep_prep", func(t *testing.T) {
+			t.Parallel()
+			sweepArch, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+				AllowProtected: true,
+				IncludeSkills:  sweepprep.Bool(false),
+				HomeDir:        home,
+				DiskUsageFn:    cmAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("PrepareSweep(arch) failed: %v", err)
+			}
+			if ipSweepArch := cmFindCheck(t, sweepArch.Checks, "intent_propagation"); ipSweepArch.Status != checks.StatusWarn {
+				t.Fatalf("sweep-prep(arch) expected intent_propagation WARN, got %+v", ipSweepArch)
+			}
+		})
 
-	delivArch, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-		AllowProtected:  true,
-		SkipCI:          true,
-		SkipSweepVerify: true,
-		HomeDir:         home,
-		DiskUsageFn:     cmAmpleDisk,
+		t.Run("check_delivery", func(t *testing.T) {
+			t.Parallel()
+			delivArch, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
+				AllowProtected:  true,
+				SkipCI:          true,
+				SkipSweepVerify: true,
+				HomeDir:         home,
+				DiskUsageFn:     cmAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("CheckDelivery(arch) failed: %v", err)
+			}
+			if !delivArch.OK || cmFindCheck(t, delivArch.Checks, "intent_propagation").Status != checks.StatusWarn {
+				t.Fatalf("check-delivery(arch) expected OK + intent_propagation WARN, got ok=%v checks=%+v", delivArch.OK, delivArch.Checks)
+			}
+		})
 	})
-	if err != nil {
-		t.Fatalf("CheckDelivery(arch) failed: %v", err)
-	}
-	if !delivArch.OK || cmFindCheck(t, delivArch.Checks, "intent_propagation").Status != checks.StatusWarn {
-		t.Fatalf("check-delivery(arch) expected OK + intent_propagation WARN, got ok=%v checks=%+v", delivArch.OK, delivArch.Checks)
-	}
 
 	// 4. Also propagate into README.md -> intent_propagation PASS across check-bar, sweep-prep,
 	//    check-delivery, and doctor CLI JSON contracts.
@@ -4241,33 +4334,38 @@ func TestConfigMatrixTeamDirModeContract(t *testing.T) {
 	runGitFixture(t, repo, "add", "-A")
 	runGitFixture(t, repo, "commit", "-m", "propagate decision to README")
 
-	for _, tc := range []struct {
-		name string
-		args []string
-	}{
-		{"check-bar", []string{"check-bar", repo, "--allow-protected", "--home", home, "--json"}},
-		{"sweep-prep", []string{"sweep-prep", repo, "--allow-protected", "--no-skills", "--home", home, "--json"}},
-		{"check-delivery", []string{"check-delivery", repo, "--allow-protected", "--skip-ci", "--skip-sweep-verify", "--home", home, "--json"}},
-		{"doctor", []string{"doctor", repo, "--home", home, "--kit-root", kit, "--json"}},
-	} {
-		payload := cmRunJSONMap(t, "team "+tc.name, tc.args...)
-		if okVal, exists := payload["ok"]; exists && okVal != true {
-			t.Errorf("team %s expected ok=true, got payload=%+v", tc.name, payload)
-		}
-		if tc.name != "doctor" {
-			rawChecks, _ := payload["checks"].([]any)
-			foundIP := false
-			for _, rawC := range rawChecks {
-				if cm, ok := rawC.(map[string]any); ok && cm["name"] == "intent_propagation" {
-					foundIP = true
-					if cm["status"] != checks.StatusPass {
-						t.Errorf("team %s expected intent_propagation PASS, got %v", tc.name, cm)
+	t.Run("stage4_readme_propagated", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"check-bar", []string{"check-bar", repo, "--allow-protected", "--home", home, "--json"}},
+			{"sweep-prep", []string{"sweep-prep", repo, "--allow-protected", "--no-skills", "--home", home, "--json"}},
+			{"check-delivery", []string{"check-delivery", repo, "--allow-protected", "--skip-ci", "--skip-sweep-verify", "--home", home, "--json"}},
+			{"doctor", []string{"doctor", repo, "--home", home, "--kit-root", kit, "--json"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				payload := cmRunJSONMap(t, "team "+tc.name, tc.args...)
+				if okVal, exists := payload["ok"]; exists && okVal != true {
+					t.Errorf("team %s expected ok=true, got payload=%+v", tc.name, payload)
+				}
+				if tc.name != "doctor" {
+					rawChecks, _ := payload["checks"].([]any)
+					foundIP := false
+					for _, rawC := range rawChecks {
+						if cm, ok := rawC.(map[string]any); ok && cm["name"] == "intent_propagation" {
+							foundIP = true
+							if cm["status"] != checks.StatusPass {
+								t.Errorf("team %s expected intent_propagation PASS, got %v", tc.name, cm)
+							}
+						}
+					}
+					if !foundIP {
+						t.Errorf("team %s missing intent_propagation check in %v", tc.name, rawChecks)
 					}
 				}
-			}
-			if !foundIP {
-				t.Errorf("team %s missing intent_propagation check in %v", tc.name, rawChecks)
-			}
+			})
 		}
-	}
+	})
 }
