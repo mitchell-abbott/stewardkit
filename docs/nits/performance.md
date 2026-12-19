@@ -63,3 +63,5 @@ Out-of-bar items in the `performance` category (sweep-exempt; addressed strictly
 | `Open` |  | `internal/hooks/guard.go:747-754` | Reuse already-loaded cfg in evaluatePostToolUse when opts.Config == nil instead of reloading .stewardkit.toml. (feat/wave3-hooks-hard-bans, logged Dec 19, 2026, 5:00 PM CST) |
 | `Open` |  | `internal/sweepreceipt/store.go:40-48` | Avoid duplicate config.ExternalStateBase resolution inside resolveStoreLocation. (feat/wave3-hooks-hard-bans, logged Dec 19, 2026, 5:00 PM CST) |
 | `Open` |  | `internal/cli/hooks.go:425-427` | Remove redundant secret-redaction passes on already-redacted ReminderMarkdown in compact-reminder human output. (feat/wave3-hooks-hard-bans, logged Dec 19, 2026, 5:00 PM CST) |
+| `Open` |  | `internal/hooks/guard.go:1642` | Hoist tagReadOnlyFlagsWithArg map to package scope in isMutatingGitTag. (feat/wave3-hooks-hard-bans, logged Dec 19, 2026, 5:45 PM CST) |
+| `Open` |  | `internal/hooks/guard.go:1905` | Defer gitutil.CompileBlockedStagedGlobs until a git add command is encountered in checkPreToolUseShellHardBans. (feat/wave3-hooks-hard-bans, logged Dec 19, 2026, 5:45 PM CST) |

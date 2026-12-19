@@ -355,4 +355,185 @@ func TestHooksCompactReminderHardeningRegressions(t *testing.T) {
 			t.Fatalf("CheckHarnessHooks(Global, PATH=\"\") after install = (%+v, %v), want up_to_date/global", chkOK, err)
 		}
 	})
+
+	t.Run("SubdirParityInGlobalAndProjectModes", func(t *testing.T) {
+		t.Parallel()
+
+		// 1. Global Mode repo: freeze + verified receipt created on <globalRepo>,
+		//    queried directly via BuildCompactReminder from <globalRepo>/sub.
+		globalRepo, globalHome, globalEnv := initTestGitRepo(t, "")
+		runTestGit(t, globalRepo, "checkout", "-b", "feat/global-subdir")
+		globalSub := filepath.Join(globalRepo, "sub")
+		writeTestFile(t, filepath.Join(globalSub, "work.go"), "package sub\nfunc work() {}\n", 0o644)
+		runTestGit(t, globalRepo, "add", ".")
+		runTestGit(t, globalRepo, "commit", "-m", "add global subdir change")
+
+		globalCfg, err := config.Load(ctx, globalRepo, config.LoadOptions{HomeDir: globalHome, Env: globalEnv})
+		if err != nil {
+			t.Fatalf("config.Load(globalRepo): %v", err)
+		}
+		if globalCfg.Mode != config.ModeGlobal {
+			t.Fatalf("globalCfg.Mode = %q, want %q", globalCfg.Mode, config.ModeGlobal)
+		}
+
+		if _, err := sweepreceipt.AcquireFreeze(ctx, globalRepo, sweepreceipt.FreezeOptions{
+			BaseRef: "main",
+			Reason:  "global subdir freeze test",
+			HomeDir: globalHome,
+			Env:     globalEnv,
+		}); err != nil {
+			t.Fatalf("AcquireFreeze(globalRepo): %v", err)
+		}
+
+		globalHead := runTestGit(t, globalRepo, "rev-parse", "HEAD")
+		globalTreeHash, globalZero, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, globalRepo, "main", globalHead, globalCfg)
+		if err != nil || globalZero {
+			t.Fatalf("ComputeNonExemptTreeHash(globalRepo) = (%q, %v, %v)", globalTreeHash, globalZero, err)
+		}
+		if _, err := sweepreceipt.RecordPendingReceipt(
+			globalRepo,
+			"main",
+			globalHead,
+			globalTreeHash,
+			false,
+			[]string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage},
+			globalCfg,
+			config.ResolveOptions{HomeDir: globalHome, Env: globalEnv},
+		); err != nil {
+			t.Fatalf("RecordPendingReceipt(globalRepo): %v", err)
+		}
+		if _, err := sweepreceipt.StampPass(ctx, globalRepo, sweepreceipt.StampOptions{
+			BaseRef:     "main",
+			Pass:        sweepreceipt.PassCodeReview,
+			AgentID:     "reviewer-global",
+			LoadedSkill: "go-reviewer",
+			Findings:    0,
+			HomeDir:     globalHome,
+			Env:         globalEnv,
+		}); err != nil {
+			t.Fatalf("StampPass(globalRepo, code-review): %v", err)
+		}
+		if _, err := sweepreceipt.StampPass(ctx, globalRepo, sweepreceipt.StampOptions{
+			BaseRef:     "main",
+			Pass:        sweepreceipt.PassTriage,
+			AgentID:     "triager-global",
+			LoadedSkill: "triage-specialist",
+			Findings:    0,
+			HomeDir:     globalHome,
+			Env:         globalEnv,
+		}); err != nil {
+			t.Fatalf("StampPass(globalRepo, triage): %v", err)
+		}
+
+		globalRem, err := BuildCompactReminder(ctx, globalSub, CompactReminderOptions{
+			Event:   GuardEventPreCompact,
+			BaseRef: "main",
+			HomeDir: globalHome,
+			Env:     globalEnv,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(globalSub): %v", err)
+		}
+		if !globalRem.OK || globalRem.Mode != config.ModeGlobal {
+			t.Fatalf("BuildCompactReminder(globalSub) mode/ok = (%q, %v), want (%q, true)", globalRem.Mode, globalRem.OK, config.ModeGlobal)
+		}
+		if !globalRem.FreezeActive {
+			t.Errorf("BuildCompactReminder(globalSub) FreezeActive = false, want true")
+		}
+		if globalRem.ReceiptStatus != ReceiptStatusVerified {
+			t.Errorf("BuildCompactReminder(globalSub) ReceiptStatus = %q, want %q", globalRem.ReceiptStatus, ReceiptStatusVerified)
+		}
+
+		// 2. Project Mode repo: direct Go call from <projRepo>/sub loads root
+		//    .stewardkit.toml and resolves root freeze, receipt, and findings.
+		projRepo, projHome, projEnv := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, projRepo, "checkout", "-b", "feat/project-subdir")
+		projSub := filepath.Join(projRepo, "sub")
+		writeTestFile(t, filepath.Join(projSub, "app.go"), "package sub\nfunc run() {}\n", 0o644)
+		writeTestFile(
+			t,
+			filepath.Join(projRepo, "docs", "findings.md"),
+			"# Findings\n\n## Current Branch\n\n| Branch | Status |\n|---|---|\n| `feat/project-subdir` | In progress |\n\n## Active Findings\n\n| ID | Triage | Bar | Status | Summary |\n|---|---|---|---|---|\n| F-1 | Keep | Bug | Open | Open subdir finding |\n",
+			0o644,
+		)
+		runTestGit(t, projRepo, "add", ".")
+		runTestGit(t, projRepo, "commit", "-m", "add project subdir change and open finding")
+
+		projCfg, err := config.Load(ctx, projRepo, config.LoadOptions{HomeDir: projHome, Env: projEnv})
+		if err != nil {
+			t.Fatalf("config.Load(projRepo): %v", err)
+		}
+		if _, err := sweepreceipt.AcquireFreeze(ctx, projRepo, sweepreceipt.FreezeOptions{
+			BaseRef: "main",
+			Reason:  "project subdir freeze test",
+			HomeDir: projHome,
+			Env:     projEnv,
+		}); err != nil {
+			t.Fatalf("AcquireFreeze(projRepo): %v", err)
+		}
+		projHead := runTestGit(t, projRepo, "rev-parse", "HEAD")
+		projTreeHash, projZero, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, projRepo, "main", projHead, projCfg)
+		if err != nil || projZero {
+			t.Fatalf("ComputeNonExemptTreeHash(projRepo) = (%q, %v, %v)", projTreeHash, projZero, err)
+		}
+		if _, err := sweepreceipt.RecordPendingReceipt(
+			projRepo,
+			"main",
+			projHead,
+			projTreeHash,
+			false,
+			[]string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage},
+			projCfg,
+			config.ResolveOptions{HomeDir: projHome, Env: projEnv},
+		); err != nil {
+			t.Fatalf("RecordPendingReceipt(projRepo): %v", err)
+		}
+		if _, err := sweepreceipt.StampPass(ctx, projRepo, sweepreceipt.StampOptions{
+			BaseRef:     "main",
+			Pass:        sweepreceipt.PassCodeReview,
+			AgentID:     "reviewer-proj",
+			LoadedSkill: "go-reviewer",
+			Findings:    0,
+			HomeDir:     projHome,
+			Env:         projEnv,
+		}); err != nil {
+			t.Fatalf("StampPass(projRepo, code-review): %v", err)
+		}
+		if _, err := sweepreceipt.StampPass(ctx, projRepo, sweepreceipt.StampOptions{
+			BaseRef:     "main",
+			Pass:        sweepreceipt.PassTriage,
+			AgentID:     "triager-proj",
+			LoadedSkill: "triage-specialist",
+			Findings:    0,
+			HomeDir:     projHome,
+			Env:         projEnv,
+		}); err != nil {
+			t.Fatalf("StampPass(projRepo, triage): %v", err)
+		}
+
+		projRem, err := BuildCompactReminder(ctx, projSub, CompactReminderOptions{
+			Event:   GuardEventPreCompact,
+			BaseRef: "main",
+			HomeDir: projHome,
+			Env:     projEnv,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(projSub): %v", err)
+		}
+		if !projRem.OK || projRem.Mode != config.ModeProject {
+			t.Fatalf("BuildCompactReminder(projSub) mode/ok = (%q, %v), want (%q, true)", projRem.Mode, projRem.OK, config.ModeProject)
+		}
+		if projRem.OrchestrationMode != "subagents" {
+			t.Errorf("BuildCompactReminder(projSub) OrchestrationMode = %q, want %q (from root .stewardkit.toml)", projRem.OrchestrationMode, "subagents")
+		}
+		if !projRem.FreezeActive {
+			t.Errorf("BuildCompactReminder(projSub) FreezeActive = false, want true")
+		}
+		if projRem.ReceiptStatus != ReceiptStatusVerified {
+			t.Errorf("BuildCompactReminder(projSub) ReceiptStatus = %q, want %q", projRem.ReceiptStatus, ReceiptStatusVerified)
+		}
+		if projRem.OpenFindingsCount != 1 {
+			t.Errorf("BuildCompactReminder(projSub) OpenFindingsCount = %d, want 1", projRem.OpenFindingsCount)
+		}
+	})
 }

@@ -206,16 +206,7 @@ func computeLiveGitHash(
 	if err != nil {
 		return "", "", "", false, err
 	}
-	resolvedTop, topErr := fsutil.ResolveDirStrictCycles(gitToplevel)
-	if topErr != nil {
-		resolvedTop = filepath.Clean(gitToplevel)
-	}
-
-	repoSubpath := ""
-	if rel, relErr := filepath.Rel(resolvedTop, resolvedRepo); relErr == nil && rel != "" && rel != "." &&
-		rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		repoSubpath = filepath.ToSlash(rel)
-	}
+	_, repoSubpath := gitutil.ResolveRepoSubpath(gitToplevel, resolvedRepo)
 	caseInsensitive := checkbar.IsGitIgnorecase(ctx, gitToplevel)
 
 	effectiveBase := strings.TrimSpace(baseRef)
@@ -362,37 +353,21 @@ func computeNonExemptTreeHashFromGit(
 }
 
 func resolveCommitRef(ctx context.Context, gitToplevel, ref string) (string, error) {
-	res, err := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
-	if err == nil {
-		sha := strings.TrimSpace(res.Stdout)
-		if oidHexRE.MatchString(sha) {
-			return sha, nil
-		}
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", ctxErr
-	}
-	if !strings.Contains(ref, "/") {
-		remoteRef := "refs/remotes/origin/" + ref
-		if gitutil.ValidateGitRef(remoteRef) == nil {
-			rRes, rErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", remoteRef+"^{commit}")
-			if rErr == nil {
-				sha := strings.TrimSpace(rRes.Stdout)
-				if oidHexRE.MatchString(sha) {
-					return sha, nil
-				}
-			}
+	sha, err := gitutil.ResolveCommitRef(ctx, gitToplevel, ref)
+	if err != nil {
+		if ctx != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return "", ctxErr
 			}
 		}
+		return "", wrapReceiptError(
+			err,
+			"unable to resolve base ref %q: %s",
+			prescreens.RedactSecretsInText(ref),
+			prescreens.SanitizeSubprocessErrorText(err.Error()),
+		)
 	}
-	return "", wrapReceiptError(
-		err,
-		"unable to resolve base ref %q: %s",
-		prescreens.RedactSecretsInText(ref),
-		gitutil.FormatGitErrDetail(err, res.Stderr),
-	)
+	return sha, nil
 }
 
 func buildExemptPatterns(cfg *config.Config) []string {

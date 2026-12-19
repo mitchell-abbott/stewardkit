@@ -51,7 +51,6 @@ const (
 	maxCommitMsgBytes    int64 = 256 << 10 // 256 KiB
 	maxPrePushStdinBytes int64 = 1 << 20   // 1 MiB
 	maxSettingsFileBytes int64 = 1 << 20   // 1 MiB
-	maxReceiptReadBytes  int64 = 256 << 10 // 256 KiB
 )
 
 // ManagedGitHooks lists the canonical Git hooks managed by StewardKit.

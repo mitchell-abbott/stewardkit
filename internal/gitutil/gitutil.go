@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,8 @@ var (
 	ErrNotGitRepo = errors.New("not a git repository")
 	// ErrOutputTooLarge indicates a git subprocess exceeded its configured stdout or stderr byte limit.
 	ErrOutputTooLarge = errors.New("git command output exceeds maximum allowed size")
+
+	commitOIDHexRE = regexp.MustCompile(`^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$`)
 )
 
 // RunResult captures the raw output and exit status of a git command.
@@ -294,6 +297,31 @@ func RepoRoot(ctx context.Context, dir string) (string, error) {
 	return top, nil
 }
 
+// ResolveRepoSubpath resolves gitToplevel strictly without following symlink
+// cycles (falling back to filepath.Clean when gitToplevel cannot be resolved)
+// and computes the slash-normalized subpath of resolvedRepo relative to
+// resolvedTop. Returns ("", "") when gitToplevel is empty, and an empty
+// repoSubpath when resolvedRepo equals or lies outside resolvedTop.
+func ResolveRepoSubpath(gitToplevel, resolvedRepo string) (resolvedTop, repoSubpath string) {
+	if strings.TrimSpace(gitToplevel) == "" {
+		return "", ""
+	}
+	var err error
+	resolvedTop, err = fsutil.ResolveDirStrictCycles(gitToplevel)
+	if err != nil {
+		resolvedTop = filepath.Clean(gitToplevel)
+	}
+	if strings.TrimSpace(resolvedRepo) == "" {
+		return resolvedTop, ""
+	}
+	if rel, relErr := filepath.Rel(resolvedTop, resolvedRepo); relErr == nil &&
+		rel != "" && rel != "." && rel != ".." &&
+		!strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return resolvedTop, filepath.ToSlash(rel)
+	}
+	return resolvedTop, ""
+}
+
 // CurrentBranch returns the current branch name (or "HEAD" when detached).
 func CurrentBranch(ctx context.Context, dir string) (string, error) {
 	res, err := RunGit(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
@@ -451,6 +479,54 @@ func HeadSHA(ctx context.Context, dir string) (string, error) {
 		return "", errors.New("resolve HEAD commit: empty OID")
 	}
 	return sha, nil
+}
+
+// ResolveCommitRef resolves ref to its full commit OID (40-hex SHA-1 or 64-hex
+// SHA-256). When ref contains no '/' and local resolution fails, it falls back
+// to refs/remotes/origin/<ref>.
+func ResolveCommitRef(ctx context.Context, dir, ref string) (string, error) {
+	if err := ValidateGitRef(ref); err != nil {
+		return "", err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	res, err := RunGit(ctx, dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	if err == nil {
+		sha := strings.TrimSpace(res.Stdout)
+		if commitOIDHexRE.MatchString(sha) {
+			return sha, nil
+		}
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+
+	if !strings.Contains(ref, "/") {
+		remoteRef := "refs/remotes/origin/" + ref
+		if ValidateGitRef(remoteRef) == nil {
+			rRes, rErr := RunGit(ctx, dir, "rev-parse", "--verify", "--quiet", remoteRef+"^{commit}")
+			if rErr == nil {
+				sha := strings.TrimSpace(rRes.Stdout)
+				if commitOIDHexRE.MatchString(sha) {
+					return sha, nil
+				}
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
+			}
+		}
+	}
+
+	safeRef := SanitizeGitErrText(ref)
+	if err != nil {
+		return "", wrapGitErr(fmt.Sprintf("resolve commit ref %q", safeRef), err, res.Stderr)
+	}
+	return "", fmt.Errorf("resolve commit ref %q: unexpected commit OID", safeRef)
 }
 
 // HasRemote reports whether a git remote with the exact name exists in dir.

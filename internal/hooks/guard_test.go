@@ -76,6 +76,25 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			`cmd.exe /c "git push --force origin feat"`,
 			"git push -o -- --force origin feat",
 			"git push --push-option -- -f origin feat",
+			"if true; then git push --force; fi",
+			"if false; then true; elif git push --force; then true; fi",
+			"if false; then true; else git push --force; fi",
+			"while git push --force; do true; done",
+			"until git push --force; do true; done",
+			"if (git push --force); then true; fi",
+			`eval "git push --force"`,
+			`eval -- "git push --force"`,
+			"<< EOF git push --force",
+			"<<- EOF git push --force",
+			"git>/dev/null push --force",
+			">|/dev/null git push --force",
+			"(git push --force)>/dev/null",
+			"(git push --force)2>/dev/null",
+			"git push -uo -- --force",
+			"git push -uo -- --force origin feat",
+			`env -iS "git push --force"`,
+			"sudo -Eu root git push --force",
+			"timeout -vs TERM 5s git push --force",
 		}
 		for _, cmd := range forcePushBypasses {
 			payload := mustJSON(t, GuardInput{
@@ -136,6 +155,13 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			"{ git switch -c feat/a; }",
 			"exec git merge feat/a",
 			`sh -c "git pull"`,
+			"git config user.name Alice",
+			"git config --local user.email a@example.com",
+			"git config set user.name Alice",
+			"git config --unset user.name",
+			"git config -e",
+			"git config --edit",
+			"git config -ze",
 		}
 		for _, cmd := range mutatingLeadCmds {
 			payload := mustJSON(t, GuardInput{
@@ -163,6 +189,22 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			"git bisect log",
 			"git bisect view",
 			"echo '$(git push --force origin feat)'",
+			`echo "if true; then git push --force; fi"`,
+			`eval "git status"`,
+			"git show HEAD@{1}",
+			"git config --get user.name",
+			"git config --get core.hooksPath",
+			"git config --get-all core.hooksPath",
+			"git config --get-regexp '^core\\.'",
+			"git config --list",
+			"git config -l",
+			"git config core.hooksPath",
+			"git config --local core.hooksPath",
+			"git config get core.hooksPath",
+			"git config list",
+			"export GIT_CONFIG_KEY_0=user.name && git status",
+			`export GIT_CONFIG_PARAMETERS="'user.name=Alice'" && git status`,
+			"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=Alice git status",
 		}
 		for _, cmd := range readOnlyCmds {
 			payload := mustJSON(t, GuardInput{
@@ -175,14 +217,23 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			}
 		}
 
-		// Non-force push with -o -- option value allowed for subagent (not falsely flagged as force_push).
-		nonForcePush := mustJSON(t, GuardInput{
-			ToolName:  "Bash",
-			AgentType: "git-workflow",
-			ToolInput: map[string]any{"command": "git push -o -- origin feat"},
-		})
-		if dec, err := EvaluateGuard(ctx, repo, nonForcePush, opts); err != nil || dec.Decision != GuardDecisionAllow {
-			t.Errorf("non-force push with -o -- = (%+v, %v), want allow", dec, err)
+		// Non-force push, safe pathspecs, and benign config writes allowed for subagent.
+		subagentAllowedCmds := []string{
+			"git push -o -- origin feat",
+			"git push -uofoo origin feat",
+			"git add :(literal)safe.txt",
+			"git config user.name Alice",
+			"git merge -sm -- --no-verify feat",
+		}
+		for _, cmd := range subagentAllowedCmds {
+			payload := mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": cmd},
+			})
+			if dec, err := EvaluateGuard(ctx, repo, payload, opts); err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("subagent allowed cmd %q = (%+v, %v), want allow", cmd, dec, err)
+			}
 		}
 	})
 
@@ -220,6 +271,39 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			"git --config-env=core.hooksPath=HOOKS_ENV push origin feat",
 			"git -c core.hooksPath=/dev/null checkout feat",
 			"git -c core.hooksPath=/dev/null switch feat",
+			"git -c core.hooksPath=/dev/null revert HEAD",
+			"git -c core.hooksPath=/dev/null pull origin main",
+			"git --config-env=core.hooksPath=HOOKS_ENV revert HEAD",
+			"git pull --no-verify",
+			"git pull --no-verify origin main",
+			"git pull -vs -- --no-verify origin main",
+			"git push -vo -- --no-verify origin feat",
+			"git merge -vm -- --no-verify feat",
+			"git merge -es -- --no-verify feat",
+			"git cherry-pick -em -- --no-verify HEAD",
+			"git am -qp -- --no-verify patch.mbox",
+			"git rebase -qs -- --no-verify main",
+			"git config core.hooksPath /dev/null",
+			"git config --local --unset core.hooksPath",
+			"git config --unset-all core.hooksPath",
+			"git config --add core.hooksPath /dev/null",
+			"git config --replace-all core.hooksPath /dev/null",
+			"git config set core.hooksPath /dev/null",
+			"git config unset core.hooksPath",
+			"git config --file .git/config core.hooksPath /dev/null",
+			`GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" git commit -m msg`,
+			`GIT_CONFIG_PARAMETERS="'CORE.HOOKSPATH'='/tmp/empty'" git push origin feat`,
+			"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m msg",
+			"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=CORE.HOOKSPATH GIT_CONFIG_VALUE_0=/dev/null git push origin feat",
+			`env GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" git commit -m msg`,
+			"env -u FOO GIT_CONFIG_KEY_0=core.hooksPath git push origin feat",
+			`env -iS "GIT_CONFIG_PARAMETERS='core.hooksPath=/dev/null'" git commit -m msg`,
+			`export GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" && git commit -m msg`,
+			"export GIT_CONFIG_KEY_0=core.hooksPath && git commit -m msg",
+			"declare -x GIT_CONFIG_KEY_0=core.hooksPath && git push origin feat",
+			`typeset -x GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" && git commit -m msg`,
+			"for x in 1; do git commit --no-verify -m x; done",
+			"<<- EOF git commit --no-verify -m x",
 			`bash -c "git commit -nm bypass"`,
 		}
 
@@ -230,6 +314,11 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			"git commit -mn",
 			"git commit -- -n",
 			"git commit -m 'normal commit'",
+			`git commit -m "if then else"`,
+			`git commit -m "GIT_CONFIG_PARAMETERS='core.hooksPath=/dev/null'"`,
+			"git config --get core.hooksPath",
+			"git config --get user.name",
+			"git config --list",
 		}
 
 		for _, sc := range sessionCases {
@@ -287,6 +376,37 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		decLeadRel, err := EvaluateGuard(ctx, repo, leadRel, opts)
 		if err != nil || decLeadRel.Decision != GuardDecisionDeny || decLeadRel.Rule != "hard_ban_1_lead_edit" {
 			t.Fatalf("subdir relative ../src/app.go = (%+v, %v), want deny/hard_ban_1_lead_edit", decLeadRel, err)
+		}
+
+		// 2b. Direct Go API calls with empty repoRoot + project subdir input.Cwd MUST resolve
+		// root .stewardkit.toml (ModeProject) rather than silently downgrading to ModeGlobal.
+		decEmptyRootProt, err := EvaluateGuard(ctx, "", subProtected, opts)
+		if err != nil || decEmptyRootProt.Mode != config.ModeProject || decEmptyRootProt.Decision != GuardDecisionDeny || decEmptyRootProt.Rule != "protected_files" {
+			t.Fatalf("direct EvaluateGuard('', subdirCwd intent.md) = (%+v, %v), want project/deny/protected_files", decEmptyRootProt, err)
+		}
+		decEmptyRootLead, err := EvaluateGuard(ctx, "", leadRel, opts)
+		if err != nil || decEmptyRootLead.Mode != config.ModeProject || decEmptyRootLead.Decision != GuardDecisionDeny || decEmptyRootLead.Rule != "hard_ban_1_lead_edit" {
+			t.Fatalf("direct EvaluateGuard('', subdirCwd ../src/app.go) = (%+v, %v), want project/deny/hard_ban_1_lead_edit", decEmptyRootLead, err)
+		}
+
+		// 2c. Direct Go API calls passing project subdir as repoRoot with empty input.Cwd MUST
+		// resolve ModeProject AND preserve the caller's subdir as effectiveCwd for relative paths.
+		emptyCwdProtected := mustJSON(t, GuardInput{
+			ToolName:  "Edit",
+			AgentType: "technical-writer",
+			ToolInput: map[string]any{"file_path": "intent.md"},
+		})
+		decSubdirRootProt, err := EvaluateGuard(ctx, docsDir, emptyCwdProtected, opts)
+		if err != nil || decSubdirRootProt.Mode != config.ModeProject || decSubdirRootProt.Decision != GuardDecisionDeny || decSubdirRootProt.Rule != "protected_files" {
+			t.Fatalf("direct EvaluateGuard(docsDir, emptyCwd intent.md) = (%+v, %v), want project/deny/protected_files", decSubdirRootProt, err)
+		}
+		emptyCwdLead := mustJSON(t, GuardInput{
+			ToolName:  "Edit",
+			ToolInput: map[string]any{"file_path": "../src/app.go"},
+		})
+		decSubdirRootLead, err := EvaluateGuard(ctx, docsDir, emptyCwdLead, opts)
+		if err != nil || decSubdirRootLead.Mode != config.ModeProject || decSubdirRootLead.Decision != GuardDecisionDeny || decSubdirRootLead.Rule != "hard_ban_1_lead_edit" {
+			t.Fatalf("direct EvaluateGuard(docsDir, emptyCwd ../src/app.go) = (%+v, %v), want project/deny/hard_ban_1_lead_edit", decSubdirRootLead, err)
 		}
 
 		// 3. Global Mode subdirectory resolves to .git root via pure-FS walk and honors freeze acquired at repo root!

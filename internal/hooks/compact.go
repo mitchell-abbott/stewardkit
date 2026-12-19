@@ -3,7 +3,6 @@ package hooks
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
@@ -129,30 +128,6 @@ func formatCompactReminderMarkdown(res *CompactReminderResult) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func resolveCompactCommitRef(ctx context.Context, gitToplevel, ref string) string {
-	if res, err := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
-		sha := strings.TrimSpace(res.Stdout)
-		if oidHexRE.MatchString(sha) {
-			return sha
-		}
-	}
-	if ctx.Err() != nil {
-		return ""
-	}
-	if !strings.Contains(ref, "/") {
-		remoteRef := "refs/remotes/origin/" + ref
-		if gitutil.ValidateGitRef(remoteRef) == nil {
-			if rRes, rErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", remoteRef+"^{commit}"); rErr == nil {
-				sha := strings.TrimSpace(rRes.Stdout)
-				if oidHexRE.MatchString(sha) {
-					return sha
-				}
-			}
-		}
-	}
-	return ""
-}
-
 func buildCompactPreResolvedGit(
 	ctx context.Context,
 	resolvedRepo, gitTop, fullSHA, explicitBase string,
@@ -172,12 +147,9 @@ func buildCompactPreResolvedGit(
 		}
 		effectiveBase = inferred
 	}
-	if err := gitutil.ValidateGitRef(effectiveBase); err != nil {
-		return nil
-	}
 
-	baseSHA := resolveCompactCommitRef(ctx, gitTop, effectiveBase)
-	if baseSHA == "" {
+	baseSHA, err := gitutil.ResolveCommitRef(ctx, gitTop, effectiveBase)
+	if err != nil {
 		return nil
 	}
 
@@ -190,15 +162,7 @@ func buildCompactPreResolvedGit(
 		return nil
 	}
 
-	resolvedTop, topErr := fsutil.ResolveDirStrictCycles(gitTop)
-	if topErr != nil {
-		resolvedTop = filepath.Clean(gitTop)
-	}
-	repoSubpath := ""
-	if rel, relErr := filepath.Rel(resolvedTop, resolvedRepo); relErr == nil && rel != "" && rel != "." &&
-		rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		repoSubpath = filepath.ToSlash(rel)
-	}
+	_, repoSubpath := gitutil.ResolveRepoSubpath(gitTop, resolvedRepo)
 
 	return &sweepreceipt.PreResolvedGit{
 		GitToplevel:     gitTop,
@@ -224,12 +188,19 @@ func BuildCompactReminder(
 		event = GuardEventPreCompact
 	}
 
+	effectiveRepoRoot := repoRoot
+	if opts.Config == nil && strings.TrimSpace(repoRoot) != "" {
+		if found, ferr := config.FindRepoRoot(repoRoot); ferr == nil && found != "" {
+			effectiveRepoRoot = found
+		}
+	}
+
 	resolveOpts := config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	}
-	ctx, cfg, excluded, err := prepareHookConfig(ctx, repoRoot, opts.Config, resolveOpts, false)
+	ctx, cfg, excluded, err := prepareHookConfig(ctx, effectiveRepoRoot, opts.Config, resolveOpts, false)
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +213,7 @@ func BuildCompactReminder(
 		}, nil
 	}
 
-	resolvedRepo, err := resolveHookRepoRoot(repoRoot)
+	resolvedRepo, err := resolveHookRepoRoot(effectiveRepoRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -264,8 +235,14 @@ func BuildCompactReminder(
 		}
 	}
 
+	resolvedTop, _ := gitutil.ResolveRepoSubpath(gitTop, resolvedRepo)
+	storeRepo := resolvedRepo
+	if cfg.Mode == config.ModeGlobal && resolvedTop != "" {
+		storeRepo = resolvedTop
+	}
+
 	freezeActive := false
-	if fRes, ferr := sweepreceipt.ReadFreezeState(ctx, resolvedRepo, sweepreceipt.FreezeOptions{
+	if fRes, ferr := sweepreceipt.ReadFreezeState(ctx, storeRepo, sweepreceipt.FreezeOptions{
 		HomeDir:  opts.HomeDir,
 		Config:   cfg,
 		Env:      opts.Env,
@@ -275,8 +252,8 @@ func BuildCompactReminder(
 	}
 
 	receiptStatus := ReceiptStatusMissing
-	if preGit := buildCompactPreResolvedGit(ctx, resolvedRepo, gitTop, fullSHA, opts.BaseRef, cfg); preGit != nil {
-		if vRes, verr := sweepreceipt.VerifyReceipt(ctx, resolvedRepo, sweepreceipt.VerifyOptions{
+	if preGit := buildCompactPreResolvedGit(ctx, storeRepo, gitTop, fullSHA, opts.BaseRef, cfg); preGit != nil {
+		if vRes, verr := sweepreceipt.VerifyReceipt(ctx, storeRepo, sweepreceipt.VerifyOptions{
 			BaseRef:        preGit.BaseRef,
 			HomeDir:        opts.HomeDir,
 			Config:         cfg,
@@ -309,7 +286,7 @@ func BuildCompactReminder(
 				b := branch
 				listOpts.Branch = &b
 			}
-			if listRes, lerr := findings.ListFindings(ctx, resolvedRepo, listOpts); lerr == nil && listRes != nil {
+			if listRes, lerr := findings.ListFindings(ctx, storeRepo, listOpts); lerr == nil && listRes != nil {
 				openFindingsCount = listRes.OpenCount
 			}
 		}

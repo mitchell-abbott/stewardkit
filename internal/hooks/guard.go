@@ -121,17 +121,33 @@ var (
 		"cherry-pick": true,
 		"am":          true,
 		"rebase":      true,
+		"pull":        true,
 	}
 
-	gitHooksPathBypassSubcmds = map[string]bool{
-		"commit":      true,
-		"push":        true,
-		"merge":       true,
-		"cherry-pick": true,
-		"am":          true,
-		"rebase":      true,
-		"checkout":    true,
-		"switch":      true,
+	gitPullFlagsWithArg = map[string]bool{
+		"-s":                true,
+		"--strategy":        true,
+		"-X":                true,
+		"--strategy-option": true,
+		"-o":                true,
+		"--server-option":   true,
+		"--depth":           true,
+		"--shallow-since":   true,
+		"--shallow-exclude": true,
+		"--negotiation-tip": true,
+		"--upload-pack":     true,
+		"--cleanup":         true,
+	}
+
+	shellControlKeywords = map[string]bool{
+		"if":    true,
+		"then":  true,
+		"else":  true,
+		"elif":  true,
+		"do":    true,
+		"while": true,
+		"until": true,
+		"!":     true,
 	}
 
 	gitCommitFlagsWithArg = map[string]bool{
@@ -230,6 +246,7 @@ type parsedShellCmd struct {
 	gitArgs        []string
 	gitWorkDirs    []string
 	gitConfigPairs []string
+	envVars        []string
 	rawArgs        []string
 }
 
@@ -834,6 +851,11 @@ func splitShellSegments(cmd string) []string {
 				flush()
 				continue
 			case '|':
+				if prevUnescaped == '>' {
+					cur.WriteByte('|')
+					prevUnescaped = '|'
+					continue
+				}
 				flush()
 				if i+1 < len(cmd) && (cmd[i+1] == '|' || cmd[i+1] == '&') {
 					i++
@@ -957,9 +979,52 @@ func stripSegmentGrouping(seg string) string {
 	return ""
 }
 
-// tokenizeShellSegment tokenizes a single shell command segment respecting
-// single quotes, double quotes, and backslash escapes, recording whether each
-// token contained any quoting or escaping.
+// matchUnquotedRedirOp returns the byte length of a greedy shell redirection
+// operator starting at s, or 0 if s does not start with one. Process
+// substitutions `<(` and `>(` return 0 so they are never split as redirections.
+func matchUnquotedRedirOp(s string) int {
+	if len(s) == 0 {
+		return 0
+	}
+	if len(s) >= 2 && (s[0] == '<' || s[0] == '>') && s[1] == '(' {
+		return 0
+	}
+	if len(s) >= 3 {
+		switch s[:3] {
+		case "<<<", "<<-", "&>>":
+			return 3
+		}
+	}
+	if len(s) >= 2 {
+		switch s[:2] {
+		case ">>", "<<", "<>", ">|", ">&", "<&", "&>":
+			return 2
+		}
+	}
+	if s[0] == '>' || s[0] == '<' {
+		return 1
+	}
+	return 0
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// tokenizeShellSegment tokenizes a single shell command segment in O(N) time
+// respecting single quotes, double quotes, and backslash escapes, splitting
+// unquoted redirection operators (keeping immediately preceding unquoted
+// all-digit fds attached) and flushing/stripping unmatched unquoted `)` / `}`
+// closers at depth 0 while preserving balanced pairs such as `:(literal).env`
+// and `HEAD@{1}`.
 func tokenizeShellSegment(seg string) []shellToken {
 	var tokens []shellToken
 	var cur strings.Builder
@@ -968,6 +1033,8 @@ func tokenizeShellSegment(seg string) []shellToken {
 	inSingle := false
 	inDouble := false
 	escaped := false
+	parenDepth := 0
+	braceDepth := 0
 
 	flush := func() {
 		if inToken {
@@ -976,6 +1043,8 @@ func tokenizeShellSegment(seg string) []shellToken {
 			inToken = false
 			tokenQuoted = false
 		}
+		parenDepth = 0
+		braceDepth = 0
 	}
 
 	for i := 0; i < len(seg); i++ {
@@ -1005,9 +1074,43 @@ func tokenizeShellSegment(seg string) []shellToken {
 			tokenQuoted = true
 			continue
 		}
-		if !inSingle && !inDouble && (ch == ' ' || ch == '\t') {
-			flush()
-			continue
+		if !inSingle && !inDouble {
+			if ch == ' ' || ch == '\t' {
+				flush()
+				continue
+			}
+			if opLen := matchUnquotedRedirOp(seg[i:]); opLen > 0 {
+				op := seg[i : i+opLen]
+				if inToken && !tokenQuoted && op[0] != '&' && isAllASCIIDigits(cur.String()) {
+					cur.WriteString(op)
+					flush()
+				} else {
+					flush()
+					tokens = append(tokens, shellToken{val: op, quoted: false})
+				}
+				i += opLen - 1
+				continue
+			}
+			switch ch {
+			case '(':
+				parenDepth++
+			case ')':
+				if parenDepth > 0 {
+					parenDepth--
+				} else {
+					flush()
+					continue
+				}
+			case '{':
+				braceDepth++
+			case '}':
+				if braceDepth > 0 {
+					braceDepth--
+				} else {
+					flush()
+					continue
+				}
+			}
 		}
 		cur.WriteByte(ch)
 		inToken = true
@@ -1029,13 +1132,14 @@ func classifyRedirectionToken(tok string) (isRedir bool, needsTarget bool) {
 		return false, false
 	}
 	switch {
-	case strings.HasPrefix(rest, "<<<"):
+	case strings.HasPrefix(rest, "<<<"), strings.HasPrefix(rest, "<<-"):
 		return true, len(rest) == 3
 	case j == 0 && strings.HasPrefix(rest, "&>>"):
 		return true, len(rest) == 3
 	case j == 0 && strings.HasPrefix(rest, "&>"):
 		return true, len(rest) == 2
 	case strings.HasPrefix(rest, ">>"),
+		strings.HasPrefix(rest, "<<"),
 		strings.HasPrefix(rest, "<>"),
 		strings.HasPrefix(rest, ">|"),
 		strings.HasPrefix(rest, ">&"),
@@ -1048,9 +1152,8 @@ func classifyRedirectionToken(tok string) (isRedir bool, needsTarget bool) {
 	}
 }
 
-func stripRedirectionTokens(tokens []shellToken) []string {
-	out := make([]string, 0, len(tokens))
-	lastUnquoted := false
+func stripRedirectionTokens(tokens []shellToken) []shellToken {
+	out := make([]shellToken, 0, len(tokens))
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
 		if !tok.quoted {
@@ -1068,18 +1171,65 @@ func stripRedirectionTokens(tokens []shellToken) []string {
 				tok.val = v
 			}
 		}
-		out = append(out, tok.val)
-		lastUnquoted = !tok.quoted
+		out = append(out, tok)
 	}
-	if len(out) > 0 && lastUnquoted {
-		last := stripTrailingUnmatchedClosers(out[len(out)-1], false)
+	if len(out) > 0 && !out[len(out)-1].quoted {
+		last := stripTrailingUnmatchedClosers(out[len(out)-1].val, false)
 		if last == "" {
 			out = out[:len(out)-1]
 		} else {
-			out[len(out)-1] = last
+			out[len(out)-1].val = last
 		}
 	}
 	return out
+}
+
+// stripLeadingControlKeywords removes leading unquoted POSIX reserved words
+// (`if`, `then`, `else`, `elif`, `do`, `while`, `until`, `!`) and any
+// immediately following unquoted grouping prefixes (`(`, `)`, `{`, `}`, `!`) at
+// command position while leaving quoted tokens and arguments intact.
+func stripLeadingControlKeywords(tokens []shellToken) []shellToken {
+	for len(tokens) > 0 && !tokens[0].quoted {
+		if shellControlKeywords[tokens[0].val] {
+			tokens = tokens[1:]
+			continue
+		}
+		v := strings.TrimLeft(tokens[0].val, "(){}! ")
+		if v == "" {
+			tokens = tokens[1:]
+			continue
+		}
+		if v != tokens[0].val {
+			tokens[0].val = v
+			continue
+		}
+		break
+	}
+	return tokens
+}
+
+// scanShortFlagCluster scans a POSIX short-flag cluster (e.g., `-anm`, `-uo`,
+// `-uofoo`) in a single linear pass. When any byte in valueFlags is seen,
+// option scanning stops because trailing bytes belong to that flag's attached
+// argument; if it is the last byte in arg, consumesNext is true. Any byte in
+// targetFlags encountered before a value flag sets hitTarget = true.
+func scanShortFlagCluster(arg, valueFlags, targetFlags string) (hitTarget bool, consumesNext bool) {
+	if len(arg) < 2 || arg[0] != '-' || strings.HasPrefix(arg, "--") {
+		return false, false
+	}
+	for i := 1; i < len(arg); i++ {
+		c := arg[i]
+		if targetFlags != "" && strings.IndexByte(targetFlags, c) >= 0 {
+			hitTarget = true
+		}
+		if valueFlags != "" && strings.IndexByte(valueFlags, c) >= 0 {
+			if i == len(arg)-1 {
+				consumesNext = true
+			}
+			return hitTarget, consumesNext
+		}
+	}
+	return hitTarget, false
 }
 
 func isEnvAssignmentToken(tok string) bool {
@@ -1116,22 +1266,25 @@ func commandBaseName(raw string) string {
 
 // unwrapCommandTokens strips leading KEY=VAL env assignments and common shell
 // wrapper commands (`env`, `command`, `builtin`, `exec`, `sudo`, `time`,
-// `noglob`, `nohup`, `nice`, `timeout`).
-func unwrapCommandTokens(tokens []string) (bin string, args []string, extraPayloads []string) {
+// `noglob`, `nohup`, `nice`, `timeout`), returning the unwrapped binary, its
+// args, all stripped env assignments, and any `env -S` split-string payloads.
+func unwrapCommandTokens(tokens []string) (bin string, args []string, envVars []string, extraPayloads []string) {
 	i := 0
 	for i < len(tokens) {
 		tok := tokens[i]
 		if isEnvAssignmentToken(tok) {
+			envVars = append(envVars, tok)
 			i++
 			continue
 		}
 		base := commandBaseName(tok)
 		if !shellWrapperBins[base] {
-			return base, tokens[i+1:], extraPayloads
+			return base, tokens[i+1:], envVars, extraPayloads
 		}
 		i++
 		for i < len(tokens) {
 			if isEnvAssignmentToken(tokens[i]) {
+				envVars = append(envVars, tokens[i])
 				i++
 				continue
 			}
@@ -1142,19 +1295,72 @@ func unwrapCommandTokens(tokens []string) (bin string, args []string, extraPaylo
 			if strings.HasPrefix(tokens[i], "-") {
 				flag := tokens[i]
 				i++
-				if base == "env" && flag == "-S" {
-					if i < len(tokens) {
-						extraPayloads = append(extraPayloads, tokens[i])
+				switch base {
+				case "env":
+					if flag == "--split-string" {
+						if i < len(tokens) {
+							extraPayloads = append(extraPayloads, tokens[i])
+							i++
+						}
+						continue
+					}
+					if payload, ok := strings.CutPrefix(flag, "--split-string="); ok {
+						if payload != "" {
+							extraPayloads = append(extraPayloads, payload)
+						}
+						continue
+					}
+					if flag == "--unset" || flag == "--chdir" {
+						if i < len(tokens) {
+							i++
+						}
+						continue
+					}
+					if !strings.HasPrefix(flag, "--") && len(flag) > 1 {
+						hitSplit, consumesNext := scanShortFlagCluster(flag, "uCS", "S")
+						if hitSplit {
+							if consumesNext {
+								if i < len(tokens) {
+									extraPayloads = append(extraPayloads, tokens[i])
+									i++
+								}
+							} else if idx := strings.IndexByte(flag[1:], 'S'); idx >= 0 {
+								if payload := flag[1+idx+1:]; payload != "" {
+									extraPayloads = append(extraPayloads, payload)
+								}
+							}
+						} else if consumesNext && i < len(tokens) {
+							i++
+						}
+					}
+				case "sudo":
+					if flag == "--user" || flag == "--group" || flag == "--close-from" ||
+						flag == "--prompt" || flag == "--host" || flag == "--role" ||
+						flag == "--type" || flag == "--other-user" || flag == "--chdir" {
+						if i < len(tokens) {
+							i++
+						}
+					} else if _, consumesNext := scanShortFlagCluster(flag, "ugCphrtU", ""); consumesNext && i < len(tokens) {
 						i++
 					}
-					continue
-				}
-				if (base == "sudo" && (flag == "-u" || flag == "-g" || flag == "-C" || flag == "-p" || flag == "-h" || flag == "-r" || flag == "-t" || flag == "-U")) ||
-					(base == "env" && (flag == "-u" || flag == "-C" || flag == "--unset" || flag == "--chdir")) ||
-					(base == "nice" && flag == "-n") ||
-					(base == "exec" && flag == "-a") ||
-					(base == "timeout" && (flag == "-s" || flag == "--signal" || flag == "-k" || flag == "--kill-after")) {
-					if i < len(tokens) {
+				case "nice":
+					if flag == "--adjustment" {
+						if i < len(tokens) {
+							i++
+						}
+					} else if _, consumesNext := scanShortFlagCluster(flag, "n", ""); consumesNext && i < len(tokens) {
+						i++
+					}
+				case "exec":
+					if _, consumesNext := scanShortFlagCluster(flag, "a", ""); consumesNext && i < len(tokens) {
+						i++
+					}
+				case "timeout":
+					if flag == "--signal" || flag == "--kill-after" {
+						if i < len(tokens) {
+							i++
+						}
+					} else if _, consumesNext := scanShortFlagCluster(flag, "sk", ""); consumesNext && i < len(tokens) {
 						i++
 					}
 				}
@@ -1167,7 +1373,7 @@ func unwrapCommandTokens(tokens []string) (bin string, args []string, extraPaylo
 			i++
 		}
 	}
-	return "", nil, extraPayloads
+	return "", nil, envVars, extraPayloads
 }
 
 func extractSubshellPayload(bin string, args []string) (string, bool) {
@@ -1265,23 +1471,41 @@ func extractShellCommands(cmd string, depth int, out *[]parsedShellCmd) {
 		if len(rawToks) == 0 {
 			continue
 		}
-		toks := stripRedirectionTokens(rawToks)
+		toks := stripLeadingControlKeywords(stripRedirectionTokens(rawToks))
 		if len(toks) == 0 {
 			continue
 		}
-		bin, args, extraPayloads := unwrapCommandTokens(toks)
+		vals := make([]string, len(toks))
+		for i, t := range toks {
+			vals[i] = t.val
+		}
+		bin, args, envVars, extraPayloads := unwrapCommandTokens(vals)
 		for _, payload := range extraPayloads {
 			extractShellCommands(payload, depth+1, out)
 		}
 		if bin == "" {
+			if len(envVars) > 0 && len(*out) < maxParsedShellCommands {
+				*out = append(*out, parsedShellCmd{envVars: envVars})
+			}
 			continue
 		}
-		if subshellExecBins[bin] {
+		if bin == "eval" {
+			evalArgs := args
+			if len(evalArgs) > 0 && evalArgs[0] == "--" {
+				evalArgs = evalArgs[1:]
+			}
+			if len(evalArgs) > 0 {
+				extractShellCommands(strings.Join(evalArgs, " "), depth+1, out)
+			}
+		} else if subshellExecBins[bin] {
 			if payload, ok := extractSubshellPayload(bin, args); ok {
 				extractShellCommands(payload, depth+1, out)
 			}
 		}
-		pc := parsedShellCmd{bin: bin, rawArgs: args}
+		if len(*out) >= maxParsedShellCommands {
+			return
+		}
+		pc := parsedShellCmd{bin: bin, envVars: envVars, rawArgs: args}
 		if bin == "git" {
 			parsed := parseGitSubcommand(args)
 			pc.gitSub = parsed.subcmd
@@ -1377,17 +1601,18 @@ func isForcePushCommand(subcmd string, subArgs []string) bool {
 				i++
 				continue
 			}
-			if strings.HasPrefix(arg, "-o") && len(arg) > 2 {
-				// Attached push-option value (`-o<value>`), not a short flag cluster.
-				continue
-			}
-			if arg == "-f" || arg == "--force" || arg == "--force-with-lease" ||
+			if arg == "--force" || arg == "--force-with-lease" ||
 				strings.HasPrefix(arg, "--force-with-lease=") || arg == "--force-if-includes" {
 				return true
 			}
-			// Combined short flags like `-uf` or `-fu`.
-			if !strings.HasPrefix(arg, "--") && len(arg) > 1 && strings.ContainsRune(arg[1:], 'f') {
-				return true
+			if !strings.HasPrefix(arg, "--") && len(arg) > 1 {
+				hitForce, consumesNext := scanShortFlagCluster(arg, "o", "f")
+				if hitForce {
+					return true
+				}
+				if consumesNext {
+					i++
+				}
 			}
 			continue
 		}
@@ -1397,21 +1622,6 @@ func isForcePushCommand(subcmd string, subArgs []string) bool {
 		}
 	}
 	return false
-}
-
-func commitShortClusterHasNoVerify(arg string) (hasN bool, consumesNext bool) {
-	for i := 1; i < len(arg); i++ {
-		switch arg[i] {
-		case 'n':
-			hasN = true
-		case 'm', 'F', 'c', 'C', 't':
-			if i == len(arg)-1 {
-				consumesNext = true
-			}
-			return hasN, consumesNext
-		}
-	}
-	return hasN, false
 }
 
 func gitSubcommandFlagTakesArg(subcmd, flag string) bool {
@@ -1428,26 +1638,217 @@ func gitSubcommandFlagTakesArg(subcmd, flag string) bool {
 		return gitAmFlagsWithArg[flag]
 	case "rebase":
 		return gitRebaseFlagsWithArg[flag]
+	case "pull":
+		return gitPullFlagsWithArg[flag]
 	default:
 		return false
 	}
 }
 
-func isGitHookBypassCommand(sc parsedShellCmd) (bool, string) {
-	if sc.bin != "git" || sc.gitSub == "" {
-		return false, ""
+func gitSubcommandShortFlagSpec(subcmd string) (valueFlags, targetFlags string) {
+	switch subcmd {
+	case "commit":
+		return "mFcCt", "n"
+	case "push":
+		return "o", ""
+	case "merge":
+		return "mFsX", ""
+	case "cherry-pick":
+		return "msX", ""
+	case "am":
+		return "pC", ""
+	case "rebase":
+		return "sXxC", ""
+	case "pull":
+		return "sXo", ""
+	default:
+		return "", ""
 	}
-	if gitHooksPathBypassSubcmds[sc.gitSub] {
-		for _, pair := range sc.gitConfigPairs {
-			key, _, _ := strings.Cut(pair, "=")
-			if strings.EqualFold(strings.TrimSpace(key), "core.hookspath") {
-				return true, fmt.Sprintf("overriding core.hooksPath is forbidden on git %s (StewardKit hook bypass ban)", sc.gitSub)
-			}
+}
+
+func stripQuotesAndBackslashes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\'', '"', '\\':
+			continue
+		default:
+			b.WriteByte(s[i])
 		}
 	}
+	return b.String()
+}
+
+func isGitConfigKeyEnvName(key string) bool {
+	const prefix = "GIT_CONFIG_KEY_"
+	if len(key) <= len(prefix) || !strings.EqualFold(key[:len(prefix)], prefix) {
+		return false
+	}
+	return isAllASCIIDigits(key[len(prefix):])
+}
+
+func checkGitHooksPathEnvAssignment(tok string) (bool, string) {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false, ""
+	}
+	key := strings.TrimSuffix(tok[:eq], "+")
+	if key == "" || !isEnvAssignmentToken(key+"=") {
+		return false, ""
+	}
+	val := tok[eq+1:]
+	if strings.EqualFold(key, "GIT_CONFIG_PARAMETERS") {
+		cleaned := strings.ToLower(stripQuotesAndBackslashes(val))
+		if strings.Contains(cleaned, "core.hookspath") {
+			return true, "overriding core.hooksPath via GIT_CONFIG_PARAMETERS is forbidden by StewardKit workflow rules (never bypass git hooks)"
+		}
+		return false, ""
+	}
+	if isGitConfigKeyEnvName(key) {
+		cleaned := strings.TrimSpace(stripQuotesAndBackslashes(val))
+		if strings.EqualFold(cleaned, "core.hookspath") {
+			return true, fmt.Sprintf("overriding core.hooksPath via %s is forbidden by StewardKit workflow rules (never bypass git hooks)", key)
+		}
+	}
+	return false, ""
+}
+
+func isMutatingGitConfig(subArgs []string) (mutating bool, targetsHooksPath bool) {
+	explicitMutating := false
+	hasReadOnlyFlag := false
+	var positionals []string
+
+	for i := 0; i < len(subArgs); i++ {
+		arg := subArgs[i]
+		if arg == "--" {
+			positionals = append(positionals, subArgs[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") {
+			switch {
+			case arg == "--add" || arg == "--replace-all" ||
+				arg == "--unset" || arg == "--unset-all" ||
+				arg == "--rename-section" || arg == "--remove-section" ||
+				arg == "-e" || arg == "--edit":
+				explicitMutating = true
+			case arg == "--get" || arg == "--get-all" ||
+				arg == "--get-regexp" || arg == "--get-urlmatch" ||
+				arg == "--get-color" || arg == "--get-colorbool" ||
+				arg == "--list" || arg == "-l" ||
+				arg == "-h" || arg == "--help":
+				hasReadOnlyFlag = true
+			case arg == "-f" || arg == "--file" ||
+				arg == "--blob" || arg == "-t" || arg == "--type" ||
+				arg == "--default" || arg == "--comment" ||
+				arg == "--value" || arg == "--url":
+				i++
+			case !strings.HasPrefix(arg, "--") && len(arg) > 1:
+				hitEdit, consumesNext := scanShortFlagCluster(arg, "ft", "e")
+				if hitEdit {
+					explicitMutating = true
+				}
+				hitReadOnly, _ := scanShortFlagCluster(arg, "ft", "lh")
+				if hitReadOnly {
+					hasReadOnlyFlag = true
+				}
+				if consumesNext {
+					i++
+				}
+			}
+			continue
+		}
+		positionals = append(positionals, arg)
+	}
+
+	keyPositionals := positionals
+	modernMutating := false
+	modernReadOnly := false
+	if len(positionals) > 0 {
+		switch strings.ToLower(positionals[0]) {
+		case "set", "unset", "rename-section", "remove-section", "edit":
+			if !explicitMutating && !hasReadOnlyFlag {
+				modernMutating = true
+			}
+			keyPositionals = positionals[1:]
+		case "get", "list":
+			if !explicitMutating && !hasReadOnlyFlag {
+				modernReadOnly = true
+			}
+			keyPositionals = positionals[1:]
+		}
+	}
+
+	if explicitMutating || modernMutating {
+		mutating = true
+	} else if !hasReadOnlyFlag && !modernReadOnly && len(positionals) >= 2 {
+		mutating = true
+	}
+
+	if len(keyPositionals) > 0 && strings.EqualFold(strings.TrimSpace(keyPositionals[0]), "core.hookspath") {
+		targetsHooksPath = true
+	}
+	return mutating, targetsHooksPath
+}
+
+func isGitHookBypassCommand(sc parsedShellCmd) (bool, string) {
+	// 1. Env-based Git config overrides captured from leading KEY=VAL or `env`.
+	for _, kv := range sc.envVars {
+		if bypass, reason := checkGitHooksPathEnvAssignment(kv); bypass {
+			return true, reason
+		}
+	}
+
+	// 2. Shell export/declare/typeset assignments targeting core.hooksPath.
+	if sc.bin == "export" || sc.bin == "declare" || sc.bin == "typeset" {
+		afterDoubleDash := false
+		for _, arg := range sc.rawArgs {
+			if !afterDoubleDash && arg == "--" {
+				afterDoubleDash = true
+				continue
+			}
+			if !afterDoubleDash && strings.HasPrefix(arg, "-") {
+				continue
+			}
+			if bypass, reason := checkGitHooksPathEnvAssignment(arg); bypass {
+				return true, reason
+			}
+		}
+		return false, ""
+	}
+
+	if sc.bin != "git" {
+		return false, ""
+	}
+
+	// 3. `-c core.hooksPath=...` and `--config-env=core.hooksPath=...` on ANY git subcommand.
+	for _, pair := range sc.gitConfigPairs {
+		key, _, _ := strings.Cut(pair, "=")
+		if strings.EqualFold(strings.TrimSpace(key), "core.hookspath") {
+			if sc.gitSub != "" {
+				return true, fmt.Sprintf("overriding core.hooksPath is forbidden on git %s (StewardKit hook bypass ban)", sc.gitSub)
+			}
+			return true, "overriding core.hooksPath is forbidden on git (StewardKit hook bypass ban)"
+		}
+	}
+
+	if sc.gitSub == "" {
+		return false, ""
+	}
+
+	// 4. Mutating `git config` targeting `core.hooksPath`.
+	if sc.gitSub == "config" {
+		mutating, targetsHooksPath := isMutatingGitConfig(sc.gitArgs)
+		if mutating && targetsHooksPath {
+			return true, "mutating core.hooksPath via git config is forbidden by StewardKit workflow rules (never bypass git hooks)"
+		}
+		return false, ""
+	}
+
 	if !gitNoVerifyBypassSubcmds[sc.gitSub] {
 		return false, ""
 	}
+	valueFlags, targetFlags := gitSubcommandShortFlagSpec(sc.gitSub)
 	for i := 0; i < len(sc.gitArgs); i++ {
 		arg := sc.gitArgs[i]
 		if arg == "--" {
@@ -1463,9 +1864,9 @@ func isGitHookBypassCommand(sc parsedShellCmd) (bool, string) {
 			i++
 			continue
 		}
-		if sc.gitSub == "commit" && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
-			hasN, consumesNext := commitShortClusterHasNoVerify(arg)
-			if hasN {
+		if !strings.HasPrefix(arg, "--") && len(arg) > 1 {
+			hitTarget, consumesNext := scanShortFlagCluster(arg, valueFlags, targetFlags)
+			if hitTarget {
 				return true, "git commit -n (--no-verify) is forbidden by StewardKit workflow rules (never bypass git hooks)"
 			}
 			if consumesNext {
@@ -1783,6 +2184,9 @@ func isMutatingGitSubcommand(subcmd string, subArgs []string) bool {
 		return isMutatingGitNotes(subArgs)
 	case "bisect":
 		return isMutatingGitBisect(subArgs)
+	case "config":
+		mut, _ := isMutatingGitConfig(subArgs)
+		return mut
 	default:
 		return false
 	}
@@ -2297,9 +2701,24 @@ func EvaluateGuard(
 		event = GuardEventPreToolUse
 	}
 
-	effectiveRoot := strings.TrimSpace(repoRoot)
-	if effectiveRoot == "" {
-		effectiveRoot = strings.TrimSpace(input.Cwd)
+	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
+		return &GuardDecision{
+			OK:       true,
+			Mode:     config.ModeExcluded,
+			Event:    event,
+			Decision: GuardDecisionAllow,
+		}, nil
+	}
+
+	rawBaseDir := strings.TrimSpace(repoRoot)
+	if rawBaseDir == "" {
+		rawBaseDir = strings.TrimSpace(input.Cwd)
+	}
+	effectiveRoot := rawBaseDir
+	if effectiveRoot != "" {
+		if found, ferr := config.FindRepoRoot(effectiveRoot); ferr == nil && found != "" {
+			effectiveRoot = found
+		}
 	}
 
 	resolveOpts := config.ResolveOptions{
@@ -2353,7 +2772,11 @@ func EvaluateGuard(
 	}
 
 	effectiveCwd := initialRoot
-	if rawCwd := strings.TrimSpace(input.Cwd); rawCwd != "" {
+	rawCwd := strings.TrimSpace(input.Cwd)
+	if rawCwd == "" {
+		rawCwd = rawBaseDir
+	}
+	if rawCwd != "" {
 		expandedCwd, expErr := config.ExpandUser(rawCwd)
 		if expErr != nil {
 			expandedCwd = rawCwd

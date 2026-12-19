@@ -667,6 +667,112 @@ func TestHooksGuardCompactReminderHarnessAndAllowOnceCLI(t *testing.T) {
 			t.Fatalf("expected Global Mode frozen SessionStart reminder, got %+v", cr)
 		}
 	})
+
+	t.Run("GlobalModeSubdirCompactReminderExplicitAndAllowOnceParity", func(t *testing.T) {
+		t.Parallel()
+		globalRepo, home := initHooksCLIRepo(t, "")
+		runGitFixture(t, globalRepo, "checkout", "-b", "feat/global-subdir-parity")
+		sub := filepath.Join(globalRepo, "sub")
+		writeFixtureFile(t, globalRepo, "sub/note.go", "package sub\n")
+		runGitFixture(t, globalRepo, "add", "sub/note.go")
+		runGitFixture(t, globalRepo, "commit", "-m", "feat: add subdir for global parity")
+
+		// Configure user-level orchestration_mode = "subagents" for Global Mode.
+		code, ucOut, ucErr := runCLI(t, nil,
+			"user-config", "init",
+			"--home", home,
+			"--orchestration-mode", "subagents",
+			"--json",
+		)
+		if code != 0 {
+			t.Fatalf("user-config init failed (code=%d): out=%s err=%s", code, ucOut, ucErr)
+		}
+
+		// 1. Freeze at <globalRepo>, then verify non-piped explicit `hooks compact-reminder <globalRepo>/sub --json`
+		// reports freeze_active=true (matching piped stdin).
+		code, spOut, spErr := runCLI(t, nil, "sweep-prep", globalRepo, "--freeze", "--no-skills", "--home", home, "--json")
+		if code != 0 || !strings.Contains(spOut, `"freeze_active": true`) {
+			t.Fatalf("sweep-prep --freeze on Global Mode repo failed (code=%d): out=%s err=%s", code, spOut, spErr)
+		}
+
+		code, crOut, crErr := runCLI(t, nil, "hooks", "compact-reminder", sub, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("explicit subdir compact-reminder failed (code=%d): out=%s err=%s", code, crOut, crErr)
+		}
+		var cr hooks.CompactReminderResult
+		if err := json.Unmarshal([]byte(crOut), &cr); err != nil {
+			t.Fatalf("explicit subdir compact-reminder invalid JSON: %v\n%s", err, crOut)
+		}
+		if !cr.OK || cr.Mode != config.ModeGlobal || !cr.FreezeActive {
+			t.Fatalf("expected Global Mode freeze_active=true from explicit subdir compact-reminder, got %+v", cr)
+		}
+
+		// Also verify explicit --repo <globalRepo>/sub matches positional <globalRepo>/sub.
+		code, crFlagOut, crFlagErr := runCLI(t, nil, "hooks", "compact-reminder", "--repo", sub, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("--repo subdir compact-reminder failed (code=%d): out=%s err=%s", code, crFlagOut, crFlagErr)
+		}
+		var crFlag hooks.CompactReminderResult
+		if err := json.Unmarshal([]byte(crFlagOut), &crFlag); err != nil {
+			t.Fatalf("--repo subdir compact-reminder invalid JSON: %v\n%s", err, crFlagOut)
+		}
+		if !crFlag.OK || crFlag.Mode != config.ModeGlobal || !crFlag.FreezeActive {
+			t.Fatalf("expected Global Mode freeze_active=true from --repo subdir compact-reminder, got %+v", crFlag)
+		}
+
+		// Release freeze before testing allow-once consumption for Lead edits.
+		code, ufOut, ufErr := runCLI(t, nil, "sweep-prep", globalRepo, "--unfreeze", "--home", home, "--json")
+		if code != 0 || !strings.Contains(ufOut, `"active": false`) {
+			t.Fatalf("sweep-prep --unfreeze failed (code=%d): out=%s err=%s", code, ufOut, ufErr)
+		}
+
+		// 2. Before allow-once, Lead edit from cwd=<globalRepo>/sub is denied under subagents.
+		leadEditPayload := fmt.Sprintf(
+			`{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":%q},"cwd":%q}`,
+			filepath.Join(sub, "note.go"),
+			sub,
+		)
+		code, denyOut, denyErr := runCLIWithStdin(t, leadEditPayload, "hooks", "guard", "--event", "PreToolUse", "--home", home, "--json")
+		if code != 2 || !strings.Contains(denyOut, `"hard_ban_1_lead_edit"`) {
+			t.Fatalf("expected initial Global Mode Lead edit to deny (exit 2), got code=%d out=%s err=%s", code, denyOut, denyErr)
+		}
+
+		// Grant allow-once from <globalRepo>/sub; it must write allow_once.json into <globalRepo>'s
+		// external store bucket so hooks guard invoked with cwd=<globalRepo>/sub consumes it.
+		code, aoOut, aoErr := runCLI(t, nil,
+			"hooks", "allow-once", sub,
+			"--action", "lead-edit",
+			"--reason", "approved",
+			"--home", home,
+			"--json",
+		)
+		if code != 0 || !strings.Contains(aoOut, `"granted": true`) {
+			t.Fatalf("hooks allow-once from Global Mode subdir failed (code=%d): out=%s err=%s", code, aoOut, aoErr)
+		}
+
+		code, allowOut, allowErr := runCLIWithStdin(t, leadEditPayload, "hooks", "guard", "--event", "PreToolUse", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("expected hooks guard with cwd=<globalRepo>/sub to consume allow-once token (exit 0), got code=%d out=%s err=%s", code, allowOut, allowErr)
+		}
+		var allowDec hooks.GuardDecision
+		if err := json.Unmarshal([]byte(allowOut), &allowDec); err != nil {
+			t.Fatalf("guard allow-once invalid JSON: %v\n%s", err, allowOut)
+		}
+		if !allowDec.OK || allowDec.Decision != hooks.GuardDecisionAllow || !allowDec.AllowOnceConsumed || allowDec.Mode != config.ModeGlobal {
+			t.Fatalf("expected Global Mode allow_once_consumed=true, got %+v", allowDec)
+		}
+
+		// Second Lead edit denies again because the token was single-use, and explicit guard [repo]=sub agrees.
+		code, denyAgainOut, _ := runCLIWithStdin(t, leadEditPayload, "hooks", "guard", sub, "--event", "PreToolUse", "--home", home, "--json")
+		if code != 2 || !strings.Contains(denyAgainOut, `"hard_ban_1_lead_edit"`) {
+			t.Fatalf("expected second Lead edit after single-use consumption to deny (exit 2), got code=%d out=%s", code, denyAgainOut)
+		}
+
+		// Zero-footprint invariant: .stewardkit.toml must not exist in Global Mode repo.
+		if _, err := os.Stat(filepath.Join(globalRepo, ".stewardkit.toml")); !os.IsNotExist(err) {
+			t.Errorf("Global Mode subdir workflow unexpectedly created .stewardkit.toml")
+		}
+	})
 }
 
 func TestHooksConfigMatrixAndOrchestrationModeContract(t *testing.T) {

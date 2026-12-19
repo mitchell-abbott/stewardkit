@@ -815,37 +815,21 @@ func resolveBaseCommitSHA(ctx context.Context, gitTop, effectiveBase string) (st
 	if err := gitutil.ValidateGitRef(effectiveBase); err != nil {
 		return "", wrapHooksError(err, "invalid base ref %q: %s", prescreens.RedactSecretsInText(effectiveBase), prescreens.RedactSecretsInText(err.Error()))
 	}
-	res, err := gitutil.RunGit(ctx, gitTop, "rev-parse", "--verify", "--quiet", effectiveBase+"^{commit}")
-	if err == nil {
-		sha := strings.TrimSpace(res.Stdout)
-		if oidHexRE.MatchString(sha) {
-			return sha, nil
-		}
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", ctxErr
-	}
-	if !strings.Contains(effectiveBase, "/") {
-		remoteRef := "refs/remotes/origin/" + effectiveBase
-		if gitutil.ValidateGitRef(remoteRef) == nil {
-			rRes, rErr := gitutil.RunGit(ctx, gitTop, "rev-parse", "--verify", "--quiet", remoteRef+"^{commit}")
-			if rErr == nil {
-				sha := strings.TrimSpace(rRes.Stdout)
-				if oidHexRE.MatchString(sha) {
-					return sha, nil
-				}
-			}
+	sha, err := gitutil.ResolveCommitRef(ctx, gitTop, effectiveBase)
+	if err != nil {
+		if ctx != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return "", ctxErr
 			}
 		}
+		return "", wrapHooksError(
+			err,
+			"unable to resolve base ref %q: %s",
+			prescreens.RedactSecretsInText(effectiveBase),
+			prescreens.SanitizeSubprocessErrorText(err.Error()),
+		)
 	}
-	return "", wrapHooksError(
-		err,
-		"unable to resolve base ref %q: %s",
-		prescreens.RedactSecretsInText(effectiveBase),
-		gitutil.FormatGitErrDetail(err, res.Stderr),
-	)
+	return sha, nil
 }
 
 func formatReceiptVerifyProblem(remoteRef string, vRes *sweepreceipt.VerifyResult, vErr error) string {
@@ -1220,16 +1204,7 @@ func RunGitHook(
 		if repoErr != nil {
 			return nil, wrapHooksError(repoErr, "unable to locate git repository root: %s", prescreens.SanitizeSubprocessErrorText(repoErr.Error()))
 		}
-		resolvedTop, topErr := fsutil.ResolveDirStrictCycles(gitTop)
-		if topErr != nil {
-			resolvedTop = filepath.Clean(gitTop)
-		}
-
-		repoSubpath := ""
-		if rel, relErr := filepath.Rel(resolvedTop, resolvedRepo); relErr == nil && rel != "" && rel != "." &&
-			rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			repoSubpath = filepath.ToSlash(rel)
-		}
+		resolvedTop, repoSubpath := gitutil.ResolveRepoSubpath(gitTop, resolvedRepo)
 
 		effectiveBase := resolveEffectiveDefaultBranch(ctx, resolvedTop, cfg, opts.BaseRef)
 		caseInsensitive := checkbar.IsGitIgnorecase(ctx, resolvedTop)

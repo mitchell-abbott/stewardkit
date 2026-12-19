@@ -25,6 +25,9 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `W3-R1-FC5` | Keep | Bar #1 / Performance (Round 1) | Fixed in Round 2 | internal/config/load.go — Added SkipGitContext to config.LoadOptions and skipped DetectGitContext on ModeExcluded so hooks guard stays pure-Go with zero git spawns. |
 | `W3-R1-FC6` | Keep | Bar #1/#3 (Round 1) | Fixed in Round 2 | internal/cli/{hooks,sweep_receipt,sweep_prep}.go — Added piped stdin cwd extraction in compact-reminder, Global Mode .git root resolution in hooks guard, and deduplicated CLI repo/home prelude and sweep-prep flag-conflict validation. |
 | `W3-R1-FC7` | Keep | Bar #3/#4 (Round 1) | Fixed in Round 2 | internal/doctor/doctor.go, docs/how-it-works.md — Hardened ValidateKitManifests hooks/hooks.json command metacharacter and all-drive Windows path checks, and synced 6-asset copy allowlist docs. |
+| `W3-R2-FC1` | Keep | Bar #3 (Round 2) | Fixed in Round 3 | internal/hooks/guard.go — Hardened git_hook_bypass (git config core.hooksPath, GIT_CONFIG_PARAMETERS/GIT_CONFIG_KEY_* env, pull/all subcmds), shell/git parser (POSIX control-flow keywords, eval, spaced heredocs, unspaced redirections, bundled short-flag clusters), and direct-API Project Mode subdir config resolution. |
+| `W3-R2-FC2` | Keep | Bar #1 (Round 2) | Fixed in Round 3 | internal/cli/hooks.go — Unified Global Mode .git root external-store resolution across hooks guard, hooks compact-reminder, and hooks allow-once while eliminating duplicate FindRepoRoot calls. |
+| `W3-R2-FC3` | Keep | Bar #1 / Simplification (Round 2) | Fixed in Round 3 | internal/gitutil/gitutil.go, internal/hooks/{compact,git_run,types}.go, internal/sweepreceipt/hash.go — Consolidated 3-site ResolveCommitRef and ResolveRepoSubpath into gitutil, aligned BuildCompactReminder Global Mode subdir store resolution, and removed orphaned maxReceiptReadBytes constant. |
 
 ## Completed Branches
 
