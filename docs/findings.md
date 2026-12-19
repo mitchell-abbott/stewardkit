@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/wave1-live-bugs-ast-fortress` | Dec 18, 2026, 6:24 PM CST | Round 3 class fix complete; pending pre-commit triage & fresh re-sweep | Round 4 post-CI Windows speedup (c3899cf: CheckFoldedGitBarGatesWithResolvedGit eliminating 6-7 redundant git spawns per PrepareSweep + parallel CLI mode subtests + collapsed-monorepo regression coverage) cleared Pre-Commit Fix-Verification Triage (PASS), Fresh Code Re-Review (0 findings), Fresh Security Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low), and Fresh Performance Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low). Ready to push and re-run 3-OS CI on PR #297. |
+| `feat/wave1-live-bugs-ast-fortress` | Dec 18, 2026, 6:24 PM CST | Completed (Dec 18, 2026, 7:08 PM CST) | Wave 1 determinism bug fixes, skills validate batch mode, whole-class JSON and CLI secret redaction, and AST/reflection/workflow/manifest contract fortress cleared Round 3 TRIPLE-CLEAN (0 Code, 0 Security, 0 Performance). |
 
 ## Active Branch Steps & Kept Findings
 
@@ -18,30 +18,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `DG-R1-1` | Keep | Bug / Safety bypass | Fixed | R1-1 (CR-1 + SEC-1, Medium) — Fixed in Round 2 with pinning regression coverage. |
-| `DG-R1-2` | Keep | Safety bypass | Fixed | R1-2 (SEC-2, Medium) — Fixed in Round 2 with pinning regression coverage. |
-| `DG-R1-3` | Keep | Safety bypass | Fixed | R1-3 (SEC-3, Low) — Fixed in Round 2 with pinning regression coverage. |
-| `DG-R1-4` | Keep | Safety bypass | Fixed | R1-4 (SEC-4, Low) — Fixed in Round 2 with pinning regression coverage. |
-| `DG-R1-5` | Keep | Safety bypass | Fixed | R1-5 (SEC-5, Low) — Tightened all four AST security-invariant checks in internal/cli/security_invariants_contract_test.go (slice-literal spreads and git executable variables, internal/skills %q and ModeExcluded coverage plus Truncate*/PythonReprString recursion, and strings.Replace/strings.NewReplacer backslash checks) in Round 2. |
-| `DG-R1-6` | Keep | Wrong docs | Fixed | R1-6 (CR-2, Medium) — Updated docs/how-it-works.md (TestSecurityAndGitInvariantsContract) to match the exact four AST checks and package scopes in Round 2. |
-| `DG-R1-7` | Keep | Wrong docs | Fixed | R1-7 (CR-3, Low) — Updated docs/tests.md (TestCheckProtectedFilesGate, TestSecurityAndGitInvariantsContract, TestSkillsMissingSubcommandListsAllSix, TestSkillsTailorRound2CLIRegressions) to reflect added subtests and sync-metadata coverage in Round 2. |
-| `AS-R1-1` | Keep | Bug / Performance regression | Fixed | PERF-1 (High) + PERF-2 (Medium) — Added scope-seeded streaming clone clustering in prescreens.ScanRepoDedupClustersWithOptions (preventing 200-cluster starvation and untouched-partition RAM retention on diff/scoped sweeps) and fused dedup_prescreen + simplify onto one single os.Root walk in PrepareSweep, with pinning regression tests. |
-| `AS-R1-2` | Keep | Wrong docs | Fixed | CR-1 (Medium) — Aligned stale dedup_prescreen routing prose in skills/steward-intent-bar/SKILL.md, docs/configuration.md, and docs/how-it-works.md with simplify.auto_sweep = true escalation (Intent 1.27). |
-| `AS-R1-3` | Keep | Bug / Config-Matrix Parity | Fixed | CR-2 (Low) — Branched sweep-prep rendered ## Simplification Trigger, ## Per-Task Focus Overlay, and light-profile advisories across orchestration_mode (single-agent vs subagents/auto) x profile (light vs standard/strict), with pinning tests. |
-| `W1-R1-FC1` | Keep | Bug | Fixed in Round 2 | internal/nits/nits.go — Lossless round-trip of malformed/interleaved nits table rows across RenderNitsFile, AddNit, ArchiveNits, and SyncNitsGitHub (RawTableLines anchor preservation). |
-| `W1-R1-FC2` | Keep | Safety bypass | Fixed in Round 2 | internal/skills/batch_validate.go — Fail-closed store_entry_limit_exceeded when specialist store exceeds maxStoreDirEntries. |
-| `W1-R1-FC3` | Keep | Safety bypass | Fixed in Round 2 | internal/gitutil/sanitize.go — Exported IsPlaceholderTokenBody shared by gitutil and prescreens so high-entropy secrets containing placeholder substrings are redacted. |
-| `W1-R1-FC4` | Keep | Safety bypass | Fixed in Round 2 | internal/cli/doctor.go, internal/cli/check_tests.go, internal/sweepprep/, internal/testparity/ — Defense-in-depth secret redaction across doctor/check-tests CLI outputs and sweepprep/testparity MarshalJSON without caller mutation. |
-| `W1-R1-FC5` | Keep | Safety bypass | Fixed in Round 2 | internal/delivery/delivery.go — Fail closed in checkPRCIChecks on explicit JSON null, empty, or whitespace headRefOid. |
-| `W1-R1-FC6` | Keep | Bug | Fixed in Round 2 | internal/cli/wave1_contracts_test.go — Assert specialist version/fingerprint freshness in TestLiveRepoSpecialistsValidAndFresh and fix - run:, flow permissions:, and github.head_ref parsing in TestRepoGitHubWorkflowsSecurityContract. |
-| `W1-R1-FC7` | Keep | Wrong docs | Fixed in Round 2 | docs/tests.md, docs/how-it-works.md — Sync TestSecurityAndGitInvariantsContract subtest names and broadened package scopes. |
-| `W1-R1-FC8` | Keep | Bug / Performance | Fixed in Round 2 | internal/findings/findings.go, internal/cli/security_invariants_contract_test.go — Linear-time single-pass splice in clearActiveBranchRows and sync.Once-cached read-only AST snapshot across contract tests. |
-| `W1-R2-FC1` | Keep | Safety bypass | Fixed in Round 3 | internal/detect/, internal/scaffoldci/, internal/installer/, internal/cli/ — Added non-mutating defense-in-depth secret redaction across detect, scaffoldci, installer, all registered report/payload MarshalJSON structs, and CLI human/JSON wrappers (fixing embedded MarshalJSON ok-field promotion on skills promote/cache), locked class-wide via blanket reflection secret-injection in AllJSONReportStructsEmitNonNilArraysAndNoHTMLEscape. |
+| — | — | — | — | None yet |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/wave1-live-bugs-ast-fortress` | Dec 18, 2026, 6:24 PM CST | Dec 18, 2026, 7:08 PM CST | — | Wave 1 determinism bug fixes, skills validate batch mode, whole-class JSON and CLI secret redaction, and AST/reflection/workflow/manifest contract fortress cleared Round 3 TRIPLE-CLEAN (0 Code, 0 Security, 0 Performance). |
 | `feat/simplify-auto-sweep-and-cleanup` | — | Dec 18, 2026, 3:44 PM CST | — | Round 4 post-CI Windows speedup (c3899cf: CheckFoldedGitBarGatesWithResolvedGit eliminating 6-7 redundant git spawns per PrepareSweep + parallel CLI mode subtests + collapsed-monorepo regression coverage) cleared Pre-Commit Fix-Verification Triage (PASS), Fresh Code Re-Review (0 findings), Fresh Security Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low), and Fresh Performance Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low). Ready to push and re-run 3-OS CI on PR #297. |
 | `feat/deterministic-guardrails` | Dec 17, 2026, 11:17 PM CST | Dec 18, 2026, 12:23 AM CST | — | Round 3 post-CI Windows CRLF fingerprint fix (21924c3) cleared Pre-Commit Fix-Verification Triage (PASS), Fresh Code Re-Review (0 findings), and Fresh Security Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low). Ready to push and re-run 3-OS CI on PR #292. |
 | `feat/enforce-specialist-generated-at-rule` | Dec 17, 2026, 10:14 PM CST | Dec 17, 2026, 10:56 PM CST | `cad1796` | Complete (Round 3 DOUBLE-CLEAN on 2daa02d; Security 0/0/0/0, Performance 0/0/0/0, Code 0 Bar findings); merged into `release/next` (PR #286) at `cad1796`. |

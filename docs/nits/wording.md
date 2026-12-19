@@ -11,3 +11,4 @@ Optional prose, comments, and phrasing polish outside **The Bar** (sweep-exempt;
 | `Open` |  | `docs/configuration.md:757,938,1073` | Optionally also list intent_propagation in the --allow-protected non-bypass note alongside specialist_generated_at and repo_specialists_fresh. (feat/deterministic-guardrails, logged Dec 17, 2026, 11:46 PM CST) |
 | `Open` |  | `internal/cli/delivery.go:22,53` | Clarify --skip-ci flag help text to mention it skips both remote_sync and ci_checks (feat/wave1-live-bugs-ast-fortress, logged Dec 18, 2026, 6:25 PM CST) |
 | `Open` |  | `CHANGELOG.md:24` | Mention malformed/truncated table row warnings in the doctor nits_hygiene changelog clause (feat/wave1-live-bugs-ast-fortress, logged Dec 18, 2026, 6:25 PM CST) |
+| `Open` |  | `CHANGELOG.md:25` | Mention detect, scaffoldci, installer, and config in the Wave 1 JSON marshaling hardening changelog bullet (feat/wave1-live-bugs-ast-fortress, logged Dec 18, 2026, 7:08 PM CST) |
