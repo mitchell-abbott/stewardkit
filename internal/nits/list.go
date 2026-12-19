@@ -36,7 +36,7 @@ type NitListItem struct {
 func (i NitListItem) MarshalJSON() ([]byte, error) {
 	type alias NitListItem
 	out := alias{
-		Category:   i.Category,
+		Category:   prescreens.RedactSecretsInText(i.Category),
 		File:       prescreens.RedactSecretsInText(i.File),
 		Archived:   i.Archived,
 		Status:     prescreens.RedactSecretsInText(i.Status),
@@ -84,17 +84,22 @@ func (r NitsListResult) MarshalJSON() ([]byte, error) {
 	type alias NitsListResult
 	byCat := make(map[string]CategoryCount, len(r.ByCategory))
 	for k, v := range r.ByCategory {
-		byCat[k] = v
+		rk := prescreens.RedactSecretsInText(k)
+		cur := byCat[rk]
+		cur.Open += v.Open
+		cur.Resolved += v.Resolved
+		cur.Total += v.Total
+		byCat[rk] = cur
 	}
 	items := make([]NitListItem, len(r.Items))
 	copy(items, r.Items)
 	out := alias{
-		Mode:           r.Mode,
-		StateMode:      r.StateMode,
+		Mode:           prescreens.RedactSecretsInText(r.Mode),
+		StateMode:      prescreens.RedactSecretsInText(r.StateMode),
 		NitsDir:        prescreens.RedactSecretsInText(r.NitsDir),
 		Exists:         r.Exists,
-		StatusFilter:   r.StatusFilter,
-		CategoryFilter: r.CategoryFilter,
+		StatusFilter:   prescreens.RedactSecretsInText(r.StatusFilter),
+		CategoryFilter: prescreens.RedactSecretsInText(r.CategoryFilter),
 		IncludeArchive: r.IncludeArchive,
 		TotalCount:     r.TotalCount,
 		OpenCount:      r.OpenCount,

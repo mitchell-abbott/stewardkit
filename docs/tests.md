@@ -97,7 +97,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 ### internal/cli/security_invariants_contract_test.go
 
-- `TestSecurityAndGitInvariantsContract`: Enforces compiled Go AST and JSON contract subtests using a cached read-only AST snapshot: `NoPorcelainGitShowWithoutNoTextconv` (`internal/`, `tools/`), `NoUnredactedSubprocessStderr` (`cmd/`, `internal/`, `tools/`), `NoRawJSONMarshalOrEscapingEncoder` (`internal/`, `tools/`), `AllJSONReportStructsEmitNonNilArraysAndNoHTMLEscape` (verifying non-nil arrays and unescaped HTML across exported JSON report and payload structs), `NoUnredactedPercentQInDiagnostics` (`internal/`), `ExportedConfigGatesEnforceModeExcluded` (`internal/{checkbar,delivery,sweepprep,skills,findings,nits,doctor,simplify}`), `NoUnconditionalBackslashReplaceInPathMatchers` (`internal/{checkbar,delivery,simplify,sweepprep,skills}`), `NoUnsafeFilesystemOrUnboundedIO` (`cmd/`, `internal/`, `tools/`), `SubprocessHardeningInvariants` (`cmd/`, `internal/`, `tools/`), `NoRuntimeRegexpCompileInFunctions` (`cmd/`, `internal/`, `tools/`), `NoDeferCloseInsideLoops` (`cmd/`, `internal/`, `tools/`), and `TightenedASTHelpersSelfCheck`.
+- `TestSecurityAndGitInvariantsContract`: Enforces compiled Go AST and JSON contract subtests using a cached read-only AST snapshot: `NoPorcelainGitShowWithoutNoTextconv` (`internal/`, `tools/`), `NoUnredactedSubprocessStderr` (`cmd/`, `internal/`, `tools/`), `NoRawJSONMarshalOrEscapingEncoder` (`internal/`, `tools/`), `AllJSONReportStructsEmitNonNilArraysAndNoHTMLEscape` (verifying non-nil arrays, unescaped HTML, and blanket reflection secret-redaction across registered string-bearing report and payload structs), `NoUnredactedPercentQInDiagnostics` (`internal/`), `ExportedConfigGatesEnforceModeExcluded` (`internal/{checkbar,delivery,sweepprep,skills,findings,nits,doctor,simplify}`), `NoUnconditionalBackslashReplaceInPathMatchers` (`internal/{checkbar,delivery,simplify,sweepprep,skills}`), `NoUnsafeFilesystemOrUnboundedIO` (`cmd/`, `internal/`, `tools/`), `SubprocessHardeningInvariants` (`cmd/`, `internal/`, `tools/`), `NoRuntimeRegexpCompileInFunctions` (`cmd/`, `internal/`, `tools/`), `NoDeferCloseInsideLoops` (`cmd/`, `internal/`, `tools/`), and `TightenedASTHelpersSelfCheck`.
 
 ### internal/cli/skills_tailor_cli_test.go
 
@@ -129,6 +129,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestStage5DoctorModesAndRuntimeCheck`: Verifies `doctor` CLI checks across Project, Global, and Excluded modes including runtime health reporting.
 - `TestStage5DoctorKitRootValidationAndCycles`: Verifies that `doctor` fails closed on invalid `--kit-root` values and cyclic symlink paths.
 - `TestDoctorAndCheckTestsCLIRedactSecrets`: Verifies that `doctor` and `check-tests` redact embedded secrets across both human table and JSON CLI outputs.
+- `TestInitDetectAndScaffoldCICLIRedactSecrets`: Verifies that `init --detect`, `init`, and `scaffold-ci` redact embedded secrets from repository paths, default branch names, and discovered test roots across both human table and JSON CLI outputs.
 
 ### internal/cli/stage7_cli_test.go
 
@@ -203,6 +204,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestReadSkillTextBoundedUTF8AndTruncation`: Verifies bounded UTF-8 reading and safe multibyte truncation when inspecting skill definitions.
 - `TestParseSkillFrontmatterLargeContinuations`: Verifies linear-time YAML frontmatter parsing on large indented continuations.
 - `TestDefaultCountSpecialistSkillsConfigGate`: Verifies that default specialist skill counting respects active configuration gates and harness paths.
+- `TestDetectMarshalJSONRedactsSecretsWithoutMutation`: Verifies that `detect` report and rule-file JSON marshalers disable HTML escaping, emit non-nil empty arrays, and redact embedded secrets without mutating caller structs.
 
 ### internal/doctor/doctor_test.go
 
@@ -326,6 +328,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestInstallGlobalUninstallFailClosedOnSymlinkLoop`: Verifies that global install and uninstall fail closed when encountering cyclic symlinks.
 - `TestFindKitRootDoesNotTrustSpoofedCWD`: Verifies that kit-root discovery does not trust spoofed working directories containing third-party `plugin.json` files.
 - `TestSyncRepoBackfillConfigAndHarnessesComposition`: Verifies `SyncRepo` with `--backfill-config` standalone and composed with `--backfill-harnesses`, `--check` and explicit-config rejection, dry-run safety, `CRLF` and comment preservation, idempotency, and fail-closed symlink or pre-validation guards.
+- `TestInstallerActionTypesMarshalJSONRedactsSecretsWithoutMutation`: Verifies that `installer` action and report JSON marshalers disable HTML escaping, emit non-nil empty arrays, and redact embedded secrets without mutating caller structs.
 
 ### internal/markers/markers_test.go
 
@@ -401,6 +404,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestRenderWorkflowsDeterministicGoBinaryContract`: Verifies that rendered CI workflows invoke the standalone Go `stewardkit` binary deterministically with no legacy runtime references.
 - `TestValidateScaffoldCIPathsPropagatesSymlinkCheckErrors`: Verifies that path validation propagates symlink and filesystem errors rather than swallowing them.
 - `TestInstallStepTarMemberCheckNoSigpipeAndRejectsDuplicates`: Verifies that the rendered workflow install step enforces HTTPS redirects and timeouts, avoids SIGPIPE-prone early-exit pipes on multi-member archives under `bash -euo pipefail`, accepts single `stewardkit` or `./stewardkit` members, and fails closed on duplicate or missing binary entries.
+- `TestScaffoldCIMarshalJSONRedactsSecretsWithoutMutation`: Verifies that `scaffoldci` action and report JSON marshalers disable HTML escaping, emit non-nil empty arrays, and redact embedded secrets without mutating caller structs.
 
 ### internal/scaffoldci/scaffoldci_unix_test.go
 

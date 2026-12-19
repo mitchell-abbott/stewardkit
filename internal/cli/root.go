@@ -399,6 +399,12 @@ func newParentCommand(use, short string, subcommands ...*cobra.Command) *cobra.C
 	return cmd
 }
 
+func sanitizeTableCell(text string) string {
+	// Redact before terminal sanitization to catch multiline PEM blocks, and
+	// again after stripping ANSI/BiDi controls so split tokens cannot reassemble.
+	return prescreens.RedactSecretsInText(sanitizeTerminalText(prescreens.RedactSecretsInText(text)))
+}
+
 func printTable(w io.Writer, rows [][3]string) {
 	if len(rows) == 0 {
 		return
@@ -406,9 +412,9 @@ func printTable(w io.Writer, rows [][3]string) {
 	sanitized := make([][3]string, len(rows))
 	col1, col2 := 0, 0
 	for i, r := range rows {
-		s0 := sanitizeTerminalText(r[0])
-		s1 := sanitizeTerminalText(r[1])
-		s2 := sanitizeTerminalText(r[2])
+		s0 := sanitizeTableCell(r[0])
+		s1 := sanitizeTableCell(r[1])
+		s2 := sanitizeTableCell(r[2])
 		sanitized[i] = [3]string{s0, s1, s2}
 		if n := utf8.RuneCountInString(s0); n > col1 {
 			col1 = n

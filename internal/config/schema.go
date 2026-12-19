@@ -936,6 +936,105 @@ type ConfigDict struct {
 	Simplify                     SimplifyConfig    `json:"simplify"`
 }
 
+// RedactedCopy returns a deep-copied ConfigDict with guaranteed non-nil slices
+// (`[]`, never `null`) and mandatory defense-in-depth secret redaction across
+// every string and string-slice field without mutating the receiver.
+func (d *ConfigDict) RedactedCopy() ConfigDict {
+	if d == nil {
+		return ConfigDict{
+			Harnesses: []string{},
+			Git: GitConfig{
+				BlockedStagedGlobs: []string{},
+			},
+			Bar: BarConfig{
+				ProtectedFiles:    []string{},
+				ExemptReviewFiles: []string{},
+			},
+			Tests: TestsConfig{
+				Roots:       []string{},
+				IgnoreGlobs: []string{},
+				Command:     []string{},
+			},
+			Simplify: SimplifyConfig{
+				IgnoreGlobs: []string{},
+			},
+		}
+	}
+	return ConfigDict{
+		SchemaVersion:                d.SchemaVersion,
+		Profile:                      prescreens.RedactSecretsInText(d.Profile),
+		OrchestrationMode:            prescreens.RedactSecretsInText(d.OrchestrationMode),
+		RequireSpecialistSkills:      d.RequireSpecialistSkills,
+		Harnesses:                    prescreens.RedactStringSlice(d.Harnesses),
+		AntigravityFile:              prescreens.RedactSecretsInText(d.AntigravityFile),
+		JunieLegacyGuidelines:        d.JunieLegacyGuidelines,
+		CopilotApplyTo:               prescreens.RedactSecretsInText(d.CopilotApplyTo),
+		SkillsMode:                   prescreens.RedactSecretsInText(d.SkillsMode),
+		RecommendedSpecialistCatalog: prescreens.RedactSecretsInText(d.RecommendedSpecialistCatalog),
+		Git: GitConfig{
+			DefaultBranch:      prescreens.RedactSecretsInText(d.Git.DefaultBranch),
+			DeliveryMode:       prescreens.RedactSecretsInText(d.Git.DeliveryMode),
+			MergeStrategy:      prescreens.RedactSecretsInText(d.Git.MergeStrategy),
+			PushPolicy:         prescreens.RedactSecretsInText(d.Git.PushPolicy),
+			BlockedStagedGlobs: prescreens.RedactStringSlice(d.Git.BlockedStagedGlobs),
+		},
+		Hygiene: HygieneConfig{
+			MinFreeDiskGB:             d.Hygiene.MinFreeDiskGB,
+			DiskCheckPath:             prescreens.RedactSecretsInText(d.Hygiene.DiskCheckPath),
+			MaxFollowupsBeforeCheckin: d.Hygiene.MaxFollowupsBeforeCheckin,
+			AllowOvernightLoops:       d.Hygiene.AllowOvernightLoops,
+		},
+		Bar: BarConfig{
+			RealCasesOnly:         d.Bar.RealCasesOnly,
+			NoTestFiguresInDocs:   d.Bar.NoTestFiguresInDocs,
+			RequireTestsDocParity: d.Bar.RequireTestsDocParity,
+			SecurityAudit:         d.Bar.SecurityAudit,
+			PerformanceAudit:      d.Bar.PerformanceAudit,
+			ProtectedFiles:        prescreens.RedactStringSlice(d.Bar.ProtectedFiles),
+			ExemptReviewFiles:     prescreens.RedactStringSlice(d.Bar.ExemptReviewFiles),
+		},
+		Docs: DocsConfig{
+			Intent:      prescreens.RedactSecretsInText(d.Docs.Intent),
+			HowItWorks:  prescreens.RedactSecretsInText(d.Docs.HowItWorks),
+			Tests:       prescreens.RedactSecretsInText(d.Docs.Tests),
+			Findings:    prescreens.RedactSecretsInText(d.Docs.Findings),
+			NitsDir:     prescreens.RedactSecretsInText(d.Docs.NitsDir),
+			Timezone:    prescreens.RedactSecretsInText(d.Docs.Timezone),
+			ClockFormat: prescreens.RedactSecretsInText(d.Docs.ClockFormat),
+		},
+		Tests: TestsConfig{
+			Roots:           prescreens.RedactStringSlice(d.Tests.Roots),
+			CheckDocReaders: d.Tests.CheckDocReaders,
+			IgnoreGlobs:     prescreens.RedactStringSlice(d.Tests.IgnoreGlobs),
+			Command:         prescreens.RedactStringSlice(d.Tests.Command),
+		},
+		Specialists: SpecialistsConfig{
+			TailorMissing:      prescreens.RedactSecretsInText(d.Specialists.TailorMissing),
+			Storage:            prescreens.RedactSecretsInText(d.Specialists.Storage),
+			RepoDir:            prescreens.RedactSecretsInText(d.Specialists.RepoDir),
+			MinMatchScore:      d.Specialists.MinMatchScore,
+			TTLDays:            d.Specialists.TTLDays,
+			InstalledStaleDays: d.Specialists.InstalledStaleDays,
+		},
+		Simplify: SimplifyConfig{
+			AutoSweep:      d.Simplify.AutoSweep,
+			DedupPrescreen: d.Simplify.DedupPrescreen,
+			MinLines:       d.Simplify.MinLines,
+			TestMinLines:   d.Simplify.TestMinLines,
+			MinTokens:      d.Simplify.MinTokens,
+			IgnoreGlobs:    prescreens.RedactStringSlice(d.Simplify.IgnoreGlobs),
+		},
+	}
+}
+
+// MarshalJSON serializes ConfigDict with SetEscapeHTML(false), guaranteed
+// non-nil slices (`[]`, never `null`), and non-mutating defense-in-depth
+// secret redaction across every nested section.
+func (d ConfigDict) MarshalJSON() ([]byte, error) {
+	type configDictAlias ConfigDict
+	return prescreens.MarshalJSONNoEscape(configDictAlias(d.RedactedCopy()))
+}
+
 // ToDict converts Config into its JSON-serializable nested structure with non-nil slices.
 func (c *Config) ToDict() ConfigDict {
 	return ConfigDict{
@@ -1263,6 +1362,51 @@ func (u *UserConfig) ToMap() map[string]any {
 			}
 		}
 		out["projectless"] = m
+	}
+	return out
+}
+
+func redactAnyValue(v any) any {
+	switch val := v.(type) {
+	case string:
+		return prescreens.RedactSecretsInText(val)
+	case *string:
+		return prescreens.RedactStringPtr(val)
+	case []string:
+		return prescreens.RedactStringSlice(val)
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = redactAnyValue(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			out[prescreens.RedactSecretsInText(k)] = redactAnyValue(item)
+		}
+		return out
+	case map[string]string:
+		out := make(map[string]string, len(val))
+		for k, item := range val {
+			out[prescreens.RedactSecretsInText(k)] = prescreens.RedactSecretsInText(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// RedactedToMap returns a deep-copied, defense-in-depth secret-redacted version
+// of ToMap without mutating the receiver.
+func (u *UserConfig) RedactedToMap() map[string]any {
+	if u == nil {
+		return map[string]any{}
+	}
+	raw := u.ToMap()
+	out, _ := redactAnyValue(raw).(map[string]any)
+	if out == nil {
+		return map[string]any{}
 	}
 	return out
 }

@@ -76,6 +76,17 @@ type Action struct {
 	Detail   string `json:"detail"`
 }
 
+// MarshalJSON serializes Action with SetEscapeHTML(false) and mandatory
+// defense-in-depth secret redaction across RelPath, Status, and Detail.
+func (a Action) MarshalJSON() ([]byte, error) {
+	type actionAlias Action
+	out := actionAlias(a)
+	out.RelPath = prescreens.RedactSecretsInText(out.RelPath)
+	out.Status = prescreens.RedactSecretsInText(out.Status)
+	out.Detail = prescreens.RedactSecretsInText(out.Detail)
+	return prescreens.MarshalJSONNoEscape(out)
+}
+
 // Report is the structured result returned by ScaffoldCI and serialized directly
 // for `stewardkit scaffold-ci --json`.
 type Report struct {
@@ -87,15 +98,38 @@ type Report struct {
 	Actions    []Action `json:"actions"`
 }
 
-// MarshalJSON serializes Report with SetEscapeHTML(false) and a guaranteed
-// non-nil Actions slice (`[]`, never `null`).
+// RedactedCopy returns a deep-copied Report with a guaranteed non-nil Actions
+// slice (`[]`, never `null`) and mandatory defense-in-depth secret redaction
+// across RepoRoot, BaseBranch, and every Action without mutating the receiver.
+func (r *Report) RedactedCopy() Report {
+	if r == nil {
+		return Report{
+			Actions: []Action{},
+		}
+	}
+	actions := make([]Action, len(r.Actions))
+	for i, a := range r.Actions {
+		a.RelPath = prescreens.RedactSecretsInText(a.RelPath)
+		a.Status = prescreens.RedactSecretsInText(a.Status)
+		a.Detail = prescreens.RedactSecretsInText(a.Detail)
+		actions[i] = a
+	}
+	return Report{
+		OK:         r.OK,
+		RepoRoot:   prescreens.RedactSecretsInText(r.RepoRoot),
+		BaseBranch: prescreens.RedactSecretsInText(r.BaseBranch),
+		DryRun:     r.DryRun,
+		Force:      r.Force,
+		Actions:    actions,
+	}
+}
+
+// MarshalJSON serializes Report with SetEscapeHTML(false), a guaranteed non-nil
+// Actions slice (`[]`, never `null`), and non-mutating defense-in-depth secret
+// redaction.
 func (r Report) MarshalJSON() ([]byte, error) {
 	type reportAlias Report
-	cp := r
-	if cp.Actions == nil {
-		cp.Actions = []Action{}
-	}
-	return prescreens.MarshalJSONNoEscape(reportAlias(cp))
+	return prescreens.MarshalJSONNoEscape(reportAlias(r.RedactedCopy()))
 }
 
 // Options configures ScaffoldCI behavior.

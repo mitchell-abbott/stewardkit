@@ -36,7 +36,7 @@ func (a *App) newCheckDeliveryCommand() *cobra.Command {
 			}
 
 			if common.asJSON {
-				return a.emitCommandJSONStatus("check-delivery", report.ToJSONPayload(), report.OK)
+				return a.emitCommandJSONStatus("check-delivery", report, report.OK)
 			}
 
 			rows := redactedCheckRows(report.Checks, 2)
@@ -80,7 +80,7 @@ func (a *App) newCleanupCommand() *cobra.Command {
 			}
 
 			if common.asJSON {
-				return a.emitCommandJSONStatus("cleanup", report.ToJSONPayload(), report.OK)
+				return a.emitCommandJSONStatus("cleanup", report, report.OK)
 			}
 
 			rows := make([][3]string, 0, len(report.Items)+1)

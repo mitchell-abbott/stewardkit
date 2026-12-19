@@ -59,7 +59,7 @@ func (e BatchValidationEntry) RedactedCopy() BatchValidationEntry {
 		Path:          prescreens.RedactSecretsInText(e.Path),
 		OK:            e.OK,
 		Meta:          e.Meta.RedactedCopy(),
-		Freshness:     e.Freshness,
+		Freshness:     TailoredFreshness(prescreens.RedactSecretsInText(string(e.Freshness))),
 		SectionsFound: prescreens.RedactStringSlice(e.SectionsFound),
 		Errors:        redactValidationIssues(e.Errors),
 		Warnings:      redactValidationIssues(e.Warnings),
@@ -104,8 +104,8 @@ func (r *BatchValidationReport) RedactedCopy() BatchValidationReport {
 	}
 	return BatchValidationReport{
 		OK:           r.OK,
-		Mode:         r.Mode,
-		Storage:      r.Storage,
+		Mode:         prescreens.RedactSecretsInText(r.Mode),
+		Storage:      TailoredStorageKind(prescreens.RedactSecretsInText(string(r.Storage))),
 		TargetDir:    prescreens.RedactSecretsInText(r.TargetDir),
 		CheckedCount: r.CheckedCount,
 		PassedCount:  r.PassedCount,

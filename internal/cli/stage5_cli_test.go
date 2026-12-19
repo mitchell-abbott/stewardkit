@@ -892,3 +892,300 @@ func TestDoctorAndCheckTestsCLIRedactSecrets(t *testing.T) {
 		t.Fatalf("check-tests --doc-readers-only human output expected redaction marker:\nout=%s", drHuman)
 	}
 }
+
+func TestInitDetectAndScaffoldCICLIRedactSecrets(t *testing.T) {
+	t.Parallel()
+	tok := "ghp_" + strings.Repeat("D3t3ctC1i", 4) + "77"
+	secretBranch := "main-" + tok
+
+	tmp := makeTempDirResolved(t)
+	home := filepath.Join(tmp, "home")
+	setupSkillsHome(t, home)
+
+	// Embed a realistic secret token in the repo directory path, origin/HEAD default branch,
+	// and a discovered test root directory so `init --detect`, `init`, and `scaffold-ci`
+	// exercise JSON and human output redaction end-to-end.
+	repo := filepath.Join(tmp, "repo_"+tok)
+	initGitFixture(t, repo, secretBranch)
+	writeFixtureFile(t, repo, "tests_"+tok+"/test_app.py", "def test_ok():\n    assert True\n")
+	runGitFixture(t, repo, "add", ".")
+	runGitFixture(t, repo, "commit", "-m", "initial commit")
+	runGitFixture(t, repo, "update-ref", "refs/remotes/origin/"+secretBranch, "HEAD")
+	runGitFixture(t, repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/"+secretBranch)
+
+	// 1. `stewardkit init --detect --json`: must redact token across repo, branch, test roots, and recommended command.
+	code, detJSON, detErr := runCLI(t, nil, "init", "--detect", repo, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("init --detect --json failed (code=%d): out=%s err=%s", code, detJSON, detErr)
+	}
+	if strings.Contains(detJSON, tok) || strings.Contains(detErr, tok) {
+		t.Fatalf("init --detect --json leaked secret token:\nout=%s\nerr=%s", detJSON, detErr)
+	}
+	if !strings.Contains(detJSON, "REDACTED") {
+		t.Fatalf("init --detect --json expected redaction marker:\nout=%s", detJSON)
+	}
+	var detPayload map[string]any
+	if err := json.Unmarshal([]byte(detJSON), &detPayload); err != nil {
+		t.Fatalf("init --detect --json invalid JSON: %v\n%s", err, detJSON)
+	}
+	if detPayload["ok"] != true || detPayload["detect"] != true {
+		t.Fatalf("init --detect --json unexpected envelope flags: %+v", detPayload)
+	}
+	for _, field := range []string{"repo", "default_branch", "recommended_default_branch", "recommended_command"} {
+		val, ok := detPayload[field].(string)
+		if !ok || !strings.Contains(val, "REDACTED") {
+			t.Errorf("init --detect --json field %q expected redacted string, got %#v", field, detPayload[field])
+		}
+	}
+
+	// 2. `stewardkit init --detect` human table: must redact token across repo, git branch, test roots, and recommended command.
+	code, detHuman, detHumanErr := runCLI(t, nil, "init", "--detect", repo, "--home", home)
+	if code != 0 {
+		t.Fatalf("init --detect human failed (code=%d): out=%s err=%s", code, detHuman, detHumanErr)
+	}
+	if strings.Contains(detHuman, tok) || strings.Contains(detHumanErr, tok) {
+		t.Fatalf("init --detect human output leaked secret token:\nout=%s\nerr=%s", detHuman, detHumanErr)
+	}
+	if !strings.Contains(detHuman, "REDACTED") {
+		t.Fatalf("init --detect human output expected redaction marker:\nout=%s", detHuman)
+	}
+
+	// 3. `stewardkit init --json`: initializes Project Mode with secret branch/repo path while redacting JSON output.
+	code, initJSON, initErr := runCLI(
+		t, nil,
+		"init", repo,
+		"--profile", "standard",
+		"--harnesses", "claude",
+		"--default-branch", secretBranch,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("init --json failed (code=%d): out=%s err=%s", code, initJSON, initErr)
+	}
+	if strings.Contains(initJSON, tok) || strings.Contains(initErr, tok) {
+		t.Fatalf("init --json leaked secret token:\nout=%s\nerr=%s", initJSON, initErr)
+	}
+	if !strings.Contains(initJSON, "REDACTED") {
+		t.Fatalf("init --json expected redaction marker:\nout=%s", initJSON)
+	}
+	var initPayload map[string]any
+	if err := json.Unmarshal([]byte(initJSON), &initPayload); err != nil {
+		t.Fatalf("init --json invalid JSON: %v\n%s", err, initJSON)
+	}
+	for _, field := range []string{"repo", "config"} {
+		val, ok := initPayload[field].(string)
+		if !ok || !strings.Contains(val, "REDACTED") {
+			t.Errorf("init --json field %q expected redacted string, got %#v", field, initPayload[field])
+		}
+	}
+
+	// 4. `stewardkit scaffold-ci --json` (dry-run and real write): must redact token in repo and base_branch.
+	code, ciDryJSON, ciDryErr := runCLI(t, nil, "scaffold-ci", repo, "--base-branch", secretBranch, "--dry-run", "--json")
+	if code != 0 {
+		t.Fatalf("scaffold-ci --dry-run --json failed (code=%d): out=%s err=%s", code, ciDryJSON, ciDryErr)
+	}
+	if strings.Contains(ciDryJSON, tok) || strings.Contains(ciDryErr, tok) {
+		t.Fatalf("scaffold-ci --dry-run --json leaked secret token:\nout=%s\nerr=%s", ciDryJSON, ciDryErr)
+	}
+	if !strings.Contains(ciDryJSON, "REDACTED") {
+		t.Fatalf("scaffold-ci --dry-run --json expected redaction marker:\nout=%s", ciDryJSON)
+	}
+	var ciPayload map[string]any
+	if err := json.Unmarshal([]byte(ciDryJSON), &ciPayload); err != nil {
+		t.Fatalf("scaffold-ci --dry-run --json invalid JSON: %v\n%s", err, ciDryJSON)
+	}
+	if ciPayload["ok"] != true {
+		t.Fatalf("scaffold-ci --dry-run --json expected ok=true, got %+v", ciPayload)
+	}
+	for _, field := range []string{"repo", "base_branch"} {
+		val, ok := ciPayload[field].(string)
+		if !ok || !strings.Contains(val, "REDACTED") {
+			t.Errorf("scaffold-ci --dry-run --json field %q expected redacted string, got %#v", field, ciPayload[field])
+		}
+	}
+
+	// 5. `stewardkit scaffold-ci` human table: must never leak secret token.
+	code, ciHuman, ciHumanErr := runCLI(t, nil, "scaffold-ci", repo, "--base-branch", secretBranch, "--dry-run")
+	if code != 0 {
+		t.Fatalf("scaffold-ci --dry-run human failed (code=%d): out=%s err=%s", code, ciHuman, ciHumanErr)
+	}
+	if strings.Contains(ciHuman, tok) || strings.Contains(ciHumanErr, tok) {
+		t.Fatalf("scaffold-ci --dry-run human output leaked secret token:\nout=%s\nerr=%s", ciHuman, ciHumanErr)
+	}
+
+	// 6. `stewardkit scaffold-ci` error path (invalid base-branch embedding token): both JSON and human error details must redact.
+	badBranch := "bad branch " + tok
+	code, ciErrJSON, ciErrStderr := runCLI(t, nil, "scaffold-ci", repo, "--base-branch", badBranch, "--json")
+	if code == 0 {
+		t.Fatalf("scaffold-ci invalid --base-branch expected non-zero exit")
+	}
+	if strings.Contains(ciErrJSON, tok) || strings.Contains(ciErrStderr, tok) {
+		t.Fatalf("scaffold-ci error --json leaked secret token:\nout=%s\nerr=%s", ciErrJSON, ciErrStderr)
+	}
+	code, ciErrHumanOut, ciErrHumanErr := runCLI(t, nil, "scaffold-ci", repo, "--base-branch", badBranch)
+	if code == 0 {
+		t.Fatalf("scaffold-ci invalid --base-branch human expected non-zero exit")
+	}
+	if strings.Contains(ciErrHumanOut, tok) || strings.Contains(ciErrHumanErr, tok) {
+		t.Fatalf("scaffold-ci error human leaked secret token:\nout=%s\nerr=%s", ciErrHumanOut, ciErrHumanErr)
+	}
+
+	// 7. `stewardkit config` & `stewardkit user-config show` (JSON + human): must redact secrets
+	// embedded in git.default_branch, hygiene.disk_check_path, projectless.exclude_paths, and
+	// recommended_specialist_catalog.
+	cfgHome := filepath.Join(tmp, "cfg_home")
+	exclPath := filepath.Join(tmp, "excluded_"+tok)
+	diskPath := filepath.Join(tmp, "disk_"+tok)
+	repoCatalog := "https://catalog.internal/" + tok
+	userCatalog := "https://user-catalog.internal/" + tok
+
+	code, ucInitJSON, ucInitErr := runCLI(
+		t, nil,
+		"user-config", "init",
+		"--home", cfgHome,
+		"--exclude-path", exclPath,
+		"--recommended-specialist-catalog", userCatalog,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("user-config init --json failed (code=%d): out=%s err=%s", code, ucInitJSON, ucInitErr)
+	}
+	if strings.Contains(ucInitJSON, tok) || strings.Contains(ucInitErr, tok) {
+		t.Fatalf("user-config init --json leaked secret token:\nout=%s\nerr=%s", ucInitJSON, ucInitErr)
+	}
+
+	// Populate hygiene.disk_check_path in the user config file too so user-config show covers it.
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: cfgHome})
+	if err != nil {
+		t.Fatalf("UserConfigPath failed: %v", err)
+	}
+	rawUC, err := os.ReadFile(ucPath)
+	if err != nil {
+		t.Fatalf("read user config failed: %v", err)
+	}
+	updatedUC := strings.Replace(
+		string(rawUC),
+		"[stewardkit.hygiene]\n",
+		"[stewardkit.hygiene]\ndisk_check_path = \""+filepath.ToSlash(diskPath)+"\"\n",
+		1,
+	)
+	if updatedUC == string(rawUC) {
+		t.Fatalf("expected [stewardkit.hygiene] header in user config:\n%s", string(rawUC))
+	}
+	if err := os.WriteFile(ucPath, []byte(updatedUC), 0o600); err != nil {
+		t.Fatalf("update user config failed: %v", err)
+	}
+
+	// Re-init repo with secret disk_check_path and recommended_specialist_catalog.
+	code, reInitJSON, reInitErr := runCLI(
+		t, nil,
+		"init", repo,
+		"--force",
+		"--profile", "standard",
+		"--harnesses", "claude",
+		"--default-branch", secretBranch,
+		"--disk-check-path", diskPath,
+		"--recommended-specialist-catalog", repoCatalog,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("init --force --json failed (code=%d): out=%s err=%s", code, reInitJSON, reInitErr)
+	}
+	if strings.Contains(reInitJSON, tok) || strings.Contains(reInitErr, tok) {
+		t.Fatalf("init --force --json leaked secret token:\nout=%s\nerr=%s", reInitJSON, reInitErr)
+	}
+
+	code, cfgJSON, cfgErr := runCLI(t, nil, "config", repo, "--home", cfgHome, "--json")
+	if code != 0 {
+		t.Fatalf("config --json failed (code=%d): out=%s err=%s", code, cfgJSON, cfgErr)
+	}
+	if strings.Contains(cfgJSON, tok) || strings.Contains(cfgErr, tok) {
+		t.Fatalf("config --json leaked secret token:\nout=%s\nerr=%s", cfgJSON, cfgErr)
+	}
+	var cfgPayload struct {
+		Projectless struct {
+			ExcludePaths []string `json:"exclude_paths"`
+		} `json:"projectless"`
+		Config struct {
+			RecommendedSpecialistCatalog string `json:"recommended_specialist_catalog"`
+			Git                          struct {
+				DefaultBranch string `json:"default_branch"`
+			} `json:"git"`
+			Hygiene struct {
+				DiskCheckPath string `json:"disk_check_path"`
+			} `json:"hygiene"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal([]byte(cfgJSON), &cfgPayload); err != nil {
+		t.Fatalf("config --json invalid JSON: %v\n%s", err, cfgJSON)
+	}
+	if !strings.Contains(cfgPayload.Config.Git.DefaultBranch, "REDACTED") {
+		t.Errorf("config --json git.default_branch expected redacted value, got %q", cfgPayload.Config.Git.DefaultBranch)
+	}
+	if !strings.Contains(cfgPayload.Config.Hygiene.DiskCheckPath, "REDACTED") {
+		t.Errorf("config --json hygiene.disk_check_path expected redacted value, got %q", cfgPayload.Config.Hygiene.DiskCheckPath)
+	}
+	if !strings.Contains(cfgPayload.Config.RecommendedSpecialistCatalog, "REDACTED") {
+		t.Errorf("config --json recommended_specialist_catalog expected redacted value, got %q", cfgPayload.Config.RecommendedSpecialistCatalog)
+	}
+	if len(cfgPayload.Projectless.ExcludePaths) == 0 || !strings.Contains(cfgPayload.Projectless.ExcludePaths[0], "REDACTED") {
+		t.Errorf("config --json projectless.exclude_paths expected redacted value, got %#v", cfgPayload.Projectless.ExcludePaths)
+	}
+
+	code, cfgHuman, cfgHumanErr := runCLI(t, nil, "config", repo, "--home", cfgHome)
+	if code != 0 {
+		t.Fatalf("config human failed (code=%d): out=%s err=%s", code, cfgHuman, cfgHumanErr)
+	}
+	if strings.Contains(cfgHuman, tok) || strings.Contains(cfgHumanErr, tok) {
+		t.Fatalf("config human leaked secret token:\nout=%s\nerr=%s", cfgHuman, cfgHumanErr)
+	}
+	if !strings.Contains(cfgHuman, "REDACTED") {
+		t.Fatalf("config human expected redaction marker:\nout=%s", cfgHuman)
+	}
+
+	code, ucShowJSON, ucShowErr := runCLI(t, nil, "user-config", "show", "--home", cfgHome, "--json")
+	if code != 0 {
+		t.Fatalf("user-config show --json failed (code=%d): out=%s err=%s", code, ucShowJSON, ucShowErr)
+	}
+	if strings.Contains(ucShowJSON, tok) || strings.Contains(ucShowErr, tok) {
+		t.Fatalf("user-config show --json leaked secret token:\nout=%s\nerr=%s", ucShowJSON, ucShowErr)
+	}
+	var ucShowPayload struct {
+		OK     bool `json:"ok"`
+		Config struct {
+			RecommendedSpecialistCatalog string `json:"recommended_specialist_catalog"`
+			Hygiene                      struct {
+				DiskCheckPath string `json:"disk_check_path"`
+			} `json:"hygiene"`
+			Projectless struct {
+				ExcludePaths []string `json:"exclude_paths"`
+			} `json:"projectless"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal([]byte(ucShowJSON), &ucShowPayload); err != nil {
+		t.Fatalf("user-config show --json invalid JSON: %v\n%s", err, ucShowJSON)
+	}
+	if !ucShowPayload.OK {
+		t.Errorf("user-config show --json expected ok=true, got false")
+	}
+	if !strings.Contains(ucShowPayload.Config.RecommendedSpecialistCatalog, "REDACTED") {
+		t.Errorf("user-config show --json recommended_specialist_catalog expected redacted value, got %q", ucShowPayload.Config.RecommendedSpecialistCatalog)
+	}
+	if !strings.Contains(ucShowPayload.Config.Hygiene.DiskCheckPath, "REDACTED") {
+		t.Errorf("user-config show --json hygiene.disk_check_path expected redacted value, got %q", ucShowPayload.Config.Hygiene.DiskCheckPath)
+	}
+	if len(ucShowPayload.Config.Projectless.ExcludePaths) == 0 || !strings.Contains(ucShowPayload.Config.Projectless.ExcludePaths[0], "REDACTED") {
+		t.Errorf("user-config show --json projectless.exclude_paths expected redacted value, got %#v", ucShowPayload.Config.Projectless.ExcludePaths)
+	}
+
+	code, ucShowHuman, ucShowHumanErr := runCLI(t, nil, "user-config", "show", "--home", cfgHome)
+	if code != 0 {
+		t.Fatalf("user-config show human failed (code=%d): out=%s err=%s", code, ucShowHuman, ucShowHumanErr)
+	}
+	if strings.Contains(ucShowHuman, tok) || strings.Contains(ucShowHumanErr, tok) {
+		t.Fatalf("user-config show human leaked secret token:\nout=%s\nerr=%s", ucShowHuman, ucShowHumanErr)
+	}
+	if !strings.Contains(ucShowHuman, "REDACTED") {
+		t.Fatalf("user-config show human expected redaction marker:\nout=%s", ucShowHuman)
+	}
+}

@@ -151,6 +151,11 @@ type baselineSweepJSONPayloadAlias BaselineSweepJSONPayload
 func (p BaselineSweepJSONPayload) redactedCopy() BaselineSweepJSONPayload {
 	chunksOut := make([]BaselineChunkJSON, len(p.Chunks))
 	for i, ch := range p.Chunks {
+		var chunkRoutingOut *skills.DiffSkillRoutingJSON
+		if ch.SpecialistRouting != nil {
+			rc := ch.SpecialistRouting.RedactedCopy()
+			chunkRoutingOut = &rc
+		}
 		chunksOut[i] = BaselineChunkJSON{
 			Index:                    ch.Index,
 			Subsystem:                prescreens.RedactSecretsInText(ch.Subsystem),
@@ -161,10 +166,20 @@ func (p BaselineSweepJSONPayload) redactedCopy() BaselineSweepJSONPayload {
 			SecurityTriggers:         cloneSecurityTriggers(ch.SecurityTriggers),
 			PerformanceAuditRequired: ch.PerformanceAuditRequired,
 			PerformanceTriggers:      clonePerformanceTriggers(ch.PerformanceTriggers),
-			SpecialistRouting:        ch.SpecialistRouting,
+			SpecialistRouting:        chunkRoutingOut,
 		}
 	}
 
+	var liveCtxOut *skills.RepoContextPacket
+	if p.LiveRepoContext != nil {
+		lc := p.LiveRepoContext.RedactedCopy()
+		liveCtxOut = &lc
+	}
+	var routingOut *skills.DiffSkillRoutingJSON
+	if p.SpecialistRouting != nil {
+		rc := p.SpecialistRouting.RedactedCopy()
+		routingOut = &rc
+	}
 	var simplifyScopePathsOut *[]string
 	if p.SimplifyScopePaths != nil {
 		sp := prescreens.RedactStringSlice(*p.SimplifyScopePaths)
@@ -184,8 +199,8 @@ func (p BaselineSweepJSONPayload) redactedCopy() BaselineSweepJSONPayload {
 	return BaselineSweepJSONPayload{
 		OK:                       p.OK,
 		Baseline:                 p.Baseline,
-		Mode:                     p.Mode,
-		OrchestrationMode:        p.OrchestrationMode,
+		Mode:                     prescreens.RedactSecretsInText(p.Mode),
+		OrchestrationMode:        prescreens.RedactSecretsInText(p.OrchestrationMode),
 		Repo:                     prescreens.RedactSecretsInText(p.Repo),
 		GitToplevel:              prescreens.RedactSecretsInText(p.GitToplevel),
 		Branch:                   prescreens.RedactSecretsInText(p.Branch),
@@ -204,7 +219,7 @@ func (p BaselineSweepJSONPayload) redactedCopy() BaselineSweepJSONPayload {
 		PerformanceAuditRequired: p.PerformanceAuditRequired,
 		PerformanceDomains:       prescreens.RedactStringSlice(p.PerformanceDomains),
 		Chunks:                   chunksOut,
-		LiveRepoContext:          p.LiveRepoContext,
+		LiveRepoContext:          liveCtxOut,
 		TestRun:                  redactTestRunResult(p.TestRun),
 		BundlePath:               prescreens.RedactStringPtr(p.BundlePath),
 		SimplifyMode:             p.SimplifyMode,
@@ -212,7 +227,7 @@ func (p BaselineSweepJSONPayload) redactedCopy() BaselineSweepJSONPayload {
 		SimplifyScopePaths:       simplifyScopePathsOut,
 		OwnerCheckinRequired:     ownerCheckinOut,
 		SimplifyReport:           simplifyReportOut,
-		SpecialistRouting:        p.SpecialistRouting,
+		SpecialistRouting:        routingOut,
 	}
 }
 

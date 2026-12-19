@@ -83,8 +83,8 @@ type DoctorJSONPayload struct {
 type doctorJSONPayloadAlias DoctorJSONPayload
 
 // RedactedCopy returns a deep copy of DoctorReport with a guaranteed non-nil
-// Checks slice and defense-in-depth secret redaction applied to RepoRoot and
-// every check's Name, Status, and Detail.
+// Checks slice and defense-in-depth secret redaction applied to all string
+// fields and every check's Name, Status, and Detail.
 func (r *DoctorReport) RedactedCopy() DoctorReport {
 	if r == nil {
 		return DoctorReport{
@@ -93,9 +93,9 @@ func (r *DoctorReport) RedactedCopy() DoctorReport {
 	}
 	return DoctorReport{
 		OK:                r.OK,
-		Mode:              r.Mode,
-		Profile:           r.Profile,
-		OrchestrationMode: r.OrchestrationMode,
+		Mode:              prescreens.RedactSecretsInText(r.Mode),
+		Profile:           prescreens.RedactSecretsInText(r.Profile),
+		OrchestrationMode: prescreens.RedactSecretsInText(r.OrchestrationMode),
 		RepoRoot:          prescreens.RedactSecretsInText(r.RepoRoot),
 		Checks:            prescreens.RedactCheckResults(r.Checks),
 	}
@@ -104,9 +104,9 @@ func (r *DoctorReport) RedactedCopy() DoctorReport {
 func (p DoctorJSONPayload) redactedCopy() DoctorJSONPayload {
 	return DoctorJSONPayload{
 		OK:                p.OK,
-		Mode:              p.Mode,
-		Profile:           p.Profile,
-		OrchestrationMode: p.OrchestrationMode,
+		Mode:              prescreens.RedactSecretsInText(p.Mode),
+		Profile:           prescreens.RedactSecretsInText(p.Profile),
+		OrchestrationMode: prescreens.RedactSecretsInText(p.OrchestrationMode),
 		Repo:              prescreens.RedactSecretsInText(p.Repo),
 		Checks:            prescreens.RedactCheckResults(p.Checks),
 	}

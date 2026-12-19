@@ -117,7 +117,7 @@ func (r *TailoredValidationResult) RedactedCopy() TailoredValidationResult {
 		Path:          prescreens.RedactSecretsInText(r.Path),
 		Domain:        prescreens.RedactSecretsInText(r.Domain),
 		Meta:          r.Meta.RedactedCopy(),
-		Freshness:     r.Freshness,
+		Freshness:     TailoredFreshness(prescreens.RedactSecretsInText(string(r.Freshness))),
 		SectionsFound: prescreens.RedactStringSlice(r.SectionsFound),
 		Errors:        redactValidationIssues(r.Errors),
 		Warnings:      redactValidationIssues(r.Warnings),

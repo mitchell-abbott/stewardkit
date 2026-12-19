@@ -192,14 +192,14 @@ type deliveryJSONPayloadAlias DeliveryJSONPayload
 func (p DeliveryJSONPayload) redactedCopy() DeliveryJSONPayload {
 	return DeliveryJSONPayload{
 		OK:                p.OK,
-		Mode:              p.Mode,
+		Mode:              prescreens.RedactSecretsInText(p.Mode),
 		Repo:              prescreens.RedactSecretsInText(p.Repo),
 		GitToplevel:       prescreens.RedactSecretsInText(p.GitToplevel),
 		Branch:            prescreens.RedactSecretsInText(p.Branch),
 		BaseRef:           prescreens.RedactSecretsInText(p.BaseRef),
-		DeliveryMode:      p.DeliveryMode,
-		MergeStrategy:     p.MergeStrategy,
-		PushPolicy:        p.PushPolicy,
+		DeliveryMode:      prescreens.RedactSecretsInText(p.DeliveryMode),
+		MergeStrategy:     prescreens.RedactSecretsInText(p.MergeStrategy),
+		PushPolicy:        prescreens.RedactSecretsInText(p.PushPolicy),
 		Dirty:             p.Dirty,
 		DirtyFiles:        prescreens.RedactStringSlice(p.DirtyFiles),
 		PRNumber:          cloneIntPtr(p.PRNumber),

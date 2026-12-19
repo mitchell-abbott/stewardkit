@@ -62,6 +62,18 @@ type InstallAction struct {
 	Detail  string `json:"detail"`
 }
 
+// MarshalJSON serializes InstallAction with SetEscapeHTML(false) and mandatory
+// defense-in-depth secret redaction across Harness, Action, Target, and Detail.
+func (a InstallAction) MarshalJSON() ([]byte, error) {
+	type installActionAlias InstallAction
+	out := installActionAlias(a)
+	out.Harness = prescreens.RedactSecretsInText(out.Harness)
+	out.Action = prescreens.RedactSecretsInText(out.Action)
+	out.Target = prescreens.RedactSecretsInText(out.Target)
+	out.Detail = prescreens.RedactSecretsInText(out.Detail)
+	return prescreens.MarshalJSONNoEscape(out)
+}
+
 // SyncAction records one filesystem action taken (or planned under dry-run)
 // by UninstallRepo.
 type SyncAction struct {
@@ -70,12 +82,32 @@ type SyncAction struct {
 	ByteSize int    `json:"byte_size"`
 }
 
+// MarshalJSON serializes SyncAction with SetEscapeHTML(false) and mandatory
+// defense-in-depth secret redaction across RelPath and Action.
+func (a SyncAction) MarshalJSON() ([]byte, error) {
+	type syncActionAlias SyncAction
+	out := syncActionAlias(a)
+	out.RelPath = prescreens.RedactSecretsInText(out.RelPath)
+	out.Action = prescreens.RedactSecretsInText(out.Action)
+	return prescreens.MarshalJSONNoEscape(out)
+}
+
 // FileSyncResult records the sync status for a single managed repository file.
 type FileSyncResult struct {
 	RelPath   string `json:"path"`
 	Status    string `json:"action"` // "created", "updated", "unchanged", "drift", "error"
 	BytesSize int    `json:"byte_size"`
 	MaxBytes  int    `json:"-"`
+}
+
+// MarshalJSON serializes FileSyncResult with SetEscapeHTML(false) and mandatory
+// defense-in-depth secret redaction across RelPath and Status.
+func (r FileSyncResult) MarshalJSON() ([]byte, error) {
+	type fileSyncResultAlias FileSyncResult
+	out := fileSyncResultAlias(r)
+	out.RelPath = prescreens.RedactSecretsInText(out.RelPath)
+	out.Status = prescreens.RedactSecretsInText(out.Status)
+	return prescreens.MarshalJSONNoEscape(out)
 }
 
 // SyncReport aggregates results from SyncRepo or InitRepo.

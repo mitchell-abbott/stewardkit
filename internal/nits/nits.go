@@ -70,6 +70,8 @@ func (nf NitsFile) MarshalJSON() ([]byte, error) {
 		r.Location = prescreens.RedactSecretsInText(r.Location)
 		r.Note = prescreens.RedactSecretsInText(r.Note)
 		r.Issue = prescreens.RedactSecretsInText(r.Issue)
+		r.StatusBucket = prescreens.RedactSecretsInText(r.StatusBucket)
+		r.Fingerprint = prescreens.RedactSecretsInText(r.Fingerprint)
 		r.RawCells = prescreens.RedactStringSlice(r.RawCells)
 		rows[i] = r
 	}
@@ -83,7 +85,7 @@ func (nf NitsFile) MarshalJSON() ([]byte, error) {
 	out := alias{
 		Path:           prescreens.RedactSecretsInText(nf.Path),
 		RelPosix:       prescreens.RedactSecretsInText(nf.RelPosix),
-		Category:       nf.Category,
+		Category:       prescreens.RedactSecretsInText(nf.Category),
 		HasTable:       nf.HasTable,
 		PrefixLines:    prescreens.RedactStringSlice(nf.PrefixLines),
 		SuffixLines:    prescreens.RedactStringSlice(nf.SuffixLines),
@@ -153,19 +155,19 @@ type AddNitResult struct {
 func (r AddNitResult) MarshalJSON() ([]byte, error) {
 	type alias AddNitResult
 	out := alias{
-		Category:    r.Category,
+		Category:    prescreens.RedactSecretsInText(r.Category),
 		File:        prescreens.RedactSecretsInText(r.File),
 		Status:      prescreens.RedactSecretsInText(r.Status),
 		Issue:       prescreens.RedactSecretsInText(r.Issue),
 		Location:    prescreens.RedactSecretsInText(r.Location),
 		Note:        prescreens.RedactSecretsInText(r.Note),
-		Timestamp:   r.Timestamp,
+		Timestamp:   prescreens.RedactSecretsInText(r.Timestamp),
 		RenderedRow: prescreens.RedactSecretsInText(r.RenderedRow),
 		CreatedFile: r.CreatedFile,
 		Written:     r.Written,
 		DryRun:      r.DryRun,
-		Mode:        r.Mode,
-		StateMode:   r.StateMode,
+		Mode:        prescreens.RedactSecretsInText(r.Mode),
+		StateMode:   prescreens.RedactSecretsInText(r.StateMode),
 	}
 	return prescreens.MarshalJSONNoEscape(out)
 }
@@ -195,7 +197,8 @@ func (r ArchiveResult) MarshalJSON() ([]byte, error) {
 	type alias ArchiveResult
 	byCat := make(map[string]int, len(r.ByCategory))
 	for k, v := range r.ByCategory {
-		byCat[k] = v
+		rk := prescreens.RedactSecretsInText(k)
+		byCat[rk] += v
 	}
 	out := alias{
 		NitsDir:             prescreens.RedactSecretsInText(r.NitsDir),

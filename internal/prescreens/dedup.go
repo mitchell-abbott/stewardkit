@@ -180,11 +180,14 @@ type CloneCluster struct {
 }
 
 // MarshalJSON guarantees a non-nil Occurrences JSON array and applies mandatory
-// defense-in-depth secret redaction to every Occurrence Path and Snippet with
-// SetEscapeHTML(false) so direct JSON encoding never leaks secrets or emits null.
+// defense-in-depth secret redaction to CloneType, Partition, every Occurrence
+// Path, and Snippet with SetEscapeHTML(false) so direct JSON encoding never
+// leaks secrets or emits null.
 func (c CloneCluster) MarshalJSON() ([]byte, error) {
 	type cloneClusterAlias CloneCluster
 	out := cloneClusterAlias(c)
+	out.CloneType = RedactSecretsInText(out.CloneType)
+	out.Partition = RedactSecretsInText(out.Partition)
 	occs := make([]CloneOccurrence, len(c.Occurrences))
 	for i, occ := range c.Occurrences {
 		occ.Path = RedactSecretsInText(occ.Path)

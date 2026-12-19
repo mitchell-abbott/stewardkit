@@ -154,16 +154,16 @@ type FindingsActionResult struct {
 func (r FindingsActionResult) MarshalJSON() ([]byte, error) {
 	type alias FindingsActionResult
 	out := alias{
-		Action:           r.Action,
-		Mode:             r.Mode,
-		StateMode:        r.StateMode,
-		StorageMode:      r.StorageMode,
+		Action:           prescreens.RedactSecretsInText(r.Action),
+		Mode:             prescreens.RedactSecretsInText(r.Mode),
+		StateMode:        prescreens.RedactSecretsInText(r.StateMode),
+		StorageMode:      prescreens.RedactSecretsInText(r.StorageMode),
 		File:             prescreens.RedactSecretsInText(r.File),
 		ArchiveFile:      prescreens.RedactSecretsInText(r.ArchiveFile),
 		Branch:           prescreens.RedactSecretsInText(r.Branch),
 		FindingID:        prescreens.RedactSecretsInText(r.FindingID),
 		Status:           prescreens.RedactSecretsInText(r.Status),
-		Timestamp:        r.Timestamp,
+		Timestamp:        prescreens.RedactSecretsInText(r.Timestamp),
 		CreatedFile:      r.CreatedFile,
 		UpdatedExisting:  r.UpdatedExisting,
 		ArchivedCount:    r.ArchivedCount,

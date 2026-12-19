@@ -279,11 +279,11 @@ type RepoPolicyCues struct {
 // secret redaction applied.
 func (p RepoPolicyCues) RedactedCopy() RepoPolicyCues {
 	return RepoPolicyCues{
-		Mode:              p.Mode,
-		Profile:           p.Profile,
-		OrchestrationMode: p.OrchestrationMode,
+		Mode:              prescreens.RedactSecretsInText(p.Mode),
+		Profile:           prescreens.RedactSecretsInText(p.Profile),
+		OrchestrationMode: prescreens.RedactSecretsInText(p.OrchestrationMode),
 		DefaultBranch:     prescreens.RedactSecretsInText(p.DefaultBranch),
-		PushPolicy:        p.PushPolicy,
+		PushPolicy:        prescreens.RedactSecretsInText(p.PushPolicy),
 		TestCommand:       redactOptionalStringSlice(p.TestCommand),
 		ProtectedFiles:    redactOptionalStringSlice(p.ProtectedFiles),
 		RuleFiles:         redactOptionalStringSlice(p.RuleFiles),

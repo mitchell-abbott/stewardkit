@@ -87,12 +87,15 @@ type PrescreenFinding struct {
 	Snippet  string `json:"snippet"`
 }
 
-// MarshalJSON applies mandatory defense-in-depth secret redaction to Path, Summary, and Snippet
-// with SetEscapeHTML(false) so direct json.Marshal / Encoder callers cannot leak unredacted
-// secrets or HTML-escape '<', '>', or '&'.
+// MarshalJSON applies mandatory defense-in-depth secret redaction to all string
+// fields with SetEscapeHTML(false) so direct json.Marshal / Encoder callers
+// cannot leak unredacted secrets or HTML-escape '<', '>', or '&'.
 func (f PrescreenFinding) MarshalJSON() ([]byte, error) {
 	type prescreenFindingAlias PrescreenFinding
 	out := prescreenFindingAlias(f)
+	out.Category = RedactSecretsInText(out.Category)
+	out.RuleID = RedactSecretsInText(out.RuleID)
+	out.Severity = RedactSecretsInText(out.Severity)
 	out.Path = RedactSecretsInText(out.Path)
 	out.Summary = RedactSecretsInText(out.Summary)
 	out.Snippet = RedactSecretsInText(out.Snippet)
@@ -100,16 +103,16 @@ func (f PrescreenFinding) MarshalJSON() ([]byte, error) {
 }
 
 // ToDict returns a JSON-compatible map matching Python `_serialize_prescreen_finding` 1:1,
-// applying mandatory defense-in-depth secret redaction to path, summary, and snippet.
+// applying mandatory defense-in-depth secret redaction to all string fields.
 func (f PrescreenFinding) ToDict() map[string]any {
 	var lineVal any
 	if f.Line != nil {
 		lineVal = *f.Line
 	}
 	return map[string]any{
-		"category": f.Category,
-		"rule_id":  f.RuleID,
-		"severity": f.Severity,
+		"category": RedactSecretsInText(f.Category),
+		"rule_id":  RedactSecretsInText(f.RuleID),
+		"severity": RedactSecretsInText(f.Severity),
 		"path":     RedactSecretsInText(f.Path),
 		"line":     lineVal,
 		"summary":  RedactSecretsInText(f.Summary),
@@ -161,8 +164,8 @@ func RedactCheckResults(src []checks.CheckResult) []checks.CheckResult {
 }
 
 // RedactPrescreenFindings returns a newly allocated non-nil slice of PrescreenFinding
-// with deep-copied Line pointers and RedactSecretsInText applied to Path, Summary,
-// and Snippet without mutating src.
+// with deep-copied Line pointers and RedactSecretsInText applied to all string fields
+// without mutating src.
 func RedactPrescreenFindings(src []PrescreenFinding) []PrescreenFinding {
 	out := make([]PrescreenFinding, len(src))
 	for i, item := range src {
@@ -170,6 +173,9 @@ func RedactPrescreenFindings(src []PrescreenFinding) []PrescreenFinding {
 			ln := *item.Line
 			item.Line = &ln
 		}
+		item.Category = RedactSecretsInText(item.Category)
+		item.RuleID = RedactSecretsInText(item.RuleID)
+		item.Severity = RedactSecretsInText(item.Severity)
 		item.Path = RedactSecretsInText(item.Path)
 		item.Summary = RedactSecretsInText(item.Summary)
 		item.Snippet = RedactSecretsInText(item.Snippet)

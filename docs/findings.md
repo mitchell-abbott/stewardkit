@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/wave1-live-bugs-ast-fortress` | Dec 18, 2026, 6:24 PM CST | Round 2 fixes complete; pending pre-commit triage & fresh re-sweep | Round 4 post-CI Windows speedup (c3899cf: CheckFoldedGitBarGatesWithResolvedGit eliminating 6-7 redundant git spawns per PrepareSweep + parallel CLI mode subtests + collapsed-monorepo regression coverage) cleared Pre-Commit Fix-Verification Triage (PASS), Fresh Code Re-Review (0 findings), Fresh Security Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low), and Fresh Performance Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low). Ready to push and re-run 3-OS CI on PR #297. |
+| `feat/wave1-live-bugs-ast-fortress` | Dec 18, 2026, 6:24 PM CST | Round 3 class fix complete; pending pre-commit triage & fresh re-sweep | Round 4 post-CI Windows speedup (c3899cf: CheckFoldedGitBarGatesWithResolvedGit eliminating 6-7 redundant git spawns per PrepareSweep + parallel CLI mode subtests + collapsed-monorepo regression coverage) cleared Pre-Commit Fix-Verification Triage (PASS), Fresh Code Re-Review (0 findings), Fresh Security Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low), and Fresh Performance Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low). Ready to push and re-run 3-OS CI on PR #297. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -14,6 +14,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Step 2 — Round 1 Frozen Review Sweep & Round 2 Fixes (`Dec 17, 2026, 11:46 PM CST`):** Round 1 Performance Audit returned CLEAN (`0 Critical | 0 High | 0 Medium | 0 Low`), Code Review surfaced `3` kept findings, and Security Audit surfaced `5` kept findings, independently triaged and deduplicated to `7` total kept findings (`DG-R1-1`–`DG-R1-7`, all fixed in Round 2) plus `4` non-blocking nits logged under `docs/nits/{performance,wording,style}.md`.
 - **Step 3 — Round 2 Pre-Commit Triage & Fresh Frozen Re-Review Sweep (`Dec 18, 2026, 12:03 AM CST`):** Round 2 Pre-Commit Triage returned `READY TO COMMIT`; on frozen commit `671a6b7`, Fresh Code Re-Reviewer R2 returned `CLEAN — 0 Bar findings` and Fresh Independent Security Re-Auditor R2 returned `0/0/0/0` CLEAN (`0 Critical | 0 High | 0 Medium | 0 Low`; Round 1 Performance Audit `0/0/0/0` CLEAN carried forward), completing the branch sweep.
 - **Round 1 Frozen Sweep & Round 2 Class Fixes (Dec 18, 2026, 6:24 PM CST):** internal/nits/nits.go — Lossless round-trip of malformed/interleaved nits table rows across RenderNitsFile, AddNit, ArchiveNits, and SyncNitsGitHub (RawTableLines anchor preservation).
+- **Round 2 Frozen Re-Review & Round 3 Class Fix (Dec 18, 2026, 6:54 PM CST):** internal/detect/, internal/scaffoldci/, internal/installer/, internal/cli/ — Added non-mutating defense-in-depth secret redaction across detect, scaffoldci, installer, all registered report/payload MarshalJSON structs, and CLI human/JSON wrappers (fixing embedded MarshalJSON ok-field promotion on skills promote/cache), locked class-wide via blanket reflection secret-injection in AllJSONReportStructsEmitNonNilArraysAndNoHTMLEscape.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -35,6 +36,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `W1-R1-FC6` | Keep | Bug | Fixed in Round 2 | internal/cli/wave1_contracts_test.go — Assert specialist version/fingerprint freshness in TestLiveRepoSpecialistsValidAndFresh and fix - run:, flow permissions:, and github.head_ref parsing in TestRepoGitHubWorkflowsSecurityContract. |
 | `W1-R1-FC7` | Keep | Wrong docs | Fixed in Round 2 | docs/tests.md, docs/how-it-works.md — Sync TestSecurityAndGitInvariantsContract subtest names and broadened package scopes. |
 | `W1-R1-FC8` | Keep | Bug / Performance | Fixed in Round 2 | internal/findings/findings.go, internal/cli/security_invariants_contract_test.go — Linear-time single-pass splice in clearActiveBranchRows and sync.Once-cached read-only AST snapshot across contract tests. |
+| `W1-R2-FC1` | Keep | Safety bypass | Fixed in Round 3 | internal/detect/, internal/scaffoldci/, internal/installer/, internal/cli/ — Added non-mutating defense-in-depth secret redaction across detect, scaffoldci, installer, all registered report/payload MarshalJSON structs, and CLI human/JSON wrappers (fixing embedded MarshalJSON ok-field promotion on skills promote/cache), locked class-wide via blanket reflection secret-injection in AllJSONReportStructsEmitNonNilArraysAndNoHTMLEscape. |
 
 ## Completed Branches
 

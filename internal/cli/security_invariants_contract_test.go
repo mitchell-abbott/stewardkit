@@ -21,6 +21,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/delivery"
 	"github.com/mitchell-abbott/stewardkit/internal/detect"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
@@ -833,6 +834,92 @@ func populateHTMLSensitiveStrings(v reflect.Value, payload string, depth int) {
 	}
 }
 
+// populateSecretStrings recursively populates every exported JSON-serialized
+// string-bearing field on v (strings, named string types, *string, []string,
+// *[]string, structs, *Struct, []Struct, []*Struct, and map[string]T keys/values)
+// with token, avoiding infinite type recursion via the active ancestor set.
+// It returns true if at least one string-bearing field or map key was populated.
+func populateSecretStrings(v reflect.Value, token string, visiting map[reflect.Type]bool, depth int) bool {
+	if depth > 12 || !v.IsValid() || !v.CanSet() {
+		return false
+	}
+	t := v.Type()
+	switch v.Kind() {
+	case reflect.String:
+		v.SetString(token)
+		return true
+	case reflect.Struct:
+		if visiting[t] {
+			return false
+		}
+		visiting[t] = true
+		defer delete(visiting, t)
+		populated := false
+		for i := 0; i < v.NumField(); i++ {
+			sf := t.Field(i)
+			if !sf.IsExported() || sf.Tag.Get("json") == "-" {
+				continue
+			}
+			if populateSecretStrings(v.Field(i), token, visiting, depth+1) {
+				populated = true
+			}
+		}
+		return populated
+	case reflect.Pointer:
+		elemType := t.Elem()
+		if visiting[elemType] {
+			return false
+		}
+		p := reflect.New(elemType)
+		if populateSecretStrings(p.Elem(), token, visiting, depth+1) {
+			v.Set(p)
+			return true
+		}
+		return false
+	case reflect.Slice:
+		elemType := t.Elem()
+		if visiting[elemType] {
+			return false
+		}
+		s := reflect.MakeSlice(t, 1, 1)
+		if populateSecretStrings(s.Index(0), token, visiting, depth+1) {
+			v.Set(s)
+			return true
+		}
+		return false
+	case reflect.Array:
+		populated := false
+		for i := 0; i < v.Len(); i++ {
+			if populateSecretStrings(v.Index(i), token, visiting, depth+1) {
+				populated = true
+			}
+		}
+		return populated
+	case reflect.Map:
+		keyType := t.Key()
+		valType := t.Elem()
+		k := reflect.New(keyType).Elem()
+		keyPopulated := false
+		if keyType.Kind() == reflect.String {
+			k.SetString("k/" + token)
+			keyPopulated = true
+		}
+		val := reflect.New(valType).Elem()
+		valPopulated := false
+		if !visiting[valType] {
+			valPopulated = populateSecretStrings(val, token, visiting, depth+1)
+		}
+		if keyPopulated || valPopulated {
+			m := reflect.MakeMap(t)
+			m.SetMapIndex(k, val)
+			v.Set(m)
+			return true
+		}
+		return false
+	}
+	return false
+}
+
 func isPlusOneExpr(expr ast.Expr) bool {
 	switch e := expr.(type) {
 	case *ast.ParenExpr:
@@ -1161,6 +1248,8 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"checkbar.CheckBarReport", checkbar.CheckBarReport{}},
 			// checks
 			{"checks.CheckResult", checks.CheckResult{}},
+			// config
+			{"config.ConfigDict", config.ConfigDict{}},
 			// delivery
 			{"delivery.DeliveryCheckReport", delivery.DeliveryCheckReport{}},
 			{"delivery.DeliveryJSONPayload", delivery.DeliveryJSONPayload{}},
@@ -1168,6 +1257,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"delivery.CleanupReport", delivery.CleanupReport{}},
 			{"delivery.CleanupJSONPayload", delivery.CleanupJSONPayload{}},
 			// detect
+			{"detect.ExistingRuleFile", detect.ExistingRuleFile{}},
 			{"detect.Report", detect.Report{}},
 			{"detect.JSONPayload", detect.JSONPayload{}},
 			// doctor
@@ -1178,6 +1268,8 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"findings.FindingsListResult", findings.FindingsListResult{}},
 			{"findings.FindingsActionResult", findings.FindingsActionResult{}},
 			// installer
+			{"installer.InstallAction", installer.InstallAction{}},
+			{"installer.SyncAction", installer.SyncAction{}},
 			{"installer.FileSyncResult", installer.FileSyncResult{}},
 			// nits
 			{"nits.NitListItem", nits.NitListItem{}},
@@ -1194,6 +1286,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"prescreens.CloneOccurrence", prescreens.CloneOccurrence{}},
 			{"prescreens.CloneCluster", prescreens.CloneCluster{}},
 			// scaffoldci
+			{"scaffoldci.Action", scaffoldci.Action{}},
 			{"scaffoldci.Report", scaffoldci.Report{}},
 			// simplify
 			{"simplify.ComplexityHotspot", simplify.ComplexityHotspot{}},
@@ -1309,6 +1402,18 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 		}
 
 		const htmlPayload = "<script>&>"
+		// Realistic non-placeholder GitHub token (36 mixed alnum chars after ghp_).
+		const secretToken = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		if strings.Contains(prescreens.RedactSecretsInText(secretToken), secretToken) {
+			t.Fatalf("contract test bug: secretToken must be redacted by prescreens.RedactSecretsInText")
+		}
+		// Only checks.CheckResult is allowlisted from implementing json.Marshaler
+		// directly because prescreens imports checks (import cycle); all parent
+		// report structs redact []checks.CheckResult via prescreens.RedactCheckResults.
+		secretRedactionCycleAllowlist := map[string]bool{
+			"checks.CheckResult": true,
+		}
+		secretChecked := 0
 		for _, tc := range cases {
 			tc := tc
 			// 1. Zero-value marshaling via direct json.Marshal (which invokes MarshalJSON
@@ -1363,6 +1468,41 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 					break
 				}
 			}
+
+			// 3. Blanket reflection secret-injection check: every string-bearing
+			// report/payload/result struct (except cycle-allowlisted checks.CheckResult)
+			// must implement json.Marshaler and emit zero occurrences of the raw token.
+			secPtr := reflect.New(reflect.TypeOf(tc.zero))
+			hasStrings := populateSecretStrings(secPtr.Elem(), secretToken, map[reflect.Type]bool{}, 0)
+			if !hasStrings || secretRedactionCycleAllowlist[tc.name] {
+				continue
+			}
+			secretChecked++
+			secVal := secPtr.Elem().Interface()
+			marshaler, isMarshaler := secVal.(json.Marshaler)
+			if !isMarshaler {
+				t.Errorf("%s: string-bearing JSON struct must implement json.Marshaler with defense-in-depth secret redaction", tc.name)
+				continue
+			}
+			rawSec, err := marshaler.MarshalJSON()
+			if err != nil {
+				t.Errorf("%s: MarshalJSON(secret-populated) failed: %v", tc.name, err)
+				continue
+			}
+			if !json.Valid(rawSec) {
+				t.Errorf("%s: MarshalJSON(secret-populated) emitted invalid JSON: %s", tc.name, string(rawSec))
+				continue
+			}
+			secOut := string(rawSec)
+			if strings.Contains(secOut, secretToken) {
+				t.Errorf("%s: MarshalJSON(secret-populated) leaked raw secret token: %s", tc.name, secOut)
+			}
+			if !strings.Contains(secOut, "REDACTED") {
+				t.Errorf("%s: MarshalJSON(secret-populated) did not emit a redaction marker (expected populated string field to be redacted): %s", tc.name, secOut)
+			}
+		}
+		if secretChecked == 0 {
+			t.Fatal("expected blanket reflection secret-injection check to exercise string-bearing structs")
 		}
 	})
 

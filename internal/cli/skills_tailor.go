@@ -35,8 +35,14 @@ type tailorBriefJSONPayload struct {
 }
 
 type promoteTailoredJSONPayload struct {
-	OK bool `json:"ok"`
-	*skills.PromoteTailoredResult
+	OK           bool                   `json:"ok"`
+	Domain       string                 `json:"domain"`
+	SourcePath   string                 `json:"source_path"`
+	PromotedFrom string                 `json:"promoted_from"`
+	Target       string                 `json:"target"`
+	DryRun       bool                   `json:"dry_run"`
+	PromotedAt   string                 `json:"promoted_at"`
+	Actions      []skills.PromoteAction `json:"actions"`
 }
 
 type cacheListJSONPayload struct {
@@ -49,8 +55,11 @@ type cacheListJSONPayload struct {
 }
 
 type cacheCleanJSONPayload struct {
-	OK bool `json:"ok"`
-	*skills.TailorCacheCleanResult
+	OK             bool     `json:"ok"`
+	CacheDir       string   `json:"cache_dir"`
+	RemovedDomains []string `json:"removed_domains"`
+	KeptDomains    []string `json:"kept_domains"`
+	Skipped        []string `json:"skipped,omitempty"`
 }
 
 func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
@@ -136,18 +145,18 @@ func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
 			if common.asJSON {
 				return a.emitCommandJSON("skills tailor-brief", tailorBriefJSONPayload{
 					OK:            true,
-					Domain:        slug,
+					Domain:        prescreens.RedactSecretsInText(slug),
 					Kind:          bp.Kind,
 					Storage:       storageKind,
-					TargetPath:    targetPath,
-					OutPath:       writtenPath,
+					TargetPath:    prescreens.RedactSecretsInText(targetPath),
+					OutPath:       prescreens.RedactSecretsInText(writtenPath),
 					Fingerprint:   pkt.Fingerprint,
 					Context:       pkt,
 					Blueprint:     bp,
-					ChangedFiles:  changedFiles,
-					Task:          taskFlag,
-					BriefMarkdown: briefMD,
-					Warnings:      warnings,
+					ChangedFiles:  prescreens.RedactStringSlice(changedFiles),
+					Task:          prescreens.RedactSecretsInText(taskFlag),
+					BriefMarkdown: prescreens.RedactSecretsInText(briefMD),
+					Warnings:      prescreens.RedactStringSlice(warnings),
 				})
 			}
 
@@ -170,7 +179,7 @@ func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
 				return nil
 			}
 
-			if _, err := io.WriteString(a.Stdout, briefMD); err != nil {
+			if _, err := io.WriteString(a.Stdout, prescreens.RedactSecretsInText(briefMD)); err != nil {
 				return a.emitError("skills tailor-brief", err, false)
 			}
 			return nil
@@ -449,9 +458,16 @@ func (a *App) newSkillsPromoteCommand() *cobra.Command {
 			}
 
 			if common.asJSON {
+				redacted := res.RedactedCopy()
 				return a.emitCommandJSON("skills promote", promoteTailoredJSONPayload{
-					OK:                    true,
-					PromoteTailoredResult: res,
+					OK:           true,
+					Domain:       redacted.Domain,
+					SourcePath:   redacted.SourcePath,
+					PromotedFrom: redacted.PromotedFrom,
+					Target:       redacted.Target,
+					DryRun:       redacted.DryRun,
+					PromotedAt:   redacted.PromotedAt,
+					Actions:      redacted.Actions,
 				})
 			}
 
@@ -529,10 +545,10 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 		if common.asJSON {
 			return a.emitCommandJSON("skills cache list", cacheListJSONPayload{
 				OK:       true,
-				CacheDir: cacheDir,
-				RepoID:   pkt.RepoCacheID,
+				CacheDir: prescreens.RedactSecretsInText(cacheDir),
+				RepoID:   prescreens.RedactSecretsInText(pkt.RepoCacheID),
 				Skills:   records,
-				Warnings: warnings,
+				Warnings: prescreens.RedactStringSlice(warnings),
 				Counts:   counts,
 			})
 		}
@@ -644,9 +660,13 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 
 func (a *App) emitCacheCleanResult(command string, res *skills.TailorCacheCleanResult, removedDetail string, includeKept, asJSON bool) error {
 	if asJSON {
+		redacted := res.RedactedCopy()
 		return a.emitCommandJSON(command, cacheCleanJSONPayload{
-			OK:                     true,
-			TailorCacheCleanResult: res,
+			OK:             true,
+			CacheDir:       redacted.CacheDir,
+			RemovedDomains: redacted.RemovedDomains,
+			KeptDomains:    redacted.KeptDomains,
+			Skipped:        redacted.Skipped,
 		})
 	}
 	extraCap := len(res.RemovedDomains) + len(res.Skipped) + 1

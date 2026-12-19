@@ -235,7 +235,7 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 				missingByFile := redactMissingByFile(testparity.GroupMissingTestsByFile(report))
 				stubs := prescreens.RedactSecretsInText(testparity.RenderMissingTestStubsFromGroups(missingByFile))
 				if stubs != "" {
-					fmt.Fprint(a.Stdout, sanitizeMultilineTerminalText(stubs))
+					fmt.Fprint(a.Stdout, prescreens.RedactSecretsInText(sanitizeMultilineTerminalText(stubs)))
 					if len(redacted.ParseErrors) > 0 || len(redacted.DocReaders) > 0 {
 						errSummary := sanitizeTerminalText(fmt.Sprintf(
 							"check-tests --scaffold completed with errors: parse_errors=%d doc_readers=%d",

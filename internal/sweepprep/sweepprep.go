@@ -420,7 +420,7 @@ func (p SweepPrepJSONPayload) redactedCopy() SweepPrepJSONPayload {
 	revOut := make([]ChangedFileJSON, len(p.ReviewableFiles))
 	for i, cf := range p.ReviewableFiles {
 		revOut[i] = ChangedFileJSON{
-			Status:  cf.Status,
+			Status:  prescreens.RedactSecretsInText(cf.Status),
 			Path:    prescreens.RedactSecretsInText(cf.Path),
 			OldPath: prescreens.RedactStringPtr(cf.OldPath),
 		}
@@ -428,7 +428,7 @@ func (p SweepPrepJSONPayload) redactedCopy() SweepPrepJSONPayload {
 	exOut := make([]ChangedFileJSON, len(p.ExemptFiles))
 	for i, cf := range p.ExemptFiles {
 		exOut[i] = ChangedFileJSON{
-			Status:  cf.Status,
+			Status:  prescreens.RedactSecretsInText(cf.Status),
 			Path:    prescreens.RedactSecretsInText(cf.Path),
 			OldPath: prescreens.RedactStringPtr(cf.OldPath),
 		}
@@ -438,13 +438,23 @@ func (p SweepPrepJSONPayload) redactedCopy() SweepPrepJSONPayload {
 	for i, ref := range p.InteractionRefs {
 		refsOut[i] = InteractionRef{
 			Query:     prescreens.RedactSecretsInText(ref.Query),
-			Source:    ref.Source,
+			Source:    prescreens.RedactSecretsInText(ref.Source),
 			Matches:   prescreens.RedactStringSlice(ref.Matches),
 			Truncated: ref.Truncated,
 			TimedOut:  ref.TimedOut,
 		}
 	}
 
+	var routingOut *skills.DiffSkillRoutingJSON
+	if p.SpecialistRouting != nil {
+		rc := p.SpecialistRouting.RedactedCopy()
+		routingOut = &rc
+	}
+	var liveCtxOut *skills.RepoContextPacket
+	if p.LiveRepoContext != nil {
+		lc := p.LiveRepoContext.RedactedCopy()
+		liveCtxOut = &lc
+	}
 	var simplifyScopePathsOut *[]string
 	if p.SimplifyScopePaths != nil {
 		sp := prescreens.RedactStringSlice(*p.SimplifyScopePaths)
@@ -463,8 +473,8 @@ func (p SweepPrepJSONPayload) redactedCopy() SweepPrepJSONPayload {
 
 	return SweepPrepJSONPayload{
 		OK:                       p.OK,
-		Mode:                     p.Mode,
-		OrchestrationMode:        p.OrchestrationMode,
+		Mode:                     prescreens.RedactSecretsInText(p.Mode),
+		OrchestrationMode:        prescreens.RedactSecretsInText(p.OrchestrationMode),
 		Repo:                     prescreens.RedactSecretsInText(p.Repo),
 		GitToplevel:              prescreens.RedactSecretsInText(p.GitToplevel),
 		Branch:                   prescreens.RedactSecretsInText(p.Branch),
@@ -490,8 +500,8 @@ func (p SweepPrepJSONPayload) redactedCopy() SweepPrepJSONPayload {
 		PerformanceDomains:       prescreens.RedactStringSlice(p.PerformanceDomains),
 		PerformanceTriggers:      clonePerformanceTriggers(p.PerformanceTriggers),
 		InteractionRefs:          refsOut,
-		SpecialistRouting:        p.SpecialistRouting,
-		LiveRepoContext:          p.LiveRepoContext,
+		SpecialistRouting:        routingOut,
+		LiveRepoContext:          liveCtxOut,
 		TestResult:               redactTestRunResult(p.TestResult),
 		PrescreenFindings:        prescreens.RedactPrescreenFindings(p.PrescreenFindings),
 		ZeroChangeExit:           p.ZeroChangeExit,
@@ -622,7 +632,7 @@ func cloneAndRedactPriorFindings(src *PreCommitPriorFindings) *PreCommitPriorFin
 	}
 	return &PreCommitPriorFindings{
 		Exists:                  src.Exists,
-		StorageMode:             src.StorageMode,
+		StorageMode:             prescreens.RedactSecretsInText(src.StorageMode),
 		File:                    prescreens.RedactSecretsInText(src.File),
 		OpenCount:               src.OpenCount,
 		ClosedCount:             src.ClosedCount,
@@ -652,7 +662,7 @@ func cloneSecurityTriggers(src []skills.SecurityTrigger) []skills.SecurityTrigge
 	out := make([]skills.SecurityTrigger, len(src))
 	for i, t := range src {
 		out[i] = skills.SecurityTrigger{
-			Category: t.Category,
+			Category: prescreens.RedactSecretsInText(t.Category),
 			Path:     prescreens.RedactSecretsInText(t.Path),
 			Reasons:  prescreens.RedactStringSlice(t.Reasons),
 		}
@@ -664,7 +674,7 @@ func clonePerformanceTriggers(src []skills.PerformanceTrigger) []skills.Performa
 	out := make([]skills.PerformanceTrigger, len(src))
 	for i, t := range src {
 		out[i] = skills.PerformanceTrigger{
-			Category: t.Category,
+			Category: prescreens.RedactSecretsInText(t.Category),
 			Path:     prescreens.RedactSecretsInText(t.Path),
 			Reasons:  prescreens.RedactStringSlice(t.Reasons),
 		}

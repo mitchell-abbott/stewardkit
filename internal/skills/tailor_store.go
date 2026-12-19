@@ -134,9 +134,9 @@ func (r TailoredSkillRecord) RedactedCopy() TailoredSkillRecord {
 	return TailoredSkillRecord{
 		Domain:    prescreens.RedactSecretsInText(r.Domain),
 		Path:      prescreens.RedactSecretsInText(r.Path),
-		Storage:   r.Storage,
+		Storage:   TailoredStorageKind(prescreens.RedactSecretsInText(string(r.Storage))),
 		Meta:      r.Meta.RedactedCopy(),
-		Freshness: r.Freshness,
+		Freshness: TailoredFreshness(prescreens.RedactSecretsInText(string(r.Freshness))),
 		Reason:    prescreens.RedactSecretsInText(r.Reason),
 	}
 }
@@ -185,10 +185,10 @@ func (r TailoredSkillValidationRecord) RedactedCopy() TailoredSkillValidationRec
 	return TailoredSkillValidationRecord{
 		Domain:    prescreens.RedactSecretsInText(r.Domain),
 		Path:      prescreens.RedactSecretsInText(r.Path),
-		Storage:   r.Storage,
+		Storage:   TailoredStorageKind(prescreens.RedactSecretsInText(string(r.Storage))),
 		Meta:      r.Meta.RedactedCopy(),
 		Valid:     r.Valid,
-		Freshness: r.Freshness,
+		Freshness: TailoredFreshness(prescreens.RedactSecretsInText(string(r.Freshness))),
 		Reason:    prescreens.RedactSecretsInText(r.Reason),
 		Errors:    redactValidationIssues(r.Errors),
 		Warnings:  redactValidationIssues(r.Warnings),

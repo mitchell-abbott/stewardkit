@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 type nitsAddJSONPayload struct {
@@ -204,19 +205,19 @@ func (a *App) newNitsAddCommand() *cobra.Command {
 				func(res *nits.AddNitResult) any {
 					return nitsAddJSONPayload{
 						OK:          true,
-						Category:    res.Category,
-						File:        res.File,
-						Status:      res.Status,
-						Issue:       res.Issue,
-						Location:    res.Location,
-						Note:        res.Note,
-						Timestamp:   res.Timestamp,
-						RenderedRow: res.RenderedRow,
+						Category:    prescreens.RedactSecretsInText(res.Category),
+						File:        prescreens.RedactSecretsInText(res.File),
+						Status:      prescreens.RedactSecretsInText(res.Status),
+						Issue:       prescreens.RedactSecretsInText(res.Issue),
+						Location:    prescreens.RedactSecretsInText(res.Location),
+						Note:        prescreens.RedactSecretsInText(res.Note),
+						Timestamp:   prescreens.RedactSecretsInText(res.Timestamp),
+						RenderedRow: prescreens.RedactSecretsInText(res.RenderedRow),
 						CreatedFile: res.CreatedFile,
 						Written:     res.Written,
 						DryRun:      res.DryRun,
-						Mode:        res.Mode,
-						StateMode:   res.StateMode,
+						Mode:        prescreens.RedactSecretsInText(res.Mode),
+						StateMode:   prescreens.RedactSecretsInText(res.StateMode),
 					}
 				},
 				func(res *nits.AddNitResult) [][3]string {
@@ -262,19 +263,19 @@ func (a *App) newNitsArchiveCommand() *cobra.Command {
 					})
 				},
 				func(res *nits.ArchiveResult) any {
-					byCategory := res.ByCategory
-					if byCategory == nil {
-						byCategory = map[string]int{}
+					byCategory := make(map[string]int, len(res.ByCategory))
+					for k, v := range res.ByCategory {
+						byCategory[prescreens.RedactSecretsInText(k)] += v
 					}
 					return nitsArchiveJSONPayload{
 						OK:                  true,
-						NitsDir:             res.NitsDir,
+						NitsDir:             prescreens.RedactSecretsInText(res.NitsDir),
 						DryRun:              res.DryRun,
 						ArchivedCount:       res.ArchivedCount,
 						DeduplicatedCount:   res.DeduplicatedCount,
 						OpenRemaining:       res.OpenRemaining,
-						FilesUpdated:        nonNilStrings(res.FilesUpdated),
-						ArchiveFilesUpdated: nonNilStrings(res.ArchiveFilesUpdated),
+						FilesUpdated:        prescreens.RedactStringSlice(res.FilesUpdated),
+						ArchiveFilesUpdated: prescreens.RedactStringSlice(res.ArchiveFilesUpdated),
 						ByCategory:          byCategory,
 					}
 				},
@@ -350,18 +351,18 @@ func (a *App) newNitsSyncGitHubCommand() *cobra.Command {
 				func(res *nits.SyncGitHubResult) any {
 					return nitsSyncGitHubJSONPayload{
 						OK:                    true,
-						GitHubRepo:            res.GitHubRepo,
-						NitsDir:               res.NitsDir,
+						GitHubRepo:            prescreens.RedactSecretsInText(res.GitHubRepo),
+						NitsDir:               prescreens.RedactSecretsInText(res.NitsDir),
 						DryRun:                res.DryRun,
 						NoWrite:               res.NoWrite,
-						LabelsEnsured:         nonNilStrings(res.LabelsEnsured),
-						Created:               nonNilStrings(res.Created),
-						Linked:                nonNilStrings(res.Linked),
-						Closed:                nonNilStrings(res.Closed),
+						LabelsEnsured:         prescreens.RedactStringSlice(res.LabelsEnsured),
+						Created:               prescreens.RedactStringSlice(res.Created),
+						Linked:                prescreens.RedactStringSlice(res.Linked),
+						Closed:                prescreens.RedactStringSlice(res.Closed),
 						Unchanged:             res.Unchanged,
 						SkippedUnlinkedClosed: res.SkippedUnlinkedClosed,
-						StateMismatches:       nonNilStrings(res.StateMismatches),
-						FilesUpdated:          nonNilStrings(res.FilesUpdated),
+						StateMismatches:       prescreens.RedactStringSlice(res.StateMismatches),
+						FilesUpdated:          prescreens.RedactStringSlice(res.FilesUpdated),
 					}
 				},
 				func(res *nits.SyncGitHubResult) [][3]string {
@@ -432,9 +433,14 @@ func (a *App) newNitsListCommand() *cobra.Command {
 					})
 				},
 				func(res *nits.NitsListResult) any {
-					byCategory := res.ByCategory
-					if byCategory == nil {
-						byCategory = map[string]nits.CategoryCount{}
+					byCategory := make(map[string]nits.CategoryCount, len(res.ByCategory))
+					for k, v := range res.ByCategory {
+						rk := prescreens.RedactSecretsInText(k)
+						agg := byCategory[rk]
+						agg.Open += v.Open
+						agg.Resolved += v.Resolved
+						agg.Total += v.Total
+						byCategory[rk] = agg
 					}
 					items := res.Items
 					if items == nil {
@@ -442,12 +448,12 @@ func (a *App) newNitsListCommand() *cobra.Command {
 					}
 					return nitsListJSONPayload{
 						OK:             true,
-						Mode:           res.Mode,
-						StateMode:      res.StateMode,
-						NitsDir:        res.NitsDir,
+						Mode:           prescreens.RedactSecretsInText(res.Mode),
+						StateMode:      prescreens.RedactSecretsInText(res.StateMode),
+						NitsDir:        prescreens.RedactSecretsInText(res.NitsDir),
 						Exists:         res.Exists,
-						StatusFilter:   res.StatusFilter,
-						CategoryFilter: res.CategoryFilter,
+						StatusFilter:   prescreens.RedactSecretsInText(res.StatusFilter),
+						CategoryFilter: prescreens.RedactSecretsInText(res.CategoryFilter),
 						IncludeArchive: res.IncludeArchive,
 						TotalCount:     res.TotalCount,
 						OpenCount:      res.OpenCount,

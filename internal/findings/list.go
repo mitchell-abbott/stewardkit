@@ -73,13 +73,13 @@ func (r FindingsListResult) MarshalJSON() ([]byte, error) {
 	items := make([]FindingItem, len(r.Items))
 	copy(items, r.Items)
 	out := alias{
-		Mode:                      r.Mode,
-		StateMode:                 r.StateMode,
-		StorageMode:               r.StorageMode,
+		Mode:                      prescreens.RedactSecretsInText(r.Mode),
+		StateMode:                 prescreens.RedactSecretsInText(r.StateMode),
+		StorageMode:               prescreens.RedactSecretsInText(r.StorageMode),
 		File:                      prescreens.RedactSecretsInText(r.File),
 		Branch:                    prescreens.RedactSecretsInText(r.Branch),
 		Exists:                    r.Exists,
-		StatusFilter:              r.StatusFilter,
+		StatusFilter:              prescreens.RedactSecretsInText(r.StatusFilter),
 		TotalCount:                r.TotalCount,
 		OpenCount:                 r.OpenCount,
 		ClosedCount:               r.ClosedCount,

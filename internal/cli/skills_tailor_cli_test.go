@@ -434,6 +434,13 @@ func TestSkillsPromoteCLI(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("promote dry-run --json failed (code=%d): out=%s err=%s", code, dryJSON, errOut)
 	}
+	var dryEnv map[string]any
+	if err := json.Unmarshal([]byte(dryJSON), &dryEnv); err != nil {
+		t.Fatalf("invalid promote JSON envelope: %v\n%s", err, dryJSON)
+	}
+	if dryEnv["ok"] != true {
+		t.Fatalf("promote --json missing ok=true envelope field: %s", dryJSON)
+	}
 	var dryRes skills.PromoteTailoredResult
 	if err := json.Unmarshal([]byte(dryJSON), &dryRes); err != nil {
 		t.Fatalf("invalid promote JSON: %v\n%s", err, dryJSON)
@@ -606,6 +613,13 @@ func TestSkillsCacheCLI(t *testing.T) {
 	code, pruneJSON, errOut := runCLI(t, nil, "skills", "cache", "prune", "--repo", repo, "--cache-dir", cacheBase, "--json")
 	if code != 0 {
 		t.Fatalf("skills cache prune failed (code=%d): out=%s err=%s", code, pruneJSON, errOut)
+	}
+	var pruneEnv map[string]any
+	if err := json.Unmarshal([]byte(pruneJSON), &pruneEnv); err != nil {
+		t.Fatalf("invalid prune JSON envelope: %v\n%s", err, pruneJSON)
+	}
+	if pruneEnv["ok"] != true {
+		t.Fatalf("skills cache prune --json missing ok=true envelope field: %s", pruneJSON)
 	}
 	var pruneRes skills.TailorCacheCleanResult
 	if err := json.Unmarshal([]byte(pruneJSON), &pruneRes); err != nil {

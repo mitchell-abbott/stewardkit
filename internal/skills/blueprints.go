@@ -78,7 +78,7 @@ func (b DomainBlueprint) MarshalJSON() ([]byte, error) {
 	return prescreens.MarshalJSONNoEscape(domainBlueprintAlias{
 		Domain:             prescreens.RedactSecretsInText(b.Domain),
 		Title:              prescreens.RedactSecretsInText(b.Title),
-		Kind:               b.Kind,
+		Kind:               DomainKind(prescreens.RedactSecretsInText(string(b.Kind))),
 		Mission:            prescreens.RedactSecretsInText(b.Mission),
 		CoreMethodology:    prescreens.RedactStringSlice(b.CoreMethodology),
 		FailureModes:       prescreens.RedactStringSlice(b.FailureModes),

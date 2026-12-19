@@ -70,7 +70,7 @@ func (a *App) newInstallGlobalCommand() *cobra.Command {
 				}
 				return a.emitCommandJSON("install-global", installGlobalJSONPayload{
 					OK:        true,
-					Mode:      mode,
+					Mode:      prescreens.RedactSecretsInText(mode),
 					DryRun:    dryRun,
 					Uninstall: uninstall,
 					Actions:   actions,

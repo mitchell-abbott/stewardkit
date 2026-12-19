@@ -143,6 +143,7 @@ func (r *TestParityReport) RedactedCopy() TestParityReport {
 		dr.File = prescreens.RedactSecretsInText(dr.File)
 		dr.TestName = prescreens.RedactSecretsInText(dr.TestName)
 		dr.DocRef = prescreens.RedactSecretsInText(dr.DocRef)
+		dr.Language = prescreens.RedactSecretsInText(dr.Language)
 		docReadersOut[i] = dr
 	}
 

@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 type findingsJSONPayload struct {
@@ -56,24 +57,24 @@ func (a *App) emitFindingsResult(command string, res *findings.FindingsActionRes
 	if asJSON {
 		payload := findingsJSONPayload{
 			OK:               true,
-			Action:           res.Action,
-			Mode:             res.Mode,
-			StateMode:        res.StateMode,
-			StorageMode:      res.StorageMode,
-			File:             res.File,
-			ArchiveFile:      res.ArchiveFile,
-			Branch:           res.Branch,
-			FindingID:        res.FindingID,
-			Status:           res.Status,
-			Timestamp:        res.Timestamp,
+			Action:           prescreens.RedactSecretsInText(res.Action),
+			Mode:             prescreens.RedactSecretsInText(res.Mode),
+			StateMode:        prescreens.RedactSecretsInText(res.StateMode),
+			StorageMode:      prescreens.RedactSecretsInText(res.StorageMode),
+			File:             prescreens.RedactSecretsInText(res.File),
+			ArchiveFile:      prescreens.RedactSecretsInText(res.ArchiveFile),
+			Branch:           prescreens.RedactSecretsInText(res.Branch),
+			FindingID:        prescreens.RedactSecretsInText(res.FindingID),
+			Status:           prescreens.RedactSecretsInText(res.Status),
+			Timestamp:        prescreens.RedactSecretsInText(res.Timestamp),
 			CreatedFile:      res.CreatedFile,
 			UpdatedExisting:  res.UpdatedExisting,
 			ArchivedCount:    res.ArchivedCount,
 			Deleted:          res.Deleted,
 			Written:          res.Written,
 			DryRun:           res.DryRun,
-			RenderedMarkdown: res.RenderedMarkdown,
-			Detail:           res.Detail,
+			RenderedMarkdown: prescreens.RedactSecretsInText(res.RenderedMarkdown),
+			Detail:           prescreens.RedactSecretsInText(res.Detail),
 		}
 		return a.emitCommandJSON(command, payload)
 	}
@@ -85,7 +86,7 @@ func (a *App) emitFindingsResult(command string, res *findings.FindingsActionRes
 		}
 		printTable(a.Stdout, [][3]string{{"INFO", command, detail}})
 		if res.RenderedMarkdown != "" {
-			fmt.Fprintln(a.Stdout, sanitizeMultilineTerminalText(res.RenderedMarkdown))
+			fmt.Fprintln(a.Stdout, prescreens.RedactSecretsInText(sanitizeMultilineTerminalText(prescreens.RedactSecretsInText(res.RenderedMarkdown))))
 		}
 		return nil
 	}
@@ -316,13 +317,13 @@ func (a *App) newFindingsListCommand() *cobra.Command {
 				}
 				return a.emitCommandJSON("findings list", findingsListJSONPayload{
 					OK:                        true,
-					Mode:                      res.Mode,
-					StateMode:                 res.StateMode,
-					StorageMode:               res.StorageMode,
-					File:                      res.File,
-					Branch:                    res.Branch,
+					Mode:                      prescreens.RedactSecretsInText(res.Mode),
+					StateMode:                 prescreens.RedactSecretsInText(res.StateMode),
+					StorageMode:               prescreens.RedactSecretsInText(res.StorageMode),
+					File:                      prescreens.RedactSecretsInText(res.File),
+					Branch:                    prescreens.RedactSecretsInText(res.Branch),
 					Exists:                    res.Exists,
-					StatusFilter:              res.StatusFilter,
+					StatusFilter:              prescreens.RedactSecretsInText(res.StatusFilter),
 					TotalCount:                res.TotalCount,
 					OpenCount:                 res.OpenCount,
 					ClosedCount:               res.ClosedCount,
@@ -330,7 +331,7 @@ func (a *App) newFindingsListCommand() *cobra.Command {
 					OpenFollowupCount:         res.OpenFollowupCount,
 					MaxFollowupsBeforeCheckin: res.MaxFollowupsBeforeCheckin,
 					FollowupCheckinRequired:   res.FollowupCheckinRequired,
-					MissingDropReasons:        nonNilStrings(res.MissingDropReasons),
+					MissingDropReasons:        prescreens.RedactStringSlice(res.MissingDropReasons),
 					Items:                     items,
 				})
 			}

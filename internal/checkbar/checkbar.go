@@ -178,6 +178,7 @@ func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 		dr.File = prescreens.RedactSecretsInText(dr.File)
 		dr.TestName = prescreens.RedactSecretsInText(dr.TestName)
 		dr.DocRef = prescreens.RedactSecretsInText(dr.DocRef)
+		dr.Language = prescreens.RedactSecretsInText(dr.Language)
 		docReadersOut[i] = dr
 	}
 
@@ -213,7 +214,7 @@ func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 
 	return CheckBarReport{
 		OK:                                r.OK,
-		Mode:                              r.Mode,
+		Mode:                              prescreens.RedactSecretsInText(r.Mode),
 		RepoRoot:                          prescreens.RedactSecretsInText(r.RepoRoot),
 		BaseRef:                           baseRefCopy,
 		AllowProtected:                    r.AllowProtected,

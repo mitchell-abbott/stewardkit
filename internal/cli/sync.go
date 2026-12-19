@@ -7,6 +7,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 type syncActionJSON struct {
@@ -33,8 +34,8 @@ func toSyncActionJSON(results []installer.FileSyncResult) []syncActionJSON {
 	actions := make([]syncActionJSON, len(results))
 	for i, res := range results {
 		actions[i] = syncActionJSON{
-			Path:     res.RelPath,
-			Action:   res.Status,
+			Path:     prescreens.RedactSecretsInText(res.RelPath),
+			Action:   prescreens.RedactSecretsInText(res.Status),
 			ByteSize: res.BytesSize,
 		}
 	}
@@ -86,22 +87,22 @@ func (a *App) newSyncCommand() *cobra.Command {
 			if common.asJSON {
 				payload := syncJSONPayload{
 					OK:      report.OK(),
-					Repo:    repo,
+					Repo:    prescreens.RedactSecretsInText(repo),
 					Check:   check,
 					DryRun:  common.dryRun,
 					Actions: toSyncActionJSON(report.Results),
-					Errors:  nonNilStrings(report.Errors),
+					Errors:  prescreens.RedactStringSlice(report.Errors),
 				}
 				if report.HarnessesBackfill != nil {
-					payload.HarnessesBackfill = report.HarnessesBackfill
-					detail := report.HarnessesBackfillDetail
+					payload.HarnessesBackfill = prescreens.RedactStringPtr(report.HarnessesBackfill)
+					detail := prescreens.RedactSecretsInText(report.HarnessesBackfillDetail)
 					payload.HarnessesBackfillDetail = &detail
 				}
 				if report.ConfigBackfill != nil {
-					payload.ConfigBackfill = report.ConfigBackfill
-					detail := report.ConfigBackfillDetail
+					payload.ConfigBackfill = prescreens.RedactStringPtr(report.ConfigBackfill)
+					detail := prescreens.RedactSecretsInText(report.ConfigBackfillDetail)
 					payload.ConfigBackfillDetail = &detail
-					changes := nonNilStrings(report.ConfigBackfillChanges)
+					changes := prescreens.RedactStringSlice(report.ConfigBackfillChanges)
 					payload.ConfigBackfillChanges = &changes
 				}
 				return a.emitCommandJSONStatus("sync", payload, report.OK())

@@ -60,9 +60,9 @@ func (i CleanupItem) MarshalJSON() ([]byte, error) {
 	type alias CleanupItem
 	out := alias{
 		Path:   prescreens.RedactSecretsInText(i.Path),
-		Scope:  i.Scope,
-		Kind:   i.Kind,
-		Action: i.Action,
+		Scope:  prescreens.RedactSecretsInText(i.Scope),
+		Kind:   prescreens.RedactSecretsInText(i.Kind),
+		Action: prescreens.RedactSecretsInText(i.Action),
 		Detail: prescreens.RedactSecretsInText(i.Detail),
 	}
 	return prescreens.MarshalJSONNoEscape(out)
@@ -97,6 +97,9 @@ func (p CleanupJSONPayload) redactedCopy() CleanupJSONPayload {
 	items := make([]CleanupItem, len(p.Items))
 	for i, item := range p.Items {
 		item.Path = prescreens.RedactSecretsInText(item.Path)
+		item.Scope = prescreens.RedactSecretsInText(item.Scope)
+		item.Kind = prescreens.RedactSecretsInText(item.Kind)
+		item.Action = prescreens.RedactSecretsInText(item.Action)
 		item.Detail = prescreens.RedactSecretsInText(item.Detail)
 		items[i] = item
 	}
