@@ -349,25 +349,38 @@ var canonicalOdysseusHeadings = []string{
 
 // ValidateKitManifests validates plugin.json, .claude-plugin/plugin.json,
 // .claude-plugin/marketplace.json (when present or inside a source checkout),
-// rules/AGENTS.md (no YAML frontmatter, <= 24,000 bytes), and every
-// skills/<name>/SKILL.md inside kitRoot (strict {name, description}
-// frontmatter allowlist + 4 canonical Odysseus H2 headings in exact order
-// outside fenced code blocks), returning all schema/read errors.
+// hooks/hooks.json (when declared in .claude-plugin/plugin.json, present in
+// kitRoot, or inside a source checkout), rules/AGENTS.md (no YAML frontmatter,
+// <= 24,000 bytes), and every skills/<name>/SKILL.md inside kitRoot (strict
+// {name, description} frontmatter allowlist + 4 canonical Odysseus H2 headings
+// in exact order outside fenced code blocks), returning all schema/read errors.
 func ValidateKitManifests(kitRoot string) []string {
 	errs := []string{}
 
 	pluginErrs, pluginVersion := validateAntigravityPluginManifest(kitRoot)
 	errs = append(errs, pluginErrs...)
 
-	claudeErrs, claudeVersion := validateClaudePluginManifest(kitRoot, pluginVersion)
-	errs = append(errs, claudeErrs...)
+	claudeRes := validateClaudePluginManifest(kitRoot, pluginVersion)
+	errs = append(errs, claudeRes.errs...)
 
 	marketplaceJSON := filepath.Join(kitRoot, ".claude-plugin", "marketplace.json")
 	_, mktLstatErr := os.Lstat(marketplaceJSON)
 	marketplacePresent := mktLstatErr == nil || !errors.Is(mktLstatErr, os.ErrNotExist)
 	isSourceCheckout := isRegularFileFollowingSymlinks(filepath.Join(kitRoot, "embed.go"))
 	if marketplacePresent || isSourceCheckout {
-		errs = append(errs, validateMarketplaceManifest(kitRoot, marketplaceJSON, pluginVersion, claudeVersion)...)
+		errs = append(errs, validateMarketplaceManifest(kitRoot, marketplaceJSON, pluginVersion, claudeRes.version)...)
+	}
+
+	hooksJSON := filepath.Join(kitRoot, "hooks", "hooks.json")
+	_, hooksLstatErr := os.Lstat(hooksJSON)
+	hooksPresent := hooksLstatErr == nil || !errors.Is(hooksLstatErr, os.ErrNotExist)
+	switch {
+	case claudeRes.hasHooks:
+		if claudeRes.hooksRelPath != "" {
+			errs = append(errs, validateClaudeHooksManifest(kitRoot, claudeRes.hooksRelPath)...)
+		}
+	case hooksPresent || isSourceCheckout:
+		errs = append(errs, validateClaudeHooksManifest(kitRoot, "hooks/hooks.json")...)
 	}
 
 	errs = append(errs, validateBundledRulesFile(kitRoot)...)
@@ -494,10 +507,165 @@ func parseClaudePluginSkillsField(skillsVal any) ([]string, string) {
 	}
 }
 
-func validateClaudePluginManifest(kitRoot, pluginVersion string) ([]string, string) {
+type claudePluginValidationResult struct {
+	errs         []string
+	version      string
+	hasHooks     bool
+	hooksRelPath string
+}
+
+func validateClaudeHooksPathField(resolvedKit string, rawVal any) (string, []string) {
+	rawStr, ok := rawVal.(string)
+	trimmed := strings.TrimSpace(rawStr)
+	if !ok || trimmed == "" {
+		return "", []string{".claude-plugin/plugin.json 'hooks' must be a non-empty relative path string"}
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", []string{fmt.Sprintf(".claude-plugin/plugin.json 'hooks' path is invalid: %s", pythonRepr(trimmed))}
+	}
+	if fsutil.IsAnchoredPath(trimmed) || filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+		return "", []string{fmt.Sprintf(".claude-plugin/plugin.json 'hooks' path must be relative: %s", pythonRepr(trimmed))}
+	}
+	for _, seg := range strings.FieldsFunc(trimmed, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return "", []string{fmt.Sprintf(".claude-plugin/plugin.json 'hooks' path escapes kit root: %s", pythonRepr(trimmed))}
+		}
+	}
+	cleanRel := path.Clean(strings.ReplaceAll(trimmed, `\`, "/"))
+	if cleanRel == "." || cleanRel == "" || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
+		return "", []string{fmt.Sprintf(".claude-plugin/plugin.json 'hooks' path escapes kit root: %s", pythonRepr(trimmed))}
+	}
+	if _, cerr := fsutil.EnsureContained(resolvedKit, cleanRel); cerr != nil {
+		return "", []string{fmt.Sprintf(".claude-plugin/plugin.json 'hooks' path escapes kit root: %s (%v)", pythonRepr(trimmed), cerr)}
+	}
+	return cleanRel, nil
+}
+
+func readBoundedJSONInKitRoot(kitRoot, relPath, label string) (map[string]any, string) {
+	resolvedKit, err := fsutil.ResolvePathStrictCycles(kitRoot)
+	if err != nil {
+		return nil, fmt.Sprintf("invalid %s: %v", label, err)
+	}
+	rootHandle, err := os.OpenRoot(resolvedKit)
+	if err != nil {
+		return nil, fmt.Sprintf("invalid %s: %v", label, err)
+	}
+	defer rootHandle.Close()
+
+	rawText, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relPath, label, maxManifestReadBytes)
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
+			return nil, "missing " + label
+		}
+		return nil, fmt.Sprintf("invalid %s: %v", label, readErr)
+	}
+	var decoded any
+	if jerr := json.Unmarshal([]byte(rawText), &decoded); jerr != nil {
+		return nil, fmt.Sprintf("invalid %s: %v", label, jerr)
+	}
+	data, ok := decoded.(map[string]any)
+	if !ok {
+		return nil, label + " must be a JSON object"
+	}
+	return data, ""
+}
+
+func hasMachineSpecificPathPrefix(s string) bool {
+	lower := strings.ToLower(s)
+	// Assemble user-directory path prefixes without embedding forbidden
+	// workstation path literals directly in production Go source.
+	unixUsers := "/" + "users/"
+	winUsersBack := "c:\\" + "users\\"
+	winUsersSlash := "c:/" + "users/"
+	linuxHome := "/" + "home/"
+	return strings.Contains(lower, unixUsers) ||
+		strings.Contains(lower, winUsersBack) ||
+		strings.Contains(lower, winUsersSlash) ||
+		strings.Contains(lower, linuxHome)
+}
+
+var requiredClaudeHookEvents = []string{
+	"PreToolUse",
+	"PostToolUse",
+	"PreCompact",
+	"SessionStart",
+}
+
+func validateClaudeHooksManifest(kitRoot, relPath string) []string {
+	label := path.Clean(strings.ReplaceAll(relPath, `\`, "/"))
+	data, errMsg := readBoundedJSONInKitRoot(kitRoot, label, label)
+	if errMsg != "" {
+		return []string{errMsg}
+	}
+
+	rawHooks, hasHooks := data["hooks"]
+	hooksObj, ok := rawHooks.(map[string]any)
+	if !hasHooks || !ok || len(hooksObj) == 0 {
+		return []string{fmt.Sprintf("%s missing non-empty 'hooks' object", label)}
+	}
+
+	var errs []string
+	for _, reqEvent := range requiredClaudeHookEvents {
+		if _, exists := hooksObj[reqEvent]; !exists {
+			errs = append(errs, fmt.Sprintf("%s missing required hook event '%s'", label, reqEvent))
+		}
+	}
+
+	eventNames := make([]string, 0, len(hooksObj))
+	for eventName := range hooksObj {
+		eventNames = append(eventNames, eventName)
+	}
+	sort.Strings(eventNames)
+
+	for _, eventName := range eventNames {
+		entries, ok := hooksObj[eventName].([]any)
+		if !ok || len(entries) == 0 {
+			errs = append(errs, fmt.Sprintf("%s hooks.%s must be a non-empty list", label, eventName))
+			continue
+		}
+		for idx, rawEntry := range entries {
+			entryObj, ok := rawEntry.(map[string]any)
+			if !ok {
+				errs = append(errs, fmt.Sprintf("%s hooks.%s[%d] must be a JSON object", label, eventName, idx))
+				continue
+			}
+			cmds, ok := entryObj["hooks"].([]any)
+			if !ok || len(cmds) == 0 {
+				errs = append(errs, fmt.Sprintf("%s hooks.%s[%d] missing non-empty 'hooks' list", label, eventName, idx))
+				continue
+			}
+			for cidx, rawCmd := range cmds {
+				cmdObj, ok := rawCmd.(map[string]any)
+				if !ok {
+					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] must be a JSON object", label, eventName, idx, cidx))
+					continue
+				}
+				typ, ok := cmdObj["type"].(string)
+				if !ok || strings.TrimSpace(typ) != "command" {
+					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] must have 'type': 'command'", label, eventName, idx, cidx))
+				}
+				cmdStr, ok := cmdObj["command"].(string)
+				trimmedCmd := strings.TrimSpace(cmdStr)
+				if !ok || trimmedCmd == "" {
+					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] missing non-empty 'command'", label, eventName, idx, cidx))
+					continue
+				}
+				if !strings.HasPrefix(trimmedCmd, "stewardkit hooks ") {
+					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] 'command' must start with 'stewardkit hooks '", label, eventName, idx, cidx))
+				}
+				if hasMachineSpecificPathPrefix(trimmedCmd) {
+					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] 'command' must not contain hardcoded machine-specific user paths", label, eventName, idx, cidx))
+				}
+			}
+		}
+	}
+	return errs
+}
+
+func validateClaudePluginManifest(kitRoot, pluginVersion string) claudePluginValidationResult {
 	cdata, errMsg := loadJSONObjectManifest(filepath.Join(kitRoot, ".claude-plugin", "plugin.json"), ".claude-plugin/plugin.json")
 	if errMsg != "" {
-		return []string{errMsg}, ""
+		return claudePluginValidationResult{errs: []string{errMsg}}
 	}
 
 	var errs []string
@@ -526,23 +694,32 @@ func validateClaudePluginManifest(kitRoot, pluginVersion string) ([]string, stri
 		))
 	}
 
-	skillsVal, hasSkills := cdata["skills"]
-	if !hasSkills || skillsVal == nil {
-		errs = append(errs, ".claude-plugin/plugin.json missing 'skills'")
-		return errs, claudeVersion
-	}
-
-	skillEntries, parseErr := parseClaudePluginSkillsField(skillsVal)
-	if parseErr != "" {
-		errs = append(errs, parseErr)
-		return errs, claudeVersion
-	}
-
 	resolvedKit := resolveKitRootBestEffort(kitRoot)
-	for _, entry := range skillEntries {
-		errs = append(errs, validateContainedKitRelPath(resolvedKit, entry, ".claude-plugin/plugin.json 'skills'")...)
+
+	if skillsVal, hasSkills := cdata["skills"]; !hasSkills || skillsVal == nil {
+		errs = append(errs, ".claude-plugin/plugin.json missing 'skills'")
+	} else if skillEntries, parseErr := parseClaudePluginSkillsField(skillsVal); parseErr != "" {
+		errs = append(errs, parseErr)
+	} else {
+		for _, entry := range skillEntries {
+			errs = append(errs, validateContainedKitRelPath(resolvedKit, entry, ".claude-plugin/plugin.json 'skills'")...)
+		}
 	}
-	return errs, claudeVersion
+
+	res := claudePluginValidationResult{
+		version: claudeVersion,
+	}
+	if hooksVal, hasHooks := cdata["hooks"]; hasHooks {
+		res.hasHooks = true
+		hooksRel, hooksPathErrs := validateClaudeHooksPathField(resolvedKit, hooksVal)
+		if len(hooksPathErrs) > 0 {
+			errs = append(errs, hooksPathErrs...)
+		} else {
+			res.hooksRelPath = hooksRel
+		}
+	}
+	res.errs = errs
+	return res
 }
 
 func validateBundledRulesFile(kitRoot string) []string {

@@ -105,6 +105,7 @@ func (a *App) newSweepVerifyCommand() *cobra.Command {
 	var (
 		repoFlag string
 		baseFlag string
+		headFlag string
 		common   homeJSONFlags
 	)
 
@@ -124,6 +125,7 @@ func (a *App) newSweepVerifyCommand() *cobra.Command {
 
 			res, err := sweepreceipt.VerifyReceipt(cmd.Context(), repo, sweepreceipt.VerifyOptions{
 				BaseRef: baseFlag,
+				HeadRef: headFlag,
 				HomeDir: homeDir,
 			})
 			if err != nil {
@@ -186,6 +188,7 @@ func (a *App) newSweepVerifyCommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against (default: configured git.default_branch).")
+	cmd.Flags().StringVar(&headFlag, "head", "", "Git commit SHA or ref to verify instead of HEAD.")
 	common.bind(cmd.Flags(), "Output sweep-verify results as JSON.")
 	return cmd
 }

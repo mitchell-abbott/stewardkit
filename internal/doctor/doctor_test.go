@@ -2315,6 +2315,131 @@ func TestValidateKitManifestsMarketplaceAndBundledSkillHardening(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("claude_hooks_manifest_validation", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+
+		validHooksJSON := `{
+			"description": "StewardKit hooks",
+			"hooks": {
+				"PreToolUse": [{"matcher": "Write|Edit|Bash", "hooks": [{"type": "command", "command": "stewardkit hooks guard --event PreToolUse", "timeout": 10}]}],
+				"PostToolUse": [{"matcher": "Write|Edit", "hooks": [{"type": "command", "command": "stewardkit hooks guard --event PostToolUse", "timeout": 15}]}],
+				"PreCompact": [{"matcher": "", "hooks": [{"type": "command", "command": "stewardkit hooks compact-reminder --event PreCompact --json", "timeout": 10}]}],
+				"SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": "stewardkit hooks compact-reminder --event SessionStart --json", "timeout": 10}]}]
+			}
+		}`
+
+		// 1. Valid hooks/hooks.json with "./hooks/hooks.json" and "hooks/hooks.json" passes.
+		for _, hooksField := range []string{"./hooks/hooks.json", "hooks/hooks.json"} {
+			kit := makeHealthyKit(t, filepath.Join(tmp, "valid_"+strings.ReplaceAll(hooksField, "/", "_")))
+			mustWriteFile(t, filepath.Join(kit, ".claude-plugin", "plugin.json"),
+				fmt.Sprintf(`{"name":"stewardkit","version":"1.0.0","skills":"./skills","hooks":%q}`, hooksField))
+			mustWriteFile(t, filepath.Join(kit, "hooks", "hooks.json"), validHooksJSON)
+			if errs := ValidateKitManifests(kit); len(errs) != 0 {
+				t.Fatalf("valid hooks (%q): expected 0 errors, got %v", hooksField, errs)
+			}
+		}
+
+		// 2. Source checkout (embed.go sentinel) requires hooks/hooks.json even if plugin.json omits "hooks".
+		kitSrc := makeHealthyKit(t, filepath.Join(tmp, "source_missing_hooks"))
+		mustWriteFile(t, filepath.Join(kitSrc, "embed.go"), "package stewardkit\n")
+		if got := strings.Join(ValidateKitManifests(kitSrc), "; "); !strings.Contains(got, "missing hooks/hooks.json") {
+			t.Fatalf("source checkout without hooks/hooks.json: got %q, want substring %q", got, "missing hooks/hooks.json")
+		}
+
+		// 3. Invalid hooks manifest schema & command checks.
+		schemaCases := []struct {
+			name     string
+			payload  string
+			fragment string
+		}{
+			{
+				name: "missing_required_event_precompact",
+				payload: `{
+					"hooks": {
+						"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "stewardkit hooks guard --event PreToolUse"}]}],
+						"PostToolUse": [{"matcher": "Write", "hooks": [{"type": "command", "command": "stewardkit hooks guard --event PostToolUse"}]}],
+						"SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": "stewardkit hooks compact-reminder --event SessionStart --json"}]}]
+					}
+				}`,
+				fragment: "missing required hook event 'PreCompact'",
+			},
+			{
+				name: "invalid_command_prefix",
+				payload: `{
+					"hooks": {
+						"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "bash -c echo"}]}],
+						"PostToolUse": [{"matcher": "Write", "hooks": [{"type": "command", "command": "stewardkit hooks guard --event PostToolUse"}]}],
+						"PreCompact": [{"matcher": "", "hooks": [{"type": "command", "command": "stewardkit hooks compact-reminder --event PreCompact --json"}]}],
+						"SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": "stewardkit hooks compact-reminder --event SessionStart --json"}]}]
+					}
+				}`,
+				fragment: "'command' must start with 'stewardkit hooks '",
+			},
+			{
+				name: "hardcoded_user_path_in_command",
+				payload: `{
+					"hooks": {
+						"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "stewardkit hooks guard --repo /Users/alice/repo"}]}],
+						"PostToolUse": [{"matcher": "Write", "hooks": [{"type": "command", "command": "stewardkit hooks guard --event PostToolUse"}]}],
+						"PreCompact": [{"matcher": "", "hooks": [{"type": "command", "command": "stewardkit hooks compact-reminder --event PreCompact --json"}]}],
+						"SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": "stewardkit hooks compact-reminder --event SessionStart --json"}]}]
+					}
+				}`,
+				fragment: "hardcoded machine-specific user paths",
+			},
+		}
+		for _, tc := range schemaCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				kit := makeHealthyKit(t, filepath.Join(tmp, tc.name))
+				mustWriteFile(t, filepath.Join(kit, ".claude-plugin", "plugin.json"),
+					`{"name":"stewardkit","version":"1.0.0","skills":"./skills","hooks":"./hooks/hooks.json"}`)
+				mustWriteFile(t, filepath.Join(kit, "hooks", "hooks.json"), tc.payload)
+				got := strings.Join(ValidateKitManifests(kit), "; ")
+				if !strings.Contains(got, tc.fragment) {
+					t.Fatalf("case %s: got %q, want substring %q", tc.name, got, tc.fragment)
+				}
+			})
+		}
+
+		// 4. Path traversal and absolute paths in .claude-plugin/plugin.json "hooks" fail closed.
+		pathCases := []struct {
+			name       string
+			hooksField string
+			fragment   string
+		}{
+			{
+				name:       "parent_traversal",
+				hooksField: "../outside/hooks.json",
+				fragment:   "'hooks' path escapes kit root",
+			},
+			{
+				name:       "nested_dotdot_traversal",
+				hooksField: "hooks/../hooks/hooks.json",
+				fragment:   "'hooks' path escapes kit root",
+			},
+			{
+				name:       "absolute_path",
+				hooksField: "/etc/hooks.json",
+				fragment:   "'hooks' path must be relative",
+			},
+		}
+		for _, tc := range pathCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				kit := makeHealthyKit(t, filepath.Join(tmp, tc.name))
+				mustWriteFile(t, filepath.Join(kit, ".claude-plugin", "plugin.json"),
+					fmt.Sprintf(`{"name":"stewardkit","version":"1.0.0","skills":"./skills","hooks":%q}`, tc.hooksField))
+				mustWriteFile(t, filepath.Join(kit, "hooks", "hooks.json"), validHooksJSON)
+				got := strings.Join(ValidateKitManifests(kit), "; ")
+				if !strings.Contains(got, tc.fragment) {
+					t.Fatalf("case %s: got %q, want substring %q", tc.name, got, tc.fragment)
+				}
+			})
+		}
+	})
 }
 
 func TestDoctorReportMarshalJSONHardening(t *testing.T) {

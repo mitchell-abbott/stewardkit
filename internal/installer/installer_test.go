@@ -530,9 +530,9 @@ func TestInstallGlobalEmbeddedSymlinkDryRunDotfilesAndLeafSymlinkRejection(t *te
 			t.Errorf("expected action=copy, got %+v", a)
 		}
 	}
-	// Verify plugin.json, .claude-plugin/plugin.json, rules/AGENTS.md, assets/logo.svg, skills exist, and marketplace.json is NOT copied
+	// Verify plugin.json, .claude-plugin/plugin.json, rules/AGENTS.md, assets/logo.svg, hooks/hooks.json, skills exist, and marketplace.json is NOT copied
 	pluginDir := filepath.Join(homeEmb, ".gemini", "config", "plugins", "stewardkit")
-	for _, rel := range []string{"plugin.json", ".claude-plugin/plugin.json", "rules/AGENTS.md", "assets/logo.svg", "skills/steward-init/SKILL.md", "skills/steward-simplify/SKILL.md"} {
+	for _, rel := range []string{"plugin.json", ".claude-plugin/plugin.json", "rules/AGENTS.md", "assets/logo.svg", "hooks/hooks.json", "skills/steward-init/SKILL.md", "skills/steward-simplify/SKILL.md"} {
 		if _, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(rel))); err != nil {
 			t.Errorf("expected embedded asset %s to be copied: %v", rel, err)
 		}

@@ -7,6 +7,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -311,6 +313,7 @@ type SweepOptions struct {
 	PreCommit         bool
 	Simplify          bool
 	ScopePaths        []string
+	Freeze            bool
 	CacheDirOverride  string
 	Now               *time.Time
 }
@@ -328,6 +331,9 @@ type SweepPrepReport struct {
 	HeadSHA                  string
 	MergeBase                *string
 	NonExemptTreeHash        string
+	DiffSHA256               string
+	FreezeActive             bool
+	FreezePath               string
 	RequiredReviewPasses     []string
 	Dirty                    bool
 	DirtyFiles               []string
@@ -382,6 +388,9 @@ type SweepPrepJSONPayload struct {
 	HeadSHA                  string                        `json:"head_sha"`
 	MergeBase                *string                       `json:"merge_base"`
 	NonExemptTreeHash        string                        `json:"non_exempt_tree_hash"`
+	DiffSHA256               string                        `json:"diff_sha256"`
+	FreezeActive             bool                          `json:"freeze_active"`
+	FreezePath               string                        `json:"freeze_path,omitempty"`
 	RequiredReviewPasses     []string                      `json:"required_review_passes"`
 	PrevSHA                  *string                       `json:"prev_sha"`
 	Dirty                    bool                          `json:"dirty"`
@@ -488,6 +497,9 @@ func (p SweepPrepJSONPayload) redactedCopy() SweepPrepJSONPayload {
 		HeadSHA:                  prescreens.RedactSecretsInText(p.HeadSHA),
 		MergeBase:                prescreens.RedactStringPtr(p.MergeBase),
 		NonExemptTreeHash:        prescreens.RedactSecretsInText(p.NonExemptTreeHash),
+		DiffSHA256:               prescreens.RedactSecretsInText(p.DiffSHA256),
+		FreezeActive:             p.FreezeActive,
+		FreezePath:               prescreens.RedactSecretsInText(p.FreezePath),
 		RequiredReviewPasses:     prescreens.RedactStringSlice(p.RequiredReviewPasses),
 		PrevSHA:                  prescreens.RedactStringPtr(p.PrevSHA),
 		Dirty:                    p.Dirty,
@@ -583,6 +595,9 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		HeadSHA:                  r.HeadSHA,
 		MergeBase:                r.MergeBase,
 		NonExemptTreeHash:        r.NonExemptTreeHash,
+		DiffSHA256:               r.DiffSHA256,
+		FreezeActive:             r.FreezeActive,
+		FreezePath:               r.FreezePath,
 		RequiredReviewPasses:     r.RequiredReviewPasses,
 		PrevSHA:                  r.PrevSHA,
 		Dirty:                    r.Dirty,
@@ -2939,6 +2954,11 @@ func routeSweepSpecialistsPhase(
 	return &routing, liveCtx, nil
 }
 
+func sha256HexString(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
 // PrepareSweep runs folded pre-sweep checks, diff-scoped static pre-screens,
 // security/performance audit surface detection, bounded interaction-surface grep,
 // specialist skill routing, optional test execution, and renders (and optionally
@@ -2952,6 +2972,12 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	}
 	if opts.Simplify && opts.PreCommit {
 		return nil, &SweepPrepError{Msg: "cannot combine --simplify with --pre-commit"}
+	}
+	if opts.Freeze && opts.PreCommit {
+		return nil, &SweepPrepError{Msg: "cannot combine --freeze with --pre-commit"}
+	}
+	if opts.Freeze && len(opts.ScopePaths) > 0 {
+		return nil, &SweepPrepError{Msg: "cannot combine --freeze with --scope"}
 	}
 	if len(opts.ScopePaths) > 0 && opts.PrevSHA != nil {
 		return nil, &SweepPrepError{Msg: "cannot combine --scope with --prev-sha"}
@@ -3013,6 +3039,9 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	if err != nil {
 		return nil, err
 	}
+	if opts.Freeze && gitState.dirty {
+		return nil, &SweepPrepError{Msg: "--freeze requires a clean working tree"}
+	}
 
 	exemptPatterns := prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
 	diffs, err := collectSweepDiffs(ctx, gitToplevel, scope, repoSubpath, exemptPatterns, caseInsensitive, gitState)
@@ -3056,6 +3085,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	// releasing raw unredacted diff buffers so GC can reclaim them.
 	redactedDiffStat := prescreens.RedactSecretsInText(diffs.diffStat)
 	redactedDiffText := prescreens.RedactSecretsInText(diffs.diffText)
+	diffSHA256 := sha256HexString(redactedDiffText)
 	redactedIncStat := prescreens.RedactSecretsInText(diffs.incrementalDiffStat)
 	redactedIncText := prescreens.RedactSecretsInText(diffs.incrementalDiffText)
 	diffs.diffStat = ""
@@ -3162,6 +3192,31 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		}
 	}
 
+	freezeActive := false
+	freezePath := ""
+	var freezeOpts sweepreceipt.FreezeOptions
+	if opts.Freeze {
+		freezeOpts = sweepreceipt.FreezeOptions{
+			BaseRef: effectiveBase,
+			Reason:  "sweep-prep --freeze",
+			HomeDir: resolvedHome,
+			Config:  cfg,
+		}
+		if opts.Now != nil {
+			nowVal := *opts.Now
+			freezeOpts.Now = func() time.Time { return nowVal }
+		}
+		freezeRes, freezeErr := sweepreceipt.AcquireFreeze(ctx, root, freezeOpts)
+		if freezeErr != nil {
+			return nil, &SweepPrepError{
+				Msg: fmt.Sprintf("unable to acquire sweep freeze lockfile: %s", prescreens.SanitizeSubprocessErrorText(freezeErr.Error())),
+				Err: freezeErr,
+			}
+		}
+		freezeActive = freezeRes.Active
+		freezePath = freezeRes.FreezePath
+	}
+
 	bundleMarkdown := renderHandoffBundle(HandoffRenderInput{
 		Mode:                     cfg.Mode,
 		Profile:                  cfg.Profile,
@@ -3171,6 +3226,9 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		HeadSHA:                  gitState.headSHA,
 		MergeBase:                gitState.mergeBase,
 		NonExemptTreeHash:        nonExemptTreeHash,
+		DiffSHA256:               diffSHA256,
+		FreezeActive:             freezeActive,
+		FreezePath:               freezePath,
 		RequiredReviewPasses:     requiredReviewPasses,
 		PendingReceiptRecorded:   pendingReceiptRecorded,
 		PendingReceiptError:      pendingReceiptError,
@@ -3211,6 +3269,9 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	if opts.OutPath != nil {
 		written, werr := writeBundleSafely(*opts.OutPath, root, bundleMarkdown)
 		if werr != nil {
+			if freezeActive {
+				_, _ = sweepreceipt.ReleaseFreeze(ctx, root, freezeOpts)
+			}
 			return nil, werr
 		}
 		bundlePath = &written
@@ -3227,6 +3288,9 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		HeadSHA:                  gitState.headSHA,
 		MergeBase:                gitState.mergeBase,
 		NonExemptTreeHash:        nonExemptTreeHash,
+		DiffSHA256:               diffSHA256,
+		FreezeActive:             freezeActive,
+		FreezePath:               freezePath,
 		RequiredReviewPasses:     requiredReviewPasses,
 		Dirty:                    gitState.dirty,
 		DirtyFiles:               gitState.dirtyFiles,

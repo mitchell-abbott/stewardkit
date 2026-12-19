@@ -29,3 +29,21 @@
   language: system
   pass_filenames: false
   always_run: true
+
+- id: stewardkit-pre-push-guard
+  name: stewardkit hooks run pre-push
+  description: Enforce Hard Ban #2 by requiring a fresh verified sweep receipt before pushing code or test changes.
+  entry: stewardkit hooks run pre-push
+  language: system
+  pass_filenames: false
+  always_run: true
+  stages: [pre-push]
+
+- id: stewardkit-check-delivery
+  name: stewardkit check-delivery --skip-ci
+  description: Verify delivery readiness gates (working tree, branch, sweep receipt, sync, tests, Bar) before pushing.
+  entry: stewardkit check-delivery --skip-ci
+  language: system
+  pass_filenames: false
+  always_run: true
+  stages: [pre-push]

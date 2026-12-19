@@ -470,12 +470,12 @@ stewardkit init --team --update-gitignore --update-gitattributes --scaffold-docs
 
 ## 6. Complete CLI Reference
 
-The `stewardkit` console entry point (`stewardkit --version`) exposes eighteen subcommands (plus built-in Cobra `completion`). All eighteen subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
+The `stewardkit` console entry point (`stewardkit --version`) exposes nineteen subcommands (plus built-in Cobra `completion`). All nineteen subcommands support `--json`, emitting structured JSON on success and `{"ok": false, "error": "..."}` with exit code `1` on errors.
 
 ### Upward Repository Discovery
 
-All repo-scoped commands accept an optional repo path defaulting to `.` (`[repo]` positional argument, or `--repo <dir>` on `skills match`, `sweep-stamp`, and `sweep-verify`):
-- **`config`, `sync`, `uninstall-repo`, `check-tests`, `check-bar`, `scaffold-ci`, `doctor`, `sweep-prep`, `sweep-stamp`, `sweep-verify`, `skills` (`list [repo]`, `match --repo`), `check-delivery`, and `cleanup`** walk upward from nested subdirectories to the nearest `.stewardkit.toml`, stopping at `.git` boundaries (both `.git` directories and worktree/submodule `.git` files) so nested repos never inherit an outer repo's config. Nonexistent typo paths fail closed immediately without walking upward.
+All repo-scoped commands accept an optional repo path defaulting to `.` (`[repo]` positional argument, or `--repo <dir>` on `skills match`, `sweep-stamp`, `sweep-verify`, and `hooks` subcommands):
+- **`config`, `sync`, `uninstall-repo`, `check-tests`, `check-bar`, `scaffold-ci`, `doctor`, `sweep-prep`, `sweep-stamp`, `sweep-verify`, `hooks`, `skills` (`list [repo]`, `match --repo`), `check-delivery`, and `cleanup`** walk upward from nested subdirectories to the nearest `.stewardkit.toml`, stopping at `.git` boundaries (both `.git` directories and worktree/submodule `.git` files) so nested repos never inherit an outer repo's config. Nonexistent typo paths fail closed immediately without walking upward.
 - **`init`, `nits`, and `findings`** always target the exact requested directory so nested packages can be initialized and maintained independently.
 
 ### 1. `stewardkit install-global`
@@ -768,6 +768,8 @@ Run pre-sweep verification gates (including folded `check-bar` `protected_files`
 | `--test-timeout <sec>` | `300` | Timeout in seconds for `--run-tests` execution (positive integer). |
 | `--out <file>` | none | Atomically write the rendered Frozen Review Handoff Bundle Markdown to `<file>` (rejects empty/whitespace paths, directories, symlink/junction leaves, symlink loops, and any symlink/junction traversed inside the repo; creates missing parent dirs). |
 | `--skip-checks` | `false` | Skip the folded pre-sweep Bar gates and diff-scoped static pre-screens (including `secret_scan`, whereas `--no-prescreens` skips only the static pre-screens), leaving `checks: []` (unless `--run-tests` appends `test_suite` or `--pre-commit` fails `prior_findings`, e.g., on a symlinked or unreadable findings ledger) and annotating the bundle; unconditional secret redaction across rendered bundle and JSON text remains active. |
+| `--freeze` | `false` | Acquire the external zero-footprint sweep freeze lockfile (`active_freeze.json` under `$XDG_STATE_HOME/stewardkit/repos/<repo-id>/sweeps/` or Windows `%LOCALAPPDATA%`, honoring `--home`) while reviews run so `stewardkit hooks guard` physically blocks repo writes and mutating `git` commands until `--unfreeze`. Requires a clean working tree; mutually exclusive with `--unfreeze`, `--pre-commit`, and `--baseline`. |
+| `--unfreeze` | `false` | Release the external sweep freeze lockfile (`active_freeze.json`) for the repository (`action` is `"released"` or `"already_unfrozen"`). Mutually exclusive with `--freeze`, `--pre-commit`, `--baseline`, `--simplify`, `--scope`, `--out`, and `--prev-sha`. |
 | `--home <dir>` | current home | Override user home directory for user-config and specialist skill resolution. |
 | `--cache-dir <dir>` | OS cache dir | Override external tailored-specialist cache base directory across standard, `--pre-commit`, `--simplify`, and `--baseline` modes. |
 | `--json` | `false` | Emit structured JSON summary (omits raw `diff_text`, `incremental_diff_text`, and `bundle_markdown`; pass `--out <file>` to write the bundle). |
@@ -801,7 +803,8 @@ Run pre-sweep verification gates (including folded `check-bar` `protected_files`
 
 #### JSON Output Fields (`--json`)
 
-- **Diff-scoped / `--pre-commit` / `--simplify [repeatable --scope <path>]` mode:** `ok`, `mode`, `orchestration_mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `base_sha`, `head_sha`, `merge_base`, `prev_sha`, `non_exempt_tree_hash`, `required_review_passes` *(non-nil `[]`, listing all required passes such as `code-review`, triggered `security-audit`/`performance-audit`/`refactoring`, and `triage` when `profile != "light"`; empty on zero-change exit)*, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `reviewable_files` (`[{status, path, old_path}]`), `exempt_files` (`[{status, path, old_path}]`), `diff_stat`, `diff_bytes`, `incremental_diff_stat`, `incremental_diff_bytes`, `security_audit_enabled`, `security_audit_required`, `security_triggers` (`[{category, path, reasons}]`), `performance_audit_enabled`, `performance_audit_required`, `performance_domains`, `performance_triggers` (`[{category, path, reasons}]`), `interaction_refs` (`[{query, source, matches, truncated, timed_out}]`), `live_repo_context` *(omitted under `--no-skills` or zero-change exit)*, `specialist_routing` (`{domains, unmatched_domains, require_specialist_skills, recommended_specialist_catalog, pause_required, orchestration_mode, tailor_missing, storage, min_match_score, tailor_required_domains}` or `null`), `test_result` (`{command, exit_code, passed, timed_out, duration_sec, output_excerpt, truncated}` or `null`), `prescreen_findings` (`[{category, rule_id, severity, path, line, summary, snippet}]`), `zero_change_exit`, `bundle_path`, `simplify_enabled` (`simplify.auto_sweep || --simplify`; always `false` in `--pre-commit`), `simplify_required` (`true` when `--simplify` is set or `auto_sweep = true` detects diff candidates), `simplify_triggers` *(redacted trigger strings, non-nil `[]`)*, plus (when `--pre-commit`) `pre_commit` (`true`) and `prior_findings` (`{exists, storage_mode, file, open_count, closed_count, open_followup_count, dropped_count, followup_checkin_required, missing_drop_reasons, items}`), and (when `--simplify` or auto-triggered `simplify_required = true`) `simplify_mode` (`true` only for explicit `--simplify`), `simplify_scope` (`"diff" | "paths"`), `simplify_scope_paths` *(explicit `--simplify` only; validated repo-relative paths for `"paths"`, else `[]`)*, `owner_checkin_required` *(explicit `--simplify` only; `false` for `"diff"`, `true` for `"paths"`)*, and `simplify_report` (`{scope_kind, scope_paths, scanned_files, scanned_file_count, total_repo_files_scanned, truncated, clone_clusters, complexity_hotspots, unused_helper_candidates, redundancy_patterns}`, where every `unused_helper_candidates[]` item includes `verify_before_deleting: true` and `note`, all slices serialize as non-nil `[]`, and all snippets/reasons/summaries/notes are redacted unconditionally).
+- **Diff-scoped / `--pre-commit` / `--simplify [repeatable --scope <path>]` mode:** `ok`, `mode`, `orchestration_mode`, `repo`, `git_toplevel`, `branch`, `base_ref`, `base_sha`, `head_sha`, `merge_base`, `prev_sha`, `non_exempt_tree_hash`, `diff_sha256`, `freeze_active`, `freeze_path` *(omitted when not frozen)*, `required_review_passes` *(non-nil `[]`, listing all required passes such as `code-review`, triggered `security-audit`/`performance-audit`/`refactoring`, and `triage` when `profile != "light"`; empty on zero-change exit)*, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `reviewable_files` (`[{status, path, old_path}]`), `exempt_files` (`[{status, path, old_path}]`), `diff_stat`, `diff_bytes`, `incremental_diff_stat`, `incremental_diff_bytes`, `security_audit_enabled`, `security_audit_required`, `security_triggers` (`[{category, path, reasons}]`), `performance_audit_enabled`, `performance_audit_required`, `performance_domains`, `performance_triggers` (`[{category, path, reasons}]`), `interaction_refs` (`[{query, source, matches, truncated, timed_out}]`), `live_repo_context` *(omitted under `--no-skills` or zero-change exit)*, `specialist_routing` (`{domains, unmatched_domains, require_specialist_skills, recommended_specialist_catalog, pause_required, orchestration_mode, tailor_missing, storage, min_match_score, tailor_required_domains}` or `null`), `test_result` (`{command, exit_code, passed, timed_out, duration_sec, output_excerpt, truncated}` or `null`), `prescreen_findings` (`[{category, rule_id, severity, path, line, summary, snippet}]`), `zero_change_exit`, `bundle_path`, `simplify_enabled` (`simplify.auto_sweep || --simplify`; always `false` in `--pre-commit`), `simplify_required` (`true` when `--simplify` is set or `auto_sweep = true` detects diff candidates), `simplify_triggers` *(redacted trigger strings, non-nil `[]`)*, plus (when `--pre-commit`) `pre_commit` (`true`) and `prior_findings` (`{exists, storage_mode, file, open_count, closed_count, open_followup_count, dropped_count, followup_checkin_required, missing_drop_reasons, items}`), and (when `--simplify` or auto-triggered `simplify_required = true`) `simplify_mode` (`true` only for explicit `--simplify`), `simplify_scope` (`"diff" | "paths"`), `simplify_scope_paths` *(explicit `--simplify` only; validated repo-relative paths for `"paths"`, else `[]`)*, `owner_checkin_required` *(explicit `--simplify` only; `false` for `"diff"`, `true` for `"paths"`)*, and `simplify_report` (`{scope_kind, scope_paths, scanned_files, scanned_file_count, total_repo_files_scanned, truncated, clone_clusters, complexity_hotspots, unused_helper_candidates, redundancy_patterns}`, where every `unused_helper_candidates[]` item includes `verify_before_deleting: true` and `note`, all slices serialize as non-nil `[]`, and all snippets/reasons/summaries/notes are redacted unconditionally).
+- **Unfreeze mode (`--unfreeze`):** `ok`, `mode`, `active` (`false`), `action` (`"released"` or `"already_unfrozen"`), `freeze_path` *(optional)*, `state` *(omitted when unfrozen)*.
 - **Baseline mode (`--baseline [--simplify]`):** `ok`, `baseline` (`true`), `mode`, `orchestration_mode`, `repo`, `git_toplevel`, `branch`, `head_sha`, `dirty`, `dirty_files`, `checks` (`[{name, status, detail}]`), `total_tracked_files`, `excluded_files_count`, `total_bytes`, `max_bytes`, `chunk_count`, `security_audit_enabled`, `security_audit_required`, `performance_audit_enabled`, `performance_audit_required`, `performance_domains`, `live_repo_context` *(omitted under `--no-skills`)*, `chunks` (`[{index, subsystem, files, total_bytes, oversized, security_audit_required, security_triggers, performance_audit_required, performance_triggers, specialist_routing}]`), `test_run` (`{command, exit_code, passed, timed_out, duration_sec, output_excerpt, truncated}` or `null`), `bundle_path`, plus (when `--simplify`) `simplify_mode` (`true`), `simplify_scope` (`"baseline"`), `simplify_scope_paths` (`[]`), `owner_checkin_required` (`true`), `simplify_report`, and top-level `specialist_routing` (`refactoring` + conditional `triage`).
 
 ### 11. `stewardkit skills {list, match, tailor-brief, validate, promote, cache, sync-metadata}`
@@ -1193,6 +1196,7 @@ Verify fail-closed that the external, zero-footprint sweep receipt for the repos
 | `repo` / `--repo <dir>` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`; positional `[repo]` and `--repo` are mutually exclusive). |
 | `--home <dir>` | current home | Override user home directory for user-config and external receipt store resolution. |
 | `--base <ref>` | configured `git.default_branch` | Base git ref to diff against (inferred in Global Mode). |
+| `--head <ref>` | `HEAD` | Git commit SHA or ref to verify instead of `HEAD` (used by `stewardkit hooks run pre-push` to verify each pushed ref's local commit SHA). |
 | `--json` | `false` | Emit structured JSON output with guaranteed non-nil slices and defense-in-depth secret redaction. |
 
 #### Exit Codes
@@ -1205,6 +1209,125 @@ Verify fail-closed that the external, zero-footprint sweep receipt for the repos
 
 `ok`, `mode`, `base_ref`, `head_sha`, `non_exempt_tree_hash`, `zero_change_exit`, `receipt_path`, `required_review_passes`, `completed_passes`, `missing_passes`, `failed_passes`, `issues`.
 
-### 19. `stewardkit completion {bash, zsh, fish, powershell}`
+### 19. `stewardkit hooks {install, uninstall, status, run, guard, compact-reminder, harness, allow-once}`
+
+Manage and run StewardKit's native zero-dependency Git hooks (`pre-commit`, `pre-push`, `commit-msg`), pure-Go `<10ms` runtime tool-call guard (`PreToolUse`/`PostToolUse`), Hard Ban #4 post-compaction workflow reminder (`PreCompact`/`SessionStart`), Claude Code harness hook installer, and single-use time-bounded escape-hatch tokens.
+
+#### `stewardkit hooks install [repo]`
+
+Install StewardKit-managed Git hook shims (`pre-commit`, `pre-push`, `commit-msg`, or a subset via `--hooks`) into the repository's resolved hooks directory (honoring `git config core.hooksPath` with containment validation, or `git rev-parse --git-path hooks`). Pre-validates all target hooks inside `os.Root` before writing and refuses to overwrite existing custom non-StewardKit hooks unless `--force` is passed. Rejects `excluded` mode fail-closed.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` / `--repo <dir>` | `.` | Target repository directory (walks upward; positional `[repo]` and `--repo` are mutually exclusive). |
+| `--hooks <names>` | all (`pre-commit,pre-push,commit-msg`) | Comma-separated or repeated subset of managed Git hooks to install. |
+| `--force` | `false` | Overwrite existing custom non-StewardKit Git hooks. |
+| `--home <dir>` | current home | Override user home directory for user-config resolution. |
+| `--json` | `false` | Emit structured JSON (`ok`, `mode`, `hooks_dir`, `installed`, `skipped`, `uninstalled`, `warnings`). |
+
+#### `stewardkit hooks uninstall [repo]`
+
+Remove **only** StewardKit-managed Git hook shims (identified by `# stewardkit-managed-hook:`), leaving custom user hooks intact in `skipped` with warnings. Rejects `excluded` mode fail-closed.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` / `--repo <dir>` | `.` | Target repository directory (walks upward; positional `[repo]` and `--repo` are mutually exclusive). |
+| `--hooks <names>` | all (`pre-commit,pre-push,commit-msg`) | Comma-separated or repeated subset of managed Git hooks to remove. |
+| `--home <dir>` | current home | Override user home directory for user-config resolution. |
+| `--json` | `false` | Emit structured JSON (`ok`, `mode`, `hooks_dir`, `installed`, `skipped`, `uninstalled`, `warnings`). |
+
+#### `stewardkit hooks status [repo]`
+
+Inspect each managed Git hook (`pre-commit`, `pre-push`, `commit-msg`) and classify it as `installed`, `custom_existing`, or `missing`. Honors `excluded` mode cleanly without touching disk.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` / `--repo <dir>` | `.` | Target repository directory (walks upward; positional `[repo]` and `--repo` are mutually exclusive). |
+| `--home <dir>` | current home | Override user home directory for user-config resolution. |
+| `--json` | `false` | Emit structured JSON (`ok`, `mode`, `hooks_dir`, `entries` `[{name, status, path}]`). |
+
+#### `stewardkit hooks run <pre-commit|pre-push|commit-msg> [hook-args...]`
+
+Execute a StewardKit Git hook gate deterministically (returns `ok: true` cleanly in `excluded` mode):
+
+- **`pre-commit`** (7 checks): `default_branch`, `blocked_staged_globs`, `protected_files`, `secret_scan`, `repo_sync`, `check_bar`, `tests_parity`.
+- **`pre-push`** (5 checks; reads git pre-push refspecs on stdin up to `1 MiB`): `no_force_push`, `default_branch_push`, `sweep_receipt` (enforces Hard Ban #2 via `sweepreceipt.VerifyReceipt` on each pushed branch ref's `LocalSHA` under default `git.push_policy = "on-delivery"`; deferred under `every-commit`), `check_bar`, `tests_parity`.
+- **`commit-msg`** (3 checks; takes the commit message file path as the first hook arg, bounded at `256 KiB`): `no_conflict_markers`, `no_machine_paths`, `fix_verify_receipt` (enforced when `STEWARDKIT_REQUIRE_FIX_VERIFY=1` and `profile != "light"`).
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--repo <dir>` | `.` | Target repository directory (walks upward). |
+| `--base <ref>` | configured `git.default_branch` | Base git ref to diff against (inferred in Global Mode). |
+| `--home <dir>` | current home | Override user home directory for user-config and external sweep receipt resolution. |
+| `--json` | `false` | Emit structured JSON (`ok`, `mode`, `hook`, `blocked`, `checks`, `summary`). |
+
+#### `stewardkit hooks guard [repo]`
+
+Pure-Go `<10ms` runtime tool-call guard evaluating Claude Code / harness JSON hook payloads on stdin (bounded at `1 MiB`; zero subprocess spawns on the `PreToolUse` fast path). Always writes structured JSON (`GuardDecision` + Claude Code `hookSpecificOutput`) to stdout; on `deny`, also prints a `DENY` summary line to stderr (omitted under `--json`) and exits with code **`2`** (`0` on `allow`, `1` on operational/parse error). Honors `excluded` mode silently.
+
+- **`PreToolUse` ordered rules:** (1) `force_push` (all sessions), (2) `blocked_staged_globs` on `git add` (all sessions), (3) `active_freeze` while `active_freeze.json` is active (all sessions), (4) `protected_files` on `bar.protected_files` writes (all sessions; overridable via single-use `allow-once` token for `protected-file` or `all`), and (5) Hard Ban #1 (`hard_ban_1_lead_edit` / `hard_ban_1_lead_git`) on lead sessions (`agent_type == ""`) whenever subagents are active (`orchestration_mode = "subagents"`, or `"auto"` with `--assume-subagents` / `STEWARDKIT_SUBAGENTS_ACTIVE=1`; overridable via single-use `allow-once` token for `lead-edit`, `git-mutate`, or `all`).
+- **`PostToolUse` checks:** Appends advisory `additionalContext` on file writes when edited `docs.tests` leaks concrete test figures (`no_test_figures_in_docs`), an edited Project Mode repo specialist (`<repo_dir>/<domain>/SKILL.md`) fails 5-gate validation, or an edited `.stewardkit.toml` fails validation or introduces managed-shim sync drift.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` / `--repo <dir>` | stdin `cwd` or `.` | Target repository directory (walks upward; positional `[repo]` and `--repo` are mutually exclusive). |
+| `--event <PreToolUse\|PostToolUse>` | stdin `hook_event_name` or `PreToolUse` | Hook event name to evaluate. |
+| `--assume-subagents` | `false` | Treat `orchestration_mode = "auto"` as having subagents active (equivalent to `STEWARDKIT_SUBAGENTS_ACTIVE=1`). |
+| `--home <dir>` | current home | Override user home directory for user-config, freeze lockfile, and allow-once token resolution. |
+| `--json` | `false` | Output guard decision JSON cleanly without stderr summary lines on deny. |
+
+#### `stewardkit hooks compact-reminder [repo]`
+
+Build a concise Hard Ban #4 workflow reminder for `PreCompact` or `SessionStart` (`compact`) hooks containing live config policy, git branch/HEAD, freeze lockfile state, sweep receipt status (`verified`, `zero_change`, `pending`, `missing`), open findings count, all four Hard Bans, and mandatory `steward-orchestrate` / `steward-sweep` re-read paths. Honors `excluded` mode cleanly without disk I/O.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` / `--repo <dir>` | `.` | Target repository directory (walks upward; positional `[repo]` and `--repo` are mutually exclusive). |
+| `--event <PreCompact\|SessionStart>` | `PreCompact` | Compaction/session hook event name. |
+| `--base <ref>` | configured `git.default_branch` | Base git ref used to check sweep receipt status. |
+| `--home <dir>` | current home | Override user home directory for user-config and external state resolution. |
+| `--json` | `false` | Emit structured JSON (`ok`, `mode`, `event`, `profile`, `orchestration_mode`, `push_policy`, `delivery_mode`, `branch`, `head_sha`, `freeze_active`, `receipt_status`, `open_findings_count`, `required_reads`, `reminder_markdown`, `additionalContext`). |
+
+#### `stewardkit hooks harness {install, check} [repo]`
+
+Idempotently merge (`install`) or verify (`check`) StewardKit's four canonical Claude Code hook events (`PreToolUse`, `PostToolUse`, `PreCompact`, `SessionStart`, matching bundled `hooks/hooks.json` 1:1) inside `<repo>/.claude/settings.json` (or `~/.claude/settings.json` with `--user`) while preserving all existing user settings and non-StewardKit hook entries verbatim. `install` rejects `excluded` mode fail-closed; `check` returns `action = "excluded"` cleanly in `excluded` mode and exits `1` when hooks are `missing` or `drifted`.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` / `--repo <dir>` | `.` | Target repository directory (walks upward; positional `[repo]` and `--repo` are mutually exclusive). |
+| `--harness <id>` | `claude` | Target coding harness (`claude`). |
+| `--user` | `false` | Target user-level `~/.claude/settings.json` (`0700`/`0600`) instead of repo-level `.claude/settings.json` (`0755`/`0644`). |
+| `--home <dir>` | current home | Override user home directory for `--user` settings and user-config resolution. |
+| `--json` | `false` | Emit structured JSON (`ok`, `mode`, `harness`, `settings_path`, `action` in `installed|up_to_date|drifted|missing|excluded`, `events`, `issues`). |
+
+#### `stewardkit hooks allow-once [repo]`
+
+Grant a single-use, time-bounded escape-hatch token (`allow_once.json`, `0600`) in the external zero-footprint sweep store (`$XDG_STATE_HOME/stewardkit/repos/<repo-id>/sweeps/` or Windows `%LOCALAPPDATA%`) for an explicit owner-approved exception. Atomically consumed (deleted) on its first matching `stewardkit hooks guard` check, or auto-cleaned when expired. Rejects `excluded` mode fail-closed.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `repo` / `--repo <dir>` | `.` | Target repository directory (walks upward; positional `[repo]` and `--repo` are mutually exclusive). |
+| `--action <name>` | `all` | Exception scope: `lead-edit`, `git-mutate`, `protected-file`, or `all`. |
+| `--reason <text>` | *(required)* | Mandatory non-empty human-readable reason for the owner-approved exception. |
+| `--ttl <duration>` | `10m` | Token time-to-live as a Go duration string (`> 0`, maximum `60m`). |
+| `--home <dir>` | current home | Override user home directory for user-config and external store resolution. |
+| `--json` | `false` | Emit structured JSON (`ok`, `mode`, `granted`, `consumed`, `token_path`, `token` `{schema_version, action, reason, created_at, expires_at}`). |
+
+#### Hook Environment Overrides
+
+| Environment Variable | Applies To | Behavior When Set to `1` |
+| --- | --- | --- |
+| `STEWARDKIT_ALLOW_DEFAULT_BRANCH` | `hooks run pre-commit`, `hooks run pre-push` | Allows committing directly on `git.default_branch` (`pre-commit`) or pushing directly to `git.default_branch` under `git.delivery_mode = "pull-request"` (`pre-push`). |
+| `STEWARDKIT_ALLOW_PROTECTED` | `hooks run pre-commit`, `hooks run pre-push` | Allows staged edits to `bar.protected_files` (`pre-commit`) and downgrades folded `check-bar` `protected_files` violations after explicit owner approval. |
+| `STEWARDKIT_REQUIRE_FIX_VERIFY` | `hooks run commit-msg` | Activates the `fix_verify_receipt` gate (when `profile != "light"`), requiring a clean `--pre-commit --pass fix-verify` stamp on the current `non_exempt_tree_hash` sweep receipt before committing Round 2+ fixes. |
+| `STEWARDKIT_SUBAGENTS_ACTIVE` | `hooks guard` | Treats `orchestration_mode = "auto"` as having subagents active, enforcing Hard Ban #1 (`hard_ban_1_lead_edit` / `hard_ban_1_lead_git`) on lead sessions (equivalent to `--assume-subagents`). |
+
+#### Exit Codes (`stewardkit hooks`)
+
+- **`0`**: Hook install/uninstall/status, hook run (unblocked), `hooks guard` allow, `compact-reminder`, `harness install`/`check` (up-to-date/excluded), or `allow-once` grant succeeded cleanly.
+- **`1`**: Operational, validation, policy, containment, or hook-gate block failure (`hooks run` blocked, `harness check` missing/drifted, custom hook conflict without `--force`, `excluded` mode on mutating subcommands, missing `--reason`, invalid `--action`/`--ttl`, or I/O error).
+- **`2`**: `hooks guard` explicit policy `deny` (matching Claude Code's hook deny convention) or CLI usage error (combining positional `[repo]` with `--repo`, invalid arguments).
+
+### 20. `stewardkit completion {bash, zsh, fish, powershell}`
 
 Generate native shell autocompletion scripts directly from Cobra for `bash`, `zsh`, `fish`, or `powershell` (run `stewardkit completion <shell> --help` for per-shell installation instructions).

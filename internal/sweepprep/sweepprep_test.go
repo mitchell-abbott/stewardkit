@@ -6240,4 +6240,118 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 			t.Fatalf("RenderHandoffBundle falsely claimed receipt recorded when PendingReceiptRecorded=false:\n%s", md)
 		}
 	})
+
+	// 7. diff_sha256 rendering/JSON parity and Freeze: true lifecycle on dirty vs clean trees.
+	t.Run("diff_sha256_and_freeze_lifecycle", func(t *testing.T) {
+		t.Parallel()
+		fTmp := t.TempDir()
+		_, fRepo := initProjectRepo(t, filepath.Join(fTmp, "proj"), nil)
+		fHome := filepath.Join(fTmp, "home")
+		if err := os.MkdirAll(fHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, fRepo, "checkout", "main")
+		runGitTest(t, fRepo, "checkout", "-b", "feat/freeze-check")
+		if err := os.MkdirAll(filepath.Join(fRepo, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fRepo, "src", "service.py"), []byte("def ping():\n    return 'pong'\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, fRepo, "add", "src/service.py")
+		runGitTest(t, fRepo, "commit", "-m", "add service")
+		headSHA := runGitTest(t, fRepo, "rev-parse", "HEAD")
+
+		// Dirty tree + Freeze: true must fail closed without creating active_freeze.json.
+		dirtyPath := filepath.Join(fRepo, "uncommitted.txt")
+		if err := os.WriteFile(dirtyPath, []byte("dirty\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, dirtyErr := PrepareSweep(ctx, fRepo, SweepOptions{
+			HomeDir:       fHome,
+			IncludeSkills: Bool(false),
+			SkipChecks:    true,
+			Freeze:        true,
+			DiskUsageFn:   ampleDisk,
+		})
+		var spErr *SweepPrepError
+		if !errors.As(dirtyErr, &spErr) || !strings.Contains(dirtyErr.Error(), "--freeze requires a clean working tree") {
+			t.Fatalf("PrepareSweep(dirty+Freeze) err = %v, want *SweepPrepError requiring clean working tree", dirtyErr)
+		}
+		preFreeze, err := sweepreceipt.ReadFreezeState(ctx, fRepo, sweepreceipt.FreezeOptions{HomeDir: fHome})
+		if err != nil {
+			t.Fatalf("ReadFreezeState after dirty failure: %v", err)
+		}
+		if preFreeze.Active {
+			t.Fatalf("expected freeze lockfile NOT created when dirty tree rejected: %+v", preFreeze)
+		}
+		_ = os.Remove(dirtyPath)
+
+		// Clean tree + Freeze: true computes diff_sha256, acquires freeze lockfile, and renders both.
+		rep, err := PrepareSweep(ctx, fRepo, SweepOptions{
+			HomeDir:       fHome,
+			IncludeSkills: Bool(false),
+			SkipChecks:    true,
+			Freeze:        true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(clean+Freeze) failed: %v", err)
+		}
+		wantDiffSHA := sha256HexString(rep.DiffText)
+		if rep.DiffSHA256 != wantDiffSHA {
+			t.Errorf("DiffSHA256 = %q, want %q", rep.DiffSHA256, wantDiffSHA)
+		}
+		if !rep.FreezeActive || rep.FreezePath == "" {
+			t.Fatalf("expected FreezeActive=true and non-empty FreezePath, got active=%v path=%q", rep.FreezeActive, rep.FreezePath)
+		}
+		if !strings.Contains(rep.BundleMarkdown, "**Diff SHA-256:** `"+wantDiffSHA+"`") {
+			t.Errorf("BundleMarkdown missing rendered Diff SHA-256:\n%s", rep.BundleMarkdown)
+		}
+		if !strings.Contains(rep.BundleMarkdown, "**Sweep Freeze Lockfile:** active") {
+			t.Errorf("BundleMarkdown missing active Sweep Freeze Lockfile notice:\n%s", rep.BundleMarkdown)
+		}
+
+		rawJSON, err := json.Marshal(rep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(ToJSONPayload): %v", err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+			t.Fatalf("json.Unmarshal: %v", err)
+		}
+		if decoded["diff_sha256"] != wantDiffSHA {
+			t.Errorf("JSON diff_sha256 = %v, want %q", decoded["diff_sha256"], wantDiffSHA)
+		}
+		if decoded["freeze_active"] != true {
+			t.Errorf("JSON freeze_active = %v, want true", decoded["freeze_active"])
+		}
+		if decoded["freeze_path"] != rep.FreezePath {
+			t.Errorf("JSON freeze_path = %v, want %q", decoded["freeze_path"], rep.FreezePath)
+		}
+
+		// Verify external freeze lockfile state and release lifecycle.
+		st, err := sweepreceipt.ReadFreezeState(ctx, fRepo, sweepreceipt.FreezeOptions{HomeDir: fHome})
+		if err != nil {
+			t.Fatalf("ReadFreezeState(active): %v", err)
+		}
+		if !st.Active || st.State == nil || st.State.HeadSHA != headSHA || st.State.NonExemptTreeHash != rep.NonExemptTreeHash {
+			t.Fatalf("unexpected active FreezeState: %+v", st)
+		}
+
+		rel, err := sweepreceipt.ReleaseFreeze(ctx, fRepo, sweepreceipt.FreezeOptions{HomeDir: fHome})
+		if err != nil {
+			t.Fatalf("ReleaseFreeze: %v", err)
+		}
+		if !rel.OK || rel.Active || rel.Action != sweepreceipt.FreezeActionReleased {
+			t.Fatalf("unexpected ReleaseFreeze result: %+v", rel)
+		}
+		afterRel, err := sweepreceipt.ReadFreezeState(ctx, fRepo, sweepreceipt.FreezeOptions{HomeDir: fHome})
+		if err != nil {
+			t.Fatalf("ReadFreezeState(after release): %v", err)
+		}
+		if afterRel.Active {
+			t.Fatalf("expected Active=false after ReleaseFreeze, got %+v", afterRel)
+		}
+	})
 }
