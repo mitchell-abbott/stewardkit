@@ -62,8 +62,9 @@ var (
 	readmeRevAnyRe        = regexp.MustCompile(`(?m)^([ \t]*rev:[ \t]*)v([^\s]+)([ \t]*)$`)
 	securitySupportedRe   = regexp.MustCompile("(?m)^(\\|[ \\t]*`)(\\d+\\.\\d+)(\\.x`[ \\t]*\\|[ \\t]*Yes[ \\t]*\\|[ \\t]*)$")
 	securityUnsupportedRe = regexp.MustCompile("(?m)^(\\|[ \\t]*`<[ \\t]*)(\\d+\\.\\d+)(\\.0`[ \\t]*\\|[ \\t]*No[ \\t]*\\|[ \\t]*)$")
-	changelogUnreleasedRe  = regexp.MustCompile(`(?m)^## \[Unreleased\][ \t]*$`)
-	changelogAnySectionRe  = regexp.MustCompile(`(?m)^## \[([^\]]+)\]`)
+	changelogUnreleasedRe     = regexp.MustCompile(`(?m)^## \[Unreleased\][ \t]*$`)
+	changelogAnySectionRe     = regexp.MustCompile(`(?m)^## \[([^\]]+)\]`)
+	changelogReleaseHeadingRe = regexp.MustCompile(`(?m)^## \[([^\]\n]+)\][ \t]+-[ \t]+[^\n]*$`)
 	specialistDomainRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 	specialistVersionKeyRe = regexp.MustCompile(`(?m)^[ \t]*stewardkit_version:`)
 	specialistVersionRe    = regexp.MustCompile(`(?m)^([ \t]*stewardkit_version:[ \t]*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s#\r\n]+))([ \t]*(?:#[^\r\n]*)?)$`)
@@ -903,13 +904,19 @@ func ExtractReleaseNotes(repoRoot, versionStr string) (string, error) {
 		return "", err
 	}
 
-	headingRe := regexp.MustCompile(`(?m)^## \[` + regexp.QuoteMeta(targetVer.String()) + `\][ \t]+-[ \t]+[^\n]*$`)
-	matches := headingRe.FindAllStringIndex(lfText, -1)
+	wantVer := targetVer.String()
+	allMatches := changelogReleaseHeadingRe.FindAllStringSubmatchIndex(lfText, -1)
+	var matches [][]int
+	for _, m := range allMatches {
+		if len(m) >= 4 && lfText[m[2]:m[3]] == wantVer {
+			matches = append(matches, m)
+		}
+	}
 	if len(matches) == 0 {
-		return "", fmt.Errorf("release section `## [%s] - ...` not found in %s", targetVer.String(), changelogRel)
+		return "", fmt.Errorf("release section `## [%s] - ...` not found in %s", wantVer, changelogRel)
 	}
 	if len(matches) > 1 {
-		return "", fmt.Errorf("duplicate release section `## [%s] - ...` found in %s", targetVer.String(), changelogRel)
+		return "", fmt.Errorf("duplicate release section `## [%s] - ...` found in %s", wantVer, changelogRel)
 	}
 
 	bodyStart := matches[0][1]

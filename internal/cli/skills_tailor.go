@@ -14,6 +14,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
 
@@ -34,8 +35,14 @@ type tailorBriefJSONPayload struct {
 }
 
 type promoteTailoredJSONPayload struct {
-	OK bool `json:"ok"`
-	*skills.PromoteTailoredResult
+	OK           bool                   `json:"ok"`
+	Domain       string                 `json:"domain"`
+	SourcePath   string                 `json:"source_path"`
+	PromotedFrom string                 `json:"promoted_from"`
+	Target       string                 `json:"target"`
+	DryRun       bool                   `json:"dry_run"`
+	PromotedAt   string                 `json:"promoted_at"`
+	Actions      []skills.PromoteAction `json:"actions"`
 }
 
 type cacheListJSONPayload struct {
@@ -48,8 +55,11 @@ type cacheListJSONPayload struct {
 }
 
 type cacheCleanJSONPayload struct {
-	OK bool `json:"ok"`
-	*skills.TailorCacheCleanResult
+	OK             bool     `json:"ok"`
+	CacheDir       string   `json:"cache_dir"`
+	RemovedDomains []string `json:"removed_domains"`
+	KeptDomains    []string `json:"kept_domains"`
+	Skipped        []string `json:"skipped,omitempty"`
 }
 
 func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
@@ -135,18 +145,18 @@ func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
 			if common.asJSON {
 				return a.emitCommandJSON("skills tailor-brief", tailorBriefJSONPayload{
 					OK:            true,
-					Domain:        slug,
+					Domain:        prescreens.RedactSecretsInText(slug),
 					Kind:          bp.Kind,
 					Storage:       storageKind,
-					TargetPath:    targetPath,
-					OutPath:       writtenPath,
+					TargetPath:    prescreens.RedactSecretsInText(targetPath),
+					OutPath:       prescreens.RedactSecretsInText(writtenPath),
 					Fingerprint:   pkt.Fingerprint,
 					Context:       pkt,
 					Blueprint:     bp,
-					ChangedFiles:  changedFiles,
-					Task:          taskFlag,
-					BriefMarkdown: briefMD,
-					Warnings:      warnings,
+					ChangedFiles:  prescreens.RedactStringSlice(changedFiles),
+					Task:          prescreens.RedactSecretsInText(taskFlag),
+					BriefMarkdown: prescreens.RedactSecretsInText(briefMD),
+					Warnings:      prescreens.RedactStringSlice(warnings),
 				})
 			}
 
@@ -169,7 +179,7 @@ func (a *App) newSkillsTailorBriefCommand() *cobra.Command {
 				return nil
 			}
 
-			if _, err := io.WriteString(a.Stdout, briefMD); err != nil {
+			if _, err := io.WriteString(a.Stdout, prescreens.RedactSecretsInText(briefMD)); err != nil {
 				return a.emitError("skills tailor-brief", err, false)
 			}
 			return nil
@@ -194,18 +204,120 @@ func (a *App) newSkillsValidateCommand() *cobra.Command {
 		repoFlag          string
 		noRepo            bool
 		strictFingerprint bool
+		allRepo           bool
+		allCache          bool
+		cacheDirFlag      string
 		common            homeJSONFlags
 	)
 
 	cmd := &cobra.Command{
-		Use:   "validate <path>",
-		Short: "Validate a tailored SKILL.md for structure, depth, stack grounding, secrets, and anti-poisoning guardrails.",
-		Args:  cobra.ExactArgs(1),
+		Use:   "validate [<path>]",
+		Short: "Validate a tailored SKILL.md (or all repo/cache specialists via --all-repo / --all-cache) for structure, depth, stack grounding, secrets, and anti-poisoning guardrails.",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if allRepo && allCache {
+				return errors.New("cannot combine --all-repo and --all-cache")
+			}
+			batchMode := allRepo || allCache
+			if batchMode {
+				if len(args) > 0 {
+					return errors.New("cannot pass a positional <path> alongside --all-repo or --all-cache")
+				}
+				if cmd.Flags().Changed("domain") || strings.TrimSpace(domainFlag) != "" {
+					return errors.New("cannot combine --domain with --all-repo or --all-cache")
+				}
+				if noRepo {
+					return errors.New("cannot combine --no-repo with --all-repo or --all-cache")
+				}
+				if allRepo && (cmd.Flags().Changed("cache-dir") || strings.TrimSpace(cacheDirFlag) != "") {
+					return errors.New("cannot combine --cache-dir with --all-repo")
+				}
+			} else {
+				if len(args) != 1 {
+					return errors.New("accepts 1 arg(s), received 0 (pass <path>, or use --all-repo / --all-cache)")
+				}
+				if cmd.Flags().Changed("cache-dir") || strings.TrimSpace(cacheDirFlag) != "" {
+					return errors.New("--cache-dir is only valid with --all-cache")
+				}
+			}
+
 			homeDir, err := resolveHomeFlag(common.home)
 			if err != nil {
 				return a.emitError("skills validate", err, common.asJSON)
 			}
+
+			if batchMode {
+				storage := skills.TailoredStorageRepo
+				if allCache {
+					storage = skills.TailoredStorageCache
+				}
+				report, err := skills.ValidateTailoredStoreBatch(cmd.Context(), skills.BatchValidationOptions{
+					RepoRoot:          repoFlag,
+					Storage:           storage,
+					StrictFingerprint: strictFingerprint,
+					CacheDirOverride:  cacheDirFlag,
+					HomeDir:           homeDir,
+				})
+				if err != nil {
+					return a.emitError("skills validate", err, common.asJSON)
+				}
+				if common.asJSON {
+					return a.emitCommandJSONStatus("skills validate", report, report.OK)
+				}
+
+				rows := make([][3]string, 0, len(report.Results)*2+len(report.Warnings)+2)
+				if report.CheckedCount == 0 {
+					rows = append(rows, [3]string{
+						"PASS",
+						"validate",
+						fmt.Sprintf("0 %s specialist(s) found (%s)", report.Storage, sanitizeTerminalPath(prescreens.RedactSecretsInText(report.TargetDir))),
+					})
+				} else {
+					for _, entry := range report.Results {
+						st := "PASS"
+						if !entry.OK {
+							st = "FAIL"
+						}
+						detail := sanitizeTerminalPath(prescreens.RedactSecretsInText(entry.Path))
+						if entry.Freshness != "" {
+							detail = fmt.Sprintf("%s (freshness=%s)", detail, entry.Freshness)
+						}
+						rows = append(rows, [3]string{st, sanitizeTerminalText(prescreens.RedactSecretsInText(entry.Domain)), detail})
+						for _, e := range entry.Errors {
+							rows = append(rows, [3]string{
+								"FAIL",
+								fmt.Sprintf("%s:%s", sanitizeTerminalText(prescreens.RedactSecretsInText(entry.Domain)), e.Code),
+								sanitizeTerminalText(prescreens.RedactSecretsInText(formatValidationIssue(e))),
+							})
+						}
+						for _, w := range entry.Warnings {
+							rows = append(rows, [3]string{
+								"WARN",
+								fmt.Sprintf("%s:%s", sanitizeTerminalText(prescreens.RedactSecretsInText(entry.Domain)), w.Code),
+								sanitizeTerminalText(prescreens.RedactSecretsInText(formatValidationIssue(w))),
+							})
+						}
+					}
+				}
+				rows = append(rows, [3]string{
+					"INFO",
+					"summary",
+					fmt.Sprintf(
+						"checked=%d passed=%d failed=%d storage=%s (%s)",
+						report.CheckedCount,
+						report.PassedCount,
+						report.FailedCount,
+						report.Storage,
+						sanitizeTerminalPath(prescreens.RedactSecretsInText(report.TargetDir)),
+					),
+				})
+				for _, w := range report.Warnings {
+					rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(prescreens.RedactSecretsInText(w))})
+				}
+				printTable(a.Stdout, rows)
+				return statusExitError(report.OK)
+			}
+
 			opts := skills.ValidateTailoredOptions{
 				Domain:            domainFlag,
 				StrictFingerprint: strictFingerprint,
@@ -273,6 +385,9 @@ func (a *App) newSkillsValidateCommand() *cobra.Command {
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Repository directory for live stack-grounding and freshness checks (default: .).")
 	cmd.Flags().BoolVar(&noRepo, "no-repo", false, "Skip repository stack-grounding and freshness checks.")
 	cmd.Flags().BoolVar(&strictFingerprint, "strict-fingerprint", false, "Treat stale version, fingerprint, or TTL against --repo as validation errors.")
+	cmd.Flags().BoolVar(&allRepo, "all-repo", false, "Batch-validate all Project Mode repo-stored specialists under specialists.repo_dir.")
+	cmd.Flags().BoolVar(&allCache, "all-cache", false, "Batch-validate all external cached specialists for the target repository.")
+	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override external tailored specialist cache base directory (valid with --all-cache).")
 	common.bind(cmd.Flags(), "Output validation results as JSON.")
 	return cmd
 }
@@ -343,9 +458,16 @@ func (a *App) newSkillsPromoteCommand() *cobra.Command {
 			}
 
 			if common.asJSON {
+				redacted := res.RedactedCopy()
 				return a.emitCommandJSON("skills promote", promoteTailoredJSONPayload{
-					OK:                    true,
-					PromoteTailoredResult: res,
+					OK:           true,
+					Domain:       redacted.Domain,
+					SourcePath:   redacted.SourcePath,
+					PromotedFrom: redacted.PromotedFrom,
+					Target:       redacted.Target,
+					DryRun:       redacted.DryRun,
+					PromotedAt:   redacted.PromotedAt,
+					Actions:      redacted.Actions,
 				})
 			}
 
@@ -423,10 +545,10 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 		if common.asJSON {
 			return a.emitCommandJSON("skills cache list", cacheListJSONPayload{
 				OK:       true,
-				CacheDir: cacheDir,
-				RepoID:   pkt.RepoCacheID,
+				CacheDir: prescreens.RedactSecretsInText(cacheDir),
+				RepoID:   prescreens.RedactSecretsInText(pkt.RepoCacheID),
 				Skills:   records,
-				Warnings: warnings,
+				Warnings: prescreens.RedactStringSlice(warnings),
 				Counts:   counts,
 			})
 		}
@@ -538,9 +660,13 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 
 func (a *App) emitCacheCleanResult(command string, res *skills.TailorCacheCleanResult, removedDetail string, includeKept, asJSON bool) error {
 	if asJSON {
+		redacted := res.RedactedCopy()
 		return a.emitCommandJSON(command, cacheCleanJSONPayload{
-			OK:                     true,
-			TailorCacheCleanResult: res,
+			OK:             true,
+			CacheDir:       redacted.CacheDir,
+			RemovedDomains: redacted.RemovedDomains,
+			KeptDomains:    redacted.KeptDomains,
+			Skipped:        redacted.Skipped,
 		})
 	}
 	extraCap := len(res.RemovedDomains) + len(res.Skipped) + 1

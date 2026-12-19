@@ -6,6 +6,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/timeutil"
 )
 
@@ -94,27 +95,31 @@ func (a *App) newConfigCommand() *cobra.Command {
 			if common.asJSON {
 				var userCfgPtr *string
 				if cfg.UserConfigPath != "" {
-					uc := cfg.UserConfigPath
+					uc := prescreens.RedactSecretsInText(cfg.UserConfigPath)
 					userCfgPtr = &uc
 				}
+				redactedSources := make(map[string]string, len(sources))
+				for k, v := range sources {
+					redactedSources[prescreens.RedactSecretsInText(k)] = prescreens.RedactSecretsInText(v)
+				}
 				return a.emitCommandJSON("config", configJSONPayload{
-					Mode:                  cfg.Mode,
+					Mode:                  prescreens.RedactSecretsInText(cfg.Mode),
 					GitRepo:               isGitRepo,
-					InferredDefaultBranch: inferredDefaultBranch,
+					InferredDefaultBranch: prescreens.RedactSecretsInText(inferredDefaultBranch),
 					UserConfig:            userCfgPtr,
 					Projectless: configProjectlessPayload{
-						StateMode:        cfg.Projectless.StateMode,
-						ExcludePaths:     nonNilStrings(cfg.Projectless.ExcludePaths),
-						ExternalStateDir: extState,
+						StateMode:        prescreens.RedactSecretsInText(cfg.Projectless.StateMode),
+						ExcludePaths:     prescreens.RedactStringSlice(cfg.Projectless.ExcludePaths),
+						ExternalStateDir: prescreens.RedactStringPtr(extState),
 					},
-					Profile:          cfg.Profile,
-					ResolvedTimezone: resolvedTZ,
-					UserOverrides:    nonNilStrings(cfg.UserOverrides),
-					LocalOverrides:   nonNilStrings(cfg.LocalOverrides),
-					SyncDrift:        syncDrift,
-					Warnings:         warnings,
+					Profile:          prescreens.RedactSecretsInText(cfg.Profile),
+					ResolvedTimezone: prescreens.RedactSecretsInText(resolvedTZ),
+					UserOverrides:    prescreens.RedactStringSlice(cfg.UserOverrides),
+					LocalOverrides:   prescreens.RedactStringSlice(cfg.LocalOverrides),
+					SyncDrift:        prescreens.RedactStringSlice(syncDrift),
+					Warnings:         prescreens.RedactStringSlice(warnings),
 					Config:           cfgDict,
-					Sources:          sources,
+					Sources:          redactedSources,
 				})
 			}
 

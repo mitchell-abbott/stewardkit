@@ -1,0 +1,954 @@
+package cli_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/spf13/cobra"
+
+	"github.com/mitchell-abbott/stewardkit/internal/cli"
+	"github.com/mitchell-abbott/stewardkit/internal/scaffoldci"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
+)
+
+var (
+	workflowUsesPinnedRE      = regexp.MustCompile(`^([A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)@([0-9a-f]{40})\s+#\s+\S+`)
+	workflowRunUnsafeExprRE   = regexp.MustCompile(`\$\{\{[^}]*\b(?:github\.event\.|github\.head_ref\b|inputs\.)`)
+	workflowPermWriteAllRE    = regexp.MustCompile(`(?i)\bwrite-all\b`)
+	workflowContentsWriteRE   = regexp.MustCompile(`\bcontents:\s*write\b`)
+	workflowJobKeyRE          = regexp.MustCompile(`^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$`)
+	workflowStepKeyRE         = regexp.MustCompile(`^      -\s+`)
+	workflowBlockScalarHeadRE = regexp.MustCompile(`^(\s*(?:-\s+)?)run:\s*([|>][+-]?[0-9]*)\s*(?:#.*)?$`)
+	workflowInlineRunRE       = regexp.MustCompile(`^\s*(?:-\s+)?run:\s*(.+)$`)
+	workflowUsesLineRE        = regexp.MustCompile(`^\s*(?:-\s+)?uses:\s*(.+?)\s*$`)
+	workflowWithLineRE        = regexp.MustCompile(`^(\s*)with:\s*(?:#.*)?$`)
+	workflowSetupGoRefRE      = regexp.MustCompile(`^actions/setup-go@`)
+	workflowCheckoutRefRE     = regexp.MustCompile(`^actions/checkout@`)
+)
+
+func leadingSpaces(line string) int {
+	n := 0
+	for n < len(line) && line[n] == ' ' {
+		n++
+	}
+	return n
+}
+
+func stripYAMLInlineComment(s string) string {
+	if cut, _, hasComment := strings.Cut(s, "#"); hasComment {
+		return strings.TrimSpace(cut)
+	}
+	return strings.TrimSpace(s)
+}
+
+type workflowJobInfo struct {
+	name          string
+	startLine     int
+	hasTimeout    bool
+	checkoutCount int
+}
+
+type workflowStepWatch struct {
+	kind            string // "checkout" or "setup-go"
+	lineNo          int
+	indent          int
+	hasPersistFalse bool
+	hasCacheFalse   bool
+	hasBaseSHARef   bool
+	hasHeadSHARef   bool
+	inWithBlock     bool
+	withIndent      int
+	jobName         string
+}
+
+func (w *workflowStepWatch) validate(wfName string) []string {
+	if w == nil {
+		return nil
+	}
+	var violations []string
+	switch w.kind {
+	case "checkout":
+		if !w.hasPersistFalse {
+			violations = append(violations, fmt.Sprintf("%s:%d (job %s): actions/checkout step must set `persist-credentials: false`", wfName, w.lineNo, w.jobName))
+		}
+		if wfName == "pr-target-branch.yml" {
+			if !w.hasBaseSHARef {
+				violations = append(violations, fmt.Sprintf("%s:%d (job %s): pr-target-branch.yml must explicitly check out `base.sha`", wfName, w.lineNo, w.jobName))
+			}
+			if w.hasHeadSHARef {
+				violations = append(violations, fmt.Sprintf("%s:%d (job %s): pr-target-branch.yml must NEVER check out `head.sha`", wfName, w.lineNo, w.jobName))
+			}
+		}
+	case "setup-go":
+		if wfName == "release.yml" && (w.jobName == "publish-github-release" || w.jobName == "update-homebrew") {
+			if !w.hasCacheFalse {
+				violations = append(violations, fmt.Sprintf("%s:%d (job %s): privileged release job actions/setup-go must set `cache: false`", wfName, w.lineNo, w.jobName))
+			}
+		}
+	}
+	return violations
+}
+
+// observeLine inspects a non-blank, non-comment line for step-level `with:`
+// properties. It returns true when the line was a `with:` header line.
+func (w *workflowStepWatch) observeLine(line, trimmed string) bool {
+	if w == nil {
+		return false
+	}
+	ind := leadingSpaces(line)
+	if ind <= w.indent && !strings.HasPrefix(trimmed, "-") && w.inWithBlock && ind <= w.withIndent {
+		w.inWithBlock = false
+	}
+	if m := workflowWithLineRE.FindStringSubmatch(line); len(m) == 2 {
+		w.inWithBlock = true
+		w.withIndent = len(m[1])
+		return true
+	}
+	if !w.inWithBlock {
+		return false
+	}
+	if ind <= w.withIndent {
+		w.inWithBlock = false
+		return false
+	}
+	switch {
+	case trimmed == "persist-credentials: false":
+		w.hasPersistFalse = true
+	case trimmed == "cache: false":
+		w.hasCacheFalse = true
+	case strings.HasPrefix(trimmed, "ref:"):
+		if strings.Contains(trimmed, "base.sha") {
+			w.hasBaseSHARef = true
+		}
+		if strings.Contains(trimmed, "head.sha") {
+			w.hasHeadSHARef = true
+		}
+	}
+	return false
+}
+
+func checkWorkflowTopPermissions(wfName string, lines []string) []string {
+	var violations []string
+	hasTopPermissions := false
+	inTopPermissions := false
+	for i, line := range lines {
+		lineNo := i + 1
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if workflowPermWriteAllRE.MatchString(line) {
+			violations = append(violations, fmt.Sprintf("%s:%d: workflow grants forbidden `write-all` permission", wfName, lineNo))
+		}
+		if strings.HasPrefix(line, "permissions:") {
+			hasTopPermissions = true
+			inTopPermissions = true
+			rest := stripYAMLInlineComment(strings.TrimPrefix(line, "permissions:"))
+			if rest == "" {
+				continue
+			}
+			if workflowContentsWriteRE.MatchString(rest) {
+				violations = append(violations, fmt.Sprintf("%s:%d: top-level `contents: write` is forbidden; restrict write scopes to individual jobs", wfName, lineNo))
+			}
+			// Only an unclosed multiline flow mapping (`{` without `}`) continues onto following lines.
+			if !strings.HasPrefix(rest, "{") || strings.Contains(rest, "}") {
+				inTopPermissions = false
+			}
+			continue
+		}
+		if !inTopPermissions {
+			continue
+		}
+		if !strings.HasPrefix(line, " ") {
+			inTopPermissions = false
+			continue
+		}
+		if workflowContentsWriteRE.MatchString(stripYAMLInlineComment(line)) {
+			violations = append(violations, fmt.Sprintf("%s:%d: top-level `contents: write` is forbidden; restrict write scopes to individual jobs", wfName, lineNo))
+		}
+	}
+	if !hasTopPermissions {
+		violations = append(violations, fmt.Sprintf("%s: missing top-level least-privilege `permissions:` block", wfName))
+	}
+	return violations
+}
+
+func checkGitHubWorkflowText(wfName, text, pinnedCheckoutSHA string) []string {
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	violations := checkWorkflowTopPermissions(wfName, lines)
+
+	var jobs []*workflowJobInfo
+	var curJob *workflowJobInfo
+	var activeWatch *workflowStepWatch
+	inJobs := false
+	inRunBlock := false
+	runBlockIndent := 0
+
+	flushWatch := func() {
+		violations = append(violations, activeWatch.validate(wfName)...)
+		activeWatch = nil
+	}
+
+	for i, line := range lines {
+		lineNo := i + 1
+		trimmed := strings.TrimSpace(line)
+
+		// Handle active multiline `run:` block first so shell body lines are
+		// never misinterpreted as YAML keys.
+		if inRunBlock {
+			if trimmed != "" && leadingSpaces(line) <= runBlockIndent {
+				inRunBlock = false
+			} else {
+				if workflowRunUnsafeExprRE.MatchString(line) {
+					violations = append(violations, fmt.Sprintf("%s:%d: direct `${{ github.event.* }}`, `${{ github.head_ref }}`, or `${{ inputs.* }}` interpolation inside `run:` block is forbidden; bind via `env:`", wfName, lineNo))
+				}
+				continue
+			}
+		}
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+
+		// Track top-level `jobs:` section.
+		if leadingSpaces(line) == 0 {
+			flushWatch()
+			inJobs = strings.HasPrefix(line, "jobs:")
+			curJob = nil
+			continue
+		}
+		if inJobs {
+			if m := workflowJobKeyRE.FindStringSubmatch(line); len(m) == 2 {
+				flushWatch()
+				curJob = &workflowJobInfo{name: m[1], startLine: lineNo}
+				jobs = append(jobs, curJob)
+				continue
+			}
+			if curJob != nil {
+				if strings.HasPrefix(line, "    timeout-minutes:") {
+					curJob.hasTimeout = true
+				}
+				if workflowStepKeyRE.MatchString(line) {
+					flushWatch()
+				}
+			}
+		}
+
+		if activeWatch.observeLine(line, trimmed) {
+			continue
+		}
+
+		// Check `uses:` SHA pinning and checkout / setup-go contracts.
+		if m := workflowUsesLineRE.FindStringSubmatch(line); len(m) == 2 {
+			usesVal := strings.TrimSpace(m[1])
+			if !workflowUsesPinnedRE.MatchString(usesVal) {
+				violations = append(violations, fmt.Sprintf("%s:%d: `uses: %s` must be pinned to a 40-hex commit SHA with a version comment (`@<40-hex> # v...`)", wfName, lineNo, usesVal))
+			}
+			jobName := ""
+			if curJob != nil {
+				jobName = curJob.name
+			}
+			if workflowCheckoutRefRE.MatchString(usesVal) {
+				if usesVal != pinnedCheckoutSHA {
+					violations = append(violations, fmt.Sprintf("%s:%d: actions/checkout reference %q does not match scaffoldci.PinnedCheckoutAction (%q)", wfName, lineNo, usesVal, pinnedCheckoutSHA))
+				}
+				flushWatch()
+				activeWatch = &workflowStepWatch{kind: "checkout", lineNo: lineNo, indent: leadingSpaces(line), jobName: jobName}
+				if curJob != nil {
+					curJob.checkoutCount++
+				}
+			} else if workflowSetupGoRefRE.MatchString(usesVal) {
+				flushWatch()
+				activeWatch = &workflowStepWatch{kind: "setup-go", lineNo: lineNo, indent: leadingSpaces(line), jobName: jobName}
+			}
+			continue
+		}
+
+		// Check multiline and single-line `run:` blocks (including `- run:` sequence items).
+		if m := workflowBlockScalarHeadRE.FindStringSubmatch(line); len(m) == 3 {
+			inRunBlock = true
+			runBlockIndent = len(m[1])
+			continue
+		}
+		if m := workflowInlineRunRE.FindStringSubmatch(line); len(m) == 2 && workflowRunUnsafeExprRE.MatchString(m[1]) {
+			violations = append(violations, fmt.Sprintf("%s:%d: direct `${{ github.event.* }}`, `${{ github.head_ref }}`, or `${{ inputs.* }}` interpolation inside inline `run:` is forbidden; bind via `env:`", wfName, lineNo))
+		}
+	}
+	flushWatch()
+
+	if len(jobs) == 0 {
+		violations = append(violations, fmt.Sprintf("%s: expected at least one job under `jobs:`", wfName))
+	}
+	totalCheckouts := 0
+	for _, job := range jobs {
+		if !job.hasTimeout {
+			violations = append(violations, fmt.Sprintf("%s:%d (job %s): missing `timeout-minutes:`", wfName, job.startLine, job.name))
+		}
+		totalCheckouts += job.checkoutCount
+	}
+	if wfName == "pr-target-branch.yml" && totalCheckouts == 0 {
+		violations = append(violations, "pr-target-branch.yml: expected an actions/checkout step verifying base.sha")
+	}
+	return violations
+}
+
+// TestRepoGitHubWorkflowsSecurityContract enforces supply-chain and expression-
+// injection hardening across every GitHub Actions workflow under
+// `.github/workflows/*.yml`.
+func TestRepoGitHubWorkflowsSecurityContract(t *testing.T) {
+	t.Parallel()
+	root := repoRootForContractTest(t)
+	wfDir := filepath.Join(root, ".github", "workflows")
+
+	entries, err := os.ReadDir(wfDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", wfDir, err)
+	}
+	var wfFiles []string
+	for _, e := range entries {
+		if !e.IsDir() && (strings.HasSuffix(e.Name(), ".yml") || strings.HasSuffix(e.Name(), ".yaml")) {
+			wfFiles = append(wfFiles, filepath.Join(wfDir, e.Name()))
+		}
+	}
+	sort.Strings(wfFiles)
+	if len(wfFiles) < 6 {
+		t.Fatalf("expected at least 6 workflow files under .github/workflows, found %d", len(wfFiles))
+	}
+
+	requiredWorkflows := map[string]bool{
+		"ci.yml": false, "codeql.yml": false, "pr-target-branch.yml": false,
+		"release.yml": false, "sync-nits.yml": false, "sync-release.yml": false,
+	}
+	for _, wfPath := range wfFiles {
+		base := filepath.Base(wfPath)
+		if _, tracked := requiredWorkflows[base]; tracked {
+			requiredWorkflows[base] = true
+		}
+		rawBytes, err := os.ReadFile(wfPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", base, err)
+		}
+		for _, v := range checkGitHubWorkflowText(base, string(rawBytes), scaffoldci.PinnedCheckoutAction) {
+			t.Error(v)
+		}
+	}
+	for name, seen := range requiredWorkflows {
+		if !seen {
+			t.Errorf("expected required workflow .github/workflows/%s to exist", name)
+		}
+	}
+
+	verifyWorkflowParserSelfChecks(t)
+}
+
+func verifyWorkflowParserSelfChecks(t *testing.T) {
+	t.Helper()
+	t.Run("ParserNegativeSelfChecks", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name        string
+			yaml        string
+			wantSubstr  string
+			wantNoError bool
+		}{
+			{
+				name:       "sequence_block_run_event_expr",
+				yaml:       "permissions: { contents: read }\njobs:\n  test:\n    timeout-minutes: 5\n    steps:\n      - run: |\n          echo \"${{ github.event.pull_request.title }}\"\n        env:\n          SAFE: ok\n      - name: Next\n        run: echo safe\n",
+				wantSubstr: "interpolation inside `run:` block",
+			},
+			{
+				name:       "sequence_block_run_head_ref",
+				yaml:       "permissions: { contents: read }\njobs:\n  test:\n    timeout-minutes: 5\n    steps:\n      - run: |\n          echo \"${{ github.head_ref }}\"\n",
+				wantSubstr: "interpolation inside `run:` block",
+			},
+			{
+				name:       "sequence_block_terminates_before_inline_run",
+				yaml:       "permissions: { contents: read }\njobs:\n  test:\n    timeout-minutes: 5\n    steps:\n      - run: |\n          echo safe\n        env:\n          SAFE: ok\n      - run: echo \"${{ github.head_ref }}\"\n",
+				wantSubstr: "interpolation inside inline `run:`",
+			},
+			{
+				name:       "sequence_inline_run_event_expr",
+				yaml:       "permissions: { contents: read }\njobs:\n  test:\n    timeout-minutes: 5\n    steps:\n      - run: echo \"${{ github.event.pull_request.title }}\"\n",
+				wantSubstr: "interpolation inside inline `run:`",
+			},
+			{
+				name:       "sequence_inline_run_head_ref",
+				yaml:       "permissions: { contents: read }\njobs:\n  test:\n    timeout-minutes: 5\n    steps:\n      - run: echo \"${{ github.head_ref }}\"\n",
+				wantSubstr: "interpolation inside inline `run:`",
+			},
+			{
+				name:       "flow_top_level_contents_write",
+				yaml:       "permissions: { contents: write }\njobs:\n  test:\n    timeout-minutes: 5\n    steps:\n      - run: echo ok\n",
+				wantSubstr: "top-level `contents: write` is forbidden",
+			},
+			{
+				name:        "clean_sequence_run_and_flow_read",
+				yaml:        "permissions: { contents: read }\njobs:\n  test:\n    timeout-minutes: 5\n    steps:\n      - run: |\n          echo \"${{ env.SAFE_TITLE }}\"\n        env:\n          SAFE_TITLE: ok\n      - run: echo ok\n",
+				wantNoError: true,
+			},
+		}
+		for _, tc := range cases {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				got := checkGitHubWorkflowText("synthetic.yml", tc.yaml, scaffoldci.PinnedCheckoutAction)
+				if tc.wantNoError {
+					if len(got) != 0 {
+						t.Fatalf("expected 0 violations for clean workflow, got %v", got)
+					}
+					return
+				}
+				if len(got) != 1 || !strings.Contains(got[0], tc.wantSubstr) {
+					t.Fatalf("expected exactly 1 violation containing %q, got %v", tc.wantSubstr, got)
+				}
+			})
+		}
+	})
+}
+
+// TestGoModMinimalDependencyContract enforces StewardKit's locked v1.0.0
+// dependency surface: only `github.com/pelletier/go-toml/v2` and
+// `github.com/spf13/cobra` may appear as direct `require` entries in `go.mod`.
+func TestGoModMinimalDependencyContract(t *testing.T) {
+	t.Parallel()
+	root := repoRootForContractTest(t)
+	raw, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+
+	allowedDirect := map[string]bool{
+		"github.com/pelletier/go-toml/v2": true,
+		"github.com/spf13/cobra":          true,
+	}
+	seenDirect := make(map[string]bool)
+
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	inRequireBlock := false
+	for idx, line := range lines {
+		lineNo := idx + 1
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		if inRequireBlock {
+			if trimmed == ")" {
+				inRequireBlock = false
+				continue
+			}
+			if strings.Contains(trimmed, "// indirect") {
+				continue
+			}
+			codePart := trimmed
+			if cut, _, hasComment := strings.Cut(trimmed, "//"); hasComment {
+				codePart = strings.TrimSpace(cut)
+			}
+			fields := strings.Fields(codePart)
+			if len(fields) >= 2 {
+				modPath := fields[0]
+				seenDirect[modPath] = true
+				if !allowedDirect[modPath] {
+					t.Errorf("go.mod:%d: unexpected direct dependency %q (allowed direct dependencies: github.com/pelletier/go-toml/v2, github.com/spf13/cobra)", lineNo, modPath)
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "require (") || trimmed == "require(" {
+			inRequireBlock = true
+			continue
+		}
+		if strings.HasPrefix(trimmed, "require ") {
+			if strings.Contains(trimmed, "// indirect") {
+				continue
+			}
+			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "require "))
+			if cut, _, hasComment := strings.Cut(rest, "//"); hasComment {
+				rest = strings.TrimSpace(cut)
+			}
+			fields := strings.Fields(rest)
+			if len(fields) >= 2 {
+				modPath := fields[0]
+				seenDirect[modPath] = true
+				if !allowedDirect[modPath] {
+					t.Errorf("go.mod:%d: unexpected direct dependency %q (allowed direct dependencies: github.com/pelletier/go-toml/v2, github.com/spf13/cobra)", lineNo, modPath)
+				}
+			}
+		}
+	}
+
+	for req := range allowedDirect {
+		if !seenDirect[req] {
+			t.Errorf("go.mod: expected direct dependency %q was not found", req)
+		}
+	}
+}
+
+// TestAllCLISubcommandsErrorEnvelopeAndExitCodes walks the entire Cobra command
+// tree recursively and verifies:
+//   - Invalid flags return exit code 2 across every concrete subcommand.
+//   - Operational errors under `--json` return exit code 1 with a single-line
+//     JSON object `{"ok":false,"error":"..."}` across every `--json` subcommand.
+func TestAllCLISubcommandsErrorEnvelopeAndExitCodes(t *testing.T) {
+	// Not parallel: isolates process home/XDG/STEWARDKIT_ROOT env vars so
+	// operational-error invocations never touch real host config or cache.
+	home := filepath.Join(t.TempDir(), "cli-contract-home-sentinel")
+	xdgCfg := filepath.Join(home, ".config")
+	localData := filepath.Join(home, ".local")
+	xdgCache := filepath.Join(home, ".cache")
+	xdgState := filepath.Join(home, ".local", "state")
+	for _, d := range []string{xdgCfg, localData, xdgCache, xdgState} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", xdgCfg)
+	t.Setenv("APPDATA", xdgCfg)
+	t.Setenv("LOCALAPPDATA", localData)
+	t.Setenv("XDG_CACHE_HOME", xdgCache)
+	t.Setenv("XDG_STATE_HOME", xdgState)
+	t.Setenv("STEWARDKIT_ROOT", "")
+
+	// Fixture paths inside t.TempDir() for triggering deterministic operational
+	// errors without ever mutating the live repository.
+	workTmp := filepath.Join(t.TempDir(), "cli-contract-work-sentinel")
+	if err := os.MkdirAll(workTmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	missingRepo := filepath.Join(workTmp, "does-not-exist-repo")
+	emptyNonGitDir := filepath.Join(workTmp, "empty-non-git")
+	if err := os.MkdirAll(emptyNonGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Broken .stewardkit.toml triggers deterministic config operational error on
+	// every repo-scoped subcommand (including ones that default to Global Mode).
+	brokenRepo := filepath.Join(workTmp, "broken-toml-repo")
+	if err := os.MkdirAll(brokenRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenRepo, ".stewardkit.toml"), []byte("[stewardkit]\nprofile = \"not-a-real-profile\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	missingSkillFile := filepath.Join(workTmp, "missing-SKILL.md")
+
+	var probeOut, probeErr bytes.Buffer
+	rootCmd := cli.NewApp(&probeOut, &probeErr).NewRootCommand()
+
+	var leafCmds []*cobra.Command
+	var collectLeaves func(cmd *cobra.Command)
+	collectLeaves = func(cmd *cobra.Command) {
+		children := cmd.Commands()
+		if len(children) == 0 {
+			leafCmds = append(leafCmds, cmd)
+			return
+		}
+		for _, ch := range children {
+			if ch.Name() == "help" || ch.Name() == "completion" {
+				continue
+			}
+			collectLeaves(ch)
+		}
+	}
+	collectLeaves(rootCmd)
+	if len(leafCmds) == 0 {
+		t.Fatal("discovered zero CLI leaf subcommands")
+	}
+
+	// Operational error args keyed by full subcommand path (without root "stewardkit").
+	badNULPath := "invalid\x00path"
+	jsonOpErrArgs := map[string][]string{
+		"install-global":       {"--mode", "invalid-mode-value", "--json"},
+		"init":                 {"--profile", "invalid-profile-value", "--json", emptyNonGitDir},
+		"config":               {"--json", brokenRepo},
+		"user-config init":     {"--profile", "invalid-profile-value", "--home", home, "--json"},
+		"user-config path":     {"--home", badNULPath, "--json"},
+		"user-config show":     {"--home", badNULPath, "--json"},
+		"user-config backfill": {"--home", home, "--json"},
+		"scaffold-ci":          {"--json", emptyNonGitDir},
+		"sync":                 {"--json", brokenRepo},
+		"uninstall-repo":       {"--json", missingRepo},
+		"check-tests":          {"--json", brokenRepo},
+		"check-bar":            {"--json", brokenRepo},
+		"nits add":             {"--category", "bad/cat", "--location", "a.go:1", "--note", "x", "--json", brokenRepo},
+		"nits archive":         {"--json", brokenRepo},
+		"nits list":            {"--json", brokenRepo},
+		"nits sync-github":     {"--json", brokenRepo},
+		"findings record":      {"--id", "F1", "--status", "open", "--summary", "t", "--json", brokenRepo},
+		"findings drop":        {"--id", "F1", "--reason", "r", "--json", brokenRepo},
+		"findings complete":    {"--summary", "done", "--json", brokenRepo},
+		"findings archive":     {"--json", brokenRepo},
+		"findings list":        {"--json", brokenRepo},
+		"doctor":               {"--kit-root", badNULPath, "--json", emptyNonGitDir},
+		"sweep-prep":           {"--json", brokenRepo},
+		"sweep-stamp":          {"--pass", "code-review", "--repo", brokenRepo, "--json"},
+		"sweep-verify":         {"--repo", brokenRepo, "--json"},
+		"skills list":          {"--json", brokenRepo},
+		"skills match":         {"--repo", brokenRepo, "--json", "backend"},
+		"skills tailor-brief":  {"--domain", "backend", "--repo", brokenRepo, "--json"},
+		"skills validate":      {"--domain", "backend", "--repo", brokenRepo, "--json", missingSkillFile},
+		"skills promote":       {"--repo", brokenRepo, "--json", "backend"},
+		"skills sync-metadata": {"--json", brokenRepo},
+		"skills cache list":    {"--repo", brokenRepo, "--json"},
+		"skills cache prune":   {"--repo", brokenRepo, "--json"},
+		"skills cache clear":   {"--repo", brokenRepo, "--json"},
+		"check-delivery":       {"--json", brokenRepo},
+		"cleanup":              {"--json", brokenRepo},
+	}
+
+	checkedInvalidFlag := 0
+	checkedJSONErrors := 0
+
+	for _, cmd := range leafCmds {
+		fullPath := strings.TrimSpace(strings.TrimPrefix(cmd.CommandPath(), "stewardkit"))
+		cmdTokens := strings.Fields(fullPath)
+		if len(cmdTokens) == 0 {
+			continue
+		}
+
+		// 1. Every subcommand MUST return exit code 2 for an unknown flag.
+		t.Run("invalid_flag/"+strings.ReplaceAll(fullPath, " ", "_"), func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			args := append(append([]string(nil), cmdTokens...), "--definitely-invalid-contract-flag")
+			code := cli.NewApp(&out, &errBuf).Execute(args)
+			if code != 2 {
+				t.Errorf("%q with unknown flag returned exit %d, want 2 (stdout=%q stderr=%q)", fullPath, code, out.String(), errBuf.String())
+			}
+		})
+		checkedInvalidFlag++
+
+		// 2. Every subcommand that defines `--json` MUST return exit code 1 with a
+		// single-line JSON error envelope `{"ok":false,"error":"..."}` on operational error.
+		if cmd.Flags().Lookup("json") == nil && cmd.InheritedFlags().Lookup("json") == nil {
+			continue
+		}
+		extraArgs, mapped := jsonOpErrArgs[fullPath]
+		if !mapped {
+			// Default fallback for any newly added --json subcommand: force broken repo.
+			extraArgs = []string{"--json", missingRepo}
+		}
+		t.Run("json_op_error/"+strings.ReplaceAll(fullPath, " ", "_"), func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			args := append(append([]string(nil), cmdTokens...), extraArgs...)
+			code := cli.NewApp(&out, &errBuf).Execute(args)
+			if code != 1 {
+				t.Fatalf("%q operational error with --json returned exit %d, want 1 (args=%v stdout=%q stderr=%q)", fullPath, code, args, out.String(), errBuf.String())
+			}
+			raw := strings.TrimSpace(out.String())
+			if raw == "" {
+				t.Fatalf("%q operational error with --json emitted empty stdout (stderr=%q)", fullPath, errBuf.String())
+			}
+			var env map[string]any
+			dec := json.NewDecoder(strings.NewReader(raw))
+			if err := dec.Decode(&env); err != nil {
+				t.Fatalf("%q operational error with --json emitted invalid JSON: %v (raw=%q)", fullPath, err, raw)
+			}
+			var trailing any
+			if err := dec.Decode(&trailing); err == nil {
+				t.Errorf("%q operational error with --json emitted multiple JSON objects (raw=%q)", fullPath, raw)
+			}
+			// Verify compact JSON representation is a single object with {"ok":false,"error":"..."}.
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, []byte(raw)); err != nil {
+				t.Fatalf("%q json.Compact failed: %v (raw=%q)", fullPath, err, raw)
+			}
+			if strings.Contains(compact.String(), "\n") {
+				t.Errorf("%q compact JSON error envelope contains newline: %q", fullPath, compact.String())
+			}
+			okVal, hasOK := env["ok"].(bool)
+			if !hasOK || okVal {
+				t.Errorf("%q JSON error envelope must have \"ok\":false, got %v (raw=%q)", fullPath, env["ok"], raw)
+			}
+			errMsg, hasErr := env["error"].(string)
+			if !hasErr || strings.TrimSpace(errMsg) == "" {
+				t.Errorf("%q JSON error envelope must have non-empty string \"error\", got %v (raw=%q)", fullPath, env["error"], raw)
+			}
+		})
+		checkedJSONErrors++
+	}
+
+	if checkedInvalidFlag < 25 {
+		t.Errorf("expected at least 25 concrete CLI subcommands checked for invalid-flag exit 2, checked %d", checkedInvalidFlag)
+	}
+	if checkedJSONErrors < 25 {
+		t.Errorf("expected at least 25 --json CLI subcommands checked for exit 1 error envelope, checked %d", checkedJSONErrors)
+	}
+}
+
+// TestLiveRepoSpecialistsValidAndFresh runs `skills.ValidateTailoredStoreBatch`
+// over the repository's committed `.stewardkit/specialists` store without any
+// direct Markdown doc reading in test code.
+func TestLiveRepoSpecialistsValidAndFresh(t *testing.T) {
+	t.Parallel()
+	root := repoRootForContractTest(t)
+	tempHome := filepath.Join(t.TempDir(), "live-spec-home-sentinel")
+	if err := os.MkdirAll(tempHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := skills.ValidateTailoredStoreBatch(context.Background(), skills.BatchValidationOptions{
+		RepoRoot: root,
+		Storage:  skills.TailoredStorageRepo,
+		// Keep StrictFingerprint false so the 30-day stale_ttl window never
+		// becomes a CI time bomb; explicitly reject stale_version,
+		// stale_fingerprint, and invalid freshness states below.
+		StrictFingerprint: false,
+		HomeDir:           tempHome,
+		Env:               map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("ValidateTailoredStoreBatch(repo) returned error: %v", err)
+	}
+	if report.CheckedCount == 0 || len(report.Results) == 0 {
+		t.Fatalf("expected committed specialists under .stewardkit/specialists, got CheckedCount=%d len(Results)=%d", report.CheckedCount, len(report.Results))
+	}
+	if !report.OK {
+		raw, _ := report.MarshalJSON()
+		t.Fatalf("committed repo specialists failed batch validation (failed=%d): %s", report.FailedCount, string(raw))
+	}
+	for _, entry := range report.Results {
+		if !entry.OK {
+			t.Errorf("committed repo specialist %q (%s) failed validation: errors=%+v", entry.Domain, entry.Path, entry.Errors)
+		}
+		if entry.Freshness != skills.FreshnessFresh && entry.Freshness != skills.FreshnessStaleTTL {
+			t.Errorf("committed repo specialist %q (%s) has unacceptable freshness %q (want %q or %q; warnings=%+v)",
+				entry.Domain, entry.Path, entry.Freshness, skills.FreshnessFresh, skills.FreshnessStaleTTL, entry.Warnings)
+		}
+	}
+}
+
+// TestTestHygieneASTContract AST-walks every `*_test.go` file across the
+// repository to enforce deterministic, race-free test hygiene:
+//   - No test function (or enclosing test + subtest) may combine `t.Parallel()`
+//     with `t.Setenv()` or `os.Chdir()`.
+//   - No `time.Sleep` in unit tests outside an explicitly allowlisted set of
+//     real subprocess process-group kill-timeout tests.
+func TestTestHygieneASTContract(t *testing.T) {
+	t.Parallel()
+	root := repoRootForContractTest(t)
+
+	// Explicitly allowlisted real subprocess kill-timeout verification tests ONLY.
+	allowedTimeSleep := map[string]bool{
+		"internal/delivery/delivery_test.go:TestResolveGhExecutableWithBlocked_MonorepoSubdirAndCheckDelivery": true,
+		"internal/gitutil/gitutil_test.go:TestRunGitTimeoutAndWaitDelay":                                       true,
+		"internal/nits/nits_test.go:TestDefaultGhRunnerAllowlistSafeResolutionAndGitEnv":                       true,
+	}
+
+	var testFiles []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".") || d.Name() == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), "_test.go") {
+			testFiles = append(testFiles, p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk repo for *_test.go: %v", err)
+	}
+	sort.Strings(testFiles)
+	if len(testFiles) == 0 {
+		t.Fatal("no *_test.go files found in repository")
+	}
+
+	fset := token.NewFileSet()
+	for _, file := range testFiles {
+		parsed, err := parser.ParseFile(fset, file, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", file, err)
+		}
+		relFile := relSlashPath(root, file)
+		imports := importAliasMap(parsed)
+
+		for _, decl := range parsed.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			fnKey := relFile + ":" + fn.Name.Name
+
+			// Track direct calls in a block (not descending into nested FuncLits)
+			// plus recursive t.Run subtest relationships.
+			type scopeStats struct {
+				parallelLine int
+				setenvLine   int
+				chdirLine    int
+				subtests     []*scopeStats
+			}
+			var analyzeScope func(body *ast.BlockStmt) *scopeStats
+			analyzeScope = func(body *ast.BlockStmt) *scopeStats {
+				st := &scopeStats{}
+				var walk func(n ast.Node)
+				walk = func(n ast.Node) {
+					if n == nil {
+						return
+					}
+					switch x := n.(type) {
+					case *ast.FuncLit:
+						// Do not attribute arbitrary helper closures' contents directly
+						// unless invoked via t.Run(...) handled below.
+						return
+					case *ast.CallExpr:
+						if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+							pos := fset.Position(x.Pos())
+							if id, isIdent := sel.X.(*ast.Ident); isIdent {
+								if imports[id.Name] == "os" && sel.Sel.Name == "Chdir" {
+									if st.chdirLine == 0 {
+										st.chdirLine = pos.Line
+									}
+								}
+							}
+							switch sel.Sel.Name {
+							case "Parallel":
+								if len(x.Args) == 0 && st.parallelLine == 0 {
+									st.parallelLine = pos.Line
+								}
+							case "Setenv":
+								if len(x.Args) == 2 && st.setenvLine == 0 {
+									st.setenvLine = pos.Line
+								}
+							case "Run":
+								// Inspect t.Run("name", func(t *testing.T) { ... }) subtest body.
+								if len(x.Args) == 2 {
+									if fl, ok := x.Args[1].(*ast.FuncLit); ok && fl.Body != nil {
+										st.subtests = append(st.subtests, analyzeScope(fl.Body))
+										return
+									}
+								}
+							}
+						}
+					}
+					ast.Inspect(n, func(child ast.Node) bool {
+						if child == nil || child == n {
+							return true
+						}
+						walk(child)
+						return false
+					})
+				}
+				walk(body)
+				return st
+			}
+
+			// Also catch time.Sleep inside any nested helper closure in fn.Body.
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "Sleep" {
+					return true
+				}
+				if id, ok := sel.X.(*ast.Ident); ok && imports[id.Name] == "time" {
+					if !allowedTimeSleep[fnKey] {
+						pos := fset.Position(call.Pos())
+						t.Errorf(
+							"%s:%d (%s): time.Sleep is forbidden in unit tests; use injectable clocks or channel synchronization",
+							relFile, pos.Line, fn.Name.Name,
+						)
+					}
+				}
+				return true
+			})
+
+			rootStats := analyzeScope(fn.Body)
+			var checkHierarchy func(s *scopeStats, ancestorParallelLine, ancestorGlobalMutLine int, ancestorMutKind string)
+			checkHierarchy = func(s *scopeStats, ancestorParallelLine, ancestorGlobalMutLine int, ancestorMutKind string) {
+				mutLine := s.setenvLine
+				mutKind := "t.Setenv"
+				if s.chdirLine != 0 && (mutLine == 0 || s.chdirLine < mutLine) {
+					mutLine = s.chdirLine
+					mutKind = "os.Chdir"
+				}
+				// Conflict within same scope.
+				if s.parallelLine != 0 && mutLine != 0 {
+					t.Errorf(
+						"%s:%d (%s): combines t.Parallel() (line %d) with %s (line %d)",
+						relFile, mutLine, fn.Name.Name, s.parallelLine, mutKind, mutLine,
+					)
+				}
+				// Ancestor called t.Parallel(), descendant calls t.Setenv() / os.Chdir().
+				if ancestorParallelLine != 0 && mutLine != 0 {
+					t.Errorf(
+						"%s:%d (%s): subtest calls %s (line %d) under parallel ancestor (line %d)",
+						relFile, mutLine, fn.Name.Name, mutKind, mutLine, ancestorParallelLine,
+					)
+				}
+				// Ancestor called t.Setenv() / os.Chdir(), descendant calls t.Parallel().
+				if ancestorGlobalMutLine != 0 && s.parallelLine != 0 {
+					t.Errorf(
+						"%s:%d (%s): subtest calls t.Parallel() (line %d) under ancestor calling %s (line %d)",
+						relFile, s.parallelLine, fn.Name.Name, s.parallelLine, ancestorMutKind, ancestorGlobalMutLine,
+					)
+				}
+				nextParallel := ancestorParallelLine
+				if nextParallel == 0 {
+					nextParallel = s.parallelLine
+				}
+				nextMut := ancestorGlobalMutLine
+				nextKind := ancestorMutKind
+				if nextMut == 0 {
+					nextMut = mutLine
+					nextKind = mutKind
+				}
+				for _, sub := range s.subtests {
+					checkHierarchy(sub, nextParallel, nextMut, nextKind)
+				}
+			}
+			checkHierarchy(rootStats, 0, 0, "")
+		}
+	}
+}
+
+// TestNoMachineSpecificPathsInGoSource scans every non-test Go source file in
+// `cmd/`, `internal/`, and `tools/` to ensure no developer workstation paths
+// (`/Users/` or `C:\Users\`) are hardcoded in production code.
+func TestNoMachineSpecificPathsInGoSource(t *testing.T) {
+	t.Parallel()
+	root := repoRootForContractTest(t)
+	snap := loadRepoNonTestASTSnapshot(t, root)
+	if len(snap.files) == 0 {
+		t.Fatal("no non-test Go files found under cmd/, internal/, tools/")
+	}
+
+	for _, file := range snap.files {
+		ast.Inspect(file.parsed, func(n ast.Node) bool {
+			bl, ok := n.(*ast.BasicLit)
+			if !ok || bl.Kind != token.STRING {
+				return true
+			}
+			val, err := strconv.Unquote(bl.Value)
+			if err != nil {
+				return true
+			}
+			if strings.Contains(val, "/Users/") || strings.Contains(val, `C:\Users\`) || strings.Contains(val, `c:\Users\`) {
+				pos := snap.fset.Position(bl.Pos())
+				t.Errorf(
+					"%s:%d: hardcoded machine-specific path literal %q is forbidden in non-test Go source",
+					file.relPath, pos.Line, val,
+				)
+			}
+			return true
+		})
+	}
+}

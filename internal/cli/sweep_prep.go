@@ -384,6 +384,12 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				default:
 					rows = append(rows, [3]string{"INFO", "simplification", "not required (0 diff candidates)"})
 				}
+				if len(report.RequiredReviewPasses) > 0 {
+					rows = append(rows, [3]string{"INFO", "required_passes", strings.Join(report.RequiredReviewPasses, ", ")})
+				}
+				if report.NonExemptTreeHash != "" {
+					rows = append(rows, [3]string{"INFO", "tree_hash", shortSHA(report.NonExemptTreeHash)})
+				}
 			}
 
 			if len(report.InteractionRefs) > 0 {

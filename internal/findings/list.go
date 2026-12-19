@@ -12,6 +12,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 // ListOptions configures ListFindings.
@@ -29,6 +30,25 @@ type FindingItem struct {
 	Status   string `json:"status"`
 	Summary  string `json:"summary"`
 	Category string `json:"category"`
+}
+
+// RedactedCopy returns a copy of FindingItem with defense-in-depth secret
+// redaction across every string field.
+func (f FindingItem) RedactedCopy() FindingItem {
+	return FindingItem{
+		ID:       prescreens.RedactSecretsInText(f.ID),
+		Triage:   prescreens.RedactSecretsInText(f.Triage),
+		Bar:      prescreens.RedactSecretsInText(f.Bar),
+		Status:   prescreens.RedactSecretsInText(f.Status),
+		Summary:  prescreens.RedactSecretsInText(f.Summary),
+		Category: prescreens.RedactSecretsInText(f.Category),
+	}
+}
+
+// MarshalJSON applies defense-in-depth secret redaction and SetEscapeHTML(false).
+func (f FindingItem) MarshalJSON() ([]byte, error) {
+	type alias FindingItem
+	return prescreens.MarshalJSONNoEscape(alias(f.RedactedCopy()))
 }
 
 // FindingsListResult is the structured result returned by ListFindings.
@@ -51,6 +71,47 @@ type FindingsListResult struct {
 	Items                     []FindingItem `json:"items"`
 }
 
+// RedactedCopy returns a deep, non-mutating copy of FindingsListResult with
+// guaranteed non-nil slices ([] rather than null) and defense-in-depth secret
+// redaction across every string field, slice element, and FindingItem.
+func (r *FindingsListResult) RedactedCopy() FindingsListResult {
+	if r == nil {
+		return FindingsListResult{
+			MissingDropReasons: []string{},
+			Items:              []FindingItem{},
+		}
+	}
+	items := make([]FindingItem, len(r.Items))
+	for i, item := range r.Items {
+		items[i] = item.RedactedCopy()
+	}
+	return FindingsListResult{
+		Mode:                      prescreens.RedactSecretsInText(r.Mode),
+		StateMode:                 prescreens.RedactSecretsInText(r.StateMode),
+		StorageMode:               prescreens.RedactSecretsInText(r.StorageMode),
+		File:                      prescreens.RedactSecretsInText(r.File),
+		Branch:                    prescreens.RedactSecretsInText(r.Branch),
+		Exists:                    r.Exists,
+		StatusFilter:              prescreens.RedactSecretsInText(r.StatusFilter),
+		TotalCount:                r.TotalCount,
+		OpenCount:                 r.OpenCount,
+		ClosedCount:               r.ClosedCount,
+		DroppedCount:              r.DroppedCount,
+		OpenFollowupCount:         r.OpenFollowupCount,
+		MaxFollowupsBeforeCheckin: r.MaxFollowupsBeforeCheckin,
+		FollowupCheckinRequired:   r.FollowupCheckinRequired,
+		MissingDropReasons:        prescreens.RedactStringSlice(r.MissingDropReasons),
+		Items:                     items,
+	}
+}
+
+// MarshalJSON guarantees non-nil slice serialization ([] instead of null),
+// defense-in-depth secret redaction, and SetEscapeHTML(false).
+func (r FindingsListResult) MarshalJSON() ([]byte, error) {
+	type alias FindingsListResult
+	return prescreens.MarshalJSONNoEscape(alias(r.RedactedCopy()))
+}
+
 func normalizeListStatusFilter(raw string) (string, error) {
 	norm := strings.ToLower(strings.TrimSpace(raw))
 	switch norm {
@@ -61,7 +122,7 @@ func normalizeListStatusFilter(raw string) (string, error) {
 	default:
 		return "", newFindingsError(
 			"invalid status filter %q: expected one of all, open, closed, dropped, followup",
-			raw,
+			prescreens.RedactSecretsInText(raw),
 		)
 	}
 }
@@ -388,7 +449,9 @@ func classifyFindingRow(triage, status string, fromDroppedSection bool) string {
 
 	isClosed := strings.HasPrefix(statusNorm, "closed") ||
 		strings.HasPrefix(statusNorm, "resolved") ||
-		strings.HasPrefix(statusNorm, "done")
+		strings.HasPrefix(statusNorm, "done") ||
+		strings.HasPrefix(statusNorm, "fixed") ||
+		strings.HasPrefix(statusNorm, "verified")
 
 	isFollowup := strings.Contains(triageNorm, "follow-up") ||
 		strings.Contains(triageNorm, "followup") ||

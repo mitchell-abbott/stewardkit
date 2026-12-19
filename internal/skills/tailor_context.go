@@ -206,6 +206,23 @@ type TailorFingerprint struct {
 	RulesHash         string `json:"rules_hash"`
 }
 
+// RedactedCopy returns a copy of TailorFingerprint with defense-in-depth secret
+// redaction applied.
+func (f TailorFingerprint) RedactedCopy() TailorFingerprint {
+	return TailorFingerprint{
+		StewardKitVersion: prescreens.RedactSecretsInText(f.StewardKitVersion),
+		StackManifestHash: prescreens.RedactSecretsInText(f.StackManifestHash),
+		RulesHash:         prescreens.RedactSecretsInText(f.RulesHash),
+	}
+}
+
+// MarshalJSON serializes TailorFingerprint with SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (f TailorFingerprint) MarshalJSON() ([]byte, error) {
+	type tailorFingerprintAlias TailorFingerprint
+	return prescreens.MarshalJSONNoEscape(tailorFingerprintAlias(f.RedactedCopy()))
+}
+
 // ManifestSummary holds concise, secret-redacted facts extracted from a single root manifest.
 type ManifestSummary struct {
 	Path      string   `json:"path"`
@@ -214,6 +231,33 @@ type ManifestSummary struct {
 	Runtime   string   `json:"runtime,omitempty"`
 	KeyDeps   []string `json:"key_deps,omitempty"`
 	Scripts   []string `json:"scripts,omitempty"`
+}
+
+func redactOptionalStringSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	return prescreens.RedactStringSlice(in)
+}
+
+// RedactedCopy returns a deep copy of ManifestSummary with defense-in-depth
+// secret redaction applied.
+func (m ManifestSummary) RedactedCopy() ManifestSummary {
+	return ManifestSummary{
+		Path:      prescreens.RedactSecretsInText(m.Path),
+		Ecosystem: prescreens.RedactSecretsInText(m.Ecosystem),
+		Languages: redactOptionalStringSlice(m.Languages),
+		Runtime:   prescreens.RedactSecretsInText(m.Runtime),
+		KeyDeps:   redactOptionalStringSlice(m.KeyDeps),
+		Scripts:   redactOptionalStringSlice(m.Scripts),
+	}
+}
+
+// MarshalJSON serializes ManifestSummary with SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (m ManifestSummary) MarshalJSON() ([]byte, error) {
+	type manifestSummaryAlias ManifestSummary
+	return prescreens.MarshalJSONNoEscape(manifestSummaryAlias(m.RedactedCopy()))
 }
 
 // RepoPolicyCues holds concise, secret-redacted policy and rules facts for a repository.
@@ -231,6 +275,31 @@ type RepoPolicyCues struct {
 	IntentExcerpt     string   `json:"intent_excerpt,omitempty"`
 }
 
+// RedactedCopy returns a deep copy of RepoPolicyCues with defense-in-depth
+// secret redaction applied.
+func (p RepoPolicyCues) RedactedCopy() RepoPolicyCues {
+	return RepoPolicyCues{
+		Mode:              prescreens.RedactSecretsInText(p.Mode),
+		Profile:           prescreens.RedactSecretsInText(p.Profile),
+		OrchestrationMode: prescreens.RedactSecretsInText(p.OrchestrationMode),
+		DefaultBranch:     prescreens.RedactSecretsInText(p.DefaultBranch),
+		PushPolicy:        prescreens.RedactSecretsInText(p.PushPolicy),
+		TestCommand:       redactOptionalStringSlice(p.TestCommand),
+		ProtectedFiles:    redactOptionalStringSlice(p.ProtectedFiles),
+		RuleFiles:         redactOptionalStringSlice(p.RuleFiles),
+		IntentFile:        prescreens.RedactSecretsInText(p.IntentFile),
+		RulesExcerpt:      prescreens.RedactSecretsInText(p.RulesExcerpt),
+		IntentExcerpt:     prescreens.RedactSecretsInText(p.IntentExcerpt),
+	}
+}
+
+// MarshalJSON serializes RepoPolicyCues with SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (p RepoPolicyCues) MarshalJSON() ([]byte, error) {
+	type repoPolicyCuesAlias RepoPolicyCues
+	return prescreens.MarshalJSONNoEscape(repoPolicyCuesAlias(p.RedactedCopy()))
+}
+
 // RepoContextPacket is the deterministic repository snapshot used for specialist tailoring,
 // freshness fingerprinting, and compact context injection alongside matched installed skills.
 type RepoContextPacket struct {
@@ -243,6 +312,41 @@ type RepoContextPacket struct {
 	Manifests   []ManifestSummary `json:"manifests"`
 	Policy      RepoPolicyCues    `json:"policy"`
 	Warnings    []string          `json:"warnings,omitempty"`
+}
+
+// RedactedCopy returns a deep copy of RepoContextPacket with guaranteed non-nil
+// required slices and defense-in-depth secret redaction applied.
+func (p *RepoContextPacket) RedactedCopy() RepoContextPacket {
+	if p == nil {
+		return RepoContextPacket{
+			Languages:  []string{},
+			Ecosystems: []string{},
+			Manifests:  []ManifestSummary{},
+		}
+	}
+	manifests := make([]ManifestSummary, len(p.Manifests))
+	for i, m := range p.Manifests {
+		manifests[i] = m.RedactedCopy()
+	}
+	return RepoContextPacket{
+		RepoRoot:    prescreens.RedactSecretsInText(p.RepoRoot),
+		RepoCacheID: prescreens.RedactSecretsInText(p.RepoCacheID),
+		Fingerprint: p.Fingerprint.RedactedCopy(),
+		Languages:   prescreens.RedactStringSlice(p.Languages),
+		Ecosystems:  prescreens.RedactStringSlice(p.Ecosystems),
+		Runtimes:    redactOptionalStringSlice(p.Runtimes),
+		Manifests:   manifests,
+		Policy:      p.Policy.RedactedCopy(),
+		Warnings:    redactOptionalStringSlice(p.Warnings),
+	}
+}
+
+// MarshalJSON serializes RepoContextPacket with SetEscapeHTML(false),
+// guaranteed non-nil slices (`[]`, never `null`), and defense-in-depth secret
+// redaction.
+func (p RepoContextPacket) MarshalJSON() ([]byte, error) {
+	type repoContextPacketAlias RepoContextPacket
+	return prescreens.MarshalJSONNoEscape(repoContextPacketAlias(p.RedactedCopy()))
 }
 
 // RepoCacheID resolves repoRoot strictly, normalizes separators and case on
@@ -279,7 +383,10 @@ func repoCacheIDForOS(repoRoot, goos string) (string, error) {
 
 func canonicalRepoRootKey(resolved, goos string) string {
 	clean := filepath.Clean(resolved)
-	slashed := strings.ReplaceAll(filepath.ToSlash(clean), `\`, "/")
+	slashed := filepath.ToSlash(clean)
+	if goos == "windows" {
+		slashed = strings.ReplaceAll(slashed, `\`, "/")
+	}
 	if goos == "windows" || goos == "darwin" {
 		slashed = strings.ToLower(slashed)
 	}

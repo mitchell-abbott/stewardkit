@@ -5,7 +5,17 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
+
+func formatPassthroughSummary(wrapper, callee string) string {
+	return fmt.Sprintf(
+		"Empty passthrough wrapper %q forwards identical arguments directly to %q",
+		prescreens.RedactSecretsInText(wrapper),
+		prescreens.RedactSecretsInText(callee),
+	)
+}
 
 func scanRedundancyPatterns(
 	relPath string,
@@ -741,7 +751,7 @@ func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, b
 							Path:      relPath,
 							StartLine: int(tok.line),
 							EndLine:   int(tokens[closeBrace].line),
-							Summary:   fmt.Sprintf("Empty passthrough wrapper %q forwards identical arguments directly to %q", candName, body[0].text),
+							Summary:   formatPassthroughSummary(candName, body[0].text),
 						})
 					}
 				}
@@ -769,7 +779,7 @@ func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, b
 									Path:      relPath,
 									StartLine: int(tok.line),
 									EndLine:   int(tokens[closeBrace].line),
-									Summary:   fmt.Sprintf("Empty passthrough wrapper %q forwards identical arguments directly to %q", candName, callee),
+									Summary:   formatPassthroughSummary(candName, callee),
 								})
 							}
 						}
@@ -1000,7 +1010,7 @@ func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, b
 			Path:      relPath,
 			StartLine: declLine,
 			EndLine:   endLine,
-			Summary:   fmt.Sprintf("Empty passthrough wrapper %q forwards identical arguments directly to %q", name, callee),
+			Summary:   formatPassthroughSummary(name, callee),
 		})
 	}
 	return out
@@ -1671,7 +1681,7 @@ func scanIndentPassthroughWrappers(relPath string, lang langID, strippedLines []
 			Path:      relPath,
 			StartLine: cl.lineNum,
 			EndLine:   body[0].lineNum,
-			Summary:   fmt.Sprintf("Empty passthrough wrapper %q forwards identical arguments directly to %q", sym, callee),
+			Summary:   formatPassthroughSummary(sym, callee),
 		})
 	}
 	return out
@@ -1831,7 +1841,7 @@ func scanLuaRedundancies(relPath string, tokens []token) []RedundancyPattern {
 							Path:      relPath,
 							StartLine: int(tok.line),
 							EndLine:   int(tokens[endIdx].line),
-							Summary:   fmt.Sprintf("Empty passthrough wrapper %q forwards identical arguments directly to %q", name, callee),
+							Summary:   formatPassthroughSummary(name, callee),
 						})
 					}
 				}
@@ -2047,7 +2057,7 @@ func scanRubyRedundancies(relPath string, tokens []token) []RedundancyPattern {
 						Path:      relPath,
 						StartLine: int(tok.line),
 						EndLine:   int(tokens[endIdx].line),
-						Summary:   fmt.Sprintf("Empty passthrough wrapper %q forwards identical arguments directly to %q", name, callee),
+						Summary:   formatPassthroughSummary(name, callee),
 					})
 				}
 			}
@@ -2190,7 +2200,7 @@ func scanElixirRedundancies(relPath string, tokens []token) []RedundancyPattern 
 						Path:      relPath,
 						StartLine: int(tok.line),
 						EndLine:   int(tokens[endIdx].line),
-						Summary:   fmt.Sprintf("Empty passthrough wrapper %q forwards identical arguments directly to %q", name, callee),
+						Summary:   formatPassthroughSummary(name, callee),
 					})
 				}
 			}
@@ -2415,7 +2425,7 @@ func scanVBNetRedundancies(relPath string, tokens []token) []RedundancyPattern {
 						Path:      relPath,
 						StartLine: int(tok.line),
 						EndLine:   int(tokens[endIdx].line),
-						Summary:   fmt.Sprintf("Empty passthrough wrapper %q forwards identical arguments directly to %q", name, callee),
+						Summary:   formatPassthroughSummary(name, callee),
 					})
 				}
 			}

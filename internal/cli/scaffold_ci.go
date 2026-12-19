@@ -36,16 +36,17 @@ func (a *App) newScaffoldCICommand() *cobra.Command {
 				return a.emitError("scaffold-ci", err, common.asJSON)
 			}
 
+			redacted := report.RedactedCopy()
 			if common.asJSON {
-				return a.emitCommandJSONStatus("scaffold-ci", report, report.OK)
+				return a.emitCommandJSONStatus("scaffold-ci", redacted, redacted.OK)
 			}
 
 			prefix := ""
-			if report.DryRun {
+			if redacted.DryRun {
 				prefix = "[dry-run] "
 			}
-			rows := make([][3]string, 0, len(report.Actions))
-			for _, action := range report.Actions {
+			rows := make([][3]string, 0, len(redacted.Actions))
+			for _, action := range redacted.Actions {
 				rowStatus := "PASS"
 				if action.Status == "skipped" {
 					rowStatus = "SKIP"
@@ -59,7 +60,7 @@ func (a *App) newScaffoldCICommand() *cobra.Command {
 				rows = append(rows, [3]string{rowStatus, action.RelPath, detail})
 			}
 			printTable(a.Stdout, rows)
-			return statusExitError(report.OK)
+			return statusExitError(redacted.OK)
 		},
 	)
 

@@ -125,10 +125,11 @@ type RedundancyPattern struct {
 	Snippet   string `json:"snippet"`
 }
 
-// MarshalJSON applies mandatory defense-in-depth secret redaction to Path, Summary, and Snippet.
+// MarshalJSON applies mandatory defense-in-depth secret redaction to RuleID, Path, Summary, and Snippet.
 func (p RedundancyPattern) MarshalJSON() ([]byte, error) {
 	type alias RedundancyPattern
 	out := alias(p)
+	out.RuleID = prescreens.RedactSecretsInText(out.RuleID)
 	out.Path = prescreens.RedactSecretsInText(out.Path)
 	out.Summary = prescreens.RedactSecretsInText(out.Summary)
 	out.Snippet = prescreens.RedactSecretsInText(out.Snippet)
@@ -167,6 +168,8 @@ func (r SimplifyReport) RedactedCopy() SimplifyReport {
 		RedundancyPatterns:     make([]RedundancyPattern, len(r.RedundancyPatterns)),
 	}
 	for i, c := range r.CloneClusters {
+		c.CloneType = prescreens.RedactSecretsInText(c.CloneType)
+		c.Partition = prescreens.RedactSecretsInText(c.Partition)
 		occs := make([]prescreens.CloneOccurrence, len(c.Occurrences))
 		for j, occ := range c.Occurrences {
 			occ.Path = prescreens.RedactSecretsInText(occ.Path)
@@ -191,6 +194,7 @@ func (r SimplifyReport) RedactedCopy() SimplifyReport {
 		out.UnusedHelperCandidates[i] = u
 	}
 	for i, p := range r.RedundancyPatterns {
+		p.RuleID = prescreens.RedactSecretsInText(p.RuleID)
 		p.Path = prescreens.RedactSecretsInText(p.Path)
 		p.Summary = prescreens.RedactSecretsInText(p.Summary)
 		p.Snippet = prescreens.RedactSecretsInText(p.Snippet)

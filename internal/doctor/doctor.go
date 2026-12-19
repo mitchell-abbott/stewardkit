@@ -4,12 +4,15 @@
 package doctor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -21,6 +24,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	stewardkit "github.com/mitchell-abbott/stewardkit"
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
@@ -80,23 +84,64 @@ type DoctorJSONPayload struct {
 	Checks            []checks.CheckResult `json:"checks"`
 }
 
-// ToJSONPayload converts a DoctorReport into its JSON-serializable payload with
-// a guaranteed non-nil Checks slice (so empty checks serialize as `[]`, never `null`).
-func (r *DoctorReport) ToJSONPayload() DoctorJSONPayload {
+type doctorJSONPayloadAlias DoctorJSONPayload
+
+// RedactedCopy returns a deep copy of DoctorReport with a guaranteed non-nil
+// Checks slice and defense-in-depth secret redaction applied to all string
+// fields and every check's Name, Status, and Detail.
+func (r *DoctorReport) RedactedCopy() DoctorReport {
 	if r == nil {
-		return DoctorJSONPayload{
+		return DoctorReport{
 			Checks: []checks.CheckResult{},
 		}
 	}
-	outChecks := make([]checks.CheckResult, len(r.Checks))
-	copy(outChecks, r.Checks)
-	return DoctorJSONPayload{
+	return DoctorReport{
 		OK:                r.OK,
-		Mode:              r.Mode,
-		Profile:           r.Profile,
-		OrchestrationMode: r.OrchestrationMode,
-		Repo:              r.RepoRoot,
-		Checks:            outChecks,
+		Mode:              prescreens.RedactSecretsInText(r.Mode),
+		Profile:           prescreens.RedactSecretsInText(r.Profile),
+		OrchestrationMode: prescreens.RedactSecretsInText(r.OrchestrationMode),
+		RepoRoot:          prescreens.RedactSecretsInText(r.RepoRoot),
+		Checks:            prescreens.RedactCheckResults(r.Checks),
+	}
+}
+
+func (p DoctorJSONPayload) redactedCopy() DoctorJSONPayload {
+	return DoctorJSONPayload{
+		OK:                p.OK,
+		Mode:              prescreens.RedactSecretsInText(p.Mode),
+		Profile:           prescreens.RedactSecretsInText(p.Profile),
+		OrchestrationMode: prescreens.RedactSecretsInText(p.OrchestrationMode),
+		Repo:              prescreens.RedactSecretsInText(p.Repo),
+		Checks:            prescreens.RedactCheckResults(p.Checks),
+	}
+}
+
+// MarshalJSON serializes DoctorReport using SetEscapeHTML(false), guaranteed
+// non-nil slices (`[]`, never `null`), and defense-in-depth secret redaction.
+func (r DoctorReport) MarshalJSON() ([]byte, error) {
+	type doctorReportAlias DoctorReport
+	return prescreens.MarshalJSONNoEscape(doctorReportAlias(r.RedactedCopy()))
+}
+
+// MarshalJSON serializes DoctorJSONPayload using SetEscapeHTML(false),
+// guaranteed non-nil slices (`[]`, never `null`), and defense-in-depth secret
+// redaction on Repo and every check's Name, Status, and Detail.
+func (p DoctorJSONPayload) MarshalJSON() ([]byte, error) {
+	return prescreens.MarshalJSONNoEscape(doctorJSONPayloadAlias(p.redactedCopy()))
+}
+
+// ToJSONPayload converts a DoctorReport into its JSON-serializable payload with
+// a guaranteed non-nil Checks slice (so empty checks serialize as `[]`, never
+// `null`) and defense-in-depth secret redaction applied.
+func (r *DoctorReport) ToJSONPayload() DoctorJSONPayload {
+	redacted := r.RedactedCopy()
+	return DoctorJSONPayload{
+		OK:                redacted.OK,
+		Mode:              redacted.Mode,
+		Profile:           redacted.Profile,
+		OrchestrationMode: redacted.OrchestrationMode,
+		Repo:              redacted.RepoRoot,
+		Checks:            redacted.Checks,
 	}
 }
 
@@ -135,6 +180,13 @@ func CheckDiskSpaceWithOptions(
 	if cfg == nil {
 		defaultCfg, _ := config.DefaultConfigForProfile("standard")
 		cfg = defaultCfg
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return checks.CheckResult{
+			Name:   "disk_space",
+			Status: checks.StatusPass,
+			Detail: "skipped (excluded by user config)",
+		}
 	}
 
 	var threshold float64
@@ -286,270 +338,596 @@ func CheckDiskSpaceWithOptions(
 	}
 }
 
+// canonicalOdysseusHeadings defines the exact 4 H2 headings required in exact
+// order outside fenced code blocks for every bundled StewardKit workflow skill.
+var canonicalOdysseusHeadings = []string{
+	"When to use",
+	"Procedure",
+	"Pitfalls",
+	"Verification",
+}
+
 // ValidateKitManifests validates plugin.json, .claude-plugin/plugin.json,
+// .claude-plugin/marketplace.json (when present or inside a source checkout),
 // rules/AGENTS.md (no YAML frontmatter, <= 24,000 bytes), and every
-// skills/<name>/SKILL.md inside kitRoot, returning all schema/read errors.
+// skills/<name>/SKILL.md inside kitRoot (strict {name, description}
+// frontmatter allowlist + 4 canonical Odysseus H2 headings in exact order
+// outside fenced code blocks), returning all schema/read errors.
 func ValidateKitManifests(kitRoot string) []string {
 	errs := []string{}
 
-	// 1. Antigravity plugin.json
-	pluginJSON := filepath.Join(kitRoot, "plugin.json")
-	if !isRegularFileFollowingSymlinks(pluginJSON) {
-		errs = append(errs, "missing plugin.json")
-	} else {
-		rawText, readErr := readRegularUTF8FollowingSymlinks(pluginJSON, maxManifestReadBytes)
-		if readErr != nil {
-			errs = append(errs, fmt.Sprintf("invalid plugin.json: %v", readErr))
-		} else {
-			var decoded any
-			if jerr := json.Unmarshal([]byte(rawText), &decoded); jerr != nil {
-				errs = append(errs, fmt.Sprintf("invalid plugin.json: %v", jerr))
-			} else if data, ok := decoded.(map[string]any); !ok {
-				errs = append(errs, "plugin.json must be a JSON object")
-			} else {
-				var unknown []string
-				for k := range data {
-					if !harnesses.AntigravityPluginAllowedKeys[k] {
-						unknown = append(unknown, k)
-					}
-				}
-				sort.Strings(unknown)
-				if len(unknown) > 0 {
-					errs = append(errs, fmt.Sprintf("plugin.json has disallowed key(s): %s", strings.Join(unknown, ", ")))
-				}
-				if name, ok := data["name"].(string); !ok || strings.TrimSpace(name) == "" {
-					errs = append(errs, "plugin.json missing non-empty 'name'")
-				}
-				if desc, ok := data["description"].(string); !ok || strings.TrimSpace(desc) == "" {
-					errs = append(errs, "plugin.json missing non-empty 'description'")
-				}
-				if rawPrompts, hasPrompts := data["suggestedPrompts"]; hasPrompts {
-					prompts, ok := rawPrompts.([]any)
-					if !ok {
-						errs = append(errs, "plugin.json 'suggestedPrompts' must be a list")
-					} else if len(prompts) > harnesses.AntigravityMaxSuggestedPrompts {
-						errs = append(errs, fmt.Sprintf(
-							"plugin.json has %d suggestedPrompts (max %d)",
-							len(prompts),
-							harnesses.AntigravityMaxSuggestedPrompts,
-						))
-					}
-				}
+	pluginErrs, pluginVersion := validateAntigravityPluginManifest(kitRoot)
+	errs = append(errs, pluginErrs...)
+
+	claudeErrs, claudeVersion := validateClaudePluginManifest(kitRoot, pluginVersion)
+	errs = append(errs, claudeErrs...)
+
+	marketplaceJSON := filepath.Join(kitRoot, ".claude-plugin", "marketplace.json")
+	_, mktLstatErr := os.Lstat(marketplaceJSON)
+	marketplacePresent := mktLstatErr == nil || !errors.Is(mktLstatErr, os.ErrNotExist)
+	isSourceCheckout := isRegularFileFollowingSymlinks(filepath.Join(kitRoot, "embed.go"))
+	if marketplacePresent || isSourceCheckout {
+		errs = append(errs, validateMarketplaceManifest(kitRoot, marketplaceJSON, pluginVersion, claudeVersion)...)
+	}
+
+	errs = append(errs, validateBundledRulesFile(kitRoot)...)
+	errs = append(errs, validateBundledSkillsDir(kitRoot)...)
+
+	return errs
+}
+
+func loadJSONObjectManifest(path, label string) (map[string]any, string) {
+	if !isRegularFileFollowingSymlinks(path) {
+		if _, lerr := os.Lstat(path); errors.Is(lerr, os.ErrNotExist) {
+			return nil, "missing " + label
+		}
+		return nil, fmt.Sprintf("invalid %s: not a regular file", label)
+	}
+	rawText, readErr := readRegularUTF8FollowingSymlinks(path, maxManifestReadBytes)
+	if readErr != nil {
+		return nil, fmt.Sprintf("invalid %s: %v", label, readErr)
+	}
+	var decoded any
+	if jerr := json.Unmarshal([]byte(rawText), &decoded); jerr != nil {
+		return nil, fmt.Sprintf("invalid %s: %v", label, jerr)
+	}
+	data, ok := decoded.(map[string]any)
+	if !ok {
+		return nil, label + " must be a JSON object"
+	}
+	return data, ""
+}
+
+func resolveKitRootBestEffort(kitRoot string) string {
+	resolvedKit, err := fsutil.ResolvePathStrictCycles(kitRoot)
+	if err != nil {
+		return filepath.Clean(kitRoot)
+	}
+	return resolvedKit
+}
+
+func validateContainedKitRelPath(resolvedKit, rawPath, errPrefix string) []string {
+	if fsutil.IsAnchoredPath(rawPath) {
+		return []string{fmt.Sprintf("%s path must be relative: %s", errPrefix, pythonRepr(rawPath))}
+	}
+	candidate := fsutil.JoinPreservingRaw(resolvedKit, rawPath)
+	resolvedEntry, rerr := fsutil.ResolvePathStrictCycles(candidate)
+	if rerr != nil {
+		return []string{fmt.Sprintf("%s path cannot be resolved (%s): %v", errPrefix, pythonRepr(rawPath), rerr)}
+	}
+	if !fsutil.IsWithinRoot(resolvedKit, resolvedEntry) {
+		return []string{fmt.Sprintf("%s path escapes kit root: %s", errPrefix, pythonRepr(rawPath))}
+	}
+	if _, serr := os.Stat(resolvedEntry); serr != nil {
+		return []string{fmt.Sprintf("%s path does not exist: %s", errPrefix, pythonRepr(rawPath))}
+	}
+	return nil
+}
+
+func validateAntigravityPluginManifest(kitRoot string) ([]string, string) {
+	data, errMsg := loadJSONObjectManifest(filepath.Join(kitRoot, "plugin.json"), "plugin.json")
+	if errMsg != "" {
+		return []string{errMsg}, ""
+	}
+
+	var errs []string
+	var unknown []string
+	for k := range data {
+		if !harnesses.AntigravityPluginAllowedKeys[k] {
+			unknown = append(unknown, k)
+		}
+	}
+	sort.Strings(unknown)
+	if len(unknown) > 0 {
+		errs = append(errs, fmt.Sprintf("plugin.json has disallowed key(s): %s", strings.Join(unknown, ", ")))
+	}
+	if name, ok := data["name"].(string); !ok || strings.TrimSpace(name) == "" {
+		errs = append(errs, "plugin.json missing non-empty 'name'")
+	}
+	if desc, ok := data["description"].(string); !ok || strings.TrimSpace(desc) == "" {
+		errs = append(errs, "plugin.json missing non-empty 'description'")
+	}
+
+	var pluginVersion string
+	if rawVer, hasVer := data["version"]; hasVer {
+		if v, ok := rawVer.(string); ok {
+			pluginVersion = strings.TrimSpace(v)
+		}
+	}
+	if rawPrompts, hasPrompts := data["suggestedPrompts"]; hasPrompts {
+		prompts, ok := rawPrompts.([]any)
+		if !ok {
+			errs = append(errs, "plugin.json 'suggestedPrompts' must be a list")
+		} else if len(prompts) > harnesses.AntigravityMaxSuggestedPrompts {
+			errs = append(errs, fmt.Sprintf(
+				"plugin.json has %d suggestedPrompts (max %d)",
+				len(prompts),
+				harnesses.AntigravityMaxSuggestedPrompts,
+			))
+		}
+	}
+	return errs, pluginVersion
+}
+
+func parseClaudePluginSkillsField(skillsVal any) ([]string, string) {
+	switch sv := skillsVal.(type) {
+	case string:
+		if strings.TrimSpace(sv) == "" {
+			return nil, ".claude-plugin/plugin.json 'skills' must be a non-empty string or list of non-empty strings"
+		}
+		return []string{strings.TrimSpace(sv)}, ""
+	case []any:
+		if len(sv) == 0 {
+			return nil, ".claude-plugin/plugin.json 'skills' must be a non-empty string or list of non-empty strings"
+		}
+		out := make([]string, 0, len(sv))
+		for _, item := range sv {
+			s, ok := item.(string)
+			if !ok || strings.TrimSpace(s) == "" {
+				return nil, ".claude-plugin/plugin.json 'skills' must be a non-empty string or list of non-empty strings"
 			}
+			out = append(out, strings.TrimSpace(s))
+		}
+		return out, ""
+	default:
+		return nil, ".claude-plugin/plugin.json 'skills' must be a non-empty string or list of non-empty strings"
+	}
+}
+
+func validateClaudePluginManifest(kitRoot, pluginVersion string) ([]string, string) {
+	cdata, errMsg := loadJSONObjectManifest(filepath.Join(kitRoot, ".claude-plugin", "plugin.json"), ".claude-plugin/plugin.json")
+	if errMsg != "" {
+		return []string{errMsg}, ""
+	}
+
+	var errs []string
+	reqKeys := make([]string, 0, len(harnesses.ClaudePluginRequiredKeys))
+	for k := range harnesses.ClaudePluginRequiredKeys {
+		reqKeys = append(reqKeys, k)
+	}
+	sort.Strings(reqKeys)
+	for _, key := range reqKeys {
+		if val, ok := cdata[key].(string); !ok || strings.TrimSpace(val) == "" {
+			errs = append(errs, fmt.Sprintf(".claude-plugin/plugin.json missing non-empty '%s'", key))
 		}
 	}
 
-	// 2. Claude .claude-plugin/plugin.json
-	claudeJSON := filepath.Join(kitRoot, ".claude-plugin", "plugin.json")
-	if !isRegularFileFollowingSymlinks(claudeJSON) {
-		errs = append(errs, "missing .claude-plugin/plugin.json")
-	} else {
-		rawText, readErr := readRegularUTF8FollowingSymlinks(claudeJSON, maxManifestReadBytes)
-		if readErr != nil {
-			errs = append(errs, fmt.Sprintf("invalid .claude-plugin/plugin.json: %v", readErr))
-		} else {
-			var decoded any
-			if jerr := json.Unmarshal([]byte(rawText), &decoded); jerr != nil {
-				errs = append(errs, fmt.Sprintf("invalid .claude-plugin/plugin.json: %v", jerr))
-			} else if cdata, ok := decoded.(map[string]any); !ok {
-				errs = append(errs, ".claude-plugin/plugin.json must be a JSON object")
-			} else {
-				reqKeys := make([]string, 0, len(harnesses.ClaudePluginRequiredKeys))
-				for k := range harnesses.ClaudePluginRequiredKeys {
-					reqKeys = append(reqKeys, k)
-				}
-				sort.Strings(reqKeys)
-				for _, key := range reqKeys {
-					if val, ok := cdata[key].(string); !ok || strings.TrimSpace(val) == "" {
-						errs = append(errs, fmt.Sprintf(".claude-plugin/plugin.json missing non-empty '%s'", key))
-					}
-				}
-
-				skillsVal, hasSkills := cdata["skills"]
-				if !hasSkills || skillsVal == nil {
-					errs = append(errs, ".claude-plugin/plugin.json missing 'skills'")
-				} else {
-					var skillEntries []string
-					switch sv := skillsVal.(type) {
-					case string:
-						if strings.TrimSpace(sv) == "" {
-							errs = append(errs, ".claude-plugin/plugin.json 'skills' must be a non-empty string or list of non-empty strings")
-						} else {
-							skillEntries = append(skillEntries, strings.TrimSpace(sv))
-						}
-					case []any:
-						valid := len(sv) > 0
-						for _, item := range sv {
-							s, ok := item.(string)
-							if !ok || strings.TrimSpace(s) == "" {
-								valid = false
-								break
-							}
-							skillEntries = append(skillEntries, strings.TrimSpace(s))
-						}
-						if !valid {
-							skillEntries = nil
-							errs = append(errs, ".claude-plugin/plugin.json 'skills' must be a non-empty string or list of non-empty strings")
-						}
-					default:
-						errs = append(errs, ".claude-plugin/plugin.json 'skills' must be a non-empty string or list of non-empty strings")
-					}
-
-					resolvedKit, kitErr := fsutil.ResolvePathStrictCycles(kitRoot)
-					if kitErr != nil {
-						resolvedKit = filepath.Clean(kitRoot)
-					}
-					for _, entry := range skillEntries {
-						if fsutil.IsAnchoredPath(entry) {
-							errs = append(errs, fmt.Sprintf(
-								".claude-plugin/plugin.json 'skills' path must be relative: %s",
-								pythonRepr(entry),
-							))
-							continue
-						}
-						candidate := fsutil.JoinPreservingRaw(resolvedKit, entry)
-						resolvedEntry, rerr := fsutil.ResolvePathStrictCycles(candidate)
-						if rerr != nil {
-							errs = append(errs, fmt.Sprintf(
-								".claude-plugin/plugin.json 'skills' path cannot be resolved (%s): %v",
-								pythonRepr(entry),
-								rerr,
-							))
-							continue
-						}
-						if !fsutil.IsWithinRoot(resolvedKit, resolvedEntry) {
-							errs = append(errs, fmt.Sprintf(
-								".claude-plugin/plugin.json 'skills' path escapes kit root: %s",
-								pythonRepr(entry),
-							))
-						} else if _, serr := os.Stat(resolvedEntry); serr != nil {
-							errs = append(errs, fmt.Sprintf(
-								".claude-plugin/plugin.json 'skills' path does not exist: %s",
-								pythonRepr(entry),
-							))
-						}
-					}
-				}
-			}
+	var claudeVersion string
+	if rawVer, hasVer := cdata["version"]; hasVer {
+		if v, ok := rawVer.(string); ok {
+			claudeVersion = strings.TrimSpace(v)
 		}
 	}
+	if pluginVersion != "" && claudeVersion != "" && pluginVersion != claudeVersion {
+		errs = append(errs, fmt.Sprintf(
+			"plugin.json version (%s) != .claude-plugin/plugin.json version (%s)",
+			pythonRepr(pluginVersion),
+			pythonRepr(claudeVersion),
+		))
+	}
 
-	// 3. Bundled rules/AGENTS.md (no YAML frontmatter, <= 24,000 bytes)
+	skillsVal, hasSkills := cdata["skills"]
+	if !hasSkills || skillsVal == nil {
+		errs = append(errs, ".claude-plugin/plugin.json missing 'skills'")
+		return errs, claudeVersion
+	}
+
+	skillEntries, parseErr := parseClaudePluginSkillsField(skillsVal)
+	if parseErr != "" {
+		errs = append(errs, parseErr)
+		return errs, claudeVersion
+	}
+
+	resolvedKit := resolveKitRootBestEffort(kitRoot)
+	for _, entry := range skillEntries {
+		errs = append(errs, validateContainedKitRelPath(resolvedKit, entry, ".claude-plugin/plugin.json 'skills'")...)
+	}
+	return errs, claudeVersion
+}
+
+func validateBundledRulesFile(kitRoot string) []string {
 	rulesFile := filepath.Join(kitRoot, "rules", "AGENTS.md")
 	if !isRegularFileFollowingSymlinks(rulesFile) {
-		errs = append(errs, "missing rules/AGENTS.md")
+		return []string{"missing rules/AGENTS.md"}
+	}
+	rawBytes, readErr := readRegularBytesFollowingSymlinks(rulesFile, maxManifestReadBytes, true)
+	if readErr != nil {
+		return []string{fmt.Sprintf("unreadable rules/AGENTS.md: %v", readErr)}
+	}
+	var errs []string
+	if len(rawBytes) > harnesses.AntigravityMaxRuleBytes {
+		errs = append(errs, fmt.Sprintf(
+			"rules/AGENTS.md is %s bytes (exceeds max rule size of %s bytes)",
+			installer.FormatIntWithCommas(len(rawBytes)),
+			installer.FormatIntWithCommas(harnesses.AntigravityMaxRuleBytes),
+		))
+	}
+	if strings.HasPrefix(strings.TrimLeftFunc(string(rawBytes), unicode.IsSpace), "---") {
+		errs = append(errs, "rules/AGENTS.md must not start with YAML frontmatter")
+	}
+	return errs
+}
+
+func validateBundledSkillFile(skillsDir, sname string) []string {
+	skillMD := filepath.Join(skillsDir, sname, "SKILL.md")
+	if !isRegularFileFollowingSymlinks(skillMD) {
+		return []string{fmt.Sprintf("skills/%s: missing SKILL.md", sname)}
+	}
+	skillText, readErr := readRegularUTF8FollowingSymlinks(skillMD, maxManifestReadBytes)
+	if readErr != nil {
+		return []string{fmt.Sprintf("skills/%s/SKILL.md: unreadable or invalid UTF-8 (%v)", sname, readErr)}
+	}
+	fm := skills.ParseFrontmatter(skillText)
+	if fm == nil {
+		return []string{fmt.Sprintf("skills/%s/SKILL.md: missing or invalid YAML frontmatter", sname)}
+	}
+
+	var errs []string
+	var extraKeys []string
+	for k := range fm {
+		if k != "name" && k != "description" {
+			extraKeys = append(extraKeys, k)
+		}
+	}
+	sort.Strings(extraKeys)
+	if len(extraKeys) > 0 {
+		errs = append(errs, fmt.Sprintf(
+			"skills/%s/SKILL.md: disallowed frontmatter key(s): %s (allowed: name, description)",
+			sname,
+			strings.Join(extraKeys, ", "),
+		))
+	}
+	if fmName, ok := fm["name"]; !ok || fmName != sname {
+		nameRepr := "None"
+		if ok {
+			nameRepr = pythonRepr(fmName)
+		}
+		errs = append(errs, fmt.Sprintf(
+			"skills/%s/SKILL.md: frontmatter name %s != directory name %s",
+			sname,
+			nameRepr,
+			pythonRepr(sname),
+		))
+	}
+	if strings.TrimSpace(fm["description"]) == "" {
+		errs = append(errs, fmt.Sprintf("skills/%s/SKILL.md: missing non-empty description", sname))
+	}
+	errs = append(errs, validateOdysseusHeadings(sname, extractBundledSkillH2Headings(skillText))...)
+	return errs
+}
+
+func validateBundledSkillsDir(kitRoot string) []string {
+	skillsDir := filepath.Join(kitRoot, "skills")
+	if !isDirSafe(skillsDir) {
+		return []string{"missing skills/ directory"}
+	}
+	entries, rerr := os.ReadDir(skillsDir)
+	if rerr != nil {
+		return []string{fmt.Sprintf("unreadable skills/ directory: %v", rerr)}
+	}
+	var skillDirNames []string
+	for _, ent := range entries {
+		if isDirSafe(filepath.Join(skillsDir, ent.Name())) {
+			skillDirNames = append(skillDirNames, ent.Name())
+		}
+	}
+	sort.Strings(skillDirNames)
+	if len(skillDirNames) == 0 {
+		return []string{"skills/ contains no skill directories"}
+	}
+	var errs []string
+	for _, sname := range skillDirNames {
+		errs = append(errs, validateBundledSkillFile(skillsDir, sname)...)
+	}
+	return errs
+}
+
+func validateMarketplaceManifest(
+	kitRoot string,
+	marketplaceJSON string,
+	pluginVersion string,
+	claudeVersion string,
+) []string {
+	mdata, errMsg := loadJSONObjectManifest(marketplaceJSON, ".claude-plugin/marketplace.json")
+	if errMsg != "" {
+		return []string{errMsg}
+	}
+
+	var errs []string
+	if name, ok := mdata["name"].(string); !ok || strings.TrimSpace(name) == "" {
+		errs = append(errs, ".claude-plugin/marketplace.json missing non-empty 'name'")
+	}
+
+	if ownerObj, ok := mdata["owner"].(map[string]any); !ok {
+		errs = append(errs, ".claude-plugin/marketplace.json missing object 'owner'")
+	} else if ownerName, ok := ownerObj["name"].(string); !ok || strings.TrimSpace(ownerName) == "" {
+		errs = append(errs, ".claude-plugin/marketplace.json missing non-empty 'owner.name'")
+	}
+
+	var metaVersion string
+	if metaObj, ok := mdata["metadata"].(map[string]any); !ok {
+		errs = append(errs, ".claude-plugin/marketplace.json missing object 'metadata'")
+	} else if mv, ok := metaObj["version"].(string); !ok || strings.TrimSpace(mv) == "" {
+		errs = append(errs, ".claude-plugin/marketplace.json missing non-empty 'metadata.version'")
 	} else {
-		rawBytes, readErr := readRegularBytesFollowingSymlinks(rulesFile, maxManifestReadBytes, true)
-		if readErr != nil {
-			errs = append(errs, fmt.Sprintf("unreadable rules/AGENTS.md: %v", readErr))
-		} else {
-			if len(rawBytes) > harnesses.AntigravityMaxRuleBytes {
-				errs = append(errs, fmt.Sprintf(
-					"rules/AGENTS.md is %s bytes (exceeds max rule size of %s bytes)",
-					installer.FormatIntWithCommas(len(rawBytes)),
-					installer.FormatIntWithCommas(harnesses.AntigravityMaxRuleBytes),
-				))
-			}
-			text := string(rawBytes)
-			if strings.HasPrefix(strings.TrimLeftFunc(text, unicode.IsSpace), "---") {
-				errs = append(errs, "rules/AGENTS.md must not start with YAML frontmatter")
-			}
+		metaVersion = strings.TrimSpace(mv)
+	}
+
+	if rawTopVer, hasTopVer := mdata["version"]; hasTopVer {
+		if tv, ok := rawTopVer.(string); !ok || strings.TrimSpace(tv) == "" {
+			errs = append(errs, ".claude-plugin/marketplace.json 'version' must be a non-empty string")
+		} else if metaVersion != "" && strings.TrimSpace(tv) != metaVersion {
+			errs = append(errs, fmt.Sprintf(
+				".claude-plugin/marketplace.json version (%s) != metadata.version (%s)",
+				pythonRepr(strings.TrimSpace(tv)),
+				pythonRepr(metaVersion),
+			))
 		}
 	}
 
-	// 4. Skills under skills/<name>/SKILL.md
-	skillsDir := filepath.Join(kitRoot, "skills")
-	if !isDirSafe(skillsDir) {
-		errs = append(errs, "missing skills/ directory")
-	} else {
-		entries, rerr := os.ReadDir(skillsDir)
-		if rerr != nil {
-			errs = append(errs, fmt.Sprintf("unreadable skills/ directory: %v", rerr))
+	if metaVersion != "" {
+		if pluginVersion != "" && metaVersion != pluginVersion {
+			errs = append(errs, fmt.Sprintf(
+				".claude-plugin/marketplace.json metadata.version (%s) != plugin.json version (%s)",
+				pythonRepr(metaVersion),
+				pythonRepr(pluginVersion),
+			))
+		}
+		if claudeVersion != "" && metaVersion != claudeVersion {
+			errs = append(errs, fmt.Sprintf(
+				".claude-plugin/marketplace.json metadata.version (%s) != .claude-plugin/plugin.json version (%s)",
+				pythonRepr(metaVersion),
+				pythonRepr(claudeVersion),
+			))
+		}
+	}
+
+	rawPlugins, hasPlugins := mdata["plugins"]
+	pluginsList, ok := rawPlugins.([]any)
+	if !hasPlugins || !ok || len(pluginsList) == 0 {
+		errs = append(errs, ".claude-plugin/marketplace.json missing non-empty 'plugins' list")
+		return errs
+	}
+
+	resolvedKit := resolveKitRootBestEffort(kitRoot)
+	for idx, rawEntry := range pluginsList {
+		pObj, ok := rawEntry.(map[string]any)
+		if !ok {
+			errs = append(errs, fmt.Sprintf(".claude-plugin/marketplace.json plugins[%d] must be a JSON object", idx))
+			continue
+		}
+		if pname, ok := pObj["name"].(string); !ok || strings.TrimSpace(pname) == "" {
+			errs = append(errs, fmt.Sprintf(".claude-plugin/marketplace.json plugins[%d] missing non-empty 'name'", idx))
+		}
+		if pver, ok := pObj["version"].(string); !ok || strings.TrimSpace(pver) == "" {
+			errs = append(errs, fmt.Sprintf(".claude-plugin/marketplace.json plugins[%d] missing non-empty 'version'", idx))
 		} else {
-			var skillDirNames []string
-			for _, ent := range entries {
-				full := filepath.Join(skillsDir, ent.Name())
-				if isDirSafe(full) {
-					skillDirNames = append(skillDirNames, ent.Name())
-				}
+			pver = strings.TrimSpace(pver)
+			if metaVersion != "" && pver != metaVersion {
+				errs = append(errs, fmt.Sprintf(
+					".claude-plugin/marketplace.json plugins[%d].version (%s) != metadata.version (%s)",
+					idx,
+					pythonRepr(pver),
+					pythonRepr(metaVersion),
+				))
 			}
-			sort.Strings(skillDirNames)
-			if len(skillDirNames) == 0 {
-				errs = append(errs, "skills/ contains no skill directories")
+			if pluginVersion != "" && pver != pluginVersion {
+				errs = append(errs, fmt.Sprintf(
+					".claude-plugin/marketplace.json plugins[%d].version (%s) != plugin.json version (%s)",
+					idx,
+					pythonRepr(pver),
+					pythonRepr(pluginVersion),
+				))
 			}
-			for _, sname := range skillDirNames {
-				skillMD := filepath.Join(skillsDir, sname, "SKILL.md")
-				if !isRegularFileFollowingSymlinks(skillMD) {
-					errs = append(errs, fmt.Sprintf("skills/%s: missing SKILL.md", sname))
-					continue
-				}
-				skillText, readErr := readRegularUTF8FollowingSymlinks(skillMD, maxManifestReadBytes)
-				if readErr != nil {
-					errs = append(errs, fmt.Sprintf("skills/%s/SKILL.md: unreadable or invalid UTF-8 (%v)", sname, readErr))
-					continue
-				}
-				fm := skills.ParseFrontmatter(skillText)
-				if fm == nil {
-					errs = append(errs, fmt.Sprintf("skills/%s/SKILL.md: missing or invalid YAML frontmatter", sname))
-					continue
-				}
-				if fmName, ok := fm["name"]; !ok || fmName != sname {
-					nameRepr := "None"
-					if ok {
-						nameRepr = pythonRepr(fmName)
-					}
-					errs = append(errs, fmt.Sprintf(
-						"skills/%s/SKILL.md: frontmatter name %s != directory name %s",
-						sname,
-						nameRepr,
-						pythonRepr(sname),
-					))
-				}
-				if strings.TrimSpace(fm["description"]) == "" {
-					errs = append(errs, fmt.Sprintf("skills/%s/SKILL.md: missing non-empty description", sname))
-				}
+			if claudeVersion != "" && pver != claudeVersion {
+				errs = append(errs, fmt.Sprintf(
+					".claude-plugin/marketplace.json plugins[%d].version (%s) != .claude-plugin/plugin.json version (%s)",
+					idx,
+					pythonRepr(pver),
+					pythonRepr(claudeVersion),
+				))
 			}
 		}
+
+		srcVal, hasSrc := pObj["source"].(string)
+		src := strings.TrimSpace(srcVal)
+		if !hasSrc || src == "" {
+			errs = append(errs, fmt.Sprintf(".claude-plugin/marketplace.json plugins[%d] missing non-empty 'source'", idx))
+			continue
+		}
+		errPrefix := fmt.Sprintf(".claude-plugin/marketplace.json plugins[%d] 'source'", idx)
+		errs = append(errs, validateContainedKitRelPath(resolvedKit, src, errPrefix)...)
 	}
 
 	return errs
 }
 
-func resolveKitRootForDoctor(
+// extractBundledSkillH2Headings returns all ATX H2 (`## ...`) heading titles in
+// the Markdown body of a bundled SKILL.md outside CommonMark fenced code blocks.
+func extractBundledSkillH2Headings(skillText string) []string {
+	cleaned := strings.TrimPrefix(skillText, "\ufeff")
+	cleaned = strings.ReplaceAll(cleaned, "\r\n", "\n")
+	cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
+	lines := strings.Split(cleaned, "\n")
+
+	startIdx := 0
+	if len(lines) > 0 && strings.TrimRight(lines[0], " \t") == "---" {
+		for idx := 1; idx < len(lines); idx++ {
+			if strings.TrimRight(lines[idx], " \t") == "---" {
+				startIdx = idx + 1
+				break
+			}
+		}
+	}
+
+	var (
+		headings  []string
+		fenceChar byte
+		fenceLen  int
+	)
+	for _, raw := range lines[startIdx:] {
+		stripped := strings.TrimLeft(raw, " ")
+		indent := len(raw) - len(stripped)
+
+		if fenceChar != 0 {
+			if indent <= 3 && len(stripped) >= fenceLen && stripped[0] == fenceChar {
+				runLen := 0
+				for runLen < len(stripped) && stripped[runLen] == fenceChar {
+					runLen++
+				}
+				if runLen >= fenceLen && strings.Trim(stripped[runLen:], " \t") == "" {
+					fenceChar = 0
+					fenceLen = 0
+				}
+			}
+			continue
+		}
+
+		if indent <= 3 && len(stripped) >= 3 && (stripped[0] == '`' || stripped[0] == '~') {
+			ch := stripped[0]
+			runLen := 0
+			for runLen < len(stripped) && stripped[runLen] == ch {
+				runLen++
+			}
+			if runLen >= 3 {
+				rest := stripped[runLen:]
+				if ch == '~' || !strings.ContainsRune(rest, '`') {
+					fenceChar = ch
+					fenceLen = runLen
+					continue
+				}
+			}
+		}
+
+		if indent <= 3 && strings.HasPrefix(stripped, "##") {
+			after := stripped[2:]
+			if after != "" && after[0] != ' ' && after[0] != '\t' {
+				continue // ### or ##foo is not an ATX H2 heading
+			}
+			title := strings.TrimSpace(after)
+			// Strip optional CommonMark closing `#` sequence preceded by space/tab.
+			trimmedHashes := strings.TrimRight(title, "#")
+			if len(trimmedHashes) < len(title) {
+				if trimmedHashes == "" || strings.HasSuffix(trimmedHashes, " ") || strings.HasSuffix(trimmedHashes, "\t") {
+					title = strings.TrimSpace(trimmedHashes)
+				}
+			}
+			if title != "" {
+				headings = append(headings, title)
+			}
+		}
+	}
+	return headings
+}
+
+func validateOdysseusHeadings(sname string, foundH2 []string) []string {
+	canonSet := make(map[string]bool, len(canonicalOdysseusHeadings))
+	for _, h := range canonicalOdysseusHeadings {
+		canonSet[h] = true
+	}
+	seen := make(map[string]bool, len(canonicalOdysseusHeadings))
+	var canonicalFound []string
+	for _, h := range foundH2 {
+		if canonSet[h] {
+			seen[h] = true
+			canonicalFound = append(canonicalFound, h)
+		}
+	}
+
+	var missing []string
+	for _, req := range canonicalOdysseusHeadings {
+		if !seen[req] {
+			missing = append(missing, "## "+req)
+		}
+	}
+	if len(missing) > 0 {
+		return []string{fmt.Sprintf(
+			"skills/%s/SKILL.md: missing required H2 heading(s): %s",
+			sname,
+			strings.Join(missing, ", "),
+		)}
+	}
+
+	if !slices.Equal(canonicalFound, canonicalOdysseusHeadings) {
+		gotFormatted := make([]string, len(canonicalFound))
+		for i, h := range canonicalFound {
+			gotFormatted[i] = "## " + h
+		}
+		return []string{fmt.Sprintf(
+			"skills/%s/SKILL.md: canonical H2 headings must appear once in exact order (## When to use, ## Procedure, ## Pitfalls, ## Verification); got %s",
+			sname,
+			strings.Join(gotFormatted, ", "),
+		)}
+	}
+	return nil
+}
+
+// resolveKitRootsForDoctor resolves both the display/manifest kit root
+// (resolvedKit) and the authoritative on-disk source kit root (sourceKitRoot)
+// for canonical global-install drift checks in a single pass:
+//  1. Explicit --kit-root -> (resolved, resolved, nil).
+//  2. Local stewardkit source checkout at repoRoot -> (repoRoot, repoRoot, nil).
+//  3. STEWARDKIT_ROOT / ancestor / executable lookup via installer.FindKitRoot
+//     -> sourceKitRoot (or "" when absent so checkGlobalInstall compares
+//     against embedded stewardkit.KitAssets).
+//  4. Installed Antigravity plugin directory (agPaths.GlobalDir), when present,
+//     provides resolvedKit ONLY (never sourceKitRoot, so global-install drift
+//     detection never self-compares a stale installed copy against itself);
+//     otherwise resolvedKit falls back to sourceKitRoot.
+func resolveKitRootsForDoctor(
 	repoRoot string,
 	resolveOpts config.ResolveOptions,
 	kitRoot string,
-) (string, error) {
+) (resolvedKit, sourceKitRoot string, err error) {
 	if kitRoot != "" {
 		expanded, err := config.ExpandUser(kitRoot)
 		if err != nil {
-			return "", &config.ConfigError{Msg: fmt.Sprintf("unable to resolve kit root %s: %v", kitRoot, err), Err: err}
+			return "", "", &config.ConfigError{Msg: fmt.Sprintf("unable to resolve kit root %s: %v", kitRoot, err), Err: err}
 		}
 		resolved, err := fsutil.ResolvePathStrictCycles(expanded)
 		if err != nil {
-			return "", &config.ConfigError{Msg: fmt.Sprintf("unable to resolve kit root %s: %v", kitRoot, err), Err: err}
+			return "", "", &config.ConfigError{Msg: fmt.Sprintf("unable to resolve kit root %s: %v", kitRoot, err), Err: err}
 		}
-		return resolved, nil
+		return resolved, resolved, nil
 	}
 	if installer.IsKitRoot(repoRoot) {
-		return repoRoot, nil
-	}
-	if agPaths, err := harnesses.ResolvePaths("antigravity", resolveOpts); err == nil {
-		if isDirSafe(agPaths.GlobalDir) {
-			if resolved, rerr := fsutil.ResolvePathStrictCycles(agPaths.GlobalDir); rerr == nil {
-				return resolved, nil
-			}
-		}
+		return repoRoot, repoRoot, nil
 	}
 	var lookupEnv func(string) string
 	if resolveOpts.Env != nil {
 		lookupEnv = func(k string) string { return resolveOpts.Env[k] }
 	}
-	found, err := installer.FindKitRoot(repoRoot, lookupEnv)
-	if err != nil {
-		return "", nil
+	if found, ferr := installer.FindKitRoot(repoRoot, lookupEnv); ferr == nil {
+		sourceKitRoot = found
 	}
-	return found, nil
+	if agPaths, aerr := harnesses.ResolvePaths("antigravity", resolveOpts); aerr == nil {
+		if isDirSafe(agPaths.GlobalDir) {
+			if resolved, rerr := fsutil.ResolvePathStrictCycles(agPaths.GlobalDir); rerr == nil {
+				return resolved, sourceKitRoot, nil
+			}
+		}
+	}
+	return sourceKitRoot, sourceKitRoot, nil
 }
 
 func checkKitManifests(resolvedKit string) checks.CheckResult {
@@ -598,6 +976,15 @@ func managedSkillNameSet(kitRoot string) map[string]bool {
 				}
 			}
 		}
+	} else if entries, err := stewardkit.KitAssets.ReadDir("skills"); err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				continue
+			}
+			if info, serr := fs.Stat(stewardkit.KitAssets, path.Join("skills", ent.Name(), "SKILL.md")); serr == nil && info.Mode().IsRegular() {
+				names[ent.Name()] = true
+			}
+		}
 	}
 	return names
 }
@@ -611,13 +998,49 @@ func sortedKeys(m map[string]bool) []string {
 	return out
 }
 
-func checkGlobalInstall(resolveOpts config.ResolveOptions, kitRoot string) checks.CheckResult {
+func checkGlobalInstall(resolveOpts config.ResolveOptions, sourceKitRoot string) checks.CheckResult {
 	var (
 		broken   []string
 		complete []string
 		partial  []string
+		drifted  []string
 	)
-	managed := sortedKeys(managedSkillNameSet(kitRoot))
+	managed := sortedKeys(managedSkillNameSet(sourceKitRoot))
+
+	kitContentCache := make(map[string][]byte)
+	kitUnavailable := make(map[string]bool)
+	fileDiffersFromKit := func(kitRelParts []string, installedPath string) bool {
+		key := path.Join(kitRelParts...)
+		if kitUnavailable[key] {
+			return false
+		}
+		kitBytes, cached := kitContentCache[key]
+		if !cached {
+			var (
+				raw  []byte
+				kerr error
+			)
+			if sourceKitRoot != "" {
+				kitPathParts := make([]string, 0, 1+len(kitRelParts))
+				kitPathParts = append(kitPathParts, sourceKitRoot)
+				kitPathParts = append(kitPathParts, kitRelParts...)
+				raw, kerr = readRegularBytesFollowingSymlinks(filepath.Join(kitPathParts...), maxManifestReadBytes, true)
+			} else {
+				raw, kerr = stewardkit.KitAssets.ReadFile(key)
+			}
+			if kerr != nil {
+				kitUnavailable[key] = true
+				return false
+			}
+			kitBytes = raw
+			kitContentCache[key] = kitBytes
+		}
+		instBytes, ierr := readRegularBytesFollowingSymlinks(installedPath, maxManifestReadBytes, true)
+		if ierr != nil {
+			return true
+		}
+		return !bytes.Equal(kitBytes, instBytes)
+	}
 
 	if agPaths, err := harnesses.ResolvePaths("antigravity", resolveOpts); err == nil {
 		pluginPath := agPaths.GlobalDir
@@ -638,6 +1061,22 @@ func checkGlobalInstall(resolveOpts config.ResolveOptions, kitRoot string) check
 			}
 			if len(missingAg) == 0 {
 				complete = append(complete, "antigravity")
+				var staleAg []string
+				if fileDiffersFromKit([]string{"plugin.json"}, filepath.Join(pluginPath, "plugin.json")) {
+					staleAg = append(staleAg, "plugin.json")
+				}
+				if fileDiffersFromKit([]string{"rules", "AGENTS.md"}, filepath.Join(pluginPath, "rules", "AGENTS.md")) {
+					staleAg = append(staleAg, "rules/AGENTS.md")
+				}
+				for _, name := range managed {
+					if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(pluginPath, "skills", name, "SKILL.md")) {
+						staleAg = append(staleAg, "skills/"+name+"/SKILL.md")
+					}
+				}
+				if len(staleAg) > 0 {
+					sort.Strings(staleAg)
+					drifted = append(drifted, fmt.Sprintf("antigravity (stale: %s)", strings.Join(staleAg, ", ")))
+				}
 			} else {
 				partial = append(partial, fmt.Sprintf("antigravity (missing: %s)", strings.Join(missingAg, ", ")))
 			}
@@ -657,7 +1096,11 @@ func checkGlobalInstall(resolveOpts config.ResolveOptions, kitRoot string) check
 			roots = append(roots, paths.GlobalAltDir)
 		}
 
-		var rootPresentSets []map[string]bool
+		type rootPresence struct {
+			root    string
+			present map[string]bool
+		}
+		var rootPresentSets []rootPresence
 		anyEntry := false
 		for _, sroot := range roots {
 			if !pathExistsSafe(sroot) {
@@ -678,34 +1121,45 @@ func checkGlobalInstall(resolveOpts config.ResolveOptions, kitRoot string) check
 			}
 			if rootAny {
 				anyEntry = true
-				rootPresentSets = append(rootPresentSets, presentInRoot)
+				rootPresentSets = append(rootPresentSets, rootPresence{root: sroot, present: presentInRoot})
 			}
 		}
 
 		if !anyEntry {
 			continue
 		}
-		hasCompleteRoot := false
-		for _, present := range rootPresentSets {
+		var completeRoots []string
+		for _, rp := range rootPresentSets {
 			allPresent := true
 			for _, name := range managed {
-				if !present[name] {
+				if !rp.present[name] {
 					allPresent = false
 					break
 				}
 			}
 			if allPresent {
-				hasCompleteRoot = true
-				break
+				completeRoots = append(completeRoots, rp.root)
 			}
 		}
-		if hasCompleteRoot {
+		if len(completeRoots) > 0 {
 			complete = append(complete, spec.ID)
+			staleSet := make(map[string]bool)
+			for _, croot := range completeRoots {
+				for _, name := range managed {
+					if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(croot, name, "SKILL.md")) {
+						staleSet["skills/"+name+"/SKILL.md"] = true
+					}
+				}
+			}
+			if len(staleSet) > 0 {
+				staleHarness := sortedKeys(staleSet)
+				drifted = append(drifted, fmt.Sprintf("%s (stale: %s)", spec.ID, strings.Join(staleHarness, ", ")))
+			}
 		} else {
-			bestPresent := rootPresentSets[0]
-			for _, present := range rootPresentSets[1:] {
-				if len(present) > len(bestPresent) {
-					bestPresent = present
+			bestPresent := rootPresentSets[0].present
+			for _, rp := range rootPresentSets[1:] {
+				if len(rp.present) > len(bestPresent) {
+					bestPresent = rp.present
 				}
 			}
 			var missingSkills []string
@@ -734,6 +1188,14 @@ func checkGlobalInstall(resolveOpts config.ResolveOptions, kitRoot string) check
 			Name:   "global_install",
 			Status: checks.StatusWarn,
 			Detail: detail,
+		}
+	}
+	if len(drifted) > 0 {
+		sort.Strings(drifted)
+		return checks.CheckResult{
+			Name:   "global_install",
+			Status: checks.StatusWarn,
+			Detail: fmt.Sprintf("stale global install for %s; run 'stewardkit install-global' to refresh", strings.Join(drifted, ", ")),
 		}
 	}
 	if len(complete) == 0 {
@@ -1162,6 +1624,13 @@ func CheckDocReaders(ctx context.Context, repoRoot string, cfg *config.Config) c
 		defaultCfg, _ := config.DefaultConfigForProfile("standard")
 		defaultCfg.Mode = config.ModeGlobal
 		cfg = defaultCfg
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return checks.CheckResult{
+			Name:   "tests_parity",
+			Status: checks.StatusPass,
+			Detail: "skipped (excluded by user config)",
+		}
 	}
 	if !cfg.Tests.CheckDocReaders {
 		if cfg.Mode == config.ModeProject {
@@ -1789,17 +2258,85 @@ func checkNitsHygiene(ctx context.Context, repoRoot string, cfg *config.Config) 
 		}
 	}
 
+	activeFiles, discoverErr := nits.DiscoverNitsFiles(repoRoot, absDir, false)
+	if discoverErr != nil {
+		return checks.CheckResult{
+			Name:   "nits_hygiene",
+			Status: checks.StatusFail,
+			Detail: discoverErr.Error(),
+		}
+	}
+	relBase := repoRoot
+	if resolvedRoot, rerr := fsutil.ResolvePathStrictCycles(repoRoot); rerr == nil {
+		relBase = resolvedRoot
+	}
+	var missingTableFiles []string
+	var malformedRowSpecs []string
+	for _, fpath := range activeFiles {
+		text, readErr := fsutil.ReadRegularUTF8InRoot(repoRoot, fpath, nits.MaxNitFileBytes)
+		if readErr != nil {
+			return checks.CheckResult{
+				Name:   "nits_hygiene",
+				Status: checks.StatusFail,
+				Detail: readErr.Error(),
+			}
+		}
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		rel, relErr := filepath.Rel(relBase, fpath)
+		if relErr != nil {
+			rel = filepath.Base(fpath)
+		}
+		relPosix := filepath.ToSlash(rel)
+		parsed := nits.ParseNitsText(text, fpath, relPosix, "")
+		if !parsed.HasTable {
+			missingTableFiles = append(missingTableFiles, relPosix)
+		} else if len(parsed.MalformedRows) > 0 {
+			lineNums := make([]string, len(parsed.MalformedRows))
+			for i, ln := range parsed.MalformedRows {
+				lineNums[i] = strconv.Itoa(ln)
+			}
+			malformedRowSpecs = append(malformedRowSpecs, fmt.Sprintf("%s (line(s) %s)", relPosix, strings.Join(lineNums, ", ")))
+		}
+	}
+	sort.Strings(missingTableFiles)
+	sort.Strings(malformedRowSpecs)
+
+	var warnings []string
 	if counts.Archivable >= NitsArchiveWarnThreshold {
+		warnings = append(warnings, fmt.Sprintf(
+			"%d resolved/closed nit(s) in %s (%d open); run `stewardkit nits archive` to move them to %s/archive/",
+			counts.Archivable,
+			nitsDir,
+			counts.Open,
+			nitsDir,
+		))
+	}
+	if counts.Unknown > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"%d nit(s) with unrecognized status in %s (expected Open, Resolved, Closed, or Wontfix)",
+			counts.Unknown,
+			nitsDir,
+		))
+	}
+	if len(missingTableFiles) > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"non-empty nits category file(s) missing a valid nits table: %s",
+			strings.Join(missingTableFiles, ", "),
+		))
+	}
+	if len(malformedRowSpecs) > 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"malformed/truncated nits table row(s) in %s",
+			strings.Join(malformedRowSpecs, "; "),
+		))
+	}
+	if len(warnings) > 0 {
 		return checks.CheckResult{
 			Name:   "nits_hygiene",
 			Status: checks.StatusWarn,
-			Detail: fmt.Sprintf(
-				"%d resolved/closed nit(s) in %s (%d open); run `stewardkit nits archive` to move them to %s/archive/",
-				counts.Archivable,
-				nitsDir,
-				counts.Open,
-				nitsDir,
-			),
+			Detail: strings.Join(warnings, "; "),
 		}
 	}
 	return checks.CheckResult{
@@ -1890,7 +2427,7 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 		Platform: opts.Platform,
 	}
 
-	resolvedKit, err := resolveKitRootForDoctor(root, resolveOpts, opts.KitRoot)
+	resolvedKit, sourceKitRoot, err := resolveKitRootsForDoctor(root, resolveOpts, opts.KitRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -2022,7 +2559,7 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 		checkRuntime(),
 		CheckDiskSpaceWithOptions(root, effectiveCfg, opts.MinFreeGB, opts.DiskUsageFn),
 		checkKitManifests(resolvedKit),
-		checkGlobalInstall(resolveOpts, resolvedKit),
+		checkGlobalInstall(resolveOpts, sourceKitRoot),
 		checkSpecialists(ctx, root, resolveOpts, effectiveCfg, resolvedKit, opts, sharedConfigError),
 		checkUserConfig(ucPath, userConfigLoaded, effectiveCfg.Mode, userConfigError),
 		checkLocalConfig(localOverrides, localConfigError, localOverridesActive),

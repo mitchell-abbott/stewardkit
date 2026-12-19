@@ -26,6 +26,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
 const (
@@ -45,7 +46,7 @@ var (
 		"pr",
 		"view",
 		"--json",
-		"number,state,isDraft,baseRefName,mergeStateStatus,statusCheckRollup",
+		"number,state,isDraft,baseRefName,headRefOid,mergeStateStatus,statusCheckRollup,url",
 	}
 
 	oidHexRE = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
@@ -120,6 +121,9 @@ type DeliveryOptions struct {
 	// SkipCI skips querying GitHub PR CI/status checks via `gh pr view`.
 	SkipCI bool
 
+	// SkipSweepVerify skips verifying the external sweep receipt for required review passes.
+	SkipSweepVerify bool
+
 	// AllowProtected downgrades modified bar.protected_files from FAIL to WARN.
 	AllowProtected bool
 
@@ -159,6 +163,7 @@ type DeliveryCheckReport struct {
 	PRNumber          *int                          `json:"pr_number"`
 	PRState           *string                       `json:"pr_state"`
 	PRBaseRef         *string                       `json:"pr_base_ref"`
+	PRHeadRefOid      *string                       `json:"pr_head_ref_oid"`
 	PRMergeState      *string                       `json:"pr_merge_state"`
 	Checks            []checks.CheckResult          `json:"checks"`
 	PrescreenFindings []prescreens.PrescreenFinding `json:"prescreen_findings"`
@@ -180,9 +185,41 @@ type DeliveryJSONPayload struct {
 	PRNumber          *int                          `json:"pr_number"`
 	PRState           *string                       `json:"pr_state"`
 	PRBaseRef         *string                       `json:"pr_base_ref"`
+	PRHeadRefOid      *string                       `json:"pr_head_ref_oid"`
 	PRMergeState      *string                       `json:"pr_merge_state"`
 	Checks            []checks.CheckResult          `json:"checks"`
 	PrescreenFindings []prescreens.PrescreenFinding `json:"prescreen_findings"`
+}
+
+type deliveryJSONPayloadAlias DeliveryJSONPayload
+
+func (p DeliveryJSONPayload) redactedCopy() DeliveryJSONPayload {
+	return DeliveryJSONPayload{
+		OK:                p.OK,
+		Mode:              prescreens.RedactSecretsInText(p.Mode),
+		Repo:              prescreens.RedactSecretsInText(p.Repo),
+		GitToplevel:       prescreens.RedactSecretsInText(p.GitToplevel),
+		Branch:            prescreens.RedactSecretsInText(p.Branch),
+		BaseRef:           prescreens.RedactSecretsInText(p.BaseRef),
+		DeliveryMode:      prescreens.RedactSecretsInText(p.DeliveryMode),
+		MergeStrategy:     prescreens.RedactSecretsInText(p.MergeStrategy),
+		PushPolicy:        prescreens.RedactSecretsInText(p.PushPolicy),
+		Dirty:             p.Dirty,
+		DirtyFiles:        prescreens.RedactStringSlice(p.DirtyFiles),
+		PRNumber:          cloneIntPtr(p.PRNumber),
+		PRState:           prescreens.RedactStringPtr(p.PRState),
+		PRBaseRef:         prescreens.RedactStringPtr(p.PRBaseRef),
+		PRHeadRefOid:      prescreens.RedactStringPtr(p.PRHeadRefOid),
+		PRMergeState:      prescreens.RedactStringPtr(p.PRMergeState),
+		Checks:            prescreens.RedactCheckResults(p.Checks),
+		PrescreenFindings: prescreens.RedactPrescreenFindings(p.PrescreenFindings),
+	}
+}
+
+// MarshalJSON guarantees non-nil slice serialization, defense-in-depth secret
+// redaction, and SetEscapeHTML(false) for direct json.Marshal callers.
+func (p DeliveryJSONPayload) MarshalJSON() ([]byte, error) {
+	return prescreens.MarshalJSONNoEscape(deliveryJSONPayloadAlias(p.redactedCopy()))
 }
 
 // ToJSONPayload converts DeliveryCheckReport into its canonical JSON payload with
@@ -190,29 +227,8 @@ type DeliveryJSONPayload struct {
 // dirty files, and prescreen findings.
 func (r *DeliveryCheckReport) ToJSONPayload() DeliveryJSONPayload {
 	if r == nil {
-		return DeliveryJSONPayload{
-			DirtyFiles:        []string{},
-			Checks:            []checks.CheckResult{},
-			PrescreenFindings: []prescreens.PrescreenFinding{},
-		}
+		return DeliveryJSONPayload{}.redactedCopy()
 	}
-	dirtyFiles := prescreens.RedactStringSlice(r.DirtyFiles)
-
-	outChecks := make([]checks.CheckResult, len(r.Checks))
-	for i, c := range r.Checks {
-		c.Detail = prescreens.RedactSecretsInText(c.Detail)
-		outChecks[i] = c
-	}
-
-	findings := make([]prescreens.PrescreenFinding, len(r.PrescreenFindings))
-	for i, pf := range r.PrescreenFindings {
-		pf.Line = cloneIntPtr(pf.Line)
-		pf.Path = prescreens.RedactSecretsInText(pf.Path)
-		pf.Summary = prescreens.RedactSecretsInText(pf.Summary)
-		pf.Snippet = prescreens.RedactSecretsInText(pf.Snippet)
-		findings[i] = pf
-	}
-
 	return DeliveryJSONPayload{
 		OK:                r.OK,
 		Mode:              r.Mode,
@@ -224,20 +240,22 @@ func (r *DeliveryCheckReport) ToJSONPayload() DeliveryJSONPayload {
 		MergeStrategy:     r.MergeStrategy,
 		PushPolicy:        r.PushPolicy,
 		Dirty:             r.Dirty,
-		DirtyFiles:        dirtyFiles,
-		PRNumber:          cloneIntPtr(r.PRNumber),
-		PRState:           cloneStringPtr(r.PRState),
-		PRBaseRef:         cloneStringPtr(r.PRBaseRef),
-		PRMergeState:      cloneStringPtr(r.PRMergeState),
-		Checks:            outChecks,
-		PrescreenFindings: findings,
-	}
+		DirtyFiles:        r.DirtyFiles,
+		PRNumber:          r.PRNumber,
+		PRState:           r.PRState,
+		PRBaseRef:         r.PRBaseRef,
+		PRHeadRefOid:      r.PRHeadRefOid,
+		PRMergeState:      r.PRMergeState,
+		Checks:            r.Checks,
+		PrescreenFindings: r.PrescreenFindings,
+	}.redactedCopy()
 }
 
-// MarshalJSON delegates to ToJSONPayload with SetEscapeHTML(false) so direct
-// json.Marshal callers get guaranteed non-nil slices and full secret redaction parity.
+// MarshalJSON delegates to ToJSONPayload with SetEscapeHTML(false) via an alias
+// type so direct json.Marshal callers get guaranteed non-nil slices and single-pass
+// secret redaction without double-redacting.
 func (r DeliveryCheckReport) MarshalJSON() ([]byte, error) {
-	return prescreens.MarshalJSONNoEscape(r.ToJSONPayload())
+	return prescreens.MarshalJSONNoEscape(deliveryJSONPayloadAlias(r.ToJSONPayload()))
 }
 
 // ToDict returns a JSON-compatible map matching Python `check-delivery --json` 1:1.
@@ -258,7 +276,7 @@ func (r *DeliveryCheckReport) ToDict() map[string]any {
 		psOut = append(psOut, pf.ToDict())
 	}
 
-	var prNumberVal, prStateVal, prBaseVal, prMergeVal any
+	var prNumberVal, prStateVal, prBaseVal, prHeadOIDVal, prMergeVal any
 	if p.PRNumber != nil {
 		prNumberVal = *p.PRNumber
 	}
@@ -267,6 +285,9 @@ func (r *DeliveryCheckReport) ToDict() map[string]any {
 	}
 	if p.PRBaseRef != nil {
 		prBaseVal = *p.PRBaseRef
+	}
+	if p.PRHeadRefOid != nil {
+		prHeadOIDVal = *p.PRHeadRefOid
 	}
 	if p.PRMergeState != nil {
 		prMergeVal = *p.PRMergeState
@@ -287,6 +308,7 @@ func (r *DeliveryCheckReport) ToDict() map[string]any {
 		"pr_number":          prNumberVal,
 		"pr_state":           prStateVal,
 		"pr_base_ref":        prBaseVal,
+		"pr_head_ref_oid":    prHeadOIDVal,
 		"pr_merge_state":     prMergeVal,
 		"checks":             checksOut,
 		"prescreen_findings": psOut,
@@ -301,12 +323,12 @@ func cloneIntPtr(p *int) *int {
 	return &v
 }
 
-func cloneStringPtr(p *string) *string {
-	if p == nil {
-		return nil
+func shortOID(oid string) string {
+	s := strings.TrimSpace(oid)
+	if len(s) > 12 {
+		return s[:12]
 	}
-	v := *p
-	return &v
+	return s
 }
 
 func compactErrorText(raw string, maxLen int) string {
@@ -569,30 +591,127 @@ func parseJSONNonEmptyString(raw any) *string {
 	return &trimmed
 }
 
+func checkDeliveryRemoteSync(
+	ctx context.Context,
+	gitToplevel string,
+	branch string,
+	headSHA string,
+	deliveryMode string,
+	skipCI bool,
+) checks.CheckResult {
+	if deliveryMode != "pull-request" {
+		return checks.CheckResult{
+			Name:   "remote_sync",
+			Status: checks.StatusPass,
+			Detail: fmt.Sprintf("not applicable (delivery_mode = %s)", deliveryMode),
+		}
+	}
+	if skipCI {
+		return checks.CheckResult{
+			Name:   "remote_sync",
+			Status: checks.StatusPass,
+			Detail: "skipped via --skip-ci",
+		}
+	}
+	if branch == "" || branch == "HEAD" {
+		return checks.CheckResult{
+			Name:   "remote_sync",
+			Status: checks.StatusFail,
+			Detail: "detached HEAD \u2014 checkout and push a feature branch before delivery",
+		}
+	}
+	if err := gitutil.ValidateGitRef(branch); err != nil {
+		return checks.CheckResult{
+			Name:   "remote_sync",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("invalid branch ref for remote sync: %s", compactErrorText(err.Error(), 120)),
+		}
+	}
+
+	_, originErr := gitutil.RunGit(ctx, gitToplevel, "remote", "get-url", "origin")
+	if originErr == nil {
+		remoteRef := "refs/remotes/origin/" + branch + "^{commit}"
+		remRes, remErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", remoteRef)
+		remoteSHA := strings.TrimSpace(remRes.Stdout)
+		if remErr != nil || remoteSHA == "" {
+			return checks.CheckResult{
+				Name:   "remote_sync",
+				Status: checks.StatusFail,
+				Detail: fmt.Sprintf(
+					"branch '%s' is not pushed to origin (origin/%s not found) \u2014 push local commits before delivery",
+					branch, branch,
+				),
+			}
+		}
+		if !strings.EqualFold(remoteSHA, headSHA) {
+			return checks.CheckResult{
+				Name:   "remote_sync",
+				Status: checks.StatusFail,
+				Detail: fmt.Sprintf(
+					"local HEAD (%s) does not match origin/%s (%s) \u2014 push local commits or sync with remote before delivery",
+					shortOID(headSHA), branch, shortOID(remoteSHA),
+				),
+			}
+		}
+		return checks.CheckResult{
+			Name:   "remote_sync",
+			Status: checks.StatusPass,
+			Detail: fmt.Sprintf("local HEAD matches origin/%s (%s)", branch, shortOID(headSHA)),
+		}
+	}
+
+	upRes, upErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", "@{upstream}^{commit}")
+	upSHA := strings.TrimSpace(upRes.Stdout)
+	if upErr == nil && upSHA != "" {
+		if !strings.EqualFold(upSHA, headSHA) {
+			return checks.CheckResult{
+				Name:   "remote_sync",
+				Status: checks.StatusFail,
+				Detail: fmt.Sprintf(
+					"local HEAD (%s) does not match upstream (%s) \u2014 push local commits or sync with remote before delivery",
+					shortOID(headSHA), shortOID(upSHA),
+				),
+			}
+		}
+		return checks.CheckResult{
+			Name:   "remote_sync",
+			Status: checks.StatusPass,
+			Detail: fmt.Sprintf("local HEAD matches upstream (%s)", shortOID(headSHA)),
+		}
+	}
+
+	return checks.CheckResult{
+		Name:   "remote_sync",
+		Status: checks.StatusWarn,
+		Detail: "no origin or upstream remote configured \u2014 unable to verify remote branch sync",
+	}
+}
+
 func checkPRCIChecks(
 	ctx context.Context,
 	root string,
 	gitToplevel string,
 	branch string,
+	localHeadSHA string,
 	effectiveBase string,
 	normalizedBase string,
 	deliveryMode string,
 	skipCI bool,
 	ghRunner GhRunner,
-) (res checks.CheckResult, prNumber *int, prState, prBaseRef, prMergeState *string) {
+) (res checks.CheckResult, prNumber *int, prState, prBaseRef, prHeadRefOid, prMergeState *string) {
 	if skipCI {
 		return checks.CheckResult{
 			Name:   "ci_checks",
 			Status: checks.StatusPass,
 			Detail: "skipped via --skip-ci",
-		}, nil, nil, nil, nil
+		}, nil, nil, nil, nil, nil
 	}
 	if deliveryMode != "pull-request" {
 		return checks.CheckResult{
 			Name:   "ci_checks",
 			Status: checks.StatusPass,
 			Detail: fmt.Sprintf("not applicable (delivery_mode = %s)", deliveryMode),
-		}, nil, nil, nil, nil
+		}, nil, nil, nil, nil, nil
 	}
 
 	runner := ghRunner
@@ -611,29 +730,29 @@ func checkPRCIChecks(
 		if errors.Is(err, context.DeadlineExceeded) {
 			return checks.CheckResult{
 				Name:   "ci_checks",
-				Status: checks.StatusWarn,
-				Detail: fmt.Sprintf("gh pr view timed out after %ds \u2014 verify PR CI/status checks manually", int(GhTimeout.Seconds())),
-			}, nil, nil, nil, nil
+				Status: checks.StatusFail,
+				Detail: fmt.Sprintf("gh pr view timed out after %ds \u2014 verify PR CI/status checks or pass --skip-ci", int(GhTimeout.Seconds())),
+			}, nil, nil, nil, nil, nil
 		}
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound) {
 			return checks.CheckResult{
 				Name:   "ci_checks",
-				Status: checks.StatusWarn,
-				Detail: "gh CLI not installed \u2014 verify PR CI/status checks manually",
-			}, nil, nil, nil, nil
+				Status: checks.StatusFail,
+				Detail: "gh CLI not installed \u2014 install gh or pass --skip-ci",
+			}, nil, nil, nil, nil, nil
 		}
 		return checks.CheckResult{
 			Name:   "ci_checks",
-			Status: checks.StatusWarn,
+			Status: checks.StatusFail,
 			Detail: fmt.Sprintf("unable to run gh pr view: %s", compactErrorText(err.Error(), 160)),
-		}, nil, nil, nil, nil
+		}, nil, nil, nil, nil, nil
 	}
 	if proc == nil {
 		return checks.CheckResult{
 			Name:   "ci_checks",
-			Status: checks.StatusWarn,
-			Detail: "gh CLI not installed \u2014 verify PR CI/status checks manually",
-		}, nil, nil, nil, nil
+			Status: checks.StatusFail,
+			Detail: "gh CLI not installed \u2014 install gh or pass --skip-ci",
+		}, nil, nil, nil, nil, nil
 	}
 
 	resolvedBase := normalizedBase
@@ -650,23 +769,23 @@ func checkPRCIChecks(
 		if combined == "" || strings.Contains(strings.ToLower(combined), "no pull requests found") {
 			return checks.CheckResult{
 				Name:   "ci_checks",
-				Status: checks.StatusWarn,
+				Status: checks.StatusFail,
 				Detail: fmt.Sprintf("no open PR found for branch '%s' \u2014 open PR targeting '%s' before merging", branch, resolvedBase),
-			}, nil, nil, nil, nil
+			}, nil, nil, nil, nil, nil
 		}
 		return checks.CheckResult{
 			Name:   "ci_checks",
-			Status: checks.StatusWarn,
+			Status: checks.StatusFail,
 			Detail: fmt.Sprintf("gh pr view failed (exit %d): %s", proc.ExitCode, compactErrorText(combined, 160)),
-		}, nil, nil, nil, nil
+		}, nil, nil, nil, nil, nil
 	}
 
 	if strings.TrimSpace(proc.Stdout) == "" {
 		return checks.CheckResult{
 			Name:   "ci_checks",
-			Status: checks.StatusWarn,
+			Status: checks.StatusFail,
 			Detail: fmt.Sprintf("no open PR found for branch '%s' \u2014 open PR targeting '%s' before merging", branch, resolvedBase),
-		}, nil, nil, nil, nil
+		}, nil, nil, nil, nil, nil
 	}
 
 	dec := json.NewDecoder(strings.NewReader(proc.Stdout))
@@ -675,22 +794,23 @@ func checkPRCIChecks(
 	if jerr := dec.Decode(&decoded); jerr != nil {
 		return checks.CheckResult{
 			Name:   "ci_checks",
-			Status: checks.StatusWarn,
-			Detail: fmt.Sprintf("gh pr view returned invalid JSON (%s) \u2014 verify CI checks manually", compactErrorText(jerr.Error(), 160)),
-		}, nil, nil, nil, nil
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("gh pr view returned invalid JSON (%s) \u2014 verify CI checks or pass --skip-ci", compactErrorText(jerr.Error(), 160)),
+		}, nil, nil, nil, nil, nil
 	}
 	payload, ok := decoded.(map[string]any)
 	if !ok {
 		return checks.CheckResult{
 			Name:   "ci_checks",
-			Status: checks.StatusWarn,
-			Detail: "gh pr view returned unexpected JSON payload \u2014 verify CI checks manually",
-		}, nil, nil, nil, nil
+			Status: checks.StatusFail,
+			Detail: "gh pr view returned unexpected JSON payload \u2014 verify CI checks or pass --skip-ci",
+		}, nil, nil, nil, nil, nil
 	}
 
 	prNumber = parseJSONExactInt(payload["number"])
 	prState = parseJSONNonEmptyString(payload["state"])
 	prBaseRef = parseJSONNonEmptyString(payload["baseRefName"])
+	prHeadRefOid = parseJSONNonEmptyString(payload["headRefOid"])
 	prMergeState = parseJSONNonEmptyString(payload["mergeStateStatus"])
 
 	prLabel := "PR"
@@ -703,7 +823,7 @@ func checkPRCIChecks(
 			Name:   "ci_checks",
 			Status: checks.StatusFail,
 			Detail: fmt.Sprintf("%s is %s (not OPEN) \u2014 open a fresh PR targeting '%s' before merging", prLabel, *prState, resolvedBase),
-		}, prNumber, prState, prBaseRef, prMergeState
+		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 	}
 
 	mergeStateUpper := ""
@@ -715,7 +835,27 @@ func checkPRCIChecks(
 			Name:   "ci_checks",
 			Status: checks.StatusFail,
 			Detail: fmt.Sprintf("%s is a draft \u2014 mark ready for review before merging", prLabel),
-		}, prNumber, prState, prBaseRef, prMergeState
+		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
+	}
+
+	if _, hasHeadOID := payload["headRefOid"]; hasHeadOID && prHeadRefOid == nil {
+		return checks.CheckResult{
+			Name:   "ci_checks",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("%s returned malformed/empty headRefOid payload", prLabel),
+		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
+	}
+	if prHeadRefOid != nil && *prHeadRefOid != "" && !strings.EqualFold(*prHeadRefOid, localHeadSHA) {
+		safePROID := compactErrorText(shortOID(*prHeadRefOid), 64)
+		safeHeadOID := shortOID(localHeadSHA)
+		return checks.CheckResult{
+			Name:   "ci_checks",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf(
+				"%s headRefOid (%s) does not match local HEAD (%s) \u2014 push local commits and wait for CI on the latest commit",
+				prLabel, safePROID, safeHeadOID,
+			),
+		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 	}
 
 	rawRollup, hasRollup := payload["statusCheckRollup"]
@@ -727,7 +867,7 @@ func checkPRCIChecks(
 				Name:   "ci_checks",
 				Status: checks.StatusFail,
 				Detail: fmt.Sprintf("%s returned malformed statusCheckRollup payload", prLabel),
-			}, prNumber, prState, prBaseRef, prMergeState
+			}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 		}
 		rollupList = rl
 	}
@@ -738,7 +878,7 @@ func checkPRCIChecks(
 			Name:   "ci_checks",
 			Status: checks.StatusFail,
 			Detail: fmt.Sprintf("%s has %d failing check(s): %s", prLabel, len(failing), strings.Join(failing, ", ")),
-		}, prNumber, prState, prBaseRef, prMergeState
+		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 	}
 	if len(pending) > 0 {
 		return checks.CheckResult{
@@ -748,14 +888,14 @@ func checkPRCIChecks(
 				"%s has %d pending check(s): %s \u2014 wait for required checks to pass before merging",
 				prLabel, len(pending), strings.Join(pending, ", "),
 			),
-		}, prNumber, prState, prBaseRef, prMergeState
+		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 	}
 	if mergeStateUpper == "DIRTY" || mergeStateUpper == "UNSTABLE" || mergeStateUpper == "BLOCKED" {
 		return checks.CheckResult{
 			Name:   "ci_checks",
 			Status: checks.StatusFail,
 			Detail: fmt.Sprintf("%s mergeStateStatus is %s", prLabel, *prMergeState),
-		}, prNumber, prState, prBaseRef, prMergeState
+		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 	}
 	if len(passed) == 0 {
 		if mergeStateUpper == "UNKNOWN" || mergeStateUpper == "BEHIND" {
@@ -763,29 +903,29 @@ func checkPRCIChecks(
 				Name:   "ci_checks",
 				Status: checks.StatusFail,
 				Detail: fmt.Sprintf("%s has no CI/status checks reported and mergeStateStatus is %s", prLabel, *prMergeState),
-			}, prNumber, prState, prBaseRef, prMergeState
+			}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 		}
 		return checks.CheckResult{
 			Name:   "ci_checks",
-			Status: checks.StatusWarn,
-			Detail: fmt.Sprintf("%s has no CI/status checks reported yet \u2014 wait for checks or verify manually", prLabel),
-		}, prNumber, prState, prBaseRef, prMergeState
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("%s has no CI/status checks reported yet \u2014 wait for required checks or pass --skip-ci", prLabel),
+		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 	}
 	if prBaseRef != nil && *prBaseRef != "" && *prBaseRef != resolvedBase {
 		return checks.CheckResult{
 			Name:   "ci_checks",
-			Status: checks.StatusWarn,
+			Status: checks.StatusFail,
 			Detail: fmt.Sprintf(
 				"%s targets base branch '%s' instead of '%s' (%d check(s) passed)",
 				prLabel, *prBaseRef, resolvedBase, len(passed),
 			),
-		}, prNumber, prState, prBaseRef, prMergeState
+		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 	}
 	return checks.CheckResult{
 		Name:   "ci_checks",
 		Status: checks.StatusPass,
 		Detail: fmt.Sprintf("%s checks green (%d passed)", prLabel, len(passed)),
-	}, prNumber, prState, prBaseRef, prMergeState
+	}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 }
 
 func validateDeliveryGitRef(ref, label string) (string, error) {
@@ -1560,6 +1700,94 @@ func runDeliveryBarAndDocGates(
 	return checkList, nil
 }
 
+func checkDeliverySweepReceipt(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	gitCtx *deliveryGitContext,
+	resolvedHome string,
+	env map[string]string,
+	platform string,
+	skipSweepVerify bool,
+) checks.CheckResult {
+	if skipSweepVerify {
+		return checks.CheckResult{
+			Name:   "sweep_receipt",
+			Status: checks.StatusPass,
+			Detail: "skipped via --skip-sweep-verify",
+		}
+	}
+	verifyOpts := sweepreceipt.VerifyOptions{
+		HomeDir:  resolvedHome,
+		Config:   cfg,
+		Env:      env,
+		Platform: platform,
+	}
+	if gitCtx != nil {
+		verifyOpts.BaseRef = gitCtx.effectiveBase
+		verifyOpts.PreResolvedGit = &sweepreceipt.PreResolvedGit{
+			GitToplevel:     gitCtx.gitToplevel,
+			RepoSubpath:     gitCtx.repoSubpath,
+			BaseRef:         gitCtx.effectiveBase,
+			DiffBase:        gitCtx.diffBase,
+			HeadSHA:         gitCtx.headSHA,
+			CaseInsensitive: gitCtx.caseInsensitive,
+		}
+	}
+	res, err := sweepreceipt.VerifyReceipt(ctx, root, verifyOpts)
+	if err != nil {
+		return checks.CheckResult{
+			Name:   "sweep_receipt",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("unable to verify sweep receipt: %s", compactErrorText(err.Error(), 240)),
+		}
+	}
+	if res.OK {
+		if res.ZeroChangeExit {
+			return checks.CheckResult{
+				Name:   "sweep_receipt",
+				Status: checks.StatusPass,
+				Detail: "zero-change exit (no non-exempt files changed)",
+			}
+		}
+		return checks.CheckResult{
+			Name:   "sweep_receipt",
+			Status: checks.StatusPass,
+			Detail: fmt.Sprintf(
+				"verified %d required pass(es) (%s) for tree %s",
+				len(res.CompletedPasses),
+				strings.Join(prescreens.RedactStringSlice(res.CompletedPasses), ", "),
+				shortOID(res.NonExemptTreeHash),
+			),
+		}
+	}
+
+	var summary []string
+	if len(res.MissingPasses) > 0 {
+		summary = append(summary, "missing pass(es): "+strings.Join(prescreens.RedactStringSlice(res.MissingPasses), ", "))
+	}
+	if len(res.FailedPasses) > 0 {
+		summary = append(summary, "failed pass(es): "+strings.Join(prescreens.RedactStringSlice(res.FailedPasses), ", "))
+	}
+	redactedIssues := prescreens.RedactStringSlice(res.Issues)
+	var detail string
+	switch {
+	case len(summary) > 0 && len(redactedIssues) > 0:
+		detail = strings.Join(summary, "; ") + " \u2014 " + strings.Join(redactedIssues, "; ")
+	case len(redactedIssues) > 0:
+		detail = strings.Join(redactedIssues, "; ")
+	case len(summary) > 0:
+		detail = strings.Join(summary, "; ")
+	default:
+		detail = "sweep receipt verification failed"
+	}
+	return checks.CheckResult{
+		Name:   "sweep_receipt",
+		Status: checks.StatusFail,
+		Detail: prescreens.RedactSecretsInText(detail),
+	}
+}
+
 // CheckDelivery runs deterministic Step 6 pre-delivery gates for repoRoot in
 // exact canonical order across Project Mode, Global Mode, and Excluded Mode.
 func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (*DeliveryCheckReport, error) {
@@ -1639,12 +1867,23 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 	// 5. disk_space
 	checkList = append(checkList, doctor.CheckDiskSpaceWithOptions(root, cfg, nil, opts.DiskUsageFn))
 
-	// 6. ci_checks
-	ciCheck, prNumber, prState, prBaseRef, prMergeState := checkPRCIChecks(
+	// 6. remote_sync
+	checkList = append(checkList, checkDeliveryRemoteSync(
+		ctx,
+		gitCtx.gitToplevel,
+		gitCtx.branch,
+		gitCtx.headSHA,
+		cfg.Git.DeliveryMode,
+		opts.SkipCI,
+	))
+
+	// 7. ci_checks
+	ciCheck, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState := checkPRCIChecks(
 		ctx,
 		root,
 		gitCtx.gitToplevel,
 		gitCtx.branch,
+		gitCtx.headSHA,
 		gitCtx.effectiveBase,
 		normalizedBase,
 		cfg.Git.DeliveryMode,
@@ -1652,6 +1891,18 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		opts.GhRunner,
 	)
 	checkList = append(checkList, ciCheck)
+
+	// 8. sweep_receipt (fail-closed verification of required review passes and Hard Ban #3)
+	checkList = append(checkList, checkDeliverySweepReceipt(
+		ctx,
+		root,
+		cfg,
+		gitCtx,
+		resolvedHome,
+		opts.Env,
+		opts.Platform,
+		opts.SkipSweepVerify,
+	))
 
 	return &DeliveryCheckReport{
 		OK:                !checks.HasFailures(checkList),
@@ -1668,6 +1919,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		PRNumber:          prNumber,
 		PRState:           prState,
 		PRBaseRef:         prBaseRef,
+		PRHeadRefOid:      prHeadRefOid,
 		PRMergeState:      prMergeState,
 		Checks:            checkList,
 		PrescreenFindings: prescreenFindings,

@@ -91,6 +91,8 @@ func TestStage5All16SubcommandsRegistered(t *testing.T) {
 		"findings",
 		"doctor",
 		"sweep-prep",
+		"sweep-stamp",
+		"sweep-verify",
 		"skills",
 		"check-delivery",
 		"cleanup",
@@ -127,6 +129,8 @@ func TestStage5All16SubcommandsRegistered(t *testing.T) {
 		{"findings", "archive", "--help"},
 		{"doctor", "--help"},
 		{"sweep-prep", "--help"},
+		{"sweep-stamp", "--help"},
+		{"sweep-verify", "--help"},
 		{"check-delivery", "--help"},
 		{"cleanup", "--help"},
 	}
@@ -143,6 +147,7 @@ func TestStage5All16SubcommandsRegistered(t *testing.T) {
 		{"findings", "record"},
 		{"findings", "drop"},
 		{"findings", "complete"},
+		{"sweep-stamp"},
 	}
 	for _, args := range requiredFlagCases {
 		code, _, _ := runCLI(t, nil, args...)
@@ -548,11 +553,11 @@ func TestStage5DoctorSweepPrepDeliveryCleanupCLI(t *testing.T) {
 	}
 
 	// 4. check-delivery clean (PASS) vs dirty working tree (FAIL) + unknown --no-prescreens rejected
-	code, cdJSON, errOut := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
+	code, cdJSON, errOut := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--skip-sweep-verify", "--home", home, "--json")
 	if code != 0 || !strings.Contains(cdJSON, `"ok": true`) {
 		t.Fatalf("check-delivery clean failed: code=%d out=%s err=%s", code, cdJSON, errOut)
 	}
-	code, cdHuman, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home)
+	code, cdHuman, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--skip-sweep-verify", "--home", home)
 	if code != 0 || !strings.Contains(cdHuman, "delivery") {
 		t.Errorf("unexpected check-delivery human: code=%d out=%q", code, cdHuman)
 	}
@@ -768,5 +773,580 @@ func TestStage5DoctorKitRootValidationAndCycles(t *testing.T) {
 		if _, hasChecks := loopPayload["checks"]; hasChecks {
 			t.Errorf("symlink-loop --kit-root: should abort before checks, got %s", loopOut)
 		}
+	}
+}
+
+func TestDoctorAndCheckTestsCLIRedactSecrets(t *testing.T) {
+	t.Parallel()
+	tok := "ghp_" + strings.Repeat("C1iR3d4ct", 4) + "99"
+
+	tmp := makeTempDirResolved(t)
+	home := filepath.Join(tmp, "home")
+	setupSkillsHome(t, home)
+
+	// Embed a high-confidence secret token in the repo directory name, a test filename/function name,
+	// a doc-reader reference, and a missing tests doc section so both `doctor` and `check-tests`
+	// exercise JSON and human output redaction end-to-end.
+	repo := filepath.Join(tmp, "repo_"+tok)
+	setupProjectGitRepo(t, repo)
+
+	secretTestRel := "tests/test_" + tok + ".py"
+	writeFixtureFile(t, repo, secretTestRel,
+		"from pathlib import Path\n"+
+			"def test_secret_"+tok+"():\n"+
+			"    _ = Path(\"docs/README_"+tok+".md\").read_text()\n",
+	)
+	writeFixtureFile(t, repo, "docs/tests.md",
+		"# Tests\n\n### tests/test_app.py\n\n- `test_add`: basic.\n\n### tests/extra_"+tok+".py\n\n- `test_extra_"+tok+"`: stale.\n",
+	)
+
+	// 1. doctor --json: must preserve exact 3-key {ok, repo, checks} contract AND redact secret.
+	code, docJSON, errOut := runCLI(
+		t, nil,
+		"doctor", repo,
+		"--home", home,
+		"--min-free-gb", "0",
+		"--allow-missing-specialists",
+		"--json",
+	)
+	if code != 0 && code != 1 {
+		t.Fatalf("doctor --json unexpected exit=%d out=%s err=%s", code, docJSON, errOut)
+	}
+	if strings.Contains(docJSON, tok) || strings.Contains(errOut, tok) {
+		t.Fatalf("doctor --json leaked secret token:\nout=%s\nerr=%s", docJSON, errOut)
+	}
+	if !strings.Contains(docJSON, "REDACTED") {
+		t.Fatalf("doctor --json expected redaction marker in output:\nout=%s", docJSON)
+	}
+	var docPayload map[string]any
+	if err := json.Unmarshal([]byte(docJSON), &docPayload); err != nil {
+		t.Fatalf("doctor --json invalid JSON: %v\n%s", err, docJSON)
+	}
+	if len(docPayload) != 3 {
+		t.Fatalf("doctor --json must preserve exact 3-key contract {ok, repo, checks}, got %d: %v", len(docPayload), docPayload)
+	}
+	for _, k := range []string{"ok", "repo", "checks"} {
+		if _, ok := docPayload[k]; !ok {
+			t.Fatalf("doctor --json missing key %q", k)
+		}
+	}
+
+	// 2. doctor human table output: must redact secret from check details.
+	_, docHuman, docHumanErr := runCLI(
+		t, nil,
+		"doctor", repo,
+		"--home", home,
+		"--min-free-gb", "0",
+		"--allow-missing-specialists",
+	)
+	if strings.Contains(docHuman, tok) || strings.Contains(docHumanErr, tok) {
+		t.Fatalf("doctor human output leaked secret token:\nout=%s\nerr=%s", docHuman, docHumanErr)
+	}
+
+	// 3. check-tests --json & human table output: must redact secret across repo, missing, extra, doc_readers.
+	code, ctJSON, ctErr := runCLI(t, nil, "check-tests", repo, "--json")
+	if code != 1 {
+		t.Fatalf("check-tests --json expected exit 1 on parity/doc-reader failures, got %d (out=%s err=%s)", code, ctJSON, ctErr)
+	}
+	if strings.Contains(ctJSON, tok) || strings.Contains(ctErr, tok) {
+		t.Fatalf("check-tests --json leaked secret token:\nout=%s\nerr=%s", ctJSON, ctErr)
+	}
+	if !strings.Contains(ctJSON, "REDACTED") {
+		t.Fatalf("check-tests --json expected redaction marker:\nout=%s", ctJSON)
+	}
+	_, ctHuman, ctHumanErr := runCLI(t, nil, "check-tests", repo)
+	if strings.Contains(ctHuman, tok) || strings.Contains(ctHumanErr, tok) {
+		t.Fatalf("check-tests human output leaked secret token:\nout=%s\nerr=%s", ctHuman, ctHumanErr)
+	}
+	if !strings.Contains(ctHuman, "REDACTED") {
+		t.Fatalf("check-tests human output expected redaction marker:\nout=%s", ctHuman)
+	}
+
+	// 4. check-tests --scaffold (--json and human): must redact secret in scaffold_markdown and missing_by_file.
+	_, scJSON, scErr := runCLI(t, nil, "check-tests", repo, "--scaffold", "--json")
+	if strings.Contains(scJSON, tok) || strings.Contains(scErr, tok) {
+		t.Fatalf("check-tests --scaffold --json leaked secret token:\nout=%s\nerr=%s", scJSON, scErr)
+	}
+	if !strings.Contains(scJSON, "REDACTED") {
+		t.Fatalf("check-tests --scaffold --json expected redaction marker:\nout=%s", scJSON)
+	}
+	_, scHuman, scHumanErr := runCLI(t, nil, "check-tests", repo, "--scaffold")
+	if strings.Contains(scHuman, tok) || strings.Contains(scHumanErr, tok) {
+		t.Fatalf("check-tests --scaffold human output leaked secret token:\nout=%s\nerr=%s", scHuman, scHumanErr)
+	}
+	if !strings.Contains(scHuman, "REDACTED") {
+		t.Fatalf("check-tests --scaffold human output expected redaction marker:\nout=%s", scHuman)
+	}
+
+	// 5. check-tests --doc-readers-only (--json and human): must redact secret.
+	code, drJSON, drErr := runCLI(t, nil, "check-tests", repo, "--doc-readers-only", "--json")
+	if code != 1 {
+		t.Fatalf("check-tests --doc-readers-only --json expected exit 1, got %d (out=%s err=%s)", code, drJSON, drErr)
+	}
+	if strings.Contains(drJSON, tok) || strings.Contains(drErr, tok) {
+		t.Fatalf("check-tests --doc-readers-only --json leaked secret token:\nout=%s\nerr=%s", drJSON, drErr)
+	}
+	if !strings.Contains(drJSON, "REDACTED") {
+		t.Fatalf("check-tests --doc-readers-only --json expected redaction marker:\nout=%s", drJSON)
+	}
+	_, drHuman, drHumanErr := runCLI(t, nil, "check-tests", repo, "--doc-readers-only")
+	if strings.Contains(drHuman, tok) || strings.Contains(drHumanErr, tok) {
+		t.Fatalf("check-tests --doc-readers-only human output leaked secret token:\nout=%s\nerr=%s", drHuman, drHumanErr)
+	}
+	if !strings.Contains(drHuman, "REDACTED") {
+		t.Fatalf("check-tests --doc-readers-only human output expected redaction marker:\nout=%s", drHuman)
+	}
+}
+
+func TestInitDetectAndScaffoldCICLIRedactSecrets(t *testing.T) {
+	t.Parallel()
+	tok := "ghp_" + strings.Repeat("D3t3ctC1i", 4) + "77"
+	secretBranch := "main-" + tok
+
+	tmp := makeTempDirResolved(t)
+	home := filepath.Join(tmp, "home")
+	setupSkillsHome(t, home)
+
+	// Embed a realistic secret token in the repo directory path, origin/HEAD default branch,
+	// and a discovered test root directory so `init --detect`, `init`, and `scaffold-ci`
+	// exercise JSON and human output redaction end-to-end.
+	repo := filepath.Join(tmp, "repo_"+tok)
+	initGitFixture(t, repo, secretBranch)
+	writeFixtureFile(t, repo, "tests_"+tok+"/test_app.py", "def test_ok():\n    assert True\n")
+	runGitFixture(t, repo, "add", ".")
+	runGitFixture(t, repo, "commit", "-m", "initial commit")
+	runGitFixture(t, repo, "update-ref", "refs/remotes/origin/"+secretBranch, "HEAD")
+	runGitFixture(t, repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/"+secretBranch)
+
+	// 1. `stewardkit init --detect --json`: must redact token across repo, branch, test roots, and recommended command.
+	code, detJSON, detErr := runCLI(t, nil, "init", "--detect", repo, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("init --detect --json failed (code=%d): out=%s err=%s", code, detJSON, detErr)
+	}
+	if strings.Contains(detJSON, tok) || strings.Contains(detErr, tok) {
+		t.Fatalf("init --detect --json leaked secret token:\nout=%s\nerr=%s", detJSON, detErr)
+	}
+	if !strings.Contains(detJSON, "REDACTED") {
+		t.Fatalf("init --detect --json expected redaction marker:\nout=%s", detJSON)
+	}
+	var detPayload map[string]any
+	if err := json.Unmarshal([]byte(detJSON), &detPayload); err != nil {
+		t.Fatalf("init --detect --json invalid JSON: %v\n%s", err, detJSON)
+	}
+	if detPayload["ok"] != true || detPayload["detect"] != true {
+		t.Fatalf("init --detect --json unexpected envelope flags: %+v", detPayload)
+	}
+	for _, field := range []string{"repo", "default_branch", "recommended_default_branch", "recommended_command"} {
+		val, ok := detPayload[field].(string)
+		if !ok || !strings.Contains(val, "REDACTED") {
+			t.Errorf("init --detect --json field %q expected redacted string, got %#v", field, detPayload[field])
+		}
+	}
+
+	// 2. `stewardkit init --detect` human table: must redact token across repo, git branch, test roots, and recommended command.
+	code, detHuman, detHumanErr := runCLI(t, nil, "init", "--detect", repo, "--home", home)
+	if code != 0 {
+		t.Fatalf("init --detect human failed (code=%d): out=%s err=%s", code, detHuman, detHumanErr)
+	}
+	if strings.Contains(detHuman, tok) || strings.Contains(detHumanErr, tok) {
+		t.Fatalf("init --detect human output leaked secret token:\nout=%s\nerr=%s", detHuman, detHumanErr)
+	}
+	if !strings.Contains(detHuman, "REDACTED") {
+		t.Fatalf("init --detect human output expected redaction marker:\nout=%s", detHuman)
+	}
+
+	// 3. `stewardkit init --json`: initializes Project Mode with secret branch/repo path while redacting JSON output.
+	code, initJSON, initErr := runCLI(
+		t, nil,
+		"init", repo,
+		"--profile", "standard",
+		"--harnesses", "claude",
+		"--default-branch", secretBranch,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("init --json failed (code=%d): out=%s err=%s", code, initJSON, initErr)
+	}
+	if strings.Contains(initJSON, tok) || strings.Contains(initErr, tok) {
+		t.Fatalf("init --json leaked secret token:\nout=%s\nerr=%s", initJSON, initErr)
+	}
+	if !strings.Contains(initJSON, "REDACTED") {
+		t.Fatalf("init --json expected redaction marker:\nout=%s", initJSON)
+	}
+	var initPayload map[string]any
+	if err := json.Unmarshal([]byte(initJSON), &initPayload); err != nil {
+		t.Fatalf("init --json invalid JSON: %v\n%s", err, initJSON)
+	}
+	for _, field := range []string{"repo", "config"} {
+		val, ok := initPayload[field].(string)
+		if !ok || !strings.Contains(val, "REDACTED") {
+			t.Errorf("init --json field %q expected redacted string, got %#v", field, initPayload[field])
+		}
+	}
+
+	// 4. `stewardkit scaffold-ci --json` (dry-run and real write): must redact token in repo and base_branch.
+	code, ciDryJSON, ciDryErr := runCLI(t, nil, "scaffold-ci", repo, "--base-branch", secretBranch, "--dry-run", "--json")
+	if code != 0 {
+		t.Fatalf("scaffold-ci --dry-run --json failed (code=%d): out=%s err=%s", code, ciDryJSON, ciDryErr)
+	}
+	if strings.Contains(ciDryJSON, tok) || strings.Contains(ciDryErr, tok) {
+		t.Fatalf("scaffold-ci --dry-run --json leaked secret token:\nout=%s\nerr=%s", ciDryJSON, ciDryErr)
+	}
+	if !strings.Contains(ciDryJSON, "REDACTED") {
+		t.Fatalf("scaffold-ci --dry-run --json expected redaction marker:\nout=%s", ciDryJSON)
+	}
+	var ciPayload map[string]any
+	if err := json.Unmarshal([]byte(ciDryJSON), &ciPayload); err != nil {
+		t.Fatalf("scaffold-ci --dry-run --json invalid JSON: %v\n%s", err, ciDryJSON)
+	}
+	if ciPayload["ok"] != true {
+		t.Fatalf("scaffold-ci --dry-run --json expected ok=true, got %+v", ciPayload)
+	}
+	for _, field := range []string{"repo", "base_branch"} {
+		val, ok := ciPayload[field].(string)
+		if !ok || !strings.Contains(val, "REDACTED") {
+			t.Errorf("scaffold-ci --dry-run --json field %q expected redacted string, got %#v", field, ciPayload[field])
+		}
+	}
+
+	// 5. `stewardkit scaffold-ci` human table: must never leak secret token.
+	code, ciHuman, ciHumanErr := runCLI(t, nil, "scaffold-ci", repo, "--base-branch", secretBranch, "--dry-run")
+	if code != 0 {
+		t.Fatalf("scaffold-ci --dry-run human failed (code=%d): out=%s err=%s", code, ciHuman, ciHumanErr)
+	}
+	if strings.Contains(ciHuman, tok) || strings.Contains(ciHumanErr, tok) {
+		t.Fatalf("scaffold-ci --dry-run human output leaked secret token:\nout=%s\nerr=%s", ciHuman, ciHumanErr)
+	}
+
+	// 6. `stewardkit scaffold-ci` error path (invalid base-branch embedding token): both JSON and human error details must redact.
+	badBranch := "bad branch " + tok
+	code, ciErrJSON, ciErrStderr := runCLI(t, nil, "scaffold-ci", repo, "--base-branch", badBranch, "--json")
+	if code == 0 {
+		t.Fatalf("scaffold-ci invalid --base-branch expected non-zero exit")
+	}
+	if strings.Contains(ciErrJSON, tok) || strings.Contains(ciErrStderr, tok) {
+		t.Fatalf("scaffold-ci error --json leaked secret token:\nout=%s\nerr=%s", ciErrJSON, ciErrStderr)
+	}
+	code, ciErrHumanOut, ciErrHumanErr := runCLI(t, nil, "scaffold-ci", repo, "--base-branch", badBranch)
+	if code == 0 {
+		t.Fatalf("scaffold-ci invalid --base-branch human expected non-zero exit")
+	}
+	if strings.Contains(ciErrHumanOut, tok) || strings.Contains(ciErrHumanErr, tok) {
+		t.Fatalf("scaffold-ci error human leaked secret token:\nout=%s\nerr=%s", ciErrHumanOut, ciErrHumanErr)
+	}
+
+	// 7. `stewardkit config` & `stewardkit user-config show` (JSON + human): must redact secrets
+	// embedded in git.default_branch, hygiene.disk_check_path, projectless.exclude_paths, and
+	// recommended_specialist_catalog.
+	cfgHome := filepath.Join(tmp, "cfg_home")
+	exclPath := filepath.Join(tmp, "excluded_"+tok)
+	diskPath := filepath.Join(tmp, "disk_"+tok)
+	repoCatalog := "https://catalog.internal/" + tok
+	userCatalog := "https://user-catalog.internal/" + tok
+
+	code, ucInitJSON, ucInitErr := runCLI(
+		t, nil,
+		"user-config", "init",
+		"--home", cfgHome,
+		"--exclude-path", exclPath,
+		"--recommended-specialist-catalog", userCatalog,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("user-config init --json failed (code=%d): out=%s err=%s", code, ucInitJSON, ucInitErr)
+	}
+	if strings.Contains(ucInitJSON, tok) || strings.Contains(ucInitErr, tok) {
+		t.Fatalf("user-config init --json leaked secret token:\nout=%s\nerr=%s", ucInitJSON, ucInitErr)
+	}
+
+	// Populate hygiene.disk_check_path in the user config file too so user-config show covers it.
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: cfgHome})
+	if err != nil {
+		t.Fatalf("UserConfigPath failed: %v", err)
+	}
+	rawUC, err := os.ReadFile(ucPath)
+	if err != nil {
+		t.Fatalf("read user config failed: %v", err)
+	}
+	updatedUC := strings.Replace(
+		string(rawUC),
+		"[stewardkit.hygiene]\n",
+		"[stewardkit.hygiene]\ndisk_check_path = \""+filepath.ToSlash(diskPath)+"\"\n",
+		1,
+	)
+	if updatedUC == string(rawUC) {
+		t.Fatalf("expected [stewardkit.hygiene] header in user config:\n%s", string(rawUC))
+	}
+	if err := os.WriteFile(ucPath, []byte(updatedUC), 0o600); err != nil {
+		t.Fatalf("update user config failed: %v", err)
+	}
+
+	// Re-init repo with secret disk_check_path and recommended_specialist_catalog.
+	code, reInitJSON, reInitErr := runCLI(
+		t, nil,
+		"init", repo,
+		"--force",
+		"--profile", "standard",
+		"--harnesses", "claude",
+		"--default-branch", secretBranch,
+		"--disk-check-path", diskPath,
+		"--recommended-specialist-catalog", repoCatalog,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("init --force --json failed (code=%d): out=%s err=%s", code, reInitJSON, reInitErr)
+	}
+	if strings.Contains(reInitJSON, tok) || strings.Contains(reInitErr, tok) {
+		t.Fatalf("init --force --json leaked secret token:\nout=%s\nerr=%s", reInitJSON, reInitErr)
+	}
+
+	code, cfgJSON, cfgErr := runCLI(t, nil, "config", repo, "--home", cfgHome, "--json")
+	if code != 0 {
+		t.Fatalf("config --json failed (code=%d): out=%s err=%s", code, cfgJSON, cfgErr)
+	}
+	if strings.Contains(cfgJSON, tok) || strings.Contains(cfgErr, tok) {
+		t.Fatalf("config --json leaked secret token:\nout=%s\nerr=%s", cfgJSON, cfgErr)
+	}
+	var cfgPayload struct {
+		Projectless struct {
+			ExcludePaths []string `json:"exclude_paths"`
+		} `json:"projectless"`
+		Config struct {
+			RecommendedSpecialistCatalog string `json:"recommended_specialist_catalog"`
+			Git                          struct {
+				DefaultBranch string `json:"default_branch"`
+			} `json:"git"`
+			Hygiene struct {
+				DiskCheckPath string `json:"disk_check_path"`
+			} `json:"hygiene"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal([]byte(cfgJSON), &cfgPayload); err != nil {
+		t.Fatalf("config --json invalid JSON: %v\n%s", err, cfgJSON)
+	}
+	if !strings.Contains(cfgPayload.Config.Git.DefaultBranch, "REDACTED") {
+		t.Errorf("config --json git.default_branch expected redacted value, got %q", cfgPayload.Config.Git.DefaultBranch)
+	}
+	if !strings.Contains(cfgPayload.Config.Hygiene.DiskCheckPath, "REDACTED") {
+		t.Errorf("config --json hygiene.disk_check_path expected redacted value, got %q", cfgPayload.Config.Hygiene.DiskCheckPath)
+	}
+	if !strings.Contains(cfgPayload.Config.RecommendedSpecialistCatalog, "REDACTED") {
+		t.Errorf("config --json recommended_specialist_catalog expected redacted value, got %q", cfgPayload.Config.RecommendedSpecialistCatalog)
+	}
+	if len(cfgPayload.Projectless.ExcludePaths) == 0 || !strings.Contains(cfgPayload.Projectless.ExcludePaths[0], "REDACTED") {
+		t.Errorf("config --json projectless.exclude_paths expected redacted value, got %#v", cfgPayload.Projectless.ExcludePaths)
+	}
+
+	code, cfgHuman, cfgHumanErr := runCLI(t, nil, "config", repo, "--home", cfgHome)
+	if code != 0 {
+		t.Fatalf("config human failed (code=%d): out=%s err=%s", code, cfgHuman, cfgHumanErr)
+	}
+	if strings.Contains(cfgHuman, tok) || strings.Contains(cfgHumanErr, tok) {
+		t.Fatalf("config human leaked secret token:\nout=%s\nerr=%s", cfgHuman, cfgHumanErr)
+	}
+	if !strings.Contains(cfgHuman, "REDACTED") {
+		t.Fatalf("config human expected redaction marker:\nout=%s", cfgHuman)
+	}
+
+	code, ucShowJSON, ucShowErr := runCLI(t, nil, "user-config", "show", "--home", cfgHome, "--json")
+	if code != 0 {
+		t.Fatalf("user-config show --json failed (code=%d): out=%s err=%s", code, ucShowJSON, ucShowErr)
+	}
+	if strings.Contains(ucShowJSON, tok) || strings.Contains(ucShowErr, tok) {
+		t.Fatalf("user-config show --json leaked secret token:\nout=%s\nerr=%s", ucShowJSON, ucShowErr)
+	}
+	var ucShowPayload struct {
+		OK     bool `json:"ok"`
+		Config struct {
+			RecommendedSpecialistCatalog string `json:"recommended_specialist_catalog"`
+			Hygiene                      struct {
+				DiskCheckPath string `json:"disk_check_path"`
+			} `json:"hygiene"`
+			Projectless struct {
+				ExcludePaths []string `json:"exclude_paths"`
+			} `json:"projectless"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal([]byte(ucShowJSON), &ucShowPayload); err != nil {
+		t.Fatalf("user-config show --json invalid JSON: %v\n%s", err, ucShowJSON)
+	}
+	if !ucShowPayload.OK {
+		t.Errorf("user-config show --json expected ok=true, got false")
+	}
+	if !strings.Contains(ucShowPayload.Config.RecommendedSpecialistCatalog, "REDACTED") {
+		t.Errorf("user-config show --json recommended_specialist_catalog expected redacted value, got %q", ucShowPayload.Config.RecommendedSpecialistCatalog)
+	}
+	if !strings.Contains(ucShowPayload.Config.Hygiene.DiskCheckPath, "REDACTED") {
+		t.Errorf("user-config show --json hygiene.disk_check_path expected redacted value, got %q", ucShowPayload.Config.Hygiene.DiskCheckPath)
+	}
+	if len(ucShowPayload.Config.Projectless.ExcludePaths) == 0 || !strings.Contains(ucShowPayload.Config.Projectless.ExcludePaths[0], "REDACTED") {
+		t.Errorf("user-config show --json projectless.exclude_paths expected redacted value, got %#v", ucShowPayload.Config.Projectless.ExcludePaths)
+	}
+
+	code, ucShowHuman, ucShowHumanErr := runCLI(t, nil, "user-config", "show", "--home", cfgHome)
+	if code != 0 {
+		t.Fatalf("user-config show human failed (code=%d): out=%s err=%s", code, ucShowHuman, ucShowHumanErr)
+	}
+	if strings.Contains(ucShowHuman, tok) || strings.Contains(ucShowHumanErr, tok) {
+		t.Fatalf("user-config show human leaked secret token:\nout=%s\nerr=%s", ucShowHuman, ucShowHumanErr)
+	}
+	if !strings.Contains(ucShowHuman, "REDACTED") {
+		t.Fatalf("user-config show human expected redaction marker:\nout=%s", ucShowHuman)
+	}
+}
+
+func TestSweepStampAndVerifyCLI(t *testing.T) {
+	t.Parallel()
+	tmp := makeTempDirResolved(t)
+	home := filepath.Join(tmp, "sweep-cli-home-sentinel")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	repo := filepath.Join(tmp, "receipt_cli_repo")
+	setupProjectGitRepo(t, repo)
+
+	// Add a base helper on main and a near-identical clone on the feature branch so
+	// sweep-prep requires refactoring alongside code-review and triage.
+	basePy := `def normalize_entries(records, min_score, max_score):
+    accepted = []
+    for entry in records:
+        if entry >= min_score and entry <= max_score:
+            accepted.append(entry * 2)
+    if len(accepted) > 10:
+        accepted = accepted[:10]
+    total = sum(accepted)
+    return total, accepted
+`
+	runGitFixture(t, repo, "checkout", "main")
+	writeFixtureFile(t, repo, "src/base_calc.py", basePy)
+	runGitFixture(t, repo, "add", ".")
+	runGitFixture(t, repo, "commit", "-m", "add base_calc on main")
+	runGitFixture(t, repo, "checkout", "-b", "feat/cli-receipt-flow")
+
+	clonePy := `def filter_scores(items, low_bound, high_bound):
+    kept = []
+    for score in items:
+        if score >= low_bound and score <= high_bound:
+            kept.append(score * 2)
+    if len(kept) > 10:
+        kept = kept[:10]
+    amount = sum(kept)
+    return amount, kept
+`
+	writeFixtureFile(t, repo, "src/clone_calc.py", clonePy)
+	runGitFixture(t, repo, "add", ".")
+	runGitFixture(t, repo, "commit", "-m", "add clone triggering refactoring pass")
+
+	// 1. sweep-prep records pending receipt with required_review_passes including refactoring.
+	code, spOut, spErr := runCLI(t, nil, "sweep-prep", repo, "--home", home, "--no-skills", "--json")
+	if code != 0 {
+		t.Fatalf("sweep-prep --json failed (code=%d): out=%s err=%s", code, spOut, spErr)
+	}
+	var spPayload struct {
+		OK                   bool     `json:"ok"`
+		NonExemptTreeHash    string   `json:"non_exempt_tree_hash"`
+		RequiredReviewPasses []string `json:"required_review_passes"`
+	}
+	if err := json.Unmarshal([]byte(spOut), &spPayload); err != nil {
+		t.Fatalf("sweep-prep invalid JSON: %v\n%s", err, spOut)
+	}
+	if !spPayload.OK || len(spPayload.NonExemptTreeHash) != 64 {
+		t.Fatalf("unexpected sweep-prep receipt fields: %+v", spPayload)
+	}
+	joinedPasses := strings.Join(spPayload.RequiredReviewPasses, ",")
+	for _, wantPass := range []string{"code-review", "refactoring", "triage"} {
+		if !strings.Contains(joinedPasses, wantPass) {
+			t.Fatalf("sweep-prep required_review_passes=%v missing %q", spPayload.RequiredReviewPasses, wantPass)
+		}
+	}
+
+	// 2. sweep-verify before stamping exits 1 with missing passes.
+	code, svPreOut, _ := runCLI(t, nil, "sweep-verify", "--repo", repo, "--home", home, "--json")
+	if code != 1 || !strings.Contains(svPreOut, `"refactoring"`) {
+		t.Fatalf("sweep-verify pre-stamp expected exit 1 missing refactoring, got code=%d out=%s", code, svPreOut)
+	}
+
+	// 3. Stamp code-review + triage (omitting refactoring) -> sweep-verify and check-delivery both FAIL naming refactoring.
+	code, st1Out, st1Err := runCLI(t, nil,
+		"sweep-stamp", "--repo", repo, "--home", home,
+		"--pass", "code-review", "--agent-id", "rev-cli-1", "--loaded-skill", "code-reviewer", "--findings", "0", "--json",
+	)
+	if code != 0 || !strings.Contains(st1Out, `"ok": true`) {
+		t.Fatalf("sweep-stamp code-review failed: code=%d out=%s err=%s", code, st1Out, st1Err)
+	}
+	code, st2Out, st2Err := runCLI(t, nil,
+		"sweep-stamp", "--repo", repo, "--home", home,
+		"--pass", "triage", "--agent-id", "tri-cli-1", "--loaded-skill", "triage-specialist", "--findings", "0",
+	)
+	if code != 0 || !strings.Contains(st2Out, "PASS") || !strings.Contains(st2Out, "refactoring") {
+		t.Fatalf("sweep-stamp triage human failed: code=%d out=%s err=%s", code, st2Out, st2Err)
+	}
+
+	code, svMissRefOut, _ := runCLI(t, nil, "sweep-verify", "--repo", repo, "--home", home, "--json")
+	if code != 1 || !strings.Contains(svMissRefOut, `"missing_passes": [`) || !strings.Contains(svMissRefOut, `"refactoring"`) {
+		t.Fatalf("sweep-verify missing refactoring expected exit 1, got code=%d out=%s", code, svMissRefOut)
+	}
+	code, cdMissRefOut, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
+	if code != 1 || !strings.Contains(cdMissRefOut, `"sweep_receipt"`) || !strings.Contains(cdMissRefOut, "refactoring") {
+		t.Fatalf("check-delivery missing refactoring expected exit 1 naming refactoring, got code=%d out=%s", code, cdMissRefOut)
+	}
+
+	// 4. Stamp refactoring cleanly -> sweep-verify (JSON + human) and check-delivery both PASS!
+	code, st3Out, st3Err := runCLI(t, nil,
+		"sweep-stamp", "--repo", repo, "--home", home,
+		"--pass", "refactoring", "--agent-id", "ref-cli-1", "--loaded-skill", "refactoring-specialist", "--findings", "0", "--json",
+	)
+	if code != 0 || !strings.Contains(st3Out, `"missing_passes": []`) {
+		t.Fatalf("sweep-stamp refactoring failed: code=%d out=%s err=%s", code, st3Out, st3Err)
+	}
+	code, svPassJSON, svPassErr := runCLI(t, nil, "sweep-verify", "--repo", repo, "--home", home, "--json")
+	if code != 0 || !strings.Contains(svPassJSON, `"ok": true`) {
+		t.Fatalf("sweep-verify PASS --json failed: code=%d out=%s err=%s", code, svPassJSON, svPassErr)
+	}
+	code, svPassHuman, _ := runCLI(t, nil, "sweep-verify", "--repo", repo, "--home", home)
+	if code != 0 || !strings.Contains(svPassHuman, "PASS") {
+		t.Fatalf("sweep-verify PASS human failed: code=%d out=%s", code, svPassHuman)
+	}
+	code, cdPassOut, cdPassErr := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
+	if code != 0 || !strings.Contains(cdPassOut, `"ok": true`) {
+		t.Fatalf("check-delivery after stamping all passes failed: code=%d out=%s err=%s", code, cdPassOut, cdPassErr)
+	}
+
+	// 5. Exempt-only docs/findings.md commit -> sweep-verify and check-delivery STILL PASS!
+	writeFixtureFile(t, repo, "docs/findings.md", "# Findings\n\nAll passes clean.\n")
+	runGitFixture(t, repo, "add", "docs/findings.md")
+	runGitFixture(t, repo, "commit", "-m", "update exempt findings ledger")
+	code, svExemptOut, _ := runCLI(t, nil, "sweep-verify", "--repo", repo, "--home", home, "--json")
+	if code != 0 || !strings.Contains(svExemptOut, `"ok": true`) {
+		t.Fatalf("sweep-verify after exempt commit expected PASS, got code=%d out=%s", code, svExemptOut)
+	}
+	code, cdExemptOut, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
+	if code != 0 || !strings.Contains(cdExemptOut, `"ok": true`) {
+		t.Fatalf("check-delivery after exempt commit expected PASS, got code=%d out=%s", code, cdExemptOut)
+	}
+
+	// 6. 1-line post-sweep non-exempt code edit -> sweep-verify and check-delivery FAIL immediately!
+	writeFixtureFile(t, repo, "src/app.py", "def add(a: int, b: int) -> int:\n    return a + b + 1\n")
+	runGitFixture(t, repo, "add", "src/app.py")
+	runGitFixture(t, repo, "commit", "-m", "1-line post-sweep code edit")
+	code, svStaleOut, _ := runCLI(t, nil, "sweep-verify", "--repo", repo, "--home", home, "--json")
+	if code != 1 || !strings.Contains(svStaleOut, "no sweep receipt found") {
+		t.Fatalf("sweep-verify after 1-line edit expected FAIL, got code=%d out=%s", code, svStaleOut)
+	}
+	code, cdStaleOut, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
+	if code != 1 || !strings.Contains(cdStaleOut, `"sweep_receipt"`) || !strings.Contains(cdStaleOut, "no sweep receipt found") {
+		t.Fatalf("check-delivery after 1-line edit expected FAIL, got code=%d out=%s", code, cdStaleOut)
+	}
+
+	// 7. Usage and operational error exit codes.
+	if code, _, _ := runCLI(t, nil, "sweep-stamp", "--repo", repo); code != 2 {
+		t.Errorf("sweep-stamp missing --pass expected exit 2, got %d", code)
+	}
+	if code, _, _ := runCLI(t, nil, "sweep-stamp", "--repo", repo, repo, "--pass", "code-review"); code != 2 {
+		t.Errorf("sweep-stamp both --repo and positional repo expected exit 2, got %d", code)
+	}
+	code, badPassJSON, _ := runCLI(t, nil, "sweep-stamp", "--repo", repo, "--home", home, "--pass", "invalid-pass", "--json")
+	if code != 1 || !strings.Contains(badPassJSON, `"ok": false`) {
+		t.Errorf("sweep-stamp invalid pass expected exit 1 JSON error, got code=%d out=%s", code, badPassJSON)
 	}
 }

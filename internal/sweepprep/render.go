@@ -10,6 +10,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
 func isInlineUnicodeControl(r rune) bool {
@@ -534,6 +535,10 @@ type HandoffRenderInput struct {
 	BaseSHA                   string
 	HeadSHA                   string
 	MergeBase                 *string
+	NonExemptTreeHash         string
+	RequiredReviewPasses      []string
+	PendingReceiptRecorded    bool
+	PendingReceiptError       string
 	Dirty                     bool
 	DirtyFiles                []string
 	Checks                    []checks.CheckResult
@@ -565,6 +570,90 @@ type HandoffRenderInput struct {
 	SimplifyScope             string
 	OwnerCheckinRequired      bool
 	SimplifyReport            *simplify.SimplifyReport
+}
+
+func renderRequiredReviewPassesLines(in HandoffRenderInput) []string {
+	lines := []string{
+		"",
+		"## Required Review Passes",
+		"",
+	}
+	hashLabel := "unavailable"
+	if strings.TrimSpace(in.NonExemptTreeHash) != "" {
+		hashLabel = in.NonExemptTreeHash
+	}
+	lines = append(lines,
+		fmt.Sprintf("- **Non-Exempt Tree Hash (`non_exempt_tree_hash`):** %s", renderInlineCode(prescreens.RedactSecretsInText(hashLabel))),
+	)
+	if strings.TrimSpace(in.PendingReceiptError) != "" {
+		safeErr := prescreens.RedactSecretsInText(strings.TrimSpace(in.PendingReceiptError))
+		lines = append(lines, fmt.Sprintf(
+			"- **Pending Receipt Status:** WARNING — failed to record pending sweep receipt (%s); resolve the store error and re-run `stewardkit sweep-prep` before stamping passes.",
+			renderInlineCode(safeErr),
+		))
+	} else if in.Dirty {
+		lines = append(lines, "- **Pending Receipt Status:** not recorded while working tree is dirty — checkpoint-commit and re-run `stewardkit sweep-prep` before stamping passes.")
+	} else if in.PendingReceiptRecorded {
+		lines = append(lines, "- **Pending Receipt Status:** recorded in external sweep receipt store.")
+	} else if strings.TrimSpace(in.NonExemptTreeHash) != "" {
+		lines = append(lines, "- **Pending Receipt Status:** not recorded — re-run `stewardkit sweep-prep` before stamping passes.")
+	}
+
+	passes := in.RequiredReviewPasses
+	if len(passes) == 0 && !in.ZeroChangeExit {
+		passes = sweepreceipt.ComputeRequiredReviewPasses(
+			false,
+			in.SecurityAuditRequired,
+			in.PerformanceAuditRequired,
+			in.SimplifyRequired,
+			in.Profile,
+		)
+	}
+
+	baseArg := ""
+	if strings.TrimSpace(in.BaseRef) != "" {
+		baseArg = " --base " + skills.ShellQuotePOSIXArg(prescreens.RedactSecretsInText(in.BaseRef))
+	}
+	verifyCmd := fmt.Sprintf("stewardkit sweep-verify%s --json", baseArg)
+
+	if in.ZeroChangeExit || len(passes) == 0 {
+		lines = append(lines,
+			"",
+			fmt.Sprintf("_No review passes required (`zero_change_exit = true`). Verify with %s._", renderInlineCode(verifyCmd)),
+		)
+		return lines
+	}
+
+	lines = append(lines,
+		"",
+		"All required passes below carry equal standing and MUST complete cleanly (0 findings, `0/0/0/0` tally for audits) and be stamped before `stewardkit check-delivery`:",
+		"",
+		"| Order | Pass | Stamp Command |",
+		"| --- | --- | --- |",
+	)
+	for i, pass := range passes {
+		safePass := prescreens.RedactSecretsInText(pass)
+		var stampCmd string
+		switch pass {
+		case sweepreceipt.PassSecurityAudit, sweepreceipt.PassPerformanceAudit:
+			stampCmd = fmt.Sprintf("stewardkit sweep-stamp --pass %s%s --agent-id <agent-id> --loaded-skill <skill> --findings 0 --severity-tally 0/0/0/0", safePass, baseArg)
+		case sweepreceipt.PassTriage:
+			stampCmd = fmt.Sprintf("stewardkit sweep-stamp --pass %s%s --agent-id <distinct-triager-id> --loaded-skill <skill> --findings 0", safePass, baseArg)
+		default:
+			stampCmd = fmt.Sprintf("stewardkit sweep-stamp --pass %s%s --agent-id <agent-id> --loaded-skill <skill> --findings 0", safePass, baseArg)
+		}
+		lines = append(lines, fmt.Sprintf(
+			"| %d | %s | %s |",
+			i+1,
+			escapeMDCell(renderInlineCode(safePass)),
+			escapeMDCell(renderInlineCode(stampCmd)),
+		))
+	}
+	lines = append(lines,
+		"",
+		fmt.Sprintf("- **Verify All Required Passes:** %s", renderInlineCode(verifyCmd)),
+	)
+	return lines
 }
 
 // RenderHandoffBundle renders the self-contained Frozen Review Handoff Bundle Markdown document,
@@ -659,6 +748,7 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 		lines = append(lines, "")
 		lines = append(lines, renderOwnerCheckinNotice(scopeLabel)...)
 	}
+	lines = append(lines, renderRequiredReviewPassesLines(in)...)
 	lines = append(lines,
 		"",
 		"## Pre-Sweep Verification",

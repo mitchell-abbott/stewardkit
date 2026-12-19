@@ -93,6 +93,30 @@ type TailoredSkillMeta struct {
 	PromotedAt        string `json:"promoted_at,omitempty"`
 }
 
+// RedactedCopy returns a copy of TailoredSkillMeta with defense-in-depth secret
+// redaction applied to all string metadata fields.
+func (m TailoredSkillMeta) RedactedCopy() TailoredSkillMeta {
+	return TailoredSkillMeta{
+		Name:              prescreens.RedactSecretsInText(m.Name),
+		Description:       prescreens.RedactSecretsInText(m.Description),
+		Tailored:          m.Tailored,
+		Domain:            prescreens.RedactSecretsInText(m.Domain),
+		StewardKitVersion: prescreens.RedactSecretsInText(m.StewardKitVersion),
+		StackManifestHash: prescreens.RedactSecretsInText(m.StackManifestHash),
+		RulesHash:         prescreens.RedactSecretsInText(m.RulesHash),
+		GeneratedAt:       prescreens.RedactSecretsInText(m.GeneratedAt),
+		PromotedFrom:      prescreens.RedactSecretsInText(m.PromotedFrom),
+		PromotedAt:        prescreens.RedactSecretsInText(m.PromotedAt),
+	}
+}
+
+// MarshalJSON serializes TailoredSkillMeta with SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (m TailoredSkillMeta) MarshalJSON() ([]byte, error) {
+	type tailoredSkillMetaAlias TailoredSkillMeta
+	return prescreens.MarshalJSONNoEscape(tailoredSkillMetaAlias(m.RedactedCopy()))
+}
+
 // TailoredSkillRecord represents a single inspected tailored skill and its freshness evaluation.
 type TailoredSkillRecord struct {
 	Domain    string              `json:"domain"`
@@ -102,6 +126,26 @@ type TailoredSkillRecord struct {
 	Freshness TailoredFreshness   `json:"freshness"`
 	Reason    string              `json:"reason,omitempty"`
 	Content   string              `json:"-"`
+}
+
+// RedactedCopy returns a copy of TailoredSkillRecord with defense-in-depth
+// secret redaction applied across all serialized string fields.
+func (r TailoredSkillRecord) RedactedCopy() TailoredSkillRecord {
+	return TailoredSkillRecord{
+		Domain:    prescreens.RedactSecretsInText(r.Domain),
+		Path:      prescreens.RedactSecretsInText(r.Path),
+		Storage:   TailoredStorageKind(prescreens.RedactSecretsInText(string(r.Storage))),
+		Meta:      r.Meta.RedactedCopy(),
+		Freshness: TailoredFreshness(prescreens.RedactSecretsInText(string(r.Freshness))),
+		Reason:    prescreens.RedactSecretsInText(r.Reason),
+	}
+}
+
+// MarshalJSON serializes TailoredSkillRecord with SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (r TailoredSkillRecord) MarshalJSON() ([]byte, error) {
+	type tailoredSkillRecordAlias TailoredSkillRecord
+	return prescreens.MarshalJSONNoEscape(tailoredSkillRecordAlias(r.RedactedCopy()))
 }
 
 // TailorStoreOptions configures cache/repo tailored skill store resolution and operations.
@@ -135,12 +179,61 @@ type TailoredSkillValidationRecord struct {
 	Warnings  []ValidationIssue   `json:"warnings"`
 }
 
+// RedactedCopy returns a deep copy of TailoredSkillValidationRecord with
+// guaranteed non-nil slices and defense-in-depth secret redaction.
+func (r TailoredSkillValidationRecord) RedactedCopy() TailoredSkillValidationRecord {
+	return TailoredSkillValidationRecord{
+		Domain:    prescreens.RedactSecretsInText(r.Domain),
+		Path:      prescreens.RedactSecretsInText(r.Path),
+		Storage:   TailoredStorageKind(prescreens.RedactSecretsInText(string(r.Storage))),
+		Meta:      r.Meta.RedactedCopy(),
+		Valid:     r.Valid,
+		Freshness: TailoredFreshness(prescreens.RedactSecretsInText(string(r.Freshness))),
+		Reason:    prescreens.RedactSecretsInText(r.Reason),
+		Errors:    redactValidationIssues(r.Errors),
+		Warnings:  redactValidationIssues(r.Warnings),
+	}
+}
+
+// MarshalJSON serializes TailoredSkillValidationRecord with SetEscapeHTML(false),
+// guaranteed non-nil slices (`[]`, never `null`), and defense-in-depth secret
+// redaction.
+func (r TailoredSkillValidationRecord) MarshalJSON() ([]byte, error) {
+	type tailoredSkillValidationRecordAlias TailoredSkillValidationRecord
+	return prescreens.MarshalJSONNoEscape(tailoredSkillValidationRecordAlias(r.RedactedCopy()))
+}
+
 // TailorCacheCleanResult reports outcomes of PruneTailoredCache and ClearTailoredCache.
 type TailorCacheCleanResult struct {
 	CacheDir       string   `json:"cache_dir"`
 	RemovedDomains []string `json:"removed_domains"`
 	KeptDomains    []string `json:"kept_domains"`
 	Skipped        []string `json:"skipped,omitempty"`
+}
+
+// RedactedCopy returns a deep copy of TailorCacheCleanResult with guaranteed
+// non-nil RemovedDomains/KeptDomains slices and defense-in-depth secret redaction.
+func (r *TailorCacheCleanResult) RedactedCopy() TailorCacheCleanResult {
+	if r == nil {
+		return TailorCacheCleanResult{
+			RemovedDomains: []string{},
+			KeptDomains:    []string{},
+		}
+	}
+	return TailorCacheCleanResult{
+		CacheDir:       prescreens.RedactSecretsInText(r.CacheDir),
+		RemovedDomains: prescreens.RedactStringSlice(r.RemovedDomains),
+		KeptDomains:    prescreens.RedactStringSlice(r.KeptDomains),
+		Skipped:        redactOptionalStringSlice(r.Skipped),
+	}
+}
+
+// MarshalJSON serializes TailorCacheCleanResult with SetEscapeHTML(false),
+// guaranteed non-nil slices (`[]`, never `null`), and defense-in-depth secret
+// redaction.
+func (r TailorCacheCleanResult) MarshalJSON() ([]byte, error) {
+	type tailorCacheCleanResultAlias TailorCacheCleanResult
+	return prescreens.MarshalJSONNoEscape(tailorCacheCleanResultAlias(r.RedactedCopy()))
 }
 
 // PromoteTailoredOptions configures PromoteTailoredSkill.
@@ -164,6 +257,23 @@ type PromoteAction struct {
 	Status     string `json:"status"` // "promoted", "would_promote", "overwritten", "would_overwrite"
 }
 
+// RedactedCopy returns a copy of PromoteAction with defense-in-depth secret
+// redaction applied.
+func (a PromoteAction) RedactedCopy() PromoteAction {
+	return PromoteAction{
+		Harness:    prescreens.RedactSecretsInText(a.Harness),
+		TargetPath: prescreens.RedactSecretsInText(a.TargetPath),
+		Status:     prescreens.RedactSecretsInText(a.Status),
+	}
+}
+
+// MarshalJSON serializes PromoteAction with SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (a PromoteAction) MarshalJSON() ([]byte, error) {
+	type promoteActionAlias PromoteAction
+	return prescreens.MarshalJSONNoEscape(promoteActionAlias(a.RedactedCopy()))
+}
+
 // PromoteTailoredResult summarizes PromoteTailoredSkill results.
 type PromoteTailoredResult struct {
 	Domain       string          `json:"domain"`
@@ -173,6 +283,37 @@ type PromoteTailoredResult struct {
 	DryRun       bool            `json:"dry_run"`
 	PromotedAt   string          `json:"promoted_at"`
 	Actions      []PromoteAction `json:"actions"`
+}
+
+// RedactedCopy returns a deep copy of PromoteTailoredResult with a guaranteed
+// non-nil Actions slice and defense-in-depth secret redaction.
+func (r *PromoteTailoredResult) RedactedCopy() PromoteTailoredResult {
+	if r == nil {
+		return PromoteTailoredResult{
+			Actions: []PromoteAction{},
+		}
+	}
+	actions := make([]PromoteAction, len(r.Actions))
+	for i, a := range r.Actions {
+		actions[i] = a.RedactedCopy()
+	}
+	return PromoteTailoredResult{
+		Domain:       prescreens.RedactSecretsInText(r.Domain),
+		SourcePath:   prescreens.RedactSecretsInText(r.SourcePath),
+		PromotedFrom: prescreens.RedactSecretsInText(r.PromotedFrom),
+		Target:       prescreens.RedactSecretsInText(r.Target),
+		DryRun:       r.DryRun,
+		PromotedAt:   prescreens.RedactSecretsInText(r.PromotedAt),
+		Actions:      actions,
+	}
+}
+
+// MarshalJSON serializes PromoteTailoredResult with SetEscapeHTML(false),
+// guaranteed non-nil Actions (`[]`, never `null`), and defense-in-depth secret
+// redaction.
+func (r PromoteTailoredResult) MarshalJSON() ([]byte, error) {
+	type promoteTailoredResultAlias PromoteTailoredResult
+	return prescreens.MarshalJSONNoEscape(promoteTailoredResultAlias(r.RedactedCopy()))
 }
 
 // ValidateDomainSlug validates and trims a specialist domain slug.
@@ -196,322 +337,33 @@ func ValidateDomainSlug(domain string) (string, error) {
 	return trimmed, nil
 }
 
-func volumeNameForOS(p, goos string) string {
-	if goos != "windows" {
-		return ""
-	}
-	if len(p) >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' {
-		return p[:2]
-	}
-	if strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//") {
-		rest := p[2:]
-		if rest == "" || rest[0] == '\\' || rest[0] == '/' {
-			return ""
-		}
-		i := strings.IndexAny(rest, `/\`)
-		if i <= 0 {
-			return ""
-		}
-		afterHost := rest[i+1:]
-		if afterHost == "" || afterHost[0] == '\\' || afterHost[0] == '/' {
-			return ""
-		}
-		j := strings.IndexAny(afterHost, `/\`)
-		seg1 := rest[:i]
-		seg2 := afterHost
-		if j >= 0 {
-			seg2 = afterHost[:j]
-		}
-		if (seg1 == "?" || seg1 == ".") && strings.EqualFold(seg2, "UNC") {
-			if j < 0 {
-				return p
-			}
-			afterUNC := afterHost[j+1:]
-			if afterUNC == "" || afterUNC[0] == '\\' || afterUNC[0] == '/' {
-				return p[:2+i+1+j]
-			}
-			k := strings.IndexAny(afterUNC, `/\`)
-			if k <= 0 {
-				return p
-			}
-			afterSrv := afterUNC[k+1:]
-			if afterSrv == "" || afterSrv[0] == '\\' || afterSrv[0] == '/' {
-				return p[:2+i+1+j+1+k]
-			}
-			m := strings.IndexAny(afterSrv, `/\`)
-			if m < 0 {
-				return p
-			}
-			return p[:2+i+1+j+1+k+1+m]
-		}
-		if j < 0 {
-			return p
-		}
-		return p[:2+i+1+j]
-	}
-	return ""
-}
-
-// stripTrailingDirMarkers removes trailing path separators and trailing `/.`
-// (and `\.` on Windows) components without mutating filesystem roots,
-// preventing `os.Lstat("link/")` or `os.Lstat("link/.")` from dereferencing a symlink leaf.
-func stripTrailingDirMarkers(raw string) string {
-	return stripTrailingDirMarkersForOS(raw, runtime.GOOS)
-}
-
-func stripTrailingDirMarkersForOS(raw, goos string) string {
-	if raw == "" {
-		return raw
-	}
-	isWin := goos == "windows"
-	vol := volumeNameForOS(raw, goos)
-	rest := raw[len(vol):]
-
-	isRoot := strings.HasPrefix(rest, "/") || (isWin && strings.HasPrefix(rest, `\`))
-	trimCutset := "/"
-	if isWin {
-		trimCutset = `/\`
-	}
-
-	cur := rest
-	for {
-		trimmed := strings.TrimRight(cur, trimCutset)
-		if trimmed == "" {
-			if isRoot {
-				sep := "/"
-				if isWin {
-					sep = `\`
-				}
-				if len(rest) > 0 && (rest[0] == '/' || (isWin && rest[0] == '\\')) {
-					sep = rest[:1]
-				}
-				return vol + sep
-			}
-			return vol
-		}
-		if strings.HasSuffix(trimmed, "/.") || (isWin && strings.HasSuffix(trimmed, `\.`)) {
-			next := trimmed[:len(trimmed)-2]
-			if next == "" {
-				if isRoot {
-					return vol + trimmed[:1]
-				}
-				return vol + "."
-			}
-			cur = next
-			continue
-		}
-		cur = trimmed
-		break
-	}
-	return vol + cur
-}
-
-func pathHasDotDotSegment(p string) bool {
-	return pathHasDotDotSegmentForOS(p, runtime.GOOS)
-}
-
-func pathHasDotDotSegmentForOS(p, goos string) bool {
-	isWin := goos == "windows"
-	parts := strings.FieldsFunc(p, func(r rune) bool {
-		return r == '/' || (isWin && r == '\\')
-	})
-	for _, seg := range parts {
-		if seg == ".." {
-			return true
-		}
-	}
-	return false
-}
-
-func checkSymlinksBeforeDotDot(raw string, label string) error {
-	return checkSymlinksBeforeDotDotForOS(raw, label, runtime.GOOS)
-}
-
-func checkSymlinksBeforeDotDotForOS(raw, label, goos string) error {
-	// Walk raw separators preserving original segments; whenever a ".." segment
-	// appears, Lstat the immediately preceding path prefix and pop it so
-	// "real/link_to_sub/.." and "real/link_to_sub/sub/../.." fail closed even
-	// when link_to_sub points inside the same parent directory.
-	isWin := goos == "windows"
-	vol := volumeNameForOS(raw, goos)
-	rest := raw[len(vol):]
-	anchored := ""
-	if len(rest) > 0 && (rest[0] == '/' || (isWin && rest[0] == '\\')) {
-		anchored = rest[:1]
-		if isWin {
-			rest = strings.TrimLeft(rest, `/\`)
-		} else {
-			rest = strings.TrimLeft(rest, "/")
-		}
-	}
-	prefix := vol + anchored
-	sepStr := "/"
-	if isWin {
-		sepStr = `\`
-	}
-	var built []string
-	parts := strings.FieldsFunc(rest, func(r rune) bool {
-		return r == '/' || (isWin && r == '\\')
-	})
-	for _, seg := range parts {
-		if seg == "" || seg == "." {
-			continue
-		}
-		if seg == ".." {
-			if len(built) > 0 && built[len(built)-1] != ".." {
-				cand := prefix + strings.Join(built, sepStr)
-				if linfo, lerr := os.Lstat(cand); lerr == nil && fsutil.IsInfoSymlinkOrJunction(linfo) {
-					return wrapSkillsError(fsutil.ErrSymlinkOrJunction, "%s traverses symlink or junction before '..': %s", label, raw)
-				}
-				built = built[:len(built)-1]
-			} else {
-				built = append(built, seg)
-			}
-			continue
-		}
-		built = append(built, seg)
+// Package-local boundary wrappers delegating anti-TOCTOU directory verification
+// and os.Root traversal to stdlib-only fsutil helpers while preserving
+// SkillsError wrapping and secret redaction for sibling files in package skills.
+func checkSymlinksBeforeDotDot(raw, label string) error {
+	if err := fsutil.CheckSymlinksBeforeDotDot(raw); err != nil {
+		return wrapSkillsError(err, "%s traverses symlink or junction before '..': %s", label, prescreens.RedactSecretsInText(raw))
 	}
 	return nil
 }
 
-func lstatNonSymlinkDir(path, rawPath, label string) error {
-	info, err := os.Lstat(path)
+func validateDirPathNoSymlinkLeaf(rawPath, label string) (string, error) {
+	resolved, err := fsutil.ValidateDirPathNoSymlinkLeaf(rawPath)
+	if err != nil {
+		return "", wrapSkillsError(err, "invalid %s %q: %s", label, prescreens.RedactSecretsInText(rawPath), prescreens.RedactSecretsInText(err.Error()))
+	}
+	return resolved, nil
+}
+
+func openVerifiedSegmentsInRoot(baseDir string, segments []string) (*os.Root, string, error) {
+	rootHandle, fullPath, err := fsutil.OpenVerifiedSegmentsInRoot(baseDir, segments)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return nil, "", err
 		}
-		return wrapSkillsError(err, "unable to inspect %s %q: %v", label, prescreens.RedactSecretsInText(rawPath), err)
+		return nil, "", wrapSkillsError(err, "%s", prescreens.RedactSecretsInText(err.Error()))
 	}
-	if fsutil.IsInfoSymlinkOrJunction(info) {
-		return wrapSkillsError(fsutil.ErrSymlinkOrJunction, "%s must not be a symlink or junction: %s", label, rawPath)
-	}
-	if !info.IsDir() {
-		return newSkillsError("%s is not a directory: %s", label, rawPath)
-	}
-	return nil
-}
-
-// validateDirPathNoSymlinkLeaf checks that rawPath does not resolve through a
-// symlink/junction leaf (including `link/`, `link/.`, and `real/link/..` forms)
-// and returns the strictly resolved directory path.
-func validateDirPathNoSymlinkLeaf(rawPath, label string) (string, error) {
-	stripped := stripTrailingDirMarkers(rawPath)
-	if err := lstatNonSymlinkDir(stripped, rawPath, label); err != nil {
-		return "", err
-	}
-
-	resolvedRaw, err := fsutil.ResolveDirStrictCycles(rawPath)
-	if err != nil {
-		return "", wrapSkillsError(err, "invalid %s %q: %v", label, prescreens.RedactSecretsInText(rawPath), err)
-	}
-
-	if pathHasDotDotSegment(rawPath) {
-		if err := checkSymlinksBeforeDotDot(rawPath, label); err != nil {
-			return "", err
-		}
-		cleaned := filepath.Clean(stripped)
-		if err := lstatNonSymlinkDir(cleaned, rawPath, label); err != nil {
-			return "", err
-		}
-		resolvedClean, cerr := fsutil.ResolveDirStrictCycles(cleaned)
-		if cerr != nil {
-			return "", wrapSkillsError(cerr, "invalid %s %q: %v", label, prescreens.RedactSecretsInText(rawPath), cerr)
-		}
-		if canonicalPathKey(resolvedRaw) != canonicalPathKey(resolvedClean) {
-			return "", wrapSkillsError(fsutil.ErrSymlinkOrJunction, "%s traverses symlink or junction via '..': %s", label, rawPath)
-		}
-	}
-	return filepath.Clean(resolvedRaw), nil
-}
-
-// openVerifiedDirRoot opens dir via os.OpenRoot after verifying with Lstat that
-// dir is a real directory (not a symlink or junction) and confirming via Stat(".")
-// + os.SameFile that the opened root matches the Lstat'd directory.
-func openVerifiedDirRoot(dir string) (*os.Root, error) {
-	stripped := stripTrailingDirMarkers(dir)
-	linfo, lerr := os.Lstat(stripped)
-	if lerr != nil {
-		return nil, lerr
-	}
-	if fsutil.IsInfoSymlinkOrJunction(linfo) {
-		return nil, wrapSkillsError(fsutil.ErrSymlinkOrJunction, "refusing symlink or junction directory: %s", dir)
-	}
-	if !linfo.IsDir() {
-		return nil, newSkillsError("path is not a directory: %s", dir)
-	}
-	rootHandle, err := os.OpenRoot(stripped)
-	if err != nil {
-		return nil, err
-	}
-	rootStat, statErr := rootHandle.Stat(".")
-	if statErr != nil {
-		_ = rootHandle.Close()
-		return nil, statErr
-	}
-	if fsutil.IsInfoSymlinkOrJunction(rootStat) || !rootStat.IsDir() || !os.SameFile(linfo, rootStat) {
-		_ = rootHandle.Close()
-		return nil, wrapSkillsError(fsutil.ErrSymlinkOrJunction, "directory resolved through symlink or changed during open: %s", dir)
-	}
-	return rootHandle, nil
-}
-
-// openVerifiedSegmentsInRoot opens baseDir via openVerifiedDirRoot and descends
-// each path segment one at a time via Lstat + OpenRoot + Stat(".") + os.SameFile,
-// rejecting any symlink, junction, or non-directory intermediate or leaf component
-// without TOCTOU races. Returns os.ErrNotExist if baseDir or any segment is absent.
-func openVerifiedSegmentsInRoot(baseDir string, segments []string) (*os.Root, string, error) {
-	strippedBase := stripTrailingDirMarkers(baseDir)
-	cur, err := openVerifiedDirRoot(strippedBase)
-	if err != nil {
-		return nil, "", err
-	}
-	curPath := strippedBase
-	for _, seg := range segments {
-		if seg == "" || seg == "." || seg == ".." {
-			_ = cur.Close()
-			return nil, "", newSkillsError("invalid store path segment %q under %s", prescreens.RedactSecretsInText(seg), prescreens.RedactSecretsInText(baseDir))
-		}
-		nextPath := filepath.Join(curPath, seg)
-		linfo, lerr := cur.Lstat(seg)
-		if lerr != nil {
-			_ = cur.Close()
-			if errors.Is(lerr, os.ErrNotExist) {
-				return nil, "", lerr
-			}
-			return nil, "", wrapSkillsError(lerr, "unable to inspect directory %s: %v", nextPath, lerr)
-		}
-		if fsutil.IsInfoSymlinkOrJunction(linfo) {
-			_ = cur.Close()
-			return nil, "", wrapSkillsError(fsutil.ErrSymlinkOrJunction, "refusing symlink or junction directory: %s", nextPath)
-		}
-		if !linfo.IsDir() {
-			_ = cur.Close()
-			return nil, "", newSkillsError("path is not a directory: %s", nextPath)
-		}
-		next, oerr := cur.OpenRoot(seg)
-		if oerr != nil {
-			_ = cur.Close()
-			if errors.Is(oerr, os.ErrNotExist) {
-				return nil, "", oerr
-			}
-			return nil, "", wrapSkillsError(oerr, "unable to open directory %s: %v", nextPath, oerr)
-		}
-		nstat, serr := next.Stat(".")
-		if serr != nil {
-			_ = next.Close()
-			_ = cur.Close()
-			return nil, "", wrapSkillsError(serr, "unable to stat directory %s: %v", nextPath, serr)
-		}
-		if fsutil.IsInfoSymlinkOrJunction(nstat) || !nstat.IsDir() || !os.SameFile(linfo, nstat) {
-			_ = next.Close()
-			_ = cur.Close()
-			return nil, "", wrapSkillsError(fsutil.ErrSymlinkOrJunction, "directory resolved through symlink or changed during open: %s", nextPath)
-		}
-		_ = cur.Close()
-		cur = next
-		curPath = nextPath
-	}
-	return cur, curPath, nil
+	return rootHandle, fullPath, nil
 }
 
 func isWindowsPlatformName(plat string) bool {
@@ -758,24 +610,6 @@ func validateCacheBaseDir(raw, label string) (string, error) {
 	return validateDirPathNoSymlinkLeaf(expanded, label)
 }
 
-func rejectSymlinkOrNonDirIfExists(p string) error {
-	stripped := stripTrailingDirMarkers(p)
-	linfo, lerr := os.Lstat(stripped)
-	if lerr != nil {
-		if errors.Is(lerr, os.ErrNotExist) {
-			return nil
-		}
-		return wrapSkillsError(lerr, "unable to inspect directory %s: %v", p, lerr)
-	}
-	if fsutil.IsInfoSymlinkOrJunction(linfo) {
-		return wrapSkillsError(fsutil.ErrSymlinkOrJunction, "refusing symlink or junction directory: %s", p)
-	}
-	if !linfo.IsDir() {
-		return newSkillsError("path is not a directory: %s", p)
-	}
-	return nil
-}
-
 func validateRepoSpecialistsRelDir(rawRepoDir string) (string, error) {
 	repoDir := rawRepoDir
 	if strings.TrimSpace(repoDir) == "" {
@@ -846,8 +680,8 @@ func ResolveRepoSpecialistsDir(repoRoot string, cfg *config.Config) (string, err
 			continue
 		}
 		cur = filepath.Join(cur, seg)
-		if err := rejectSymlinkOrNonDirIfExists(cur); err != nil {
-			return "", err
+		if err := fsutil.VerifyExistingDirNotSymlink(cur); err != nil {
+			return "", wrapSkillsError(err, "%s", prescreens.RedactSecretsInText(err.Error()))
 		}
 	}
 	return contained, nil
@@ -948,12 +782,12 @@ func resolveTailorCacheRootForStore(opts TailorStoreOptions) (string, error) {
 
 func finishTailoredCacheRoot(base string) (string, error) {
 	skDir := filepath.Join(base, "stewardkit")
-	if err := rejectSymlinkOrNonDirIfExists(skDir); err != nil {
-		return "", err
+	if err := fsutil.VerifyExistingDirNotSymlink(skDir); err != nil {
+		return "", wrapSkillsError(err, "%s", prescreens.RedactSecretsInText(err.Error()))
 	}
 	tailoredDir := filepath.Join(skDir, "tailored")
-	if err := rejectSymlinkOrNonDirIfExists(tailoredDir); err != nil {
-		return "", err
+	if err := fsutil.VerifyExistingDirNotSymlink(tailoredDir); err != nil {
+		return "", wrapSkillsError(err, "%s", prescreens.RedactSecretsInText(err.Error()))
 	}
 	return tailoredDir, nil
 }
@@ -982,8 +816,8 @@ func ResolveTailoredStoreDir(opts TailorStoreOptions) (string, TailoredStorageKi
 		return "", "", err
 	}
 	repoCacheDir := filepath.Join(cacheRoot, cacheID)
-	if err := rejectSymlinkOrNonDirIfExists(repoCacheDir); err != nil {
-		return "", "", err
+	if err := fsutil.VerifyExistingDirNotSymlink(repoCacheDir); err != nil {
+		return "", "", wrapSkillsError(err, "%s", prescreens.RedactSecretsInText(err.Error()))
 	}
 	return repoCacheDir, TailoredStorageCache, nil
 }
@@ -1574,64 +1408,6 @@ func ListTailoredSkillsWithWarnings(opts TailorStoreOptions, live TailorFingerpr
 	return records, warnings, nil
 }
 
-// ensureDirSegmentsInRoot creates each path segment inside baseDir one segment
-// at a time using verified os.Root, rejecting any symlink, junction, or non-directory component.
-func ensureDirSegmentsInRoot(baseDir string, segments []string, perm os.FileMode) (string, error) {
-	strippedBase := stripTrailingDirMarkers(baseDir)
-	if linfo, lerr := os.Lstat(strippedBase); lerr == nil {
-		if fsutil.IsInfoSymlinkOrJunction(linfo) {
-			return "", wrapSkillsError(fsutil.ErrSymlinkOrJunction, "refusing symlink or junction base directory: %s", baseDir)
-		}
-		if !linfo.IsDir() {
-			return "", newSkillsError("base path is not a directory: %s", baseDir)
-		}
-	} else if errors.Is(lerr, os.ErrNotExist) {
-		if err := os.MkdirAll(strippedBase, perm); err != nil {
-			return "", wrapSkillsError(err, "unable to create base directory %s: %v", baseDir, err)
-		}
-	} else {
-		return "", wrapSkillsError(lerr, "unable to inspect base directory %s: %v", baseDir, lerr)
-	}
-
-	rootHandle, err := openVerifiedDirRoot(strippedBase)
-	if err != nil {
-		return "", wrapSkillsError(err, "unable to open base directory %s: %v", baseDir, err)
-	}
-	defer rootHandle.Close()
-
-	curParts := make([]string, 0, len(segments))
-	for _, seg := range segments {
-		curParts = append(curParts, seg)
-		relSlash := strings.Join(curParts, "/")
-		fullPath := filepath.Join(strippedBase, filepath.FromSlash(relSlash))
-
-		info, lstatErr := rootHandle.Lstat(relSlash)
-		switch {
-		case lstatErr == nil:
-			if fsutil.IsInfoSymlinkOrJunction(info) {
-				return "", wrapSkillsError(fsutil.ErrSymlinkOrJunction, "refusing symlink or junction directory: %s", fullPath)
-			}
-			if !info.IsDir() {
-				return "", newSkillsError("path is not a directory: %s", fullPath)
-			}
-		case errors.Is(lstatErr, os.ErrNotExist):
-			if mkErr := rootHandle.Mkdir(relSlash, perm); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-				return "", wrapSkillsError(mkErr, "unable to create directory %s: %v", fullPath, mkErr)
-			}
-			reInfo, reErr := rootHandle.Lstat(relSlash)
-			if reErr != nil {
-				return "", wrapSkillsError(reErr, "unable to verify created directory %s: %v", fullPath, reErr)
-			}
-			if fsutil.IsInfoSymlinkOrJunction(reInfo) || !reInfo.IsDir() {
-				return "", wrapSkillsError(fsutil.ErrSymlinkOrJunction, "refusing non-directory or symlink path: %s", fullPath)
-			}
-		default:
-			return "", wrapSkillsError(lstatErr, "unable to inspect directory %s: %v", fullPath, lstatErr)
-		}
-	}
-	return filepath.Join(append([]string{strippedBase}, segments...)...), nil
-}
-
 // WriteTailoredSkill atomically writes a tailored SKILL.md into the active store
 // (external cache with 0700/0600 permissions, or Project Mode repo_dir with 0755/0644),
 // rejecting symlink/junction ancestors and leaves via os.Root + WriteFileAtomicInRoot.
@@ -1664,7 +1440,7 @@ func WriteTailoredSkill(opts TailorStoreOptions, domain, content string) (string
 		}
 		relTarget := path.Join(filepath.ToSlash(relRepoDir), slug, "SKILL.md")
 		if err := fsutil.WriteFileAtomicInRoot(resolvedRepo, relTarget, []byte(content), tailoredRepoFilePerm); err != nil {
-			return "", wrapSkillsError(err, "unable to write repo tailored skill %s: %v", slug, err)
+			return "", wrapSkillsError(err, "unable to write repo tailored skill %s: %s", slug, prescreens.RedactSecretsInText(err.Error()))
 		}
 		return filepath.Join(repoDirPath, slug, "SKILL.md"), nil
 	}
@@ -1681,18 +1457,16 @@ func WriteTailoredSkill(opts TailorStoreOptions, domain, content string) (string
 	if _, err := finishTailoredCacheRoot(cacheBase); err != nil {
 		return "", err
 	}
-	storeDir, err := ensureDirSegmentsInRoot(cacheBase, []string{"stewardkit", "tailored", cacheID}, tailoredCacheDirPerm)
+	slugRoot, slugDir, err := fsutil.EnsureVerifiedSegmentsInRoot(cacheBase, []string{"stewardkit", "tailored", cacheID, slug}, tailoredCacheDirPerm)
 	if err != nil {
-		return "", err
+		return "", wrapSkillsError(err, "unable to ensure cached domain directory %s: %s", prescreens.RedactSecretsInText(filepath.Join(cacheBase, "stewardkit", "tailored", cacheID, slug)), prescreens.RedactSecretsInText(err.Error()))
 	}
-	if _, err := ensureDirSegmentsInRoot(storeDir, []string{slug}, tailoredCacheDirPerm); err != nil {
-		return "", err
+	_ = slugRoot.Close()
+	relTarget := path.Join("stewardkit", "tailored", cacheID, slug, "SKILL.md")
+	if err := fsutil.WriteFileAtomicInRoot(cacheBase, relTarget, []byte(content), tailoredCacheFilePerm); err != nil {
+		return "", wrapSkillsError(err, "unable to write cached tailored skill %s: %s", slug, prescreens.RedactSecretsInText(err.Error()))
 	}
-	relTarget := path.Join(slug, "SKILL.md")
-	if err := fsutil.WriteFileAtomicInRoot(storeDir, relTarget, []byte(content), tailoredCacheFilePerm); err != nil {
-		return "", wrapSkillsError(err, "unable to write cached tailored skill %s: %v", slug, err)
-	}
-	return filepath.Join(storeDir, slug, "SKILL.md"), nil
+	return filepath.Join(slugDir, "SKILL.md"), nil
 }
 
 // PruneTailoredCache removes stale or invalid cached tailored skills for opts.RepoRoot
@@ -1844,7 +1618,7 @@ func cleanTailoredCache(opts TailorStoreOptions, live *TailorFingerprint, clearA
 	// Close root handle before attempting safe parent-rooted removal of empty cacheDir (Windows-safe).
 	_ = rootHandle.Close()
 	if cacheBase, bErr := resolveTailorCacheBaseForStore(cacheOpts); bErr == nil {
-		if parentRoot, _, pErr := openVerifiedSegmentsInRoot(cacheBase, []string{"stewardkit", "tailored"}); pErr == nil {
+		if parentRoot, _, pErr := fsutil.OpenVerifiedSegmentsInRoot(cacheBase, []string{"stewardkit", "tailored"}); pErr == nil {
 			base := filepath.Base(cacheDir)
 			if info, lErr := parentRoot.Lstat(base); lErr == nil && !fsutil.IsInfoSymlinkOrJunction(info) && info.IsDir() {
 				_ = parentRoot.Remove(base)
@@ -2010,9 +1784,9 @@ func PromoteTailoredSkill(opts PromoteTailoredOptions) (*PromoteTailoredResult, 
 
 		// Preflight <relRepoDir>, <relRepoDir>/<slug>, and <relRepoDir>/<slug>/SKILL.md
 		// strictly inside a verified os.Root handle in BOTH DryRun and live modes.
-		repoRootHandle, err := openVerifiedDirRoot(resolvedRepo)
+		repoRootHandle, err := fsutil.OpenVerifiedDirRoot(resolvedRepo)
 		if err != nil {
-			return nil, wrapSkillsError(err, "unable to open verified repository root %s: %v", resolvedRepo, err)
+			return nil, wrapSkillsError(err, "unable to open verified repository root %s: %s", prescreens.RedactSecretsInText(resolvedRepo), prescreens.RedactSecretsInText(err.Error()))
 		}
 		exists, preErr := preflightRepoPromoteInRoot(repoRootHandle, resolvedRepo, relRepoSlash, slug, opts.Force)
 		_ = repoRootHandle.Close()
@@ -2074,8 +1848,8 @@ func PromoteTailoredSkill(opts PromoteTailoredOptions) (*PromoteTailoredResult, 
 		seenDirs[key] = true
 
 		domainDir := filepath.Join(resolvedSdir, slug)
-		if err := rejectSymlinkOrNonDirIfExists(domainDir); err != nil {
-			return nil, err
+		if err := fsutil.VerifyExistingDirNotSymlink(domainDir); err != nil {
+			return nil, wrapSkillsError(err, "%s", prescreens.RedactSecretsInText(err.Error()))
 		}
 		destPath := filepath.Join(domainDir, "SKILL.md")
 		exists, preErr := preflightPromoteDest(destPath, opts.Force)
@@ -2100,9 +1874,9 @@ func PromoteTailoredSkill(opts PromoteTailoredOptions) (*PromoteTailoredResult, 
 				return nil, wrapSkillsError(err, "unable to create harness skills directory %s: %v", d.skillDir, err)
 			}
 			// Re-verify opened harness root after MkdirAll before atomic write.
-			verifiedRoot, vErr := openVerifiedDirRoot(d.skillDir)
+			verifiedRoot, vErr := fsutil.OpenVerifiedDirRoot(d.skillDir)
 			if vErr != nil {
-				return nil, wrapSkillsError(vErr, "unable to verify harness skills directory %s: %v", d.skillDir, vErr)
+				return nil, wrapSkillsError(vErr, "unable to verify harness skills directory %s: %s", prescreens.RedactSecretsInText(d.skillDir), prescreens.RedactSecretsInText(vErr.Error()))
 			}
 			_ = verifiedRoot.Close()
 			if err := fsutil.WriteFileAtomicInRoot(d.skillDir, path.Join(slug, "SKILL.md"), []byte(stamped), tailoredRepoFilePerm); err != nil {

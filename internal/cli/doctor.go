@@ -8,6 +8,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 type doctorCLIJSONPayload struct {
@@ -49,25 +50,19 @@ func (a *App) newDoctorCommand() *cobra.Command {
 				return a.emitError("doctor", err, common.asJSON)
 			}
 
-			results := report.Checks
-			if results == nil {
-				results = []checks.CheckResult{}
-			}
-			ok := !doctor.HasFailures(results)
+			redacted := report.RedactedCopy()
+			results := redacted.Checks
+			ok := redacted.OK && !doctor.HasFailures(results)
 
 			if common.asJSON {
 				return a.emitCommandJSONStatus("doctor", doctorCLIJSONPayload{
 					OK:     ok,
-					Repo:   repo,
+					Repo:   prescreens.RedactSecretsInText(repo),
 					Checks: results,
 				}, ok)
 			}
 
-			rows := make([][3]string, len(results))
-			for i, r := range results {
-				rows[i] = [3]string{r.Status, r.Name, r.Detail}
-			}
-			printTable(a.Stdout, rows)
+			printTable(a.Stdout, redactedCheckRows(results, 0))
 			return statusExitError(ok)
 		},
 	)

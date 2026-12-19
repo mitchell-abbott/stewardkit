@@ -1290,3 +1290,66 @@ func TestSyncRepoBackfillConfigAndHarnessesComposition(t *testing.T) {
 		t.Errorf("BackfillConfig modified .stewardkit.toml despite pre-validation failure")
 	}
 }
+
+func TestInstallerActionTypesMarshalJSONRedactsSecretsWithoutMutation(t *testing.T) {
+	const tok = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+	const htmlMarker = "<script>&>"
+
+	ia := installer.InstallAction{
+		Harness: "claude-" + tok,
+		Action:  "copy-" + tok,
+		Target:  "/tmp/target-" + tok + "/" + htmlMarker,
+		Source:  "/tmp/source-" + tok,
+		Detail:  "copied " + htmlMarker + " token=" + tok,
+	}
+	sa := installer.SyncAction{
+		RelPath:  "AGENTS-" + tok + ".md " + htmlMarker,
+		Action:   "updated-" + tok,
+		ByteSize: 64,
+	}
+	fsr := installer.FileSyncResult{
+		RelPath:   "GEMINI-" + tok + ".md " + htmlMarker,
+		Status:    "created-" + tok,
+		BytesSize: 96,
+		MaxBytes:  24000,
+	}
+
+	for _, tc := range []struct {
+		name string
+		val  json.Marshaler
+	}{
+		{"InstallAction", ia},
+		{"SyncAction", sa},
+		{"FileSyncResult", fsr},
+	} {
+		rawDirect, err := tc.val.MarshalJSON()
+		if err != nil {
+			t.Fatalf("%s: MarshalJSON failed: %v", tc.name, err)
+		}
+		textDirect := string(rawDirect)
+		if strings.Contains(textDirect, tok) {
+			t.Errorf("%s: MarshalJSON leaked raw secret token: %s", tc.name, textDirect)
+		}
+		if !strings.Contains(textDirect, htmlMarker) {
+			t.Errorf("%s: MarshalJSON HTML-escaped %q: %s", tc.name, htmlMarker, textDirect)
+		}
+		if strings.Contains(textDirect, `\u003c`) || strings.Contains(textDirect, `\u003e`) || strings.Contains(textDirect, `\u0026`) {
+			t.Errorf("%s: MarshalJSON unexpectedly escaped HTML chars: %s", tc.name, textDirect)
+		}
+
+		raw, err := json.Marshal(tc.val)
+		if err != nil {
+			t.Fatalf("%s: json.Marshal failed: %v", tc.name, err)
+		}
+		if strings.Contains(string(raw), tok) {
+			t.Errorf("%s: json.Marshal leaked raw secret token: %s", tc.name, string(raw))
+		}
+	}
+
+	if !strings.Contains(ia.Harness, tok) || !strings.Contains(ia.Action, tok) ||
+		!strings.Contains(ia.Target, tok) || !strings.Contains(ia.Detail, tok) ||
+		!strings.Contains(sa.RelPath, tok) || !strings.Contains(sa.Action, tok) ||
+		!strings.Contains(fsr.RelPath, tok) || !strings.Contains(fsr.Status, tok) {
+		t.Fatalf("MarshalJSON mutated original installer structs")
+	}
+}

@@ -1151,3 +1151,80 @@ func TestInstallStepTarMemberCheckNoSigpipeAndRejectsDuplicates(t *testing.T) {
 		t.Fatalf("expected archive missing stewardkit to fail closed, succeeded with %q", got)
 	}
 }
+
+func TestScaffoldCIMarshalJSONRedactsSecretsWithoutMutation(t *testing.T) {
+	const tok = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+	const htmlMarker = "<script>&>"
+
+	origAction := Action{
+		RelPath:  ".github/workflows/ci-" + tok + ".yml",
+		Status:   "created-" + tok,
+		ByteSize: 128,
+		Detail:   "wrote workflow " + htmlMarker + " token=" + tok,
+	}
+	orig := Report{
+		OK:         true,
+		RepoRoot:   "/tmp/repo-" + tok + "/" + htmlMarker,
+		BaseBranch: "main-" + tok,
+		DryRun:     true,
+		Force:      false,
+		Actions:    []Action{origAction},
+	}
+
+	var nilRep *Report
+	if rc := nilRep.RedactedCopy(); rc.Actions == nil {
+		t.Fatalf("(*Report)(nil).RedactedCopy() returned nil Actions")
+	}
+
+	for _, tc := range []struct {
+		name string
+		val  json.Marshaler
+	}{
+		{"Action", origAction},
+		{"Report", orig},
+	} {
+		rawDirect, err := tc.val.MarshalJSON()
+		if err != nil {
+			t.Fatalf("%s: MarshalJSON failed: %v", tc.name, err)
+		}
+		textDirect := string(rawDirect)
+		if strings.Contains(textDirect, tok) {
+			t.Errorf("%s: MarshalJSON leaked raw secret token: %s", tc.name, textDirect)
+		}
+		if !strings.Contains(textDirect, htmlMarker) {
+			t.Errorf("%s: MarshalJSON HTML-escaped %q: %s", tc.name, htmlMarker, textDirect)
+		}
+		if strings.Contains(textDirect, `\u003c`) || strings.Contains(textDirect, `\u003e`) || strings.Contains(textDirect, `\u0026`) {
+			t.Errorf("%s: MarshalJSON unexpectedly escaped HTML chars: %s", tc.name, textDirect)
+		}
+
+		raw, err := json.Marshal(tc.val)
+		if err != nil {
+			t.Fatalf("%s: json.Marshal failed: %v", tc.name, err)
+		}
+		if strings.Contains(string(raw), tok) {
+			t.Errorf("%s: json.Marshal leaked raw secret token: %s", tc.name, string(raw))
+		}
+	}
+
+	// Verify zero-value Report emits [] rather than null for actions.
+	zeroRaw, err := json.Marshal(Report{})
+	if err != nil {
+		t.Fatalf("json.Marshal(Report{}) failed: %v", err)
+	}
+	if !strings.Contains(string(zeroRaw), `"actions":[]`) {
+		t.Errorf("zero-value Report did not emit empty actions array: %s", string(zeroRaw))
+	}
+
+	// Verify non-mutating semantics on the original Report and Action.
+	if !strings.Contains(orig.RepoRoot, tok) ||
+		!strings.Contains(orig.BaseBranch, tok) ||
+		!strings.Contains(orig.Actions[0].RelPath, tok) ||
+		!strings.Contains(orig.Actions[0].Status, tok) ||
+		!strings.Contains(orig.Actions[0].Detail, tok) ||
+		!strings.Contains(origAction.RelPath, tok) ||
+		!strings.Contains(origAction.Status, tok) ||
+		!strings.Contains(origAction.Detail, tok) {
+		t.Fatalf("RedactedCopy / MarshalJSON mutated original Report or Action: %+v", orig)
+	}
+}

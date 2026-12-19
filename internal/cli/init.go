@@ -12,6 +12,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/detect"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 type initJSONPayload struct {
@@ -163,25 +164,26 @@ func (a *App) newInitCommand() *cobra.Command {
 				if err != nil {
 					return a.emitError("init", err, asJSON)
 				}
+				redacted := det.RedactedCopy()
 				if asJSON {
-					return a.emitCommandJSON("init", det.ToJSONPayload())
+					return a.emitCommandJSON("init", redacted.ToJSONPayload())
 				}
 
 				gitDetail := "not a git repo"
-				if det.IsGitRepo {
+				if redacted.IsGitRepo {
 					gitDetail = fmt.Sprintf(
 						"branch=%s, commits=%d, authors=%d, team=%s",
-						det.DefaultBranch,
-						det.CommitCount,
-						det.AuthorCount,
-						yesNo(det.TeamDetected),
+						redacted.DefaultBranch,
+						redacted.CommitCount,
+						redacted.AuthorCount,
+						yesNo(redacted.TeamDetected),
 					)
 				}
 
 				rulesDetail := "(none)"
-				if len(det.ExistingRuleFiles) > 0 {
-					parts := make([]string, len(det.ExistingRuleFiles))
-					for i, rf := range det.ExistingRuleFiles {
+				if len(redacted.ExistingRuleFiles) > 0 {
+					parts := make([]string, len(redacted.ExistingRuleFiles))
+					for i, rf := range redacted.ExistingRuleFiles {
 						star := ""
 						if rf.HasManagedMarkers {
 							star = "*"
@@ -193,7 +195,7 @@ func (a *App) newInitCommand() *cobra.Command {
 
 				var presentDocs []string
 				for _, docKey := range []string{"intent", "how_it_works", "tests", "findings", "nits_dir"} {
-					if det.ExistingDocs[docKey] {
+					if redacted.ExistingDocs[docKey] {
 						presentDocs = append(presentDocs, docKey)
 					}
 				}
@@ -203,52 +205,52 @@ func (a *App) newInitCommand() *cobra.Command {
 				}
 
 				harnessesDetail := "(none)"
-				if len(det.InstalledHarnesses) > 0 {
-					harnessesDetail = strings.Join(det.InstalledHarnesses, ", ")
+				if len(redacted.InstalledHarnesses) > 0 {
+					harnessesDetail = strings.Join(redacted.InstalledHarnesses, ", ")
 				}
 				langsDetail := "(none)"
-				if len(det.DetectedLanguages) > 0 {
-					langsDetail = strings.Join(det.DetectedLanguages, ", ")
+				if len(redacted.DetectedLanguages) > 0 {
+					langsDetail = strings.Join(redacted.DetectedLanguages, ", ")
 				}
 				rootsDetail := "(none)"
-				if len(det.DetectedTestRoots) > 0 {
-					rootsDetail = strings.Join(det.DetectedTestRoots, ", ")
+				if len(redacted.DetectedTestRoots) > 0 {
+					rootsDetail = strings.Join(redacted.DetectedTestRoots, ", ")
 				}
 
 				rows := [][3]string{
-					{"INFO", "repo", det.RepoRoot},
+					{"INFO", "repo", redacted.RepoRoot},
 					{"INFO", "git", gitDetail},
 					{
 						"INFO",
 						"config",
 						fmt.Sprintf(
 							"stewardkit=%s, local=%s, gitignore_local=%s",
-							yesNo(det.HasStewardkitConfig),
-							yesNo(det.HasLocalConfig),
-							yesNo(det.GitignoreHasLocalConfig),
+							yesNo(redacted.HasStewardkitConfig),
+							yesNo(redacted.HasLocalConfig),
+							yesNo(redacted.GitignoreHasLocalConfig),
 						),
 					},
 					{"INFO", "rules", rulesDetail},
-					{"INFO", "docs", fmt.Sprintf("readme=%s, existing=%s", yesNo(det.HasReadme), docsDetail)},
-					{"INFO", "harnesses", fmt.Sprintf("%s (specialist_skills=%d)", harnessesDetail, det.SpecialistSkillCount)},
-					{"INFO", "tests", fmt.Sprintf("files=%d, roots=%s, languages=%s", det.DetectedTestFiles, rootsDetail, langsDetail)},
+					{"INFO", "docs", fmt.Sprintf("readme=%s, existing=%s", yesNo(redacted.HasReadme), docsDetail)},
+					{"INFO", "harnesses", fmt.Sprintf("%s (specialist_skills=%d)", harnessesDetail, redacted.SpecialistSkillCount)},
+					{"INFO", "tests", fmt.Sprintf("files=%d, roots=%s, languages=%s", redacted.DetectedTestFiles, rootsDetail, langsDetail)},
 				}
-				if len(det.DetectedCompanionFormats) > 0 {
+				if len(redacted.DetectedCompanionFormats) > 0 {
 					rows = append(rows, [3]string{
 						"INFO",
 						"companion",
-						"Companion formats: " + strings.Join(det.DetectedCompanionFormats, ", "),
+						"Companion formats: " + strings.Join(redacted.DetectedCompanionFormats, ", "),
 					})
 				}
-				rows = append(rows, [3]string{"INFO", "recommended", det.RecommendedCommand})
-				if len(det.UnsupportedTestFiles) > 0 {
+				rows = append(rows, [3]string{"INFO", "recommended", redacted.RecommendedCommand})
+				if len(redacted.UnsupportedTestFiles) > 0 {
 					rows = append(rows, [3]string{
 						"WARN",
 						"unsupported_tests",
-						fmt.Sprintf("%d unsupported test file(s)", len(det.UnsupportedTestFiles)),
+						fmt.Sprintf("%d unsupported test file(s)", len(redacted.UnsupportedTestFiles)),
 					})
 				}
-				if det.ScanTruncated {
+				if redacted.ScanTruncated {
 					rows = append(rows, [3]string{
 						"WARN",
 						"scan",
@@ -324,15 +326,15 @@ func (a *App) newInitCommand() *cobra.Command {
 			if asJSON {
 				payload := initJSONPayload{
 					OK:                  report.OK(),
-					Repo:                repo,
-					Profile:             effectiveProfile,
-					Config:              filepath.Join(repo, config.ConfigFilename),
+					Repo:                prescreens.RedactSecretsInText(repo),
+					Profile:             prescreens.RedactSecretsInText(effectiveProfile),
+					Config:              prescreens.RedactSecretsInText(filepath.Join(repo, config.ConfigFilename)),
 					DryRun:              dryRun,
-					Scaffolded:          nonNilStrings(report.Scaffolded),
-					GitignoreStatus:     report.GitignoreStatus,
-					GitattributesStatus: report.GitattributesStatus,
+					Scaffolded:          prescreens.RedactStringSlice(report.Scaffolded),
+					GitignoreStatus:     prescreens.RedactStringPtr(report.GitignoreStatus),
+					GitattributesStatus: prescreens.RedactStringPtr(report.GitattributesStatus),
 					Actions:             toSyncActionJSON(report.Results),
-					Errors:              nonNilStrings(report.Errors),
+					Errors:              prescreens.RedactStringSlice(report.Errors),
 				}
 				return a.emitCommandJSONStatus("init", payload, report.OK())
 			}

@@ -20,6 +20,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/markers"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 const (
@@ -124,6 +125,15 @@ type ExistingRuleFile struct {
 	HasManagedMarkers bool   `json:"has_managed_markers"`
 }
 
+// MarshalJSON serializes ExistingRuleFile with SetEscapeHTML(false) and
+// defense-in-depth secret redaction on Path.
+func (f ExistingRuleFile) MarshalJSON() ([]byte, error) {
+	type existingRuleFileAlias ExistingRuleFile
+	out := existingRuleFileAlias(f)
+	out.Path = prescreens.RedactSecretsInText(out.Path)
+	return prescreens.MarshalJSONNoEscape(out)
+}
+
 // Report is the purely read-only discovery report returned by DetectRepoOnboarding.
 type Report struct {
 	RepoRoot                   string             `json:"repo"`
@@ -165,41 +175,103 @@ type JSONPayload struct {
 	Report
 }
 
+// RedactedCopy returns a deep-copied Report with guaranteed non-nil slices and
+// maps (`[]` / `{}`, never `null`) and mandatory defense-in-depth secret
+// redaction across every string, slice element, nested ExistingRuleFile path,
+// and ExistingDocs map key without mutating the receiver.
+func (r *Report) RedactedCopy() Report {
+	if r == nil {
+		return Report{
+			ExistingRuleFiles:        []ExistingRuleFile{},
+			ExistingDocs:             map[string]bool{},
+			InstalledHarnesses:       []string{},
+			DetectedTestRoots:        []string{},
+			DetectedLanguages:        []string{},
+			DetectedCompanionFormats: []string{},
+			UnsupportedTestFiles:     []string{},
+			RecommendedTestRoots:     []string{},
+			RecommendedFlags:         []string{},
+		}
+	}
+
+	ruleFiles := make([]ExistingRuleFile, len(r.ExistingRuleFiles))
+	for i, rf := range r.ExistingRuleFiles {
+		rf.Path = prescreens.RedactSecretsInText(rf.Path)
+		ruleFiles[i] = rf
+	}
+
+	existingDocs := make(map[string]bool, len(r.ExistingDocs))
+	for k, v := range r.ExistingDocs {
+		rk := prescreens.RedactSecretsInText(k)
+		existingDocs[rk] = existingDocs[rk] || v
+	}
+
+	return Report{
+		RepoRoot:                   prescreens.RedactSecretsInText(r.RepoRoot),
+		IsGitRepo:                  r.IsGitRepo,
+		DefaultBranch:              prescreens.RedactSecretsInText(r.DefaultBranch),
+		CommitCount:                r.CommitCount,
+		AuthorCount:                r.AuthorCount,
+		HasCodeowners:              r.HasCodeowners,
+		HasWorkflows:               r.HasWorkflows,
+		HasGitattributes:           r.HasGitattributes,
+		TeamDetected:               r.TeamDetected,
+		HasStewardkitConfig:        r.HasStewardkitConfig,
+		HasLocalConfig:             r.HasLocalConfig,
+		ExistingRuleFiles:          ruleFiles,
+		HasReadme:                  r.HasReadme,
+		ExistingDocs:               existingDocs,
+		GitignoreHasLocalConfig:    r.GitignoreHasLocalConfig,
+		InstalledHarnesses:         prescreens.RedactStringSlice(r.InstalledHarnesses),
+		SpecialistSkillCount:       r.SpecialistSkillCount,
+		DetectedTestRoots:          prescreens.RedactStringSlice(r.DetectedTestRoots),
+		DetectedLanguages:          prescreens.RedactStringSlice(r.DetectedLanguages),
+		DetectedCompanionFormats:   prescreens.RedactStringSlice(r.DetectedCompanionFormats),
+		DetectedTestFiles:          r.DetectedTestFiles,
+		UnsupportedTestFiles:       prescreens.RedactStringSlice(r.UnsupportedTestFiles),
+		ScanTruncated:              r.ScanTruncated,
+		RecommendedProfile:         prescreens.RedactSecretsInText(r.RecommendedProfile),
+		RecommendedTeam:            r.RecommendedTeam,
+		RecommendedAntigravityFile: prescreens.RedactSecretsInText(r.RecommendedAntigravityFile),
+		RecommendedDefaultBranch:   prescreens.RedactSecretsInText(r.RecommendedDefaultBranch),
+		RecommendedTestRoots:       prescreens.RedactStringSlice(r.RecommendedTestRoots),
+		RecommendedFlags:           prescreens.RedactStringSlice(r.RecommendedFlags),
+		RecommendedCommand:         prescreens.RedactSecretsInText(r.RecommendedCommand),
+	}
+}
+
+// MarshalJSON serializes Report with SetEscapeHTML(false), guaranteed non-nil
+// slices and maps (`[]` / `{}`, never `null`), and non-mutating defense-in-depth
+// secret redaction.
+func (r Report) MarshalJSON() ([]byte, error) {
+	type reportAlias Report
+	return prescreens.MarshalJSONNoEscape(reportAlias(r.RedactedCopy()))
+}
+
+// MarshalJSON serializes JSONPayload with SetEscapeHTML(false), guaranteed
+// non-nil slices and maps (`[]` / `{}`, never `null`), and non-mutating
+// defense-in-depth secret redaction.
+func (p JSONPayload) MarshalJSON() ([]byte, error) {
+	type reportAlias Report
+	type payloadAlias struct {
+		OK     bool `json:"ok"`
+		Detect bool `json:"detect"`
+		reportAlias
+	}
+	return prescreens.MarshalJSONNoEscape(payloadAlias{
+		OK:          p.OK,
+		Detect:      p.Detect,
+		reportAlias: reportAlias(p.Report.RedactedCopy()),
+	})
+}
+
 // ToJSONPayload converts r into the exact `stewardkit init --detect --json` payload
-// with all slice/map fields guaranteed non-nil.
+// with all slice/map fields guaranteed non-nil and defense-in-depth secret redaction.
 func (r *Report) ToJSONPayload() JSONPayload {
-	cp := *r
-	if cp.ExistingRuleFiles == nil {
-		cp.ExistingRuleFiles = []ExistingRuleFile{}
-	}
-	if cp.ExistingDocs == nil {
-		cp.ExistingDocs = map[string]bool{}
-	}
-	if cp.InstalledHarnesses == nil {
-		cp.InstalledHarnesses = []string{}
-	}
-	if cp.DetectedTestRoots == nil {
-		cp.DetectedTestRoots = []string{}
-	}
-	if cp.DetectedLanguages == nil {
-		cp.DetectedLanguages = []string{}
-	}
-	if cp.DetectedCompanionFormats == nil {
-		cp.DetectedCompanionFormats = []string{}
-	}
-	if cp.UnsupportedTestFiles == nil {
-		cp.UnsupportedTestFiles = []string{}
-	}
-	if cp.RecommendedTestRoots == nil {
-		cp.RecommendedTestRoots = []string{}
-	}
-	if cp.RecommendedFlags == nil {
-		cp.RecommendedFlags = []string{}
-	}
 	return JSONPayload{
 		OK:     true,
 		Detect: true,
-		Report: cp,
+		Report: r.RedactedCopy(),
 	}
 }
 

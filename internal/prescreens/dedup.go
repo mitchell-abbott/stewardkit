@@ -2,7 +2,6 @@ package prescreens
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -160,6 +159,15 @@ type CloneOccurrence struct {
 	TokenCount int    `json:"token_count"`
 }
 
+// MarshalJSON applies mandatory defense-in-depth secret redaction to Path with
+// SetEscapeHTML(false) so direct JSON encoding never leaks secrets or escapes '<', '>', '&'.
+func (o CloneOccurrence) MarshalJSON() ([]byte, error) {
+	type cloneOccurrenceAlias CloneOccurrence
+	out := cloneOccurrenceAlias(o)
+	out.Path = RedactSecretsInText(out.Path)
+	return MarshalJSONNoEscape(out)
+}
+
 // CloneCluster groups two or more occurrences of a detected Type-1 or Type-2 clone.
 // Exported for direct reuse by Stage 3 (`internal/simplify`).
 type CloneCluster struct {
@@ -171,21 +179,23 @@ type CloneCluster struct {
 	Snippet     string            `json:"snippet"`
 }
 
-// MarshalJSON applies mandatory defense-in-depth secret redaction to every
-// Occurrence Path and Snippet so direct json.Marshal callers cannot leak unredacted secrets.
+// MarshalJSON guarantees a non-nil Occurrences JSON array and applies mandatory
+// defense-in-depth secret redaction to CloneType, Partition, every Occurrence
+// Path, and Snippet with SetEscapeHTML(false) so direct JSON encoding never
+// leaks secrets or emits null.
 func (c CloneCluster) MarshalJSON() ([]byte, error) {
 	type cloneClusterAlias CloneCluster
 	out := cloneClusterAlias(c)
-	if c.Occurrences != nil {
-		occs := make([]CloneOccurrence, len(c.Occurrences))
-		for i, occ := range c.Occurrences {
-			occ.Path = RedactSecretsInText(occ.Path)
-			occs[i] = occ
-		}
-		out.Occurrences = occs
+	out.CloneType = RedactSecretsInText(out.CloneType)
+	out.Partition = RedactSecretsInText(out.Partition)
+	occs := make([]CloneOccurrence, len(c.Occurrences))
+	for i, occ := range c.Occurrences {
+		occ.Path = RedactSecretsInText(occ.Path)
+		occs[i] = occ
 	}
+	out.Occurrences = occs
 	out.Snippet = RedactSecretsInText(out.Snippet)
-	return json.Marshal(out)
+	return MarshalJSONNoEscape(out)
 }
 
 // lexStyle is a bitmask describing comment and string syntax for a source language.

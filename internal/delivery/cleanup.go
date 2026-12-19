@@ -12,6 +12,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 var (
@@ -54,6 +55,19 @@ type CleanupItem struct {
 	Detail string `json:"detail"`
 }
 
+// MarshalJSON applies defense-in-depth secret redaction and SetEscapeHTML(false).
+func (i CleanupItem) MarshalJSON() ([]byte, error) {
+	type alias CleanupItem
+	out := alias{
+		Path:   prescreens.RedactSecretsInText(i.Path),
+		Scope:  prescreens.RedactSecretsInText(i.Scope),
+		Kind:   prescreens.RedactSecretsInText(i.Kind),
+		Action: prescreens.RedactSecretsInText(i.Action),
+		Detail: prescreens.RedactSecretsInText(i.Detail),
+	}
+	return prescreens.MarshalJSONNoEscape(out)
+}
+
 // CleanupReport is the structured report returned by RunCleanup.
 // Items is guaranteed non-nil so JSON serialization emits `[]`, never `null`.
 type CleanupReport struct {
@@ -77,25 +91,57 @@ type CleanupJSONPayload struct {
 	Items        []CleanupItem `json:"items"`
 }
 
+type cleanupJSONPayloadAlias CleanupJSONPayload
+
+func (p CleanupJSONPayload) redactedCopy() CleanupJSONPayload {
+	items := make([]CleanupItem, len(p.Items))
+	for i, item := range p.Items {
+		item.Path = prescreens.RedactSecretsInText(item.Path)
+		item.Scope = prescreens.RedactSecretsInText(item.Scope)
+		item.Kind = prescreens.RedactSecretsInText(item.Kind)
+		item.Action = prescreens.RedactSecretsInText(item.Action)
+		item.Detail = prescreens.RedactSecretsInText(item.Detail)
+		items[i] = item
+	}
+	return CleanupJSONPayload{
+		OK:           p.OK,
+		Repo:         prescreens.RedactSecretsInText(p.Repo),
+		ScratchDir:   prescreens.RedactStringPtr(p.ScratchDir),
+		DryRun:       p.DryRun,
+		RemovedCount: p.RemovedCount,
+		SkippedCount: p.SkippedCount,
+		Items:        items,
+	}
+}
+
+// MarshalJSON guarantees non-nil Items serialization, defense-in-depth secret
+// redaction, and SetEscapeHTML(false).
+func (p CleanupJSONPayload) MarshalJSON() ([]byte, error) {
+	return prescreens.MarshalJSONNoEscape(cleanupJSONPayloadAlias(p.redactedCopy()))
+}
+
 // ToJSONPayload converts CleanupReport into its canonical JSON payload with
-// a guaranteed non-nil Items slice.
+// a guaranteed non-nil Items slice and defense-in-depth secret redaction.
 func (r *CleanupReport) ToJSONPayload() CleanupJSONPayload {
 	if r == nil {
-		return CleanupJSONPayload{
-			Items: []CleanupItem{},
-		}
+		return CleanupJSONPayload{}.redactedCopy()
 	}
-	items := make([]CleanupItem, len(r.Items))
-	copy(items, r.Items)
 	return CleanupJSONPayload{
 		OK:           r.OK,
 		Repo:         r.RepoRoot,
-		ScratchDir:   cloneStringPtr(r.ScratchDir),
+		ScratchDir:   r.ScratchDir,
 		DryRun:       r.DryRun,
 		RemovedCount: r.RemovedCount,
 		SkippedCount: r.SkippedCount,
-		Items:        items,
-	}
+		Items:        r.Items,
+	}.redactedCopy()
+}
+
+// MarshalJSON delegates to ToJSONPayload with SetEscapeHTML(false) via an alias
+// type so direct json.Marshal callers get guaranteed non-nil slices and single-pass
+// secret redaction without double-redacting.
+func (r CleanupReport) MarshalJSON() ([]byte, error) {
+	return prescreens.MarshalJSONNoEscape(cleanupJSONPayloadAlias(r.ToJSONPayload()))
 }
 
 // ToDict returns a JSON-compatible map matching Python `cleanup --json` 1:1.

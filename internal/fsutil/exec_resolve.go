@@ -359,7 +359,12 @@ func ResolveSafeExecutable(
 			}
 		}
 	}
+	seenCandDirs := make(map[string]bool, len(blockedCandidates))
 	for _, candDir := range blockedCandidates {
+		if seenCandDirs[candDir] {
+			continue
+		}
+		seenCandDirs[candDir] = true
 		if resolved, err := ResolvePathStrictCycles(candDir); err == nil {
 			addBlocked(resolved)
 		}
@@ -398,8 +403,15 @@ func ResolveSafeExecutable(
 		}
 		seenNames := make(map[string]bool, len(exts)*2+1)
 		addName := func(n string) {
-			if !seenNames[n] {
-				seenNames[n] = true
+			key := n
+			if runtime.GOOS == "windows" {
+				// Windows filesystems are case-insensitive; avoid doubling os.Stat
+				// calls per PATHEXT entry on real Windows hosts while keeping
+				// dual-case probing on case-sensitive POSIX hosts simulating NT.
+				key = strings.ToLower(n)
+			}
+			if !seenNames[key] {
+				seenNames[key] = true
 				candidateNames = append(candidateNames, n)
 			}
 		}
@@ -457,23 +469,18 @@ func ResolveSafeExecutable(
 		if !isAbsPathEntry(cleaned, effectivePlatform) {
 			continue
 		}
-
-		resolvedDir, err := ResolvePathStrictCycles(cleaned)
-		if err != nil {
+		if isBlocked(cleaned) {
 			continue
 		}
-		resolvedDirParent, err := ResolvePathStrictCycles(filepath.Dir(filepath.Clean(cleaned)))
-		if err != nil {
-			continue
-		}
-		if isBlocked(cleaned) || isBlocked(resolvedDir) || isBlocked(resolvedDirParent) {
-			continue
-		}
-		dirInfo, statErr := os.Stat(resolvedDir)
+		dirInfo, statErr := os.Stat(cleaned)
 		if statErr != nil || !dirInfo.IsDir() {
 			continue
 		}
 
+		// Lazily canonicalize and verify the PATH directory (and its parent) only
+		// once a matching candidate file is actually found in cleaned, avoiding
+		// expensive EvalSymlinks walks across dozens of non-matching PATH entries.
+		dirVerified := false
 		for _, name := range candidateNames {
 			cand := filepath.Join(cleaned, name)
 			st, stErr := os.Stat(cand)
@@ -482,6 +489,24 @@ func ResolveSafeExecutable(
 			}
 			if effectivePlatform != "nt" && st.Mode().Perm()&0o111 == 0 {
 				continue
+			}
+			if !dirVerified {
+				resolvedDir, err := ResolvePathStrictCycles(cleaned)
+				if err != nil {
+					break
+				}
+				resolvedDirParent, err := ResolvePathStrictCycles(filepath.Dir(filepath.Clean(cleaned)))
+				if err != nil {
+					break
+				}
+				if isBlocked(resolvedDir) || isBlocked(resolvedDirParent) {
+					break
+				}
+				resolvedDirInfo, rStatErr := os.Stat(resolvedDir)
+				if rStatErr != nil || !resolvedDirInfo.IsDir() {
+					break
+				}
+				dirVerified = true
 			}
 			resolvedCand, rcErr := ResolvePathStrictCycles(cand)
 			if rcErr != nil {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 func (a *App) newUserConfigCommand() *cobra.Command {
@@ -154,7 +155,7 @@ func (a *App) newUserConfigInitCommand() *cobra.Command {
 			if common.asJSON {
 				return a.emitCommandJSON("user-config", map[string]any{
 					"ok":     true,
-					"path":   written,
+					"path":   prescreens.RedactSecretsInText(written),
 					"action": action,
 				})
 			}
@@ -204,11 +205,11 @@ func (a *App) newUserConfigPathCommand() *cobra.Command {
 			if common.asJSON {
 				return a.emitCommandJSON("user-config", map[string]any{
 					"ok":     true,
-					"path":   target,
+					"path":   prescreens.RedactSecretsInText(target),
 					"exists": exists,
 				})
 			}
-			fmt.Fprintln(a.Stdout, sanitizeTerminalPath(target))
+			fmt.Fprintln(a.Stdout, prescreens.RedactSecretsInText(sanitizeTerminalPath(prescreens.RedactSecretsInText(target))))
 			return nil
 		},
 	)
@@ -236,7 +237,7 @@ func (a *App) newUserConfigShowCommand() *cobra.Command {
 				if common.asJSON {
 					return a.emitCommandJSON("user-config", map[string]any{
 						"ok":       true,
-						"path":     target,
+						"path":     prescreens.RedactSecretsInText(target),
 						"exists":   false,
 						"config":   nil,
 						"warnings": []string{},
@@ -248,13 +249,13 @@ func (a *App) newUserConfigShowCommand() *cobra.Command {
 				return nil
 			}
 
-			warnings := nonNilStrings(data.Warnings)
+			warnings := prescreens.RedactStringSlice(data.Warnings)
 			if common.asJSON {
 				return a.emitCommandJSON("user-config", map[string]any{
 					"ok":       true,
-					"path":     data.Path,
+					"path":     prescreens.RedactSecretsInText(data.Path),
 					"exists":   true,
-					"config":   data.ToMap(),
+					"config":   data.RedactedToMap(),
 					"warnings": warnings,
 				})
 			}
@@ -295,8 +296,8 @@ func (a *App) newUserConfigBackfillCommand() *cobra.Command {
 				return a.emitCommandJSON("user-config", map[string]any{
 					"ok":      true,
 					"action":  res.Action,
-					"path":    res.Path,
-					"changes": nonNilStrings(res.Changes),
+					"path":    prescreens.RedactSecretsInText(res.Path),
+					"changes": prescreens.RedactStringSlice(res.Changes),
 					"dry_run": res.DryRun,
 				})
 			}

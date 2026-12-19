@@ -8,151 +8,25 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 )
 
 // All regular expressions are compiled once at package init using Go's linear-time RE2 engine
 // (zero catastrophic backtracking / ReDoS risk).
 //
-// Python's 7 token rules used negative lookbehind `(?<![A-Za-z0-9])` and negative lookahead
-// `(?![...])`. Each is converted to an exact, mathematically equivalent linear-time RE2 pattern
-// `(?:^|[^A-Za-z0-9])(prefix)(body)` paired with an O(1) trailing boundary predicate.
+// Shared PEM header/footer, URL userinfo, and 7-provider token rules live in
+// internal/gitutil as a single source of truth; tokenSecretRules is cached once
+// at package init for zero per-call allocation on hot scan/redaction paths.
 var (
-	privateKeyHeaderRE = regexp.MustCompile(
-		`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----`,
-	)
-	privateKeyFooterRE = regexp.MustCompile(
-		`-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----`,
-	)
-
-	githubClassicTokenRE = regexp.MustCompile(
-		`(?:^|[^A-Za-z0-9])((?:ghp|gho|ghu|ghs|ghr)_)([A-Za-z0-9]{36,})`,
-	)
-	githubPatTokenRE = regexp.MustCompile(
-		`(?:^|[^A-Za-z0-9])(github_pat_)([A-Za-z0-9_]{22,})`,
-	)
-	pypiTokenRE = regexp.MustCompile(
-		`(?:^|[^A-Za-z0-9])(pypi-)([A-Za-z0-9_-]{32,})`,
-	)
-	awsAccessKeyRE = regexp.MustCompile(
-		`(?:^|[^A-Za-z0-9])(AKIA|ASIA)([0-9A-Z]{16})`,
-	)
-	slackTokenRE = regexp.MustCompile(
-		`(?:^|[^A-Za-z0-9])(xox[baprs]-)([0-9A-Za-z-]{10,})`,
-	)
-	stripeLiveKeyRE = regexp.MustCompile(
-		`(?:^|[^A-Za-z0-9])([sr]k_live_)([0-9A-Za-z]{20,})`,
-	)
-	aiProviderKeyRE = regexp.MustCompile(
-		`(?:^|[^A-Za-z0-9])(sk-(?:ant-api\d{2}|proj)-)([A-Za-z0-9_-]{20,})`,
-	)
+	tokenSecretRules = gitutil.SecretTokenRules()
 
 	urlEmbeddedCredsRE = regexp.MustCompile(
 		`((?:https?|postgres(?:ql)?|mysql|redis(?:s)?|mongodb(?:\+srv)?|amqps?)://)` +
 			`([A-Za-z0-9._%+-]{1,64}):([^/\s@"'` + "`" + `<>]{8,512})@([A-Za-z0-9.-]{1,128})`,
 	)
-	// urlUserinfoSubprocessRE strips any URL userinfo (including short <8-char passwords,
-	// user-only tokens, email-style usernames like alice@corp.com:pass, and passwords
-	// containing '@') from subprocess error output using linear-time RE2 matching.
-	urlUserinfoSubprocessRE = regexp.MustCompile(
-		`([A-Za-z][A-Za-z0-9+.-]{0,31}://)([^\s/?#"'` + "`" + `<>]+)@([A-Za-z0-9.\[\]-])`,
-	)
 	templateVarBodyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`)
 )
-
-type tokenSecretRule struct {
-	ruleID      string
-	summary     string
-	needles     []string // fast SIMD literal precheck (matches if ANY needle is present)
-	pattern     *regexp.Regexp
-	disallowedR func(byte) bool // returns true if the byte immediately after match invalidates it
-}
-
-func (r tokenSecretRule) hasAnyNeedle(s string) bool {
-	for _, needle := range r.needles {
-		if strings.Contains(s, needle) {
-			return true
-		}
-	}
-	return false
-}
-
-func isASCIIAlnum(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
-}
-
-func isASCIIAlnumOrUnderscore(b byte) bool {
-	return isASCIIAlnum(b) || b == '_'
-}
-
-func isASCIIAlnumDash(b byte) bool {
-	return isASCIIAlnum(b) || b == '-'
-}
-
-func isASCIIAlnumDashUnderscore(b byte) bool {
-	return isASCIIAlnum(b) || b == '-' || b == '_'
-}
-
-var tokenSecretRules = []tokenSecretRule{
-	{
-		ruleID:      "github_token",
-		summary:     "Potential GitHub token detected in added line",
-		needles:     []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_"},
-		pattern:     githubClassicTokenRE,
-		disallowedR: isASCIIAlnum,
-	},
-	{
-		ruleID:      "github_token",
-		summary:     "Potential GitHub fine-grained PAT detected in added line",
-		needles:     []string{"github_pat_"},
-		pattern:     githubPatTokenRE,
-		disallowedR: isASCIIAlnumOrUnderscore,
-	},
-	{
-		ruleID:      "pypi_token",
-		summary:     "Potential PyPI API token detected in added line",
-		needles:     []string{"pypi-"},
-		pattern:     pypiTokenRE,
-		disallowedR: isASCIIAlnumDashUnderscore,
-	},
-	{
-		ruleID:      "aws_access_key",
-		summary:     "Potential AWS access key ID detected in added line",
-		needles:     []string{"AKIA", "ASIA"},
-		pattern:     awsAccessKeyRE,
-		disallowedR: isASCIIAlnum,
-	},
-	{
-		ruleID:      "slack_token",
-		summary:     "Potential Slack token detected in added line",
-		needles:     []string{"xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"},
-		pattern:     slackTokenRE,
-		disallowedR: isASCIIAlnumDash,
-	},
-	{
-		ruleID:      "stripe_live_key",
-		summary:     "Potential Stripe live API key detected in added line",
-		needles:     []string{"k_live_"},
-		pattern:     stripeLiveKeyRE,
-		disallowedR: isASCIIAlnum,
-	},
-	{
-		ruleID:      "ai_provider_key",
-		summary:     "Potential AI provider API key detected in added line",
-		needles:     []string{"sk-ant-api", "sk-proj-"},
-		pattern:     aiProviderKeyRE,
-		disallowedR: isASCIIAlnumDashUnderscore,
-	},
-}
-
-var placeholderMarkers = []string{
-	"PLACEHOLDER",
-	"REDACTED",
-	"EXAMPLE",
-	"YOUR_",
-	"DUMMY",
-	"FAKE",
-	"XXXX",
-}
 
 var urlPlaceholderHosts = map[string]bool{
 	"example.com": true,
@@ -204,28 +78,6 @@ func distinctRuneCount(s string) int {
 		seen[r] = struct{}{}
 	}
 	return len(seen)
-}
-
-func isPlaceholderTokenBody(body string) bool {
-	upper := strings.ToUpper(body)
-	strippedUpper := dashUnderscoreStripper.Replace(upper)
-	if strippedUpper == "" || distinctRuneCount(strippedUpper) <= 1 {
-		return true
-	}
-	for _, marker := range placeholderMarkers {
-		if strings.HasPrefix(upper, marker) {
-			return true
-		}
-	}
-	reduced := upper
-	for _, marker := range placeholderMarkers {
-		reduced = strings.ReplaceAll(reduced, marker, "")
-	}
-	reduced = dashUnderscoreStripper.Replace(reduced)
-	if reduced != strippedUpper {
-		return utf8.RuneCountInString(reduced) < 12 || distinctRuneCount(reduced) < 4
-	}
-	return false
 }
 
 func isWholeTemplateExpr(val string) bool {
@@ -283,13 +135,6 @@ func isPlaceholderURLCreds(user, password, host string) bool {
 		}
 	}
 	return false
-}
-
-func (r tokenSecretRule) rightBoundaryOK(text string, bodyEnd int) bool {
-	if bodyEnd >= len(text) {
-		return true
-	}
-	return !r.disallowedR(text[bodyEnd])
 }
 
 // ScanDiffSecrets scans added unified-diff lines for high-confidence secrets with strict redaction.
@@ -352,7 +197,7 @@ func scanDiffSecrets(diffText, repoSubpath string, exemptPatterns []string, case
 
 		// 1. Private key headers ALWAYS flag (never placeholder-exempt).
 		if strings.Contains(added, "PRIVATE KEY") {
-			if pkMatch := privateKeyHeaderRE.FindString(added); pkMatch != "" {
+			if pkMatch := gitutil.PrivateKeyHeaderRE().FindString(added); pkMatch != "" {
 				if !appendFinding(PrescreenFinding{
 					Category: CategorySecret,
 					RuleID:   "private_key_header",
@@ -369,31 +214,31 @@ func scanDiffSecrets(diffText, repoSubpath string, exemptPatterns []string, case
 
 		// 2. High-confidence provider token patterns.
 		for _, rule := range tokenSecretRules {
-			if !rule.hasAnyNeedle(added) {
+			if !rule.HasAnyNeedle(added) {
 				continue
 			}
-			matches := rule.pattern.FindAllStringSubmatchIndex(added, -1)
+			matches := rule.FindAllSubmatchIndex(added)
 			for _, m := range matches {
 				pfxStart, pfxEnd := m[2], m[3]
 				bodyStart, bodyEnd := m[4], m[5]
-				if !rule.rightBoundaryOK(added, bodyEnd) {
+				if !rule.RightBoundaryOK(added, bodyEnd) {
 					continue
 				}
 				prefix := added[pfxStart:pfxEnd]
 				body := added[bodyStart:bodyEnd]
-				if rule.ruleID == "aws_access_key" && (prefix+body) == "AKIAIOSFODNN7EXAMPLE" {
+				if rule.RuleID() == "aws_access_key" && (prefix+body) == "AKIAIOSFODNN7EXAMPLE" {
 					continue
 				}
-				if isPlaceholderTokenBody(body) {
+				if gitutil.IsPlaceholderTokenBody(body) {
 					continue
 				}
 				if !appendFinding(PrescreenFinding{
 					Category: CategorySecret,
-					RuleID:   rule.ruleID,
+					RuleID:   rule.RuleID(),
 					Severity: SeverityFail,
 					Path:     entry.Path,
 					Line:     intPtr(entry.Line),
-					Summary:  rule.summary,
+					Summary:  rule.Summary(),
 					Snippet:  prefix + "***REDACTED***",
 				}) {
 					return false
@@ -469,7 +314,7 @@ func redactPEMLineWithCutoff(rawLine string, inPEMBody bool, lineCutoff int) (st
 	cutoffDone := !track
 
 	if inPEMBody {
-		fm := privateKeyFooterRE.FindStringIndex(rawLine[pos:])
+		fm := gitutil.PrivateKeyFooterRE().FindStringIndex(rawLine[pos:])
 		prefix := diffLinePrefix(rawLine)
 		if fm == nil {
 			red := prefix + "***REDACTED PEM KEY MATERIAL***"
@@ -507,7 +352,7 @@ func redactPEMLineWithCutoff(rawLine string, inPEMBody bool, lineCutoff int) (st
 	}
 
 	for pos < n {
-		hm := privateKeyHeaderRE.FindStringIndex(rawLine[pos:])
+		hm := gitutil.PrivateKeyHeaderRE().FindStringIndex(rawLine[pos:])
 		if hm == nil {
 			if pos == 0 {
 				if track {
@@ -528,7 +373,7 @@ func redactPEMLineWithCutoff(rawLine string, inPEMBody bool, lineCutoff int) (st
 			cutoffDone = true
 		}
 		out.WriteString(rawLine[pos:hStart])
-		fm := privateKeyFooterRE.FindStringIndex(rawLine[hEnd:])
+		fm := gitutil.PrivateKeyFooterRE().FindStringIndex(rawLine[hEnd:])
 		if fm != nil {
 			fStart, fEnd := hEnd+fm[0], hEnd+fm[1]
 			out.WriteString(rawLine[hStart:hEnd])
@@ -564,30 +409,32 @@ func RedactSecretsInText(text string) string {
 	return out
 }
 
-// SanitizeSubprocessErrorText strips URL userinfo credentials (including short
-// passwords, user-only tokens, email-style usernames, and passwords containing '@')
-// and redacts all detected secrets (tokens, PEM private key blocks, etc.) from
+// SanitizeSubprocessErrorText strips ANSI/C1/terminal escape and BiDi control
+// sequences, strips URL userinfo credentials (including short passwords,
+// user-only tokens, email-style usernames, and passwords containing '@'), and
+// redacts all detected secrets (tokens, PEM private key blocks, etc.) from
 // subprocess error output in strictly linear O(N) time.
 func SanitizeSubprocessErrorText(text string) string {
 	if text == "" {
 		return ""
 	}
-	cleaned := text
+	cleaned := gitutil.StripTerminalControlsMultiline(text)
 	if strings.Contains(cleaned, "://") && strings.Contains(cleaned, "@") {
-		cleaned = urlUserinfoSubprocessRE.ReplaceAllString(cleaned, "${1}***REDACTED***@${3}")
+		cleaned = gitutil.URLUserinfoRE().ReplaceAllString(cleaned, "${1}***REDACTED***@${3}")
 	}
 	return RedactSecretsInText(cleaned)
 }
 
-// FormatGitErrDetail returns a trimmed, secret-sanitized error detail for a failed
-// git subprocess, preferring stderr when non-empty and falling back to err.Error().
+// FormatGitErrDetail returns a trimmed, terminal-safe, secret-sanitized error
+// detail for a failed git subprocess, preferring stderr when non-empty and
+// falling back to err.Error().
 func FormatGitErrDetail(err error, stderr string) string {
-	if s := strings.TrimSpace(stderr); s != "" {
-		return SanitizeSubprocessErrorText(s)
+	if s := strings.TrimSpace(SanitizeSubprocessErrorText(stderr)); s != "" {
+		return s
 	}
 	if err != nil {
-		if s := strings.TrimSpace(err.Error()); s != "" {
-			return SanitizeSubprocessErrorText(s)
+		if s := strings.TrimSpace(SanitizeSubprocessErrorText(err.Error())); s != "" {
+			return s
 		}
 	}
 	return ""
@@ -658,10 +505,10 @@ func redactNonPEMSecretsWithCutoff(text string, cutoff int) (string, int) {
 
 	// 2. Redact provider tokens.
 	for _, rule := range tokenSecretRules {
-		if !rule.hasAnyNeedle(text) {
+		if !rule.HasAnyNeedle(text) {
 			continue
 		}
-		matches := rule.pattern.FindAllStringSubmatchIndex(text, -1)
+		matches := rule.FindAllSubmatchIndex(text)
 		if len(matches) == 0 {
 			continue
 		}
@@ -674,15 +521,15 @@ func redactNonPEMSecretsWithCutoff(text string, cutoff int) (string, int) {
 		for _, m := range matches {
 			pfxStart, pfxEnd := m[2], m[3]
 			bodyStart, bodyEnd := m[4], m[5]
-			if !rule.rightBoundaryOK(text, bodyEnd) {
+			if !rule.RightBoundaryOK(text, bodyEnd) {
 				continue
 			}
 			prefix := text[pfxStart:pfxEnd]
 			body := text[bodyStart:bodyEnd]
-			if rule.ruleID == "aws_access_key" && (prefix+body) == "AKIAIOSFODNN7EXAMPLE" {
+			if rule.RuleID() == "aws_access_key" && (prefix+body) == "AKIAIOSFODNN7EXAMPLE" {
 				continue
 			}
-			if isPlaceholderTokenBody(body) {
+			if gitutil.IsPlaceholderTokenBody(body) {
 				continue
 			}
 			if !cutoffDone && cutoff <= pfxStart {
@@ -780,7 +627,7 @@ func AdvancePEMState(rawLine string, inPEMBody bool) bool {
 	pos := 0
 	n := len(rawLine)
 	if inPEMBody {
-		fm := privateKeyFooterRE.FindStringIndex(rawLine[pos:])
+		fm := gitutil.PrivateKeyFooterRE().FindStringIndex(rawLine[pos:])
 		if fm == nil {
 			return true
 		}
@@ -788,12 +635,12 @@ func AdvancePEMState(rawLine string, inPEMBody bool) bool {
 		pos = fm[1]
 	}
 	for pos < n {
-		hm := privateKeyHeaderRE.FindStringIndex(rawLine[pos:])
+		hm := gitutil.PrivateKeyHeaderRE().FindStringIndex(rawLine[pos:])
 		if hm == nil {
 			return false
 		}
 		hEnd := pos + hm[1]
-		fm := privateKeyFooterRE.FindStringIndex(rawLine[hEnd:])
+		fm := gitutil.PrivateKeyFooterRE().FindStringIndex(rawLine[hEnd:])
 		if fm == nil {
 			return true
 		}
@@ -812,7 +659,7 @@ func RedactDocumentLine(rawLine string, inPEMBody bool) (redacted string, nextIn
 		if !strings.Contains(rawLine, "PRIVATE KEY") {
 			return "***REDACTED PEM KEY MATERIAL***", true
 		}
-		fm := privateKeyFooterRE.FindStringIndex(rawLine)
+		fm := gitutil.PrivateKeyFooterRE().FindStringIndex(rawLine)
 		if fm == nil {
 			return "***REDACTED PEM KEY MATERIAL***", true
 		}
@@ -892,7 +739,7 @@ func RedactLineExcerpt(rawLine string, maxRunes int, inPEMBody bool) (excerpt st
 
 	var redacted string
 	if inPEMBody {
-		fm := privateKeyFooterRE.FindStringIndex(work)
+		fm := gitutil.PrivateKeyFooterRE().FindStringIndex(work)
 		if fm == nil {
 			redacted = "***REDACTED PEM KEY MATERIAL***"
 		} else {

@@ -1097,3 +1097,374 @@ func TestBlockedGlobMatcherReuseParity(t *testing.T) {
 		t.Fatalf("MatchBlockedStagedGlobs() = %v, want %v", gotBatch, wantBlocked)
 	}
 }
+
+func TestFormatGitErrDetailSanitizesSecretsURLsAndANSI(t *testing.T) {
+	t.Parallel()
+
+	ghpTok := "ghp_" + "1234567890abcdef1234567890abcdef1234"
+	fgPAT := "github_pat_" + strings.Repeat("Ab12Cd34Ef", 3)
+	pypiTok := "pypi-" + strings.Repeat("Zy98Xw76Vu", 4)
+	awsKey := "AKIA" + "IOSFODNN7REALKEY"
+	slackTok := "xoxb-" + "1234567890-abcdefghij"
+	stripeKey := "sk_live_" + "51AbCdEfGhIjKlMnOpQrStUv"
+	aiKey := "sk-proj-" + "AbCdEfGhIjKlMnOpQrStUvWx"
+	pemHdr := "-----BEGIN " + "PRIVATE KEY-----"
+	pemFtr := "-----END " + "PRIVATE KEY-----"
+	pemBody := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"
+
+	cases := []struct {
+		name         string
+		err          error
+		stderr       string
+		wantExact    string
+		wantContains []string
+		wantAbsent   []string
+	}{
+		{
+			name:      "clean_message_trimmed",
+			err:       errors.New("exit status 128"),
+			stderr:    "  fatal: not a git repository (or any of the parent directories): .git\n",
+			wantExact: "fatal: not a git repository (or any of the parent directories): .git",
+		},
+		{
+			name:   "url_userinfo_with_ghp_token",
+			err:    errors.New("exit status 128"),
+			stderr: "fatal: could not read from https://user:" + ghpTok + "@github.com/org/repo\n",
+			wantContains: []string{
+				"https://***REDACTED***@github.com/org/repo",
+			},
+			wantAbsent: []string{ghpTok, "user:"},
+		},
+		{
+			name:   "ansi_csi_osc_c1_bidi_and_cr_overwrite",
+			err:    errors.New("exit status 128"),
+			stderr: "\x1b[31mfatal:\x1b[0m \x1b]8;;https://evil.example\x07click\x1b]8;;\x07 \u009b1mbold\u009b0m \u202espoof\rFAKE\x1bPignored\x1b\\ ok\n",
+			wantContains: []string{
+				"fatal:", "click", "bold", "spoof FAKE", "ok",
+			},
+			wantAbsent: []string{
+				"\x1b", "\u009b", "\u202e", "\r", "evil.example", "ignored",
+			},
+		},
+		{
+			name:   "ansi_embedded_inside_url_credentials",
+			err:    errors.New("exit status 128"),
+			stderr: "fatal: \x1b[31mhttps://user:\x1b[1m" + ghpTok + "\x1b[0m@github.com/org/repo\x1b[0m",
+			wantContains: []string{
+				"https://***REDACTED***@github.com/org/repo",
+			},
+			wantAbsent: []string{ghpTok, "user:", "\x1b"},
+		},
+		{
+			name:   "standalone_secret_tokens_and_pem",
+			err:    errors.New("exit status 1"),
+			stderr: "tokens: " + ghpTok + " " + fgPAT + " " + pypiTok + " " + awsKey + " " + slackTok + " " + stripeKey + " " + aiKey + "\n" + pemHdr + "\n" + pemBody + "\n" + pemFtr,
+			wantContains: []string{
+				"ghp_***REDACTED***",
+				"github_pat_***REDACTED***",
+				"pypi-***REDACTED***",
+				"AKIA***REDACTED***",
+				"xoxb-***REDACTED***",
+				"sk_live_***REDACTED***",
+				"sk-proj-***REDACTED***",
+				"***REDACTED PEM KEY MATERIAL***",
+			},
+			wantAbsent: []string{ghpTok, fgPAT, pypiTok, awsKey, slackTok, stripeKey, aiKey, pemBody},
+		},
+		{
+			name:   "ansi_only_stderr_falls_back_to_sanitized_err",
+			err:    errors.New("git failed for \x1b[31mhttps://user:" + ghpTok + "@github.com/org/repo\x1b[0m"),
+			stderr: "  \x1b[31m\x1b[0m \n",
+			wantContains: []string{
+				"https://***REDACTED***@github.com/org/repo",
+			},
+			wantAbsent: []string{ghpTok, "user:", "\x1b"},
+		},
+		{
+			name:      "empty_both",
+			err:       nil,
+			stderr:    "   \t\n ",
+			wantExact: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := FormatGitErrDetail(tc.err, tc.stderr)
+			if tc.wantExact != "" || (tc.err == nil && strings.TrimSpace(tc.stderr) == "") {
+				if got != tc.wantExact {
+					t.Fatalf("FormatGitErrDetail() = %q, want %q", got, tc.wantExact)
+				}
+				return
+			}
+			for _, want := range tc.wantContains {
+				if !strings.Contains(got, want) {
+					t.Errorf("FormatGitErrDetail() = %q, want substring %q", got, want)
+				}
+			}
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(got, absent) {
+					t.Errorf("FormatGitErrDetail() leaked %q in %q", absent, got)
+				}
+			}
+		})
+	}
+}
+
+func TestGitSubprocessErrorsSanitizeStderr(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	dir := initTestRepo(t, "main")
+	ghpTok := "ghp_" + "1234567890abcdef1234567890abcdef1234"
+	secretURLRef := "https://user:" + ghpTok + "@github.com/org/repo"
+
+	assertSanitizedErr := func(t *testing.T, label string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s unexpectedly succeeded", label)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, ghpTok) || strings.Contains(msg, "user:") {
+			t.Fatalf("%s error leaked secret/userinfo: %q", label, msg)
+		}
+		if !strings.Contains(msg, "***REDACTED***") {
+			t.Fatalf("%s error missing redaction marker: %q", label, msg)
+		}
+	}
+
+	_, err := ChangedFiles(ctx, dir, secretURLRef)
+	assertSanitizedErr(t, "ChangedFiles", err)
+
+	_, err = DiffStat(ctx, dir, secretURLRef)
+	assertSanitizedErr(t, "DiffStat", err)
+
+	_, err = Diff(ctx, dir, secretURLRef)
+	assertSanitizedErr(t, "Diff", err)
+
+	var buf bytes.Buffer
+	err = DiffToWriter(ctx, dir, secretURLRef, &buf)
+	assertSanitizedErr(t, "DiffToWriter", err)
+
+	// RepoRoot on a non-git directory whose path contains a secret token.
+	nonGitSecretDir := filepath.Join(t.TempDir(), "repo-"+ghpTok)
+	if mkErr := os.MkdirAll(nonGitSecretDir, 0o755); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	_, err = RepoRoot(ctx, nonGitSecretDir)
+	if !errors.Is(err, ErrNotGitRepo) {
+		t.Fatalf("RepoRoot(nonGitSecretDir) err = %v, want ErrNotGitRepo", err)
+	}
+	assertSanitizedErr(t, "RepoRoot", err)
+
+	// wrapGitErr preserves %w error unwrapping while stripping ANSI and redacting secrets.
+	baseErr := errors.New("exit status 128")
+	wrapped := wrapGitErr("inspect working tree status", baseErr, "\x1b[31mfatal: "+secretURLRef+"\x1b[0m\n")
+	if !errors.Is(wrapped, baseErr) {
+		t.Fatalf("wrapGitErr did not preserve %%w unwrapping: %v", wrapped)
+	}
+	if strings.Contains(wrapped.Error(), "\x1b") {
+		t.Fatalf("wrapGitErr leaked ANSI escape: %q", wrapped.Error())
+	}
+	assertSanitizedErr(t, "wrapGitErr", wrapped)
+
+	// ValidateGitRef sanitizes secrets and ANSI in malformed refs.
+	badRefErr := ValidateGitRef("-" + ghpTok)
+	if !errors.Is(badRefErr, ErrInvalidRef) {
+		t.Fatalf("ValidateGitRef(-secret) err = %v, want ErrInvalidRef", badRefErr)
+	}
+	assertSanitizedErr(t, "ValidateGitRef", badRefErr)
+}
+
+func TestSanitizeGitErrTextPlaceholderTokenParity(t *testing.T) {
+	t.Parallel()
+
+	// High-entropy tokens whose bodies happen to contain placeholder substrings
+	// ("FaKe", "xXxX", "dUmMy", "ExAmPlE") MUST still be redacted by both
+	// SanitizeGitErrText and FormatGitErrDetail.
+	highEntropyTokens := []struct {
+		name   string
+		prefix string
+		body   string
+	}{
+		{
+			name:   "ghp_with_FaKe",
+			prefix: "ghp_",
+			body:   "9a8b7c6d5e4fFaKe3g2h1i0j9k8l7m6n5o4p",
+		},
+		{
+			name:   "ghp_with_xXxX",
+			prefix: "ghp_",
+			body:   "Ab12Cd34Ef56xXxXGh78Ij90Kl12Mn34Op56",
+		},
+		{
+			name:   "github_pat_with_dUmMy",
+			prefix: "github_pat_",
+			body:   "11A2B3C4D5E6dUmMy7F8G9H0I1J2K3",
+		},
+		{
+			name:   "pypi_with_ExAmPlE",
+			prefix: "pypi-",
+			body:   "AgEIcHlwaS5vcmcCExAmPlE9k8j7h6g5f4d3s2a1q",
+		},
+		{
+			name:   "stripe_live_with_FaKe",
+			prefix: "sk_live_",
+			body:   "51AbCdEfFaKeGhIjKlMnOpQr",
+		},
+		{
+			name:   "ai_provider_with_dUmMy",
+			prefix: "sk-proj-",
+			body:   "9z8y7x6wdUmMy5v4u3t2s1r0q",
+		},
+	}
+
+	for _, tc := range highEntropyTokens {
+		t.Run("redacts_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if IsPlaceholderTokenBody(tc.body) {
+				t.Fatalf("IsPlaceholderTokenBody(%q) = true, want false for high-entropy token body", tc.body)
+			}
+			tok := tc.prefix + tc.body
+			raw := "fatal: auth failed for token " + tok + "\n"
+			wantMarker := tc.prefix + "***REDACTED***"
+
+			gotSanitized := SanitizeGitErrText(raw)
+			if strings.Contains(gotSanitized, tok) || strings.Contains(gotSanitized, tc.body) {
+				t.Errorf("SanitizeGitErrText leaked high-entropy token %q in %q", tok, gotSanitized)
+			}
+			if !strings.Contains(gotSanitized, wantMarker) {
+				t.Errorf("SanitizeGitErrText(%q) = %q, want %q", raw, gotSanitized, wantMarker)
+			}
+
+			gotDetail := FormatGitErrDetail(errors.New("exit status 128"), raw)
+			if strings.Contains(gotDetail, tok) || strings.Contains(gotDetail, tc.body) {
+				t.Errorf("FormatGitErrDetail leaked high-entropy token %q in %q", tok, gotDetail)
+			}
+			if !strings.Contains(gotDetail, wantMarker) {
+				t.Errorf("FormatGitErrDetail(%q) = %q, want %q", raw, gotDetail, wantMarker)
+			}
+		})
+	}
+
+	// Genuine low-entropy placeholder tokens MUST remain exempt from redaction.
+	placeholders := []struct {
+		name  string
+		token string
+		body  string
+	}{
+		{
+			name:  "ghp_repeated_FAKE",
+			token: "ghp_FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE",
+			body:  "FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE",
+		},
+		{
+			name:  "ghp_your_token_here",
+			token: "ghp_your_token_here",
+			body:  "your_token_here",
+		},
+		{
+			name:  "github_pat_your_token_here",
+			token: "github_pat_your_token_here_placeholder",
+			body:  "your_token_here_placeholder",
+		},
+		{
+			name:  "ghp_single_char_repeat",
+			token: "ghp_" + strings.Repeat("a", 36),
+			body:  strings.Repeat("a", 36),
+		},
+		{
+			name:  "aws_doc_example",
+			token: "AKIAIOSFODNN7EXAMPLE",
+			body:  "IOSFODNN7EXAMPLE",
+		},
+	}
+
+	for _, tc := range placeholders {
+		t.Run("exempts_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if !IsPlaceholderTokenBody(tc.body) {
+				t.Fatalf("IsPlaceholderTokenBody(%q) = false, want true for placeholder body", tc.body)
+			}
+			raw := "hint: replace " + tc.token + " with a real token"
+			if got := SanitizeGitErrText(raw); got != raw {
+				t.Errorf("SanitizeGitErrText(%q) = %q, want unchanged placeholder", raw, got)
+			}
+			if got := FormatGitErrDetail(errors.New("exit status 1"), raw+"\n"); got != raw {
+				t.Errorf("FormatGitErrDetail(%q) = %q, want unchanged placeholder", raw, got)
+			}
+		})
+	}
+
+	t.Run("read_only_secret_rule_accessors_defensive_copy", func(t *testing.T) {
+		t.Parallel()
+		pemHeader := "-----BEGIN " + "RSA PRIVATE KEY-----"
+		pemFooter := "-----END " + "RSA PRIVATE KEY-----"
+		if !PrivateKeyHeaderRE().MatchString(pemHeader) {
+			t.Fatal("PrivateKeyHeaderRE did not match RSA PEM header")
+		}
+		if !PrivateKeyFooterRE().MatchString(pemFooter) {
+			t.Fatal("PrivateKeyFooterRE did not match RSA PEM footer")
+		}
+		if !URLUserinfoRE().MatchString("https://user:example@example.com/repo.git") {
+			t.Fatal("URLUserinfoRE did not match URL with userinfo")
+		}
+		rules := SecretTokenRules()
+		if len(rules) != 7 {
+			t.Fatalf("SecretTokenRules() len = %d, want 7", len(rules))
+		}
+		origRuleID := rules[0].RuleID()
+		for i, r := range rules {
+			if r.RuleID() == "" || r.Summary() == "" {
+				t.Fatalf("rule[%d] missing RuleID or Summary", i)
+			}
+			if r.RightBoundaryOK("abc", -1) {
+				t.Fatalf("rule[%d].RightBoundaryOK rejected negative index failed", i)
+			}
+		}
+		// Mutating returned slice must not mutate shared package state.
+		rules[0] = SecretTokenRule{}
+		fresh := SecretTokenRules()
+		if fresh[0].RuleID() != origRuleID || !fresh[0].HasAnyNeedle("ghp_abc") {
+			t.Fatalf("SecretTokenRules() did not return defensive copy: got ruleID=%q", fresh[0].RuleID())
+		}
+	})
+}
+
+func TestStripTerminalControlsSingleLineAndFastPath(t *testing.T) {
+	// Single-line control normalization parity: \t, \n, \r, \v, \f, NEL, LS, PS -> ' ',
+	// invalid UTF-8 -> U+FFFD, ANSI/C1/OSC/DCS/BiDi stripped.
+	in := "a\tb\nc\r\nd\re\vf\fg\u0085h\u2028i\u2029j\x1b[31mK\x1b[0m\x1b]0;title\x07\u009b1mL\u202eM\xffN"
+	wantSingle := "a b c  d e f g h i jKLM\ufffdN"
+	if got := StripTerminalControlsSingleLine(in); got != wantSingle {
+		t.Fatalf("StripTerminalControlsSingleLine() = %q, want %q", got, wantSingle)
+	}
+
+	// Multiline preserves LF/TAB and normalizes CRLF -> LF while neutralizing lone CR.
+	wantMulti := "a\tb\nc\nd e f g h i jKLM\ufffdN"
+	if got := StripTerminalControlsMultiline(in); got != wantMulti {
+		t.Fatalf("StripTerminalControlsMultiline() = %q, want %q", got, wantMulti)
+	}
+
+	// Clean-ASCII zero-allocation fast path.
+	cleanSingle := "plain clean ASCII text 0123456789 !@#$%^&*()"
+	if got := StripTerminalControlsSingleLine(cleanSingle); got != cleanSingle {
+		t.Fatalf("StripTerminalControlsSingleLine(clean) = %q, want %q", got, cleanSingle)
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		_ = StripTerminalControlsSingleLine(cleanSingle)
+	}); allocs != 0 {
+		t.Fatalf("StripTerminalControlsSingleLine(clean) allocs = %v, want 0", allocs)
+	}
+
+	cleanMulti := "line1\tcol2\nline2\tcol2\n"
+	if got := StripTerminalControlsMultiline(cleanMulti); got != cleanMulti {
+		t.Fatalf("StripTerminalControlsMultiline(clean) = %q, want %q", got, cleanMulti)
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		_ = StripTerminalControlsMultiline(cleanMulti)
+	}); allocs != 0 {
+		t.Fatalf("StripTerminalControlsMultiline(clean) allocs = %v, want 0", allocs)
+	}
+}
