@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/wave1-live-bugs-ast-fortress` | Dec 18, 2026, 6:24 PM CST | Completed (Dec 18, 2026, 7:08 PM CST) | Wave 1 determinism bug fixes, skills validate batch mode, whole-class JSON and CLI secret redaction, and AST/reflection/workflow/manifest contract fortress cleared Round 3 TRIPLE-CLEAN (0 Code, 0 Security, 0 Performance). |
+| `feat/wave1-live-bugs-ast-fortress` | Dec 18, 2026, 6:24 PM CST | Completed (Dec 18, 2026, 9:03 PM CST) | Wave 1 live bugs + AST/reflection/manifest/hygiene contract fortress + Gaps #1-#3 (doctor global-install drift, Round 2+ re-review loophole closure, unified required_review_passes & zero-footprint external sweep receipts with fail-closed check-delivery enforcement); Round 6 quad-clean (0 Code, 0/0/0/0 Security, 0/0/0/0 Performance, 0 Refactoring, 0 Triage) verified via sweep-verify. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -18,24 +18,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `W1-R3-SIMP1` | Keep | Simplification (Round 3) | Fixed in Round 4 | internal/prescreens/secrets.go — Removed empty passthrough wrapper `isPlaceholderTokenBody` (`redundancy_patterns: 1 -> 0`). |
-| `W1-R3-SIMP2` | Keep | Simplification (Round 3) | Fixed in Round 4 | internal/cli/{findings,nits}.go, internal/findings/, internal/nits/ — Eliminated 6 duplicated CLI-vs-domain secret-redaction wrappers via `RedactedCopy()` and embedded defined-type aliases preserving `"ok": true`. |
-| `W1-R3-SIMP3` | Keep | Simplification (Round 3) | Fixed in Round 4 | internal/gitutil/sanitize.go, internal/prescreens/secrets.go — Consolidated 10 duplicated secret RE2 regexes and 7-provider token rules into read-only `gitutil` accessors consumed by `prescreens`. |
-| `W1-R4-FC1` | Keep | Bar #1/#2 (Round 4) | Fixed in Round 5 | internal/doctor/doctor.go — Decoupled checkGlobalInstall from agPaths.GlobalDir using embedded stewardkit.KitAssets fallback for consumer repos and scanned all complete dual-root harness directories. |
-| `W1-R4-FC2` | Keep | Bar #1/#2 (Round 4) | Fixed in Round 5 | internal/sweepprep/{sweepprep,render}.go — Aligned collectSweepDiffs to merge-base..HEAD matching sweepreceipt, reconciled zeroChangeExit, and tracked PendingReceiptRecorded / PendingReceiptError explicitly in bundle rendering. |
-| `W1-R4-FC3` | Keep | Bar #3 (Round 4) | Fixed in Round 5 | internal/sweepreceipt/receipt.go — Required non-empty reviewer AgentID across all stamped reviewer passes under Hard Ban #3 (enforceHardBan3). |
-| `W1-R4-FC4` | Keep | Bar #3 / Simplification (Round 4) | Fixed in Round 5 | internal/fsutil/dir_root.go, internal/skills/tailor_store.go, internal/sweepreceipt/store.go — Lifted shared anti-TOCTOU os.Root directory helpers + real/link/.. symlink-before-.. rejection into stdlib-only internal/fsutil and rooted WriteFileAtomicInRoot at resolvedBase. |
-| `W1-R4-FC5` | Keep | Bar #1 / Performance (Round 4) | Fixed in Round 5 | internal/sweepreceipt/{hash,receipt}.go, internal/sweepprep/sweepprep.go, internal/delivery/delivery.go, internal/cli/sweep_receipt.go — Replaced 2-step diff+ls-tree with single-pass git diff --raw --no-abbrev --no-renames -z (O(C)) and propagated context.Context. |
-| `W1-R4-FC6` | Keep | Bar #4 (Round 4) | Fixed in Round 5 | README.md — Updated CLI subcommand count to 18 and documented sweep-stamp, sweep-verify, sweep_receipt, and --skip-sweep-verify. |
-| `W1-R5-FC1` | Keep | Bar #3 (Round 5) | Fixed in Round 6 | internal/skills/tailor_store.go — Rooted WriteTailoredSkill WriteFileAtomicInRoot at cacheBase across all 4 store segments and redacted error strings. |
-| `W1-R5-FC2` | Keep | Bar #4 (Round 5) | Fixed in Round 6 | docs/how-it-works.md, docs/configuration.md — Synced sweep-prep merge-base..HEAD diff range and Hard Ban #3 non-empty reviewer+triage agent_id requirement. |
-| `W1-R5-FC3` | Keep | Simplification (Round 5) | Fixed in Round 6 | internal/skills/{tailor_store,validate}.go, internal/doctor/doctor.go — Removed empty pathHasDotDotSegment/openVerifiedDirRoot wrappers (redundancy_patterns: 0) and consolidated resolveKitRootsForDoctor. |
+| — | — | — | — | None yet |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
-| `feat/wave1-live-bugs-ast-fortress` | Dec 18, 2026, 6:24 PM CST | Dec 18, 2026, 7:08 PM CST | — | Wave 1 determinism bug fixes, skills validate batch mode, whole-class JSON and CLI secret redaction, and AST/reflection/workflow/manifest contract fortress cleared Round 3 TRIPLE-CLEAN (0 Code, 0 Security, 0 Performance). |
+| `feat/wave1-live-bugs-ast-fortress` | Dec 18, 2026, 6:24 PM CST | Dec 18, 2026, 9:03 PM CST | — | Wave 1 live bugs + AST/reflection/manifest/hygiene contract fortress + Gaps #1-#3 (doctor global-install drift, Round 2+ re-review loophole closure, unified required_review_passes & zero-footprint external sweep receipts with fail-closed check-delivery enforcement); Round 6 quad-clean (0 Code, 0/0/0/0 Security, 0/0/0/0 Performance, 0 Refactoring, 0 Triage) verified via sweep-verify. |
 | `feat/simplify-auto-sweep-and-cleanup` | — | Dec 18, 2026, 3:44 PM CST | — | Round 4 post-CI Windows speedup (c3899cf: CheckFoldedGitBarGatesWithResolvedGit eliminating 6-7 redundant git spawns per PrepareSweep + parallel CLI mode subtests + collapsed-monorepo regression coverage) cleared Pre-Commit Fix-Verification Triage (PASS), Fresh Code Re-Review (0 findings), Fresh Security Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low), and Fresh Performance Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low). Ready to push and re-run 3-OS CI on PR #297. |
 | `feat/deterministic-guardrails` | Dec 17, 2026, 11:17 PM CST | Dec 18, 2026, 12:23 AM CST | — | Round 3 post-CI Windows CRLF fingerprint fix (21924c3) cleared Pre-Commit Fix-Verification Triage (PASS), Fresh Code Re-Review (0 findings), and Fresh Security Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low). Ready to push and re-run 3-OS CI on PR #292. |
 | `feat/enforce-specialist-generated-at-rule` | Dec 17, 2026, 10:14 PM CST | Dec 17, 2026, 10:56 PM CST | `cad1796` | Complete (Round 3 DOUBLE-CLEAN on 2daa02d; Security 0/0/0/0, Performance 0/0/0/0, Code 0 Bar findings); merged into `release/next` (PR #286) at `cad1796`. |
