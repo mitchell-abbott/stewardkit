@@ -4,6 +4,7 @@
 package doctor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -979,8 +980,39 @@ func checkGlobalInstall(resolveOpts config.ResolveOptions, kitRoot string) check
 		broken   []string
 		complete []string
 		partial  []string
+		drifted  []string
 	)
 	managed := sortedKeys(managedSkillNameSet(kitRoot))
+
+	kitContentCache := make(map[string][]byte)
+	kitUnavailable := make(map[string]bool)
+	fileDiffersFromKit := func(kitRelParts []string, installedPath string) bool {
+		if kitRoot == "" {
+			return false
+		}
+		key := strings.Join(kitRelParts, "/")
+		if kitUnavailable[key] {
+			return false
+		}
+		kitBytes, cached := kitContentCache[key]
+		if !cached {
+			kitPathParts := make([]string, 0, 1+len(kitRelParts))
+			kitPathParts = append(kitPathParts, kitRoot)
+			kitPathParts = append(kitPathParts, kitRelParts...)
+			raw, kerr := readRegularBytesFollowingSymlinks(filepath.Join(kitPathParts...), maxManifestReadBytes, true)
+			if kerr != nil {
+				kitUnavailable[key] = true
+				return false
+			}
+			kitBytes = raw
+			kitContentCache[key] = kitBytes
+		}
+		instBytes, ierr := readRegularBytesFollowingSymlinks(installedPath, maxManifestReadBytes, true)
+		if ierr != nil {
+			return true
+		}
+		return !bytes.Equal(kitBytes, instBytes)
+	}
 
 	if agPaths, err := harnesses.ResolvePaths("antigravity", resolveOpts); err == nil {
 		pluginPath := agPaths.GlobalDir
@@ -1001,6 +1033,22 @@ func checkGlobalInstall(resolveOpts config.ResolveOptions, kitRoot string) check
 			}
 			if len(missingAg) == 0 {
 				complete = append(complete, "antigravity")
+				var staleAg []string
+				if fileDiffersFromKit([]string{"plugin.json"}, filepath.Join(pluginPath, "plugin.json")) {
+					staleAg = append(staleAg, "plugin.json")
+				}
+				if fileDiffersFromKit([]string{"rules", "AGENTS.md"}, filepath.Join(pluginPath, "rules", "AGENTS.md")) {
+					staleAg = append(staleAg, "rules/AGENTS.md")
+				}
+				for _, name := range managed {
+					if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(pluginPath, "skills", name, "SKILL.md")) {
+						staleAg = append(staleAg, "skills/"+name+"/SKILL.md")
+					}
+				}
+				if len(staleAg) > 0 {
+					sort.Strings(staleAg)
+					drifted = append(drifted, fmt.Sprintf("antigravity (stale: %s)", strings.Join(staleAg, ", ")))
+				}
 			} else {
 				partial = append(partial, fmt.Sprintf("antigravity (missing: %s)", strings.Join(missingAg, ", ")))
 			}
@@ -1020,7 +1068,11 @@ func checkGlobalInstall(resolveOpts config.ResolveOptions, kitRoot string) check
 			roots = append(roots, paths.GlobalAltDir)
 		}
 
-		var rootPresentSets []map[string]bool
+		type rootPresence struct {
+			root    string
+			present map[string]bool
+		}
+		var rootPresentSets []rootPresence
 		anyEntry := false
 		for _, sroot := range roots {
 			if !pathExistsSafe(sroot) {
@@ -1041,34 +1093,44 @@ func checkGlobalInstall(resolveOpts config.ResolveOptions, kitRoot string) check
 			}
 			if rootAny {
 				anyEntry = true
-				rootPresentSets = append(rootPresentSets, presentInRoot)
+				rootPresentSets = append(rootPresentSets, rootPresence{root: sroot, present: presentInRoot})
 			}
 		}
 
 		if !anyEntry {
 			continue
 		}
-		hasCompleteRoot := false
-		for _, present := range rootPresentSets {
+		completeRoot := ""
+		for _, rp := range rootPresentSets {
 			allPresent := true
 			for _, name := range managed {
-				if !present[name] {
+				if !rp.present[name] {
 					allPresent = false
 					break
 				}
 			}
 			if allPresent {
-				hasCompleteRoot = true
+				completeRoot = rp.root
 				break
 			}
 		}
-		if hasCompleteRoot {
+		if completeRoot != "" {
 			complete = append(complete, spec.ID)
+			var staleHarness []string
+			for _, name := range managed {
+				if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(completeRoot, name, "SKILL.md")) {
+					staleHarness = append(staleHarness, "skills/"+name+"/SKILL.md")
+				}
+			}
+			if len(staleHarness) > 0 {
+				sort.Strings(staleHarness)
+				drifted = append(drifted, fmt.Sprintf("%s (stale: %s)", spec.ID, strings.Join(staleHarness, ", ")))
+			}
 		} else {
-			bestPresent := rootPresentSets[0]
-			for _, present := range rootPresentSets[1:] {
-				if len(present) > len(bestPresent) {
-					bestPresent = present
+			bestPresent := rootPresentSets[0].present
+			for _, rp := range rootPresentSets[1:] {
+				if len(rp.present) > len(bestPresent) {
+					bestPresent = rp.present
 				}
 			}
 			var missingSkills []string
@@ -1097,6 +1159,14 @@ func checkGlobalInstall(resolveOpts config.ResolveOptions, kitRoot string) check
 			Name:   "global_install",
 			Status: checks.StatusWarn,
 			Detail: detail,
+		}
+	}
+	if len(drifted) > 0 {
+		sort.Strings(drifted)
+		return checks.CheckResult{
+			Name:   "global_install",
+			Status: checks.StatusWarn,
+			Detail: fmt.Sprintf("stale global install for %s; run 'stewardkit install-global' to refresh", strings.Join(drifted, ", ")),
 		}
 	}
 	if len(complete) == 0 {

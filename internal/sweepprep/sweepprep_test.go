@@ -25,6 +25,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
 func ampleDisk(_ string) (float64, error) {
@@ -5785,5 +5786,201 @@ func TestSweepPrepMarshalJSONRedactsSecretsWithoutMutation(t *testing.T) {
 		if strings.Contains(val, tok) {
 			t.Fatalf("BaselineSweepReport.ToJSONPayload leaked secret in %s: %q", field, val)
 		}
+	}
+}
+
+func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "receipt-home-sentinel")
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	_, repo := initProjectRepo(t, filepath.Join(tmp, "proj"), func(cfg *config.Config) {
+		cfg.Simplify.AutoSweep = true
+		cfg.Simplify.DedupPrescreen = true
+		cfg.Bar.SecurityAudit = true
+		cfg.Bar.PerformanceAudit = false
+	})
+
+	// Seed a base function on main so adding a near-identical clone on the feature
+	// branch triggers SimplifyRequired=true alongside security-sensitive auth code.
+	basePy := `def normalize_entries(records, min_score, max_score):
+    accepted = []
+    for entry in records:
+        if entry >= min_score and entry <= max_score:
+            accepted.append(entry * 2)
+    if len(accepted) > 10:
+        accepted = accepted[:10]
+    total = sum(accepted)
+    return total, accepted
+`
+	runGitTest(t, repo, "checkout", "main")
+	if err := os.MkdirAll(filepath.Join(repo, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "src", "base_calc.py"), []byte(basePy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "add base_calc on main")
+	runGitTest(t, repo, "checkout", "-b", "feat/receipt-passes")
+
+	// Commit a cloned helper + auth touch so security-audit, refactoring, code-review, and triage are all required.
+	clonePy := `def filter_scores(items, low_bound, high_bound):
+    kept = []
+    for score in items:
+        if score >= low_bound and score <= high_bound:
+            kept.append(score * 2)
+    if len(kept) > 10:
+        kept = kept[:10]
+    amount = sum(kept)
+    return amount, kept
+`
+	if err := os.WriteFile(filepath.Join(repo, "src", "clone_calc.py"), []byte(clonePy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "src", "auth_token.py"), []byte("def verify_jwt(token):\n    return bool(token)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "add clone and auth helper")
+	round1SHA := runGitTest(t, repo, "rev-parse", "HEAD")
+
+	// 1. Dirty working tree: computes NonExemptTreeHash & RequiredReviewPasses and renders dirty status,
+	//    but MUST NOT record a pending receipt while dirty.
+	dirtyFile := filepath.Join(repo, "scratch_dirty.txt")
+	if err := os.WriteFile(dirtyFile, []byte("uncommitted\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirtyRep, err := PrepareSweep(ctx, repo, SweepOptions{
+		HomeDir:       homeDir,
+		IncludeSkills: Bool(false),
+		DiskUsageFn:   ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(dirty) failed: %v", err)
+	}
+	if !dirtyRep.Dirty {
+		t.Fatalf("expected Dirty=true")
+	}
+	if len(dirtyRep.NonExemptTreeHash) != 64 {
+		t.Fatalf("expected 64-hex NonExemptTreeHash on dirty tree, got %q", dirtyRep.NonExemptTreeHash)
+	}
+	wantPasses := []string{
+		sweepreceipt.PassCodeReview,
+		sweepreceipt.PassSecurityAudit,
+		sweepreceipt.PassRefactoring,
+		sweepreceipt.PassTriage,
+	}
+	if !reflect.DeepEqual(dirtyRep.RequiredReviewPasses, wantPasses) {
+		t.Fatalf("dirty RequiredReviewPasses = %v, want %v", dirtyRep.RequiredReviewPasses, wantPasses)
+	}
+	if !strings.Contains(dirtyRep.BundleMarkdown, "## Required Review Passes") ||
+		!strings.Contains(dirtyRep.BundleMarkdown, "not recorded while working tree is dirty") {
+		t.Fatalf("dirty bundle missing required passes / dirty status notice:\n%s", dirtyRep.BundleMarkdown)
+	}
+	storeDir, err := sweepreceipt.ResolveReceiptStoreDir(repo, config.ResolveOptions{HomeDir: homeDir})
+	if err != nil {
+		t.Fatalf("ResolveReceiptStoreDir: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(storeDir, dirtyRep.NonExemptTreeHash+".json")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected NO pending receipt written while dirty, statErr=%v", statErr)
+	}
+	_ = os.Remove(dirtyFile)
+
+	// 2. Clean tree Round 1: records pending receipt, emits non-nil JSON fields, and renders ## Required Review Passes near top.
+	rep1, err := PrepareSweep(ctx, repo, SweepOptions{
+		HomeDir:       homeDir,
+		IncludeSkills: Bool(false),
+		DiskUsageFn:   ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(clean Round 1) failed: %v", err)
+	}
+	if rep1.Dirty {
+		t.Fatalf("expected Dirty=false on clean tree")
+	}
+	if rep1.NonExemptTreeHash != dirtyRep.NonExemptTreeHash {
+		t.Fatalf("expected identical NonExemptTreeHash %q, got %q", dirtyRep.NonExemptTreeHash, rep1.NonExemptTreeHash)
+	}
+	if !reflect.DeepEqual(rep1.RequiredReviewPasses, wantPasses) {
+		t.Fatalf("Round 1 RequiredReviewPasses = %v, want %v", rep1.RequiredReviewPasses, wantPasses)
+	}
+
+	rawJSON, err := json.Marshal(rep1.ToJSONPayload())
+	if err != nil {
+		t.Fatalf("json.Marshal(ToJSONPayload): %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decoded["non_exempt_tree_hash"] != rep1.NonExemptTreeHash {
+		t.Errorf("JSON non_exempt_tree_hash = %v, want %q", decoded["non_exempt_tree_hash"], rep1.NonExemptTreeHash)
+	}
+	rawPasses, ok := decoded["required_review_passes"].([]any)
+	if !ok || len(rawPasses) != len(wantPasses) {
+		t.Errorf("JSON required_review_passes = %#v, want %v", decoded["required_review_passes"], wantPasses)
+	}
+
+	idxReq := strings.Index(rep1.BundleMarkdown, "## Required Review Passes")
+	idxPre := strings.Index(rep1.BundleMarkdown, "## Pre-Sweep Verification")
+	if idxReq < 0 || idxPre < 0 || idxReq >= idxPre {
+		t.Fatalf("expected ## Required Review Passes before ## Pre-Sweep Verification (idxReq=%d idxPre=%d)", idxReq, idxPre)
+	}
+	for _, needle := range []string{
+		rep1.NonExemptTreeHash,
+		"stewardkit sweep-stamp --pass code-review",
+		"stewardkit sweep-stamp --pass security-audit",
+		"stewardkit sweep-stamp --pass refactoring",
+		"stewardkit sweep-stamp --pass triage",
+		"stewardkit sweep-verify",
+	} {
+		if !strings.Contains(rep1.BundleMarkdown, needle) {
+			t.Errorf("Round 1 bundle missing %q", needle)
+		}
+	}
+
+	ver1, err := sweepreceipt.VerifyReceipt(repo, sweepreceipt.VerifyOptions{HomeDir: homeDir})
+	if err != nil {
+		t.Fatalf("VerifyReceipt after Round 1 sweep-prep: %v", err)
+	}
+	if ver1.OK || !reflect.DeepEqual(ver1.MissingPasses, wantPasses) {
+		t.Fatalf("Round 1 VerifyReceipt = %+v, want OK=false MissingPasses=%v", ver1, wantPasses)
+	}
+
+	// 3. Round 2+ (--prev-sha): also renders ## Required Review Passes near top and records pending receipt for new tree hash.
+	if err := os.WriteFile(filepath.Join(repo, "src", "auth_token.py"), []byte("def verify_jwt(token):\n    return len(token) > 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "round 2 follow-up edit")
+
+	rep2, err := PrepareSweep(ctx, repo, SweepOptions{
+		HomeDir:       homeDir,
+		PrevSHA:       String(round1SHA),
+		IncludeSkills: Bool(false),
+		DiskUsageFn:   ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(Round 2 --prev-sha) failed: %v", err)
+	}
+	if rep2.NonExemptTreeHash == rep1.NonExemptTreeHash {
+		t.Fatalf("expected Round 2 NonExemptTreeHash to differ after non-exempt edit")
+	}
+	if !strings.Contains(rep2.BundleMarkdown, "## Required Review Passes") ||
+		!strings.Contains(rep2.BundleMarkdown, rep2.NonExemptTreeHash) ||
+		!strings.Contains(rep2.BundleMarkdown, "stewardkit sweep-stamp --pass refactoring") ||
+		!strings.Contains(rep2.BundleMarkdown, "stewardkit sweep-verify") {
+		t.Fatalf("Round 2 (--prev-sha) bundle missing ## Required Review Passes content:\n%s", rep2.BundleMarkdown)
+	}
+	ver2, err := sweepreceipt.VerifyReceipt(repo, sweepreceipt.VerifyOptions{HomeDir: homeDir})
+	if err != nil {
+		t.Fatalf("VerifyReceipt after Round 2 sweep-prep: %v", err)
+	}
+	if ver2.OK || !reflect.DeepEqual(ver2.MissingPasses, wantPasses) {
+		t.Fatalf("Round 2 VerifyReceipt = %+v, want MissingPasses=%v", ver2, wantPasses)
 	}
 }

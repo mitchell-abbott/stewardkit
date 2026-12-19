@@ -32,10 +32,10 @@ type NitListItem struct {
 	Note       string `json:"note"`
 }
 
-// MarshalJSON applies defense-in-depth secret redaction and SetEscapeHTML(false).
-func (i NitListItem) MarshalJSON() ([]byte, error) {
-	type alias NitListItem
-	out := alias{
+// RedactedCopy returns a copy of NitListItem with defense-in-depth secret
+// redaction across every string field.
+func (i NitListItem) RedactedCopy() NitListItem {
+	return NitListItem{
 		Category:   prescreens.RedactSecretsInText(i.Category),
 		File:       prescreens.RedactSecretsInText(i.File),
 		Archived:   i.Archived,
@@ -45,7 +45,12 @@ func (i NitListItem) MarshalJSON() ([]byte, error) {
 		Location:   prescreens.RedactSecretsInText(i.Location),
 		Note:       prescreens.RedactSecretsInText(i.Note),
 	}
-	return prescreens.MarshalJSONNoEscape(out)
+}
+
+// MarshalJSON applies defense-in-depth secret redaction and SetEscapeHTML(false).
+func (i NitListItem) MarshalJSON() ([]byte, error) {
+	type alias NitListItem
+	return prescreens.MarshalJSONNoEscape(alias(i.RedactedCopy()))
 }
 
 // CategoryCount summarizes nit row counts for a single category.
@@ -78,10 +83,17 @@ type NitsListResult struct {
 	Items          []NitListItem            `json:"items"`
 }
 
-// MarshalJSON guarantees non-nil slice/map serialization, defense-in-depth
-// secret redaction, and SetEscapeHTML(false).
-func (r NitsListResult) MarshalJSON() ([]byte, error) {
-	type alias NitsListResult
+// RedactedCopy returns a deep, non-mutating copy of NitsListResult with
+// guaranteed non-nil slices/maps ([] / {}, never null), defense-in-depth
+// secret redaction across strings, map keys (with collision-safe aggregation),
+// and NitListItem elements.
+func (r *NitsListResult) RedactedCopy() NitsListResult {
+	if r == nil {
+		return NitsListResult{
+			ByCategory: map[string]CategoryCount{},
+			Items:      []NitListItem{},
+		}
+	}
 	byCat := make(map[string]CategoryCount, len(r.ByCategory))
 	for k, v := range r.ByCategory {
 		rk := prescreens.RedactSecretsInText(k)
@@ -92,8 +104,10 @@ func (r NitsListResult) MarshalJSON() ([]byte, error) {
 		byCat[rk] = cur
 	}
 	items := make([]NitListItem, len(r.Items))
-	copy(items, r.Items)
-	out := alias{
+	for i, item := range r.Items {
+		items[i] = item.RedactedCopy()
+	}
+	return NitsListResult{
 		Mode:           prescreens.RedactSecretsInText(r.Mode),
 		StateMode:      prescreens.RedactSecretsInText(r.StateMode),
 		NitsDir:        prescreens.RedactSecretsInText(r.NitsDir),
@@ -108,7 +122,13 @@ func (r NitsListResult) MarshalJSON() ([]byte, error) {
 		ByCategory:     byCat,
 		Items:          items,
 	}
-	return prescreens.MarshalJSONNoEscape(out)
+}
+
+// MarshalJSON guarantees non-nil slice/map serialization, defense-in-depth
+// secret redaction, and SetEscapeHTML(false).
+func (r NitsListResult) MarshalJSON() ([]byte, error) {
+	type alias NitsListResult
+	return prescreens.MarshalJSONNoEscape(alias(r.RedactedCopy()))
 }
 
 // ValidateCategory validates and normalizes a nit category filename stem.

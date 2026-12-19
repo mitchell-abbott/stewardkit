@@ -150,10 +150,13 @@ type FindingsActionResult struct {
 	Detail           string `json:"detail"`
 }
 
-// MarshalJSON applies defense-in-depth secret redaction and SetEscapeHTML(false).
-func (r FindingsActionResult) MarshalJSON() ([]byte, error) {
-	type alias FindingsActionResult
-	out := alias{
+// RedactedCopy returns a non-mutating copy of FindingsActionResult with
+// defense-in-depth secret redaction across every string field.
+func (r *FindingsActionResult) RedactedCopy() FindingsActionResult {
+	if r == nil {
+		return FindingsActionResult{}
+	}
+	return FindingsActionResult{
 		Action:           prescreens.RedactSecretsInText(r.Action),
 		Mode:             prescreens.RedactSecretsInText(r.Mode),
 		StateMode:        prescreens.RedactSecretsInText(r.StateMode),
@@ -173,7 +176,12 @@ func (r FindingsActionResult) MarshalJSON() ([]byte, error) {
 		RenderedMarkdown: prescreens.RedactSecretsInText(r.RenderedMarkdown),
 		Detail:           prescreens.RedactSecretsInText(r.Detail),
 	}
-	return prescreens.MarshalJSONNoEscape(out)
+}
+
+// MarshalJSON applies defense-in-depth secret redaction and SetEscapeHTML(false).
+func (r FindingsActionResult) MarshalJSON() ([]byte, error) {
+	type alias FindingsActionResult
+	return prescreens.MarshalJSONNoEscape(alias(r.RedactedCopy()))
 }
 
 // RecordOptions configures RecordFinding.

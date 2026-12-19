@@ -11,10 +11,11 @@ import (
 
 func (a *App) newCheckDeliveryCommand() *cobra.Command {
 	var (
-		baseFlag       string
-		skipCI         bool
-		allowProtected bool
-		common         homeJSONFlags
+		baseFlag        string
+		skipCI          bool
+		skipSweepVerify bool
+		allowProtected  bool
+		common          homeJSONFlags
 	)
 
 	cmd := a.newRepoHomeCommand(
@@ -24,9 +25,10 @@ func (a *App) newCheckDeliveryCommand() *cobra.Command {
 		&common,
 		func(cmd *cobra.Command, homeDir, repo string) error {
 			opts := delivery.DeliveryOptions{
-				SkipCI:         skipCI,
-				AllowProtected: allowProtected,
-				HomeDir:        homeDir,
+				SkipCI:          skipCI,
+				SkipSweepVerify: skipSweepVerify,
+				AllowProtected:  allowProtected,
+				HomeDir:         homeDir,
 			}
 			applyChangedFlag(cmd.Flags(), "base", baseFlag, &opts.BaseRef)
 
@@ -51,6 +53,7 @@ func (a *App) newCheckDeliveryCommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to validate against (default: configured git.default_branch).")
 	cmd.Flags().BoolVar(&skipCI, "skip-ci", false, "Skip querying GitHub PR CI/status checks via `gh pr view`.")
+	cmd.Flags().BoolVar(&skipSweepVerify, "skip-sweep-verify", false, "Skip verifying the external sweep receipt for required review passes.")
 	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
 	common.bind(cmd.Flags(), "Output check-delivery results as JSON.")
 	return cmd

@@ -97,7 +97,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 ### internal/cli/security_invariants_contract_test.go
 
-- `TestSecurityAndGitInvariantsContract`: Enforces compiled Go AST and JSON contract subtests using a cached read-only AST snapshot: `NoPorcelainGitShowWithoutNoTextconv` (`internal/`, `tools/`), `NoUnredactedSubprocessStderr` (`cmd/`, `internal/`, `tools/`), `NoRawJSONMarshalOrEscapingEncoder` (`internal/`, `tools/`), `AllJSONReportStructsEmitNonNilArraysAndNoHTMLEscape` (verifying non-nil arrays, unescaped HTML, and blanket reflection secret-redaction across registered string-bearing report and payload structs), `NoUnredactedPercentQInDiagnostics` (`internal/`), `ExportedConfigGatesEnforceModeExcluded` (`internal/{checkbar,delivery,sweepprep,skills,findings,nits,doctor,simplify}`), `NoUnconditionalBackslashReplaceInPathMatchers` (`internal/{checkbar,delivery,simplify,sweepprep,skills}`), `NoUnsafeFilesystemOrUnboundedIO` (`cmd/`, `internal/`, `tools/`), `SubprocessHardeningInvariants` (`cmd/`, `internal/`, `tools/`), `NoRuntimeRegexpCompileInFunctions` (`cmd/`, `internal/`, `tools/`), `NoDeferCloseInsideLoops` (`cmd/`, `internal/`, `tools/`), and `TightenedASTHelpersSelfCheck`.
+- `TestSecurityAndGitInvariantsContract`: Enforces compiled Go AST and JSON contract subtests using a cached read-only AST snapshot: `NoPorcelainGitShowWithoutNoTextconv` (`internal/`, `tools/`), `NoUnredactedSubprocessStderr` (`cmd/`, `internal/`, `tools/`), `NoRawJSONMarshalOrEscapingEncoder` (`internal/`, `tools/`), `AllJSONReportStructsEmitNonNilArraysAndNoHTMLEscape` (verifying non-nil arrays, unescaped HTML, and blanket reflection secret-redaction across registered string-bearing report and payload structs including `internal/sweepreceipt`), `NoUnredactedPercentQInDiagnostics` (`internal/`), `ExportedConfigGatesEnforceModeExcluded` (`internal/{checkbar,delivery,sweepprep,sweepreceipt,skills,findings,nits,doctor,simplify}`), `NoUnconditionalBackslashReplaceInPathMatchers` (`internal/{checkbar,delivery,simplify,sweepprep,sweepreceipt,skills}`), `NoUnsafeFilesystemOrUnboundedIO` (`cmd/`, `internal/`, `tools/`), `SubprocessHardeningInvariants` (`cmd/`, `internal/`, `tools/`), `NoRuntimeRegexpCompileInFunctions` (`cmd/`, `internal/`, `tools/`), `NoDeferCloseInsideLoops` (`cmd/`, `internal/`, `tools/`), and `TightenedASTHelpersSelfCheck`.
 
 ### internal/cli/skills_tailor_cli_test.go
 
@@ -121,7 +121,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 ### internal/cli/stage5_cli_test.go
 
-- `TestStage5All16SubcommandsRegistered`: Verifies that every expected top-level CLI subcommand is registered on the root command with help output.
+- `TestStage5All16SubcommandsRegistered`: Verifies that every expected top-level CLI subcommand (including `sweep-stamp` and `sweep-verify`) is registered on the root command with help output.
 - `TestStage5UninstallRepoCLI`: Verifies `uninstall-repo` CLI human/JSON output, dry-run mode, managed-block removal, and config removal options.
 - `TestStage5SkillsCLI`: Verifies `skills list`, `skills match`, and `skills match --from-diff` CLI flags, JSON output, and error handling.
 - `TestStage5NitsAndFindingsCLI`: Verifies `nits` (`add`, `archive`, `sync-github`) and `findings` (`record`, `drop`, `complete`, `archive`) CLI workflows in human and JSON modes.
@@ -130,6 +130,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestStage5DoctorKitRootValidationAndCycles`: Verifies that `doctor` fails closed on invalid `--kit-root` values and cyclic symlink paths.
 - `TestDoctorAndCheckTestsCLIRedactSecrets`: Verifies that `doctor` and `check-tests` redact embedded secrets across both human table and JSON CLI outputs.
 - `TestInitDetectAndScaffoldCICLIRedactSecrets`: Verifies that `init --detect`, `init`, and `scaffold-ci` redact embedded secrets from repository paths, default branch names, and discovered test roots across both human table and JSON CLI outputs.
+- `TestSweepStampAndVerifyCLI`: Verifies end-to-end `sweep-prep`, `sweep-stamp`, `sweep-verify`, and `check-delivery` CLI workflows across human and JSON outputs, confirming pending receipt recording with required passes including `refactoring`, fail-closed failure when a required pass is missing, clean verification after stamping all required passes, receipt preservation across exempt-only commits, immediate invalidation after post-sweep non-exempt edits, and usage versus operational error exit handling.
 
 ### internal/cli/stage7_cli_test.go
 
@@ -191,6 +192,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestCheckDelivery_RemoteSyncAndHeadRefOidFailClosed`: Verifies `check-delivery` `remote_sync` detection of unpushed and out-of-sync branches against `origin` or upstream remotes, `pr_head_ref_oid` verification against local `HEAD`, fail-closed `ci_checks` on wrong PR base, missing PR, zero status checks, and `gh` CLI errors, and `--skip-ci` opt-out behavior.
 - `TestDeliveryAndCleanupJSONMarshalingNoEscapeAndNonNilSlices`: Verifies that `DeliveryCheckReport`, `DeliveryJSONPayload`, and `CleanupReport` JSON marshaling disables HTML escaping, emits non-nil empty arrays for zero-value slices, and redacts embedded secrets without mutating caller structs.
 - `TestCheckDeliveryExplicitNullOrEmptyHeadRefOidFailsClosed`: Verifies that `check-delivery` `ci_checks` fails closed when `gh pr view` returns an explicit JSON `null`, empty, or whitespace-only `headRefOid`.
+- `TestCheckDeliverySweepReceiptFailClosed`: Verifies that `CheckDelivery` enforces the `sweep_receipt` gate fail-closed when no receipt exists, when a required pass such as `refactoring` is omitted, when triage reuses a reviewer agent identifier in violation of independent triage rules, and after a post-sweep non-exempt code edit, while passing cleanly once all required passes are stamped and remaining valid across exempt-only ledger commits.
 
 ### internal/detect/detect_test.go
 
@@ -223,6 +225,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestDoctorReportMarshalJSONHardening`: Verifies that `DoctorReport` and `DoctorJSONPayload` JSON marshaling emits non-nil empty slices, disables HTML escaping, and applies defense-in-depth secret redaction across check details and repository paths without mutating the caller.
 - `TestCheckNitsHygieneUnknownStatusAndMissingTable`: Verifies that `doctor`'s `nits_hygiene` check emits advisory warnings when active nit entries carry unrecognized statuses or when non-empty category files lack a valid Markdown nits table.
 - `TestCheckNitsHygieneMalformedRows`: Verifies that `doctor`'s `nits_hygiene` check emits advisory warnings naming affected category files and line numbers when active nits tables contain malformed or truncated rows.
+- `TestCheckGlobalInstallDetectsStaleContentDrift`: Verifies that `checkGlobalInstall` passes on fresh copied or symlinked global harness installations and emits an advisory warning listing sorted drifted files (`plugin.json`, `rules/AGENTS.md`, and managed skill files) with refresh guidance when copied global assets diverge from the kit root.
 
 ### internal/findings/findings_test.go
 
@@ -525,6 +528,14 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestPrepareSweepDedupPrescreenAdvisoryStandardAndPreCommit`: Verifies that `dedup_prescreen` emits an advisory warning in both standard and `--pre-commit` sweep-prep runs, renders under `## Static Pre-Screens`, never fails sweep preparation, and never escalates `performance_audit_required`.
 - `TestPrepareSweepSimplifyDiffScopeAndBaseline`: Verifies `PrepareSweep` and `PrepareBaselineSweep` simplification modes across explicit diff, `--scope`, and `--baseline` scopes as well as automatic `simplify.auto_sweep` triggering (candidate-bearing diffs, clean diffs, disabled profiles and overrides, and explicit `--simplify` overrides)—including `owner_checkin_required` semantics, `## Simplification Trigger`, all simplification detector sections and lossless guardrails in rendered bundles, `refactoring` and `triage` specialist routing, unconditional secret redaction and heading-injection neutralization across Markdown and JSON payloads, fail-closed flag and scope validation, and Excluded Mode rejection.
 - `TestSweepPrepMarshalJSONRedactsSecretsWithoutMutation`: Verifies that `sweepprep` JSON marshalers disable HTML escaping, emit non-nil empty slices, and redact embedded secrets across reports and nested structs without mutating caller values.
+- `TestSweepPrepRequiredReviewPassesAndPendingReceipt`: Verifies that `PrepareSweep` computes `non_exempt_tree_hash` and `required_review_passes` (including `security-audit`, `refactoring`, and `triage`), renders `## Required Review Passes` before `## Pre-Sweep Verification`, avoids writing a pending receipt while the working tree is dirty, records external pending receipts on clean initial and `--prev-sha` follow-up sweeps, and emits the fields in JSON output.
+
+### internal/sweepreceipt/receipt_test.go
+
+- `TestSweepReceiptHashExemptVsCodeChange`: Verifies that `ComputeNonExemptTreeHash` treats exempt-only branches as zero-change exits, preserves the hash and valid receipt across exempt-only commits, immediately invalidates the receipt on non-exempt code edits, and avoids falsely exempting POSIX filenames containing literal backslashes.
+- `TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring`: Verifies `ComputeRequiredReviewPasses` across profile and trigger combinations, input validation for invalid passes and severity tallies, fail-closed `VerifyReceipt` errors when required passes such as `security-audit` or `refactoring` are missing or report non-zero findings or severity counts, stamp preservation when re-recording a pending receipt for the same hash, and minimal receipt creation for pre-commit `fix-verify` stamps.
+- `TestSweepReceiptVerifyEnforcesHardBan3DistinctTriager`: Verifies independent-triager enforcement across orchestration modes and profiles, failing closed when triage omits an agent identifier or matches any reviewer pass (including `refactoring`) under `subagents` or `auto` on non-`light` profiles while permitting matching agent identifiers under `single-agent` or `light`.
+- `TestSweepReceiptModeExcludedAndJSONHardening`: Verifies fail-closed `ModeExcluded` handling without disk or git side effects, non-mutating secret redaction, guaranteed non-nil slices, and unescaped HTML across all exported `sweepreceipt` JSON marshalers, custom home-directory isolation from ambient external state variables, and fail-closed rejection of oversized or symlinked receipt files.
 
 ### internal/templates/templates_test.go
 

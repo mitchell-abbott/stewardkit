@@ -18,7 +18,9 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None yet |
+| `W1-R3-SIMP1` | Keep | Simplification (Round 3) | Fixed in Round 4 | internal/prescreens/secrets.go — Removed empty passthrough wrapper `isPlaceholderTokenBody` (`redundancy_patterns: 1 -> 0`). |
+| `W1-R3-SIMP2` | Keep | Simplification (Round 3) | Fixed in Round 4 | internal/cli/{findings,nits}.go, internal/findings/, internal/nits/ — Eliminated 6 duplicated CLI-vs-domain secret-redaction wrappers via `RedactedCopy()` and embedded defined-type aliases preserving `"ok": true`. |
+| `W1-R3-SIMP3` | Keep | Simplification (Round 3) | Fixed in Round 4 | internal/gitutil/sanitize.go, internal/prescreens/secrets.go — Consolidated 10 duplicated secret RE2 regexes and 7-provider token rules into read-only `gitutil` accessors consumed by `prescreens`. |
 
 ## Completed Branches
 

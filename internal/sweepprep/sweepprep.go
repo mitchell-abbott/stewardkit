@@ -33,6 +33,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
 const (
@@ -326,6 +327,8 @@ type SweepPrepReport struct {
 	BaseSHA                  string
 	HeadSHA                  string
 	MergeBase                *string
+	NonExemptTreeHash        string
+	RequiredReviewPasses     []string
 	Dirty                    bool
 	DirtyFiles               []string
 	Checks                   []checks.CheckResult
@@ -378,6 +381,8 @@ type SweepPrepJSONPayload struct {
 	BaseSHA                  string                        `json:"base_sha"`
 	HeadSHA                  string                        `json:"head_sha"`
 	MergeBase                *string                       `json:"merge_base"`
+	NonExemptTreeHash        string                        `json:"non_exempt_tree_hash"`
+	RequiredReviewPasses     []string                      `json:"required_review_passes"`
 	PrevSHA                  *string                       `json:"prev_sha"`
 	Dirty                    bool                          `json:"dirty"`
 	DirtyFiles               []string                      `json:"dirty_files"`
@@ -482,6 +487,8 @@ func (p SweepPrepJSONPayload) redactedCopy() SweepPrepJSONPayload {
 		BaseSHA:                  prescreens.RedactSecretsInText(p.BaseSHA),
 		HeadSHA:                  prescreens.RedactSecretsInText(p.HeadSHA),
 		MergeBase:                prescreens.RedactStringPtr(p.MergeBase),
+		NonExemptTreeHash:        prescreens.RedactSecretsInText(p.NonExemptTreeHash),
+		RequiredReviewPasses:     prescreens.RedactStringSlice(p.RequiredReviewPasses),
 		PrevSHA:                  prescreens.RedactStringPtr(p.PrevSHA),
 		Dirty:                    p.Dirty,
 		DirtyFiles:               prescreens.RedactStringSlice(p.DirtyFiles),
@@ -575,6 +582,8 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		BaseSHA:                  r.BaseSHA,
 		HeadSHA:                  r.HeadSHA,
 		MergeBase:                r.MergeBase,
+		NonExemptTreeHash:        r.NonExemptTreeHash,
+		RequiredReviewPasses:     r.RequiredReviewPasses,
 		PrevSHA:                  r.PrevSHA,
 		Dirty:                    r.Dirty,
 		DirtyFiles:               r.DirtyFiles,
@@ -3076,6 +3085,47 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		return nil, err
 	}
 
+	requiredReviewPasses := sweepreceipt.ComputeRequiredReviewPasses(
+		diffs.zeroChangeExit,
+		audit.securityAuditRequired,
+		audit.performanceAuditRequired,
+		simp.required,
+		cfg.Profile,
+	)
+
+	nonExemptTreeHash := ""
+	if gitState.headSHA != "" && cfg.Mode != config.ModeExcluded {
+		treeHash, _, hashErr := sweepreceipt.ComputeNonExemptTreeHash(root, effectiveBase, gitState.headSHA, cfg)
+		if hashErr != nil {
+			audit.checkList = append(audit.checkList, checks.CheckResult{
+				Name:   "sweep_receipt",
+				Status: checks.StatusWarn,
+				Detail: fmt.Sprintf("unable to compute non-exempt tree hash: %s", prescreens.SanitizeSubprocessErrorText(hashErr.Error())),
+			})
+		} else {
+			nonExemptTreeHash = treeHash
+			if !gitState.dirty {
+				resolveOpts := config.ResolveOptions{HomeDir: resolvedHome}
+				if _, recErr := sweepreceipt.RecordPendingReceipt(
+					root,
+					effectiveBase,
+					gitState.headSHA,
+					treeHash,
+					diffs.zeroChangeExit,
+					requiredReviewPasses,
+					cfg,
+					resolveOpts,
+				); recErr != nil {
+					audit.checkList = append(audit.checkList, checks.CheckResult{
+						Name:   "sweep_receipt",
+						Status: checks.StatusWarn,
+						Detail: fmt.Sprintf("unable to record pending sweep receipt: %s", prescreens.SanitizeSubprocessErrorText(recErr.Error())),
+					})
+				}
+			}
+		}
+	}
+
 	var (
 		specialistRouting *skills.DiffSkillRouting
 		liveCtx           *skills.RepoContextPacket
@@ -3095,6 +3145,8 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		BaseSHA:                  gitState.baseSHA,
 		HeadSHA:                  gitState.headSHA,
 		MergeBase:                gitState.mergeBase,
+		NonExemptTreeHash:        nonExemptTreeHash,
+		RequiredReviewPasses:     requiredReviewPasses,
 		Dirty:                    gitState.dirty,
 		DirtyFiles:               gitState.dirtyFiles,
 		Checks:                   audit.checkList,
@@ -3147,6 +3199,8 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		BaseSHA:                  gitState.baseSHA,
 		HeadSHA:                  gitState.headSHA,
 		MergeBase:                gitState.mergeBase,
+		NonExemptTreeHash:        nonExemptTreeHash,
+		RequiredReviewPasses:     requiredReviewPasses,
 		Dirty:                    gitState.dirty,
 		DirtyFiles:               gitState.dirtyFiles,
 		Checks:                   audit.checkList,

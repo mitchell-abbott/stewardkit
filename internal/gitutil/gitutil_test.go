@@ -1396,6 +1396,40 @@ func TestSanitizeGitErrTextPlaceholderTokenParity(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("read_only_secret_rule_accessors_defensive_copy", func(t *testing.T) {
+		t.Parallel()
+		pemHeader := "-----BEGIN " + "RSA PRIVATE KEY-----"
+		pemFooter := "-----END " + "RSA PRIVATE KEY-----"
+		if !PrivateKeyHeaderRE().MatchString(pemHeader) {
+			t.Fatal("PrivateKeyHeaderRE did not match RSA PEM header")
+		}
+		if !PrivateKeyFooterRE().MatchString(pemFooter) {
+			t.Fatal("PrivateKeyFooterRE did not match RSA PEM footer")
+		}
+		if !URLUserinfoRE().MatchString("https://user:example@example.com/repo.git") {
+			t.Fatal("URLUserinfoRE did not match URL with userinfo")
+		}
+		rules := SecretTokenRules()
+		if len(rules) != 7 {
+			t.Fatalf("SecretTokenRules() len = %d, want 7", len(rules))
+		}
+		origRuleID := rules[0].RuleID()
+		for i, r := range rules {
+			if r.RuleID() == "" || r.Summary() == "" {
+				t.Fatalf("rule[%d] missing RuleID or Summary", i)
+			}
+			if r.RightBoundaryOK("abc", -1) {
+				t.Fatalf("rule[%d].RightBoundaryOK rejected negative index failed", i)
+			}
+		}
+		// Mutating returned slice must not mutate shared package state.
+		rules[0] = SecretTokenRule{}
+		fresh := SecretTokenRules()
+		if fresh[0].RuleID() != origRuleID || !fresh[0].HasAnyNeedle("ghp_abc") {
+			t.Fatalf("SecretTokenRules() did not return defensive copy: got ruleID=%q", fresh[0].RuleID())
+		}
+	})
 }
 
 func TestStripTerminalControlsSingleLineAndFastPath(t *testing.T) {

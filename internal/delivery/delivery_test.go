@@ -21,6 +21,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
 func ampleDisk(_ string) (float64, error) {
@@ -191,9 +192,10 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 		},
 	})
 	repGreen, err := CheckDelivery(ctx, repo, DeliveryOptions{
-		HomeDir:     home,
-		DiskUsageFn: ampleDisk,
-		GhRunner:    staticGhRunner(0, greenPayload, ""),
+		SkipSweepVerify: true,
+		HomeDir:         home,
+		DiskUsageFn:     ampleDisk,
+		GhRunner:        staticGhRunner(0, greenPayload, ""),
 	})
 	if err != nil {
 		t.Fatalf("CheckDelivery green failed: %v", err)
@@ -236,6 +238,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 		"disk_space",
 		"remote_sync",
 		"ci_checks",
+		"sweep_receipt",
 	}
 	if !slices.Equal(gotNames, wantOrder) {
 		t.Fatalf("check order mismatch:\ngot:  %v\nwant: %v", gotNames, wantOrder)
@@ -564,10 +567,11 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 		return &GhResult{ExitCode: 0, Stdout: greenPayload}, nil
 	}
 	repSkip, err := CheckDelivery(ctx, repo, DeliveryOptions{
-		SkipCI:      true,
-		HomeDir:     home,
-		DiskUsageFn: ampleDisk,
-		GhRunner:    shouldNotRun,
+		SkipCI:          true,
+		SkipSweepVerify: true,
+		HomeDir:         home,
+		DiskUsageFn:     ampleDisk,
+		GhRunner:        shouldNotRun,
 	})
 	if err != nil || !repSkip.OK || called {
 		t.Fatalf("expected skip-ci PASS without calling gh; err=%v ok=%v called=%v", err, repSkip.OK, called)
@@ -647,9 +651,10 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 	runGitTest(t, repo, "commit", "-m", "switch to direct-merge")
 
 	repDirect, err := CheckDelivery(ctx, repo, DeliveryOptions{
-		HomeDir:     home,
-		DiskUsageFn: ampleDisk,
-		GhRunner:    shouldNotRun,
+		SkipSweepVerify: true,
+		HomeDir:         home,
+		DiskUsageFn:     ampleDisk,
+		GhRunner:        shouldNotRun,
 	})
 	if err != nil || !repDirect.OK || called {
 		t.Fatalf("expected direct-merge PASS without gh; err=%v ok=%v called=%v", err, repDirect.OK, called)
@@ -691,9 +696,10 @@ func TestCheckDelivery_ModesProtectedSecretsAndPrescreens(t *testing.T) {
 	runGitTest(t, gRepo, "commit", "-m", "global change")
 
 	repGlobal, err := CheckDelivery(ctx, gRepo, DeliveryOptions{
-		SkipCI:      true,
-		HomeDir:     home,
-		DiskUsageFn: ampleDisk,
+		SkipCI:          true,
+		SkipSweepVerify: true,
+		HomeDir:         home,
+		DiskUsageFn:     ampleDisk,
 	})
 	if err != nil || !repGlobal.OK || repGlobal.Mode != config.ModeGlobal {
 		t.Fatalf("expected global mode PASS; err=%v rep=%+v", err, repGlobal)
@@ -789,11 +795,12 @@ func TestCheckDelivery_ModesProtectedSecretsAndPrescreens(t *testing.T) {
 
 	// With AllowProtected + NoPrescreens + ampleDisk -> PASS (protected_files WARN, no prescreen checks)
 	repAllowed, err := CheckDelivery(ctx, repo2, DeliveryOptions{
-		SkipCI:         true,
-		AllowProtected: true,
-		NoPrescreens:   true,
-		HomeDir:        home2,
-		DiskUsageFn:    ampleDisk,
+		SkipCI:          true,
+		SkipSweepVerify: true,
+		AllowProtected:  true,
+		NoPrescreens:    true,
+		HomeDir:         home2,
+		DiskUsageFn:     ampleDisk,
 	})
 	if err != nil {
 		t.Fatalf("CheckDelivery AllowProtected err: %v", err)
@@ -1041,10 +1048,11 @@ func assertDeliveryCheckStatus(
 ) map[string]checks.CheckResult {
 	t.Helper()
 	rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
-		SkipCI:         true,
-		AllowProtected: allowProtected,
-		HomeDir:        home,
-		DiskUsageFn:    ampleDisk,
+		SkipCI:          true,
+		SkipSweepVerify: true,
+		AllowProtected:  allowProtected,
+		HomeDir:         home,
+		DiskUsageFn:     ampleDisk,
 	})
 	if err != nil {
 		t.Fatalf("CheckDelivery %s: %v", label, err)
@@ -1500,9 +1508,10 @@ func TestCheckDelivery_SubdirectoryFiguresParityAndUnbornHead(t *testing.T) {
 	runGitTest(t, repo2, "commit", "-m", "remove concrete figure from tests.md")
 
 	repClean, err := CheckDelivery(ctx, repo2, DeliveryOptions{
-		SkipCI:      true,
-		HomeDir:     home2,
-		DiskUsageFn: ampleDisk,
+		SkipCI:          true,
+		SkipSweepVerify: true,
+		HomeDir:         home2,
+		DiskUsageFn:     ampleDisk,
 	})
 	if err != nil || !repClean.OK {
 		t.Fatalf("expected clean PASS after removing figure; err=%v checks=%+v", err, repClean.Checks)
@@ -1523,9 +1532,10 @@ func TestCheckDelivery_SubdirectoryFiguresParityAndUnbornHead(t *testing.T) {
 	// Dirty file in sibling pkg-b MUST NOT fail working_tree for pkg-a
 	writeTestFile(t, filepath.Join(pkgB, "scratch.tmp"), "dirty sibling\n")
 	repSub, err := CheckDelivery(ctx, pkgA, DeliveryOptions{
-		SkipCI:      true,
-		HomeDir:     home,
-		DiskUsageFn: ampleDisk,
+		SkipCI:          true,
+		SkipSweepVerify: true,
+		HomeDir:         home,
+		DiskUsageFn:     ampleDisk,
 	})
 	if err != nil || !repSub.OK {
 		t.Fatalf("expected clean delivery in pkg-a despite dirty pkg-b; err=%v checks=%+v", err, repSub.Checks)
@@ -1968,9 +1978,10 @@ func TestCheckDelivery_UntrackedProtectedFilesAndSharedDiff(t *testing.T) {
 
 	// 1. Clean working tree, no protected files modified -> PASS (clean-tree fast path skips extra status)
 	repClean, err := CheckDelivery(ctx, repo, DeliveryOptions{
-		SkipCI:      true,
-		HomeDir:     home,
-		DiskUsageFn: ampleDisk,
+		SkipCI:          true,
+		SkipSweepVerify: true,
+		HomeDir:         home,
+		DiskUsageFn:     ampleDisk,
 	})
 	if err != nil || !repClean.OK {
 		t.Fatalf("expected clean PASS; err=%v checks=%+v", err, repClean.Checks)
@@ -2066,9 +2077,10 @@ func TestCheckDeliveryDedupPrescreenAdvisoryNonBlocking(t *testing.T) {
 
 	// 1. dedup_prescreen emits WARN while CheckDelivery remains strictly OK=true (non-blocking).
 	rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
-		SkipCI:      true,
-		HomeDir:     home,
-		DiskUsageFn: ampleDisk,
+		SkipCI:          true,
+		SkipSweepVerify: true,
+		HomeDir:         home,
+		DiskUsageFn:     ampleDisk,
 	})
 	if err != nil {
 		t.Fatalf("CheckDelivery(dedup) failed: %v", err)
@@ -2093,10 +2105,11 @@ func TestCheckDeliveryDedupPrescreenAdvisoryNonBlocking(t *testing.T) {
 
 	// 2. NoPrescreens=true omits dedup_prescreen cleanly.
 	noPsRep, err := CheckDelivery(ctx, repo, DeliveryOptions{
-		SkipCI:       true,
-		NoPrescreens: true,
-		HomeDir:      home,
-		DiskUsageFn:  ampleDisk,
+		SkipCI:          true,
+		SkipSweepVerify: true,
+		NoPrescreens:    true,
+		HomeDir:         home,
+		DiskUsageFn:     ampleDisk,
 	})
 	if err != nil {
 		t.Fatalf("CheckDelivery(--no-prescreens) failed: %v", err)
@@ -2204,9 +2217,10 @@ func TestCheckDelivery_RemoteSyncAndHeadRefOidFailClosed(t *testing.T) {
 	// 2. Push feat/remote-sync so origin/feat/remote-sync == HEAD AND headRefOid == HEAD -> PASS.
 	runGitTest(t, repo, "push", "-u", "origin", "feat/remote-sync")
 	repSynced, err := CheckDelivery(ctx, repo, DeliveryOptions{
-		HomeDir:     home,
-		DiskUsageFn: ampleDisk,
-		GhRunner:    capturingGreenRunner(headSHA, "main"),
+		SkipSweepVerify: true,
+		HomeDir:         home,
+		DiskUsageFn:     ampleDisk,
+		GhRunner:        capturingGreenRunner(headSHA, "main"),
 	})
 	if err != nil {
 		t.Fatalf("CheckDelivery synced err: %v", err)
@@ -2280,9 +2294,10 @@ func TestCheckDelivery_RemoteSyncAndHeadRefOidFailClosed(t *testing.T) {
 
 	// 6. --skip-ci opt-out skips BOTH remote_sync and ci_checks cleanly -> PASS.
 	repSkipCI, err := CheckDelivery(ctx, repo, DeliveryOptions{
-		SkipCI:      true,
-		HomeDir:     home,
-		DiskUsageFn: ampleDisk,
+		SkipCI:          true,
+		SkipSweepVerify: true,
+		HomeDir:         home,
+		DiskUsageFn:     ampleDisk,
 		GhRunner: func(_ context.Context, _ []string, _ string) (*GhResult, error) {
 			return nil, errors.New("gh must not be called with --skip-ci")
 		},
@@ -2460,9 +2475,10 @@ func TestCheckDeliveryExplicitNullOrEmptyHeadRefOidFailsClosed(t *testing.T) {
 	t.Run("omitted_key_preserves_fixture_compat", func(t *testing.T) {
 		p := basePayload() // headRefOid key omitted
 		rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
-			HomeDir:     home,
-			DiskUsageFn: ampleDisk,
-			GhRunner:    makeRunner(p),
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+			GhRunner:        makeRunner(p),
 		})
 		if err != nil {
 			t.Fatalf("CheckDelivery(omitted) unexpected err: %v", err)
@@ -2474,4 +2490,192 @@ func TestCheckDeliveryExplicitNullOrEmptyHeadRefOidFailsClosed(t *testing.T) {
 			t.Fatalf("expected ci_checks PASS when headRefOid key is omitted, got %+v", ci)
 		}
 	})
+}
+
+func TestCheckDeliverySweepReceiptFailClosed(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	home, repo := setupDeliveryRepo(t, "direct-merge", "main")
+	runGitTest(t, repo, "checkout", "-b", "feat/sweep-receipt-gate")
+	writeTestFile(t, filepath.Join(repo, "src", "app.py"), "def run() -> int:\n    return 2\n")
+	runGitTest(t, repo, "add", "src/app.py")
+	runGitTest(t, repo, "commit", "-m", "non-exempt code change")
+
+	cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	headSHA := runGitTest(t, repo, "rev-parse", "HEAD")
+
+	// 1. Without --skip-sweep-verify and with no receipt -> FAIL sweep_receipt.
+	repMissing, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery(missing receipt) err: %v", err)
+	}
+	if repMissing.OK {
+		t.Fatalf("expected CheckDelivery to FAIL when receipt is missing; checks=%+v", repMissing.Checks)
+	}
+	srMissing := checksByName(repMissing.Checks)["sweep_receipt"]
+	if srMissing.Status != checks.StatusFail || !strings.Contains(srMissing.Detail, "no sweep receipt found") {
+		t.Fatalf("expected sweep_receipt FAIL mentioning missing receipt, got %+v", srMissing)
+	}
+
+	// Record a pending receipt requiring code-review, refactoring, and triage.
+	treeHash, zeroExit, err := sweepreceipt.ComputeNonExemptTreeHash(repo, "main", headSHA, cfg)
+	if err != nil || zeroExit {
+		t.Fatalf("ComputeNonExemptTreeHash: hash=%q zero=%v err=%v", treeHash, zeroExit, err)
+	}
+	required := []string{
+		sweepreceipt.PassCodeReview,
+		sweepreceipt.PassRefactoring,
+		sweepreceipt.PassTriage,
+	}
+	if _, err := sweepreceipt.RecordPendingReceipt(repo, "main", headSHA, treeHash, false, required, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
+		t.Fatalf("RecordPendingReceipt: %v", err)
+	}
+
+	// 2. Stamp code-review + triage (distinct agents) but OMIT refactoring -> FAIL naming refactoring.
+	if _, err := sweepreceipt.StampPass(repo, sweepreceipt.StampOptions{
+		BaseRef:     "main",
+		Pass:        sweepreceipt.PassCodeReview,
+		AgentID:     "reviewer-1",
+		LoadedSkill: "code-reviewer",
+		Findings:    0,
+		HomeDir:     home,
+	}); err != nil {
+		t.Fatalf("StampPass(code-review): %v", err)
+	}
+	if _, err := sweepreceipt.StampPass(repo, sweepreceipt.StampOptions{
+		BaseRef:     "main",
+		Pass:        sweepreceipt.PassTriage,
+		AgentID:     "triager-1",
+		LoadedSkill: "triage-specialist",
+		Findings:    0,
+		HomeDir:     home,
+	}); err != nil {
+		t.Fatalf("StampPass(triage): %v", err)
+	}
+
+	repMissingRef, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery(missing refactoring) err: %v", err)
+	}
+	if repMissingRef.OK {
+		t.Fatalf("expected CheckDelivery to FAIL when refactoring pass is missing; checks=%+v", repMissingRef.Checks)
+	}
+	srMissingRef := checksByName(repMissingRef.Checks)["sweep_receipt"]
+	if srMissingRef.Status != checks.StatusFail || !strings.Contains(srMissingRef.Detail, sweepreceipt.PassRefactoring) {
+		t.Fatalf("expected sweep_receipt FAIL naming refactoring, got %+v", srMissingRef)
+	}
+
+	// 3. Stamp refactoring cleanly -> CheckDelivery PASSES!
+	if _, err := sweepreceipt.StampPass(repo, sweepreceipt.StampOptions{
+		BaseRef:     "main",
+		Pass:        sweepreceipt.PassRefactoring,
+		AgentID:     "refactor-1",
+		LoadedSkill: "refactoring-specialist",
+		Findings:    0,
+		HomeDir:     home,
+	}); err != nil {
+		t.Fatalf("StampPass(refactoring): %v", err)
+	}
+	repPass, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery(all stamped) err: %v", err)
+	}
+	if !repPass.OK {
+		t.Fatalf("expected CheckDelivery PASS once all required passes stamped; checks=%+v", repPass.Checks)
+	}
+	if sr := checksByName(repPass.Checks)["sweep_receipt"]; sr.Status != checks.StatusPass {
+		t.Fatalf("expected sweep_receipt PASS, got %+v", sr)
+	}
+
+	// 4. Hard Ban #3: re-stamping triage with same agent_id as reviewer -> FAIL!
+	if _, err := sweepreceipt.StampPass(repo, sweepreceipt.StampOptions{
+		BaseRef:     "main",
+		Pass:        sweepreceipt.PassTriage,
+		AgentID:     "reviewer-1",
+		LoadedSkill: "triage-specialist",
+		Findings:    0,
+		HomeDir:     home,
+	}); err != nil {
+		t.Fatalf("StampPass(triage same agent): %v", err)
+	}
+	repHB3, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery(Hard Ban #3) err: %v", err)
+	}
+	if repHB3.OK {
+		t.Fatalf("expected CheckDelivery FAIL on Hard Ban #3 violation; checks=%+v", repHB3.Checks)
+	}
+	if sr := checksByName(repHB3.Checks)["sweep_receipt"]; sr.Status != checks.StatusFail || !strings.Contains(sr.Detail, "Hard Ban #3") {
+		t.Fatalf("expected sweep_receipt FAIL mentioning Hard Ban #3, got %+v", sr)
+	}
+	// Restore distinct triager so receipt is valid again.
+	if _, err := sweepreceipt.StampPass(repo, sweepreceipt.StampOptions{
+		BaseRef:     "main",
+		Pass:        sweepreceipt.PassTriage,
+		AgentID:     "triager-1",
+		LoadedSkill: "triage-specialist",
+		Findings:    0,
+		HomeDir:     home,
+	}); err != nil {
+		t.Fatalf("StampPass(restore triage): %v", err)
+	}
+
+	// 5. Exempt-only commit (docs/findings.md) MUST NOT invalidate the receipt -> STILL PASSES!
+	writeTestFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings\n\nSweep clean.\n")
+	runGitTest(t, repo, "add", "docs/findings.md")
+	runGitTest(t, repo, "commit", "-m", "record sweep ledger in exempt docs/findings.md")
+
+	repExempt, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery(after exempt commit) err: %v", err)
+	}
+	if !repExempt.OK {
+		t.Fatalf("expected CheckDelivery STILL PASS after exempt-only docs/findings.md commit; checks=%+v", repExempt.Checks)
+	}
+	if sr := checksByName(repExempt.Checks)["sweep_receipt"]; sr.Status != checks.StatusPass {
+		t.Fatalf("expected sweep_receipt PASS after exempt-only commit, got %+v", sr)
+	}
+
+	// 6. 1-line non-exempt code edit commit MUST immediately invalidate the receipt -> FAIL!
+	writeTestFile(t, filepath.Join(repo, "src", "app.py"), "def run() -> int:\n    return 3\n")
+	runGitTest(t, repo, "add", "src/app.py")
+	runGitTest(t, repo, "commit", "-m", "1-line post-sweep non-exempt edit")
+
+	repStale, err := CheckDelivery(ctx, repo, DeliveryOptions{
+		SkipCI:      true,
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("CheckDelivery(after 1-line edit) err: %v", err)
+	}
+	if repStale.OK {
+		t.Fatalf("expected CheckDelivery FAIL immediately after 1-line non-exempt edit; checks=%+v", repStale.Checks)
+	}
+	if sr := checksByName(repStale.Checks)["sweep_receipt"]; sr.Status != checks.StatusFail || !strings.Contains(sr.Detail, "no sweep receipt found") {
+		t.Fatalf("expected sweep_receipt FAIL after 1-line edit, got %+v", sr)
+	}
 }

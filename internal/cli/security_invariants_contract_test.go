@@ -33,6 +33,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepprep"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 	"github.com/mitchell-abbott/stewardkit/internal/testparity"
 )
 
@@ -1325,12 +1326,19 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"sweepprep.TestRunResult", sweepprep.TestRunResult{}},
 			{"sweepprep.SweepPrepJSONPayload", sweepprep.SweepPrepJSONPayload{}},
 			{"sweepprep.BaselineSweepJSONPayload", sweepprep.BaselineSweepJSONPayload{}},
+			// sweepreceipt
+			{"sweepreceipt.PassStamp", sweepreceipt.PassStamp{}},
+			{"sweepreceipt.SweepReceipt", sweepreceipt.SweepReceipt{}},
+			{"sweepreceipt.StampOptions", sweepreceipt.StampOptions{}},
+			{"sweepreceipt.StampResult", sweepreceipt.StampResult{}},
+			{"sweepreceipt.VerifyOptions", sweepreceipt.VerifyOptions{}},
+			{"sweepreceipt.VerifyResult", sweepreceipt.VerifyResult{}},
 			// testparity
 			{"testparity.TestParityReport", testparity.TestParityReport{}},
 		}
 
 		// Cross-check via AST that every exported JSON-tagged *Report/*Payload/*Result
-		// or MarshalJSON struct in the 14 internal packages is covered in cases.
+		// or MarshalJSON struct in the 15 internal packages is covered in cases.
 		covered := make(map[string]bool, len(cases))
 		for _, tc := range cases {
 			covered[tc.name] = true
@@ -1338,7 +1346,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 		targetPkgs := []string{
 			"checkbar", "config", "delivery", "detect", "doctor",
 			"findings", "installer", "nits", "prescreens", "scaffoldci",
-			"simplify", "skills", "sweepprep", "testparity",
+			"simplify", "skills", "sweepprep", "sweepreceipt", "testparity",
 		}
 		for _, pkgName := range targetPkgs {
 			files := snap.filesInSubtrees("internal/" + pkgName)
@@ -1577,13 +1585,14 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 	})
 
 	// AST-03b: Broadened ExportedConfigGatesEnforceModeExcluded across
-	// checkbar, delivery, sweepprep, skills, findings, nits, doctor, simplify.
+	// checkbar, delivery, sweepprep, sweepreceipt, skills, findings, nits, doctor, simplify.
 	t.Run("ExportedConfigGatesEnforceModeExcluded", func(t *testing.T) {
 		t.Parallel()
 		pkgSubtrees := []string{
 			"internal/checkbar",
 			"internal/delivery",
 			"internal/sweepprep",
+			"internal/sweepreceipt",
 			"internal/skills",
 			"internal/findings",
 			"internal/nits",
@@ -1594,6 +1603,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			"Check", "Run", "Prepare", "Sync", "Validate", "Inspect",
 			"Record", "Drop", "Complete", "Archive", "List", "Add",
 			"Promote", "Prune", "Clear", "Render", "Analyze", "Match",
+			"Stamp", "Verify", "Compute",
 		}
 		hasGatePrefix := func(name string) bool {
 			for _, p := range prefixes {
@@ -1710,6 +1720,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			"internal/delivery",
 			"internal/simplify",
 			"internal/sweepprep",
+			"internal/sweepreceipt",
 			"internal/skills",
 		)
 		if len(files) == 0 {

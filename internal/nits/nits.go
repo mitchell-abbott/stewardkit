@@ -151,10 +151,13 @@ type AddNitResult struct {
 	StateMode   string `json:"state_mode"`
 }
 
-// MarshalJSON applies defense-in-depth secret redaction and SetEscapeHTML(false).
-func (r AddNitResult) MarshalJSON() ([]byte, error) {
-	type alias AddNitResult
-	out := alias{
+// RedactedCopy returns a non-mutating copy of AddNitResult with
+// defense-in-depth secret redaction across every string field.
+func (r *AddNitResult) RedactedCopy() AddNitResult {
+	if r == nil {
+		return AddNitResult{}
+	}
+	return AddNitResult{
 		Category:    prescreens.RedactSecretsInText(r.Category),
 		File:        prescreens.RedactSecretsInText(r.File),
 		Status:      prescreens.RedactSecretsInText(r.Status),
@@ -169,7 +172,12 @@ func (r AddNitResult) MarshalJSON() ([]byte, error) {
 		Mode:        prescreens.RedactSecretsInText(r.Mode),
 		StateMode:   prescreens.RedactSecretsInText(r.StateMode),
 	}
-	return prescreens.MarshalJSONNoEscape(out)
+}
+
+// MarshalJSON applies defense-in-depth secret redaction and SetEscapeHTML(false).
+func (r AddNitResult) MarshalJSON() ([]byte, error) {
+	type alias AddNitResult
+	return prescreens.MarshalJSONNoEscape(alias(r.RedactedCopy()))
 }
 
 // ArchiveOptions configures ArchiveNits.
@@ -191,16 +199,24 @@ type ArchiveResult struct {
 	ByCategory          map[string]int `json:"by_category"`
 }
 
-// MarshalJSON guarantees non-nil slice and map serialization, defense-in-depth
-// secret redaction, and SetEscapeHTML(false).
-func (r ArchiveResult) MarshalJSON() ([]byte, error) {
-	type alias ArchiveResult
+// RedactedCopy returns a deep, non-mutating copy of ArchiveResult with
+// guaranteed non-nil slices/maps ([] / {}, never null), defense-in-depth
+// secret redaction across strings and map keys, and collision-safe key
+// aggregation.
+func (r *ArchiveResult) RedactedCopy() ArchiveResult {
+	if r == nil {
+		return ArchiveResult{
+			FilesUpdated:        []string{},
+			ArchiveFilesUpdated: []string{},
+			ByCategory:          map[string]int{},
+		}
+	}
 	byCat := make(map[string]int, len(r.ByCategory))
 	for k, v := range r.ByCategory {
 		rk := prescreens.RedactSecretsInText(k)
 		byCat[rk] += v
 	}
-	out := alias{
+	return ArchiveResult{
 		NitsDir:             prescreens.RedactSecretsInText(r.NitsDir),
 		DryRun:              r.DryRun,
 		ArchivedCount:       r.ArchivedCount,
@@ -210,7 +226,13 @@ func (r ArchiveResult) MarshalJSON() ([]byte, error) {
 		ArchiveFilesUpdated: prescreens.RedactStringSlice(r.ArchiveFilesUpdated),
 		ByCategory:          byCat,
 	}
-	return prescreens.MarshalJSONNoEscape(out)
+}
+
+// MarshalJSON guarantees non-nil slice and map serialization, defense-in-depth
+// secret redaction, and SetEscapeHTML(false).
+func (r ArchiveResult) MarshalJSON() ([]byte, error) {
+	type alias ArchiveResult
+	return prescreens.MarshalJSONNoEscape(alias(r.RedactedCopy()))
 }
 
 func isNitsTableTerminatorLine(line string) bool {

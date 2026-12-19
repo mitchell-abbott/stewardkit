@@ -2550,6 +2550,27 @@ func TestFindingsJSONMarshalingNoEscapeAndNonNilSlices(t *testing.T) {
 	if strings.Contains(sAction, tok) {
 		t.Fatalf("FindingsActionResult.MarshalJSON leaked secret: %s", sAction)
 	}
+
+	// Nil-receiver RedactedCopy safety, item redaction, and non-mutation.
+	var nilAction *FindingsActionResult
+	if rc := nilAction.RedactedCopy(); rc != (FindingsActionResult{}) {
+		t.Fatalf("(*FindingsActionResult)(nil).RedactedCopy() = %+v, want zero value", rc)
+	}
+	var nilList *FindingsListResult
+	nilListCopy := nilList.RedactedCopy()
+	if nilListCopy.MissingDropReasons == nil || nilListCopy.Items == nil {
+		t.Fatalf("(*FindingsListResult)(nil).RedactedCopy() returned nil slice: %+v", nilListCopy)
+	}
+
+	origMissing := popList.MissingDropReasons[0]
+	origSummary := popList.Items[0].Summary
+	popCopy := popList.RedactedCopy()
+	if strings.Contains(popCopy.File, tok) || strings.Contains(popCopy.MissingDropReasons[0], tok) || strings.Contains(popCopy.Items[0].Summary, tok) {
+		t.Fatalf("FindingsListResult.RedactedCopy() leaked secret: %+v", popCopy)
+	}
+	if popList.MissingDropReasons[0] != origMissing || popList.Items[0].Summary != origSummary {
+		t.Fatalf("FindingsListResult.RedactedCopy() mutated receiver")
+	}
 }
 
 func TestClearActiveBranchRowsLinearTimeManyTables(t *testing.T) {

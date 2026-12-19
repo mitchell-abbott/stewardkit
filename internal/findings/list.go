@@ -32,10 +32,10 @@ type FindingItem struct {
 	Category string `json:"category"`
 }
 
-// MarshalJSON applies defense-in-depth secret redaction and SetEscapeHTML(false).
-func (f FindingItem) MarshalJSON() ([]byte, error) {
-	type alias FindingItem
-	out := alias{
+// RedactedCopy returns a copy of FindingItem with defense-in-depth secret
+// redaction across every string field.
+func (f FindingItem) RedactedCopy() FindingItem {
+	return FindingItem{
 		ID:       prescreens.RedactSecretsInText(f.ID),
 		Triage:   prescreens.RedactSecretsInText(f.Triage),
 		Bar:      prescreens.RedactSecretsInText(f.Bar),
@@ -43,7 +43,12 @@ func (f FindingItem) MarshalJSON() ([]byte, error) {
 		Summary:  prescreens.RedactSecretsInText(f.Summary),
 		Category: prescreens.RedactSecretsInText(f.Category),
 	}
-	return prescreens.MarshalJSONNoEscape(out)
+}
+
+// MarshalJSON applies defense-in-depth secret redaction and SetEscapeHTML(false).
+func (f FindingItem) MarshalJSON() ([]byte, error) {
+	type alias FindingItem
+	return prescreens.MarshalJSONNoEscape(alias(f.RedactedCopy()))
 }
 
 // FindingsListResult is the structured result returned by ListFindings.
@@ -66,13 +71,21 @@ type FindingsListResult struct {
 	Items                     []FindingItem `json:"items"`
 }
 
-// MarshalJSON guarantees non-nil slice serialization ([] instead of null),
-// defense-in-depth secret redaction, and SetEscapeHTML(false).
-func (r FindingsListResult) MarshalJSON() ([]byte, error) {
-	type alias FindingsListResult
+// RedactedCopy returns a deep, non-mutating copy of FindingsListResult with
+// guaranteed non-nil slices ([] rather than null) and defense-in-depth secret
+// redaction across every string field, slice element, and FindingItem.
+func (r *FindingsListResult) RedactedCopy() FindingsListResult {
+	if r == nil {
+		return FindingsListResult{
+			MissingDropReasons: []string{},
+			Items:              []FindingItem{},
+		}
+	}
 	items := make([]FindingItem, len(r.Items))
-	copy(items, r.Items)
-	out := alias{
+	for i, item := range r.Items {
+		items[i] = item.RedactedCopy()
+	}
+	return FindingsListResult{
 		Mode:                      prescreens.RedactSecretsInText(r.Mode),
 		StateMode:                 prescreens.RedactSecretsInText(r.StateMode),
 		StorageMode:               prescreens.RedactSecretsInText(r.StorageMode),
@@ -90,7 +103,13 @@ func (r FindingsListResult) MarshalJSON() ([]byte, error) {
 		MissingDropReasons:        prescreens.RedactStringSlice(r.MissingDropReasons),
 		Items:                     items,
 	}
-	return prescreens.MarshalJSONNoEscape(out)
+}
+
+// MarshalJSON guarantees non-nil slice serialization ([] instead of null),
+// defense-in-depth secret redaction, and SetEscapeHTML(false).
+func (r FindingsListResult) MarshalJSON() ([]byte, error) {
+	type alias FindingsListResult
+	return prescreens.MarshalJSONNoEscape(alias(r.RedactedCopy()))
 }
 
 func normalizeListStatusFilter(raw string) (string, error) {

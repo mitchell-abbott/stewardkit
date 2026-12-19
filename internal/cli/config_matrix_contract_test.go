@@ -341,9 +341,10 @@ func TestConfigMatrixStandardProfileAbsentTestsDocSkipsFiguresWarn(t *testing.T)
 	}
 
 	delivStd, err := delivery.CheckDelivery(ctx, stdRepo, delivery.DeliveryOptions{
-		SkipCI:      true,
-		HomeDir:     home,
-		DiskUsageFn: cmAmpleDisk,
+		SkipCI:          true,
+		SkipSweepVerify: true,
+		HomeDir:         home,
+		DiskUsageFn:     cmAmpleDisk,
 	})
 	if err != nil {
 		t.Fatalf("CheckDelivery(std) failed: %v", err)
@@ -1008,9 +1009,10 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 
 	for _, remoteRef := range []string{"origin/release/next", "refs/remotes/origin/release/next"} {
 		repOK, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-			BaseRef:     delivery.String(remoteRef),
-			HomeDir:     home,
-			DiskUsageFn: cmAmpleDisk,
+			BaseRef:         delivery.String(remoteRef),
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     cmAmpleDisk,
 			GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
 				return cmFakeGHResult(0, greenReleasePR, "")
 			},
@@ -1036,9 +1038,10 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
   ]
 }`
 	repOriginMain, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-		BaseRef:     delivery.String("origin/main"),
-		HomeDir:     home,
-		DiskUsageFn: cmAmpleDisk,
+		BaseRef:         delivery.String("origin/main"),
+		SkipSweepVerify: true,
+		HomeDir:         home,
+		DiskUsageFn:     cmAmpleDisk,
 		GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
 			return cmFakeGHResult(0, greenMainPR, "")
 		},
@@ -1062,9 +1065,10 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 	runGitFixture(t, repo, "checkout", "feat/work")
 	for _, symRef := range []string{"origin/HEAD", "refs/remotes/origin/HEAD"} {
 		repSymFeat, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-			BaseRef:     delivery.String(symRef),
-			HomeDir:     home,
-			DiskUsageFn: cmAmpleDisk,
+			BaseRef:         delivery.String(symRef),
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     cmAmpleDisk,
 			GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
 				return cmFakeGHResult(0, greenReleasePR, "")
 			},
@@ -1494,8 +1498,9 @@ require_tests_doc_parity = false
 	// direct-merge skips gh PR CI query completely (ghRunner must never be invoked)
 	ghCalled := false
 	delivDM, err := delivery.CheckDelivery(ctx, gitRepo, delivery.DeliveryOptions{
-		HomeDir:     home,
-		DiskUsageFn: cmAmpleDisk,
+		SkipSweepVerify: true,
+		HomeDir:         home,
+		DiskUsageFn:     cmAmpleDisk,
 		GhRunner: func(_ context.Context, _ []string, _ string) (*delivery.GhResult, error) {
 			ghCalled = true
 			return cmFakeGHResult(1, "", "should not be called")
@@ -3612,9 +3617,10 @@ func ComputeTierCharge(costs []int, rebate int, levyPct int) int {
 			t.Run("check_delivery", func(t *testing.T) {
 				t.Parallel()
 				delivRep, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-					SkipCI:      true,
-					HomeDir:     home,
-					DiskUsageFn: cmAmpleDisk,
+					SkipCI:          true,
+					SkipSweepVerify: true,
+					HomeDir:         home,
+					DiskUsageFn:     cmAmpleDisk,
 				})
 				if err != nil {
 					t.Fatalf("CheckDelivery(%s) failed: %v", tc.profile, err)
@@ -3653,10 +3659,11 @@ func ComputeTierCharge(costs []int, rebate int, levyPct int) int {
 				t.Run("no_prescreens_check_delivery", func(t *testing.T) {
 					t.Parallel()
 					delivNoPs, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-						SkipCI:       true,
-						NoPrescreens: true,
-						HomeDir:      home,
-						DiskUsageFn:  cmAmpleDisk,
+						SkipCI:          true,
+						SkipSweepVerify: true,
+						NoPrescreens:    true,
+						HomeDir:         home,
+						DiskUsageFn:     cmAmpleDisk,
 					})
 					if err != nil || !delivNoPs.OK {
 						t.Fatalf("CheckDelivery(NoPrescreens=true) failed: err=%v ok=%v", err, delivNoPs != nil && delivNoPs.OK)
@@ -4103,9 +4110,10 @@ func TestConfigMatrixTeamDirModeContract(t *testing.T) {
 	}
 
 	delivUntouched, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-		SkipCI:      true,
-		HomeDir:     home,
-		DiskUsageFn: cmAmpleDisk,
+		SkipCI:          true,
+		SkipSweepVerify: true,
+		HomeDir:         home,
+		DiskUsageFn:     cmAmpleDisk,
 	})
 	if err != nil {
 		t.Fatalf("CheckDelivery(untouched) failed: %v", err)
@@ -4214,10 +4222,11 @@ func TestConfigMatrixTeamDirModeContract(t *testing.T) {
 	}
 
 	delivArch, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
-		AllowProtected: true,
-		SkipCI:         true,
-		HomeDir:        home,
-		DiskUsageFn:    cmAmpleDisk,
+		AllowProtected:  true,
+		SkipCI:          true,
+		SkipSweepVerify: true,
+		HomeDir:         home,
+		DiskUsageFn:     cmAmpleDisk,
 	})
 	if err != nil {
 		t.Fatalf("CheckDelivery(arch) failed: %v", err)
@@ -4238,7 +4247,7 @@ func TestConfigMatrixTeamDirModeContract(t *testing.T) {
 	}{
 		{"check-bar", []string{"check-bar", repo, "--allow-protected", "--home", home, "--json"}},
 		{"sweep-prep", []string{"sweep-prep", repo, "--allow-protected", "--no-skills", "--home", home, "--json"}},
-		{"check-delivery", []string{"check-delivery", repo, "--allow-protected", "--skip-ci", "--home", home, "--json"}},
+		{"check-delivery", []string{"check-delivery", repo, "--allow-protected", "--skip-ci", "--skip-sweep-verify", "--home", home, "--json"}},
 		{"doctor", []string{"doctor", repo, "--home", home, "--kit-root", kit, "--json"}},
 	} {
 		payload := cmRunJSONMap(t, "team "+tc.name, tc.args...)

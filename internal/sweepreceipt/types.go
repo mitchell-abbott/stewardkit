@@ -1,0 +1,366 @@
+// Package sweepreceipt implements StewardKit's external, zero-footprint sweep
+// receipt engine keyed by the SHA-256 hash of non-exempt changed files in a
+// branch diff, enforcing required review passes and Hard Ban #3 (distinct
+// independent triager) before delivery.
+package sweepreceipt
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+)
+
+const (
+	// CurrentSchemaVersion is the current on-disk SweepReceipt JSON schema version.
+	CurrentSchemaVersion = 1
+
+	// Canonical review and verification pass names.
+	PassCodeReview       = "code-review"
+	PassSecurityAudit    = "security-audit"
+	PassPerformanceAudit = "performance-audit"
+	PassRefactoring      = "refactoring"
+	PassTriage           = "triage"
+	PassFixVerify        = "fix-verify"
+
+	// maxReceiptBytes caps receipt JSON reads (256 KiB).
+	maxReceiptBytes int64 = 256 << 10
+
+	// emptySHA256Hex is the canonical SHA-256 hex digest of an empty byte slice.
+	emptySHA256Hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+)
+
+var (
+	// Compiled once at package init (linear-time RE2, zero runtime regex compilation).
+	sha256HexRE     = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	oidHexRE        = regexp.MustCompile(`^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$`)
+	severityTallyRE = regexp.MustCompile(`^[0-9]+/[0-9]+/[0-9]+/[0-9]+$`)
+
+	validPasses = map[string]bool{
+		PassCodeReview:       true,
+		PassSecurityAudit:    true,
+		PassPerformanceAudit: true,
+		PassRefactoring:      true,
+		PassTriage:           true,
+		PassFixVerify:        true,
+	}
+
+	canonicalPassOrder = []string{
+		PassCodeReview,
+		PassSecurityAudit,
+		PassPerformanceAudit,
+		PassRefactoring,
+		PassTriage,
+		PassFixVerify,
+	}
+
+	reviewerPasses = []string{
+		PassCodeReview,
+		PassSecurityAudit,
+		PassPerformanceAudit,
+		PassRefactoring,
+	}
+)
+
+// ReceiptError represents a validation, policy, or persistence failure in sweepreceipt.
+type ReceiptError struct {
+	Msg string
+	Err error
+}
+
+func (e *ReceiptError) Error() string {
+	return e.Msg
+}
+
+func (e *ReceiptError) Unwrap() error {
+	return e.Err
+}
+
+func newReceiptError(format string, args ...any) error {
+	return &ReceiptError{Msg: fmt.Sprintf(format, args...)}
+}
+
+func wrapReceiptError(err error, format string, args ...any) error {
+	return &ReceiptError{Msg: fmt.Sprintf(format, args...), Err: err}
+}
+
+// PassStamp records a single completed review, audit, triage, or fix-verify pass.
+type PassStamp struct {
+	Pass          string `json:"pass"`
+	AgentID       string `json:"agent_id"`
+	LoadedSkill   string `json:"loaded_skill"`
+	Findings      int    `json:"findings"`
+	SeverityTally string `json:"severity_tally,omitempty"`
+	PreCommit     bool   `json:"pre_commit,omitempty"`
+	StampedAt     string `json:"stamped_at"`
+}
+
+// RedactedCopy returns a non-mutating copy of PassStamp with defense-in-depth
+// secret redaction applied to every string field.
+func (s *PassStamp) RedactedCopy() PassStamp {
+	if s == nil {
+		return PassStamp{}
+	}
+	return PassStamp{
+		Pass:          prescreens.RedactSecretsInText(s.Pass),
+		AgentID:       prescreens.RedactSecretsInText(s.AgentID),
+		LoadedSkill:   prescreens.RedactSecretsInText(s.LoadedSkill),
+		Findings:      s.Findings,
+		SeverityTally: prescreens.RedactSecretsInText(s.SeverityTally),
+		PreCommit:     s.PreCommit,
+		StampedAt:     prescreens.RedactSecretsInText(s.StampedAt),
+	}
+}
+
+// MarshalJSON serializes PassStamp using SetEscapeHTML(false) and defense-in-depth
+// secret redaction.
+func (s PassStamp) MarshalJSON() ([]byte, error) {
+	type passStampAlias PassStamp
+	return prescreens.MarshalJSONNoEscape(passStampAlias(s.RedactedCopy()))
+}
+
+func redactPassStamps(src []PassStamp) []PassStamp {
+	out := make([]PassStamp, len(src))
+	for i := range src {
+		out[i] = src[i].RedactedCopy()
+	}
+	return out
+}
+
+// SweepReceipt is the persisted JSON receipt tying required review passes and
+// completed pass stamps to a specific NonExemptTreeHash.
+type SweepReceipt struct {
+	SchemaVersion        int         `json:"schema_version"`
+	RepoID               string      `json:"repo_id"`
+	BaseRef              string      `json:"base_ref"`
+	HeadSHA              string      `json:"head_sha"`
+	NonExemptTreeHash    string      `json:"non_exempt_tree_hash"`
+	Profile              string      `json:"profile"`
+	OrchestrationMode    string      `json:"orchestration_mode"`
+	RequiredReviewPasses []string    `json:"required_review_passes"`
+	Stamps               []PassStamp `json:"stamps"`
+	UpdatedAt            string      `json:"updated_at"`
+}
+
+// RedactedCopy returns a deep, non-mutating copy of SweepReceipt with guaranteed
+// non-nil slices and defense-in-depth secret redaction across all string fields.
+func (r *SweepReceipt) RedactedCopy() SweepReceipt {
+	if r == nil {
+		return SweepReceipt{
+			RequiredReviewPasses: []string{},
+			Stamps:               []PassStamp{},
+		}
+	}
+	return SweepReceipt{
+		SchemaVersion:        r.SchemaVersion,
+		RepoID:               prescreens.RedactSecretsInText(r.RepoID),
+		BaseRef:              prescreens.RedactSecretsInText(r.BaseRef),
+		HeadSHA:              prescreens.RedactSecretsInText(r.HeadSHA),
+		NonExemptTreeHash:    prescreens.RedactSecretsInText(r.NonExemptTreeHash),
+		Profile:              prescreens.RedactSecretsInText(r.Profile),
+		OrchestrationMode:    prescreens.RedactSecretsInText(r.OrchestrationMode),
+		RequiredReviewPasses: prescreens.RedactStringSlice(r.RequiredReviewPasses),
+		Stamps:               redactPassStamps(r.Stamps),
+		UpdatedAt:            prescreens.RedactSecretsInText(r.UpdatedAt),
+	}
+}
+
+// MarshalJSON serializes SweepReceipt using SetEscapeHTML(false), guaranteed
+// non-nil slices (`[]`, never `null`), and defense-in-depth secret redaction.
+func (r SweepReceipt) MarshalJSON() ([]byte, error) {
+	type sweepReceiptAlias SweepReceipt
+	return prescreens.MarshalJSONNoEscape(sweepReceiptAlias(r.RedactedCopy()))
+}
+
+// StampOptions configures StampPass.
+type StampOptions struct {
+	BaseRef       string            `json:"base_ref"`
+	Pass          string            `json:"pass"`
+	AgentID       string            `json:"agent_id"`
+	LoadedSkill   string            `json:"loaded_skill"`
+	Findings      int               `json:"findings"`
+	SeverityTally string            `json:"severity_tally,omitempty"`
+	PreCommit     bool              `json:"pre_commit,omitempty"`
+	HomeDir       string            `json:"home_dir,omitempty"`
+	Config        *config.Config    `json:"-"`
+	Env           map[string]string `json:"-"`
+	Platform      string            `json:"-"`
+}
+
+// RedactedCopy returns a non-mutating copy of StampOptions with defense-in-depth
+// secret redaction applied to all serialized string fields.
+func (o *StampOptions) RedactedCopy() StampOptions {
+	if o == nil {
+		return StampOptions{}
+	}
+	return StampOptions{
+		BaseRef:       prescreens.RedactSecretsInText(o.BaseRef),
+		Pass:          prescreens.RedactSecretsInText(o.Pass),
+		AgentID:       prescreens.RedactSecretsInText(o.AgentID),
+		LoadedSkill:   prescreens.RedactSecretsInText(o.LoadedSkill),
+		Findings:      o.Findings,
+		SeverityTally: prescreens.RedactSecretsInText(o.SeverityTally),
+		PreCommit:     o.PreCommit,
+		HomeDir:       prescreens.RedactSecretsInText(o.HomeDir),
+		Config:        o.Config,
+		Env:           o.Env,
+		Platform:      o.Platform,
+	}
+}
+
+// MarshalJSON serializes StampOptions using SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (o StampOptions) MarshalJSON() ([]byte, error) {
+	type stampOptionsAlias StampOptions
+	return prescreens.MarshalJSONNoEscape(stampOptionsAlias(o.RedactedCopy()))
+}
+
+// StampResult is the structured result returned by StampPass.
+type StampResult struct {
+	OK                   bool     `json:"ok"`
+	Mode                 string   `json:"mode"`
+	Pass                 string   `json:"pass"`
+	HeadSHA              string   `json:"head_sha"`
+	NonExemptTreeHash    string   `json:"non_exempt_tree_hash"`
+	ReceiptPath          string   `json:"receipt_path"`
+	RequiredReviewPasses []string `json:"required_review_passes"`
+	CompletedPasses      []string `json:"completed_passes"`
+	MissingPasses        []string `json:"missing_passes"`
+}
+
+// RedactedCopy returns a deep, non-mutating copy of StampResult with guaranteed
+// non-nil slices and defense-in-depth secret redaction across all string fields.
+func (r *StampResult) RedactedCopy() StampResult {
+	if r == nil {
+		return StampResult{
+			RequiredReviewPasses: []string{},
+			CompletedPasses:      []string{},
+			MissingPasses:        []string{},
+		}
+	}
+	return StampResult{
+		OK:                   r.OK,
+		Mode:                 prescreens.RedactSecretsInText(r.Mode),
+		Pass:                 prescreens.RedactSecretsInText(r.Pass),
+		HeadSHA:              prescreens.RedactSecretsInText(r.HeadSHA),
+		NonExemptTreeHash:    prescreens.RedactSecretsInText(r.NonExemptTreeHash),
+		ReceiptPath:          prescreens.RedactSecretsInText(r.ReceiptPath),
+		RequiredReviewPasses: prescreens.RedactStringSlice(r.RequiredReviewPasses),
+		CompletedPasses:      prescreens.RedactStringSlice(r.CompletedPasses),
+		MissingPasses:        prescreens.RedactStringSlice(r.MissingPasses),
+	}
+}
+
+// MarshalJSON serializes StampResult using SetEscapeHTML(false), guaranteed
+// non-nil slices (`[]`, never `null`), and defense-in-depth secret redaction.
+func (r StampResult) MarshalJSON() ([]byte, error) {
+	type stampResultAlias StampResult
+	return prescreens.MarshalJSONNoEscape(stampResultAlias(r.RedactedCopy()))
+}
+
+// VerifyOptions configures VerifyReceipt.
+type VerifyOptions struct {
+	BaseRef  string            `json:"base_ref"`
+	HomeDir  string            `json:"home_dir,omitempty"`
+	Config   *config.Config    `json:"-"`
+	Env      map[string]string `json:"-"`
+	Platform string            `json:"-"`
+}
+
+// RedactedCopy returns a non-mutating copy of VerifyOptions with defense-in-depth
+// secret redaction applied to all serialized string fields.
+func (o *VerifyOptions) RedactedCopy() VerifyOptions {
+	if o == nil {
+		return VerifyOptions{}
+	}
+	return VerifyOptions{
+		BaseRef:  prescreens.RedactSecretsInText(o.BaseRef),
+		HomeDir:  prescreens.RedactSecretsInText(o.HomeDir),
+		Config:   o.Config,
+		Env:      o.Env,
+		Platform: o.Platform,
+	}
+}
+
+// MarshalJSON serializes VerifyOptions using SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (o VerifyOptions) MarshalJSON() ([]byte, error) {
+	type verifyOptionsAlias VerifyOptions
+	return prescreens.MarshalJSONNoEscape(verifyOptionsAlias(o.RedactedCopy()))
+}
+
+// VerifyResult is the structured result returned by VerifyReceipt.
+type VerifyResult struct {
+	OK                   bool     `json:"ok"`
+	Mode                 string   `json:"mode"`
+	BaseRef              string   `json:"base_ref"`
+	HeadSHA              string   `json:"head_sha"`
+	NonExemptTreeHash    string   `json:"non_exempt_tree_hash"`
+	ZeroChangeExit       bool     `json:"zero_change_exit"`
+	ReceiptPath          string   `json:"receipt_path"`
+	RequiredReviewPasses []string `json:"required_review_passes"`
+	CompletedPasses      []string `json:"completed_passes"`
+	MissingPasses        []string `json:"missing_passes"`
+	FailedPasses         []string `json:"failed_passes"`
+	Issues               []string `json:"issues"`
+}
+
+// RedactedCopy returns a deep, non-mutating copy of VerifyResult with guaranteed
+// non-nil slices and defense-in-depth secret redaction across all string fields.
+func (r *VerifyResult) RedactedCopy() VerifyResult {
+	if r == nil {
+		return VerifyResult{
+			RequiredReviewPasses: []string{},
+			CompletedPasses:      []string{},
+			MissingPasses:        []string{},
+			FailedPasses:         []string{},
+			Issues:               []string{},
+		}
+	}
+	return VerifyResult{
+		OK:                   r.OK,
+		Mode:                 prescreens.RedactSecretsInText(r.Mode),
+		BaseRef:              prescreens.RedactSecretsInText(r.BaseRef),
+		HeadSHA:              prescreens.RedactSecretsInText(r.HeadSHA),
+		NonExemptTreeHash:    prescreens.RedactSecretsInText(r.NonExemptTreeHash),
+		ZeroChangeExit:       r.ZeroChangeExit,
+		ReceiptPath:          prescreens.RedactSecretsInText(r.ReceiptPath),
+		RequiredReviewPasses: prescreens.RedactStringSlice(r.RequiredReviewPasses),
+		CompletedPasses:      prescreens.RedactStringSlice(r.CompletedPasses),
+		MissingPasses:        prescreens.RedactStringSlice(r.MissingPasses),
+		FailedPasses:         prescreens.RedactStringSlice(r.FailedPasses),
+		Issues:               prescreens.RedactStringSlice(r.Issues),
+	}
+}
+
+// MarshalJSON serializes VerifyResult using SetEscapeHTML(false), guaranteed
+// non-nil slices (`[]`, never `null`), and defense-in-depth secret redaction.
+func (r VerifyResult) MarshalJSON() ([]byte, error) {
+	type verifyResultAlias VerifyResult
+	return prescreens.MarshalJSONNoEscape(verifyResultAlias(r.RedactedCopy()))
+}
+
+// ComputeRequiredReviewPasses returns the deterministic ordered slice of review
+// and triage passes required for a sweep bundle. Returns a non-nil empty slice
+// when zeroChangeExit is true.
+func ComputeRequiredReviewPasses(zeroChangeExit, securityReq, perfReq, simplifyReq bool, profile string) []string {
+	if zeroChangeExit {
+		return []string{}
+	}
+	passes := []string{PassCodeReview}
+	if securityReq {
+		passes = append(passes, PassSecurityAudit)
+	}
+	if perfReq {
+		passes = append(passes, PassPerformanceAudit)
+	}
+	if simplifyReq {
+		passes = append(passes, PassRefactoring)
+	}
+	if strings.ToLower(strings.TrimSpace(profile)) != "light" {
+		passes = append(passes, PassTriage)
+	}
+	return passes
+}

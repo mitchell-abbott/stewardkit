@@ -98,6 +98,8 @@ func (a *App) NewRootCommand() *cobra.Command {
 		a.newFindingsCommand(),
 		a.newDoctorCommand(),
 		a.newSweepPrepCommand(),
+		a.newSweepStampCommand(),
+		a.newSweepVerifyCommand(),
 		a.newSkillsCommand(),
 		a.newCheckDeliveryCommand(),
 		a.newCleanupCommand(),

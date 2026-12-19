@@ -83,11 +83,21 @@ type SyncGitHubResult struct {
 	FilesUpdated          []string `json:"files_updated"`
 }
 
-// MarshalJSON guarantees non-nil slice serialization, defense-in-depth secret
-// redaction, and SetEscapeHTML(false).
-func (r SyncGitHubResult) MarshalJSON() ([]byte, error) {
-	type alias SyncGitHubResult
-	out := alias{
+// RedactedCopy returns a deep, non-mutating copy of SyncGitHubResult with
+// guaranteed non-nil slices ([] rather than null) and defense-in-depth secret
+// redaction across every string field and slice element.
+func (r *SyncGitHubResult) RedactedCopy() SyncGitHubResult {
+	if r == nil {
+		return SyncGitHubResult{
+			LabelsEnsured:   []string{},
+			Created:         []string{},
+			Linked:          []string{},
+			Closed:          []string{},
+			StateMismatches: []string{},
+			FilesUpdated:    []string{},
+		}
+	}
+	return SyncGitHubResult{
 		GitHubRepo:            prescreens.RedactSecretsInText(r.GitHubRepo),
 		NitsDir:               prescreens.RedactSecretsInText(r.NitsDir),
 		DryRun:                r.DryRun,
@@ -101,7 +111,13 @@ func (r SyncGitHubResult) MarshalJSON() ([]byte, error) {
 		StateMismatches:       prescreens.RedactStringSlice(r.StateMismatches),
 		FilesUpdated:          prescreens.RedactStringSlice(r.FilesUpdated),
 	}
-	return prescreens.MarshalJSONNoEscape(out)
+}
+
+// MarshalJSON guarantees non-nil slice serialization, defense-in-depth secret
+// redaction, and SetEscapeHTML(false).
+func (r SyncGitHubResult) MarshalJSON() ([]byte, error) {
+	type alias SyncGitHubResult
+	return prescreens.MarshalJSONNoEscape(alias(r.RedactedCopy()))
 }
 
 // DefaultGhRunner executes allowlisted `gh` or `git` commands directly via os/exec

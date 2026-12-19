@@ -2442,3 +2442,108 @@ func TestCheckNitsHygieneMalformedRows(t *testing.T) {
 		}
 	})
 }
+
+func TestCheckGlobalInstallDetectsStaleContentDrift(t *testing.T) {
+	t.Run("clean_copy_install_passes", func(t *testing.T) {
+		tmp := t.TempDir()
+		kit := makeHealthyKit(t, tmp)
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
+			KitRoot:   kit,
+			HomeDir:   home,
+			Harnesses: []string{"antigravity", "claude"},
+			Mode:      "copy",
+		}); err != nil {
+			t.Fatalf("InstallGlobal copy: %v", err)
+		}
+		res := checkGlobalInstall(config.ResolveOptions{HomeDir: home}, kit)
+		if res.Status != checks.StatusPass {
+			t.Fatalf("expected PASS for clean copy install, got %+v", res)
+		}
+	})
+
+	t.Run("stale_skill_and_rules_warn_with_sorted_drifted_files", func(t *testing.T) {
+		tmp := t.TempDir()
+		kit := makeHealthyKit(t, tmp)
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
+			KitRoot:   kit,
+			HomeDir:   home,
+			Harnesses: []string{"antigravity", "claude"},
+			Mode:      "copy",
+		}); err != nil {
+			t.Fatalf("InstallGlobal copy: %v", err)
+		}
+
+		// Mutate installed claude SKILL.md so it drifts from kitRoot.
+		claudeSweep := filepath.Join(home, ".claude", "skills", "steward-sweep", "SKILL.md")
+		mustWriteFile(t, claudeSweep, "---\nname: steward-sweep\ndescription: stale copy\n---\n")
+
+		resClaude := checkGlobalInstall(config.ResolveOptions{HomeDir: home}, kit)
+		if resClaude.Status != checks.StatusWarn {
+			t.Fatalf("expected WARN for stale claude SKILL.md, got %+v", resClaude)
+		}
+		for _, want := range []string{
+			"claude (stale: skills/steward-sweep/SKILL.md)",
+			"run 'stewardkit install-global' to refresh",
+		} {
+			if !strings.Contains(resClaude.Detail, want) {
+				t.Errorf("expected %q in detail, got %q", want, resClaude.Detail)
+			}
+		}
+
+		// Also mutate antigravity rules/AGENTS.md, plugin.json, and skills/steward-sweep/SKILL.md.
+		agPaths, err := harnesses.ResolvePaths("antigravity", config.ResolveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ResolvePaths(antigravity): %v", err)
+		}
+		mustWriteFile(t, filepath.Join(agPaths.GlobalDir, "rules", "AGENTS.md"), "# Stale Rules\n")
+		mustWriteFile(t, filepath.Join(agPaths.GlobalDir, "plugin.json"), `{"name":"stewardkit","version":"0.1.0","description":"stale"}`)
+		mustWriteFile(t, filepath.Join(agPaths.GlobalDir, "skills", "steward-sweep", "SKILL.md"), "---\nname: steward-sweep\ndescription: stale ag\n---\n")
+
+		resBoth := checkGlobalInstall(config.ResolveOptions{HomeDir: home}, kit)
+		if resBoth.Status != checks.StatusWarn {
+			t.Fatalf("expected WARN for stale antigravity + claude, got %+v", resBoth)
+		}
+		for _, want := range []string{
+			"antigravity (stale: plugin.json, rules/AGENTS.md, skills/steward-sweep/SKILL.md)",
+			"claude (stale: skills/steward-sweep/SKILL.md)",
+			"run 'stewardkit install-global' to refresh",
+		} {
+			if !strings.Contains(resBoth.Detail, want) {
+				t.Errorf("expected %q in detail, got %q", want, resBoth.Detail)
+			}
+		}
+	})
+
+	t.Run("symlinked_live_install_passes", func(t *testing.T) {
+		tmp := t.TempDir()
+		kit := makeHealthyKit(t, tmp)
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
+			KitRoot:   kit,
+			HomeDir:   home,
+			Harnesses: []string{"antigravity", "claude"},
+			Mode:      "symlink",
+		}); err != nil {
+			t.Fatalf("InstallGlobal symlink: %v", err)
+		}
+		// Edit kitRoot source files; symlinked live install stays byte-identical -> PASS.
+		mustWriteFile(t, filepath.Join(kit, "rules", "AGENTS.md"), "# Updated Rules\nFresh.\n")
+		mustWriteFile(t, filepath.Join(kit, "skills", "steward-sweep", "SKILL.md"), "---\nname: steward-sweep\ndescription: Updated live skill\n---\n")
+
+		res := checkGlobalInstall(config.ResolveOptions{HomeDir: home}, kit)
+		if res.Status != checks.StatusPass {
+			t.Fatalf("expected PASS for symlinked live install, got %+v", res)
+		}
+	})
+}

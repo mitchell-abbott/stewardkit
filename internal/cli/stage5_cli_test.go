@@ -91,6 +91,8 @@ func TestStage5All16SubcommandsRegistered(t *testing.T) {
 		"findings",
 		"doctor",
 		"sweep-prep",
+		"sweep-stamp",
+		"sweep-verify",
 		"skills",
 		"check-delivery",
 		"cleanup",
@@ -127,6 +129,8 @@ func TestStage5All16SubcommandsRegistered(t *testing.T) {
 		{"findings", "archive", "--help"},
 		{"doctor", "--help"},
 		{"sweep-prep", "--help"},
+		{"sweep-stamp", "--help"},
+		{"sweep-verify", "--help"},
 		{"check-delivery", "--help"},
 		{"cleanup", "--help"},
 	}
@@ -143,6 +147,7 @@ func TestStage5All16SubcommandsRegistered(t *testing.T) {
 		{"findings", "record"},
 		{"findings", "drop"},
 		{"findings", "complete"},
+		{"sweep-stamp"},
 	}
 	for _, args := range requiredFlagCases {
 		code, _, _ := runCLI(t, nil, args...)
@@ -548,11 +553,11 @@ func TestStage5DoctorSweepPrepDeliveryCleanupCLI(t *testing.T) {
 	}
 
 	// 4. check-delivery clean (PASS) vs dirty working tree (FAIL) + unknown --no-prescreens rejected
-	code, cdJSON, errOut := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
+	code, cdJSON, errOut := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--skip-sweep-verify", "--home", home, "--json")
 	if code != 0 || !strings.Contains(cdJSON, `"ok": true`) {
 		t.Fatalf("check-delivery clean failed: code=%d out=%s err=%s", code, cdJSON, errOut)
 	}
-	code, cdHuman, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home)
+	code, cdHuman, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--skip-sweep-verify", "--home", home)
 	if code != 0 || !strings.Contains(cdHuman, "delivery") {
 		t.Errorf("unexpected check-delivery human: code=%d out=%q", code, cdHuman)
 	}
@@ -1187,5 +1192,161 @@ func TestInitDetectAndScaffoldCICLIRedactSecrets(t *testing.T) {
 	}
 	if !strings.Contains(ucShowHuman, "REDACTED") {
 		t.Fatalf("user-config show human expected redaction marker:\nout=%s", ucShowHuman)
+	}
+}
+
+func TestSweepStampAndVerifyCLI(t *testing.T) {
+	t.Parallel()
+	tmp := makeTempDirResolved(t)
+	home := filepath.Join(tmp, "sweep-cli-home-sentinel")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	repo := filepath.Join(tmp, "receipt_cli_repo")
+	setupProjectGitRepo(t, repo)
+
+	// Add a base helper on main and a near-identical clone on the feature branch so
+	// sweep-prep requires refactoring alongside code-review and triage.
+	basePy := `def normalize_entries(records, min_score, max_score):
+    accepted = []
+    for entry in records:
+        if entry >= min_score and entry <= max_score:
+            accepted.append(entry * 2)
+    if len(accepted) > 10:
+        accepted = accepted[:10]
+    total = sum(accepted)
+    return total, accepted
+`
+	runGitFixture(t, repo, "checkout", "main")
+	writeFixtureFile(t, repo, "src/base_calc.py", basePy)
+	runGitFixture(t, repo, "add", ".")
+	runGitFixture(t, repo, "commit", "-m", "add base_calc on main")
+	runGitFixture(t, repo, "checkout", "-b", "feat/cli-receipt-flow")
+
+	clonePy := `def filter_scores(items, low_bound, high_bound):
+    kept = []
+    for score in items:
+        if score >= low_bound and score <= high_bound:
+            kept.append(score * 2)
+    if len(kept) > 10:
+        kept = kept[:10]
+    amount = sum(kept)
+    return amount, kept
+`
+	writeFixtureFile(t, repo, "src/clone_calc.py", clonePy)
+	runGitFixture(t, repo, "add", ".")
+	runGitFixture(t, repo, "commit", "-m", "add clone triggering refactoring pass")
+
+	// 1. sweep-prep records pending receipt with required_review_passes including refactoring.
+	code, spOut, spErr := runCLI(t, nil, "sweep-prep", repo, "--home", home, "--no-skills", "--json")
+	if code != 0 {
+		t.Fatalf("sweep-prep --json failed (code=%d): out=%s err=%s", code, spOut, spErr)
+	}
+	var spPayload struct {
+		OK                   bool     `json:"ok"`
+		NonExemptTreeHash    string   `json:"non_exempt_tree_hash"`
+		RequiredReviewPasses []string `json:"required_review_passes"`
+	}
+	if err := json.Unmarshal([]byte(spOut), &spPayload); err != nil {
+		t.Fatalf("sweep-prep invalid JSON: %v\n%s", err, spOut)
+	}
+	if !spPayload.OK || len(spPayload.NonExemptTreeHash) != 64 {
+		t.Fatalf("unexpected sweep-prep receipt fields: %+v", spPayload)
+	}
+	joinedPasses := strings.Join(spPayload.RequiredReviewPasses, ",")
+	for _, wantPass := range []string{"code-review", "refactoring", "triage"} {
+		if !strings.Contains(joinedPasses, wantPass) {
+			t.Fatalf("sweep-prep required_review_passes=%v missing %q", spPayload.RequiredReviewPasses, wantPass)
+		}
+	}
+
+	// 2. sweep-verify before stamping exits 1 with missing passes.
+	code, svPreOut, _ := runCLI(t, nil, "sweep-verify", "--repo", repo, "--home", home, "--json")
+	if code != 1 || !strings.Contains(svPreOut, `"refactoring"`) {
+		t.Fatalf("sweep-verify pre-stamp expected exit 1 missing refactoring, got code=%d out=%s", code, svPreOut)
+	}
+
+	// 3. Stamp code-review + triage (omitting refactoring) -> sweep-verify and check-delivery both FAIL naming refactoring.
+	code, st1Out, st1Err := runCLI(t, nil,
+		"sweep-stamp", "--repo", repo, "--home", home,
+		"--pass", "code-review", "--agent-id", "rev-cli-1", "--loaded-skill", "code-reviewer", "--findings", "0", "--json",
+	)
+	if code != 0 || !strings.Contains(st1Out, `"ok": true`) {
+		t.Fatalf("sweep-stamp code-review failed: code=%d out=%s err=%s", code, st1Out, st1Err)
+	}
+	code, st2Out, st2Err := runCLI(t, nil,
+		"sweep-stamp", "--repo", repo, "--home", home,
+		"--pass", "triage", "--agent-id", "tri-cli-1", "--loaded-skill", "triage-specialist", "--findings", "0",
+	)
+	if code != 0 || !strings.Contains(st2Out, "PASS") || !strings.Contains(st2Out, "refactoring") {
+		t.Fatalf("sweep-stamp triage human failed: code=%d out=%s err=%s", code, st2Out, st2Err)
+	}
+
+	code, svMissRefOut, _ := runCLI(t, nil, "sweep-verify", "--repo", repo, "--home", home, "--json")
+	if code != 1 || !strings.Contains(svMissRefOut, `"missing_passes": [`) || !strings.Contains(svMissRefOut, `"refactoring"`) {
+		t.Fatalf("sweep-verify missing refactoring expected exit 1, got code=%d out=%s", code, svMissRefOut)
+	}
+	code, cdMissRefOut, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
+	if code != 1 || !strings.Contains(cdMissRefOut, `"sweep_receipt"`) || !strings.Contains(cdMissRefOut, "refactoring") {
+		t.Fatalf("check-delivery missing refactoring expected exit 1 naming refactoring, got code=%d out=%s", code, cdMissRefOut)
+	}
+
+	// 4. Stamp refactoring cleanly -> sweep-verify (JSON + human) and check-delivery both PASS!
+	code, st3Out, st3Err := runCLI(t, nil,
+		"sweep-stamp", "--repo", repo, "--home", home,
+		"--pass", "refactoring", "--agent-id", "ref-cli-1", "--loaded-skill", "refactoring-specialist", "--findings", "0", "--json",
+	)
+	if code != 0 || !strings.Contains(st3Out, `"missing_passes": []`) {
+		t.Fatalf("sweep-stamp refactoring failed: code=%d out=%s err=%s", code, st3Out, st3Err)
+	}
+	code, svPassJSON, svPassErr := runCLI(t, nil, "sweep-verify", "--repo", repo, "--home", home, "--json")
+	if code != 0 || !strings.Contains(svPassJSON, `"ok": true`) {
+		t.Fatalf("sweep-verify PASS --json failed: code=%d out=%s err=%s", code, svPassJSON, svPassErr)
+	}
+	code, svPassHuman, _ := runCLI(t, nil, "sweep-verify", "--repo", repo, "--home", home)
+	if code != 0 || !strings.Contains(svPassHuman, "PASS") {
+		t.Fatalf("sweep-verify PASS human failed: code=%d out=%s", code, svPassHuman)
+	}
+	code, cdPassOut, cdPassErr := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
+	if code != 0 || !strings.Contains(cdPassOut, `"ok": true`) {
+		t.Fatalf("check-delivery after stamping all passes failed: code=%d out=%s err=%s", code, cdPassOut, cdPassErr)
+	}
+
+	// 5. Exempt-only docs/findings.md commit -> sweep-verify and check-delivery STILL PASS!
+	writeFixtureFile(t, repo, "docs/findings.md", "# Findings\n\nAll passes clean.\n")
+	runGitFixture(t, repo, "add", "docs/findings.md")
+	runGitFixture(t, repo, "commit", "-m", "update exempt findings ledger")
+	code, svExemptOut, _ := runCLI(t, nil, "sweep-verify", "--repo", repo, "--home", home, "--json")
+	if code != 0 || !strings.Contains(svExemptOut, `"ok": true`) {
+		t.Fatalf("sweep-verify after exempt commit expected PASS, got code=%d out=%s", code, svExemptOut)
+	}
+	code, cdExemptOut, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
+	if code != 0 || !strings.Contains(cdExemptOut, `"ok": true`) {
+		t.Fatalf("check-delivery after exempt commit expected PASS, got code=%d out=%s", code, cdExemptOut)
+	}
+
+	// 6. 1-line post-sweep non-exempt code edit -> sweep-verify and check-delivery FAIL immediately!
+	writeFixtureFile(t, repo, "src/app.py", "def add(a: int, b: int) -> int:\n    return a + b + 1\n")
+	runGitFixture(t, repo, "add", "src/app.py")
+	runGitFixture(t, repo, "commit", "-m", "1-line post-sweep code edit")
+	code, svStaleOut, _ := runCLI(t, nil, "sweep-verify", "--repo", repo, "--home", home, "--json")
+	if code != 1 || !strings.Contains(svStaleOut, "no sweep receipt found") {
+		t.Fatalf("sweep-verify after 1-line edit expected FAIL, got code=%d out=%s", code, svStaleOut)
+	}
+	code, cdStaleOut, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
+	if code != 1 || !strings.Contains(cdStaleOut, `"sweep_receipt"`) || !strings.Contains(cdStaleOut, "no sweep receipt found") {
+		t.Fatalf("check-delivery after 1-line edit expected FAIL, got code=%d out=%s", code, cdStaleOut)
+	}
+
+	// 7. Usage and operational error exit codes.
+	if code, _, _ := runCLI(t, nil, "sweep-stamp", "--repo", repo); code != 2 {
+		t.Errorf("sweep-stamp missing --pass expected exit 2, got %d", code)
+	}
+	if code, _, _ := runCLI(t, nil, "sweep-stamp", "--repo", repo, repo, "--pass", "code-review"); code != 2 {
+		t.Errorf("sweep-stamp both --repo and positional repo expected exit 2, got %d", code)
+	}
+	code, badPassJSON, _ := runCLI(t, nil, "sweep-stamp", "--repo", repo, "--home", home, "--pass", "invalid-pass", "--json")
+	if code != 1 || !strings.Contains(badPassJSON, `"ok": false`) {
+		t.Errorf("sweep-stamp invalid pass expected exit 1 JSON error, got code=%d out=%s", code, badPassJSON)
 	}
 }

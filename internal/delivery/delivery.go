@@ -26,6 +26,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
 const (
@@ -119,6 +120,9 @@ type DeliveryOptions struct {
 
 	// SkipCI skips querying GitHub PR CI/status checks via `gh pr view`.
 	SkipCI bool
+
+	// SkipSweepVerify skips verifying the external sweep receipt for required review passes.
+	SkipSweepVerify bool
 
 	// AllowProtected downgrades modified bar.protected_files from FAIL to WARN.
 	AllowProtected bool
@@ -1696,6 +1700,82 @@ func runDeliveryBarAndDocGates(
 	return checkList, nil
 }
 
+func checkDeliverySweepReceipt(
+	root string,
+	cfg *config.Config,
+	effectiveBase string,
+	resolvedHome string,
+	env map[string]string,
+	platform string,
+	skipSweepVerify bool,
+) checks.CheckResult {
+	if skipSweepVerify {
+		return checks.CheckResult{
+			Name:   "sweep_receipt",
+			Status: checks.StatusPass,
+			Detail: "skipped via --skip-sweep-verify",
+		}
+	}
+	res, err := sweepreceipt.VerifyReceipt(root, sweepreceipt.VerifyOptions{
+		BaseRef:  effectiveBase,
+		HomeDir:  resolvedHome,
+		Config:   cfg,
+		Env:      env,
+		Platform: platform,
+	})
+	if err != nil {
+		return checks.CheckResult{
+			Name:   "sweep_receipt",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("unable to verify sweep receipt: %s", compactErrorText(err.Error(), 240)),
+		}
+	}
+	if res.OK {
+		if res.ZeroChangeExit {
+			return checks.CheckResult{
+				Name:   "sweep_receipt",
+				Status: checks.StatusPass,
+				Detail: "zero-change exit (no non-exempt files changed)",
+			}
+		}
+		return checks.CheckResult{
+			Name:   "sweep_receipt",
+			Status: checks.StatusPass,
+			Detail: fmt.Sprintf(
+				"verified %d required pass(es) (%s) for tree %s",
+				len(res.CompletedPasses),
+				strings.Join(prescreens.RedactStringSlice(res.CompletedPasses), ", "),
+				shortOID(res.NonExemptTreeHash),
+			),
+		}
+	}
+
+	var summary []string
+	if len(res.MissingPasses) > 0 {
+		summary = append(summary, "missing pass(es): "+strings.Join(prescreens.RedactStringSlice(res.MissingPasses), ", "))
+	}
+	if len(res.FailedPasses) > 0 {
+		summary = append(summary, "failed pass(es): "+strings.Join(prescreens.RedactStringSlice(res.FailedPasses), ", "))
+	}
+	redactedIssues := prescreens.RedactStringSlice(res.Issues)
+	var detail string
+	switch {
+	case len(summary) > 0 && len(redactedIssues) > 0:
+		detail = strings.Join(summary, "; ") + " \u2014 " + strings.Join(redactedIssues, "; ")
+	case len(redactedIssues) > 0:
+		detail = strings.Join(redactedIssues, "; ")
+	case len(summary) > 0:
+		detail = strings.Join(summary, "; ")
+	default:
+		detail = "sweep receipt verification failed"
+	}
+	return checks.CheckResult{
+		Name:   "sweep_receipt",
+		Status: checks.StatusFail,
+		Detail: prescreens.RedactSecretsInText(detail),
+	}
+}
+
 // CheckDelivery runs deterministic Step 6 pre-delivery gates for repoRoot in
 // exact canonical order across Project Mode, Global Mode, and Excluded Mode.
 func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (*DeliveryCheckReport, error) {
@@ -1799,6 +1879,17 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		opts.GhRunner,
 	)
 	checkList = append(checkList, ciCheck)
+
+	// 8. sweep_receipt (fail-closed verification of required review passes and Hard Ban #3)
+	checkList = append(checkList, checkDeliverySweepReceipt(
+		root,
+		cfg,
+		gitCtx.effectiveBase,
+		resolvedHome,
+		opts.Env,
+		opts.Platform,
+		opts.SkipSweepVerify,
+	))
 
 	return &DeliveryCheckReport{
 		OK:                !checks.HasFailures(checkList),

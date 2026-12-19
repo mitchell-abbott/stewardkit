@@ -2647,6 +2647,66 @@ func TestNitsJSONMarshalingNoEscapeAndNonNilSlices(t *testing.T) {
 	if strings.Contains(sAdd, `\u003c`) || strings.Contains(sAdd, `\u0026`) || strings.Contains(sAdd, tok) {
 		t.Fatalf("AddNitResult.MarshalJSON escaped or leaked secret: %s", sAdd)
 	}
+
+	// Nil-receiver RedactedCopy safety, map-key collision aggregation, and non-mutation.
+	var nilAdd *AddNitResult
+	if rc := nilAdd.RedactedCopy(); rc != (AddNitResult{}) {
+		t.Fatalf("(*AddNitResult)(nil).RedactedCopy() = %+v, want zero value", rc)
+	}
+	var nilArchive *ArchiveResult
+	nilArchiveCopy := nilArchive.RedactedCopy()
+	if nilArchiveCopy.FilesUpdated == nil || nilArchiveCopy.ArchiveFilesUpdated == nil || nilArchiveCopy.ByCategory == nil {
+		t.Fatalf("(*ArchiveResult)(nil).RedactedCopy() returned nil slice/map: %+v", nilArchiveCopy)
+	}
+	var nilSync *SyncGitHubResult
+	nilSyncCopy := nilSync.RedactedCopy()
+	if nilSyncCopy.LabelsEnsured == nil || nilSyncCopy.Created == nil || nilSyncCopy.Linked == nil ||
+		nilSyncCopy.Closed == nil || nilSyncCopy.StateMismatches == nil || nilSyncCopy.FilesUpdated == nil {
+		t.Fatalf("(*SyncGitHubResult)(nil).RedactedCopy() returned nil slice: %+v", nilSyncCopy)
+	}
+	var nilList *NitsListResult
+	nilListCopy := nilList.RedactedCopy()
+	if nilListCopy.ByCategory == nil || nilListCopy.Items == nil {
+		t.Fatalf("(*NitsListResult)(nil).RedactedCopy() returned nil map/slice: %+v", nilListCopy)
+	}
+
+	tok2 := "ghp_" + strings.Repeat("N2t5s3Cr", 4) + "QRST"
+	archOrig := ArchiveResult{
+		NitsDir: "docs/nits/" + tok,
+		ByCategory: map[string]int{
+			"cat-" + tok:  2,
+			"cat-" + tok2: 3,
+		},
+	}
+	archCopy := archOrig.RedactedCopy()
+	if got := archCopy.ByCategory["cat-ghp_***REDACTED***"]; got != 5 {
+		t.Fatalf("ArchiveResult.RedactedCopy() failed to aggregate colliding redacted keys: %+v", archCopy.ByCategory)
+	}
+	if _, ok := archOrig.ByCategory["cat-"+tok]; !ok {
+		t.Fatalf("ArchiveResult.RedactedCopy() mutated original map")
+	}
+
+	listOrig := NitsListResult{
+		NitsDir: "docs/nits/" + tok,
+		ByCategory: map[string]CategoryCount{
+			"cat-" + tok:  {Open: 1, Resolved: 2, Total: 3},
+			"cat-" + tok2: {Open: 4, Resolved: 1, Total: 5},
+		},
+		Items: []NitListItem{{
+			Category: "style",
+			Note:     "secret=" + tok,
+		}},
+	}
+	listCopy := listOrig.RedactedCopy()
+	if got := listCopy.ByCategory["cat-ghp_***REDACTED***"]; got != (CategoryCount{Open: 5, Resolved: 3, Total: 8}) {
+		t.Fatalf("NitsListResult.RedactedCopy() failed to aggregate colliding redacted keys: %+v", listCopy.ByCategory)
+	}
+	if strings.Contains(listCopy.Items[0].Note, tok) {
+		t.Fatalf("NitsListResult.RedactedCopy() failed to redact Items[0].Note: %q", listCopy.Items[0].Note)
+	}
+	if listOrig.Items[0].Note != "secret="+tok {
+		t.Fatalf("NitsListResult.RedactedCopy() mutated original Items slice")
+	}
 }
 
 func TestMalformedNitsRowsPreservedLosslesslyAcrossMutations(t *testing.T) {

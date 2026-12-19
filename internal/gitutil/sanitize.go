@@ -7,8 +7,9 @@ import (
 )
 
 // Linear-time RE2 patterns compiled once at package init (zero ReDoS risk).
-// Mirrors internal/prescreens/secrets.go so gitutil can sanitize subprocess
-// stderr without introducing an import cycle with internal/prescreens.
+// Single source of truth for PEM headers/footers, URL userinfo, and the 7
+// high-confidence provider token families, shared read-only with
+// internal/prescreens without introducing an import cycle.
 var (
 	gitURLUserinfoRE = regexp.MustCompile(
 		`([A-Za-z][A-Za-z0-9+.-]{0,31}://)([^\s/?#"'` + "`" + `<>]+)@([A-Za-z0-9.\[\]-])`,
@@ -42,19 +43,89 @@ var (
 	)
 )
 
-type gitTokenRule struct {
+// SecretTokenRule describes a compiled, linear-time RE2 provider token rule
+// with fast literal precheck needles and an O(1) trailing boundary predicate.
+// All fields are unexported so callers cannot mutate package-level rule state.
+type SecretTokenRule struct {
+	ruleID      string
+	summary     string
 	needles     []string
 	pattern     *regexp.Regexp
 	disallowedR func(byte) bool
 }
 
-func (r gitTokenRule) hasAnyNeedle(s string) bool {
+// RuleID returns the stable rule identifier for the provider token family.
+func (r SecretTokenRule) RuleID() string {
+	return r.ruleID
+}
+
+// Summary returns the human-readable finding summary for added-line matches.
+func (r SecretTokenRule) Summary() string {
+	return r.summary
+}
+
+// HasAnyNeedle reports whether text contains any literal precheck needle for r.
+func (r SecretTokenRule) HasAnyNeedle(text string) bool {
 	for _, needle := range r.needles {
-		if strings.Contains(s, needle) {
+		if strings.Contains(text, needle) {
 			return true
 		}
 	}
 	return false
+}
+
+// FindAllSubmatchIndex returns all RE2 submatch index pairs for r in text.
+func (r SecretTokenRule) FindAllSubmatchIndex(text string) [][]int {
+	if r.pattern == nil {
+		return nil
+	}
+	return r.pattern.FindAllStringSubmatchIndex(text, -1)
+}
+
+// RightBoundaryOK reports whether the byte immediately following bodyEnd in text
+// satisfies r's trailing boundary predicate.
+func (r SecretTokenRule) RightBoundaryOK(text string, bodyEnd int) bool {
+	if bodyEnd < 0 {
+		return false
+	}
+	if bodyEnd >= len(text) || r.disallowedR == nil {
+		return true
+	}
+	return !r.disallowedR(text[bodyEnd])
+}
+
+// PrivateKeyHeaderRE returns the compiled linear-time RE2 pattern matching PEM
+// private key headers. Shared read-only with internal/prescreens.
+func PrivateKeyHeaderRE() *regexp.Regexp {
+	return gitPrivateKeyHeaderRE
+}
+
+// PrivateKeyFooterRE returns the compiled linear-time RE2 pattern matching PEM
+// private key footers. Shared read-only with internal/prescreens.
+func PrivateKeyFooterRE() *regexp.Regexp {
+	return gitPrivateKeyFooterRE
+}
+
+// URLUserinfoRE returns the compiled linear-time RE2 pattern matching URL
+// userinfo credentials (scheme://userinfo@host) for subprocess error redaction.
+// Shared read-only with internal/prescreens.
+func URLUserinfoRE() *regexp.Regexp {
+	return gitURLUserinfoRE
+}
+
+// SecretTokenRules returns a defensive copy of the canonical 7-provider token
+// rules so callers can cache and iterate them without mutating package state.
+func SecretTokenRules() []SecretTokenRule {
+	out := make([]SecretTokenRule, len(gitTokenRules))
+	for i, rule := range gitTokenRules {
+		if len(rule.needles) > 0 {
+			needlesCopy := make([]string, len(rule.needles))
+			copy(needlesCopy, rule.needles)
+			rule.needles = needlesCopy
+		}
+		out[i] = rule
+	}
+	return out
 }
 
 func isASCIIAlnum(b byte) bool {
@@ -73,38 +144,52 @@ func isASCIIAlnumDashUnderscore(b byte) bool {
 	return isASCIIAlnum(b) || b == '-' || b == '_'
 }
 
-var gitTokenRules = []gitTokenRule{
+var gitTokenRules = []SecretTokenRule{
 	{
+		ruleID:      "github_token",
+		summary:     "Potential GitHub token detected in added line",
 		needles:     []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_"},
 		pattern:     gitGithubClassicTokenRE,
 		disallowedR: isASCIIAlnum,
 	},
 	{
+		ruleID:      "github_token",
+		summary:     "Potential GitHub fine-grained PAT detected in added line",
 		needles:     []string{"github_pat_"},
 		pattern:     gitGithubPatTokenRE,
 		disallowedR: isASCIIAlnumOrUnderscore,
 	},
 	{
+		ruleID:      "pypi_token",
+		summary:     "Potential PyPI API token detected in added line",
 		needles:     []string{"pypi-"},
 		pattern:     gitPyPITokenRE,
 		disallowedR: isASCIIAlnumDashUnderscore,
 	},
 	{
+		ruleID:      "aws_access_key",
+		summary:     "Potential AWS access key ID detected in added line",
 		needles:     []string{"AKIA", "ASIA"},
 		pattern:     gitAWSAccessKeyRE,
 		disallowedR: isASCIIAlnum,
 	},
 	{
+		ruleID:      "slack_token",
+		summary:     "Potential Slack token detected in added line",
 		needles:     []string{"xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"},
 		pattern:     gitSlackTokenRE,
 		disallowedR: isASCIIAlnumDash,
 	},
 	{
+		ruleID:      "stripe_live_key",
+		summary:     "Potential Stripe live API key detected in added line",
 		needles:     []string{"k_live_"},
 		pattern:     gitStripeLiveKeyRE,
 		disallowedR: isASCIIAlnum,
 	},
 	{
+		ruleID:      "ai_provider_key",
+		summary:     "Potential AI provider API key detected in added line",
 		needles:     []string{"sk-ant-api", "sk-proj-"},
 		pattern:     gitAIProviderKeyRE,
 		disallowedR: isASCIIAlnumDashUnderscore,
@@ -430,10 +515,10 @@ func redactGitPEMBlocks(text string) string {
 
 func redactGitTokens(text string) string {
 	for _, rule := range gitTokenRules {
-		if !rule.hasAnyNeedle(text) {
+		if !rule.HasAnyNeedle(text) {
 			continue
 		}
-		matches := rule.pattern.FindAllStringSubmatchIndex(text, -1)
+		matches := rule.FindAllSubmatchIndex(text)
 		if len(matches) == 0 {
 			continue
 		}
@@ -443,7 +528,7 @@ func redactGitTokens(text string) string {
 		for _, m := range matches {
 			prefixStart, prefixEnd := m[2], m[3]
 			bodyEnd := m[5]
-			if bodyEnd < len(text) && rule.disallowedR != nil && rule.disallowedR(text[bodyEnd]) {
+			if !rule.RightBoundaryOK(text, bodyEnd) {
 				continue
 			}
 			if IsPlaceholderTokenBody(text[prefixEnd:bodyEnd]) {
