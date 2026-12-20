@@ -40,6 +40,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestCheckBarDedupPrescreenAdvisoryAndConfig`: Verifies that `dedup_prescreen` emits an advisory warning without failing `check-bar`, skips cleanly when `simplify.dedup_prescreen` is disabled, and is omitted when `--no-prescreens` is active.
 - `TestCheckIntentPropagationTeamDirectoryMode`: Verifies `intent_propagation` in team directory-mode layouts (`docs.intent` and `docs.how_it_works` configured as directories), confirming descendant edits trigger propagation checks, companion directory updates satisfy propagation without self-satisfaction when `docs.how_it_works` encloses `docs.intent`, and symlinked target directories are rejected inside `os.Root`.
 - `TestCheckBarReportJSONNoEscapeAndRedaction`: Verifies that `CheckBarReport` and nested violation JSON marshaling disables HTML escaping, guarantees non-nil empty arrays, and unconditionally redacts embedded secrets across report fields without mutating the caller struct.
+- `TestCheckBarWave4AGates`: Verifies `check-bar` enforcement of `git_hygiene` and `--staged` index-only scoping, `global_zero_footprint` detection in Global Mode, `unconfirmed_intent` advisory warnings, diff-added non-exempt Markdown scanning in `no_test_figures_in_docs`, and `real_cases_only` provenance checks.
 
 ### internal/checks/checks_test.go
 
@@ -199,6 +200,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestDeliveryAndCleanupJSONMarshalingNoEscapeAndNonNilSlices`: Verifies that `DeliveryCheckReport`, `DeliveryJSONPayload`, and `CleanupReport` JSON marshaling disables HTML escaping, emits non-nil empty arrays for zero-value slices, and redacts embedded secrets without mutating caller structs.
 - `TestCheckDeliveryExplicitNullOrEmptyHeadRefOidFailsClosed`: Verifies that `check-delivery` `ci_checks` fails closed when `gh pr view` returns an explicit JSON `null`, empty, or whitespace-only `headRefOid`.
 - `TestCheckDeliverySweepReceiptFailClosed`: Verifies that `CheckDelivery` enforces the `sweep_receipt` gate fail-closed when no receipt exists, when a required pass such as `refactoring` is omitted, when triage reuses a reviewer agent identifier in violation of independent triage rules, and after a post-sweep non-exempt code edit, while passing cleanly once all required passes are stamped and remaining valid across exempt-only ledger commits.
+- `TestCheckDeliveryWave4AAheadFFOnlyAndEphemeralArtifacts`: Verifies `check-delivery` pre-delivery checks for `ahead_of_base` divergence detection, `ff_only_possible` fast-forward merge feasibility, and `ephemeral_artifacts` leftover scratch and cache detection.
 
 ### internal/detect/detect_test.go
 
@@ -251,6 +253,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestCompleteBranchUpsertAndClearActive`: Verifies that `CompleteBranch` upserts an existing unmerged `Completed Branches` row for the same branch in place across placeholder merge markers rather than duplicating rows, and clears non-dropped active branch rows under `--clear-active` while preserving all `Dropped` rows and reasons.
 - `TestFindingsJSONMarshalingNoEscapeAndNonNilSlices`: Verifies that `FindingsListResult`, `FindingItem`, and `FindingsActionResult` JSON marshaling disables HTML escaping, emits non-nil empty arrays, and redacts embedded secrets without mutating caller values.
 - `TestClearActiveBranchRowsLinearTimeManyTables`: Verifies that `clearActiveBranchRows` splices across large numbers of active findings tables in linear time while preserving all `Dropped` rows and reasons.
+- `TestFindingsHygieneIntegrityAndNonConvergence`: Verifies findings ledger structural-integrity detection (duplicate IDs, unknown statuses, malformed rows, mixed active branches, deleted committed dropped rows versus archived rollover, and completion-stamp enforcement unless `--force` is passed), consecutive-round same-file non-convergence warnings, and config-matrix behavior across `light`, Excluded, Global chat, and Global external modes with JSON envelope parity.
 
 ### internal/fsutil/exec_resolve_test.go
 
@@ -557,6 +560,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestPrepareSweepSimplifyDiffScopeAndBaseline`: Verifies `PrepareSweep` and `PrepareBaselineSweep` simplification modes across explicit diff, `--scope`, and `--baseline` scopes as well as automatic `simplify.auto_sweep` triggering (candidate-bearing diffs, clean diffs, disabled profiles and overrides, and explicit `--simplify` overrides)—including `owner_checkin_required` semantics, `## Simplification Trigger`, all simplification detector sections and lossless guardrails in rendered bundles, `refactoring` and `triage` specialist routing, unconditional secret redaction and heading-injection neutralization across Markdown and JSON payloads, fail-closed flag and scope validation, and Excluded Mode rejection.
 - `TestSweepPrepMarshalJSONRedactsSecretsWithoutMutation`: Verifies that `sweepprep` JSON marshalers disable HTML escaping, emit non-nil empty slices, and redact embedded secrets across reports and nested structs without mutating caller values.
 - `TestSweepPrepRequiredReviewPassesAndPendingReceipt`: Verifies that `PrepareSweep` computes `non_exempt_tree_hash` and `required_review_passes` (including `security-audit`, `refactoring`, and `triage`) against the merge-base even when the base branch advances, renders `## Required Review Passes` before `## Pre-Sweep Verification`, avoids writing a pending receipt while the working tree is dirty, records external pending receipts on clean initial and `--prev-sha` follow-up sweeps, surfaces failed pending-receipt persistence explicitly in bundle rendering, and emits the fields in JSON output.
+- `TestPrepareSweepWave4AGates`: Verifies `sweep-prep` enforcement of `working_tree` and `branch_target` failure defaults alongside `--allow-dirty` downgrading (never bypassing `--freeze`), folded `global_zero_footprint`, `unconfirmed_intent`, `real_cases_only`, and `findings_hygiene` checks, consecutive-round same-file `non_convergence` warnings, and pause exit signaling when specialist review pause is required.
 
 ### internal/sweepreceipt/freeze_test.go
 

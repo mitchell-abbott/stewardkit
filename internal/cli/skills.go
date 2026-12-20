@@ -159,8 +159,15 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 					return a.emitError("skills match", err, common.asJSON)
 				}
 
+				var pauseExitErr error
+				if routing.PauseRequired && strings.ToLower(strings.TrimSpace(routing.OrchestrationMode)) != "single-agent" {
+					pauseExitErr = &exitError{code: ExitCodePauseRequired, reported: true}
+				}
 				if common.asJSON {
-					return a.emitCommandJSON("skills match", skills.ToDiffMatchJSONPayload(effectiveLimit, changedPaths, routing, inventory))
+					if err := a.emitCommandJSON("skills match", skills.ToDiffMatchJSONPayload(effectiveLimit, changedPaths, routing, inventory)); err != nil {
+						return err
+					}
+					return pauseExitErr
 				}
 
 				tailorByDomain := make(map[string]skills.TailorRequiredDomain, len(routing.TailorRequiredDomains))
@@ -274,7 +281,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 				}
 				rows = appendSkillWarningRows(rows, inventory.Warnings)
 				printTable(a.Stdout, rows)
-				return nil
+				return pauseExitErr
 			}
 
 			inventory, err := skills.DiscoverSkills(cmd.Context(), skills.DiscoverOptions{

@@ -303,6 +303,7 @@ type SweepOptions struct {
 	DiskUsageFn       doctor.DiskUsageFunc
 	PrevSHA           *string
 	AllowProtected    bool
+	AllowDirty        bool
 	GrepPatterns      []string
 	AutoRefs          *bool
 	IncludeSkills     *bool
@@ -1013,6 +1014,8 @@ func runPreSweepChecks(
 		dirty,
 		dirtyFiles,
 		allowProtected,
+		false,
+		"",
 		diskUsageFn,
 		baselineMode,
 		explicitBaseRef,
@@ -1029,12 +1032,14 @@ func runPreSweepChecksWithResolvedGit(
 	dirty bool,
 	dirtyFiles []string,
 	allowProtected bool,
+	allowDirty bool,
+	homeDir string,
 	diskUsageFn doctor.DiskUsageFunc,
 	baselineMode bool,
 	explicitBaseRef *string,
 	resolvedGitIn *checkbar.ResolvedGitInput,
 ) ([]checks.CheckResult, error) {
-	results := make([]checks.CheckResult, 0, 11)
+	results := make([]checks.CheckResult, 0, 16)
 	results = append(results, doctor.CheckDiskSpaceWithOptions(repoRoot, cfg, nil, diskUsageFn))
 
 	syncDocChecks, err := checkbar.RunRepoSyncAndDocChecks(ctx, repoRoot, cfg, config.LoadOptions{})
@@ -1046,8 +1051,14 @@ func runPreSweepChecksWithResolvedGit(
 	results = append(results, doctor.CheckGitHygiene(ctx, repoRoot, cfg))
 
 	var protBaseRef *string
+	gateBaseRef := effectiveBase
 	if baselineMode {
 		protBaseRef = explicitBaseRef
+		if explicitBaseRef != nil {
+			gateBaseRef = *explicitBaseRef
+		} else {
+			gateBaseRef = ""
+		}
 	} else {
 		b := effectiveBase
 		protBaseRef = &b
@@ -1058,17 +1069,54 @@ func runPreSweepChecksWithResolvedGit(
 	}
 	results = append(results, barChecks...)
 
+	results = append(results, checkbar.CheckGlobalZeroFootprint(ctx, repoRoot, cfg, gateBaseRef, false))
+	results = append(results, checkbar.CheckUnconfirmedIntent(repoRoot, cfg, false))
+	results = append(results, checkbar.CheckRealCasesOnlyProvenance(ctx, repoRoot, cfg, gateBaseRef, false))
+
+	hygRep, hygErr := findings.CheckFindingsHygiene(ctx, repoRoot, findings.HygieneOptions{
+		BaseRef:          gateBaseRef,
+		Branch:           branch,
+		RequireZeroOpen:  false,
+		RequireCompleted: false,
+		HomeDir:          homeDir,
+		Config:           cfg,
+	})
+	if hygErr != nil {
+		results = append(results, checks.CheckResult{
+			Name:   "findings_hygiene",
+			Status: checks.StatusFail,
+			Detail: prescreens.SanitizeSubprocessErrorText(hygErr.Error()),
+		})
+	} else {
+		results = append(results, hygRep.Check)
+		if hygRep.NonConvergenceCheck != nil {
+			results = append(results, *hygRep.NonConvergenceCheck)
+		}
+	}
+
 	if !dirty {
 		results = append(results, checks.CheckResult{
 			Name:   "working_tree",
 			Status: checks.StatusPass,
 			Detail: "working tree is clean",
 		})
-	} else {
+	} else if baselineMode {
 		results = append(results, checks.CheckResult{
 			Name:   "working_tree",
 			Status: checks.StatusWarn,
 			Detail: fmt.Sprintf("%d uncommitted/untracked path(s) \u2014 checkpoint-commit before freezing review", len(dirtyFiles)),
+		})
+	} else if allowDirty {
+		results = append(results, checks.CheckResult{
+			Name:   "working_tree",
+			Status: checks.StatusWarn,
+			Detail: fmt.Sprintf("%d uncommitted/untracked path(s) (allowed via --allow-dirty preview; commit a checkpoint before freezing review)", len(dirtyFiles)),
+		})
+	} else {
+		results = append(results, checks.CheckResult{
+			Name:   "working_tree",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("uncommitted changes present (%d path(s)); commit a checkpoint first or pass --allow-dirty for preview", len(dirtyFiles)),
 		})
 	}
 
@@ -1090,8 +1138,8 @@ func runPreSweepChecksWithResolvedGit(
 		if branch != "HEAD" && (branch == normalizedBase || branch == cfg.Git.DefaultBranch) {
 			results = append(results, checks.CheckResult{
 				Name:   "branch_target",
-				Status: checks.StatusWarn,
-				Detail: fmt.Sprintf("currently on base/default branch '%s' \u2014 work on a feature branch", branch),
+				Status: checks.StatusFail,
+				Detail: fmt.Sprintf("on default/base branch '%s'; switch to a feature branch before sweeping", branch),
 			})
 		} else {
 			branchLabel := fmt.Sprintf("feature branch '%s'", branch)
@@ -2533,6 +2581,8 @@ func runSweepPreChecksAndTests(
 			gitState.dirty,
 			gitState.dirtyFiles,
 			opts.AllowProtected,
+			opts.AllowDirty,
+			opts.HomeDir,
 			opts.DiskUsageFn,
 			false,
 			nil,

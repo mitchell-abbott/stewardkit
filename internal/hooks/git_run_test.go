@@ -492,23 +492,25 @@ func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
 	writeTestFile(t, filepath.Join(repo, "wave.go"), "package main\nfunc wave() {}\n", 0o644)
 	runTestGit(t, repo, "add", "wave.go")
 
-	// 1. pre-commit without STEWARDKIT_BASE_REF diffs main...HEAD -> fails check_bar (protected_files).
+	// 1. pre-commit uses StagedOnly: true (SYS-02): ignores prior-branch committed docs/intent.md
+	// AND unstaged working-tree edits to docs/intent.md when only wave.go is staged.
+	writeTestFile(t, filepath.Join(repo, "docs", "intent.md"), "# Intent\n\nUnstaged dirty edit ignored by pre-commit --staged.\n", 0o644)
 	resDefaultPre, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: baseEnv})
-	if err != nil || !resDefaultPre.Blocked {
-		t.Fatalf("pre-commit without STEWARDKIT_BASE_REF expected block, got (%+v, %v)", resDefaultPre, err)
+	if err != nil || resDefaultPre.Blocked || !resDefaultPre.OK {
+		t.Fatalf("pre-commit (--staged) with unstaged docs/intent.md expected pass, got (%+v, %v)", resDefaultPre, err)
 	}
-	if c := findHookCheck(t, resDefaultPre.Checks, "check_bar"); c.Status != checks.StatusFail || !strings.Contains(c.Detail, "protected_files") {
-		t.Errorf("pre-commit without STEWARDKIT_BASE_REF check_bar = %+v, want protected_files FAIL", c)
+	if c := findHookCheck(t, resDefaultPre.Checks, "check_bar"); c.Status != checks.StatusPass {
+		t.Errorf("pre-commit (--staged) check_bar = %+v, want PASS", c)
 	}
 
-	// With STEWARDKIT_BASE_REF=release/next, pre-commit passes cleanly.
+	// With STEWARDKIT_BASE_REF=release/next, pre-commit also passes cleanly.
 	envRelease := cloneEnv(map[string]string{"STEWARDKIT_BASE_REF": "release/next"})
 	resReleasePre, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: envRelease})
 	if err != nil || resReleasePre.Blocked || !resReleasePre.OK {
 		t.Fatalf("pre-commit with STEWARDKIT_BASE_REF=release/next expected pass, got (%+v, %v)", resReleasePre, err)
 	}
 
-	// 2. pre-commit with STEWARDKIT_BASE_REF=release/next STILL blocks a new unapproved staged edit to docs/intent.md.
+	// 2. Staging docs/intent.md STILL blocks pre-commit (both protected_files and check_bar).
 	writeTestFile(t, filepath.Join(repo, "docs", "intent.md"), "# Intent\n\nUnapproved edit on feat/wave.\n", 0o644)
 	runTestGit(t, repo, "add", "docs/intent.md")
 	resUnapprovedIntent, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: envRelease})
@@ -517,6 +519,9 @@ func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
 	}
 	if c := findHookCheck(t, resUnapprovedIntent.Checks, "protected_files"); c.Status != checks.StatusFail {
 		t.Errorf("protected_files on new staged docs/intent.md = %+v, want FAIL", c)
+	}
+	if c := findHookCheck(t, resUnapprovedIntent.Checks, "check_bar"); c.Status != checks.StatusFail || !strings.Contains(c.Detail, "protected_files") {
+		t.Errorf("check_bar on new staged docs/intent.md = %+v, want protected_files FAIL", c)
 	}
 	runTestGit(t, repo, "checkout", "HEAD", "--", "docs/intent.md")
 
@@ -536,7 +541,18 @@ func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
 	}
 	runTestGit(t, repo, "checkout", "feat/wave")
 
-	// 4. pre-push with STEWARDKIT_BASE_REF=release/next verifies sweep receipt stamped for --base release/next
+	// 4. pre-push uses StagedOnly: false (full committed diffBase..HEAD):
+	// without STEWARDKIT_BASE_REF, pre-push diffs main..HEAD -> fails check_bar (protected_files).
+	pushFeatStdin := "refs/heads/feat/wave " + featSHA + " refs/heads/feat/wave " + zeroOID + "\n"
+	resPushDefaultBase, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(pushFeatStdin), GitHookOptions{HomeDir: home, Env: baseEnv})
+	if err != nil || !resPushDefaultBase.Blocked {
+		t.Fatalf("pre-push without STEWARDKIT_BASE_REF expected block on main..HEAD, got (%+v, %v)", resPushDefaultBase, err)
+	}
+	if c := findHookCheck(t, resPushDefaultBase.Checks, "check_bar"); c.Status != checks.StatusFail || !strings.Contains(c.Detail, "protected_files") {
+		t.Errorf("pre-push without STEWARDKIT_BASE_REF check_bar = %+v, want protected_files FAIL", c)
+	}
+
+	// With STEWARDKIT_BASE_REF=release/next, pre-push verifies sweep receipt stamped for --base release/next
 	// AND still blocks direct push to refs/heads/main (default_branch_push).
 	cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: envRelease})
 	if err != nil {
@@ -544,7 +560,6 @@ func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
 	}
 	stampCleanFeatureReceiptForBase(t, ctx, repo, home, envRelease, cfg, "release/next", featSHA)
 
-	pushFeatStdin := "refs/heads/feat/wave " + featSHA + " refs/heads/feat/wave " + zeroOID + "\n"
 	resPushOK, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(pushFeatStdin), GitHookOptions{HomeDir: home, Env: envRelease})
 	if err != nil || resPushOK.Blocked || !resPushOK.OK {
 		t.Fatalf("pre-push with STEWARDKIT_BASE_REF=release/next expected pass, got (%+v, %v)", resPushOK, err)

@@ -222,6 +222,7 @@ func TestRunDoctorPassesHealthyRepoAndJSONPayload(t *testing.T) {
 		"git_hygiene",
 		"tests_parity",
 		"nits_hygiene",
+		"findings_hygiene",
 	}
 	if len(report.Checks) != len(wantChecks) {
 		t.Fatalf("got %d checks (%+v), want %d (%v)", len(report.Checks), report.Checks, len(wantChecks), wantChecks)
@@ -1235,6 +1236,129 @@ func TestCheckRepoSyncCheckTestsParityCheckDocReadersAndNitsHygiene(t *testing.T
 		}
 		if nh := findCheck(t, repArchFile.Checks, "nits_hygiene"); nh.Status != checks.StatusFail || !strings.Contains(nh.Detail, "not a directory") {
 			t.Errorf("expected non-dir archive FAIL, got %+v", nh)
+		}
+	})
+
+	t.Run("findings_hygiene", func(t *testing.T) {
+		t.Parallel()
+		kit, home, repo := setupHealthyRepo(t, true, false)
+
+		// 1. Valid findings ledger passes.
+		validFindings := `# Findings & Sweep Log
+
+## Current Branch Overview
+
+| Branch | Started (UTC) | Status | Next Gate |
+| --- | --- | --- | --- |
+| ` + "`feat/demo`" + ` | 2026-12-20 00:00 UTC | In progress | Sweep |
+
+## Active Branch Steps & Kept Findings
+
+| ID | Triage | Bar | Status | Summary |
+| --- | --- | --- | --- | --- |
+| F-1 | Kept | Bug | Fixed | Resolved bug. |
+| F-2 | Dropped | — | Dropped | Out of bar: style nit. |
+`
+		mustWriteFile(t, filepath.Join(repo, "docs", "findings.md"), validFindings)
+		repPass, err := RunDoctor(context.Background(), repo, DoctorOptions{
+			HomeDir:                 home,
+			KitRoot:                 kit,
+			AllowMissingSpecialists: true,
+			DiskUsageFn:             ampleDisk,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fh := findCheck(t, repPass.Checks, "findings_hygiene"); fh.Status != checks.StatusPass {
+			t.Errorf("valid findings_hygiene = %+v, want PASS", fh)
+		}
+
+		// 2. Duplicate ID, unknown status, missing drop reason, and malformed row all fail.
+		badFindings := `# Findings & Sweep Log
+
+## Current Branch Overview
+
+| Branch | Started (UTC) | Status | Next Gate |
+| --- | --- | --- | --- |
+| ` + "`feat/demo`" + ` | 2026-12-20 00:00 UTC | In progress | Sweep |
+
+## Active Branch Steps & Kept Findings
+
+| ID | Triage | Bar | Status | Summary |
+| --- | --- | --- | --- | --- |
+| F-1 | Kept | Bug | BogusStatus | Unknown status. |
+| F-1 | Dropped | — | Dropped | — |
+| broken malformed row
+`
+		mustWriteFile(t, filepath.Join(repo, "docs", "findings.md"), badFindings)
+		repFail, err := RunDoctor(context.Background(), repo, DoctorOptions{
+			HomeDir:                 home,
+			KitRoot:                 kit,
+			AllowMissingSpecialists: true,
+			DiskUsageFn:             ampleDisk,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fhFail := findCheck(t, repFail.Checks, "findings_hygiene")
+		if fhFail.Status != checks.StatusFail {
+			t.Fatalf("expected findings_hygiene FAIL, got %+v", fhFail)
+		}
+		for _, wantSub := range []string{"duplicate finding ID", "unrecognized finding status", "dropped findings missing reason", "malformed findings table row"} {
+			if !strings.Contains(fhFail.Detail, wantSub) {
+				t.Errorf("expected findings_hygiene detail to mention %q, got %q", wantSub, fhFail.Detail)
+			}
+		}
+
+		// 3. Light profile skips cleanly.
+		lightRepo := t.TempDir()
+		if _, err := installer.InitRepo(context.Background(), lightRepo, installer.InitOptions{
+			Profile: strPtr("light"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mustWriteFile(t, filepath.Join(lightRepo, "docs", "findings.md"), badFindings)
+		repLight, err := RunDoctor(context.Background(), lightRepo, DoctorOptions{
+			HomeDir:     home,
+			KitRoot:     kit,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fh := findCheck(t, repLight.Checks, "findings_hygiene"); fh.Status != checks.StatusPass || !strings.Contains(fh.Detail, "light") {
+			t.Errorf("light findings_hygiene = %+v, want PASS skipped in light profile", fh)
+		}
+
+		// 4. Global chat mode skips cleanly.
+		globalRepo := t.TempDir()
+		repGlobal, err := RunDoctor(context.Background(), globalRepo, DoctorOptions{
+			HomeDir:     home,
+			KitRoot:     kit,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fh := findCheck(t, repGlobal.Checks, "findings_hygiene"); fh.Status != checks.StatusPass || !strings.Contains(fh.Detail, "global chat") {
+			t.Errorf("global chat findings_hygiene = %+v, want PASS global chat mode", fh)
+		}
+
+		// 5. Excluded mode skips cleanly.
+		exclHome := t.TempDir()
+		exclRepo := t.TempDir()
+		userCfgDir := filepath.Join(exclHome, ".config", "stewardkit")
+		mustWriteFile(t, filepath.Join(userCfgDir, "config.toml"), fmt.Sprintf("[stewardkit.projectless]\nexclude_paths = [%q]\n", filepath.ToSlash(exclRepo)))
+		repExcl, err := RunDoctor(context.Background(), exclRepo, DoctorOptions{
+			HomeDir:     exclHome,
+			KitRoot:     kit,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fh := findCheck(t, repExcl.Checks, "findings_hygiene"); fh.Status != checks.StatusPass || !strings.Contains(fh.Detail, "excluded") {
+			t.Errorf("excluded findings_hygiene = %+v, want PASS excluded", fh)
 		}
 	})
 

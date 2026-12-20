@@ -28,6 +28,7 @@ import (
 	stewardkit "github.com/mitchell-abbott/stewardkit"
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
@@ -2772,6 +2773,9 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 	if effectiveCfg.Mode == config.ModeProject && sharedConfigError == "" && effectiveCfg.Docs.NitsDir != "" {
 		results = append(results, checkNitsHygiene(ctx, root, effectiveCfg))
 	}
+	if sharedConfigError == "" {
+		results = append(results, checkFindingsHygiene(ctx, root, effectiveCfg, opts))
+	}
 
 	return &DoctorReport{
 		OK:                !checks.HasFailures(results),
@@ -2784,6 +2788,25 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 }
 
 // --- Filesystem and formatting helpers ---
+
+func checkFindingsHygiene(ctx context.Context, root string, cfg *config.Config, opts DoctorOptions) checks.CheckResult {
+	rep, err := findings.CheckFindingsHygiene(ctx, root, findings.HygieneOptions{
+		RequireZeroOpen:  false,
+		RequireCompleted: false,
+		HomeDir:          opts.HomeDir,
+		Config:           cfg,
+		Env:              opts.Env,
+		Platform:         opts.Platform,
+	})
+	if err != nil {
+		return checks.CheckResult{
+			Name:   "findings_hygiene",
+			Status: checks.StatusFail,
+			Detail: prescreens.RedactSecretsInText(err.Error()),
+		}
+	}
+	return rep.Check
+}
 
 func isDirSafe(p string) bool {
 	if _, err := fsutil.ResolvePathStrictCycles(p); err != nil {

@@ -281,6 +281,7 @@ func runCheckBarHookCheck(
 	explicitBaseSet bool,
 	hasHead bool,
 	allowProtected bool,
+	stagedOnly bool,
 	homeDir string,
 ) checks.CheckResult {
 	if !hasHead {
@@ -309,6 +310,7 @@ func runCheckBarHookCheck(
 	barRep, err := checkbar.RunCheckBar(ctx, resolvedRepo, checkbar.Options{
 		BaseRef:                basePtr,
 		AllowProtected:         allowProtected,
+		StagedOnly:             stagedOnly,
 		IncludePrescreens:      checkbar.Bool(true),
 		SkipAdvisoryPrescreens: true,
 		SkipDocReaders:         true,
@@ -668,7 +670,7 @@ func runPreCommitHook(
 	results = append(results, checkPreCommitProtectedFiles(stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, allowProtected, opts.Platform, cfg))
 	results = append(results, checkPreCommitSecretScan(ctx, gitTop, repoSubpath))
 	results = append(results, checkPreCommitRepoSync(ctx, resolvedRepo, stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, opts.Platform, cfg))
-	results = append(results, runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, diffBase, explicitBaseSet, hasHead, allowProtected, opts.HomeDir))
+	results = append(results, runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, diffBase, explicitBaseSet, hasHead, allowProtected, true, opts.HomeDir))
 	results = append(results, runTestsParityHookCheck(resolvedRepo, cfg))
 	return results
 }
@@ -1108,7 +1110,7 @@ func runPrePushHook(
 			Detail: fmt.Sprintf("base ref %q cannot match pushed branch ref", prescreens.RedactSecretsInText(diffBase)),
 		}
 	} else {
-		barCheck = runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, diffBase, explicitBaseSet, hasHead, allowProtected, opts.HomeDir)
+		barCheck = runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, diffBase, explicitBaseSet, hasHead, allowProtected, false, opts.HomeDir)
 	}
 
 	results := make([]checks.CheckResult, 0, 5)

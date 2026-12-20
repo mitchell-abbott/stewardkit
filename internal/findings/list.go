@@ -3,8 +3,13 @@ package findings
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -13,6 +18,36 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+)
+
+var (
+	findingRoundIDRE = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])R([0-9]+)(?:[-_]|$)`)
+	fileLineSuffixRE = regexp.MustCompile(`:[0-9]+(?:[:-][0-9]+)*$`)
+	fileHashLineRE   = regexp.MustCompile(`#L[0-9]+(?:-L?[0-9]+)?$`)
+
+	knownSummaryFileExts = map[string]bool{
+		".go": true, ".py": true, ".js": true, ".jsx": true, ".mjs": true, ".cjs": true,
+		".ts": true, ".tsx": true, ".mts": true, ".cts": true, ".rs": true, ".java": true,
+		".kt": true, ".kts": true, ".rb": true, ".php": true, ".cs": true, ".cpp": true,
+		".cc": true, ".cxx": true, ".c": true, ".h": true, ".hpp": true, ".hh": true,
+		".swift": true, ".dart": true, ".scala": true, ".ex": true, ".exs": true,
+		".sh": true, ".bash": true, ".zsh": true, ".ps1": true, ".psm1": true,
+		".sql": true, ".lua": true, ".r": true, ".gd": true, ".zig": true, ".nim": true,
+		".clj": true, ".cljs": true, ".hs": true, ".ml": true, ".mli": true,
+		".erl": true, ".hrl": true, ".pl": true, ".pm": true, ".md": true,
+		".toml": true, ".yaml": true, ".yml": true, ".json": true, ".jsonc": true,
+		".xml": true, ".html": true, ".htm": true, ".css": true, ".scss": true,
+		".less": true, ".proto": true, ".graphql": true, ".gql": true, ".tf": true,
+		".tfvars": true, ".hcl": true, ".dockerfile": true, ".mk": true, ".cmake": true,
+		".gradle": true, ".mod": true, ".sum": true, ".txt": true, ".ini": true,
+		".cfg": true, ".conf": true, ".env": true, ".svg": true, ".csv": true,
+	}
+
+	knownSummaryFileNames = map[string]bool{
+		"Makefile": true, "Dockerfile": true, "Containerfile": true, "Justfile": true,
+		"Procfile": true, "Gemfile": true, "Rakefile": true, "Vagrantfile": true,
+		"Jenkinsfile": true, "Brewfile": true, "CODEOWNERS": true, "LICENSE": true,
+	}
 )
 
 // ListOptions configures ListFindings.
@@ -51,39 +86,83 @@ func (f FindingItem) MarshalJSON() ([]byte, error) {
 	return prescreens.MarshalJSONNoEscape(alias(f.RedactedCopy()))
 }
 
+// NonConvergenceWarning records a file appearing in non-dropped Bar findings
+// across 3 or more consecutive review rounds.
+type NonConvergenceWarning struct {
+	File       string   `json:"file"`
+	Rounds     []int    `json:"rounds"`
+	FindingIDs []string `json:"finding_ids"`
+	Detail     string   `json:"detail"`
+}
+
+// RedactedCopy returns a deep, non-mutating copy of NonConvergenceWarning with
+// non-nil slices and defense-in-depth secret redaction.
+func (w NonConvergenceWarning) RedactedCopy() NonConvergenceWarning {
+	rounds := make([]int, len(w.Rounds))
+	copy(rounds, w.Rounds)
+	return NonConvergenceWarning{
+		File:       prescreens.RedactSecretsInText(w.File),
+		Rounds:     rounds,
+		FindingIDs: prescreens.RedactStringSlice(w.FindingIDs),
+		Detail:     prescreens.RedactSecretsInText(w.Detail),
+	}
+}
+
+// MarshalJSON guarantees non-nil slice serialization ([] instead of null),
+// defense-in-depth secret redaction, and SetEscapeHTML(false).
+func (w NonConvergenceWarning) MarshalJSON() ([]byte, error) {
+	type alias NonConvergenceWarning
+	return prescreens.MarshalJSONNoEscape(alias(w.RedactedCopy()))
+}
+
 // FindingsListResult is the structured result returned by ListFindings.
 type FindingsListResult struct {
-	Mode                      string        `json:"mode"`
-	StateMode                 string        `json:"state_mode"`
-	StorageMode               string        `json:"storage_mode"`
-	File                      string        `json:"file"`
-	Branch                    string        `json:"branch"`
-	Exists                    bool          `json:"exists"`
-	StatusFilter              string        `json:"status_filter"`
-	TotalCount                int           `json:"total_count"`
-	OpenCount                 int           `json:"open_count"`
-	ClosedCount               int           `json:"closed_count"`
-	DroppedCount              int           `json:"dropped_count"`
-	OpenFollowupCount         int           `json:"open_followup_count"`
-	MaxFollowupsBeforeCheckin int           `json:"max_followups_before_checkin"`
-	FollowupCheckinRequired   bool          `json:"followup_checkin_required"`
-	MissingDropReasons        []string      `json:"missing_drop_reasons"`
-	Items                     []FindingItem `json:"items"`
+	Mode                      string                  `json:"mode"`
+	StateMode                 string                  `json:"state_mode"`
+	StorageMode               string                  `json:"storage_mode"`
+	File                      string                  `json:"file"`
+	Branch                    string                  `json:"branch"`
+	Exists                    bool                    `json:"exists"`
+	StatusFilter              string                  `json:"status_filter"`
+	TotalCount                int                     `json:"total_count"`
+	OpenCount                 int                     `json:"open_count"`
+	ClosedCount               int                     `json:"closed_count"`
+	DroppedCount              int                     `json:"dropped_count"`
+	OpenFollowupCount         int                     `json:"open_followup_count"`
+	MaxFollowupsBeforeCheckin int                     `json:"max_followups_before_checkin"`
+	FollowupCheckinRequired   bool                    `json:"followup_checkin_required"`
+	MissingDropReasons        []string                `json:"missing_drop_reasons"`
+	DuplicateIDs              []string                `json:"duplicate_ids"`
+	UnknownStatuses           []string                `json:"unknown_statuses"`
+	MalformedRows             []string                `json:"malformed_rows"`
+	MixedActiveBranches       []string                `json:"mixed_active_branches"`
+	NonConvergenceWarnings    []NonConvergenceWarning `json:"non_convergence_warnings"`
+	NonConvergenceWarning     bool                    `json:"non_convergence_warning"`
+	Items                     []FindingItem           `json:"items"`
 }
 
 // RedactedCopy returns a deep, non-mutating copy of FindingsListResult with
 // guaranteed non-nil slices ([] rather than null) and defense-in-depth secret
-// redaction across every string field, slice element, and FindingItem.
+// redaction across every string field, slice element, warning, and FindingItem.
 func (r *FindingsListResult) RedactedCopy() FindingsListResult {
 	if r == nil {
 		return FindingsListResult{
-			MissingDropReasons: []string{},
-			Items:              []FindingItem{},
+			MissingDropReasons:     []string{},
+			DuplicateIDs:           []string{},
+			UnknownStatuses:        []string{},
+			MalformedRows:          []string{},
+			MixedActiveBranches:    []string{},
+			NonConvergenceWarnings: []NonConvergenceWarning{},
+			Items:                  []FindingItem{},
 		}
 	}
 	items := make([]FindingItem, len(r.Items))
 	for i, item := range r.Items {
 		items[i] = item.RedactedCopy()
+	}
+	warnings := make([]NonConvergenceWarning, len(r.NonConvergenceWarnings))
+	for i, w := range r.NonConvergenceWarnings {
+		warnings[i] = w.RedactedCopy()
 	}
 	return FindingsListResult{
 		Mode:                      prescreens.RedactSecretsInText(r.Mode),
@@ -101,6 +180,12 @@ func (r *FindingsListResult) RedactedCopy() FindingsListResult {
 		MaxFollowupsBeforeCheckin: r.MaxFollowupsBeforeCheckin,
 		FollowupCheckinRequired:   r.FollowupCheckinRequired,
 		MissingDropReasons:        prescreens.RedactStringSlice(r.MissingDropReasons),
+		DuplicateIDs:              prescreens.RedactStringSlice(r.DuplicateIDs),
+		UnknownStatuses:           prescreens.RedactStringSlice(r.UnknownStatuses),
+		MalformedRows:             prescreens.RedactStringSlice(r.MalformedRows),
+		MixedActiveBranches:       prescreens.RedactStringSlice(r.MixedActiveBranches),
+		NonConvergenceWarnings:    warnings,
+		NonConvergenceWarning:     r.NonConvergenceWarning,
 		Items:                     items,
 	}
 }
@@ -142,8 +227,21 @@ func newEmptyListResult(
 		MaxFollowupsBeforeCheckin: maxFollowups,
 		FollowupCheckinRequired:   false,
 		MissingDropReasons:        []string{},
+		DuplicateIDs:              []string{},
+		UnknownStatuses:           []string{},
+		MalformedRows:             []string{},
+		MixedActiveBranches:       []string{},
+		NonConvergenceWarnings:    []NonConvergenceWarning{},
+		NonConvergenceWarning:     false,
 		Items:                     []FindingItem{},
 	}
+}
+
+type loadedFindingsList struct {
+	result          *FindingsListResult
+	rawText         string
+	absFindingsPath string
+	relFindingsPath string
 }
 
 // ListFindings parses the active findings ledger for repo, computes counts and
@@ -151,11 +249,6 @@ func newEmptyListResult(
 func ListFindings(ctx context.Context, repo string, opts ListOptions) (*FindingsListResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
-	}
-
-	normFilter, err := normalizeListStatusFilter(opts.StatusFilter)
-	if err != nil {
-		return nil, err
 	}
 
 	root, err := nits.ResolveExistingRepoRoot(repo)
@@ -167,27 +260,48 @@ func ListFindings(ctx context.Context, repo string, opts ListOptions) (*Findings
 	if err != nil {
 		return nil, err
 	}
-	cfg := resolved.Config
+
+	loaded, err := listFindingsResolved(ctx, root, resolved.Config, opts)
+	if err != nil {
+		return nil, err
+	}
+	return loaded.result, nil
+}
+
+func listFindingsResolved(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	opts ListOptions,
+) (*loadedFindingsList, error) {
+	normFilter, err := normalizeListStatusFilter(opts.StatusFilter)
+	if err != nil {
+		return nil, err
+	}
 	maxFollowups := cfg.Hygiene.MaxFollowupsBeforeCheckin
 
 	if cfg.Mode == config.ModeExcluded {
-		return newEmptyListResult(
-			config.ModeExcluded,
-			"excluded",
-			"excluded",
-			"",
-			"",
-			normFilter,
-			maxFollowups,
-		), nil
+		return &loadedFindingsList{
+			result: newEmptyListResult(
+				config.ModeExcluded, "excluded", "excluded", "", "", normFilter, maxFollowups,
+			),
+		}, nil
 	}
 
 	if cfg.Mode == config.ModeGlobal && cfg.Projectless.StateMode == "chat" {
-		return emptyListResultWithOptionalBranch(config.ModeGlobal, "chat", "chat", opts.Branch, normFilter, maxFollowups)
+		res, err := emptyListResultWithOptionalBranch(config.ModeGlobal, "chat", "chat", opts.Branch, normFilter, maxFollowups)
+		if err != nil {
+			return nil, err
+		}
+		return &loadedFindingsList{result: res}, nil
 	}
 
 	if cfg.Mode == config.ModeProject && cfg.Docs.Findings == "" {
-		return emptyListResultWithOptionalBranch(config.ModeProject, "", "disabled", opts.Branch, normFilter, maxFollowups)
+		res, err := emptyListResultWithOptionalBranch(config.ModeProject, "", "disabled", opts.Branch, normFilter, maxFollowups)
+		if err != nil {
+			return nil, err
+		}
+		return &loadedFindingsList{result: res}, nil
 	}
 
 	var rawBranch string
@@ -202,61 +316,69 @@ func ListFindings(ctx context.Context, repo string, opts ListOptions) (*Findings
 	}
 
 	if cfg.Mode == config.ModeGlobal {
-		resolveOpts := config.ResolveOptions{HomeDir: opts.HomeDir}
-		stateBase, err := config.ExternalStateBase(resolveOpts)
-		if err != nil {
-			return nil, err
-		}
-		extRoot, err := config.ExternalStateDir(root, resolveOpts)
-		if err != nil {
-			return nil, err
-		}
-		targetPath, err := nits.AssertContainedMaybeUncreated(filepath.Join(extRoot, "findings.md"), extRoot, stateBase)
-		if err != nil {
-			return nil, wrapFindingsError(err, "%s", err.Error())
-		}
-		isLink, linkErr := isSymlinkOrJunction(targetPath)
-		if linkErr != nil {
-			return nil, wrapFindingsError(linkErr, "unable to inspect path %s: %v", targetPath, linkErr)
-		}
-		if isLink {
-			return nil, wrapFindingsError(fsutil.ErrSymlinkOrJunction, "refusing to read symlink or junction: %s", targetPath)
-		}
-		info, statErr := os.Stat(targetPath)
-		if statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
-				return newEmptyListResult(
-					config.ModeGlobal,
-					"external",
-					"single_file",
-					targetPath,
-					effectiveBranch,
-					normFilter,
-					maxFollowups,
-				), nil
-			}
-			return nil, wrapFindingsError(statErr, "unable to read findings file %s: %v", targetPath, statErr)
-		}
-		if info.IsDir() {
-			return nil, newFindingsError("external findings path is a directory, not a file: %s", targetPath)
-		}
-		text, err := readRegularFileContained(targetPath, stateBase, targetPath, true)
-		if err != nil {
-			return nil, err
-		}
-		return buildFindingsListResult(
-			text,
-			config.ModeGlobal,
-			"external",
-			"single_file",
-			targetPath,
-			effectiveBranch,
-			normFilter,
-			maxFollowups,
-		), nil
+		return listExternalFindings(root, opts.HomeDir, effectiveBranch, normFilter, maxFollowups)
 	}
+	return listProjectFindings(root, cfg, effectiveBranch, normFilter, maxFollowups)
+}
 
-	// Project Mode (single-file or per-branch directory)
+func listExternalFindings(
+	root, homeDir, effectiveBranch, normFilter string,
+	maxFollowups int,
+) (*loadedFindingsList, error) {
+	resolveOpts := config.ResolveOptions{HomeDir: homeDir}
+	stateBase, err := config.ExternalStateBase(resolveOpts)
+	if err != nil {
+		return nil, err
+	}
+	extRoot, err := config.ExternalStateDir(root, resolveOpts)
+	if err != nil {
+		return nil, err
+	}
+	targetPath, err := nits.AssertContainedMaybeUncreated(filepath.Join(extRoot, "findings.md"), extRoot, stateBase)
+	if err != nil {
+		return nil, wrapFindingsError(err, "%s", err.Error())
+	}
+	isLink, linkErr := isSymlinkOrJunction(targetPath)
+	if linkErr != nil {
+		return nil, wrapFindingsError(linkErr, "unable to inspect path %s: %v", targetPath, linkErr)
+	}
+	if isLink {
+		return nil, wrapFindingsError(fsutil.ErrSymlinkOrJunction, "refusing to read symlink or junction: %s", targetPath)
+	}
+	info, statErr := os.Stat(targetPath)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return &loadedFindingsList{
+				result: newEmptyListResult(
+					config.ModeGlobal, "external", "single_file", targetPath, effectiveBranch, normFilter, maxFollowups,
+				),
+				absFindingsPath: targetPath,
+			}, nil
+		}
+		return nil, wrapFindingsError(statErr, "unable to read findings file %s: %v", targetPath, statErr)
+	}
+	if info.IsDir() {
+		return nil, newFindingsError("external findings path is a directory, not a file: %s", targetPath)
+	}
+	text, err := readRegularFileContained(targetPath, stateBase, targetPath, true)
+	if err != nil {
+		return nil, err
+	}
+	return &loadedFindingsList{
+		result: buildFindingsListResult(
+			text, config.ModeGlobal, "external", "single_file", targetPath, effectiveBranch, normFilter, maxFollowups,
+		),
+		rawText:         text,
+		absFindingsPath: targetPath,
+	}, nil
+}
+
+func listProjectFindings(
+	root string,
+	cfg *config.Config,
+	effectiveBranch, normFilter string,
+	maxFollowups int,
+) (*loadedFindingsList, error) {
 	relFindings, err := config.ValidateRelPath(cfg.Docs.Findings, "docs.findings", false)
 	if err != nil {
 		return nil, err
@@ -314,15 +436,13 @@ func ListFindings(ctx context.Context, repo string, opts ListOptions) (*Findings
 	info, statErr := os.Stat(targetPath)
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
-			return newEmptyListResult(
-				config.ModeProject,
-				"",
-				storageMode,
-				fileLabel,
-				effectiveBranch,
-				normFilter,
-				maxFollowups,
-			), nil
+			return &loadedFindingsList{
+				result: newEmptyListResult(
+					config.ModeProject, "", storageMode, fileLabel, effectiveBranch, normFilter, maxFollowups,
+				),
+				absFindingsPath: absFindings,
+				relFindingsPath: relFindings,
+			}, nil
 		}
 		return nil, wrapFindingsError(statErr, "unable to read findings file %s: %v", fileLabel, statErr)
 	}
@@ -335,16 +455,14 @@ func ListFindings(ctx context.Context, repo string, opts ListOptions) (*Findings
 		return nil, err
 	}
 
-	return buildFindingsListResult(
-		text,
-		config.ModeProject,
-		"",
-		storageMode,
-		fileLabel,
-		effectiveBranch,
-		normFilter,
-		maxFollowups,
-	), nil
+	return &loadedFindingsList{
+		result: buildFindingsListResult(
+			text, config.ModeProject, "", storageMode, fileLabel, effectiveBranch, normFilter, maxFollowups,
+		),
+		rawText:         text,
+		absFindingsPath: absFindings,
+		relFindingsPath: relFindings,
+	}, nil
 }
 
 func emptyListResultWithOptionalBranch(
@@ -378,6 +496,17 @@ func normalizeTokenForMatch(s string) string {
 	return strings.ToLower(strings.TrimSpace(strings.Trim(strings.TrimSpace(s), "`")))
 }
 
+func hasStatusPrefix(norm, prefix string) bool {
+	if !strings.HasPrefix(norm, prefix) {
+		return false
+	}
+	if len(norm) == len(prefix) {
+		return true
+	}
+	next := norm[len(prefix)]
+	return next == ' ' || next == '(' || next == ':' || next == '-' || next == '/' || next == ';' || next == ','
+}
+
 func isBareDroppedOrPlaceholder(s string) bool {
 	cleaned := strings.TrimSpace(strings.Trim(strings.ToLower(strings.TrimSpace(s)), "`"))
 	switch cleaned {
@@ -386,6 +515,17 @@ func isBareDroppedOrPlaceholder(s string) bool {
 	default:
 		return false
 	}
+}
+
+func isPlaceholderBranchName(val string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return true
+	}
+	if placeholderMarkers[strings.ToLower(trimmed)] {
+		return true
+	}
+	return strings.HasPrefix(trimmed, "<") && strings.HasSuffix(trimmed, ">")
 }
 
 func indexReasonLabel(lower string) int {
@@ -436,40 +576,58 @@ func hasDropReason(summary string) bool {
 	return true
 }
 
-func classifyFindingRow(triage, status string, fromDroppedSection bool) string {
+func isKnownOpenOrFollowupStatus(statusNorm string) bool {
+	return hasStatusPrefix(statusNorm, "open") ||
+		hasStatusPrefix(statusNorm, "in progress") ||
+		hasStatusPrefix(statusNorm, "in-progress") ||
+		hasStatusPrefix(statusNorm, "pending") ||
+		hasStatusPrefix(statusNorm, "deferred") ||
+		hasStatusPrefix(statusNorm, "follow-up") ||
+		hasStatusPrefix(statusNorm, "followup")
+}
+
+func isKnownClosedStatus(statusNorm string) bool {
+	return hasStatusPrefix(statusNorm, "closed") ||
+		hasStatusPrefix(statusNorm, "resolved") ||
+		hasStatusPrefix(statusNorm, "done") ||
+		hasStatusPrefix(statusNorm, "fixed") ||
+		hasStatusPrefix(statusNorm, "verified")
+}
+
+func classifyFindingRow(triage, status string, fromDroppedSection bool) (string, bool) {
 	triageNorm := normalizeTokenForMatch(triage)
 	statusNorm := normalizeTokenForMatch(status)
 
-	if strings.HasPrefix(triageNorm, "dropped") || strings.HasPrefix(statusNorm, "dropped") {
-		return "dropped"
+	if hasStatusPrefix(statusNorm, "dropped") {
+		return "dropped", false
 	}
 	if fromDroppedSection && placeholderFirstMarkers[statusNorm] {
-		return "dropped"
+		return "dropped", false
+	}
+	if hasStatusPrefix(triageNorm, "dropped") {
+		known := placeholderFirstMarkers[statusNorm] || isKnownOpenOrFollowupStatus(statusNorm) || isKnownClosedStatus(statusNorm)
+		return "dropped", !known
 	}
 
-	isClosed := strings.HasPrefix(statusNorm, "closed") ||
-		strings.HasPrefix(statusNorm, "resolved") ||
-		strings.HasPrefix(statusNorm, "done") ||
-		strings.HasPrefix(statusNorm, "fixed") ||
-		strings.HasPrefix(statusNorm, "verified")
-
+	isClosed := isKnownClosedStatus(statusNorm)
 	isFollowup := strings.Contains(triageNorm, "follow-up") ||
 		strings.Contains(triageNorm, "followup") ||
 		strings.Contains(statusNorm, "follow-up") ||
 		strings.Contains(statusNorm, "followup")
+	statusRecognized := isClosed || isKnownOpenOrFollowupStatus(statusNorm)
 
 	if isFollowup && !isClosed {
-		return "followup"
+		return "followup", !statusRecognized
 	}
 	if isClosed {
-		return "closed"
+		return "closed", false
 	}
-	return "open"
+	return "open", !statusRecognized
 }
 
-func parseTableItems(table *mdTable, fromDroppedSection bool) []FindingItem {
+func parseTableItemsWithDiagnostics(table *mdTable, fromDroppedSection bool) ([]FindingItem, []string) {
 	if table == nil {
-		return nil
+		return nil, nil
 	}
 	idCol := colIndex(table.headerCells, []string{"id"})
 	triageCol := colIndex(table.headerCells, []string{"triage"})
@@ -477,10 +635,11 @@ func parseTableItems(table *mdTable, fromDroppedSection bool) []FindingItem {
 	statusCol := colIndex(table.headerCells, []string{"status"})
 	summaryCol := colIndex(table.headerCells, []string{"summary", "reason", "notes"})
 	if idCol < 0 || statusCol < 0 {
-		return nil
+		return nil, nil
 	}
 
 	items := make([]FindingItem, 0, len(table.rows))
+	var unknownStatuses []string
 	for _, row := range table.rows {
 		if isPlaceholderRow(row) {
 			continue
@@ -502,7 +661,14 @@ func parseTableItems(table *mdTable, fromDroppedSection bool) []FindingItem {
 		if summaryCol >= 0 {
 			summary = cleanFindingCell(row[summaryCol])
 		}
-		category := classifyFindingRow(triage, status, fromDroppedSection)
+		category, unknown := classifyFindingRow(triage, status, fromDroppedSection)
+		if unknown {
+			statusLabel := status
+			if statusLabel == "" {
+				statusLabel = "<empty>"
+			}
+			unknownStatuses = append(unknownStatuses, fmt.Sprintf("%s: %s", id, statusLabel))
+		}
 		items = append(items, FindingItem{
 			ID:       id,
 			Triage:   triage,
@@ -512,12 +678,30 @@ func parseTableItems(table *mdTable, fromDroppedSection bool) []FindingItem {
 			Category: category,
 		})
 	}
-	return items
+	return items, unknownStatuses
 }
 
-func parseActiveFindings(text string) []FindingItem {
-	lines := nits.SplitLFLines(text)
+type parsedFindingsData struct {
+	items           []FindingItem
+	unknownStatuses []string
+	malformedRows   []string
+	sections        []mdSection
+}
+
+func appendParsedTables(dst *parsedFindingsData, tables []*mdTable, fromDroppedSection bool) {
+	for _, table := range tables {
+		if len(table.malformedRows) > 0 {
+			dst.malformedRows = append(dst.malformedRows, table.malformedRows...)
+		}
+		items, unknown := parseTableItemsWithDiagnostics(table, fromDroppedSection)
+		dst.items = append(dst.items, items...)
+		dst.unknownStatuses = append(dst.unknownStatuses, unknown...)
+	}
+}
+
+func parseActiveFindingsLines(lines []string) parsedFindingsData {
 	sections := findSections(lines)
+	out := parsedFindingsData{sections: sections}
 
 	completedSec := findSectionByKeywords(sections, []string{"completed branches"})
 	activeEnd := len(lines)
@@ -536,18 +720,13 @@ func parseActiveFindings(text string) []FindingItem {
 	droppedSec := findSectionByKeywords(activeSections, []string{"dropped findings"})
 
 	if keptSec != nil || droppedSec != nil {
-		var all []FindingItem
 		if keptSec != nil {
-			for _, table := range findFindingsTablesInRange(lines, keptSec.startIdx+1, keptSec.endIdx) {
-				all = append(all, parseTableItems(table, false)...)
-			}
+			appendParsedTables(&out, findFindingsTablesInRange(lines, keptSec.startIdx+1, keptSec.endIdx), false)
 		}
 		if droppedSec != nil && (keptSec == nil || droppedSec.startIdx != keptSec.startIdx) {
-			for _, table := range findFindingsTablesInRange(lines, droppedSec.startIdx+1, droppedSec.endIdx) {
-				all = append(all, parseTableItems(table, true)...)
-			}
+			appendParsedTables(&out, findFindingsTablesInRange(lines, droppedSec.startIdx+1, droppedSec.endIdx), true)
 		}
-		return all
+		return out
 	}
 
 	// Fallback for custom findings ledgers without canonical `## Active Branch...` / `## Kept Findings` headings:
@@ -558,11 +737,8 @@ func parseActiveFindings(text string) []FindingItem {
 			!strings.Contains(lower, "completed") &&
 			!strings.Contains(lower, "archive") {
 			if tables := findFindingsTablesInRange(lines, activeSections[i].startIdx+1, activeSections[i].endIdx); len(tables) > 0 {
-				var all []FindingItem
-				for _, table := range tables {
-					all = append(all, parseTableItems(table, false)...)
-				}
-				return all
+				appendParsedTables(&out, tables, false)
+				return out
 			}
 		}
 	}
@@ -572,20 +748,265 @@ func parseActiveFindings(text string) []FindingItem {
 		topEnd = activeSections[0].startIdx
 	}
 	if tables := findFindingsTablesInRange(lines, 0, topEnd); len(tables) > 0 {
-		var all []FindingItem
-		for _, table := range tables {
-			all = append(all, parseTableItems(table, false)...)
+		appendParsedTables(&out, tables, false)
+	}
+	return out
+}
+
+func findActiveBranchTable(lines []string, sections []mdSection, storageMode string) *mdTable {
+	if storageMode == "per_branch_dir" {
+		firstEnd := len(lines)
+		if len(sections) > 0 {
+			firstEnd = sections[0].startIdx
 		}
-		return all
+		if tbl := findTableInRange(lines, 0, firstEnd); tbl != nil {
+			return tbl
+		}
+	}
+	if branchSec := findSectionByKeywords(sections, []string{"current branch"}); branchSec != nil {
+		return findTableInRange(lines, branchSec.startIdx+1, branchSec.endIdx)
 	}
 	return nil
+}
+
+func detectMixedActiveBranches(
+	lines []string,
+	sections []mdSection,
+	storageMode, activeBranch string,
+	hasActiveNonDropped bool,
+) ([]string, []string) {
+	table := findActiveBranchTable(lines, sections, storageMode)
+	if table == nil {
+		return []string{}, nil
+	}
+	branchCol := colIndex(table.headerCells, []string{"branch"})
+	if branchCol < 0 {
+		return []string{}, table.malformedRows
+	}
+	statusCol := colIndex(table.headerCells, []string{"status"})
+
+	seen := make(map[string]bool)
+	var distinctBranches []string
+	var completedFlags []bool
+	for _, row := range table.rows {
+		if isPlaceholderRow(row) {
+			continue
+		}
+		name := normalizeIDCell(row[branchCol])
+		if isPlaceholderBranchName(name) {
+			continue
+		}
+		rowCompleted := false
+		if statusCol >= 0 {
+			rowCompleted = hasStatusPrefix(normalizeTokenForMatch(cleanFindingCell(row[statusCol])), "completed")
+		}
+		if !seen[name] {
+			seen[name] = true
+			distinctBranches = append(distinctBranches, name)
+			completedFlags = append(completedFlags, rowCompleted)
+		}
+	}
+
+	if len(distinctBranches) > 1 {
+		return distinctBranches, table.malformedRows
+	}
+	if len(distinctBranches) == 1 && !isPlaceholderBranchName(activeBranch) && distinctBranches[0] != activeBranch {
+		// Allow a clean rollover where the previous completed branch remains in
+		// the overview table before the new branch records any active findings.
+		if completedFlags[0] && !hasActiveNonDropped {
+			return []string{}, table.malformedRows
+		}
+		return distinctBranches, table.malformedRows
+	}
+	return []string{}, table.malformedRows
+}
+
+func parseFindingRound(id string) (int, bool) {
+	m := findingRoundIDRE.FindStringSubmatch(id)
+	if len(m) != 2 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func isPlausibleFileExt(ext string) bool {
+	if len(ext) < 2 || len(ext) > 13 || ext[0] != '.' {
+		return false
+	}
+	hasLetter := false
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isLetter && !isDigit {
+			return false
+		}
+		if isLetter {
+			hasLetter = true
+		}
+	}
+	return hasLetter
+}
+
+func normalizeSummaryFileToken(raw string) (string, bool) {
+	tok := strings.Trim(raw, "()[]{}<>'\",;")
+	tok = strings.TrimRight(tok, ".:")
+	tok = strings.Trim(tok, "`")
+	tok = strings.Trim(tok, "()[]{}<>'\",;")
+	tok = strings.TrimRight(tok, ".:")
+	if tok == "" || strings.Contains(tok, "://") || strings.Contains(tok, "@") {
+		return "", false
+	}
+	tok = fileHashLineRE.ReplaceAllString(tok, "")
+	tok = fileLineSuffixRE.ReplaceAllString(tok, "")
+	tok = strings.TrimRight(tok, ".:")
+	if tok == "" || strings.Contains(tok, ":") || strings.HasPrefix(tok, "/") || strings.Contains(tok, `\`) {
+		return "", false
+	}
+	tok = strings.TrimPrefix(tok, "./")
+	clean := path.Clean(tok)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", false
+	}
+	base := path.Base(clean)
+	ext := strings.ToLower(path.Ext(base))
+	if knownSummaryFileExts[ext] || knownSummaryFileNames[base] {
+		return clean, true
+	}
+	if strings.Contains(clean, "/") && isPlausibleFileExt(ext) {
+		return clean, true
+	}
+	return "", false
+}
+
+func extractFilePathsFromSummary(summary string) []string {
+	if strings.TrimSpace(summary) == "" {
+		return nil
+	}
+	fields := strings.Fields(summary)
+	seen := make(map[string]bool)
+	var files []string
+	for _, f := range fields {
+		norm, ok := normalizeSummaryFileToken(f)
+		if !ok || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		files = append(files, norm)
+	}
+	return files
+}
+
+func longestConsecutiveRun(sorted []int, minLen int) []int {
+	if len(sorted) < minLen {
+		return nil
+	}
+	var best []int
+	runStart := 0
+	for i := 1; i <= len(sorted); i++ {
+		if i < len(sorted) && sorted[i] == sorted[i-1]+1 {
+			continue
+		}
+		run := sorted[runStart:i]
+		if len(run) >= minLen && len(run) >= len(best) {
+			best = run
+		}
+		runStart = i
+	}
+	if best == nil {
+		return nil
+	}
+	out := make([]int, len(best))
+	copy(out, best)
+	return out
+}
+
+func collectRunFindingIDs(roundIDs map[int][]string, run []int) []string {
+	idSeen := make(map[string]bool)
+	findingIDs := make([]string, 0, len(run))
+	for _, r := range run {
+		for _, id := range roundIDs[r] {
+			if !idSeen[id] {
+				idSeen[id] = true
+				findingIDs = append(findingIDs, id)
+			}
+		}
+	}
+	return findingIDs
+}
+
+func detectNonConvergenceWarnings(items []FindingItem) []NonConvergenceWarning {
+	byFile := make(map[string]map[int][]string)
+	for _, item := range items {
+		if item.Category == "dropped" {
+			continue
+		}
+		round, ok := parseFindingRound(item.ID)
+		if !ok {
+			continue
+		}
+		for _, f := range extractFilePathsFromSummary(item.Summary) {
+			if byFile[f] == nil {
+				byFile[f] = make(map[int][]string)
+			}
+			byFile[f][round] = append(byFile[f][round], item.ID)
+		}
+	}
+	if len(byFile) == 0 {
+		return []NonConvergenceWarning{}
+	}
+
+	files := make([]string, 0, len(byFile))
+	for f := range byFile {
+		files = append(files, f)
+	}
+	slices.Sort(files)
+
+	warnings := make([]NonConvergenceWarning, 0)
+	for _, f := range files {
+		roundMap := byFile[f]
+		rounds := make([]int, 0, len(roundMap))
+		for r := range roundMap {
+			rounds = append(rounds, r)
+		}
+		slices.Sort(rounds)
+		run := longestConsecutiveRun(rounds, 3)
+		if len(run) == 0 {
+			continue
+		}
+		warnings = append(warnings, NonConvergenceWarning{
+			File:       f,
+			Rounds:     run,
+			FindingIDs: collectRunFindingIDs(roundMap, run),
+			Detail: fmt.Sprintf(
+				"%s appeared in non-dropped findings across %d consecutive rounds (R%d-R%d); pause for owner design check-in",
+				f, len(run), run[0], run[len(run)-1],
+			),
+		})
+	}
+	return warnings
 }
 
 func buildFindingsListResult(
 	text, mode, stateMode, storageMode, file, branch, statusFilter string,
 	maxFollowups int,
 ) *FindingsListResult {
-	allItems := parseActiveFindings(text)
+	return buildFindingsListResultFromLines(
+		nits.SplitLFLines(text),
+		mode, stateMode, storageMode, file, branch, statusFilter, maxFollowups,
+	)
+}
+
+func buildFindingsListResultFromLines(
+	lines []string,
+	mode, stateMode, storageMode, file, branch, statusFilter string,
+	maxFollowups int,
+) *FindingsListResult {
+	parsed := parseActiveFindingsLines(lines)
 
 	res := &FindingsListResult{
 		Mode:                      mode,
@@ -597,11 +1018,35 @@ func buildFindingsListResult(
 		StatusFilter:              statusFilter,
 		MaxFollowupsBeforeCheckin: maxFollowups,
 		MissingDropReasons:        []string{},
+		DuplicateIDs:              []string{},
+		UnknownStatuses:           []string{},
+		MalformedRows:             []string{},
+		MixedActiveBranches:       []string{},
+		NonConvergenceWarnings:    []NonConvergenceWarning{},
 		Items:                     []FindingItem{},
 	}
 
-	for _, item := range allItems {
+	if len(parsed.unknownStatuses) > 0 {
+		res.UnknownStatuses = append(res.UnknownStatuses, parsed.unknownStatuses...)
+	}
+	if len(parsed.malformedRows) > 0 {
+		res.MalformedRows = append(res.MalformedRows, parsed.malformedRows...)
+	}
+
+	seenIDs := make(map[string]bool, len(parsed.items))
+	dupAdded := make(map[string]bool)
+	for _, item := range parsed.items {
 		res.TotalCount++
+		idKey := strings.ToLower(strings.TrimSpace(item.ID))
+		if seenIDs[idKey] {
+			if !dupAdded[idKey] {
+				dupAdded[idKey] = true
+				res.DuplicateIDs = append(res.DuplicateIDs, item.ID)
+			}
+		} else {
+			seenIDs[idKey] = true
+		}
+
 		switch item.Category {
 		case "open":
 			res.OpenCount++
@@ -621,6 +1066,39 @@ func buildFindingsListResult(
 		}
 	}
 
+	hasActiveNonDropped := res.TotalCount-res.DroppedCount > 0
+	mixed, branchMalformed := detectMixedActiveBranches(lines, parsed.sections, storageMode, branch, hasActiveNonDropped)
+	if len(mixed) > 0 {
+		res.MixedActiveBranches = mixed
+	}
+	if len(branchMalformed) > 0 {
+		res.MalformedRows = append(res.MalformedRows, branchMalformed...)
+	}
+
+	warnings := detectNonConvergenceWarnings(parsed.items)
+	res.NonConvergenceWarnings = warnings
+	res.NonConvergenceWarning = len(warnings) > 0
 	res.FollowupCheckinRequired = maxFollowups > 0 && res.OpenFollowupCount > maxFollowups
 	return res
+}
+
+func completeBranchIntegrityBlockers(lines []string, storageMode, branch string) []string {
+	res := buildFindingsListResultFromLines(lines, "", "", storageMode, "", branch, "all", 0)
+	var blockers []string
+	if res.OpenCount > 0 {
+		blockers = append(blockers, fmt.Sprintf("%d open finding(s)", res.OpenCount))
+	}
+	if len(res.MissingDropReasons) > 0 {
+		blockers = append(blockers, fmt.Sprintf("dropped findings missing reason: %s", strings.Join(res.MissingDropReasons, ", ")))
+	}
+	if len(res.DuplicateIDs) > 0 {
+		blockers = append(blockers, fmt.Sprintf("duplicate finding ID(s): %s", strings.Join(res.DuplicateIDs, ", ")))
+	}
+	if len(res.UnknownStatuses) > 0 {
+		blockers = append(blockers, fmt.Sprintf("unrecognized finding status(es): %s", strings.Join(res.UnknownStatuses, ", ")))
+	}
+	if len(res.MalformedRows) > 0 {
+		blockers = append(blockers, fmt.Sprintf("malformed findings table row(s): %s", strings.Join(res.MalformedRows, "; ")))
+	}
+	return prescreens.RedactStringSlice(blockers)
 }

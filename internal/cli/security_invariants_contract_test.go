@@ -1267,8 +1267,10 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"doctor.DoctorJSONPayload", doctor.DoctorJSONPayload{}},
 			// findings
 			{"findings.FindingItem", findings.FindingItem{}},
+			{"findings.NonConvergenceWarning", findings.NonConvergenceWarning{}},
 			{"findings.FindingsListResult", findings.FindingsListResult{}},
 			{"findings.FindingsActionResult", findings.FindingsActionResult{}},
+			{"findings.HygieneReport", findings.HygieneReport{}},
 			// hooks
 			{"hooks.GitHookOptions", hooks.GitHookOptions{}},
 			{"hooks.HookInstallResult", hooks.HookInstallResult{}},
