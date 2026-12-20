@@ -1449,6 +1449,299 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("perf_r2_1_temp_path_match_linear_and_semantics", func(t *testing.T) {
+		// 1. 64 KiB+ single-line benign repeated temp paths (lastTempMatchOffset fast path).
+		benign64K := "package p\nfunc TestBenign64K(t *testing.T) { _, _ = os.ReadFile(filepath.Join(" +
+			strings.Repeat(`"/tmp/a", `, 7000) + `"/tmp/z")) }` + "\n"
+		start := time.Now()
+		if got := ScanSourceForDocReaders(benign64K, "Go", "tests/perf_test.go"); len(got) != 0 {
+			t.Errorf("benign 64K temp join expected 0 findings, got %+v", got)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Errorf("benign 64K temp join took %v, expected < 5s", elapsed)
+		}
+
+		// 2. 64 KiB+ single-line assignment with trailing ".." escaping to docs/intent.md (textUsesTemp O(N) path)
+		//    and direct os.ReadFile call (lastTempMatchOffset O(N) path with ".." present).
+		assign64K := "package p\nfunc TestAssign64K(t *testing.T) {\n\tp := filepath.Join(" +
+			strings.Repeat(`"/tmp/a", `, 7000) + `"..", "docs/intent.md")` + "\n\t_, _ = os.ReadFile(p)\n}\n"
+		start = time.Now()
+		gotAssign := ScanSourceForDocReaders(assign64K, "Go", "tests/perf_test.go")
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Errorf("assign 64K temp+dotdot took %v, expected < 5s", elapsed)
+		}
+		if len(gotAssign) != 1 || gotAssign[0].DocRef != "docs/intent.md" {
+			t.Errorf("assign 64K temp+dotdot findings = %+v, want [docs/intent.md]", gotAssign)
+		}
+
+		direct64K := "package p\nfunc TestDirect64K(t *testing.T) { _, _ = os.ReadFile(filepath.Join(" +
+			strings.Repeat(`"/tmp/a", `, 7000) + `"..", "docs/intent.md")) }` + "\n"
+		start = time.Now()
+		gotDirect := ScanSourceForDocReaders(direct64K, "Go", "tests/perf_test.go")
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Errorf("direct 64K temp+dotdot took %v, expected < 5s", elapsed)
+		}
+		if len(gotDirect) != 1 || gotDirect[0].DocRef != "docs/intent.md" {
+			t.Errorf("direct 64K temp+dotdot findings = %+v, want [docs/intent.md]", gotDirect)
+		}
+
+		// 3. Single "/tmp/a" followed by 10,000+ unclosed ", ', and ` quotes (including JS/TS escaped backticks)
+		//    plus overlapping '=' and '(' delimiter runs (all strictly O(N)).
+		linearCases := []struct {
+			name  string
+			style string
+			rawBT bool
+			text  string
+		}{
+			{
+				name:  "unclosed_double_quotes",
+				style: "c_style",
+				rawBT: true,
+				text:  `filepath.Join("/tmp/a", "` + strings.Repeat(`\"`, 12000) + ` ..)`,
+			},
+			{
+				name:  "unclosed_single_quotes",
+				style: "c_style",
+				rawBT: true,
+				text:  `filepath.Join("/tmp/a", '` + strings.Repeat(`\'`, 12000) + ` ..)`,
+			},
+			{
+				name:  "unclosed_backtick_quotes",
+				style: "c_style",
+				rawBT: true,
+				text:  "filepath.Join(\"/tmp/a\", `" + strings.Repeat("a", 12000) + " ..)",
+			},
+			{
+				name:  "js_unclosed_escaped_backticks",
+				style: "c_style",
+				rawBT: false,
+				text:  "path.join(\"/tmp/a\", `" + strings.Repeat("\\`", 12000) + " ..)",
+			},
+			{
+				name:  "overlap_eq_tmp_with_dotdot",
+				style: "c_style",
+				rawBT: true,
+				text:  strings.Repeat("=/tmp/", 10000) + `", ".."`,
+			},
+			{
+				name:  "overlap_paren_tmp_with_dotdot",
+				style: "c_style",
+				rawBT: true,
+				text:  strings.Repeat("(/tmp/", 10000) + `", ".."`,
+			},
+			{
+				name:  "overlap_eq_testdrive_with_dotdot",
+				style: "powershell",
+				rawBT: false,
+				text:  strings.Repeat("=TestDrive:", 10000) + "/..",
+			},
+		}
+		for _, tc := range linearCases {
+			start = time.Now()
+			_ = findTempPathMatchOffset(tc.text, tc.style, tc.rawBT, true)
+			_ = findTempPathMatchOffset(tc.text, tc.style, tc.rawBT, false)
+			if elapsed := time.Since(start); elapsed > 3*time.Second {
+				t.Errorf("%s took %v, expected < 3s", tc.name, elapsed)
+			}
+		}
+
+		// 4. Behavioral parity cases for scope, dialect, & ordering semantics.
+		semCases := []struct {
+			name      string
+			style     string
+			rawBT     bool
+			text      string
+			wantMatch bool
+		}{
+			{
+				name:      "same_scope_trailing_dotdot_invalidates",
+				style:     "c_style",
+				rawBT:     true,
+				text:      `filepath.Join("/tmp/a", "..", "docs/intent.md")`,
+				wantMatch: false,
+			},
+			{
+				name:      "nested_call_dotdot_does_not_invalidate_outer",
+				style:     "c_style",
+				rawBT:     true,
+				text:      `filepath.Join("/tmp/a", sanitize(x, ".."))`,
+				wantMatch: true,
+			},
+			{
+				name:      "outer_dotdot_after_nested_call_invalidates",
+				style:     "c_style",
+				rawBT:     true,
+				text:      `filepath.Join("/tmp/a", sanitize(x, ".."), "..")`,
+				wantMatch: false,
+			},
+			{
+				name:      "semicolon_separated_dotdot_does_not_invalidate",
+				style:     "c_style",
+				rawBT:     true,
+				text:      `p := "/tmp/a"; q := ".."`,
+				wantMatch: true,
+			},
+			{
+				name:      "newline_separated_dotdot_does_not_invalidate",
+				style:     "c_style",
+				rawBT:     true,
+				text:      "p := \"/tmp/a\"\nq := \"..\"",
+				wantMatch: true,
+			},
+			{
+				name:      "preceding_dotdot_same_scope_does_not_invalidate",
+				style:     "c_style",
+				rawBT:     true,
+				text:      `filepath.Join("..", "/tmp/a")`,
+				wantMatch: true,
+			},
+			{
+				name:      "unmatched_close_paren_separates_scope",
+				style:     "c_style",
+				rawBT:     true,
+				text:      `"/tmp/a") , ".."`,
+				wantMatch: true,
+			},
+			{
+				name:      "earlier_invalid_later_valid",
+				style:     "c_style",
+				rawBT:     true,
+				text:      `filepath.Join("/tmp/a", ".."); filepath.Join("/tmp/b", "ok.md")`,
+				wantMatch: true,
+			},
+			{
+				name:      "safe_internal_dotdot_stays_exempt",
+				style:     "c_style",
+				rawBT:     true,
+				text:      `os.ReadFile("/tmp/sub/../README.md")`,
+				wantMatch: true,
+			},
+			{
+				name:      "eq_inside_quoted_temp_with_dotdot_invalidates",
+				style:     "c_style",
+				rawBT:     true,
+				text:      `os.ReadFile("/tmp/a=b/../docs/intent.md")`,
+				wantMatch: false,
+			},
+		}
+		for _, tc := range semCases {
+			for _, wantLast := range []bool{false, true} {
+				got := findTempPathMatchOffset(tc.text, tc.style, tc.rawBT, wantLast)
+				if (got >= 0) != tc.wantMatch {
+					t.Errorf("%s (wantLast=%v): findTempPathMatchOffset(%q) = %d, wantMatch=%v",
+						tc.name, wantLast, tc.text, got, tc.wantMatch)
+				}
+			}
+		}
+
+		// 5. SEC-1 end-to-end dialect & embedded-delimiter parity tests.
+		sec1Cases := []struct {
+			name        string
+			lang        string
+			rel         string
+			src         string
+			wantSubstr  string
+			wantNoMatch bool
+		}{
+			{
+				name:       "go_single_quote_in_double_quoted_temp_join",
+				lang:       "Go",
+				rel:        "tests/s_test.go",
+				src:        "package p\nfunc TestS(t *testing.T) { _, _ = os.ReadFile(filepath.Join(\"/tmp/a'b\", \"..\", \"docs/intent.md\")) }\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "go_escaped_double_quote_in_temp_join",
+				lang:       "Go",
+				rel:        "tests/s_test.go",
+				src:        "package p\nfunc TestS(t *testing.T) { _, _ = os.ReadFile(filepath.Join(\"/tmp/a\\\"b\", \"..\", \"docs/intent.md\")) }\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "go_single_quote_escape_out_of_tmp",
+				lang:       "Go",
+				rel:        "tests/s_test.go",
+				src:        "package p\nfunc TestS(t *testing.T) { _, _ = os.ReadFile(\"/tmp/a'/../../docs/intent.md\") }\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "go_eq_escape_out_of_tmp",
+				lang:       "Go",
+				rel:        "tests/s_test.go",
+				src:        "package p\nfunc TestS(t *testing.T) { _, _ = os.ReadFile(\"/tmp/a=b/../../docs/intent.md\") }\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "go_eq_temp_join_escape",
+				lang:       "Go",
+				rel:        "tests/s_test.go",
+				src:        "package p\nfunc TestS(t *testing.T) { _, _ = os.ReadFile(filepath.Join(\"/tmp/a=b\", \"..\", \"docs/intent.md\")) }\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "go_prefix_eq_temp_dotdot",
+				lang:       "Go",
+				rel:        "tests/s_test.go",
+				src:        "package p\nfunc TestS(t *testing.T) { _, _ = os.ReadFile(\"prefix /tmp/a=b/../docs/intent.md\") }\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "cpp14_digit_separator_temp_dotdot",
+				lang:       "C/C++",
+				rel:        "tests/s_test.cpp",
+				src:        "void t() { fopen(n > 1'000 ? join(\"/tmp/a\", \"..\", \"docs/intent.md\") : (m > 2'000 ? \"a\" : \"b\"), \"r\"); }\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "rust_lifetime_temp_dotdot",
+				lang:       "Rust",
+				rel:        "tests/s_test.rs",
+				src:        "#[test]\nfn t() { let _: (&'a str, _) = (std::fs::read_to_string(join(\"/tmp/a\", \"..\", \"docs/intent.md\")), \"\" as &'b str); }\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "js_escaped_backtick_template_temp_dotdot",
+				lang:       "JS/TS/TSX",
+				rel:        "tests/s.spec.ts",
+				src:        "import fs from 'fs';\ntest('t', () => { fs.readFileSync(path.join(`/tmp/a`, `foo\\``, `..`, `docs/intent.md`)); });\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:        "safe_internal_dotdot_stays_suppressed",
+				lang:        "Go",
+				rel:         "tests/s_test.go",
+				src:         "package p\nfunc TestSafe(t *testing.T) { _, _ = os.ReadFile(\"/tmp/sub/../README.md\") }\n",
+				wantNoMatch: true,
+			},
+			{
+				name:        "safe_preceding_dotdot_stays_suppressed",
+				lang:        "Go",
+				rel:         "tests/s_test.go",
+				src:         "package p\nfunc TestSafe(t *testing.T) { _, _ = os.ReadFile(filepath.Join(\"..\", \"/tmp/a\")) }\n",
+				wantNoMatch: true,
+			},
+		}
+		for _, tc := range sec1Cases {
+			got := ScanSourceForDocReaders(tc.src, tc.lang, tc.rel)
+			if tc.wantNoMatch {
+				if len(got) != 0 {
+					t.Errorf("%s: expected 0 findings, got %+v", tc.name, got)
+				}
+				continue
+			}
+			found := false
+			for _, f := range got {
+				if strings.Contains(f.DocRef, tc.wantSubstr) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("%s: expected finding containing %q, got %+v", tc.name, tc.wantSubstr, got)
+			}
+		}
+	})
 }
 
 func TestCheckFileForDocReadersAndMakeChecker(t *testing.T) {

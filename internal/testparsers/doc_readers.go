@@ -327,10 +327,18 @@ func isRepoSkillOrInstructionDocRef(lower, base string) bool {
 }
 
 func containsDotDotSegment(p string) bool {
-	norm := strings.ReplaceAll(strings.TrimSpace(p), `\`, "/")
-	for _, seg := range strings.Split(norm, "/") {
-		if seg == ".." {
-			return true
+	if !strings.Contains(p, "..") {
+		return false
+	}
+	s := strings.TrimSpace(p)
+	n := len(s)
+	segStart := 0
+	for i := 0; i <= n; i++ {
+		if i == n || s[i] == '/' || s[i] == '\\' {
+			if i-segStart == 2 && s[segStart] == '.' && s[segStart+1] == '.' {
+				return true
+			}
+			segStart = i + 1
 		}
 	}
 	return false
@@ -350,10 +358,29 @@ func cleanRefPath(normalized string) string {
 }
 
 func pathHasEscapingDotDotFromTempOrFixture(rawLower string) bool {
-	segs := strings.Split(rawLower, "/")
+	if !strings.Contains(rawLower, "..") {
+		return false
+	}
 	inExempt := false
 	depth := 0
-	for i, seg := range segs {
+	n := len(rawLower)
+	segStart := 0
+	segIdx := 0
+	seg0Empty := false
+	seg1Var := false
+	for i := 0; i <= n; i++ {
+		if i < n && rawLower[i] != '/' {
+			continue
+		}
+		seg := rawLower[segStart:i]
+		segStart = i + 1
+		if segIdx == 0 {
+			seg0Empty = seg == ""
+		} else if segIdx == 1 {
+			seg1Var = seg == "var"
+		}
+		curIdx := segIdx
+		segIdx++
 		switch seg {
 		case "", ".":
 			continue
@@ -375,12 +402,12 @@ func pathHasEscapingDotDotFromTempOrFixture(rawLower string) bool {
 			depth = 0
 			continue
 		}
-		if i == 1 && segs[0] == "" && seg == "tmp" {
+		if curIdx == 1 && seg0Empty && seg == "tmp" {
 			inExempt = true
 			depth = 0
 			continue
 		}
-		if i == 2 && segs[0] == "" && segs[1] == "var" && seg == "tmp" {
+		if curIdx == 2 && seg0Empty && seg1Var && seg == "tmp" {
 			inExempt = true
 			depth = 0
 			continue
@@ -2005,12 +2032,7 @@ func lastTempMatchOffset(text, maskedText string, spec DocReaderLangSpec, tempVa
 			}
 		}
 	}
-	last := -1
-	for _, loc := range universalTempPathRE.FindAllStringIndex(text, -1) {
-		if isValidTempPathMatch(text, loc[0], loc[1]) && loc[0] > last {
-			last = loc[0]
-		}
-	}
+	last := findTempPathMatchOffset(text, spec.CommentStyle, spec.RawBacktickStrings, true)
 	codeText := maskedText
 	if codeText == "" && text != "" {
 		codeText = maskQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings)
@@ -2032,78 +2054,151 @@ func lastTempMatchOffset(text, maskedText string, spec DocReaderLangSpec, tempVa
 	return last
 }
 
-func isValidTempPathMatch(text string, matchStart, matchEnd int) bool {
+func extractTempPathTokenSpan(text string, matchStart, matchEnd int) (prefixStart, tokEnd int, ok bool) {
 	if matchStart < 0 || matchEnd > len(text) || matchStart >= matchEnd {
-		return false
+		return 0, 0, false
 	}
-	prefixStart := matchStart
+	prefixStart = matchStart
 	switch text[prefixStart] {
 	case ' ', '\t', '\r', '\n', '"', '\'', '`', '(', '=', ',':
 		prefixStart++
 	}
 	if prefixStart >= len(text) {
-		return false
+		return 0, 0, false
 	}
-	tokEnd := matchEnd
+	tokEnd = matchEnd
 	for tokEnd < len(text) {
 		ch := text[tokEnd]
-		if ch == '"' || ch == '\'' || ch == '`' || ch == ')' || ch == ']' || ch == '}' ||
-			ch == ',' || ch == ';' || ch == '<' || ch == '>' || ch == '|' || ch == '&' ||
-			unicode.IsSpace(rune(ch)) {
+		// Stop on every universalTempPathRE leading delimiter (including '(' and '=')
+		// as well as closing/shell delimiters so token spans are pairwise-disjoint O(N).
+		if ch == '"' || ch == '\'' || ch == '`' || ch == '(' || ch == ')' || ch == '[' ||
+			ch == ']' || ch == '}' || ch == '=' || ch == ',' || ch == ';' || ch == '<' ||
+			ch == '>' || ch == '|' || ch == '&' || unicode.IsSpace(rune(ch)) {
 			break
 		}
 		tokEnd++
 	}
-	tok := text[prefixStart:tokEnd]
-	if !isSyntheticOrTempExemptPath(tok) {
-		return false
+	return prefixStart, tokEnd, true
+}
+
+func findTempPathMatchOffset(text, commentStyle string, rawBacktickStrings, wantLast bool) int {
+	locs := universalTempPathRE.FindAllStringIndex(text, -1)
+	if len(locs) == 0 {
+		return -1
 	}
-	if tokEnd < len(text) && (text[tokEnd] == '"' || text[tokEnd] == '\'' || text[tokEnd] == '`') {
-		rest := text[tokEnd+1:]
-		depth := 0
-		for i := 0; i < len(rest); i++ {
-			c := rest[i]
-			if c == '(' || c == '[' {
-				depth++
-				continue
-			}
-			if c == ')' || c == ']' {
-				if depth == 0 {
-					break
-				}
-				depth--
-				continue
-			}
-			if depth == 0 && (c == ';' || c == '\n') {
-				break
-			}
-			if depth == 0 && (c == '"' || c == '\'' || c == '`') {
-				q := c
-				j := i + 1
-				for j < len(rest) && rest[j] != q && rest[j] != '\n' {
-					if rest[j] == '\\' && j+1 < len(rest) {
-						j += 2
-						continue
-					}
-					j++
-				}
-				if j < len(rest) && rest[j] == q {
-					if containsDotDotSegment(rest[i+1 : j]) {
-						return false
-					}
-					i = j
-				}
+
+	// Fast path: without any ".." in text, no matched token or subsequent
+	// same-scope quoted argument can contain a ".." traversal segment.
+	if !strings.Contains(text, "..") {
+		start, end, step := 0, len(locs), 1
+		if wantLast {
+			start, end, step = len(locs)-1, -1, -1
+		}
+		for i := start; i != end; i += step {
+			prefixStart, tokEnd, ok := extractTempPathTokenSpan(text, locs[i][0], locs[i][1])
+			if ok && isSyntheticOrTempExemptPath(text[prefixStart:tokEnd]) {
+				return locs[i][0]
 			}
 		}
+		return -1
 	}
-	return true
+
+	type tempPathCand struct {
+		matchStart      int
+		tokEnd          int
+		scopeID         int
+		needsQuoteCheck bool
+		inQuotedLiteral bool
+	}
+	cands := make([]tempPathCand, 0, len(locs))
+	for _, loc := range locs {
+		prefixStart, tokEnd, ok := extractTempPathTokenSpan(text, loc[0], loc[1])
+		if !ok || !isSyntheticOrTempExemptPath(text[prefixStart:tokEnd]) {
+			continue
+		}
+		needsCheck := tokEnd < len(text) && (text[tokEnd] == '"' || text[tokEnd] == '\'' || text[tokEnd] == '`')
+		cands = append(cands, tempPathCand{
+			matchStart:      loc[0],
+			tokEnd:          tokEnd,
+			scopeID:         -1,
+			needsQuoteCheck: needsCheck,
+		})
+	}
+	if len(cands) == 0 {
+		return -1
+	}
+
+	// Extract dialect-accurate quoted string spans once in O(len(text)) time
+	// (handling C++14 digit separators, Rust lifetimes/raw strings, JS/TS
+	// escaped backticks, PowerShell/Lua/SQL/VB/COBOL quotes, and unclosed
+	// quote high-water marks), then walk text once to track scopes and bind
+	// every candidate inside or closed by a quoted literal.
+	spans := extractQuotedStringSpans(text, commentStyle, rawBacktickStrings)
+	scopeStack := []int{0}
+	scopeLastDotDot := []int{-1}
+	allocScope := func() int {
+		id := len(scopeLastDotDot)
+		scopeLastDotDot = append(scopeLastDotDot, -1)
+		return id
+	}
+
+	spanIdx := 0
+	candIdx := 0
+	n := len(text)
+	for i := 0; i < n; {
+		if spanIdx < len(spans) && i == spans[spanIdx].start {
+			sp := spans[spanIdx]
+			spanIdx++
+			curScope := scopeStack[len(scopeStack)-1]
+			closePos := sp.end - 1
+			for candIdx < len(cands) && cands[candIdx].tokEnd <= sp.start {
+				candIdx++
+			}
+			for candIdx < len(cands) && cands[candIdx].tokEnd <= closePos {
+				cands[candIdx].scopeID = curScope
+				cands[candIdx].inQuotedLiteral = true
+				candIdx++
+			}
+			if containsDotDotSegment(sp.val) {
+				scopeLastDotDot[curScope] = closePos
+			}
+			i = sp.end
+			continue
+		}
+		switch text[i] {
+		case '(', '[':
+			scopeStack = append(scopeStack, allocScope())
+		case ')', ']':
+			if len(scopeStack) > 1 {
+				scopeStack = scopeStack[:len(scopeStack)-1]
+			} else {
+				scopeStack[0] = allocScope()
+			}
+		case ';', '\n':
+			scopeStack[len(scopeStack)-1] = allocScope()
+		}
+		i++
+	}
+
+	start, end, step := 0, len(cands), 1
+	if wantLast {
+		start, end, step = len(cands)-1, -1, -1
+	}
+	for i := start; i != end; i += step {
+		c := cands[i]
+		if c.needsQuoteCheck || c.inQuotedLiteral {
+			if c.scopeID < 0 || scopeLastDotDot[c.scopeID] > c.tokEnd {
+				continue
+			}
+		}
+		return c.matchStart
+	}
+	return -1
 }
 
 func textUsesTemp(text, maskedText string, spec DocReaderLangSpec, tempVars map[string]bool) bool {
-	for _, loc := range universalTempPathRE.FindAllStringIndex(text, -1) {
-		if isValidTempPathMatch(text, loc[0], loc[1]) {
-			return true
-		}
+	if findTempPathMatchOffset(text, spec.CommentStyle, spec.RawBacktickStrings, false) >= 0 {
+		return true
 	}
 	codeText := maskedText
 	if codeText == "" && text != "" {
