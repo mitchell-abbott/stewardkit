@@ -32,6 +32,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `W3-R3-FC2` | Keep | Bar #3 / Simplification (Round 3) | Fixed in Round 4 | internal/hooks/guard.go — Hardened shell/git parser for POSIX # comments, adjacent redirection target-FD merges, sh -c option ordering, case arms/function defs/coproc, git --attr-source, += env appends, readonly/local, and git config core section mutations; decomposed unwrapCommandTokens. |
 | `W3-R3-FC3` | Keep | Bar #4/#1 (Round 3) | Fixed in Round 4 | internal/cli/sweep_prep.go, docs/{how-it-works,configuration}.md, CHANGELOG.md — Added upfront CLI --freeze/--scope conflict validation and synced docs for all six PreToolUse rules (including git_hook_bypass) and --freeze mutual exclusions. |
 | `W3-R3-FC4` | Keep | Simplification (Round 3) | Fixed in Round 4 | internal/hooks/compact_test.go — Extracted local seedVerifiedCompactReceipt t.Helper() deduplicating three verbatim receipt-seeding blocks. |
+| `W3-R4-FC1` | Keep | Bar #3 / Simplification (Round 4) | Fixed in Round 5 | internal/hooks/guard.go — Added ANSI-C single-quote handling across all shell scanners, unified scanParenSubEnd with command-position case-stack tracking, closed quoted parenthesized case arms and spaced function definitions, upgraded fish subshell extraction for -C/--init-command/multi--c/attached flags, and decomposed scanner/control-keyword complexity hotspots. |
 
 ## Completed Branches
 

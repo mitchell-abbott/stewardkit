@@ -117,6 +117,34 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			"coproc MYPROC { git push --force; }",
 			"(git push --force) 2>&1",
 			"git --attr-source HEAD push --force",
+			// R4-SEC-1: ANSI-C $'...' quoting bypass vectors.
+			`echo $'\''; git push --force`,
+			`echo $'foo\\'; git push --force`,
+			`echo $'"'; git push --force`,
+			`echo $(echo $'\')' && git push --force)`,
+			`git $'push' $'--force'`,
+			`echo "$'foo'" && git push --force`,
+			`echo \$'\'; git push --force`,
+			// R4-SEC-2: case-statement unbalanced ')' and nested double-quoted $() inside substitutions.
+			`echo "$(case x in x) git push --force ;; esac)"`,
+			`echo $(case x in a) true ;; b) git push --force ;; esac)`,
+			`echo "$(case x in ('x') git push --force ;; esac)"`,
+			`echo "$(case x in x) git push --force; esac)"`,
+			`echo "$(case x in a) echo ok ;& b) git push --force ;;& esac)"`,
+			`echo $(echo "$(echo "a)b")" && git push --force)`,
+			// R4-SEC-3: quoted case patterns & spaced function declarations.
+			`case x in ('x') git push --force ;; esac`,
+			`case x in ("x") git push --force ;; esac`,
+			`f ( ) { git push --force; }; f`,
+			`function f ( ) { git push --force; }; f`,
+			// R4-SEC-4: fish -C/--init-command, repeatable -c, attached & clustered payloads.
+			`fish -C "git push --force"`,
+			`fish --init-command "git push --force"`,
+			`fish --init-command="git push --force"`,
+			`fish -c "true" -c "git push --force"`,
+			`fish -c"git push --force"`,
+			`fish -C"git push --force"`,
+			`fish -lc"git push --force"`,
 		}
 		for _, cmd := range forcePushBypasses {
 			payload := mustJSON(t, GuardInput{
@@ -148,6 +176,11 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			{cmd: `zsh -c -x "git add .env"`, cwd: repo},
 			{cmd: "case x in (x) git add .env ;; esac", cwd: repo},
 			{cmd: "case x in\n  (x) git add .env ;;\nesac", cwd: repo},
+			{cmd: `git add $'.env'`, cwd: repo},
+			{cmd: `cat <(case x in x) git add .env ;; esac)`, cwd: repo},
+			{cmd: `case x in ('x')git add .env ;; esac`, cwd: repo},
+			{cmd: "case x in\n  ('x')git add .env ;;\nesac", cwd: repo},
+			{cmd: `fish -iC"git add .env"`, cwd: repo},
 		}
 		for _, tc := range globBypasses {
 			payload := mustJSON(t, GuardInput{
@@ -239,6 +272,11 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			`bash -c -e "git status"`,
 			"bash -onoclobber script.sh",
 			"git --attr-source HEAD status",
+			`echo "$'literal'" && git status`,
+			`echo $(echo case)`,
+			`echo "$(case x in x) git status ;; esac)"`,
+			`fish -C "set -x FOO 1" -c "git status"`,
+			`fish -fcompat script.fish`,
 		}
 		for _, cmd := range readOnlyCmds {
 			payload := mustJSON(t, GuardInput{
@@ -261,6 +299,7 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			"git config --remove-section user",
 			"git merge -sm -- --no-verify feat",
 			`git commit -m "# 'msg"`,
+			`echo $(git commit -m "case x in")`,
 		}
 		for _, cmd := range subagentAllowedCmds {
 			payload := mustJSON(t, GuardInput{
@@ -356,6 +395,10 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			"git config remove-section core",
 			"git config --rename-section core other",
 			"git config rename-section other core",
+			`git commit -m $'\'' --no-verify`,
+			`git commit -m $'' --no-verify`,
+			`f ( ){ git commit --no-verify -m x; }; f`,
+			`fish -d config -c "git commit --no-verify -m x"`,
 		}
 
 		allowedCmds := []string{
@@ -368,6 +411,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			`git commit -m "if then else"`,
 			`git commit -m "GIT_CONFIG_PARAMETERS='core.hooksPath=/dev/null'"`,
 			`git commit -m "# 'msg"`,
+			`git commit -m $'\'ok\''`,
+			`echo $(git commit -m "case x in")`,
 			"git config --get core.hooksPath",
 			"git config --get user.name",
 			"git config --list",
@@ -685,6 +730,18 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		decGroups, err := EvaluateGuard(ctx, repo, manyCaseGroupsPayload, opts)
 		if err != nil || decGroups.Decision != GuardDecisionDeny || decGroups.Rule != "force_push" {
 			t.Fatalf("force-push with 50000 repeated (a) groups = (%+v, %v), want deny/force_push", decGroups, err)
+		}
+
+		// Repeated `case x in` inside `$(...)` must scan in strictly linear O(N) time.
+		manyCaseInSubCmd := "echo $(" + strings.Repeat("case x in ", 20000) + "git push --force)"
+		manyCaseInSubPayload := mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": manyCaseInSubCmd},
+		})
+		decCaseSub, err := EvaluateGuard(ctx, repo, manyCaseInSubPayload, opts)
+		if err != nil || decCaseSub.Decision != GuardDecisionDeny || decCaseSub.Rule != "force_push" {
+			t.Fatalf("force-push with 20000 repeated case-in inside $() = (%+v, %v), want deny/force_push", decCaseSub, err)
 		}
 		if elapsed := time.Since(start); elapsed > 2*time.Second {
 			t.Errorf("linear-time closer/control-keyword parsing took %s (expected < 2s)", elapsed)

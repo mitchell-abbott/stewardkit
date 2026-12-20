@@ -601,329 +601,507 @@ func isShellWordStartDelim(ch byte) bool {
 	}
 }
 
+type shellQuoteState struct {
+	inSingle      bool
+	inDouble      bool
+	inAnsiCSingle bool
+	escaped       bool
+}
+
+func (q *shellQuoteState) quoted() bool {
+	return q.inSingle || q.inDouble || q.inAnsiCSingle
+}
+
+func (q *shellQuoteState) step(s string, i int, allowSingleDouble bool) (int, bool) {
+	ch := s[i]
+	if q.escaped {
+		q.escaped = false
+		return i, true
+	}
+	if ch == '\\' && !q.inSingle {
+		q.escaped = true
+		return i, true
+	}
+	if ch == '\'' && q.inAnsiCSingle {
+		q.inAnsiCSingle = false
+		return i, true
+	}
+	if q.inAnsiCSingle || !allowSingleDouble {
+		return i, false
+	}
+	if ch == '\'' && !q.inDouble {
+		q.inSingle = !q.inSingle
+		return i, true
+	}
+	if ch == '"' && !q.inSingle {
+		q.inDouble = !q.inDouble
+		return i, true
+	}
+	if !q.inSingle && !q.inDouble && ch == '$' && i+1 < len(s) && s[i+1] == '\'' {
+		q.inAnsiCSingle = true
+		return i + 1, true
+	}
+	return i, false
+}
+
+func skipShellComment(s string, i int) int {
+	for i+1 < len(s) && s[i+1] != '\n' {
+		i++
+	}
+	return i
+}
+
+func isParenSubStart(cmd string, i int, inDouble bool) bool {
+	return i+1 < len(cmd) && cmd[i+1] == '(' &&
+		(cmd[i] == '$' || (!inDouble && (cmd[i] == '<' || cmd[i] == '>')))
+}
+
+func scanBacktickSub(cmd string, start int, inDouble bool) (payload string, endIdx int, closed bool) {
+	var sb strings.Builder
+	for j := start; j < len(cmd); j++ {
+		c := cmd[j]
+		if c == '\\' && j+1 < len(cmd) {
+			next := cmd[j+1]
+			if next == '`' || next == '\\' || next == '$' || (inDouble && next == '"') {
+				sb.WriteByte(next)
+				j++
+				continue
+			}
+		}
+		if c == '`' {
+			return sb.String(), j, true
+		}
+		sb.WriteByte(c)
+	}
+	return sb.String(), len(cmd), false
+}
+
+const (
+	caseAwaitWord uint8 = iota
+	caseAwaitIn
+	caseInPattern
+	caseInBody
+)
+
+type caseFrame struct {
+	parenDepth     int
+	stage          uint8
+	patParen       bool
+	atPatternStart bool
+}
+
+type parenSubScanner struct {
+	depth       int
+	parenStack  []bool
+	caseStack   []caseFrame
+	q           shellQuoteState
+	cmdPos      bool
+	atWordStart bool
+	wordStart   int
+	wordQuoted  bool
+}
+
+func (s *parenSubScanner) topCaseAtDepth() *caseFrame {
+	if len(s.caseStack) == 0 {
+		return nil
+	}
+	top := &s.caseStack[len(s.caseStack)-1]
+	if top.parenDepth != s.depth {
+		return nil
+	}
+	return top
+}
+
+func (s *parenSubScanner) popCaseFrame() {
+	s.caseStack = s.caseStack[:len(s.caseStack)-1]
+}
+
+func (s *parenSubScanner) applyCaseWord(top *caseFrame, word string, quoted bool) bool {
+	switch top.stage {
+	case caseAwaitWord:
+		top.stage = caseAwaitIn
+		s.cmdPos = false
+		return true
+	case caseAwaitIn:
+		if !quoted && word == "in" {
+			top.stage = caseInPattern
+			top.patParen = false
+			top.atPatternStart = true
+			s.cmdPos = false
+			return true
+		}
+		s.popCaseFrame()
+		return true
+	case caseInPattern:
+		if !quoted && word == "esac" && top.atPatternStart && !top.patParen {
+			s.popCaseFrame()
+			s.cmdPos = false
+			return true
+		}
+		top.atPatternStart = false
+		return true
+	case caseInBody:
+		if !quoted && s.cmdPos && word == "esac" {
+			s.popCaseFrame()
+			s.cmdPos = false
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (s *parenSubScanner) flushWord(cmd string, end int) {
+	if s.q.quoted() {
+		return
+	}
+	if s.wordStart < 0 && !s.wordQuoted {
+		return
+	}
+	word := ""
+	if s.wordStart >= 0 {
+		word = cmd[s.wordStart:end]
+	}
+	quoted := s.wordQuoted
+	s.wordStart = -1
+	s.wordQuoted = false
+
+	if top := s.topCaseAtDepth(); top != nil && s.applyCaseWord(top, word, quoted) {
+		return
+	}
+	if !s.cmdPos {
+		return
+	}
+	if !quoted && word == "case" {
+		s.caseStack = append(s.caseStack, caseFrame{parenDepth: s.depth, stage: caseAwaitWord})
+		s.cmdPos = false
+		return
+	}
+	if !quoted && shellControlKeywords[word] {
+		return
+	}
+	s.cmdPos = false
+}
+
+func (s *parenSubScanner) handleCaseBodyTerminator(cmd string, j int) (int, bool) {
+	if cmd[j] != ';' || j+1 >= len(cmd) {
+		return j, false
+	}
+	next := cmd[j+1]
+	if next != ';' && next != '&' {
+		return j, false
+	}
+	advance := j + 1
+	if next == ';' && j+2 < len(cmd) && cmd[j+2] == '&' {
+		advance = j + 2
+	}
+	if top := s.topCaseAtDepth(); top != nil && top.stage == caseInBody {
+		top.stage = caseInPattern
+		top.patParen = false
+		top.atPatternStart = true
+		s.cmdPos = false
+	} else {
+		s.cmdPos = true
+	}
+	s.atWordStart = true
+	return advance, true
+}
+
+func (s *parenSubScanner) handleSeparator(cmd string, j int) int {
+	s.flushWord(cmd, j)
+	if nextJ, handled := s.handleCaseBodyTerminator(cmd, j); handled {
+		return nextJ
+	}
+	c := cmd[j]
+	top := s.topCaseAtDepth()
+	if top != nil && top.stage == caseAwaitWord && c != '\n' {
+		s.popCaseFrame()
+	} else if top != nil && top.stage == caseInPattern && c == '|' {
+		top.atPatternStart = false
+		s.cmdPos = false
+		s.atWordStart = true
+		return j
+	} else if top != nil && top.stage == caseInPattern && c == '\n' {
+		s.cmdPos = false
+		s.atWordStart = true
+		return j
+	}
+	s.cmdPos = true
+	s.atWordStart = true
+	return j
+}
+
+func (s *parenSubScanner) handleOpenParen(cmd string, j int) {
+	s.flushWord(cmd, j)
+	if top := s.topCaseAtDepth(); top != nil && top.stage == caseInPattern && top.atPatternStart && !top.patParen {
+		top.patParen = true
+		top.atPatternStart = false
+		s.atWordStart = true
+		return
+	}
+	s.parenStack = append(s.parenStack, false)
+	s.depth++
+	s.cmdPos = true
+	s.atWordStart = true
+}
+
+func (s *parenSubScanner) handleCloseParen(cmd string, j int) bool {
+	s.flushWord(cmd, j)
+	if top := s.topCaseAtDepth(); top != nil && top.stage == caseInPattern {
+		top.stage = caseInBody
+		top.patParen = false
+		s.cmdPos = true
+		s.atWordStart = true
+		return false
+	}
+	if len(s.parenStack) == 0 {
+		return true
+	}
+	s.q.inDouble = s.parenStack[len(s.parenStack)-1]
+	s.parenStack = s.parenStack[:len(s.parenStack)-1]
+	s.depth--
+	for len(s.caseStack) > 0 && s.caseStack[len(s.caseStack)-1].parenDepth > s.depth {
+		s.popCaseFrame()
+	}
+	if !s.q.inDouble {
+		s.wordQuoted = true
+	}
+	s.atWordStart = false
+	return false
+}
+
+func (s *parenSubScanner) stepQuotedOrEscape(cmd string, j int) (int, bool) {
+	if nextJ, consumed := s.q.step(cmd, j, true); consumed {
+		s.wordQuoted = true
+		s.atWordStart = false
+		return nextJ, true
+	}
+	if s.q.inSingle || s.q.inAnsiCSingle {
+		return j, true
+	}
+	if isParenSubStart(cmd, j, s.q.inDouble) {
+		s.parenStack = append(s.parenStack, s.q.inDouble)
+		s.q.inDouble = false
+		s.depth++
+		s.cmdPos = true
+		s.atWordStart = true
+		s.wordStart = -1
+		s.wordQuoted = false
+		return j + 1, true
+	}
+	return j, s.q.inDouble
+}
+
+// scanParenSubEnd finds the matching closing `)` for a `$(...)`, `<(...)`, or
+// `>(...)` substitution starting at cmd[start], tracking nested parentheses,
+// double-quoted nested `$(...)`, ANSI-C `$'...'` quotes, POSIX `#` comments,
+// and `case ... in pat) ... ;; esac` unbalanced pattern closers in O(N) time.
+func scanParenSubEnd(cmd string, start int) (endIdx int, closed bool) {
+	s := parenSubScanner{
+		cmdPos:      true,
+		atWordStart: true,
+		wordStart:   -1,
+	}
+	for j := start; j < len(cmd); j++ {
+		if nextJ, handled := s.stepQuotedOrEscape(cmd, j); handled {
+			j = nextJ
+			continue
+		}
+		c := cmd[j]
+		if s.atWordStart && c == '#' {
+			s.flushWord(cmd, j)
+			j = skipShellComment(cmd, j)
+			continue
+		}
+		switch c {
+		case ' ', '\t', '\r':
+			s.flushWord(cmd, j)
+			s.atWordStart = true
+		case ';', '\n', '&', '|':
+			j = s.handleSeparator(cmd, j)
+		case '(':
+			s.handleOpenParen(cmd, j)
+		case ')':
+			if s.handleCloseParen(cmd, j) {
+				return j, true
+			}
+		default:
+			if s.wordStart < 0 {
+				s.wordStart = j
+			}
+			s.atWordStart = isShellWordStartDelim(c)
+		}
+	}
+	return len(cmd), false
+}
+
 // extractCommandSubstitutions extracts top-level `$(...)`, `<(...)`, `>(...)`,
-// and backtick command substitution payloads outside single quotes, respecting
-// nested parentheses, inner quoting, and POSIX `#` comments at word start.
+// and backtick command substitution payloads outside single and ANSI-C quotes,
+// respecting nested parentheses, `case` patterns, inner quoting, and POSIX `#`
+// comments at word start.
 func extractCommandSubstitutions(cmd string) []string {
 	var subs []string
-	inSingle := false
-	inDouble := false
-	escaped := false
+	var q shellQuoteState
 	atWordStart := true
 
 	for i := 0; i < len(cmd); i++ {
+		if nextI, consumed := q.step(cmd, i, true); consumed {
+			i = nextI
+			atWordStart = false
+			continue
+		}
+		if q.inSingle || q.inAnsiCSingle {
+			continue
+		}
 		ch := cmd[i]
-		if escaped {
-			escaped = false
-			atWordStart = false
+		if !q.inDouble && atWordStart && ch == '#' {
+			i = skipShellComment(cmd, i)
 			continue
 		}
-		if ch == '\\' && !inSingle {
-			escaped = true
-			atWordStart = false
-			continue
-		}
-		if ch == '\'' && !inDouble {
-			inSingle = !inSingle
-			atWordStart = false
-			continue
-		}
-		if ch == '"' && !inSingle {
-			inDouble = !inDouble
-			atWordStart = false
-			continue
-		}
-		if inSingle {
-			continue
-		}
-		if !inDouble && atWordStart && ch == '#' {
-			for i+1 < len(cmd) && cmd[i+1] != '\n' {
-				i++
-			}
-			continue
-		}
-
-		isParenSub := (ch == '$' && i+1 < len(cmd) && cmd[i+1] == '(') ||
-			(!inDouble && (ch == '<' || ch == '>') && i+1 < len(cmd) && cmd[i+1] == '(')
-		if isParenSub {
-			start := i + 2
-			depth := 1
-			subSingle := false
-			subDouble := false
-			subEsc := false
-			subAtWordStart := true
-			closed := false
-			for j := start; j < len(cmd); j++ {
-				c := cmd[j]
-				if subEsc {
-					subEsc = false
-					subAtWordStart = false
-					continue
-				}
-				if c == '\\' && !subSingle {
-					subEsc = true
-					subAtWordStart = false
-					continue
-				}
-				if c == '\'' && !subDouble {
-					subSingle = !subSingle
-					subAtWordStart = false
-					continue
-				}
-				if c == '"' && !subSingle {
-					subDouble = !subDouble
-					subAtWordStart = false
-					continue
-				}
-				if !subSingle && !subDouble {
-					if subAtWordStart && c == '#' {
-						for j+1 < len(cmd) && cmd[j+1] != '\n' {
-							j++
-						}
-						continue
-					}
-					if c == '(' {
-						depth++
-					} else if c == ')' {
-						depth--
-						if depth == 0 {
-							subs = append(subs, cmd[start:j])
-							i = j
-							closed = true
-							break
-						}
-					}
-					subAtWordStart = isShellWordStartDelim(c)
-				}
-			}
+		if isParenSubStart(cmd, i, q.inDouble) {
+			endIdx, closed := scanParenSubEnd(cmd, i+2)
+			subs = append(subs, cmd[i+2:endIdx])
 			if !closed {
-				subs = append(subs, cmd[start:])
 				break
 			}
+			i = endIdx
 			atWordStart = false
 			continue
 		}
-
 		if ch == '`' {
-			var sb strings.Builder
-			closed := false
-			for j := i + 1; j < len(cmd); j++ {
-				c := cmd[j]
-				if c == '\\' && j+1 < len(cmd) {
-					next := cmd[j+1]
-					if next == '`' || next == '\\' || next == '$' || (inDouble && next == '"') {
-						sb.WriteByte(next)
-						j++
-						continue
-					}
-				}
-				if c == '`' {
-					subs = append(subs, sb.String())
-					i = j
-					closed = true
-					break
-				}
-				sb.WriteByte(c)
-			}
+			payload, endIdx, closed := scanBacktickSub(cmd, i+1, q.inDouble)
+			subs = append(subs, payload)
 			if !closed {
-				subs = append(subs, sb.String())
 				break
 			}
+			i = endIdx
 			atWordStart = false
 			continue
 		}
-
-		if !inDouble {
-			atWordStart = isShellWordStartDelim(ch)
-		} else {
-			atWordStart = false
-		}
+		atWordStart = !q.inDouble && isShellWordStartDelim(ch)
 	}
 	return subs
 }
 
+type shellSegmentSplitter struct {
+	segments      []string
+	cur           strings.Builder
+	atWordStart   bool
+	prevUnescaped byte
+}
+
+func (sp *shellSegmentSplitter) flush() {
+	if s := strings.TrimSpace(sp.cur.String()); s != "" {
+		sp.segments = append(sp.segments, s)
+	}
+	sp.cur.Reset()
+	sp.prevUnescaped = 0
+	sp.atWordStart = true
+}
+
+func (sp *shellSegmentSplitter) stepDelimiter(cmd string, i int) (int, bool) {
+	switch cmd[i] {
+	case ';', '\n', '\r':
+		sp.flush()
+		return i, true
+	case '&':
+		if i+1 < len(cmd) && cmd[i+1] == '&' {
+			sp.flush()
+			return i + 1, true
+		}
+		if i+1 < len(cmd) && cmd[i+1] == '>' {
+			sp.cur.WriteString("&>")
+			sp.prevUnescaped = '>'
+			sp.atWordStart = true
+			return i + 1, true
+		}
+		if sp.prevUnescaped == '>' || sp.prevUnescaped == '<' {
+			sp.cur.WriteByte('&')
+			sp.prevUnescaped = '&'
+			sp.atWordStart = true
+			return i, true
+		}
+		sp.flush()
+		return i, true
+	case '|':
+		if sp.prevUnescaped == '>' {
+			sp.cur.WriteByte('|')
+			sp.prevUnescaped = '|'
+			sp.atWordStart = true
+			return i, true
+		}
+		sp.flush()
+		if i+1 < len(cmd) && (cmd[i+1] == '|' || cmd[i+1] == '&') {
+			return i + 1, true
+		}
+		return i, true
+	default:
+		return i, false
+	}
+}
+
 // splitShellSegments splits a shell command string into individual command
 // segments on unquoted &&, ||, |, |&, ;, single &, and newline delimiters,
-// preserving `>&`, `<&`, and `&>` redirections, command substitutions, and
-// POSIX `#` comments at word start.
+// preserving `>&`, `<&`, and `&>` redirections, command substitutions,
+// ANSI-C `$'...'` quotes, and POSIX `#` comments at word start.
 func splitShellSegments(cmd string) []string {
-	var segments []string
-	var cur strings.Builder
-	inSingle := false
-	inDouble := false
+	sp := shellSegmentSplitter{atWordStart: true}
+	var q shellQuoteState
 	inBacktick := false
-	subParenDepth := 0
-	subSingle := false
-	subDouble := false
-	subAtWordStart := false
-	atWordStart := true
-	escaped := false
-	var prevUnescaped byte
-
-	flush := func() {
-		if s := strings.TrimSpace(cur.String()); s != "" {
-			segments = append(segments, s)
-		}
-		cur.Reset()
-		prevUnescaped = 0
-		atWordStart = true
-	}
 
 	for i := 0; i < len(cmd); i++ {
-		ch := cmd[i]
-		if escaped {
-			cur.WriteByte(ch)
-			escaped = false
-			prevUnescaped = 0
-			if subParenDepth > 0 {
-				subAtWordStart = false
+		wasEscaped := q.escaped
+		if nextI, consumed := q.step(cmd, i, !inBacktick); consumed {
+			sp.cur.WriteString(cmd[i : nextI+1])
+			if wasEscaped || q.escaped {
+				sp.prevUnescaped = 0
 			} else {
-				atWordStart = false
+				sp.prevUnescaped = cmd[nextI]
 			}
+			sp.atWordStart = false
+			i = nextI
 			continue
 		}
-		if subParenDepth > 0 {
-			if ch == '\\' && !subSingle {
-				cur.WriteByte(ch)
-				escaped = true
-				prevUnescaped = 0
-				subAtWordStart = false
-				continue
-			}
-			if ch == '\'' && !subDouble {
-				subSingle = !subSingle
-				cur.WriteByte(ch)
-				prevUnescaped = ch
-				subAtWordStart = false
-				continue
-			}
-			if ch == '"' && !subSingle {
-				subDouble = !subDouble
-				cur.WriteByte(ch)
-				prevUnescaped = ch
-				subAtWordStart = false
-				continue
-			}
-			if !subSingle && !subDouble {
-				if subAtWordStart && ch == '#' {
-					for i+1 < len(cmd) && cmd[i+1] != '\n' {
-						i++
-					}
-					continue
-				}
-				if ch == '(' {
-					subParenDepth++
-				} else if ch == ')' {
-					subParenDepth--
-					if subParenDepth == 0 {
-						atWordStart = false
-					}
-				}
-				subAtWordStart = isShellWordStartDelim(ch)
-			}
-			cur.WriteByte(ch)
-			prevUnescaped = ch
+		ch := cmd[i]
+		if !q.inSingle && !q.inAnsiCSingle && ch == '`' {
+			inBacktick = !inBacktick
+			sp.cur.WriteByte(ch)
+			sp.prevUnescaped = ch
+			sp.atWordStart = false
 			continue
 		}
-		if ch == '\\' && !inSingle {
-			cur.WriteByte(ch)
-			escaped = true
-			prevUnescaped = 0
-			atWordStart = false
+		if !q.inSingle && !q.inAnsiCSingle && !inBacktick && isParenSubStart(cmd, i, q.inDouble) {
+			endIdx, closed := scanParenSubEnd(cmd, i+2)
+			if !closed {
+				sp.cur.WriteString(cmd[i:])
+				break
+			}
+			sp.cur.WriteString(cmd[i : endIdx+1])
+			i = endIdx
+			sp.prevUnescaped = ')'
+			sp.atWordStart = false
 			continue
 		}
-		if ch == '\'' && !inDouble && !inBacktick {
-			inSingle = !inSingle
-			cur.WriteByte(ch)
-			prevUnescaped = ch
-			atWordStart = false
+		if q.quoted() || inBacktick {
+			sp.cur.WriteByte(ch)
+			sp.prevUnescaped = ch
 			continue
 		}
-		if ch == '"' && !inSingle && !inBacktick {
-			inDouble = !inDouble
-			cur.WriteByte(ch)
-			prevUnescaped = ch
-			atWordStart = false
+		if sp.atWordStart && ch == '#' {
+			i = skipShellComment(cmd, i)
 			continue
 		}
-		if !inSingle {
-			if ch == '`' {
-				inBacktick = !inBacktick
-				cur.WriteByte(ch)
-				prevUnescaped = ch
-				atWordStart = false
-				continue
-			}
-			if !inBacktick &&
-				((ch == '$' && i+1 < len(cmd) && cmd[i+1] == '(') ||
-					(!inDouble && (ch == '<' || ch == '>') && i+1 < len(cmd) && cmd[i+1] == '(')) {
-				subParenDepth = 1
-				subSingle = false
-				subDouble = false
-				subAtWordStart = true
-				cur.WriteByte(ch)
-				cur.WriteByte('(')
-				i++
-				prevUnescaped = '('
-				continue
-			}
+		if nextI, handled := sp.stepDelimiter(cmd, i); handled {
+			i = nextI
+			continue
 		}
-
-		if !inSingle && !inDouble && !inBacktick && subParenDepth == 0 {
-			if atWordStart && ch == '#' {
-				for i+1 < len(cmd) && cmd[i+1] != '\n' {
-					i++
-				}
-				continue
-			}
-			switch ch {
-			case ';', '\n', '\r':
-				flush()
-				continue
-			case '&':
-				if i+1 < len(cmd) && cmd[i+1] == '&' {
-					flush()
-					i++
-					continue
-				}
-				if i+1 < len(cmd) && cmd[i+1] == '>' {
-					cur.WriteByte('&')
-					cur.WriteByte('>')
-					i++
-					prevUnescaped = '>'
-					atWordStart = true
-					continue
-				}
-				if prevUnescaped == '>' || prevUnescaped == '<' {
-					cur.WriteByte('&')
-					prevUnescaped = '&'
-					atWordStart = true
-					continue
-				}
-				flush()
-				continue
-			case '|':
-				if prevUnescaped == '>' {
-					cur.WriteByte('|')
-					prevUnescaped = '|'
-					atWordStart = true
-					continue
-				}
-				flush()
-				if i+1 < len(cmd) && (cmd[i+1] == '|' || cmd[i+1] == '&') {
-					i++
-				}
-				continue
-			}
-		}
-		cur.WriteByte(ch)
-		prevUnescaped = ch
-		if !inSingle && !inDouble && !inBacktick {
-			atWordStart = isShellWordStartDelim(ch)
-		}
+		sp.cur.WriteByte(ch)
+		sp.prevUnescaped = ch
+		sp.atWordStart = isShellWordStartDelim(ch)
 	}
-	flush()
-	return segments
+	sp.flush()
+	return sp.segments
 }
 
 // stripTrailingUnmatchedClosers removes unmatched trailing unquoted `)` and `}`
@@ -934,9 +1112,7 @@ func stripTrailingUnmatchedClosers(s string, trimSpaces bool) string {
 	if s == "" {
 		return ""
 	}
-	inSingle := false
-	inDouble := false
-	escaped := false
+	var q shellQuoteState
 	openParen := 0
 	closeParen := 0
 	openBrace := 0
@@ -944,32 +1120,16 @@ func stripTrailingUnmatchedClosers(s string, trimSpaces bool) string {
 	tailStart := 0
 
 	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if escaped {
-			escaped = false
+		if nextI, consumed := q.step(s, i, true); consumed {
+			i = nextI
 			tailStart = i + 1
 			continue
 		}
-		if ch == '\\' && !inSingle {
-			escaped = true
+		if q.quoted() {
 			tailStart = i + 1
 			continue
 		}
-		if ch == '\'' && !inDouble {
-			inSingle = !inSingle
-			tailStart = i + 1
-			continue
-		}
-		if ch == '"' && !inSingle {
-			inDouble = !inDouble
-			tailStart = i + 1
-			continue
-		}
-		if inSingle || inDouble {
-			tailStart = i + 1
-			continue
-		}
-		switch ch {
+		switch s[i] {
 		case '(':
 			openParen++
 			tailStart = i + 1
@@ -1075,117 +1235,126 @@ func isAllASCIIDigits(s string) bool {
 	return true
 }
 
+type shellTokenizer struct {
+	tokens                    []shellToken
+	cur                       strings.Builder
+	q                         shellQuoteState
+	inToken                   bool
+	tokenQuoted               bool
+	parenDepth                int
+	braceDepth                int
+	prevWasRedirNeedingTarget bool
+}
+
+func (tz *shellTokenizer) flush() {
+	if tz.inToken {
+		val := tz.cur.String()
+		quoted := tz.tokenQuoted
+		tz.tokens = append(tz.tokens, shellToken{val: val, quoted: quoted})
+		if !quoted {
+			_, tz.prevWasRedirNeedingTarget = classifyRedirectionToken(val)
+		} else {
+			tz.prevWasRedirNeedingTarget = false
+		}
+		tz.cur.Reset()
+		tz.inToken = false
+		tz.tokenQuoted = false
+	}
+	tz.parenDepth = 0
+	tz.braceDepth = 0
+}
+
+func (tz *shellTokenizer) stepQuote(seg string, i int) (int, bool) {
+	wasEscaped := tz.q.escaped
+	if nextI, consumed := tz.q.step(seg, i, true); consumed {
+		if wasEscaped {
+			tz.cur.WriteByte(seg[i])
+		}
+		tz.inToken = true
+		tz.tokenQuoted = true
+		return nextI, true
+	}
+	if tz.q.quoted() {
+		tz.cur.WriteByte(seg[i])
+		tz.inToken = true
+		return i, true
+	}
+	return i, false
+}
+
+func (tz *shellTokenizer) stepGroup(ch byte) bool {
+	switch ch {
+	case '(':
+		if !tz.inToken {
+			tz.tokens = append(tz.tokens, shellToken{val: "(", quoted: false})
+			tz.prevWasRedirNeedingTarget = false
+			return true
+		}
+		tz.parenDepth++
+	case ')':
+		if tz.parenDepth > 0 {
+			tz.parenDepth--
+			return false
+		}
+		tz.flush()
+		if len(tz.tokens) == 0 || tz.tokens[len(tz.tokens)-1].quoted || tz.tokens[len(tz.tokens)-1].val != ")" {
+			tz.tokens = append(tz.tokens, shellToken{val: ")", quoted: false})
+		}
+		tz.prevWasRedirNeedingTarget = false
+		return true
+	case '{':
+		tz.braceDepth++
+	case '}':
+		if tz.braceDepth > 0 {
+			tz.braceDepth--
+			return false
+		}
+		tz.flush()
+		return true
+	}
+	return false
+}
+
 // tokenizeShellSegment tokenizes a single shell command segment in O(N) time
-// respecting single quotes, double quotes, and backslash escapes, splitting
-// unquoted redirection operators (keeping immediately preceding unquoted
-// all-digit fds attached only when not already a target of a preceding
-// redirection) and emitting/flushing unmatched unquoted `)` / `}` closers at
-// depth 0 while preserving balanced pairs such as `:(literal).env` and `HEAD@{1}`.
+// respecting single quotes, double quotes, ANSI-C `$'...'` quotes, and
+// backslash escapes, splitting unquoted redirection operators (keeping
+// immediately preceding unquoted all-digit fds attached only when not already
+// a target of a preceding redirection) and emitting standalone unquoted `(` and
+// unmatched unquoted `)` / `}` closers at depth 0 while preserving balanced
+// pairs such as `:(literal).env` and `HEAD@{1}`.
 func tokenizeShellSegment(seg string) []shellToken {
-	var tokens []shellToken
-	var cur strings.Builder
-	inToken := false
-	tokenQuoted := false
-	inSingle := false
-	inDouble := false
-	escaped := false
-	parenDepth := 0
-	braceDepth := 0
-	prevWasRedirNeedingTarget := false
-
-	flush := func() {
-		if inToken {
-			val := cur.String()
-			quoted := tokenQuoted
-			tokens = append(tokens, shellToken{val: val, quoted: quoted})
-			if !quoted {
-				_, prevWasRedirNeedingTarget = classifyRedirectionToken(val)
-			} else {
-				prevWasRedirNeedingTarget = false
-			}
-			cur.Reset()
-			inToken = false
-			tokenQuoted = false
-		}
-		parenDepth = 0
-		braceDepth = 0
-	}
-
+	var tz shellTokenizer
 	for i := 0; i < len(seg); i++ {
+		if nextI, handled := tz.stepQuote(seg, i); handled {
+			i = nextI
+			continue
+		}
 		ch := seg[i]
-		if escaped {
-			cur.WriteByte(ch)
-			inToken = true
-			tokenQuoted = true
-			escaped = false
+		if ch == ' ' || ch == '\t' {
+			tz.flush()
 			continue
 		}
-		if ch == '\\' && !inSingle {
-			escaped = true
-			inToken = true
-			tokenQuoted = true
-			continue
-		}
-		if ch == '\'' && !inDouble {
-			inSingle = !inSingle
-			inToken = true
-			tokenQuoted = true
-			continue
-		}
-		if ch == '"' && !inSingle {
-			inDouble = !inDouble
-			inToken = true
-			tokenQuoted = true
-			continue
-		}
-		if !inSingle && !inDouble {
-			if ch == ' ' || ch == '\t' {
-				flush()
-				continue
+		if opLen := matchUnquotedRedirOp(seg[i:]); opLen > 0 {
+			op := seg[i : i+opLen]
+			if tz.inToken && !tz.tokenQuoted && !tz.prevWasRedirNeedingTarget && op[0] != '&' && isAllASCIIDigits(tz.cur.String()) {
+				tz.cur.WriteString(op)
+				tz.flush()
+			} else {
+				tz.flush()
+				tz.tokens = append(tz.tokens, shellToken{val: op, quoted: false})
+				_, tz.prevWasRedirNeedingTarget = classifyRedirectionToken(op)
 			}
-			if opLen := matchUnquotedRedirOp(seg[i:]); opLen > 0 {
-				op := seg[i : i+opLen]
-				if inToken && !tokenQuoted && !prevWasRedirNeedingTarget && op[0] != '&' && isAllASCIIDigits(cur.String()) {
-					cur.WriteString(op)
-					flush()
-				} else {
-					flush()
-					tokens = append(tokens, shellToken{val: op, quoted: false})
-					_, prevWasRedirNeedingTarget = classifyRedirectionToken(op)
-				}
-				i += opLen - 1
-				continue
-			}
-			switch ch {
-			case '(':
-				parenDepth++
-			case ')':
-				if parenDepth > 0 {
-					parenDepth--
-				} else {
-					flush()
-					if len(tokens) == 0 || tokens[len(tokens)-1].quoted || tokens[len(tokens)-1].val != ")" {
-						tokens = append(tokens, shellToken{val: ")", quoted: false})
-					}
-					prevWasRedirNeedingTarget = false
-					continue
-				}
-			case '{':
-				braceDepth++
-			case '}':
-				if braceDepth > 0 {
-					braceDepth--
-				} else {
-					flush()
-					continue
-				}
-			}
+			i += opLen - 1
+			continue
 		}
-		cur.WriteByte(ch)
-		inToken = true
+		if tz.stepGroup(ch) {
+			continue
+		}
+		tz.cur.WriteByte(ch)
+		tz.inToken = true
 	}
-	flush()
-	return tokens
+	tz.flush()
+	return tz.tokens
 }
 
 func classifyRedirectionToken(tok string) (isRedir bool, needsTarget bool) {
@@ -1293,27 +1462,109 @@ func isCoprocCompoundStart(tok shellToken) bool {
 	return coprocCompoundStartKeywords[tok.val]
 }
 
+func advanceTokenSuffix(tokens []shellToken, offset int) []shellToken {
+	if offset >= len(tokens[0].val) {
+		return tokens[1:]
+	}
+	tokens[0].val = tokens[0].val[offset:]
+	return tokens
+}
+
+func stripLeadingEmptyParens(tokens []shellToken) ([]shellToken, bool) {
+	if len(tokens) == 0 || tokens[0].quoted {
+		return tokens, false
+	}
+	if strings.HasPrefix(tokens[0].val, "()") {
+		return advanceTokenSuffix(tokens, 2), true
+	}
+	if tokens[0].val == "(" && len(tokens) >= 2 && !tokens[1].quoted && strings.HasPrefix(tokens[1].val, ")") {
+		return advanceTokenSuffix(tokens[1:], 1), true
+	}
+	return tokens, false
+}
+
+func stripLeadingFunctionKeyword(rest []shellToken) []shellToken {
+	if !rest[0].quoted {
+		tv := rest[0].val
+		nameLen := shellFuncNamePrefixLen(tv)
+		if nameLen > 0 && strings.HasPrefix(tv[nameLen:], "()") {
+			return advanceTokenSuffix(rest, nameLen+2)
+		}
+		if nameLen > 0 && nameLen < len(tv) && (tv[nameLen] == '{' || tv[nameLen] == '(') {
+			return advanceTokenSuffix(rest, nameLen)
+		}
+	}
+	afterName := rest[1:]
+	if stripped, ok := stripLeadingEmptyParens(afterName); ok {
+		return stripped
+	}
+	return afterName
+}
+
+func stripLeadingFuncDecl(tokens []shellToken) ([]shellToken, bool) {
+	v := tokens[0].val
+	if v == "function" && len(tokens) >= 2 {
+		return stripLeadingFunctionKeyword(tokens[1:]), true
+	}
+	nameLen := shellFuncNamePrefixLen(v)
+	if nameLen == 0 {
+		return tokens, false
+	}
+	if strings.HasPrefix(v[nameLen:], "()") {
+		return advanceTokenSuffix(tokens, nameLen+2), true
+	}
+	if nameLen == len(v) {
+		if stripped, ok := stripLeadingEmptyParens(tokens[1:]); ok {
+			return stripped, true
+		}
+	}
+	return tokens, false
+}
+
+func stripLeadingCaseHeader(tokens []shellToken) ([]shellToken, bool) {
+	// Case arm pattern: `<pat> ) <cmd>...` (pattern token may be quoted).
+	if len(tokens) > 2 && !tokens[1].quoted && tokens[1].val == ")" {
+		return tokens[2:], true
+	}
+	if tokens[0].quoted {
+		return tokens, false
+	}
+	v := tokens[0].val
+	if v == "case" && len(tokens) >= 3 && !tokens[2].quoted && tokens[2].val == "in" {
+		return tokens[3:], true
+	}
+	if strings.HasPrefix(v, "(") {
+		if closeIdx := strings.IndexByte(v, ')'); closeIdx > 0 {
+			if closeIdx < len(v)-1 {
+				return advanceTokenSuffix(tokens, closeIdx+1), true
+			}
+			if len(tokens) > 1 {
+				return tokens[1:], true
+			}
+		}
+	}
+	if len(tokens) > 1 && strings.HasSuffix(v, ")") && !strings.ContainsRune(v[:len(v)-1], '(') {
+		return tokens[1:], true
+	}
+	return tokens, false
+}
+
 // stripLeadingControlKeywords removes leading unquoted POSIX reserved words
 // (`if`, `then`, `else`, `elif`, `do`, `while`, `until`, `!`), `case <word> in`
 // and case-arm pattern headers (`<pat>)` / `(<pat>)`), function definitions
-// (`f() {`, `f () {`, `function f [()] {`), `coproc [NAME]`, and immediately
-// following unquoted grouping prefixes (`(`, `)`, `{`, `}`, `!`) at command
-// position while leaving quoted tokens and arguments intact.
+// (`f() {`, `f () {`, `f ( ) {`, `function f [()] {`), `coproc [NAME]`, and
+// immediately following unquoted grouping prefixes (`(`, `)`, `{`, `}`, `!`) at
+// command position while leaving quoted tokens and arguments intact.
 func stripLeadingControlKeywords(tokens []shellToken) []shellToken {
 	for len(tokens) > 0 {
-		// Case arm pattern: `<pat> ) <cmd>...` (pattern token may be quoted).
-		if len(tokens) > 2 && !tokens[1].quoted && tokens[1].val == ")" {
-			tokens = tokens[2:]
+		if next, ok := stripLeadingCaseHeader(tokens); ok {
+			tokens = next
 			continue
 		}
 		if tokens[0].quoted {
 			break
 		}
 		v := tokens[0].val
-		if v == "case" && len(tokens) >= 3 && !tokens[2].quoted && tokens[2].val == "in" {
-			tokens = tokens[3:]
-			continue
-		}
 		if v == "coproc" {
 			tokens = tokens[1:]
 			if len(tokens) >= 2 && !tokens[0].quoted && isShellFuncName(tokens[0].val) && isCoprocCompoundStart(tokens[1]) {
@@ -1321,68 +1572,8 @@ func stripLeadingControlKeywords(tokens []shellToken) []shellToken {
 			}
 			continue
 		}
-		if v == "function" && len(tokens) >= 2 {
-			tokens = tokens[1:]
-			if !tokens[0].quoted {
-				tv := tokens[0].val
-				if nameLen := shellFuncNamePrefixLen(tv); nameLen > 0 {
-					if strings.HasPrefix(tv[nameLen:], "()") {
-						if rest := tv[nameLen+2:]; rest == "" {
-							tokens = tokens[1:]
-						} else {
-							tokens[0].val = rest
-						}
-						continue
-					}
-					if nameLen < len(tv) && (tv[nameLen] == '{' || tv[nameLen] == '(') {
-						tokens[0].val = tv[nameLen:]
-						continue
-					}
-				}
-			}
-			tokens = tokens[1:]
-			if len(tokens) > 0 && !tokens[0].quoted && strings.HasPrefix(tokens[0].val, "()") {
-				if rest := tokens[0].val[2:]; rest == "" {
-					tokens = tokens[1:]
-				} else {
-					tokens[0].val = rest
-				}
-			}
-			continue
-		}
-		nameLen := shellFuncNamePrefixLen(v)
-		if nameLen > 0 && strings.HasPrefix(v[nameLen:], "()") {
-			if rest := v[nameLen+2:]; rest == "" {
-				tokens = tokens[1:]
-			} else {
-				tokens[0].val = rest
-			}
-			continue
-		}
-		if nameLen > 0 && nameLen == len(v) && len(tokens) >= 2 && !tokens[1].quoted && strings.HasPrefix(tokens[1].val, "()") {
-			if rest := tokens[1].val[2:]; rest == "" {
-				tokens = tokens[2:]
-			} else {
-				tokens = tokens[1:]
-				tokens[0].val = rest
-			}
-			continue
-		}
-		if strings.HasPrefix(v, "(") {
-			if closeIdx := strings.IndexByte(v, ')'); closeIdx > 0 {
-				if closeIdx == len(v)-1 {
-					if len(tokens) > 1 {
-						tokens = tokens[1:]
-						continue
-					}
-				} else {
-					tokens[0].val = v[closeIdx+1:]
-					continue
-				}
-			}
-		}
-		if len(tokens) > 1 && strings.HasSuffix(v, ")") && !strings.ContainsRune(v[:len(v)-1], '(') {
-			tokens = tokens[1:]
+		if next, ok := stripLeadingFuncDecl(tokens); ok {
+			tokens = next
 			continue
 		}
 		if shellControlKeywords[v] {
@@ -1617,113 +1808,235 @@ func unwrapCommandTokens(tokens []string) (bin string, args []string, envVars []
 	return "", nil, envVars, extraPayloads
 }
 
-func extractSubshellPayload(bin string, args []string) (string, bool) {
-	switch bin {
-	case "cmd":
-		for i := 0; i < len(args); i++ {
-			lower := strings.ToLower(args[i])
-			if lower == "/c" || lower == "/k" {
-				if i+1 < len(args) {
-					return strings.Join(args[i+1:], " "), true
-				}
-				return "", false
-			}
-			if (strings.HasPrefix(lower, "/c") || strings.HasPrefix(lower, "/k")) && len(args[i]) > 2 {
-				rest := append([]string{args[i][2:]}, args[i+1:]...)
-				return strings.Join(rest, " "), true
-			}
-		}
-		return "", false
+var fishLongValueFlags = map[string]bool{
+	"--debug":           true,
+	"--debug-output":    true,
+	"--profile":         true,
+	"--profile-startup": true,
+	"--features":        true,
+}
 
-	case "pwsh", "powershell":
-		for i := 0; i < len(args); i++ {
-			lower := strings.ToLower(args[i])
-			switch lower {
-			case "-c", "-cmd", "-command", "/c", "/command":
-				if i+1 < len(args) {
-					return strings.Join(args[i+1:], " "), true
-				}
-				return "", false
-			case "-file", "-f":
-				return "", false
-			case "-executionpolicy", "-ep", "-workingdirectory", "-wd", "-inputformat", "-outputformat":
-				i++
+func extractCmdSubshellPayload(args []string) (string, bool) {
+	for i := 0; i < len(args); i++ {
+		lower := strings.ToLower(args[i])
+		if lower == "/c" || lower == "/k" {
+			if i+1 < len(args) {
+				return strings.Join(args[i+1:], " "), true
 			}
+			return "", false
 		}
-		return "", false
-
-	case "fish":
-		for i := 0; i < len(args); i++ {
-			arg := args[i]
-			if arg == "--" {
-				return "", false
-			}
-			if arg == "-c" || arg == "--command" {
-				if i+1 < len(args) {
-					return args[i+1], true
-				}
-				return "", false
-			}
-			if payload, ok := strings.CutPrefix(arg, "--command="); ok {
-				return payload, true
-			}
-			if arg == "-o" || arg == "+o" || arg == "-C" || arg == "--init-command" ||
-				arg == "-d" || arg == "--debug" || arg == "--debug-output" ||
-				arg == "-p" || arg == "--profile" || arg == "--profile-startup" ||
-				arg == "-f" || arg == "--features" {
-				i++
-				continue
-			}
-			if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 && strings.ContainsRune(arg[1:], 'c') {
-				if i+1 < len(args) {
-					return args[i+1], true
-				}
-				return "", false
-			}
+		if (strings.HasPrefix(lower, "/c") || strings.HasPrefix(lower, "/k")) && len(args[i]) > 2 {
+			rest := append([]string{args[i][2:]}, args[i+1:]...)
+			return strings.Join(rest, " "), true
 		}
-		return "", false
+	}
+	return "", false
+}
 
-	default:
-		// POSIX / Unix shells: sh, bash, zsh, dash, ksh, ash.
-		hasC := false
-		i := 0
-		for ; i < len(args); i++ {
-			arg := args[i]
-			if arg == "--" || arg == "-" {
-				i++
-				break
+func extractPwshSubshellPayload(args []string) (string, bool) {
+	for i := 0; i < len(args); i++ {
+		switch strings.ToLower(args[i]) {
+		case "-c", "-cmd", "-command", "/c", "/command":
+			if i+1 < len(args) {
+				return strings.Join(args[i+1:], " "), true
 			}
-			if arg == "--rcfile" || arg == "--init-file" {
-				i++
-				continue
+			return "", false
+		case "-file", "-f":
+			return "", false
+		case "-executionpolicy", "-ep", "-workingdirectory", "-wd", "-inputformat", "-outputformat":
+			i++
+		}
+	}
+	return "", false
+}
+
+func consumeFishShortFlag(args []string, idx int) (nextIdx int, payload string, hasPayload bool) {
+	arg := args[idx]
+	for j := 1; j < len(arg); j++ {
+		switch arg[j] {
+		case 'c', 'C':
+			if j+1 < len(arg) {
+				return idx + 1, arg[j+1:], true
 			}
-			if strings.HasPrefix(arg, "--") {
-				continue
+			if idx+1 < len(args) {
+				return idx + 2, args[idx+1], true
 			}
-			if strings.HasPrefix(arg, "-") && len(arg) > 1 {
-				hitC, consumesNext := scanShortFlagCluster(arg, "oO", "c")
-				if hitC {
-					hasC = true
-				}
-				if consumesNext {
-					i++
-				}
-				continue
+			return idx + 1, "", false
+		case 'd', 'o', 'p', 'f':
+			if j+1 < len(arg) {
+				return idx + 1, "", false
 			}
-			if strings.HasPrefix(arg, "+") && len(arg) > 1 {
-				_, consumesNext := scanShortFlagCluster("-"+arg[1:], "oO", "")
-				if consumesNext {
-					i++
-				}
+			if idx+1 < len(args) {
+				return idx + 2, "", false
+			}
+			return idx + 1, "", false
+		}
+	}
+	return idx + 1, "", false
+}
+
+func extractFishPayloads(args []string) []string {
+	var payloads []string
+	for i := 0; i < len(args); {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if arg == "--command" || arg == "--init-command" {
+			if i+1 < len(args) {
+				payloads = append(payloads, args[i+1])
+				i += 2
 				continue
 			}
 			break
 		}
-		if hasC && i < len(args) {
-			return args[i], true
+		if payload, ok := strings.CutPrefix(arg, "--command="); ok {
+			payloads = append(payloads, payload)
+			i++
+			continue
 		}
-		return "", false
+		if payload, ok := strings.CutPrefix(arg, "--init-command="); ok {
+			payloads = append(payloads, payload)
+			i++
+			continue
+		}
+		if arg == "+o" || fishLongValueFlags[arg] {
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
+			nextIdx, payload, hasPayload := consumeFishShortFlag(args, i)
+			if hasPayload {
+				payloads = append(payloads, payload)
+			}
+			i = nextIdx
+			continue
+		}
+		i++
 	}
+	return payloads
+}
+
+func extractPOSIXSubshellPayload(args []string) (string, bool) {
+	hasC := false
+	i := 0
+	for ; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" || arg == "-" {
+			i++
+			break
+		}
+		if arg == "--rcfile" || arg == "--init-file" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "--") {
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			hitC, consumesNext := scanShortFlagCluster(arg, "oO", "c")
+			if hitC {
+				hasC = true
+			}
+			if consumesNext {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "+") && len(arg) > 1 {
+			if _, consumesNext := scanShortFlagCluster("-"+arg[1:], "oO", ""); consumesNext {
+				i++
+			}
+			continue
+		}
+		break
+	}
+	if hasC && i < len(args) {
+		return args[i], true
+	}
+	return "", false
+}
+
+func extractSubshellPayloads(bin string, args []string) []string {
+	switch bin {
+	case "cmd":
+		if payload, ok := extractCmdSubshellPayload(args); ok {
+			return []string{payload}
+		}
+		return nil
+	case "pwsh", "powershell":
+		if payload, ok := extractPwshSubshellPayload(args); ok {
+			return []string{payload}
+		}
+		return nil
+	case "fish":
+		return extractFishPayloads(args)
+	default:
+		if payload, ok := extractPOSIXSubshellPayload(args); ok {
+			return []string{payload}
+		}
+		return nil
+	}
+}
+
+func extractShellSegment(seg string, depth int, out *[]parsedShellCmd) {
+	cleanedSeg := stripSegmentGrouping(seg)
+	if cleanedSeg == "" {
+		return
+	}
+	rawToks := tokenizeShellSegment(cleanedSeg)
+	if len(rawToks) == 0 {
+		return
+	}
+	toks := stripLeadingControlKeywords(stripRedirectionTokens(rawToks))
+	if len(toks) == 0 {
+		return
+	}
+	vals := make([]string, len(toks))
+	for i, t := range toks {
+		vals[i] = t.val
+	}
+	bin, args, envVars, extraPayloads := unwrapCommandTokens(vals)
+	for _, payload := range extraPayloads {
+		extractShellCommands(payload, depth+1, out)
+		if len(*out) >= maxParsedShellCommands {
+			return
+		}
+	}
+	if bin == "" {
+		if len(envVars) > 0 && len(*out) < maxParsedShellCommands {
+			*out = append(*out, parsedShellCmd{envVars: envVars})
+		}
+		return
+	}
+	if bin == "eval" {
+		evalArgs := args
+		if len(evalArgs) > 0 && evalArgs[0] == "--" {
+			evalArgs = evalArgs[1:]
+		}
+		if len(evalArgs) > 0 {
+			extractShellCommands(strings.Join(evalArgs, " "), depth+1, out)
+		}
+	} else if subshellExecBins[bin] {
+		for _, payload := range extractSubshellPayloads(bin, args) {
+			extractShellCommands(payload, depth+1, out)
+			if len(*out) >= maxParsedShellCommands {
+				return
+			}
+		}
+	}
+	if len(*out) >= maxParsedShellCommands {
+		return
+	}
+	pc := parsedShellCmd{bin: bin, envVars: envVars, rawArgs: args}
+	if bin == "git" {
+		parsed := parseGitSubcommand(args)
+		pc.gitSub = parsed.subcmd
+		pc.gitArgs = parsed.subArgs
+		pc.gitWorkDirs = parsed.workDirs
+		pc.gitConfigPairs = parsed.configPairs
+	}
+	*out = append(*out, pc)
 }
 
 func extractShellCommands(cmd string, depth int, out *[]parsedShellCmd) {
@@ -1747,57 +2060,7 @@ func extractShellCommands(cmd string, depth int, out *[]parsedShellCmd) {
 		if len(*out) >= maxParsedShellCommands {
 			return
 		}
-		cleanedSeg := stripSegmentGrouping(seg)
-		if cleanedSeg == "" {
-			continue
-		}
-		rawToks := tokenizeShellSegment(cleanedSeg)
-		if len(rawToks) == 0 {
-			continue
-		}
-		toks := stripLeadingControlKeywords(stripRedirectionTokens(rawToks))
-		if len(toks) == 0 {
-			continue
-		}
-		vals := make([]string, len(toks))
-		for i, t := range toks {
-			vals[i] = t.val
-		}
-		bin, args, envVars, extraPayloads := unwrapCommandTokens(vals)
-		for _, payload := range extraPayloads {
-			extractShellCommands(payload, depth+1, out)
-		}
-		if bin == "" {
-			if len(envVars) > 0 && len(*out) < maxParsedShellCommands {
-				*out = append(*out, parsedShellCmd{envVars: envVars})
-			}
-			continue
-		}
-		if bin == "eval" {
-			evalArgs := args
-			if len(evalArgs) > 0 && evalArgs[0] == "--" {
-				evalArgs = evalArgs[1:]
-			}
-			if len(evalArgs) > 0 {
-				extractShellCommands(strings.Join(evalArgs, " "), depth+1, out)
-			}
-		} else if subshellExecBins[bin] {
-			if payload, ok := extractSubshellPayload(bin, args); ok {
-				extractShellCommands(payload, depth+1, out)
-			}
-		}
-		if len(*out) >= maxParsedShellCommands {
-			return
-		}
-		pc := parsedShellCmd{bin: bin, envVars: envVars, rawArgs: args}
-		if bin == "git" {
-			parsed := parseGitSubcommand(args)
-			pc.gitSub = parsed.subcmd
-			pc.gitArgs = parsed.subArgs
-			pc.gitWorkDirs = parsed.workDirs
-			pc.gitConfigPairs = parsed.configPairs
-		}
-		*out = append(*out, pc)
+		extractShellSegment(seg, depth, out)
 	}
 }
 
@@ -2688,7 +2951,7 @@ func collectRequiredAllowOnceActions(
 	}
 	var required []requiredAllowOnce
 
-	// Rule 4 (protected_files — ALL sessions): block unapproved edits to bar.protected_files.
+	// Rule 5 (protected_files — ALL sessions): block unapproved edits to bar.protected_files.
 	if len(insideRepoPaths) > 0 && len(cfg.Bar.ProtectedFiles) > 0 {
 		protectedHits := matchProtectedFiles(insideRepoPaths, cfg.Bar.ProtectedFiles, caseInsensitive, opts.Platform)
 		if len(protectedHits) > 0 {
@@ -2703,7 +2966,7 @@ func collectRequiredAllowOnceActions(
 		}
 	}
 
-	// Rule 5 (Hard Ban #1): Lead never edits repo files or runs mutating git/PR
+	// Rule 6 (Hard Ban #1): Lead never edits repo files or runs mutating git/PR
 	// commands when subagents are active.
 	isLeadSession := strings.TrimSpace(input.AgentType) == ""
 	if isLeadSession && isSubagentsActive(cfg, opts) {
