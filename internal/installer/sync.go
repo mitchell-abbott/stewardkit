@@ -205,13 +205,13 @@ func SyncRepo(ctx context.Context, repoRoot string, opts SyncOptions) (*SyncRepo
 	}
 
 	var (
-		bfStatus        *string
-		bfDetail        string
-		cfgBFStatus     *string
-		cfgBFDetail     string
-		cfgBFChanges    []string
-		bfBytes         []byte
-		cfg             *config.Config
+		bfStatus     *string
+		bfDetail     string
+		cfgBFStatus  *string
+		cfgBFDetail  string
+		cfgBFChanges []string
+		bfBytes      []byte
+		cfg          *config.Config
 	)
 
 	if opts.BackfillHarnesses || opts.BackfillConfig {

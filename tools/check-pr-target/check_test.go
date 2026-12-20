@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 )
 
 func TestIsNonReleasablePathClassification(t *testing.T) {
@@ -456,7 +459,17 @@ func TestFilesJSONFileSupportsStringsObjectsAndPaginatedSlurp(t *testing.T) {
 	if err := json.Unmarshal(stdout1.Bytes(), &rawMap); err != nil {
 		t.Fatalf("unmarshal json: %v", err)
 	}
-	expectedKeys := []string{"base_ref", "head_ref", "non_releasable_files", "ok", "reason", "releasable_files", "remediation"}
+	expectedKeys := []string{
+		"base_ref",
+		"head_ref",
+		"non_releasable_files",
+		"ok",
+		"reason",
+		"recommended_base",
+		"releasable_files",
+		"remediation",
+		"required_labels",
+	}
 	if len(rawMap) != len(expectedKeys) {
 		t.Fatalf("expected %d keys, got %d: %v", len(expectedKeys), len(rawMap), rawMap)
 	}
@@ -470,6 +483,12 @@ func TestFilesJSONFileSupportsStringsObjectsAndPaginatedSlurp(t *testing.T) {
 	}
 	if _, isSlice := rawMap["remediation"].([]any); !isSlice {
 		t.Errorf("expected remediation to be JSON array [], got %T", rawMap["remediation"])
+	}
+	if _, isSlice := rawMap["required_labels"].([]any); !isSlice {
+		t.Errorf("expected required_labels to be JSON array [], got %T", rawMap["required_labels"])
+	}
+	if rawMap["recommended_base"] != "main" {
+		t.Errorf("expected recommended_base='main', got %v", rawMap["recommended_base"])
 	}
 
 	// 2. Paginated `gh api --paginate --slurp` nested arrays + repeatable --file.
@@ -655,4 +674,472 @@ func TestInvalidCLIAndJSONInputsExitCleanly(t *testing.T) {
 			t.Error("expected symlinked --files-json-file to be rejected")
 		}
 	}
+}
+
+func TestRequireChangelogGateAndRecommendedFields(t *testing.T) {
+	// 1. Default (RequireChangelog=false) allows releasable PR on release/next without CHANGELOG.md.
+	noGate := EvaluatePRTarget(EvalRequest{
+		BaseRef:  "release/next",
+		HeadRef:  "feat/no-gate",
+		BaseRepo: "mitchell-abbott/stewardkit",
+		HeadRepo: "mitchell-abbott/stewardkit",
+		Files:    []string{"cmd/stewardkit/main.go"},
+	})
+	if !noGate.OK {
+		t.Fatalf("expected default evaluation without --require-changelog to pass, got %+v", noGate)
+	}
+	if noGate.RecommendedBase != "release/next" {
+		t.Errorf("expected recommended_base='release/next', got %q", noGate.RecommendedBase)
+	}
+	if noGate.RequiredLabels == nil || len(noGate.RequiredLabels) != 0 {
+		t.Errorf("expected non-nil empty required_labels, got %#v", noGate.RequiredLabels)
+	}
+
+	// 2. --require-changelog blocks release/next PR modifying releasable files without CHANGELOG.md.
+	var stdout, stderr bytes.Buffer
+	rc := run([]string{
+		"--base-ref", "release/next",
+		"--head-ref", "feat/missing-changelog",
+		"--base-repo", "mitchell-abbott/stewardkit",
+		"--head-repo", "mitchell-abbott/stewardkit",
+		"--file", "internal/cli/root.go",
+		"--require-changelog",
+		"--json",
+	}, &stdout, &stderr)
+	if rc != 1 {
+		t.Fatalf("expected rc=1 when CHANGELOG.md missing, got %d (stderr=%s)", rc, stderr.String())
+	}
+	var blocked TargetCheckResult
+	if err := json.Unmarshal(stdout.Bytes(), &blocked); err != nil {
+		t.Fatalf("unmarshal json: %v", err)
+	}
+	if blocked.OK {
+		t.Fatal("expected ok=false when CHANGELOG.md is missing")
+	}
+	if blocked.RecommendedBase != "release/next" {
+		t.Errorf("expected recommended_base='release/next', got %q", blocked.RecommendedBase)
+	}
+	if !reflect.DeepEqual(blocked.RequiredLabels, []string{"skip-changelog"}) {
+		t.Errorf("expected required_labels=[skip-changelog], got %#v", blocked.RequiredLabels)
+	}
+	wantReason := "Blocked: PR targeting 'release/next' modifies releasable file(s) without updating CHANGELOG.md (under ## [Unreleased])."
+	if blocked.Reason != wantReason {
+		t.Errorf("unexpected reason:\ngot:  %q\nwant: %q", blocked.Reason, wantReason)
+	}
+	joinedRem := strings.Join(blocked.Remediation, " ")
+	for _, needle := range []string{"## [Unreleased]", "CHANGELOG.md", "skip-changelog"} {
+		if !strings.Contains(joinedRem, needle) {
+			t.Errorf("expected %q in remediation, got %q", needle, joinedRem)
+		}
+	}
+
+	// 3. Human output for --require-changelog block writes releasable files and remediation to stderr.
+	var hOut, hErr bytes.Buffer
+	hRC := run([]string{
+		"--base-ref", "release/next",
+		"--head-ref", "feat/missing-changelog",
+		"--base-repo", "mitchell-abbott/stewardkit",
+		"--file", "internal/cli/root.go",
+		"--require-changelog",
+	}, &hOut, &hErr)
+	if hRC != 1 || hOut.Len() != 0 {
+		t.Fatalf("expected rc=1 and empty stdout, got rc=%d stdout=%q", hRC, hOut.String())
+	}
+	if !strings.Contains(hErr.String(), "Releasable files:") || !strings.Contains(hErr.String(), "skip-changelog") {
+		t.Errorf("expected human changelog remediation on stderr, got %q", hErr.String())
+	}
+
+	// 4. Present CHANGELOG.md (even with leading ./) passes --require-changelog.
+	withChangelog := EvaluatePRTarget(EvalRequest{
+		BaseRef:          "release/next",
+		HeadRef:          "feat/with-changelog",
+		BaseRepo:         "mitchell-abbott/stewardkit",
+		HeadRepo:         "mitchell-abbott/stewardkit",
+		Files:            []string{"internal/cli/root.go", "./CHANGELOG.md"},
+		RequireChangelog: true,
+	})
+	if !withChangelog.OK {
+		t.Fatalf("expected PR with CHANGELOG.md to pass --require-changelog, got %+v", withChangelog)
+	}
+	if withChangelog.RequiredLabels == nil || len(withChangelog.RequiredLabels) != 0 {
+		t.Errorf("expected non-nil empty required_labels, got %#v", withChangelog.RequiredLabels)
+	}
+
+	// 5. skip-changelog label bypasses --require-changelog case-insensitively.
+	withSkipLabel := EvaluatePRTarget(EvalRequest{
+		BaseRef:          "release/next",
+		HeadRef:          "feat/skip-cl",
+		BaseRepo:         "mitchell-abbott/stewardkit",
+		HeadRepo:         "mitchell-abbott/stewardkit",
+		Labels:           []string{"Skip-Changelog"},
+		Files:            []string{"internal/cli/root.go"},
+		RequireChangelog: true,
+	})
+	if !withSkipLabel.OK {
+		t.Fatalf("expected skip-changelog label to bypass --require-changelog, got %+v", withSkipLabel)
+	}
+	if withSkipLabel.RequiredLabels == nil || len(withSkipLabel.RequiredLabels) != 0 {
+		t.Errorf("expected non-nil empty required_labels, got %#v", withSkipLabel.RequiredLabels)
+	}
+
+	// 6. Non-releasable-only PR on release/next with allow-release does NOT trigger --require-changelog.
+	nonRelWithOverride := EvaluatePRTarget(EvalRequest{
+		BaseRef:          "release/next",
+		HeadRef:          "chore/ci-on-release",
+		BaseRepo:         "mitchell-abbott/stewardkit",
+		HeadRepo:         "mitchell-abbott/stewardkit",
+		Labels:           []string{"allow-release"},
+		Files:            []string{".github/workflows/ci.yml"},
+		RequireChangelog: true,
+	})
+	if !nonRelWithOverride.OK {
+		t.Fatalf("expected non-releasable-only PR with allow-release to pass even with --require-changelog, got %+v", nonRelWithOverride)
+	}
+	if nonRelWithOverride.RecommendedBase != "main" {
+		t.Errorf("expected recommended_base='main', got %q", nonRelWithOverride.RecommendedBase)
+	}
+	if nonRelWithOverride.RequiredLabels == nil || len(nonRelWithOverride.RequiredLabels) != 0 {
+		t.Errorf("expected non-nil empty required_labels, got %#v", nonRelWithOverride.RequiredLabels)
+	}
+
+	// 7. allow-release does NOT bypass --require-changelog when releasable files are present.
+	relWithAllowRelease := EvaluatePRTarget(EvalRequest{
+		BaseRef:          "release/next",
+		HeadRef:          "feat/mixed",
+		BaseRepo:         "mitchell-abbott/stewardkit",
+		HeadRepo:         "mitchell-abbott/stewardkit",
+		Labels:           []string{"allow-release"},
+		Files:            []string{"cmd/stewardkit/main.go"},
+		RequireChangelog: true,
+	})
+	if relWithAllowRelease.OK {
+		t.Fatal("expected allow-release NOT to bypass --require-changelog when releasable files are modified")
+	}
+	if !reflect.DeepEqual(relWithAllowRelease.RequiredLabels, []string{"skip-changelog"}) {
+		t.Errorf("expected required_labels=[skip-changelog], got %#v", relWithAllowRelease.RequiredLabels)
+	}
+
+	// 8. RequiredLabels & RecommendedBase for main and release/next blocks.
+	mainBlocked := EvaluatePRTarget(EvalRequest{
+		BaseRef:  "main",
+		HeadRef:  "feat/wrong-target",
+		BaseRepo: "mitchell-abbott/stewardkit",
+		HeadRepo: "mitchell-abbott/stewardkit",
+		Files:    []string{"README.md"},
+	})
+	if mainBlocked.OK || mainBlocked.RecommendedBase != "release/next" || !reflect.DeepEqual(mainBlocked.RequiredLabels, []string{"allow-main"}) {
+		t.Errorf("unexpected main block result: %+v", mainBlocked)
+	}
+
+	sameRepoBlocked := EvaluatePRTarget(EvalRequest{
+		BaseRef:  "main",
+		HeadRef:  "release/next",
+		BaseRepo: "mitchell-abbott/stewardkit",
+		HeadRepo: "mitchell-abbott/stewardkit",
+		Files:    []string{"cmd/stewardkit/main.go"},
+	})
+	if sameRepoBlocked.OK || sameRepoBlocked.RequiredLabels == nil || len(sameRepoBlocked.RequiredLabels) != 0 {
+		t.Errorf("expected same-repo release/next->main block with non-nil empty required_labels, got %+v", sameRepoBlocked)
+	}
+
+	relBlocked := EvaluatePRTarget(EvalRequest{
+		BaseRef:  "release/next",
+		HeadRef:  "chore/wrong-target",
+		BaseRepo: "mitchell-abbott/stewardkit",
+		HeadRepo: "mitchell-abbott/stewardkit",
+		Files:    []string{".github/workflows/ci.yml"},
+	})
+	if relBlocked.OK || relBlocked.RecommendedBase != "main" || !reflect.DeepEqual(relBlocked.RequiredLabels, []string{"allow-release"}) {
+		t.Errorf("unexpected release/next block result: %+v", relBlocked)
+	}
+}
+
+func runTestGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	res, err := gitutil.RunGit(context.Background(), dir, args...)
+	if err != nil {
+		t.Fatalf("git %v failed in %s: %v (stderr=%s)", args, dir, err, res.Stderr)
+	}
+	return res.Stdout
+}
+
+func writeTestFile(t *testing.T, repoDir, relPath, content string) {
+	t.Helper()
+	full := filepath.Join(repoDir, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func initTempGitRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	runTestGit(t, dir, "init", "-b", "main")
+	runTestGit(t, dir, "config", "user.name", "StewardKit Test")
+	runTestGit(t, dir, "config", "user.email", "test@stewardkit.local")
+	runTestGit(t, dir, "config", "commit.gpgsign", "false")
+	runTestGit(t, dir, "config", "core.autocrlf", "false")
+
+	writeTestFile(t, dir, "README.md", "# StewardKit\n")
+	writeTestFile(t, dir, "CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n")
+	writeTestFile(t, dir, "internal/cli/moved_helper.go", "package cli\n\n// MovedHelper has enough content for deterministic git rename detection.\nfunc MovedHelper() string {\n\treturn \"stewardkit-moved-helper-sentinel-payload\"\n}\n")
+	writeTestFile(t, dir, ".github/workflows/ci.yml", "name: CI\n")
+	runTestGit(t, dir, "add", ".")
+	runTestGit(t, dir, "commit", "-m", "initial commit")
+	return dir
+}
+
+func TestFromGitDiffLocalClassifierAndPolicyEvaluation(t *testing.T) {
+	t.Run("ReleasableDiffRecommendsReleaseNext", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		runTestGit(t, repo, "checkout", "-b", "feat/releasable")
+		writeTestFile(t, repo, "cmd/stewardkit/feature.go", "package main\n")
+		runTestGit(t, repo, "add", "cmd/stewardkit/feature.go")
+		runTestGit(t, repo, "commit", "-m", "add releasable file")
+
+		// Standalone local classifier mode (no --base-ref/--head-ref/--base-repo).
+		var stdout, stderr bytes.Buffer
+		rc := run([]string{"--from-git-diff", "main", "--repo", repo, "--json"}, &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+		}
+		var res TargetCheckResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal json: %v", err)
+		}
+		if !res.OK {
+			t.Fatalf("expected ok=true, got %+v", res)
+		}
+		if res.HeadRef != "feat/releasable" {
+			t.Errorf("expected inferred head_ref='feat/releasable', got %q", res.HeadRef)
+		}
+		if res.RecommendedBase != "release/next" {
+			t.Errorf("expected recommended_base='release/next', got %q", res.RecommendedBase)
+		}
+		if res.RequiredLabels == nil || len(res.RequiredLabels) != 0 {
+			t.Errorf("expected non-nil empty required_labels, got %#v", res.RequiredLabels)
+		}
+		if !reflect.DeepEqual(res.ReleasableFiles, []string{"cmd/stewardkit/feature.go"}) {
+			t.Errorf("unexpected releasable_files: %v", res.ReleasableFiles)
+		}
+
+		// Standalone + --require-changelog fails without CHANGELOG.md.
+		var clOut, clErr bytes.Buffer
+		clRC := run([]string{"--from-git-diff", "main", "--repo", repo, "--require-changelog", "--json"}, &clOut, &clErr)
+		if clRC != 1 {
+			t.Fatalf("expected rc=1 for standalone --require-changelog without CHANGELOG.md, got %d", clRC)
+		}
+		var clRes TargetCheckResult
+		if err := json.Unmarshal(clOut.Bytes(), &clRes); err != nil {
+			t.Fatalf("unmarshal json: %v", err)
+		}
+		if clRes.OK || clRes.RecommendedBase != "release/next" || !reflect.DeepEqual(clRes.RequiredLabels, []string{"skip-changelog"}) {
+			t.Errorf("unexpected standalone --require-changelog failure: %+v", clRes)
+		}
+
+		// Adding CHANGELOG.md makes standalone --require-changelog pass.
+		writeTestFile(t, repo, "CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n- Added feature.\n")
+		runTestGit(t, repo, "add", "CHANGELOG.md")
+		runTestGit(t, repo, "commit", "-m", "update changelog")
+		var okOut, okErr bytes.Buffer
+		okRC := run([]string{"--from-git-diff", "main", "--repo", repo, "--require-changelog", "--json"}, &okOut, &okErr)
+		if okRC != 0 {
+			t.Fatalf("expected rc=0 after updating CHANGELOG.md, got %d (stderr=%s)", okRC, okErr.String())
+		}
+		var okRes TargetCheckResult
+		if err := json.Unmarshal(okOut.Bytes(), &okRes); err != nil {
+			t.Fatalf("unmarshal json: %v", err)
+		}
+		if !okRes.OK || okRes.RecommendedBase != "release/next" || len(okRes.RequiredLabels) != 0 {
+			t.Errorf("unexpected standalone result after CHANGELOG.md update: %+v", okRes)
+		}
+	})
+
+	t.Run("NonReleasableDiffRecommendsMain", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		runTestGit(t, repo, "checkout", "-b", "chore/ci-only")
+		writeTestFile(t, repo, ".github/workflows/ci.yml", "name: CI updated\n")
+		writeTestFile(t, repo, "docs/nits/ci.md", "# Nits\n")
+		runTestGit(t, repo, "add", ".")
+		runTestGit(t, repo, "commit", "-m", "maintenance only")
+
+		var stdout, stderr bytes.Buffer
+		rc := run([]string{"--from-git-diff", "main", "--repo", repo, "--require-changelog", "--json"}, &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("expected rc=0 for non-releasable diff, got %d (stderr=%s)", rc, stderr.String())
+		}
+		var res TargetCheckResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal json: %v", err)
+		}
+		if !res.OK || res.RecommendedBase != "main" {
+			t.Errorf("expected ok=true and recommended_base='main', got %+v", res)
+		}
+		if res.RequiredLabels == nil || len(res.RequiredLabels) != 0 {
+			t.Errorf("expected non-nil empty required_labels, got %#v", res.RequiredLabels)
+		}
+		if len(res.ReleasableFiles) != 0 {
+			t.Errorf("expected zero releasable_files, got %v", res.ReleasableFiles)
+		}
+		if !reflect.DeepEqual(res.NonReleasableFiles, []string{".github/workflows/ci.yml", "docs/nits/ci.md"}) {
+			t.Errorf("unexpected non_releasable_files: %v", res.NonReleasableFiles)
+		}
+
+		// Human-readable standalone output writes to stdout.
+		var hOut, hErr bytes.Buffer
+		hRC := run([]string{"--from-git-diff", "main", "--repo", repo}, &hOut, &hErr)
+		if hRC != 0 || hErr.Len() != 0 || !strings.Contains(hOut.String(), "Recommended base: main") {
+			t.Errorf("unexpected human output: rc=%d stdout=%q stderr=%q", hRC, hOut.String(), hErr.String())
+		}
+	})
+
+	t.Run("RenameReleasableToNonReleasableCapturesBothPaths", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		runTestGit(t, repo, "checkout", "-b", "refactor/move-helper")
+		if err := os.MkdirAll(filepath.Join(repo, "tools"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, repo, "mv", "internal/cli/moved_helper.go", "tools/moved_helper.go")
+		runTestGit(t, repo, "commit", "-m", "move helper to tools/")
+
+		// Standalone classifier catches both old (releasable) and new (non-releasable) paths.
+		var stdout, stderr bytes.Buffer
+		rc := run([]string{"--from-git-diff", "main", "--repo", repo, "--json"}, &stdout, &stderr)
+		if rc != 0 {
+			t.Fatalf("expected rc=0, got %d (stderr=%s)", rc, stderr.String())
+		}
+		var res TargetCheckResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal json: %v", err)
+		}
+		if res.RecommendedBase != "release/next" {
+			t.Errorf("expected recommended_base='release/next' on rename of releasable file, got %q", res.RecommendedBase)
+		}
+		if !reflect.DeepEqual(res.ReleasableFiles, []string{"internal/cli/moved_helper.go"}) {
+			t.Errorf("expected old releasable path captured, got %v", res.ReleasableFiles)
+		}
+		if !reflect.DeepEqual(res.NonReleasableFiles, []string{"tools/moved_helper.go"}) {
+			t.Errorf("expected new non-releasable path captured, got %v", res.NonReleasableFiles)
+		}
+
+		// Policy check against main blocks the rename.
+		var polOut, polErr bytes.Buffer
+		polRC := run([]string{
+			"--from-git-diff", "main",
+			"--repo", repo,
+			"--base-ref", "main",
+			"--head-ref", "refactor/move-helper",
+			"--base-repo", "mitchell-abbott/stewardkit",
+			"--json",
+		}, &polOut, &polErr)
+		if polRC != 1 {
+			t.Fatalf("expected rc=1 when targeting main with renamed releasable file, got %d", polRC)
+		}
+		var polRes TargetCheckResult
+		if err := json.Unmarshal(polOut.Bytes(), &polRes); err != nil {
+			t.Fatalf("unmarshal json: %v", err)
+		}
+		if polRes.OK || !reflect.DeepEqual(polRes.RequiredLabels, []string{"allow-main"}) {
+			t.Errorf("expected blocked main policy check with allow-main, got %+v", polRes)
+		}
+	})
+
+	t.Run("InvalidRefFailsClosed", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		for _, badRef := range []string{"-evil", "--output=/tmp/pwn", "", "main..HEAD", "main HEAD"} {
+			var stdout, stderr bytes.Buffer
+			rc := run([]string{"--from-git-diff", badRef, "--repo", repo, "--json"}, &stdout, &stderr)
+			if rc != 1 {
+				t.Errorf("expected rc=1 for invalid --from-git-diff %q, got %d", badRef, rc)
+				continue
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil || payload["ok"] != false {
+				t.Errorf("expected ok=false JSON error for %q, got %q (err=%v)", badRef, stdout.String(), err)
+			}
+		}
+	})
+
+	t.Run("CombinedFromGitDiffBaseRefAndRequireChangelog", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		runTestGit(t, repo, "checkout", "-b", "feat/combined")
+		writeTestFile(t, repo, "internal/cli/combined.go", "package cli\n")
+		runTestGit(t, repo, "add", "internal/cli/combined.go")
+		runTestGit(t, repo, "commit", "-m", "add combined feature")
+
+		// Combined --from-git-diff + --base-ref release/next + --require-changelog fails without CHANGELOG.md.
+		var out1, err1 bytes.Buffer
+		rc1 := run([]string{
+			"--from-git-diff", "main",
+			"--repo", repo,
+			"--base-ref", "release/next",
+			"--require-changelog",
+			"--json",
+		}, &out1, &err1)
+		if rc1 != 1 {
+			t.Fatalf("expected rc=1, got %d (stderr=%s)", rc1, err1.String())
+		}
+		var res1 TargetCheckResult
+		if err := json.Unmarshal(out1.Bytes(), &res1); err != nil {
+			t.Fatalf("unmarshal json: %v", err)
+		}
+		if res1.OK || res1.BaseRef != "release/next" || res1.HeadRef != "feat/combined" || !reflect.DeepEqual(res1.RequiredLabels, []string{"skip-changelog"}) {
+			t.Errorf("unexpected combined result: %+v", res1)
+		}
+
+		// With skip-changelog label, combined check passes.
+		var out2, err2 bytes.Buffer
+		rc2 := run([]string{
+			"--from-git-diff", "main",
+			"--repo", repo,
+			"--base-ref", "release/next",
+			"--labels-json", `["skip-changelog"]`,
+			"--require-changelog",
+			"--json",
+		}, &out2, &err2)
+		if rc2 != 0 {
+			t.Fatalf("expected rc=0 with skip-changelog, got %d (stderr=%s)", rc2, err2.String())
+		}
+		var res2 TargetCheckResult
+		if err := json.Unmarshal(out2.Bytes(), &res2); err != nil {
+			t.Fatalf("unmarshal json: %v", err)
+		}
+		if !res2.OK || res2.RecommendedBase != "release/next" || len(res2.RequiredLabels) != 0 {
+			t.Errorf("unexpected skip-changelog combined result: %+v", res2)
+		}
+	})
+
+	t.Run("ParseGitDiffNameStatusZEdgeCases", func(t *testing.T) {
+		empty, err := ParseGitDiffNameStatusZ("")
+		if err != nil || len(empty) != 0 {
+			t.Fatalf("expected empty slice for empty input, got %v (err=%v)", empty, err)
+		}
+
+		raw := "A\x00cmd/new file.go\x00M\x00README.md\x00R100\x00internal/old.go\x00tools/new.go\x00C095\x00internal/src.go\x00tools/copy.go\x00D\x00obsolete.go\x00"
+		parsed, err := ParseGitDiffNameStatusZ(raw)
+		if err != nil {
+			t.Fatalf("unexpected parse error: %v", err)
+		}
+		want := []string{
+			"cmd/new file.go",
+			"README.md",
+			"internal/old.go",
+			"tools/new.go",
+			"internal/src.go",
+			"tools/copy.go",
+			"obsolete.go",
+		}
+		if !reflect.DeepEqual(parsed, want) {
+			t.Errorf("parsed paths mismatch:\ngot:  %#v\nwant: %#v", parsed, want)
+		}
+
+		for _, bad := range []string{"M\x00", "R100\x00only_old\x00", "C100\x00only_src"} {
+			if _, err := ParseGitDiffNameStatusZ(bad); err == nil {
+				t.Errorf("expected error for malformed input %q", bad)
+			}
+		}
+	})
 }

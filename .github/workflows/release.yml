@@ -125,6 +125,10 @@ jobs:
        (needs.check-release-env.result == 'success' && needs.check-homebrew-env.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      statuses: read
+      security-events: read
     outputs:
       version: ${{ steps.bump.outputs.version }}
       release_date: ${{ steps.bump.outputs.release_date }}
@@ -173,6 +177,50 @@ jobs:
 
       - name: Check pre-existing version consistency
         run: go run ./tools/bump-version --check
+
+      - name: Verify pre-release security audit and CodeQL gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          gate_fail() {
+            local msg="$1"
+            if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
+              echo "::warning::[dry_run] ${msg}"
+            else
+              echo "::error::${msg}"
+              exit 1
+            fi
+          }
+
+          STATUSES_JSON=""
+          if ! STATUSES_JSON="$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/statuses?per_page=100" 2>&1)"; then
+            gate_fail "Failed to query commit statuses for ${GITHUB_SHA}: ${STATUSES_JSON}"
+          else
+            AUDIT_STATUS_JSON="$(printf '%s\n' "$STATUSES_JSON" | jq -c 'if type == "array" then ([.[] | select(.context == "stewardkit/pre-release-security-audit")] | first // null) else null end' 2>/dev/null || echo "null")"
+            if [ "$AUDIT_STATUS_JSON" = "null" ] || [ -z "$AUDIT_STATUS_JSON" ]; then
+              gate_fail "Missing required commit status 'stewardkit/pre-release-security-audit' on ${GITHUB_SHA}. Complete a fresh all-0s security audit and record the status before releasing."
+            else
+              AUDIT_STATE="$(printf '%s\n' "$AUDIT_STATUS_JSON" | jq -r '.state // ""')"
+              AUDIT_DESC="$(printf '%s\n' "$AUDIT_STATUS_JSON" | jq -r '.description // ""')"
+              if [ "$AUDIT_STATE" != "success" ] || [ -z "$(printf '%s' "$AUDIT_DESC" | tr -d '[:space:]')" ]; then
+                gate_fail "Pre-release security audit status on ${GITHUB_SHA} is not passing (state='${AUDIT_STATE}', description='${AUDIT_DESC}')."
+              else
+                echo "Verified commit status 'stewardkit/pre-release-security-audit': state=${AUDIT_STATE} (${AUDIT_DESC})"
+              fi
+            fi
+          fi
+
+          ALERTS_JSON=""
+          if ! ALERTS_JSON="$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/code-scanning/alerts?ref=refs/heads/release/next&state=open&per_page=1" 2>&1)"; then
+            gate_fail "Failed to query open CodeQL code-scanning alerts on refs/heads/release/next: ${ALERTS_JSON}"
+          elif ! printf '%s\n' "$ALERTS_JSON" | jq -e 'type == "array" and length == 0' >/dev/null 2>&1; then
+            gate_fail "Open CodeQL code-scanning alert(s) detected on refs/heads/release/next; resolve all open alerts before releasing."
+          else
+            echo "Verified: 0 open CodeQL code-scanning alerts on refs/heads/release/next."
+          fi
 
       - name: Bump version and verify tag availability
         id: bump
@@ -246,44 +294,9 @@ jobs:
           "$DOGFOOD_BIN" check-tests --json
           "$DOGFOOD_BIN" sync --check --json
           "$DOGFOOD_BIN" doctor --allow-missing-specialists --json
+          "$DOGFOOD_BIN" skills validate --all-repo --json
+          "$DOGFOOD_BIN" check-bar --base origin/main --allow-protected --json
           go run ./tools/bump-version --check
-
-          shopt -s nullglob
-          if [ -L .stewardkit ] || [ ! -d .stewardkit ] || [ -L .stewardkit/specialists ] || [ ! -d .stewardkit/specialists ]; then
-            echo "::error::Missing or symlinked .stewardkit/specialists directory."
-            exit 1
-          fi
-          if [ -n "$(find .stewardkit/specialists -maxdepth 2 -type l -print -quit)" ]; then
-            echo "::error::Symlink rejected inside .stewardkit/specialists."
-            exit 1
-          fi
-          spec_files=(.stewardkit/specialists/*/SKILL.md)
-          if [ "${#spec_files[@]}" -eq 0 ]; then
-            echo "::error::Expected at least one repo specialist under .stewardkit/specialists/*/SKILL.md."
-            exit 1
-          fi
-          for spec in "${spec_files[@]}"; do
-            spec_dir="$(dirname "$spec")"
-            if ! [[ "$spec" =~ ^\.stewardkit/specialists/[a-z0-9][a-z0-9-]*/SKILL\.md$ ]] || [ -L "$spec_dir" ] || [ ! -d "$spec_dir" ] || [ -L "$spec" ] || [ ! -f "$spec" ]; then
-              echo "::error::Invalid or symlinked repo specialist path: ${spec}"
-              exit 1
-            fi
-          done
-          sorted_specs=()
-          while IFS= read -r spec; do
-            [ -n "$spec" ] || continue
-            sorted_specs+=("$spec")
-          done < <(printf '%s\n' "${spec_files[@]}" | LC_ALL=C sort)
-          for spec in "${sorted_specs[@]}"; do
-            domain="$(basename "$(dirname "$spec")")"
-            val_rc=0
-            val_json="$("$DOGFOOD_BIN" skills validate --domain "$domain" --json "$spec")" || val_rc=$?
-            if [ "$val_rc" -ne 0 ] || ! printf '%s\n' "$val_json" | jq -e '.ok == true and (.freshness == "fresh" or .freshness == "stale_ttl")' >/dev/null 2>&1; then
-              echo "::error::Repo specialist validation failed for domain '${domain}' (${spec}, exit ${val_rc}): ${val_json}"
-              exit 1
-            fi
-          done
-          echo "Validated ${#sorted_specs[@]} repo specialist(s) against stewardkit v${NEW_VERSION}."
 
       - name: Extract release notes
         shell: bash
@@ -432,100 +445,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          is_managed_file() {
-            case "$1" in
-              .claude-plugin/marketplace.json|.claude-plugin/plugin.json|CHANGELOG.md|README.md|SECURITY.md|internal/version/version.go|plugin.json)
-                return 0
-                ;;
-            esac
-            [[ "$1" =~ ^\.stewardkit/specialists/[a-z0-9][a-z0-9-]*/SKILL\.md$ ]]
-          }
-
-          unexpected=()
-          while IFS= read -r -d '' entry; do
-            [ -n "$entry" ] || continue
-            xy="${entry:0:2}"
-            path="${entry:3}"
-            if ! is_managed_file "$path"; then
-              unexpected+=("${xy} ${path}")
-            fi
-            case "${xy:0:1}" in
-              R|C)
-                IFS= read -r -d '' orig_path || true
-                if ! is_managed_file "$orig_path"; then
-                  unexpected+=("${xy} ${orig_path}")
-                fi
-                ;;
-            esac
-          done < <(git status --porcelain -z)
-
-          if [ "${#unexpected[@]}" -gt 0 ]; then
-            echo "::error::Unexpected dirty or untracked files in working tree:"
-            printf '  - %s\n' "${unexpected[@]}"
+          go run ./tools/bump-version --verify-only-managed-dirty --json
+          BUMP_MANIFEST_SHA256="$(go run ./tools/bump-version --manifest-hash)"
+          if ! [[ "$BUMP_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected bump manifest SHA-256 from tools/bump-version: ${BUMP_MANIFEST_SHA256}"
             exit 1
           fi
-
-          shopt -s nullglob
-          if [ -L .stewardkit ]; then
-            echo "::error::Refusing symlinked .stewardkit directory."
-            exit 1
-          fi
-          sorted_specs=()
-          if [ -e .stewardkit/specialists ] || [ -L .stewardkit/specialists ]; then
-            if [ -L .stewardkit/specialists ] || [ ! -d .stewardkit/specialists ]; then
-              echo "::error::Invalid or symlinked .stewardkit/specialists directory."
-              exit 1
-            fi
-            if [ -n "$(find .stewardkit/specialists -maxdepth 2 -type l -print -quit)" ]; then
-              echo "::error::Symlink rejected inside .stewardkit/specialists."
-              exit 1
-            fi
-            spec_files=(.stewardkit/specialists/*/SKILL.md)
-            if [ "${#spec_files[@]}" -eq 0 ]; then
-              echo "::error::Expected at least one repo specialist under .stewardkit/specialists/*/SKILL.md."
-              exit 1
-            fi
-            for spec in "${spec_files[@]}"; do
-              spec_dir="$(dirname "$spec")"
-              if ! [[ "$spec" =~ ^\.stewardkit/specialists/[a-z0-9][a-z0-9-]*/SKILL\.md$ ]] || [ -L "$spec_dir" ] || [ ! -d "$spec_dir" ] || [ -L "$spec" ] || [ ! -f "$spec" ]; then
-                echo "::error::Invalid or symlinked repo specialist file: ${spec}"
-                exit 1
-              fi
-            done
-            while IFS= read -r spec; do
-              [ -n "$spec" ] || continue
-              sorted_specs+=("$spec")
-            done < <(printf '%s\n' "${spec_files[@]}" | LC_ALL=C sort)
-          fi
-
-          managed_files=(
-            .claude-plugin/marketplace.json
-            .claude-plugin/plugin.json
-            CHANGELOG.md
-            README.md
-            SECURITY.md
-            internal/version/version.go
-            plugin.json
-          )
-          if [ "${#sorted_specs[@]}" -gt 0 ]; then
-            managed_files+=("${sorted_specs[@]}")
-          fi
-
-          for rel in "${managed_files[@]}"; do
-            if [ -L "$rel" ] || [ ! -f "$rel" ]; then
-              echo "::error::Invalid managed bump file: ${rel}"
-              exit 1
-            fi
-          done
-
-          BUMP_MANIFEST_SHA256="$(
-            for rel in "${managed_files[@]}"; do
-              sha256sum -- "$rel"
-            done | sha256sum | awk '{print $1}'
-          )"
-
           echo "bump_manifest_sha256=${BUMP_MANIFEST_SHA256}" >> "$GITHUB_OUTPUT"
-          echo "Verified clean bump diff across 7 static + ${#sorted_specs[@]} specialist file(s) (manifest SHA-256: ${BUMP_MANIFEST_SHA256})."
+          echo "Verified clean bump diff and computed bump manifest SHA-256: ${BUMP_MANIFEST_SHA256}."
 
       - name: Upload release-dist artifact
         if: ${{ !inputs.dry_run }}
@@ -665,105 +592,9 @@ jobs:
 
           go run ./tools/bump-version --version="$VERSION" --date="$RELEASE_DATE"
           go run ./tools/bump-version --check
-
-          is_managed_file() {
-            case "$1" in
-              .claude-plugin/marketplace.json|.claude-plugin/plugin.json|CHANGELOG.md|README.md|SECURITY.md|internal/version/version.go|plugin.json)
-                return 0
-                ;;
-            esac
-            [[ "$1" =~ ^\.stewardkit/specialists/[a-z0-9][a-z0-9-]*/SKILL\.md$ ]]
-          }
-
-          unexpected=()
-          while IFS= read -r -d '' entry; do
-            [ -n "$entry" ] || continue
-            xy="${entry:0:2}"
-            path="${entry:3}"
-            if ! is_managed_file "$path"; then
-              unexpected+=("${xy} ${path}")
-            fi
-            case "${xy:0:1}" in
-              R|C)
-                IFS= read -r -d '' orig_path || true
-                if ! is_managed_file "$orig_path"; then
-                  unexpected+=("${xy} ${orig_path}")
-                fi
-                ;;
-            esac
-          done < <(git status --porcelain -z)
-
-          if [ "${#unexpected[@]}" -gt 0 ]; then
-            echo "::error::Unexpected dirty or untracked files after local bump regeneration:"
-            printf '  - %s\n' "${unexpected[@]}"
-            exit 1
-          fi
-
-          shopt -s nullglob
-          if [ -L .stewardkit ]; then
-            echo "::error::Refusing symlinked .stewardkit directory."
-            exit 1
-          fi
-          sorted_specs=()
-          if [ -e .stewardkit/specialists ] || [ -L .stewardkit/specialists ]; then
-            if [ -L .stewardkit/specialists ] || [ ! -d .stewardkit/specialists ]; then
-              echo "::error::Invalid or symlinked .stewardkit/specialists directory."
-              exit 1
-            fi
-            if [ -n "$(find .stewardkit/specialists -maxdepth 2 -type l -print -quit)" ]; then
-              echo "::error::Symlink rejected inside .stewardkit/specialists."
-              exit 1
-            fi
-            spec_files=(.stewardkit/specialists/*/SKILL.md)
-            if [ "${#spec_files[@]}" -eq 0 ]; then
-              echo "::error::Expected at least one repo specialist under .stewardkit/specialists/*/SKILL.md."
-              exit 1
-            fi
-            for spec in "${spec_files[@]}"; do
-              spec_dir="$(dirname "$spec")"
-              if ! [[ "$spec" =~ ^\.stewardkit/specialists/[a-z0-9][a-z0-9-]*/SKILL\.md$ ]] || [ -L "$spec_dir" ] || [ ! -d "$spec_dir" ] || [ -L "$spec" ] || [ ! -f "$spec" ]; then
-                echo "::error::Invalid or symlinked local repo specialist file: ${spec}"
-                exit 1
-              fi
-            done
-            while IFS= read -r spec; do
-              [ -n "$spec" ] || continue
-              sorted_specs+=("$spec")
-            done < <(printf '%s\n' "${spec_files[@]}" | LC_ALL=C sort)
-          fi
-
-          managed_files=(
-            .claude-plugin/marketplace.json
-            .claude-plugin/plugin.json
-            CHANGELOG.md
-            README.md
-            SECURITY.md
-            internal/version/version.go
-            plugin.json
-          )
-          if [ "${#sorted_specs[@]}" -gt 0 ]; then
-            managed_files+=("${sorted_specs[@]}")
-          fi
-
-          for rel in "${managed_files[@]}"; do
-            if [ -L "$rel" ] || [ ! -f "$rel" ]; then
-              echo "::error::Invalid local managed bump file: ${rel}"
-              exit 1
-            fi
-          done
-
-          ACTUAL_MANIFEST_SHA256="$(
-            for rel in "${managed_files[@]}"; do
-              sha256sum -- "$rel"
-            done | sha256sum | awk '{print $1}'
-          )"
-
-          if [ "$ACTUAL_MANIFEST_SHA256" != "$EXPECTED_MANIFEST_SHA256" ]; then
-            echo "::error::Bump manifest SHA-256 mismatch: expected ${EXPECTED_MANIFEST_SHA256}, got ${ACTUAL_MANIFEST_SHA256}."
-            exit 1
-          fi
-
-          echo "Verified zero-trust local regeneration parity across 7 static + ${#sorted_specs[@]} specialist file(s) for v${VERSION}."
+          go run ./tools/bump-version --verify-only-managed-dirty --json
+          go run ./tools/bump-version --verify-manifest-hash="$EXPECTED_MANIFEST_SHA256" --json
+          echo "Verified zero-trust local regeneration parity for v${VERSION} (manifest SHA-256: ${EXPECTED_MANIFEST_SHA256})."
 
       - name: Check retry idempotency (tag already promoted on origin/main)
         id: check_promoted
@@ -836,50 +667,13 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          shopt -s nullglob
-          if [ -L .stewardkit ] || [ ! -d .stewardkit ] || [ -L .stewardkit/specialists ] || [ ! -d .stewardkit/specialists ]; then
-            echo "::error::Missing or symlinked .stewardkit/specialists directory."
+          go run ./tools/bump-version --verify-only-managed-dirty --json
+          managed_list="$(go run ./tools/bump-version --list-managed-files)"
+          mapfile -t stage_files <<< "$managed_list"
+          if [ "${#stage_files[@]}" -lt 7 ]; then
+            echo "::error::Expected at least 7 managed files from tools/bump-version --list-managed-files (got ${#stage_files[@]})."
             exit 1
           fi
-          if [ -n "$(find .stewardkit/specialists -maxdepth 2 -type l -print -quit)" ]; then
-            echo "::error::Symlink rejected inside .stewardkit/specialists."
-            exit 1
-          fi
-          spec_files=(.stewardkit/specialists/*/SKILL.md)
-          if [ "${#spec_files[@]}" -eq 0 ]; then
-            echo "::error::Expected at least one repo specialist under .stewardkit/specialists/*/SKILL.md."
-            exit 1
-          fi
-          for spec in "${spec_files[@]}"; do
-            spec_dir="$(dirname "$spec")"
-            if ! [[ "$spec" =~ ^\.stewardkit/specialists/[a-z0-9][a-z0-9-]*/SKILL\.md$ ]] || [ -L "$spec_dir" ] || [ ! -d "$spec_dir" ] || [ -L "$spec" ] || [ ! -f "$spec" ]; then
-              echo "::error::Invalid or symlinked repo specialist file: ${spec}"
-              exit 1
-            fi
-          done
-          sorted_specs=()
-          while IFS= read -r spec; do
-            [ -n "$spec" ] || continue
-            sorted_specs+=("$spec")
-          done < <(printf '%s\n' "${spec_files[@]}" | LC_ALL=C sort)
-
-          stage_files=(
-            internal/version/version.go
-            plugin.json
-            .claude-plugin/plugin.json
-            .claude-plugin/marketplace.json
-            README.md
-            SECURITY.md
-            CHANGELOG.md
-            "${sorted_specs[@]}"
-          )
-          for rel in "${stage_files[@]}"; do
-            if [ -L "$rel" ] || [ ! -f "$rel" ]; then
-              echo "::error::Invalid file to stage for release commit: ${rel}"
-              exit 1
-            fi
-          done
-
           git add -- "${stage_files[@]}"
 
           UNSTAGED_OR_UNTRACKED="$(git status --porcelain | grep -E '^(.[^ ]|\?\?)' || true)"

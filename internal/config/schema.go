@@ -66,14 +66,14 @@ const (
 
 // Valid enum values matching StewardKit v0.9.0.
 var (
-	ValidProfiles           = []string{"light", "standard", "strict"}
-	ValidOrchestrationModes = []string{"auto", "subagents", "single-agent"}
-	ValidDeliveryModes      = []string{"pull-request", "direct-merge"}
-	ValidMergeStrategies    = []string{"no-ff", "squash", "ff-only"}
-	ValidPushPolicies       = []string{"on-delivery", "every-commit"}
-	ValidClockFormats       = []string{"12h", "24h"}
-	ValidSkillsModes        = []string{"global"}
-	ValidAntigravityFiles   = []string{"AGENTS.md", "GEMINI.md"}
+	ValidProfiles                 = []string{"light", "standard", "strict"}
+	ValidOrchestrationModes       = []string{"auto", "subagents", "single-agent"}
+	ValidDeliveryModes            = []string{"pull-request", "direct-merge"}
+	ValidMergeStrategies          = []string{"no-ff", "squash", "ff-only"}
+	ValidPushPolicies             = []string{"on-delivery", "every-commit"}
+	ValidClockFormats             = []string{"12h", "24h"}
+	ValidSkillsModes              = []string{"global"}
+	ValidAntigravityFiles         = []string{"AGENTS.md", "GEMINI.md"}
 	ValidStateModes               = []string{"chat", "external"}
 	ValidModes                    = []string{ModeProject, ModeGlobal, ModeExcluded}
 	ValidSpecialistsTailorMissing = []string{"auto", "prompt", "off"}
@@ -917,19 +917,19 @@ type Config struct {
 
 // ConfigDict is the JSON-serializable nested view of Config matching Python's config_to_dict.
 type ConfigDict struct {
-	SchemaVersion                int           `json:"schema_version"`
-	Profile                      string        `json:"profile"`
-	OrchestrationMode            string        `json:"orchestration_mode"`
-	RequireSpecialistSkills      bool          `json:"require_specialist_skills"`
-	Harnesses                    []string      `json:"harnesses"`
-	AntigravityFile              string        `json:"antigravity_file"`
-	JunieLegacyGuidelines        bool          `json:"junie_legacy_guidelines"`
-	CopilotApplyTo               string        `json:"copilot_apply_to"`
-	SkillsMode                   string        `json:"skills_mode"`
-	RecommendedSpecialistCatalog string        `json:"recommended_specialist_catalog"`
-	Git                          GitConfig     `json:"git"`
-	Hygiene                      HygieneConfig `json:"hygiene"`
-	Bar                          BarConfig     `json:"bar"`
+	SchemaVersion                int               `json:"schema_version"`
+	Profile                      string            `json:"profile"`
+	OrchestrationMode            string            `json:"orchestration_mode"`
+	RequireSpecialistSkills      bool              `json:"require_specialist_skills"`
+	Harnesses                    []string          `json:"harnesses"`
+	AntigravityFile              string            `json:"antigravity_file"`
+	JunieLegacyGuidelines        bool              `json:"junie_legacy_guidelines"`
+	CopilotApplyTo               string            `json:"copilot_apply_to"`
+	SkillsMode                   string            `json:"skills_mode"`
+	RecommendedSpecialistCatalog string            `json:"recommended_specialist_catalog"`
+	Git                          GitConfig         `json:"git"`
+	Hygiene                      HygieneConfig     `json:"hygiene"`
+	Bar                          BarConfig         `json:"bar"`
 	Docs                         DocsConfig        `json:"docs"`
 	Tests                        TestsConfig       `json:"tests"`
 	Specialists                  SpecialistsConfig `json:"specialists"`

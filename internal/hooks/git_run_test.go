@@ -427,3 +427,215 @@ func TestHooksGitRunHardeningRegressions(t *testing.T) {
 		}
 	})
 }
+
+func stampCleanFeatureReceiptForBase(
+	t *testing.T,
+	ctx context.Context,
+	repo, home string,
+	env map[string]string,
+	cfg *config.Config,
+	baseRef, headSHA string,
+) {
+	t.Helper()
+	treeHash, zeroExit, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, repo, baseRef, headSHA, cfg)
+	if err != nil || zeroExit {
+		t.Fatalf("ComputeNonExemptTreeHash(%s) = (%q, %v, %v)", baseRef, treeHash, zeroExit, err)
+	}
+	resolveOpts := config.ResolveOptions{HomeDir: home, Env: env}
+	if _, err := sweepreceipt.RecordPendingReceipt(
+		repo, baseRef, headSHA, treeHash, false,
+		[]string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage},
+		cfg, resolveOpts,
+	); err != nil {
+		t.Fatalf("RecordPendingReceipt: %v", err)
+	}
+	for _, p := range []struct {
+		pass, agent, skill string
+	}{
+		{sweepreceipt.PassCodeReview, "reviewer-1", "backend"},
+		{sweepreceipt.PassTriage, "triager-2", "triage"},
+	} {
+		if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+			BaseRef: baseRef, Pass: p.pass, AgentID: p.agent,
+			LoadedSkill: p.skill, Findings: 0, SeverityTally: "0/0/0/0",
+			HomeDir: home, Config: cfg, Env: env,
+		}); err != nil {
+			t.Fatalf("StampPass %s: %v", p.pass, err)
+		}
+	}
+}
+
+func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	repo, home, baseEnv := initTestGitRepo(t, minimalProjectTOML)
+	cloneEnv := func(extra map[string]string) map[string]string {
+		out := make(map[string]string, len(baseEnv)+len(extra))
+		for k, v := range baseEnv {
+			out[k] = v
+		}
+		for k, v := range extra {
+			out[k] = v
+		}
+		return out
+	}
+
+	// Build rolling-release topology:
+	// main -> release/next (already merged docs/intent.md) -> feat/wave (non-protected code change).
+	runTestGit(t, repo, "checkout", "-b", "release/next", "main")
+	writeTestFile(t, filepath.Join(repo, "docs", "intent.md"), "# Intent\n\nMerged rolling release update.\n", 0o644)
+	runTestGit(t, repo, "add", "docs/intent.md")
+	runTestGit(t, repo, "commit", "-m", "merge wave 3 into release/next")
+
+	runTestGit(t, repo, "checkout", "-b", "feat/wave", "release/next")
+	writeTestFile(t, filepath.Join(repo, "wave.go"), "package main\nfunc wave() {}\n", 0o644)
+	runTestGit(t, repo, "add", "wave.go")
+
+	// 1. pre-commit without STEWARDKIT_BASE_REF diffs main...HEAD -> fails check_bar (protected_files).
+	resDefaultPre, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: baseEnv})
+	if err != nil || !resDefaultPre.Blocked {
+		t.Fatalf("pre-commit without STEWARDKIT_BASE_REF expected block, got (%+v, %v)", resDefaultPre, err)
+	}
+	if c := findHookCheck(t, resDefaultPre.Checks, "check_bar"); c.Status != checks.StatusFail || !strings.Contains(c.Detail, "protected_files") {
+		t.Errorf("pre-commit without STEWARDKIT_BASE_REF check_bar = %+v, want protected_files FAIL", c)
+	}
+
+	// With STEWARDKIT_BASE_REF=release/next, pre-commit passes cleanly.
+	envRelease := cloneEnv(map[string]string{"STEWARDKIT_BASE_REF": "release/next"})
+	resReleasePre, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: envRelease})
+	if err != nil || resReleasePre.Blocked || !resReleasePre.OK {
+		t.Fatalf("pre-commit with STEWARDKIT_BASE_REF=release/next expected pass, got (%+v, %v)", resReleasePre, err)
+	}
+
+	// 2. pre-commit with STEWARDKIT_BASE_REF=release/next STILL blocks a new unapproved staged edit to docs/intent.md.
+	writeTestFile(t, filepath.Join(repo, "docs", "intent.md"), "# Intent\n\nUnapproved edit on feat/wave.\n", 0o644)
+	runTestGit(t, repo, "add", "docs/intent.md")
+	resUnapprovedIntent, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: envRelease})
+	if err != nil || !resUnapprovedIntent.Blocked {
+		t.Fatalf("pre-commit with staged docs/intent.md under STEWARDKIT_BASE_REF=release/next expected block, got (%+v, %v)", resUnapprovedIntent, err)
+	}
+	if c := findHookCheck(t, resUnapprovedIntent.Checks, "protected_files"); c.Status != checks.StatusFail {
+		t.Errorf("protected_files on new staged docs/intent.md = %+v, want FAIL", c)
+	}
+	runTestGit(t, repo, "checkout", "HEAD", "--", "docs/intent.md")
+
+	// Commit wave.go on feat/wave for pre-push and commit-msg checks.
+	runTestGit(t, repo, "commit", "-m", "feat: wave change")
+	featSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+	zeroOID := strings.Repeat("0", 40)
+
+	// 3. pre-commit on main with STEWARDKIT_BASE_REF=release/next STILL blocks default_branch.
+	runTestGit(t, repo, "checkout", "main")
+	resMainBlocked, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: envRelease})
+	if err != nil || !resMainBlocked.Blocked {
+		t.Fatalf("pre-commit on main with STEWARDKIT_BASE_REF=release/next expected block, got (%+v, %v)", resMainBlocked, err)
+	}
+	if c := findHookCheck(t, resMainBlocked.Checks, "default_branch"); c.Status != checks.StatusFail {
+		t.Errorf("default_branch on main with STEWARDKIT_BASE_REF=release/next = %+v, want FAIL", c)
+	}
+	runTestGit(t, repo, "checkout", "feat/wave")
+
+	// 4. pre-push with STEWARDKIT_BASE_REF=release/next verifies sweep receipt stamped for --base release/next
+	// AND still blocks direct push to refs/heads/main (default_branch_push).
+	cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: envRelease})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	stampCleanFeatureReceiptForBase(t, ctx, repo, home, envRelease, cfg, "release/next", featSHA)
+
+	pushFeatStdin := "refs/heads/feat/wave " + featSHA + " refs/heads/feat/wave " + zeroOID + "\n"
+	resPushOK, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(pushFeatStdin), GitHookOptions{HomeDir: home, Env: envRelease})
+	if err != nil || resPushOK.Blocked || !resPushOK.OK {
+		t.Fatalf("pre-push with STEWARDKIT_BASE_REF=release/next expected pass, got (%+v, %v)", resPushOK, err)
+	}
+	if c := findHookCheck(t, resPushOK.Checks, "sweep_receipt"); c.Status != checks.StatusPass {
+		t.Errorf("pre-push sweep_receipt = %+v, want PASS", c)
+	}
+
+	pushMainStdin := "refs/heads/feat/wave " + featSHA + " refs/heads/main " + zeroOID + "\n"
+	resPushMain, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(pushMainStdin), GitHookOptions{HomeDir: home, Env: envRelease})
+	if err != nil || !resPushMain.Blocked {
+		t.Fatalf("pre-push to refs/heads/main with STEWARDKIT_BASE_REF=release/next expected block, got (%+v, %v)", resPushMain, err)
+	}
+	if c := findHookCheck(t, resPushMain.Checks, "default_branch_push"); c.Status != checks.StatusFail {
+		t.Errorf("default_branch_push with STEWARDKIT_BASE_REF=release/next = %+v, want FAIL", c)
+	}
+
+	// 5. pre-push with self-referential STEWARDKIT_BASE_REF=feat/wave fails closed on sweep_receipt.
+	envSelf := cloneEnv(map[string]string{"STEWARDKIT_BASE_REF": "feat/wave"})
+	resPushSelf, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(pushFeatStdin), GitHookOptions{HomeDir: home, Env: envSelf})
+	if err != nil || !resPushSelf.Blocked {
+		t.Fatalf("pre-push with self-referential STEWARDKIT_BASE_REF=feat/wave expected block, got (%+v, %v)", resPushSelf, err)
+	}
+	if c := findHookCheck(t, resPushSelf.Checks, "sweep_receipt"); c.Status != checks.StatusFail {
+		t.Errorf("self-referential pre-push sweep_receipt = %+v, want FAIL", c)
+	}
+
+	// 6. commit-msg with STEWARDKIT_REQUIRE_FIX_VERIFY=1 + STEWARDKIT_BASE_REF=release/next verifies fix-verify receipt.
+	msgFile := filepath.Join(repo, ".git", "COMMIT_EDITMSG")
+	writeTestFile(t, msgFile, "fix: round 2 fix on rolling branch\n", 0o644)
+	envFixRelease := cloneEnv(map[string]string{
+		"STEWARDKIT_REQUIRE_FIX_VERIFY": "1",
+		"STEWARDKIT_BASE_REF":           "release/next",
+	})
+	if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+		BaseRef: "release/next", Pass: sweepreceipt.PassFixVerify, AgentID: "triager-1",
+		LoadedSkill: "triage", Findings: 0, SeverityTally: "0/0/0/0",
+		PreCommit: true, HomeDir: home, Config: cfg, Env: envFixRelease,
+	}); err != nil {
+		t.Fatalf("StampPass fix-verify (release/next): %v", err)
+	}
+	resCommitMsg, err := RunGitHook(ctx, repo, "commit-msg", []string{msgFile}, nil, GitHookOptions{HomeDir: home, Env: envFixRelease})
+	if err != nil || resCommitMsg.Blocked || !resCommitMsg.OK {
+		t.Fatalf("commit-msg with STEWARDKIT_BASE_REF=release/next expected pass, got (%+v, %v)", resCommitMsg, err)
+	}
+	if c := findHookCheck(t, resCommitMsg.Checks, "fix_verify_receipt"); c.Status != checks.StatusPass {
+		t.Errorf("commit-msg fix_verify_receipt = %+v, want PASS", c)
+	}
+
+	// 7. Fail-closed rejections: HEAD, @, invalid ref (-bad), and nonexistent ref.
+	for _, badRef := range []string{"HEAD", "@", "-bad"} {
+		envBad := cloneEnv(map[string]string{"STEWARDKIT_BASE_REF": badRef})
+		if res, berr := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: envBad}); berr == nil {
+			t.Errorf("pre-commit with STEWARDKIT_BASE_REF=%q succeeded (%+v), want error", badRef, res)
+		}
+		if res, berr := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(pushFeatStdin), GitHookOptions{HomeDir: home, Env: envBad}); berr == nil {
+			t.Errorf("pre-push with STEWARDKIT_BASE_REF=%q succeeded (%+v), want error", badRef, res)
+		}
+		envBadFix := cloneEnv(map[string]string{
+			"STEWARDKIT_REQUIRE_FIX_VERIFY": "1",
+			"STEWARDKIT_BASE_REF":           badRef,
+		})
+		if res, berr := RunGitHook(ctx, repo, "commit-msg", []string{msgFile}, nil, GitHookOptions{HomeDir: home, Env: envBadFix}); berr == nil {
+			t.Errorf("commit-msg with STEWARDKIT_BASE_REF=%q succeeded (%+v), want error", badRef, res)
+		}
+	}
+
+	envMissing := cloneEnv(map[string]string{"STEWARDKIT_BASE_REF": "refs/heads/nonexistent"})
+	resMissingPre, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: envMissing})
+	if err != nil || !resMissingPre.Blocked {
+		t.Fatalf("pre-commit with nonexistent STEWARDKIT_BASE_REF expected block, got (%+v, %v)", resMissingPre, err)
+	}
+	if c := findHookCheck(t, resMissingPre.Checks, "check_bar"); c.Status != checks.StatusFail || !strings.Contains(c.Detail, "unable to resolve base ref") {
+		t.Errorf("nonexistent base ref pre-commit check_bar = %+v, want FAIL resolving base ref", c)
+	}
+	resMissingPush, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(pushFeatStdin), GitHookOptions{HomeDir: home, Env: envMissing})
+	if err != nil || !resMissingPush.Blocked {
+		t.Fatalf("pre-push with nonexistent STEWARDKIT_BASE_REF expected block, got (%+v, %v)", resMissingPush, err)
+	}
+	if c := findHookCheck(t, resMissingPush.Checks, "sweep_receipt"); c.Status != checks.StatusFail {
+		t.Errorf("nonexistent base ref pre-push sweep_receipt = %+v, want FAIL", c)
+	}
+
+	// 8. Explicit opts.BaseRef overrides STEWARDKIT_BASE_REF.
+	envWrongBase := cloneEnv(map[string]string{"STEWARDKIT_BASE_REF": "main"})
+	resExplicitOverride, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{
+		BaseRef: "release/next",
+		HomeDir: home,
+		Env:     envWrongBase,
+	})
+	if err != nil || resExplicitOverride.Blocked || !resExplicitOverride.OK {
+		t.Fatalf("opts.BaseRef=release/next overriding STEWARDKIT_BASE_REF=main expected pass, got (%+v, %v)", resExplicitOverride, err)
+	}
+}

@@ -519,16 +519,16 @@ func loadPriorFindingsForPreCommit(
 	if err != nil {
 		safeErr := prescreens.SanitizeSubprocessErrorText(err.Error())
 		return &PreCommitPriorFindings{
-				Exists:                  false,
-				StorageMode:             "error",
-				FollowupCheckinRequired: false,
-				MissingDropReasons:      []string{},
-				Items:                   []findings.FindingItem{},
-			}, safeErr, checks.CheckResult{
-				Name:   "prior_findings",
-				Status: checks.StatusFail,
-				Detail: safeErr,
-			}
+			Exists:                  false,
+			StorageMode:             "error",
+			FollowupCheckinRequired: false,
+			MissingDropReasons:      []string{},
+			Items:                   []findings.FindingItem{},
+		}, safeErr, checks.CheckResult{
+			Name:   "prior_findings",
+			Status: checks.StatusFail,
+			Detail: safeErr,
+		}
 	}
 
 	items := make([]findings.FindingItem, len(listRes.Items))

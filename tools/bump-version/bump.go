@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 )
 
 const (
@@ -34,7 +37,7 @@ const (
 	maxManagedFileBytes = 16 * 1024 * 1024
 )
 
-// CheckedFiles lists the 6 version-bearing managed files checked against internal/version/version.go.
+// CheckedFiles lists the 7 core managed files checked by --check against internal/version/version.go.
 var CheckedFiles = []string{
 	versionGoRel,
 	pluginRel,
@@ -42,6 +45,7 @@ var CheckedFiles = []string{
 	claudeMarketplaceRel,
 	readmeRel,
 	securityRel,
+	changelogRel,
 }
 
 // AllManagedFiles lists all 7 managed files updated during a release bump.
@@ -56,18 +60,20 @@ var AllManagedFiles = []string{
 }
 
 var (
-	semverRe              = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
-	isoDateRe             = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
-	versionGoRe           = regexp.MustCompile(`(?m)^var Version = "([^"\r\n]+)"$`)
-	readmeRevAnyRe        = regexp.MustCompile(`(?m)^([ \t]*rev:[ \t]*)v([^\s]+)([ \t]*)$`)
-	securitySupportedRe   = regexp.MustCompile("(?m)^(\\|[ \\t]*`)(\\d+\\.\\d+)(\\.x`[ \\t]*\\|[ \\t]*Yes[ \\t]*\\|[ \\t]*)$")
-	securityUnsupportedRe = regexp.MustCompile("(?m)^(\\|[ \\t]*`<[ \\t]*)(\\d+\\.\\d+)(\\.0`[ \\t]*\\|[ \\t]*No[ \\t]*\\|[ \\t]*)$")
+	semverRe                  = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+	isoDateRe                 = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	sha256HexRe               = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	versionGoRe               = regexp.MustCompile(`(?m)^var Version = "([^"\r\n]+)"$`)
+	readmeRevAnyRe            = regexp.MustCompile(`(?m)^([ \t]*rev:[ \t]*)v([^\s]+)([ \t]*)$`)
+	securitySupportedRe       = regexp.MustCompile("(?m)^(\\|[ \\t]*`)(\\d+\\.\\d+)(\\.x`[ \\t]*\\|[ \\t]*Yes[ \\t]*\\|[ \\t]*)$")
+	securityUnsupportedRe     = regexp.MustCompile("(?m)^(\\|[ \\t]*`<[ \\t]*)(\\d+\\.\\d+)(\\.0`[ \\t]*\\|[ \\t]*No[ \\t]*\\|[ \\t]*)$")
 	changelogUnreleasedRe     = regexp.MustCompile(`(?m)^## \[Unreleased\][ \t]*$`)
 	changelogAnySectionRe     = regexp.MustCompile(`(?m)^## \[([^\]]+)\]`)
 	changelogReleaseHeadingRe = regexp.MustCompile(`(?m)^## \[([^\]\n]+)\][ \t]+-[ \t]+[^\n]*$`)
-	specialistDomainRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
-	specialistVersionKeyRe = regexp.MustCompile(`(?m)^[ \t]*stewardkit_version:`)
-	specialistVersionRe    = regexp.MustCompile(`(?m)^([ \t]*stewardkit_version:[ \t]*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s#\r\n]+))([ \t]*(?:#[^\r\n]*)?)$`)
+	changelogStrictReleaseRe  = regexp.MustCompile(`^## \[([^\]\r\n]+)\] - (\d{4}-\d{2}-\d{2})[ \t]*$`)
+	specialistDomainRe        = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	specialistVersionKeyRe    = regexp.MustCompile(`(?m)^[ \t]*stewardkit_version:`)
+	specialistVersionRe       = regexp.MustCompile(`(?m)^([ \t]*stewardkit_version:[ \t]*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s#\r\n]+))([ \t]*(?:#[^\r\n]*)?)$`)
 )
 
 // atomicWriteInRootFn is overridable in unit tests to exercise transactional rollback.
@@ -935,9 +941,108 @@ func ExtractReleaseNotes(repoRoot, versionStr string) (string, error) {
 	return notes, nil
 }
 
-// CheckVersions verifies all version-bearing managed files (the 6 core managed files
-// plus any repo-stored specialist skills under .stewardkit/specialists/) agree with
-// internal/version/version.go.
+// validateChangelog checks CHANGELOG.md against Keep-a-Changelog invariants:
+// exactly one `## [Unreleased]` heading, every subsequent `## [...]` heading
+// strictly matching `## [<strict-SemVer>] - <valid-calendar-YYYY-MM-DD>`,
+// strictly descending unique release versions, and at least one release section
+// whose topmost version matches expected.
+func validateChangelog(lfText string, expected SemVer) []string {
+	type headingEntry struct {
+		lineNo       int
+		line         string
+		isUnreleased bool
+	}
+	lines := strings.Split(lfText, "\n")
+	var headings []headingEntry
+	unreleasedCount := 0
+	firstUnreleasedIdx := -1
+
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "## [") {
+			continue
+		}
+		isUnrel := changelogUnreleasedRe.MatchString(line)
+		if isUnrel {
+			unreleasedCount++
+			if firstUnreleasedIdx == -1 {
+				firstUnreleasedIdx = len(headings)
+			}
+		}
+		headings = append(headings, headingEntry{
+			lineNo:       i + 1,
+			line:         line,
+			isUnreleased: isUnrel,
+		})
+	}
+
+	var mismatches []string
+	if unreleasedCount != 1 {
+		mismatches = append(mismatches, fmt.Sprintf("%s: expected exactly 1 `## [Unreleased]` heading, found %d", changelogRel, unreleasedCount))
+	}
+	if firstUnreleasedIdx > 0 {
+		for _, h := range headings[:firstUnreleasedIdx] {
+			mismatches = append(mismatches, fmt.Sprintf("%s: line %d: unexpected heading %q before `## [Unreleased]`", changelogRel, h.lineNo, h.line))
+		}
+	}
+
+	startIdx := 0
+	if firstUnreleasedIdx >= 0 {
+		startIdx = firstUnreleasedIdx + 1
+	}
+
+	releaseCount := 0
+	var topmostVer SemVer
+	topmostValid := false
+	hasPrev := false
+	var prevVer SemVer
+	seenVersions := make(map[string]bool)
+
+	for _, h := range headings[startIdx:] {
+		if h.isUnreleased {
+			continue
+		}
+		releaseCount++
+		m := changelogStrictReleaseRe.FindStringSubmatch(h.line)
+		if m == nil {
+			mismatches = append(mismatches, fmt.Sprintf("%s: line %d: malformed release heading %q (expected `## [<X.Y.Z>] - <YYYY-MM-DD>`)", changelogRel, h.lineNo, h.line))
+			continue
+		}
+		ver, verErr := ParseSemVer(m[1])
+		if verErr != nil {
+			mismatches = append(mismatches, fmt.Sprintf("%s: line %d: invalid SemVer in release heading %q: %v", changelogRel, h.lineNo, h.line, verErr))
+			continue
+		}
+		if _, dateErr := ParseISODate(m[2]); dateErr != nil {
+			mismatches = append(mismatches, fmt.Sprintf("%s: line %d: invalid date in release heading %q: %v", changelogRel, h.lineNo, h.line, dateErr))
+			continue
+		}
+		if releaseCount == 1 {
+			topmostVer = ver
+			topmostValid = true
+		}
+		verStr := ver.String()
+		if seenVersions[verStr] {
+			mismatches = append(mismatches, fmt.Sprintf("%s: line %d: duplicate release version [%s]", changelogRel, h.lineNo, verStr))
+		} else if hasPrev && ver.Compare(prevVer) >= 0 {
+			mismatches = append(mismatches, fmt.Sprintf("%s: line %d: release version [%s] is not strictly descending after [%s]", changelogRel, h.lineNo, verStr, prevVer.String()))
+		}
+		seenVersions[verStr] = true
+		prevVer = ver
+		hasPrev = true
+	}
+
+	if releaseCount == 0 {
+		mismatches = append(mismatches, fmt.Sprintf("%s: expected at least 1 release section matching [%s] after `## [Unreleased]`", changelogRel, expected.String()))
+	} else if topmostValid && topmostVer.Compare(expected) != 0 {
+		mismatches = append(mismatches, fmt.Sprintf("%s: latest release section is [%s], expected [%s]", changelogRel, topmostVer.String(), expected.String()))
+	}
+
+	return mismatches
+}
+
+// CheckVersions verifies all managed files (the 7 core managed files including
+// CHANGELOG.md plus any repo-stored specialist skills under .stewardkit/specialists/)
+// agree with internal/version/version.go.
 // Fatal errors (unreadable source-of-truth or symlink/containment violation) return a non-nil error.
 // Content drift or missing secondary files are reported in mismatches.
 func CheckVersions(repoRoot string) (SemVer, []string, error) {
@@ -1071,7 +1176,17 @@ func checkVersionsWithFiles(repoRoot string) (SemVer, []string, []string, error)
 		}
 	}
 
-	// 7+. Repo-stored specialist skills (.stewardkit/specialists/<domain>/SKILL.md)
+	// 7. CHANGELOG.md
+	if changelogText, _, _, readErr := readUTF8FromOpenRoot(rootHandle, changelogRel); readErr != nil {
+		if errors.Is(readErr, fsutil.ErrSymlinkOrJunction) || errors.Is(readErr, fsutil.ErrPathEscapesRoot) {
+			return SemVer{}, nil, nil, readErr
+		}
+		mismatches = append(mismatches, readErr.Error())
+	} else {
+		mismatches = append(mismatches, validateChangelog(changelogText, expected)...)
+	}
+
+	// 8+. Repo-stored specialist skills (.stewardkit/specialists/<domain>/SKILL.md)
 	specialistRels, err := discoverSpecialistSkillsFromRoot(rootHandle)
 	if err != nil {
 		return SemVer{}, nil, nil, err
@@ -1132,13 +1247,7 @@ type plannedEdit struct {
 	origData []byte
 }
 
-func computeBumpManifestSHA256(edits []plannedEdit) (string, error) {
-	manifest := make(map[string]string, len(edits))
-	for _, e := range edits {
-		finalBytes := []byte(restoreEOL(e.newLF, e.eol))
-		sum := sha256.Sum256(finalBytes)
-		manifest[e.rel] = hex.EncodeToString(sum[:])
-	}
+func hashManifestMap(manifest map[string]string) (string, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -1148,6 +1257,203 @@ func computeBumpManifestSHA256(edits []plannedEdit) (string, error) {
 	}
 	digest := sha256.Sum256(buf.Bytes())
 	return hex.EncodeToString(digest[:]), nil
+}
+
+func computeBumpManifestSHA256(edits []plannedEdit) (string, error) {
+	manifest := make(map[string]string, len(edits))
+	for _, e := range edits {
+		var finalBytes []byte
+		if e.newLF == e.oldLF {
+			finalBytes = e.origData
+		} else {
+			finalBytes = []byte(restoreEOL(e.newLF, e.eol))
+		}
+		sum := sha256.Sum256(finalBytes)
+		manifest[e.rel] = hex.EncodeToString(sum[:])
+	}
+	return hashManifestMap(manifest)
+}
+
+func inspectManagedFiles(repoRoot string) ([]string, map[string]string, error) {
+	resolvedRoot, err := fsutil.ResolveDirStrictCycles(repoRoot)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve root %s: %w", repoRoot, err)
+	}
+	rootHandle, err := os.OpenRoot(resolvedRoot)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open root %s: %w", resolvedRoot, err)
+	}
+	defer rootHandle.Close()
+
+	specialistRels, err := discoverSpecialistSkillsFromRoot(rootHandle)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	managedFiles := make([]string, 0, len(AllManagedFiles)+len(specialistRels))
+	managedFiles = append(managedFiles, AllManagedFiles...)
+	managedFiles = append(managedFiles, specialistRels...)
+	sort.Strings(managedFiles)
+
+	manifest := make(map[string]string, len(managedFiles))
+	for _, rel := range managedFiles {
+		_, _, rawBytes, readErr := readUTF8FromOpenRoot(rootHandle, rel)
+		if readErr != nil {
+			return nil, nil, readErr
+		}
+		sum := sha256.Sum256(rawBytes)
+		manifest[rel] = hex.EncodeToString(sum[:])
+	}
+	return managedFiles, manifest, nil
+}
+
+// ListManagedFiles verifies all 7 static managed files plus any repo-stored
+// specialist skills under .stewardkit/specialists/ via os.OpenRoot and returns
+// their repo-relative paths in deterministic sorted order.
+func ListManagedFiles(repoRoot string) ([]string, error) {
+	managedFiles, _, err := inspectManagedFiles(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	return managedFiles, nil
+}
+
+// ComputeCurrentManifestSHA256 computes the canonical deterministic SHA-256
+// manifest digest across the raw bytes of all verified managed files (matching
+// BumpVersion's BumpManifestSHA256 format) and returns the digest alongside the
+// sorted managed file list.
+func ComputeCurrentManifestSHA256(repoRoot string) (string, []string, error) {
+	managedFiles, manifest, err := inspectManagedFiles(repoRoot)
+	if err != nil {
+		return "", nil, err
+	}
+	digest, err := hashManifestMap(manifest)
+	if err != nil {
+		return "", nil, fmt.Errorf("compute manifest digest: %w", err)
+	}
+	return digest, managedFiles, nil
+}
+
+// ValidateSHA256Hex strictly validates a 64-character lowercase hexadecimal SHA-256 digest.
+func ValidateSHA256Hex(raw string) error {
+	if !sha256HexRe.MatchString(raw) {
+		return fmt.Errorf("invalid SHA-256 hex digest %q: expected 64 lowercase hexadecimal characters", raw)
+	}
+	return nil
+}
+
+// VerifyManifestSHA256 validates expectedHex, recomputes the canonical manifest
+// digest via os.OpenRoot, and reports whether the digests match exactly.
+func VerifyManifestSHA256(repoRoot, expectedHex string) (string, []string, bool, error) {
+	if err := ValidateSHA256Hex(expectedHex); err != nil {
+		return "", nil, false, err
+	}
+	actual, managedFiles, err := ComputeCurrentManifestSHA256(repoRoot)
+	if err != nil {
+		return "", nil, false, err
+	}
+	matched := subtle.ConstantTimeCompare([]byte(actual), []byte(expectedHex)) == 1
+	return actual, managedFiles, matched, nil
+}
+
+func parseGitStatusPorcelainV1Z(raw string) ([]string, error) {
+	if raw == "" {
+		return make([]string, 0), nil
+	}
+	if !strings.HasSuffix(raw, "\x00") {
+		return nil, errors.New("malformed git status --porcelain=v1 -z output: missing trailing NUL byte")
+	}
+	tokens := strings.Split(raw[:len(raw)-1], "\x00")
+	seen := make(map[string]bool, len(tokens))
+	paths := make([]string, 0, len(tokens))
+	addPath := func(p string) {
+		if !seen[p] {
+			seen[p] = true
+			paths = append(paths, p)
+		}
+	}
+
+	for i := 0; i < len(tokens); i++ {
+		entry := tokens[i]
+		if len(entry) < 4 || entry[2] != ' ' {
+			return nil, fmt.Errorf("malformed git status --porcelain=v1 -z record %q", gitutil.SanitizeGitErrText(entry))
+		}
+		x, y := entry[0], entry[1]
+		path1 := entry[3:]
+		if path1 == "" {
+			return nil, fmt.Errorf("malformed git status --porcelain=v1 -z record with empty path %q", gitutil.SanitizeGitErrText(entry))
+		}
+		addPath(path1)
+
+		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+			i++
+			if i >= len(tokens) || tokens[i] == "" {
+				return nil, fmt.Errorf("malformed git status --porcelain=v1 -z rename/copy record missing original path for %q", gitutil.SanitizeGitErrText(path1))
+			}
+			addPath(tokens[i])
+		}
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+// VerifyOnlyManagedDirty verifies all managed files exist as regular non-symlink
+// files via os.OpenRoot, runs `git status --porcelain=v1 -z --untracked-files=all`,
+// parses all dirty/untracked/renamed/copied paths (including original paths on R/C),
+// and returns (dirtyFiles, managedFiles, unexpectedFiles, err).
+func VerifyOnlyManagedDirty(ctx context.Context, repoRoot string) ([]string, []string, []string, error) {
+	resolvedRoot, err := fsutil.ResolveDirStrictCycles(repoRoot)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("resolve root %s: %w", repoRoot, err)
+	}
+
+	managedFiles, _, err := inspectManagedFiles(resolvedRoot)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	topDir, topErr := gitutil.RepoRoot(ctx, resolvedRoot)
+	if topErr != nil {
+		return nil, nil, nil, fmt.Errorf("verify git repository root: %w", topErr)
+	}
+	topInfo, err := os.Stat(topDir)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("stat git toplevel: %w", err)
+	}
+	rootInfo, err := os.Stat(resolvedRoot)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("stat repository root: %w", err)
+	}
+	if !os.SameFile(topInfo, rootInfo) {
+		return nil, nil, nil, fmt.Errorf("repository root %q is not the git worktree top-level directory", gitutil.SanitizeGitErrText(resolvedRoot))
+	}
+
+	res, gitErr := gitutil.RunGit(ctx, resolvedRoot, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	if gitErr != nil {
+		detail := gitutil.FormatGitErrDetail(gitErr, res.Stderr)
+		if detail == "" {
+			detail = "unknown git error"
+		}
+		return nil, nil, nil, fmt.Errorf("git status failed: %s", detail)
+	}
+
+	dirtyFiles, err := parseGitStatusPorcelainV1Z(res.Stdout)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	managedSet := make(map[string]bool, len(managedFiles))
+	for _, rel := range managedFiles {
+		managedSet[rel] = true
+	}
+
+	unexpectedFiles := make([]string, 0)
+	for _, p := range dirtyFiles {
+		if !managedSet[p] {
+			unexpectedFiles = append(unexpectedFiles, p)
+		}
+	}
+	return dirtyFiles, managedFiles, unexpectedFiles, nil
 }
 
 // BumpVersion validates and atomically applies a version bump across all 7 core
@@ -1410,22 +1716,30 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 
 	var (
-		repoPath            string
-		bumpPart            string
-		explicitVersion     string
-		checkMode           bool
-		extractNotesVer     string
-		releaseDate         string
-		allowEmptyChangelog bool
-		dryRun              bool
-		asJSON              bool
+		repoPath               string
+		bumpPart               string
+		explicitVersion        string
+		checkMode              bool
+		extractNotesVer        string
+		manifestHashMode       bool
+		verifyManifestHash     string
+		verifyOnlyManagedDirty bool
+		listManagedFilesMode   bool
+		releaseDate            string
+		allowEmptyChangelog    bool
+		dryRun                 bool
+		asJSON                 bool
 	)
 
 	fs.StringVar(&repoPath, "repo", ".", "Path to the repository root (default: .).")
 	fs.StringVar(&bumpPart, "bump", "", "Increment the patch, minor, or major SemVer component.")
 	fs.StringVar(&explicitVersion, "version", "", "Explicit target SemVer X.Y.Z (must be strictly greater than current version).")
-	fs.BoolVar(&checkMode, "check", false, "Verify all version-bearing managed files (including repo-stored specialists under .stewardkit/specialists/) agree with internal/version/version.go.")
+	fs.BoolVar(&checkMode, "check", false, "Verify all 7 managed files (including CHANGELOG.md and repo-stored specialists under .stewardkit/specialists/) agree with internal/version/version.go.")
 	fs.StringVar(&extractNotesVer, "extract-notes", "", "Print the trimmed Markdown release notes for X.Y.Z from CHANGELOG.md.")
+	fs.BoolVar(&manifestHashMode, "manifest-hash", false, "Compute the canonical deterministic SHA-256 digest across all verified managed files.")
+	fs.StringVar(&verifyManifestHash, "verify-manifest-hash", "", "Verify the current managed files match the expected 64-char lowercase hex SHA-256 manifest digest.")
+	fs.BoolVar(&verifyOnlyManagedDirty, "verify-only-managed-dirty", false, "Verify via git status that every dirty, untracked, renamed, or copied file is within the verified managed file set.")
+	fs.BoolVar(&listManagedFilesMode, "list-managed-files", false, "Print all verified managed files (7 static files + sorted repo-stored specialists) in deterministic sorted order.")
 	fs.StringVar(&releaseDate, "date", "", "Release date YYYY-MM-DD for CHANGELOG.md (default: UTC today).")
 	fs.BoolVar(&allowEmptyChangelog, "allow-empty-changelog", false, "Allow bumping even when `## [Unreleased]` has no notes.")
 	fs.BoolVar(&dryRun, "dry-run", false, "Plan and validate all edits without modifying files.")
@@ -1461,17 +1775,29 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if seen["extract-notes"] {
 		activeModes = append(activeModes, "--extract-notes")
 	}
+	if manifestHashMode {
+		activeModes = append(activeModes, "--manifest-hash")
+	}
+	if seen["verify-manifest-hash"] {
+		activeModes = append(activeModes, "--verify-manifest-hash")
+	}
+	if verifyOnlyManagedDirty {
+		activeModes = append(activeModes, "--verify-only-managed-dirty")
+	}
+	if listManagedFilesMode {
+		activeModes = append(activeModes, "--list-managed-files")
+	}
 	if len(activeModes) == 0 {
-		return emitError(stdout, stderr, asJSON, errors.New("one of --bump, --version, --check, or --extract-notes is required"))
+		return emitError(stdout, stderr, asJSON, errors.New("one of --bump, --version, --check, --extract-notes, --manifest-hash, --verify-manifest-hash, --verify-only-managed-dirty, or --list-managed-files is required"))
 	}
 	if len(activeModes) > 1 {
 		sort.Strings(activeModes)
 		return emitError(stdout, stderr, asJSON, fmt.Errorf("mutually exclusive flags cannot be combined: %s", strings.Join(activeModes, ", ")))
 	}
 
-	// Reject bump-only flags when paired with --check or --extract-notes.
+	// Reject bump-only flags when paired with non-bump modes.
 	activeMode := activeModes[0]
-	if activeMode == "--check" || activeMode == "--extract-notes" {
+	if activeMode != "--bump" && activeMode != "--version" {
 		var disallowed []string
 		if seen["date"] {
 			disallowed = append(disallowed, "--date")
@@ -1558,6 +1884,110 @@ func run(args []string, stdout, stderr io.Writer) int {
 			})
 		} else {
 			fmt.Fprintln(stdout, notes)
+		}
+		return 0
+	}
+
+	if manifestHashMode {
+		digest, managedFiles, err := ComputeCurrentManifestSHA256(resolvedRepo)
+		if err != nil {
+			return emitError(stdout, stderr, asJSON, err)
+		}
+		if asJSON {
+			_ = writeIndentedJSON(stdout, map[string]any{
+				"ok":                   true,
+				"bump_manifest_sha256": digest,
+				"managed_files":        managedFiles,
+			})
+		} else {
+			fmt.Fprintln(stdout, digest)
+		}
+		return 0
+	}
+
+	if seen["verify-manifest-hash"] {
+		actual, managedFiles, matched, err := VerifyManifestSHA256(resolvedRepo, verifyManifestHash)
+		if err != nil {
+			return emitError(stdout, stderr, asJSON, err)
+		}
+		if !matched {
+			mismatchMsg := fmt.Sprintf("manifest SHA-256 mismatch: expected %s, got %s", verifyManifestHash, actual)
+			if asJSON {
+				_ = writeIndentedJSON(stdout, map[string]any{
+					"ok":                   false,
+					"error":                mismatchMsg,
+					"expected_sha256":      verifyManifestHash,
+					"actual_sha256":        actual,
+					"bump_manifest_sha256": actual,
+					"managed_files":        managedFiles,
+				})
+			} else {
+				fmt.Fprintf(stderr, "error: %s\n", mismatchMsg)
+			}
+			return 1
+		}
+		if asJSON {
+			_ = writeIndentedJSON(stdout, map[string]any{
+				"ok":                   true,
+				"bump_manifest_sha256": actual,
+				"managed_files":        managedFiles,
+			})
+		} else {
+			fmt.Fprintf(stdout, "OK: manifest SHA-256 verified (%s)\n", actual)
+		}
+		return 0
+	}
+
+	if verifyOnlyManagedDirty {
+		dirtyFiles, managedFiles, unexpectedFiles, err := VerifyOnlyManagedDirty(context.Background(), resolvedRepo)
+		if err != nil {
+			return emitError(stdout, stderr, asJSON, err)
+		}
+		if len(unexpectedFiles) > 0 {
+			safeUnexpected := make([]string, len(unexpectedFiles))
+			for i, p := range unexpectedFiles {
+				safeUnexpected[i] = gitutil.SanitizeGitErrText(p)
+			}
+			msg := fmt.Sprintf("unexpected dirty/untracked file(s) outside managed set: %s", strings.Join(safeUnexpected, ", "))
+			if asJSON {
+				_ = writeIndentedJSON(stdout, map[string]any{
+					"ok":               false,
+					"error":            msg,
+					"unexpected_files": unexpectedFiles,
+					"dirty_files":      dirtyFiles,
+					"managed_files":    managedFiles,
+				})
+			} else {
+				fmt.Fprintf(stderr, "error: %s\n", msg)
+			}
+			return 1
+		}
+		if asJSON {
+			_ = writeIndentedJSON(stdout, map[string]any{
+				"ok":            true,
+				"dirty_files":   dirtyFiles,
+				"managed_files": managedFiles,
+			})
+		} else {
+			fmt.Fprintf(stdout, "OK: %d dirty file(s), all within %d managed files\n", len(dirtyFiles), len(managedFiles))
+		}
+		return 0
+	}
+
+	if listManagedFilesMode {
+		managedFiles, err := ListManagedFiles(resolvedRepo)
+		if err != nil {
+			return emitError(stdout, stderr, asJSON, err)
+		}
+		if asJSON {
+			_ = writeIndentedJSON(stdout, map[string]any{
+				"ok":            true,
+				"managed_files": managedFiles,
+			})
+		} else {
+			for _, rel := range managedFiles {
+				fmt.Fprintln(stdout, rel)
+			}
 		}
 		return 0
 	}

@@ -680,9 +680,9 @@ func TestInferDomainsAndOrchestrationModeMatrix(t *testing.T) {
 	}
 
 	matrix := []struct {
-		mode       string
-		require    bool
-		wantPause  bool
+		mode      string
+		require   bool
+		wantPause bool
 	}{
 		{"subagents", true, true},
 		{"auto", true, true},

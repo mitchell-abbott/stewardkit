@@ -42,10 +42,10 @@ func TestValidateTimezone(t *testing.T) {
 func TestFormatTimestamp(t *testing.T) {
 	t.Parallel()
 
-	winterUTC := time.Date(2026, time.January, 5, 20, 5, 0, 0, time.UTC)   // 14:05 CST
-	summerUTC := time.Date(2026, time.July, 15, 20, 5, 0, 0, time.UTC)     // 15:05 CDT
-	midnightCST := time.Date(2026, time.January, 5, 6, 0, 0, 0, time.UTC)  // 00:00 CST
-	noonCST := time.Date(2026, time.January, 5, 18, 0, 0, 0, time.UTC)     // 12:00 CST
+	winterUTC := time.Date(2026, time.January, 5, 20, 5, 0, 0, time.UTC)  // 14:05 CST
+	summerUTC := time.Date(2026, time.July, 15, 20, 5, 0, 0, time.UTC)    // 15:05 CDT
+	midnightCST := time.Date(2026, time.January, 5, 6, 0, 0, 0, time.UTC) // 00:00 CST
+	noonCST := time.Date(2026, time.January, 5, 18, 0, 0, 0, time.UTC)    // 12:00 CST
 
 	cases := []struct {
 		name        string

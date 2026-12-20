@@ -191,9 +191,9 @@ type RecordOptions struct {
 	Summary      string
 	Triage       string
 	Bar          string
-	Branch       *string    // nil -> auto-detect current git branch
-	BranchStatus string     // non-empty -> update Current Branch status table
-	Step         string     // non-empty -> insert timestamped step bullet
+	Branch       *string // nil -> auto-detect current git branch
+	BranchStatus string  // non-empty -> update Current Branch status table
+	Step         string  // non-empty -> insert timestamped step bullet
 	DryRun       bool
 	HomeDir      string
 	Now          *time.Time // nil -> time.Now().UTC()
@@ -204,7 +204,7 @@ type DropOptions struct {
 	FindingID string
 	Reason    string
 	Summary   string
-	Branch    *string    // nil -> auto-detect current git branch
+	Branch    *string // nil -> auto-detect current git branch
 	DryRun    bool
 	HomeDir   string
 	Now       *time.Time // nil -> time.Now().UTC()
@@ -213,7 +213,7 @@ type DropOptions struct {
 // CompleteOptions configures CompleteBranch.
 type CompleteOptions struct {
 	Summary     string
-	Branch      *string    // nil -> auto-detect current git branch
+	Branch      *string // nil -> auto-detect current git branch
 	MergeCommit string
 	ClearActive bool
 	DryRun      bool
@@ -223,7 +223,7 @@ type CompleteOptions struct {
 
 // ArchiveOptions configures ArchiveFindings.
 type ArchiveOptions struct {
-	Branch     *string    // nil -> auto-detect current git branch
+	Branch     *string // nil -> auto-detect current git branch
 	Delete     bool
 	KeepRecent int
 	DryRun     bool

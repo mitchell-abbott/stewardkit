@@ -57,15 +57,15 @@ type BaselineChunkJSON struct {
 // Nil MaxBytes defaults to 100,000; nil IncludeSkills defaults to true;
 // nil TestTimeout defaults to 300 seconds.
 type BaselineOptions struct {
-	BaseRef        *string
-	MaxBytes       *int
-	OutPath        *string
-	SkipChecks     bool
-	AllowProtected bool
-	IncludeSkills  *bool
-	RunTests       bool
-	TestCmd        *string
-	TestTimeout    *int
+	BaseRef          *string
+	MaxBytes         *int
+	OutPath          *string
+	SkipChecks       bool
+	AllowProtected   bool
+	IncludeSkills    *bool
+	RunTests         bool
+	TestCmd          *string
+	TestTimeout      *int
 	HomeDir          string
 	SkillsHome       string
 	DiskUsageFn      doctor.DiskUsageFunc
@@ -113,37 +113,37 @@ type BaselineSweepReport struct {
 // BaselineSweepJSONPayload is the exact snake_case JSON schema emitted by
 // `stewardkit sweep-prep --baseline --json`.
 type BaselineSweepJSONPayload struct {
-	OK                       bool                 `json:"ok"`
-	Baseline                 bool                 `json:"baseline"`
-	Mode                     string               `json:"mode"`
-	OrchestrationMode        string               `json:"orchestration_mode"`
-	Repo                     string               `json:"repo"`
-	GitToplevel              string               `json:"git_toplevel"`
-	Branch                   string               `json:"branch"`
-	HeadSHA                  string               `json:"head_sha"`
-	Dirty                    bool                 `json:"dirty"`
-	DirtyFiles               []string             `json:"dirty_files"`
-	Checks                   []checks.CheckResult `json:"checks"`
-	TotalTrackedFiles        int                  `json:"total_tracked_files"`
-	ExcludedFilesCount       int                  `json:"excluded_files_count"`
-	TotalBytes               int                  `json:"total_bytes"`
-	MaxBytes                 int                  `json:"max_bytes"`
-	ChunkCount               int                  `json:"chunk_count"`
-	SecurityAuditEnabled     bool                 `json:"security_audit_enabled"`
-	SecurityAuditRequired    bool                 `json:"security_audit_required"`
-	PerformanceAuditEnabled  bool                 `json:"performance_audit_enabled"`
-	PerformanceAuditRequired bool                 `json:"performance_audit_required"`
-	PerformanceDomains       []string             `json:"performance_domains"`
-	Chunks                   []BaselineChunkJSON      `json:"chunks"`
-	LiveRepoContext          *skills.RepoContextPacket `json:"live_repo_context,omitempty"`
-	TestRun                  *TestRunResult                `json:"test_run"`
-	BundlePath               *string                       `json:"bundle_path"`
-	SimplifyMode             bool                          `json:"simplify_mode,omitempty"`
-	SimplifyScope            string                        `json:"simplify_scope,omitempty"`
-	SimplifyScopePaths       *[]string                     `json:"simplify_scope_paths,omitempty"`
-	OwnerCheckinRequired     *bool                         `json:"owner_checkin_required,omitempty"`
-	SimplifyReport           *simplify.SimplifyReport      `json:"simplify_report,omitempty"`
-	SpecialistRouting        *skills.DiffSkillRoutingJSON  `json:"specialist_routing,omitempty"`
+	OK                       bool                         `json:"ok"`
+	Baseline                 bool                         `json:"baseline"`
+	Mode                     string                       `json:"mode"`
+	OrchestrationMode        string                       `json:"orchestration_mode"`
+	Repo                     string                       `json:"repo"`
+	GitToplevel              string                       `json:"git_toplevel"`
+	Branch                   string                       `json:"branch"`
+	HeadSHA                  string                       `json:"head_sha"`
+	Dirty                    bool                         `json:"dirty"`
+	DirtyFiles               []string                     `json:"dirty_files"`
+	Checks                   []checks.CheckResult         `json:"checks"`
+	TotalTrackedFiles        int                          `json:"total_tracked_files"`
+	ExcludedFilesCount       int                          `json:"excluded_files_count"`
+	TotalBytes               int                          `json:"total_bytes"`
+	MaxBytes                 int                          `json:"max_bytes"`
+	ChunkCount               int                          `json:"chunk_count"`
+	SecurityAuditEnabled     bool                         `json:"security_audit_enabled"`
+	SecurityAuditRequired    bool                         `json:"security_audit_required"`
+	PerformanceAuditEnabled  bool                         `json:"performance_audit_enabled"`
+	PerformanceAuditRequired bool                         `json:"performance_audit_required"`
+	PerformanceDomains       []string                     `json:"performance_domains"`
+	Chunks                   []BaselineChunkJSON          `json:"chunks"`
+	LiveRepoContext          *skills.RepoContextPacket    `json:"live_repo_context,omitempty"`
+	TestRun                  *TestRunResult               `json:"test_run"`
+	BundlePath               *string                      `json:"bundle_path"`
+	SimplifyMode             bool                         `json:"simplify_mode,omitempty"`
+	SimplifyScope            string                       `json:"simplify_scope,omitempty"`
+	SimplifyScopePaths       *[]string                    `json:"simplify_scope_paths,omitempty"`
+	OwnerCheckinRequired     *bool                        `json:"owner_checkin_required,omitempty"`
+	SimplifyReport           *simplify.SimplifyReport     `json:"simplify_report,omitempty"`
+	SpecialistRouting        *skills.DiffSkillRoutingJSON `json:"specialist_routing,omitempty"`
 }
 
 type baselineSweepJSONPayloadAlias BaselineSweepJSONPayload

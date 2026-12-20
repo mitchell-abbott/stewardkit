@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,10 +10,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sort"
 	"strings"
 	"testing"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 )
 
 type fixtureOpts struct {
@@ -662,7 +665,7 @@ func TestCheckPassesAndDetectsDriftAcrossAllManagedFiles(t *testing.T) {
 		testingRel := writeFixtureSpecialist(t, specRepo, "testing",
 			makeSpecialistSkillContent("testing", `stewardkit_version: "1.2.0"`), false)
 
-		// 1. Passing --check --json reports all 8 files (6 static + 2 specialists).
+		// 1. Passing --check --json reports all 9 files (7 static incl. CHANGELOG.md + 2 specialists).
 		var passOut, passErr bytes.Buffer
 		if rc := run([]string{"--repo", specRepo, "--check", "--json"}, &passOut, &passErr); rc != 0 {
 			t.Fatalf("expected --check rc=0 with specialists, got %d (%s)", rc, passOut.String())
@@ -680,12 +683,12 @@ func TestCheckPassesAndDetectsDriftAcrossAllManagedFiles(t *testing.T) {
 			t.Fatalf("unexpected pass payload: %+v (want checked_files=%v)", passPayload, wantChecked)
 		}
 
-		// Plain-text summary reports total count (8).
+		// Plain-text summary reports total count (9).
 		var txtOut, txtErr bytes.Buffer
 		if rc := run([]string{"--repo", specRepo, "--check"}, &txtOut, &txtErr); rc != 0 {
 			t.Fatalf("expected plain --check rc=0, got %d (%s)", rc, txtErr.String())
 		}
-		if !strings.Contains(txtOut.String(), "OK: all 8 managed files match version 1.2.0") {
+		if !strings.Contains(txtOut.String(), "OK: all 9 managed files match version 1.2.0") {
 			t.Errorf("unexpected plain --check output: %q", txtOut.String())
 		}
 
@@ -1000,13 +1003,23 @@ func TestChangelogPreservesLeadingIndentationAndRejectsWhitespaceOnly(t *testing
 func TestBumpOnlyFlagsAndMutuallyExclusiveModesRejected(t *testing.T) {
 	repo := makeFixtureRepo(t, fixtureOpts{version: "0.9.0"})
 
-	// Mutually exclusive --bump + --version rejected.
-	var outMut, errMut bytes.Buffer
-	if rc := run([]string{"--repo", repo, "--bump", "patch", "--version", "0.9.1", "--json"}, &outMut, &errMut); rc != 1 {
-		t.Fatalf("expected rc=1 for --bump + --version, got %d", rc)
+	// Mutually exclusive mode pairs rejected.
+	mutPairs := [][]string{
+		{"--bump", "patch", "--version", "0.9.1"},
+		{"--manifest-hash", "--list-managed-files"},
+		{"--check", "--verify-only-managed-dirty"},
+		{"--manifest-hash", "--verify-manifest-hash", strings.Repeat("a", 64)},
 	}
-	if !strings.Contains(outMut.String(), "mutually exclusive") {
-		t.Errorf("expected mutually exclusive message, got %s", outMut.String())
+	for _, pair := range mutPairs {
+		var outMut, errMut bytes.Buffer
+		args := append([]string{"--repo", repo}, pair...)
+		args = append(args, "--json")
+		if rc := run(args, &outMut, &errMut); rc != 1 {
+			t.Fatalf("expected rc=1 for %v, got %d", pair, rc)
+		}
+		if !strings.Contains(outMut.String(), "mutually exclusive") {
+			t.Errorf("expected mutually exclusive message for %v, got %s", pair, outMut.String())
+		}
 	}
 
 	// No mode flag rejected.
@@ -1015,13 +1028,17 @@ func TestBumpOnlyFlagsAndMutuallyExclusiveModesRejected(t *testing.T) {
 		t.Fatalf("expected rc=1 for no mode flag, got %d", rc)
 	}
 
-	// Bump-only flags rejected with --check and --extract-notes.
+	// Bump-only flags rejected with all non-bump modes.
 	modes := []struct {
 		label string
 		args  []string
 	}{
 		{"--check", []string{"--check"}},
 		{"--extract-notes", []string{"--extract-notes", "0.9.0"}},
+		{"--manifest-hash", []string{"--manifest-hash"}},
+		{"--verify-manifest-hash", []string{"--verify-manifest-hash", strings.Repeat("a", 64)}},
+		{"--verify-only-managed-dirty", []string{"--verify-only-managed-dirty"}},
+		{"--list-managed-files", []string{"--list-managed-files"}},
 	}
 	bumpOnly := []struct {
 		flag string
@@ -1115,6 +1132,9 @@ func TestSymlinkAndContainmentGuardsAcrossAllModes(t *testing.T) {
 	}
 	if err := os.Symlink(outsideCL, filepath.Join(repoCL, changelogRel)); err != nil {
 		t.Fatal(err)
+	}
+	if _, _, err := CheckVersions(repoCL); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+		t.Fatalf("expected ErrSymlinkOrJunction from CheckVersions on symlinked CHANGELOG.md, got %v", err)
 	}
 	if _, err := ExtractReleaseNotes(repoCL, "0.9.0"); err == nil {
 		t.Fatal("expected ExtractReleaseNotes to reject symlinked CHANGELOG.md")
@@ -1236,4 +1256,660 @@ func TestSymlinkAndContainmentGuardsAcrossAllModes(t *testing.T) {
 			t.Fatal("version.go modified despite symlinked specialist SKILL.md")
 		}
 	})
+}
+
+func initGitFixtureRepo(t *testing.T, repo string) {
+	t.Helper()
+	ctx := context.Background()
+	cmds := [][]string{
+		{"init"},
+		{"config", "user.name", "Test User"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "commit.gpgsign", "false"},
+		{"add", "-A"},
+		{"commit", "-m", "initial fixture"},
+	}
+	for _, args := range cmds {
+		res, err := gitutil.RunGit(ctx, repo, args...)
+		if err != nil {
+			t.Fatalf("git %v failed: %v (stderr=%s)", args, err, res.Stderr)
+		}
+	}
+}
+
+func TestManifestHashMatchesBumpResultAndVerifyManifestHash(t *testing.T) {
+	repo := makeFixtureRepo(t, fixtureOpts{
+		version:         "1.2.0",
+		unreleasedNotes: "### Added\n\n- Manifest hash parity test.\n",
+	})
+	backendRel := writeFixtureSpecialist(t, repo, "backend",
+		makeSpecialistSkillContent("backend", `stewardkit_version: "1.2.0"`), false)
+	secRel := writeFixtureSpecialist(t, repo, "security-audit",
+		makeSpecialistSkillContent("security-audit", `stewardkit_version: "1.2.0"`), false)
+
+	// Pre-bump --manifest-hash succeeds in both JSON and text modes.
+	var preJSONOut, preJSONErr bytes.Buffer
+	if rc := run([]string{"--repo", repo, "--manifest-hash", "--json"}, &preJSONOut, &preJSONErr); rc != 0 {
+		t.Fatalf("pre-bump --manifest-hash --json failed: rc=%d out=%s err=%s", rc, preJSONOut.String(), preJSONErr.String())
+	}
+	var prePayload struct {
+		OK                 bool     `json:"ok"`
+		BumpManifestSHA256 string   `json:"bump_manifest_sha256"`
+		ManagedFiles       []string `json:"managed_files"`
+	}
+	if err := json.Unmarshal(preJSONOut.Bytes(), &prePayload); err != nil {
+		t.Fatalf("unmarshal pre-bump manifest-hash JSON: %v", err)
+	}
+	if !prePayload.OK || !sha256HexRe.MatchString(prePayload.BumpManifestSHA256) {
+		t.Fatalf("unexpected pre-bump payload: %+v", prePayload)
+	}
+	wantManaged := append(append([]string(nil), AllManagedFiles...), backendRel, secRel)
+	sort.Strings(wantManaged)
+	if !reflect.DeepEqual(prePayload.ManagedFiles, wantManaged) {
+		t.Fatalf("managed_files = %v, want %v", prePayload.ManagedFiles, wantManaged)
+	}
+
+	var preTxtOut, preTxtErr bytes.Buffer
+	if rc := run([]string{"--repo", repo, "--manifest-hash"}, &preTxtOut, &preTxtErr); rc != 0 {
+		t.Fatalf("pre-bump --manifest-hash text failed: rc=%d err=%s", rc, preTxtErr.String())
+	}
+	if strings.TrimSpace(preTxtOut.String()) != prePayload.BumpManifestSHA256 {
+		t.Fatalf("text --manifest-hash = %q, want %q", preTxtOut.String(), prePayload.BumpManifestSHA256)
+	}
+
+	// Bump patch (leaving SECURITY.md unmodified) and assert --manifest-hash == BumpResult.BumpManifestSHA256.
+	var bumpOut, bumpErr bytes.Buffer
+	if rc := run([]string{"--repo", repo, "--bump", "patch", "--date", "2026-12-20", "--json"}, &bumpOut, &bumpErr); rc != 0 {
+		t.Fatalf("bump failed: rc=%d out=%s err=%s", rc, bumpOut.String(), bumpErr.String())
+	}
+	var bumpRes BumpResult
+	if err := json.Unmarshal(bumpOut.Bytes(), &bumpRes); err != nil {
+		t.Fatalf("unmarshal bump result: %v", err)
+	}
+
+	var postOut, postErr bytes.Buffer
+	if rc := run([]string{"--repo", repo, "--manifest-hash"}, &postOut, &postErr); rc != 0 {
+		t.Fatalf("post-bump --manifest-hash failed: rc=%d err=%s", rc, postErr.String())
+	}
+	postDigest := strings.TrimSpace(postOut.String())
+	if postDigest != bumpRes.BumpManifestSHA256 {
+		t.Fatalf("post-bump --manifest-hash (%s) != BumpResult.BumpManifestSHA256 (%s)", postDigest, bumpRes.BumpManifestSHA256)
+	}
+	if postDigest == prePayload.BumpManifestSHA256 {
+		t.Fatalf("manifest hash did not change after bump (%s)", postDigest)
+	}
+
+	// --verify-manifest-hash matches exact digest (text & JSON).
+	var verTxtOut, verTxtErr bytes.Buffer
+	if rc := run([]string{"--repo", repo, "--verify-manifest-hash", postDigest}, &verTxtOut, &verTxtErr); rc != 0 {
+		t.Fatalf("expected --verify-manifest-hash match rc=0, got %d (err=%s)", rc, verTxtErr.String())
+	}
+	if !strings.Contains(verTxtOut.String(), postDigest) {
+		t.Errorf("expected verify text output to contain digest %s, got %q", postDigest, verTxtOut.String())
+	}
+
+	var verJSONOut, verJSONErr bytes.Buffer
+	if rc := run([]string{"--repo", repo, "--verify-manifest-hash", postDigest, "--json"}, &verJSONOut, &verJSONErr); rc != 0 {
+		t.Fatalf("expected --verify-manifest-hash --json match rc=0, got %d (out=%s)", rc, verJSONOut.String())
+	}
+	var verPayload struct {
+		OK                 bool     `json:"ok"`
+		BumpManifestSHA256 string   `json:"bump_manifest_sha256"`
+		ManagedFiles       []string `json:"managed_files"`
+	}
+	if err := json.Unmarshal(verJSONOut.Bytes(), &verPayload); err != nil || !verPayload.OK || verPayload.BumpManifestSHA256 != postDigest {
+		t.Fatalf("unexpected verify JSON payload: %+v (err=%v)", verPayload, err)
+	}
+
+	// --verify-manifest-hash fails closed on mismatching valid 64-hex digest.
+	wrongDigest := prePayload.BumpManifestSHA256
+	var misJSONOut, misJSONErr bytes.Buffer
+	if rc := run([]string{"--repo", repo, "--verify-manifest-hash", wrongDigest, "--json"}, &misJSONOut, &misJSONErr); rc != 1 {
+		t.Fatalf("expected rc=1 on manifest hash mismatch, got %d", rc)
+	}
+	var misPayload map[string]any
+	if err := json.Unmarshal(misJSONOut.Bytes(), &misPayload); err != nil || misPayload["ok"] != false {
+		t.Fatalf("expected ok=false on mismatch, got %q", misJSONOut.String())
+	}
+	if !strings.Contains(misJSONOut.String(), "mismatch") {
+		t.Errorf("expected mismatch message, got %s", misJSONOut.String())
+	}
+
+	var misTxtOut, misTxtErr bytes.Buffer
+	if rc := run([]string{"--repo", repo, "--verify-manifest-hash", wrongDigest}, &misTxtOut, &misTxtErr); rc != 1 {
+		t.Fatalf("expected text rc=1 on mismatch, got %d", rc)
+	}
+	if !strings.Contains(misTxtErr.String(), "mismatch") {
+		t.Errorf("expected stderr mismatch message, got %q", misTxtErr.String())
+	}
+
+	// Invalid hex formats rejected fail-closed.
+	badDigests := []string{
+		"",
+		strings.Repeat("a", 63),
+		strings.Repeat("a", 65),
+		strings.Repeat("A", 64),
+		strings.Repeat("g", 64),
+		postDigest + "\n",
+		" " + postDigest,
+	}
+	for _, bad := range badDigests {
+		var out, errBuf bytes.Buffer
+		if rc := run([]string{"--repo", repo, "--verify-manifest-hash", bad, "--json"}, &out, &errBuf); rc != 1 {
+			t.Errorf("expected rc=1 for invalid digest %q, got %d", bad, rc)
+		}
+		var p map[string]any
+		if err := json.Unmarshal(out.Bytes(), &p); err != nil || p["ok"] != false {
+			t.Errorf("expected ok=false for invalid digest %q, got %q", bad, out.String())
+		}
+	}
+
+	// Tampering with a managed file causes verification to fail.
+	tamperPath := filepath.Join(repo, filepath.FromSlash(backendRel))
+	origBackend := readBytes(t, repo, backendRel)
+	if err := os.WriteFile(tamperPath, append(append([]byte(nil), origBackend...), []byte("\n<!-- tampered -->\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var tampOut, tampErr bytes.Buffer
+	if rc := run([]string{"--repo", repo, "--verify-manifest-hash", postDigest, "--json"}, &tampOut, &tampErr); rc != 1 {
+		t.Fatalf("expected rc=1 after tampering with %s, got %d", backendRel, rc)
+	}
+	if err := os.WriteFile(tamperPath, origBackend, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink rejection for --manifest-hash and --verify-manifest-hash.
+	if runtime.GOOS != "windows" {
+		outside := filepath.Join(t.TempDir(), "plugin.json")
+		if err := os.WriteFile(outside, readBytes(t, repo, pluginRel), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pluginPath := filepath.Join(repo, pluginRel)
+		if err := os.Remove(pluginPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, pluginPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ComputeCurrentManifestSHA256(repo); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("expected ErrSymlinkOrJunction from ComputeCurrentManifestSHA256 on symlinked plugin.json, got %v", err)
+		}
+		var symOut, symErr bytes.Buffer
+		if rc := run([]string{"--repo", repo, "--verify-manifest-hash", postDigest, "--json"}, &symOut, &symErr); rc != 1 {
+			t.Fatalf("expected rc=1 from --verify-manifest-hash on symlinked plugin.json, got %d", rc)
+		}
+	}
+}
+
+func TestVerifyOnlyManagedDirtyAndPorcelainParsing(t *testing.T) {
+	t.Run("ParseGitStatusPorcelainV1Z", func(t *testing.T) {
+		gotEmpty, err := parseGitStatusPorcelainV1Z("")
+		if err != nil || gotEmpty == nil || len(gotEmpty) != 0 {
+			t.Fatalf("empty status = (%#v, %v), want non-nil empty slice", gotEmpty, err)
+		}
+
+		// Standard modified, untracked, spaces in filename, rename (dest + orig), copy (dest + orig).
+		raw := "M  plugin.json\x00?? my file.txt\x00R  README.md\x00old-source.txt\x00C  copy.txt\x00CHANGELOG.md\x00"
+		got, err := parseGitStatusPorcelainV1Z(raw)
+		if err != nil {
+			t.Fatalf("parseGitStatusPorcelainV1Z valid failed: %v", err)
+		}
+		want := []string{"CHANGELOG.md", "README.md", "copy.txt", "my file.txt", "old-source.txt", "plugin.json"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("parsed paths = %v, want %v", got, want)
+		}
+
+		badInputs := []string{
+			"M  plugin.json",      // missing trailing NUL
+			"M \x00",              // empty path / short entry
+			"M_Xplugin.json\x00",  // missing space separator at index 2
+			"R  dest.txt\x00",     // rename missing orig path
+			"C  dest.txt\x00\x00", // copy with empty orig path
+			"RM dest.txt\x00",     // rename+mod missing orig path
+		}
+		for _, bad := range badInputs {
+			if _, err := parseGitStatusPorcelainV1Z(bad); err == nil {
+				t.Errorf("expected parseGitStatusPorcelainV1Z(%q) to fail", bad)
+			}
+		}
+	})
+
+	repo := makeFixtureRepo(t, fixtureOpts{
+		version:         "1.2.0",
+		unreleasedNotes: "### Added\n\n- Dirty verification test.\n",
+	})
+	backendRel := writeFixtureSpecialist(t, repo, "backend",
+		makeSpecialistSkillContent("backend", `stewardkit_version: "1.2.0"`), false)
+	// Also commit an extra tracked non-managed file for rename/modification checks.
+	extraTracked := filepath.Join(repo, "notes.txt")
+	if err := os.WriteFile(extraTracked, []byte("tracked non-managed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	initGitFixtureRepo(t, repo)
+
+	// 1. Clean repo passes with non-nil empty dirty_files array in JSON.
+	var cleanJSONOut, cleanJSONErr bytes.Buffer
+	if rc := run([]string{"--repo", repo, "--verify-only-managed-dirty", "--json"}, &cleanJSONOut, &cleanJSONErr); rc != 0 {
+		t.Fatalf("clean --verify-only-managed-dirty --json failed: rc=%d out=%s err=%s", rc, cleanJSONOut.String(), cleanJSONErr.String())
+	}
+	if strings.Contains(cleanJSONOut.String(), `"dirty_files": null`) {
+		t.Fatalf("dirty_files must serialize as [], not null: %s", cleanJSONOut.String())
+	}
+	var cleanPayload struct {
+		OK           bool     `json:"ok"`
+		DirtyFiles   []string `json:"dirty_files"`
+		ManagedFiles []string `json:"managed_files"`
+	}
+	if err := json.Unmarshal(cleanJSONOut.Bytes(), &cleanPayload); err != nil {
+		t.Fatalf("unmarshal clean JSON: %v", err)
+	}
+	if !cleanPayload.OK || len(cleanPayload.DirtyFiles) != 0 || len(cleanPayload.ManagedFiles) != len(AllManagedFiles)+1 {
+		t.Fatalf("unexpected clean payload: %+v", cleanPayload)
+	}
+
+	var cleanTxtOut, cleanTxtErr bytes.Buffer
+	if rc := run([]string{"--repo", repo, "--verify-only-managed-dirty"}, &cleanTxtOut, &cleanTxtErr); rc != 0 {
+		t.Fatalf("clean --verify-only-managed-dirty text failed: rc=%d err=%s", rc, cleanTxtErr.String())
+	}
+	if !strings.HasPrefix(cleanTxtOut.String(), "OK:") {
+		t.Errorf("expected concise OK text, got %q", cleanTxtOut.String())
+	}
+
+	// 2. Only managed files dirty (after a real --bump patch) passes.
+	var bumpOut, bumpErr bytes.Buffer
+	if rc := run([]string{"--repo", repo, "--bump", "patch", "--date", "2026-12-20"}, &bumpOut, &bumpErr); rc != 0 {
+		t.Fatalf("bump failed: rc=%d err=%s", rc, bumpErr.String())
+	}
+	var dirtyOKOut, dirtyOKErr bytes.Buffer
+	if rc := run([]string{"--repo", repo, "--verify-only-managed-dirty", "--json"}, &dirtyOKOut, &dirtyOKErr); rc != 0 {
+		t.Fatalf("expected rc=0 with only managed files dirty, got %d (out=%s err=%s)", rc, dirtyOKOut.String(), dirtyOKErr.String())
+	}
+	var dirtyOKPayload struct {
+		OK         bool     `json:"ok"`
+		DirtyFiles []string `json:"dirty_files"`
+	}
+	if err := json.Unmarshal(dirtyOKOut.Bytes(), &dirtyOKPayload); err != nil || !dirtyOKPayload.OK {
+		t.Fatalf("unexpected managed-dirty payload: %s (err=%v)", dirtyOKOut.String(), err)
+	}
+	foundBackendDirty := false
+	for _, f := range dirtyOKPayload.DirtyFiles {
+		if f == backendRel {
+			foundBackendDirty = true
+		}
+	}
+	if !foundBackendDirty {
+		t.Errorf("expected %s in dirty_files, got %v", backendRel, dirtyOKPayload.DirtyFiles)
+	}
+
+	// 3. Unexpected untracked file fails closed.
+	untrackedPath := filepath.Join(repo, "unexpected-untracked.txt")
+	if err := os.WriteFile(untrackedPath, []byte("stray\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var untrackOut, untrackErr bytes.Buffer
+	if rc := run([]string{"--repo", repo, "--verify-only-managed-dirty", "--json"}, &untrackOut, &untrackErr); rc != 1 {
+		t.Fatalf("expected rc=1 on unexpected untracked file, got %d (out=%s)", rc, untrackOut.String())
+	}
+	if !strings.Contains(untrackOut.String(), "unexpected-untracked.txt") {
+		t.Errorf("expected error to mention unexpected-untracked.txt, got %s", untrackOut.String())
+	}
+	if err := os.Remove(untrackedPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Unexpected modified tracked file fails closed.
+	if err := os.WriteFile(extraTracked, []byte("modified non-managed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var modOut, modErr bytes.Buffer
+	if rc := run([]string{"--repo", repo, "--verify-only-managed-dirty"}, &modOut, &modErr); rc != 1 {
+		t.Fatalf("expected rc=1 on modified non-managed file, got %d", rc)
+	}
+	if !strings.Contains(modErr.String(), "notes.txt") {
+		t.Errorf("expected stderr to mention notes.txt, got %q", modErr.String())
+	}
+	if err := os.WriteFile(extraTracked, []byte("tracked non-managed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Renamed out-of-scope file onto a managed file (`git mv -f notes.txt README.md`) fails closed
+	// because both destination and original paths from porcelain R entry are checked.
+	ctx := context.Background()
+	renameRepo := makeFixtureRepo(t, fixtureOpts{version: "1.2.0"})
+	srcFile := filepath.Join(renameRepo, "out-of-scope.txt")
+	if err := os.WriteFile(srcFile, readBytes(t, renameRepo, readmeRel), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	initGitFixtureRepo(t, renameRepo)
+	if res, err := gitutil.RunGit(ctx, renameRepo, "mv", "-f", "out-of-scope.txt", readmeRel); err != nil {
+		t.Fatalf("git mv failed: %v (stderr=%s)", err, res.Stderr)
+	}
+	var renOut, renErr bytes.Buffer
+	if rc := run([]string{"--repo", renameRepo, "--verify-only-managed-dirty", "--json"}, &renOut, &renErr); rc != 1 {
+		t.Fatalf("expected rc=1 on rename from out-of-scope.txt -> README.md, got %d (out=%s)", rc, renOut.String())
+	}
+	if !strings.Contains(renOut.String(), "out-of-scope.txt") {
+		t.Errorf("expected rename rejection to reference out-of-scope.txt, got %s", renOut.String())
+	}
+
+	// 6. Non-git directory fails closed.
+	nonGitRepo := makeFixtureRepo(t, fixtureOpts{version: "1.2.0"})
+	var nonGitOut, nonGitErr bytes.Buffer
+	if rc := run([]string{"--repo", nonGitRepo, "--verify-only-managed-dirty", "--json"}, &nonGitOut, &nonGitErr); rc != 1 {
+		t.Fatalf("expected rc=1 on non-git repo, got %d (out=%s)", rc, nonGitOut.String())
+	}
+
+	// 7. Symlinked managed file fails closed even in a git repo.
+	if runtime.GOOS != "windows" {
+		symRepo := makeFixtureRepo(t, fixtureOpts{version: "1.2.0"})
+		initGitFixtureRepo(t, symRepo)
+		outside := filepath.Join(t.TempDir(), "plugin.json")
+		if err := os.WriteFile(outside, readBytes(t, symRepo, pluginRel), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(symRepo, pluginRel)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(symRepo, pluginRel)); err != nil {
+			t.Fatal(err)
+		}
+		var symOut, symErr bytes.Buffer
+		if rc := run([]string{"--repo", symRepo, "--verify-only-managed-dirty", "--json"}, &symOut, &symErr); rc != 1 {
+			t.Fatalf("expected rc=1 on symlinked managed file, got %d (out=%s)", rc, symOut.String())
+		}
+	}
+}
+
+func TestListManagedFilesSortedAndSymlinkChecked(t *testing.T) {
+	// Without specialists: exact 7 sorted static managed files.
+	repoNoSpec := makeFixtureRepo(t, fixtureOpts{version: "1.2.0"})
+	wantBase := append([]string(nil), AllManagedFiles...)
+	sort.Strings(wantBase)
+
+	var txtOut, txtErr bytes.Buffer
+	if rc := run([]string{"--repo", repoNoSpec, "--list-managed-files"}, &txtOut, &txtErr); rc != 0 {
+		t.Fatalf("--list-managed-files text failed: rc=%d err=%s", rc, txtErr.String())
+	}
+	gotLines := strings.Split(strings.TrimSpace(txtOut.String()), "\n")
+	if !reflect.DeepEqual(gotLines, wantBase) {
+		t.Fatalf("--list-managed-files text = %v, want %v", gotLines, wantBase)
+	}
+
+	// With specialists added in unsorted order: deterministic sorted output in JSON and text.
+	repoSpec := makeFixtureRepo(t, fixtureOpts{version: "1.2.0"})
+	rTesting := writeFixtureSpecialist(t, repoSpec, "testing", makeSpecialistSkillContent("testing", `stewardkit_version: "1.2.0"`), false)
+	rBackend := writeFixtureSpecialist(t, repoSpec, "backend", makeSpecialistSkillContent("backend", `stewardkit_version: "1.2.0"`), false)
+	rSec := writeFixtureSpecialist(t, repoSpec, "security-audit", makeSpecialistSkillContent("security-audit", `stewardkit_version: "1.2.0"`), false)
+	wantWithSpec := append(append([]string(nil), AllManagedFiles...), rTesting, rBackend, rSec)
+	sort.Strings(wantWithSpec)
+
+	var jsonOut, jsonErr bytes.Buffer
+	if rc := run([]string{"--repo", repoSpec, "--list-managed-files", "--json"}, &jsonOut, &jsonErr); rc != 0 {
+		t.Fatalf("--list-managed-files --json failed: rc=%d out=%s err=%s", rc, jsonOut.String(), jsonErr.String())
+	}
+	var payload struct {
+		OK           bool     `json:"ok"`
+		ManagedFiles []string `json:"managed_files"`
+	}
+	if err := json.Unmarshal(jsonOut.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal list-managed-files JSON: %v", err)
+	}
+	if !payload.OK || !reflect.DeepEqual(payload.ManagedFiles, wantWithSpec) {
+		t.Fatalf("managed_files = %v, want %v", payload.ManagedFiles, wantWithSpec)
+	}
+
+	// Missing managed file fails closed.
+	if err := os.Remove(filepath.Join(repoNoSpec, securityRel)); err != nil {
+		t.Fatal(err)
+	}
+	var missOut, missErr bytes.Buffer
+	if rc := run([]string{"--repo", repoNoSpec, "--list-managed-files", "--json"}, &missOut, &missErr); rc != 1 {
+		t.Fatalf("expected rc=1 when managed file is missing, got %d", rc)
+	}
+
+	// Symlinked specialist rejected fail-closed.
+	if runtime.GOOS != "windows" {
+		outside := filepath.Join(t.TempDir(), "SKILL.md")
+		if err := os.WriteFile(outside, []byte(makeSpecialistSkillContent("backend", `stewardkit_version: "1.2.0"`)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(repoSpec, filepath.FromSlash(rBackend))
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, target); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ListManagedFiles(repoSpec); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("expected ErrSymlinkOrJunction from ListManagedFiles, got %v", err)
+		}
+	}
+}
+
+func TestCheckValidatesChangelogKeepAChangelogInvariants(t *testing.T) {
+	baseRepo := makeFixtureRepo(t, fixtureOpts{version: "0.9.0"})
+
+	// Verify CHANGELOG.md is included in checked_files on valid repo.
+	var okOut, okErr bytes.Buffer
+	if rc := run([]string{"--repo", baseRepo, "--check", "--json"}, &okOut, &okErr); rc != 0 {
+		t.Fatalf("expected valid --check rc=0, got %d (out=%s)", rc, okOut.String())
+	}
+	var okPayload struct {
+		OK           bool     `json:"ok"`
+		CheckedFiles []string `json:"checked_files"`
+	}
+	if err := json.Unmarshal(okOut.Bytes(), &okPayload); err != nil {
+		t.Fatalf("unmarshal valid --check JSON: %v", err)
+	}
+	hasCL := false
+	for _, f := range okPayload.CheckedFiles {
+		if f == changelogRel {
+			hasCL = true
+		}
+	}
+	if !hasCL {
+		t.Fatalf("expected %s in checked_files, got %v", changelogRel, okPayload.CheckedFiles)
+	}
+
+	cases := []struct {
+		name      string
+		changelog string
+		wantSub   string
+	}{
+		{
+			name: "missing_unreleased",
+			changelog: `# Changelog
+
+## [0.9.0] - 2026-12-13
+
+- Entry.
+`,
+			wantSub: "expected exactly 1 `## [Unreleased]` heading, found 0",
+		},
+		{
+			name: "duplicate_unreleased",
+			changelog: `# Changelog
+
+## [Unreleased]
+
+## [Unreleased]
+
+## [0.9.0] - 2026-12-13
+
+- Entry.
+`,
+			wantSub: "expected exactly 1 `## [Unreleased]` heading, found 2",
+		},
+		{
+			name: "heading_before_unreleased",
+			changelog: `# Changelog
+
+## [0.9.0] - 2026-12-13
+
+- Entry.
+
+## [Unreleased]
+`,
+			wantSub: "unexpected heading",
+		},
+		{
+			name: "malformed_missing_date",
+			changelog: `# Changelog
+
+## [Unreleased]
+
+## [0.9.0]
+
+- Entry.
+`,
+			wantSub: "malformed release heading",
+		},
+		{
+			name: "malformed_trailing_text",
+			changelog: `# Changelog
+
+## [Unreleased]
+
+## [0.9.0] - 2026-12-13 extra
+
+- Entry.
+`,
+			wantSub: "malformed release heading",
+		},
+		{
+			name: "non_semver_v_prefix",
+			changelog: `# Changelog
+
+## [Unreleased]
+
+## [v0.9.0] - 2026-12-13
+
+- Entry.
+`,
+			wantSub: "invalid SemVer",
+		},
+		{
+			name: "non_semver_leading_zero",
+			changelog: `# Changelog
+
+## [Unreleased]
+
+## [00.9.0] - 2026-12-13
+
+- Entry.
+`,
+			wantSub: "invalid SemVer",
+		},
+		{
+			name: "invalid_calendar_date_feb30",
+			changelog: `# Changelog
+
+## [Unreleased]
+
+## [0.9.0] - 2026-02-30
+
+- Entry.
+`,
+			wantSub: "invalid date",
+		},
+		{
+			name: "invalid_calendar_date_month13",
+			changelog: `# Changelog
+
+## [Unreleased]
+
+## [0.9.0] - 2026-13-01
+
+- Entry.
+`,
+			wantSub: "invalid date",
+		},
+		{
+			name: "non_descending_order",
+			changelog: `# Changelog
+
+## [Unreleased]
+
+## [0.9.0] - 2026-12-13
+
+- Latest.
+
+## [0.8.0] - 2026-12-12
+
+- Older.
+
+## [0.8.5] - 2026-12-11
+
+- Out of order.
+`,
+			wantSub: "not strictly descending",
+		},
+		{
+			name: "duplicate_release_version",
+			changelog: `# Changelog
+
+## [Unreleased]
+
+## [0.9.0] - 2026-12-13
+
+- First.
+
+## [0.8.0] - 2026-12-12
+
+- Mid.
+
+## [0.8.0] - 2026-12-11
+
+- Dup.
+`,
+			wantSub: "duplicate release version [0.8.0]",
+		},
+		{
+			name: "no_release_sections",
+			changelog: `# Changelog
+
+## [Unreleased]
+
+- Only unreleased.
+`,
+			wantSub: "expected at least 1 release section",
+		},
+		{
+			name: "latest_mismatches_version_go",
+			changelog: `# Changelog
+
+## [Unreleased]
+
+## [0.8.0] - 2026-12-12
+
+- Stale latest.
+`,
+			wantSub: "latest release section is [0.8.0], expected [0.9.0]",
+		},
+	}
+
+	clPath := filepath.Join(baseRepo, changelogRel)
+	origCL := readBytes(t, baseRepo, changelogRel)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(clPath, []byte(tc.changelog), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_ = os.WriteFile(clPath, origCL, 0o644)
+			})
+			var out, errBuf bytes.Buffer
+			rc := run([]string{"--repo", baseRepo, "--check", "--json"}, &out, &errBuf)
+			if rc != 1 {
+				t.Fatalf("expected rc=1, got %d (out=%s err=%s)", rc, out.String(), errBuf.String())
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(out.Bytes(), &payload); err != nil || payload["ok"] != false {
+				t.Fatalf("expected ok=false JSON, got %q", out.String())
+			}
+			if !strings.Contains(out.String(), changelogRel) || !strings.Contains(out.String(), tc.wantSub) {
+				t.Errorf("expected output to reference %s and %q, got %s", changelogRel, tc.wantSub, out.String())
+			}
+		})
+	}
 }

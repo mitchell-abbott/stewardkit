@@ -23,8 +23,8 @@ import (
 )
 
 var (
-	pinnedSHAUsesRE    = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}(?:\s+#.*)?$`)
-	forbiddenLegacyRE  = regexp.MustCompile(`(?i)\b(uv|uvx|setup-uv|python|python3|pip|pip3)\b`)
+	pinnedSHAUsesRE   = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}(?:\s+#.*)?$`)
+	forbiddenLegacyRE = regexp.MustCompile(`(?i)\b(uv|uvx|setup-uv|python|python3|pip|pip3)\b`)
 )
 
 func mustWriteProjectConfig(t *testing.T, repoRoot string, cfg *config.Config) {

@@ -257,7 +257,7 @@ func (a *App) newHooksRunCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
-	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against (default: configured git.default_branch).")
+	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against (default: STEWARDKIT_BASE_REF or configured git.default_branch).")
 	common.bind(cmd.Flags(), "Output hooks run results as JSON.")
 	return cmd
 }

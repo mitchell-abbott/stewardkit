@@ -1121,7 +1121,7 @@ func TestTailoredStoreWriteInspectListAndFreshnessStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := WriteTailoredSkill(globalOpts, "testing", makeTailoredSkillDoc(
-		"stewardkit-tailored-testing", "testing", live.StewardKitVersion, live.StackManifestHash, live.RulesHash, fixedNow.Add(-(30*24*time.Hour + time.Second)).Format(time.RFC3339),
+		"stewardkit-tailored-testing", "testing", live.StewardKitVersion, live.StackManifestHash, live.RulesHash, fixedNow.Add(-(30*24*time.Hour+time.Second)).Format(time.RFC3339),
 	)); err != nil {
 		t.Fatal(err)
 	}

@@ -124,10 +124,10 @@ type AddNitOptions struct {
 	Category  string
 	Location  string
 	Note      string
-	Status    *string    // nil -> "Open"
+	Status    *string // nil -> "Open"
 	Issue     string
-	Branch    *string    // nil -> auto-detect current git branch
-	NitsDir   *string    // nil -> cfg.Docs.NitsDir (disallowed in Global Mode)
+	Branch    *string // nil -> auto-detect current git branch
+	NitsDir   *string // nil -> cfg.Docs.NitsDir (disallowed in Global Mode)
 	NoNewNits bool
 	DryRun    bool
 	HomeDir   string

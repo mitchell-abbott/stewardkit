@@ -243,21 +243,21 @@ func WriteConfig(repoRoot string, cfg *Config, full bool) (string, error) {
 
 // UserConfigInitOptions defines inputs for DumpUserConfig and WriteUserConfig.
 type UserConfigInitOptions struct {
-	Profile                      string
-	OrchestrationMode            *string
-	RequireSpecialistSkills      *bool
-	RecommendedSpecialistCatalog *string
-	DeliveryMode                 *string
-	PushPolicy                   *string
-	BlockedStagedGlobs           []string
-	HasBlockedStagedGlobs        bool
-	MinFreeDiskGB                float64
-	HasMinFreeDiskGB             bool
-	DiskCheckPath                string
-	MaxFollowupsBeforeCheckin    *int
-	AllowOvernightLoops          *bool
-	SecurityAudit                *bool
-	PerformanceAudit             *bool
+	Profile                       string
+	OrchestrationMode             *string
+	RequireSpecialistSkills       *bool
+	RecommendedSpecialistCatalog  *string
+	DeliveryMode                  *string
+	PushPolicy                    *string
+	BlockedStagedGlobs            []string
+	HasBlockedStagedGlobs         bool
+	MinFreeDiskGB                 float64
+	HasMinFreeDiskGB              bool
+	DiskCheckPath                 string
+	MaxFollowupsBeforeCheckin     *int
+	AllowOvernightLoops           *bool
+	SecurityAudit                 *bool
+	PerformanceAudit              *bool
 	Timezone                      string
 	ClockFormat                   string
 	SpecialistsTailorMissing      *string

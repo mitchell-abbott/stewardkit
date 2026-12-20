@@ -51,7 +51,8 @@ jobs:
             --base-repo="$BASE_REPO" \
             --head-repo="$HEAD_REPO" \
             --labels-json="$LABELS_JSON" \
-            --files-json-file="$PR_FILES_JSON" 2>&1)"
+            --files-json-file="$PR_FILES_JSON" \
+            --require-changelog 2>&1)"
           STATUS=$?
           set -e
 

@@ -29,15 +29,15 @@ const UnusedHelperNote = "Candidate only — verify no reflection, template, bui
 
 // Hard I/O, traversal, complexity, and output bounds.
 const (
-	maxWalkDirs            = 4000
-	maxWalkEntries         = 40000
-	maxFiles               = 2000
-	maxFileBytes     int64 = 512 * 1024       // 512 KiB per source file
-	maxTotalBytes    int64 = 32 * 1024 * 1024 // 32 MiB total bytes read per scan
-	maxDirDepth            = 32
-	maxFindingsPerDetector = 50
-	maxTokensPerFile       = 65536
-	maxIdentMapEntries     = 250000
+	maxWalkDirs                  = 4000
+	maxWalkEntries               = 40000
+	maxFiles                     = 2000
+	maxFileBytes           int64 = 512 * 1024       // 512 KiB per source file
+	maxTotalBytes          int64 = 32 * 1024 * 1024 // 32 MiB total bytes read per scan
+	maxDirDepth                  = 32
+	maxFindingsPerDetector       = 50
+	maxTokensPerFile             = 65536
+	maxIdentMapEntries           = 250000
 
 	complexityNestingThreshold     = 5
 	complexityLineCountThreshold   = 80

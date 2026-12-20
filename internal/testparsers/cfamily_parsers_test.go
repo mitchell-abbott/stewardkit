@@ -380,10 +380,10 @@ func TestPythonDocReaderScanning(t *testing.T) {
 		gotFixture[f.TestName+"::"+f.DocRef] = true
 	}
 	wantFixture := map[string]bool{
-		"test_open_file_keyword_flagged::README.md":            true,
+		"test_open_file_keyword_flagged::README.md":                true,
 		"test_io_and_codecs_keyword_flagged::docs/how-it-works.md": true,
-		"test_io_and_codecs_keyword_flagged::CLAUDE.md":        true,
-		"test_module_root_still_flagged::README.md":            true,
+		"test_io_and_codecs_keyword_flagged::CLAUDE.md":            true,
+		"test_module_root_still_flagged::README.md":                true,
 	}
 	if !reflect.DeepEqual(gotFixture, wantFixture) {
 		t.Fatalf("fixture findings mismatch:\n got: %#v\nwant: %#v", gotFixture, wantFixture)
