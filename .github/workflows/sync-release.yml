@@ -96,9 +96,11 @@ jobs:
           if git rebase origin/main; then
             REBASED_SHA="$(git rev-parse HEAD)"
             echo "Rebase succeeded locally (${OLD_LEASE} -> ${REBASED_SHA})."
-            echo "needs_push=true" >> "$GITHUB_OUTPUT"
-            echo "old_lease=${OLD_LEASE}" >> "$GITHUB_OUTPUT"
-            echo "rebased_sha=${REBASED_SHA}" >> "$GITHUB_OUTPUT"
+            {
+              echo "needs_push=true"
+              echo "old_lease=${OLD_LEASE}"
+              echo "rebased_sha=${REBASED_SHA}"
+            } >> "$GITHUB_OUTPUT"
           else
             git rebase --abort || true
 
