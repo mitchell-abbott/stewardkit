@@ -2465,11 +2465,15 @@ func TestValidateKitManifestsMarketplaceAndBundledSkillHardening(t *testing.T) {
 			}
 		}
 
-		// 2. Source checkout (embed.go sentinel) requires hooks/hooks.json even if plugin.json omits "hooks".
+		// 2. Source checkout (embed.go sentinel) requires hooks/hooks.json and root hooks.json even if plugin.json omits "hooks".
 		kitSrc := makeHealthyKit(t, filepath.Join(tmp, "source_missing_hooks"))
 		mustWriteFile(t, filepath.Join(kitSrc, "embed.go"), "package stewardkit\n")
-		if got := strings.Join(ValidateKitManifests(kitSrc), "; "); !strings.Contains(got, "missing hooks/hooks.json") {
-			t.Fatalf("source checkout without hooks/hooks.json: got %q, want substring %q", got, "missing hooks/hooks.json")
+		gotSrc := strings.Join(ValidateKitManifests(kitSrc), "; ")
+		if !strings.Contains(gotSrc, "missing hooks/hooks.json") {
+			t.Fatalf("source checkout without hooks/hooks.json: got %q, want substring %q", gotSrc, "missing hooks/hooks.json")
+		}
+		if !strings.Contains(gotSrc, "missing hooks.json") {
+			t.Fatalf("source checkout without hooks.json: got %q, want substring %q", gotSrc, "missing hooks.json")
 		}
 
 		// 3. Invalid hooks manifest schema & command checks.
@@ -2693,6 +2697,109 @@ func TestValidateKitManifestsMarketplaceAndBundledSkillHardening(t *testing.T) {
 				mustWriteFile(t, filepath.Join(kit, ".claude-plugin", "plugin.json"),
 					fmt.Sprintf(`{"name":"stewardkit","version":"1.0.0","skills":"./skills","hooks":%q}`, tc.hooksField))
 				mustWriteFile(t, filepath.Join(kit, "hooks", "hooks.json"), validHooksJSON)
+				got := strings.Join(ValidateKitManifests(kit), "; ")
+				if !strings.Contains(got, tc.fragment) {
+					t.Fatalf("case %s: got %q, want substring %q", tc.name, got, tc.fragment)
+				}
+			})
+		}
+
+		// 5. Native Antigravity root hooks.json validation (valid, source checkout, and schema/command failures).
+		validAntigravityHooksJSON := `{
+			"stewardkit-guard": {
+				"PreToolUse": [
+					{"matcher": "Write|Edit|Bash", "hooks": [{"command": "stewardkit hooks guard --event PreToolUse", "timeout": 10}]}
+				],
+				"SessionStart": [
+					{"command": "stewardkit hooks compact-reminder --event SessionStart --json", "timeout": 10}
+				],
+				"Stop": [
+					{"command": "stewardkit hooks guard --event Stop", "timeout": 10}
+				]
+			}
+		}`
+		kitAGOK := makeHealthyKit(t, filepath.Join(tmp, "ag_hooks_valid"))
+		mustWriteFile(t, filepath.Join(kitAGOK, "embed.go"), "package stewardkit\n")
+		mustWriteFile(t, filepath.Join(kitAGOK, "hooks", "hooks.json"), validHooksJSON)
+		mustWriteFile(t, filepath.Join(kitAGOK, "hooks.json"), validAntigravityHooksJSON)
+		if errs := ValidateKitManifests(kitAGOK); len(errs) != 0 {
+			t.Fatalf("valid source checkout with hooks.json + hooks/hooks.json: expected 0 errors, got %v", errs)
+		}
+
+		agCases := []struct {
+			name     string
+			payload  string
+			fragment string
+		}{
+			{
+				name:     "ag_invalid_json",
+				payload:  `{broken`,
+				fragment: "invalid hooks.json",
+			},
+			{
+				name:     "ag_missing_guard_object",
+				payload:  `{"other": {}}`,
+				fragment: "hooks.json missing non-empty 'stewardkit-guard' object",
+			},
+			{
+				name: "ag_missing_pretooluse",
+				payload: `{
+					"stewardkit-guard": {
+						"SessionStart": [{"command": "stewardkit hooks compact-reminder --event SessionStart --json"}],
+						"Stop": [{"command": "stewardkit hooks guard --event Stop"}]
+					}
+				}`,
+				fragment: "hooks.json missing required hook event 'PreToolUse'",
+			},
+			{
+				name: "ag_missing_stop",
+				payload: `{
+					"stewardkit-guard": {
+						"PreToolUse": [{"matcher": "Bash", "hooks": [{"command": "stewardkit hooks guard --event PreToolUse"}]}],
+						"SessionStart": [{"command": "stewardkit hooks compact-reminder --event SessionStart --json"}]
+					}
+				}`,
+				fragment: "hooks.json missing required hook event 'Stop'",
+			},
+			{
+				name: "ag_pretooluse_missing_matcher",
+				payload: `{
+					"stewardkit-guard": {
+						"PreToolUse": [{"hooks": [{"command": "stewardkit hooks guard --event PreToolUse"}]}],
+						"SessionStart": [{"command": "stewardkit hooks compact-reminder --event SessionStart --json"}],
+						"Stop": [{"command": "stewardkit hooks guard --event Stop"}]
+					}
+				}`,
+				fragment: "hooks.json stewardkit-guard.PreToolUse[0] missing string 'matcher'",
+			},
+			{
+				name: "ag_invalid_command_prefix",
+				payload: `{
+					"stewardkit-guard": {
+						"PreToolUse": [{"matcher": "Bash", "hooks": [{"command": "stewardkit hooks guard --event PreToolUse"}]}],
+						"SessionStart": [{"command": "bash -c echo"}],
+						"Stop": [{"command": "stewardkit hooks guard --event Stop"}]
+					}
+				}`,
+				fragment: "hooks.json stewardkit-guard.SessionStart[0] 'command' must start with 'stewardkit hooks '",
+			},
+			{
+				name: "ag_shell_metachar_in_stop",
+				payload: `{
+					"stewardkit-guard": {
+						"PreToolUse": [{"matcher": "Bash", "hooks": [{"command": "stewardkit hooks guard --event PreToolUse"}]}],
+						"SessionStart": [{"command": "stewardkit hooks compact-reminder --event SessionStart --json"}],
+						"Stop": [{"command": "stewardkit hooks guard --event Stop && evil"}]
+					}
+				}`,
+				fragment: "shell metacharacters",
+			},
+		}
+		for _, tc := range agCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				kit := makeHealthyKit(t, filepath.Join(tmp, tc.name))
+				mustWriteFile(t, filepath.Join(kit, "hooks.json"), tc.payload)
 				got := strings.Join(ValidateKitManifests(kit), "; ")
 				if !strings.Contains(got, tc.fragment) {
 					t.Fatalf("case %s: got %q, want substring %q", tc.name, got, tc.fragment)

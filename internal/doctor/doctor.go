@@ -351,11 +351,13 @@ var canonicalOdysseusHeadings = []string{
 
 // ValidateKitManifests validates plugin.json, .claude-plugin/plugin.json,
 // .claude-plugin/marketplace.json (when present or inside a source checkout),
-// hooks/hooks.json (when declared in .claude-plugin/plugin.json, present in
-// kitRoot, or inside a source checkout), rules/AGENTS.md (no YAML frontmatter,
-// <= 24,000 bytes), and every skills/<name>/SKILL.md inside kitRoot (strict
-// {name, description} frontmatter allowlist + 4 canonical Odysseus H2 headings
-// in exact order outside fenced code blocks), returning all schema/read errors.
+// hooks.json (Antigravity root hooks manifest, when present or inside a source
+// checkout), hooks/hooks.json (when declared in .claude-plugin/plugin.json,
+// present in kitRoot, or inside a source checkout), rules/AGENTS.md (no YAML
+// frontmatter, <= 24,000 bytes), and every skills/<name>/SKILL.md inside
+// kitRoot (strict {name, description} frontmatter allowlist + 4 canonical
+// Odysseus H2 headings in exact order outside fenced code blocks), returning
+// all schema/read errors.
 func ValidateKitManifests(kitRoot string) []string {
 	errs := []string{}
 
@@ -371,6 +373,13 @@ func ValidateKitManifests(kitRoot string) []string {
 	isSourceCheckout := isRegularFileFollowingSymlinks(filepath.Join(kitRoot, "embed.go"))
 	if marketplacePresent || isSourceCheckout {
 		errs = append(errs, validateMarketplaceManifest(kitRoot, marketplaceJSON, pluginVersion, claudeRes.version)...)
+	}
+
+	antigravityHooksJSON := filepath.Join(kitRoot, "hooks.json")
+	_, agHooksLstatErr := os.Lstat(antigravityHooksJSON)
+	agHooksPresent := agHooksLstatErr == nil || !errors.Is(agHooksLstatErr, os.ErrNotExist)
+	if agHooksPresent || isSourceCheckout {
+		errs = append(errs, validateAntigravityHooksManifest(kitRoot, "hooks.json")...)
 	}
 
 	hooksJSON := filepath.Join(kitRoot, "hooks", "hooks.json")
@@ -599,6 +608,118 @@ var requiredClaudeHookEvents = []string{
 	"SessionStart",
 }
 
+func validateHookCommandObj(label, entryPath string, cmdObj map[string]any, requireTypeCommand bool) []string {
+	var errs []string
+	if requireTypeCommand {
+		typ, ok := cmdObj["type"].(string)
+		if !ok || strings.TrimSpace(typ) != "command" {
+			errs = append(errs, fmt.Sprintf("%s %s must have 'type': 'command'", label, entryPath))
+		}
+	} else if rawType, hasType := cmdObj["type"]; hasType {
+		if typ, ok := rawType.(string); !ok || strings.TrimSpace(typ) != "command" {
+			errs = append(errs, fmt.Sprintf("%s %s 'type' must be 'command' when specified", label, entryPath))
+		}
+	}
+	cmdStr, ok := cmdObj["command"].(string)
+	trimmedCmd := strings.TrimSpace(cmdStr)
+	if !ok || trimmedCmd == "" {
+		return append(errs, fmt.Sprintf("%s %s missing non-empty 'command'", label, entryPath))
+	}
+	if !strings.HasPrefix(trimmedCmd, "stewardkit hooks ") {
+		errs = append(errs, fmt.Sprintf("%s %s 'command' must start with 'stewardkit hooks '", label, entryPath))
+	}
+	if strings.ContainsAny(cmdStr, hookCommandForbiddenMetaChars) {
+		errs = append(errs, fmt.Sprintf(
+			"%s %s 'command' %q must not contain shell metacharacters or control characters",
+			label, entryPath, prescreens.RedactSecretsInText(cmdStr),
+		))
+	}
+	if hasMachineSpecificPathPrefix(trimmedCmd) {
+		errs = append(errs, fmt.Sprintf("%s %s 'command' must not contain hardcoded machine-specific user paths", label, entryPath))
+	}
+	return errs
+}
+
+func validateAntigravityGroupedEvent(label, eventName string, rawVal any) []string {
+	entries, ok := rawVal.([]any)
+	if !ok || len(entries) == 0 {
+		return []string{fmt.Sprintf("%s stewardkit-guard.%s must be a non-empty list", label, eventName)}
+	}
+	var errs []string
+	for idx, rawEntry := range entries {
+		entryObj, ok := rawEntry.(map[string]any)
+		if !ok {
+			errs = append(errs, fmt.Sprintf("%s stewardkit-guard.%s[%d] must be a JSON object", label, eventName, idx))
+			continue
+		}
+		if _, ok := entryObj["matcher"].(string); !ok {
+			errs = append(errs, fmt.Sprintf("%s stewardkit-guard.%s[%d] missing string 'matcher'", label, eventName, idx))
+		}
+		cmds, ok := entryObj["hooks"].([]any)
+		if !ok || len(cmds) == 0 {
+			errs = append(errs, fmt.Sprintf("%s stewardkit-guard.%s[%d] missing non-empty 'hooks' list", label, eventName, idx))
+			continue
+		}
+		for cidx, rawCmd := range cmds {
+			cmdObj, ok := rawCmd.(map[string]any)
+			if !ok {
+				errs = append(errs, fmt.Sprintf("%s stewardkit-guard.%s[%d].hooks[%d] must be a JSON object", label, eventName, idx, cidx))
+				continue
+			}
+			errs = append(errs, validateHookCommandObj(label, fmt.Sprintf("stewardkit-guard.%s[%d].hooks[%d]", eventName, idx, cidx), cmdObj, false)...)
+		}
+	}
+	return errs
+}
+
+func validateAntigravityHooksManifest(kitRoot, relPath string) []string {
+	label := path.Clean(strings.ReplaceAll(relPath, `\`, "/"))
+	data, errMsg := readBoundedJSONInKitRoot(kitRoot, label, label)
+	if errMsg != "" {
+		return []string{errMsg}
+	}
+
+	rawGuard, hasGuard := data["stewardkit-guard"]
+	guardObj, ok := rawGuard.(map[string]any)
+	if !hasGuard || !ok || len(guardObj) == 0 {
+		return []string{fmt.Sprintf("%s missing non-empty 'stewardkit-guard' object", label)}
+	}
+
+	var errs []string
+	rawPre, hasPre := guardObj["PreToolUse"]
+	if !hasPre {
+		errs = append(errs, fmt.Sprintf("%s missing required hook event 'PreToolUse'", label))
+	} else {
+		errs = append(errs, validateAntigravityGroupedEvent(label, "PreToolUse", rawPre)...)
+	}
+	if rawPost, hasPost := guardObj["PostToolUse"]; hasPost {
+		errs = append(errs, validateAntigravityGroupedEvent(label, "PostToolUse", rawPost)...)
+	}
+
+	for _, flatEvent := range []string{"SessionStart", "Stop"} {
+		rawList, hasEvent := guardObj[flatEvent]
+		if !hasEvent {
+			errs = append(errs, fmt.Sprintf("%s missing required hook event '%s'", label, flatEvent))
+			continue
+		}
+		handlers, ok := rawList.([]any)
+		if !ok || len(handlers) == 0 {
+			errs = append(errs, fmt.Sprintf("%s stewardkit-guard.%s must be a non-empty list", label, flatEvent))
+			continue
+		}
+		for idx, rawHandler := range handlers {
+			cmdObj, ok := rawHandler.(map[string]any)
+			if !ok {
+				errs = append(errs, fmt.Sprintf("%s stewardkit-guard.%s[%d] must be a JSON object", label, flatEvent, idx))
+				continue
+			}
+			errs = append(errs, validateHookCommandObj(label, fmt.Sprintf("stewardkit-guard.%s[%d]", flatEvent, idx), cmdObj, false)...)
+		}
+	}
+
+	return errs
+}
+
 func validateClaudeHooksManifest(kitRoot, relPath string) []string {
 	label := path.Clean(strings.ReplaceAll(relPath, `\`, "/"))
 	data, errMsg := readBoundedJSONInKitRoot(kitRoot, label, label)
@@ -648,28 +769,7 @@ func validateClaudeHooksManifest(kitRoot, relPath string) []string {
 					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] must be a JSON object", label, eventName, idx, cidx))
 					continue
 				}
-				typ, ok := cmdObj["type"].(string)
-				if !ok || strings.TrimSpace(typ) != "command" {
-					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] must have 'type': 'command'", label, eventName, idx, cidx))
-				}
-				cmdStr, ok := cmdObj["command"].(string)
-				trimmedCmd := strings.TrimSpace(cmdStr)
-				if !ok || trimmedCmd == "" {
-					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] missing non-empty 'command'", label, eventName, idx, cidx))
-					continue
-				}
-				if !strings.HasPrefix(trimmedCmd, "stewardkit hooks ") {
-					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] 'command' must start with 'stewardkit hooks '", label, eventName, idx, cidx))
-				}
-				if strings.ContainsAny(cmdStr, hookCommandForbiddenMetaChars) {
-					errs = append(errs, fmt.Sprintf(
-						"%s hooks.%s[%d].hooks[%d] 'command' %q must not contain shell metacharacters or control characters",
-						label, eventName, idx, cidx, prescreens.RedactSecretsInText(cmdStr),
-					))
-				}
-				if hasMachineSpecificPathPrefix(trimmedCmd) {
-					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] 'command' must not contain hardcoded machine-specific user paths", label, eventName, idx, cidx))
-				}
+				errs = append(errs, validateHookCommandObj(label, fmt.Sprintf("hooks.%s[%d].hooks[%d]", eventName, idx, cidx), cmdObj, true)...)
 			}
 		}
 	}

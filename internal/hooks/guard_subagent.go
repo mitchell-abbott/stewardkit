@@ -30,13 +30,15 @@ var (
 		"agent":           true,
 		"task":            true,
 		"invoke_subagent": true,
+		"swarm":           true,
 	}
 
 	subagentSkillPathRE   = regexp.MustCompile("(?i)(?:^|[\\s\"'(\\[`:=,])((?:[^\\s\"'()\\[\\]`<>]*[/\\\\])?SKILL\\.md)\\b")
 	loadedSkillCitationRE = regexp.MustCompile(`(?i)loaded skill:\s+\S+`)
 
-	subagentPromptKeys = []string{"prompt", "Prompt", "task", "Task", "message", "Message"}
-	subagentTypeKeys   = []string{"subagent_type", "SubagentType", "type_name", "TypeName"}
+	subagentPromptKeys = []string{"prompt", "Prompt", "task", "Task", "message", "Message", "brief", "Brief"}
+	subagentTypeKeys   = []string{"subagent_type", "SubagentType", "type_name", "TypeName", "Role", "role", "name", "Name"}
+	swarmActionKeys    = []string{"action", "Action"}
 )
 
 func extractFirstStringField(toolInput map[string]any, keys []string) string {
@@ -250,6 +252,14 @@ func formatUnboundSubagentReason(subagentType string, hasSkillRef, hasExistingSk
 	)
 }
 
+func isNonSpawnSwarmCall(toolName string, toolInput map[string]any) bool {
+	if !strings.EqualFold(strings.TrimSpace(toolName), "swarm") {
+		return false
+	}
+	action := strings.ToLower(strings.TrimSpace(extractFirstStringField(toolInput, swarmActionKeys)))
+	return action != "add"
+}
+
 func checkPreToolUseSubagentSpawn(
 	ctx context.Context,
 	resolvedRoot string,
@@ -258,6 +268,9 @@ func checkPreToolUseSubagentSpawn(
 	input GuardInput,
 	opts GuardOptions,
 ) (*GuardDecision, error) {
+	if isNonSpawnSwarmCall(input.ToolName, input.ToolInput) {
+		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
+	}
 	if strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
@@ -378,6 +391,9 @@ func extractBoundedResponseText(v any) string {
 }
 
 func evaluatePostToolUseSubagent(cfg *config.Config, input GuardInput) *GuardDecision {
+	if isNonSpawnSwarmCall(input.ToolName, input.ToolInput) {
+		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
+	}
 	if strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
 		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
 	}

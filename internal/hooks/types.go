@@ -24,14 +24,20 @@ const (
 	HookStatusMissing        = "missing"
 
 	// Canonical GuardDecision.Decision values.
-	GuardDecisionAllow = "allow"
-	GuardDecisionDeny  = "deny"
+	GuardDecisionAllow    = "allow"
+	GuardDecisionDeny     = "deny"
+	GuardDecisionContinue = "continue"
 
 	// Canonical Guard event names.
 	GuardEventPreToolUse   = "PreToolUse"
 	GuardEventPostToolUse  = "PostToolUse"
 	GuardEventPreCompact   = "PreCompact"
 	GuardEventSessionStart = "SessionStart"
+	GuardEventStop         = "Stop"
+
+	// Canonical Guard/Compact wire formats.
+	HookFormatClaude      = "claude"
+	HookFormatAntigravity = "antigravity"
 
 	// Canonical HarnessHookResult.Action values.
 	HarnessActionInstalled = "installed"
@@ -287,6 +293,7 @@ func (r HookRunResult) MarshalJSON() ([]byte, error) {
 // GuardOptions configures EvaluateGuard.
 type GuardOptions struct {
 	Event           string            `json:"event,omitempty"`
+	Format          string            `json:"format,omitempty"`
 	AssumeSubagents bool              `json:"assume_subagents,omitempty"`
 	HomeDir         string            `json:"home_dir,omitempty"`
 	Config          *config.Config    `json:"-"`
@@ -302,6 +309,7 @@ func (o *GuardOptions) RedactedCopy() GuardOptions {
 	}
 	return GuardOptions{
 		Event:           prescreens.RedactSecretsInText(o.Event),
+		Format:          prescreens.RedactSecretsInText(o.Format),
 		AssumeSubagents: o.AssumeSubagents,
 		HomeDir:         prescreens.RedactSecretsInText(o.HomeDir),
 		Config:          o.Config,
@@ -317,15 +325,20 @@ func (o GuardOptions) MarshalJSON() ([]byte, error) {
 	return prescreens.MarshalJSONNoEscape(guardOptionsAlias(o.RedactedCopy()))
 }
 
-// GuardInput is the JSON hook payload passed on stdin by coding harnesses such as Claude Code.
+// GuardInput is the JSON hook payload passed on stdin by coding harnesses such as Claude Code and Antigravity.
 type GuardInput struct {
-	HookEventName string         `json:"hook_event_name,omitempty"`
-	ToolName      string         `json:"tool_name,omitempty"`
-	ToolInput     map[string]any `json:"tool_input,omitempty"`
-	ToolResponse  any            `json:"tool_response,omitempty"`
-	AgentType     string         `json:"agent_type,omitempty"`
-	SessionID     string         `json:"session_id,omitempty"`
-	Cwd           string         `json:"cwd,omitempty"`
+	HookEventName      string         `json:"hook_event_name,omitempty"`
+	ToolName           string         `json:"tool_name,omitempty"`
+	ToolInput          map[string]any `json:"tool_input,omitempty"`
+	ToolResponse       any            `json:"tool_response,omitempty"`
+	AgentType          string         `json:"agent_type,omitempty"`
+	SessionID          string         `json:"session_id,omitempty"`
+	ConversationID     string         `json:"conversation_id,omitempty"`
+	TerminationReason  string         `json:"termination_reason,omitempty"`
+	ContinuationActive bool           `json:"continuation_active,omitempty"`
+	FullyIdle          *bool          `json:"fully_idle,omitempty"`
+	Cwd                string         `json:"cwd,omitempty"`
+	antigravityFormat  bool
 }
 
 // RedactedCopy returns a deep, non-mutating copy of GuardInput with defense-in-depth
@@ -340,14 +353,24 @@ func (g *GuardInput) RedactedCopy() GuardInput {
 			toolInputOut = m
 		}
 	}
+	var fullyIdleCopy *bool
+	if g.FullyIdle != nil {
+		v := *g.FullyIdle
+		fullyIdleCopy = &v
+	}
 	return GuardInput{
-		HookEventName: prescreens.RedactSecretsInText(g.HookEventName),
-		ToolName:      prescreens.RedactSecretsInText(g.ToolName),
-		ToolInput:     toolInputOut,
-		ToolResponse:  redactAnyValue(g.ToolResponse),
-		AgentType:     prescreens.RedactSecretsInText(g.AgentType),
-		SessionID:     prescreens.RedactSecretsInText(g.SessionID),
-		Cwd:           prescreens.RedactSecretsInText(g.Cwd),
+		HookEventName:      prescreens.RedactSecretsInText(g.HookEventName),
+		ToolName:           prescreens.RedactSecretsInText(g.ToolName),
+		ToolInput:          toolInputOut,
+		ToolResponse:       redactAnyValue(g.ToolResponse),
+		AgentType:          prescreens.RedactSecretsInText(g.AgentType),
+		SessionID:          prescreens.RedactSecretsInText(g.SessionID),
+		ConversationID:     prescreens.RedactSecretsInText(g.ConversationID),
+		TerminationReason:  prescreens.RedactSecretsInText(g.TerminationReason),
+		ContinuationActive: g.ContinuationActive,
+		FullyIdle:          fullyIdleCopy,
+		Cwd:                prescreens.RedactSecretsInText(g.Cwd),
+		antigravityFormat:  g.antigravityFormat,
 	}
 }
 
@@ -395,6 +418,7 @@ type GuardDecision struct {
 	AdditionalContext  string                    `json:"additionalContext,omitempty"`
 	AllowOnceConsumed  bool                      `json:"allow_once_consumed,omitempty"`
 	HookSpecificOutput *ClaudeHookSpecificOutput `json:"hookSpecificOutput,omitempty"`
+	EffectiveFormat    string                    `json:"-"`
 }
 
 // RedactedCopy returns a deep, non-mutating copy of GuardDecision with
@@ -418,6 +442,7 @@ func (d *GuardDecision) RedactedCopy() GuardDecision {
 		AdditionalContext:  prescreens.RedactSecretsInText(d.AdditionalContext),
 		AllowOnceConsumed:  d.AllowOnceConsumed,
 		HookSpecificOutput: hookOut,
+		EffectiveFormat:    d.EffectiveFormat,
 	}
 }
 

@@ -4931,34 +4931,46 @@ func TestCheckBarWave4AGates(t *testing.T) {
 		runGitTest(t, repo, "commit", "-m", "initial")
 		runGitTest(t, repo, "checkout", "-b", "feat/docs-figures")
 
-		// Adding figures inside CHANGELOG.md, docs/findings.md (exempt), and inside
-		// a fenced code block in docs/guide.md must ALL pass!
+		// Adding figures inside CHANGELOG.md, docs/findings.md (exempt), inside a
+		// fenced code block in docs/guide.md, and normal product-doc prose (section
+		// refs like "docs/intent.md 1.28", latency specs like "Sub-10ms", and
+		// whole-number doc idioms like "100% parity") must ALL pass!
 		writeFileTest(t, repo, "CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n- Released on 2026-12-20 with $99.50 savings and 99.9% uptime.\n")
 		writeFileTest(t, repo, "docs/findings.md", "# Findings\n\n- Returned 42 items taking 150 ms.\n")
-		writeFileTest(t, repo, "docs/guide.md", "# Guide\n\n```text\nexisting fenced block\nreturns 42 and costs $19.99 on 2026-12-20\n```\n")
+		writeFileTest(t, repo, "docs/guide.md", "# Guide\n\n```text\nexisting fenced block\nreturns 42 and costs $19.99 on 2026-12-20\n```\n\nPer `docs/intent.md` 1.28, the Sub-10ms pure-Go guard maintains 100% parity with a 10m TTL and 30s timeout.\n")
 
 		cleanRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
 		if err != nil {
 			t.Fatalf("clean diff docs RunCheckBar failed: %v", err)
 		}
 		if fig := findCheck(t, cleanRep.Checks, "no_test_figures_in_docs"); fig.Status != checks.StatusPass {
-			t.Errorf("CHANGELOG/exempt/fenced figures should PASS, got %+v (violations=%+v)", fig, cleanRep.FigureViolations)
+			t.Errorf("CHANGELOG/exempt/fenced/product-doc prose should PASS, got %+v (violations=%+v)", fig, cleanRep.FigureViolations)
 		}
 
-		// Adding a concrete figure in prose of non-exempt docs/guide.md MUST fail.
-		writeFileTest(t, repo, "docs/guide.md", "# Guide\n\n```text\nexisting fenced block\nreturns 42 and costs $19.99 on 2026-12-20\n```\n\nThe payment fixture expects $42.50 total.\n")
-		failRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
-		if err != nil {
-			t.Fatalf("dirty diff docs RunCheckBar failed: %v", err)
-		}
-		if failRep.OK {
-			t.Fatalf("expected OK=false when non-exempt docs/guide.md adds concrete figure")
-		}
-		if fig := findCheck(t, failRep.Checks, "no_test_figures_in_docs"); fig.Status != checks.StatusFail || !strings.Contains(fig.Detail, "docs/guide.md") {
-			t.Errorf("expected FAIL citing docs/guide.md, got %+v", fig)
-		}
-		if len(failRep.FigureViolations) == 0 || failRep.FigureViolations[0].File != "docs/guide.md" || failRep.FigureViolations[0].Line != 8 {
-			t.Errorf("unexpected FigureViolations: %+v", failRep.FigureViolations)
+		// Adding concrete test/assertion figures in non-exempt docs/guide.md MUST fail.
+		for _, tc := range []struct {
+			name string
+			line string
+		}{
+			{"currency", "The payment fixture expects $142.50 total."},
+			{"assertion_number", "The parser returns 17 on malformed input."},
+			{"test_count_figure", "The suite runs 560 unit tests cleanly."},
+			{"test_percentage_figure", "Branch coverage reached 98.5% overall."},
+		} {
+			writeFileTest(t, repo, "docs/guide.md", "# Guide\n\n```text\nexisting fenced block\nreturns 42 and costs $19.99 on 2026-12-20\n```\n\n"+tc.line+"\n")
+			failRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("dirty diff docs (%s) RunCheckBar failed: %v", tc.name, err)
+			}
+			if failRep.OK {
+				t.Fatalf("(%s) expected OK=false when non-exempt docs/guide.md adds concrete figure", tc.name)
+			}
+			if fig := findCheck(t, failRep.Checks, "no_test_figures_in_docs"); fig.Status != checks.StatusFail || !strings.Contains(fig.Detail, "docs/guide.md") {
+				t.Errorf("(%s) expected FAIL citing docs/guide.md, got %+v", tc.name, fig)
+			}
+			if len(failRep.FigureViolations) == 0 || failRep.FigureViolations[0].File != "docs/guide.md" || failRep.FigureViolations[0].Line != 8 {
+				t.Errorf("(%s) unexpected FigureViolations: %+v", tc.name, failRep.FigureViolations)
+			}
 		}
 	})
 
@@ -5004,8 +5016,8 @@ func TestCheckBarWave4AGates(t *testing.T) {
 			t.Errorf("expected CheckNoTestFiguresGateForBase(release/next) PASS, got %+v", resRel)
 		}
 
-		// Adding a new figure on feat/clean-feature fails against release/next.
-		writeFileTest(t, repo, "docs/new_doc.md", "# New\n\nRuns in 150 ms.\n")
+		// Adding a new test figure on feat/clean-feature fails against release/next.
+		writeFileTest(t, repo, "docs/new_doc.md", "# New\n\nAll 42 unit tests passed.\n")
 		if resNew := CheckNoTestFiguresGateForBase(ctx, repo, cfg, "release/next"); resNew.Status != checks.StatusFail || !strings.Contains(resNew.Detail, "docs/new_doc.md") {
 			t.Errorf("expected CheckNoTestFiguresGateForBase(release/next) FAIL citing docs/new_doc.md, got %+v", resNew)
 		}

@@ -263,8 +263,10 @@ func (a *App) newHooksRunCommand() *cobra.Command {
 }
 
 type hookStdinMeta struct {
-	Cwd           string `json:"cwd"`
-	HookEventName string `json:"hook_event_name"`
+	Cwd                string   `json:"cwd"`
+	HookEventName      string   `json:"hook_event_name"`
+	CamelHookEventName string   `json:"hookEventName"`
+	WorkspacePaths     []string `json:"workspacePaths"`
 }
 
 func extractHookStdinMeta(raw []byte) hookStdinMeta {
@@ -276,7 +278,18 @@ func extractHookStdinMeta(raw []byte) hookStdinMeta {
 		return hookStdinMeta{}
 	}
 	probe.Cwd = strings.TrimSpace(probe.Cwd)
+	if probe.Cwd == "" {
+		for _, wp := range probe.WorkspacePaths {
+			if trimmed := strings.TrimSpace(wp); trimmed != "" {
+				probe.Cwd = trimmed
+				break
+			}
+		}
+	}
 	probe.HookEventName = strings.TrimSpace(probe.HookEventName)
+	if probe.HookEventName == "" {
+		probe.HookEventName = strings.TrimSpace(probe.CamelHookEventName)
+	}
 	return probe
 }
 
@@ -293,13 +306,14 @@ func (a *App) newHooksGuardCommand() *cobra.Command {
 	var (
 		repoFlag        string
 		eventFlag       string
+		formatFlag      string
 		assumeSubagents bool
 		common          homeJSONFlags
 	)
 
 	cmd := &cobra.Command{
 		Use:   "guard [repo]",
-		Short: "Evaluate a runtime PreToolUse or PostToolUse hook payload from stdin.",
+		Short: "Evaluate a runtime PreToolUse, PostToolUse, or Stop hook payload from stdin.",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			repoArg, err := resolveOptionalRepoFlagOrArg(cmd, args, repoFlag)
@@ -307,12 +321,19 @@ func (a *App) newHooksGuardCommand() *cobra.Command {
 				return err
 			}
 			cleanEvent := strings.TrimSpace(eventFlag)
-			if cleanEvent != "" && cleanEvent != hooks.GuardEventPreToolUse && cleanEvent != hooks.GuardEventPostToolUse {
+			if cleanEvent != "" &&
+				cleanEvent != hooks.GuardEventPreToolUse &&
+				cleanEvent != hooks.GuardEventPostToolUse &&
+				cleanEvent != hooks.GuardEventStop {
 				return a.emitError(
 					"hooks guard",
-					fmt.Errorf("invalid --event %q (expected %s or %s)", prescreens.RedactSecretsInText(eventFlag), hooks.GuardEventPreToolUse, hooks.GuardEventPostToolUse),
+					fmt.Errorf("invalid --event %q (expected %s, %s, or %s)", prescreens.RedactSecretsInText(eventFlag), hooks.GuardEventPreToolUse, hooks.GuardEventPostToolUse, hooks.GuardEventStop),
 					common.asJSON,
 				)
+			}
+			normFormat, err := hooks.NormalizeHookFormat(formatFlag)
+			if err != nil {
+				return a.emitError("hooks guard", err, common.asJSON)
 			}
 
 			homeDir, err := resolveHomeFlag(common.home)
@@ -340,11 +361,22 @@ func (a *App) newHooksGuardCommand() *cobra.Command {
 
 			res, err := hooks.EvaluateGuard(cmd.Context(), repo, rawStdin, hooks.GuardOptions{
 				Event:           cleanEvent,
+				Format:          normFormat,
 				AssumeSubagents: assumeSubagents,
 				HomeDir:         homeDir,
 			})
 			if err != nil {
 				return a.emitError("hooks guard", err, common.asJSON)
+			}
+
+			if res.EffectiveFormat == hooks.HookFormatAntigravity {
+				wire, ferr := hooks.FormatAntigravityGuardOutput(res)
+				if ferr != nil {
+					return a.emitError("hooks guard", ferr, common.asJSON)
+				}
+				_, _ = a.Stdout.Write(wire)
+				_, _ = a.Stdout.Write([]byte("\n"))
+				return nil
 			}
 
 			if err := a.emitCommandJSON("hooks guard", res); err != nil {
@@ -367,7 +399,8 @@ func (a *App) newHooksGuardCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&repoFlag, "repo", "", "Target repository directory (defaults to stdin cwd or current directory).")
-	cmd.Flags().StringVar(&eventFlag, "event", "", "Hook event name (PreToolUse or PostToolUse).")
+	cmd.Flags().StringVar(&eventFlag, "event", "", "Hook event name (PreToolUse, PostToolUse, or Stop).")
+	cmd.Flags().StringVar(&formatFlag, "format", "", "Hook wire format (claude or antigravity; default: auto-detect from stdin).")
 	cmd.Flags().BoolVar(&assumeSubagents, "assume-subagents", false, "Treat orchestration_mode = \"auto\" as having subagents active.")
 	common.bind(cmd.Flags(), "Output guard decision strictly as JSON without stderr summary lines.")
 	return cmd
@@ -375,10 +408,11 @@ func (a *App) newHooksGuardCommand() *cobra.Command {
 
 func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 	var (
-		repoFlag  string
-		eventFlag string
-		baseFlag  string
-		common    homeJSONFlags
+		repoFlag   string
+		eventFlag  string
+		baseFlag   string
+		formatFlag string
+		common     homeJSONFlags
 	)
 
 	cmd := &cobra.Command{
@@ -386,26 +420,36 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 		Short: "Build a concise Hard Ban #4 workflow reminder for PreCompact or SessionStart hooks.",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			normFormat, err := hooks.NormalizeHookFormat(formatFlag)
+			if err != nil {
+				return a.emitError("hooks compact-reminder", err, common.asJSON)
+			}
+
 			effectiveRepo := repoFlag
 			cleanEvent := strings.TrimSpace(eventFlag)
-			if len(args) == 0 && !cmd.Flags().Changed("repo") {
-				if r := a.stdinReader(); !isTerminalReader(r) {
-					rawStdin, readErr := io.ReadAll(io.LimitReader(r, maxGuardStdinBytes+1))
-					if readErr != nil {
-						return a.emitError("hooks compact-reminder", fmt.Errorf("unable to read compact-reminder stdin: %w", readErr), common.asJSON)
-					}
-					if int64(len(rawStdin)) > maxGuardStdinBytes {
-						return a.emitError("hooks compact-reminder", fmt.Errorf("compact-reminder stdin exceeds %d byte limit", maxGuardStdinBytes), common.asJSON)
-					}
-					meta := extractHookStdinMeta(rawStdin)
-					if meta.Cwd != "" {
-						effectiveRepo = meta.Cwd
-					}
-					if !cmd.Flags().Changed("event") && (meta.HookEventName == hooks.GuardEventPreCompact || meta.HookEventName == hooks.GuardEventSessionStart) {
-						cleanEvent = meta.HookEventName
-					}
+			var rawStdin []byte
+			if r := a.stdinReader(); !isTerminalReader(r) {
+				var readErr error
+				rawStdin, readErr = io.ReadAll(io.LimitReader(r, maxGuardStdinBytes+1))
+				if readErr != nil {
+					return a.emitError("hooks compact-reminder", fmt.Errorf("unable to read compact-reminder stdin: %w", readErr), common.asJSON)
+				}
+				if int64(len(rawStdin)) > maxGuardStdinBytes {
+					return a.emitError("hooks compact-reminder", fmt.Errorf("compact-reminder stdin exceeds %d byte limit", maxGuardStdinBytes), common.asJSON)
+				}
+				meta := extractHookStdinMeta(rawStdin)
+				if len(args) == 0 && !cmd.Flags().Changed("repo") && meta.Cwd != "" {
+					effectiveRepo = meta.Cwd
+				}
+				if !cmd.Flags().Changed("event") && (meta.HookEventName == hooks.GuardEventPreCompact || meta.HookEventName == hooks.GuardEventSessionStart) {
+					cleanEvent = meta.HookEventName
 				}
 			}
+			effectiveFormat, err := hooks.DetectHookPayloadFormat(rawStdin, normFormat)
+			if err != nil {
+				return a.emitError("hooks compact-reminder", err, common.asJSON)
+			}
+
 			homeDir, repo, err := a.resolveOptionalRepoAndHome(cmd, args, effectiveRepo, common, "hooks compact-reminder")
 			if err != nil {
 				return err
@@ -427,6 +471,16 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 				return a.emitError("hooks compact-reminder", err, common.asJSON)
 			}
 
+			if effectiveFormat == hooks.HookFormatAntigravity {
+				wire, ferr := hooks.FormatAntigravityCompactOutput(res)
+				if ferr != nil {
+					return a.emitError("hooks compact-reminder", ferr, common.asJSON)
+				}
+				_, _ = a.Stdout.Write(wire)
+				_, _ = a.Stdout.Write([]byte("\n"))
+				return nil
+			}
+
 			if common.asJSON {
 				return a.emitCommandJSONStatus("hooks compact-reminder", res, res.OK)
 			}
@@ -442,6 +496,7 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
 	cmd.Flags().StringVar(&eventFlag, "event", "", "Hook event name (PreCompact or SessionStart).")
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to check sweep receipt against (default: configured git.default_branch).")
+	cmd.Flags().StringVar(&formatFlag, "format", "", "Hook wire format (claude or antigravity; default: auto-detect from stdin).")
 	common.bind(cmd.Flags(), "Output compact-reminder payload as JSON (including hookSpecificOutput, additionalContext, and reminder_markdown).")
 	return cmd
 }
@@ -520,8 +575,8 @@ func (a *App) newHooksHarnessInstallCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
-	cmd.Flags().StringVar(&harnessFlag, "harness", "claude", "Target coding harness (default: claude).")
-	cmd.Flags().BoolVar(&userFlag, "user", false, "Install into user-level harness settings (~/.claude/settings.json) instead of repo-level.")
+	cmd.Flags().StringVar(&harnessFlag, "harness", "claude", "Target coding harness (claude or antigravity; default: claude).")
+	cmd.Flags().BoolVar(&userFlag, "user", false, "Install into user-level harness settings (~/.claude/settings.json or ~/.gemini/config/hooks.json) instead of repo-level.")
 	common.bind(cmd.Flags(), "Output hooks harness install results as JSON.")
 	return cmd
 }
@@ -586,8 +641,8 @@ func (a *App) newHooksHarnessCheckCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
-	cmd.Flags().StringVar(&harnessFlag, "harness", "claude", "Target coding harness (default: claude).")
-	cmd.Flags().BoolVar(&userFlag, "user", false, "Check user-level harness settings (~/.claude/settings.json) instead of repo-level.")
+	cmd.Flags().StringVar(&harnessFlag, "harness", "claude", "Target coding harness (claude or antigravity; default: claude).")
+	cmd.Flags().BoolVar(&userFlag, "user", false, "Check user-level harness settings (~/.claude/settings.json or ~/.gemini/config/hooks.json) instead of repo-level.")
 	common.bind(cmd.Flags(), "Output hooks harness check results as JSON.")
 	return cmd
 }

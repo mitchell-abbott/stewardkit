@@ -2259,3 +2259,306 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 		}
 	})
 }
+
+func TestGuardAntigravityProtojsonAndStopHook(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	mustJSON := func(t *testing.T, v any) []byte {
+		t.Helper()
+		b, err := prescreens.MarshalJSONNoEscape(v)
+		if err != nil {
+			t.Fatalf("MarshalJSONNoEscape: %v", err)
+		}
+		return b
+	}
+
+	strictTOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1)
+	repo, home, env := initTestGitRepo(t, strictTOML)
+	writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", "backend", "SKILL.md"), "---\nname: backend\n---\n# Backend\n", 0o644)
+
+	preOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: home, Env: env}
+
+	t.Run("InvokeSubagentAndSwarmBinding", func(t *testing.T) {
+		// Unbound invoke_subagent (auto-detected camelCase protojson) -> deny + strict protojson.
+		unboundSub := mustJSON(t, map[string]any{
+			"hookEventName":  "PreToolUse",
+			"conversationId": "conv-lead-1",
+			"workspacePaths": []string{repo},
+			"toolCall": map[string]any{
+				"name": "invoke_subagent",
+				"args": map[string]any{
+					"TypeName": "research",
+					"Prompt":   "Inspect guard.go parsing rules.",
+				},
+			},
+		})
+		decUnbound, err := EvaluateGuard(ctx, "", unboundSub, preOpts)
+		if err != nil || decUnbound.Decision != GuardDecisionDeny || decUnbound.Rule != "unbound_subagent_spawn" || decUnbound.EffectiveFormat != HookFormatAntigravity {
+			t.Fatalf("unbound invoke_subagent = (%+v, %v), want deny/unbound_subagent_spawn/antigravity", decUnbound, err)
+		}
+		wireDeny, err := FormatAntigravityGuardOutput(decUnbound)
+		if err != nil || !strings.Contains(string(wireDeny), `"decision":"deny"`) || strings.Contains(string(wireDeny), `"rule"`) {
+			t.Fatalf("FormatAntigravityGuardOutput(deny) = (%s, %v), want strict {decision,reason}", string(wireDeny), err)
+		}
+
+		// Bound invoke_subagent (real regular SKILL.md + Loaded skill:) -> allow + {}.
+		boundSub := mustJSON(t, map[string]any{
+			"hookEventName":  "PreToolUse",
+			"conversationId": "conv-lead-1",
+			"workspacePaths": []string{repo},
+			"toolCall": map[string]any{
+				"name": "invoke_subagent",
+				"args": map[string]any{
+					"TypeName": "research",
+					"Prompt":   "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md).",
+				},
+			},
+		})
+		decBound, err := EvaluateGuard(ctx, "", boundSub, preOpts)
+		if err != nil || decBound.Decision != GuardDecisionAllow || decBound.EffectiveFormat != HookFormatAntigravity {
+			t.Fatalf("bound invoke_subagent = (%+v, %v), want allow/antigravity", decBound, err)
+		}
+		wireAllow, err := FormatAntigravityGuardOutput(decBound)
+		if err != nil || string(wireAllow) != "{}" {
+			t.Fatalf("FormatAntigravityGuardOutput(allow) = (%s, %v), want {}", string(wireAllow), err)
+		}
+
+		// swarm action="add" unbound -> deny; action="add" bound -> allow; action="status" -> allow.
+		swarmUnbound := mustJSON(t, map[string]any{
+			"hookEventName":  "PreToolUse",
+			"workspacePaths": []string{repo},
+			"toolCall": map[string]any{
+				"name": "swarm",
+				"args": map[string]any{
+					"action": "add",
+					"name":   "worker-1",
+					"brief":  "Refactor internal/hooks/guard.go without binding.",
+				},
+			},
+		})
+		decSwarmDeny, err := EvaluateGuard(ctx, "", swarmUnbound, preOpts)
+		if err != nil || decSwarmDeny.Decision != GuardDecisionDeny || decSwarmDeny.Rule != "unbound_subagent_spawn" {
+			t.Fatalf("swarm add unbound = (%+v, %v), want deny/unbound_subagent_spawn", decSwarmDeny, err)
+		}
+
+		swarmBound := mustJSON(t, map[string]any{
+			"hookEventName":  "PreToolUse",
+			"workspacePaths": []string{repo},
+			"toolCall": map[string]any{
+				"name": "swarm",
+				"args": map[string]any{
+					"action": "add",
+					"name":   "worker-1",
+					"brief":  "Load .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend.",
+				},
+			},
+		})
+		decSwarmAllow, err := EvaluateGuard(ctx, "", swarmBound, preOpts)
+		if err != nil || decSwarmAllow.Decision != GuardDecisionAllow {
+			t.Fatalf("swarm add bound = (%+v, %v), want allow", decSwarmAllow, err)
+		}
+
+		swarmStatus := mustJSON(t, map[string]any{
+			"hookEventName":  "PreToolUse",
+			"workspacePaths": []string{repo},
+			"toolCall": map[string]any{
+				"name": "swarm",
+				"args": map[string]any{"action": "status"},
+			},
+		})
+		decSwarmStatus, err := EvaluateGuard(ctx, "", swarmStatus, preOpts)
+		if err != nil || decSwarmStatus.Decision != GuardDecisionAllow {
+			t.Fatalf("swarm status = (%+v, %v), want allow", decSwarmStatus, err)
+		}
+	})
+
+	t.Run("WriteFileEditFileRunCommandAndLeadConversationSafety", func(t *testing.T) {
+		// write_file on protected docs/intent.md -> deny/protected_files.
+		writeProt := mustJSON(t, map[string]any{
+			"hookEventName":  "PreToolUse",
+			"conversationId": "conv-sub-1",
+			"workspacePaths": []string{repo},
+			"toolCall": map[string]any{
+				"name": "write_file",
+				"args": map[string]any{"Path": filepath.Join(repo, "docs", "intent.md")},
+			},
+		})
+		decProt, err := EvaluateGuard(ctx, "", writeProt, preOpts)
+		if err != nil || decProt.Decision != GuardDecisionDeny || decProt.Rule != "protected_files" {
+			t.Fatalf("write_file protected = (%+v, %v), want deny/protected_files", decProt, err)
+		}
+
+		// edit_file on normal file WITHOUT STEWARDKIT_LEAD_CONVERSATION_ID -> allow (never falsely block Antigravity subagents).
+		editNormal := mustJSON(t, map[string]any{
+			"hookEventName":  "PreToolUse",
+			"conversationId": "conv-lead-99",
+			"workspacePaths": []string{repo},
+			"toolCall": map[string]any{
+				"name": "edit_file",
+				"args": map[string]any{"Path": filepath.Join(repo, "app.go")},
+			},
+		})
+		decSubOK, err := EvaluateGuard(ctx, "", editNormal, preOpts)
+		if err != nil || decSubOK.Decision != GuardDecisionAllow {
+			t.Fatalf("Antigravity edit_file without STEWARDKIT_LEAD_CONVERSATION_ID = (%+v, %v), want allow", decSubOK, err)
+		}
+
+		// edit_file on normal file WITH matching STEWARDKIT_LEAD_CONVERSATION_ID -> deny/hard_ban_1_lead_edit.
+		leadEnv := make(map[string]string, len(env)+1)
+		for k, v := range env {
+			leadEnv[k] = v
+		}
+		leadEnv["STEWARDKIT_LEAD_CONVERSATION_ID"] = "conv-lead-99"
+		decLeadDeny, err := EvaluateGuard(ctx, "", editNormal, GuardOptions{Event: GuardEventPreToolUse, HomeDir: home, Env: leadEnv})
+		if err != nil || decLeadDeny.Decision != GuardDecisionDeny || decLeadDeny.Rule != "hard_ban_1_lead_edit" {
+			t.Fatalf("Antigravity edit_file matching STEWARDKIT_LEAD_CONVERSATION_ID = (%+v, %v), want deny/hard_ban_1_lead_edit", decLeadDeny, err)
+		}
+
+		// run_command hard bans: force_push, blocked_staged_globs, git_hook_bypass.
+		shellCases := []struct {
+			cmd      string
+			wantRule string
+		}{
+			{"git push --force origin feat/x", "force_push"},
+			{"git add .env", "blocked_staged_globs"},
+			{"git commit --no-verify -m x", "git_hook_bypass"},
+		}
+		for _, tc := range shellCases {
+			payload := mustJSON(t, map[string]any{
+				"hookEventName":  "PreToolUse",
+				"workspacePaths": []string{repo},
+				"toolCall": map[string]any{
+					"name": "run_command",
+					"args": map[string]any{"CommandLine": tc.cmd},
+				},
+			})
+			dec, serr := EvaluateGuard(ctx, "", payload, preOpts)
+			if serr != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Fatalf("run_command %q = (%+v, %v), want deny/%s", tc.cmd, dec, serr, tc.wantRule)
+			}
+		}
+
+		// Active freeze blocks edit_file even without STEWARDKIT_LEAD_CONVERSATION_ID.
+		if _, err := sweepreceipt.AcquireFreeze(ctx, repo, sweepreceipt.FreezeOptions{BaseRef: "main", Reason: "sweep active", HomeDir: home, Env: env}); err != nil {
+			t.Fatalf("AcquireFreeze: %v", err)
+		}
+		defer func() {
+			_, _ = sweepreceipt.ReleaseFreeze(ctx, repo, sweepreceipt.FreezeOptions{HomeDir: home, Env: env})
+		}()
+		decFrozen, err := EvaluateGuard(ctx, "", editNormal, preOpts)
+		if err != nil || decFrozen.Decision != GuardDecisionDeny || decFrozen.Rule != "active_freeze" {
+			t.Fatalf("Antigravity edit_file while frozen = (%+v, %v), want deny/active_freeze", decFrozen, err)
+		}
+	})
+
+	t.Run("StopHookAndSessionStartCompactOutput", func(t *testing.T) {
+		stopRepo, stopHome, stopEnv := initTestGitRepo(t, strictTOML)
+		stopOpts := GuardOptions{Event: GuardEventStop, Format: HookFormatAntigravity, HomeDir: stopHome, Env: stopEnv}
+
+		idleNoTool := mustJSON(t, map[string]any{
+			"hookEventName":      "Stop",
+			"workspacePaths":     []string{stopRepo},
+			"terminationReason":  "NO_TOOL_CALL",
+			"continuationActive": false,
+			"fullyIdle":          true,
+		})
+
+		// No freeze -> allow ({}).
+		decNoFreeze, err := EvaluateGuard(ctx, "", idleNoTool, stopOpts)
+		if err != nil || decNoFreeze.Decision != GuardDecisionAllow {
+			t.Fatalf("Stop without freeze = (%+v, %v), want allow", decNoFreeze, err)
+		}
+		wireNoFreeze, err := FormatAntigravityGuardOutput(decNoFreeze)
+		if err != nil || string(wireNoFreeze) != "{}" {
+			t.Fatalf("Stop without freeze wire = (%s, %v), want {}", string(wireNoFreeze), err)
+		}
+
+		// Active freeze + idle + !continuationActive + NO_TOOL_CALL -> continue.
+		if _, err := sweepreceipt.AcquireFreeze(ctx, stopRepo, sweepreceipt.FreezeOptions{BaseRef: "main", Reason: "sweep active", HomeDir: stopHome, Env: stopEnv}); err != nil {
+			t.Fatalf("AcquireFreeze: %v", err)
+		}
+		decFrozenStop, err := EvaluateGuard(ctx, "", idleNoTool, stopOpts)
+		if err != nil || decFrozenStop.Decision != GuardDecisionContinue {
+			t.Fatalf("Stop while frozen+idle = (%+v, %v), want continue", decFrozenStop, err)
+		}
+		wireCont, err := FormatAntigravityGuardOutput(decFrozenStop)
+		if err != nil || !strings.Contains(string(wireCont), `"decision":"continue"`) || !strings.Contains(string(wireCont), "--unfreeze") {
+			t.Fatalf("Stop continue wire = (%s, %v), want continue + --unfreeze", string(wireCont), err)
+		}
+
+		// continuationActive: true -> {}.
+		contActive := mustJSON(t, map[string]any{
+			"hookEventName":      "Stop",
+			"workspacePaths":     []string{stopRepo},
+			"terminationReason":  "NO_TOOL_CALL",
+			"continuationActive": true,
+			"fullyIdle":          true,
+		})
+		decContActive, err := EvaluateGuard(ctx, "", contActive, stopOpts)
+		if err != nil || decContActive.Decision != GuardDecisionAllow {
+			t.Fatalf("Stop with continuationActive=true = (%+v, %v), want allow", decContActive, err)
+		}
+
+		// SessionStart FormatAntigravityCompactOutput -> injectSteps; ModeExcluded -> {}.
+		rem, err := BuildCompactReminder(ctx, stopRepo, CompactReminderOptions{Event: GuardEventSessionStart, HomeDir: stopHome, Env: stopEnv})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder: %v", err)
+		}
+		wireRem, err := FormatAntigravityCompactOutput(rem)
+		if err != nil || !strings.Contains(string(wireRem), `"injectSteps":[{"systemMessage":{"systemMessage":`) {
+			t.Fatalf("FormatAntigravityCompactOutput = (%s, %v), want injectSteps.systemMessage", string(wireRem), err)
+		}
+		wireExcl, err := FormatAntigravityCompactOutput(&CompactReminderResult{Mode: config.ModeExcluded, ReminderMarkdown: "ignored"})
+		if err != nil || string(wireExcl) != "{}" {
+			t.Fatalf("FormatAntigravityCompactOutput(ModeExcluded) = (%s, %v), want {}", string(wireExcl), err)
+		}
+	})
+
+	t.Run("AntigravityHarnessInstallCheckAndUserLevelMerge", func(t *testing.T) {
+		agRepo, agHome, agEnv := initTestGitRepo(t, strictTOML)
+		customHooks := "{\n  \"user-custom-hook\": {\n    \"Stop\": [{\"type\": \"command\", \"command\": \"echo custom\"}]\n  }\n}\n"
+		writeTestFile(t, filepath.Join(agRepo, ".agents", "hooks.json"), customHooks, 0o644)
+
+		chkBefore, err := CheckHarnessHooks(ctx, agRepo, HarnessHookOptions{Harness: "antigravity", HomeDir: agHome, Env: agEnv})
+		if err != nil || chkBefore.OK || chkBefore.Action != HarnessActionDrifted {
+			t.Fatalf("CheckHarnessHooks(antigravity before) = (%+v, %v), want drifted", chkBefore, err)
+		}
+
+		inst1, err := InstallHarnessHooks(ctx, agRepo, HarnessHookOptions{Harness: "antigravity", HomeDir: agHome, Env: agEnv})
+		if err != nil || !inst1.OK || inst1.Action != HarnessActionInstalled || len(inst1.Events) != 3 {
+			t.Fatalf("InstallHarnessHooks(antigravity) = (%+v, %v), want installed with 3 events", inst1, err)
+		}
+		raw, err := os.ReadFile(inst1.SettingsPath)
+		if err != nil {
+			t.Fatalf("read .agents/hooks.json: %v", err)
+		}
+		if !strings.Contains(string(raw), `"user-custom-hook"`) || !strings.Contains(string(raw), `"stewardkit-guard"`) {
+			t.Fatalf("merged .agents/hooks.json missing custom or stewardkit-guard entry:\n%s", string(raw))
+		}
+
+		inst2, err := InstallHarnessHooks(ctx, agRepo, HarnessHookOptions{Harness: "antigravity", HomeDir: agHome, Env: agEnv})
+		if err != nil || !inst2.OK || inst2.Action != HarnessActionUpToDate {
+			t.Fatalf("second InstallHarnessHooks(antigravity) = (%+v, %v), want up_to_date", inst2, err)
+		}
+
+		chkAfter, err := CheckHarnessHooks(ctx, agRepo, HarnessHookOptions{Harness: "antigravity", HomeDir: agHome, Env: agEnv})
+		if err != nil || !chkAfter.OK || chkAfter.Action != HarnessActionUpToDate || len(chkAfter.Events) != 3 {
+			t.Fatalf("CheckHarnessHooks(antigravity after) = (%+v, %v), want up_to_date", chkAfter, err)
+		}
+
+		// User-level installs into <home>/.gemini/config/hooks.json preserving custom hooks.
+		writeTestFile(t, filepath.Join(agHome, ".gemini", "config", "hooks.json"), customHooks, 0o600)
+		userInst, err := InstallHarnessHooks(ctx, agRepo, HarnessHookOptions{Harness: "antigravity", UserLevel: true, HomeDir: agHome, Env: agEnv})
+		if err != nil || !userInst.OK || !strings.HasSuffix(filepath.ToSlash(userInst.SettingsPath), "/.gemini/config/hooks.json") {
+			t.Fatalf("user-level InstallHarnessHooks(antigravity) = (%+v, %v)", userInst, err)
+		}
+		userRaw, err := os.ReadFile(userInst.SettingsPath)
+		if err != nil || !strings.Contains(string(userRaw), `"user-custom-hook"`) || !strings.Contains(string(userRaw), `"stewardkit-guard"`) {
+			t.Fatalf("user-level ~/.gemini/config/hooks.json merge failed: err=%v raw=%s", err, string(userRaw))
+		}
+
+		if cfgMap := CanonicalAntigravityHooksConfig(); cfgMap["stewardkit-guard"] == nil {
+			t.Fatalf("CanonicalAntigravityHooksConfig missing stewardkit-guard")
+		}
+	})
+}

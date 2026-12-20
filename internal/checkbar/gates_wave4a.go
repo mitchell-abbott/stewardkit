@@ -35,6 +35,39 @@ var (
 	realCaseDateRE    = regexp.MustCompile(`(?i)(?:\b(?:19|20)\d{2}-\d{2}-\d{2}\b|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(?:19|20)\d{2}\b|\b(?:19|20)\d{2}\b)`)
 	realCaseSourceRE  = regexp.MustCompile(`(?i)(?:https?://|\b(?:source\s*:|ref\s*:|sec\b|rfc\b|cve-|incidents?\b|filings?\b|specs?\b|post-?mortems?\b|issues?\b|pr\s*#|tickets?\b|cases?\b|reports?\b|outages?\b|bugs?\b|commits?\b|advisor(?:y|ies)\b))`)
 	realCaseTestDefRE = regexp.MustCompile(`(?i)^\s*(?:func\s+Test\w+|(?:async\s+)?def\s+test_\w+|(?:it|test)\s*\(|fn\s+test_\w+|#\[test\]|@test\b|\[(?:fact|theory|test)\])`)
+
+	// GATE-10: assertion- and test-figure patterns for diff-added lines in
+	// non-docs.tests Markdown files (avoids false positives on product-doc
+	// section numbers like "docs/intent.md 1.28", latency specs like "Sub-10ms",
+	// and whole-number doc idioms like "100% parity").
+	diffMarkdownFigurePatterns = []figurePatternSpec{
+		{
+			reason: "currency",
+			re:     regexp.MustCompile(`[$€£¥]\s*\d[\d,]*(?:\.\d+)?`),
+		},
+		{
+			reason:       "assertion_number",
+			re:           regexp.MustCompile(`\b(?:expects?|returns?|yields?|equals?|asserts?|produces?|outputs?|computes?)\s+-?\d+(?:,\d{3})*(?:\.\d+)?(?:%|\b)`),
+			matchLower:   true,
+			startsWithWB: true,
+		},
+		{
+			reason:            "test_count_figure",
+			re:                regexp.MustCompile(`\b\d[\d,]*\s+(?:(?:unit|integration|contract|regression|passing|failing)\s+)?(?:tests?|test\s+cases?|subtests?|assertions?)\b|\b\d[\d,]*\s+checks?\s+pass(?:ed|ing)?\b`),
+			matchLower:        true,
+			startsWithWB:      true,
+			rejectPrevDigit:   true,
+			rejectPrevComma:   true,
+			requireTrailingWB: true,
+		},
+		{
+			reason:          "test_percentage_figure",
+			re:              regexp.MustCompile(`\b\d+\.\d+%|\b\d+(?:\.\d+)?%\s+(?:test|coverage|pass(?:ed|ing|es|rate)?|fail(?:ed|ing|ure|s|rate)?|accuracy|precision|recall|error(?:[- ]rate)?)\b`),
+			matchLower:      true,
+			startsWithWB:    true,
+			rejectPrevDigit: true,
+		},
+	}
 )
 
 // markdownFenceState tracks CommonMark fenced code blocks (``` / ~~~).
@@ -266,6 +299,26 @@ func scanMarkdownLinesForFigures(
 	lineFilter map[int]bool,
 	maxViolations int,
 ) []FigureViolation {
+	return scanMarkdownLinesWithPatterns(
+		redactedFile,
+		lines,
+		figurePatterns,
+		allowISODates,
+		skipFrontmatter,
+		lineFilter,
+		maxViolations,
+	)
+}
+
+func scanMarkdownLinesWithPatterns(
+	redactedFile string,
+	lines []string,
+	patterns []figurePatternSpec,
+	allowISODates bool,
+	skipFrontmatter bool,
+	lineFilter map[int]bool,
+	maxViolations int,
+) []FigureViolation {
 	if maxViolations <= 0 || len(lines) == 0 {
 		return nil
 	}
@@ -327,7 +380,7 @@ func scanMarkdownLinesForFigures(
 		var excerpt string
 		excerptReady := false
 
-		for _, spec := range figurePatterns {
+		for _, spec := range patterns {
 			if allowISODates && spec.reason == "iso_date" {
 				continue
 			}
@@ -336,7 +389,7 @@ func scanMarkdownLinesForFigures(
 				if !strings.ContainsAny(prose, "$€£¥") {
 					continue
 				}
-			case "percentage":
+			case "percentage", "test_percentage_figure":
 				if strings.IndexByte(prose, '%') < 0 {
 					continue
 				}
@@ -344,7 +397,7 @@ func scanMarkdownLinesForFigures(
 				if strings.IndexByte(prose, '-') < 0 || (!strings.Contains(prose, "19") && !strings.Contains(prose, "20")) {
 					continue
 				}
-			case "quantity_with_unit", "assertion_figure":
+			case "quantity_with_unit", "assertion_figure", "assertion_number", "test_count_figure":
 				if !hasLetter {
 					continue
 				}
@@ -1121,9 +1174,10 @@ func scanDiffMarkdownForFiguresWithCache(
 
 		redactedFile := prescreens.RedactSecretsInText(rel)
 		remaining := maxViolations - len(violations)
-		foundViols := scanMarkdownLinesForFigures(
+		foundViols := scanMarkdownLinesWithPatterns(
 			redactedFile,
 			splitMarkdownLines(content),
+			diffMarkdownFigurePatterns,
 			cfg.Bar.RealCasesOnly,
 			true,
 			lineFilter,
@@ -1152,9 +1206,10 @@ func scanDiffMarkdownForFiguresWithCache(
 			}
 			redactedFile := prescreens.RedactSecretsInText(item.rel)
 			remaining := maxViolations - len(violations)
-			foundViols := scanMarkdownLinesForFigures(
+			foundViols := scanMarkdownLinesWithPatterns(
 				redactedFile,
 				splitMarkdownLines(content),
+				diffMarkdownFigurePatterns,
 				cfg.Bar.RealCasesOnly,
 				true,
 				nil,
