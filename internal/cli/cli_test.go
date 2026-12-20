@@ -12,6 +12,8 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/cli"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
+	"github.com/mitchell-abbott/stewardkit/internal/hooks"
 	"github.com/mitchell-abbott/stewardkit/internal/version"
 )
 
@@ -195,6 +197,175 @@ harnesses = ["antigravity", "claude", "codex", "copilot", "junie"]
 	if code != 1 || !strings.HasPrefix(errOut, "FAIL  config  ") {
 		t.Errorf("expected human FAIL line, got code=%d stderr=%q", code, errOut)
 	}
+
+	t.Run("hooks_harness_list_table_and_json", func(t *testing.T) {
+		t.Parallel()
+		c, tableOut, eOut := runCLI(t, nil, "hooks", "harness", "list")
+		if c != 0 {
+			t.Fatalf("hooks harness list table failed (code=%d): %s %s", c, tableOut, eOut)
+		}
+		if !strings.Contains(tableOut, "PASS") || !strings.Contains(tableOut, "INFO") {
+			t.Errorf("expected PASS and INFO rows in hooks harness list table:\n%s", tableOut)
+		}
+		for _, id := range harnesses.CanonicalIDs() {
+			if !strings.Contains(tableOut, id) {
+				t.Errorf("hooks harness list table missing harness %q", id)
+			}
+		}
+
+		c, jsonOut, eOut := runCLI(t, nil, "hooks", "harness", "list", "--json")
+		if c != 0 {
+			t.Fatalf("hooks harness list --json failed (code=%d): %s %s", c, jsonOut, eOut)
+		}
+		var listRes hooks.HarnessHookListResult
+		if err := json.Unmarshal([]byte(jsonOut), &listRes); err != nil {
+			t.Fatalf("invalid hooks harness list JSON: %v\n%s", err, jsonOut)
+		}
+		if !listRes.OK || len(listRes.Harnesses) != 19 || listRes.SupportedCount != 13 || listRes.NotApplicableCount != 6 {
+			t.Errorf("unexpected hooks harness list summary: ok=%v total=%d supported=%d not_applicable=%d",
+				listRes.OK, len(listRes.Harnesses), listRes.SupportedCount, listRes.NotApplicableCount)
+		}
+	})
+
+	t.Run("hooks_harness_install_check_settings_override", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		customHome := t.TempDir()
+		customSettings := filepath.Join(repo, "custom-hooks", "cursor-hooks.json")
+
+		instPayload := runCLIJSONOK(t, "hooks harness install --settings",
+			"hooks", "harness", "install",
+			"--repo", repo,
+			"--home", customHome,
+			"--harness", "cursor",
+			"--settings", customSettings,
+			"--json",
+		)
+		if instPayload["harness"] != "cursor" {
+			t.Errorf("install harness = %v, want cursor", instPayload["harness"])
+		}
+		if _, err := os.Stat(customSettings); err != nil {
+			t.Fatalf("expected custom settings file at %s: %v", customSettings, err)
+		}
+
+		chkPayload := runCLIJSONOK(t, "hooks harness check --settings",
+			"hooks", "harness", "check",
+			"--repo", repo,
+			"--home", customHome,
+			"--harness", "cursor",
+			"--settings", customSettings,
+			"--json",
+		)
+		if chkPayload["harness"] != "cursor" || chkPayload["ok"] != true {
+			t.Errorf("check payload = %+v, want harness=cursor ok=true", chkPayload)
+		}
+
+		// not_applicable harness fails closed with JSON error envelope.
+		c, naOut, _ := runCLI(t, nil,
+			"hooks", "harness", "install",
+			"--repo", repo,
+			"--home", customHome,
+			"--harness", "opencode",
+			"--json",
+		)
+		if c != 1 {
+			t.Errorf("not_applicable harness install exit = %d, want 1 (out=%s)", c, naOut)
+		}
+		var naErr map[string]any
+		if err := json.Unmarshal([]byte(naOut), &naErr); err != nil || naErr["ok"] != false {
+			t.Errorf("expected ok:false JSON error for opencode, got %q", naOut)
+		}
+	})
+
+	t.Run("hooks_guard_and_compact_reminder_multi_format", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		customHome := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte("[stewardkit]\nschema_version = 1\nprofile = \"strict\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		guardCases := []struct {
+			format    string
+			stdinJSON string
+			wantCode  int
+			wantKey   string
+			wantVal   any
+		}{
+			{
+				format:    "cursor",
+				stdinJSON: `{"hook_event_name":"beforeShellExecution","command":"git push --force origin main"}`,
+				wantCode:  0,
+				wantKey:   "permission",
+				wantVal:   "deny",
+			},
+			{
+				format:    "windsurf",
+				stdinJSON: `{"agent_action_name":"pre_run_command","tool_info":{"command_line":"git push --force origin main"}}`,
+				wantCode:  2,
+				wantKey:   "decision",
+				wantVal:   "deny",
+			},
+			{
+				format:    "cline",
+				stdinJSON: `{"hookName":"PreToolUse","preToolUse":{"toolName":"execute_command","parameters":{"command":"git push --force origin main"}}}`,
+				wantCode:  0,
+				wantKey:   "cancel",
+				wantVal:   true,
+			},
+			{
+				format:    "copilot",
+				stdinJSON: `{"hookEventName":"preToolUse","toolName":"bash","toolArgs":"{\"command\":\"git push --force origin main\"}"}`,
+				wantCode:  0,
+				wantKey:   "permissionDecision",
+				wantVal:   "deny",
+			},
+			{
+				format:    "gemini",
+				stdinJSON: `{"hook_event_name":"BeforeTool","tool_name":"run_shell_command","tool_input":{"command":"git push --force origin main"}}`,
+				wantCode:  0,
+				wantKey:   "decision",
+				wantVal:   "deny",
+			},
+			{
+				format:    "hermes",
+				stdinJSON: `{"event":"pre_tool_call","tool_name":"terminal","args":{"command":"git push --force origin main"}}`,
+				wantCode:  2,
+				wantKey:   "decision",
+				wantVal:   "deny",
+			},
+		}
+
+		for _, tc := range guardCases {
+			gApp := &cli.App{Stdin: strings.NewReader(tc.stdinJSON)}
+			c, gOut, gErr := runCLI(t, gApp, "hooks", "guard", repo, "--home", customHome, "--format", tc.format, "--json")
+			if c != tc.wantCode {
+				t.Errorf("hooks guard --format %s exit = %d, want %d (out=%s err=%s)", tc.format, c, tc.wantCode, gOut, gErr)
+				continue
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(gOut), &decoded); err != nil {
+				t.Errorf("hooks guard --format %s invalid JSON: %v\n%s", tc.format, err, gOut)
+				continue
+			}
+			if decoded[tc.wantKey] != tc.wantVal {
+				t.Errorf("hooks guard --format %s [%q] = %#v, want %#v (out=%s)", tc.format, tc.wantKey, decoded[tc.wantKey], tc.wantVal, gOut)
+			}
+		}
+
+		for _, fmtName := range []string{"gemini", "copilot", "cline", "codex", "cursor"} {
+			cApp := &cli.App{Stdin: strings.NewReader(`{}`)}
+			c, cOut, cErr := runCLI(t, cApp, "hooks", "compact-reminder", repo, "--home", customHome, "--event", "SessionStart", "--format", fmtName, "--json")
+			if c != 0 {
+				t.Errorf("hooks compact-reminder --format %s exit = %d (out=%s err=%s)", fmtName, c, cOut, cErr)
+				continue
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(cOut), &decoded); err != nil {
+				t.Errorf("hooks compact-reminder --format %s invalid JSON: %v\n%s", fmtName, err, cOut)
+			}
+		}
+	})
 }
 
 func TestUserConfigSubcommands(t *testing.T) {

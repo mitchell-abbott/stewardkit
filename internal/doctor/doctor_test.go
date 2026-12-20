@@ -3687,4 +3687,48 @@ func TestCheckGlobalInstallDetectsStaleContentDrift(t *testing.T) {
 			t.Errorf("expected steward-sweep to appear once (deduplicated), got %q", bothRes.Detail)
 		}
 	})
+
+	t.Run("antigravity_plugin_hooks_and_manifest_staleness", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		resolveOpts := config.ResolveOptions{HomeDir: home, Env: map[string]string{}}
+		if _, err := installer.InstallGlobal(context.Background(), installer.InstallGlobalOptions{
+			HomeDir:   home,
+			Harnesses: []string{"antigravity"},
+			Mode:      "copy",
+			Env:       map[string]string{},
+		}); err != nil {
+			t.Fatalf("InstallGlobal embedded antigravity copy: %v", err)
+		}
+
+		// Clean install passes.
+		cleanRes := checkGlobalInstall(resolveOpts, "")
+		if cleanRes.Status != checks.StatusPass {
+			t.Fatalf("expected PASS for clean embedded antigravity install, got %+v", cleanRes)
+		}
+
+		agPaths, err := harnesses.ResolvePaths("antigravity", resolveOpts)
+		if err != nil {
+			t.Fatalf("ResolvePaths(antigravity): %v", err)
+		}
+
+		// Mutate hooks.json, hooks/hooks.json, .claude-plugin/plugin.json, and assets/logo.svg.
+		mustWriteFile(t, filepath.Join(agPaths.GlobalDir, "hooks.json"), `{"stale":true}`)
+		mustWriteFile(t, filepath.Join(agPaths.GlobalDir, "hooks", "hooks.json"), `{"stale":"nested"}`)
+		mustWriteFile(t, filepath.Join(agPaths.GlobalDir, ".claude-plugin", "plugin.json"), `{"name":"stewardkit","version":"0.0.1"}`)
+		mustWriteFile(t, filepath.Join(agPaths.GlobalDir, "assets", "logo.svg"), `<svg>stale</svg>`)
+
+		staleRes := checkGlobalInstall(resolveOpts, "")
+		if staleRes.Status != checks.StatusWarn {
+			t.Fatalf("expected WARN when antigravity hooks/manifest/logo assets drift, got %+v", staleRes)
+		}
+		want := "antigravity (stale: .claude-plugin/plugin.json, assets/logo.svg, hooks.json, hooks/hooks.json)"
+		if !strings.Contains(staleRes.Detail, want) {
+			t.Errorf("expected %q in global_install detail, got %q", want, staleRes.Detail)
+		}
+	})
 }

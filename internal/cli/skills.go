@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
+	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
@@ -86,7 +87,7 @@ func (a *App) newSkillsListCommand() *cobra.Command {
 		},
 	)
 
-	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, "Filter to specific harness ID(s) (repeatable or comma-separated).")
+	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, fmt.Sprintf("Filter to specific harness ID(s) (%s; repeatable or comma-separated).", strings.Join(config.ValidHarnesses, ", ")))
 	cmd.Flags().BoolVar(&includeManaged, "include-managed", false, "Include stewardkit's managed workflow skills (steward-*).")
 	common.bind(cmd.Flags(), "Output discovered skills as JSON.")
 	return cmd
@@ -329,7 +330,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref for --from-diff (default: configured git.default_branch).")
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
 	cmd.Flags().IntVar(&limitFlag, "limit", 0, "Maximum number of ranked matches to return per query/domain (default: 5, or 3 with --from-diff).")
-	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, "Filter to specific harness ID(s) (repeatable or comma-separated).")
+	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, fmt.Sprintf("Filter to specific harness ID(s) (%s; repeatable or comma-separated).", strings.Join(config.ValidHarnesses, ", ")))
 	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override external tailored specialist cache directory.")
 	common.bind(cmd.Flags(), "Output ranked matches as JSON.")
 	return cmd

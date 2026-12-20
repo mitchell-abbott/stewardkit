@@ -1359,133 +1359,144 @@ func checkGlobalInstall(resolveOpts config.ResolveOptions, sourceKitRoot string)
 		return !bytes.Equal(kitBytes, instBytes)
 	}
 
-	if agPaths, err := harnesses.ResolvePaths("antigravity", resolveOpts); err == nil {
-		pluginPath := agPaths.GlobalDir
-		if isBrokenSymlink(pluginPath) {
-			broken = append(broken, pluginPath)
-		} else if pathExistsSafe(pluginPath) {
-			var missingAg []string
-			if !isRegularFileFollowingSymlinks(filepath.Join(pluginPath, "plugin.json")) {
-				missingAg = append(missingAg, "plugin.json")
-			}
-			for _, name := range managed {
-				skillDir := filepath.Join(pluginPath, "skills", name)
-				if isBrokenSymlink(skillDir) {
-					broken = append(broken, skillDir)
-				} else if !isRegularFileFollowingSymlinks(filepath.Join(skillDir, "SKILL.md")) {
-					missingAg = append(missingAg, name)
-				}
-			}
-			if len(missingAg) == 0 {
-				complete = append(complete, "antigravity")
-				var staleAg []string
-				if fileDiffersFromKit([]string{"plugin.json"}, filepath.Join(pluginPath, "plugin.json")) {
-					staleAg = append(staleAg, "plugin.json")
-				}
-				if fileDiffersFromKit([]string{"rules", "AGENTS.md"}, filepath.Join(pluginPath, "rules", "AGENTS.md")) {
-					staleAg = append(staleAg, "rules/AGENTS.md")
-				}
-				for _, name := range managed {
-					if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(pluginPath, "skills", name, "SKILL.md")) {
-						staleAg = append(staleAg, "skills/"+name+"/SKILL.md")
-					}
-				}
-				if len(staleAg) > 0 {
-					sort.Strings(staleAg)
-					drifted = append(drifted, fmt.Sprintf("antigravity (stale: %s)", strings.Join(staleAg, ", ")))
-				}
-			} else {
-				partial = append(partial, fmt.Sprintf("antigravity (missing: %s)", strings.Join(missingAg, ", ")))
-			}
-		}
+	// Matches installer's antigravityPluginFiles so global_install catches staleness
+	// across every installed plugin asset (manifests, hooks, rules, logo, and skills).
+	pluginAssetFiles := []string{
+		"plugin.json",
+		".claude-plugin/plugin.json",
+		"rules/AGENTS.md",
+		"assets/logo.svg",
+		"hooks.json",
+		"hooks/hooks.json",
 	}
 
 	for _, spec := range harnesses.AllSpecs() {
-		if spec.GlobalKind != harnesses.GlobalKindSkills {
-			continue
-		}
 		paths, err := harnesses.ResolveSpecPaths(spec, resolveOpts)
 		if err != nil {
 			continue
 		}
-		roots := []string{paths.GlobalDir}
-		if paths.GlobalAltDir != "" && isDirSafe(filepath.Dir(paths.GlobalAltDir)) {
-			roots = append(roots, paths.GlobalAltDir)
-		}
 
-		type rootPresence struct {
-			root    string
-			present map[string]bool
-		}
-		var rootPresentSets []rootPresence
-		anyEntry := false
-		for _, sroot := range roots {
-			if !pathExistsSafe(sroot) {
-				continue
-			}
-			presentInRoot := make(map[string]bool)
-			rootAny := false
-			for _, name := range managed {
-				sp := filepath.Join(sroot, name)
-				if isBrokenSymlink(sp) {
-					broken = append(broken, sp)
-				} else if isDirSafe(sp) && isRegularFileFollowingSymlinks(filepath.Join(sp, "SKILL.md")) {
-					presentInRoot[name] = true
-					rootAny = true
-				} else if pathExistsSafe(sp) {
-					rootAny = true
+		switch spec.GlobalKind {
+		case harnesses.GlobalKindPlugin:
+			pluginPath := paths.GlobalDir
+			if isBrokenSymlink(pluginPath) {
+				broken = append(broken, pluginPath)
+			} else if pathExistsSafe(pluginPath) {
+				var missingPlugin []string
+				if !isRegularFileFollowingSymlinks(filepath.Join(pluginPath, "plugin.json")) {
+					missingPlugin = append(missingPlugin, "plugin.json")
 				}
-			}
-			if rootAny {
-				anyEntry = true
-				rootPresentSets = append(rootPresentSets, rootPresence{root: sroot, present: presentInRoot})
-			}
-		}
-
-		if !anyEntry {
-			continue
-		}
-		var completeRoots []string
-		for _, rp := range rootPresentSets {
-			allPresent := true
-			for _, name := range managed {
-				if !rp.present[name] {
-					allPresent = false
-					break
-				}
-			}
-			if allPresent {
-				completeRoots = append(completeRoots, rp.root)
-			}
-		}
-		if len(completeRoots) > 0 {
-			complete = append(complete, spec.ID)
-			staleSet := make(map[string]bool)
-			for _, croot := range completeRoots {
 				for _, name := range managed {
-					if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(croot, name, "SKILL.md")) {
-						staleSet["skills/"+name+"/SKILL.md"] = true
+					skillDir := filepath.Join(pluginPath, "skills", name)
+					if isBrokenSymlink(skillDir) {
+						broken = append(broken, skillDir)
+					} else if !isRegularFileFollowingSymlinks(filepath.Join(skillDir, "SKILL.md")) {
+						missingPlugin = append(missingPlugin, name)
 					}
 				}
-			}
-			if len(staleSet) > 0 {
-				staleHarness := sortedKeys(staleSet)
-				drifted = append(drifted, fmt.Sprintf("%s (stale: %s)", spec.ID, strings.Join(staleHarness, ", ")))
-			}
-		} else {
-			bestPresent := rootPresentSets[0].present
-			for _, rp := range rootPresentSets[1:] {
-				if len(rp.present) > len(bestPresent) {
-					bestPresent = rp.present
+				if len(missingPlugin) == 0 {
+					complete = append(complete, spec.ID)
+					var stalePlugin []string
+					for _, relFile := range pluginAssetFiles {
+						relParts := strings.Split(relFile, "/")
+						if fileDiffersFromKit(relParts, filepath.Join(pluginPath, filepath.FromSlash(relFile))) {
+							stalePlugin = append(stalePlugin, relFile)
+						}
+					}
+					for _, name := range managed {
+						if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(pluginPath, "skills", name, "SKILL.md")) {
+							stalePlugin = append(stalePlugin, "skills/"+name+"/SKILL.md")
+						}
+					}
+					if len(stalePlugin) > 0 {
+						sort.Strings(stalePlugin)
+						drifted = append(drifted, fmt.Sprintf("%s (stale: %s)", spec.ID, strings.Join(stalePlugin, ", ")))
+					}
+				} else {
+					partial = append(partial, fmt.Sprintf("%s (missing: %s)", spec.ID, strings.Join(missingPlugin, ", ")))
 				}
 			}
-			var missingSkills []string
-			for _, name := range managed {
-				if !bestPresent[name] {
-					missingSkills = append(missingSkills, name)
+
+		case harnesses.GlobalKindSkills:
+			roots := []string{paths.GlobalDir}
+			if paths.GlobalAltDir != "" && isDirSafe(filepath.Dir(paths.GlobalAltDir)) {
+				roots = append(roots, paths.GlobalAltDir)
+			}
+
+			type rootPresence struct {
+				root    string
+				present map[string]bool
+			}
+			var rootPresentSets []rootPresence
+			anyEntry := false
+			for _, sroot := range roots {
+				if !pathExistsSafe(sroot) {
+					continue
+				}
+				presentInRoot := make(map[string]bool)
+				rootAny := false
+				for _, name := range managed {
+					sp := filepath.Join(sroot, name)
+					if isBrokenSymlink(sp) {
+						broken = append(broken, sp)
+					} else if isDirSafe(sp) && isRegularFileFollowingSymlinks(filepath.Join(sp, "SKILL.md")) {
+						presentInRoot[name] = true
+						rootAny = true
+					} else if pathExistsSafe(sp) {
+						rootAny = true
+					}
+				}
+				if rootAny {
+					anyEntry = true
+					rootPresentSets = append(rootPresentSets, rootPresence{root: sroot, present: presentInRoot})
 				}
 			}
-			partial = append(partial, fmt.Sprintf("%s (missing: %s)", spec.ID, strings.Join(missingSkills, ", ")))
+
+			if !anyEntry {
+				continue
+			}
+			var completeRoots []string
+			for _, rp := range rootPresentSets {
+				allPresent := true
+				for _, name := range managed {
+					if !rp.present[name] {
+						allPresent = false
+						break
+					}
+				}
+				if allPresent {
+					completeRoots = append(completeRoots, rp.root)
+				}
+			}
+			if len(completeRoots) > 0 {
+				complete = append(complete, spec.ID)
+				staleSet := make(map[string]bool)
+				for _, croot := range completeRoots {
+					for _, name := range managed {
+						if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(croot, name, "SKILL.md")) {
+							staleSet["skills/"+name+"/SKILL.md"] = true
+						}
+					}
+				}
+				if len(staleSet) > 0 {
+					staleHarness := sortedKeys(staleSet)
+					drifted = append(drifted, fmt.Sprintf("%s (stale: %s)", spec.ID, strings.Join(staleHarness, ", ")))
+				}
+			} else {
+				bestPresent := rootPresentSets[0].present
+				for _, rp := range rootPresentSets[1:] {
+					if len(rp.present) > len(bestPresent) {
+						bestPresent = rp.present
+					}
+				}
+				var missingSkills []string
+				for _, name := range managed {
+					if !bestPresent[name] {
+						missingSkills = append(missingSkills, name)
+					}
+				}
+				partial = append(partial, fmt.Sprintf("%s (missing: %s)", spec.ID, strings.Join(missingSkills, ", ")))
+			}
 		}
 	}
 

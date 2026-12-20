@@ -82,6 +82,11 @@ func buildSyntheticRepoFiles(t *testing.T) map[string]string {
 	}
 	cfgDoc.WriteString("#### `stewardkit skills cache [list | prune | clear]`\n\n")
 	cfgDoc.WriteString("#### `stewardkit hooks harness {install, check} [repo]`\n\n")
+	cfgDoc.WriteString("## Supported Harnesses\n\n")
+	for _, spec := range specs {
+		fmt.Fprintf(&cfgDoc, "| `%s` | %s |\n", spec.ID, spec.DisplayName)
+	}
+	cfgDoc.WriteString("\n")
 
 	// 2. skills/steward-init/SKILL.md
 	var initSkill strings.Builder
@@ -363,6 +368,14 @@ func TestCheckDocsParity_HarnessesAndBlueprintsDrift(t *testing.T) {
 			},
 			wantFile:   fileHowItWorksDoc,
 			wantSymbol: "kiro",
+		},
+		{
+			name: "missing_harness_in_configuration_md",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileConfigDoc] = strings.ReplaceAll(files[fileConfigDoc], "| `amp` | Amp |\n", "")
+			},
+			wantFile:   fileConfigDoc,
+			wantSymbol: "amp",
 		},
 		{
 			name: "missing_blueprint_in_how_it_works",

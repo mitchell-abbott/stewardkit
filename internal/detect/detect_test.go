@@ -705,6 +705,24 @@ func TestDetectCLIOptionInjectionAndEdgeCases(t *testing.T) {
 	if got := shlexQuote(""); got != "''" {
 		t.Errorf("shlexQuote(empty) = %q", got)
 	}
+
+	t.Run("RecognizesCursorRuleFromHarnessRegistry", func(t *testing.T) {
+		cursorRepo := t.TempDir()
+		cursorRule := "---\nalwaysApply: true\n---\n" + markers.StartMarker + "\nmanaged\n" + markers.EndMarker + "\n"
+		mustWriteFile(t, filepath.Join(cursorRepo, ".cursor", "rules", "stewardkit.mdc"), cursorRule)
+		cursorRep, err := DetectRepoOnboarding(context.Background(), cursorRepo, Options{
+			HomeDir: t.TempDir(),
+			Env:     map[string]string{},
+		})
+		if err != nil {
+			t.Fatalf("DetectRepoOnboarding(cursor rule): %v", err)
+		}
+		if len(cursorRep.ExistingRuleFiles) != 1 ||
+			cursorRep.ExistingRuleFiles[0].Path != ".cursor/rules/stewardkit.mdc" ||
+			!cursorRep.ExistingRuleFiles[0].HasManagedMarkers {
+			t.Fatalf("expected .cursor/rules/stewardkit.mdc detected with markers, got %+v", cursorRep.ExistingRuleFiles)
+		}
+	})
 }
 
 func TestDetectHarnessesAndSkillsIsolation(t *testing.T) {

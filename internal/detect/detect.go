@@ -77,15 +77,6 @@ var (
 		".vscode":       true,
 	}
 
-	ruleFileCandidates = []string{
-		"AGENTS.md",
-		"CLAUDE.md",
-		"GEMINI.md",
-		".github/copilot-instructions.md",
-		".github/instructions/stewardkit.instructions.md",
-		".junie/guidelines.md",
-	}
-
 	codeownersCandidates = []string{
 		".github/CODEOWNERS",
 		"CODEOWNERS",
@@ -393,7 +384,7 @@ func hasGitHubWorkflows(root string) bool {
 
 func inspectRuleFiles(root string) []ExistingRuleFile {
 	found := []ExistingRuleFile{}
-	for _, rel := range ruleFileCandidates {
+	for _, rel := range harnesses.AllRepoRuleCandidates() {
 		contained, err := fsutil.EnsureContained(root, rel)
 		if err != nil {
 			continue

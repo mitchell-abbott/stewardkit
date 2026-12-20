@@ -35,9 +35,20 @@ const (
 	GuardEventSessionStart = "SessionStart"
 	GuardEventStop         = "Stop"
 
-	// Canonical Guard/Compact wire formats.
-	HookFormatClaude      = "claude"
+	// Canonical Guard/Compact wire formats across all 13 hook-capable harnesses.
 	HookFormatAntigravity = "antigravity"
+	HookFormatClaude      = "claude"
+	HookFormatCodex       = "codex"
+	HookFormatCopilot     = "copilot"
+	HookFormatJunie       = "junie"
+	HookFormatQwen        = "qwen"
+	HookFormatHermes      = "hermes"
+	HookFormatCursor      = "cursor"
+	HookFormatWindsurf    = "windsurf"
+	HookFormatGemini      = "gemini"
+	HookFormatCline       = "cline"
+	HookFormatKiro        = "kiro"
+	HookFormatFactory     = "factory"
 
 	// Canonical HarnessHookResult.Action values.
 	HarnessActionInstalled = "installed"
@@ -53,10 +64,11 @@ const (
 	ReceiptStatusMissing    = "missing"
 
 	// Bounded I/O caps.
+	MaxHookSettingsBytes int64 = 1 << 20   // 1 MiB
 	maxHookFileBytes     int64 = 64 << 10  // 64 KiB
 	maxCommitMsgBytes    int64 = 256 << 10 // 256 KiB
 	maxPrePushStdinBytes int64 = 1 << 20   // 1 MiB
-	maxSettingsFileBytes int64 = 1 << 20   // 1 MiB
+	maxSettingsFileBytes int64 = MaxHookSettingsBytes
 )
 
 // ManagedGitHooks lists the canonical Git hooks managed by StewardKit.
@@ -543,14 +555,19 @@ func (r CompactReminderResult) MarshalJSON() ([]byte, error) {
 	return prescreens.MarshalJSONNoEscape(compactReminderResultAlias(r.RedactedCopy()))
 }
 
+// CompactReminderOutput is an alias for CompactReminderResult used by
+// cross-harness wire-format renderers.
+type CompactReminderOutput = CompactReminderResult
+
 // HarnessHookOptions configures InstallHarnessHooks and CheckHarnessHooks.
 type HarnessHookOptions struct {
-	Harness   string            `json:"harness,omitempty"`
-	UserLevel bool              `json:"user_level,omitempty"`
-	HomeDir   string            `json:"home_dir,omitempty"`
-	Config    *config.Config    `json:"-"`
-	Env       map[string]string `json:"-"`
-	Platform  string            `json:"-"`
+	Harness      string            `json:"harness,omitempty"`
+	UserLevel    bool              `json:"user_level,omitempty"`
+	SettingsPath string            `json:"settings_path,omitempty"`
+	HomeDir      string            `json:"home_dir,omitempty"`
+	Config       *config.Config    `json:"-"`
+	Env          map[string]string `json:"-"`
+	Platform     string            `json:"-"`
 }
 
 // RedactedCopy returns a copy of HarnessHookOptions with defense-in-depth secret redaction.
@@ -559,12 +576,13 @@ func (o *HarnessHookOptions) RedactedCopy() HarnessHookOptions {
 		return HarnessHookOptions{}
 	}
 	return HarnessHookOptions{
-		Harness:   prescreens.RedactSecretsInText(o.Harness),
-		UserLevel: o.UserLevel,
-		HomeDir:   prescreens.RedactSecretsInText(o.HomeDir),
-		Config:    o.Config,
-		Env:       o.Env,
-		Platform:  o.Platform,
+		Harness:      prescreens.RedactSecretsInText(o.Harness),
+		UserLevel:    o.UserLevel,
+		SettingsPath: prescreens.RedactSecretsInText(o.SettingsPath),
+		HomeDir:      prescreens.RedactSecretsInText(o.HomeDir),
+		Config:       o.Config,
+		Env:          o.Env,
+		Platform:     o.Platform,
 	}
 }
 

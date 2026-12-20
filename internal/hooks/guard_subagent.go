@@ -32,6 +32,12 @@ var (
 		"task":            true,
 		"invoke_subagent": true,
 		"swarm":           true,
+		"new_task":        true,
+		"runsubagent":     true,
+		"spawn_agent":     true,
+		"delegate":        true,
+		"subagent":        true,
+		"dispatch_agent":  true,
 	}
 
 	subagentSkillPathRE        = regexp.MustCompile("(?i)(?:^|[\\s\"'(\\[`:=,])((?:[^\\s\"'()\\[\\]`<>]*[/\\\\])?SKILL\\.md)\\b")

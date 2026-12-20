@@ -1073,6 +1073,42 @@ func TestInstallGlobalUninstallIsKitRootGuard(t *testing.T) {
 	if _, err := os.Stat(userSkill4); err != nil {
 		t.Errorf("unrelated user skill should remain untouched: %v", err)
 	}
+
+	// 5. Without explicit --kit-root, uninstall discovers extra managed skills via
+	//    harnesses.GlobalKindPlugin specs rather than hardcoded harness IDs.
+	t.Run("UninstallDiscoversExtraSkillFromInstalledGlobalKindPlugin", func(t *testing.T) {
+		home5 := t.TempDir()
+		if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+			HomeDir:   home5,
+			KitRoot:   validKit,
+			Harnesses: []string{"antigravity", "claude"},
+			Mode:      "copy",
+			Env:       map[string]string{},
+		}); err != nil {
+			t.Fatalf("install antigravity+claude failed: %v", err)
+		}
+		userSkill5 := filepath.Join(home5, ".claude", "skills", "keep-user-skill", "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(userSkill5), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(userSkill5, []byte("# Keep\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+			HomeDir:   home5,
+			Harnesses: []string{"claude"},
+			Uninstall: true,
+			Env:       map[string]string{},
+		}); err != nil {
+			t.Fatalf("uninstall without KitRoot failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(home5, ".claude", "skills", "steward-extra")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected steward-extra discovered from GlobalKindPlugin to be removed")
+		}
+		if _, err := os.Stat(userSkill5); err != nil {
+			t.Errorf("unrelated user skill should remain untouched: %v", err)
+		}
+	})
 }
 
 func TestInstallGlobalUninstallFailClosedOnSymlinkLoop(t *testing.T) {

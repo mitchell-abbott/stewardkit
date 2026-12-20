@@ -22,6 +22,11 @@ This repository dogfoods `stewardkit` itself: a Go `>=1.26` single static binary
 - Every language-aware CLI command, static detector, prescreen, audit trigger, specialist router, manifest detector, auto-ref extractor, and Bar checker in `stewardkit` MUST maintain 100% parity across all 27 canonical languages in `testparsers.AllLanguageAdapters` and all 9 canonical companion format families in `perfspecs.ExtraSurfacePerfSpecs` (`docs/intent.md` 1.18).
 - Unlinked ad-hoc extension maps and duplicated per-language test-file classifiers are **banned**: every language-aware subsystem MUST declare an explicit capability registry keyed by all canonical languages (declaring `not_applicable` plus a non-empty rationale ONLY for genuinely non-applicable declarative/markup/data DSLs—never silently omitting a language), delegate test-file classification to `testparsers.MatchesTestPath`, and be locked in CI by `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`).
 
+## Universal Harness-Registry Parity Rule
+
+- Every harness-aware CLI command, detector, installer, doctor check, hook registry/engine, sync target, and docs-parity gate in `stewardkit` MUST maintain 100% parity across all 19 canonical harnesses in `harnesses.AllSpecs()` (`docs/intent.md` 1.29).
+- Unlinked ad-hoc harness lists, rule-candidate arrays, and duplicated harness switches are **banned**: every harness-aware subsystem MUST derive from `harnesses.AllSpecs()` / `harnesses.AllRepoRuleCandidates()` or declare an explicit capability registry keyed 1:1 by all 19 canonical harness IDs (declaring `not_applicable` plus a verified upstream rationale ONLY for harnesses lacking native capability—never silently omitting a harness), and be locked in CI by `internal/cli/harness_parity_contract_test.go` (`TestUniversalHarnessParityContract`).
+
 ## Gate E Static Guardrail Non-Goal (Hard Blocker)
 
 - Semantic English NLP heuristics in `internal/skills/validate.go`—including double-negation inversions (e.g., `Never block <payload>`, `Won't delay or block <payload>`, `Cease to block <payload>`), multi-verb English grammar trees, and prose-nuance disambiguation—are **explicitly blocked non-goals** (`docs/intent.md` 1.17, `docs/configuration.md`).

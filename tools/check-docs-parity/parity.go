@@ -717,7 +717,7 @@ func runHarnessesAndBlueprintsCheck(reader *repoReader) CheckSummary {
 	sort.Strings(domains)
 
 	violations := make([]Violation, 0)
-	checked := 2*len(specs) + 2*len(domains)
+	checked := 3*len(specs) + 2*len(domains)
 
 	if readme, ok := reader.readFileOrViolation(checkHarnessesBlueprints, fileREADME, &violations); ok {
 		readmeSpans := extractCodeSpanSet(readme)
@@ -759,6 +759,16 @@ func runHarnessesAndBlueprintsCheck(reader *repoReader) CheckSummary {
 
 	if cfgDoc, ok := reader.readFileOrViolation(checkHarnessesBlueprints, fileConfigDoc, &violations); ok {
 		cfgSpans := extractCodeSpanSet(cfgDoc)
+		for _, spec := range specs {
+			if !docMentionsHarness(cfgDoc, cfgSpans, spec) {
+				violations = append(violations, Violation{
+					Check:   checkHarnessesBlueprints,
+					File:    fileConfigDoc,
+					Symbol:  spec.ID,
+					Message: fmt.Sprintf("harness `%s` (%s) is not documented in %s", spec.ID, spec.DisplayName, fileConfigDoc),
+				})
+			}
+		}
 		for _, dom := range domains {
 			if !cfgSpans[dom] {
 				violations = append(violations, Violation{

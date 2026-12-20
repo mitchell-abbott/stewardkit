@@ -40,22 +40,52 @@ const (
 
 var (
 	fileWriteTools = map[string]bool{
-		"write":                      true,
-		"edit":                       true,
-		"multiedit":                  true,
-		"notebookedit":               true,
-		"write_file":                 true,
-		"write_to_file":              true,
-		"edit_file":                  true,
-		"replace_file_content":       true,
-		"multi_replace_file_content": true,
+		"write":                        true,
+		"edit":                         true,
+		"multiedit":                    true,
+		"notebookedit":                 true,
+		"write_file":                   true,
+		"write_to_file":                true,
+		"edit_file":                    true,
+		"replace_file_content":         true,
+		"multi_replace_file_content":   true,
+		"replace":                      true,
+		"str_replace":                  true,
+		"apply_patch":                  true,
+		"apply_diff":                   true,
+		"replace_in_file":              true,
+		"create_file":                  true,
+		"update_file":                  true,
+		"delete_file":                  true,
+		"insert_content":               true,
+		"search_and_replace":           true,
+		"replace_string_in_file":       true,
+		"multi_replace_string_in_file": true,
+		"insert_edit_into_file":        true,
+		"fs_write":                     true,
+		"edit_code":                    true,
+		"create":                       true,
+		"patch":                        true,
+		"editor":                       true,
+		"pre_write_code":               true,
+		"post_write_code":              true,
+		"afterfileedit":                true,
 	}
 
 	shellExecTools = map[string]bool{
-		"bash":            true,
-		"run_command":     true,
-		"shell":           true,
-		"execute_command": true,
+		"bash":                 true,
+		"run_command":          true,
+		"shell":                true,
+		"execute_command":      true,
+		"run_shell_command":    true,
+		"run_terminal_cmd":     true,
+		"run_in_terminal":      true,
+		"execute_bash":         true,
+		"execute":              true,
+		"run_commands":         true,
+		"terminal":             true,
+		"beforeshellexecution": true,
+		"pre_run_command":      true,
 	}
 
 	shellWrapperBins = map[string]bool{
@@ -316,7 +346,21 @@ func extractFileWriteTargets(toolInput map[string]any) []string {
 	if len(toolInput) == 0 {
 		return nil
 	}
-	keys := []string{"file_path", "path", "Path", "TargetFile", "target_file", "notebook_path", "AbsolutePath"}
+	keys := []string{
+		"file_path",
+		"filePath",
+		"filepath",
+		"path",
+		"Path",
+		"TargetFile",
+		"target_file",
+		"target_path",
+		"targetPath",
+		"filename",
+		"file",
+		"notebook_path",
+		"AbsolutePath",
+	}
 	seen := make(map[string]bool)
 	var out []string
 	addPath := func(raw string) {
@@ -349,9 +393,20 @@ func extractShellCommand(toolInput map[string]any) string {
 	if len(toolInput) == 0 {
 		return ""
 	}
-	for _, k := range []string{"command", "CommandLine", "cmd"} {
+	for _, k := range []string{"command", "CommandLine", "command_line", "commandLine", "cmd", "script", "shell_command"} {
 		if v, ok := toolInput[k].(string); ok && strings.TrimSpace(v) != "" {
 			return v
+		}
+	}
+	if rawList, ok := toolInput["commands"].([]any); ok && len(rawList) > 0 {
+		parts := make([]string, 0, len(rawList))
+		for _, item := range rawList {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				parts = append(parts, s)
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
 		}
 	}
 	return ""
@@ -3995,9 +4050,9 @@ func EvaluateGuard(
 		return nil, err
 	}
 
-	event := strings.TrimSpace(opts.Event)
+	event := normalizeGuardEventName(opts.Event)
 	if event == "" {
-		event = strings.TrimSpace(input.HookEventName)
+		event = normalizeGuardEventName(input.HookEventName)
 	}
 	if event == "" {
 		event = GuardEventPreToolUse
