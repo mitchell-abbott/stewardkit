@@ -6066,4 +6066,51 @@ func TestCheckBarWave4AGates(t *testing.T) {
 			t.Errorf("ModeExcluded CheckNitsHygiene = %+v, want FAIL", res)
 		}
 	})
+
+	t.Run("C1_P2_PerformanceAuditModeOffSkipsPerfPrescreen", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(tmp, "repo")
+		initGitRepoTest(t, repo, "main")
+		writeFileTest(t, repo, ".stewardkit.toml", "[stewardkit]\nprofile = \"standard\"\n\n[stewardkit.bar]\nperformance_audit = true\nperformance_audit_mode = \"off\"\nrequire_tests_doc_parity = false\n")
+		writeFileTest(t, repo, "src/app.py", "def ok():\n    return 1\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+		runGitTest(t, repo, "checkout", "-b", "feat/perf-mode-off")
+		writeFileTest(t, repo, "src/app.py", "import re\n\ndef slow(items):\n    for x in items:\n        re.compile(x)\n")
+		runGitTest(t, repo, "add", "src/app.py")
+		runGitTest(t, repo, "commit", "-m", "add loop regex")
+
+		// performance_audit_mode = "off" (even with performance_audit = true) skips perf_prescreen.
+		offRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(true)})
+		if err != nil {
+			t.Fatalf("RunCheckBar(off): %v", err)
+		}
+		perfOff := findCheck(t, offRep.Checks, "perf_prescreen")
+		if perfOff.Status != checks.StatusPass || !strings.Contains(strings.ToLower(perfOff.Detail), "skipped") {
+			t.Errorf("performance_audit_mode=off expected perf_prescreen PASS skipped, got %+v", perfOff)
+		}
+		for _, pf := range offRep.PrescreenFindings {
+			if pf.Category == "performance" {
+				t.Errorf("performance_audit_mode=off should emit 0 performance prescreen findings, got %+v", pf)
+			}
+		}
+
+		// Switching to performance_audit_mode = "always" runs perf_prescreen and emits advisory WARN.
+		writeFileTest(t, repo, ".stewardkit.toml", "[stewardkit]\nprofile = \"standard\"\n\n[stewardkit.bar]\nperformance_audit = true\nperformance_audit_mode = \"always\"\nrequire_tests_doc_parity = false\n")
+		runGitTest(t, repo, "add", ".stewardkit.toml")
+		runGitTest(t, repo, "commit", "-m", "enable performance_audit_mode always")
+
+		onRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(true)})
+		if err != nil {
+			t.Fatalf("RunCheckBar(always): %v", err)
+		}
+		perfOn := findCheck(t, onRep.Checks, "perf_prescreen")
+		if perfOn.Status != checks.StatusWarn {
+			t.Errorf("performance_audit_mode=always expected perf_prescreen WARN, got %+v", perfOn)
+		}
+	})
 }

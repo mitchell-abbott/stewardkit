@@ -2812,9 +2812,10 @@ func runSweepPrescreensAndAudits(
 ) (sweepAuditResult, error) {
 	reviewablePaths := collectReviewablePaths(diffs.reviewableFiles, exemptPatterns)
 
+	hasReviewable := len(diffs.reviewableFiles) > 0 && !diffs.zeroChangeExit
 	auditPaths := reviewablePaths
 	auditDiff := diffs.diffText
-	if len(diffs.reviewableFiles) == 0 {
+	if !hasReviewable {
 		auditPaths = nil
 		auditDiff = ""
 	}
@@ -2830,8 +2831,8 @@ func runSweepPrescreensAndAudits(
 			PerformanceAuditMode:  cfg.Bar.EffectivePerformanceAuditMode(),
 			SecurityAuditPaths:    cfg.Bar.SecurityAuditPaths,
 			PerformanceAuditPaths: cfg.Bar.PerformanceAuditPaths,
-			ForceSecurityAudit:    opts.ForceSecurityAudit,
-			ForcePerformanceAudit: opts.ForcePerformanceAudit,
+			ForceSecurityAudit:    opts.ForceSecurityAudit && hasReviewable,
+			ForcePerformanceAudit: opts.ForcePerformanceAudit && hasReviewable,
 		},
 	)
 	securityAuditEnabled := auditEval.SecurityAuditEnabled
@@ -3254,6 +3255,14 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		}
 	}
 
+	if effectiveZeroChange {
+		audit.securityAuditRequired = false
+		audit.securityTriggers = []skills.SecurityTrigger{}
+		audit.performanceAuditRequired = false
+		audit.performanceTriggers = []skills.PerformanceTrigger{}
+		audit.performanceDomains = []string{}
+	}
+
 	requiredReviewPasses := sweepreceipt.ComputeRequiredReviewPasses(
 		effectiveZeroChange,
 		audit.securityAuditRequired,
@@ -3261,14 +3270,6 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		simp.required,
 		cfg.Profile,
 	)
-	if effectiveZeroChange {
-		if audit.securityAuditRequired && !containsString(requiredReviewPasses, sweepreceipt.PassSecurityAudit) {
-			requiredReviewPasses = append(requiredReviewPasses, sweepreceipt.PassSecurityAudit)
-		}
-		if audit.performanceAuditRequired && !containsString(requiredReviewPasses, sweepreceipt.PassPerformanceAudit) {
-			requiredReviewPasses = append(requiredReviewPasses, sweepreceipt.PassPerformanceAudit)
-		}
-	}
 
 	if hasTreeHash && !gitState.dirty {
 		resolveOpts := config.ResolveOptions{HomeDir: resolvedHome}
@@ -3297,7 +3298,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		specialistRouting *skills.DiffSkillRouting
 		liveCtx           *skills.RepoContextPacket
 	)
-	if includeSkills && (!effectiveZeroChange || audit.securityAuditRequired || audit.performanceAuditRequired) {
+	if includeSkills && !effectiveZeroChange {
 		specialistRouting, liveCtx, err = routeSweepSpecialistsPhase(ctx, root, cfg, skillsHome, effectiveBase, audit, simp, opts)
 		if err != nil {
 			return nil, err

@@ -3677,6 +3677,54 @@ func TestBarAuditModeAndPathsConfigValidationPrecedenceAndBackfill(t *testing.T)
 		if b2.EffectivePerformanceAuditMode() != "always" || !b2.EffectivePerformanceAuditEnabled() {
 			t.Errorf("performance_audit_mode=always should enable performance audit")
 		}
+
+		// Validate() and DumpConfig harmonize bool=false + mode=""/"auto" to mode="off"
+		// so serialized configs never contain contradictory false + "auto".
+		b3 := config.DefaultBarConfig()
+		b3.SecurityAudit = false
+		b3.SecurityAuditMode = ""
+		b3.PerformanceAudit = false
+		b3.PerformanceAuditMode = "auto"
+		if err := b3.Validate(); err != nil {
+			t.Fatalf("BarConfig.Validate(false+auto): %v", err)
+		}
+		if b3.SecurityAuditMode != "off" || b3.PerformanceAuditMode != "off" {
+			t.Errorf("Validate() failed to harmonize audit modes to off: %+v", b3)
+		}
+
+		cfgDump, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfgDump.Bar.SecurityAudit = false
+		cfgDump.Bar.SecurityAuditMode = "auto"
+		cfgDump.Bar.PerformanceAudit = false
+		cfgDump.Bar.PerformanceAuditMode = ""
+		dumped, err := config.DumpConfig(cfgDump, false)
+		if err != nil {
+			t.Fatalf("DumpConfig(false+auto): %v", err)
+		}
+		if !strings.Contains(dumped, `security_audit = false`) || !strings.Contains(dumped, `security_audit_mode = "off"`) || strings.Contains(dumped, `security_audit_mode = "auto"`) {
+			t.Errorf("DumpConfig emitted contradictory security_audit_mode:\n%s", dumped)
+		}
+		if !strings.Contains(dumped, `performance_audit = false`) || !strings.Contains(dumped, `performance_audit_mode = "off"`) || strings.Contains(dumped, `performance_audit_mode = "auto"`) {
+			t.Errorf("DumpConfig emitted contradictory performance_audit_mode:\n%s", dumped)
+		}
+
+		// Legacy TOML with security_audit = false and omitted security_audit_mode loads cleanly as "off".
+		legacyRepo := t.TempDir()
+		legacyHome := t.TempDir()
+		writeTestFile(t, filepath.Join(legacyRepo, config.ConfigFilename),
+			"[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n\n[stewardkit.bar]\nsecurity_audit = false\nperformance_audit = false\n",
+		)
+		loadedLegacy, err := config.Load(ctx, legacyRepo, config.LoadOptions{HomeDir: legacyHome})
+		if err != nil {
+			t.Fatalf("Load(legacy bool=false): %v", err)
+		}
+		if loadedLegacy.Bar.SecurityAuditMode != "off" || loadedLegacy.Bar.EffectiveSecurityAuditMode() != "off" ||
+			loadedLegacy.Bar.PerformanceAuditMode != "off" || loadedLegacy.Bar.EffectivePerformanceAuditMode() != "off" {
+			t.Errorf("legacy Load expected harmonized off modes, got %+v", loadedLegacy.Bar)
+		}
 	})
 
 	t.Run("validation_rejects_invalid_enums_conflicts_and_bad_globs", func(t *testing.T) {

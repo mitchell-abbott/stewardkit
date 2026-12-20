@@ -65,8 +65,8 @@ type AuditSurfaceOptions struct {
 	PerformanceAuditMode  string   // "", "auto", "always", "off"
 	SecurityAuditPaths    []string // optional repo-relative path/glob patterns
 	PerformanceAuditPaths []string // optional repo-relative path/glob patterns
-	ForceSecurityAudit    bool     // --security-audit CLI force override
-	ForcePerformanceAudit bool     // --performance-audit CLI force override
+	ForceSecurityAudit    bool     // --force-security-audit CLI force override
+	ForcePerformanceAudit bool     // --force-performance-audit CLI force override
 }
 
 // AuditSurfaceEvaluation summarizes effective audit enablement, requirement,
@@ -114,27 +114,48 @@ type hunkCategoryRules struct {
 }
 
 // SecurityHunkRule defines a single linear-time extension/path-scoped
-// high-signal security-sink hunk rule with an O(N) Needle pre-filter.
+// high-signal security-sink hunk rule with O(N) literal Needle/NeedlesAny pre-filters.
 type SecurityHunkRule struct {
 	Category        string
 	Reason          string
 	Needle          string
+	NeedlesAny      []string
 	CaseInsensitive bool
 	Pattern         *regexp.Regexp
 }
 
-// Matches reports whether text matches the security hunk rule.
-func (r SecurityHunkRule) Matches(text string) bool {
-	if r.Needle != "" {
-		if r.CaseInsensitive {
-			if !strings.Contains(strings.ToLower(text), r.Needle) {
-				return false
+// MatchesWithLower reports whether text matches the security hunk rule,
+// accepting an optional precomputed strings.ToLower(text) string to avoid
+// redundant lowercasing across multiple case-insensitive rules on the same line.
+func (r SecurityHunkRule) MatchesWithLower(text, lower string) bool {
+	haystack := text
+	if r.CaseInsensitive {
+		if lower == "" && text != "" {
+			lower = strings.ToLower(text)
+		}
+		haystack = lower
+	}
+	if r.Needle != "" && !strings.Contains(haystack, r.Needle) {
+		return false
+	}
+	if len(r.NeedlesAny) > 0 {
+		found := false
+		for _, needle := range r.NeedlesAny {
+			if strings.Contains(haystack, needle) {
+				found = true
+				break
 			}
-		} else if !strings.Contains(text, r.Needle) {
+		}
+		if !found {
 			return false
 		}
 	}
 	return r.Pattern != nil && r.Pattern.MatchString(text)
+}
+
+// Matches reports whether text matches the security hunk rule.
+func (r SecurityHunkRule) Matches(text string) bool {
+	return r.MatchesWithLower(text, "")
 }
 
 // LanguageSecuritySpec declares extension/path-scoped security-sink hunk rules
@@ -155,6 +176,12 @@ func secRule(category, reason, needle, pattern string) SecurityHunkRule {
 	}
 }
 
+func secRuleAny(category, reason string, needlesAny []string, pattern string) SecurityHunkRule {
+	r := secRule(category, reason, "", pattern)
+	r.NeedlesAny = needlesAny
+	return r
+}
+
 func secRuleCI(category, reason, lowerNeedle, pattern string) SecurityHunkRule {
 	return SecurityHunkRule{
 		Category:        category,
@@ -163,6 +190,12 @@ func secRuleCI(category, reason, lowerNeedle, pattern string) SecurityHunkRule {
 		CaseInsensitive: true,
 		Pattern:         regexp.MustCompile(pattern),
 	}
+}
+
+func secRuleCIAny(category, reason string, lowerNeedlesAny []string, pattern string) SecurityHunkRule {
+	r := secRuleCI(category, reason, "", pattern)
+	r.NeedlesAny = lowerNeedlesAny
+	return r
 }
 
 // LanguageSecuritySpecs defines extension/path-scoped high-signal security-sink
@@ -495,7 +528,7 @@ var (
 		secRule("removed_safety_guard", "deleted line removes EnsureContained containment guard", "EnsureContained", `\bEnsureContained\b`),
 		secRule("removed_safety_guard", "deleted line removes root-contained file I/O guard", "Root", `\b(?:OpenInRoot|OpenRegularInOpenRoot|ReadRegularUTF8In(?:Open)?Root|WriteFileAtomicInRoot)\b`),
 		secRule("removed_safety_guard", "deleted line removes symlink/junction guard", "Symlink", `\b(?:Is(?:Info)?SymlinkOrJunction|CheckSymlinks)\b`),
-		secRule("removed_safety_guard", "deleted line removes O_NOFOLLOW/reparse-point guard", "_", `\b(?:O_NOFOLLOW|FILE_FLAG_OPEN_REPARSE_POINT)\b`),
+		secRuleAny("removed_safety_guard", "deleted line removes O_NOFOLLOW/reparse-point guard", []string{"O_NOFOLLOW", "FILE_FLAG_OPEN_REPARSE_POINT"}, `\b(?:O_NOFOLLOW|FILE_FLAG_OPEN_REPARSE_POINT)\b`),
 		secRule("removed_safety_guard", "deleted line removes ValidateRelPath guard", "ValidateRelPath", `\bValidateRelPath\b`),
 		secRule("removed_safety_guard", "deleted line removes ValidateGitRef guard", "ValidateGitRef", `\bValidateGitRef\b`),
 		secRule("removed_safety_guard", "deleted line removes ResolveSafeExecutable guard", "ResolveSafeExecutable", `\bResolveSafeExecutable\b`),
@@ -505,10 +538,10 @@ var (
 		secRule("removed_safety_guard", "deleted line removes SetEscapeHTML encoding guard", "SetEscapeHTML", `\bSetEscapeHTML\b`),
 		secRuleCI("removed_safety_guard", "deleted line removes sanitize guard", "sanitize", `(?i)\bsanitize[A-Za-z0-9_]*\s*\(`),
 		secRule("removed_safety_guard", "deleted line removes io.LimitReader size cap guard", "LimitReader", `\bLimitReader\b`),
-		secRule("removed_safety_guard", "deleted line removes constant-time comparison guard", "", `\b(?:ConstantTimeCompare|compare_digest|timingSafeEqual)\b`),
+		secRuleAny("removed_safety_guard", "deleted line removes constant-time comparison guard", []string{"ConstantTimeCompare", "compare_digest", "timingSafeEqual"}, `\b(?:ConstantTimeCompare|compare_digest|timingSafeEqual)\b`),
 		secRuleCI("removed_safety_guard", "deleted line removes rate-limit guard", "limit", `(?i)\brate_?limit(?:er)?\b`),
 		secRuleCI("removed_safety_guard", "deleted line removes authorization guard", "auth", `(?i)\b(?:require_?auth|authorize(?:d|Request|User)?)\s*\(`),
-		secRuleCI("removed_safety_guard", "deleted line removes auth/permission decorator or attribute", "", `(?i)(?:@(?:login_required|permission_required|requires_auth|PreAuthorize|Secured|RolesAllowed)\b|\[Authorize(?:\b|\())`),
+		secRuleCIAny("removed_safety_guard", "deleted line removes auth/permission decorator or attribute", []string{"@", "["}, `(?i)(?:@(?:login_required|permission_required|requires_auth|PreAuthorize|Secured|RolesAllowed)\b|\[Authorize(?:\b|\())`),
 		secRuleCI("removed_safety_guard", "deleted line removes token/signature verification guard", "verify", `(?i)\bverify_?(?:token|jwt|signature|hmac)\s*\(`),
 		secRuleCI("removed_safety_guard", "deleted line removes permission check guard", "permission", `(?i)\b(?:check|has|require)_?permissions?\s*\(`),
 		secRuleCI("removed_safety_guard", "deleted line removes CSRF protection guard", "csrf", `(?i)\b(?:csrf_?protect|verify_?csrf|check_?csrf|csrf_?token|csrfProtect|ValidateAntiForgeryToken)\b`),
@@ -1446,9 +1479,9 @@ func walkDiffRecords(diffText, repoSubpath string, caseInsensitive bool, fn func
 				fn(diffRecAdded, currentPath, hunkIndex, rawLine[1:])
 			}
 		} else if strings.HasPrefix(rawLine, "-") {
-			delPath := currentPath
+			delPath := currentOldPath
 			if delPath == "" {
-				delPath = currentOldPath
+				delPath = currentPath
 			}
 			if delPath != "" {
 				fn(diffRecDeleted, delPath, hunkIndex, rawLine[1:])
@@ -1469,6 +1502,357 @@ func walkDiffRecords(diffText, repoSubpath string, caseInsensitive bool, fn func
 			fn(diffRecSymlink, target, hunkIndex, "")
 		}
 	}
+}
+
+type auditTriggerKey struct {
+	category string
+	path     string
+}
+
+type auditHunkKey struct {
+	path string
+	idx  int
+}
+
+type auditSurfaceAccumulator struct {
+	opts            AuditSurfaceOptions
+	secActive       bool
+	perfActive      bool
+	caseInsensitive bool
+	secGrouped      map[auditTriggerKey][]string
+	perfGrouped     map[auditTriggerKey][]string
+	seenConfigured  map[string]bool
+}
+
+func (a *auditSurfaceAccumulator) addSec(category, p, reason string) {
+	k := auditTriggerKey{category: category, path: p}
+	bucket := a.secGrouped[k]
+	if !slices.Contains(bucket, reason) {
+		a.secGrouped[k] = append(bucket, reason)
+	}
+}
+
+func (a *auditSurfaceAccumulator) addPerf(category, p, reason string) {
+	k := auditTriggerKey{category: category, path: p}
+	bucket := a.perfGrouped[k]
+	if !slices.Contains(bucket, reason) {
+		a.perfGrouped[k] = append(bucket, reason)
+	}
+}
+
+func (a *auditSurfaceAccumulator) matchConfiguredPaths(relPath string) {
+	if relPath == "" {
+		return
+	}
+	if a.secActive && len(a.opts.SecurityAuditPaths) > 0 {
+		for _, pat := range a.opts.SecurityAuditPaths {
+			if matchAuditPathPattern(relPath, pat, a.caseInsensitive) {
+				a.addSec("configured_audit_path", relPath, "path matches configured bar.security_audit_paths pattern: "+pat)
+			}
+		}
+	}
+	if a.perfActive && len(a.opts.PerformanceAuditPaths) > 0 {
+		for _, pat := range a.opts.PerformanceAuditPaths {
+			if matchAuditPathPattern(relPath, pat, a.caseInsensitive) {
+				a.addPerf("configured_audit_path", relPath, "path matches configured bar.performance_audit_paths pattern: "+pat)
+			}
+		}
+	}
+}
+
+func (a *auditSurfaceAccumulator) scanPaths(paths []string) {
+	for _, relPath := range paths {
+		if relPath == "" {
+			continue
+		}
+		a.seenConfigured[relPath] = true
+		a.matchConfiguredPaths(relPath)
+		if a.secActive {
+			for _, hit := range detectPathSecurityCategories(relPath) {
+				a.addSec(hit[0], relPath, hit[1])
+			}
+		}
+		if a.perfActive {
+			for _, hit := range detectPathPerformanceCategories(relPath) {
+				a.addPerf(hit[0], relPath, hit[1])
+			}
+		}
+	}
+}
+
+type auditSurfaceDiffState struct {
+	acc                 *auditSurfaceAccumulator
+	lastSecPath         string
+	hasLastSecPath      bool
+	activeLangSecRules  []SecurityHunkRule
+	secCommentSyntax    prescreens.CommentSyntax
+	lastDelSecPath      string
+	hasLastDelSecPath   bool
+	skipDelGuardPath    bool
+	delSecCommentSyntax prescreens.CommentSyntax
+	lastPerfPath        string
+	hasLastPerfPath     bool
+	skipPerfPath        bool
+	perfIsCOBOL         bool
+	activeLangPerfRules []perfspecs.PerfHunkRule
+	perfCommentSyntax   prescreens.CommentSyntax
+	lastHunkKey         auditHunkKey
+	hasLastHunkKey      bool
+	loopIndentStack     []int
+}
+
+func (s *auditSurfaceDiffState) refreshPerfPathState(currentPath string) {
+	if s.hasLastPerfPath && currentPath == s.lastPerfPath {
+		return
+	}
+	s.lastPerfPath = currentPath
+	s.hasLastPerfPath = true
+	s.skipPerfPath = isPerfSkippedPath(currentPath)
+	s.perfCommentSyntax = prescreens.CommentSyntaxForPath(currentPath)
+	s.perfIsCOBOL = s.perfCommentSyntax&prescreens.CommentCOBOL != 0
+	if s.skipPerfPath {
+		s.activeLangPerfRules = nil
+	} else {
+		s.activeLangPerfRules = perfspecs.HunkRulesForPath(currentPath)
+	}
+}
+
+func (s *auditSurfaceDiffState) handleDeletedLine(currentPath, text string) {
+	if !s.acc.secActive {
+		return
+	}
+	if !s.hasLastDelSecPath || currentPath != s.lastDelSecPath {
+		s.lastDelSecPath = currentPath
+		s.hasLastDelSecPath = true
+		s.skipDelGuardPath = isRemovedGuardSkippedDocPath(currentPath)
+		if s.skipDelGuardPath {
+			s.delSecCommentSyntax = 0
+		} else {
+			s.delSecCommentSyntax = prescreens.CommentSyntaxForPath(currentPath)
+		}
+	}
+	if s.skipDelGuardPath {
+		return
+	}
+	delCode, isComment := prescreens.StripLeadingComments(text, s.delSecCommentSyntax)
+	if isComment {
+		return
+	}
+
+	k := auditTriggerKey{category: "removed_safety_guard", path: currentPath}
+	bucket := s.acc.secGrouped[k]
+	appended := false
+	lowerDelCode := ""
+	lowerReady := false
+	for _, rule := range removedSafetyGuardRules {
+		if slices.Contains(bucket, rule.Reason) {
+			continue
+		}
+		if rule.CaseInsensitive && !lowerReady {
+			lowerDelCode = strings.ToLower(delCode)
+			lowerReady = true
+		}
+		if rule.MatchesWithLower(delCode, lowerDelCode) {
+			bucket = append(bucket, rule.Reason)
+			appended = true
+		}
+	}
+	if appended {
+		s.acc.secGrouped[k] = bucket
+	}
+}
+
+func (s *auditSurfaceDiffState) handleContextLine(currentPath string, hunkIdx int, text string) {
+	if !s.acc.perfActive {
+		return
+	}
+	s.refreshPerfPathState(currentPath)
+	if s.skipPerfPath || len(s.loopIndentStack) == 0 {
+		return
+	}
+	hk := auditHunkKey{path: currentPath, idx: hunkIdx}
+	if !s.hasLastHunkKey || hk != s.lastHunkKey {
+		s.lastHunkKey = hk
+		s.hasLastHunkKey = true
+		s.loopIndentStack = s.loopIndentStack[:0]
+		return
+	}
+	indent, _ := scanLeadingIndent(text)
+	if _, isComment := prescreens.StripLeadingComments(text, s.perfCommentSyntax); !isComment {
+		for len(s.loopIndentStack) > 0 && indent <= s.loopIndentStack[len(s.loopIndentStack)-1] {
+			s.loopIndentStack = s.loopIndentStack[:len(s.loopIndentStack)-1]
+		}
+	}
+}
+
+func (s *auditSurfaceDiffState) handleAddedSecurityLine(currentPath, text string) {
+	if !s.acc.secActive {
+		return
+	}
+	if !s.hasLastSecPath || currentPath != s.lastSecPath {
+		s.lastSecPath = currentPath
+		s.hasLastSecPath = true
+		s.activeLangSecRules = securityHunkRulesForPath(currentPath)
+		s.secCommentSyntax = prescreens.CommentSyntaxForPath(currentPath)
+	}
+	secCode, isComment := prescreens.StripLeadingComments(text, s.secCommentSyntax)
+	if isComment {
+		return
+	}
+	for _, cat := range hunkSecurityRules {
+		k := auditTriggerKey{category: cat.category, path: currentPath}
+		bucket := s.acc.secGrouped[k]
+		appended := false
+		for _, rule := range cat.rules {
+			if slices.Contains(bucket, rule.reason) {
+				continue
+			}
+			if !strings.Contains(secCode, rule.needle) {
+				continue
+			}
+			if rule.pattern.MatchString(secCode) {
+				bucket = append(bucket, rule.reason)
+				appended = true
+			}
+		}
+		if appended {
+			s.acc.secGrouped[k] = bucket
+		}
+	}
+	lowerSecCode := ""
+	lowerReady := false
+	for _, rule := range s.activeLangSecRules {
+		k := auditTriggerKey{category: rule.Category, path: currentPath}
+		bucket := s.acc.secGrouped[k]
+		if slices.Contains(bucket, rule.Reason) {
+			continue
+		}
+		if rule.CaseInsensitive && !lowerReady {
+			lowerSecCode = strings.ToLower(secCode)
+			lowerReady = true
+		}
+		if rule.MatchesWithLower(secCode, lowerSecCode) {
+			s.acc.secGrouped[k] = append(bucket, rule.Reason)
+		}
+	}
+}
+
+func (s *auditSurfaceDiffState) handleAddedPerformanceLine(currentPath string, hunkIdx int, text string) {
+	if !s.acc.perfActive {
+		return
+	}
+	s.refreshPerfPathState(currentPath)
+	if s.skipPerfPath {
+		return
+	}
+
+	hk := auditHunkKey{path: currentPath, idx: hunkIdx}
+	if !s.hasLastHunkKey || hk != s.lastHunkKey {
+		s.lastHunkKey = hk
+		s.hasLastHunkKey = true
+		s.loopIndentStack = s.loopIndentStack[:0]
+	}
+
+	indent, _ := scanLeadingIndent(text)
+	perfCode, isComment := prescreens.StripLeadingComments(text, s.perfCommentSyntax)
+	if isComment {
+		return
+	}
+
+	for len(s.loopIndentStack) > 0 && indent <= s.loopIndentStack[len(s.loopIndentStack)-1] {
+		s.loopIndentStack = s.loopIndentStack[:len(s.loopIndentStack)-1]
+	}
+	isLoop := false
+	if s.perfIsCOBOL {
+		isLoop = cobolLoopHeaderRE.MatchString(perfCode)
+	} else {
+		isLoop = loopHeaderRE.MatchString(perfCode)
+	}
+	const sortInLoopReason = "added line sorts inside loop"
+	if isLoop {
+		if len(s.loopIndentStack) > 0 {
+			s.acc.addPerf("nested_loops_complexity", currentPath, "added nested loop inside hunk")
+		}
+		s.loopIndentStack = append(s.loopIndentStack, indent)
+	} else if len(s.loopIndentStack) > 0 && strings.Contains(perfCode, "sort") {
+		k := auditTriggerKey{category: "nested_loops_complexity", path: currentPath}
+		if !slices.Contains(s.acc.perfGrouped[k], sortInLoopReason) && sortCallRE.MatchString(perfCode) {
+			s.acc.addPerf("nested_loops_complexity", currentPath, sortInLoopReason)
+		}
+	}
+
+	for _, cat := range hunkPerformanceRules {
+		k := auditTriggerKey{category: cat.category, path: currentPath}
+		bucket := s.acc.perfGrouped[k]
+		appended := false
+		for _, rule := range cat.rules {
+			if slices.Contains(bucket, rule.reason) {
+				continue
+			}
+			if !strings.Contains(perfCode, rule.needle) {
+				continue
+			}
+			if rule.pattern.MatchString(perfCode) {
+				bucket = append(bucket, rule.reason)
+				appended = true
+			}
+		}
+		if appended {
+			s.acc.perfGrouped[k] = bucket
+		}
+	}
+
+	for _, rule := range s.activeLangPerfRules {
+		k := auditTriggerKey{category: rule.Category, path: currentPath}
+		bucket := s.acc.perfGrouped[k]
+		if slices.Contains(bucket, rule.Reason) {
+			continue
+		}
+		if rule.Matches(perfCode) {
+			s.acc.perfGrouped[k] = append(bucket, rule.Reason)
+		}
+	}
+}
+
+func (a *auditSurfaceAccumulator) scanDiff(diffText string) {
+	if diffText == "" {
+		return
+	}
+	state := &auditSurfaceDiffState{acc: a}
+	walkDiffRecords(diffText, a.opts.RepoSubpath, a.caseInsensitive, func(kind diffRecordKind, currentPath string, hunkIdx int, text string) {
+		switch kind {
+		case diffRecFilePath:
+			if currentPath != "" && !a.seenConfigured[currentPath] {
+				a.seenConfigured[currentPath] = true
+				a.matchConfiguredPaths(currentPath)
+			}
+		case diffRecSymlink:
+			if a.secActive {
+				a.addSec("filesystem_symlink", currentPath, "git diff introduces symlink mode 120000")
+			}
+		case diffRecDeleted:
+			state.handleDeletedLine(currentPath, text)
+		case diffRecContext:
+			state.handleContextLine(currentPath, hunkIdx, text)
+		case diffRecAdded:
+			state.handleAddedSecurityLine(currentPath, text)
+			state.handleAddedPerformanceLine(currentPath, hunkIdx, text)
+		}
+	})
+}
+
+func sortedAuditTriggerKeys(grouped map[auditTriggerKey][]string) []auditTriggerKey {
+	keys := make([]auditTriggerKey, 0, len(grouped))
+	for k := range grouped {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].category != keys[j].category {
+			return keys[i].category < keys[j].category
+		}
+		return keys[i].path < keys[j].path
+	})
+	return keys
 }
 
 // EvaluateAuditSurfaces deterministically evaluates security and performance
@@ -1492,360 +1876,63 @@ func EvaluateAuditSurfaces(
 		}
 	}
 
-	caseInsensitive := opts.CaseInsensitivePaths || runtime.GOOS == "windows"
-
-	type triggerKey struct {
-		category string
-		path     string
-	}
-
-	secGrouped := make(map[triggerKey][]string)
-	perfGrouped := make(map[triggerKey][]string)
-
-	addSec := func(category, p, reason string) {
-		k := triggerKey{category: category, path: p}
-		bucket := secGrouped[k]
-		if !slices.Contains(bucket, reason) {
-			secGrouped[k] = append(bucket, reason)
-		}
-	}
-	addPerf := func(category, p, reason string) {
-		k := triggerKey{category: category, path: p}
-		bucket := perfGrouped[k]
-		if !slices.Contains(bucket, reason) {
-			perfGrouped[k] = append(bucket, reason)
-		}
-	}
-
-	if opts.ForceSecurityAudit {
-		addSec("forced_by_cli", "(cli)", "forced via --security-audit flag")
-	}
-	if opts.ForcePerformanceAudit {
-		addPerf("forced_by_cli", "(cli)", "forced via --performance-audit flag")
+	acc := &auditSurfaceAccumulator{
+		opts:            opts,
+		secActive:       secActive,
+		perfActive:      perfActive,
+		caseInsensitive: opts.CaseInsensitivePaths || runtime.GOOS == "windows",
+		secGrouped:      make(map[auditTriggerKey][]string),
+		perfGrouped:     make(map[auditTriggerKey][]string),
+		seenConfigured:  make(map[string]bool, len(paths)),
 	}
 
 	hasChanges := len(paths) > 0 || strings.TrimSpace(diffText) != ""
-	if secActive && secMode == "always" && hasChanges {
-		addSec("configured_always_mode", "(config)", `bar.security_audit_mode = "always"`)
-	}
-	if perfActive && perfMode == "always" && hasChanges {
-		addPerf("configured_always_mode", "(config)", `bar.performance_audit_mode = "always"`)
-	}
-
-	matchConfiguredPaths := func(relPath string) {
-		if relPath == "" {
-			return
+	if hasChanges {
+		if opts.ForceSecurityAudit {
+			acc.addSec("forced_by_cli", "(cli)", "forced via --force-security-audit flag")
 		}
-		if secActive && len(opts.SecurityAuditPaths) > 0 {
-			for _, pat := range opts.SecurityAuditPaths {
-				if matchAuditPathPattern(relPath, pat, caseInsensitive) {
-					addSec("configured_audit_path", relPath, "path matches configured bar.security_audit_paths pattern: "+pat)
-				}
-			}
+		if opts.ForcePerformanceAudit {
+			acc.addPerf("forced_by_cli", "(cli)", "forced via --force-performance-audit flag")
 		}
-		if perfActive && len(opts.PerformanceAuditPaths) > 0 {
-			for _, pat := range opts.PerformanceAuditPaths {
-				if matchAuditPathPattern(relPath, pat, caseInsensitive) {
-					addPerf("configured_audit_path", relPath, "path matches configured bar.performance_audit_paths pattern: "+pat)
-				}
-			}
+		if secActive && secMode == "always" {
+			acc.addSec("configured_always_mode", "(config)", `bar.security_audit_mode = "always"`)
+		}
+		if perfActive && perfMode == "always" {
+			acc.addPerf("configured_always_mode", "(config)", `bar.performance_audit_mode = "always"`)
 		}
 	}
 
-	seenConfigured := make(map[string]bool, len(paths))
-	for _, relPath := range paths {
-		if relPath == "" {
-			continue
-		}
-		seenConfigured[relPath] = true
-		matchConfiguredPaths(relPath)
-		if secActive {
-			for _, hit := range detectPathSecurityCategories(relPath) {
-				addSec(hit[0], relPath, hit[1])
-			}
-		}
-		if perfActive {
-			for _, hit := range detectPathPerformanceCategories(relPath) {
-				addPerf(hit[0], relPath, hit[1])
-			}
-		}
-	}
+	acc.scanPaths(paths)
+	acc.scanDiff(diffText)
 
-	if diffText != "" {
-		lastSecPath := ""
-		hasLastSecPath := false
-		var activeLangSecRules []SecurityHunkRule
-		var secCommentSyntax prescreens.CommentSyntax
-		lastDelSecPath := ""
-		hasLastDelSecPath := false
-		skipDelGuardPath := false
-		var delSecCommentSyntax prescreens.CommentSyntax
-		lastPerfPath := ""
-		hasLastPerfPath := false
-		skipPerfPath := false
-		perfIsCOBOL := false
-		var activeLangPerfRules []perfspecs.PerfHunkRule
-		var perfCommentSyntax prescreens.CommentSyntax
-
-		type hunkKey struct {
-			path string
-			idx  int
-		}
-		var lastHunkKey hunkKey
-		hasLastHunkKey := false
-		var loopIndentStack []int
-		const sortInLoopReason = "added line sorts inside loop"
-
-		walkDiffRecords(diffText, opts.RepoSubpath, caseInsensitive, func(kind diffRecordKind, currentPath string, hunkIdx int, text string) {
-			switch kind {
-			case diffRecFilePath:
-				if currentPath != "" && !seenConfigured[currentPath] {
-					seenConfigured[currentPath] = true
-					matchConfiguredPaths(currentPath)
-				}
-				return
-
-			case diffRecSymlink:
-				if secActive {
-					addSec("filesystem_symlink", currentPath, "git diff introduces symlink mode 120000")
-				}
-				return
-
-			case diffRecDeleted:
-				if !secActive {
-					return
-				}
-				if !hasLastDelSecPath || currentPath != lastDelSecPath {
-					lastDelSecPath = currentPath
-					hasLastDelSecPath = true
-					skipDelGuardPath = isRemovedGuardSkippedDocPath(currentPath)
-					if skipDelGuardPath {
-						delSecCommentSyntax = 0
-					} else {
-						delSecCommentSyntax = prescreens.CommentSyntaxForPath(currentPath)
-					}
-				}
-				if skipDelGuardPath {
-					return
-				}
-				if delCode, isComment := prescreens.StripLeadingComments(text, delSecCommentSyntax); !isComment {
-					for _, rule := range removedSafetyGuardRules {
-						k := triggerKey{category: rule.Category, path: currentPath}
-						bucket := secGrouped[k]
-						if slices.Contains(bucket, rule.Reason) {
-							continue
-						}
-						if rule.Matches(delCode) {
-							bucket = append(bucket, rule.Reason)
-							secGrouped[k] = bucket
-						}
-					}
-				}
-				return
-
-			case diffRecContext:
-				if perfActive {
-					if !hasLastPerfPath || currentPath != lastPerfPath {
-						lastPerfPath = currentPath
-						hasLastPerfPath = true
-						skipPerfPath = isPerfSkippedPath(currentPath)
-						perfCommentSyntax = prescreens.CommentSyntaxForPath(currentPath)
-						perfIsCOBOL = perfCommentSyntax&prescreens.CommentCOBOL != 0
-						if skipPerfPath {
-							activeLangPerfRules = nil
-						} else {
-							activeLangPerfRules = perfspecs.HunkRulesForPath(currentPath)
-						}
-					}
-					if !skipPerfPath && len(loopIndentStack) > 0 {
-						hk := hunkKey{path: currentPath, idx: hunkIdx}
-						if !hasLastHunkKey || hk != lastHunkKey {
-							lastHunkKey = hk
-							hasLastHunkKey = true
-							loopIndentStack = loopIndentStack[:0]
-						} else {
-							indent, _ := scanLeadingIndent(text)
-							if _, isComment := prescreens.StripLeadingComments(text, perfCommentSyntax); !isComment {
-								for len(loopIndentStack) > 0 && indent <= loopIndentStack[len(loopIndentStack)-1] {
-									loopIndentStack = loopIndentStack[:len(loopIndentStack)-1]
-								}
-							}
-						}
-					}
-				}
-				return
-
-			case diffRecAdded:
-				if secActive {
-					if !hasLastSecPath || currentPath != lastSecPath {
-						lastSecPath = currentPath
-						hasLastSecPath = true
-						activeLangSecRules = securityHunkRulesForPath(currentPath)
-						secCommentSyntax = prescreens.CommentSyntaxForPath(currentPath)
-					}
-					if secCode, isComment := prescreens.StripLeadingComments(text, secCommentSyntax); !isComment {
-						for _, cat := range hunkSecurityRules {
-							k := triggerKey{category: cat.category, path: currentPath}
-							bucket := secGrouped[k]
-							for _, rule := range cat.rules {
-								if slices.Contains(bucket, rule.reason) {
-									continue
-								}
-								if !strings.Contains(secCode, rule.needle) {
-									continue
-								}
-								if rule.pattern.MatchString(secCode) {
-									bucket = append(bucket, rule.reason)
-									secGrouped[k] = bucket
-								}
-							}
-						}
-						for _, rule := range activeLangSecRules {
-							k := triggerKey{category: rule.Category, path: currentPath}
-							bucket := secGrouped[k]
-							if slices.Contains(bucket, rule.Reason) {
-								continue
-							}
-							if rule.Matches(secCode) {
-								bucket = append(bucket, rule.Reason)
-								secGrouped[k] = bucket
-							}
-						}
-					}
-				}
-
-				if perfActive {
-					if !hasLastPerfPath || currentPath != lastPerfPath {
-						lastPerfPath = currentPath
-						hasLastPerfPath = true
-						skipPerfPath = isPerfSkippedPath(currentPath)
-						perfCommentSyntax = prescreens.CommentSyntaxForPath(currentPath)
-						perfIsCOBOL = perfCommentSyntax&prescreens.CommentCOBOL != 0
-						if skipPerfPath {
-							activeLangPerfRules = nil
-						} else {
-							activeLangPerfRules = perfspecs.HunkRulesForPath(currentPath)
-						}
-					}
-					if skipPerfPath {
-						return
-					}
-
-					hk := hunkKey{path: currentPath, idx: hunkIdx}
-					if !hasLastHunkKey || hk != lastHunkKey {
-						lastHunkKey = hk
-						hasLastHunkKey = true
-						loopIndentStack = loopIndentStack[:0]
-					}
-
-					indent, _ := scanLeadingIndent(text)
-					perfCode, isComment := prescreens.StripLeadingComments(text, perfCommentSyntax)
-					if isComment {
-						return
-					}
-
-					for len(loopIndentStack) > 0 && indent <= loopIndentStack[len(loopIndentStack)-1] {
-						loopIndentStack = loopIndentStack[:len(loopIndentStack)-1]
-					}
-					isLoop := false
-					if perfIsCOBOL {
-						isLoop = cobolLoopHeaderRE.MatchString(perfCode)
-					} else {
-						isLoop = loopHeaderRE.MatchString(perfCode)
-					}
-					if isLoop {
-						if len(loopIndentStack) > 0 {
-							addPerf("nested_loops_complexity", currentPath, "added nested loop inside hunk")
-						}
-						loopIndentStack = append(loopIndentStack, indent)
-					} else if len(loopIndentStack) > 0 && strings.Contains(perfCode, "sort") {
-						k := triggerKey{category: "nested_loops_complexity", path: currentPath}
-						if !slices.Contains(perfGrouped[k], sortInLoopReason) && sortCallRE.MatchString(perfCode) {
-							addPerf("nested_loops_complexity", currentPath, sortInLoopReason)
-						}
-					}
-
-					for _, cat := range hunkPerformanceRules {
-						k := triggerKey{category: cat.category, path: currentPath}
-						bucket := perfGrouped[k]
-						for _, rule := range cat.rules {
-							if slices.Contains(bucket, rule.reason) {
-								continue
-							}
-							if !strings.Contains(perfCode, rule.needle) {
-								continue
-							}
-							if rule.pattern.MatchString(perfCode) {
-								bucket = append(bucket, rule.reason)
-								perfGrouped[k] = bucket
-							}
-						}
-					}
-
-					for _, rule := range activeLangPerfRules {
-						k := triggerKey{category: rule.Category, path: currentPath}
-						bucket := perfGrouped[k]
-						if slices.Contains(bucket, rule.Reason) {
-							continue
-						}
-						if rule.Matches(perfCode) {
-							bucket = append(bucket, rule.Reason)
-							perfGrouped[k] = bucket
-						}
-					}
-				}
-			}
-		})
-	}
-
-	secTriggers := make([]SecurityTrigger, 0, len(secGrouped))
+	secTriggers := make([]SecurityTrigger, 0, len(acc.secGrouped))
 	if secActive {
-		keys := make([]triggerKey, 0, len(secGrouped))
-		for k := range secGrouped {
-			keys = append(keys, k)
-		}
-		sort.Slice(keys, func(i, j int) bool {
-			if keys[i].category != keys[j].category {
-				return keys[i].category < keys[j].category
-			}
-			return keys[i].path < keys[j].path
-		})
-		for _, k := range keys {
+		for _, k := range sortedAuditTriggerKeys(acc.secGrouped) {
 			secTriggers = append(secTriggers, SecurityTrigger{
 				Category: k.category,
 				Path:     k.path,
-				Reasons:  secGrouped[k],
+				Reasons:  acc.secGrouped[k],
 			})
 		}
 	}
 
-	perfTriggers := make([]PerformanceTrigger, 0, len(perfGrouped))
+	perfTriggers := make([]PerformanceTrigger, 0, len(acc.perfGrouped))
 	if perfActive {
-		keys := make([]triggerKey, 0, len(perfGrouped))
-		for k := range perfGrouped {
-			keys = append(keys, k)
-		}
-		sort.Slice(keys, func(i, j int) bool {
-			if keys[i].category != keys[j].category {
-				return keys[i].category < keys[j].category
-			}
-			return keys[i].path < keys[j].path
-		})
-		for _, k := range keys {
+		for _, k := range sortedAuditTriggerKeys(acc.perfGrouped) {
 			perfTriggers = append(perfTriggers, PerformanceTrigger{
 				Category: k.category,
 				Path:     k.path,
-				Reasons:  perfGrouped[k],
+				Reasons:  acc.perfGrouped[k],
 			})
 		}
 	}
 
 	return AuditSurfaceEvaluation{
 		SecurityAuditEnabled:     secActive,
-		SecurityAuditRequired:    secActive && (opts.ForceSecurityAudit || len(secTriggers) > 0),
+		SecurityAuditRequired:    secActive && len(secTriggers) > 0,
 		SecurityTriggers:         secTriggers,
 		PerformanceAuditEnabled:  perfActive,
-		PerformanceAuditRequired: perfActive && (opts.ForcePerformanceAudit || len(perfTriggers) > 0),
+		PerformanceAuditRequired: perfActive && len(perfTriggers) > 0,
 		PerformanceTriggers:      perfTriggers,
 	}
 }

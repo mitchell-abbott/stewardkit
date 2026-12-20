@@ -416,6 +416,14 @@ func TestLooksLikeDocRef(t *testing.T) {
 		"tests/test_other.py",
 		"src/foo.spec.ts",
 		"tests/other.rs",
+		// SEC-1 Vector A: ".." traversal escaping synthetic fixture or temp prefixes MUST be flagged.
+		"testdata/../README.md",
+		"fixtures/../../docs/intent.md",
+		"/tmp/../docs/intent.md",
+		"/var/tmp/../../README.md",
+		"testdata/../testdata/README.md",
+		"__fixtures__/../foo.spec.ts",
+		"TestDrive:/../README.md",
 	}
 	for _, p := range positives {
 		if !LooksLikeDocRef(p) {
@@ -439,6 +447,8 @@ func TestLooksLikeDocRef(t *testing.T) {
 		"fixture/sample.md",
 		"docs/config.toml",
 		"testdata/other_test.go",
+		"testdata/sub/../other_test.go",
+		"/tmp/sub/../README.md",
 		"internal/pkg/testdata/README.md",
 		"fixtures/test_sample.py",
 		"__fixtures__/foo.spec.ts",
@@ -463,8 +473,14 @@ func TestLooksLikeDocRef(t *testing.T) {
 		{ref: "internal/a/foo_test.go", curFile: "internal/a/foo_test.go", want: false},
 		{ref: "../a/foo_test.go", curFile: "internal/a/foo_test.go", want: false},
 		{ref: "/repo/internal/a/foo_test.go", curFile: "internal/a/foo_test.go", want: false},
+		{ref: "C:/repo/a/foo_test.go", curFile: "a/foo_test.go", want: false},
+		{ref: "/abs/repo/a/foo_test.go", curFile: "a/foo_test.go", want: false},
 		{ref: "internal/b/foo_test.go", curFile: "internal/a/foo_test.go", want: true},
 		{ref: "bar_test.go", curFile: "internal/a/foo_test.go", want: true},
+		{ref: "sub/foo_test.go", curFile: "foo_test.go", want: true},
+		{ref: "other/a/foo_test.go", curFile: "a/foo_test.go", want: true},
+		{ref: "../other/a/foo_test.go", curFile: "a/foo_test.go", want: true},
+		{ref: "../foo_test.go", curFile: "a/foo_test.go", want: true},
 		{ref: "test_self.py", curFile: "tests/test_self.py", want: false},
 		{ref: "tests/test_other.py", curFile: "tests/test_self.py", want: true},
 	}
@@ -473,6 +489,108 @@ func TestLooksLikeDocRef(t *testing.T) {
 			t.Errorf("LooksLikeDocRefForFile(%q, %q) = %v, want %v", tc.ref, tc.curFile, got, tc.want)
 		}
 	}
+
+	// SEC-1 Vector A & B: lookahead suppression scoping & temp-path traversal checks.
+	t.Run("SEC1_BypassVectors", func(t *testing.T) {
+		// Contiguous synthetic fixture join stays suppressed.
+		if got := ScanSourceForDocReaders(
+			"package p\nfunc TestFixture(t *testing.T) { _, _ = os.ReadFile(filepath.Join(\"testdata\", \"other_test.go\")) }\n",
+			"Go", "pkg/a_test.go",
+		); len(got) != 0 {
+			t.Errorf("contiguous testdata join should be suppressed, got %+v", got)
+		}
+		if got := ScanSourceForDocReaders(
+			"package p\nfunc TestTmpJoin(t *testing.T) { _, _ = os.ReadFile(filepath.Join(\"/tmp/\", \"README.md\")) }\n",
+			"Go", "pkg/a_test.go",
+		); len(got) != 0 {
+			t.Errorf("safe /tmp/ join should be suppressed, got %+v", got)
+		}
+
+		// Traversal & cross-call boundaries MUST be flagged.
+		mustFlag := []struct {
+			name string
+			lang string
+			rel  string
+			src  string
+		}{
+			{
+				name: "go_testdata_dotdot_join",
+				lang: "Go",
+				rel:  "pkg/a_test.go",
+				src:  "package p\nfunc TestBypass(t *testing.T) { _, _ = os.ReadFile(filepath.Join(\"testdata\", \"..\", \"docs\", \"intent.md\")) }\n",
+			},
+			{
+				name: "go_helper_tmp_cross_call",
+				lang: "Go",
+				rel:  "pkg/a_test.go",
+				src:  "package p\nfunc TestBypass(t *testing.T) { _ = helper(\"tmp\", os.ReadFile(\"docs/intent.md\")) }\n",
+			},
+			{
+				name: "go_tmp_dotdot_literal",
+				lang: "Go",
+				rel:  "pkg/a_test.go",
+				src:  "package p\nfunc TestBypass(t *testing.T) { _, _ = os.ReadFile(\"/tmp/../docs/intent.md\") }\n",
+			},
+			{
+				name: "go_tmp_dotdot_join",
+				lang: "Go",
+				rel:  "pkg/a_test.go",
+				src:  "package p\nfunc TestBypass(t *testing.T) { _, _ = os.ReadFile(filepath.Join(\"/tmp/\", \"..\", \"docs\", \"intent.md\")) }\n",
+			},
+			{
+				name: "go_root_reads_sub_same_basename",
+				lang: "Go",
+				rel:  "foo_test.go",
+				src:  "package p\nfunc TestBypass(t *testing.T) { _, _ = os.ReadFile(\"sub/foo_test.go\") }\n",
+			},
+			{
+				name: "go_nested_reads_other_same_suffix",
+				lang: "Go",
+				rel:  "a/foo_test.go",
+				src:  "package p\nfunc TestBypass(t *testing.T) { _, _ = os.ReadFile(\"other/a/foo_test.go\") }\n",
+			},
+			{
+				name: "go_nested_reads_dotdot_other_same_suffix",
+				lang: "Go",
+				rel:  "a/foo_test.go",
+				src:  "package p\nfunc TestBypass(t *testing.T) { _, _ = os.ReadFile(\"../other/a/foo_test.go\") }\n",
+			},
+			{
+				name: "js_testdata_dotdot_join",
+				lang: "JS/TS/TSX",
+				rel:  "tests/a.spec.ts",
+				src:  "import fs from 'fs';\ntest('b', () => { fs.readFileSync(path.join('testdata', '..', 'docs', 'intent.md')); });\n",
+			},
+			{
+				name: "js_helper_tmp_cross_call",
+				lang: "JS/TS/TSX",
+				rel:  "tests/a.spec.ts",
+				src:  "import fs from 'fs';\ntest('b', () => { helper('tmp', fs.readFileSync('docs/intent.md')); });\n",
+			},
+			{
+				name: "rust_tmp_dotdot_literal",
+				lang: "Rust",
+				rel:  "tests/a_test.rs",
+				src:  "#[test]\nfn b() { let _ = std::fs::read_to_string(\"/tmp/../docs/intent.md\"); }\n",
+			},
+			{
+				name: "rust_fixtures_dotdot_literal",
+				lang: "Rust",
+				rel:  "tests/a_test.rs",
+				src:  "#[test]\nfn b() { let _ = std::fs::read_to_string(\"fixtures/../../docs/intent.md\"); }\n",
+			},
+		}
+		for _, tc := range mustFlag {
+			if got := ScanSourceForDocReaders(tc.src, tc.lang, tc.rel); len(got) == 0 {
+				t.Errorf("%s: expected doc-reader finding, got 0", tc.name)
+			}
+		}
+
+		// Direct extractDocRefsFromText check for cross-call boundary inside a single window.
+		if refs := extractDocRefsFromText(`helper("tmp", os.ReadFile("docs/intent.md"))`, "", "c_style", true, "pkg/a_test.go"); len(refs) != 1 || refs[0] != "docs/intent.md" {
+			t.Errorf("extractDocRefsFromText cross-call = %v, want [docs/intent.md]", refs)
+		}
+	})
 }
 
 func TestStripCommentsPreservingLines(t *testing.T) {

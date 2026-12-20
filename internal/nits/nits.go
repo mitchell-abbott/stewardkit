@@ -513,7 +513,7 @@ func fileStem(filePath string) string {
 func parseNitsFileContained(filePath, containmentRoot, labelRoot string) (*NitsFile, error) {
 	text, err := fsutil.ReadRegularUTF8InRoot(containmentRoot, filePath, MaxNitFileBytes)
 	if err != nil {
-		return nil, err
+		return nil, wrapConfigError(err, "%v", err)
 	}
 	rel, err := filepath.Rel(labelRoot, filePath)
 	if err != nil {
@@ -535,8 +535,9 @@ func ParseNitsFile(filePath, repoRoot string) (*NitsFile, error) {
 	return parseNitsFileContained(contained, rootResolved, rootResolved)
 }
 
-// RenderNitsFile renders nf back to Markdown, upgrading a 3-column table to 4 columns
-// when forceIssueCol is true or any row carries an issue reference.
+// RenderNitsFile renders nf back to Markdown, upgrading tables to include
+// `Issue` and/or `ID` columns when forceIssueCol is true or any row carries
+// an issue reference or explicit ID.
 func RenderNitsFile(nf *NitsFile, forceIssueCol bool) string {
 	if !nf.HasTable {
 		body := strings.Join(nf.PrefixLines, "\n")
@@ -551,6 +552,16 @@ func RenderNitsFile(nf *NitsFile, forceIssueCol bool) string {
 		for _, r := range nf.Rows {
 			if strings.TrimSpace(r.Issue) != "" {
 				needsIssueCol = true
+				break
+			}
+		}
+	}
+
+	needsIDCol := nf.IDCol >= 0
+	if !needsIDCol {
+		for _, r := range nf.Rows {
+			if strings.TrimSpace(r.ID) != "" {
+				needsIDCol = true
 				break
 			}
 		}
@@ -586,8 +597,9 @@ func RenderNitsFile(nf *NitsFile, forceIssueCol bool) string {
 		}
 	}
 
-	if nf.IssueCol < 0 && needsIssueCol {
-		if nf.IDCol >= 0 {
+	if (nf.IssueCol < 0 && needsIssueCol) || (nf.IDCol < 0 && needsIDCol) {
+		switch {
+		case needsIDCol && needsIssueCol:
 			outLines = append(outLines, "| ID | Status | Issue | Location | Note |")
 			outLines = append(outLines, "| --- | --- | --- | --- | --- |")
 			emitRawUpTo(0)
@@ -595,7 +607,15 @@ func RenderNitsFile(nf *NitsFile, forceIssueCol bool) string {
 				outLines = append(outLines, FormatMDTableRow([]string{r.ID, r.Status, r.Issue, r.Location, r.Note}))
 				emitRawUpTo(i + 1)
 			}
-		} else {
+		case needsIDCol:
+			outLines = append(outLines, "| ID | Status | Location | Note |")
+			outLines = append(outLines, "| --- | --- | --- | --- |")
+			emitRawUpTo(0)
+			for i, r := range nf.Rows {
+				outLines = append(outLines, FormatMDTableRow([]string{r.ID, r.Status, r.Location, r.Note}))
+				emitRawUpTo(i + 1)
+			}
+		default:
 			outLines = append(outLines, "| Status | Issue | Location | Note |")
 			outLines = append(outLines, "| --- | --- | --- | --- |")
 			emitRawUpTo(0)
@@ -881,6 +901,25 @@ func CountNits(ctx context.Context, repoRoot, nitsDir string) (NitCounts, error)
 	return counts, nil
 }
 
+func resolveExternalNitsDir(root string, resolveOpts config.ResolveOptions) (absDir, extRoot, stateBase string, err error) {
+	stateBase, err = config.ExternalStateBase(resolveOpts)
+	if err != nil {
+		return "", "", "", err
+	}
+	extRoot, err = config.ExternalStateDir(root, resolveOpts)
+	if err != nil {
+		return "", "", "", err
+	}
+	absDir, err = AssertContainedMaybeUncreated(filepath.Join(extRoot, "nits"), extRoot, stateBase)
+	if err != nil {
+		return "", "", "", err
+	}
+	if info, statErr := os.Stat(absDir); statErr == nil && !info.IsDir() {
+		return "", "", "", newConfigError("external nits path is not a directory: %s", absDir)
+	}
+	return absDir, extRoot, stateBase, nil
+}
+
 type nitsTarget struct {
 	repoRoot        string
 	containmentRoot string
@@ -917,21 +956,9 @@ func resolveNitsTargetForCommand(ctx context.Context, repoRoot string, nitsDir *
 					"set projectless.state_mode = 'external' or initialize .stewardkit.toml to archive/sync nits",
 			)
 		}
-		resolveOpts := config.ResolveOptions{HomeDir: homeDir}
-		stateBase, err := config.ExternalStateBase(resolveOpts)
+		absDir, extRoot, stateBase, err := resolveExternalNitsDir(root, config.ResolveOptions{HomeDir: homeDir})
 		if err != nil {
 			return nil, err
-		}
-		extRoot, err := config.ExternalStateDir(root, resolveOpts)
-		if err != nil {
-			return nil, err
-		}
-		absDir, err := AssertContainedMaybeUncreated(filepath.Join(extRoot, "nits"), extRoot, stateBase)
-		if err != nil {
-			return nil, err
-		}
-		if info, statErr := os.Stat(absDir); statErr == nil && !info.IsDir() {
-			return nil, newConfigError("external nits path is not a directory: %s", absDir)
 		}
 		return &nitsTarget{
 			repoRoot:        root,
@@ -1119,25 +1146,43 @@ func ArchiveNits(ctx context.Context, repoRoot string, opts ArchiveOptions) (*Ar
 			return nil, wrapConfigError(statErr, "unable to inspect archive target %s: %v", archRel, statErr)
 		} else {
 			title := categoryTitle(active.Category)
-			useFour := active.IssueCol >= 0
-			if !useFour {
+			useID := active.IDCol >= 0
+			if !useID {
+				for _, r := range toArchive {
+					if strings.TrimSpace(r.ID) != "" {
+						useID = true
+						break
+					}
+				}
+			}
+			useIssue := active.IssueCol >= 0
+			if !useIssue {
 				for _, r := range toArchive {
 					if strings.TrimSpace(r.Issue) != "" {
-						useFour = true
+						useIssue = true
 						break
 					}
 				}
 			}
 			var hdr, sep []string
-			var sCol, iCol, lCol, nCol int
-			if useFour {
+			var idCol, sCol, iCol, lCol, nCol int
+			switch {
+			case useID && useIssue:
+				hdr = []string{"ID", "Status", "Issue", "Location", "Note"}
+				sep = []string{"---", "---", "---", "---", "---"}
+				idCol, sCol, iCol, lCol, nCol = 0, 1, 2, 3, 4
+			case useID:
+				hdr = []string{"ID", "Status", "Location", "Note"}
+				sep = []string{"---", "---", "---", "---"}
+				idCol, sCol, iCol, lCol, nCol = 0, 1, -1, 2, 3
+			case useIssue:
 				hdr = []string{"Status", "Issue", "Location", "Note"}
 				sep = []string{"---", "---", "---", "---"}
-				sCol, iCol, lCol, nCol = 0, 1, 2, 3
-			} else {
+				idCol, sCol, iCol, lCol, nCol = -1, 0, 1, 2, 3
+			default:
 				hdr = []string{"Status", "Location", "Note"}
 				sep = []string{"---", "---", "---"}
-				sCol, iCol, lCol, nCol = 0, -1, 1, 2
+				idCol, sCol, iCol, lCol, nCol = -1, 0, -1, 1, 2
 			}
 			archiveDoc = &NitsFile{
 				Path:     archPath,
@@ -1153,8 +1198,8 @@ func ArchiveNits(ctx context.Context, repoRoot string, opts ArchiveOptions) (*Ar
 				SuffixLines:         []string{},
 				HeaderCells:         hdr,
 				SeparatorCells:      sep,
+				IDCol:               idCol,
 				StatusCol:           sCol,
-				IDCol:               -1,
 				IssueCol:            iCol,
 				LocationCol:         lCol,
 				NoteCol:             nCol,
@@ -1192,6 +1237,10 @@ func ArchiveNits(ctx context.Context, repoRoot string, opts ArchiveOptions) (*Ar
 					existingIssues[row.IssueNumber] = true
 					backfilledArchive = true
 				}
+				if strings.TrimSpace(existingRow.ID) == "" && strings.TrimSpace(row.ID) != "" {
+					existingRow.ID = row.ID
+					backfilledArchive = true
+				}
 				result.DeduplicatedCount++
 				continue
 			}
@@ -1201,6 +1250,9 @@ func ArchiveNits(ctx context.Context, repoRoot string, opts ArchiveOptions) (*Ar
 					addedRow.Issue = row.Issue
 					addedRow.IssueNumber = row.IssueNumber
 					existingIssues[row.IssueNumber] = true
+				}
+				if strings.TrimSpace(addedRow.ID) == "" && strings.TrimSpace(row.ID) != "" {
+					addedRow.ID = row.ID
 				}
 				result.DeduplicatedCount++
 				continue
@@ -1239,6 +1291,26 @@ func ArchiveNits(ctx context.Context, repoRoot string, opts ArchiveOptions) (*Ar
 					break
 				}
 			}
+		}
+		forceArchiveID := archiveDoc.IDCol >= 0 || active.IDCol >= 0
+		if !forceArchiveID {
+			for _, r := range archiveDoc.Rows {
+				if strings.TrimSpace(r.ID) != "" {
+					forceArchiveID = true
+					break
+				}
+			}
+		}
+		if forceArchiveID && archiveDoc.IDCol < 0 {
+			archiveDoc.HeaderCells = append([]string{"ID"}, archiveDoc.HeaderCells...)
+			archiveDoc.SeparatorCells = append([]string{"---"}, archiveDoc.SeparatorCells...)
+			archiveDoc.IDCol = 0
+			archiveDoc.StatusCol++
+			if archiveDoc.IssueCol >= 0 {
+				archiveDoc.IssueCol++
+			}
+			archiveDoc.LocationCol++
+			archiveDoc.NoteCol++
 		}
 
 		result.ArchivedCount += len(toArchive)
@@ -1411,21 +1483,9 @@ func AddNit(ctx context.Context, repoRoot string, opts AddNitOptions) (*AddNitRe
 				StateMode:   "chat",
 			}, nil
 		}
-		resolveOpts := config.ResolveOptions{HomeDir: opts.HomeDir}
-		stateBase, err := config.ExternalStateBase(resolveOpts)
+		absDir, extRoot, stateBase, err := resolveExternalNitsDir(root, config.ResolveOptions{HomeDir: opts.HomeDir})
 		if err != nil {
 			return nil, err
-		}
-		extRoot, err := config.ExternalStateDir(root, resolveOpts)
-		if err != nil {
-			return nil, err
-		}
-		absDir, err := AssertContainedMaybeUncreated(filepath.Join(extRoot, "nits"), extRoot, stateBase)
-		if err != nil {
-			return nil, err
-		}
-		if info, statErr := os.Stat(absDir); statErr == nil && !info.IsDir() {
-			return nil, newConfigError("external nits path is not a directory: %s", absDir)
 		}
 		targetPath, err = AssertContainedMaybeUncreated(filepath.Join(absDir, cat+".md"), extRoot, stateBase)
 		if err != nil {

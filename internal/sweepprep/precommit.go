@@ -1150,9 +1150,10 @@ func runPreCommitPrescreensAndRedaction(
 ) preCommitAuditResult {
 	reviewablePaths := collectReviewablePaths(files.reviewableFiles, exemptPatterns)
 
+	hasReviewable := len(files.reviewableFiles) > 0 && !diffBundle.zeroChangeExit
 	auditPaths := reviewablePaths
 	auditDiff := diffBundle.rawDiffText
-	if len(files.reviewableFiles) == 0 {
+	if !hasReviewable {
 		auditPaths = nil
 		auditDiff = ""
 	}
@@ -1168,8 +1169,8 @@ func runPreCommitPrescreensAndRedaction(
 			PerformanceAuditMode:  cfg.Bar.EffectivePerformanceAuditMode(),
 			SecurityAuditPaths:    cfg.Bar.SecurityAuditPaths,
 			PerformanceAuditPaths: cfg.Bar.PerformanceAuditPaths,
-			ForceSecurityAudit:    opts.ForceSecurityAudit,
-			ForcePerformanceAudit: opts.ForcePerformanceAudit,
+			ForceSecurityAudit:    opts.ForceSecurityAudit && hasReviewable,
+			ForcePerformanceAudit: opts.ForcePerformanceAudit && hasReviewable,
 		},
 	)
 	securityAuditEnabled := auditEval.SecurityAuditEnabled
@@ -1381,7 +1382,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		specialistRouting *skills.DiffSkillRouting
 		liveCtx           *skills.RepoContextPacket
 	)
-	if includeSkills && (!diffBundle.zeroChangeExit || audit.securityAuditRequired || audit.performanceAuditRequired) {
+	if includeSkills && !diffBundle.zeroChangeExit {
 		specialistRouting, liveCtx, err = routePreCommitSpecialists(ctx, root, cfg, skillsHome, effectiveBase, audit, opts)
 		if err != nil {
 			return nil, err

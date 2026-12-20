@@ -342,9 +342,10 @@ func ScanNitsDir(containmentRoot, labelRoot, nitsDirAbs string) (*NitsScanResult
 			switch row.StatusBucket {
 			case "open":
 				res.OpenRows++
-				fpKey := parsed.Category + "\x00" + row.Fingerprint
+				dedupFP := computeDedupFingerprint(parsed.Category, row.Location, row.Note)
+				fpKey := parsed.Category + "\x00" + dedupFP
 				openByFP[fpKey] = append(openByFP[fpKey], openOcc{file: parsed.RelPosix, line: row.Line})
-				fpMeta[fpKey] = [2]string{parsed.Category, row.Fingerprint}
+				fpMeta[fpKey] = [2]string{parsed.Category, dedupFP}
 			case "resolved", "closed":
 				res.ResolvedRows++
 			default:
@@ -408,17 +409,17 @@ func inspectRelRegularInRoot(rootHandle *os.Root, relPosix string) (bool, error)
 			if errors.Is(err, os.ErrNotExist) {
 				return false, nil
 			}
-			return false, wrapConfigError(err, "unable to inspect %s: %v", relPosix, err)
+			return false, wrapConfigError(err, "unable to inspect %s: %s", prescreens.RedactSecretsInText(relPosix), prescreens.RedactSecretsInText(err.Error()))
 		}
 		if fsutil.IsInfoSymlinkOrJunction(info) {
-			return false, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to traverse symlink or junction while checking %s", relPosix)
+			return false, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to traverse symlink or junction while checking %s", prescreens.RedactSecretsInText(relPosix))
 		}
 		if !info.IsDir() {
 			return false, nil
 		}
 		next, openErr := cur.OpenRoot(seg)
 		if openErr != nil {
-			return false, wrapConfigError(openErr, "unable to open directory while checking %s: %v", relPosix, openErr)
+			return false, wrapConfigError(openErr, "unable to open directory while checking %s: %s", prescreens.RedactSecretsInText(relPosix), prescreens.RedactSecretsInText(openErr.Error()))
 		}
 		if ownsCur {
 			_ = cur.Close()
@@ -433,10 +434,10 @@ func inspectRelRegularInRoot(rootHandle *os.Root, relPosix string) (bool, error)
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
-		return false, wrapConfigError(err, "unable to inspect %s: %v", relPosix, err)
+		return false, wrapConfigError(err, "unable to inspect %s: %s", prescreens.RedactSecretsInText(relPosix), prescreens.RedactSecretsInText(err.Error()))
 	}
 	if fsutil.IsInfoSymlinkOrJunction(leafInfo) {
-		return false, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to inspect symlink or junction %s", relPosix)
+		return false, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to inspect symlink or junction %s", prescreens.RedactSecretsInText(relPosix))
 	}
 	return leafInfo.Mode().IsRegular(), nil
 }
@@ -463,7 +464,7 @@ func checkMonolithicNitsFiles(root string, cfg *config.Config, explicitNitsDir s
 
 	rootHandle, err := os.OpenRoot(root)
 	if err != nil {
-		return nil, wrapConfigError(err, "unable to open repository root %s: %v", root, err)
+		return nil, wrapConfigError(err, "unable to open repository root %s: %s", prescreens.RedactSecretsInText(root), prescreens.RedactSecretsInText(err.Error()))
 	}
 	defer rootHandle.Close()
 
@@ -599,20 +600,10 @@ func LintNits(ctx context.Context, repoRoot string, opts LintOptions) (*LintResu
 			return skipped, nil
 		}
 		resolveOpts := config.ResolveOptions{HomeDir: opts.HomeDir, Env: opts.Env, Platform: opts.Platform}
-		stateBase, err := config.ExternalStateBase(resolveOpts)
+		var stateBase string
+		absDir, _, stateBase, err = resolveExternalNitsDir(root, resolveOpts)
 		if err != nil {
 			return nil, err
-		}
-		extRoot, err := config.ExternalStateDir(root, resolveOpts)
-		if err != nil {
-			return nil, err
-		}
-		absDir, err = AssertContainedMaybeUncreated(filepath.Join(extRoot, "nits"), extRoot, stateBase)
-		if err != nil {
-			return nil, err
-		}
-		if info, statErr := os.Stat(absDir); statErr == nil && !info.IsDir() {
-			return nil, newConfigError("external nits path is not a directory: %s", absDir)
 		}
 		containmentRoot = stateBase
 		labelRoot = filepath.Dir(absDir)
@@ -889,20 +880,10 @@ func ResolveNit(ctx context.Context, repoRoot string, opts ResolveOptions) (*Res
 			)
 		}
 		resolveOpts := config.ResolveOptions{HomeDir: opts.HomeDir, Env: opts.Env, Platform: opts.Platform}
-		stateBase, err := config.ExternalStateBase(resolveOpts)
+		var stateBase string
+		absDir, _, stateBase, err = resolveExternalNitsDir(root, resolveOpts)
 		if err != nil {
 			return nil, err
-		}
-		extRoot, err := config.ExternalStateDir(root, resolveOpts)
-		if err != nil {
-			return nil, err
-		}
-		absDir, err = AssertContainedMaybeUncreated(filepath.Join(extRoot, "nits"), extRoot, stateBase)
-		if err != nil {
-			return nil, err
-		}
-		if info, statErr := os.Stat(absDir); statErr == nil && !info.IsDir() {
-			return nil, newConfigError("external nits path is not a directory: %s", absDir)
 		}
 		containmentRoot = stateBase
 		labelRoot = filepath.Dir(absDir)

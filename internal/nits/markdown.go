@@ -21,6 +21,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 var (
@@ -76,19 +77,19 @@ func (e *NitsError) Unwrap() error {
 }
 
 func newNitsError(format string, args ...any) error {
-	return &NitsError{Msg: fmt.Sprintf(format, args...)}
+	return &NitsError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...))}
 }
 
 func wrapNitsError(err error, format string, args ...any) error {
-	return &NitsError{Msg: fmt.Sprintf(format, args...), Err: err}
+	return &NitsError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...)), Err: err}
 }
 
 func newConfigError(format string, args ...any) error {
-	return &config.ConfigError{Msg: fmt.Sprintf(format, args...)}
+	return &config.ConfigError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...))}
 }
 
 func wrapConfigError(err error, format string, args ...any) error {
-	return &config.ConfigError{Msg: fmt.Sprintf(format, args...), Err: err}
+	return &config.ConfigError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...)), Err: err}
 }
 
 // MatchFenceOpen reports whether line opens a GFM fenced code block (up to 3 leading spaces,

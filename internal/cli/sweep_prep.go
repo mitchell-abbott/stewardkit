@@ -91,9 +91,9 @@ func simplifySummaryRow(scope string, ownerCheckin bool, sr *simplify.SimplifyRe
 	}
 }
 
-func auditStatusRow(name, configKey string, enabled, required bool, requiredDetail func() string) [3]string {
+func auditStatusRow(name, modeKey, boolKey string, enabled, required bool, requiredDetail func() string) [3]string {
 	if !enabled {
-		return [3]string{"INFO", name, fmt.Sprintf("disabled (%s = false)", configKey)}
+		return [3]string{"INFO", name, fmt.Sprintf(`disabled (%s = "off" / %s = false)`, modeKey, boolKey)}
 	}
 	if required {
 		return [3]string{"WARN", name, requiredDetail()}
@@ -108,8 +108,8 @@ func auditStatusPairRows(
 	perfDetail func() string,
 ) [][3]string {
 	return [][3]string{
-		auditStatusRow("security", "bar.security_audit", secEnabled, secRequired, secDetail),
-		auditStatusRow("performance", "bar.performance_audit", perfEnabled, perfRequired, perfDetail),
+		auditStatusRow("security", "bar.security_audit_mode", "bar.security_audit", secEnabled, secRequired, secDetail),
+		auditStatusRow("performance", "bar.performance_audit_mode", "bar.performance_audit", perfEnabled, perfRequired, perfDetail),
 	}
 }
 

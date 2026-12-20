@@ -374,4 +374,51 @@ func TestMarkersIgnoreInlineProseAndFencedCodeBlocks(t *testing.T) {
 	if err != nil || !removed || stripped != "Header\nFooter\n" {
 		t.Errorf("spaced markers remove = (%q, %v, %v), want Header\\nFooter\\n", stripped, removed, err)
 	}
+
+	// Shared exported CommonMark fence helpers preserve exact 0-3 indent,
+	// >=3 char run, backtick-in-info-string rejection, and closing semantics.
+	t.Run("ExportedCommonMarkCodeFenceHelpers", func(t *testing.T) {
+		openCases := []struct {
+			line   string
+			wantCh byte
+			wantN  int
+			wantOK bool
+		}{
+			{"```go", '`', 3, true},
+			{"   ````markdown", '`', 4, true},
+			{"    ```go", 0, 0, false},
+			{"``go", 0, 0, false},
+			{"```go `bad`", 0, 0, false},
+			{"~~~text `ok`", '~', 3, true},
+			{"  ~~~~", '~', 4, true},
+			{"    ~~~", 0, 0, false},
+			{"plain text", 0, 0, false},
+		}
+		for _, tc := range openCases {
+			ch, n, ok := markers.ParseCodeFenceOpen(tc.line)
+			if ch != tc.wantCh || n != tc.wantN || ok != tc.wantOK {
+				t.Errorf("ParseCodeFenceOpen(%q) = (%q, %d, %v), want (%q, %d, %v)", tc.line, ch, n, ok, tc.wantCh, tc.wantN, tc.wantOK)
+			}
+		}
+
+		closeCases := []struct {
+			line   string
+			ch     byte
+			minLen int
+			want   bool
+		}{
+			{"```", '`', 3, true},
+			{"   ```` \t ", '`', 3, true},
+			{"    ```", '`', 3, false},
+			{"```", '`', 4, false},
+			{"``` info", '`', 3, false},
+			{"~~~", '`', 3, false},
+			{" ~~~~  ", '~', 4, true},
+		}
+		for _, tc := range closeCases {
+			if got := markers.IsCodeFenceClose(tc.line, tc.ch, tc.minLen); got != tc.want {
+				t.Errorf("IsCodeFenceClose(%q, %q, %d) = %v, want %v", tc.line, tc.ch, tc.minLen, got, tc.want)
+			}
+		}
+	})
 }

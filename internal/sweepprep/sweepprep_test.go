@@ -752,10 +752,10 @@ func TestPrepareSweepAuditTriggersPrescreenEscalationAndToggles(t *testing.T) {
 	if offRep.PerformanceAuditEnabled || offRep.PerformanceAuditRequired {
 		t.Errorf("expected performance audit disabled")
 	}
-	if !strings.Contains(offRep.BundleMarkdown, "**Security Audit Required:** disabled (`bar.security_audit = false`)") {
+	if !strings.Contains(offRep.BundleMarkdown, "**Security Audit Required:** disabled (`bar.security_audit_mode = \"off\"` / `bar.security_audit = false`)") {
 		t.Errorf("missing disabled security audit banner")
 	}
-	if !strings.Contains(offRep.BundleMarkdown, "**Performance Audit Required:** disabled (`bar.performance_audit = false`)") {
+	if !strings.Contains(offRep.BundleMarkdown, "**Performance Audit Required:** disabled (`bar.performance_audit_mode = \"off\"` / `bar.performance_audit = false`)") {
 		t.Errorf("missing disabled performance audit banner")
 	}
 
@@ -7439,6 +7439,111 @@ func TestPrepareSweepWave4AGates(t *testing.T) {
 		}
 		if !hasSecDomain || !hasPerfDomain {
 			t.Errorf("expected forced audits to bind security-audit and performance-audit domains, got %+v", rep.SpecialistRouting.Domains)
+		}
+		hasForcedSec := false
+		for _, trig := range rep.SecurityTriggers {
+			if trig.Category == "forced_by_cli" {
+				hasForcedSec = true
+			}
+		}
+		if !hasForcedSec {
+			t.Errorf("expected forced_by_cli security trigger on benign diff, got %+v", rep.SecurityTriggers)
+		}
+	})
+
+	t.Run("c2_option_a_zero_change_exit_wins_and_c5_disabled_wording", func(t *testing.T) {
+		t.Parallel()
+		// 1. Exempt-only diff (zero_change_exit = true) with ForceSecurityAudit/ForcePerformanceAudit stays zero-change consistently across JSON, Markdown, and VerifySweep.
+		zHome, zRepo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+			cfg.Bar.SecurityAuditMode = "off"
+			cfg.Bar.PerformanceAuditMode = "off"
+			cfg.Bar.RequireTestsDocParity = false
+		})
+		writeFile(t, filepath.Join(zRepo, "docs", "findings.md"), "# Findings\n\nExempt-only update.\n")
+		runGitTest(t, zRepo, "add", "docs/findings.md")
+		runGitTest(t, zRepo, "commit", "-m", "exempt-only change")
+
+		zRep, err := PrepareSweep(ctx, zRepo, SweepOptions{
+			HomeDir:               zHome,
+			SkillsHome:            zHome,
+			IncludeSkills:         Bool(true),
+			ForceSecurityAudit:    true,
+			ForcePerformanceAudit: true,
+			DiskUsageFn:           ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(exempt-only forced) failed: %v", err)
+		}
+		if !zRep.ZeroChangeExit {
+			t.Fatalf("expected ZeroChangeExit=true on exempt-only diff")
+		}
+		if zRep.SecurityAuditRequired || zRep.PerformanceAuditRequired {
+			t.Errorf("zero_change_exit=true must not require audits: sec=%v perf=%v", zRep.SecurityAuditRequired, zRep.PerformanceAuditRequired)
+		}
+		if len(zRep.RequiredReviewPasses) != 0 {
+			t.Errorf("zero_change_exit=true must emit empty RequiredReviewPasses, got %v", zRep.RequiredReviewPasses)
+		}
+		if zRep.SpecialistRouting != nil {
+			t.Errorf("zero_change_exit=true must skip SpecialistRouting, got %+v", zRep.SpecialistRouting)
+		}
+		if !strings.Contains(zRep.BundleMarkdown, "Zero-Change Exit") {
+			t.Errorf("expected Zero-Change Exit notice in BundleMarkdown")
+		}
+		if !strings.Contains(zRep.BundleMarkdown, "**Security Audit Required:** disabled (`bar.security_audit_mode = \"off\"` / `bar.security_audit = false`)") {
+			t.Errorf("expected updated disabled security audit banner in BundleMarkdown")
+		}
+		if !strings.Contains(zRep.BundleMarkdown, "**Performance Audit Required:** disabled (`bar.performance_audit_mode = \"off\"` / `bar.performance_audit = false`)") {
+			t.Errorf("expected updated disabled performance audit banner in BundleMarkdown")
+		}
+		vRes, vErr := sweepreceipt.VerifyReceipt(ctx, zRepo, sweepreceipt.VerifyOptions{HomeDir: zHome})
+		if vErr != nil || !vRes.OK {
+			t.Errorf("VerifyReceipt on exempt-only forced sweep expected OK=true, got res=%+v err=%v", vRes, vErr)
+		}
+
+		// 2. Empty pre-commit diff with ForceSecurityAudit/ForcePerformanceAudit honors zero_change_exit = true cleanly.
+		pcRep, err := PrepareSweep(ctx, zRepo, SweepOptions{
+			HomeDir:               zHome,
+			SkillsHome:            zHome,
+			IncludeSkills:         Bool(true),
+			PreCommit:             true,
+			ForceSecurityAudit:    true,
+			ForcePerformanceAudit: true,
+			DiskUsageFn:           ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(empty pre-commit forced) failed: %v", err)
+		}
+		if !pcRep.ZeroChangeExit || pcRep.SecurityAuditRequired || pcRep.PerformanceAuditRequired || pcRep.SpecialistRouting != nil {
+			t.Errorf("empty pre-commit forced sweep expected zero_change_exit=true, no required audits, nil routing; got zc=%v sec=%v perf=%v routing=%v",
+				pcRep.ZeroChangeExit, pcRep.SecurityAuditRequired, pcRep.PerformanceAuditRequired, pcRep.SpecialistRouting)
+		}
+
+		// 3. Baseline sweep with 0 tracked chunks does not mark overall audits required even when Force* flags are set.
+		bHome := t.TempDir()
+		bRepo := filepath.Join(t.TempDir(), "empty_baseline_repo")
+		if err := os.MkdirAll(bRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, bRepo, "init", "-b", "main")
+		runGitTest(t, bRepo, "config", "user.email", "test@example.com")
+		runGitTest(t, bRepo, "config", "user.name", "Test")
+		runGitTest(t, bRepo, "commit", "--allow-empty", "-m", "empty baseline")
+		runGitTest(t, bRepo, "checkout", "-b", "feat/empty-baseline")
+
+		bRep, err := PrepareBaselineSweep(ctx, bRepo, BaselineOptions{
+			HomeDir:               bHome,
+			IncludeSkills:         Bool(false),
+			SkipChecks:            true,
+			ForceSecurityAudit:    true,
+			ForcePerformanceAudit: true,
+			DiskUsageFn:           ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep(0 chunks forced) failed: %v", err)
+		}
+		if len(bRep.Chunks) != 0 || bRep.SecurityAuditRequired || bRep.PerformanceAuditRequired {
+			t.Errorf("0-chunk baseline expected 0 chunks and no required audits, got chunks=%d sec=%v perf=%v",
+				len(bRep.Chunks), bRep.SecurityAuditRequired, bRep.PerformanceAuditRequired)
 		}
 	})
 }

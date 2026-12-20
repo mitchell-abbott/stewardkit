@@ -1265,8 +1265,8 @@ func TestConfigMatrixProfilesBarAndAuditToggles(t *testing.T) {
 				}
 				code, humanOut, _ := runCLI(t, nil, "sweep-prep", aRepo, "--no-skills", "--home", aHome)
 				if code != 0 ||
-					!strings.Contains(humanOut, "disabled (bar.security_audit = false)") ||
-					!strings.Contains(humanOut, "disabled (bar.performance_audit = false)") {
+					!strings.Contains(humanOut, `disabled (bar.security_audit_mode = "off" / bar.security_audit = false)`) ||
+					!strings.Contains(humanOut, `disabled (bar.performance_audit_mode = "off" / bar.performance_audit = false)`) {
 					t.Errorf("[%s] human output missing disabled audit notices:\n%s", label, humanOut)
 				}
 			}
@@ -2595,8 +2595,8 @@ max_followups_before_checkin = %d
 				}
 				code, humanOut, humanErr := runCLI(t, nil, "sweep-prep", aRepo, "--pre-commit", "--no-skills", "--home", home)
 				if code != 0 ||
-					!strings.Contains(humanOut, "disabled (bar.security_audit = false)") ||
-					!strings.Contains(humanOut, "disabled (bar.performance_audit = false)") {
+					!strings.Contains(humanOut, `disabled (bar.security_audit_mode = "off" / bar.security_audit = false)`) ||
+					!strings.Contains(humanOut, `disabled (bar.performance_audit_mode = "off" / bar.performance_audit = false)`) {
 					t.Errorf("[%s] pre-commit human output missing disabled audit notices: code=%d out=%q err=%q",
 						label, code, humanOut, humanErr)
 				}

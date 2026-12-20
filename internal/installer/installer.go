@@ -151,10 +151,7 @@ func (r *SyncReport) OK() bool {
 	if r.HasDrift() {
 		return false
 	}
-	if r.CanonicalRules != nil && !r.CanonicalRules.OK {
-		return false
-	}
-	return true
+	return r.CanonicalRules == nil || r.CanonicalRules.OK
 }
 
 // NormalizeHarnesses validates and deduplicates a harness list, expanding nil or
@@ -334,14 +331,14 @@ func resolveRepoRoot(raw string) (string, error) {
 	expanded, err := config.ExpandUser(raw)
 	if err != nil {
 		return "", &config.ConfigError{
-			Msg: fmt.Sprintf("unable to resolve repository root %s: %v", raw, err),
+			Msg: fmt.Sprintf("unable to resolve repository root %s: %s", prescreens.RedactSecretsInText(raw), prescreens.RedactSecretsInText(err.Error())),
 			Err: err,
 		}
 	}
 	resolved, err := fsutil.ResolveDirStrictCycles(expanded)
 	if err != nil {
 		return "", &config.ConfigError{
-			Msg: fmt.Sprintf("unable to resolve repository root %s: %v", raw, err),
+			Msg: fmt.Sprintf("unable to resolve repository root %s: %s", prescreens.RedactSecretsInText(raw), prescreens.RedactSecretsInText(err.Error())),
 			Err: err,
 		}
 	}
@@ -354,10 +351,10 @@ func dirExists(p string) (bool, error) {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
-		return false, err
+		return false, &config.ConfigError{Msg: prescreens.RedactSecretsInText(err.Error()), Err: err}
 	}
 	if !info.IsDir() {
-		return false, &config.ConfigError{Msg: fmt.Sprintf("path is not a directory: %s", p)}
+		return false, &config.ConfigError{Msg: fmt.Sprintf("path is not a directory: %s", prescreens.RedactSecretsInText(p))}
 	}
 	return true, nil
 }

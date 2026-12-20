@@ -3166,14 +3166,14 @@ func pyExtractDocRefNoTmpCheck(expr *pyExpr, localDocVars, moduleDocVars map[str
 	allParts := pyPathLiteralParts(expr)
 	if len(allParts) >= 2 {
 		combined := strings.Join(allParts, "/")
-		if hasSyntheticFixtureSegment(strings.ToLower(strings.ReplaceAll(combined, `\`, "/"))) {
-			return ""
-		}
 		if LooksLikeDocRef(combined) {
 			if isSelfTestFileRef(combined, relFile) {
 				return ""
 			}
 			return combined
+		}
+		if isSyntheticOrTempExemptPath(combined) {
+			return ""
 		}
 	}
 	var chain []*pyExpr

@@ -1893,7 +1893,7 @@ func TestRunnerOptionsAndJSONContract(t *testing.T) {
 		t.Fatalf("unexpected python_compat check: %+v", rep.Checks[1])
 	}
 	if rep.Checks[2].Name != "perf_prescreen" || rep.Checks[2].Status != checks.StatusPass ||
-		rep.Checks[2].Detail != "skipped (bar.performance_audit = false)" {
+		rep.Checks[2].Detail != `skipped (bar.performance_audit_mode = "off" / bar.performance_audit = false)` {
 		t.Fatalf("unexpected perf_prescreen check: %+v", rep.Checks[2])
 	}
 	if rep.Checks[3].Name != "dedup_prescreen" || rep.Checks[3].Status != checks.StatusPass ||

@@ -1266,7 +1266,7 @@ func runDeliveryPrescreens(
 		RepoSubpath:            gitCtx.repoSubpath,
 		CaseInsensitiveSubpath: gitCtx.caseInsensitive,
 		ExemptPatterns:         exemptPatterns,
-		EnablePerfPrescreen:    prescreens.Bool(cfg.Bar.PerformanceAudit),
+		EnablePerfPrescreen:    prescreens.Bool(cfg.Bar.EffectivePerformanceAuditEnabled()),
 		EnableDedupPrescreen:   prescreens.Bool(cfg.Simplify.DedupPrescreen),
 		DedupMinLines:          cfg.Simplify.MinLines,
 		DedupTestMinLines:      cfg.Simplify.TestMinLines,

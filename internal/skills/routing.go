@@ -1712,8 +1712,10 @@ func MatchSkillsFromDiff(
 		}
 	}
 
+	secAuditEnabled := cfg.Bar.EffectiveSecurityAuditEnabled()
+	perfAuditEnabled := cfg.Bar.EffectivePerformanceAuditEnabled()
 	diffText := ""
-	if len(changedPaths) > 0 && (cfg.Bar.SecurityAudit || cfg.Bar.PerformanceAudit) {
+	if len(changedPaths) > 0 && (secAuditEnabled || perfAuditEnabled) {
 		var diffParts []string
 		committedArgs := []string{
 			"-c", "core.quotepath=false",
@@ -1766,15 +1768,25 @@ func MatchSkillsFromDiff(
 		diffText = strings.Join(diffParts, "\n")
 	}
 
-	var secTriggers []SecurityTrigger
-	var perfTriggers []PerformanceTrigger
-	if len(changedPaths) > 0 && (cfg.Bar.SecurityAudit || cfg.Bar.PerformanceAudit) {
-		secTriggers, perfTriggers = DetectAuditSurfaces(changedPaths, diffText, AuditSurfaceOptions{
-			RepoSubpath:        repoSubpath,
-			IncludeSecurity:    cfg.Bar.SecurityAudit,
-			IncludePerformance: cfg.Bar.PerformanceAudit,
+	var auditEval AuditSurfaceEvaluation
+	if len(changedPaths) > 0 && (secAuditEnabled || perfAuditEnabled) {
+		caseInsensitive := runtime.GOOS == "windows"
+		if icRes, icErr := gitutil.RunGit(ctx, gitToplevel, "config", "--bool", "--get", "core.ignorecase"); icErr == nil && icRes.ExitCode == 0 {
+			caseInsensitive = strings.EqualFold(strings.TrimSpace(icRes.Stdout), "true")
+		}
+		auditEval = EvaluateAuditSurfaces(changedPaths, diffText, AuditSurfaceOptions{
+			RepoSubpath:           repoSubpath,
+			IncludeSecurity:       secAuditEnabled,
+			IncludePerformance:    perfAuditEnabled,
+			CaseInsensitivePaths:  caseInsensitive,
+			SecurityAuditMode:     cfg.Bar.EffectiveSecurityAuditMode(),
+			PerformanceAuditMode:  cfg.Bar.EffectivePerformanceAuditMode(),
+			SecurityAuditPaths:    cfg.Bar.SecurityAuditPaths,
+			PerformanceAuditPaths: cfg.Bar.PerformanceAuditPaths,
 		})
 	}
+	secTriggers := auditEval.SecurityTriggers
+	perfTriggers := auditEval.PerformanceTriggers
 
 	secFiles := make([]string, 0, len(secTriggers))
 	seenSec := make(map[string]bool, len(secTriggers))
@@ -1815,9 +1827,9 @@ func MatchSkillsFromDiff(
 	}
 
 	routing, err := MatchSkillsFromPaths(changedPaths, inventory, MatchFromPathsOptions{
-		SecuritySensitive:    len(secTriggers) > 0,
+		SecuritySensitive:    auditEval.SecurityAuditRequired,
 		SecurityFiles:        secFiles,
-		PerformanceSensitive: len(perfTriggers) > 0,
+		PerformanceSensitive: auditEval.PerformanceAuditRequired,
 		PerformanceFiles:     perfFiles,
 		IncludeCodeReview:    Bool(true),
 		IncludeGitWorkflow:   cfg.OrchestrationMode != "single-agent",

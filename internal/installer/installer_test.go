@@ -1573,4 +1573,119 @@ func TestCheckCanonicalRulesDuplicationStrictModesAndSymlinks(t *testing.T) {
 			t.Fatalf("live stewardkit repo expected 0 canonical_rules violations, got %+v", res)
 		}
 	})
+
+	t.Run("InitAuditModeHarmonizationSkipCanonicalRulesAndErrorRedaction", func(t *testing.T) {
+		home := t.TempDir()
+		// C1: InitRepo with SecurityAudit=false & PerformanceAudit=false writes harmonized *_audit_mode="off".
+		initRepo := t.TempDir()
+		prof := "standard"
+		f := false
+		initReport, err := installer.InitRepo(ctx, initRepo, installer.InitOptions{
+			Profile:          &prof,
+			Harnesses:        []string{"codex"},
+			SecurityAudit:    &f,
+			PerformanceAudit: &f,
+		})
+		if err != nil || !initReport.OK() {
+			t.Fatalf("InitRepo(--no-security-audit --no-performance-audit) = (%+v, %v)", initReport, err)
+		}
+		tomlBytes, err := os.ReadFile(filepath.Join(initRepo, config.ConfigFilename))
+		if err != nil {
+			t.Fatalf("read generated %s: %v", config.ConfigFilename, err)
+		}
+		tomlText := string(tomlBytes)
+		if !strings.Contains(tomlText, `security_audit = false`) || !strings.Contains(tomlText, `security_audit_mode = "off"`) || strings.Contains(tomlText, `security_audit_mode = "auto"`) {
+			t.Errorf("InitRepo wrote contradictory security_audit_mode:\n%s", tomlText)
+		}
+		if !strings.Contains(tomlText, `performance_audit = false`) || !strings.Contains(tomlText, `performance_audit_mode = "off"`) || strings.Contains(tomlText, `performance_audit_mode = "auto"`) {
+			t.Errorf("InitRepo wrote contradictory performance_audit_mode:\n%s", tomlText)
+		}
+
+		// P3: SyncRepo with SkipCanonicalRules=true skips CheckCanonicalRules (CanonicalRules == nil).
+		skipReport, err := installer.SyncRepo(ctx, initRepo, installer.SyncOptions{
+			Check:              true,
+			SkipCanonicalRules: true,
+		})
+		if err != nil || !skipReport.OK() || skipReport.CanonicalRules != nil {
+			t.Fatalf("SyncRepo(SkipCanonicalRules=true) expected nil CanonicalRules, got (%+v, %v)", skipReport, err)
+		}
+		fullReport, err := installer.SyncRepo(ctx, initRepo, installer.SyncOptions{Check: true})
+		if err != nil || !fullReport.OK() || fullReport.CanonicalRules == nil {
+			t.Fatalf("SyncRepo(SkipCanonicalRules=false) expected non-nil CanonicalRules, got (%+v, %v)", fullReport, err)
+		}
+
+		// SEC-2: CheckCanonicalRules redacts secrets in OS/root error messages.
+		secretTok := "ghp" + "_" + strings.Repeat("aB3d", 9)
+		notADir := filepath.Join(t.TempDir(), "repo-"+secretTok)
+		writeFile(t, notADir, "not-a-directory")
+		cfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Mode = config.ModeProject
+		_, cerr := installer.CheckCanonicalRules(ctx, notADir, installer.CanonicalRulesOptions{
+			Config:  cfg,
+			HomeDir: home,
+		})
+		if cerr == nil {
+			t.Fatal("CheckCanonicalRules(file-as-root) expected error, got nil")
+		}
+		if strings.Contains(cerr.Error(), secretTok) || !strings.Contains(cerr.Error(), "ghp_***REDACTED***") {
+			t.Errorf("CheckCanonicalRules error did not redact secret token: %q", cerr.Error())
+		}
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			unreadableDir := filepath.Join(t.TempDir(), "locked-"+secretTok)
+			if err := os.MkdirAll(unreadableDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(unreadableDir, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(unreadableDir, 0o700) })
+			_, openErr := installer.CheckCanonicalRules(ctx, unreadableDir, installer.CanonicalRulesOptions{
+				Config:  cfg,
+				HomeDir: home,
+			})
+			if openErr == nil {
+				t.Fatal("CheckCanonicalRules(chmod 0000 dir) expected error, got nil")
+			}
+			if strings.Contains(openErr.Error(), secretTok) || !strings.Contains(openErr.Error(), "ghp_***REDACTED***") {
+				t.Errorf("CheckCanonicalRules(os.OpenRoot) error did not redact secret token: %q", openErr.Error())
+			}
+		}
+
+		// SEC-2: validateExistingAncestorDirs redacts secret-bearing parent/target paths.
+		ancRepo := t.TempDir()
+		writeFile(t, filepath.Join(ancRepo, "AGENTS.md"), "# Canonical\n")
+		secretParent := "dir-" + secretTok
+		writeFile(t, filepath.Join(ancRepo, secretParent), "not-a-directory")
+		ancCfg := *cfg
+		ancCfg.AntigravityFile = secretParent + "/GEMINI.md"
+		_, ancErr := installer.CheckCanonicalRules(ctx, ancRepo, installer.CanonicalRulesOptions{
+			Config:  &ancCfg,
+			HomeDir: home,
+		})
+		if ancErr == nil {
+			t.Fatal("CheckCanonicalRules(non-dir ancestor) expected error, got nil")
+		}
+		if strings.Contains(ancErr.Error(), secretTok) || !strings.Contains(ancErr.Error(), "ghp_***REDACTED***") {
+			t.Errorf("validateExistingAncestorDirs(non-dir) error did not redact secret token: %q", ancErr.Error())
+		}
+		if runtime.GOOS != "windows" {
+			symAncRepo := t.TempDir()
+			writeFile(t, filepath.Join(symAncRepo, "AGENTS.md"), "# Canonical\n")
+			outsideDir := t.TempDir()
+			requireSymlink(t, outsideDir, filepath.Join(symAncRepo, secretParent))
+			_, symAncErr := installer.CheckCanonicalRules(ctx, symAncRepo, installer.CanonicalRulesOptions{
+				Config:  &ancCfg,
+				HomeDir: home,
+			})
+			if symAncErr == nil {
+				t.Fatal("CheckCanonicalRules(symlink ancestor) expected error, got nil")
+			}
+			if strings.Contains(symAncErr.Error(), secretTok) || !strings.Contains(symAncErr.Error(), "ghp_***REDACTED***") {
+				t.Errorf("validateExistingAncestorDirs(symlink) error did not redact secret token: %q", symAncErr.Error())
+			}
+		}
+	})
 }

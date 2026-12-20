@@ -144,7 +144,7 @@ func harnessRepoRuleCandidates(cfg *config.Config) []string {
 
 func readOptionalRuleFileInRoot(rootHandle *os.Root, root, relPath string) (content string, exists bool, err error) {
 	if _, err := fsutil.EnsureContained(root, relPath); err != nil {
-		return "", false, &config.ConfigError{Msg: err.Error(), Err: err}
+		return "", false, &config.ConfigError{Msg: prescreens.RedactSecretsInText(err.Error()), Err: err}
 	}
 	if err := validateExistingAncestorDirs(rootHandle, relPath); err != nil {
 		return "", false, err
@@ -166,7 +166,7 @@ func readOptionalRuleFileInRoot(rootHandle *os.Root, root, relPath string) (cont
 	}
 	text, rerr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relPath, relPath, MaxManagedFileBytes)
 	if rerr != nil {
-		return "", false, &config.ConfigError{Msg: rerr.Error(), Err: rerr}
+		return "", false, &config.ConfigError{Msg: prescreens.RedactSecretsInText(rerr.Error()), Err: rerr}
 	}
 	return text, true, nil
 }
@@ -179,40 +179,6 @@ func stripLeadingFrontmatter(text string) string {
 		return text[loc[1]:]
 	}
 	return text
-}
-
-func parseCodeFenceOpen(line string) (byte, int, bool) {
-	trimmed := strings.TrimLeft(line, " ")
-	if len(line)-len(trimmed) > 3 || len(trimmed) == 0 {
-		return 0, 0, false
-	}
-	ch := trimmed[0]
-	if ch != '`' && ch != '~' {
-		return 0, 0, false
-	}
-	run := 0
-	for run < len(trimmed) && trimmed[run] == ch {
-		run++
-	}
-	if run < 3 {
-		return 0, 0, false
-	}
-	if ch == '`' && strings.IndexByte(trimmed[run:], '`') >= 0 {
-		return 0, 0, false
-	}
-	return ch, run, true
-}
-
-func isCodeFenceClose(line string, fenceChar byte, fenceLen int) bool {
-	trimmed := strings.TrimLeft(line, " ")
-	if len(line)-len(trimmed) > 3 || len(trimmed) == 0 || trimmed[0] != fenceChar {
-		return false
-	}
-	run := 0
-	for run < len(trimmed) && trimmed[run] == fenceChar {
-		run++
-	}
-	return run >= fenceLen && strings.Trim(trimmed[run:], " \t") == ""
 }
 
 func stripHTMLCommentsFromLine(line string, inComment bool) (string, bool) {
@@ -288,7 +254,7 @@ func analyzeUnmanagedRules(rawText, relPath string) (unmanagedRuleAnalysis, erro
 
 	for _, rawLine := range strings.Split(stripped, "\n") {
 		if inFence {
-			if isCodeFenceClose(rawLine, fenceChar, fenceLen) {
+			if markers.IsCodeFenceClose(rawLine, fenceChar, fenceLen) {
 				inFence = false
 			}
 			if trimmed := strings.TrimSpace(rawLine); trimmed != "" {
@@ -297,7 +263,7 @@ func analyzeUnmanagedRules(rawText, relPath string) (unmanagedRuleAnalysis, erro
 			continue
 		}
 		if !inComment {
-			if ch, run, opened := parseCodeFenceOpen(rawLine); opened {
+			if ch, run, opened := markers.ParseCodeFenceOpen(rawLine); opened {
 				inFence = true
 				fenceChar = ch
 				fenceLen = run
@@ -405,7 +371,10 @@ func CheckCanonicalRules(ctx context.Context, repoRoot string, opts CanonicalRul
 
 	rootExists, err := dirExists(root)
 	if err != nil {
-		return nil, err
+		return nil, &config.ConfigError{
+			Msg: prescreens.RedactSecretsInText(err.Error()),
+			Err: err,
+		}
 	}
 	if !rootExists {
 		return &CanonicalRulesResult{
@@ -421,7 +390,7 @@ func CheckCanonicalRules(ctx context.Context, repoRoot string, opts CanonicalRul
 	rootHandle, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, &config.ConfigError{
-			Msg: fmt.Sprintf("unable to open repository root %s: %v", prescreens.RedactSecretsInText(root), err),
+			Msg: fmt.Sprintf("unable to open repository root %s: %s", prescreens.RedactSecretsInText(root), prescreens.RedactSecretsInText(err.Error())),
 			Err: err,
 		}
 	}

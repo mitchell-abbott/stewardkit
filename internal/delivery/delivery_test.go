@@ -3332,4 +3332,64 @@ func TestCheckDeliveryWave4AAheadFFOnlyAndEphemeralArtifacts(t *testing.T) {
 			t.Fatalf("expected real_cases_only PASS, got %+v", rcPass)
 		}
 	})
+
+	t.Run("C1_P2_performance_audit_mode_off_skips_perf_prescreen", func(t *testing.T) {
+		t.Parallel()
+		home, repo := setupDeliveryRepo(t, "direct-merge", "feat/perf-mode-delivery")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		cfg.Bar.PerformanceAudit = true
+		cfg.Bar.PerformanceAuditMode = "off"
+		cfg.Bar.RequireTestsDocParity = false
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatalf("config.WriteConfig(off): %v", err)
+		}
+		writeTestFile(t, filepath.Join(repo, "src", "hot.py"), "import re\n\ndef slow(items):\n    for x in items:\n        re.compile(x)\n")
+		runGitTest(t, repo, "add", ".stewardkit.toml", "src/hot.py")
+		runGitTest(t, repo, "commit", "-m", "add loop regex under performance_audit_mode off")
+
+		repOff, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(perf off): %v", err)
+		}
+		perfOff := checksByName(repOff.Checks)["perf_prescreen"]
+		if perfOff.Status != checks.StatusPass || !strings.Contains(strings.ToLower(perfOff.Detail), "skipped") {
+			t.Errorf("performance_audit_mode=off expected perf_prescreen PASS skipped, got %+v", perfOff)
+		}
+		for _, pf := range repOff.PrescreenFindings {
+			if pf.Category == "performance" {
+				t.Errorf("performance_audit_mode=off expected 0 performance findings, got %+v", pf)
+			}
+		}
+
+		// Switching to performance_audit_mode = "always" runs perf_prescreen and emits advisory WARN.
+		cfg.Bar.PerformanceAuditMode = "always"
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatalf("config.WriteConfig(always): %v", err)
+		}
+		runGitTest(t, repo, "add", ".stewardkit.toml")
+		runGitTest(t, repo, "commit", "-m", "switch performance_audit_mode to always")
+
+		repOn, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(perf always): %v", err)
+		}
+		perfOn := checksByName(repOn.Checks)["perf_prescreen"]
+		if perfOn.Status != checks.StatusWarn {
+			t.Errorf("performance_audit_mode=always expected perf_prescreen WARN, got %+v", perfOn)
+		}
+	})
 }

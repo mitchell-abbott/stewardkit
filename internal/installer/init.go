@@ -12,6 +12,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/scaffoldci"
 	"github.com/mitchell-abbott/stewardkit/internal/templates"
 )
@@ -81,19 +82,32 @@ func validateExistingAncestorDirs(rootHandle *os.Root, relPath string) error {
 				return nil
 			}
 			return &config.ConfigError{
-				Msg: fmt.Sprintf("unable to inspect parent path %s for %s: %v", cur, relPath, err),
+				Msg: fmt.Sprintf(
+					"unable to inspect parent path %s for %s: %s",
+					prescreens.RedactSecretsInText(cur),
+					prescreens.RedactSecretsInText(relPath),
+					prescreens.RedactSecretsInText(err.Error()),
+				),
 				Err: err,
 			}
 		}
 		if fsutil.IsInfoSymlinkOrJunction(info) {
 			return &config.ConfigError{
-				Msg: fmt.Sprintf("parent path %s for %s is a symlink or junction", cur, relPath),
+				Msg: fmt.Sprintf(
+					"parent path %s for %s is a symlink or junction",
+					prescreens.RedactSecretsInText(cur),
+					prescreens.RedactSecretsInText(relPath),
+				),
 				Err: fsutil.ErrSymlinkOrJunction,
 			}
 		}
 		if !info.IsDir() {
 			return &config.ConfigError{
-				Msg: fmt.Sprintf("parent path %s for %s exists and is not a directory", cur, relPath),
+				Msg: fmt.Sprintf(
+					"parent path %s for %s exists and is not a directory",
+					prescreens.RedactSecretsInText(cur),
+					prescreens.RedactSecretsInText(relPath),
+				),
 			}
 		}
 	}
@@ -199,6 +213,17 @@ func buildInitConfig(opts InitOptions) (*config.Config, error) {
 		testRoots = slices.Clone(opts.TestRoots)
 	}
 
+	secAudit := optOrDefault(opts.SecurityAudit, true)
+	secMode := config.DefaultAuditMode
+	if !secAudit {
+		secMode = "off"
+	}
+	perfAudit := optOrDefault(opts.PerformanceAudit, true)
+	perfMode := config.DefaultAuditMode
+	if !perfAudit {
+		perfMode = "off"
+	}
+
 	cfg := &config.Config{
 		SchemaVersion:                config.CurrentSchemaVersion,
 		Profile:                      base.Profile,
@@ -227,8 +252,10 @@ func buildInitConfig(opts InitOptions) (*config.Config, error) {
 			RealCasesOnly:         optOrDefault(opts.RealCasesOnly, base.Bar.RealCasesOnly),
 			NoTestFiguresInDocs:   base.Bar.NoTestFiguresInDocs,
 			RequireTestsDocParity: optOrDefault(opts.RequireTestsDocParity, base.Bar.RequireTestsDocParity),
-			SecurityAudit:         optOrDefault(opts.SecurityAudit, true),
-			PerformanceAudit:      optOrDefault(opts.PerformanceAudit, true),
+			SecurityAudit:         secAudit,
+			SecurityAuditMode:     secMode,
+			PerformanceAudit:      perfAudit,
+			PerformanceAuditMode:  perfMode,
 			ProtectedFiles:        []string{docsCfg.Intent},
 			ExemptReviewFiles:     exemptFiles,
 		},
@@ -353,7 +380,11 @@ func prevalidateInitTargets(
 	rootHandle, err := os.OpenRoot(root)
 	if err != nil {
 		return &config.ConfigError{
-			Msg: fmt.Sprintf("unable to open repository root %s: %v", root, err),
+			Msg: fmt.Sprintf(
+				"unable to open repository root %s: %s",
+				prescreens.RedactSecretsInText(root),
+				prescreens.RedactSecretsInText(err.Error()),
+			),
 			Err: err,
 		}
 	}

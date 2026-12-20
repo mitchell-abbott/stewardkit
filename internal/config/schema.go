@@ -609,6 +609,12 @@ func (b *BarConfig) Validate() error {
 			`bar.performance_audit = false conflicts with bar.performance_audit_mode = "always" (set bar.performance_audit = true or omit it when using "always")`,
 		)
 	}
+	if !b.SecurityAudit && secMode == "auto" {
+		secMode = "off"
+	}
+	if !b.PerformanceAudit && perfMode == "auto" {
+		perfMode = "off"
+	}
 	secPaths, err := validateAuditPathGlobs(b.SecurityAuditPaths, "bar.security_audit_paths")
 	if err != nil {
 		return err

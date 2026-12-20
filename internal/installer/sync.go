@@ -21,12 +21,13 @@ import (
 
 // SyncOptions controls SyncRepo behavior.
 type SyncOptions struct {
-	Check             bool
-	DryRun            bool
-	Config            *config.Config
-	BackfillHarnesses bool
-	BackfillConfig    bool
-	StrictCanonical   bool
+	Check              bool
+	DryRun             bool
+	Config             *config.Config
+	BackfillHarnesses  bool
+	BackfillConfig     bool
+	StrictCanonical    bool
+	SkipCanonicalRules bool
 }
 
 // UninstallRepoOptions controls UninstallRepo behavior.
@@ -434,7 +435,7 @@ func SyncRepo(ctx context.Context, repoRoot string, opts SyncOptions) (*SyncRepo
 		})
 	}
 
-	if rootExists && cfg != nil && cfg.Mode == config.ModeProject && len(report.Errors) == 0 {
+	if !opts.SkipCanonicalRules && rootExists && cfg != nil && cfg.Mode == config.ModeProject && len(report.Errors) == 0 {
 		canonRes, cerr := CheckCanonicalRules(ctx, root, CanonicalRulesOptions{
 			StrictCanonical: opts.StrictCanonical,
 			Config:          cfg,
@@ -462,8 +463,9 @@ func CheckSyncDrift(ctx context.Context, repoRoot string, cfg *config.Config) ([
 		return nil, nil
 	}
 	report, err := SyncRepo(ctx, repoRoot, SyncOptions{
-		Check:  true,
-		Config: cfg,
+		Check:              true,
+		Config:             cfg,
+		SkipCanonicalRules: true,
 	})
 	if err != nil {
 		return nil, []string{

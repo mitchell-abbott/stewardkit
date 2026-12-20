@@ -1559,8 +1559,9 @@ func checkRepoSyncInternal(
 	}
 
 	report, err := installer.SyncRepo(ctx, repoRoot, installer.SyncOptions{
-		Check:  true,
-		Config: loadedCfg,
+		Check:              true,
+		Config:             loadedCfg,
+		SkipCanonicalRules: true,
 	})
 	if err != nil {
 		return checks.CheckResult{

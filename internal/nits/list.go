@@ -281,16 +281,8 @@ func ListNits(ctx context.Context, repo string, opts ListNitsOptions) (*NitsList
 		if cfg.Projectless.StateMode == "chat" {
 			return res, nil
 		}
-		resolveOpts := config.ResolveOptions{HomeDir: opts.HomeDir}
-		stateBase, err := config.ExternalStateBase(resolveOpts)
-		if err != nil {
-			return nil, err
-		}
-		extRoot, err := config.ExternalStateDir(root, resolveOpts)
-		if err != nil {
-			return nil, err
-		}
-		absDir, err = AssertContainedMaybeUncreated(filepath.Join(extRoot, "nits"), extRoot, stateBase)
+		var stateBase string
+		absDir, _, stateBase, err = resolveExternalNitsDir(root, config.ResolveOptions{HomeDir: opts.HomeDir})
 		if err != nil {
 			return nil, err
 		}

@@ -993,8 +993,9 @@ func enrichBaselineChunksAndAudits(
 	liveCtx *skills.RepoContextPacket,
 	opts BaselineOptions,
 ) (baselineEnrichedChunks, error) {
-	securityAuditEnabled := cfg.Bar.EffectiveSecurityAuditEnabled() || opts.ForceSecurityAudit
-	performanceAuditEnabled := cfg.Bar.EffectivePerformanceAuditEnabled() || opts.ForcePerformanceAudit
+	hasChunks := len(rawChunks) > 0
+	securityAuditEnabled := cfg.Bar.EffectiveSecurityAuditEnabled() || (opts.ForceSecurityAudit && hasChunks)
+	performanceAuditEnabled := cfg.Bar.EffectivePerformanceAuditEnabled() || (opts.ForcePerformanceAudit && hasChunks)
 
 	chunks := make([]BaselineChunk, 0, len(rawChunks))
 	routingCache := skills.NewRoutingCache()
@@ -1075,8 +1076,8 @@ func enrichBaselineChunksAndAudits(
 		})
 	}
 
-	overallSecurityRequired := opts.ForceSecurityAudit
-	overallPerformanceRequired := opts.ForcePerformanceAudit
+	overallSecurityRequired := false
+	overallPerformanceRequired := false
 	var allBaselinePerfTriggers []skills.PerformanceTrigger
 	for _, c := range chunks {
 		if c.SecurityAuditRequired {

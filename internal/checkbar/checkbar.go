@@ -5074,7 +5074,7 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 			return nil, gerr
 		}
 		if gitInputs != nil {
-			enablePerf := cfg.Bar.PerformanceAudit && !opts.SkipAdvisoryPrescreens
+			enablePerf := cfg.Bar.EffectivePerformanceAuditEnabled() && !opts.SkipAdvisoryPrescreens
 			enableDedup := cfg.Simplify.DedupPrescreen && !opts.SkipAdvisoryPrescreens
 			psReport := prescreens.RunStaticPrescreens(root, prescreens.Options{
 				DiffText:               gitInputs.diffText,

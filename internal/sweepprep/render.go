@@ -13,6 +13,11 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
+const (
+	disabledSecurityAuditMD    = "disabled (`bar.security_audit_mode = \"off\"` / `bar.security_audit = false`)"
+	disabledPerformanceAuditMD = "disabled (`bar.performance_audit_mode = \"off\"` / `bar.performance_audit = false`)"
+)
+
 func isInlineUnicodeControl(r rune) bool {
 	switch r {
 	case 0x061C, // ARABIC LETTER MARK
@@ -792,7 +797,7 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 
 	lines = append(lines, "", "## Security Audit Trigger", "")
 	if !in.SecurityAuditEnabled {
-		lines = append(lines, "**Security Audit Required:** disabled (`bar.security_audit = false`)")
+		lines = append(lines, "**Security Audit Required:** "+disabledSecurityAuditMD)
 	} else if in.SecurityAuditRequired && len(in.SecurityTriggers) > 0 {
 		lines = append(lines,
 			fmt.Sprintf("**Security Audit Required:** yes (%d trigger(s) detected)", len(in.SecurityTriggers)),
@@ -815,7 +820,7 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 
 	lines = append(lines, "", "## Performance Audit Trigger", "")
 	if !in.PerformanceAuditEnabled {
-		lines = append(lines, "**Performance Audit Required:** disabled (`bar.performance_audit = false`)")
+		lines = append(lines, "**Performance Audit Required:** "+disabledPerformanceAuditMD)
 	} else if in.PerformanceAuditRequired && len(in.PerformanceTriggers) > 0 {
 		lines = append(lines,
 			fmt.Sprintf("**Performance Audit Required:** yes (%d trigger(s) detected)", len(in.PerformanceTriggers)),
@@ -1108,13 +1113,13 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 	}
 	secLabel := "no"
 	if !in.SecurityAuditEnabled {
-		secLabel = "disabled (`bar.security_audit = false`)"
+		secLabel = disabledSecurityAuditMD
 	} else if in.SecurityAuditRequired {
 		secLabel = "yes"
 	}
 	perfLabel := "no"
 	if !in.PerformanceAuditEnabled {
-		perfLabel = "disabled (`bar.performance_audit = false`)"
+		perfLabel = disabledPerformanceAuditMD
 	} else if in.PerformanceAuditRequired {
 		perfLabel = "yes"
 	}
@@ -1184,7 +1189,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 
 	lines = append(lines, "", "## Security Audit Trigger", "")
 	if !in.SecurityAuditEnabled {
-		lines = append(lines, "**Security Audit Required:** disabled (`bar.security_audit = false`)")
+		lines = append(lines, "**Security Audit Required:** "+disabledSecurityAuditMD)
 	} else if in.SecurityAuditRequired {
 		var secChunks []string
 		secTriggerCount := 0
@@ -1205,7 +1210,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 
 	lines = append(lines, "", "## Performance Audit Trigger", "")
 	if !in.PerformanceAuditEnabled {
-		lines = append(lines, "**Performance Audit Required:** disabled (`bar.performance_audit = false`)")
+		lines = append(lines, "**Performance Audit Required:** "+disabledPerformanceAuditMD)
 	} else if in.PerformanceAuditRequired {
 		var perfChunks []string
 		var allPerfTriggers []skills.PerformanceTrigger
@@ -1302,13 +1307,13 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 			safeSub := prescreens.RedactSecretsInText(chunk.Subsystem)
 			chSecLabel := "no"
 			if !in.SecurityAuditEnabled {
-				chSecLabel = "disabled (`bar.security_audit = false`)"
+				chSecLabel = disabledSecurityAuditMD
 			} else if chunk.SecurityAuditRequired {
 				chSecLabel = "yes"
 			}
 			chPerfLabel := "no"
 			if !in.PerformanceAuditEnabled {
-				chPerfLabel = "disabled (`bar.performance_audit = false`)"
+				chPerfLabel = disabledPerformanceAuditMD
 			} else if chunk.PerformanceAuditRequired {
 				chPerfLabel = "yes"
 			}
@@ -1584,7 +1589,7 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 
 	lines = append(lines, "", "## Security Audit Trigger", "")
 	if !in.SecurityAuditEnabled {
-		lines = append(lines, "**Security Audit Required:** disabled (`bar.security_audit = false`)")
+		lines = append(lines, "**Security Audit Required:** "+disabledSecurityAuditMD)
 	} else if in.SecurityAuditRequired && len(in.SecurityTriggers) > 0 {
 		lines = append(lines,
 			fmt.Sprintf("**Security Audit Required:** yes (%d trigger(s) detected)", len(in.SecurityTriggers)),
@@ -1607,7 +1612,7 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 
 	lines = append(lines, "", "## Performance Audit Trigger", "")
 	if !in.PerformanceAuditEnabled {
-		lines = append(lines, "**Performance Audit Required:** disabled (`bar.performance_audit = false`)")
+		lines = append(lines, "**Performance Audit Required:** "+disabledPerformanceAuditMD)
 	} else if in.PerformanceAuditRequired && len(in.PerformanceTriggers) > 0 {
 		lines = append(lines,
 			fmt.Sprintf("**Performance Audit Required:** yes (%d trigger(s) detected)", len(in.PerformanceTriggers)),

@@ -940,6 +940,86 @@ func TestMatchSkillsFromDiffEndToEndAndAuditToggles(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "invalid base ref") {
 		t.Fatalf("expected invalid base ref error, got %v", err)
 	}
+
+	// 5. GATE-13: MatchSkillsFromDiff honors security_audit_mode ("always"/"off"),
+	// security_audit_paths, and performance_audit_paths.
+	t.Run("gate13_audit_modes_and_paths", func(t *testing.T) {
+		writeSkillFile := func(t *testing.T, p, content string) {
+			t.Helper()
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", filepath.Dir(p), err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+		}
+		gRepo := t.TempDir()
+		initGitRepo(t, gRepo)
+		writeSkillFile(t, filepath.Join(gRepo, "pkg", "hello.go"), "package pkg\n\nfunc Hello() string { return \"a\" }\n")
+		runGitCmd(t, gRepo, "add", "-A")
+		runGitCmd(t, gRepo, "commit", "-m", "init")
+		runGitCmd(t, gRepo, "checkout", "-b", "feat/gate13-routing")
+		writeSkillFile(t, filepath.Join(gRepo, "pkg", "hello.go"), "package pkg\n\nfunc Hello() string { return \"b\" }\n")
+		runGitCmd(t, gRepo, "add", "-A")
+		runGitCmd(t, gRepo, "commit", "-m", "benign edit")
+
+		writeBarTOML := func(barBody string) {
+			t.Helper()
+			writeSkillFile(t, filepath.Join(gRepo, ".stewardkit.toml"),
+				"[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"subagents\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n[stewardkit.bar]\n"+barBody,
+			)
+		}
+		hasDomain := func(r DiffSkillRouting, name string) bool {
+			for _, d := range r.Domains {
+				if d.Domain == name {
+					return true
+				}
+			}
+			return false
+		}
+
+		// security_audit_mode = "always" binds security-audit on benign diff.
+		writeBarTOML("security_audit_mode = \"always\"\nperformance_audit_mode = \"auto\"\n")
+		_, rAlways, _, err := MatchSkillsFromDiff(context.Background(), gRepo, MatchFromDiffOptions{
+			HomeDir:            home,
+			IncludeWorkingTree: Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsFromDiff(always): %v", err)
+		}
+		if !hasDomain(rAlways, "security-audit") {
+			t.Errorf("expected security-audit domain under security_audit_mode=always, got %+v", rAlways.Domains)
+		}
+
+		// security_audit_paths & performance_audit_paths bind their domains on matching paths.
+		writeBarTOML("security_audit_mode = \"auto\"\nperformance_audit_mode = \"auto\"\nsecurity_audit_paths = [\"pkg/hello.go\"]\nperformance_audit_paths = [\"pkg/*.go\"]\n")
+		_, rPaths, _, err := MatchSkillsFromDiff(context.Background(), gRepo, MatchFromDiffOptions{
+			HomeDir:            home,
+			IncludeWorkingTree: Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsFromDiff(audit_paths): %v", err)
+		}
+		if !hasDomain(rPaths, "security-audit") || !hasDomain(rPaths, "performance-audit") {
+			t.Errorf("expected security-audit and performance-audit from configured paths, got %+v", rPaths.Domains)
+		}
+
+		// security_audit_mode = "off" suppresses security-audit even when a security path is configured/changed.
+		writeSkillFile(t, filepath.Join(gRepo, "pkg", "auth_token.go"), "package pkg\n\nfunc Verify() bool { return true }\n")
+		runGitCmd(t, gRepo, "add", "pkg/auth_token.go")
+		runGitCmd(t, gRepo, "commit", "-m", "add auth file")
+		writeBarTOML("security_audit_mode = \"off\"\nperformance_audit_mode = \"off\"\nsecurity_audit_paths = [\"pkg/**\"]\n")
+		_, rOff, _, err := MatchSkillsFromDiff(context.Background(), gRepo, MatchFromDiffOptions{
+			HomeDir:            home,
+			IncludeWorkingTree: Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsFromDiff(off): %v", err)
+		}
+		if hasDomain(rOff, "security-audit") || hasDomain(rOff, "performance-audit") {
+			t.Errorf("mode=off must suppress audit domains, got %+v", rOff.Domains)
+		}
+	})
 }
 
 func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
@@ -1456,6 +1536,53 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 		if hits := DetectSecuritySurfaces(nil, binDiff, ""); len(hits) != 0 {
 			t.Errorf("binary patch falsely triggered: %+v", hits)
 		}
+
+		// 5. SEC-3: Renaming a code file to .md while deleting a safety guard still fires
+		// removed_safety_guard attributed to the source .go path.
+		renameToMDDiff := strings.Join([]string{
+			"diff --git a/internal/store/guard.go b/docs/guard.md",
+			"similarity index 70%",
+			"rename from internal/store/guard.go",
+			"rename to docs/guard.md",
+			"--- a/internal/store/guard.go",
+			"+++ b/docs/guard.md",
+			"@@ -1,3 +1,2 @@",
+			"-package store",
+			"-_, _ = os.OpenRoot(dir)",
+			"+# Guard docs",
+		}, "\n") + "\n"
+		renameHits := DetectSecuritySurfaces(nil, renameToMDDiff, "")
+		foundRenameGuard := false
+		for _, h := range renameHits {
+			if h.Category == "removed_safety_guard" && h.Path == "internal/store/guard.go" {
+				foundRenameGuard = true
+				break
+			}
+		}
+		if !foundRenameGuard {
+			t.Errorf("code-to-.md rename deleting os.OpenRoot missed removed_safety_guard attributed to internal/store/guard.go: %+v", renameHits)
+		}
+
+		// 6. P1: Linear-time bounded-work verification on a 64 KiB+ deleted-line diff payload.
+		var largeBuf strings.Builder
+		largeBuf.WriteString("diff --git a/pkg/large.go b/pkg/large.go\n--- a/pkg/large.go\n+++ b/pkg/large.go\n@@ -1,1000 +1,1 @@\n")
+		for i := 0; i < 900; i++ {
+			largeBuf.WriteString("-var benign_snake_case_identifier_value = \"padding_segment_alpha_beta_gamma_delta\"\n")
+		}
+		largeBuf.WriteString("-_, _ = os.OpenRoot(rootDir)\n")
+		largeBuf.WriteString("+return nil\n")
+		if largeBuf.Len() < 64*1024 {
+			t.Fatalf("expected >64KiB deleted-line fixture, got %d bytes", largeBuf.Len())
+		}
+		start := time.Now()
+		largeHits := DetectSecuritySurfaces(nil, largeBuf.String(), "")
+		elapsed := time.Since(start)
+		if len(largeHits) == 0 || largeHits[0].Category != "removed_safety_guard" {
+			t.Fatalf("64KiB+ deleted-line payload missed removed_safety_guard: %+v", largeHits)
+		}
+		if elapsed > 2*time.Second {
+			t.Errorf("64KiB+ deleted-line scan took %v (expected linear-time <<2s)", elapsed)
+		}
 	})
 
 	t.Run("configured_audit_paths_and_globs", func(t *testing.T) {
@@ -1546,8 +1673,22 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			t.Errorf("off mode must disable both audits: %+v", offEval)
 		}
 
-		// ForceSecurityAudit / ForcePerformanceAudit overrides even mode="off" and empty diff/paths!
-		forceEval := EvaluateAuditSurfaces(nil, "", AuditSurfaceOptions{
+		// C2 (Option A): empty diff yields Required=false and 0 triggers even when Force* is true.
+		emptyForceEval := EvaluateAuditSurfaces(nil, "", AuditSurfaceOptions{
+			IncludeSecurity:       false,
+			IncludePerformance:    false,
+			SecurityAuditMode:     "off",
+			PerformanceAuditMode:  "off",
+			ForceSecurityAudit:    true,
+			ForcePerformanceAudit: true,
+		})
+		if !emptyForceEval.SecurityAuditEnabled || emptyForceEval.SecurityAuditRequired || len(emptyForceEval.SecurityTriggers) != 0 ||
+			!emptyForceEval.PerformanceAuditEnabled || emptyForceEval.PerformanceAuditRequired || len(emptyForceEval.PerformanceTriggers) != 0 {
+			t.Fatalf("empty diff must yield Required=false and 0 triggers even with Force* flags: %+v", emptyForceEval)
+		}
+
+		// C2 + C5: non-empty benign diff with Force* overrides mode="off" and cites exact CLI flag names.
+		forceEval := EvaluateAuditSurfaces(neutralPaths, neutralDiff, AuditSurfaceOptions{
 			IncludeSecurity:       false,
 			IncludePerformance:    false,
 			SecurityAuditMode:     "off",
@@ -1557,13 +1698,19 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 		})
 		if !forceEval.SecurityAuditEnabled || !forceEval.SecurityAuditRequired ||
 			!forceEval.PerformanceAuditEnabled || !forceEval.PerformanceAuditRequired {
-			t.Fatalf("force flags must override off mode and empty diff: %+v", forceEval)
+			t.Fatalf("force flags must override off mode on non-empty benign diff: %+v", forceEval)
 		}
-		if len(forceEval.SecurityTriggers) != 1 || forceEval.SecurityTriggers[0].Category != "forced_by_cli" {
-			t.Errorf("expected forced_by_cli security trigger, got %+v", forceEval.SecurityTriggers)
+		if len(forceEval.SecurityTriggers) != 1 ||
+			forceEval.SecurityTriggers[0].Category != "forced_by_cli" ||
+			len(forceEval.SecurityTriggers[0].Reasons) != 1 ||
+			!strings.Contains(forceEval.SecurityTriggers[0].Reasons[0], "--force-security-audit") {
+			t.Errorf("expected forced_by_cli citing --force-security-audit, got %+v", forceEval.SecurityTriggers)
 		}
-		if len(forceEval.PerformanceTriggers) != 1 || forceEval.PerformanceTriggers[0].Category != "forced_by_cli" {
-			t.Errorf("expected forced_by_cli performance trigger, got %+v", forceEval.PerformanceTriggers)
+		if len(forceEval.PerformanceTriggers) != 1 ||
+			forceEval.PerformanceTriggers[0].Category != "forced_by_cli" ||
+			len(forceEval.PerformanceTriggers[0].Reasons) != 1 ||
+			!strings.Contains(forceEval.PerformanceTriggers[0].Reasons[0], "--force-performance-audit") {
+			t.Errorf("expected forced_by_cli citing --force-performance-audit, got %+v", forceEval.PerformanceTriggers)
 		}
 
 		// Verify AuditSurfaceEvaluation JSON marshaling produces non-nil arrays and no HTML escaping.

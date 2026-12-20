@@ -1500,6 +1500,9 @@ func TestCheckRepoSyncCheckTestsParityCheckDocReadersAndNitsHygiene(t *testing.T
 		if cr := findCheck(t, repWarn.Checks, "canonical_rules"); cr.Status != checks.StatusWarn || !strings.Contains(cr.Detail, "CLAUDE.md") {
 			t.Errorf("duplicate heading canonical_rules = %+v, want WARN citing CLAUDE.md", cr)
 		}
+		if rs := findCheck(t, repWarn.Checks, "repo_sync"); strings.Contains(strings.ToLower(rs.Detail), "canonical") {
+			t.Errorf("repo_sync should skip redundant canonical_rules scan, got %+v", rs)
+		}
 
 		// 3. Symlinked secondary rule file fails closed with StatusFail (skip on Windows if symlinks unavailable).
 		if runtime.GOOS != "windows" {
