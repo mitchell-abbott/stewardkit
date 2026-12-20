@@ -1359,4 +1359,169 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("R8PerfAndFallbackEnvHardening", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		subagentCfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		opts := GuardOptions{HomeDir: home, Env: env, Config: subagentCfg}
+
+		// PERF-R8-1 & PERF-R8-2: assignment prefix amplification and repeated brace
+		// transient allocations must fail closed with shell_parse_limit well under 2s.
+		perfCases := []struct {
+			name string
+			cmd  string
+		}{
+			{
+				name: "perf_r8_1_huge_array_assign_prefix",
+				cmd:  strings.Repeat("A", 950000) + "=(" + strings.Repeat("a ", 10900) + ")",
+			},
+			{
+				name: "perf_r8_1_git_config_key_array_prefix",
+				cmd:  "GIT_CONFIG_KEY_" + strings.Repeat("0", 64000) + "=(" + strings.Repeat("a ", 512) + ")",
+			},
+			{
+				name: "perf_r8_1_export_scalar_brace_prefix",
+				cmd:  "export " + strings.Repeat("A", 950000) + "={1..64}",
+			},
+			{
+				name: "perf_r8_2_transient_brace_suffix_churn",
+				cmd:  "echo {1..64}" + strings.Repeat("x", 32000) + strings.Repeat("y{a..a}", 63),
+			},
+			{
+				name: "folded_nit_excessive_brace_dots",
+				cmd:  "echo {a" + strings.Repeat("..", 70) + "}",
+			},
+		}
+		for _, tc := range perfCases {
+			payload := mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": tc.cmd},
+			})
+			start := time.Now()
+			dec, err := EvaluateGuard(ctx, repo, payload, opts)
+			elapsed := time.Since(start)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
+				t.Errorf("%s = (%+v, %v), want deny/shell_parse_limit", tc.name, dec, err)
+			}
+			if elapsed > 2*time.Second {
+				t.Errorf("%s took %s (expected < 2s)", tc.name, elapsed)
+			}
+		}
+
+		// R8-SEC-1 (env -S in-place token splicing), R8-SEC-2 (fallback heredoc &
+		// double-quoted `${` deferred fail-closed), R8-SEC-3 (fallback line
+		// continuations), and folded fallback `}` brace nit.
+		denyCases := []struct {
+			cmd      string
+			wantRule string
+		}{
+			// R8-SEC-1
+			{`env -S "git" push --force`, "force_push"},
+			{`env -S "git push" --force`, "force_push"},
+			{`env --split-string=git push --force`, "force_push"},
+			{`env -S "-i" -S "git" push --force`, "force_push"},
+			{`env -S "-S" "git" push --force`, "force_push"},
+			{`env -S "git #comment" push --force`, "force_push"},
+			{`env -S "git push -o ;" --force`, "force_push"},
+			{`env -S 'git\_push' --force`, "force_push"},
+			{`env -S 'git\cignored' push --force`, "force_push"},
+			{`env -S "sh -c" "git push --force"`, "force_push"},
+			{`env -Sgit commit --no-verify -m msg`, "git_hook_bypass"},
+			{`env -S "git" add .env`, "blocked_staged_globs"},
+			{`env -S "git -c" core.hooksPath=/dev/null commit -m msg`, "git_hook_bypass"},
+			{`env -S "git 'unclosed" push --force`, "shell_parse_limit"},
+			{`env -S "FOO='a\\' git" push --force`, "shell_parse_limit"},
+			{`env -S $'sh -c "echo \\\' # \\\'; git push --force"'`, "force_push"},
+			{`env -S "sh -c \"echo \\' # \\'; git push --force\""`, "force_push"},
+			{`env -S '"git\c"' push --force`, "shell_parse_limit"},
+			// R8-SEC-2
+			{"zsh -c \"() { :; }\ncat <<'EOF'\n'\nEOF\ngit push --force\n# '\"", "shell_parse_limit"},
+			{`zsh -c '() { :; }; echo "${a:-"'\''"}"; git push --force; # '\'''`, "shell_parse_limit"},
+			{`<< EOF git push --force`, "force_push"},
+			{`<<- EOF git push --force`, "force_push"},
+			{`<<- EOF git commit --no-verify -m x`, "git_hook_bypass"},
+			// R8-SEC-3 (including multi-byte lookaheads split by `\<LF>` / `\<CRLF>`)
+			{`zsh -c $'() { :; }\ngit push --\\\nforce'`, "force_push"},
+			{`zsh -c $'() { :; }\ngit push --\\\r\nforce'`, "force_push"},
+			{`zsh -c $'() { :; }\ngit push "--\\\nforce"'`, "force_push"},
+			{`zsh -c $'() { :; }\ngit push "--\\\r\nforce"'`, "force_push"},
+			{`zsh -c $'() { :; }\ngi\\\nt commit --no-\\\nverify -m x'`, "git_hook_bypass"},
+			{`zsh -c $'() { :; }\ngit add .e\\\nnv'`, "blocked_staged_globs"},
+			{`zsh -c $'() { :; }; echo "$\\\n{a:-"\'"}"; git push --force; # \''`, "shell_parse_limit"},
+			{`zsh -c $'() { :; }; echo "$\\\n(git push --force)"'`, "force_push"},
+			{`zsh -c $'() { :; }\ncat <\\\n<\'EOF\'\n\'\nEOF\ngit push --force\n# \''`, "shell_parse_limit"},
+			{`zsh -c $'() { :; }\n{\\\n git push --force; }'`, "force_push"},
+			{`zsh -c $'() { :; }\ncat <\\\n(git push --force)'`, "force_push"},
+			{`zsh -c $'() { :; }\nfalse |\\\n| git push --force'`, "force_push"},
+			{`zsh -c $'() { :; }\n$\\\n\'git\' push --force'`, "force_push"},
+			// Folded fallback `}` nit
+			{`git add :(literal)safe.txt && git push {origin},--force}`, "force_push"},
+		}
+		for _, tc := range denyCases {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("R8 cmd %q = (%+v, %v), want deny/%s", tc.cmd, dec, err, tc.wantRule)
+			}
+		}
+
+		// O(N) linear-time stress tests for long `\<LF>` runs after `$` and `<` lookaheads.
+		longCont := strings.Repeat("\\\n", 100000)
+		for _, tc := range []struct {
+			name string
+			cmd  string
+		}{
+			{
+				name: "linear_dollar_100k_continuations",
+				cmd:  "zsh -c '() { :; }\necho $" + longCont + "x; git push --force'",
+			},
+			{
+				name: "linear_redir_100k_continuations",
+				cmd:  "zsh -c '() { :; }\ncat <" + longCont + "/dev/null; git push --force'",
+			},
+		} {
+			payload := mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": tc.cmd},
+			})
+			start := time.Now()
+			dec, err := EvaluateGuard(ctx, repo, payload, opts)
+			elapsed := time.Since(start)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "force_push" {
+				t.Errorf("%s = (%+v, %v), want deny/force_push", tc.name, dec, err)
+			}
+			if elapsed > 2*time.Second {
+				t.Errorf("%s took %s (expected < 2s)", tc.name, elapsed)
+			}
+		}
+
+		// Benign controls (env -S, valid Bash heredoc & "${a:-"x"}", fallback here-string, single-quoted \<LF>).
+		allowCases := []string{
+			`env -S "git" status`,
+			`env -S "git commit -m 'hello #world'"`,
+			"cat <<'EOF'\n'\nEOF\ngit status",
+			`echo "${a:-"x"}"; git status`,
+			`zsh -c '() { :; }; cat <<< "hello"; git status'`,
+			`zsh -c $'() { :; }\ngit commit -m \'hello\\\nworld\''`,
+		}
+		for _, cmd := range allowCases {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("benign R8 cmd %q = (%+v, %v), want allow", cmd, dec, err)
+			}
+		}
+	})
 }
