@@ -160,13 +160,13 @@ func RecordPendingReceipt(
 	baseRef = strings.TrimSpace(baseRef)
 	if baseRef != "" {
 		if err := gitutil.ValidateGitRef(baseRef); err != nil {
-			return "", wrapReceiptError(err, "invalid base_ref: %v", err)
+			return "", wrapReceiptError(err, "invalid base_ref: %s", prescreens.RedactSecretsInText(err.Error()))
 		}
 	}
 	headSHA = strings.TrimSpace(headSHA)
 	if headSHA != "" {
 		if err := gitutil.ValidateGitRef(headSHA); err != nil {
-			return "", wrapReceiptError(err, "invalid head_sha: %v", err)
+			return "", wrapReceiptError(err, "invalid head_sha: %s", prescreens.RedactSecretsInText(err.Error()))
 		}
 	}
 	cleanRequired, err := normalizeRequiredPasses(requiredPasses, zeroChangeExit)
@@ -174,7 +174,11 @@ func RecordPendingReceipt(
 		return "", err
 	}
 
-	loc, err := resolveStoreLocation(repoRoot, resolveOpts)
+	mode := ""
+	if cfg != nil {
+		mode = cfg.Mode
+	}
+	loc, _, err := resolveStoreLocationForMode(repoRoot, mode, resolveOpts)
 	if err != nil {
 		return "", err
 	}
@@ -265,12 +269,12 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 		}
 	}
 
-	resolvedBase, resolvedHead, treeHash, _, err := computeLiveGitHash(ctx, repoRoot, opts.BaseRef, "", cfg)
+	loc, storeRepo, err := resolveStoreLocationForMode(repoRoot, cfg.Mode, resolveOpts)
 	if err != nil {
 		return nil, err
 	}
 
-	loc, err := resolveStoreLocation(repoRoot, resolveOpts)
+	resolvedBase, resolvedHead, treeHash, _, err := computeLiveGitHash(ctx, storeRepo, opts.BaseRef, "", cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -392,6 +396,11 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 		}, nil
 	}
 
+	loc, storeRepo, err := resolveStoreLocationForMode(repoRoot, cfg.Mode, resolveOpts)
+	if err != nil {
+		return nil, err
+	}
+
 	var (
 		resolvedBase   string
 		resolvedHead   string
@@ -401,7 +410,7 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 	if opts.PreResolvedGit != nil {
 		resolvedBase, resolvedHead, treeHash, zeroChangeExit, err = computePreResolvedGitHash(ctx, opts.PreResolvedGit, opts.BaseRef, cfg)
 	} else {
-		resolvedBase, resolvedHead, treeHash, zeroChangeExit, err = computeLiveGitHash(ctx, repoRoot, opts.BaseRef, opts.HeadRef, cfg)
+		resolvedBase, resolvedHead, treeHash, zeroChangeExit, err = computeLiveGitHash(ctx, storeRepo, opts.BaseRef, opts.HeadRef, cfg)
 	}
 	if err != nil {
 		if errors.Is(err, gitutil.ErrNotGitRepo) && cfg.Mode == config.ModeGlobal {
@@ -433,11 +442,6 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 			FailedPasses:         []string{},
 			Issues:               []string{},
 		}, nil
-	}
-
-	loc, err := resolveStoreLocation(repoRoot, resolveOpts)
-	if err != nil {
-		return nil, err
 	}
 
 	rec, receiptPath, found, err := readReceiptFromStore(loc, treeHash)
@@ -610,17 +614,17 @@ func VerifyPreCommitFixVerify(ctx context.Context, repoRoot string, opts VerifyO
 		return false, "excluded by user config (projectless.exclude_paths)", nil
 	}
 
-	var treeHash string
-	if opts.PreResolvedGit != nil {
-		_, _, treeHash, _, err = computePreResolvedGitHash(ctx, opts.PreResolvedGit, opts.BaseRef, cfg)
-	} else {
-		_, _, treeHash, _, err = computeLiveGitHash(ctx, repoRoot, opts.BaseRef, opts.HeadRef, cfg)
-	}
+	loc, storeRepo, err := resolveStoreLocationForMode(repoRoot, cfg.Mode, resolveOpts)
 	if err != nil {
 		return false, "", err
 	}
 
-	loc, err := resolveStoreLocation(repoRoot, resolveOpts)
+	var treeHash string
+	if opts.PreResolvedGit != nil {
+		_, _, treeHash, _, err = computePreResolvedGitHash(ctx, opts.PreResolvedGit, opts.BaseRef, cfg)
+	} else {
+		_, _, treeHash, _, err = computeLiveGitHash(ctx, storeRepo, opts.BaseRef, opts.HeadRef, cfg)
+	}
 	if err != nil {
 		return false, "", err
 	}

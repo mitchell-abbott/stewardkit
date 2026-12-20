@@ -174,6 +174,9 @@ func computePreResolvedGitHash(
 	if err != nil {
 		return "", "", "", false, err
 	}
+	if cfg != nil && cfg.Mode == config.ModeGlobal {
+		repoSubpath = ""
+	}
 
 	return computeNonExemptTreeHashFromGit(ctx, gitToplevel, repoSubpath, effectiveBase, diffBase, headSHA, caseInsensitive, cfg)
 }
@@ -207,6 +210,9 @@ func computeLiveGitHash(
 		return "", "", "", false, err
 	}
 	_, repoSubpath := gitutil.ResolveRepoSubpath(gitToplevel, resolvedRepo)
+	if cfg != nil && cfg.Mode == config.ModeGlobal {
+		repoSubpath = ""
+	}
 	caseInsensitive := checkbar.IsGitIgnorecase(ctx, gitToplevel)
 
 	effectiveBase := strings.TrimSpace(baseRef)

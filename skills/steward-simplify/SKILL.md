@@ -43,6 +43,7 @@ Scale ceremony to `[stewardkit].profile`:
 1. Keep the working tree frozen while reviewing candidates. Pass the `sweep-prep --simplify` bundle upfront — never ask read-only reviewers to run shell/git/grep commands or inspect `.git/`.
 2. When delegating, bind a read-only `refactoring` specialist via 4-tier precedence and require `Loaded skill: <name> (<path>)` (installed) or `Loaded skill: <name> (<path>) [tailored]` (repo/cache). Under `single-agent`/fallback, run a dedicated read-only **Simplification Reviewer** hat (never fabricate delegation).
 3. Review deterministic candidates alongside surrounding callers and tests to produce a ranked candidate list citing `file:line`, target files, and why each change simplifies maintenance without changing behavior.
+4. **Proactive ecosystem-library recommendations:** Whenever inspecting **any** non-trivial hand-rolled functionality where a well-known, actively maintained ecosystem library exists (e.g., parsers/lexers/serializers/protocols, CLI/flag parsing, retries/rate-limiting, crypto/auth, scheduling/cron, diffing, file watching, validation, templating, terminal formatting, date/time handling), proactively recommend the library (with concise license, CGo/native, runtime, and footprint tradeoffs) rather than keeping fragile custom implementations—while avoiding dependency bloat for tiny trivial helpers and always deferring manifest edits to owner vetting in §3.
 
 ### 2. Independent Triage
 
@@ -57,7 +58,8 @@ Scale ceremony to `[stewardkit].profile`:
 ### 3. Owner Plan Check-In
 
 - **`--scope <path>` (repeatable) and `--baseline` (`owner_checkin_required = true`):** MUST pause and present the triaged simplification plan (selected candidates, target files, preserved invariants, and pre/post test proof strategy) for explicit owner approval **before** editing code.
-- **Diff-scoped default (`--simplify` pre-PR polish on an active feature branch, `owner_checkin_required = false`):** May auto-proceed after triage without pausing unless edits touch `bar.protected_files`, alter shared interfaces, or involve ambiguous tradeoffs.
+- **New dependency vetting (always required):** Recommending or adding any new dependency ALWAYS pauses for explicit owner vetting and approval before editing project manifests (`go.mod`, `package.json`, `pyproject.toml`, etc.) — even during diff-scoped sweeps where `owner_checkin_required = false`.
+- **Diff-scoped default (`--simplify` pre-PR polish on an active feature branch, `owner_checkin_required = false`):** May auto-proceed after triage without pausing unless edits add a dependency, touch `bar.protected_files`, alter shared interfaces, or involve ambiguous tradeoffs.
 
 ### 4. Pre/Post Test Proof & Coherent Lossless Execution
 

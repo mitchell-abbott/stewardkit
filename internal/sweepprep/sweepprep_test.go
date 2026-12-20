@@ -20,6 +20,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -6408,6 +6409,147 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 		}
 		if st.Active {
 			t.Fatalf("expected active_freeze.json NOT created when pre-sweep checks fail, got %+v", st)
+		}
+	})
+
+	// 9. Global Mode subdir sweep normalizes to gitToplevel so diff, active_freeze.json,
+	//    and <treeHash>.json align 1:1 while excluded subdirs remain fail-closed.
+	t.Run("global_mode_subdir_aligns_diff_freeze_and_receipt_with_excluded_isolation", func(t *testing.T) {
+		t.Parallel()
+		gTmp := t.TempDir()
+		gHome := filepath.Join(gTmp, "home")
+		gRepo := filepath.Join(gTmp, "global_repo")
+		subDir := filepath.Join(gRepo, "pkg", "sub")
+		exclSub := filepath.Join(gRepo, "excluded_sub")
+		for _, d := range []string{gHome, subDir, exclSub} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: gHome})
+		if err != nil {
+			t.Fatalf("UserConfigPath: %v", err)
+		}
+		exclResolved, err := fsutil.ResolveDirStrictCycles(exclSub)
+		if err != nil {
+			t.Fatalf("ResolveDirStrictCycles(exclSub): %v", err)
+		}
+		exclJSON, err := json.Marshal(exclResolved)
+		if err != nil {
+			t.Fatalf("json.Marshal(exclResolved): %v", err)
+		}
+		writeFile(t, ucPath, "[stewardkit]\nprofile = \"strict\"\norchestration_mode = \"subagents\"\n\n[stewardkit.projectless]\nexclude_paths = ["+string(exclJSON)+"]\n")
+
+		writeFile(t, filepath.Join(gRepo, "root.go"), "package root\n\nfunc RootVal() int { return 1 }\n")
+		writeFile(t, filepath.Join(subDir, "a.go"), "package sub\n\nfunc SubVal() int { return 1 }\n")
+		runGitTest(t, gRepo, "init", "-b", "main")
+		runGitTest(t, gRepo, "config", "user.email", "test@example.com")
+		runGitTest(t, gRepo, "config", "user.name", "Test User")
+		runGitTest(t, gRepo, "add", "-A")
+		runGitTest(t, gRepo, "commit", "-m", "init global repo")
+		runGitTest(t, gRepo, "checkout", "-b", "feat/global-sub")
+
+		writeFile(t, filepath.Join(gRepo, "root.go"), "package root\n\nfunc RootVal() int { return 42 }\n")
+		writeFile(t, filepath.Join(subDir, "a.go"), "package sub\n\nfunc SubVal() int { return 99 }\n")
+		runGitTest(t, gRepo, "add", "-A")
+		runGitTest(t, gRepo, "commit", "-m", "edit root.go and pkg/sub/a.go")
+
+		rep, err := PrepareSweep(ctx, subDir, SweepOptions{
+			HomeDir:       gHome,
+			IncludeSkills: Bool(false),
+			SkipChecks:    false,
+			Freeze:        true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(global subdir --freeze) failed: %v", err)
+		}
+		if !rep.OK || rep.Mode != config.ModeGlobal {
+			t.Fatalf("expected OK=true Mode=global, got ok=%v mode=%q checks=%+v", rep.OK, rep.Mode, rep.Checks)
+		}
+		if rep.RepoRoot != rep.GitToplevel {
+			t.Errorf("RepoRoot = %q, want normalized GitToplevel %q", rep.RepoRoot, rep.GitToplevel)
+		}
+
+		hasRootGo := false
+		hasSubGo := false
+		for _, cf := range rep.ReviewableFiles {
+			if cf.Path == "root.go" {
+				hasRootGo = true
+			}
+			if cf.Path == "pkg/sub/a.go" {
+				hasSubGo = true
+			}
+		}
+		if !hasRootGo || !hasSubGo {
+			t.Fatalf("expected ReviewableFiles to include both root.go and pkg/sub/a.go, got %+v", rep.ReviewableFiles)
+		}
+		if !strings.Contains(rep.DiffText, "root.go") || !strings.Contains(rep.DiffText, "pkg/sub/a.go") {
+			t.Errorf("expected DiffText to include both root.go and pkg/sub/a.go")
+		}
+
+		// Verify active_freeze.json and <treeHash>.json share gitToplevel's store and identical hash.
+		rootStoreDir, err := sweepreceipt.ResolveReceiptStoreDir(rep.GitToplevel, config.ResolveOptions{HomeDir: gHome})
+		if err != nil {
+			t.Fatalf("ResolveReceiptStoreDir(gitToplevel): %v", err)
+		}
+		if !rep.FreezeActive || filepath.Dir(rep.FreezePath) != rootStoreDir {
+			t.Fatalf("expected active freeze in %s, got active=%v path=%q", rootStoreDir, rep.FreezeActive, rep.FreezePath)
+		}
+		freezeState, err := sweepreceipt.ReadFreezeState(ctx, subDir, sweepreceipt.FreezeOptions{HomeDir: gHome})
+		if err != nil || !freezeState.Active || freezeState.State == nil {
+			t.Fatalf("ReadFreezeState(subDir) = (%+v, %v)", freezeState, err)
+		}
+		if freezeState.State.NonExemptTreeHash != rep.NonExemptTreeHash {
+			t.Fatalf("freeze hash %s != report hash %s", freezeState.State.NonExemptTreeHash, rep.NonExemptTreeHash)
+		}
+		wantReceiptPath := filepath.Join(rootStoreDir, rep.NonExemptTreeHash+".json")
+		if _, err := os.Stat(wantReceiptPath); err != nil {
+			t.Fatalf("expected pending receipt at %s: %v", wantReceiptPath, err)
+		}
+
+		// Stamp all required passes from pkg/sub and verify from BOTH gitToplevel and pkg/sub.
+		for _, pass := range rep.RequiredReviewPasses {
+			agentID := "reviewer-1"
+			if pass == sweepreceipt.PassTriage {
+				agentID = "triager-2"
+			}
+			stRes, err := sweepreceipt.StampPass(ctx, subDir, sweepreceipt.StampOptions{
+				BaseRef: "main",
+				Pass:    pass,
+				AgentID: agentID,
+				HomeDir: gHome,
+			})
+			if err != nil {
+				t.Fatalf("StampPass(%s from subDir): %v", pass, err)
+			}
+			if stRes.NonExemptTreeHash != rep.NonExemptTreeHash || stRes.ReceiptPath != wantReceiptPath {
+				t.Fatalf("StampPass(%s) = (%s, %s), want (%s, %s)", pass, stRes.NonExemptTreeHash, stRes.ReceiptPath, rep.NonExemptTreeHash, wantReceiptPath)
+			}
+		}
+
+		for _, dir := range []string{gRepo, subDir} {
+			ver, err := sweepreceipt.VerifyReceipt(ctx, dir, sweepreceipt.VerifyOptions{
+				BaseRef: "main",
+				HomeDir: gHome,
+			})
+			if err != nil {
+				t.Fatalf("VerifyReceipt(%s): %v", dir, err)
+			}
+			if !ver.OK || ver.NonExemptTreeHash != rep.NonExemptTreeHash || ver.ReceiptPath != wantReceiptPath {
+				t.Fatalf("VerifyReceipt(%s) = %+v, want OK=true hash=%s path=%s", dir, ver, rep.NonExemptTreeHash, wantReceiptPath)
+			}
+		}
+
+		// Excluded subdir inside the same Global Mode repo still fails closed as ModeExcluded.
+		if _, err := PrepareSweep(ctx, exclSub, SweepOptions{
+			HomeDir:       gHome,
+			IncludeSkills: Bool(false),
+			Freeze:        true,
+			DiskUsageFn:   ampleDisk,
+		}); err == nil || !strings.Contains(err.Error(), "excluded") {
+			t.Fatalf("PrepareSweep(excluded_sub) err = %v, want ModeExcluded error", err)
 		}
 	})
 }

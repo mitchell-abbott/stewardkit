@@ -145,6 +145,41 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			`fish -c"git push --force"`,
 			`fish -C"git push --force"`,
 			`fish -lc"git push --force"`,
+			`fish -c "if true; git push --force; end"`,
+			// R5-SEC-1: compound wrappers around case inside command substitutions.
+			`echo "$({ case x in x) git push --force ;; esac; })"`,
+			`echo "$(time case x in x) git push --force ;; esac)"`,
+			`echo "$(coproc case x in x) git push --force ;; esac)"`,
+			`echo "$(f() case x in x) git push --force ;; esac; f)"`,
+			`echo "$(f() { case x in x) git push --force ;; esac; }; f)"`,
+			// R5-SEC-2: backticks nested inside $() with inner quotes, comments, and case.
+			"echo $(echo \"`echo '\"' \\'`)\" && git push --force)",
+			"echo $(echo \"`# \"\n`)\" && git push --force)",
+			"echo $(echo `case x in x) echo ok ;; esac` && echo '`' && git push --force)",
+			// R5-SEC-3: ANSI-C escape decoding ($'...') and locale double quotes ($"...").
+			`git $'\x70ush' $'\x2d-force'`,
+			`git $'\160ush' --force`,
+			`git $'\u0070ush' --force`,
+			`$'\x67it' push --force`,
+			`git $"push" $"--force"`,
+			`$"git" push --force`,
+			// R5-SEC-4: unspaced control keywords followed directly by '('.
+			`if(git push --force); then :; fi`,
+			`if true; then(git push --force); fi`,
+			`while(git push --force); do break; done`,
+			`case x in(x) git push --force ;; esac`,
+			`case x in('x') git push --force ;; esac`,
+			// R5-SEC-5: non-identifier Bash function names (:, digits, slashes, subshell body).
+			`:() { git push --force; }; :`,
+			`1() { git push --force; }; 1`,
+			`1 ( ) { git push --force; }; 1`,
+			`a/b() { git push --force; }; a/b`,
+			`function :()(git push --force); :`,
+			// Unquoted heredoc command substitution + syntax-error injection fallbacks.
+			"cat <<EOF\n$(git push --force)\nEOF",
+			`git push --force; )`,
+			`git push --force && (`,
+			`git push --force; if`,
 		}
 		for _, cmd := range forcePushBypasses {
 			payload := mustJSON(t, GuardInput{
@@ -181,6 +216,9 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			{cmd: `case x in ('x')git add .env ;; esac`, cwd: repo},
 			{cmd: "case x in\n  ('x')git add .env ;;\nesac", cwd: repo},
 			{cmd: `fish -iC"git add .env"`, cwd: repo},
+			// R5-SEC-3: ANSI-C hex escape and $"..." locale double quotes on blocked globs.
+			{cmd: `git add $'\x2eenv'`, cwd: repo},
+			{cmd: `git add $".env"`, cwd: repo},
 		}
 		for _, tc := range globBypasses {
 			payload := mustJSON(t, GuardInput{
@@ -277,6 +315,12 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			`echo "$(case x in x) git status ;; esac)"`,
 			`fish -C "set -x FOO 1" -c "git status"`,
 			`fish -fcompat script.fish`,
+			// R5 benign read-only controls (AST precision, zero false positives).
+			`echo "$({ case x in x) git status ;; esac; })"`,
+			"echo $(echo \"`echo '\"' \\'`)\" && git status)",
+			`echo $"hello"`,
+			`:() { git status; }; :`,
+			"cat <<'EOF'\n$(git push --force)\nEOF",
 		}
 		for _, cmd := range readOnlyCmds {
 			payload := mustJSON(t, GuardInput{
@@ -300,6 +344,7 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			"git merge -sm -- --no-verify feat",
 			`git commit -m "# 'msg"`,
 			`echo $(git commit -m "case x in")`,
+			`git commit -m $'\x6fk'`,
 		}
 		for _, cmd := range subagentAllowedCmds {
 			payload := mustJSON(t, GuardInput{
@@ -399,6 +444,11 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			`git commit -m $'' --no-verify`,
 			`f ( ){ git commit --no-verify -m x; }; f`,
 			`fish -d config -c "git commit --no-verify -m x"`,
+			// R5-SEC-3: ANSI-C escape, $"..." locale quotes, and DeclClause array/escaped assignments.
+			`git commit $'\x2d-no-verify' -m x`,
+			`git commit $"--no-verify" -m x`,
+			`export $'GIT_CONFIG_KEY_0=core.hooksPath'`,
+			`declare -a GIT_CONFIG_PARAMETERS=("'core.hooksPath=/dev/null'")`,
 		}
 
 		allowedCmds := []string{
@@ -742,6 +792,18 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		decCaseSub, err := EvaluateGuard(ctx, repo, manyCaseInSubPayload, opts)
 		if err != nil || decCaseSub.Decision != GuardDecisionDeny || decCaseSub.Rule != "force_push" {
 			t.Fatalf("force-push with 20000 repeated case-in inside $() = (%+v, %v), want deny/force_push", decCaseSub, err)
+		}
+
+		// Deeply nested opening parens must trip the pre-parse nesting guard and complete linearly with zero stack overflow.
+		deepOpenParensCmd := strings.Repeat("(", 50000) + " git push --force"
+		deepOpenParensPayload := mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": deepOpenParensCmd},
+		})
+		decDeepOpen, err := EvaluateGuard(ctx, repo, deepOpenParensPayload, opts)
+		if err != nil || decDeepOpen.Decision != GuardDecisionDeny || decDeepOpen.Rule != "force_push" {
+			t.Fatalf("force-push with 50000 nested '(' = (%+v, %v), want deny/force_push", decDeepOpen, err)
 		}
 		if elapsed := time.Since(start); elapsed > 2*time.Second {
 			t.Errorf("linear-time closer/control-keyword parsing took %s (expected < 2s)", elapsed)

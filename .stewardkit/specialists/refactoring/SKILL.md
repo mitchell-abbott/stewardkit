@@ -4,8 +4,8 @@ description: "Repo-tailored Refactoring & Lossless Simplification Specialist for
 tailored: true
 domain: refactoring
 stewardkit_version: "1.2.1"
-stack_manifest_hash: "65b12b53e678fb1964b2091ffc788bdfd88670a69b8705aeb7c0ac7013e09499"
-rules_hash: "7274ea808bd4ce94ec3bd3d0456e94908f26a8e46e916ad02d0c7b43ea9ee07d"
+stack_manifest_hash: "ab750d9e5b84749e1c3d9135d06debf625cdcb4a9109e25f4cd42a63ceb73bec"
+rules_hash: "366be8aee2384cc01fa6c454442af2e411c6f9ebc556a4302f8dfc12336847cd"
 generated_at: "2026-12-18T02:43:00Z"
 ---
 

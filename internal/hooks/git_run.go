@@ -1205,6 +1205,10 @@ func RunGitHook(
 			return nil, wrapHooksError(repoErr, "unable to locate git repository root: %s", prescreens.SanitizeSubprocessErrorText(repoErr.Error()))
 		}
 		resolvedTop, repoSubpath := gitutil.ResolveRepoSubpath(gitTop, resolvedRepo)
+		if cfg.Mode == config.ModeGlobal && repoSubpath != "" {
+			resolvedRepo = resolvedTop
+			repoSubpath = ""
+		}
 
 		effectiveBase := resolveEffectiveDefaultBranch(ctx, resolvedTop, cfg, opts.BaseRef)
 		caseInsensitive := checkbar.IsGitIgnorecase(ctx, resolvedTop)
