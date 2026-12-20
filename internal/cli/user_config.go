@@ -283,7 +283,7 @@ func (a *App) newUserConfigBackfillCommand() *cobra.Command {
 	)
 	cmd := a.newUserConfigSubcommand(
 		"backfill",
-		"Surgically backfill missing [stewardkit.git].push_policy, [stewardkit.specialists], and [stewardkit.simplify] defaults and legacy catalog in user config.toml.",
+		"Surgically backfill missing [stewardkit.bar] audit defaults, [stewardkit.git].push_policy, [stewardkit.specialists], and [stewardkit.simplify] defaults and legacy catalog in user config.toml.",
 		"Output result as JSON.",
 		&common,
 		func(_ *cobra.Command, homeDir string) error {

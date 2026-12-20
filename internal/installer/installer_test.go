@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
@@ -1352,4 +1353,224 @@ func TestInstallerActionTypesMarshalJSONRedactsSecretsWithoutMutation(t *testing
 		!strings.Contains(fsr.RelPath, tok) || !strings.Contains(fsr.Status, tok) {
 		t.Fatalf("MarshalJSON mutated original installer structs")
 	}
+
+	// Zero-value JSON non-nil slice & redaction contract for CanonicalRuleViolation & CanonicalRulesResult.
+	zeroRes, err := (installer.CanonicalRulesResult{}).MarshalJSON()
+	if err != nil {
+		t.Fatalf("zero CanonicalRulesResult.MarshalJSON: %v", err)
+	}
+	if !strings.Contains(string(zeroRes), `"checked_files":[]`) || !strings.Contains(string(zeroRes), `"violations":[]`) {
+		t.Fatalf("zero CanonicalRulesResult emitted null arrays: %s", string(zeroRes))
+	}
+	zeroViol, err := (installer.CanonicalRuleViolation{
+		Path:   "CLAUDE-" + tok + ".md",
+		Detail: htmlMarker + " " + tok,
+	}).MarshalJSON()
+	if err != nil {
+		t.Fatalf("CanonicalRuleViolation.MarshalJSON: %v", err)
+	}
+	vz := string(zeroViol)
+	if !strings.Contains(vz, `"duplicate_headings":[]`) || strings.Contains(vz, tok) || strings.Contains(vz, `\u003c`) {
+		t.Fatalf("CanonicalRuleViolation JSON contract failed: %s", vz)
+	}
+}
+
+func TestCheckCanonicalRulesDuplicationStrictModesAndSymlinks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	writeFile := func(t *testing.T, path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	newProjectRepo := func(t *testing.T, harnessesList []string) string {
+		t.Helper()
+		repo := t.TempDir()
+		cfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Harnesses = harnessesList
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		return repo
+	}
+
+	t.Run("CleanCanonicalAndPointerSecondariesPass", func(t *testing.T) {
+		home := t.TempDir()
+		repo := newProjectRepo(t, []string{"antigravity", "claude", "copilot", "cursor", "gemini"})
+		// Seed canonical AGENTS.md with rich unmanaged sections and CLAUDE.md with a short pointer
+		// BEFORE SyncRepo so SyncRepo appends the managed blocks cleanly.
+		writeFile(t, filepath.Join(repo, "AGENTS.md"), "# Project Rules\n\n## Coding Standards\n\nKeep functions small and pure.\n\n## Release Policy\n\nNever force-push main.\n")
+		writeFile(t, filepath.Join(repo, "CLAUDE.md"), "# Claude Code\n\n<!-- local note -->\nSee `AGENTS.md` for canonical repository rules.\n")
+		if _, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo: %v", err)
+		}
+
+		// Add Cursor .mdc file with YAML frontmatter + managed block + short pointer.
+		writeFile(t, filepath.Join(repo, ".cursor", "rules", "stewardkit.mdc"),
+			"---\ndescription: StewardKit workflow rules\nglobs: \"**\"\n---\n\nSee `AGENTS.md` for canonical rules.\n\n"+
+				markers.StartMarker+"\n## Workflow Contract\nManaged content.\n"+markers.EndMarker+"\n")
+
+		res, err := installer.CheckCanonicalRules(ctx, repo, installer.CanonicalRulesOptions{StrictCanonical: true, HomeDir: home})
+		if err != nil {
+			t.Fatalf("CheckCanonicalRules: %v", err)
+		}
+		if !res.OK || res.Status != checks.StatusPass || res.CanonicalFile != "AGENTS.md" || len(res.Violations) != 0 {
+			t.Fatalf("expected clean PASS, got %+v", res)
+		}
+
+		// SyncRepo --check --strict-canonical also passes cleanly.
+		syncRep, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{Check: true, StrictCanonical: true})
+		if err != nil || !syncRep.OK() || syncRep.CanonicalRules == nil || !syncRep.CanonicalRules.OK {
+			t.Fatalf("SyncRepo(Check+StrictCanonical) = (%+v, %v), want OK", syncRep, err)
+		}
+	})
+
+	t.Run("DuplicateH2HeadingWarnAndStrictFail", func(t *testing.T) {
+		home := t.TempDir()
+		repo := newProjectRepo(t, []string{"claude", "codex"})
+		writeFile(t, filepath.Join(repo, "AGENTS.md"), "# Rules\n\n## Security Policy\n\nNever disable guards.\n")
+		writeFile(t, filepath.Join(repo, "CLAUDE.md"), "## security policy\n\nCopied rule.\n")
+		if _, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo: %v", err)
+		}
+
+		// Default (StrictCanonical=false) -> WARN with OK=true.
+		warnRes, err := installer.CheckCanonicalRules(ctx, repo, installer.CanonicalRulesOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("CheckCanonicalRules(warn): %v", err)
+		}
+		if !warnRes.OK || warnRes.Status != checks.StatusWarn || len(warnRes.Violations) != 1 {
+			t.Fatalf("expected WARN with 1 violation, got %+v", warnRes)
+		}
+		if len(warnRes.Violations[0].DuplicateHeadings) != 1 || warnRes.Violations[0].Path != "CLAUDE.md" {
+			t.Fatalf("unexpected violation: %+v", warnRes.Violations[0])
+		}
+
+		// StrictCanonical=true -> FAIL with OK=false (both standalone and via SyncRepo).
+		failRes, err := installer.CheckCanonicalRules(ctx, repo, installer.CanonicalRulesOptions{StrictCanonical: true, HomeDir: home})
+		if err != nil {
+			t.Fatalf("CheckCanonicalRules(strict): %v", err)
+		}
+		if failRes.OK || failRes.Status != checks.StatusFail {
+			t.Fatalf("expected strict FAIL, got %+v", failRes)
+		}
+
+		syncWarn, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{Check: true})
+		if err != nil || !syncWarn.OK() || syncWarn.CanonicalRules == nil || syncWarn.CanonicalRules.Status != checks.StatusWarn {
+			t.Fatalf("SyncRepo(Check) expected OK+WARN, got (%+v, %v)", syncWarn, err)
+		}
+		syncFail, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{Check: true, StrictCanonical: true})
+		if err != nil || syncFail.OK() || syncFail.CanonicalRules == nil || syncFail.CanonicalRules.Status != checks.StatusFail {
+			t.Fatalf("SyncRepo(Check+StrictCanonical) expected FAIL, got (%+v, %v)", syncFail, err)
+		}
+	})
+
+	t.Run("NonPointerProseThresholdsInJunieGuidelines", func(t *testing.T) {
+		home := t.TempDir()
+		repo := newProjectRepo(t, []string{"junie"})
+		if _, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo: %v", err)
+		}
+		// > 6 non-empty unmanaged lines without duplicating any ## heading -> flagged.
+		sevenLines := "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\n"
+		writeFile(t, filepath.Join(repo, ".junie", "guidelines.md"), sevenLines)
+
+		resLines, err := installer.CheckCanonicalRules(ctx, repo, installer.CanonicalRulesOptions{StrictCanonical: true, HomeDir: home})
+		if err != nil {
+			t.Fatalf("CheckCanonicalRules(7 lines): %v", err)
+		}
+		if resLines.OK || resLines.Status != checks.StatusFail || len(resLines.Violations) != 1 || !resLines.Violations[0].ExceedsPointerSize {
+			t.Fatalf("expected >6 lines failure, got %+v", resLines)
+		}
+
+		// <= 6 lines but > 500 bytes -> also flagged!
+		longProse := strings.Repeat("rule ", 110) + "\n"
+		writeFile(t, filepath.Join(repo, ".junie", "guidelines.md"), longProse)
+		resBytes, err := installer.CheckCanonicalRules(ctx, repo, installer.CanonicalRulesOptions{StrictCanonical: true, HomeDir: home})
+		if err != nil {
+			t.Fatalf("CheckCanonicalRules(>500 bytes): %v", err)
+		}
+		if resBytes.OK || resBytes.Status != checks.StatusFail || len(resBytes.Violations) != 1 || !resBytes.Violations[0].ExceedsPointerSize {
+			t.Fatalf("expected >500 bytes failure, got %+v", resBytes)
+		}
+	})
+
+	t.Run("AntigravityOnlyGeminiCanonicalNoCanonicalModesAndSymlinks", func(t *testing.T) {
+		home := t.TempDir()
+		// 1. Antigravity-only repo using GEMINI.md as canonical -> PASS.
+		agRepo := t.TempDir()
+		agCfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		agCfg.Harnesses = []string{"antigravity"}
+		agCfg.AntigravityFile = "GEMINI.md"
+		if _, err := config.WriteConfig(agRepo, agCfg, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installer.SyncRepo(ctx, agRepo, installer.SyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo(antigravity GEMINI.md): %v", err)
+		}
+		agRes, err := installer.CheckCanonicalRules(ctx, agRepo, installer.CanonicalRulesOptions{StrictCanonical: true, HomeDir: home})
+		if err != nil || !agRes.OK || agRes.Status != checks.StatusPass || agRes.CanonicalFile != "GEMINI.md" {
+			t.Fatalf("Antigravity-only GEMINI.md expected PASS/GEMINI.md, got (%+v, %v)", agRes, err)
+		}
+
+		// 2. Neither AGENTS.md nor GEMINI.md present -> skipped PASS.
+		emptyProjRepo := newProjectRepo(t, []string{"claude"})
+		emptyRes, err := installer.CheckCanonicalRules(ctx, emptyProjRepo, installer.CanonicalRulesOptions{HomeDir: home})
+		if err != nil || !emptyRes.OK || emptyRes.Status != checks.StatusPass || !strings.Contains(emptyRes.Detail, "no canonical rules file") {
+			t.Fatalf("no canonical rules file expected skipped PASS, got (%+v, %v)", emptyRes, err)
+		}
+
+		// 3. Global Mode -> clean skip PASS.
+		globalRepo := t.TempDir()
+		globalHome := t.TempDir()
+		globalRes, err := installer.CheckCanonicalRules(ctx, globalRepo, installer.CanonicalRulesOptions{HomeDir: globalHome})
+		if err != nil || !globalRes.OK || globalRes.Mode != config.ModeGlobal || globalRes.Status != checks.StatusPass {
+			t.Fatalf("Global Mode expected clean skip PASS, got (%+v, %v)", globalRes, err)
+		}
+
+		// 4. ModeExcluded -> fail closed with *config.ConfigError.
+		exclCfg := *agCfg
+		exclCfg.Mode = config.ModeExcluded
+		if _, err := installer.CheckCanonicalRules(ctx, agRepo, installer.CanonicalRulesOptions{Config: &exclCfg, HomeDir: home}); err == nil {
+			t.Fatal("ModeExcluded expected fail-closed error, got nil")
+		}
+
+		// 5. Symlinked secondary file -> fail closed.
+		symRepo := newProjectRepo(t, []string{"codex"})
+		writeFile(t, filepath.Join(symRepo, "AGENTS.md"), "# Canonical\n")
+		outsideFile := filepath.Join(t.TempDir(), "outside.md")
+		writeFile(t, outsideFile, "# Outside\n")
+		requireSymlink(t, outsideFile, filepath.Join(symRepo, "CLAUDE.md"))
+		if _, err := installer.CheckCanonicalRules(ctx, symRepo, installer.CanonicalRulesOptions{HomeDir: home}); err == nil {
+			t.Fatal("symlinked secondary CLAUDE.md expected fail-closed error, got nil")
+		}
+	})
+
+	t.Run("LiveStewardKitRepoClean", func(t *testing.T) {
+		home := t.TempDir()
+		wd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		liveRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
+		res, err := installer.CheckCanonicalRules(ctx, liveRoot, installer.CanonicalRulesOptions{StrictCanonical: true, HomeDir: home})
+		if err != nil {
+			t.Fatalf("CheckCanonicalRules(live stewardkit repo): %v", err)
+		}
+		if !res.OK || res.Status != checks.StatusPass || res.CanonicalFile != "AGENTS.md" || len(res.Violations) != 0 {
+			t.Fatalf("live stewardkit repo expected 0 canonical_rules violations, got %+v", res)
+		}
+	})
 }

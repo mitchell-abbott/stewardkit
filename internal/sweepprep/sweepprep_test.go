@@ -7261,4 +7261,184 @@ func TestPrepareSweepWave4AGates(t *testing.T) {
 		}
 		assertFindingsHygieneFailed(t, "PrepareSweep(diff)", diffRep.OK, diffRep.Checks)
 	})
+
+	t.Run("gate13_removed_safety_guard_triggers_security_audit", func(t *testing.T) {
+		t.Parallel()
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		runGitTest(t, repo, "checkout", "main")
+		writeFile(t, filepath.Join(repo, "pkg", "store.go"), "package store\n\nimport \"os\"\n\nfunc openSafe(dir string) (*os.Root, error) {\n\treturn os.OpenRoot(dir)\n}\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "add OpenRoot guard")
+		runGitTest(t, repo, "checkout", "-B", "feat/remove-guard")
+
+		writeFile(t, filepath.Join(repo, "pkg", "store.go"), "package store\n\nfunc openSafe(dir string) error {\n\treturn nil\n}\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "remove OpenRoot guard")
+
+		rep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(removed guard) failed: %v", err)
+		}
+		if !rep.OK || !rep.SecurityAuditEnabled || !rep.SecurityAuditRequired {
+			t.Fatalf("expected OK=true SecurityAuditRequired=true on removed os.OpenRoot, got ok=%v enabled=%v required=%v triggers=%+v", rep.OK, rep.SecurityAuditEnabled, rep.SecurityAuditRequired, rep.SecurityTriggers)
+		}
+		foundGuard := false
+		for _, tr := range rep.SecurityTriggers {
+			if tr.Category == "removed_safety_guard" && tr.Path == "pkg/store.go" {
+				foundGuard = true
+				break
+			}
+		}
+		if !foundGuard {
+			t.Errorf("expected removed_safety_guard trigger for pkg/store.go, got %+v", rep.SecurityTriggers)
+		}
+		if !containsString(rep.RequiredReviewPasses, sweepreceipt.PassSecurityAudit) {
+			t.Errorf("expected security-audit in RequiredReviewPasses, got %v", rep.RequiredReviewPasses)
+		}
+		if !strings.Contains(rep.BundleMarkdown, "**Security Audit Required:** yes") {
+			t.Errorf("expected BundleMarkdown to indicate Security Audit Required: yes")
+		}
+	})
+
+	t.Run("gate13_configured_audit_paths", func(t *testing.T) {
+		t.Parallel()
+		home, repo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+			cfg.Bar.SecurityAuditPaths = []string{"internal/billing/**"}
+			cfg.Bar.PerformanceAuditPaths = []string{"internal/render/*.go"}
+		})
+		writeFile(t, filepath.Join(repo, "internal", "billing", "ledger.go"), "package billing\n\nfunc Total() int { return 1 }\n")
+		writeFile(t, filepath.Join(repo, "internal", "render", "frame.go"), "package render\n\nfunc Draw() int { return 2 }\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "touch configured audit paths")
+
+		rep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(configured audit paths) failed: %v", err)
+		}
+		if !rep.SecurityAuditRequired || !rep.PerformanceAuditRequired {
+			t.Fatalf("expected both security and performance audits required, got sec=%v perf=%v", rep.SecurityAuditRequired, rep.PerformanceAuditRequired)
+		}
+		if !containsString(rep.RequiredReviewPasses, sweepreceipt.PassSecurityAudit) || !containsString(rep.RequiredReviewPasses, sweepreceipt.PassPerformanceAudit) {
+			t.Errorf("expected both audit passes in RequiredReviewPasses, got %v", rep.RequiredReviewPasses)
+		}
+		secMatch, perfMatch := false, false
+		for _, tr := range rep.SecurityTriggers {
+			if tr.Category == "configured_audit_path" && tr.Path == "internal/billing/ledger.go" {
+				secMatch = true
+			}
+		}
+		for _, tr := range rep.PerformanceTriggers {
+			if tr.Category == "configured_audit_path" && tr.Path == "internal/render/frame.go" {
+				perfMatch = true
+			}
+		}
+		if !secMatch || !perfMatch {
+			t.Errorf("expected configured_audit_path triggers for both files, got sec=%+v perf=%+v", rep.SecurityTriggers, rep.PerformanceTriggers)
+		}
+	})
+
+	t.Run("gate13_tri_state_modes_always_and_off", func(t *testing.T) {
+		t.Parallel()
+		// 1. always mode triggers both audits on a neutral file.
+		alwaysHome, alwaysRepo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+			cfg.Bar.SecurityAuditMode = "always"
+			cfg.Bar.PerformanceAuditMode = "always"
+		})
+		writeFile(t, filepath.Join(alwaysRepo, "src", "app.py"), "def greet() -> str:\n    return 'always'\n")
+		runGitTest(t, alwaysRepo, "add", "-A")
+		runGitTest(t, alwaysRepo, "commit", "-m", "neutral change under always mode")
+
+		alwaysRep, err := PrepareSweep(ctx, alwaysRepo, SweepOptions{
+			HomeDir:       alwaysHome,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(always mode) failed: %v", err)
+		}
+		if !alwaysRep.SecurityAuditRequired || !alwaysRep.PerformanceAuditRequired {
+			t.Fatalf("always mode should require both audits, got sec=%v perf=%v", alwaysRep.SecurityAuditRequired, alwaysRep.PerformanceAuditRequired)
+		}
+		if !containsString(alwaysRep.RequiredReviewPasses, sweepreceipt.PassSecurityAudit) || !containsString(alwaysRep.RequiredReviewPasses, sweepreceipt.PassPerformanceAudit) {
+			t.Errorf("always mode missing audit passes in RequiredReviewPasses: %v", alwaysRep.RequiredReviewPasses)
+		}
+
+		// 2. off mode disables both audits and prevents perf_prescreen escalation even on sensitive paths.
+		offHome, offRepo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+			cfg.Bar.SecurityAuditMode = "off"
+			cfg.Bar.PerformanceAuditMode = "off"
+		})
+		writeFile(t, filepath.Join(offRepo, "src", "auth", "token.py"), "import re\n\ndef check(items):\n    for x in items:\n        re.compile(x)\n")
+		runGitTest(t, offRepo, "add", "-A")
+		runGitTest(t, offRepo, "commit", "-m", "sensitive change under off mode")
+
+		offRep, err := PrepareSweep(ctx, offRepo, SweepOptions{
+			HomeDir:       offHome,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(off mode) failed: %v", err)
+		}
+		if offRep.SecurityAuditEnabled || offRep.SecurityAuditRequired || offRep.PerformanceAuditEnabled || offRep.PerformanceAuditRequired {
+			t.Fatalf("off mode must disable both audits, got sec=(%v,%v) perf=(%v,%v)", offRep.SecurityAuditEnabled, offRep.SecurityAuditRequired, offRep.PerformanceAuditEnabled, offRep.PerformanceAuditRequired)
+		}
+		if containsString(offRep.RequiredReviewPasses, sweepreceipt.PassSecurityAudit) || containsString(offRep.RequiredReviewPasses, sweepreceipt.PassPerformanceAudit) {
+			t.Errorf("off mode must not include audit passes in RequiredReviewPasses: %v", offRep.RequiredReviewPasses)
+		}
+	})
+
+	t.Run("gate13_cli_force_flags_override_off_mode_and_benign_diff", func(t *testing.T) {
+		t.Parallel()
+		home, repo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+			cfg.Bar.SecurityAuditMode = "off"
+			cfg.Bar.PerformanceAuditMode = "off"
+			cfg.OrchestrationMode = "subagents"
+		})
+		installTestSkills(t, home)
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'forced'\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "benign edit with forced audits")
+
+		rep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:               home,
+			SkillsHome:            home,
+			IncludeSkills:         Bool(true),
+			ForceSecurityAudit:    true,
+			ForcePerformanceAudit: true,
+			DiskUsageFn:           ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(forced audits) failed: %v", err)
+		}
+		if !rep.SecurityAuditEnabled || !rep.SecurityAuditRequired || !rep.PerformanceAuditEnabled || !rep.PerformanceAuditRequired {
+			t.Fatalf("force flags must enable and require both audits even when mode=off, got sec=(%v,%v) perf=(%v,%v)", rep.SecurityAuditEnabled, rep.SecurityAuditRequired, rep.PerformanceAuditEnabled, rep.PerformanceAuditRequired)
+		}
+		if !containsString(rep.RequiredReviewPasses, sweepreceipt.PassSecurityAudit) || !containsString(rep.RequiredReviewPasses, sweepreceipt.PassPerformanceAudit) {
+			t.Errorf("forced audits must populate RequiredReviewPasses, got %v", rep.RequiredReviewPasses)
+		}
+		if rep.SpecialistRouting == nil {
+			t.Fatalf("expected SpecialistRouting to be populated")
+		}
+		hasSecDomain, hasPerfDomain := false, false
+		for _, d := range rep.SpecialistRouting.Domains {
+			if d.Domain == "security-audit" {
+				hasSecDomain = true
+			}
+			if d.Domain == "performance-audit" {
+				hasPerfDomain = true
+			}
+		}
+		if !hasSecDomain || !hasPerfDomain {
+			t.Errorf("expected forced audits to bind security-audit and performance-audit domains, got %+v", rep.SpecialistRouting.Domains)
+		}
+	})
 }

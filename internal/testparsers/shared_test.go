@@ -396,11 +396,26 @@ func TestLooksLikeDocRef(t *testing.T) {
 		"GEMINI.md",
 		"AGENTS.md",
 		"CLAUDE.md",
+		"CONTRIBUTING.md",
+		"CHANGELOG.md",
+		"SECURITY.md",
+		"CODE_OF_CONDUCT.md",
+		"ACCESSIBILITY.md",
 		"../README.md",
 		`docs\intent.md`,
 		"docs/how-it-works.md",
 		"/repo/docs/tests.md",
 		"sub/docs/guide/setup.md",
+		"skills/steward-sweep/SKILL.md",
+		"../skills/steward-init/SKILL.md",
+		".github/copilot-instructions.md",
+		".github/instructions/go.instructions.md",
+		".junie/guidelines.md",
+		".cursor/rules/style.mdc",
+		"other_test.go",
+		"tests/test_other.py",
+		"src/foo.spec.ts",
+		"tests/other.rs",
 	}
 	for _, p := range positives {
 		if !LooksLikeDocRef(p) {
@@ -416,16 +431,46 @@ func TestLooksLikeDocRef(t *testing.T) {
 		"docs/intent.md#section",
 		"README.md#install",
 		"/tmp/README.md",
+		"/tmp/other_test.go",
 		"/var/tmp/docs/intent.md",
 		"TestDrive:/README.md",
 		"TestRegistry:/docs/a.md",
 		"notes.md",
 		"fixture/sample.md",
 		"docs/config.toml",
+		"testdata/other_test.go",
+		"internal/pkg/testdata/README.md",
+		"fixtures/test_sample.py",
+		"__fixtures__/foo.spec.ts",
+		".stewardkit/specialists/backend/SKILL.md",
+		"error: foo_test.go",
+		"failed reading other_test.go",
 	}
 	for _, n := range negatives {
 		if LooksLikeDocRef(n) {
 			t.Errorf("LooksLikeDocRef(%q) = true, want false", n)
+		}
+	}
+
+	// Self-read vs sibling-read disambiguation via LooksLikeDocRefForFile.
+	selfCases := []struct {
+		ref     string
+		curFile string
+		want    bool
+	}{
+		{ref: "foo_test.go", curFile: "internal/a/foo_test.go", want: false},
+		{ref: "./foo_test.go", curFile: "internal/a/foo_test.go", want: false},
+		{ref: "internal/a/foo_test.go", curFile: "internal/a/foo_test.go", want: false},
+		{ref: "../a/foo_test.go", curFile: "internal/a/foo_test.go", want: false},
+		{ref: "/repo/internal/a/foo_test.go", curFile: "internal/a/foo_test.go", want: false},
+		{ref: "internal/b/foo_test.go", curFile: "internal/a/foo_test.go", want: true},
+		{ref: "bar_test.go", curFile: "internal/a/foo_test.go", want: true},
+		{ref: "test_self.py", curFile: "tests/test_self.py", want: false},
+		{ref: "tests/test_other.py", curFile: "tests/test_self.py", want: true},
+	}
+	for _, tc := range selfCases {
+		if got := LooksLikeDocRefForFile(tc.ref, tc.curFile); got != tc.want {
+			t.Errorf("LooksLikeDocRefForFile(%q, %q) = %v, want %v", tc.ref, tc.curFile, got, tc.want)
 		}
 	}
 }

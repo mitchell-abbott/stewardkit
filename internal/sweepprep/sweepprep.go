@@ -295,28 +295,30 @@ type PreCommitPriorFindings struct {
 // Nil AutoRefs, IncludeSkills, and IncludePrescreens default to true.
 // Nil TestTimeout defaults to 300 seconds.
 type SweepOptions struct {
-	BaseRef           *string
-	OutPath           *string
-	SkipChecks        bool
-	HomeDir           string
-	SkillsHome        string
-	DiskUsageFn       doctor.DiskUsageFunc
-	PrevSHA           *string
-	AllowProtected    bool
-	AllowDirty        bool
-	GrepPatterns      []string
-	AutoRefs          *bool
-	IncludeSkills     *bool
-	IncludePrescreens *bool
-	RunTests          bool
-	TestCmd           *string
-	TestTimeout       *int
-	PreCommit         bool
-	Simplify          bool
-	ScopePaths        []string
-	Freeze            bool
-	CacheDirOverride  string
-	Now               *time.Time
+	BaseRef               *string
+	OutPath               *string
+	SkipChecks            bool
+	HomeDir               string
+	SkillsHome            string
+	DiskUsageFn           doctor.DiskUsageFunc
+	PrevSHA               *string
+	AllowProtected        bool
+	AllowDirty            bool
+	GrepPatterns          []string
+	AutoRefs              *bool
+	IncludeSkills         *bool
+	IncludePrescreens     *bool
+	RunTests              bool
+	TestCmd               *string
+	TestTimeout           *int
+	PreCommit             bool
+	Simplify              bool
+	ScopePaths            []string
+	Freeze                bool
+	ForceSecurityAudit    bool
+	ForcePerformanceAudit bool
+	CacheDirOverride      string
+	Now                   *time.Time
 }
 
 // SweepPrepReport is the structured result returned by PrepareSweep.
@@ -2450,9 +2452,9 @@ func resolvePerformanceTriggersAndDomains(
 	perfPrescreenFindings []prescreens.PrescreenFinding,
 ) ([]skills.PerformanceTrigger, bool, []string) {
 	performanceTriggers := []skills.PerformanceTrigger{}
-	if performanceAuditEnabled && hasReviewableFiles {
+	if performanceAuditEnabled {
 		var prescreenPerfTriggers []skills.PerformanceTrigger
-		if len(perfPrescreenFindings) > 0 {
+		if hasReviewableFiles && len(perfPrescreenFindings) > 0 {
 			perfByPath := make(map[string][]string)
 			for _, pf := range perfPrescreenFindings {
 				loc := pf.Path
@@ -2478,7 +2480,9 @@ func resolvePerformanceTriggersAndDomains(
 				})
 			}
 		}
-		performanceTriggers = mergePerformanceTriggers(surfacePerfTriggers, prescreenPerfTriggers)
+		if hasReviewableFiles || len(surfacePerfTriggers) > 0 {
+			performanceTriggers = mergePerformanceTriggers(surfacePerfTriggers, prescreenPerfTriggers)
+		}
 	}
 	performanceAuditRequired := len(performanceTriggers) > 0
 
@@ -2808,23 +2812,33 @@ func runSweepPrescreensAndAudits(
 ) (sweepAuditResult, error) {
 	reviewablePaths := collectReviewablePaths(diffs.reviewableFiles, exemptPatterns)
 
-	securityAuditEnabled := cfg.Bar.SecurityAudit
-	performanceAuditEnabled := cfg.Bar.PerformanceAudit
-
-	securityTriggers := []skills.SecurityTrigger{}
-	surfacePerfTriggers := []skills.PerformanceTrigger{}
-	if len(diffs.reviewableFiles) > 0 && (securityAuditEnabled || performanceAuditEnabled) {
-		securityTriggers, surfacePerfTriggers = skills.DetectAuditSurfaces(
-			reviewablePaths,
-			diffs.diffText,
-			skills.AuditSurfaceOptions{
-				RepoSubpath:        repoSubpath,
-				IncludeSecurity:    securityAuditEnabled,
-				IncludePerformance: performanceAuditEnabled,
-			},
-		)
+	auditPaths := reviewablePaths
+	auditDiff := diffs.diffText
+	if len(diffs.reviewableFiles) == 0 {
+		auditPaths = nil
+		auditDiff = ""
 	}
-	securityAuditRequired := len(securityTriggers) > 0
+	auditEval := skills.EvaluateAuditSurfaces(
+		auditPaths,
+		auditDiff,
+		skills.AuditSurfaceOptions{
+			RepoSubpath:           repoSubpath,
+			IncludeSecurity:       cfg.Bar.EffectiveSecurityAuditEnabled(),
+			IncludePerformance:    cfg.Bar.EffectivePerformanceAuditEnabled(),
+			CaseInsensitivePaths:  caseInsensitive,
+			SecurityAuditMode:     cfg.Bar.EffectiveSecurityAuditMode(),
+			PerformanceAuditMode:  cfg.Bar.EffectivePerformanceAuditMode(),
+			SecurityAuditPaths:    cfg.Bar.SecurityAuditPaths,
+			PerformanceAuditPaths: cfg.Bar.PerformanceAuditPaths,
+			ForceSecurityAudit:    opts.ForceSecurityAudit,
+			ForcePerformanceAudit: opts.ForcePerformanceAudit,
+		},
+	)
+	securityAuditEnabled := auditEval.SecurityAuditEnabled
+	performanceAuditEnabled := auditEval.PerformanceAuditEnabled
+	securityTriggers := auditEval.SecurityTriggers
+	surfacePerfTriggers := auditEval.PerformanceTriggers
+	securityAuditRequired := auditEval.SecurityAuditRequired
 
 	prescreenFindings := []prescreens.PrescreenFinding{}
 	perfPrescreenFindings := []prescreens.PrescreenFinding{}
@@ -2858,7 +2872,7 @@ func runSweepPrescreensAndAudits(
 		}
 		fusedSimplifyRan = true
 
-		psReport := runSweepPrescreensWithDedup(root, diffs.diffText, diffs.reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg, false)
+		psReport := runSweepPrescreensWithDedup(root, diffs.diffText, diffs.reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg, performanceAuditEnabled, false)
 		dedupCheck := prescreens.AdvisoryDedupPrescreenCheck(fusedDedupFindings)
 		replaced := false
 		for i := range psReport.Checks {
@@ -2876,7 +2890,7 @@ func runSweepPrescreensAndAudits(
 		checkList = append(checkList, psReport.Checks...)
 		ok = !checks.HasFailures(checkList)
 	} else if runPrescreens {
-		psReport := runSweepPrescreens(root, diffs.diffText, diffs.reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg)
+		psReport := runSweepPrescreens(root, diffs.diffText, diffs.reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg, performanceAuditEnabled)
 		prescreenFindings = psReport.Findings
 		perfPrescreenFindings = psReport.PerfFindings
 		checkList = append(checkList, psReport.Checks...)
@@ -3247,6 +3261,14 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		simp.required,
 		cfg.Profile,
 	)
+	if effectiveZeroChange {
+		if audit.securityAuditRequired && !containsString(requiredReviewPasses, sweepreceipt.PassSecurityAudit) {
+			requiredReviewPasses = append(requiredReviewPasses, sweepreceipt.PassSecurityAudit)
+		}
+		if audit.performanceAuditRequired && !containsString(requiredReviewPasses, sweepreceipt.PassPerformanceAudit) {
+			requiredReviewPasses = append(requiredReviewPasses, sweepreceipt.PassPerformanceAudit)
+		}
+	}
 
 	if hasTreeHash && !gitState.dirty {
 		resolveOpts := config.ResolveOptions{HomeDir: resolvedHome}
@@ -3275,7 +3297,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		specialistRouting *skills.DiffSkillRouting
 		liveCtx           *skills.RepoContextPacket
 	)
-	if includeSkills && !effectiveZeroChange {
+	if includeSkills && (!effectiveZeroChange || audit.securityAuditRequired || audit.performanceAuditRequired) {
 		specialistRouting, liveCtx, err = routeSweepSpecialistsPhase(ctx, root, cfg, skillsHome, effectiveBase, audit, simp, opts)
 		if err != nil {
 			return nil, err
@@ -3442,8 +3464,9 @@ func runSweepPrescreens(
 	caseInsensitive bool,
 	exemptPatterns []string,
 	cfg *config.Config,
+	enablePerfPrescreen bool,
 ) prescreens.PrescreenReport {
-	return runSweepPrescreensWithDedup(root, diffText, reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg, cfg.Simplify.DedupPrescreen)
+	return runSweepPrescreensWithDedup(root, diffText, reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg, enablePerfPrescreen, cfg.Simplify.DedupPrescreen)
 }
 
 func runSweepPrescreensWithDedup(
@@ -3454,6 +3477,7 @@ func runSweepPrescreensWithDedup(
 	caseInsensitive bool,
 	exemptPatterns []string,
 	cfg *config.Config,
+	enablePerfPrescreen bool,
 	enableDedupPrescreen bool,
 ) prescreens.PrescreenReport {
 	changedPaths := make([]string, 0, len(reviewableFiles))
@@ -3468,7 +3492,7 @@ func runSweepPrescreensWithDedup(
 		RepoSubpath:            repoSubpath,
 		CaseInsensitiveSubpath: caseInsensitive,
 		ExemptPatterns:         exemptPatterns,
-		EnablePerfPrescreen:    prescreens.Bool(cfg.Bar.PerformanceAudit),
+		EnablePerfPrescreen:    prescreens.Bool(enablePerfPrescreen),
 		EnableDedupPrescreen:   prescreens.Bool(enableDedupPrescreen),
 		DedupMinLines:          cfg.Simplify.MinLines,
 		DedupTestMinLines:      cfg.Simplify.TestMinLines,

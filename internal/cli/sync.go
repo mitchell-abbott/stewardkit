@@ -17,17 +17,18 @@ type syncActionJSON struct {
 }
 
 type syncJSONPayload struct {
-	OK                      bool             `json:"ok"`
-	Repo                    string           `json:"repo"`
-	Check                   bool             `json:"check"`
-	DryRun                  bool             `json:"dry_run"`
-	Actions                 []syncActionJSON `json:"actions"`
-	Errors                  []string         `json:"errors"`
-	HarnessesBackfill       *string          `json:"harnesses_backfill,omitempty"`
-	HarnessesBackfillDetail *string          `json:"harnesses_backfill_detail,omitempty"`
-	ConfigBackfill          *string          `json:"config_backfill,omitempty"`
-	ConfigBackfillDetail    *string          `json:"config_backfill_detail,omitempty"`
-	ConfigBackfillChanges   *[]string        `json:"config_backfill_changes,omitempty"`
+	OK                      bool                            `json:"ok"`
+	Repo                    string                          `json:"repo"`
+	Check                   bool                            `json:"check"`
+	DryRun                  bool                            `json:"dry_run"`
+	Actions                 []syncActionJSON                `json:"actions"`
+	Errors                  []string                        `json:"errors"`
+	HarnessesBackfill       *string                         `json:"harnesses_backfill,omitempty"`
+	HarnessesBackfillDetail *string                         `json:"harnesses_backfill_detail,omitempty"`
+	ConfigBackfill          *string                         `json:"config_backfill,omitempty"`
+	ConfigBackfillDetail    *string                         `json:"config_backfill_detail,omitempty"`
+	ConfigBackfillChanges   *[]string                       `json:"config_backfill_changes,omitempty"`
+	CanonicalRules          *installer.CanonicalRulesResult `json:"canonical_rules,omitempty"`
 }
 
 func toSyncActionJSON(results []installer.FileSyncResult) []syncActionJSON {
@@ -65,6 +66,7 @@ func (a *App) newSyncCommand() *cobra.Command {
 		check             bool
 		backfillHarnesses bool
 		backfillConfig    bool
+		strictCanonical   bool
 		common            dryRunJSONFlags
 	)
 
@@ -79,6 +81,7 @@ func (a *App) newSyncCommand() *cobra.Command {
 				DryRun:            common.dryRun,
 				BackfillHarnesses: backfillHarnesses,
 				BackfillConfig:    backfillConfig,
+				StrictCanonical:   strictCanonical,
 			})
 			if err != nil {
 				return a.emitError("sync", err, common.asJSON)
@@ -105,6 +108,10 @@ func (a *App) newSyncCommand() *cobra.Command {
 					changes := prescreens.RedactStringSlice(report.ConfigBackfillChanges)
 					payload.ConfigBackfillChanges = &changes
 				}
+				if report.CanonicalRules != nil {
+					cr := report.CanonicalRules.RedactedCopy()
+					payload.CanonicalRules = &cr
+				}
 				return a.emitCommandJSONStatus("sync", payload, report.OK())
 			}
 
@@ -112,7 +119,11 @@ func (a *App) newSyncCommand() *cobra.Command {
 			if common.dryRun {
 				prefix = "[dry-run] "
 			}
-			rows := make([][3]string, 0, len(report.Results)+len(report.Errors)+2)
+			extraCap := 3
+			if report.CanonicalRules != nil {
+				extraCap += len(report.CanonicalRules.Violations)
+			}
+			rows := make([][3]string, 0, len(report.Results)+len(report.Errors)+extraCap)
 			if report.HarnessesBackfill != nil {
 				rows = append(rows, [3]string{
 					"PASS",
@@ -128,6 +139,13 @@ func (a *App) newSyncCommand() *cobra.Command {
 				})
 			}
 			rows = appendSyncResultRows(rows, prefix, report, true)
+			if report.CanonicalRules != nil {
+				cr := report.CanonicalRules.RedactedCopy()
+				rows = append(rows, [3]string{cr.Status, "canonical_rules", cr.Detail})
+				for _, v := range cr.Violations {
+					rows = append(rows, [3]string{cr.Status, v.Path, v.Detail})
+				}
+			}
 			printTable(a.Stdout, rows)
 			return statusExitError(report.OK())
 		},
@@ -144,7 +162,13 @@ func (a *App) newSyncCommand() *cobra.Command {
 		&backfillConfig,
 		"backfill-config",
 		false,
-		`Surgically backfill missing [stewardkit.specialists] and [stewardkit.simplify] defaults and clear legacy recommended_specialist_catalog in .stewardkit.toml before syncing.`,
+		`Surgically backfill missing [stewardkit.bar] audit defaults, [stewardkit.specialists], and [stewardkit.simplify] defaults and clear legacy recommended_specialist_catalog in .stewardkit.toml before syncing.`,
+	)
+	cmd.Flags().BoolVar(
+		&strictCanonical,
+		"strict-canonical",
+		false,
+		"Promote secondary harness rule duplication or oversized unmanaged prose from WARN to FAIL.",
 	)
 	common.bind(cmd.Flags(), "", "Output sync results as JSON.")
 	return cmd

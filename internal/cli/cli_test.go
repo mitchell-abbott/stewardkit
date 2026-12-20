@@ -960,8 +960,8 @@ func TestSyncBackfillConfigAndUserConfigBackfillCLI(t *testing.T) {
 	if bfResp["ok"] != true || bfResp["action"] != "would-update" || bfResp["dry_run"] != true {
 		t.Errorf("unexpected dry-run JSON: %+v", bfResp)
 	}
-	if changes, ok := bfResp["changes"].([]any); !ok || len(changes) != 4 {
-		t.Errorf("unexpected dry-run changes (want 4: catalog, git, specialists, simplify): %+v", bfResp["changes"])
+	if changes, ok := bfResp["changes"].([]any); !ok || len(changes) != 5 {
+		t.Errorf("unexpected dry-run changes (want 5: catalog, git, bar, specialists, simplify): %+v", bfResp["changes"])
 	}
 
 	code, realOut, errOut := runCLI(t, nil, "user-config", "backfill", "--home", home, "--json")
@@ -1098,6 +1098,52 @@ func TestSyncBackfillConfigAndUserConfigBackfillCLI(t *testing.T) {
 			t.Errorf("user-config backfill --home dangling/..: code=%d out=%q", code, badOut)
 		}
 	}
+
+	t.Run("wave4b_sync_strict_canonical", func(t *testing.T) {
+		canonRepo := t.TempDir()
+		writeFixtureFile(t, canonRepo, config.ConfigFilename, "[stewardkit]\nprofile = \"standard\"\nharnesses = [\"claude\", \"codex\"]\n")
+		writeFixtureFile(t, canonRepo, "AGENTS.md", "# Repo Rules\n\n## Architecture Contract\n\nCanonical rules live here.\n")
+		writeFixtureFile(t, canonRepo, "CLAUDE.md", "# Secondary Rules\n\n## Architecture Contract\n\nDuplicated canonical section.\n")
+
+		// First sync writes managed blocks into both AGENTS.md and CLAUDE.md.
+		code, initSyncOut, errOut := runCLI(t, nil, "sync", canonRepo, "--json")
+		if code != 0 {
+			t.Fatalf("initial sync failed (%d): %s %s", code, initSyncOut, errOut)
+		}
+
+		// Default sync --check surfaces canonical_rules WARN but exits 0.
+		code, warnJSON, errOut := runCLI(t, nil, "sync", canonRepo, "--check", "--json")
+		if code != 0 {
+			t.Fatalf("sync --check default should exit 0 on canonical_rules WARN: code=%d out=%s err=%s", code, warnJSON, errOut)
+		}
+		var warnResp map[string]any
+		if err := json.Unmarshal([]byte(warnJSON), &warnResp); err != nil {
+			t.Fatal(err)
+		}
+		crWarn, ok := warnResp["canonical_rules"].(map[string]any)
+		if !ok || crWarn["status"] != "WARN" || crWarn["ok"] != true {
+			t.Errorf("sync --check canonical_rules = %+v, want status=WARN ok=true", warnResp["canonical_rules"])
+		}
+
+		// sync --check --strict-canonical fails closed with exit 1 and canonical_rules FAIL in JSON and text.
+		code, failJSON, _ := runCLI(t, nil, "sync", canonRepo, "--check", "--strict-canonical", "--json")
+		if code != 1 {
+			t.Fatalf("sync --check --strict-canonical expected exit 1, got %d (%s)", code, failJSON)
+		}
+		var failResp map[string]any
+		if err := json.Unmarshal([]byte(failJSON), &failResp); err != nil {
+			t.Fatal(err)
+		}
+		crFail, ok := failResp["canonical_rules"].(map[string]any)
+		if failResp["ok"] != false || !ok || crFail["status"] != "FAIL" || crFail["ok"] != false {
+			t.Errorf("sync --check --strict-canonical JSON = %+v, want ok=false canonical_rules FAIL", failResp)
+		}
+
+		code, failHuman, _ := runCLI(t, nil, "sync", canonRepo, "--check", "--strict-canonical")
+		if code != 1 || !strings.Contains(failHuman, "FAIL") || !strings.Contains(failHuman, "canonical_rules") || !strings.Contains(failHuman, "CLAUDE.md") {
+			t.Errorf("sync --check --strict-canonical human output unexpected: code=%d out=%q", code, failHuman)
+		}
+	})
 }
 
 func TestCLISweepPrepSimplifyFlagsAndValidation(t *testing.T) {
@@ -1211,6 +1257,84 @@ func redundantCheck(x int) bool {
 			if strings.Contains(combined, secret) || strings.Contains(combined, "Q1w2E3r4T5") || strings.Contains(combined, "mysecretpass") {
 				t.Errorf("%s leaked raw secret/credential in CLI error output: %q", tc.name, combined)
 			}
+		}
+	})
+
+	// 4. Wave 4B: --force-security-audit and --force-performance-audit work in both diff and baseline modes even when configured "off".
+	t.Run("wave4b_force_security_and_performance_audit", func(t *testing.T) {
+		t.Parallel()
+		fTmp := makeTempDirResolved(t)
+		fHome := filepath.Join(fTmp, "home")
+		fRepo := filepath.Join(fTmp, "repo")
+		if err := os.MkdirAll(fHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFixtureFile(t, fRepo, config.ConfigFilename, `[stewardkit]
+profile = "light"
+
+[stewardkit.bar]
+security_audit_mode = "off"
+performance_audit_mode = "off"
+`)
+		writeFixtureFile(t, fRepo, "notes.txt", "hello world\n")
+		initGitFixture(t, fRepo, "main")
+		runGitFixture(t, fRepo, "add", "-A")
+		runGitFixture(t, fRepo, "commit", "-m", "initial")
+		runGitFixture(t, fRepo, "checkout", "-b", "feat/force-audit-cli")
+		writeFixtureFile(t, fRepo, "notes.txt", "hello world updated\n")
+		runGitFixture(t, fRepo, "add", "-A")
+		runGitFixture(t, fRepo, "commit", "-m", "update notes")
+
+		// Without force flags, both audits stay disabled and not required.
+		code, offOut, errOut := runCLI(t, nil, "sweep-prep", fRepo, "--skip-checks", "--no-skills", "--home", fHome, "--json")
+		if code != 0 {
+			t.Fatalf("sweep-prep off failed (%d): %s %s", code, offOut, errOut)
+		}
+		var offPayload map[string]any
+		if err := json.Unmarshal([]byte(offOut), &offPayload); err != nil {
+			t.Fatal(err)
+		}
+		if offPayload["security_audit_required"] != false || offPayload["performance_audit_required"] != false {
+			t.Errorf("without force flags expected both audits not required, got sec=%v perf=%v",
+				offPayload["security_audit_required"], offPayload["performance_audit_required"])
+		}
+
+		// With --force-security-audit and --force-performance-audit in diff mode, both become required.
+		code, forceDiffOut, errOut := runCLI(t, nil,
+			"sweep-prep", fRepo,
+			"--skip-checks", "--no-skills",
+			"--force-security-audit", "--force-performance-audit",
+			"--home", fHome, "--json",
+		)
+		if code != 0 {
+			t.Fatalf("sweep-prep force diff failed (%d): %s %s", code, forceDiffOut, errOut)
+		}
+		var forceDiff map[string]any
+		if err := json.Unmarshal([]byte(forceDiffOut), &forceDiff); err != nil {
+			t.Fatal(err)
+		}
+		if forceDiff["security_audit_required"] != true || forceDiff["performance_audit_required"] != true {
+			t.Errorf("diff sweep-prep with force flags expected both required=true, got sec=%v perf=%v",
+				forceDiff["security_audit_required"], forceDiff["performance_audit_required"])
+		}
+
+		// With --baseline + force flags, both baseline report and chunks require both audits.
+		code, forceBaseOut, errOut := runCLI(t, nil,
+			"sweep-prep", fRepo,
+			"--baseline", "--skip-checks", "--no-skills",
+			"--force-security-audit", "--force-performance-audit",
+			"--home", fHome, "--json",
+		)
+		if code != 0 {
+			t.Fatalf("sweep-prep force baseline failed (%d): %s %s", code, forceBaseOut, errOut)
+		}
+		var forceBase map[string]any
+		if err := json.Unmarshal([]byte(forceBaseOut), &forceBase); err != nil {
+			t.Fatal(err)
+		}
+		if forceBase["security_audit_required"] != true || forceBase["performance_audit_required"] != true {
+			t.Errorf("baseline sweep-prep with force flags expected both required=true, got sec=%v perf=%v",
+				forceBase["security_audit_required"], forceBase["performance_audit_required"])
 		}
 	})
 }

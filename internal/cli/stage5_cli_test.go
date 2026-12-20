@@ -121,6 +121,8 @@ func TestStage5All16SubcommandsRegistered(t *testing.T) {
 		{"skills", "list", "--help"},
 		{"skills", "match", "--help"},
 		{"nits", "add", "--help"},
+		{"nits", "resolve", "--help"},
+		{"nits", "lint", "--help"},
 		{"nits", "archive", "--help"},
 		{"nits", "sync-github", "--help"},
 		{"findings", "record", "--help"},
@@ -144,6 +146,7 @@ func TestStage5All16SubcommandsRegistered(t *testing.T) {
 	// Missing required flags exit with code 2.
 	requiredFlagCases := [][]string{
 		{"nits", "add"},
+		{"nits", "resolve"},
 		{"findings", "record"},
 		{"findings", "drop"},
 		{"findings", "complete"},
@@ -465,6 +468,235 @@ func TestStage5NitsAndFindingsCLI(t *testing.T) {
 	if code != 0 || !strings.Contains(chatNitOut, "global chat mode") {
 		t.Errorf("global chat nits add failed: code=%d out=%q err=%q", code, chatNitOut, errOut)
 	}
+
+	t.Run("wave4b_nits_resolve_lint_dedup_category_unlinked", func(t *testing.T) {
+		wRepo := filepath.Join(makeTempDirResolved(t), "wave4b_nits_repo")
+		setupProjectGitRepo(t, wRepo)
+
+		// 1. Add open nit, verify dedup without --allow-duplicate, and force duplicate with --allow-duplicate.
+		code, add1JSON, errOut := runCLI(t, nil,
+			"nits", "add", wRepo,
+			"--category", "style",
+			"--location", "src/app.py:10",
+			"--note", "Prefer explicit return type",
+			"--home", home,
+			"--json",
+		)
+		if code != 0 {
+			t.Fatalf("nits add #1 failed (%d): %s %s", code, add1JSON, errOut)
+		}
+		var add1Resp map[string]any
+		if err := json.Unmarshal([]byte(add1JSON), &add1Resp); err != nil {
+			t.Fatal(err)
+		}
+		if add1Resp["deduplicated"] != false {
+			t.Errorf("first add should not be deduplicated: %+v", add1Resp)
+		}
+
+		code, dedupJSON, errOut := runCLI(t, nil,
+			"nits", "add", wRepo,
+			"--category", "style",
+			"--location", "src/app.py:10",
+			"--note", "Prefer explicit return type",
+			"--home", home,
+			"--json",
+		)
+		if code != 0 {
+			t.Fatalf("nits add dedup failed (%d): %s %s", code, dedupJSON, errOut)
+		}
+		var dedupResp map[string]any
+		if err := json.Unmarshal([]byte(dedupJSON), &dedupResp); err != nil {
+			t.Fatal(err)
+		}
+		if dedupResp["deduplicated"] != true || dedupResp["existing_id"] == "" {
+			t.Errorf("expected deduplicated=true and non-empty existing_id, got %+v", dedupResp)
+		}
+		existingID := dedupResp["existing_id"].(string)
+
+		// Human dedup output smoke check.
+		code, dedupHuman, errOut := runCLI(t, nil,
+			"nits", "add", wRepo,
+			"--category", "style",
+			"--location", "src/app.py:10",
+			"--note", "Prefer explicit return type",
+			"--home", home,
+		)
+		if code != 0 || !strings.Contains(dedupHuman, "deduplicated") || !strings.Contains(dedupHuman, existingID) {
+			t.Errorf("unexpected dedup human output: code=%d out=%q err=%q", code, dedupHuman, errOut)
+		}
+
+		// Add a linked open nit in docs category, plus an unlinked open nit in dx category.
+		code, _, errOut = runCLI(t, nil,
+			"nits", "add", wRepo,
+			"--category", "dx",
+			"--location", "README.md:5",
+			"--note", "Linked nit",
+			"--issue", "#99",
+			"--home", home,
+			"--json",
+		)
+		if code != 0 {
+			t.Fatalf("nits add linked failed (%d): %s", code, errOut)
+		}
+		code, _, errOut = runCLI(t, nil,
+			"nits", "add", wRepo,
+			"--category", "dx",
+			"--location", "README.md:12",
+			"--note", "Already done nit",
+			"--status", "Resolved",
+			"--home", home,
+			"--json",
+		)
+		if code != 0 {
+			t.Fatalf("nits add resolved dx failed (%d): %s", code, errOut)
+		}
+
+		// 2. nits list --unlinked returns ONLY the unlinked open nit (not the #99 linked nit or Resolved nit).
+		code, unlinkedJSON, errOut := runCLI(t, nil, "nits", "list", wRepo, "--unlinked", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("nits list --unlinked failed (%d): %s %s", code, unlinkedJSON, errOut)
+		}
+		var listResp map[string]any
+		if err := json.Unmarshal([]byte(unlinkedJSON), &listResp); err != nil {
+			t.Fatal(err)
+		}
+		items := listResp["items"].([]any)
+		if listResp["unlinked_only"] != true || len(items) != 1 {
+			t.Errorf("nits list --unlinked: unlinked_only=%v len(items)=%d, want true and 1 (%s)", listResp["unlinked_only"], len(items), unlinkedJSON)
+		}
+		code, unlinkedHuman, _ := runCLI(t, nil, "nits", "list", wRepo, "--unlinked", "--home", home)
+		if code != 0 || !strings.Contains(unlinkedHuman, "unlinked=true") {
+			t.Errorf("nits list --unlinked human output missing unlinked=true: code=%d out=%q", code, unlinkedHuman)
+		}
+
+		// 3. --allow-duplicate creates a second open row with the same fingerprint -> nits lint warns in default, fails in --strict.
+		code, dupJSON, errOut := runCLI(t, nil,
+			"nits", "add", wRepo,
+			"--category", "style",
+			"--location", "src/app.py:10",
+			"--note", "Prefer explicit return type",
+			"--allow-duplicate",
+			"--home", home,
+			"--json",
+		)
+		if code != 0 || !strings.Contains(dupJSON, `"deduplicated": false`) {
+			t.Fatalf("nits add --allow-duplicate failed: code=%d out=%q err=%q", code, dupJSON, errOut)
+		}
+
+		code, lintWarnJSON, errOut := runCLI(t, nil, "nits", "lint", wRepo, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("nits lint default should exit 0 on advisory warning: code=%d out=%s err=%s", code, lintWarnJSON, errOut)
+		}
+		var lintWarn map[string]any
+		if err := json.Unmarshal([]byte(lintWarnJSON), &lintWarn); err != nil {
+			t.Fatal(err)
+		}
+		if lintWarn["ok"] != true {
+			t.Errorf("nits lint default ok=%v, want true", lintWarn["ok"])
+		}
+
+		code, lintStrictJSON, _ := runCLI(t, nil, "nits", "lint", wRepo, "--strict", "--home", home, "--json")
+		if code != 1 {
+			t.Fatalf("nits lint --strict should exit 1 on duplicate open fingerprint: code=%d out=%s", code, lintStrictJSON)
+		}
+		var lintStrict map[string]any
+		if err := json.Unmarshal([]byte(lintStrictJSON), &lintStrict); err != nil {
+			t.Fatal(err)
+		}
+		if lintStrict["ok"] != false {
+			t.Errorf("nits lint --strict ok=%v, want false", lintStrict["ok"])
+		}
+		code, lintStrictHuman, _ := runCLI(t, nil, "nits", "lint", wRepo, "--strict", "--home", home)
+		if code != 1 || !strings.Contains(lintStrictHuman, "FAIL") || !strings.Contains(lintStrictHuman, "duplicate_open_fingerprint") {
+			t.Errorf("nits lint --strict human output unexpected: code=%d out=%q", code, lintStrictHuman)
+		}
+
+		// 4. nits resolve fails closed on ambiguous duplicated ID, and succeeds on a unique nit ID.
+		code, ambigJSON, _ := runCLI(t, nil, "nits", "resolve", existingID, wRepo, "--home", home, "--json")
+		if code != 1 || !strings.Contains(ambigJSON, "ambiguous") {
+			t.Errorf("nits resolve on duplicated ID expected exit 1 ambiguous error, got code=%d out=%q", code, ambigJSON)
+		}
+
+		// Add a unique open nit in style, find its ID via nits list, and resolve it (auto-searching categories).
+		code, _, errOut = runCLI(t, nil,
+			"nits", "add", wRepo,
+			"--category", "style",
+			"--location", "src/app.py:25",
+			"--note", "Unique nit to resolve",
+			"--home", home,
+			"--json",
+		)
+		if code != 0 {
+			t.Fatalf("nits add unique style nit failed (%d): %s", code, errOut)
+		}
+		code, styleListJSON, errOut := runCLI(t, nil, "nits", "list", wRepo, "--category", "style", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("nits list style failed (%d): %s %s", code, styleListJSON, errOut)
+		}
+		var styleList struct {
+			Items []struct {
+				ID       string `json:"id"`
+				Location string `json:"location"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal([]byte(styleListJSON), &styleList); err != nil {
+			t.Fatal(err)
+		}
+		var uniqueID string
+		for _, it := range styleList.Items {
+			if it.Location == "src/app.py:25" {
+				uniqueID = it.ID
+				break
+			}
+		}
+		if uniqueID == "" {
+			t.Fatalf("could not find unique nit ID in style list: %s", styleListJSON)
+		}
+
+		code, resJSON, errOut := runCLI(t, nil,
+			"nits", "resolve", uniqueID, wRepo,
+			"--status", "Closed",
+			"--issue", "#77",
+			"--note", "Cleaned up in PR",
+			"--home", home,
+			"--json",
+		)
+		if code != 0 {
+			t.Fatalf("nits resolve failed (%d): %s %s", code, resJSON, errOut)
+		}
+		var resPayload map[string]any
+		if err := json.Unmarshal([]byte(resJSON), &resPayload); err != nil {
+			t.Fatal(err)
+		}
+		if resPayload["ok"] != true || resPayload["status"] != "Closed" || resPayload["issue"] != "#77" || resPayload["category"] != "style" {
+			t.Errorf("unexpected nits resolve payload: %+v", resPayload)
+		}
+		// Operational error on missing ID -> exit 1; usage error on missing positional arg -> exit 2.
+		code, missOut, _ := runCLI(t, nil, "nits", "resolve", "NIT-DOES-NOT-EXIST", wRepo, "--home", home, "--json")
+		if code != 1 || !strings.Contains(missOut, `"ok": false`) {
+			t.Errorf("nits resolve missing ID: code=%d out=%q, want exit 1", code, missOut)
+		}
+		code, _, _ = runCLI(t, nil, "nits", "resolve")
+		if code != 2 {
+			t.Errorf("nits resolve with 0 args: code=%d, want exit 2", code)
+		}
+
+		// 5. nits archive --category style archives ONLY style (leaving dx's Resolved row active).
+		code, archCatJSON, errOut := runCLI(t, nil, "nits", "archive", wRepo, "--category", "style", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("nits archive --category style failed (%d): %s %s", code, archCatJSON, errOut)
+		}
+		var archCat map[string]any
+		if err := json.Unmarshal([]byte(archCatJSON), &archCat); err != nil {
+			t.Fatal(err)
+		}
+		if archCat["archived_count"] != float64(1) {
+			t.Errorf("nits archive --category style archived_count=%v, want 1 (%s)", archCat["archived_count"], archCatJSON)
+		}
+		if _, err := os.Stat(filepath.Join(wRepo, "docs/nits/archive/dx.md")); !os.IsNotExist(err) {
+			t.Errorf("nits archive --category style must not archive dx.md")
+		}
+	})
 }
 
 func TestStage5DoctorSweepPrepDeliveryCleanupCLI(t *testing.T) {

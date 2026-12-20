@@ -26,6 +26,7 @@ type SyncOptions struct {
 	Config            *config.Config
 	BackfillHarnesses bool
 	BackfillConfig    bool
+	StrictCanonical   bool
 }
 
 // UninstallRepoOptions controls UninstallRepo behavior.
@@ -274,6 +275,10 @@ func SyncRepo(ctx context.Context, repoRoot string, opts SyncOptions) (*SyncRepo
 		cfg = loaded
 	}
 
+	if cfg != nil && cfg.Mode == config.ModeExcluded {
+		return nil, &config.ConfigError{Msg: "directory is excluded by user config (projectless.exclude_paths)"}
+	}
+
 	report := &SyncReport{
 		RepoRoot:                root,
 		Results:                 []FileSyncResult{},
@@ -427,6 +432,23 @@ func SyncRepo(ctx context.Context, repoRoot string, opts SyncOptions) (*SyncRepo
 			BytesSize: byteLen,
 			MaxBytes:  target.MaxBytes,
 		})
+	}
+
+	if rootExists && cfg != nil && cfg.Mode == config.ModeProject && len(report.Errors) == 0 {
+		canonRes, cerr := CheckCanonicalRules(ctx, root, CanonicalRulesOptions{
+			StrictCanonical: opts.StrictCanonical,
+			Config:          cfg,
+		})
+		if cerr != nil {
+			var markerErr *markers.MarkerError
+			if errors.As(cerr, &markerErr) {
+				report.Errors = append(report.Errors, markerErr.Error())
+			} else {
+				return nil, cerr
+			}
+		} else {
+			report.CanonicalRules = canonRes
+		}
 	}
 
 	return report, nil

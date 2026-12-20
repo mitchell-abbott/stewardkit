@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -2463,15 +2464,16 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BackfillProjectConfigTOML(legacy): %v", err)
 	}
-	if res.Action != "updated" || len(res.Changes) != 3 {
+	if res.Action != "updated" || len(res.Changes) != 4 {
 		t.Fatalf("unexpected backfill result: action=%q changes=%v", res.Action, res.Changes)
 	}
 	if !strings.Contains(res.Content, "# Header comment\r\n") ||
 		!strings.Contains(res.Content, "# recommended_specialist_catalog = \"https://github.com/msitarzewski/agency-agents\"\r\n") ||
 		!strings.Contains(res.Content, "recommended_specialist_catalog = \"\" # keep inline\r\n") ||
+		!strings.Contains(res.Content, "\r\n[stewardkit.bar]\r\nsecurity_audit_mode = \"auto\"\r\nsecurity_audit_paths = []\r\nperformance_audit_mode = \"auto\"\r\nperformance_audit_paths = []\r\n") ||
 		!strings.Contains(res.Content, "\r\n[stewardkit.specialists]\r\ntailor_missing = \"auto\"\r\nstorage = \"cache\"\r\nrepo_dir = \".stewardkit/specialists\"\r\nmin_match_score = 5.0\r\nttl_days = 30\r\ninstalled_stale_days = 90\r\n") ||
 		!strings.Contains(res.Content, "\r\n[stewardkit.simplify]\r\nauto_sweep = true\r\ndedup_prescreen = true\r\nmin_lines = 8\r\ntest_min_lines = 15\r\nmin_tokens = 50\r\nignore_globs = []\r\n") {
-		t.Errorf("CRLF/comments/specialists/simplify backfill output unexpected:\n%q", res.Content)
+		t.Errorf("CRLF/comments/bar/specialists/simplify backfill output unexpected:\n%q", res.Content)
 	}
 	if res.Config == nil || res.Config.RecommendedSpecialistCatalog != "" || res.Config.Specialists != config.DefaultSpecialistsConfig() || !res.Config.Simplify.AutoSweep || !res.Config.Simplify.DedupPrescreen || res.Config.Simplify.MinLines != config.DefaultSimplifyMinLines {
 		t.Errorf("validated Config mismatch: %+v", res.Config)
@@ -2809,6 +2811,7 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 	t.Run("user_git_push_policy_backfill_and_project_omission", func(t *testing.T) {
 		// 1. User config missing [stewardkit.git] appends [stewardkit.git] with push_policy = "on-delivery".
 		noGitUser := "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n\n" +
+			"[stewardkit.bar]\nsecurity_audit_mode = \"auto\"\nsecurity_audit_paths = []\nperformance_audit_mode = \"auto\"\nperformance_audit_paths = []\n\n" +
 			"[stewardkit.specialists]\ntailor_missing = \"auto\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\n\n" +
 			"[stewardkit.simplify]\nauto_sweep = true\ndedup_prescreen = true\nmin_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n"
 		resMissing, err := config.BackfillUserConfigTOML(noGitUser, config.UserConfigFilename)
@@ -2834,6 +2837,7 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 			"delivery_mode = \"direct-merge\" # personal default\r\n" +
 			"blocked_staged_globs = [\".env\", \"*.key\"]\r\n\r\n" +
 			"[stewardkit.specialists]\r\ntailor_missing = \"auto\"\r\nmin_match_score = 5.0\r\nttl_days = 30\r\ninstalled_stale_days = 90\r\n\r\n" +
+			"[stewardkit.bar]\r\nsecurity_audit_mode = \"auto\"\r\nsecurity_audit_paths = []\r\nperformance_audit_mode = \"auto\"\r\nperformance_audit_paths = []\r\n\r\n" +
 			"[stewardkit.simplify]\r\nauto_sweep = true\r\ndedup_prescreen = true\r\nmin_lines = 8\r\ntest_min_lines = 15\r\nmin_tokens = 50\r\nignore_globs = []\r\n"
 		resExisting, err := config.BackfillUserConfigTOML(existingGitUser, config.UserConfigFilename)
 		if err != nil {
@@ -2867,6 +2871,7 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 
 		// 4. Dotted key git.delivery_mode inside [stewardkit] inserts dotted git.push_policy; inline git table fails closed.
 		dottedGitUser := "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\ngit.delivery_mode = \"direct-merge\"\n\n" +
+			"[stewardkit.bar]\nsecurity_audit_mode = \"auto\"\nsecurity_audit_paths = []\nperformance_audit_mode = \"auto\"\nperformance_audit_paths = []\n\n" +
 			"[stewardkit.specialists]\ntailor_missing = \"auto\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\n\n" +
 			"[stewardkit.simplify]\nauto_sweep = true\ndedup_prescreen = true\nmin_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n"
 		resDotted, err := config.BackfillUserConfigTOML(dottedGitUser, config.UserConfigFilename)
@@ -3324,6 +3329,7 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 	for _, tc := range profileCases {
 		t.Run("project_"+tc.name, func(t *testing.T) {
 			in := "[stewardkit]\nschema_version = 1\n" + tc.profileLn +
+				"\n[stewardkit.bar]\nsecurity_audit_mode = \"auto\"\nsecurity_audit_paths = []\nperformance_audit_mode = \"auto\"\nperformance_audit_paths = []\n" +
 				"\n[stewardkit.specialists]\ntailor_missing = \"auto\"\nstorage = \"cache\"\nrepo_dir = \".stewardkit/specialists\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\n"
 			res, err := config.BackfillProjectConfigTOML(in, config.ConfigFilename)
 			if err != nil {
@@ -3349,6 +3355,7 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 		t.Run("user_"+tc.name, func(t *testing.T) {
 			in := "[stewardkit]\nschema_version = 1\n" + tc.profileLn +
 				"\n[stewardkit.git]\npush_policy = \"on-delivery\"\n" +
+				"\n[stewardkit.bar]\nsecurity_audit_mode = \"auto\"\nsecurity_audit_paths = []\nperformance_audit_mode = \"auto\"\nperformance_audit_paths = []\n" +
 				"\n[stewardkit.specialists]\ntailor_missing = \"auto\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\n"
 			res, err := config.BackfillUserConfigTOML(in, config.UserConfigFilename)
 			if err != nil {
@@ -3377,6 +3384,12 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 			"[stewardkit.simplify]\r\n" +
 			"min_lines = 99\r\n" +
 			"\"\"\"\r\n" +
+			"\r\n" +
+			"[stewardkit.bar]\r\n" +
+			"security_audit_mode = \"auto\"\r\n" +
+			"security_audit_paths = []\r\n" +
+			"performance_audit_mode = \"auto\"\r\n" +
+			"performance_audit_paths = []\r\n" +
 			"\r\n" +
 			"[stewardkit.simplify]\r\n" +
 			"# Keep custom thresholds\r\n" +
@@ -3456,6 +3469,12 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 					"schema_version = 1",
 					`profile = "` + tc.profile + `"`,
 					"",
+					"[stewardkit.bar]",
+					`security_audit_mode = "auto"`,
+					`security_audit_paths = []`,
+					`performance_audit_mode = "auto"`,
+					`performance_audit_paths = []`,
+					"",
 					"[stewardkit.specialists]",
 					`tailor_missing = "auto"`,
 					`storage = "cache"`,
@@ -3507,6 +3526,12 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 					"",
 					"[stewardkit.git]",
 					`push_policy = "on-delivery"`,
+					"",
+					"[stewardkit.bar]",
+					`security_audit_mode = "auto"`,
+					`security_audit_paths = []`,
+					`performance_audit_mode = "auto"`,
+					`performance_audit_paths = []`,
 					"",
 					"[stewardkit.specialists]",
 					`tailor_missing = "auto"`,
@@ -3593,6 +3618,288 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 		res2, err := config.BackfillProjectConfigTOML(res.Content, config.ConfigFilename)
 		if err != nil || res2.Action != "unchanged" {
 			t.Errorf("reversed order second run not idempotent: res=%+v err=%v", res2, err)
+		}
+	})
+}
+
+func TestBarAuditModeAndPathsConfigValidationPrecedenceAndBackfill(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	writeTestFile := func(t *testing.T, p, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(p), err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	t.Run("defaults_and_harmonization", func(t *testing.T) {
+		t.Parallel()
+		for _, prof := range config.ValidProfiles {
+			cfg, err := config.DefaultConfigForProfile(prof)
+			if err != nil {
+				t.Fatalf("DefaultConfigForProfile(%q): %v", prof, err)
+			}
+			if cfg.Bar.SecurityAuditMode != config.DefaultAuditMode ||
+				cfg.Bar.PerformanceAuditMode != config.DefaultAuditMode ||
+				cfg.Bar.SecurityAuditPaths == nil || len(cfg.Bar.SecurityAuditPaths) != 0 ||
+				cfg.Bar.PerformanceAuditPaths == nil || len(cfg.Bar.PerformanceAuditPaths) != 0 {
+				t.Errorf("profile %q unexpected bar audit defaults: %+v", prof, cfg.Bar)
+			}
+			if cfg.Bar.EffectiveSecurityAuditMode() != "auto" || !cfg.Bar.EffectiveSecurityAuditEnabled() {
+				t.Errorf("profile %q expected effective security mode auto", prof)
+			}
+			if cfg.Bar.EffectivePerformanceAuditMode() != "auto" || !cfg.Bar.EffectivePerformanceAuditEnabled() {
+				t.Errorf("profile %q expected effective performance mode auto", prof)
+			}
+		}
+
+		// Legacy bool = false harmonizes omitted/auto mode to "off".
+		b := config.DefaultBarConfig()
+		b.SecurityAudit = false
+		b.PerformanceAudit = false
+		if b.EffectiveSecurityAuditMode() != "off" || b.EffectiveSecurityAuditEnabled() {
+			t.Errorf("legacy security_audit=false did not harmonize to off")
+		}
+		if b.EffectivePerformanceAuditMode() != "off" || b.EffectivePerformanceAuditEnabled() {
+			t.Errorf("legacy performance_audit=false did not harmonize to off")
+		}
+
+		// Explicit mode = "off" overrides default bool = true.
+		b2 := config.DefaultBarConfig()
+		b2.SecurityAuditMode = "off"
+		b2.PerformanceAuditMode = "always"
+		if b2.EffectiveSecurityAuditMode() != "off" || b2.EffectiveSecurityAuditEnabled() {
+			t.Errorf("security_audit_mode=off should disable security audit")
+		}
+		if b2.EffectivePerformanceAuditMode() != "always" || !b2.EffectivePerformanceAuditEnabled() {
+			t.Errorf("performance_audit_mode=always should enable performance audit")
+		}
+	})
+
+	t.Run("validation_rejects_invalid_enums_conflicts_and_bad_globs", func(t *testing.T) {
+		t.Parallel()
+		badCases := []struct {
+			name    string
+			barTOML string
+			wantSub string
+		}{
+			{
+				name:    "invalid_security_audit_mode",
+				barTOML: "security_audit_mode = \"strict\"\n",
+				wantSub: "bar.security_audit_mode",
+			},
+			{
+				name:    "empty_security_audit_mode",
+				barTOML: "security_audit_mode = \"\"\n",
+				wantSub: "bar.security_audit_mode",
+			},
+			{
+				name:    "invalid_performance_audit_mode",
+				barTOML: "performance_audit_mode = \"never\"\n",
+				wantSub: "bar.performance_audit_mode",
+			},
+			{
+				name:    "conflict_security_false_with_always",
+				barTOML: "security_audit = false\nsecurity_audit_mode = \"always\"\n",
+				wantSub: "conflicts",
+			},
+			{
+				name:    "conflict_performance_false_with_always",
+				barTOML: "performance_audit = false\nperformance_audit_mode = \"always\"\n",
+				wantSub: "conflicts",
+			},
+			{
+				name:    "security_paths_traversal",
+				barTOML: "security_audit_paths = [\"../secrets/**\"]\n",
+				wantSub: "bar.security_audit_paths",
+			},
+			{
+				name:    "security_paths_absolute",
+				barTOML: "security_audit_paths = [\"/etc/passwd\"]\n",
+				wantSub: "bar.security_audit_paths",
+			},
+			{
+				name:    "performance_paths_bad_glob",
+				barTOML: "performance_audit_paths = [\"internal/[unclosed\"]\n",
+				wantSub: "invalid glob pattern",
+			},
+			{
+				name:    "performance_paths_nul",
+				barTOML: "performance_audit_paths = [\"a\\u0000b\"]\n",
+				wantSub: "NUL",
+			},
+		}
+
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				repo := t.TempDir()
+				home := t.TempDir()
+				writeTestFile(t, filepath.Join(repo, config.ConfigFilename),
+					"[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n\n[stewardkit.bar]\n"+tc.barTOML,
+				)
+				_, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+				var cfgErr *config.ConfigError
+				if !errors.As(err, &cfgErr) {
+					t.Fatalf("expected *ConfigError, got %T (%v)", err, err)
+				}
+				if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantSub)) {
+					t.Errorf("error %q missing %q", err.Error(), tc.wantSub)
+				}
+			})
+		}
+	})
+
+	t.Run("local_override_lockout_and_global_only_user_config", func(t *testing.T) {
+		t.Parallel()
+		// 1. All 4 new keys are locked out of .stewardkit.local.toml (not in 8-key allowlist).
+		for _, line := range []string{
+			`security_audit_mode = "off"`,
+			`performance_audit_mode = "off"`,
+			`security_audit_paths = ["internal/auth/**"]`,
+			`performance_audit_paths = ["internal/query/**"]`,
+		} {
+			repo := t.TempDir()
+			home := t.TempDir()
+			writeTestFile(t, filepath.Join(repo, config.ConfigFilename), "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\n")
+			writeTestFile(t, filepath.Join(repo, config.LocalConfigFilename), "[stewardkit.bar]\n"+line+"\n")
+			if _, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home}); err == nil {
+				t.Errorf(".stewardkit.local.toml should reject [stewardkit.bar] %s", line)
+			}
+		}
+
+		// 2. User config applies in Global Mode, NEVER in Project Mode.
+		home := t.TempDir()
+		userTOML := strings.Join([]string{
+			"[stewardkit]",
+			"schema_version = 1",
+			`profile = "standard"`,
+			"",
+			"[stewardkit.bar]",
+			`security_audit_mode = "always"`,
+			`security_audit_paths = ["internal/auth/**", "cmd/server.go"]`,
+			`performance_audit_mode = "off"`,
+			`performance_audit_paths = ["internal/cache/**"]`,
+			"",
+		}, "\n")
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("UserConfigPath: %v", err)
+		}
+		writeTestFile(t, ucPath, userTOML)
+
+		globalRepo := t.TempDir()
+		gRes, err := config.ResolveWithSources(ctx, globalRepo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("Global Mode load failed: %v", err)
+		}
+		if gRes.Config.Bar.SecurityAuditMode != "always" ||
+			gRes.Config.Bar.PerformanceAuditMode != "off" ||
+			!slices.Equal(gRes.Config.Bar.SecurityAuditPaths, []string{"internal/auth/**", "cmd/server.go"}) ||
+			!slices.Equal(gRes.Config.Bar.PerformanceAuditPaths, []string{"internal/cache/**"}) {
+			t.Errorf("Global Mode did not inherit user bar audit keys: %+v", gRes.Config.Bar)
+		}
+		for _, k := range []string{"bar.security_audit_mode", "bar.security_audit_paths", "bar.performance_audit_mode", "bar.performance_audit_paths"} {
+			if gRes.Sources[k] != "user" {
+				t.Errorf("Global Mode source[%q] = %q, want user", k, gRes.Sources[k])
+			}
+		}
+
+		projectRepo := t.TempDir()
+		writeTestFile(t, filepath.Join(projectRepo, config.ConfigFilename), "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\n")
+		pRes, err := config.ResolveWithSources(ctx, projectRepo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("Project Mode load failed: %v", err)
+		}
+		if pRes.Config.Bar.SecurityAuditMode != "auto" ||
+			pRes.Config.Bar.PerformanceAuditMode != "auto" ||
+			len(pRes.Config.Bar.SecurityAuditPaths) != 0 ||
+			len(pRes.Config.Bar.PerformanceAuditPaths) != 0 {
+			t.Errorf("Project Mode must ignore user [stewardkit.bar] audit keys, got: %+v", pRes.Config.Bar)
+		}
+
+		// Verify JSON serialization produces non-nil [] slices and ToDict/FlatItems include all 4 keys.
+		rawJSON, err := json.Marshal(pRes.Config.ToDict())
+		if err != nil {
+			t.Fatalf("json.Marshal(ToDict): %v", err)
+		}
+		if !strings.Contains(string(rawJSON), `"security_audit_paths":[]`) || !strings.Contains(string(rawJSON), `"performance_audit_paths":[]`) {
+			t.Errorf("expected non-nil empty JSON arrays for audit paths, got: %s", string(rawJSON))
+		}
+	})
+
+	t.Run("backfill_and_roundtrip_legacy_bool_preservation", func(t *testing.T) {
+		t.Parallel()
+		// Legacy project config with security_audit = false backfills security_audit_mode = "off"
+		// and performance_audit_mode = "auto", preserving existing keys and staying idempotent.
+		legacy := strings.Join([]string{
+			"[stewardkit]",
+			"schema_version = 1",
+			`profile = "standard"`,
+			"",
+			"[stewardkit.bar]",
+			"security_audit = false",
+			`protected_files = ["docs/intent.md"]`,
+			"",
+		}, "\n")
+		res, err := config.BackfillProjectConfigTOML(legacy, config.ConfigFilename)
+		if err != nil {
+			t.Fatalf("BackfillProjectConfigTOML(legacy bar): %v", err)
+		}
+		if res.Action != "updated" {
+			t.Fatalf("expected updated, got %q", res.Action)
+		}
+		if res.Config.Bar.SecurityAuditMode != "off" ||
+			res.Config.Bar.PerformanceAuditMode != "auto" ||
+			res.Config.Bar.EffectiveSecurityAuditMode() != "off" ||
+			res.Config.Bar.EffectivePerformanceAuditMode() != "auto" {
+			t.Errorf("unexpected backfilled bar config: %+v", res.Config.Bar)
+		}
+		res2, err := config.BackfillProjectConfigTOML(res.Content, config.ConfigFilename)
+		if err != nil || res2.Action != "unchanged" {
+			t.Errorf("second backfill not idempotent: res=%+v err=%v", res2, err)
+		}
+
+		// Fresh DumpConfig immediately passes BackfillProjectConfigTOML unchanged.
+		freshCfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		freshCfg.Bar.SecurityAuditMode = "always"
+		freshCfg.Bar.SecurityAuditPaths = []string{"internal/auth/**"}
+		freshCfg.Bar.PerformanceAuditPaths = []string{"internal/perf/*.go"}
+		dumped, err := config.DumpConfig(freshCfg, false)
+		if err != nil {
+			t.Fatalf("DumpConfig: %v", err)
+		}
+		resFresh, err := config.BackfillProjectConfigTOML(dumped, config.ConfigFilename)
+		if err != nil || resFresh.Action != "unchanged" {
+			t.Errorf("fresh DumpConfig should pass backfill unchanged: res=%+v err=%v\n%s", resFresh, err, dumped)
+		}
+
+		// User config backfill adds bar audit keys and respects legacy performance_audit = false.
+		legacyUser := strings.Join([]string{
+			"[stewardkit]",
+			"schema_version = 1",
+			`profile = "standard"`,
+			"",
+			"[stewardkit.bar]",
+			"performance_audit = false",
+			"",
+		}, "\n")
+		uRes, err := config.BackfillUserConfigTOML(legacyUser, config.UserConfigFilename)
+		if err != nil {
+			t.Fatalf("BackfillUserConfigTOML(legacy bar): %v", err)
+		}
+		if uRes.Action != "updated" || !strings.Contains(uRes.Content, `performance_audit_mode = "off"`) || !strings.Contains(uRes.Content, `security_audit_mode = "auto"`) {
+			t.Errorf("unexpected user bar backfill:\n%s", uRes.Content)
+		}
+		uRes2, err := config.BackfillUserConfigTOML(uRes.Content, config.UserConfigFilename)
+		if err != nil || uRes2.Action != "unchanged" {
+			t.Errorf("second user backfill not idempotent: res=%+v err=%v", uRes2, err)
 		}
 	})
 }

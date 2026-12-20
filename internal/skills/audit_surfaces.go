@@ -1,6 +1,7 @@
 package skills
 
 import (
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -54,11 +55,51 @@ func (t PerformanceTrigger) MarshalJSON() ([]byte, error) {
 	})
 }
 
-// AuditSurfaceOptions configures DetectAuditSurfaces.
+// AuditSurfaceOptions configures DetectAuditSurfaces and EvaluateAuditSurfaces.
 type AuditSurfaceOptions struct {
-	RepoSubpath        string
-	IncludeSecurity    bool
-	IncludePerformance bool
+	RepoSubpath           string
+	IncludeSecurity       bool
+	IncludePerformance    bool
+	CaseInsensitivePaths  bool
+	SecurityAuditMode     string   // "", "auto", "always", "off"
+	PerformanceAuditMode  string   // "", "auto", "always", "off"
+	SecurityAuditPaths    []string // optional repo-relative path/glob patterns
+	PerformanceAuditPaths []string // optional repo-relative path/glob patterns
+	ForceSecurityAudit    bool     // --security-audit CLI force override
+	ForcePerformanceAudit bool     // --performance-audit CLI force override
+}
+
+// AuditSurfaceEvaluation summarizes effective audit enablement, requirement,
+// and deterministic triggers for security and performance review passes.
+type AuditSurfaceEvaluation struct {
+	SecurityAuditEnabled     bool                 `json:"security_audit_enabled"`
+	SecurityAuditRequired    bool                 `json:"security_audit_required"`
+	SecurityTriggers         []SecurityTrigger    `json:"security_triggers"`
+	PerformanceAuditEnabled  bool                 `json:"performance_audit_enabled"`
+	PerformanceAuditRequired bool                 `json:"performance_audit_required"`
+	PerformanceTriggers      []PerformanceTrigger `json:"performance_triggers"`
+}
+
+// MarshalJSON serializes AuditSurfaceEvaluation with SetEscapeHTML(false) and
+// guaranteed non-nil slices (`[]`, never `null`).
+func (e AuditSurfaceEvaluation) MarshalJSON() ([]byte, error) {
+	sec := e.SecurityTriggers
+	if sec == nil {
+		sec = []SecurityTrigger{}
+	}
+	perf := e.PerformanceTriggers
+	if perf == nil {
+		perf = []PerformanceTrigger{}
+	}
+	type auditSurfaceEvaluationAlias AuditSurfaceEvaluation
+	return prescreens.MarshalJSONNoEscape(auditSurfaceEvaluationAlias{
+		SecurityAuditEnabled:     e.SecurityAuditEnabled,
+		SecurityAuditRequired:    e.SecurityAuditRequired,
+		SecurityTriggers:         sec,
+		PerformanceAuditEnabled:  e.PerformanceAuditEnabled,
+		PerformanceAuditRequired: e.PerformanceAuditRequired,
+		PerformanceTriggers:      perf,
+	})
 }
 
 type hunkPatternRule struct {
@@ -441,9 +482,38 @@ func securityHunkRulesForPath(relPath string) []SecurityHunkRule {
 
 var (
 	indexSymlinkModeRE = regexp.MustCompile(`^index [0-9a-f]+\.\.[0-9a-f]+ 120000$`)
+	diffHunkHeaderRE   = regexp.MustCompile(`^@@\s+-\d{1,12}(?:,\d{1,12})?\s+\+\d{1,12}(?:,\d{1,12})?\s+@@`)
 	loopHeaderRE       = regexp.MustCompile(`(?i)^(?:async\s+)?(?:for|foreach|while|loop|until|perform\s+varying|\{\{-?\s*range)\b`)
 	cobolLoopHeaderRE  = regexp.MustCompile(`(?i)^perform\s+varying\b`)
 	sortCallRE         = regexp.MustCompile(`(?:\.sort|\bsorted)\s*\(`)
+
+	// removedSafetyGuardRules detects deleted ("-") diff lines that remove
+	// confinement, symlink, validation, redaction, rate-limit, crypto, or auth
+	// safety guards across StewardKit's canonical languages.
+	removedSafetyGuardRules = []SecurityHunkRule{
+		secRule("removed_safety_guard", "deleted line removes os.OpenRoot containment guard", "OpenRoot", `\bos\.OpenRoot\b`),
+		secRule("removed_safety_guard", "deleted line removes EnsureContained containment guard", "EnsureContained", `\bEnsureContained\b`),
+		secRule("removed_safety_guard", "deleted line removes root-contained file I/O guard", "Root", `\b(?:OpenInRoot|OpenRegularInOpenRoot|ReadRegularUTF8In(?:Open)?Root|WriteFileAtomicInRoot)\b`),
+		secRule("removed_safety_guard", "deleted line removes symlink/junction guard", "Symlink", `\b(?:Is(?:Info)?SymlinkOrJunction|CheckSymlinks)\b`),
+		secRule("removed_safety_guard", "deleted line removes O_NOFOLLOW/reparse-point guard", "_", `\b(?:O_NOFOLLOW|FILE_FLAG_OPEN_REPARSE_POINT)\b`),
+		secRule("removed_safety_guard", "deleted line removes ValidateRelPath guard", "ValidateRelPath", `\bValidateRelPath\b`),
+		secRule("removed_safety_guard", "deleted line removes ValidateGitRef guard", "ValidateGitRef", `\bValidateGitRef\b`),
+		secRule("removed_safety_guard", "deleted line removes ResolveSafeExecutable guard", "ResolveSafeExecutable", `\bResolveSafeExecutable\b`),
+		secRule("removed_safety_guard", "deleted line removes ModeExcluded fail-closed guard", "ModeExcluded", `\bModeExcluded\b`),
+		secRuleCI("removed_safety_guard", "deleted line removes input validation guard", "validate", `(?i)\bvalidate_?input\b`),
+		secRule("removed_safety_guard", "deleted line removes secret redaction guard", "Redact", `\b(?:RedactSecrets(?:InText)?|RedactDocumentLine)\b`),
+		secRule("removed_safety_guard", "deleted line removes SetEscapeHTML encoding guard", "SetEscapeHTML", `\bSetEscapeHTML\b`),
+		secRuleCI("removed_safety_guard", "deleted line removes sanitize guard", "sanitize", `(?i)\bsanitize[A-Za-z0-9_]*\s*\(`),
+		secRule("removed_safety_guard", "deleted line removes io.LimitReader size cap guard", "LimitReader", `\bLimitReader\b`),
+		secRule("removed_safety_guard", "deleted line removes constant-time comparison guard", "", `\b(?:ConstantTimeCompare|compare_digest|timingSafeEqual)\b`),
+		secRuleCI("removed_safety_guard", "deleted line removes rate-limit guard", "limit", `(?i)\brate_?limit(?:er)?\b`),
+		secRuleCI("removed_safety_guard", "deleted line removes authorization guard", "auth", `(?i)\b(?:require_?auth|authorize(?:d|Request|User)?)\s*\(`),
+		secRuleCI("removed_safety_guard", "deleted line removes auth/permission decorator or attribute", "", `(?i)(?:@(?:login_required|permission_required|requires_auth|PreAuthorize|Secured|RolesAllowed)\b|\[Authorize(?:\b|\())`),
+		secRuleCI("removed_safety_guard", "deleted line removes token/signature verification guard", "verify", `(?i)\bverify_?(?:token|jwt|signature|hmac)\s*\(`),
+		secRuleCI("removed_safety_guard", "deleted line removes permission check guard", "permission", `(?i)\b(?:check|has|require)_?permissions?\s*\(`),
+		secRuleCI("removed_safety_guard", "deleted line removes CSRF protection guard", "csrf", `(?i)\b(?:csrf_?protect|verify_?csrf|check_?csrf|csrf_?token|csrfProtect|ValidateAntiForgeryToken)\b`),
+		secRule("removed_safety_guard", "deleted line removes TLS MinVersion guard", "VersionTLS", `\bMinVersion\s*:\s*tls\.VersionTLS`),
+	}
 
 	authCryptoTokens = map[string]bool{
 		"auth":         true,
@@ -1021,23 +1091,192 @@ afterIndent:
 	return indent, idx
 }
 
-func parseDiffPlusPath(rawLine, repoSubpath string, caseInsensitive bool) string {
-	target := rawLine[4:]
-	if tab := strings.IndexByte(target, '\t'); tab >= 0 {
+func decodeDiffCQuotedPath(raw string) (string, bool) {
+	if len(raw) < 2 || raw[0] != '"' {
+		return "", false
+	}
+	buf := make([]byte, 0, len(raw))
+	i := 1
+	n := len(raw)
+	for i < n {
+		ch := raw[i]
+		if ch == '"' {
+			return string(buf), true
+		}
+		if ch != '\\' {
+			buf = append(buf, ch)
+			i++
+			continue
+		}
+		if i+1 >= n {
+			return "", false
+		}
+		esc := raw[i+1]
+		switch esc {
+		case 'a':
+			buf = append(buf, '\a')
+			i += 2
+		case 'b':
+			buf = append(buf, '\b')
+			i += 2
+		case 't':
+			buf = append(buf, '\t')
+			i += 2
+		case 'n':
+			buf = append(buf, '\n')
+			i += 2
+		case 'v':
+			buf = append(buf, '\v')
+			i += 2
+		case 'f':
+			buf = append(buf, '\f')
+			i += 2
+		case 'r':
+			buf = append(buf, '\r')
+			i += 2
+		case '"', '\\':
+			buf = append(buf, esc)
+			i += 2
+		default:
+			if esc >= '0' && esc <= '7' && i+3 < n &&
+				raw[i+2] >= '0' && raw[i+2] <= '7' &&
+				raw[i+3] >= '0' && raw[i+3] <= '7' {
+				val := (int(esc-'0') << 6) | (int(raw[i+2]-'0') << 3) | int(raw[i+3]-'0')
+				if val <= 0xff {
+					buf = append(buf, byte(val))
+					i += 4
+					continue
+				}
+			}
+			buf = append(buf, esc)
+			i += 2
+		}
+	}
+	return "", false
+}
+
+func parseDiffHeaderPath(rawTarget, stripPrefix, repoSubpath string, caseInsensitive bool) string {
+	target := rawTarget
+	if target == "" {
+		return ""
+	}
+	if target[0] == '"' {
+		if decoded, ok := decodeDiffCQuotedPath(target); ok {
+			target = decoded
+		}
+	} else if tab := strings.IndexByte(target, '\t'); tab >= 0 {
 		target = target[:tab]
 	}
-	if target == "/dev/null" {
+	if target == "" || target == "/dev/null" {
 		return ""
 	}
 	if len(target) >= 2 && target[0] == '"' && target[len(target)-1] == '"' {
-		target = target[1 : len(target)-1]
+		if decoded, ok := decodeDiffCQuotedPath(target); ok {
+			target = decoded
+		} else {
+			target = target[1 : len(target)-1]
+		}
 	}
-	gitPath := strings.TrimPrefix(target, "b/")
+	gitPath := strings.TrimPrefix(target, stripPrefix)
 	rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
 	if inside {
+		if rel == "." {
+			return ""
+		}
 		return rel
 	}
+	if repoSubpath != "" {
+		return ""
+	}
 	return gitPath
+}
+
+func parseDiffPlusPath(rawLine, repoSubpath string, caseInsensitive bool) string {
+	return parseDiffHeaderPath(rawLine[4:], "b/", repoSubpath, caseInsensitive)
+}
+
+func parseDiffMinusPath(rawLine, repoSubpath string, caseInsensitive bool) string {
+	return parseDiffHeaderPath(rawLine[4:], "a/", repoSubpath, caseInsensitive)
+}
+
+func normalizeAuditMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "always":
+		return "always"
+	case "off":
+		return "off"
+	default:
+		return "auto"
+	}
+}
+
+func isRemovedGuardSkippedDocPath(relPath string) bool {
+	lower := strings.ToLower(normalizeMatchPath(relPath))
+	return strings.HasSuffix(lower, ".md") ||
+		strings.HasSuffix(lower, ".markdown") ||
+		strings.HasSuffix(lower, ".rst") ||
+		strings.HasSuffix(lower, ".txt")
+}
+
+// matchAuditPathSegments matches pathSegs against patSegs where "**" matches
+// zero or more path segments and all other segments use path.Match, using O(M*N)
+// iterative DP with zero exponential backtracking.
+func matchAuditPathSegments(patSegs, pathSegs []string) bool {
+	m := len(patSegs)
+	n := len(pathSegs)
+	dp := make([]bool, n+1)
+	dp[0] = true
+	for i := 0; i < m; i++ {
+		next := make([]bool, n+1)
+		p := patSegs[i]
+		if p == "**" {
+			seen := false
+			for j := 0; j <= n; j++ {
+				if dp[j] {
+					seen = true
+				}
+				next[j] = seen
+			}
+		} else {
+			for j := 0; j < n; j++ {
+				if !dp[j] {
+					continue
+				}
+				if matched, err := path.Match(p, pathSegs[j]); err == nil && matched {
+					next[j+1] = true
+				}
+			}
+		}
+		dp = next
+	}
+	return dp[n]
+}
+
+// matchAuditPathPattern matches a repo-relative file path against a configured
+// bar.security_audit_paths / bar.performance_audit_paths entry.
+// Supports exact paths, directory prefixes (when pattern contains no glob
+// metacharacters), basename globs without '/' (e.g. "*.sql"), and multi-segment
+// globs including "**".
+func matchAuditPathPattern(relPath, pattern string, caseInsensitive bool) bool {
+	normPath := normalizeMatchPath(relPath)
+	normPat := strings.TrimRight(normalizeMatchPath(pattern), "/")
+	if normPath == "" || normPat == "" {
+		return false
+	}
+	if caseInsensitive {
+		normPath = strings.ToLower(normPath)
+		normPat = strings.ToLower(normPat)
+	}
+	hasGlob := strings.ContainsAny(normPat, "*?[")
+	if !hasGlob {
+		return normPath == normPat || strings.HasPrefix(normPath, normPat+"/")
+	}
+	if !strings.Contains(normPat, "/") {
+		base := path.Base(normPath)
+		matched, err := path.Match(normPat, base)
+		return err == nil && matched
+	}
+	return matchAuditPathSegments(posixParts(normPat), posixParts(normPath))
 }
 
 func extractDiffHeaderDstPath(rawLine, repoSubpath string, caseInsensitive bool) string {
@@ -1085,7 +1324,9 @@ type diffRecordKind uint8
 const (
 	diffRecSymlink diffRecordKind = iota + 1
 	diffRecAdded
+	diffRecDeleted
 	diffRecContext
+	diffRecFilePath
 )
 
 func walkDiffRecords(diffText, repoSubpath string, caseInsensitive bool, fn func(kind diffRecordKind, path string, hunkIdx int, text string)) {
@@ -1093,8 +1334,10 @@ func walkDiffRecords(diffText, repoSubpath string, caseInsensitive bool, fn func
 		return
 	}
 	currentPath := ""
+	currentOldPath := ""
 	headerFallbackPath := ""
 	inHunk := false
+	inBinary := false
 	hunkIndex := 0
 	pendingSymlinkMode := false
 
@@ -1128,8 +1371,19 @@ func walkDiffRecords(diffText, repoSubpath string, caseInsensitive bool, fn func
 				pendingSymlinkMode = false
 			}
 			inHunk = false
+			inBinary = false
 			currentPath = ""
+			currentOldPath = ""
 			headerFallbackPath = extractDiffHeaderDstPath(rawLine, repoSubpath, caseInsensitive)
+			continue
+		}
+		if inBinary {
+			continue
+		}
+		if !inHunk && (strings.HasPrefix(rawLine, "Binary files ") || rawLine == "GIT binary patch") {
+			inBinary = true
+			currentPath = ""
+			currentOldPath = ""
 			continue
 		}
 		if !inHunk && (rawLine == "new file mode 120000" || rawLine == "new mode 120000" || indexSymlinkModeRE.MatchString(rawLine)) {
@@ -1137,33 +1391,40 @@ func walkDiffRecords(diffText, repoSubpath string, caseInsensitive bool, fn func
 			continue
 		}
 		if !inHunk {
-			if dest, ok := strings.CutPrefix(rawLine, "rename to "); ok {
-				if len(dest) >= 2 && dest[0] == '"' && dest[len(dest)-1] == '"' {
-					dest = dest[1 : len(dest)-1]
+			if src, ok := strings.CutPrefix(rawLine, "rename from "); ok {
+				if p := parseDiffHeaderPath(src, "", repoSubpath, caseInsensitive); p != "" {
+					currentOldPath = p
+					fn(diffRecFilePath, p, hunkIndex, "")
 				}
-				rel, inside := prescreens.ToRepoRel(dest, repoSubpath, caseInsensitive)
-				if inside {
-					headerFallbackPath = rel
-				} else {
-					headerFallbackPath = dest
+				continue
+			}
+			if dest, ok := strings.CutPrefix(rawLine, "rename to "); ok {
+				if p := parseDiffHeaderPath(dest, "", repoSubpath, caseInsensitive); p != "" {
+					headerFallbackPath = p
+					fn(diffRecFilePath, p, hunkIndex, "")
 				}
 				continue
 			}
 			if dest, ok := strings.CutPrefix(rawLine, "copy to "); ok {
-				if len(dest) >= 2 && dest[0] == '"' && dest[len(dest)-1] == '"' {
-					dest = dest[1 : len(dest)-1]
-				}
-				rel, inside := prescreens.ToRepoRel(dest, repoSubpath, caseInsensitive)
-				if inside {
-					headerFallbackPath = rel
-				} else {
-					headerFallbackPath = dest
+				if p := parseDiffHeaderPath(dest, "", repoSubpath, caseInsensitive); p != "" {
+					headerFallbackPath = p
+					fn(diffRecFilePath, p, hunkIndex, "")
 				}
 				continue
 			}
 		}
+		if !inHunk && strings.HasPrefix(rawLine, "--- ") {
+			currentOldPath = parseDiffMinusPath(rawLine, repoSubpath, caseInsensitive)
+			if currentOldPath != "" {
+				fn(diffRecFilePath, currentOldPath, hunkIndex, "")
+			}
+			continue
+		}
 		if !inHunk && strings.HasPrefix(rawLine, "+++ ") {
 			currentPath = parseDiffPlusPath(rawLine, repoSubpath, caseInsensitive)
+			if currentPath != "" {
+				fn(diffRecFilePath, currentPath, hunkIndex, "")
+			}
 			if pendingSymlinkMode && currentPath != "" {
 				fn(diffRecSymlink, currentPath, hunkIndex, "")
 				pendingSymlinkMode = false
@@ -1171,17 +1432,31 @@ func walkDiffRecords(diffText, repoSubpath string, caseInsensitive bool, fn func
 			continue
 		}
 		if strings.HasPrefix(rawLine, "@@ ") {
-			inHunk = true
-			hunkIndex++
+			if diffHunkHeaderRE.MatchString(rawLine) {
+				inHunk = true
+				hunkIndex++
+			}
 			continue
 		}
-		if !inHunk || currentPath == "" {
+		if !inHunk {
 			continue
 		}
 		if strings.HasPrefix(rawLine, "+") {
-			fn(diffRecAdded, currentPath, hunkIndex, rawLine[1:])
+			if currentPath != "" {
+				fn(diffRecAdded, currentPath, hunkIndex, rawLine[1:])
+			}
+		} else if strings.HasPrefix(rawLine, "-") {
+			delPath := currentPath
+			if delPath == "" {
+				delPath = currentOldPath
+			}
+			if delPath != "" {
+				fn(diffRecDeleted, delPath, hunkIndex, rawLine[1:])
+			}
 		} else if strings.HasPrefix(rawLine, " ") {
-			fn(diffRecContext, currentPath, hunkIndex, rawLine[1:])
+			if currentPath != "" {
+				fn(diffRecContext, currentPath, hunkIndex, rawLine[1:])
+			}
 		}
 	}
 
@@ -1196,16 +1471,28 @@ func walkDiffRecords(diffText, repoSubpath string, caseInsensitive bool, fn func
 	}
 }
 
-// DetectAuditSurfaces deterministically detects security and/or performance
-// surfaces from changed file paths and unified diff text in a single linear pass.
-func DetectAuditSurfaces(
+// EvaluateAuditSurfaces deterministically evaluates security and performance
+// audit enablement, requirement, and surface triggers honoring tri-state modes
+// ("auto", "always", "off"), configured *_audit_paths globs, deleted-line safety
+// guard removal scanning, and explicit CLI force overrides.
+func EvaluateAuditSurfaces(
 	paths []string,
 	diffText string,
 	opts AuditSurfaceOptions,
-) ([]SecurityTrigger, []PerformanceTrigger) {
-	if !opts.IncludeSecurity && !opts.IncludePerformance {
-		return []SecurityTrigger{}, []PerformanceTrigger{}
+) AuditSurfaceEvaluation {
+	secMode := normalizeAuditMode(opts.SecurityAuditMode)
+	perfMode := normalizeAuditMode(opts.PerformanceAuditMode)
+	secActive := opts.ForceSecurityAudit || (opts.IncludeSecurity && secMode != "off")
+	perfActive := opts.ForcePerformanceAudit || (opts.IncludePerformance && perfMode != "off")
+
+	if !secActive && !perfActive {
+		return AuditSurfaceEvaluation{
+			SecurityTriggers:    []SecurityTrigger{},
+			PerformanceTriggers: []PerformanceTrigger{},
+		}
 	}
+
+	caseInsensitive := opts.CaseInsensitivePaths || runtime.GOOS == "windows"
 
 	type triggerKey struct {
 		category string
@@ -1230,16 +1517,54 @@ func DetectAuditSurfaces(
 		}
 	}
 
+	if opts.ForceSecurityAudit {
+		addSec("forced_by_cli", "(cli)", "forced via --security-audit flag")
+	}
+	if opts.ForcePerformanceAudit {
+		addPerf("forced_by_cli", "(cli)", "forced via --performance-audit flag")
+	}
+
+	hasChanges := len(paths) > 0 || strings.TrimSpace(diffText) != ""
+	if secActive && secMode == "always" && hasChanges {
+		addSec("configured_always_mode", "(config)", `bar.security_audit_mode = "always"`)
+	}
+	if perfActive && perfMode == "always" && hasChanges {
+		addPerf("configured_always_mode", "(config)", `bar.performance_audit_mode = "always"`)
+	}
+
+	matchConfiguredPaths := func(relPath string) {
+		if relPath == "" {
+			return
+		}
+		if secActive && len(opts.SecurityAuditPaths) > 0 {
+			for _, pat := range opts.SecurityAuditPaths {
+				if matchAuditPathPattern(relPath, pat, caseInsensitive) {
+					addSec("configured_audit_path", relPath, "path matches configured bar.security_audit_paths pattern: "+pat)
+				}
+			}
+		}
+		if perfActive && len(opts.PerformanceAuditPaths) > 0 {
+			for _, pat := range opts.PerformanceAuditPaths {
+				if matchAuditPathPattern(relPath, pat, caseInsensitive) {
+					addPerf("configured_audit_path", relPath, "path matches configured bar.performance_audit_paths pattern: "+pat)
+				}
+			}
+		}
+	}
+
+	seenConfigured := make(map[string]bool, len(paths))
 	for _, relPath := range paths {
 		if relPath == "" {
 			continue
 		}
-		if opts.IncludeSecurity {
+		seenConfigured[relPath] = true
+		matchConfiguredPaths(relPath)
+		if secActive {
 			for _, hit := range detectPathSecurityCategories(relPath) {
 				addSec(hit[0], relPath, hit[1])
 			}
 		}
-		if opts.IncludePerformance {
+		if perfActive {
 			for _, hit := range detectPathPerformanceCategories(relPath) {
 				addPerf(hit[0], relPath, hit[1])
 			}
@@ -1247,11 +1572,14 @@ func DetectAuditSurfaces(
 	}
 
 	if diffText != "" {
-		caseInsensitive := runtime.GOOS == "windows"
 		lastSecPath := ""
 		hasLastSecPath := false
 		var activeLangSecRules []SecurityHunkRule
 		var secCommentSyntax prescreens.CommentSyntax
+		lastDelSecPath := ""
+		hasLastDelSecPath := false
+		skipDelGuardPath := false
+		var delSecCommentSyntax prescreens.CommentSyntax
 		lastPerfPath := ""
 		hasLastPerfPath := false
 		skipPerfPath := false
@@ -1270,14 +1598,53 @@ func DetectAuditSurfaces(
 
 		walkDiffRecords(diffText, opts.RepoSubpath, caseInsensitive, func(kind diffRecordKind, currentPath string, hunkIdx int, text string) {
 			switch kind {
+			case diffRecFilePath:
+				if currentPath != "" && !seenConfigured[currentPath] {
+					seenConfigured[currentPath] = true
+					matchConfiguredPaths(currentPath)
+				}
+				return
+
 			case diffRecSymlink:
-				if opts.IncludeSecurity {
+				if secActive {
 					addSec("filesystem_symlink", currentPath, "git diff introduces symlink mode 120000")
 				}
 				return
 
+			case diffRecDeleted:
+				if !secActive {
+					return
+				}
+				if !hasLastDelSecPath || currentPath != lastDelSecPath {
+					lastDelSecPath = currentPath
+					hasLastDelSecPath = true
+					skipDelGuardPath = isRemovedGuardSkippedDocPath(currentPath)
+					if skipDelGuardPath {
+						delSecCommentSyntax = 0
+					} else {
+						delSecCommentSyntax = prescreens.CommentSyntaxForPath(currentPath)
+					}
+				}
+				if skipDelGuardPath {
+					return
+				}
+				if delCode, isComment := prescreens.StripLeadingComments(text, delSecCommentSyntax); !isComment {
+					for _, rule := range removedSafetyGuardRules {
+						k := triggerKey{category: rule.Category, path: currentPath}
+						bucket := secGrouped[k]
+						if slices.Contains(bucket, rule.Reason) {
+							continue
+						}
+						if rule.Matches(delCode) {
+							bucket = append(bucket, rule.Reason)
+							secGrouped[k] = bucket
+						}
+					}
+				}
+				return
+
 			case diffRecContext:
-				if opts.IncludePerformance {
+				if perfActive {
 					if !hasLastPerfPath || currentPath != lastPerfPath {
 						lastPerfPath = currentPath
 						hasLastPerfPath = true
@@ -1309,7 +1676,7 @@ func DetectAuditSurfaces(
 				return
 
 			case diffRecAdded:
-				if opts.IncludeSecurity {
+				if secActive {
 					if !hasLastSecPath || currentPath != lastSecPath {
 						lastSecPath = currentPath
 						hasLastSecPath = true
@@ -1347,7 +1714,7 @@ func DetectAuditSurfaces(
 					}
 				}
 
-				if opts.IncludePerformance {
+				if perfActive {
 					if !hasLastPerfPath || currentPath != lastPerfPath {
 						lastPerfPath = currentPath
 						hasLastPerfPath = true
@@ -1432,7 +1799,7 @@ func DetectAuditSurfaces(
 	}
 
 	secTriggers := make([]SecurityTrigger, 0, len(secGrouped))
-	if opts.IncludeSecurity {
+	if secActive {
 		keys := make([]triggerKey, 0, len(secGrouped))
 		for k := range secGrouped {
 			keys = append(keys, k)
@@ -1453,7 +1820,7 @@ func DetectAuditSurfaces(
 	}
 
 	perfTriggers := make([]PerformanceTrigger, 0, len(perfGrouped))
-	if opts.IncludePerformance {
+	if perfActive {
 		keys := make([]triggerKey, 0, len(perfGrouped))
 		for k := range perfGrouped {
 			keys = append(keys, k)
@@ -1473,7 +1840,25 @@ func DetectAuditSurfaces(
 		}
 	}
 
-	return secTriggers, perfTriggers
+	return AuditSurfaceEvaluation{
+		SecurityAuditEnabled:     secActive,
+		SecurityAuditRequired:    secActive && (opts.ForceSecurityAudit || len(secTriggers) > 0),
+		SecurityTriggers:         secTriggers,
+		PerformanceAuditEnabled:  perfActive,
+		PerformanceAuditRequired: perfActive && (opts.ForcePerformanceAudit || len(perfTriggers) > 0),
+		PerformanceTriggers:      perfTriggers,
+	}
+}
+
+// DetectAuditSurfaces deterministically detects security and/or performance
+// surfaces from changed file paths and unified diff text in a single linear pass.
+func DetectAuditSurfaces(
+	paths []string,
+	diffText string,
+	opts AuditSurfaceOptions,
+) ([]SecurityTrigger, []PerformanceTrigger) {
+	eval := EvaluateAuditSurfaces(paths, diffText, opts)
+	return eval.SecurityTriggers, eval.PerformanceTriggers
 }
 
 // DetectSecuritySurfaces detects security-sensitive surfaces from paths and unified diff text.

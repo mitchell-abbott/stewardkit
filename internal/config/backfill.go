@@ -68,6 +68,27 @@ func resolveBackfillProfile(origParsed map[string]any) string {
 	return "standard"
 }
 
+func barAuditBackfillSpecs(origParsed map[string]any) []backfillKeySpec {
+	secMode := DefaultAuditMode
+	perfMode := DefaultAuditMode
+	if origWK, ok := origParsed["stewardkit"].(map[string]any); ok {
+		if origBar, ok := origWK["bar"].(map[string]any); ok {
+			if v, isBool := origBar["security_audit"].(bool); isBool && !v {
+				secMode = "off"
+			}
+			if v, isBool := origBar["performance_audit"].(bool); isBool && !v {
+				perfMode = "off"
+			}
+		}
+	}
+	return []backfillKeySpec{
+		{key: "security_audit_mode", tomlVal: tomlStr(secMode), expected: secMode},
+		{key: "security_audit_paths", tomlVal: tomlStrList([]string{}), expected: []any{}},
+		{key: "performance_audit_mode", tomlVal: tomlStr(perfMode), expected: perfMode},
+		{key: "performance_audit_paths", tomlVal: tomlStrList([]string{}), expected: []any{}},
+	}
+}
+
 func simplifyBackfillSpecs(profile string) []backfillKeySpec {
 	def := DefaultSimplifyConfig(profile)
 	return []backfillKeySpec{
@@ -819,6 +840,7 @@ func BackfillProjectConfigTOML(text, label string) (*BackfillResult, error) {
 	}
 
 	targets := []tableBackfillTarget{
+		{tableName: "bar", specs: barAuditBackfillSpecs(origParsed)},
 		{tableName: "specialists", specs: projectSpecialistsBackfillSpecs},
 		{tableName: "simplify", specs: simplifyBackfillSpecs(resolveBackfillProfile(origParsed))},
 	}
@@ -867,6 +889,7 @@ func BackfillUserConfigTOML(text, label string) (*BackfillResult, error) {
 
 	targets := []tableBackfillTarget{
 		{tableName: "git", specs: userGitBackfillSpecs},
+		{tableName: "bar", specs: barAuditBackfillSpecs(origParsed)},
 		{tableName: "specialists", specs: userSpecialistsBackfillSpecs},
 		{tableName: "simplify", specs: simplifyBackfillSpecs(resolveBackfillProfile(origParsed))},
 	}

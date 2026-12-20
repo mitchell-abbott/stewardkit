@@ -160,9 +160,17 @@ func DumpConfig(cfg *Config, full bool) (string, error) {
 	if full || !cfg.Bar.SecurityAudit {
 		lines = append(lines, fmt.Sprintf("security_audit = %s", tomlBool(cfg.Bar.SecurityAudit)))
 	}
+	lines = append(lines,
+		fmt.Sprintf("security_audit_mode = %s", tomlStr(cfg.Bar.SecurityAuditMode)),
+		fmt.Sprintf("security_audit_paths = %s", tomlStrList(cfg.Bar.SecurityAuditPaths)),
+	)
 	if full || !cfg.Bar.PerformanceAudit {
 		lines = append(lines, fmt.Sprintf("performance_audit = %s", tomlBool(cfg.Bar.PerformanceAudit)))
 	}
+	lines = append(lines,
+		fmt.Sprintf("performance_audit_mode = %s", tomlStr(cfg.Bar.PerformanceAuditMode)),
+		fmt.Sprintf("performance_audit_paths = %s", tomlStrList(cfg.Bar.PerformanceAuditPaths)),
+	)
 	lines = append(lines,
 		fmt.Sprintf("protected_files = %s", tomlStrList(cfg.Bar.ProtectedFiles)),
 		fmt.Sprintf("exempt_review_files = %s", tomlStrList(cfg.Bar.ExemptReviewFiles)),
@@ -257,7 +265,14 @@ type UserConfigInitOptions struct {
 	MaxFollowupsBeforeCheckin     *int
 	AllowOvernightLoops           *bool
 	SecurityAudit                 *bool
+	SecurityAuditMode             *string
+	SecurityAuditPaths            []string
+	HasSecurityAuditPaths         bool
 	PerformanceAudit              *bool
+	PerformanceAuditMode          *string
+	PerformanceAuditPaths         []string
+	HasPerformanceAuditPaths      bool
+	HasBarAuditDefaults           bool
 	Timezone                      string
 	ClockFormat                   string
 	SpecialistsTailorMissing      *string
@@ -289,6 +304,7 @@ func DefaultUserConfigInitOptions() UserConfigInitOptions {
 	defaultSimplifyMinLines := DefaultSimplifyMinLines
 	defaultSimplifyTestMinLines := DefaultSimplifyTestMinLines
 	defaultSimplifyMinTokens := DefaultSimplifyMinTokens
+	defaultAuditMode := DefaultAuditMode
 	return UserConfigInitOptions{
 		Profile:                       "standard",
 		RecommendedSpecialistCatalog:  &defaultCatalog,
@@ -296,6 +312,13 @@ func DefaultUserConfigInitOptions() UserConfigInitOptions {
 		MinFreeDiskGB:                 5.0,
 		HasMinFreeDiskGB:              true,
 		DiskCheckPath:                 "",
+		SecurityAuditMode:             &defaultAuditMode,
+		SecurityAuditPaths:            []string{},
+		HasSecurityAuditPaths:         true,
+		PerformanceAuditMode:          &defaultAuditMode,
+		PerformanceAuditPaths:         []string{},
+		HasPerformanceAuditPaths:      true,
+		HasBarAuditDefaults:           true,
 		Timezone:                      "local",
 		ClockFormat:                   "12h",
 		SpecialistsTailorMissing:      &defaultTailorMissing,
@@ -373,8 +396,34 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 	if opts.SecurityAudit != nil {
 		barChecked.SecurityAudit = *opts.SecurityAudit
 	}
+	if opts.SecurityAuditMode != nil {
+		if !slices.Contains(ValidAuditModes, *opts.SecurityAuditMode) {
+			return "", newConfigError(
+				"bar.security_audit_mode must be one of %s (got %q)",
+				strings.Join(ValidAuditModes, ", "),
+				prescreens.RedactSecretsInText(*opts.SecurityAuditMode),
+			)
+		}
+		barChecked.SecurityAuditMode = *opts.SecurityAuditMode
+	}
+	if opts.HasSecurityAuditPaths {
+		barChecked.SecurityAuditPaths = nonNilStrings(opts.SecurityAuditPaths)
+	}
 	if opts.PerformanceAudit != nil {
 		barChecked.PerformanceAudit = *opts.PerformanceAudit
+	}
+	if opts.PerformanceAuditMode != nil {
+		if !slices.Contains(ValidAuditModes, *opts.PerformanceAuditMode) {
+			return "", newConfigError(
+				"bar.performance_audit_mode must be one of %s (got %q)",
+				strings.Join(ValidAuditModes, ", "),
+				prescreens.RedactSecretsInText(*opts.PerformanceAuditMode),
+			)
+		}
+		barChecked.PerformanceAuditMode = *opts.PerformanceAuditMode
+	}
+	if opts.HasPerformanceAuditPaths {
+		barChecked.PerformanceAuditPaths = nonNilStrings(opts.PerformanceAuditPaths)
 	}
 	if err := barChecked.Validate(); err != nil {
 		return "", err
@@ -478,13 +527,32 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		lines = append(lines, fmt.Sprintf("allow_overnight_loops = %s", tomlBool(hygChecked.AllowOvernightLoops)))
 	}
 
-	if opts.SecurityAudit != nil || opts.PerformanceAudit != nil {
+	emitSecAuditMode := opts.SecurityAuditMode != nil || opts.HasBarAuditDefaults
+	emitPerfAuditMode := opts.PerformanceAuditMode != nil || opts.HasBarAuditDefaults
+	if opts.SecurityAudit != nil ||
+		emitSecAuditMode ||
+		opts.HasSecurityAuditPaths ||
+		opts.PerformanceAudit != nil ||
+		emitPerfAuditMode ||
+		opts.HasPerformanceAuditPaths {
 		lines = append(lines, "", "[stewardkit.bar]")
 		if opts.SecurityAudit != nil {
 			lines = append(lines, fmt.Sprintf("security_audit = %s", tomlBool(barChecked.SecurityAudit)))
 		}
+		if emitSecAuditMode {
+			lines = append(lines, fmt.Sprintf("security_audit_mode = %s", tomlStr(barChecked.SecurityAuditMode)))
+		}
+		if opts.HasSecurityAuditPaths {
+			lines = append(lines, fmt.Sprintf("security_audit_paths = %s", tomlStrList(barChecked.SecurityAuditPaths)))
+		}
 		if opts.PerformanceAudit != nil {
 			lines = append(lines, fmt.Sprintf("performance_audit = %s", tomlBool(barChecked.PerformanceAudit)))
+		}
+		if emitPerfAuditMode {
+			lines = append(lines, fmt.Sprintf("performance_audit_mode = %s", tomlStr(barChecked.PerformanceAuditMode)))
+		}
+		if opts.HasPerformanceAuditPaths {
+			lines = append(lines, fmt.Sprintf("performance_audit_paths = %s", tomlStrList(barChecked.PerformanceAuditPaths)))
 		}
 	}
 

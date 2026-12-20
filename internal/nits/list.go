@@ -17,33 +17,38 @@ type ListNitsOptions struct {
 	Category       string  // optional single category filter
 	NitsDir        *string // optional explicit override
 	IncludeArchive bool
+	UnlinkedOnly   bool // return only open rows that have no linked issue number
 	HomeDir        string
 }
 
 // NitListItem represents a single parsed nit row returned by ListNits.
 type NitListItem struct {
-	Category   string `json:"category"`
-	File       string `json:"file"`
-	Archived   bool   `json:"archived"`
-	Status     string `json:"status"`
-	IsResolved bool   `json:"is_resolved"`
-	Issue      string `json:"issue"`
-	Location   string `json:"location"`
-	Note       string `json:"note"`
+	ID          string `json:"id,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Category    string `json:"category"`
+	File        string `json:"file"`
+	Archived    bool   `json:"archived"`
+	Status      string `json:"status"`
+	IsResolved  bool   `json:"is_resolved"`
+	Issue       string `json:"issue"`
+	Location    string `json:"location"`
+	Note        string `json:"note"`
 }
 
 // RedactedCopy returns a copy of NitListItem with defense-in-depth secret
 // redaction across every string field.
 func (i NitListItem) RedactedCopy() NitListItem {
 	return NitListItem{
-		Category:   prescreens.RedactSecretsInText(i.Category),
-		File:       prescreens.RedactSecretsInText(i.File),
-		Archived:   i.Archived,
-		Status:     prescreens.RedactSecretsInText(i.Status),
-		IsResolved: i.IsResolved,
-		Issue:      prescreens.RedactSecretsInText(i.Issue),
-		Location:   prescreens.RedactSecretsInText(i.Location),
-		Note:       prescreens.RedactSecretsInText(i.Note),
+		ID:          prescreens.RedactSecretsInText(i.ID),
+		Fingerprint: prescreens.RedactSecretsInText(i.Fingerprint),
+		Category:    prescreens.RedactSecretsInText(i.Category),
+		File:        prescreens.RedactSecretsInText(i.File),
+		Archived:    i.Archived,
+		Status:      prescreens.RedactSecretsInText(i.Status),
+		IsResolved:  i.IsResolved,
+		Issue:       prescreens.RedactSecretsInText(i.Issue),
+		Location:    prescreens.RedactSecretsInText(i.Location),
+		Note:        prescreens.RedactSecretsInText(i.Note),
 	}
 }
 
@@ -75,6 +80,7 @@ type NitsListResult struct {
 	StatusFilter   string                   `json:"status_filter"`
 	CategoryFilter string                   `json:"category_filter"`
 	IncludeArchive bool                     `json:"include_archive"`
+	UnlinkedOnly   bool                     `json:"unlinked_only,omitempty"`
 	TotalCount     int                      `json:"total_count"`
 	OpenCount      int                      `json:"open_count"`
 	ResolvedCount  int                      `json:"resolved_count"`
@@ -115,6 +121,7 @@ func (r *NitsListResult) RedactedCopy() NitsListResult {
 		StatusFilter:   prescreens.RedactSecretsInText(r.StatusFilter),
 		CategoryFilter: prescreens.RedactSecretsInText(r.CategoryFilter),
 		IncludeArchive: r.IncludeArchive,
+		UnlinkedOnly:   r.UnlinkedOnly,
 		TotalCount:     r.TotalCount,
 		OpenCount:      r.OpenCount,
 		ResolvedCount:  r.ResolvedCount,
@@ -237,6 +244,7 @@ func ListNits(ctx context.Context, repo string, opts ListNitsOptions) (*NitsList
 		StatusFilter:   normStatus,
 		CategoryFilter: normCategory,
 		IncludeArchive: opts.IncludeArchive,
+		UnlinkedOnly:   opts.UnlinkedOnly,
 		ByCategory:     map[string]CategoryCount{},
 		Items:          []NitListItem{},
 	}
@@ -360,19 +368,24 @@ func ListNits(ctx context.Context, repo string, opts ListNitsOptions) (*NitsList
 				include := normStatus == "all" ||
 					(normStatus == "open" && !isResolved) ||
 					(normStatus == "resolved" && isResolved)
+				if opts.UnlinkedOnly && (isResolved || row.IssueNumber != 0) {
+					include = false
+				}
 				if !include {
 					continue
 				}
 
 				res.Items = append(res.Items, NitListItem{
-					Category:   cat,
-					File:       parsed.RelPosix,
-					Archived:   archived,
-					Status:     stripSingleInlineCode(UnescapeMDTablePipes(row.Status)),
-					IsResolved: isResolved,
-					Issue:      UnescapeMDTablePipes(row.Issue),
-					Location:   stripSingleInlineCode(UnescapeMDTablePipes(row.Location)),
-					Note:       UnescapeMDTablePipes(row.Note),
+					ID:          row.EffectiveID(),
+					Fingerprint: row.Fingerprint,
+					Category:    cat,
+					File:        parsed.RelPosix,
+					Archived:    archived,
+					Status:      stripSingleInlineCode(UnescapeMDTablePipes(row.Status)),
+					IsResolved:  isResolved,
+					Issue:       UnescapeMDTablePipes(row.Issue),
+					Location:    stripSingleInlineCode(UnescapeMDTablePipes(row.Location)),
+					Note:        UnescapeMDTablePipes(row.Note),
 				})
 			}
 		}

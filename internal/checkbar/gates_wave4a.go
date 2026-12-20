@@ -20,6 +20,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/nits"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/testparity"
@@ -3380,4 +3381,107 @@ func CheckRealCasesOnlyWithResolvedGit(
 		}
 	}
 	return checkRealCasesOnlyWithCache(ctx, resolvedRoot, cfg, gitCache)
+}
+
+// --- GATE-11: nits_hygiene ---
+
+// NitsHygieneOptions configures CheckNitsHygiene.
+type NitsHygieneOptions struct {
+	HomeDir  string
+	Env      map[string]string
+	Platform string
+}
+
+func summarizeNitsHygieneParts(parts []string) string {
+	const maxCited = 5
+	if len(parts) <= maxCited {
+		return strings.Join(parts, "; ")
+	}
+	return fmt.Sprintf("%s (+%d more)", strings.Join(parts[:maxCited], "; "), len(parts)-maxCited)
+}
+
+// CheckNitsHygiene evaluates GATE-11 structural nits hygiene via nits.LintNits,
+// failing on structural integrity errors (malformed_row, missing_table,
+// unknown_status, duplicate_id, monolithic_nits_file, or read/symlink errors),
+// warning on advisory duplicate_open_fingerprint or exempt_review_files_drift,
+// and enforcing config.ModeExcluded fail-closed.
+func CheckNitsHygiene(ctx context.Context, root string, cfg *config.Config, opts NitsHygieneOptions) checks.CheckResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg == nil {
+		res := checks.CheckResult{
+			Name:   "nits_hygiene",
+			Status: checks.StatusFail,
+			Detail: "config must not be nil",
+		}
+		return res
+	}
+	if cfg.Mode == config.ModeExcluded {
+		res := checks.CheckResult{
+			Name:   "nits_hygiene",
+			Status: checks.StatusFail,
+			Detail: "directory is excluded by user config (projectless.exclude_paths)",
+		}
+		return res
+	}
+
+	lintRes, err := nits.LintNits(ctx, root, nits.LintOptions{
+		Strict:   false,
+		HomeDir:  opts.HomeDir,
+		Env:      opts.Env,
+		Platform: opts.Platform,
+		Config:   cfg,
+	})
+	if err != nil {
+		res := checks.CheckResult{
+			Name:   "nits_hygiene",
+			Status: checks.StatusFail,
+			Detail: prescreens.RedactSecretsInText(err.Error()),
+		}
+		return res
+	}
+	if lintRes.Skipped {
+		res := checks.CheckResult{
+			Name:   "nits_hygiene",
+			Status: checks.StatusPass,
+			Detail: prescreens.RedactSecretsInText(lintRes.Detail),
+		}
+		return res
+	}
+
+	var failParts []string
+	var warnParts []string
+	for _, iss := range lintRes.Issues {
+		detail := prescreens.RedactSecretsInText(iss.Detail)
+		if iss.Severity == "FAIL" {
+			failParts = append(failParts, detail)
+		} else {
+			warnParts = append(warnParts, detail)
+		}
+	}
+
+	if len(failParts) > 0 {
+		combined := append(failParts, warnParts...)
+		res := checks.CheckResult{
+			Name:   "nits_hygiene",
+			Status: checks.StatusFail,
+			Detail: summarizeNitsHygieneParts(combined),
+		}
+		return res
+	}
+	if len(warnParts) > 0 {
+		res := checks.CheckResult{
+			Name:   "nits_hygiene",
+			Status: checks.StatusWarn,
+			Detail: summarizeNitsHygieneParts(warnParts),
+		}
+		return res
+	}
+	res := checks.CheckResult{
+		Name:   "nits_hygiene",
+		Status: checks.StatusPass,
+		Detail: prescreens.RedactSecretsInText(lintRes.Detail),
+	}
+	return res
 }

@@ -123,6 +123,7 @@ type SyncReport struct {
 	ConfigBackfill          *string
 	ConfigBackfillDetail    string
 	ConfigBackfillChanges   []string
+	CanonicalRules          *CanonicalRulesResult
 }
 
 // HasDrift reports whether any managed file is drifted or errored, or any sync error occurred.
@@ -141,9 +142,19 @@ func (r *SyncReport) HasDrift() bool {
 	return false
 }
 
-// OK reports whether the sync or init operation succeeded with zero drift or errors.
+// OK reports whether the sync or init operation succeeded with zero drift or errors
+// (and, when StrictCanonical is enabled, zero canonical-rules duplication failures).
 func (r *SyncReport) OK() bool {
-	return !r.HasDrift()
+	if r == nil {
+		return true
+	}
+	if r.HasDrift() {
+		return false
+	}
+	if r.CanonicalRules != nil && !r.CanonicalRules.OK {
+		return false
+	}
+	return true
 }
 
 // NormalizeHarnesses validates and deduplicates a harness list, expanding nil or

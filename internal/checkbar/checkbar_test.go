@@ -1052,13 +1052,13 @@ func TestCheckBarPrescreensAndUntrackedAdversarial(t *testing.T) {
 		}
 	}
 
-	// --no-prescreens omits all prescreen checks and passes (11 base checks)
+	// --no-prescreens omits all prescreen checks and passes (12 base checks)
 	noPsRep, err := RunCheckBar(ctx, repo, Options{IncludePrescreens: Bool(false), HomeDir: home})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !noPsRep.OK || len(noPsRep.Checks) != 11 || len(noPsRep.PrescreenFindings) != 0 {
-		t.Errorf("--no-prescreens expected 11 clean checks, got ok=%v checks=%+v findings=%+v", noPsRep.OK, noPsRep.Checks, noPsRep.PrescreenFindings)
+	if !noPsRep.OK || len(noPsRep.Checks) != 12 || len(noPsRep.PrescreenFindings) != 0 {
+		t.Errorf("--no-prescreens expected 12 clean checks, got ok=%v checks=%+v findings=%+v", noPsRep.OK, noPsRep.Checks, noPsRep.PrescreenFindings)
 	}
 
 	// bar.performance_audit = false skips perf_prescreen
@@ -1962,8 +1962,8 @@ func TestCheckBarSharedGitContextEdgeCases(t *testing.T) {
 	if !nonGitRep.OK {
 		t.Fatalf("non-git repo expected ok=true, got checks=%+v", nonGitRep.Checks)
 	}
-	if len(nonGitRep.Checks) != 11 {
-		t.Errorf("non-git repo expected 11 checks (no prescreens), got %d: %+v", len(nonGitRep.Checks), nonGitRep.Checks)
+	if len(nonGitRep.Checks) != 12 {
+		t.Errorf("non-git repo expected 12 checks (no prescreens), got %d: %+v", len(nonGitRep.Checks), nonGitRep.Checks)
 	}
 	nonGitProt := findCheck(t, nonGitRep.Checks, "protected_files")
 	if nonGitProt.Status != checks.StatusWarn || !strings.Contains(nonGitProt.Detail, "not a git repository") {
@@ -5876,6 +5876,194 @@ func TestCheckBarWave4AGates(t *testing.T) {
 		}
 		if res := CheckNoTestFiguresGate(permRepo, dirCfg); res.Status != checks.StatusFail {
 			t.Errorf("unreadable docs/tests CheckNoTestFiguresGate = %+v, want StatusFail", res)
+		}
+	})
+
+	t.Run("GATE11_NitsHygiene", func(t *testing.T) {
+		ctx := context.Background()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Clean project repo with valid docs/nits/ passes RunCheckBar and CheckNitsHygiene.
+		cleanRepo := filepath.Join(tmp, "clean_nits")
+		initGitRepoTest(t, cleanRepo, "main")
+		writeProjectConfigTest(t, cleanRepo, defaultProjectConfigOpts())
+		writeFileTest(t, cleanRepo, "docs/tests.md", "# Tests\n")
+		writeFileTest(t, cleanRepo, "docs/nits/style.md", "# Style Nits\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| NIT-001 | open | `pkg/a.go:10` | Rename helper |\n")
+		runGitTest(t, cleanRepo, "add", ".")
+		runGitTest(t, cleanRepo, "commit", "-m", "initial")
+
+		cleanRep, err := RunCheckBar(ctx, cleanRepo, Options{IncludePrescreens: Bool(false), HomeDir: home})
+		if err != nil {
+			t.Fatalf("clean RunCheckBar: %v", err)
+		}
+		if !cleanRep.OK {
+			t.Fatalf("expected clean RunCheckBar ok=true, got checks=%+v", cleanRep.Checks)
+		}
+		cleanCheck := findCheck(t, cleanRep.Checks, "nits_hygiene")
+		if cleanCheck.Status != checks.StatusPass {
+			t.Errorf("clean nits_hygiene = %+v, want PASS", cleanCheck)
+		}
+
+		// 2. Structural integrity errors fail closed (RunCheckBar ok=false).
+		structuralCases := []struct {
+			name        string
+			files       map[string]string
+			wantSubstrs []string
+		}{
+			{
+				name: "malformed_row",
+				files: map[string]string{
+					"docs/nits/style.md": "# Style\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| NIT-001 | open | truncated |\n",
+				},
+				wantSubstrs: []string{"malformed"},
+			},
+			{
+				name: "missing_table",
+				files: map[string]string{
+					"docs/nits/style.md": "# Style\n\n- bullet without table\n",
+				},
+				wantSubstrs: []string{"lacks a valid nits Markdown table"},
+			},
+			{
+				name: "unknown_status",
+				files: map[string]string{
+					"docs/nits/style.md": "# Style\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| NIT-001 | pending | `pkg/a.go:10` | Bad status |\n",
+				},
+				wantSubstrs: []string{"unrecognized nit status"},
+			},
+			{
+				name: "duplicate_id",
+				files: map[string]string{
+					"docs/nits/style.md": "# Style\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| NIT-001 | open | `pkg/a.go:10` | First |\n| NIT-001 | open | `pkg/b.go:20` | Second |\n",
+				},
+				wantSubstrs: []string{"duplicate"},
+			},
+			{
+				name: "monolithic_nits_file",
+				files: map[string]string{
+					"docs/nits.md": "# Monolithic Nits\n",
+				},
+				wantSubstrs: []string{"monolithic"},
+			},
+		}
+		for _, tc := range structuralCases {
+			t.Run("structural_"+tc.name, func(t *testing.T) {
+				subRepo := filepath.Join(tmp, "struct_"+tc.name)
+				initGitRepoTest(t, subRepo, "main")
+				writeProjectConfigTest(t, subRepo, defaultProjectConfigOpts())
+				writeFileTest(t, subRepo, "docs/tests.md", "# Tests\n")
+				for rel, body := range tc.files {
+					writeFileTest(t, subRepo, rel, body)
+				}
+				runGitTest(t, subRepo, "add", ".")
+				runGitTest(t, subRepo, "commit", "-m", "initial")
+
+				rep, err := RunCheckBar(ctx, subRepo, Options{IncludePrescreens: Bool(false), HomeDir: home})
+				if err != nil {
+					t.Fatalf("RunCheckBar(%s): %v", tc.name, err)
+				}
+				if rep.OK {
+					t.Fatalf("expected ok=false for %s, got checks=%+v", tc.name, rep.Checks)
+				}
+				nh := findCheck(t, rep.Checks, "nits_hygiene")
+				if nh.Status != checks.StatusFail {
+					t.Errorf("%s nits_hygiene = %+v, want FAIL", tc.name, nh)
+				}
+				for _, sub := range tc.wantSubstrs {
+					if !strings.Contains(strings.ToLower(nh.Detail), strings.ToLower(sub)) {
+						t.Errorf("%s detail = %q, want substring %q", tc.name, nh.Detail, sub)
+					}
+				}
+			})
+		}
+
+		// 3. Advisory warnings (duplicate_open_fingerprint & exempt_review_files_drift) return WARN without failing RunCheckBar.
+		t.Run("advisory_duplicate_open_fingerprint", func(t *testing.T) {
+			dupRepo := filepath.Join(tmp, "dup_fp")
+			initGitRepoTest(t, dupRepo, "main")
+			writeProjectConfigTest(t, dupRepo, defaultProjectConfigOpts())
+			writeFileTest(t, dupRepo, "docs/tests.md", "# Tests\n")
+			writeFileTest(t, dupRepo, "docs/nits/style.md", "# Style\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| NIT-001 | open | `pkg/a.go:10` | Rename helper |\n| NIT-002 | open | `pkg/a.go:10` | Rename helper |\n")
+			runGitTest(t, dupRepo, "add", ".")
+			runGitTest(t, dupRepo, "commit", "-m", "initial")
+
+			rep, err := RunCheckBar(ctx, dupRepo, Options{IncludePrescreens: Bool(false), HomeDir: home})
+			if err != nil {
+				t.Fatalf("RunCheckBar dup fp: %v", err)
+			}
+			if !rep.OK {
+				t.Fatalf("advisory duplicate_open_fingerprint must not fail check-bar, got checks=%+v", rep.Checks)
+			}
+			nh := findCheck(t, rep.Checks, "nits_hygiene")
+			if nh.Status != checks.StatusWarn || !strings.Contains(nh.Detail, "duplicate open nit") {
+				t.Errorf("dup fp nits_hygiene = %+v, want WARN duplicate open nit", nh)
+			}
+		})
+
+		t.Run("advisory_exempt_review_files_drift", func(t *testing.T) {
+			driftRepo := filepath.Join(tmp, "exempt_drift")
+			initGitRepoTest(t, driftRepo, "main")
+			writeFileTest(t, driftRepo, ".stewardkit.toml", "[stewardkit]\nprofile = \"standard\"\n\n[stewardkit.docs]\ntests = \"docs/tests.md\"\nnits_dir = \"docs/custom-nits\"\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\nexempt_review_files = [\"docs/findings.md\", \"docs/nits/**\"]\n")
+			writeFileTest(t, driftRepo, "docs/tests.md", "# Tests\n")
+			writeFileTest(t, driftRepo, "docs/custom-nits/style.md", "# Style\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| NIT-001 | open | `pkg/a.go:1` | Minor tweak |\n")
+			runGitTest(t, driftRepo, "add", ".")
+			runGitTest(t, driftRepo, "commit", "-m", "initial")
+
+			rep, err := RunCheckBar(ctx, driftRepo, Options{IncludePrescreens: Bool(false), HomeDir: home})
+			if err != nil {
+				t.Fatalf("RunCheckBar exempt drift: %v", err)
+			}
+			if !rep.OK {
+				t.Fatalf("advisory exempt_review_files_drift must not fail check-bar, got checks=%+v", rep.Checks)
+			}
+			nh := findCheck(t, rep.Checks, "nits_hygiene")
+			if nh.Status != checks.StatusWarn || !strings.Contains(nh.Detail, "exempt_review_files") {
+				t.Errorf("exempt drift nits_hygiene = %+v, want WARN exempt_review_files", nh)
+			}
+		})
+
+		// 4. Skips in light profile, disabled docs.nits_dir == "", and Global chat mode.
+		lightCfg, err := config.DefaultConfigForProfile("light")
+		if err != nil {
+			t.Fatal(err)
+		}
+		lightCfg.Mode = config.ModeProject
+		if res := CheckNitsHygiene(ctx, cleanRepo, lightCfg, NitsHygieneOptions{HomeDir: home}); res.Status != checks.StatusPass {
+			t.Errorf("light profile CheckNitsHygiene = %+v, want PASS skip", res)
+		}
+
+		disabledCfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		disabledCfg.Mode = config.ModeProject
+		disabledCfg.Docs.NitsDir = ""
+		if res := CheckNitsHygiene(ctx, cleanRepo, disabledCfg, NitsHygieneOptions{HomeDir: home}); res.Status != checks.StatusPass {
+			t.Errorf("disabled nits_dir CheckNitsHygiene = %+v, want PASS skip", res)
+		}
+
+		globalChatCfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		globalChatCfg.Mode = config.ModeGlobal
+		globalChatCfg.Projectless.StateMode = "chat"
+		if res := CheckNitsHygiene(ctx, cleanRepo, globalChatCfg, NitsHygieneOptions{HomeDir: home}); res.Status != checks.StatusPass {
+			t.Errorf("global chat CheckNitsHygiene = %+v, want PASS skip", res)
+		}
+
+		// 5. ModeExcluded fails closed (AST-03b).
+		exclCfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		exclCfg.Mode = config.ModeExcluded
+		if res := CheckNitsHygiene(ctx, cleanRepo, exclCfg, NitsHygieneOptions{HomeDir: home}); res.Status != checks.StatusFail {
+			t.Errorf("ModeExcluded CheckNitsHygiene = %+v, want FAIL", res)
 		}
 	})
 }

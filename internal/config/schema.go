@@ -39,6 +39,9 @@ const (
 	// Default [stewardkit.git] settings.
 	DefaultGitPushPolicy = "on-delivery"
 
+	// Default [stewardkit.bar] audit mode settings.
+	DefaultAuditMode = "auto"
+
 	// Default [stewardkit.specialists] settings.
 	DefaultSpecialistsTailorMissing      = "auto"
 	DefaultSpecialistsStorage            = "cache"
@@ -78,6 +81,7 @@ var (
 	ValidModes                    = []string{ModeProject, ModeGlobal, ModeExcluded}
 	ValidSpecialistsTailorMissing = []string{"auto", "prompt", "off"}
 	ValidSpecialistsStorages      = []string{"cache", "repo"}
+	ValidAuditModes               = []string{"auto", "always", "off"}
 
 	ValidHarnesses = []string{
 		"antigravity",
@@ -167,7 +171,11 @@ var (
 		"no_test_figures_in_docs",
 		"require_tests_doc_parity",
 		"security_audit",
+		"security_audit_mode",
+		"security_audit_paths",
 		"performance_audit",
+		"performance_audit_mode",
+		"performance_audit_paths",
 		"protected_files",
 		"exempt_review_files",
 	)
@@ -238,9 +246,16 @@ var (
 		"simplify",
 		"projectless",
 	)
-	UserAllowedGitKeys         = toSet("delivery_mode", "push_policy", "blocked_staged_globs")
-	UserAllowedHygieneKeys     = toSet("min_free_disk_gb", "disk_check_path", "max_followups_before_checkin", "allow_overnight_loops")
-	UserAllowedBarKeys         = toSet("security_audit", "performance_audit")
+	UserAllowedGitKeys     = toSet("delivery_mode", "push_policy", "blocked_staged_globs")
+	UserAllowedHygieneKeys = toSet("min_free_disk_gb", "disk_check_path", "max_followups_before_checkin", "allow_overnight_loops")
+	UserAllowedBarKeys     = toSet(
+		"security_audit",
+		"security_audit_mode",
+		"security_audit_paths",
+		"performance_audit",
+		"performance_audit_mode",
+		"performance_audit_paths",
+	)
 	UserAllowedDocsKeys        = toSet("timezone", "clock_format")
 	UserAllowedSpecialistsKeys = toSet("tailor_missing", "min_match_score", "ttl_days", "installed_stale_days")
 	UserAllowedSimplifyKeys    = toSet("auto_sweep", "dedup_prescreen", "min_lines", "test_min_lines", "min_tokens", "ignore_globs")
@@ -443,7 +458,11 @@ type BarConfig struct {
 	NoTestFiguresInDocs   bool     `json:"no_test_figures_in_docs"`
 	RequireTestsDocParity bool     `json:"require_tests_doc_parity"`
 	SecurityAudit         bool     `json:"security_audit"`
+	SecurityAuditMode     string   `json:"security_audit_mode"`
+	SecurityAuditPaths    []string `json:"security_audit_paths"`
 	PerformanceAudit      bool     `json:"performance_audit"`
+	PerformanceAuditMode  string   `json:"performance_audit_mode"`
+	PerformanceAuditPaths []string `json:"performance_audit_paths"`
 	ProtectedFiles        []string `json:"protected_files"`
 	ExemptReviewFiles     []string `json:"exempt_review_files"`
 }
@@ -455,7 +474,11 @@ func DefaultBarConfig() BarConfig {
 		NoTestFiguresInDocs:   true,
 		RequireTestsDocParity: false,
 		SecurityAudit:         true,
+		SecurityAuditMode:     DefaultAuditMode,
+		SecurityAuditPaths:    []string{},
 		PerformanceAudit:      true,
+		PerformanceAuditMode:  DefaultAuditMode,
+		PerformanceAuditPaths: []string{},
 		ProtectedFiles:        []string{"docs/intent.md"},
 		ExemptReviewFiles:     []string{"docs/findings.md", "docs/nits"},
 	}
@@ -469,14 +492,131 @@ func DefaultGlobalBarConfig() BarConfig {
 		NoTestFiguresInDocs:   true,
 		RequireTestsDocParity: false,
 		SecurityAudit:         true,
+		SecurityAuditMode:     DefaultAuditMode,
+		SecurityAuditPaths:    []string{},
 		PerformanceAudit:      true,
+		PerformanceAuditMode:  DefaultAuditMode,
+		PerformanceAuditPaths: []string{},
 		ProtectedFiles:        []string{},
 		ExemptReviewFiles:     []string{},
 	}
 }
 
+// EffectiveSecurityAuditMode returns the harmonized tri-state security audit
+// mode ("auto", "always", or "off"), honoring legacy bar.security_audit = false
+// when bar.security_audit_mode is omitted or "auto".
+func (b BarConfig) EffectiveSecurityAuditMode() string {
+	mode := strings.ToLower(strings.TrimSpace(b.SecurityAuditMode))
+	if mode == "" {
+		mode = DefaultAuditMode
+	}
+	if mode == "off" || (mode == "auto" && !b.SecurityAudit) {
+		return "off"
+	}
+	return mode
+}
+
+// EffectiveSecurityAuditEnabled reports whether security audit evaluation is enabled.
+func (b BarConfig) EffectiveSecurityAuditEnabled() bool {
+	return b.EffectiveSecurityAuditMode() != "off"
+}
+
+// EffectivePerformanceAuditMode returns the harmonized tri-state performance
+// audit mode ("auto", "always", or "off"), honoring legacy
+// bar.performance_audit = false when bar.performance_audit_mode is omitted or "auto".
+func (b BarConfig) EffectivePerformanceAuditMode() string {
+	mode := strings.ToLower(strings.TrimSpace(b.PerformanceAuditMode))
+	if mode == "" {
+		mode = DefaultAuditMode
+	}
+	if mode == "off" || (mode == "auto" && !b.PerformanceAudit) {
+		return "off"
+	}
+	return mode
+}
+
+// EffectivePerformanceAuditEnabled reports whether performance audit evaluation is enabled.
+func (b BarConfig) EffectivePerformanceAuditEnabled() bool {
+	return b.EffectivePerformanceAuditMode() != "off"
+}
+
+func validateAuditModeField(raw, fieldName string) (string, error) {
+	if raw == "" {
+		return DefaultAuditMode, nil
+	}
+	if !slices.Contains(ValidAuditModes, raw) {
+		return "", newConfigError(
+			"%s must be one of %s (got %q)",
+			fieldName,
+			strings.Join(ValidAuditModes, ", "),
+			prescreens.RedactSecretsInText(raw),
+		)
+	}
+	return raw, nil
+}
+
+func validateAuditPathGlobs(values []string, fieldName string) ([]string, error) {
+	cleaned, err := validateStringSlice(values, fieldName, true, true, false, true)
+	if err != nil {
+		return nil, err
+	}
+	for i, entry := range cleaned {
+		for _, r := range entry {
+			if unicode.IsControl(r) {
+				return nil, newConfigError(
+					"%s[%d] must not contain control characters (got %q)",
+					fieldName,
+					i,
+					prescreens.RedactSecretsInText(entry),
+				)
+			}
+		}
+		for _, seg := range strings.Split(entry, "/") {
+			if seg == "**" {
+				continue
+			}
+			if _, perr := path.Match(seg, ""); perr != nil {
+				return nil, newConfigError(
+					"%s[%d] contains invalid glob pattern (got %q): %v",
+					fieldName,
+					i,
+					prescreens.RedactSecretsInText(entry),
+					perr,
+				)
+			}
+		}
+	}
+	return cleaned, nil
+}
+
 // Validate normalizes and validates BarConfig in place.
 func (b *BarConfig) Validate() error {
+	secMode, err := validateAuditModeField(b.SecurityAuditMode, "bar.security_audit_mode")
+	if err != nil {
+		return err
+	}
+	perfMode, err := validateAuditModeField(b.PerformanceAuditMode, "bar.performance_audit_mode")
+	if err != nil {
+		return err
+	}
+	if !b.SecurityAudit && secMode == "always" {
+		return newConfigError(
+			`bar.security_audit = false conflicts with bar.security_audit_mode = "always" (set bar.security_audit = true or omit it when using "always")`,
+		)
+	}
+	if !b.PerformanceAudit && perfMode == "always" {
+		return newConfigError(
+			`bar.performance_audit = false conflicts with bar.performance_audit_mode = "always" (set bar.performance_audit = true or omit it when using "always")`,
+		)
+	}
+	secPaths, err := validateAuditPathGlobs(b.SecurityAuditPaths, "bar.security_audit_paths")
+	if err != nil {
+		return err
+	}
+	perfPaths, err := validateAuditPathGlobs(b.PerformanceAuditPaths, "bar.performance_audit_paths")
+	if err != nil {
+		return err
+	}
 	protected, err := validateStringSlice(b.ProtectedFiles, "bar.protected_files", true, true, false, true)
 	if err != nil {
 		return err
@@ -497,6 +637,10 @@ func (b *BarConfig) Validate() error {
 			)
 		}
 	}
+	b.SecurityAuditMode = secMode
+	b.PerformanceAuditMode = perfMode
+	b.SecurityAuditPaths = secPaths
+	b.PerformanceAuditPaths = perfPaths
 	b.ProtectedFiles = protected
 	b.ExemptReviewFiles = exempt
 	return nil
@@ -947,8 +1091,10 @@ func (d *ConfigDict) RedactedCopy() ConfigDict {
 				BlockedStagedGlobs: []string{},
 			},
 			Bar: BarConfig{
-				ProtectedFiles:    []string{},
-				ExemptReviewFiles: []string{},
+				SecurityAuditPaths:    []string{},
+				PerformanceAuditPaths: []string{},
+				ProtectedFiles:        []string{},
+				ExemptReviewFiles:     []string{},
 			},
 			Tests: TestsConfig{
 				Roots:       []string{},
@@ -989,7 +1135,11 @@ func (d *ConfigDict) RedactedCopy() ConfigDict {
 			NoTestFiguresInDocs:   d.Bar.NoTestFiguresInDocs,
 			RequireTestsDocParity: d.Bar.RequireTestsDocParity,
 			SecurityAudit:         d.Bar.SecurityAudit,
+			SecurityAuditMode:     prescreens.RedactSecretsInText(d.Bar.SecurityAuditMode),
+			SecurityAuditPaths:    prescreens.RedactStringSlice(d.Bar.SecurityAuditPaths),
 			PerformanceAudit:      d.Bar.PerformanceAudit,
+			PerformanceAuditMode:  prescreens.RedactSecretsInText(d.Bar.PerformanceAuditMode),
+			PerformanceAuditPaths: prescreens.RedactStringSlice(d.Bar.PerformanceAuditPaths),
 			ProtectedFiles:        prescreens.RedactStringSlice(d.Bar.ProtectedFiles),
 			ExemptReviewFiles:     prescreens.RedactStringSlice(d.Bar.ExemptReviewFiles),
 		},
@@ -1061,7 +1211,11 @@ func (c *Config) ToDict() ConfigDict {
 			NoTestFiguresInDocs:   c.Bar.NoTestFiguresInDocs,
 			RequireTestsDocParity: c.Bar.RequireTestsDocParity,
 			SecurityAudit:         c.Bar.SecurityAudit,
+			SecurityAuditMode:     c.Bar.SecurityAuditMode,
+			SecurityAuditPaths:    nonNilStrings(c.Bar.SecurityAuditPaths),
 			PerformanceAudit:      c.Bar.PerformanceAudit,
+			PerformanceAuditMode:  c.Bar.PerformanceAuditMode,
+			PerformanceAuditPaths: nonNilStrings(c.Bar.PerformanceAuditPaths),
 			ProtectedFiles:        nonNilStrings(c.Bar.ProtectedFiles),
 			ExemptReviewFiles:     nonNilStrings(c.Bar.ExemptReviewFiles),
 		},
@@ -1116,7 +1270,11 @@ func (d ConfigDict) FlatItems() []KeyValue {
 		{"bar.no_test_figures_in_docs", d.Bar.NoTestFiguresInDocs},
 		{"bar.require_tests_doc_parity", d.Bar.RequireTestsDocParity},
 		{"bar.security_audit", d.Bar.SecurityAudit},
+		{"bar.security_audit_mode", d.Bar.SecurityAuditMode},
+		{"bar.security_audit_paths", d.Bar.SecurityAuditPaths},
 		{"bar.performance_audit", d.Bar.PerformanceAudit},
+		{"bar.performance_audit_mode", d.Bar.PerformanceAuditMode},
+		{"bar.performance_audit_paths", d.Bar.PerformanceAuditPaths},
 		{"bar.protected_files", d.Bar.ProtectedFiles},
 		{"bar.exempt_review_files", d.Bar.ExemptReviewFiles},
 		{"docs.intent", d.Docs.Intent},
@@ -1440,7 +1598,14 @@ func (u *UserConfig) FlatItems() []KeyValue {
 			items = append(items, KeyValue{Key: "hygiene." + key, Value: v})
 		}
 	}
-	for _, key := range []string{"security_audit", "performance_audit"} {
+	for _, key := range []string{
+		"security_audit",
+		"security_audit_mode",
+		"security_audit_paths",
+		"performance_audit",
+		"performance_audit_mode",
+		"performance_audit_paths",
+	} {
 		if v, ok := u.Bar[key]; ok {
 			items = append(items, KeyValue{Key: "bar." + key, Value: v})
 		}

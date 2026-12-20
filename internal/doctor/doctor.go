@@ -2444,9 +2444,11 @@ func formatOxfordList(items []string) string {
 }
 
 func summarizeMissingBackfillDefaults(changes []string) string {
-	var hasGitPushPolicy, hasSpecialists, hasSimplify, hasLegacyCatalog bool
+	var hasBar, hasGitPushPolicy, hasSpecialists, hasSimplify, hasLegacyCatalog bool
 	for _, c := range changes {
 		switch {
+		case strings.Contains(c, "[stewardkit.bar]") || strings.Contains(c, "bar."):
+			hasBar = true
 		case strings.Contains(c, "[stewardkit.git]") || strings.Contains(c, "git.push_policy"):
 			hasGitPushPolicy = true
 		case strings.Contains(c, "[stewardkit.specialists]") || strings.Contains(c, "specialists."):
@@ -2458,6 +2460,9 @@ func summarizeMissingBackfillDefaults(changes []string) string {
 		}
 	}
 	var sections []string
+	if hasBar {
+		sections = append(sections, "[stewardkit.bar]")
+	}
 	if hasGitPushPolicy {
 		sections = append(sections, "[stewardkit.git].push_policy")
 	}
@@ -2514,153 +2519,194 @@ func checkConfigBackfill(
 }
 
 func checkNitsHygiene(ctx context.Context, repoRoot string, cfg *config.Config) checks.CheckResult {
+	return checkNitsHygieneWithOptions(ctx, repoRoot, cfg, DoctorOptions{})
+}
+
+func checkNitsHygieneWithOptions(ctx context.Context, repoRoot string, cfg *config.Config, opts DoctorOptions) checks.CheckResult {
 	nitsDir := cfg.Docs.NitsDir
 	absDir, err := fsutil.EnsureContained(repoRoot, nitsDir)
 	if err != nil {
-		return checks.CheckResult{
+		res := checks.CheckResult{
 			Name:   "nits_hygiene",
 			Status: checks.StatusFail,
-			Detail: err.Error(),
+			Detail: prescreens.RedactSecretsInText(err.Error()),
+		}
+		return res
+	}
+	nitsDirExists := true
+	if _, lerr := os.Lstat(absDir); errors.Is(lerr, os.ErrNotExist) {
+		nitsDirExists = false
+	} else if lerr != nil {
+		res := checks.CheckResult{
+			Name:   "nits_hygiene",
+			Status: checks.StatusFail,
+			Detail: prescreens.RedactSecretsInText(lerr.Error()),
+		}
+		return res
+	}
+
+	if nitsDirExists {
+		archiveRaw := filepath.Join(absDir, "archive")
+		isArchLink, linkErr := fsutil.IsSymlinkOrJunction(archiveRaw)
+		if linkErr != nil {
+			res := checks.CheckResult{
+				Name:   "nits_hygiene",
+				Status: checks.StatusFail,
+				Detail: prescreens.RedactSecretsInText(linkErr.Error()),
+			}
+			return res
+		}
+		_, archStatErr := os.Stat(archiveRaw)
+		if isArchLink || archStatErr == nil || !errors.Is(archStatErr, os.ErrNotExist) {
+			archiveDir, aerr := fsutil.EnsureContained(repoRoot, filepath.Join(nitsDir, "archive"))
+			if aerr != nil {
+				res := checks.CheckResult{
+					Name:   "nits_hygiene",
+					Status: checks.StatusFail,
+					Detail: prescreens.RedactSecretsInText(aerr.Error()),
+				}
+				return res
+			}
+			archInfo, serr := os.Stat(archiveDir)
+			if serr != nil || !archInfo.IsDir() {
+				res := checks.CheckResult{
+					Name:   "nits_hygiene",
+					Status: checks.StatusFail,
+					Detail: fmt.Sprintf("nits archive path is not a directory: %s/archive", prescreens.RedactSecretsInText(nitsDir)),
+				}
+				return res
+			}
 		}
 	}
-	if _, lerr := os.Lstat(absDir); errors.Is(lerr, os.ErrNotExist) {
-		return checks.CheckResult{
+
+	lintRes, lintErr := nits.LintNits(ctx, repoRoot, nits.LintOptions{
+		Strict:   false,
+		HomeDir:  opts.HomeDir,
+		Env:      opts.Env,
+		Platform: opts.Platform,
+		Config:   cfg,
+	})
+	if lintErr != nil {
+		res := checks.CheckResult{
+			Name:   "nits_hygiene",
+			Status: checks.StatusFail,
+			Detail: prescreens.RedactSecretsInText(lintErr.Error()),
+		}
+		return res
+	}
+	if lintRes.Skipped {
+		res := checks.CheckResult{
+			Name:   "nits_hygiene",
+			Status: checks.StatusPass,
+			Detail: prescreens.RedactSecretsInText(lintRes.Detail),
+		}
+		return res
+	}
+
+	var failParts []string
+	var warnParts []string
+	for _, iss := range lintRes.Issues {
+		detail := prescreens.RedactSecretsInText(iss.Detail)
+		if iss.Severity == "FAIL" {
+			failParts = append(failParts, detail)
+		} else {
+			warnParts = append(warnParts, detail)
+		}
+	}
+
+	openCount := 0
+	resolvedCount := 0
+	if lintRes.Scan != nil {
+		openCount = lintRes.Scan.OpenRows
+		resolvedCount = lintRes.Scan.ResolvedRows
+	}
+	if resolvedCount >= NitsArchiveWarnThreshold {
+		warnParts = append(warnParts, fmt.Sprintf(
+			"%d resolved/closed nit(s) in %s (%d open); run `stewardkit nits archive` to move them to %s/archive/",
+			resolvedCount,
+			nitsDir,
+			openCount,
+			nitsDir,
+		))
+	}
+
+	if len(failParts) > 0 {
+		combined := append(failParts, warnParts...)
+		res := checks.CheckResult{
+			Name:   "nits_hygiene",
+			Status: checks.StatusFail,
+			Detail: strings.Join(combined, "; "),
+		}
+		return res
+	}
+	if len(warnParts) > 0 {
+		res := checks.CheckResult{
+			Name:   "nits_hygiene",
+			Status: checks.StatusWarn,
+			Detail: strings.Join(warnParts, "; "),
+		}
+		return res
+	}
+	if !nitsDirExists {
+		res := checks.CheckResult{
 			Name:   "nits_hygiene",
 			Status: checks.StatusPass,
 			Detail: fmt.Sprintf("no nits directory yet (%s)", nitsDir),
 		}
-	} else if lerr != nil {
-		return checks.CheckResult{
-			Name:   "nits_hygiene",
-			Status: checks.StatusFail,
-			Detail: lerr.Error(),
-		}
+		return res
 	}
-
-	archiveRaw := filepath.Join(absDir, "archive")
-	isArchLink, linkErr := fsutil.IsSymlinkOrJunction(archiveRaw)
-	if linkErr != nil {
-		return checks.CheckResult{
-			Name:   "nits_hygiene",
-			Status: checks.StatusFail,
-			Detail: linkErr.Error(),
-		}
-	}
-	_, archStatErr := os.Stat(archiveRaw)
-	if isArchLink || archStatErr == nil || !errors.Is(archStatErr, os.ErrNotExist) {
-		archiveDir, aerr := fsutil.EnsureContained(repoRoot, filepath.Join(nitsDir, "archive"))
-		if aerr != nil {
-			return checks.CheckResult{
-				Name:   "nits_hygiene",
-				Status: checks.StatusFail,
-				Detail: aerr.Error(),
-			}
-		}
-		archInfo, serr := os.Stat(archiveDir)
-		if serr != nil || !archInfo.IsDir() {
-			return checks.CheckResult{
-				Name:   "nits_hygiene",
-				Status: checks.StatusFail,
-				Detail: fmt.Sprintf("nits archive path is not a directory: %s/archive", nitsDir),
-			}
-		}
-	}
-
-	counts, err := nits.CountNits(ctx, repoRoot, nitsDir)
-	if err != nil {
-		return checks.CheckResult{
-			Name:   "nits_hygiene",
-			Status: checks.StatusFail,
-			Detail: err.Error(),
-		}
-	}
-
-	activeFiles, discoverErr := nits.DiscoverNitsFiles(repoRoot, absDir, false)
-	if discoverErr != nil {
-		return checks.CheckResult{
-			Name:   "nits_hygiene",
-			Status: checks.StatusFail,
-			Detail: discoverErr.Error(),
-		}
-	}
-	relBase := repoRoot
-	if resolvedRoot, rerr := fsutil.ResolvePathStrictCycles(repoRoot); rerr == nil {
-		relBase = resolvedRoot
-	}
-	var missingTableFiles []string
-	var malformedRowSpecs []string
-	for _, fpath := range activeFiles {
-		text, readErr := fsutil.ReadRegularUTF8InRoot(repoRoot, fpath, nits.MaxNitFileBytes)
-		if readErr != nil {
-			return checks.CheckResult{
-				Name:   "nits_hygiene",
-				Status: checks.StatusFail,
-				Detail: readErr.Error(),
-			}
-		}
-		if strings.TrimSpace(text) == "" {
-			continue
-		}
-		rel, relErr := filepath.Rel(relBase, fpath)
-		if relErr != nil {
-			rel = filepath.Base(fpath)
-		}
-		relPosix := filepath.ToSlash(rel)
-		parsed := nits.ParseNitsText(text, fpath, relPosix, "")
-		if !parsed.HasTable {
-			missingTableFiles = append(missingTableFiles, relPosix)
-		} else if len(parsed.MalformedRows) > 0 {
-			lineNums := make([]string, len(parsed.MalformedRows))
-			for i, ln := range parsed.MalformedRows {
-				lineNums[i] = strconv.Itoa(ln)
-			}
-			malformedRowSpecs = append(malformedRowSpecs, fmt.Sprintf("%s (line(s) %s)", relPosix, strings.Join(lineNums, ", ")))
-		}
-	}
-	sort.Strings(missingTableFiles)
-	sort.Strings(malformedRowSpecs)
-
-	var warnings []string
-	if counts.Archivable >= NitsArchiveWarnThreshold {
-		warnings = append(warnings, fmt.Sprintf(
-			"%d resolved/closed nit(s) in %s (%d open); run `stewardkit nits archive` to move them to %s/archive/",
-			counts.Archivable,
-			nitsDir,
-			counts.Open,
-			nitsDir,
-		))
-	}
-	if counts.Unknown > 0 {
-		warnings = append(warnings, fmt.Sprintf(
-			"%d nit(s) with unrecognized status in %s (expected Open, Resolved, Closed, or Wontfix)",
-			counts.Unknown,
-			nitsDir,
-		))
-	}
-	if len(missingTableFiles) > 0 {
-		warnings = append(warnings, fmt.Sprintf(
-			"non-empty nits category file(s) missing a valid nits table: %s",
-			strings.Join(missingTableFiles, ", "),
-		))
-	}
-	if len(malformedRowSpecs) > 0 {
-		warnings = append(warnings, fmt.Sprintf(
-			"malformed/truncated nits table row(s) in %s",
-			strings.Join(malformedRowSpecs, "; "),
-		))
-	}
-	if len(warnings) > 0 {
-		return checks.CheckResult{
-			Name:   "nits_hygiene",
-			Status: checks.StatusWarn,
-			Detail: strings.Join(warnings, "; "),
-		}
-	}
-	return checks.CheckResult{
+	res := checks.CheckResult{
 		Name:   "nits_hygiene",
 		Status: checks.StatusPass,
-		Detail: fmt.Sprintf("%d open, %d resolved/closed nit(s) in %s", counts.Open, counts.Archivable, nitsDir),
+		Detail: fmt.Sprintf("%d open, %d resolved/closed nit(s) in %s", openCount, resolvedCount, nitsDir),
 	}
+	return res
+}
+
+func checkCanonicalRules(
+	ctx context.Context,
+	repoRoot string,
+	cfg *config.Config,
+	sharedConfigError string,
+	opts DoctorOptions,
+) checks.CheckResult {
+	if cfg == nil || cfg.Mode == config.ModeExcluded {
+		res := checks.CheckResult{
+			Name:   "canonical_rules",
+			Status: checks.StatusPass,
+			Detail: "skipped (excluded by user config)",
+		}
+		return res
+	}
+	if sharedConfigError != "" {
+		res := checks.CheckResult{
+			Name:   "canonical_rules",
+			Status: checks.StatusPass,
+			Detail: "skipped (project config invalid)",
+		}
+		return res
+	}
+	crRes, err := installer.CheckCanonicalRules(ctx, repoRoot, installer.CanonicalRulesOptions{
+		StrictCanonical: false,
+		Config:          cfg,
+		HomeDir:         opts.HomeDir,
+		Env:             opts.Env,
+		Platform:        opts.Platform,
+	})
+	if err != nil {
+		res := checks.CheckResult{
+			Name:   "canonical_rules",
+			Status: checks.StatusFail,
+			Detail: prescreens.RedactSecretsInText(err.Error()),
+		}
+		return res
+	}
+	res := checks.CheckResult{
+		Name:   "canonical_rules",
+		Status: crRes.Status,
+		Detail: prescreens.RedactSecretsInText(crRes.Detail),
+	}
+	return res
 }
 
 // RunDoctor executes all ordered StewardKit diagnostics for repoRoot across
@@ -2893,11 +2939,12 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 	}
 	results = append(results,
 		checkRepoSyncInternal(ctx, root, loadedCfg, sharedConfigError, effectiveCfg.Mode),
+		checkCanonicalRules(ctx, root, effectiveCfg, sharedConfigError, opts),
 		CheckGitHygiene(ctx, root, effectiveCfg),
 		CheckTestsParity(ctx, root, effectiveCfg),
 	)
 	if effectiveCfg.Mode == config.ModeProject && sharedConfigError == "" && effectiveCfg.Docs.NitsDir != "" {
-		results = append(results, checkNitsHygiene(ctx, root, effectiveCfg))
+		results = append(results, checkNitsHygieneWithOptions(ctx, root, effectiveCfg, opts))
 	}
 	if sharedConfigError == "" {
 		results = append(results, checkFindingsHygiene(ctx, root, effectiveCfg, opts)...)

@@ -10,10 +10,15 @@ import (
 
 // DocBasenames lists canonical repository Markdown documentation basenames.
 var DocBasenames = map[string]bool{
-	"README.md": true,
-	"GEMINI.md": true,
-	"AGENTS.md": true,
-	"CLAUDE.md": true,
+	"README.md":          true,
+	"GEMINI.md":          true,
+	"AGENTS.md":          true,
+	"CLAUDE.md":          true,
+	"CONTRIBUTING.md":    true,
+	"CHANGELOG.md":       true,
+	"SECURITY.md":        true,
+	"CODE_OF_CONDUCT.md": true,
+	"ACCESSIBILITY.md":   true,
 }
 
 var (
@@ -291,8 +296,105 @@ func findSQLReadAPI(maskedLine string) (int, int, bool) {
 	return spans[0][0], spans[0][1], true
 }
 
-// LooksLikeDocRef reports whether value points to a repository Markdown doc
-// (excluding URLs, #anchors, and common temp-directory prefixes).
+func hasSyntheticFixtureSegment(lowerPath string) bool {
+	for _, seg := range strings.Split(lowerPath, "/") {
+		switch seg {
+		case "testdata", "fixtures", "__fixtures__":
+			return true
+		}
+	}
+	return false
+}
+
+func isRepoSkillOrInstructionDocRef(lower, base string) bool {
+	if strings.EqualFold(base, "SKILL.md") &&
+		(strings.HasPrefix(lower, "skills/") || strings.Contains(lower, "/skills/")) {
+		return true
+	}
+	if strings.HasSuffix(lower, ".md") &&
+		(strings.HasPrefix(lower, ".github/instructions/") || strings.Contains(lower, "/.github/instructions/")) {
+		return true
+	}
+	if lower == ".github/copilot-instructions.md" || strings.HasSuffix(lower, "/.github/copilot-instructions.md") {
+		return true
+	}
+	if lower == ".junie/guidelines.md" || strings.HasSuffix(lower, "/.junie/guidelines.md") {
+		return true
+	}
+	if strings.HasSuffix(lower, ".mdc") &&
+		(strings.HasPrefix(lower, ".cursor/rules/") || strings.Contains(lower, "/.cursor/rules/")) {
+		return true
+	}
+	return false
+}
+
+func looksLikeTestFilePath(normalized string) bool {
+	if containsWhitespace(normalized) || strings.ContainsAny(normalized, "*?%{}<>|\"'") {
+		return false
+	}
+	if colon := strings.IndexByte(normalized, ':'); colon >= 0 {
+		if !(colon == 1 && isASCIIAlpha(normalized[0]) && len(normalized) > 2 && normalized[2] == '/') {
+			return false
+		}
+	}
+	return MatchesTestPath(normalized)
+}
+
+func cleanSlashPathForSelfCheck(p string) string {
+	norm := strings.TrimSpace(strings.ReplaceAll(p, `\`, "/"))
+	if norm == "" {
+		return ""
+	}
+	for strings.HasPrefix(norm, "./") {
+		norm = norm[2:]
+	}
+	return strings.TrimPrefix(norm, "/")
+}
+
+func isSelfTestFileRef(ref, currentRelFile string) bool {
+	if strings.TrimSpace(currentRelFile) == "" {
+		return false
+	}
+	refNorm := strings.TrimSpace(strings.ReplaceAll(ref, `\`, "/"))
+	if refNorm == "" || !looksLikeTestFilePath(refNorm) {
+		return false
+	}
+	curNorm := cleanSlashPathForSelfCheck(currentRelFile)
+	if curNorm == "" {
+		return false
+	}
+	refClean := cleanSlashPathForSelfCheck(refNorm)
+	if refClean == "" {
+		return false
+	}
+	refBase := refClean
+	if slash := strings.LastIndexByte(refClean, '/'); slash >= 0 {
+		refBase = refClean[slash+1:]
+	}
+	curBase := curNorm
+	if slash := strings.LastIndexByte(curNorm, '/'); slash >= 0 {
+		curBase = curNorm[slash+1:]
+	}
+	if refBase != curBase {
+		return false
+	}
+	// Bare filename (e.g. "foo_test.go" or "./foo_test.go") with same basename is a self-read.
+	if refClean == refBase {
+		return true
+	}
+	refTail := refClean
+	for strings.HasPrefix(refTail, "../") {
+		refTail = refTail[3:]
+	}
+	if refTail == curNorm || strings.HasSuffix(curNorm, "/"+refTail) || strings.HasSuffix(refClean, "/"+curNorm) {
+		return true
+	}
+	return false
+}
+
+// LooksLikeDocRef reports whether value points to a repository Markdown doc,
+// skill/instruction file, or test file (excluding URLs, #anchors, synthetic
+// fixture dirs, and common temp-directory prefixes).
 func LooksLikeDocRef(value string) bool {
 	normalized := strings.TrimSpace(strings.ReplaceAll(value, `\`, "/"))
 	if normalized == "" || strings.ContainsRune(normalized, '#') {
@@ -308,6 +410,9 @@ func LooksLikeDocRef(value string) bool {
 		strings.HasPrefix(lower, "testregistry:") {
 		return false
 	}
+	if hasSyntheticFixtureSegment(lower) {
+		return false
+	}
 	base := normalized
 	if slash := strings.LastIndexByte(normalized, '/'); slash >= 0 {
 		base = normalized[slash+1:]
@@ -315,8 +420,24 @@ func LooksLikeDocRef(value string) bool {
 	if DocBasenames[base] {
 		return true
 	}
-	return strings.HasSuffix(normalized, ".md") &&
-		(strings.HasPrefix(normalized, "docs/") || strings.Contains(normalized, "/docs/"))
+	if strings.HasSuffix(lower, ".md") &&
+		(strings.HasPrefix(lower, "docs/") || strings.Contains(lower, "/docs/")) {
+		return true
+	}
+	if isRepoSkillOrInstructionDocRef(lower, base) {
+		return true
+	}
+	return looksLikeTestFilePath(normalized)
+}
+
+// LooksLikeDocRefForFile reports whether value points to a repository Markdown
+// doc, skill/instruction file, or sibling test file relative to currentRelFile
+// (excluding self-reads of currentRelFile).
+func LooksLikeDocRefForFile(value, currentRelFile string) bool {
+	if !LooksLikeDocRef(value) {
+		return false
+	}
+	return !isSelfTestFileRef(value, currentRelFile)
 }
 
 func matchRustRawStringSpan(text string, start int) (bodyStart, bodyEnd, closeEnd int, ok bool) {
@@ -1457,7 +1578,25 @@ func containsWhitespace(s string) bool {
 	return false
 }
 
-func extractDocRefsFromText(text, maskedText, style string, rawBacktickStrings bool) []string {
+func isSyntheticOrTempPrefixSegment(seg string) bool {
+	norm := strings.ToLower(strings.Trim(strings.ReplaceAll(strings.TrimSpace(seg), `\`, "/"), "/"))
+	if norm == "" {
+		return false
+	}
+	if norm == "tmp" || norm == "var/tmp" {
+		return true
+	}
+	return hasSyntheticFixtureSegment(norm)
+}
+
+func isPathSegmentSafe(seg string) bool {
+	if seg == "" || containsWhitespace(seg) {
+		return false
+	}
+	return !strings.ContainsAny(seg, `'"?!:;()[]{}<>|*&`)
+}
+
+func extractDocRefsFromText(text, maskedText, style string, rawBacktickStrings bool, currentRelFile string) []string {
 	var refs []string
 	seen := make(map[string]bool)
 	add := func(ref string) {
@@ -1467,34 +1606,64 @@ func extractDocRefsFromText(text, maskedText, style string, rawBacktickStrings b
 		}
 	}
 
+	const pathSeps = `/\`
 	quoted := extractQuotedStrings(text, style, rawBacktickStrings)
-	for _, s := range quoted {
-		if LooksLikeDocRef(s) {
-			add(s)
+
+	// Suppress segments following synthetic fixture or temp directory prefixes
+	// (e.g. filepath.Join("testdata", "other_test.go")).
+	suppressedIdx := make([]bool, len(quoted))
+	for idx := 0; idx < len(quoted); idx++ {
+		if isSyntheticOrTempPrefixSegment(quoted[idx]) {
+			suppressedIdx[idx] = true
+			for k := idx + 1; k < len(quoted) && k <= idx+3; k++ {
+				if !containsWhitespace(strings.TrimSpace(quoted[k])) {
+					suppressedIdx[k] = true
+				} else {
+					break
+				}
+			}
 		}
 	}
 
-	// Detect path-join segment sequences like ("docs", "intent.md") or ("docs", "guides", "x.md")
-	const pathSeps = `/\`
-	if len(refs) == 0 && len(quoted) >= 2 {
-		for idx := 0; idx < len(quoted)-1; idx++ {
-			a := strings.TrimSpace(quoted[idx])
-			b := strings.TrimSpace(quoted[idx+1])
-			if a != "" && b != "" && !containsWhitespace(a) && !containsWhitespace(b) {
-				joined2 := strings.TrimRight(a, pathSeps) + "/" + strings.TrimLeft(b, pathSeps)
-				if LooksLikeDocRef(joined2) {
-					add(joined2)
-				}
+	for idx := 0; idx < len(quoted); idx++ {
+		if suppressedIdx[idx] {
+			continue
+		}
+		s := quoted[idx]
+		if LooksLikeDocRef(s) {
+			if !isSelfTestFileRef(s, currentRelFile) {
+				add(s)
 			}
-			if idx+2 < len(quoted) {
-				c := strings.TrimSpace(quoted[idx+2])
-				if a != "" && b != "" && c != "" &&
-					!containsWhitespace(a) && !containsWhitespace(b) && !containsWhitespace(c) {
-					joined3 := strings.TrimRight(a, pathSeps) + "/" + strings.Trim(b, pathSeps) + "/" + strings.TrimLeft(c, pathSeps)
-					if LooksLikeDocRef(joined3) {
+			continue
+		}
+		a := strings.TrimSpace(s)
+		if !isPathSegmentSafe(a) || idx+1 >= len(quoted) || suppressedIdx[idx+1] {
+			continue
+		}
+		b := strings.TrimSpace(quoted[idx+1])
+		if b == "" || containsWhitespace(b) {
+			continue
+		}
+		if idx+2 < len(quoted) && !suppressedIdx[idx+2] && isPathSegmentSafe(b) && !LooksLikeDocRef(b) {
+			c := strings.TrimSpace(quoted[idx+2])
+			if c != "" && !containsWhitespace(c) && (!LooksLikeDocRef(c) || isSelfTestFileRef(c, currentRelFile)) {
+				joined3 := strings.TrimRight(a, pathSeps) + "/" + strings.Trim(b, pathSeps) + "/" + strings.TrimLeft(c, pathSeps)
+				if LooksLikeDocRef(joined3) {
+					if !isSelfTestFileRef(joined3, currentRelFile) {
 						add(joined3)
 					}
+					idx += 2
+					continue
 				}
+			}
+		}
+		if !LooksLikeDocRef(b) || isSelfTestFileRef(b, currentRelFile) {
+			joined2 := strings.TrimRight(a, pathSeps) + "/" + strings.TrimLeft(b, pathSeps)
+			if LooksLikeDocRef(joined2) {
+				if !isSelfTestFileRef(joined2, currentRelFile) {
+					add(joined2)
+				}
+				idx++
 			}
 		}
 	}
@@ -1505,7 +1674,7 @@ func extractDocRefsFromText(text, maskedText, style string, rawBacktickStrings b
 		unquotedSource = maskQuotedStrings(text, style, rawBacktickStrings)
 	}
 	for _, tok := range unquotedTokenRE.FindAllString(unquotedSource, -1) {
-		if strings.Contains(tok, ".md") && LooksLikeDocRef(tok) {
+		if strings.ContainsRune(tok, '.') && LooksLikeDocRefForFile(tok, currentRelFile) {
 			add(tok)
 		}
 	}
@@ -2193,7 +2362,7 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 				if !extended && stmtSingleLineEmptyFrom >= 0 && callStart >= stmtSingleLineEmptyFrom {
 					continue
 				}
-				matchedRefs := extractDocRefsFromText(window, maskedWindow, spec.CommentStyle, spec.RawBacktickStrings)
+				matchedRefs := extractDocRefsFromText(window, maskedWindow, spec.CommentStyle, spec.RawBacktickStrings, relFile)
 				if len(matchedRefs) == 0 && len(docVars) > 0 {
 					for _, tok := range identRE.FindAllString(maskedWindow, -1) {
 						if ref, exists := docVars[normalizeVar(tok, spec.CaseInsensitive)]; exists {
@@ -2235,7 +2404,7 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 				tempVars[varKey] = true
 				delete(docVars, varKey)
 			} else {
-				rhsRefs := extractDocRefsFromText(rhs, maskedRHS, spec.CommentStyle, spec.RawBacktickStrings)
+				rhsRefs := extractDocRefsFromText(rhs, maskedRHS, spec.CommentStyle, spec.RawBacktickStrings, relFile)
 				if len(rhsRefs) > 0 {
 					docVars[varKey] = rhsRefs[0]
 					delete(tempVars, varKey)

@@ -14,6 +14,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 // LoadOptions configures how configuration layers are resolved.
@@ -238,6 +239,27 @@ func parseOptionalEnumStringField(raw map[string]any, key, fieldName string, val
 	s, err := parseStringStrict(v, fieldName)
 	if err != nil {
 		return newConfigError("%s must be one of %s (got %v)", fieldName, strings.Join(validValues, ", "), v)
+	}
+	*dst = s
+	return nil
+}
+
+func parseOptionalStrictEnumField(raw map[string]any, key, fieldName string, validValues []string, dst *string) error {
+	v, ok := raw[key]
+	if !ok {
+		return nil
+	}
+	s, err := parseStringStrict(v, fieldName)
+	if err != nil {
+		return newConfigError("%s must be one of %s (got %v)", fieldName, strings.Join(validValues, ", "), v)
+	}
+	if !slices.Contains(validValues, s) {
+		return newConfigError(
+			"%s must be one of %s (got %q)",
+			fieldName,
+			strings.Join(validValues, ", "),
+			prescreens.RedactSecretsInText(s),
+		)
 	}
 	*dst = s
 	return nil
@@ -764,10 +786,18 @@ func parseUserBarAndDocs(barRaw, docsRaw map[string]any) (map[string]any, map[st
 	barChecked := DefaultBarConfig()
 	barValid, err := validateAndCollectUserSection(barRaw, firstError(
 		parseOptionalField(barRaw, "security_audit", "bar.security_audit", parseBoolStrict, &barChecked.SecurityAudit),
+		parseOptionalStrictEnumField(barRaw, "security_audit_mode", "bar.security_audit_mode", ValidAuditModes, &barChecked.SecurityAuditMode),
+		parseOptionalField(barRaw, "security_audit_paths", "bar.security_audit_paths", parseStringSliceStrict, &barChecked.SecurityAuditPaths),
 		parseOptionalField(barRaw, "performance_audit", "bar.performance_audit", parseBoolStrict, &barChecked.PerformanceAudit),
+		parseOptionalStrictEnumField(barRaw, "performance_audit_mode", "bar.performance_audit_mode", ValidAuditModes, &barChecked.PerformanceAuditMode),
+		parseOptionalField(barRaw, "performance_audit_paths", "bar.performance_audit_paths", parseStringSliceStrict, &barChecked.PerformanceAuditPaths),
 	), barChecked.Validate,
 		validatedField{"security_audit", &barChecked.SecurityAudit},
+		validatedField{"security_audit_mode", &barChecked.SecurityAuditMode},
+		validatedField{"security_audit_paths", &barChecked.SecurityAuditPaths},
 		validatedField{"performance_audit", &barChecked.PerformanceAudit},
+		validatedField{"performance_audit_mode", &barChecked.PerformanceAuditMode},
+		validatedField{"performance_audit_paths", &barChecked.PerformanceAuditPaths},
 	)
 	if err != nil {
 		return nil, nil, err
@@ -1228,8 +1258,20 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	if v, ok := uBar["security_audit"].(bool); ok {
 		barCfg.SecurityAudit = v
 	}
+	if v, ok := uBar["security_audit_mode"].(string); ok {
+		barCfg.SecurityAuditMode = v
+	}
+	if v, ok := uBar["security_audit_paths"].([]string); ok {
+		barCfg.SecurityAuditPaths = slices.Clone(v)
+	}
 	if v, ok := uBar["performance_audit"].(bool); ok {
 		barCfg.PerformanceAudit = v
+	}
+	if v, ok := uBar["performance_audit_mode"].(string); ok {
+		barCfg.PerformanceAuditMode = v
+	}
+	if v, ok := uBar["performance_audit_paths"].([]string); ok {
+		barCfg.PerformanceAuditPaths = slices.Clone(v)
 	}
 
 	// Global Mode ALWAYS forces storage = "cache" and repo_dir = DefaultSpecialistsRepoDir.
@@ -1283,7 +1325,14 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 			userOverrides = append(userOverrides, "hygiene."+key)
 		}
 	}
-	for _, key := range []string{"security_audit", "performance_audit"} {
+	for _, key := range []string{
+		"security_audit",
+		"security_audit_mode",
+		"security_audit_paths",
+		"performance_audit",
+		"performance_audit_mode",
+		"performance_audit_paths",
+	} {
 		if _, ok := uBar[key]; ok {
 			userOverrides = append(userOverrides, "bar."+key)
 		}
@@ -1375,7 +1424,11 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		"bar.no_test_figures_in_docs":          "profile",
 		"bar.require_tests_doc_parity":         "profile",
 		"bar.security_audit":                   srcIf(uBar, "security_audit", "user", "default"),
+		"bar.security_audit_mode":              srcIf(uBar, "security_audit_mode", "user", "default"),
+		"bar.security_audit_paths":             srcIf(uBar, "security_audit_paths", "user", "default"),
 		"bar.performance_audit":                srcIf(uBar, "performance_audit", "user", "default"),
+		"bar.performance_audit_mode":           srcIf(uBar, "performance_audit_mode", "user", "default"),
+		"bar.performance_audit_paths":          srcIf(uBar, "performance_audit_paths", "user", "default"),
 		"bar.protected_files":                  "default",
 		"bar.exempt_review_files":              "default",
 		"docs.intent":                          "default",
@@ -1727,7 +1780,11 @@ func parseProjectDocsAndBar(
 		NoTestFiguresInDocs:   pdef.BarNoTestFiguresInDocs,
 		RequireTestsDocParity: pdef.BarRequireTestsDocParity,
 		SecurityAudit:         true,
+		SecurityAuditMode:     DefaultAuditMode,
+		SecurityAuditPaths:    []string{},
 		PerformanceAudit:      true,
+		PerformanceAuditMode:  DefaultAuditMode,
+		PerformanceAuditPaths: []string{},
 		ProtectedFiles:        []string{docsCfg.Intent},
 		ExemptReviewFiles:     defaultExempt,
 	}
@@ -1736,7 +1793,11 @@ func parseProjectDocsAndBar(
 		parseOptionalField(barRaw, "no_test_figures_in_docs", "bar.no_test_figures_in_docs", parseBoolStrict, &barCfg.NoTestFiguresInDocs),
 		parseOptionalField(barRaw, "require_tests_doc_parity", "bar.require_tests_doc_parity", parseBoolStrict, &barCfg.RequireTestsDocParity),
 		parseOptionalField(barRaw, "security_audit", "bar.security_audit", parseBoolStrict, &barCfg.SecurityAudit),
+		parseOptionalStrictEnumField(barRaw, "security_audit_mode", "bar.security_audit_mode", ValidAuditModes, &barCfg.SecurityAuditMode),
+		parseOptionalField(barRaw, "security_audit_paths", "bar.security_audit_paths", parseStringSliceStrict, &barCfg.SecurityAuditPaths),
 		parseOptionalField(barRaw, "performance_audit", "bar.performance_audit", parseBoolStrict, &barCfg.PerformanceAudit),
+		parseOptionalStrictEnumField(barRaw, "performance_audit_mode", "bar.performance_audit_mode", ValidAuditModes, &barCfg.PerformanceAuditMode),
+		parseOptionalField(barRaw, "performance_audit_paths", "bar.performance_audit_paths", parseStringSliceStrict, &barCfg.PerformanceAuditPaths),
 		parseOptionalField(barRaw, "protected_files", "bar.protected_files", parseStringSliceStrict, &barCfg.ProtectedFiles),
 		parseOptionalField(barRaw, "exempt_review_files", "bar.exempt_review_files", parseStringSliceStrict, &barCfg.ExemptReviewFiles),
 	); err != nil {
@@ -1835,7 +1896,11 @@ func buildProjectConfigSources(
 		"bar.no_test_figures_in_docs":          srcIf(tables.bar, "no_test_figures_in_docs", "shared", "profile"),
 		"bar.require_tests_doc_parity":         srcIf(tables.bar, "require_tests_doc_parity", "shared", "profile"),
 		"bar.security_audit":                   srcIf(tables.bar, "security_audit", "shared", "default"),
+		"bar.security_audit_mode":              srcIf(tables.bar, "security_audit_mode", "shared", "default"),
+		"bar.security_audit_paths":             srcIf(tables.bar, "security_audit_paths", "shared", "default"),
 		"bar.performance_audit":                srcIf(tables.bar, "performance_audit", "shared", "default"),
+		"bar.performance_audit_mode":           srcIf(tables.bar, "performance_audit_mode", "shared", "default"),
+		"bar.performance_audit_paths":          srcIf(tables.bar, "performance_audit_paths", "shared", "default"),
 		"bar.protected_files":                  srcIf(tables.bar, "protected_files", "shared", "default"),
 		"bar.exempt_review_files":              srcIf(tables.bar, "exempt_review_files", "shared", "default"),
 		"docs.intent":                          srcIf(tables.docs, "intent", "shared", "default"),
