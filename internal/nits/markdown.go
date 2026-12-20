@@ -21,6 +21,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
 var (
@@ -76,19 +77,19 @@ func (e *NitsError) Unwrap() error {
 }
 
 func newNitsError(format string, args ...any) error {
-	return &NitsError{Msg: fmt.Sprintf(format, args...)}
+	return &NitsError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...))}
 }
 
 func wrapNitsError(err error, format string, args ...any) error {
-	return &NitsError{Msg: fmt.Sprintf(format, args...), Err: err}
+	return &NitsError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...)), Err: err}
 }
 
 func newConfigError(format string, args ...any) error {
-	return &config.ConfigError{Msg: fmt.Sprintf(format, args...)}
+	return &config.ConfigError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...))}
 }
 
 func wrapConfigError(err error, format string, args ...any) error {
-	return &config.ConfigError{Msg: fmt.Sprintf(format, args...), Err: err}
+	return &config.ConfigError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...)), Err: err}
 }
 
 // MatchFenceOpen reports whether line opens a GFM fenced code block (up to 3 leading spaces,
@@ -583,6 +584,31 @@ func hasLoggedProvenance(note string) bool {
 	}
 	inner := strings.ToLower(strings.TrimSpace(base[openIdx+1 : len(base)-1]))
 	return strings.HasPrefix(inner, "logged ") || strings.Contains(inner, ", logged ")
+}
+
+func stripTrailingLoggedProvenance(note string) string {
+	cur := strings.TrimSpace(note)
+	base := cur
+	if strings.HasSuffix(cur, ".") {
+		base = strings.TrimRightFunc(cur[:len(cur)-1], unicode.IsSpace)
+	}
+	if !strings.HasSuffix(base, ")") {
+		return cur
+	}
+	openIdx := findMatchingOpenParen(base, len(base)-1)
+	if openIdx < 0 {
+		return cur
+	}
+	inner := strings.ToLower(strings.TrimSpace(base[openIdx+1 : len(base)-1]))
+	if strings.HasPrefix(inner, "logged ") || strings.Contains(inner, ", logged ") {
+		return strings.TrimRightFunc(base[:openIdx], unicode.IsSpace)
+	}
+	return cur
+}
+
+func computeDedupFingerprint(category, location, note string) string {
+	stripped := stripTrailingLoggedProvenance(stripTrailingLifecycleClauses(note))
+	return ComputeNitFingerprint(category, location, stripped)
 }
 
 func categoryTitle(category string) string {

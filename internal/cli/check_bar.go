@@ -38,7 +38,7 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 
 	cmd := a.newRepoHomeCommand(
 		"check-bar [repo]",
-		"Verify Bar gates: protected_files, universal doc_readers, no_test_figures_in_docs, specialist_generated_at, repo_specialists_fresh, intent_propagation, git_hygiene, global_zero_footprint, unconfirmed_intent, and real_cases_only.",
+		"Verify Bar gates: protected_files, universal doc_readers, no_test_figures_in_docs, specialist_generated_at, repo_specialists_fresh, intent_propagation, git_hygiene, global_zero_footprint, unconfirmed_intent, real_cases_only, findings_hygiene, and nits_hygiene.",
 		"check-bar",
 		&common,
 		func(cmd *cobra.Command, homeDir, repo string) error {

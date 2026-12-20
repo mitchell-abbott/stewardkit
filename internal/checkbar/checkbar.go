@@ -5043,8 +5043,11 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 	} else {
 		findingsHygieneCheck = hygieneRep.Check
 	}
+	nitsHygieneCheck := CheckNitsHygiene(ctx, root, cfg, NitsHygieneOptions{
+		HomeDir: opts.HomeDir,
+	})
 
-	checkList := make([]checks.CheckResult, 0, 15)
+	checkList := make([]checks.CheckResult, 0, 16)
 	checkList = append(checkList, protCheck)
 	if !opts.SkipDocReaders {
 		checkList = append(checkList, docCheck)
@@ -5060,6 +5063,7 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 		unconfirmedIntentCheck,
 		realCasesOnlyCheck,
 		findingsHygieneCheck,
+		nitsHygieneCheck,
 	)
 	prescreenFindings := []prescreens.PrescreenFinding{}
 
@@ -5070,7 +5074,7 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 			return nil, gerr
 		}
 		if gitInputs != nil {
-			enablePerf := cfg.Bar.PerformanceAudit && !opts.SkipAdvisoryPrescreens
+			enablePerf := cfg.Bar.EffectivePerformanceAuditEnabled() && !opts.SkipAdvisoryPrescreens
 			enableDedup := cfg.Simplify.DedupPrescreen && !opts.SkipAdvisoryPrescreens
 			psReport := prescreens.RunStaticPrescreens(root, prescreens.Options{
 				DiffText:               gitInputs.diffText,

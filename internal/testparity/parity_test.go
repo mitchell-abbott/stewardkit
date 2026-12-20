@@ -268,6 +268,253 @@ func TestCheckTestsParityMissingDocsStillDiscoversTestsAndDocReaders(t *testing.
 	if len(rep.DocReaders) != 1 || rep.DocReaders[0].TestName != "test_beta_reads_readme" {
 		t.Errorf("DocReaders = %+v", rep.DocReaders)
 	}
+
+	t.Run("GATE09_SiblingTestsSkillsInstructionsAndExclusions", func(t *testing.T) {
+		t.Parallel()
+		gRepo := t.TempDir()
+
+		// 1. Go test: sibling test read + skill/instruction/governance reads flagged;
+		//    self-read, temp dir, testdata fixture, and embed.FS reads NOT flagged.
+		writeFile(t, gRepo, "tests/pkg_a/alpha_test.go",
+			"package pkg_a\n\n"+
+				"import (\n"+
+				"\t\"os\"\n"+
+				"\t\"path/filepath\"\n"+
+				"\t\"testing\"\n"+
+				")\n\n"+
+				"func TestAlpha(t *testing.T) {\n"+
+				"\t// Flagged: sibling test file + cross-package same-basename test file.\n"+
+				"\t_, _ = os.ReadFile(\"beta_test.go\")\n"+
+				"\t_, _ = os.ReadFile(filepath.Join(\"tests\", \"pkg_b\", \"alpha_test.go\"))\n"+
+				"\t// Flagged: skill, instruction, and governance Markdown files.\n"+
+				"\t_, _ = os.ReadFile(\"skills/steward-sweep/SKILL.md\")\n"+
+				"\t_, _ = os.ReadFile(\".github/copilot-instructions.md\")\n"+
+				"\t_, _ = os.ReadFile(\".github/instructions/go.instructions.md\")\n"+
+				"\t_, _ = os.ReadFile(\".junie/guidelines.md\")\n"+
+				"\t_, _ = os.ReadFile(\".cursor/rules/style.mdc\")\n"+
+				"\t_, _ = os.ReadFile(\"CONTRIBUTING.md\")\n"+
+				"\t_, _ = os.ReadFile(\"CHANGELOG.md\")\n"+
+				"\t_, _ = os.ReadFile(\"SECURITY.md\")\n"+
+				"\t_, _ = os.ReadFile(\"CODE_OF_CONDUCT.md\")\n"+
+				"\t_, _ = os.ReadFile(\"ACCESSIBILITY.md\")\n"+
+				"\t// Excluded: self-reads, temp dirs, testdata fixtures, and embed.FS.\n"+
+				"\t_, _ = os.ReadFile(\"alpha_test.go\")\n"+
+				"\t_, _ = os.ReadFile(filepath.Join(\"tests\", \"pkg_a\", \"alpha_test.go\"))\n"+
+				"\t_, _ = os.ReadFile(\"testdata/beta_test.go\")\n"+
+				"\t_, _ = os.ReadFile(filepath.Join(\"testdata\", \"beta_test.go\"))\n"+
+				"\ttmp := t.TempDir()\n"+
+				"\t_, _ = os.ReadFile(filepath.Join(tmp, \"beta_test.go\"))\n"+
+				"\t_, _ = KitAssets.ReadFile(\"skills/steward-sweep/SKILL.md\")\n"+
+				"}\n",
+		)
+
+		// 2. Python test: sibling test read + skill read flagged; self-read & fixtures excluded.
+		writeFile(t, gRepo, "tests/test_py_alpha.py",
+			"from pathlib import Path\n\n"+
+				"def test_py_reads_sibling_and_skill():\n"+
+				"    _ = Path('tests/test_py_beta.py').read_text()\n"+
+				"    _ = (Path('skills') / 'steward-init' / 'SKILL.md').read_text()\n"+
+				"    _ = Path('test_py_alpha.py').read_text()\n"+
+				"    _ = (Path('tests') / 'test_py_alpha.py').read_text()\n"+
+				"    _ = (Path('fixtures') / 'test_py_beta.py').read_text()\n"+
+				"    _ = Path('testdata/test_py_beta.py').read_text()\n",
+		)
+
+		// 3. JS/TS test: sibling .spec.ts read flagged; self-read excluded.
+		writeFile(t, gRepo, "tests/alpha.spec.ts",
+			"import fs from 'fs';\n"+
+				"test('checks sibling', () => {\n"+
+				"  fs.readFileSync('src/foo.spec.ts', 'utf8');\n"+
+				"  fs.readFileSync('alpha.spec.ts', 'utf8');\n"+
+				"  fs.readFileSync('__fixtures__/foo.spec.ts', 'utf8');\n"+
+				"});\n",
+		)
+
+		// 4. Rust test: sibling tests/other.rs read flagged; self-read excluded.
+		writeFile(t, gRepo, "tests/self_check.rs",
+			"use std::fs;\n"+
+				"#[test]\n"+
+				"fn test_reads_other() {\n"+
+				"    let _ = fs::read_to_string(\"tests/other.rs\");\n"+
+				"    let _ = fs::read_to_string(\"tests/self_check.rs\");\n"+
+				"}\n",
+		)
+
+		findings, parseErrs, err := testparity.FindDocReaderTests(gRepo, testparity.FindDocReadersOptions{
+			TestRoots:          []string{"tests"},
+			CollectParseErrors: true,
+		})
+		if err != nil {
+			t.Fatalf("FindDocReaderTests failed: %v", err)
+		}
+		if len(parseErrs) != 0 {
+			t.Fatalf("unexpected parse errors: %v", parseErrs)
+		}
+
+		gotRefs := make(map[string]bool, len(findings))
+		for _, f := range findings {
+			gotRefs[f.File+"::"+f.DocRef] = true
+		}
+
+		wantFlagged := []string{
+			"tests/pkg_a/alpha_test.go::beta_test.go",
+			"tests/pkg_a/alpha_test.go::tests/pkg_b/alpha_test.go",
+			"tests/pkg_a/alpha_test.go::skills/steward-sweep/SKILL.md",
+			"tests/pkg_a/alpha_test.go::.github/copilot-instructions.md",
+			"tests/pkg_a/alpha_test.go::.github/instructions/go.instructions.md",
+			"tests/pkg_a/alpha_test.go::.junie/guidelines.md",
+			"tests/pkg_a/alpha_test.go::.cursor/rules/style.mdc",
+			"tests/pkg_a/alpha_test.go::CONTRIBUTING.md",
+			"tests/pkg_a/alpha_test.go::CHANGELOG.md",
+			"tests/pkg_a/alpha_test.go::SECURITY.md",
+			"tests/pkg_a/alpha_test.go::CODE_OF_CONDUCT.md",
+			"tests/pkg_a/alpha_test.go::ACCESSIBILITY.md",
+			"tests/test_py_alpha.py::tests/test_py_beta.py",
+			"tests/test_py_alpha.py::skills/steward-init/SKILL.md",
+			"tests/alpha.spec.ts::src/foo.spec.ts",
+			"tests/self_check.rs::tests/other.rs",
+		}
+		for _, w := range wantFlagged {
+			if !gotRefs[w] {
+				t.Errorf("expected finding %q, got findings=%+v", w, findings)
+			}
+		}
+		if len(findings) != len(wantFlagged) {
+			t.Errorf("got %d findings, want exact %d (no self-read/fixture/embed.FS false positives); findings=%+v", len(findings), len(wantFlagged), findings)
+		}
+	})
+
+	t.Run("SEC1_BypassVectorsClosed", func(t *testing.T) {
+		t.Parallel()
+		sRepo := t.TempDir()
+
+		// Go root test file reading sub/foo_test.go + Vector A/B bypass attempts.
+		writeFile(t, sRepo, "foo_test.go",
+			"package root\n\n"+
+				"import (\n"+
+				"\t\"os\"\n"+
+				"\t\"path/filepath\"\n"+
+				"\t\"testing\"\n"+
+				")\n\n"+
+				"func TestRootBypass(t *testing.T) {\n"+
+				"\t_, _ = os.ReadFile(\"testdata/../README.md\")\n"+
+				"\t_, _ = os.ReadFile(\"fixtures/../../docs/intent.md\")\n"+
+				"\t_, _ = os.ReadFile(\"/tmp/../docs/intent.md\")\n"+
+				"\t_, _ = os.ReadFile(filepath.Join(\"testdata\", \"..\", \"docs\", \"intent.md\"))\n"+
+				"\t_ = helper(\"tmp\", os.ReadFile(\"docs/intent.md\"))\n"+
+				"\t_, _ = os.ReadFile(\"sub/foo_test.go\")\n"+
+				"\t// Legitimate exclusions remain unsuppressed false-positive-free.\n"+
+				"\t_, _ = os.ReadFile(filepath.Join(\"testdata\", \"other_test.go\"))\n"+
+				"\t_, _ = os.ReadFile(\"./foo_test.go\")\n"+
+				"}\n",
+		)
+
+		// Go nested test file reading other/a/foo_test.go & ../other/a/foo_test.go.
+		writeFile(t, sRepo, "a/foo_test.go",
+			"package a\n\n"+
+				"import (\n"+
+				"\t\"os\"\n"+
+				"\t\"testing\"\n"+
+				")\n\n"+
+				"func TestNestedBypass(t *testing.T) {\n"+
+				"\t_, _ = os.ReadFile(\"other/a/foo_test.go\")\n"+
+				"\t_, _ = os.ReadFile(\"../other/a/foo_test.go\")\n"+
+				"\t// Genuine self-reads excluded.\n"+
+				"\t_, _ = os.ReadFile(\"foo_test.go\")\n"+
+				"\t_, _ = os.ReadFile(\"a/foo_test.go\")\n"+
+				"\t_, _ = os.ReadFile(\"/abs/repo/a/foo_test.go\")\n"+
+				"}\n",
+		)
+
+		// Python: Path("testdata") / ".." / "docs" / "intent.md", /tmp/.., fixtures/.., suffix sibling.
+		writeFile(t, sRepo, "tests/test_sec1.py",
+			"from pathlib import Path\n\n"+
+				"def test_py_sec1():\n"+
+				"    _ = (Path('testdata') / '..' / 'docs' / 'intent.md').read_text()\n"+
+				"    _ = Path('/tmp/../docs/intent.md').read_text()\n"+
+				"    _ = Path('fixtures/../../docs/intent.md').read_text()\n"+
+				"    _ = Path('other/tests/test_sec1.py').read_text()\n"+
+				"    # Legitimate exclusions.\n"+
+				"    _ = (Path('testdata') / 'test_other.py').read_text()\n"+
+				"    _ = Path('tests/test_sec1.py').read_text()\n",
+		)
+
+		// JS/TS: traversal, cross-call helper, suffix sibling.
+		writeFile(t, sRepo, "tests/sec1.spec.ts",
+			"import fs from 'fs';\n"+
+				"import path from 'path';\n"+
+				"test('sec1', () => {\n"+
+				"  fs.readFileSync('testdata/../README.md', 'utf8');\n"+
+				"  fs.readFileSync('/tmp/../docs/intent.md', 'utf8');\n"+
+				"  fs.readFileSync(path.join('testdata', '..', 'docs', 'intent.md'), 'utf8');\n"+
+				"  helper('tmp', fs.readFileSync('docs/intent.md', 'utf8'));\n"+
+				"  fs.readFileSync('other/tests/sec1.spec.ts', 'utf8');\n"+
+				"  // Legitimate exclusions.\n"+
+				"  fs.readFileSync(path.join('testdata', 'other.spec.ts'), 'utf8');\n"+
+				"  fs.readFileSync('tests/sec1.spec.ts', 'utf8');\n"+
+				"});\n",
+		)
+
+		// Rust: traversal & suffix sibling.
+		writeFile(t, sRepo, "tests/sec1_test.rs",
+			"use std::fs;\n"+
+				"#[test]\n"+
+				"fn test_sec1_rs() {\n"+
+				"    let _ = fs::read_to_string(\"testdata/../README.md\");\n"+
+				"    let _ = fs::read_to_string(\"/tmp/../docs/intent.md\");\n"+
+				"    let _ = fs::read_to_string(\"other/tests/sec1_test.rs\");\n"+
+				"    // Genuine self-read excluded.\n"+
+				"    let _ = fs::read_to_string(\"tests/sec1_test.rs\");\n"+
+				"}\n",
+		)
+
+		findings, parseErrs, err := testparity.FindDocReaderTests(sRepo, testparity.FindDocReadersOptions{
+			TestRoots:          []string{"."},
+			CollectParseErrors: true,
+		})
+		if err != nil {
+			t.Fatalf("FindDocReaderTests failed: %v", err)
+		}
+		if len(parseErrs) != 0 {
+			t.Fatalf("unexpected parse errors: %v", parseErrs)
+		}
+
+		gotRefs := make(map[string]bool, len(findings))
+		for _, f := range findings {
+			gotRefs[f.File+"::"+f.DocRef] = true
+		}
+
+		wantFlagged := []string{
+			"foo_test.go::testdata/../README.md",
+			"foo_test.go::fixtures/../../docs/intent.md",
+			"foo_test.go::/tmp/../docs/intent.md",
+			"foo_test.go::../docs/intent.md",
+			"foo_test.go::docs/intent.md",
+			"foo_test.go::sub/foo_test.go",
+			"a/foo_test.go::other/a/foo_test.go",
+			"a/foo_test.go::../other/a/foo_test.go",
+			"tests/test_sec1.py::testdata/../docs/intent.md",
+			"tests/test_sec1.py::/tmp/../docs/intent.md",
+			"tests/test_sec1.py::fixtures/../../docs/intent.md",
+			"tests/test_sec1.py::other/tests/test_sec1.py",
+			"tests/sec1.spec.ts::testdata/../README.md",
+			"tests/sec1.spec.ts::/tmp/../docs/intent.md",
+			"tests/sec1.spec.ts::../docs/intent.md",
+			"tests/sec1.spec.ts::docs/intent.md",
+			"tests/sec1.spec.ts::other/tests/sec1.spec.ts",
+			"tests/sec1_test.rs::testdata/../README.md",
+			"tests/sec1_test.rs::/tmp/../docs/intent.md",
+			"tests/sec1_test.rs::other/tests/sec1_test.rs",
+		}
+		for _, w := range wantFlagged {
+			if !gotRefs[w] {
+				t.Errorf("expected SEC-1 finding %q, got findings=%+v", w, findings)
+			}
+		}
+		if len(findings) != len(wantFlagged) {
+			t.Errorf("got %d findings, want exact %d (no false positives); findings=%+v", len(findings), len(wantFlagged), findings)
+		}
+	})
 }
 
 func TestCheckTestsParitySkipsSymlinksInTestsAndBlocksSymlinkedDocs(t *testing.T) {

@@ -250,7 +250,7 @@ func RunStaticPrescreens(repoRoot string, opts Options) PrescreenReport {
 		perfCheck = checks.CheckResult{
 			Name:   "perf_prescreen",
 			Status: checks.StatusPass,
-			Detail: "skipped (bar.performance_audit = false)",
+			Detail: `skipped (bar.performance_audit_mode = "off" / bar.performance_audit = false)`,
 		}
 	} else {
 		perfFindings = scanDiffPerformance(

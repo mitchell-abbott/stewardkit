@@ -17,6 +17,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/markers"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
@@ -1326,53 +1327,6 @@ type parsedMarkdownBody struct {
 	totalBodyRunes int
 }
 
-// parseOpeningFence checks CommonMark fenced code block opening lines:
-// 0-3 leading spaces, >=3 backticks (no backtick in info string) or >=3 tildes.
-func parseOpeningFence(line string) (char byte, length int, ok bool) {
-	i := 0
-	for i < len(line) && i < 3 && line[i] == ' ' {
-		i++
-	}
-	if i >= len(line) || (line[i] != '`' && line[i] != '~') {
-		return 0, 0, false
-	}
-	ch := line[i]
-	j := i
-	for j < len(line) && line[j] == ch {
-		j++
-	}
-	n := j - i
-	if n < 3 {
-		return 0, 0, false
-	}
-	if ch == '`' && strings.IndexByte(line[j:], '`') >= 0 {
-		return 0, 0, false
-	}
-	return ch, n, true
-}
-
-// isClosingFence checks CommonMark closing fence:
-// 0-3 leading spaces, >= openLen of openChar, followed only by optional spaces/tabs.
-func isClosingFence(line string, openChar byte, openLen int) bool {
-	i := 0
-	for i < len(line) && i < 3 && line[i] == ' ' {
-		i++
-	}
-	j := i
-	for j < len(line) && line[j] == openChar {
-		j++
-	}
-	if j-i < openLen {
-		return false
-	}
-	for k := j; k < len(line); k++ {
-		if line[k] != ' ' && line[k] != '\t' {
-			return false
-		}
-	}
-	return true
-}
-
 // parseATXHeading parses CommonMark ATX H1/H2 headings (0-3 leading spaces,
 // 1 or 2 '#' followed by space, tab, or EOL, stripping optional closing '#'s).
 func parseATXHeading(line string) (level int, title string, ok bool) {
@@ -1537,7 +1491,7 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 		if inFence {
 			res.lineInFence[i] = true
 			res.lineSection[i] = currentH2
-			if isClosingFence(line, fenceChar, fenceLen) {
+			if markers.IsCodeFenceClose(line, fenceChar, fenceLen) {
 				inFence = false
 				fenceChar = 0
 				fenceLen = 0
@@ -1563,7 +1517,7 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 		// so fence info strings containing `<!--` (e.g. ```text <!--) open a fence cleanly (R2-5),
 		// while lines inside an active HTML comment NEVER open a fence (F4).
 		if !inComment {
-			if ch, n, ok := parseOpeningFence(line); ok {
+			if ch, n, ok := markers.ParseCodeFenceOpen(line); ok {
 				inFence = true
 				fenceChar = ch
 				fenceLen = n
@@ -1577,7 +1531,7 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 		inComment = nextComment
 
 		if !inComment && visible != line {
-			if ch, n, ok := parseOpeningFence(visible); ok {
+			if ch, n, ok := markers.ParseCodeFenceOpen(visible); ok {
 				inFence = true
 				fenceChar = ch
 				fenceLen = n
@@ -2191,7 +2145,7 @@ func buildLogicalWrappedBlocks(
 
 		if inFence {
 			posixTrimmed := strings.TrimLeft(raw, " \t")
-			if _, _, ok := parseOpeningFence(raw); ok || strings.HasPrefix(posixTrimmed, "```") || strings.HasPrefix(posixTrimmed, "~~~") {
+			if _, _, ok := markers.ParseCodeFenceOpen(raw); ok || strings.HasPrefix(posixTrimmed, "```") || strings.HasPrefix(posixTrimmed, "~~~") {
 				flush()
 				continue
 			}
@@ -2199,7 +2153,7 @@ func buildLogicalWrappedBlocks(
 			// so the fence-opener line flushes cleanly instead of leaking into fenced body.
 			if strings.Contains(raw, "<!--") {
 				if vis, nextIn := stripHTMLCommentsFromLine(raw, false); !nextIn {
-					if _, _, ok := parseOpeningFence(vis); ok {
+					if _, _, ok := markers.ParseCodeFenceOpen(vis); ok {
 						flush()
 						continue
 					}

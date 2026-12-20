@@ -52,7 +52,7 @@ Check effective `profile` and `orchestration_mode` (`auto` | `subagents` | `sing
 
 ### 2. Canonical Unmanaged Repo Rules
 
-Keep project rules (outside `<!-- stewardkit:start/end -->`) in **one canonical file** — `AGENTS.md` (or `GEMINI.md` if Antigravity-only) — and point secondary harness files (`CLAUDE.md`, Copilot, `.junie/guidelines.md`) to it.
+Keep project rules (outside `<!-- stewardkit:start/end -->`) in **one canonical file** — `AGENTS.md` (or `GEMINI.md` if Antigravity-only) — and point secondary harness files (`CLAUDE.md`, Copilot, `.junie/guidelines.md`, `.cursor/rules/stewardkit.mdc`) to it. Verify with `stewardkit doctor` (`canonical_rules`) or fail closed in CI via `stewardkit sync --check --strict-canonical`.
 
 ### 3. Branch-First & Coherence
 

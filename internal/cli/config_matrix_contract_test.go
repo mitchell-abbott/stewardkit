@@ -1265,8 +1265,8 @@ func TestConfigMatrixProfilesBarAndAuditToggles(t *testing.T) {
 				}
 				code, humanOut, _ := runCLI(t, nil, "sweep-prep", aRepo, "--no-skills", "--home", aHome)
 				if code != 0 ||
-					!strings.Contains(humanOut, "disabled (bar.security_audit = false)") ||
-					!strings.Contains(humanOut, "disabled (bar.performance_audit = false)") {
+					!strings.Contains(humanOut, `disabled (bar.security_audit_mode = "off" / bar.security_audit = false)`) ||
+					!strings.Contains(humanOut, `disabled (bar.performance_audit_mode = "off" / bar.performance_audit = false)`) {
 					t.Errorf("[%s] human output missing disabled audit notices:\n%s", label, humanOut)
 				}
 			}
@@ -1809,7 +1809,11 @@ allow_overnight_loops = true
 		toml string
 	}{
 		{"bar.security_audit", "[stewardkit.bar]\nsecurity_audit = false\n"},
+		{"bar.security_audit_mode", "[stewardkit.bar]\nsecurity_audit_mode = \"off\"\n"},
+		{"bar.security_audit_paths", "[stewardkit.bar]\nsecurity_audit_paths = [\"internal/auth/**\"]\n"},
 		{"bar.performance_audit", "[stewardkit.bar]\nperformance_audit = false\n"},
+		{"bar.performance_audit_mode", "[stewardkit.bar]\nperformance_audit_mode = \"off\"\n"},
+		{"bar.performance_audit_paths", "[stewardkit.bar]\nperformance_audit_paths = [\"internal/cache/**\"]\n"},
 		{"bar.protected_files", "[stewardkit.bar]\nprotected_files = []\n"},
 		{"profile", "[stewardkit]\nprofile = \"light\"\n"},
 		{"require_specialist_skills", "[stewardkit]\nrequire_specialist_skills = false\n"},
@@ -2024,6 +2028,98 @@ allow_overnight_loops = true
 		code, _, _ = runCLI(t, nil, "user-config", "init", "--home", cliHome, "--push-policy", "bogus", "--force", "--json")
 		if code != 1 {
 			t.Errorf("user-config init --push-policy bogus should fail with code 1, got %d", code)
+		}
+	})
+
+	// 5. Wave 4B: [stewardkit.bar] audit modes & paths — Global-only user config, Project isolation, and backfill parity.
+	t.Run("wave4b_bar_audit_modes_paths_global_only_and_backfill", func(t *testing.T) {
+		barHome := filepath.Join(tmpDir, "wave4b_bar_audit_home")
+		if err := os.MkdirAll(barHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		barUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: barHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		barOpts := config.DefaultUserConfigInitOptions()
+		barOpts.Profile = "standard"
+		barOpts.SecurityAuditMode = omcStrPtr("always")
+		barOpts.SecurityAuditPaths = []string{"custom/sec/**"}
+		barOpts.HasSecurityAuditPaths = true
+		barOpts.PerformanceAuditMode = omcStrPtr("auto")
+		barOpts.PerformanceAuditPaths = []string{"custom/perf/**"}
+		barOpts.HasPerformanceAuditPaths = true
+		barOpts.Force = true
+		if _, err := config.WriteUserConfig(barUCPath, barOpts); err != nil {
+			t.Fatalf("WriteUserConfig(bar audit) failed: %v", err)
+		}
+
+		// 5a. Global Mode honors user-config audit modes and paths (source="user") and triggers sweep-prep on custom paths.
+		gRepo := filepath.Join(tmpDir, "wave4b_global_audit_paths_repo")
+		writeFixtureFile(t, gRepo, "custom/perf/hot.txt", "v1\n")
+		cmInitGitRepo(t, gRepo, "main", true)
+		runGitFixture(t, gRepo, "checkout", "-b", "feat/global-custom-audit-paths")
+		writeFixtureFile(t, gRepo, "custom/perf/hot.txt", "v2\n")
+		runGitFixture(t, gRepo, "add", "-A")
+		runGitFixture(t, gRepo, "commit", "-m", "touch custom perf path")
+
+		gRes, err := config.ResolveWithSources(ctx, gRepo, config.LoadOptions{HomeDir: barHome})
+		if err != nil {
+			t.Fatalf("ResolveWithSources(global bar audit) failed: %v", err)
+		}
+		if gRes.Config.Bar.SecurityAuditMode != "always" ||
+			gRes.Config.Bar.PerformanceAuditMode != "auto" ||
+			len(gRes.Config.Bar.SecurityAuditPaths) != 1 ||
+			len(gRes.Config.Bar.PerformanceAuditPaths) != 1 {
+			t.Errorf("Global Mode bar audit config mismatch: %+v", gRes.Config.Bar)
+		}
+		for _, k := range []string{"bar.security_audit_mode", "bar.security_audit_paths", "bar.performance_audit_mode", "bar.performance_audit_paths"} {
+			if gRes.Sources[k] != "user" {
+				t.Errorf("Global Mode source[%q] = %q, want user", k, gRes.Sources[k])
+			}
+		}
+
+		spGlobalPaths, err := sweepprep.PrepareSweep(ctx, gRepo, sweepprep.SweepOptions{
+			IncludeSkills: sweepprep.Bool(false),
+			HomeDir:       barHome,
+			DiskUsageFn:   cmAmpleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(global custom audit paths) failed: %v", err)
+		}
+		if !spGlobalPaths.SecurityAuditRequired || !spGlobalPaths.PerformanceAuditRequired {
+			t.Errorf("Global Mode sweep-prep expected both security (always) and performance (custom path) required, got sec=%v perf=%v",
+				spGlobalPaths.SecurityAuditRequired, spGlobalPaths.PerformanceAuditRequired)
+		}
+
+		// 5b. Project Mode IGNORES user-config [stewardkit.bar] audit modes & paths (Global-only!).
+		pRepo := filepath.Join(tmpDir, "wave4b_proj_audit_isolation_repo")
+		writeFixtureFile(t, pRepo, config.ConfigFilename, "[stewardkit]\nprofile = \"standard\"\n")
+		pRes, err := config.ResolveWithSources(ctx, pRepo, config.LoadOptions{HomeDir: barHome})
+		if err != nil {
+			t.Fatalf("ResolveWithSources(project bar audit isolation) failed: %v", err)
+		}
+		if pRes.Config.Bar.SecurityAuditMode != "auto" ||
+			pRes.Config.Bar.PerformanceAuditMode != "auto" ||
+			len(pRes.Config.Bar.SecurityAuditPaths) != 0 ||
+			len(pRes.Config.Bar.PerformanceAuditPaths) != 0 {
+			t.Errorf("Project Mode must ignore user-config bar audit modes/paths: %+v", pRes.Config.Bar)
+		}
+
+		// 5c. Legacy project config with security_audit = false backfills security_audit_mode = "off" via sync --backfill-config.
+		bfRepo := filepath.Join(tmpDir, "wave4b_backfill_bar_repo")
+		writeFixtureFile(t, bfRepo, config.ConfigFilename, "[stewardkit]\nprofile = \"standard\"\nharnesses = [\"claude\"]\n\n[stewardkit.bar]\nsecurity_audit = false\n")
+		code, bfOut, errOut := runCLI(t, nil, "sync", bfRepo, "--backfill-config", "--json")
+		if code != 0 {
+			t.Fatalf("sync --backfill-config(legacy bar) failed (%d): %s %s", code, bfOut, errOut)
+		}
+		bfRes, err := config.ResolveWithSources(ctx, bfRepo, config.LoadOptions{HomeDir: barHome})
+		if err != nil {
+			t.Fatalf("ResolveWithSources(backfilled bar) failed: %v", err)
+		}
+		if bfRes.Config.Bar.SecurityAuditMode != "off" || bfRes.Config.Bar.PerformanceAuditMode != "auto" {
+			t.Errorf("backfilled bar modes = sec:%q perf:%q, want off/auto",
+				bfRes.Config.Bar.SecurityAuditMode, bfRes.Config.Bar.PerformanceAuditMode)
 		}
 	})
 }
@@ -2499,8 +2595,8 @@ max_followups_before_checkin = %d
 				}
 				code, humanOut, humanErr := runCLI(t, nil, "sweep-prep", aRepo, "--pre-commit", "--no-skills", "--home", home)
 				if code != 0 ||
-					!strings.Contains(humanOut, "disabled (bar.security_audit = false)") ||
-					!strings.Contains(humanOut, "disabled (bar.performance_audit = false)") {
+					!strings.Contains(humanOut, `disabled (bar.security_audit_mode = "off" / bar.security_audit = false)`) ||
+					!strings.Contains(humanOut, `disabled (bar.performance_audit_mode = "off" / bar.performance_audit = false)`) {
 					t.Errorf("[%s] pre-commit human output missing disabled audit notices: code=%d out=%q err=%q",
 						label, code, humanOut, humanErr)
 				}

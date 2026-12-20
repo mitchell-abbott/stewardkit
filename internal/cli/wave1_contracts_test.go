@@ -636,6 +636,8 @@ func TestAllCLISubcommandsErrorEnvelopeAndExitCodes(t *testing.T) {
 		"check-tests":          {"--json", brokenRepo},
 		"check-bar":            {"--json", brokenRepo},
 		"nits add":             {"--category", "bad/cat", "--location", "a.go:1", "--note", "x", "--json", brokenRepo},
+		"nits resolve":         {"NIT-MISSING", "--json", brokenRepo},
+		"nits lint":            {"--json", brokenRepo},
 		"nits archive":         {"--json", brokenRepo},
 		"nits list":            {"--json", brokenRepo},
 		"nits sync-github":     {"--json", brokenRepo},

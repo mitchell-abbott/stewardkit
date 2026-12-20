@@ -57,22 +57,24 @@ type BaselineChunkJSON struct {
 // Nil MaxBytes defaults to 100,000; nil IncludeSkills defaults to true;
 // nil TestTimeout defaults to 300 seconds.
 type BaselineOptions struct {
-	BaseRef          *string
-	MaxBytes         *int
-	OutPath          *string
-	SkipChecks       bool
-	AllowProtected   bool
-	IncludeSkills    *bool
-	RunTests         bool
-	TestCmd          *string
-	TestTimeout      *int
-	HomeDir          string
-	SkillsHome       string
-	DiskUsageFn      doctor.DiskUsageFunc
-	CacheDirOverride string
-	Now              *time.Time
-	Simplify         bool
-	ScopePaths       []string
+	BaseRef               *string
+	MaxBytes              *int
+	OutPath               *string
+	SkipChecks            bool
+	AllowProtected        bool
+	IncludeSkills         *bool
+	RunTests              bool
+	TestCmd               *string
+	TestTimeout           *int
+	HomeDir               string
+	SkillsHome            string
+	DiskUsageFn           doctor.DiskUsageFunc
+	CacheDirOverride      string
+	Now                   *time.Time
+	Simplify              bool
+	ScopePaths            []string
+	ForceSecurityAudit    bool
+	ForcePerformanceAudit bool
 }
 
 // BaselineSweepReport is the structured result returned by PrepareBaselineSweep.
@@ -983,6 +985,7 @@ func partitionBaselineChunks(bySubsystem map[string][]baselineFileWithSize, maxB
 func enrichBaselineChunksAndAudits(
 	root string,
 	cfg *config.Config,
+	caseInsensitive bool,
 	skillsHome string,
 	rawChunks []rawBaselineChunk,
 	symlinkTriggersByPath map[string][]string,
@@ -990,20 +993,26 @@ func enrichBaselineChunksAndAudits(
 	liveCtx *skills.RepoContextPacket,
 	opts BaselineOptions,
 ) (baselineEnrichedChunks, error) {
-	securityAuditEnabled := cfg.Bar.SecurityAudit
-	performanceAuditEnabled := cfg.Bar.PerformanceAudit
+	hasChunks := len(rawChunks) > 0
+	securityAuditEnabled := cfg.Bar.EffectiveSecurityAuditEnabled() || (opts.ForceSecurityAudit && hasChunks)
+	performanceAuditEnabled := cfg.Bar.EffectivePerformanceAuditEnabled() || (opts.ForcePerformanceAudit && hasChunks)
 
 	chunks := make([]BaselineChunk, 0, len(rawChunks))
 	routingCache := skills.NewRoutingCache()
 	for idx, rc := range rawChunks {
-		var pathTriggers []skills.SecurityTrigger
-		var perfTriggers []skills.PerformanceTrigger
-		if securityAuditEnabled || performanceAuditEnabled {
-			pathTriggers, perfTriggers = skills.DetectAuditSurfaces(rc.files, "", skills.AuditSurfaceOptions{
-				IncludeSecurity:    securityAuditEnabled,
-				IncludePerformance: performanceAuditEnabled,
-			})
-		}
+		eval := skills.EvaluateAuditSurfaces(rc.files, "", skills.AuditSurfaceOptions{
+			IncludeSecurity:       cfg.Bar.EffectiveSecurityAuditEnabled(),
+			IncludePerformance:    cfg.Bar.EffectivePerformanceAuditEnabled(),
+			CaseInsensitivePaths:  caseInsensitive,
+			SecurityAuditMode:     cfg.Bar.EffectiveSecurityAuditMode(),
+			PerformanceAuditMode:  cfg.Bar.EffectivePerformanceAuditMode(),
+			SecurityAuditPaths:    cfg.Bar.SecurityAuditPaths,
+			PerformanceAuditPaths: cfg.Bar.PerformanceAuditPaths,
+			ForceSecurityAudit:    opts.ForceSecurityAudit,
+			ForcePerformanceAudit: opts.ForcePerformanceAudit,
+		})
+		pathTriggers := eval.SecurityTriggers
+		perfTriggers := eval.PerformanceTriggers
 
 		mergedTriggers := []skills.SecurityTrigger{}
 		if securityAuditEnabled {
@@ -1019,12 +1028,12 @@ func enrichBaselineChunksAndAudits(
 			}
 			mergedTriggers = mergeSecurityTriggers(pathTriggers, extraSymlinkTriggers)
 		}
-		chunkSecRequired := len(mergedTriggers) > 0
+		chunkSecRequired := eval.SecurityAuditRequired || len(mergedTriggers) > 0
 
 		if !performanceAuditEnabled {
 			perfTriggers = []skills.PerformanceTrigger{}
 		}
-		chunkPerfRequired := len(perfTriggers) > 0
+		chunkPerfRequired := eval.PerformanceAuditRequired || len(perfTriggers) > 0
 
 		var chunkRouting *skills.DiffSkillRouting
 		if inventory != nil {
@@ -1241,7 +1250,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 	}
 
 	rawChunks := partitionBaselineChunks(fileInv.bySubsystem, maxBytes)
-	enriched, err := enrichBaselineChunksAndAudits(root, cfg, skillsHome, rawChunks, fileInv.symlinkTriggersByPath, inventory, liveCtx, opts)
+	enriched, err := enrichBaselineChunksAndAudits(root, cfg, caseInsensitive, skillsHome, rawChunks, fileInv.symlinkTriggersByPath, inventory, liveCtx, opts)
 	if err != nil {
 		return nil, err
 	}

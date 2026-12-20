@@ -91,9 +91,9 @@ func simplifySummaryRow(scope string, ownerCheckin bool, sr *simplify.SimplifyRe
 	}
 }
 
-func auditStatusRow(name, configKey string, enabled, required bool, requiredDetail func() string) [3]string {
+func auditStatusRow(name, modeKey, boolKey string, enabled, required bool, requiredDetail func() string) [3]string {
 	if !enabled {
-		return [3]string{"INFO", name, fmt.Sprintf("disabled (%s = false)", configKey)}
+		return [3]string{"INFO", name, fmt.Sprintf(`disabled (%s = "off" / %s = false)`, modeKey, boolKey)}
 	}
 	if required {
 		return [3]string{"WARN", name, requiredDetail()}
@@ -108,8 +108,8 @@ func auditStatusPairRows(
 	perfDetail func() string,
 ) [][3]string {
 	return [][3]string{
-		auditStatusRow("security", "bar.security_audit", secEnabled, secRequired, secDetail),
-		auditStatusRow("performance", "bar.performance_audit", perfEnabled, perfRequired, perfDetail),
+		auditStatusRow("security", "bar.security_audit_mode", "bar.security_audit", secEnabled, secRequired, secDetail),
+		auditStatusRow("performance", "bar.performance_audit_mode", "bar.performance_audit", perfEnabled, perfRequired, perfDetail),
 	}
 }
 
@@ -136,6 +136,9 @@ func baselineAuditStatusRows(bReport *sweepprep.BaselineSweepReport) [][3]string
 
 func triggerAuditDetail[T any](triggers []T, category func(T) string) func() string {
 	return func() string {
+		if len(triggers) == 0 {
+			return "audit required"
+		}
 		seen := make(map[string]bool)
 		var cats []string
 		for _, t := range triggers {
@@ -203,28 +206,30 @@ func validateSweepPrepFlagConflicts(
 
 func (a *App) newSweepPrepCommand() *cobra.Command {
 	var (
-		baseFlag       string
-		baseline       bool
-		preCommit      bool
-		simplifyMode   bool
-		scopePaths     []string
-		maxBytesFlag   int
-		prevSHAFlag    string
-		allowProtected bool
-		allowDirty     bool
-		grepPatterns   []string
-		noAutoRefs     bool
-		noSkills       bool
-		noPrescreens   bool
-		runTests       bool
-		testCmdFlag    string
-		testTimeout    int
-		outFlag        string
-		skipChecks     bool
-		freezeFlag     bool
-		unfreezeFlag   bool
-		cacheDirFlag   string
-		common         homeJSONFlags
+		baseFlag              string
+		baseline              bool
+		preCommit             bool
+		simplifyMode          bool
+		scopePaths            []string
+		maxBytesFlag          int
+		prevSHAFlag           string
+		allowProtected        bool
+		allowDirty            bool
+		grepPatterns          []string
+		noAutoRefs            bool
+		noSkills              bool
+		noPrescreens          bool
+		runTests              bool
+		testCmdFlag           string
+		testTimeout           int
+		outFlag               string
+		skipChecks            bool
+		freezeFlag            bool
+		unfreezeFlag          bool
+		forceSecurityAudit    bool
+		forcePerformanceAudit bool
+		cacheDirFlag          string
+		common                homeJSONFlags
 	)
 
 	cmd := &cobra.Command{
@@ -285,19 +290,21 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 					effectiveMaxBytes = maxBytesFlag
 				}
 				bReport, err := sweepprep.PrepareBaselineSweep(cmd.Context(), repo, sweepprep.BaselineOptions{
-					BaseRef:          basePtr,
-					MaxBytes:         sweepprep.Int(effectiveMaxBytes),
-					OutPath:          outPath,
-					SkipChecks:       skipChecks,
-					AllowProtected:   allowProtected,
-					IncludeSkills:    sweepprep.Bool(!noSkills),
-					RunTests:         runTests,
-					TestCmd:          testCmdPtr,
-					TestTimeout:      sweepprep.Int(testTimeout),
-					HomeDir:          homeDir,
-					CacheDirOverride: strings.TrimSpace(cacheDirFlag),
-					Simplify:         simplifyMode,
-					ScopePaths:       scopePaths,
+					BaseRef:               basePtr,
+					MaxBytes:              sweepprep.Int(effectiveMaxBytes),
+					OutPath:               outPath,
+					SkipChecks:            skipChecks,
+					AllowProtected:        allowProtected,
+					IncludeSkills:         sweepprep.Bool(!noSkills),
+					RunTests:              runTests,
+					TestCmd:               testCmdPtr,
+					TestTimeout:           sweepprep.Int(testTimeout),
+					HomeDir:               homeDir,
+					CacheDirOverride:      strings.TrimSpace(cacheDirFlag),
+					Simplify:              simplifyMode,
+					ScopePaths:            scopePaths,
+					ForceSecurityAudit:    forceSecurityAudit,
+					ForcePerformanceAudit: forcePerformanceAudit,
 				})
 				if err != nil {
 					return a.emitError("sweep-prep", err, common.asJSON)
@@ -365,25 +372,27 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 			applyChangedFlag(flags, "prev-sha", prevSHAFlag, &prevSHAPtr)
 
 			report, err := sweepprep.PrepareSweep(cmd.Context(), repo, sweepprep.SweepOptions{
-				BaseRef:           basePtr,
-				OutPath:           outPath,
-				SkipChecks:        skipChecks,
-				HomeDir:           homeDir,
-				PrevSHA:           prevSHAPtr,
-				AllowProtected:    allowProtected,
-				AllowDirty:        allowDirty,
-				GrepPatterns:      grepPatterns,
-				AutoRefs:          sweepprep.Bool(!noAutoRefs),
-				IncludeSkills:     sweepprep.Bool(!noSkills),
-				IncludePrescreens: sweepprep.Bool(!noPrescreens),
-				RunTests:          runTests,
-				TestCmd:           testCmdPtr,
-				TestTimeout:       sweepprep.Int(testTimeout),
-				PreCommit:         preCommit,
-				Simplify:          simplifyMode,
-				ScopePaths:        scopePaths,
-				Freeze:            freezeFlag,
-				CacheDirOverride:  strings.TrimSpace(cacheDirFlag),
+				BaseRef:               basePtr,
+				OutPath:               outPath,
+				SkipChecks:            skipChecks,
+				HomeDir:               homeDir,
+				PrevSHA:               prevSHAPtr,
+				AllowProtected:        allowProtected,
+				AllowDirty:            allowDirty,
+				GrepPatterns:          grepPatterns,
+				AutoRefs:              sweepprep.Bool(!noAutoRefs),
+				IncludeSkills:         sweepprep.Bool(!noSkills),
+				IncludePrescreens:     sweepprep.Bool(!noPrescreens),
+				RunTests:              runTests,
+				TestCmd:               testCmdPtr,
+				TestTimeout:           sweepprep.Int(testTimeout),
+				PreCommit:             preCommit,
+				Simplify:              simplifyMode,
+				ScopePaths:            scopePaths,
+				Freeze:                freezeFlag,
+				ForceSecurityAudit:    forceSecurityAudit,
+				ForcePerformanceAudit: forcePerformanceAudit,
+				CacheDirOverride:      strings.TrimSpace(cacheDirFlag),
 			})
 			if err != nil {
 				return a.emitError("sweep-prep", err, common.asJSON)
@@ -605,6 +614,8 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&skipChecks, "skip-checks", false, "Skip standard pre-sweep checks (disk space, repo sync, tests parity, git hygiene, Bar gates, working tree, branch target).")
 	cmd.Flags().BoolVar(&freezeFlag, "freeze", false, "Acquire the external sweep freeze lockfile while reviews run (requires a clean working tree).")
 	cmd.Flags().BoolVar(&unfreezeFlag, "unfreeze", false, "Release the external sweep freeze lockfile for the repository.")
+	cmd.Flags().BoolVar(&forceSecurityAudit, "force-security-audit", false, "Force the security audit pass regardless of detected surfaces or bar.security_audit_mode.")
+	cmd.Flags().BoolVar(&forcePerformanceAudit, "force-performance-audit", false, "Force the performance audit pass regardless of detected surfaces or bar.performance_audit_mode.")
 	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override tailored-specialist cache root directory.")
 	common.bind(cmd.Flags(), "Output sweep-prep summary as JSON.")
 	return cmd

@@ -3116,3 +3116,920 @@ func TestMalformedNitsRowsPreservedLosslesslyAcrossMutations(t *testing.T) {
 		}
 	})
 }
+
+func writeTestUserConfig(t *testing.T, homeDir, stateMode string, excludePaths []string) {
+	t.Helper()
+	if err := os.MkdirAll(homeDir, 0o755); err != nil {
+		t.Fatalf("mkdir homeDir: %v", err)
+	}
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: homeDir})
+	if err != nil {
+		t.Fatalf("UserConfigPath: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(ucPath), 0o755); err != nil {
+		t.Fatalf("mkdir ucPath parent: %v", err)
+	}
+	opts := config.DefaultUserConfigInitOptions()
+	if stateMode != "" {
+		opts.StateMode = stateMode
+	}
+	opts.ExcludePaths = excludePaths
+	opts.Force = true
+	if _, err := config.WriteUserConfig(ucPath, opts); err != nil {
+		t.Fatalf("WriteUserConfig: %v", err)
+	}
+}
+
+func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("malformed_missing_table_unknown_status_duplicate_ids_and_fingerprints", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(home, 0o755)
+		repo := filepath.Join(tmp, "repo")
+		nitsDir := filepath.Join(repo, "docs", "nits")
+		if err := os.MkdirAll(nitsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+
+		// 1. Style file with malformed row, valid rows after it, unknown status, and duplicate open fingerprint.
+		styleMD := strings.Join([]string{
+			"# Style Nits",
+			"",
+			"| Status | Issue | Location | Note |",
+			"| --- | --- | --- | --- |",
+			"| `Open` | | `a.go:10` | Duplicate polish note. |",
+			"| `Open` | | `broken.go:12` | missing closing pipe",
+			"| `Open` | | `a.go:10` | Duplicate polish note. |",
+			"| `Mystery` | | `b.go:20` | Unrecognized status row. |",
+			"| `Resolved` | | `c.go:30` | Already done. |",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(nitsDir, "style.md"), []byte(styleMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2. DX file with explicit ID column and duplicate ID.
+		dxMD := strings.Join([]string{
+			"# DX Nits",
+			"",
+			"| ID | Status | Location | Note |",
+			"| --- | --- | --- | --- |",
+			"| `NIT-1` | `Open` | `cli.go:1` | First item. |",
+			"| `nit-1` | `Open` | `cli.go:2` | Duplicate ID item. |",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(nitsDir, "dx.md"), []byte(dxMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 3. Non-empty file lacking a valid Markdown table.
+		if err := os.WriteFile(filepath.Join(nitsDir, "notes.md"), []byte("# Notes\n\nJust prose, no table here.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := LintNits(ctx, repo, LintOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("LintNits: %v", err)
+		}
+		if rep.OK {
+			t.Fatalf("expected LintNits OK=false on structural errors, got %+v", rep)
+		}
+		if rep.Scan == nil {
+			t.Fatal("expected non-nil Scan")
+		}
+		if rep.Scan.FilesScanned != 3 || rep.Scan.TotalRows != 6 || rep.Scan.OpenRows != 4 || rep.Scan.ResolvedRows != 1 || rep.Scan.UnknownStatusCount != 1 {
+			t.Fatalf("unexpected scan counts: %+v", rep.Scan)
+		}
+		if len(rep.Scan.MalformedRows) != 1 || rep.Scan.MalformedRows[0].Line != 6 {
+			t.Fatalf("expected 1 malformed row at line 6, got %+v", rep.Scan.MalformedRows)
+		}
+		if len(rep.Scan.MissingTableFiles) != 1 || rep.Scan.MissingTableFiles[0] != "docs/nits/notes.md" {
+			t.Fatalf("expected missing table docs/nits/notes.md, got %v", rep.Scan.MissingTableFiles)
+		}
+		if len(rep.Scan.DuplicateIDs) != 1 || !strings.EqualFold(rep.Scan.DuplicateIDs[0], "NIT-1") {
+			t.Fatalf("expected duplicate ID NIT-1, got %v", rep.Scan.DuplicateIDs)
+		}
+		if len(rep.Scan.DuplicateOpenFingerprints) != 1 {
+			t.Fatalf("expected 1 duplicate open fingerprint group, got %+v", rep.Scan.DuplicateOpenFingerprints)
+		}
+
+		severitiesByCode := map[string]string{}
+		for _, iss := range rep.Issues {
+			severitiesByCode[iss.Code] = iss.Severity
+		}
+		for _, code := range []string{"malformed_row", "missing_table", "unknown_status", "duplicate_id"} {
+			if severitiesByCode[code] != "FAIL" {
+				t.Errorf("expected %s severity FAIL, got %q (issues=%+v)", code, severitiesByCode[code], rep.Issues)
+			}
+		}
+		if severitiesByCode["duplicate_open_fingerprint"] != "WARN" {
+			t.Errorf("expected duplicate_open_fingerprint severity WARN by default, got %q", severitiesByCode["duplicate_open_fingerprint"])
+		}
+
+		// Under Strict=true, duplicate_open_fingerprint is promoted to FAIL.
+		strictRep, err := LintNits(ctx, repo, LintOptions{Strict: true, HomeDir: home})
+		if err != nil {
+			t.Fatalf("LintNits(Strict): %v", err)
+		}
+		foundStrictDup := false
+		for _, iss := range strictRep.Issues {
+			if iss.Code == "duplicate_open_fingerprint" && iss.Severity == "FAIL" {
+				foundStrictDup = true
+			}
+		}
+		if !foundStrictDup {
+			t.Fatalf("expected duplicate_open_fingerprint promoted to FAIL under Strict=true, got %+v", strictRep.Issues)
+		}
+	})
+
+	t.Run("monolithic_nits_md_and_symlink_fail_closed", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(home, 0o755)
+		repo := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(filepath.Join(repo, "docs", "nits"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+
+		if err := os.WriteFile(filepath.Join(repo, "nits.md"), []byte("# Monolithic\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "docs", "nits.md"), []byte("# Monolithic docs\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := LintNits(ctx, repo, LintOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("LintNits(monolithic): %v", err)
+		}
+		if rep.OK {
+			t.Fatalf("expected LintNits OK=false for monolithic nits.md files, got %+v", rep)
+		}
+		monoFiles := map[string]bool{}
+		for _, iss := range rep.Issues {
+			if iss.Code == "monolithic_nits_file" && iss.Severity == "FAIL" {
+				monoFiles[iss.File] = true
+			}
+		}
+		if !monoFiles["nits.md"] || !monoFiles["docs/nits.md"] {
+			t.Fatalf("expected monolithic_nits_file FAIL for both nits.md and docs/nits.md, got %+v", rep.Issues)
+		}
+
+		// Symlinked docs/nits.md fails closed on Unix.
+		if runtime.GOOS != "windows" {
+			symRepo := filepath.Join(tmp, "symrepo")
+			if err := os.MkdirAll(filepath.Join(symRepo, "docs", "nits"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeProjectConfig(t, symRepo, "UTC", "24h", "docs/nits")
+			outside := filepath.Join(tmp, "outside.md")
+			_ = os.WriteFile(outside, []byte("# Outside\n"), 0o644)
+			if err := os.Symlink(outside, filepath.Join(symRepo, "docs", "nits.md")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LintNits(ctx, symRepo, LintOptions{HomeDir: home}); err == nil {
+				t.Fatal("expected symlinked docs/nits.md to fail closed")
+			}
+		}
+	})
+
+	t.Run("exempt_review_files_drift_default_vs_strict", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(home, 0o755)
+		repo := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(filepath.Join(repo, "docs", "nits"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile(standard): %v", err)
+		}
+		cfg.Docs.NitsDir = "docs/nits"
+		cfg.Docs.Findings = "docs/findings.md"
+		cfg.Bar.ExemptReviewFiles = []string{}
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatalf("WriteConfig: %v", err)
+		}
+
+		repWarn, err := LintNits(ctx, repo, LintOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("LintNits(drift default): %v", err)
+		}
+		if !repWarn.OK {
+			t.Fatalf("expected advisory drift WARN to keep OK=true in non-strict mode, got %+v", repWarn)
+		}
+		driftCount := 0
+		for _, iss := range repWarn.Issues {
+			if iss.Code == "exempt_review_files_drift" && iss.Severity == "WARN" {
+				driftCount++
+			}
+		}
+		if driftCount != 2 {
+			t.Fatalf("expected 2 exempt_review_files_drift WARNs (nits_dir + findings), got %+v", repWarn.Issues)
+		}
+
+		repStrict, err := LintNits(ctx, repo, LintOptions{Strict: true, HomeDir: home})
+		if err != nil {
+			t.Fatalf("LintNits(drift strict): %v", err)
+		}
+		if repStrict.OK {
+			t.Fatalf("expected Strict=true to promote exempt_review_files_drift to FAIL, got %+v", repStrict)
+		}
+	})
+
+	t.Run("modes_excluded_light_global_chat_and_external", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+
+		// 1. Light profile skips cleanly.
+		lightRepo := filepath.Join(tmp, "light")
+		_ = os.MkdirAll(filepath.Join(lightRepo, "docs", "nits"), 0o755)
+		lightCfg, err := config.DefaultConfigForProfile("light")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile(light): %v", err)
+		}
+		lightCfg.Docs.NitsDir = "docs/nits"
+		if _, err := config.WriteConfig(lightRepo, lightCfg, false); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(lightRepo, "docs", "nits", "bad.md"), []byte("no table\n"), 0o644)
+		home := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(home, 0o755)
+		lightRep, err := LintNits(ctx, lightRepo, LintOptions{HomeDir: home})
+		if err != nil || !lightRep.OK || !lightRep.Skipped {
+			t.Fatalf("light profile expected OK=true Skipped=true, got err=%v rep=%+v", err, lightRep)
+		}
+
+		// 2. Excluded mode fails closed.
+		globalRepo := filepath.Join(tmp, "global")
+		_ = os.MkdirAll(globalRepo, 0o755)
+		exclHome := filepath.Join(tmp, "excl_home")
+		writeTestUserConfig(t, exclHome, "chat", []string{globalRepo})
+		if _, err := LintNits(ctx, globalRepo, LintOptions{HomeDir: exclHome}); err == nil {
+			t.Fatal("expected ModeExcluded to fail closed in LintNits")
+		}
+
+		// 3. Global chat mode skips cleanly.
+		chatHome := filepath.Join(tmp, "chat_home")
+		writeTestUserConfig(t, chatHome, "chat", nil)
+		chatRep, err := LintNits(ctx, globalRepo, LintOptions{HomeDir: chatHome})
+		if err != nil || !chatRep.OK || !chatRep.Skipped || chatRep.StateMode != "chat" {
+			t.Fatalf("global chat expected skip OK=true, got err=%v rep=%+v", err, chatRep)
+		}
+
+		// 4. Global external mode actively scans external nits dir.
+		extHome := filepath.Join(tmp, "ext_home")
+		writeTestUserConfig(t, extHome, "external", nil)
+		now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+		addRes, err := AddNit(ctx, globalRepo, AddNitOptions{
+			Category: "dx",
+			Location: "app.go:1",
+			Note:     "External nit.",
+			HomeDir:  extHome,
+			Now:      &now,
+		})
+		if err != nil {
+			t.Fatalf("AddNit(external): %v", err)
+		}
+		// Corrupt external file with a malformed line.
+		rawExt, err := os.ReadFile(addRes.File)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(addRes.File, append(rawExt, []byte("| broken_row\n")...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		extRep, err := LintNits(ctx, globalRepo, LintOptions{HomeDir: extHome})
+		if err != nil || extRep.OK || extRep.StateMode != "external" {
+			t.Fatalf("global external expected FAIL on malformed row, got err=%v rep=%+v", err, extRep)
+		}
+	})
+
+	t.Run("json_contracts_non_nil_no_html_escape_and_secret_redaction", func(t *testing.T) {
+		t.Parallel()
+		tok := "ghp_" + strings.Repeat("N1tL1nT9", 4) + "abcd"
+		checkMarshal := func(name string, m json.Marshaler, wantSubstrs ...string) {
+			t.Helper()
+			raw, err := m.MarshalJSON()
+			if err != nil {
+				t.Fatalf("%s MarshalJSON: %v", name, err)
+			}
+			s := string(raw)
+			if strings.Contains(s, tok) {
+				t.Errorf("%s leaked secret token: %s", name, s)
+			}
+			if strings.Contains(s, `\u003c`) || strings.Contains(s, `\u003e`) || strings.Contains(s, `\u0026`) {
+				t.Errorf("%s HTML-escaped output: %s", name, s)
+			}
+			for _, sub := range wantSubstrs {
+				if !strings.Contains(s, sub) {
+					t.Errorf("%s missing %q in %s", name, sub, s)
+				}
+			}
+		}
+
+		checkMarshal("zero NitsScanResult", NitsScanResult{}, `"unknown_rows":[]`, `"malformed_rows":[]`, `"missing_table_files":[]`, `"duplicate_ids":[]`, `"duplicate_open_fingerprints":[]`)
+		checkMarshal("zero LintResult", LintResult{}, `"issues":[]`)
+		checkMarshal("zero NitDuplicateGroup", NitDuplicateGroup{}, `"files":[]`, `"lines":[]`)
+		checkMarshal("populated MalformedNitRow", MalformedNitRow{File: "a<b.md", Line: 3, Raw: "tok=" + tok}, "REDACTED")
+		checkMarshal("populated NitUnknownRow", NitUnknownRow{Category: "dx", File: "a&b.md", Line: 4, Status: tok}, "REDACTED")
+		checkMarshal("populated NitLintIssue", NitLintIssue{Severity: "FAIL", Code: "c", File: "x>y.md", Detail: tok}, "REDACTED")
+		checkMarshal("populated ResolveResult", ResolveResult{ID: "id<1>", Note: tok}, "REDACTED")
+	})
+
+	t.Run("c3_duplicate_open_fingerprint_ignores_logged_provenance", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(home, 0o755)
+		repo := filepath.Join(tmp, "repo")
+		nitsDir := filepath.Join(repo, "docs", "nits")
+		if err := os.MkdirAll(nitsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+
+		dxMD := strings.Join([]string{
+			"# DX Nits",
+			"",
+			"| Status | Issue | Location | Note |",
+			"| --- | --- | --- | --- |",
+			"| `Open` | | `internal/app.go:42` | Clarify error wording (feat/a, logged 2026-12-20 10:00 UTC) |",
+			"| `Open` | | `internal/app.go:42` | Clarify error wording (feat/b, logged 2026-12-20 11:30 UTC) |",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(nitsDir, "dx.md"), []byte(dxMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		scanRes, err := ScanNitsDir(repo, repo, nitsDir)
+		if err != nil {
+			t.Fatalf("ScanNitsDir: %v", err)
+		}
+		wantFP := computeDedupFingerprint("dx", "`internal/app.go:42`", "Clarify error wording (feat/a, logged 2026-12-20 10:00 UTC)")
+		if len(scanRes.DuplicateOpenFingerprints) != 1 ||
+			scanRes.DuplicateOpenFingerprints[0].Fingerprint != wantFP ||
+			len(scanRes.DuplicateOpenFingerprints[0].Lines) != 2 {
+			t.Fatalf("expected 1 provenance-stripped duplicate group with fp %s, got %+v", wantFP, scanRes.DuplicateOpenFingerprints)
+		}
+
+		strictRep, err := LintNits(ctx, repo, LintOptions{Strict: true, HomeDir: home})
+		if err != nil {
+			t.Fatalf("LintNits(Strict): %v", err)
+		}
+		if strictRep.OK {
+			t.Fatalf("expected LintNits(Strict) OK=false on provenance-differing duplicates, got %+v", strictRep)
+		}
+		foundDup := false
+		for _, iss := range strictRep.Issues {
+			if iss.Code == "duplicate_open_fingerprint" && iss.Severity == "FAIL" {
+				foundDup = true
+			}
+		}
+		if !foundDup {
+			t.Fatalf("expected duplicate_open_fingerprint FAIL issue, got %+v", strictRep.Issues)
+		}
+	})
+
+	t.Run("sec2_lint_and_nits_errors_redact_secret_paths_and_os_errors", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(home, 0o755)
+		tok := "ghp_" + strings.Repeat("Sec2RedAct", 3) + "123456"
+
+		assertRedactedErr := func(label string, err error) {
+			t.Helper()
+			if err == nil {
+				t.Fatalf("%s: expected non-nil error", label)
+			}
+			msg := err.Error()
+			if strings.Contains(msg, tok) {
+				t.Fatalf("%s leaked secret token in error: %s", label, msg)
+			}
+			if !strings.Contains(msg, "REDACTED") {
+				t.Fatalf("%s expected REDACTED marker in error: %s", label, msg)
+			}
+		}
+
+		// 1. Nonexistent repo root containing a secret token.
+		missingRepo := filepath.Join(tmp, "repo-"+tok)
+		_, err := LintNits(ctx, missingRepo, LintOptions{HomeDir: home})
+		assertRedactedErr("LintNits(missing secret repo)", err)
+
+		// 2. checkMonolithicNitsFiles os.OpenRoot OS error containing a secret path.
+		_, err = checkMonolithicNitsFiles(missingRepo, &config.Config{}, "")
+		assertRedactedErr("checkMonolithicNitsFiles(missing secret root)", err)
+
+		// 3. Regular file passed as --nits-dir whose relative path contains a secret token.
+		repo := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+		secretRelDir := "docs/nits-" + tok
+		if err := os.WriteFile(filepath.Join(repo, filepath.FromSlash(secretRelDir)), []byte("not a dir\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err = LintNits(ctx, repo, LintOptions{NitsDir: &secretRelDir, HomeDir: home})
+		assertRedactedErr("LintNits(secret non-dir nits_dir)", err)
+
+		// 4. Symlinked monolithic candidate path containing a secret token on Unix.
+		if runtime.GOOS != "windows" {
+			outside := filepath.Join(tmp, "outside.md")
+			_ = os.WriteFile(outside, []byte("# Outside\n"), 0o644)
+			symRelDir := "docs/sym-" + tok
+			if err := os.Symlink(outside, filepath.Join(repo, "docs", "sym-"+tok+".md")); err != nil {
+				t.Fatal(err)
+			}
+			_, err = LintNits(ctx, repo, LintOptions{NitsDir: &symRelDir, HomeDir: home})
+			assertRedactedErr("LintNits(secret symlink monolithic candidate)", err)
+		}
+	})
+}
+
+func TestNitsCMD07ResolveAddDedupArchiveCategoryAndListUnlinked(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("resolve_nit_by_category_auto_search_ambiguity_and_validation", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(home, 0o755)
+		repo := filepath.Join(tmp, "repo")
+		nitsDir := filepath.Join(repo, "docs", "nits")
+		if err := os.MkdirAll(nitsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+
+		styleMD := strings.Join([]string{
+			"# Style Nits",
+			"",
+			"Intro prose kept verbatim.",
+			"",
+			"| Status | Location | Note |",
+			"| --- | --- | --- |",
+			"| `Open` | `pkg/a.go:10` | Rename local var. |",
+			"| `Open` | `pkg/b.go:20` | Align comments. |",
+			"",
+			"Footer prose kept verbatim.",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(nitsDir, "style.md"), []byte(styleMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		dxMD := strings.Join([]string{
+			"# DX Nits",
+			"",
+			"| ID | Status | Location | Note |",
+			"| --- | --- | --- | --- |",
+			"| `DX-1` | `Open` | `cli/cmd.go:5` | Clarify help text. |",
+			"| `SHARED-ID` | `Open` | `cli/cmd.go:9` | Shared ID in dx. |",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(nitsDir, "dx.md"), []byte(dxMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		wordingMD := strings.Join([]string{
+			"# Wording Nits",
+			"",
+			"| ID | Status | Location | Note |",
+			"| --- | --- | --- | --- |",
+			"| `SHARED-ID` | `Open` | `README.md:3` | Shared ID in wording. |",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(nitsDir, "wording.md"), []byte(wordingMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		fpStyleA := ComputeNitFingerprint("style", "`pkg/a.go:10`", "Rename local var.")
+
+		// 1. Resolve by explicit Category + fingerprint with Issue + Note -> upgrades 3-col to 4-col and preserves prose.
+		res1, err := ResolveNit(ctx, repo, ResolveOptions{
+			ID:       fpStyleA,
+			Category: "style",
+			Issue:    "#77",
+			Note:     "cleaned up in PR",
+			HomeDir:  home,
+		})
+		if err != nil {
+			t.Fatalf("ResolveNit(by category): %v", err)
+		}
+		if !res1.OK || !res1.Written || res1.OldStatus != "Open" || res1.Status != "Resolved" || res1.Issue != "#77" || !strings.Contains(res1.Note, "cleaned up in PR") {
+			t.Fatalf("unexpected ResolveNit result: %+v", res1)
+		}
+		gotStyle, err := os.ReadFile(filepath.Join(nitsDir, "style.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(gotStyle), "Intro prose kept verbatim.") ||
+			!strings.Contains(string(gotStyle), "Footer prose kept verbatim.") ||
+			!strings.Contains(string(gotStyle), "| `Resolved` | #77 | `pkg/a.go:10` |") ||
+			!strings.Contains(string(gotStyle), "| `Open` |  | `pkg/b.go:20` |") {
+			t.Fatalf("style.md did not preserve surrounding markdown or update row properly:\n%s", string(gotStyle))
+		}
+
+		// 2. Auto-search across categories using explicit ID + Status="Closed".
+		res2, err := ResolveNit(ctx, repo, ResolveOptions{
+			ID:      "dx-1",
+			Status:  "Closed",
+			HomeDir: home,
+		})
+		if err != nil {
+			t.Fatalf("ResolveNit(auto-search ID): %v", err)
+		}
+		if !res2.OK || res2.Category != "dx" || res2.Status != "Closed" || res2.ID != "DX-1" {
+			t.Fatalf("unexpected auto-search result: %+v", res2)
+		}
+
+		// 3. Auto-search using unambiguous 8-char hex fingerprint prefix.
+		fpStyleB := ComputeNitFingerprint("style", "`pkg/b.go:20`", "Align comments.")
+		res3, err := ResolveNit(ctx, repo, ResolveOptions{
+			ID:      fpStyleB[:8],
+			HomeDir: home,
+		})
+		if err != nil || !res3.OK || res3.Category != "style" {
+			t.Fatalf("expected fingerprint prefix resolve to succeed, got err=%v res=%+v", err, res3)
+		}
+
+		// 4. Ambiguous ID across multiple categories fails closed.
+		if _, err := ResolveNit(ctx, repo, ResolveOptions{ID: "SHARED-ID", HomeDir: home}); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+			t.Fatalf("expected ambiguity error for SHARED-ID, got: %v", err)
+		}
+		// Disambiguating with --category succeeds.
+		resDisambig, err := ResolveNit(ctx, repo, ResolveOptions{ID: "SHARED-ID", Category: "wording", HomeDir: home})
+		if err != nil || !resDisambig.OK || resDisambig.Category != "wording" {
+			t.Fatalf("expected disambiguated resolve to succeed, got err=%v res=%+v", err, resDisambig)
+		}
+
+		// 5. Not found, invalid status, invalid issue, ModeExcluded, and Global chat all fail closed.
+		if _, err := ResolveNit(ctx, repo, ResolveOptions{ID: "does-not-exist", HomeDir: home}); err == nil {
+			t.Fatal("expected not-found error")
+		}
+		if _, err := ResolveNit(ctx, repo, ResolveOptions{ID: "DX-1", Status: "Open", HomeDir: home}); err == nil {
+			t.Fatal("expected invalid status 'Open' to fail closed")
+		}
+		if _, err := ResolveNit(ctx, repo, ResolveOptions{ID: "DX-1", Status: "Bogus", HomeDir: home}); err == nil {
+			t.Fatal("expected invalid status 'Bogus' to fail closed")
+		}
+		if _, err := ResolveNit(ctx, repo, ResolveOptions{ID: "DX-1", Issue: "not-an-issue", HomeDir: home}); err == nil {
+			t.Fatal("expected invalid issue ref to fail closed")
+		}
+
+		globalRepo := filepath.Join(tmp, "global_res")
+		_ = os.MkdirAll(globalRepo, 0o755)
+		exclHome := filepath.Join(tmp, "excl_res_home")
+		writeTestUserConfig(t, exclHome, "chat", []string{globalRepo})
+		if _, err := ResolveNit(ctx, globalRepo, ResolveOptions{ID: "DX-1", HomeDir: exclHome}); err == nil {
+			t.Fatal("expected ModeExcluded ResolveNit to fail closed")
+		}
+		chatHome := filepath.Join(tmp, "chat_res_home")
+		writeTestUserConfig(t, chatHome, "chat", nil)
+		if _, err := ResolveNit(ctx, globalRepo, ResolveOptions{ID: "DX-1", HomeDir: chatHome}); err == nil || !strings.Contains(err.Error(), "chat") {
+			t.Fatalf("expected Global chat ResolveNit to fail closed, got: %v", err)
+		}
+
+		// Global external resolves cleanly.
+		extHome := filepath.Join(tmp, "ext_res_home")
+		writeTestUserConfig(t, extHome, "external", nil)
+		now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+		if _, err := AddNit(ctx, globalRepo, AddNitOptions{
+			Category: "dx",
+			Location: "main.go:1",
+			Note:     "External resolve target.",
+			HomeDir:  extHome,
+			Now:      &now,
+		}); err != nil {
+			t.Fatalf("AddNit external: %v", err)
+		}
+		extList, err := ListNits(ctx, globalRepo, ListNitsOptions{HomeDir: extHome})
+		if err != nil || len(extList.Items) != 1 {
+			t.Fatalf("ListNits external: err=%v items=%+v", err, extList)
+		}
+		extResolved, err := ResolveNit(ctx, globalRepo, ResolveOptions{
+			ID:      extList.Items[0].ID,
+			HomeDir: extHome,
+		})
+		if err != nil || !extResolved.OK || !extResolved.Written || extResolved.StateMode != "external" {
+			t.Fatalf("ResolveNit external failed: err=%v res=%+v", err, extResolved)
+		}
+	})
+
+	t.Run("add_nit_fingerprint_dedup_and_allow_duplicate", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(home, 0o755)
+		repo := filepath.Join(tmp, "repo")
+		_ = os.MkdirAll(repo, 0o755)
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+
+		t1 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+		t2 := time.Date(2026, 12, 20, 11, 30, 0, 0, time.UTC)
+		branchA := "feat/a"
+		branchB := "feat/b"
+
+		first, err := AddNit(ctx, repo, AddNitOptions{
+			Category: "dx",
+			Location: "internal/app.go:42",
+			Note:     "Simplify helper name.",
+			Branch:   &branchA,
+			HomeDir:  home,
+			Now:      &t1,
+		})
+		if err != nil || !first.Written || first.Deduplicated {
+			t.Fatalf("first AddNit failed: err=%v res=%+v", err, first)
+		}
+
+		// Second identical AddNit (even on different branch/timestamp) deduplicates without writing.
+		dup, err := AddNit(ctx, repo, AddNitOptions{
+			Category: "dx",
+			Location: "internal/app.go:42",
+			Note:     "Simplify helper name.",
+			Branch:   &branchB,
+			HomeDir:  home,
+			Now:      &t2,
+		})
+		if err != nil {
+			t.Fatalf("second AddNit failed: %v", err)
+		}
+		if !dup.Deduplicated || dup.Written || dup.ExistingID == "" {
+			t.Fatalf("expected Deduplicated=true, Written=false, non-empty ExistingID, got %+v", dup)
+		}
+		listAfterDup, err := ListNits(ctx, repo, ListNitsOptions{HomeDir: home})
+		if err != nil || listAfterDup.TotalCount != 1 {
+			t.Fatalf("expected exactly 1 row after dedup, got err=%v count=%d", err, listAfterDup.TotalCount)
+		}
+
+		// AllowDuplicate=true bypasses dedup and writes a second row.
+		forced, err := AddNit(ctx, repo, AddNitOptions{
+			Category:       "dx",
+			Location:       "internal/app.go:42",
+			Note:           "Simplify helper name.",
+			Branch:         &branchB,
+			AllowDuplicate: true,
+			HomeDir:        home,
+			Now:            &t2,
+		})
+		if err != nil || forced.Deduplicated || !forced.Written {
+			t.Fatalf("expected AllowDuplicate=true to write row, got err=%v res=%+v", err, forced)
+		}
+		listAfterForce, err := ListNits(ctx, repo, ListNitsOptions{HomeDir: home})
+		if err != nil || listAfterForce.TotalCount != 2 {
+			t.Fatalf("expected 2 rows after AllowDuplicate=true, got err=%v count=%d", err, listAfterForce.TotalCount)
+		}
+	})
+
+	t.Run("archive_nits_category_filter", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(home, 0o755)
+		repo := filepath.Join(tmp, "repo")
+		nitsDir := filepath.Join(repo, "docs", "nits")
+		if err := os.MkdirAll(nitsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+
+		dxMD := "# DX Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n| `Resolved` | `dx.go:1` | Done dx. |\n| `Open` | `dx.go:2` | Still open. |\n"
+		styleMD := "# Style Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n| `Resolved` | `style.go:1` | Done style. |\n"
+		_ = os.WriteFile(filepath.Join(nitsDir, "dx.md"), []byte(dxMD), 0o644)
+		_ = os.WriteFile(filepath.Join(nitsDir, "style.md"), []byte(styleMD), 0o644)
+
+		archRes, err := ArchiveNits(ctx, repo, ArchiveOptions{
+			Category: "dx",
+			HomeDir:  home,
+		})
+		if err != nil {
+			t.Fatalf("ArchiveNits(Category=dx): %v", err)
+		}
+		if archRes.ArchivedCount != 1 || archRes.ByCategory["dx"] != 1 || archRes.ByCategory["style"] != 0 {
+			t.Fatalf("expected only dx archived, got %+v", archRes)
+		}
+		// style.md must remain completely untouched with its Resolved row still active.
+		styleAfter, err := os.ReadFile(filepath.Join(nitsDir, "style.md"))
+		if err != nil || string(styleAfter) != styleMD {
+			t.Fatalf("style.md should be untouched:\ngot:\n%s\nwant:\n%s", string(styleAfter), styleMD)
+		}
+		// Invalid category fails closed.
+		if _, err := ArchiveNits(ctx, repo, ArchiveOptions{Category: "README", HomeDir: home}); err == nil {
+			t.Fatal("expected reserved category README to fail closed")
+		}
+	})
+
+	t.Run("list_nits_unlinked_filter", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(home, 0o755)
+		repo := filepath.Join(tmp, "repo")
+		nitsDir := filepath.Join(repo, "docs", "nits")
+		if err := os.MkdirAll(nitsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+
+		dxMD := strings.Join([]string{
+			"# DX Nits",
+			"",
+			"| Status | Issue | Location | Note |",
+			"| --- | --- | --- | --- |",
+			"| `Open` | | `a.go:1` | Unlinked open nit. |",
+			"| `Open` | #42 | `b.go:2` | Linked open nit. |",
+			"| `Resolved` | | `c.go:3` | Unlinked resolved nit. |",
+			"| `Resolved` | #99 | `d.go:4` | Linked resolved nit. |",
+		}, "\n") + "\n"
+		_ = os.WriteFile(filepath.Join(nitsDir, "dx.md"), []byte(dxMD), 0o644)
+
+		unlinked, err := ListNits(ctx, repo, ListNitsOptions{
+			UnlinkedOnly: true,
+			HomeDir:      home,
+		})
+		if err != nil {
+			t.Fatalf("ListNits(UnlinkedOnly): %v", err)
+		}
+		if !unlinked.UnlinkedOnly || len(unlinked.Items) != 1 || unlinked.Items[0].Location != "a.go:1" || unlinked.Items[0].ID == "" {
+			t.Fatalf("expected only unlinked open row a.go:1, got %+v", unlinked.Items)
+		}
+	})
+
+	t.Run("c4_archive_nits_preserves_explicit_id_column_new_and_existing", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(home, 0o755)
+		repo := filepath.Join(tmp, "repo")
+		nitsDir := filepath.Join(repo, "docs", "nits")
+		if err := os.MkdirAll(nitsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+
+		// 1. 5-column active file (ID | Status | Issue | Location | Note) -> brand-new archive preserves ID col + value.
+		dxMD := strings.Join([]string{
+			"# DX Nits",
+			"",
+			"| ID | Status | Issue | Location | Note |",
+			"| --- | --- | --- | --- | --- |",
+			"| `NIT-42` | `Resolved` | #42 | `internal/cli.go:10` | Done five-col item. |",
+			"| `NIT-43` | `Open` | #43 | `internal/cli.go:20` | Open five-col item. |",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(nitsDir, "dx.md"), []byte(dxMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2. 4-column active file (ID | Status | Location | Note) -> brand-new archive preserves ID col + value.
+		styleMD := strings.Join([]string{
+			"# Style Nits",
+			"",
+			"| ID | Status | Location | Note |",
+			"| --- | --- | --- | --- |",
+			"| `NIT-42` | `Resolved` | `internal/style.go:5` | Done four-col item. |",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(nitsDir, "style.md"), []byte(styleMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		archRes, err := ArchiveNits(ctx, repo, ArchiveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ArchiveNits(initial): %v", err)
+		}
+		if archRes.ArchivedCount != 2 {
+			t.Fatalf("expected 2 archived rows, got %+v", archRes)
+		}
+
+		dxArch, err := ParseNitsFile(filepath.Join(nitsDir, "archive", "dx.md"), repo)
+		if err != nil {
+			t.Fatalf("ParseNitsFile(archive/dx.md): %v", err)
+		}
+		if dxArch.IDCol != 0 || dxArch.StatusCol != 1 || dxArch.IssueCol != 2 || dxArch.LocationCol != 3 || dxArch.NoteCol != 4 {
+			t.Fatalf("unexpected 5-col archive column indices: ID=%d Status=%d Issue=%d Loc=%d Note=%d hdr=%v",
+				dxArch.IDCol, dxArch.StatusCol, dxArch.IssueCol, dxArch.LocationCol, dxArch.NoteCol, dxArch.HeaderCells)
+		}
+		if len(dxArch.Rows) != 1 || dxArch.Rows[0].EffectiveID() != "NIT-42" || dxArch.Rows[0].Issue != "#42" {
+			t.Fatalf("expected archived 5-col row NIT-42/#42, got %+v", dxArch.Rows)
+		}
+
+		styleArch, err := ParseNitsFile(filepath.Join(nitsDir, "archive", "style.md"), repo)
+		if err != nil {
+			t.Fatalf("ParseNitsFile(archive/style.md): %v", err)
+		}
+		if styleArch.IDCol != 0 || styleArch.StatusCol != 1 || styleArch.IssueCol != -1 || styleArch.LocationCol != 2 || styleArch.NoteCol != 3 {
+			t.Fatalf("unexpected 4-col archive column indices: ID=%d Status=%d Issue=%d Loc=%d Note=%d hdr=%v",
+				styleArch.IDCol, styleArch.StatusCol, styleArch.IssueCol, styleArch.LocationCol, styleArch.NoteCol, styleArch.HeaderCells)
+		}
+		if len(styleArch.Rows) != 1 || styleArch.Rows[0].EffectiveID() != "NIT-42" {
+			t.Fatalf("expected archived 4-col row NIT-42, got %+v", styleArch.Rows)
+		}
+
+		// 3. Resolve NIT-43 and archive into existing archive/dx.md (with IDCol >= 0) -> preserves both IDs.
+		if _, err := ResolveNit(ctx, repo, ResolveOptions{ID: "NIT-43", Category: "dx", HomeDir: home}); err != nil {
+			t.Fatalf("ResolveNit(NIT-43): %v", err)
+		}
+		if _, err := ArchiveNits(ctx, repo, ArchiveOptions{Category: "dx", HomeDir: home}); err != nil {
+			t.Fatalf("ArchiveNits(append existing): %v", err)
+		}
+		dxArchAfter, err := ParseNitsFile(filepath.Join(nitsDir, "archive", "dx.md"), repo)
+		if err != nil {
+			t.Fatalf("ParseNitsFile(archive/dx.md after append): %v", err)
+		}
+		if len(dxArchAfter.Rows) != 2 || dxArchAfter.Rows[0].EffectiveID() != "NIT-42" || dxArchAfter.Rows[1].EffectiveID() != "NIT-43" {
+			t.Fatalf("expected both NIT-42 and NIT-43 preserved in existing archive, got %+v", dxArchAfter.Rows)
+		}
+
+		// 4. Existing legacy 3-column archive (Status | Location | Note) upgraded to include ID column.
+		archDir := filepath.Join(nitsDir, "archive")
+		legacy3ArchMD := strings.Join([]string{
+			"# Archived Wording Nits",
+			"",
+			"| Status | Location | Note |",
+			"| --- | --- | --- |",
+			"| `Resolved` | `README.md:10` | Old legacy 3-col entry. |",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(archDir, "wording.md"), []byte(legacy3ArchMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wordingActiveMD := strings.Join([]string{
+			"# Wording Nits",
+			"",
+			"| ID | Status | Location | Note |",
+			"| --- | --- | --- | --- |",
+			"| `NIT-99` | `Resolved` | `README.md:99` | New explicit-ID 4-col entry. |",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(nitsDir, "wording.md"), []byte(wordingActiveMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 5. Existing legacy 4-column archive (Status | Issue | Location | Note) upgraded to 5-col with ID column.
+		legacy4ArchMD := strings.Join([]string{
+			"# Archived Cleanup Nits",
+			"",
+			"| Status | Issue | Location | Note |",
+			"| --- | --- | --- | --- |",
+			"| `Resolved` | #10 | `internal/old.go:10` | Old legacy 4-col entry. |",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(archDir, "cleanup.md"), []byte(legacy4ArchMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cleanupActiveMD := strings.Join([]string{
+			"# Cleanup Nits",
+			"",
+			"| ID | Status | Issue | Location | Note |",
+			"| --- | --- | --- | --- | --- |",
+			"| `NIT-99` | `Resolved` | #99 | `internal/new.go:99` | New explicit-ID 5-col entry. |",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(nitsDir, "cleanup.md"), []byte(cleanupActiveMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := ArchiveNits(ctx, repo, ArchiveOptions{HomeDir: home}); err != nil {
+			t.Fatalf("ArchiveNits(upgrade legacy archives): %v", err)
+		}
+
+		wordingArch, err := ParseNitsFile(filepath.Join(archDir, "wording.md"), repo)
+		if err != nil {
+			t.Fatalf("ParseNitsFile(archive/wording.md): %v", err)
+		}
+		if wordingArch.IDCol != 0 || wordingArch.StatusCol != 1 || wordingArch.IssueCol != -1 || wordingArch.LocationCol != 2 || wordingArch.NoteCol != 3 {
+			t.Fatalf("expected upgraded 4-col archive (ID|Status|Location|Note), got ID=%d Status=%d Issue=%d Loc=%d Note=%d hdr=%v",
+				wordingArch.IDCol, wordingArch.StatusCol, wordingArch.IssueCol, wordingArch.LocationCol, wordingArch.NoteCol, wordingArch.HeaderCells)
+		}
+		if len(wordingArch.Rows) != 2 ||
+			wordingArch.Rows[0].Status != "`Resolved`" ||
+			wordingArch.Rows[0].Location != "`README.md:10`" ||
+			wordingArch.Rows[0].Note != "Old legacy 3-col entry." ||
+			wordingArch.Rows[1].EffectiveID() != "NIT-99" ||
+			wordingArch.Rows[1].Location != "`README.md:99`" ||
+			wordingArch.Rows[1].Note != "New explicit-ID 4-col entry." {
+			t.Fatalf("legacy 3-col archive upgrade did not preserve existing row + NIT-99: %+v", wordingArch.Rows)
+		}
+
+		cleanupArch, err := ParseNitsFile(filepath.Join(archDir, "cleanup.md"), repo)
+		if err != nil {
+			t.Fatalf("ParseNitsFile(archive/cleanup.md): %v", err)
+		}
+		if cleanupArch.IDCol != 0 || cleanupArch.StatusCol != 1 || cleanupArch.IssueCol != 2 || cleanupArch.LocationCol != 3 || cleanupArch.NoteCol != 4 {
+			t.Fatalf("expected upgraded 5-col archive (ID|Status|Issue|Location|Note), got ID=%d Status=%d Issue=%d Loc=%d Note=%d hdr=%v",
+				cleanupArch.IDCol, cleanupArch.StatusCol, cleanupArch.IssueCol, cleanupArch.LocationCol, cleanupArch.NoteCol, cleanupArch.HeaderCells)
+		}
+		if len(cleanupArch.Rows) != 2 ||
+			cleanupArch.Rows[0].Status != "`Resolved`" ||
+			cleanupArch.Rows[0].Issue != "#10" ||
+			cleanupArch.Rows[0].Location != "`internal/old.go:10`" ||
+			cleanupArch.Rows[0].Note != "Old legacy 4-col entry." ||
+			cleanupArch.Rows[1].EffectiveID() != "NIT-99" ||
+			cleanupArch.Rows[1].Issue != "#99" ||
+			cleanupArch.Rows[1].Location != "`internal/new.go:99`" ||
+			cleanupArch.Rows[1].Note != "New explicit-ID 5-col entry." {
+			t.Fatalf("legacy 4-col archive upgrade did not preserve existing row + NIT-99: %+v", cleanupArch.Rows)
+		}
+	})
+}

@@ -3108,13 +3108,13 @@ func pyPathLiteralParts(expr *pyExpr) []string {
 	return parts
 }
 
-func pyExtractLeafDocRef(expr *pyExpr, localDocVars, moduleDocVars map[string]string, tmpVars map[string]bool) string {
+func pyExtractLeafDocRef(expr *pyExpr, localDocVars, moduleDocVars map[string]string, tmpVars map[string]bool, relFile string) string {
 	if expr == nil {
 		return ""
 	}
 	switch expr.kind {
 	case pyExprString:
-		if LooksLikeDocRef(expr.strVal) {
+		if LooksLikeDocRefForFile(expr.strVal, relFile) {
 			return expr.strVal
 		}
 		return ""
@@ -3133,7 +3133,7 @@ func pyExtractLeafDocRef(expr *pyExpr, localDocVars, moduleDocVars map[string]st
 			parts := pyPathLiteralParts(expr)
 			if len(parts) > 0 {
 				combined := strings.Join(parts, "/")
-				if LooksLikeDocRef(combined) {
+				if LooksLikeDocRefForFile(combined, relFile) {
 					return combined
 				}
 			}
@@ -3146,7 +3146,7 @@ func pyExtractLeafDocRef(expr *pyExpr, localDocVars, moduleDocVars map[string]st
 				}
 			}
 			combined := strings.Join(parts, "/")
-			if LooksLikeDocRef(combined) {
+			if LooksLikeDocRefForFile(combined, relFile) {
 				return combined
 			}
 		}
@@ -3156,12 +3156,25 @@ func pyExtractLeafDocRef(expr *pyExpr, localDocVars, moduleDocVars map[string]st
 
 // pyExtractDocRefNoTmpCheck iteratively extracts a doc ref from expr assuming
 // the caller has already verified expr does not reference any tmp anchor.
-func pyExtractDocRefNoTmpCheck(expr *pyExpr, localDocVars, moduleDocVars map[string]string, tmpVars map[string]bool) string {
+func pyExtractDocRefNoTmpCheck(expr *pyExpr, localDocVars, moduleDocVars map[string]string, tmpVars map[string]bool, relFile string) string {
 	if expr == nil {
 		return ""
 	}
 	if expr.kind != pyExprDiv {
-		return pyExtractLeafDocRef(expr, localDocVars, moduleDocVars, tmpVars)
+		return pyExtractLeafDocRef(expr, localDocVars, moduleDocVars, tmpVars, relFile)
+	}
+	allParts := pyPathLiteralParts(expr)
+	if len(allParts) >= 2 {
+		combined := strings.Join(allParts, "/")
+		if LooksLikeDocRef(combined) {
+			if isSelfTestFileRef(combined, relFile) {
+				return ""
+			}
+			return combined
+		}
+		if isSyntheticOrTempExemptPath(combined) {
+			return ""
+		}
 	}
 	var chain []*pyExpr
 	cur := expr
@@ -3169,7 +3182,7 @@ func pyExtractDocRefNoTmpCheck(expr *pyExpr, localDocVars, moduleDocVars map[str
 		chain = append(chain, cur)
 		cur = cur.right
 	}
-	if ref := pyExtractLeafDocRef(cur, localDocVars, moduleDocVars, tmpVars); ref != "" {
+	if ref := pyExtractLeafDocRef(cur, localDocVars, moduleDocVars, tmpVars, relFile); ref != "" {
 		return ref
 	}
 	for i := len(chain) - 1; i >= 0; i-- {
@@ -3180,7 +3193,7 @@ func pyExtractDocRefNoTmpCheck(expr *pyExpr, localDocVars, moduleDocVars map[str
 			if len(leftParts) > 0 {
 				combined = strings.Join(append(leftParts, d.right.strVal), "/")
 			}
-			if LooksLikeDocRef(combined) {
+			if LooksLikeDocRefForFile(combined, relFile) {
 				return combined
 			}
 		}
@@ -3191,7 +3204,7 @@ func pyExtractDocRefNoTmpCheck(expr *pyExpr, localDocVars, moduleDocVars map[str
 // pyExtractDocRefAndDep returns either a direct literal doc ref or the single
 // variable name on which expr depends for doc-ref resolution (assuming expr is
 // already known not to reference any tmp anchor).
-func pyExtractDocRefAndDep(expr *pyExpr) (directRef, depVar string) {
+func pyExtractDocRefAndDep(expr *pyExpr, relFile string) (directRef, depVar string) {
 	if expr == nil {
 		return "", ""
 	}
@@ -3202,18 +3215,18 @@ func pyExtractDocRefAndDep(expr *pyExpr) (directRef, depVar string) {
 	if cur != nil && cur.kind == pyExprName {
 		return "", cur.strVal
 	}
-	return pyExtractDocRefNoTmpCheck(expr, nil, nil, nil), ""
+	return pyExtractDocRefNoTmpCheck(expr, nil, nil, nil, relFile), ""
 }
 
-func pyExtractDocRefLayeredCached(expr *pyExpr, localDocVars, moduleDocVars map[string]string, tmpVars map[string]bool, tmpCache map[*pyExpr]bool) string {
+func pyExtractDocRefLayeredCached(expr *pyExpr, localDocVars, moduleDocVars map[string]string, tmpVars map[string]bool, tmpCache map[*pyExpr]bool, relFile string) string {
 	if expr == nil || pyExprUsesTmpAnchorCached(expr, tmpVars, tmpCache) {
 		return ""
 	}
-	return pyExtractDocRefNoTmpCheck(expr, localDocVars, moduleDocVars, tmpVars)
+	return pyExtractDocRefNoTmpCheck(expr, localDocVars, moduleDocVars, tmpVars, relFile)
 }
 
-func pyExtractDocRefCached(expr *pyExpr, docVars map[string]string, tmpVars map[string]bool, tmpCache map[*pyExpr]bool) string {
-	return pyExtractDocRefLayeredCached(expr, docVars, nil, tmpVars, tmpCache)
+func pyExtractDocRefCached(expr *pyExpr, docVars map[string]string, tmpVars map[string]bool, tmpCache map[*pyExpr]bool, relFile string) string {
+	return pyExtractDocRefLayeredCached(expr, docVars, nil, tmpVars, tmpCache, relFile)
 }
 
 func pyGetOpenTargetArg(call *pyExpr) *pyExpr {
@@ -3347,7 +3360,7 @@ func pyScanFunctionForDocReaders(
 		if taintedAssign[idx] || a.val == nil {
 			continue
 		}
-		directRef, depVar := pyExtractDocRefAndDep(a.val)
+		directRef, depVar := pyExtractDocRefAndDep(a.val, relFile)
 		if directRef != "" {
 			for _, name := range a.names {
 				if !tmpVars[name] {
@@ -3414,17 +3427,17 @@ func pyScanFunctionForDocReaders(
 		// open(<doc_ref>, ...) / open(file=<doc_ref>, ...)
 		if e.left.kind == pyExprName && pyOpenCalls[e.left.strVal] {
 			if targetArg := pyGetOpenTargetArg(e); targetArg != nil {
-				docRef = pyExtractDocRefLayeredCached(targetArg, localDocVars, moduleDocVars, tmpVars, tmpAnchorCache)
+				docRef = pyExtractDocRefLayeredCached(targetArg, localDocVars, moduleDocVars, tmpVars, tmpAnchorCache, relFile)
 			}
 		} else if e.left.kind == pyExprAttr && e.left.strVal == "open" &&
 			e.left.left != nil && e.left.left.kind == pyExprName &&
 			(e.left.left.strVal == "io" || e.left.left.strVal == "codecs") {
 			if targetArg := pyGetOpenTargetArg(e); targetArg != nil {
-				docRef = pyExtractDocRefLayeredCached(targetArg, localDocVars, moduleDocVars, tmpVars, tmpAnchorCache)
+				docRef = pyExtractDocRefLayeredCached(targetArg, localDocVars, moduleDocVars, tmpVars, tmpAnchorCache, relFile)
 			}
 		} else if e.left.kind == pyExprAttr && pyReadMethods[e.left.strVal] {
 			// <doc_ref>.read_text() / .read_bytes() / .open()
-			docRef = pyExtractDocRefLayeredCached(e.left.left, localDocVars, moduleDocVars, tmpVars, tmpAnchorCache)
+			docRef = pyExtractDocRefLayeredCached(e.left.left, localDocVars, moduleDocVars, tmpVars, tmpAnchorCache, relFile)
 		}
 
 		if docRef != "" && !seenLines[e.line] {
@@ -3447,7 +3460,7 @@ func pyScanParsedWithTests(stmts []*pyStmt, discovered []pyDiscoveredTest, relFi
 	moduleTmpCache := make(map[*pyExpr]bool)
 	for _, stmt := range stmts {
 		if stmt.kind == pyStmtAssign {
-			ref := pyExtractDocRefCached(stmt.value, moduleDocVars, pyTmpAnchors, moduleTmpCache)
+			ref := pyExtractDocRefCached(stmt.value, moduleDocVars, pyTmpAnchors, moduleTmpCache, relFile)
 			if ref != "" {
 				for _, t := range stmt.targets {
 					if t != nil && t.kind == pyExprName {

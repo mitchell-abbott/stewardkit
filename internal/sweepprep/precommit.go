@@ -1150,29 +1150,40 @@ func runPreCommitPrescreensAndRedaction(
 ) preCommitAuditResult {
 	reviewablePaths := collectReviewablePaths(files.reviewableFiles, exemptPatterns)
 
-	securityAuditEnabled := cfg.Bar.SecurityAudit
-	performanceAuditEnabled := cfg.Bar.PerformanceAudit
-
-	securityTriggers := []skills.SecurityTrigger{}
-	surfacePerfTriggers := []skills.PerformanceTrigger{}
-	if len(files.reviewableFiles) > 0 && (securityAuditEnabled || performanceAuditEnabled) {
-		securityTriggers, surfacePerfTriggers = skills.DetectAuditSurfaces(
-			reviewablePaths,
-			diffBundle.rawDiffText,
-			skills.AuditSurfaceOptions{
-				RepoSubpath:        repoSubpath,
-				IncludeSecurity:    securityAuditEnabled,
-				IncludePerformance: performanceAuditEnabled,
-			},
-		)
+	hasReviewable := len(files.reviewableFiles) > 0 && !diffBundle.zeroChangeExit
+	auditPaths := reviewablePaths
+	auditDiff := diffBundle.rawDiffText
+	if !hasReviewable {
+		auditPaths = nil
+		auditDiff = ""
 	}
-	securityAuditRequired := len(securityTriggers) > 0
+	auditEval := skills.EvaluateAuditSurfaces(
+		auditPaths,
+		auditDiff,
+		skills.AuditSurfaceOptions{
+			RepoSubpath:           repoSubpath,
+			IncludeSecurity:       cfg.Bar.EffectiveSecurityAuditEnabled(),
+			IncludePerformance:    cfg.Bar.EffectivePerformanceAuditEnabled(),
+			CaseInsensitivePaths:  caseInsensitive,
+			SecurityAuditMode:     cfg.Bar.EffectiveSecurityAuditMode(),
+			PerformanceAuditMode:  cfg.Bar.EffectivePerformanceAuditMode(),
+			SecurityAuditPaths:    cfg.Bar.SecurityAuditPaths,
+			PerformanceAuditPaths: cfg.Bar.PerformanceAuditPaths,
+			ForceSecurityAudit:    opts.ForceSecurityAudit && hasReviewable,
+			ForcePerformanceAudit: opts.ForcePerformanceAudit && hasReviewable,
+		},
+	)
+	securityAuditEnabled := auditEval.SecurityAuditEnabled
+	performanceAuditEnabled := auditEval.PerformanceAuditEnabled
+	securityTriggers := auditEval.SecurityTriggers
+	surfacePerfTriggers := auditEval.PerformanceTriggers
+	securityAuditRequired := auditEval.SecurityAuditRequired
 
 	// Run static pre-screens on the unredacted diff so secret_scan catches secrets.
 	prescreenFindings := []prescreens.PrescreenFinding{}
 	perfPrescreenFindings := []prescreens.PrescreenFinding{}
 	if !opts.SkipChecks && includePrescreens && !diffBundle.zeroChangeExit {
-		psReport := runSweepPrescreens(root, diffBundle.rawDiffText, files.reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg)
+		psReport := runSweepPrescreens(root, diffBundle.rawDiffText, files.reviewableFiles, repoSubpath, caseInsensitive, exemptPatterns, cfg, performanceAuditEnabled)
 		prescreenFindings = psReport.Findings
 		perfPrescreenFindings = psReport.PerfFindings
 		checkList = append(checkList, psReport.Checks...)

@@ -2,6 +2,7 @@ package testparsers
 
 import (
 	"fmt"
+	"path"
 	"regexp"
 	"strings"
 	"unicode"
@@ -10,10 +11,15 @@ import (
 
 // DocBasenames lists canonical repository Markdown documentation basenames.
 var DocBasenames = map[string]bool{
-	"README.md": true,
-	"GEMINI.md": true,
-	"AGENTS.md": true,
-	"CLAUDE.md": true,
+	"README.md":          true,
+	"GEMINI.md":          true,
+	"AGENTS.md":          true,
+	"CLAUDE.md":          true,
+	"CONTRIBUTING.md":    true,
+	"CHANGELOG.md":       true,
+	"SECURITY.md":        true,
+	"CODE_OF_CONDUCT.md": true,
+	"ACCESSIBILITY.md":   true,
 }
 
 var (
@@ -291,32 +297,270 @@ func findSQLReadAPI(maskedLine string) (int, int, bool) {
 	return spans[0][0], spans[0][1], true
 }
 
-// LooksLikeDocRef reports whether value points to a repository Markdown doc
-// (excluding URLs, #anchors, and common temp-directory prefixes).
+func hasSyntheticFixtureSegment(lowerPath string) bool {
+	for _, seg := range strings.Split(lowerPath, "/") {
+		switch seg {
+		case "testdata", "fixtures", "__fixtures__":
+			return true
+		}
+	}
+	return false
+}
+
+func isRepoSkillOrInstructionDocRef(lower, base string) bool {
+	if strings.EqualFold(base, "SKILL.md") &&
+		(strings.HasPrefix(lower, "skills/") || strings.Contains(lower, "/skills/")) {
+		return true
+	}
+	if strings.HasSuffix(lower, ".md") &&
+		(strings.HasPrefix(lower, ".github/instructions/") || strings.Contains(lower, "/.github/instructions/")) {
+		return true
+	}
+	if lower == ".github/copilot-instructions.md" || strings.HasSuffix(lower, "/.github/copilot-instructions.md") {
+		return true
+	}
+	if lower == ".junie/guidelines.md" || strings.HasSuffix(lower, "/.junie/guidelines.md") {
+		return true
+	}
+	return strings.HasSuffix(lower, ".mdc") &&
+		(strings.HasPrefix(lower, ".cursor/rules/") || strings.Contains(lower, "/.cursor/rules/"))
+}
+
+func containsDotDotSegment(p string) bool {
+	if !strings.Contains(p, "..") {
+		return false
+	}
+	s := strings.TrimSpace(p)
+	n := len(s)
+	segStart := 0
+	for i := 0; i <= n; i++ {
+		if i == n || s[i] == '/' || s[i] == '\\' {
+			if i-segStart == 2 && s[segStart] == '.' && s[segStart+1] == '.' {
+				return true
+			}
+			segStart = i + 1
+		}
+	}
+	return false
+}
+
+func splitPSDriveTempPrefix(s string) (prefix, rest string, ok bool) {
+	const (
+		testDrive    = "testdrive:"
+		testRegistry = "testregistry:"
+	)
+	if len(s) >= len(testDrive) && strings.EqualFold(s[:len(testDrive)], testDrive) {
+		return s[:len(testDrive)], s[len(testDrive):], true
+	}
+	if len(s) >= len(testRegistry) && strings.EqualFold(s[:len(testRegistry)], testRegistry) {
+		return s[:len(testRegistry)], s[len(testRegistry):], true
+	}
+	return "", "", false
+}
+
+// cleanRefPath lexically cleans a slash-normalized path via path.Clean while
+// preserving PowerShell temp drive prefixes (TestDrive:/TestRegistry:) and
+// Windows drive prefixes (e.g. "C:/").
+func cleanRefPath(normalized string) string {
+	if prefix, rest, ok := splitPSDriveTempPrefix(normalized); ok {
+		if rest == "" {
+			return normalized
+		}
+		return prefix + path.Clean(rest)
+	}
+	if len(normalized) >= 2 && isASCIIAlpha(normalized[0]) && normalized[1] == ':' {
+		rest := normalized[2:]
+		if rest == "" {
+			return normalized
+		}
+		return normalized[:2] + path.Clean(rest)
+	}
+	return path.Clean(normalized)
+}
+
+func pathHasEscapingDotDotFromTempOrFixture(rawLower string) bool {
+	if !strings.Contains(rawLower, "..") {
+		return false
+	}
+	isAbs := strings.HasPrefix(rawLower, "/")
+	inExempt := false
+	depth := 0
+	rootDepth := 0
+	firstIsVar := false
+	n := len(rawLower)
+	segStart := 0
+	for i := 0; i <= n; i++ {
+		if i < n && rawLower[i] != '/' {
+			continue
+		}
+		seg := rawLower[segStart:i]
+		segStart = i + 1
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if inExempt {
+				depth--
+				if depth < 0 {
+					return true
+				}
+			} else if isAbs && rootDepth > 0 {
+				rootDepth--
+				if rootDepth == 0 {
+					firstIsVar = false
+				}
+			}
+			continue
+		}
+		if inExempt {
+			depth++
+			continue
+		}
+		if seg == "testdata" || seg == "fixtures" || seg == "__fixtures__" {
+			inExempt = true
+			depth = 0
+			continue
+		}
+		if isAbs && rootDepth == 0 && seg == "tmp" {
+			inExempt = true
+			depth = 0
+			continue
+		}
+		if isAbs && rootDepth == 1 && firstIsVar && seg == "tmp" {
+			inExempt = true
+			depth = 0
+			continue
+		}
+		if isAbs && rootDepth == 0 {
+			firstIsVar = seg == "var"
+		}
+		rootDepth++
+	}
+	return false
+}
+
+func isSyntheticOrTempExemptPath(value string) bool {
+	normalized := strings.TrimSpace(strings.ReplaceAll(value, `\`, "/"))
+	if normalized == "" {
+		return false
+	}
+	rawLower := strings.ToLower(normalized)
+	if _, rest, ok := splitPSDriveTempPrefix(rawLower); ok {
+		return !containsDotDotSegment(rest)
+	}
+	if pathHasEscapingDotDotFromTempOrFixture(rawLower) {
+		return false
+	}
+	cleanedLower := strings.ToLower(cleanRefPath(normalized))
+	if cleanedLower == "/tmp" || strings.HasPrefix(cleanedLower, "/tmp/") ||
+		cleanedLower == "/var/tmp" || strings.HasPrefix(cleanedLower, "/var/tmp/") {
+		return true
+	}
+	return hasSyntheticFixtureSegment(cleanedLower)
+}
+
+func looksLikeTestFilePath(normalized string) bool {
+	if containsWhitespace(normalized) || strings.ContainsAny(normalized, "*?%{}<>|\"'") {
+		return false
+	}
+	checkPath := normalized
+	if colon := strings.IndexByte(normalized, ':'); colon >= 0 {
+		if !(colon == 1 && isASCIIAlpha(normalized[0]) && len(normalized) > 2) {
+			return false
+		}
+		rest := normalized[2:]
+		if !strings.HasPrefix(rest, "/") && !strings.HasPrefix(rest, "../") && !strings.HasPrefix(rest, "./") {
+			return false
+		}
+		checkPath = rest
+	}
+	return MatchesTestPath(checkPath)
+}
+
+func isAnchoredOrAbsSlashPath(p string) bool {
+	if strings.HasPrefix(p, "/") {
+		return true
+	}
+	return len(p) >= 3 && isASCIIAlpha(p[0]) && p[1] == ':' && p[2] == '/'
+}
+
+func isSelfTestFileRef(ref, currentRelFile string) bool {
+	if strings.TrimSpace(currentRelFile) == "" {
+		return false
+	}
+	refNorm := strings.TrimSpace(strings.ReplaceAll(ref, `\`, "/"))
+	if refNorm == "" || !looksLikeTestFilePath(refNorm) {
+		return false
+	}
+	curNorm := strings.TrimPrefix(path.Clean(strings.TrimSpace(strings.ReplaceAll(currentRelFile, `\`, "/"))), "/")
+	if curNorm == "" || curNorm == "." || curNorm == ".." {
+		return false
+	}
+	anchored := isAnchoredOrAbsSlashPath(refNorm)
+	refClean := cleanRefPath(refNorm)
+	if refClean == "" || refClean == "." || refClean == ".." {
+		return false
+	}
+	if path.Base(refClean) != path.Base(curNorm) {
+		return false
+	}
+	if anchored {
+		return strings.HasSuffix(refClean, "/"+curNorm)
+	}
+	return refClean == curNorm || path.Clean(path.Join(path.Dir(curNorm), refClean)) == curNorm
+}
+
+// LooksLikeDocRef reports whether value points to a repository Markdown doc,
+// skill/instruction file, or test file (excluding URLs, #anchors, synthetic
+// fixture dirs, and common temp-directory prefixes).
 func LooksLikeDocRef(value string) bool {
 	normalized := strings.TrimSpace(strings.ReplaceAll(value, `\`, "/"))
 	if normalized == "" || strings.ContainsRune(normalized, '#') {
 		return false
 	}
-	lower := strings.ToLower(normalized)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+	rawLower := strings.ToLower(normalized)
+	if strings.HasPrefix(rawLower, "http://") || strings.HasPrefix(rawLower, "https://") {
 		return false
 	}
-	if strings.HasPrefix(lower, "/tmp/") ||
-		strings.HasPrefix(lower, "/var/tmp/") ||
-		strings.HasPrefix(lower, "testdrive:") ||
-		strings.HasPrefix(lower, "testregistry:") {
+	if isSyntheticOrTempExemptPath(normalized) {
 		return false
 	}
-	base := normalized
-	if slash := strings.LastIndexByte(normalized, '/'); slash >= 0 {
-		base = normalized[slash+1:]
+	cleaned := cleanRefPath(normalized)
+	matchPath := cleaned
+	if _, rest, ok := splitPSDriveTempPrefix(cleaned); ok {
+		matchPath = rest
+	} else if len(normalized) > 2 && isASCIIAlpha(normalized[0]) && normalized[1] == ':' {
+		rawRest := normalized[2:]
+		if strings.HasPrefix(rawRest, "/") || strings.HasPrefix(rawRest, "../") || strings.HasPrefix(rawRest, "./") || containsDotDotSegment(rawRest) {
+			matchPath = cleaned[2:]
+		}
+	}
+	lower := strings.ToLower(matchPath)
+	base := matchPath
+	if slash := strings.LastIndexByte(matchPath, '/'); slash >= 0 {
+		base = matchPath[slash+1:]
 	}
 	if DocBasenames[base] {
 		return true
 	}
-	return strings.HasSuffix(normalized, ".md") &&
-		(strings.HasPrefix(normalized, "docs/") || strings.Contains(normalized, "/docs/"))
+	if strings.HasSuffix(lower, ".md") &&
+		(strings.HasPrefix(lower, "docs/") || strings.Contains(lower, "/docs/")) {
+		return true
+	}
+	if isRepoSkillOrInstructionDocRef(lower, base) {
+		return true
+	}
+	return looksLikeTestFilePath(matchPath)
+}
+
+// LooksLikeDocRefForFile reports whether value points to a repository Markdown
+// doc, skill/instruction file, or sibling test file relative to currentRelFile
+// (excluding self-reads of currentRelFile).
+func LooksLikeDocRefForFile(value, currentRelFile string) bool {
+	if !LooksLikeDocRef(value) {
+		return false
+	}
+	return !isSelfTestFileRef(value, currentRelFile)
 }
 
 func matchRustRawStringSpan(text string, start int) (bodyStart, bodyEnd, closeEnd int, ok bool) {
@@ -1132,16 +1376,22 @@ func writeMaskedInterior(out *strings.Builder, segment string) {
 	}
 }
 
+type quotedSpan struct {
+	val   string
+	start int
+	end   int
+}
+
 // scanQuotedStrings is the single unified O(len(text)) string literal scanner shared by
 // maskQuotedStrings and extractQuotedStrings so masking and extraction never desync on
 // language-specific escapes, C++ digit separators, PowerShell backticks, doubled quotes,
 // Lua long brackets, Rust raw/char literals, or unclosed quotes.
-func scanQuotedStrings(text, style string, rawBacktickStrings, wantMask, wantExtract bool) (string, []string) {
+func scanQuotedStrings(text, style string, rawBacktickStrings, wantMask, wantExtract bool) (string, []quotedSpan) {
 	var out strings.Builder
 	if wantMask {
 		out.Grow(len(text))
 	}
-	var strs []string
+	var strs []quotedSpan
 	i := 0
 	n := len(text)
 	isRust := style == "rust_nested"
@@ -1163,7 +1413,7 @@ func scanQuotedStrings(text, style string, rawBacktickStrings, wantMask, wantExt
 					writeMaskedInterior(&out, text[i:closeEnd])
 				}
 				if wantExtract {
-					strs = append(strs, text[bodyStart:bodyEnd])
+					strs = append(strs, quotedSpan{val: text[bodyStart:bodyEnd], start: i, end: closeEnd})
 				}
 				i = closeEnd
 				continue
@@ -1192,7 +1442,7 @@ func scanQuotedStrings(text, style string, rawBacktickStrings, wantMask, wantExt
 						writeMaskedInterior(&out, text[bodyStart:])
 					}
 					if wantExtract {
-						strs = append(strs, text[bodyStart:])
+						strs = append(strs, quotedSpan{val: text[bodyStart:], start: i, end: n})
 					}
 					break
 				}
@@ -1203,7 +1453,7 @@ func scanQuotedStrings(text, style string, rawBacktickStrings, wantMask, wantExt
 					out.WriteString(text[end : end+closeLen])
 				}
 				if wantExtract {
-					strs = append(strs, text[bodyStart:end])
+					strs = append(strs, quotedSpan{val: text[bodyStart:end], start: i, end: end + closeLen})
 				}
 				i = end + closeLen
 				continue
@@ -1280,11 +1530,11 @@ func scanQuotedStrings(text, style string, rawBacktickStrings, wantMask, wantExt
 					body := text[i+1 : j]
 					switch {
 					case isDoubled:
-						strs = append(strs, unescapeDoubledQuote(body, '"'))
+						strs = append(strs, quotedSpan{val: unescapeDoubledQuote(body, '"'), start: i, end: j + 1})
 					case isPS:
-						strs = append(strs, unescapePowerShellDouble(body))
+						strs = append(strs, quotedSpan{val: unescapePowerShellDouble(body), start: i, end: j + 1})
 					default:
-						strs = append(strs, unescapeBackslashQuotes(body))
+						strs = append(strs, quotedSpan{val: unescapeBackslashQuotes(body), start: i, end: j + 1})
 					}
 				}
 				i = j + 1
@@ -1353,11 +1603,11 @@ func scanQuotedStrings(text, style string, rawBacktickStrings, wantMask, wantExt
 					body := text[i+1 : j]
 					switch {
 					case isDoubled || isPS:
-						strs = append(strs, unescapeDoubledQuote(body, '\''))
+						strs = append(strs, quotedSpan{val: unescapeDoubledQuote(body, '\''), start: i, end: j + 1})
 					case isHash:
-						strs = append(strs, body)
+						strs = append(strs, quotedSpan{val: body, start: i, end: j + 1})
 					default:
-						strs = append(strs, unescapeBackslashQuotes(body))
+						strs = append(strs, quotedSpan{val: unescapeBackslashQuotes(body), start: i, end: j + 1})
 					}
 				}
 				i = j + 1
@@ -1405,9 +1655,9 @@ func scanQuotedStrings(text, style string, rawBacktickStrings, wantMask, wantExt
 				if wantExtract {
 					body := text[i+1 : j]
 					if rawBacktickStrings {
-						strs = append(strs, body)
+						strs = append(strs, quotedSpan{val: body, start: i, end: j + 1})
 					} else {
-						strs = append(strs, unescapeBackslashQuotes(body))
+						strs = append(strs, quotedSpan{val: unescapeBackslashQuotes(body), start: i, end: j + 1})
 					}
 				}
 				i = j + 1
@@ -1435,8 +1685,20 @@ func scanQuotedStrings(text, style string, rawBacktickStrings, wantMask, wantExt
 	return "", strs
 }
 
+func extractQuotedStringSpans(text, style string, rawBacktickStrings bool) []quotedSpan {
+	_, spans := scanQuotedStrings(text, style, rawBacktickStrings, false, true)
+	return spans
+}
+
 func extractQuotedStrings(text, style string, rawBacktickStrings bool) []string {
-	_, strs := scanQuotedStrings(text, style, rawBacktickStrings, false, true)
+	spans := extractQuotedStringSpans(text, style, rawBacktickStrings)
+	if len(spans) == 0 {
+		return nil
+	}
+	strs := make([]string, len(spans))
+	for i, sp := range spans {
+		strs[i] = sp.val
+	}
 	return strs
 }
 
@@ -1457,7 +1719,37 @@ func containsWhitespace(s string) bool {
 	return false
 }
 
-func extractDocRefsFromText(text, maskedText, style string, rawBacktickStrings bool) []string {
+func isSyntheticOrTempPrefixSegment(seg string) bool {
+	if containsDotDotSegment(seg) {
+		return false
+	}
+	norm := strings.ToLower(strings.Trim(strings.ReplaceAll(strings.TrimSpace(seg), `\`, "/"), "/"))
+	if norm == "" {
+		return false
+	}
+	if norm == "tmp" || norm == "var/tmp" {
+		return true
+	}
+	return hasSyntheticFixtureSegment(norm)
+}
+
+func isContiguousPathJoinGap(gap string) bool {
+	trimmed := strings.TrimSpace(gap)
+	switch trimmed {
+	case ",", "/", "+", ".", "..", ").join(", ").joinpath(":
+		return true
+	}
+	return false
+}
+
+func isPathSegmentSafe(seg string) bool {
+	if seg == "" || containsWhitespace(seg) {
+		return false
+	}
+	return !strings.ContainsAny(seg, `'"?!:;()[]{}<>|*&`)
+}
+
+func extractDocRefsFromText(text, maskedText, style string, rawBacktickStrings bool, currentRelFile string) []string {
 	var refs []string
 	seen := make(map[string]bool)
 	add := func(ref string) {
@@ -1467,34 +1759,70 @@ func extractDocRefsFromText(text, maskedText, style string, rawBacktickStrings b
 		}
 	}
 
-	quoted := extractQuotedStrings(text, style, rawBacktickStrings)
-	for _, s := range quoted {
-		if LooksLikeDocRef(s) {
-			add(s)
+	const pathSeps = `/\`
+	spans := extractQuotedStringSpans(text, style, rawBacktickStrings)
+
+	// Suppress segments strictly within contiguous path-join arguments following
+	// synthetic fixture or temp directory prefixes (e.g. filepath.Join("testdata", "other_test.go")).
+	// Stop suppressing immediately on call/statement boundaries or any ".." traversal token.
+	suppressedIdx := make([]bool, len(spans))
+	for idx := 0; idx < len(spans); idx++ {
+		if !isSyntheticOrTempPrefixSegment(spans[idx].val) {
+			continue
+		}
+		suppressedIdx[idx] = true
+		for k := idx + 1; k < len(spans) && k <= idx+3; k++ {
+			gap := text[spans[k-1].end:spans[k].start]
+			if !isContiguousPathJoinGap(gap) {
+				break
+			}
+			tok := strings.TrimSpace(spans[k].val)
+			if tok == "" || containsWhitespace(tok) || tok == ".." || containsDotDotSegment(tok) {
+				break
+			}
+			suppressedIdx[k] = true
 		}
 	}
 
-	// Detect path-join segment sequences like ("docs", "intent.md") or ("docs", "guides", "x.md")
-	const pathSeps = `/\`
-	if len(refs) == 0 && len(quoted) >= 2 {
-		for idx := 0; idx < len(quoted)-1; idx++ {
-			a := strings.TrimSpace(quoted[idx])
-			b := strings.TrimSpace(quoted[idx+1])
-			if a != "" && b != "" && !containsWhitespace(a) && !containsWhitespace(b) {
-				joined2 := strings.TrimRight(a, pathSeps) + "/" + strings.TrimLeft(b, pathSeps)
-				if LooksLikeDocRef(joined2) {
-					add(joined2)
-				}
+	for idx := 0; idx < len(spans); idx++ {
+		if suppressedIdx[idx] {
+			continue
+		}
+		s := spans[idx].val
+		if LooksLikeDocRef(s) {
+			if !isSelfTestFileRef(s, currentRelFile) {
+				add(s)
 			}
-			if idx+2 < len(quoted) {
-				c := strings.TrimSpace(quoted[idx+2])
-				if a != "" && b != "" && c != "" &&
-					!containsWhitespace(a) && !containsWhitespace(b) && !containsWhitespace(c) {
-					joined3 := strings.TrimRight(a, pathSeps) + "/" + strings.Trim(b, pathSeps) + "/" + strings.TrimLeft(c, pathSeps)
-					if LooksLikeDocRef(joined3) {
+			continue
+		}
+		a := strings.TrimSpace(s)
+		if !isPathSegmentSafe(a) || idx+1 >= len(spans) || suppressedIdx[idx+1] {
+			continue
+		}
+		b := strings.TrimSpace(spans[idx+1].val)
+		if b == "" || containsWhitespace(b) {
+			continue
+		}
+		if idx+2 < len(spans) && !suppressedIdx[idx+2] && isPathSegmentSafe(b) && !LooksLikeDocRef(b) {
+			c := strings.TrimSpace(spans[idx+2].val)
+			if c != "" && !containsWhitespace(c) && (!LooksLikeDocRef(c) || isSelfTestFileRef(c, currentRelFile)) {
+				joined3 := strings.TrimRight(a, pathSeps) + "/" + strings.Trim(b, pathSeps) + "/" + strings.TrimLeft(c, pathSeps)
+				if LooksLikeDocRef(joined3) {
+					if !isSelfTestFileRef(joined3, currentRelFile) {
 						add(joined3)
 					}
+					idx += 2
+					continue
 				}
+			}
+		}
+		if !LooksLikeDocRef(b) || isSelfTestFileRef(b, currentRelFile) {
+			joined2 := strings.TrimRight(a, pathSeps) + "/" + strings.TrimLeft(b, pathSeps)
+			if LooksLikeDocRef(joined2) {
+				if !isSelfTestFileRef(joined2, currentRelFile) {
+					add(joined2)
+				}
+				idx++
 			}
 		}
 	}
@@ -1505,7 +1833,7 @@ func extractDocRefsFromText(text, maskedText, style string, rawBacktickStrings b
 		unquotedSource = maskQuotedStrings(text, style, rawBacktickStrings)
 	}
 	for _, tok := range unquotedTokenRE.FindAllString(unquotedSource, -1) {
-		if strings.Contains(tok, ".md") && LooksLikeDocRef(tok) {
+		if strings.ContainsRune(tok, '.') && LooksLikeDocRefForFile(tok, currentRelFile) {
 			add(tok)
 		}
 	}
@@ -1717,37 +2045,67 @@ func extractInterpolationExprs(s string) []string {
 	return exprs
 }
 
+func hasInterpolationMarker(s string) bool {
+	return strings.ContainsRune(s, '$') || strings.Contains(s, "#{") || strings.Contains(s, `\(`)
+}
+
+func forEachQuotedInterpolation(text string, spec DocReaderLangSpec, fn func(expr string) bool) bool {
+	if !hasInterpolationMarker(text) {
+		return false
+	}
+	for _, quotedVal := range extractQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings) {
+		if !hasInterpolationMarker(quotedVal) {
+			continue
+		}
+		for _, expr := range extractInterpolationExprs(quotedVal) {
+			if fn(expr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func codeUsesTempAnchorOrVar(code string, spec DocReaderLangSpec, tempVars map[string]bool) bool {
+	if spec.TempAnchorRE != nil && spec.TempAnchorRE.MatchString(code) {
+		return true
+	}
+	if len(tempVars) > 0 {
+		for _, tok := range identRE.FindAllString(code, -1) {
+			if tempVars[normalizeVar(tok, spec.CaseInsensitive)] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func interpolationUsesTemp(text string, spec DocReaderLangSpec, tempVars map[string]bool) bool {
+	return forEachQuotedInterpolation(text, spec, func(expr string) bool {
+		return codeUsesTempAnchorOrVar(expr, spec, tempVars)
+	})
+}
+
+func firstDocVarRef(text string, docVars map[string]string, caseInsensitive bool) (string, bool) {
+	if len(docVars) == 0 {
+		return "", false
+	}
+	for _, tok := range identRE.FindAllString(text, -1) {
+		if ref, exists := docVars[normalizeVar(tok, caseInsensitive)]; exists {
+			return ref, true
+		}
+	}
+	return "", false
+}
+
 // lastTempMatchOffset returns the highest byte offset in text where a temp path,
 // temp anchor, or temp variable starts, -1 if none exists, or -2 if an interpolated
 // string literal contains a temp reference (signaling exact per-call evaluation).
 func lastTempMatchOffset(text, maskedText string, spec DocReaderLangSpec, tempVars map[string]bool) int {
-	if strings.ContainsRune(text, '$') || strings.Contains(text, "#{") || strings.Contains(text, `\(`) {
-		for _, quotedVal := range extractQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings) {
-			if !strings.ContainsRune(quotedVal, '$') &&
-				!strings.Contains(quotedVal, "#{") &&
-				!strings.Contains(quotedVal, `\(`) {
-				continue
-			}
-			for _, expr := range extractInterpolationExprs(quotedVal) {
-				if spec.TempAnchorRE != nil && spec.TempAnchorRE.MatchString(expr) {
-					return -2
-				}
-				if len(tempVars) > 0 {
-					for _, tok := range identRE.FindAllString(expr, -1) {
-						if tempVars[normalizeVar(tok, spec.CaseInsensitive)] {
-							return -2
-						}
-					}
-				}
-			}
-		}
+	if interpolationUsesTemp(text, spec, tempVars) {
+		return -2
 	}
-	last := -1
-	for _, loc := range universalTempPathRE.FindAllStringIndex(text, -1) {
-		if loc[0] > last {
-			last = loc[0]
-		}
-	}
+	last := findTempPathMatchOffset(text, spec.CommentStyle, spec.RawBacktickStrings, true)
 	codeText := maskedText
 	if codeText == "" && text != "" {
 		codeText = maskQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings)
@@ -1769,45 +2127,119 @@ func lastTempMatchOffset(text, maskedText string, spec DocReaderLangSpec, tempVa
 	return last
 }
 
+func extractTempPathTokenSpan(text string, matchStart, matchEnd int) (prefixStart, tokEnd int, ok bool) {
+	if matchStart < 0 || matchEnd > len(text) || matchStart >= matchEnd {
+		return 0, 0, false
+	}
+	prefixStart = matchStart
+	switch text[prefixStart] {
+	case ' ', '\t', '\r', '\n', '\v', '\f', '"', '\'', '`', '(', '=', ',':
+		prefixStart++
+	}
+	if prefixStart >= len(text) {
+		return 0, 0, false
+	}
+	tokEnd = matchEnd
+	for tokEnd < len(text) {
+		ch := text[tokEnd]
+		// Stop on every universalTempPathRE leading delimiter (including '(' and '=')
+		// and explicit ASCII whitespace (never unicode.IsSpace on raw bytes, so UTF-8
+		// continuation bytes 0x85/0xA0 cannot split multi-byte runes) so token spans
+		// stay pairwise-disjoint O(N).
+		if ch == '"' || ch == '\'' || ch == '`' || ch == '(' || ch == ')' || ch == '[' ||
+			ch == ']' || ch == '}' || ch == '=' || ch == ',' || ch == ';' || ch == '<' ||
+			ch == '>' || ch == '|' || ch == '&' ||
+			ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f' {
+			break
+		}
+		tokEnd++
+	}
+	return prefixStart, tokEnd, true
+}
+
+func isASCIIAlnumOrUnderscore(b byte) bool {
+	return isASCIIAlnum(b) || b == '_'
+}
+
+// hasDotDotOutsideRangesAndSpreads reports whether s contains a standalone ".."
+// traversal token in strictly O(len(s)) time with zero allocations, ignoring
+// 3+ dot spreads/variadics ("...") and identifier/numeric ranges ("0..5", "0..",
+// "..5", "foo..bar").
+func hasDotDotOutsideRangesAndSpreads(s string) bool {
+	if !strings.Contains(s, "..") {
+		return false
+	}
+	n := len(s)
+	for i := 0; i+1 < n; {
+		if s[i] == '.' && s[i+1] == '.' {
+			j := i + 2
+			for j < n && s[j] == '.' {
+				j++
+			}
+			if j-i == 2 {
+				prevAlnum := i > 0 && isASCIIAlnumOrUnderscore(s[i-1])
+				nextAlnum := j < n && isASCIIAlnumOrUnderscore(s[j])
+				if !prevAlnum && !nextAlnum {
+					return true
+				}
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return false
+}
+
+func hasPotentialDotDotTraversal(text, commentStyle string, rawBacktickStrings bool) bool {
+	if !strings.Contains(text, "..") {
+		return false
+	}
+	if commentStyle == "double_dash_lua" {
+		for _, sp := range extractQuotedStringSpans(text, commentStyle, rawBacktickStrings) {
+			if hasDotDotOutsideRangesAndSpreads(sp.val) {
+				return true
+			}
+		}
+		return false
+	}
+	return hasDotDotOutsideRangesAndSpreads(text)
+}
+
+func findTempPathMatchOffset(text, commentStyle string, rawBacktickStrings, wantLast bool) int {
+	locs := universalTempPathRE.FindAllStringIndex(text, -1)
+	if len(locs) == 0 {
+		return -1
+	}
+	if hasPotentialDotDotTraversal(text, commentStyle, rawBacktickStrings) {
+		return -1
+	}
+	start, end, step := 0, len(locs), 1
+	if wantLast {
+		start, end, step = len(locs)-1, -1, -1
+	}
+	for i := start; i != end; i += step {
+		prefixStart, tokEnd, ok := extractTempPathTokenSpan(text, locs[i][0], locs[i][1])
+		if ok && isSyntheticOrTempExemptPath(text[prefixStart:tokEnd]) {
+			return locs[i][0]
+		}
+	}
+	return -1
+}
+
 func textUsesTemp(text, maskedText string, spec DocReaderLangSpec, tempVars map[string]bool) bool {
-	if universalTempPathRE.MatchString(text) {
+	if findTempPathMatchOffset(text, spec.CommentStyle, spec.RawBacktickStrings, false) >= 0 {
 		return true
 	}
 	codeText := maskedText
 	if codeText == "" && text != "" {
 		codeText = maskQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings)
 	}
-	if spec.TempAnchorRE != nil && spec.TempAnchorRE.MatchString(codeText) {
+	if codeUsesTempAnchorOrVar(codeText, spec, tempVars) {
 		return true
 	}
-	if len(tempVars) > 0 {
-		for _, tok := range identRE.FindAllString(codeText, -1) {
-			if tempVars[normalizeVar(tok, spec.CaseInsensitive)] {
-				return true
-			}
-		}
-	}
 	// Also inspect explicit string interpolation expressions (e.g. $dir, ${var.tmp_dir}, #{tmpdir})
-	for _, quotedVal := range extractQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings) {
-		if !strings.ContainsRune(quotedVal, '$') &&
-			!strings.Contains(quotedVal, "#{") &&
-			!strings.Contains(quotedVal, `\(`) {
-			continue
-		}
-		for _, expr := range extractInterpolationExprs(quotedVal) {
-			if spec.TempAnchorRE != nil && spec.TempAnchorRE.MatchString(expr) {
-				return true
-			}
-			if len(tempVars) > 0 {
-				for _, tok := range identRE.FindAllString(expr, -1) {
-					if tempVars[normalizeVar(tok, spec.CaseInsensitive)] {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
+	return interpolationUsesTemp(text, spec, tempVars)
 }
 
 func findCallStart(maskedLine string, apiStart, minStart int) int {
@@ -1977,59 +2409,37 @@ func (idx callStartIndex) resolve(maskedLine string, apiStart int) int {
 
 const maxReadCallsPerDocReaderStmt = 16
 
-func findStatementEnd(maskedLine string, start int) int {
-	parenDepth := 0
-	bracketDepth := 0
-	braceDepth := 0
-	for i := start; i < len(maskedLine); i++ {
-		switch maskedLine[i] {
-		case '(':
-			parenDepth++
-		case ')':
-			if parenDepth > 0 {
-				parenDepth--
-			}
-		case '[':
-			bracketDepth++
-		case ']':
-			if bracketDepth > 0 {
-				bracketDepth--
-			}
-		case '{':
-			braceDepth++
-		case '}':
-			if braceDepth > 0 {
-				braceDepth--
-			}
-		case ';':
-			if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
-				return i
-			}
-		}
+func scanTopLevelSemicolon(s string, start, end, step, parenDepth int) (pos, newParenDepth int, hitSemi bool) {
+	if step == 0 || (step > 0 && start >= end) || (step < 0 && start <= end) {
+		return end, parenDepth, false
 	}
-	return len(maskedLine)
-}
-
-func scanContinuationStmtEnd(maskedNxt string, parenDepth int) (end int, newParenDepth int, hitSemi bool) {
+	openParen, closeParen := byte('('), byte(')')
+	openBrack, closeBrack := byte('['), byte(']')
+	openBrace, closeBrace := byte('{'), byte('}')
+	if step < 0 {
+		openParen, closeParen = closeParen, openParen
+		openBrack, closeBrack = closeBrack, openBrack
+		openBrace, closeBrace = closeBrace, openBrace
+	}
 	bracketDepth := 0
 	braceDepth := 0
-	for i := 0; i < len(maskedNxt); i++ {
-		switch maskedNxt[i] {
-		case '(':
+	for i := start; (step > 0 && i < end) || (step < 0 && i > end); i += step {
+		switch s[i] {
+		case openParen:
 			parenDepth++
-		case ')':
+		case closeParen:
 			if parenDepth > 0 {
 				parenDepth--
 			}
-		case '[':
+		case openBrack:
 			bracketDepth++
-		case ']':
+		case closeBrack:
 			if bracketDepth > 0 {
 				bracketDepth--
 			}
-		case '{':
+		case openBrace:
 			braceDepth++
-		case '}':
+		case closeBrace:
 			if braceDepth > 0 {
 				braceDepth--
 			}
@@ -2039,7 +2449,23 @@ func scanContinuationStmtEnd(maskedNxt string, parenDepth int) (end int, newPare
 			}
 		}
 	}
-	return len(maskedNxt), parenDepth, false
+	return end, parenDepth, false
+}
+
+func findStatementStart(maskedLine string, minStart, apiStart int) int {
+	if pos, _, hit := scanTopLevelSemicolon(maskedLine, apiStart-1, minStart-1, -1, 0); hit {
+		return pos + 1
+	}
+	return minStart
+}
+
+func findStatementEnd(maskedLine string, start int) int {
+	pos, _, _ := scanTopLevelSemicolon(maskedLine, start, len(maskedLine), 1, 0)
+	return pos
+}
+
+func scanContinuationStmtEnd(maskedNxt string, parenDepth int) (end int, newParenDepth int, hitSemi bool) {
+	return scanTopLevelSemicolon(maskedNxt, 0, len(maskedNxt), 1, parenDepth)
 }
 
 // ScanLexerDocReadersSource scans in-memory source code of a file-I/O test file
@@ -2111,6 +2537,7 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 						stmtStart++
 					}
 				}
+				stmtStart = findStatementStart(maskedLine, stmtStart, apiStart)
 				stmtEnd = findStatementEnd(maskedLine, apiStart)
 				prevStmtEnd = stmtEnd
 				sameStmtCalls = 0
@@ -2193,13 +2620,18 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 				if !extended && stmtSingleLineEmptyFrom >= 0 && callStart >= stmtSingleLineEmptyFrom {
 					continue
 				}
-				matchedRefs := extractDocRefsFromText(window, maskedWindow, spec.CommentStyle, spec.RawBacktickStrings)
+				matchedRefs := extractDocRefsFromText(window, maskedWindow, spec.CommentStyle, spec.RawBacktickStrings, relFile)
 				if len(matchedRefs) == 0 && len(docVars) > 0 {
-					for _, tok := range identRE.FindAllString(maskedWindow, -1) {
-						if ref, exists := docVars[normalizeVar(tok, spec.CaseInsensitive)]; exists {
-							matchedRefs = append(matchedRefs, ref)
-							break
-						}
+					if ref, ok := firstDocVarRef(maskedWindow, docVars, spec.CaseInsensitive); ok {
+						matchedRefs = append(matchedRefs, ref)
+					} else {
+						forEachQuotedInterpolation(window, spec, func(expr string) bool {
+							if ref, ok := firstDocVarRef(expr, docVars, spec.CaseInsensitive); ok {
+								matchedRefs = append(matchedRefs, ref)
+								return true
+							}
+							return false
+						})
 					}
 				}
 				if len(matchedRefs) == 0 && !extended &&
@@ -2235,24 +2667,13 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 				tempVars[varKey] = true
 				delete(docVars, varKey)
 			} else {
-				rhsRefs := extractDocRefsFromText(rhs, maskedRHS, spec.CommentStyle, spec.RawBacktickStrings)
+				rhsRefs := extractDocRefsFromText(rhs, maskedRHS, spec.CommentStyle, spec.RawBacktickStrings, relFile)
 				if len(rhsRefs) > 0 {
 					docVars[varKey] = rhsRefs[0]
 					delete(tempVars, varKey)
 				} else {
 					// Check if RHS copies an existing doc var (code identifiers only)
-					copiedRef := ""
-					foundCopied := false
-					if len(docVars) > 0 {
-						for _, tok := range identRE.FindAllString(maskedRHS, -1) {
-							if ref, exists := docVars[normalizeVar(tok, spec.CaseInsensitive)]; exists {
-								copiedRef = ref
-								foundCopied = true
-								break
-							}
-						}
-					}
-					if foundCopied {
+					if copiedRef, foundCopied := firstDocVarRef(maskedRHS, docVars, spec.CaseInsensitive); foundCopied {
 						docVars[varKey] = copiedRef
 						delete(tempVars, varKey)
 					} else {
@@ -2487,8 +2908,7 @@ var DocReaderSpecs = map[string]DocReaderLangSpec{
 		FindReadAPI:    findPowerShellReadAPI,
 		findAllReadAPI: findAllPowerShellReadAPIs,
 		TempAnchorRE: regexp.MustCompile(
-			`(?i)(?:TestDrive:|TestRegistry:` +
-				`|\b(?:GetTempPath|New-TemporaryFile|tempDir|tmpDir|temp_dir|tmp_dir)\b)`,
+			`(?i)\b(?:GetTempPath|New-TemporaryFile|tempDir|tmpDir|temp_dir|tmp_dir)\b`,
 		),
 		CaseInsensitive: true,
 	},
@@ -2522,14 +2942,14 @@ var DocReaderSpecs = map[string]DocReaderLangSpec{
 		CommentStyle:    "double_dash_sql",
 		FindReadAPI:     findSQLReadAPI,
 		findAllReadAPI:  findAllSQLReadAPIs,
-		TempAnchorRE:    regexp.MustCompile(`(?i)\b(?:tmp_dir|temp_dir|tmpDir|tempDir)\b|/tmp/`),
+		TempAnchorRE:    regexp.MustCompile(`(?i)\b(?:tmp_dir|temp_dir|tmpDir|tempDir)\b`),
 		CaseInsensitive: true,
 	},
 	"COBOL": {
 		Language:        "COBOL",
 		CommentStyle:    "cobol",
 		ReadAPIRE:       regexp.MustCompile(`(?i)\b(?:ASSIGN\s+TO|OPEN\s+INPUT|OPEN\s+I-O)\b`),
-		TempAnchorRE:    regexp.MustCompile(`(?i)\b(?:TMP-DIR|TEMP-DIR|TMP_DIR|TEMP_DIR|TMPDIR)\b|/tmp/`),
+		TempAnchorRE:    regexp.MustCompile(`(?i)\b(?:TMP-DIR|TEMP-DIR|TMP_DIR|TEMP_DIR|TMPDIR)\b`),
 		CaseInsensitive: true,
 	},
 	"Terraform/OpenTofu": {

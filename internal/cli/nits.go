@@ -41,8 +41,10 @@ type nitsListJSONPayload struct {
 func (a *App) newNitsCommand() *cobra.Command {
 	return newParentCommand(
 		"nits",
-		"List, log, archive, or one-way sync categorized nits to GitHub Issues.",
+		"List, log, resolve, lint, archive, or one-way sync categorized nits to GitHub Issues.",
 		a.newNitsAddCommand(),
+		a.newNitsResolveCommand(),
+		a.newNitsLintCommand(),
 		a.newNitsArchiveCommand(),
 		a.newNitsSyncGitHubCommand(),
 		a.newNitsListCommand(),
@@ -120,13 +122,14 @@ func (a *App) newNitsSubcommand(
 
 func (a *App) newNitsAddCommand() *cobra.Command {
 	var (
-		category  string
-		location  string
-		note      string
-		status    string
-		issue     string
-		branch    string
-		noNewNits bool
+		category       string
+		location       string
+		note           string
+		status         string
+		issue          string
+		branch         string
+		noNewNits      bool
+		allowDuplicate bool
 	)
 
 	return a.newNitsSubcommand(
@@ -143,6 +146,7 @@ func (a *App) newNitsAddCommand() *cobra.Command {
 			cmd.Flags().StringVar(&issue, "issue", "", "Optional GitHub issue link or #NN reference.")
 			cmd.Flags().StringVar(&branch, "branch", "", "Branch name for provenance suffix (default: auto-detected current git branch).")
 			cmd.Flags().BoolVar(&noNewNits, "no-new-nits", false, "Fail closed when adding new nits is forbidden (e.g., during a nit-clearing pass).")
+			cmd.Flags().BoolVar(&allowDuplicate, "allow-duplicate", false, "Allow adding a nit even when an identical open nit already exists in the category.")
 			_ = cmd.MarkFlagRequired("category")
 			_ = cmd.MarkFlagRequired("location")
 			_ = cmd.MarkFlagRequired("note")
@@ -154,15 +158,16 @@ func (a *App) newNitsAddCommand() *cobra.Command {
 				func() (*nits.AddNitResult, error) {
 					statusCopy := status
 					opts := nits.AddNitOptions{
-						Category:  category,
-						Location:  location,
-						Note:      note,
-						Status:    &statusCopy,
-						Issue:     issue,
-						NitsDir:   rc.nitsDir,
-						NoNewNits: noNewNits,
-						DryRun:    rc.dryRun,
-						HomeDir:   rc.homeDir,
+						Category:       category,
+						Location:       location,
+						Note:           note,
+						Status:         &statusCopy,
+						Issue:          issue,
+						NitsDir:        rc.nitsDir,
+						NoNewNits:      noNewNits,
+						AllowDuplicate: allowDuplicate,
+						DryRun:         rc.dryRun,
+						HomeDir:        rc.homeDir,
 					}
 					applyChangedFlag(rc.cmd.Flags(), "branch", branch, &opts.Branch)
 					return nits.AddNit(rc.cmd.Context(), rc.repoArg, opts)
@@ -181,6 +186,13 @@ func (a *App) newNitsAddCommand() *cobra.Command {
 							fmt.Sprintf("global chat mode (not written) row=%s", res.RenderedRow),
 						}}
 					}
+					if res.Deduplicated {
+						return [][3]string{{
+							nitsDryRunPrefix(res.DryRun),
+							res.File,
+							fmt.Sprintf("deduplicated existing_id=%s category=%s status=%s", res.ExistingID, res.Category, res.Status),
+						}}
+					}
 					verb := "appended"
 					if res.CreatedFile {
 						verb = "created"
@@ -196,23 +208,150 @@ func (a *App) newNitsAddCommand() *cobra.Command {
 	)
 }
 
+func (a *App) newNitsResolveCommand() *cobra.Command {
+	var (
+		category string
+		status   string
+		issue    string
+		note     string
+		nitsDir  string
+		dryRun   bool
+		common   homeJSONFlags
+	)
+
+	cmd := &cobra.Command{
+		Use:   "resolve <id> [repo]",
+		Short: "Atomically mark a categorized nit as Resolved or Closed by ID.",
+		Args:  cobra.RangeArgs(1, 2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			homeDir, err := resolveHomeFlag(common.home)
+			if err != nil {
+				return a.emitError("nits resolve", err, common.asJSON)
+			}
+			repoArg := resolveRepoArg(args[1:])
+			opts := nits.ResolveOptions{
+				ID:       args[0],
+				Category: category,
+				Status:   status,
+				Issue:    issue,
+				Note:     note,
+				DryRun:   dryRun,
+				HomeDir:  homeDir,
+			}
+			applyChangedFlag(cmd.Flags(), "nits-dir", nitsDir, &opts.NitsDir)
+
+			res, err := nits.ResolveNit(cmd.Context(), repoArg, opts)
+			if err != nil {
+				return a.emitError("nits resolve", err, common.asJSON)
+			}
+			redacted := res.RedactedCopy()
+			if common.asJSON {
+				return a.emitCommandJSON("nits resolve", redacted)
+			}
+			detail := fmt.Sprintf("id=%s category=%s %s->%s", redacted.ID, redacted.Category, redacted.OldStatus, redacted.Status)
+			if redacted.Issue != "" && redacted.Issue != "-" && redacted.Issue != "—" {
+				detail += " issue=" + redacted.Issue
+			}
+			printTable(a.Stdout, [][3]string{{
+				nitsDryRunPrefix(redacted.DryRun),
+				redacted.File,
+				detail,
+			}})
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&category, "category", "", "Optional nit category filename stem (searches all active categories when omitted).")
+	cmd.Flags().StringVar(&status, "status", "Resolved", "Target status for the nit (Resolved or Closed; default: Resolved).")
+	cmd.Flags().StringVar(&issue, "issue", "", "Optional GitHub issue link or #NN reference to set on the row.")
+	cmd.Flags().StringVar(&note, "note", "", "Optional resolution note to append to the nit.")
+	cmd.Flags().StringVar(&nitsDir, "nits-dir", "", "Relative nits directory override in Project Mode (default: [stewardkit.docs].nits_dir).")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview without writing.")
+	common.bind(cmd.Flags(), "Output nit resolve result as JSON.")
+	return cmd
+}
+
+func (a *App) newNitsLintCommand() *cobra.Command {
+	var strict bool
+
+	return a.newNitsSubcommand(
+		"lint",
+		"Verify structural integrity, duplicate IDs/fingerprints, and exempt_review_files hygiene for categorized nits.",
+		"Relative nits directory override in Project Mode (default: [stewardkit.docs].nits_dir).",
+		"",
+		"Output nits lint result as JSON.",
+		func(cmd *cobra.Command) {
+			cmd.Flags().BoolVar(&strict, "strict", false, "Promote advisory warnings (duplicate open fingerprints, exempt_review_files drift) to FAIL.")
+		},
+		func(rc nitsRunContext) error {
+			res, err := nits.LintNits(rc.cmd.Context(), rc.repoArg, nits.LintOptions{
+				Strict:  strict,
+				NitsDir: rc.nitsDir,
+				HomeDir: rc.homeDir,
+			})
+			if err != nil {
+				return a.emitError(rc.cmdName, err, rc.asJSON)
+			}
+			redacted := res.RedactedCopy()
+			if rc.asJSON {
+				return a.emitCommandJSONStatus(rc.cmdName, redacted, redacted.OK)
+			}
+
+			summaryStatus := "PASS"
+			if !redacted.OK {
+				summaryStatus = "FAIL"
+			} else if len(redacted.Issues) > 0 {
+				summaryStatus = "WARN"
+			}
+			rows := make([][3]string, 0, 1+len(redacted.Issues))
+			rows = append(rows, [3]string{
+				summaryStatus,
+				"nits_lint",
+				sanitizeTableCell(redacted.Detail),
+			})
+			for _, iss := range redacted.Issues {
+				detail := sanitizeTableCell(iss.Detail)
+				if iss.File != "" {
+					loc := sanitizeTableCell(iss.File)
+					if iss.Line > 0 {
+						loc = fmt.Sprintf("%s:%d", loc, iss.Line)
+					}
+					detail = loc + " — " + detail
+				}
+				rows = append(rows, [3]string{
+					sanitizeTableCell(iss.Severity),
+					sanitizeTableCell(iss.Code),
+					detail,
+				})
+			}
+			printTable(a.Stdout, rows)
+			return statusExitError(redacted.OK)
+		},
+	)
+}
+
 func (a *App) newNitsArchiveCommand() *cobra.Command {
+	var category string
+
 	return a.newNitsSubcommand(
 		"archive",
 		"Move resolved/closed nits from <nits_dir>/<category>.md into <nits_dir>/archive/<category>.md.",
 		"Relative nits directory override in Project Mode (default: [stewardkit.docs].nits_dir).",
 		"Preview without writing.",
 		"Output archive results as JSON.",
-		nil,
+		func(cmd *cobra.Command) {
+			cmd.Flags().StringVar(&category, "category", "", "Archive resolved/closed nits only from this single category filename stem.")
+		},
 		func(rc nitsRunContext) error {
 			return runNitsAction(
 				a,
 				rc,
 				func() (*nits.ArchiveResult, error) {
 					return nits.ArchiveNits(rc.cmd.Context(), rc.repoArg, nits.ArchiveOptions{
-						NitsDir: rc.nitsDir,
-						DryRun:  rc.dryRun,
-						HomeDir: rc.homeDir,
+						NitsDir:  rc.nitsDir,
+						Category: category,
+						DryRun:   rc.dryRun,
+						HomeDir:  rc.homeDir,
 					})
 				},
 				func(res *nits.ArchiveResult) any {
@@ -337,6 +476,7 @@ func (a *App) newNitsListCommand() *cobra.Command {
 		status         string
 		category       string
 		includeArchive bool
+		unlinked       bool
 	)
 
 	return a.newNitsSubcommand(
@@ -349,6 +489,7 @@ func (a *App) newNitsListCommand() *cobra.Command {
 			cmd.Flags().StringVar(&status, "status", "all", "Filter nits by status (all, open, resolved).")
 			cmd.Flags().StringVar(&category, "category", "", "Filter nits to a single category filename stem.")
 			cmd.Flags().BoolVar(&includeArchive, "include-archive", false, "Also include <nits_dir>/archive/*.md files.")
+			cmd.Flags().BoolVar(&unlinked, "unlinked", false, "Filter to open nits without a linked GitHub issue number.")
 		},
 		func(rc nitsRunContext) error {
 			return runNitsAction(
@@ -360,6 +501,7 @@ func (a *App) newNitsListCommand() *cobra.Command {
 						Category:       category,
 						NitsDir:        rc.nitsDir,
 						IncludeArchive: includeArchive,
+						UnlinkedOnly:   unlinked,
 						HomeDir:        rc.homeDir,
 					})
 				},
@@ -391,6 +533,9 @@ func (a *App) newNitsListCommand() *cobra.Command {
 						}
 						if res.IncludeArchive {
 							summaryParts = append(summaryParts, "include_archive=true")
+						}
+						if res.UnlinkedOnly {
+							summaryParts = append(summaryParts, "unlinked=true")
 						}
 						if res.NitsDir != "" {
 							summaryParts = append(summaryParts, "nits_dir="+sanitizeTerminalText(res.NitsDir))

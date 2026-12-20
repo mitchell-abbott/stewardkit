@@ -49,9 +49,11 @@ func detectEOL(text string) string {
 	return "\n"
 }
 
-func parseFenceOpen(lineBody string) (byte, int, bool) {
-	stripped := strings.TrimLeft(lineBody, " ")
-	if len(lineBody)-len(stripped) > 3 || len(stripped) == 0 {
+// ParseCodeFenceOpen checks whether line opens a CommonMark fenced code block:
+// 0-3 leading spaces, >=3 backticks (with no backtick in the info string) or >=3 tildes.
+func ParseCodeFenceOpen(line string) (byte, int, bool) {
+	stripped := strings.TrimLeft(line, " ")
+	if len(line)-len(stripped) > 3 || len(stripped) == 0 {
 		return 0, 0, false
 	}
 	ch := stripped[0]
@@ -72,9 +74,12 @@ func parseFenceOpen(lineBody string) (byte, int, bool) {
 	return ch, run, true
 }
 
-func isFenceClose(lineBody string, fenceChar byte, fenceLen int) bool {
-	stripped := strings.TrimLeft(lineBody, " ")
-	if len(lineBody)-len(stripped) > 3 || len(stripped) == 0 || stripped[0] != fenceChar {
+// IsCodeFenceClose checks whether line closes an open CommonMark fenced code
+// block: 0-3 leading spaces, >= fenceLen of fenceChar, followed only by optional
+// spaces or tabs.
+func IsCodeFenceClose(line string, fenceChar byte, fenceLen int) bool {
+	stripped := strings.TrimLeft(line, " ")
+	if len(line)-len(stripped) > 3 || len(stripped) == 0 || stripped[0] != fenceChar {
 		return false
 	}
 	run := 0
@@ -125,10 +130,10 @@ func ScanMarkers(text string) (starts, ends []MarkerMatch) {
 		lineBody := text[lineStart : lineEnd-eolLen]
 
 		if inFence {
-			if isFenceClose(lineBody, fenceChar, fenceLen) {
+			if IsCodeFenceClose(lineBody, fenceChar, fenceLen) {
 				inFence = false
 			}
-		} else if ch, run, opened := parseFenceOpen(lineBody); opened {
+		} else if ch, run, opened := ParseCodeFenceOpen(lineBody); opened {
 			inFence = true
 			fenceChar = ch
 			fenceLen = run

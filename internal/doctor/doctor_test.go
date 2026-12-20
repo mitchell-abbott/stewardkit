@@ -219,6 +219,7 @@ func TestRunDoctorPassesHealthyRepoAndJSONPayload(t *testing.T) {
 		"user_config",
 		"local_config",
 		"repo_sync",
+		"canonical_rules",
 		"git_hygiene",
 		"tests_parity",
 		"nits_hygiene",
@@ -1275,8 +1276,8 @@ func TestCheckRepoSyncCheckTestsParityCheckDocReadersAndNitsHygiene(t *testing.T
 		if checkIndex(repPass.Checks, "non_convergence") != -1 {
 			t.Errorf("healthy findings ledger must not emit non_convergence check, got %+v", repPass.Checks)
 		}
-		if len(repPass.Checks) != 12 {
-			t.Errorf("healthy repo expected exact 12 checks, got %d: %+v", len(repPass.Checks), repPass.Checks)
+		if len(repPass.Checks) != 13 {
+			t.Errorf("healthy repo expected exact 13 checks, got %d: %+v", len(repPass.Checks), repPass.Checks)
 		}
 
 		// 2. Duplicate ID, unknown status, missing drop reason, and malformed row all fail.
@@ -1462,6 +1463,66 @@ func TestCheckRepoSyncCheckTestsParityCheckDocReadersAndNitsHygiene(t *testing.T
 		fhDrop := findCheck(t, repDrop.Checks, "findings_hygiene")
 		if repDrop.OK || fhDrop.Status != checks.StatusFail || !strings.Contains(fhDrop.Detail, "deleted committed Dropped") || !strings.Contains(fhDrop.Detail, "F-DROP-1") {
 			t.Errorf("expected FAIL for deleted committed Dropped row F-DROP-1, got OK=%v check=%+v", repDrop.OK, fhDrop)
+		}
+	})
+
+	t.Run("canonical_rules", func(t *testing.T) {
+		t.Parallel()
+		kit, home, repo := setupHealthyRepo(t, true, false)
+
+		// 1. Clean canonical AGENTS.md + pointer-only secondary files -> PASS.
+		mustWriteFile(t, filepath.Join(repo, "AGENTS.md"), "# Project Rules\n\n## Core Invariants\n\n- Keep things deterministic.\n")
+		mustWriteFile(t, filepath.Join(repo, "CLAUDE.md"), "See `AGENTS.md` for canonical project rules.\n")
+		repClean, err := RunDoctor(context.Background(), repo, DoctorOptions{
+			HomeDir:                 home,
+			KitRoot:                 kit,
+			AllowMissingSpecialists: true,
+			DiskUsageFn:             ampleDisk,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cr := findCheck(t, repClean.Checks, "canonical_rules"); cr.Status != checks.StatusPass {
+			t.Errorf("clean canonical_rules = %+v, want PASS", cr)
+		}
+
+		// 2. Duplicate ## heading in secondary CLAUDE.md -> WARN (non-blocking).
+		mustWriteFile(t, filepath.Join(repo, "CLAUDE.md"), "## Core Invariants\n\n- Duplicated prose.\n")
+		repWarn, err := RunDoctor(context.Background(), repo, DoctorOptions{
+			HomeDir:                 home,
+			KitRoot:                 kit,
+			AllowMissingSpecialists: true,
+			DiskUsageFn:             ampleDisk,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cr := findCheck(t, repWarn.Checks, "canonical_rules"); cr.Status != checks.StatusWarn || !strings.Contains(cr.Detail, "CLAUDE.md") {
+			t.Errorf("duplicate heading canonical_rules = %+v, want WARN citing CLAUDE.md", cr)
+		}
+		if rs := findCheck(t, repWarn.Checks, "repo_sync"); strings.Contains(strings.ToLower(rs.Detail), "canonical") {
+			t.Errorf("repo_sync should skip redundant canonical_rules scan, got %+v", rs)
+		}
+
+		// 3. Symlinked secondary rule file fails closed with StatusFail (skip on Windows if symlinks unavailable).
+		if runtime.GOOS != "windows" {
+			symTarget := filepath.Join(t.TempDir(), "outside.md")
+			mustWriteFile(t, symTarget, "# External\n")
+			_ = os.Remove(filepath.Join(repo, "CLAUDE.md"))
+			if err := os.Symlink(symTarget, filepath.Join(repo, "CLAUDE.md")); err == nil {
+				repSym, err := RunDoctor(context.Background(), repo, DoctorOptions{
+					HomeDir:                 home,
+					KitRoot:                 kit,
+					AllowMissingSpecialists: true,
+					DiskUsageFn:             ampleDisk,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cr := findCheck(t, repSym.Checks, "canonical_rules"); cr.Status != checks.StatusFail {
+					t.Errorf("symlinked CLAUDE.md canonical_rules = %+v, want FAIL", cr)
+				}
+			}
 		}
 	})
 
@@ -2062,6 +2123,10 @@ harnesses = ["claude"]
 
 [stewardkit.bar]
 require_tests_doc_parity = false
+security_audit_mode = "auto"
+security_audit_paths = []
+performance_audit_mode = "auto"
+performance_audit_paths = []
 
 [stewardkit.hygiene]
 min_free_disk_gb = 0
@@ -2080,6 +2145,7 @@ installed_stale_days = 90
 		if !repSimp.OK || bfSimp.Status != checks.StatusWarn ||
 			!strings.Contains(bfSimp.Detail, "[stewardkit.simplify]") ||
 			strings.Contains(bfSimp.Detail, "[stewardkit.specialists]") ||
+			strings.Contains(bfSimp.Detail, "[stewardkit.bar]") ||
 			!strings.Contains(bfSimp.Detail, "stewardkit sync --backfill-config") {
 			t.Errorf("missing only simplify: got OK=%v bf=%+v", repSimp.OK, bfSimp)
 		}
@@ -2096,6 +2162,10 @@ harnesses = ["claude"]
 
 [stewardkit.bar]
 require_tests_doc_parity = false
+security_audit_mode = "auto"
+security_audit_paths = []
+performance_audit_mode = "auto"
+performance_audit_paths = []
 
 [stewardkit.hygiene]
 min_free_disk_gb = 0
@@ -2114,8 +2184,51 @@ ignore_globs = []
 		if !repSpec.OK || bfSpec.Status != checks.StatusWarn ||
 			!strings.Contains(bfSpec.Detail, "[stewardkit.specialists]") ||
 			strings.Contains(bfSpec.Detail, "[stewardkit.simplify]") ||
+			strings.Contains(bfSpec.Detail, "[stewardkit.bar]") ||
 			!strings.Contains(bfSpec.Detail, "stewardkit sync --backfill-config") {
 			t.Errorf("missing only specialists: got OK=%v bf=%+v", repSpec.OK, bfSpec)
+		}
+	})
+
+	// 2b. Missing only [stewardkit.bar] audit defaults.
+	t.Run("missing_only_bar_audit_modes", func(t *testing.T) {
+		t.Parallel()
+		tmp, kit, home, env := setupDoctorClaudeHomeWithXDG(t)
+		onlyBarMissing := `[stewardkit]
+schema_version = 1
+profile = "standard"
+harnesses = ["claude"]
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0
+
+[stewardkit.specialists]
+tailor_missing = "auto"
+storage = "cache"
+repo_dir = ".stewardkit/specialists"
+min_match_score = 5.0
+ttl_days = 30
+installed_stale_days = 90
+
+[stewardkit.simplify]
+auto_sweep = true
+dedup_prescreen = true
+min_lines = 8
+test_min_lines = 15
+min_tokens = 50
+ignore_globs = []
+`
+		repoBar := makeRepo(t, tmp, "missing_bar", onlyBarMissing)
+		repBar := runDoctor(t, tmp, kit, home, env, "missing bar", repoBar, "cache_bar")
+		bfBar := findCheck(t, repBar.Checks, "config_backfill")
+		if !repBar.OK || bfBar.Status != checks.StatusWarn ||
+			!strings.Contains(bfBar.Detail, ".stewardkit.toml missing [stewardkit.bar] defaults") ||
+			strings.Contains(bfBar.Detail, "[stewardkit.specialists]") ||
+			strings.Contains(bfBar.Detail, "[stewardkit.simplify]") {
+			t.Errorf("missing only bar audit modes: got OK=%v bf=%+v", repBar.OK, bfBar)
 		}
 	})
 
@@ -2130,6 +2243,10 @@ harnesses = ["claude"]
 
 [stewardkit.bar]
 require_tests_doc_parity = false
+security_audit_mode = "auto"
+security_audit_paths = []
+performance_audit_mode = "auto"
+performance_audit_paths = []
 
 [stewardkit.hygiene]
 min_free_disk_gb = 0
@@ -2142,6 +2259,12 @@ min_free_disk_gb = 0
 		mustWriteFile(t, ucPath, `[stewardkit]
 schema_version = 1
 profile = "standard"
+
+[stewardkit.bar]
+security_audit_mode = "auto"
+security_audit_paths = []
+performance_audit_mode = "auto"
+performance_audit_paths = []
 
 [stewardkit.specialists]
 tailor_missing = "auto"
@@ -2174,11 +2297,17 @@ installed_stale_days = 90
 		repClean := runDoctor(t, tmp, kit, home, env, "after backfill", repoBoth, "cache3")
 		assertNoConfigBackfill(t, "after backfill", repClean)
 
-		// 4. User config with [stewardkit.specialists] + [stewardkit.simplify] (and existing [stewardkit.git] without push_policy)
+		// 4. User config with [stewardkit.bar] + [stewardkit.specialists] + [stewardkit.simplify] (and existing [stewardkit.git] without push_policy)
 		//    triggers config_backfill WARN specifically mentioning [stewardkit.git].push_policy and clears after user-config backfill.
 		mustWriteFile(t, ucPath, `[stewardkit]
 schema_version = 1
 profile = "standard"
+
+[stewardkit.bar]
+security_audit_mode = "auto"
+security_audit_paths = []
+performance_audit_mode = "auto"
+performance_audit_paths = []
 
 [stewardkit.git]
 delivery_mode = "direct-merge"
@@ -2211,13 +2340,13 @@ ignore_globs = []
 		repAfterGitBF := runDoctor(t, tmp, kit, home, env, "after git.push_policy backfill", repoBoth, "cache3")
 		assertNoConfigBackfill(t, "after git.push_policy backfill", repAfterGitBF)
 
-		// 5. User config missing all 3 sections + legacy catalog formats natural 3-item Oxford list.
+		// 5. User config missing all 4 sections + legacy catalog formats natural 4-item Oxford list.
 		mustWriteFile(t, ucPath, "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\nrecommended_specialist_catalog = \"https://github.com/msitarzewski/agency-agents\"\n")
-		repAllThree := runDoctor(t, tmp, kit, home, env, "user missing all three", repoBoth, "cache3")
-		bfAllThree := findCheck(t, repAllThree.Checks, "config_backfill")
-		if !repAllThree.OK || bfAllThree.Status != checks.StatusWarn ||
-			!strings.Contains(bfAllThree.Detail, "user config missing [stewardkit.git].push_policy, [stewardkit.specialists], and [stewardkit.simplify] defaults (and uses legacy recommended_specialist_catalog default)") {
-			t.Errorf("user missing all three Oxford wording mismatch: got OK=%v bf=%+v", repAllThree.OK, bfAllThree)
+		repAllFour := runDoctor(t, tmp, kit, home, env, "user missing all four", repoBoth, "cache3")
+		bfAllFour := findCheck(t, repAllFour.Checks, "config_backfill")
+		if !repAllFour.OK || bfAllFour.Status != checks.StatusWarn ||
+			!strings.Contains(bfAllFour.Detail, "user config missing [stewardkit.bar], [stewardkit.git].push_policy, [stewardkit.specialists], and [stewardkit.simplify] defaults (and uses legacy recommended_specialist_catalog default)") {
+			t.Errorf("user missing all four Oxford wording mismatch: got OK=%v bf=%+v", repAllFour.OK, bfAllFour)
 		}
 
 		// 6. Fresh WriteUserConfig(DefaultUserConfigInitOptions()) immediately produces zero config_backfill warning.
@@ -2255,6 +2384,10 @@ harnesses = ["claude"]
 
 [stewardkit.bar]
 require_tests_doc_parity = false
+security_audit_mode = "auto"
+security_audit_paths = []
+performance_audit_mode = "auto"
+performance_audit_paths = []
 
 [stewardkit.hygiene]
 min_free_disk_gb = 0
@@ -2278,6 +2411,12 @@ ignore_globs = []
 			mustWriteFile(t, ucPath, fmt.Sprintf(`[stewardkit]
 schema_version = 1
 profile = %q
+
+[stewardkit.bar]
+security_audit_mode = "auto"
+security_audit_paths = []
+performance_audit_mode = "auto"
+performance_audit_paths = []
 
 [stewardkit.git]
 push_policy = "on-delivery"
@@ -3043,7 +3182,7 @@ func TestCheckNitsHygieneUnknownStatusAndMissingTable(t *testing.T) {
 	cfg.Mode = config.ModeProject
 	cfg.Docs.NitsDir = "docs/nits"
 
-	t.Run("unknown_status_warns", func(t *testing.T) {
+	t.Run("unknown_status_fails", func(t *testing.T) {
 		t.Parallel()
 		repo := t.TempDir()
 		mustWriteFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n")
@@ -3051,12 +3190,12 @@ func TestCheckNitsHygieneUnknownStatusAndMissingTable(t *testing.T) {
 			"# Cleanup Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n| InProgress | `a.go:1` | Odd status |\n",
 		)
 		res := checkNitsHygiene(context.Background(), repo, cfg)
-		if res.Status != checks.StatusWarn || !strings.Contains(res.Detail, "1 nit(s) with unrecognized status") {
-			t.Fatalf("expected WARN for unknown nit status, got %+v", res)
+		if res.Status != checks.StatusFail || !strings.Contains(res.Detail, "unrecognized nit status") || !strings.Contains(res.Detail, "InProgress") {
+			t.Fatalf("expected FAIL for unknown nit status, got %+v", res)
 		}
 	})
 
-	t.Run("missing_table_on_non_empty_file_warns", func(t *testing.T) {
+	t.Run("missing_table_on_non_empty_file_fails", func(t *testing.T) {
 		t.Parallel()
 		repo := t.TempDir()
 		mustWriteFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n")
@@ -3064,8 +3203,8 @@ func TestCheckNitsHygieneUnknownStatusAndMissingTable(t *testing.T) {
 			"# Notes\n\nJust some prose without a valid nits table.\n",
 		)
 		res := checkNitsHygiene(context.Background(), repo, cfg)
-		if res.Status != checks.StatusWarn || !strings.Contains(res.Detail, "missing a valid nits table") || !strings.Contains(res.Detail, "docs/nits/notes.md") {
-			t.Fatalf("expected WARN for non-empty file missing table, got %+v", res)
+		if res.Status != checks.StatusFail || !strings.Contains(res.Detail, "lacks a valid nits Markdown table") || !strings.Contains(res.Detail, "docs/nits/notes.md") {
+			t.Fatalf("expected FAIL for non-empty file missing table, got %+v", res)
 		}
 	})
 
@@ -3077,6 +3216,45 @@ func TestCheckNitsHygieneUnknownStatusAndMissingTable(t *testing.T) {
 		res := checkNitsHygiene(context.Background(), repo, cfg)
 		if res.Status != checks.StatusPass {
 			t.Fatalf("expected PASS for whitespace-only category file, got %+v", res)
+		}
+	})
+
+	t.Run("monolithic_nits_md_fails_and_exempt_drift_warns", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		mustWriteFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n")
+		mustWriteFile(t, filepath.Join(repo, "docs", "nits.md"), "# Monolithic Nits\n")
+		resMono := checkNitsHygiene(context.Background(), repo, cfg)
+		if resMono.Status != checks.StatusFail || !strings.Contains(resMono.Detail, "monolithic") || !strings.Contains(resMono.Detail, "docs/nits.md") {
+			t.Fatalf("expected FAIL for monolithic docs/nits.md, got %+v", resMono)
+		}
+
+		driftRepo := t.TempDir()
+		driftCfg, _ := config.DefaultConfigForProfile("standard")
+		driftCfg.Mode = config.ModeProject
+		driftCfg.Docs.NitsDir = "docs/nits"
+		driftCfg.Bar.ExemptReviewFiles = []string{"docs/findings.md"}
+		mustWriteFile(t, filepath.Join(driftRepo, "docs", "nits", "clean.md"),
+			"# Clean Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n| Open | `c.go:1` | Clean row |\n",
+		)
+		resDrift := checkNitsHygiene(context.Background(), driftRepo, driftCfg)
+		if resDrift.Status != checks.StatusWarn || !strings.Contains(resDrift.Detail, "bar.exempt_review_files") {
+			t.Fatalf("expected WARN for exempt_review_files drift, got %+v", resDrift)
+		}
+	})
+
+	t.Run("clean_lint_archive_threshold_still_warns", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		var rows strings.Builder
+		rows.WriteString("# Cleanup Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n")
+		for i := 0; i < NitsArchiveWarnThreshold; i++ {
+			fmt.Fprintf(&rows, "| Resolved | `a.go:%d` | Done %d |\n", i+1, i+1)
+		}
+		mustWriteFile(t, filepath.Join(repo, "docs", "nits", "cleanup.md"), rows.String())
+		res := checkNitsHygiene(context.Background(), repo, cfg)
+		if res.Status != checks.StatusWarn || !strings.Contains(res.Detail, "resolved/closed nit(s)") {
+			t.Fatalf("expected WARN for archive reminder when lint is clean, got %+v", res)
 		}
 	})
 
@@ -3094,10 +3272,10 @@ func TestCheckNitsHygieneUnknownStatusAndMissingTable(t *testing.T) {
 		mustWriteFile(t, filepath.Join(repo, "docs", "nits", "broken.md"), "# Broken\nNo table here.\n")
 
 		res := checkNitsHygiene(context.Background(), repo, cfg)
-		if res.Status != checks.StatusWarn {
-			t.Fatalf("expected WARN, got %+v", res)
+		if res.Status != checks.StatusFail {
+			t.Fatalf("expected FAIL, got %+v", res)
 		}
-		for _, want := range []string{"resolved/closed nit(s)", "1 nit(s) with unrecognized status", "docs/nits/broken.md"} {
+		for _, want := range []string{"resolved/closed nit(s)", "unrecognized nit status", "docs/nits/broken.md"} {
 			if !strings.Contains(res.Detail, want) {
 				t.Errorf("expected %q in combined nits_hygiene detail, got %q", want, res.Detail)
 			}
@@ -3114,7 +3292,7 @@ func TestCheckNitsHygieneMalformedRows(t *testing.T) {
 	cfg.Mode = config.ModeProject
 	cfg.Docs.NitsDir = "docs/nits"
 
-	t.Run("truncated_and_non_pipe_rows_warn_with_file_and_lines", func(t *testing.T) {
+	t.Run("truncated_and_non_pipe_rows_fail_with_file_and_lines", func(t *testing.T) {
 		t.Parallel()
 		repo := t.TempDir()
 		mustWriteFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n")
@@ -3132,10 +3310,10 @@ func TestCheckNitsHygieneMalformedRows(t *testing.T) {
 			}, "\n"),
 		)
 		res := checkNitsHygiene(context.Background(), repo, cfg)
-		if res.Status != checks.StatusWarn {
-			t.Fatalf("expected WARN for malformed nits rows, got %+v", res)
+		if res.Status != checks.StatusFail {
+			t.Fatalf("expected FAIL for malformed nits rows, got %+v", res)
 		}
-		for _, want := range []string{"malformed/truncated nits table row(s)", "docs/nits/style.md (line(s) 6, 7)"} {
+		for _, want := range []string{"malformed or truncated table row", "docs/nits/style.md:6", "docs/nits/style.md:7"} {
 			if !strings.Contains(res.Detail, want) {
 				t.Errorf("expected %q in nits_hygiene detail, got %q", want, res.Detail)
 			}
@@ -3170,13 +3348,14 @@ func TestCheckNitsHygieneMalformedRows(t *testing.T) {
 		mustWriteFile(t, filepath.Join(repo, "docs", "nits", "notable.md"), "# No Table\nPlain prose only.\n")
 
 		res := checkNitsHygiene(context.Background(), repo, cfg)
-		if res.Status != checks.StatusWarn {
-			t.Fatalf("expected WARN for combined nits issues, got %+v", res)
+		if res.Status != checks.StatusFail {
+			t.Fatalf("expected FAIL for combined nits issues, got %+v", res)
 		}
 		for _, want := range []string{
-			"1 nit(s) with unrecognized status",
+			"unrecognized nit status",
 			"docs/nits/notable.md",
-			"malformed/truncated nits table row(s) in docs/nits/alpha.md (line(s) 6); docs/nits/beta.md (line(s) 5)",
+			"docs/nits/alpha.md:6",
+			"docs/nits/beta.md:5",
 		} {
 			if !strings.Contains(res.Detail, want) {
 				t.Errorf("expected %q in combined detail, got %q", want, res.Detail)

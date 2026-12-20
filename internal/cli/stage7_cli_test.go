@@ -20,7 +20,7 @@ func TestStage7SubcommandsAndHelp(t *testing.T) {
 	}
 
 	code, _, errOut = runCLI(t, nil, "nits")
-	if code != 2 || !strings.Contains(errOut, "available: add, archive, sync-github, list") {
+	if code != 2 || !strings.Contains(errOut, "available: add, resolve, lint, archive, sync-github, list") {
 		t.Errorf("nits without subcommand: code=%d stderr=%q", code, errOut)
 	}
 
