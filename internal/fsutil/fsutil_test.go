@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIsSymlinkOrJunction(t *testing.T) {
@@ -458,6 +459,65 @@ func TestResolvePathStrictCycles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tmpResolved = filepath.Clean(tmpResolved)
+
+	t.Run("deep_nonexistent_linear", func(t *testing.T) {
+		const depth = 50000
+		sep := string(os.PathSeparator)
+		deepTail := strings.Repeat(sep+"a", depth)
+
+		deepPath := tmp + deepTail
+		start := time.Now()
+		got, err := ResolvePathStrictCycles(deepPath)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("ResolvePathStrictCycles(deep 50k path) failed: %v", err)
+		}
+		want := tmpResolved + deepTail
+		if got != want {
+			t.Fatalf("ResolvePathStrictCycles(deep 50k path) mismatch: got len %d, want len %d", len(got), len(want))
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("ResolvePathStrictCycles(deep 50k path) took %v, want < 2s", elapsed)
+		}
+
+		// Climb partway back with ".." inside the non-existent tail.
+		const popCount = 25000
+		partwayPath := tmp + deepTail + strings.Repeat(sep+"..", popCount) + sep + "leaf"
+		start = time.Now()
+		gotPartway, err := ResolvePathStrictCycles(partwayPath)
+		elapsed = time.Since(start)
+		if err != nil {
+			t.Fatalf("ResolvePathStrictCycles(deep partway dotdot) failed: %v", err)
+		}
+		wantPartway := tmpResolved + strings.Repeat(sep+"a", depth-popCount) + sep + "leaf"
+		if gotPartway != wantPartway {
+			t.Fatalf("ResolvePathStrictCycles(deep partway dotdot) mismatch: got len %d, want len %d", len(gotPartway), len(wantPartway))
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("ResolvePathStrictCycles(deep partway dotdot) took %v, want < 2s", elapsed)
+		}
+
+		// Deep non-existent tail after an existing regular file (ENOTDIR / path-not-found).
+		plainFile := filepath.Join(tmp, "plain.txt")
+		if err := os.WriteFile(plainFile, []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		underFilePath := plainFile + deepTail
+		start = time.Now()
+		gotUnderFile, err := ResolvePathStrictCycles(underFilePath)
+		elapsed = time.Since(start)
+		if err != nil {
+			t.Fatalf("ResolvePathStrictCycles(deep under regular file) failed: %v", err)
+		}
+		wantUnderFile := filepath.Join(tmpResolved, "plain.txt") + deepTail
+		if gotUnderFile != wantUnderFile {
+			t.Fatalf("ResolvePathStrictCycles(deep under regular file) mismatch: got len %d, want len %d", len(gotUnderFile), len(wantUnderFile))
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("ResolvePathStrictCycles(deep under regular file) took %v, want < 2s", elapsed)
+		}
+	})
 
 	loopA := filepath.Join(tmp, "loop_a")
 	loopB := filepath.Join(tmp, "loop_b")
@@ -501,6 +561,76 @@ func TestResolvePathStrictCycles(t *testing.T) {
 	if got != want {
 		t.Fatalf("ResolvePathStrictCycles(%q) = %q, want %q", rawDirLinkDotDot, got, want)
 	}
+
+	t.Run("deep_nonexistent_dotdot_climbs_back_to_symlink_and_cycle", func(t *testing.T) {
+		const depth = 50000
+		sep := string(os.PathSeparator)
+		deepDown := strings.Repeat(sep+"a", depth)
+		deepUp := strings.Repeat(sep+"..", depth)
+
+		// Climb all the way out of 50k missing segments back to tmp, then into dir_link and up one level.
+		climbToSymlink := tmp + deepDown + deepUp + sep + "dir_link" + sep + ".." + sep + "leaf"
+		start := time.Now()
+		gotSym, err := ResolvePathStrictCycles(climbToSymlink)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("ResolvePathStrictCycles(deep climb to dir_link) failed: %v", err)
+		}
+		wantSym := filepath.Join(tmpResolved, "other", "leaf")
+		if gotSym != wantSym {
+			t.Fatalf("ResolvePathStrictCycles(deep climb to dir_link) = %q, want %q", gotSym, wantSym)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("ResolvePathStrictCycles(deep climb to dir_link) took %v, want < 2s", elapsed)
+		}
+
+		// Climb all the way out of 50k missing segments back to tmp, then into loop_a (must detect cycle).
+		climbToCycle := tmp + deepDown + deepUp + sep + "loop_a"
+		start = time.Now()
+		_, err = ResolvePathStrictCycles(climbToCycle)
+		elapsed = time.Since(start)
+		if !errors.Is(err, ErrSymlinkLoop) {
+			t.Fatalf("ResolvePathStrictCycles(deep climb to loop_a) err = %v, want ErrSymlinkLoop", err)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("ResolvePathStrictCycles(deep climb to loop_a) took %v, want < 2s", elapsed)
+		}
+
+		// Traverse dir_link first, descend 50k missing segments, then climb 50,001 levels (must pop nested from target).
+		throughSymlinkAndBack := dirLink + deepDown + deepUp + sep + ".." + sep + "leaf"
+		start = time.Now()
+		gotThrough, err := ResolvePathStrictCycles(throughSymlinkAndBack)
+		elapsed = time.Since(start)
+		if err != nil {
+			t.Fatalf("ResolvePathStrictCycles(dir_link + deep + dotdot) failed: %v", err)
+		}
+		if gotThrough != wantSym {
+			t.Fatalf("ResolvePathStrictCycles(dir_link + deep + dotdot) = %q, want %q", gotThrough, wantSym)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("ResolvePathStrictCycles(dir_link + deep + dotdot) took %v, want < 2s", elapsed)
+		}
+
+		// Dangling symlink whose target has missing segments: popping past them must still hit loop_a,
+		// and repeated hits on the cached symlink must preserve its missing tail.
+		danglingNested := filepath.Join(tmp, "dangling_nested")
+		if err := os.Symlink(filepath.Join(tmp, "missing_1", "missing_2"), danglingNested); err != nil {
+			t.Fatal(err)
+		}
+		danglingToCycle := danglingNested + sep + "a" + sep + "b" + strings.Repeat(sep+"..", 4) + sep + "loop_a"
+		if _, err := ResolvePathStrictCycles(danglingToCycle); !errors.Is(err, ErrSymlinkLoop) {
+			t.Fatalf("ResolvePathStrictCycles(dangling nested climb to loop_a) err = %v, want ErrSymlinkLoop", err)
+		}
+		danglingTwice := danglingNested + sep + ".." + sep + ".." + sep + "dangling_nested" + sep + "tail"
+		gotTwice, err := ResolvePathStrictCycles(danglingTwice)
+		if err != nil {
+			t.Fatalf("ResolvePathStrictCycles(dangling cached twice) failed: %v", err)
+		}
+		wantTwice := filepath.Join(tmpResolved, "missing_1", "missing_2", "tail")
+		if gotTwice != wantTwice {
+			t.Fatalf("ResolvePathStrictCycles(dangling cached twice) = %q, want %q", gotTwice, wantTwice)
+		}
+	})
 }
 
 func TestCanonicalizeExistingPrefix(t *testing.T) {
@@ -556,6 +686,22 @@ func TestCanonicalizeExistingPrefix(t *testing.T) {
 	if got := canonicalizeExistingPrefix(volRoot); got == "" {
 		t.Fatalf("canonicalizeExistingPrefix(%q) returned empty string", volRoot)
 	}
+
+	t.Run("deep_nonexistent_prefix_linear", func(t *testing.T) {
+		const depth = 50000
+		deepTail := strings.Repeat(string(os.PathSeparator)+"a", depth)
+		deepPath := existingDir + deepTail
+		start := time.Now()
+		got := canonicalizeExistingPrefix(deepPath)
+		elapsed := time.Since(start)
+		want := filepath.Join(tmpResolved, "existing") + deepTail
+		if got != want {
+			t.Fatalf("canonicalizeExistingPrefix(deep 50k) mismatch: got len %d, want len %d", len(got), len(want))
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("canonicalizeExistingPrefix(deep 50k) took %v, want < 2s", elapsed)
+		}
+	})
 }
 
 func TestReadRegularUTF8Bounded(t *testing.T) {
@@ -954,6 +1100,36 @@ func TestResolveDirStrictCycles(t *testing.T) {
 	if _, err := ResolveDirStrictCycles(nonexistentDotDot); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("ResolveDirStrictCycles(%q) err = %v, want os.ErrNotExist", nonexistentDotDot, err)
 	}
+
+	t.Run("deep_nonexistent_dir_and_dotdot_fail_closed", func(t *testing.T) {
+		const depth = 50000
+		sep := string(os.PathSeparator)
+		deepTail := strings.Repeat(sep+"a", depth)
+
+		start := time.Now()
+		gotDeep, err := ResolveDirStrictCycles(tmp + deepTail)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("ResolveDirStrictCycles(deep 50k path) failed: %v", err)
+		}
+		wantDeep := filepath.Clean(tmpResolved) + deepTail
+		if gotDeep != wantDeep {
+			t.Fatalf("ResolveDirStrictCycles(deep 50k path) mismatch: got len %d, want len %d", len(gotDeep), len(wantDeep))
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("ResolveDirStrictCycles(deep 50k path) took %v, want < 2s", elapsed)
+		}
+
+		start = time.Now()
+		_, err = ResolveDirStrictCycles(tmp + deepTail + sep + "..")
+		elapsed = time.Since(start)
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ResolveDirStrictCycles(deep 50k + dotdot) err = %v, want os.ErrNotExist", err)
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("ResolveDirStrictCycles(deep 50k + dotdot) took %v, want < 2s", elapsed)
+		}
+	})
 
 	dirLink := filepath.Join(tmp, "dir_link")
 	if err := os.Symlink(otherNested, dirLink); err != nil {

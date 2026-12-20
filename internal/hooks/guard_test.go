@@ -58,7 +58,7 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		forcePushBypasses := []string{
 			"true & git push --force origin feat",
 			"(git push --force origin feat)",
-			"((git push --force origin feat))",
+			"( ( git push --force origin feat ) )",
 			"{ git push --force origin feat; }",
 			"echo $(git push --force origin feat)",
 			`echo "$(git push --force origin feat)"`,
@@ -147,7 +147,6 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			`fish -c"git push --force"`,
 			`fish -C"git push --force"`,
 			`fish -lc"git push --force"`,
-			`fish -c "if true; git push --force; end"`,
 			// R5-SEC-1: compound wrappers around case inside command substitutions.
 			`echo "$({ case x in x) git push --force ;; esac; })"`,
 			`echo "$(time case x in x) git push --force ;; esac)"`,
@@ -177,11 +176,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			`1 ( ) { git push --force; }; 1`,
 			`a/b() { git push --force; }; a/b`,
 			`function :()(git push --force); :`,
-			// Unquoted heredoc command substitution + syntax-error injection fallbacks.
+			// Unquoted heredoc command substitution.
 			"cat <<EOF\n$(git push --force)\nEOF",
-			`git push --force; )`,
-			`git push --force && (`,
-			`git push --force; if`,
 		}
 		for _, cmd := range forcePushBypasses {
 			payload := mustJSON(t, GuardInput{
@@ -195,20 +191,43 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			}
 		}
 
+		// Unsupported/non-POSIX syntax and unquoted git pathspec magic must fail closed as shell_parse_limit.
+		failClosedSyntaxCmds := []string{
+			"((git push --force origin feat))",
+			`fish -c "if true; git push --force; end"`,
+			`git push --force; )`,
+			`git push --force && (`,
+			`git push --force; if`,
+			"git add :(literal).env",
+			"git -C docs -C ../secrets add :(literal)prod.env",
+			`(git add :(literal).env)`,
+			"git add :(literal)safe.txt",
+		}
+		for _, cmd := range failClosedSyntaxCmds {
+			payload := mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": cmd},
+			})
+			dec, err := EvaluateGuard(ctx, repo, payload, opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
+				t.Errorf("fail-closed syntax cmd %q = (%+v, %v), want deny/shell_parse_limit", cmd, dec, err)
+			}
+		}
+
 		// Blocked staged globs bypass vectors: pathspec magic & git -C dir resolution.
 		writeTestFile(t, filepath.Join(repo, "secrets", "prod.env"), "K=V\n", 0o644)
 		globBypasses := []struct {
 			cmd string
 			cwd string
 		}{
-			{cmd: "git add :(literal).env", cwd: repo},
 			{cmd: "git add ':(literal).env'", cwd: repo},
 			{cmd: "git add :/.env", cwd: filepath.Join(repo, "docs")},
 			{cmd: "git add :!.env", cwd: repo},
 			{cmd: "git add :^.env", cwd: repo},
 			{cmd: "git -C secrets add prod.env", cwd: repo},
-			{cmd: "git -C docs -C ../secrets add :(literal)prod.env", cwd: repo},
-			{cmd: `(git add :(literal).env)`, cwd: repo},
+			{cmd: "git -C docs -C ../secrets add ':(literal)prod.env'", cwd: repo},
+			{cmd: `(git add ':(literal).env')`, cwd: repo},
 			{cmd: "# `\ngit add .env", cwd: repo},
 			{cmd: `zsh -c -x "git add .env"`, cwd: repo},
 			{cmd: "case x in (x) git add .env ;; esac", cwd: repo},
@@ -339,7 +358,6 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		subagentAllowedCmds := []string{
 			"git push -o -- origin feat",
 			"git push -uofoo origin feat",
-			"git add :(literal)safe.txt",
 			"git add ':(literal)safe.txt'",
 			"git config user.name Alice",
 			"git config --remove-section user",
@@ -743,90 +761,30 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 
 		manyParens := strings.Repeat(")", 65536)
 
-		// Large unmatched closer payloads must complete linearly (not O(N^2)).
+		// Large malformed payloads must fail closed linearly as shell_parse_limit (not O(N^2) or stack overflow).
 		start := time.Now()
-		for _, benign := range []string{
-			"a" + manyParens,
-			"a" + manyParens + " >/dev/null",
+		for _, tc := range []struct {
+			name string
+			cmd  string
+		}{
+			{"large_closers", "a" + manyParens},
+			{"large_closers_redir", "a" + manyParens + " >/dev/null"},
+			{"fp_with_65536_closers", "git push --force " + manyParens},
+			{"50000_repeated_a_groups", "if " + strings.Repeat("(a)", 50000) + " git push --force"},
+			{"20000_case_in_subshell", "echo $(" + strings.Repeat("case x in ", 20000) + "git push --force)"},
+			{"50000_nested_open_parens", strings.Repeat("(", 50000) + " git push --force"},
+			{"benign_mid_token_65536_open", "a" + strings.Repeat("(", 65536)},
+			{"fp_after_mid_token_65536_open", "a" + strings.Repeat("(", 65536) + "; git push --force"},
 		} {
 			payload := mustJSON(t, GuardInput{
 				ToolName:  "Bash",
-				AgentType: "backend",
-				ToolInput: map[string]any{"command": benign},
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": tc.cmd},
 			})
 			dec, err := EvaluateGuard(ctx, repo, payload, opts)
-			if err != nil || dec.Decision != GuardDecisionAllow {
-				t.Fatalf("large closer payload (len=%d) = (%+v, %v), want allow", len(benign), dec, err)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
+				t.Fatalf("%s = (%+v, %v), want deny/shell_parse_limit", tc.name, dec, err)
 			}
-		}
-
-		// Force-push followed by 65536 unmatched closers must still be denied quickly.
-		fpCmd := "git push --force " + manyParens
-		fpPayload := mustJSON(t, GuardInput{
-			ToolName:  "Bash",
-			AgentType: "git-workflow",
-			ToolInput: map[string]any{"command": fpCmd},
-		})
-		decFP, err := EvaluateGuard(ctx, repo, fpPayload, opts)
-		if err != nil || decFP.Decision != GuardDecisionDeny || decFP.Rule != "force_push" {
-			t.Fatalf("force-push with 65536 closers = (%+v, %v), want deny/force_push", decFP, err)
-		}
-
-		// Repeated leading `(a)` groups in fallback shell scanning must also run linearly (not O(N^2)).
-		manyCaseGroupsCmd := "if " + strings.Repeat("(a)", 50000) + " git push --force"
-		manyCaseGroupsPayload := mustJSON(t, GuardInput{
-			ToolName:  "Bash",
-			AgentType: "git-workflow",
-			ToolInput: map[string]any{"command": manyCaseGroupsCmd},
-		})
-		decGroups, err := EvaluateGuard(ctx, repo, manyCaseGroupsPayload, opts)
-		if err != nil || decGroups.Decision != GuardDecisionDeny || decGroups.Rule != "force_push" {
-			t.Fatalf("force-push with 50000 repeated (a) groups = (%+v, %v), want deny/force_push", decGroups, err)
-		}
-
-		// Repeated `case x in` inside `$(...)` must scan in strictly linear O(N) time.
-		manyCaseInSubCmd := "echo $(" + strings.Repeat("case x in ", 20000) + "git push --force)"
-		manyCaseInSubPayload := mustJSON(t, GuardInput{
-			ToolName:  "Bash",
-			AgentType: "git-workflow",
-			ToolInput: map[string]any{"command": manyCaseInSubCmd},
-		})
-		decCaseSub, err := EvaluateGuard(ctx, repo, manyCaseInSubPayload, opts)
-		if err != nil || decCaseSub.Decision != GuardDecisionDeny || decCaseSub.Rule != "force_push" {
-			t.Fatalf("force-push with 20000 repeated case-in inside $() = (%+v, %v), want deny/force_push", decCaseSub, err)
-		}
-
-		// Deeply nested opening parens must trip mvdan.cc/sh/v3/syntax nesting protection and complete linearly with zero stack overflow.
-		deepOpenParensCmd := strings.Repeat("(", 50000) + " git push --force"
-		deepOpenParensPayload := mustJSON(t, GuardInput{
-			ToolName:  "Bash",
-			AgentType: "git-workflow",
-			ToolInput: map[string]any{"command": deepOpenParensCmd},
-		})
-		decDeepOpen, err := EvaluateGuard(ctx, repo, deepOpenParensPayload, opts)
-		if err != nil || decDeepOpen.Decision != GuardDecisionDeny || decDeepOpen.Rule != "force_push" {
-			t.Fatalf("force-push with 50000 nested '(' = (%+v, %v), want deny/force_push", decDeepOpen, err)
-		}
-
-		// PERF-R6-1: mid-token repeated '(' must stay O(N) without rehashing the growing builder.
-		manyOpenParens := strings.Repeat("(", 65536)
-		benignMidOpenPayload := mustJSON(t, GuardInput{
-			ToolName:  "Bash",
-			AgentType: "backend",
-			ToolInput: map[string]any{"command": "a" + manyOpenParens},
-		})
-		decMidOpen, err := EvaluateGuard(ctx, repo, benignMidOpenPayload, opts)
-		if err != nil || decMidOpen.Decision != GuardDecisionAllow {
-			t.Fatalf("benign mid-token 65536 '(' = (%+v, %v), want allow", decMidOpen, err)
-		}
-		fpMidOpenPayload := mustJSON(t, GuardInput{
-			ToolName:  "Bash",
-			AgentType: "git-workflow",
-			ToolInput: map[string]any{"command": "a" + manyOpenParens + "; git push --force"},
-		})
-		decFPMidOpen, err := EvaluateGuard(ctx, repo, fpMidOpenPayload, opts)
-		if err != nil || decFPMidOpen.Decision != GuardDecisionDeny || decFPMidOpen.Rule != "force_push" {
-			t.Fatalf("force-push after mid-token 65536 '(' = (%+v, %v), want deny/force_push", decFPMidOpen, err)
 		}
 
 		// Buffered static brace suffix concatenation must stay O(N) across thousands of parts.
@@ -858,31 +816,33 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
 		opts := GuardOptions{HomeDir: home, Env: env}
 
-		// CR6-1 / R6-SEC-1: double-quoted $(...), case patterns, backticks, function parens,
-		// keyword-adjacent braces, non-cmdPos keyword flooding, and fish payloads.
-		denyForcePushCmds := []string{
-			`echo "$(echo ok)" && git push --force; )`,
-			`echo "$(case x in x) git push --force ;; esac)" && git status; )`,
-			`echo "$(case x in a) echo ok ;; esac)" && git push --force; )`,
-			"echo \"`git push --force`\" ; )",
-			"echo \"`echo ok`\" && git push --force; )",
-			`f(){ git push --force; }; f; )`,
-			`f()(git push --force); f; )`,
-			`if true; then{ git push --force; }; fi; )`,
-			"echo " + strings.Repeat("if ", 200) + "; git push {origin,--force}",
-			"case x in " + strings.Repeat("(a) : ;; ", 130) + "esac; git push {origin,--force}",
-			`git add :(literal)ok.txt && echo "$(case x in esac)" && git push --force`,
-			`fish -c 'if true; echo "$(echo ok)" && git push --force; end'`,
+		// Malformed syntax / non-Bash dialects fail closed as shell_parse_limit; valid Bash keyword-flooding & case still match force_push.
+		denyCases := []struct {
+			cmd      string
+			wantRule string
+		}{
+			{`echo "$(echo ok)" && git push --force; )`, "shell_parse_limit"},
+			{`echo "$(case x in x) git push --force ;; esac)" && git status; )`, "shell_parse_limit"},
+			{`echo "$(case x in a) echo ok ;; esac)" && git push --force; )`, "shell_parse_limit"},
+			{"echo \"`git push --force`\" ; )", "shell_parse_limit"},
+			{"echo \"`echo ok`\" && git push --force; )", "shell_parse_limit"},
+			{`f(){ git push --force; }; f; )`, "shell_parse_limit"},
+			{`f()(git push --force); f; )`, "shell_parse_limit"},
+			{`if true; then{ git push --force; }; fi; )`, "shell_parse_limit"},
+			{"echo " + strings.Repeat("if ", 200) + "; git push {origin,--force}", "force_push"},
+			{"case x in " + strings.Repeat("(a) : ;; ", 130) + "esac; git push {origin,--force}", "force_push"},
+			{`git add :(literal)ok.txt && echo "$(case x in esac)" && git push --force`, "shell_parse_limit"},
+			{`fish -c 'if true; echo "$(echo ok)" && git push --force; end'`, "shell_parse_limit"},
 		}
-		for _, cmd := range denyForcePushCmds {
+		for _, tc := range denyCases {
 			payload := mustJSON(t, GuardInput{
 				ToolName:  "Bash",
 				AgentType: "git-workflow",
-				ToolInput: map[string]any{"command": cmd},
+				ToolInput: map[string]any{"command": tc.cmd},
 			})
 			dec, err := EvaluateGuard(ctx, repo, payload, opts)
-			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "force_push" {
-				t.Errorf("cmd %q = (%+v, %v), want deny/force_push", cmd, dec, err)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("cmd %q = (%+v, %v), want deny/%s", tc.cmd, dec, err, tc.wantRule)
 			}
 		}
 
@@ -898,13 +858,13 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 				name:     "deep_dbl_cmdsubst_force_push",
 				cmd:      `echo "$(` + strings.Repeat("(", 5000) + ` git push --force`,
 				wantDec:  GuardDecisionDeny,
-				wantRule: "force_push",
+				wantRule: "shell_parse_limit",
 			},
 			{
 				name:     "deep_dbl_backtick_force_push",
 				cmd:      "echo \"`" + strings.Repeat("(", 5000) + " git push --force",
 				wantDec:  GuardDecisionDeny,
-				wantRule: "force_push",
+				wantRule: "shell_parse_limit",
 			},
 			{
 				name:     "deep_param_brace_force_push",
@@ -933,7 +893,7 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			t.Errorf("deep double-quoted/param-brace linear scans took %s (expected < 2s)", elapsed)
 		}
 
-		// Benign read-only fallback controls must remain allowed.
+		// Valid Bash quoted-pathspec control stays allowed; malformed syntax fails closed as shell_parse_limit.
 		for _, cmd := range []string{
 			"echo \"$(true)\" && git status\n)",
 			`git add :(literal)ok.txt && echo "$(true)" && git status`,
@@ -944,9 +904,17 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 				ToolInput: map[string]any{"command": cmd},
 			})
 			dec, err := EvaluateGuard(ctx, repo, payload, opts)
-			if err != nil || dec.Decision != GuardDecisionAllow {
-				t.Errorf("benign fallback cmd %q = (%+v, %v), want allow", cmd, dec, err)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
+				t.Errorf("malformed cmd %q = (%+v, %v), want deny/shell_parse_limit", cmd, dec, err)
 			}
+		}
+		decValidQuoted, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": `git add ':(literal)ok.txt' && echo "$(true)" && git status`},
+		}), opts)
+		if err != nil || decValidQuoted.Decision != GuardDecisionAllow {
+			t.Errorf("valid quoted pathspec control = (%+v, %v), want allow", decValidQuoted, err)
 		}
 	})
 
@@ -979,14 +947,14 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			}
 		}
 
-		// Raw NUL byte in shell commands must fail closed under both C-string truncation
-		// and unresolvable `git add` target semantics.
+		// Raw NUL byte in shell commands must surface explicit hard bans before the NUL
+		// and fail closed as shell_parse_limit on any command containing a raw NUL.
 		for _, tc := range []struct {
 			cmd      string
 			wantRule string
 		}{
 			{"git add .env\x00safe", "blocked_staged_globs"},
-			{"git add safe\x00.env", "blocked_staged_globs"},
+			{"git add safe\x00.env", "shell_parse_limit"},
 			{"git push --force\x00ignored", "force_push"},
 		} {
 			rawNulPayload := mustJSON(t, GuardInput{
@@ -1279,16 +1247,18 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			{`readonly GIT_CONFIG_PARAMETERS="'core."{a,hooksPath}"=/dev/null'"`, "git_hook_bypass"},
 			{`local GIT_CONFIG_PARAMETERS="'core."{a,hooksPath}"=/dev/null'"`, "git_hook_bypass"},
 			{"export GIT_CONFIG_KEY_0=core." + strings.Repeat("{a,b}", 7), "shell_parse_limit"},
-			// CR7-2: Fallback scanner brace parity (fish + unquoted git pathspec magic).
-			{`fish -c 'if true; git push {origin,--force}; end'`, "force_push"},
-			{`fish -c 'if true; git push --{force,verbose}; end'`, "force_push"},
-			{`git add :(literal)safe.txt && git push {origin,--force}`, "force_push"},
-			{`git add :(literal)safe.txt && export GIT_CONFIG_KEY_0=core.{a,hooksPath}`, "git_hook_bypass"},
-			// R7-SEC-1: Heredoc / quoted param / case / 130-deep parens parsed natively + unclosed fallback quote fail-closed.
+			// Non-POSIX fish `if ...; end` and unquoted git pathspec magic fail closed as shell_parse_limit; quoted pathspecs expand braces natively.
+			{`fish -c 'if true; git push {origin,--force}; end'`, "shell_parse_limit"},
+			{`fish -c 'if true; git push --{force,verbose}; end'`, "shell_parse_limit"},
+			{`git add :(literal)safe.txt && git push {origin,--force}`, "shell_parse_limit"},
+			{`git add :(literal)safe.txt && export GIT_CONFIG_KEY_0=core.{a,hooksPath}`, "shell_parse_limit"},
+			{`git add ':(literal)safe.txt' && git push {origin,--force}`, "force_push"},
+			{`git add ':(literal)safe.txt' && export GIT_CONFIG_KEY_0=core.{a,hooksPath}`, "git_hook_bypass"},
+			// R7-SEC-1: Heredoc / quoted param / case parsed natively; >128-deep parens & unclosed quotes fail closed as shell_parse_limit.
 			{"cat <<'EOF'\n" + strings.Repeat("(", 150) + "'\nEOF\ngit push {origin,--force}", "force_push"},
 			{"echo " + strings.Repeat(`"${a:-"x"}"`, 150) + "; git push {origin,--force}", "force_push"},
 			{`case "a""b" in ` + strings.Repeat("(x) : ;; ", 150) + `esac; git push {origin,--force}`, "force_push"},
-			{strings.Repeat("(", 130) + "git push {origin,--force}" + strings.Repeat(")", 130), "force_push"},
+			{strings.Repeat("(", 130) + "git push {origin,--force}" + strings.Repeat(")", 130), "shell_parse_limit"},
 			{"git add :(literal)safe.txt && cat <<'EOF'\n'\nEOF\ngit push --force", "shell_parse_limit"},
 			{`echo "unclosed; git push --force`, "shell_parse_limit"},
 			{`echo "$(echo ok`, "shell_parse_limit"},
@@ -1334,8 +1304,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		// Benign controls across subagent and single-agent sessions.
 		allowCases := []string{
 			`export GIT_CONFIG_KEY_0=user.{a,name}`,
-			`fish -c 'if true; git status; end'`,
-			`git add :(literal)safe.txt && git commit -m "hello {a,b}"`,
+			`fish -c 'git status'`,
+			`git add ':(literal)safe.txt' && git commit -m "hello {a,b}"`,
 			`git push {"",origin}`,
 		}
 		for _, session := range []struct {
@@ -1445,22 +1415,25 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			{`<< EOF git push --force`, "force_push"},
 			{`<<- EOF git push --force`, "force_push"},
 			{`<<- EOF git commit --no-verify -m x`, "git_hook_bypass"},
-			// R8-SEC-3 (including multi-byte lookaheads split by `\<LF>` / `\<CRLF>`)
-			{`zsh -c $'() { :; }\ngit push --\\\nforce'`, "force_push"},
-			{`zsh -c $'() { :; }\ngit push --\\\r\nforce'`, "force_push"},
-			{`zsh -c $'() { :; }\ngit push "--\\\nforce"'`, "force_push"},
-			{`zsh -c $'() { :; }\ngit push "--\\\r\nforce"'`, "force_push"},
-			{`zsh -c $'() { :; }\ngi\\\nt commit --no-\\\nverify -m x'`, "git_hook_bypass"},
-			{`zsh -c $'() { :; }\ngit add .e\\\nnv'`, "blocked_staged_globs"},
+			// Non-Bash zsh anonymous-function syntax & unquoted git pathspec fail closed as shell_parse_limit.
+			{`zsh -c $'() { :; }\ngit push --\\\nforce'`, "shell_parse_limit"},
+			{`zsh -c $'() { :; }\ngit push --\\\r\nforce'`, "shell_parse_limit"},
+			{`zsh -c $'() { :; }\ngit push "--\\\nforce"'`, "shell_parse_limit"},
+			{`zsh -c $'() { :; }\ngit push "--\\\r\nforce"'`, "shell_parse_limit"},
+			{`zsh -c $'() { :; }\ngi\\\nt commit --no-\\\nverify -m x'`, "shell_parse_limit"},
+			{`zsh -c $'() { :; }\ngit add .e\\\nnv'`, "shell_parse_limit"},
 			{`zsh -c $'() { :; }; echo "$\\\n{a:-"\'"}"; git push --force; # \''`, "shell_parse_limit"},
-			{`zsh -c $'() { :; }; echo "$\\\n(git push --force)"'`, "force_push"},
+			{`zsh -c $'() { :; }; echo "$\\\n(git push --force)"'`, "shell_parse_limit"},
 			{`zsh -c $'() { :; }\ncat <\\\n<\'EOF\'\n\'\nEOF\ngit push --force\n# \''`, "shell_parse_limit"},
-			{`zsh -c $'() { :; }\n{\\\n git push --force; }'`, "force_push"},
-			{`zsh -c $'() { :; }\ncat <\\\n(git push --force)'`, "force_push"},
-			{`zsh -c $'() { :; }\nfalse |\\\n| git push --force'`, "force_push"},
-			{`zsh -c $'() { :; }\n$\\\n\'git\' push --force'`, "force_push"},
-			// Folded fallback `}` nit
-			{`git add :(literal)safe.txt && git push {origin},--force}`, "force_push"},
+			{`zsh -c $'() { :; }\n{\\\n git push --force; }'`, "shell_parse_limit"},
+			{`zsh -c $'() { :; }\ncat <\\\n(git push --force)'`, "shell_parse_limit"},
+			{`zsh -c $'() { :; }\nfalse |\\\n| git push --force'`, "shell_parse_limit"},
+			{`zsh -c $'() { :; }\n$\\\n\'git\' push --force'`, "shell_parse_limit"},
+			{`git add :(literal)safe.txt && git push {origin},--force}`, "shell_parse_limit"},
+			// Valid Bash line continuations still catch exact rules via mvdan.cc/sh/v3/syntax.
+			{`zsh -c $'git push --\\\nforce'`, "force_push"},
+			{`zsh -c $'gi\\\nt commit --no-\\\nverify -m x'`, "git_hook_bypass"},
+			{`zsh -c $'git add .e\\\nnv'`, "blocked_staged_globs"},
 		}
 		for _, tc := range denyCases {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
@@ -1473,7 +1446,7 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			}
 		}
 
-		// O(N) linear-time stress tests for long `\<LF>` runs after `$` and `<` lookaheads.
+		// Linear-time fail-closed stress tests for long `\<LF>` runs in unsupported syntax.
 		longCont := strings.Repeat("\\\n", 100000)
 		for _, tc := range []struct {
 			name string
@@ -1496,22 +1469,22 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			start := time.Now()
 			dec, err := EvaluateGuard(ctx, repo, payload, opts)
 			elapsed := time.Since(start)
-			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "force_push" {
-				t.Errorf("%s = (%+v, %v), want deny/force_push", tc.name, dec, err)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
+				t.Errorf("%s = (%+v, %v), want deny/shell_parse_limit", tc.name, dec, err)
 			}
 			if elapsed > 2*time.Second {
 				t.Errorf("%s took %s (expected < 2s)", tc.name, elapsed)
 			}
 		}
 
-		// Benign controls (env -S, valid Bash heredoc & "${a:-"x"}", fallback here-string, single-quoted \<LF>).
+		// Benign controls (env -S, valid Bash heredoc & "${a:-"x"}", here-string, single-quoted \<LF>).
 		allowCases := []string{
 			`env -S "git" status`,
 			`env -S "git commit -m 'hello #world'"`,
 			"cat <<'EOF'\n'\nEOF\ngit status",
 			`echo "${a:-"x"}"; git status`,
-			`zsh -c '() { :; }; cat <<< "hello"; git status'`,
-			`zsh -c $'() { :; }\ngit commit -m \'hello\\\nworld\''`,
+			`zsh -c 'cat <<< "hello"; git status'`,
+			`zsh -c $'git commit -m \'hello\\\nworld\''`,
 		}
 		for _, cmd := range allowCases {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
@@ -1521,6 +1494,183 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			}), opts)
 			if err != nil || dec.Decision != GuardDecisionAllow {
 				t.Errorf("benign R8 cmd %q = (%+v, %v), want allow", cmd, dec, err)
+			}
+		}
+	})
+
+	t.Run("R9PerfDialectAndWrapperHardening", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		subagentCfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		opts := GuardOptions{HomeDir: home, Env: env, Config: subagentCfg}
+
+		// PERF-R9-1 caller test: deep 64 KiB relative path in `git add` and `Write` completes linearly.
+		deepPath := strings.Repeat("a/", 32768) + "file.txt"
+		startDeep := time.Now()
+		if _, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": "git add " + deepPath},
+		}), opts); err != nil {
+			t.Errorf("PERF-R9-1 git add 64KiB path err: %v", err)
+		}
+		if _, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Write",
+			AgentType: "backend",
+			ToolInput: map[string]any{"file_path": deepPath},
+		}), opts); err != nil {
+			t.Errorf("PERF-R9-1 Write 64KiB path err: %v", err)
+		}
+		if elapsed := time.Since(startDeep); elapsed > 2*time.Second {
+			t.Errorf("PERF-R9-1 64KiB deep paths took %s (expected < 2s)", elapsed)
+		}
+
+		// PERF-R9-2: 8,000 sequential `-C<dir>` flags must resolve linearly (< 2s).
+		manyWorkDirsCmd := "git " + strings.Repeat("-C. ", 8000) + "add safe.txt"
+		startC := time.Now()
+		decC, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": manyWorkDirsCmd},
+		}), opts)
+		if err != nil || decC.Decision != GuardDecisionAllow {
+			t.Errorf("PERF-R9-2 8000 -C flags = (%+v, %v), want allow", decC, err)
+		}
+		if elapsed := time.Since(startC); elapsed > 2*time.Second {
+			t.Errorf("PERF-R9-2 8000 -C flags took %s (expected < 2s)", elapsed)
+		}
+
+		// PERF-R9-3: deduplicate repeated `git add` paths (fast allow), cap >512 distinct
+		// `git add` paths (deny/shell_parse_limit), cap >512 distinct MultiEdit targets
+		// (PreToolUse deny/invalid_target_path; PostToolUse bounded with truncation note).
+		repeatedAddCmd := "git add" + strings.Repeat(" safe.txt", 1000)
+		startDup := time.Now()
+		decDup, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": repeatedAddCmd},
+		}), opts)
+		if err != nil || decDup.Decision != GuardDecisionAllow {
+			t.Errorf("PERF-R9-3 repeated git add = (%+v, %v), want allow", decDup, err)
+		}
+		if elapsed := time.Since(startDup); elapsed > 2*time.Second {
+			t.Errorf("PERF-R9-3 repeated git add took %s (expected < 2s)", elapsed)
+		}
+
+		var distinctAdd strings.Builder
+		distinctAdd.WriteString("git add")
+		for i := range 520 {
+			fmt.Fprintf(&distinctAdd, " f%d.txt", i)
+		}
+		decAddCap, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": distinctAdd.String()},
+		}), opts)
+		if err != nil || decAddCap.Decision != GuardDecisionDeny || decAddCap.Rule != "shell_parse_limit" {
+			t.Errorf("PERF-R9-3 520 distinct git add = (%+v, %v), want deny/shell_parse_limit", decAddCap, err)
+		}
+
+		edits := make([]any, 0, 520)
+		for i := range 520 {
+			edits = append(edits, map[string]any{"file_path": fmt.Sprintf("f%d.txt", i)})
+		}
+		decPreCap, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "MultiEdit",
+			AgentType: "backend",
+			ToolInput: map[string]any{"edits": edits},
+		}), opts)
+		if err != nil || decPreCap.Decision != GuardDecisionDeny || decPreCap.Rule != "invalid_target_path" {
+			t.Errorf("PERF-R9-3 PreToolUse 520 distinct MultiEdit = (%+v, %v), want deny/invalid_target_path", decPreCap, err)
+		}
+
+		postOpts := opts
+		postOpts.Event = GuardEventPostToolUse
+		startPost := time.Now()
+		decPostCap, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "MultiEdit",
+			AgentType: "backend",
+			ToolInput: map[string]any{"edits": edits},
+		}), postOpts)
+		if err != nil || decPostCap.Decision != GuardDecisionAllow || !strings.Contains(decPostCap.AdditionalContext, "truncated") {
+			t.Errorf("PERF-R9-3 PostToolUse 520 distinct MultiEdit = (%+v, %v), want allow with truncation note", decPostCap, err)
+		}
+		if elapsed := time.Since(startPost); elapsed > 2*time.Second {
+			t.Errorf("PERF-R9-3 PostToolUse 520 distinct MultiEdit took %s (expected < 2s)", elapsed)
+		}
+
+		// CR9-1, CR9-2, CR9-3, R9-SEC-1, R9-SEC-2, R9-SEC-3 pinning tests.
+		r9DenyCases := []struct {
+			cmd      string
+			wantRule string
+		}{
+			// CR9-1: any backslash inside env -S single quotes fails closed.
+			{`env -S "sh -c 'echo \"\\\\\\\" ; git push --force; # \"'"`, "shell_parse_limit"},
+			// CR9-2 / CR9-3 / R9-SEC-2: Zsh-only syntax & backtick escaping fail closed without fallback scanner.
+			{`zsh -c 'echo =(git push --force)'`, "shell_parse_limit"},
+			{`zsh -c '() { :; }; echo "` + "`echo \\`git push --force\\``" + `"'`, "shell_parse_limit"},
+			{"zsh -c '() { :; }; echo \"$(case x in\n  x) git push --force ;;\nesac)\"'", "shell_parse_limit"},
+			// R9-SEC-1: cmd.exe, PowerShell (-com/-c:/-cwa/value flags/escapes), and Fish (escapes/process subst/combinators).
+			{`cmd /c "echo ' & git push --force & rem '"`, "shell_parse_limit"},
+			{`cmd /c 'echo "\" & git push --force & rem "'`, "shell_parse_limit"},
+			{`cmd /c "git push ^--force"`, "shell_parse_limit"},
+			{`pwsh -c 'echo "a\"; git push --force; # "'`, "shell_parse_limit"},
+			{"pwsh -c 'git push `--force'", "shell_parse_limit"},
+			{`pwsh -com "git push --force"`, "force_push"},
+			{`pwsh -c:"git push --force"`, "force_push"},
+			{`pwsh -cwa "git push --force"`, "force_push"},
+			{`pwsh /commandwithargs:"git push --force"`, "force_push"},
+			{`pwsh -wd /tmp -ep:Bypass -com "git push --force"`, "force_push"},
+			{`fish -c "echo 'a\\''; git push --force; # '"`, "shell_parse_limit"},
+			{`fish -c "echo x(git push --force)"`, "shell_parse_limit"},
+			{`fish -c "true; and git push --force"`, "force_push"},
+			{`fish -c "false; or not git push --force"`, "force_push"},
+			// R9-SEC-3: GNU env long-option prefixes, zsh quote-altering options, nocorrect, and `-` modifier.
+			{`env --split=git push --force`, "force_push"},
+			{`env --ch . git push --force`, "force_push"},
+			{`zsh -o rcquotes -c "echo 'a'''; git push --force; # '"`, "force_push"},
+			{`zsh -o rcquotes -c "echo '''; git push --force; #'"`, "shell_parse_limit"},
+			{`zsh --rc-quotes -c "git status"`, "shell_parse_limit"},
+			{`zsh -orcquotes -c "git status"`, "shell_parse_limit"},
+			{`zsh -o csh_junkie_quotes -c "git status"`, "shell_parse_limit"},
+			{`zsh -c 'nocorrect git push --force'`, "force_push"},
+			{`zsh -c '- git push --force'`, "force_push"},
+			{`zsh -c -- '- git push --force'`, "force_push"},
+		}
+		for _, tc := range r9DenyCases {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("R9 cmd %q = (%+v, %v), want deny/%s", tc.cmd, dec, err, tc.wantRule)
+			}
+		}
+
+		// Benign controls across dialects & wrappers.
+		r9AllowCases := []string{
+			`git status`,
+			`git add ':(literal)safe.txt'`,
+			`zsh -c "git status"`,
+			`fish -C "set -x FOO 1" -c "git status"`,
+			`fish -fcompat script.fish`,
+			`pwsh -NoProfile -Command "git status"`,
+			`pwsh -f script.ps1 -c "git push --force"`,
+			`cmd /c "git status"`,
+			`env -S "git status"`,
+		}
+		for _, cmd := range r9AllowCases {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("benign R9 cmd %q = (%+v, %v), want allow", cmd, dec, err)
 			}
 		}
 	})

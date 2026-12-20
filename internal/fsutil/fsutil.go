@@ -366,22 +366,25 @@ func IsWithinRoot(root, target string) bool {
 	return isWithinRootForOS(root, target, runtime.GOOS)
 }
 
-func hasDotDotSegmentOS(p string) bool {
-	for _, seg := range SplitRawSegmentsOS(p) {
-		if seg == ".." {
-			return true
+func hasDotDotSegmentMode(p string, splitBackslash bool) bool {
+	start := 0
+	for i := 0; i <= len(p); i++ {
+		if i == len(p) || p[i] == '/' || (splitBackslash && p[i] == '\\') {
+			if i-start == 2 && p[start] == '.' && p[start+1] == '.' {
+				return true
+			}
+			start = i + 1
 		}
 	}
 	return false
 }
 
+func hasDotDotSegmentOS(p string) bool {
+	return hasDotDotSegmentMode(p, runtime.GOOS == "windows")
+}
+
 func hasDotDotSegment(p string) bool {
-	for _, seg := range SplitRawSegments(p) {
-		if seg == ".." {
-			return true
-		}
-	}
-	return false
+	return hasDotDotSegmentMode(p, true)
 }
 
 func splitAnchorForWalkWithResolver(raw, defaultBase string, resolveDrive func(string) string) (string, []string) {
@@ -464,47 +467,64 @@ func resolvePathStrictCycles(targetPath string, failOnDanglingSymlink bool) (str
 		}
 	}
 
-	seen := make(map[string]*string)
+	type walkResult struct {
+		base    string
+		missing []string
+	}
+	seen := make(map[string]*walkResult)
 	hops := 0
 
-	var walk func(base string, parts []string) (string, error)
-	walk = func(base string, parts []string) (string, error) {
+	var walk func(base string, parts []string) (walkResult, error)
+	walk = func(base string, parts []string) (walkResult, error) {
 		current := base
+		var missingTail []string
 		for _, part := range parts {
 			if part == "" || part == "." {
 				continue
 			}
 			if part == ".." {
+				if len(missingTail) > 0 {
+					if failOnDanglingSymlink {
+						missingPath := joinCleanBaseAndTail(current, missingTail)
+						return walkResult{}, fmt.Errorf("resolve parent %s: %w", missingPath, os.ErrNotExist)
+					}
+					missingTail = missingTail[:len(missingTail)-1]
+					continue
+				}
 				if failOnDanglingSymlink {
 					info, statErr := os.Stat(current)
 					if statErr != nil {
 						if isSymlinkLoopErr(statErr) {
-							return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+							return walkResult{}, fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
 						}
-						return "", fmt.Errorf("resolve parent %s: %w", current, statErr)
+						return walkResult{}, fmt.Errorf("resolve parent %s: %w", current, statErr)
 					}
 					if !info.IsDir() {
-						return "", fmt.Errorf("parent path is not a directory: %s", current)
+						return walkResult{}, fmt.Errorf("parent path is not a directory: %s", current)
 					}
 				}
 				current = filepath.Dir(current)
+				continue
+			}
+			if len(missingTail) > 0 {
+				missingTail = append(missingTail, part)
 				continue
 			}
 			cand := filepath.Join(current, part)
 			info, statErr := os.Lstat(cand)
 			if statErr != nil {
 				if isSymlinkLoopErr(statErr) {
-					return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+					return walkResult{}, fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
 				}
 				if failOnDanglingSymlink && !errors.Is(statErr, os.ErrNotExist) {
-					return "", fmt.Errorf("inspect %s: %w", cand, statErr)
+					return walkResult{}, fmt.Errorf("inspect %s: %w", cand, statErr)
 				}
-				current = cand
+				missingTail = append(missingTail, part)
 				continue
 			}
 			if !isInfoSymlinkOrJunction(info) {
 				if failOnDanglingSymlink && !info.IsDir() {
-					return "", fmt.Errorf("parent path is not a directory: %s", cand)
+					return walkResult{}, fmt.Errorf("parent path is not a directory: %s", cand)
 				}
 				current = cand
 				continue
@@ -513,33 +533,38 @@ func resolvePathStrictCycles(targetPath string, failOnDanglingSymlink bool) (str
 			key := normalizePathKey(cand)
 			if cached, exists := seen[key]; exists {
 				if cached == nil {
-					return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+					return walkResult{}, fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
 				}
-				current = *cached
+				current = cached.base
+				if len(cached.missing) > 0 {
+					missingTail = append(missingTail[:0], cached.missing...)
+				} else {
+					missingTail = nil
+				}
 				continue
 			}
 
 			hops++
 			if hops > maxSymlinkHops {
-				return "", fmt.Errorf("%w: too many levels of symbolic links while resolving %s", ErrSymlinkLoop, targetPath)
+				return walkResult{}, fmt.Errorf("%w: too many levels of symbolic links while resolving %s", ErrSymlinkLoop, targetPath)
 			}
 
 			seen[key] = nil
 			linkTarget, readErr := os.Readlink(cand)
 			if readErr != nil {
 				if isSymlinkLoopErr(readErr) {
-					return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+					return walkResult{}, fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
 				}
 				if failOnDanglingSymlink {
 					candInfo, candErr := os.Stat(cand)
 					if candErr != nil {
-						return "", fmt.Errorf("symlink ancestor %s cannot be resolved: %w", cand, candErr)
+						return walkResult{}, fmt.Errorf("symlink ancestor %s cannot be resolved: %w", cand, candErr)
 					}
 					if !candInfo.IsDir() {
-						return "", fmt.Errorf("parent path is not a directory: %s", cand)
+						return walkResult{}, fmt.Errorf("parent path is not a directory: %s", cand)
 					}
 				}
-				resolvedCand := cand
+				resolvedCand := walkResult{base: cand}
 				seen[key] = &resolvedCand
 				current = cand
 				continue
@@ -550,34 +575,43 @@ func resolvePathStrictCycles(targetPath string, failOnDanglingSymlink bool) (str
 
 			resolvedTarget, walkErr := walk(nextBase, nextParts)
 			if walkErr != nil {
-				return "", walkErr
+				return walkResult{}, walkErr
 			}
 			if failOnDanglingSymlink {
 				candInfo, candErr := os.Stat(cand)
 				if candErr != nil {
 					if isSymlinkLoopErr(candErr) {
-						return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+						return walkResult{}, fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
 					}
-					return "", fmt.Errorf("symlink ancestor %s cannot be resolved: %w", cand, candErr)
+					return walkResult{}, fmt.Errorf("symlink ancestor %s cannot be resolved: %w", cand, candErr)
 				}
 				if !candInfo.IsDir() {
-					return "", fmt.Errorf("parent path is not a directory: %s", cand)
+					return walkResult{}, fmt.Errorf("parent path is not a directory: %s", cand)
 				}
-				targetInfo, targetErr := os.Stat(resolvedTarget)
+				if len(resolvedTarget.missing) > 0 {
+					missingPath := joinCleanBaseAndTail(resolvedTarget.base, resolvedTarget.missing)
+					return walkResult{}, fmt.Errorf("symlink ancestor %s cannot be resolved: %w", cand, &os.PathError{Op: "stat", Path: missingPath, Err: os.ErrNotExist})
+				}
+				targetInfo, targetErr := os.Stat(resolvedTarget.base)
 				if targetErr != nil {
 					if isSymlinkLoopErr(targetErr) {
-						return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+						return walkResult{}, fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
 					}
-					return "", fmt.Errorf("symlink ancestor %s cannot be resolved: %w", cand, targetErr)
+					return walkResult{}, fmt.Errorf("symlink ancestor %s cannot be resolved: %w", cand, targetErr)
 				}
 				if !targetInfo.IsDir() {
-					return "", fmt.Errorf("parent path is not a directory: %s", resolvedTarget)
+					return walkResult{}, fmt.Errorf("parent path is not a directory: %s", resolvedTarget.base)
 				}
 			}
-			seen[key] = &resolvedTarget
-			current = resolvedTarget
+			cachedTarget := walkResult{
+				base:    resolvedTarget.base,
+				missing: append([]string(nil), resolvedTarget.missing...),
+			}
+			seen[key] = &cachedTarget
+			current = resolvedTarget.base
+			missingTail = resolvedTarget.missing
 		}
-		return current, nil
+		return walkResult{base: current, missing: missingTail}, nil
 	}
 
 	var startBase string
@@ -601,7 +635,41 @@ func resolvePathStrictCycles(targetPath string, failOnDanglingSymlink bool) (str
 	if err != nil {
 		return "", err
 	}
-	return canonicalizeExistingPrefix(resolved), nil
+	canonicalBase := canonicalizeExistingPrefix(resolved.base)
+	return joinCleanBaseAndTail(canonicalBase, resolved.missing), nil
+}
+
+// joinCleanBaseAndTail materializes base + clean non-empty path segments in a
+// single linear pass, delegating only the base+first boundary to filepath.Join
+// so POSIX roots and Windows drive/UNC/extended prefixes keep exact semantics.
+func joinCleanBaseAndTail(base string, tail []string) string {
+	if len(tail) == 0 {
+		if base == "" {
+			return ""
+		}
+		return filepath.Clean(base)
+	}
+	var first string
+	if base == "" {
+		first = tail[0]
+	} else {
+		first = filepath.Join(base, tail[0])
+	}
+	if len(tail) == 1 {
+		return first
+	}
+	totalLen := len(first)
+	for _, seg := range tail[1:] {
+		totalLen += 1 + len(seg)
+	}
+	var b strings.Builder
+	b.Grow(totalLen)
+	b.WriteString(first)
+	for _, seg := range tail[1:] {
+		b.WriteByte(os.PathSeparator)
+		b.WriteString(seg)
+	}
+	return b.String()
 }
 
 // canonicalizeExistingPrefix expands OS-level path aliases (such as Windows 8.3
@@ -614,24 +682,33 @@ func canonicalizeExistingPrefix(p string) string {
 	if real, err := filepath.EvalSymlinks(clean); err == nil {
 		return filepath.Clean(real)
 	}
-	cur := clean
-	var tail []string
-	for {
-		dir := filepath.Dir(cur)
-		if dir == cur {
-			return clean
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = dir
-		if real, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := make([]string, 0, 1+len(tail))
-			parts = append(parts, filepath.Clean(real))
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			return filepath.Join(parts...)
+	anchor, segs := splitAnchorAndPartsOS(clean)
+	if len(segs) == 0 {
+		return clean
+	}
+
+	lo := 0
+	if anchor == "" {
+		lo = 1
+	}
+	hi := len(segs) - 1
+	bestK := -1
+	var bestReal string
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		prefix := joinCleanBaseAndTail(anchor, segs[:mid])
+		if real, err := filepath.EvalSymlinks(prefix); err == nil {
+			bestK = mid
+			bestReal = filepath.Clean(real)
+			lo = mid + 1
+		} else {
+			hi = mid - 1
 		}
 	}
+	if bestK < 0 {
+		return clean
+	}
+	return joinCleanBaseAndTail(bestReal, segs[bestK:])
 }
 
 func extractRelPartsAgainstBase(rawTarget, base string) ([]string, bool) {

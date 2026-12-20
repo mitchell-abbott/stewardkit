@@ -5,7 +5,7 @@ tailored: true
 domain: documentation
 stewardkit_version: "1.2.1"
 stack_manifest_hash: "ab750d9e5b84749e1c3d9135d06debf625cdcb4a9109e25f4cd42a63ceb73bec"
-rules_hash: "366be8aee2384cc01fa6c454442af2e411c6f9ebc556a4302f8dfc12336847cd"
+rules_hash: "21b260ba65f108953f3a1a1a406e965882416654caab5e103efa940b45c175a8"
 generated_at: "2026-12-18T02:43:00Z"
 ---
 
