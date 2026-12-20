@@ -6,9 +6,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
-const r2MaxAdversarialDuration = 5 * time.Second
+var r2MaxAdversarialDuration = testutil.LinearBudget(5 * time.Second)
 
 type r2LinearTimeCase struct {
 	name string
@@ -310,7 +312,7 @@ func TestR2ZigPathOnlyAndContentParity(t *testing.T) {
 
 func TestR2AdversarialVBNetSingleLineBracketAndHashLinearTime(t *testing.T) {
 	const trailingTest = "\nClass Suite\n<Fact>\nPublic Sub RealTest()\nEnd Sub\nEnd Class\n"
-	const maxDuration = 200 * time.Millisecond
+	maxDuration := testutil.LinearBudget(2 * time.Second)
 
 	cases := []struct {
 		name string

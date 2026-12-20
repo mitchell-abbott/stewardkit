@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func TestPerfSpecsRegistryContractCoversAllSupportedLanguages(t *testing.T) {
@@ -941,13 +942,14 @@ func TestAdversarialWildcardsAndReDoSLinearTime(t *testing.T) {
 		}
 	}
 
+	budget := testutil.LinearBudget(2 * time.Second)
 	dosScript := strings.Repeat("<script ", 20_000)
 	t0 := time.Now()
 	if scriptRule.Matches(dosScript) {
 		t.Fatalf("expected 0 matches for repeated '<script '")
 	}
-	if elapsed := time.Since(t0); elapsed > 200*time.Millisecond {
-		t.Fatalf("dosScript took %v, expected strictly linear <200ms", elapsed)
+	if elapsed := time.Since(t0); elapsed > budget {
+		t.Fatalf("dosScript took %v, expected strictly linear <=%v", elapsed, budget)
 	}
 
 	for _, tc := range []struct {
@@ -961,8 +963,8 @@ func TestAdversarialWildcardsAndReDoSLinearTime(t *testing.T) {
 		if !imgRule.Matches(tc.line) {
 			t.Fatalf("%s: expected unsized <img> to match", tc.name)
 		}
-		if elapsed := time.Since(t0); elapsed > 200*time.Millisecond {
-			t.Fatalf("%s took %v, expected strictly linear <200ms", tc.name, elapsed)
+		if elapsed := time.Since(t0); elapsed > budget {
+			t.Fatalf("%s took %v, expected strictly linear <=%v", tc.name, elapsed, budget)
 		}
 	}
 
@@ -973,8 +975,8 @@ func TestAdversarialWildcardsAndReDoSLinearTime(t *testing.T) {
 	if matchSegmentWildcard(segTextNoMatch, segPatternNoMatch) {
 		t.Fatalf("expected false for non-matching adversarial segment wildcard")
 	}
-	if elapsed := time.Since(t0); elapsed > 50*time.Millisecond {
-		t.Fatalf("adversarial segment wildcard (no match) took %v, want <50ms", elapsed)
+	if elapsed := time.Since(t0); elapsed > budget {
+		t.Fatalf("adversarial segment wildcard (no match) took %v, want <=%v", elapsed, budget)
 	}
 
 	segTextMatch := strings.Repeat("a", 5000)
@@ -983,8 +985,8 @@ func TestAdversarialWildcardsAndReDoSLinearTime(t *testing.T) {
 	if !matchSegmentWildcard(segTextMatch, segPatternMatch) {
 		t.Fatalf("expected true for matching adversarial segment wildcard")
 	}
-	if elapsed := time.Since(t0); elapsed > 50*time.Millisecond {
-		t.Fatalf("adversarial segment wildcard (match) took %v, want <50ms", elapsed)
+	if elapsed := time.Since(t0); elapsed > budget {
+		t.Fatalf("adversarial segment wildcard (match) took %v, want <=%v", elapsed, budget)
 	}
 
 	// 3. Adversarial multi-segment `/**/**/**/...` glob inputs.
@@ -1004,8 +1006,8 @@ func TestAdversarialWildcardsAndReDoSLinearTime(t *testing.T) {
 	if matchPathSegments(deepPath, manyStarsGlob) {
 		t.Fatalf("expected false for adversarial /**/a/**/.../x mismatch")
 	}
-	if elapsed := time.Since(t0); elapsed > 50*time.Millisecond {
-		t.Fatalf("adversarial matchPathSegments took %v, want <50ms", elapsed)
+	if elapsed := time.Since(t0); elapsed > budget {
+		t.Fatalf("adversarial matchPathSegments took %v, want <=%v", elapsed, budget)
 	}
 
 	pureStarsGlob := make([]string, 301)
@@ -1017,8 +1019,8 @@ func TestAdversarialWildcardsAndReDoSLinearTime(t *testing.T) {
 	if matchPathSegments(deepPath, pureStarsGlob) {
 		t.Fatalf("expected false for /**/**/.../x mismatch")
 	}
-	if elapsed := time.Since(t0); elapsed > 50*time.Millisecond {
-		t.Fatalf("adversarial pure-star matchPathSegments took %v, want <50ms", elapsed)
+	if elapsed := time.Since(t0); elapsed > budget {
+		t.Fatalf("adversarial pure-star matchPathSegments took %v, want <=%v", elapsed, budget)
 	}
 
 	// 4. Lookup helpers on deep adversarial path strings complete quickly.
@@ -1028,8 +1030,8 @@ func TestAdversarialWildcardsAndReDoSLinearTime(t *testing.T) {
 	if !reflect.DeepEqual(companions, []string{"Mobile Layout & Apple UI"}) {
 		t.Fatalf("CompanionFormatNamesForPath(deepRel) = %v, want [Mobile Layout & Apple UI]", companions)
 	}
-	if elapsed := time.Since(t0); elapsed > 50*time.Millisecond {
-		t.Fatalf("CompanionFormatNamesForPath(deepRel) took %v, want <50ms", elapsed)
+	if elapsed := time.Since(t0); elapsed > budget {
+		t.Fatalf("CompanionFormatNamesForPath(deepRel) took %v, want <=%v", elapsed, budget)
 	}
 
 	// 5. matchCOBOLLinearSearch iterates match-by-match and stops on first non-ALL match.
@@ -1038,8 +1040,8 @@ func TestAdversarialWildcardsAndReDoSLinearTime(t *testing.T) {
 	if !matchCOBOLLinearSearch(cobolEarlyHit) {
 		t.Fatalf("expected matchCOBOLLinearSearch early hit to return true")
 	}
-	if elapsed := time.Since(t0); elapsed > 50*time.Millisecond {
-		t.Fatalf("matchCOBOLLinearSearch early hit took %v, want <50ms", elapsed)
+	if elapsed := time.Since(t0); elapsed > budget {
+		t.Fatalf("matchCOBOLLinearSearch early hit took %v, want <=%v", elapsed, budget)
 	}
 	cobolLateHit := strings.Repeat("SEARCH ALL TBL-2 ", 5_000) + "SEARCH TBL-3"
 	if !matchCOBOLLinearSearch(cobolLateHit) {

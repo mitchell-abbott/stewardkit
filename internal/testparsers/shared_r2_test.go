@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func TestSharedR2ReadTestFileInRoot(t *testing.T) {
@@ -487,7 +488,7 @@ func TestSharedR2DelimTable(t *testing.T) {
 			t.Fatalf("unclosed '(' at %d returned %d, want %d", i, got, n)
 		}
 	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
+	if elapsed := time.Since(start); elapsed > testutil.LinearBudget(2*time.Second) {
 		t.Errorf("100k unclosed '(' took %v, expected linear time", elapsed)
 	}
 
@@ -503,13 +504,13 @@ func TestSharedR2DelimTable(t *testing.T) {
 			t.Fatalf("unclosed '<' at %d returned %d, want -1", i, got)
 		}
 	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
+	if elapsed := time.Since(start); elapsed > testutil.LinearBudget(2*time.Second) {
 		t.Errorf("100k unclosed '<' took %v, expected linear time", elapsed)
 	}
 }
 
 func TestSharedR2CFamilyLinearTimeAndNoStackOverflow(t *testing.T) {
-	const budget = 5 * time.Second
+	budget := testutil.LinearBudget(5 * time.Second)
 
 	// 1. 100,000 '#' in Swift mode (failed homogeneous hash run memoization).
 	t.Run("swift_100k_hashes", func(t *testing.T) {

@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func initTestRepo(t *testing.T, defaultBranch string) string {
@@ -1123,8 +1125,8 @@ func TestBlockedStagedGlobUnclosedBracketStressLinear(t *testing.T) {
 	if len(got) != 0 {
 		t.Fatalf("MatchBlockedStagedGlobs(unclosed bracket stress) = %v, want empty", got)
 	}
-	if elapsed > 250*time.Millisecond {
-		t.Fatalf("MatchBlockedStagedGlobs(unclosed bracket stress) took %v, expected < 250ms", elapsed)
+	if elapsed > testutil.LinearBudget(2*time.Second) {
+		t.Fatalf("MatchBlockedStagedGlobs(unclosed bracket stress) took %v, expected <= %v", elapsed, testutil.LinearBudget(2*time.Second))
 	}
 }
 

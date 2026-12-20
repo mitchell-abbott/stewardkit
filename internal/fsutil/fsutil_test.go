@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func TestIsSymlinkOrJunction(t *testing.T) {
@@ -477,8 +479,8 @@ func TestResolvePathStrictCycles(t *testing.T) {
 		if got != want {
 			t.Fatalf("ResolvePathStrictCycles(deep 50k path) mismatch: got len %d, want len %d", len(got), len(want))
 		}
-		if elapsed >= 2*time.Second {
-			t.Fatalf("ResolvePathStrictCycles(deep 50k path) took %v, want < 2s", elapsed)
+		if elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("ResolvePathStrictCycles(deep 50k path) took %v, want <= %v", elapsed, testutil.LinearBudget(2*time.Second))
 		}
 
 		// Climb partway back with ".." inside the non-existent tail.
@@ -494,8 +496,8 @@ func TestResolvePathStrictCycles(t *testing.T) {
 		if gotPartway != wantPartway {
 			t.Fatalf("ResolvePathStrictCycles(deep partway dotdot) mismatch: got len %d, want len %d", len(gotPartway), len(wantPartway))
 		}
-		if elapsed >= 2*time.Second {
-			t.Fatalf("ResolvePathStrictCycles(deep partway dotdot) took %v, want < 2s", elapsed)
+		if elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("ResolvePathStrictCycles(deep partway dotdot) took %v, want <= %v", elapsed, testutil.LinearBudget(2*time.Second))
 		}
 
 		// Deep non-existent tail after an existing regular file (ENOTDIR / path-not-found).
@@ -514,8 +516,8 @@ func TestResolvePathStrictCycles(t *testing.T) {
 		if gotUnderFile != wantUnderFile {
 			t.Fatalf("ResolvePathStrictCycles(deep under regular file) mismatch: got len %d, want len %d", len(gotUnderFile), len(wantUnderFile))
 		}
-		if elapsed >= 2*time.Second {
-			t.Fatalf("ResolvePathStrictCycles(deep under regular file) took %v, want < 2s", elapsed)
+		if elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("ResolvePathStrictCycles(deep under regular file) took %v, want <= %v", elapsed, testutil.LinearBudget(2*time.Second))
 		}
 	})
 
@@ -580,8 +582,8 @@ func TestResolvePathStrictCycles(t *testing.T) {
 		if gotSym != wantSym {
 			t.Fatalf("ResolvePathStrictCycles(deep climb to dir_link) = %q, want %q", gotSym, wantSym)
 		}
-		if elapsed >= 2*time.Second {
-			t.Fatalf("ResolvePathStrictCycles(deep climb to dir_link) took %v, want < 2s", elapsed)
+		if elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("ResolvePathStrictCycles(deep climb to dir_link) took %v, want <= %v", elapsed, testutil.LinearBudget(2*time.Second))
 		}
 
 		// Climb all the way out of 50k missing segments back to tmp, then into loop_a (must detect cycle).
@@ -592,8 +594,8 @@ func TestResolvePathStrictCycles(t *testing.T) {
 		if !errors.Is(err, ErrSymlinkLoop) {
 			t.Fatalf("ResolvePathStrictCycles(deep climb to loop_a) err = %v, want ErrSymlinkLoop", err)
 		}
-		if elapsed >= 2*time.Second {
-			t.Fatalf("ResolvePathStrictCycles(deep climb to loop_a) took %v, want < 2s", elapsed)
+		if elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("ResolvePathStrictCycles(deep climb to loop_a) took %v, want <= %v", elapsed, testutil.LinearBudget(2*time.Second))
 		}
 
 		// Traverse dir_link first, descend 50k missing segments, then climb 50,001 levels (must pop nested from target).
@@ -607,8 +609,8 @@ func TestResolvePathStrictCycles(t *testing.T) {
 		if gotThrough != wantSym {
 			t.Fatalf("ResolvePathStrictCycles(dir_link + deep + dotdot) = %q, want %q", gotThrough, wantSym)
 		}
-		if elapsed >= 2*time.Second {
-			t.Fatalf("ResolvePathStrictCycles(dir_link + deep + dotdot) took %v, want < 2s", elapsed)
+		if elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("ResolvePathStrictCycles(dir_link + deep + dotdot) took %v, want <= %v", elapsed, testutil.LinearBudget(2*time.Second))
 		}
 
 		// Dangling symlink whose target has missing segments: popping past them must still hit loop_a,
@@ -698,8 +700,8 @@ func TestCanonicalizeExistingPrefix(t *testing.T) {
 		if got != want {
 			t.Fatalf("canonicalizeExistingPrefix(deep 50k) mismatch: got len %d, want len %d", len(got), len(want))
 		}
-		if elapsed >= 2*time.Second {
-			t.Fatalf("canonicalizeExistingPrefix(deep 50k) took %v, want < 2s", elapsed)
+		if elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("canonicalizeExistingPrefix(deep 50k) took %v, want <= %v", elapsed, testutil.LinearBudget(2*time.Second))
 		}
 	})
 }
@@ -1116,8 +1118,8 @@ func TestResolveDirStrictCycles(t *testing.T) {
 		if gotDeep != wantDeep {
 			t.Fatalf("ResolveDirStrictCycles(deep 50k path) mismatch: got len %d, want len %d", len(gotDeep), len(wantDeep))
 		}
-		if elapsed >= 2*time.Second {
-			t.Fatalf("ResolveDirStrictCycles(deep 50k path) took %v, want < 2s", elapsed)
+		if elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("ResolveDirStrictCycles(deep 50k path) took %v, want <= %v", elapsed, testutil.LinearBudget(2*time.Second))
 		}
 
 		start = time.Now()
@@ -1126,8 +1128,8 @@ func TestResolveDirStrictCycles(t *testing.T) {
 		if !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("ResolveDirStrictCycles(deep 50k + dotdot) err = %v, want os.ErrNotExist", err)
 		}
-		if elapsed >= 2*time.Second {
-			t.Fatalf("ResolveDirStrictCycles(deep 50k + dotdot) took %v, want < 2s", elapsed)
+		if elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("ResolveDirStrictCycles(deep 50k + dotdot) took %v, want <= %v", elapsed, testutil.LinearBudget(2*time.Second))
 		}
 	})
 

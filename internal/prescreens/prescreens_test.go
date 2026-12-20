@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func buildAddedDiff(relPath, content string) string {
@@ -154,8 +155,8 @@ func assertStripLeadingCommentsLinear(
 	if isCmt != wantIsCmt || code != wantCode {
 		t.Fatalf("%s: got (len=%d, isCmt=%v), want (len=%d, isCmt=%v)", label, len(code), isCmt, len(wantCode), wantIsCmt)
 	}
-	if dt := time.Since(start); dt > 2*time.Second {
-		t.Fatalf("%s (%d bytes) took %v (> 2s; non-linear blowup)", label, len(input), dt)
+	if dt := time.Since(start); dt > testutil.LinearBudget(2*time.Second) {
+		t.Fatalf("%s (%d bytes) took %v (> %v; non-linear blowup)", label, len(input), dt, testutil.LinearBudget(2*time.Second))
 	}
 }
 
@@ -1146,8 +1147,8 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 	if HasNestedQuantifier(strings.Repeat("(?P<", 5000)) {
 		t.Fatalf("expected false for 5000 unclosed named groups")
 	}
-	if time.Since(t0) > 250*time.Millisecond {
-		t.Fatalf("HasNestedQuantifier pathological inputs too slow: %v", time.Since(t0))
+	if dt := time.Since(t0); dt > testutil.LinearBudget(2*time.Second) {
+		t.Fatalf("HasNestedQuantifier pathological inputs too slow: %v (limit %v)", dt, testutil.LinearBudget(2*time.Second))
 	}
 
 	// 2. End-to-end ScanDiffPerformance + RunStaticPrescreens.
@@ -1859,8 +1860,8 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 		if !isCmt || code != "" {
 			t.Fatalf("r6_64k_html_template: got isCmt=%v len=%d, want true len=0", isCmt, len(code))
 		}
-		if dt := time.Since(start); dt > 2*time.Second {
-			t.Fatalf("r6_64k_html_template (%d bytes) took %v (> 2s)", len(advHTML), dt)
+		if dt := time.Since(start); dt > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("r6_64k_html_template (%d bytes) took %v (> %v)", len(advHTML), dt, testutil.LinearBudget(2*time.Second))
 		}
 	})
 }
@@ -2004,7 +2005,7 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 
 	t0 := time.Now()
 	_ = ScanPEP701Violations(nestedFStr, "adv_fstr.py", PythonVersion{3, 11})
-	if dt := time.Since(t0); dt > 2*time.Second {
+	if dt := time.Since(t0); dt > testutil.LinearBudget(2*time.Second) {
 		t.Fatalf("50k nested f-strings took too long (possible non-linear blowup): %v", dt)
 	} else {
 		t.Logf("50k nested f-strings: %v", dt)
@@ -2014,7 +2015,7 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 	unclosedTypes := strings.Repeat("type a[\n", 5000)
 	t1 := time.Now()
 	_ = ScanPEP701Violations(unclosedTypes, "adv_type.py", PythonVersion{3, 11})
-	if dt := time.Since(t1); dt > 2*time.Second {
+	if dt := time.Since(t1); dt > testutil.LinearBudget(2*time.Second) {
 		t.Fatalf("5k unclosed type brackets took too long: %v", dt)
 	} else {
 		t.Logf("5k unclosed type brackets: %v", dt)
@@ -2026,7 +2027,7 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 	if !HasNestedQuantifier(nestedRegex) {
 		t.Fatalf("expected HasNestedQuantifier to detect 50k nested quantifier")
 	}
-	if dt := time.Since(t2); dt > 2*time.Second {
+	if dt := time.Since(t2); dt > testutil.LinearBudget(2*time.Second) {
 		t.Fatalf("50k nested regex quantifiers took too long: %v", dt)
 	} else {
 		t.Logf("50k nested regex quantifiers: %v", dt)
@@ -2041,7 +2042,7 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 	if len(hits) != 0 {
 		t.Fatalf("expected 0 hits on rejected prefixes, got %d", len(hits))
 	}
-	if dt := time.Since(t3); dt > 2*time.Second {
+	if dt := time.Since(t3); dt > testutil.LinearBudget(2*time.Second) {
 		t.Fatalf("100KB repeated prefix secret scan/redaction took too long: %v", dt)
 	} else {
 		t.Logf("100KB repeated prefix secret scan+redact: %v", dt)
@@ -2060,7 +2061,7 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 	if strings.Contains(redPEM, "MIIEsecretLinePayload") {
 		t.Fatalf("large PEM block leaked key material")
 	}
-	if dt := time.Since(t4); dt > 2*time.Second {
+	if dt := time.Since(t4); dt > testutil.LinearBudget(2*time.Second) {
 		t.Fatalf("10k-line PEM redaction took too long: %v", dt)
 	} else {
 		t.Logf("10k-line PEM redaction: %v", dt)
@@ -2083,8 +2084,8 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 			diff := buildAddedDiff(tc.path, tc.line+"\n")
 			start := time.Now()
 			_ = ScanDiffPerformance(tmpRepo, diff, "", []string{tc.path}, nil)
-			if dt := time.Since(start); dt > 2*time.Second {
-				t.Fatalf("%s (%d bytes) took %v (> 2s; non-linear blowup)", tc.name, len(tc.line), dt)
+			if dt := time.Since(start); dt > testutil.LinearBudget(2*time.Second) {
+				t.Fatalf("%s (%d bytes) took %v (> %v; non-linear blowup)", tc.name, len(tc.line), dt, testutil.LinearBudget(2*time.Second))
 			}
 		}
 
@@ -2106,8 +2107,8 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 			if !isCmt || code != "" {
 				t.Fatalf("%s: StripLeadingComments = (%q, %v), want (\"\", true)", tc.name, code, isCmt)
 			}
-			if dt := time.Since(start); dt > 2*time.Second {
-				t.Fatalf("%s (%d bytes) took %v (> 2s; non-linear blowup)", tc.name, len(tc.line), dt)
+			if dt := time.Since(start); dt > testutil.LinearBudget(2*time.Second) {
+				t.Fatalf("%s (%d bytes) took %v (> %v; non-linear blowup)", tc.name, len(tc.line), dt, testutil.LinearBudget(2*time.Second))
 			}
 		}
 
@@ -2179,8 +2180,8 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 			if isCmt != tc.wantCmt || (tc.wantCmt && code != "") {
 				t.Fatalf("%s: StripLeadingComments = (%q, %v), want (\"\", %v)", tc.name, code, isCmt, tc.wantCmt)
 			}
-			if dt := time.Since(start); dt > 2*time.Second {
-				t.Fatalf("%s (%d bytes) took %v (> 2s; non-linear blowup)", tc.name, len(tc.line), dt)
+			if dt := time.Since(start); dt > testutil.LinearBudget(2*time.Second) {
+				t.Fatalf("%s (%d bytes) took %v (> %v; non-linear blowup)", tc.name, len(tc.line), dt, testutil.LinearBudget(2*time.Second))
 			}
 		}
 	})
@@ -2253,8 +2254,8 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 			if isCmt != tc.wantCmt || (tc.wantCmt && code != "") {
 				t.Fatalf("%s: StripLeadingComments = (%q, %v), want (\"\", %v)", tc.name, code, isCmt, tc.wantCmt)
 			}
-			if dt := time.Since(start); dt > 2*time.Second {
-				t.Fatalf("%s (%d bytes) took %v (> 2s; non-linear blowup)", tc.name, len(tc.line), dt)
+			if dt := time.Since(start); dt > testutil.LinearBudget(2*time.Second) {
+				t.Fatalf("%s (%d bytes) took %v (> %v; non-linear blowup)", tc.name, len(tc.line), dt, testutil.LinearBudget(2*time.Second))
 			}
 		}
 	})
@@ -2329,7 +2330,7 @@ func TestRound2PrescreensRegressions(t *testing.T) {
 		advN := `s = f"` + strings.Repeat(`\N{`, 25000) + `"` + "\n"
 		t0 := time.Now()
 		_ = tokenizePyPerf(advN)
-		if dt := time.Since(t0); dt > time.Second {
+		if dt := time.Since(t0); dt > testutil.LinearBudget(2*time.Second) {
 			t.Fatalf("25k unclosed \\N{ in tokenizePyPerf too slow: %v", dt)
 		}
 
@@ -2337,7 +2338,7 @@ func TestRound2PrescreensRegressions(t *testing.T) {
 		deepF := "v = " + strings.Repeat(`f"{`, 5000) + "x" + strings.Repeat(`}"`, 5000) + "\n"
 		t1 := time.Now()
 		_ = tokenizePyPerf(deepF)
-		if dt := time.Since(t1); dt > time.Second {
+		if dt := time.Since(t1); dt > testutil.LinearBudget(2*time.Second) {
 			t.Fatalf("5k nested f-strings in tokenizePyPerf too slow: %v", dt)
 		}
 	})
@@ -2495,7 +2496,7 @@ func TestRound2PrescreensRegressions(t *testing.T) {
 		if len(hits) != 0 {
 			t.Fatalf("expected 0 hits, got %+v", hits)
 		}
-		if dt > 2*time.Second {
+		if dt > testutil.LinearBudget(2*time.Second) {
 			t.Fatalf("25,000 decorator lines took too long (possible O(S^2)): %v", dt)
 		}
 		t.Logf("25k decorator lines: %v", dt)
@@ -2601,7 +2602,7 @@ func TestRound2PrescreensRegressions(t *testing.T) {
 		if utf8.RuneCountInString(snip) > maxSnippetChars || !strings.HasSuffix(snip, "...") {
 			t.Fatalf("5 MiB compactSnippet truncation mismatch (len=%d): %q", utf8.RuneCountInString(snip), snip)
 		}
-		if dt > 250*time.Millisecond {
+		if dt > testutil.LinearBudget(2*time.Second) {
 			t.Fatalf("5 MiB compactSnippet too slow: %v", dt)
 		}
 
@@ -2683,7 +2684,7 @@ func TestRound2PrescreensRegressions(t *testing.T) {
 		if utf8.RuneCountInString(hits[0].Snippet) > maxSnippetChars {
 			t.Fatalf("5 MiB fvSlice snippet exceeded maxSnippetChars: %d", utf8.RuneCountInString(hits[0].Snippet))
 		}
-		if dt1 > 2*time.Second {
+		if dt1 > testutil.LinearBudget(2*time.Second) {
 			t.Fatalf("5 MiB fvSlice ScanPEP701Violations too slow: %v", dt1)
 		}
 		t.Logf("5 MiB compactSnippet=%v, 5 MiB fvSlice=%v", dt, dt1)

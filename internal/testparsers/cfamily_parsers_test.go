@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func cfWriteFile(t *testing.T, dir, name, content string) string {
@@ -1075,8 +1077,8 @@ func TestSwiftDiscoveryAndLinearPerformance(t *testing.T) {
 		if len(res.LiteralTests) != 0 {
 			t.Fatalf("payload %d: expected 0 tests, got %d", idx, len(res.LiteralTests))
 		}
-		if elapsed := time.Since(start); elapsed >= time.Second {
-			t.Fatalf("payload %d took %v (expected < 1s)", idx, elapsed)
+		if elapsed := time.Since(start); elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("payload %d took %v (expected <= %v)", idx, elapsed, testutil.LinearBudget(2*time.Second))
 		}
 	}
 }

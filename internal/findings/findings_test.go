@@ -21,6 +21,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func strPtr(s string) *string { return &s }
@@ -399,8 +400,8 @@ func TestFindingsRecordAndDropSingleFilePreservesDroppedAndEscapesGFM(t *testing
 	if len(m) != 2 {
 		t.Fatalf("h2RE did not match longH2")
 	}
-	if elapsed > 3*time.Second {
-		t.Fatalf("h2RE took %v (expected < 3s)", elapsed)
+	if elapsed > testutil.LinearBudget(3*time.Second) {
+		t.Fatalf("h2RE took %v (expected <= %v)", elapsed, testutil.LinearBudget(3*time.Second))
 	}
 	if h2RE.MatchString("##    ") {
 		t.Fatalf("h2RE must not match whitespace-only heading")
@@ -678,8 +679,8 @@ func TestFindingsCompleteAndArchiveSingleFileWithKeepRecent(t *testing.T) {
 	if !reflect.DeepEqual(reconcileArchiveRow(wideRows[0], wideSrc, wideDst, nil), wideRows[0]) {
 		t.Fatalf("direct reconcileArchiveRow mismatch")
 	}
-	if elapsed := time.Since(tStart); elapsed > 5*time.Second {
-		t.Fatalf("wide reconciliation took %v (expected < 5s)", elapsed)
+	if elapsed := time.Since(tStart); elapsed > testutil.LinearBudget(5*time.Second) {
+		t.Fatalf("wide reconciliation took %v (expected <= %v)", elapsed, testutil.LinearBudget(5*time.Second))
 	}
 
 	// Positional overflow fallback and semantic/exact mapping invariants preserved.
@@ -2654,8 +2655,8 @@ func TestClearActiveBranchRowsLinearTimeManyTables(t *testing.T) {
 	if cleared != expectedCleared {
 		t.Fatalf("clearActiveBranchRows cleared = %d, want %d", cleared, expectedCleared)
 	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("clearActiveBranchRows on %d tables took %v (expected linear-time < 2s)", numTables, elapsed)
+	if elapsed > testutil.LinearBudget(2*time.Second) {
+		t.Fatalf("clearActiveBranchRows on %d tables took %v (expected linear-time <= %v)", numTables, elapsed, testutil.LinearBudget(2*time.Second))
 	}
 
 	rendered := strings.Join(out, "\n")

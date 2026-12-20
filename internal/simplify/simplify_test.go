@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func writeTestFile(t *testing.T, root, rel, content string) {
@@ -111,8 +112,8 @@ func assertBaselineStressBounded(t *testing.T, repo, label string) {
 	if err != nil {
 		t.Fatalf("Analyze(%s): %v", label, err)
 	}
-	if dt > 10*time.Second {
-		t.Fatalf("%s stress took %v (want < 10s, possible O(N^2) regression)", label, dt)
+	if dt > testutil.LinearBudget(10*time.Second) {
+		t.Fatalf("%s stress took %v (want <= %v, possible O(N^2) regression)", label, dt, testutil.LinearBudget(10*time.Second))
 	}
 	if len(rep.ComplexityHotspots) > maxFindingsPerDetector ||
 		len(rep.UnusedHelperCandidates) > maxFindingsPerDetector ||
@@ -1115,8 +1116,8 @@ func TestSimplifyAdversarialLinearTimeStress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Analyze(stress): %v", err)
 	}
-	if elapsed > 10*time.Second {
-		t.Fatalf("adversarial linear-time stress test took %v (want < 10s)", elapsed)
+	if elapsed > testutil.LinearBudget(10*time.Second) {
+		t.Fatalf("adversarial linear-time stress test took %v (want <= %v)", elapsed, testutil.LinearBudget(10*time.Second))
 	}
 	if len(rep.CloneClusters) > maxFindingsPerDetector ||
 		len(rep.ComplexityHotspots) > maxFindingsPerDetector ||
@@ -1215,8 +1216,8 @@ func TestSimplifyAdversarialLinearTimeStress(t *testing.T) {
 		t0 := time.Now()
 		stripped := stripIndentLangLines(payload)
 		dtStrip := time.Since(t0)
-		if dtStrip > 5*time.Second {
-			t.Fatalf("stripIndentLangLines took %v on 500 KiB adversarial triple-quote input (want < 5s)", dtStrip)
+		if dtStrip > testutil.LinearBudget(5*time.Second) {
+			t.Fatalf("stripIndentLangLines took %v on 500 KiB adversarial triple-quote input (want <= %v)", dtStrip, testutil.LinearBudget(5*time.Second))
 		}
 		totalTrimmedBytes := 0
 		for _, ln := range stripped {
@@ -1239,8 +1240,8 @@ func TestSimplifyAdversarialLinearTimeStress(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Analyze(r2_1): %v", err)
 		}
-		if dtAnalyze > 10*time.Second {
-			t.Fatalf("Analyze took %v on 500 KiB .py/.gd triple-quote inputs (want < 10s)", dtAnalyze)
+		if dtAnalyze > testutil.LinearBudget(10*time.Second) {
+			t.Fatalf("Analyze took %v on 500 KiB .py/.gd triple-quote inputs (want <= %v)", dtAnalyze, testutil.LinearBudget(10*time.Second))
 		}
 		if tqRep.ScannedFileCount != 2 {
 			t.Fatalf("expected both 500 KiB .py and .gd files to be scanned, got %d", tqRep.ScannedFileCount)
@@ -1278,8 +1279,8 @@ func TestSimplifyAdversarialLinearTimeStress(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Analyze(r2_2): %v", err)
 		}
-		if dt > 10*time.Second {
-			t.Fatalf("Analyze took %v on 500 KiB single-line Go/JS files (want < 10s)", dt)
+		if dt > testutil.LinearBudget(10*time.Second) {
+			t.Fatalf("Analyze took %v on 500 KiB single-line Go/JS files (want <= %v)", dt, testutil.LinearBudget(10*time.Second))
 		}
 		if len(sRep.RedundancyPatterns) != maxFindingsPerDetector {
 			t.Fatalf("expected %d capped redundancy patterns, got %d", maxFindingsPerDetector, len(sRep.RedundancyPatterns))
@@ -1621,8 +1622,8 @@ end
 			t0 := time.Now()
 			_ = extractRubyPrivateHelpers("adv/rb.rb", toks)
 			_ = scanRubyRedundancies("adv/rb.rb", toks)
-			if dt := time.Since(t0); dt > 2*time.Second {
-				t.Fatalf("%s took %v (want < 2s; possible O(N^2) classStack regression)", tc.name, dt)
+			if dt := time.Since(t0); dt > testutil.LinearBudget(2*time.Second) {
+				t.Fatalf("%s took %v (want <= %v; possible O(N^2) classStack regression)", tc.name, dt, testutil.LinearBudget(2*time.Second))
 			}
 		}
 	})
@@ -1647,8 +1648,8 @@ end
 			toks := tokenizeFile(tc.src, spec.style)
 			t0 := time.Now()
 			_ = scanKeywordRedundancies("adv/stress"+tc.ext, spec.id, toks)
-			if dt := time.Since(t0); dt > 2*time.Second {
-				t.Fatalf("%s nested-header stress took %v (want < 2s; possible O(N^2) param scan)", tc.name, dt)
+			if dt := time.Since(t0); dt > testutil.LinearBudget(2*time.Second) {
+				t.Fatalf("%s nested-header stress took %v (want <= %v; possible O(N^2) param scan)", tc.name, dt, testutil.LinearBudget(2*time.Second))
 			}
 		}
 	})
