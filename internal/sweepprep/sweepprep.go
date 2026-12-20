@@ -303,6 +303,7 @@ type SweepOptions struct {
 	DiskUsageFn       doctor.DiskUsageFunc
 	PrevSHA           *string
 	AllowProtected    bool
+	AllowDirty        bool
 	GrepPatterns      []string
 	AutoRefs          *bool
 	IncludeSkills     *bool
@@ -987,7 +988,16 @@ func runFoldedBarGateChecksWithResolvedGit(
 	if err != nil {
 		return nil, wrapCheckBarError(err)
 	}
-	figCheck := checkbar.CheckNoTestFiguresGate(repoRoot, cfg)
+	var figCheck checks.CheckResult
+	if resolvedGitIn != nil {
+		figCheck = checkbar.CheckNoTestFiguresGateWithResolvedGit(ctx, repoRoot, cfg, *resolvedGitIn)
+	} else {
+		figBase := ""
+		if protBaseRef != nil {
+			figBase = *protBaseRef
+		}
+		figCheck = checkbar.CheckNoTestFiguresGateForBase(ctx, repoRoot, cfg, figBase)
+	}
 	return []checks.CheckResult{protCheck, figCheck, specGenCheck, specFreshCheck, intentPropCheck}, nil
 }
 
@@ -1000,6 +1010,7 @@ func runPreSweepChecks(
 	dirty bool,
 	dirtyFiles []string,
 	allowProtected bool,
+	homeDir string,
 	diskUsageFn doctor.DiskUsageFunc,
 	baselineMode bool,
 	explicitBaseRef *string,
@@ -1013,6 +1024,9 @@ func runPreSweepChecks(
 		dirty,
 		dirtyFiles,
 		allowProtected,
+		false,
+		homeDir,
+		"",
 		diskUsageFn,
 		baselineMode,
 		explicitBaseRef,
@@ -1029,15 +1043,18 @@ func runPreSweepChecksWithResolvedGit(
 	dirty bool,
 	dirtyFiles []string,
 	allowProtected bool,
+	allowDirty bool,
+	homeDir string,
+	resolvedDiffBase string,
 	diskUsageFn doctor.DiskUsageFunc,
 	baselineMode bool,
 	explicitBaseRef *string,
 	resolvedGitIn *checkbar.ResolvedGitInput,
 ) ([]checks.CheckResult, error) {
-	results := make([]checks.CheckResult, 0, 11)
+	results := make([]checks.CheckResult, 0, 16)
 	results = append(results, doctor.CheckDiskSpaceWithOptions(repoRoot, cfg, nil, diskUsageFn))
 
-	syncDocChecks, err := checkbar.RunRepoSyncAndDocChecks(ctx, repoRoot, cfg, config.LoadOptions{})
+	syncDocChecks, err := checkbar.RunRepoSyncAndDocChecks(ctx, repoRoot, cfg, config.LoadOptions{HomeDir: homeDir})
 	if err != nil {
 		return nil, err
 	}
@@ -1046,8 +1063,14 @@ func runPreSweepChecksWithResolvedGit(
 	results = append(results, doctor.CheckGitHygiene(ctx, repoRoot, cfg))
 
 	var protBaseRef *string
+	gateBaseRef := effectiveBase
 	if baselineMode {
 		protBaseRef = explicitBaseRef
+		if explicitBaseRef != nil {
+			gateBaseRef = *explicitBaseRef
+		} else {
+			gateBaseRef = ""
+		}
 	} else {
 		b := effectiveBase
 		protBaseRef = &b
@@ -1058,17 +1081,67 @@ func runPreSweepChecksWithResolvedGit(
 	}
 	results = append(results, barChecks...)
 
+	if resolvedGitIn != nil {
+		results = append(results, checkbar.CheckGlobalZeroFootprintWithResolvedGit(ctx, repoRoot, cfg, *resolvedGitIn))
+	} else {
+		results = append(results, checkbar.CheckGlobalZeroFootprint(ctx, repoRoot, cfg, gateBaseRef, false))
+	}
+	results = append(results, checkbar.CheckUnconfirmedIntent(repoRoot, cfg, false))
+	if resolvedGitIn != nil {
+		results = append(results, checkbar.CheckRealCasesOnlyWithResolvedGit(ctx, repoRoot, cfg, *resolvedGitIn))
+	} else {
+		results = append(results, checkbar.CheckRealCasesOnlyProvenance(ctx, repoRoot, cfg, gateBaseRef, false))
+	}
+
+	hygDiffBase := strings.TrimSpace(resolvedDiffBase)
+	if hygDiffBase == "" && resolvedGitIn != nil {
+		hygDiffBase = strings.TrimSpace(resolvedGitIn.DiffBase)
+	}
+	hygRep, hygErr := findings.CheckFindingsHygiene(ctx, repoRoot, findings.HygieneOptions{
+		BaseRef:          gateBaseRef,
+		DiffBase:         hygDiffBase,
+		Branch:           branch,
+		RequireZeroOpen:  false,
+		RequireCompleted: false,
+		HomeDir:          homeDir,
+		Config:           cfg,
+	})
+	if hygErr != nil {
+		results = append(results, checks.CheckResult{
+			Name:   "findings_hygiene",
+			Status: checks.StatusFail,
+			Detail: prescreens.SanitizeSubprocessErrorText(hygErr.Error()),
+		})
+	} else {
+		results = append(results, hygRep.Check)
+		if hygRep.NonConvergenceCheck != nil {
+			results = append(results, *hygRep.NonConvergenceCheck)
+		}
+	}
+
 	if !dirty {
 		results = append(results, checks.CheckResult{
 			Name:   "working_tree",
 			Status: checks.StatusPass,
 			Detail: "working tree is clean",
 		})
-	} else {
+	} else if baselineMode {
 		results = append(results, checks.CheckResult{
 			Name:   "working_tree",
 			Status: checks.StatusWarn,
 			Detail: fmt.Sprintf("%d uncommitted/untracked path(s) \u2014 checkpoint-commit before freezing review", len(dirtyFiles)),
+		})
+	} else if allowDirty {
+		results = append(results, checks.CheckResult{
+			Name:   "working_tree",
+			Status: checks.StatusWarn,
+			Detail: fmt.Sprintf("%d uncommitted/untracked path(s) (allowed via --allow-dirty preview; commit a checkpoint before freezing review)", len(dirtyFiles)),
+		})
+	} else {
+		results = append(results, checks.CheckResult{
+			Name:   "working_tree",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("uncommitted changes present (%d path(s)); commit a checkpoint first or pass --allow-dirty for preview", len(dirtyFiles)),
 		})
 	}
 
@@ -1090,8 +1163,8 @@ func runPreSweepChecksWithResolvedGit(
 		if branch != "HEAD" && (branch == normalizedBase || branch == cfg.Git.DefaultBranch) {
 			results = append(results, checks.CheckResult{
 				Name:   "branch_target",
-				Status: checks.StatusWarn,
-				Detail: fmt.Sprintf("currently on base/default branch '%s' \u2014 work on a feature branch", branch),
+				Status: checks.StatusFail,
+				Detail: fmt.Sprintf("on default/base branch '%s'; switch to a feature branch before sweeping", branch),
 			})
 		} else {
 			branchLabel := fmt.Sprintf("feature branch '%s'", branch)
@@ -2513,6 +2586,7 @@ func runSweepPreChecksAndTests(
 	cfg *config.Config,
 	gitState sweepGitState,
 	effectiveBase string,
+	resolvedHome string,
 	opts SweepOptions,
 	testTimeout int,
 	resolvedGitIn *checkbar.ResolvedGitInput,
@@ -2533,6 +2607,9 @@ func runSweepPreChecksAndTests(
 			gitState.dirty,
 			gitState.dirtyFiles,
 			opts.AllowProtected,
+			opts.AllowDirty,
+			resolvedHome,
+			resolveSweepDiffBase(gitState),
 			opts.DiskUsageFn,
 			false,
 			nil,
@@ -3062,6 +3139,13 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		// and scope as checkbar.CheckFoldedGitBarGates (0 extra git spawns on
 		// clean trees; at most 1 porcelain -z --untracked-files=all on dirty trees).
 		if !(caseInsensitive && repoSubpath != "") {
+			// Pass pre-computed DiffText only when the working tree is clean and
+			// zero exempt files were excluded from diffs.diffText, ensuring
+			// checkbar sees an unfiltered diff identical to diffBase..headSHA.
+			unfilteredDiff := ""
+			if !gitState.hasWorktreeChanges && len(diffs.exemptFiles) == 0 {
+				unfilteredDiff = diffs.diffText
+			}
 			resolvedGitIn = &checkbar.ResolvedGitInput{
 				GitToplevel:           gitToplevel,
 				RepoSubpath:           repoSubpath,
@@ -3072,11 +3156,12 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 				CommittedChangedPaths: diffs.committedPaths,
 				HasWorktreeChanges:    gitState.hasWorktreeChanges,
 				WorktreeChangedPaths:  nil,
+				DiffText:              unfilteredDiff,
 			}
 		}
 	}
 
-	checkList, testResult, ok, err := runSweepPreChecksAndTests(ctx, root, cfg, gitState, effectiveBase, opts, testTimeout, resolvedGitIn)
+	checkList, testResult, ok, err := runSweepPreChecksAndTests(ctx, root, cfg, gitState, effectiveBase, resolvedHome, opts, testTimeout, resolvedGitIn)
 	if err != nil {
 		return nil, err
 	}
@@ -3197,10 +3282,18 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		}
 	}
 
+	effectiveOrch := strings.ToLower(strings.TrimSpace(cfg.OrchestrationMode))
+	if effectiveOrch == "" && specialistRouting != nil {
+		effectiveOrch = strings.ToLower(strings.TrimSpace(specialistRouting.OrchestrationMode))
+	}
+	pauseRequired := specialistRouting != nil &&
+		specialistRouting.PauseRequired &&
+		effectiveOrch != "single-agent"
+
 	freezeActive := false
 	freezePath := ""
 	var freezeOpts sweepreceipt.FreezeOptions
-	if opts.Freeze && audit.ok {
+	if opts.Freeze && audit.ok && !pauseRequired {
 		freezeOpts = sweepreceipt.FreezeOptions{
 			BaseRef: effectiveBase,
 			Reason:  "sweep-prep --freeze",

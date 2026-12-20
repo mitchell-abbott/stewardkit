@@ -31,18 +31,20 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 	var (
 		baseFlag       string
 		allowProtected bool
+		staged         bool
 		noPrescreens   bool
 		common         homeJSONFlags
 	)
 
 	cmd := a.newRepoHomeCommand(
 		"check-bar [repo]",
-		"Verify Bar gates: protected_files, universal doc_readers, no_test_figures_in_docs, specialist_generated_at, repo_specialists_fresh, and intent_propagation.",
+		"Verify Bar gates: protected_files, universal doc_readers, no_test_figures_in_docs, specialist_generated_at, repo_specialists_fresh, intent_propagation, git_hygiene, global_zero_footprint, unconfirmed_intent, and real_cases_only.",
 		"check-bar",
 		&common,
 		func(cmd *cobra.Command, homeDir, repo string) error {
 			opts := checkbar.Options{
 				AllowProtected:    allowProtected,
+				StagedOnly:        staged,
 				IncludePrescreens: checkbar.Bool(!noPrescreens),
 				HomeDir:           homeDir,
 			}
@@ -147,6 +149,7 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against for protected_files, specialist_generated_at, intent_propagation, and static pre-screens (default: configured git.default_branch).")
 	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
+	cmd.Flags().BoolVar(&staged, "staged", false, "Scope diff-based Bar gates and static pre-screens strictly to staged index changes (ignoring unstaged working-tree edits).")
 	cmd.Flags().BoolVar(&noPrescreens, "no-prescreens", false, "Skip static pre-screens (secret_scan, python_compat, perf_prescreen, dedup_prescreen).")
 	common.bind(cmd.Flags(), "Output check-bar results as JSON.")
 	return cmd

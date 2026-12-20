@@ -793,7 +793,11 @@ func TestHooksCompactReminderAndHarnessInstall(t *testing.T) {
 			t.Fatalf("read merged settings: %v", err)
 		}
 		rawStr := string(raw)
-		if !strings.Contains(rawStr, `"permissions"`) || !strings.Contains(rawStr, "echo user-pre-hook") || !strings.Contains(rawStr, "stewardkit hooks guard --event PreToolUse") {
+		if !strings.Contains(rawStr, `"permissions"`) || !strings.Contains(rawStr, "echo user-pre-hook") ||
+			!strings.Contains(rawStr, "stewardkit hooks guard --event PreToolUse --format claude") ||
+			!strings.Contains(rawStr, "stewardkit hooks guard --event PostToolUse --format claude") ||
+			!strings.Contains(rawStr, "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|invoke_subagent") ||
+			!strings.Contains(rawStr, "Write|Edit|MultiEdit|NotebookEdit|Agent|Task|invoke_subagent") {
 			t.Errorf("merged settings missing user or StewardKit entries:\n%s", rawStr)
 		}
 

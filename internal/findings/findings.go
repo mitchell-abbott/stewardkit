@@ -216,6 +216,7 @@ type CompleteOptions struct {
 	Branch      *string // nil -> auto-detect current git branch
 	MergeCommit string
 	ClearActive bool
+	Force       bool
 	DryRun      bool
 	HomeDir     string
 	Now         *time.Time // nil -> time.Now().UTC()
@@ -238,12 +239,13 @@ type mdSection struct {
 }
 
 type mdTable struct {
-	headerIdx   int
-	sepIdx      int
-	endIdx      int
-	headerCells []string
-	sepCells    []string
-	rows        [][]string
+	headerIdx     int
+	sepIdx        int
+	endIdx        int
+	headerCells   []string
+	sepCells      []string
+	rows          [][]string
+	malformedRows []string
 }
 
 type findingsContext struct {
@@ -396,6 +398,21 @@ func findSections(lines []string) []mdSection {
 	return sections
 }
 
+func isNewTableHeaderAt(lines []string, rowIdx, limit int, cells []string) bool {
+	if len(cells) < 2 || rowIdx+1 >= limit {
+		return false
+	}
+	nextSep, ok := nits.SplitMDTableRow(lines[rowIdx+1])
+	return ok && len(nextSep) == len(cells) && nits.IsSeparatorRow(nextSep)
+}
+
+func formatMalformedTableRow(lineNum, expectedCols int, cells []string, rowOK bool) string {
+	if !rowOK {
+		return fmt.Sprintf("line %d: malformed table row (missing closing '|')", lineNum)
+	}
+	return fmt.Sprintf("line %d: expected %d columns, got %d", lineNum, expectedCols, len(cells))
+}
+
 func scanTablesInRange(lines []string, start, end int, firstOnly bool, match func(hdr []string) bool) []*mdTable {
 	inFencePrefix := ""
 	limit := min(end, len(lines))
@@ -424,24 +441,35 @@ func scanTablesInRange(lines []string, start, end int, firstOnly bool, match fun
 		}
 
 		rows := make([][]string, 0)
+		var malformed []string
 		rowIdx := idx + 2
 		for rowIdx < limit {
-			cells, rowOK := nits.SplitMDTableRow(lines[rowIdx])
-			if !rowOK || len(cells) != len(hdr) {
+			rawRow := lines[rowIdx]
+			cells, rowOK := nits.SplitMDTableRow(rawRow)
+			if rowOK && len(cells) == len(hdr) {
+				rows = append(rows, cells)
+				rowIdx++
+				continue
+			}
+			if !strings.HasPrefix(strings.TrimSpace(rawRow), "|") {
 				break
 			}
-			rows = append(rows, cells)
+			if rowOK && isNewTableHeaderAt(lines, rowIdx, limit, cells) {
+				break
+			}
+			malformed = append(malformed, formatMalformedTableRow(rowIdx+1, len(hdr), cells, rowOK))
 			rowIdx++
 		}
 
 		if match == nil || match(hdr) {
 			tables = append(tables, &mdTable{
-				headerIdx:   idx,
-				sepIdx:      idx + 1,
-				endIdx:      rowIdx,
-				headerCells: hdr,
-				sepCells:    sep,
-				rows:        rows,
+				headerIdx:     idx,
+				sepIdx:        idx + 1,
+				endIdx:        rowIdx,
+				headerCells:   hdr,
+				sepCells:      sep,
+				rows:          rows,
+				malformedRows: malformed,
 			})
 			if firstOnly {
 				return tables
@@ -1559,7 +1587,7 @@ func clearActiveBranchRows(lines []string) ([]string, int) {
 				triage = cleanFindingCell(r[triageCol])
 			}
 			status := cleanFindingCell(r[statusCol])
-			if classifyFindingRow(triage, status, false) == "dropped" {
+			if cat, _ := classifyFindingRow(triage, status, false); cat == "dropped" {
 				keptRows = append(keptRows, r)
 				continue
 			}
@@ -1642,6 +1670,16 @@ func CompleteBranch(ctx context.Context, repoRoot string, opts CompleteOptions) 
 	lines, createdFile, err := readExistingOrScaffold(fctx)
 	if err != nil {
 		return nil, err
+	}
+
+	if !createdFile && !opts.Force {
+		if blockers := completeBranchIntegrityBlockers(lines, fctx.storageMode, fctx.branch); len(blockers) > 0 {
+			return nil, newFindingsError(
+				"refusing to complete branch %s with unresolved findings hygiene issues (%s); resolve them or pass --force to override",
+				prescreens.RedactSecretsInText(fctx.branch),
+				strings.Join(blockers, "; "),
+			)
+		}
 	}
 
 	var (

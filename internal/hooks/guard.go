@@ -1,9 +1,7 @@
 package hooks
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"path"
@@ -47,6 +45,7 @@ var (
 		"multiedit":                  true,
 		"notebookedit":               true,
 		"write_file":                 true,
+		"write_to_file":              true,
 		"edit_file":                  true,
 		"replace_file_content":       true,
 		"multi_replace_file_content": true,
@@ -317,7 +316,7 @@ func extractFileWriteTargets(toolInput map[string]any) []string {
 	if len(toolInput) == 0 {
 		return nil
 	}
-	keys := []string{"file_path", "path", "TargetFile", "notebook_path", "AbsolutePath"}
+	keys := []string{"file_path", "path", "Path", "TargetFile", "target_file", "notebook_path", "AbsolutePath"}
 	seen := make(map[string]bool)
 	var out []string
 	addPath := func(raw string) {
@@ -3601,8 +3600,15 @@ func collectRequiredAllowOnceActions(
 	}
 
 	// Rule 6 (Hard Ban #1): Lead never edits repo files or runs mutating git/PR
-	// commands when subagents are active.
+	// commands when subagents are active. In Antigravity protojson payloads (which
+	// omit agent_type), only enforce Lead-only bans when STEWARDKIT_LEAD_CONVERSATION_ID
+	// explicitly matches conversationId so legitimate Antigravity subagents are never
+	// falsely blocked.
 	isLeadSession := strings.TrimSpace(input.AgentType) == ""
+	if input.antigravityFormat && isLeadSession {
+		leadConvID := strings.TrimSpace(lookupEnv(opts.Env, "STEWARDKIT_LEAD_CONVERSATION_ID"))
+		isLeadSession = leadConvID != "" && strings.TrimSpace(input.ConversationID) == leadConvID
+	}
 	if isLeadSession && isSubagentsActive(cfg, opts) {
 		if len(insideRepoPaths) > 0 {
 			required = append(required, requiredAllowOnce{
@@ -3654,6 +3660,9 @@ func evaluatePreToolUse(
 	caseInsensitive bool,
 ) (*GuardDecision, error) {
 	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
+	if subagentSpawnTools[toolLower] {
+		return checkPreToolUseSubagentSpawn(ctx, resolvedRoot, cfg, event, input, opts)
+	}
 	isFileWrite := fileWriteTools[toolLower]
 	isShell := shellExecTools[toolLower]
 	if !isFileWrite && !isShell {
@@ -3879,6 +3888,9 @@ func evaluatePostToolUse(
 	caseInsensitive bool,
 ) *GuardDecision {
 	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
+	if subagentSpawnTools[toolLower] {
+		return evaluatePostToolUseSubagent(resolvedRoot, cfg, input, opts)
+	}
 	if !fileWriteTools[toolLower] || resolvedRoot == "" {
 		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
 	}
@@ -3978,11 +3990,9 @@ func EvaluateGuard(
 		return nil, err
 	}
 
-	var input GuardInput
-	if len(bytes.TrimSpace(rawStdin)) > 0 {
-		if err := json.Unmarshal(rawStdin, &input); err != nil {
-			return nil, wrapHooksError(err, "invalid guard hook stdin JSON: %s", prescreens.RedactSecretsInText(err.Error()))
-		}
+	input, effectiveFormat, err := parseGuardStdinPayload(rawStdin, opts.Format)
+	if err != nil {
+		return nil, err
 	}
 
 	event := strings.TrimSpace(opts.Event)
@@ -3995,10 +4005,11 @@ func EvaluateGuard(
 
 	if opts.Config != nil && opts.Config.Mode == config.ModeExcluded {
 		return &GuardDecision{
-			OK:       true,
-			Mode:     config.ModeExcluded,
-			Event:    event,
-			Decision: GuardDecisionAllow,
+			OK:              true,
+			Mode:            config.ModeExcluded,
+			Event:           event,
+			Decision:        GuardDecisionAllow,
+			EffectiveFormat: effectiveFormat,
 		}, nil
 	}
 
@@ -4029,16 +4040,19 @@ func EvaluateGuard(
 		if err != nil {
 			if event == GuardEventPostToolUse {
 				note := fmt.Sprintf("Config validation failed (%s): %s", config.ConfigFilename, prescreens.RedactSecretsInText(err.Error()))
-				return allowGuardDecision(config.ModeProject, GuardEventPostToolUse, "", note, false), nil
+				dec := allowGuardDecision(config.ModeProject, GuardEventPostToolUse, "", note, false)
+				dec.EffectiveFormat = effectiveFormat
+				return dec, nil
 			}
 			return nil, err
 		}
 		if excluded {
 			return &GuardDecision{
-				OK:       true,
-				Mode:     config.ModeExcluded,
-				Event:    event,
-				Decision: GuardDecisionAllow,
+				OK:              true,
+				Mode:            config.ModeExcluded,
+				Event:           event,
+				Decision:        GuardDecisionAllow,
+				EffectiveFormat: effectiveFormat,
 			}, nil
 		}
 	}
@@ -4082,9 +4096,19 @@ func EvaluateGuard(
 
 	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
 
-	if event == GuardEventPostToolUse {
-		return evaluatePostToolUse(ctx, resolvedRoot, effectiveCwd, cfg, input, opts, caseInsensitive), nil
+	if event == GuardEventStop {
+		return evaluateStopHook(ctx, resolvedRoot, cfg, input, opts, effectiveFormat)
 	}
 
-	return evaluatePreToolUse(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, caseInsensitive)
+	if event == GuardEventPostToolUse {
+		dec := evaluatePostToolUse(ctx, resolvedRoot, effectiveCwd, cfg, input, opts, caseInsensitive)
+		dec.EffectiveFormat = effectiveFormat
+		return dec, nil
+	}
+
+	dec, err := evaluatePreToolUse(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, caseInsensitive)
+	if dec != nil {
+		dec.EffectiveFormat = effectiveFormat
+	}
+	return dec, err
 }

@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -22,6 +23,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
+	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -1218,88 +1220,6 @@ func appendCheckBarGateResult(checkList []checks.CheckResult, res checks.CheckRe
 	return append(checkList, res), nil
 }
 
-func checkDeliveryNoTestFigures(root string, cfg *config.Config) checks.CheckResult {
-	if cfg.Mode != config.ModeProject {
-		return checks.CheckResult{
-			Name:   "no_test_figures_in_docs",
-			Status: checks.StatusPass,
-			Detail: "skipped (global mode \u2014 no docs.tests)",
-		}
-	}
-	if !cfg.Bar.NoTestFiguresInDocs {
-		return checks.CheckResult{
-			Name:   "no_test_figures_in_docs",
-			Status: checks.StatusPass,
-			Detail: "disabled by config (bar.no_test_figures_in_docs = false)",
-		}
-	}
-
-	docsTests := cfg.Docs.Tests
-	expandedDoc, err := config.ExpandUser(docsTests)
-	if err != nil {
-		return checks.CheckResult{
-			Name:   "no_test_figures_in_docs",
-			Status: checks.StatusFail,
-			Detail: err.Error(),
-		}
-	}
-	docTarget := expandedDoc
-	if !fsutil.IsAnchoredPath(docsTests) && !fsutil.IsAnchoredPath(expandedDoc) {
-		docTarget = fsutil.JoinPreservingRaw(root, expandedDoc)
-	}
-
-	contained, cerr := fsutil.EnsureContained(root, docTarget)
-	if cerr != nil {
-		return checks.CheckResult{
-			Name:   "no_test_figures_in_docs",
-			Status: checks.StatusFail,
-			Detail: cerr.Error(),
-		}
-	}
-
-	info, statErr := os.Lstat(contained)
-	if statErr != nil || (!info.Mode().IsRegular() && !info.IsDir()) {
-		if !cfg.Bar.RequireTestsDocParity {
-			return checks.CheckResult{
-				Name:   "no_test_figures_in_docs",
-				Status: checks.StatusPass,
-				Detail: fmt.Sprintf("skipped (%s not present; bar.require_tests_doc_parity = false)", docsTests),
-			}
-		}
-		return checks.CheckResult{
-			Name:   "no_test_figures_in_docs",
-			Status: checks.StatusWarn,
-			Detail: fmt.Sprintf("%s not found", docsTests),
-		}
-	}
-
-	violations, parseErrors := checkbar.ScanTestsDocForFigures(root, docsTests, cfg.Bar.RealCasesOnly)
-	if len(violations) > 0 || len(parseErrors) > 0 {
-		var parts []string
-		if len(violations) > 0 {
-			first := violations[0]
-			parts = append(parts, fmt.Sprintf(
-				"%d concrete test figure(s) in %s (e.g., %s:%d %s: %s)",
-				len(violations), docsTests, first.File, first.Line, first.Reason, checkbar.PythonReprString(first.Match),
-			))
-		}
-		if len(parseErrors) > 0 {
-			parts = append(parts, fmt.Sprintf("%d parse error(s)", len(parseErrors)))
-		}
-		return checks.CheckResult{
-			Name:   "no_test_figures_in_docs",
-			Status: checks.StatusFail,
-			Detail: strings.Join(parts, "; "),
-		}
-	}
-
-	return checks.CheckResult{
-		Name:   "no_test_figures_in_docs",
-		Status: checks.StatusPass,
-		Detail: fmt.Sprintf("0 concrete test figures in %s", docsTests),
-	}
-}
-
 func runDeliveryPrescreens(
 	ctx context.Context,
 	cfg *config.Config,
@@ -1385,8 +1305,10 @@ type deliveryGitContext struct {
 	gitToplevel        string
 	repoSubpath        string
 	effectiveBase      string
+	baseSHA            string
 	headSHA            string
 	diffBase           string
+	hasMergeBase       bool
 	branch             string
 	caseInsensitive    bool
 	scope              string
@@ -1471,9 +1393,11 @@ func resolveDeliveryGitContext(
 
 	mbRes, mbErr := gitutil.RunGit(ctx, gitToplevel, "merge-base", baseSHA, headSHA)
 	diffBase := baseSHA
+	hasMergeBase := false
 	if mbErr == nil {
 		if mbSHA := strings.TrimSpace(mbRes.Stdout); oidHexRE.MatchString(mbSHA) {
 			diffBase = mbSHA
+			hasMergeBase = true
 		}
 	}
 
@@ -1508,8 +1432,10 @@ func resolveDeliveryGitContext(
 		gitToplevel:        gitToplevel,
 		repoSubpath:        repoSubpath,
 		effectiveBase:      effectiveBase,
+		baseSHA:            baseSHA,
 		headSHA:            headSHA,
 		diffBase:           diffBase,
+		hasMergeBase:       hasMergeBase,
 		branch:             branch,
 		caseInsensitive:    caseInsensitive,
 		scope:              scope,
@@ -1568,11 +1494,14 @@ func (g *deliveryGitContext) loadWorktreeChangedPaths(ctx context.Context) ([]st
 }
 
 func (g *deliveryGitContext) buildResolvedGitInput(ctx context.Context, cfg *config.Config) (checkbar.ResolvedGitInput, error) {
-	var committedChangedPaths []string
+	committedChangedPaths := []string{}
 	var wtPaths []string
-	needResolvedPaths := cfg.Mode == config.ModeProject &&
-		((cfg.Specialists.Storage == "repo" && strings.TrimSpace(cfg.Specialists.RepoDir) != "") ||
-			strings.TrimSpace(cfg.Docs.Intent) != "")
+	needResolvedPaths := cfg.Mode == config.ModeGlobal ||
+		(cfg.Mode == config.ModeProject &&
+			(cfg.Bar.NoTestFiguresInDocs ||
+				cfg.Bar.RealCasesOnly ||
+				(cfg.Specialists.Storage == "repo" && strings.TrimSpace(cfg.Specialists.RepoDir) != "") ||
+				strings.TrimSpace(cfg.Docs.Intent) != ""))
 	if needResolvedPaths {
 		resolvedDiffEntries, resolvedDiffErr := g.loadDiffEntries(
 			ctx,
@@ -1581,7 +1510,9 @@ func (g *deliveryGitContext) buildResolvedGitInput(ctx context.Context, cfg *con
 		if resolvedDiffErr != nil {
 			return checkbar.ResolvedGitInput{}, resolvedDiffErr
 		}
-		committedChangedPaths = changedPathsFromDiffEntries(resolvedDiffEntries, g.repoSubpath, g.caseInsensitive)
+		if paths := changedPathsFromDiffEntries(resolvedDiffEntries, g.repoSubpath, g.caseInsensitive); len(paths) > 0 {
+			committedChangedPaths = paths
+		}
 		if g.hasWorktreeChanges {
 			var wtErr error
 			wtPaths, wtErr = g.loadWorktreeChangedPaths(ctx)
@@ -1590,7 +1521,7 @@ func (g *deliveryGitContext) buildResolvedGitInput(ctx context.Context, cfg *con
 			}
 		}
 	}
-	return checkbar.ResolvedGitInput{
+	out := checkbar.ResolvedGitInput{
 		GitToplevel:           g.gitToplevel,
 		RepoSubpath:           g.repoSubpath,
 		EffectiveBase:         g.effectiveBase,
@@ -1600,7 +1531,8 @@ func (g *deliveryGitContext) buildResolvedGitInput(ctx context.Context, cfg *con
 		CommittedChangedPaths: committedChangedPaths,
 		HasWorktreeChanges:    g.hasWorktreeChanges,
 		WorktreeChangedPaths:  wtPaths,
-	}, nil
+	}
+	return out, nil
 }
 
 func checkDeliveryWorkingTree(dirty bool, dirtyFiles []string) checks.CheckResult {
@@ -1615,6 +1547,146 @@ func checkDeliveryWorkingTree(dirty bool, dirtyFiles []string) checks.CheckResul
 		Name:   "working_tree",
 		Status: checks.StatusFail,
 		Detail: fmt.Sprintf("%d uncommitted/untracked path(s) \u2014 commit or clean before delivery", len(dirtyFiles)),
+	}
+}
+
+func checkDeliveryEphemeralArtifacts(root string) checks.CheckResult {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return checks.CheckResult{
+			Name:   "ephemeral_artifacts",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("unable to inspect repository root for ephemeral artifacts: %s", compactErrorText(err.Error(), 240)),
+		}
+	}
+	defer r.Close()
+
+	dir, err := r.Open(".")
+	if err != nil {
+		return checks.CheckResult{
+			Name:   "ephemeral_artifacts",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("unable to list repository root for ephemeral artifacts: %s", compactErrorText(err.Error(), 240)),
+		}
+	}
+	defer dir.Close()
+
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return checks.CheckResult{
+			Name:   "ephemeral_artifacts",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("unable to read repository root for ephemeral artifacts: %s", compactErrorText(err.Error(), 240)),
+		}
+	}
+
+	var leftover []string
+	for _, ent := range entries {
+		if matchesRepoCleanupName(ent.Name()) {
+			leftover = append(leftover, ent.Name())
+		}
+	}
+	if len(leftover) == 0 {
+		return checks.CheckResult{
+			Name:   "ephemeral_artifacts",
+			Status: checks.StatusPass,
+			Detail: "no leftover ephemeral artifacts in repo root",
+		}
+	}
+	sort.Strings(leftover)
+	return checks.CheckResult{
+		Name:   "ephemeral_artifacts",
+		Status: checks.StatusFail,
+		Detail: fmt.Sprintf(
+			"leftover ephemeral artifact(s) in repo root: %s \u2014 run 'stewardkit cleanup'",
+			strings.Join(prescreens.RedactStringSlice(leftover), ", "),
+		),
+	}
+}
+
+func checkDeliveryAheadOfBase(ctx context.Context, gitCtx *deliveryGitContext) checks.CheckResult {
+	if gitCtx == nil || gitCtx.baseSHA == "" || gitCtx.headSHA == "" {
+		return checks.CheckResult{
+			Name:   "ahead_of_base",
+			Status: checks.StatusPass,
+			Detail: "skipped (no resolved base commit)",
+		}
+	}
+	if strings.EqualFold(gitCtx.headSHA, gitCtx.baseSHA) ||
+		(gitCtx.hasMergeBase && strings.EqualFold(gitCtx.diffBase, gitCtx.headSHA)) {
+		return checks.CheckResult{
+			Name:   "ahead_of_base",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("branch has 0 commits ahead of '%s'; commit changes before delivering", gitCtx.effectiveBase),
+		}
+	}
+	if !gitCtx.hasMergeBase {
+		res, err := gitutil.RunGit(ctx, gitCtx.gitToplevel, "rev-list", "--count", gitCtx.baseSHA+".."+gitCtx.headSHA)
+		if err != nil {
+			return checks.CheckResult{
+				Name:   "ahead_of_base",
+				Status: checks.StatusFail,
+				Detail: fmt.Sprintf("unable to count commits ahead of '%s': %s", gitCtx.effectiveBase, gitutil.FormatGitErrDetail(err, res.Stderr)),
+			}
+		}
+		count, parseErr := strconv.Atoi(strings.TrimSpace(res.Stdout))
+		if parseErr != nil {
+			return checks.CheckResult{
+				Name:   "ahead_of_base",
+				Status: checks.StatusFail,
+				Detail: fmt.Sprintf("unable to parse commits ahead of '%s': %s", gitCtx.effectiveBase, compactErrorText(parseErr.Error(), 120)),
+			}
+		}
+		if count == 0 {
+			return checks.CheckResult{
+				Name:   "ahead_of_base",
+				Status: checks.StatusFail,
+				Detail: fmt.Sprintf("branch has 0 commits ahead of '%s'; commit changes before delivering", gitCtx.effectiveBase),
+			}
+		}
+	}
+	return checks.CheckResult{
+		Name:   "ahead_of_base",
+		Status: checks.StatusPass,
+		Detail: fmt.Sprintf("branch has commits ahead of '%s'", gitCtx.effectiveBase),
+	}
+}
+
+func checkDeliveryFFOnlyPossible(ctx context.Context, cfg *config.Config, gitCtx *deliveryGitContext) checks.CheckResult {
+	if cfg.Git.DeliveryMode != "direct-merge" || cfg.Git.MergeStrategy != "ff-only" {
+		return checks.CheckResult{
+			Name:   "ff_only_possible",
+			Status: checks.StatusPass,
+			Detail: fmt.Sprintf("not applicable (delivery_mode = %s, merge_strategy = %s)", cfg.Git.DeliveryMode, cfg.Git.MergeStrategy),
+		}
+	}
+	if gitCtx == nil || gitCtx.baseSHA == "" || gitCtx.headSHA == "" {
+		return checks.CheckResult{
+			Name:   "ff_only_possible",
+			Status: checks.StatusPass,
+			Detail: "skipped (no resolved base commit)",
+		}
+	}
+	isAncestor := false
+	if gitCtx.hasMergeBase {
+		isAncestor = strings.EqualFold(gitCtx.diffBase, gitCtx.baseSHA)
+	} else if strings.EqualFold(gitCtx.headSHA, gitCtx.baseSHA) {
+		isAncestor = true
+	} else {
+		_, err := gitutil.RunGit(ctx, gitCtx.gitToplevel, "merge-base", "--is-ancestor", gitCtx.baseSHA, gitCtx.headSHA)
+		isAncestor = err == nil
+	}
+	if !isAncestor {
+		return checks.CheckResult{
+			Name:   "ff_only_possible",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("fast-forward merge into '%s' is not possible; rebase onto '%s' first", gitCtx.effectiveBase, gitCtx.effectiveBase),
+		}
+	}
+	return checks.CheckResult{
+		Name:   "ff_only_possible",
+		Status: checks.StatusPass,
+		Detail: fmt.Sprintf("fast-forward merge into '%s' is possible", gitCtx.effectiveBase),
 	}
 }
 
@@ -1651,6 +1723,34 @@ func checkDeliveryBranchTarget(
 	}
 }
 
+func checkDeliveryFindingsHygiene(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	gitCtx *deliveryGitContext,
+	loadOpts config.LoadOptions,
+) checks.CheckResult {
+	rep, err := findings.CheckFindingsHygiene(ctx, root, findings.HygieneOptions{
+		BaseRef:          gitCtx.effectiveBase,
+		DiffBase:         gitCtx.diffBase,
+		Branch:           gitCtx.branch,
+		RequireCompleted: true,
+		RequireZeroOpen:  true,
+		HomeDir:          loadOpts.HomeDir,
+		Config:           cfg,
+		Env:              loadOpts.Env,
+		Platform:         loadOpts.Platform,
+	})
+	if err != nil {
+		return checks.CheckResult{
+			Name:   "findings_hygiene",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("unable to check findings hygiene: %s", compactErrorText(err.Error(), 240)),
+		}
+	}
+	return rep.Check
+}
+
 func runDeliveryBarAndDocGates(
 	ctx context.Context,
 	root string,
@@ -1661,7 +1761,8 @@ func runDeliveryBarAndDocGates(
 	checkList []checks.CheckResult,
 ) ([]checks.CheckResult, error) {
 	// repo_sync, tests_parity / doc_readers, protected_files, no_test_figures_in_docs,
-	// specialist_generated_at, repo_specialists_fresh, intent_propagation
+	// specialist_generated_at, repo_specialists_fresh, intent_propagation,
+	// global_zero_footprint, unconfirmed_intent, real_cases_only, findings_hygiene
 	syncDocChecks, serr := checkbar.RunRepoSyncAndDocChecks(ctx, root, cfg, loadOpts)
 	if serr != nil {
 		return nil, serr
@@ -1674,12 +1775,12 @@ func runDeliveryBarAndDocGates(
 	}
 	checkList = append(checkList, protCheck)
 
-	checkList = append(checkList, checkDeliveryNoTestFigures(root, cfg))
-
 	resolvedGitIn, gitInErr := gitCtx.buildResolvedGitInput(ctx, cfg)
 	if gitInErr != nil {
 		return nil, gitInErr
 	}
+
+	checkList = append(checkList, checkbar.CheckNoTestFiguresGateWithResolvedGit(ctx, root, cfg, resolvedGitIn))
 
 	var gateErr error
 	specGenCheck, specGenErr := checkbar.CheckSpecialistGeneratedAtWithResolvedGit(ctx, root, cfg, resolvedGitIn)
@@ -1696,6 +1797,11 @@ func runDeliveryBarAndDocGates(
 	if checkList, gateErr = appendCheckBarGateResult(checkList, intentPropCheck, intentPropErr); gateErr != nil {
 		return nil, gateErr
 	}
+
+	checkList = append(checkList, checkbar.CheckGlobalZeroFootprintWithResolvedGit(ctx, root, cfg, resolvedGitIn))
+	checkList = append(checkList, checkbar.CheckUnconfirmedIntent(root, cfg, true))
+	checkList = append(checkList, checkbar.CheckRealCasesOnlyWithResolvedGit(ctx, root, cfg, resolvedGitIn))
+	checkList = append(checkList, checkDeliveryFindingsHygiene(ctx, root, cfg, gitCtx, loadOpts))
 
 	return checkList, nil
 }
@@ -1826,12 +1932,15 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		return nil, err
 	}
 
-	checkList := make([]checks.CheckResult, 0, 16)
+	checkList := make([]checks.CheckResult, 0, 25)
 
 	// 1. working_tree (FAIL if dirty)
 	checkList = append(checkList, checkDeliveryWorkingTree(gitCtx.dirty, gitCtx.dirtyFiles))
 
-	// 2. branch_target (FAIL if on base/default branch or detached HEAD)
+	// 2. ephemeral_artifacts (FAIL if allowlisted ephemeral artifacts remain in repo root)
+	checkList = append(checkList, checkDeliveryEphemeralArtifacts(root))
+
+	// 3. branch_target (FAIL if on base/default branch or detached HEAD)
 	branchCheck, normalizedBase := checkDeliveryBranchTarget(
 		ctx,
 		gitCtx.gitToplevel,
@@ -1840,6 +1949,12 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		cfg.Git.DefaultBranch,
 	)
 	checkList = append(checkList, branchCheck)
+
+	// 4. ahead_of_base (FAIL if branch has 0 commits ahead of base)
+	checkList = append(checkList, checkDeliveryAheadOfBase(ctx, gitCtx))
+
+	// 5. ff_only_possible (FAIL if direct-merge + ff-only cannot fast-forward)
+	checkList = append(checkList, checkDeliveryFFOnlyPossible(ctx, cfg, gitCtx))
 
 	// 3. git_hygiene
 	checkList = append(checkList, doctor.CheckGitHygiene(ctx, root, cfg))

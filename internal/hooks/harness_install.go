@@ -16,7 +16,14 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
-const stewardkitHookCmdPrefix = "stewardkit hooks "
+const (
+	stewardkitHookCmdPrefix       = "stewardkit hooks "
+	antigravityStewardkitHookName = "stewardkit-guard"
+	antigravityPreToolUseMatcher  = "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command|invoke_subagent|swarm"
+	antigravityPreToolUseCommand  = "stewardkit hooks guard --event PreToolUse --format antigravity"
+	antigravitySessionStartCmd    = "stewardkit hooks compact-reminder --event SessionStart --format antigravity"
+	antigravityStopCommand        = "stewardkit hooks guard --event Stop --format antigravity"
+)
 
 type claudeCanonicalEventSpec struct {
 	event   string
@@ -28,14 +35,14 @@ type claudeCanonicalEventSpec struct {
 var canonicalClaudeEvents = []claudeCanonicalEventSpec{
 	{
 		event:   GuardEventPreToolUse,
-		matcher: "Write|Edit|MultiEdit|NotebookEdit|Bash",
-		command: "stewardkit hooks guard --event PreToolUse",
+		matcher: "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|invoke_subagent",
+		command: "stewardkit hooks guard --event PreToolUse --format claude",
 		timeout: 10,
 	},
 	{
 		event:   GuardEventPostToolUse,
-		matcher: "Write|Edit|MultiEdit|NotebookEdit",
-		command: "stewardkit hooks guard --event PostToolUse",
+		matcher: "Write|Edit|MultiEdit|NotebookEdit|Agent|Task|invoke_subagent",
+		command: "stewardkit hooks guard --event PostToolUse --format claude",
 		timeout: 15,
 	},
 	{
@@ -76,13 +83,53 @@ func CanonicalClaudeHooksConfig() map[string]any {
 	return hooksMap
 }
 
+func canonicalAntigravityGuardEntry() map[string]any {
+	return map[string]any{
+		GuardEventPreToolUse: []any{
+			map[string]any{
+				"matcher": antigravityPreToolUseMatcher,
+				"hooks": []any{
+					map[string]any{
+						"type":    "command",
+						"command": antigravityPreToolUseCommand,
+						"timeout": 10,
+					},
+				},
+			},
+		},
+		GuardEventSessionStart: []any{
+			map[string]any{
+				"type":    "command",
+				"command": antigravitySessionStartCmd,
+				"timeout": 10,
+			},
+		},
+		GuardEventStop: []any{
+			map[string]any{
+				"type":    "command",
+				"command": antigravityStopCommand,
+				"timeout": 10,
+			},
+		},
+	}
+}
+
+// CanonicalAntigravityHooksConfig returns a fresh copy of StewardKit's canonical
+// Antigravity root `hooks.json` object matching `hooks.json` 1:1 across
+// PreToolUse (grouped), SessionStart (flat), and Stop (flat).
+func CanonicalAntigravityHooksConfig() map[string]any {
+	return map[string]any{
+		antigravityStewardkitHookName: canonicalAntigravityGuardEntry(),
+	}
+}
+
 func validateHarnessName(raw string) (string, error) {
 	h := strings.ToLower(strings.TrimSpace(raw))
 	if h == "" {
 		return "claude", nil
 	}
-	if h != "claude" {
-		return "", newHooksError("unsupported harness %q for harness hooks (supported: claude)", prescreens.RedactSecretsInText(raw))
+	if h != "claude" && h != "antigravity" {
+		return "", newHooksError("unsupported harness %q for harness hooks (supported: claude, antigravity)", prescreens.RedactSecretsInText(raw))
 	}
 	return h, nil
 }
@@ -119,31 +166,42 @@ func resolveHarnessSettingsBase(repoRoot string, opts HarnessHookOptions) (baseD
 	return resolvedRepo, 0o755, 0o644, nil
 }
 
-func readExistingClaudeSettings(baseDir string) (settings map[string]any, settingsPath string, exists bool, err error) {
-	expectedPath := filepath.Join(baseDir, ".claude", "settings.json")
-	claudeRoot, claudeAbs, openErr := fsutil.OpenVerifiedSegmentsInRoot(baseDir, []string{".claude"})
+func readExistingHarnessJSON(
+	baseDir string,
+	segments []string,
+	fileName, dirLabel, fileLabel string,
+) (doc map[string]any, settingsPath string, exists bool, err error) {
+	expectedParts := make([]string, 0, len(segments)+2)
+	expectedParts = append(expectedParts, baseDir)
+	expectedParts = append(expectedParts, segments...)
+	expectedParts = append(expectedParts, fileName)
+	expectedPath := filepath.Join(expectedParts...)
+
+	dirRoot, dirAbs, openErr := fsutil.OpenVerifiedSegmentsInRoot(baseDir, segments)
 	if openErr != nil {
 		if errors.Is(openErr, os.ErrNotExist) {
 			return nil, expectedPath, false, nil
 		}
 		return nil, expectedPath, false, wrapHooksError(
 			openErr,
-			"unable to open .claude directory inside %q: %s",
+			"unable to open %s inside %q: %s",
+			dirLabel,
 			prescreens.RedactSecretsInText(baseDir),
 			prescreens.RedactSecretsInText(openErr.Error()),
 		)
 	}
-	defer claudeRoot.Close()
+	defer dirRoot.Close()
 
-	fullPath := filepath.Join(claudeAbs, "settings.json")
-	raw, readErr := fsutil.ReadRegularUTF8InOpenRoot(claudeRoot, "settings.json", fullPath, maxSettingsFileBytes)
+	fullPath := filepath.Join(dirAbs, fileName)
+	raw, readErr := fsutil.ReadRegularUTF8InOpenRoot(dirRoot, fileName, fullPath, maxSettingsFileBytes)
 	if readErr != nil {
 		if errors.Is(readErr, os.ErrNotExist) {
 			return nil, fullPath, false, nil
 		}
 		return nil, fullPath, false, wrapHooksError(
 			readErr,
-			"unable to read Claude settings %q: %s",
+			"unable to read %s %q: %s",
+			fileLabel,
 			prescreens.RedactSecretsInText(fullPath),
 			prescreens.RedactSecretsInText(readErr.Error()),
 		)
@@ -157,15 +215,20 @@ func readExistingClaudeSettings(baseDir string) (settings map[string]any, settin
 	if jerr := json.Unmarshal([]byte(trimmed), &parsed); jerr != nil {
 		return nil, fullPath, true, wrapHooksError(
 			jerr,
-			"invalid JSON in Claude settings %q: %s",
+			"invalid JSON in %s %q: %s",
+			fileLabel,
 			prescreens.RedactSecretsInText(fullPath),
 			prescreens.RedactSecretsInText(jerr.Error()),
 		)
 	}
 	if parsed == nil {
-		return nil, fullPath, true, newHooksError("Claude settings %q must be a JSON object", prescreens.RedactSecretsInText(fullPath))
+		return nil, fullPath, true, newHooksError("%s %q must be a JSON object", fileLabel, prescreens.RedactSecretsInText(fullPath))
 	}
 	return parsed, fullPath, true, nil
+}
+
+func readExistingClaudeSettings(baseDir string) (settings map[string]any, settingsPath string, exists bool, err error) {
+	return readExistingHarnessJSON(baseDir, []string{".claude"}, "settings.json", ".claude directory", "Claude settings")
 }
 
 func isStewardKitHookCommand(cmd string) bool {
@@ -323,6 +386,10 @@ func InstallHarnessHooks(
 		return nil, err
 	}
 
+	if harness == "antigravity" {
+		return installAntigravityHooks(cfg.Mode, baseDir, dirPerm, filePerm, opts.UserLevel)
+	}
+
 	existing, settingsPath, exists, err := readExistingClaudeSettings(baseDir)
 	if err != nil {
 		return nil, err
@@ -464,6 +531,10 @@ func CheckHarnessHooks(
 		return nil, err
 	}
 
+	if harness == "antigravity" {
+		return checkAntigravityHooks(cfg.Mode, baseDir, opts.UserLevel)
+	}
+
 	existing, settingsPath, exists, err := readExistingClaudeSettings(baseDir)
 	if err != nil {
 		if exists {
@@ -508,6 +579,196 @@ func CheckHarnessHooks(
 		OK:           false,
 		Mode:         cfg.Mode,
 		Harness:      harness,
+		SettingsPath: settingsPath,
+		Action:       HarnessActionDrifted,
+		Events:       presentEvents,
+		Issues:       issues,
+	}, nil
+}
+
+func antigravityHooksTargetSegments(userLevel bool) ([]string, string) {
+	if userLevel {
+		return []string{".gemini", "config"}, ".gemini/config/hooks.json"
+	}
+	return []string{".agents"}, ".agents/hooks.json"
+}
+
+func readExistingAntigravityHooks(baseDir string, userLevel bool) (hooksDoc map[string]any, settingsPath string, exists bool, err error) {
+	segments, _ := antigravityHooksTargetSegments(userLevel)
+	return readExistingHarnessJSON(baseDir, segments, "hooks.json", "Antigravity hooks directory", "Antigravity hooks")
+}
+
+func flatEventHasCommand(list []any, wantCmd string) bool {
+	for _, rawEntry := range list {
+		m, ok := rawEntry.(map[string]any)
+		if !ok {
+			continue
+		}
+		hookType, _ := m["type"].(string)
+		cmdStr, _ := m["command"].(string)
+		if hookType == "command" && strings.TrimSpace(cmdStr) == wantCmd {
+			return true
+		}
+	}
+	return false
+}
+
+func evaluateAntigravityHooksDrift(doc map[string]any) (presentEvents []string, issues []string) {
+	presentEvents = []string{}
+	issues = []string{}
+	rawEntry, exists := doc[antigravityStewardkitHookName]
+	if !exists || rawEntry == nil {
+		return presentEvents, []string{
+			fmt.Sprintf("missing %q hook group in Antigravity hooks.json", prescreens.RedactSecretsInText(antigravityStewardkitHookName)),
+		}
+	}
+	guardMap, ok := rawEntry.(map[string]any)
+	if !ok {
+		return presentEvents, []string{
+			fmt.Sprintf("%q entry in Antigravity hooks.json must be a JSON object", prescreens.RedactSecretsInText(antigravityStewardkitHookName)),
+		}
+	}
+
+	preSpec := claudeCanonicalEventSpec{
+		event:   GuardEventPreToolUse,
+		matcher: antigravityPreToolUseMatcher,
+		command: antigravityPreToolUseCommand,
+		timeout: 10,
+	}
+	if preList, ok := guardMap[GuardEventPreToolUse].([]any); ok && eventHasCanonicalSpec(preList, preSpec) {
+		presentEvents = append(presentEvents, GuardEventPreToolUse)
+	} else {
+		issues = append(issues, fmt.Sprintf("event %s is missing canonical StewardKit command (%s)", GuardEventPreToolUse, antigravityPreToolUseCommand))
+	}
+
+	flatChecks := []struct {
+		event string
+		cmd   string
+	}{
+		{GuardEventSessionStart, antigravitySessionStartCmd},
+		{GuardEventStop, antigravityStopCommand},
+	}
+	for _, fc := range flatChecks {
+		if list, ok := guardMap[fc.event].([]any); ok && flatEventHasCommand(list, fc.cmd) {
+			presentEvents = append(presentEvents, fc.event)
+		} else {
+			issues = append(issues, fmt.Sprintf("event %s is missing canonical StewardKit command (%s)", fc.event, fc.cmd))
+		}
+	}
+	return presentEvents, issues
+}
+
+func installAntigravityHooks(mode, baseDir string, dirPerm, filePerm os.FileMode, userLevel bool) (*HarnessHookResult, error) {
+	existing, settingsPath, exists, err := readExistingAntigravityHooks(baseDir, userLevel)
+	if err != nil {
+		return nil, err
+	}
+
+	allEvents := []string{GuardEventPreToolUse, GuardEventSessionStart, GuardEventStop}
+	if exists {
+		present, issues := evaluateAntigravityHooksDrift(existing)
+		if len(issues) == 0 && len(present) == len(allEvents) {
+			return &HarnessHookResult{
+				OK:           true,
+				Mode:         mode,
+				Harness:      "antigravity",
+				SettingsPath: settingsPath,
+				Action:       HarnessActionUpToDate,
+				Events:       allEvents,
+				Issues:       []string{},
+			}, nil
+		}
+	}
+
+	merged := make(map[string]any, len(existing)+1)
+	for k, v := range existing {
+		merged[k] = v
+	}
+	merged[antigravityStewardkitHookName] = canonicalAntigravityGuardEntry()
+
+	segments, relFile := antigravityHooksTargetSegments(userLevel)
+	dirRoot, dirAbs, err := fsutil.EnsureVerifiedSegmentsInRoot(baseDir, segments, dirPerm)
+	if err != nil {
+		return nil, wrapHooksError(
+			err,
+			"unable to prepare Antigravity hooks directory inside %q: %s",
+			prescreens.RedactSecretsInText(baseDir),
+			prescreens.RedactSecretsInText(err.Error()),
+		)
+	}
+	_ = dirRoot.Close()
+
+	encoded, err := marshalPrettyJSONNoEscape(merged)
+	if err != nil {
+		return nil, wrapHooksError(err, "unable to encode Antigravity hooks JSON: %s", prescreens.RedactSecretsInText(err.Error()))
+	}
+
+	fullPath := filepath.Join(dirAbs, "hooks.json")
+	if werr := fsutil.WriteFileAtomicInRoot(baseDir, relFile, encoded, filePerm); werr != nil {
+		return nil, wrapHooksError(
+			werr,
+			"unable to write Antigravity hooks %q: %s",
+			prescreens.RedactSecretsInText(fullPath),
+			prescreens.RedactSecretsInText(werr.Error()),
+		)
+	}
+
+	return &HarnessHookResult{
+		OK:           true,
+		Mode:         mode,
+		Harness:      "antigravity",
+		SettingsPath: fullPath,
+		Action:       HarnessActionInstalled,
+		Events:       allEvents,
+		Issues:       []string{},
+	}, nil
+}
+
+func checkAntigravityHooks(mode, baseDir string, userLevel bool) (*HarnessHookResult, error) {
+	existing, settingsPath, exists, err := readExistingAntigravityHooks(baseDir, userLevel)
+	if err != nil {
+		if exists {
+			return &HarnessHookResult{
+				OK:           false,
+				Mode:         mode,
+				Harness:      "antigravity",
+				SettingsPath: settingsPath,
+				Action:       HarnessActionDrifted,
+				Events:       []string{},
+				Issues:       []string{prescreens.RedactSecretsInText(err.Error())},
+			}, nil
+		}
+		return nil, err
+	}
+	if !exists {
+		return &HarnessHookResult{
+			OK:           false,
+			Mode:         mode,
+			Harness:      "antigravity",
+			SettingsPath: settingsPath,
+			Action:       HarnessActionMissing,
+			Events:       []string{},
+			Issues:       []string{fmt.Sprintf("Antigravity hooks file not found: %s", prescreens.RedactSecretsInText(settingsPath))},
+		}, nil
+	}
+
+	presentEvents, issues := evaluateAntigravityHooksDrift(existing)
+	if len(issues) == 0 {
+		return &HarnessHookResult{
+			OK:           true,
+			Mode:         mode,
+			Harness:      "antigravity",
+			SettingsPath: settingsPath,
+			Action:       HarnessActionUpToDate,
+			Events:       presentEvents,
+			Issues:       []string{},
+		}, nil
+	}
+
+	return &HarnessHookResult{
+		OK:           false,
+		Mode:         mode,
+		Harness:      "antigravity",
 		SettingsPath: settingsPath,
 		Action:       HarnessActionDrifted,
 		Events:       presentEvents,

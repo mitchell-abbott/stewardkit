@@ -17,6 +17,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -225,7 +226,10 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 		}
 		wantOrder := []string{
 			"working_tree",
+			"ephemeral_artifacts",
 			"branch_target",
+			"ahead_of_base",
+			"ff_only_possible",
 			"git_hygiene",
 			"repo_sync",
 			"tests_parity",
@@ -234,6 +238,10 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 			"specialist_generated_at",
 			"repo_specialists_fresh",
 			"intent_propagation",
+			"global_zero_footprint",
+			"unconfirmed_intent",
+			"real_cases_only",
+			"findings_hygiene",
 			"secret_scan",
 			"python_compat",
 			"perf_prescreen",
@@ -2706,7 +2714,12 @@ func TestCheckDeliverySweepReceiptFailClosed(t *testing.T) {
 	}
 
 	// 5. Exempt-only commit (docs/findings.md) MUST NOT invalidate the receipt -> STILL PASSES!
-	writeTestFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings\n\nSweep clean.\n")
+	if _, err := findings.CompleteBranch(ctx, repo, findings.CompleteOptions{
+		Summary: "Sweep clean.",
+		HomeDir: home,
+	}); err != nil {
+		t.Fatalf("findings.CompleteBranch: %v", err)
+	}
 	runGitTest(t, repo, "add", "docs/findings.md")
 	runGitTest(t, repo, "commit", "-m", "record sweep ledger in exempt docs/findings.md")
 
@@ -2744,4 +2757,579 @@ func TestCheckDeliverySweepReceiptFailClosed(t *testing.T) {
 	if sr := checksByName(repStale.Checks)["sweep_receipt"]; sr.Status != checks.StatusFail || !strings.Contains(sr.Detail, "no sweep receipt found") {
 		t.Fatalf("expected sweep_receipt FAIL after 1-line edit, got %+v", sr)
 	}
+}
+
+func TestCheckDeliveryWave4AAheadFFOnlyAndEphemeralArtifacts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("ahead_of_base", func(t *testing.T) {
+		t.Parallel()
+		home, repo := setupDeliveryRepo(t, "direct-merge", "main")
+		// Branch created at exact same commit as main (0 commits ahead) -> FAIL ahead_of_base.
+		runGitTest(t, repo, "checkout", "-b", "feat/zero-ahead")
+		repZero, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(zero ahead) err: %v", err)
+		}
+		if repZero.OK {
+			t.Fatalf("expected CheckDelivery FAIL with 0 commits ahead; checks=%+v", repZero.Checks)
+		}
+		aobZero := checksByName(repZero.Checks)["ahead_of_base"]
+		if aobZero.Status != checks.StatusFail || !strings.Contains(aobZero.Detail, "0 commits ahead") {
+			t.Fatalf("unexpected ahead_of_base for HEAD==base: %+v", aobZero)
+		}
+
+		// Advance main so feat/zero-ahead is strictly behind main (still 0 commits ahead) -> FAIL ahead_of_base.
+		runGitTest(t, repo, "checkout", "main")
+		writeTestFile(t, filepath.Join(repo, "src", "app.py"), "def run() -> int:\n    return 99\n")
+		runGitTest(t, repo, "add", "src/app.py")
+		runGitTest(t, repo, "commit", "-m", "advance main")
+		runGitTest(t, repo, "checkout", "feat/zero-ahead")
+
+		repBehind, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(behind base) err: %v", err)
+		}
+		if repBehind.OK {
+			t.Fatalf("expected CheckDelivery FAIL when behind base; checks=%+v", repBehind.Checks)
+		}
+		aobBehind := checksByName(repBehind.Checks)["ahead_of_base"]
+		if aobBehind.Status != checks.StatusFail || !strings.Contains(aobBehind.Detail, "0 commits ahead") {
+			t.Fatalf("unexpected ahead_of_base for HEAD behind base: %+v", aobBehind)
+		}
+
+		// Add 1 commit on feature branch -> PASS ahead_of_base.
+		writeTestFile(t, filepath.Join(repo, "src", "feature.py"), "VALUE = 1\n")
+		runGitTest(t, repo, "add", "src/feature.py")
+		runGitTest(t, repo, "commit", "-m", "feature work")
+
+		repAhead, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(1 ahead) err: %v", err)
+		}
+		aobAhead := checksByName(repAhead.Checks)["ahead_of_base"]
+		if aobAhead.Status != checks.StatusPass {
+			t.Fatalf("expected ahead_of_base PASS with 1 commit ahead, got %+v", aobAhead)
+		}
+	})
+
+	t.Run("ff_only_possible", func(t *testing.T) {
+		t.Parallel()
+		home, repo := setupDeliveryRepo(t, "direct-merge", "feat/ff-check")
+
+		// Configure direct-merge + ff-only on linear (fast-forwardable) feature branch -> PASS.
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		cfg.Git.DeliveryMode = "direct-merge"
+		cfg.Git.MergeStrategy = "ff-only"
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatalf("config.WriteConfig(ff-only): %v", err)
+		}
+		runGitTest(t, repo, "add", ".stewardkit.toml")
+		runGitTest(t, repo, "commit", "-m", "set ff-only")
+
+		repLinear, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(linear ff-only) err: %v", err)
+		}
+		if !repLinear.OK {
+			t.Fatalf("expected linear ff-only CheckDelivery PASS; checks=%+v", repLinear.Checks)
+		}
+		ffLinear := checksByName(repLinear.Checks)["ff_only_possible"]
+		if ffLinear.Status != checks.StatusPass || !strings.Contains(ffLinear.Detail, "possible") {
+			t.Fatalf("unexpected linear ff_only_possible: %+v", ffLinear)
+		}
+
+		// Diverge main so fast-forward is impossible -> FAIL ff_only_possible.
+		runGitTest(t, repo, "checkout", "main")
+		writeTestFile(t, filepath.Join(repo, "src", "main_diverge.py"), "DIVERGED = True\n")
+		runGitTest(t, repo, "add", "src/main_diverge.py")
+		runGitTest(t, repo, "commit", "-m", "diverge main")
+		runGitTest(t, repo, "checkout", "feat/ff-check")
+
+		repDiverged, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(diverged ff-only) err: %v", err)
+		}
+		if repDiverged.OK {
+			t.Fatalf("expected diverged ff-only CheckDelivery FAIL; checks=%+v", repDiverged.Checks)
+		}
+		ffDiv := checksByName(repDiverged.Checks)["ff_only_possible"]
+		if ffDiv.Status != checks.StatusFail || !strings.Contains(ffDiv.Detail, "fast-forward merge") || !strings.Contains(ffDiv.Detail, "rebase") {
+			t.Fatalf("unexpected diverged ff_only_possible: %+v", ffDiv)
+		}
+
+		// Switch strategy to squash (direct-merge + squash) on diverged base -> PASS ff_only_possible.
+		cfg.Git.MergeStrategy = "squash"
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatalf("config.WriteConfig(squash): %v", err)
+		}
+		runGitTest(t, repo, "add", ".stewardkit.toml")
+		runGitTest(t, repo, "commit", "-m", "switch to squash")
+
+		repSquash, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(diverged squash) err: %v", err)
+		}
+		if !repSquash.OK {
+			t.Fatalf("expected diverged squash CheckDelivery PASS; checks=%+v", repSquash.Checks)
+		}
+		if ffSq := checksByName(repSquash.Checks)["ff_only_possible"]; ffSq.Status != checks.StatusPass {
+			t.Fatalf("expected ff_only_possible PASS for squash, got %+v", ffSq)
+		}
+
+		// Switch delivery_mode to pull-request with ff-only on diverged base -> PASS ff_only_possible.
+		cfg.Git.DeliveryMode = "pull-request"
+		cfg.Git.MergeStrategy = "ff-only"
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatalf("config.WriteConfig(pull-request): %v", err)
+		}
+		runGitTest(t, repo, "add", ".stewardkit.toml")
+		runGitTest(t, repo, "commit", "-m", "switch to pull-request")
+
+		repPR, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(diverged pull-request) err: %v", err)
+		}
+		if !repPR.OK {
+			t.Fatalf("expected diverged pull-request CheckDelivery PASS; checks=%+v", repPR.Checks)
+		}
+		if ffPR := checksByName(repPR.Checks)["ff_only_possible"]; ffPR.Status != checks.StatusPass {
+			t.Fatalf("expected ff_only_possible PASS for pull-request, got %+v", ffPR)
+		}
+	})
+
+	t.Run("ephemeral_artifacts", func(t *testing.T) {
+		t.Parallel()
+		home, repo := setupDeliveryRepo(t, "direct-merge", "feat/ephemeral")
+
+		// Explicitly gitignore both .pytest_cache and .stewardkit-tmp-* so working_tree stays clean.
+		writeTestFile(t, filepath.Join(repo, ".gitignore"), ".pytest_cache/\n.stewardkit-tmp*\n")
+		runGitTest(t, repo, "add", ".gitignore")
+		runGitTest(t, repo, "commit", "-m", "gitignore ephemeral artifacts")
+
+		// Create gitignored leftover artifacts in repo root.
+		writeTestFile(t, filepath.Join(repo, ".pytest_cache", "README.md"), "cache\n")
+		writeTestFile(t, filepath.Join(repo, ".stewardkit-tmp-foo", "scratch.txt"), "tmp\n")
+
+		repDirtyEph, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(ephemeral artifacts) err: %v", err)
+		}
+		if repDirtyEph.OK {
+			t.Fatalf("expected CheckDelivery FAIL on leftover gitignored ephemeral artifacts; checks=%+v", repDirtyEph.Checks)
+		}
+		byName := checksByName(repDirtyEph.Checks)
+		if byName["working_tree"].Status != checks.StatusPass {
+			t.Fatalf("expected working_tree PASS for gitignored artifacts, got %+v", byName["working_tree"])
+		}
+		eph := byName["ephemeral_artifacts"]
+		if eph.Status != checks.StatusFail ||
+			!strings.Contains(eph.Detail, ".pytest_cache") ||
+			!strings.Contains(eph.Detail, ".stewardkit-tmp-foo") ||
+			!strings.Contains(eph.Detail, "stewardkit cleanup") {
+			t.Fatalf("unexpected ephemeral_artifacts FAIL detail: %+v", eph)
+		}
+
+		// Removing them via RunCleanup makes ephemeral_artifacts PASS.
+		cleanRep, err := RunCleanup(ctx, repo, CleanupOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("RunCleanup err: %v", err)
+		}
+		if cleanRep.RemovedCount != 2 {
+			t.Fatalf("expected 2 removed artifacts, got %+v", cleanRep)
+		}
+
+		repClean, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(after cleanup) err: %v", err)
+		}
+		if !repClean.OK {
+			t.Fatalf("expected CheckDelivery PASS after RunCleanup; checks=%+v", repClean.Checks)
+		}
+		if ephClean := checksByName(repClean.Checks)["ephemeral_artifacts"]; ephClean.Status != checks.StatusPass {
+			t.Fatalf("expected ephemeral_artifacts PASS after cleanup, got %+v", ephClean)
+		}
+	})
+
+	t.Run("unconfirmed_intent", func(t *testing.T) {
+		t.Parallel()
+		home, repo := setupDeliveryRepo(t, "direct-merge", "feat/unconfirmed-intent")
+
+		writeTestFile(t, filepath.Join(repo, "docs", "intent.md"), "# Intent\n\n- Goal: ship safely (Inferred \u2014 confirm)\n")
+		runGitTest(t, repo, "add", "docs/intent.md")
+		runGitTest(t, repo, "commit", "-m", "add inferred intent marker")
+
+		repFail, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			AllowProtected:  true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(unconfirmed intent) err: %v", err)
+		}
+		if repFail.OK {
+			t.Fatalf("expected CheckDelivery FAIL on unconfirmed intent marker; checks=%+v", repFail.Checks)
+		}
+		uiFail := checksByName(repFail.Checks)["unconfirmed_intent"]
+		if uiFail.Status != checks.StatusFail {
+			t.Fatalf("expected unconfirmed_intent FAIL at delivery, got %+v", uiFail)
+		}
+
+		// Confirm intent by removing marker -> PASS.
+		writeTestFile(t, filepath.Join(repo, "docs", "intent.md"), "# Intent\n\n- Goal: ship safely.\n")
+		runGitTest(t, repo, "add", "docs/intent.md")
+		runGitTest(t, repo, "commit", "-m", "confirm intent")
+
+		repPass, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			AllowProtected:  true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(confirmed intent) err: %v", err)
+		}
+		if !repPass.OK {
+			t.Fatalf("expected CheckDelivery PASS once intent confirmed; checks=%+v", repPass.Checks)
+		}
+		if uiPass := checksByName(repPass.Checks)["unconfirmed_intent"]; uiPass.Status != checks.StatusPass {
+			t.Fatalf("expected unconfirmed_intent PASS, got %+v", uiPass)
+		}
+	})
+
+	t.Run("global_zero_footprint", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatalf("mkdir home: %v", err)
+		}
+		repo := filepath.Join(tmp, "global-repo")
+		writeTestFile(t, filepath.Join(repo, "app.go"), "package main\n")
+		initGitTestRepo(t, repo, "main")
+
+		runGitTest(t, repo, "checkout", "-b", "feat/global-clean")
+		writeTestFile(t, filepath.Join(repo, "app.go"), "package main\n\nfunc main() {}\n")
+		runGitTest(t, repo, "add", "app.go")
+		runGitTest(t, repo, "commit", "-m", "clean global mode change")
+
+		repPass, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(global clean) err: %v", err)
+		}
+		if !repPass.OK {
+			t.Fatalf("expected clean global mode CheckDelivery PASS; checks=%+v", repPass.Checks)
+		}
+		if gzfPass := checksByName(repPass.Checks)["global_zero_footprint"]; gzfPass.Status != checks.StatusPass {
+			t.Fatalf("expected global_zero_footprint PASS, got %+v", gzfPass)
+		}
+
+		// Introducing docs/findings.md in Global Mode violates zero-footprint -> FAIL.
+		writeTestFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings\n")
+		runGitTest(t, repo, "add", "docs/findings.md")
+		runGitTest(t, repo, "commit", "-m", "leak docs/findings.md in global mode")
+
+		repFail, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(global leak) err: %v", err)
+		}
+		if repFail.OK {
+			t.Fatalf("expected CheckDelivery FAIL when docs/findings.md is added in Global Mode; checks=%+v", repFail.Checks)
+		}
+		gzfFail := checksByName(repFail.Checks)["global_zero_footprint"]
+		if gzfFail.Status != checks.StatusFail || !strings.Contains(gzfFail.Detail, "docs/findings.md") {
+			t.Fatalf("expected global_zero_footprint FAIL citing docs/findings.md, got %+v", gzfFail)
+		}
+	})
+
+	t.Run("findings_hygiene", func(t *testing.T) {
+		t.Parallel()
+		home, repo := setupDeliveryRepo(t, "direct-merge", "feat/findings-hygiene")
+
+		// 1. Open finding -> FAIL findings_hygiene.
+		if _, err := findings.RecordFinding(ctx, repo, findings.RecordOptions{
+			FindingID: "F-01",
+			Status:    "Open",
+			Summary:   "Unresolved bug",
+			Triage:    "Kept",
+			Bar:       "Bug",
+			HomeDir:   home,
+		}); err != nil {
+			t.Fatalf("RecordFinding(open): %v", err)
+		}
+		runGitTest(t, repo, "add", "docs/findings.md")
+		runGitTest(t, repo, "commit", "-m", "record open finding")
+
+		repOpen, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(open finding) err: %v", err)
+		}
+		if repOpen.OK {
+			t.Fatalf("expected CheckDelivery FAIL on open finding; checks=%+v", repOpen.Checks)
+		}
+		fhOpen := checksByName(repOpen.Checks)["findings_hygiene"]
+		if fhOpen.Status != checks.StatusFail || !strings.Contains(fhOpen.Detail, "open finding") {
+			t.Fatalf("expected findings_hygiene FAIL mentioning open finding, got %+v", fhOpen)
+		}
+
+		// 2. Close finding without completion stamp -> FAIL findings_hygiene (missing completion stamp).
+		if _, err := findings.RecordFinding(ctx, repo, findings.RecordOptions{
+			FindingID: "F-01",
+			Status:    "Fixed",
+			Summary:   "Resolved bug",
+			Triage:    "Kept",
+			Bar:       "Bug",
+			HomeDir:   home,
+		}); err != nil {
+			t.Fatalf("RecordFinding(fixed): %v", err)
+		}
+		runGitTest(t, repo, "add", "docs/findings.md")
+		runGitTest(t, repo, "commit", "-m", "close finding without completion stamp")
+
+		repNoStamp, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(missing completion stamp) err: %v", err)
+		}
+		if repNoStamp.OK {
+			t.Fatalf("expected CheckDelivery FAIL on missing completion stamp; checks=%+v", repNoStamp.Checks)
+		}
+		fhNoStamp := checksByName(repNoStamp.Checks)["findings_hygiene"]
+		if fhNoStamp.Status != checks.StatusFail || !strings.Contains(fhNoStamp.Detail, "missing completion stamp") {
+			t.Fatalf("expected findings_hygiene FAIL mentioning missing completion stamp, got %+v", fhNoStamp)
+		}
+
+		// 3. Light profile skips findings_hygiene even with missing completion stamp.
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		cfg.Profile = "light"
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatalf("config.WriteConfig(light): %v", err)
+		}
+		runGitTest(t, repo, "add", ".stewardkit.toml")
+		runGitTest(t, repo, "commit", "-m", "switch to light profile")
+
+		repLight, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(light profile) err: %v", err)
+		}
+		fhLight := checksByName(repLight.Checks)["findings_hygiene"]
+		if fhLight.Status != checks.StatusPass || !strings.Contains(fhLight.Detail, "light") {
+			t.Fatalf("expected findings_hygiene PASS skipped in light profile, got %+v", fhLight)
+		}
+
+		// 4. Restore strict profile and stamp completion -> PASS findings_hygiene.
+		cfg.Profile = "strict"
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatalf("config.WriteConfig(strict): %v", err)
+		}
+		if _, err := findings.CompleteBranch(ctx, repo, findings.CompleteOptions{
+			Summary: "All findings fixed.",
+			HomeDir: home,
+		}); err != nil {
+			t.Fatalf("findings.CompleteBranch: %v", err)
+		}
+		runGitTest(t, repo, "add", ".stewardkit.toml", "docs/findings.md")
+		runGitTest(t, repo, "commit", "-m", "complete findings ledger")
+
+		repPass, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(completed findings) err: %v", err)
+		}
+		if !repPass.OK {
+			t.Fatalf("expected CheckDelivery PASS after findings complete; checks=%+v", repPass.Checks)
+		}
+		if fhPass := checksByName(repPass.Checks)["findings_hygiene"]; fhPass.Status != checks.StatusPass {
+			t.Fatalf("expected findings_hygiene PASS, got %+v", fhPass)
+		}
+	})
+
+	t.Run("no_test_figures_in_docs_diff_markdown", func(t *testing.T) {
+		t.Parallel()
+		home, repo := setupDeliveryRepo(t, "direct-merge", "feat/md-figures")
+
+		// Add a concrete test figure to a non-exempt Markdown doc while docs/tests.md is absent.
+		writeTestFile(t, filepath.Join(repo, "docs", "guide.md"), "# Guide\n\nAll 42 tests passed with 98% coverage.\n")
+		runGitTest(t, repo, "add", "docs/guide.md")
+		runGitTest(t, repo, "commit", "-m", "add concrete test figures in guide.md")
+
+		repFail, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(diff md figures) err: %v", err)
+		}
+		if repFail.OK {
+			t.Fatalf("expected CheckDelivery FAIL on diff-added concrete test figure in docs/guide.md; checks=%+v", repFail.Checks)
+		}
+		figFail := checksByName(repFail.Checks)["no_test_figures_in_docs"]
+		if figFail.Status != checks.StatusFail || !strings.Contains(figFail.Detail, "docs/guide.md") {
+			t.Fatalf("expected no_test_figures_in_docs FAIL citing docs/guide.md, got %+v", figFail)
+		}
+
+		// Remove concrete figures -> PASS with preserved skip detail when docs/tests.md is absent.
+		writeTestFile(t, filepath.Join(repo, "docs", "guide.md"), "# Guide\n\nRun the full test suite before delivery.\n")
+		runGitTest(t, repo, "add", "docs/guide.md")
+		runGitTest(t, repo, "commit", "-m", "remove concrete test figures from guide.md")
+
+		repPass, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(clean guide.md) err: %v", err)
+		}
+		if !repPass.OK {
+			t.Fatalf("expected CheckDelivery PASS once concrete figures removed; checks=%+v", repPass.Checks)
+		}
+		figPass := checksByName(repPass.Checks)["no_test_figures_in_docs"]
+		if figPass.Status != checks.StatusPass || !strings.Contains(figPass.Detail, "skipped (docs/tests.md not present; bar.require_tests_doc_parity = false)") {
+			t.Fatalf("expected preserved skip message in no_test_figures_in_docs, got %+v", figPass)
+		}
+	})
+
+	t.Run("real_cases_only", func(t *testing.T) {
+		t.Parallel()
+		home, repo := setupDeliveryRepo(t, "direct-merge", "feat/real-cases")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		cfg.Bar.RealCasesOnly = true
+		cfg.Bar.RequireTestsDocParity = false
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatalf("config.WriteConfig(real_cases_only): %v", err)
+		}
+		// Add an edge-case test entry in docs/tests.md missing provenance (date + source).
+		writeTestFile(t, filepath.Join(repo, "docs", "tests.md"), "# Tests\n\n### tests/test_app.py\n\n- `test_edge_case`: handles nil input.\n")
+		runGitTest(t, repo, "add", ".stewardkit.toml", "docs/tests.md")
+		runGitTest(t, repo, "commit", "-m", "enable real_cases_only without provenance")
+
+		repFail, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(real_cases_only fail) err: %v", err)
+		}
+		if repFail.OK {
+			t.Fatalf("expected CheckDelivery FAIL on real_cases_only provenance violation; checks=%+v", repFail.Checks)
+		}
+		rcFail := checksByName(repFail.Checks)["real_cases_only"]
+		if rcFail.Status != checks.StatusFail || !strings.Contains(rcFail.Detail, "docs/tests.md") {
+			t.Fatalf("expected real_cases_only FAIL citing docs/tests.md, got %+v", rcFail)
+		}
+
+		// Add real-case date + source provenance citation -> PASS.
+		writeTestFile(t, filepath.Join(repo, "docs", "tests.md"), "# Tests\n\n### tests/test_app.py\n\n- `test_edge_case`: handles nil input (real case: 2026-12-19, issue #42).\n")
+		runGitTest(t, repo, "add", "docs/tests.md")
+		runGitTest(t, repo, "commit", "-m", "add real-case provenance citation")
+
+		repPass, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(real_cases_only pass) err: %v", err)
+		}
+		if !repPass.OK {
+			t.Fatalf("expected CheckDelivery PASS once provenance citation added; checks=%+v", repPass.Checks)
+		}
+		if rcPass := checksByName(repPass.Checks)["real_cases_only"]; rcPass.Status != checks.StatusPass {
+			t.Fatalf("expected real_cases_only PASS, got %+v", rcPass)
+		}
+	})
 }

@@ -113,7 +113,8 @@ func formatCompactReminderMarkdown(res *CompactReminderResult) string {
 	b.WriteString("1. **Lead never edits or mutates git when subagents are active** (`subagents`, or `auto` with subagents): delegate repo edits and git/PR commands to matched specialists.\n")
 	b.WriteString("2. **No un-swept post-sweep pushes:** NEVER push any post-sweep code or test edit without a fresh re-sweep (`stewardkit sweep-prep` + clean review passes + `stewardkit sweep-stamp`).\n")
 	b.WriteString("3. **Mandatory independent triage & fix verification:** ALWAYS run independent triage (distinct triager agent/hat; skipped in `light`) and Round 2+ pre-commit fix-verification triage.\n")
-	b.WriteString("4. **Post-compaction re-read:** Re-read `steward-orchestrate` and `steward-sweep` before continuing work or starting a new branch.\n\n")
+	b.WriteString("4. **Post-compaction re-read:** Re-read `steward-orchestrate` and `steward-sweep` before continuing work or starting a new branch.\n")
+	b.WriteString("5. **Mandatory specialist binding on ALL delegated subagents:** Every delegated subagent — including built-in read-only `research`/`Explore`/`Plan` subagents — MUST bind a matched specialist `SKILL.md` (via `stewardkit skills match` pre-diff) and cite `Loaded skill: <name> (<path>) [tailored]`.\n\n")
 
 	if len(res.RequiredReads) > 0 {
 		b.WriteString("### Mandatory Re-Reads\n")

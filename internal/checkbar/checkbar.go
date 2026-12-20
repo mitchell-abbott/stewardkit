@@ -37,6 +37,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
+	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -339,6 +340,7 @@ func (r *CheckBarReport) ToDict() map[string]any {
 type Options struct {
 	BaseRef                *string
 	AllowProtected         bool
+	StagedOnly             bool
 	IncludePrescreens      *bool
 	SkipAdvisoryPrescreens bool
 	SkipDocReaders         bool
@@ -1394,16 +1396,32 @@ type gitCheckContext struct {
 }
 
 type gitContextCache struct {
-	ctx             context.Context
-	root            string
-	cfg             *config.Config
-	explicitBaseRef *string
-	resolved        bool
-	gctx            *gitCheckContext
-	err             error
-	diffLoaded      bool
-	diffRaw         string
-	diffErr         error
+	ctx                    context.Context
+	root                   string
+	cfg                    *config.Config
+	explicitBaseRef        *string
+	stagedOnly             bool
+	resolved               bool
+	gctx                   *gitCheckContext
+	err                    error
+	fromResolvedGit        bool
+	hasWorktreeChanges     bool
+	porcelainReady         bool
+	resolvedCommittedPaths []string
+	resolvedWorktreePaths  []string
+	diffLoaded             bool
+	diffRaw                string
+	diffErr                error
+	stagedDiffLoaded       bool
+	stagedDiffRaw          string
+	stagedDiffErr          error
+	gateDiffLoaded         bool
+	gateDiffRaw            string
+	gateDiffErr            error
+	gateDiffParsed         *parsedUnifiedDiff
+	scopedDiffCache        map[string]parsedUnifiedDiff
+	stagedIndexOIDs        map[string]stagedIndexEntry
+	stagedBlobs            map[string]cachedGitBlob
 }
 
 func (c *gitContextCache) get() (*gitCheckContext, error) {
@@ -1412,7 +1430,41 @@ func (c *gitContextCache) get() (*gitCheckContext, error) {
 	}
 	c.resolved = true
 	c.gctx, c.err = resolveGitCheckContext(c.ctx, c.root, c.cfg, c.explicitBaseRef)
+	c.porcelainReady = true
 	return c.gctx, c.err
+}
+
+func (c *gitContextCache) stagedDiffNameStatusZ(gctx *gitCheckContext) (string, error) {
+	if c.stagedDiffLoaded {
+		return c.stagedDiffRaw, c.stagedDiffErr
+	}
+	c.stagedDiffLoaded = true
+	if gctx == nil || !gctx.inGitRepo || gctx.toplevelResolveErr != nil {
+		return "", nil
+	}
+	diffRes, diffErr := gitutil.RunGit(
+		c.ctx,
+		gctx.gitToplevel,
+		"-c", "core.quotepath=false",
+		"diff",
+		"--cached",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--no-color",
+		"--name-status",
+		"-z",
+		"--",
+		gctx.scope,
+	)
+	if diffErr != nil {
+		c.stagedDiffErr = &CheckBarError{
+			Msg: fmt.Sprintf("unable to inspect staged git diff: %s", prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
+			Err: diffErr,
+		}
+		return "", c.stagedDiffErr
+	}
+	c.stagedDiffRaw = diffRes.Stdout
+	return c.stagedDiffRaw, nil
 }
 
 func (c *gitContextCache) committedDiffNameStatusZ(gctx *gitCheckContext) (string, error) {
@@ -1717,6 +1769,16 @@ func collectGitCacheChangedPaths(
 	includeCommitted bool,
 ) (map[string]bool, error) {
 	changedPaths := make(map[string]bool)
+	if gitCache.stagedOnly {
+		stagedStdout, stagedErr := gitCache.stagedDiffNameStatusZ(gctx)
+		if stagedErr != nil {
+			return nil, stagedErr
+		}
+		for _, rel := range parseDiffChangedPathsZ(stagedStdout, gctx.repoSubpath, gctx.caseInsensitive) {
+			changedPaths[rel] = true
+		}
+		return changedPaths, nil
+	}
 	if includeCommitted {
 		diffStdout, diffErr := gitCache.committedDiffNameStatusZ(gctx)
 		if diffErr != nil {
@@ -1890,13 +1952,15 @@ func checkProtectedFiles(
 
 	var advisoryNote string
 	includeCommitted := false
-	// 1. Committed diff merge-base..HEAD
-	if gctx.headSHA == "" {
-		advisoryNote = "HEAD has no commits yet; inspected working tree only"
-	} else if gctx.diffBase == "" {
-		advisoryNote = fmt.Sprintf("base ref %s not found; inspected working tree only", PythonReprString(gctx.effectiveBase))
-	} else {
-		includeCommitted = true
+	if !gitCache.stagedOnly {
+		// 1. Committed diff merge-base..HEAD
+		if gctx.headSHA == "" {
+			advisoryNote = "HEAD has no commits yet; inspected working tree only"
+		} else if gctx.diffBase == "" {
+			advisoryNote = fmt.Sprintf("base ref %s not found; inspected working tree only", PythonReprString(gctx.effectiveBase))
+		} else {
+			includeCommitted = true
+		}
 	}
 
 	// 2. Collect committed diff (when available) + working tree / staged index changes
@@ -2398,6 +2462,7 @@ func evaluateSpecialistGeneratedAt(
 	caseInsensitive bool,
 	repoDir string,
 	changedPaths map[string]bool,
+	gitCache *gitContextCache,
 ) (checks.CheckResult, []SpecialistGeneratedAtViolation, error) {
 	dirSegs := strings.Split(repoDir, "/")
 	matchedSet := make(map[string]bool)
@@ -2426,25 +2491,51 @@ func evaluateSpecialistGeneratedAt(
 		}, []SpecialistGeneratedAtViolation{}, nil
 	}
 
-	// Open a single os.Root handle and read matched current files FIRST so
-	// deleted specialists (os.ErrNotExist) are skipped with 0 extra git spawns.
-	rootHandle, openErr := openRepoRoot(root)
-	if openErr != nil {
-		return checks.CheckResult{}, nil, openErr
-	}
-	defer rootHandle.Close()
-
 	diskEntries := make([]specialistDiskEntry, 0, len(matchedPaths))
-	for _, relPath := range matchedPaths {
-		content, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relPath, relPath, maxSpecialistSkillBytes)
-		if readErr != nil && errors.Is(readErr, os.ErrNotExist) {
-			continue
+	if gitCache != nil && gitCache.stagedOnly {
+		gctx, gerr := gitCache.get()
+		if gerr != nil {
+			return checks.CheckResult{}, nil, gerr
 		}
-		diskEntries = append(diskEntries, specialistDiskEntry{
-			relPath: relPath,
-			content: content,
-			readErr: readErr,
-		})
+		gitPaths := make([]string, len(matchedPaths))
+		for i, relPath := range matchedPaths {
+			gitPaths[i] = joinRepoSubpathPosix(repoSubpath, relPath)
+		}
+		stagedBlobs, batchErr := gitCache.readStagedBlobs(gctx, gitPaths, maxSpecialistSkillBytes)
+		if batchErr != nil {
+			return checks.CheckResult{}, nil, batchErr
+		}
+		for i, relPath := range matchedPaths {
+			res := stagedBlobs[gitPaths[i]]
+			if !res.found {
+				continue
+			}
+			diskEntries = append(diskEntries, specialistDiskEntry{
+				relPath: relPath,
+				content: res.content,
+				readErr: res.err,
+			})
+		}
+	} else {
+		// Open a single os.Root handle and read matched current files FIRST so
+		// deleted specialists (os.ErrNotExist) are skipped with 0 extra git spawns.
+		rootHandle, openErr := openRepoRoot(root)
+		if openErr != nil {
+			return checks.CheckResult{}, nil, openErr
+		}
+		defer rootHandle.Close()
+
+		for _, relPath := range matchedPaths {
+			content, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relPath, relPath, maxSpecialistSkillBytes)
+			if readErr != nil && errors.Is(readErr, os.ErrNotExist) {
+				continue
+			}
+			diskEntries = append(diskEntries, specialistDiskEntry{
+				relPath: relPath,
+				content: content,
+				readErr: readErr,
+			})
+		}
 	}
 	if len(diskEntries) == 0 {
 		return checks.CheckResult{
@@ -2641,6 +2732,7 @@ func checkSpecialistGeneratedAt(
 		gctx.caseInsensitive,
 		repoDir,
 		changedPaths,
+		gitCache,
 	)
 }
 
@@ -3393,102 +3485,8 @@ func isTestsDocMarkdownFile(name string) bool {
 	return strings.HasSuffix(lower, ".md") && lower != "readme.md"
 }
 
-func collectTestsDocRelFiles(containedPath, repoRoot string) []string {
-	relBase, err := filepath.Rel(repoRoot, containedPath)
-	if err != nil {
-		return nil
-	}
-	relBaseSlash := filepath.ToSlash(relBase)
-	if relBaseSlash == ".." || strings.HasPrefix(relBaseSlash, "../") || filepath.IsAbs(relBase) {
-		return nil
-	}
-
-	repoRootHandle, err := os.OpenRoot(repoRoot)
-	if err != nil {
-		return nil
-	}
-	defer repoRootHandle.Close()
-
-	startRoot := repoRootHandle
-	ownsStart := false
-	startPrefix := ""
-	if relBaseSlash != "." {
-		parts := strings.Split(relBaseSlash, "/")
-		for _, seg := range parts {
-			if seg == "" || seg == "." || seg == ".." {
-				return nil
-			}
-		}
-
-		cur := repoRootHandle
-		ownsCur := false
-		for _, seg := range parts[:len(parts)-1] {
-			next, ok := testparity.OpenSubdirRoot(cur, seg)
-			if ownsCur {
-				_ = cur.Close()
-			}
-			if !ok {
-				return nil
-			}
-			cur = next
-			ownsCur = true
-		}
-
-		leaf := parts[len(parts)-1]
-		linfo, lerr := cur.Lstat(leaf)
-		if lerr != nil || fsutil.IsInfoSymlinkOrJunction(linfo) {
-			if ownsCur {
-				_ = cur.Close()
-			}
-			return nil
-		}
-		if linfo.Mode().IsRegular() {
-			if ownsCur {
-				_ = cur.Close()
-			}
-			return []string{relBaseSlash}
-		}
-		if !linfo.IsDir() {
-			if ownsCur {
-				_ = cur.Close()
-			}
-			return nil
-		}
-
-		sub, openErr := cur.OpenRoot(leaf)
-		if ownsCur {
-			_ = cur.Close()
-		}
-		if openErr != nil {
-			return nil
-		}
-		sinfo, statErr := sub.Stat(".")
-		if statErr != nil || !sinfo.IsDir() || !os.SameFile(linfo, sinfo) {
-			_ = sub.Close()
-			return nil
-		}
-		startRoot = sub
-		ownsStart = true
-		startPrefix = relBaseSlash
-	}
-	if ownsStart {
-		defer startRoot.Close()
-	}
-
-	var collected []string
-	testparity.WalkOpenRootPreOrder(startRoot, testparity.RootWalkOptions{
-		MaxDepth:            maxTestsDocDirDepth,
-		StartRelPosix:       startPrefix,
-		RejectPathSepInName: true,
-		VerifyEntryLstat:    true,
-		SkipDir:             func(name, _ string) bool { return skipDocsDirs[name] },
-		MatchFile:           isTestsDocMarkdownFile,
-		VisitFile: func(_ *os.Root, relFilePosix, _, _ string) {
-			collected = append(collected, relFilePosix)
-		},
-	})
-	sort.Strings(collected)
-	return collected
+func collectTestsDocRelFiles(containedPath, repoRoot string) ([]string, error) {
+	return collectContainedMarkdownRelFiles(containedPath, repoRoot, isTestsDocMarkdownFile)
 }
 
 func splitMarkdownLines(content string) []string {
@@ -3501,20 +3499,15 @@ func splitMarkdownLines(content string) []string {
 	return strings.Split(norm, "\n")
 }
 
-func scanContainedTestsDocForFigures(
+func scanTestsDocRelFilesForFigures(
 	root string,
-	contained string,
+	relFiles []string,
 	allowISODates bool,
 ) ([]FigureViolation, []string) {
-	info, err := os.Lstat(contained)
-	if err != nil || (!info.Mode().IsRegular() && !info.IsDir()) {
-		return []FigureViolation{}, []string{}
-	}
-
 	violations := []FigureViolation{}
 	parseErrors := []string{}
 
-	for _, relFile := range collectTestsDocRelFiles(contained, root) {
+	for _, relFile := range relFiles {
 		redactedFile := prescreens.RedactSecretsInText(relFile)
 		content, readErr := fsutil.ReadRegularUTF8InRoot(root, relFile, testparsers.MaxParserReadBytes)
 		if readErr != nil {
@@ -3527,210 +3520,37 @@ func scanContainedTestsDocForFigures(
 			continue
 		}
 
-		var inFenceChar byte
-		inFenceLen := 0
-		inPEMBody := false
-
-		for idx, rawLine := range splitMarkdownLines(content) {
-			lineNo := idx + 1
-			strippedLead := strings.TrimLeft(rawLine, " ")
-			indent := len(rawLine) - len(strippedLead)
-
-			if inFenceLen > 0 {
-				if indent <= 3 && len(strippedLead) >= inFenceLen && strippedLead[0] == inFenceChar {
-					k := 0
-					for k < len(strippedLead) && strippedLead[k] == inFenceChar {
-						k++
-					}
-					if k >= inFenceLen && strings.TrimSpace(strippedLead[k:]) == "" {
-						inFenceChar = 0
-						inFenceLen = 0
-					}
-				}
-				continue
-			}
-
-			if indent <= 3 && len(strippedLead) >= 3 && (strippedLead[0] == '`' || strippedLead[0] == '~') {
-				fc := strippedLead[0]
-				k := 0
-				for k < len(strippedLead) && strippedLead[k] == fc {
-					k++
-				}
-				if k >= 3 {
-					infoStr := strippedLead[k:]
-					if !(fc == '`' && strings.IndexByte(infoStr, '`') >= 0) {
-						inFenceChar = fc
-						inFenceLen = k
-						inPEMBody = false
-						continue
-					}
-				}
-			}
-
-			if isHeadingLine(rawLine) {
-				inPEMBody = prescreens.AdvancePEMState(rawLine, inPEMBody)
-				continue
-			}
-
-			if inPEMBody && !strings.Contains(rawLine, "PRIVATE KEY") {
-				continue
-			}
-
-			if !inPEMBody && !hasASCIIDigit(rawLine) {
-				inPEMBody = prescreens.AdvancePEMState(rawLine, false)
-				continue
-			}
-
-			redactedLine, nextInPEM := prescreens.RedactDocumentLine(rawLine, inPEMBody)
-			inPEMBody = nextInPEM
-
-			prose := stripInlineCodeSpans(redactedLine)
-			prose = stripSafeTechTokens(prose)
-
-			hasDigit, hasLetter := scanProseFlags(prose)
-			if !hasDigit {
-				continue
-			}
-
-			var proseLower string
-			if hasLetter {
-				proseLower = asciiLower(prose)
-			}
-			var occupiedMask []bool
-			var excerpt string
-			excerptReady := false
-
-			for _, spec := range figurePatterns {
-				if allowISODates && spec.reason == "iso_date" {
-					continue
-				}
-				switch spec.reason {
-				case "currency":
-					if !strings.ContainsAny(prose, "$€£¥") {
-						continue
-					}
-				case "percentage":
-					if strings.IndexByte(prose, '%') < 0 {
-						continue
-					}
-				case "iso_date":
-					if strings.IndexByte(prose, '-') < 0 || (!strings.Contains(prose, "19") && !strings.Contains(prose, "20")) {
-						continue
-					}
-				case "quantity_with_unit", "assertion_figure":
-					if !hasLetter {
-						continue
-					}
-				case "decimal_number":
-					if strings.IndexByte(prose, '.') < 0 {
-						continue
-					}
-				}
-				remaining := maxFigureViolations - len(violations)
-				if remaining <= 0 {
-					return violations, parseErrors
-				}
-				recordMatch := func(start, end int, checkOverlap bool) bool {
-					if start > 0 {
-						prev := prose[start-1]
-						if spec.rejectPrevDigit && prev >= '0' && prev <= '9' {
-							return false
-						}
-						if spec.rejectPrevComma && prev == ',' {
-							return false
-						}
-					}
-					if spec.requireTrailingWB && isWordAtByte(prose, end) {
-						return false
-					}
-					if occupiedMask == nil {
-						occupiedMask = make([]bool, len(prose))
-					} else if checkOverlap {
-						for p := start; p < end; p++ {
-							if occupiedMask[p] {
-								return false
-							}
-						}
-					}
-					for p := start; p < end; p++ {
-						occupiedMask[p] = true
-					}
-					if !excerptReady {
-						excerpt = prescreens.TruncateExcerptRunes(redactedLine, 120)
-						excerptReady = true
-					}
-					violations = append(violations, FigureViolation{
-						File:    redactedFile,
-						Line:    lineNo,
-						Match:   strings.Clone(prose[start:end]),
-						Reason:  spec.reason,
-						Excerpt: excerpt,
-					})
-					return len(violations) >= maxFigureViolations
-				}
-				switch spec.reason {
-				case "quantity_with_unit":
-					for _, loc := range findQuantityWithUnitMatches(proseLower, occupiedMask, remaining) {
-						if recordMatch(loc[0], loc[1], false) {
-							return violations, parseErrors
-						}
-					}
-				case "assertion_figure":
-					for _, loc := range findAssertionFigureMatches(proseLower, occupiedMask, remaining) {
-						if recordMatch(loc[0], loc[1], false) {
-							return violations, parseErrors
-						}
-					}
-				default:
-					target := prose
-					if spec.matchLower {
-						target = proseLower
-					}
-					const (
-						figureMatchMinBatchSize = 8
-						figureMatchBatchSize    = 1024
-					)
-					for off := 0; off < len(target); {
-						if spec.startsWithWB && off > 0 && isASCIIWordByte(target[off-1]) {
-							for off < len(target) && isASCIIWordByte(target[off]) {
-								off++
-							}
-							if off >= len(target) {
-								break
-							}
-						}
-						batch := maxFigureViolations - len(violations)
-						if batch < figureMatchMinBatchSize {
-							batch = figureMatchMinBatchSize
-						} else if batch > figureMatchBatchSize {
-							batch = figureMatchBatchSize
-						}
-						batchLocs := spec.re.FindAllStringIndex(target[off:], batch)
-						if len(batchLocs) == 0 {
-							break
-						}
-						baseOff := off
-						for _, loc := range batchLocs {
-							if recordMatch(baseOff+loc[0], baseOff+loc[1], true) {
-								return violations, parseErrors
-							}
-						}
-						if len(batchLocs) < batch {
-							break
-						}
-						lastEnd := baseOff + batchLocs[len(batchLocs)-1][1]
-						if lastEnd <= off {
-							off++
-						} else {
-							off = lastEnd
-						}
-					}
-				}
-			}
+		remaining := maxFigureViolations - len(violations)
+		if remaining <= 0 {
+			return violations, parseErrors
+		}
+		found := scanMarkdownLinesForFigures(
+			redactedFile,
+			splitMarkdownLines(content),
+			allowISODates,
+			false,
+			nil,
+			remaining,
+		)
+		violations = append(violations, found...)
+		if len(violations) >= maxFigureViolations {
+			return violations, parseErrors
 		}
 	}
 
 	return violations, parseErrors
+}
+
+func scanContainedTestsDocForFigures(
+	root string,
+	contained string,
+	allowISODates bool,
+) ([]FigureViolation, []string) {
+	relFiles, collectErr := collectTestsDocRelFiles(contained, root)
+	if collectErr != nil {
+		return []FigureViolation{}, []string{prescreens.RedactSecretsInText(collectErr.Error())}
+	}
+	return scanTestsDocRelFilesForFigures(root, relFiles, allowISODates)
 }
 
 // ScanTestsDocForFigures scans docs.tests (file or directory) inside repoRoot
@@ -3815,8 +3635,10 @@ func checkDocReadersGate(
 }
 
 func checkNoTestFiguresGate(
+	ctx context.Context,
 	root string,
 	cfg *config.Config,
+	gitCache *gitContextCache,
 	parseErrors *[]string,
 ) (checks.CheckResult, []FigureViolation) {
 	if cfg.Mode != config.ModeProject {
@@ -3859,8 +3681,73 @@ func checkNoTestFiguresGate(
 		}, []FigureViolation{}
 	}
 
-	info, statErr := os.Lstat(contained)
-	if statErr != nil || (!info.Mode().IsRegular() && !info.IsDir()) {
+	violations := []FigureViolation{}
+	figParseErrors := []string{}
+	testsDocPresent := false
+	usedStaged, stagedPresent, stagedViols, stagedErrs := scanStagedTestsDocForFigures(root, contained, cfg.Bar.RealCasesOnly, gitCache)
+	if usedStaged {
+		testsDocPresent = stagedPresent
+		violations = append(violations, stagedViols...)
+		figParseErrors = append(figParseErrors, stagedErrs...)
+	} else {
+		relFiles, collectErr := collectTestsDocRelFiles(contained, root)
+		if collectErr != nil {
+			figParseErrors = append(figParseErrors, prescreens.RedactSecretsInText(collectErr.Error()))
+		} else if len(relFiles) > 0 {
+			testsDocPresent = true
+			docViols, docErrs := scanTestsDocRelFilesForFigures(root, relFiles, cfg.Bar.RealCasesOnly)
+			violations = append(violations, docViols...)
+			figParseErrors = append(figParseErrors, docErrs...)
+		} else {
+			info, statErr := os.Lstat(contained)
+			testsDocPresent = statErr == nil && info.IsDir()
+		}
+	}
+
+	diffViolCount := 0
+	if gitCache != nil && len(violations) < maxFigureViolations {
+		diffViols, diffErrs, diffErr := scanDiffMarkdownForFiguresWithCache(
+			ctx,
+			root,
+			cfg,
+			gitCache,
+			maxFigureViolations-len(violations),
+		)
+		if diffErr != nil {
+			figParseErrors = append(figParseErrors, prescreens.RedactSecretsInText(diffErr.Error()))
+		} else {
+			diffViolCount = len(diffViols)
+			violations = append(violations, diffViols...)
+			figParseErrors = append(figParseErrors, diffErrs...)
+		}
+	}
+
+	*parseErrors = append(*parseErrors, figParseErrors...)
+
+	if len(violations) > 0 || len(figParseErrors) > 0 {
+		var parts []string
+		if len(violations) > 0 {
+			first := violations[0]
+			scopeLabel := docsTests
+			if diffViolCount > 0 && (!testsDocPresent || diffViolCount == len(violations)) {
+				scopeLabel = "docs"
+			}
+			parts = append(parts, fmt.Sprintf(
+				"%d concrete test figure(s) in %s (e.g., %s:%d %s: %s)",
+				len(violations), scopeLabel, first.File, first.Line, first.Reason, PythonReprString(first.Match),
+			))
+		}
+		if len(figParseErrors) > 0 {
+			parts = append(parts, fmt.Sprintf("%d parse error(s)", len(figParseErrors)))
+		}
+		return checks.CheckResult{
+			Name:   "no_test_figures_in_docs",
+			Status: checks.StatusFail,
+			Detail: strings.Join(parts, "; "),
+		}, violations
+	}
+
+	if !testsDocPresent {
 		if !cfg.Bar.RequireTestsDocParity {
 			return checks.CheckResult{
 				Name:   "no_test_figures_in_docs",
@@ -3873,28 +3760,6 @@ func checkNoTestFiguresGate(
 			Status: checks.StatusWarn,
 			Detail: fmt.Sprintf("%s not found", docsTests),
 		}, []FigureViolation{}
-	}
-
-	violations, figParseErrors := scanContainedTestsDocForFigures(root, contained, cfg.Bar.RealCasesOnly)
-	*parseErrors = append(*parseErrors, figParseErrors...)
-
-	if len(violations) > 0 || len(figParseErrors) > 0 {
-		var parts []string
-		if len(violations) > 0 {
-			first := violations[0]
-			parts = append(parts, fmt.Sprintf(
-				"%d concrete test figure(s) in %s (e.g., %s:%d %s: %s)",
-				len(violations), docsTests, first.File, first.Line, first.Reason, PythonReprString(first.Match),
-			))
-		}
-		if len(figParseErrors) > 0 {
-			parts = append(parts, fmt.Sprintf("%d parse error(s)", len(figParseErrors)))
-		}
-		return checks.CheckResult{
-			Name:   "no_test_figures_in_docs",
-			Status: checks.StatusFail,
-			Detail: strings.Join(parts, "; "),
-		}, violations
 	}
 
 	return checks.CheckResult{
@@ -4190,7 +4055,7 @@ func collectGitPrescreenInputs(
 
 	var diffTargetArgs []string
 	primaryDiffBase := ""
-	if gctx.headSHA == "" {
+	if gitCache.stagedOnly || gctx.headSHA == "" {
 		diffTargetArgs = []string{"--cached"}
 	} else if gctx.diffBase != "" {
 		primaryDiffBase = gctx.diffBase
@@ -4244,6 +4109,16 @@ func collectGitPrescreenInputs(
 			}
 		}
 		diffAcc.Append(diffRes.Stdout)
+	}
+
+	if gitCache.stagedOnly {
+		return &gitPrescreenInputs{
+			diffText:        diffAcc.String(),
+			changedPaths:    reviewableRel,
+			repoSubpath:     gctx.repoSubpath,
+			exemptPatterns:  exemptPatterns,
+			caseInsensitive: gctx.caseInsensitive,
+		}, nil
 	}
 
 	if gctx.porcelainErr != nil {
@@ -4418,11 +4293,12 @@ func ResolveRepoRoot(repoRoot string) (string, error) {
 	return ResolveExistingDir(expandedRepo, repoRoot, "repository", "resolve")
 }
 
-func prepareGitBarGate(
+func prepareGitBarGateWithOptions(
 	ctx context.Context,
 	root string,
 	cfg *config.Config,
 	baseRef *string,
+	stagedOnly bool,
 ) (context.Context, string, *gitContextCache, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -4452,8 +4328,18 @@ func prepareGitBarGate(
 		root:            resolvedRoot,
 		cfg:             cfg,
 		explicitBaseRef: validatedBase,
+		stagedOnly:      stagedOnly,
 	}
 	return ctx, resolvedRoot, gitCache, nil
+}
+
+func prepareGitBarGate(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	baseRef *string,
+) (context.Context, string, *gitContextCache, error) {
+	return prepareGitBarGateWithOptions(ctx, root, cfg, baseRef, false)
 }
 
 // CheckProtectedFilesGate evaluates the protected_files Bar gate using an
@@ -4477,9 +4363,10 @@ func CheckProtectedFilesGate(
 	return res, nil
 }
 
-// CheckNoTestFiguresGate evaluates the no_test_figures_in_docs Bar gate using an
-// already-loaded Config without re-loading config or spawning git commands.
-func CheckNoTestFiguresGate(root string, cfg *config.Config) checks.CheckResult {
+func runNoTestFiguresGateForBase(ctx context.Context, root string, cfg *config.Config, baseRef string) checks.CheckResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if cfg == nil {
 		return checks.CheckResult{
 			Name:   "no_test_figures_in_docs",
@@ -4496,20 +4383,38 @@ func CheckNoTestFiguresGate(root string, cfg *config.Config) checks.CheckResult 
 	}
 	if cfg.Mode != config.ModeProject || !cfg.Bar.NoTestFiguresInDocs {
 		var parseErrors []string
-		res, _ := checkNoTestFiguresGate(root, cfg, &parseErrors)
+		res, _ := checkNoTestFiguresGate(ctx, root, cfg, nil, &parseErrors)
 		return res
 	}
-	resolvedRoot, err := ResolveRepoRoot(root)
+	var basePtr *string
+	if trimmed := strings.TrimSpace(baseRef); trimmed != "" {
+		basePtr = &trimmed
+	}
+	ctx, resolvedRoot, gitCache, err := prepareGitBarGateWithOptions(ctx, root, cfg, basePtr, false)
 	if err != nil {
 		return checks.CheckResult{
 			Name:   "no_test_figures_in_docs",
 			Status: checks.StatusFail,
-			Detail: err.Error(),
+			Detail: prescreens.RedactSecretsInText(err.Error()),
 		}
 	}
 	var parseErrors []string
-	res, _ := checkNoTestFiguresGate(resolvedRoot, cfg, &parseErrors)
+	res, _ := checkNoTestFiguresGate(ctx, resolvedRoot, cfg, gitCache, &parseErrors)
 	return res
+}
+
+// CheckNoTestFiguresGateForBase evaluates the no_test_figures_in_docs Bar gate
+// using an already-loaded Config (full-file docs.tests scan plus diff-added
+// lines on non-exempt Markdown files diffed against baseRef when non-empty).
+func CheckNoTestFiguresGateForBase(ctx context.Context, repoRoot string, cfg *config.Config, baseRef string) checks.CheckResult {
+	return runNoTestFiguresGateForBase(ctx, repoRoot, cfg, baseRef)
+}
+
+// CheckNoTestFiguresGate evaluates the no_test_figures_in_docs Bar gate using an
+// already-loaded Config (full-file docs.tests scan plus diff-added lines on
+// non-exempt Markdown files diffed against cfg.Git.DefaultBranch).
+func CheckNoTestFiguresGate(root string, cfg *config.Config) checks.CheckResult {
+	return runNoTestFiguresGateForBase(context.Background(), root, cfg, "")
 }
 
 // CheckSpecialistGeneratedAtGate evaluates the specialist_generated_at hard
@@ -4624,6 +4529,7 @@ type ResolvedGitInput struct {
 	CommittedChangedPaths []string
 	HasWorktreeChanges    bool
 	WorktreeChangedPaths  []string
+	DiffText              string
 }
 
 func collectResolvedGitChangedPaths(
@@ -4867,6 +4773,7 @@ func CheckFoldedGitBarGatesWithResolvedGit(
 				gitIn.CaseInsensitive,
 				repoDir,
 				changedPaths,
+				nil,
 			)
 			if err != nil {
 				return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
@@ -4958,6 +4865,7 @@ func CheckSpecialistGeneratedAtWithResolvedGit(
 		gitIn.CaseInsensitive,
 		repoDir,
 		changedPaths,
+		nil,
 	)
 	if err != nil {
 		return checks.CheckResult{}, err
@@ -5067,6 +4975,7 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 		root:            root,
 		cfg:             cfg,
 		explicitBaseRef: validatedBase,
+		stagedOnly:      opts.StagedOnly,
 	}
 
 	protCheck, protectedViolations, err := checkProtectedFiles(ctx, root, cfg, opts.AllowProtected, gitCache)
@@ -5080,7 +4989,7 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 	if !opts.SkipDocReaders {
 		docCheck, docReaders = checkDocReadersGate(root, cfg, &parseErrors)
 	}
-	figCheck, figureViolations := checkNoTestFiguresGate(root, cfg, &parseErrors)
+	figCheck, figureViolations := checkNoTestFiguresGate(ctx, root, cfg, gitCache, &parseErrors)
 	specGenCheck, specGenViolations, err := checkSpecialistGeneratedAt(ctx, root, cfg, gitCache)
 	if err != nil {
 		return nil, err
@@ -5093,13 +5002,65 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 	if err != nil {
 		return nil, err
 	}
+	var gitHygieneCheck checks.CheckResult
+	if gctx, gerr := gitCache.get(); gerr == nil && (gctx == nil || !gctx.inGitRepo) {
+		gitHygieneCheck = checks.CheckResult{
+			Name:   "git_hygiene",
+			Status: checks.StatusPass,
+			Detail: "skipped (not a git repository)",
+		}
+	} else {
+		gitHygieneCheck = doctor.CheckGitHygiene(ctx, root, cfg)
+	}
+	globalZeroFootprintCheck := checkGlobalZeroFootprintWithCache(root, cfg, gitCache)
+	unconfirmedIntentCheck := checkUnconfirmedIntentWithCache(ctx, root, cfg, false, gitCache)
+	realCasesOnlyCheck := checkRealCasesOnlyWithCache(ctx, root, cfg, gitCache)
+	hygieneBaseRef := ""
+	hygieneDiffBase := ""
+	if gctx, gerr := gitCache.get(); gerr == nil && gctx != nil && gctx.inGitRepo && gctx.toplevelResolveErr == nil {
+		hygieneBaseRef = gctx.effectiveBase
+		hygieneDiffBase = gctx.diffBase
+	}
+	if hygieneBaseRef == "" && validatedBase != nil {
+		hygieneBaseRef = *validatedBase
+	}
+	var findingsHygieneCheck checks.CheckResult
+	hygieneRep, hygieneErr := findings.CheckFindingsHygiene(ctx, root, findings.HygieneOptions{
+		BaseRef:          hygieneBaseRef,
+		DiffBase:         hygieneDiffBase,
+		StagedOnly:       opts.StagedOnly,
+		RequireZeroOpen:  false,
+		RequireCompleted: false,
+		HomeDir:          opts.HomeDir,
+		Config:           cfg,
+	})
+	if hygieneErr != nil {
+		findingsHygieneCheck = checks.CheckResult{
+			Name:   "findings_hygiene",
+			Status: checks.StatusFail,
+			Detail: prescreens.RedactSecretsInText(hygieneErr.Error()),
+		}
+	} else {
+		findingsHygieneCheck = hygieneRep.Check
+	}
 
-	checkList := make([]checks.CheckResult, 0, 10)
+	checkList := make([]checks.CheckResult, 0, 15)
 	checkList = append(checkList, protCheck)
 	if !opts.SkipDocReaders {
 		checkList = append(checkList, docCheck)
 	}
-	checkList = append(checkList, figCheck, specGenCheck, specFreshCheck, intentPropCheck)
+	checkList = append(
+		checkList,
+		figCheck,
+		specGenCheck,
+		specFreshCheck,
+		intentPropCheck,
+		gitHygieneCheck,
+		globalZeroFootprintCheck,
+		unconfirmedIntentCheck,
+		realCasesOnlyCheck,
+		findingsHygieneCheck,
+	)
 	prescreenFindings := []prescreens.PrescreenFinding{}
 
 	includePrescreens := opts.IncludePrescreens == nil || *opts.IncludePrescreens

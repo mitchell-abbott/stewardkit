@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -541,9 +542,9 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	deepFiles := collectTestsDocRelFiles(filepath.Join(resolvedDeepRepo, "docs", "tests"), resolvedDeepRepo)
-	if len(deepFiles) != 1 || deepFiles[0] != "docs/tests/top.md" {
-		t.Errorf("collectTestsDocRelFiles depth cap = %v, want [docs/tests/top.md]", deepFiles)
+	deepFiles, err := collectTestsDocRelFiles(filepath.Join(resolvedDeepRepo, "docs", "tests"), resolvedDeepRepo)
+	if err != nil || len(deepFiles) != 1 || deepFiles[0] != "docs/tests/top.md" {
+		t.Errorf("collectTestsDocRelFiles depth cap = (%v, %v), want ([docs/tests/top.md], nil)", deepFiles, err)
 	}
 
 	// ResolveRepoRoot rejects non-directory repo path with a clean "not a directory" CheckBarError
@@ -576,17 +577,17 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 		}
 
 		// Multi-segment directory path whose intermediate segment ("docs") is an in-root symlink must be rejected.
-		if got := collectTestsDocRelFiles(filepath.Join(resolvedSymRepo, "docs", "tests"), resolvedSymRepo); len(got) != 0 {
-			t.Errorf("collectTestsDocRelFiles(docs/tests via intermediate symlink) = %v, want empty", got)
+		if got, err := collectTestsDocRelFiles(filepath.Join(resolvedSymRepo, "docs", "tests"), resolvedSymRepo); err == nil || len(got) != 0 {
+			t.Errorf("collectTestsDocRelFiles(docs/tests via intermediate symlink) = (%v, %v), want empty + error", got, err)
 		}
 		// Multi-segment file path whose intermediate segment ("docs") is an in-root symlink must also be rejected.
-		if got := collectTestsDocRelFiles(filepath.Join(resolvedSymRepo, "docs", "tests.md"), resolvedSymRepo); len(got) != 0 {
-			t.Errorf("collectTestsDocRelFiles(docs/tests.md via intermediate symlink) = %v, want empty", got)
+		if got, err := collectTestsDocRelFiles(filepath.Join(resolvedSymRepo, "docs", "tests.md"), resolvedSymRepo); err == nil || len(got) != 0 {
+			t.Errorf("collectTestsDocRelFiles(docs/tests.md via intermediate symlink) = (%v, %v), want empty + error", got, err)
 		}
 		// Direct non-symlinked multi-segment file path still succeeds.
-		gotRealFile := collectTestsDocRelFiles(filepath.Join(resolvedSymRepo, "real_docs", "tests.md"), resolvedSymRepo)
-		if len(gotRealFile) != 1 || gotRealFile[0] != "real_docs/tests.md" {
-			t.Errorf("collectTestsDocRelFiles(real_docs/tests.md) = %v, want [real_docs/tests.md]", gotRealFile)
+		gotRealFile, err := collectTestsDocRelFiles(filepath.Join(resolvedSymRepo, "real_docs", "tests.md"), resolvedSymRepo)
+		if err != nil || len(gotRealFile) != 1 || gotRealFile[0] != "real_docs/tests.md" {
+			t.Errorf("collectTestsDocRelFiles(real_docs/tests.md) = (%v, %v), want ([real_docs/tests.md], nil)", gotRealFile, err)
 		}
 	})
 
@@ -614,14 +615,14 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 			"docs/tests/nested/UPPER.MD",
 			"docs/tests/nested/beta.md",
 		}
-		got := collectTestsDocRelFiles(filepath.Join(resolvedWalkRepo, "docs", "tests"), resolvedWalkRepo)
-		if !slices.Equal(got, want) {
-			t.Errorf("collectTestsDocRelFiles(docs/tests) = %v, want %v", got, want)
+		got, err := collectTestsDocRelFiles(filepath.Join(resolvedWalkRepo, "docs", "tests"), resolvedWalkRepo)
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("collectTestsDocRelFiles(docs/tests) = (%v, %v), want (%v, nil)", got, err, want)
 		}
 		// Walking repo root itself (relBaseSlash == ".") must also work cleanly and apply the same filters.
-		gotRoot := collectTestsDocRelFiles(resolvedWalkRepo, resolvedWalkRepo)
-		if !slices.Equal(gotRoot, want) {
-			t.Errorf("collectTestsDocRelFiles(repoRoot) = %v, want %v", gotRoot, want)
+		gotRoot, err := collectTestsDocRelFiles(resolvedWalkRepo, resolvedWalkRepo)
+		if err != nil || !slices.Equal(gotRoot, want) {
+			t.Errorf("collectTestsDocRelFiles(repoRoot) = (%v, %v), want (%v, nil)", gotRoot, err, want)
 		}
 	})
 
@@ -1051,13 +1052,13 @@ func TestCheckBarPrescreensAndUntrackedAdversarial(t *testing.T) {
 		}
 	}
 
-	// --no-prescreens omits all prescreen checks and passes (since protected/doc_readers/figures/specialist_generated_at/repo_specialists_fresh/intent_propagation are clean)
+	// --no-prescreens omits all prescreen checks and passes (11 base checks)
 	noPsRep, err := RunCheckBar(ctx, repo, Options{IncludePrescreens: Bool(false), HomeDir: home})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !noPsRep.OK || len(noPsRep.Checks) != 6 || len(noPsRep.PrescreenFindings) != 0 {
-		t.Errorf("--no-prescreens expected 6 clean checks, got ok=%v checks=%+v findings=%+v", noPsRep.OK, noPsRep.Checks, noPsRep.PrescreenFindings)
+	if !noPsRep.OK || len(noPsRep.Checks) != 11 || len(noPsRep.PrescreenFindings) != 0 {
+		t.Errorf("--no-prescreens expected 11 clean checks, got ok=%v checks=%+v findings=%+v", noPsRep.OK, noPsRep.Checks, noPsRep.PrescreenFindings)
 	}
 
 	// bar.performance_audit = false skips perf_prescreen
@@ -1961,8 +1962,8 @@ func TestCheckBarSharedGitContextEdgeCases(t *testing.T) {
 	if !nonGitRep.OK {
 		t.Fatalf("non-git repo expected ok=true, got checks=%+v", nonGitRep.Checks)
 	}
-	if len(nonGitRep.Checks) != 6 {
-		t.Errorf("non-git repo expected 6 checks (no prescreens), got %d: %+v", len(nonGitRep.Checks), nonGitRep.Checks)
+	if len(nonGitRep.Checks) != 11 {
+		t.Errorf("non-git repo expected 11 checks (no prescreens), got %d: %+v", len(nonGitRep.Checks), nonGitRep.Checks)
 	}
 	nonGitProt := findCheck(t, nonGitRep.Checks, "protected_files")
 	if nonGitProt.Status != checks.StatusWarn || !strings.Contains(nonGitProt.Detail, "not a git repository") {
@@ -4715,4 +4716,1166 @@ func TestCheckBarReportJSONNoEscapeAndRedaction(t *testing.T) {
 			t.Errorf("zero CheckBarReport.MarshalJSON missing %s in %s", field, string(zRaw))
 		}
 	}
+}
+
+func TestCheckBarWave4AGates(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("GATE06_GitHygieneAndStagedOnly", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(tmp, "repo")
+		initGitRepoTest(t, repo, "main")
+		opts := defaultProjectConfigOpts()
+		opts.protectedFiles = []string{"docs/intent.md"}
+		writeProjectConfigTest(t, repo, opts)
+		writeFileTest(t, repo, "docs/intent.md", "# Intent\n\n- Stable owner decision.\n")
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
+		writeFileTest(t, repo, "src/app.py", "def ok():\n    return True\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+		runGitTest(t, repo, "checkout", "-b", "feat/staged-check")
+
+		// 1. Unstaged protected edit + unstaged secret + untracked secret file are
+		// ignored under StagedOnly: true when only a clean file is staged.
+		fakeGH := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		writeFileTest(t, repo, "docs/intent.md", "# Intent\n\n- Unstaged protected edit.\n")
+		writeFileTest(t, repo, "src/app.py", "def ok():\n    return True\n# staged clean\n")
+		runGitTest(t, repo, "add", "src/app.py")
+		// Now add an unstaged secret on top of staged src/app.py and an untracked secret file.
+		writeFileTest(t, repo, "src/app.py", "TOKEN = \""+fakeGH+"\"\n")
+		writeFileTest(t, repo, "src/untracked_secret.py", "SECRET = \""+fakeGH+"\"\n")
+
+		stagedRep, err := RunCheckBar(ctx, repo, Options{StagedOnly: true, HomeDir: home})
+		if err != nil {
+			t.Fatalf("StagedOnly RunCheckBar failed: %v", err)
+		}
+		if !stagedRep.OK {
+			t.Fatalf("expected StagedOnly RunCheckBar OK=true ignoring unstaged edits, got checks=%+v", stagedRep.Checks)
+		}
+		if prot := findCheck(t, stagedRep.Checks, "protected_files"); prot.Status != checks.StatusPass {
+			t.Errorf("StagedOnly protected_files = %+v, want PASS", prot)
+		}
+		if sec := findCheck(t, stagedRep.Checks, "secret_scan"); sec.Status != checks.StatusPass {
+			t.Errorf("StagedOnly secret_scan = %+v, want PASS", sec)
+		}
+		if hyg := findCheck(t, stagedRep.Checks, "git_hygiene"); hyg.Status != checks.StatusPass {
+			t.Errorf("StagedOnly git_hygiene = %+v, want PASS", hyg)
+		}
+
+		// Without StagedOnly, the unstaged protected edit and secret MUST fail.
+		fullRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("full RunCheckBar failed: %v", err)
+		}
+		if fullRep.OK {
+			t.Fatalf("expected full RunCheckBar OK=false on unstaged protected edit & secret")
+		}
+		if prot := findCheck(t, fullRep.Checks, "protected_files"); prot.Status != checks.StatusFail {
+			t.Errorf("full protected_files = %+v, want FAIL", prot)
+		}
+		if sec := findCheck(t, fullRep.Checks, "secret_scan"); sec.Status != checks.StatusFail {
+			t.Errorf("full secret_scan = %+v, want FAIL", sec)
+		}
+
+		// 2. Staging a blocked glob (.env) fails git_hygiene even under StagedOnly.
+		writeFileTest(t, repo, ".env", "API_KEY=dummy\n")
+		runGitTest(t, repo, "add", ".env")
+		blockedRep, err := RunCheckBar(ctx, repo, Options{StagedOnly: true, HomeDir: home})
+		if err != nil {
+			t.Fatalf("StagedOnly blocked-glob RunCheckBar failed: %v", err)
+		}
+		if blockedRep.OK {
+			t.Fatalf("expected OK=false when .env is staged")
+		}
+		if hyg := findCheck(t, blockedRep.Checks, "git_hygiene"); hyg.Status != checks.StatusFail || !strings.Contains(hyg.Detail, ".env") {
+			t.Errorf("git_hygiene = %+v, want FAIL citing .env", hyg)
+		}
+	})
+
+	t.Run("GATE07_GlobalZeroFootprint", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(tmp, "third_party")
+		initGitRepoTest(t, repo, "main")
+
+		// Pre-commit files on main matching StewardKit artifact paths to simulate
+		// a third-party repository: MUST NOT be flagged by global_zero_footprint!
+		writeFileTest(t, repo, "README.md", "# Third-Party Repo\n")
+		writeFileTest(t, repo, "docs/findings.md", "# Pre-existing Audit Notes\n")
+		writeFileTest(t, repo, "docs/nits/helper.py", "x = 1\n")
+		writeFileTest(t, repo, ".stewardkit/specialists/backend/SKILL.md", "# Pre-existing file\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "pre-existing third-party layout")
+		runGitTest(t, repo, "checkout", "-b", "feat/work")
+
+		repClean, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("global RunCheckBar failed: %v", err)
+		}
+		if repClean.Mode != config.ModeGlobal {
+			t.Fatalf("expected global mode, got %q", repClean.Mode)
+		}
+		if zf := findCheck(t, repClean.Checks, "global_zero_footprint"); zf.Status != checks.StatusPass {
+			t.Fatalf("pre-existing committed files must NOT fail global_zero_footprint, got %+v", zf)
+		}
+
+		// Untracked docs/nits/new.md fails when !stagedOnly, passes when stagedOnly.
+		writeFileTest(t, repo, "docs/nits/new.md", "# Nit\n")
+		repUntracked, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("global untracked RunCheckBar failed: %v", err)
+		}
+		if zf := findCheck(t, repUntracked.Checks, "global_zero_footprint"); zf.Status != checks.StatusFail || !strings.Contains(zf.Detail, "docs/nits/new.md") {
+			t.Errorf("untracked docs/nits/new.md expected FAIL, got %+v", zf)
+		}
+		repStagedClean, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: true})
+		if err != nil {
+			t.Fatalf("global stagedOnly RunCheckBar failed: %v", err)
+		}
+		if zf := findCheck(t, repStagedClean.Checks, "global_zero_footprint"); zf.Status != checks.StatusPass {
+			t.Errorf("stagedOnly should ignore untracked docs/nits/new.md, got %+v", zf)
+		}
+		if err := os.Remove(filepath.Join(repo, "docs", "nits", "new.md")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Diff-added `<!-- stewardkit:start -->` in README.md fails global_zero_footprint.
+		writeFileTest(t, repo, "README.md", "# Third-Party Repo\n\n<!-- stewardkit:start -->\nmanaged\n<!-- stewardkit:end -->\n")
+		runGitTest(t, repo, "add", "README.md")
+		repMarker, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: true})
+		if err != nil {
+			t.Fatalf("global marker RunCheckBar failed: %v", err)
+		}
+		if zf := findCheck(t, repMarker.Checks, "global_zero_footprint"); zf.Status != checks.StatusFail || !strings.Contains(zf.Detail, stewardkitStartMarker) {
+			t.Errorf("expected FAIL for added stewardkit:start marker, got %+v", zf)
+		}
+
+		// Direct CheckGlobalZeroFootprint rejects ModeExcluded fail-closed and passes Project Mode.
+		exclCfg, _ := config.DefaultConfigForProfile("standard")
+		exclCfg.Mode = config.ModeExcluded
+		if res := CheckGlobalZeroFootprint(ctx, repo, exclCfg, "main", false); res.Status != checks.StatusFail {
+			t.Errorf("ModeExcluded expected FAIL, got %+v", res)
+		}
+		projCfg, _ := config.DefaultConfigForProfile("standard")
+		projCfg.Mode = config.ModeProject
+		if res := CheckGlobalZeroFootprint(ctx, repo, projCfg, "main", false); res.Status != checks.StatusPass {
+			t.Errorf("ModeProject expected PASS, got %+v", res)
+		}
+	})
+
+	t.Run("GATE08_UnconfirmedIntent", func(t *testing.T) {
+		tmp := t.TempDir()
+		repo := filepath.Join(tmp, "repo")
+		cfg, _ := config.DefaultConfigForProfile("standard")
+		cfg.Mode = config.ModeProject
+		cfg.Docs.Intent = "docs/intent.md"
+
+		// Fenced code block and inline code span mentions must NOT trigger.
+		writeFileTest(t, repo, "docs/intent.md", "# Intent\n\n- Tag items `(Inferred — confirm)` during init.\n\n```markdown\n- Example (Inferred -- confirm)\n```\n")
+		if res := CheckUnconfirmedIntent(repo, cfg, true); res.Status != checks.StatusPass {
+			t.Fatalf("fenced/inline mentions should PASS, got %+v", res)
+		}
+
+		// Real unconfirmed markers in prose: WARN when failOnUnconfirmed=false, FAIL when true.
+		writeFileTest(t, repo, "docs/intent.md", "# Intent\n\n- Use Go 1.26 (Inferred — confirm)\n- Support Windows (Inferred -- confirm)\n- Keep CLI fast (Inferred - confirm)\n")
+		warnRes := CheckUnconfirmedIntent(repo, cfg, false)
+		if warnRes.Status != checks.StatusWarn || !strings.Contains(warnRes.Detail, "docs/intent.md:3") || !strings.Contains(warnRes.Detail, "3 unconfirmed") {
+			t.Errorf("expected WARN with 3 hits, got %+v", warnRes)
+		}
+		failRes := CheckUnconfirmedIntent(repo, cfg, true)
+		if failRes.Status != checks.StatusFail || !strings.Contains(failRes.Detail, "docs/intent.md:3") {
+			t.Errorf("expected FAIL when failOnUnconfirmed=true, got %+v", failRes)
+		}
+
+		// --team directory mode (docs/decisions/*.md).
+		teamRepo := filepath.Join(tmp, "team")
+		teamCfg, _ := config.DefaultConfigForProfile("standard")
+		teamCfg.Mode = config.ModeProject
+		teamCfg.Docs.Intent = "docs/decisions"
+		writeFileTest(t, teamRepo, "docs/decisions/001-arch.md", "# Arch\n\nConfirmed decision.\n")
+		writeFileTest(t, teamRepo, "docs/decisions/002-db.md", "# DB\n\n- Use Postgres (inferred -- confirm)\n")
+		teamRes := CheckUnconfirmedIntent(teamRepo, teamCfg, true)
+		if teamRes.Status != checks.StatusFail || !strings.Contains(teamRes.Detail, "docs/decisions/002-db.md:3") {
+			t.Errorf("team dir mode expected FAIL citing 002-db.md:3, got %+v", teamRes)
+		}
+
+		// ModeExcluded fails closed.
+		exclCfg, _ := config.DefaultConfigForProfile("standard")
+		exclCfg.Mode = config.ModeExcluded
+		if res := CheckUnconfirmedIntent(repo, exclCfg, false); res.Status != checks.StatusFail {
+			t.Errorf("ModeExcluded expected FAIL, got %+v", res)
+		}
+	})
+
+	t.Run("GATE10_DiffAddedNonExemptMarkdownFigures", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(tmp, "repo")
+		initGitRepoTest(t, repo, "main")
+		opts := defaultProjectConfigOpts()
+		writeProjectConfigTest(t, repo, opts)
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n\n- `test_ok`: verifies behavior.\n")
+		writeFileTest(t, repo, "docs/guide.md", "# Guide\n\n```text\nexisting fenced block\n```\n")
+		writeFileTest(t, repo, "CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n")
+		writeFileTest(t, repo, "docs/findings.md", "# Findings\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+		runGitTest(t, repo, "checkout", "-b", "feat/docs-figures")
+
+		// Adding figures inside CHANGELOG.md, docs/findings.md (exempt), inside a
+		// fenced code block in docs/guide.md, and normal product-doc prose (section
+		// refs like "docs/intent.md 1.28", latency specs like "Sub-10ms", and
+		// whole-number doc idioms like "100% parity") must ALL pass!
+		writeFileTest(t, repo, "CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n- Released on 2026-12-20 with $99.50 savings and 99.9% uptime.\n")
+		writeFileTest(t, repo, "docs/findings.md", "# Findings\n\n- Returned 42 items taking 150 ms.\n")
+		writeFileTest(t, repo, "docs/guide.md", "# Guide\n\n```text\nexisting fenced block\nreturns 42 and costs $19.99 on 2026-12-20\n```\n\nPer `docs/intent.md` 1.28, the Sub-10ms pure-Go guard maintains 100% parity with a 10m TTL and 30s timeout.\n")
+
+		cleanRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("clean diff docs RunCheckBar failed: %v", err)
+		}
+		if fig := findCheck(t, cleanRep.Checks, "no_test_figures_in_docs"); fig.Status != checks.StatusPass {
+			t.Errorf("CHANGELOG/exempt/fenced/product-doc prose should PASS, got %+v (violations=%+v)", fig, cleanRep.FigureViolations)
+		}
+
+		// Adding concrete test/assertion figures in non-exempt docs/guide.md MUST fail.
+		for _, tc := range []struct {
+			name string
+			line string
+		}{
+			{"currency", "The payment fixture expects $142.50 total."},
+			{"assertion_number", "The parser returns 17 on malformed input."},
+			{"test_count_figure", "The suite runs 560 unit tests cleanly."},
+			{"test_percentage_figure", "Branch coverage reached 98.5% overall."},
+		} {
+			writeFileTest(t, repo, "docs/guide.md", "# Guide\n\n```text\nexisting fenced block\nreturns 42 and costs $19.99 on 2026-12-20\n```\n\n"+tc.line+"\n")
+			failRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("dirty diff docs (%s) RunCheckBar failed: %v", tc.name, err)
+			}
+			if failRep.OK {
+				t.Fatalf("(%s) expected OK=false when non-exempt docs/guide.md adds concrete figure", tc.name)
+			}
+			if fig := findCheck(t, failRep.Checks, "no_test_figures_in_docs"); fig.Status != checks.StatusFail || !strings.Contains(fig.Detail, "docs/guide.md") {
+				t.Errorf("(%s) expected FAIL citing docs/guide.md, got %+v", tc.name, fig)
+			}
+			if len(failRep.FigureViolations) == 0 || failRep.FigureViolations[0].File != "docs/guide.md" || failRep.FigureViolations[0].Line != 8 {
+				t.Errorf("(%s) unexpected FigureViolations: %+v", tc.name, failRep.FigureViolations)
+			}
+		}
+	})
+
+	t.Run("GATE10_CheckNoTestFiguresGateForBaseHonorsExplicitBaseRef", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(tmp, "repo")
+		initGitRepoTest(t, repo, "main")
+		opts := defaultProjectConfigOpts()
+		writeProjectConfigTest(t, repo, opts)
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n\n- `test_ok`: verifies behavior.\n")
+		writeFileTest(t, repo, "docs/guide.md", "# Guide\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "main base")
+
+		// Commit a figure on release/next (earlier branch before feature branch).
+		runGitTest(t, repo, "checkout", "-b", "release/next")
+		writeFileTest(t, repo, "docs/guide.md", "# Guide\n\nHistorical note: expects $42.50 total.\n")
+		runGitTest(t, repo, "add", "docs/guide.md")
+		runGitTest(t, repo, "commit", "-m", "release/next doc note")
+
+		// Branch feature off release/next with a clean code edit only.
+		runGitTest(t, repo, "checkout", "-b", "feat/clean-feature")
+		writeFileTest(t, repo, "src/clean.py", "def ok():\n    return True\n")
+		runGitTest(t, repo, "add", "src/clean.py")
+		runGitTest(t, repo, "commit", "-m", "clean feature")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+
+		// Default base (main) sees release/next's figure and fails.
+		if resMain := CheckNoTestFiguresGate(repo, cfg); resMain.Status != checks.StatusFail {
+			t.Errorf("expected default base (main) FAIL on historical figure, got %+v", resMain)
+		}
+
+		// Explicit baseRef "release/next" ignores historical figure committed on main..release/next.
+		if resRel := CheckNoTestFiguresGateForBase(ctx, repo, cfg, "release/next"); resRel.Status != checks.StatusPass {
+			t.Errorf("expected CheckNoTestFiguresGateForBase(release/next) PASS, got %+v", resRel)
+		}
+
+		// Adding a new test figure on feat/clean-feature fails against release/next.
+		writeFileTest(t, repo, "docs/new_doc.md", "# New\n\nAll 42 unit tests passed.\n")
+		if resNew := CheckNoTestFiguresGateForBase(ctx, repo, cfg, "release/next"); resNew.Status != checks.StatusFail || !strings.Contains(resNew.Detail, "docs/new_doc.md") {
+			t.Errorf("expected CheckNoTestFiguresGateForBase(release/next) FAIL citing docs/new_doc.md, got %+v", resNew)
+		}
+
+		// ModeExcluded fails closed.
+		exclCfg, _ := config.DefaultConfigForProfile("standard")
+		exclCfg.Mode = config.ModeExcluded
+		if resExcl := CheckNoTestFiguresGateForBase(ctx, repo, exclCfg, "release/next"); resExcl.Status != checks.StatusFail {
+			t.Errorf("ModeExcluded expected FAIL, got %+v", resExcl)
+		}
+	})
+
+	t.Run("GATE14_RealCasesOnlyProvenance", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(tmp, "repo")
+		initGitRepoTest(t, repo, "main")
+		opts := defaultProjectConfigOpts()
+		opts.realCasesOnly = true
+		opts.requireTestsDocParity = true
+		writeProjectConfigTest(t, repo, opts)
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n\n### tests/test_core.py\n\n- `test_legacy`: existing test before branch.\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+		runGitTest(t, repo, "checkout", "-b", "feat/real-cases")
+
+		// 1. Newly added bullet missing date and source citation fails.
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n\n### tests/test_core.py\n\n- `test_legacy`: existing test before branch.\n- `test_speculative`: hypothetical boundary input.\n")
+		repFail, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("real_cases_only fail RunCheckBar failed: %v", err)
+		}
+		if repFail.OK {
+			t.Fatalf("expected OK=false when newly added test lacks date+source")
+		}
+		if rc := findCheck(t, repFail.Checks, "real_cases_only"); rc.Status != checks.StatusFail || !strings.Contains(rc.Detail, "missing date and source") {
+			t.Errorf("expected FAIL missing date and source, got %+v", rc)
+		}
+
+		// 2. Newly added bullet with date ONLY (missing source) still fails.
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n\n### tests/test_core.py\n\n- `test_legacy`: existing test before branch.\n- `test_date_only`: observed on 2026-12-18.\n")
+		repDateOnly, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("real_cases_only date-only RunCheckBar failed: %v", err)
+		}
+		if rc := findCheck(t, repDateOnly.Checks, "real_cases_only"); rc.Status != checks.StatusFail || !strings.Contains(rc.Detail, "missing source") {
+			t.Errorf("expected FAIL missing source, got %+v", rc)
+		}
+
+		// 3. Newly added bullet with BOTH date and source citation passes.
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n\n### tests/test_core.py\n\n- `test_legacy`: existing test before branch.\n- `test_real`: observed on 2026-12-18 in incident report (https://example.com/postmortem).\n")
+		repPass, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("real_cases_only pass RunCheckBar failed: %v", err)
+		}
+		if !repPass.OK {
+			t.Fatalf("expected OK=true when newly added test has date+source, got checks=%+v", repPass.Checks)
+		}
+		if rc := findCheck(t, repPass.Checks, "real_cases_only"); rc.Status != checks.StatusPass {
+			t.Errorf("expected PASS, got %+v", rc)
+		}
+
+		// 4. Fallback to test code comments when require_tests_doc_parity = false.
+		opts.requireTestsDocParity = false
+		writeProjectConfigTest(t, repo, opts)
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n\n### tests/test_core.py\n\n- `test_legacy`: existing test before branch.\n")
+		writeFileTest(t, repo, "tests/test_edge.py", "# Hypothetical test without provenance\ndef test_no_provenance():\n    assert True\n")
+		runGitTest(t, repo, "add", "tests/test_edge.py")
+		repCodeFail, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("real_cases_only code fallback fail RunCheckBar failed: %v", err)
+		}
+		if rc := findCheck(t, repCodeFail.Checks, "real_cases_only"); rc.Status != checks.StatusFail || !strings.Contains(rc.Detail, "tests/test_edge.py") {
+			t.Errorf("expected code fallback FAIL citing tests/test_edge.py, got %+v", rc)
+		}
+
+		writeFileTest(t, repo, "tests/test_edge.py", "# Real outage Jan 2026 (issue #128)\ndef test_with_provenance():\n    assert True\n")
+		runGitTest(t, repo, "add", "tests/test_edge.py")
+		repCodePass, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("real_cases_only code fallback pass RunCheckBar failed: %v", err)
+		}
+		if rc := findCheck(t, repCodePass.Checks, "real_cases_only"); rc.Status != checks.StatusPass {
+			t.Errorf("expected code fallback PASS, got %+v", rc)
+		}
+
+		// ModeExcluded fails closed.
+		exclCfg, _ := config.DefaultConfigForProfile("standard")
+		exclCfg.Mode = config.ModeExcluded
+		if res := CheckRealCasesOnlyProvenance(ctx, repo, exclCfg, "main", false); res.Status != checks.StatusFail {
+			t.Errorf("ModeExcluded expected FAIL, got %+v", res)
+		}
+	})
+
+	t.Run("GATE01_FindingsHygiene", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(tmp, "repo")
+		initGitRepoTest(t, repo, "main")
+		opts := defaultProjectConfigOpts()
+		writeProjectConfigTest(t, repo, opts)
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
+		validFindings := `# Findings & Sweep Log
+
+## Current Branch Overview
+
+| Branch | Started (UTC) | Status | Next Gate |
+| --- | --- | --- | --- |
+| ` + "`feat/check`" + ` | 2026-12-20 00:00 UTC | In progress | Sweep |
+
+## Active Branch Steps & Kept Findings
+
+| ID | Triage | Bar | Status | Summary |
+| --- | --- | --- | --- | --- |
+| F-1 | Kept | Bug | Fixed | Fixed nil check. |
+| F-2 | Dropped | — | Dropped | Out of bar: cosmetic wording polish. |
+`
+		writeFileTest(t, repo, "docs/findings.md", validFindings)
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+		runGitTest(t, repo, "checkout", "-b", "feat/check")
+
+		// 1. Valid findings ledger passes.
+		passRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("valid findings RunCheckBar failed: %v", err)
+		}
+		if !passRep.OK {
+			t.Fatalf("expected OK=true on valid findings ledger, got checks=%+v", passRep.Checks)
+		}
+		if fh := findCheck(t, passRep.Checks, "findings_hygiene"); fh.Status != checks.StatusPass {
+			t.Errorf("valid findings_hygiene = %+v, want PASS", fh)
+		}
+
+		// 2. Missing drop reason fails findings_hygiene and check-bar.
+		badFindings := strings.Replace(validFindings, "Out of bar: cosmetic wording polish.", "—", 1)
+		writeFileTest(t, repo, "docs/findings.md", badFindings)
+		failRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("bad findings RunCheckBar failed: %v", err)
+		}
+		if failRep.OK {
+			t.Fatalf("expected OK=false on missing drop reason")
+		}
+		if fh := findCheck(t, failRep.Checks, "findings_hygiene"); fh.Status != checks.StatusFail || !strings.Contains(fh.Detail, "F-2") {
+			t.Errorf("bad findings_hygiene = %+v, want FAIL citing F-2", fh)
+		}
+
+		// 3. Light profile skips findings_hygiene cleanly.
+		lightCfg, err := config.DefaultConfigForProfile("light")
+		if err != nil {
+			t.Fatal(err)
+		}
+		lightCfg.Mode = config.ModeProject
+		lightCfg.Git.DefaultBranch = "main"
+		lightCfg.Docs.Tests = "docs/tests.md"
+		lightCfg.Docs.Findings = "docs/findings.md"
+		lightRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false), Config: lightCfg})
+		if err != nil {
+			t.Fatalf("light profile RunCheckBar failed: %v", err)
+		}
+		if fh := findCheck(t, lightRep.Checks, "findings_hygiene"); fh.Status != checks.StatusPass || !strings.Contains(fh.Detail, "light") {
+			t.Errorf("light findings_hygiene = %+v, want PASS skipped in light profile", fh)
+		}
+	})
+
+	t.Run("Round2_SEC4_InHunkSpoofing", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Global Mode: in-hunk `++ /dev/null` before `<!-- stewardkit:start -->` MUST STILL FAIL.
+		globalRepo := filepath.Join(tmp, "global_spoof")
+		initGitRepoTest(t, globalRepo, "main")
+		writeFileTest(t, globalRepo, "README.md", "# Third Party\n")
+		runGitTest(t, globalRepo, "add", ".")
+		runGitTest(t, globalRepo, "commit", "-m", "init")
+		runGitTest(t, globalRepo, "checkout", "-b", "feat/spoof")
+		writeFileTest(t, globalRepo, "README.md", "# Third Party\n++ /dev/null\n<!-- stewardkit:start -->\n")
+
+		globalCfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		globalCfg.Mode = config.ModeGlobal
+		globalCfg.Git.DefaultBranch = "main"
+		if res := CheckGlobalZeroFootprint(ctx, globalRepo, globalCfg, "main", false); res.Status != checks.StatusFail || !strings.Contains(res.Detail, "stewardkit:start") {
+			t.Errorf("in-hunk ++ /dev/null spoof must NOT bypass global_zero_footprint, got %+v", res)
+		}
+
+		// 2. Project Mode: in-hunk `++ /dev/null` before concrete test figure AND unprovenanced real_cases_only bullet MUST STILL FAIL.
+		projRepo := filepath.Join(tmp, "proj_spoof")
+		initGitRepoTest(t, projRepo, "main")
+		opts := defaultProjectConfigOpts()
+		opts.noTestFiguresInDocs = true
+		opts.realCasesOnly = true
+		writeProjectConfigTest(t, projRepo, opts)
+		writeFileTest(t, projRepo, "docs/guide.md", "# Guide\n")
+		writeFileTest(t, projRepo, "docs/tests.md", "# Tests\n\n### tests/test_core.py\n")
+		runGitTest(t, projRepo, "add", ".")
+		runGitTest(t, projRepo, "commit", "-m", "init")
+		runGitTest(t, projRepo, "checkout", "-b", "feat/spoof")
+
+		writeFileTest(t, projRepo, "docs/guide.md", "# Guide\n++ /dev/null\nTotal cost is $142.50.\n")
+		writeFileTest(t, projRepo, "docs/tests.md", "# Tests\n\n### tests/test_core.py\n++ /dev/null\n- `test_spoof`: Missing provenance after spoof header.\n")
+
+		rep, err := RunCheckBar(ctx, projRepo, Options{HomeDir: home, IncludePrescreens: Bool(false), SkipDocReaders: true})
+		if err != nil {
+			t.Fatalf("proj spoof RunCheckBar failed: %v", err)
+		}
+		if fig := findCheck(t, rep.Checks, "no_test_figures_in_docs"); fig.Status != checks.StatusFail || !strings.Contains(fig.Detail, "docs/guide.md") {
+			t.Errorf("in-hunk ++ /dev/null spoof must NOT bypass no_test_figures_in_docs, got %+v", fig)
+		}
+		if rc := findCheck(t, rep.Checks, "real_cases_only"); rc.Status != checks.StatusFail || !strings.Contains(rc.Detail, "docs/tests.md") {
+			t.Errorf("in-hunk ++ /dev/null spoof must NOT bypass real_cases_only, got %+v", rc)
+		}
+	})
+
+	t.Run("Round2_P1C2_27LangRegistryLinearLookbackAttributesAndUntracked", func(t *testing.T) {
+		// 1. Verify exact 27-language canonical parity in RealCasesTestDefLanguageRegistry.
+		canonLangs := testparsers.SupportedLanguageNames()
+		if len(RealCasesTestDefLanguageRegistry) != len(canonLangs) {
+			t.Fatalf("RealCasesTestDefLanguageRegistry len = %d, want %d", len(RealCasesTestDefLanguageRegistry), len(canonLangs))
+		}
+		for _, lang := range canonLangs {
+			spec, ok := RealCasesTestDefLanguageRegistry[lang]
+			if !ok {
+				t.Errorf("RealCasesTestDefLanguageRegistry missing canonical language %q", lang)
+				continue
+			}
+			if spec.Name != lang || spec.Status != prescreens.LanguageSupported || spec.TestDefRE == nil {
+				t.Errorf("RealCasesTestDefLanguageRegistry[%q] invalid spec: %+v", lang, spec)
+			}
+		}
+
+		// 2. Strictly O(N) performance on 8,192 consecutive Rust #[test] lines (<1s).
+		var rustStress strings.Builder
+		for i := 0; i < 8192; i++ {
+			rustStress.WriteString("#[test]\n")
+		}
+		rustStress.WriteString("fn test_final() {}\n")
+		rustSpec := RealCasesTestDefLanguageRegistry["Rust"]
+		start := time.Now()
+		checked, viols := scanCodeTestLinesForProvenance("tests/stress_test.rs", rustStress.String(), "Rust", rustSpec, nil)
+		elapsed := time.Since(start)
+		if elapsed >= time.Second {
+			t.Errorf("8,192 consecutive #[test] lines took %v (want < 1s)", elapsed)
+		}
+		if checked != 1 || len(viols) != 1 {
+			t.Errorf("expected exactly 1 checked test def and 1 provenance violation (not 8192), got checked=%d viols=%v", checked, viols)
+		}
+
+		// 3. Attributed Rust & decorated Python tests pass when provenance comment sits above attributes/decorators,
+		// and fail when unprovenanced (verifying #[test] is NOT misclassified as a # comment).
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(tmp, "attr_repo")
+		initGitRepoTest(t, repo, "main")
+		opts := defaultProjectConfigOpts()
+		opts.realCasesOnly = true
+		opts.requireTestsDocParity = false
+		opts.noTestFiguresInDocs = false
+		writeProjectConfigTest(t, repo, opts)
+		writeFileTest(t, repo, "README.md", "# Attr\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "init")
+		runGitTest(t, repo, "checkout", "-b", "feat/attrs")
+
+		writeFileTest(t, repo, "tests/parse_test.rs", "// Source: RFC 9110, 2026-01-15\n#[test]\nfn test_parse() {}\n\n// Source: RFC 9110, 2026-01-15\n#[test]\nfn parse_ok() {}\n")
+		writeFileTest(t, repo, "tests/test_parse.py", "# Source: RFC 9110, 2026-01-15\n@pytest.mark.slow\ndef test_parse():\n    assert True\n")
+		runGitTest(t, repo, "add", "tests/parse_test.rs", "tests/test_parse.py")
+
+		repPass, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false), SkipDocReaders: true})
+		if err != nil {
+			t.Fatalf("attributed tests RunCheckBar failed: %v", err)
+		}
+		if rc := findCheck(t, repPass.Checks, "real_cases_only"); rc.Status != checks.StatusPass || !strings.Contains(rc.Detail, "3 newly added") {
+			t.Errorf("attributed Rust + Python tests expected PASS (3 checked), got %+v", rc)
+		}
+
+		// 4. Untracked test file lacking provenance fails when !stagedOnly and is ignored when stagedOnly.
+		writeFileTest(t, repo, "tests/untracked_test.rs", "#[test]\nfn test_missing_prov() {}\n")
+		repUntrackedFail, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false), SkipDocReaders: true})
+		if err != nil {
+			t.Fatalf("untracked test RunCheckBar failed: %v", err)
+		}
+		if rc := findCheck(t, repUntrackedFail.Checks, "real_cases_only"); rc.Status != checks.StatusFail || !strings.Contains(rc.Detail, "tests/untracked_test.rs") {
+			t.Errorf("untracked tests/untracked_test.rs expected FAIL, got %+v", rc)
+		}
+		repStagedPass, err := RunCheckBar(ctx, repo, Options{StagedOnly: true, HomeDir: home, IncludePrescreens: Bool(false), SkipDocReaders: true})
+		if err != nil {
+			t.Fatalf("staged-only ignoring untracked RunCheckBar failed: %v", err)
+		}
+		if rc := findCheck(t, repStagedPass.Checks, "real_cases_only"); rc.Status != checks.StatusPass {
+			t.Errorf("staged-only should ignore untracked test file, got %+v", rc)
+		}
+
+		// 5. Untracked docs/tests.md bullet lacking provenance also fails when !stagedOnly.
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n\n### tests/untracked_test.rs\n- `test_missing_prov`: No date or source.\n")
+		repUntrackedDocFail, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false), SkipDocReaders: true})
+		if err != nil {
+			t.Fatalf("untracked docs/tests.md RunCheckBar failed: %v", err)
+		}
+		if rc := findCheck(t, repUntrackedDocFail.Checks, "real_cases_only"); rc.Status != checks.StatusFail || !strings.Contains(rc.Detail, "docs/tests.md") {
+			t.Errorf("untracked docs/tests.md expected FAIL, got %+v", rc)
+		}
+	})
+
+	t.Run("Round2_C3SEC7_FailClosedReadAndRootErrors", func(t *testing.T) {
+		tmp := t.TempDir()
+		repo := filepath.Join(tmp, "repo")
+		initGitRepoTest(t, repo, "main")
+		opts := defaultProjectConfigOpts()
+		opts.noTestFiguresInDocs = true
+		writeProjectConfigTest(t, repo, opts)
+		writeFileTest(t, repo, "docs/intent.md", "# Intent\n")
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
+		writeFileTest(t, repo, "docs/guide.md", "# Guide\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "init")
+		runGitTest(t, repo, "checkout", "-b", "feat/fail-closed")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Invalid UTF-8 in docs/intent.md MUST FAIL CheckUnconfirmedIntent (never silent skip).
+		if err := os.WriteFile(filepath.Join(repo, "docs", "intent.md"), []byte{0xff, 0xfe, 0xfd}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if res := CheckUnconfirmedIntent(repo, cfg, false); res.Status != checks.StatusFail {
+			t.Errorf("invalid UTF-8 docs/intent.md expected StatusFail, got %+v", res)
+		}
+
+		// 2. Invalid UTF-8 in modified non-exempt docs/guide.md MUST FAIL no_test_figures_in_docs (parse error, never silent skip).
+		if err := os.WriteFile(filepath.Join(repo, "docs", "guide.md"), []byte{0xff, 0xfe, 0xfd}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if res := CheckNoTestFiguresGateForBase(ctx, repo, cfg, "main"); res.Status != checks.StatusFail || !strings.Contains(res.Detail, "parse error") {
+			t.Errorf("invalid UTF-8 docs/guide.md expected StatusFail with parse error, got %+v", res)
+		}
+
+		// 3. Unreadable / non-existent root fails CheckGlobalZeroFootprint and checkGlobalZeroFootprintNonGit fail-closed.
+		globalCfg, _ := config.DefaultConfigForProfile("standard")
+		globalCfg.Mode = config.ModeGlobal
+		missingDir := filepath.Join(tmp, "does-not-exist")
+		if res := CheckGlobalZeroFootprint(ctx, missingDir, globalCfg, "main", false); res.Status != checks.StatusFail {
+			t.Errorf("missing root expected StatusFail, got %+v", res)
+		}
+		if res := checkGlobalZeroFootprintNonGit(missingDir); res.Status != checks.StatusFail {
+			t.Errorf("checkGlobalZeroFootprintNonGit missing root expected StatusFail, got %+v", res)
+		}
+
+		// 4. Invalid UTF-8 in an untracked file in Global Mode fails closed instead of silently skipping.
+		globalRepo := filepath.Join(tmp, "global_bad_utf8")
+		initGitRepoTest(t, globalRepo, "main")
+		writeFileTest(t, globalRepo, "README.md", "# Global\n")
+		runGitTest(t, globalRepo, "add", ".")
+		runGitTest(t, globalRepo, "commit", "-m", "init")
+		runGitTest(t, globalRepo, "checkout", "-b", "feat/work")
+		if err := os.WriteFile(filepath.Join(globalRepo, "untracked_corrupt.md"), []byte{0xff, 0xfe, 0xfd}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if res := CheckGlobalZeroFootprint(ctx, globalRepo, globalCfg, "main", false); res.Status != checks.StatusFail {
+			t.Errorf("invalid UTF-8 untracked file in Global Mode expected StatusFail, got %+v", res)
+		}
+	})
+
+	t.Run("Round2_P3C6_StagedBatchedBlobsAndCompleteness", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(tmp, "staged_repo")
+		initGitRepoTest(t, repo, "main")
+
+		baseGenAt := time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339)
+		updatedGenAt := time.Now().UTC().Add(-1 * time.Hour).Format(time.RFC3339)
+		renderSkill := func(ver, stackHash, rulesHash, genAt, bodyLine string) string {
+			return "---\n" +
+				"name: stewardkit-tailored-backend\n" +
+				"description: \"Repo-tailored backend specialist grounded in Go 1.24 (go.mod) and StewardKit Hard Bans\"\n" +
+				"tailored: true\n" +
+				"domain: backend\n" +
+				"stewardkit_version: \"" + ver + "\"\n" +
+				"stack_manifest_hash: \"" + stackHash + "\"\n" +
+				"rules_hash: \"" + rulesHash + "\"\n" +
+				"generated_at: \"" + genAt + "\"\n" +
+				"---\n\n" +
+				"## Scope & Stack Context\n\n" +
+				"- Ground all backend work in Go 1.24 (`go.mod`), `AGENTS.md`, and repository intent.\n" +
+				"- " + bodyLine + "\n\n" +
+				"## Core Invariants & Architecture Rules\n\n" +
+				"- Enforce fail-closed validation, deterministic sorted outputs, and narrow package boundaries across all backend paths.\n" +
+				"- Propagate `context.Context` cancellation and explicit timeouts through every subprocess and I/O operation.\n\n" +
+				"## Domain Failure Modes & Anti-Patterns\n\n" +
+				"- Operate strictly read-only during reviews: never edit repository files, never run git commit or push, and never read `.git/` directly.\n" +
+				"- Avoid partial fixes that leave sibling defect instances unaddressed; eliminate the full failure class in one round.\n\n" +
+				"## Security & Performance Pitfalls\n\n" +
+				"- Enforce secret redaction on logs and error text; never embed real credentials (use placeholders like `API_TOKEN=${API_TOKEN}`).\n" +
+				"- Prevent ReDoS with linear-time RE2 patterns, bound all file reads, and reject symlinks, NTFS junctions, and FIFOs.\n\n" +
+				"## Testing & Verification Idioms\n\n" +
+				"- Write hermetic table-driven regression tests covering boundary conditions, `-race`, and negative security paths.\n" +
+				"- Run `go vet ./...`, `go test -race ./...`, and `stewardkit check-tests` to confirm 1:1 `docs/tests.md` parity.\n\n" +
+				"## Workflow & Bar Guardrails\n\n" +
+				"- NEVER bypass Hard Bans, never skip independent triage, never force-push, and never weaken safety guards.\n" +
+				"- Never edit `bar.protected_files` without explicit owner approval, and never merge PRs before required CI passes.\n"
+		}
+		validFindings := `# Findings & Sweep Log
+
+## Current Branch Overview
+
+| Branch | Started (UTC) | Status | Next Gate |
+| --- | --- | --- | --- |
+| ` + "`feat/staged-batch`" + ` | 2026-12-20 00:00 UTC | In progress | Sweep |
+
+## Active Branch Steps & Kept Findings
+
+| ID | Triage | Bar | Status | Summary |
+| --- | --- | --- | --- | --- |
+| F-DROP-1 | Dropped | — | Dropped | Out of bar: cosmetic preference. |
+`
+		tomlCfg := "[stewardkit]\nprofile = \"strict\"\n\n" +
+			"[stewardkit.git]\ndefault_branch = \"main\"\n\n" +
+			"[stewardkit.bar]\nprotected_files = []\nrequire_tests_doc_parity = false\nno_test_figures_in_docs = true\n\n" +
+			"[stewardkit.docs]\nintent = \"docs/intent.md\"\nhow_it_works = \"docs/how-it-works.md\"\ntests = \"docs/tests.md\"\nfindings = \"docs/findings.md\"\n\n" +
+			"[stewardkit.specialists]\nstorage = \"repo\"\nrepo_dir = \".stewardkit/specialists\"\n"
+		writeFileTest(t, repo, ".stewardkit.toml", tomlCfg)
+		writeFileTest(t, repo, "go.mod", "module example.com/stagedbatch\n\ngo 1.24.0\n")
+		writeFileTest(t, repo, "AGENTS.md", "# Rules\n- Always run go test -race ./...\n")
+		writeFileTest(t, repo, "docs/intent.md", "# Intent\n\n- Confirmed requirement.\n")
+		writeFileTest(t, repo, "docs/how-it-works.md", "# How It Works\n\n- Current design.\n")
+		writeFileTest(t, repo, "README.md", "# Repo\n")
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
+		writeFileTest(t, repo, "docs/findings.md", validFindings)
+		writeFileTest(t, repo, "docs/guide1.md", "# Guide 1\n")
+		writeFileTest(t, repo, "docs/guide2.md", "# Guide 2\n")
+		cfgLoaded, err := config.Load(ctx, repo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkt, err := skills.InspectRepoContext(ctx, repo, cfgLoaded, skills.TailorContextOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fp := pkt.Fingerprint
+		writeFileTest(t, repo, ".stewardkit/specialists/backend/SKILL.md", renderSkill(fp.StewardKitVersion, fp.StackManifestHash, fp.RulesHash, baseGenAt, "Initial body."))
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+		runGitTest(t, repo, "checkout", "-b", "feat/staged-batch")
+
+		// 1. Stage VALID updates across multiple files (exercises batched ls-files + cat-file --batch).
+		stagedCleanSkill := renderSkill(fp.StewardKitVersion, fp.StackManifestHash, fp.RulesHash, updatedGenAt, "Updated body cleanly.")
+		stagedCleanIntent := "# Intent\n\n- Confirmed staged update.\n"
+		stagedCleanGuide1 := "# Guide 1\n\nUpdated architecture overview.\n"
+		stagedCleanGuide2 := "# Guide 2\n\nUpdated workflow overview.\n"
+		writeFileTest(t, repo, ".stewardkit/specialists/backend/SKILL.md", stagedCleanSkill)
+		writeFileTest(t, repo, "docs/intent.md", stagedCleanIntent)
+		writeFileTest(t, repo, "docs/how-it-works.md", "# How It Works\n\n- Propagated update.\n")
+		writeFileTest(t, repo, "docs/findings.md", validFindings+"| F-2 | Kept | Bug | Closed | Staged clean finding. |\n")
+		writeFileTest(t, repo, "docs/guide1.md", stagedCleanGuide1)
+		writeFileTest(t, repo, "docs/guide2.md", stagedCleanGuide2)
+		runGitTest(t, repo, "add", ".stewardkit/specialists/backend/SKILL.md", "docs/intent.md", "docs/how-it-works.md", "docs/findings.md", "docs/guide1.md", "docs/guide2.md")
+
+		// Now write UNSTAGED violations on disk for ALL FOUR gates (including unstaged WIP figure in docs/tests.md).
+		badSkill := renderSkill(fp.StewardKitVersion, fp.StackManifestHash, fp.RulesHash, baseGenAt, "Unstaged body change without updating generated_at.")
+		badIntent := "# Intent\n\n- Unstaged marker (Inferred — confirm).\n"
+		badFindings := strings.Replace(validFindings, "| F-DROP-1 | Dropped | — | Dropped | Out of bar: cosmetic preference. |", "| F-9 | Kept | Bug | BogusStatus | Bad unstaged row. |", 1)
+		badGuide1 := "# Guide 1\n\nTotal cost is $999.99.\n"
+		badTestsDoc := "# Tests\n\n- `test_wip`: Expects 42 and $142.50 in unstaged WIP.\n"
+		writeFileTest(t, repo, ".stewardkit/specialists/backend/SKILL.md", badSkill)
+		writeFileTest(t, repo, "docs/intent.md", badIntent)
+		writeFileTest(t, repo, "docs/findings.md", badFindings)
+		writeFileTest(t, repo, "docs/guide1.md", badGuide1)
+		writeFileTest(t, repo, "docs/tests.md", badTestsDoc)
+
+		stagedCleanRep, err := RunCheckBar(ctx, repo, Options{StagedOnly: true, HomeDir: home, IncludePrescreens: Bool(false), SkipDocReaders: true})
+		if err != nil {
+			t.Fatalf("StagedOnly clean-index RunCheckBar failed: %v", err)
+		}
+		for _, name := range []string{"specialist_generated_at", "unconfirmed_intent", "findings_hygiene", "no_test_figures_in_docs"} {
+			if c := findCheck(t, stagedCleanRep.Checks, name); c.Status != checks.StatusPass {
+				t.Errorf("StagedOnly %s = %+v, want PASS (ignoring unstaged edit)", name, c)
+			}
+		}
+
+		// 2. Stage ONLY dirty docs/tests.md (keeping docs/guide1.md clean in the index) and revert working-tree docs/tests.md to clean:
+		// StagedOnly MUST fail no_test_figures_in_docs citing docs/tests.md from the git index!
+		runGitTest(t, repo, "add", "docs/tests.md")
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
+		stagedTestsDocBadRep, err := RunCheckBar(ctx, repo, Options{StagedOnly: true, HomeDir: home, IncludePrescreens: Bool(false), SkipDocReaders: true})
+		if err != nil {
+			t.Fatalf("StagedOnly dirty docs/tests.md RunCheckBar failed: %v", err)
+		}
+		if c := findCheck(t, stagedTestsDocBadRep.Checks, "no_test_figures_in_docs"); c.Status != checks.StatusFail || !strings.Contains(c.Detail, "docs/tests.md") {
+			t.Errorf("staged dirty docs/tests.md with clean worktree: no_test_figures_in_docs = %+v, want FAIL citing docs/tests.md", c)
+		}
+		// Restore clean docs/tests.md in the index before testing the remaining 4 staged violations together.
+		runGitTest(t, repo, "add", "docs/tests.md")
+
+		// 3. Now STAGE the violations and restore CLEAN content unstaged on disk:
+		// StagedOnly MUST catch ALL FOUR staged violations from the git index!
+		runGitTest(t, repo, "add", ".stewardkit/specialists/backend/SKILL.md", "docs/intent.md", "docs/findings.md", "docs/guide1.md")
+		writeFileTest(t, repo, ".stewardkit/specialists/backend/SKILL.md", stagedCleanSkill)
+		writeFileTest(t, repo, "docs/intent.md", stagedCleanIntent)
+		writeFileTest(t, repo, "docs/findings.md", validFindings)
+		writeFileTest(t, repo, "docs/guide1.md", stagedCleanGuide1)
+
+		stagedBadRep, err := RunCheckBar(ctx, repo, Options{StagedOnly: true, HomeDir: home, IncludePrescreens: Bool(false), SkipDocReaders: true})
+		if err != nil {
+			t.Fatalf("StagedOnly dirty-index RunCheckBar failed: %v", err)
+		}
+		if stagedBadRep.OK {
+			t.Fatalf("StagedOnly must fail on staged violations even when disk is clean")
+		}
+		if c := findCheck(t, stagedBadRep.Checks, "specialist_generated_at"); c.Status != checks.StatusFail {
+			t.Errorf("staged specialist_generated_at = %+v, want FAIL", c)
+		}
+		if c := findCheck(t, stagedBadRep.Checks, "unconfirmed_intent"); c.Status != checks.StatusWarn {
+			t.Errorf("staged unconfirmed_intent = %+v, want WARN", c)
+		}
+		if c := findCheck(t, stagedBadRep.Checks, "findings_hygiene"); c.Status != checks.StatusFail {
+			t.Errorf("staged findings_hygiene = %+v, want FAIL", c)
+		}
+		if c := findCheck(t, stagedBadRep.Checks, "no_test_figures_in_docs"); c.Status != checks.StatusFail {
+			t.Errorf("staged no_test_figures_in_docs = %+v, want FAIL", c)
+		}
+	})
+
+	t.Run("Round2_P2_ResolvedGitEntrypoints", func(t *testing.T) {
+		tmp := t.TempDir()
+
+		// 1. Project repo testing CheckNoTestFiguresGateWithResolvedGit & CheckRealCasesOnlyWithResolvedGit.
+		projRepo := filepath.Join(tmp, "proj_resolved")
+		initGitRepoTest(t, projRepo, "main")
+		opts := defaultProjectConfigOpts()
+		opts.noTestFiguresInDocs = true
+		opts.realCasesOnly = true
+		writeProjectConfigTest(t, projRepo, opts)
+		writeFileTest(t, projRepo, "docs/tests.md", "# Tests\n\n### tests/test_core.py\n")
+		writeFileTest(t, projRepo, "docs/guide.md", "# Guide\n")
+		runGitTest(t, projRepo, "add", ".")
+		runGitTest(t, projRepo, "commit", "-m", "init")
+		baseSHA := strings.TrimSpace(runGitTest(t, projRepo, "rev-parse", "HEAD"))
+		runGitTest(t, projRepo, "checkout", "-b", "feat/resolved")
+
+		writeFileTest(t, projRepo, "docs/guide.md", "# Guide\n\nTotal cost is $142.50.\n")
+		writeFileTest(t, projRepo, "docs/tests.md", "# Tests\n\n### tests/test_core.py\n- `test_missing`: No provenance.\n")
+		runGitTest(t, projRepo, "add", ".")
+		runGitTest(t, projRepo, "commit", "-m", "add guide and test")
+		headSHA := strings.TrimSpace(runGitTest(t, projRepo, "rev-parse", "HEAD"))
+		diffText := runGitTest(t, projRepo, "diff", "--src-prefix=a/", "--dst-prefix=b/", baseSHA+".."+headSHA)
+
+		projCfg, err := config.Load(ctx, projRepo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// With pre-seeded DiffText (0 diff spawns) AND without DiffText (path-scoped diff).
+		for _, tc := range []struct {
+			name     string
+			diffText string
+		}{
+			{name: "preseeded_diff", diffText: diffText},
+			{name: "path_scoped_diff", diffText: ""},
+		} {
+			gitIn := ResolvedGitInput{
+				GitToplevel:           projRepo,
+				EffectiveBase:         "main",
+				DiffBase:              baseSHA,
+				HeadSHA:               headSHA,
+				CommittedChangedPaths: []string{"docs/guide.md", "docs/tests.md"},
+				DiffText:              tc.diffText,
+			}
+			if res := CheckNoTestFiguresGateWithResolvedGit(ctx, projRepo, projCfg, gitIn); res.Status != checks.StatusFail || !strings.Contains(res.Detail, "docs/guide.md") {
+				t.Errorf("%s CheckNoTestFiguresGateWithResolvedGit = %+v, want FAIL citing docs/guide.md", tc.name, res)
+			}
+			if res := CheckRealCasesOnlyWithResolvedGit(ctx, projRepo, projCfg, gitIn); res.Status != checks.StatusFail || !strings.Contains(res.Detail, "docs/tests.md") {
+				t.Errorf("%s CheckRealCasesOnlyWithResolvedGit = %+v, want FAIL citing docs/tests.md", tc.name, res)
+			}
+		}
+
+		// 2. Global repo testing CheckGlobalZeroFootprintWithResolvedGit (pre-seeded DiffText & path-scoped).
+		globalRepo := filepath.Join(tmp, "global_resolved")
+		initGitRepoTest(t, globalRepo, "main")
+		writeFileTest(t, globalRepo, "README.md", "# Third Party\n")
+		runGitTest(t, globalRepo, "add", ".")
+		runGitTest(t, globalRepo, "commit", "-m", "init")
+		gBase := strings.TrimSpace(runGitTest(t, globalRepo, "rev-parse", "HEAD"))
+		runGitTest(t, globalRepo, "checkout", "-b", "feat/global-resolved")
+		writeFileTest(t, globalRepo, "README.md", "# Third Party\n<!-- stewardkit:start -->\n")
+		runGitTest(t, globalRepo, "add", ".")
+		runGitTest(t, globalRepo, "commit", "-m", "leak marker")
+		gHead := strings.TrimSpace(runGitTest(t, globalRepo, "rev-parse", "HEAD"))
+		gDiff := runGitTest(t, globalRepo, "diff", "--src-prefix=a/", "--dst-prefix=b/", gBase+".."+gHead)
+
+		globalCfg, _ := config.DefaultConfigForProfile("standard")
+		globalCfg.Mode = config.ModeGlobal
+		globalCfg.Git.DefaultBranch = "main"
+		if res := CheckGlobalZeroFootprintWithResolvedGit(ctx, globalRepo, globalCfg, ResolvedGitInput{
+			GitToplevel:           globalRepo,
+			EffectiveBase:         "main",
+			DiffBase:              gBase,
+			HeadSHA:               gHead,
+			CommittedChangedPaths: []string{"README.md"},
+			DiffText:              gDiff,
+		}); res.Status != checks.StatusFail || !strings.Contains(res.Detail, "stewardkit:start") {
+			t.Errorf("CheckGlobalZeroFootprintWithResolvedGit expected FAIL citing stewardkit:start, got %+v", res)
+		}
+
+		// 3. All 3 *WithResolvedGit entrypoints fail closed on ModeExcluded.
+		exclCfg, _ := config.DefaultConfigForProfile("standard")
+		exclCfg.Mode = config.ModeExcluded
+		if res := CheckNoTestFiguresGateWithResolvedGit(ctx, projRepo, exclCfg, ResolvedGitInput{GitToplevel: projRepo}); res.Status != checks.StatusFail {
+			t.Errorf("CheckNoTestFiguresGateWithResolvedGit ModeExcluded = %+v, want FAIL", res)
+		}
+		if res := CheckGlobalZeroFootprintWithResolvedGit(ctx, globalRepo, exclCfg, ResolvedGitInput{GitToplevel: globalRepo}); res.Status != checks.StatusFail {
+			t.Errorf("CheckGlobalZeroFootprintWithResolvedGit ModeExcluded = %+v, want FAIL", res)
+		}
+		if res := CheckRealCasesOnlyWithResolvedGit(ctx, projRepo, exclCfg, ResolvedGitInput{GitToplevel: projRepo}); res.Status != checks.StatusFail {
+			t.Errorf("CheckRealCasesOnlyWithResolvedGit ModeExcluded = %+v, want FAIL", res)
+		}
+	})
+
+	t.Run("Round3_FR2_1_BatchOversizeDoesNotSkipLaterOIDs", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(tmp, "batch_oversize_repo")
+		initGitRepoTest(t, repo, "main")
+
+		tomlCfg := "[stewardkit]\nprofile = \"strict\"\n\n" +
+			"[stewardkit.git]\ndefault_branch = \"main\"\n\n" +
+			"[stewardkit.bar]\nprotected_files = []\nrequire_tests_doc_parity = false\nno_test_figures_in_docs = true\n\n" +
+			"[stewardkit.docs]\nintent = \"docs/intent.md\"\nhow_it_works = \"docs/how-it-works.md\"\ntests = \"docs/tests.md\"\nfindings = \"docs/findings.md\"\n\n" +
+			"[stewardkit.specialists]\nstorage = \"repo\"\nrepo_dir = \".stewardkit/specialists\"\n"
+		writeFileTest(t, repo, ".stewardkit.toml", tomlCfg)
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
+		writeFileTest(t, repo, "docs/b_fig.md", "# Guide\n")
+
+		baseGenAt := "2026-01-01T00:00:00Z"
+		renderBeta := func(body string) string {
+			return "---\n" +
+				"name: stewardkit-tailored-beta\n" +
+				"description: \"Beta specialist\"\n" +
+				"tailored: true\n" +
+				"domain: beta\n" +
+				"stewardkit_version: \"1.0.0\"\n" +
+				"stack_manifest_hash: \"" + strings.Repeat("a", 64) + "\"\n" +
+				"rules_hash: \"" + strings.Repeat("b", 64) + "\"\n" +
+				"generated_at: \"" + baseGenAt + "\"\n" +
+				"---\n\n" +
+				"# Beta Specialist\n\n" + body + "\n"
+		}
+		writeFileTest(t, repo, ".stewardkit/specialists/beta/SKILL.md", renderBeta("Initial beta body."))
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+		runGitTest(t, repo, "checkout", "-b", "feat/batch-oversize")
+
+		// 1. Tamper existing beta specialist body WITHOUT updating generated_at, and stage it.
+		writeFileTest(t, repo, ".stewardkit/specialists/beta/SKILL.md", renderBeta("Tampered beta body without generated_at update."))
+		runGitTest(t, repo, "add", ".stewardkit/specialists/beta/SKILL.md")
+		betaOID := strings.TrimSpace(runGitTest(t, repo, "rev-parse", ":.stewardkit/specialists/beta/SKILL.md"))
+
+		// Craft a newly added oversize alpha specialist (>1 MiB) whose git blob OID sorts strictly BEFORE betaOID.
+		// Using git hash-object --stdin works natively for both SHA-1 and SHA-256 repositories.
+		oversizePrefix := strings.Repeat("x", maxSpecialistSkillBytes+128)
+		var alphaContent string
+		var alphaOID string
+		for nonce := 0; nonce < 512; nonce++ {
+			cand := oversizePrefix + "\nnonce=" + strconv.Itoa(nonce) + "\n"
+			cmd := exec.Command("git", "hash-object", "--stdin")
+			cmd.Dir = repo
+			cmd.Stdin = strings.NewReader(cand)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("git hash-object: %v", err)
+			}
+			oid := strings.TrimSpace(string(out))
+			if oid < betaOID {
+				alphaContent = cand
+				alphaOID = oid
+				break
+			}
+		}
+		if alphaOID == "" || !(alphaOID < betaOID) {
+			t.Fatalf("failed to craft oversize alpha OID < betaOID (%q)", betaOID)
+		}
+		writeFileTest(t, repo, ".stewardkit/specialists/alpha/SKILL.md", alphaContent)
+		runGitTest(t, repo, "add", ".stewardkit/specialists/alpha/SKILL.md")
+		stagedAlphaOID := strings.TrimSpace(runGitTest(t, repo, "rev-parse", ":.stewardkit/specialists/alpha/SKILL.md"))
+		if stagedAlphaOID != alphaOID || !(stagedAlphaOID < betaOID) {
+			t.Fatalf("expected stagedAlphaOID (%q) == alphaOID (%q) < betaOID (%q)", stagedAlphaOID, alphaOID, betaOID)
+		}
+
+		// Staged check-bar MUST NOT skip beta due to alpha's earlier-sorted oversize OID!
+		rep, err := RunCheckBar(ctx, repo, Options{StagedOnly: true, HomeDir: home, IncludePrescreens: Bool(false), SkipDocReaders: true})
+		if err != nil {
+			t.Fatalf("RunCheckBar StagedOnly oversize batch failed: %v", err)
+		}
+		sg := findCheck(t, rep.Checks, "specialist_generated_at")
+		if sg.Status != checks.StatusFail || !strings.Contains(sg.Detail, ".stewardkit/specialists/beta/SKILL.md") {
+			t.Errorf("specialist_generated_at = %+v, want FAIL citing .stewardkit/specialists/beta/SKILL.md", sg)
+		}
+
+		// 2. Also stage an oversize non-exempt .md (> MaxParserReadBytes) with OID < violating docs/b_fig.md OID
+		// and verify no_test_figures_in_docs STILL reports the concrete figure violation in docs/b_fig.md!
+		writeFileTest(t, repo, "docs/b_fig.md", "# Guide\n\nTotal cost is $142.50.\n")
+		runGitTest(t, repo, "add", "docs/b_fig.md")
+		figOID := strings.TrimSpace(runGitTest(t, repo, "rev-parse", ":docs/b_fig.md"))
+
+		hugePrefix := strings.Repeat("a", int(testparsers.MaxParserReadBytes)+128)
+		var hugeContent string
+		var hugeOID string
+		for nonce := 0; nonce < 512; nonce++ {
+			cand := hugePrefix + "\nnonce=" + strconv.Itoa(nonce) + "\n"
+			cmd := exec.Command("git", "hash-object", "--stdin")
+			cmd.Dir = repo
+			cmd.Stdin = strings.NewReader(cand)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("git hash-object huge md: %v", err)
+			}
+			oid := strings.TrimSpace(string(out))
+			if oid < figOID {
+				hugeContent = cand
+				hugeOID = oid
+				break
+			}
+		}
+		if hugeOID == "" || !(hugeOID < figOID) {
+			t.Fatalf("failed to craft oversize md OID < figOID (%q)", figOID)
+		}
+		writeFileTest(t, repo, "docs/a_huge.md", hugeContent)
+		runGitTest(t, repo, "add", "docs/a_huge.md")
+
+		repMD, err := RunCheckBar(ctx, repo, Options{StagedOnly: true, HomeDir: home, IncludePrescreens: Bool(false), SkipDocReaders: true})
+		if err != nil {
+			t.Fatalf("RunCheckBar StagedOnly oversize md failed: %v", err)
+		}
+		figChk := findCheck(t, repMD.Checks, "no_test_figures_in_docs")
+		if figChk.Status != checks.StatusFail || !strings.Contains(figChk.Detail, "docs/b_fig.md") {
+			t.Errorf("no_test_figures_in_docs = %+v, want FAIL citing docs/b_fig.md alongside oversize docs/a_huge.md", figChk)
+		}
+		foundFigViol := false
+		for _, fv := range repMD.FigureViolations {
+			if fv.File == "docs/b_fig.md" {
+				foundFigViol = true
+				break
+			}
+		}
+		if !foundFigViol {
+			t.Errorf("expected FigureViolations to include docs/b_fig.md, got %+v", repMD.FigureViolations)
+		}
+	})
+
+	t.Run("Round3_FR2_5_FailClosedNonRegularAndUnreadableDirs", func(t *testing.T) {
+		// 1. Non-regular FIFO targets at docs/intent.md and docs/tests.md MUST fail closed (never skip/hang).
+		fifoRepo := filepath.Join(t.TempDir(), "fifo_repo")
+		if err := os.MkdirAll(filepath.Join(fifoRepo, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Mode = config.ModeProject
+		cfg.Docs.Intent = "docs/intent.md"
+		cfg.Docs.Tests = "docs/tests.md"
+		cfg.Bar.NoTestFiguresInDocs = true
+
+		intentFIFO := filepath.Join(fifoRepo, "docs", "intent.md")
+		testsFIFO := filepath.Join(fifoRepo, "docs", "tests.md")
+		if makeTestFIFO(t, intentFIFO) && makeTestFIFO(t, testsFIFO) {
+			if res := CheckUnconfirmedIntent(fifoRepo, cfg, false); res.Status != checks.StatusFail {
+				t.Errorf("FIFO docs/intent.md CheckUnconfirmedIntent = %+v, want StatusFail", res)
+			}
+			if res := CheckNoTestFiguresGate(fifoRepo, cfg); res.Status != checks.StatusFail {
+				t.Errorf("FIFO docs/tests.md CheckNoTestFiguresGate = %+v, want StatusFail", res)
+			}
+		}
+
+		// 2. Unreadable 0o000 docs/intent/ and docs/tests/ directories (and nested subdirs) MUST fail closed.
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			return
+		}
+		permRepo := filepath.Join(t.TempDir(), "perm_repo")
+		intentDir := filepath.Join(permRepo, "docs", "intent")
+		testsDir := filepath.Join(permRepo, "docs", "tests")
+		intentSub := filepath.Join(intentDir, "sub")
+		testsSub := filepath.Join(testsDir, "sub")
+		for _, d := range []string{intentSub, testsSub} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeFileTest(t, permRepo, "docs/intent/sub/core.md", "# Intent\n")
+		writeFileTest(t, permRepo, "docs/tests/sub/unit.md", "# Tests\n")
+		t.Cleanup(func() {
+			_ = os.Chmod(intentDir, 0o755)
+			_ = os.Chmod(testsDir, 0o755)
+			_ = os.Chmod(intentSub, 0o755)
+			_ = os.Chmod(testsSub, 0o755)
+		})
+
+		dirCfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirCfg.Mode = config.ModeProject
+		dirCfg.Docs.Intent = "docs/intent"
+		dirCfg.Docs.Tests = "docs/tests"
+		dirCfg.Bar.NoTestFiguresInDocs = true
+
+		// (a) Unreadable nested subdirs (exercises testparity.RootWalkOptions.OnError).
+		if err := os.Chmod(intentSub, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(testsSub, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		if res := CheckUnconfirmedIntent(permRepo, dirCfg, false); res.Status != checks.StatusFail {
+			t.Errorf("unreadable docs/intent/sub CheckUnconfirmedIntent = %+v, want StatusFail", res)
+		}
+		if res := CheckNoTestFiguresGate(permRepo, dirCfg); res.Status != checks.StatusFail {
+			t.Errorf("unreadable docs/tests/sub CheckNoTestFiguresGate = %+v, want StatusFail", res)
+		}
+		_ = os.Chmod(intentSub, 0o755)
+		_ = os.Chmod(testsSub, 0o755)
+
+		// (b) Unreadable top-level docs/intent/ and docs/tests/ dirs directly.
+		if err := os.Chmod(intentDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(testsDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		if res := CheckUnconfirmedIntent(permRepo, dirCfg, false); res.Status != checks.StatusFail {
+			t.Errorf("unreadable docs/intent CheckUnconfirmedIntent = %+v, want StatusFail", res)
+		}
+		if res := CheckNoTestFiguresGate(permRepo, dirCfg); res.Status != checks.StatusFail {
+			t.Errorf("unreadable docs/tests CheckNoTestFiguresGate = %+v, want StatusFail", res)
+		}
+	})
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
 	"github.com/mitchell-abbott/stewardkit/internal/detect"
+	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
@@ -242,6 +243,38 @@ func TestUniversalLanguageParityContract(t *testing.T) {
 		}
 		assertExactOrder(t, "checkbar.SafeRuntimeVersionLanguageRegistry", verNames, canonLangs)
 
+		// checkbar.RealCasesTestDefLanguageRegistry (27) — GATE-14 C2 parity lock.
+		canonSet := make(map[string]bool, len(canonLangs))
+		for _, lang := range canonLangs {
+			canonSet[lang] = true
+			spec, ok := checkbar.RealCasesTestDefLanguageRegistry[lang]
+			if !ok {
+				t.Errorf("checkbar.RealCasesTestDefLanguageRegistry missing canonical language %q", lang)
+				continue
+			}
+			if spec.Name != lang {
+				t.Errorf("checkbar.RealCasesTestDefLanguageRegistry[%q].Name = %q, want %q", lang, spec.Name, lang)
+			}
+			switch spec.Status {
+			case prescreens.LanguageSupported:
+				hasTestPattern := spec.TestDefRE != nil || (spec.TestAttrRE != nil && spec.AttrTestDefRE != nil)
+				if !hasTestPattern {
+					t.Errorf("checkbar.RealCasesTestDefLanguageRegistry[%q] supported without compiled test-definition pattern", lang)
+				}
+			case prescreens.LanguageNotApplicable:
+				if strings.TrimSpace(spec.Rationale) == "" {
+					t.Errorf("checkbar.RealCasesTestDefLanguageRegistry[%q] not_applicable without Rationale", lang)
+				}
+			default:
+				t.Errorf("checkbar.RealCasesTestDefLanguageRegistry[%q] invalid status %q", lang, spec.Status)
+			}
+		}
+		for key := range checkbar.RealCasesTestDefLanguageRegistry {
+			if !canonSet[key] {
+				t.Errorf("checkbar.RealCasesTestDefLanguageRegistry has unknown non-canonical language key %q", key)
+			}
+		}
+
 		// simplify.SimplifyLanguageRegistry (27) + SimplifyCompanionRegistry (9)
 		checkSimplifyCap := func(regLabel string, c simplify.SimplifyLanguageCapability) {
 			t.Helper()
@@ -286,6 +319,46 @@ func TestUniversalLanguageParityContract(t *testing.T) {
 			}
 		}
 		assertExactOrder(t, "simplify.SimplifyCompanionRegistry", simpCompNames, canonCompanions)
+	})
+
+	// GATE-17 C7/R6 parity lock: findings.IsKnownSummaryFileExt must recognize every
+	// file extension across all 27 canonical languages and 9 companion format families.
+	t.Run("findings_summary_ext_parity", func(t *testing.T) {
+		for _, adapter := range testparsers.AllLanguageAdapters {
+			for _, ext := range adapter.TestExtensions {
+				if !findings.IsKnownSummaryFileExt(ext) {
+					t.Errorf("findings.IsKnownSummaryFileExt(%q) = false for testparsers.AllLanguageAdapters[%q]", ext, adapter.Name)
+				}
+			}
+		}
+		for _, spec := range perfspecs.LanguagePerfSpecList {
+			for _, ext := range spec.Extensions {
+				if !findings.IsKnownSummaryFileExt(ext) {
+					t.Errorf("findings.IsKnownSummaryFileExt(%q) = false for perfspecs.LanguagePerfSpecList[%q]", ext, spec.Name)
+				}
+			}
+		}
+		for _, spec := range perfspecs.ExtraSurfacePerfSpecs {
+			for _, ext := range spec.Extensions {
+				if !findings.IsKnownSummaryFileExt(ext) {
+					t.Errorf("findings.IsKnownSummaryFileExt(%q) = false for perfspecs.ExtraSurfacePerfSpecs[%q]", ext, spec.Name)
+				}
+			}
+		}
+		for _, cap := range prescreens.CommentSyntaxLanguageRegistry {
+			for _, ext := range cap.AllExtensions() {
+				if !findings.IsKnownSummaryFileExt(ext) {
+					t.Errorf("findings.IsKnownSummaryFileExt(%q) = false for prescreens.CommentSyntaxLanguageRegistry[%q]", ext, cap.Name)
+				}
+			}
+		}
+		for _, cap := range prescreens.CommentSyntaxCompanionRegistry {
+			for _, ext := range cap.AllExtensions() {
+				if !findings.IsKnownSummaryFileExt(ext) {
+					t.Errorf("findings.IsKnownSummaryFileExt(%q) = false for prescreens.CommentSyntaxCompanionRegistry[%q]", ext, cap.Name)
+				}
+			}
+		}
 	})
 
 	t.Run("test_path", func(t *testing.T) {

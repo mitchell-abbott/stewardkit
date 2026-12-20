@@ -1,0 +1,30 @@
+{
+  "stewardkit-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command|invoke_subagent|swarm",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "stewardkit hooks guard --event PreToolUse --format antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "stewardkit hooks compact-reminder --event SessionStart --format antigravity",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "stewardkit hooks guard --event Stop --format antigravity",
+        "timeout": 10
+      }
+    ]
+  }
+}

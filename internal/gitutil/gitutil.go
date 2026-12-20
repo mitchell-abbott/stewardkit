@@ -180,7 +180,9 @@ func RunCommandWithProcessTree(runCtx context.Context, cmd *exec.Cmd) error {
 	return err
 }
 
-func resolveSafeGit(dir string) (string, error) {
+// ResolveSafeGit locates a safe git executable outside dir and blocked
+// repository-controlled paths.
+func ResolveSafeGit(dir string) (string, error) {
 	blockedDir := dir
 	if blockedDir != "" {
 		if fsutil.IsFilesystemRoot(blockedDir) {
@@ -210,7 +212,7 @@ func RunGitWithLimits(ctx context.Context, dir string, maxStdout, maxStderr int6
 	if maxStderr < 0 {
 		return RunResult{ExitCode: -1}, fmt.Errorf("maxStderr must be non-negative (got %d)", maxStderr)
 	}
-	gitExe, err := resolveSafeGit(dir)
+	gitExe, err := ResolveSafeGit(dir)
 	if err != nil {
 		return RunResult{ExitCode: -1}, err
 	}
@@ -718,7 +720,7 @@ func DiffToWriter(ctx context.Context, dir, baseRef string, w io.Writer, exclude
 
 	diffRange := baseRef + "..HEAD"
 	safeDiffRange := SanitizeGitErrText(diffRange)
-	gitExe, err := resolveSafeGit(dir)
+	gitExe, err := ResolveSafeGit(dir)
 	if err != nil {
 		return fmt.Errorf("generate diff for %s: %w", safeDiffRange, err)
 	}

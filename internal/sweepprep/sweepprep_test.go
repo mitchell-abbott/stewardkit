@@ -309,6 +309,7 @@ func TestPrepareSweepDirtyTreeDefaultBranchAndDetachedHead(t *testing.T) {
 	runGitTest(t, repo, "checkout", "main")
 	writeFile(t, filepath.Join(repo, "untracked.txt"), "dirty\n")
 
+	// Default diff-scoped sweep-prep fails both working_tree and branch_target on dirty main.
 	rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
 		HomeDir:     home,
 		DiskUsageFn: ampleDisk,
@@ -316,19 +317,96 @@ func TestPrepareSweepDirtyTreeDefaultBranchAndDetachedHead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareSweep failed: %v", err)
 	}
+	if rep.OK {
+		t.Errorf("expected rep.OK == false on dirty default branch")
+	}
 	if !rep.Dirty || len(rep.DirtyFiles) != 1 || rep.DirtyFiles[0] != "untracked.txt" {
 		t.Errorf("expected dirty untracked.txt, got dirty=%v files=%v", rep.Dirty, rep.DirtyFiles)
 	}
 	wt, ok := findCheck(rep.Checks, "working_tree")
-	if !ok || wt.Status != checks.StatusWarn {
-		t.Errorf("expected working_tree WARN, got %+v", wt)
+	if !ok || wt.Status != checks.StatusFail || !strings.Contains(wt.Detail, "--allow-dirty") {
+		t.Errorf("expected working_tree FAIL with --allow-dirty hint, got %+v", wt)
 	}
 	bt, ok := findCheck(rep.Checks, "branch_target")
-	if !ok || bt.Status != checks.StatusWarn {
-		t.Errorf("expected branch_target WARN on main, got %+v", bt)
+	if !ok || bt.Status != checks.StatusFail {
+		t.Errorf("expected branch_target FAIL on main, got %+v", bt)
 	}
 
-	// Detached HEAD should pass branch_target
+	// --baseline on dirty main stays branch_target PASS and working_tree WARN.
+	baseRep, err := PrepareBaselineSweep(context.Background(), repo, BaselineOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareBaselineSweep on dirty main failed: %v", err)
+	}
+	if !baseRep.OK {
+		t.Errorf("expected baseline sweep OK on dirty main, checks=%+v", baseRep.Checks)
+	}
+	if bwt, ok := findCheck(baseRep.Checks, "working_tree"); !ok || bwt.Status != checks.StatusWarn {
+		t.Errorf("expected baseline working_tree WARN, got %+v", bwt)
+	}
+	if bbt, ok := findCheck(baseRep.Checks, "branch_target"); !ok || bbt.Status != checks.StatusPass {
+		t.Errorf("expected baseline branch_target PASS on main, got %+v", bbt)
+	}
+
+	// --pre-commit on dirty tree keeps working_tree PASS.
+	pcRep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		PreCommit:   true,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep --pre-commit on dirty tree failed: %v", err)
+	}
+	if pcWT, ok := findCheck(pcRep.Checks, "working_tree"); !ok || pcWT.Status != checks.StatusPass {
+		t.Errorf("expected --pre-commit working_tree PASS, got %+v", pcWT)
+	}
+
+	// On a feature branch with dirty tree:
+	// - default fails working_tree (FAIL)
+	// - AllowDirty: true downgrades working_tree to WARN (rep.OK == true)
+	// - Freeze: true + AllowDirty: true still fails closed (--freeze requires clean tree)
+	runGitTest(t, repo, "checkout", "-b", "feat/dirty-preview")
+	repFeatDirty, err := PrepareSweep(context.Background(), repo, SweepOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep feat dirty failed: %v", err)
+	}
+	if repFeatDirty.OK {
+		t.Errorf("expected repFeatDirty.OK == false without AllowDirty")
+	}
+	if fwt, ok := findCheck(repFeatDirty.Checks, "working_tree"); !ok || fwt.Status != checks.StatusFail {
+		t.Errorf("expected feature dirty working_tree FAIL, got %+v", fwt)
+	}
+
+	repAllowDirty, err := PrepareSweep(context.Background(), repo, SweepOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		AllowDirty:  true,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep AllowDirty failed: %v", err)
+	}
+	if !repAllowDirty.OK {
+		t.Errorf("expected repAllowDirty.OK == true on feature branch with AllowDirty, checks=%+v", repAllowDirty.Checks)
+	}
+	if awt, ok := findCheck(repAllowDirty.Checks, "working_tree"); !ok || awt.Status != checks.StatusWarn || !strings.Contains(awt.Detail, "--allow-dirty") {
+		t.Errorf("expected working_tree WARN with --allow-dirty note, got %+v", awt)
+	}
+
+	if _, freezeErr := PrepareSweep(context.Background(), repo, SweepOptions{
+		HomeDir:     home,
+		DiskUsageFn: ampleDisk,
+		AllowDirty:  true,
+		Freeze:      true,
+	}); freezeErr == nil || !strings.Contains(freezeErr.Error(), "--freeze requires a clean working tree") {
+		t.Errorf("expected --freeze + AllowDirty on dirty tree to fail closed, got err=%v", freezeErr)
+	}
+
+	// Detached HEAD should pass branch_target.
 	_ = os.Remove(filepath.Join(repo, "untracked.txt"))
 	headSHA := runGitTest(t, repo, "rev-parse", "HEAD")
 	runGitTest(t, repo, "checkout", "--detach", headSHA)
@@ -338,6 +416,9 @@ func TestPrepareSweepDirtyTreeDefaultBranchAndDetachedHead(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("PrepareSweep detached failed: %v", err)
+	}
+	if !repDetached.OK {
+		t.Errorf("expected detached HEAD sweep OK, checks=%+v", repDetached.Checks)
 	}
 	bt2, ok := findCheck(repDetached.Checks, "branch_target")
 	if !ok || bt2.Status != checks.StatusPass || !strings.Contains(bt2.Detail, "detached HEAD") {
@@ -6551,5 +6632,633 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 		}); err == nil || !strings.Contains(err.Error(), "excluded") {
 			t.Fatalf("PrepareSweep(excluded_sub) err = %v, want ModeExcluded error", err)
 		}
+	})
+}
+
+func TestPrepareSweepWave4AGates(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("global_zero_footprint", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		home := filepath.Join(base, "home")
+		repo := filepath.Join(base, "repo")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatalf("mkdir home: %v", err)
+		}
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatalf("mkdir repo: %v", err)
+		}
+
+		// Pre-existing docs/findings.md committed on main before feature work must PASS in Global Mode.
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'hello'\n")
+		writeFile(t, filepath.Join(repo, "docs", "findings.md"), "# Pre-existing project notes\n")
+		initGitMainAndBranch(t, repo, "initial commit", "feat/global-clean")
+
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'hello world'\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "edit app")
+
+		rep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(global pre-existing) failed: %v", err)
+		}
+		if !rep.OK || rep.Mode != config.ModeGlobal {
+			t.Fatalf("expected OK=true Mode=global, got ok=%v mode=%q checks=%+v", rep.OK, rep.Mode, rep.Checks)
+		}
+		gzf, ok := findCheck(rep.Checks, "global_zero_footprint")
+		if !ok || gzf.Status != checks.StatusPass {
+			t.Fatalf("expected global_zero_footprint PASS on pre-existing main file, got (%+v, ok=%v)", gzf, ok)
+		}
+
+		// Newly adding a StewardKit artifact (docs/nits/style.md) and stewardkit marker in AGENTS.md must FAIL.
+		writeFile(t, filepath.Join(repo, "docs", "nits", "style.md"), "# Style Nits\n")
+		writeFile(t, filepath.Join(repo, "AGENTS.md"), "# Rules\n<!-- stewardkit:start -->\nmanaged\n<!-- stewardkit:end -->\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "leak stewardkit artifacts in global mode")
+
+		failRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(global leak) failed: %v", err)
+		}
+		if failRep.OK {
+			t.Fatalf("expected OK=false on global_zero_footprint violation, checks=%+v", failRep.Checks)
+		}
+		gzfFail, ok := findCheck(failRep.Checks, "global_zero_footprint")
+		if !ok || gzfFail.Status != checks.StatusFail {
+			t.Fatalf("expected global_zero_footprint FAIL, got (%+v, ok=%v)", gzfFail, ok)
+		}
+		if !strings.Contains(gzfFail.Detail, "docs/nits/style.md") || !strings.Contains(gzfFail.Detail, "<!-- stewardkit:start -->") {
+			t.Errorf("expected detail to cite leaked artifacts, got %q", gzfFail.Detail)
+		}
+
+		// Newly adding docs/findings.md on a separate Global Mode repo that did not have it on main must also FAIL.
+		repo2 := filepath.Join(base, "repo2")
+		if err := os.MkdirAll(repo2, 0o755); err != nil {
+			t.Fatalf("mkdir repo2: %v", err)
+		}
+		writeFile(t, filepath.Join(repo2, "src", "app.py"), "def greet() -> str:\n    return 'hello'\n")
+		initGitMainAndBranch(t, repo2, "initial commit", "feat/global-findings")
+		writeFile(t, filepath.Join(repo2, "docs", "findings.md"), "# Findings\n")
+		runGitTest(t, repo2, "add", "-A")
+		runGitTest(t, repo2, "commit", "-m", "add docs/findings.md in global mode")
+
+		failRep2, err := PrepareSweep(ctx, repo2, SweepOptions{
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(global docs/findings.md) failed: %v", err)
+		}
+		if failRep2.OK {
+			t.Fatalf("expected OK=false when docs/findings.md added in global mode, checks=%+v", failRep2.Checks)
+		}
+		gzfFail2, ok := findCheck(failRep2.Checks, "global_zero_footprint")
+		if !ok || gzfFail2.Status != checks.StatusFail || !strings.Contains(gzfFail2.Detail, "docs/findings.md") {
+			t.Fatalf("expected global_zero_footprint FAIL citing docs/findings.md, got (%+v, ok=%v)", gzfFail2, ok)
+		}
+	})
+
+	t.Run("unconfirmed_intent", func(t *testing.T) {
+		t.Parallel()
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		runGitTest(t, repo, "checkout", "main")
+		writeFile(t, filepath.Join(repo, "docs", "intent.md"), "# Intent\n\n## Goals\n- Keep latency bounded (Inferred — confirm)\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "initial drafted intent")
+		runGitTest(t, repo, "checkout", "-B", "feat/unconfirmed-intent")
+
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'hi'\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "update app")
+
+		rep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(unconfirmed_intent) failed: %v", err)
+		}
+		if !rep.OK {
+			t.Fatalf("expected OK=true when unconfirmed_intent warns in sweep-prep, checks=%+v", rep.Checks)
+		}
+		ui, ok := findCheck(rep.Checks, "unconfirmed_intent")
+		if !ok || ui.Status != checks.StatusWarn {
+			t.Fatalf("expected unconfirmed_intent WARN, got (%+v, ok=%v)", ui, ok)
+		}
+	})
+
+	t.Run("real_cases_only", func(t *testing.T) {
+		t.Parallel()
+		home, repo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+			cfg.Bar.RealCasesOnly = true
+			cfg.Bar.RequireTestsDocParity = true
+			cfg.Tests.Roots = []string{"tests"}
+		})
+
+		// Commit baseline test + docs/tests.md on main before branching.
+		runGitTest(t, repo, "checkout", "main")
+		writeFile(t, filepath.Join(repo, "tests", "test_app.py"), "def test_greet():\n    assert True\n")
+		writeFile(t, filepath.Join(repo, "docs", "tests.md"), "# Tests\n\n### tests/test_app.py\n- `test_greet`: verifies baseline greeting (2025-01-01, spec v1)\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "add baseline test and docs")
+		runGitTest(t, repo, "checkout", "-B", "feat/real-cases")
+
+		// Add a newly added bullet missing date and source -> must FAIL real_cases_only.
+		writeFile(t, filepath.Join(repo, "tests", "test_app.py"), "def test_greet():\n    assert True\n\ndef test_edge_case():\n    assert True\n")
+		writeFile(t, filepath.Join(repo, "docs", "tests.md"), "# Tests\n\n### tests/test_app.py\n- `test_greet`: verifies baseline greeting (2025-01-01, spec v1)\n- `test_edge_case`: verifies trailing comma handling\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "add test without provenance")
+
+		failRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(real_cases_only fail) failed: %v", err)
+		}
+		if failRep.OK {
+			t.Fatalf("expected OK=false when real_cases_only fails, checks=%+v", failRep.Checks)
+		}
+		rcoFail, ok := findCheck(failRep.Checks, "real_cases_only")
+		if !ok || rcoFail.Status != checks.StatusFail {
+			t.Fatalf("expected real_cases_only FAIL, got (%+v, ok=%v)", rcoFail, ok)
+		}
+
+		// Add date + source citation to the new bullet -> must PASS real_cases_only.
+		writeFile(t, filepath.Join(repo, "docs", "tests.md"), "# Tests\n\n### tests/test_app.py\n- `test_greet`: verifies baseline greeting (2025-01-01, spec v1)\n- `test_edge_case`: verifies trailing comma handling (2025-01-15, incident #42)\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "add date and source provenance")
+
+		passRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(real_cases_only pass) failed: %v", err)
+		}
+		if !passRep.OK {
+			t.Fatalf("expected OK=true after adding date+source provenance, checks=%+v", passRep.Checks)
+		}
+		rcoPass, ok := findCheck(passRep.Checks, "real_cases_only")
+		if !ok || rcoPass.Status != checks.StatusPass {
+			t.Fatalf("expected real_cases_only PASS, got (%+v, ok=%v)", rcoPass, ok)
+		}
+	})
+
+	t.Run("findings_hygiene", func(t *testing.T) {
+		t.Parallel()
+		// 1. Clean ledger passes.
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'clean'\n")
+		writeFile(t, filepath.Join(repo, "docs", "findings.md"), strings.Join([]string{
+			"# Findings",
+			"",
+			"## Active Branch Findings",
+			"| ID | Triage | Bar | Status | Summary |",
+			"|---|---|---|---|---|",
+			"| R1-F1 | Kept | Bug | Closed | Fixed greet return value in src/app.py:2 |",
+			"| R1-F2 | Dropped | — | Dropped | Reason: speculative edge case not in Bar |",
+			"",
+		}, "\n"))
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "clean ledger")
+
+		cleanRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(clean findings) failed: %v", err)
+		}
+		if !cleanRep.OK {
+			t.Fatalf("expected OK=true for clean ledger, checks=%+v", cleanRep.Checks)
+		}
+		fhPass, ok := findCheck(cleanRep.Checks, "findings_hygiene")
+		if !ok || fhPass.Status != checks.StatusPass {
+			t.Fatalf("expected findings_hygiene PASS, got (%+v, ok=%v)", fhPass, ok)
+		}
+
+		// 2. Missing drop reason, duplicate ID, and malformed row all fail findings_hygiene.
+		badCases := []struct {
+			name    string
+			content string
+			wantSub string
+		}{
+			{
+				name: "missing_drop_reason",
+				content: strings.Join([]string{
+					"# Findings",
+					"",
+					"## Active Branch Findings",
+					"| ID | Triage | Bar | Status | Summary |",
+					"|---|---|---|---|---|",
+					"| R1-F2 | Dropped | — | Dropped | — |",
+					"",
+				}, "\n"),
+				wantSub: "missing reason",
+			},
+			{
+				name: "duplicate_id",
+				content: strings.Join([]string{
+					"# Findings",
+					"",
+					"## Active Branch Findings",
+					"| ID | Triage | Bar | Status | Summary |",
+					"|---|---|---|---|---|",
+					"| R1-F1 | Kept | Bug | Open | First bug in src/app.py:1 |",
+					"| R1-F1 | Kept | Bug | Closed | Duplicate ID row |",
+					"",
+				}, "\n"),
+				wantSub: "duplicate",
+			},
+			{
+				name: "malformed_row",
+				content: strings.Join([]string{
+					"# Findings",
+					"",
+					"## Active Branch Findings",
+					"| ID | Triage | Bar | Status | Summary |",
+					"|---|---|---|---|---|",
+					"| R1-F3 | Kept | Bug |",
+					"",
+				}, "\n"),
+				wantSub: "malformed",
+			},
+		}
+		for _, tc := range badCases {
+			writeFile(t, filepath.Join(repo, "docs", "findings.md"), tc.content)
+			runGitTest(t, repo, "add", "-A")
+			runGitTest(t, repo, "commit", "-m", "findings "+tc.name)
+
+			badRep, err := PrepareSweep(ctx, repo, SweepOptions{
+				HomeDir:       home,
+				IncludeSkills: Bool(false),
+				DiskUsageFn:   ampleDisk,
+			})
+			if err != nil {
+				t.Fatalf("PrepareSweep(%s) failed: %v", tc.name, err)
+			}
+			if badRep.OK {
+				t.Fatalf("%s: expected OK=false, checks=%+v", tc.name, badRep.Checks)
+			}
+			fhFail, ok := findCheck(badRep.Checks, "findings_hygiene")
+			if !ok || fhFail.Status != checks.StatusFail {
+				t.Fatalf("%s: expected findings_hygiene FAIL, got (%+v, ok=%v)", tc.name, fhFail, ok)
+			}
+			if !strings.Contains(strings.ToLower(fhFail.Detail), tc.wantSub) {
+				t.Errorf("%s: detail %q missing %q", tc.name, fhFail.Detail, tc.wantSub)
+			}
+		}
+
+		// 3. Light profile skips findings_hygiene cleanly even if ledger has malformed content.
+		lightHome, lightRepo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+			cfg.Profile = "light"
+		})
+		writeFile(t, filepath.Join(lightRepo, "src", "app.py"), "def greet() -> str:\n    return 'light'\n")
+		writeFile(t, filepath.Join(lightRepo, "docs", "findings.md"), strings.Join([]string{
+			"# Findings",
+			"",
+			"## Active Branch Findings",
+			"| ID | Triage | Bar | Status | Summary |",
+			"|---|---|---|---|---|",
+			"| R1-F2 | Dropped | — | Dropped | — |",
+			"",
+		}, "\n"))
+		runGitTest(t, lightRepo, "add", "-A")
+		runGitTest(t, lightRepo, "commit", "-m", "light profile commit")
+
+		lightRep, err := PrepareSweep(ctx, lightRepo, SweepOptions{
+			HomeDir:       lightHome,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(light findings_hygiene) failed: %v", err)
+		}
+		if !lightRep.OK {
+			t.Fatalf("expected OK=true in light profile, checks=%+v", lightRep.Checks)
+		}
+		fhLight, ok := findCheck(lightRep.Checks, "findings_hygiene")
+		if !ok || fhLight.Status != checks.StatusPass {
+			t.Fatalf("expected findings_hygiene PASS in light profile, got (%+v, ok=%v)", fhLight, ok)
+		}
+	})
+
+	t.Run("non_convergence", func(t *testing.T) {
+		t.Parallel()
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'round3'\n")
+		writeFile(t, filepath.Join(repo, "docs", "findings.md"), strings.Join([]string{
+			"# Findings",
+			"",
+			"## Active Branch Findings",
+			"| ID | Triage | Bar | Status | Summary |",
+			"|---|---|---|---|---|",
+			"| R1-F1 | Kept | Bug | Closed | First bug in src/app.py:2 |",
+			"| R2-F1 | Kept | Bug | Closed | Regression in src/app.py:2 |",
+			"| R3-F1 | Kept | Bug | Open | Third-round bug in src/app.py:2 |",
+			"",
+		}, "\n"))
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "three consecutive rounds on same file")
+
+		rep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(non_convergence) failed: %v", err)
+		}
+		if !rep.OK {
+			t.Fatalf("expected OK=true (non_convergence is WARN, not FAIL), checks=%+v", rep.Checks)
+		}
+		nc, ok := findCheck(rep.Checks, "non_convergence")
+		if !ok || nc.Status != checks.StatusWarn {
+			t.Fatalf("expected non_convergence WARN, got (%+v, ok=%v)", nc, ok)
+		}
+		if !strings.Contains(nc.Detail, "src/app.py") || !strings.Contains(nc.Detail, "R1-R3") {
+			t.Errorf("expected non_convergence detail to cite src/app.py and R1-R3, got %q", nc.Detail)
+		}
+	})
+
+	t.Run("no_test_figures_base_ref", func(t *testing.T) {
+		t.Parallel()
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+
+		// Create release/next ahead of main with a markdown doc containing a percentage figure.
+		runGitTest(t, repo, "checkout", "-b", "release/next", "main")
+		writeFile(t, filepath.Join(repo, "docs", "notes.md"), "# Notes\n\nBenchmark latency improved by 95%.\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "prior release/next doc with percentage")
+
+		// Branch feature work off release/next touching only non-doc code.
+		runGitTest(t, repo, "checkout", "-b", "feat/on-release-next")
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'release-next'\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "feature commit on release/next")
+
+		rep, err := PrepareSweep(ctx, repo, SweepOptions{
+			BaseRef:       String("release/next"),
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--base release/next) failed: %v", err)
+		}
+		if !rep.OK {
+			t.Fatalf("expected OK=true when diffing against release/next, checks=%+v", rep.Checks)
+		}
+		fig, ok := findCheck(rep.Checks, "no_test_figures_in_docs")
+		if !ok || fig.Status != checks.StatusPass {
+			t.Fatalf("expected no_test_figures_in_docs PASS against release/next, got (%+v, ok=%v)", fig, ok)
+		}
+	})
+
+	t.Run("freeze_skips_lockfile_on_pause_required", func(t *testing.T) {
+		t.Parallel()
+		home, repo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+			cfg.OrchestrationMode = "subagents"
+			cfg.Specialists.TailorMissing = "prompt"
+		})
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'pause-check'\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "edit app without installed specialists")
+
+		rep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       home,
+			SkillsHome:    home,
+			IncludeSkills: Bool(true),
+			Freeze:        true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--freeze with pause_required) failed: %v", err)
+		}
+		if !rep.OK {
+			t.Fatalf("expected OK=true when only pause_required is set, checks=%+v", rep.Checks)
+		}
+		if rep.SpecialistRouting == nil || !rep.SpecialistRouting.PauseRequired {
+			t.Fatalf("expected SpecialistRouting.PauseRequired=true, got %+v", rep.SpecialistRouting)
+		}
+		if rep.FreezeActive || rep.FreezePath != "" {
+			t.Fatalf("expected --freeze NOT to acquire lockfile when pause_required=true, got active=%v path=%q", rep.FreezeActive, rep.FreezePath)
+		}
+		freezeState, err := sweepreceipt.ReadFreezeState(ctx, repo, sweepreceipt.FreezeOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ReadFreezeState failed: %v", err)
+		}
+		if freezeState.Active {
+			t.Fatalf("expected active_freeze.json not to exist on disk when pause_required=true, got %+v", freezeState)
+		}
+
+		// Under single-agent mode, pause_required is false so --freeze acquires the lockfile normally.
+		saHome, saRepo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+			cfg.OrchestrationMode = "single-agent"
+			cfg.Specialists.TailorMissing = "prompt"
+		})
+		writeFile(t, filepath.Join(saRepo, "src", "app.py"), "def greet() -> str:\n    return 'single-agent-freeze'\n")
+		runGitTest(t, saRepo, "add", "-A")
+		runGitTest(t, saRepo, "commit", "-m", "edit app in single-agent mode")
+
+		saRep, err := PrepareSweep(ctx, saRepo, SweepOptions{
+			HomeDir:       saHome,
+			SkillsHome:    saHome,
+			IncludeSkills: Bool(true),
+			Freeze:        true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--freeze in single-agent) failed: %v", err)
+		}
+		if !saRep.OK || !saRep.FreezeActive || saRep.FreezePath == "" {
+			t.Fatalf("expected single-agent --freeze to acquire lockfile, got ok=%v active=%v path=%q", saRep.OK, saRep.FreezeActive, saRep.FreezePath)
+		}
+	})
+
+	t.Run("findings_hygiene_uses_resolved_diff_base", func(t *testing.T) {
+		t.Parallel()
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+
+		// Feature branch edits only src/app.py.
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'feature-only'\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "feature app edit")
+
+		// Advance main AFTER feat/work diverged with an unrelated Dropped finding on main.
+		// Using resolved merge-base (DiffBase) must NOT falsely flag R0-F1 as deleted on feat/work.
+		runGitTest(t, repo, "checkout", "main")
+		writeFile(t, filepath.Join(repo, "docs", "findings.md"), strings.Join([]string{
+			"# Findings",
+			"",
+			"## Active Branch Findings",
+			"| ID | Triage | Bar | Status | Summary |",
+			"|---|---|---|---|---|",
+			"| R0-F1 | Dropped | — | Dropped | Reason: unrelated finding added on main after divergence |",
+			"",
+		}, "\n"))
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "advance main with unrelated dropped finding")
+		runGitTest(t, repo, "checkout", "feat/work")
+
+		passRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(diverged main) failed: %v", err)
+		}
+		if !passRep.OK {
+			t.Fatalf("expected OK=true when unrelated Dropped finding was added on main after merge-base, checks=%+v", passRep.Checks)
+		}
+		fhPass, ok := findCheck(passRep.Checks, "findings_hygiene")
+		if !ok || fhPass.Status != checks.StatusPass {
+			t.Fatalf("expected findings_hygiene PASS using merge-base DiffBase, got (%+v, ok=%v)", fhPass, ok)
+		}
+
+		// Branching off release/next where R1-F9 (Dropped) existed at merge-base and deleting it
+		// MUST fail findings_hygiene using resolved DiffBase (even though main never had R1-F9).
+		runGitTest(t, repo, "checkout", "-b", "release/next", "main")
+		writeFile(t, filepath.Join(repo, "docs", "findings.md"), strings.Join([]string{
+			"# Findings",
+			"",
+			"## Active Branch Findings",
+			"| ID | Triage | Bar | Status | Summary |",
+			"|---|---|---|---|---|",
+			"| R1-F9 | Dropped | — | Dropped | Reason: out of bar nit |",
+			"",
+		}, "\n"))
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "record dropped finding on release/next")
+
+		runGitTest(t, repo, "checkout", "-b", "feat/delete-dropped")
+		writeFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "delete committed dropped finding from base")
+
+		failRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			BaseRef:       String("release/next"),
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(deleted base dropped finding) failed: %v", err)
+		}
+		if failRep.OK {
+			t.Fatalf("expected OK=false when branch deletes a Dropped finding committed at DiffBase, checks=%+v", failRep.Checks)
+		}
+		fhFail, ok := findCheck(failRep.Checks, "findings_hygiene")
+		if !ok || fhFail.Status != checks.StatusFail || !strings.Contains(fhFail.Detail, "R1-F9") {
+			t.Fatalf("expected findings_hygiene FAIL citing R1-F9, got (%+v, ok=%v)", fhFail, ok)
+		}
+	})
+
+	t.Run("home_forwarding_external_global_findings_hygiene", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		customHome := filepath.Join(base, "custom-home")
+		repo := filepath.Join(base, "repo")
+		if err := os.MkdirAll(customHome, 0o755); err != nil {
+			t.Fatalf("mkdir customHome: %v", err)
+		}
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatalf("mkdir repo: %v", err)
+		}
+
+		// Global Mode repo (no .stewardkit.toml).
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'hello'\n")
+		initGitMainAndBranch(t, repo, "initial commit", "feat/global-ext-home")
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'hello custom home'\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "edit app")
+
+		// Enable projectless.state_mode = "external" under customHome user config.
+		userCfgPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: customHome})
+		if err != nil {
+			t.Fatalf("UserConfigPath: %v", err)
+		}
+		writeFile(t, userCfgPath, "[stewardkit.projectless]\nstate_mode = \"external\"\n")
+
+		// Write a violating external findings ledger (Dropped row missing reason) under customHome.
+		extDir, err := config.ExternalStateDir(repo, config.ResolveOptions{HomeDir: customHome})
+		if err != nil {
+			t.Fatalf("ExternalStateDir: %v", err)
+		}
+		writeFile(t, filepath.Join(extDir, "findings.md"), strings.Join([]string{
+			"# Findings",
+			"",
+			"## Active Branch Findings",
+			"| ID | Triage | Bar | Status | Summary |",
+			"|---|---|---|---|---|",
+			"| R1-F2 | Dropped | — | Dropped | — |",
+			"",
+		}, "\n"))
+
+		assertFindingsHygieneFailed := func(t *testing.T, label string, okFlag bool, checkList []checks.CheckResult) {
+			t.Helper()
+			if okFlag {
+				t.Fatalf("%s: expected OK=false from customHome external findings ledger, checks=%+v", label, checkList)
+			}
+			fh, ok := findCheck(checkList, "findings_hygiene")
+			if !ok || fh.Status != checks.StatusFail {
+				t.Fatalf("%s: expected findings_hygiene FAIL from customHome, got (%+v, ok=%v)", label, fh, ok)
+			}
+			if !strings.Contains(strings.ToLower(fh.Detail), "missing reason") {
+				t.Errorf("%s: expected detail citing missing reason, got %q", label, fh.Detail)
+			}
+		}
+
+		// 1. PrepareBaselineSweep (--baseline --home <custom_home>)
+		baseRep, err := PrepareBaselineSweep(ctx, repo, BaselineOptions{
+			HomeDir:       customHome,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep(--home customHome) failed: %v", err)
+		}
+		assertFindingsHygieneFailed(t, "PrepareBaselineSweep", baseRep.OK, baseRep.Checks)
+
+		// 2. PrepareSweep with Simplify + ScopePaths (--simplify --scope --home <custom_home>)
+		simpRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       customHome,
+			Simplify:      true,
+			ScopePaths:    []string{"src/app.py"},
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--simplify --scope --home customHome) failed: %v", err)
+		}
+		assertFindingsHygieneFailed(t, "PrepareSweep(--simplify --scope)", simpRep.OK, simpRep.Checks)
+
+		// 3. Standard diff-scoped PrepareSweep (--home <custom_home>)
+		diffRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       customHome,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--home customHome) failed: %v", err)
+		}
+		assertFindingsHygieneFailed(t, "PrepareSweep(diff)", diffRep.OK, diffRep.Checks)
 	})
 }

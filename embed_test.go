@@ -22,6 +22,7 @@ func TestKitAssetsEmbedded(t *testing.T) {
 	requiredFiles := []string{
 		"rules/AGENTS.md",
 		"assets/logo.svg",
+		"hooks.json",
 		"hooks/hooks.json",
 		"plugin.json",
 		".claude-plugin/plugin.json",

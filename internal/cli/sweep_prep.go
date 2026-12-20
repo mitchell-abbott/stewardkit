@@ -8,12 +8,65 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepprep"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
+
+// ExitCodePauseRequired is returned by `skills match --from-diff` and
+// `sweep-prep` when specialist routing requires an owner pause (for example,
+// `invalid_repo_skill`, `tailor_missing = "prompt"`, or `tailor_missing = "off"`
+// with `require_specialist_skills = true`) while `orchestration_mode != "single-agent"`.
+const ExitCodePauseRequired = 3
+
+func hasNonSpecialistFreshFailures(list []checks.CheckResult) bool {
+	for _, c := range list {
+		if c.Status == checks.StatusFail && c.Name != "repo_specialists_fresh" {
+			return true
+		}
+	}
+	return false
+}
+
+func sweepPrepExitError(ok bool, list []checks.CheckResult, orchMode string, routings ...*skills.DiffSkillRouting) error {
+	effectiveOrch := strings.ToLower(strings.TrimSpace(orchMode))
+	pauseRequired := false
+	for _, sr := range routings {
+		if sr == nil {
+			continue
+		}
+		if effectiveOrch == "" {
+			effectiveOrch = strings.ToLower(strings.TrimSpace(sr.OrchestrationMode))
+		}
+		if sr.PauseRequired {
+			pauseRequired = true
+			break
+		}
+	}
+	if pauseRequired && effectiveOrch != "single-agent" && (ok || !hasNonSpecialistFreshFailures(list)) {
+		return &exitError{code: ExitCodePauseRequired, reported: true}
+	}
+	return statusExitError(ok)
+}
+
+func baselineRoutings(bReport *sweepprep.BaselineSweepReport) []*skills.DiffSkillRouting {
+	if bReport == nil {
+		return nil
+	}
+	out := make([]*skills.DiffSkillRouting, 0, 1+len(bReport.Chunks))
+	if bReport.SpecialistRouting != nil {
+		out = append(out, bReport.SpecialistRouting)
+	}
+	for i := range bReport.Chunks {
+		if bReport.Chunks[i].SpecialistRouting != nil {
+			out = append(out, bReport.Chunks[i].SpecialistRouting)
+		}
+	}
+	return out
+}
 
 func shortSHA(sha string) string {
 	if len(sha) > 12 {
@@ -158,6 +211,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 		maxBytesFlag   int
 		prevSHAFlag    string
 		allowProtected bool
+		allowDirty     bool
 		grepPatterns   []string
 		noAutoRefs     bool
 		noSkills       bool
@@ -249,8 +303,12 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 					return a.emitError("sweep-prep", err, common.asJSON)
 				}
 
+				bExitErr := sweepPrepExitError(bReport.OK, bReport.Checks, bReport.OrchestrationMode, baselineRoutings(bReport)...)
 				if common.asJSON {
-					return a.emitCommandJSONStatus("sweep-prep", bReport.ToJSONPayload(), bReport.OK)
+					if err := a.emitCommandJSON("sweep-prep", bReport.ToJSONPayload()); err != nil {
+						return err
+					}
+					return bExitErr
 				}
 
 				bRows := redactedCheckRows(bReport.Checks, len(bReport.Chunks)+8)
@@ -300,7 +358,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				}
 				bRows = append(bRows, [3]string{"INFO", "bundle", bBundleDetail})
 				printTable(a.Stdout, bRows)
-				return statusExitError(bReport.OK)
+				return bExitErr
 			}
 
 			var prevSHAPtr *string
@@ -313,6 +371,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				HomeDir:           homeDir,
 				PrevSHA:           prevSHAPtr,
 				AllowProtected:    allowProtected,
+				AllowDirty:        allowDirty,
 				GrepPatterns:      grepPatterns,
 				AutoRefs:          sweepprep.Bool(!noAutoRefs),
 				IncludeSkills:     sweepprep.Bool(!noSkills),
@@ -330,8 +389,12 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				return a.emitError("sweep-prep", err, common.asJSON)
 			}
 
+			exitErr := sweepPrepExitError(report.OK, report.Checks, report.OrchestrationMode, report.SpecialistRouting)
 			if common.asJSON {
-				return a.emitCommandJSONStatus("sweep-prep", report.ToJSONPayload(), report.OK)
+				if err := a.emitCommandJSON("sweep-prep", report.ToJSONPayload()); err != nil {
+					return err
+				}
+				return exitErr
 			}
 
 			rows := redactedCheckRows(report.Checks, 12)
@@ -518,7 +581,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 
 			rows = append(rows, [3]string{"INFO", "bundle", bundleDetail})
 			printTable(a.Stdout, rows)
-			return statusExitError(report.OK)
+			return exitErr
 		},
 	}
 
@@ -530,6 +593,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 	cmd.Flags().IntVar(&maxBytesFlag, "max-bytes", 0, "Maximum byte budget per baseline chunk (requires --baseline; default: 100000).")
 	cmd.Flags().StringVar(&prevSHAFlag, "prev-sha", "", "Previous checkpoint commit ref to compute an incremental fix diff (<prev-sha>..HEAD).")
 	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
+	cmd.Flags().BoolVar(&allowDirty, "allow-dirty", false, "Downgrade dirty working_tree from FAIL to WARN for preview bundles (never bypasses --freeze).")
 	cmd.Flags().StringArrayVar(&grepPatterns, "grep", nil, "Bundle fixed-string repo-wide git grep results for this pattern (repeatable).")
 	cmd.Flags().BoolVar(&noAutoRefs, "no-auto-refs", false, "Disable automatic changed-symbol reference lookups in the handoff bundle.")
 	cmd.Flags().BoolVar(&noSkills, "no-skills", false, "Skip embedded specialist skill routing in the handoff bundle.")

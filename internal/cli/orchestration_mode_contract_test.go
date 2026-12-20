@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/cli"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
@@ -386,9 +387,13 @@ func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T)
 				}
 			}
 
+			wantPauseCode := 0
+			if mode != "single-agent" {
+				wantPauseCode = cli.ExitCodePauseRequired
+			}
 			code, diffOut, errOut := runCLI(t, nil, "skills", "match", "--from-diff", "--repo", repo, "--home", home, "--json")
-			if code != 0 {
-				t.Fatalf("[%s] skills match --from-diff --json failed (%d): %s %s", mode, code, diffOut, errOut)
+			if code != wantPauseCode {
+				t.Fatalf("[%s] skills match --from-diff --json exit=%d, want %d: %s %s", mode, code, wantPauseCode, diffOut, errOut)
 			}
 			var diffJSON map[string]any
 			if err := json.Unmarshal([]byte(diffOut), &diffJSON); err != nil {
@@ -399,8 +404,8 @@ func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T)
 			}
 
 			code, diffHuman, errOut := runCLI(t, nil, "skills", "match", "--from-diff", "--repo", repo, "--home", home)
-			if code != 0 {
-				t.Fatalf("[%s] skills match --from-diff human failed (%d): %s %s", mode, code, diffHuman, errOut)
+			if code != wantPauseCode {
+				t.Fatalf("[%s] skills match --from-diff human exit=%d, want %d: %s %s", mode, code, wantPauseCode, diffHuman, errOut)
 			}
 			switch mode {
 			case "single-agent":
@@ -468,8 +473,8 @@ func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T)
 			}
 
 			code, spOut, errOut := runCLI(t, nil, "sweep-prep", repo, "--home", home, "--json")
-			if code != 0 {
-				t.Fatalf("[%s] sweep-prep --json failed (%d): %s %s", mode, code, spOut, errOut)
+			if code != wantPauseCode {
+				t.Fatalf("[%s] sweep-prep --json exit=%d, want %d: %s %s", mode, code, wantPauseCode, spOut, errOut)
 			}
 			var spJSON map[string]any
 			if err := json.Unmarshal([]byte(spOut), &spJSON); err != nil {
@@ -483,8 +488,8 @@ func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T)
 			}
 
 			code, spHuman, errOut := runCLI(t, nil, "sweep-prep", repo, "--home", home)
-			if code != 0 {
-				t.Fatalf("[%s] sweep-prep human failed (%d): %s %s", mode, code, spHuman, errOut)
+			if code != wantPauseCode {
+				t.Fatalf("[%s] sweep-prep human exit=%d, want %d: %s %s", mode, code, wantPauseCode, spHuman, errOut)
 			}
 			switch mode {
 			case "single-agent":
@@ -547,8 +552,8 @@ func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T)
 			}
 
 			code, baseOut, errOut := runCLI(t, nil, "sweep-prep", "--baseline", repo, "--home", home, "--json")
-			if code != 0 {
-				t.Fatalf("[%s] sweep-prep --baseline --json failed (%d): %s %s", mode, code, baseOut, errOut)
+			if code != wantPauseCode {
+				t.Fatalf("[%s] sweep-prep --baseline --json exit=%d, want %d: %s %s", mode, code, wantPauseCode, baseOut, errOut)
 			}
 			var baseJSON map[string]any
 			if err := json.Unmarshal([]byte(baseOut), &baseJSON); err != nil {
@@ -1007,6 +1012,10 @@ func TestOrchestrationModeSweepPrepPreCommitContract(t *testing.T) {
 			}
 
 			// CLI JSON & human verification without third-party skills.
+			wantPauseCode := 0
+			if mode != "single-agent" {
+				wantPauseCode = cli.ExitCodePauseRequired
+			}
 			bundleFile := filepath.Join(tmp, "bundle_"+strings.ReplaceAll(mode, "-", "_")+".md")
 			code, emptyJSONOut, errOut := runCLI(t, nil,
 				"sweep-prep", repo,
@@ -1015,8 +1024,8 @@ func TestOrchestrationModeSweepPrepPreCommitContract(t *testing.T) {
 				"--home", emptyHome,
 				"--json",
 			)
-			if code != 0 {
-				t.Fatalf("[%s] CLI sweep-prep --pre-commit --json failed (%d): %s %s", mode, code, emptyJSONOut, errOut)
+			if code != wantPauseCode {
+				t.Fatalf("[%s] CLI sweep-prep --pre-commit --json exit=%d, want %d: %s %s", mode, code, wantPauseCode, emptyJSONOut, errOut)
 			}
 			var emptyJSON map[string]any
 			if err := json.Unmarshal([]byte(emptyJSONOut), &emptyJSON); err != nil {
@@ -1038,8 +1047,8 @@ func TestOrchestrationModeSweepPrepPreCommitContract(t *testing.T) {
 			}
 
 			code, emptyHuman, errOut := runCLI(t, nil, "sweep-prep", repo, "--pre-commit", "--home", emptyHome)
-			if code != 0 {
-				t.Fatalf("[%s] CLI sweep-prep --pre-commit human failed (%d): %s %s", mode, code, emptyHuman, errOut)
+			if code != wantPauseCode {
+				t.Fatalf("[%s] CLI sweep-prep --pre-commit human exit=%d, want %d: %s %s", mode, code, wantPauseCode, emptyHuman, errOut)
 			}
 			if !strings.Contains(emptyHuman, "pre-commit") {
 				t.Errorf("[%s] CLI human output missing pre-commit indicator:\n%s", mode, emptyHuman)
@@ -1189,9 +1198,13 @@ func TestOrchestrationModeMatrixSweepPrepSimplify(t *testing.T) {
 			} {
 				t.Run(scopeCase.label, func(t *testing.T) {
 					t.Parallel()
+					wantCode := 0
+					if mode != "single-agent" {
+						wantCode = cli.ExitCodePauseRequired
+					}
 					code, out, errOut := runCLI(t, nil, scopeCase.args...)
-					if code != 0 {
-						t.Fatalf("[%s/%s] failed (%d): out=%s err=%s", mode, scopeCase.label, code, out, errOut)
+					if code != wantCode {
+						t.Fatalf("[%s/%s] exit=%d, want %d: out=%s err=%s", mode, scopeCase.label, code, wantCode, out, errOut)
 					}
 					var payload map[string]any
 					if err := json.Unmarshal([]byte(out), &payload); err != nil {

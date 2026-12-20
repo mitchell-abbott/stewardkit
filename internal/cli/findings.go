@@ -191,6 +191,7 @@ func (a *App) newFindingsCompleteCommand() *cobra.Command {
 		summary     string
 		mergeCommit string
 		clearActive bool
+		force       bool
 	)
 
 	return a.newFindingsActionCommand(
@@ -201,6 +202,7 @@ func (a *App) newFindingsCompleteCommand() *cobra.Command {
 			cmd.Flags().StringVar(&summary, "summary", "", "Completion summary for the branch.")
 			cmd.Flags().StringVar(&mergeCommit, "merge-commit", "", "Optional hexadecimal merge commit SHA (7-64 hex chars).")
 			cmd.Flags().BoolVar(&clearActive, "clear-active", false, "Clear non-dropped active branch finding rows while preserving Dropped rows and reasons.")
+			cmd.Flags().BoolVar(&force, "force", false, "Override findings hygiene blockers (open findings, missing drop reasons, duplicate IDs, unknown statuses, malformed rows).")
 			_ = cmd.MarkFlagRequired("summary")
 		},
 		func(ctx context.Context, p findingsActionParams) (*findings.FindingsActionResult, error) {
@@ -209,6 +211,7 @@ func (a *App) newFindingsCompleteCommand() *cobra.Command {
 				Branch:      p.branch,
 				MergeCommit: mergeCommit,
 				ClearActive: clearActive,
+				Force:       force,
 				DryRun:      p.dryRun,
 				HomeDir:     p.homeDir,
 			})
@@ -240,6 +243,18 @@ func (a *App) newFindingsArchiveCommand() *cobra.Command {
 			})
 		},
 	)
+}
+
+func appendFindingsWarnRow(rows [][3]string, label, prefix string, values []string, sep string) [][3]string {
+	clean := make([]string, len(values))
+	for i, v := range values {
+		clean[i] = sanitizeTerminalText(v)
+	}
+	return append(rows, [3]string{
+		"WARN",
+		label,
+		fmt.Sprintf("%s: %s", prefix, strings.Join(clean, sep)),
+	})
 }
 
 func (a *App) newFindingsListCommand() *cobra.Command {
@@ -314,14 +329,29 @@ func (a *App) newFindingsListCommand() *cobra.Command {
 				})
 			}
 			if len(res.MissingDropReasons) > 0 {
-				cleanIDs := make([]string, len(res.MissingDropReasons))
-				for i, id := range res.MissingDropReasons {
-					cleanIDs[i] = sanitizeTerminalText(id)
+				rows = appendFindingsWarnRow(rows, "missing_drop_reasons", "dropped findings missing reason", res.MissingDropReasons, ", ")
+			}
+			if len(res.DuplicateIDs) > 0 {
+				rows = appendFindingsWarnRow(rows, "duplicate_ids", "duplicate finding IDs", res.DuplicateIDs, ", ")
+			}
+			if len(res.UnknownStatuses) > 0 {
+				rows = appendFindingsWarnRow(rows, "unknown_statuses", "unrecognized finding statuses", res.UnknownStatuses, ", ")
+			}
+			if len(res.MalformedRows) > 0 {
+				rows = appendFindingsWarnRow(rows, "malformed_rows", "malformed findings table rows", res.MalformedRows, "; ")
+			}
+			if len(res.MixedActiveBranches) > 0 {
+				rows = appendFindingsWarnRow(rows, "mixed_active_branches", "mixed active branches in Current Branch table", res.MixedActiveBranches, ", ")
+			}
+			if res.NonConvergenceWarning && len(res.NonConvergenceWarnings) > 0 {
+				details := make([]string, len(res.NonConvergenceWarnings))
+				for i, w := range res.NonConvergenceWarnings {
+					details[i] = sanitizeTerminalText(w.Detail)
 				}
 				rows = append(rows, [3]string{
 					"WARN",
-					"missing_drop_reasons",
-					fmt.Sprintf("dropped findings missing reason: %s", strings.Join(cleanIDs, ", ")),
+					"non_convergence",
+					strings.Join(details, "; "),
 				})
 			}
 

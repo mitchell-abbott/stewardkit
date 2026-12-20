@@ -3,11 +3,11 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|invoke_subagent",
         "hooks": [
           {
             "type": "command",
-            "command": "stewardkit hooks guard --event PreToolUse",
+            "command": "stewardkit hooks guard --event PreToolUse --format claude",
             "timeout": 10
           }
         ]
@@ -15,11 +15,11 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Agent|Task|invoke_subagent",
         "hooks": [
           {
             "type": "command",
-            "command": "stewardkit hooks guard --event PostToolUse",
+            "command": "stewardkit hooks guard --event PostToolUse --format claude",
             "timeout": 15
           }
         ]

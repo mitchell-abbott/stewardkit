@@ -28,6 +28,7 @@ import (
 	stewardkit "github.com/mitchell-abbott/stewardkit"
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
@@ -350,11 +351,13 @@ var canonicalOdysseusHeadings = []string{
 
 // ValidateKitManifests validates plugin.json, .claude-plugin/plugin.json,
 // .claude-plugin/marketplace.json (when present or inside a source checkout),
-// hooks/hooks.json (when declared in .claude-plugin/plugin.json, present in
-// kitRoot, or inside a source checkout), rules/AGENTS.md (no YAML frontmatter,
-// <= 24,000 bytes), and every skills/<name>/SKILL.md inside kitRoot (strict
-// {name, description} frontmatter allowlist + 4 canonical Odysseus H2 headings
-// in exact order outside fenced code blocks), returning all schema/read errors.
+// hooks.json (Antigravity root hooks manifest, when present or inside a source
+// checkout), hooks/hooks.json (when declared in .claude-plugin/plugin.json,
+// present in kitRoot, or inside a source checkout), rules/AGENTS.md (no YAML
+// frontmatter, <= 24,000 bytes), and every skills/<name>/SKILL.md inside
+// kitRoot (strict {name, description} frontmatter allowlist + 4 canonical
+// Odysseus H2 headings in exact order outside fenced code blocks), returning
+// all schema/read errors.
 func ValidateKitManifests(kitRoot string) []string {
 	errs := []string{}
 
@@ -370,6 +373,13 @@ func ValidateKitManifests(kitRoot string) []string {
 	isSourceCheckout := isRegularFileFollowingSymlinks(filepath.Join(kitRoot, "embed.go"))
 	if marketplacePresent || isSourceCheckout {
 		errs = append(errs, validateMarketplaceManifest(kitRoot, marketplaceJSON, pluginVersion, claudeRes.version)...)
+	}
+
+	antigravityHooksJSON := filepath.Join(kitRoot, "hooks.json")
+	_, agHooksLstatErr := os.Lstat(antigravityHooksJSON)
+	agHooksPresent := agHooksLstatErr == nil || !errors.Is(agHooksLstatErr, os.ErrNotExist)
+	if agHooksPresent || isSourceCheckout {
+		errs = append(errs, validateAntigravityHooksManifest(kitRoot, "hooks.json")...)
 	}
 
 	hooksJSON := filepath.Join(kitRoot, "hooks", "hooks.json")
@@ -598,6 +608,144 @@ var requiredClaudeHookEvents = []string{
 	"SessionStart",
 }
 
+func validateHookCommandObj(label, entryPath string, cmdObj map[string]any, requireTypeCommand bool) []string {
+	var errs []string
+	if requireTypeCommand {
+		typ, ok := cmdObj["type"].(string)
+		if !ok || strings.TrimSpace(typ) != "command" {
+			errs = append(errs, fmt.Sprintf("%s %s must have 'type': 'command'", label, entryPath))
+		}
+	} else if rawType, hasType := cmdObj["type"]; hasType {
+		if typ, ok := rawType.(string); !ok || strings.TrimSpace(typ) != "command" {
+			errs = append(errs, fmt.Sprintf("%s %s 'type' must be 'command' when specified", label, entryPath))
+		}
+	}
+	cmdStr, ok := cmdObj["command"].(string)
+	trimmedCmd := strings.TrimSpace(cmdStr)
+	if !ok || trimmedCmd == "" {
+		return append(errs, fmt.Sprintf("%s %s missing non-empty 'command'", label, entryPath))
+	}
+	if !strings.HasPrefix(trimmedCmd, "stewardkit hooks ") {
+		errs = append(errs, fmt.Sprintf("%s %s 'command' must start with 'stewardkit hooks '", label, entryPath))
+	}
+	if strings.ContainsAny(cmdStr, hookCommandForbiddenMetaChars) {
+		errs = append(errs, fmt.Sprintf(
+			"%s %s 'command' %q must not contain shell metacharacters or control characters",
+			label, entryPath, prescreens.RedactSecretsInText(cmdStr),
+		))
+	}
+	if hasMachineSpecificPathPrefix(trimmedCmd) {
+		errs = append(errs, fmt.Sprintf("%s %s 'command' must not contain hardcoded machine-specific user paths", label, entryPath))
+	}
+	return errs
+}
+
+func validateAntigravityGroupedEvent(label, eventName string, rawVal any) []string {
+	entries, ok := rawVal.([]any)
+	if !ok || len(entries) == 0 {
+		return []string{fmt.Sprintf("%s stewardkit-guard.%s must be a non-empty list", label, eventName)}
+	}
+	var errs []string
+	for idx, rawEntry := range entries {
+		entryObj, ok := rawEntry.(map[string]any)
+		if !ok {
+			errs = append(errs, fmt.Sprintf("%s stewardkit-guard.%s[%d] must be a JSON object", label, eventName, idx))
+			continue
+		}
+		if _, ok := entryObj["matcher"].(string); !ok {
+			errs = append(errs, fmt.Sprintf("%s stewardkit-guard.%s[%d] missing string 'matcher'", label, eventName, idx))
+		}
+		cmds, ok := entryObj["hooks"].([]any)
+		if !ok || len(cmds) == 0 {
+			errs = append(errs, fmt.Sprintf("%s stewardkit-guard.%s[%d] missing non-empty 'hooks' list", label, eventName, idx))
+			continue
+		}
+		for cidx, rawCmd := range cmds {
+			cmdObj, ok := rawCmd.(map[string]any)
+			if !ok {
+				errs = append(errs, fmt.Sprintf("%s stewardkit-guard.%s[%d].hooks[%d] must be a JSON object", label, eventName, idx, cidx))
+				continue
+			}
+			errs = append(errs, validateHookCommandObj(label, fmt.Sprintf("stewardkit-guard.%s[%d].hooks[%d]", eventName, idx, cidx), cmdObj, false)...)
+		}
+	}
+	return errs
+}
+
+func validateAntigravityFlatEvent(label, eventName string, rawVal any) []string {
+	handlers, ok := rawVal.([]any)
+	if !ok || len(handlers) == 0 {
+		return []string{fmt.Sprintf("%s stewardkit-guard.%s must be a non-empty list", label, eventName)}
+	}
+	var errs []string
+	for idx, rawHandler := range handlers {
+		cmdObj, ok := rawHandler.(map[string]any)
+		if !ok {
+			errs = append(errs, fmt.Sprintf("%s stewardkit-guard.%s[%d] must be a JSON object", label, eventName, idx))
+			continue
+		}
+		errs = append(errs, validateHookCommandObj(label, fmt.Sprintf("stewardkit-guard.%s[%d]", eventName, idx), cmdObj, false)...)
+	}
+	return errs
+}
+
+func validateAntigravityHooksManifest(kitRoot, relPath string) []string {
+	label := path.Clean(strings.ReplaceAll(relPath, `\`, "/"))
+	data, errMsg := readBoundedJSONInKitRoot(kitRoot, label, label)
+	if errMsg != "" {
+		return []string{errMsg}
+	}
+
+	var errs []string
+	topKeys := make([]string, 0, len(data))
+	for k := range data {
+		topKeys = append(topKeys, k)
+	}
+	sort.Strings(topKeys)
+	for _, k := range topKeys {
+		if k != "stewardkit-guard" {
+			errs = append(errs, fmt.Sprintf(
+				"%s contains unexpected top-level key %q (only 'stewardkit-guard' is allowed)",
+				label, prescreens.RedactSecretsInText(k),
+			))
+		}
+	}
+
+	rawGuard, hasGuard := data["stewardkit-guard"]
+	guardObj, ok := rawGuard.(map[string]any)
+	if !hasGuard || !ok || len(guardObj) == 0 {
+		return append(errs, fmt.Sprintf("%s missing non-empty 'stewardkit-guard' object", label))
+	}
+
+	for _, reqEvent := range []string{"PreToolUse", "SessionStart", "Stop"} {
+		if _, exists := guardObj[reqEvent]; !exists {
+			errs = append(errs, fmt.Sprintf("%s missing required hook event '%s'", label, reqEvent))
+		}
+	}
+
+	eventNames := make([]string, 0, len(guardObj))
+	for eventName := range guardObj {
+		eventNames = append(eventNames, eventName)
+	}
+	sort.Strings(eventNames)
+
+	for _, eventName := range eventNames {
+		switch eventName {
+		case "PreToolUse", "PostToolUse":
+			errs = append(errs, validateAntigravityGroupedEvent(label, eventName, guardObj[eventName])...)
+		case "SessionStart", "Stop":
+			errs = append(errs, validateAntigravityFlatEvent(label, eventName, guardObj[eventName])...)
+		default:
+			errs = append(errs, fmt.Sprintf(
+				"%s stewardkit-guard contains unexpected hook event %q",
+				label, prescreens.RedactSecretsInText(eventName),
+			))
+		}
+	}
+
+	return errs
+}
+
 func validateClaudeHooksManifest(kitRoot, relPath string) []string {
 	label := path.Clean(strings.ReplaceAll(relPath, `\`, "/"))
 	data, errMsg := readBoundedJSONInKitRoot(kitRoot, label, label)
@@ -647,28 +795,7 @@ func validateClaudeHooksManifest(kitRoot, relPath string) []string {
 					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] must be a JSON object", label, eventName, idx, cidx))
 					continue
 				}
-				typ, ok := cmdObj["type"].(string)
-				if !ok || strings.TrimSpace(typ) != "command" {
-					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] must have 'type': 'command'", label, eventName, idx, cidx))
-				}
-				cmdStr, ok := cmdObj["command"].(string)
-				trimmedCmd := strings.TrimSpace(cmdStr)
-				if !ok || trimmedCmd == "" {
-					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] missing non-empty 'command'", label, eventName, idx, cidx))
-					continue
-				}
-				if !strings.HasPrefix(trimmedCmd, "stewardkit hooks ") {
-					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] 'command' must start with 'stewardkit hooks '", label, eventName, idx, cidx))
-				}
-				if strings.ContainsAny(cmdStr, hookCommandForbiddenMetaChars) {
-					errs = append(errs, fmt.Sprintf(
-						"%s hooks.%s[%d].hooks[%d] 'command' %q must not contain shell metacharacters or control characters",
-						label, eventName, idx, cidx, prescreens.RedactSecretsInText(cmdStr),
-					))
-				}
-				if hasMachineSpecificPathPrefix(trimmedCmd) {
-					errs = append(errs, fmt.Sprintf("%s hooks.%s[%d].hooks[%d] 'command' must not contain hardcoded machine-specific user paths", label, eventName, idx, cidx))
-				}
+				errs = append(errs, validateHookCommandObj(label, fmt.Sprintf("hooks.%s[%d].hooks[%d]", eventName, idx, cidx), cmdObj, true)...)
 			}
 		}
 	}
@@ -2772,6 +2899,9 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 	if effectiveCfg.Mode == config.ModeProject && sharedConfigError == "" && effectiveCfg.Docs.NitsDir != "" {
 		results = append(results, checkNitsHygiene(ctx, root, effectiveCfg))
 	}
+	if sharedConfigError == "" {
+		results = append(results, checkFindingsHygiene(ctx, root, effectiveCfg, opts)...)
+	}
 
 	return &DoctorReport{
 		OK:                !checks.HasFailures(results),
@@ -2784,6 +2914,36 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 }
 
 // --- Filesystem and formatting helpers ---
+
+func checkFindingsHygiene(ctx context.Context, root string, cfg *config.Config, opts DoctorOptions) []checks.CheckResult {
+	baseRef := ""
+	if cfg != nil && cfg.Mode == config.ModeProject {
+		if _, err := gitutil.RepoRoot(ctx, root); err == nil {
+			baseRef = strings.TrimSpace(cfg.Git.DefaultBranch)
+		}
+	}
+	rep, err := findings.CheckFindingsHygiene(ctx, root, findings.HygieneOptions{
+		BaseRef:          baseRef,
+		RequireZeroOpen:  false,
+		RequireCompleted: false,
+		HomeDir:          opts.HomeDir,
+		Config:           cfg,
+		Env:              opts.Env,
+		Platform:         opts.Platform,
+	})
+	if err != nil {
+		return []checks.CheckResult{{
+			Name:   "findings_hygiene",
+			Status: checks.StatusFail,
+			Detail: prescreens.RedactSecretsInText(err.Error()),
+		}}
+	}
+	out := []checks.CheckResult{rep.Check}
+	if rep.NonConvergenceCheck != nil && rep.NonConvergenceCheck.Status != checks.StatusPass {
+		out = append(out, *rep.NonConvergenceCheck)
+	}
+	return out
+}
 
 func isDirSafe(p string) bool {
 	if _, err := fsutil.ResolvePathStrictCycles(p); err != nil {

@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/wave2-ci-tools-hardening` | — | Completed (Dec 20, 2026, 12:08 AM CST) | Wave 2 CI/tools hardening and rolling-release STEWARDKIT_BASE_REF hook support cleared Round 2 quad-clean across code, security, performance, refactoring, and independent triage passes. |
+| `feat/wave4a-core-cli-gates` | — | Completed (Dec 20, 2026, 3:22 AM CST) | Wave 4A core CLI gates (GATE-01/03/05/06/07/08/10/14/15/17) plus dual-native Antigravity and Claude Code lifecycle hook parity and PreToolUse unbound-subagent enforcement cleared quad-clean across all passes (Code, Security, Performance, Refactoring, Final Triage) on feat/wave4a-core-cli-gates. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -24,6 +24,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/wave4a-core-cli-gates` | — | Dec 20, 2026, 3:22 AM CST | — | Wave 4A core CLI gates (GATE-01/03/05/06/07/08/10/14/15/17) plus dual-native Antigravity and Claude Code lifecycle hook parity and PreToolUse unbound-subagent enforcement cleared quad-clean across all passes (Code, Security, Performance, Refactoring, Final Triage) on feat/wave4a-core-cli-gates. |
 | `feat/wave2-ci-tools-hardening` | — | Dec 20, 2026, 12:08 AM CST | — | Wave 2 CI/tools hardening and rolling-release STEWARDKIT_BASE_REF hook support cleared Round 2 quad-clean across code, security, performance, refactoring, and independent triage passes. |
 | `feat/wave3-hooks-hard-bans` | — | Dec 19, 2026, 10:47 PM CST | — | Wave 3 Round 12 CI/CD fixes (Windows long-path filepath.Abs fallthrough in fsutil.go, darwin case-fold separator normalization in guard.go, and CodeQL uint8 bound check in formatSequenceValue) cleared quad-clean across Code, Security, Performance, and Refactoring. |
 | `feat/wave1-live-bugs-ast-fortress` | Dec 18, 2026, 6:24 PM CST | Dec 19, 2026, 12:39 AM CST | — | Wave 1 live bugs + AST/reflection/manifest/hygiene contract fortress + Gaps #1-#3 (doctor global-install drift, Round 2+ re-review loophole closure, unified required_review_passes & zero-footprint external sweep receipts with fail-closed check-delivery enforcement) + Windows CI fixes (APPDATA exclude_paths test, ResolveSafeExecutable syscall optimization, PreResolvedGit reuse eliminating redundant git spawns, and safe test parallelization across delivery, sweepprep, doctor, and cli); Round 8 quad-clean (0 Code, 0/0/0/0 Security, 0/0/0/0 Performance, 0 Refactoring, 0 Triage) verified via sweep-verify. |

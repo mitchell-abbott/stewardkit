@@ -13,9 +13,10 @@ var hunkRangeRE = regexp.MustCompile(`^@@\s+-\d{1,12}(?:,\d{1,12})?\s+\+(\d{1,12
 
 // DiffAddedLine represents a single added line parsed from unified git diff output.
 type DiffAddedLine struct {
-	Path string
-	Line int
-	Text string
+	Path    string
+	GitPath string
+	Line    int
+	Text    string
 }
 
 // WalkDiffAddedLines iterates over added lines in unified git diff text in strictly
@@ -26,16 +27,28 @@ type DiffAddedLine struct {
 // spoof file headers or blind scanning, decodes git C-quoted paths (including octal
 // UTF-8 byte escapes), and skips /dev/null and binary diff sections.
 func WalkDiffAddedLines(diffText, repoSubpath string, fn func(DiffAddedLine) bool) {
-	walkDiffAddedLines(diffText, repoSubpath, false, fn)
+	WalkDiffAddedLinesWithOptions(diffText, repoSubpath, false, fn)
+}
+
+// WalkDiffAddedLinesWithOptions iterates over added lines in unified git diff text
+// in strictly O(len(diffText)) time and calls fn for each added line. Stops early
+// if fn returns false.
+//
+// When caseInsensitiveSubpath is true, repoSubpath prefix matching uses Unicode
+// case-folding on full slash-delimited path segments (matching ToRepoRel).
+func WalkDiffAddedLinesWithOptions(diffText, repoSubpath string, caseInsensitiveSubpath bool, fn func(DiffAddedLine) bool) {
+	walkDiffAddedLines(diffText, repoSubpath, caseInsensitiveSubpath, fn)
 }
 
 func walkDiffAddedLines(diffText, repoSubpath string, caseInsensitiveSubpath bool, fn func(DiffAddedLine) bool) {
-	if diffText == "" {
+	if diffText == "" || fn == nil {
 		return
 	}
 
 	inHunk := false
+	inBinary := false
 	currentPath := ""
+	currentGitPath := ""
 	targetLine := 0
 
 	pos := 0
@@ -57,13 +70,21 @@ func walkDiffAddedLines(diffText, repoSubpath string, caseInsensitiveSubpath boo
 
 		if strings.HasPrefix(rawLine, "diff --git ") {
 			inHunk = false
+			inBinary = false
 			currentPath = ""
+			currentGitPath = ""
 			targetLine = 0
 			continue
 		}
 
+		if inBinary {
+			continue
+		}
+
 		if !inHunk && (strings.HasPrefix(rawLine, "Binary files ") || rawLine == "GIT binary patch") {
+			inBinary = true
 			currentPath = ""
+			currentGitPath = ""
 			continue
 		}
 
@@ -71,13 +92,16 @@ func walkDiffAddedLines(diffText, repoSubpath string, caseInsensitiveSubpath boo
 			target := parseDiffTargetPath(rawLine[4:])
 			if target == "" || target == "/dev/null" {
 				currentPath = ""
+				currentGitPath = ""
 			} else {
 				gitPath := strings.TrimPrefix(target, "b/")
 				rel, inside := ToRepoRel(gitPath, repoSubpath, caseInsensitiveSubpath)
 				if inside && rel != "" && rel != "." {
 					currentPath = rel
+					currentGitPath = gitPath
 				} else {
 					currentPath = ""
+					currentGitPath = ""
 				}
 			}
 			continue
@@ -100,9 +124,10 @@ func walkDiffAddedLines(diffText, repoSubpath string, caseInsensitiveSubpath boo
 		if strings.HasPrefix(rawLine, "+") {
 			if currentPath != "" {
 				if !fn(DiffAddedLine{
-					Path: currentPath,
-					Line: targetLine,
-					Text: rawLine[1:],
+					Path:    currentPath,
+					GitPath: currentGitPath,
+					Line:    targetLine,
+					Text:    rawLine[1:],
 				}) {
 					return
 				}

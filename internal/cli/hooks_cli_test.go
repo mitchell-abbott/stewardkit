@@ -1083,4 +1083,67 @@ func TestHooksConfigMatrixAndOrchestrationModeContract(t *testing.T) {
 			t.Fatalf("ModeExcluded allow-once should fail closed (exit 1), got code=%d out=%s", code, aoExclOut)
 		}
 	})
+
+	t.Run("AntigravityProtojsonWireFormatAndExitZero", func(t *testing.T) {
+		t.Parallel()
+		repo, home := initHooksCLIRepo(t, makeHooksProjectTOML("strict", "subagents", "on-delivery"))
+		writeFixtureFile(t, repo, ".stewardkit/specialists/backend/SKILL.md", "---\nname: backend\n---\n# Backend\n")
+
+		// 1. PreToolUse deny in Antigravity format MUST exit 0 with strict {"decision":"deny","reason":"..."} and empty stderr.
+		unboundJSON := fmt.Sprintf(
+			`{"hookEventName":"PreToolUse","workspacePaths":[%q],"toolCall":{"name":"invoke_subagent","args":{"TypeName":"research","Prompt":"Inspect files."}}}`,
+			repo,
+		)
+		code, out, errOut := runCLIWithStdin(t, unboundJSON, "hooks", "guard", "--event", "PreToolUse", "--format", "antigravity", "--home", home)
+		if code != 0 || errOut != "" {
+			t.Fatalf("Antigravity guard deny expected exit 0 & empty stderr, got code=%d out=%q err=%q", code, out, errOut)
+		}
+		var denyWire map[string]any
+		if err := json.Unmarshal([]byte(out), &denyWire); err != nil {
+			t.Fatalf("Antigravity guard deny invalid JSON: %v\n%s", err, out)
+		}
+		if denyWire["decision"] != "deny" || len(denyWire) != 2 {
+			t.Fatalf("Antigravity guard deny expected strictly {decision,reason}, got %v", denyWire)
+		}
+
+		// 2. PreToolUse allow in Antigravity format exits 0 with {}.
+		boundJSON := fmt.Sprintf(
+			`{"hookEventName":"PreToolUse","workspacePaths":[%q],"toolCall":{"name":"invoke_subagent","args":{"TypeName":"research","Prompt":"Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: backend."}}}`,
+			repo,
+		)
+		code, out, errOut = runCLIWithStdin(t, boundJSON, "hooks", "guard", "--event", "PreToolUse", "--format", "antigravity", "--home", home)
+		if code != 0 || strings.TrimSpace(out) != "{}" || errOut != "" {
+			t.Fatalf("Antigravity guard allow expected exit 0 & {}, got code=%d out=%q err=%q", code, out, errOut)
+		}
+
+		// 3. compact-reminder --event SessionStart --format antigravity exits 0 with strict injectSteps protojson.
+		sessionJSON := fmt.Sprintf(`{"hookEventName":"SessionStart","workspacePaths":[%q]}`, repo)
+		code, out, errOut = runCLIWithStdin(t, sessionJSON, "hooks", "compact-reminder", "--event", "SessionStart", "--format", "antigravity", "--home", home)
+		if code != 0 || errOut != "" {
+			t.Fatalf("Antigravity compact-reminder failed: code=%d out=%q err=%q", code, out, errOut)
+		}
+		var ssWire map[string]any
+		if err := json.Unmarshal([]byte(out), &ssWire); err != nil {
+			t.Fatalf("Antigravity compact-reminder invalid JSON: %v\n%s", err, out)
+		}
+		if len(ssWire) != 1 || ssWire["injectSteps"] == nil {
+			t.Fatalf("Antigravity compact-reminder expected strictly {injectSteps:[...]}, got %v", ssWire)
+		}
+
+		// 4. Invalid --format value fails with exit 1.
+		code, badFmtOut, _ := runCLI(t, nil, "hooks", "guard", repo, "--format", "bogus", "--home", home, "--json")
+		if code != 1 || !strings.Contains(badFmtOut, `"ok": false`) {
+			t.Fatalf("invalid --format expected exit 1 JSON error, got code=%d out=%q", code, badFmtOut)
+		}
+
+		// 5. hooks harness install|check --harness antigravity via CLI.
+		code, instOut, instErr := runCLI(t, nil, "hooks", "harness", "install", repo, "--harness", "antigravity", "--home", home, "--json")
+		if code != 0 || !strings.Contains(instOut, `"action": "installed"`) {
+			t.Fatalf("hooks harness install --harness antigravity failed: code=%d out=%s err=%s", code, instOut, instErr)
+		}
+		code, chkOut, chkErr := runCLI(t, nil, "hooks", "harness", "check", repo, "--harness", "antigravity", "--home", home, "--json")
+		if code != 0 || !strings.Contains(chkOut, `"action": "up_to_date"`) {
+			t.Fatalf("hooks harness check --harness antigravity failed: code=%d out=%s err=%s", code, chkOut, chkErr)
+		}
+	})
 }

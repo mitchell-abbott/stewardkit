@@ -203,9 +203,156 @@ func TestDiffParserHandlesCQuotedPathsBinaryAndSpoofing(t *testing.T) {
 	if entries[2].Path != "dir/file.py" || entries[2].Line != 13 || !strings.Contains(entries[2].Text, "after") {
 		t.Fatalf("entry 2 embedded CR/FF mismatch: %+v", entries[2])
 	}
-	if entries[3].Path != "café\tname.py" || entries[3].Line != 1 || entries[3].Text != "x = 1" {
+	if entries[3].Path != "café\tname.py" || entries[3].GitPath != "sub/café\tname.py" || entries[3].Line != 1 || entries[3].Text != "x = 1" {
 		t.Fatalf("entry 3 C-quoted octal/tab decode mismatch: %+v", entries[3])
 	}
+
+	t.Run("git_path_and_subpath_case_sensitivity", func(t *testing.T) {
+		subDiff := strings.Join([]string{
+			`diff --git a/Sub/Docs/guide.md b/Sub/Docs/guide.md`,
+			`--- /dev/null`,
+			`+++ b/Sub/Docs/guide.md`,
+			`@@ -0,0 +1,2 @@`,
+			`+# Guide`,
+			`+second line`,
+		}, "\n") + "\n"
+
+		var sensitive []DiffAddedLine
+		WalkDiffAddedLinesWithOptions(subDiff, "sub", false, func(entry DiffAddedLine) bool {
+			sensitive = append(sensitive, entry)
+			return true
+		})
+		if len(sensitive) != 0 {
+			t.Fatalf("case-sensitive subpath expected 0 entries, got %+v", sensitive)
+		}
+
+		var insensitive []DiffAddedLine
+		WalkDiffAddedLinesWithOptions(subDiff, "sub", true, func(entry DiffAddedLine) bool {
+			insensitive = append(insensitive, entry)
+			return true
+		})
+		if len(insensitive) != 2 {
+			t.Fatalf("case-insensitive subpath expected 2 entries, got %+v", insensitive)
+		}
+		if insensitive[0].Path != "Docs/guide.md" || insensitive[0].GitPath != "Sub/Docs/guide.md" || insensitive[0].Line != 1 || insensitive[0].Text != "# Guide" {
+			t.Fatalf("entry 0 mismatch: %+v", insensitive[0])
+		}
+		if insensitive[1].Path != "Docs/guide.md" || insensitive[1].GitPath != "Sub/Docs/guide.md" || insensitive[1].Line != 2 || insensitive[1].Text != "second line" {
+			t.Fatalf("entry 1 mismatch: %+v", insensitive[1])
+		}
+
+		// Verify early stop when callback returns false.
+		count := 0
+		WalkDiffAddedLinesWithOptions(subDiff, "sub", true, func(DiffAddedLine) bool {
+			count++
+			return false
+		})
+		if count != 1 {
+			t.Fatalf("expected early stop after 1 entry, got %d", count)
+		}
+	})
+
+	t.Run("in_hunk_spoofed_plus_headers", func(t *testing.T) {
+		spoofDiff := strings.Join([]string{
+			`diff --git a/docs/real.md b/docs/real.md`,
+			`--- a/docs/real.md`,
+			`+++ b/docs/real.md`,
+			`@@ -1,1 +1,5 @@`,
+			` header`,
+			`+++ /dev/null`,
+			`+++ b/fake.md`,
+			`+after_spoof_one`,
+			`+after_spoof_two`,
+		}, "\n") + "\n"
+
+		var got []DiffAddedLine
+		WalkDiffAddedLinesWithOptions(spoofDiff, "", false, func(entry DiffAddedLine) bool {
+			got = append(got, entry)
+			return true
+		})
+		if len(got) != 4 {
+			t.Fatalf("expected 4 added lines without header hijack, got %d: %+v", len(got), got)
+		}
+		wantTexts := []string{"++ /dev/null", "++ b/fake.md", "after_spoof_one", "after_spoof_two"}
+		for i, wantText := range wantTexts {
+			if got[i].Path != "docs/real.md" || got[i].GitPath != "docs/real.md" || got[i].Line != i+2 || got[i].Text != wantText {
+				t.Errorf("entry %d = %+v, want Path/GitPath=docs/real.md Line=%d Text=%q", i, got[i], i+2, wantText)
+			}
+		}
+	})
+
+	t.Run("git_c_quoted_filenames", func(t *testing.T) {
+		quotedDiff := strings.Join([]string{
+			`diff --git "a/dir/has \"quote\".md" "b/dir/has \"quote\".md"`,
+			`--- /dev/null`,
+			`+++ "b/dir/has \"quote\".md"`,
+			`@@ -0,0 +1,1 @@`,
+			`+quoted content`,
+			`diff --git "a/Sub/dir/has \"quote\".md" "b/Sub/dir/has \"quote\".md"`,
+			`--- /dev/null`,
+			`+++ "b/Sub/dir/has \"quote\".md"`,
+			`@@ -0,0 +1,1 @@`,
+			`+sub quoted content`,
+		}, "\n") + "\n"
+
+		var rootEntries []DiffAddedLine
+		WalkDiffAddedLinesWithOptions(quotedDiff, "", false, func(entry DiffAddedLine) bool {
+			rootEntries = append(rootEntries, entry)
+			return true
+		})
+		if len(rootEntries) != 2 {
+			t.Fatalf("expected 2 root C-quoted entries, got %+v", rootEntries)
+		}
+		if rootEntries[0].Path != `dir/has "quote".md` || rootEntries[0].GitPath != `dir/has "quote".md` || rootEntries[0].Text != "quoted content" {
+			t.Fatalf("root C-quoted entry 0 mismatch: %+v", rootEntries[0])
+		}
+
+		var subEntries []DiffAddedLine
+		WalkDiffAddedLinesWithOptions(quotedDiff, "sub", true, func(entry DiffAddedLine) bool {
+			subEntries = append(subEntries, entry)
+			return true
+		})
+		if len(subEntries) != 1 {
+			t.Fatalf("expected 1 subpath C-quoted entry, got %+v", subEntries)
+		}
+		if subEntries[0].Path != `dir/has "quote".md` || subEntries[0].GitPath != `Sub/dir/has "quote".md` || subEntries[0].Text != "sub quoted content" {
+			t.Fatalf("subpath C-quoted entry mismatch: %+v", subEntries[0])
+		}
+	})
+
+	t.Run("binary_patch_skipping", func(t *testing.T) {
+		binDiff := strings.Join([]string{
+			`diff --git a/assets/logo.png b/assets/logo.png`,
+			`Binary files /dev/null and b/assets/logo.png differ`,
+			`+++ b/should_not_parse.md`,
+			`@@ -0,0 +1,1 @@`,
+			`+leaked_from_binary_files`,
+			`diff --git a/assets/data.bin b/assets/data.bin`,
+			`index 0000000..1111111 100644`,
+			`GIT binary patch`,
+			`literal 4`,
+			`+++ b/should_not_parse_either.md`,
+			`@@ -0,0 +1,1 @@`,
+			`+leaked_from_git_binary_patch`,
+			`diff --git a/docs/ok.md b/docs/ok.md`,
+			`--- /dev/null`,
+			`+++ b/docs/ok.md`,
+			`@@ -0,0 +1,1 @@`,
+			`+clean_after_binary`,
+		}, "\n") + "\n"
+
+		var got []DiffAddedLine
+		WalkDiffAddedLinesWithOptions(binDiff, "", false, func(entry DiffAddedLine) bool {
+			got = append(got, entry)
+			return true
+		})
+		if len(got) != 1 {
+			t.Fatalf("expected only 1 entry after skipping binary patches, got %d: %+v", len(got), got)
+		}
+		if got[0].Path != "docs/ok.md" || got[0].GitPath != "docs/ok.md" || got[0].Line != 1 || got[0].Text != "clean_after_binary" {
+			t.Fatalf("post-binary entry mismatch: %+v", got[0])
+		}
+	})
 }
 
 func TestSecretScanDetectsTokensRedactsSnippetsAndSkipsPlaceholders(t *testing.T) {

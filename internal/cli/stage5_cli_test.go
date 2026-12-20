@@ -553,6 +553,18 @@ func TestStage5DoctorSweepPrepDeliveryCleanupCLI(t *testing.T) {
 	}
 
 	// 4. check-delivery clean (PASS) vs dirty working tree (FAIL) + unknown --no-prescreens rejected
+	code, compStage5Out, compStage5Err := runCLI(t, nil,
+		"findings", "complete", repo,
+		"--summary", "Completed feat/stage5-parity",
+		"--home", home,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("findings complete failed: code=%d out=%s err=%s", code, compStage5Out, compStage5Err)
+	}
+	runGitFixture(t, repo, "add", "docs/findings.md")
+	runGitFixture(t, repo, "commit", "-m", "stamp findings completion")
+
 	code, cdJSON, errOut := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--skip-sweep-verify", "--home", home, "--json")
 	if code != 0 || !strings.Contains(cdJSON, `"ok": true`) {
 		t.Fatalf("check-delivery clean failed: code=%d out=%s err=%s", code, cdJSON, errOut)
@@ -1307,13 +1319,33 @@ func TestSweepStampAndVerifyCLI(t *testing.T) {
 	if code != 0 || !strings.Contains(svPassHuman, "PASS") {
 		t.Fatalf("sweep-verify PASS human failed: code=%d out=%s", code, svPassHuman)
 	}
+	code, compStampOut, compStampErr := runCLI(t, nil,
+		"findings", "complete", repo,
+		"--summary", "All sweep passes clean",
+		"--home", home,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("findings complete before check-delivery failed: code=%d out=%s err=%s", code, compStampOut, compStampErr)
+	}
+	runGitFixture(t, repo, "add", "docs/findings.md")
+	runGitFixture(t, repo, "commit", "-m", "stamp findings completion")
+
 	code, cdPassOut, cdPassErr := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
 	if code != 0 || !strings.Contains(cdPassOut, `"ok": true`) {
 		t.Fatalf("check-delivery after stamping all passes failed: code=%d out=%s err=%s", code, cdPassOut, cdPassErr)
 	}
 
 	// 5. Exempt-only docs/findings.md commit -> sweep-verify and check-delivery STILL PASS!
-	writeFixtureFile(t, repo, "docs/findings.md", "# Findings\n\nAll passes clean.\n")
+	code, compExemptOut, compExemptErr := runCLI(t, nil,
+		"findings", "complete", repo,
+		"--summary", "All passes clean (exempt ledger update)",
+		"--home", home,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("findings complete exempt update failed: code=%d out=%s err=%s", code, compExemptOut, compExemptErr)
+	}
 	runGitFixture(t, repo, "add", "docs/findings.md")
 	runGitFixture(t, repo, "commit", "-m", "update exempt findings ledger")
 	code, svExemptOut, _ := runCLI(t, nil, "sweep-verify", "--repo", repo, "--home", home, "--json")

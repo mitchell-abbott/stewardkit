@@ -15,6 +15,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/cli"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/delivery"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
@@ -116,7 +117,7 @@ func cmDirEntries(t *testing.T, dir string) []os.DirEntry {
 	return entries
 }
 
-func cmAssertOnBaseBranchFailsDeliveryAndWarnsSweep(t *testing.T, ctx context.Context, repo, home, label string, baseRefs []string) {
+func cmAssertOnBaseBranchFailsDeliveryAndSweep(t *testing.T, ctx context.Context, repo, home, label string, baseRefs []string) {
 	t.Helper()
 	for _, ref := range baseRefs {
 		rep, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
@@ -142,8 +143,8 @@ func cmAssertOnBaseBranchFailsDeliveryAndWarnsSweep(t *testing.T, ctx context.Co
 		if err != nil {
 			t.Fatalf("PrepareSweep(%s %s) failed: %v", label, ref, err)
 		}
-		if cmFindCheck(t, sweepRep.Checks, "branch_target").Status != checks.StatusWarn {
-			t.Errorf("PrepareSweep(%s %s) expected branch_target WARN, got %+v", label, ref, sweepRep.Checks)
+		if sweepRep.OK || cmFindCheck(t, sweepRep.Checks, "branch_target").Status != checks.StatusFail {
+			t.Errorf("PrepareSweep(%s %s) expected branch_target FAIL (OK=false), got ok=%v checks=%+v", label, ref, sweepRep.OK, sweepRep.Checks)
 		}
 	}
 }
@@ -340,6 +341,16 @@ func TestConfigMatrixStandardProfileAbsentTestsDocSkipsFiguresWarn(t *testing.T)
 	if figStd.Status != checks.StatusPass || !strings.Contains(figStd.Detail, "bar.require_tests_doc_parity = false") {
 		t.Errorf("figStd = %+v, want PASS mentioning bar.require_tests_doc_parity = false", figStd)
 	}
+
+	if _, err := findings.CompleteBranch(ctx, stdRepo, findings.CompleteOptions{
+		Branch:  omcStrPtr("feat/std-check"),
+		Summary: "Completed feat/std-check for delivery test",
+		HomeDir: home,
+	}); err != nil {
+		t.Fatalf("CompleteBranch(feat/std-check) failed: %v", err)
+	}
+	runGitFixture(t, stdRepo, "add", "docs/findings.md")
+	runGitFixture(t, stdRepo, "commit", "-m", "stamp findings completion")
 
 	delivStd, err := delivery.CheckDelivery(ctx, stdRepo, delivery.DeliveryOptions{
 		SkipCI:          true,
@@ -1069,13 +1080,13 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 	})
 
 	// Being on release/next with --base origin/release/next or refs/remotes/origin/release/next
-	// MUST FAIL branch_target in CheckDelivery and WARN branch_target in PrepareSweep.
+	// MUST FAIL branch_target in both CheckDelivery and PrepareSweep.
 	runGitFixture(t, repo, "checkout", "release/next")
-	cmAssertOnBaseBranchFailsDeliveryAndWarnsSweep(t, ctx, repo, home, "on base", []string{"origin/release/next", "refs/remotes/origin/release/next"})
+	cmAssertOnBaseBranchFailsDeliveryAndSweep(t, ctx, repo, home, "on base", []string{"origin/release/next", "refs/remotes/origin/release/next"})
 
 	// 5. CR-2: Symbolic remote refs (origin/HEAD, refs/remotes/origin/HEAD -> refs/remotes/origin/release/next)
 	runGitFixture(t, repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/next")
-	cmAssertOnBaseBranchFailsDeliveryAndWarnsSweep(t, ctx, repo, home, "sym on base", []string{"origin/HEAD", "refs/remotes/origin/HEAD"})
+	cmAssertOnBaseBranchFailsDeliveryAndSweep(t, ctx, repo, home, "sym on base", []string{"origin/HEAD", "refs/remotes/origin/HEAD"})
 
 	// On feature branch feat/work: origin/HEAD -> release/next matches PR baseRefName
 	runGitFixture(t, repo, "checkout", "feat/work")
@@ -2647,6 +2658,10 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 			}
 
 			// 2. CLI `skills match --from-diff --cache-dir ... --json`
+			wantPauseExit := 0
+			if tc.wantPauseRequired {
+				wantPauseExit = cli.ExitCodePauseRequired
+			}
 			mCode, mOut, mErr := runCLI(t, nil,
 				"skills", "match", "--from-diff",
 				"--repo", repo,
@@ -2654,8 +2669,8 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 				"--cache-dir", cacheDir,
 				"--json",
 			)
-			if mCode != 0 {
-				t.Fatalf("[%s] skills match --from-diff failed (%d): %s %s", tc.name, mCode, mOut, mErr)
+			if mCode != wantPauseExit {
+				t.Fatalf("[%s] skills match --from-diff exit=%d, want %d: %s %s", tc.name, mCode, wantPauseExit, mOut, mErr)
 			}
 			var mPayload map[string]any
 			if err := json.Unmarshal([]byte(mOut), &mPayload); err != nil {
@@ -2684,8 +2699,8 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 				"--out", bundlePath,
 				"--json",
 			)
-			if spCode != 0 {
-				t.Fatalf("[%s] sweep-prep failed (%d): %s %s", tc.name, spCode, spOut, spErr)
+			if spCode != wantPauseExit {
+				t.Fatalf("[%s] sweep-prep exit=%d, want %d: %s %s", tc.name, spCode, wantPauseExit, spOut, spErr)
 			}
 			var spPayload map[string]any
 			if err := json.Unmarshal([]byte(spOut), &spPayload); err != nil {
@@ -2807,8 +2822,8 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 			"--home", home,
 			"--cache-dir", pCache,
 		)
-		if mCode != 0 {
-			t.Fatalf("skills match human failed (%d): %s %s", mCode, mOut, mErr)
+		if mCode != cli.ExitCodePauseRequired {
+			t.Fatalf("skills match human expected exit %d (pause required on invalid_repo_skill), got %d: %s %s", cli.ExitCodePauseRequired, mCode, mOut, mErr)
 		}
 		if strings.Contains(mOut, "cli_secret_tok") {
 			t.Errorf("skills match human leaked catalog userinfo:\n%s", mOut)
@@ -2823,8 +2838,8 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 			"--home", home,
 			"--cache-dir", pCache,
 		)
-		if spCode != 1 {
-			t.Fatalf("sweep-prep human expected exit 1 (repo_specialists_fresh FAIL on poisoned repo skill), got %d: %s %s", spCode, spOut, spErr)
+		if spCode != cli.ExitCodePauseRequired {
+			t.Fatalf("sweep-prep human expected exit %d (pause required when only repo_specialists_fresh fails alongside invalid_repo_skill), got %d: %s %s", cli.ExitCodePauseRequired, spCode, spOut, spErr)
 		}
 		if !strings.Contains(spOut, "(pause required: invalid repo-stored specialist(s): backend)") {
 			t.Errorf("sweep-prep human misattributed invalid_repo_skill:\n%s", spOut)
@@ -2832,6 +2847,42 @@ func TestStage4TailoredRoutingSweepPrepAndDoctorConfigMatrix(t *testing.T) {
 		if !strings.Contains(spOut, "repo_specialists_fresh") {
 			t.Errorf("sweep-prep human missing repo_specialists_fresh FAIL row:\n%s", spOut)
 		}
+
+		// GATE-05 precedence: when a non-specialist hard gate (dirty working_tree) also fails,
+		// exit 1 takes precedence over exit 3; passing --allow-dirty restores exit 3;
+		// --allow-dirty --freeze still fails closed with exit 1.
+		writeFixtureFile(t, pRepo, "dirty_untracked.txt", "dirty\n")
+		dirtyCode, dirtyOut, dirtyErr := runCLI(t, nil,
+			"sweep-prep", pRepo,
+			"--home", home,
+			"--cache-dir", pCache,
+			"--json",
+		)
+		if dirtyCode != 1 {
+			t.Fatalf("sweep-prep dirty+invalid_repo_skill expected exit 1 (hard gate precedence), got %d: %s %s", dirtyCode, dirtyOut, dirtyErr)
+		}
+		allowDirtyCode, allowDirtyOut, allowDirtyErr := runCLI(t, nil,
+			"sweep-prep", pRepo,
+			"--allow-dirty",
+			"--home", home,
+			"--cache-dir", pCache,
+			"--json",
+		)
+		if allowDirtyCode != cli.ExitCodePauseRequired {
+			t.Fatalf("sweep-prep --allow-dirty+invalid_repo_skill expected exit %d, got %d: %s %s", cli.ExitCodePauseRequired, allowDirtyCode, allowDirtyOut, allowDirtyErr)
+		}
+		freezeDirtyCode, freezeDirtyOut, freezeDirtyErr := runCLI(t, nil,
+			"sweep-prep", pRepo,
+			"--allow-dirty",
+			"--freeze",
+			"--home", home,
+			"--cache-dir", pCache,
+			"--json",
+		)
+		if freezeDirtyCode != 1 || !strings.Contains(freezeDirtyOut, "--freeze requires a clean working tree") {
+			t.Fatalf("sweep-prep --allow-dirty --freeze on dirty tree expected exit 1 error, got %d: out=%s err=%s", freezeDirtyCode, freezeDirtyOut, freezeDirtyErr)
+		}
+		_ = os.Remove(filepath.Join(pRepo, "dirty_untracked.txt"))
 
 		// S4-F2: Cobra parses rendered `skills validate --domain <dom> -- <path>` even when path has spaces / leading dash.
 		specialSkillPath := filepath.Join(tmpDir, "-leading dash dir", "SKILL.md")
@@ -3609,6 +3660,15 @@ func ComputeTierCharge(costs []int, rebate int, levyPct int) int {
 	writeFixtureFile(t, repo, "pkg/billing/clone.go", cloneCode)
 	runGitFixture(t, repo, "add", "-A")
 	runGitFixture(t, repo, "commit", "-m", "add renamed clone")
+	if _, err := findings.CompleteBranch(ctx, repo, findings.CompleteOptions{
+		Branch:  omcStrPtr("feat/dedup"),
+		Summary: "Completed feat/dedup for delivery test",
+		HomeDir: home,
+	}); err != nil {
+		t.Fatalf("CompleteBranch(feat/dedup) failed: %v", err)
+	}
+	runGitFixture(t, repo, "add", "docs/findings.md")
+	runGitFixture(t, repo, "commit", "-m", "stamp findings completion")
 
 	// 1. Profile matrix: standard & strict run dedup_prescreen as advisory WARN (never FAIL, never perf escalation); light skips it.
 	for i, tc := range []struct {
