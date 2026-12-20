@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -541,9 +542,9 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	deepFiles := collectTestsDocRelFiles(filepath.Join(resolvedDeepRepo, "docs", "tests"), resolvedDeepRepo)
-	if len(deepFiles) != 1 || deepFiles[0] != "docs/tests/top.md" {
-		t.Errorf("collectTestsDocRelFiles depth cap = %v, want [docs/tests/top.md]", deepFiles)
+	deepFiles, err := collectTestsDocRelFiles(filepath.Join(resolvedDeepRepo, "docs", "tests"), resolvedDeepRepo)
+	if err != nil || len(deepFiles) != 1 || deepFiles[0] != "docs/tests/top.md" {
+		t.Errorf("collectTestsDocRelFiles depth cap = (%v, %v), want ([docs/tests/top.md], nil)", deepFiles, err)
 	}
 
 	// ResolveRepoRoot rejects non-directory repo path with a clean "not a directory" CheckBarError
@@ -576,17 +577,17 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 		}
 
 		// Multi-segment directory path whose intermediate segment ("docs") is an in-root symlink must be rejected.
-		if got := collectTestsDocRelFiles(filepath.Join(resolvedSymRepo, "docs", "tests"), resolvedSymRepo); len(got) != 0 {
-			t.Errorf("collectTestsDocRelFiles(docs/tests via intermediate symlink) = %v, want empty", got)
+		if got, err := collectTestsDocRelFiles(filepath.Join(resolvedSymRepo, "docs", "tests"), resolvedSymRepo); err == nil || len(got) != 0 {
+			t.Errorf("collectTestsDocRelFiles(docs/tests via intermediate symlink) = (%v, %v), want empty + error", got, err)
 		}
 		// Multi-segment file path whose intermediate segment ("docs") is an in-root symlink must also be rejected.
-		if got := collectTestsDocRelFiles(filepath.Join(resolvedSymRepo, "docs", "tests.md"), resolvedSymRepo); len(got) != 0 {
-			t.Errorf("collectTestsDocRelFiles(docs/tests.md via intermediate symlink) = %v, want empty", got)
+		if got, err := collectTestsDocRelFiles(filepath.Join(resolvedSymRepo, "docs", "tests.md"), resolvedSymRepo); err == nil || len(got) != 0 {
+			t.Errorf("collectTestsDocRelFiles(docs/tests.md via intermediate symlink) = (%v, %v), want empty + error", got, err)
 		}
 		// Direct non-symlinked multi-segment file path still succeeds.
-		gotRealFile := collectTestsDocRelFiles(filepath.Join(resolvedSymRepo, "real_docs", "tests.md"), resolvedSymRepo)
-		if len(gotRealFile) != 1 || gotRealFile[0] != "real_docs/tests.md" {
-			t.Errorf("collectTestsDocRelFiles(real_docs/tests.md) = %v, want [real_docs/tests.md]", gotRealFile)
+		gotRealFile, err := collectTestsDocRelFiles(filepath.Join(resolvedSymRepo, "real_docs", "tests.md"), resolvedSymRepo)
+		if err != nil || len(gotRealFile) != 1 || gotRealFile[0] != "real_docs/tests.md" {
+			t.Errorf("collectTestsDocRelFiles(real_docs/tests.md) = (%v, %v), want ([real_docs/tests.md], nil)", gotRealFile, err)
 		}
 	})
 
@@ -614,14 +615,14 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 			"docs/tests/nested/UPPER.MD",
 			"docs/tests/nested/beta.md",
 		}
-		got := collectTestsDocRelFiles(filepath.Join(resolvedWalkRepo, "docs", "tests"), resolvedWalkRepo)
-		if !slices.Equal(got, want) {
-			t.Errorf("collectTestsDocRelFiles(docs/tests) = %v, want %v", got, want)
+		got, err := collectTestsDocRelFiles(filepath.Join(resolvedWalkRepo, "docs", "tests"), resolvedWalkRepo)
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("collectTestsDocRelFiles(docs/tests) = (%v, %v), want (%v, nil)", got, err, want)
 		}
 		// Walking repo root itself (relBaseSlash == ".") must also work cleanly and apply the same filters.
-		gotRoot := collectTestsDocRelFiles(resolvedWalkRepo, resolvedWalkRepo)
-		if !slices.Equal(gotRoot, want) {
-			t.Errorf("collectTestsDocRelFiles(repoRoot) = %v, want %v", gotRoot, want)
+		gotRoot, err := collectTestsDocRelFiles(resolvedWalkRepo, resolvedWalkRepo)
+		if err != nil || !slices.Equal(gotRoot, want) {
+			t.Errorf("collectTestsDocRelFiles(repoRoot) = (%v, %v), want (%v, nil)", gotRoot, err, want)
 		}
 	})
 
@@ -5652,6 +5653,229 @@ func TestCheckBarWave4AGates(t *testing.T) {
 		}
 		if res := CheckRealCasesOnlyWithResolvedGit(ctx, projRepo, exclCfg, ResolvedGitInput{GitToplevel: projRepo}); res.Status != checks.StatusFail {
 			t.Errorf("CheckRealCasesOnlyWithResolvedGit ModeExcluded = %+v, want FAIL", res)
+		}
+	})
+
+	t.Run("Round3_FR2_1_BatchOversizeDoesNotSkipLaterOIDs", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(tmp, "batch_oversize_repo")
+		initGitRepoTest(t, repo, "main")
+
+		tomlCfg := "[stewardkit]\nprofile = \"strict\"\n\n" +
+			"[stewardkit.git]\ndefault_branch = \"main\"\n\n" +
+			"[stewardkit.bar]\nprotected_files = []\nrequire_tests_doc_parity = false\nno_test_figures_in_docs = true\n\n" +
+			"[stewardkit.docs]\nintent = \"docs/intent.md\"\nhow_it_works = \"docs/how-it-works.md\"\ntests = \"docs/tests.md\"\nfindings = \"docs/findings.md\"\n\n" +
+			"[stewardkit.specialists]\nstorage = \"repo\"\nrepo_dir = \".stewardkit/specialists\"\n"
+		writeFileTest(t, repo, ".stewardkit.toml", tomlCfg)
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
+		writeFileTest(t, repo, "docs/b_fig.md", "# Guide\n")
+
+		baseGenAt := "2026-01-01T00:00:00Z"
+		renderBeta := func(body string) string {
+			return "---\n" +
+				"name: stewardkit-tailored-beta\n" +
+				"description: \"Beta specialist\"\n" +
+				"tailored: true\n" +
+				"domain: beta\n" +
+				"stewardkit_version: \"1.0.0\"\n" +
+				"stack_manifest_hash: \"" + strings.Repeat("a", 64) + "\"\n" +
+				"rules_hash: \"" + strings.Repeat("b", 64) + "\"\n" +
+				"generated_at: \"" + baseGenAt + "\"\n" +
+				"---\n\n" +
+				"# Beta Specialist\n\n" + body + "\n"
+		}
+		writeFileTest(t, repo, ".stewardkit/specialists/beta/SKILL.md", renderBeta("Initial beta body."))
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "initial")
+		runGitTest(t, repo, "checkout", "-b", "feat/batch-oversize")
+
+		// 1. Tamper existing beta specialist body WITHOUT updating generated_at, and stage it.
+		writeFileTest(t, repo, ".stewardkit/specialists/beta/SKILL.md", renderBeta("Tampered beta body without generated_at update."))
+		runGitTest(t, repo, "add", ".stewardkit/specialists/beta/SKILL.md")
+		betaOID := strings.TrimSpace(runGitTest(t, repo, "rev-parse", ":.stewardkit/specialists/beta/SKILL.md"))
+
+		// Craft a newly added oversize alpha specialist (>1 MiB) whose git blob OID sorts strictly BEFORE betaOID.
+		// Using git hash-object --stdin works natively for both SHA-1 and SHA-256 repositories.
+		oversizePrefix := strings.Repeat("x", maxSpecialistSkillBytes+128)
+		var alphaContent string
+		var alphaOID string
+		for nonce := 0; nonce < 512; nonce++ {
+			cand := oversizePrefix + "\nnonce=" + strconv.Itoa(nonce) + "\n"
+			cmd := exec.Command("git", "hash-object", "--stdin")
+			cmd.Dir = repo
+			cmd.Stdin = strings.NewReader(cand)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("git hash-object: %v", err)
+			}
+			oid := strings.TrimSpace(string(out))
+			if oid < betaOID {
+				alphaContent = cand
+				alphaOID = oid
+				break
+			}
+		}
+		if alphaOID == "" || !(alphaOID < betaOID) {
+			t.Fatalf("failed to craft oversize alpha OID < betaOID (%q)", betaOID)
+		}
+		writeFileTest(t, repo, ".stewardkit/specialists/alpha/SKILL.md", alphaContent)
+		runGitTest(t, repo, "add", ".stewardkit/specialists/alpha/SKILL.md")
+		stagedAlphaOID := strings.TrimSpace(runGitTest(t, repo, "rev-parse", ":.stewardkit/specialists/alpha/SKILL.md"))
+		if stagedAlphaOID != alphaOID || !(stagedAlphaOID < betaOID) {
+			t.Fatalf("expected stagedAlphaOID (%q) == alphaOID (%q) < betaOID (%q)", stagedAlphaOID, alphaOID, betaOID)
+		}
+
+		// Staged check-bar MUST NOT skip beta due to alpha's earlier-sorted oversize OID!
+		rep, err := RunCheckBar(ctx, repo, Options{StagedOnly: true, HomeDir: home, IncludePrescreens: Bool(false), SkipDocReaders: true})
+		if err != nil {
+			t.Fatalf("RunCheckBar StagedOnly oversize batch failed: %v", err)
+		}
+		sg := findCheck(t, rep.Checks, "specialist_generated_at")
+		if sg.Status != checks.StatusFail || !strings.Contains(sg.Detail, ".stewardkit/specialists/beta/SKILL.md") {
+			t.Errorf("specialist_generated_at = %+v, want FAIL citing .stewardkit/specialists/beta/SKILL.md", sg)
+		}
+
+		// 2. Also stage an oversize non-exempt .md (> MaxParserReadBytes) with OID < violating docs/b_fig.md OID
+		// and verify no_test_figures_in_docs STILL reports the concrete figure violation in docs/b_fig.md!
+		writeFileTest(t, repo, "docs/b_fig.md", "# Guide\n\nTotal cost is $142.50.\n")
+		runGitTest(t, repo, "add", "docs/b_fig.md")
+		figOID := strings.TrimSpace(runGitTest(t, repo, "rev-parse", ":docs/b_fig.md"))
+
+		hugePrefix := strings.Repeat("a", int(testparsers.MaxParserReadBytes)+128)
+		var hugeContent string
+		var hugeOID string
+		for nonce := 0; nonce < 512; nonce++ {
+			cand := hugePrefix + "\nnonce=" + strconv.Itoa(nonce) + "\n"
+			cmd := exec.Command("git", "hash-object", "--stdin")
+			cmd.Dir = repo
+			cmd.Stdin = strings.NewReader(cand)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("git hash-object huge md: %v", err)
+			}
+			oid := strings.TrimSpace(string(out))
+			if oid < figOID {
+				hugeContent = cand
+				hugeOID = oid
+				break
+			}
+		}
+		if hugeOID == "" || !(hugeOID < figOID) {
+			t.Fatalf("failed to craft oversize md OID < figOID (%q)", figOID)
+		}
+		writeFileTest(t, repo, "docs/a_huge.md", hugeContent)
+		runGitTest(t, repo, "add", "docs/a_huge.md")
+
+		repMD, err := RunCheckBar(ctx, repo, Options{StagedOnly: true, HomeDir: home, IncludePrescreens: Bool(false), SkipDocReaders: true})
+		if err != nil {
+			t.Fatalf("RunCheckBar StagedOnly oversize md failed: %v", err)
+		}
+		figChk := findCheck(t, repMD.Checks, "no_test_figures_in_docs")
+		if figChk.Status != checks.StatusFail || !strings.Contains(figChk.Detail, "docs/b_fig.md") {
+			t.Errorf("no_test_figures_in_docs = %+v, want FAIL citing docs/b_fig.md alongside oversize docs/a_huge.md", figChk)
+		}
+		foundFigViol := false
+		for _, fv := range repMD.FigureViolations {
+			if fv.File == "docs/b_fig.md" {
+				foundFigViol = true
+				break
+			}
+		}
+		if !foundFigViol {
+			t.Errorf("expected FigureViolations to include docs/b_fig.md, got %+v", repMD.FigureViolations)
+		}
+	})
+
+	t.Run("Round3_FR2_5_FailClosedNonRegularAndUnreadableDirs", func(t *testing.T) {
+		// 1. Non-regular FIFO targets at docs/intent.md and docs/tests.md MUST fail closed (never skip/hang).
+		fifoRepo := filepath.Join(t.TempDir(), "fifo_repo")
+		if err := os.MkdirAll(filepath.Join(fifoRepo, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Mode = config.ModeProject
+		cfg.Docs.Intent = "docs/intent.md"
+		cfg.Docs.Tests = "docs/tests.md"
+		cfg.Bar.NoTestFiguresInDocs = true
+
+		intentFIFO := filepath.Join(fifoRepo, "docs", "intent.md")
+		testsFIFO := filepath.Join(fifoRepo, "docs", "tests.md")
+		if makeTestFIFO(t, intentFIFO) && makeTestFIFO(t, testsFIFO) {
+			if res := CheckUnconfirmedIntent(fifoRepo, cfg, false); res.Status != checks.StatusFail {
+				t.Errorf("FIFO docs/intent.md CheckUnconfirmedIntent = %+v, want StatusFail", res)
+			}
+			if res := CheckNoTestFiguresGate(fifoRepo, cfg); res.Status != checks.StatusFail {
+				t.Errorf("FIFO docs/tests.md CheckNoTestFiguresGate = %+v, want StatusFail", res)
+			}
+		}
+
+		// 2. Unreadable 0o000 docs/intent/ and docs/tests/ directories (and nested subdirs) MUST fail closed.
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			return
+		}
+		permRepo := filepath.Join(t.TempDir(), "perm_repo")
+		intentDir := filepath.Join(permRepo, "docs", "intent")
+		testsDir := filepath.Join(permRepo, "docs", "tests")
+		intentSub := filepath.Join(intentDir, "sub")
+		testsSub := filepath.Join(testsDir, "sub")
+		for _, d := range []string{intentSub, testsSub} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeFileTest(t, permRepo, "docs/intent/sub/core.md", "# Intent\n")
+		writeFileTest(t, permRepo, "docs/tests/sub/unit.md", "# Tests\n")
+		t.Cleanup(func() {
+			_ = os.Chmod(intentDir, 0o755)
+			_ = os.Chmod(testsDir, 0o755)
+			_ = os.Chmod(intentSub, 0o755)
+			_ = os.Chmod(testsSub, 0o755)
+		})
+
+		dirCfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirCfg.Mode = config.ModeProject
+		dirCfg.Docs.Intent = "docs/intent"
+		dirCfg.Docs.Tests = "docs/tests"
+		dirCfg.Bar.NoTestFiguresInDocs = true
+
+		// (a) Unreadable nested subdirs (exercises testparity.RootWalkOptions.OnError).
+		if err := os.Chmod(intentSub, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(testsSub, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		if res := CheckUnconfirmedIntent(permRepo, dirCfg, false); res.Status != checks.StatusFail {
+			t.Errorf("unreadable docs/intent/sub CheckUnconfirmedIntent = %+v, want StatusFail", res)
+		}
+		if res := CheckNoTestFiguresGate(permRepo, dirCfg); res.Status != checks.StatusFail {
+			t.Errorf("unreadable docs/tests/sub CheckNoTestFiguresGate = %+v, want StatusFail", res)
+		}
+		_ = os.Chmod(intentSub, 0o755)
+		_ = os.Chmod(testsSub, 0o755)
+
+		// (b) Unreadable top-level docs/intent/ and docs/tests/ dirs directly.
+		if err := os.Chmod(intentDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(testsDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		if res := CheckUnconfirmedIntent(permRepo, dirCfg, false); res.Status != checks.StatusFail {
+			t.Errorf("unreadable docs/intent CheckUnconfirmedIntent = %+v, want StatusFail", res)
+		}
+		if res := CheckNoTestFiguresGate(permRepo, dirCfg); res.Status != checks.StatusFail {
+			t.Errorf("unreadable docs/tests CheckNoTestFiguresGate = %+v, want StatusFail", res)
 		}
 	})
 }

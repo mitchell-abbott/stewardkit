@@ -237,22 +237,40 @@ func normalizeRelPosix(rel string) string {
 	return rel
 }
 
+func openSubdirRootErr(parent *os.Root, name string) (*os.Root, error) {
+	linfo, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if fsutil.IsInfoSymlinkOrJunction(linfo) {
+		return nil, fsutil.ErrSymlinkOrJunction
+	}
+	if !linfo.IsDir() {
+		return nil, fmt.Errorf("%q is not a directory", prescreens.RedactSecretsInText(name))
+	}
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	cinfo, err := child.Stat(".")
+	if err != nil {
+		_ = child.Close()
+		return nil, err
+	}
+	if !cinfo.IsDir() || !os.SameFile(linfo, cinfo) {
+		_ = child.Close()
+		return nil, fmt.Errorf("%q changed concurrently while opening", prescreens.RedactSecretsInText(name))
+	}
+	return child, nil
+}
+
 // OpenSubdirRoot opens direct child directory name inside parent as a confined
 // *os.Root handle, rejecting symlinks, Windows NTFS directory junctions,
 // non-directories, and concurrent directory-swap races via Lstat + OpenRoot +
 // os.SameFile.
 func OpenSubdirRoot(parent *os.Root, name string) (*os.Root, bool) {
-	linfo, err := parent.Lstat(name)
-	if err != nil || fsutil.IsInfoSymlinkOrJunction(linfo) || !linfo.IsDir() {
-		return nil, false
-	}
-	child, err := parent.OpenRoot(name)
+	child, err := openSubdirRootErr(parent, name)
 	if err != nil {
-		return nil, false
-	}
-	cinfo, err := child.Stat(".")
-	if err != nil || !cinfo.IsDir() || !os.SameFile(linfo, cinfo) {
-		_ = child.Close()
 		return nil, false
 	}
 	return child, true
@@ -315,6 +333,9 @@ type RootWalkOptions struct {
 	MatchFile func(name string) bool
 	// VisitFile is invoked in sorted pre-order for each matched regular file.
 	VisitFile func(dirRoot *os.Root, relFilePosix, absPath, fname string)
+	// OnError is optionally invoked whenever opening or reading a directory
+	// fails during traversal (existing callers leave OnError nil).
+	OnError func(relPosix string, err error)
 }
 
 // WalkOpenRootPreOrder walks startRoot in deterministic pre-order (sorted
@@ -346,11 +367,17 @@ func WalkOpenRootPreOrder(startRoot *os.Root, opts RootWalkOptions) {
 		}
 		dirFile, err := curRoot.Open(".")
 		if err != nil {
+			if opts.OnError != nil {
+				opts.OnError(curRelPosix, err)
+			}
 			return
 		}
 		entries, readErr := dirFile.ReadDir(-1)
 		_ = dirFile.Close()
 		if readErr != nil {
+			if opts.OnError != nil {
+				opts.OnError(curRelPosix, readErr)
+			}
 			return
 		}
 
@@ -428,15 +455,19 @@ func WalkOpenRootPreOrder(startRoot *os.Root, opts RootWalkOptions) {
 			return
 		}
 		for _, dname := range dirs {
-			childRoot, ok := OpenSubdirRoot(curRoot, dname)
-			if !ok {
+			childRel := joinRel(curRelPosix, dname)
+			childRoot, subErr := openSubdirRootErr(curRoot, dname)
+			if subErr != nil {
+				if opts.OnError != nil && !errors.Is(subErr, os.ErrNotExist) && !errors.Is(subErr, fsutil.ErrSymlinkOrJunction) {
+					opts.OnError(childRel, subErr)
+				}
 				continue
 			}
 			childAbs := ""
 			if curAbs != "" {
 				childAbs = filepath.Join(curAbs, dname)
 			}
-			walk(childRoot, joinRel(curRelPosix, dname), childAbs, depth+1)
+			walk(childRoot, childRel, childAbs, depth+1)
 			_ = childRoot.Close()
 		}
 	}

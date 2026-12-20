@@ -304,7 +304,10 @@ func CommentSyntaxForPath(relPath string) CommentSyntax {
 	return 0
 }
 
-func isCOBOLFixedFormatComment(rawLine string) bool {
+// IsCOBOLFixedFormatComment reports whether rawLine begins with a fixed-format
+// COBOL comment indicator (`*` or `/` in column 7, columns 1-6 sequence area
+// containing only spaces or ASCII digits).
+func IsCOBOLFixedFormatComment(rawLine string) bool {
 	if len(rawLine) < 7 {
 		return false
 	}
@@ -629,7 +632,7 @@ func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, is
 	atLineStart := true
 
 	for {
-		if atLineStart && syntax&CommentCOBOL != 0 && isCOBOLFixedFormatComment(rem) {
+		if atLineStart && syntax&CommentCOBOL != 0 && IsCOBOLFixedFormatComment(rem) {
 			if idx, w := indexEmbeddedLineBreak(rem[7:]); idx >= 0 {
 				rem = rem[7+idx+w:]
 				atLineStart = true

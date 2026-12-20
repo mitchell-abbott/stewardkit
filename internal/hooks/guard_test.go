@@ -2737,13 +2737,59 @@ func TestGuardAntigravityProtojsonAndStopHook(t *testing.T) {
 			t.Fatalf("SEC-3 mixed Claude+camelCase payload = (%+v, %v), want claude/deny/hard_ban_1_lead_edit", decClaude, err)
 		}
 
-		// SEC-3: Ambiguous payload containing BOTH toolCall and tool_name fails closed.
-		ambiguous := mustJSON(t, map[string]any{
-			"tool_name": "Edit",
-			"toolCall":  map[string]any{"name": "edit_file", "args": map[string]any{"Path": "app.go"}},
-		})
-		if _, err := EvaluateGuard(ctx, repo, ambiguous, preOpts); err == nil || !strings.Contains(err.Error(), "ambiguous guard payload") {
-			t.Fatalf("SEC-3 ambiguous toolCall+tool_name expected error, got %v", err)
+		// SEC-3 / F-R2-4: Ambiguous payloads mixing Antigravity toolCall or Stop keys with
+		// Claude format or any Claude snake_case key fail closed.
+		forceCall := map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "git push --force"}}
+		ambiguousPayloads := []struct {
+			name    string
+			payload map[string]any
+			opts    GuardOptions
+		}{
+			{
+				name:    "tool_name+toolCall",
+				payload: map[string]any{"tool_name": "Edit", "toolCall": map[string]any{"name": "edit_file", "args": map[string]any{"Path": "app.go"}}},
+				opts:    preOpts,
+			},
+			{
+				name:    "session_id+toolCall",
+				payload: map[string]any{"session_id": "s1", "toolCall": forceCall},
+				opts:    preOpts,
+			},
+			{
+				name:    "hook_event_name+toolCall",
+				payload: map[string]any{"hook_event_name": "PreToolUse", "toolCall": forceCall},
+				opts:    preOpts,
+			},
+			{
+				name:    "agent_type+toolCall",
+				payload: map[string]any{"agent_type": "code", "toolCall": forceCall},
+				opts:    preOpts,
+			},
+			{
+				name:    "tool_response+toolCall",
+				payload: map[string]any{"tool_response": map[string]any{}, "toolCall": forceCall},
+				opts:    preOpts,
+			},
+			{
+				name:    "explicit_claude_format+toolCall",
+				payload: map[string]any{"toolCall": forceCall},
+				opts:    GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatClaude, HomeDir: home, Env: env},
+			},
+			{
+				name:    "session_id+antigravity_stop_keys",
+				payload: map[string]any{"session_id": "s1", "fullyIdle": true, "terminationReason": "NO_TOOL_CALL"},
+				opts:    GuardOptions{Event: GuardEventStop, HomeDir: home, Env: env},
+			},
+			{
+				name:    "explicit_claude_format+antigravity_stop_keys",
+				payload: map[string]any{"fullyIdle": true, "terminationReason": "NO_TOOL_CALL"},
+				opts:    GuardOptions{Event: GuardEventStop, Format: HookFormatClaude, HomeDir: home, Env: env},
+			},
+		}
+		for _, tc := range ambiguousPayloads {
+			if _, err := EvaluateGuard(ctx, repo, mustJSON(t, tc.payload), tc.opts); err == nil || !strings.Contains(err.Error(), "ambiguous guard payload") {
+				t.Fatalf("F-R2-4 %s expected ambiguous guard payload error, got %v", tc.name, err)
+			}
 		}
 
 		// C4: PostToolUse config-load error preserves EffectiveFormat = HookFormatAntigravity.

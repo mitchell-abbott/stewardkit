@@ -7170,4 +7170,95 @@ func TestPrepareSweepWave4AGates(t *testing.T) {
 			t.Fatalf("expected findings_hygiene FAIL citing R1-F9, got (%+v, ok=%v)", fhFail, ok)
 		}
 	})
+
+	t.Run("home_forwarding_external_global_findings_hygiene", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		customHome := filepath.Join(base, "custom-home")
+		repo := filepath.Join(base, "repo")
+		if err := os.MkdirAll(customHome, 0o755); err != nil {
+			t.Fatalf("mkdir customHome: %v", err)
+		}
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatalf("mkdir repo: %v", err)
+		}
+
+		// Global Mode repo (no .stewardkit.toml).
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'hello'\n")
+		initGitMainAndBranch(t, repo, "initial commit", "feat/global-ext-home")
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'hello custom home'\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "edit app")
+
+		// Enable projectless.state_mode = "external" under customHome user config.
+		userCfgPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: customHome})
+		if err != nil {
+			t.Fatalf("UserConfigPath: %v", err)
+		}
+		writeFile(t, userCfgPath, "[stewardkit.projectless]\nstate_mode = \"external\"\n")
+
+		// Write a violating external findings ledger (Dropped row missing reason) under customHome.
+		extDir, err := config.ExternalStateDir(repo, config.ResolveOptions{HomeDir: customHome})
+		if err != nil {
+			t.Fatalf("ExternalStateDir: %v", err)
+		}
+		writeFile(t, filepath.Join(extDir, "findings.md"), strings.Join([]string{
+			"# Findings",
+			"",
+			"## Active Branch Findings",
+			"| ID | Triage | Bar | Status | Summary |",
+			"|---|---|---|---|---|",
+			"| R1-F2 | Dropped | — | Dropped | — |",
+			"",
+		}, "\n"))
+
+		assertFindingsHygieneFailed := func(t *testing.T, label string, okFlag bool, checkList []checks.CheckResult) {
+			t.Helper()
+			if okFlag {
+				t.Fatalf("%s: expected OK=false from customHome external findings ledger, checks=%+v", label, checkList)
+			}
+			fh, ok := findCheck(checkList, "findings_hygiene")
+			if !ok || fh.Status != checks.StatusFail {
+				t.Fatalf("%s: expected findings_hygiene FAIL from customHome, got (%+v, ok=%v)", label, fh, ok)
+			}
+			if !strings.Contains(strings.ToLower(fh.Detail), "missing reason") {
+				t.Errorf("%s: expected detail citing missing reason, got %q", label, fh.Detail)
+			}
+		}
+
+		// 1. PrepareBaselineSweep (--baseline --home <custom_home>)
+		baseRep, err := PrepareBaselineSweep(ctx, repo, BaselineOptions{
+			HomeDir:       customHome,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep(--home customHome) failed: %v", err)
+		}
+		assertFindingsHygieneFailed(t, "PrepareBaselineSweep", baseRep.OK, baseRep.Checks)
+
+		// 2. PrepareSweep with Simplify + ScopePaths (--simplify --scope --home <custom_home>)
+		simpRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       customHome,
+			Simplify:      true,
+			ScopePaths:    []string{"src/app.py"},
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--simplify --scope --home customHome) failed: %v", err)
+		}
+		assertFindingsHygieneFailed(t, "PrepareSweep(--simplify --scope)", simpRep.OK, simpRep.Checks)
+
+		// 3. Standard diff-scoped PrepareSweep (--home <custom_home>)
+		diffRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       customHome,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--home customHome) failed: %v", err)
+		}
+		assertFindingsHygieneFailed(t, "PrepareSweep(diff)", diffRep.OK, diffRep.Checks)
+	})
 }

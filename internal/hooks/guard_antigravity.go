@@ -77,6 +77,12 @@ var (
 		"continuationActive",
 		"fullyIdle",
 	}
+
+	antigravityStopKeys = []string{
+		"fullyIdle",
+		"terminationReason",
+		"continuationActive",
+	}
 )
 
 // NormalizeHookFormat validates an explicit --format value ("", "claude", or "antigravity").
@@ -93,6 +99,25 @@ func NormalizeHookFormat(raw string) (string, error) {
 			HookFormatAntigravity,
 		)
 	}
+}
+
+func hasAnyJSONKey(rawObj map[string]json.RawMessage, keys []string) bool {
+	for _, k := range keys {
+		if _, exists := rawObj[k]; exists {
+			return true
+		}
+	}
+	return false
+}
+
+func detectFormatFromTopLevel(rawObj map[string]json.RawMessage) string {
+	if hasAnyJSONKey(rawObj, claudeSnakeKeys) {
+		return HookFormatClaude
+	}
+	if hasAnyJSONKey(rawObj, antigravityCamelKeys) {
+		return HookFormatAntigravity
+	}
+	return HookFormatClaude
 }
 
 // DetectHookPayloadFormat resolves the effective wire format ("claude" or "antigravity")
@@ -115,28 +140,18 @@ func DetectHookPayloadFormat(rawStdin []byte, explicitFormat string) (string, er
 	if err := json.Unmarshal(trimmed, &rawObj); err != nil {
 		return HookFormatClaude, nil
 	}
-	for _, k := range claudeSnakeKeys {
-		if _, exists := rawObj[k]; exists {
-			return HookFormatClaude, nil
-		}
-	}
-	for _, k := range antigravityCamelKeys {
-		if _, exists := rawObj[k]; exists {
-			return HookFormatAntigravity, nil
-		}
-	}
-	return HookFormatClaude, nil
+	return detectFormatFromTopLevel(rawObj), nil
 }
 
-func hasAmbiguousToolEnvelope(trimmed []byte) bool {
-	var rawObj map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &rawObj); err != nil {
-		return false
+func checkAmbiguousGuardEnvelope(rawObj map[string]json.RawMessage, format string) error {
+	hasClaude := hasAnyJSONKey(rawObj, claudeSnakeKeys)
+	if _, hasToolCall := rawObj["toolCall"]; hasToolCall && (format == HookFormatClaude || hasClaude) {
+		return newHooksError("ambiguous guard payload: Antigravity toolCall cannot be mixed with Claude format or Claude snake_case fields")
 	}
-	_, hasToolCall := rawObj["toolCall"]
-	_, hasToolName := rawObj["tool_name"]
-	_, hasToolInput := rawObj["tool_input"]
-	return hasToolCall && (hasToolName || hasToolInput)
+	if hasAnyJSONKey(rawObj, antigravityStopKeys) && (format == HookFormatClaude || hasClaude) {
+		return newHooksError("ambiguous guard payload: Antigravity Stop fields cannot be mixed with Claude format or Claude snake_case fields")
+	}
+	return nil
 }
 
 func firstNonEmptyString(values ...string) string {
@@ -149,16 +164,29 @@ func firstNonEmptyString(values ...string) string {
 }
 
 func parseGuardStdinPayload(rawStdin []byte, explicitFormat string) (GuardInput, string, error) {
-	format, err := DetectHookPayloadFormat(rawStdin, explicitFormat)
+	norm, err := NormalizeHookFormat(explicitFormat)
 	if err != nil {
 		return GuardInput{}, "", err
 	}
 	trimmed := bytes.TrimSpace(rawStdin)
 	if len(trimmed) == 0 {
+		format := norm
+		if format == "" {
+			format = HookFormatClaude
+		}
 		return GuardInput{antigravityFormat: format == HookFormatAntigravity}, format, nil
 	}
-	if hasAmbiguousToolEnvelope(trimmed) {
-		return GuardInput{}, "", newHooksError("ambiguous guard payload containing both toolCall and tool_name/tool_input")
+
+	var rawObj map[string]json.RawMessage
+	if jerr := json.Unmarshal(trimmed, &rawObj); jerr != nil {
+		return GuardInput{}, "", wrapHooksError(jerr, "invalid guard hook stdin JSON: %s", prescreens.RedactSecretsInText(jerr.Error()))
+	}
+	format := norm
+	if format == "" {
+		format = detectFormatFromTopLevel(rawObj)
+	}
+	if aerr := checkAmbiguousGuardEnvelope(rawObj, format); aerr != nil {
+		return GuardInput{}, "", aerr
 	}
 	if format != HookFormatAntigravity {
 		var input GuardInput

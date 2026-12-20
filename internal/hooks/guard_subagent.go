@@ -271,10 +271,7 @@ func verifyNoSymlinkAncestorsInRoot(resolvedRoot, relPosix string) bool {
 		}
 		info, lerr := rootHandle.Lstat(cur)
 		if lerr != nil {
-			if os.IsNotExist(lerr) {
-				return true
-			}
-			return false
+			return os.IsNotExist(lerr)
 		}
 		if fsutil.IsInfoSymlinkOrJunction(info) {
 			return false

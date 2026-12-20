@@ -757,6 +757,7 @@ func resolveBaselineGitAndChecks(
 	cfg *config.Config,
 	effectiveBase string,
 	validatedBaseRef *string,
+	resolvedHome string,
 	opts BaselineOptions,
 	testTimeout int,
 ) (baselineGitAndChecks, error) {
@@ -800,6 +801,7 @@ func resolveBaselineGitAndChecks(
 			dirty,
 			dirtyFiles,
 			opts.AllowProtected,
+			resolvedHome,
 			opts.DiskUsageFn,
 			true,
 			validatedBaseRef,
@@ -1209,7 +1211,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 	}
 	caseInsensitive := checkbar.IsGitIgnorecase(ctx, gitToplevel)
 
-	gitChecks, err := resolveBaselineGitAndChecks(ctx, root, gitToplevel, scope, repoSubpath, caseInsensitive, cfg, effectiveBase, validatedBaseRef, opts, testTimeout)
+	gitChecks, err := resolveBaselineGitAndChecks(ctx, root, gitToplevel, scope, repoSubpath, caseInsensitive, cfg, effectiveBase, validatedBaseRef, resolvedHome, opts, testTimeout)
 	if err != nil {
 		return nil, err
 	}

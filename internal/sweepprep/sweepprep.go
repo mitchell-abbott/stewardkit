@@ -1010,6 +1010,7 @@ func runPreSweepChecks(
 	dirty bool,
 	dirtyFiles []string,
 	allowProtected bool,
+	homeDir string,
 	diskUsageFn doctor.DiskUsageFunc,
 	baselineMode bool,
 	explicitBaseRef *string,
@@ -1024,7 +1025,7 @@ func runPreSweepChecks(
 		dirtyFiles,
 		allowProtected,
 		false,
-		"",
+		homeDir,
 		"",
 		diskUsageFn,
 		baselineMode,
@@ -1053,7 +1054,7 @@ func runPreSweepChecksWithResolvedGit(
 	results := make([]checks.CheckResult, 0, 16)
 	results = append(results, doctor.CheckDiskSpaceWithOptions(repoRoot, cfg, nil, diskUsageFn))
 
-	syncDocChecks, err := checkbar.RunRepoSyncAndDocChecks(ctx, repoRoot, cfg, config.LoadOptions{})
+	syncDocChecks, err := checkbar.RunRepoSyncAndDocChecks(ctx, repoRoot, cfg, config.LoadOptions{HomeDir: homeDir})
 	if err != nil {
 		return nil, err
 	}
@@ -2585,6 +2586,7 @@ func runSweepPreChecksAndTests(
 	cfg *config.Config,
 	gitState sweepGitState,
 	effectiveBase string,
+	resolvedHome string,
 	opts SweepOptions,
 	testTimeout int,
 	resolvedGitIn *checkbar.ResolvedGitInput,
@@ -2606,7 +2608,7 @@ func runSweepPreChecksAndTests(
 			gitState.dirtyFiles,
 			opts.AllowProtected,
 			opts.AllowDirty,
-			opts.HomeDir,
+			resolvedHome,
 			resolveSweepDiffBase(gitState),
 			opts.DiskUsageFn,
 			false,
@@ -3159,7 +3161,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		}
 	}
 
-	checkList, testResult, ok, err := runSweepPreChecksAndTests(ctx, root, cfg, gitState, effectiveBase, opts, testTimeout, resolvedGitIn)
+	checkList, testResult, ok, err := runSweepPreChecksAndTests(ctx, root, cfg, gitState, effectiveBase, resolvedHome, opts, testTimeout, resolvedGitIn)
 	if err != nil {
 		return nil, err
 	}

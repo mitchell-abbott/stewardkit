@@ -3485,7 +3485,7 @@ func isTestsDocMarkdownFile(name string) bool {
 	return strings.HasSuffix(lower, ".md") && lower != "readme.md"
 }
 
-func collectTestsDocRelFiles(containedPath, repoRoot string) []string {
+func collectTestsDocRelFiles(containedPath, repoRoot string) ([]string, error) {
 	return collectContainedMarkdownRelFiles(containedPath, repoRoot, isTestsDocMarkdownFile)
 }
 
@@ -3499,20 +3499,15 @@ func splitMarkdownLines(content string) []string {
 	return strings.Split(norm, "\n")
 }
 
-func scanContainedTestsDocForFigures(
+func scanTestsDocRelFilesForFigures(
 	root string,
-	contained string,
+	relFiles []string,
 	allowISODates bool,
 ) ([]FigureViolation, []string) {
-	info, err := os.Lstat(contained)
-	if err != nil || (!info.Mode().IsRegular() && !info.IsDir()) {
-		return []FigureViolation{}, []string{}
-	}
-
 	violations := []FigureViolation{}
 	parseErrors := []string{}
 
-	for _, relFile := range collectTestsDocRelFiles(contained, root) {
+	for _, relFile := range relFiles {
 		redactedFile := prescreens.RedactSecretsInText(relFile)
 		content, readErr := fsutil.ReadRegularUTF8InRoot(root, relFile, testparsers.MaxParserReadBytes)
 		if readErr != nil {
@@ -3544,6 +3539,18 @@ func scanContainedTestsDocForFigures(
 	}
 
 	return violations, parseErrors
+}
+
+func scanContainedTestsDocForFigures(
+	root string,
+	contained string,
+	allowISODates bool,
+) ([]FigureViolation, []string) {
+	relFiles, collectErr := collectTestsDocRelFiles(contained, root)
+	if collectErr != nil {
+		return []FigureViolation{}, []string{prescreens.RedactSecretsInText(collectErr.Error())}
+	}
+	return scanTestsDocRelFilesForFigures(root, relFiles, allowISODates)
 }
 
 // ScanTestsDocForFigures scans docs.tests (file or directory) inside repoRoot
@@ -3683,12 +3690,17 @@ func checkNoTestFiguresGate(
 		violations = append(violations, stagedViols...)
 		figParseErrors = append(figParseErrors, stagedErrs...)
 	} else {
-		info, statErr := os.Lstat(contained)
-		testsDocPresent = statErr == nil && (info.Mode().IsRegular() || info.IsDir())
-		if testsDocPresent {
-			docViols, docErrs := scanContainedTestsDocForFigures(root, contained, cfg.Bar.RealCasesOnly)
+		relFiles, collectErr := collectTestsDocRelFiles(contained, root)
+		if collectErr != nil {
+			figParseErrors = append(figParseErrors, prescreens.RedactSecretsInText(collectErr.Error()))
+		} else if len(relFiles) > 0 {
+			testsDocPresent = true
+			docViols, docErrs := scanTestsDocRelFilesForFigures(root, relFiles, cfg.Bar.RealCasesOnly)
 			violations = append(violations, docViols...)
 			figParseErrors = append(figParseErrors, docErrs...)
+		} else {
+			info, statErr := os.Lstat(contained)
+			testsDocPresent = statErr == nil && info.IsDir()
 		}
 	}
 
