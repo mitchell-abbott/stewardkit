@@ -6996,4 +6996,38 @@ func TestPrepareSweepWave4AGates(t *testing.T) {
 			t.Errorf("expected non_convergence detail to cite src/app.py and R1-R3, got %q", nc.Detail)
 		}
 	})
+
+	t.Run("no_test_figures_base_ref", func(t *testing.T) {
+		t.Parallel()
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+
+		// Create release/next ahead of main with a markdown doc containing a percentage figure.
+		runGitTest(t, repo, "checkout", "-b", "release/next", "main")
+		writeFile(t, filepath.Join(repo, "docs", "notes.md"), "# Notes\n\nBenchmark latency improved by 95%.\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "prior release/next doc with percentage")
+
+		// Branch feature work off release/next touching only non-doc code.
+		runGitTest(t, repo, "checkout", "-b", "feat/on-release-next")
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'release-next'\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "feature commit on release/next")
+
+		rep, err := PrepareSweep(ctx, repo, SweepOptions{
+			BaseRef:       String("release/next"),
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--base release/next) failed: %v", err)
+		}
+		if !rep.OK {
+			t.Fatalf("expected OK=true when diffing against release/next, checks=%+v", rep.Checks)
+		}
+		fig, ok := findCheck(rep.Checks, "no_test_figures_in_docs")
+		if !ok || fig.Status != checks.StatusPass {
+			t.Fatalf("expected no_test_figures_in_docs PASS against release/next, got (%+v, ok=%v)", fig, ok)
+		}
+	})
 }

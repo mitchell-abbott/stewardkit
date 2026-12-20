@@ -4424,10 +4424,10 @@ func CheckProtectedFilesGate(
 	return res, nil
 }
 
-// CheckNoTestFiguresGate evaluates the no_test_figures_in_docs Bar gate using an
-// already-loaded Config (full-file docs.tests scan plus diff-added lines on
-// non-exempt Markdown files).
-func CheckNoTestFiguresGate(root string, cfg *config.Config) checks.CheckResult {
+func runNoTestFiguresGateForBase(ctx context.Context, root string, cfg *config.Config, baseRef string) checks.CheckResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if cfg == nil {
 		return checks.CheckResult{
 			Name:   "no_test_figures_in_docs",
@@ -4442,7 +4442,6 @@ func CheckNoTestFiguresGate(root string, cfg *config.Config) checks.CheckResult 
 			Detail: "directory is excluded by user config (projectless.exclude_paths)",
 		}
 	}
-	ctx := context.Background()
 	if cfg.Mode != config.ModeProject || !cfg.Bar.NoTestFiguresInDocs {
 		var parseErrors []string
 		res, _ := checkNoTestFiguresGate(ctx, root, cfg, nil, &parseErrors)
@@ -4456,14 +4455,41 @@ func CheckNoTestFiguresGate(root string, cfg *config.Config) checks.CheckResult 
 			Detail: err.Error(),
 		}
 	}
+	var explicitBase *string
+	if strings.TrimSpace(baseRef) != "" {
+		validated, berr := validateBarBaseRef(baseRef)
+		if berr != nil {
+			return checks.CheckResult{
+				Name:   "no_test_figures_in_docs",
+				Status: checks.StatusFail,
+				Detail: prescreens.RedactSecretsInText(berr.Error()),
+			}
+		}
+		explicitBase = &validated
+	}
 	gitCache := &gitContextCache{
-		ctx:  ctx,
-		root: resolvedRoot,
-		cfg:  cfg,
+		ctx:             ctx,
+		root:            resolvedRoot,
+		cfg:             cfg,
+		explicitBaseRef: explicitBase,
 	}
 	var parseErrors []string
 	res, _ := checkNoTestFiguresGate(ctx, resolvedRoot, cfg, gitCache, &parseErrors)
 	return res
+}
+
+// CheckNoTestFiguresGateForBase evaluates the no_test_figures_in_docs Bar gate
+// using an already-loaded Config (full-file docs.tests scan plus diff-added
+// lines on non-exempt Markdown files diffed against baseRef when non-empty).
+func CheckNoTestFiguresGateForBase(ctx context.Context, repoRoot string, cfg *config.Config, baseRef string) checks.CheckResult {
+	return runNoTestFiguresGateForBase(ctx, repoRoot, cfg, baseRef)
+}
+
+// CheckNoTestFiguresGate evaluates the no_test_figures_in_docs Bar gate using an
+// already-loaded Config (full-file docs.tests scan plus diff-added lines on
+// non-exempt Markdown files diffed against cfg.Git.DefaultBranch).
+func CheckNoTestFiguresGate(root string, cfg *config.Config) checks.CheckResult {
+	return runNoTestFiguresGateForBase(context.Background(), root, cfg, "")
 }
 
 // CheckSpecialistGeneratedAtGate evaluates the specialist_generated_at hard

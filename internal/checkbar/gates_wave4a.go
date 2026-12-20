@@ -479,10 +479,7 @@ func isGlobalFootprintPath(rel string, caseInsensitive bool) bool {
 	if matchRelPathExact(norm, "docs/findings.md", caseInsensitive) {
 		return true
 	}
-	if matchRelPathOrDescendant(norm, "docs/nits", caseInsensitive) {
-		return true
-	}
-	return false
+	return matchRelPathOrDescendant(norm, "docs/nits", caseInsensitive)
 }
 
 func collectAddedPathsFromNameStatusZ(raw, repoSubpath string, caseInsensitive bool) []string {

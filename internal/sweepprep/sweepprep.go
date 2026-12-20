@@ -988,7 +988,13 @@ func runFoldedBarGateChecksWithResolvedGit(
 	if err != nil {
 		return nil, wrapCheckBarError(err)
 	}
-	figCheck := checkbar.CheckNoTestFiguresGate(repoRoot, cfg)
+	figBase := ""
+	if resolvedGitIn != nil && strings.TrimSpace(resolvedGitIn.EffectiveBase) != "" {
+		figBase = resolvedGitIn.EffectiveBase
+	} else if protBaseRef != nil {
+		figBase = *protBaseRef
+	}
+	figCheck := checkbar.CheckNoTestFiguresGateForBase(ctx, repoRoot, cfg, figBase)
 	return []checks.CheckResult{protCheck, figCheck, specGenCheck, specFreshCheck, intentPropCheck}, nil
 }
 

@@ -4962,6 +4962,62 @@ func TestCheckBarWave4AGates(t *testing.T) {
 		}
 	})
 
+	t.Run("GATE10_CheckNoTestFiguresGateForBaseHonorsExplicitBaseRef", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo := filepath.Join(tmp, "repo")
+		initGitRepoTest(t, repo, "main")
+		opts := defaultProjectConfigOpts()
+		writeProjectConfigTest(t, repo, opts)
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n\n- `test_ok`: verifies behavior.\n")
+		writeFileTest(t, repo, "docs/guide.md", "# Guide\n")
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "main base")
+
+		// Commit a figure on release/next (earlier branch before feature branch).
+		runGitTest(t, repo, "checkout", "-b", "release/next")
+		writeFileTest(t, repo, "docs/guide.md", "# Guide\n\nHistorical note: expects $42.50 total.\n")
+		runGitTest(t, repo, "add", "docs/guide.md")
+		runGitTest(t, repo, "commit", "-m", "release/next doc note")
+
+		// Branch feature off release/next with a clean code edit only.
+		runGitTest(t, repo, "checkout", "-b", "feat/clean-feature")
+		writeFileTest(t, repo, "src/clean.py", "def ok():\n    return True\n")
+		runGitTest(t, repo, "add", "src/clean.py")
+		runGitTest(t, repo, "commit", "-m", "clean feature")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+
+		// Default base (main) sees release/next's figure and fails.
+		if resMain := CheckNoTestFiguresGate(repo, cfg); resMain.Status != checks.StatusFail {
+			t.Errorf("expected default base (main) FAIL on historical figure, got %+v", resMain)
+		}
+
+		// Explicit baseRef "release/next" ignores historical figure committed on main..release/next.
+		if resRel := CheckNoTestFiguresGateForBase(ctx, repo, cfg, "release/next"); resRel.Status != checks.StatusPass {
+			t.Errorf("expected CheckNoTestFiguresGateForBase(release/next) PASS, got %+v", resRel)
+		}
+
+		// Adding a new figure on feat/clean-feature fails against release/next.
+		writeFileTest(t, repo, "docs/new_doc.md", "# New\n\nRuns in 150 ms.\n")
+		if resNew := CheckNoTestFiguresGateForBase(ctx, repo, cfg, "release/next"); resNew.Status != checks.StatusFail || !strings.Contains(resNew.Detail, "docs/new_doc.md") {
+			t.Errorf("expected CheckNoTestFiguresGateForBase(release/next) FAIL citing docs/new_doc.md, got %+v", resNew)
+		}
+
+		// ModeExcluded fails closed.
+		exclCfg, _ := config.DefaultConfigForProfile("standard")
+		exclCfg.Mode = config.ModeExcluded
+		if resExcl := CheckNoTestFiguresGateForBase(ctx, repo, exclCfg, "release/next"); resExcl.Status != checks.StatusFail {
+			t.Errorf("ModeExcluded expected FAIL, got %+v", resExcl)
+		}
+	})
+
 	t.Run("GATE14_RealCasesOnlyProvenance", func(t *testing.T) {
 		tmp := t.TempDir()
 		home := filepath.Join(tmp, "home")
