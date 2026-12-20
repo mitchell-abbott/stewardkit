@@ -26,16 +26,17 @@ import (
 )
 
 const (
-	maxShellRecursionDepth = 4
-	maxParsedShellCommands = 256
-	maxASTWalkNodes        = 32768
-	maxShellRecursions     = 64
-	maxBraceExpandedArgs   = 64
-	maxStaticBraceDepth    = 16
-	maxTotalExpandedArgs   = 1024
-	maxTotalExpandedBytes  = 2 << 20
-	maxNestedPayloadBytes  = 2 << 20
-	maxGuardResolvedPaths  = 512
+	maxShellRecursionDepth    = 4
+	maxParsedShellCommands    = 256
+	maxASTWalkNodes           = 32768
+	maxShellRecursions        = 64
+	maxBraceExpandedArgs      = 64
+	maxStaticBraceDepth       = 16
+	maxTotalExpandedArgs      = 1024
+	maxTotalExpandedBytes     = 2 << 20
+	maxNestedPayloadBytes     = 2 << 20
+	maxGuardResolvedPaths     = 512
+	maxGuardResolvedPathBytes = 2 << 20
 )
 
 var (
@@ -103,16 +104,9 @@ var (
 		"--attr-source":  true,
 	}
 
-	gitPushFlagsWithArg = map[string]bool{
-		"-o":             true,
-		"--push-option":  true,
-		"--repo":         true,
-		"--receive-pack": true,
-		"--exec":         true,
-	}
-
 	gitAlwaysMutatingSubcommands = map[string]bool{
 		"add":          true,
+		"stage":        true,
 		"commit":       true,
 		"push":         true,
 		"pull":         true,
@@ -2035,7 +2029,7 @@ func (es *envSplitScanner) stepSpecial(s string, i int) (nextIdx int, handled bo
 
 // splitEnvSplitString splits a GNU/FreeBSD `env -S` payload into argv tokens
 // in a single O(N) non-recursive pass. Fails closed on unclosed quotes,
-// trailing lone backslashes, or `\'` inside single quotes (GNU vs FreeBSD
+// trailing lone backslashes, or `\` inside single quotes (GNU vs FreeBSD
 // divergence).
 func splitEnvSplitString(s string) ([]string, bool) {
 	var es envSplitScanner
@@ -2381,11 +2375,15 @@ func extractFishPayloads(args []string) []nestedPayload {
 }
 
 func isZshQuoteAlterOption(opt string) bool {
+	const maxOptLen = len("cshjunkiequotes")
 	var b strings.Builder
 	for i := 0; i < len(opt); i++ {
 		c := opt[i]
 		if c == '_' || c == '-' {
 			continue
+		}
+		if b.Len() >= maxOptLen {
+			return false
 		}
 		if c >= 'A' && c <= 'Z' {
 			c += 'a' - 'A'
@@ -2558,6 +2556,137 @@ func parseGitSubcommand(args []string) parsedGitCmd {
 	return out
 }
 
+type gitLongOptSpec struct {
+	full    string
+	minLen  int
+	allowEq bool
+}
+
+var (
+	gitPushForceLongOpts = []gitLongOptSpec{
+		{"force", 3, false},
+		{"force-with-lease", 7, true},
+		{"force-if-includes", 7, false},
+	}
+	gitPushValueLongOpts = []gitLongOptSpec{
+		{"push-option", 2, false},
+		{"repo", 3, false},
+		{"receive-pack", 4, false},
+		{"exec", 1, false},
+	}
+	gitConfigSectionLongOpts = []gitLongOptSpec{
+		{"remove-section", 3, false},
+		{"rename-section", 3, false},
+	}
+	gitConfigMutatingLongOpts = []gitLongOptSpec{
+		{"add", 2, false},
+		{"replace-all", 3, false},
+		{"unset", 5, false},
+		{"unset-all", 6, false},
+		{"edit", 2, false},
+	}
+	gitConfigValueLongOpts = []gitLongOptSpec{
+		{"file", 3, false},
+		{"blob", 2, false},
+		{"type", 1, false},
+		{"default", 1, false},
+		{"comment", 1, false},
+		{"value", 1, false},
+		{"url", 2, false},
+	}
+	gitConfigReadOnlyLongOpts = []gitLongOptSpec{
+		{"get", 3, false},
+		{"get-all", 5, false},
+		{"get-regexp", 5, false},
+		{"get-urlmatch", 5, false},
+		{"get-color", 9, false},
+		{"get-colorbool", 10, false},
+		{"list", 2, false},
+		{"help", 1, false},
+	}
+	gitAddValueLongOpts = []gitLongOptSpec{
+		{"chmod", 1, false},
+		{"pathspec-from-file", 11, false},
+	}
+	gitBranchMutatingLongOpts = []gitLongOptSpec{
+		{"delete", 1, false},
+		{"move", 2, false},
+		{"copy", 3, false},
+		{"force", 4, false},
+		{"set-upstream-to", 2, true},
+		{"unset-upstream", 1, false},
+		{"edit-description", 1, false},
+	}
+	gitBranchReadOnlyBoolLongOpts = []gitLongOptSpec{
+		{"list", 1, false},
+		{"all", 2, false},
+		{"remotes", 3, false},
+		{"show-current", 2, false},
+		{"verbose", 1, false},
+	}
+	gitBranchReadOnlyOptArgLongOpts = []gitLongOptSpec{
+		{"merged", 2, true},
+		{"no-merged", 4, true},
+	}
+	gitBranchReadOnlyReqArgLongOpts = []gitLongOptSpec{
+		{"contains", 3, true},
+		{"no-contains", 6, true},
+		{"points-at", 1, true},
+		{"sort", 2, true},
+		{"format", 4, true},
+	}
+	gitTagMutatingLongOpts = []gitLongOptSpec{
+		{"annotate", 1, false},
+		{"sign", 2, false},
+		{"no-sign", 4, false},
+		{"local-user", 2, true},
+		{"delete", 1, false},
+		{"force", 4, false},
+		{"message", 3, true},
+		{"file", 2, true},
+		{"edit", 1, false},
+		{"create-reflog", 2, false},
+	}
+	gitTagReadOnlyNoConsumeLongOpts = []gitLongOptSpec{
+		{"list", 2, false},
+		{"verify", 1, false},
+		{"merged", 3, true},
+		{"no-merged", 4, true},
+	}
+	gitTagReadOnlyValueLongOpts = []gitLongOptSpec{
+		{"format", 4, true},
+		{"sort", 2, true},
+		{"points-at", 1, true},
+		{"contains", 3, true},
+		{"no-contains", 6, true},
+	}
+)
+
+func matchesGitLongOpt(arg, fullName string, minLen int, allowEq bool) bool {
+	long, ok := strings.CutPrefix(arg, "--")
+	if !ok {
+		return false
+	}
+	name, _, hasEq := strings.Cut(long, "=")
+	if hasEq && !allowEq {
+		return false
+	}
+	return len(name) >= minLen && strings.HasPrefix(fullName, name)
+}
+
+func matchesAnyGitLongOpt(arg string, specs []gitLongOptSpec) bool {
+	for _, s := range specs {
+		if matchesGitLongOpt(arg, s.full, s.minLen, s.allowEq) {
+			return true
+		}
+	}
+	return false
+}
+
+func isGitAddSubcommand(subcmd string) bool {
+	return subcmd == "add" || subcmd == "stage"
+}
+
 func isForcePushCommand(subcmd string, subArgs []string) bool {
 	if subcmd != "push" {
 		return false
@@ -2570,12 +2699,11 @@ func isForcePushCommand(subcmd string, subArgs []string) bool {
 			continue
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
-			if gitPushFlagsWithArg[arg] {
+			if arg == "-o" || matchesAnyGitLongOpt(arg, gitPushValueLongOpts) {
 				i++
 				continue
 			}
-			if arg == "--force" || arg == "--force-with-lease" ||
-				strings.HasPrefix(arg, "--force-with-lease=") || arg == "--force-if-includes" {
+			if matchesAnyGitLongOpt(arg, gitPushForceLongOpts) {
 				return true
 			}
 			if !strings.HasPrefix(arg, "--") && len(arg) > 1 {
@@ -2602,7 +2730,7 @@ func gitSubcommandFlagTakesArg(subcmd, flag string) bool {
 	case "commit":
 		return gitCommitFlagsWithArg[flag]
 	case "push":
-		return gitPushFlagsWithArg[flag]
+		return flag == "-o" || matchesAnyGitLongOpt(flag, gitPushValueLongOpts)
 	case "merge":
 		return gitMergeFlagsWithArg[flag]
 	case "cherry-pick":
@@ -2687,6 +2815,43 @@ func checkGitHooksPathEnvAssignment(tok string) (bool, string) {
 	return false, ""
 }
 
+func stepGitConfigFlag(arg string) (mutating, section, readOnly, consumesNext bool) {
+	if matchesAnyGitLongOpt(arg, gitConfigSectionLongOpts) {
+		return true, true, false, false
+	}
+	if arg == "-e" || matchesAnyGitLongOpt(arg, gitConfigMutatingLongOpts) {
+		return true, false, false, false
+	}
+	if arg == "-l" || arg == "-h" || matchesAnyGitLongOpt(arg, gitConfigReadOnlyLongOpts) {
+		return false, false, true, false
+	}
+	if arg == "-f" || arg == "-t" || matchesAnyGitLongOpt(arg, gitConfigValueLongOpts) {
+		return false, false, false, true
+	}
+	if !strings.HasPrefix(arg, "--") && len(arg) > 1 {
+		hitEdit, takesArg := scanShortFlagCluster(arg, "ft", "e")
+		hitRO, _ := scanShortFlagCluster(arg, "ft", "lh")
+		return hitEdit, false, hitRO, takesArg
+	}
+	return false, false, false, false
+}
+
+func classifyGitConfigSubcmd(positionals []string) (mutating, readOnly, section bool) {
+	if len(positionals) == 0 {
+		return false, false, false
+	}
+	switch strings.ToLower(positionals[0]) {
+	case "rename-section", "remove-section":
+		return true, false, true
+	case "set", "unset", "edit":
+		return true, false, false
+	case "get", "list":
+		return false, true, false
+	default:
+		return false, false, false
+	}
+}
+
 func isMutatingGitConfig(subArgs []string) (mutating bool, targetsHooksPath bool) {
 	explicitMutating := false
 	isSectionMutation := false
@@ -2700,37 +2865,12 @@ func isMutatingGitConfig(subArgs []string) (mutating bool, targetsHooksPath bool
 			break
 		}
 		if strings.HasPrefix(arg, "-") {
-			switch {
-			case arg == "--rename-section" || arg == "--remove-section":
-				explicitMutating = true
-				isSectionMutation = true
-			case arg == "--add" || arg == "--replace-all" ||
-				arg == "--unset" || arg == "--unset-all" ||
-				arg == "-e" || arg == "--edit":
-				explicitMutating = true
-			case arg == "--get" || arg == "--get-all" ||
-				arg == "--get-regexp" || arg == "--get-urlmatch" ||
-				arg == "--get-color" || arg == "--get-colorbool" ||
-				arg == "--list" || arg == "-l" ||
-				arg == "-h" || arg == "--help":
-				hasReadOnlyFlag = true
-			case arg == "-f" || arg == "--file" ||
-				arg == "--blob" || arg == "-t" || arg == "--type" ||
-				arg == "--default" || arg == "--comment" ||
-				arg == "--value" || arg == "--url":
+			mut, sec, ro, takesArg := stepGitConfigFlag(arg)
+			explicitMutating = explicitMutating || mut
+			isSectionMutation = isSectionMutation || sec
+			hasReadOnlyFlag = hasReadOnlyFlag || ro
+			if takesArg {
 				i++
-			case !strings.HasPrefix(arg, "--") && len(arg) > 1:
-				hitEdit, consumesNext := scanShortFlagCluster(arg, "ft", "e")
-				if hitEdit {
-					explicitMutating = true
-				}
-				hitReadOnly, _ := scanShortFlagCluster(arg, "ft", "lh")
-				if hitReadOnly {
-					hasReadOnlyFlag = true
-				}
-				if consumesNext {
-					i++
-				}
 			}
 			continue
 		}
@@ -2738,30 +2878,12 @@ func isMutatingGitConfig(subArgs []string) (mutating bool, targetsHooksPath bool
 	}
 
 	keyPositionals := positionals
-	modernMutating := false
-	modernReadOnly := false
-	if len(positionals) > 0 {
-		switch strings.ToLower(positionals[0]) {
-		case "rename-section", "remove-section":
-			if !explicitMutating && !hasReadOnlyFlag {
-				modernMutating = true
-			}
-			isSectionMutation = true
-			keyPositionals = positionals[1:]
-		case "set", "unset", "edit":
-			if !explicitMutating && !hasReadOnlyFlag {
-				modernMutating = true
-			}
-			keyPositionals = positionals[1:]
-		case "get", "list":
-			if !explicitMutating && !hasReadOnlyFlag {
-				modernReadOnly = true
-			}
-			keyPositionals = positionals[1:]
-		}
+	modernMutating, modernReadOnly, modernSection := classifyGitConfigSubcmd(positionals)
+	if modernMutating || modernReadOnly || modernSection {
+		keyPositionals = positionals[1:]
+		isSectionMutation = isSectionMutation || modernSection
 	}
-
-	if explicitMutating || modernMutating {
+	if explicitMutating || (!hasReadOnlyFlag && modernMutating) {
 		mutating = true
 	} else if !hasReadOnlyFlag && !modernReadOnly && len(positionals) >= 2 {
 		mutating = true
@@ -2846,7 +2968,7 @@ func isGitHookBypassCommand(sc parsedShellCmd) (bool, string) {
 		if !strings.HasPrefix(arg, "-") {
 			continue
 		}
-		if arg == "--no-verify" {
+		if matchesGitLongOpt(arg, "no-verify", 4, false) {
 			return true, fmt.Sprintf("git %s --no-verify is forbidden by StewardKit workflow rules (never bypass git hooks)", sc.gitSub)
 		}
 		if gitSubcommandFlagTakesArg(sc.gitSub, arg) {
@@ -2921,10 +3043,41 @@ func splitWorkDirSegments(expanded string, win bool) []string {
 	return fsutil.SplitRawSegmentsOS(expanded)
 }
 
-func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, platform string) string {
+func chargeResolvedPathBytes(used *int, delta int) bool {
+	if delta <= 0 {
+		return true
+	}
+	if delta > maxGuardResolvedPathBytes-*used {
+		return false
+	}
+	*used += delta
+	return true
+}
+
+func hasNonEmptyWorkDir(workDirs []string) bool {
+	for _, rawDir := range workDirs {
+		if strings.TrimSpace(rawDir) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func expandWorkDir(dir string) string {
+	expanded, err := config.ExpandUser(dir)
+	if err != nil {
+		return dir
+	}
+	return expanded
+}
+
+func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, platform string, resolvedBytes *int) (string, bool) {
 	base := effectiveCwd
 	if base == "" {
 		base = resolvedRoot
+	}
+	if !hasNonEmptyWorkDir(workDirs) {
+		return base, false
 	}
 	win := isWinPlatform(platform)
 	var relSegs []string
@@ -2933,10 +3086,7 @@ func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, 
 		if dir == "" {
 			continue
 		}
-		expanded, err := config.ExpandUser(dir)
-		if err != nil {
-			expanded = dir
-		}
+		expanded := expandWorkDir(dir)
 		if isAnchoredWorkDir(expanded, win) {
 			base = expanded
 			relSegs = relSegs[:0]
@@ -2948,15 +3098,18 @@ func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, 
 		base = fsutil.JoinPreservingRawSegments(base, relSegs)
 	}
 	if base != "" && (!win || runtime.GOOS == "windows") {
+		if !chargeResolvedPathBytes(resolvedBytes, len(base)) {
+			return "", true
+		}
 		if r, err := fsutil.ResolvePathStrictCycles(base); err == nil {
-			return r
+			return r, false
 		}
 	}
-	return base
+	return base, false
 }
 
 func extractGitAddPaths(subcmd string, subArgs []string) []string {
-	if subcmd != "add" {
+	if !isGitAddSubcommand(subcmd) {
 		return nil
 	}
 	afterDoubleDash := false
@@ -2968,7 +3121,7 @@ func extractGitAddPaths(subcmd string, subArgs []string) []string {
 			continue
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
-			if arg == "--chmod" || arg == "--pathspec-from-file" {
+			if matchesAnyGitLongOpt(arg, gitAddValueLongOpts) {
 				i++
 			}
 			continue
@@ -2978,26 +3131,15 @@ func extractGitAddPaths(subcmd string, subArgs []string) []string {
 	return paths
 }
 
-func isMutatingGitBranch(subArgs []string) bool {
-	readOnlyFlags := map[string]bool{
-		"-l":             true,
-		"--list":         true,
-		"-a":             true,
-		"--all":          true,
-		"-r":             true,
-		"--remotes":      true,
-		"--show-current": true,
-		"-v":             true,
-		"-vv":            true,
-		"--verbose":      true,
-		"--merged":       true,
-		"--no-merged":    true,
-		"--contains":     true,
-		"--no-contains":  true,
-		"--points-at":    true,
-		"--sort":         true,
-		"--format":       true,
-	}
+func hasLeadingASCIIDigit(s string) bool {
+	return len(s) > 0 && s[0] >= '0' && s[0] <= '9'
+}
+
+func evalGitListOrMutateArgs(
+	subArgs []string,
+	stepFlag func(arg string) (mutating, readOnly, consumesNext bool),
+	allowDashN bool,
+) bool {
 	hasReadOnlyFlag := false
 	positionalCount := 0
 	for i := 0; i < len(subArgs); i++ {
@@ -3006,25 +3148,23 @@ func isMutatingGitBranch(subArgs []string) bool {
 			positionalCount += len(subArgs) - i - 1
 			break
 		}
+		if allowDashN && arg == "-n" {
+			hasReadOnlyFlag = true
+			if i+1 < len(subArgs) && hasLeadingASCIIDigit(subArgs[i+1]) {
+				i++
+			}
+			continue
+		}
 		if strings.HasPrefix(arg, "-") {
-			switch {
-			case arg == "-d" || arg == "-D" || arg == "--delete" ||
-				arg == "-m" || arg == "-M" || arg == "--move" ||
-				arg == "-c" || arg == "-C" || arg == "--copy" ||
-				arg == "-f" || arg == "--force" ||
-				arg == "-u" || arg == "--set-upstream-to" ||
-				strings.HasPrefix(arg, "--set-upstream-to=") ||
-				arg == "--unset-upstream" || arg == "--edit-description":
+			mut, ro, takesArg := stepFlag(arg)
+			if mut {
 				return true
-			case !strings.HasPrefix(arg, "--") && strings.ContainsAny(arg[1:], "dDmMcCuf"):
-				return true
-			case readOnlyFlags[arg] || strings.HasPrefix(arg, "--sort=") || strings.HasPrefix(arg, "--format=") ||
-				strings.HasPrefix(arg, "--contains=") || strings.HasPrefix(arg, "--merged=") ||
-				strings.HasPrefix(arg, "--no-merged=") || strings.HasPrefix(arg, "--points-at="):
+			}
+			if ro {
 				hasReadOnlyFlag = true
-				if arg == "--contains" || arg == "--no-contains" || arg == "--points-at" || arg == "--sort" || arg == "--format" {
-					i++
-				}
+			}
+			if takesArg {
+				i++
 			}
 			continue
 		}
@@ -3033,65 +3173,53 @@ func isMutatingGitBranch(subArgs []string) bool {
 	return positionalCount > 0 && !hasReadOnlyFlag
 }
 
+func stepGitBranchFlag(arg string) (mutating, readOnly, consumesNext bool) {
+	if matchesAnyGitLongOpt(arg, gitBranchMutatingLongOpts) {
+		return true, false, false
+	}
+	if !strings.HasPrefix(arg, "--") && len(arg) > 1 && strings.ContainsAny(arg[1:], "dDmMcCuf") {
+		return true, false, false
+	}
+	switch arg {
+	case "-l", "-a", "-r", "-v", "-vv":
+		return false, true, false
+	}
+	if matchesAnyGitLongOpt(arg, gitBranchReadOnlyBoolLongOpts) ||
+		matchesAnyGitLongOpt(arg, gitBranchReadOnlyOptArgLongOpts) {
+		return false, true, false
+	}
+	if matchesAnyGitLongOpt(arg, gitBranchReadOnlyReqArgLongOpts) {
+		return false, true, !strings.Contains(arg, "=")
+	}
+	return false, false, false
+}
+
+func isMutatingGitBranch(subArgs []string) bool {
+	return evalGitListOrMutateArgs(subArgs, stepGitBranchFlag, false)
+}
+
+func stepGitTagFlag(arg string) (mutating, readOnly, consumesNext bool) {
+	if matchesAnyGitLongOpt(arg, gitTagMutatingLongOpts) {
+		return true, false, false
+	}
+	if !strings.HasPrefix(arg, "--") && len(arg) > 1 && strings.ContainsAny(arg[1:], "asudfmFe") {
+		return true, false, false
+	}
+	if matchesAnyGitLongOpt(arg, gitTagReadOnlyNoConsumeLongOpts) ||
+		(!strings.HasPrefix(arg, "--") && len(arg) > 1 && strings.ContainsAny(arg[1:], "lv")) {
+		return false, true, false
+	}
+	if matchesAnyGitLongOpt(arg, gitTagReadOnlyValueLongOpts) {
+		return false, true, !strings.Contains(arg, "=")
+	}
+	return false, false, false
+}
+
 func isMutatingGitTag(subArgs []string) bool {
 	if len(subArgs) == 0 {
 		return false
 	}
-	tagReadOnlyFlagsWithArg := map[string]bool{
-		"--format":      true,
-		"--sort":        true,
-		"--points-at":   true,
-		"--merged":      true,
-		"--no-merged":   true,
-		"--contains":    true,
-		"--no-contains": true,
-		"--color":       true,
-		"--column":      true,
-	}
-	hasReadOnlyFlag := false
-	positionalCount := 0
-	for i := 0; i < len(subArgs); i++ {
-		arg := subArgs[i]
-		if arg == "--" {
-			positionalCount += len(subArgs) - i - 1
-			break
-		}
-		if strings.HasPrefix(arg, "-") {
-			switch {
-			case arg == "-a" || arg == "--annotate" ||
-				arg == "-s" || arg == "--sign" || arg == "--no-sign" ||
-				arg == "-u" || arg == "--local-user" || strings.HasPrefix(arg, "--local-user=") ||
-				arg == "-d" || arg == "--delete" ||
-				arg == "-f" || arg == "--force" ||
-				arg == "-m" || arg == "--message" || strings.HasPrefix(arg, "--message=") ||
-				arg == "-F" || arg == "--file" || strings.HasPrefix(arg, "--file=") ||
-				arg == "-e" || arg == "--edit" || arg == "--create-reflog":
-				return true
-			case !strings.HasPrefix(arg, "--") && len(arg) > 1 && strings.ContainsAny(arg[1:], "asudfmFe"):
-				return true
-			case arg == "-l" || arg == "--list" || arg == "-v" || arg == "--verify":
-				hasReadOnlyFlag = true
-			case !strings.HasPrefix(arg, "--") && len(arg) > 1 && strings.ContainsAny(arg[1:], "lv"):
-				hasReadOnlyFlag = true
-			case tagReadOnlyFlagsWithArg[arg]:
-				hasReadOnlyFlag = true
-				i++
-			case strings.HasPrefix(arg, "--format=") || strings.HasPrefix(arg, "--sort=") ||
-				strings.HasPrefix(arg, "--points-at=") || strings.HasPrefix(arg, "--merged=") ||
-				strings.HasPrefix(arg, "--no-merged=") || strings.HasPrefix(arg, "--contains=") ||
-				strings.HasPrefix(arg, "--no-contains="):
-				hasReadOnlyFlag = true
-			case arg == "-n":
-				hasReadOnlyFlag = true
-				if i+1 < len(subArgs) && len(subArgs[i+1]) > 0 && subArgs[i+1][0] >= '0' && subArgs[i+1][0] <= '9' {
-					i++
-				}
-			}
-			continue
-		}
-		positionalCount++
-	}
-	return positionalCount > 0 && !hasReadOnlyFlag
+	return evalGitListOrMutateArgs(subArgs, stepGitTagFlag, true)
 }
 
 func isMutatingGitStash(subArgs []string) bool {
@@ -3135,7 +3263,7 @@ func isMutatingGitNotes(subArgs []string) bool {
 		if arg == "--" {
 			return false
 		}
-		if arg == "--ref" {
+		if matchesGitLongOpt(arg, "ref", 1, false) {
 			i++
 			continue
 		}
@@ -3281,49 +3409,66 @@ type gitAddResolveKey struct {
 	path string
 }
 
+func checkSingleGitAddPath(
+	rawPath, gitBase, resolvedRoot, platform string,
+	matcher *gitutil.BlockedGlobMatcher,
+	seen map[gitAddResolveKey]bool,
+	resolvedBytes *int,
+) (blockedPath string, limitExceeded bool) {
+	stripped, anchoredToRoot := stripGitPathspecMagic(rawPath)
+	if stripped == "" {
+		return "", false
+	}
+	if strings.ContainsRune(stripped, 0) {
+		return prescreens.RedactSecretsInText(rawPath), false
+	}
+	targetBase := gitBase
+	if anchoredToRoot && resolvedRoot != "" {
+		targetBase = resolvedRoot
+	}
+	key := gitAddResolveKey{base: targetBase, path: stripped}
+	if seen[key] {
+		return "", false
+	}
+	if len(seen) >= maxGuardResolvedPaths || !chargeResolvedPathBytes(resolvedBytes, len(targetBase)+1+len(stripped)) {
+		return "", true
+	}
+	seen[key] = true
+	rel, inside, unresolvable := resolveTargetRelativeToRepo(resolvedRoot, targetBase, stripped, platform)
+	if unresolvable {
+		return prescreens.RedactSecretsInText(rawPath), false
+	}
+	cand := stripped
+	if inside && rel != "" {
+		cand = rel
+	}
+	if matcher.Match(cand) {
+		return prescreens.RedactSecretsInText(rawPath), false
+	}
+	return "", false
+}
+
 func collectBlockedGitAddPaths(
 	sc parsedShellCmd,
 	resolvedRoot, effectiveCwd, platform string,
 	matcher *gitutil.BlockedGlobMatcher,
 	seen map[gitAddResolveKey]bool,
+	resolvedBytes *int,
 ) (blocked []string, limitExceeded bool) {
-	gitBase := resolveGitAddBaseDir(resolvedRoot, effectiveCwd, sc.gitWorkDirs, platform)
+	gitBase, baseExceeded := resolveGitAddBaseDir(resolvedRoot, effectiveCwd, sc.gitWorkDirs, platform, resolvedBytes)
+	if baseExceeded {
+		return nil, true
+	}
 	for _, rawPath := range extractGitAddPaths(sc.gitSub, sc.gitArgs) {
-		stripped, anchoredToRoot := stripGitPathspecMagic(rawPath)
-		if stripped == "" {
-			continue
+		blockedPath, exceeded := checkSingleGitAddPath(rawPath, gitBase, resolvedRoot, platform, matcher, seen, resolvedBytes)
+		if exceeded {
+			return blocked, true
 		}
-		if strings.ContainsRune(stripped, 0) {
-			blocked = append(blocked, prescreens.RedactSecretsInText(rawPath))
-			continue
-		}
-		targetBase := gitBase
-		if anchoredToRoot && resolvedRoot != "" {
-			targetBase = resolvedRoot
-		}
-		key := gitAddResolveKey{base: targetBase, path: stripped}
-		if seen[key] {
-			continue
-		}
-		if len(seen) >= maxGuardResolvedPaths {
-			limitExceeded = true
-			break
-		}
-		seen[key] = true
-		rel, inside, unresolvable := resolveTargetRelativeToRepo(resolvedRoot, targetBase, stripped, platform)
-		if unresolvable {
-			blocked = append(blocked, prescreens.RedactSecretsInText(rawPath))
-			continue
-		}
-		cand := stripped
-		if inside && rel != "" {
-			cand = rel
-		}
-		if matcher.Match(cand) {
-			blocked = append(blocked, prescreens.RedactSecretsInText(rawPath))
+		if blockedPath != "" {
+			blocked = append(blocked, blockedPath)
 		}
 	}
-	return blocked, limitExceeded
+	return blocked, false
 }
 
 func checkPreToolUseBlockedStagedGlobs(
@@ -3337,18 +3482,19 @@ func checkPreToolUseBlockedStagedGlobs(
 	}
 	matcher := gitutil.CompileBlockedStagedGlobs(cfg.Git.BlockedStagedGlobs)
 	seen := make(map[gitAddResolveKey]bool)
+	resolvedBytes := 0
 	for _, sc := range shellCmds {
-		if sc.bin != "git" || sc.gitSub != "add" {
+		if sc.bin != "git" || !isGitAddSubcommand(sc.gitSub) {
 			continue
 		}
-		blocked, exceeded := collectBlockedGitAddPaths(sc, resolvedRoot, effectiveCwd, platform, matcher, seen)
+		blocked, exceeded := collectBlockedGitAddPaths(sc, resolvedRoot, effectiveCwd, platform, matcher, seen, &resolvedBytes)
 		if len(blocked) > 0 {
 			slices.Sort(blocked)
 			return denyGuardDecision(
 				cfg.Mode,
 				event,
 				"blocked_staged_globs",
-				fmt.Sprintf("git add blocked for path(s) matching git.blocked_staged_globs: %s", strings.Join(blocked, ", ")),
+				fmt.Sprintf("git %s blocked for path(s) matching git.blocked_staged_globs: %s", sc.gitSub, strings.Join(blocked, ", ")),
 			)
 		}
 		if exceeded {
@@ -3356,7 +3502,7 @@ func checkPreToolUseBlockedStagedGlobs(
 				cfg.Mode,
 				event,
 				"shell_parse_limit",
-				fmt.Sprintf("git add path resolution exceeded StewardKit safety limit (%d distinct paths); split the command into smaller invocations", maxGuardResolvedPaths),
+				fmt.Sprintf("git %s path resolution exceeded StewardKit safety limit (%d distinct paths / %d bytes); split the command into smaller invocations", sc.gitSub, maxGuardResolvedPaths, maxGuardResolvedPathBytes),
 			)
 		}
 	}
@@ -3476,8 +3622,9 @@ func resolvePreToolUseFileTargets(
 	targets []string,
 	resolvedRoot, effectiveCwd, platform string,
 ) (insideRepoPaths, unresolvableTargets []string, limitExceeded bool) {
+	resolvedBytes := 0
 	for i, rawTarget := range targets {
-		if i >= maxGuardResolvedPaths {
+		if i >= maxGuardResolvedPaths || !chargeResolvedPathBytes(&resolvedBytes, len(effectiveCwd)+1+len(rawTarget)) {
 			limitExceeded = true
 			break
 		}
@@ -3565,14 +3712,15 @@ func evaluatePreToolUse(
 			cfg.Mode,
 			event,
 			"invalid_target_path",
-			fmt.Sprintf("file write target count exceeded StewardKit safety limit (%d distinct paths); split edits into smaller batches", maxGuardResolvedPaths),
+			fmt.Sprintf("file write path resolution exceeded StewardKit safety limit (%d distinct paths / %d bytes); split edits into smaller batches", maxGuardResolvedPaths, maxGuardResolvedPathBytes),
 		), nil
 	}
 
 	// Fail closed when shell parsing hit a resource cap (command count, AST node
-	// budget, nested shell recursion cap, or static brace expansion cap) BEFORE
-	// consuming any allow-once token so truncated commands neither burn tokens
-	// nor bypass hard bans via `--action all`.
+	// budget, nested shell recursion cap, static brace expansion cap, or path
+	// resolution cap), LangBash syntax parse error, raw NUL byte, or non-Bash
+	// dialect rejection BEFORE consuming any allow-once token so truncated or
+	// rejected commands neither burn tokens nor bypass hard bans via `--action all`.
 	if shellTruncated {
 		reason := "shell command exceeded StewardKit parser safety limits; split the command into smaller invocations"
 		if shellTruncateReason != "" {
@@ -3643,6 +3791,80 @@ func evaluatePreToolUse(
 	return allowGuardDecision(cfg.Mode, event, reason, "", allowOnceConsumed), nil
 }
 
+type postToolUseSpecialistState struct {
+	checked       map[string]bool
+	repoCtxLoaded bool
+	repoCtx       *skills.RepoContextPacket
+	repoCtxErr    error
+	ctxWarned     bool
+}
+
+func (ps *postToolUseSpecialistState) validate(
+	ctx context.Context,
+	resolvedRoot, relPath string,
+	cfg *config.Config,
+	opts GuardOptions,
+	caseInsensitive bool,
+) string {
+	domain, ok := extractRepoSpecialistDomain(relPath, cfg, caseInsensitive, opts.Platform)
+	if !ok {
+		return ""
+	}
+	key := relPath
+	if caseInsensitive {
+		key = strings.ToLower(relPath)
+	}
+	if ps.checked[key] {
+		return ""
+	}
+	ps.checked[key] = true
+	if !ps.repoCtxLoaded {
+		ps.repoCtxLoaded = true
+		ps.repoCtx, ps.repoCtxErr = skills.InspectRepoContext(ctx, resolvedRoot, cfg, skills.TailorContextOptions{})
+	}
+	if ps.repoCtxErr != nil {
+		if ps.ctxWarned {
+			return ""
+		}
+		ps.ctxWarned = true
+		return fmt.Sprintf(
+			"Specialist validation warning (%s): %s",
+			prescreens.RedactSecretsInText(relPath),
+			prescreens.RedactSecretsInText(ps.repoCtxErr.Error()),
+		)
+	}
+	fullPath := fsutil.JoinPreservingRaw(resolvedRoot, relPath)
+	valRes, valErr := skills.ValidateTailoredSkillFile(ctx, fullPath, skills.ValidateTailoredOptions{
+		Domain:   domain,
+		RepoRoot: resolvedRoot,
+		Config:   cfg,
+		Context:  ps.repoCtx,
+		HomeDir:  opts.HomeDir,
+		Env:      opts.Env,
+		Platform: opts.Platform,
+		Now:      opts.Now,
+	})
+	if valErr != nil {
+		return fmt.Sprintf(
+			"Specialist validation warning (%s): %s",
+			prescreens.RedactSecretsInText(relPath),
+			prescreens.RedactSecretsInText(valErr.Error()),
+		)
+	}
+	if valRes != nil && !valRes.OK {
+		errs := make([]string, 0, len(valRes.Errors))
+		for _, issue := range valRes.Errors {
+			errs = append(errs, fmt.Sprintf("[%s] %s", issue.Code, prescreens.RedactSecretsInText(issue.Message)))
+		}
+		return fmt.Sprintf(
+			"Specialist validation failed (%s): %s",
+			prescreens.RedactSecretsInText(relPath),
+			strings.Join(errs, "; "),
+		)
+	}
+	return ""
+}
+
 func evaluatePostToolUse(
 	ctx context.Context,
 	resolvedRoot, effectiveCwd string,
@@ -3658,16 +3880,17 @@ func evaluatePostToolUse(
 
 	targets := extractFileWriteTargets(input.ToolInput)
 	var notes []string
-	if len(targets) > maxGuardResolvedPaths {
-		targets = targets[:maxGuardResolvedPaths]
-		notes = append(notes, fmt.Sprintf("PostToolUse path inspection truncated at %d distinct targets (split large multi-file edits into smaller batches)", maxGuardResolvedPaths))
-	}
-
 	docsTestsNorm := normalizeConfigRelPath(cfg.Docs.Tests, opts.Platform)
 	checkedTestsDoc := false
 	checkedConfigSync := false
+	resolvedBytes := 0
+	specState := postToolUseSpecialistState{checked: make(map[string]bool)}
 
-	for _, rawTarget := range targets {
+	for i, rawTarget := range targets {
+		if i >= maxGuardResolvedPaths || !chargeResolvedPathBytes(&resolvedBytes, len(effectiveCwd)+1+len(rawTarget)) {
+			notes = append(notes, fmt.Sprintf("PostToolUse path inspection truncated at safety limit (%d distinct targets / %d bytes; split large multi-file edits into smaller batches)", maxGuardResolvedPaths, maxGuardResolvedPathBytes))
+			break
+		}
 		relPath, inside, unresolvable := resolveTargetRelativeToRepo(resolvedRoot, effectiveCwd, rawTarget, opts.Platform)
 		if !inside || unresolvable || relPath == "" {
 			continue
@@ -3695,35 +3918,9 @@ func evaluatePostToolUse(
 			}
 		}
 
-		// 2. Repo-stored specialist SKILL.md validation
-		if domain, ok := extractRepoSpecialistDomain(relPath, cfg, caseInsensitive, opts.Platform); ok {
-			fullPath := fsutil.JoinPreservingRaw(resolvedRoot, relPath)
-			valRes, valErr := skills.ValidateTailoredSkillFile(ctx, fullPath, skills.ValidateTailoredOptions{
-				Domain:   domain,
-				RepoRoot: resolvedRoot,
-				Config:   cfg,
-				HomeDir:  opts.HomeDir,
-				Env:      opts.Env,
-				Platform: opts.Platform,
-				Now:      opts.Now,
-			})
-			if valErr != nil {
-				notes = append(notes, fmt.Sprintf(
-					"Specialist validation warning (%s): %s",
-					prescreens.RedactSecretsInText(relPath),
-					prescreens.RedactSecretsInText(valErr.Error()),
-				))
-			} else if valRes != nil && !valRes.OK {
-				var errs []string
-				for _, issue := range valRes.Errors {
-					errs = append(errs, fmt.Sprintf("[%s] %s", issue.Code, prescreens.RedactSecretsInText(issue.Message)))
-				}
-				notes = append(notes, fmt.Sprintf(
-					"Specialist validation failed (%s): %s",
-					prescreens.RedactSecretsInText(relPath),
-					strings.Join(errs, "; "),
-				))
-			}
+		// 2. Repo-stored specialist SKILL.md validation (deduplicated & sharing one InspectRepoContext)
+		if note := specState.validate(ctx, resolvedRoot, relPath, cfg, opts, caseInsensitive); note != "" {
+			notes = append(notes, note)
 		}
 
 		// 3. .stewardkit.toml validation + sync drift check

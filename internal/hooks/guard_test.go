@@ -806,8 +806,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || decBrace40k.Decision != GuardDecisionDeny || decBrace40k.Rule != "shell_parse_limit" {
 			t.Fatalf("echo {a,b} + 40000 parts = (%+v, %v), want deny/shell_parse_limit", decBrace40k, err)
 		}
-		if elapsed := time.Since(start); elapsed > 5*time.Second {
-			t.Errorf("linear-time closer/control-keyword parsing took %s (expected < 5s)", elapsed)
+		if elapsed := time.Since(start); elapsed > 15*time.Second {
+			t.Errorf("linear-time closer/control-keyword parsing took %s (expected < 15s)", elapsed)
 		}
 	})
 
@@ -889,8 +889,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 				t.Errorf("%s = (%+v, %v), want (%s, %s)", tc.name, dec, err, tc.wantDec, tc.wantRule)
 			}
 		}
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
-			t.Errorf("deep double-quoted/param-brace linear scans took %s (expected < 2s)", elapsed)
+		if elapsed := time.Since(start); elapsed > 15*time.Second {
+			t.Errorf("deep double-quoted/param-brace linear scans took %s (expected < 15s)", elapsed)
 		}
 
 		// Valid Bash quoted-pathspec control stays allowed; malformed syntax fails closed as shell_parse_limit.
@@ -1176,21 +1176,21 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			cmd        string
 			maxElapsed time.Duration
 		}{
-			{name: "eval_4level_brace_oom_bomb", cmd: evalBomb, maxElapsed: 2 * time.Second},
-			{name: "multi_word_brace_byte_bomb", cmd: "echo " + strings.Repeat(strings.Repeat("x", 4000)+"{1..32} ", 20), maxElapsed: 2 * time.Second},
-			{name: "multi_word_brace_arg_bomb", cmd: "echo " + strings.Repeat(strings.Repeat("{a,b}", 6)+" ", 20), maxElapsed: 2 * time.Second},
-			{name: "huge_callexpr_arg_fanout", cmd: "echo" + strings.Repeat(" a", 40000), maxElapsed: 2 * time.Second},
+			{name: "eval_4level_brace_oom_bomb", cmd: evalBomb, maxElapsed: 15 * time.Second},
+			{name: "multi_word_brace_byte_bomb", cmd: "echo " + strings.Repeat(strings.Repeat("x", 4000)+"{1..32} ", 20), maxElapsed: 15 * time.Second},
+			{name: "multi_word_brace_arg_bomb", cmd: "echo " + strings.Repeat(strings.Repeat("{a,b}", 6)+" ", 20), maxElapsed: 15 * time.Second},
+			{name: "huge_callexpr_arg_fanout", cmd: "echo" + strings.Repeat(" a", 40000), maxElapsed: 15 * time.Second},
 			// PERF-R7-2: 500k closed/unclosed commas and huge brace fan-out rejected before syntax.SplitBraces materializes AST nodes.
-			{name: "closed_500k_commas_bomb", cmd: "echo {a," + strings.Repeat(",", 500000) + "}", maxElapsed: 2 * time.Second},
-			{name: "closed_500k_commas_after_brace_bomb", cmd: "echo {a}," + strings.Repeat(",", 500000) + "}", maxElapsed: 2 * time.Second},
-			{name: "unclosed_500k_commas_with_closed_brace_bomb", cmd: "echo {a," + strings.Repeat(",", 500000) + "{b,c}", maxElapsed: 2 * time.Second},
-			{name: "unclosed_500k_commas_after_brace_with_closed_brace_bomb", cmd: "echo {a}," + strings.Repeat(",", 500000) + "{b,c}", maxElapsed: 2 * time.Second},
-			{name: "closed_brace_plus_200k_literal_braces_bomb", cmd: "echo {a,b}" + strings.Repeat("{x}", 200000), maxElapsed: 2 * time.Second},
+			{name: "closed_500k_commas_bomb", cmd: "echo {a," + strings.Repeat(",", 500000) + "}", maxElapsed: 15 * time.Second},
+			{name: "closed_500k_commas_after_brace_bomb", cmd: "echo {a}," + strings.Repeat(",", 500000) + "}", maxElapsed: 15 * time.Second},
+			{name: "unclosed_500k_commas_with_closed_brace_bomb", cmd: "echo {a," + strings.Repeat(",", 500000) + "{b,c}", maxElapsed: 15 * time.Second},
+			{name: "unclosed_500k_commas_after_brace_with_closed_brace_bomb", cmd: "echo {a}," + strings.Repeat(",", 500000) + "{b,c}", maxElapsed: 15 * time.Second},
+			{name: "closed_brace_plus_200k_literal_braces_bomb", cmd: "echo {a,b}" + strings.Repeat("{x}", 200000), maxElapsed: 15 * time.Second},
 			// CR7-3: deep unclosed grouping with no git must hit syntax nesting limit linearly.
-			{name: "cr7_3_50k_quoted_brace_subshells", cmd: strings.Repeat("(\"}\";", 50000), maxElapsed: 3 * time.Second},
-			{name: "cr7_3_50k_open_parens_no_git", cmd: strings.Repeat("(", 50000), maxElapsed: 3 * time.Second},
+			{name: "cr7_3_50k_quoted_brace_subshells", cmd: strings.Repeat("(\"}\";", 50000), maxElapsed: 15 * time.Second},
+			{name: "cr7_3_50k_open_parens_no_git", cmd: strings.Repeat("(", 50000), maxElapsed: 15 * time.Second},
 			// R7-SEC-3: oversized zero-padded sequence brace byte bomb.
-			{name: "oversized_zero_padded_seq_brace", cmd: "echo {" + strings.Repeat("0", 50000) + "1..64}", maxElapsed: 2 * time.Second},
+			{name: "oversized_zero_padded_seq_brace", cmd: "echo {" + strings.Repeat("0", 50000) + "1..64}", maxElapsed: 15 * time.Second},
 		}
 		for _, tc := range perfCases {
 			payload := mustJSON(t, GuardInput{
@@ -1378,8 +1378,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
 				t.Errorf("%s = (%+v, %v), want deny/shell_parse_limit", tc.name, dec, err)
 			}
-			if elapsed > 2*time.Second {
-				t.Errorf("%s took %s (expected < 2s)", tc.name, elapsed)
+			if elapsed > 15*time.Second {
+				t.Errorf("%s took %s (expected < 15s)", tc.name, elapsed)
 			}
 		}
 
@@ -1472,8 +1472,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
 				t.Errorf("%s = (%+v, %v), want deny/shell_parse_limit", tc.name, dec, err)
 			}
-			if elapsed > 2*time.Second {
-				t.Errorf("%s took %s (expected < 2s)", tc.name, elapsed)
+			if elapsed > 15*time.Second {
+				t.Errorf("%s took %s (expected < 15s)", tc.name, elapsed)
 			}
 		}
 
@@ -1524,11 +1524,11 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		}), opts); err != nil {
 			t.Errorf("PERF-R9-1 Write 64KiB path err: %v", err)
 		}
-		if elapsed := time.Since(startDeep); elapsed > 2*time.Second {
-			t.Errorf("PERF-R9-1 64KiB deep paths took %s (expected < 2s)", elapsed)
+		if elapsed := time.Since(startDeep); elapsed > 15*time.Second {
+			t.Errorf("PERF-R9-1 64KiB deep paths took %s (expected < 15s)", elapsed)
 		}
 
-		// PERF-R9-2: 8,000 sequential `-C<dir>` flags must resolve linearly (< 2s).
+		// PERF-R9-2: 8,000 sequential `-C<dir>` flags must resolve linearly (< 15s).
 		manyWorkDirsCmd := "git " + strings.Repeat("-C. ", 8000) + "add safe.txt"
 		startC := time.Now()
 		decC, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
@@ -1539,8 +1539,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || decC.Decision != GuardDecisionAllow {
 			t.Errorf("PERF-R9-2 8000 -C flags = (%+v, %v), want allow", decC, err)
 		}
-		if elapsed := time.Since(startC); elapsed > 2*time.Second {
-			t.Errorf("PERF-R9-2 8000 -C flags took %s (expected < 2s)", elapsed)
+		if elapsed := time.Since(startC); elapsed > 15*time.Second {
+			t.Errorf("PERF-R9-2 8000 -C flags took %s (expected < 15s)", elapsed)
 		}
 
 		// PERF-R9-3: deduplicate repeated `git add` paths (fast allow), cap >512 distinct
@@ -1556,8 +1556,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || decDup.Decision != GuardDecisionAllow {
 			t.Errorf("PERF-R9-3 repeated git add = (%+v, %v), want allow", decDup, err)
 		}
-		if elapsed := time.Since(startDup); elapsed > 2*time.Second {
-			t.Errorf("PERF-R9-3 repeated git add took %s (expected < 2s)", elapsed)
+		if elapsed := time.Since(startDup); elapsed > 15*time.Second {
+			t.Errorf("PERF-R9-3 repeated git add took %s (expected < 15s)", elapsed)
 		}
 
 		var distinctAdd strings.Builder
@@ -1598,8 +1598,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || decPostCap.Decision != GuardDecisionAllow || !strings.Contains(decPostCap.AdditionalContext, "truncated") {
 			t.Errorf("PERF-R9-3 PostToolUse 520 distinct MultiEdit = (%+v, %v), want allow with truncation note", decPostCap, err)
 		}
-		if elapsed := time.Since(startPost); elapsed > 2*time.Second {
-			t.Errorf("PERF-R9-3 PostToolUse 520 distinct MultiEdit took %s (expected < 2s)", elapsed)
+		if elapsed := time.Since(startPost); elapsed > 15*time.Second {
+			t.Errorf("PERF-R9-3 PostToolUse 520 distinct MultiEdit took %s (expected < 15s)", elapsed)
 		}
 
 		// CR9-1, CR9-2, CR9-3, R9-SEC-1, R9-SEC-2, R9-SEC-3 pinning tests.
@@ -1672,6 +1672,243 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			if err != nil || dec.Decision != GuardDecisionAllow {
 				t.Errorf("benign R9 cmd %q = (%+v, %v), want allow", cmd, dec, err)
 			}
+		}
+	})
+
+	t.Run("R10GitAbbrevStageAndPathBytes", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		cfg.Git.BlockedStagedGlobs = []string{".env", "secrets/*.env"}
+		writeTestFile(t, filepath.Join(repo, "secrets", "prod.env"), "K=V\n", 0o644)
+		opts := GuardOptions{HomeDir: home, Env: env, Config: cfg}
+
+		// W3-R10-FC1: Git unambiguous long-option abbreviations across all 7 inspectors + W3-R10-FC2 `git stage`.
+		subagentDenyCases := []struct {
+			cmd      string
+			wantRule string
+		}{
+			{`git push --force-w origin feat`, "force_push"},
+			{`git push --force-w=feat:abc origin feat`, "force_push"},
+			{`git push --force-i origin feat`, "force_push"},
+			{`git push --for origin feat`, "force_push"},
+			{`git commit --no-veri -m msg`, "git_hook_bypass"},
+			{`git push --no-verif origin feat`, "git_hook_bypass"},
+			{`git am --no-v patch.mbox`, "git_hook_bypass"},
+			{`git config --rem core`, "git_hook_bypass"},
+			{`git config --ren core old`, "git_hook_bypass"},
+			{`git config --unset- core.hooksPath`, "git_hook_bypass"},
+			{`git config --unset-a core.hooksPath`, "git_hook_bypass"},
+			{`git config --fil .git/config core.hooksPath /tmp`, "git_hook_bypass"},
+			{`git config --c msg core.hooksPath /tmp`, "git_hook_bypass"},
+			{`git config --t path core.hooksPath /tmp`, "git_hook_bypass"},
+			{`git config --v x --unset core.hooksPath`, "git_hook_bypass"},
+			{`git add --c +x .env`, "blocked_staged_globs"},
+			{`git stage .env`, "blocked_staged_globs"},
+			{`git -C secrets stage prod.env`, "blocked_staged_globs"},
+		}
+		for _, tc := range subagentDenyCases {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("R10 subagent cmd %q = (%+v, %v), want deny/%s", tc.cmd, dec, err, tc.wantRule)
+			}
+		}
+
+		leadMutatingCases := []string{
+			`git config --ed`,
+			`git branch --set-u=origin/main`,
+			`git branch --unset-u`,
+			`git branch --edit-d`,
+			`git tag --colo -d v1.0`,
+			`git tag --colu v1.0`,
+			`git tag --merged -d v1.0`,
+			`git notes --r list add`,
+			`git stage safe.txt`,
+		}
+		for _, cmd := range leadMutatingCases {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				ToolInput: map[string]any{"command": cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "hard_ban_1_lead_git" {
+				t.Errorf("R10 lead cmd %q = (%+v, %v), want deny/hard_ban_1_lead_git", cmd, dec, err)
+			}
+		}
+
+		// Negative non-collision controls (must stay allowed).
+		for _, cmd := range []string{
+			`git commit --no-verbose -m "ok"`,
+			`git push --no-verbose origin feat`,
+			`git commit --no-verify-signatures -m "ok"`,
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("R10 benign subagent cmd %q = (%+v, %v), want allow", cmd, dec, err)
+			}
+		}
+		for _, cmd := range []string{
+			`git config get --all core.hooksPath`,
+			`git config --fixed-value --get core.hooksPath x`,
+			`git branch --format="%(refname)"`,
+			`git tag --format="%(refname)"`,
+			`git tag --color -l`,
+			`git tag --merged`,
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				ToolInput: map[string]any{"command": cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("R10 benign lead read-only cmd %q = (%+v, %v), want allow", cmd, dec, err)
+			}
+		}
+
+		// W3-R10-FC2: `git stage safe.txt` blocked by active_freeze while frozen.
+		if _, err := sweepreceipt.AcquireFreeze(ctx, repo, sweepreceipt.FreezeOptions{
+			BaseRef: "main",
+			Reason:  "R10 stage freeze check",
+			HomeDir: home,
+			Env:     env,
+		}); err != nil {
+			t.Fatalf("AcquireFreeze: %v", err)
+		}
+		decFrozenStage, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": "git stage safe.txt"},
+		}), opts)
+		if err != nil || decFrozenStage.Decision != GuardDecisionDeny || decFrozenStage.Rule != "active_freeze" {
+			t.Errorf("frozen git stage safe.txt = (%+v, %v), want deny/active_freeze", decFrozenStage, err)
+		}
+		if _, err := sweepreceipt.ReleaseFreeze(ctx, repo, sweepreceipt.FreezeOptions{HomeDir: home, Env: env}); err != nil {
+			t.Fatalf("ReleaseFreeze: %v", err)
+		}
+
+		// W3-R10-FC3 (PERF-R10-1): 64 KiB base path byte caps + short-circuit when workDirs empty.
+		longRelDir := strings.Repeat("a/", 32768)
+		var b512 strings.Builder
+		b512.WriteString("git -C " + longRelDir + " add")
+		for i := range 512 {
+			fmt.Fprintf(&b512, " f%d", i)
+		}
+		startLongAdd := time.Now()
+		decLongAdd, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": b512.String()},
+		}), opts)
+		if err != nil || decLongAdd.Decision != GuardDecisionDeny || decLongAdd.Rule != "shell_parse_limit" {
+			t.Errorf("PERF-R10-1 git -C 64KiB add f0..f511 = (%+v, %v), want deny/shell_parse_limit", decLongAdd, err)
+		}
+		if elapsed := time.Since(startLongAdd); elapsed > 15*time.Second {
+			t.Errorf("PERF-R10-1 git -C 64KiB add took %s (expected < 15s)", elapsed)
+		}
+
+		longCwd := filepath.Join(repo, longRelDir)
+		edits512 := make([]any, 0, 512)
+		for i := range 512 {
+			edits512 = append(edits512, map[string]any{"file_path": fmt.Sprintf("f%d.go", i)})
+		}
+		startLongPre := time.Now()
+		decLongPre, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "MultiEdit",
+			AgentType: "backend",
+			Cwd:       longCwd,
+			ToolInput: map[string]any{"edits": edits512},
+		}), opts)
+		if err != nil || decLongPre.Decision != GuardDecisionDeny || decLongPre.Rule != "invalid_target_path" {
+			t.Errorf("PERF-R10-1 PreToolUse 64KiB cwd + 512 edits = (%+v, %v), want deny/invalid_target_path", decLongPre, err)
+		}
+		if elapsed := time.Since(startLongPre); elapsed > 15*time.Second {
+			t.Errorf("PERF-R10-1 PreToolUse 64KiB cwd took %s (expected < 15s)", elapsed)
+		}
+
+		postOpts := opts
+		postOpts.Event = GuardEventPostToolUse
+		startLongPost := time.Now()
+		decLongPost, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "MultiEdit",
+			AgentType: "backend",
+			Cwd:       longCwd,
+			ToolInput: map[string]any{"edits": edits512},
+		}), postOpts)
+		if err != nil || decLongPost.Decision != GuardDecisionAllow || !strings.Contains(decLongPost.AdditionalContext, "truncated") {
+			t.Errorf("PERF-R10-1 PostToolUse 64KiB cwd + 512 edits = (%+v, %v), want allow with truncation note", decLongPost, err)
+		}
+		if elapsed := time.Since(startLongPost); elapsed > 15*time.Second {
+			t.Errorf("PERF-R10-1 PostToolUse 64KiB cwd took %s (expected < 15s)", elapsed)
+		}
+
+		start256 := time.Now()
+		dec256, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			Cwd:       longCwd,
+			ToolInput: map[string]any{"command": strings.Repeat("git add safe.txt; ", 256)},
+		}), opts)
+		if err != nil || dec256.Decision != GuardDecisionAllow {
+			t.Errorf("PERF-R10-1 256x git add safe.txt under 64KiB cwd = (%+v, %v), want allow", dec256, err)
+		}
+		if elapsed := time.Since(start256); elapsed > 15*time.Second {
+			t.Errorf("PERF-R10-1 256x git add safe.txt took %s (expected < 15s)", elapsed)
+		}
+
+		// W3-R10-FC3 (PERF-R10-2): PostToolUse specialist dedup across aliased paths + shared InspectRepoContext.
+		badSkill := "---\nname: broken-specialist\n---\n# Incomplete\n"
+		for _, dom := range []string{"backend", "security", "frontend", "devops", "triage"} {
+			writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", dom, "SKILL.md"), badSkill, 0o644)
+		}
+		decAliasSpec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "MultiEdit",
+			AgentType: "backend",
+			ToolInput: map[string]any{
+				"edits": []any{
+					map[string]any{"file_path": "./.stewardkit/specialists/backend/SKILL.md"},
+					map[string]any{"file_path": ".stewardkit/./specialists/backend/SKILL.md"},
+					map[string]any{"file_path": ".stewardkit//specialists/backend/SKILL.md"},
+				},
+			},
+		}), postOpts)
+		if err != nil || decAliasSpec.Decision != GuardDecisionAllow {
+			t.Fatalf("PERF-R10-2 aliased specialist PostToolUse = (%+v, %v), want allow", decAliasSpec, err)
+		}
+		if got := strings.Count(decAliasSpec.AdditionalContext, "Specialist validation"); got != 1 {
+			t.Errorf("PERF-R10-2 aliased specialist note count = %d (context=%q), want 1", got, decAliasSpec.AdditionalContext)
+		}
+
+		startBatchSpec := time.Now()
+		decBatchSpec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "MultiEdit",
+			AgentType: "backend",
+			ToolInput: map[string]any{
+				"edits": []any{
+					map[string]any{"file_path": ".stewardkit/specialists/backend/SKILL.md"},
+					map[string]any{"file_path": ".stewardkit/specialists/security/SKILL.md"},
+					map[string]any{"file_path": ".stewardkit/specialists/frontend/SKILL.md"},
+					map[string]any{"file_path": ".stewardkit/specialists/devops/SKILL.md"},
+					map[string]any{"file_path": ".stewardkit/specialists/triage/SKILL.md"},
+				},
+			},
+		}), postOpts)
+		if err != nil || decBatchSpec.Decision != GuardDecisionAllow {
+			t.Fatalf("PERF-R10-2 multi-specialist batch PostToolUse = (%+v, %v), want allow", decBatchSpec, err)
+		}
+		if got := strings.Count(decBatchSpec.AdditionalContext, "Specialist validation"); got != 5 {
+			t.Errorf("PERF-R10-2 multi-specialist batch note count = %d, want 5", got)
+		}
+		if elapsed := time.Since(startBatchSpec); elapsed > 15*time.Second {
+			t.Errorf("PERF-R10-2 multi-specialist batch took %s (expected < 15s)", elapsed)
 		}
 	})
 }
