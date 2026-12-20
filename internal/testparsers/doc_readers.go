@@ -344,9 +344,30 @@ func containsDotDotSegment(p string) bool {
 	return false
 }
 
+func splitPSDriveTempPrefix(s string) (prefix, rest string, ok bool) {
+	const (
+		testDrive    = "testdrive:"
+		testRegistry = "testregistry:"
+	)
+	if len(s) >= len(testDrive) && strings.EqualFold(s[:len(testDrive)], testDrive) {
+		return s[:len(testDrive)], s[len(testDrive):], true
+	}
+	if len(s) >= len(testRegistry) && strings.EqualFold(s[:len(testRegistry)], testRegistry) {
+		return s[:len(testRegistry)], s[len(testRegistry):], true
+	}
+	return "", "", false
+}
+
 // cleanRefPath lexically cleans a slash-normalized path via path.Clean while
-// preserving Windows drive prefixes (e.g. "C:/").
+// preserving PowerShell temp drive prefixes (TestDrive:/TestRegistry:) and
+// Windows drive prefixes (e.g. "C:/").
 func cleanRefPath(normalized string) string {
+	if prefix, rest, ok := splitPSDriveTempPrefix(normalized); ok {
+		if rest == "" {
+			return normalized
+		}
+		return prefix + path.Clean(rest)
+	}
 	if len(normalized) >= 2 && isASCIIAlpha(normalized[0]) && normalized[1] == ':' {
 		rest := normalized[2:]
 		if rest == "" {
@@ -361,26 +382,19 @@ func pathHasEscapingDotDotFromTempOrFixture(rawLower string) bool {
 	if !strings.Contains(rawLower, "..") {
 		return false
 	}
+	isAbs := strings.HasPrefix(rawLower, "/")
 	inExempt := false
 	depth := 0
+	rootDepth := 0
+	firstIsVar := false
 	n := len(rawLower)
 	segStart := 0
-	segIdx := 0
-	seg0Empty := false
-	seg1Var := false
 	for i := 0; i <= n; i++ {
 		if i < n && rawLower[i] != '/' {
 			continue
 		}
 		seg := rawLower[segStart:i]
 		segStart = i + 1
-		if segIdx == 0 {
-			seg0Empty = seg == ""
-		} else if segIdx == 1 {
-			seg1Var = seg == "var"
-		}
-		curIdx := segIdx
-		segIdx++
 		switch seg {
 		case "", ".":
 			continue
@@ -389,6 +403,11 @@ func pathHasEscapingDotDotFromTempOrFixture(rawLower string) bool {
 				depth--
 				if depth < 0 {
 					return true
+				}
+			} else if isAbs && rootDepth > 0 {
+				rootDepth--
+				if rootDepth == 0 {
+					firstIsVar = false
 				}
 			}
 			continue
@@ -402,16 +421,20 @@ func pathHasEscapingDotDotFromTempOrFixture(rawLower string) bool {
 			depth = 0
 			continue
 		}
-		if curIdx == 1 && seg0Empty && seg == "tmp" {
+		if isAbs && rootDepth == 0 && seg == "tmp" {
 			inExempt = true
 			depth = 0
 			continue
 		}
-		if curIdx == 2 && seg0Empty && seg1Var && seg == "tmp" {
+		if isAbs && rootDepth == 1 && firstIsVar && seg == "tmp" {
 			inExempt = true
 			depth = 0
 			continue
 		}
+		if isAbs && rootDepth == 0 {
+			firstIsVar = seg == "var"
+		}
+		rootDepth++
 	}
 	return false
 }
@@ -422,8 +445,8 @@ func isSyntheticOrTempExemptPath(value string) bool {
 		return false
 	}
 	rawLower := strings.ToLower(normalized)
-	if strings.HasPrefix(rawLower, "testdrive:") || strings.HasPrefix(rawLower, "testregistry:") {
-		return !containsDotDotSegment(rawLower)
+	if _, rest, ok := splitPSDriveTempPrefix(rawLower); ok {
+		return !containsDotDotSegment(rest)
 	}
 	if pathHasEscapingDotDotFromTempOrFixture(rawLower) {
 		return false
@@ -440,12 +463,18 @@ func looksLikeTestFilePath(normalized string) bool {
 	if containsWhitespace(normalized) || strings.ContainsAny(normalized, "*?%{}<>|\"'") {
 		return false
 	}
+	checkPath := normalized
 	if colon := strings.IndexByte(normalized, ':'); colon >= 0 {
-		if !(colon == 1 && isASCIIAlpha(normalized[0]) && len(normalized) > 2 && normalized[2] == '/') {
+		if !(colon == 1 && isASCIIAlpha(normalized[0]) && len(normalized) > 2) {
 			return false
 		}
+		rest := normalized[2:]
+		if !strings.HasPrefix(rest, "/") && !strings.HasPrefix(rest, "../") && !strings.HasPrefix(rest, "./") {
+			return false
+		}
+		checkPath = rest
 	}
-	return MatchesTestPath(normalized)
+	return MatchesTestPath(checkPath)
 }
 
 func isAnchoredOrAbsSlashPath(p string) bool {
@@ -497,10 +526,19 @@ func LooksLikeDocRef(value string) bool {
 		return false
 	}
 	cleaned := cleanRefPath(normalized)
-	lower := strings.ToLower(cleaned)
-	base := cleaned
-	if slash := strings.LastIndexByte(cleaned, '/'); slash >= 0 {
-		base = cleaned[slash+1:]
+	matchPath := cleaned
+	if _, rest, ok := splitPSDriveTempPrefix(cleaned); ok {
+		matchPath = rest
+	} else if len(normalized) > 2 && isASCIIAlpha(normalized[0]) && normalized[1] == ':' {
+		rawRest := normalized[2:]
+		if strings.HasPrefix(rawRest, "/") || strings.HasPrefix(rawRest, "../") || strings.HasPrefix(rawRest, "./") || containsDotDotSegment(rawRest) {
+			matchPath = cleaned[2:]
+		}
+	}
+	lower := strings.ToLower(matchPath)
+	base := matchPath
+	if slash := strings.LastIndexByte(matchPath, '/'); slash >= 0 {
+		base = matchPath[slash+1:]
 	}
 	if DocBasenames[base] {
 		return true
@@ -512,7 +550,7 @@ func LooksLikeDocRef(value string) bool {
 	if isRepoSkillOrInstructionDocRef(lower, base) {
 		return true
 	}
-	return looksLikeTestFilePath(cleaned)
+	return looksLikeTestFilePath(matchPath)
 }
 
 // LooksLikeDocRefForFile reports whether value points to a repository Markdown

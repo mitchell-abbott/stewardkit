@@ -407,6 +407,30 @@ func TestPythonDocReaderScanning(t *testing.T) {
 		t.Fatalf("unexpected join findings: %#v", joinFindings)
 	}
 
+	// C-R4-1 + sibling defects: drive-relative TestDrive: escapes & non-canonical /tmp escapes
+	cr41Src := "" +
+		"from pathlib import Path\n\n" +
+		"def test_cr41_escapes():\n" +
+		"    open('TestDrive:../docs/intent.md').read()\n" +
+		"    open('TestDrive:../test_other.py').read()\n" +
+		"    (Path('TestDrive:..') / 'docs' / 'intent.md').read_text()\n" +
+		"    (Path('/./tmp') / '..' / 'tmp' / 'README.md').read_text()\n" +
+		"    open('TestDrive:README.md').read()\n"
+	cr41Findings := ScanPythonSourceForDocReaders(cr41Src, "tests/test_cr41.py")
+	gotCR41 := make([]string, 0, len(cr41Findings))
+	for _, f := range cr41Findings {
+		gotCR41 = append(gotCR41, f.DocRef)
+	}
+	wantCR41 := []string{
+		"TestDrive:../docs/intent.md",
+		"TestDrive:../test_other.py",
+		"TestDrive:../docs/intent.md",
+		"/./tmp/../tmp/README.md",
+	}
+	if !reflect.DeepEqual(gotCR41, wantCR41) {
+		t.Fatalf("C-R4-1 python findings mismatch:\n got: %#v\nwant: %#v", gotCR41, wantCR41)
+	}
+
 	// Syntax error in ScanPythonFileForDocReaders returns error
 	syntaxFile := cfWriteFile(t, tmp, "tests/test_syntax_err.py", "def test_broken(:\n")
 	if _, err := ScanPythonFileForDocReaders(syntaxFile, "tests/test_syntax_err.py"); err == nil {

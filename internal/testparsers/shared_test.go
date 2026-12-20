@@ -424,6 +424,28 @@ func TestLooksLikeDocRef(t *testing.T) {
 		"testdata/../testdata/README.md",
 		"__fixtures__/../foo.spec.ts",
 		"TestDrive:/../README.md",
+		// C-R4-1 + sibling defects: drive-relative TestDrive:/TestRegistry:, C:../, and non-canonical /tmp escapes.
+		"TestDrive:../docs/intent.md",
+		`TestDrive:..\README.md`,
+		"TestRegistry:../README.md",
+		"TestDrive:../Other.Tests.ps1",
+		"TestDrive:/../Other.Tests.ps1",
+		"TestRegistry:../foo_test.go",
+		"TestDrive:sub/../README.md",
+		"C:../foo_test.go",
+		"C:./foo_test.go",
+		"C:./README.md",
+		"C:sub/../foo_test.go",
+		"C:sub/../README.md",
+		"C:./docs/intent.md",
+		"C:./skills/steward-sweep/SKILL.md",
+		"TestDrive:///../Other.Tests.ps1",
+		"C:/../tmp/../README.md",
+		"//tmp/../tmp/README.md",
+		"/./tmp/../tmp/README.md",
+		"/var//tmp/../var/tmp/README.md",
+		"/var/./tmp/../tmp/README.md",
+		"/foo/../tmp/../tmp/README.md",
 	}
 	for _, p := range positives {
 		if !LooksLikeDocRef(p) {
@@ -443,6 +465,12 @@ func TestLooksLikeDocRef(t *testing.T) {
 		"/var/tmp/docs/intent.md",
 		"TestDrive:/README.md",
 		"TestRegistry:/docs/a.md",
+		"TestDrive:README.md",
+		"TestRegistry:docs/a.md",
+		"TestDrive:foo..bar/README.md",
+		"/var/tmp/sub/../README.md",
+		"../testdata/README.md",
+		"x:foo_test.go",
 		"notes.md",
 		"fixture/sample.md",
 		"docs/config.toml",
@@ -460,6 +488,9 @@ func TestLooksLikeDocRef(t *testing.T) {
 		if LooksLikeDocRef(n) {
 			t.Errorf("LooksLikeDocRef(%q) = true, want false", n)
 		}
+	}
+	if isSyntheticOrTempExemptPath("TestDrive:..") {
+		t.Errorf("isSyntheticOrTempExemptPath(%q) = true, want false", "TestDrive:..")
 	}
 
 	// Self-read vs sibling-read disambiguation via LooksLikeDocRefForFile.
@@ -1803,6 +1834,48 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 				rel:        "tests/S.Tests.ps1",
 				src:        "Get-Content TestDrive:/../docs/intent.md\n",
 				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "ps_testdrive_drive_relative_docs",
+				lang:       "PowerShell",
+				rel:        "tests/S.Tests.ps1",
+				src:        "Get-Content TestDrive:../docs/intent.md\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "ps_testdrive_drive_relative_backslash_readme",
+				lang:       "PowerShell",
+				rel:        "tests/S.Tests.ps1",
+				src:        "Get-Content \"TestDrive:..\\README.md\"\n",
+				wantSubstr: "README.md",
+			},
+			{
+				name:       "ps_testdrive_drive_relative_other_test",
+				lang:       "PowerShell",
+				rel:        "tests/S.Tests.ps1",
+				src:        "Get-Content TestDrive:../Other.Tests.ps1\n",
+				wantSubstr: "Other.Tests.ps1",
+			},
+			{
+				name:       "ps_testdrive_drive_relative_same_basename_not_self",
+				lang:       "PowerShell",
+				rel:        "tests/S.Tests.ps1",
+				src:        "Get-Content TestDrive:../S.Tests.ps1\n",
+				wantSubstr: "S.Tests.ps1",
+			},
+			{
+				name:       "ps_testregistry_drive_relative_readme",
+				lang:       "PowerShell",
+				rel:        "tests/S.Tests.ps1",
+				src:        "Get-Content TestRegistry:../README.md\n",
+				wantSubstr: "README.md",
+			},
+			{
+				name:        "safe_ps_testdrive_drive_relative_readme",
+				lang:        "PowerShell",
+				rel:         "tests/S.Tests.ps1",
+				src:         "Get-Content TestDrive:README.md\n",
+				wantNoMatch: true,
 			},
 			// W4B-R3-1 Vector 3: JS/TS & Ruby interpolation traversal
 			{
