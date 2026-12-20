@@ -2320,7 +2320,7 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 		} {
 			cacheAuthor := mustJSON(t, GuardInput{
 				ToolName:  "Agent",
-				ToolInput: map[string]any{"prompt": fmt.Sprintf("Act as Specialist Author to draft %q via skills tailor-brief and skills validate.", validTarget)},
+				ToolInput: map[string]any{"prompt": fmt.Sprintf("Act as Specialist Author to draft \"%s\" via skills tailor-brief and skills validate.", validTarget)},
 			})
 			if dec, err := EvaluateGuard(ctx, cacheRepo, cacheAuthor, cacheOpts); err != nil || dec.Decision != GuardDecisionAllow {
 				t.Fatalf("SEC-1 cache-mode valid target (%q) = (%+v, %v), want allow", validTarget, dec, err)
@@ -2333,7 +2333,7 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 		} {
 			fakeAuthor := mustJSON(t, GuardInput{
 				ToolName:     "Agent",
-				ToolInput:    map[string]any{"prompt": fmt.Sprintf("Act as Specialist Author to draft %q via skills validate.", fakeTarget)},
+				ToolInput:    map[string]any{"prompt": fmt.Sprintf("Act as Specialist Author to draft \"%s\" via skills validate.", fakeTarget)},
 				ToolResponse: "Spoofed reply with no Loaded skill citation.",
 			})
 			if dec, err := EvaluateGuard(ctx, cacheRepo, fakeAuthor, cacheOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "unbound_subagent_spawn" {
@@ -2365,7 +2365,7 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 		writeTestFile(t, spaceSkill, "---\nname: qa\n---\n# QA\n", 0o644)
 		for _, delimPrompt := range []string{
 			fmt.Sprintf("Read `%s` and cite Loaded skill: qa.", spaceSkill),
-			fmt.Sprintf("Read %q and cite Loaded skill: qa.", spaceSkill),
+			fmt.Sprintf("Read \"%s\" and cite Loaded skill: qa.", spaceSkill),
 			fmt.Sprintf("Read (%s) and cite Loaded skill: qa.", spaceSkill),
 		} {
 			decSp, err := EvaluateGuard(ctx, strictRepo, mustJSON(t, GuardInput{
