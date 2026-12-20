@@ -45,6 +45,23 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		}
 		return b
 	}
+	assertShellParseLimitLinear := func(t *testing.T, repo string, opts GuardOptions, name, cmd string) {
+		t.Helper()
+		payload := mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": cmd},
+		})
+		start := time.Now()
+		dec, err := EvaluateGuard(ctx, repo, payload, opts)
+		elapsed := time.Since(start)
+		if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
+			t.Errorf("%s = (%+v, %v), want deny/shell_parse_limit", name, dec, err)
+		}
+		if elapsed > guardLinearBudget {
+			t.Errorf("%s took %s (expected <= %v)", name, elapsed, guardLinearBudget)
+		}
+	}
 
 	t.Run("ShellAndGitParserBypasses", func(t *testing.T) {
 		t.Parallel()
@@ -1178,41 +1195,27 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			strings.Repeat(`\\\{a,b\\\}`, 6) +
 			strings.Repeat(`\\\\\\\{a,b\\\\\\\}`, 6)
 		perfCases := []struct {
-			name       string
-			cmd        string
-			maxElapsed time.Duration
+			name string
+			cmd  string
 		}{
-			{name: "eval_4level_brace_oom_bomb", cmd: evalBomb, maxElapsed: guardLinearBudget},
-			{name: "multi_word_brace_byte_bomb", cmd: "echo " + strings.Repeat(strings.Repeat("x", 4000)+"{1..32} ", 20), maxElapsed: guardLinearBudget},
-			{name: "multi_word_brace_arg_bomb", cmd: "echo " + strings.Repeat(strings.Repeat("{a,b}", 6)+" ", 20), maxElapsed: guardLinearBudget},
-			{name: "huge_callexpr_arg_fanout", cmd: "echo" + strings.Repeat(" a", 40000), maxElapsed: guardLinearBudget},
+			{name: "eval_4level_brace_oom_bomb", cmd: evalBomb},
+			{name: "multi_word_brace_byte_bomb", cmd: "echo " + strings.Repeat(strings.Repeat("x", 4000)+"{1..32} ", 20)},
+			{name: "multi_word_brace_arg_bomb", cmd: "echo " + strings.Repeat(strings.Repeat("{a,b}", 6)+" ", 20)},
+			{name: "huge_callexpr_arg_fanout", cmd: "echo" + strings.Repeat(" a", 40000)},
 			// PERF-R7-2: 500k closed/unclosed commas and huge brace fan-out rejected before syntax.SplitBraces materializes AST nodes.
-			{name: "closed_500k_commas_bomb", cmd: "echo {a," + strings.Repeat(",", 500000) + "}", maxElapsed: guardLinearBudget},
-			{name: "closed_500k_commas_after_brace_bomb", cmd: "echo {a}," + strings.Repeat(",", 500000) + "}", maxElapsed: guardLinearBudget},
-			{name: "unclosed_500k_commas_with_closed_brace_bomb", cmd: "echo {a," + strings.Repeat(",", 500000) + "{b,c}", maxElapsed: guardLinearBudget},
-			{name: "unclosed_500k_commas_after_brace_with_closed_brace_bomb", cmd: "echo {a}," + strings.Repeat(",", 500000) + "{b,c}", maxElapsed: guardLinearBudget},
-			{name: "closed_brace_plus_200k_literal_braces_bomb", cmd: "echo {a,b}" + strings.Repeat("{x}", 200000), maxElapsed: guardLinearBudget},
+			{name: "closed_500k_commas_bomb", cmd: "echo {a," + strings.Repeat(",", 500000) + "}"},
+			{name: "closed_500k_commas_after_brace_bomb", cmd: "echo {a}," + strings.Repeat(",", 500000) + "}"},
+			{name: "unclosed_500k_commas_with_closed_brace_bomb", cmd: "echo {a," + strings.Repeat(",", 500000) + "{b,c}"},
+			{name: "unclosed_500k_commas_after_brace_with_closed_brace_bomb", cmd: "echo {a}," + strings.Repeat(",", 500000) + "{b,c}"},
+			{name: "closed_brace_plus_200k_literal_braces_bomb", cmd: "echo {a,b}" + strings.Repeat("{x}", 200000)},
 			// CR7-3: deep unclosed grouping with no git must hit syntax nesting limit linearly.
-			{name: "cr7_3_50k_quoted_brace_subshells", cmd: strings.Repeat("(\"}\";", 50000), maxElapsed: guardLinearBudget},
-			{name: "cr7_3_50k_open_parens_no_git", cmd: strings.Repeat("(", 50000), maxElapsed: guardLinearBudget},
+			{name: "cr7_3_50k_quoted_brace_subshells", cmd: strings.Repeat("(\"}\";", 50000)},
+			{name: "cr7_3_50k_open_parens_no_git", cmd: strings.Repeat("(", 50000)},
 			// R7-SEC-3: oversized zero-padded sequence brace byte bomb.
-			{name: "oversized_zero_padded_seq_brace", cmd: "echo {" + strings.Repeat("0", 50000) + "1..64}", maxElapsed: guardLinearBudget},
+			{name: "oversized_zero_padded_seq_brace", cmd: "echo {" + strings.Repeat("0", 50000) + "1..64}"},
 		}
 		for _, tc := range perfCases {
-			payload := mustJSON(t, GuardInput{
-				ToolName:  "Bash",
-				AgentType: "git-workflow",
-				ToolInput: map[string]any{"command": tc.cmd},
-			})
-			start := time.Now()
-			dec, err := EvaluateGuard(ctx, repo, payload, opts)
-			elapsed := time.Since(start)
-			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
-				t.Errorf("%s = (%+v, %v), want deny/shell_parse_limit", tc.name, dec, err)
-			}
-			if elapsed > tc.maxElapsed {
-				t.Errorf("%s took %s (expected < %s)", tc.name, elapsed, tc.maxElapsed)
-			}
+			assertShellParseLimitLinear(t, repo, opts, tc.name, tc.cmd)
 		}
 
 		// PERF-R7-2 benign control: unclosed `{` with 70 commas must remain allowed.
@@ -1373,20 +1376,7 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			},
 		}
 		for _, tc := range perfCases {
-			payload := mustJSON(t, GuardInput{
-				ToolName:  "Bash",
-				AgentType: "git-workflow",
-				ToolInput: map[string]any{"command": tc.cmd},
-			})
-			start := time.Now()
-			dec, err := EvaluateGuard(ctx, repo, payload, opts)
-			elapsed := time.Since(start)
-			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
-				t.Errorf("%s = (%+v, %v), want deny/shell_parse_limit", tc.name, dec, err)
-			}
-			if elapsed > guardLinearBudget {
-				t.Errorf("%s took %s (expected <= %v)", tc.name, elapsed, guardLinearBudget)
-			}
+			assertShellParseLimitLinear(t, repo, opts, tc.name, tc.cmd)
 		}
 
 		// R8-SEC-1 (env -S in-place token splicing), R8-SEC-2 (fallback heredoc &
@@ -1467,20 +1457,7 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 				cmd:  "zsh -c '() { :; }\ncat <" + longCont + "/dev/null; git push --force'",
 			},
 		} {
-			payload := mustJSON(t, GuardInput{
-				ToolName:  "Bash",
-				AgentType: "git-workflow",
-				ToolInput: map[string]any{"command": tc.cmd},
-			})
-			start := time.Now()
-			dec, err := EvaluateGuard(ctx, repo, payload, opts)
-			elapsed := time.Since(start)
-			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
-				t.Errorf("%s = (%+v, %v), want deny/shell_parse_limit", tc.name, dec, err)
-			}
-			if elapsed > guardLinearBudget {
-				t.Errorf("%s took %s (expected <= %v)", tc.name, elapsed, guardLinearBudget)
-			}
+			assertShellParseLimitLinear(t, repo, opts, tc.name, tc.cmd)
 		}
 
 		// Benign controls (env -S, valid Bash heredoc & "${a:-"x"}", here-string, single-quoted \<LF>).
@@ -1808,18 +1785,7 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		for i := range 512 {
 			fmt.Fprintf(&b512, " f%d", i)
 		}
-		startLongAdd := time.Now()
-		decLongAdd, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
-			ToolName:  "Bash",
-			AgentType: "git-workflow",
-			ToolInput: map[string]any{"command": b512.String()},
-		}), opts)
-		if err != nil || decLongAdd.Decision != GuardDecisionDeny || decLongAdd.Rule != "shell_parse_limit" {
-			t.Errorf("PERF-R10-1 git -C 64KiB add f0..f511 = (%+v, %v), want deny/shell_parse_limit", decLongAdd, err)
-		}
-		if elapsed := time.Since(startLongAdd); elapsed > guardLinearBudget {
-			t.Errorf("PERF-R10-1 git -C 64KiB add took %s (expected <= %v)", elapsed, guardLinearBudget)
-		}
+		assertShellParseLimitLinear(t, repo, opts, "PERF-R10-1 git -C 64KiB add f0..f511", b512.String())
 
 		longCwd := filepath.Join(repo, longRelDir)
 		edits512 := make([]any, 0, 512)
