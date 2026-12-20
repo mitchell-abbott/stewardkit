@@ -336,13 +336,14 @@ func FormatCompactReminderOutput(out CompactReminderOutput, format string) ([]by
 	}
 	red := out.RedactedCopy()
 	msg := strings.TrimSpace(red.ReminderMarkdown)
+	emptyOrExcluded := red.Mode == config.ModeExcluded || msg == ""
 
 	switch norm {
 	case HookFormatAntigravity:
 		return FormatAntigravityCompactOutput(&red)
 
 	case HookFormatGemini:
-		if red.Mode == config.ModeExcluded || msg == "" {
+		if emptyOrExcluded {
 			return []byte("{}"), nil
 		}
 		ev := red.Event
@@ -359,8 +360,8 @@ func FormatCompactReminderOutput(out CompactReminderOutput, format string) ([]by
 			},
 		})
 
-	case HookFormatCopilot:
-		if red.Mode == config.ModeExcluded || msg == "" {
+	case HookFormatCopilot, HookFormatWindsurf:
+		if emptyOrExcluded {
 			return []byte("{}"), nil
 		}
 		return prescreens.MarshalJSONNoEscape(map[string]any{
@@ -368,7 +369,7 @@ func FormatCompactReminderOutput(out CompactReminderOutput, format string) ([]by
 		})
 
 	case HookFormatHermes:
-		if red.Mode == config.ModeExcluded || msg == "" {
+		if emptyOrExcluded {
 			return []byte("{}"), nil
 		}
 		return prescreens.MarshalJSONNoEscape(map[string]any{
@@ -377,23 +378,15 @@ func FormatCompactReminderOutput(out CompactReminderOutput, format string) ([]by
 		})
 
 	case HookFormatCursor:
-		if red.Mode == config.ModeExcluded || msg == "" {
+		if emptyOrExcluded {
 			return []byte("{}"), nil
 		}
 		return prescreens.MarshalJSONNoEscape(map[string]any{
 			"additional_context": msg,
 		})
 
-	case HookFormatWindsurf:
-		if red.Mode == config.ModeExcluded || msg == "" {
-			return []byte("{}"), nil
-		}
-		return prescreens.MarshalJSONNoEscape(map[string]any{
-			"additionalContext": msg,
-		})
-
 	case HookFormatCline:
-		if red.Mode == config.ModeExcluded || msg == "" {
+		if emptyOrExcluded {
 			return prescreens.MarshalJSONNoEscape(map[string]any{
 				"cancel": false,
 			})

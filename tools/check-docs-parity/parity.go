@@ -719,74 +719,53 @@ func runHarnessesAndBlueprintsCheck(reader *repoReader) CheckSummary {
 	violations := make([]Violation, 0)
 	checked := 3*len(specs) + 2*len(domains)
 
-	if readme, ok := reader.readFileOrViolation(checkHarnessesBlueprints, fileREADME, &violations); ok {
-		readmeSpans := extractCodeSpanSet(readme)
+	docTargets := []struct {
+		path         string
+		checkDomains bool
+	}{
+		{fileREADME, false},
+		{fileHowItWorksDoc, true},
+		{fileConfigDoc, true},
+	}
+
+	for _, target := range docTargets {
+		docText, ok := reader.readFileOrViolation(checkHarnessesBlueprints, target.path, &violations)
+		if !ok {
+			continue
+		}
+		spans := extractCodeSpanSet(docText)
 		for _, spec := range specs {
-			if !docMentionsHarness(readme, readmeSpans, spec) {
+			if !docMentionsHarness(docText, spans, spec) {
 				violations = append(violations, Violation{
 					Check:   checkHarnessesBlueprints,
-					File:    fileREADME,
+					File:    target.path,
 					Symbol:  spec.ID,
-					Message: fmt.Sprintf("harness `%s` (%s) is not documented in %s", spec.ID, spec.DisplayName, fileREADME),
+					Message: fmt.Sprintf("harness `%s` (%s) is not documented in %s", spec.ID, spec.DisplayName, target.path),
 				})
 			}
 		}
-	}
-
-	if howItWorks, ok := reader.readFileOrViolation(checkHarnessesBlueprints, fileHowItWorksDoc, &violations); ok {
-		howSpans := extractCodeSpanSet(howItWorks)
-		for _, spec := range specs {
-			if !docMentionsHarness(howItWorks, howSpans, spec) {
-				violations = append(violations, Violation{
-					Check:   checkHarnessesBlueprints,
-					File:    fileHowItWorksDoc,
-					Symbol:  spec.ID,
-					Message: fmt.Sprintf("harness `%s` (%s) is not documented in %s", spec.ID, spec.DisplayName, fileHowItWorksDoc),
-				})
-			}
+		if !target.checkDomains {
+			continue
 		}
 		for _, dom := range domains {
-			if !howSpans[dom] {
+			if !spans[dom] {
 				violations = append(violations, Violation{
 					Check:   checkHarnessesBlueprints,
-					File:    fileHowItWorksDoc,
+					File:    target.path,
 					Symbol:  dom,
-					Message: fmt.Sprintf("canonical specialist blueprint domain `%s` is not documented in %s", dom, fileHowItWorksDoc),
+					Message: fmt.Sprintf("canonical specialist blueprint domain `%s` is not documented in %s", dom, target.path),
 				})
 			}
 		}
 	}
 
-	if cfgDoc, ok := reader.readFileOrViolation(checkHarnessesBlueprints, fileConfigDoc, &violations); ok {
-		cfgSpans := extractCodeSpanSet(cfgDoc)
-		for _, spec := range specs {
-			if !docMentionsHarness(cfgDoc, cfgSpans, spec) {
-				violations = append(violations, Violation{
-					Check:   checkHarnessesBlueprints,
-					File:    fileConfigDoc,
-					Symbol:  spec.ID,
-					Message: fmt.Sprintf("harness `%s` (%s) is not documented in %s", spec.ID, spec.DisplayName, fileConfigDoc),
-				})
-			}
-		}
-		for _, dom := range domains {
-			if !cfgSpans[dom] {
-				violations = append(violations, Violation{
-					Check:   checkHarnessesBlueprints,
-					File:    fileConfigDoc,
-					Symbol:  dom,
-					Message: fmt.Sprintf("canonical specialist blueprint domain `%s` is not documented in %s", dom, fileConfigDoc),
-				})
-			}
-		}
-	}
-
-	return CheckSummary{
+	res := CheckSummary{
 		Name:       checkHarnessesBlueprints,
 		OK:         len(violations) == 0,
 		Checked:    checked,
 		Violations: violations,
 	}
+	return res
 }
 
 // ============================================================================

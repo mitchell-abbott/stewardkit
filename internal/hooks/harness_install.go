@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -27,6 +28,7 @@ const (
 	antigravityPreToolUseCommand  = "stewardkit hooks guard --event PreToolUse --format antigravity"
 	antigravitySessionStartCmd    = "stewardkit hooks compact-reminder --event SessionStart --format antigravity"
 	antigravityStopCommand        = "stewardkit hooks guard --event Stop --format antigravity"
+	maxHermesYAMLNodeDepth        = 64
 )
 
 type claudeCanonicalEventSpec struct {
@@ -57,6 +59,14 @@ type hermesCanonicalEventSpec struct {
 	command    string
 	failClosed bool
 	timeout    int
+}
+
+type jsonMapEventSpec struct {
+	event      string
+	command    string
+	hasSpec    func(existing []any) bool
+	stripOwned func(existing []any) []any
+	buildEntry func() map[string]any
 }
 
 var canonicalClaudeEvents = []claudeCanonicalEventSpec{
@@ -441,6 +451,177 @@ func (t resolvedHarnessTarget) expectedPath() string {
 	return filepath.Join(parts...)
 }
 
+func splitRelSegmentsOS(rel string) []string {
+	if rel == "" || rel == "." {
+		return nil
+	}
+	if runtime.GOOS == "windows" {
+		return fsutil.SplitRawSegments(rel)
+	}
+	return fsutil.SplitRawSegmentsOS(rel)
+}
+
+func rawTrailingSepOrDotLeaf(raw, platform string) bool {
+	if raw == "" || raw == "~" {
+		return true
+	}
+	win := isWinPlatform(platform) || runtime.GOOS == "windows"
+	if strings.HasSuffix(raw, "/") || (win && strings.HasSuffix(raw, `\`)) {
+		return true
+	}
+	idx := strings.LastIndexByte(raw, '/')
+	if win {
+		if bIdx := strings.LastIndexByte(raw, '\\'); bIdx > idx {
+			idx = bIdx
+		}
+	}
+	leaf := raw[idx+1:]
+	return leaf == "" || leaf == "." || leaf == ".."
+}
+
+func resolveHomeBaseForOptions(opts HarnessHookOptions) (rawHome, resolvedHome string, err error) {
+	rawHome = strings.TrimSpace(opts.HomeDir)
+	if rawHome == "" {
+		rawHome, err = os.UserHomeDir()
+		if err != nil {
+			return "", "", wrapHooksError(err, "unable to determine user home directory: %s", prescreens.RedactSecretsInText(err.Error()))
+		}
+	}
+	expandedHome, err := config.ExpandUser(rawHome)
+	if err != nil {
+		return "", "", wrapHooksError(err, "unable to expand home directory: %s", prescreens.RedactSecretsInText(err.Error()))
+	}
+	resolvedHome, err = fsutil.ValidateDirPathNoSymlinkLeaf(expandedHome)
+	if err != nil {
+		return "", "", wrapHooksError(err, "invalid home directory %q: %s", prescreens.RedactSecretsInText(rawHome), prescreens.RedactSecretsInText(err.Error()))
+	}
+	absHome, absErr := filepath.Abs(expandedHome)
+	if absErr == nil {
+		rawHome = filepath.Clean(absHome)
+	} else {
+		rawHome = filepath.Clean(expandedHome)
+	}
+	return rawHome, resolvedHome, nil
+}
+
+func resolveRepoBaseForOptions(repoRoot string) (rawRepo, resolvedRepo string, err error) {
+	expandedRepo, err := config.ExpandUser(repoRoot)
+	if err != nil {
+		return "", "", wrapHooksError(err, "unable to expand repository root: %s", prescreens.RedactSecretsInText(err.Error()))
+	}
+	resolvedRepo, err = fsutil.ValidateDirPathNoSymlinkLeaf(expandedRepo)
+	if err != nil {
+		return "", "", wrapHooksError(err, "invalid repository root %q: %s", prescreens.RedactSecretsInText(repoRoot), prescreens.RedactSecretsInText(err.Error()))
+	}
+	absRepo, absErr := filepath.Abs(expandedRepo)
+	if absErr == nil {
+		rawRepo = filepath.Clean(absRepo)
+	} else {
+		rawRepo = filepath.Clean(expandedRepo)
+	}
+	return rawRepo, resolvedRepo, nil
+}
+
+func resolveHarnessSettingsBase(repoRoot string, opts HarnessHookOptions) (baseDir string, dirPerm, filePerm os.FileMode, err error) {
+	if opts.UserLevel {
+		_, resolvedHome, herr := resolveHomeBaseForOptions(opts)
+		if herr != nil {
+			return "", 0, 0, herr
+		}
+		return resolvedHome, 0o700, 0o600, nil
+	}
+	_, resolvedRepo, rerr := resolveRepoBaseForOptions(repoRoot)
+	if rerr != nil {
+		return "", 0, 0, rerr
+	}
+	return resolvedRepo, 0o755, 0o644, nil
+}
+
+func expandCustomSettingsTilde(raw string, opts HarnessHookOptions) (expanded, resolvedHome string, usedTilde bool, err error) {
+	if raw != "~" && !strings.HasPrefix(raw, "~/") && !strings.HasPrefix(raw, `~\`) {
+		return raw, "", false, nil
+	}
+	_, resolvedHome, err = resolveHomeBaseForOptions(opts)
+	if err != nil {
+		return "", "", true, err
+	}
+	if raw == "~" {
+		return resolvedHome, resolvedHome, true, nil
+	}
+	return fsutil.JoinPreservingRaw(resolvedHome, raw[2:]), resolvedHome, true, nil
+}
+
+func lexicalRelIfInside(anchor, candidate string) (string, bool) {
+	ca := filepath.Clean(anchor)
+	cc := filepath.Clean(candidate)
+	if !fsutil.IsWithinRoot(ca, cc) {
+		return "", false
+	}
+	rel, err := filepath.Rel(ca, cc)
+	if err != nil {
+		return "", false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return rel, true
+}
+
+func buildAnchoredTargetInRoot(
+	rootBase string,
+	rawRelPath string,
+	isScript bool,
+	dirPerm, filePerm os.FileMode,
+	displayCustomPath string,
+) (resolvedHarnessTarget, error) {
+	joined := rootBase
+	if rawRelPath != "" && rawRelPath != "." {
+		joined = fsutil.JoinPreservingRaw(rootBase, rawRelPath)
+	}
+	if err := fsutil.CheckSymlinksBeforeDotDot(joined); err != nil {
+		return resolvedHarnessTarget{}, wrapHooksError(err, "invalid settings path %q: %s", prescreens.RedactSecretsInText(displayCustomPath), prescreens.RedactSecretsInText(err.Error()))
+	}
+	contained, err := fsutil.EnsureContained(rootBase, joined)
+	if err != nil {
+		return resolvedHarnessTarget{}, wrapHooksError(err, "settings path %q escapes containment or traverses symlink: %s", prescreens.RedactSecretsInText(displayCustomPath), prescreens.RedactSecretsInText(err.Error()))
+	}
+	rel, err := filepath.Rel(rootBase, contained)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return resolvedHarnessTarget{}, newHooksError("settings path %q escapes root directory", prescreens.RedactSecretsInText(displayCustomPath))
+	}
+	segs := splitRelSegmentsOS(rel)
+	if isScript {
+		return resolvedHarnessTarget{
+			baseDir:  rootBase,
+			segments: segs,
+			dirPerm:  dirPerm,
+			filePerm: dirPerm,
+		}, nil
+	}
+	if len(segs) == 0 {
+		return resolvedHarnessTarget{}, newHooksError("invalid settings file path %q", prescreens.RedactSecretsInText(displayCustomPath))
+	}
+	fileName := segs[len(segs)-1]
+	if fileName == "" || fileName == "." || fileName == ".." {
+		return resolvedHarnessTarget{}, newHooksError("invalid settings file path %q", prescreens.RedactSecretsInText(displayCustomPath))
+	}
+	return resolvedHarnessTarget{
+		baseDir:  rootBase,
+		segments: segs[:len(segs)-1],
+		fileName: fileName,
+		dirPerm:  dirPerm,
+		filePerm: filePerm,
+	}, nil
+}
+
+func isDarwinCanonicalTopSymlink(p string) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	c := filepath.Clean(p)
+	return c == "/var" || c == "/tmp" || c == "/etc"
+}
+
 func splitExistingRootAndSegments(rawDir string) (baseDir string, segments []string, err error) {
 	if strings.ContainsRune(rawDir, 0) {
 		return "", nil, newHooksError("invalid path containing NUL byte")
@@ -456,64 +637,51 @@ func splitExistingRootAndSegments(rawDir string) (baseDir string, segments []str
 	if err != nil {
 		return "", nil, wrapHooksError(err, "unable to resolve directory %q: %s", prescreens.RedactSecretsInText(rawDir), prescreens.RedactSecretsInText(err.Error()))
 	}
+	cleaned := filepath.Clean(absDir)
 
-	var tail []string
-	cur := filepath.Clean(absDir)
-	for {
+	// Anchor inside os.TempDir() when applicable so macOS /var -> /private/var
+	// stays allowed while EVERY segment inside TempDir is verified by os.Root.
+	if rawTmp := strings.TrimSpace(os.TempDir()); rawTmp != "" {
+		cleanTmp := filepath.Clean(rawTmp)
+		if resolvedTmp, rerr := fsutil.ResolveDirStrictCycles(cleanTmp); rerr == nil {
+			if rel, inside := lexicalRelIfInside(resolvedTmp, cleaned); inside {
+				return resolvedTmp, splitRelSegmentsOS(rel), nil
+			}
+			if rel, inside := lexicalRelIfInside(cleanTmp, cleaned); inside {
+				return resolvedTmp, splitRelSegmentsOS(rel), nil
+			}
+		}
+	}
+
+	anchor, missing, err := splitDirCreationAnchor(cleaned)
+	if err != nil {
+		return "", nil, err
+	}
+	// Verify every ancestor component of anchor down from filesystem root has
+	// no intermediate symlinks (permitting macOS's canonical /var, /tmp, /etc).
+	cur := anchor
+	for !fsutil.IsFilesystemRoot(cur) {
 		info, lerr := os.Lstat(cur)
-		if lerr == nil {
-			if fsutil.IsInfoSymlinkOrJunction(info) || !info.IsDir() {
-				return "", nil, newHooksError("path %q is a symlink or non-directory", prescreens.RedactSecretsInText(cur))
+		if lerr != nil {
+			return "", nil, wrapHooksError(lerr, "unable to inspect directory %q: %s", prescreens.RedactSecretsInText(cur), prescreens.RedactSecretsInText(lerr.Error()))
+		}
+		if fsutil.IsInfoSymlinkOrJunction(info) {
+			if isDarwinCanonicalTopSymlink(cur) {
+				break
 			}
-			validated, verr := fsutil.ValidateDirPathNoSymlinkLeaf(cur)
-			if verr != nil {
-				return "", nil, wrapHooksError(verr, "invalid directory %q: %s", prescreens.RedactSecretsInText(cur), prescreens.RedactSecretsInText(verr.Error()))
-			}
-			slices.Reverse(tail)
-			return validated, tail, nil
+			return "", nil, newHooksError("refusing symlink or junction directory %q", prescreens.RedactSecretsInText(cur))
 		}
-		if !errors.Is(lerr, os.ErrNotExist) {
-			return "", nil, wrapHooksError(lerr, "unable to stat %q: %s", prescreens.RedactSecretsInText(cur), prescreens.RedactSecretsInText(lerr.Error()))
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
 		}
-		parent := fsutil.RawParentDirOS(cur)
-		if parent == "" || parent == cur {
-			return "", nil, newHooksError("no existing ancestor directory found for %q", prescreens.RedactSecretsInText(rawDir))
-		}
-		tail = append(tail, filepath.Base(cur))
 		cur = parent
 	}
-}
-
-func resolveHarnessSettingsBase(repoRoot string, opts HarnessHookOptions) (baseDir string, dirPerm, filePerm os.FileMode, err error) {
-	if opts.UserLevel {
-		rawHome := strings.TrimSpace(opts.HomeDir)
-		if rawHome == "" {
-			var herr error
-			rawHome, herr = os.UserHomeDir()
-			if herr != nil {
-				return "", 0, 0, wrapHooksError(herr, "unable to determine user home directory: %s", prescreens.RedactSecretsInText(herr.Error()))
-			}
-		}
-		expandedHome, err := config.ExpandUser(rawHome)
-		if err != nil {
-			return "", 0, 0, wrapHooksError(err, "unable to expand home directory: %s", prescreens.RedactSecretsInText(err.Error()))
-		}
-		resolvedHome, err := fsutil.ValidateDirPathNoSymlinkLeaf(expandedHome)
-		if err != nil {
-			return "", 0, 0, wrapHooksError(err, "invalid home directory %q: %s", prescreens.RedactSecretsInText(rawHome), prescreens.RedactSecretsInText(err.Error()))
-		}
-		return resolvedHome, 0o700, 0o600, nil
+	validated, verr := fsutil.ValidateDirPathNoSymlinkLeaf(anchor)
+	if verr != nil {
+		return "", nil, wrapHooksError(verr, "invalid directory %q: %s", prescreens.RedactSecretsInText(anchor), prescreens.RedactSecretsInText(verr.Error()))
 	}
-
-	expandedRepo, err := config.ExpandUser(repoRoot)
-	if err != nil {
-		return "", 0, 0, wrapHooksError(err, "unable to expand repository root: %s", prescreens.RedactSecretsInText(err.Error()))
-	}
-	resolvedRepo, err := fsutil.ValidateDirPathNoSymlinkLeaf(expandedRepo)
-	if err != nil {
-		return "", 0, 0, wrapHooksError(err, "invalid repository root %q: %s", prescreens.RedactSecretsInText(repoRoot), prescreens.RedactSecretsInText(err.Error()))
-	}
-	return resolvedRepo, 0o755, 0o644, nil
+	return validated, missing, nil
 }
 
 func resolveHermesHomeOverride(homeResolved string, opts HarnessHookOptions) string {
@@ -535,79 +703,136 @@ func resolveHermesHomeOverride(homeResolved string, opts HarnessHookOptions) str
 		return ""
 	}
 	if ambient && strings.TrimSpace(opts.HomeDir) != "" {
-		// Mirror harnesses.ResolveSpecPaths custom-home containment rule so
-		// sandboxed --home calls never escape into the host user's HERMES_HOME.
+		// Fail closed by default: only honor ambient HERMES_HOME under a custom
+		// --home if HOME resolves to the exact same directory OR HERMES_HOME is
+		// strictly contained within homeResolved.
+		sameHome := false
 		if realHome, herr := os.UserHomeDir(); herr == nil && realHome != "" {
 			if resolvedReal, rerr := fsutil.ResolveDirStrictCycles(realHome); rerr == nil {
-				sameHome := filepath.Clean(resolvedReal) == filepath.Clean(homeResolved)
 				if runtime.GOOS == "windows" {
 					sameHome = strings.EqualFold(filepath.Clean(resolvedReal), filepath.Clean(homeResolved))
+				} else {
+					sameHome = filepath.Clean(resolvedReal) == filepath.Clean(homeResolved)
 				}
-				if !sameHome {
-					resolvedCand, cerr := fsutil.ResolveDirStrictCycles(raw)
-					if cerr != nil || !fsutil.IsWithinRoot(homeResolved, resolvedCand) {
-						return ""
-					}
-				}
+			}
+		}
+		if !sameHome {
+			resolvedCand, cerr := fsutil.ResolveDirStrictCycles(raw)
+			if cerr != nil || !fsutil.IsWithinRoot(homeResolved, resolvedCand) {
+				return ""
 			}
 		}
 	}
 	return raw
 }
 
-func resolveHarnessTarget(capEntry HarnessHookCapability, repoRoot string, opts HarnessHookOptions) (resolvedHarnessTarget, error) {
-	customPath := strings.TrimSpace(opts.SettingsPath)
-	if customPath != "" {
-		if strings.ContainsRune(customPath, 0) {
-			return resolvedHarnessTarget{}, newHooksError("invalid custom settings path containing NUL byte")
-		}
-		expanded, err := config.ExpandUser(customPath)
-		if err != nil {
-			return resolvedHarnessTarget{}, wrapHooksError(err, "unable to expand settings path %q: %s", prescreens.RedactSecretsInText(customPath), prescreens.RedactSecretsInText(err.Error()))
-		}
-		if err := fsutil.CheckSymlinksBeforeDotDot(expanded); err != nil {
-			return resolvedHarnessTarget{}, wrapHooksError(err, "invalid settings path %q: %s", prescreens.RedactSecretsInText(customPath), prescreens.RedactSecretsInText(err.Error()))
-		}
-		if !filepath.IsAbs(expanded) && strings.TrimSpace(repoRoot) != "" {
-			expanded = filepath.Join(repoRoot, expanded)
-		}
-		dirPerm, filePerm := os.FileMode(0o755), os.FileMode(0o644)
-		if opts.UserLevel {
-			dirPerm, filePerm = 0o700, 0o600
-		}
-		if capEntry.ConfigKind == "script" {
-			baseDir, segments, err := splitExistingRootAndSegments(expanded)
-			if err != nil {
-				return resolvedHarnessTarget{}, err
+func resolveCustomHarnessTarget(capEntry HarnessHookCapability, repoRoot, customPath string, opts HarnessHookOptions) (resolvedHarnessTarget, error) {
+	if strings.ContainsRune(customPath, 0) {
+		return resolvedHarnessTarget{}, newHooksError("invalid custom settings path containing NUL byte")
+	}
+	isScript := capEntry.ConfigKind == "script"
+	if !isScript && rawTrailingSepOrDotLeaf(customPath, opts.Platform) {
+		return resolvedHarnessTarget{}, newHooksError("invalid settings file path %q", prescreens.RedactSecretsInText(customPath))
+	}
+
+	dirPerm, filePerm := os.FileMode(0o755), os.FileMode(0o644)
+	if opts.UserLevel {
+		dirPerm, filePerm = 0o700, 0o600
+	}
+
+	expanded, tildeResolvedHome, usedTilde, err := expandCustomSettingsTilde(customPath, opts)
+	if err != nil {
+		return resolvedHarnessTarget{}, err
+	}
+
+	// Non-~ relative --settings paths must stay strictly contained inside repoRoot
+	// (or homeDir when --user is set) with full os.Root intermediate symlink checks.
+	if !usedTilde && !fsutil.IsAnchoredPath(expanded) {
+		if !opts.UserLevel {
+			_, resolvedRepo, rerr := resolveRepoBaseForOptions(repoRoot)
+			if rerr != nil {
+				return resolvedHarnessTarget{}, rerr
 			}
-			return resolvedHarnessTarget{
-				baseDir:  baseDir,
-				segments: segments,
-				dirPerm:  dirPerm,
-				filePerm: dirPerm,
-			}, nil
+			return buildAnchoredTargetInRoot(resolvedRepo, expanded, isScript, dirPerm, filePerm, customPath)
 		}
-		fileName := filepath.Base(expanded)
-		if fileName == "" || fileName == "." || fileName == ".." {
-			return resolvedHarnessTarget{}, newHooksError("invalid settings file path %q", prescreens.RedactSecretsInText(customPath))
+		_, resolvedHome, herr := resolveHomeBaseForOptions(opts)
+		if herr != nil {
+			return resolvedHarnessTarget{}, herr
 		}
-		parentDir := fsutil.RawParentDirOS(expanded)
-		baseDir, segments, err := splitExistingRootAndSegments(parentDir)
-		if err != nil {
-			return resolvedHarnessTarget{}, err
+		return buildAnchoredTargetInRoot(resolvedHome, expanded, isScript, dirPerm, filePerm, customPath)
+	}
+
+	if err := fsutil.CheckSymlinksBeforeDotDot(expanded); err != nil {
+		return resolvedHarnessTarget{}, wrapHooksError(err, "invalid settings path %q: %s", prescreens.RedactSecretsInText(customPath), prescreens.RedactSecretsInText(err.Error()))
+	}
+
+	// Anchor ~-expanded or home-contained paths at resolvedHome so every segment
+	// below home is verified via os.Root (catching intermediate symlinks).
+	if usedTilde && tildeResolvedHome != "" {
+		if rel, inside := lexicalRelIfInside(tildeResolvedHome, expanded); inside {
+			return buildAnchoredTargetInRoot(tildeResolvedHome, rel, isScript, dirPerm, filePerm, customPath)
+		}
+	}
+	if !opts.UserLevel && strings.TrimSpace(repoRoot) != "" {
+		if rawRepo, resolvedRepo, rerr := resolveRepoBaseForOptions(repoRoot); rerr == nil {
+			if rel, inside := lexicalRelIfInside(resolvedRepo, expanded); inside {
+				return buildAnchoredTargetInRoot(resolvedRepo, rel, isScript, dirPerm, filePerm, customPath)
+			}
+			if rel, inside := lexicalRelIfInside(rawRepo, expanded); inside {
+				return buildAnchoredTargetInRoot(resolvedRepo, rel, isScript, dirPerm, filePerm, customPath)
+			}
+		}
+	}
+	if strings.TrimSpace(opts.HomeDir) != "" || opts.UserLevel {
+		if rawHome, resolvedHome, herr := resolveHomeBaseForOptions(opts); herr == nil {
+			if rel, inside := lexicalRelIfInside(resolvedHome, expanded); inside {
+				return buildAnchoredTargetInRoot(resolvedHome, rel, isScript, dirPerm, filePerm, customPath)
+			}
+			if rel, inside := lexicalRelIfInside(rawHome, expanded); inside {
+				return buildAnchoredTargetInRoot(resolvedHome, rel, isScript, dirPerm, filePerm, customPath)
+			}
+		}
+	}
+
+	if isScript {
+		baseDir, segments, serr := splitExistingRootAndSegments(expanded)
+		if serr != nil {
+			return resolvedHarnessTarget{}, serr
 		}
 		return resolvedHarnessTarget{
 			baseDir:  baseDir,
 			segments: segments,
-			fileName: fileName,
 			dirPerm:  dirPerm,
-			filePerm: filePerm,
+			filePerm: dirPerm,
 		}, nil
+	}
+
+	fileName := filepath.Base(expanded)
+	if fileName == "" || fileName == "." || fileName == ".." {
+		return resolvedHarnessTarget{}, newHooksError("invalid settings file path %q", prescreens.RedactSecretsInText(customPath))
+	}
+	parentDir := fsutil.RawParentDirOS(expanded)
+	baseDir, segments, serr := splitExistingRootAndSegments(parentDir)
+	if serr != nil {
+		return resolvedHarnessTarget{}, serr
+	}
+	return resolvedHarnessTarget{
+		baseDir:  baseDir,
+		segments: segments,
+		fileName: fileName,
+		dirPerm:  dirPerm,
+		filePerm: filePerm,
+	}, nil
+}
+
+func resolveHarnessTarget(capEntry HarnessHookCapability, repoRoot string, opts HarnessHookOptions) (resolvedHarnessTarget, error) {
+	if customPath := strings.TrimSpace(opts.SettingsPath); customPath != "" {
+		return resolveCustomHarnessTarget(capEntry, repoRoot, customPath, opts)
 	}
 
 	if capEntry.ID == "copilot" && opts.UserLevel {
 		return resolvedHarnessTarget{}, newHooksError(
-			"GitHub Copilot hooks are repository-scoped under .github/hooks/*.json (no user-level settings path; omit --user or pass --file for a custom path)",
+			"GitHub Copilot hooks are repository-scoped under .github/hooks/*.json (no user-level settings path; omit --user or pass --settings for a custom path)",
 		)
 	}
 
@@ -638,7 +863,7 @@ func resolveHarnessTarget(capEntry HarnessHookCapability, repoRoot string, opts 
 	}
 	if rel == "" {
 		return resolvedHarnessTarget{}, newHooksError(
-			"harness %q does not define a default settings path for user=%v (pass --file for a custom path)",
+			"harness %q does not define a default settings path for user=%v (pass --settings for a custom path)",
 			prescreens.RedactSecretsInText(capEntry.ID),
 			opts.UserLevel,
 		)
@@ -661,14 +886,10 @@ func resolveHarnessTarget(capEntry HarnessHookCapability, repoRoot string, opts 
 	}, nil
 }
 
-func readExistingHarnessRaw(
-	target resolvedHarnessTarget,
-	dirLabel, fileLabel string,
-) (raw string, settingsPath string, exists bool, err error) {
-	expectedPath := target.expectedPath()
-
+func openVerifiedHarnessDirRoot(target resolvedHarnessTarget, dirLabel string) (*os.Root, string, bool, error) {
 	var dirRoot *os.Root
 	var dirAbs string
+	var err error
 	if len(target.segments) == 0 {
 		dirRoot, err = fsutil.OpenVerifiedDirRoot(target.baseDir)
 		dirAbs = target.baseDir
@@ -676,16 +897,66 @@ func readExistingHarnessRaw(
 		dirRoot, dirAbs, err = fsutil.OpenVerifiedSegmentsInRoot(target.baseDir, target.segments)
 	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", expectedPath, false, nil
+		expectedDir := target.baseDir
+		if len(target.segments) > 0 {
+			parts := append([]string{target.baseDir}, target.segments...)
+			expectedDir = filepath.Join(parts...)
 		}
-		return "", expectedPath, false, wrapHooksError(
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, expectedDir, false, nil
+		}
+		return nil, expectedDir, false, wrapHooksError(
 			err,
 			"unable to open %s inside %q: %s",
 			dirLabel,
 			prescreens.RedactSecretsInText(target.baseDir),
 			prescreens.RedactSecretsInText(err.Error()),
 		)
+	}
+	return dirRoot, dirAbs, true, nil
+}
+
+func ensureVerifiedHarnessDirAbs(target resolvedHarnessTarget, dirLabel string) (string, error) {
+	if len(target.segments) == 0 {
+		dirRoot, err := fsutil.OpenVerifiedDirRoot(target.baseDir)
+		if err != nil {
+			return "", wrapHooksError(
+				err,
+				"unable to open %s inside %q: %s",
+				dirLabel,
+				prescreens.RedactSecretsInText(target.baseDir),
+				prescreens.RedactSecretsInText(err.Error()),
+			)
+		}
+		_ = dirRoot.Close()
+		return target.baseDir, nil
+	}
+	dirRoot, abs, err := fsutil.EnsureVerifiedSegmentsInRoot(target.baseDir, target.segments, target.dirPerm)
+	if err != nil {
+		return "", wrapHooksError(
+			err,
+			"unable to prepare %s inside %q: %s",
+			dirLabel,
+			prescreens.RedactSecretsInText(target.baseDir),
+			prescreens.RedactSecretsInText(err.Error()),
+		)
+	}
+	_ = dirRoot.Close()
+	return abs, nil
+}
+
+func readExistingHarnessRaw(
+	target resolvedHarnessTarget,
+	dirLabel, fileLabel string,
+) (raw string, settingsPath string, exists bool, err error) {
+	expectedPath := target.expectedPath()
+
+	dirRoot, dirAbs, dirExists, err := openVerifiedHarnessDirRoot(target, dirLabel)
+	if err != nil {
+		return "", expectedPath, false, err
+	}
+	if !dirExists {
+		return "", expectedPath, false, nil
 	}
 	defer dirRoot.Close()
 
@@ -736,33 +1007,9 @@ func readExistingHarnessJSON(
 }
 
 func writeHarnessTargetAtomic(target resolvedHarnessTarget, data []byte, dirLabel, fileLabel string) (string, error) {
-	var dirAbs string
-	if len(target.segments) == 0 {
-		dirRoot, err := fsutil.OpenVerifiedDirRoot(target.baseDir)
-		if err != nil {
-			return "", wrapHooksError(
-				err,
-				"unable to open %s inside %q: %s",
-				dirLabel,
-				prescreens.RedactSecretsInText(target.baseDir),
-				prescreens.RedactSecretsInText(err.Error()),
-			)
-		}
-		_ = dirRoot.Close()
-		dirAbs = target.baseDir
-	} else {
-		dirRoot, abs, err := fsutil.EnsureVerifiedSegmentsInRoot(target.baseDir, target.segments, target.dirPerm)
-		if err != nil {
-			return "", wrapHooksError(
-				err,
-				"unable to prepare %s inside %q: %s",
-				dirLabel,
-				prescreens.RedactSecretsInText(target.baseDir),
-				prescreens.RedactSecretsInText(err.Error()),
-			)
-		}
-		_ = dirRoot.Close()
-		dirAbs = abs
+	dirAbs, err := ensureVerifiedHarnessDirAbs(target, dirLabel)
+	if err != nil {
+		return "", err
 	}
 
 	fullPath := filepath.Join(dirAbs, target.fileName)
@@ -907,7 +1154,39 @@ func flatEventHasSpec(existing []any, spec flatCanonicalEventSpec) bool {
 	return false
 }
 
-func evaluateGroupedHooksDrift(settings map[string]any, specs []claudeCanonicalEventSpec, displayName string) (presentEvents []string, issues []string) {
+func groupedJSONEventSpecs(specs []claudeCanonicalEventSpec) []jsonMapEventSpec {
+	out := make([]jsonMapEventSpec, len(specs))
+	for i, s := range specs {
+		spec := s
+		out[i] = jsonMapEventSpec{
+			event:      spec.event,
+			command:    spec.command,
+			hasSpec:    func(existing []any) bool { return eventHasCanonicalSpec(existing, spec) },
+			stripOwned: stripStewardKitEntriesFromEventList,
+			buildEntry: func() map[string]any { return buildCanonicalEventEntry(spec) },
+		}
+	}
+	return out
+}
+
+func flatJSONEventSpecs(profile flatHarnessProfile) []jsonMapEventSpec {
+	out := make([]jsonMapEventSpec, len(profile.events))
+	for i, s := range profile.events {
+		spec := s
+		out[i] = jsonMapEventSpec{
+			event:   spec.event,
+			command: spec.command,
+			hasSpec: func(existing []any) bool { return flatEventHasSpec(existing, spec) },
+			stripOwned: func(existing []any) []any {
+				return stripStewardKitEntriesFromFlatEventList(existing, spec.cmdField)
+			},
+			buildEntry: func() map[string]any { return buildFlatEventEntry(spec) },
+		}
+	}
+	return out
+}
+
+func evaluateJSONHooksMapDrift(settings map[string]any, specs []jsonMapEventSpec, hooksOwnerLabel string) (presentEvents []string, issues []string) {
 	presentEvents = []string{}
 	issues = []string{}
 	rawHooks, ok := settings["hooks"]
@@ -919,7 +1198,7 @@ func evaluateGroupedHooksDrift(settings map[string]any, specs []claudeCanonicalE
 	}
 	hooksMap, ok := rawHooks.(map[string]any)
 	if !ok {
-		return presentEvents, []string{fmt.Sprintf(`"hooks" field in %s settings must be a JSON object`, displayName)}
+		return presentEvents, []string{fmt.Sprintf(`"hooks" field in %s must be a JSON object`, hooksOwnerLabel)}
 	}
 	for _, spec := range specs {
 		rawList, exists := hooksMap[spec.event]
@@ -932,41 +1211,7 @@ func evaluateGroupedHooksDrift(settings map[string]any, specs []claudeCanonicalE
 			issues = append(issues, fmt.Sprintf("hook entry for event %s is not a JSON array", spec.event))
 			continue
 		}
-		if eventHasCanonicalSpec(list, spec) {
-			presentEvents = append(presentEvents, spec.event)
-		} else {
-			issues = append(issues, fmt.Sprintf("event %s is missing canonical StewardKit command (%s)", spec.event, spec.command))
-		}
-	}
-	return presentEvents, issues
-}
-
-func evaluateFlatHooksDrift(settings map[string]any, profile flatHarnessProfile, displayName string) (presentEvents []string, issues []string) {
-	presentEvents = []string{}
-	issues = []string{}
-	rawHooks, ok := settings["hooks"]
-	if !ok || rawHooks == nil {
-		for _, spec := range profile.events {
-			issues = append(issues, fmt.Sprintf("missing StewardKit hook for event %s", spec.event))
-		}
-		return presentEvents, issues
-	}
-	hooksMap, ok := rawHooks.(map[string]any)
-	if !ok {
-		return presentEvents, []string{fmt.Sprintf(`"hooks" field in %s hooks config must be a JSON object`, displayName)}
-	}
-	for _, spec := range profile.events {
-		rawList, exists := hooksMap[spec.event]
-		if !exists {
-			issues = append(issues, fmt.Sprintf("missing StewardKit hook for event %s", spec.event))
-			continue
-		}
-		list, ok := rawList.([]any)
-		if !ok {
-			issues = append(issues, fmt.Sprintf("hook entry for event %s is not a JSON array", spec.event))
-			continue
-		}
-		if flatEventHasSpec(list, spec) {
+		if spec.hasSpec(list) {
 			presentEvents = append(presentEvents, spec.event)
 		} else {
 			issues = append(issues, fmt.Sprintf("event %s is missing canonical StewardKit command (%s)", spec.event, spec.command))
@@ -986,14 +1231,15 @@ func marshalPrettyJSONNoEscape(v any) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func installGroupedJSONHarnessHooks(
+func installJSONHooksMap(
 	capEntry HarnessHookCapability,
 	mode string,
 	target resolvedHarnessTarget,
-	specs []claudeCanonicalEventSpec,
+	specs []jsonMapEventSpec,
+	topVersion int,
+	fileLabel, encodeLabel string,
 ) (*HarnessHookResult, error) {
 	dirLabel := capEntry.DisplayName + " hooks directory"
-	fileLabel := capEntry.DisplayName + " settings"
 	existing, settingsPath, exists, err := readExistingHarnessJSON(target, dirLabel, fileLabel)
 	if err != nil {
 		return nil, err
@@ -1005,7 +1251,7 @@ func installGroupedJSONHarnessHooks(
 	}
 
 	if exists {
-		present, issues := evaluateGroupedHooksDrift(existing, specs, capEntry.DisplayName)
+		present, issues := evaluateJSONHooksMapDrift(existing, specs, fileLabel)
 		if len(issues) == 0 && len(present) == len(specs) {
 			return &HarnessHookResult{
 				OK:           true,
@@ -1019,13 +1265,18 @@ func installGroupedJSONHarnessHooks(
 		}
 	}
 
-	settings := make(map[string]any, len(existing)+1)
+	doc := make(map[string]any, len(existing)+2)
 	for k, v := range existing {
-		settings[k] = v
+		doc[k] = v
+	}
+	if topVersion > 0 {
+		if _, hasVer := doc["version"]; !hasVer {
+			doc["version"] = topVersion
+		}
 	}
 
 	var hooksMap map[string]any
-	if rawHooks, ok := settings["hooks"]; ok && rawHooks != nil {
+	if rawHooks, ok := doc["hooks"]; ok && rawHooks != nil {
 		hm, ok := rawHooks.(map[string]any)
 		if !ok {
 			return nil, newHooksError(`existing "hooks" key in %q is not a JSON object`, prescreens.RedactSecretsInText(settingsPath))
@@ -1051,171 +1302,15 @@ func installGroupedJSONHarnessHooks(
 			}
 			currentList = lst
 		}
-		cleaned := stripStewardKitEntriesFromEventList(currentList)
-		cleaned = append(cleaned, buildCanonicalEventEntry(spec))
-		hooksMap[spec.event] = cleaned
-	}
-	settings["hooks"] = hooksMap
-
-	encoded, err := marshalPrettyJSONNoEscape(settings)
-	if err != nil {
-		return nil, wrapHooksError(err, "unable to encode %s settings JSON: %s", capEntry.DisplayName, prescreens.RedactSecretsInText(err.Error()))
-	}
-
-	fullPath, err := writeHarnessTargetAtomic(target, encoded, dirLabel, fileLabel)
-	if err != nil {
-		return nil, err
-	}
-
-	return &HarnessHookResult{
-		OK:           true,
-		Mode:         mode,
-		Harness:      capEntry.ID,
-		SettingsPath: fullPath,
-		Action:       HarnessActionInstalled,
-		Events:       eventNames,
-		Issues:       []string{},
-	}, nil
-}
-
-func checkGroupedJSONHarnessHooks(
-	capEntry HarnessHookCapability,
-	mode string,
-	target resolvedHarnessTarget,
-	specs []claudeCanonicalEventSpec,
-) (*HarnessHookResult, error) {
-	dirLabel := capEntry.DisplayName + " hooks directory"
-	fileLabel := capEntry.DisplayName + " settings"
-	existing, settingsPath, exists, err := readExistingHarnessJSON(target, dirLabel, fileLabel)
-	if err != nil {
-		if exists {
-			return &HarnessHookResult{
-				OK:           false,
-				Mode:         mode,
-				Harness:      capEntry.ID,
-				SettingsPath: settingsPath,
-				Action:       HarnessActionDrifted,
-				Events:       []string{},
-				Issues:       []string{prescreens.RedactSecretsInText(err.Error())},
-			}, nil
-		}
-		return nil, err
-	}
-	if !exists {
-		return &HarnessHookResult{
-			OK:           false,
-			Mode:         mode,
-			Harness:      capEntry.ID,
-			SettingsPath: settingsPath,
-			Action:       HarnessActionMissing,
-			Events:       []string{},
-			Issues:       []string{fmt.Sprintf("%s settings file not found: %s", capEntry.DisplayName, prescreens.RedactSecretsInText(settingsPath))},
-		}, nil
-	}
-
-	presentEvents, issues := evaluateGroupedHooksDrift(existing, specs, capEntry.DisplayName)
-	if len(issues) == 0 {
-		return &HarnessHookResult{
-			OK:           true,
-			Mode:         mode,
-			Harness:      capEntry.ID,
-			SettingsPath: settingsPath,
-			Action:       HarnessActionUpToDate,
-			Events:       presentEvents,
-			Issues:       []string{},
-		}, nil
-	}
-
-	return &HarnessHookResult{
-		OK:           false,
-		Mode:         mode,
-		Harness:      capEntry.ID,
-		SettingsPath: settingsPath,
-		Action:       HarnessActionDrifted,
-		Events:       presentEvents,
-		Issues:       issues,
-	}, nil
-}
-
-func installFlatJSONHarnessHooks(
-	capEntry HarnessHookCapability,
-	mode string,
-	target resolvedHarnessTarget,
-	profile flatHarnessProfile,
-) (*HarnessHookResult, error) {
-	dirLabel := capEntry.DisplayName + " hooks directory"
-	fileLabel := capEntry.DisplayName + " hooks config"
-	existing, settingsPath, exists, err := readExistingHarnessJSON(target, dirLabel, fileLabel)
-	if err != nil {
-		return nil, err
-	}
-
-	eventNames := make([]string, 0, len(profile.events))
-	for _, spec := range profile.events {
-		eventNames = append(eventNames, spec.event)
-	}
-
-	if exists {
-		present, issues := evaluateFlatHooksDrift(existing, profile, capEntry.DisplayName)
-		if len(issues) == 0 && len(present) == len(profile.events) {
-			return &HarnessHookResult{
-				OK:           true,
-				Mode:         mode,
-				Harness:      capEntry.ID,
-				SettingsPath: settingsPath,
-				Action:       HarnessActionUpToDate,
-				Events:       slices.Clone(eventNames),
-				Issues:       []string{},
-			}, nil
-		}
-	}
-
-	doc := make(map[string]any, len(existing)+2)
-	for k, v := range existing {
-		doc[k] = v
-	}
-	if profile.topVersion > 0 {
-		if _, hasVer := doc["version"]; !hasVer {
-			doc["version"] = profile.topVersion
-		}
-	}
-
-	var hooksMap map[string]any
-	if rawHooks, ok := doc["hooks"]; ok && rawHooks != nil {
-		hm, ok := rawHooks.(map[string]any)
-		if !ok {
-			return nil, newHooksError(`existing "hooks" key in %q is not a JSON object`, prescreens.RedactSecretsInText(settingsPath))
-		}
-		hooksMap = make(map[string]any, len(hm)+len(profile.events))
-		for k, v := range hm {
-			hooksMap[k] = v
-		}
-	} else {
-		hooksMap = make(map[string]any, len(profile.events))
-	}
-
-	for _, spec := range profile.events {
-		var currentList []any
-		if rawList, ok := hooksMap[spec.event]; ok && rawList != nil {
-			lst, ok := rawList.([]any)
-			if !ok {
-				return nil, newHooksError(
-					"existing hooks.%s in %q is not a JSON array",
-					spec.event,
-					prescreens.RedactSecretsInText(settingsPath),
-				)
-			}
-			currentList = lst
-		}
-		cleaned := stripStewardKitEntriesFromFlatEventList(currentList, spec.cmdField)
-		cleaned = append(cleaned, buildFlatEventEntry(spec))
+		cleaned := spec.stripOwned(currentList)
+		cleaned = append(cleaned, spec.buildEntry())
 		hooksMap[spec.event] = cleaned
 	}
 	doc["hooks"] = hooksMap
 
 	encoded, err := marshalPrettyJSONNoEscape(doc)
 	if err != nil {
-		return nil, wrapHooksError(err, "unable to encode %s hooks JSON: %s", capEntry.DisplayName, prescreens.RedactSecretsInText(err.Error()))
+		return nil, wrapHooksError(err, "unable to encode %s JSON: %s", encodeLabel, prescreens.RedactSecretsInText(err.Error()))
 	}
 
 	fullPath, err := writeHarnessTargetAtomic(target, encoded, dirLabel, fileLabel)
@@ -1234,21 +1329,19 @@ func installFlatJSONHarnessHooks(
 	}, nil
 }
 
-func checkFlatJSONHarnessHooks(
-	capEntry HarnessHookCapability,
-	mode string,
+func checkJSONHarnessHooks(
+	harnessID, mode string,
 	target resolvedHarnessTarget,
-	profile flatHarnessProfile,
+	dirLabel, fileLabel, missingFileLabel string,
+	evalDrift func(map[string]any) ([]string, []string),
 ) (*HarnessHookResult, error) {
-	dirLabel := capEntry.DisplayName + " hooks directory"
-	fileLabel := capEntry.DisplayName + " hooks config"
 	existing, settingsPath, exists, err := readExistingHarnessJSON(target, dirLabel, fileLabel)
 	if err != nil {
 		if exists {
 			return &HarnessHookResult{
 				OK:           false,
 				Mode:         mode,
-				Harness:      capEntry.ID,
+				Harness:      harnessID,
 				SettingsPath: settingsPath,
 				Action:       HarnessActionDrifted,
 				Events:       []string{},
@@ -1261,20 +1354,20 @@ func checkFlatJSONHarnessHooks(
 		return &HarnessHookResult{
 			OK:           false,
 			Mode:         mode,
-			Harness:      capEntry.ID,
+			Harness:      harnessID,
 			SettingsPath: settingsPath,
 			Action:       HarnessActionMissing,
 			Events:       []string{},
-			Issues:       []string{fmt.Sprintf("%s hooks file not found: %s", capEntry.DisplayName, prescreens.RedactSecretsInText(settingsPath))},
+			Issues:       []string{fmt.Sprintf("%s not found: %s", missingFileLabel, prescreens.RedactSecretsInText(settingsPath))},
 		}, nil
 	}
 
-	presentEvents, issues := evaluateFlatHooksDrift(existing, profile, capEntry.DisplayName)
+	presentEvents, issues := evalDrift(existing)
 	if len(issues) == 0 {
 		return &HarnessHookResult{
 			OK:           true,
 			Mode:         mode,
-			Harness:      capEntry.ID,
+			Harness:      harnessID,
 			SettingsPath: settingsPath,
 			Action:       HarnessActionUpToDate,
 			Events:       presentEvents,
@@ -1285,7 +1378,7 @@ func checkFlatJSONHarnessHooks(
 	return &HarnessHookResult{
 		OK:           false,
 		Mode:         mode,
-		Harness:      capEntry.ID,
+		Harness:      harnessID,
 		SettingsPath: settingsPath,
 		Action:       HarnessActionDrifted,
 		Events:       presentEvents,
@@ -1335,10 +1428,27 @@ func InstallHarnessHooks(
 	case capEntry.ID == "cline":
 		return installClineScriptHooks(capEntry, cfg.Mode, target)
 	case groupedJSONHarnessSpecs[capEntry.ID] != nil:
-		return installGroupedJSONHarnessHooks(capEntry, cfg.Mode, target, groupedJSONHarnessSpecs[capEntry.ID])
+		fileLabel := capEntry.DisplayName + " settings"
+		return installJSONHooksMap(
+			capEntry,
+			cfg.Mode,
+			target,
+			groupedJSONEventSpecs(groupedJSONHarnessSpecs[capEntry.ID]),
+			0,
+			fileLabel,
+			fileLabel,
+		)
 	default:
 		if profile, ok := flatJSONHarnessProfiles[capEntry.ID]; ok {
-			return installFlatJSONHarnessHooks(capEntry, cfg.Mode, target, profile)
+			return installJSONHooksMap(
+				capEntry,
+				cfg.Mode,
+				target,
+				flatJSONEventSpecs(profile),
+				profile.topVersion,
+				capEntry.DisplayName+" hooks config",
+				capEntry.DisplayName+" hooks",
+			)
 		}
 		return nil, newHooksError("no installer registered for harness %q", prescreens.RedactSecretsInText(capEntry.ID))
 	}
@@ -1388,16 +1498,48 @@ func CheckHarnessHooks(
 
 	switch {
 	case capEntry.ID == "antigravity":
-		return checkAntigravityHooks(cfg.Mode, target)
+		return checkJSONHarnessHooks(
+			"antigravity",
+			cfg.Mode,
+			target,
+			"Antigravity hooks directory",
+			"Antigravity hooks",
+			"Antigravity hooks file",
+			evaluateAntigravityHooksDrift,
+		)
 	case capEntry.ID == "hermes":
 		return checkHermesYAMLHooks(capEntry, cfg.Mode, target)
 	case capEntry.ID == "cline":
 		return checkClineScriptHooks(capEntry, cfg.Mode, target)
 	case groupedJSONHarnessSpecs[capEntry.ID] != nil:
-		return checkGroupedJSONHarnessHooks(capEntry, cfg.Mode, target, groupedJSONHarnessSpecs[capEntry.ID])
+		specs := groupedJSONEventSpecs(groupedJSONHarnessSpecs[capEntry.ID])
+		fileLabel := capEntry.DisplayName + " settings"
+		return checkJSONHarnessHooks(
+			capEntry.ID,
+			cfg.Mode,
+			target,
+			capEntry.DisplayName+" hooks directory",
+			fileLabel,
+			capEntry.DisplayName+" settings file",
+			func(existing map[string]any) ([]string, []string) {
+				return evaluateJSONHooksMapDrift(existing, specs, fileLabel)
+			},
+		)
 	default:
 		if profile, ok := flatJSONHarnessProfiles[capEntry.ID]; ok {
-			return checkFlatJSONHarnessHooks(capEntry, cfg.Mode, target, profile)
+			specs := flatJSONEventSpecs(profile)
+			fileLabel := capEntry.DisplayName + " hooks config"
+			return checkJSONHarnessHooks(
+				capEntry.ID,
+				cfg.Mode,
+				target,
+				capEntry.DisplayName+" hooks directory",
+				fileLabel,
+				capEntry.DisplayName+" hooks file",
+				func(existing map[string]any) ([]string, []string) {
+					return evaluateJSONHooksMapDrift(existing, specs, fileLabel)
+				},
+			)
 		}
 		return nil, newHooksError("no checker registered for harness %q", prescreens.RedactSecretsInText(capEntry.ID))
 	}
@@ -1514,58 +1656,6 @@ func installAntigravityHooks(mode string, target resolvedHarnessTarget) (*Harnes
 	}, nil
 }
 
-func checkAntigravityHooks(mode string, target resolvedHarnessTarget) (*HarnessHookResult, error) {
-	existing, settingsPath, exists, err := readExistingHarnessJSON(target, "Antigravity hooks directory", "Antigravity hooks")
-	if err != nil {
-		if exists {
-			return &HarnessHookResult{
-				OK:           false,
-				Mode:         mode,
-				Harness:      "antigravity",
-				SettingsPath: settingsPath,
-				Action:       HarnessActionDrifted,
-				Events:       []string{},
-				Issues:       []string{prescreens.RedactSecretsInText(err.Error())},
-			}, nil
-		}
-		return nil, err
-	}
-	if !exists {
-		return &HarnessHookResult{
-			OK:           false,
-			Mode:         mode,
-			Harness:      "antigravity",
-			SettingsPath: settingsPath,
-			Action:       HarnessActionMissing,
-			Events:       []string{},
-			Issues:       []string{fmt.Sprintf("Antigravity hooks file not found: %s", prescreens.RedactSecretsInText(settingsPath))},
-		}, nil
-	}
-
-	presentEvents, issues := evaluateAntigravityHooksDrift(existing)
-	if len(issues) == 0 {
-		return &HarnessHookResult{
-			OK:           true,
-			Mode:         mode,
-			Harness:      "antigravity",
-			SettingsPath: settingsPath,
-			Action:       HarnessActionUpToDate,
-			Events:       presentEvents,
-			Issues:       []string{},
-		}, nil
-	}
-
-	return &HarnessHookResult{
-		OK:           false,
-		Mode:         mode,
-		Harness:      "antigravity",
-		SettingsPath: settingsPath,
-		Action:       HarnessActionDrifted,
-		Events:       presentEvents,
-		Issues:       issues,
-	}, nil
-}
-
 // --- Hermes YAML Engine (go.yaml.in/yaml/v4 surgical yaml.Node merge) ---
 
 func findYAMLMapValue(m *yaml.Node, key string) (*yaml.Node, int) {
@@ -1580,6 +1670,55 @@ func findYAMLMapValue(m *yaml.Node, key string) (*yaml.Node, int) {
 	return nil, -1
 }
 
+func validateYAMLNoDuplicateKeys(node *yaml.Node, fullPath string, depth int) error {
+	if node == nil {
+		return nil
+	}
+	if depth > maxHermesYAMLNodeDepth {
+		return newHooksError("Hermes config %q exceeds maximum YAML nesting depth (%d)", prescreens.RedactSecretsInText(fullPath), maxHermesYAMLNodeDepth)
+	}
+	switch node.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, child := range node.Content {
+			if err := validateYAMLNoDuplicateKeys(child, fullPath, depth+1); err != nil {
+				return err
+			}
+		}
+	case yaml.MappingNode:
+		seen := make(map[string]bool, len(node.Content)/2)
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			k := node.Content[i]
+			v := node.Content[i+1]
+			var keyVal string
+			hasScalarKey := false
+			if k.Kind == yaml.ScalarNode {
+				keyVal = k.Value
+				hasScalarKey = true
+			} else if k.Kind == yaml.AliasNode && k.Alias != nil && k.Alias.Kind == yaml.ScalarNode {
+				keyVal = k.Alias.Value
+				hasScalarKey = true
+			}
+			if hasScalarKey {
+				if seen[keyVal] {
+					return newHooksError(
+						"duplicate YAML mapping key %q in Hermes config %q",
+						prescreens.RedactSecretsInText(keyVal),
+						prescreens.RedactSecretsInText(fullPath),
+					)
+				}
+				seen[keyVal] = true
+			}
+			if err := validateYAMLNoDuplicateKeys(k, fullPath, depth+1); err != nil {
+				return err
+			}
+			if err := validateYAMLNoDuplicateKeys(v, fullPath, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func parseHermesYAMLDoc(raw, fullPath string) (*yaml.Node, *yaml.Node, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -1587,8 +1726,15 @@ func parseHermesYAMLDoc(raw, fullPath string) (*yaml.Node, *yaml.Node, error) {
 		doc := &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{rootMap}}
 		return doc, rootMap, nil
 	}
+
+	dec := yaml.NewDecoder(strings.NewReader(raw))
 	var doc yaml.Node
-	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
+	if err := dec.Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+			rootMap := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			emptyDoc := &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{rootMap}}
+			return emptyDoc, rootMap, nil
+		}
 		return nil, nil, wrapHooksError(
 			err,
 			"invalid YAML in Hermes config %q: %s",
@@ -1596,6 +1742,22 @@ func parseHermesYAMLDoc(raw, fullPath string) (*yaml.Node, *yaml.Node, error) {
 			prescreens.RedactSecretsInText(err.Error()),
 		)
 	}
+	var extra yaml.Node
+	if extraErr := dec.Decode(&extra); !errors.Is(extraErr, io.EOF) {
+		if extraErr == nil {
+			return nil, nil, newHooksError(
+				"Hermes config %q contains multiple YAML documents; only a single mapping document is allowed",
+				prescreens.RedactSecretsInText(fullPath),
+			)
+		}
+		return nil, nil, wrapHooksError(
+			extraErr,
+			"invalid YAML in Hermes config %q: %s",
+			prescreens.RedactSecretsInText(fullPath),
+			prescreens.RedactSecretsInText(extraErr.Error()),
+		)
+	}
+
 	if doc.Kind == 0 || len(doc.Content) == 0 {
 		rootMap := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 		doc = yaml.Node{Kind: yaml.DocumentNode, HeadComment: doc.HeadComment, Content: []*yaml.Node{rootMap}}
@@ -1611,6 +1773,9 @@ func parseHermesYAMLDoc(raw, fullPath string) (*yaml.Node, *yaml.Node, error) {
 	if root.Kind != yaml.MappingNode {
 		return nil, nil, newHooksError("Hermes config %q must be a YAML mapping", prescreens.RedactSecretsInText(fullPath))
 	}
+	if dupErr := validateYAMLNoDuplicateKeys(&doc, fullPath, 0); dupErr != nil {
+		return nil, nil, dupErr
+	}
 	return &doc, root, nil
 }
 
@@ -1619,7 +1784,7 @@ func yamlItemCommand(item *yaml.Node) (string, bool) {
 		return "", false
 	}
 	cmdNode, _ := findYAMLMapValue(item, "command")
-	if cmdNode == nil || cmdNode.Kind != yaml.ScalarNode {
+	if cmdNode == nil || cmdNode.Kind != yaml.ScalarNode || cmdNode.Tag != "!!str" {
 		return "", false
 	}
 	return strings.TrimSpace(cmdNode.Value), true
@@ -1636,7 +1801,7 @@ func hermesSeqHasSpec(seq *yaml.Node, spec hermesCanonicalEventSpec) bool {
 		}
 		if spec.failClosed {
 			fcNode, _ := findYAMLMapValue(item, "fail_closed")
-			if fcNode == nil || fcNode.Kind != yaml.ScalarNode || !strings.EqualFold(strings.TrimSpace(fcNode.Value), "true") {
+			if fcNode == nil || fcNode.Kind != yaml.ScalarNode || fcNode.Tag != "!!bool" || !strings.EqualFold(strings.TrimSpace(fcNode.Value), "true") {
 				continue
 			}
 		}
@@ -1892,31 +2057,6 @@ func hasExactLine(content, want string) bool {
 	return false
 }
 
-func openClineHooksDir(target resolvedHarnessTarget) (*os.Root, string, bool, error) {
-	expectedDir := target.expectedPath()
-	var dirRoot *os.Root
-	var dirAbs string
-	var err error
-	if len(target.segments) == 0 {
-		dirRoot, err = fsutil.OpenVerifiedDirRoot(target.baseDir)
-		dirAbs = target.baseDir
-	} else {
-		dirRoot, dirAbs, err = fsutil.OpenVerifiedSegmentsInRoot(target.baseDir, target.segments)
-	}
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, expectedDir, false, nil
-		}
-		return nil, expectedDir, false, wrapHooksError(
-			err,
-			"unable to open Cline hooks directory inside %q: %s",
-			prescreens.RedactSecretsInText(target.baseDir),
-			prescreens.RedactSecretsInText(err.Error()),
-		)
-	}
-	return dirRoot, dirAbs, true, nil
-}
-
 func installClineScriptHooks(
 	capEntry HarnessHookCapability,
 	mode string,
@@ -1929,7 +2069,7 @@ func installClineScriptHooks(
 
 	// Pre-validate all existing scripts BEFORE mutating any file so we never
 	// partially clobber or leave a half-installed directory.
-	dirRoot, dirAbs, dirExists, err := openClineHooksDir(target)
+	dirRoot, dirAbs, dirExists, err := openVerifiedHarnessDirRoot(target, "Cline hooks directory")
 	if err != nil {
 		return nil, err
 	}
@@ -1978,21 +2118,9 @@ func installClineScriptHooks(
 		}
 	}
 
-	var ensuredAbs string
-	if len(target.segments) == 0 {
-		r, oerr := fsutil.OpenVerifiedDirRoot(target.baseDir)
-		if oerr != nil {
-			return nil, wrapHooksError(oerr, "unable to open Cline hooks directory %q: %s", prescreens.RedactSecretsInText(target.baseDir), prescreens.RedactSecretsInText(oerr.Error()))
-		}
-		_ = r.Close()
-		ensuredAbs = target.baseDir
-	} else {
-		r, abs, eerr := fsutil.EnsureVerifiedSegmentsInRoot(target.baseDir, target.segments, target.dirPerm)
-		if eerr != nil {
-			return nil, wrapHooksError(eerr, "unable to prepare Cline hooks directory inside %q: %s", prescreens.RedactSecretsInText(target.baseDir), prescreens.RedactSecretsInText(eerr.Error()))
-		}
-		_ = r.Close()
-		ensuredAbs = abs
+	ensuredAbs, err := ensureVerifiedHarnessDirAbs(target, "Cline hooks directory")
+	if err != nil {
+		return nil, err
 	}
 
 	for _, ev := range canonicalClineEvents {
@@ -2019,7 +2147,7 @@ func checkClineScriptHooks(
 	mode string,
 	target resolvedHarnessTarget,
 ) (*HarnessHookResult, error) {
-	dirRoot, dirAbs, dirExists, err := openClineHooksDir(target)
+	dirRoot, dirAbs, dirExists, err := openVerifiedHarnessDirRoot(target, "Cline hooks directory")
 	if err != nil {
 		return nil, err
 	}
@@ -2058,13 +2186,19 @@ func checkClineScriptHooks(
 			return nil, wrapHooksError(rerr, "unable to read Cline hook script %q: %s", prescreens.RedactSecretsInText(scriptPath), prescreens.RedactSecretsInText(rerr.Error()))
 		}
 		wantCmd := fmt.Sprintf("exec stewardkit hooks guard --event %s --format cline", ev)
+		hasSentinel := hasExactLine(content, clineManagedHookSentinel)
+		hasCmd := hasExactLine(content, wantCmd)
 		evOK := true
-		if !hasExactLine(content, clineManagedHookSentinel) {
+		if !hasSentinel {
 			issues = append(issues, fmt.Sprintf("Cline hook script %s is missing managed sentinel (%s)", ev, clineManagedHookSentinel))
 			evOK = false
 		}
-		if !hasExactLine(content, wantCmd) {
+		if !hasCmd {
 			issues = append(issues, fmt.Sprintf("Cline hook script %s is missing canonical StewardKit command (%s)", ev, wantCmd))
+			evOK = false
+		}
+		if hasSentinel && hasCmd && strings.ReplaceAll(content, "\r\n", "\n") != clineCanonicalScript(ev) {
+			issues = append(issues, fmt.Sprintf("Cline hook script %s content drifted from canonical StewardKit wrapper (%s)", ev, prescreens.RedactSecretsInText(scriptPath)))
 			evOK = false
 		}
 		if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {

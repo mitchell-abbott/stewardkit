@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/hooks"
@@ -263,16 +264,17 @@ func (a *App) newHooksRunCommand() *cobra.Command {
 }
 
 type hookStdinMeta struct {
-	Cwd                 string   `json:"cwd"`
-	HookEventName       string   `json:"hook_event_name"`
-	CamelHookEventName  string   `json:"hookEventName"`
-	Event               string   `json:"event"`
-	HookName            string   `json:"hookName"`
-	AgentActionName     string   `json:"agent_action_name"`
-	WorkspacePaths      []string `json:"workspacePaths"`
-	SnakeWorkspacePaths []string `json:"workspace_paths"`
-	WorkspaceRoots      []string `json:"workspace_roots"`
-	CamelWorkspaceRoots []string `json:"workspaceRoots"`
+	Cwd                 string         `json:"cwd"`
+	ToolInfo            map[string]any `json:"tool_info"`
+	HookEventName       string         `json:"hook_event_name"`
+	CamelHookEventName  string         `json:"hookEventName"`
+	Event               string         `json:"event"`
+	HookName            string         `json:"hookName"`
+	AgentActionName     string         `json:"agent_action_name"`
+	WorkspacePaths      []string       `json:"workspacePaths"`
+	SnakeWorkspacePaths []string       `json:"workspace_paths"`
+	WorkspaceRoots      []string       `json:"workspace_roots"`
+	CamelWorkspaceRoots []string       `json:"workspaceRoots"`
 }
 
 func firstNonEmptyTrimmed(lists ...[]string) string {
@@ -306,6 +308,11 @@ func extractHookStdinMeta(raw []byte) hookStdinMeta {
 		return hookStdinMeta{}
 	}
 	probe.Cwd = strings.TrimSpace(probe.Cwd)
+	if probe.Cwd == "" && probe.ToolInfo != nil {
+		if rawCwd, ok := probe.ToolInfo["cwd"].(string); ok {
+			probe.Cwd = strings.TrimSpace(rawCwd)
+		}
+	}
 	if probe.Cwd == "" {
 		probe.Cwd = firstNonEmptyTrimmed(
 			probe.WorkspacePaths,
@@ -387,12 +394,10 @@ func (a *App) newHooksGuardCommand() *cobra.Command {
 
 			explicitRepo := len(args) == 1 || cmd.Flags().Changed("repo")
 			repo := repoArg
+			fallbackRepoDir := ""
 			if !explicitRepo {
-				if meta := extractHookStdinMeta(rawStdin); meta.Cwd != "" {
-					repo = meta.Cwd
-				} else {
-					repo = "."
-				}
+				repo = ""
+				fallbackRepoDir = "."
 			}
 
 			res, err := hooks.EvaluateGuard(cmd.Context(), repo, rawStdin, hooks.GuardOptions{
@@ -400,6 +405,7 @@ func (a *App) newHooksGuardCommand() *cobra.Command {
 				Format:          normFormat,
 				AssumeSubagents: assumeSubagents,
 				HomeDir:         homeDir,
+				FallbackRepoDir: fallbackRepoDir,
 			})
 			if err != nil {
 				return a.emitError("hooks guard", err, common.asJSON)
@@ -413,6 +419,13 @@ func (a *App) newHooksGuardCommand() *cobra.Command {
 					if !common.asJSON {
 						red := res.RedactedCopy()
 						fmt.Fprintf(a.Stderr, "DENY  %s  %s\n", sanitizeTableCell(red.Rule), sanitizeTableCell(red.Reason))
+					}
+					return &exitError{code: 2, reported: true}
+				}
+				if res.Event == hooks.GuardEventStop && res.Decision == hooks.GuardDecisionContinue {
+					if !common.asJSON {
+						red := res.RedactedCopy()
+						fmt.Fprintf(a.Stderr, "CONTINUE  %s  %s\n", sanitizeTableCell(red.Rule), sanitizeTableCell(red.Reason))
 					}
 					return &exitError{code: 2, reported: true}
 				}
@@ -616,43 +629,63 @@ func resolveHarnessCommandRepo(cmd *cobra.Command, args []string, repoFlag strin
 	return "", nil
 }
 
+type harnessHookFlags struct {
+	repo     string
+	harness  string
+	user     bool
+	settings string
+	common   homeJSONFlags
+}
+
+func (f *harnessHookFlags) bind(flags *pflag.FlagSet, userDesc, jsonDesc string) {
+	supportedHarnesses := strings.Join(hooks.SupportedHookHarnesses(), ", ")
+	flags.StringVar(&f.repo, "repo", ".", "Target repository directory (default: .).")
+	flags.StringVar(&f.harness, "harness", "claude", fmt.Sprintf("Target coding harness (%s; default: claude).", supportedHarnesses))
+	flags.BoolVar(&f.user, "user", false, userDesc)
+	flags.StringVar(&f.settings, "settings", "", "Optional override path to the harness hook settings file or directory.")
+	f.common.bind(flags, jsonDesc)
+}
+
+func (a *App) resolveHarnessHookOptions(cmd *cobra.Command, args []string, f harnessHookFlags, cmdName string) (string, hooks.HarnessHookOptions, error) {
+	if cmd.Flags().Changed("repo") && len(args) > 0 {
+		return "", hooks.HarnessHookOptions{}, fmt.Errorf("cannot specify both positional repo path and --repo")
+	}
+	homeDir, err := resolveHomeFlag(f.common.home)
+	if err != nil {
+		return "", hooks.HarnessHookOptions{}, a.emitError(cmdName, err, f.common.asJSON)
+	}
+	repo, err := resolveHarnessCommandRepo(cmd, args, f.repo, f.user)
+	if err != nil {
+		return "", hooks.HarnessHookOptions{}, a.emitError(cmdName, err, f.common.asJSON)
+	}
+	opts := hooks.HarnessHookOptions{
+		Harness:      f.harness,
+		UserLevel:    f.user,
+		SettingsPath: f.settings,
+		HomeDir:      homeDir,
+	}
+	return repo, opts, nil
+}
+
 func (a *App) newHooksHarnessInstallCommand() *cobra.Command {
-	var (
-		repoFlag     string
-		harnessFlag  string
-		userFlag     bool
-		settingsFlag string
-		common       homeJSONFlags
-	)
+	var flags harnessHookFlags
 
 	cmd := &cobra.Command{
 		Use:   "install [repo]",
 		Short: "Merge StewardKit runtime and compaction hooks into a harness settings file.",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if cmd.Flags().Changed("repo") && len(args) > 0 {
-				return fmt.Errorf("cannot specify both positional repo path and --repo")
-			}
-			homeDir, err := resolveHomeFlag(common.home)
+			repo, opts, err := a.resolveHarnessHookOptions(cmd, args, flags, "hooks harness install")
 			if err != nil {
-				return a.emitError("hooks harness install", err, common.asJSON)
-			}
-			repo, err := resolveHarnessCommandRepo(cmd, args, repoFlag, userFlag)
-			if err != nil {
-				return a.emitError("hooks harness install", err, common.asJSON)
+				return err
 			}
 
-			res, err := hooks.InstallHarnessHooks(cmd.Context(), repo, hooks.HarnessHookOptions{
-				Harness:      harnessFlag,
-				UserLevel:    userFlag,
-				SettingsPath: settingsFlag,
-				HomeDir:      homeDir,
-			})
+			res, err := hooks.InstallHarnessHooks(cmd.Context(), repo, opts)
 			if err != nil {
-				return a.emitError("hooks harness install", err, common.asJSON)
+				return a.emitError("hooks harness install", err, flags.common.asJSON)
 			}
 
-			if common.asJSON {
+			if flags.common.asJSON {
 				return a.emitCommandJSONStatus("hooks harness install", res, res.OK)
 			}
 
@@ -667,52 +700,33 @@ func (a *App) newHooksHarnessInstallCommand() *cobra.Command {
 		},
 	}
 
-	supportedHarnesses := strings.Join(hooks.SupportedHookHarnesses(), ", ")
-	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
-	cmd.Flags().StringVar(&harnessFlag, "harness", "claude", fmt.Sprintf("Target coding harness (%s; default: claude).", supportedHarnesses))
-	cmd.Flags().BoolVar(&userFlag, "user", false, "Install into user-level harness settings instead of repo-level (when supported by the target harness).")
-	cmd.Flags().StringVar(&settingsFlag, "settings", "", "Optional override path to the harness hook settings file or directory.")
-	common.bind(cmd.Flags(), "Output hooks harness install results as JSON.")
+	flags.bind(
+		cmd.Flags(),
+		"Install into user-level harness settings instead of repo-level (when supported by the target harness).",
+		"Output hooks harness install results as JSON.",
+	)
 	return cmd
 }
 
 func (a *App) newHooksHarnessCheckCommand() *cobra.Command {
-	var (
-		repoFlag     string
-		harnessFlag  string
-		userFlag     bool
-		settingsFlag string
-		common       homeJSONFlags
-	)
+	var flags harnessHookFlags
 
 	cmd := &cobra.Command{
 		Use:   "check [repo]",
 		Short: "Verify that StewardKit runtime and compaction hooks are configured and up-to-date.",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if cmd.Flags().Changed("repo") && len(args) > 0 {
-				return fmt.Errorf("cannot specify both positional repo path and --repo")
-			}
-			homeDir, err := resolveHomeFlag(common.home)
+			repo, opts, err := a.resolveHarnessHookOptions(cmd, args, flags, "hooks harness check")
 			if err != nil {
-				return a.emitError("hooks harness check", err, common.asJSON)
-			}
-			repo, err := resolveHarnessCommandRepo(cmd, args, repoFlag, userFlag)
-			if err != nil {
-				return a.emitError("hooks harness check", err, common.asJSON)
+				return err
 			}
 
-			res, err := hooks.CheckHarnessHooks(cmd.Context(), repo, hooks.HarnessHookOptions{
-				Harness:      harnessFlag,
-				UserLevel:    userFlag,
-				SettingsPath: settingsFlag,
-				HomeDir:      homeDir,
-			})
+			res, err := hooks.CheckHarnessHooks(cmd.Context(), repo, opts)
 			if err != nil {
-				return a.emitError("hooks harness check", err, common.asJSON)
+				return a.emitError("hooks harness check", err, flags.common.asJSON)
 			}
 
-			if common.asJSON {
+			if flags.common.asJSON {
 				return a.emitCommandJSONStatus("hooks harness check", res, res.OK)
 			}
 
@@ -737,12 +751,11 @@ func (a *App) newHooksHarnessCheckCommand() *cobra.Command {
 		},
 	}
 
-	supportedHarnesses := strings.Join(hooks.SupportedHookHarnesses(), ", ")
-	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
-	cmd.Flags().StringVar(&harnessFlag, "harness", "claude", fmt.Sprintf("Target coding harness (%s; default: claude).", supportedHarnesses))
-	cmd.Flags().BoolVar(&userFlag, "user", false, "Check user-level harness settings instead of repo-level (when supported by the target harness).")
-	cmd.Flags().StringVar(&settingsFlag, "settings", "", "Optional override path to the harness hook settings file or directory.")
-	common.bind(cmd.Flags(), "Output hooks harness check results as JSON.")
+	flags.bind(
+		cmd.Flags(),
+		"Check user-level harness settings instead of repo-level (when supported by the target harness).",
+		"Output hooks harness check results as JSON.",
+	)
 	return cmd
 }
 

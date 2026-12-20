@@ -389,27 +389,99 @@ func extractFileWriteTargets(toolInput map[string]any) []string {
 	return out
 }
 
-func extractShellCommand(toolInput map[string]any) string {
+func posixSingleQuoteArgv(tokens []string) (string, string) {
+	if len(tokens) == 0 {
+		return "", ""
+	}
+	quoted := make([]string, len(tokens))
+	for i, tok := range tokens {
+		if strings.IndexByte(tok, 0) >= 0 {
+			return "", "raw NUL byte in shell command argv"
+		}
+		quoted[i] = "'" + strings.ReplaceAll(tok, "'", `'\''`) + "'"
+	}
+	return strings.Join(quoted, " "), ""
+}
+
+func decodeShellArgvValue(raw any) (string, string) {
+	switch v := raw.(type) {
+	case []string:
+		return posixSingleQuoteArgv(v)
+	case []any:
+		if len(v) == 0 {
+			return "", ""
+		}
+		tokens := make([]string, len(v))
+		for i, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return "", "non-string element in shell command argv"
+			}
+			tokens[i] = s
+		}
+		return posixSingleQuoteArgv(tokens)
+	default:
+		return "", "unsupported shell command field type"
+	}
+}
+
+func decodeShellCommandsList(raw any) (string, string) {
+	var items []string
+	switch list := raw.(type) {
+	case []string:
+		items = list
+	case []any:
+		items = make([]string, len(list))
+		for i, item := range list {
+			s, ok := item.(string)
+			if !ok {
+				return "", "non-string element in shell commands list"
+			}
+			items[i] = s
+		}
+	default:
+		return "", "unsupported shell commands field type"
+	}
+	parts := make([]string, 0, len(items))
+	for _, s := range items {
+		if strings.IndexByte(s, 0) >= 0 {
+			return "", "raw NUL byte in shell commands list"
+		}
+		if strings.TrimSpace(s) != "" {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(parts, "\n"), ""
+}
+
+func extractShellCommand(toolInput map[string]any) (string, string) {
 	if len(toolInput) == 0 {
-		return ""
+		return "", ""
 	}
 	for _, k := range []string{"command", "CommandLine", "command_line", "commandLine", "cmd", "script", "shell_command"} {
-		if v, ok := toolInput[k].(string); ok && strings.TrimSpace(v) != "" {
-			return v
+		raw, exists := toolInput[k]
+		if !exists || raw == nil {
+			continue
 		}
-	}
-	if rawList, ok := toolInput["commands"].([]any); ok && len(rawList) > 0 {
-		parts := make([]string, 0, len(rawList))
-		for _, item := range rawList {
-			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-				parts = append(parts, s)
+		if v, ok := raw.(string); ok {
+			if strings.TrimSpace(v) != "" {
+				return v, ""
 			}
+			continue
 		}
-		if len(parts) > 0 {
-			return strings.Join(parts, "\n")
+		if k == "command" || k == "cmd" {
+			cmdStr, invalid := decodeShellArgvValue(raw)
+			if invalid != "" || cmdStr != "" {
+				return cmdStr, invalid
+			}
+			continue
 		}
+		return "", "unsupported shell command field type"
 	}
-	return ""
+	if rawList, exists := toolInput["commands"]; exists && rawList != nil {
+		return decodeShellCommandsList(rawList)
+	}
+	return "", ""
 }
 
 func stripWinExtendedPrefixNorm(p string) string {
@@ -3740,7 +3812,13 @@ func evaluatePreToolUse(
 	var shellTruncated bool
 	var shellTruncateReason string
 	if isShell {
-		shellCmds, shellTruncated, shellTruncateReason = parseGuardShellCommands(extractShellCommand(input.ToolInput))
+		cmdStr, invalidReason := extractShellCommand(input.ToolInput)
+		if invalidReason != "" {
+			shellTruncated = true
+			shellTruncateReason = invalidReason
+		} else {
+			shellCmds, shellTruncated, shellTruncateReason = parseGuardShellCommands(cmdStr)
+		}
 	}
 
 	if dec := checkPreToolUseShellHardBans(shellCmds, resolvedRoot, effectiveCwd, cfg, event, opts.Platform); dec != nil {
@@ -4071,6 +4149,9 @@ func EvaluateGuard(
 	rawBaseDir := strings.TrimSpace(repoRoot)
 	if rawBaseDir == "" {
 		rawBaseDir = strings.TrimSpace(input.Cwd)
+	}
+	if rawBaseDir == "" {
+		rawBaseDir = strings.TrimSpace(opts.FallbackRepoDir)
 	}
 	effectiveRoot := rawBaseDir
 	if effectiveRoot != "" {

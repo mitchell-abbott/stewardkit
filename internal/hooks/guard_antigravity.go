@@ -286,7 +286,7 @@ func detectFormatFromTopLevel(rawObj map[string]json.RawMessage) string {
 
 	// Check unambiguous harness-specific event names before falling back to generic Claude.
 	switch readJSONStringField(rawObj, "hook_event_name") {
-	case "beforeShellExecution", "beforeMCPExecution", "afterFileEdit":
+	case "beforeShellExecution", "beforeMCPExecution", "afterFileEdit", "stop":
 		return HookFormatCursor
 	case "BeforeTool", "AfterTool", "PreCompress":
 		return HookFormatGemini
@@ -305,6 +305,10 @@ func detectFormatFromTopLevel(rawObj map[string]json.RawMessage) string {
 	if hasClaude {
 		return HookFormatClaude
 	}
+	if isCopilotCamelEventName(readJSONStringField(rawObj, "hookEventName")) ||
+		isCopilotCamelEventName(readJSONStringField(rawObj, "event")) {
+		return HookFormatCopilot
+	}
 	if !hasAnyJSONKey(rawObj, antigravityCamelKeys) && hasAnyJSONKey(rawObj, []string{"command"}) && hasAnyJSONKey(rawObj, []string{"workspace_roots", "cwd"}) {
 		return HookFormatCursor
 	}
@@ -312,6 +316,15 @@ func detectFormatFromTopLevel(rawObj map[string]json.RawMessage) string {
 		return HookFormatAntigravity
 	}
 	return HookFormatClaude
+}
+
+func isCopilotCamelEventName(ev string) bool {
+	switch ev {
+	case "preToolUse", "postToolUse", "sessionStart", "agentStop", "subagentStop":
+		return true
+	default:
+		return false
+	}
 }
 
 // DetectHookPayloadFormat resolves the effective wire format from an explicit
@@ -340,11 +353,11 @@ func DetectHookPayloadFormat(rawStdin []byte, explicitFormat string) (string, er
 
 func checkAmbiguousGuardEnvelope(rawObj map[string]json.RawMessage, format string) error {
 	hasClaude := hasAnyJSONKey(rawObj, claudeSnakeKeys)
-	if hasAnyJSONKey(rawObj, antigravityToolCallKeys) && (format == HookFormatClaude || hasClaude) {
-		return newHooksError("ambiguous guard payload: Antigravity toolCall cannot be mixed with Claude format or Claude snake_case fields")
+	if hasAnyJSONKey(rawObj, antigravityToolCallKeys) && (format != HookFormatAntigravity || hasClaude) {
+		return newHooksError("ambiguous guard payload: Antigravity toolCall cannot be mixed with non-Antigravity format or Claude snake_case fields")
 	}
-	if hasAnyJSONKey(rawObj, antigravityStopKeys) && (format == HookFormatClaude || hasClaude) {
-		return newHooksError("ambiguous guard payload: Antigravity Stop fields cannot be mixed with Claude format or Claude snake_case fields")
+	if hasAnyJSONKey(rawObj, antigravityStopKeys) && (format != HookFormatAntigravity || hasClaude) {
+		return newHooksError("ambiguous guard payload: Antigravity Stop fields cannot be mixed with non-Antigravity format or Claude snake_case fields")
 	}
 	return nil
 }
@@ -356,6 +369,23 @@ func firstNonEmptyString(values ...string) string {
 		}
 	}
 	return ""
+}
+
+type rawJSONField struct {
+	raw   json.RawMessage
+	label string
+}
+
+func decodeJSONStringObject(inner, label string) (map[string]any, error) {
+	innerTrim := strings.TrimSpace(inner)
+	if innerTrim == "" {
+		return nil, nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(innerTrim), &obj); err != nil {
+		return nil, wrapHooksError(err, "invalid %s encoded JSON object: %s", label, prescreens.RedactSecretsInText(err.Error()))
+	}
+	return obj, nil
 }
 
 // decodeObjectOrJSONString decodes a JSON field that may be either a JSON object
@@ -371,21 +401,40 @@ func decodeObjectOrJSONString(raw json.RawMessage, label string) (map[string]any
 		if err := json.Unmarshal(trimmed, &inner); err != nil {
 			return nil, wrapHooksError(err, "invalid %s JSON string: %s", label, prescreens.RedactSecretsInText(err.Error()))
 		}
-		innerTrim := strings.TrimSpace(inner)
-		if innerTrim == "" {
-			return nil, nil
-		}
-		var obj map[string]any
-		if err := json.Unmarshal([]byte(innerTrim), &obj); err != nil {
-			return nil, wrapHooksError(err, "invalid %s encoded JSON object: %s", label, prescreens.RedactSecretsInText(err.Error()))
-		}
-		return obj, nil
+		return decodeJSONStringObject(inner, label)
 	}
 	var obj map[string]any
 	if err := json.Unmarshal(trimmed, &obj); err != nil {
 		return nil, wrapHooksError(err, "invalid %s JSON object: %s", label, prescreens.RedactSecretsInText(err.Error()))
 	}
 	return obj, nil
+}
+
+func decodeFirstObjectOrJSONString(fields ...rawJSONField) (map[string]any, error) {
+	for _, f := range fields {
+		if len(bytes.TrimSpace(f.raw)) == 0 {
+			continue
+		}
+		decoded, err := decodeObjectOrJSONString(f.raw, f.label)
+		if err != nil {
+			return nil, err
+		}
+		if decoded != nil {
+			return decoded, nil
+		}
+	}
+	return nil, nil
+}
+
+func decodeWindsurfMCPToolArgs(rawArgs any) (map[string]any, error) {
+	switch v := rawArgs.(type) {
+	case map[string]any:
+		return v, nil
+	case string:
+		return decodeJSONStringObject(v, "windsurf mcp_tool_arguments")
+	default:
+		return nil, newHooksError("invalid windsurf mcp_tool_arguments: expected JSON object or JSON-encoded object string")
+	}
 }
 
 func parseCursorStdinPayload(trimmed []byte) (GuardInput, error) {
@@ -442,6 +491,24 @@ func parseCursorStdinPayload(trimmed []byte) (GuardInput, error) {
 	}, nil
 }
 
+func applyWindsurfMCPToolInfo(toolInfo map[string]any, toolName string, toolInput map[string]any) (string, map[string]any, error) {
+	if mcpName, ok := toolInfo["mcp_tool_name"].(string); ok && strings.TrimSpace(mcpName) != "" {
+		toolName = strings.TrimSpace(mcpName)
+	}
+	rawArgs, exists := toolInfo["mcp_tool_arguments"]
+	if !exists || rawArgs == nil {
+		return toolName, toolInput, nil
+	}
+	decoded, err := decodeWindsurfMCPToolArgs(rawArgs)
+	if err != nil {
+		return "", nil, err
+	}
+	if decoded != nil {
+		toolInput = decoded
+	}
+	return toolName, toolInput, nil
+}
+
 func parseWindsurfStdinPayload(trimmed []byte) (GuardInput, error) {
 	var ws windsurfStdinPayload
 	if err := json.Unmarshal(trimmed, &ws); err != nil {
@@ -457,11 +524,10 @@ func parseWindsurfStdinPayload(trimmed []byte) (GuardInput, error) {
 			toolInput = ws.ToolInfo
 		}
 		if strings.EqualFold(action, "pre_mcp_tool_use") {
-			if mcpName, ok := ws.ToolInfo["mcp_tool_name"].(string); ok && strings.TrimSpace(mcpName) != "" {
-				toolName = strings.TrimSpace(mcpName)
-			}
-			if mcpArgs, ok := ws.ToolInfo["mcp_tool_arguments"].(map[string]any); ok {
-				toolInput = mcpArgs
+			var err error
+			toolName, toolInput, err = applyWindsurfMCPToolInfo(ws.ToolInfo, toolName, toolInput)
+			if err != nil {
+				return GuardInput{}, err
 			}
 		}
 	}
@@ -502,14 +568,10 @@ func parseCopilotStdinPayload(trimmed []byte) (GuardInput, error) {
 	normEvent := normalizeGuardEventName(rawEvent)
 	toolName := firstNonEmptyString(cp.ToolName, cp.SnakeTool)
 	toolInput := cp.SnakeInput
-	if len(bytes.TrimSpace(cp.ToolArgs)) > 0 {
-		decoded, err := decodeObjectOrJSONString(cp.ToolArgs, "copilot toolArgs")
-		if err != nil {
-			return GuardInput{}, err
-		}
-		if decoded != nil {
-			toolInput = decoded
-		}
+	if decoded, err := decodeFirstObjectOrJSONString(rawJSONField{cp.ToolArgs, "copilot toolArgs"}); err != nil {
+		return GuardInput{}, err
+	} else if decoded != nil {
+		toolInput = decoded
 	}
 	toolResp := cp.ToolResponse
 	if toolResp == nil {
@@ -526,29 +588,6 @@ func parseCopilotStdinPayload(trimmed []byte) (GuardInput, error) {
 		ContinuationActive: cp.ContinuationActive || cp.StopHookActive,
 		Cwd:                strings.TrimSpace(cp.Cwd),
 	}, nil
-}
-
-func decodeClineEnvelopeArgs(env *clineToolEnvelope) (map[string]any, error) {
-	for _, pair := range []struct {
-		raw   json.RawMessage
-		label string
-	}{
-		{env.Parameters, "cline parameters"},
-		{env.Args, "cline args"},
-		{env.Arguments, "cline arguments"},
-		{env.Input, "cline input"},
-	} {
-		if len(bytes.TrimSpace(pair.raw)) > 0 {
-			decoded, err := decodeObjectOrJSONString(pair.raw, pair.label)
-			if err != nil {
-				return nil, err
-			}
-			if decoded != nil {
-				return decoded, nil
-			}
-		}
-	}
-	return nil, nil
 }
 
 func parseClineStdinPayload(trimmed []byte) (GuardInput, error) {
@@ -580,7 +619,12 @@ func parseClineStdinPayload(trimmed []byte) (GuardInput, error) {
 		if n := firstNonEmptyString(env.ToolName, env.Name); n != "" {
 			toolName = n
 		}
-		decoded, err := decodeClineEnvelopeArgs(env)
+		decoded, err := decodeFirstObjectOrJSONString(
+			rawJSONField{env.Parameters, "cline parameters"},
+			rawJSONField{env.Args, "cline args"},
+			rawJSONField{env.Arguments, "cline arguments"},
+			rawJSONField{env.Input, "cline input"},
+		)
 		if err != nil {
 			return GuardInput{}, err
 		}
@@ -620,26 +664,14 @@ func parseHermesStdinPayload(trimmed []byte) (GuardInput, error) {
 	rawEvent := firstNonEmptyString(hm.Event, hm.HookEventName)
 	toolName := firstNonEmptyString(hm.ToolName, hm.Tool, hm.Name)
 
-	var toolInput map[string]any
-	for _, pair := range []struct {
-		raw   json.RawMessage
-		label string
-	}{
-		{hm.ToolInput, "hermes tool_input"},
-		{hm.ToolArgs, "hermes tool_args"},
-		{hm.Args, "hermes args"},
-		{hm.Arguments, "hermes arguments"},
-	} {
-		if len(bytes.TrimSpace(pair.raw)) > 0 {
-			decoded, err := decodeObjectOrJSONString(pair.raw, pair.label)
-			if err != nil {
-				return GuardInput{}, err
-			}
-			if decoded != nil {
-				toolInput = decoded
-				break
-			}
-		}
+	toolInput, err := decodeFirstObjectOrJSONString(
+		rawJSONField{hm.ToolInput, "hermes tool_input"},
+		rawJSONField{hm.ToolArgs, "hermes tool_args"},
+		rawJSONField{hm.Args, "hermes args"},
+		rawJSONField{hm.Arguments, "hermes arguments"},
+	)
+	if err != nil {
+		return GuardInput{}, err
 	}
 	toolResp := hm.ToolResponse
 	if toolResp == nil {
@@ -772,14 +804,13 @@ func parseGuardStdinPayload(rawStdin []byte, explicitFormat string) (GuardInput,
 
 // NormalizeHarnessPayload translates any supported harness stdin hook payload
 // (across all 13 hook-capable wire formats) into StewardKit's canonical
-// GuardInput JSON representation.
+// GuardInput JSON representation with defense-in-depth secret redaction.
 func NormalizeHarnessPayload(raw []byte, format string) ([]byte, error) {
 	input, _, err := parseGuardStdinPayload(raw, format)
 	if err != nil {
 		return nil, err
 	}
-	type canonicalGuardInputAlias GuardInput
-	return prescreens.MarshalJSONNoEscape(canonicalGuardInputAlias(input))
+	return input.MarshalJSON()
 }
 
 func evaluateStopHook(
@@ -885,6 +916,165 @@ func FormatAntigravityCompactOutput(res *CompactReminderResult) ([]byte, error) 
 	})
 }
 
+func marshalGuardWire(payload map[string]any, stderr string, exitCode int) ([]byte, string, int, error) {
+	wire, err := prescreens.MarshalJSONNoEscape(payload)
+	return wire, stderr, exitCode, err
+}
+
+func formatCopilotGuardOutput(red GuardDecision) ([]byte, string, int, error) {
+	if red.Event == GuardEventStop {
+		if red.Decision == GuardDecisionContinue {
+			return marshalGuardWire(map[string]any{
+				"decision": "block",
+				"reason":   red.Reason,
+			}, "", 0)
+		}
+		return []byte("{}"), "", 0, nil
+	}
+	if red.Decision == GuardDecisionDeny {
+		return marshalGuardWire(map[string]any{
+			"permissionDecision":       GuardDecisionDeny,
+			"permissionDecisionReason": red.Reason,
+		}, "", 0)
+	}
+	if red.Event == GuardEventPostToolUse {
+		if red.AdditionalContext != "" {
+			return marshalGuardWire(map[string]any{
+				"additionalContext": red.AdditionalContext,
+			}, "", 0)
+		}
+		return []byte("{}"), "", 0, nil
+	}
+	payload := map[string]any{
+		"permissionDecision": GuardDecisionAllow,
+	}
+	if red.AdditionalContext != "" {
+		payload["additionalContext"] = red.AdditionalContext
+	}
+	return marshalGuardWire(payload, "", 0)
+}
+
+func formatCursorGuardOutput(red GuardDecision) ([]byte, string, int, error) {
+	if red.Event == GuardEventStop {
+		if red.Decision == GuardDecisionContinue {
+			return marshalGuardWire(map[string]any{
+				"followup_message": red.Reason,
+			}, "", 0)
+		}
+		return []byte("{}"), "", 0, nil
+	}
+	if red.Decision == GuardDecisionDeny {
+		return marshalGuardWire(map[string]any{
+			"permission":    GuardDecisionDeny,
+			"user_message":  red.Reason,
+			"agent_message": red.Reason,
+		}, "", 0)
+	}
+	if red.Event == GuardEventPostToolUse {
+		if red.AdditionalContext != "" {
+			return marshalGuardWire(map[string]any{
+				"additional_context": red.AdditionalContext,
+			}, "", 0)
+		}
+		return []byte("{}"), "", 0, nil
+	}
+	return marshalGuardWire(map[string]any{
+		"permission": GuardDecisionAllow,
+	}, "", 0)
+}
+
+func formatWindsurfGuardOutput(red GuardDecision) ([]byte, string, int, error) {
+	if red.Event == GuardEventStop {
+		if red.Decision == GuardDecisionContinue {
+			return marshalGuardWire(map[string]any{
+				"decision": GuardDecisionContinue,
+				"reason":   red.Reason,
+			}, red.Reason, 2)
+		}
+		return []byte("{}"), "", 0, nil
+	}
+	if red.Decision == GuardDecisionDeny {
+		return marshalGuardWire(map[string]any{
+			"decision": GuardDecisionDeny,
+			"reason":   red.Reason,
+		}, red.Reason, 2)
+	}
+	if red.AdditionalContext != "" {
+		return marshalGuardWire(map[string]any{
+			"additionalContext": red.AdditionalContext,
+		}, "", 0)
+	}
+	return []byte("{}"), "", 0, nil
+}
+
+func formatGeminiGuardOutput(red GuardDecision) ([]byte, string, int, error) {
+	if red.Decision == GuardDecisionDeny {
+		return marshalGuardWire(map[string]any{
+			"decision":      GuardDecisionDeny,
+			"reason":        red.Reason,
+			"systemMessage": red.Reason,
+		}, "", 0)
+	}
+	payload := map[string]any{
+		"decision": GuardDecisionAllow,
+	}
+	if red.AdditionalContext != "" {
+		evName := "AfterTool"
+		if red.Event == GuardEventPreToolUse {
+			evName = "BeforeTool"
+		}
+		payload["hookSpecificOutput"] = map[string]any{
+			"hookEventName":     evName,
+			"additionalContext": red.AdditionalContext,
+		}
+	}
+	return marshalGuardWire(payload, "", 0)
+}
+
+func formatClineGuardOutput(red GuardDecision) ([]byte, string, int, error) {
+	if red.Decision == GuardDecisionDeny {
+		return marshalGuardWire(map[string]any{
+			"cancel":       true,
+			"errorMessage": red.Reason,
+		}, "", 0)
+	}
+	payload := map[string]any{
+		"cancel": false,
+	}
+	if red.AdditionalContext != "" {
+		payload["contextModification"] = red.AdditionalContext
+	}
+	return marshalGuardWire(payload, "", 0)
+}
+
+func formatHermesGuardOutput(red GuardDecision) ([]byte, string, int, error) {
+	if red.Event == GuardEventStop {
+		if red.Decision == GuardDecisionContinue {
+			return marshalGuardWire(map[string]any{
+				"decision": GuardDecisionContinue,
+				"reason":   red.Reason,
+			}, red.Reason, 2)
+		}
+		return marshalGuardWire(map[string]any{
+			"decision": GuardDecisionAllow,
+		}, "", 0)
+	}
+	if red.Decision == GuardDecisionDeny {
+		return marshalGuardWire(map[string]any{
+			"decision": GuardDecisionDeny,
+			"rule":     red.Rule,
+			"reason":   red.Reason,
+		}, red.Reason, 2)
+	}
+	payload := map[string]any{
+		"decision": GuardDecisionAllow,
+	}
+	if red.AdditionalContext != "" {
+		payload["additional_context"] = red.AdditionalContext
+	}
+	return marshalGuardWire(payload, "", 0)
+}
+
 // FormatGuardOutput serializes a GuardDecision into the target harness wire
 // protocol across all 13 hook-capable formats, returning stdout JSON bytes,
 // optional stderr summary text, process exit code, and any formatting error.
@@ -905,174 +1095,18 @@ func FormatGuardOutput(dec GuardDecision, format string) (stdout []byte, stderr 
 	case HookFormatAntigravity:
 		wire, ferr := FormatAntigravityGuardOutput(&red)
 		return wire, "", 0, ferr
-
 	case HookFormatCopilot:
-		if red.Event == GuardEventStop {
-			if red.Decision == GuardDecisionContinue {
-				wire, ferr := prescreens.MarshalJSONNoEscape(map[string]any{
-					"decision": "block",
-					"reason":   red.Reason,
-				})
-				return wire, "", 0, ferr
-			}
-			return []byte("{}"), "", 0, nil
-		}
-		if red.Decision == GuardDecisionDeny {
-			wire, ferr := prescreens.MarshalJSONNoEscape(map[string]any{
-				"permissionDecision":       GuardDecisionDeny,
-				"permissionDecisionReason": red.Reason,
-			})
-			return wire, "", 0, ferr
-		}
-		if red.Event == GuardEventPostToolUse {
-			if red.AdditionalContext != "" {
-				wire, ferr := prescreens.MarshalJSONNoEscape(map[string]any{
-					"additionalContext": red.AdditionalContext,
-				})
-				return wire, "", 0, ferr
-			}
-			return []byte("{}"), "", 0, nil
-		}
-		payload := map[string]any{
-			"permissionDecision": GuardDecisionAllow,
-		}
-		if red.AdditionalContext != "" {
-			payload["additionalContext"] = red.AdditionalContext
-		}
-		wire, ferr := prescreens.MarshalJSONNoEscape(payload)
-		return wire, "", 0, ferr
-
+		return formatCopilotGuardOutput(red)
 	case HookFormatCursor:
-		if red.Event == GuardEventStop {
-			if red.Decision == GuardDecisionContinue {
-				wire, ferr := prescreens.MarshalJSONNoEscape(map[string]any{
-					"followup_message": red.Reason,
-				})
-				return wire, "", 0, ferr
-			}
-			return []byte("{}"), "", 0, nil
-		}
-		if red.Decision == GuardDecisionDeny {
-			wire, ferr := prescreens.MarshalJSONNoEscape(map[string]any{
-				"permission":    GuardDecisionDeny,
-				"user_message":  red.Reason,
-				"agent_message": red.Reason,
-			})
-			return wire, "", 0, ferr
-		}
-		if red.Event == GuardEventPostToolUse {
-			if red.AdditionalContext != "" {
-				wire, ferr := prescreens.MarshalJSONNoEscape(map[string]any{
-					"additional_context": red.AdditionalContext,
-				})
-				return wire, "", 0, ferr
-			}
-			return []byte("{}"), "", 0, nil
-		}
-		wire, ferr := prescreens.MarshalJSONNoEscape(map[string]any{
-			"permission": GuardDecisionAllow,
-		})
-		return wire, "", 0, ferr
-
+		return formatCursorGuardOutput(red)
 	case HookFormatWindsurf:
-		if red.Event == GuardEventStop {
-			if red.Decision == GuardDecisionContinue {
-				wire, ferr := prescreens.MarshalJSONNoEscape(map[string]any{
-					"decision": GuardDecisionContinue,
-					"reason":   red.Reason,
-				})
-				return wire, red.Reason, 2, ferr
-			}
-			return []byte("{}"), "", 0, nil
-		}
-		if red.Decision == GuardDecisionDeny {
-			wire, ferr := prescreens.MarshalJSONNoEscape(map[string]any{
-				"decision": GuardDecisionDeny,
-				"reason":   red.Reason,
-			})
-			return wire, red.Reason, 2, ferr
-		}
-		if red.AdditionalContext != "" {
-			wire, ferr := prescreens.MarshalJSONNoEscape(map[string]any{
-				"additionalContext": red.AdditionalContext,
-			})
-			return wire, "", 0, ferr
-		}
-		return []byte("{}"), "", 0, nil
-
+		return formatWindsurfGuardOutput(red)
 	case HookFormatGemini:
-		if red.Decision == GuardDecisionDeny {
-			wire, ferr := prescreens.MarshalJSONNoEscape(map[string]any{
-				"decision":      GuardDecisionDeny,
-				"reason":        red.Reason,
-				"systemMessage": red.Reason,
-			})
-			return wire, "", 0, ferr
-		}
-		payload := map[string]any{
-			"decision": GuardDecisionAllow,
-		}
-		if red.AdditionalContext != "" {
-			evName := "AfterTool"
-			if red.Event == GuardEventPreToolUse {
-				evName = "BeforeTool"
-			}
-			payload["hookSpecificOutput"] = map[string]any{
-				"hookEventName":     evName,
-				"additionalContext": red.AdditionalContext,
-			}
-		}
-		wire, ferr := prescreens.MarshalJSONNoEscape(payload)
-		return wire, "", 0, ferr
-
+		return formatGeminiGuardOutput(red)
 	case HookFormatCline:
-		if red.Decision == GuardDecisionDeny {
-			wire, ferr := prescreens.MarshalJSONNoEscape(map[string]any{
-				"cancel":       true,
-				"errorMessage": red.Reason,
-			})
-			return wire, "", 0, ferr
-		}
-		payload := map[string]any{
-			"cancel": false,
-		}
-		if red.AdditionalContext != "" {
-			payload["contextModification"] = red.AdditionalContext
-		}
-		wire, ferr := prescreens.MarshalJSONNoEscape(payload)
-		return wire, "", 0, ferr
-
+		return formatClineGuardOutput(red)
 	case HookFormatHermes:
-		if red.Event == GuardEventStop {
-			if red.Decision == GuardDecisionContinue {
-				wire, ferr := prescreens.MarshalJSONNoEscape(map[string]any{
-					"decision": GuardDecisionContinue,
-					"reason":   red.Reason,
-				})
-				return wire, red.Reason, 2, ferr
-			}
-			wire, ferr := prescreens.MarshalJSONNoEscape(map[string]any{
-				"decision": GuardDecisionAllow,
-			})
-			return wire, "", 0, ferr
-		}
-		if red.Decision == GuardDecisionDeny {
-			wire, ferr := prescreens.MarshalJSONNoEscape(map[string]any{
-				"decision": GuardDecisionDeny,
-				"rule":     red.Rule,
-				"reason":   red.Reason,
-			})
-			return wire, red.Reason, 2, ferr
-		}
-		payload := map[string]any{
-			"decision": GuardDecisionAllow,
-		}
-		if red.AdditionalContext != "" {
-			payload["additional_context"] = red.AdditionalContext
-		}
-		wire, ferr := prescreens.MarshalJSONNoEscape(payload)
-		return wire, "", 0, ferr
-
+		return formatHermesGuardOutput(red)
 	default:
 		// Claude-compatible formats: claude, codex, junie, qwen, kiro, factory.
 		wire, ferr := red.MarshalJSON()
@@ -1081,6 +1115,9 @@ func FormatGuardOutput(dec GuardDecision, format string) (stdout []byte, stderr 
 		}
 		if red.Decision == GuardDecisionDeny {
 			return wire, fmt.Sprintf("DENY  %s  %s", red.Rule, red.Reason), 2, nil
+		}
+		if red.Event == GuardEventStop && red.Decision == GuardDecisionContinue {
+			return wire, fmt.Sprintf("CONTINUE  %s  %s", red.Rule, red.Reason), 2, nil
 		}
 		return wire, "", 0, nil
 	}

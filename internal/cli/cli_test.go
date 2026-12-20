@@ -2,18 +2,23 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/cli"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/hooks"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 	"github.com/mitchell-abbott/stewardkit/internal/version"
 )
 
@@ -364,6 +369,238 @@ harnesses = ["antigravity", "claude", "codex", "copilot", "junie"]
 			if err := json.Unmarshal([]byte(cOut), &decoded); err != nil {
 				t.Errorf("hooks compact-reminder --format %s invalid JSON: %v\n%s", fmtName, err, cOut)
 			}
+		}
+	})
+
+	t.Run("w4c_r1_2_windsurf_tool_info_cwd_guard_and_compact", func(t *testing.T) {
+		t.Parallel()
+		wsTmp := makeTempDirResolved(t)
+		wsHome := filepath.Join(wsTmp, "home")
+		wsRepo := filepath.Join(wsTmp, "windsurf-project-repo")
+		if err := os.MkdirAll(wsHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFixtureFile(t, wsRepo, config.ConfigFilename, `[stewardkit]
+schema_version = 1
+profile = "standard"
+orchestration_mode = "single-agent"
+
+[stewardkit.bar]
+protected_files = ["docs/intent.md", "windsurf_custom_protected.txt"]
+`)
+		writeFixtureFile(t, wsRepo, "docs/intent.md", "# Intent\n")
+		writeFixtureFile(t, wsRepo, "windsurf_custom_protected.txt", "locked\n")
+		initGitFixture(t, wsRepo, "main")
+		runGitFixture(t, wsRepo, "add", "-A")
+		runGitFixture(t, wsRepo, "commit", "-m", "initial")
+		runGitFixture(t, wsRepo, "checkout", "-b", "feat/windsurf-tool-info-cwd-pin")
+
+		// No --repo or positional repo arg: CLI must resolve wsRepo from Windsurf tool_info.cwd,
+		// not shadow it with "." (internal/cli).
+		for _, targetFile := range []string{"docs/intent.md", "windsurf_custom_protected.txt"} {
+			payloadBytes, err := json.Marshal(map[string]any{
+				"agent_action_name": "pre_write_code",
+				"tool_info": map[string]any{
+					"cwd":       wsRepo,
+					"file_path": targetFile,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gApp := &cli.App{Stdin: bytes.NewReader(payloadBytes)}
+			c, gOut, gErr := runCLI(t, gApp, "hooks", "guard", "--event", "PreToolUse", "--format", "windsurf", "--home", wsHome)
+			if c != 2 {
+				t.Fatalf("windsurf guard(%s) via tool_info.cwd exit = %d, want 2 (out=%s err=%s)", targetFile, c, gOut, gErr)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(gOut), &decoded); err != nil {
+				t.Fatalf("windsurf guard(%s) invalid JSON: %v\n%s", targetFile, err, gOut)
+			}
+			if decoded["decision"] != "deny" {
+				t.Errorf("windsurf guard(%s) decision = %v, want deny (out=%s)", targetFile, decoded["decision"], gOut)
+			}
+			if !strings.Contains(gOut, targetFile) {
+				t.Errorf("windsurf guard(%s) expected target path in reason, got %s", targetFile, gOut)
+			}
+		}
+
+		// compact-reminder without --repo must also resolve wsRepo via Windsurf tool_info.cwd.
+		compactStdin, err := json.Marshal(map[string]any{
+			"agent_action_name": "pre_compact",
+			"tool_info": map[string]any{
+				"cwd": wsRepo,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cApp := &cli.App{Stdin: bytes.NewReader(compactStdin)}
+		c, cOut, cErr := runCLI(t, cApp, "hooks", "compact-reminder", "--event", "PreCompact", "--format", "windsurf", "--home", wsHome)
+		if c != 0 {
+			t.Fatalf("windsurf compact-reminder via tool_info.cwd exit = %d, want 0 (out=%s err=%s)", c, cOut, cErr)
+		}
+		var cDecoded map[string]any
+		if err := json.Unmarshal([]byte(cOut), &cDecoded); err != nil {
+			t.Fatalf("windsurf compact-reminder invalid JSON: %v\n%s", err, cOut)
+		}
+		addCtx, _ := cDecoded["additionalContext"].(string)
+		if !strings.Contains(addCtx, "feat/windsurf-tool-info-cwd-pin") || !strings.Contains(addCtx, "standard") {
+			t.Errorf("windsurf compact-reminder did not resolve project repo via tool_info.cwd; additionalContext=%q", addCtx)
+		}
+	})
+
+	t.Run("w4c_r1_3_active_freeze_stop_exit_2_claude", func(t *testing.T) {
+		t.Parallel()
+		fTmp := makeTempDirResolved(t)
+		fHome := filepath.Join(fTmp, "home")
+		fRepo := filepath.Join(fTmp, "freeze-stop-repo")
+		if err := os.MkdirAll(fHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFixtureFile(t, fRepo, config.ConfigFilename, `[stewardkit]
+schema_version = 1
+profile = "strict"
+`)
+		writeFixtureFile(t, fRepo, "main.go", "package main\n")
+		initGitFixture(t, fRepo, "main")
+		runGitFixture(t, fRepo, "add", "-A")
+		runGitFixture(t, fRepo, "commit", "-m", "initial")
+		runGitFixture(t, fRepo, "checkout", "-b", "feat/freeze-stop-pin")
+
+		if _, err := sweepreceipt.AcquireFreeze(context.Background(), fRepo, sweepreceipt.FreezeOptions{
+			HomeDir: fHome,
+			Reason:  "frozen review pass in progress",
+		}); err != nil {
+			t.Fatalf("AcquireFreeze failed: %v", err)
+		}
+
+		// Non-JSON & --json modes across claude and codex: exit 2 + decision=continue + active_freeze.
+		for _, fmtName := range []string{"claude", "codex"} {
+			gApp := &cli.App{Stdin: strings.NewReader(`{"hook_event_name":"Stop"}`)}
+			c, gOut, gErr := runCLI(t, gApp, "hooks", "guard", fRepo, "--event", "Stop", "--format", fmtName, "--home", fHome)
+			if c != 2 {
+				t.Fatalf("%s Stop guard during active freeze exit = %d, want 2 (out=%s err=%s)", fmtName, c, gOut, gErr)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(gOut), &decoded); err != nil {
+				t.Fatalf("%s Stop guard invalid JSON: %v\n%s", fmtName, err, gOut)
+			}
+			if decoded["decision"] != "continue" || decoded["rule"] != "active_freeze" {
+				t.Errorf("%s Stop guard payload = %+v, want decision=continue rule=active_freeze", fmtName, decoded)
+			}
+			if strings.TrimSpace(gErr) == "" || !strings.Contains(gErr, "CONTINUE") || !strings.Contains(gErr, "active_freeze") {
+				t.Errorf("%s Stop guard stderr = %q, want non-empty CONTINUE active_freeze line", fmtName, gErr)
+			}
+
+			gJSONApp := &cli.App{Stdin: strings.NewReader(`{"hook_event_name":"Stop"}`)}
+			c, gJSONOut, gJSONErr := runCLI(t, gJSONApp, "hooks", "guard", fRepo, "--event", "Stop", "--format", fmtName, "--home", fHome, "--json")
+			if c != 2 {
+				t.Fatalf("%s Stop guard --json exit = %d, want 2 (out=%s err=%s)", fmtName, c, gJSONOut, gJSONErr)
+			}
+			if strings.TrimSpace(gJSONErr) != "" {
+				t.Errorf("%s Stop guard --json expected empty stderr, got %q", fmtName, gJSONErr)
+			}
+		}
+	})
+
+	t.Run("w4c_r1_2_guard_cwd_fallback_without_repo_or_stdin_cwd", func(t *testing.T) {
+		t.Parallel()
+		cTmp := makeTempDirResolved(t)
+		cHome := filepath.Join(cTmp, "home")
+		cRepo := filepath.Join(cTmp, "cwd-fallback-repo")
+		if err := os.MkdirAll(cHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFixtureFile(t, cRepo, config.ConfigFilename, `[stewardkit]
+schema_version = 1
+profile = "strict"
+
+[stewardkit.bar]
+protected_files = ["docs/intent.md", "cwd_fallback_locked.txt"]
+`)
+		writeFixtureFile(t, cRepo, "docs/intent.md", "# Intent\n")
+		writeFixtureFile(t, cRepo, "cwd_fallback_locked.txt", "locked\n")
+		initGitFixture(t, cRepo, "main")
+		runGitFixture(t, cRepo, "add", "-A")
+		runGitFixture(t, cRepo, "commit", "-m", "initial")
+		runGitFixture(t, cRepo, "checkout", "-b", "feat/cwd-fallback-pin")
+
+		// Build the real binary into cTmp so we can execute with cmd.Dir = cRepo
+		// without mutating the test process's global working directory (t.Parallel-safe).
+		binName := "stewardkit-cwd-test"
+		if runtime.GOOS == "windows" {
+			binName += ".exe"
+		}
+		binPath := filepath.Join(cTmp, binName)
+		buildCtx, buildCancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer buildCancel()
+		buildCmd := exec.CommandContext(buildCtx, "go", "build", "-o", binPath, "../../cmd/stewardkit")
+		if buildOut, err := buildCmd.CombinedOutput(); err != nil {
+			t.Fatalf("go build stewardkit failed: %v\n%s", err, string(buildOut))
+		}
+
+		runInCwd := func(stdin string, args ...string) (int, string, string) {
+			t.Helper()
+			runCtx, runCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer runCancel()
+			cmd := exec.CommandContext(runCtx, binPath, args...)
+			cmd.Dir = cRepo
+			cmd.Stdin = strings.NewReader(stdin)
+			var outBuf, errBuf bytes.Buffer
+			cmd.Stdout = &outBuf
+			cmd.Stderr = &errBuf
+			err := cmd.Run()
+			code := 0
+			if err != nil {
+				var exitErr *exec.ExitError
+				if errors.As(err, &exitErr) {
+					code = exitErr.ExitCode()
+				} else {
+					t.Fatalf("exec stewardkit %v failed: %v", args, err)
+				}
+			}
+			return code, outBuf.String(), errBuf.String()
+		}
+
+		// 1. PreToolUse without --repo and without cwd in stdin must fall back to "." (cRepo) and deny protected files.
+		for _, protectedTarget := range []string{"docs/intent.md", "cwd_fallback_locked.txt"} {
+			stdinJSON := `{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"` + protectedTarget + `"}}`
+			code, outStr, errStr := runInCwd(stdinJSON, "hooks", "guard", "--event", "PreToolUse", "--format", "claude", "--home", cHome)
+			if code != 2 {
+				t.Fatalf("cwd fallback PreToolUse(%s) exit = %d, want 2 (out=%s err=%s)", protectedTarget, code, outStr, errStr)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(outStr), &decoded); err != nil {
+				t.Fatalf("cwd fallback PreToolUse(%s) invalid JSON: %v\n%s", protectedTarget, err, outStr)
+			}
+			if decoded["decision"] != "deny" || decoded["rule"] != "protected_files" {
+				t.Errorf("cwd fallback PreToolUse(%s) payload = %+v, want decision=deny rule=protected_files", protectedTarget, decoded)
+			}
+		}
+
+		// 2. Acquire active freeze, then run Stop without --repo and without cwd in stdin:
+		// must fall back to "." (cRepo), detect active_freeze, and exit 2.
+		if _, err := sweepreceipt.AcquireFreeze(context.Background(), cRepo, sweepreceipt.FreezeOptions{
+			HomeDir: cHome,
+			Reason:  "cwd fallback active freeze check",
+		}); err != nil {
+			t.Fatalf("AcquireFreeze failed: %v", err)
+		}
+
+		code, stopOut, stopErr := runInCwd(`{"hook_event_name":"Stop"}`, "hooks", "guard", "--event", "Stop", "--format", "claude", "--home", cHome)
+		if code != 2 {
+			t.Fatalf("cwd fallback Stop exit = %d, want 2 (out=%s err=%s)", code, stopOut, stopErr)
+		}
+		var stopDecoded map[string]any
+		if err := json.Unmarshal([]byte(stopOut), &stopDecoded); err != nil {
+			t.Fatalf("cwd fallback Stop invalid JSON: %v\n%s", err, stopOut)
+		}
+		if stopDecoded["decision"] != "continue" || stopDecoded["rule"] != "active_freeze" {
+			t.Errorf("cwd fallback Stop payload = %+v, want decision=continue rule=active_freeze", stopDecoded)
+		}
+		if strings.TrimSpace(stopErr) == "" || !strings.HasPrefix(stopErr, "CONTINUE  active_freeze") {
+			t.Errorf("cwd fallback Stop stderr = %q, want non-empty CONTINUE active_freeze line", stopErr)
 		}
 	})
 }

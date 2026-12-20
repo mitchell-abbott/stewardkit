@@ -16,8 +16,47 @@ import (
 )
 
 func TestHarnessHookRegistryAndInstallCheckAll19Harnesses(t *testing.T) {
-	t.Parallel()
 	ctx := context.Background()
+
+	t.Run("AmbientHermesHomeFailClosedWhenHomeUnsetOrUnresolvable", func(t *testing.T) {
+		repo, home, _ := initTestGitRepo(t, minimalProjectTOML)
+		outsideHermes := filepath.Join(t.TempDir(), "outside-hermes")
+		if err := os.MkdirAll(outsideHermes, 0o755); err != nil {
+			t.Fatalf("mkdir outsideHermes: %v", err)
+		}
+		t.Setenv("HERMES_HOME", outsideHermes)
+
+		for _, tc := range []struct {
+			name    string
+			homeEnv string
+		}{
+			{"unset_HOME", ""},
+			{"unresolvable_HOME", filepath.Join(t.TempDir(), "does-not-exist-home")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("HOME", tc.homeEnv)
+				if runtime.GOOS == "windows" {
+					t.Setenv("USERPROFILE", tc.homeEnv)
+				}
+				// opts.Env == nil triggers ambient env lookup; custom opts.HomeDir MUST
+				// fail closed and ignore outside HERMES_HOME.
+				inst, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{
+					Harness:   "hermes",
+					UserLevel: true,
+					HomeDir:   home,
+				})
+				if err != nil || !inst.OK {
+					t.Fatalf("InstallHarnessHooks(hermes, %s) = (%+v, %v)", tc.name, inst, err)
+				}
+				if !strings.HasSuffix(filepath.ToSlash(inst.SettingsPath), "/.hermes/config.yaml") {
+					t.Fatalf("expected fallback under custom HomeDir/.hermes/config.yaml, got %q", inst.SettingsPath)
+				}
+				if _, serr := os.Stat(filepath.Join(outsideHermes, "config.yaml")); !os.IsNotExist(serr) {
+					t.Fatalf("ambient outside HERMES_HOME must NEVER be written when HOME is %s", tc.name)
+				}
+			})
+		}
+	})
 
 	t.Run("RegistryMatchesCanonicalHarnesses19OrderAndCounts", func(t *testing.T) {
 		t.Parallel()
@@ -145,11 +184,11 @@ func TestHarnessHookRegistryAndInstallCheckAll19Harnesses(t *testing.T) {
 				// 7. User-level behavior.
 				userOpts := HarnessHookOptions{Harness: id, UserLevel: true, HomeDir: home, Env: env}
 				if id == "copilot" {
-					if _, err := InstallHarnessHooks(ctx, repo, userOpts); err == nil || !strings.Contains(err.Error(), ".github/hooks") {
-						t.Fatalf("[copilot] expected clear repo-scoped error for --user, got %v", err)
+					if _, err := InstallHarnessHooks(ctx, repo, userOpts); err == nil || !strings.Contains(err.Error(), ".github/hooks") || !strings.Contains(err.Error(), "--settings") {
+						t.Fatalf("[copilot] expected clear repo-scoped error mentioning --settings for --user, got %v", err)
 					}
-					if _, err := CheckHarnessHooks(ctx, repo, userOpts); err == nil || !strings.Contains(err.Error(), ".github/hooks") {
-						t.Fatalf("[copilot] expected clear repo-scoped check error for --user, got %v", err)
+					if _, err := CheckHarnessHooks(ctx, repo, userOpts); err == nil || !strings.Contains(err.Error(), ".github/hooks") || !strings.Contains(err.Error(), "--settings") {
+						t.Fatalf("[copilot] expected clear repo-scoped check error mentioning --settings for --user, got %v", err)
 					}
 					customFile := filepath.Join(home, "custom-copilot-hooks.json")
 					customOpts := HarnessHookOptions{Harness: id, UserLevel: true, SettingsPath: customFile, HomeDir: home, Env: env}
@@ -240,6 +279,44 @@ hooks:
 			t.Fatalf("CheckHarnessHooks(malformed YAML) = (%+v, %v), want drifted", chkBad, err)
 		}
 
+		// W4C-R1-7: Quoted string fail_closed: "true" MUST fail drift check.
+		quotedBool := strings.Replace(merged, "fail_closed: true", `fail_closed: "true"`, 1)
+		writeTestFile(t, yamlPath, quotedBool, 0o644)
+		chkQuoted, err := CheckHarnessHooks(ctx, repo, HarnessHookOptions{Harness: "hermes", HomeDir: home, Env: env})
+		if err != nil || chkQuoted.OK || chkQuoted.Action != HarnessActionDrifted {
+			t.Fatalf("CheckHarnessHooks(quoted fail_closed) = (%+v, %v), want drifted", chkQuoted, err)
+		}
+
+		// W4C-R1-7: Duplicate mapping keys (fail_closed and hooks) and multi-doc YAML
+		// MUST fail closed on both InstallHarnessHooks and CheckHarnessHooks.
+		diffYAMLPayloads := []struct {
+			name string
+			body string
+		}{
+			{
+				name: "duplicate_fail_closed",
+				body: "hooks:\n  pre_tool_call:\n    - command: \"stewardkit hooks guard --event PreToolUse --format hermes\"\n      fail_closed: true\n      fail_closed: false\n  post_tool_call:\n    - command: \"stewardkit hooks guard --event PostToolUse --format hermes\"\n  on_session_start:\n    - command: \"stewardkit hooks compact-reminder --event SessionStart --format hermes\"\n  subagent_stop:\n    - command: \"stewardkit hooks guard --event Stop --format hermes\"\n",
+			},
+			{
+				name: "duplicate_hooks_top_key",
+				body: "hooks:\n  pre_tool_call:\n    - command: \"stewardkit hooks guard --event PreToolUse --format hermes\"\n      fail_closed: true\nhooks:\n  pre_tool_call: []\n",
+			},
+			{
+				name: "multi_document_yaml",
+				body: "---\nhooks:\n  pre_tool_call:\n    - command: \"stewardkit hooks guard --event PreToolUse --format hermes\"\n      fail_closed: true\n---\nhooks: {}\n",
+			},
+		}
+		for _, tc := range diffYAMLPayloads {
+			writeTestFile(t, yamlPath, tc.body, 0o644)
+			if _, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{Harness: "hermes", HomeDir: home, Env: env}); err == nil {
+				t.Errorf("InstallHarnessHooks(hermes, %s) should fail closed", tc.name)
+			}
+			chkDiff, err := CheckHarnessHooks(ctx, repo, HarnessHookOptions{Harness: "hermes", HomeDir: home, Env: env})
+			if err != nil || chkDiff.OK || chkDiff.Action != HarnessActionDrifted {
+				t.Errorf("CheckHarnessHooks(hermes, %s) = (%+v, %v), want drifted", tc.name, chkDiff, err)
+			}
+		}
+
 		// $HERMES_HOME override under --user.
 		hermesHomeDir := filepath.Join(home, "custom-hermes-home")
 		hermesEnv := make(map[string]string, len(env)+1)
@@ -316,6 +393,108 @@ hooks:
 			chkFixed, err := CheckHarnessHooks(ctx, freshRepo, freshOpts)
 			if err != nil || !chkFixed.OK || chkFixed.Action != HarnessActionUpToDate {
 				t.Fatalf("Cline check after chmod repair = (%+v, %v), want up_to_date", chkFixed, err)
+			}
+		}
+
+		// W4C-R1-9: Injecting extra lines (e.g. `exit 0` before `exec stewardkit ...`)
+		// while retaining sentinel + canonical command MUST be caught as drifted and repaired.
+		injected := "#!/usr/bin/env bash\n" + clineManagedHookSentinel + "\nexit 0\nexec stewardkit hooks guard --event PreToolUse --format cline\n"
+		writeTestFile(t, freshPre, injected, 0o755)
+		chkInjected, err := CheckHarnessHooks(ctx, freshRepo, freshOpts)
+		if err != nil || chkInjected.OK || chkInjected.Action != HarnessActionDrifted {
+			t.Fatalf("Cline injected exit 0 check = (%+v, %v), want drifted", chkInjected, err)
+		}
+		repaired, err := InstallHarnessHooks(ctx, freshRepo, freshOpts)
+		if err != nil || !repaired.OK || repaired.Action != HarnessActionInstalled {
+			t.Fatalf("Cline repair after injected exit 0 = (%+v, %v), want installed", repaired, err)
+		}
+		chkAfterRepair, err := CheckHarnessHooks(ctx, freshRepo, freshOpts)
+		if err != nil || !chkAfterRepair.OK || chkAfterRepair.Action != HarnessActionUpToDate {
+			t.Fatalf("Cline check after exit 0 repair = (%+v, %v), want up_to_date", chkAfterRepair, err)
+		}
+	})
+
+	t.Run("CustomSettingsPathContainmentSymlinksTildeAndTrailingSep", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+
+		// 1. Repo-relative ../ escape fails closed on install & check.
+		escapeOpts := HarnessHookOptions{Harness: "claude", SettingsPath: "../escape.json", HomeDir: home, Env: env}
+		if _, err := InstallHarnessHooks(ctx, repo, escapeOpts); err == nil {
+			t.Errorf("InstallHarnessHooks with ../escape.json should fail closed")
+		}
+		if _, err := CheckHarnessHooks(ctx, repo, escapeOpts); err == nil {
+			t.Errorf("CheckHarnessHooks with ../escape.json should fail closed")
+		}
+
+		// 2. Trailing separator and . / .. leaf segments rejected for file-based harnesses.
+		for _, badPath := range []string{"custom/settings.json/", "custom/.", "custom/..", "~"} {
+			badOpts := HarnessHookOptions{Harness: "claude", SettingsPath: badPath, HomeDir: home, Env: env}
+			if _, err := InstallHarnessHooks(ctx, repo, badOpts); err == nil {
+				t.Errorf("InstallHarnessHooks(%q) should reject malformed file target", badPath)
+			}
+			if _, err := CheckHarnessHooks(ctx, repo, badOpts); err == nil {
+				t.Errorf("CheckHarnessHooks(%q) should reject malformed file target", badPath)
+			}
+		}
+
+		// 3. Leading ~/ expands against opts.HomeDir (not host $HOME).
+		tildeInst, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{
+			Harness:      "claude",
+			SettingsPath: "~/custom-tilde.json",
+			HomeDir:      home,
+			Env:          env,
+		})
+		if err != nil || !tildeInst.OK || tildeInst.Action != HarnessActionInstalled {
+			t.Fatalf("InstallHarnessHooks(~/custom-tilde.json) = (%+v, %v)", tildeInst, err)
+		}
+		resolvedHome := home
+		if evalHome, eerr := filepath.EvalSymlinks(home); eerr == nil {
+			resolvedHome = evalHome
+		}
+		if !strings.HasPrefix(tildeInst.SettingsPath, resolvedHome) || !strings.HasSuffix(filepath.ToSlash(tildeInst.SettingsPath), "/custom-tilde.json") {
+			t.Errorf("~/custom-tilde.json resolved to %q, want under %q", tildeInst.SettingsPath, resolvedHome)
+		}
+		tildeChk, err := CheckHarnessHooks(ctx, repo, HarnessHookOptions{
+			Harness:      "claude",
+			SettingsPath: "~/custom-tilde.json",
+			HomeDir:      home,
+			Env:          env,
+		})
+		if err != nil || !tildeChk.OK || tildeChk.Action != HarnessActionUpToDate {
+			t.Fatalf("CheckHarnessHooks(~/custom-tilde.json) = (%+v, %v), want up_to_date", tildeChk, err)
+		}
+
+		// 4. Intermediate symlinks (repo-relative, repo-absolute, and link/../) rejected on Unix.
+		if runtime.GOOS != "windows" {
+			outside := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(outside, "existing_sub"), 0o755); err != nil {
+				t.Fatalf("mkdir outside/existing_sub: %v", err)
+			}
+			if err := os.Symlink(outside, filepath.Join(repo, "link")); err != nil {
+				t.Fatalf("symlink repo/link: %v", err)
+			}
+			for _, tc := range []struct {
+				harness string
+				path    string
+			}{
+				{"claude", "link/existing_sub/settings.json"},
+				{"claude", filepath.Join(repo, "link", "existing_sub", "settings.json")},
+				{"claude", "link/../settings.json"},
+				{"hermes", "link/existing_sub/config.yaml"},
+				{"cline", "link/existing_sub"},
+				{"cline", filepath.Join(repo, "link", "existing_sub")},
+			} {
+				symOpts := HarnessHookOptions{Harness: tc.harness, SettingsPath: tc.path, HomeDir: home, Env: env}
+				if _, err := InstallHarnessHooks(ctx, repo, symOpts); err == nil {
+					t.Errorf("InstallHarnessHooks(%s, %q) should fail closed on intermediate symlink", tc.harness, tc.path)
+				}
+				if _, err := CheckHarnessHooks(ctx, repo, symOpts); err == nil {
+					t.Errorf("CheckHarnessHooks(%s, %q) should fail closed on intermediate symlink", tc.harness, tc.path)
+				}
+			}
+			if _, serr := os.Stat(filepath.Join(outside, "existing_sub", "settings.json")); !os.IsNotExist(serr) {
+				t.Errorf("intermediate symlink write leaked into outside directory")
 			}
 		}
 	})
@@ -649,9 +828,21 @@ func TestHarnessWireFormatsGuardAndCompactReminderParity(t *testing.T) {
 			}
 
 			// Stop continue output
-			stopOut, _, _, err := FormatGuardOutput(stopContDec, fmtName)
+			stopOut, stopStderr, stopCode, err := FormatGuardOutput(stopContDec, fmtName)
 			if err != nil {
 				t.Errorf("FormatGuardOutput(stop, %s) err = %v", fmtName, err)
+			}
+			wantStopCode := 0
+			if exit2DenyFormats[fmtName] {
+				wantStopCode = 2
+			}
+			if stopCode != wantStopCode {
+				t.Errorf("FormatGuardOutput(stop, %s) exitCode = %d, want %d", fmtName, stopCode, wantStopCode)
+			}
+			if wantStopCode == 2 {
+				if strings.TrimSpace(stopStderr) == "" || strings.Contains(stopStderr, secretToken) || !strings.Contains(stopStderr, "REDACTED") {
+					t.Errorf("FormatGuardOutput(stop, %s) stderr = %q, want non-empty redacted stderr", fmtName, stopStderr)
+				}
 			}
 			if err := json.Unmarshal(stopOut, &parsed); err != nil {
 				t.Errorf("FormatGuardOutput(stop, %s) invalid JSON: %v", fmtName, err)

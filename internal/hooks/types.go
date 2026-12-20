@@ -304,10 +304,14 @@ func (r HookRunResult) MarshalJSON() ([]byte, error) {
 
 // GuardOptions configures EvaluateGuard.
 type GuardOptions struct {
-	Event           string            `json:"event,omitempty"`
-	Format          string            `json:"format,omitempty"`
-	AssumeSubagents bool              `json:"assume_subagents,omitempty"`
-	HomeDir         string            `json:"home_dir,omitempty"`
+	Event           string `json:"event,omitempty"`
+	Format          string `json:"format,omitempty"`
+	AssumeSubagents bool   `json:"assume_subagents,omitempty"`
+	HomeDir         string `json:"home_dir,omitempty"`
+	// FallbackRepoDir is used only when both explicit repoRoot and parsed stdin
+	// input.Cwd are empty, allowing CLI callers to default to "." without
+	// shadowing harness-provided working directories.
+	FallbackRepoDir string            `json:"-"`
 	Config          *config.Config    `json:"-"`
 	Env             map[string]string `json:"-"`
 	Platform        string            `json:"-"`
@@ -324,6 +328,7 @@ func (o *GuardOptions) RedactedCopy() GuardOptions {
 		Format:          prescreens.RedactSecretsInText(o.Format),
 		AssumeSubagents: o.AssumeSubagents,
 		HomeDir:         prescreens.RedactSecretsInText(o.HomeDir),
+		FallbackRepoDir: prescreens.RedactSecretsInText(o.FallbackRepoDir),
 		Config:          o.Config,
 		Env:             o.Env,
 		Platform:        o.Platform,
