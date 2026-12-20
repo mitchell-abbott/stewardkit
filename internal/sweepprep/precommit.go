@@ -1291,6 +1291,11 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 	if err != nil {
 		return nil, err
 	}
+	if cfg.Mode == config.ModeGlobal && repoSubpath != "" {
+		root = gitToplevel
+		repoSubpath = ""
+		scope = "."
+	}
 	caseInsensitive := checkbar.IsGitIgnorecase(ctx, gitToplevel)
 
 	rawBase := cfg.Git.DefaultBranch

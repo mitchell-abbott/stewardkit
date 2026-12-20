@@ -1072,6 +1072,178 @@ func TestCheckBarPrescreensAndUntrackedAdversarial(t *testing.T) {
 	if noPerfCheck.Status != checks.StatusPass || !strings.Contains(noPerfCheck.Detail, "bar.performance_audit = false") {
 		t.Errorf("expected skipped perf_prescreen, got %+v", noPerfCheck)
 	}
+
+	t.Run("skip_advisory_prescreens_skip_doc_readers_and_preloaded_config", func(t *testing.T) {
+		subTmp := t.TempDir()
+		baseGo := `package billing
+
+func ComputeOrderTotal(items []int, discountPct int, taxRate int) int {
+	subtotal := 0
+	for _, item := range items {
+		if item > 0 {
+			subtotal += item
+		}
+	}
+	if discountPct > 0 && discountPct < 100 {
+		subtotal = subtotal - (subtotal*discountPct)/100
+	}
+	tax := (subtotal * taxRate) / 100
+	return subtotal + tax
+}
+`
+		subHome, subRepo := setupProjectFeatureRepoTest(t, subTmp, "opt_repo", "feat/opt-flags", map[string]string{
+			"pyproject.toml":           "[project]\nname = \"demo\"\nrequires-python = \">=3.11\"\n",
+			"docs/tests.md":            "# Tests\n",
+			"docs/intent.md":           "# Intent\n",
+			"internal/billing/base.go": baseGo,
+		}, defaultProjectConfigOpts())
+
+		dupGo := `package invoice
+
+func CalculateInvoiceSum(amounts []int, rebatePct int, levyRate int) int {
+	running := 0
+	for _, amt := range amounts {
+		if amt > 0 {
+			running += amt
+		}
+	}
+	if rebatePct > 0 && rebatePct < 100 {
+		running = running - (running*rebatePct)/100
+	}
+	levy := (running * levyRate) / 100
+	return running + levy
+}
+`
+		writeFileTest(t, subRepo, "src/secret.py", "TOKEN = \""+fakeGH+"\"\n")
+		writeFileTest(t, subRepo, "src/pep701.py", "def render(d):\n    return f\"{d[\"key\"]}\"\n")
+		writeFileTest(t, subRepo, "src/perf.py", "import re\nBAD = re.compile(r\"(a+)+\")\n")
+		writeFileTest(t, subRepo, "internal/invoice/dup.go", dupGo)
+		writeFileTest(t, subRepo, "tests/test_doc_reader.py", "from pathlib import Path\n\ndef test_reads_intent():\n    text = Path(\"docs/intent.md\").read_text()\n    assert \"Intent\" in text\n")
+		runGitTest(t, subRepo, "add", "src/secret.py", "src/pep701.py", "src/perf.py", "internal/invoice/dup.go", "tests/test_doc_reader.py")
+
+		// Baseline: all five signals fire (secret_scan FAIL, python_compat FAIL, perf_prescreen WARN, dedup_prescreen WARN, doc_readers FAIL).
+		baseRep, err := RunCheckBar(ctx, subRepo, Options{HomeDir: subHome})
+		if err != nil {
+			t.Fatalf("baseline RunCheckBar failed: %v", err)
+		}
+		if findCheck(t, baseRep.Checks, "secret_scan").Status != checks.StatusFail {
+			t.Fatalf("baseline expected secret_scan FAIL, got %+v", baseRep.Checks)
+		}
+		if findCheck(t, baseRep.Checks, "python_compat").Status != checks.StatusFail {
+			t.Fatalf("baseline expected python_compat FAIL, got %+v", baseRep.Checks)
+		}
+		if findCheck(t, baseRep.Checks, "perf_prescreen").Status != checks.StatusWarn {
+			t.Fatalf("baseline expected perf_prescreen WARN, got %+v", baseRep.Checks)
+		}
+		if findCheck(t, baseRep.Checks, "dedup_prescreen").Status != checks.StatusWarn {
+			t.Fatalf("baseline expected dedup_prescreen WARN, got %+v", baseRep.Checks)
+		}
+		if findCheck(t, baseRep.Checks, "doc_readers").Status != checks.StatusFail {
+			t.Fatalf("baseline expected doc_readers FAIL, got %+v", baseRep.Checks)
+		}
+
+		// 1. SkipAdvisoryPrescreens=true keeps FAIL-capable secret_scan & python_compat while skipping perf_prescreen & dedup_prescreen.
+		noAdvRep, err := RunCheckBar(ctx, subRepo, Options{
+			HomeDir:                subHome,
+			SkipAdvisoryPrescreens: true,
+		})
+		if err != nil {
+			t.Fatalf("SkipAdvisoryPrescreens RunCheckBar failed: %v", err)
+		}
+		if noAdvRep.OK {
+			t.Fatalf("expected SkipAdvisoryPrescreens report to remain FAIL due to secret_scan/python_compat/doc_readers")
+		}
+		if findCheck(t, noAdvRep.Checks, "secret_scan").Status != checks.StatusFail {
+			t.Errorf("SkipAdvisoryPrescreens must still run secret_scan FAIL, got %+v", noAdvRep.Checks)
+		}
+		if findCheck(t, noAdvRep.Checks, "python_compat").Status != checks.StatusFail {
+			t.Errorf("SkipAdvisoryPrescreens must still run python_compat FAIL, got %+v", noAdvRep.Checks)
+		}
+		if findCheck(t, noAdvRep.Checks, "doc_readers").Status != checks.StatusFail {
+			t.Errorf("SkipAdvisoryPrescreens must still run doc_readers FAIL, got %+v", noAdvRep.Checks)
+		}
+		for _, c := range noAdvRep.Checks {
+			if c.Name == "perf_prescreen" || c.Name == "dedup_prescreen" {
+				t.Errorf("SkipAdvisoryPrescreens must omit %q, got %+v", c.Name, noAdvRep.Checks)
+			}
+		}
+		hasSecret, hasCompat := false, false
+		for _, f := range noAdvRep.PrescreenFindings {
+			switch f.Category {
+			case prescreens.CategorySecret:
+				hasSecret = true
+			case prescreens.CategoryPythonCompat:
+				hasCompat = true
+			case prescreens.CategoryPerformance, prescreens.CategoryDedup:
+				t.Errorf("SkipAdvisoryPrescreens must not emit %q finding: %+v", f.Category, f)
+			}
+		}
+		if !hasSecret || !hasCompat {
+			t.Errorf("SkipAdvisoryPrescreens expected both secret and compat findings, got secret=%v compat=%v findings=%+v", hasSecret, hasCompat, noAdvRep.PrescreenFindings)
+		}
+
+		// 2. SkipDocReaders=true omits doc_readers while keeping all other Bar gates active.
+		noDocRep, err := RunCheckBar(ctx, subRepo, Options{
+			HomeDir:        subHome,
+			SkipDocReaders: true,
+		})
+		if err != nil {
+			t.Fatalf("SkipDocReaders RunCheckBar failed: %v", err)
+		}
+		if noDocRep.DocReaders == nil || len(noDocRep.DocReaders) != 0 {
+			t.Errorf("SkipDocReaders expected non-nil empty DocReaders, got %#v", noDocRep.DocReaders)
+		}
+		for _, c := range noDocRep.Checks {
+			if c.Name == "doc_readers" {
+				t.Errorf("SkipDocReaders must omit doc_readers check, got %+v", noDocRep.Checks)
+			}
+		}
+		for _, wantGate := range []string{
+			"protected_files",
+			"no_test_figures_in_docs",
+			"specialist_generated_at",
+			"repo_specialists_fresh",
+			"intent_propagation",
+			"secret_scan",
+			"python_compat",
+			"perf_prescreen",
+			"dedup_prescreen",
+		} {
+			_ = findCheck(t, noDocRep.Checks, wantGate)
+		}
+
+		// 3. Preloaded Config reuses cfg without re-loading and still enforces ModeExcluded fail-closed.
+		preloadedCfg, err := config.Load(ctx, subRepo, config.LoadOptions{HomeDir: subHome})
+		if err != nil {
+			t.Fatalf("config.Load failed: %v", err)
+		}
+		reusedRep, err := RunCheckBar(ctx, subRepo, Options{
+			Config:                 preloadedCfg,
+			SkipAdvisoryPrescreens: true,
+			SkipDocReaders:         true,
+		})
+		if err != nil {
+			t.Fatalf("preloaded Config RunCheckBar failed: %v", err)
+		}
+		if reusedRep.OK {
+			t.Fatalf("expected preloaded Config report to fail on secret_scan/python_compat")
+		}
+		if findCheck(t, reusedRep.Checks, "secret_scan").Status != checks.StatusFail ||
+			findCheck(t, reusedRep.Checks, "python_compat").Status != checks.StatusFail {
+			t.Errorf("preloaded Config lost FAIL prescreens: %+v", reusedRep.Checks)
+		}
+		for _, c := range reusedRep.Checks {
+			if c.Name == "doc_readers" || c.Name == "perf_prescreen" || c.Name == "dedup_prescreen" {
+				t.Errorf("combined skip flags must omit %q, got %+v", c.Name, reusedRep.Checks)
+			}
+		}
+
+		exclCfg := *preloadedCfg
+		exclCfg.Mode = config.ModeExcluded
+		if _, err := RunCheckBar(ctx, filepath.Join(subTmp, "nonexistent-excluded-dir"), Options{Config: &exclCfg}); err == nil || !strings.Contains(err.Error(), "projectless.exclude_paths") {
+			t.Errorf("ModeExcluded preloaded Config must fail closed without disk I/O, got err=%v", err)
+		}
+	})
 }
 
 func TestCheckBarLinearPerformanceAndAdversarialInputs(t *testing.T) {

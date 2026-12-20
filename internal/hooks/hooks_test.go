@@ -1,0 +1,962 @@
+package hooks
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
+)
+
+func testEnv(homeDir string) map[string]string {
+	return map[string]string{
+		"HOME":            homeDir,
+		"USERPROFILE":     homeDir,
+		"XDG_CONFIG_HOME": filepath.Join(homeDir, ".config"),
+		"XDG_STATE_HOME":  filepath.Join(homeDir, ".local", "state"),
+		"XDG_CACHE_HOME":  filepath.Join(homeDir, ".cache"),
+		"LOCALAPPDATA":    filepath.Join(homeDir, "AppData", "Local"),
+		"APPDATA":         filepath.Join(homeDir, "AppData", "Roaming"),
+	}
+}
+
+func runTestGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	res, err := gitutil.RunGit(context.Background(), dir, args...)
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v (stderr=%s)", args, dir, err, res.Stderr)
+	}
+	return strings.TrimSpace(res.Stdout)
+}
+
+func writeTestFile(t *testing.T, path, content string, perm os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(content), perm); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func initTestGitRepo(t *testing.T, projectTOML string) (repoDir, homeDir string, env map[string]string) {
+	t.Helper()
+	repoDir = t.TempDir()
+	homeDir = t.TempDir()
+	env = testEnv(homeDir)
+
+	runTestGit(t, repoDir, "init", "-b", "main")
+	runTestGit(t, repoDir, "config", "user.name", "StewardKit Test")
+	runTestGit(t, repoDir, "config", "user.email", "test@example.com")
+	runTestGit(t, repoDir, "config", "commit.gpgsign", "false")
+
+	if projectTOML != "" {
+		writeTestFile(t, filepath.Join(repoDir, ".stewardkit.toml"), projectTOML, 0o644)
+	}
+	writeTestFile(t, filepath.Join(repoDir, "README.md"), "# Demo\n", 0o644)
+	writeTestFile(t, filepath.Join(repoDir, "docs", "intent.md"), "# Intent\n", 0o644)
+	writeTestFile(t, filepath.Join(repoDir, "app.go"), "package main\n\nfunc main() {}\n", 0o644)
+
+	runTestGit(t, repoDir, "add", ".")
+	runTestGit(t, repoDir, "commit", "-m", "initial commit")
+	return repoDir, homeDir, env
+}
+
+const minimalProjectTOML = `[stewardkit]
+schema_version = 1
+profile = "standard"
+orchestration_mode = "subagents"
+harnesses = ["claude"]
+
+[stewardkit.git]
+default_branch = "main"
+delivery_mode = "pull-request"
+push_policy = "on-delivery"
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+no_test_figures_in_docs = true
+protected_files = ["docs/intent.md"]
+exempt_review_files = ["docs/findings.md", "docs/nits/**"]
+
+[stewardkit.tests]
+check_doc_readers = false
+`
+
+func excludedConfig() *config.Config {
+	cfg := defaultGlobalConfig()
+	cfg.Mode = config.ModeExcluded
+	return cfg
+}
+
+func TestGitHooksInstallStatusAndUninstall(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("InstallStatusNoClobberForceAndUninstall", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		opts := GitHookOptions{HomeDir: home, Env: env}
+
+		// Initial status: all 3 missing.
+		st0, err := StatusGitHooks(ctx, repo, opts)
+		if err != nil {
+			t.Fatalf("StatusGitHooks initial: %v", err)
+		}
+		if len(st0.Entries) != 3 {
+			t.Fatalf("expected 3 hook status entries, got %d", len(st0.Entries))
+		}
+		for _, e := range st0.Entries {
+			if e.Status != HookStatusMissing {
+				t.Errorf("initial hook %s status = %q, want %q", e.Name, e.Status, HookStatusMissing)
+			}
+		}
+
+		// Install all managed hooks.
+		inst, err := InstallGitHooks(ctx, repo, opts)
+		if err != nil {
+			t.Fatalf("InstallGitHooks: %v", err)
+		}
+		if !inst.OK || len(inst.Installed) != 3 {
+			t.Fatalf("InstallGitHooks result = %+v, want OK with 3 installed", inst)
+		}
+		for _, h := range ManagedGitHooks {
+			p := filepath.Join(inst.HooksDir, h)
+			raw, rerr := os.ReadFile(p)
+			if rerr != nil {
+				t.Fatalf("read installed hook %s: %v", h, rerr)
+			}
+			if !strings.Contains(string(raw), ManagedHookMarker) || !strings.Contains(string(raw), "exec stewardkit hooks run "+h) {
+				t.Errorf("hook %s unexpected content: %q", h, string(raw))
+			}
+			if runtime.GOOS != "windows" {
+				info, serr := os.Stat(p)
+				if serr != nil || info.Mode().Perm()&0o111 == 0 {
+					t.Errorf("hook %s not executable (mode=%v, err=%v)", h, info.Mode(), serr)
+				}
+			}
+		}
+
+		// Status now reports all installed.
+		st1, err := StatusGitHooks(ctx, repo, opts)
+		if err != nil {
+			t.Fatalf("StatusGitHooks after install: %v", err)
+		}
+		for _, e := range st1.Entries {
+			if e.Status != HookStatusInstalled {
+				t.Errorf("hook %s status = %q, want %q", e.Name, e.Status, HookStatusInstalled)
+			}
+		}
+
+		// Replace pre-commit with a custom hook and verify no-clobber without --force.
+		customContent := "#!/bin/sh\necho custom-user-hook\n"
+		writeTestFile(t, filepath.Join(inst.HooksDir, "pre-commit"), customContent, 0o755)
+
+		stCustom, err := StatusGitHooks(ctx, repo, opts)
+		if err != nil {
+			t.Fatalf("StatusGitHooks with custom hook: %v", err)
+		}
+		if stCustom.Entries[0].Status != HookStatusCustomExisting {
+			t.Errorf("pre-commit status = %q, want %q", stCustom.Entries[0].Status, HookStatusCustomExisting)
+		}
+
+		if _, err := InstallGitHooks(ctx, repo, opts); err == nil {
+			t.Fatal("expected InstallGitHooks without Force to fail on custom pre-commit hook")
+		} else {
+			var he *HooksError
+			if !errors.As(err, &he) || !strings.Contains(err.Error(), "--force") {
+				t.Errorf("expected HooksError mentioning --force, got: %v", err)
+			}
+		}
+
+		// Uninstall removes ONLY StewardKit-managed hooks, preserving custom pre-commit.
+		uninst, err := UninstallGitHooks(ctx, repo, opts)
+		if err != nil {
+			t.Fatalf("UninstallGitHooks: %v", err)
+		}
+		if len(uninst.Uninstalled) != 2 || len(uninst.Skipped) != 1 || uninst.Skipped[0] != "pre-commit" {
+			t.Fatalf("UninstallGitHooks = %+v, want 2 uninstalled + pre-commit skipped", uninst)
+		}
+		if raw, rerr := os.ReadFile(filepath.Join(inst.HooksDir, "pre-commit")); rerr != nil || string(raw) != customContent {
+			t.Fatalf("custom pre-commit hook was altered or deleted: err=%v raw=%q", rerr, string(raw))
+		}
+
+		// Force install overwrites custom hook cleanly.
+		forceOpts := opts
+		forceOpts.Force = true
+		forceInst, err := InstallGitHooks(ctx, repo, forceOpts)
+		if err != nil {
+			t.Fatalf("InstallGitHooks --force: %v", err)
+		}
+		if len(forceInst.Installed) != 3 || len(forceInst.Warnings) != 1 {
+			t.Fatalf("InstallGitHooks --force = %+v, want 3 installed + 1 warning", forceInst)
+		}
+	})
+
+	t.Run("CustomCoreHooksPathAndExcludedModeAndSymlinkRejection", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, repo, "config", "core.hooksPath", ".githooks")
+
+		inst, err := InstallGitHooks(ctx, repo, GitHookOptions{HomeDir: home, Env: env, Hooks: []string{"pre-commit"}})
+		if err != nil {
+			t.Fatalf("InstallGitHooks with core.hooksPath: %v", err)
+		}
+		if filepath.Base(inst.HooksDir) != ".githooks" || len(inst.Installed) != 1 || inst.Installed[0] != "pre-commit" {
+			t.Fatalf("unexpected core.hooksPath install result: %+v", inst)
+		}
+
+		// Excluded mode: Install & Uninstall fail closed; Status returns clean excluded.
+		exclOpts := GitHookOptions{Config: excludedConfig(), HomeDir: home, Env: env}
+		if _, err := InstallGitHooks(ctx, repo, exclOpts); err == nil {
+			t.Error("expected InstallGitHooks to fail closed on ModeExcluded")
+		}
+		if _, err := UninstallGitHooks(ctx, repo, exclOpts); err == nil {
+			t.Error("expected UninstallGitHooks to fail closed on ModeExcluded")
+		}
+		stExcl, err := StatusGitHooks(ctx, repo, exclOpts)
+		if err != nil || !stExcl.OK || stExcl.Mode != config.ModeExcluded || len(stExcl.Entries) != 0 {
+			t.Fatalf("StatusGitHooks ModeExcluded = (%+v, %v), want clean excluded", stExcl, err)
+		}
+
+		// Symlinked hooks directory rejected fail-closed on Unix.
+		if runtime.GOOS != "windows" {
+			outsideDir := t.TempDir()
+			linkHooks := filepath.Join(repo, "symhooks")
+			if err := os.Symlink(outsideDir, linkHooks); err != nil {
+				t.Fatalf("symlink: %v", err)
+			}
+			runTestGit(t, repo, "config", "core.hooksPath", "symhooks")
+			if _, err := InstallGitHooks(ctx, repo, GitHookOptions{HomeDir: home, Env: env}); err == nil {
+				t.Fatal("expected InstallGitHooks to reject symlinked core.hooksPath")
+			}
+		}
+	})
+}
+
+func TestGitHooksRunPreCommitPrePushAndCommitMsg(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("PreCommitChecks", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		// Sync repo so CLAUDE.md exists and is in sync.
+		if _, err := installer.SyncRepo(ctx, repo, installer.SyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo: %v", err)
+		}
+		runTestGit(t, repo, "add", ".")
+		runTestGit(t, repo, "commit", "-m", "sync managed files")
+
+		// 1. Direct commit on default branch blocked; STEWARDKIT_ALLOW_DEFAULT_BRANCH=1 allows it.
+		writeTestFile(t, filepath.Join(repo, "ok.go"), "package main\nfunc ok() {}\n", 0o644)
+		runTestGit(t, repo, "add", "ok.go")
+		resMain, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("RunGitHook pre-commit on main: %v", err)
+		}
+		if !resMain.Blocked || resMain.OK {
+			t.Fatalf("expected pre-commit on main to be blocked, got %+v", resMain)
+		}
+		envAllowMain := testEnv(home)
+		envAllowMain["STEWARDKIT_ALLOW_DEFAULT_BRANCH"] = "1"
+		resMainAllowed, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: envAllowMain})
+		if err != nil {
+			t.Fatalf("RunGitHook pre-commit on main with override: %v", err)
+		}
+		if resMainAllowed.Blocked || !resMainAllowed.OK {
+			t.Fatalf("expected pre-commit on main with STEWARDKIT_ALLOW_DEFAULT_BRANCH=1 to pass, got %+v", resMainAllowed)
+		}
+
+		// Switch to feature branch for remaining pre-commit checks.
+		runTestGit(t, repo, "checkout", "-b", "feat/hook-checks")
+
+		// 2. Blocked staged glob (.env) blocked.
+		writeTestFile(t, filepath.Join(repo, ".env"), "FOO=bar\n", 0o644)
+		runTestGit(t, repo, "add", "-f", ".env")
+		resGlob, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resGlob.Blocked {
+			t.Fatalf("expected blocked_staged_globs to fail for .env, got (%+v, %v)", resGlob, err)
+		}
+		runTestGit(t, repo, "reset", "HEAD", "--", ".env")
+		_ = os.Remove(filepath.Join(repo, ".env"))
+
+		// 3. Protected file (docs/intent.md) blocked without STEWARDKIT_ALLOW_PROTECTED=1.
+		writeTestFile(t, filepath.Join(repo, "docs", "intent.md"), "# Intent updated\n", 0o644)
+		runTestGit(t, repo, "add", "docs/intent.md")
+		resProt, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resProt.Blocked {
+			t.Fatalf("expected protected_files to fail for docs/intent.md, got (%+v, %v)", resProt, err)
+		}
+		envAllowProt := testEnv(home)
+		envAllowProt["STEWARDKIT_ALLOW_PROTECTED"] = "1"
+		resProtAllowed, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: envAllowProt})
+		if err != nil {
+			t.Fatalf("pre-commit with STEWARDKIT_ALLOW_PROTECTED=1 error: %v", err)
+		}
+		for _, c := range resProtAllowed.Checks {
+			if c.Name == "protected_files" && c.Status != checks.StatusPass {
+				t.Errorf("protected_files should pass with STEWARDKIT_ALLOW_PROTECTED=1, got %+v", c)
+			}
+		}
+		runTestGit(t, repo, "reset", "HEAD", "--", "docs/intent.md")
+		runTestGit(t, repo, "checkout", "--", "docs/intent.md")
+
+		// 4. Staged secret blocked.
+		fakeSecret := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		writeTestFile(t, filepath.Join(repo, "leak.txt"), "token = "+fakeSecret+"\n", 0o644)
+		runTestGit(t, repo, "add", "leak.txt")
+		resSec, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resSec.Blocked {
+			t.Fatalf("expected secret_scan to block staged secret, got (%+v, %v)", resSec, err)
+		}
+		if strings.Contains(resSec.Summary, fakeSecret) {
+			t.Error("secret leaked in HookRunResult.Summary")
+		}
+		runTestGit(t, repo, "reset", "HEAD", "--", "leak.txt")
+		_ = os.Remove(filepath.Join(repo, "leak.txt"))
+
+		// 5. Sync drift on managed harness file blocked.
+		writeTestFile(t, filepath.Join(repo, "CLAUDE.md"), "<!-- stewardkit:start -->\ndrifted content\n<!-- stewardkit:end -->\n", 0o644)
+		runTestGit(t, repo, "add", "CLAUDE.md")
+		resDrift, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resDrift.Blocked {
+			t.Fatalf("expected repo_sync to block drifted CLAUDE.md, got (%+v, %v)", resDrift, err)
+		}
+		foundDriftFail := false
+		for _, c := range resDrift.Checks {
+			if c.Name == "repo_sync" && c.Status == checks.StatusFail {
+				foundDriftFail = true
+			}
+		}
+		if !foundDriftFail {
+			t.Errorf("expected repo_sync FAIL check, got %+v", resDrift.Checks)
+		}
+	})
+
+	t.Run("PrePushForceDefaultReceiptExemptAndEveryCommit", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		baseSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+
+		// Create a diverging commit on another branch to simulate force-push.
+		runTestGit(t, repo, "checkout", "-b", "other-branch")
+		writeTestFile(t, filepath.Join(repo, "other.go"), "package main\nfunc other() {}\n", 0o644)
+		runTestGit(t, repo, "add", "other.go")
+		runTestGit(t, repo, "commit", "-m", "other commit")
+		otherSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+
+		runTestGit(t, repo, "checkout", "-b", "feat/push-test", "main")
+		writeTestFile(t, filepath.Join(repo, "feat.go"), "package main\nfunc feat() {}\n", 0o644)
+		runTestGit(t, repo, "add", "feat.go")
+		runTestGit(t, repo, "commit", "-m", "feat commit")
+		featSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+
+		// 1. Force-push blocked (otherSHA is not an ancestor of featSHA).
+		forceStdin := strings.NewReader("refs/heads/feat/push-test " + featSHA + " refs/heads/feat/push-test " + otherSHA + "\n")
+		resForce, err := RunGitHook(ctx, repo, "pre-push", nil, forceStdin, GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resForce.Blocked {
+			t.Fatalf("expected pre-push force-push to be blocked, got (%+v, %v)", resForce, err)
+		}
+
+		// 2. Direct push to default branch blocked under delivery_mode=pull-request.
+		mainStdin := strings.NewReader("refs/heads/feat/push-test " + featSHA + " refs/heads/main " + baseSHA + "\n")
+		resMainPush, err := RunGitHook(ctx, repo, "pre-push", nil, mainStdin, GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resMainPush.Blocked {
+			t.Fatalf("expected direct push to main to be blocked, got (%+v, %v)", resMainPush, err)
+		}
+
+		// 3. Un-swept feature branch push blocked under on-delivery.
+		zeroOID := strings.Repeat("0", 40)
+		featStdin := "refs/heads/feat/push-test " + featSHA + " refs/heads/feat/push-test " + zeroOID + "\n"
+		resUnswept, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(featStdin), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resUnswept.Blocked {
+			t.Fatalf("expected un-swept push to be blocked under on-delivery, got (%+v, %v)", resUnswept, err)
+		}
+
+		// 4. Stamped sweep receipt passes pre-push!
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		treeHash, zeroExit, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, repo, "main", featSHA, cfg)
+		if err != nil || zeroExit {
+			t.Fatalf("ComputeNonExemptTreeHash = (%q, %v, %v)", treeHash, zeroExit, err)
+		}
+		resolveOpts := config.ResolveOptions{HomeDir: home, Env: env}
+		if _, err := sweepreceipt.RecordPendingReceipt(repo, "main", featSHA, treeHash, false, []string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage}, cfg, resolveOpts); err != nil {
+			t.Fatalf("RecordPendingReceipt: %v", err)
+		}
+		if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+			BaseRef: "main", Pass: sweepreceipt.PassCodeReview, AgentID: "reviewer-1", LoadedSkill: "backend", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg, Env: env,
+		}); err != nil {
+			t.Fatalf("StampPass code-review: %v", err)
+		}
+		if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+			BaseRef: "main", Pass: sweepreceipt.PassTriage, AgentID: "triager-2", LoadedSkill: "triage", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg, Env: env,
+		}); err != nil {
+			t.Fatalf("StampPass triage: %v", err)
+		}
+		resStamped, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(featStdin), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || resStamped.Blocked || !resStamped.OK {
+			t.Fatalf("expected stamped pre-push to pass, got (%+v, %v)", resStamped, err)
+		}
+
+		// 5. Exempt-only commit passes without a sweep receipt (zero_change_exit).
+		runTestGit(t, repo, "checkout", "-b", "feat/exempt-only", "main")
+		writeTestFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings\n", 0o644)
+		runTestGit(t, repo, "add", "docs/findings.md")
+		runTestGit(t, repo, "commit", "-m", "update findings")
+		exemptSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+		exemptStdin := "refs/heads/feat/exempt-only " + exemptSHA + " refs/heads/feat/exempt-only " + zeroOID + "\n"
+		resExempt, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(exemptStdin), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || resExempt.Blocked || !resExempt.OK {
+			t.Fatalf("expected exempt-only push to pass, got (%+v, %v)", resExempt, err)
+		}
+
+		// 6. push_policy = every-commit passes even without a sweep receipt.
+		runTestGit(t, repo, "checkout", "feat/push-test")
+		writeTestFile(t, filepath.Join(repo, "feat2.go"), "package main\nfunc feat2() {}\n", 0o644)
+		runTestGit(t, repo, "add", "feat2.go")
+		runTestGit(t, repo, "commit", "-m", "second feat commit")
+		feat2SHA := runTestGit(t, repo, "rev-parse", "HEAD")
+		everyCfg := *cfg
+		everyCfg.Git.PushPolicy = "every-commit"
+		feat2Stdin := "refs/heads/feat/push-test " + feat2SHA + " refs/heads/feat/push-test " + zeroOID + "\n"
+		resEvery, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(feat2Stdin), GitHookOptions{HomeDir: home, Env: env, Config: &everyCfg})
+		if err != nil || resEvery.Blocked || !resEvery.OK {
+			t.Fatalf("expected every-commit pre-push to pass, got (%+v, %v)", resEvery, err)
+		}
+	})
+
+	t.Run("CommitMsgChecksAndExcludedMode", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, repo, "checkout", "-b", "feat/msg-check")
+		writeTestFile(t, filepath.Join(repo, "work.go"), "package main\nfunc work() {}\n", 0o644)
+		runTestGit(t, repo, "add", "work.go")
+		runTestGit(t, repo, "commit", "-m", "add work")
+
+		msgFile := filepath.Join(repo, ".git", "COMMIT_EDITMSG")
+
+		// Clean commit message passes.
+		writeTestFile(t, msgFile, "feat: clean commit message\n\n# comment line with /"+"Users"+"/ignored\n", 0o644)
+		resClean, err := RunGitHook(ctx, repo, "commit-msg", []string{msgFile}, nil, GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || resClean.Blocked || !resClean.OK {
+			t.Fatalf("expected clean commit-msg to pass, got (%+v, %v)", resClean, err)
+		}
+
+		// Conflict marker blocked.
+		writeTestFile(t, msgFile, "fix: oops\n<<<<<<< HEAD\n", 0o644)
+		resConflict, err := RunGitHook(ctx, repo, "commit-msg", []string{msgFile}, nil, GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resConflict.Blocked {
+			t.Fatalf("expected conflict markers in commit-msg to block, got (%+v, %v)", resConflict, err)
+		}
+
+		// Machine-specific path blocked.
+		writeTestFile(t, msgFile, "docs: see /"+"Users"+"/alice/repo/file.go\n", 0o644)
+		resMachine, err := RunGitHook(ctx, repo, "commit-msg", []string{msgFile}, nil, GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resMachine.Blocked {
+			t.Fatalf("expected machine path in commit-msg to block, got (%+v, %v)", resMachine, err)
+		}
+
+		// STEWARDKIT_REQUIRE_FIX_VERIFY=1 requires a --pre-commit fix-verify stamp.
+		writeTestFile(t, msgFile, "fix: round 2 class fix\n", 0o644)
+		envFix := testEnv(home)
+		envFix["STEWARDKIT_REQUIRE_FIX_VERIFY"] = "1"
+		resMissingFix, err := RunGitHook(ctx, repo, "commit-msg", []string{msgFile}, nil, GitHookOptions{HomeDir: home, Env: envFix})
+		if err != nil || !resMissingFix.Blocked {
+			t.Fatalf("expected STEWARDKIT_REQUIRE_FIX_VERIFY=1 without stamp to block, got (%+v, %v)", resMissingFix, err)
+		}
+		if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+			BaseRef: "main", Pass: sweepreceipt.PassFixVerify, AgentID: "triager-1", LoadedSkill: "triage", Findings: 0, PreCommit: true, HomeDir: home, Env: envFix,
+		}); err != nil {
+			t.Fatalf("StampPass fix-verify: %v", err)
+		}
+		resStampedFix, err := RunGitHook(ctx, repo, "commit-msg", []string{msgFile}, nil, GitHookOptions{HomeDir: home, Env: envFix})
+		if err != nil || resStampedFix.Blocked || !resStampedFix.OK {
+			t.Fatalf("expected STEWARDKIT_REQUIRE_FIX_VERIFY=1 with stamp to pass, got (%+v, %v)", resStampedFix, err)
+		}
+
+		// ModeExcluded returns clean silent pass.
+		resExcl, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{Config: excludedConfig(), HomeDir: home, Env: env})
+		if err != nil || !resExcl.OK || resExcl.Blocked || resExcl.Mode != config.ModeExcluded {
+			t.Fatalf("expected ModeExcluded silent pass, got (%+v, %v)", resExcl, err)
+		}
+	})
+}
+
+func TestHooksGuardPreAndPostToolUse(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	mustJSON := func(t *testing.T, v any) []byte {
+		t.Helper()
+		b, err := prescreens.MarshalJSONNoEscape(v)
+		if err != nil {
+			t.Fatalf("marshal test payload: %v", err)
+		}
+		return b
+	}
+
+	t.Run("HardBan1LeadEditsGitPRAndAllowOnce", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		outsideFile := filepath.Join(t.TempDir(), "scratch.md")
+		now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+		opts := GuardOptions{HomeDir: home, Env: env, Now: func() time.Time { return now }}
+
+		// Lead file edit inside repo denied.
+		leadEdit := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "Edit",
+			ToolInput:     map[string]any{"file_path": filepath.Join(repo, "app.go")},
+		})
+		dec, err := EvaluateGuard(ctx, repo, leadEdit, opts)
+		if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "hard_ban_1_lead_edit" {
+			t.Fatalf("Lead edit inside repo = (%+v, %v), want deny/hard_ban_1_lead_edit", dec, err)
+		}
+		if !strings.Contains(dec.Reason, "stewardkit hooks allow-once") {
+			t.Errorf("Lead edit deny reason should reference 'stewardkit hooks allow-once', got %q", dec.Reason)
+		}
+		if dec.HookSpecificOutput == nil || dec.HookSpecificOutput.PermissionDecision != GuardDecisionDeny {
+			t.Errorf("missing Claude hookSpecificOutput deny payload: %+v", dec.HookSpecificOutput)
+		}
+
+		// Lead file edit OUTSIDE repo (e.g. scratchpad) allowed!
+		outsideEdit := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "Write",
+			ToolInput:     map[string]any{"file_path": outsideFile},
+		})
+		decOut, err := EvaluateGuard(ctx, repo, outsideEdit, opts)
+		if err != nil || decOut.Decision != GuardDecisionAllow {
+			t.Fatalf("Lead edit outside repo = (%+v, %v), want allow", decOut, err)
+		}
+
+		// Subagent edit inside repo allowed!
+		subagentEdit := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "Edit",
+			AgentType:     "backend-specialist",
+			ToolInput:     map[string]any{"file_path": filepath.Join(repo, "app.go")},
+		})
+		decSub, err := EvaluateGuard(ctx, repo, subagentEdit, opts)
+		if err != nil || decSub.Decision != GuardDecisionAllow {
+			t.Fatalf("Subagent edit = (%+v, %v), want allow", decSub, err)
+		}
+
+		// single-agent mode allows Lead edits!
+		singleCfg, _ := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		singleCfg.OrchestrationMode = "single-agent"
+		singleOpts := opts
+		singleOpts.Config = singleCfg
+		decSingle, err := EvaluateGuard(ctx, repo, leadEdit, singleOpts)
+		if err != nil || decSingle.Decision != GuardDecisionAllow {
+			t.Fatalf("single-agent edit = (%+v, %v), want allow", decSingle, err)
+		}
+
+		// allow-once single-use consume & exhaustion + expiry.
+		if _, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+			Action: sweepreceipt.AllowActionLeadEdit, Reason: "owner approved quick fix", TTL: 5 * time.Minute, HomeDir: home, Env: env, Now: opts.Now,
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce: %v", err)
+		}
+		decOnce, err := EvaluateGuard(ctx, repo, leadEdit, opts)
+		if err != nil || decOnce.Decision != GuardDecisionAllow || !decOnce.AllowOnceConsumed {
+			t.Fatalf("first allow-once consume = (%+v, %v), want allow+consumed", decOnce, err)
+		}
+		decTwice, err := EvaluateGuard(ctx, repo, leadEdit, opts)
+		if err != nil || decTwice.Decision != GuardDecisionDeny || decTwice.Rule != "hard_ban_1_lead_edit" {
+			t.Fatalf("second attempt after single-use consume = (%+v, %v), want deny", decTwice, err)
+		}
+
+		// Expired allow-once token does not allow.
+		if _, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+			Action: sweepreceipt.AllowActionLeadEdit, Reason: "short window", TTL: 1 * time.Minute, HomeDir: home, Env: env, Now: opts.Now,
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce expired test: %v", err)
+		}
+		expiredOpts := opts
+		expiredOpts.Now = func() time.Time { return now.Add(2 * time.Minute) }
+		decExp, err := EvaluateGuard(ctx, repo, leadEdit, expiredOpts)
+		if err != nil || decExp.Decision != GuardDecisionDeny {
+			t.Fatalf("expired allow-once = (%+v, %v), want deny", decExp, err)
+		}
+
+		// Mutating git & gh pr denied for Lead; read-only allowed.
+		for _, mutCmd := range []string{
+			"git commit -m 'test'",
+			"git switch -c feat/x",
+			"git branch -D old",
+			"gh pr create --title test",
+			"gh pr merge 42",
+		} {
+			payload := mustJSON(t, GuardInput{ToolName: "Bash", ToolInput: map[string]any{"command": mutCmd}})
+			d, err := EvaluateGuard(ctx, repo, payload, opts)
+			if err != nil || d.Decision != GuardDecisionDeny || d.Rule != "hard_ban_1_lead_git" {
+				t.Errorf("command %q = (%+v, %v), want deny/hard_ban_1_lead_git", mutCmd, d, err)
+			}
+		}
+		for _, roCmd := range []string{
+			"git status",
+			"git diff main..HEAD",
+			"git branch --list",
+			"gh pr view 42",
+			"gh pr checks 42",
+			"go test ./...",
+		} {
+			payload := mustJSON(t, GuardInput{ToolName: "Bash", ToolInput: map[string]any{"command": roCmd}})
+			d, err := EvaluateGuard(ctx, repo, payload, opts)
+			if err != nil || d.Decision != GuardDecisionAllow {
+				t.Errorf("read-only command %q = (%+v, %v), want allow", roCmd, d, err)
+			}
+		}
+	})
+
+	t.Run("ForcePushBlockedGlobsActiveFreezeProtectedAndExcluded", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		opts := GuardOptions{HomeDir: home, Env: env}
+
+		// Force-push denied for ALL sessions (even subagents).
+		for _, fpCmd := range []string{
+			"git push --force origin feat",
+			"git -C . push -f origin feat",
+			"git push --force-with-lease origin feat",
+			"git push origin +HEAD:main",
+		} {
+			payload := mustJSON(t, GuardInput{ToolName: "Bash", AgentType: "git-workflow", ToolInput: map[string]any{"command": fpCmd}})
+			d, err := EvaluateGuard(ctx, repo, payload, opts)
+			if err != nil || d.Decision != GuardDecisionDeny || d.Rule != "force_push" {
+				t.Errorf("force push %q = (%+v, %v), want deny/force_push", fpCmd, d, err)
+			}
+		}
+
+		// git add on blocked_staged_globs denied for ALL sessions.
+		addEnv := mustJSON(t, GuardInput{ToolName: "Bash", AgentType: "git-workflow", ToolInput: map[string]any{"command": "git add .env"}})
+		dGlob, err := EvaluateGuard(ctx, repo, addEnv, opts)
+		if err != nil || dGlob.Decision != GuardDecisionDeny || dGlob.Rule != "blocked_staged_globs" {
+			t.Fatalf("git add .env = (%+v, %v), want deny/blocked_staged_globs", dGlob, err)
+		}
+
+		// Protected file edit denied even for subagents.
+		protEdit := mustJSON(t, GuardInput{ToolName: "Edit", AgentType: "technical-writer", ToolInput: map[string]any{"file_path": filepath.Join(repo, "docs", "intent.md")}})
+		dProt, err := EvaluateGuard(ctx, repo, protEdit, opts)
+		if err != nil || dProt.Decision != GuardDecisionDeny || dProt.Rule != "protected_files" {
+			t.Fatalf("protected file edit = (%+v, %v), want deny/protected_files", dProt, err)
+		}
+
+		// Active freeze blocks ALL repo writes (including docs/findings.md) until unfrozen.
+		if _, err := sweepreceipt.AcquireFreeze(ctx, repo, sweepreceipt.FreezeOptions{BaseRef: "main", Reason: "sweep active", HomeDir: home, Env: env}); err != nil {
+			t.Fatalf("AcquireFreeze: %v", err)
+		}
+		findingsEdit := mustJSON(t, GuardInput{ToolName: "Edit", AgentType: "technical-writer", ToolInput: map[string]any{"file_path": filepath.Join(repo, "docs", "findings.md")}})
+		dFreeze, err := EvaluateGuard(ctx, repo, findingsEdit, opts)
+		if err != nil || dFreeze.Decision != GuardDecisionDeny || dFreeze.Rule != "active_freeze" {
+			t.Fatalf("edit during freeze = (%+v, %v), want deny/active_freeze", dFreeze, err)
+		}
+		if _, err := sweepreceipt.ReleaseFreeze(ctx, repo, sweepreceipt.FreezeOptions{HomeDir: home, Env: env}); err != nil {
+			t.Fatalf("ReleaseFreeze: %v", err)
+		}
+		dUnfrozen, err := EvaluateGuard(ctx, repo, findingsEdit, opts)
+		if err != nil || dUnfrozen.Decision != GuardDecisionAllow {
+			t.Fatalf("edit after unfreeze = (%+v, %v), want allow", dUnfrozen, err)
+		}
+
+		// ModeExcluded silently allows.
+		exclOpts := opts
+		exclOpts.Config = excludedConfig()
+		dExcl, err := EvaluateGuard(ctx, repo, protEdit, exclOpts)
+		if err != nil || dExcl.Decision != GuardDecisionAllow || dExcl.Mode != config.ModeExcluded {
+			t.Fatalf("ModeExcluded guard = (%+v, %v), want silent allow", dExcl, err)
+		}
+	})
+
+	t.Run("PostToolUseInstantDeterministicFeedback", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		opts := GuardOptions{Event: GuardEventPostToolUse, HomeDir: home, Env: env}
+
+		// 1. docs/tests.md with test figures emits warning in AdditionalContext.
+		writeTestFile(t, filepath.Join(repo, "docs", "tests.md"), "# Tests\n\n### app_test.go\n- `TestCalc` — asserts total equals $125.50 for 42 records.\n", 0o644)
+		testsEdit := mustJSON(t, GuardInput{ToolName: "Edit", ToolInput: map[string]any{"file_path": filepath.Join(repo, "docs", "tests.md")}})
+		dFig, err := EvaluateGuard(ctx, repo, testsEdit, opts)
+		if err != nil || dFig.Decision != GuardDecisionAllow || !strings.Contains(dFig.AdditionalContext, "no_test_figures_in_docs") {
+			t.Fatalf("PostToolUse docs/tests.md = (%+v, %v), want allow + figure warning", dFig, err)
+		}
+
+		// 2. Invalid specialist SKILL.md emits validation warning.
+		badSkill := filepath.Join(repo, ".stewardkit", "specialists", "backend", "SKILL.md")
+		writeTestFile(t, badSkill, "---\nname: stub\n---\n# Stub\nTODO\n", 0o644)
+		skillEdit := mustJSON(t, GuardInput{ToolName: "Write", ToolInput: map[string]any{"file_path": badSkill}})
+		dSkill, err := EvaluateGuard(ctx, repo, skillEdit, opts)
+		if err != nil || dSkill.Decision != GuardDecisionAllow || !strings.Contains(dSkill.AdditionalContext, "Specialist validation") {
+			t.Fatalf("PostToolUse invalid specialist = (%+v, %v), want allow + specialist warning", dSkill, err)
+		}
+
+		// 3. .stewardkit.toml sync drift emits warning.
+		cfgEdit := mustJSON(t, GuardInput{ToolName: "Edit", ToolInput: map[string]any{"file_path": filepath.Join(repo, ".stewardkit.toml")}})
+		dDrift, err := EvaluateGuard(ctx, repo, cfgEdit, opts)
+		if err != nil || dDrift.Decision != GuardDecisionAllow || !strings.Contains(dDrift.AdditionalContext, "sync") {
+			t.Fatalf("PostToolUse .stewardkit.toml drift = (%+v, %v), want allow + sync warning", dDrift, err)
+		}
+	})
+}
+
+func TestHooksCompactReminderAndHarnessInstall(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("CompactReminderProjectGlobalExcludedAndLiveState", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, repo, "checkout", "-b", "feat/compact-state")
+		writeTestFile(t, filepath.Join(repo, "feat.go"), "package main\nfunc c() {}\n", 0o644)
+		writeTestFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings\n\n## Current Branch\n\n| Branch | Status |\n|---|---|\n| `feat/compact-state` | In progress |\n\n## Active Findings\n\n| ID | Triage | Bar | Status | Summary |\n|---|---|---|---|---|\n| F-1 | Keep | Bug | Open | Example open finding |\n", 0o644)
+		runTestGit(t, repo, "add", ".")
+		runTestGit(t, repo, "commit", "-m", "feat + open finding")
+
+		if _, err := sweepreceipt.AcquireFreeze(ctx, repo, sweepreceipt.FreezeOptions{BaseRef: "main", Reason: "reviewing", HomeDir: home, Env: env}); err != nil {
+			t.Fatalf("AcquireFreeze: %v", err)
+		}
+
+		rem, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{Event: GuardEventSessionStart, BaseRef: "main", HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder: %v", err)
+		}
+		if !rem.OK || rem.Mode != config.ModeProject || rem.Branch != "feat/compact-state" || !rem.FreezeActive || rem.ReceiptStatus != ReceiptStatusMissing || rem.OpenFindingsCount != 1 {
+			t.Fatalf("BuildCompactReminder live state = %+v", rem)
+		}
+		if len(rem.RequiredReads) != 2 || !strings.Contains(rem.ReminderMarkdown, "Hard Bans") || rem.AdditionalContext != rem.ReminderMarkdown {
+			t.Errorf("unexpected reminder markdown/reads: %+v", rem)
+		}
+
+		// Global Mode (repo without .stewardkit.toml).
+		globalRepo, globalHome, globalEnv := initTestGitRepo(t, "")
+		remGlobal, err := BuildCompactReminder(ctx, globalRepo, CompactReminderOptions{HomeDir: globalHome, Env: globalEnv})
+		if err != nil || !remGlobal.OK || remGlobal.Mode != config.ModeGlobal {
+			t.Fatalf("BuildCompactReminder global = (%+v, %v)", remGlobal, err)
+		}
+
+		// Excluded Mode returns clean empty result.
+		remExcl, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{Config: excludedConfig(), HomeDir: home, Env: env})
+		if err != nil || !remExcl.OK || remExcl.Mode != config.ModeExcluded || remExcl.ReminderMarkdown != "" || len(remExcl.RequiredReads) != 0 {
+			t.Fatalf("BuildCompactReminder excluded = (%+v, %v)", remExcl, err)
+		}
+	})
+
+	t.Run("HarnessInstallMergeIdempotencyCheckUserLevelExcludedAndSymlink", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+
+		// Pre-populate .claude/settings.json with user settings and custom hook.
+		existingSettings := `{
+  "permissions": { "allow": ["Read"] },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "echo user-pre-hook" }]
+      }
+    ]
+  }
+}
+`
+		writeTestFile(t, filepath.Join(repo, ".claude", "settings.json"), existingSettings, 0o644)
+
+		// Check before install reports drifted.
+		chk0, err := CheckHarnessHooks(ctx, repo, HarnessHookOptions{HomeDir: home, Env: env})
+		if err != nil || chk0.OK || chk0.Action != HarnessActionDrifted || len(chk0.Issues) != 4 {
+			t.Fatalf("CheckHarnessHooks before install = (%+v, %v), want drifted with 4 issues", chk0, err)
+		}
+
+		// Install merges without clobbering user settings or user hook.
+		inst1, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{HomeDir: home, Env: env})
+		if err != nil || !inst1.OK || inst1.Action != HarnessActionInstalled || len(inst1.Events) != 4 {
+			t.Fatalf("InstallHarnessHooks = (%+v, %v)", inst1, err)
+		}
+		raw, err := os.ReadFile(inst1.SettingsPath)
+		if err != nil {
+			t.Fatalf("read merged settings: %v", err)
+		}
+		rawStr := string(raw)
+		if !strings.Contains(rawStr, `"permissions"`) || !strings.Contains(rawStr, "echo user-pre-hook") || !strings.Contains(rawStr, "stewardkit hooks guard --event PreToolUse") {
+			t.Errorf("merged settings missing user or StewardKit entries:\n%s", rawStr)
+		}
+
+		// Second install is idempotent (up_to_date).
+		inst2, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{HomeDir: home, Env: env})
+		if err != nil || !inst2.OK || inst2.Action != HarnessActionUpToDate {
+			t.Fatalf("second InstallHarnessHooks = (%+v, %v), want up_to_date", inst2, err)
+		}
+
+		// Check now passes cleanly.
+		chk1, err := CheckHarnessHooks(ctx, repo, HarnessHookOptions{HomeDir: home, Env: env})
+		if err != nil || !chk1.OK || chk1.Action != HarnessActionUpToDate || len(chk1.Events) != 4 {
+			t.Fatalf("CheckHarnessHooks after install = (%+v, %v), want up_to_date", chk1, err)
+		}
+
+		// User-level install writes to <home>/.claude/settings.json with 0600 on Unix.
+		userInst, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{UserLevel: true, HomeDir: home, Env: env})
+		resolvedHome := home
+		if evalHome, eerr := filepath.EvalSymlinks(home); eerr == nil {
+			resolvedHome = evalHome
+		}
+		if err != nil || !userInst.OK || !strings.HasPrefix(userInst.SettingsPath, resolvedHome) {
+			t.Fatalf("user-level InstallHarnessHooks = (%+v, %v), want path under %s", userInst, err, resolvedHome)
+		}
+		if runtime.GOOS != "windows" {
+			info, serr := os.Stat(userInst.SettingsPath)
+			if serr != nil || info.Mode().Perm() != 0o600 {
+				t.Errorf("user-level settings mode = %o, want 0600 (err=%v)", info.Mode().Perm(), serr)
+			}
+		}
+
+		// Unsupported harness rejected.
+		if _, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{Harness: "unknown-harness", HomeDir: home, Env: env}); err == nil {
+			t.Error("expected error for unsupported harness")
+		}
+
+		// ModeExcluded rejected on install, returns excluded on check.
+		exclOpts := HarnessHookOptions{Config: excludedConfig(), HomeDir: home, Env: env}
+		if _, err := InstallHarnessHooks(ctx, repo, exclOpts); err == nil {
+			t.Error("expected InstallHarnessHooks to fail closed on ModeExcluded")
+		}
+		chkExcl, err := CheckHarnessHooks(ctx, repo, exclOpts)
+		if err != nil || !chkExcl.OK || chkExcl.Action != HarnessActionExcluded {
+			t.Fatalf("CheckHarnessHooks ModeExcluded = (%+v, %v), want excluded", chkExcl, err)
+		}
+
+		// Symlinked .claude directory rejected fail-closed on Unix.
+		if runtime.GOOS != "windows" {
+			symRepo, symHome, symEnv := initTestGitRepo(t, minimalProjectTOML)
+			if err := os.Symlink(t.TempDir(), filepath.Join(symRepo, ".claude")); err != nil {
+				t.Fatalf("symlink .claude: %v", err)
+			}
+			if _, err := InstallHarnessHooks(ctx, symRepo, HarnessHookOptions{HomeDir: symHome, Env: symEnv}); err == nil {
+				t.Fatal("expected InstallHarnessHooks to reject symlinked .claude directory")
+			}
+		}
+	})
+}
+
+func TestHooksJSONMarshalingRedactionAndNoEscape(t *testing.T) {
+	t.Parallel()
+	const htmlPayload = "<script>&>"
+	secretToken := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+
+	cases := []struct {
+		name string
+		zero any
+	}{
+		{"GitHookOptions", GitHookOptions{}},
+		{"HookInstallResult", HookInstallResult{}},
+		{"HookStatusEntry", HookStatusEntry{}},
+		{"HookStatusResult", HookStatusResult{}},
+		{"HookRunResult", HookRunResult{}},
+		{"GuardOptions", GuardOptions{}},
+		{"GuardInput", GuardInput{}},
+		{"ClaudeHookSpecificOutput", ClaudeHookSpecificOutput{}},
+		{"GuardDecision", GuardDecision{}},
+		{"CompactReminderOptions", CompactReminderOptions{}},
+		{"CompactReminderResult", CompactReminderResult{}},
+		{"HarnessHookOptions", HarnessHookOptions{}},
+		{"HarnessHookResult", HarnessHookResult{}},
+	}
+
+	var populate func(v reflect.Value, payload string, depth int)
+	populate = func(v reflect.Value, payload string, depth int) {
+		if depth > 6 || !v.IsValid() || !v.CanSet() {
+			return
+		}
+		switch v.Kind() {
+		case reflect.String:
+			v.SetString(payload)
+		case reflect.Struct:
+			t := v.Type()
+			for i := 0; i < v.NumField(); i++ {
+				sf := t.Field(i)
+				if !sf.IsExported() || sf.Tag.Get("json") == "-" {
+					continue
+				}
+				populate(v.Field(i), payload, depth+1)
+			}
+		case reflect.Pointer:
+			if v.Type().Elem().Kind() == reflect.Struct || v.Type().Elem().Kind() == reflect.String {
+				p := reflect.New(v.Type().Elem())
+				populate(p.Elem(), payload, depth+1)
+				v.Set(p)
+			}
+		case reflect.Slice:
+			s := reflect.MakeSlice(v.Type(), 1, 1)
+			populate(s.Index(0), payload, depth+1)
+			v.Set(s)
+		case reflect.Map:
+			if v.Type().Key().Kind() == reflect.String {
+				m := reflect.MakeMap(v.Type())
+				m.SetMapIndex(reflect.ValueOf("k_"+payload), reflect.ValueOf(payload))
+				v.Set(m)
+			}
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			marshaler, ok := tc.zero.(json.Marshaler)
+			if !ok {
+				t.Fatalf("%s must implement json.Marshaler", tc.name)
+			}
+
+			// 1. Zero value emits zero `:null` arrays.
+			rawZero, err := marshaler.MarshalJSON()
+			if err != nil {
+				t.Fatalf("MarshalJSON(zero) failed: %v", err)
+			}
+			if strings.Contains(string(rawZero), ":null") {
+				t.Errorf("%s zero value emitted null array/field: %s", tc.name, string(rawZero))
+			}
+
+			// 2. HTML-sensitive characters are NOT escaped.
+			htmlPtr := reflect.New(reflect.TypeOf(tc.zero))
+			populate(htmlPtr.Elem(), htmlPayload, 0)
+			rawHTML, err := htmlPtr.Elem().Interface().(json.Marshaler).MarshalJSON()
+			if err != nil {
+				t.Fatalf("MarshalJSON(html) failed: %v", err)
+			}
+			for _, esc := range []string{`\u003c`, `\u003e`, `\u0026`} {
+				if strings.Contains(string(rawHTML), esc) {
+					t.Errorf("%s HTML-escaped output (%s in %s)", tc.name, esc, string(rawHTML))
+				}
+			}
+
+			// 3. Embedded secrets are always redacted.
+			secPtr := reflect.New(reflect.TypeOf(tc.zero))
+			populate(secPtr.Elem(), secretToken, 0)
+			rawSec, err := secPtr.Elem().Interface().(json.Marshaler).MarshalJSON()
+			if err != nil {
+				t.Fatalf("MarshalJSON(secret) failed: %v", err)
+			}
+			secOut := string(rawSec)
+			if strings.Contains(secOut, secretToken) {
+				t.Errorf("%s leaked raw secret token: %s", tc.name, secOut)
+			}
+			if !strings.Contains(secOut, "REDACTED") {
+				t.Errorf("%s did not redact secret token: %s", tc.name, secOut)
+			}
+		})
+	}
+}

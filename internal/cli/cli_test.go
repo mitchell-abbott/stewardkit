@@ -1146,6 +1146,8 @@ func redundantCheck(x int) bool {
 		{"simplify_with_pre_commit", []string{"sweep-prep", repo, "--simplify", "--pre-commit", "--no-skills", "--home", home, "--json"}, "cannot combine --simplify with --pre-commit"},
 		{"simplify_baseline_and_scope", []string{"sweep-prep", repo, "--simplify", "--baseline", "--scope", "src", "--no-skills", "--home", home, "--json"}, "cannot combine --baseline with --scope"},
 		{"scope_with_prev_sha", []string{"sweep-prep", repo, "--simplify", "--scope", "src", "--prev-sha", "HEAD", "--no-skills", "--home", home, "--json"}, "cannot combine --scope with --prev-sha"},
+		{"freeze_with_scope", []string{"sweep-prep", "--freeze", "--scope", "internal/cli", "--json"}, "cannot combine --freeze with --scope"},
+		{"freeze_with_simplify_and_scope", []string{"sweep-prep", repo, "--freeze", "--simplify", "--scope", "src", "--no-skills", "--home", home, "--json"}, "cannot combine --freeze with --scope"},
 		{"scope_traversal", []string{"sweep-prep", repo, "--simplify", "--scope", "../escape", "--skip-checks", "--no-skills", "--home", home, "--json"}, "parent traversal"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

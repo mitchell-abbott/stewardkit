@@ -6,11 +6,13 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepprep"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
 func shortSHA(sha string) string {
@@ -105,6 +107,47 @@ func sweepAuditStatusRows(report *sweepprep.SweepPrepReport) [][3]string {
 	)
 }
 
+func validateSweepPrepFlagConflicts(
+	flags *pflag.FlagSet,
+	freezeFlag, unfreezeFlag, preCommit, baseline, simplifyMode, noAutoRefs, noPrescreens bool,
+	scopePaths, grepPatterns []string,
+) error {
+	hasScope := len(scopePaths) > 0
+	hasPrevSHA := flags.Changed("prev-sha")
+	rules := []struct {
+		conflict bool
+		msg      string
+	}{
+		{freezeFlag && unfreezeFlag, "cannot combine --freeze with --unfreeze"},
+		{freezeFlag && preCommit, "cannot combine --freeze with --pre-commit"},
+		{freezeFlag && baseline, "cannot combine --freeze with --baseline"},
+		{freezeFlag && hasScope, "cannot combine --freeze with --scope"},
+		{unfreezeFlag && preCommit, "cannot combine --unfreeze with --pre-commit"},
+		{unfreezeFlag && baseline, "cannot combine --unfreeze with --baseline"},
+		{unfreezeFlag && simplifyMode, "cannot combine --unfreeze with --simplify"},
+		{unfreezeFlag && hasScope, "cannot combine --unfreeze with --scope"},
+		{unfreezeFlag && flags.Changed("out"), "cannot combine --unfreeze with --out"},
+		{unfreezeFlag && hasPrevSHA, "cannot combine --unfreeze with --prev-sha"},
+		{flags.Changed("max-bytes") && !baseline, "--max-bytes requires --baseline"},
+		{hasScope && !simplifyMode, "--scope requires --simplify"},
+		{simplifyMode && preCommit, "cannot combine --simplify with --pre-commit"},
+		{baseline && hasScope, "cannot combine --baseline with --scope"},
+		{hasScope && hasPrevSHA, "cannot combine --scope with --prev-sha"},
+		{preCommit && baseline, "cannot combine --pre-commit with --baseline"},
+		{preCommit && hasPrevSHA, "cannot combine --pre-commit with --prev-sha"},
+		{baseline && hasPrevSHA, "cannot combine --baseline with --prev-sha"},
+		{baseline && len(grepPatterns) > 0, "cannot combine --baseline with --grep"},
+		{baseline && noAutoRefs, "cannot combine --baseline with --no-auto-refs"},
+		{baseline && noPrescreens, "cannot combine --baseline with --no-prescreens"},
+	}
+	for _, r := range rules {
+		if r.conflict {
+			return &sweepprep.SweepPrepError{Msg: r.msg}
+		}
+	}
+	return nil
+}
+
 func (a *App) newSweepPrepCommand() *cobra.Command {
 	var (
 		baseFlag       string
@@ -124,6 +167,8 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 		testTimeout    int
 		outFlag        string
 		skipChecks     bool
+		freezeFlag     bool
+		unfreezeFlag   bool
 		cacheDirFlag   string
 		common         homeJSONFlags
 	)
@@ -134,43 +179,38 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			flags := cmd.Flags()
-			if flags.Changed("max-bytes") && !baseline {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "--max-bytes requires --baseline"}, common.asJSON)
-			}
-			if len(scopePaths) > 0 && !simplifyMode {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "--scope requires --simplify"}, common.asJSON)
-			}
-			if simplifyMode && preCommit {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --simplify with --pre-commit"}, common.asJSON)
-			}
-			if baseline && len(scopePaths) > 0 {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --scope"}, common.asJSON)
-			}
-			if len(scopePaths) > 0 && flags.Changed("prev-sha") {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --scope with --prev-sha"}, common.asJSON)
-			}
-			if preCommit && baseline {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --pre-commit with --baseline"}, common.asJSON)
-			}
-			if preCommit && flags.Changed("prev-sha") {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --pre-commit with --prev-sha"}, common.asJSON)
-			}
-			if baseline && flags.Changed("prev-sha") {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --prev-sha"}, common.asJSON)
-			}
-			if baseline && len(grepPatterns) > 0 {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --grep"}, common.asJSON)
-			}
-			if baseline && noAutoRefs {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --no-auto-refs"}, common.asJSON)
-			}
-			if baseline && noPrescreens {
-				return a.emitError("sweep-prep", &sweepprep.SweepPrepError{Msg: "cannot combine --baseline with --no-prescreens"}, common.asJSON)
+			if err := validateSweepPrepFlagConflicts(
+				flags,
+				freezeFlag, unfreezeFlag, preCommit, baseline, simplifyMode, noAutoRefs, noPrescreens,
+				scopePaths, grepPatterns,
+			); err != nil {
+				return a.emitError("sweep-prep", err, common.asJSON)
 			}
 
 			homeDir, repo, err := resolveHomeAndRepo(args, common.home)
 			if err != nil {
 				return a.emitError("sweep-prep", err, common.asJSON)
+			}
+
+			if unfreezeFlag {
+				res, err := sweepreceipt.ReleaseFreeze(cmd.Context(), repo, sweepreceipt.FreezeOptions{
+					HomeDir: homeDir,
+				})
+				if err != nil {
+					return a.emitError("sweep-prep", err, common.asJSON)
+				}
+				if common.asJSON {
+					return a.emitCommandJSONStatus("sweep-prep", res, res.OK)
+				}
+				redacted := res.RedactedCopy()
+				detail := redacted.Action
+				if redacted.FreezePath != "" {
+					detail = fmt.Sprintf("%s (%s)", redacted.Action, sanitizeTerminalPath(redacted.FreezePath))
+				}
+				printTable(a.Stdout, [][3]string{
+					{"PASS", "freeze", detail},
+				})
+				return statusExitError(redacted.OK)
 			}
 
 			var outPath *string
@@ -283,6 +323,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				PreCommit:         preCommit,
 				Simplify:          simplifyMode,
 				ScopePaths:        scopePaths,
+				Freeze:            freezeFlag,
 				CacheDirOverride:  strings.TrimSpace(cacheDirFlag),
 			})
 			if err != nil {
@@ -390,6 +431,16 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				if report.NonExemptTreeHash != "" {
 					rows = append(rows, [3]string{"INFO", "tree_hash", shortSHA(report.NonExemptTreeHash)})
 				}
+				if report.DiffSHA256 != "" {
+					rows = append(rows, [3]string{"INFO", "diff_sha256", shortSHA(report.DiffSHA256)})
+				}
+				if report.FreezeActive {
+					freezeDetail := "active"
+					if report.FreezePath != "" {
+						freezeDetail = fmt.Sprintf("active (%s)", sanitizeTerminalPath(prescreens.RedactSecretsInText(report.FreezePath)))
+					}
+					rows = append(rows, [3]string{"INFO", "freeze", freezeDetail})
+				}
 			}
 
 			if len(report.InteractionRefs) > 0 {
@@ -488,6 +539,8 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 	cmd.Flags().IntVar(&testTimeout, "test-timeout", 300, "Timeout in seconds for --run-tests execution (default: 300).")
 	cmd.Flags().StringVar(&outFlag, "out", "", "Write the frozen review handoff bundle Markdown to this file path.")
 	cmd.Flags().BoolVar(&skipChecks, "skip-checks", false, "Skip standard pre-sweep checks (disk space, repo sync, tests parity, git hygiene, Bar gates, working tree, branch target).")
+	cmd.Flags().BoolVar(&freezeFlag, "freeze", false, "Acquire the external sweep freeze lockfile while reviews run (requires a clean working tree).")
+	cmd.Flags().BoolVar(&unfreezeFlag, "unfreeze", false, "Release the external sweep freeze lockfile for the repository.")
 	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override tailored-specialist cache root directory.")
 	common.bind(cmd.Flags(), "Output sweep-prep summary as JSON.")
 	return cmd

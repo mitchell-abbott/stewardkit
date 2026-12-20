@@ -1361,4 +1361,273 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("global_mode_subdir_alignment_and_isolation_invariants", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		gRepo := filepath.Join(tmp, "global_repo")
+		subDir := filepath.Join(gRepo, "pkg", "sub")
+		exclSub := filepath.Join(gRepo, "excluded_sub")
+		nonGitDir := filepath.Join(tmp, "non_git_global")
+		for _, d := range []string{home, subDir, exclSub, nonGitDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Configure user config excluding <gRepo>/excluded_sub while leaving <gRepo> and <gRepo>/pkg/sub in Global Mode.
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("UserConfigPath: %v", err)
+		}
+		exclResolved, err := fsutil.ResolveDirStrictCycles(exclSub)
+		if err != nil {
+			t.Fatalf("ResolveDirStrictCycles(exclSub): %v", err)
+		}
+		ucBody := "[stewardkit]\nprofile = \"strict\"\norchestration_mode = \"subagents\"\n\n[stewardkit.projectless]\nexclude_paths = [" +
+			jsonStringLiteral(t, exclResolved) + "]\n"
+		writeTestFile(t, ucPath, ucBody)
+
+		// Initialize Global Mode git repo (no .stewardkit.toml) with changes at BOTH root and pkg/sub.
+		writeTestFile(t, filepath.Join(gRepo, "root.go"), "package root\n\nfunc Root() int { return 1 }\n")
+		writeTestFile(t, filepath.Join(subDir, "a.go"), "package sub\n\nfunc A() int { return 1 }\n")
+		cmd := exec.Command("git", "init", "-b", "main", gRepo)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init: %v\n%s", err, string(out))
+		}
+		runGit(t, gRepo, "config", "user.email", "test@example.com")
+		runGit(t, gRepo, "config", "user.name", "Test User")
+		runGit(t, gRepo, "add", ".")
+		runGit(t, gRepo, "commit", "-m", "init global repo")
+		runGit(t, gRepo, "checkout", "-b", "feat/global-sub")
+
+		writeTestFile(t, filepath.Join(gRepo, "root.go"), "package root\n\nfunc Root() int { return 2 }\n")
+		writeTestFile(t, filepath.Join(subDir, "a.go"), "package sub\n\nfunc A() int { return 2 }\n")
+		runGit(t, gRepo, "add", ".")
+		runGit(t, gRepo, "commit", "-m", "edit root and sub")
+
+		headSHA := runGit(t, gRepo, "rev-parse", "HEAD")
+		baseSHA := runGit(t, gRepo, "rev-parse", "main")
+		gTop, err := fsutil.ResolveDirStrictCycles(gRepo)
+		if err != nil {
+			t.Fatalf("ResolveDirStrictCycles(gRepo): %v", err)
+		}
+
+		globalCfg, err := config.Load(ctx, subDir, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load(subDir): %v", err)
+		}
+		if globalCfg.Mode != config.ModeGlobal {
+			t.Fatalf("expected Global Mode for subDir, got %q", globalCfg.Mode)
+		}
+
+		// 1. Live and pre-resolved hashes match identically across root and pkg/sub in Global Mode.
+		hashRoot, zeroRoot, err := ComputeNonExemptTreeHash(ctx, gRepo, "main", headSHA, globalCfg)
+		if err != nil || zeroRoot {
+			t.Fatalf("ComputeNonExemptTreeHash(root) = (%q, %v, %v)", hashRoot, zeroRoot, err)
+		}
+		hashSub, zeroSub, err := ComputeNonExemptTreeHash(ctx, subDir, "main", headSHA, globalCfg)
+		if err != nil || zeroSub {
+			t.Fatalf("ComputeNonExemptTreeHash(sub) = (%q, %v, %v)", hashSub, zeroSub, err)
+		}
+		if hashSub != hashRoot {
+			t.Fatalf("Global Mode subdir hash mismatch: sub=%s root=%s", hashSub, hashRoot)
+		}
+		preSub := &PreResolvedGit{
+			GitToplevel: gTop,
+			RepoSubpath: "pkg/sub",
+			BaseRef:     "main",
+			DiffBase:    baseSHA,
+			HeadSHA:     headSHA,
+		}
+		hashPreSub, zeroPreSub, err := ComputeNonExemptTreeHashWithGit(ctx, subDir, preSub, globalCfg)
+		if err != nil || zeroPreSub || hashPreSub != hashRoot {
+			t.Fatalf("ComputeNonExemptTreeHashWithGit(sub) = (%q, %v, %v), want %q", hashPreSub, zeroPreSub, err, hashRoot)
+		}
+
+		// Invalid PreResolvedGit.RepoSubpath still fails closed with *ReceiptError in Global Mode.
+		badPre := &PreResolvedGit{
+			GitToplevel: gTop,
+			RepoSubpath: "../escape",
+			BaseRef:     "main",
+			DiffBase:    baseSHA,
+			HeadSHA:     headSHA,
+		}
+		var rErr *ReceiptError
+		if _, _, err := ComputeNonExemptTreeHashWithGit(ctx, subDir, badPre, globalCfg); !errors.As(err, &rErr) {
+			t.Fatalf("ComputeNonExemptTreeHashWithGit(bad subpath in global) err = %v, want *ReceiptError", err)
+		}
+
+		// 2. Cross-root receipt round-trip: record from subDir, stamp from root & subDir,
+		//    verify receipt & pre-commit fix-verify from BOTH root and subDir.
+		recPathFromSub, err := RecordPendingReceipt(
+			subDir, "main", headSHA, hashSub, false,
+			[]string{PassCodeReview, PassTriage}, globalCfg, config.ResolveOptions{HomeDir: home},
+		)
+		if err != nil {
+			t.Fatalf("RecordPendingReceipt(subDir): %v", err)
+		}
+		rootStoreDir, err := ResolveReceiptStoreDir(gTop, config.ResolveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ResolveReceiptStoreDir(gTop): %v", err)
+		}
+		if filepath.Dir(recPathFromSub) != rootStoreDir {
+			t.Fatalf("RecordPendingReceipt(subDir) wrote to %s, want store %s", filepath.Dir(recPathFromSub), rootStoreDir)
+		}
+
+		stCode, err := StampPass(ctx, gRepo, StampOptions{
+			BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-1", HomeDir: home,
+		})
+		if err != nil {
+			t.Fatalf("StampPass(code-review from root): %v", err)
+		}
+		if stCode.ReceiptPath != recPathFromSub {
+			t.Fatalf("StampPass(root) receipt path = %s, want %s", stCode.ReceiptPath, recPathFromSub)
+		}
+		stTri, err := StampPass(ctx, subDir, StampOptions{
+			BaseRef: "main", Pass: PassTriage, AgentID: "tri-1", HomeDir: home,
+		})
+		if err != nil {
+			t.Fatalf("StampPass(triage from subDir): %v", err)
+		}
+		if stTri.ReceiptPath != recPathFromSub {
+			t.Fatalf("StampPass(subDir) receipt path = %s, want %s", stTri.ReceiptPath, recPathFromSub)
+		}
+		if _, err := StampPass(ctx, subDir, StampOptions{
+			BaseRef: "main", Pass: PassFixVerify, AgentID: "fix-1", PreCommit: true, HomeDir: home,
+		}); err != nil {
+			t.Fatalf("StampPass(fix-verify from subDir): %v", err)
+		}
+
+		for _, tc := range []struct {
+			name string
+			dir  string
+			pre  *PreResolvedGit
+		}{
+			{name: "root_live", dir: gRepo},
+			{name: "sub_live", dir: subDir},
+			{name: "sub_preresolved", dir: subDir, pre: preSub},
+		} {
+			ver, err := VerifyReceipt(ctx, tc.dir, VerifyOptions{
+				BaseRef: "main", HomeDir: home, PreResolvedGit: tc.pre,
+			})
+			if err != nil {
+				t.Fatalf("VerifyReceipt(%s): %v", tc.name, err)
+			}
+			if !ver.OK || ver.NonExemptTreeHash != hashRoot || ver.ReceiptPath != recPathFromSub {
+				t.Fatalf("VerifyReceipt(%s) = %+v, want OK=true hash=%s path=%s", tc.name, ver, hashRoot, recPathFromSub)
+			}
+			okFix, detailFix, err := VerifyPreCommitFixVerify(ctx, tc.dir, VerifyOptions{
+				BaseRef: "main", HomeDir: home, PreResolvedGit: tc.pre,
+			})
+			if err != nil || !okFix {
+				t.Fatalf("VerifyPreCommitFixVerify(%s) = (%v, %q, %v), want (true, ..., nil)", tc.name, okFix, detailFix, err)
+			}
+		}
+
+		// Global Mode non-git dir still returns graceful OK=true ZeroChangeExit=true.
+		nonGitVer, err := VerifyReceipt(ctx, nonGitDir, VerifyOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("VerifyReceipt(global non-git): %v", err)
+		}
+		if !nonGitVer.OK || !nonGitVer.ZeroChangeExit || nonGitVer.Mode != config.ModeGlobal {
+			t.Fatalf("VerifyReceipt(global non-git) = %+v, want OK=true ZeroChangeExit=true Mode=global", nonGitVer)
+		}
+
+		// 3. ModeExcluded subdir inside Global Mode git repo stays excluded fail-closed (never walks up).
+		if _, err := StampPass(ctx, exclSub, StampOptions{
+			BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-1", HomeDir: home,
+		}); err == nil {
+			t.Fatal("StampPass(excluded_sub) must fail closed as ModeExcluded")
+		}
+		exclVer, err := VerifyReceipt(ctx, exclSub, VerifyOptions{BaseRef: "main", HomeDir: home})
+		if err != nil {
+			t.Fatalf("VerifyReceipt(excluded_sub): %v", err)
+		}
+		if !exclVer.OK || exclVer.Mode != config.ModeExcluded || exclVer.ReceiptPath != "" {
+			t.Fatalf("VerifyReceipt(excluded_sub) = %+v, want OK=true Mode=excluded empty path", exclVer)
+		}
+		exclFixOK, exclFixDetail, err := VerifyPreCommitFixVerify(ctx, exclSub, VerifyOptions{BaseRef: "main", HomeDir: home})
+		if err != nil || exclFixOK || !strings.Contains(exclFixDetail, "excluded") {
+			t.Fatalf("VerifyPreCommitFixVerify(excluded_sub) = (%v, %q, %v), want excluded", exclFixOK, exclFixDetail, err)
+		}
+
+		// 4. Project Mode monorepo sub-project isolation remains intact.
+		mono := filepath.Join(tmp, "mono")
+		svcA := filepath.Join(mono, "Packages", "ServiceA")
+		writeTestFile(t, filepath.Join(mono, "root_only.go"), "package mono\n\nfunc R() int { return 1 }\n")
+		writeTestFile(t, filepath.Join(svcA, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"single-agent\"\n")
+		writeTestFile(t, filepath.Join(svcA, "svc.go"), "package svca\n\nfunc S() int { return 1 }\n")
+		cmdMono := exec.Command("git", "init", "-b", "main", mono)
+		if out, err := cmdMono.CombinedOutput(); err != nil {
+			t.Fatalf("git init mono: %v\n%s", err, string(out))
+		}
+		runGit(t, mono, "config", "user.email", "test@example.com")
+		runGit(t, mono, "config", "user.name", "Test User")
+		runGit(t, mono, "add", ".")
+		runGit(t, mono, "commit", "-m", "init mono")
+		runGit(t, mono, "checkout", "-b", "feat/svca")
+		writeTestFile(t, filepath.Join(mono, "root_only.go"), "package mono\n\nfunc R() int { return 2 }\n")
+		writeTestFile(t, filepath.Join(svcA, "svc.go"), "package svca\n\nfunc S() int { return 2 }\n")
+		runGit(t, mono, "add", ".")
+		runGit(t, mono, "commit", "-m", "change root and svca")
+
+		svcCfg, err := config.Load(ctx, svcA, config.LoadOptions{HomeDir: home})
+		if err != nil || svcCfg.Mode != config.ModeProject {
+			t.Fatalf("config.Load(svcA) = (%+v, %v), want ModeProject", svcCfg, err)
+		}
+		svcHead := runGit(t, mono, "rev-parse", "HEAD")
+		svcHash, _, err := ComputeNonExemptTreeHash(ctx, svcA, "main", svcHead, svcCfg)
+		if err != nil {
+			t.Fatalf("ComputeNonExemptTreeHash(svcA): %v", err)
+		}
+		monoRootHash, _, err := ComputeNonExemptTreeHash(ctx, mono, "main", svcHead, globalCfg)
+		if err != nil {
+			t.Fatalf("ComputeNonExemptTreeHash(mono): %v", err)
+		}
+		if svcHash == monoRootHash {
+			t.Fatalf("Project Mode sub-project hash must stay isolated from root changes (both=%s)", svcHash)
+		}
+
+		svcRecPath, err := RecordPendingReceipt(svcA, "main", svcHead, svcHash, false, []string{PassCodeReview, PassTriage}, svcCfg, config.ResolveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("RecordPendingReceipt(svcA): %v", err)
+		}
+		svcStoreDir, err := ResolveReceiptStoreDir(svcA, config.ResolveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ResolveReceiptStoreDir(svcA): %v", err)
+		}
+		monoStoreDir, err := ResolveReceiptStoreDir(mono, config.ResolveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ResolveReceiptStoreDir(mono): %v", err)
+		}
+		if filepath.Dir(svcRecPath) != svcStoreDir || svcStoreDir == monoStoreDir {
+			t.Fatalf("Project Mode sub-project store escaped isolation: recDir=%s svcStore=%s monoStore=%s", filepath.Dir(svcRecPath), svcStoreDir, monoStoreDir)
+		}
+		for _, pass := range []string{PassCodeReview, PassTriage} {
+			if _, err := StampPass(ctx, svcA, StampOptions{BaseRef: "main", Pass: pass, HomeDir: home}); err != nil {
+				t.Fatalf("StampPass(svcA, %s): %v", pass, err)
+			}
+		}
+		// Subsequent edit outside ServiceA must NOT invalidate ServiceA's receipt!
+		writeTestFile(t, filepath.Join(mono, "root_only.go"), "package mono\n\nfunc R() int { return 3 }\n")
+		runGit(t, mono, "add", "root_only.go")
+		runGit(t, mono, "commit", "-m", "edit root only outside ServiceA")
+		svcVer, err := VerifyReceipt(ctx, svcA, VerifyOptions{BaseRef: "main", HomeDir: home})
+		if err != nil {
+			t.Fatalf("VerifyReceipt(svcA after root-only edit): %v", err)
+		}
+		if !svcVer.OK || svcVer.NonExemptTreeHash != svcHash {
+			t.Fatalf("Project Mode ServiceA receipt unexpectedly invalidated by root-only edit: %+v", svcVer)
+		}
+	})
+}
+
+func jsonStringLiteral(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatalf("json.Marshal(%q): %v", s, err)
+	}
+	return string(b)
 }

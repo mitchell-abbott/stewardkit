@@ -20,6 +20,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -6238,6 +6239,317 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 		}
 		if strings.Contains(md, "recorded in external sweep receipt store.") {
 			t.Fatalf("RenderHandoffBundle falsely claimed receipt recorded when PendingReceiptRecorded=false:\n%s", md)
+		}
+	})
+
+	// 7. diff_sha256 rendering/JSON parity and Freeze: true lifecycle on dirty vs clean trees.
+	t.Run("diff_sha256_and_freeze_lifecycle", func(t *testing.T) {
+		t.Parallel()
+		fTmp := t.TempDir()
+		_, fRepo := initProjectRepo(t, filepath.Join(fTmp, "proj"), nil)
+		fHome := filepath.Join(fTmp, "home")
+		if err := os.MkdirAll(fHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, fRepo, "checkout", "main")
+		runGitTest(t, fRepo, "checkout", "-b", "feat/freeze-check")
+		if err := os.MkdirAll(filepath.Join(fRepo, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fRepo, "src", "service.py"), []byte("def ping():\n    return 'pong'\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, fRepo, "add", "src/service.py")
+		runGitTest(t, fRepo, "commit", "-m", "add service")
+		headSHA := runGitTest(t, fRepo, "rev-parse", "HEAD")
+
+		// Dirty tree + Freeze: true must fail closed without creating active_freeze.json.
+		dirtyPath := filepath.Join(fRepo, "uncommitted.txt")
+		if err := os.WriteFile(dirtyPath, []byte("dirty\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, dirtyErr := PrepareSweep(ctx, fRepo, SweepOptions{
+			HomeDir:       fHome,
+			IncludeSkills: Bool(false),
+			SkipChecks:    true,
+			Freeze:        true,
+			DiskUsageFn:   ampleDisk,
+		})
+		var spErr *SweepPrepError
+		if !errors.As(dirtyErr, &spErr) || !strings.Contains(dirtyErr.Error(), "--freeze requires a clean working tree") {
+			t.Fatalf("PrepareSweep(dirty+Freeze) err = %v, want *SweepPrepError requiring clean working tree", dirtyErr)
+		}
+		preFreeze, err := sweepreceipt.ReadFreezeState(ctx, fRepo, sweepreceipt.FreezeOptions{HomeDir: fHome})
+		if err != nil {
+			t.Fatalf("ReadFreezeState after dirty failure: %v", err)
+		}
+		if preFreeze.Active {
+			t.Fatalf("expected freeze lockfile NOT created when dirty tree rejected: %+v", preFreeze)
+		}
+		_ = os.Remove(dirtyPath)
+
+		// Clean tree + Freeze: true computes diff_sha256, acquires freeze lockfile, and renders both.
+		rep, err := PrepareSweep(ctx, fRepo, SweepOptions{
+			HomeDir:       fHome,
+			IncludeSkills: Bool(false),
+			SkipChecks:    true,
+			Freeze:        true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(clean+Freeze) failed: %v", err)
+		}
+		wantDiffSHA := sha256HexString(rep.DiffText)
+		if rep.DiffSHA256 != wantDiffSHA {
+			t.Errorf("DiffSHA256 = %q, want %q", rep.DiffSHA256, wantDiffSHA)
+		}
+		if !rep.FreezeActive || rep.FreezePath == "" {
+			t.Fatalf("expected FreezeActive=true and non-empty FreezePath, got active=%v path=%q", rep.FreezeActive, rep.FreezePath)
+		}
+		if !strings.Contains(rep.BundleMarkdown, "**Diff SHA-256:** `"+wantDiffSHA+"`") {
+			t.Errorf("BundleMarkdown missing rendered Diff SHA-256:\n%s", rep.BundleMarkdown)
+		}
+		if !strings.Contains(rep.BundleMarkdown, "**Sweep Freeze Lockfile:** active") {
+			t.Errorf("BundleMarkdown missing active Sweep Freeze Lockfile notice:\n%s", rep.BundleMarkdown)
+		}
+
+		rawJSON, err := json.Marshal(rep.ToJSONPayload())
+		if err != nil {
+			t.Fatalf("json.Marshal(ToJSONPayload): %v", err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+			t.Fatalf("json.Unmarshal: %v", err)
+		}
+		if decoded["diff_sha256"] != wantDiffSHA {
+			t.Errorf("JSON diff_sha256 = %v, want %q", decoded["diff_sha256"], wantDiffSHA)
+		}
+		if decoded["freeze_active"] != true {
+			t.Errorf("JSON freeze_active = %v, want true", decoded["freeze_active"])
+		}
+		if decoded["freeze_path"] != rep.FreezePath {
+			t.Errorf("JSON freeze_path = %v, want %q", decoded["freeze_path"], rep.FreezePath)
+		}
+
+		// Verify external freeze lockfile state and release lifecycle.
+		st, err := sweepreceipt.ReadFreezeState(ctx, fRepo, sweepreceipt.FreezeOptions{HomeDir: fHome})
+		if err != nil {
+			t.Fatalf("ReadFreezeState(active): %v", err)
+		}
+		if !st.Active || st.State == nil || st.State.HeadSHA != headSHA || st.State.NonExemptTreeHash != rep.NonExemptTreeHash {
+			t.Fatalf("unexpected active FreezeState: %+v", st)
+		}
+
+		rel, err := sweepreceipt.ReleaseFreeze(ctx, fRepo, sweepreceipt.FreezeOptions{HomeDir: fHome})
+		if err != nil {
+			t.Fatalf("ReleaseFreeze: %v", err)
+		}
+		if !rel.OK || rel.Active || rel.Action != sweepreceipt.FreezeActionReleased {
+			t.Fatalf("unexpected ReleaseFreeze result: %+v", rel)
+		}
+		afterRel, err := sweepreceipt.ReadFreezeState(ctx, fRepo, sweepreceipt.FreezeOptions{HomeDir: fHome})
+		if err != nil {
+			t.Fatalf("ReadFreezeState(after release): %v", err)
+		}
+		if afterRel.Active {
+			t.Fatalf("expected Active=false after ReleaseFreeze, got %+v", afterRel)
+		}
+	})
+
+	// 8. Freeze: true must NOT create active_freeze.json when a pre-sweep check fails (audit.ok == false).
+	t.Run("freeze_not_acquired_when_pre_sweep_checks_fail", func(t *testing.T) {
+		t.Parallel()
+		fTmp := t.TempDir()
+		_, fRepo := initProjectRepo(t, filepath.Join(fTmp, "proj"), func(c *config.Config) {
+			c.Bar.RequireTestsDocParity = true
+		})
+		fHome := filepath.Join(fTmp, "home")
+		if err := os.MkdirAll(fHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, fRepo, "checkout", "main")
+		runGitTest(t, fRepo, "checkout", "-b", "feat/freeze-failing-check")
+		if err := os.MkdirAll(filepath.Join(fRepo, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fRepo, "docs", "tests.md"), []byte("# Tests\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(fRepo, "tests"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fRepo, "tests", "test_undocumented.py"), []byte("def test_one():\n    assert True\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, fRepo, "add", "docs/tests.md", "tests/test_undocumented.py")
+		runGitTest(t, fRepo, "commit", "-m", "add undocumented test triggering tests_parity failure")
+
+		rep, err := PrepareSweep(ctx, fRepo, SweepOptions{
+			HomeDir:       fHome,
+			IncludeSkills: Bool(false),
+			SkipChecks:    false,
+			Freeze:        true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(failing check + Freeze) returned unexpected error: %v", err)
+		}
+		if rep.OK {
+			t.Fatalf("expected PrepareSweep OK=false due to failing tests_parity check, got checks=%+v", rep.Checks)
+		}
+		if rep.FreezeActive || rep.FreezePath != "" {
+			t.Fatalf("expected FreezeActive=false and empty FreezePath when audit.ok=false, got active=%v path=%q", rep.FreezeActive, rep.FreezePath)
+		}
+		if strings.Contains(rep.BundleMarkdown, "**Sweep Freeze Lockfile:** active") {
+			t.Errorf("BundleMarkdown must not report active freeze when audit.ok=false:\n%s", rep.BundleMarkdown)
+		}
+		st, err := sweepreceipt.ReadFreezeState(ctx, fRepo, sweepreceipt.FreezeOptions{HomeDir: fHome})
+		if err != nil {
+			t.Fatalf("ReadFreezeState after failed pre-sweep check: %v", err)
+		}
+		if st.Active {
+			t.Fatalf("expected active_freeze.json NOT created when pre-sweep checks fail, got %+v", st)
+		}
+	})
+
+	// 9. Global Mode subdir sweep normalizes to gitToplevel so diff, active_freeze.json,
+	//    and <treeHash>.json align 1:1 while excluded subdirs remain fail-closed.
+	t.Run("global_mode_subdir_aligns_diff_freeze_and_receipt_with_excluded_isolation", func(t *testing.T) {
+		t.Parallel()
+		gTmp := t.TempDir()
+		gHome := filepath.Join(gTmp, "home")
+		gRepo := filepath.Join(gTmp, "global_repo")
+		subDir := filepath.Join(gRepo, "pkg", "sub")
+		exclSub := filepath.Join(gRepo, "excluded_sub")
+		for _, d := range []string{gHome, subDir, exclSub} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: gHome})
+		if err != nil {
+			t.Fatalf("UserConfigPath: %v", err)
+		}
+		exclResolved, err := fsutil.ResolveDirStrictCycles(exclSub)
+		if err != nil {
+			t.Fatalf("ResolveDirStrictCycles(exclSub): %v", err)
+		}
+		exclJSON, err := json.Marshal(exclResolved)
+		if err != nil {
+			t.Fatalf("json.Marshal(exclResolved): %v", err)
+		}
+		writeFile(t, ucPath, "[stewardkit]\nprofile = \"strict\"\norchestration_mode = \"subagents\"\n\n[stewardkit.projectless]\nexclude_paths = ["+string(exclJSON)+"]\n")
+
+		writeFile(t, filepath.Join(gRepo, "root.go"), "package root\n\nfunc RootVal() int { return 1 }\n")
+		writeFile(t, filepath.Join(subDir, "a.go"), "package sub\n\nfunc SubVal() int { return 1 }\n")
+		runGitTest(t, gRepo, "init", "-b", "main")
+		runGitTest(t, gRepo, "config", "user.email", "test@example.com")
+		runGitTest(t, gRepo, "config", "user.name", "Test User")
+		runGitTest(t, gRepo, "add", "-A")
+		runGitTest(t, gRepo, "commit", "-m", "init global repo")
+		runGitTest(t, gRepo, "checkout", "-b", "feat/global-sub")
+
+		writeFile(t, filepath.Join(gRepo, "root.go"), "package root\n\nfunc RootVal() int { return 42 }\n")
+		writeFile(t, filepath.Join(subDir, "a.go"), "package sub\n\nfunc SubVal() int { return 99 }\n")
+		runGitTest(t, gRepo, "add", "-A")
+		runGitTest(t, gRepo, "commit", "-m", "edit root.go and pkg/sub/a.go")
+
+		rep, err := PrepareSweep(ctx, subDir, SweepOptions{
+			HomeDir:       gHome,
+			IncludeSkills: Bool(false),
+			SkipChecks:    false,
+			Freeze:        true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(global subdir --freeze) failed: %v", err)
+		}
+		if !rep.OK || rep.Mode != config.ModeGlobal {
+			t.Fatalf("expected OK=true Mode=global, got ok=%v mode=%q checks=%+v", rep.OK, rep.Mode, rep.Checks)
+		}
+		if rep.RepoRoot != rep.GitToplevel {
+			t.Errorf("RepoRoot = %q, want normalized GitToplevel %q", rep.RepoRoot, rep.GitToplevel)
+		}
+
+		hasRootGo := false
+		hasSubGo := false
+		for _, cf := range rep.ReviewableFiles {
+			if cf.Path == "root.go" {
+				hasRootGo = true
+			}
+			if cf.Path == "pkg/sub/a.go" {
+				hasSubGo = true
+			}
+		}
+		if !hasRootGo || !hasSubGo {
+			t.Fatalf("expected ReviewableFiles to include both root.go and pkg/sub/a.go, got %+v", rep.ReviewableFiles)
+		}
+		if !strings.Contains(rep.DiffText, "root.go") || !strings.Contains(rep.DiffText, "pkg/sub/a.go") {
+			t.Errorf("expected DiffText to include both root.go and pkg/sub/a.go")
+		}
+
+		// Verify active_freeze.json and <treeHash>.json share gitToplevel's store and identical hash.
+		rootStoreDir, err := sweepreceipt.ResolveReceiptStoreDir(rep.GitToplevel, config.ResolveOptions{HomeDir: gHome})
+		if err != nil {
+			t.Fatalf("ResolveReceiptStoreDir(gitToplevel): %v", err)
+		}
+		if !rep.FreezeActive || filepath.Dir(rep.FreezePath) != rootStoreDir {
+			t.Fatalf("expected active freeze in %s, got active=%v path=%q", rootStoreDir, rep.FreezeActive, rep.FreezePath)
+		}
+		freezeState, err := sweepreceipt.ReadFreezeState(ctx, subDir, sweepreceipt.FreezeOptions{HomeDir: gHome})
+		if err != nil || !freezeState.Active || freezeState.State == nil {
+			t.Fatalf("ReadFreezeState(subDir) = (%+v, %v)", freezeState, err)
+		}
+		if freezeState.State.NonExemptTreeHash != rep.NonExemptTreeHash {
+			t.Fatalf("freeze hash %s != report hash %s", freezeState.State.NonExemptTreeHash, rep.NonExemptTreeHash)
+		}
+		wantReceiptPath := filepath.Join(rootStoreDir, rep.NonExemptTreeHash+".json")
+		if _, err := os.Stat(wantReceiptPath); err != nil {
+			t.Fatalf("expected pending receipt at %s: %v", wantReceiptPath, err)
+		}
+
+		// Stamp all required passes from pkg/sub and verify from BOTH gitToplevel and pkg/sub.
+		for _, pass := range rep.RequiredReviewPasses {
+			agentID := "reviewer-1"
+			if pass == sweepreceipt.PassTriage {
+				agentID = "triager-2"
+			}
+			stRes, err := sweepreceipt.StampPass(ctx, subDir, sweepreceipt.StampOptions{
+				BaseRef: "main",
+				Pass:    pass,
+				AgentID: agentID,
+				HomeDir: gHome,
+			})
+			if err != nil {
+				t.Fatalf("StampPass(%s from subDir): %v", pass, err)
+			}
+			if stRes.NonExemptTreeHash != rep.NonExemptTreeHash || stRes.ReceiptPath != wantReceiptPath {
+				t.Fatalf("StampPass(%s) = (%s, %s), want (%s, %s)", pass, stRes.NonExemptTreeHash, stRes.ReceiptPath, rep.NonExemptTreeHash, wantReceiptPath)
+			}
+		}
+
+		for _, dir := range []string{gRepo, subDir} {
+			ver, err := sweepreceipt.VerifyReceipt(ctx, dir, sweepreceipt.VerifyOptions{
+				BaseRef: "main",
+				HomeDir: gHome,
+			})
+			if err != nil {
+				t.Fatalf("VerifyReceipt(%s): %v", dir, err)
+			}
+			if !ver.OK || ver.NonExemptTreeHash != rep.NonExemptTreeHash || ver.ReceiptPath != wantReceiptPath {
+				t.Fatalf("VerifyReceipt(%s) = %+v, want OK=true hash=%s path=%s", dir, ver, rep.NonExemptTreeHash, wantReceiptPath)
+			}
+		}
+
+		// Excluded subdir inside the same Global Mode repo still fails closed as ModeExcluded.
+		if _, err := PrepareSweep(ctx, exclSub, SweepOptions{
+			HomeDir:       gHome,
+			IncludeSkills: Bool(false),
+			Freeze:        true,
+			DiskUsageFn:   ampleDisk,
+		}); err == nil || !strings.Contains(err.Error(), "excluded") {
+			t.Fatalf("PrepareSweep(excluded_sub) err = %v, want ModeExcluded error", err)
 		}
 	})
 }

@@ -26,6 +26,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/detect"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
+	"github.com/mitchell-abbott/stewardkit/internal/hooks"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -1268,6 +1269,20 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"findings.FindingItem", findings.FindingItem{}},
 			{"findings.FindingsListResult", findings.FindingsListResult{}},
 			{"findings.FindingsActionResult", findings.FindingsActionResult{}},
+			// hooks
+			{"hooks.GitHookOptions", hooks.GitHookOptions{}},
+			{"hooks.HookInstallResult", hooks.HookInstallResult{}},
+			{"hooks.HookStatusEntry", hooks.HookStatusEntry{}},
+			{"hooks.HookStatusResult", hooks.HookStatusResult{}},
+			{"hooks.HookRunResult", hooks.HookRunResult{}},
+			{"hooks.GuardOptions", hooks.GuardOptions{}},
+			{"hooks.GuardInput", hooks.GuardInput{}},
+			{"hooks.ClaudeHookSpecificOutput", hooks.ClaudeHookSpecificOutput{}},
+			{"hooks.GuardDecision", hooks.GuardDecision{}},
+			{"hooks.CompactReminderOptions", hooks.CompactReminderOptions{}},
+			{"hooks.CompactReminderResult", hooks.CompactReminderResult{}},
+			{"hooks.HarnessHookOptions", hooks.HarnessHookOptions{}},
+			{"hooks.HarnessHookResult", hooks.HarnessHookResult{}},
 			// installer
 			{"installer.InstallAction", installer.InstallAction{}},
 			{"installer.SyncAction", installer.SyncAction{}},
@@ -1333,19 +1348,25 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"sweepreceipt.StampResult", sweepreceipt.StampResult{}},
 			{"sweepreceipt.VerifyOptions", sweepreceipt.VerifyOptions{}},
 			{"sweepreceipt.VerifyResult", sweepreceipt.VerifyResult{}},
+			{"sweepreceipt.FreezeState", sweepreceipt.FreezeState{}},
+			{"sweepreceipt.FreezeOptions", sweepreceipt.FreezeOptions{}},
+			{"sweepreceipt.FreezeResult", sweepreceipt.FreezeResult{}},
+			{"sweepreceipt.AllowOnceToken", sweepreceipt.AllowOnceToken{}},
+			{"sweepreceipt.AllowOnceOptions", sweepreceipt.AllowOnceOptions{}},
+			{"sweepreceipt.AllowOnceResult", sweepreceipt.AllowOnceResult{}},
 			// testparity
 			{"testparity.TestParityReport", testparity.TestParityReport{}},
 		}
 
 		// Cross-check via AST that every exported JSON-tagged *Report/*Payload/*Result
-		// or MarshalJSON struct in the 15 internal packages is covered in cases.
+		// or MarshalJSON struct in the 16 internal packages is covered in cases.
 		covered := make(map[string]bool, len(cases))
 		for _, tc := range cases {
 			covered[tc.name] = true
 		}
 		targetPkgs := []string{
 			"checkbar", "config", "delivery", "detect", "doctor",
-			"findings", "installer", "nits", "prescreens", "scaffoldci",
+			"findings", "hooks", "installer", "nits", "prescreens", "scaffoldci",
 			"simplify", "skills", "sweepprep", "sweepreceipt", "testparity",
 		}
 		for _, pkgName := range targetPkgs {

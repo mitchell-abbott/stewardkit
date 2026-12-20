@@ -36,8 +36,8 @@ var ManagedSkillNames = []string{
 }
 
 var (
-	antigravityPluginAssets = []string{"plugin.json", ".claude-plugin", "rules", "skills", "assets"}
-	antigravityPluginFiles  = []string{"plugin.json", ".claude-plugin/plugin.json", "rules/AGENTS.md", "assets/logo.svg"}
+	antigravityPluginAssets = []string{"plugin.json", ".claude-plugin", "rules", "skills", "assets", "hooks"}
+	antigravityPluginFiles  = []string{"plugin.json", ".claude-plugin/plugin.json", "rules/AGENTS.md", "assets/logo.svg", "hooks/hooks.json"}
 	antigravityPluginDirs   = []string{"skills"}
 	kitRootRequiredFiles    = []string{"plugin.json", ".claude-plugin/plugin.json", "rules/AGENTS.md"}
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -30,6 +31,7 @@ type SyncDriftChecker func(repoRoot string, cfg *config.Config) ([]string, []str
 // App holds injectable I/O streams and optional command hooks for deterministic,
 // in-process CLI execution and testing.
 type App struct {
+	Stdin            io.Reader
 	Stdout           io.Writer
 	Stderr           io.Writer
 	SyncDriftChecker SyncDriftChecker
@@ -38,12 +40,20 @@ type App struct {
 // NewApp constructs an App bound to stdout and stderr with live sync-drift checking enabled.
 func NewApp(stdout, stderr io.Writer) *App {
 	return &App{
+		Stdin:  os.Stdin,
 		Stdout: stdout,
 		Stderr: stderr,
 		SyncDriftChecker: func(repoRoot string, cfg *config.Config) ([]string, []string) {
 			return installer.CheckSyncDrift(context.Background(), repoRoot, cfg)
 		},
 	}
+}
+
+func (a *App) stdinReader() io.Reader {
+	if a != nil && a.Stdin != nil {
+		return a.Stdin
+	}
+	return os.Stdin
 }
 
 // Run executes the StewardKit CLI with args, writing to stdout/stderr, and returns an OS exit code.
@@ -78,6 +88,7 @@ func (a *App) NewRootCommand() *cobra.Command {
 		SilenceErrors: true,
 	}
 	root.SetVersionTemplate("stewardkit {{.Version}}\n")
+	root.SetIn(a.stdinReader())
 	root.SetOut(a.Stdout)
 	root.SetErr(a.Stderr)
 
@@ -101,6 +112,7 @@ func (a *App) NewRootCommand() *cobra.Command {
 		a.newSweepStampCommand(),
 		a.newSweepVerifyCommand(),
 		a.newSkillsCommand(),
+		a.newHooksCommand(),
 		a.newCheckDeliveryCommand(),
 		a.newCleanupCommand(),
 	)

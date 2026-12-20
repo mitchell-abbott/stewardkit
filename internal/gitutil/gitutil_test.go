@@ -248,6 +248,130 @@ func TestGitRepoHelpersEndToEnd(t *testing.T) {
 			t.Fatalf("repo-local core.fsmonitor hook executed (sentinel exists or stat err: %v)", statErr)
 		}
 	})
+
+	t.Run("ResolveCommitRef and ResolveRepoSubpath", func(t *testing.T) {
+		headSHA, err := HeadSHA(ctx, dir)
+		if err != nil {
+			t.Fatalf("HeadSHA: %v", err)
+		}
+
+		// Local branch resolution.
+		gotMain, err := ResolveCommitRef(ctx, dir, "main")
+		if err != nil || gotMain != baseSHA {
+			t.Fatalf("ResolveCommitRef(main) = (%q, %v), want (%q, nil)", gotMain, err, baseSHA)
+		}
+		gotFeat, err := ResolveCommitRef(ctx, dir, "feat/demo")
+		if err != nil || gotFeat != headSHA {
+			t.Fatalf("ResolveCommitRef(feat/demo) = (%q, %v), want (%q, nil)", gotFeat, err, headSHA)
+		}
+
+		// Local tag resolution (both lightweight and annotated).
+		if _, err := RunGit(ctx, dir, "tag", "v1.0.0", baseSHA); err != nil {
+			t.Fatalf("git tag lightweight: %v", err)
+		}
+		if _, err := RunGit(ctx, dir, "tag", "-a", "v1.0.0-ann", "-m", "annotated tag", headSHA); err != nil {
+			t.Fatalf("git tag annotated: %v", err)
+		}
+		if gotTag, err := ResolveCommitRef(ctx, dir, "v1.0.0"); err != nil || gotTag != baseSHA {
+			t.Fatalf("ResolveCommitRef(v1.0.0) = (%q, %v), want (%q, nil)", gotTag, err, baseSHA)
+		}
+		if gotAnn, err := ResolveCommitRef(ctx, dir, "v1.0.0-ann"); err != nil || gotAnn != headSHA {
+			t.Fatalf("ResolveCommitRef(v1.0.0-ann) = (%q, %v), want (%q, nil)", gotAnn, err, headSHA)
+		}
+
+		// Remote-only fallback to refs/remotes/origin/<ref> when ref has no '/'.
+		if _, err := RunGit(ctx, dir, "update-ref", "refs/remotes/origin/remoteonly", baseSHA); err != nil {
+			t.Fatalf("update-ref remoteonly: %v", err)
+		}
+		if gotRemote, err := ResolveCommitRef(ctx, dir, "remoteonly"); err != nil || gotRemote != baseSHA {
+			t.Fatalf("ResolveCommitRef(remoteonly fallback) = (%q, %v), want (%q, nil)", gotRemote, err, baseSHA)
+		}
+
+		// Missing ref fails cleanly and redacts secrets embedded in ref.
+		ghpTok := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		if _, err := ResolveCommitRef(ctx, dir, "missing-"+ghpTok); err == nil {
+			t.Fatal("ResolveCommitRef(missing) unexpectedly succeeded")
+		} else if strings.Contains(err.Error(), ghpTok) {
+			t.Fatalf("ResolveCommitRef(missing) leaked secret in error: %q", err.Error())
+		}
+
+		// Invalid ref returns ErrInvalidRef.
+		for _, badRef := range []string{"", "--bad-ref", "has space"} {
+			if _, err := ResolveCommitRef(ctx, dir, badRef); !errors.Is(err, ErrInvalidRef) {
+				t.Fatalf("ResolveCommitRef(%q) err = %v, want ErrInvalidRef", badRef, err)
+			}
+		}
+
+		// Canceled context returns context.Canceled immediately.
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := ResolveCommitRef(canceledCtx, dir, "main"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("ResolveCommitRef(canceledCtx) err = %v, want context.Canceled", err)
+		}
+
+		// ResolveRepoSubpath: empty gitToplevel, repo root, nested subdir, and outside path.
+		if top, subPath := ResolveRepoSubpath("", wantRoot); top != "" || subPath != "" {
+			t.Fatalf("ResolveRepoSubpath(\"\", root) = (%q, %q), want (\"\", \"\")", top, subPath)
+		}
+		if top, subPath := ResolveRepoSubpath(dir, wantRoot); top != wantRoot || subPath != "" {
+			t.Fatalf("ResolveRepoSubpath(root, root) = (%q, %q), want (%q, \"\")", top, subPath, wantRoot)
+		}
+		wantSub := filepath.Join(wantRoot, "nested", "sub")
+		if top, subPath := ResolveRepoSubpath(dir, wantSub); top != wantRoot || subPath != "nested/sub" {
+			t.Fatalf("ResolveRepoSubpath(root, nested/sub) = (%q, %q), want (%q, \"nested/sub\")", top, subPath, wantRoot)
+		}
+		outsideDir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if top, subPath := ResolveRepoSubpath(dir, outsideDir); top != wantRoot || subPath != "" {
+			t.Fatalf("ResolveRepoSubpath(root, outside) = (%q, %q), want (%q, \"\")", top, subPath, wantRoot)
+		}
+	})
+
+	t.Run("FindGitRootPureFS", func(t *testing.T) {
+		cleanDir := filepath.Clean(dir)
+		if got := FindGitRootPureFS(dir); got != cleanDir {
+			t.Fatalf("FindGitRootPureFS(git root) = %q, want %q", got, cleanDir)
+		}
+		if got := FindGitRootPureFS(sub); got != cleanDir {
+			t.Fatalf("FindGitRootPureFS(nested subdir) = %q, want %q", got, cleanDir)
+		}
+
+		// Worktree/submodule with regular .git file.
+		wtDir := filepath.Join(t.TempDir(), "worktree-repo")
+		wtSub := filepath.Join(wtDir, "pkg", "deep")
+		if err := os.MkdirAll(wtSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: ../main/.git/worktrees/wt\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cleanWT := filepath.Clean(wtDir)
+		if got := FindGitRootPureFS(wtDir); got != cleanWT {
+			t.Fatalf("FindGitRootPureFS(worktree root) = %q, want %q", got, cleanWT)
+		}
+		if got := FindGitRootPureFS(wtSub); got != cleanWT {
+			t.Fatalf("FindGitRootPureFS(worktree subdir) = %q, want %q", got, cleanWT)
+		}
+
+		// Non-git temp dir, regular file, non-existent path, and empty/whitespace strings return "".
+		if got := FindGitRootPureFS(nonGit); got != "" {
+			t.Fatalf("FindGitRootPureFS(non-git dir) = %q, want \"\"", got)
+		}
+		if got := FindGitRootPureFS(filepath.Join(dir, "README.md")); got != "" {
+			t.Fatalf("FindGitRootPureFS(regular file) = %q, want \"\"", got)
+		}
+		if got := FindGitRootPureFS(filepath.Join(nonGit, "does-not-exist")); got != "" {
+			t.Fatalf("FindGitRootPureFS(non-existent) = %q, want \"\"", got)
+		}
+		if got := FindGitRootPureFS(""); got != "" {
+			t.Fatalf("FindGitRootPureFS(\"\") = %q, want \"\"", got)
+		}
+		if got := FindGitRootPureFS("   "); got != "" {
+			t.Fatalf("FindGitRootPureFS(\"   \") = %q, want \"\"", got)
+		}
+	})
 }
 
 func TestRunGitWithLimitsOutputTooLarge(t *testing.T) {

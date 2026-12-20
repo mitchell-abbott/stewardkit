@@ -418,9 +418,10 @@ func verifyWorkflowParserSelfChecks(t *testing.T) {
 	})
 }
 
-// TestGoModMinimalDependencyContract enforces StewardKit's locked v1.0.0
-// dependency surface: only `github.com/pelletier/go-toml/v2` and
-// `github.com/spf13/cobra` may appear as direct `require` entries in `go.mod`.
+// TestGoModMinimalDependencyContract enforces StewardKit's minimal owner-vetted
+// dependency surface: only `github.com/pelletier/go-toml/v2`,
+// `github.com/spf13/cobra`, `github.com/spf13/pflag`, and `mvdan.cc/sh/v3` may
+// appear as direct `require` entries in `go.mod`.
 func TestGoModMinimalDependencyContract(t *testing.T) {
 	t.Parallel()
 	root := repoRootForContractTest(t)
@@ -432,7 +433,10 @@ func TestGoModMinimalDependencyContract(t *testing.T) {
 	allowedDirect := map[string]bool{
 		"github.com/pelletier/go-toml/v2": true,
 		"github.com/spf13/cobra":          true,
+		"github.com/spf13/pflag":          true,
+		"mvdan.cc/sh/v3":                  true,
 	}
+	const allowedDirectList = "github.com/pelletier/go-toml/v2, github.com/spf13/cobra, github.com/spf13/pflag, mvdan.cc/sh/v3"
 	seenDirect := make(map[string]bool)
 
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
@@ -460,7 +464,7 @@ func TestGoModMinimalDependencyContract(t *testing.T) {
 				modPath := fields[0]
 				seenDirect[modPath] = true
 				if !allowedDirect[modPath] {
-					t.Errorf("go.mod:%d: unexpected direct dependency %q (allowed direct dependencies: github.com/pelletier/go-toml/v2, github.com/spf13/cobra)", lineNo, modPath)
+					t.Errorf("go.mod:%d: unexpected direct dependency %q (allowed direct dependencies: %s)", lineNo, modPath, allowedDirectList)
 				}
 			}
 			continue
@@ -482,7 +486,7 @@ func TestGoModMinimalDependencyContract(t *testing.T) {
 				modPath := fields[0]
 				seenDirect[modPath] = true
 				if !allowedDirect[modPath] {
-					t.Errorf("go.mod:%d: unexpected direct dependency %q (allowed direct dependencies: github.com/pelletier/go-toml/v2, github.com/spf13/cobra)", lineNo, modPath)
+					t.Errorf("go.mod:%d: unexpected direct dependency %q (allowed direct dependencies: %s)", lineNo, modPath, allowedDirectList)
 				}
 			}
 		}

@@ -272,9 +272,10 @@ type PreResolvedGit struct {
 	CaseInsensitive bool
 }
 
-// VerifyOptions configures VerifyReceipt.
+// VerifyOptions configures VerifyReceipt and VerifyPreCommitFixVerify.
 type VerifyOptions struct {
 	BaseRef        string            `json:"base_ref"`
+	HeadRef        string            `json:"head_ref,omitempty"`
 	HomeDir        string            `json:"home_dir,omitempty"`
 	Config         *config.Config    `json:"-"`
 	Env            map[string]string `json:"-"`
@@ -290,6 +291,7 @@ func (o *VerifyOptions) RedactedCopy() VerifyOptions {
 	}
 	return VerifyOptions{
 		BaseRef:        prescreens.RedactSecretsInText(o.BaseRef),
+		HeadRef:        prescreens.RedactSecretsInText(o.HeadRef),
 		HomeDir:        prescreens.RedactSecretsInText(o.HomeDir),
 		Config:         o.Config,
 		Env:            o.Env,

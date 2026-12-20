@@ -1,0 +1,53 @@
+{
+  "description": "StewardKit Hard Ban enforcement and compaction-survival hooks for Claude Code.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "stewardkit hooks guard --event PreToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "stewardkit hooks guard --event PostToolUse",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "stewardkit hooks compact-reminder --event PreCompact --json",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "stewardkit hooks compact-reminder --event SessionStart --json",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

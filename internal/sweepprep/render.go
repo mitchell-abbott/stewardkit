@@ -536,6 +536,9 @@ type HandoffRenderInput struct {
 	HeadSHA                   string
 	MergeBase                 *string
 	NonExemptTreeHash         string
+	DiffSHA256                string
+	FreezeActive              bool
+	FreezePath                string
 	RequiredReviewPasses      []string
 	PendingReceiptRecorded    bool
 	PendingReceiptError       string
@@ -585,6 +588,18 @@ func renderRequiredReviewPassesLines(in HandoffRenderInput) []string {
 	lines = append(lines,
 		fmt.Sprintf("- **Non-Exempt Tree Hash (`non_exempt_tree_hash`):** %s", renderInlineCode(prescreens.RedactSecretsInText(hashLabel))),
 	)
+	if strings.TrimSpace(in.DiffSHA256) != "" {
+		lines = append(lines,
+			fmt.Sprintf("- **Diff SHA-256:** %s", renderInlineCode(prescreens.RedactSecretsInText(strings.TrimSpace(in.DiffSHA256)))),
+		)
+	}
+	if in.FreezeActive {
+		freezeDetail := "active"
+		if strings.TrimSpace(in.FreezePath) != "" {
+			freezeDetail = fmt.Sprintf("active (%s)", renderInlineCode(prescreens.RedactSecretsInText(strings.TrimSpace(in.FreezePath))))
+		}
+		lines = append(lines, fmt.Sprintf("- **Sweep Freeze Lockfile:** %s", freezeDetail))
+	}
 	if strings.TrimSpace(in.PendingReceiptError) != "" {
 		safeErr := prescreens.RedactSecretsInText(strings.TrimSpace(in.PendingReceiptError))
 		lines = append(lines, fmt.Sprintf(

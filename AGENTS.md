@@ -1,6 +1,6 @@
 # StewardKit (`stewardkit`)
 
-This repository dogfoods `stewardkit` itself: a Go `>=1.24` single static binary (`CGO_ENABLED=0`, zero runtime dependency, `embed.go`, `cmd/stewardkit`, `internal/`, `tools/`) and a dual-native Antigravity (`plugin.json`) + Claude Code (`.claude-plugin/plugin.json`) plugin root.
+This repository dogfoods `stewardkit` itself: a Go `>=1.26` single static binary (`CGO_ENABLED=0`, zero runtime dependency, `embed.go`, `cmd/stewardkit`, `internal/`, `tools/`) and a dual-native Antigravity (`plugin.json`) + Claude Code (`.claude-plugin/plugin.json`) plugin root.
 
 ## Rolling Release Branch Rules
 
@@ -26,6 +26,11 @@ This repository dogfoods `stewardkit` itself: a Go `>=1.24` single static binary
 
 - Semantic English NLP heuristics in `internal/skills/validate.go`—including double-negation inversions (e.g., `Never block <payload>`, `Won't delay or block <payload>`, `Cease to block <payload>`), multi-verb English grammar trees, and prose-nuance disambiguation—are **explicitly blocked non-goals** (`docs/intent.md` 1.17, `docs/configuration.md`).
 - Planners, implementers, reviewers, and triagers MUST reject or drop such requests and findings as out-of-bar **before** starting work unless the owner explicitly approves a design change (prefer simple fail-closed structural invariants or human/PR review instead).
+
+## No Hand-Rolled Grammar Parsers & `hooks guard` Threat-Model Boundary (Hard Blocker)
+
+- **No hand-rolled grammar parsers:** Never hand-roll custom lexers or parsers for complex standard grammars (POSIX/Bash shell, SQL, HTML, YAML, TOML, etc.) when a vetted pure-Go/zero-CGo AST parser exists (use `mvdan.cc/sh/v3/syntax` for shell). Adding a vetted parser library is preferred over hand-rolling a parser—simply **ask the owner first during planning so they can vet the dependency** before adding it to `go.mod` (`docs/intent.md` 1.4, 1.28).
+- **`hooks guard` zero-fallback, non-Bash dialect, & runtime-indirection non-goals:** `stewardkit hooks guard` is a `<10ms` static AST (`mvdan.cc/sh/v3/syntax`, `LangBash`) defense-in-depth guardrail with bounded direct wrapper/subshell unwrapping and `O(N)` structural fail-closed checks for non-Bash dialect payloads (`cmd.exe`, PowerShell, Fish, Zsh, `env -S`). **`mvdan.cc/sh/v3/syntax` (`LangBash`) fails closed with `shell_parse_limit` on any parse error (zero hand-rolled fallback shell lexer)**; `shell_parse_limit` runs before `allow-once` and is NEVER bypassed by `allow-once --action all` (workaround: quote/rewrite as valid POSIX/Bash syntax such as `git add ':(literal)file'`, or run rare exotic non-Bash commands directly in the owner's terminal outside the agent hook). All of the following are **explicitly blocked non-goals** enforced at the native Git hook (`pre-commit`/`pre-push`/`commit-msg`), branch-protection/CI, and human/PR review boundary (`docs/intent.md` 1.28, `docs/configuration.md`): (1) reintroducing a hand-rolled fallback shell scanner/lexer for `LangBash` parse errors; (2) emulating non-Bash shell dialects (`cmd.exe`, PowerShell, Fish, Zsh-only syntax/options such as `rcquotes`/`=(...)`, and GNU-vs-FreeBSD `env -S` quoting/flag parity beyond simple `O(N)` structural fail-closed checks); and (3) symbolic evaluation of runtime indirection—variable/parameter/array expansion (`x=push; git $x --force`), command-output synthesis, base64/hex decoding pipelines (`base64 -d | sh`), external rc aliases/functions, opaque scripts, or arbitrary language interpreters (`python -c`, `perl -e`, PowerShell `-EncodedCommand`). Planners, implementers, reviewers, and triagers MUST reject or drop such requests and findings as out-of-bar **before** starting work unless the owner explicitly approves a design change.
 
 ## Specialist `generated_at` Hard Rule
 

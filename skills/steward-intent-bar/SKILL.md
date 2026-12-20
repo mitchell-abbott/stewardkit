@@ -35,6 +35,8 @@ An issue is a finding **only** if it matches one of these 7 items:
 6. **Tests-doc parity gap** *(when `bar.require_tests_doc_parity = true`)* — test missing from `docs.tests`, stale after removal, under the wrong heading, duplicated, or misdescribed.
 7. **Avoidable manual owner step** — asking the owner to run commands, edit files/env vars, log into dashboards, or copy values when automation or an agent can handle it.
 
+- **Declared guardrail boundaries (out-of-bar):** Static defense-in-depth guardrails must declare their static-vs-runtime threat-model boundary in `docs.intent`; out-of-boundary adversarial runtime-indirection or heuristic-obfuscation claims are **out-of-bar** (drop before starting work) unless the owner explicitly expands scope.
+
 ### 3. Categorized Out-of-Bar Nits (`docs.nits_dir`)
 
 Wording, style, speculative coverage, minor refactors, and DX polish are **not** findings and never fixed unasked.

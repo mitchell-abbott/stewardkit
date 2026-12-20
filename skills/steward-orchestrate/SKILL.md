@@ -63,8 +63,9 @@ Keep project rules (outside `<!-- stewardkit:start/end -->`) in **one canonical 
 
 ### 4. Monitoring, Guardrails, & Hygiene
 
+- **Physical Hard Ban enforcement (`stewardkit hooks`):** Install native Git hooks (`stewardkit hooks install`) and Claude Code harness hooks (`stewardkit hooks harness install`, matching bundled `hooks/hooks.json`) so `stewardkit hooks guard` physically blocks Hard Ban #1 lead edits/git mutations (`orchestration_mode = subagents`, or `auto` with `--assume-subagents`/`STEWARDKIT_SUBAGENTS_ACTIVE=1`), force-pushes, `git.blocked_staged_globs`, `bar.protected_files`, and edits during an active sweep freeze—with rare owner-approved exceptions granted via single-use **`stewardkit hooks allow-once --action <lead-edit|git-mutate|protected-file|all> --reason "<reason>"`**—and `stewardkit hooks compact-reminder` enforces Hard Ban #4 across compaction (`PreCompact`/`SessionStart`).
 - **Active monitoring:** stop scope creep, freeze violations, forbidden actions (deploy, force-push, staging `git.blocked_staged_globs`, runaway tests), and low disk immediately; escalate stalls.
-- **Anti-loop:** honor `hygiene.allow_overnight_loops` (`false` = stop at clean checkpoint); pause on repeats, non-convergence, or > `hygiene.max_followups_before_checkin` (`> 0`) follow-ups; protect `bar.protected_files` and safety guards.
+- **Anti-loop & grammar-parser boundary:** honor `hygiene.allow_overnight_loops` (`false` = stop at clean checkpoint); pause on repeats, non-convergence, > `hygiene.max_followups_before_checkin` (`> 0`) follow-ups, or **2 consecutive rounds** of grammar/heuristic churn on the same file; protect `bar.protected_files` and safety guards. Never hand-roll custom lexers/parsers for complex standard grammars (POSIX/Bash shell, SQL, HTML, YAML, TOML, etc.) when a vetted parser library exists—adding a vetted library is preferred; pause and **ask the owner first so they can vet the dependency** before adding it to project manifests, and declare the static-vs-runtime threat-model boundary upfront in `docs.intent`.
 - **Disk, secret, & scratchpad hygiene:** check free disk at `hygiene.disk_check_path` vs. `hygiene.min_free_disk_gb` (`> 0`) before each review/fix round; use `--basetemp <scratchpad>/<temp>` and delete temps before reporting; never force-push; check `git diff --cached --name-only` against `git.blocked_staged_globs` (ordered `!` negations, last match wins; `"!.env.example"` default).
 
 ## Pitfalls
@@ -74,7 +75,7 @@ Keep project rules (outside `<!-- stewardkit:start/end -->`) in **one canonical 
 - **Fabricated delegation or lead edits:** never claim subagent reviews in single-agent mode or make "quick" lead edits / mutating git commands when subagents are active.
 - **Duplicating unmanaged rules:** keep one canonical file (`AGENTS.md`) and point secondary harness files to it.
 - **Skipping coherence checks or overlapping writers:** causes silent clobbers and mutually undoing fixes.
-- **Runaway loops or poor hygiene:** never ignore stalls, non-convergence, overnight limits, blocked staged files, or leftover `--basetemp` dirs.
+- **Runaway loops, hand-rolled grammar parsers, or poor hygiene:** never ignore stalls, non-convergence, overnight limits, 2+ consecutive rounds of grammar/heuristic churn on the same file, blocked staged files, or leftover `--basetemp` dirs; never hand-roll parsers for complex standard grammars when a vetted library exists (ask the owner first to vet the dependency and declare the static-vs-runtime boundary).
 
 ## Verification
 

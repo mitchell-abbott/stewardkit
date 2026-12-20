@@ -21,9 +21,15 @@ import (
 type LoadOptions struct {
 	DisableLocal bool
 	DisableUser  bool
-	HomeDir      string
-	Env          map[string]string
-	Platform     string
+	// SkipGitContext skips DetectGitContext (spawning git subprocesses to infer
+	// the default branch in Global Mode) for latency-sensitive callers like
+	// `hooks guard` that do not consume cfg.Git.DefaultBranch. When true (or when
+	// the resolved mode is ModeExcluded), IsGitRepo defaults to false and
+	// InferredDefaultBranch / Git.DefaultBranch default to "main".
+	SkipGitContext bool
+	HomeDir        string
+	Env            map[string]string
+	Platform       string
 }
 
 func (o LoadOptions) resolveOpts() ResolveOptions {
@@ -1163,7 +1169,10 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	if IsPathExcluded(repoDir, uProj.ExcludePaths, opts.HomeDir) {
 		mode = ModeExcluded
 	}
-	isGitRepo, inferredBranch := DetectGitContext(ctx, repoDir)
+	isGitRepo, inferredBranch := false, "main"
+	if !opts.SkipGitContext && mode != ModeExcluded {
+		isGitRepo, inferredBranch = DetectGitContext(ctx, repoDir)
+	}
 	gitCtx := &GitContext{
 		IsGitRepo:             isGitRepo,
 		InferredDefaultBranch: inferredBranch,
