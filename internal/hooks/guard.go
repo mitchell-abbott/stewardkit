@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -484,6 +485,10 @@ func containmentRelativePath(root, target, platform string) (string, bool) {
 
 	// Case-insensitive POSIX (macOS APFS/HFS+): fold segments via strings.EqualFold
 	// to close prefix-case bypasses while preserving original relative casing.
+	// Normalize host OS separators via filepath.ToSlash (a no-op on POSIX, and
+	// handles backslash paths when Platform="darwin" is evaluated on Windows).
+	cr = filepath.ToSlash(cr)
+	ct = filepath.ToSlash(ct)
 	rAbs := strings.HasPrefix(cr, "/")
 	tAbs := strings.HasPrefix(ct, "/")
 	if rAbs != tAbs {
@@ -1076,7 +1081,7 @@ func formatSequenceLiteral(be *syntax.BraceExp, remBytes *int) ([]expandedWord, 
 }
 
 func formatSequenceValue(cur int64, b seqBraceBounds) string {
-	if b.isChar {
+	if b.isChar && cur >= 0 && cur <= math.MaxUint8 {
 		return string(byte(cur))
 	}
 	if b.width > 0 {

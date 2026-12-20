@@ -442,28 +442,26 @@ func resolvePathStrictCycles(targetPath string, failOnDanglingSymlink bool) (str
 	}
 
 	if !hasDotDotSegmentOS(targetPath) {
-		absPath, err := filepath.Abs(targetPath)
-		if err != nil {
-			return "", err
-		}
-		resolved, evalErr := filepath.EvalSymlinks(absPath)
-		if evalErr == nil {
-			if failOnDanglingSymlink {
-				info, statErr := os.Stat(resolved)
-				if statErr != nil {
-					if isSymlinkLoopErr(statErr) {
-						return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+		if absPath, err := filepath.Abs(targetPath); err == nil {
+			resolved, evalErr := filepath.EvalSymlinks(absPath)
+			if evalErr == nil {
+				if failOnDanglingSymlink {
+					info, statErr := os.Stat(resolved)
+					if statErr != nil {
+						if isSymlinkLoopErr(statErr) {
+							return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+						}
+						return "", statErr
 					}
-					return "", statErr
+					if !info.IsDir() {
+						return "", fmt.Errorf("parent path is not a directory: %s", resolved)
+					}
 				}
-				if !info.IsDir() {
-					return "", fmt.Errorf("parent path is not a directory: %s", resolved)
-				}
+				return filepath.Clean(resolved), nil
 			}
-			return filepath.Clean(resolved), nil
-		}
-		if isSymlinkLoopErr(evalErr) {
-			return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+			if isSymlinkLoopErr(evalErr) {
+				return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, targetPath)
+			}
 		}
 	}
 

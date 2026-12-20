@@ -617,6 +617,9 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || decDarwin.Decision != GuardDecisionDeny || decDarwin.Rule != "protected_files" {
 			t.Fatalf("darwin case-folded target %q = (%+v, %v), want deny/protected_files", darwinTarget, decDarwin, err)
 		}
+		if rel, in := containmentRelativePath("/Users/Dev/Repo", "/uSERS/dEV/rEPO/docs/intent.md", "darwin"); !in || rel != "docs/intent.md" {
+			t.Errorf("darwin containmentRelativePath case-folded POSIX = (%q, %v), want (docs/intent.md, true)", rel, in)
+		}
 
 		// 5. Windows drive-relative and root-relative paths under Platform="windows".
 		if rel, in, unres := resolveTargetRelativeToRepo(`C:\work\repo`, `C:\work\repo\docs`, `C:intent.md`, "windows"); !in || unres || rel != "docs/intent.md" {
