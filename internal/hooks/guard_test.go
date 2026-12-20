@@ -2,9 +2,11 @@ package hooks
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -770,7 +772,7 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			t.Fatalf("force-push with 65536 closers = (%+v, %v), want deny/force_push", decFP, err)
 		}
 
-		// Repeated leading `(a)` groups in `stripLeadingControlKeywords` must also run linearly (not O(N^2)).
+		// Repeated leading `(a)` groups in fallback shell scanning must also run linearly (not O(N^2)).
 		manyCaseGroupsCmd := "if " + strings.Repeat("(a)", 50000) + " git push --force"
 		manyCaseGroupsPayload := mustJSON(t, GuardInput{
 			ToolName:  "Bash",
@@ -805,8 +807,383 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || decDeepOpen.Decision != GuardDecisionDeny || decDeepOpen.Rule != "force_push" {
 			t.Fatalf("force-push with 50000 nested '(' = (%+v, %v), want deny/force_push", decDeepOpen, err)
 		}
+
+		// PERF-R6-1: mid-token repeated '(' must stay O(N) without rehashing the growing builder.
+		manyOpenParens := strings.Repeat("(", 65536)
+		benignMidOpenPayload := mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": "a" + manyOpenParens},
+		})
+		decMidOpen, err := EvaluateGuard(ctx, repo, benignMidOpenPayload, opts)
+		if err != nil || decMidOpen.Decision != GuardDecisionAllow {
+			t.Fatalf("benign mid-token 65536 '(' = (%+v, %v), want allow", decMidOpen, err)
+		}
+		fpMidOpenPayload := mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": "a" + manyOpenParens + "; git push --force"},
+		})
+		decFPMidOpen, err := EvaluateGuard(ctx, repo, fpMidOpenPayload, opts)
+		if err != nil || decFPMidOpen.Decision != GuardDecisionDeny || decFPMidOpen.Rule != "force_push" {
+			t.Fatalf("force-push after mid-token 65536 '(' = (%+v, %v), want deny/force_push", decFPMidOpen, err)
+		}
+
+		// Buffered static brace suffix concatenation must stay O(N) across thousands of parts.
+		braceParts15kPayload := mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": "echo {a,b}" + strings.Repeat("'a'", 15000)},
+		})
+		decBrace15k, err := EvaluateGuard(ctx, repo, braceParts15kPayload, opts)
+		if err != nil || decBrace15k.Decision != GuardDecisionAllow {
+			t.Fatalf("echo {a,b} + 15000 parts = (%+v, %v), want allow", decBrace15k, err)
+		}
+		braceParts40kPayload := mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": "echo {a,b}" + strings.Repeat("'a'", 40000)},
+		})
+		decBrace40k, err := EvaluateGuard(ctx, repo, braceParts40kPayload, opts)
+		if err != nil || decBrace40k.Decision != GuardDecisionDeny || decBrace40k.Rule != "shell_parse_limit" {
+			t.Fatalf("echo {a,b} + 40000 parts = (%+v, %v), want deny/shell_parse_limit", decBrace40k, err)
+		}
 		if elapsed := time.Since(start); elapsed > 2*time.Second {
 			t.Errorf("linear-time closer/control-keyword parsing took %s (expected < 2s)", elapsed)
+		}
+	})
+
+	t.Run("FallbackQuoteStateAndPreParseDepthHardening", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		opts := GuardOptions{HomeDir: home, Env: env}
+
+		// CR6-1 / R6-SEC-1: double-quoted $(...), case patterns, backticks, function parens,
+		// keyword-adjacent braces, non-cmdPos keyword flooding, and fish payloads.
+		denyForcePushCmds := []string{
+			`echo "$(echo ok)" && git push --force; )`,
+			`echo "$(case x in x) git push --force ;; esac)" && git status; )`,
+			`echo "$(case x in a) echo ok ;; esac)" && git push --force; )`,
+			"echo \"`git push --force`\" ; )",
+			"echo \"`echo ok`\" && git push --force; )",
+			`f(){ git push --force; }; f; )`,
+			`f()(git push --force); f; )`,
+			`if true; then{ git push --force; }; fi; )`,
+			"echo " + strings.Repeat("if ", 200) + "; git push {origin,--force}",
+			"case x in " + strings.Repeat("(a) : ;; ", 130) + "esac; git push {origin,--force}",
+			`git add :(literal)ok.txt && echo "$(case x in esac)" && git push --force`,
+			`fish -c 'if true; echo "$(echo ok)" && git push --force; end'`,
+		}
+		for _, cmd := range denyForcePushCmds {
+			payload := mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": cmd},
+			})
+			dec, err := EvaluateGuard(ctx, repo, payload, opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "force_push" {
+				t.Errorf("cmd %q = (%+v, %v), want deny/force_push", cmd, dec, err)
+			}
+		}
+
+		// Deep nested "$(" / "`" / "${a:-" must trip pre-parse guard linearly without stack overflow.
+		start := time.Now()
+		deepLinearCases := []struct {
+			name     string
+			cmd      string
+			wantDec  string
+			wantRule string
+		}{
+			{
+				name:     "deep_dbl_cmdsubst_force_push",
+				cmd:      `echo "$(` + strings.Repeat("(", 5000) + ` git push --force`,
+				wantDec:  GuardDecisionDeny,
+				wantRule: "force_push",
+			},
+			{
+				name:     "deep_dbl_backtick_force_push",
+				cmd:      "echo \"`" + strings.Repeat("(", 5000) + " git push --force",
+				wantDec:  GuardDecisionDeny,
+				wantRule: "force_push",
+			},
+			{
+				name:     "deep_param_brace_force_push",
+				cmd:      "echo " + strings.Repeat("${a:-", 5000) + "x" + strings.Repeat("}", 5000) + "; git push --force",
+				wantDec:  GuardDecisionDeny,
+				wantRule: "force_push",
+			},
+			{
+				name:    "deep_param_brace_benign",
+				cmd:     "echo " + strings.Repeat("${a:-", 5000) + "x" + strings.Repeat("}", 5000),
+				wantDec: GuardDecisionAllow,
+			},
+		}
+		for _, tc := range deepLinearCases {
+			payload := mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": tc.cmd},
+			})
+			dec, err := EvaluateGuard(ctx, repo, payload, opts)
+			if err != nil || dec.Decision != tc.wantDec || (tc.wantRule != "" && dec.Rule != tc.wantRule) {
+				t.Errorf("%s = (%+v, %v), want (%s, %s)", tc.name, dec, err, tc.wantDec, tc.wantRule)
+			}
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Errorf("deep double-quoted/param-brace linear scans took %s (expected < 2s)", elapsed)
+		}
+
+		// Benign read-only fallback controls must remain allowed.
+		for _, cmd := range []string{
+			"echo \"$(true)\" && git status\n)",
+			`git add :(literal)ok.txt && echo "$(true)" && git status`,
+		} {
+			payload := mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": cmd},
+			})
+			dec, err := EvaluateGuard(ctx, repo, payload, opts)
+			if err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("benign fallback cmd %q = (%+v, %v), want allow", cmd, dec, err)
+			}
+		}
+	})
+
+	t.Run("AnsiCNulTruncationAndUnresolvableGitAdd", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		opts := GuardOptions{HomeDir: home, Env: env}
+
+		// R6-SEC-2: Bash ANSI-C $'...' truncates at first decoded NUL byte across all NUL escape forms.
+		nulEscapes := []string{`\0`, `\x00`, `\u0000`, `\U00000000`, `\400`, `\c@`}
+		for _, esc := range nulEscapes {
+			cases := []struct {
+				cmd      string
+				wantRule string
+			}{
+				{fmt.Sprintf("git push $'--force%signored' origin feat", esc), "force_push"},
+				{fmt.Sprintf("git commit $'--no-verify%signored' -m msg", esc), "git_hook_bypass"},
+				{fmt.Sprintf("git add $'.env%ssafe'", esc), "blocked_staged_globs"},
+			}
+			for _, tc := range cases {
+				payload := mustJSON(t, GuardInput{
+					ToolName:  "Bash",
+					AgentType: "git-workflow",
+					ToolInput: map[string]any{"command": tc.cmd},
+				})
+				dec, err := EvaluateGuard(ctx, repo, payload, opts)
+				if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+					t.Errorf("ANSI-C NUL cmd %q = (%+v, %v), want deny/%s", tc.cmd, dec, err, tc.wantRule)
+				}
+			}
+		}
+
+		// Raw NUL byte in shell commands must fail closed under both C-string truncation
+		// and unresolvable `git add` target semantics.
+		for _, tc := range []struct {
+			cmd      string
+			wantRule string
+		}{
+			{"git add .env\x00safe", "blocked_staged_globs"},
+			{"git add safe\x00.env", "blocked_staged_globs"},
+			{"git push --force\x00ignored", "force_push"},
+		} {
+			rawNulPayload := mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": tc.cmd},
+			})
+			decRawNul, err := EvaluateGuard(ctx, repo, rawNulPayload, opts)
+			if err != nil || decRawNul.Decision != GuardDecisionDeny || decRawNul.Rule != tc.wantRule {
+				t.Fatalf("raw NUL cmd %q = (%+v, %v), want deny/%s", tc.cmd, decRawNul, err, tc.wantRule)
+			}
+		}
+
+		// Symlink-cycle target in `git add` must fail closed as blocked_staged_globs (non-Windows).
+		if runtime.GOOS != "windows" {
+			loopA := filepath.Join(repo, "loopA")
+			loopB := filepath.Join(repo, "loopB")
+			if err := os.Symlink(loopB, loopA); err != nil {
+				t.Fatalf("symlink loopA: %v", err)
+			}
+			if err := os.Symlink(loopA, loopB); err != nil {
+				t.Fatalf("symlink loopB: %v", err)
+			}
+			loopPayload := mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": "git add loopA/.env"},
+			})
+			decLoop, err := EvaluateGuard(ctx, repo, loopPayload, opts)
+			if err != nil || decLoop.Decision != GuardDecisionDeny || decLoop.Rule != "blocked_staged_globs" {
+				t.Fatalf("symlink-cycle git add = (%+v, %v), want deny/blocked_staged_globs", decLoop, err)
+			}
+		}
+	})
+
+	t.Run("ParserResourceCapsFailClosedAndAllowOnceIsolation", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		now := time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC)
+		opts := GuardOptions{HomeDir: home, Env: env, Now: func() time.Time { return now }}
+
+		// R6-SEC-3: benign non-git assignments must not consume the parsed command cap.
+		decEnvFP, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": strings.Repeat("A=1; ", 300) + "git push --force"},
+		}), opts)
+		if err != nil || decEnvFP.Decision != GuardDecisionDeny || decEnvFP.Rule != "force_push" {
+			t.Fatalf("300x A=1; git push --force = (%+v, %v), want deny/force_push", decEnvFP, err)
+		}
+		decEnvAllow, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": strings.Repeat("A=1; ", 300) + "git status"},
+		}), opts)
+		if err != nil || decEnvAllow.Decision != GuardDecisionAllow {
+			t.Fatalf("300x A=1; git status = (%+v, %v), want allow", decEnvAllow, err)
+		}
+
+		// Build 5-deep nested `sh -c` payload exceeding maxShellRecursionDepth (4).
+		deepSh := "git push --force"
+		for range 5 {
+			deepSh = "sh -c " + strconv.Quote(deepSh)
+		}
+
+		limitCases := []struct {
+			name string
+			cmd  string
+		}{
+			{
+				name: "256_git_status_plus_force_push",
+				cmd:  strings.Repeat("git status; ", 256) + "git push --force",
+			},
+			{
+				name: "5_deep_sh_c",
+				cmd:  deepSh,
+			},
+			{
+				name: "64_eval_plus_force_push",
+				cmd:  strings.Repeat("eval :; ", 64) + `eval "git push --force"`,
+			},
+			{
+				name: "17000_arg_echo_plus_force_push",
+				cmd:  "echo" + strings.Repeat(" a", 17000) + "; git push --force",
+			},
+		}
+		for _, tc := range limitCases {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
+				t.Errorf("%s = (%+v, %v), want deny/shell_parse_limit", tc.name, dec, err)
+			}
+		}
+
+		// Confirm `shell_parse_limit` neither burns nor is bypassed by `allow-once --action all`.
+		if _, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+			Action:  sweepreceipt.AllowActionAll,
+			Reason:  "owner approved single lead git command",
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Env:     env,
+			Now:     opts.Now,
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce all: %v", err)
+		}
+		decLimitWithToken, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			ToolInput: map[string]any{"command": strings.Repeat("git status; ", 256) + "git push --force"},
+		}), opts)
+		if err != nil || decLimitWithToken.Decision != GuardDecisionDeny || decLimitWithToken.Rule != "shell_parse_limit" {
+			t.Fatalf("shell_parse_limit with --action all token = (%+v, %v), want deny/shell_parse_limit", decLimitWithToken, err)
+		}
+		decSubsequentLead, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			ToolInput: map[string]any{"command": "git commit -m ok"},
+		}), opts)
+		if err != nil || decSubsequentLead.Decision != GuardDecisionAllow || !decSubsequentLead.AllowOnceConsumed {
+			t.Fatalf("lead commit after shell_parse_limit denial = (%+v, %v), want allow+consumed (token must not be burned)", decSubsequentLead, err)
+		}
+	})
+
+	t.Run("StaticBraceExpansionAndCaps", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		opts := GuardOptions{HomeDir: home, Env: env}
+
+		// R6-SEC-4: static Bash comma brace expansion across force_push, git_hook_bypass,
+		// blocked_staged_globs, and resource caps.
+		denyCases := []struct {
+			cmd      string
+			wantRule string
+		}{
+			{`git push {origin,--force}`, "force_push"},
+			{`git push --{force,verbose}`, "force_push"},
+			{`git push {a,{b,--force}}`, "force_push"},
+			{`git push {origin,$'--force'}`, "force_push"},
+			{`git commit {-n,-m} msg`, "git_hook_bypass"},
+			{`git commit {--no-verify,-m} msg`, "git_hook_bypass"},
+			{`export {GIT_CONFIG_KEY_0=core.hooksPath,FOO=1}`, "git_hook_bypass"},
+			{`declare -a GIT_CONFIG_PARAMETERS=({"'core.hooksPath=/dev/null'",x})`, "git_hook_bypass"},
+			{`git add {.env,README.md}`, "blocked_staged_globs"},
+			{"git push " + strings.Repeat("{a,b}", 7), "shell_parse_limit"},
+			{"git push " + strings.Repeat("{a,", 20) + "b" + strings.Repeat("}", 20), "shell_parse_limit"},
+		}
+		for _, tc := range denyCases {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("brace cmd %q = (%+v, %v), want deny/%s", tc.cmd, dec, err, tc.wantRule)
+			}
+		}
+
+		// Benign controls (reflog syntax, sequence braces, non-git brace expansion, quoted braces).
+		for _, cmd := range []string{
+			`git show HEAD@{1}`,
+			`git push {1..1000000}`,
+			`echo {a,b}`,
+			`git commit -m "hello {a,b}"`,
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("benign brace control %q = (%+v, %v), want allow", cmd, dec, err)
+			}
+		}
+	})
+
+	t.Run("TimeWrapperFlagsUnwrapped", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		opts := GuardOptions{HomeDir: home, Env: env}
+
+		// R6-SEC-5: GNU/BSD `time` value-taking flags must unwrap to the wrapped git command.
+		for _, cmd := range []string{
+			`/usr/bin/time -o /dev/null git push --force`,
+			`/usr/bin/time --output /dev/null git push --force`,
+			`/usr/bin/time -f %e git push --force`,
+			`/usr/bin/time --format %e git push --force`,
+			`/usr/bin/time -ao /dev/null git push --force`,
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "force_push" {
+				t.Errorf("time wrapper cmd %q = (%+v, %v), want deny/force_push", cmd, dec, err)
+			}
 		}
 	})
 }

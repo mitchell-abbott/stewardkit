@@ -25,11 +25,14 @@ import (
 )
 
 const (
-	maxShellRecursionDepth  = 4
-	maxParsedShellCommands  = 256
-	maxPreParseNestingDepth = 128
-	maxASTWalkNodes         = 32768
-	maxShellRecursions      = 64
+	maxShellRecursionDepth       = 4
+	maxParsedShellCommands       = 256
+	maxPreParseNestingDepth      = 128
+	maxASTWalkNodes              = 32768
+	maxShellRecursions           = 64
+	maxFallbackControlKeywordLen = 6
+	maxBraceExpandedArgs         = 64
+	maxStaticBraceDepth          = 16
 )
 
 var (
@@ -694,22 +697,86 @@ func (q *shellQuoteState) step(s string, i int) (int, bool) {
 	return q.stepOpenQuote(s, i)
 }
 
-func preParseKeywordDelta(word string) int {
-	switch word {
-	case "if", "while", "until", "for", "select", "case":
-		return 1
-	case "fi", "done", "esac":
-		return -1
-	default:
-		return 0
+type casePatState uint8
+
+const (
+	casePatNone casePatState = iota
+	casePatExpect
+	casePatExpectOpened
+)
+
+type casePatternStack struct {
+	states []casePatState
+}
+
+func (c *casePatternStack) push() {
+	c.states = append(c.states, casePatExpect)
+}
+
+func (c *casePatternStack) pop() {
+	if n := len(c.states); n > 0 {
+		c.states = c.states[:n-1]
 	}
 }
 
+func (c *casePatternStack) expecting() bool {
+	return len(c.states) > 0 && c.states[len(c.states)-1] != casePatNone
+}
+
+func (c *casePatternStack) markExpecting() {
+	if n := len(c.states); n > 0 {
+		c.states[n-1] = casePatExpect
+	}
+}
+
+func (c *casePatternStack) consumeOpen() bool {
+	n := len(c.states)
+	if n == 0 || c.states[n-1] != casePatExpect {
+		return false
+	}
+	c.states[n-1] = casePatExpectOpened
+	return true
+}
+
+func (c *casePatternStack) consumeClose() bool {
+	if !c.expecting() {
+		return false
+	}
+	c.states[len(c.states)-1] = casePatNone
+	return true
+}
+
+func popBoolStack(stack *[]bool) bool {
+	s := *stack
+	if len(s) == 0 {
+		return false
+	}
+	top := s[len(s)-1]
+	*stack = s[:len(s)-1]
+	return top
+}
+
+func advanceCaseTerminator(cmd string, i int) (nextI int, isCaseTerm bool) {
+	if i+1 >= len(cmd) || (cmd[i+1] != ';' && cmd[i+1] != '&') {
+		return i, false
+	}
+	if cmd[i+1] == ';' && i+2 < len(cmd) && cmd[i+2] == '&' {
+		return i + 2, true
+	}
+	return i + 1, true
+}
+
 type preParseNestingScanner struct {
-	q           shellQuoteState
-	depth       int
-	atWordStart bool
-	wordStart   int
+	q                  shellQuoteState
+	depth              int
+	atWordStart        bool
+	wordStart          int
+	cmdPos             bool
+	parenSubWasDouble  []bool
+	inDoubleBacktick   bool
+	inUnquotedBacktick bool
+	caseHeaderStep     uint8
+	casePat            casePatternStack
 }
 
 func (p *preParseNestingScanner) adjustDepth(delta int) bool {
@@ -723,49 +790,232 @@ func (p *preParseNestingScanner) adjustDepth(delta int) bool {
 	return false
 }
 
+func (p *preParseNestingScanner) applyCmdPosKeyword(word string) bool {
+	if word == "esac" {
+		p.casePat.pop()
+		p.cmdPos = false
+		return p.adjustDepth(-1)
+	}
+	if p.casePat.expecting() {
+		p.cmdPos = false
+		return false
+	}
+	switch word {
+	case "if", "while", "until":
+		return p.adjustDepth(1)
+	case "for", "select":
+		p.cmdPos = false
+		return p.adjustDepth(1)
+	case "case":
+		p.caseHeaderStep = 1
+		p.cmdPos = false
+		return p.adjustDepth(1)
+	case "then", "else", "elif", "do", "!", "time", "coproc":
+		return false
+	case "fi", "done":
+		p.cmdPos = false
+		return p.adjustDepth(-1)
+	default:
+		p.cmdPos = false
+		return false
+	}
+}
+
 func (p *preParseNestingScanner) flushWord(cmd string, end int) bool {
 	if p.wordStart < 0 {
 		return false
 	}
-	delta := preParseKeywordDelta(cmd[p.wordStart:end])
+	word := cmd[p.wordStart:end]
 	p.wordStart = -1
-	return p.adjustDepth(delta)
+	if p.caseHeaderStep == 1 {
+		p.caseHeaderStep = 2
+		p.cmdPos = false
+		return false
+	}
+	if p.caseHeaderStep == 2 {
+		p.caseHeaderStep = 0
+		if word == "in" {
+			p.casePat.push()
+			p.cmdPos = true
+			return false
+		}
+		p.cmdPos = false
+		return false
+	}
+	if !p.cmdPos {
+		return false
+	}
+	return p.applyCmdPosKeyword(word)
 }
 
-func (p *preParseNestingScanner) stepUnquoted(cmd string, i int) (nextI int, exceeded bool) {
-	ch := cmd[i]
-	if p.atWordStart && ch == '#' {
-		p.wordStart = -1
-		return skipShellComment(cmd, i), false
+func (p *preParseNestingScanner) stepUnquotedBacktick(cmd string, i int) (int, bool) {
+	if p.flushWord(cmd, i) {
+		return i, true
 	}
-	switch ch {
-	case '(', '{':
-		p.atWordStart = true
-		return i, p.flushWord(cmd, i) || p.adjustDepth(1)
-	case ')', '}':
-		p.atWordStart = true
-		return i, p.flushWord(cmd, i) || p.adjustDepth(-1)
-	case ' ', '\t', '\r', '\n', ';', '&', '|', '<', '>':
-		p.atWordStart = true
-		return i, p.flushWord(cmd, i)
-	default:
-		if p.atWordStart && p.wordStart < 0 {
-			p.wordStart = i
+	if p.inDoubleBacktick {
+		p.inDoubleBacktick = false
+		p.q.inDouble = true
+		p.adjustDepth(-1)
+		return i, false
+	}
+	p.inUnquotedBacktick = !p.inUnquotedBacktick
+	p.cmdPos = true
+	p.atWordStart = true
+	if p.inUnquotedBacktick {
+		return i, p.adjustDepth(1)
+	}
+	p.adjustDepth(-1)
+	return i, false
+}
+
+func (p *preParseNestingScanner) stepUnquotedParen(cmd string, i int) (int, bool) {
+	wasAtWordStart := p.atWordStart && p.wordStart < 0
+	if p.flushWord(cmd, i) {
+		return i, true
+	}
+	p.cmdPos = true
+	p.atWordStart = true
+	if cmd[i] == '(' {
+		if wasAtWordStart && p.casePat.consumeOpen() {
+			return i, false
+		}
+		p.parenSubWasDouble = append(p.parenSubWasDouble, false)
+		return i, p.adjustDepth(1)
+	}
+	if p.casePat.consumeClose() {
+		return i, false
+	}
+	p.adjustDepth(-1)
+	if popBoolStack(&p.parenSubWasDouble) {
+		p.q.inDouble = true
+	}
+	return i, false
+}
+
+func (p *preParseNestingScanner) stepUnquotedBrace(cmd string, i int) (int, bool) {
+	if p.flushWord(cmd, i) {
+		return i, true
+	}
+	if cmd[i] == '{' {
+		if p.atWordStart && p.cmdPos {
+			p.atWordStart = true
+			return i, p.adjustDepth(1)
 		}
 		p.atWordStart = false
 		return i, false
 	}
+	if p.atWordStart && p.cmdPos {
+		p.adjustDepth(-1)
+		p.atWordStart = true
+		return i, false
+	}
+	if p.depth > 0 {
+		p.adjustDepth(-1)
+	}
+	p.atWordStart = false
+	return i, false
+}
+
+func (p *preParseNestingScanner) stepUnquotedSep(cmd string, i int) (nextI int, exceeded bool, handled bool) {
+	switch cmd[i] {
+	case ';':
+		exceeded = p.flushWord(cmd, i)
+		p.cmdPos = true
+		p.atWordStart = true
+		nextI, isCaseTerm := advanceCaseTerminator(cmd, i)
+		if isCaseTerm {
+			p.casePat.markExpecting()
+		}
+		return nextI, exceeded, true
+	case '&', '|', '\n':
+		exceeded = p.flushWord(cmd, i)
+		p.cmdPos = true
+		p.atWordStart = true
+		return i, exceeded, true
+	case ' ', '\t', '\r', '<', '>':
+		exceeded = p.flushWord(cmd, i)
+		p.atWordStart = true
+		return i, exceeded, true
+	}
+	return i, false, false
+}
+
+func (p *preParseNestingScanner) stepUnquotedGroup(cmd string, i int) (int, bool, bool) {
+	switch cmd[i] {
+	case '$':
+		if i+1 < len(cmd) && cmd[i+1] == '{' {
+			p.atWordStart = false
+			return i + 1, p.flushWord(cmd, i) || p.adjustDepth(1), true
+		}
+	case '`':
+		nextI, exceeded := p.stepUnquotedBacktick(cmd, i)
+		return nextI, exceeded, true
+	case '(', ')':
+		nextI, exceeded := p.stepUnquotedParen(cmd, i)
+		return nextI, exceeded, true
+	case '{', '}':
+		nextI, exceeded := p.stepUnquotedBrace(cmd, i)
+		return nextI, exceeded, true
+	}
+	return i, false, false
+}
+
+func (p *preParseNestingScanner) stepUnquoted(cmd string, i int) (nextI int, exceeded bool) {
+	if p.atWordStart && cmd[i] == '#' {
+		p.wordStart = -1
+		return skipShellComment(cmd, i), false
+	}
+	if nextI, exceeded, handled := p.stepUnquotedSep(cmd, i); handled {
+		return nextI, exceeded
+	}
+	if nextI, exceeded, handled := p.stepUnquotedGroup(cmd, i); handled {
+		return nextI, exceeded
+	}
+	if p.atWordStart && p.wordStart < 0 {
+		p.wordStart = i
+	}
+	p.atWordStart = false
+	return i, false
 }
 
 func (p *preParseNestingScanner) stepDoubleQuoted(cmd string, i int) (nextI int, exceeded bool) {
-	ch := cmd[i]
-	if ch == '$' && i+1 < len(cmd) && cmd[i+1] == '(' {
-		return i + 1, p.adjustDepth(1)
-	}
-	if ch == ')' {
+	switch cmd[i] {
+	case '$':
+		if i+1 < len(cmd) && cmd[i+1] == '(' {
+			p.parenSubWasDouble = append(p.parenSubWasDouble, true)
+			p.q.inDouble = false
+			p.cmdPos = true
+			p.atWordStart = true
+			p.wordStart = -1
+			return i + 1, p.adjustDepth(1)
+		}
+		if i+1 < len(cmd) && cmd[i+1] == '{' {
+			return i + 1, p.adjustDepth(1)
+		}
+	case '`':
+		p.inDoubleBacktick = true
+		p.q.inDouble = false
+		p.cmdPos = true
+		p.atWordStart = true
+		p.wordStart = -1
+		return i, p.adjustDepth(1)
+	case '}':
 		p.adjustDepth(-1)
 	}
 	return i, false
+}
+
+func (p *preParseNestingScanner) onQuoteConsumed(wasQuoted bool) {
+	if !wasQuoted {
+		p.wordStart = -1
+		if p.caseHeaderStep == 1 {
+			p.caseHeaderStep = 2
+		} else if p.caseHeaderStep == 2 {
+			p.caseHeaderStep = 0
+		}
+	}
+	p.cmdPos = false
+	p.atWordStart = false
 }
 
 // exceedsPreParseNestingDepth performs a single O(N) scan before calling
@@ -774,14 +1024,11 @@ func (p *preParseNestingScanner) stepDoubleQuoted(cmd string, i int) (nextI int,
 // inside recursive-descent parsing and falls straight through to the
 // iterative O(N) fallback.
 func exceedsPreParseNestingDepth(cmd string) bool {
-	p := preParseNestingScanner{atWordStart: true, wordStart: -1}
+	p := preParseNestingScanner{atWordStart: true, wordStart: -1, cmdPos: true}
 	for i := 0; i < len(cmd); i++ {
 		wasQuoted := p.q.quoted()
 		if nextI, consumed := p.q.step(cmd, i); consumed {
-			if !wasQuoted {
-				p.wordStart = -1
-			}
-			p.atWordStart = false
+			p.onQuoteConsumed(wasQuoted)
 			i = nextI
 			continue
 		}
@@ -951,9 +1198,14 @@ func transformBackslashEscapes(s string, onEscape func(s string, i int, b *strin
 	return b.String()
 }
 
-// decodeAnsiCEscapes decodes Bash ANSI-C $'...' escape sequences in O(N) time.
+// decodeAnsiCEscapes decodes Bash ANSI-C $'...' escape sequences in O(N) time,
+// truncating at the first decoded NUL byte to match Bash ansicstr() semantics.
 func decodeAnsiCEscapes(s string) string {
-	return transformBackslashEscapes(s, decodeAnsiCEscape)
+	decoded := transformBackslashEscapes(s, decodeAnsiCEscape)
+	if nul := strings.IndexByte(decoded, 0); nul >= 0 {
+		return decoded[:nul]
+	}
+	return decoded
 }
 
 func unescapeUnquotedLit(s string) string {
@@ -1040,7 +1292,163 @@ func evalStaticWord(w *syntax.Word) string {
 	return b.String()
 }
 
-func appendAssignValues(dst []string, a *syntax.Assign) []string {
+func scanLitBraces(s string, depth, maxDepth, totalOpen int, hasComma bool) (int, int, int, bool) {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '{':
+			depth++
+			totalOpen++
+			if depth > maxDepth {
+				maxDepth = depth
+			}
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth > 0 {
+				hasComma = true
+			}
+		}
+	}
+	return depth, maxDepth, totalOpen, hasComma
+}
+
+func inspectStaticBraces(w *syntax.Word) (hasCommaBrace, tooDeep bool) {
+	if w == nil {
+		return false, false
+	}
+	depth, maxDepth, totalOpen := 0, 0, 0
+	hasComma := false
+	for _, part := range w.Parts {
+		lit, ok := part.(*syntax.Lit)
+		if !ok {
+			continue
+		}
+		depth, maxDepth, totalOpen, hasComma = scanLitBraces(lit.Value, depth, maxDepth, totalOpen, hasComma)
+	}
+	if totalOpen == 0 || !hasComma {
+		return false, false
+	}
+	return true, maxDepth > maxStaticBraceDepth || totalOpen > maxBraceExpandedArgs
+}
+
+func renderSequenceBrace(be *syntax.BraceExp) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	for i, elem := range be.Elems {
+		if i > 0 {
+			b.WriteString("..")
+		}
+		b.WriteString(evalStaticWord(elem))
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+func appendSuffixToAll(acc []string, suffix string) {
+	if suffix == "" {
+		return
+	}
+	for i := range acc {
+		acc[i] += suffix
+	}
+}
+
+func cartesianAppend(prefixes, suffixes []string, limit int) ([]string, bool) {
+	if len(suffixes) == 0 {
+		return prefixes, false
+	}
+	if len(prefixes) > limit/len(suffixes) {
+		return nil, true
+	}
+	out := make([]string, 0, len(prefixes)*len(suffixes))
+	for _, pre := range prefixes {
+		for _, suf := range suffixes {
+			out = append(out, pre+suf)
+		}
+	}
+	return out, false
+}
+
+func expandStaticBraceElems(elems []*syntax.Word, limit int) ([]string, bool) {
+	out := make([]string, 0, len(elems))
+	for _, elem := range elems {
+		var parts []syntax.WordPart
+		if elem != nil {
+			parts = elem.Parts
+		}
+		expanded, exceeded := expandStaticWordParts(parts, limit-len(out))
+		if exceeded {
+			return nil, true
+		}
+		out = append(out, expanded...)
+		if len(out) > limit {
+			return nil, true
+		}
+	}
+	return out, false
+}
+
+func flushPendingSuffix(acc []string, pending *strings.Builder) {
+	if pending.Len() == 0 {
+		return
+	}
+	appendSuffixToAll(acc, pending.String())
+	pending.Reset()
+}
+
+func expandStaticWordParts(parts []syntax.WordPart, limit int) ([]string, bool) {
+	if limit <= 0 {
+		return nil, true
+	}
+	acc := []string{""}
+	var pending strings.Builder
+	for _, part := range parts {
+		be, ok := part.(*syntax.BraceExp)
+		if !ok {
+			writeStaticWordPart(part, &pending)
+			continue
+		}
+		if be.Sequence {
+			pending.WriteString(renderSequenceBrace(be))
+			continue
+		}
+		flushPendingSuffix(acc, &pending)
+		elemLimit := limit / len(acc)
+		alts, exceeded := expandStaticBraceElems(be.Elems, elemLimit)
+		if exceeded {
+			return nil, true
+		}
+		acc, exceeded = cartesianAppend(acc, alts, limit)
+		if exceeded {
+			return nil, true
+		}
+	}
+	flushPendingSuffix(acc, &pending)
+	return acc, false
+}
+
+func appendExpandedStaticWord(dst []string, w *syntax.Word, st *shellParseState) []string {
+	hasCommaBrace, tooDeep := inspectStaticBraces(w)
+	if tooDeep {
+		st.markTruncated("static brace expansion limit exceeded")
+		return dst
+	}
+	if !hasCommaBrace || !syntax.SplitBraces(w) {
+		return append(dst, evalStaticWord(w))
+	}
+	expanded, exceeded := expandStaticWordParts(w.Parts, maxBraceExpandedArgs)
+	if exceeded {
+		st.markTruncated("static brace expansion limit exceeded")
+		return dst
+	}
+	return append(dst, expanded...)
+}
+
+func appendAssignValues(dst []string, a *syntax.Assign, st *shellParseState) []string {
 	if a == nil || a.Name == nil {
 		return dst
 	}
@@ -1048,60 +1456,83 @@ func appendAssignValues(dst []string, a *syntax.Assign) []string {
 	if a.Append {
 		op = "+="
 	}
-	if a.Array != nil {
-		for _, elem := range a.Array.Elems {
-			if elem != nil && elem.Value != nil {
-				dst = append(dst, a.Name.Value+op+evalStaticWord(elem.Value))
-			}
-		}
-		return dst
+	if a.Array == nil {
+		return append(dst, a.Name.Value+op+evalStaticWord(a.Value))
 	}
-	return append(dst, a.Name.Value+op+evalStaticWord(a.Value))
+	prefix := a.Name.Value + op
+	for _, elem := range a.Array.Elems {
+		if st.truncated {
+			break
+		}
+		if elem == nil || elem.Value == nil {
+			continue
+		}
+		for _, v := range appendExpandedStaticWord(nil, elem.Value, st) {
+			dst = append(dst, prefix+v)
+		}
+	}
+	return dst
 }
 
-func extractAssignEnvVars(assigns []*syntax.Assign) []string {
-	if len(assigns) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(assigns))
+func extractAssignEnvVars(assigns []*syntax.Assign, st *shellParseState) []string {
+	var out []string
 	for _, a := range assigns {
-		out = appendAssignValues(out, a)
+		if st.truncated {
+			break
+		}
+		out = appendAssignValues(out, a, st)
 	}
 	return out
 }
 
-func extractDeclClauseArgs(args []*syntax.Assign) []string {
+func extractDeclClauseArgs(args []*syntax.Assign, st *shellParseState) []string {
 	if len(args) == 0 {
 		return nil
 	}
 	out := make([]string, 0, len(args))
 	for _, a := range args {
+		if st.truncated {
+			break
+		}
 		if a == nil {
 			continue
 		}
 		if a.Name == nil {
-			out = append(out, evalStaticWord(a.Value))
+			out = appendExpandedStaticWord(out, a.Value, st)
 			continue
 		}
 		if a.Naked {
 			out = append(out, a.Name.Value)
 			continue
 		}
-		out = appendAssignValues(out, a)
+		out = appendAssignValues(out, a, st)
 	}
 	return out
 }
 
-func isGuardRelevantCmd(bin string, envVars []string) bool {
-	if len(envVars) > 0 {
-		return true
+func hasGuardRelevantEnvVars(vals []string) bool {
+	for _, kv := range vals {
+		if bypass, _ := checkGitHooksPathEnvAssignment(kv); bypass {
+			return true
+		}
 	}
+	return false
+}
+
+func isDeclBuiltin(bin string) bool {
 	switch bin {
-	case "git", "gh", "export", "declare", "typeset", "readonly", "local":
+	case "export", "declare", "typeset", "readonly", "local":
 		return true
 	default:
 		return false
 	}
+}
+
+func isGuardRelevantCmd(bin string, envVars, rawArgs []string) bool {
+	if bin == "git" || bin == "gh" || hasGuardRelevantEnvVars(envVars) {
+		return true
+	}
+	return isDeclBuiltin(bin) && hasGuardRelevantEnvVars(rawArgs)
 }
 
 func mergeStringSlices(a, b []string) []string {
@@ -1117,8 +1548,27 @@ func mergeStringSlices(a, b []string) []string {
 }
 
 type shellParseState struct {
-	out        []parsedShellCmd
-	recursions int
+	out            []parsedShellCmd
+	recursions     int
+	astNodes       int
+	truncated      bool
+	truncateReason string
+}
+
+func (st *shellParseState) markTruncated(reason string) {
+	if st.truncated {
+		return
+	}
+	st.truncated = true
+	st.truncateReason = reason
+}
+
+func (st *shellParseState) appendCmd(pc parsedShellCmd) {
+	if len(st.out) >= maxParsedShellCommands {
+		st.markTruncated("parsed shell command limit exceeded")
+		return
+	}
+	st.out = append(st.out, pc)
 }
 
 func extractNestedCommandPayloads(bin string, args []string) []string {
@@ -1141,31 +1591,31 @@ func extractNestedCommandPayloads(bin string, args []string) []string {
 func parseNestedPayloads(payloads []string, depth int, st *shellParseState) {
 	for _, payload := range payloads {
 		extractShellCommands(payload, depth+1, st)
-		if len(st.out) >= maxParsedShellCommands {
+		if st.truncated {
 			return
 		}
 	}
 }
 
 func emitCallTokens(vals, prefixEnv []string, depth int, st *shellParseState) {
-	if len(st.out) >= maxParsedShellCommands {
+	if st.truncated {
 		return
 	}
 	bin, args, unwrappedEnv, extraPayloads := unwrapCommandTokens(vals)
 	envVars := mergeStringSlices(prefixEnv, unwrappedEnv)
 
 	parseNestedPayloads(extraPayloads, depth, st)
-	if len(st.out) >= maxParsedShellCommands {
+	if st.truncated {
 		return
 	}
 	if bin == "" {
-		if len(envVars) > 0 {
-			st.out = append(st.out, parsedShellCmd{envVars: envVars})
+		if hasGuardRelevantEnvVars(envVars) {
+			st.appendCmd(parsedShellCmd{envVars: envVars})
 		}
 		return
 	}
 	parseNestedPayloads(extractNestedCommandPayloads(bin, args), depth, st)
-	if len(st.out) >= maxParsedShellCommands || !isGuardRelevantCmd(bin, envVars) {
+	if st.truncated || !isGuardRelevantCmd(bin, envVars, args) {
 		return
 	}
 	pc := parsedShellCmd{bin: bin, envVars: envVars, rawArgs: args}
@@ -1176,25 +1626,25 @@ func emitCallTokens(vals, prefixEnv []string, depth int, st *shellParseState) {
 		pc.gitWorkDirs = parsed.workDirs
 		pc.gitConfigPairs = parsed.configPairs
 	}
-	st.out = append(st.out, pc)
+	st.appendCmd(pc)
 }
 
 func walkShellAST(file *syntax.File, depth int, st *shellParseState) {
-	nodes := 0
 	syntax.Walk(file, func(node syntax.Node) bool {
-		if node == nil || len(st.out) >= maxParsedShellCommands {
+		if node == nil || st.truncated {
 			return false
 		}
-		nodes++
-		if nodes > maxASTWalkNodes {
+		st.astNodes++
+		if st.astNodes > maxASTWalkNodes {
+			st.markTruncated("shell AST node limit exceeded")
 			return false
 		}
 		switch n := node.(type) {
 		case *syntax.CallExpr:
-			assigns := extractAssignEnvVars(n.Assigns)
-			vals := make([]string, len(n.Args))
-			for i, arg := range n.Args {
-				vals[i] = evalStaticWord(arg)
+			assigns := extractAssignEnvVars(n.Assigns, st)
+			vals := make([]string, 0, len(n.Args))
+			for i := 0; i < len(n.Args) && !st.truncated; i++ {
+				vals = appendExpandedStaticWord(vals, n.Args[i], st)
 			}
 			emitCallTokens(vals, assigns, depth, st)
 		case *syntax.DeclClause:
@@ -1202,17 +1652,17 @@ func walkShellAST(file *syntax.File, depth int, st *shellParseState) {
 			if n.Variant != nil {
 				variant = strings.ToLower(n.Variant.Value)
 			}
-			assigns := extractAssignEnvVars(n.Assigns)
-			rawArgs := extractDeclClauseArgs(n.Args)
-			if len(st.out) < maxParsedShellCommands && isGuardRelevantCmd(variant, assigns) {
-				st.out = append(st.out, parsedShellCmd{
+			assigns := extractAssignEnvVars(n.Assigns, st)
+			rawArgs := extractDeclClauseArgs(n.Args, st)
+			if !st.truncated && isGuardRelevantCmd(variant, assigns, rawArgs) {
+				st.appendCmd(parsedShellCmd{
 					bin:     variant,
 					envVars: assigns,
 					rawArgs: rawArgs,
 				})
 			}
 		}
-		return true
+		return !st.truncated
 	})
 }
 
@@ -1233,19 +1683,22 @@ func stripFallbackLeadingKeywords(tokens []string) []string {
 }
 
 type fallbackShellScanner struct {
-	depth         int
-	st            *shellParseState
-	cur           strings.Builder
-	segTokens     []string
-	inToken       bool
-	tokenQuoted   bool
-	skipNextToken bool
-	parenDepth    int
-	braceDepth    int
-	inSingle      bool
-	inDouble      bool
-	escaped       bool
-	atWordStart   bool
+	depth             int
+	st                *shellParseState
+	cur               strings.Builder
+	segTokens         []string
+	inToken           bool
+	tokenQuoted       bool
+	skipNextToken     bool
+	parenDepth        int
+	braceDepth        int
+	inSingle          bool
+	inDouble          bool
+	escaped           bool
+	atWordStart       bool
+	parenSubWasDouble []bool
+	backtickWasDouble []bool
+	casePat           casePatternStack
 }
 
 func (fs *fallbackShellScanner) flushToken() {
@@ -1253,6 +1706,7 @@ func (fs *fallbackShellScanner) flushToken() {
 		return
 	}
 	val := fs.cur.String()
+	quoted := fs.tokenQuoted
 	fs.cur.Reset()
 	fs.inToken = false
 	fs.tokenQuoted = false
@@ -1261,6 +1715,13 @@ func (fs *fallbackShellScanner) flushToken() {
 	if fs.skipNextToken {
 		fs.skipNextToken = false
 		return
+	}
+	if !quoted {
+		if val == "esac" && (len(fs.segTokens) == 0 || fs.casePat.expecting()) {
+			fs.casePat.pop()
+		} else if val == "in" && len(fs.segTokens) >= 2 && fs.segTokens[len(fs.segTokens)-2] == "case" {
+			fs.casePat.push()
+		}
 	}
 	fs.segTokens = append(fs.segTokens, val)
 }
@@ -1306,6 +1767,7 @@ func (fs *fallbackShellScanner) scanAnsiCQuoted(cmd string, start int) int {
 func (fs *fallbackShellScanner) stepDoubleQuoted(cmd string, i int) int {
 	switch cmd[i] {
 	case '\\':
+		fs.atWordStart = false
 		if i+1 < len(cmd) && strings.IndexByte(`"\$`+"`", cmd[i+1]) >= 0 {
 			fs.cur.WriteByte(cmd[i+1])
 			fs.inToken = true
@@ -1317,17 +1779,25 @@ func (fs *fallbackShellScanner) stepDoubleQuoted(cmd string, i int) int {
 		fs.inDouble = false
 		fs.inToken = true
 		fs.tokenQuoted = true
+		fs.atWordStart = false
 	case '$':
 		if i+1 < len(cmd) && cmd[i+1] == '(' {
+			fs.parenSubWasDouble = append(fs.parenSubWasDouble, true)
 			fs.inDouble = false
 			fs.flushSegment()
 			return i + 1
 		}
 		fs.cur.WriteByte('$')
 		fs.inToken = true
+		fs.atWordStart = false
+	case '`':
+		fs.backtickWasDouble = append(fs.backtickWasDouble, true)
+		fs.inDouble = false
+		fs.flushSegment()
 	default:
 		fs.cur.WriteByte(cmd[i])
 		fs.inToken = true
+		fs.atWordStart = false
 	}
 	return i
 }
@@ -1339,6 +1809,7 @@ func (fs *fallbackShellScanner) stepQuoted(cmd string, i int) (int, bool) {
 		fs.cur.WriteByte(ch)
 		fs.inToken = true
 		fs.tokenQuoted = true
+		fs.atWordStart = false
 		return i, true
 	}
 	if fs.inSingle {
@@ -1350,6 +1821,7 @@ func (fs *fallbackShellScanner) stepQuoted(cmd string, i int) (int, bool) {
 			fs.cur.WriteByte(ch)
 			fs.inToken = true
 		}
+		fs.atWordStart = false
 		return i, true
 	}
 	if fs.inDouble {
@@ -1423,12 +1895,26 @@ func (fs *fallbackShellScanner) stepUnquotedDelim(cmd string, i int) (int, bool)
 		fs.flushToken()
 		fs.atWordStart = true
 		return i, true
-	case ';', '\n', '\r', '`':
+	case '\n', '\r':
 		fs.flushSegment()
+		return i, true
+	case ';':
+		fs.flushSegment()
+		nextI, isCaseTerm := advanceCaseTerminator(cmd, i)
+		if isCaseTerm {
+			fs.casePat.markExpecting()
+		}
+		return nextI, true
+	case '`':
+		fs.flushSegment()
+		if popBoolStack(&fs.backtickWasDouble) {
+			fs.inDouble = true
+		}
 		return i, true
 	case '$', '<', '>':
 		if i+1 < len(cmd) && cmd[i+1] == '(' {
 			fs.flushSegment()
+			fs.parenSubWasDouble = append(fs.parenSubWasDouble, false)
 			return i + 1, true
 		}
 	}
@@ -1438,23 +1924,52 @@ func (fs *fallbackShellScanner) stepUnquotedDelim(cmd string, i int) (int, bool)
 	return fs.stepPipeOrAmp(cmd, i)
 }
 
-func (fs *fallbackShellScanner) stepUnquotedGroup(ch byte) bool {
-	switch ch {
-	case '(':
-		if !fs.inToken || (!fs.tokenQuoted && fallbackControlKeywords[fs.cur.String()]) {
+func (fs *fallbackShellScanner) isFallbackCurKeyword() bool {
+	return !fs.tokenQuoted && fs.cur.Len() <= maxFallbackControlKeywordLen && fallbackControlKeywords[fs.cur.String()]
+}
+
+func (fs *fallbackShellScanner) isFallbackCurFuncParens() bool {
+	if fs.tokenQuoted || fs.cur.Len() < 2 {
+		return false
+	}
+	s := fs.cur.String()
+	return s[len(s)-2] == '(' && s[len(s)-1] == ')'
+}
+
+func (fs *fallbackShellScanner) shouldSplitBeforeGroup() bool {
+	return !fs.inToken || fs.isFallbackCurKeyword() || fs.isFallbackCurFuncParens()
+}
+
+func (fs *fallbackShellScanner) stepUnquotedParen(ch byte) bool {
+	if ch == '(' {
+		if fs.shouldSplitBeforeGroup() {
+			wasNoToken := !fs.inToken
 			fs.flushSegment()
+			if !(wasNoToken && fs.casePat.consumeOpen()) {
+				fs.parenSubWasDouble = append(fs.parenSubWasDouble, false)
+			}
 			return true
 		}
 		fs.parenDepth++
-	case ')':
-		if fs.parenDepth > 0 {
-			fs.parenDepth--
-			return false
-		}
-		fs.flushSegment()
-		return true
+		return false
+	}
+	if fs.parenDepth > 0 {
+		fs.parenDepth--
+		return false
+	}
+	fs.flushSegment()
+	if !fs.casePat.consumeClose() && popBoolStack(&fs.parenSubWasDouble) {
+		fs.inDouble = true
+	}
+	return true
+}
+
+func (fs *fallbackShellScanner) stepUnquotedGroup(ch byte) bool {
+	switch ch {
+	case '(', ')':
+		return fs.stepUnquotedParen(ch)
 	case '{':
-		if !fs.inToken {
+		if fs.shouldSplitBeforeGroup() {
 			fs.flushSegment()
 			return true
 		}
@@ -1477,10 +1992,9 @@ func (fs *fallbackShellScanner) stepUnquotedGroup(ch byte) bool {
 // trips.
 func extractFallbackShellCommands(cmd string, depth int, st *shellParseState) {
 	fs := fallbackShellScanner{depth: depth, st: st, atWordStart: true}
-	for i := 0; i < len(cmd) && len(st.out) < maxParsedShellCommands; i++ {
+	for i := 0; i < len(cmd) && !st.truncated; i++ {
 		if nextI, handled := fs.stepQuoted(cmd, i); handled {
 			i = nextI
-			fs.atWordStart = false
 			continue
 		}
 		if fs.atWordStart && cmd[i] == '#' {
@@ -1504,41 +2018,56 @@ func extractFallbackShellCommands(cmd string, depth int, st *shellParseState) {
 		fs.inToken = true
 		fs.atWordStart = false
 	}
-	fs.flushSegment()
+	if !st.truncated {
+		fs.flushSegment()
+	}
 }
 
-func extractShellCommands(cmd string, depth int, st *shellParseState) {
-	if depth > maxShellRecursionDepth || len(st.out) >= maxParsedShellCommands {
-		return
-	}
-	if strings.TrimSpace(cmd) == "" {
-		return
-	}
-	if depth > 0 {
-		if st.recursions >= maxShellRecursions {
-			return
-		}
-		st.recursions++
-	}
-
+func parseShellCommandBody(cmd string, depth int, st *shellParseState) {
 	if !exceedsPreParseNestingDepth(cmd) {
 		parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 		file, err := parser.Parse(strings.NewReader(cmd), "")
 		if file != nil {
 			walkShellAST(file, depth, st)
 		}
-		if err == nil {
+		if err == nil || st.truncated {
 			return
 		}
 	}
-
 	extractFallbackShellCommands(cmd, depth, st)
 }
 
-func parseGuardShellCommands(cmdStr string) []parsedShellCmd {
+func extractShellCommands(cmd string, depth int, st *shellParseState) {
+	if st.truncated || strings.TrimSpace(cmd) == "" {
+		return
+	}
+	if depth > maxShellRecursionDepth {
+		st.markTruncated("nested shell recursion depth limit exceeded")
+		return
+	}
+	if depth > 0 {
+		if st.recursions >= maxShellRecursions {
+			st.markTruncated("nested shell recursion count limit exceeded")
+			return
+		}
+		st.recursions++
+	}
+	if nul := strings.IndexByte(cmd, 0); nul >= 0 {
+		if strings.TrimSpace(cmd[:nul]) != "" {
+			parseShellCommandBody(cmd[:nul], depth, st)
+		}
+		if !st.truncated {
+			extractFallbackShellCommands(cmd, depth, st)
+		}
+		return
+	}
+	parseShellCommandBody(cmd, depth, st)
+}
+
+func parseGuardShellCommands(cmdStr string) (cmds []parsedShellCmd, truncated bool, truncateReason string) {
 	var st shellParseState
 	extractShellCommands(cmdStr, 0, &st)
-	return st.out
+	return st.out, st.truncated, st.truncateReason
 }
 
 // scanShortFlagCluster scans a POSIX short-flag cluster (e.g., `-anm`, `-uo`,
@@ -1639,6 +2168,13 @@ var wrapperFlagSpecs = map[string]wrapperFlagSpec{
 		},
 		shortValueFlags:  "sk",
 		positionalPrefix: 1,
+	},
+	"time": {
+		longFlagsWithArg: map[string]bool{
+			"--format": true,
+			"--output": true,
+		},
+		shortValueFlags: "fo",
 	},
 }
 
@@ -2219,7 +2755,7 @@ func isGitHookBypassCommand(sc parsedShellCmd) (bool, string) {
 	}
 
 	// 2. Shell export/declare/typeset/readonly/local assignments targeting core.hooksPath.
-	if sc.bin == "export" || sc.bin == "declare" || sc.bin == "typeset" || sc.bin == "readonly" || sc.bin == "local" {
+	if isDeclBuiltin(sc.bin) {
 		afterDoubleDash := false
 		for _, arg := range sc.rawArgs {
 			if !afterDoubleDash && arg == "--" {
@@ -2698,6 +3234,38 @@ func extractRepoSpecialistDomain(relPath string, cfg *config.Config, caseInsensi
 	return parts[0], true
 }
 
+func collectBlockedGitAddPaths(
+	sc parsedShellCmd,
+	resolvedRoot, effectiveCwd, platform string,
+	matcher *gitutil.BlockedGlobMatcher,
+) []string {
+	gitBase := resolveGitAddBaseDir(resolvedRoot, effectiveCwd, sc.gitWorkDirs, platform)
+	var blocked []string
+	for _, rawPath := range extractGitAddPaths(sc.gitSub, sc.gitArgs) {
+		stripped, anchoredToRoot := stripGitPathspecMagic(rawPath)
+		if stripped == "" {
+			continue
+		}
+		targetBase := gitBase
+		if anchoredToRoot && resolvedRoot != "" {
+			targetBase = resolvedRoot
+		}
+		rel, inside, unresolvable := resolveTargetRelativeToRepo(resolvedRoot, targetBase, stripped, platform)
+		if unresolvable || strings.ContainsRune(stripped, 0) {
+			blocked = append(blocked, prescreens.RedactSecretsInText(rawPath))
+			continue
+		}
+		cand := stripped
+		if inside && rel != "" {
+			cand = rel
+		}
+		if matcher.Match(cand) {
+			blocked = append(blocked, prescreens.RedactSecretsInText(rawPath))
+		}
+	}
+	return blocked
+}
+
 func checkPreToolUseShellHardBans(
 	shellCmds []parsedShellCmd,
 	resolvedRoot, effectiveCwd string,
@@ -2730,26 +3298,7 @@ func checkPreToolUseShellHardBans(
 			if sc.bin != "git" || sc.gitSub != "add" {
 				continue
 			}
-			gitBase := resolveGitAddBaseDir(resolvedRoot, effectiveCwd, sc.gitWorkDirs, platform)
-			addPaths := extractGitAddPaths(sc.gitSub, sc.gitArgs)
-			var blocked []string
-			for _, rawPath := range addPaths {
-				stripped, anchoredToRoot := stripGitPathspecMagic(rawPath)
-				if stripped == "" {
-					continue
-				}
-				targetBase := gitBase
-				if anchoredToRoot && resolvedRoot != "" {
-					targetBase = resolvedRoot
-				}
-				cand := stripped
-				if rel, inside, _ := resolveTargetRelativeToRepo(resolvedRoot, targetBase, stripped, platform); inside && rel != "" {
-					cand = rel
-				}
-				if matcher.Match(cand) {
-					blocked = append(blocked, prescreens.RedactSecretsInText(rawPath))
-				}
-			}
+			blocked := collectBlockedGitAddPaths(sc, resolvedRoot, effectiveCwd, platform, matcher)
 			if len(blocked) > 0 {
 				slices.Sort(blocked)
 				return denyGuardDecision(
@@ -2876,8 +3425,10 @@ func evaluatePreToolUse(
 	}
 
 	var shellCmds []parsedShellCmd
+	var shellTruncated bool
+	var shellTruncateReason string
 	if isShell {
-		shellCmds = parseGuardShellCommands(extractShellCommand(input.ToolInput))
+		shellCmds, shellTruncated, shellTruncateReason = parseGuardShellCommands(extractShellCommand(input.ToolInput))
 	}
 
 	if dec := checkPreToolUseShellHardBans(shellCmds, resolvedRoot, effectiveCwd, cfg, event, opts.Platform); dec != nil {
@@ -2912,6 +3463,18 @@ func evaluatePreToolUse(
 			"invalid_target_path",
 			fmt.Sprintf("file write target cannot be safely resolved (symlink cycle or invalid path): %s", strings.Join(unresolvableTargets, ", ")),
 		), nil
+	}
+
+	// Fail closed when shell parsing hit a resource cap (command count, AST node
+	// budget, nested shell recursion cap, or static brace expansion cap) BEFORE
+	// consuming any allow-once token so truncated commands neither burn tokens
+	// nor bypass hard bans via `--action all`.
+	if shellTruncated {
+		reason := "shell command exceeded StewardKit parser safety limits; split the command into smaller invocations"
+		if shellTruncateReason != "" {
+			reason = fmt.Sprintf("shell command exceeded StewardKit parser safety limits (%s); split the command into smaller invocations", shellTruncateReason)
+		}
+		return denyGuardDecision(cfg.Mode, event, "shell_parse_limit", reason), nil
 	}
 
 	// Non-destructive allow-once resolution: collect ALL triggered rules first.
