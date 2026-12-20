@@ -537,18 +537,22 @@ func resolveHarnessSettingsBase(repoRoot string, opts HarnessHookOptions) (baseD
 	return resolvedRepo, 0o755, 0o644, nil
 }
 
-func expandCustomSettingsTilde(raw string, opts HarnessHookOptions) (expanded, resolvedHome string, usedTilde bool, err error) {
+func expandCustomSettingsTilde(raw string, opts HarnessHookOptions) (rawTildeRel, resolvedHome string, usedTilde bool, err error) {
 	if raw != "~" && !strings.HasPrefix(raw, "~/") && !strings.HasPrefix(raw, `~\`) {
-		return raw, "", false, nil
+		return "", "", false, nil
 	}
 	_, resolvedHome, err = resolveHomeBaseForOptions(opts)
 	if err != nil {
 		return "", "", true, err
 	}
 	if raw == "~" {
-		return resolvedHome, resolvedHome, true, nil
+		return "", resolvedHome, true, nil
 	}
-	return fsutil.JoinPreservingRaw(resolvedHome, raw[2:]), resolvedHome, true, nil
+	rel := raw[2:]
+	if strings.HasPrefix(raw, `~\`) {
+		rel = strings.ReplaceAll(rel, `\`, "/")
+	}
+	return rel, resolvedHome, true, nil
 }
 
 func lexicalRelIfInside(anchor, candidate string) (string, bool) {
@@ -697,7 +701,7 @@ func resolveHermesHomeOverride(homeResolved string, opts HarnessHookOptions) str
 	}
 	isAbs := filepath.IsAbs(raw)
 	if isWinPlatform(opts.Platform) {
-		isAbs = fsutil.IsTrulyAbsoluteEnvPath(raw)
+		isAbs = isAbs && fsutil.IsTrulyAbsoluteEnvPath(raw) && !strings.HasPrefix(raw, "/")
 	}
 	if !isAbs {
 		return ""
@@ -740,14 +744,21 @@ func resolveCustomHarnessTarget(capEntry HarnessHookCapability, repoRoot, custom
 		dirPerm, filePerm = 0o700, 0o600
 	}
 
-	expanded, tildeResolvedHome, usedTilde, err := expandCustomSettingsTilde(customPath, opts)
+	rawTildeRel, tildeResolvedHome, usedTilde, err := expandCustomSettingsTilde(customPath, opts)
 	if err != nil {
 		return resolvedHarnessTarget{}, err
 	}
+	if usedTilde {
+		// Unconditionally anchor tilde-expanded paths inside resolvedHome (zero
+		// fallthrough for both file and script targets so ~/../ escapes fail closed).
+		return buildAnchoredTargetInRoot(tildeResolvedHome, rawTildeRel, isScript, dirPerm, filePerm, customPath)
+	}
+
+	expanded := customPath
 
 	// Non-~ relative --settings paths must stay strictly contained inside repoRoot
 	// (or homeDir when --user is set) with full os.Root intermediate symlink checks.
-	if !usedTilde && !fsutil.IsAnchoredPath(expanded) {
+	if !fsutil.IsAnchoredPath(expanded) {
 		if !opts.UserLevel {
 			_, resolvedRepo, rerr := resolveRepoBaseForOptions(repoRoot)
 			if rerr != nil {
@@ -762,17 +773,21 @@ func resolveCustomHarnessTarget(capEntry HarnessHookCapability, repoRoot, custom
 		return buildAnchoredTargetInRoot(resolvedHome, expanded, isScript, dirPerm, filePerm, customPath)
 	}
 
+	isAbs := filepath.IsAbs(expanded)
+	if isWinPlatform(opts.Platform) {
+		isAbs = isAbs && fsutil.IsTrulyAbsoluteEnvPath(expanded) && !strings.HasPrefix(expanded, "/")
+	}
+	if !isAbs {
+		return resolvedHarnessTarget{}, newHooksError(
+			"invalid settings path %q: drive-relative or root-relative paths are not allowed",
+			prescreens.RedactSecretsInText(customPath),
+		)
+	}
+
 	if err := fsutil.CheckSymlinksBeforeDotDot(expanded); err != nil {
 		return resolvedHarnessTarget{}, wrapHooksError(err, "invalid settings path %q: %s", prescreens.RedactSecretsInText(customPath), prescreens.RedactSecretsInText(err.Error()))
 	}
 
-	// Anchor ~-expanded or home-contained paths at resolvedHome so every segment
-	// below home is verified via os.Root (catching intermediate symlinks).
-	if usedTilde && tildeResolvedHome != "" {
-		if rel, inside := lexicalRelIfInside(tildeResolvedHome, expanded); inside {
-			return buildAnchoredTargetInRoot(tildeResolvedHome, rel, isScript, dirPerm, filePerm, customPath)
-		}
-	}
 	if !opts.UserLevel && strings.TrimSpace(repoRoot) != "" {
 		if rawRepo, resolvedRepo, rerr := resolveRepoBaseForOptions(repoRoot); rerr == nil {
 			if rel, inside := lexicalRelIfInside(resolvedRepo, expanded); inside {
@@ -2197,7 +2212,7 @@ func checkClineScriptHooks(
 			issues = append(issues, fmt.Sprintf("Cline hook script %s is missing canonical StewardKit command (%s)", ev, wantCmd))
 			evOK = false
 		}
-		if hasSentinel && hasCmd && strings.ReplaceAll(content, "\r\n", "\n") != clineCanonicalScript(ev) {
+		if hasSentinel && hasCmd && content != clineCanonicalScript(ev) {
 			issues = append(issues, fmt.Sprintf("Cline hook script %s content drifted from canonical StewardKit wrapper (%s)", ev, prescreens.RedactSecretsInText(scriptPath)))
 			evOK = false
 		}

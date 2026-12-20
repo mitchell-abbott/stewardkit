@@ -412,6 +412,27 @@ hooks:
 		if err != nil || !chkAfterRepair.OK || chkAfterRepair.Action != HarnessActionUpToDate {
 			t.Fatalf("Cline check after exit 0 repair = (%+v, %v), want up_to_date", chkAfterRepair, err)
 		}
+
+		// W4C-R2-2: CRLF-converted managed Cline script MUST report drifted on check,
+		// then be recognized as StewardKit-managed and repaired back to LF on install.
+		crlfBody := strings.ReplaceAll(clineCanonicalScript(GuardEventPreToolUse), "\n", "\r\n")
+		writeTestFile(t, freshPre, crlfBody, 0o755)
+		chkCRLF, err := CheckHarnessHooks(ctx, freshRepo, freshOpts)
+		if err != nil || chkCRLF.OK || chkCRLF.Action != HarnessActionDrifted {
+			t.Fatalf("Cline CRLF check = (%+v, %v), want drifted", chkCRLF, err)
+		}
+		repCRLF, err := InstallHarnessHooks(ctx, freshRepo, freshOpts)
+		if err != nil || !repCRLF.OK || repCRLF.Action != HarnessActionInstalled {
+			t.Fatalf("Cline CRLF repair install = (%+v, %v), want installed", repCRLF, err)
+		}
+		repairedBytes, rerr := os.ReadFile(freshPre)
+		if rerr != nil || string(repairedBytes) != clineCanonicalScript(GuardEventPreToolUse) || strings.Contains(string(repairedBytes), "\r") {
+			t.Fatalf("Cline CRLF repair bytes = (%q, %v), want exact LF canonical script", string(repairedBytes), rerr)
+		}
+		chkAfterCRLF, err := CheckHarnessHooks(ctx, freshRepo, freshOpts)
+		if err != nil || !chkAfterCRLF.OK || chkAfterCRLF.Action != HarnessActionUpToDate {
+			t.Fatalf("Cline check after CRLF repair = (%+v, %v), want up_to_date", chkAfterCRLF, err)
+		}
 	})
 
 	t.Run("CustomSettingsPathContainmentSymlinksTildeAndTrailingSep", func(t *testing.T) {
@@ -496,6 +517,74 @@ hooks:
 			if _, serr := os.Stat(filepath.Join(outside, "existing_sub", "settings.json")); !os.IsNotExist(serr) {
 				t.Errorf("intermediate symlink write leaked into outside directory")
 			}
+		}
+
+		// 5. W4C-R2-1 Vector A: drive-relative and root-relative paths rejected fail-closed
+		// for both file and script harnesses with zero writes outside repo/home/CWD.
+		vectorACases := []struct {
+			harness string
+			path    string
+		}{
+			{"claude", "a:../../../escape.json"},
+			{"claude", `C:..\escape.json`},
+			{"claude", `\../../../escape.json`},
+			{"claude", `\..\escape.json`},
+			{"cline", "a:../../../escape-hooks"},
+			{"cline", `\../../../escape-hooks`},
+		}
+		for _, tc := range vectorACases {
+			for _, userLevel := range []bool{false, true} {
+				vOpts := HarnessHookOptions{Harness: tc.harness, UserLevel: userLevel, SettingsPath: tc.path, HomeDir: home, Env: env}
+				if _, err := InstallHarnessHooks(ctx, repo, vOpts); err == nil {
+					t.Errorf("W4C-R2-1 Vector A InstallHarnessHooks(%s, user=%v, %q) should fail closed", tc.harness, userLevel, tc.path)
+				}
+				if _, err := CheckHarnessHooks(ctx, repo, vOpts); err == nil {
+					t.Errorf("W4C-R2-1 Vector A CheckHarnessHooks(%s, user=%v, %q) should fail closed", tc.harness, userLevel, tc.path)
+				}
+			}
+		}
+
+		// 6. W4C-R2-1 Vector B: tilde-escape paths fail closed unconditionally (no fallthrough)
+		// for both file and Cline script targets, across --user=false and --user=true.
+		vectorBCases := []struct {
+			harness string
+			path    string
+		}{
+			{"claude", "~/../escape.json"},
+			{"claude", "~/sub/../../escape.json"},
+			{"claude", `~\..\escape.json`},
+			{"cline", "~/../escape-hooks"},
+			{"cline", "~/.."},
+			{"cline", "~/sub/../../escape-hooks"},
+		}
+		for _, tc := range vectorBCases {
+			for _, userLevel := range []bool{false, true} {
+				vOpts := HarnessHookOptions{Harness: tc.harness, UserLevel: userLevel, SettingsPath: tc.path, HomeDir: home, Env: env}
+				if _, err := InstallHarnessHooks(ctx, repo, vOpts); err == nil {
+					t.Errorf("W4C-R2-1 Vector B InstallHarnessHooks(%s, user=%v, %q) should fail closed", tc.harness, userLevel, tc.path)
+				}
+				if _, err := CheckHarnessHooks(ctx, repo, vOpts); err == nil {
+					t.Errorf("W4C-R2-1 Vector B CheckHarnessHooks(%s, user=%v, %q) should fail closed", tc.harness, userLevel, tc.path)
+				}
+			}
+		}
+		parentOfHome := filepath.Dir(home)
+		for _, escapedName := range []string{"escape.json", "escape-hooks"} {
+			if _, serr := os.Stat(filepath.Join(parentOfHome, escapedName)); !os.IsNotExist(serr) {
+				t.Errorf("W4C-R2-1 Vector B wrote escaped path %q outside --home", filepath.Join(parentOfHome, escapedName))
+			}
+		}
+
+		// 7. W4C-R2-1 Sibling: resolveHermesHomeOverride rejects drive-root-relative "/outside" under Windows.
+		winHermesEnv := map[string]string{"HERMES_HOME": "/outside"}
+		if got := resolveHermesHomeOverride(resolvedHome, HarnessHookOptions{
+			Harness:   "hermes",
+			UserLevel: true,
+			HomeDir:   home,
+			Env:       winHermesEnv,
+			Platform:  "windows",
+		}); got != "" {
+			t.Errorf("resolveHermesHomeOverride('/outside', Platform='windows') = %q, want empty (rejected)", got)
 		}
 	})
 
