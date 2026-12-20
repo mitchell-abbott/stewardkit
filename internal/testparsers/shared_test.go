@@ -1536,6 +1536,12 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 				rawBT: false,
 				text:  strings.Repeat("=TestDrive:", 10000) + "/..",
 			},
+			{
+				name:  "lua_64k_concat_dotdot",
+				style: "double_dash_lua",
+				rawBT: false,
+				text:  `io.open("/tmp/a/"` + strings.Repeat(` .. "x"`, 8000) + ` .. "README.md")`,
+			},
 		}
 		for _, tc := range linearCases {
 			start = time.Now()
@@ -1546,7 +1552,7 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 			}
 		}
 
-		// 4. Behavioral parity cases for scope, dialect, & ordering semantics.
+		// 4. White-box fail-closed contract for findTempPathMatchOffset & SQL/COBOL TempAnchorRE cleanup.
 		semCases := []struct {
 			name      string
 			style     string
@@ -1555,74 +1561,81 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 			wantMatch bool
 		}{
 			{
-				name:      "same_scope_trailing_dotdot_invalidates",
+				name:      "same_text_dotdot_fails_closed",
 				style:     "c_style",
 				rawBT:     true,
 				text:      `filepath.Join("/tmp/a", "..", "docs/intent.md")`,
 				wantMatch: false,
 			},
 			{
-				name:      "nested_call_dotdot_does_not_invalidate_outer",
+				name:      "dotdot_anywhere_in_same_text_fails_closed",
 				style:     "c_style",
 				rawBT:     true,
 				text:      `filepath.Join("/tmp/a", sanitize(x, ".."))`,
-				wantMatch: true,
-			},
-			{
-				name:      "outer_dotdot_after_nested_call_invalidates",
-				style:     "c_style",
-				rawBT:     true,
-				text:      `filepath.Join("/tmp/a", sanitize(x, ".."), "..")`,
 				wantMatch: false,
 			},
 			{
-				name:      "semicolon_separated_dotdot_does_not_invalidate",
-				style:     "c_style",
-				rawBT:     true,
-				text:      `p := "/tmp/a"; q := ".."`,
-				wantMatch: true,
-			},
-			{
-				name:      "newline_separated_dotdot_does_not_invalidate",
-				style:     "c_style",
-				rawBT:     true,
-				text:      "p := \"/tmp/a\"\nq := \"..\"",
-				wantMatch: true,
-			},
-			{
-				name:      "preceding_dotdot_same_scope_does_not_invalidate",
-				style:     "c_style",
-				rawBT:     true,
-				text:      `filepath.Join("..", "/tmp/a")`,
-				wantMatch: true,
-			},
-			{
-				name:      "unmatched_close_paren_separates_scope",
-				style:     "c_style",
-				rawBT:     true,
-				text:      `"/tmp/a") , ".."`,
-				wantMatch: true,
-			},
-			{
-				name:      "earlier_invalid_later_valid",
-				style:     "c_style",
-				rawBT:     true,
-				text:      `filepath.Join("/tmp/a", ".."); filepath.Join("/tmp/b", "ok.md")`,
-				wantMatch: true,
-			},
-			{
-				name:      "safe_internal_dotdot_stays_exempt",
+				name:      "internal_dotdot_fails_closed_for_per_ref_validation",
 				style:     "c_style",
 				rawBT:     true,
 				text:      `os.ReadFile("/tmp/sub/../README.md")`,
-				wantMatch: true,
+				wantMatch: false,
 			},
 			{
-				name:      "eq_inside_quoted_temp_with_dotdot_invalidates",
+				name:      "eq_inside_quoted_temp_with_dotdot_fails_closed",
 				style:     "c_style",
 				rawBT:     true,
 				text:      `os.ReadFile("/tmp/a=b/../docs/intent.md")`,
 				wantMatch: false,
+			},
+			{
+				name:      "js_spread_three_dots_stays_exempt",
+				style:     "c_style",
+				rawBT:     false,
+				text:      `fs.readFileSync(path.join("/tmp/a", ...parts, "README.md"))`,
+				wantMatch: true,
+			},
+			{
+				name:      "rust_numeric_range_stays_exempt",
+				style:     "rust_nested",
+				rawBT:     false,
+				text:      `std::fs::read_to_string(format!("/tmp/a/{:?}/README.md", &arr[0..5]))`,
+				wantMatch: true,
+			},
+			{
+				name:      "rust_open_ranges_stay_exempt",
+				style:     "rust_nested",
+				rawBT:     false,
+				text:      `std::fs::read_to_string(format!("/tmp/a/{:?}/{:?}/README.md", &arr[0..], &arr[..5]))`,
+				wantMatch: true,
+			},
+			{
+				name:      "ident_range_stays_exempt",
+				style:     "c_style",
+				rawBT:     false,
+				text:      `read("/tmp/a", foo..bar)`,
+				wantMatch: true,
+			},
+			{
+				name:      "lua_unquoted_concat_stays_exempt",
+				style:     "double_dash_lua",
+				rawBT:     false,
+				text:      `io.open("/tmp/a/" .. "README.md")`,
+				wantMatch: true,
+			},
+			{
+				name:      "lua_quoted_dotdot_fails_closed",
+				style:     "double_dash_lua",
+				rawBT:     false,
+				text:      `io.open("/tmp/a/" .. "../docs/intent.md")`,
+				wantMatch: false,
+			},
+			{
+				name:      "utf8_accented_temp_path_no_split_stays_exempt",
+				style:     "hash",
+				rawBT:     false,
+				text:      "cat /tmp/à/README.md /tmp/Å/README.md",
+				wantMatch: true,
 			},
 		}
 		for _, tc := range semCases {
@@ -1635,7 +1648,19 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 			}
 		}
 
-		// 5. SEC-1 end-to-end dialect & embedded-delimiter parity tests.
+		// Verify SQL and COBOL TempAnchorRE no longer bypass fail-closed "/tmp/.." rejection.
+		for _, langName := range []string{"SQL", "COBOL"} {
+			spec := DocReaderSpecs[langName]
+			sample := "/tmp/../docs/intent.md"
+			if textUsesTemp(sample, sample, spec, nil) {
+				t.Errorf("%s textUsesTemp(%q) = true, want false", langName, sample)
+			}
+			if got := lastTempMatchOffset(sample, sample, spec, nil); got >= 0 {
+				t.Errorf("%s lastTempMatchOffset(%q) = %d, want -1", langName, sample, got)
+			}
+		}
+
+		// 5. SEC-1 & W4B-R3-1 end-to-end dialect, shell, interpolation, & safe-control parity tests.
 		sec1Cases := []struct {
 			name        string
 			lang        string
@@ -1707,18 +1732,149 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 				src:        "import fs from 'fs';\ntest('t', () => { fs.readFileSync(path.join(`/tmp/a`, `foo\\``, `..`, `docs/intent.md`)); });\n",
 				wantSubstr: "docs/intent.md",
 			},
+			// W4B-R3-1 Vector 1: Bats unquoted/quoted/escaped/UTF-8 traversal
 			{
-				name:        "safe_internal_dotdot_stays_suppressed",
+				name:       "bats_eq_escape_out_of_tmp",
+				lang:       "Bats",
+				rel:        "tests/s.bats",
+				src:        "@test \"t\" {\n  cat /tmp/a=b/../../docs/intent.md\n}\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "bats_var_binding_eq_escape",
+				lang:       "Bats",
+				rel:        "tests/s.bats",
+				src:        "@test \"t\" {\n  p=/tmp/a=b/../../docs/intent.md\n  cat \"$p\"\n}\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "bats_eq_dotdot_and_readme_arg",
+				lang:       "Bats",
+				rel:        "tests/s.bats",
+				src:        "@test \"t\" {\n  cat /tmp/a=b/.. README.md\n}\n",
+				wantSubstr: "README.md",
+			},
+			{
+				name:       "bats_escaped_parens_escape_out_of_tmp",
+				lang:       "Bats",
+				rel:        "tests/s.bats",
+				src:        "@test \"t\" {\n  cat /tmp/a\\(b\\)/../../docs/intent.md\n}\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "bats_quoted_prefix_concat_escape",
+				lang:       "Bats",
+				rel:        "tests/s.bats",
+				src:        "@test \"t\" {\n  cat \"/tmp/a\"/../../docs/intent.md\n}\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "bats_utf8_a_grave_escape",
+				lang:       "Bats",
+				rel:        "tests/s.bats",
+				src:        "@test \"t\" {\n  cat /tmp/à/../../docs/intent.md\n}\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "bats_utf8_a_ring_escape",
+				lang:       "Bats",
+				rel:        "tests/s.bats",
+				src:        "@test \"t\" {\n  cat /tmp/Å/../../docs/intent.md\n}\n",
+				wantSubstr: "docs/intent.md",
+			},
+			// W4B-R3-1 Vector 2: PowerShell unquoted/quoted/TestDrive traversal
+			{
+				name:       "ps_eq_escape_out_of_tmp",
+				lang:       "PowerShell",
+				rel:        "tests/S.Tests.ps1",
+				src:        "Get-Content /tmp/a=b/../../docs/intent.md\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "ps_quoted_prefix_concat_escape",
+				lang:       "PowerShell",
+				rel:        "tests/S.Tests.ps1",
+				src:        "Get-Content \"/tmp/a\"/../../docs/intent.md\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "ps_testdrive_dotdot_escape",
+				lang:       "PowerShell",
+				rel:        "tests/S.Tests.ps1",
+				src:        "Get-Content TestDrive:/../docs/intent.md\n",
+				wantSubstr: "docs/intent.md",
+			},
+			// W4B-R3-1 Vector 3: JS/TS & Ruby interpolation traversal
+			{
+				name:       "js_template_interpolation_tmp_dotdot",
+				lang:       "JS/TS/TSX",
+				rel:        "tests/s.spec.ts",
+				src:        "fs.readFileSync(`${path.join('/tmp/a', '..')}` + '/docs/intent.md');\n",
+				wantSubstr: "docs/intent.md",
+			},
+			{
+				name:       "ruby_interpolation_tmp_dotdot",
+				lang:       "Ruby",
+				rel:        "tests/s_spec.rb",
+				src:        "File.read(\"#{File.join('/tmp/a', '..')}\" + \"/docs/intent.md\")\n",
+				wantSubstr: "docs/intent.md",
+			},
+			// Lua quoted traversal flagged
+			{
+				name:       "lua_concat_escaping_dotdot",
+				lang:       "Lua",
+				rel:        "tests/s_spec.lua",
+				src:        "local f = io.open(\"/tmp/a/\" .. \"../docs/intent.md\")\n",
+				wantSubstr: "docs/intent.md",
+			},
+			// Safe controls (MUST stay suppressed / 0 findings)
+			{
+				name:        "safe_go_internal_dotdot",
 				lang:        "Go",
 				rel:         "tests/s_test.go",
 				src:         "package p\nfunc TestSafe(t *testing.T) { _, _ = os.ReadFile(\"/tmp/sub/../README.md\") }\n",
 				wantNoMatch: true,
 			},
 			{
-				name:        "safe_preceding_dotdot_stays_suppressed",
+				name:        "safe_go_preceding_dotdot",
 				lang:        "Go",
 				rel:         "tests/s_test.go",
 				src:         "package p\nfunc TestSafe(t *testing.T) { _, _ = os.ReadFile(filepath.Join(\"..\", \"/tmp/a\")) }\n",
+				wantNoMatch: true,
+			},
+			{
+				name:        "safe_go_semicolon_separate_stmt",
+				lang:        "Go",
+				rel:         "tests/s_test.go",
+				src:         "package p\nfunc TestSafe(t *testing.T) { _ = filepath.Join(\"/tmp/a\", \"..\"); _, _ = os.ReadFile(filepath.Join(\"/tmp/b\", \"README.md\")) }\n",
+				wantNoMatch: true,
+			},
+			{
+				name:        "safe_bats_internal_dotdot",
+				lang:        "Bats",
+				rel:         "tests/s.bats",
+				src:         "@test \"safe\" {\n  cat /tmp/sub/../README.md\n  cat /tmp/a=b/README.md\n  cat /tmp/à/README.md\n  cat /tmp/Å/README.md\n}\n",
+				wantNoMatch: true,
+			},
+			{
+				name:        "safe_rust_raw_and_range",
+				lang:        "Rust",
+				rel:         "tests/s_test.rs",
+				src:         "#[test]\nfn safe() {\n  let _ = std::fs::read_to_string(r#\"/tmp/sub/../README.md\"#);\n  let _ = std::fs::read_to_string(format!(\"/tmp/a/{:?}/README.md\", &arr[0..5]));\n}\n",
+				wantNoMatch: true,
+			},
+			{
+				name:        "safe_lua_concat",
+				lang:        "Lua",
+				rel:         "tests/s_spec.lua",
+				src:         "local f = io.open(\"/tmp/a/\" .. \"README.md\")\n",
+				wantNoMatch: true,
+			},
+			{
+				name:        "safe_js_spread",
+				lang:        "JS/TS/TSX",
+				rel:         "tests/s.spec.ts",
+				src:         "fs.readFileSync(path.join(\"/tmp/a\", ...parts, \"README.md\"));\n",
 				wantNoMatch: true,
 			},
 		}

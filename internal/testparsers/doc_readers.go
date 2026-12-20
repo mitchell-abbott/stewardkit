@@ -2007,30 +2007,65 @@ func extractInterpolationExprs(s string) []string {
 	return exprs
 }
 
+func hasInterpolationMarker(s string) bool {
+	return strings.ContainsRune(s, '$') || strings.Contains(s, "#{") || strings.Contains(s, `\(`)
+}
+
+func forEachQuotedInterpolation(text string, spec DocReaderLangSpec, fn func(expr string) bool) bool {
+	if !hasInterpolationMarker(text) {
+		return false
+	}
+	for _, quotedVal := range extractQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings) {
+		if !hasInterpolationMarker(quotedVal) {
+			continue
+		}
+		for _, expr := range extractInterpolationExprs(quotedVal) {
+			if fn(expr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func codeUsesTempAnchorOrVar(code string, spec DocReaderLangSpec, tempVars map[string]bool) bool {
+	if spec.TempAnchorRE != nil && spec.TempAnchorRE.MatchString(code) {
+		return true
+	}
+	if len(tempVars) > 0 {
+		for _, tok := range identRE.FindAllString(code, -1) {
+			if tempVars[normalizeVar(tok, spec.CaseInsensitive)] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func interpolationUsesTemp(text string, spec DocReaderLangSpec, tempVars map[string]bool) bool {
+	return forEachQuotedInterpolation(text, spec, func(expr string) bool {
+		return codeUsesTempAnchorOrVar(expr, spec, tempVars)
+	})
+}
+
+func firstDocVarRef(text string, docVars map[string]string, caseInsensitive bool) (string, bool) {
+	if len(docVars) == 0 {
+		return "", false
+	}
+	for _, tok := range identRE.FindAllString(text, -1) {
+		if ref, exists := docVars[normalizeVar(tok, caseInsensitive)]; exists {
+			return ref, true
+		}
+	}
+	return "", false
+}
+
 // lastTempMatchOffset returns the highest byte offset in text where a temp path,
 // temp anchor, or temp variable starts, -1 if none exists, or -2 if an interpolated
 // string literal contains a temp reference (signaling exact per-call evaluation).
 func lastTempMatchOffset(text, maskedText string, spec DocReaderLangSpec, tempVars map[string]bool) int {
-	if strings.ContainsRune(text, '$') || strings.Contains(text, "#{") || strings.Contains(text, `\(`) {
-		for _, quotedVal := range extractQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings) {
-			if !strings.ContainsRune(quotedVal, '$') &&
-				!strings.Contains(quotedVal, "#{") &&
-				!strings.Contains(quotedVal, `\(`) {
-				continue
-			}
-			for _, expr := range extractInterpolationExprs(quotedVal) {
-				if spec.TempAnchorRE != nil && spec.TempAnchorRE.MatchString(expr) {
-					return -2
-				}
-				if len(tempVars) > 0 {
-					for _, tok := range identRE.FindAllString(expr, -1) {
-						if tempVars[normalizeVar(tok, spec.CaseInsensitive)] {
-							return -2
-						}
-					}
-				}
-			}
-		}
+	if interpolationUsesTemp(text, spec, tempVars) {
+		return -2
 	}
 	last := findTempPathMatchOffset(text, spec.CommentStyle, spec.RawBacktickStrings, true)
 	codeText := maskedText
@@ -2060,7 +2095,7 @@ func extractTempPathTokenSpan(text string, matchStart, matchEnd int) (prefixStar
 	}
 	prefixStart = matchStart
 	switch text[prefixStart] {
-	case ' ', '\t', '\r', '\n', '"', '\'', '`', '(', '=', ',':
+	case ' ', '\t', '\r', '\n', '\v', '\f', '"', '\'', '`', '(', '=', ',':
 		prefixStart++
 	}
 	if prefixStart >= len(text) {
@@ -2070,10 +2105,13 @@ func extractTempPathTokenSpan(text string, matchStart, matchEnd int) (prefixStar
 	for tokEnd < len(text) {
 		ch := text[tokEnd]
 		// Stop on every universalTempPathRE leading delimiter (including '(' and '=')
-		// as well as closing/shell delimiters so token spans are pairwise-disjoint O(N).
+		// and explicit ASCII whitespace (never unicode.IsSpace on raw bytes, so UTF-8
+		// continuation bytes 0x85/0xA0 cannot split multi-byte runes) so token spans
+		// stay pairwise-disjoint O(N).
 		if ch == '"' || ch == '\'' || ch == '`' || ch == '(' || ch == ')' || ch == '[' ||
 			ch == ']' || ch == '}' || ch == '=' || ch == ',' || ch == ';' || ch == '<' ||
-			ch == '>' || ch == '|' || ch == '&' || unicode.IsSpace(rune(ch)) {
+			ch == '>' || ch == '|' || ch == '&' ||
+			ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f' {
 			break
 		}
 		tokEnd++
@@ -2081,117 +2119,72 @@ func extractTempPathTokenSpan(text string, matchStart, matchEnd int) (prefixStar
 	return prefixStart, tokEnd, true
 }
 
+func isASCIIAlnumOrUnderscore(b byte) bool {
+	return isASCIIAlnum(b) || b == '_'
+}
+
+// hasDotDotOutsideRangesAndSpreads reports whether s contains a standalone ".."
+// traversal token in strictly O(len(s)) time with zero allocations, ignoring
+// 3+ dot spreads/variadics ("...") and identifier/numeric ranges ("0..5", "0..",
+// "..5", "foo..bar").
+func hasDotDotOutsideRangesAndSpreads(s string) bool {
+	if !strings.Contains(s, "..") {
+		return false
+	}
+	n := len(s)
+	for i := 0; i+1 < n; {
+		if s[i] == '.' && s[i+1] == '.' {
+			j := i + 2
+			for j < n && s[j] == '.' {
+				j++
+			}
+			if j-i == 2 {
+				prevAlnum := i > 0 && isASCIIAlnumOrUnderscore(s[i-1])
+				nextAlnum := j < n && isASCIIAlnumOrUnderscore(s[j])
+				if !prevAlnum && !nextAlnum {
+					return true
+				}
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return false
+}
+
+func hasPotentialDotDotTraversal(text, commentStyle string, rawBacktickStrings bool) bool {
+	if !strings.Contains(text, "..") {
+		return false
+	}
+	if commentStyle == "double_dash_lua" {
+		for _, sp := range extractQuotedStringSpans(text, commentStyle, rawBacktickStrings) {
+			if hasDotDotOutsideRangesAndSpreads(sp.val) {
+				return true
+			}
+		}
+		return false
+	}
+	return hasDotDotOutsideRangesAndSpreads(text)
+}
+
 func findTempPathMatchOffset(text, commentStyle string, rawBacktickStrings, wantLast bool) int {
 	locs := universalTempPathRE.FindAllStringIndex(text, -1)
 	if len(locs) == 0 {
 		return -1
 	}
-
-	// Fast path: without any ".." in text, no matched token or subsequent
-	// same-scope quoted argument can contain a ".." traversal segment.
-	if !strings.Contains(text, "..") {
-		start, end, step := 0, len(locs), 1
-		if wantLast {
-			start, end, step = len(locs)-1, -1, -1
-		}
-		for i := start; i != end; i += step {
-			prefixStart, tokEnd, ok := extractTempPathTokenSpan(text, locs[i][0], locs[i][1])
-			if ok && isSyntheticOrTempExemptPath(text[prefixStart:tokEnd]) {
-				return locs[i][0]
-			}
-		}
+	if hasPotentialDotDotTraversal(text, commentStyle, rawBacktickStrings) {
 		return -1
 	}
-
-	type tempPathCand struct {
-		matchStart      int
-		tokEnd          int
-		scopeID         int
-		needsQuoteCheck bool
-		inQuotedLiteral bool
-	}
-	cands := make([]tempPathCand, 0, len(locs))
-	for _, loc := range locs {
-		prefixStart, tokEnd, ok := extractTempPathTokenSpan(text, loc[0], loc[1])
-		if !ok || !isSyntheticOrTempExemptPath(text[prefixStart:tokEnd]) {
-			continue
-		}
-		needsCheck := tokEnd < len(text) && (text[tokEnd] == '"' || text[tokEnd] == '\'' || text[tokEnd] == '`')
-		cands = append(cands, tempPathCand{
-			matchStart:      loc[0],
-			tokEnd:          tokEnd,
-			scopeID:         -1,
-			needsQuoteCheck: needsCheck,
-		})
-	}
-	if len(cands) == 0 {
-		return -1
-	}
-
-	// Extract dialect-accurate quoted string spans once in O(len(text)) time
-	// (handling C++14 digit separators, Rust lifetimes/raw strings, JS/TS
-	// escaped backticks, PowerShell/Lua/SQL/VB/COBOL quotes, and unclosed
-	// quote high-water marks), then walk text once to track scopes and bind
-	// every candidate inside or closed by a quoted literal.
-	spans := extractQuotedStringSpans(text, commentStyle, rawBacktickStrings)
-	scopeStack := []int{0}
-	scopeLastDotDot := []int{-1}
-	allocScope := func() int {
-		id := len(scopeLastDotDot)
-		scopeLastDotDot = append(scopeLastDotDot, -1)
-		return id
-	}
-
-	spanIdx := 0
-	candIdx := 0
-	n := len(text)
-	for i := 0; i < n; {
-		if spanIdx < len(spans) && i == spans[spanIdx].start {
-			sp := spans[spanIdx]
-			spanIdx++
-			curScope := scopeStack[len(scopeStack)-1]
-			closePos := sp.end - 1
-			for candIdx < len(cands) && cands[candIdx].tokEnd <= sp.start {
-				candIdx++
-			}
-			for candIdx < len(cands) && cands[candIdx].tokEnd <= closePos {
-				cands[candIdx].scopeID = curScope
-				cands[candIdx].inQuotedLiteral = true
-				candIdx++
-			}
-			if containsDotDotSegment(sp.val) {
-				scopeLastDotDot[curScope] = closePos
-			}
-			i = sp.end
-			continue
-		}
-		switch text[i] {
-		case '(', '[':
-			scopeStack = append(scopeStack, allocScope())
-		case ')', ']':
-			if len(scopeStack) > 1 {
-				scopeStack = scopeStack[:len(scopeStack)-1]
-			} else {
-				scopeStack[0] = allocScope()
-			}
-		case ';', '\n':
-			scopeStack[len(scopeStack)-1] = allocScope()
-		}
-		i++
-	}
-
-	start, end, step := 0, len(cands), 1
+	start, end, step := 0, len(locs), 1
 	if wantLast {
-		start, end, step = len(cands)-1, -1, -1
+		start, end, step = len(locs)-1, -1, -1
 	}
 	for i := start; i != end; i += step {
-		c := cands[i]
-		if c.needsQuoteCheck || c.inQuotedLiteral {
-			if c.scopeID < 0 || scopeLastDotDot[c.scopeID] > c.tokEnd {
-				continue
-			}
+		prefixStart, tokEnd, ok := extractTempPathTokenSpan(text, locs[i][0], locs[i][1])
+		if ok && isSyntheticOrTempExemptPath(text[prefixStart:tokEnd]) {
+			return locs[i][0]
 		}
-		return c.matchStart
 	}
 	return -1
 }
@@ -2204,37 +2197,11 @@ func textUsesTemp(text, maskedText string, spec DocReaderLangSpec, tempVars map[
 	if codeText == "" && text != "" {
 		codeText = maskQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings)
 	}
-	if spec.TempAnchorRE != nil && spec.TempAnchorRE.MatchString(codeText) {
+	if codeUsesTempAnchorOrVar(codeText, spec, tempVars) {
 		return true
 	}
-	if len(tempVars) > 0 {
-		for _, tok := range identRE.FindAllString(codeText, -1) {
-			if tempVars[normalizeVar(tok, spec.CaseInsensitive)] {
-				return true
-			}
-		}
-	}
 	// Also inspect explicit string interpolation expressions (e.g. $dir, ${var.tmp_dir}, #{tmpdir})
-	for _, quotedVal := range extractQuotedStrings(text, spec.CommentStyle, spec.RawBacktickStrings) {
-		if !strings.ContainsRune(quotedVal, '$') &&
-			!strings.Contains(quotedVal, "#{") &&
-			!strings.Contains(quotedVal, `\(`) {
-			continue
-		}
-		for _, expr := range extractInterpolationExprs(quotedVal) {
-			if spec.TempAnchorRE != nil && spec.TempAnchorRE.MatchString(expr) {
-				return true
-			}
-			if len(tempVars) > 0 {
-				for _, tok := range identRE.FindAllString(expr, -1) {
-					if tempVars[normalizeVar(tok, spec.CaseInsensitive)] {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
+	return interpolationUsesTemp(text, spec, tempVars)
 }
 
 func findCallStart(maskedLine string, apiStart, minStart int) int {
@@ -2404,59 +2371,37 @@ func (idx callStartIndex) resolve(maskedLine string, apiStart int) int {
 
 const maxReadCallsPerDocReaderStmt = 16
 
-func findStatementEnd(maskedLine string, start int) int {
-	parenDepth := 0
-	bracketDepth := 0
-	braceDepth := 0
-	for i := start; i < len(maskedLine); i++ {
-		switch maskedLine[i] {
-		case '(':
-			parenDepth++
-		case ')':
-			if parenDepth > 0 {
-				parenDepth--
-			}
-		case '[':
-			bracketDepth++
-		case ']':
-			if bracketDepth > 0 {
-				bracketDepth--
-			}
-		case '{':
-			braceDepth++
-		case '}':
-			if braceDepth > 0 {
-				braceDepth--
-			}
-		case ';':
-			if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
-				return i
-			}
-		}
+func scanTopLevelSemicolon(s string, start, end, step, parenDepth int) (pos, newParenDepth int, hitSemi bool) {
+	if step == 0 || (step > 0 && start >= end) || (step < 0 && start <= end) {
+		return end, parenDepth, false
 	}
-	return len(maskedLine)
-}
-
-func scanContinuationStmtEnd(maskedNxt string, parenDepth int) (end int, newParenDepth int, hitSemi bool) {
+	openParen, closeParen := byte('('), byte(')')
+	openBrack, closeBrack := byte('['), byte(']')
+	openBrace, closeBrace := byte('{'), byte('}')
+	if step < 0 {
+		openParen, closeParen = closeParen, openParen
+		openBrack, closeBrack = closeBrack, openBrack
+		openBrace, closeBrace = closeBrace, openBrace
+	}
 	bracketDepth := 0
 	braceDepth := 0
-	for i := 0; i < len(maskedNxt); i++ {
-		switch maskedNxt[i] {
-		case '(':
+	for i := start; (step > 0 && i < end) || (step < 0 && i > end); i += step {
+		switch s[i] {
+		case openParen:
 			parenDepth++
-		case ')':
+		case closeParen:
 			if parenDepth > 0 {
 				parenDepth--
 			}
-		case '[':
+		case openBrack:
 			bracketDepth++
-		case ']':
+		case closeBrack:
 			if bracketDepth > 0 {
 				bracketDepth--
 			}
-		case '{':
+		case openBrace:
 			braceDepth++
-		case '}':
+		case closeBrace:
 			if braceDepth > 0 {
 				braceDepth--
 			}
@@ -2466,7 +2411,23 @@ func scanContinuationStmtEnd(maskedNxt string, parenDepth int) (end int, newPare
 			}
 		}
 	}
-	return len(maskedNxt), parenDepth, false
+	return end, parenDepth, false
+}
+
+func findStatementStart(maskedLine string, minStart, apiStart int) int {
+	if pos, _, hit := scanTopLevelSemicolon(maskedLine, apiStart-1, minStart-1, -1, 0); hit {
+		return pos + 1
+	}
+	return minStart
+}
+
+func findStatementEnd(maskedLine string, start int) int {
+	pos, _, _ := scanTopLevelSemicolon(maskedLine, start, len(maskedLine), 1, 0)
+	return pos
+}
+
+func scanContinuationStmtEnd(maskedNxt string, parenDepth int) (end int, newParenDepth int, hitSemi bool) {
+	return scanTopLevelSemicolon(maskedNxt, 0, len(maskedNxt), 1, parenDepth)
 }
 
 // ScanLexerDocReadersSource scans in-memory source code of a file-I/O test file
@@ -2538,6 +2499,7 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 						stmtStart++
 					}
 				}
+				stmtStart = findStatementStart(maskedLine, stmtStart, apiStart)
 				stmtEnd = findStatementEnd(maskedLine, apiStart)
 				prevStmtEnd = stmtEnd
 				sameStmtCalls = 0
@@ -2622,11 +2584,16 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 				}
 				matchedRefs := extractDocRefsFromText(window, maskedWindow, spec.CommentStyle, spec.RawBacktickStrings, relFile)
 				if len(matchedRefs) == 0 && len(docVars) > 0 {
-					for _, tok := range identRE.FindAllString(maskedWindow, -1) {
-						if ref, exists := docVars[normalizeVar(tok, spec.CaseInsensitive)]; exists {
-							matchedRefs = append(matchedRefs, ref)
-							break
-						}
+					if ref, ok := firstDocVarRef(maskedWindow, docVars, spec.CaseInsensitive); ok {
+						matchedRefs = append(matchedRefs, ref)
+					} else {
+						forEachQuotedInterpolation(window, spec, func(expr string) bool {
+							if ref, ok := firstDocVarRef(expr, docVars, spec.CaseInsensitive); ok {
+								matchedRefs = append(matchedRefs, ref)
+								return true
+							}
+							return false
+						})
 					}
 				}
 				if len(matchedRefs) == 0 && !extended &&
@@ -2668,18 +2635,7 @@ func ScanLexerDocReadersSource(source, relFile string, spec DocReaderLangSpec) [
 					delete(tempVars, varKey)
 				} else {
 					// Check if RHS copies an existing doc var (code identifiers only)
-					copiedRef := ""
-					foundCopied := false
-					if len(docVars) > 0 {
-						for _, tok := range identRE.FindAllString(maskedRHS, -1) {
-							if ref, exists := docVars[normalizeVar(tok, spec.CaseInsensitive)]; exists {
-								copiedRef = ref
-								foundCopied = true
-								break
-							}
-						}
-					}
-					if foundCopied {
+					if copiedRef, foundCopied := firstDocVarRef(maskedRHS, docVars, spec.CaseInsensitive); foundCopied {
 						docVars[varKey] = copiedRef
 						delete(tempVars, varKey)
 					} else {
@@ -2914,8 +2870,7 @@ var DocReaderSpecs = map[string]DocReaderLangSpec{
 		FindReadAPI:    findPowerShellReadAPI,
 		findAllReadAPI: findAllPowerShellReadAPIs,
 		TempAnchorRE: regexp.MustCompile(
-			`(?i)(?:TestDrive:|TestRegistry:` +
-				`|\b(?:GetTempPath|New-TemporaryFile|tempDir|tmpDir|temp_dir|tmp_dir)\b)`,
+			`(?i)\b(?:GetTempPath|New-TemporaryFile|tempDir|tmpDir|temp_dir|tmp_dir)\b`,
 		),
 		CaseInsensitive: true,
 	},
@@ -2949,14 +2904,14 @@ var DocReaderSpecs = map[string]DocReaderLangSpec{
 		CommentStyle:    "double_dash_sql",
 		FindReadAPI:     findSQLReadAPI,
 		findAllReadAPI:  findAllSQLReadAPIs,
-		TempAnchorRE:    regexp.MustCompile(`(?i)\b(?:tmp_dir|temp_dir|tmpDir|tempDir)\b|/tmp/`),
+		TempAnchorRE:    regexp.MustCompile(`(?i)\b(?:tmp_dir|temp_dir|tmpDir|tempDir)\b`),
 		CaseInsensitive: true,
 	},
 	"COBOL": {
 		Language:        "COBOL",
 		CommentStyle:    "cobol",
 		ReadAPIRE:       regexp.MustCompile(`(?i)\b(?:ASSIGN\s+TO|OPEN\s+INPUT|OPEN\s+I-O)\b`),
-		TempAnchorRE:    regexp.MustCompile(`(?i)\b(?:TMP-DIR|TEMP-DIR|TMP_DIR|TEMP_DIR|TMPDIR)\b|/tmp/`),
+		TempAnchorRE:    regexp.MustCompile(`(?i)\b(?:TMP-DIR|TEMP-DIR|TMP_DIR|TEMP_DIR|TMPDIR)\b`),
 		CaseInsensitive: true,
 	},
 	"Terraform/OpenTofu": {
