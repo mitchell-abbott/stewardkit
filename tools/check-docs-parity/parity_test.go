@@ -229,54 +229,20 @@ func TestCheckDocsParity_PassingSyntheticRepo(t *testing.T) {
 	}
 }
 
-func TestCheckDocsParity_CLICommandsDrift(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name       string
-		mutate     func(files map[string]string)
-		wantFile   string
-		wantSymbol string
-	}{
-		{
-			name: "missing_leaf_command_in_configuration_md",
-			mutate: func(files map[string]string) {
-				files[fileConfigDoc] = strings.ReplaceAll(files[fileConfigDoc], "stewardkit findings record", "stewardkit findings omitted")
-			},
-			wantFile:   fileConfigDoc,
-			wantSymbol: "findings record",
-		},
-		{
-			name: "missing_grouped_subcommand_in_configuration_md",
-			mutate: func(files map[string]string) {
-				files[fileConfigDoc] = strings.ReplaceAll(files[fileConfigDoc], "[list | prune | clear]", "[list | clear]")
-			},
-			wantFile:   fileConfigDoc,
-			wantSymbol: "skills cache prune",
-		},
-		{
-			name: "missing_brace_grouped_subcommand_in_configuration_md",
-			mutate: func(files map[string]string) {
-				files[fileConfigDoc] = strings.ReplaceAll(files[fileConfigDoc], "{install, check}", "{install}")
-			},
-			wantFile:   fileConfigDoc,
-			wantSymbol: "hooks harness check",
-		},
-		{
-			name: "missing_top_level_group_in_steward_init_skill",
-			mutate: func(files map[string]string) {
-				files[fileStewardInitSkill] = strings.ReplaceAll(files[fileStewardInitSkill], "`cleanup`", "`other`")
-			},
-			wantFile:   fileStewardInitSkill,
-			wantSymbol: "cleanup",
-		},
-	}
+type parityDriftCase struct {
+	name       string
+	mutate     func(t *testing.T, files map[string]string)
+	wantFile   string
+	wantSymbol string
+}
 
+func runParityDriftCases(t *testing.T, checkName string, cases []parityDriftCase) {
+	t.Helper()
 	for _, tc := range cases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			files := buildSyntheticRepoFiles(t)
-			tc.mutate(files)
+			tc.mutate(t, files)
 			dir := materializeSyntheticRepo(t, t.TempDir(), files)
 
 			report, err := CheckDocsParity(dir)
@@ -286,9 +252,9 @@ func TestCheckDocsParity_CLICommandsDrift(t *testing.T) {
 			if report.OK {
 				t.Fatalf("expected report.OK == false")
 			}
-			chk := findCheck(t, report, checkCLICommands)
+			chk := findCheck(t, report, checkName)
 			if chk.OK {
-				t.Fatalf("expected %s check to fail", checkCLICommands)
+				t.Fatalf("expected %s check to fail", checkName)
 			}
 			matched := false
 			for _, v := range chk.Violations {
@@ -304,17 +270,50 @@ func TestCheckDocsParity_CLICommandsDrift(t *testing.T) {
 	}
 }
 
+func TestCheckDocsParity_CLICommandsDrift(t *testing.T) {
+	t.Parallel()
+	runParityDriftCases(t, checkCLICommands, []parityDriftCase{
+		{
+			name: "missing_leaf_command_in_configuration_md",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileConfigDoc] = strings.ReplaceAll(files[fileConfigDoc], "stewardkit findings record", "stewardkit findings omitted")
+			},
+			wantFile:   fileConfigDoc,
+			wantSymbol: "findings record",
+		},
+		{
+			name: "missing_grouped_subcommand_in_configuration_md",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileConfigDoc] = strings.ReplaceAll(files[fileConfigDoc], "[list | prune | clear]", "[list | clear]")
+			},
+			wantFile:   fileConfigDoc,
+			wantSymbol: "skills cache prune",
+		},
+		{
+			name: "missing_brace_grouped_subcommand_in_configuration_md",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileConfigDoc] = strings.ReplaceAll(files[fileConfigDoc], "{install, check}", "{install}")
+			},
+			wantFile:   fileConfigDoc,
+			wantSymbol: "hooks harness check",
+		},
+		{
+			name: "missing_top_level_group_in_steward_init_skill",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileStewardInitSkill] = strings.ReplaceAll(files[fileStewardInitSkill], "`cleanup`", "`other`")
+			},
+			wantFile:   fileStewardInitSkill,
+			wantSymbol: "cleanup",
+		},
+	})
+}
+
 func TestCheckDocsParity_ConfigSchemaAndAllowlistDrift(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
-		name       string
-		mutate     func(files map[string]string)
-		wantFile   string
-		wantSymbol string
-	}{
+	runParityDriftCases(t, checkConfigSchema, []parityDriftCase{
 		{
 			name: "missing_sectioned_key_even_when_duplicate_leaf_exists_in_other_section",
-			mutate: func(files map[string]string) {
+			mutate: func(t *testing.T, files map[string]string) {
 				// Remove `ignore_globs` ONLY from `[stewardkit.simplify]`, leaving `tests.ignore_globs` intact.
 				idx := strings.Index(files[fileConfigDoc], "#### `[stewardkit.simplify]`")
 				if idx < 0 {
@@ -329,7 +328,7 @@ func TestCheckDocsParity_ConfigSchemaAndAllowlistDrift(t *testing.T) {
 		},
 		{
 			name: "missing_local_allowlist_key_in_configuration_local_section",
-			mutate: func(files map[string]string) {
+			mutate: func(_ *testing.T, files map[string]string) {
 				files[fileConfigDoc] = strings.Replace(files[fileConfigDoc], "| `[stewardkit.git]` | `push_policy` |\n", "", 1)
 			},
 			wantFile:   fileConfigDoc,
@@ -337,58 +336,21 @@ func TestCheckDocsParity_ConfigSchemaAndAllowlistDrift(t *testing.T) {
 		},
 		{
 			name: "missing_local_allowlist_key_in_steward_init_skill",
-			mutate: func(files map[string]string) {
+			mutate: func(_ *testing.T, files map[string]string) {
 				files[fileStewardInitSkill] = strings.ReplaceAll(files[fileStewardInitSkill], "docs.{timezone,clock_format}", "docs.{timezone}")
 			},
 			wantFile:   fileStewardInitSkill,
 			wantSymbol: "docs.clock_format",
 		},
-	}
-
-	for _, tc := range cases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			files := buildSyntheticRepoFiles(t)
-			tc.mutate(files)
-			dir := materializeSyntheticRepo(t, t.TempDir(), files)
-
-			report, err := CheckDocsParity(dir)
-			if err != nil {
-				t.Fatalf("CheckDocsParity error: %v", err)
-			}
-			if report.OK {
-				t.Fatalf("expected report.OK == false")
-			}
-			chk := findCheck(t, report, checkConfigSchema)
-			if chk.OK {
-				t.Fatalf("expected %s check to fail", checkConfigSchema)
-			}
-			matched := false
-			for _, v := range chk.Violations {
-				if v.File == tc.wantFile && v.Symbol == tc.wantSymbol {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				t.Errorf("expected violation for file=%q symbol=%q, got %+v", tc.wantFile, tc.wantSymbol, chk.Violations)
-			}
-		})
-	}
+	})
 }
 
 func TestCheckDocsParity_HarnessesAndBlueprintsDrift(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
-		name       string
-		mutate     func(files map[string]string)
-		wantFile   string
-		wantSymbol string
-	}{
+	runParityDriftCases(t, checkHarnessesBlueprints, []parityDriftCase{
 		{
 			name: "missing_harness_in_readme",
-			mutate: func(files map[string]string) {
+			mutate: func(_ *testing.T, files map[string]string) {
 				files[fileREADME] = strings.ReplaceAll(files[fileREADME], "| `factory` | Factory Droid |\n", "")
 			},
 			wantFile:   fileREADME,
@@ -396,7 +358,7 @@ func TestCheckDocsParity_HarnessesAndBlueprintsDrift(t *testing.T) {
 		},
 		{
 			name: "missing_harness_in_how_it_works",
-			mutate: func(files map[string]string) {
+			mutate: func(_ *testing.T, files map[string]string) {
 				files[fileHowItWorksDoc] = strings.ReplaceAll(files[fileHowItWorksDoc], "| `kiro` | Kiro |\n", "")
 			},
 			wantFile:   fileHowItWorksDoc,
@@ -404,7 +366,7 @@ func TestCheckDocsParity_HarnessesAndBlueprintsDrift(t *testing.T) {
 		},
 		{
 			name: "missing_blueprint_in_how_it_works",
-			mutate: func(files map[string]string) {
+			mutate: func(_ *testing.T, files map[string]string) {
 				files[fileHowItWorksDoc] = strings.ReplaceAll(files[fileHowItWorksDoc], "- `prompt-engineering`\n", "")
 			},
 			wantFile:   fileHowItWorksDoc,
@@ -412,58 +374,21 @@ func TestCheckDocsParity_HarnessesAndBlueprintsDrift(t *testing.T) {
 		},
 		{
 			name: "missing_blueprint_in_configuration_md",
-			mutate: func(files map[string]string) {
+			mutate: func(_ *testing.T, files map[string]string) {
 				files[fileConfigDoc] = strings.ReplaceAll(files[fileConfigDoc], "- `game-dev`\n", "")
 			},
 			wantFile:   fileConfigDoc,
 			wantSymbol: "game-dev",
 		},
-	}
-
-	for _, tc := range cases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			files := buildSyntheticRepoFiles(t)
-			tc.mutate(files)
-			dir := materializeSyntheticRepo(t, t.TempDir(), files)
-
-			report, err := CheckDocsParity(dir)
-			if err != nil {
-				t.Fatalf("CheckDocsParity error: %v", err)
-			}
-			if report.OK {
-				t.Fatalf("expected report.OK == false")
-			}
-			chk := findCheck(t, report, checkHarnessesBlueprints)
-			if chk.OK {
-				t.Fatalf("expected %s check to fail", checkHarnessesBlueprints)
-			}
-			matched := false
-			for _, v := range chk.Violations {
-				if v.File == tc.wantFile && v.Symbol == tc.wantSymbol {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				t.Errorf("expected violation for file=%q symbol=%q, got %+v", tc.wantFile, tc.wantSymbol, chk.Violations)
-			}
-		})
-	}
+	})
 }
 
 func TestCheckDocsParity_PRTargetRulesDrift(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
-		name       string
-		mutate     func(files map[string]string)
-		wantFile   string
-		wantSymbol string
-	}{
+	runParityDriftCases(t, checkPRTargetRules, []parityDriftCase{
 		{
 			name: "missing_non_releasable_path_in_agents_md",
-			mutate: func(files map[string]string) {
+			mutate: func(_ *testing.T, files map[string]string) {
 				files[fileAgentsMD] = strings.ReplaceAll(files[fileAgentsMD], "`docs/findings.md`, ", "")
 			},
 			wantFile:   fileAgentsMD,
@@ -471,7 +396,7 @@ func TestCheckDocsParity_PRTargetRulesDrift(t *testing.T) {
 		},
 		{
 			name: "missing_rolling_release_section_in_agents_md",
-			mutate: func(files map[string]string) {
+			mutate: func(_ *testing.T, files map[string]string) {
 				files[fileAgentsMD] = "# StewardKit\n\n## Unrelated Rules\n\nNothing here.\n"
 			},
 			wantFile:   fileAgentsMD,
@@ -479,7 +404,7 @@ func TestCheckDocsParity_PRTargetRulesDrift(t *testing.T) {
 		},
 		{
 			name: "undocumented_non_copilot_github_exception",
-			mutate: func(files map[string]string) {
+			mutate: func(_ *testing.T, files map[string]string) {
 				files[fileCheckPRTargetGo] = strings.Replace(
 					files[fileCheckPRTargetGo],
 					`".github/copilot-instructions.md": {},`,
@@ -492,45 +417,13 @@ func TestCheckDocsParity_PRTargetRulesDrift(t *testing.T) {
 		},
 		{
 			name: "missing_ast_var_in_check_pr_target_go",
-			mutate: func(files map[string]string) {
+			mutate: func(_ *testing.T, files map[string]string) {
 				files[fileCheckPRTargetGo] = strings.Replace(files[fileCheckPRTargetGo], "nonReleasableExact", "renamedExact", 1)
 			},
 			wantFile:   fileCheckPRTargetGo,
 			wantSymbol: "nonReleasableExact",
 		},
-	}
-
-	for _, tc := range cases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			files := buildSyntheticRepoFiles(t)
-			tc.mutate(files)
-			dir := materializeSyntheticRepo(t, t.TempDir(), files)
-
-			report, err := CheckDocsParity(dir)
-			if err != nil {
-				t.Fatalf("CheckDocsParity error: %v", err)
-			}
-			if report.OK {
-				t.Fatalf("expected report.OK == false")
-			}
-			chk := findCheck(t, report, checkPRTargetRules)
-			if chk.OK {
-				t.Fatalf("expected %s check to fail", checkPRTargetRules)
-			}
-			matched := false
-			for _, v := range chk.Violations {
-				if v.File == tc.wantFile && v.Symbol == tc.wantSymbol {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				t.Errorf("expected violation for file=%q symbol=%q, got %+v", tc.wantFile, tc.wantSymbol, chk.Violations)
-			}
-		})
-	}
+	})
 }
 
 func TestCheckDocsParity_LegacyPythonDriftAndChangelogExclusion(t *testing.T) {
@@ -564,7 +457,6 @@ func TestCheckDocsParity_LegacyPythonDriftAndChangelogExclusion(t *testing.T) {
 	}
 
 	for _, tc := range driftCases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			files := buildSyntheticRepoFiles(t)

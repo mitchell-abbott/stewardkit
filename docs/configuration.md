@@ -1257,7 +1257,7 @@ Execute a StewardKit Git hook gate deterministically (returns `ok: true` cleanly
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--repo <dir>` | `.` | Target repository directory (walks upward). |
-| `--base <ref>` | `STEWARDKIT_BASE_REF` or configured `git.default_branch` | Base git ref to diff and verify sweep receipts against (falls back to `STEWARDKIT_BASE_REF`, then configured `git.default_branch` or inferred in Global Mode). Never weakens `default_branch` / `default_branch_push` protection against `git.default_branch`, and fails closed on invalid, nonexistent, or self-referential (`HEAD`, `@`, or the pushed branch ref) base refs. |
+| `--base <ref>` | `STEWARDKIT_BASE_REF` or configured `git.default_branch` | Base git ref to diff and verify sweep receipts against (falls back to `STEWARDKIT_BASE_REF`, then configured `git.default_branch` or inferred in Global Mode). Explicit base refs must resolve to a genuine branch ref under `refs/heads/` or `refs/remotes/`; never weakens `default_branch` / `default_branch_push` protection against `git.default_branch`, and fails closed on revspecs, raw commit OIDs, tags, `HEAD`/`@`, or the current/pushed branch. |
 | `--home <dir>` | current home | Override user home directory for user-config and external sweep receipt resolution. |
 | `--json` | `false` | Emit structured JSON (`ok`, `mode`, `hook`, `blocked`, `checks`, `summary`). |
 
@@ -1318,7 +1318,7 @@ Grant a single-use, time-bounded escape-hatch token (`allow_once.json`, `0600`) 
 
 | Environment Variable | Applies To | Behavior |
 | --- | --- | --- |
-| `STEWARDKIT_BASE_REF` | `hooks run pre-commit`, `hooks run pre-push`, `hooks run commit-msg` | Overrides the diff/receipt base ref (e.g., `release/next` for rolling-release branches) when `--base` is not passed; never weakens `default_branch` / `default_branch_push` checks against `git.default_branch`, and fails closed on invalid, nonexistent, or self-referential (`HEAD`, `@`, or the pushed branch) refs. |
+| `STEWARDKIT_BASE_REF` | `hooks run pre-commit`, `hooks run pre-push`, `hooks run commit-msg` | Overrides the diff/receipt base ref (e.g., `release/next` for rolling-release branches) when `--base` is not passed; must resolve to a genuine branch ref under `refs/heads/` or `refs/remotes/`, never weakens `default_branch` / `default_branch_push` checks against `git.default_branch`, and fails closed on revspecs, raw commit OIDs, tags, `HEAD`/`@`, or the current/pushed branch. |
 | `STEWARDKIT_ALLOW_DEFAULT_BRANCH` | `hooks run pre-commit`, `hooks run pre-push` | When set to `1`, allows committing directly on `git.default_branch` (`pre-commit`) or pushing directly to `git.default_branch` under `git.delivery_mode = "pull-request"` (`pre-push`). |
 | `STEWARDKIT_ALLOW_PROTECTED` | `hooks run pre-commit`, `hooks run pre-push` | When set to `1`, allows staged edits to `bar.protected_files` (`pre-commit`) and downgrades folded `check-bar` `protected_files` violations after explicit owner approval. |
 | `STEWARDKIT_REQUIRE_FIX_VERIFY` | `hooks run commit-msg` | When set to `1`, activates the `fix_verify_receipt` gate (when `profile != "light"`), requiring a clean `--pre-commit --pass fix-verify` stamp on the current `non_exempt_tree_hash` sweep receipt before committing Round 2+ fixes. |

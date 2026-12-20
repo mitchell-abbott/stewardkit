@@ -1142,4 +1142,63 @@ func TestFromGitDiffLocalClassifierAndPolicyEvaluation(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("LocalReleaseNextToMainUnconditionallyBlocked", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		runTestGit(t, repo, "checkout", "-b", "release/next")
+		// Start with ONLY a non-releasable commit on local release/next.
+		writeTestFile(t, repo, ".github/workflows/ci.yml", "name: CI on release/next\n")
+		runTestGit(t, repo, "add", ".github/workflows/ci.yml")
+		runTestGit(t, repo, "commit", "-m", "non-releasable change on release/next")
+
+		assertBlocked := func(labelArgs []string, phase string) {
+			t.Helper()
+			args := []string{
+				"--from-git-diff", "main",
+				"--repo", repo,
+				"--base-ref", "main",
+				"--json",
+			}
+			args = append(args, labelArgs...)
+			var stdout, stderr bytes.Buffer
+			rc := run(args, &stdout, &stderr)
+			if rc != 1 {
+				t.Fatalf("%s (%v): expected rc=1, got %d (stdout=%s stderr=%s)", phase, labelArgs, rc, stdout.String(), stderr.String())
+			}
+			var res TargetCheckResult
+			if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+				t.Fatalf("%s (%v): unmarshal json: %v", phase, labelArgs, err)
+			}
+			if res.OK {
+				t.Errorf("%s (%v): expected ok=false, got %+v", phase, labelArgs, res)
+			}
+			if res.HeadRef != "release/next" {
+				t.Errorf("%s (%v): expected inferred head_ref='release/next', got %q", phase, labelArgs, res.HeadRef)
+			}
+			if !strings.Contains(res.Reason, "preview-only") {
+				t.Errorf("%s (%v): expected 'preview-only' in reason, got %q", phase, labelArgs, res.Reason)
+			}
+			if res.RequiredLabels == nil || len(res.RequiredLabels) != 0 {
+				t.Errorf("%s (%v): expected non-nil empty required_labels (never allow-main), got %#v", phase, labelArgs, res.RequiredLabels)
+			}
+		}
+
+		labelVariants := [][]string{
+			nil,
+			{"--labels-json", `["allow-main"]`},
+			{"--labels-json", `["hotfix"]`},
+			{"--labels-json", `["Allow-Main", "HOTFIX"]`},
+		}
+		for _, lv := range labelVariants {
+			assertBlocked(lv, "non-releasable-only")
+		}
+
+		// Also verify with a releasable commit on local release/next.
+		writeTestFile(t, repo, "cmd/stewardkit/release_change.go", "package main\n")
+		runTestGit(t, repo, "add", "cmd/stewardkit/release_change.go")
+		runTestGit(t, repo, "commit", "-m", "releasable change on release/next")
+		for _, lv := range labelVariants {
+			assertBlocked(lv, "with-releasable")
+		}
+	})
 }

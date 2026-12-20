@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/tools/internal/toolio"
 )
 
 const (
@@ -106,11 +106,8 @@ func isNormalizedNonReleasablePath(norm string) bool {
 		}
 	}
 
-	if _, ok := nonReleasableRootFiles[norm]; ok {
-		return true
-	}
-
-	return false
+	_, ok := nonReleasableRootFiles[norm]
+	return ok
 }
 
 // ParseLabelsJSON parses a JSON array of label strings or GitHub label objects {"name": "..."}.
@@ -314,23 +311,6 @@ func loadGitDiffFilesResolved(ctx context.Context, resolvedRepo, baseRef string)
 	return ParseGitDiffNameStatusZ(res.Stdout)
 }
 
-// LoadGitDiffFiles validates baseRef, resolves repoDir strictly, and returns
-// all changed paths (including both old and new paths for renames/copies) from
-// `git diff --name-status -z --find-renames <baseRef>...HEAD`.
-func LoadGitDiffFiles(ctx context.Context, repoDir, baseRef string) ([]string, error) {
-	if err := gitutil.ValidateGitRef(baseRef); err != nil {
-		return nil, fmt.Errorf("invalid --from-git-diff ref: %w", err)
-	}
-	if strings.Contains(baseRef, "..") {
-		return nil, fmt.Errorf("invalid --from-git-diff ref %q: must be a single git ref, not a range", gitutil.SanitizeGitErrText(baseRef))
-	}
-	resolvedRepo, err := fsutil.ResolveDirStrictCycles(repoDir)
-	if err != nil {
-		return nil, fmt.Errorf("invalid --repo %q: %w", gitutil.SanitizeGitErrText(repoDir), err)
-	}
-	return loadGitDiffFilesResolved(ctx, resolvedRepo, baseRef)
-}
-
 func inferGitHeadRef(ctx context.Context, resolvedRepo string) string {
 	res, err := gitutil.RunGit(ctx, resolvedRepo, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
@@ -348,6 +328,7 @@ type EvalRequest struct {
 	Labels           []string
 	Files            []string
 	RequireChangelog bool
+	SameRepo         bool
 }
 
 // LocalClassifyRequest holds inputs for standalone local diff classification.
@@ -427,10 +408,8 @@ func missingRequiredChangelog(requireChangelog bool, targetBranch string, releas
 	if _, ok := seen["CHANGELOG.md"]; ok {
 		return false
 	}
-	if _, ok := labelSet["skip-changelog"]; ok {
-		return false
-	}
-	return true
+	_, skipped := labelSet["skip-changelog"]
+	return !skipped
 }
 
 func changelogBlockedResult(baseRef, headRef, recommendedBase string, releasable, nonReleasable []string) TargetCheckResult {
@@ -494,9 +473,7 @@ func EvaluatePRTarget(req EvalRequest) TargetCheckResult {
 	baseRepoClean := strings.TrimSpace(req.BaseRepo)
 	headRepoClean := strings.TrimSpace(req.HeadRepo)
 	sameRepoReleasePR := headRefClean == "release/next" &&
-		baseRepoClean != "" &&
-		headRepoClean != "" &&
-		strings.EqualFold(headRepoClean, baseRepoClean)
+		(req.SameRepo || (baseRepoClean != "" && headRepoClean != "" && strings.EqualFold(headRepoClean, baseRepoClean)))
 
 	if baseRefClean == "main" {
 		if sameRepoReleasePR {
@@ -650,30 +627,6 @@ func (s *stringSliceFlag) Set(val string) error {
 	return nil
 }
 
-func writeIndentedJSON(w io.Writer, v any) error {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(v); err != nil {
-		return err
-	}
-	_, err := w.Write(buf.Bytes())
-	return err
-}
-
-func emitError(stdout, stderr io.Writer, asJSON bool, err error) int {
-	if asJSON {
-		_ = writeIndentedJSON(stdout, map[string]any{
-			"ok":    false,
-			"error": err.Error(),
-		})
-	} else {
-		fmt.Fprintf(stderr, "error: %s\n", err.Error())
-	}
-	return 1
-}
-
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("check-pr-target", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -712,7 +665,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if fs.NArg() > 0 {
-		return emitError(stdout, stderr, asJSON, fmt.Errorf("unexpected positional argument(s): %s", strings.Join(fs.Args(), " ")))
+		return toolio.EmitError(stdout, stderr, asJSON, fmt.Errorf("unexpected positional argument(s): %s", strings.Join(fs.Args(), " ")))
 	}
 
 	seenFlags := make(map[string]bool)
@@ -724,14 +677,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if !useGitDiff {
 		for _, reqFlag := range []string{"base-ref", "head-ref", "base-repo"} {
 			if !seenFlags[reqFlag] {
-				return emitError(stdout, stderr, asJSON, fmt.Errorf("missing required flag: --%s", reqFlag))
+				return toolio.EmitError(stdout, stderr, asJSON, fmt.Errorf("missing required flag: --%s", reqFlag))
 			}
 		}
 	}
 
 	labels, err := ParseLabelsJSON(labelsJSON)
 	if err != nil {
-		return emitError(stdout, stderr, asJSON, err)
+		return toolio.EmitError(stdout, stderr, asJSON, err)
 	}
 
 	allFiles := make([]string, 0, len(extraFiles))
@@ -739,7 +692,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if seenFlags["files-json-file"] {
 		loaded, err := LoadFilesJSONFile(filesJSONFile)
 		if err != nil {
-			return emitError(stdout, stderr, asJSON, err)
+			return toolio.EmitError(stdout, stderr, asJSON, err)
 		}
 		allFiles = append(allFiles, loaded...)
 	}
@@ -748,11 +701,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if useGitDiff {
 		resolvedRepo, err := fsutil.ResolveDirStrictCycles(repoPath)
 		if err != nil {
-			return emitError(stdout, stderr, asJSON, fmt.Errorf("invalid --repo %q: %w", gitutil.SanitizeGitErrText(repoPath), err))
+			return toolio.EmitError(stdout, stderr, asJSON, fmt.Errorf("invalid --repo %q: %w", gitutil.SanitizeGitErrText(repoPath), err))
 		}
 		diffFiles, err := loadGitDiffFilesResolved(ctx, resolvedRepo, fromGitDiff)
 		if err != nil {
-			return emitError(stdout, stderr, asJSON, err)
+			return toolio.EmitError(stdout, stderr, asJSON, err)
 		}
 		allFiles = append(allFiles, diffFiles...)
 		if !seenFlags["head-ref"] {
@@ -778,11 +731,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 			Labels:           labels,
 			Files:            allFiles,
 			RequireChangelog: requireChangelog,
+			SameRepo:         useGitDiff && !seenFlags["base-repo"] && !seenFlags["head-repo"],
 		})
 	}
 
 	if asJSON {
-		if err := writeIndentedJSON(stdout, result); err != nil {
+		if err := toolio.WriteIndentedJSON(stdout, result); err != nil {
 			fmt.Fprintf(stderr, "error: failed to serialize JSON output: %v\n", err)
 			return 1
 		}

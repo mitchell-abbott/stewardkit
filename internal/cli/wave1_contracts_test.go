@@ -355,6 +355,8 @@ func TestRepoGitHubWorkflowsSecurityContract(t *testing.T) {
 
 	requiredWorkflowSnippets := map[string][]string{
 		"ci.yml": {
+			"types: [opened, synchronize, reopened, labeled, unlabeled]",
+			"refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}",
 			"check-bar",
 			"check-tests",
 			"sync --check",
@@ -370,7 +372,11 @@ func TestRepoGitHubWorkflowsSecurityContract(t *testing.T) {
 		"release.yml": {
 			"check-bar",
 			"skills validate --all-repo",
+			"/commits/${GITHUB_SHA}/status",
 			"stewardkit/pre-release-security-audit",
+			"code-scanning/analyses",
+			"/language:go",
+			"/language:actions",
 			"code-scanning/alerts",
 			"bump-version --manifest-hash",
 			"bump-version --verify-manifest-hash",

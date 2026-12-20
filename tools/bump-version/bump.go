@@ -20,6 +20,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/tools/internal/toolio"
 )
 
 const (
@@ -1687,28 +1688,243 @@ func BumpVersion(repoRoot string, opts BumpOptions) (BumpResult, error) {
 	}, nil
 }
 
-func writeIndentedJSON(w io.Writer, v any) error {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(v); err != nil {
-		return err
+func runCheckMode(resolvedRepo string, asJSON bool, stdout, stderr io.Writer) int {
+	ver, checkedFiles, mismatches, err := checkVersionsWithFiles(resolvedRepo)
+	if err != nil {
+		return toolio.EmitError(stdout, stderr, asJSON, err)
 	}
-	_, err := w.Write(buf.Bytes())
-	return err
-}
-
-func emitError(stdout, stderr io.Writer, asJSON bool, err error) int {
+	if len(mismatches) > 0 {
+		if asJSON {
+			_ = toolio.WriteIndentedJSON(stdout, map[string]any{
+				"ok":            false,
+				"version":       ver.String(),
+				"checked_files": checkedFiles,
+				"mismatches":    mismatches,
+			})
+		} else {
+			fmt.Fprintf(stderr, "Version drift detected (%s = %s):\n", versionGoRel, ver.String())
+			for _, item := range mismatches {
+				fmt.Fprintf(stderr, "  - %s\n", item)
+			}
+		}
+		return 1
+	}
 	if asJSON {
-		_ = writeIndentedJSON(stdout, map[string]any{
-			"ok":    false,
-			"error": err.Error(),
+		_ = toolio.WriteIndentedJSON(stdout, map[string]any{
+			"ok":            true,
+			"version":       ver.String(),
+			"checked_files": checkedFiles,
 		})
 	} else {
-		fmt.Fprintf(stderr, "error: %s\n", err.Error())
+		fmt.Fprintf(stdout, "OK: all %d managed files match version %s\n", len(checkedFiles), ver.String())
 	}
-	return 1
+	return 0
+}
+
+func runExtractNotesMode(resolvedRepo, extractNotesVer string, asJSON bool, stdout, stderr io.Writer) int {
+	notes, err := ExtractReleaseNotes(resolvedRepo, extractNotesVer)
+	if err != nil {
+		return toolio.EmitError(stdout, stderr, asJSON, err)
+	}
+	if asJSON {
+		_ = toolio.WriteIndentedJSON(stdout, map[string]any{
+			"ok":      true,
+			"version": extractNotesVer,
+			"notes":   notes,
+		})
+	} else {
+		fmt.Fprintln(stdout, notes)
+	}
+	return 0
+}
+
+func runManifestHashMode(resolvedRepo string, asJSON bool, stdout, stderr io.Writer) int {
+	digest, managedFiles, err := ComputeCurrentManifestSHA256(resolvedRepo)
+	if err != nil {
+		return toolio.EmitError(stdout, stderr, asJSON, err)
+	}
+	if asJSON {
+		_ = toolio.WriteIndentedJSON(stdout, map[string]any{
+			"ok":                   true,
+			"bump_manifest_sha256": digest,
+			"managed_files":        managedFiles,
+		})
+	} else {
+		fmt.Fprintln(stdout, digest)
+	}
+	return 0
+}
+
+func runVerifyManifestHashMode(resolvedRepo, verifyManifestHash string, asJSON bool, stdout, stderr io.Writer) int {
+	actual, managedFiles, matched, err := VerifyManifestSHA256(resolvedRepo, verifyManifestHash)
+	if err != nil {
+		return toolio.EmitError(stdout, stderr, asJSON, err)
+	}
+	if !matched {
+		mismatchMsg := fmt.Sprintf("manifest SHA-256 mismatch: expected %s, got %s", verifyManifestHash, actual)
+		if asJSON {
+			_ = toolio.WriteIndentedJSON(stdout, map[string]any{
+				"ok":                   false,
+				"error":                mismatchMsg,
+				"expected_sha256":      verifyManifestHash,
+				"actual_sha256":        actual,
+				"bump_manifest_sha256": actual,
+				"managed_files":        managedFiles,
+			})
+		} else {
+			fmt.Fprintf(stderr, "error: %s\n", mismatchMsg)
+		}
+		return 1
+	}
+	if asJSON {
+		_ = toolio.WriteIndentedJSON(stdout, map[string]any{
+			"ok":                   true,
+			"bump_manifest_sha256": actual,
+			"managed_files":        managedFiles,
+		})
+	} else {
+		fmt.Fprintf(stdout, "OK: manifest SHA-256 verified (%s)\n", actual)
+	}
+	return 0
+}
+
+func runVerifyOnlyManagedDirtyMode(resolvedRepo string, asJSON bool, stdout, stderr io.Writer) int {
+	dirtyFiles, managedFiles, unexpectedFiles, err := VerifyOnlyManagedDirty(context.Background(), resolvedRepo)
+	if err != nil {
+		return toolio.EmitError(stdout, stderr, asJSON, err)
+	}
+	if len(unexpectedFiles) > 0 {
+		safeUnexpected := make([]string, len(unexpectedFiles))
+		for i, p := range unexpectedFiles {
+			safeUnexpected[i] = gitutil.SanitizeGitErrText(p)
+		}
+		msg := fmt.Sprintf("unexpected dirty/untracked file(s) outside managed set: %s", strings.Join(safeUnexpected, ", "))
+		if asJSON {
+			_ = toolio.WriteIndentedJSON(stdout, map[string]any{
+				"ok":               false,
+				"error":            msg,
+				"unexpected_files": unexpectedFiles,
+				"dirty_files":      dirtyFiles,
+				"managed_files":    managedFiles,
+			})
+		} else {
+			fmt.Fprintf(stderr, "error: %s\n", msg)
+		}
+		return 1
+	}
+	if asJSON {
+		_ = toolio.WriteIndentedJSON(stdout, map[string]any{
+			"ok":            true,
+			"dirty_files":   dirtyFiles,
+			"managed_files": managedFiles,
+		})
+	} else {
+		fmt.Fprintf(stdout, "OK: %d dirty file(s), all within %d managed files\n", len(dirtyFiles), len(managedFiles))
+	}
+	return 0
+}
+
+func runListManagedFilesMode(resolvedRepo string, asJSON bool, stdout, stderr io.Writer) int {
+	managedFiles, err := ListManagedFiles(resolvedRepo)
+	if err != nil {
+		return toolio.EmitError(stdout, stderr, asJSON, err)
+	}
+	if asJSON {
+		_ = toolio.WriteIndentedJSON(stdout, map[string]any{
+			"ok":            true,
+			"managed_files": managedFiles,
+		})
+	} else {
+		for _, rel := range managedFiles {
+			fmt.Fprintln(stdout, rel)
+		}
+	}
+	return 0
+}
+
+func runBumpMode(resolvedRepo string, opts BumpOptions, versionFlagSeen, asJSON bool, stdout, stderr io.Writer) int {
+	if versionFlagSeen && opts.ExplicitVersion == "" {
+		return toolio.EmitError(stdout, stderr, asJSON, errors.New("invalid SemVer \"\": expected strict MAJOR.MINOR.PATCH without leading zeros"))
+	}
+
+	res, err := BumpVersion(resolvedRepo, opts)
+	if err != nil {
+		return toolio.EmitError(stdout, stderr, asJSON, err)
+	}
+
+	if asJSON {
+		if err := toolio.WriteIndentedJSON(stdout, res); err != nil {
+			fmt.Fprintf(stderr, "error: failed to serialize JSON output: %v\n", err)
+			return 1
+		}
+	} else {
+		modeLabel := ""
+		if res.DryRun {
+			modeLabel = " (dry-run)"
+		}
+		fmt.Fprintf(stdout, "Bumped version %s -> %s%s\n", res.OldVersion, res.NewVersion, modeLabel)
+		for _, rel := range res.UpdatedFiles {
+			fmt.Fprintf(stdout, "  - %s\n", rel)
+		}
+	}
+	return 0
+}
+
+func resolveActiveMode(seen map[string]bool, checkMode, manifestHashMode, verifyOnlyManagedDirty, listManagedFilesMode, allowEmptyChangelog, dryRun bool) (string, error) {
+	var activeModes []string
+	if seen["bump"] {
+		activeModes = append(activeModes, "--bump")
+	}
+	if seen["version"] {
+		activeModes = append(activeModes, "--version")
+	}
+	if checkMode {
+		activeModes = append(activeModes, "--check")
+	}
+	if seen["extract-notes"] {
+		activeModes = append(activeModes, "--extract-notes")
+	}
+	if manifestHashMode {
+		activeModes = append(activeModes, "--manifest-hash")
+	}
+	if seen["verify-manifest-hash"] {
+		activeModes = append(activeModes, "--verify-manifest-hash")
+	}
+	if verifyOnlyManagedDirty {
+		activeModes = append(activeModes, "--verify-only-managed-dirty")
+	}
+	if listManagedFilesMode {
+		activeModes = append(activeModes, "--list-managed-files")
+	}
+	if len(activeModes) == 0 {
+		return "", errors.New("one of --bump, --version, --check, --extract-notes, --manifest-hash, --verify-manifest-hash, --verify-only-managed-dirty, or --list-managed-files is required")
+	}
+	if len(activeModes) > 1 {
+		sort.Strings(activeModes)
+		return "", fmt.Errorf("mutually exclusive flags cannot be combined: %s", strings.Join(activeModes, ", "))
+	}
+
+	activeMode := activeModes[0]
+	if activeMode != "--bump" && activeMode != "--version" {
+		var disallowed []string
+		if seen["date"] {
+			disallowed = append(disallowed, "--date")
+		}
+		if allowEmptyChangelog {
+			disallowed = append(disallowed, "--allow-empty-changelog")
+		}
+		if dryRun {
+			disallowed = append(disallowed, "--dry-run")
+		}
+		if len(disallowed) > 0 {
+			verb := "is"
+			if len(disallowed) > 1 {
+				verb = "are"
+			}
+			return "", fmt.Errorf("bump-only flag(s) %s %s not allowed with %s", strings.Join(disallowed, ", "), verb, activeMode)
+		}
+	}
+	return activeMode, nil
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -1751,276 +1967,53 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-
 	if fs.NArg() > 0 {
-		return emitError(stdout, stderr, asJSON, fmt.Errorf("unexpected positional argument(s): %s", strings.Join(fs.Args(), " ")))
+		return toolio.EmitError(stdout, stderr, asJSON, fmt.Errorf("unexpected positional argument(s): %s", strings.Join(fs.Args(), " ")))
 	}
 
 	seen := make(map[string]bool)
-	fs.Visit(func(f *flag.Flag) {
-		seen[f.Name] = true
-	})
+	fs.Visit(func(f *flag.Flag) { seen[f.Name] = true })
 
-	// Validate exactly one mode is selected.
-	var activeModes []string
-	if seen["bump"] {
-		activeModes = append(activeModes, "--bump")
+	activeMode, err := resolveActiveMode(seen, checkMode, manifestHashMode, verifyOnlyManagedDirty, listManagedFilesMode, allowEmptyChangelog, dryRun)
+	if err != nil {
+		return toolio.EmitError(stdout, stderr, asJSON, err)
 	}
-	if seen["version"] {
-		activeModes = append(activeModes, "--version")
+	if seen["bump"] && bumpPart != "patch" && bumpPart != "minor" && bumpPart != "major" {
+		return toolio.EmitError(stdout, stderr, asJSON, fmt.Errorf("invalid --bump value %q: expected patch, minor, or major", bumpPart))
 	}
-	if checkMode {
-		activeModes = append(activeModes, "--check")
-	}
-	if seen["extract-notes"] {
-		activeModes = append(activeModes, "--extract-notes")
-	}
-	if manifestHashMode {
-		activeModes = append(activeModes, "--manifest-hash")
-	}
-	if seen["verify-manifest-hash"] {
-		activeModes = append(activeModes, "--verify-manifest-hash")
-	}
-	if verifyOnlyManagedDirty {
-		activeModes = append(activeModes, "--verify-only-managed-dirty")
-	}
-	if listManagedFilesMode {
-		activeModes = append(activeModes, "--list-managed-files")
-	}
-	if len(activeModes) == 0 {
-		return emitError(stdout, stderr, asJSON, errors.New("one of --bump, --version, --check, --extract-notes, --manifest-hash, --verify-manifest-hash, --verify-only-managed-dirty, or --list-managed-files is required"))
-	}
-	if len(activeModes) > 1 {
-		sort.Strings(activeModes)
-		return emitError(stdout, stderr, asJSON, fmt.Errorf("mutually exclusive flags cannot be combined: %s", strings.Join(activeModes, ", ")))
-	}
-
-	// Reject bump-only flags when paired with non-bump modes.
-	activeMode := activeModes[0]
-	if activeMode != "--bump" && activeMode != "--version" {
-		var disallowed []string
-		if seen["date"] {
-			disallowed = append(disallowed, "--date")
-		}
-		if allowEmptyChangelog {
-			disallowed = append(disallowed, "--allow-empty-changelog")
-		}
-		if dryRun {
-			disallowed = append(disallowed, "--dry-run")
-		}
-		if len(disallowed) > 0 {
-			verb := "is"
-			if len(disallowed) > 1 {
-				verb = "are"
-			}
-			return emitError(stdout, stderr, asJSON, fmt.Errorf("bump-only flag(s) %s %s not allowed with %s", strings.Join(disallowed, ", "), verb, activeMode))
-		}
-	}
-
-	if seen["bump"] {
-		switch bumpPart {
-		case "patch", "minor", "major":
-		default:
-			return emitError(stdout, stderr, asJSON, fmt.Errorf("invalid --bump value %q: expected patch, minor, or major", bumpPart))
-		}
-	}
-
 	if seen["date"] && releaseDate == "" {
-		return emitError(stdout, stderr, asJSON, errors.New("invalid date \"\": expected YYYY-MM-DD"))
+		return toolio.EmitError(stdout, stderr, asJSON, errors.New("invalid date \"\": expected YYYY-MM-DD"))
 	}
 
 	resolvedRepo, err := fsutil.ResolveDirStrictCycles(repoPath)
 	if err != nil {
-		return emitError(stdout, stderr, asJSON, fmt.Errorf("invalid repository root %q: %w", repoPath, err))
+		return toolio.EmitError(stdout, stderr, asJSON, fmt.Errorf("invalid repository root %q: %w", repoPath, err))
 	}
 	repoInfo, err := os.Stat(resolvedRepo)
 	if err != nil || !repoInfo.IsDir() {
-		return emitError(stdout, stderr, asJSON, fmt.Errorf("repository root is not a directory: %q", repoPath))
+		return toolio.EmitError(stdout, stderr, asJSON, fmt.Errorf("repository root is not a directory: %q", repoPath))
 	}
 
-	if checkMode {
-		ver, checkedFiles, mismatches, err := checkVersionsWithFiles(resolvedRepo)
-		if err != nil {
-			return emitError(stdout, stderr, asJSON, err)
-		}
-		if len(mismatches) > 0 {
-			if asJSON {
-				_ = writeIndentedJSON(stdout, map[string]any{
-					"ok":            false,
-					"version":       ver.String(),
-					"checked_files": checkedFiles,
-					"mismatches":    mismatches,
-				})
-			} else {
-				fmt.Fprintf(stderr, "Version drift detected (%s = %s):\n", versionGoRel, ver.String())
-				for _, item := range mismatches {
-					fmt.Fprintf(stderr, "  - %s\n", item)
-				}
-			}
-			return 1
-		}
-		if asJSON {
-			_ = writeIndentedJSON(stdout, map[string]any{
-				"ok":            true,
-				"version":       ver.String(),
-				"checked_files": checkedFiles,
-			})
-		} else {
-			fmt.Fprintf(stdout, "OK: all %d managed files match version %s\n", len(checkedFiles), ver.String())
-		}
-		return 0
+	switch activeMode {
+	case "--check":
+		return runCheckMode(resolvedRepo, asJSON, stdout, stderr)
+	case "--extract-notes":
+		return runExtractNotesMode(resolvedRepo, extractNotesVer, asJSON, stdout, stderr)
+	case "--manifest-hash":
+		return runManifestHashMode(resolvedRepo, asJSON, stdout, stderr)
+	case "--verify-manifest-hash":
+		return runVerifyManifestHashMode(resolvedRepo, verifyManifestHash, asJSON, stdout, stderr)
+	case "--verify-only-managed-dirty":
+		return runVerifyOnlyManagedDirtyMode(resolvedRepo, asJSON, stdout, stderr)
+	case "--list-managed-files":
+		return runListManagedFilesMode(resolvedRepo, asJSON, stdout, stderr)
+	default:
+		return runBumpMode(resolvedRepo, BumpOptions{
+			BumpPart:            bumpPart,
+			ExplicitVersion:     explicitVersion,
+			ReleaseDate:         releaseDate,
+			AllowEmptyChangelog: allowEmptyChangelog,
+			DryRun:              dryRun,
+		}, seen["version"], asJSON, stdout, stderr)
 	}
-
-	if seen["extract-notes"] {
-		notes, err := ExtractReleaseNotes(resolvedRepo, extractNotesVer)
-		if err != nil {
-			return emitError(stdout, stderr, asJSON, err)
-		}
-		if asJSON {
-			_ = writeIndentedJSON(stdout, map[string]any{
-				"ok":      true,
-				"version": extractNotesVer,
-				"notes":   notes,
-			})
-		} else {
-			fmt.Fprintln(stdout, notes)
-		}
-		return 0
-	}
-
-	if manifestHashMode {
-		digest, managedFiles, err := ComputeCurrentManifestSHA256(resolvedRepo)
-		if err != nil {
-			return emitError(stdout, stderr, asJSON, err)
-		}
-		if asJSON {
-			_ = writeIndentedJSON(stdout, map[string]any{
-				"ok":                   true,
-				"bump_manifest_sha256": digest,
-				"managed_files":        managedFiles,
-			})
-		} else {
-			fmt.Fprintln(stdout, digest)
-		}
-		return 0
-	}
-
-	if seen["verify-manifest-hash"] {
-		actual, managedFiles, matched, err := VerifyManifestSHA256(resolvedRepo, verifyManifestHash)
-		if err != nil {
-			return emitError(stdout, stderr, asJSON, err)
-		}
-		if !matched {
-			mismatchMsg := fmt.Sprintf("manifest SHA-256 mismatch: expected %s, got %s", verifyManifestHash, actual)
-			if asJSON {
-				_ = writeIndentedJSON(stdout, map[string]any{
-					"ok":                   false,
-					"error":                mismatchMsg,
-					"expected_sha256":      verifyManifestHash,
-					"actual_sha256":        actual,
-					"bump_manifest_sha256": actual,
-					"managed_files":        managedFiles,
-				})
-			} else {
-				fmt.Fprintf(stderr, "error: %s\n", mismatchMsg)
-			}
-			return 1
-		}
-		if asJSON {
-			_ = writeIndentedJSON(stdout, map[string]any{
-				"ok":                   true,
-				"bump_manifest_sha256": actual,
-				"managed_files":        managedFiles,
-			})
-		} else {
-			fmt.Fprintf(stdout, "OK: manifest SHA-256 verified (%s)\n", actual)
-		}
-		return 0
-	}
-
-	if verifyOnlyManagedDirty {
-		dirtyFiles, managedFiles, unexpectedFiles, err := VerifyOnlyManagedDirty(context.Background(), resolvedRepo)
-		if err != nil {
-			return emitError(stdout, stderr, asJSON, err)
-		}
-		if len(unexpectedFiles) > 0 {
-			safeUnexpected := make([]string, len(unexpectedFiles))
-			for i, p := range unexpectedFiles {
-				safeUnexpected[i] = gitutil.SanitizeGitErrText(p)
-			}
-			msg := fmt.Sprintf("unexpected dirty/untracked file(s) outside managed set: %s", strings.Join(safeUnexpected, ", "))
-			if asJSON {
-				_ = writeIndentedJSON(stdout, map[string]any{
-					"ok":               false,
-					"error":            msg,
-					"unexpected_files": unexpectedFiles,
-					"dirty_files":      dirtyFiles,
-					"managed_files":    managedFiles,
-				})
-			} else {
-				fmt.Fprintf(stderr, "error: %s\n", msg)
-			}
-			return 1
-		}
-		if asJSON {
-			_ = writeIndentedJSON(stdout, map[string]any{
-				"ok":            true,
-				"dirty_files":   dirtyFiles,
-				"managed_files": managedFiles,
-			})
-		} else {
-			fmt.Fprintf(stdout, "OK: %d dirty file(s), all within %d managed files\n", len(dirtyFiles), len(managedFiles))
-		}
-		return 0
-	}
-
-	if listManagedFilesMode {
-		managedFiles, err := ListManagedFiles(resolvedRepo)
-		if err != nil {
-			return emitError(stdout, stderr, asJSON, err)
-		}
-		if asJSON {
-			_ = writeIndentedJSON(stdout, map[string]any{
-				"ok":            true,
-				"managed_files": managedFiles,
-			})
-		} else {
-			for _, rel := range managedFiles {
-				fmt.Fprintln(stdout, rel)
-			}
-		}
-		return 0
-	}
-
-	if seen["version"] && explicitVersion == "" {
-		return emitError(stdout, stderr, asJSON, errors.New("invalid SemVer \"\": expected strict MAJOR.MINOR.PATCH without leading zeros"))
-	}
-
-	res, err := BumpVersion(resolvedRepo, BumpOptions{
-		BumpPart:            bumpPart,
-		ExplicitVersion:     explicitVersion,
-		ReleaseDate:         releaseDate,
-		AllowEmptyChangelog: allowEmptyChangelog,
-		DryRun:              dryRun,
-	})
-	if err != nil {
-		return emitError(stdout, stderr, asJSON, err)
-	}
-
-	if asJSON {
-		if err := writeIndentedJSON(stdout, res); err != nil {
-			fmt.Fprintf(stderr, "error: failed to serialize JSON output: %v\n", err)
-			return 1
-		}
-	} else {
-		modeLabel := ""
-		if res.DryRun {
-			modeLabel = " (dry-run)"
-		}
-		fmt.Fprintf(stdout, "Bumped version %s -> %s%s\n", res.OldVersion, res.NewVersion, modeLabel)
-		for _, rel := range res.UpdatedFiles {
-			fmt.Fprintf(stdout, "  - %s\n", rel)
-		}
-	}
-	return 0
 }

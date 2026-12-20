@@ -1,8 +1,6 @@
 package main
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,6 +23,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
+	"github.com/mitchell-abbott/stewardkit/tools/internal/toolio"
 )
 
 const (
@@ -54,8 +53,8 @@ var (
 	headingLineRE              = regexp.MustCompile(`^(#{1,6})\s+(.+?)\s*$`)
 	mdFenceRE                  = regexp.MustCompile("^\\s*(`{3,}|~{3,})")
 	codeSpanRE                 = regexp.MustCompile("`([^`\\r\\n]+)`")
-	stewardkitCmdGroupRE       = regexp.MustCompile(`\bstewardkit\s+([a-z][a-z0-9-]*(?:\s+[a-z][a-z0-9-]*)*)\s*(?:\{([^}\r\n]+)\}|\[([^\]\r\n]*\|[^\]\r\n]*)\])`)
-	stewardkitCmdPlainRE       = regexp.MustCompile(`\bstewardkit\s+([a-z][a-z0-9-]*(?:\s+[a-z][a-z0-9-]*)*)`)
+	stewardkitCmdGroupRE       = regexp.MustCompile(`\bstewardkit[ \t]+([a-z][a-z0-9-]*(?:[ \t]+[a-z][a-z0-9-]*){0,3})[ \t]*(?:\{([^}\r\n]+)\}|\[([^\]\r\n]*\|[^\]\r\n]*)\])`)
+	stewardkitCmdPlainRE       = regexp.MustCompile(`\bstewardkit[ \t]+([a-z][a-z0-9-]*(?:[ \t]+[a-z][a-z0-9-]*){0,3})`)
 	headingStewardkitSectionRE = regexp.MustCompile(`\[stewardkit(?:\.([a-z][a-z0-9_]*))?\]`)
 	tomlSectionHeaderRE        = regexp.MustCompile(`^\s*\[stewardkit(?:\.([a-z][a-z0-9_]*))?\]\s*(?:#.*)?$`)
 	tomlKeyAssignRE            = regexp.MustCompile(`^\s*#?\s*([a-z][a-z0-9_]*)\s*=`)
@@ -118,13 +117,21 @@ func (r *repoReader) readFile(relPath string) (string, error) {
 	return content, nil
 }
 
-func (r *repoReader) checkedFilesSorted() []string {
-	out := make([]string, 0, len(r.checked))
-	for p := range r.checked {
-		out = append(out, p)
+func (r *repoReader) readFileOrViolation(checkName, relPath string, violations *[]Violation) (string, bool) {
+	content, err := r.readFile(relPath)
+	if err != nil {
+		*violations = append(*violations, Violation{
+			Check:   checkName,
+			File:    relPath,
+			Message: fmt.Sprintf("unable to read %s: %v", relPath, err),
+		})
+		return "", false
 	}
-	sort.Strings(out)
-	return out
+	return content, true
+}
+
+func (r *repoReader) checkedFilesSorted() []string {
+	return sortedKeys(r.checked)
 }
 
 // listStewardSkillDocs enumerates `skills/steward-*/SKILL.md` strictly inside
@@ -331,14 +338,7 @@ func runCLICommandsCheck(reader *repoReader) CheckSummary {
 	violations := make([]Violation, 0)
 	checked := len(allPaths) + len(topGroups)
 
-	cfgDoc, cfgErr := reader.readFile(fileConfigDoc)
-	if cfgErr != nil {
-		violations = append(violations, Violation{
-			Check:   checkCLICommands,
-			File:    fileConfigDoc,
-			Message: fmt.Sprintf("unable to read %s: %v", fileConfigDoc, cfgErr),
-		})
-	} else {
+	if cfgDoc, ok := reader.readFileOrViolation(checkCLICommands, fileConfigDoc, &violations); ok {
 		documented := extractDocumentedCommands(cfgDoc)
 		for _, cmdPath := range allPaths {
 			if !documented[cmdPath] {
@@ -352,14 +352,7 @@ func runCLICommandsCheck(reader *repoReader) CheckSummary {
 		}
 	}
 
-	initSkill, initErr := reader.readFile(fileStewardInitSkill)
-	if initErr != nil {
-		violations = append(violations, Violation{
-			Check:   checkCLICommands,
-			File:    fileStewardInitSkill,
-			Message: fmt.Sprintf("unable to read %s: %v", fileStewardInitSkill, initErr),
-		})
-	} else {
+	if initSkill, ok := reader.readFileOrViolation(checkCLICommands, fileStewardInitSkill, &violations); ok {
 		referenced := extractReferencedTopCommands(initSkill)
 		for _, grp := range topGroups {
 			if !referenced[grp] {
@@ -587,13 +580,7 @@ func extractDocumentedConfigKeys(docText string) (sectionedKeys map[string]bool,
 }
 
 func configKeyDocumented(key string, sectionedKeys, bareCodeKeys map[string]bool) bool {
-	if sectionedKeys[key] {
-		return true
-	}
-	if !strings.Contains(key, ".") && bareCodeKeys[key] {
-		return true
-	}
-	return false
+	return sectionedKeys[key] || (!strings.Contains(key, ".") && bareCodeKeys[key])
 }
 
 func runConfigSchemaCheck(reader *repoReader) CheckSummary {
@@ -611,14 +598,7 @@ func runConfigSchemaCheck(reader *repoReader) CheckSummary {
 
 	checked := len(schemaKeys) + 2*len(localKeys)
 
-	cfgDoc, cfgErr := reader.readFile(fileConfigDoc)
-	if cfgErr != nil {
-		violations = append(violations, Violation{
-			Check:   checkConfigSchema,
-			File:    fileConfigDoc,
-			Message: fmt.Sprintf("unable to read %s: %v", fileConfigDoc, cfgErr),
-		})
-	} else {
+	if cfgDoc, ok := reader.readFileOrViolation(checkConfigSchema, fileConfigDoc, &violations); ok {
 		secKeys, bareKeys := extractDocumentedConfigKeys(cfgDoc)
 		for _, key := range schemaKeys {
 			if !configKeyDocumented(key, secKeys, bareKeys) {
@@ -665,14 +645,7 @@ func runConfigSchemaCheck(reader *repoReader) CheckSummary {
 		}
 	}
 
-	initSkill, initErr := reader.readFile(fileStewardInitSkill)
-	if initErr != nil {
-		violations = append(violations, Violation{
-			Check:   checkConfigSchema,
-			File:    fileStewardInitSkill,
-			Message: fmt.Sprintf("unable to read %s: %v", fileStewardInitSkill, initErr),
-		})
-	} else {
+	if initSkill, ok := reader.readFileOrViolation(checkConfigSchema, fileStewardInitSkill, &violations); ok {
 		initSecKeys, initBareKeys := extractDocumentedConfigKeys(initSkill)
 		for _, key := range localKeys {
 			if !configKeyDocumented(key, initSecKeys, initBareKeys) {
@@ -735,10 +708,7 @@ func isIdentByte(b byte) bool {
 }
 
 func docMentionsHarness(docText string, codeSpans map[string]bool, spec harnesses.Spec) bool {
-	if codeSpans[spec.ID] {
-		return true
-	}
-	return containsWordBounded(docText, spec.DisplayName)
+	return codeSpans[spec.ID] || containsWordBounded(docText, spec.DisplayName)
 }
 
 func runHarnessesAndBlueprintsCheck(reader *repoReader) CheckSummary {
@@ -749,14 +719,7 @@ func runHarnessesAndBlueprintsCheck(reader *repoReader) CheckSummary {
 	violations := make([]Violation, 0)
 	checked := 2*len(specs) + 2*len(domains)
 
-	readme, readmeErr := reader.readFile(fileREADME)
-	if readmeErr != nil {
-		violations = append(violations, Violation{
-			Check:   checkHarnessesBlueprints,
-			File:    fileREADME,
-			Message: fmt.Sprintf("unable to read %s: %v", fileREADME, readmeErr),
-		})
-	} else {
+	if readme, ok := reader.readFileOrViolation(checkHarnessesBlueprints, fileREADME, &violations); ok {
 		readmeSpans := extractCodeSpanSet(readme)
 		for _, spec := range specs {
 			if !docMentionsHarness(readme, readmeSpans, spec) {
@@ -770,14 +733,7 @@ func runHarnessesAndBlueprintsCheck(reader *repoReader) CheckSummary {
 		}
 	}
 
-	howItWorks, howErr := reader.readFile(fileHowItWorksDoc)
-	if howErr != nil {
-		violations = append(violations, Violation{
-			Check:   checkHarnessesBlueprints,
-			File:    fileHowItWorksDoc,
-			Message: fmt.Sprintf("unable to read %s: %v", fileHowItWorksDoc, howErr),
-		})
-	} else {
+	if howItWorks, ok := reader.readFileOrViolation(checkHarnessesBlueprints, fileHowItWorksDoc, &violations); ok {
 		howSpans := extractCodeSpanSet(howItWorks)
 		for _, spec := range specs {
 			if !docMentionsHarness(howItWorks, howSpans, spec) {
@@ -801,14 +757,7 @@ func runHarnessesAndBlueprintsCheck(reader *repoReader) CheckSummary {
 		}
 	}
 
-	cfgDoc, cfgErr := reader.readFile(fileConfigDoc)
-	if cfgErr != nil {
-		violations = append(violations, Violation{
-			Check:   checkHarnessesBlueprints,
-			File:    fileConfigDoc,
-			Message: fmt.Sprintf("unable to read %s: %v", fileConfigDoc, cfgErr),
-		})
-	} else {
+	if cfgDoc, ok := reader.readFileOrViolation(checkHarnessesBlueprints, fileConfigDoc, &violations); ok {
 		cfgSpans := extractCodeSpanSet(cfgDoc)
 		for _, dom := range domains {
 			if !cfgSpans[dom] {
@@ -942,23 +891,15 @@ func parsePRTargetPaths(src string) (prTargetASTPaths, error) {
 }
 
 func sectionMentionsPath(section string, codeSpans map[string]bool, p string) bool {
-	if codeSpans[p] {
-		return true
-	}
-	return containsWordBounded(section, p)
+	return codeSpans[p] || containsWordBounded(section, p)
 }
 
 func runPRTargetRulesCheck(reader *repoReader) CheckSummary {
 	violations := make([]Violation, 0)
 	checked := 0
 
-	goSrc, goErr := reader.readFile(fileCheckPRTargetGo)
-	if goErr != nil {
-		violations = append(violations, Violation{
-			Check:   checkPRTargetRules,
-			File:    fileCheckPRTargetGo,
-			Message: fmt.Sprintf("unable to read %s: %v", fileCheckPRTargetGo, goErr),
-		})
+	goSrc, ok := reader.readFileOrViolation(checkPRTargetRules, fileCheckPRTargetGo, &violations)
+	if !ok {
 		return CheckSummary{Name: checkPRTargetRules, OK: false, Checked: 0, Violations: violations}
 	}
 
@@ -993,13 +934,8 @@ func runPRTargetRulesCheck(reader *repoReader) CheckSummary {
 		}
 	}
 
-	agentsDoc, agentsErr := reader.readFile(fileAgentsMD)
-	if agentsErr != nil {
-		violations = append(violations, Violation{
-			Check:   checkPRTargetRules,
-			File:    fileAgentsMD,
-			Message: fmt.Sprintf("unable to read %s: %v", fileAgentsMD, agentsErr),
-		})
+	agentsDoc, ok := reader.readFileOrViolation(checkPRTargetRules, fileAgentsMD, &violations)
+	if !ok {
 		return CheckSummary{Name: checkPRTargetRules, OK: false, Checked: 0, Violations: violations}
 	}
 
@@ -1102,13 +1038,8 @@ func runLegacyPythonDriftCheck(reader *repoReader) CheckSummary {
 		if strings.EqualFold(relPath, "CHANGELOG.md") {
 			continue
 		}
-		content, err := reader.readFile(relPath)
-		if err != nil {
-			violations = append(violations, Violation{
-				Check:   checkNoLegacyPythonDrift,
-				File:    relPath,
-				Message: fmt.Sprintf("unable to read %s: %v", relPath, err),
-			})
+		content, ok := reader.readFileOrViolation(checkNoLegacyPythonDrift, relPath, &violations)
+		if !ok {
 			continue
 		}
 		checked++
@@ -1212,30 +1143,6 @@ func sortedKeys(m map[string]bool) []string {
 	return out
 }
 
-func writeIndentedJSON(w io.Writer, v any) error {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(v); err != nil {
-		return err
-	}
-	_, err := w.Write(buf.Bytes())
-	return err
-}
-
-func emitError(stdout, stderr io.Writer, asJSON bool, err error) int {
-	if asJSON {
-		_ = writeIndentedJSON(stdout, map[string]any{
-			"ok":    false,
-			"error": err.Error(),
-		})
-	} else {
-		fmt.Fprintf(stderr, "error: %s\n", err.Error())
-	}
-	return 1
-}
-
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("check-docs-parity", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -1260,11 +1167,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	report, err := CheckDocsParity(repoPath)
 	if err != nil {
-		return emitError(stdout, stderr, asJSON, err)
+		return toolio.EmitError(stdout, stderr, asJSON, err)
 	}
 
 	if asJSON {
-		if err := writeIndentedJSON(stdout, report); err != nil {
+		if err := toolio.WriteIndentedJSON(stdout, report); err != nil {
 			fmt.Fprintf(stderr, "error: failed to serialize JSON output: %v\n", err)
 			return 1
 		}

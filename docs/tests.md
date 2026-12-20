@@ -150,7 +150,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 ### internal/cli/wave1_contracts_test.go
 
-- `TestRepoGitHubWorkflowsSecurityContract`: Enforces supply-chain and expression-injection hardening across all repository GitHub Actions workflows (least-privilege top-level permissions, full commit-SHA pinning with version comments matching `scaffoldci.PinnedCheckoutAction`, `persist-credentials: false`, explicit `base.sha` checkout on PR target-branch checks, `cache: false` on privileged release setup-go steps, per-job `timeout-minutes`, and forbidding direct event or input expression interpolation inside `run:` blocks).
+- `TestRepoGitHubWorkflowsSecurityContract`: Enforces supply-chain, expression-injection, and required CI/release gate-snippet hardening across all repository GitHub Actions workflows (`ci.yml`, `release.yml`, and `pr-target-branch.yml`—including least-privilege top-level permissions, full commit-SHA pinning with version comments matching `scaffoldci.PinnedCheckoutAction`, `persist-credentials: false`, explicit `base.sha` checkout on PR target-branch checks, `cache: false` on privileged release setup-go steps, per-job `timeout-minutes`, and forbidding direct event or input expression interpolation inside `run:` blocks).
 - `TestGoModMinimalDependencyContract`: Enforces StewardKit's minimal owner-vetted direct dependency surface in `go.mod`, permitting only `github.com/pelletier/go-toml/v2`, `github.com/spf13/cobra`, `github.com/spf13/pflag`, and `mvdan.cc/sh/v3` as direct `require` entries.
 - `TestAllCLISubcommandsErrorEnvelopeAndExitCodes`: Recursively walks the Cobra command tree to verify that every concrete subcommand rejects unknown flags with a usage error exit status and every `--json` subcommand emits a single-object `{"ok":false,"error":"..."}` JSON error envelope on operational failures.
 - `TestLiveRepoSpecialistsValidAndFresh`: Runs `skills.ValidateTailoredStoreBatch` over the repository's committed `.stewardkit/specialists` store to confirm every committed team specialist passes batch validation and carries fresh version and fingerprint metadata without `stale_version` or `stale_fingerprint` drift.
@@ -766,6 +766,10 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestInvalidCLIAndJSONInputsExitCleanly`: Verifies fail-closed error handling on invalid CLI flags and malformed JSON inputs.
 - `TestRequireChangelogGateAndRecommendedFields`: Verifies `--require-changelog` enforcement on `release/next` PRs touching releasable files, pass-through when `CHANGELOG.md` is updated or case-insensitive `skip-changelog` is applied, non-bypass by `allow-release` on releasable changes, human stderr remediation output, and accurate `recommended_base` and `required_labels` fields across blocked and allowed cases.
 - `TestFromGitDiffLocalClassifierAndPolicyEvaluation`: Verifies `--from-git-diff` standalone local branch classification and combined policy evaluation across releasable, non-releasable, and cross-boundary renamed diffs, fail-closed rejection of invalid git refs, `--require-changelog` / `skip-changelog` interaction, and NUL-delimited `git diff --name-status -z` parsing edge cases.
+
+### tools/internal/toolio/toolio_test.go
+
+- `TestToolIOWriteIndentedJSONAndEmitError`: Verifies `WriteIndentedJSON` HTML-unescaped indented JSON encoding and `EmitError` JSON, write-fallback, and stderr text error reporting modes.
 
 ### tools/render-manifests/manifests_test.go
 

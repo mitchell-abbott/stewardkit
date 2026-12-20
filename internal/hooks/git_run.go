@@ -112,16 +112,75 @@ func resolveExplicitBaseRef(opts GitHookOptions) (string, error) {
 	if err := gitutil.ValidateGitRef(raw); err != nil {
 		return "", wrapHooksError(err, "invalid base ref %q: %s", prescreens.RedactSecretsInText(raw), prescreens.RedactSecretsInText(err.Error()))
 	}
-	if strings.EqualFold(raw, "HEAD") || raw == "@" {
-		return "", newHooksError("base ref %q cannot be self-referential (HEAD or @)", prescreens.RedactSecretsInText(raw))
+	if strings.EqualFold(raw, "HEAD") || strings.HasPrefix(raw, "@") ||
+		strings.ContainsAny(raw, "~^:") || strings.Contains(raw, "@{") || strings.Contains(raw, "..") {
+		return "", newHooksError("base ref %q must be a branch ref (revspecs and HEAD/@ aliases are not allowed)", prescreens.RedactSecretsInText(raw))
+	}
+	if oidHexRE.MatchString(raw) {
+		return "", newHooksError("base ref %q must be a branch ref, not a raw commit OID", prescreens.RedactSecretsInText(raw))
 	}
 	return raw, nil
 }
 
-func resolveEffectiveDefaultBranch(ctx context.Context, gitTop string, cfg *config.Config, explicitBase string) string {
-	if b := strings.TrimSpace(explicitBase); b != "" {
+func branchNamesEqual(a, b string, caseInsensitive bool) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if caseInsensitive {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func bareBranchNameFromRef(ref string) string {
+	if b, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
 		return b
 	}
+	if rem, ok := strings.CutPrefix(ref, "refs/remotes/"); ok {
+		if _, b, hasSlash := strings.Cut(rem, "/"); hasSlash {
+			return b
+		}
+	}
+	return ref
+}
+
+func validateExplicitBaseBranch(ctx context.Context, gitTop, explicitBase string, caseInsensitive bool) (string, error) {
+	symRes, symErr := gitutil.RunGit(ctx, gitTop, "rev-parse", "--symbolic-full-name", "--verify", "--quiet", explicitBase)
+	symFull := strings.TrimSpace(symRes.Stdout)
+	if symErr != nil || symFull == "" {
+		return "", newHooksError("unable to resolve base ref %q to a branch ref", prescreens.RedactSecretsInText(explicitBase))
+	}
+	if !strings.HasPrefix(symFull, "refs/heads/") && !strings.HasPrefix(symFull, "refs/remotes/") {
+		return "", newHooksError(
+			"base ref %q resolved to non-branch ref %q (expected refs/heads/* or refs/remotes/*)",
+			prescreens.RedactSecretsInText(explicitBase),
+			prescreens.RedactSecretsInText(symFull),
+		)
+	}
+	if commitRes, commitErr := gitutil.RunGit(ctx, gitTop, "rev-parse", "--verify", "--quiet", explicitBase+"^{commit}"); commitErr != nil {
+		return "", wrapHooksError(
+			commitErr,
+			"unable to resolve base ref %q: %s",
+			prescreens.RedactSecretsInText(explicitBase),
+			gitutil.FormatGitErrDetail(commitErr, commitRes.Stderr),
+		)
+	}
+	normBranch, normErr := gitutil.NormalizeBaseBranchName(ctx, gitTop, explicitBase)
+	if normErr != nil || normBranch == "" || strings.EqualFold(normBranch, "HEAD") {
+		return "", newHooksError("unable to normalize base branch ref %q", prescreens.RedactSecretsInText(explicitBase))
+	}
+	curBranch := currentBranchOrUnborn(ctx, gitTop)
+	if curBranch != "" && curBranch != "HEAD" && branchNamesEqual(normBranch, curBranch, caseInsensitive) {
+		return "", newHooksError(
+			"base ref %q resolves to current branch %q (self-referential base ref is not allowed)",
+			prescreens.RedactSecretsInText(explicitBase),
+			prescreens.RedactSecretsInText(curBranch),
+		)
+	}
+	return normBranch, nil
+}
+
+func resolveEffectiveDefaultBranch(ctx context.Context, gitTop string, cfg *config.Config) string {
 	if cfg != nil {
 		if b := strings.TrimSpace(cfg.Git.DefaultBranch); b != "" {
 			return b
@@ -872,25 +931,26 @@ func formatReceiptVerifyProblem(remoteRef string, vRes *sweepreceipt.VerifyResul
 	return fmt.Sprintf("%s: %s", redRef, detail)
 }
 
-func isSelfReferentialPrePushBase(baseRef string, u prePushUpdate) bool {
-	if baseRef == "" {
+func isSelfReferentialPrePushBase(normalizedBase, rawBase string, u prePushUpdate, caseInsensitive bool) bool {
+	if normalizedBase == "" && rawBase == "" {
 		return false
 	}
-	shortBase := strings.TrimPrefix(baseRef, "refs/heads/")
-	localShort := strings.TrimPrefix(u.LocalRef, "refs/heads/")
-	remoteShort := strings.TrimPrefix(u.RemoteRef, "refs/heads/")
-	return baseRef == u.LocalRef ||
-		baseRef == localShort ||
-		baseRef == u.RemoteRef ||
-		baseRef == remoteShort ||
-		(strings.HasPrefix(baseRef, "refs/heads/") && (shortBase == localShort || shortBase == remoteShort))
+	localBare := bareBranchNameFromRef(u.LocalRef)
+	remoteBare := bareBranchNameFromRef(u.RemoteRef)
+	rawBare := bareBranchNameFromRef(rawBase)
+	for _, base := range []string{normalizedBase, rawBare} {
+		if branchNamesEqual(base, localBare, caseInsensitive) || branchNamesEqual(base, remoteBare, caseInsensitive) {
+			return true
+		}
+	}
+	return branchNamesEqual(rawBase, u.LocalRef, caseInsensitive) || branchNamesEqual(rawBase, u.RemoteRef, caseInsensitive)
 }
 
 func checkPrePushSweepReceipt(
 	ctx context.Context,
 	resolvedRepo, gitTop, repoSubpath string,
 	cfg *config.Config,
-	diffBase string,
+	diffBase, normalizedBase string,
 	explicitBaseSet, caseInsensitive, hasHead bool,
 	updates []prePushUpdate,
 	opts GitHookOptions,
@@ -948,7 +1008,7 @@ func checkPrePushSweepReceipt(
 	var receiptProblems []string
 
 	for _, u := range branchUpdates {
-		if explicitBaseSet && isSelfReferentialPrePushBase(diffBase, u) {
+		if explicitBaseSet && isSelfReferentialPrePushBase(normalizedBase, diffBase, u, caseInsensitive) {
 			receiptProblems = append(receiptProblems, fmt.Sprintf(
 				"%s: base ref %q cannot match pushed branch ref",
 				prescreens.RedactSecretsInText(u.RemoteRef),
@@ -1015,7 +1075,7 @@ func runPrePushHook(
 	ctx context.Context,
 	resolvedRepo, gitTop, repoSubpath string,
 	cfg *config.Config,
-	defaultBranch, diffBase string,
+	defaultBranch, diffBase, normalizedBase string,
 	explicitBaseSet, caseInsensitive, hasHead bool,
 	headSHA string,
 	stdin io.Reader,
@@ -1029,11 +1089,33 @@ func runPrePushHook(
 	allowDefaultBranch := lookupEnv(opts.Env, "STEWARDKIT_ALLOW_DEFAULT_BRANCH") == "1"
 	allowProtected := lookupEnv(opts.Env, "STEWARDKIT_ALLOW_PROTECTED") == "1"
 
+	selfRefPush := false
+	if explicitBaseSet {
+		for _, u := range updates {
+			if strings.HasPrefix(u.RemoteRef, "refs/heads/") && u.LocalSHA != "" && !isZeroOID(u.LocalSHA) &&
+				isSelfReferentialPrePushBase(normalizedBase, diffBase, u, caseInsensitive) {
+				selfRefPush = true
+				break
+			}
+		}
+	}
+
+	var barCheck checks.CheckResult
+	if selfRefPush {
+		barCheck = checks.CheckResult{
+			Name:   "check_bar",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("base ref %q cannot match pushed branch ref", prescreens.RedactSecretsInText(diffBase)),
+		}
+	} else {
+		barCheck = runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, diffBase, explicitBaseSet, hasHead, allowProtected, opts.HomeDir)
+	}
+
 	results := make([]checks.CheckResult, 0, 5)
 	results = append(results, checkPrePushNoForcePush(ctx, gitTop, updates))
 	results = append(results, checkPrePushDefaultBranch(cfg, defaultBranch, allowDefaultBranch, updates))
-	results = append(results, checkPrePushSweepReceipt(ctx, resolvedRepo, gitTop, repoSubpath, cfg, diffBase, explicitBaseSet, caseInsensitive, hasHead, updates, opts))
-	results = append(results, runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, diffBase, explicitBaseSet, hasHead, allowProtected, opts.HomeDir))
+	results = append(results, checkPrePushSweepReceipt(ctx, resolvedRepo, gitTop, repoSubpath, cfg, diffBase, normalizedBase, explicitBaseSet, caseInsensitive, hasHead, updates, opts))
+	results = append(results, barCheck)
 	results = append(results, runTestsParityHookCheck(resolvedRepo, cfg))
 	return results, nil
 }
@@ -1244,7 +1326,18 @@ func RunGitHook(
 			if baseErr != nil {
 				return nil, baseErr
 			}
-			diffBase = explicitBase
+			if explicitBase != "" {
+				gitTop, repoErr := gitutil.RepoRoot(ctx, resolvedRepo)
+				if repoErr != nil {
+					return nil, wrapHooksError(repoErr, "unable to locate git repository root: %s", prescreens.SanitizeSubprocessErrorText(repoErr.Error()))
+				}
+				resolvedTop, _ := gitutil.ResolveRepoSubpath(gitTop, resolvedRepo)
+				caseInsensitive := checkbar.IsGitIgnorecase(ctx, resolvedTop)
+				if _, valErr := validateExplicitBaseBranch(ctx, resolvedTop, explicitBase, caseInsensitive); valErr != nil {
+					return nil, valErr
+				}
+				diffBase = explicitBase
+			}
 		}
 		if diffBase == "" && cfg != nil {
 			diffBase = strings.TrimSpace(cfg.Git.DefaultBranch)
@@ -1268,9 +1361,18 @@ func RunGitHook(
 			repoSubpath = ""
 		}
 
-		defaultBranch := resolveEffectiveDefaultBranch(ctx, resolvedTop, cfg, "")
-		diffBase := resolveEffectiveDefaultBranch(ctx, resolvedTop, cfg, explicitBase)
+		defaultBranch := resolveEffectiveDefaultBranch(ctx, resolvedTop, cfg)
 		caseInsensitive := checkbar.IsGitIgnorecase(ctx, resolvedTop)
+		diffBase := defaultBranch
+		normalizedBase := ""
+		if explicitBase != "" {
+			normBranch, valErr := validateExplicitBaseBranch(ctx, resolvedTop, explicitBase, caseInsensitive)
+			if valErr != nil {
+				return nil, valErr
+			}
+			diffBase = explicitBase
+			normalizedBase = normBranch
+		}
 		headSHA, headErr := gitutil.HeadSHA(ctx, resolvedTop)
 		hasHead := headErr == nil
 
@@ -1278,7 +1380,7 @@ func RunGitHook(
 		case "pre-commit":
 			checkResults = runPreCommitHook(ctx, resolvedRepo, resolvedTop, repoSubpath, cfg, defaultBranch, diffBase, explicitBase != "", caseInsensitive, hasHead, opts)
 		case "pre-push":
-			checkResults, err = runPrePushHook(ctx, resolvedRepo, resolvedTop, repoSubpath, cfg, defaultBranch, diffBase, explicitBase != "", caseInsensitive, hasHead, headSHA, stdin, opts)
+			checkResults, err = runPrePushHook(ctx, resolvedRepo, resolvedTop, repoSubpath, cfg, defaultBranch, diffBase, normalizedBase, explicitBase != "", caseInsensitive, hasHead, headSHA, stdin, opts)
 			if err != nil {
 				return nil, err
 			}

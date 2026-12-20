@@ -186,7 +186,9 @@ jobs:
         run: |
           set -euo pipefail
           gate_fail() {
-            local msg="$1"
+            local raw_msg="$1"
+            local msg
+            msg="$(printf '%s' "$raw_msg" | tr '\r\n' '  ')"
             if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then
               echo "::warning::[dry_run] ${msg}"
             else
@@ -195,21 +197,40 @@ jobs:
             fi
           }
 
-          STATUSES_JSON=""
-          if ! STATUSES_JSON="$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/statuses?per_page=100" 2>&1)"; then
-            gate_fail "Failed to query commit statuses for ${GITHUB_SHA}: ${STATUSES_JSON}"
+          STATUS_JSON=""
+          if ! STATUS_JSON="$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/status" 2>&1)"; then
+            gate_fail "Failed to query combined commit status for ${GITHUB_SHA}: ${STATUS_JSON}"
           else
-            AUDIT_STATUS_JSON="$(printf '%s\n' "$STATUSES_JSON" | jq -c 'if type == "array" then ([.[] | select(.context == "stewardkit/pre-release-security-audit")] | first // null) else null end' 2>/dev/null || echo "null")"
+            AUDIT_STATUS_JSON="$(printf '%s\n' "$STATUS_JSON" | jq -c 'if (type == "object" and (.statuses | type) == "array") then ([.statuses[] | select(.context == "stewardkit/pre-release-security-audit")] | first // null) else null end' 2>/dev/null || echo "null")"
             if [ "$AUDIT_STATUS_JSON" = "null" ] || [ -z "$AUDIT_STATUS_JSON" ]; then
               gate_fail "Missing required commit status 'stewardkit/pre-release-security-audit' on ${GITHUB_SHA}. Complete a fresh all-0s security audit and record the status before releasing."
             else
               AUDIT_STATE="$(printf '%s\n' "$AUDIT_STATUS_JSON" | jq -r '.state // ""')"
-              AUDIT_DESC="$(printf '%s\n' "$AUDIT_STATUS_JSON" | jq -r '.description // ""')"
+              AUDIT_DESC="$(printf '%s\n' "$AUDIT_STATUS_JSON" | jq -r '.description // ""' | tr '\r\n' '  ')"
               if [ "$AUDIT_STATE" != "success" ] || [ -z "$(printf '%s' "$AUDIT_DESC" | tr -d '[:space:]')" ]; then
                 gate_fail "Pre-release security audit status on ${GITHUB_SHA} is not passing (state='${AUDIT_STATE}', description='${AUDIT_DESC}')."
               else
                 echo "Verified commit status 'stewardkit/pre-release-security-audit': state=${AUDIT_STATE} (${AUDIT_DESC})"
               fi
+            fi
+          fi
+
+          ANALYSES_JSON=""
+          if ! ANALYSES_JSON="$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/code-scanning/analyses?ref=refs/heads/release/next&per_page=100" 2>&1)"; then
+            gate_fail "Failed to query CodeQL code-scanning analyses on refs/heads/release/next: ${ANALYSES_JSON}"
+          elif ! printf '%s\n' "$ANALYSES_JSON" | jq -e 'type == "array"' >/dev/null 2>&1; then
+            gate_fail "Unexpected non-array response from CodeQL code-scanning analyses API for refs/heads/release/next."
+          else
+            analyses_ok="true"
+            for required_cat in "/language:go" "/language:actions"; do
+              if ! printf '%s\n' "$ANALYSES_JSON" | jq -e --arg sha "$GITHUB_SHA" --arg cat "$required_cat" \
+                'any(.[]; .commit_sha == $sha and .category == $cat and ((.error // "") == ""))' >/dev/null 2>&1; then
+                analyses_ok="false"
+                gate_fail "Missing completed error-free CodeQL analysis for category '${required_cat}' at commit ${GITHUB_SHA} on refs/heads/release/next."
+              fi
+            done
+            if [ "$analyses_ok" = "true" ]; then
+              echo "Verified: completed error-free CodeQL analyses for /language:go and /language:actions at ${GITHUB_SHA}."
             fi
           fi
 

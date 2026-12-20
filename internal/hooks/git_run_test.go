@@ -562,19 +562,70 @@ func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
 		t.Errorf("default_branch_push with STEWARDKIT_BASE_REF=release/next = %+v, want FAIL", c)
 	}
 
-	// 5. pre-push with self-referential STEWARDKIT_BASE_REF=feat/wave fails closed on sweep_receipt.
-	envSelf := cloneEnv(map[string]string{"STEWARDKIT_BASE_REF": "feat/wave"})
-	resPushSelf, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(pushFeatStdin), GitHookOptions{HomeDir: home, Env: envSelf})
-	if err != nil || !resPushSelf.Blocked {
-		t.Fatalf("pre-push with self-referential STEWARDKIT_BASE_REF=feat/wave expected block, got (%+v, %v)", resPushSelf, err)
+	// Create tag and remote-tracking ref aliases pointing at featSHA for C2/S1 bypass pinning.
+	runTestGit(t, repo, "tag", "v-head", featSHA)
+	runTestGit(t, repo, "update-ref", "refs/remotes/origin/feat/wave", featSHA)
+
+	// 5. Self-referential branch refs (feat/wave, refs/heads/feat/wave, origin/feat/wave,
+	// refs/remotes/origin/feat/wave) fail closed across pre-commit, pre-push, and commit-msg.
+	msgFile := filepath.Join(repo, ".git", "COMMIT_EDITMSG")
+	writeTestFile(t, msgFile, "fix: round 2 fix on rolling branch\n", 0o644)
+
+	for _, selfRef := range []string{
+		"feat/wave",
+		"refs/heads/feat/wave",
+		"origin/feat/wave",
+		"refs/remotes/origin/feat/wave",
+	} {
+		envSelf := cloneEnv(map[string]string{"STEWARDKIT_BASE_REF": selfRef})
+		if res, berr := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: envSelf}); berr == nil {
+			t.Errorf("pre-commit with self-referential STEWARDKIT_BASE_REF=%q succeeded (%+v), want error", selfRef, res)
+		}
+		if res, berr := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(pushFeatStdin), GitHookOptions{HomeDir: home, Env: envSelf}); berr == nil {
+			t.Errorf("pre-push with self-referential STEWARDKIT_BASE_REF=%q succeeded (%+v), want error", selfRef, res)
+		}
+		envSelfFix := cloneEnv(map[string]string{
+			"STEWARDKIT_REQUIRE_FIX_VERIFY": "1",
+			"STEWARDKIT_BASE_REF":           selfRef,
+		})
+		if res, berr := RunGitHook(ctx, repo, "commit-msg", []string{msgFile}, nil, GitHookOptions{HomeDir: home, Env: envSelfFix}); berr == nil {
+			t.Errorf("commit-msg with self-referential STEWARDKIT_BASE_REF=%q succeeded (%+v), want error", selfRef, res)
+		}
 	}
-	if c := findHookCheck(t, resPushSelf.Checks, "sweep_receipt"); c.Status != checks.StatusFail {
-		t.Errorf("self-referential pre-push sweep_receipt = %+v, want FAIL", c)
+
+	// Cross-branch pre-push (checked out on feat/other, pushing refs/heads/feat/wave while
+	// STEWARDKIT_BASE_REF targets feat/wave or origin/feat/wave) fails closed on BOTH sweep_receipt & check_bar.
+	runTestGit(t, repo, "checkout", "-b", "feat/other", "release/next")
+	for _, pushedSelfRef := range []string{"feat/wave", "origin/feat/wave"} {
+		envCrossSelf := cloneEnv(map[string]string{"STEWARDKIT_BASE_REF": pushedSelfRef})
+		resCross, cerr := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(pushFeatStdin), GitHookOptions{HomeDir: home, Env: envCrossSelf})
+		if cerr != nil || !resCross.Blocked || resCross.OK {
+			t.Fatalf("cross-branch pre-push with STEWARDKIT_BASE_REF=%q expected blocked result, got (%+v, %v)", pushedSelfRef, resCross, cerr)
+		}
+		if c := findHookCheck(t, resCross.Checks, "sweep_receipt"); c.Status != checks.StatusFail {
+			t.Errorf("cross-branch self-ref (%s) sweep_receipt = %+v, want FAIL", pushedSelfRef, c)
+		}
+		if c := findHookCheck(t, resCross.Checks, "check_bar"); c.Status != checks.StatusFail {
+			t.Errorf("cross-branch self-ref (%s) check_bar = %+v, want FAIL", pushedSelfRef, c)
+		}
+	}
+	runTestGit(t, repo, "checkout", "feat/wave")
+
+	// Case-insensitive self-referential match (e.g., macOS APFS / Windows NTFS).
+	if !branchNamesEqual("FEAT/WAVE", "feat/wave", true) {
+		t.Errorf("branchNamesEqual(FEAT/WAVE, feat/wave, true) = false, want true")
+	}
+	if !isSelfReferentialPrePushBase("FEAT/WAVE", "origin/FEAT/WAVE", prePushUpdate{
+		LocalRef:  "refs/heads/feat/wave",
+		RemoteRef: "refs/heads/feat/wave",
+	}, true) {
+		t.Errorf("isSelfReferentialPrePushBase case-insensitive match = false, want true")
+	}
+	if _, valErr := validateExplicitBaseBranch(ctx, repo, "feat/wave", true); valErr == nil {
+		t.Errorf("validateExplicitBaseBranch(feat/wave, caseInsensitive=true) = nil, want error")
 	}
 
 	// 6. commit-msg with STEWARDKIT_REQUIRE_FIX_VERIFY=1 + STEWARDKIT_BASE_REF=release/next verifies fix-verify receipt.
-	msgFile := filepath.Join(repo, ".git", "COMMIT_EDITMSG")
-	writeTestFile(t, msgFile, "fix: round 2 fix on rolling branch\n", 0o644)
 	envFixRelease := cloneEnv(map[string]string{
 		"STEWARDKIT_REQUIRE_FIX_VERIFY": "1",
 		"STEWARDKIT_BASE_REF":           "release/next",
@@ -594,8 +645,22 @@ func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
 		t.Errorf("commit-msg fix_verify_receipt = %+v, want PASS", c)
 	}
 
-	// 7. Fail-closed rejections: HEAD, @, invalid ref (-bad), and nonexistent ref.
-	for _, badRef := range []string{"HEAD", "@", "-bad"} {
+	// 7. Fail-closed rejections: HEAD/@ revspecs, raw full/short SHAs, tags, invalid refs, and nonexistent refs.
+	for _, badRef := range []string{
+		"HEAD",
+		"@",
+		"-bad",
+		"HEAD~0",
+		"HEAD^0",
+		"@~0",
+		"@{0}",
+		"HEAD^{commit}",
+		"refs/heads/feat/wave~0",
+		featSHA,
+		featSHA[:7],
+		"refs/tags/v-head",
+		"refs/heads/nonexistent",
+	} {
 		envBad := cloneEnv(map[string]string{"STEWARDKIT_BASE_REF": badRef})
 		if res, berr := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: envBad}); berr == nil {
 			t.Errorf("pre-commit with STEWARDKIT_BASE_REF=%q succeeded (%+v), want error", badRef, res)
@@ -612,23 +677,19 @@ func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
 		}
 	}
 
-	envMissing := cloneEnv(map[string]string{"STEWARDKIT_BASE_REF": "refs/heads/nonexistent"})
-	resMissingPre, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: envMissing})
-	if err != nil || !resMissingPre.Blocked {
-		t.Fatalf("pre-commit with nonexistent STEWARDKIT_BASE_REF expected block, got (%+v, %v)", resMissingPre, err)
+	// 8. Brand-new branch directly at release/next (0 commits ahead, baseSHA == headSHA, distinct branch name)
+	// MUST still pass pre-commit with STEWARDKIT_BASE_REF=release/next.
+	runTestGit(t, repo, "checkout", "-b", "feat/fresh", "release/next")
+	writeTestFile(t, filepath.Join(repo, "fresh.go"), "package main\nfunc fresh() {}\n", 0o644)
+	runTestGit(t, repo, "add", "fresh.go")
+	resFreshPre, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: envRelease})
+	if err != nil || resFreshPre.Blocked || !resFreshPre.OK {
+		t.Fatalf("brand-new branch at release/next (baseSHA == headSHA) pre-commit expected pass, got (%+v, %v)", resFreshPre, err)
 	}
-	if c := findHookCheck(t, resMissingPre.Checks, "check_bar"); c.Status != checks.StatusFail || !strings.Contains(c.Detail, "unable to resolve base ref") {
-		t.Errorf("nonexistent base ref pre-commit check_bar = %+v, want FAIL resolving base ref", c)
-	}
-	resMissingPush, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(pushFeatStdin), GitHookOptions{HomeDir: home, Env: envMissing})
-	if err != nil || !resMissingPush.Blocked {
-		t.Fatalf("pre-push with nonexistent STEWARDKIT_BASE_REF expected block, got (%+v, %v)", resMissingPush, err)
-	}
-	if c := findHookCheck(t, resMissingPush.Checks, "sweep_receipt"); c.Status != checks.StatusFail {
-		t.Errorf("nonexistent base ref pre-push sweep_receipt = %+v, want FAIL", c)
-	}
+	runTestGit(t, repo, "reset", "--hard", "HEAD")
+	runTestGit(t, repo, "checkout", "feat/wave")
 
-	// 8. Explicit opts.BaseRef overrides STEWARDKIT_BASE_REF.
+	// 9. Explicit opts.BaseRef overrides STEWARDKIT_BASE_REF.
 	envWrongBase := cloneEnv(map[string]string{"STEWARDKIT_BASE_REF": "main"})
 	resExplicitOverride, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{
 		BaseRef: "release/next",
@@ -637,5 +698,19 @@ func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
 	})
 	if err != nil || resExplicitOverride.Blocked || !resExplicitOverride.OK {
 		t.Fatalf("opts.BaseRef=release/next overriding STEWARDKIT_BASE_REF=main expected pass, got (%+v, %v)", resExplicitOverride, err)
+	}
+
+	// 10. commit-msg fast path without STEWARDKIT_REQUIRE_FIX_VERIFY=1 still performs 0 git spawns
+	// (succeeds with PATH="" even when STEWARDKIT_BASE_REF is set).
+	envNoGitFast := cloneEnv(map[string]string{
+		"PATH":                "",
+		"STEWARDKIT_BASE_REF": "HEAD",
+	})
+	resFastZeroGit, err := RunGitHook(ctx, repo, "commit-msg", []string{msgFile}, nil, GitHookOptions{
+		HomeDir: home,
+		Env:     envNoGitFast,
+	})
+	if err != nil || resFastZeroGit.Blocked || !resFastZeroGit.OK {
+		t.Fatalf("commit-msg fast path with PATH=\"\" expected pass (0 git spawns), got (%+v, %v)", resFastZeroGit, err)
 	}
 }

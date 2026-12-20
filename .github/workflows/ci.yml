@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, release/next]
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
 
 permissions:
@@ -163,7 +164,7 @@ jobs:
               exit 1
             fi
             if ! git rev-parse -q --verify "refs/remotes/origin/${BASE_REF}" >/dev/null 2>&1; then
-              git fetch --no-tags origin "${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+              git fetch --no-tags -- origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
             fi
             CHECK_BAR_ARGS=(--base "origin/${BASE_REF}")
             if printf '%s\n' "${LABELS_JSON:-[]}" | jq -e 'type == "array" and any(.[]; (.name // "" | ascii_downcase) == "allow-protected")' >/dev/null 2>&1; then
@@ -171,7 +172,7 @@ jobs:
             fi
           elif [ "$REF_NAME" = "release/next" ]; then
             if ! git rev-parse -q --verify "refs/remotes/origin/main" >/dev/null 2>&1; then
-              git fetch --no-tags origin "main:refs/remotes/origin/main" || true
+              git fetch --no-tags -- origin "refs/heads/main:refs/remotes/origin/main" || true
             fi
             if git rev-parse -q --verify "refs/remotes/origin/main" >/dev/null 2>&1; then
               CHECK_BAR_ARGS=(--base "origin/main" --allow-protected)
@@ -237,7 +238,7 @@ jobs:
               }
               git rev-parse -q --verify "refs/remotes/origin/$($env:BASE_REF)" 2>$null | Out-Null
               if ($LASTEXITCODE -ne 0) {
-                git fetch --no-tags origin "$($env:BASE_REF):refs/remotes/origin/$($env:BASE_REF)"
+                git fetch --no-tags -- origin "refs/heads/$($env:BASE_REF):refs/remotes/origin/$($env:BASE_REF)"
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               }
               $checkBarArgs += @("--base", "origin/$($env:BASE_REF)")
@@ -255,7 +256,7 @@ jobs:
             } elseif ($env:REF_NAME -eq "release/next") {
               git rev-parse -q --verify "refs/remotes/origin/main" 2>$null | Out-Null
               if ($LASTEXITCODE -ne 0) {
-                git fetch --no-tags origin "main:refs/remotes/origin/main" 2>$null | Out-Null
+                git fetch --no-tags -- origin "refs/heads/main:refs/remotes/origin/main" 2>$null | Out-Null
               }
               git rev-parse -q --verify "refs/remotes/origin/main" 2>$null | Out-Null
               if ($LASTEXITCODE -eq 0) {
