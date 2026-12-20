@@ -7030,4 +7030,144 @@ func TestPrepareSweepWave4AGates(t *testing.T) {
 			t.Fatalf("expected no_test_figures_in_docs PASS against release/next, got (%+v, ok=%v)", fig, ok)
 		}
 	})
+
+	t.Run("freeze_skips_lockfile_on_pause_required", func(t *testing.T) {
+		t.Parallel()
+		home, repo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+			cfg.OrchestrationMode = "subagents"
+			cfg.Specialists.TailorMissing = "prompt"
+		})
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'pause-check'\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "edit app without installed specialists")
+
+		rep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       home,
+			SkillsHome:    home,
+			IncludeSkills: Bool(true),
+			Freeze:        true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--freeze with pause_required) failed: %v", err)
+		}
+		if !rep.OK {
+			t.Fatalf("expected OK=true when only pause_required is set, checks=%+v", rep.Checks)
+		}
+		if rep.SpecialistRouting == nil || !rep.SpecialistRouting.PauseRequired {
+			t.Fatalf("expected SpecialistRouting.PauseRequired=true, got %+v", rep.SpecialistRouting)
+		}
+		if rep.FreezeActive || rep.FreezePath != "" {
+			t.Fatalf("expected --freeze NOT to acquire lockfile when pause_required=true, got active=%v path=%q", rep.FreezeActive, rep.FreezePath)
+		}
+		freezeState, err := sweepreceipt.ReadFreezeState(ctx, repo, sweepreceipt.FreezeOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ReadFreezeState failed: %v", err)
+		}
+		if freezeState.Active {
+			t.Fatalf("expected active_freeze.json not to exist on disk when pause_required=true, got %+v", freezeState)
+		}
+
+		// Under single-agent mode, pause_required is false so --freeze acquires the lockfile normally.
+		saHome, saRepo := initProjectRepo(t, t.TempDir(), func(cfg *config.Config) {
+			cfg.OrchestrationMode = "single-agent"
+			cfg.Specialists.TailorMissing = "prompt"
+		})
+		writeFile(t, filepath.Join(saRepo, "src", "app.py"), "def greet() -> str:\n    return 'single-agent-freeze'\n")
+		runGitTest(t, saRepo, "add", "-A")
+		runGitTest(t, saRepo, "commit", "-m", "edit app in single-agent mode")
+
+		saRep, err := PrepareSweep(ctx, saRepo, SweepOptions{
+			HomeDir:       saHome,
+			SkillsHome:    saHome,
+			IncludeSkills: Bool(true),
+			Freeze:        true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--freeze in single-agent) failed: %v", err)
+		}
+		if !saRep.OK || !saRep.FreezeActive || saRep.FreezePath == "" {
+			t.Fatalf("expected single-agent --freeze to acquire lockfile, got ok=%v active=%v path=%q", saRep.OK, saRep.FreezeActive, saRep.FreezePath)
+		}
+	})
+
+	t.Run("findings_hygiene_uses_resolved_diff_base", func(t *testing.T) {
+		t.Parallel()
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+
+		// Feature branch edits only src/app.py.
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'feature-only'\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "feature app edit")
+
+		// Advance main AFTER feat/work diverged with an unrelated Dropped finding on main.
+		// Using resolved merge-base (DiffBase) must NOT falsely flag R0-F1 as deleted on feat/work.
+		runGitTest(t, repo, "checkout", "main")
+		writeFile(t, filepath.Join(repo, "docs", "findings.md"), strings.Join([]string{
+			"# Findings",
+			"",
+			"## Active Branch Findings",
+			"| ID | Triage | Bar | Status | Summary |",
+			"|---|---|---|---|---|",
+			"| R0-F1 | Dropped | — | Dropped | Reason: unrelated finding added on main after divergence |",
+			"",
+		}, "\n"))
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "advance main with unrelated dropped finding")
+		runGitTest(t, repo, "checkout", "feat/work")
+
+		passRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(diverged main) failed: %v", err)
+		}
+		if !passRep.OK {
+			t.Fatalf("expected OK=true when unrelated Dropped finding was added on main after merge-base, checks=%+v", passRep.Checks)
+		}
+		fhPass, ok := findCheck(passRep.Checks, "findings_hygiene")
+		if !ok || fhPass.Status != checks.StatusPass {
+			t.Fatalf("expected findings_hygiene PASS using merge-base DiffBase, got (%+v, ok=%v)", fhPass, ok)
+		}
+
+		// Branching off release/next where R1-F9 (Dropped) existed at merge-base and deleting it
+		// MUST fail findings_hygiene using resolved DiffBase (even though main never had R1-F9).
+		runGitTest(t, repo, "checkout", "-b", "release/next", "main")
+		writeFile(t, filepath.Join(repo, "docs", "findings.md"), strings.Join([]string{
+			"# Findings",
+			"",
+			"## Active Branch Findings",
+			"| ID | Triage | Bar | Status | Summary |",
+			"|---|---|---|---|---|",
+			"| R1-F9 | Dropped | — | Dropped | Reason: out of bar nit |",
+			"",
+		}, "\n"))
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "record dropped finding on release/next")
+
+		runGitTest(t, repo, "checkout", "-b", "feat/delete-dropped")
+		writeFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "delete committed dropped finding from base")
+
+		failRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			BaseRef:       String("release/next"),
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(deleted base dropped finding) failed: %v", err)
+		}
+		if failRep.OK {
+			t.Fatalf("expected OK=false when branch deletes a Dropped finding committed at DiffBase, checks=%+v", failRep.Checks)
+		}
+		fhFail, ok := findCheck(failRep.Checks, "findings_hygiene")
+		if !ok || fhFail.Status != checks.StatusFail || !strings.Contains(fhFail.Detail, "R1-F9") {
+			t.Fatalf("expected findings_hygiene FAIL citing R1-F9, got (%+v, ok=%v)", fhFail, ok)
+		}
+	})
 }

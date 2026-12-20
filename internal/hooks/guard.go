@@ -3889,7 +3889,7 @@ func evaluatePostToolUse(
 ) *GuardDecision {
 	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
 	if subagentSpawnTools[toolLower] {
-		return evaluatePostToolUseSubagent(cfg, input)
+		return evaluatePostToolUseSubagent(resolvedRoot, cfg, input, opts)
 	}
 	if !fileWriteTools[toolLower] || resolvedRoot == "" {
 		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
@@ -4040,7 +4040,9 @@ func EvaluateGuard(
 		if err != nil {
 			if event == GuardEventPostToolUse {
 				note := fmt.Sprintf("Config validation failed (%s): %s", config.ConfigFilename, prescreens.RedactSecretsInText(err.Error()))
-				return allowGuardDecision(config.ModeProject, GuardEventPostToolUse, "", note, false), nil
+				dec := allowGuardDecision(config.ModeProject, GuardEventPostToolUse, "", note, false)
+				dec.EffectiveFormat = effectiveFormat
+				return dec, nil
 			}
 			return nil, err
 		}

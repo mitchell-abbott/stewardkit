@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "stewardkit hooks guard --event PreToolUse",
+            "command": "stewardkit hooks guard --event PreToolUse --format claude",
             "timeout": 10
           }
         ]
@@ -19,7 +19,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "stewardkit hooks guard --event PostToolUse",
+            "command": "stewardkit hooks guard --event PostToolUse --format claude",
             "timeout": 15
           }
         ]

@@ -22,25 +22,19 @@ import (
 
 var (
 	findingRoundIDRE = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])R([0-9]+)(?:[-_]|$)`)
-	fileLineSuffixRE = regexp.MustCompile(`:[0-9]+(?:[:-][0-9]+)*$`)
+	fileLineSuffixRE = regexp.MustCompile(`:[0-9][0-9:-]*$`)
 	fileHashLineRE   = regexp.MustCompile(`#L[0-9]+(?:-L?[0-9]+)?$`)
 
-	knownSummaryFileExts = map[string]bool{
-		".go": true, ".py": true, ".js": true, ".jsx": true, ".mjs": true, ".cjs": true,
-		".ts": true, ".tsx": true, ".mts": true, ".cts": true, ".rs": true, ".java": true,
-		".kt": true, ".kts": true, ".rb": true, ".php": true, ".cs": true, ".cpp": true,
-		".cc": true, ".cxx": true, ".c": true, ".h": true, ".hpp": true, ".hh": true,
-		".swift": true, ".dart": true, ".scala": true, ".ex": true, ".exs": true,
-		".sh": true, ".bash": true, ".zsh": true, ".ps1": true, ".psm1": true,
-		".sql": true, ".lua": true, ".r": true, ".gd": true, ".zig": true, ".nim": true,
-		".clj": true, ".cljs": true, ".hs": true, ".ml": true, ".mli": true,
-		".erl": true, ".hrl": true, ".pl": true, ".pm": true, ".md": true,
-		".toml": true, ".yaml": true, ".yml": true, ".json": true, ".jsonc": true,
-		".xml": true, ".html": true, ".htm": true, ".css": true, ".scss": true,
-		".less": true, ".proto": true, ".graphql": true, ".gql": true, ".tf": true,
-		".tfvars": true, ".hcl": true, ".dockerfile": true, ".mk": true, ".cmake": true,
-		".gradle": true, ".mod": true, ".sum": true, ".txt": true, ".ini": true,
-		".cfg": true, ".conf": true, ".env": true, ".svg": true, ".csv": true,
+	// knownSummaryFileExts is seeded in init() from the canonical 27-language and
+	// 9-companion-format registries in prescreens plus summaryDocConfigSupplementExts.
+	knownSummaryFileExts map[string]bool
+
+	summaryDocConfigSupplementExts = []string{
+		".md", ".markdown", ".mdx", ".rst", ".adoc", ".txt",
+		".mod", ".sum", ".ini", ".cfg", ".conf", ".env",
+		".svg", ".csv", ".tsv", ".mk", ".cmake", ".gradle",
+		".hcl", ".tfvars", ".proto", ".graphql", ".gql",
+		".lock", ".properties", ".plist", ".nix", ".bazel", ".bzl",
 	}
 
 	knownSummaryFileNames = map[string]bool{
@@ -49,6 +43,49 @@ var (
 		"Jenkinsfile": true, "Brewfile": true, "CODEOWNERS": true, "LICENSE": true,
 	}
 )
+
+func init() {
+	exts := make(map[string]bool, 128)
+	addExt := func(raw string) {
+		lower := strings.ToLower(strings.TrimSpace(raw))
+		if lower == "" {
+			return
+		}
+		if !strings.HasPrefix(lower, ".") {
+			lower = "." + lower
+		}
+		exts[lower] = true
+	}
+	for _, cap := range prescreens.CommentSyntaxLanguageRegistry {
+		for _, ext := range cap.AllExtensions() {
+			addExt(ext)
+		}
+	}
+	for _, cap := range prescreens.CommentSyntaxCompanionRegistry {
+		for _, ext := range cap.AllExtensions() {
+			addExt(ext)
+		}
+	}
+	for _, ext := range summaryDocConfigSupplementExts {
+		addExt(ext)
+	}
+	knownSummaryFileExts = exts
+}
+
+// IsKnownSummaryFileExt reports whether ext (case-insensitive, with or without
+// a leading '.') is recognized for summary file-path extraction across all 27
+// canonical languages, all 9 companion format families, and the documented
+// non-code doc/config supplement.
+func IsKnownSummaryFileExt(ext string) bool {
+	lower := strings.ToLower(strings.TrimSpace(ext))
+	if lower == "" {
+		return false
+	}
+	if !strings.HasPrefix(lower, ".") {
+		lower = "." + lower
+	}
+	return knownSummaryFileExts[lower]
+}
 
 // ListOptions configures ListFindings.
 type ListOptions struct {
@@ -373,19 +410,26 @@ func listExternalFindings(
 	}, nil
 }
 
-func listProjectFindings(
+type projectFindingsTarget struct {
+	storageMode string
+	targetPath  string
+	fileLabel   string
+	absFindings string
+	relFindings string
+}
+
+func resolveProjectFindingsTarget(
 	root string,
 	cfg *config.Config,
-	effectiveBranch, normFilter string,
-	maxFollowups int,
-) (*loadedFindingsList, error) {
+	effectiveBranch string,
+) (projectFindingsTarget, error) {
 	relFindings, err := config.ValidateRelPath(cfg.Docs.Findings, "docs.findings", false)
 	if err != nil {
-		return nil, err
+		return projectFindingsTarget{}, err
 	}
 	absFindings, err := assertContainedNoSymlinks(filepath.Join(root, filepath.FromSlash(relFindings)), root)
 	if err != nil {
-		return nil, err
+		return projectFindingsTarget{}, err
 	}
 
 	absInfo, absStatErr := os.Stat(absFindings)
@@ -396,34 +440,59 @@ func listProjectFindings(
 	var storageMode, targetPath, fileLabel string
 	if isSingleFile {
 		if absExists && absInfo.IsDir() {
-			return nil, newFindingsError("docs.findings path is a directory, not a file: %s", relFindings)
+			return projectFindingsTarget{}, newFindingsError("docs.findings path is a directory, not a file: %s", relFindings)
 		}
 		storageMode = "single_file"
 		targetPath = absFindings
 		fileLabel = relToPosix(root, absFindings)
 	} else {
 		if absExists && !absInfo.IsDir() {
-			return nil, newFindingsError("docs.findings directory path is not a directory: %s", relFindings)
+			return projectFindingsTarget{}, newFindingsError("docs.findings directory path is not a directory: %s", relFindings)
 		}
 		if effectiveBranch == "" {
-			return nil, newFindingsError(
+			return projectFindingsTarget{}, newFindingsError(
 				"unable to determine active branch for per-branch findings directory; pass --branch explicitly",
 			)
 		}
 		slug, err := SlugifyBranchName(effectiveBranch)
 		if err != nil {
-			return nil, err
+			return projectFindingsTarget{}, err
 		}
 		targetPath, err = assertContainedNoSymlinks(filepath.Join(absFindings, slug+".md"), root)
 		if err != nil {
-			return nil, err
+			return projectFindingsTarget{}, err
 		}
 		if strings.EqualFold(filepath.Base(targetPath), "readme.md") {
-			return nil, newFindingsError("refusing to target README.md as a branch findings file")
+			return projectFindingsTarget{}, newFindingsError("refusing to target README.md as a branch findings file")
 		}
 		storageMode = "per_branch_dir"
 		fileLabel = relToPosix(root, targetPath)
 	}
+
+	return projectFindingsTarget{
+		storageMode: storageMode,
+		targetPath:  targetPath,
+		fileLabel:   fileLabel,
+		absFindings: absFindings,
+		relFindings: relFindings,
+	}, nil
+}
+
+func listProjectFindings(
+	root string,
+	cfg *config.Config,
+	effectiveBranch, normFilter string,
+	maxFollowups int,
+) (*loadedFindingsList, error) {
+	target, err := resolveProjectFindingsTarget(root, cfg, effectiveBranch)
+	if err != nil {
+		return nil, err
+	}
+	storageMode := target.storageMode
+	targetPath := target.targetPath
+	fileLabel := target.fileLabel
+	absFindings := target.absFindings
+	relFindings := target.relFindings
 
 	isLink, linkErr := isSymlinkOrJunction(targetPath)
 	if linkErr != nil {

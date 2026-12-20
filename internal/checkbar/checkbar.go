@@ -1396,23 +1396,32 @@ type gitCheckContext struct {
 }
 
 type gitContextCache struct {
-	ctx              context.Context
-	root             string
-	cfg              *config.Config
-	explicitBaseRef  *string
-	stagedOnly       bool
-	resolved         bool
-	gctx             *gitCheckContext
-	err              error
-	diffLoaded       bool
-	diffRaw          string
-	diffErr          error
-	stagedDiffLoaded bool
-	stagedDiffRaw    string
-	stagedDiffErr    error
-	gateDiffLoaded   bool
-	gateDiffRaw      string
-	gateDiffErr      error
+	ctx                    context.Context
+	root                   string
+	cfg                    *config.Config
+	explicitBaseRef        *string
+	stagedOnly             bool
+	resolved               bool
+	gctx                   *gitCheckContext
+	err                    error
+	fromResolvedGit        bool
+	hasWorktreeChanges     bool
+	porcelainReady         bool
+	resolvedCommittedPaths []string
+	resolvedWorktreePaths  []string
+	diffLoaded             bool
+	diffRaw                string
+	diffErr                error
+	stagedDiffLoaded       bool
+	stagedDiffRaw          string
+	stagedDiffErr          error
+	gateDiffLoaded         bool
+	gateDiffRaw            string
+	gateDiffErr            error
+	gateDiffParsed         *parsedUnifiedDiff
+	scopedDiffCache        map[string]parsedUnifiedDiff
+	stagedIndexOIDs        map[string]stagedIndexEntry
+	stagedBlobs            map[string]cachedGitBlob
 }
 
 func (c *gitContextCache) get() (*gitCheckContext, error) {
@@ -1421,6 +1430,7 @@ func (c *gitContextCache) get() (*gitCheckContext, error) {
 	}
 	c.resolved = true
 	c.gctx, c.err = resolveGitCheckContext(c.ctx, c.root, c.cfg, c.explicitBaseRef)
+	c.porcelainReady = true
 	return c.gctx, c.err
 }
 
@@ -1455,43 +1465,6 @@ func (c *gitContextCache) stagedDiffNameStatusZ(gctx *gitCheckContext) (string, 
 	}
 	c.stagedDiffRaw = diffRes.Stdout
 	return c.stagedDiffRaw, nil
-}
-
-func (c *gitContextCache) gateUnifiedDiff(gctx *gitCheckContext) (string, error) {
-	if c.gateDiffLoaded {
-		return c.gateDiffRaw, c.gateDiffErr
-	}
-	c.gateDiffLoaded = true
-	if gctx == nil || !gctx.inGitRepo || gctx.toplevelResolveErr != nil {
-		return "", nil
-	}
-	args := []string{
-		"-c", "core.quotepath=false",
-		"diff",
-		"--no-ext-diff",
-		"--no-textconv",
-		"--no-color",
-		"--src-prefix=a/",
-		"--dst-prefix=b/",
-	}
-	if c.stagedOnly || gctx.headSHA == "" {
-		args = append(args, "--cached")
-	} else if gctx.diffBase != "" {
-		args = append(args, gctx.diffBase)
-	} else {
-		args = append(args, gctx.headSHA)
-	}
-	args = append(args, "--", gctx.scope)
-	diffRes, diffErr := gitutil.RunGit(c.ctx, gctx.gitToplevel, args...)
-	if diffErr != nil {
-		c.gateDiffErr = &CheckBarError{
-			Msg: fmt.Sprintf("unable to generate git diff: %s", prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
-			Err: diffErr,
-		}
-		return "", c.gateDiffErr
-	}
-	c.gateDiffRaw = diffRes.Stdout
-	return c.gateDiffRaw, nil
 }
 
 func (c *gitContextCache) committedDiffNameStatusZ(gctx *gitCheckContext) (string, error) {
@@ -2489,6 +2462,7 @@ func evaluateSpecialistGeneratedAt(
 	caseInsensitive bool,
 	repoDir string,
 	changedPaths map[string]bool,
+	gitCache *gitContextCache,
 ) (checks.CheckResult, []SpecialistGeneratedAtViolation, error) {
 	dirSegs := strings.Split(repoDir, "/")
 	matchedSet := make(map[string]bool)
@@ -2517,25 +2491,51 @@ func evaluateSpecialistGeneratedAt(
 		}, []SpecialistGeneratedAtViolation{}, nil
 	}
 
-	// Open a single os.Root handle and read matched current files FIRST so
-	// deleted specialists (os.ErrNotExist) are skipped with 0 extra git spawns.
-	rootHandle, openErr := openRepoRoot(root)
-	if openErr != nil {
-		return checks.CheckResult{}, nil, openErr
-	}
-	defer rootHandle.Close()
-
 	diskEntries := make([]specialistDiskEntry, 0, len(matchedPaths))
-	for _, relPath := range matchedPaths {
-		content, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relPath, relPath, maxSpecialistSkillBytes)
-		if readErr != nil && errors.Is(readErr, os.ErrNotExist) {
-			continue
+	if gitCache != nil && gitCache.stagedOnly {
+		gctx, gerr := gitCache.get()
+		if gerr != nil {
+			return checks.CheckResult{}, nil, gerr
 		}
-		diskEntries = append(diskEntries, specialistDiskEntry{
-			relPath: relPath,
-			content: content,
-			readErr: readErr,
-		})
+		gitPaths := make([]string, len(matchedPaths))
+		for i, relPath := range matchedPaths {
+			gitPaths[i] = joinRepoSubpathPosix(repoSubpath, relPath)
+		}
+		stagedBlobs, batchErr := gitCache.readStagedBlobs(gctx, gitPaths, maxSpecialistSkillBytes)
+		if batchErr != nil {
+			return checks.CheckResult{}, nil, batchErr
+		}
+		for i, relPath := range matchedPaths {
+			res := stagedBlobs[gitPaths[i]]
+			if !res.found {
+				continue
+			}
+			diskEntries = append(diskEntries, specialistDiskEntry{
+				relPath: relPath,
+				content: res.content,
+				readErr: res.err,
+			})
+		}
+	} else {
+		// Open a single os.Root handle and read matched current files FIRST so
+		// deleted specialists (os.ErrNotExist) are skipped with 0 extra git spawns.
+		rootHandle, openErr := openRepoRoot(root)
+		if openErr != nil {
+			return checks.CheckResult{}, nil, openErr
+		}
+		defer rootHandle.Close()
+
+		for _, relPath := range matchedPaths {
+			content, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relPath, relPath, maxSpecialistSkillBytes)
+			if readErr != nil && errors.Is(readErr, os.ErrNotExist) {
+				continue
+			}
+			diskEntries = append(diskEntries, specialistDiskEntry{
+				relPath: relPath,
+				content: content,
+				readErr: readErr,
+			})
+		}
 	}
 	if len(diskEntries) == 0 {
 		return checks.CheckResult{
@@ -2732,6 +2732,7 @@ func checkSpecialistGeneratedAt(
 		gctx.caseInsensitive,
 		repoDir,
 		changedPaths,
+		gitCache,
 	)
 }
 
@@ -3485,101 +3486,7 @@ func isTestsDocMarkdownFile(name string) bool {
 }
 
 func collectTestsDocRelFiles(containedPath, repoRoot string) []string {
-	relBase, err := filepath.Rel(repoRoot, containedPath)
-	if err != nil {
-		return nil
-	}
-	relBaseSlash := filepath.ToSlash(relBase)
-	if relBaseSlash == ".." || strings.HasPrefix(relBaseSlash, "../") || filepath.IsAbs(relBase) {
-		return nil
-	}
-
-	repoRootHandle, err := os.OpenRoot(repoRoot)
-	if err != nil {
-		return nil
-	}
-	defer repoRootHandle.Close()
-
-	startRoot := repoRootHandle
-	ownsStart := false
-	startPrefix := ""
-	if relBaseSlash != "." {
-		parts := strings.Split(relBaseSlash, "/")
-		for _, seg := range parts {
-			if seg == "" || seg == "." || seg == ".." {
-				return nil
-			}
-		}
-
-		cur := repoRootHandle
-		ownsCur := false
-		for _, seg := range parts[:len(parts)-1] {
-			next, ok := testparity.OpenSubdirRoot(cur, seg)
-			if ownsCur {
-				_ = cur.Close()
-			}
-			if !ok {
-				return nil
-			}
-			cur = next
-			ownsCur = true
-		}
-
-		leaf := parts[len(parts)-1]
-		linfo, lerr := cur.Lstat(leaf)
-		if lerr != nil || fsutil.IsInfoSymlinkOrJunction(linfo) {
-			if ownsCur {
-				_ = cur.Close()
-			}
-			return nil
-		}
-		if linfo.Mode().IsRegular() {
-			if ownsCur {
-				_ = cur.Close()
-			}
-			return []string{relBaseSlash}
-		}
-		if !linfo.IsDir() {
-			if ownsCur {
-				_ = cur.Close()
-			}
-			return nil
-		}
-
-		sub, openErr := cur.OpenRoot(leaf)
-		if ownsCur {
-			_ = cur.Close()
-		}
-		if openErr != nil {
-			return nil
-		}
-		sinfo, statErr := sub.Stat(".")
-		if statErr != nil || !sinfo.IsDir() || !os.SameFile(linfo, sinfo) {
-			_ = sub.Close()
-			return nil
-		}
-		startRoot = sub
-		ownsStart = true
-		startPrefix = relBaseSlash
-	}
-	if ownsStart {
-		defer startRoot.Close()
-	}
-
-	var collected []string
-	testparity.WalkOpenRootPreOrder(startRoot, testparity.RootWalkOptions{
-		MaxDepth:            maxTestsDocDirDepth,
-		StartRelPosix:       startPrefix,
-		RejectPathSepInName: true,
-		VerifyEntryLstat:    true,
-		SkipDir:             func(name, _ string) bool { return skipDocsDirs[name] },
-		MatchFile:           isTestsDocMarkdownFile,
-		VisitFile: func(_ *os.Root, relFilePosix, _, _ string) {
-			collected = append(collected, relFilePosix)
-		},
-	})
-	sort.Strings(collected)
-	return collected
+	return collectContainedMarkdownRelFiles(containedPath, repoRoot, isTestsDocMarkdownFile)
 }
 
 func splitMarkdownLines(content string) []string {
@@ -3767,15 +3674,22 @@ func checkNoTestFiguresGate(
 		}, []FigureViolation{}
 	}
 
-	info, statErr := os.Lstat(contained)
-	testsDocPresent := statErr == nil && (info.Mode().IsRegular() || info.IsDir())
-
 	violations := []FigureViolation{}
 	figParseErrors := []string{}
-	if testsDocPresent {
-		docViols, docErrs := scanContainedTestsDocForFigures(root, contained, cfg.Bar.RealCasesOnly)
-		violations = append(violations, docViols...)
-		figParseErrors = append(figParseErrors, docErrs...)
+	testsDocPresent := false
+	usedStaged, stagedPresent, stagedViols, stagedErrs := scanStagedTestsDocForFigures(root, contained, cfg.Bar.RealCasesOnly, gitCache)
+	if usedStaged {
+		testsDocPresent = stagedPresent
+		violations = append(violations, stagedViols...)
+		figParseErrors = append(figParseErrors, stagedErrs...)
+	} else {
+		info, statErr := os.Lstat(contained)
+		testsDocPresent = statErr == nil && (info.Mode().IsRegular() || info.IsDir())
+		if testsDocPresent {
+			docViols, docErrs := scanContainedTestsDocForFigures(root, contained, cfg.Bar.RealCasesOnly)
+			violations = append(violations, docViols...)
+			figParseErrors = append(figParseErrors, docErrs...)
+		}
 	}
 
 	diffViolCount := 0
@@ -3787,7 +3701,9 @@ func checkNoTestFiguresGate(
 			gitCache,
 			maxFigureViolations-len(violations),
 		)
-		if diffErr == nil {
+		if diffErr != nil {
+			figParseErrors = append(figParseErrors, prescreens.RedactSecretsInText(diffErr.Error()))
+		} else {
 			diffViolCount = len(diffViols)
 			violations = append(violations, diffViols...)
 			figParseErrors = append(figParseErrors, diffErrs...)
@@ -4365,11 +4281,12 @@ func ResolveRepoRoot(repoRoot string) (string, error) {
 	return ResolveExistingDir(expandedRepo, repoRoot, "repository", "resolve")
 }
 
-func prepareGitBarGate(
+func prepareGitBarGateWithOptions(
 	ctx context.Context,
 	root string,
 	cfg *config.Config,
 	baseRef *string,
+	stagedOnly bool,
 ) (context.Context, string, *gitContextCache, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -4399,8 +4316,18 @@ func prepareGitBarGate(
 		root:            resolvedRoot,
 		cfg:             cfg,
 		explicitBaseRef: validatedBase,
+		stagedOnly:      stagedOnly,
 	}
 	return ctx, resolvedRoot, gitCache, nil
+}
+
+func prepareGitBarGate(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	baseRef *string,
+) (context.Context, string, *gitContextCache, error) {
+	return prepareGitBarGateWithOptions(ctx, root, cfg, baseRef, false)
 }
 
 // CheckProtectedFilesGate evaluates the protected_files Bar gate using an
@@ -4447,31 +4374,17 @@ func runNoTestFiguresGateForBase(ctx context.Context, root string, cfg *config.C
 		res, _ := checkNoTestFiguresGate(ctx, root, cfg, nil, &parseErrors)
 		return res
 	}
-	resolvedRoot, err := ResolveRepoRoot(root)
+	var basePtr *string
+	if trimmed := strings.TrimSpace(baseRef); trimmed != "" {
+		basePtr = &trimmed
+	}
+	ctx, resolvedRoot, gitCache, err := prepareGitBarGateWithOptions(ctx, root, cfg, basePtr, false)
 	if err != nil {
 		return checks.CheckResult{
 			Name:   "no_test_figures_in_docs",
 			Status: checks.StatusFail,
-			Detail: err.Error(),
+			Detail: prescreens.RedactSecretsInText(err.Error()),
 		}
-	}
-	var explicitBase *string
-	if strings.TrimSpace(baseRef) != "" {
-		validated, berr := validateBarBaseRef(baseRef)
-		if berr != nil {
-			return checks.CheckResult{
-				Name:   "no_test_figures_in_docs",
-				Status: checks.StatusFail,
-				Detail: prescreens.RedactSecretsInText(berr.Error()),
-			}
-		}
-		explicitBase = &validated
-	}
-	gitCache := &gitContextCache{
-		ctx:             ctx,
-		root:            resolvedRoot,
-		cfg:             cfg,
-		explicitBaseRef: explicitBase,
 	}
 	var parseErrors []string
 	res, _ := checkNoTestFiguresGate(ctx, resolvedRoot, cfg, gitCache, &parseErrors)
@@ -4604,6 +4517,7 @@ type ResolvedGitInput struct {
 	CommittedChangedPaths []string
 	HasWorktreeChanges    bool
 	WorktreeChangedPaths  []string
+	DiffText              string
 }
 
 func collectResolvedGitChangedPaths(
@@ -4847,6 +4761,7 @@ func CheckFoldedGitBarGatesWithResolvedGit(
 				gitIn.CaseInsensitive,
 				repoDir,
 				changedPaths,
+				nil,
 			)
 			if err != nil {
 				return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
@@ -4938,6 +4853,7 @@ func CheckSpecialistGeneratedAtWithResolvedGit(
 		gitIn.CaseInsensitive,
 		repoDir,
 		changedPaths,
+		nil,
 	)
 	if err != nil {
 		return checks.CheckResult{}, err
@@ -5084,16 +5000,23 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 	} else {
 		gitHygieneCheck = doctor.CheckGitHygiene(ctx, root, cfg)
 	}
-	globalZeroFootprintCheck := checkGlobalZeroFootprintWithCache(ctx, root, cfg, gitCache)
-	unconfirmedIntentCheck := CheckUnconfirmedIntent(root, cfg, false)
+	globalZeroFootprintCheck := checkGlobalZeroFootprintWithCache(root, cfg, gitCache)
+	unconfirmedIntentCheck := checkUnconfirmedIntentWithCache(ctx, root, cfg, false, gitCache)
 	realCasesOnlyCheck := checkRealCasesOnlyWithCache(ctx, root, cfg, gitCache)
 	hygieneBaseRef := ""
-	if validatedBase != nil {
+	hygieneDiffBase := ""
+	if gctx, gerr := gitCache.get(); gerr == nil && gctx != nil && gctx.inGitRepo && gctx.toplevelResolveErr == nil {
+		hygieneBaseRef = gctx.effectiveBase
+		hygieneDiffBase = gctx.diffBase
+	}
+	if hygieneBaseRef == "" && validatedBase != nil {
 		hygieneBaseRef = *validatedBase
 	}
 	var findingsHygieneCheck checks.CheckResult
 	hygieneRep, hygieneErr := findings.CheckFindingsHygiene(ctx, root, findings.HygieneOptions{
 		BaseRef:          hygieneBaseRef,
+		DiffBase:         hygieneDiffBase,
+		StagedOnly:       opts.StagedOnly,
 		RequireZeroOpen:  false,
 		RequireCompleted: false,
 		HomeDir:          opts.HomeDir,

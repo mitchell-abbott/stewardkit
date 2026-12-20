@@ -988,13 +988,16 @@ func runFoldedBarGateChecksWithResolvedGit(
 	if err != nil {
 		return nil, wrapCheckBarError(err)
 	}
-	figBase := ""
-	if resolvedGitIn != nil && strings.TrimSpace(resolvedGitIn.EffectiveBase) != "" {
-		figBase = resolvedGitIn.EffectiveBase
-	} else if protBaseRef != nil {
-		figBase = *protBaseRef
+	var figCheck checks.CheckResult
+	if resolvedGitIn != nil {
+		figCheck = checkbar.CheckNoTestFiguresGateWithResolvedGit(ctx, repoRoot, cfg, *resolvedGitIn)
+	} else {
+		figBase := ""
+		if protBaseRef != nil {
+			figBase = *protBaseRef
+		}
+		figCheck = checkbar.CheckNoTestFiguresGateForBase(ctx, repoRoot, cfg, figBase)
 	}
-	figCheck := checkbar.CheckNoTestFiguresGateForBase(ctx, repoRoot, cfg, figBase)
 	return []checks.CheckResult{protCheck, figCheck, specGenCheck, specFreshCheck, intentPropCheck}, nil
 }
 
@@ -1022,6 +1025,7 @@ func runPreSweepChecks(
 		allowProtected,
 		false,
 		"",
+		"",
 		diskUsageFn,
 		baselineMode,
 		explicitBaseRef,
@@ -1040,6 +1044,7 @@ func runPreSweepChecksWithResolvedGit(
 	allowProtected bool,
 	allowDirty bool,
 	homeDir string,
+	resolvedDiffBase string,
 	diskUsageFn doctor.DiskUsageFunc,
 	baselineMode bool,
 	explicitBaseRef *string,
@@ -1075,12 +1080,25 @@ func runPreSweepChecksWithResolvedGit(
 	}
 	results = append(results, barChecks...)
 
-	results = append(results, checkbar.CheckGlobalZeroFootprint(ctx, repoRoot, cfg, gateBaseRef, false))
+	if resolvedGitIn != nil {
+		results = append(results, checkbar.CheckGlobalZeroFootprintWithResolvedGit(ctx, repoRoot, cfg, *resolvedGitIn))
+	} else {
+		results = append(results, checkbar.CheckGlobalZeroFootprint(ctx, repoRoot, cfg, gateBaseRef, false))
+	}
 	results = append(results, checkbar.CheckUnconfirmedIntent(repoRoot, cfg, false))
-	results = append(results, checkbar.CheckRealCasesOnlyProvenance(ctx, repoRoot, cfg, gateBaseRef, false))
+	if resolvedGitIn != nil {
+		results = append(results, checkbar.CheckRealCasesOnlyWithResolvedGit(ctx, repoRoot, cfg, *resolvedGitIn))
+	} else {
+		results = append(results, checkbar.CheckRealCasesOnlyProvenance(ctx, repoRoot, cfg, gateBaseRef, false))
+	}
 
+	hygDiffBase := strings.TrimSpace(resolvedDiffBase)
+	if hygDiffBase == "" && resolvedGitIn != nil {
+		hygDiffBase = strings.TrimSpace(resolvedGitIn.DiffBase)
+	}
 	hygRep, hygErr := findings.CheckFindingsHygiene(ctx, repoRoot, findings.HygieneOptions{
 		BaseRef:          gateBaseRef,
+		DiffBase:         hygDiffBase,
 		Branch:           branch,
 		RequireZeroOpen:  false,
 		RequireCompleted: false,
@@ -2589,6 +2607,7 @@ func runSweepPreChecksAndTests(
 			opts.AllowProtected,
 			opts.AllowDirty,
 			opts.HomeDir,
+			resolveSweepDiffBase(gitState),
 			opts.DiskUsageFn,
 			false,
 			nil,
@@ -3118,6 +3137,13 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		// and scope as checkbar.CheckFoldedGitBarGates (0 extra git spawns on
 		// clean trees; at most 1 porcelain -z --untracked-files=all on dirty trees).
 		if !(caseInsensitive && repoSubpath != "") {
+			// Pass pre-computed DiffText only when the working tree is clean and
+			// zero exempt files were excluded from diffs.diffText, ensuring
+			// checkbar sees an unfiltered diff identical to diffBase..headSHA.
+			unfilteredDiff := ""
+			if !gitState.hasWorktreeChanges && len(diffs.exemptFiles) == 0 {
+				unfilteredDiff = diffs.diffText
+			}
 			resolvedGitIn = &checkbar.ResolvedGitInput{
 				GitToplevel:           gitToplevel,
 				RepoSubpath:           repoSubpath,
@@ -3128,6 +3154,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 				CommittedChangedPaths: diffs.committedPaths,
 				HasWorktreeChanges:    gitState.hasWorktreeChanges,
 				WorktreeChangedPaths:  nil,
+				DiffText:              unfilteredDiff,
 			}
 		}
 	}
@@ -3253,10 +3280,18 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		}
 	}
 
+	effectiveOrch := strings.ToLower(strings.TrimSpace(cfg.OrchestrationMode))
+	if effectiveOrch == "" && specialistRouting != nil {
+		effectiveOrch = strings.ToLower(strings.TrimSpace(specialistRouting.OrchestrationMode))
+	}
+	pauseRequired := specialistRouting != nil &&
+		specialistRouting.PauseRequired &&
+		effectiveOrch != "single-agent"
+
 	freezeActive := false
 	freezePath := ""
 	var freezeOpts sweepreceipt.FreezeOptions
-	if opts.Freeze && audit.ok {
+	if opts.Freeze && audit.ok && !pauseRequired {
 		freezeOpts = sweepreceipt.FreezeOptions{
 			BaseRef: effectiveBase,
 			Reason:  "sweep-prep --freeze",

@@ -240,6 +240,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 			"intent_propagation",
 			"global_zero_footprint",
 			"unconfirmed_intent",
+			"real_cases_only",
 			"findings_hygiene",
 			"secret_scan",
 			"python_compat",
@@ -3272,6 +3273,63 @@ func TestCheckDeliveryWave4AAheadFFOnlyAndEphemeralArtifacts(t *testing.T) {
 		figPass := checksByName(repPass.Checks)["no_test_figures_in_docs"]
 		if figPass.Status != checks.StatusPass || !strings.Contains(figPass.Detail, "skipped (docs/tests.md not present; bar.require_tests_doc_parity = false)") {
 			t.Fatalf("expected preserved skip message in no_test_figures_in_docs, got %+v", figPass)
+		}
+	})
+
+	t.Run("real_cases_only", func(t *testing.T) {
+		t.Parallel()
+		home, repo := setupDeliveryRepo(t, "direct-merge", "feat/real-cases")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		cfg.Bar.RealCasesOnly = true
+		cfg.Bar.RequireTestsDocParity = false
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatalf("config.WriteConfig(real_cases_only): %v", err)
+		}
+		// Add an edge-case test entry in docs/tests.md missing provenance (date + source).
+		writeTestFile(t, filepath.Join(repo, "docs", "tests.md"), "# Tests\n\n### tests/test_app.py\n\n- `test_edge_case`: handles nil input.\n")
+		runGitTest(t, repo, "add", ".stewardkit.toml", "docs/tests.md")
+		runGitTest(t, repo, "commit", "-m", "enable real_cases_only without provenance")
+
+		repFail, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(real_cases_only fail) err: %v", err)
+		}
+		if repFail.OK {
+			t.Fatalf("expected CheckDelivery FAIL on real_cases_only provenance violation; checks=%+v", repFail.Checks)
+		}
+		rcFail := checksByName(repFail.Checks)["real_cases_only"]
+		if rcFail.Status != checks.StatusFail || !strings.Contains(rcFail.Detail, "docs/tests.md") {
+			t.Fatalf("expected real_cases_only FAIL citing docs/tests.md, got %+v", rcFail)
+		}
+
+		// Add real-case date + source provenance citation -> PASS.
+		writeTestFile(t, filepath.Join(repo, "docs", "tests.md"), "# Tests\n\n### tests/test_app.py\n\n- `test_edge_case`: handles nil input (real case: 2026-12-19, issue #42).\n")
+		runGitTest(t, repo, "add", "docs/tests.md")
+		runGitTest(t, repo, "commit", "-m", "add real-case provenance citation")
+
+		repPass, err := CheckDelivery(ctx, repo, DeliveryOptions{
+			SkipCI:          true,
+			SkipSweepVerify: true,
+			HomeDir:         home,
+			DiskUsageFn:     ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("CheckDelivery(real_cases_only pass) err: %v", err)
+		}
+		if !repPass.OK {
+			t.Fatalf("expected CheckDelivery PASS once provenance citation added; checks=%+v", repPass.Checks)
+		}
+		if rcPass := checksByName(repPass.Checks)["real_cases_only"]; rcPass.Status != checks.StatusPass {
+			t.Fatalf("expected real_cases_only PASS, got %+v", rcPass)
 		}
 	})
 }

@@ -36,13 +36,13 @@ var canonicalClaudeEvents = []claudeCanonicalEventSpec{
 	{
 		event:   GuardEventPreToolUse,
 		matcher: "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|invoke_subagent",
-		command: "stewardkit hooks guard --event PreToolUse",
+		command: "stewardkit hooks guard --event PreToolUse --format claude",
 		timeout: 10,
 	},
 	{
 		event:   GuardEventPostToolUse,
 		matcher: "Write|Edit|MultiEdit|NotebookEdit|Agent|Task|invoke_subagent",
-		command: "stewardkit hooks guard --event PostToolUse",
+		command: "stewardkit hooks guard --event PostToolUse --format claude",
 		timeout: 15,
 	},
 	{
@@ -166,31 +166,42 @@ func resolveHarnessSettingsBase(repoRoot string, opts HarnessHookOptions) (baseD
 	return resolvedRepo, 0o755, 0o644, nil
 }
 
-func readExistingClaudeSettings(baseDir string) (settings map[string]any, settingsPath string, exists bool, err error) {
-	expectedPath := filepath.Join(baseDir, ".claude", "settings.json")
-	claudeRoot, claudeAbs, openErr := fsutil.OpenVerifiedSegmentsInRoot(baseDir, []string{".claude"})
+func readExistingHarnessJSON(
+	baseDir string,
+	segments []string,
+	fileName, dirLabel, fileLabel string,
+) (doc map[string]any, settingsPath string, exists bool, err error) {
+	expectedParts := make([]string, 0, len(segments)+2)
+	expectedParts = append(expectedParts, baseDir)
+	expectedParts = append(expectedParts, segments...)
+	expectedParts = append(expectedParts, fileName)
+	expectedPath := filepath.Join(expectedParts...)
+
+	dirRoot, dirAbs, openErr := fsutil.OpenVerifiedSegmentsInRoot(baseDir, segments)
 	if openErr != nil {
 		if errors.Is(openErr, os.ErrNotExist) {
 			return nil, expectedPath, false, nil
 		}
 		return nil, expectedPath, false, wrapHooksError(
 			openErr,
-			"unable to open .claude directory inside %q: %s",
+			"unable to open %s inside %q: %s",
+			dirLabel,
 			prescreens.RedactSecretsInText(baseDir),
 			prescreens.RedactSecretsInText(openErr.Error()),
 		)
 	}
-	defer claudeRoot.Close()
+	defer dirRoot.Close()
 
-	fullPath := filepath.Join(claudeAbs, "settings.json")
-	raw, readErr := fsutil.ReadRegularUTF8InOpenRoot(claudeRoot, "settings.json", fullPath, maxSettingsFileBytes)
+	fullPath := filepath.Join(dirAbs, fileName)
+	raw, readErr := fsutil.ReadRegularUTF8InOpenRoot(dirRoot, fileName, fullPath, maxSettingsFileBytes)
 	if readErr != nil {
 		if errors.Is(readErr, os.ErrNotExist) {
 			return nil, fullPath, false, nil
 		}
 		return nil, fullPath, false, wrapHooksError(
 			readErr,
-			"unable to read Claude settings %q: %s",
+			"unable to read %s %q: %s",
+			fileLabel,
 			prescreens.RedactSecretsInText(fullPath),
 			prescreens.RedactSecretsInText(readErr.Error()),
 		)
@@ -204,15 +215,20 @@ func readExistingClaudeSettings(baseDir string) (settings map[string]any, settin
 	if jerr := json.Unmarshal([]byte(trimmed), &parsed); jerr != nil {
 		return nil, fullPath, true, wrapHooksError(
 			jerr,
-			"invalid JSON in Claude settings %q: %s",
+			"invalid JSON in %s %q: %s",
+			fileLabel,
 			prescreens.RedactSecretsInText(fullPath),
 			prescreens.RedactSecretsInText(jerr.Error()),
 		)
 	}
 	if parsed == nil {
-		return nil, fullPath, true, newHooksError("Claude settings %q must be a JSON object", prescreens.RedactSecretsInText(fullPath))
+		return nil, fullPath, true, newHooksError("%s %q must be a JSON object", fileLabel, prescreens.RedactSecretsInText(fullPath))
 	}
 	return parsed, fullPath, true, nil
+}
+
+func readExistingClaudeSettings(baseDir string) (settings map[string]any, settingsPath string, exists bool, err error) {
+	return readExistingHarnessJSON(baseDir, []string{".claude"}, "settings.json", ".claude directory", "Claude settings")
 }
 
 func isStewardKitHookCommand(cmd string) bool {
@@ -578,53 +594,8 @@ func antigravityHooksTargetSegments(userLevel bool) ([]string, string) {
 }
 
 func readExistingAntigravityHooks(baseDir string, userLevel bool) (hooksDoc map[string]any, settingsPath string, exists bool, err error) {
-	segments, relFile := antigravityHooksTargetSegments(userLevel)
-	expectedPath := filepath.Join(baseDir, filepath.FromSlash(relFile))
-	dirRoot, dirAbs, openErr := fsutil.OpenVerifiedSegmentsInRoot(baseDir, segments)
-	if openErr != nil {
-		if errors.Is(openErr, os.ErrNotExist) {
-			return nil, expectedPath, false, nil
-		}
-		return nil, expectedPath, false, wrapHooksError(
-			openErr,
-			"unable to open Antigravity hooks directory inside %q: %s",
-			prescreens.RedactSecretsInText(baseDir),
-			prescreens.RedactSecretsInText(openErr.Error()),
-		)
-	}
-	defer dirRoot.Close()
-
-	fullPath := filepath.Join(dirAbs, "hooks.json")
-	raw, readErr := fsutil.ReadRegularUTF8InOpenRoot(dirRoot, "hooks.json", fullPath, maxSettingsFileBytes)
-	if readErr != nil {
-		if errors.Is(readErr, os.ErrNotExist) {
-			return nil, fullPath, false, nil
-		}
-		return nil, fullPath, false, wrapHooksError(
-			readErr,
-			"unable to read Antigravity hooks %q: %s",
-			prescreens.RedactSecretsInText(fullPath),
-			prescreens.RedactSecretsInText(readErr.Error()),
-		)
-	}
-
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return map[string]any{}, fullPath, true, nil
-	}
-	var parsed map[string]any
-	if jerr := json.Unmarshal([]byte(trimmed), &parsed); jerr != nil {
-		return nil, fullPath, true, wrapHooksError(
-			jerr,
-			"invalid JSON in Antigravity hooks %q: %s",
-			prescreens.RedactSecretsInText(fullPath),
-			prescreens.RedactSecretsInText(jerr.Error()),
-		)
-	}
-	if parsed == nil {
-		return nil, fullPath, true, newHooksError("Antigravity hooks %q must be a JSON object", prescreens.RedactSecretsInText(fullPath))
-	}
-	return parsed, fullPath, true, nil
+	segments, _ := antigravityHooksTargetSegments(userLevel)
+	return readExistingHarnessJSON(baseDir, segments, "hooks.json", "Antigravity hooks directory", "Antigravity hooks")
 }
 
 func flatEventHasCommand(list []any, wantCmd string) bool {

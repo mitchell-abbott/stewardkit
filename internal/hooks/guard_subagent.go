@@ -13,6 +13,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
@@ -33,40 +34,71 @@ var (
 		"swarm":           true,
 	}
 
-	subagentSkillPathRE   = regexp.MustCompile("(?i)(?:^|[\\s\"'(\\[`:=,])((?:[^\\s\"'()\\[\\]`<>]*[/\\\\])?SKILL\\.md)\\b")
-	loadedSkillCitationRE = regexp.MustCompile(`(?i)loaded skill:\s+\S+`)
+	subagentSkillPathRE        = regexp.MustCompile("(?i)(?:^|[\\s\"'(\\[`:=,])((?:[^\\s\"'()\\[\\]`<>]*[/\\\\])?SKILL\\.md)\\b")
+	subagentBacktickSkillRE    = regexp.MustCompile("(?i)`((?:[^\\r\\n`]*[/\\\\])?SKILL\\.md)`")
+	subagentDoubleQuoteSkillRE = regexp.MustCompile(`(?i)"((?:[^\r\n"]*[/\\])?SKILL\.md)"`)
+	subagentSingleQuoteSkillRE = regexp.MustCompile(`(?i)'((?:[^\r\n']*[/\\])?SKILL\.md)'`)
+	subagentParenSkillRE       = regexp.MustCompile(`(?i)\(((?:[^\r\n()]*[/\\])?SKILL\.md)\)`)
+	loadedSkillCitationRE      = regexp.MustCompile(`(?i)loaded skill:\s+\S+`)
 
 	subagentPromptKeys = []string{"prompt", "Prompt", "task", "Task", "message", "Message", "brief", "Brief"}
 	subagentTypeKeys   = []string{"subagent_type", "SubagentType", "type_name", "TypeName", "Role", "role", "name", "Name"}
 	swarmActionKeys    = []string{"action", "Action"}
 )
 
-func extractFirstStringField(toolInput map[string]any, keys []string) string {
+func extractAllStringFields(toolInput map[string]any, keys []string) []string {
 	if len(toolInput) == 0 {
-		return ""
+		return nil
 	}
+	var out []string
 	for _, k := range keys {
 		if raw, ok := toolInput[k].(string); ok {
 			if trimmed := strings.TrimSpace(raw); trimmed != "" {
-				return trimmed
+				out = append(out, trimmed)
 			}
 		}
 	}
-	return ""
+	return out
 }
 
-func isSpecialistAuthorPrompt(lowerPrompt string) bool {
-	return strings.Contains(lowerPrompt, "specialist author") && strings.Contains(lowerPrompt, "skills validate")
-}
-
-func extractSubagentSkillPaths(prompt string) []string {
-	matches := subagentSkillPathRE.FindAllStringSubmatch(prompt, maxSubagentSkillPathChecks)
-	if len(matches) == 0 {
-		return nil
+func isNonSpawnSwarmCall(toolName string, toolInput map[string]any) bool {
+	if !strings.EqualFold(strings.TrimSpace(toolName), "swarm") {
+		return false
 	}
-	out := make([]string, 0, len(matches))
-	seen := make(map[string]bool, len(matches))
+	actions := extractAllStringFields(toolInput, swarmActionKeys)
+	if len(actions) == 0 {
+		return true
+	}
+	distinct := make(map[string]bool, len(actions))
+	for _, a := range actions {
+		low := strings.ToLower(a)
+		if low == "add" {
+			return false
+		}
+		distinct[low] = true
+	}
+	// Fail closed when conflicting action keys exist (e.g., action="status" + Action="kill").
+	return len(distinct) == 1
+}
+
+func hasRawDotDotSegment(raw string) bool {
+	start := 0
+	for i := 0; i <= len(raw); i++ {
+		if i == len(raw) || raw[i] == '/' || raw[i] == '\\' {
+			if raw[start:i] == ".." {
+				return true
+			}
+			start = i + 1
+		}
+	}
+	return false
+}
+
+func appendUniqueSkillMatches(dst []string, seen map[string]bool, matches [][]string) []string {
 	for _, m := range matches {
+		if len(dst) >= maxSubagentSkillPathChecks {
+			return dst
+		}
 		if len(m) < 2 {
 			continue
 		}
@@ -75,47 +107,91 @@ func extractSubagentSkillPaths(prompt string) []string {
 			continue
 		}
 		seen[cand] = true
-		out = append(out, cand)
+		dst = append(dst, cand)
+	}
+	return dst
+}
+
+func extractSubagentSkillPaths(prompt string) []string {
+	if prompt == "" {
+		return nil
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0, 4)
+	for _, re := range []*regexp.Regexp{
+		subagentBacktickSkillRE,
+		subagentDoubleQuoteSkillRE,
+		subagentSingleQuoteSkillRE,
+		subagentParenSkillRE,
+		subagentSkillPathRE,
+	} {
+		out = appendUniqueSkillMatches(out, seen, re.FindAllStringSubmatch(prompt, maxSubagentSkillPathChecks))
+		if len(out) >= maxSubagentSkillPathChecks {
+			break
+		}
 	}
 	return out
 }
 
 func expandSkillTildePath(raw, homeDir string) (string, bool) {
-	if raw == "~" {
+	if raw == "" || raw == "~" || strings.IndexByte(raw, 0) >= 0 || hasRawDotDotSegment(raw) {
 		return "", false
 	}
 	if strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`) {
-		if trimmedHome := strings.TrimSpace(homeDir); trimmedHome != "" {
-			return filepath.Join(trimmedHome, filepath.FromSlash(raw[2:])), true
+		base := strings.TrimSpace(homeDir)
+		if base == "" {
+			expanded, err := config.ExpandUser("~")
+			if err != nil || strings.TrimSpace(expanded) == "" {
+				return "", false
+			}
+			base = expanded
 		}
-		expanded, err := config.ExpandUser(raw)
-		if err != nil {
-			return "", false
-		}
-		return expanded, true
+		return fsutil.JoinPreservingRaw(base, raw[2:]), true
 	}
 	return raw, true
 }
 
-func isRegularNonSymlinkRelSkill(rootHandle *os.Root, rawRel string) bool {
-	if rootHandle == nil || rawRel == "" || strings.IndexByte(rawRel, 0) >= 0 {
-		return false
+func normalizeSafeRelSkillPath(rawRel string) (string, bool) {
+	if rawRel == "" || strings.IndexByte(rawRel, 0) >= 0 || hasRawDotDotSegment(rawRel) {
+		return "", false
 	}
-	clean := path.Clean(strings.TrimPrefix(filepath.ToSlash(rawRel), "./"))
+	slashed := filepath.ToSlash(rawRel)
+	for strings.HasPrefix(slashed, "./") {
+		slashed = slashed[2:]
+	}
+	clean := path.Clean(slashed)
 	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
-		return false
+		return "", false
 	}
-	info, err := rootHandle.Lstat(clean)
-	return err == nil && !fsutil.IsInfoSymlinkOrJunction(info) && info.Mode().IsRegular()
+	return clean, true
 }
 
-func isRegularNonSymlinkAbsSkill(absPath, resolvedRoot, platform string, rootHandle *os.Root) bool {
-	if absPath == "" || strings.IndexByte(absPath, 0) >= 0 || !filepath.IsAbs(absPath) {
+func isRegularNonSymlinkRelSkill(rootHandle *os.Root, rawRel string) bool {
+	if rootHandle == nil {
 		return false
 	}
-	parentDir := filepath.Dir(absPath)
-	baseName := filepath.Base(absPath)
-	if baseName == "" || baseName == "." || baseName == ".." {
+	cleanRel, ok := normalizeSafeRelSkillPath(rawRel)
+	if !ok {
+		return false
+	}
+	f, _, err := fsutil.OpenRegularInOpenRoot(rootHandle, cleanRel)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
+}
+
+func isRegularNonSymlinkAbsSkill(rawAbs, resolvedRoot, platform string, rootHandle *os.Root) bool {
+	if rawAbs == "" || strings.IndexByte(rawAbs, 0) >= 0 || hasRawDotDotSegment(rawAbs) || !filepath.IsAbs(rawAbs) {
+		return false
+	}
+	if err := fsutil.CheckSymlinksBeforeDotDot(rawAbs); err != nil {
+		return false
+	}
+	parentDir := fsutil.RawParentDirOS(rawAbs)
+	baseName := filepath.Base(rawAbs)
+	if parentDir == "" || baseName == "" || baseName == "." || baseName == ".." {
 		return false
 	}
 	validatedParent, err := fsutil.ValidateDirPathNoSymlinkLeaf(parentDir)
@@ -123,7 +199,7 @@ func isRegularNonSymlinkAbsSkill(absPath, resolvedRoot, platform string, rootHan
 		return false
 	}
 	if rootHandle != nil && resolvedRoot != "" {
-		joined := filepath.Join(validatedParent, baseName)
+		joined := fsutil.JoinPreservingRaw(validatedParent, baseName)
 		if rel, inside := containmentRelativePath(resolvedRoot, joined, platform); inside {
 			return isRegularNonSymlinkRelSkill(rootHandle, rel)
 		}
@@ -134,8 +210,12 @@ func isRegularNonSymlinkAbsSkill(absPath, resolvedRoot, platform string, rootHan
 	}
 	defer parentRoot.Close()
 
-	info, err := parentRoot.Lstat(baseName)
-	return err == nil && !fsutil.IsInfoSymlinkOrJunction(info) && info.Mode().IsRegular()
+	f, _, err := fsutil.OpenRegularInOpenRoot(parentRoot, baseName)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
 }
 
 func hasExistingRegularSkillFile(candidates []string, resolvedRoot string, opts GuardOptions) bool {
@@ -152,7 +232,7 @@ func hasExistingRegularSkillFile(candidates []string, resolvedRoot string, opts 
 
 	for _, raw := range candidates {
 		expanded, ok := expandSkillTildePath(raw, opts.HomeDir)
-		if !ok || expanded == "" {
+		if !ok {
 			continue
 		}
 		if filepath.IsAbs(expanded) {
@@ -162,6 +242,216 @@ func hasExistingRegularSkillFile(candidates []string, resolvedRoot string, opts 
 			continue
 		}
 		if isRegularNonSymlinkRelSkill(rootHandle, expanded) {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyNoSymlinkAncestorsInRoot(resolvedRoot, relPosix string) bool {
+	if resolvedRoot == "" || relPosix == "" || hasRawDotDotSegment(relPosix) {
+		return false
+	}
+	rootHandle, err := fsutil.OpenVerifiedDirRoot(resolvedRoot)
+	if err != nil {
+		return false
+	}
+	defer rootHandle.Close()
+
+	parts := strings.Split(relPosix, "/")
+	cur := ""
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		info, lerr := rootHandle.Lstat(cur)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				return true
+			}
+			return false
+		}
+		if fsutil.IsInfoSymlinkOrJunction(info) {
+			return false
+		}
+		if i < len(parts)-1 && !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyNoExistingSymlinkChainAbs(rawAbs string) bool {
+	if err := fsutil.CheckSymlinksBeforeDotDot(rawAbs); err != nil {
+		return false
+	}
+	if info, err := os.Lstat(rawAbs); err == nil {
+		if fsutil.IsInfoSymlinkOrJunction(info) {
+			return false
+		}
+	}
+	parent := fsutil.RawParentDirOS(rawAbs)
+	for depth := 0; depth < 32 && parent != ""; depth++ {
+		if info, err := os.Lstat(parent); err == nil {
+			if fsutil.IsInfoSymlinkOrJunction(info) || !info.IsDir() {
+				return false
+			}
+			_, verr := fsutil.ValidateDirPathNoSymlinkLeaf(parent)
+			return verr == nil
+		}
+		next := fsutil.RawParentDirOS(parent)
+		if next == parent {
+			break
+		}
+		parent = next
+	}
+	return false
+}
+
+func isValidRepoAuthorTarget(expanded, resolvedRoot string, cfg *config.Config, opts GuardOptions) bool {
+	if resolvedRoot == "" {
+		return false
+	}
+	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
+	relPosix := ""
+	if filepath.IsAbs(expanded) {
+		if !verifyNoExistingSymlinkChainAbs(expanded) {
+			return false
+		}
+		rel, inside := containmentRelativePath(resolvedRoot, expanded, opts.Platform)
+		if !inside {
+			return false
+		}
+		relPosix = rel
+	} else {
+		clean, ok := normalizeSafeRelSkillPath(expanded)
+		if !ok {
+			return false
+		}
+		relPosix = clean
+	}
+	domain, ok := extractRepoSpecialistDomain(relPosix, cfg, caseInsensitive, opts.Platform)
+	if !ok {
+		return false
+	}
+	if _, err := skills.ValidateDomainSlug(domain); err != nil {
+		return false
+	}
+	return verifyNoSymlinkAncestorsInRoot(resolvedRoot, relPosix)
+}
+
+func canonicalizeStoreDirForMatch(rawDir string) string {
+	clean := filepath.Clean(rawDir)
+	if resolved, err := fsutil.ResolvePathStrictCycles(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	var tail []string
+	cur := clean
+	for depth := 0; depth < 32 && cur != ""; depth++ {
+		parent := fsutil.RawParentDirOS(cur)
+		if parent == "" || parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := fsutil.ResolvePathStrictCycles(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+	return clean
+}
+
+func storeDirsEqual(a, b, platform string) bool {
+	ca := strings.TrimRight(filepath.ToSlash(canonicalizeStoreDirForMatch(a)), "/")
+	cb := strings.TrimRight(filepath.ToSlash(canonicalizeStoreDirForMatch(b)), "/")
+	if isCaseInsensitivePlatform(platform) {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func isValidCacheAuthorTarget(expanded, resolvedRoot string, cfg *config.Config, opts GuardOptions) bool {
+	if resolvedRoot == "" || !filepath.IsAbs(expanded) {
+		return false
+	}
+	if _, inside := containmentRelativePath(resolvedRoot, expanded, opts.Platform); inside {
+		return false
+	}
+	if !verifyNoExistingSymlinkChainAbs(expanded) {
+		return false
+	}
+	if !strings.EqualFold(filepath.Base(expanded), "SKILL.md") {
+		return false
+	}
+	domainDir := fsutil.RawParentDirOS(expanded)
+	if domainDir == "" {
+		return false
+	}
+	slug := filepath.Base(domainDir)
+	if _, err := skills.ValidateDomainSlug(slug); err != nil {
+		return false
+	}
+	storeDir := fsutil.RawParentDirOS(domainDir)
+	if storeDir == "" {
+		return false
+	}
+	if expectedDir, kind, err := skills.ResolveTailoredStoreDir(skills.TailorStoreOptions{
+		RepoRoot: resolvedRoot,
+		Config:   cfg,
+		HomeDir:  opts.HomeDir,
+		Env:      opts.Env,
+		Platform: opts.Platform,
+	}); err == nil && kind == skills.TailoredStorageCache {
+		if storeDirsEqual(storeDir, expectedDir, opts.Platform) {
+			return true
+		}
+	}
+	repoCacheID, err := skills.RepoCacheID(resolvedRoot)
+	if err != nil || strings.TrimSpace(repoCacheID) == "" {
+		return false
+	}
+	storeSlash := strings.ToLower(strings.TrimRight(filepath.ToSlash(canonicalizeStoreDirForMatch(storeDir)), "/"))
+	return strings.HasSuffix(storeSlash, "/stewardkit/tailored/"+strings.ToLower(repoCacheID))
+}
+
+func isValidSpecialistAuthorPrompt(prompt, resolvedRoot string, cfg *config.Config, opts GuardOptions) bool {
+	if cfg == nil || strings.EqualFold(strings.TrimSpace(cfg.Specialists.TailorMissing), "off") {
+		return false
+	}
+	lowerPrompt := strings.ToLower(prompt)
+	if !strings.Contains(lowerPrompt, "specialist author") {
+		return false
+	}
+	if !strings.Contains(lowerPrompt, "skills tailor-brief") && !strings.Contains(lowerPrompt, "skills validate") {
+		return false
+	}
+	skillPaths := extractSubagentSkillPaths(prompt)
+	if len(skillPaths) == 0 {
+		return false
+	}
+	isRepoStorage := cfg.Mode == config.ModeProject && strings.EqualFold(strings.TrimSpace(cfg.Specialists.Storage), "repo")
+	for _, raw := range skillPaths {
+		expanded, ok := expandSkillTildePath(raw, opts.HomeDir)
+		if !ok {
+			continue
+		}
+		if isRepoStorage {
+			if isValidRepoAuthorTarget(expanded, resolvedRoot, cfg, opts) {
+				return true
+			}
+			continue
+		}
+		if isValidCacheAuthorTarget(expanded, resolvedRoot, cfg, opts) {
 			return true
 		}
 	}
@@ -214,13 +504,25 @@ func discoverRepoSpecialistDomains(resolvedRoot string, cfg *config.Config) []st
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 			continue
 		}
-		info, lerr := specRoot.Lstat(name + "/SKILL.md")
-		if lerr == nil && !fsutil.IsInfoSymlinkOrJunction(info) && info.Mode().IsRegular() {
+		if f, _, oerr := fsutil.OpenRegularInOpenRoot(specRoot, name+"/SKILL.md"); oerr == nil {
+			_ = f.Close()
 			domains = append(domains, name)
 		}
 	}
 	slices.Sort(domains)
 	return domains
+}
+
+func isSubagentBindingEnforced(resolvedRoot string, cfg *config.Config) (bool, []string) {
+	if cfg == nil || strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
+		return false, nil
+	}
+	repoDomains := discoverRepoSpecialistDomains(resolvedRoot, cfg)
+	isAutoTailor := strings.EqualFold(strings.TrimSpace(cfg.Specialists.TailorMissing), "auto")
+	if !cfg.RequireSpecialistSkills && len(repoDomains) == 0 && !isAutoTailor {
+		return false, nil
+	}
+	return true, repoDomains
 }
 
 func formatUnboundSubagentReason(subagentType string, hasSkillRef, hasExistingSkill, hasCitationReq bool, repoDomains []string) string {
@@ -252,12 +554,19 @@ func formatUnboundSubagentReason(subagentType string, hasSkillRef, hasExistingSk
 	)
 }
 
-func isNonSpawnSwarmCall(toolName string, toolInput map[string]any) bool {
-	if !strings.EqualFold(strings.TrimSpace(toolName), "swarm") {
-		return false
+func validateSingleSubagentPrompt(
+	prompt, resolvedRoot string,
+	cfg *config.Config,
+	opts GuardOptions,
+) (ok, hasSkillRef, hasExistingSkill, hasCitationReq bool) {
+	if isValidSpecialistAuthorPrompt(prompt, resolvedRoot, cfg, opts) {
+		return true, true, true, true
 	}
-	action := strings.ToLower(strings.TrimSpace(extractFirstStringField(toolInput, swarmActionKeys)))
-	return action != "add"
+	skillPaths := extractSubagentSkillPaths(prompt)
+	hasSkillRef = len(skillPaths) > 0
+	hasCitationReq = strings.Contains(strings.ToLower(prompt), "loaded skill:")
+	hasExistingSkill = hasSkillRef && hasExistingRegularSkillFile(skillPaths, resolvedRoot, opts)
+	return hasSkillRef && hasExistingSkill && hasCitationReq, hasSkillRef, hasExistingSkill, hasCitationReq
 }
 
 func checkPreToolUseSubagentSpawn(
@@ -271,29 +580,25 @@ func checkPreToolUseSubagentSpawn(
 	if isNonSpawnSwarmCall(input.ToolName, input.ToolInput) {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
-	if strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
+	enforced, repoDomains := isSubagentBindingEnforced(resolvedRoot, cfg)
+	if !enforced {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
 
-	repoDomains := discoverRepoSpecialistDomains(resolvedRoot, cfg)
-	isAutoTailor := strings.EqualFold(strings.TrimSpace(cfg.Specialists.TailorMissing), "auto")
-	if !cfg.RequireSpecialistSkills && len(repoDomains) == 0 && !isAutoTailor {
-		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
+	prompts := extractAllStringFields(input.ToolInput, subagentPromptKeys)
+	allValid := len(prompts) > 0
+	failHasSkillRef, failHasExisting, failHasCitation := false, false, false
+	for _, prompt := range prompts {
+		ok, hasRef, hasEx, hasCit := validateSingleSubagentPrompt(prompt, resolvedRoot, cfg, opts)
+		if !ok {
+			allValid = false
+			failHasSkillRef = hasRef
+			failHasExisting = hasEx
+			failHasCitation = hasCit
+			break
+		}
 	}
-
-	prompt := extractFirstStringField(input.ToolInput, subagentPromptKeys)
-	lowerPrompt := strings.ToLower(prompt)
-	skillPaths := extractSubagentSkillPaths(prompt)
-	hasSkillRef := len(skillPaths) > 0
-	isAuthoring := isSpecialistAuthorPrompt(lowerPrompt)
-	hasCitationReq := strings.Contains(lowerPrompt, "loaded skill:")
-
-	if hasSkillRef && isAuthoring {
-		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
-	}
-
-	hasExistingSkill := hasSkillRef && hasExistingRegularSkillFile(skillPaths, resolvedRoot, opts)
-	if hasSkillRef && hasExistingSkill && hasCitationReq {
+	if allValid {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
 
@@ -314,8 +619,11 @@ func checkPreToolUseSubagentSpawn(
 		}
 	}
 
-	subagentType := extractFirstStringField(input.ToolInput, subagentTypeKeys)
-	reason := formatUnboundSubagentReason(subagentType, hasSkillRef, hasExistingSkill, hasCitationReq, repoDomains)
+	subagentType := ""
+	if types := extractAllStringFields(input.ToolInput, subagentTypeKeys); len(types) > 0 {
+		subagentType = types[0]
+	}
+	reason := formatUnboundSubagentReason(subagentType, failHasSkillRef, failHasExisting, failHasCitation, repoDomains)
 	return denyGuardDecision(cfg.Mode, event, "unbound_subagent_spawn", reason), nil
 }
 
@@ -390,16 +698,25 @@ func extractBoundedResponseText(v any) string {
 	return b.String()
 }
 
-func evaluatePostToolUseSubagent(cfg *config.Config, input GuardInput) *GuardDecision {
+func evaluatePostToolUseSubagent(resolvedRoot string, cfg *config.Config, input GuardInput, opts GuardOptions) *GuardDecision {
 	if isNonSpawnSwarmCall(input.ToolName, input.ToolInput) {
 		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
 	}
-	if strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
+	if enforced, _ := isSubagentBindingEnforced(resolvedRoot, cfg); !enforced {
 		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
 	}
-	lowerPrompt := strings.ToLower(extractFirstStringField(input.ToolInput, subagentPromptKeys))
-	if isSpecialistAuthorPrompt(lowerPrompt) {
-		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
+	prompts := extractAllStringFields(input.ToolInput, subagentPromptKeys)
+	if len(prompts) > 0 {
+		allAuthoring := true
+		for _, prompt := range prompts {
+			if !isValidSpecialistAuthorPrompt(prompt, resolvedRoot, cfg, opts) {
+				allAuthoring = false
+				break
+			}
+		}
+		if allAuthoring {
+			return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
+		}
 	}
 	respText := extractBoundedResponseText(input.ToolResponse)
 	if strings.TrimSpace(respText) != "" && !loadedSkillCitationRE.MatchString(respText) {

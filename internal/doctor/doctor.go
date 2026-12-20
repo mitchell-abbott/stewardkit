@@ -672,6 +672,23 @@ func validateAntigravityGroupedEvent(label, eventName string, rawVal any) []stri
 	return errs
 }
 
+func validateAntigravityFlatEvent(label, eventName string, rawVal any) []string {
+	handlers, ok := rawVal.([]any)
+	if !ok || len(handlers) == 0 {
+		return []string{fmt.Sprintf("%s stewardkit-guard.%s must be a non-empty list", label, eventName)}
+	}
+	var errs []string
+	for idx, rawHandler := range handlers {
+		cmdObj, ok := rawHandler.(map[string]any)
+		if !ok {
+			errs = append(errs, fmt.Sprintf("%s stewardkit-guard.%s[%d] must be a JSON object", label, eventName, idx))
+			continue
+		}
+		errs = append(errs, validateHookCommandObj(label, fmt.Sprintf("stewardkit-guard.%s[%d]", eventName, idx), cmdObj, false)...)
+	}
+	return errs
+}
+
 func validateAntigravityHooksManifest(kitRoot, relPath string) []string {
 	label := path.Clean(strings.ReplaceAll(relPath, `\`, "/"))
 	data, errMsg := readBoundedJSONInKitRoot(kitRoot, label, label)
@@ -679,41 +696,50 @@ func validateAntigravityHooksManifest(kitRoot, relPath string) []string {
 		return []string{errMsg}
 	}
 
+	var errs []string
+	topKeys := make([]string, 0, len(data))
+	for k := range data {
+		topKeys = append(topKeys, k)
+	}
+	sort.Strings(topKeys)
+	for _, k := range topKeys {
+		if k != "stewardkit-guard" {
+			errs = append(errs, fmt.Sprintf(
+				"%s contains unexpected top-level key %q (only 'stewardkit-guard' is allowed)",
+				label, prescreens.RedactSecretsInText(k),
+			))
+		}
+	}
+
 	rawGuard, hasGuard := data["stewardkit-guard"]
 	guardObj, ok := rawGuard.(map[string]any)
 	if !hasGuard || !ok || len(guardObj) == 0 {
-		return []string{fmt.Sprintf("%s missing non-empty 'stewardkit-guard' object", label)}
+		return append(errs, fmt.Sprintf("%s missing non-empty 'stewardkit-guard' object", label))
 	}
 
-	var errs []string
-	rawPre, hasPre := guardObj["PreToolUse"]
-	if !hasPre {
-		errs = append(errs, fmt.Sprintf("%s missing required hook event 'PreToolUse'", label))
-	} else {
-		errs = append(errs, validateAntigravityGroupedEvent(label, "PreToolUse", rawPre)...)
-	}
-	if rawPost, hasPost := guardObj["PostToolUse"]; hasPost {
-		errs = append(errs, validateAntigravityGroupedEvent(label, "PostToolUse", rawPost)...)
+	for _, reqEvent := range []string{"PreToolUse", "SessionStart", "Stop"} {
+		if _, exists := guardObj[reqEvent]; !exists {
+			errs = append(errs, fmt.Sprintf("%s missing required hook event '%s'", label, reqEvent))
+		}
 	}
 
-	for _, flatEvent := range []string{"SessionStart", "Stop"} {
-		rawList, hasEvent := guardObj[flatEvent]
-		if !hasEvent {
-			errs = append(errs, fmt.Sprintf("%s missing required hook event '%s'", label, flatEvent))
-			continue
-		}
-		handlers, ok := rawList.([]any)
-		if !ok || len(handlers) == 0 {
-			errs = append(errs, fmt.Sprintf("%s stewardkit-guard.%s must be a non-empty list", label, flatEvent))
-			continue
-		}
-		for idx, rawHandler := range handlers {
-			cmdObj, ok := rawHandler.(map[string]any)
-			if !ok {
-				errs = append(errs, fmt.Sprintf("%s stewardkit-guard.%s[%d] must be a JSON object", label, flatEvent, idx))
-				continue
-			}
-			errs = append(errs, validateHookCommandObj(label, fmt.Sprintf("stewardkit-guard.%s[%d]", flatEvent, idx), cmdObj, false)...)
+	eventNames := make([]string, 0, len(guardObj))
+	for eventName := range guardObj {
+		eventNames = append(eventNames, eventName)
+	}
+	sort.Strings(eventNames)
+
+	for _, eventName := range eventNames {
+		switch eventName {
+		case "PreToolUse", "PostToolUse":
+			errs = append(errs, validateAntigravityGroupedEvent(label, eventName, guardObj[eventName])...)
+		case "SessionStart", "Stop":
+			errs = append(errs, validateAntigravityFlatEvent(label, eventName, guardObj[eventName])...)
+		default:
+			errs = append(errs, fmt.Sprintf(
+				"%s stewardkit-guard contains unexpected hook event %q",
+				label, prescreens.RedactSecretsInText(eventName),
+			))
 		}
 	}
 
@@ -2874,7 +2900,7 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 		results = append(results, checkNitsHygiene(ctx, root, effectiveCfg))
 	}
 	if sharedConfigError == "" {
-		results = append(results, checkFindingsHygiene(ctx, root, effectiveCfg, opts))
+		results = append(results, checkFindingsHygiene(ctx, root, effectiveCfg, opts)...)
 	}
 
 	return &DoctorReport{
@@ -2889,8 +2915,15 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 
 // --- Filesystem and formatting helpers ---
 
-func checkFindingsHygiene(ctx context.Context, root string, cfg *config.Config, opts DoctorOptions) checks.CheckResult {
+func checkFindingsHygiene(ctx context.Context, root string, cfg *config.Config, opts DoctorOptions) []checks.CheckResult {
+	baseRef := ""
+	if cfg != nil && cfg.Mode == config.ModeProject {
+		if _, err := gitutil.RepoRoot(ctx, root); err == nil {
+			baseRef = strings.TrimSpace(cfg.Git.DefaultBranch)
+		}
+	}
 	rep, err := findings.CheckFindingsHygiene(ctx, root, findings.HygieneOptions{
+		BaseRef:          baseRef,
 		RequireZeroOpen:  false,
 		RequireCompleted: false,
 		HomeDir:          opts.HomeDir,
@@ -2899,13 +2932,17 @@ func checkFindingsHygiene(ctx context.Context, root string, cfg *config.Config, 
 		Platform:         opts.Platform,
 	})
 	if err != nil {
-		return checks.CheckResult{
+		return []checks.CheckResult{{
 			Name:   "findings_hygiene",
 			Status: checks.StatusFail,
 			Detail: prescreens.RedactSecretsInText(err.Error()),
-		}
+		}}
 	}
-	return rep.Check
+	out := []checks.CheckResult{rep.Check}
+	if rep.NonConvergenceCheck != nil && rep.NonConvergenceCheck.Status != checks.StatusPass {
+		out = append(out, *rep.NonConvergenceCheck)
+	}
+	return out
 }
 
 func isDirSafe(p string) bool {

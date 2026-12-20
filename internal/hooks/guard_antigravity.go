@@ -59,15 +59,25 @@ type antigravityStdinPayload struct {
 	SessionID          string               `json:"session_id"`
 }
 
-var antigravityCamelKeys = []string{
-	"toolCall",
-	"hookEventName",
-	"workspacePaths",
-	"terminationReason",
-	"conversationId",
-	"continuationActive",
-	"fullyIdle",
-}
+var (
+	claudeSnakeKeys = []string{
+		"tool_name",
+		"tool_input",
+		"hook_event_name",
+		"session_id",
+		"tool_response",
+		"agent_type",
+	}
+
+	antigravityCamelKeys = []string{
+		"toolCall",
+		"hookEventName",
+		"workspacePaths",
+		"terminationReason",
+		"continuationActive",
+		"fullyIdle",
+	}
+)
 
 // NormalizeHookFormat validates an explicit --format value ("", "claude", or "antigravity").
 func NormalizeHookFormat(raw string) (string, error) {
@@ -86,7 +96,9 @@ func NormalizeHookFormat(raw string) (string, error) {
 }
 
 // DetectHookPayloadFormat resolves the effective wire format ("claude" or "antigravity")
-// from an explicit --format flag or by probing top-level camelCase keys on stdin JSON.
+// from an explicit --format flag or by probing top-level JSON keys on stdin.
+// When no explicit format is given, any Claude Code snake_case key always wins
+// (returning HookFormatClaude) so mixed payloads cannot downgrade Claude enforcement.
 func DetectHookPayloadFormat(rawStdin []byte, explicitFormat string) (string, error) {
 	norm, err := NormalizeHookFormat(explicitFormat)
 	if err != nil {
@@ -103,12 +115,28 @@ func DetectHookPayloadFormat(rawStdin []byte, explicitFormat string) (string, er
 	if err := json.Unmarshal(trimmed, &rawObj); err != nil {
 		return HookFormatClaude, nil
 	}
+	for _, k := range claudeSnakeKeys {
+		if _, exists := rawObj[k]; exists {
+			return HookFormatClaude, nil
+		}
+	}
 	for _, k := range antigravityCamelKeys {
 		if _, exists := rawObj[k]; exists {
 			return HookFormatAntigravity, nil
 		}
 	}
 	return HookFormatClaude, nil
+}
+
+func hasAmbiguousToolEnvelope(trimmed []byte) bool {
+	var rawObj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawObj); err != nil {
+		return false
+	}
+	_, hasToolCall := rawObj["toolCall"]
+	_, hasToolName := rawObj["tool_name"]
+	_, hasToolInput := rawObj["tool_input"]
+	return hasToolCall && (hasToolName || hasToolInput)
 }
 
 func firstNonEmptyString(values ...string) string {
@@ -128,6 +156,9 @@ func parseGuardStdinPayload(rawStdin []byte, explicitFormat string) (GuardInput,
 	trimmed := bytes.TrimSpace(rawStdin)
 	if len(trimmed) == 0 {
 		return GuardInput{antigravityFormat: format == HookFormatAntigravity}, format, nil
+	}
+	if hasAmbiguousToolEnvelope(trimmed) {
+		return GuardInput{}, "", newHooksError("ambiguous guard payload containing both toolCall and tool_name/tool_input")
 	}
 	if format != HookFormatAntigravity {
 		var input GuardInput
