@@ -691,7 +691,7 @@ func TestSharedR2CFamilyLinearTimeAndNoStackOverflow(t *testing.T) {
 }
 
 func TestSharedR2CFamilyBacktickIdentifiersLinearTime(t *testing.T) {
-	const budget = 5 * time.Second
+	budget := testutil.LinearBudget(5 * time.Second)
 	const count = 100000
 
 	kotlinCfg := func() LexerConfig {

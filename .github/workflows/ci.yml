@@ -124,7 +124,9 @@ jobs:
           }
           Write-Output "Verified install.ps1 PowerShell AST syntax."
 
-      # Run -race on Linux (full Unix coverage; zero _darwin.go files exist).
+      # Run -race on ubuntu-latest (covers Linux/Unix packages; zero _darwin.go
+      # files exist, and the !windows && !linux internal/fsutil/open_root_unix.go
+      # path is strictly non-concurrent and still tested on macos-latest).
       # macOS darwin/arm64 + -race + Setpgid fork()/execve() hits upstream
       # LLVM TSan tsan_rtl.cpp:94 (exit 66) and child git SIGSEGV crashes.
       - name: Run Go unit tests (Linux with -race)

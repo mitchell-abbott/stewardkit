@@ -1855,14 +1855,7 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 
 		// 64 KiB linear-time check on .html with CommentHTMLBlock | CommentTemplateBraces.
 		advHTML := "<!-- " + strings.Repeat("{x<", 22000) + " -->"
-		start := time.Now()
-		code, isCmt := StripLeadingComments(advHTML, CommentHTMLBlock|CommentTemplateBraces)
-		if !isCmt || code != "" {
-			t.Fatalf("r6_64k_html_template: got isCmt=%v len=%d, want true len=0", isCmt, len(code))
-		}
-		if dt := time.Since(start); dt > testutil.LinearBudget(2*time.Second) {
-			t.Fatalf("r6_64k_html_template (%d bytes) took %v (> %v)", len(advHTML), dt, testutil.LinearBudget(2*time.Second))
-		}
+		assertStripLeadingCommentsLinear(t, "r6_64k_html_template", advHTML, CommentHTMLBlock|CommentTemplateBraces, "", true)
 	})
 }
 
@@ -2102,14 +2095,7 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 			{"lua_lvl1_64k", CommentLuaBlock | CommentDashDash, strings.Repeat("--[=[ ", 11000)},
 		}
 		for _, tc := range cmtAdv {
-			start := time.Now()
-			code, isCmt := StripLeadingComments(tc.line, tc.syntax)
-			if !isCmt || code != "" {
-				t.Fatalf("%s: StripLeadingComments = (%q, %v), want (\"\", true)", tc.name, code, isCmt)
-			}
-			if dt := time.Since(start); dt > testutil.LinearBudget(2*time.Second) {
-				t.Fatalf("%s (%d bytes) took %v (> %v; non-linear blowup)", tc.name, len(tc.line), dt, testutil.LinearBudget(2*time.Second))
-			}
+			assertStripLeadingCommentsLinear(t, tc.name, tc.line, tc.syntax, "", true)
 		}
 
 		// C# findSecondArgPositions quote-desync & verbatim doubled-quote regressions.
@@ -2175,14 +2161,7 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 			},
 		}
 		for _, tc := range advCases {
-			start := time.Now()
-			code, isCmt := StripLeadingComments(tc.line, tc.syntax)
-			if isCmt != tc.wantCmt || (tc.wantCmt && code != "") {
-				t.Fatalf("%s: StripLeadingComments = (%q, %v), want (\"\", %v)", tc.name, code, isCmt, tc.wantCmt)
-			}
-			if dt := time.Since(start); dt > testutil.LinearBudget(2*time.Second) {
-				t.Fatalf("%s (%d bytes) took %v (> %v; non-linear blowup)", tc.name, len(tc.line), dt, testutil.LinearBudget(2*time.Second))
-			}
+			assertStripLeadingCommentsLinear(t, tc.name, tc.line, tc.syntax, "", tc.wantCmt)
 		}
 	})
 
@@ -2249,14 +2228,7 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 			},
 		}
 		for _, tc := range advCases {
-			start := time.Now()
-			code, isCmt := StripLeadingComments(tc.line, tc.syntax)
-			if isCmt != tc.wantCmt || (tc.wantCmt && code != "") {
-				t.Fatalf("%s: StripLeadingComments = (%q, %v), want (\"\", %v)", tc.name, code, isCmt, tc.wantCmt)
-			}
-			if dt := time.Since(start); dt > testutil.LinearBudget(2*time.Second) {
-				t.Fatalf("%s (%d bytes) took %v (> %v; non-linear blowup)", tc.name, len(tc.line), dt, testutil.LinearBudget(2*time.Second))
-			}
+			assertStripLeadingCommentsLinear(t, tc.name, tc.line, tc.syntax, "", tc.wantCmt)
 		}
 	})
 }

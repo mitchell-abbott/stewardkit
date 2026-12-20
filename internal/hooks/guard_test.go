@@ -16,6 +16,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func flipASCIICase(s string) string {
@@ -34,6 +35,7 @@ func flipASCIICase(s string) string {
 func TestHooksGuardHardeningRegressions(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	guardLinearBudget := testutil.LinearBudget(15 * time.Second)
 
 	mustJSON := func(t *testing.T, v any) []byte {
 		t.Helper()
@@ -810,8 +812,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || decBrace40k.Decision != GuardDecisionDeny || decBrace40k.Rule != "shell_parse_limit" {
 			t.Fatalf("echo {a,b} + 40000 parts = (%+v, %v), want deny/shell_parse_limit", decBrace40k, err)
 		}
-		if elapsed := time.Since(start); elapsed > 15*time.Second {
-			t.Errorf("linear-time closer/control-keyword parsing took %s (expected < 15s)", elapsed)
+		if elapsed := time.Since(start); elapsed > guardLinearBudget {
+			t.Errorf("linear-time closer/control-keyword parsing took %s (expected <= %v)", elapsed, guardLinearBudget)
 		}
 	})
 
@@ -893,8 +895,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 				t.Errorf("%s = (%+v, %v), want (%s, %s)", tc.name, dec, err, tc.wantDec, tc.wantRule)
 			}
 		}
-		if elapsed := time.Since(start); elapsed > 15*time.Second {
-			t.Errorf("deep double-quoted/param-brace linear scans took %s (expected < 15s)", elapsed)
+		if elapsed := time.Since(start); elapsed > guardLinearBudget {
+			t.Errorf("deep double-quoted/param-brace linear scans took %s (expected <= %v)", elapsed, guardLinearBudget)
 		}
 
 		// Valid Bash quoted-pathspec control stays allowed; malformed syntax fails closed as shell_parse_limit.
@@ -1180,21 +1182,21 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			cmd        string
 			maxElapsed time.Duration
 		}{
-			{name: "eval_4level_brace_oom_bomb", cmd: evalBomb, maxElapsed: 15 * time.Second},
-			{name: "multi_word_brace_byte_bomb", cmd: "echo " + strings.Repeat(strings.Repeat("x", 4000)+"{1..32} ", 20), maxElapsed: 15 * time.Second},
-			{name: "multi_word_brace_arg_bomb", cmd: "echo " + strings.Repeat(strings.Repeat("{a,b}", 6)+" ", 20), maxElapsed: 15 * time.Second},
-			{name: "huge_callexpr_arg_fanout", cmd: "echo" + strings.Repeat(" a", 40000), maxElapsed: 15 * time.Second},
+			{name: "eval_4level_brace_oom_bomb", cmd: evalBomb, maxElapsed: guardLinearBudget},
+			{name: "multi_word_brace_byte_bomb", cmd: "echo " + strings.Repeat(strings.Repeat("x", 4000)+"{1..32} ", 20), maxElapsed: guardLinearBudget},
+			{name: "multi_word_brace_arg_bomb", cmd: "echo " + strings.Repeat(strings.Repeat("{a,b}", 6)+" ", 20), maxElapsed: guardLinearBudget},
+			{name: "huge_callexpr_arg_fanout", cmd: "echo" + strings.Repeat(" a", 40000), maxElapsed: guardLinearBudget},
 			// PERF-R7-2: 500k closed/unclosed commas and huge brace fan-out rejected before syntax.SplitBraces materializes AST nodes.
-			{name: "closed_500k_commas_bomb", cmd: "echo {a," + strings.Repeat(",", 500000) + "}", maxElapsed: 15 * time.Second},
-			{name: "closed_500k_commas_after_brace_bomb", cmd: "echo {a}," + strings.Repeat(",", 500000) + "}", maxElapsed: 15 * time.Second},
-			{name: "unclosed_500k_commas_with_closed_brace_bomb", cmd: "echo {a," + strings.Repeat(",", 500000) + "{b,c}", maxElapsed: 15 * time.Second},
-			{name: "unclosed_500k_commas_after_brace_with_closed_brace_bomb", cmd: "echo {a}," + strings.Repeat(",", 500000) + "{b,c}", maxElapsed: 15 * time.Second},
-			{name: "closed_brace_plus_200k_literal_braces_bomb", cmd: "echo {a,b}" + strings.Repeat("{x}", 200000), maxElapsed: 15 * time.Second},
+			{name: "closed_500k_commas_bomb", cmd: "echo {a," + strings.Repeat(",", 500000) + "}", maxElapsed: guardLinearBudget},
+			{name: "closed_500k_commas_after_brace_bomb", cmd: "echo {a}," + strings.Repeat(",", 500000) + "}", maxElapsed: guardLinearBudget},
+			{name: "unclosed_500k_commas_with_closed_brace_bomb", cmd: "echo {a," + strings.Repeat(",", 500000) + "{b,c}", maxElapsed: guardLinearBudget},
+			{name: "unclosed_500k_commas_after_brace_with_closed_brace_bomb", cmd: "echo {a}," + strings.Repeat(",", 500000) + "{b,c}", maxElapsed: guardLinearBudget},
+			{name: "closed_brace_plus_200k_literal_braces_bomb", cmd: "echo {a,b}" + strings.Repeat("{x}", 200000), maxElapsed: guardLinearBudget},
 			// CR7-3: deep unclosed grouping with no git must hit syntax nesting limit linearly.
-			{name: "cr7_3_50k_quoted_brace_subshells", cmd: strings.Repeat("(\"}\";", 50000), maxElapsed: 15 * time.Second},
-			{name: "cr7_3_50k_open_parens_no_git", cmd: strings.Repeat("(", 50000), maxElapsed: 15 * time.Second},
+			{name: "cr7_3_50k_quoted_brace_subshells", cmd: strings.Repeat("(\"}\";", 50000), maxElapsed: guardLinearBudget},
+			{name: "cr7_3_50k_open_parens_no_git", cmd: strings.Repeat("(", 50000), maxElapsed: guardLinearBudget},
 			// R7-SEC-3: oversized zero-padded sequence brace byte bomb.
-			{name: "oversized_zero_padded_seq_brace", cmd: "echo {" + strings.Repeat("0", 50000) + "1..64}", maxElapsed: 15 * time.Second},
+			{name: "oversized_zero_padded_seq_brace", cmd: "echo {" + strings.Repeat("0", 50000) + "1..64}", maxElapsed: guardLinearBudget},
 		}
 		for _, tc := range perfCases {
 			payload := mustJSON(t, GuardInput{
@@ -1382,8 +1384,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
 				t.Errorf("%s = (%+v, %v), want deny/shell_parse_limit", tc.name, dec, err)
 			}
-			if elapsed > 15*time.Second {
-				t.Errorf("%s took %s (expected < 15s)", tc.name, elapsed)
+			if elapsed > guardLinearBudget {
+				t.Errorf("%s took %s (expected <= %v)", tc.name, elapsed, guardLinearBudget)
 			}
 		}
 
@@ -1476,8 +1478,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
 				t.Errorf("%s = (%+v, %v), want deny/shell_parse_limit", tc.name, dec, err)
 			}
-			if elapsed > 15*time.Second {
-				t.Errorf("%s took %s (expected < 15s)", tc.name, elapsed)
+			if elapsed > guardLinearBudget {
+				t.Errorf("%s took %s (expected <= %v)", tc.name, elapsed, guardLinearBudget)
 			}
 		}
 
@@ -1528,8 +1530,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		}), opts); err != nil {
 			t.Errorf("PERF-R9-1 Write 64KiB path err: %v", err)
 		}
-		if elapsed := time.Since(startDeep); elapsed > 15*time.Second {
-			t.Errorf("PERF-R9-1 64KiB deep paths took %s (expected < 15s)", elapsed)
+		if elapsed := time.Since(startDeep); elapsed > guardLinearBudget {
+			t.Errorf("PERF-R9-1 64KiB deep paths took %s (expected <= %v)", elapsed, guardLinearBudget)
 		}
 
 		// PERF-R9-2: 8,000 sequential `-C<dir>` flags must resolve linearly (< 15s).
@@ -1543,8 +1545,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || decC.Decision != GuardDecisionAllow {
 			t.Errorf("PERF-R9-2 8000 -C flags = (%+v, %v), want allow", decC, err)
 		}
-		if elapsed := time.Since(startC); elapsed > 15*time.Second {
-			t.Errorf("PERF-R9-2 8000 -C flags took %s (expected < 15s)", elapsed)
+		if elapsed := time.Since(startC); elapsed > guardLinearBudget {
+			t.Errorf("PERF-R9-2 8000 -C flags took %s (expected <= %v)", elapsed, guardLinearBudget)
 		}
 
 		// PERF-R9-3: deduplicate repeated `git add` paths (fast allow), cap >512 distinct
@@ -1560,8 +1562,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || decDup.Decision != GuardDecisionAllow {
 			t.Errorf("PERF-R9-3 repeated git add = (%+v, %v), want allow", decDup, err)
 		}
-		if elapsed := time.Since(startDup); elapsed > 15*time.Second {
-			t.Errorf("PERF-R9-3 repeated git add took %s (expected < 15s)", elapsed)
+		if elapsed := time.Since(startDup); elapsed > guardLinearBudget {
+			t.Errorf("PERF-R9-3 repeated git add took %s (expected <= %v)", elapsed, guardLinearBudget)
 		}
 
 		var distinctAdd strings.Builder
@@ -1602,8 +1604,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || decPostCap.Decision != GuardDecisionAllow || !strings.Contains(decPostCap.AdditionalContext, "truncated") {
 			t.Errorf("PERF-R9-3 PostToolUse 520 distinct MultiEdit = (%+v, %v), want allow with truncation note", decPostCap, err)
 		}
-		if elapsed := time.Since(startPost); elapsed > 15*time.Second {
-			t.Errorf("PERF-R9-3 PostToolUse 520 distinct MultiEdit took %s (expected < 15s)", elapsed)
+		if elapsed := time.Since(startPost); elapsed > guardLinearBudget {
+			t.Errorf("PERF-R9-3 PostToolUse 520 distinct MultiEdit took %s (expected <= %v)", elapsed, guardLinearBudget)
 		}
 
 		// CR9-1, CR9-2, CR9-3, R9-SEC-1, R9-SEC-2, R9-SEC-3 pinning tests.
@@ -1815,8 +1817,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || decLongAdd.Decision != GuardDecisionDeny || decLongAdd.Rule != "shell_parse_limit" {
 			t.Errorf("PERF-R10-1 git -C 64KiB add f0..f511 = (%+v, %v), want deny/shell_parse_limit", decLongAdd, err)
 		}
-		if elapsed := time.Since(startLongAdd); elapsed > 15*time.Second {
-			t.Errorf("PERF-R10-1 git -C 64KiB add took %s (expected < 15s)", elapsed)
+		if elapsed := time.Since(startLongAdd); elapsed > guardLinearBudget {
+			t.Errorf("PERF-R10-1 git -C 64KiB add took %s (expected <= %v)", elapsed, guardLinearBudget)
 		}
 
 		longCwd := filepath.Join(repo, longRelDir)
@@ -1834,8 +1836,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || decLongPre.Decision != GuardDecisionDeny || decLongPre.Rule != "invalid_target_path" {
 			t.Errorf("PERF-R10-1 PreToolUse 64KiB cwd + 512 edits = (%+v, %v), want deny/invalid_target_path", decLongPre, err)
 		}
-		if elapsed := time.Since(startLongPre); elapsed > 15*time.Second {
-			t.Errorf("PERF-R10-1 PreToolUse 64KiB cwd took %s (expected < 15s)", elapsed)
+		if elapsed := time.Since(startLongPre); elapsed > guardLinearBudget {
+			t.Errorf("PERF-R10-1 PreToolUse 64KiB cwd took %s (expected <= %v)", elapsed, guardLinearBudget)
 		}
 
 		postOpts := opts
@@ -1850,8 +1852,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || decLongPost.Decision != GuardDecisionAllow || !strings.Contains(decLongPost.AdditionalContext, "truncated") {
 			t.Errorf("PERF-R10-1 PostToolUse 64KiB cwd + 512 edits = (%+v, %v), want allow with truncation note", decLongPost, err)
 		}
-		if elapsed := time.Since(startLongPost); elapsed > 15*time.Second {
-			t.Errorf("PERF-R10-1 PostToolUse 64KiB cwd took %s (expected < 15s)", elapsed)
+		if elapsed := time.Since(startLongPost); elapsed > guardLinearBudget {
+			t.Errorf("PERF-R10-1 PostToolUse 64KiB cwd took %s (expected <= %v)", elapsed, guardLinearBudget)
 		}
 
 		start256 := time.Now()
@@ -1864,8 +1866,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || dec256.Decision != GuardDecisionAllow {
 			t.Errorf("PERF-R10-1 256x git add safe.txt under 64KiB cwd = (%+v, %v), want allow", dec256, err)
 		}
-		if elapsed := time.Since(start256); elapsed > 15*time.Second {
-			t.Errorf("PERF-R10-1 256x git add safe.txt took %s (expected < 15s)", elapsed)
+		if elapsed := time.Since(start256); elapsed > guardLinearBudget {
+			t.Errorf("PERF-R10-1 256x git add safe.txt took %s (expected <= %v)", elapsed, guardLinearBudget)
 		}
 
 		// W3-R10-FC3 (PERF-R10-2): PostToolUse specialist dedup across aliased paths + shared InspectRepoContext.
@@ -1911,8 +1913,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if got := strings.Count(decBatchSpec.AdditionalContext, "Specialist validation"); got != 5 {
 			t.Errorf("PERF-R10-2 multi-specialist batch note count = %d, want 5", got)
 		}
-		if elapsed := time.Since(startBatchSpec); elapsed > 15*time.Second {
-			t.Errorf("PERF-R10-2 multi-specialist batch took %s (expected < 15s)", elapsed)
+		if elapsed := time.Since(startBatchSpec); elapsed > guardLinearBudget {
+			t.Errorf("PERF-R10-2 multi-specialist batch took %s (expected <= %v)", elapsed, guardLinearBudget)
 		}
 	})
 }
