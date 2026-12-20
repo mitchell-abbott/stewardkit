@@ -1353,8 +1353,11 @@ func TestCheckRepoSyncCheckTestsParityCheckDocReadersAndNitsHygiene(t *testing.T
 		// 5. Excluded mode skips cleanly.
 		exclHome := t.TempDir()
 		exclRepo := t.TempDir()
-		userCfgDir := filepath.Join(exclHome, ".config", "stewardkit")
-		mustWriteFile(t, filepath.Join(userCfgDir, "config.toml"), fmt.Sprintf("[stewardkit.projectless]\nexclude_paths = [%q]\n", filepath.ToSlash(exclRepo)))
+		exclUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+		if err != nil {
+			t.Fatalf("UserConfigPath: %v", err)
+		}
+		mustWriteFile(t, exclUCPath, fmt.Sprintf("[stewardkit.projectless]\nexclude_paths = [%q]\n", filepath.ToSlash(exclRepo)))
 		repExcl, err := RunDoctor(context.Background(), exclRepo, DoctorOptions{
 			HomeDir:     exclHome,
 			KitRoot:     kit,
