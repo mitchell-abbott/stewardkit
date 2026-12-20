@@ -322,13 +322,14 @@ type GuardInput struct {
 	HookEventName string         `json:"hook_event_name,omitempty"`
 	ToolName      string         `json:"tool_name,omitempty"`
 	ToolInput     map[string]any `json:"tool_input,omitempty"`
+	ToolResponse  any            `json:"tool_response,omitempty"`
 	AgentType     string         `json:"agent_type,omitempty"`
 	SessionID     string         `json:"session_id,omitempty"`
 	Cwd           string         `json:"cwd,omitempty"`
 }
 
 // RedactedCopy returns a deep, non-mutating copy of GuardInput with defense-in-depth
-// secret redaction across all string fields and nested ToolInput entries.
+// secret redaction across all string fields, nested ToolInput entries, and ToolResponse.
 func (g *GuardInput) RedactedCopy() GuardInput {
 	if g == nil {
 		return GuardInput{}
@@ -343,6 +344,7 @@ func (g *GuardInput) RedactedCopy() GuardInput {
 		HookEventName: prescreens.RedactSecretsInText(g.HookEventName),
 		ToolName:      prescreens.RedactSecretsInText(g.ToolName),
 		ToolInput:     toolInputOut,
+		ToolResponse:  redactAnyValue(g.ToolResponse),
 		AgentType:     prescreens.RedactSecretsInText(g.AgentType),
 		SessionID:     prescreens.RedactSecretsInText(g.SessionID),
 		Cwd:           prescreens.RedactSecretsInText(g.Cwd),

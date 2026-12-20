@@ -3654,6 +3654,9 @@ func evaluatePreToolUse(
 	caseInsensitive bool,
 ) (*GuardDecision, error) {
 	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
+	if subagentSpawnTools[toolLower] {
+		return checkPreToolUseSubagentSpawn(ctx, resolvedRoot, cfg, event, input, opts)
+	}
 	isFileWrite := fileWriteTools[toolLower]
 	isShell := shellExecTools[toolLower]
 	if !isFileWrite && !isShell {
@@ -3879,6 +3882,9 @@ func evaluatePostToolUse(
 	caseInsensitive bool,
 ) *GuardDecision {
 	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
+	if subagentSpawnTools[toolLower] {
+		return evaluatePostToolUseSubagent(cfg, input)
+	}
 	if !fileWriteTools[toolLower] || resolvedRoot == "" {
 		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
 	}

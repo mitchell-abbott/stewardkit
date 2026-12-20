@@ -28,13 +28,13 @@ type claudeCanonicalEventSpec struct {
 var canonicalClaudeEvents = []claudeCanonicalEventSpec{
 	{
 		event:   GuardEventPreToolUse,
-		matcher: "Write|Edit|MultiEdit|NotebookEdit|Bash",
+		matcher: "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|invoke_subagent",
 		command: "stewardkit hooks guard --event PreToolUse",
 		timeout: 10,
 	},
 	{
 		event:   GuardEventPostToolUse,
-		matcher: "Write|Edit|MultiEdit|NotebookEdit",
+		matcher: "Write|Edit|MultiEdit|NotebookEdit|Agent|Task|invoke_subagent",
 		command: "stewardkit hooks guard --event PostToolUse",
 		timeout: 15,
 	},
