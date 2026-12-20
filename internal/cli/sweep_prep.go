@@ -121,6 +121,7 @@ func validateSweepPrepFlagConflicts(
 		{freezeFlag && unfreezeFlag, "cannot combine --freeze with --unfreeze"},
 		{freezeFlag && preCommit, "cannot combine --freeze with --pre-commit"},
 		{freezeFlag && baseline, "cannot combine --freeze with --baseline"},
+		{freezeFlag && hasScope, "cannot combine --freeze with --scope"},
 		{unfreezeFlag && preCommit, "cannot combine --unfreeze with --pre-commit"},
 		{unfreezeFlag && baseline, "cannot combine --unfreeze with --baseline"},
 		{unfreezeFlag && simplifyMode, "cannot combine --unfreeze with --simplify"},

@@ -6,14 +6,12 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
-	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/hooks"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
@@ -291,56 +289,6 @@ func isTerminalReader(r io.Reader) bool {
 	return false
 }
 
-// resolveGlobalGitRootPureFS normalizes an already-resolved directory from
-// config.FindRepoRoot without spawning subprocesses: if .stewardkit.toml exists
-// at foundDir (Project Mode), returns foundDir immediately; otherwise (Global
-// Mode) walks upward to the enclosing .git root (directory or worktree/submodule
-// file), falling back to foundDir if none is found or foundDir is not an
-// existing directory (preserving fail-closed typo-path handling).
-func resolveGlobalGitRootPureFS(foundDir string) string {
-	trimmed := strings.TrimSpace(foundDir)
-	if trimmed == "" {
-		return foundDir
-	}
-	fi, err := os.Stat(trimmed)
-	if err != nil || !fi.IsDir() {
-		return trimmed
-	}
-	if _, statErr := os.Lstat(filepath.Join(trimmed, config.ConfigFilename)); statErr == nil {
-		return trimmed
-	}
-	cur := trimmed
-	for {
-		if _, statErr := os.Lstat(filepath.Join(cur, ".git")); statErr == nil {
-			return cur
-		}
-		if fsutil.IsFilesystemRoot(cur) {
-			return trimmed
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return trimmed
-		}
-		cur = parent
-	}
-}
-
-// resolveGuardRepoRoot resolves the effective repository root for pure-Go hook
-// commands without spawning subprocesses: Project Mode (.stewardkit.toml) wins
-// via config.FindRepoRoot, otherwise Global Mode walks upward to the enclosing
-// .git root (directory or worktree/submodule file), falling back to startDir.
-func resolveGuardRepoRoot(startDir string) string {
-	trimmed := strings.TrimSpace(startDir)
-	if trimmed == "" {
-		return ""
-	}
-	found, err := config.FindRepoRoot(trimmed)
-	if err != nil {
-		return trimmed
-	}
-	return resolveGlobalGitRootPureFS(found)
-}
-
 func (a *App) newHooksGuardCommand() *cobra.Command {
 	var (
 		repoFlag        string
@@ -367,19 +315,9 @@ func (a *App) newHooksGuardCommand() *cobra.Command {
 				)
 			}
 
-			explicitRepo := len(args) == 1 || cmd.Flags().Changed("repo")
-			var homeDir, repo string
-			if explicitRepo {
-				homeDir, repo, err = resolveHomeAndRepoFromArg(repoArg, common.home)
-				if err != nil {
-					return a.emitError("hooks guard", err, common.asJSON)
-				}
-				repo = resolveGlobalGitRootPureFS(repo)
-			} else {
-				homeDir, err = resolveHomeFlag(common.home)
-				if err != nil {
-					return a.emitError("hooks guard", err, common.asJSON)
-				}
+			homeDir, err := resolveHomeFlag(common.home)
+			if err != nil {
+				return a.emitError("hooks guard", err, common.asJSON)
 			}
 
 			rawStdin, err := io.ReadAll(io.LimitReader(a.stdinReader(), maxGuardStdinBytes+1))
@@ -390,11 +328,13 @@ func (a *App) newHooksGuardCommand() *cobra.Command {
 				return a.emitError("hooks guard", fmt.Errorf("guard hook stdin exceeds %d byte limit", maxGuardStdinBytes), common.asJSON)
 			}
 
+			explicitRepo := len(args) == 1 || cmd.Flags().Changed("repo")
+			repo := repoArg
 			if !explicitRepo {
 				if meta := extractHookStdinMeta(rawStdin); meta.Cwd != "" {
-					repo = resolveGuardRepoRoot(meta.Cwd)
+					repo = meta.Cwd
 				} else {
-					repo = resolveGuardRepoRoot(".")
+					repo = "."
 				}
 			}
 
@@ -470,7 +410,6 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			repo = resolveGlobalGitRootPureFS(repo)
 			if cleanEvent != "" && cleanEvent != hooks.GuardEventPreCompact && cleanEvent != hooks.GuardEventSessionStart {
 				return a.emitError(
 					"hooks compact-reminder",
@@ -671,7 +610,6 @@ func (a *App) newHooksAllowOnceCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			repo = resolveGlobalGitRootPureFS(repo)
 
 			res, err := sweepreceipt.GrantAllowOnce(cmd.Context(), repo, sweepreceipt.AllowOnceOptions{
 				Action:  actionFlag,

@@ -92,9 +92,31 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			"(git push --force)2>/dev/null",
 			"git push -uo -- --force",
 			"git push -uo -- --force origin feat",
-			`env -iS "git push --force"`,
+			"env -iS \"git push --force\"",
 			"sudo -Eu root git push --force",
+			"sudo -D /tmp -T 5 git push --force",
 			"timeout -vs TERM 5s git push --force",
+			"# Don't\ngit push --force",
+			"# $(\ngit push --force",
+			"# '\necho $(git push --force)",
+			"echo $(# ' comment\ngit push --force)",
+			"echo \"$(# ' comment\ngit push --force)\"",
+			"echo foo#bar && git push --force",
+			"echo ${#var} && git push --force",
+			"echo \\# && git push --force",
+			"2>&1>/dev/null git push --force",
+			`sh -c -- "git push --force"`,
+			`bash -co errexit "git push --force"`,
+			`bash --rcfile /dev/null -c "git push --force"`,
+			"case x in x) git push --force ;; esac",
+			"f() { git push --force; }; f",
+			"function f { git push --force; }; f",
+			"function f() { git push --force; }; f",
+			"function f () { git push --force; }; f",
+			"coproc git push --force",
+			"coproc MYPROC { git push --force; }",
+			"(git push --force) 2>&1",
+			"git --attr-source HEAD push --force",
 		}
 		for _, cmd := range forcePushBypasses {
 			payload := mustJSON(t, GuardInput{
@@ -115,12 +137,17 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			cwd string
 		}{
 			{cmd: "git add :(literal).env", cwd: repo},
+			{cmd: "git add ':(literal).env'", cwd: repo},
 			{cmd: "git add :/.env", cwd: filepath.Join(repo, "docs")},
 			{cmd: "git add :!.env", cwd: repo},
 			{cmd: "git add :^.env", cwd: repo},
 			{cmd: "git -C secrets add prod.env", cwd: repo},
 			{cmd: "git -C docs -C ../secrets add :(literal)prod.env", cwd: repo},
 			{cmd: `(git add :(literal).env)`, cwd: repo},
+			{cmd: "# `\ngit add .env", cwd: repo},
+			{cmd: `zsh -c -x "git add .env"`, cwd: repo},
+			{cmd: "case x in (x) git add .env ;; esac", cwd: repo},
+			{cmd: "case x in\n  (x) git add .env ;;\nesac", cwd: repo},
 		}
 		for _, tc := range globBypasses {
 			payload := mustJSON(t, GuardInput{
@@ -205,6 +232,13 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			"export GIT_CONFIG_KEY_0=user.name && git status",
 			`export GIT_CONFIG_PARAMETERS="'user.name=Alice'" && git status`,
 			"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=Alice git status",
+			"echo foo#bar",
+			"echo ${#var}",
+			"echo \\# 'ok'",
+			"git status # 'ok",
+			`bash -c -e "git status"`,
+			"bash -onoclobber script.sh",
+			"git --attr-source HEAD status",
 		}
 		for _, cmd := range readOnlyCmds {
 			payload := mustJSON(t, GuardInput{
@@ -222,8 +256,11 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			"git push -o -- origin feat",
 			"git push -uofoo origin feat",
 			"git add :(literal)safe.txt",
+			"git add ':(literal)safe.txt'",
 			"git config user.name Alice",
+			"git config --remove-section user",
 			"git merge -sm -- --no-verify feat",
+			`git commit -m "# 'msg"`,
 		}
 		for _, cmd := range subagentAllowedCmds {
 			payload := mustJSON(t, GuardInput{
@@ -305,6 +342,20 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			"for x in 1; do git commit --no-verify -m x; done",
 			"<<- EOF git commit --no-verify -m x",
 			`bash -c "git commit -nm bypass"`,
+			"true # \"\ngit commit --no-verify -m x",
+			">&1>/dev/null git commit --no-verify -m x",
+			`bash -c -e "git commit --no-verify -m x"`,
+			"case x in\n  a|b) git commit --no-verify -m x ;;\nesac",
+			"f () { git commit --no-verify -m x; }; f",
+			"sudo --command-timeout 5 git commit --no-verify -m x",
+			`GIT_CONFIG_PARAMETERS+="'core.hooksPath=/dev/null'"`,
+			"GIT_CONFIG_KEY_0+=core.hooksPath",
+			"readonly GIT_CONFIG_KEY_0=core.hooksPath",
+			`local GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'"`,
+			"git config --remove-section core",
+			"git config remove-section core",
+			"git config --rename-section core other",
+			"git config rename-section other core",
 		}
 
 		allowedCmds := []string{
@@ -316,9 +367,11 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			"git commit -m 'normal commit'",
 			`git commit -m "if then else"`,
 			`git commit -m "GIT_CONFIG_PARAMETERS='core.hooksPath=/dev/null'"`,
+			`git commit -m "# 'msg"`,
 			"git config --get core.hooksPath",
 			"git config --get user.name",
 			"git config --list",
+			"git config --remove-section user",
 		}
 
 		for _, sc := range sessionCases {
@@ -621,8 +674,20 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || decFP.Decision != GuardDecisionDeny || decFP.Rule != "force_push" {
 			t.Fatalf("force-push with 65536 closers = (%+v, %v), want deny/force_push", decFP, err)
 		}
+
+		// Repeated leading `(a)` groups in `stripLeadingControlKeywords` must also run linearly (not O(N^2)).
+		manyCaseGroupsCmd := "if " + strings.Repeat("(a)", 50000) + " git push --force"
+		manyCaseGroupsPayload := mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": manyCaseGroupsCmd},
+		})
+		decGroups, err := EvaluateGuard(ctx, repo, manyCaseGroupsPayload, opts)
+		if err != nil || decGroups.Decision != GuardDecisionDeny || decGroups.Rule != "force_push" {
+			t.Fatalf("force-push with 50000 repeated (a) groups = (%+v, %v), want deny/force_push", decGroups, err)
+		}
 		if elapsed := time.Since(start); elapsed > 2*time.Second {
-			t.Errorf("trailing closer parsing took %s (expected linear-time < 2s)", elapsed)
+			t.Errorf("linear-time closer/control-keyword parsing took %s (expected < 2s)", elapsed)
 		}
 	})
 }

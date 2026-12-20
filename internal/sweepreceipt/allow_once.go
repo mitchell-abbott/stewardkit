@@ -193,7 +193,7 @@ func GrantAllowOnce(ctx context.Context, repoRoot string, opts AllowOnceOptions)
 		return nil, newReceiptError("allow-once ttl must be > 0 and <= %s (got %s)", MaxAllowOnceTTL, ttl)
 	}
 
-	loc, err := resolveStoreLocation(repoRoot, resolveOpts)
+	loc, _, err := resolveStoreLocationForMode(repoRoot, cfg.Mode, resolveOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -256,7 +256,7 @@ func ConsumeAllowOnce(ctx context.Context, repoRoot string, action string, opts 
 		)
 	}
 
-	loc, err := resolveStoreLocation(repoRoot, resolveOpts)
+	loc, _, err := resolveStoreLocationForMode(repoRoot, cfg.Mode, resolveOpts)
 	if err != nil {
 		return nil, err
 	}

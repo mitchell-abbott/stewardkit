@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
-	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
@@ -155,13 +154,9 @@ func AcquireFreeze(ctx context.Context, repoRoot string, opts FreezeOptions) (*F
 		return nil, err
 	}
 
-	expandedRepo, err := config.ExpandUser(repoRoot)
+	loc, storeRepo, err := resolveStoreLocationForMode(repoRoot, cfg.Mode, resolveOpts)
 	if err != nil {
-		return nil, wrapReceiptError(err, "unable to expand repository root: %v", err)
-	}
-	resolvedRepo, err := fsutil.ResolveDirStrictCycles(expandedRepo)
-	if err != nil {
-		return nil, wrapReceiptError(err, "unable to resolve repository root: %v", err)
+		return nil, err
 	}
 
 	var (
@@ -185,19 +180,14 @@ func AcquireFreeze(ctx context.Context, repoRoot string, opts FreezeOptions) (*F
 			}
 		}
 	} else {
-		_, resolvedHead, treeHash, _, err = computeLiveGitHash(ctx, resolvedRepo, opts.BaseRef, "", cfg)
+		_, resolvedHead, treeHash, _, err = computeLiveGitHash(ctx, storeRepo, opts.BaseRef, "", cfg)
 		if err != nil {
 			return nil, err
 		}
-		branch, err = gitutil.CurrentBranch(ctx, resolvedRepo)
+		branch, err = gitutil.CurrentBranch(ctx, storeRepo)
 		if err != nil {
 			return nil, wrapReceiptError(err, "unable to determine current branch: %s", prescreens.SanitizeSubprocessErrorText(err.Error()))
 		}
-	}
-
-	loc, err := resolveStoreLocation(resolvedRepo, resolveOpts)
-	if err != nil {
-		return nil, err
 	}
 
 	nowFn := opts.Now
@@ -206,7 +196,7 @@ func AcquireFreeze(ctx context.Context, repoRoot string, opts FreezeOptions) (*F
 	}
 	state := &FreezeState{
 		SchemaVersion:     CurrentSchemaVersion,
-		RepoRoot:          resolvedRepo,
+		RepoRoot:          storeRepo,
 		Branch:            branch,
 		HeadSHA:           resolvedHead,
 		NonExemptTreeHash: treeHash,
@@ -242,7 +232,7 @@ func ReleaseFreeze(ctx context.Context, repoRoot string, opts FreezeOptions) (*F
 		return nil, err
 	}
 
-	loc, err := resolveStoreLocation(repoRoot, resolveOpts)
+	loc, _, err := resolveStoreLocationForMode(repoRoot, cfg.Mode, resolveOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -286,7 +276,7 @@ func ReadFreezeState(ctx context.Context, repoRoot string, opts FreezeOptions) (
 		}, nil
 	}
 
-	loc, err := resolveStoreLocation(repoRoot, resolveOpts)
+	loc, _, err := resolveStoreLocationForMode(repoRoot, cfg.Mode, resolveOpts)
 	if err != nil {
 		return nil, err
 	}

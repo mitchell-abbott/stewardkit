@@ -133,7 +133,7 @@ func validatePreResolvedGit(pre *PreResolvedGit, fallbackBaseRef string) (gitTop
 		baseRef = strings.TrimSpace(fallbackBaseRef)
 	}
 	if err := gitutil.ValidateGitRef(baseRef); err != nil {
-		return "", "", "", "", "", false, wrapReceiptError(err, "invalid pre-resolved base ref: %v", err)
+		return "", "", "", "", "", false, wrapReceiptError(err, "invalid pre-resolved base ref: %s", prescreens.RedactSecretsInText(err.Error()))
 	}
 
 	diffBase = strings.TrimSpace(pre.DiffBase)
@@ -195,11 +195,11 @@ func computeLiveGitHash(
 
 	expandedRepo, err := config.ExpandUser(repoRoot)
 	if err != nil {
-		return "", "", "", false, wrapReceiptError(err, "unable to expand repository root: %v", err)
+		return "", "", "", false, wrapReceiptError(err, "unable to expand repository root: %s", prescreens.RedactSecretsInText(err.Error()))
 	}
 	resolvedRepo, err := fsutil.ResolveDirStrictCycles(expandedRepo)
 	if err != nil {
-		return "", "", "", false, wrapReceiptError(err, "unable to resolve repository root: %v", err)
+		return "", "", "", false, wrapReceiptError(err, "unable to resolve repository root: %s", prescreens.RedactSecretsInText(err.Error()))
 	}
 
 	gitToplevel, err := gitutil.RepoRoot(ctx, resolvedRepo)
@@ -216,19 +216,19 @@ func computeLiveGitHash(
 	if effectiveBase == "" {
 		inferred, inferErr := gitutil.InferDefaultBranch(ctx, gitToplevel)
 		if inferErr != nil {
-			return "", "", "", false, wrapReceiptError(inferErr, "unable to infer default branch: %v", inferErr)
+			return "", "", "", false, wrapReceiptError(inferErr, "unable to infer default branch: %s", prescreens.RedactSecretsInText(inferErr.Error()))
 		}
 		effectiveBase = inferred
 	}
 	if err := gitutil.ValidateGitRef(effectiveBase); err != nil {
-		return "", "", "", false, wrapReceiptError(err, "invalid base ref: %v", err)
+		return "", "", "", false, wrapReceiptError(err, "invalid base ref: %s", prescreens.RedactSecretsInText(err.Error()))
 	}
 
 	headRef := strings.TrimSpace(headSHA)
 	if headRef == "" {
 		headRef = "HEAD"
 	} else if err := gitutil.ValidateGitRef(headRef); err != nil {
-		return "", "", "", false, wrapReceiptError(err, "invalid head ref: %v", err)
+		return "", "", "", false, wrapReceiptError(err, "invalid head ref: %s", prescreens.RedactSecretsInText(err.Error()))
 	}
 
 	headRes, headErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", headRef+"^{commit}")

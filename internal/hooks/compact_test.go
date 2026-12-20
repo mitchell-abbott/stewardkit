@@ -12,6 +12,57 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
+func seedVerifiedCompactReceipt(
+	t *testing.T,
+	ctx context.Context,
+	repo string,
+	cfg *config.Config,
+	home string,
+	env map[string]string,
+	agentSuffix string,
+) {
+	t.Helper()
+	headSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+	treeHash, zeroChange, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, repo, "main", headSHA, cfg)
+	if err != nil || zeroChange {
+		t.Fatalf("ComputeNonExemptTreeHash(%s) = (%q, %v, %v)", agentSuffix, treeHash, zeroChange, err)
+	}
+	if _, err := sweepreceipt.RecordPendingReceipt(
+		repo,
+		"main",
+		headSHA,
+		treeHash,
+		false,
+		[]string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage},
+		cfg,
+		config.ResolveOptions{HomeDir: home, Env: env},
+	); err != nil {
+		t.Fatalf("RecordPendingReceipt(%s): %v", agentSuffix, err)
+	}
+	if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+		BaseRef:     "main",
+		Pass:        sweepreceipt.PassCodeReview,
+		AgentID:     "reviewer-" + agentSuffix,
+		LoadedSkill: "go-reviewer",
+		Findings:    0,
+		HomeDir:     home,
+		Env:         env,
+	}); err != nil {
+		t.Fatalf("StampPass(%s, code-review): %v", agentSuffix, err)
+	}
+	if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+		BaseRef:     "main",
+		Pass:        sweepreceipt.PassTriage,
+		AgentID:     "triager-" + agentSuffix,
+		LoadedSkill: "triage-specialist",
+		Findings:    0,
+		HomeDir:     home,
+		Env:         env,
+	}); err != nil {
+		t.Fatalf("StampPass(%s, triage): %v", agentSuffix, err)
+	}
+}
+
 func TestHooksCompactReminderHardeningRegressions(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -35,45 +86,7 @@ func TestHooksCompactReminderHardeningRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("config.Load: %v", err)
 		}
-		headSHA := runTestGit(t, repo, "rev-parse", "HEAD")
-		treeHash, zeroChange, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, repo, "main", headSHA, cfg)
-		if err != nil || zeroChange {
-			t.Fatalf("ComputeNonExemptTreeHash = (%q, %v, %v)", treeHash, zeroChange, err)
-		}
-		if _, err := sweepreceipt.RecordPendingReceipt(
-			repo,
-			"main",
-			headSHA,
-			treeHash,
-			false,
-			[]string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage},
-			cfg,
-			config.ResolveOptions{HomeDir: home, Env: env},
-		); err != nil {
-			t.Fatalf("RecordPendingReceipt: %v", err)
-		}
-		if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
-			BaseRef:     "main",
-			Pass:        sweepreceipt.PassCodeReview,
-			AgentID:     "reviewer-1",
-			LoadedSkill: "go-reviewer",
-			Findings:    0,
-			HomeDir:     home,
-			Env:         env,
-		}); err != nil {
-			t.Fatalf("StampPass(code-review): %v", err)
-		}
-		if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
-			BaseRef:     "main",
-			Pass:        sweepreceipt.PassTriage,
-			AgentID:     "triager-1",
-			LoadedSkill: "triage-specialist",
-			Findings:    0,
-			HomeDir:     home,
-			Env:         env,
-		}); err != nil {
-			t.Fatalf("StampPass(triage): %v", err)
-		}
+		seedVerifiedCompactReceipt(t, ctx, repo, cfg, home, env, "1")
 
 		for _, tc := range []struct {
 			inputEvent string
@@ -385,45 +398,7 @@ func TestHooksCompactReminderHardeningRegressions(t *testing.T) {
 			t.Fatalf("AcquireFreeze(globalRepo): %v", err)
 		}
 
-		globalHead := runTestGit(t, globalRepo, "rev-parse", "HEAD")
-		globalTreeHash, globalZero, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, globalRepo, "main", globalHead, globalCfg)
-		if err != nil || globalZero {
-			t.Fatalf("ComputeNonExemptTreeHash(globalRepo) = (%q, %v, %v)", globalTreeHash, globalZero, err)
-		}
-		if _, err := sweepreceipt.RecordPendingReceipt(
-			globalRepo,
-			"main",
-			globalHead,
-			globalTreeHash,
-			false,
-			[]string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage},
-			globalCfg,
-			config.ResolveOptions{HomeDir: globalHome, Env: globalEnv},
-		); err != nil {
-			t.Fatalf("RecordPendingReceipt(globalRepo): %v", err)
-		}
-		if _, err := sweepreceipt.StampPass(ctx, globalRepo, sweepreceipt.StampOptions{
-			BaseRef:     "main",
-			Pass:        sweepreceipt.PassCodeReview,
-			AgentID:     "reviewer-global",
-			LoadedSkill: "go-reviewer",
-			Findings:    0,
-			HomeDir:     globalHome,
-			Env:         globalEnv,
-		}); err != nil {
-			t.Fatalf("StampPass(globalRepo, code-review): %v", err)
-		}
-		if _, err := sweepreceipt.StampPass(ctx, globalRepo, sweepreceipt.StampOptions{
-			BaseRef:     "main",
-			Pass:        sweepreceipt.PassTriage,
-			AgentID:     "triager-global",
-			LoadedSkill: "triage-specialist",
-			Findings:    0,
-			HomeDir:     globalHome,
-			Env:         globalEnv,
-		}); err != nil {
-			t.Fatalf("StampPass(globalRepo, triage): %v", err)
-		}
+		seedVerifiedCompactReceipt(t, ctx, globalRepo, globalCfg, globalHome, globalEnv, "global")
 
 		globalRem, err := BuildCompactReminder(ctx, globalSub, CompactReminderOptions{
 			Event:   GuardEventPreCompact,
@@ -471,45 +446,7 @@ func TestHooksCompactReminderHardeningRegressions(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("AcquireFreeze(projRepo): %v", err)
 		}
-		projHead := runTestGit(t, projRepo, "rev-parse", "HEAD")
-		projTreeHash, projZero, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, projRepo, "main", projHead, projCfg)
-		if err != nil || projZero {
-			t.Fatalf("ComputeNonExemptTreeHash(projRepo) = (%q, %v, %v)", projTreeHash, projZero, err)
-		}
-		if _, err := sweepreceipt.RecordPendingReceipt(
-			projRepo,
-			"main",
-			projHead,
-			projTreeHash,
-			false,
-			[]string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage},
-			projCfg,
-			config.ResolveOptions{HomeDir: projHome, Env: projEnv},
-		); err != nil {
-			t.Fatalf("RecordPendingReceipt(projRepo): %v", err)
-		}
-		if _, err := sweepreceipt.StampPass(ctx, projRepo, sweepreceipt.StampOptions{
-			BaseRef:     "main",
-			Pass:        sweepreceipt.PassCodeReview,
-			AgentID:     "reviewer-proj",
-			LoadedSkill: "go-reviewer",
-			Findings:    0,
-			HomeDir:     projHome,
-			Env:         projEnv,
-		}); err != nil {
-			t.Fatalf("StampPass(projRepo, code-review): %v", err)
-		}
-		if _, err := sweepreceipt.StampPass(ctx, projRepo, sweepreceipt.StampOptions{
-			BaseRef:     "main",
-			Pass:        sweepreceipt.PassTriage,
-			AgentID:     "triager-proj",
-			LoadedSkill: "triage-specialist",
-			Findings:    0,
-			HomeDir:     projHome,
-			Env:         projEnv,
-		}); err != nil {
-			t.Fatalf("StampPass(projRepo, triage): %v", err)
-		}
+		seedVerifiedCompactReceipt(t, ctx, projRepo, projCfg, projHome, projEnv, "proj")
 
 		projRem, err := BuildCompactReminder(ctx, projSub, CompactReminderOptions{
 			Event:   GuardEventPreCompact,

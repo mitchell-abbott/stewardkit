@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -81,6 +80,7 @@ var (
 		"--super-prefix": true,
 		"--config-env":   true,
 		"--exec-path":    true,
+		"--attr-source":  true,
 	}
 
 	gitPushFlagsWithArg = map[string]bool{
@@ -359,30 +359,6 @@ func extractShellCommand(toolInput map[string]any) string {
 	return ""
 }
 
-// findGitRootPureFS walks upward from startDir looking for a `.git` directory
-// or worktree/submodule `.git` file via pure-Go os.Lstat (zero subprocesses),
-// stopping at the filesystem root. Returns "" if no `.git` marker is found.
-func findGitRootPureFS(startDir string) string {
-	trimmed := strings.TrimSpace(startDir)
-	if trimmed == "" {
-		return ""
-	}
-	cur := filepath.Clean(trimmed)
-	for {
-		if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil {
-			return cur
-		}
-		if fsutil.IsFilesystemRoot(cur) {
-			return ""
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return ""
-		}
-		cur = parent
-	}
-}
-
 func stripWinExtendedPrefixNorm(p string) string {
 	if strings.HasPrefix(p, "//?/") || strings.HasPrefix(p, "//./") {
 		rest := p[4:]
@@ -616,34 +592,54 @@ func resolveTargetRelativeToRepo(resolvedRoot, baseDir, rawTarget, platform stri
 	return relPath, in, false
 }
 
+func isShellWordStartDelim(ch byte) bool {
+	switch ch {
+	case ' ', '\t', '\r', '\n', ';', '&', '|', '(', ')', '<', '>':
+		return true
+	default:
+		return false
+	}
+}
+
 // extractCommandSubstitutions extracts top-level `$(...)`, `<(...)`, `>(...)`,
 // and backtick command substitution payloads outside single quotes, respecting
-// nested parentheses and inner quoting.
+// nested parentheses, inner quoting, and POSIX `#` comments at word start.
 func extractCommandSubstitutions(cmd string) []string {
 	var subs []string
 	inSingle := false
 	inDouble := false
 	escaped := false
+	atWordStart := true
 
 	for i := 0; i < len(cmd); i++ {
 		ch := cmd[i]
 		if escaped {
 			escaped = false
+			atWordStart = false
 			continue
 		}
 		if ch == '\\' && !inSingle {
 			escaped = true
+			atWordStart = false
 			continue
 		}
 		if ch == '\'' && !inDouble {
 			inSingle = !inSingle
+			atWordStart = false
 			continue
 		}
 		if ch == '"' && !inSingle {
 			inDouble = !inDouble
+			atWordStart = false
 			continue
 		}
 		if inSingle {
+			continue
+		}
+		if !inDouble && atWordStart && ch == '#' {
+			for i+1 < len(cmd) && cmd[i+1] != '\n' {
+				i++
+			}
 			continue
 		}
 
@@ -655,26 +651,37 @@ func extractCommandSubstitutions(cmd string) []string {
 			subSingle := false
 			subDouble := false
 			subEsc := false
+			subAtWordStart := true
 			closed := false
 			for j := start; j < len(cmd); j++ {
 				c := cmd[j]
 				if subEsc {
 					subEsc = false
+					subAtWordStart = false
 					continue
 				}
 				if c == '\\' && !subSingle {
 					subEsc = true
+					subAtWordStart = false
 					continue
 				}
 				if c == '\'' && !subDouble {
 					subSingle = !subSingle
+					subAtWordStart = false
 					continue
 				}
 				if c == '"' && !subSingle {
 					subDouble = !subDouble
+					subAtWordStart = false
 					continue
 				}
 				if !subSingle && !subDouble {
+					if subAtWordStart && c == '#' {
+						for j+1 < len(cmd) && cmd[j+1] != '\n' {
+							j++
+						}
+						continue
+					}
 					if c == '(' {
 						depth++
 					} else if c == ')' {
@@ -686,12 +693,14 @@ func extractCommandSubstitutions(cmd string) []string {
 							break
 						}
 					}
+					subAtWordStart = isShellWordStartDelim(c)
 				}
 			}
 			if !closed {
 				subs = append(subs, cmd[start:])
 				break
 			}
+			atWordStart = false
 			continue
 		}
 
@@ -720,6 +729,14 @@ func extractCommandSubstitutions(cmd string) []string {
 				subs = append(subs, sb.String())
 				break
 			}
+			atWordStart = false
+			continue
+		}
+
+		if !inDouble {
+			atWordStart = isShellWordStartDelim(ch)
+		} else {
+			atWordStart = false
 		}
 	}
 	return subs
@@ -727,7 +744,8 @@ func extractCommandSubstitutions(cmd string) []string {
 
 // splitShellSegments splits a shell command string into individual command
 // segments on unquoted &&, ||, |, |&, ;, single &, and newline delimiters,
-// preserving `>&`, `<&`, and `&>` redirections as well as command substitutions.
+// preserving `>&`, `<&`, and `&>` redirections, command substitutions, and
+// POSIX `#` comments at word start.
 func splitShellSegments(cmd string) []string {
 	var segments []string
 	var cur strings.Builder
@@ -737,6 +755,8 @@ func splitShellSegments(cmd string) []string {
 	subParenDepth := 0
 	subSingle := false
 	subDouble := false
+	subAtWordStart := false
+	atWordStart := true
 	escaped := false
 	var prevUnescaped byte
 
@@ -746,6 +766,7 @@ func splitShellSegments(cmd string) []string {
 		}
 		cur.Reset()
 		prevUnescaped = 0
+		atWordStart = true
 	}
 
 	for i := 0; i < len(cmd); i++ {
@@ -754,6 +775,11 @@ func splitShellSegments(cmd string) []string {
 			cur.WriteByte(ch)
 			escaped = false
 			prevUnescaped = 0
+			if subParenDepth > 0 {
+				subAtWordStart = false
+			} else {
+				atWordStart = false
+			}
 			continue
 		}
 		if subParenDepth > 0 {
@@ -761,26 +787,39 @@ func splitShellSegments(cmd string) []string {
 				cur.WriteByte(ch)
 				escaped = true
 				prevUnescaped = 0
+				subAtWordStart = false
 				continue
 			}
 			if ch == '\'' && !subDouble {
 				subSingle = !subSingle
 				cur.WriteByte(ch)
 				prevUnescaped = ch
+				subAtWordStart = false
 				continue
 			}
 			if ch == '"' && !subSingle {
 				subDouble = !subDouble
 				cur.WriteByte(ch)
 				prevUnescaped = ch
+				subAtWordStart = false
 				continue
 			}
 			if !subSingle && !subDouble {
+				if subAtWordStart && ch == '#' {
+					for i+1 < len(cmd) && cmd[i+1] != '\n' {
+						i++
+					}
+					continue
+				}
 				if ch == '(' {
 					subParenDepth++
 				} else if ch == ')' {
 					subParenDepth--
+					if subParenDepth == 0 {
+						atWordStart = false
+					}
 				}
+				subAtWordStart = isShellWordStartDelim(ch)
 			}
 			cur.WriteByte(ch)
 			prevUnescaped = ch
@@ -790,18 +829,21 @@ func splitShellSegments(cmd string) []string {
 			cur.WriteByte(ch)
 			escaped = true
 			prevUnescaped = 0
+			atWordStart = false
 			continue
 		}
 		if ch == '\'' && !inDouble && !inBacktick {
 			inSingle = !inSingle
 			cur.WriteByte(ch)
 			prevUnescaped = ch
+			atWordStart = false
 			continue
 		}
 		if ch == '"' && !inSingle && !inBacktick {
 			inDouble = !inDouble
 			cur.WriteByte(ch)
 			prevUnescaped = ch
+			atWordStart = false
 			continue
 		}
 		if !inSingle {
@@ -809,6 +851,7 @@ func splitShellSegments(cmd string) []string {
 				inBacktick = !inBacktick
 				cur.WriteByte(ch)
 				prevUnescaped = ch
+				atWordStart = false
 				continue
 			}
 			if !inBacktick &&
@@ -817,6 +860,7 @@ func splitShellSegments(cmd string) []string {
 				subParenDepth = 1
 				subSingle = false
 				subDouble = false
+				subAtWordStart = true
 				cur.WriteByte(ch)
 				cur.WriteByte('(')
 				i++
@@ -826,6 +870,12 @@ func splitShellSegments(cmd string) []string {
 		}
 
 		if !inSingle && !inDouble && !inBacktick && subParenDepth == 0 {
+			if atWordStart && ch == '#' {
+				for i+1 < len(cmd) && cmd[i+1] != '\n' {
+					i++
+				}
+				continue
+			}
 			switch ch {
 			case ';', '\n', '\r':
 				flush()
@@ -841,11 +891,13 @@ func splitShellSegments(cmd string) []string {
 					cur.WriteByte('>')
 					i++
 					prevUnescaped = '>'
+					atWordStart = true
 					continue
 				}
 				if prevUnescaped == '>' || prevUnescaped == '<' {
 					cur.WriteByte('&')
 					prevUnescaped = '&'
+					atWordStart = true
 					continue
 				}
 				flush()
@@ -854,6 +906,7 @@ func splitShellSegments(cmd string) []string {
 				if prevUnescaped == '>' {
 					cur.WriteByte('|')
 					prevUnescaped = '|'
+					atWordStart = true
 					continue
 				}
 				flush()
@@ -865,6 +918,9 @@ func splitShellSegments(cmd string) []string {
 		}
 		cur.WriteByte(ch)
 		prevUnescaped = ch
+		if !inSingle && !inDouble && !inBacktick {
+			atWordStart = isShellWordStartDelim(ch)
+		}
 	}
 	flush()
 	return segments
@@ -1022,9 +1078,9 @@ func isAllASCIIDigits(s string) bool {
 // tokenizeShellSegment tokenizes a single shell command segment in O(N) time
 // respecting single quotes, double quotes, and backslash escapes, splitting
 // unquoted redirection operators (keeping immediately preceding unquoted
-// all-digit fds attached) and flushing/stripping unmatched unquoted `)` / `}`
-// closers at depth 0 while preserving balanced pairs such as `:(literal).env`
-// and `HEAD@{1}`.
+// all-digit fds attached only when not already a target of a preceding
+// redirection) and emitting/flushing unmatched unquoted `)` / `}` closers at
+// depth 0 while preserving balanced pairs such as `:(literal).env` and `HEAD@{1}`.
 func tokenizeShellSegment(seg string) []shellToken {
 	var tokens []shellToken
 	var cur strings.Builder
@@ -1035,10 +1091,18 @@ func tokenizeShellSegment(seg string) []shellToken {
 	escaped := false
 	parenDepth := 0
 	braceDepth := 0
+	prevWasRedirNeedingTarget := false
 
 	flush := func() {
 		if inToken {
-			tokens = append(tokens, shellToken{val: cur.String(), quoted: tokenQuoted})
+			val := cur.String()
+			quoted := tokenQuoted
+			tokens = append(tokens, shellToken{val: val, quoted: quoted})
+			if !quoted {
+				_, prevWasRedirNeedingTarget = classifyRedirectionToken(val)
+			} else {
+				prevWasRedirNeedingTarget = false
+			}
 			cur.Reset()
 			inToken = false
 			tokenQuoted = false
@@ -1081,12 +1145,13 @@ func tokenizeShellSegment(seg string) []shellToken {
 			}
 			if opLen := matchUnquotedRedirOp(seg[i:]); opLen > 0 {
 				op := seg[i : i+opLen]
-				if inToken && !tokenQuoted && op[0] != '&' && isAllASCIIDigits(cur.String()) {
+				if inToken && !tokenQuoted && !prevWasRedirNeedingTarget && op[0] != '&' && isAllASCIIDigits(cur.String()) {
 					cur.WriteString(op)
 					flush()
 				} else {
 					flush()
 					tokens = append(tokens, shellToken{val: op, quoted: false})
+					_, prevWasRedirNeedingTarget = classifyRedirectionToken(op)
 				}
 				i += opLen - 1
 				continue
@@ -1099,6 +1164,10 @@ func tokenizeShellSegment(seg string) []shellToken {
 					parenDepth--
 				} else {
 					flush()
+					if len(tokens) == 0 || tokens[len(tokens)-1].quoted || tokens[len(tokens)-1].val != ")" {
+						tokens = append(tokens, shellToken{val: ")", quoted: false})
+					}
+					prevWasRedirNeedingTarget = false
 					continue
 				}
 			case '{':
@@ -1173,34 +1242,160 @@ func stripRedirectionTokens(tokens []shellToken) []shellToken {
 		}
 		out = append(out, tok)
 	}
-	if len(out) > 0 && !out[len(out)-1].quoted {
+	for len(out) > 0 && !out[len(out)-1].quoted {
 		last := stripTrailingUnmatchedClosers(out[len(out)-1].val, false)
 		if last == "" {
 			out = out[:len(out)-1]
-		} else {
-			out[len(out)-1].val = last
+			continue
 		}
+		out[len(out)-1].val = last
+		break
 	}
 	return out
 }
 
+var coprocCompoundStartKeywords = map[string]bool{
+	"if":     true,
+	"while":  true,
+	"until":  true,
+	"for":    true,
+	"case":   true,
+	"select": true,
+	"[[":     true,
+}
+
+func isShellFuncNameByte(c byte, idx int) bool {
+	if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' {
+		return true
+	}
+	return idx > 0 && ((c >= '0' && c <= '9') || c == '-' || c == '.' || c == ':')
+}
+
+func shellFuncNamePrefixLen(s string) int {
+	i := 0
+	for i < len(s) && isShellFuncNameByte(s[i], i) {
+		i++
+	}
+	return i
+}
+
+func isShellFuncName(s string) bool {
+	return s != "" && shellFuncNamePrefixLen(s) == len(s)
+}
+
+func isCoprocCompoundStart(tok shellToken) bool {
+	if tok.quoted || tok.val == "" {
+		return false
+	}
+	if tok.val[0] == '{' || tok.val[0] == '(' {
+		return true
+	}
+	return coprocCompoundStartKeywords[tok.val]
+}
+
 // stripLeadingControlKeywords removes leading unquoted POSIX reserved words
-// (`if`, `then`, `else`, `elif`, `do`, `while`, `until`, `!`) and any
-// immediately following unquoted grouping prefixes (`(`, `)`, `{`, `}`, `!`) at
-// command position while leaving quoted tokens and arguments intact.
+// (`if`, `then`, `else`, `elif`, `do`, `while`, `until`, `!`), `case <word> in`
+// and case-arm pattern headers (`<pat>)` / `(<pat>)`), function definitions
+// (`f() {`, `f () {`, `function f [()] {`), `coproc [NAME]`, and immediately
+// following unquoted grouping prefixes (`(`, `)`, `{`, `}`, `!`) at command
+// position while leaving quoted tokens and arguments intact.
 func stripLeadingControlKeywords(tokens []shellToken) []shellToken {
-	for len(tokens) > 0 && !tokens[0].quoted {
-		if shellControlKeywords[tokens[0].val] {
+	for len(tokens) > 0 {
+		// Case arm pattern: `<pat> ) <cmd>...` (pattern token may be quoted).
+		if len(tokens) > 2 && !tokens[1].quoted && tokens[1].val == ")" {
+			tokens = tokens[2:]
+			continue
+		}
+		if tokens[0].quoted {
+			break
+		}
+		v := tokens[0].val
+		if v == "case" && len(tokens) >= 3 && !tokens[2].quoted && tokens[2].val == "in" {
+			tokens = tokens[3:]
+			continue
+		}
+		if v == "coproc" {
+			tokens = tokens[1:]
+			if len(tokens) >= 2 && !tokens[0].quoted && isShellFuncName(tokens[0].val) && isCoprocCompoundStart(tokens[1]) {
+				tokens = tokens[1:]
+			}
+			continue
+		}
+		if v == "function" && len(tokens) >= 2 {
+			tokens = tokens[1:]
+			if !tokens[0].quoted {
+				tv := tokens[0].val
+				if nameLen := shellFuncNamePrefixLen(tv); nameLen > 0 {
+					if strings.HasPrefix(tv[nameLen:], "()") {
+						if rest := tv[nameLen+2:]; rest == "" {
+							tokens = tokens[1:]
+						} else {
+							tokens[0].val = rest
+						}
+						continue
+					}
+					if nameLen < len(tv) && (tv[nameLen] == '{' || tv[nameLen] == '(') {
+						tokens[0].val = tv[nameLen:]
+						continue
+					}
+				}
+			}
+			tokens = tokens[1:]
+			if len(tokens) > 0 && !tokens[0].quoted && strings.HasPrefix(tokens[0].val, "()") {
+				if rest := tokens[0].val[2:]; rest == "" {
+					tokens = tokens[1:]
+				} else {
+					tokens[0].val = rest
+				}
+			}
+			continue
+		}
+		nameLen := shellFuncNamePrefixLen(v)
+		if nameLen > 0 && strings.HasPrefix(v[nameLen:], "()") {
+			if rest := v[nameLen+2:]; rest == "" {
+				tokens = tokens[1:]
+			} else {
+				tokens[0].val = rest
+			}
+			continue
+		}
+		if nameLen > 0 && nameLen == len(v) && len(tokens) >= 2 && !tokens[1].quoted && strings.HasPrefix(tokens[1].val, "()") {
+			if rest := tokens[1].val[2:]; rest == "" {
+				tokens = tokens[2:]
+			} else {
+				tokens = tokens[1:]
+				tokens[0].val = rest
+			}
+			continue
+		}
+		if strings.HasPrefix(v, "(") {
+			if closeIdx := strings.IndexByte(v, ')'); closeIdx > 0 {
+				if closeIdx == len(v)-1 {
+					if len(tokens) > 1 {
+						tokens = tokens[1:]
+						continue
+					}
+				} else {
+					tokens[0].val = v[closeIdx+1:]
+					continue
+				}
+			}
+		}
+		if len(tokens) > 1 && strings.HasSuffix(v, ")") && !strings.ContainsRune(v[:len(v)-1], '(') {
 			tokens = tokens[1:]
 			continue
 		}
-		v := strings.TrimLeft(tokens[0].val, "(){}! ")
-		if v == "" {
+		if shellControlKeywords[v] {
 			tokens = tokens[1:]
 			continue
 		}
-		if v != tokens[0].val {
-			tokens[0].val = v
+		trimmed := strings.TrimLeft(v, "(){}! ")
+		if trimmed == "" {
+			tokens = tokens[1:]
+			continue
+		}
+		if trimmed != v {
+			tokens[0].val = trimmed
 			continue
 		}
 		break
@@ -1237,7 +1432,10 @@ func isEnvAssignmentToken(tok string) bool {
 	if eq <= 0 {
 		return false
 	}
-	key := tok[:eq]
+	key := strings.TrimSuffix(tok[:eq], "+")
+	if key == "" {
+		return false
+	}
 	for i := 0; i < len(key); i++ {
 		c := key[i]
 		if i == 0 {
@@ -1264,13 +1462,143 @@ func commandBaseName(raw string) string {
 	return strings.TrimSuffix(lower, ".exe")
 }
 
+type wrapperFlagSpec struct {
+	longFlagsWithArg map[string]bool
+	shortValueFlags  string
+	positionalPrefix int
+}
+
+var wrapperFlagSpecs = map[string]wrapperFlagSpec{
+	"sudo": {
+		longFlagsWithArg: map[string]bool{
+			"--user":            true,
+			"--group":           true,
+			"--close-from":      true,
+			"--prompt":          true,
+			"--host":            true,
+			"--role":            true,
+			"--type":            true,
+			"--other-user":      true,
+			"--chdir":           true,
+			"--chroot":          true,
+			"--command-timeout": true,
+		},
+		shortValueFlags: "ugCphrtUDRT",
+	},
+	"nice": {
+		longFlagsWithArg: map[string]bool{
+			"--adjustment": true,
+		},
+		shortValueFlags: "n",
+	},
+	"exec": {
+		shortValueFlags: "a",
+	},
+	"timeout": {
+		longFlagsWithArg: map[string]bool{
+			"--signal":     true,
+			"--kill-after": true,
+		},
+		shortValueFlags:  "sk",
+		positionalPrefix: 1,
+	},
+}
+
+// consumeEnvWrapperFlag advances past a single `env` flag (and its argument, if
+// any) and returns any `-S`/`--split-string` payload extracted from it.
+func consumeEnvWrapperFlag(tokens []string, idx int) (nextIdx int, payload string) {
+	flag := tokens[idx]
+	nextIdx = idx + 1
+	if flag == "--split-string" {
+		if nextIdx < len(tokens) {
+			return nextIdx + 1, tokens[nextIdx]
+		}
+		return nextIdx, ""
+	}
+	if cut, ok := strings.CutPrefix(flag, "--split-string="); ok {
+		return nextIdx, cut
+	}
+	if flag == "--unset" || flag == "--chdir" {
+		if nextIdx < len(tokens) {
+			return nextIdx + 1, ""
+		}
+		return nextIdx, ""
+	}
+	if strings.HasPrefix(flag, "--") || len(flag) <= 1 {
+		return nextIdx, ""
+	}
+	hitSplit, consumesNext := scanShortFlagCluster(flag, "uCS", "S")
+	if !hitSplit {
+		if consumesNext && nextIdx < len(tokens) {
+			return nextIdx + 1, ""
+		}
+		return nextIdx, ""
+	}
+	if consumesNext {
+		if nextIdx < len(tokens) {
+			return nextIdx + 1, tokens[nextIdx]
+		}
+		return nextIdx, ""
+	}
+	if sIdx := strings.IndexByte(flag[1:], 'S'); sIdx >= 0 {
+		return nextIdx, flag[1+sIdx+1:]
+	}
+	return nextIdx, ""
+}
+
+// consumeWrapperFlags advances past leading env assignments and wrapper flags
+// for a single wrapper binary, returning the next token index along with any
+// captured env assignments and `env -S` payloads.
+func consumeWrapperFlags(base string, tokens []string, i int) (int, []string, []string) {
+	spec := wrapperFlagSpecs[base]
+	var envVars []string
+	var payloads []string
+
+	for i < len(tokens) {
+		tok := tokens[i]
+		if isEnvAssignmentToken(tok) {
+			envVars = append(envVars, tok)
+			i++
+			continue
+		}
+		if tok == "--" {
+			i++
+			break
+		}
+		if !strings.HasPrefix(tok, "-") {
+			break
+		}
+		if base == "env" {
+			nextIdx, payload := consumeEnvWrapperFlag(tokens, i)
+			if payload != "" {
+				payloads = append(payloads, payload)
+			}
+			i = nextIdx
+			continue
+		}
+		i++
+		if spec.longFlagsWithArg[tok] {
+			if i < len(tokens) {
+				i++
+			}
+			continue
+		}
+		if _, consumesNext := scanShortFlagCluster(tok, spec.shortValueFlags, ""); consumesNext && i < len(tokens) {
+			i++
+		}
+	}
+	if spec.positionalPrefix > 0 && i+spec.positionalPrefix < len(tokens) {
+		i += spec.positionalPrefix
+	}
+	return i, envVars, payloads
+}
+
 // unwrapCommandTokens strips leading KEY=VAL env assignments and common shell
 // wrapper commands (`env`, `command`, `builtin`, `exec`, `sudo`, `time`,
 // `noglob`, `nohup`, `nice`, `timeout`), returning the unwrapped binary, its
 // args, all stripped env assignments, and any `env -S` split-string payloads.
 func unwrapCommandTokens(tokens []string) (bin string, args []string, envVars []string, extraPayloads []string) {
-	i := 0
-	for i < len(tokens) {
+	for i := 0; i < len(tokens); {
 		tok := tokens[i]
 		if isEnvAssignmentToken(tok) {
 			envVars = append(envVars, tok)
@@ -1281,97 +1609,10 @@ func unwrapCommandTokens(tokens []string) (bin string, args []string, envVars []
 		if !shellWrapperBins[base] {
 			return base, tokens[i+1:], envVars, extraPayloads
 		}
-		i++
-		for i < len(tokens) {
-			if isEnvAssignmentToken(tokens[i]) {
-				envVars = append(envVars, tokens[i])
-				i++
-				continue
-			}
-			if tokens[i] == "--" {
-				i++
-				break
-			}
-			if strings.HasPrefix(tokens[i], "-") {
-				flag := tokens[i]
-				i++
-				switch base {
-				case "env":
-					if flag == "--split-string" {
-						if i < len(tokens) {
-							extraPayloads = append(extraPayloads, tokens[i])
-							i++
-						}
-						continue
-					}
-					if payload, ok := strings.CutPrefix(flag, "--split-string="); ok {
-						if payload != "" {
-							extraPayloads = append(extraPayloads, payload)
-						}
-						continue
-					}
-					if flag == "--unset" || flag == "--chdir" {
-						if i < len(tokens) {
-							i++
-						}
-						continue
-					}
-					if !strings.HasPrefix(flag, "--") && len(flag) > 1 {
-						hitSplit, consumesNext := scanShortFlagCluster(flag, "uCS", "S")
-						if hitSplit {
-							if consumesNext {
-								if i < len(tokens) {
-									extraPayloads = append(extraPayloads, tokens[i])
-									i++
-								}
-							} else if idx := strings.IndexByte(flag[1:], 'S'); idx >= 0 {
-								if payload := flag[1+idx+1:]; payload != "" {
-									extraPayloads = append(extraPayloads, payload)
-								}
-							}
-						} else if consumesNext && i < len(tokens) {
-							i++
-						}
-					}
-				case "sudo":
-					if flag == "--user" || flag == "--group" || flag == "--close-from" ||
-						flag == "--prompt" || flag == "--host" || flag == "--role" ||
-						flag == "--type" || flag == "--other-user" || flag == "--chdir" {
-						if i < len(tokens) {
-							i++
-						}
-					} else if _, consumesNext := scanShortFlagCluster(flag, "ugCphrtU", ""); consumesNext && i < len(tokens) {
-						i++
-					}
-				case "nice":
-					if flag == "--adjustment" {
-						if i < len(tokens) {
-							i++
-						}
-					} else if _, consumesNext := scanShortFlagCluster(flag, "n", ""); consumesNext && i < len(tokens) {
-						i++
-					}
-				case "exec":
-					if _, consumesNext := scanShortFlagCluster(flag, "a", ""); consumesNext && i < len(tokens) {
-						i++
-					}
-				case "timeout":
-					if flag == "--signal" || flag == "--kill-after" {
-						if i < len(tokens) {
-							i++
-						}
-					} else if _, consumesNext := scanShortFlagCluster(flag, "sk", ""); consumesNext && i < len(tokens) {
-						i++
-					}
-				}
-				continue
-			}
-			break
-		}
-		// `timeout` requires a positional duration before the wrapped command.
-		if base == "timeout" && i+1 < len(tokens) {
-			i++
-		}
+		nextIdx, wrappedEnv, wrappedPayloads := consumeWrapperFlags(base, tokens, i+1)
+		envVars = append(envVars, wrappedEnv...)
+		extraPayloads = append(extraPayloads, wrappedPayloads...)
+		i = nextIdx
 	}
 	return "", nil, envVars, extraPayloads
 }
@@ -1411,8 +1652,7 @@ func extractSubshellPayload(bin string, args []string) (string, bool) {
 		}
 		return "", false
 
-	default:
-		// POSIX / Unix shells: sh, bash, zsh, dash, ksh, ash, fish.
+	case "fish":
 		for i := 0; i < len(args); i++ {
 			arg := args[i]
 			if arg == "--" {
@@ -1427,7 +1667,10 @@ func extractSubshellPayload(bin string, args []string) (string, bool) {
 			if payload, ok := strings.CutPrefix(arg, "--command="); ok {
 				return payload, true
 			}
-			if arg == "-o" || arg == "+o" {
+			if arg == "-o" || arg == "+o" || arg == "-C" || arg == "--init-command" ||
+				arg == "-d" || arg == "--debug" || arg == "--debug-output" ||
+				arg == "-p" || arg == "--profile" || arg == "--profile-startup" ||
+				arg == "-f" || arg == "--features" {
 				i++
 				continue
 			}
@@ -1437,6 +1680,47 @@ func extractSubshellPayload(bin string, args []string) (string, bool) {
 				}
 				return "", false
 			}
+		}
+		return "", false
+
+	default:
+		// POSIX / Unix shells: sh, bash, zsh, dash, ksh, ash.
+		hasC := false
+		i := 0
+		for ; i < len(args); i++ {
+			arg := args[i]
+			if arg == "--" || arg == "-" {
+				i++
+				break
+			}
+			if arg == "--rcfile" || arg == "--init-file" {
+				i++
+				continue
+			}
+			if strings.HasPrefix(arg, "--") {
+				continue
+			}
+			if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+				hitC, consumesNext := scanShortFlagCluster(arg, "oO", "c")
+				if hitC {
+					hasC = true
+				}
+				if consumesNext {
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(arg, "+") && len(arg) > 1 {
+				_, consumesNext := scanShortFlagCluster("-"+arg[1:], "oO", "")
+				if consumesNext {
+					i++
+				}
+				continue
+			}
+			break
+		}
+		if hasC && i < len(args) {
+			return args[i], true
 		}
 		return "", false
 	}
@@ -1716,6 +2000,7 @@ func checkGitHooksPathEnvAssignment(tok string) (bool, string) {
 
 func isMutatingGitConfig(subArgs []string) (mutating bool, targetsHooksPath bool) {
 	explicitMutating := false
+	isSectionMutation := false
 	hasReadOnlyFlag := false
 	var positionals []string
 
@@ -1727,9 +2012,11 @@ func isMutatingGitConfig(subArgs []string) (mutating bool, targetsHooksPath bool
 		}
 		if strings.HasPrefix(arg, "-") {
 			switch {
+			case arg == "--rename-section" || arg == "--remove-section":
+				explicitMutating = true
+				isSectionMutation = true
 			case arg == "--add" || arg == "--replace-all" ||
 				arg == "--unset" || arg == "--unset-all" ||
-				arg == "--rename-section" || arg == "--remove-section" ||
 				arg == "-e" || arg == "--edit":
 				explicitMutating = true
 			case arg == "--get" || arg == "--get-all" ||
@@ -1766,7 +2053,13 @@ func isMutatingGitConfig(subArgs []string) (mutating bool, targetsHooksPath bool
 	modernReadOnly := false
 	if len(positionals) > 0 {
 		switch strings.ToLower(positionals[0]) {
-		case "set", "unset", "rename-section", "remove-section", "edit":
+		case "rename-section", "remove-section":
+			if !explicitMutating && !hasReadOnlyFlag {
+				modernMutating = true
+			}
+			isSectionMutation = true
+			keyPositionals = positionals[1:]
+		case "set", "unset", "edit":
 			if !explicitMutating && !hasReadOnlyFlag {
 				modernMutating = true
 			}
@@ -1785,7 +2078,14 @@ func isMutatingGitConfig(subArgs []string) (mutating bool, targetsHooksPath bool
 		mutating = true
 	}
 
-	if len(keyPositionals) > 0 && strings.EqualFold(strings.TrimSpace(keyPositionals[0]), "core.hookspath") {
+	if isSectionMutation {
+		for _, pos := range keyPositionals {
+			if strings.EqualFold(strings.TrimSpace(pos), "core") {
+				targetsHooksPath = true
+				break
+			}
+		}
+	} else if len(keyPositionals) > 0 && strings.EqualFold(strings.TrimSpace(keyPositionals[0]), "core.hookspath") {
 		targetsHooksPath = true
 	}
 	return mutating, targetsHooksPath
@@ -1799,8 +2099,8 @@ func isGitHookBypassCommand(sc parsedShellCmd) (bool, string) {
 		}
 	}
 
-	// 2. Shell export/declare/typeset assignments targeting core.hooksPath.
-	if sc.bin == "export" || sc.bin == "declare" || sc.bin == "typeset" {
+	// 2. Shell export/declare/typeset/readonly/local assignments targeting core.hooksPath.
+	if sc.bin == "export" || sc.bin == "declare" || sc.bin == "typeset" || sc.bin == "readonly" || sc.bin == "local" {
 		afterDoubleDash := false
 		for _, arg := range sc.rawArgs {
 			if !afterDoubleDash && arg == "--" {
@@ -2766,7 +3066,7 @@ func EvaluateGuard(
 
 	resolvedRoot := initialRoot
 	if cfg.Mode == config.ModeGlobal && resolvedRoot != "" {
-		if gitRoot := findGitRootPureFS(resolvedRoot); gitRoot != "" {
+		if gitRoot := gitutil.FindGitRootPureFS(resolvedRoot); gitRoot != "" {
 			resolvedRoot = gitRoot
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -793,6 +794,173 @@ func TestSweepReceiptFreezeAndAllowOnceLifecycle(t *testing.T) {
 		verified, detail, err = VerifyPreCommitFixVerify(ctx, t.TempDir(), VerifyOptions{HomeDir: home, Config: &exclCfg})
 		if err != nil || verified || !strings.Contains(detail, "excluded") {
 			t.Fatalf("VerifyPreCommitFixVerify(ModeExcluded) = (%v, %q, %v), want (false, excluded..., nil)", verified, detail, err)
+		}
+	})
+
+	t.Run("global_mode_subdir_store_normalization_and_excluded_sub_isolation", func(t *testing.T) {
+		t.Parallel()
+		repo, home, _ := initTestRepo(t, "strict", "subagents")
+		sub := filepath.Join(repo, "nested", "sub")
+		excludedSub := filepath.Join(repo, "excluded_sub")
+		writeTestFile(t, filepath.Join(sub, "mod.go"), "package sub\n\nfunc Val() int { return 1 }\n")
+		writeTestFile(t, filepath.Join(excludedSub, "skip.go"), "package skip\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "add global mode subdirs")
+
+		resolvedRepo, err := filepath.EvalSymlinks(repo)
+		if err != nil {
+			t.Fatalf("EvalSymlinks(repo): %v", err)
+		}
+		resolvedExcludedSub, err := filepath.EvalSymlinks(excludedSub)
+		if err != nil {
+			t.Fatalf("EvalSymlinks(excludedSub): %v", err)
+		}
+
+		// Configure user-level projectless.exclude_paths = [resolvedExcludedSub].
+		userCfgPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("UserConfigPath: %v", err)
+		}
+		userCfgBody := fmt.Sprintf("[stewardkit]\nschema_version = 1\n\n[stewardkit.projectless]\nexclude_paths = [%q]\n", resolvedExcludedSub)
+		writeTestFile(t, userCfgPath, userCfgBody)
+
+		fixedNow := time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time { return fixedNow }
+
+		// 1a. AcquireFreeze from <globalRepo>/nested/sub -> ReadFreezeState & ReleaseFreeze at <globalRepo>.
+		acqFromSub, err := AcquireFreeze(ctx, sub, FreezeOptions{
+			BaseRef: "main",
+			Reason:  "global subdir freeze",
+			HomeDir: home,
+			Now:     nowFn,
+		})
+		if err != nil {
+			t.Fatalf("AcquireFreeze(sub): %v", err)
+		}
+		if !acqFromSub.OK || !acqFromSub.Active || acqFromSub.Mode != config.ModeGlobal || acqFromSub.State == nil {
+			t.Fatalf("unexpected AcquireFreeze(sub): %+v", acqFromSub)
+		}
+		if acqFromSub.State.RepoRoot != resolvedRepo {
+			t.Errorf("AcquireFreeze(sub) State.RepoRoot = %q, want %q", acqFromSub.State.RepoRoot, resolvedRepo)
+		}
+
+		rdAtRoot, err := ReadFreezeState(ctx, repo, FreezeOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ReadFreezeState(repo): %v", err)
+		}
+		if !rdAtRoot.OK || !rdAtRoot.Active || rdAtRoot.FreezePath != acqFromSub.FreezePath {
+			t.Fatalf("ReadFreezeState(repo) did not match sub freeze: got=%+v wantPath=%q", rdAtRoot, acqFromSub.FreezePath)
+		}
+
+		relAtRoot, err := ReleaseFreeze(ctx, repo, FreezeOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ReleaseFreeze(repo): %v", err)
+		}
+		if !relAtRoot.OK || relAtRoot.Active || relAtRoot.Action != FreezeActionReleased || relAtRoot.FreezePath != acqFromSub.FreezePath {
+			t.Fatalf("ReleaseFreeze(repo) unexpected: %+v", relAtRoot)
+		}
+
+		// 1b. AcquireFreeze at <globalRepo> -> readable and releasable from <globalRepo>/nested/sub.
+		acqAtRoot, err := AcquireFreeze(ctx, repo, FreezeOptions{
+			BaseRef: "main",
+			Reason:  "global root freeze",
+			HomeDir: home,
+			Now:     nowFn,
+		})
+		if err != nil {
+			t.Fatalf("AcquireFreeze(repo): %v", err)
+		}
+		rdFromSub, err := ReadFreezeState(ctx, sub, FreezeOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ReadFreezeState(sub): %v", err)
+		}
+		if !rdFromSub.OK || !rdFromSub.Active || rdFromSub.FreezePath != acqAtRoot.FreezePath {
+			t.Fatalf("ReadFreezeState(sub) did not match root freeze: got=%+v wantPath=%q", rdFromSub, acqAtRoot.FreezePath)
+		}
+
+		// 2. GrantAllowOnce from <globalRepo>/nested/sub -> ConsumeAllowOnce at <globalRepo> (and vice versa).
+		grantedSub, err := GrantAllowOnce(ctx, sub, AllowOnceOptions{
+			Action:  AllowActionLeadEdit,
+			Reason:  "global subdir allow-once",
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Now:     nowFn,
+		})
+		if err != nil {
+			t.Fatalf("GrantAllowOnce(sub): %v", err)
+		}
+		if !grantedSub.OK || !grantedSub.Granted || grantedSub.Mode != config.ModeGlobal {
+			t.Fatalf("unexpected GrantAllowOnce(sub): %+v", grantedSub)
+		}
+
+		// 3. Excluded subdir inside Global Mode git repo MUST respect ModeExcluded and NEVER touch <globalRepo>'s store!
+		var recErr *ReceiptError
+		if _, err := AcquireFreeze(ctx, excludedSub, FreezeOptions{BaseRef: "main", Reason: "nope", HomeDir: home, Now: nowFn}); !errors.As(err, &recErr) {
+			t.Errorf("AcquireFreeze(excluded_sub) err = %v, want *ReceiptError", err)
+		}
+		if _, err := ReleaseFreeze(ctx, excludedSub, FreezeOptions{HomeDir: home}); !errors.As(err, &recErr) {
+			t.Errorf("ReleaseFreeze(excluded_sub) err = %v, want *ReceiptError", err)
+		}
+		rdExcl, err := ReadFreezeState(ctx, excludedSub, FreezeOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ReadFreezeState(excluded_sub) unexpected err: %v", err)
+		}
+		if !rdExcl.OK || rdExcl.Mode != config.ModeExcluded || rdExcl.Active || rdExcl.Action != FreezeActionExcluded {
+			t.Errorf("ReadFreezeState(excluded_sub) = %+v, want Mode=excluded Active=false Action=excluded", rdExcl)
+		}
+		if _, err := GrantAllowOnce(ctx, excludedSub, AllowOnceOptions{Action: AllowActionLeadEdit, Reason: "nope", HomeDir: home, Now: nowFn}); !errors.As(err, &recErr) {
+			t.Errorf("GrantAllowOnce(excluded_sub) err = %v, want *ReceiptError", err)
+		}
+		consExcl, err := ConsumeAllowOnce(ctx, excludedSub, AllowActionLeadEdit, AllowOnceOptions{HomeDir: home, Now: nowFn})
+		if err != nil {
+			t.Fatalf("ConsumeAllowOnce(excluded_sub) unexpected err: %v", err)
+		}
+		if !consExcl.OK || consExcl.Mode != config.ModeExcluded || consExcl.Consumed {
+			t.Errorf("ConsumeAllowOnce(excluded_sub) = %+v, want Mode=excluded Consumed=false", consExcl)
+		}
+
+		// Confirm <globalRepo>'s active freeze and allow-once token remained completely untouched!
+		rdStillFrozen, err := ReadFreezeState(ctx, repo, FreezeOptions{HomeDir: home})
+		if err != nil || !rdStillFrozen.Active {
+			t.Fatalf("expected <globalRepo> freeze to remain active after excluded_sub operations: res=%+v err=%v", rdStillFrozen, err)
+		}
+		consAtRoot, err := ConsumeAllowOnce(ctx, repo, AllowActionLeadEdit, AllowOnceOptions{HomeDir: home, Now: nowFn})
+		if err != nil || !consAtRoot.OK || !consAtRoot.Consumed || consAtRoot.TokenPath != grantedSub.TokenPath {
+			t.Fatalf("ConsumeAllowOnce(repo) did not match sub grant after excluded_sub operations: res=%+v err=%v", consAtRoot, err)
+		}
+
+		// Release root freeze from <globalRepo>/nested/sub.
+		relFromSub, err := ReleaseFreeze(ctx, sub, FreezeOptions{HomeDir: home})
+		if err != nil || !relFromSub.OK || relFromSub.Active || relFromSub.Action != FreezeActionReleased || relFromSub.FreezePath != acqAtRoot.FreezePath {
+			t.Fatalf("ReleaseFreeze(sub) unexpected: res=%+v err=%v", relFromSub, err)
+		}
+	})
+
+	t.Run("acquire_freeze_and_hash_redact_secret_in_missing_repo_path", func(t *testing.T) {
+		t.Parallel()
+		_, home, cfg := initTestRepo(t, "strict", "subagents")
+		const synthToken = "ghp_" + "1234567890abcdef1234567890abcdef1234"
+		missingSecretPath := filepath.Join(t.TempDir(), "missing-"+synthToken)
+
+		_, err := AcquireFreeze(ctx, missingSecretPath, FreezeOptions{
+			BaseRef: "main",
+			Reason:  "redaction check",
+			HomeDir: home,
+			Config:  cfg,
+		})
+		if err == nil {
+			t.Fatalf("AcquireFreeze(missingSecretPath) unexpectedly succeeded")
+		}
+		if strings.Contains(err.Error(), synthToken) {
+			t.Errorf("AcquireFreeze leaked raw secret token in error: %q", err.Error())
+		}
+
+		_, _, hashErr := ComputeNonExemptTreeHash(ctx, missingSecretPath, "main", "HEAD", cfg)
+		if hashErr == nil {
+			t.Fatalf("ComputeNonExemptTreeHash(missingSecretPath) unexpectedly succeeded")
+		}
+		if strings.Contains(hashErr.Error(), synthToken) {
+			t.Errorf("ComputeNonExemptTreeHash leaked raw secret token in error: %q", hashErr.Error())
 		}
 	})
 }

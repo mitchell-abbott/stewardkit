@@ -328,6 +328,50 @@ func TestGitRepoHelpersEndToEnd(t *testing.T) {
 			t.Fatalf("ResolveRepoSubpath(root, outside) = (%q, %q), want (%q, \"\")", top, subPath, wantRoot)
 		}
 	})
+
+	t.Run("FindGitRootPureFS", func(t *testing.T) {
+		cleanDir := filepath.Clean(dir)
+		if got := FindGitRootPureFS(dir); got != cleanDir {
+			t.Fatalf("FindGitRootPureFS(git root) = %q, want %q", got, cleanDir)
+		}
+		if got := FindGitRootPureFS(sub); got != cleanDir {
+			t.Fatalf("FindGitRootPureFS(nested subdir) = %q, want %q", got, cleanDir)
+		}
+
+		// Worktree/submodule with regular .git file.
+		wtDir := filepath.Join(t.TempDir(), "worktree-repo")
+		wtSub := filepath.Join(wtDir, "pkg", "deep")
+		if err := os.MkdirAll(wtSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: ../main/.git/worktrees/wt\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cleanWT := filepath.Clean(wtDir)
+		if got := FindGitRootPureFS(wtDir); got != cleanWT {
+			t.Fatalf("FindGitRootPureFS(worktree root) = %q, want %q", got, cleanWT)
+		}
+		if got := FindGitRootPureFS(wtSub); got != cleanWT {
+			t.Fatalf("FindGitRootPureFS(worktree subdir) = %q, want %q", got, cleanWT)
+		}
+
+		// Non-git temp dir, regular file, non-existent path, and empty/whitespace strings return "".
+		if got := FindGitRootPureFS(nonGit); got != "" {
+			t.Fatalf("FindGitRootPureFS(non-git dir) = %q, want \"\"", got)
+		}
+		if got := FindGitRootPureFS(filepath.Join(dir, "README.md")); got != "" {
+			t.Fatalf("FindGitRootPureFS(regular file) = %q, want \"\"", got)
+		}
+		if got := FindGitRootPureFS(filepath.Join(nonGit, "does-not-exist")); got != "" {
+			t.Fatalf("FindGitRootPureFS(non-existent) = %q, want \"\"", got)
+		}
+		if got := FindGitRootPureFS(""); got != "" {
+			t.Fatalf("FindGitRootPureFS(\"\") = %q, want \"\"", got)
+		}
+		if got := FindGitRootPureFS("   "); got != "" {
+			t.Fatalf("FindGitRootPureFS(\"   \") = %q, want \"\"", got)
+		}
+	})
 }
 
 func TestRunGitWithLimitsOutputTooLarge(t *testing.T) {

@@ -284,6 +284,40 @@ func wrapGitErr(prefix string, err error, stderr string) error {
 	return fmt.Errorf("%s: %w", prefix, err)
 }
 
+// FindGitRootPureFS walks upward from startDir using filesystem metadata only
+// (zero subprocesses) to locate the nearest enclosing directory containing a
+// ".git" entry (directory or worktree/submodule file). Returns "" if startDir
+// is empty, does not exist, is not a directory, or has no enclosing ".git".
+func FindGitRootPureFS(startDir string) string {
+	trimmed := strings.TrimSpace(startDir)
+	if trimmed == "" {
+		return ""
+	}
+	info, err := os.Stat(trimmed)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	cur := filepath.Clean(trimmed)
+	if !filepath.IsAbs(cur) {
+		if abs, absErr := filepath.Abs(cur); absErr == nil {
+			cur = abs
+		}
+	}
+	for {
+		if _, statErr := os.Lstat(filepath.Join(cur, ".git")); statErr == nil {
+			return cur
+		}
+		if fsutil.IsFilesystemRoot(cur) {
+			return ""
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+		cur = parent
+	}
+}
+
 // RepoRoot returns the git work-tree top-level directory for dir.
 func RepoRoot(ctx context.Context, dir string) (string, error) {
 	res, err := RunGit(ctx, dir, "rev-parse", "--show-toplevel")

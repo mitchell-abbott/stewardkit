@@ -773,6 +773,167 @@ func TestHooksGuardCompactReminderHarnessAndAllowOnceCLI(t *testing.T) {
 			t.Errorf("Global Mode subdir workflow unexpectedly created .stewardkit.toml")
 		}
 	})
+
+	t.Run("GlobalModeExcludedSubdirAndExplicitSubdirRelativeProtectedTarget", func(t *testing.T) {
+		t.Parallel()
+
+		// 1. projectless.exclude_paths = ["<globalRepo>/excluded_sub"] inside a Global Mode git repo.
+		globalRepo, home := initHooksCLIRepo(t, "")
+		runGitFixture(t, globalRepo, "checkout", "-b", "feat/global-excluded-sub")
+		sub := filepath.Join(globalRepo, "sub")
+		excludedSub := filepath.Join(globalRepo, "excluded_sub")
+		writeFixtureFile(t, globalRepo, "sub/note.go", "package sub\n")
+		writeFixtureFile(t, globalRepo, "excluded_sub/ignored.go", "package excluded\n")
+		runGitFixture(t, globalRepo, "add", "sub/note.go", "excluded_sub/ignored.go")
+		runGitFixture(t, globalRepo, "commit", "-m", "feat: add sub and excluded_sub")
+
+		// Exclude only <globalRepo>/excluded_sub (with subagents enabled for non-excluded dirs).
+		code, ucOut, ucErr := runCLI(t, nil,
+			"user-config", "init",
+			"--home", home,
+			"--orchestration-mode", "subagents",
+			"--exclude-path", excludedSub,
+			"--json",
+		)
+		if code != 0 {
+			t.Fatalf("user-config init failed (code=%d): out=%s err=%s", code, ucOut, ucErr)
+		}
+
+		// Acquire an active freeze on <globalRepo> so any premature .git walk from excluded_sub
+		// would falsely trigger active_freeze deny / freeze_active=true.
+		code, spOut, spErr := runCLI(t, nil, "sweep-prep", globalRepo, "--freeze", "--no-skills", "--home", home, "--json")
+		if code != 0 || !strings.Contains(spOut, `"freeze_active": true`) {
+			t.Fatalf("sweep-prep --freeze on Global Mode repo failed (code=%d): out=%s err=%s", code, spOut, spErr)
+		}
+
+		// 1a. hooks guard --event PreToolUse with piped cwd=<globalRepo>/excluded_sub -> exit 0, mode="excluded" (NOT denied).
+		exclPipedPayload := fmt.Sprintf(
+			`{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":%q},"cwd":%q}`,
+			filepath.Join(excludedSub, "ignored.go"),
+			excludedSub,
+		)
+		code, gPipedOut, gPipedErr := runCLIWithStdin(t, exclPipedPayload, "hooks", "guard", "--event", "PreToolUse", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("excluded_sub piped hooks guard expected exit 0, got code=%d out=%s err=%s", code, gPipedOut, gPipedErr)
+		}
+		var gPipedDec hooks.GuardDecision
+		if err := json.Unmarshal([]byte(gPipedOut), &gPipedDec); err != nil {
+			t.Fatalf("excluded_sub piped guard invalid JSON: %v\n%s", err, gPipedOut)
+		}
+		if !gPipedDec.OK || gPipedDec.Mode != config.ModeExcluded || gPipedDec.Decision != hooks.GuardDecisionAllow {
+			t.Fatalf("expected excluded_sub piped guard to allow with mode=excluded, got %+v", gPipedDec)
+		}
+
+		// 1b. hooks guard <globalRepo>/excluded_sub --event PreToolUse (explicit positional repo) -> exit 0, mode="excluded".
+		exclNoCwdPayload := `{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"ignored.go"}}`
+		code, gExpOut, gExpErr := runCLIWithStdin(t, exclNoCwdPayload, "hooks", "guard", excludedSub, "--event", "PreToolUse", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("excluded_sub explicit hooks guard expected exit 0, got code=%d out=%s err=%s", code, gExpOut, gExpErr)
+		}
+		var gExpDec hooks.GuardDecision
+		if err := json.Unmarshal([]byte(gExpOut), &gExpDec); err != nil {
+			t.Fatalf("excluded_sub explicit guard invalid JSON: %v\n%s", err, gExpOut)
+		}
+		if !gExpDec.OK || gExpDec.Mode != config.ModeExcluded || gExpDec.Decision != hooks.GuardDecisionAllow {
+			t.Fatalf("expected excluded_sub explicit guard to allow with mode=excluded, got %+v", gExpDec)
+		}
+
+		// 1c. hooks compact-reminder (piped cwd AND explicit positional arg) -> mode="excluded", freeze_active=false.
+		crPipedStdin := fmt.Sprintf(`{"cwd":%q,"hook_event_name":"SessionStart"}`, excludedSub)
+		code, crPipedOut, crPipedErr := runCLIWithStdin(t, crPipedStdin, "hooks", "compact-reminder", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("excluded_sub piped compact-reminder failed (code=%d): out=%s err=%s", code, crPipedOut, crPipedErr)
+		}
+		var crPiped hooks.CompactReminderResult
+		if err := json.Unmarshal([]byte(crPipedOut), &crPiped); err != nil {
+			t.Fatalf("excluded_sub piped compact-reminder invalid JSON: %v\n%s", err, crPipedOut)
+		}
+		if !crPiped.OK || crPiped.Mode != config.ModeExcluded || crPiped.FreezeActive {
+			t.Fatalf("expected excluded_sub piped compact-reminder mode=excluded freeze_active=false, got %+v", crPiped)
+		}
+
+		code, crExpOut, crExpErr := runCLI(t, nil, "hooks", "compact-reminder", excludedSub, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("excluded_sub explicit compact-reminder failed (code=%d): out=%s err=%s", code, crExpOut, crExpErr)
+		}
+		var crExp hooks.CompactReminderResult
+		if err := json.Unmarshal([]byte(crExpOut), &crExp); err != nil {
+			t.Fatalf("excluded_sub explicit compact-reminder invalid JSON: %v\n%s", err, crExpOut)
+		}
+		if !crExp.OK || crExp.Mode != config.ModeExcluded || crExp.FreezeActive {
+			t.Fatalf("expected excluded_sub explicit compact-reminder mode=excluded freeze_active=false, got %+v", crExp)
+		}
+
+		// 1d. hooks allow-once <globalRepo>/excluded_sub fails closed on ModeExcluded and MUST NOT write <globalRepo>'s allow_once.json.
+		code, aoExclOut, _ := runCLI(t, nil,
+			"hooks", "allow-once", excludedSub,
+			"--action", "lead-edit",
+			"--reason", "test",
+			"--home", home,
+			"--json",
+		)
+		if code != 1 || !strings.Contains(aoExclOut, `"ok": false`) {
+			t.Fatalf("expected excluded_sub hooks allow-once to fail closed (exit 1), got code=%d out=%s", code, aoExclOut)
+		}
+		extDir, err := config.ExternalStateDir(globalRepo, config.ResolveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ExternalStateDir(globalRepo): %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(extDir, "sweeps", "allow_once.json")); !os.IsNotExist(statErr) {
+			t.Fatalf("excluded_sub allow-once unexpectedly created <globalRepo>/allow_once.json (statErr=%v)", statErr)
+		}
+
+		// 1e. sweep-prep --unfreeze <globalRepo>/sub (non-excluded Global subdir) releases <globalRepo>'s active freeze cleanly.
+		code, ufOut, ufErr := runCLI(t, nil, "sweep-prep", "--unfreeze", sub, "--home", home, "--json")
+		if code != 0 || !strings.Contains(ufOut, `"active": false`) || !strings.Contains(ufOut, `"action": "released"`) {
+			t.Fatalf("sweep-prep --unfreeze <globalRepo>/sub failed: code=%d out=%s err=%s", code, ufOut, ufErr)
+		}
+
+		// Confirm <globalRepo> is now unfrozen via compact-reminder.
+		code, crAfterOut, crAfterErr := runCLI(t, nil, "hooks", "compact-reminder", globalRepo, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("post-unfreeze compact-reminder failed (code=%d): out=%s err=%s", code, crAfterOut, crAfterErr)
+		}
+		var crAfter hooks.CompactReminderResult
+		if err := json.Unmarshal([]byte(crAfterOut), &crAfter); err != nil {
+			t.Fatalf("post-unfreeze compact-reminder invalid JSON: %v\n%s", err, crAfterOut)
+		}
+		if crAfter.FreezeActive {
+			t.Fatalf("expected <globalRepo> freeze_active=false after subdir --unfreeze, got %+v", crAfter)
+		}
+
+		// 2. Explicit `hooks guard <projRepo>/sub --event PreToolUse` with no `cwd` in stdin
+		// resolves relative "secret.txt" against <projRepo>/sub/secret.txt (matching protected_files = ["sub/secret.txt"]).
+		projTOML := strings.Replace(
+			makeHooksProjectTOML("strict", "single-agent", "on-delivery"),
+			`protected_files = ["docs/intent.md"]`,
+			`protected_files = ["sub/secret.txt"]`,
+			1,
+		)
+		projRepo, projHome := initHooksCLIRepo(t, projTOML)
+		projSub := filepath.Join(projRepo, "sub")
+		writeFixtureFile(t, projRepo, "sub/secret.txt", "classified\n")
+		writeFixtureFile(t, projRepo, "secret.txt", "not protected at root\n")
+
+		relEditPayload := `{"tool_name":"Edit","tool_input":{"file_path":"secret.txt"}}`
+		code, subDenyOut, subDenyErr := runCLIWithStdin(t, relEditPayload, "hooks", "guard", projSub, "--event", "PreToolUse", "--home", projHome, "--json")
+		if code != 2 {
+			t.Fatalf("expected explicit <projRepo>/sub guard to deny relative secret.txt as sub/secret.txt (exit 2), got code=%d out=%s err=%s", code, subDenyOut, subDenyErr)
+		}
+		var subDeny hooks.GuardDecision
+		if err := json.Unmarshal([]byte(subDenyOut), &subDeny); err != nil {
+			t.Fatalf("explicit <projRepo>/sub guard invalid JSON: %v\n%s", err, subDenyOut)
+		}
+		if subDeny.Decision != hooks.GuardDecisionDeny || subDeny.Rule != "protected_files" {
+			t.Fatalf("expected protected_files deny for sub/secret.txt, got %+v", subDeny)
+		}
+
+		// Sanity check: invoking at <projRepo> root with the same relative "secret.txt" resolves to root secret.txt (allowed).
+		code, rootAllowOut, rootAllowErr := runCLIWithStdin(t, relEditPayload, "hooks", "guard", projRepo, "--event", "PreToolUse", "--home", projHome, "--json")
+		if code != 0 {
+			t.Fatalf("expected <projRepo> root guard to allow root secret.txt (exit 0), got code=%d out=%s err=%s", code, rootAllowOut, rootAllowErr)
+		}
+	})
 }
 
 func TestHooksConfigMatrixAndOrchestrationModeContract(t *testing.T) {

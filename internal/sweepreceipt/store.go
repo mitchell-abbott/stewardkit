@@ -10,6 +10,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
@@ -56,6 +57,34 @@ func resolveStoreLocation(repoRoot string, resolveOpts config.ResolveOptions) (s
 		repoID:    repoID,
 		storeDir:  storeDir,
 	}, nil
+}
+
+// resolveStoreLocationForMode resolves repoRoot (expanding "~" and validating
+// symlink cycles with secret-redacted error messages) and, strictly when
+// mode == config.ModeGlobal (after callers have already verified
+// cfg.Mode != config.ModeExcluded), normalizes subdirectories to their
+// enclosing .git root via pure-FS lookup. Project Mode never walks above
+// repoRoot so monorepo sub-project isolation is preserved.
+func resolveStoreLocationForMode(repoRoot string, mode string, resolveOpts config.ResolveOptions) (storeLocation, string, error) {
+	expandedRepo, err := config.ExpandUser(repoRoot)
+	if err != nil {
+		return storeLocation{}, "", wrapReceiptError(err, "unable to expand repository root: %s", prescreens.RedactSecretsInText(err.Error()))
+	}
+	resolvedRepo, err := fsutil.ResolveDirStrictCycles(expandedRepo)
+	if err != nil {
+		return storeLocation{}, "", wrapReceiptError(err, "unable to resolve repository root: %s", prescreens.RedactSecretsInText(err.Error()))
+	}
+	storeRepo := resolvedRepo
+	if mode == config.ModeGlobal {
+		if gitRoot := gitutil.FindGitRootPureFS(resolvedRepo); gitRoot != "" {
+			storeRepo = gitRoot
+		}
+	}
+	loc, err := resolveStoreLocation(storeRepo, resolveOpts)
+	if err != nil {
+		return storeLocation{}, "", err
+	}
+	return loc, storeRepo, nil
 }
 
 func validateTreeHash(treeHash string) error {
