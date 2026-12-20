@@ -432,7 +432,14 @@ func summarizeHookChecks(hookName string, list []checks.CheckResult) (blocked bo
 	return false, fmt.Sprintf("%s passed (%d checks)", hookName, len(list))
 }
 
-func checkPreCommitDefaultBranch(ctx context.Context, gitTop, effectiveBase string, allowDefaultBranch bool) checks.CheckResult {
+func checkPreCommitDefaultBranch(ctx context.Context, gitTop, effectiveBase string, allowDefaultBranch, hasHead bool) checks.CheckResult {
+	if !hasHead {
+		return checks.CheckResult{
+			Name:   "default_branch",
+			Status: checks.StatusPass,
+			Detail: "initial commit on unborn HEAD",
+		}
+	}
 	branch := currentBranchOrUnborn(ctx, gitTop)
 	if branch != "" && branch != "HEAD" && branch == effectiveBase {
 		if allowDefaultBranch {
@@ -509,9 +516,17 @@ func checkPreCommitProtectedFiles(
 	repoSubpath string,
 	caseInsensitive bool,
 	allowProtected bool,
+	hasHead bool,
 	platform string,
 	cfg *config.Config,
 ) checks.CheckResult {
+	if !hasHead {
+		return checks.CheckResult{
+			Name:   "protected_files",
+			Status: checks.StatusPass,
+			Detail: "initial commit on unborn HEAD",
+		}
+	}
 	if stagedErr != nil {
 		return checks.CheckResult{
 			Name:   "protected_files",
@@ -665,9 +680,9 @@ func runPreCommitHook(
 	stagedACMR, stagedAll := parseStagedNameStatusZ(stagedRes.Stdout)
 
 	results := make([]checks.CheckResult, 0, 7)
-	results = append(results, checkPreCommitDefaultBranch(ctx, gitTop, defaultBranch, allowDefaultBranch))
+	results = append(results, checkPreCommitDefaultBranch(ctx, gitTop, defaultBranch, allowDefaultBranch, hasHead))
 	results = append(results, checkPreCommitBlockedGlobs(stagedACMR, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, cfg))
-	results = append(results, checkPreCommitProtectedFiles(stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, allowProtected, opts.Platform, cfg))
+	results = append(results, checkPreCommitProtectedFiles(stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, allowProtected, hasHead, opts.Platform, cfg))
 	results = append(results, checkPreCommitSecretScan(ctx, gitTop, repoSubpath))
 	results = append(results, checkPreCommitRepoSync(ctx, resolvedRepo, stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, opts.Platform, cfg))
 	results = append(results, runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, diffBase, explicitBaseSet, hasHead, allowProtected, true, opts.HomeDir))

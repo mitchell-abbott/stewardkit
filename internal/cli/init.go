@@ -16,16 +16,17 @@ import (
 )
 
 type initJSONPayload struct {
-	OK                  bool             `json:"ok"`
-	Repo                string           `json:"repo"`
-	Profile             string           `json:"profile"`
-	Config              string           `json:"config"`
-	DryRun              bool             `json:"dry_run"`
-	Scaffolded          []string         `json:"scaffolded"`
-	GitignoreStatus     *string          `json:"gitignore_status"`
-	GitattributesStatus *string          `json:"gitattributes_status"`
-	Actions             []syncActionJSON `json:"actions"`
-	Errors              []string         `json:"errors"`
+	OK                  bool                 `json:"ok"`
+	Repo                string               `json:"repo"`
+	Profile             string               `json:"profile"`
+	Config              string               `json:"config"`
+	DryRun              bool                 `json:"dry_run"`
+	Scaffolded          []string             `json:"scaffolded"`
+	GitignoreStatus     *string              `json:"gitignore_status"`
+	GitattributesStatus *string              `json:"gitattributes_status"`
+	Actions             []syncActionJSON     `json:"actions"`
+	HookActions         []initHookActionJSON `json:"hook_actions"`
+	Errors              []string             `json:"errors"`
 }
 
 func findDetectConflicts(flags *pflag.FlagSet) []string {
@@ -67,6 +68,7 @@ func findDetectConflicts(flags *pflag.FlagSet) []string {
 		{"--full", []string{"full"}},
 		{"--update-gitignore", []string{"update-gitignore"}},
 		{"--update-gitattributes", []string{"update-gitattributes"}},
+		{"--no-hooks", []string{"no-hooks"}},
 		{"--dry-run", []string{"dry-run"}},
 	}
 	var conflicts []string
@@ -125,6 +127,7 @@ func (a *App) newInitCommand() *cobra.Command {
 		full                  bool
 		updateGitignore       bool
 		updateGitattributes   bool
+		noHooks               bool
 		dryRun                bool
 		detectOnly            bool
 		homeFlag              string
@@ -323,6 +326,22 @@ func (a *App) newInitCommand() *cobra.Command {
 				return a.emitError("init", err, asJSON)
 			}
 
+			hookActions := []initHookActionJSON{}
+			var hookWarnings []string
+			if report.OK() && !noHooks {
+				var hookErrs []string
+				hookActions, hookWarnings, hookErrs = installInitRepoHooks(
+					cmd.Context(),
+					repo,
+					opts.Harnesses,
+					flags.Changed("harnesses"),
+					dryRun,
+				)
+				if len(hookErrs) > 0 {
+					report.Errors = append(report.Errors, hookErrs...)
+				}
+			}
+
 			if asJSON {
 				payload := initJSONPayload{
 					OK:                  report.OK(),
@@ -334,6 +353,7 @@ func (a *App) newInitCommand() *cobra.Command {
 					GitignoreStatus:     prescreens.RedactStringPtr(report.GitignoreStatus),
 					GitattributesStatus: prescreens.RedactStringPtr(report.GitattributesStatus),
 					Actions:             toSyncActionJSON(report.Results),
+					HookActions:         hookActions,
 					Errors:              prescreens.RedactStringSlice(report.Errors),
 				}
 				return a.emitCommandJSONStatus("init", payload, report.OK())
@@ -371,6 +391,24 @@ func (a *App) newInitCommand() *cobra.Command {
 				})
 			}
 			rows = appendSyncResultRows(rows, prefix, report, false)
+			for _, ha := range hookActions {
+				status := "PASS"
+				if ha.Action == "skip" || ha.Action == "skipped" {
+					status = "INFO"
+				}
+				label := "hooks:" + sanitizeTableCell(ha.Target)
+				detail := fmt.Sprintf("%s%s (%s)", prefix, sanitizeTableCell(ha.Action), sanitizeTableCell(ha.Detail))
+				if ha.Scope == "harness" {
+					label = "hooks:" + sanitizeTableCell(ha.Harness)
+					if ha.Target != "" && ha.Target != ha.Harness {
+						detail = fmt.Sprintf("%s%s (%s: %s)", prefix, sanitizeTableCell(ha.Action), sanitizeTerminalPath(ha.Target), sanitizeTableCell(ha.Detail))
+					}
+				}
+				rows = append(rows, [3]string{status, label, detail})
+			}
+			for _, warn := range hookWarnings {
+				rows = append(rows, [3]string{"WARN", "hooks", sanitizeTableCell(warn)})
+			}
 			printTable(a.Stdout, rows)
 			return statusExitError(report.OK())
 		},
@@ -411,6 +449,7 @@ func (a *App) newInitCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&full, "full", false, "Emit all profile-governed keys explicitly in .stewardkit.toml.")
 	cmd.Flags().BoolVar(&updateGitignore, "update-gitignore", false, "Idempotently append .stewardkit.local.toml to .gitignore.")
 	cmd.Flags().BoolVar(&updateGitattributes, "update-gitattributes", false, "Idempotently add '<nits_dir>/*.md merge=union' to .gitattributes (skipped when nits_dir is disabled).")
+	cmd.Flags().BoolVar(&noHooks, "no-hooks", false, "Skip installing native Git hooks and repo-level harness lifecycle hooks.")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview without writing.")
 	cmd.Flags().BoolVar(&detectOnly, "detect", false, "Inspect an existing repository read-only and print recommended init flags (writes nothing).")
 	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory (used with --detect).")

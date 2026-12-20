@@ -728,4 +728,50 @@ func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
 	if err != nil || resFastZeroGit.Blocked || !resFastZeroGit.OK {
 		t.Fatalf("commit-msg fast path with PATH=\"\" expected pass (0 git spawns), got (%+v, %v)", resFastZeroGit, err)
 	}
+
+	// 11. Unborn HEAD (brand-new repo initial commit on default branch with staged docs/intent.md):
+	// default_branch and protected_files PASS, while blocked_staged_globs remains enforced.
+	t.Run("UnbornHeadInitialCommitAllowsDefaultBranchAndProtectedFiles", func(t *testing.T) {
+		unbornRepo := t.TempDir()
+		unbornHome := t.TempDir()
+		unbornEnv := map[string]string{"HOME": unbornHome, "USERPROFILE": unbornHome}
+
+		runTestGit(t, unbornRepo, "init", "-b", "main")
+		runTestGit(t, unbornRepo, "config", "user.email", "test@example.com")
+		runTestGit(t, unbornRepo, "config", "user.name", "Test User")
+		writeTestFile(t, filepath.Join(unbornRepo, ".stewardkit.toml"), minimalProjectTOML, 0o644)
+		writeTestFile(t, filepath.Join(unbornRepo, "docs", "intent.md"), "# Intent\nInitial repo intent.\n", 0o644)
+		if _, err := installer.SyncRepo(ctx, unbornRepo, installer.SyncOptions{}); err != nil {
+			t.Fatalf("SyncRepo(unbornRepo): %v", err)
+		}
+		runTestGit(t, unbornRepo, "add", ".stewardkit.toml", "docs/intent.md", "CLAUDE.md")
+
+		resUnborn, err := RunGitHook(ctx, unbornRepo, "pre-commit", nil, nil, GitHookOptions{
+			HomeDir: unbornHome,
+			Env:     unbornEnv,
+		})
+		if err != nil || resUnborn.Blocked || !resUnborn.OK {
+			t.Fatalf("unborn HEAD pre-commit expected pass, got (%+v, %v)", resUnborn, err)
+		}
+		if c := findHookCheck(t, resUnborn.Checks, "default_branch"); c.Status != checks.StatusPass || !strings.Contains(c.Detail, "unborn HEAD") {
+			t.Errorf("unborn HEAD default_branch = %+v, want PASS (unborn HEAD)", c)
+		}
+		if c := findHookCheck(t, resUnborn.Checks, "protected_files"); c.Status != checks.StatusPass || !strings.Contains(c.Detail, "unborn HEAD") {
+			t.Errorf("unborn HEAD protected_files = %+v, want PASS (unborn HEAD)", c)
+		}
+
+		// Staging a blocked file (.env) on unborn HEAD must STILL fail blocked_staged_globs.
+		writeTestFile(t, filepath.Join(unbornRepo, ".env"), "SECRET=1\n", 0o600)
+		runTestGit(t, unbornRepo, "add", "-f", ".env")
+		resBlocked, err := RunGitHook(ctx, unbornRepo, "pre-commit", nil, nil, GitHookOptions{
+			HomeDir: unbornHome,
+			Env:     unbornEnv,
+		})
+		if err != nil || !resBlocked.Blocked || resBlocked.OK {
+			t.Fatalf("unborn HEAD pre-commit with staged .env expected block, got (%+v, %v)", resBlocked, err)
+		}
+		if c := findHookCheck(t, resBlocked.Checks, "blocked_staged_globs"); c.Status != checks.StatusFail {
+			t.Errorf("unborn HEAD blocked_staged_globs = %+v, want FAIL", c)
+		}
+	})
 }

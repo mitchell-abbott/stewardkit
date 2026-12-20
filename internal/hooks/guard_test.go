@@ -2121,25 +2121,129 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 			t.Fatalf("standard tailor_missing=auto without repo specialists = (%+v, %v), want deny/unbound_subagent_spawn", decStdAuto, err)
 		}
 
-		// Global Mode (no .stewardkit.toml; default tailor_missing = "auto") -> DENY unbound spawns!
+		// Global Mode (git repo, no .stewardkit.toml, default require_specialist_skills = false):
+		// safety-only by default -> unbound subagent spawn ALLOWED while shell hard bans & active freeze STILL DENIED!
 		globalRepo, globalHome, globalEnv := initTestGitRepo(t, "")
-		decGlobal, err := EvaluateGuard(ctx, globalRepo, unboundPayload, GuardOptions{Event: GuardEventPreToolUse, HomeDir: globalHome, Env: globalEnv})
-		if err != nil || decGlobal.Decision != GuardDecisionDeny || decGlobal.Rule != "unbound_subagent_spawn" || decGlobal.Mode != config.ModeGlobal {
-			t.Fatalf("Global Mode tailor_missing=auto = (%+v, %v), want deny/unbound_subagent_spawn in global mode", decGlobal, err)
+		globalPreOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: globalHome, Env: globalEnv}
+		globalPostOpts := GuardOptions{Event: GuardEventPostToolUse, HomeDir: globalHome, Env: globalEnv}
+		decGlobalDefault, err := EvaluateGuard(ctx, globalRepo, unboundPayload, globalPreOpts)
+		if err != nil || decGlobalDefault.Decision != GuardDecisionAllow || decGlobalDefault.Mode != config.ModeGlobal {
+			t.Fatalf("Global Mode default safety-only subagent = (%+v, %v), want allow/global", decGlobalDefault, err)
+		}
+		decGlobalPostDefault, err := EvaluateGuard(ctx, globalRepo, mustJSON(t, GuardInput{
+			ToolName:     "Agent",
+			ToolInput:    map[string]any{"prompt": "Quick lookup"},
+			ToolResponse: "Reply without citation.",
+		}), globalPostOpts)
+		if err != nil || decGlobalPostDefault.Decision != GuardDecisionAllow || decGlobalPostDefault.AdditionalContext != "" {
+			t.Fatalf("Global Mode default PostToolUse subagent = (%+v, %v), want allow with empty AdditionalContext", decGlobalPostDefault, err)
+		}
+		for _, tc := range []struct {
+			cmd      string
+			wantRule string
+		}{
+			{"git push --force", "force_push"},
+			{"git commit --no-verify -m x", "git_hook_bypass"},
+			{"git add .env", "blocked_staged_globs"},
+		} {
+			decBan, err := EvaluateGuard(ctx, globalRepo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), globalPreOpts)
+			if err != nil || decBan.Decision != GuardDecisionDeny || decBan.Rule != tc.wantRule {
+				t.Fatalf("Global Mode safety ban %q = (%+v, %v), want deny/%s", tc.cmd, decBan, err, tc.wantRule)
+			}
+		}
+		if _, err := sweepreceipt.AcquireFreeze(ctx, globalRepo, sweepreceipt.FreezeOptions{BaseRef: "main", Reason: "global freeze", HomeDir: globalHome, Env: globalEnv}); err != nil {
+			t.Fatalf("AcquireFreeze(globalRepo): %v", err)
+		}
+		decGlobalFrozen, err := EvaluateGuard(ctx, globalRepo, mustJSON(t, GuardInput{
+			ToolName:  "Write",
+			AgentType: "backend",
+			ToolInput: map[string]any{"file_path": filepath.Join(globalRepo, "app.go")},
+		}), globalPreOpts)
+		if err != nil || decGlobalFrozen.Decision != GuardDecisionDeny || decGlobalFrozen.Rule != "active_freeze" {
+			t.Fatalf("Global Mode active freeze write = (%+v, %v), want deny/active_freeze", decGlobalFrozen, err)
 		}
 
-		// Global Mode with valid external regular SKILL.md + Loaded skill: -> ALLOW!
-		extSkill := filepath.Join(globalHome, "ext-skills", "backend", "SKILL.md")
+		// Global Mode (git repo, opt-in require_specialist_skills = true in user config):
+		// unbound subagent spawn DENIED; bound with real external SKILL.md + Loaded skill: ALLOWED!
+		optInHome := t.TempDir()
+		optInEnv := map[string]string{"HOME": optInHome, "USERPROFILE": optInHome}
+		userCfgPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: optInHome, Env: optInEnv})
+		if err != nil {
+			t.Fatalf("UserConfigPath: %v", err)
+		}
+		writeTestFile(t, userCfgPath, "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"subagents\"\nrequire_specialist_skills = true\n", 0o600)
+		optInOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: optInHome, Env: optInEnv}
+
+		decGlobalOptIn, err := EvaluateGuard(ctx, globalRepo, unboundPayload, optInOpts)
+		if err != nil || decGlobalOptIn.Decision != GuardDecisionDeny || decGlobalOptIn.Rule != "unbound_subagent_spawn" || decGlobalOptIn.Mode != config.ModeGlobal {
+			t.Fatalf("Global Mode opt-in require_specialist_skills=true = (%+v, %v), want deny/unbound_subagent_spawn in global mode", decGlobalOptIn, err)
+		}
+
+		extSkill := filepath.Join(optInHome, "ext-skills", "backend", "SKILL.md")
 		writeTestFile(t, extSkill, "---\nname: backend\n---\n# Backend\n", 0o644)
 		decGlobalBound, err := EvaluateGuard(ctx, globalRepo, mustJSON(t, GuardInput{
 			ToolName: "Agent",
 			ToolInput: map[string]any{
 				"subagent_type": "Explore",
-				"prompt":        fmt.Sprintf("Read %s and cite Loaded skill: backend (%s).", extSkill, extSkill),
+				"prompt":        fmt.Sprintf("Read \"%s\" and cite Loaded skill: backend (%s).", extSkill, extSkill),
 			},
-		}), GuardOptions{Event: GuardEventPreToolUse, HomeDir: globalHome, Env: globalEnv})
+		}), optInOpts)
 		if err != nil || decGlobalBound.Decision != GuardDecisionAllow {
-			t.Fatalf("Global Mode bound with real external SKILL.md = (%+v, %v), want allow", decGlobalBound, err)
+			t.Fatalf("Global Mode opt-in bound with real external SKILL.md = (%+v, %v), want allow", decGlobalBound, err)
+		}
+
+		// Non-git directory without .stewardkit.toml (ModeGlobal): silent pass-through for
+		// subagents, Lead edits, and PostToolUse advisories even under strict opt-in user config!
+		nonGitDir := t.TempDir()
+		for _, tc := range []struct {
+			name string
+			home string
+			env  map[string]string
+		}{
+			{"default_user_config", globalHome, globalEnv},
+			{"strict_subagents_opt_in_user_config", optInHome, optInEnv},
+		} {
+			ngPre := GuardOptions{Event: GuardEventPreToolUse, HomeDir: tc.home, Env: tc.env}
+			ngPost := GuardOptions{Event: GuardEventPostToolUse, HomeDir: tc.home, Env: tc.env}
+
+			decNGSub, err := EvaluateGuard(ctx, nonGitDir, unboundPayload, ngPre)
+			if err != nil || decNGSub.Decision != GuardDecisionAllow || decNGSub.Mode != config.ModeGlobal {
+				t.Fatalf("non-git (%s) subagent spawn = (%+v, %v), want allow/global", tc.name, decNGSub, err)
+			}
+			decNGEdit, err := EvaluateGuard(ctx, nonGitDir, mustJSON(t, GuardInput{
+				ToolName:  "Write",
+				ToolInput: map[string]any{"file_path": filepath.Join(nonGitDir, "notes.txt")},
+			}), ngPre)
+			if err != nil || decNGEdit.Decision != GuardDecisionAllow || decNGEdit.Mode != config.ModeGlobal {
+				t.Fatalf("non-git (%s) file edit = (%+v, %v), want allow/global", tc.name, decNGEdit, err)
+			}
+			writeTestFile(t, filepath.Join(nonGitDir, "docs", "tests.md"), "100/100 passed\n", 0o644)
+			decNGPostWrite, err := EvaluateGuard(ctx, nonGitDir, mustJSON(t, GuardInput{
+				ToolName:  "Write",
+				ToolInput: map[string]any{"file_path": filepath.Join(nonGitDir, "docs", "tests.md")},
+			}), ngPost)
+			if err != nil || decNGPostWrite.Decision != GuardDecisionAllow || decNGPostWrite.AdditionalContext != "" {
+				t.Fatalf("non-git (%s) PostToolUse Write = (%+v, %v), want allow with empty AdditionalContext", tc.name, decNGPostWrite, err)
+			}
+			decNGPostSub, err := EvaluateGuard(ctx, nonGitDir, mustJSON(t, GuardInput{
+				ToolName:     "Agent",
+				ToolInput:    map[string]any{"prompt": "Organize notes"},
+				ToolResponse: "Done organizing.",
+			}), ngPost)
+			if err != nil || decNGPostSub.Decision != GuardDecisionAllow || decNGPostSub.AdditionalContext != "" {
+				t.Fatalf("non-git (%s) PostToolUse Agent = (%+v, %v), want allow with empty AdditionalContext", tc.name, decNGPostSub, err)
+			}
+			// Shell hard bans remain active even from a non-git cwd (e.g. git -C /repo push --force).
+			decNGForce, err := EvaluateGuard(ctx, nonGitDir, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				ToolInput: map[string]any{"command": "git -C /some/repo push --force"},
+			}), ngPre)
+			if err != nil || decNGForce.Decision != GuardDecisionDeny || decNGForce.Rule != "force_push" {
+				t.Fatalf("non-git (%s) git -C force push = (%+v, %v), want deny/force_push", tc.name, decNGForce, err)
+			}
 		}
 	})
 

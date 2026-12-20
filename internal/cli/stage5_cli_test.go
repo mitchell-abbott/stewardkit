@@ -61,6 +61,7 @@ func setupProjectGitRepo(t *testing.T, dir string) {
 		"--timezone", "UTC",
 		"--clock-format", "24h",
 		"--min-free-disk-gb", "0",
+		"--no-hooks",
 		"--json",
 	)
 	if code != 0 {
