@@ -10,6 +10,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
@@ -320,4 +321,83 @@ func BuildCompactReminder(
 		}
 	}
 	return res, nil
+}
+
+// FormatCompactReminderOutput serializes a CompactReminderOutput into the target
+// harness wire protocol across all 13 hook-capable formats with secret redaction
+// and SetEscapeHTML(false).
+func FormatCompactReminderOutput(out CompactReminderOutput, format string) ([]byte, error) {
+	norm, err := NormalizeHookFormat(format)
+	if err != nil {
+		return nil, err
+	}
+	if norm == "" {
+		norm = HookFormatClaude
+	}
+	red := out.RedactedCopy()
+	msg := strings.TrimSpace(red.ReminderMarkdown)
+	emptyOrExcluded := red.Mode == config.ModeExcluded || msg == ""
+
+	switch norm {
+	case HookFormatAntigravity:
+		return FormatAntigravityCompactOutput(&red)
+
+	case HookFormatGemini:
+		if emptyOrExcluded {
+			return []byte("{}"), nil
+		}
+		ev := red.Event
+		if ev == GuardEventPreCompact {
+			ev = "PreCompress"
+		} else if ev == "" {
+			ev = GuardEventSessionStart
+		}
+		return prescreens.MarshalJSONNoEscape(map[string]any{
+			"systemMessage": msg,
+			"hookSpecificOutput": map[string]any{
+				"hookEventName":     ev,
+				"additionalContext": msg,
+			},
+		})
+
+	case HookFormatCopilot, HookFormatWindsurf:
+		if emptyOrExcluded {
+			return []byte("{}"), nil
+		}
+		return prescreens.MarshalJSONNoEscape(map[string]any{
+			"additionalContext": msg,
+		})
+
+	case HookFormatHermes:
+		if emptyOrExcluded {
+			return []byte("{}"), nil
+		}
+		return prescreens.MarshalJSONNoEscape(map[string]any{
+			"additional_context": msg,
+			"system_message":     msg,
+		})
+
+	case HookFormatCursor:
+		if emptyOrExcluded {
+			return []byte("{}"), nil
+		}
+		return prescreens.MarshalJSONNoEscape(map[string]any{
+			"additional_context": msg,
+		})
+
+	case HookFormatCline:
+		if emptyOrExcluded {
+			return prescreens.MarshalJSONNoEscape(map[string]any{
+				"cancel": false,
+			})
+		}
+		return prescreens.MarshalJSONNoEscape(map[string]any{
+			"cancel":              false,
+			"contextModification": msg,
+		})
+
+	default:
+		// Claude-compatible formats: claude, codex, junie, qwen, kiro, factory.
+		return red.MarshalJSON()
+	}
 }

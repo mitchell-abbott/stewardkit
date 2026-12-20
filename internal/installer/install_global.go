@@ -1130,18 +1130,8 @@ func collectManagedUninstallSkills(env *globalInstallEnv) ([]string, error) {
 		for _, name := range diskSkills {
 			managedSet[name] = true
 		}
-	} else if agSpec, ok := harnesses.Lookup("antigravity"); ok {
-		if agPaths, perr := harnesses.ResolveSpecPaths(agSpec, env.resolveOpts); perr == nil {
-			if pathIsExistingDir(agPaths.GlobalDir) {
-				if resolvedPlugin, rerr := fsutil.ResolveDirStrictCycles(agPaths.GlobalDir); rerr == nil && IsKitRoot(resolvedPlugin) {
-					if installedSkills, derr := discoverDiskKitSkills(resolvedPlugin); derr == nil {
-						for _, name := range installedSkills {
-							managedSet[name] = true
-						}
-					}
-				}
-			}
-		}
+	} else {
+		collectInstalledPluginSkills(env, managedSet)
 	}
 
 	managedNames := make([]string, 0, len(managedSet))
@@ -1150,6 +1140,29 @@ func collectManagedUninstallSkills(env *globalInstallEnv) ([]string, error) {
 	}
 	sort.Strings(managedNames)
 	return managedNames, nil
+}
+
+func collectInstalledPluginSkills(env *globalInstallEnv, managedSet map[string]bool) {
+	for _, spec := range harnesses.AllSpecs() {
+		if spec.GlobalKind != harnesses.GlobalKindPlugin {
+			continue
+		}
+		pluginPaths, err := harnesses.ResolveSpecPaths(spec, env.resolveOpts)
+		if err != nil || !pathIsExistingDir(pluginPaths.GlobalDir) {
+			continue
+		}
+		resolvedPlugin, err := fsutil.ResolveDirStrictCycles(pluginPaths.GlobalDir)
+		if err != nil || !IsKitRoot(resolvedPlugin) {
+			continue
+		}
+		installedSkills, err := discoverDiskKitSkills(resolvedPlugin)
+		if err != nil {
+			continue
+		}
+		for _, name := range installedSkills {
+			managedSet[name] = true
+		}
+	}
 }
 
 func resolveUninstallHarnesses(env *globalInstallEnv, opts InstallGlobalOptions, managedNames []string) ([]string, bool, error) {

@@ -469,8 +469,10 @@ func verifyWorkflowParserSelfChecks(t *testing.T) {
 
 // TestGoModMinimalDependencyContract enforces StewardKit's minimal owner-vetted
 // dependency surface: only `github.com/pelletier/go-toml/v2`,
-// `github.com/spf13/cobra`, `github.com/spf13/pflag`, and `mvdan.cc/sh/v3` may
-// appear as direct `require` entries in `go.mod`.
+// `github.com/spf13/cobra`, `github.com/spf13/pflag`, `mvdan.cc/sh/v3`, and
+// `go.yaml.in/yaml/v4` (owner-approved docs/intent.md 1.4: pure-Go YAML v4,
+// zero transitive deps, for Hermes comment-preserving config.yaml hook
+// management) may appear as direct `require` entries in `go.mod`.
 func TestGoModMinimalDependencyContract(t *testing.T) {
 	t.Parallel()
 	root := repoRootForContractTest(t)
@@ -484,8 +486,9 @@ func TestGoModMinimalDependencyContract(t *testing.T) {
 		"github.com/spf13/cobra":          true,
 		"github.com/spf13/pflag":          true,
 		"mvdan.cc/sh/v3":                  true,
+		"go.yaml.in/yaml/v4":              true, // owner-approved (docs/intent.md 1.4): pure-Go YAML v4, zero transitive deps, for Hermes comment-preserving config.yaml hook management
 	}
-	const allowedDirectList = "github.com/pelletier/go-toml/v2, github.com/spf13/cobra, github.com/spf13/pflag, mvdan.cc/sh/v3"
+	const allowedDirectList = "github.com/pelletier/go-toml/v2, github.com/spf13/cobra, github.com/spf13/pflag, mvdan.cc/sh/v3, go.yaml.in/yaml/v4"
 	seenDirect := make(map[string]bool)
 
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
@@ -663,6 +666,14 @@ func TestAllCLISubcommandsErrorEnvelopeAndExitCodes(t *testing.T) {
 		"cleanup":              {"--json", brokenRepo},
 	}
 
+	// Pure in-memory read-only `cobra.NoArgs` commands that inspect only compiled
+	// registries (zero filesystem/repo/flag inputs that can fail operationally).
+	// They still verify exit 2 on invalid flags above, and verify a single valid
+	// JSON object with `"ok": true` below.
+	infallibleJSONListCommands := map[string]bool{
+		"hooks harness list": true,
+	}
+
 	checkedInvalidFlag := 0
 	checkedJSONErrors := 0
 
@@ -685,8 +696,34 @@ func TestAllCLISubcommandsErrorEnvelopeAndExitCodes(t *testing.T) {
 		checkedInvalidFlag++
 
 		// 2. Every subcommand that defines `--json` MUST return exit code 1 with a
-		// single-line JSON error envelope `{"ok":false,"error":"..."}` on operational error.
+		// single-line JSON error envelope `{"ok":false,"error":"..."}` on operational error
+		// (except explicitly allowlisted infallible in-memory list commands, which
+		// MUST return exit 0 with a single valid `{"ok":true,...}` JSON object).
 		if cmd.Flags().Lookup("json") == nil && cmd.InheritedFlags().Lookup("json") == nil {
+			continue
+		}
+		if infallibleJSONListCommands[fullPath] {
+			t.Run("json_infallible_ok/"+strings.ReplaceAll(fullPath, " ", "_"), func(t *testing.T) {
+				var out, errBuf bytes.Buffer
+				args := append(append([]string(nil), cmdTokens...), "--json")
+				code := cli.NewApp(&out, &errBuf).Execute(args)
+				if code != 0 {
+					t.Fatalf("%q with --json returned exit %d, want 0 (stdout=%q stderr=%q)", fullPath, code, out.String(), errBuf.String())
+				}
+				raw := strings.TrimSpace(out.String())
+				var env map[string]any
+				dec := json.NewDecoder(strings.NewReader(raw))
+				if err := dec.Decode(&env); err != nil {
+					t.Fatalf("%q with --json emitted invalid JSON: %v (raw=%q)", fullPath, err, raw)
+				}
+				var trailing any
+				if err := dec.Decode(&trailing); err == nil {
+					t.Errorf("%q with --json emitted multiple JSON objects (raw=%q)", fullPath, raw)
+				}
+				if okVal, hasOK := env["ok"].(bool); !hasOK || !okVal {
+					t.Errorf("%q JSON payload must have \"ok\":true, got %v (raw=%q)", fullPath, env["ok"], raw)
+				}
+			})
 			continue
 		}
 		extraArgs, mapped := jsonOpErrArgs[fullPath]

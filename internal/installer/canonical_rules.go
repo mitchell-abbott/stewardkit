@@ -111,35 +111,15 @@ func (r CanonicalRulesResult) MarshalJSON() ([]byte, error) {
 }
 
 func harnessRepoRuleCandidates(cfg *config.Config) []string {
-	allCfg := &config.Config{
-		Harnesses:             harnesses.CanonicalIDs(),
-		AntigravityFile:       "GEMINI.md",
-		JunieLegacyGuidelines: true,
+	base := harnesses.AllRepoRuleCandidates()
+	if cfg == nil || strings.TrimSpace(cfg.AntigravityFile) == "" {
+		return base
 	}
-	seen := make(map[string]bool)
-	out := make([]string, 0, 8)
-	add := func(rel string) {
-		if rel == "" || seen[rel] {
-			return
-		}
-		seen[rel] = true
-		out = append(out, rel)
+	rel, err := config.ValidateRelPath(cfg.AntigravityFile, "antigravity_file", false)
+	if err != nil || slices.Contains(base, rel) {
+		return base
 	}
-
-	for _, target := range harnesses.RepoManagedTargets(allCfg) {
-		add(target.RelPath)
-	}
-	for _, spec := range harnesses.AllSpecs() {
-		if spec.ID == "cursor" {
-			add(".cursor/rules/stewardkit.mdc")
-		}
-	}
-	if cfg != nil && strings.TrimSpace(cfg.AntigravityFile) != "" {
-		if rel, err := config.ValidateRelPath(cfg.AntigravityFile, "antigravity_file", false); err == nil {
-			add(rel)
-		}
-	}
-	return out
+	return append(base, rel)
 }
 
 func readOptionalRuleFileInRoot(rootHandle *os.Root, root, relPath string) (content string, exists bool, err error) {

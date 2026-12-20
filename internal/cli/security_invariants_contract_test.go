@@ -1285,6 +1285,8 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"hooks.CompactReminderResult", hooks.CompactReminderResult{}},
 			{"hooks.HarnessHookOptions", hooks.HarnessHookOptions{}},
 			{"hooks.HarnessHookResult", hooks.HarnessHookResult{}},
+			{"hooks.HarnessHookCapability", hooks.HarnessHookCapability{}},
+			{"hooks.HarnessHookListResult", hooks.HarnessHookListResult{}},
 			// installer
 			{"installer.InstallAction", installer.InstallAction{}},
 			{"installer.SyncAction", installer.SyncAction{}},

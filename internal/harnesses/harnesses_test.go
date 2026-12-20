@@ -3,6 +3,7 @@ package harnesses_test
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -65,7 +66,7 @@ func TestCanonicalSpecsMatchConfigValidHarnessesAndMetadata(t *testing.T) {
 			t.Errorf("spec %q has empty DisplayName", spec.ID)
 		}
 		looked, ok := harnesses.Lookup(spec.ID)
-		if !ok || looked != spec {
+		if !ok || !reflect.DeepEqual(looked, spec) {
 			t.Errorf("Lookup(%q) = (%+v, %v), want (%+v, true)", spec.ID, looked, ok, spec)
 		}
 		want := expected[spec.ID]
@@ -145,6 +146,58 @@ func TestRepoManagedTargetsDefaultAndDeduplication(t *testing.T) {
 	if got := harnesses.RepoManagedTargets(nil); len(got) != 0 {
 		t.Errorf("RepoManagedTargets(nil) = %+v, want empty", got)
 	}
+
+	t.Run("DeclarativeRepoTargetsAndAllRepoRuleCandidatesParity", func(t *testing.T) {
+		specs := harnesses.AllSpecs()
+		if len(specs) != 19 {
+			t.Fatalf("expected 19 canonical specs, got %d", len(specs))
+		}
+		for _, spec := range specs {
+			if len(spec.RepoTargets) == 0 {
+				t.Errorf("spec %q missing declarative RepoTargets", spec.ID)
+			}
+			for _, rt := range spec.RepoTargets {
+				if rt.RelPath == "" {
+					t.Errorf("spec %q has empty RepoTargetSpec.RelPath", spec.ID)
+				}
+				if rt.Kind != harnesses.TargetKindRules && rt.Kind != harnesses.TargetKindCopilotInstructions {
+					t.Errorf("spec %q has invalid RepoTargetSpec.Kind %q", spec.ID, rt.Kind)
+				}
+			}
+			solo := harnesses.RepoManagedTargets(&config.Config{Harnesses: []string{spec.ID}})
+			if len(solo) == 0 {
+				t.Errorf("spec %q produced zero solo RepoManagedTargets", spec.ID)
+			}
+		}
+
+		// AllSpecs() and Lookup() return defensive copies of slice fields.
+		specs[0].RepoTargets[0].RelPath = "MUTATED.md"
+		if cursorSpec, ok := harnesses.Lookup("cursor"); !ok || len(cursorSpec.ExtraRepoRuleRels) == 0 {
+			t.Fatalf("expected cursor spec with ExtraRepoRuleRels, got (%+v, %v)", cursorSpec, ok)
+		} else {
+			cursorSpec.ExtraRepoRuleRels[0] = "MUTATED.mdc"
+		}
+		if agFresh, ok := harnesses.Lookup("antigravity"); !ok || agFresh.RepoTargets[0].RelPath != "AGENTS.md" {
+			t.Errorf("mutating AllSpecs() leaked into package registry: %+v", agFresh)
+		}
+		if curFresh, ok := harnesses.Lookup("cursor"); !ok || !slices.Equal(curFresh.ExtraRepoRuleRels, []string{".cursor/rules/stewardkit.mdc"}) {
+			t.Errorf("mutating Lookup() leaked into package registry: %+v", curFresh)
+		}
+
+		wantAll := []string{
+			"AGENTS.md",
+			"CLAUDE.md",
+			".github/copilot-instructions.md",
+			".github/instructions/stewardkit.instructions.md",
+			".junie/guidelines.md",
+			"GEMINI.md",
+			".cursor/rules/stewardkit.mdc",
+		}
+		gotAll := harnesses.AllRepoRuleCandidates()
+		if !slices.Equal(gotAll, wantAll) {
+			t.Errorf("AllRepoRuleCandidates() = %v, want %v", gotAll, wantAll)
+		}
+	})
 }
 
 func TestRepoManagedTargetsGeminiDeduplicationAndJunieLegacy(t *testing.T) {

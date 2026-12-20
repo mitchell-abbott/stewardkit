@@ -1315,18 +1315,28 @@ func sortedKeys(m map[string]bool) []string {
 	return out
 }
 
-func checkGlobalInstall(resolveOpts config.ResolveOptions, sourceKitRoot string) checks.CheckResult {
-	var (
-		broken   []string
-		complete []string
-		partial  []string
-		drifted  []string
-	)
-	managed := sortedKeys(managedSkillNameSet(sourceKitRoot))
+type globalInstallSummary struct {
+	broken   []string
+	complete []string
+	partial  []string
+	drifted  []string
+}
 
+// Matches installer's antigravityPluginFiles so global_install catches staleness
+// across every installed plugin asset (manifests, hooks, rules, logo, and skills).
+var globalPluginAssetFiles = []string{
+	"plugin.json",
+	".claude-plugin/plugin.json",
+	"rules/AGENTS.md",
+	"assets/logo.svg",
+	"hooks.json",
+	"hooks/hooks.json",
+}
+
+func newKitContentDiffChecker(sourceKitRoot string) func(kitRelParts []string, installedPath string) bool {
 	kitContentCache := make(map[string][]byte)
 	kitUnavailable := make(map[string]bool)
-	fileDiffersFromKit := func(kitRelParts []string, installedPath string) bool {
+	return func(kitRelParts []string, installedPath string) bool {
 		key := path.Join(kitRelParts...)
 		if kitUnavailable[key] {
 			return false
@@ -1358,175 +1368,200 @@ func checkGlobalInstall(resolveOpts config.ResolveOptions, sourceKitRoot string)
 		}
 		return !bytes.Equal(kitBytes, instBytes)
 	}
+}
 
-	if agPaths, err := harnesses.ResolvePaths("antigravity", resolveOpts); err == nil {
-		pluginPath := agPaths.GlobalDir
-		if isBrokenSymlink(pluginPath) {
-			broken = append(broken, pluginPath)
-		} else if pathExistsSafe(pluginPath) {
-			var missingAg []string
-			if !isRegularFileFollowingSymlinks(filepath.Join(pluginPath, "plugin.json")) {
-				missingAg = append(missingAg, "plugin.json")
-			}
-			for _, name := range managed {
-				skillDir := filepath.Join(pluginPath, "skills", name)
-				if isBrokenSymlink(skillDir) {
-					broken = append(broken, skillDir)
-				} else if !isRegularFileFollowingSymlinks(filepath.Join(skillDir, "SKILL.md")) {
-					missingAg = append(missingAg, name)
-				}
-			}
-			if len(missingAg) == 0 {
-				complete = append(complete, "antigravity")
-				var staleAg []string
-				if fileDiffersFromKit([]string{"plugin.json"}, filepath.Join(pluginPath, "plugin.json")) {
-					staleAg = append(staleAg, "plugin.json")
-				}
-				if fileDiffersFromKit([]string{"rules", "AGENTS.md"}, filepath.Join(pluginPath, "rules", "AGENTS.md")) {
-					staleAg = append(staleAg, "rules/AGENTS.md")
-				}
-				for _, name := range managed {
-					if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(pluginPath, "skills", name, "SKILL.md")) {
-						staleAg = append(staleAg, "skills/"+name+"/SKILL.md")
-					}
-				}
-				if len(staleAg) > 0 {
-					sort.Strings(staleAg)
-					drifted = append(drifted, fmt.Sprintf("antigravity (stale: %s)", strings.Join(staleAg, ", ")))
-				}
-			} else {
-				partial = append(partial, fmt.Sprintf("antigravity (missing: %s)", strings.Join(missingAg, ", ")))
-			}
-		}
+func inspectPluginGlobalInstall(
+	spec harnesses.Spec,
+	pluginPath string,
+	managed []string,
+	fileDiffersFromKit func([]string, string) bool,
+	summary *globalInstallSummary,
+) {
+	if isBrokenSymlink(pluginPath) {
+		summary.broken = append(summary.broken, pluginPath)
+		return
+	}
+	if !pathExistsSafe(pluginPath) {
+		return
 	}
 
-	for _, spec := range harnesses.AllSpecs() {
-		if spec.GlobalKind != harnesses.GlobalKindSkills {
+	var missingPlugin []string
+	if !isRegularFileFollowingSymlinks(filepath.Join(pluginPath, "plugin.json")) {
+		missingPlugin = append(missingPlugin, "plugin.json")
+	}
+	for _, name := range managed {
+		skillDir := filepath.Join(pluginPath, "skills", name)
+		if isBrokenSymlink(skillDir) {
+			summary.broken = append(summary.broken, skillDir)
+		} else if !isRegularFileFollowingSymlinks(filepath.Join(skillDir, "SKILL.md")) {
+			missingPlugin = append(missingPlugin, name)
+		}
+	}
+	if len(missingPlugin) > 0 {
+		summary.partial = append(summary.partial, fmt.Sprintf("%s (missing: %s)", spec.ID, strings.Join(missingPlugin, ", ")))
+		return
+	}
+
+	summary.complete = append(summary.complete, spec.ID)
+	var stalePlugin []string
+	for _, relFile := range globalPluginAssetFiles {
+		relParts := strings.Split(relFile, "/")
+		if fileDiffersFromKit(relParts, filepath.Join(pluginPath, filepath.FromSlash(relFile))) {
+			stalePlugin = append(stalePlugin, relFile)
+		}
+	}
+	for _, name := range managed {
+		if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(pluginPath, "skills", name, "SKILL.md")) {
+			stalePlugin = append(stalePlugin, "skills/"+name+"/SKILL.md")
+		}
+	}
+	if len(stalePlugin) > 0 {
+		sort.Strings(stalePlugin)
+		summary.drifted = append(summary.drifted, fmt.Sprintf("%s (stale: %s)", spec.ID, strings.Join(stalePlugin, ", ")))
+	}
+}
+
+func inspectSkillsGlobalInstall(
+	spec harnesses.Spec,
+	paths harnesses.ResolvedPaths,
+	managed []string,
+	fileDiffersFromKit func([]string, string) bool,
+	summary *globalInstallSummary,
+) {
+	roots := []string{paths.GlobalDir}
+	if paths.GlobalAltDir != "" && isDirSafe(filepath.Dir(paths.GlobalAltDir)) {
+		roots = append(roots, paths.GlobalAltDir)
+	}
+
+	type rootPresence struct {
+		root    string
+		present map[string]bool
+	}
+	var rootPresentSets []rootPresence
+	for _, sroot := range roots {
+		if !pathExistsSafe(sroot) {
 			continue
 		}
+		presentInRoot := make(map[string]bool)
+		rootAny := false
+		for _, name := range managed {
+			sp := filepath.Join(sroot, name)
+			if isBrokenSymlink(sp) {
+				summary.broken = append(summary.broken, sp)
+			} else if isDirSafe(sp) && isRegularFileFollowingSymlinks(filepath.Join(sp, "SKILL.md")) {
+				presentInRoot[name] = true
+				rootAny = true
+			} else if pathExistsSafe(sp) {
+				rootAny = true
+			}
+		}
+		if rootAny {
+			rootPresentSets = append(rootPresentSets, rootPresence{root: sroot, present: presentInRoot})
+		}
+	}
+	if len(rootPresentSets) == 0 {
+		return
+	}
+
+	var completeRoots []string
+	for _, rp := range rootPresentSets {
+		if len(rp.present) == len(managed) {
+			completeRoots = append(completeRoots, rp.root)
+		}
+	}
+	if len(completeRoots) > 0 {
+		summary.complete = append(summary.complete, spec.ID)
+		staleSet := make(map[string]bool)
+		for _, croot := range completeRoots {
+			for _, name := range managed {
+				if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(croot, name, "SKILL.md")) {
+					staleSet["skills/"+name+"/SKILL.md"] = true
+				}
+			}
+		}
+		if len(staleSet) > 0 {
+			staleHarness := sortedKeys(staleSet)
+			summary.drifted = append(summary.drifted, fmt.Sprintf("%s (stale: %s)", spec.ID, strings.Join(staleHarness, ", ")))
+		}
+		return
+	}
+
+	bestPresent := rootPresentSets[0].present
+	for _, rp := range rootPresentSets[1:] {
+		if len(rp.present) > len(bestPresent) {
+			bestPresent = rp.present
+		}
+	}
+	var missingSkills []string
+	for _, name := range managed {
+		if !bestPresent[name] {
+			missingSkills = append(missingSkills, name)
+		}
+	}
+	summary.partial = append(summary.partial, fmt.Sprintf("%s (missing: %s)", spec.ID, strings.Join(missingSkills, ", ")))
+}
+
+func checkGlobalInstall(resolveOpts config.ResolveOptions, sourceKitRoot string) checks.CheckResult {
+	var summary globalInstallSummary
+	managed := sortedKeys(managedSkillNameSet(sourceKitRoot))
+	fileDiffersFromKit := newKitContentDiffChecker(sourceKitRoot)
+
+	for _, spec := range harnesses.AllSpecs() {
 		paths, err := harnesses.ResolveSpecPaths(spec, resolveOpts)
 		if err != nil {
 			continue
 		}
-		roots := []string{paths.GlobalDir}
-		if paths.GlobalAltDir != "" && isDirSafe(filepath.Dir(paths.GlobalAltDir)) {
-			roots = append(roots, paths.GlobalAltDir)
-		}
-
-		type rootPresence struct {
-			root    string
-			present map[string]bool
-		}
-		var rootPresentSets []rootPresence
-		anyEntry := false
-		for _, sroot := range roots {
-			if !pathExistsSafe(sroot) {
-				continue
-			}
-			presentInRoot := make(map[string]bool)
-			rootAny := false
-			for _, name := range managed {
-				sp := filepath.Join(sroot, name)
-				if isBrokenSymlink(sp) {
-					broken = append(broken, sp)
-				} else if isDirSafe(sp) && isRegularFileFollowingSymlinks(filepath.Join(sp, "SKILL.md")) {
-					presentInRoot[name] = true
-					rootAny = true
-				} else if pathExistsSafe(sp) {
-					rootAny = true
-				}
-			}
-			if rootAny {
-				anyEntry = true
-				rootPresentSets = append(rootPresentSets, rootPresence{root: sroot, present: presentInRoot})
-			}
-		}
-
-		if !anyEntry {
-			continue
-		}
-		var completeRoots []string
-		for _, rp := range rootPresentSets {
-			allPresent := true
-			for _, name := range managed {
-				if !rp.present[name] {
-					allPresent = false
-					break
-				}
-			}
-			if allPresent {
-				completeRoots = append(completeRoots, rp.root)
-			}
-		}
-		if len(completeRoots) > 0 {
-			complete = append(complete, spec.ID)
-			staleSet := make(map[string]bool)
-			for _, croot := range completeRoots {
-				for _, name := range managed {
-					if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(croot, name, "SKILL.md")) {
-						staleSet["skills/"+name+"/SKILL.md"] = true
-					}
-				}
-			}
-			if len(staleSet) > 0 {
-				staleHarness := sortedKeys(staleSet)
-				drifted = append(drifted, fmt.Sprintf("%s (stale: %s)", spec.ID, strings.Join(staleHarness, ", ")))
-			}
-		} else {
-			bestPresent := rootPresentSets[0].present
-			for _, rp := range rootPresentSets[1:] {
-				if len(rp.present) > len(bestPresent) {
-					bestPresent = rp.present
-				}
-			}
-			var missingSkills []string
-			for _, name := range managed {
-				if !bestPresent[name] {
-					missingSkills = append(missingSkills, name)
-				}
-			}
-			partial = append(partial, fmt.Sprintf("%s (missing: %s)", spec.ID, strings.Join(missingSkills, ", ")))
+		switch spec.GlobalKind {
+		case harnesses.GlobalKindPlugin:
+			inspectPluginGlobalInstall(spec, paths.GlobalDir, managed, fileDiffersFromKit, &summary)
+		case harnesses.GlobalKindSkills:
+			inspectSkillsGlobalInstall(spec, paths, managed, fileDiffersFromKit, &summary)
 		}
 	}
 
-	if len(broken) > 0 {
-		return checks.CheckResult{
+	if len(summary.broken) > 0 {
+		res := checks.CheckResult{
 			Name:   "global_install",
 			Status: checks.StatusFail,
-			Detail: fmt.Sprintf("broken symlink(s): %s", strings.Join(broken, ", ")),
+			Detail: fmt.Sprintf("broken symlink(s): %s", strings.Join(summary.broken, ", ")),
 		}
+		return res
 	}
-	if len(partial) > 0 {
-		detail := fmt.Sprintf("partial install for %s", strings.Join(partial, ", "))
-		if len(complete) > 0 {
-			detail += fmt.Sprintf(" (complete: %s)", strings.Join(complete, ", "))
+	if len(summary.partial) > 0 {
+		detail := fmt.Sprintf("partial install for %s", strings.Join(summary.partial, ", "))
+		if len(summary.complete) > 0 {
+			detail += fmt.Sprintf(" (complete: %s)", strings.Join(summary.complete, ", "))
 		}
-		return checks.CheckResult{
+		res := checks.CheckResult{
 			Name:   "global_install",
 			Status: checks.StatusWarn,
 			Detail: detail,
 		}
+		return res
 	}
-	if len(drifted) > 0 {
-		sort.Strings(drifted)
-		return checks.CheckResult{
+	if len(summary.drifted) > 0 {
+		sort.Strings(summary.drifted)
+		res := checks.CheckResult{
 			Name:   "global_install",
 			Status: checks.StatusWarn,
-			Detail: fmt.Sprintf("stale global install for %s; run 'stewardkit install-global' to refresh", strings.Join(drifted, ", ")),
+			Detail: fmt.Sprintf("stale global install for %s; run 'stewardkit install-global' to refresh", strings.Join(summary.drifted, ", ")),
 		}
+		return res
 	}
-	if len(complete) == 0 {
-		return checks.CheckResult{
+	if len(summary.complete) == 0 {
+		res := checks.CheckResult{
 			Name:   "global_install",
 			Status: checks.StatusWarn,
 			Detail: "not installed globally yet (run `stewardkit install-global`)",
 		}
+		return res
 	}
-	return checks.CheckResult{
+	res := checks.CheckResult{
 		Name:   "global_install",
 		Status: checks.StatusPass,
-		Detail: fmt.Sprintf("installed for %s with zero broken symlinks", strings.Join(complete, ", ")),
+		Detail: fmt.Sprintf("installed for %s with zero broken symlinks", strings.Join(summary.complete, ", ")),
 	}
+	return res
 }
 
 func checkRepoSyncInternal(

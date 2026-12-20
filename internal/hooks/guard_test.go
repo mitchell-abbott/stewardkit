@@ -2814,4 +2814,300 @@ func TestGuardAntigravityProtojsonAndStopHook(t *testing.T) {
 			t.Fatalf("C4 PostToolUse config error EffectiveFormat = (%+v, %v), want antigravity", decBadCfg, err)
 		}
 	})
+
+	t.Run("Wave4CRound2GuardAndCompactRegressions", func(t *testing.T) {
+		// W4C-R1-3: FormatGuardOutput active-freeze Stop+Continue exit codes & stderr across all 13 formats.
+		secretTok := "ghp" + "_" + strings.Repeat("aB3d", 9)
+		stopCont := GuardDecision{
+			OK:       true,
+			Mode:     config.ModeProject,
+			Event:    GuardEventStop,
+			Decision: GuardDecisionContinue,
+			Rule:     "active_freeze",
+			Reason:   stopActiveFreezeReason + " token=" + secretTok,
+		}
+		exit2Formats := []string{
+			HookFormatClaude, HookFormatCodex, HookFormatJunie,
+			HookFormatQwen, HookFormatKiro, HookFormatFactory,
+			HookFormatWindsurf, HookFormatHermes,
+		}
+		for _, f := range exit2Formats {
+			wire, stderr, code, err := FormatGuardOutput(stopCont, f)
+			if err != nil {
+				t.Fatalf("W4C-R1-3 FormatGuardOutput(%s) error: %v", f, err)
+			}
+			if code != 2 || strings.TrimSpace(stderr) == "" {
+				t.Fatalf("W4C-R1-3 %s Stop+Continue = (code=%d, stderr=%q, wire=%s), want exit 2 + non-empty stderr", f, code, stderr, string(wire))
+			}
+			if strings.Contains(stderr, secretTok) || strings.Contains(string(wire), secretTok) {
+				t.Fatalf("W4C-R1-3 %s leaked secret token in stderr/wire", f)
+			}
+			if f != HookFormatWindsurf && f != HookFormatHermes {
+				if !strings.HasPrefix(stderr, "CONTINUE  active_freeze  ") || strings.HasSuffix(stderr, "\n") {
+					t.Errorf("W4C-R1-3 %s stderr = %q, want CONTINUE prefix without trailing newline", f, stderr)
+				}
+			}
+		}
+		exit0Formats := []string{
+			HookFormatAntigravity, HookFormatCursor, HookFormatCopilot,
+			HookFormatGemini, HookFormatCline,
+		}
+		for _, f := range exit0Formats {
+			wire, stderr, code, err := FormatGuardOutput(stopCont, f)
+			if err != nil {
+				t.Fatalf("W4C-R1-3 FormatGuardOutput(%s) error: %v", f, err)
+			}
+			if code != 0 || stderr != "" || len(wire) == 0 {
+				t.Fatalf("W4C-R1-3 %s Stop+Continue = (code=%d, stderr=%q, wire=%s), want exit 0 + JSON wire", f, code, stderr, string(wire))
+			}
+			if strings.Contains(string(wire), secretTok) {
+				t.Fatalf("W4C-R1-3 %s leaked secret token in wire", f)
+			}
+		}
+
+		// W4C-R1-4: NormalizeHarnessPayload redacts secrets across ToolInput, ToolResponse, and Cwd and preserves </& unescaped.
+		credURL := "https://" + "alice:" + "TopSecretPass99!" + "@prod.internal/org/repo.git"
+		rawSensitive := mustJSON(t, map[string]any{
+			"hook_event_name": "PostToolUse",
+			"tool_name":       "Bash",
+			"cwd":             "/tmp/work-" + secretTok,
+			"tool_input": map[string]any{
+				"command": "echo 'a < b & c' && curl " + credURL + " -H 'Authorization: Bearer " + secretTok + "'",
+			},
+			"tool_response": map[string]any{
+				"stdout": "leaked " + secretTok + " and " + credURL,
+			},
+		})
+		normJSON, err := NormalizeHarnessPayload(rawSensitive, HookFormatClaude)
+		if err != nil {
+			t.Fatalf("W4C-R1-4 NormalizeHarnessPayload error: %v", err)
+		}
+		normStr := string(normJSON)
+		if strings.Contains(normStr, secretTok) || strings.Contains(normStr, "TopSecretPass99!") {
+			t.Fatalf("W4C-R1-4 NormalizeHarnessPayload leaked secrets: %s", normStr)
+		}
+		if !strings.Contains(normStr, "ghp_***REDACTED***") || !strings.Contains(normStr, "https://***REDACTED***@prod.internal/org/repo.git") {
+			t.Fatalf("W4C-R1-4 NormalizeHarnessPayload missing redaction markers: %s", normStr)
+		}
+		if !strings.Contains(normStr, "a < b & c") || strings.Contains(normStr, `\u003c`) || strings.Contains(normStr, `\u0026`) {
+			t.Fatalf("W4C-R1-4 NormalizeHarnessPayload escaped HTML characters: %s", normStr)
+		}
+
+		// W4C-R1-5: Auto-detection for Cursor `stop` and Copilot camelCase lifecycle events.
+		w4cRepo, w4cHome, w4cEnv := initTestGitRepo(t, strictTOML)
+		if _, err := sweepreceipt.AcquireFreeze(ctx, w4cRepo, sweepreceipt.FreezeOptions{BaseRef: "main", Reason: "freeze active", HomeDir: w4cHome, Env: w4cEnv}); err != nil {
+			t.Fatalf("AcquireFreeze: %v", err)
+		}
+		cursorStopPayload := mustJSON(t, map[string]any{
+			"hook_event_name": "stop",
+			"workspace_roots": []string{w4cRepo},
+		})
+		if gotFmt, err := DetectHookPayloadFormat(cursorStopPayload, ""); err != nil || gotFmt != HookFormatCursor {
+			t.Fatalf("W4C-R1-5 Cursor stop detect = (%q, %v), want %q", gotFmt, err, HookFormatCursor)
+		}
+		decCurStop, err := EvaluateGuard(ctx, "", cursorStopPayload, GuardOptions{Event: GuardEventStop, HomeDir: w4cHome, Env: w4cEnv})
+		if err != nil || decCurStop.EffectiveFormat != HookFormatCursor || decCurStop.Decision != GuardDecisionContinue {
+			t.Fatalf("W4C-R1-5 Cursor stop frozen = (%+v, %v), want cursor/continue", decCurStop, err)
+		}
+		curWire, _, curCode, err := FormatGuardOutput(*decCurStop, "")
+		if err != nil || curCode != 0 || !strings.Contains(string(curWire), `"followup_message":`) {
+			t.Fatalf("W4C-R1-5 Cursor stop wire = (%s, code=%d, err=%v), want followup_message exit 0", string(curWire), curCode, err)
+		}
+
+		for _, ev := range []string{"preToolUse", "postToolUse", "sessionStart", "agentStop", "subagentStop"} {
+			cpPayload := mustJSON(t, map[string]any{"hookEventName": ev, "cwd": w4cRepo})
+			if gotFmt, err := DetectHookPayloadFormat(cpPayload, ""); err != nil || gotFmt != HookFormatCopilot {
+				t.Fatalf("W4C-R1-5 Copilot %s detect = (%q, %v), want %q", ev, gotFmt, err, HookFormatCopilot)
+			}
+		}
+		for _, stopEv := range []string{"agentStop", "subagentStop"} {
+			cpStopPayload := mustJSON(t, map[string]any{"hookEventName": stopEv, "cwd": w4cRepo})
+			decCPStop, err := EvaluateGuard(ctx, "", cpStopPayload, GuardOptions{Event: GuardEventStop, HomeDir: w4cHome, Env: w4cEnv})
+			if err != nil || decCPStop.EffectiveFormat != HookFormatCopilot || decCPStop.Decision != GuardDecisionContinue {
+				t.Fatalf("W4C-R1-5 Copilot %s frozen = (%+v, %v), want copilot/continue", stopEv, decCPStop, err)
+			}
+			cpWire, _, cpCode, err := FormatGuardOutput(*decCPStop, "")
+			if err != nil || cpCode != 0 || !strings.Contains(string(cpWire), `"decision":"block"`) {
+				t.Fatalf("W4C-R1-5 Copilot %s wire = (%s, code=%d, err=%v), want decision=block exit 0", stopEv, string(cpWire), cpCode, err)
+			}
+		}
+
+		// Mixed Copilot hookEventName + Antigravity toolCall/Stop keys must fail closed!
+		for _, mixed := range []map[string]any{
+			{"hookEventName": "preToolUse", "toolCall": map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "git push --force"}}},
+			{"hookEventName": "agentStop", "fullyIdle": true, "terminationReason": "NO_TOOL_CALL"},
+		} {
+			if _, err := EvaluateGuard(ctx, w4cRepo, mustJSON(t, mixed), GuardOptions{Event: GuardEventPreToolUse, HomeDir: w4cHome, Env: w4cEnv}); err == nil || !strings.Contains(err.Error(), "ambiguous guard payload") {
+				t.Fatalf("W4C-R1-5/8 mixed Copilot+Antigravity payload expected ambiguous error, got %v", err)
+			}
+		}
+
+		// W4C-R1-8(a): Antigravity toolCall and Stop keys rejected under non-Antigravity explicit formats.
+		agyCallPayload := mustJSON(t, map[string]any{
+			"toolCall": map[string]any{"name": "run_command", "args": map[string]any{"CommandLine": "git push --force"}},
+		})
+		agyStopPayload := mustJSON(t, map[string]any{
+			"fullyIdle": true, "terminationReason": "NO_TOOL_CALL",
+		})
+		for _, nonAgyFmt := range []string{HookFormatCodex, HookFormatWindsurf, HookFormatCursor, HookFormatCopilot, HookFormatHermes, HookFormatCline, HookFormatGemini} {
+			if _, err := EvaluateGuard(ctx, w4cRepo, agyCallPayload, GuardOptions{Event: GuardEventPreToolUse, Format: nonAgyFmt, HomeDir: w4cHome, Env: w4cEnv}); err == nil || !strings.Contains(err.Error(), "ambiguous guard payload") {
+				t.Fatalf("W4C-R1-8(a) format=%s toolCall expected ambiguous error, got %v", nonAgyFmt, err)
+			}
+			if _, err := EvaluateGuard(ctx, w4cRepo, agyStopPayload, GuardOptions{Event: GuardEventStop, Format: nonAgyFmt, HomeDir: w4cHome, Env: w4cEnv}); err == nil || !strings.Contains(err.Error(), "ambiguous guard payload") {
+				t.Fatalf("W4C-R1-8(a) format=%s stop keys expected ambiguous error, got %v", nonAgyFmt, err)
+			}
+		}
+
+		// W4C-R1-8(b): Windsurf pre_mcp_tool_use decodes string-encoded mcp_tool_arguments and fails closed on invalid JSON/types.
+		wsRepo, wsHome, wsEnv := initTestGitRepo(t, strictTOML)
+		wsEncoded := mustJSON(t, map[string]any{
+			"agent_action_name": "pre_mcp_tool_use",
+			"workspace_paths":   []string{wsRepo},
+			"tool_info": map[string]any{
+				"mcp_tool_name":      "Bash",
+				"mcp_tool_arguments": `{"command":"git push --force"}`,
+			},
+		})
+		decWSEnc, err := EvaluateGuard(ctx, "", wsEncoded, GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatWindsurf, HomeDir: wsHome, Env: wsEnv})
+		if err != nil || decWSEnc.Decision != GuardDecisionDeny || decWSEnc.Rule != "force_push" {
+			t.Fatalf("W4C-R1-8(b) Windsurf encoded mcp_tool_arguments = (%+v, %v), want deny/force_push", decWSEnc, err)
+		}
+		for _, badArgs := range []any{"{not-valid-json", "[1,2,3]", 42, []string{"git", "push", "--force"}} {
+			wsBad := mustJSON(t, map[string]any{
+				"agent_action_name": "pre_mcp_tool_use",
+				"workspace_paths":   []string{wsRepo},
+				"tool_info": map[string]any{
+					"mcp_tool_name":      "Bash",
+					"mcp_tool_arguments": badArgs,
+				},
+			})
+			if _, err := EvaluateGuard(ctx, "", wsBad, GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatWindsurf, HomeDir: wsHome, Env: wsEnv}); err == nil {
+				t.Fatalf("W4C-R1-8(b) Windsurf bad mcp_tool_arguments (%T) expected fail-closed error, got nil", badArgs)
+			}
+		}
+
+		// W4C-R1-8(c): Codex shell `command` argv array handled safely & fails closed on invalid element/type/NUL.
+		codexOpts := GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatCodex, HomeDir: wsHome, Env: wsEnv}
+		argvCases := []struct {
+			name     string
+			cmdVal   any
+			wantRule string
+		}{
+			{"bash_lc_force_push", []any{"bash", "-lc", "git push --force"}, "force_push"},
+			{"direct_git_force_push", []any{"git", "push", "--force"}, "force_push"},
+			{"single_quote_escape_hook_bypass", []any{"git", "commit", "--no-verify", "-m", "it's bypassed"}, "git_hook_bypass"},
+			{"non_string_element_fail_closed", []any{"git", 123, "--force"}, "shell_parse_limit"},
+			{"nul_byte_in_argv_fail_closed", []any{"git", "push\x00--force"}, "shell_parse_limit"},
+			{"unexpected_numeric_command_fail_closed", 42, "shell_parse_limit"},
+		}
+		for _, tc := range argvCases {
+			codexPayload := mustJSON(t, map[string]any{
+				"hook_event_name": "PreToolUse",
+				"tool_name":       "shell",
+				"cwd":             wsRepo,
+				"tool_input":      map[string]any{"command": tc.cmdVal},
+			})
+			decArgv, err := EvaluateGuard(ctx, "", codexPayload, codexOpts)
+			if err != nil || decArgv.Decision != GuardDecisionDeny || decArgv.Rule != tc.wantRule {
+				t.Fatalf("W4C-R1-8(c) %s = (%+v, %v), want deny/%s", tc.name, decArgv, err, tc.wantRule)
+			}
+		}
+
+		// REF-5: FormatCompactReminderOutput parity across Copilot, Windsurf, Cline, Cursor, Hermes.
+		sampleRem := CompactReminderOutput{
+			OK:               true,
+			Mode:             config.ModeProject,
+			Event:            GuardEventSessionStart,
+			ReminderMarkdown: "## Reminder\nKeep sweeps clean.",
+		}
+		cpRem, err := FormatCompactReminderOutput(sampleRem, HookFormatCopilot)
+		if err != nil {
+			t.Fatalf("FormatCompactReminderOutput(copilot): %v", err)
+		}
+		wsRem, err := FormatCompactReminderOutput(sampleRem, HookFormatWindsurf)
+		if err != nil {
+			t.Fatalf("FormatCompactReminderOutput(windsurf): %v", err)
+		}
+		if string(cpRem) != string(wsRem) || !strings.Contains(string(cpRem), `"additionalContext":`) {
+			t.Fatalf("REF-5 copilot/windsurf compact mismatch: cp=%s ws=%s", string(cpRem), string(wsRem))
+		}
+		exclRem := CompactReminderOutput{OK: true, Mode: config.ModeExcluded, ReminderMarkdown: "ignored"}
+		for _, f := range []string{HookFormatCopilot, HookFormatWindsurf, HookFormatCursor, HookFormatHermes, HookFormatGemini} {
+			got, err := FormatCompactReminderOutput(exclRem, f)
+			if err != nil || string(got) != "{}" {
+				t.Fatalf("REF-5 FormatCompactReminderOutput(excluded, %s) = (%s, %v), want {}", f, string(got), err)
+			}
+		}
+		clineExcl, err := FormatCompactReminderOutput(exclRem, HookFormatCline)
+		if err != nil || string(clineExcl) != `{"cancel":false}` {
+			t.Fatalf("REF-5 FormatCompactReminderOutput(excluded, cline) = (%s, %v), want {\"cancel\":false}", string(clineExcl), err)
+		}
+
+		// W4C-R1-2: GuardOptions.FallbackRepoDir precedence (explicit repoRoot > parsed input.Cwd > FallbackRepoDir > global).
+		fbRepo, fbHome, fbEnv := initTestGitRepo(t, strictTOML)
+		unrelatedDir := t.TempDir()
+
+		// (a) repoRoot == "", stdin omits cwd, FallbackRepoDir == fbRepo -> resolves fbRepo, denies protected docs/intent.md & blocks Stop when frozen.
+		noCwdWrite := mustJSON(t, map[string]any{
+			"hook_event_name": "PreToolUse",
+			"tool_name":       "Write",
+			"agent_type":      "backend",
+			"tool_input":      map[string]any{"file_path": "docs/intent.md"},
+		})
+		decFBPre, err := EvaluateGuard(ctx, "", noCwdWrite, GuardOptions{
+			Event:           GuardEventPreToolUse,
+			Format:          HookFormatClaude,
+			FallbackRepoDir: fbRepo,
+			HomeDir:         fbHome,
+			Env:             fbEnv,
+		})
+		if err != nil || decFBPre.Mode != config.ModeProject || decFBPre.Decision != GuardDecisionDeny || decFBPre.Rule != "protected_files" {
+			t.Fatalf("W4C-R1-2(a) FallbackRepoDir PreToolUse = (%+v, %v), want project/deny/protected_files", decFBPre, err)
+		}
+		if _, err := sweepreceipt.AcquireFreeze(ctx, fbRepo, sweepreceipt.FreezeOptions{BaseRef: "main", Reason: "fallback freeze", HomeDir: fbHome, Env: fbEnv}); err != nil {
+			t.Fatalf("AcquireFreeze(fbRepo): %v", err)
+		}
+		decFBStop, err := EvaluateGuard(ctx, "", mustJSON(t, map[string]any{"hook_event_name": "Stop"}), GuardOptions{
+			Event:           GuardEventStop,
+			Format:          HookFormatClaude,
+			FallbackRepoDir: fbRepo,
+			HomeDir:         fbHome,
+			Env:             fbEnv,
+		})
+		if err != nil || decFBStop.Mode != config.ModeProject || decFBStop.Decision != GuardDecisionContinue || decFBStop.Rule != "active_freeze" {
+			t.Fatalf("W4C-R1-2(a) FallbackRepoDir Stop = (%+v, %v), want project/continue/active_freeze", decFBStop, err)
+		}
+
+		// (b) repoRoot == "", Windsurf stdin carries tool_info.cwd == fbRepo, FallbackRepoDir == unrelatedDir -> input.Cwd wins!
+		wsRepo2, wsHome2, wsEnv2 := initTestGitRepo(t, strictTOML)
+		wsWithCwd := mustJSON(t, map[string]any{
+			"agent_action_name": "pre_write_code",
+			"agent_type":        "backend",
+			"tool_info": map[string]any{
+				"cwd":       wsRepo2,
+				"file_path": "docs/intent.md",
+			},
+		})
+		decWSCwdWins, err := EvaluateGuard(ctx, "", wsWithCwd, GuardOptions{
+			Event:           GuardEventPreToolUse,
+			Format:          HookFormatWindsurf,
+			FallbackRepoDir: unrelatedDir,
+			HomeDir:         wsHome2,
+			Env:             wsEnv2,
+		})
+		if err != nil || decWSCwdWins.Mode != config.ModeProject || decWSCwdWins.Decision != GuardDecisionDeny || decWSCwdWins.Rule != "protected_files" {
+			t.Fatalf("W4C-R1-2(b) Windsurf tool_info.cwd over FallbackRepoDir = (%+v, %v), want project/deny/protected_files", decWSCwdWins, err)
+		}
+
+		// (c) repoRoot == "", stdin omits cwd, FallbackRepoDir == "" -> preserves direct library caller global mode.
+		decGlobalDirect, err := EvaluateGuard(ctx, "", noCwdWrite, GuardOptions{
+			Event:   GuardEventPreToolUse,
+			Format:  HookFormatClaude,
+			HomeDir: fbHome,
+			Env:     fbEnv,
+		})
+		if err != nil || decGlobalDirect.Mode != config.ModeGlobal || decGlobalDirect.Decision != GuardDecisionAllow {
+			t.Fatalf("W4C-R1-2(c) direct empty repoRoot+FallbackRepoDir = (%+v, %v), want global/allow", decGlobalDirect, err)
+		}
+	})
 }

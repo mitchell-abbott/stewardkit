@@ -40,22 +40,52 @@ const (
 
 var (
 	fileWriteTools = map[string]bool{
-		"write":                      true,
-		"edit":                       true,
-		"multiedit":                  true,
-		"notebookedit":               true,
-		"write_file":                 true,
-		"write_to_file":              true,
-		"edit_file":                  true,
-		"replace_file_content":       true,
-		"multi_replace_file_content": true,
+		"write":                        true,
+		"edit":                         true,
+		"multiedit":                    true,
+		"notebookedit":                 true,
+		"write_file":                   true,
+		"write_to_file":                true,
+		"edit_file":                    true,
+		"replace_file_content":         true,
+		"multi_replace_file_content":   true,
+		"replace":                      true,
+		"str_replace":                  true,
+		"apply_patch":                  true,
+		"apply_diff":                   true,
+		"replace_in_file":              true,
+		"create_file":                  true,
+		"update_file":                  true,
+		"delete_file":                  true,
+		"insert_content":               true,
+		"search_and_replace":           true,
+		"replace_string_in_file":       true,
+		"multi_replace_string_in_file": true,
+		"insert_edit_into_file":        true,
+		"fs_write":                     true,
+		"edit_code":                    true,
+		"create":                       true,
+		"patch":                        true,
+		"editor":                       true,
+		"pre_write_code":               true,
+		"post_write_code":              true,
+		"afterfileedit":                true,
 	}
 
 	shellExecTools = map[string]bool{
-		"bash":            true,
-		"run_command":     true,
-		"shell":           true,
-		"execute_command": true,
+		"bash":                 true,
+		"run_command":          true,
+		"shell":                true,
+		"execute_command":      true,
+		"run_shell_command":    true,
+		"run_terminal_cmd":     true,
+		"run_in_terminal":      true,
+		"execute_bash":         true,
+		"execute":              true,
+		"run_commands":         true,
+		"terminal":             true,
+		"beforeshellexecution": true,
+		"pre_run_command":      true,
 	}
 
 	shellWrapperBins = map[string]bool{
@@ -316,7 +346,21 @@ func extractFileWriteTargets(toolInput map[string]any) []string {
 	if len(toolInput) == 0 {
 		return nil
 	}
-	keys := []string{"file_path", "path", "Path", "TargetFile", "target_file", "notebook_path", "AbsolutePath"}
+	keys := []string{
+		"file_path",
+		"filePath",
+		"filepath",
+		"path",
+		"Path",
+		"TargetFile",
+		"target_file",
+		"target_path",
+		"targetPath",
+		"filename",
+		"file",
+		"notebook_path",
+		"AbsolutePath",
+	}
 	seen := make(map[string]bool)
 	var out []string
 	addPath := func(raw string) {
@@ -345,16 +389,99 @@ func extractFileWriteTargets(toolInput map[string]any) []string {
 	return out
 }
 
-func extractShellCommand(toolInput map[string]any) string {
-	if len(toolInput) == 0 {
-		return ""
+func posixSingleQuoteArgv(tokens []string) (string, string) {
+	if len(tokens) == 0 {
+		return "", ""
 	}
-	for _, k := range []string{"command", "CommandLine", "cmd"} {
-		if v, ok := toolInput[k].(string); ok && strings.TrimSpace(v) != "" {
-			return v
+	quoted := make([]string, len(tokens))
+	for i, tok := range tokens {
+		if strings.IndexByte(tok, 0) >= 0 {
+			return "", "raw NUL byte in shell command argv"
+		}
+		quoted[i] = "'" + strings.ReplaceAll(tok, "'", `'\''`) + "'"
+	}
+	return strings.Join(quoted, " "), ""
+}
+
+func decodeShellArgvValue(raw any) (string, string) {
+	switch v := raw.(type) {
+	case []string:
+		return posixSingleQuoteArgv(v)
+	case []any:
+		if len(v) == 0 {
+			return "", ""
+		}
+		tokens := make([]string, len(v))
+		for i, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return "", "non-string element in shell command argv"
+			}
+			tokens[i] = s
+		}
+		return posixSingleQuoteArgv(tokens)
+	default:
+		return "", "unsupported shell command field type"
+	}
+}
+
+func decodeShellCommandsList(raw any) (string, string) {
+	var items []string
+	switch list := raw.(type) {
+	case []string:
+		items = list
+	case []any:
+		items = make([]string, len(list))
+		for i, item := range list {
+			s, ok := item.(string)
+			if !ok {
+				return "", "non-string element in shell commands list"
+			}
+			items[i] = s
+		}
+	default:
+		return "", "unsupported shell commands field type"
+	}
+	parts := make([]string, 0, len(items))
+	for _, s := range items {
+		if strings.IndexByte(s, 0) >= 0 {
+			return "", "raw NUL byte in shell commands list"
+		}
+		if strings.TrimSpace(s) != "" {
+			parts = append(parts, s)
 		}
 	}
-	return ""
+	return strings.Join(parts, "\n"), ""
+}
+
+func extractShellCommand(toolInput map[string]any) (string, string) {
+	if len(toolInput) == 0 {
+		return "", ""
+	}
+	for _, k := range []string{"command", "CommandLine", "command_line", "commandLine", "cmd", "script", "shell_command"} {
+		raw, exists := toolInput[k]
+		if !exists || raw == nil {
+			continue
+		}
+		if v, ok := raw.(string); ok {
+			if strings.TrimSpace(v) != "" {
+				return v, ""
+			}
+			continue
+		}
+		if k == "command" || k == "cmd" {
+			cmdStr, invalid := decodeShellArgvValue(raw)
+			if invalid != "" || cmdStr != "" {
+				return cmdStr, invalid
+			}
+			continue
+		}
+		return "", "unsupported shell command field type"
+	}
+	if rawList, exists := toolInput["commands"]; exists && rawList != nil {
+		return decodeShellCommandsList(rawList)
+	}
+	return "", ""
 }
 
 func stripWinExtendedPrefixNorm(p string) string {
@@ -3685,7 +3812,13 @@ func evaluatePreToolUse(
 	var shellTruncated bool
 	var shellTruncateReason string
 	if isShell {
-		shellCmds, shellTruncated, shellTruncateReason = parseGuardShellCommands(extractShellCommand(input.ToolInput))
+		cmdStr, invalidReason := extractShellCommand(input.ToolInput)
+		if invalidReason != "" {
+			shellTruncated = true
+			shellTruncateReason = invalidReason
+		} else {
+			shellCmds, shellTruncated, shellTruncateReason = parseGuardShellCommands(cmdStr)
+		}
 	}
 
 	if dec := checkPreToolUseShellHardBans(shellCmds, resolvedRoot, effectiveCwd, cfg, event, opts.Platform); dec != nil {
@@ -3995,9 +4128,9 @@ func EvaluateGuard(
 		return nil, err
 	}
 
-	event := strings.TrimSpace(opts.Event)
+	event := normalizeGuardEventName(opts.Event)
 	if event == "" {
-		event = strings.TrimSpace(input.HookEventName)
+		event = normalizeGuardEventName(input.HookEventName)
 	}
 	if event == "" {
 		event = GuardEventPreToolUse
@@ -4016,6 +4149,9 @@ func EvaluateGuard(
 	rawBaseDir := strings.TrimSpace(repoRoot)
 	if rawBaseDir == "" {
 		rawBaseDir = strings.TrimSpace(input.Cwd)
+	}
+	if rawBaseDir == "" {
+		rawBaseDir = strings.TrimSpace(opts.FallbackRepoDir)
 	}
 	effectiveRoot := rawBaseDir
 	if effectiveRoot != "" {

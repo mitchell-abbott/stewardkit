@@ -56,6 +56,14 @@ var ClaudePluginRequiredKeys = map[string]bool{
 	"name": true,
 }
 
+// RepoTargetSpec declares a single managed repository instruction file for a harness Spec.
+type RepoTargetSpec struct {
+	RelPath      string // default repo-relative path (e.g., "AGENTS.md", "CLAUDE.md")
+	Kind         string // TargetKindRules or TargetKindCopilotInstructions
+	UseConfigKey string // optional config override selector (e.g., "antigravity_file")
+	OptionalFlag string // optional config gate (e.g., "junie_legacy_guidelines")
+}
+
 // Spec holds declarative global and repository layout metadata for a coding harness.
 type Spec struct {
 	ID                  string
@@ -66,6 +74,8 @@ type Spec struct {
 	GlobalRulesRel      string // empty if none
 	MaxRuleBytes        int    // 0 means uncapped
 	SpecialistSkillsRel string // empty if none
+	RepoTargets         []RepoTargetSpec
+	ExtraRepoRuleRels   []string // additional unmanaged repo rule files recognized for detection & canonical-rules checks
 }
 
 // ResolvedPaths holds OS-aware global directories and rule file path for a harness.
@@ -98,6 +108,9 @@ var canonicalSpecs = []Spec{
 		GlobalDirRel:        ".gemini/config/plugins/stewardkit",
 		MaxRuleBytes:        AntigravityMaxRuleBytes,
 		SpecialistSkillsRel: ".gemini/config/skills",
+		RepoTargets: []RepoTargetSpec{
+			{RelPath: "AGENTS.md", Kind: TargetKindRules, UseConfigKey: "antigravity_file"},
+		},
 	},
 	{
 		ID:             "claude",
@@ -105,6 +118,7 @@ var canonicalSpecs = []Spec{
 		GlobalKind:     GlobalKindSkills,
 		GlobalDirRel:   ".claude/skills",
 		GlobalRulesRel: ".claude/CLAUDE.md",
+		RepoTargets:    []RepoTargetSpec{{RelPath: "CLAUDE.md", Kind: TargetKindRules}},
 	},
 	{
 		ID:              "codex",
@@ -113,12 +127,17 @@ var canonicalSpecs = []Spec{
 		GlobalDirRel:    ".agents/skills",
 		GlobalAltDirRel: ".codex/skills",
 		GlobalRulesRel:  ".codex/AGENTS.md",
+		RepoTargets:     []RepoTargetSpec{{RelPath: "AGENTS.md", Kind: TargetKindRules}},
 	},
 	{
 		ID:           "copilot",
 		DisplayName:  "GitHub Copilot",
 		GlobalKind:   GlobalKindSkills,
 		GlobalDirRel: ".copilot/skills",
+		RepoTargets: []RepoTargetSpec{
+			{RelPath: ".github/copilot-instructions.md", Kind: TargetKindRules},
+			{RelPath: ".github/instructions/stewardkit.instructions.md", Kind: TargetKindCopilotInstructions},
+		},
 	},
 	{
 		ID:             "junie",
@@ -126,6 +145,10 @@ var canonicalSpecs = []Spec{
 		GlobalKind:     GlobalKindSkills,
 		GlobalDirRel:   ".junie/skills",
 		GlobalRulesRel: ".junie/AGENTS.md",
+		RepoTargets: []RepoTargetSpec{
+			{RelPath: "AGENTS.md", Kind: TargetKindRules},
+			{RelPath: ".junie/guidelines.md", Kind: TargetKindRules, OptionalFlag: "junie_legacy_guidelines"},
+		},
 	},
 	{
 		ID:             "opencode",
@@ -133,6 +156,7 @@ var canonicalSpecs = []Spec{
 		GlobalKind:     GlobalKindSkills,
 		GlobalDirRel:   ".config/opencode/skills",
 		GlobalRulesRel: ".config/opencode/AGENTS.md",
+		RepoTargets:    []RepoTargetSpec{{RelPath: "AGENTS.md", Kind: TargetKindRules}},
 	},
 	{
 		ID:             "pi",
@@ -140,6 +164,7 @@ var canonicalSpecs = []Spec{
 		GlobalKind:     GlobalKindSkills,
 		GlobalDirRel:   ".pi/agent/skills",
 		GlobalRulesRel: ".pi/agent/AGENTS.md",
+		RepoTargets:    []RepoTargetSpec{{RelPath: "AGENTS.md", Kind: TargetKindRules}},
 	},
 	{
 		ID:             "qwen",
@@ -147,6 +172,7 @@ var canonicalSpecs = []Spec{
 		GlobalKind:     GlobalKindSkills,
 		GlobalDirRel:   ".qwen/skills",
 		GlobalRulesRel: ".qwen/QWEN.md",
+		RepoTargets:    []RepoTargetSpec{{RelPath: "AGENTS.md", Kind: TargetKindRules}},
 	},
 	{
 		ID:             "deepseek",
@@ -154,6 +180,7 @@ var canonicalSpecs = []Spec{
 		GlobalKind:     GlobalKindSkills,
 		GlobalDirRel:   ".dsh/skills",
 		GlobalRulesRel: ".dsh/AGENTS.md",
+		RepoTargets:    []RepoTargetSpec{{RelPath: "AGENTS.md", Kind: TargetKindRules}},
 	},
 	{
 		ID:             "goose",
@@ -161,6 +188,7 @@ var canonicalSpecs = []Spec{
 		GlobalKind:     GlobalKindSkills,
 		GlobalDirRel:   ".config/goose/skills",
 		GlobalRulesRel: ".config/goose/AGENTS.md",
+		RepoTargets:    []RepoTargetSpec{{RelPath: "AGENTS.md", Kind: TargetKindRules}},
 	},
 	{
 		ID:             "hermes",
@@ -168,12 +196,15 @@ var canonicalSpecs = []Spec{
 		GlobalKind:     GlobalKindSkills,
 		GlobalDirRel:   ".hermes/skills",
 		GlobalRulesRel: ".hermes/SOUL.md",
+		RepoTargets:    []RepoTargetSpec{{RelPath: "AGENTS.md", Kind: TargetKindRules}},
 	},
 	{
-		ID:           "cursor",
-		DisplayName:  "Cursor",
-		GlobalKind:   GlobalKindSkills,
-		GlobalDirRel: ".cursor/skills",
+		ID:                "cursor",
+		DisplayName:       "Cursor",
+		GlobalKind:        GlobalKindSkills,
+		GlobalDirRel:      ".cursor/skills",
+		RepoTargets:       []RepoTargetSpec{{RelPath: "AGENTS.md", Kind: TargetKindRules}},
+		ExtraRepoRuleRels: []string{".cursor/rules/stewardkit.mdc"},
 	},
 	{
 		ID:              "windsurf",
@@ -182,6 +213,7 @@ var canonicalSpecs = []Spec{
 		GlobalDirRel:    ".codeium/windsurf/skills",
 		GlobalAltDirRel: ".windsurf/skills",
 		GlobalRulesRel:  ".codeium/windsurf/memories/global_rules.md",
+		RepoTargets:     []RepoTargetSpec{{RelPath: "AGENTS.md", Kind: TargetKindRules}},
 	},
 	{
 		ID:             "gemini",
@@ -189,12 +221,14 @@ var canonicalSpecs = []Spec{
 		GlobalKind:     GlobalKindSkills,
 		GlobalDirRel:   ".gemini/skills",
 		GlobalRulesRel: ".gemini/GEMINI.md",
+		RepoTargets:    []RepoTargetSpec{{RelPath: "GEMINI.md", Kind: TargetKindRules}},
 	},
 	{
 		ID:           "cline",
 		DisplayName:  "Cline",
 		GlobalKind:   GlobalKindSkills,
 		GlobalDirRel: ".cline/skills",
+		RepoTargets:  []RepoTargetSpec{{RelPath: "AGENTS.md", Kind: TargetKindRules}},
 	},
 	{
 		ID:             "roo",
@@ -202,6 +236,7 @@ var canonicalSpecs = []Spec{
 		GlobalKind:     GlobalKindSkills,
 		GlobalDirRel:   ".roo/skills",
 		GlobalRulesRel: ".roo/rules/stewardkit.md",
+		RepoTargets:    []RepoTargetSpec{{RelPath: "AGENTS.md", Kind: TargetKindRules}},
 	},
 	{
 		ID:             "amp",
@@ -209,6 +244,7 @@ var canonicalSpecs = []Spec{
 		GlobalKind:     GlobalKindSkills,
 		GlobalDirRel:   ".config/amp/skills",
 		GlobalRulesRel: ".config/amp/AGENTS.md",
+		RepoTargets:    []RepoTargetSpec{{RelPath: "AGENTS.md", Kind: TargetKindRules}},
 	},
 	{
 		ID:             "kiro",
@@ -216,6 +252,7 @@ var canonicalSpecs = []Spec{
 		GlobalKind:     GlobalKindSkills,
 		GlobalDirRel:   ".kiro/skills",
 		GlobalRulesRel: ".kiro/steering/stewardkit.md",
+		RepoTargets:    []RepoTargetSpec{{RelPath: "AGENTS.md", Kind: TargetKindRules}},
 	},
 	{
 		ID:             "factory",
@@ -223,6 +260,7 @@ var canonicalSpecs = []Spec{
 		GlobalKind:     GlobalKindSkills,
 		GlobalDirRel:   ".factory/skills",
 		GlobalRulesRel: ".factory/AGENTS.md",
+		RepoTargets:    []RepoTargetSpec{{RelPath: "AGENTS.md", Kind: TargetKindRules}},
 	},
 }
 
@@ -245,15 +283,28 @@ func CanonicalIDs() []string {
 	return ids
 }
 
+func cloneSpec(s Spec) Spec {
+	s.RepoTargets = slices.Clone(s.RepoTargets)
+	s.ExtraRepoRuleRels = slices.Clone(s.ExtraRepoRuleRels)
+	return s
+}
+
 // AllSpecs returns a copy of all supported harness Specs in canonical order.
 func AllSpecs() []Spec {
-	return slices.Clone(canonicalSpecs)
+	out := make([]Spec, len(canonicalSpecs))
+	for i, s := range canonicalSpecs {
+		out[i] = cloneSpec(s)
+	}
+	return out
 }
 
 // Lookup returns the declarative Spec for a harness ID.
 func Lookup(id string) (Spec, bool) {
 	s, ok := specsByID[id]
-	return s, ok
+	if !ok {
+		return Spec{}, false
+	}
+	return cloneSpec(s), true
 }
 
 // ResolvePaths resolves OS-aware global directories and rule file path for a harness ID.
@@ -468,30 +519,19 @@ func RepoManagedTargets(cfg *config.Config) []RepoTarget {
 	}
 
 	for _, harness := range cfg.Harnesses {
-		switch harness {
-		case "antigravity":
-			agFile := cfg.AntigravityFile
-			if agFile == "" {
-				agFile = "AGENTS.md"
+		spec, ok := specsByID[harness]
+		if !ok {
+			continue
+		}
+		for _, rt := range spec.RepoTargets {
+			if rt.OptionalFlag == "junie_legacy_guidelines" && !cfg.JunieLegacyGuidelines {
+				continue
 			}
-			register(agFile, TargetKindRules, "antigravity", AntigravityMaxRuleBytes)
-		case "codex":
-			register("AGENTS.md", TargetKindRules, "codex", 0)
-		case "junie":
-			register("AGENTS.md", TargetKindRules, "junie", 0)
-			if cfg.JunieLegacyGuidelines {
-				register(".junie/guidelines.md", TargetKindRules, "junie", 0)
+			relPath := rt.RelPath
+			if rt.UseConfigKey == "antigravity_file" && cfg.AntigravityFile != "" {
+				relPath = cfg.AntigravityFile
 			}
-		case "claude":
-			register("CLAUDE.md", TargetKindRules, "claude", 0)
-		case "copilot":
-			register(".github/copilot-instructions.md", TargetKindRules, "copilot", 0)
-			register(".github/instructions/stewardkit.instructions.md", TargetKindCopilotInstructions, "copilot", 0)
-		case "gemini":
-			register("GEMINI.md", TargetKindRules, "gemini", 0)
-		case "opencode", "pi", "qwen", "deepseek", "goose", "hermes",
-			"cursor", "windsurf", "cline", "roo", "amp", "kiro", "factory":
-			register("AGENTS.md", TargetKindRules, harness, 0)
+			register(relPath, rt.Kind, spec.ID, spec.MaxRuleBytes)
 		}
 	}
 
@@ -504,6 +544,36 @@ func RepoManagedTargets(cfg *config.Config) []RepoTarget {
 			Harnesses: entry.harnesses,
 			MaxBytes:  entry.maxBytes,
 		})
+	}
+	return out
+}
+
+// AllRepoRuleCandidates returns the deterministic, deduplicated, repo-relative
+// list of all managed repository rule files (including optional legacy targets
+// such as .junie/guidelines.md) plus all ExtraRepoRuleRels across every
+// canonical harness Spec in canonical order.
+func AllRepoRuleCandidates() []string {
+	allCfg := &config.Config{
+		Harnesses:             CanonicalIDs(),
+		AntigravityFile:       "AGENTS.md",
+		JunieLegacyGuidelines: true,
+	}
+	seen := make(map[string]bool, 8)
+	out := make([]string, 0, 8)
+	add := func(rel string) {
+		if rel == "" || seen[rel] {
+			return
+		}
+		seen[rel] = true
+		out = append(out, rel)
+	}
+	for _, target := range RepoManagedTargets(allCfg) {
+		add(target.RelPath)
+	}
+	for _, spec := range canonicalSpecs {
+		for _, extra := range spec.ExtraRepoRuleRels {
+			add(extra)
+		}
 	}
 	return out
 }

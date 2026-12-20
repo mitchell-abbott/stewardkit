@@ -78,6 +78,10 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestConfigMatrixSweepPrepSimplifyProfilesAndExcludedMode`: Verifies `sweep-prep --simplify` and automatic `simplify.auto_sweep` triggering (human summary and JSON `simplify_enabled`, `simplify_required`, and `simplify_triggers` fields across candidate-bearing and clean diffs) across workflow profiles (`light` disabling `auto_sweep` and skipping `triage` routing while retaining `refactoring`, `standard` and `strict` enabling `auto_sweep` and routing both), honoring `simplify.ignore_globs` and `bar.exempt_review_files` exclusions, setting `owner_checkin_required` by scope, and failing closed in Excluded Mode across diff, scoped, and baseline invocations.
 - `TestConfigMatrixTeamDirModeContract`: Verifies that the `--team` directory-mode layout (`docs/decisions`, `docs/architecture`, `docs/tests`, disabled shared findings) operates consistently end-to-end across `check-bar`, `sweep-prep`, `check-delivery`, and `doctor`.
 
+### internal/cli/harness_parity_contract_test.go
+
+- `TestUniversalHarnessParityContract`: Verifies universal canonical harness-registry parity across all harness-aware subsystems, hook capabilities, repository rule candidates, docs parity, and bans on unlinked ad-hoc harness lists or duplicated switches.
+
 ### internal/cli/hooks_cli_test.go
 
 - `TestHooksGitInstallStatusRunAndUninstallCLI`: Verifies `stewardkit hooks` Git-hook CLI workflows end-to-end across JSON and human output, covering initial missing status, subset installation, custom-hook no-clobber and `--force` overwrite, selective uninstall preserving custom hooks, `pre-commit` blocked-glob enforcement, `commit-msg` machine-path blocking, `pre-push` sweep-receipt enforcement under `on-delivery` versus `every-commit`, and Excluded Mode no-op versus fail-closed behavior.
@@ -339,6 +343,11 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestHooksGuardHardeningRegressions`: Verifies `EvaluateGuard` resistance to shell and git parser bypass vectors (backgrounding, subshells, command substitutions, redirections, shell wrappers, pathspec magic, `git -C`, and mutating subcommand flag precedence), cross-session `git_hook_bypass` blocking (`--no-verify`, `-n`, and `core.hooksPath` overrides), subdirectory `cwd`, Global Mode `.git` root freeze resolution, case-folded prefix and Windows drive/root-relative containment, fail-closed NUL/symlink-loop handling, non-destructive multi-rule `allow-once` token preservation, and zero-git-spawn Global and Excluded Mode evaluation.
 - `TestGuardSubagentSpawnBindingAndCitation`: Verifies `EvaluateGuard` enforces specialist `SKILL.md` path and `Loaded skill:` citation binding on `PreToolUse` subagent-spawning tool calls (`Agent`, `Task`, `invoke_subagent`)—including built-in read-only `research`, `Explore`, and `Plan` subagents—under delegating orchestration modes (with single-use `allow-once --action all` override and clean pass in `single-agent` or Excluded Mode), and verifies `PostToolUse` `Loaded skill:` citation checking on subagent responses.
 - `TestGuardAntigravityProtojsonAndStopHook`: Verifies Antigravity wire-format auto-detection and `--format antigravity` strict protojson output on allow, deny, `SessionStart` compact reminders, and `Stop` active-freeze continuation reminders, alongside `swarm` subagent-spawn specialist binding with real regular-file `SKILL.md` verification and Lead conversation identification via `STEWARDKIT_LEAD_CONVERSATION_ID`.
+
+### internal/hooks/harness_parity_test.go
+
+- `TestHarnessHookRegistryAndInstallCheckAll19Harnesses`: Verifies canonical hook-registry ordering, idempotent repo-level and user-level installation, drift checking, surgical comment-preserving Hermes YAML merging, Cline managed-script validation, fail-closed rejection with rationales for non-applicable harnesses, and symlink refusal across JSON, YAML, and script targets.
+- `TestHarnessWireFormatsGuardAndCompactReminderParity`: Verifies wire-format validation, stdin payload auto-detection and normalization, `PreToolUse`, `PostToolUse`, and `Stop` guard evaluation, and wire-formatted guard and compaction-reminder output across every supported lifecycle-hook harness format.
 
 ### internal/hooks/hooks_test.go
 

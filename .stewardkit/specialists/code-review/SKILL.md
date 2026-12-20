@@ -4,8 +4,8 @@ description: "Repo-tailored Code Review Specialist for Go (strict profile)"
 tailored: true
 domain: code-review
 stewardkit_version: "1.2.1"
-stack_manifest_hash: "ab750d9e5b84749e1c3d9135d06debf625cdcb4a9109e25f4cd42a63ceb73bec"
-rules_hash: "0a0bde002b740b1b440c8f66bea049fec69358cae5716b89dd2f86665094e8f9"
+stack_manifest_hash: "d86876205879e025b0e9faa0d69631efc9a827fe14ed90454867bab545cc46d0"
+rules_hash: "27631b4998bc7669b555a26599a95fc45661764615b0e4658d829a9af0b8ead3"
 generated_at: "2026-12-18T05:34:00Z"
 ---
 

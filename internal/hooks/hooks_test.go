@@ -879,6 +879,8 @@ func TestHooksJSONMarshalingRedactionAndNoEscape(t *testing.T) {
 		{"CompactReminderResult", CompactReminderResult{}},
 		{"HarnessHookOptions", HarnessHookOptions{}},
 		{"HarnessHookResult", HarnessHookResult{}},
+		{"HarnessHookCapability", HarnessHookCapability{}},
+		{"HarnessHookListResult", HarnessHookListResult{}},
 	}
 
 	var populate func(v reflect.Value, payload string, depth int)
