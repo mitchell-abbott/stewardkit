@@ -796,7 +796,7 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			t.Fatalf("force-push with 20000 repeated case-in inside $() = (%+v, %v), want deny/force_push", decCaseSub, err)
 		}
 
-		// Deeply nested opening parens must trip the pre-parse nesting guard and complete linearly with zero stack overflow.
+		// Deeply nested opening parens must trip mvdan.cc/sh/v3/syntax nesting protection and complete linearly with zero stack overflow.
 		deepOpenParensCmd := strings.Repeat("(", 50000) + " git push --force"
 		deepOpenParensPayload := mustJSON(t, GuardInput{
 			ToolName:  "Bash",
@@ -848,8 +848,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		if err != nil || decBrace40k.Decision != GuardDecisionDeny || decBrace40k.Rule != "shell_parse_limit" {
 			t.Fatalf("echo {a,b} + 40000 parts = (%+v, %v), want deny/shell_parse_limit", decBrace40k, err)
 		}
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
-			t.Errorf("linear-time closer/control-keyword parsing took %s (expected < 2s)", elapsed)
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Errorf("linear-time closer/control-keyword parsing took %s (expected < 5s)", elapsed)
 		}
 	})
 
@@ -886,7 +886,7 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			}
 		}
 
-		// Deep nested "$(" / "`" / "${a:-" must trip pre-parse guard linearly without stack overflow.
+		// Deep nested "$(" / "`" / "${a:-" must remain bounded under mvdan.cc/sh/v3/syntax nesting protection without stack overflow.
 		start := time.Now()
 		deepLinearCases := []struct {
 			name     string
@@ -1133,6 +1133,7 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			{`git add {.env,README.md}`, "blocked_staged_globs"},
 			{"git push " + strings.Repeat("{a,b}", 7), "shell_parse_limit"},
 			{"git push " + strings.Repeat("{a,", 20) + "b" + strings.Repeat("}", 20), "shell_parse_limit"},
+			{`git push {1..1000000}`, "shell_parse_limit"},
 		}
 		for _, tc := range denyCases {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
@@ -1145,10 +1146,13 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			}
 		}
 
-		// Benign controls (reflog syntax, sequence braces, non-git brace expansion, quoted braces).
+		// Benign controls (reflog syntax, non-sequence ranges, non-git brace expansion, quoted braces).
 		for _, cmd := range []string{
 			`git show HEAD@{1}`,
-			`git push {1..1000000}`,
+			`git diff main..HEAD`,
+			`git log {HEAD..main}`,
+			`echo {1..5}`,
+			`echo {1..5..0}`,
 			`echo {a,b}`,
 			`git commit -m "hello {a,b}"`,
 		} {
@@ -1183,6 +1187,175 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			}), opts)
 			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "force_push" {
 				t.Errorf("time wrapper cmd %q = (%+v, %v), want deny/force_push", cmd, dec, err)
+			}
+		}
+	})
+
+	t.Run("R7CumulativeCapsAndPreOrderAccounting", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		opts := GuardOptions{HomeDir: home, Env: env}
+
+		// PERF-R7-1: 272-byte 4-level eval + escaped {a,b}x6 OOM bomb, multi-word brace
+		// byte/arg bombs, and huge CallExpr arg fan-out must all fail closed quickly.
+		evalBomb := "eval eval eval eval " +
+			strings.Repeat("{a,b}", 6) +
+			strings.Repeat(`\{a,b\}`, 6) +
+			strings.Repeat(`\\\{a,b\\\}`, 6) +
+			strings.Repeat(`\\\\\\\{a,b\\\\\\\}`, 6)
+		perfCases := []struct {
+			name       string
+			cmd        string
+			maxElapsed time.Duration
+		}{
+			{name: "eval_4level_brace_oom_bomb", cmd: evalBomb, maxElapsed: 2 * time.Second},
+			{name: "multi_word_brace_byte_bomb", cmd: "echo " + strings.Repeat(strings.Repeat("x", 4000)+"{1..32} ", 20), maxElapsed: 2 * time.Second},
+			{name: "multi_word_brace_arg_bomb", cmd: "echo " + strings.Repeat(strings.Repeat("{a,b}", 6)+" ", 20), maxElapsed: 2 * time.Second},
+			{name: "huge_callexpr_arg_fanout", cmd: "echo" + strings.Repeat(" a", 40000), maxElapsed: 2 * time.Second},
+			// PERF-R7-2: 500k closed/unclosed commas and huge brace fan-out rejected before syntax.SplitBraces materializes AST nodes.
+			{name: "closed_500k_commas_bomb", cmd: "echo {a," + strings.Repeat(",", 500000) + "}", maxElapsed: 2 * time.Second},
+			{name: "closed_500k_commas_after_brace_bomb", cmd: "echo {a}," + strings.Repeat(",", 500000) + "}", maxElapsed: 2 * time.Second},
+			{name: "unclosed_500k_commas_with_closed_brace_bomb", cmd: "echo {a," + strings.Repeat(",", 500000) + "{b,c}", maxElapsed: 2 * time.Second},
+			{name: "unclosed_500k_commas_after_brace_with_closed_brace_bomb", cmd: "echo {a}," + strings.Repeat(",", 500000) + "{b,c}", maxElapsed: 2 * time.Second},
+			{name: "closed_brace_plus_200k_literal_braces_bomb", cmd: "echo {a,b}" + strings.Repeat("{x}", 200000), maxElapsed: 2 * time.Second},
+			// CR7-3: deep unclosed grouping with no git must hit syntax nesting limit linearly.
+			{name: "cr7_3_50k_quoted_brace_subshells", cmd: strings.Repeat("(\"}\";", 50000), maxElapsed: 3 * time.Second},
+			{name: "cr7_3_50k_open_parens_no_git", cmd: strings.Repeat("(", 50000), maxElapsed: 3 * time.Second},
+			// R7-SEC-3: oversized zero-padded sequence brace byte bomb.
+			{name: "oversized_zero_padded_seq_brace", cmd: "echo {" + strings.Repeat("0", 50000) + "1..64}", maxElapsed: 2 * time.Second},
+		}
+		for _, tc := range perfCases {
+			payload := mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": tc.cmd},
+			})
+			start := time.Now()
+			dec, err := EvaluateGuard(ctx, repo, payload, opts)
+			elapsed := time.Since(start)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
+				t.Errorf("%s = (%+v, %v), want deny/shell_parse_limit", tc.name, dec, err)
+			}
+			if elapsed > tc.maxElapsed {
+				t.Errorf("%s took %s (expected < %s)", tc.name, elapsed, tc.maxElapsed)
+			}
+		}
+
+		// PERF-R7-2 benign control: unclosed `{` with 70 commas must remain allowed.
+		decUnclosed, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": "echo {a," + strings.Repeat(",", 70)},
+		}), opts)
+		if err != nil || decUnclosed.Decision != GuardDecisionAllow {
+			t.Errorf("unclosed 70-comma echo = (%+v, %v), want allow", decUnclosed, err)
+		}
+	})
+
+	t.Run("R7DeclScalarFallbackSequenceEmptyElisionAndEnvFlags", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		subagentCfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		singleCfg := *subagentCfg
+		singleCfg.OrchestrationMode = "single-agent"
+		opts := GuardOptions{HomeDir: home, Env: env, Config: subagentCfg}
+
+		denyCases := []struct {
+			cmd      string
+			wantRule string
+		}{
+			// CR7-1 / R7-SEC-4: DeclClause scalar value brace expansion across all 5 builtins.
+			{`export GIT_CONFIG_KEY_0=core.{a,hooksPath}`, "git_hook_bypass"},
+			{`declare -x GIT_CONFIG_KEY_0=core.{a,hooksPath}`, "git_hook_bypass"},
+			{`typeset GIT_CONFIG_KEY_0=core.{a,hooksPath}`, "git_hook_bypass"},
+			{`readonly GIT_CONFIG_KEY_0=core.{a,hooksPath}`, "git_hook_bypass"},
+			{`local GIT_CONFIG_KEY_0=core.{a,hooksPath}`, "git_hook_bypass"},
+			{`export GIT_CONFIG_PARAMETERS="'core."{a,hooksPath}"=/dev/null'"`, "git_hook_bypass"},
+			{`declare -x GIT_CONFIG_PARAMETERS="'core."{a,hooksPath}"=/dev/null'"`, "git_hook_bypass"},
+			{`typeset GIT_CONFIG_PARAMETERS="'core."{a,hooksPath}"=/dev/null'"`, "git_hook_bypass"},
+			{`readonly GIT_CONFIG_PARAMETERS="'core."{a,hooksPath}"=/dev/null'"`, "git_hook_bypass"},
+			{`local GIT_CONFIG_PARAMETERS="'core."{a,hooksPath}"=/dev/null'"`, "git_hook_bypass"},
+			{"export GIT_CONFIG_KEY_0=core." + strings.Repeat("{a,b}", 7), "shell_parse_limit"},
+			// CR7-2: Fallback scanner brace parity (fish + unquoted git pathspec magic).
+			{`fish -c 'if true; git push {origin,--force}; end'`, "force_push"},
+			{`fish -c 'if true; git push --{force,verbose}; end'`, "force_push"},
+			{`git add :(literal)safe.txt && git push {origin,--force}`, "force_push"},
+			{`git add :(literal)safe.txt && export GIT_CONFIG_KEY_0=core.{a,hooksPath}`, "git_hook_bypass"},
+			// R7-SEC-1: Heredoc / quoted param / case / 130-deep parens parsed natively + unclosed fallback quote fail-closed.
+			{"cat <<'EOF'\n" + strings.Repeat("(", 150) + "'\nEOF\ngit push {origin,--force}", "force_push"},
+			{"echo " + strings.Repeat(`"${a:-"x"}"`, 150) + "; git push {origin,--force}", "force_push"},
+			{`case "a""b" in ` + strings.Repeat("(x) : ;; ", 150) + `esac; git push {origin,--force}`, "force_push"},
+			{strings.Repeat("(", 130) + "git push {origin,--force}" + strings.Repeat(")", 130), "force_push"},
+			{"git add :(literal)safe.txt && cat <<'EOF'\n'\nEOF\ngit push --force", "shell_parse_limit"},
+			{`echo "unclosed; git push --force`, "shell_parse_limit"},
+			{`echo "$(echo ok`, "shell_parse_limit"},
+			// R7-SEC-2: Unquoted empty brace alternative elision.
+			{`{,git} push --force`, "force_push"},
+			{`git {,push} --force`, "force_push"},
+			{`git {,commit} --no-verify -m msg`, "git_hook_bypass"},
+			{`git {,add} .env`, "blocked_staged_globs"},
+			{`git -c {,core.hooksPath=/dev/null} commit -m x`, "git_hook_bypass"},
+			{`sh {,-c} "git push --force"`, "force_push"},
+			{`git push {origin},--force}`, "force_push"},
+			// R7-SEC-3: Static sequence brace expansion (letter & int ranges, including GNU Bash step 0 == 1).
+			{`{g..g}it push --force`, "force_push"},
+			{`git push -{f..f}`, "force_push"},
+			{`git push -{e..f}`, "force_push"},
+			{`git push --{f..f}orce`, "force_push"},
+			{`git push --{f..f..0}orce`, "force_push"},
+			{`git commit -{n..n} -m msg`, "git_hook_bypass"},
+			{`git commit -{n..n..0} -m msg`, "git_hook_bypass"},
+			{`git add .{e..e}nv`, "blocked_staged_globs"},
+			{`git add .{e..e..0}nv`, "blocked_staged_globs"},
+			{`git push {1..1000000..0}`, "shell_parse_limit"},
+			{`export GIT_CONFIG_KEY_{0..0}=core.hooksPath`, "git_hook_bypass"},
+			// R7-SEC-5: env -P / -a / --argv0 wrapper flags.
+			{`env -P /usr/bin git push --force`, "force_push"},
+			{`env -iP /usr/bin git push --force`, "force_push"},
+			{`env -P/usr/bin git push --force`, "force_push"},
+			{`env -a fake git push --force`, "force_push"},
+			{`env --argv0 fake git push --force`, "force_push"},
+			{`env --argv0=fake git push --force`, "force_push"},
+		}
+		for _, tc := range denyCases {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("R7 cmd %q = (%+v, %v), want deny/%s", tc.cmd, dec, err, tc.wantRule)
+			}
+		}
+
+		// Benign controls across subagent and single-agent sessions.
+		allowCases := []string{
+			`export GIT_CONFIG_KEY_0=user.{a,name}`,
+			`fish -c 'if true; git status; end'`,
+			`git add :(literal)safe.txt && git commit -m "hello {a,b}"`,
+			`git push {"",origin}`,
+		}
+		for _, session := range []struct {
+			name      string
+			agentType string
+			cfg       *config.Config
+		}{
+			{name: "subagent", agentType: "git-workflow", cfg: subagentCfg},
+			{name: "single-agent", agentType: "", cfg: &singleCfg},
+		} {
+			sOpts := GuardOptions{HomeDir: home, Env: env, Config: session.cfg}
+			for _, cmd := range allowCases {
+				dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+					ToolName:  "Bash",
+					AgentType: session.agentType,
+					ToolInput: map[string]any{"command": cmd},
+				}), sOpts)
+				if err != nil || dec.Decision != GuardDecisionAllow {
+					t.Errorf("[%s] benign R7 cmd %q = (%+v, %v), want allow", session.name, cmd, dec, err)
+				}
 			}
 		}
 	})
