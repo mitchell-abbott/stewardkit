@@ -2785,11 +2785,53 @@ func TestGuardAntigravityProtojsonAndStopHook(t *testing.T) {
 				payload: map[string]any{"fullyIdle": true, "terminationReason": "NO_TOOL_CALL"},
 				opts:    GuardOptions{Event: GuardEventStop, Format: HookFormatClaude, HomeDir: home, Env: env},
 			},
+			// SEC-R3-1: case-folded JSON keys align 1:1 with encoding/json struct-tag matching.
+			{
+				name:    "SEC-R3-1_TOOL_NAME+toolCall",
+				payload: map[string]any{"TOOL_NAME": "Edit", "toolCall": map[string]any{"name": "read_file", "args": map[string]any{}}},
+				opts:    preOpts,
+			},
+			{
+				name:    "SEC-R3-1_SESSION_ID+toolCall",
+				payload: map[string]any{"SESSION_ID": "s1", "toolCall": forceCall},
+				opts:    preOpts,
+			},
+			{
+				name:    "SEC-R3-1_session_id+ToolCall",
+				payload: map[string]any{"session_id": "s1", "ToolCall": forceCall},
+				opts:    preOpts,
+			},
+			{
+				name:    "SEC-R3-1_explicit_claude_format+ToolCall",
+				payload: map[string]any{"ToolCall": forceCall},
+				opts:    GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatClaude, HomeDir: home, Env: env},
+			},
+			{
+				name:    "SEC-R3-1_SESSION_ID+FullyIdle_TerminationReason",
+				payload: map[string]any{"SESSION_ID": "s1", "FullyIdle": true, "TerminationReason": "NO_TOOL_CALL"},
+				opts:    GuardOptions{Event: GuardEventStop, HomeDir: home, Env: env},
+			},
 		}
 		for _, tc := range ambiguousPayloads {
 			if _, err := EvaluateGuard(ctx, repo, mustJSON(t, tc.payload), tc.opts); err == nil || !strings.Contains(err.Error(), "ambiguous guard payload") {
 				t.Fatalf("F-R2-4 %s expected ambiguous guard payload error, got %v", tc.name, err)
 			}
+		}
+
+		// SEC-R3-1: uppercase Claude TOOL_NAME/TOOL_INPUT + hookEventName resolves as Claude and denies Hard Ban #1.
+		upperClaude := mustJSON(t, map[string]any{
+			"TOOL_NAME":     "Edit",
+			"TOOL_INPUT":    map[string]any{"file_path": filepath.Join(repo, "app.go")},
+			"hookEventName": "PreToolUse",
+		})
+		decUpperClaude, err := EvaluateGuard(ctx, repo, upperClaude, preOpts)
+		if err != nil || decUpperClaude.EffectiveFormat != HookFormatClaude || decUpperClaude.Decision != GuardDecisionDeny || decUpperClaude.Rule != "hard_ban_1_lead_edit" {
+			t.Fatalf("SEC-R3-1 uppercase Claude+hookEventName = (%+v, %v), want claude/deny/hard_ban_1_lead_edit", decUpperClaude, err)
+		}
+
+		// SEC-R3-1: DetectHookPayloadFormat matches SESSION_ID case-insensitively as HookFormatClaude.
+		if gotFmt, err := DetectHookPayloadFormat([]byte(`{"SESSION_ID":"s1","hookEventName":"SessionStart"}`), ""); err != nil || gotFmt != HookFormatClaude {
+			t.Fatalf("SEC-R3-1 DetectHookPayloadFormat(SESSION_ID+hookEventName) = (%q, %v), want %q", gotFmt, err, HookFormatClaude)
 		}
 
 		// C4: PostToolUse config-load error preserves EffectiveFormat = HookFormatAntigravity.

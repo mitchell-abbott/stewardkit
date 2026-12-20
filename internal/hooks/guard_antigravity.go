@@ -78,6 +78,10 @@ var (
 		"fullyIdle",
 	}
 
+	antigravityToolCallKeys = []string{
+		"toolCall",
+	}
+
 	antigravityStopKeys = []string{
 		"fullyIdle",
 		"terminationReason",
@@ -102,9 +106,11 @@ func NormalizeHookFormat(raw string) (string, error) {
 }
 
 func hasAnyJSONKey(rawObj map[string]json.RawMessage, keys []string) bool {
-	for _, k := range keys {
-		if _, exists := rawObj[k]; exists {
-			return true
+	for rawKey := range rawObj {
+		for _, k := range keys {
+			if strings.EqualFold(rawKey, k) {
+				return true
+			}
 		}
 	}
 	return false
@@ -145,7 +151,7 @@ func DetectHookPayloadFormat(rawStdin []byte, explicitFormat string) (string, er
 
 func checkAmbiguousGuardEnvelope(rawObj map[string]json.RawMessage, format string) error {
 	hasClaude := hasAnyJSONKey(rawObj, claudeSnakeKeys)
-	if _, hasToolCall := rawObj["toolCall"]; hasToolCall && (format == HookFormatClaude || hasClaude) {
+	if hasAnyJSONKey(rawObj, antigravityToolCallKeys) && (format == HookFormatClaude || hasClaude) {
 		return newHooksError("ambiguous guard payload: Antigravity toolCall cannot be mixed with Claude format or Claude snake_case fields")
 	}
 	if hasAnyJSONKey(rawObj, antigravityStopKeys) && (format == HookFormatClaude || hasClaude) {
