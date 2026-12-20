@@ -16,8 +16,8 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/markers"
 )
 
-func strP(s string) *string    { return &s }
-func boolP(b bool) *bool       { return &b }
+func strP(s string) *string     { return &s }
+func boolP(b bool) *bool        { return &b }
 func floatP(f float64) *float64 { return &f }
 
 func requireSymlink(t *testing.T, target, link string) {

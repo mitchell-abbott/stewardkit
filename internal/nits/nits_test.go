@@ -2715,19 +2715,19 @@ func TestMalformedNitsRowsPreservedLosslesslyAcrossMutations(t *testing.T) {
 
 	t.Run("render_nits_file_round_trips_all_malformed_positions_losslessly", func(t *testing.T) {
 		md := strings.Join([]string{
-			"# Style Nits",                                  // line 1
-			"",                                              // line 2
-			"| Status | Location | Note |",                  // line 3
-			"| --- | --- | --- |",                           // line 4
-			"| `Open` | `leading.go:1` | broken | extra |",  // line 5 (before first valid row)
-			"| `Open` | `a.go:1` | First valid row. |",      // line 6
-			"| `Open` | `b.go:2` | missing closing pipe",    // line 7 (truncated row)
-			"interleaved non-pipe commentary inside table",  // line 8 (interleaved non-pipe)
+			"# Style Nits",                 // line 1
+			"",                             // line 2
+			"| Status | Location | Note |", // line 3
+			"| --- | --- | --- |",          // line 4
+			"| `Open` | `leading.go:1` | broken | extra |",   // line 5 (before first valid row)
+			"| `Open` | `a.go:1` | First valid row. |",       // line 6
+			"| `Open` | `b.go:2` | missing closing pipe",     // line 7 (truncated row)
+			"interleaved non-pipe commentary inside table",   // line 8 (interleaved non-pipe)
 			"| `Open` | `c.go:3` | bad | unescaped | pipe |", // line 9 (extra unescaped pipes)
-			"| `Open` | `d.go:4` | Second valid row. |",     // line 10
-			"| `Open` | `trailing.go:5` |",                  // line 11 (truncated row at end)
-			"",                                              // line 12
-			"Footer paragraph stays intact.",                // line 13
+			"| `Open` | `d.go:4` | Second valid row. |",      // line 10
+			"| `Open` | `trailing.go:5` |",                   // line 11 (truncated row at end)
+			"",                                               // line 12
+			"Footer paragraph stays intact.",                 // line 13
 		}, "\n") + "\n"
 
 		nf := ParseNitsText(md, "/tmp/style.md", "docs/nits/style.md", "style")
@@ -2801,11 +2801,11 @@ func TestMalformedNitsRowsPreservedLosslesslyAcrossMutations(t *testing.T) {
 		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
 
 		initial := strings.Join([]string{
-			"# Style Nits",                                 // 1
-			"",                                             // 2
-			"| Status | Location | Note |",                 // 3
-			"| --- | --- | --- |",                          // 4
-			"| `Open` | `a.go:1` | Valid first. |",         // 5
+			"# Style Nits",                         // 1
+			"",                                     // 2
+			"| Status | Location | Note |",         // 3
+			"| --- | --- | --- |",                  // 4
+			"| `Open` | `a.go:1` | Valid first. |", // 5
 			"| `Open` | `b.go:2` | bad | unescaped |",      // 6
 			"interleaved non-pipe line",                    // 7
 			"| `Open` | `c.go:3` | truncated missing pipe", // 8

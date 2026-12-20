@@ -202,7 +202,7 @@ resolve_latest_tag() {
     _prefix="https://github.com/${REPO}/releases/tag/"
     case "$_effective" in
       "${_prefix}"*)
-        _resolved="${_effective#$_prefix}"
+        _resolved="${_effective#"$_prefix"}"
         ;;
     esac
   fi
@@ -356,7 +356,7 @@ main() {
     *":${INSTALL_DIR}:"*) ;;
     *)
       printf '\nNote: %s is not on your PATH. Add it to your shell profile:\n' "$INSTALL_DIR"
-      printf '  export PATH="%s:$PATH"\n' "$INSTALL_DIR"
+      printf '  export PATH="%s:%s"\n' "$INSTALL_DIR" "\$PATH"
       ;;
   esac
 }

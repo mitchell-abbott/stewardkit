@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/tools/internal/toolio"
 )
 
 const defaultRepo = "mitchell-abbott/stewardkit"
@@ -345,30 +344,6 @@ func RenderAll(opts RenderOptions) (RenderResult, error) {
 	}, nil
 }
 
-func writeIndentedJSON(w io.Writer, v any) error {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(v); err != nil {
-		return err
-	}
-	_, err := w.Write(buf.Bytes())
-	return err
-}
-
-func emitError(stdout, stderr io.Writer, asJSON bool, err error) int {
-	if asJSON {
-		_ = writeIndentedJSON(stdout, map[string]any{
-			"ok":    false,
-			"error": err.Error(),
-		})
-	} else {
-		fmt.Fprintf(stderr, "error: %s\n", err.Error())
-	}
-	return 1
-}
-
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("render-manifests", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -397,14 +372,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if fs.NArg() > 0 {
-		return emitError(stdout, stderr, asJSON, fmt.Errorf("unexpected positional argument(s): %s", strings.Join(fs.Args(), " ")))
+		return toolio.EmitError(stdout, stderr, asJSON, fmt.Errorf("unexpected positional argument(s): %s", strings.Join(fs.Args(), " ")))
 	}
 
 	if version == "" {
-		return emitError(stdout, stderr, asJSON, errors.New("missing required flag: --version"))
+		return toolio.EmitError(stdout, stderr, asJSON, errors.New("missing required flag: --version"))
 	}
 	if distDir == "" {
-		return emitError(stdout, stderr, asJSON, errors.New("missing required flag: --dist-dir"))
+		return toolio.EmitError(stdout, stderr, asJSON, errors.New("missing required flag: --dist-dir"))
 	}
 
 	res, err := RenderAll(RenderOptions{
@@ -415,11 +390,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		HomebrewOut:  homebrewOut,
 	})
 	if err != nil {
-		return emitError(stdout, stderr, asJSON, err)
+		return toolio.EmitError(stdout, stderr, asJSON, err)
 	}
 
 	if asJSON {
-		if err := writeIndentedJSON(stdout, res); err != nil {
+		if err := toolio.WriteIndentedJSON(stdout, res); err != nil {
 			fmt.Fprintf(stderr, "error: failed to serialize JSON output: %v\n", err)
 			return 1
 		}

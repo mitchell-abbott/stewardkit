@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/wave3-hooks-hard-bans` | — | Completed (Dec 19, 2026, 10:47 PM CST) | Wave 3 Round 12 CI/CD fixes (Windows long-path filepath.Abs fallthrough in fsutil.go, darwin case-fold separator normalization in guard.go, and CodeQL uint8 bound check in formatSequenceValue) cleared quad-clean across Code, Security, Performance, and Refactoring. |
+| `feat/wave2-ci-tools-hardening` | — | Completed (Dec 20, 2026, 12:08 AM CST) | Wave 2 CI/tools hardening and rolling-release STEWARDKIT_BASE_REF hook support cleared Round 2 quad-clean across code, security, performance, refactoring, and independent triage passes. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -24,6 +24,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/wave2-ci-tools-hardening` | — | Dec 20, 2026, 12:08 AM CST | — | Wave 2 CI/tools hardening and rolling-release STEWARDKIT_BASE_REF hook support cleared Round 2 quad-clean across code, security, performance, refactoring, and independent triage passes. |
 | `feat/wave3-hooks-hard-bans` | — | Dec 19, 2026, 10:47 PM CST | — | Wave 3 Round 12 CI/CD fixes (Windows long-path filepath.Abs fallthrough in fsutil.go, darwin case-fold separator normalization in guard.go, and CodeQL uint8 bound check in formatSequenceValue) cleared quad-clean across Code, Security, Performance, and Refactoring. |
 | `feat/wave1-live-bugs-ast-fortress` | Dec 18, 2026, 6:24 PM CST | Dec 19, 2026, 12:39 AM CST | — | Wave 1 live bugs + AST/reflection/manifest/hygiene contract fortress + Gaps #1-#3 (doctor global-install drift, Round 2+ re-review loophole closure, unified required_review_passes & zero-footprint external sweep receipts with fail-closed check-delivery enforcement) + Windows CI fixes (APPDATA exclude_paths test, ResolveSafeExecutable syscall optimization, PreResolvedGit reuse eliminating redundant git spawns, and safe test parallelization across delivery, sweepprep, doctor, and cli); Round 8 quad-clean (0 Code, 0/0/0/0 Security, 0/0/0/0 Performance, 0 Refactoring, 0 Triage) verified via sweep-verify. |
 | `feat/simplify-auto-sweep-and-cleanup` | — | Dec 18, 2026, 3:44 PM CST | — | Round 4 post-CI Windows speedup (c3899cf: CheckFoldedGitBarGatesWithResolvedGit eliminating 6-7 redundant git spawns per PrepareSweep + parallel CLI mode subtests + collapsed-monorepo regression coverage) cleared Pre-Commit Fix-Verification Triage (PASS), Fresh Code Re-Review (0 findings), Fresh Security Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low), and Fresh Performance Re-Audit (0 Critical \| 0 High \| 0 Medium \| 0 Low). Ready to push and re-run 3-OS CI on PR #297. |

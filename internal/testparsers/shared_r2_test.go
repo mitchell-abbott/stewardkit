@@ -359,8 +359,8 @@ func TestSharedR2TestOutputBudget(t *testing.T) {
 		t.Errorf("ReserveQualified(10,3,7) = %+v, want Used=20", qb)
 	}
 	for _, tc := range []struct {
-		name             string
-		p, s, n          int
+		name    string
+		p, s, n int
 	}{
 		{"negative_prefix", -1, 2, 3},
 		{"negative_sep", 1, -2, 3},

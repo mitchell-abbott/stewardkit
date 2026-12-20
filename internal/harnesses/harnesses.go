@@ -268,17 +268,17 @@ func ResolvePaths(id string, opts config.ResolveOptions) (ResolvedPaths, error) 
 // ResolveSpecPaths resolves OS-aware global directories and rule file path for a harness Spec.
 //
 //   - For opencode, goose, and amp:
-//     - POSIX (platform != "windows"/"win32"): honors $XDG_CONFIG_HOME when set and absolute,
-//       else falls back to <home>/.config/<harness>.
-//     - Windows (platform == "windows"/"win32"): honors %APPDATA% (%APPDATA%/opencode for
-//       OpenCode, %APPDATA%/Block/goose/config for Goose, %APPDATA%/amp for Amp), falling
-//       back to <home>/.config/<harness>.
-//     - When a custom HomeDir is passed with ambient env (opts.Env == nil), ambient env
-//       values outside HomeDir are ignored so sandboxed --home calls never escape HomeDir.
+//   - POSIX (platform != "windows"/"win32"): honors $XDG_CONFIG_HOME when set and absolute,
+//     else falls back to <home>/.config/<harness>.
+//   - Windows (platform == "windows"/"win32"): honors %APPDATA% (%APPDATA%/opencode for
+//     OpenCode, %APPDATA%/Block/goose/config for Goose, %APPDATA%/amp for Amp), falling
+//     back to <home>/.config/<harness>.
+//   - When a custom HomeDir is passed with ambient env (opts.Env == nil), ambient env
+//     values outside HomeDir are ignored so sandboxed --home calls never escape HomeDir.
 //   - For hermes:
-//     - Honors $HERMES_HOME when set and truly absolute, else falls back to <home>/.hermes,
-//       resolving <base>/skills and <base>/SOUL.md.
-//     - Enforces the same custom-home ambient containment rule.
+//   - Honors $HERMES_HOME when set and truly absolute, else falls back to <home>/.hermes,
+//     resolving <base>/skills and <base>/SOUL.md.
+//   - Enforces the same custom-home ambient containment rule.
 //   - All other harnesses resolve relative to HomeDir.
 func ResolveSpecPaths(spec Spec, opts config.ResolveOptions) (ResolvedPaths, error) {
 	plat, homePath, customHome, lookupEnv, err := resolveHomeEnv(opts)

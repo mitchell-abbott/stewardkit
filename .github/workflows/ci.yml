@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, release/next]
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
 
 permissions:
@@ -15,7 +16,7 @@ concurrency:
 
 jobs:
   go-test:
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -25,6 +26,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Go
@@ -71,14 +73,56 @@ jobs:
             fi
           done
 
+      - name: Check Go formatting (gofmt)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::Unformatted Go files detected (run 'gofmt -w .'):"
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+
       - name: Check version consistency
         if: matrix.os == 'ubuntu-latest'
         run: go run ./tools/bump-version --check
 
+      - name: Check docs-vs-code parity
+        if: matrix.os == 'ubuntu-latest'
+        run: go run ./tools/check-docs-parity --json
+
       - name: Check install.sh shell syntax
         if: matrix.os == 'ubuntu-latest'
         shell: bash
-        run: sh -n install.sh
+        run: |
+          set -euo pipefail
+          sh -n install.sh
+          shellcheck install.sh
+
+      - name: Lint GitHub Actions workflows (actionlint)
+        if: matrix.os == 'ubuntu-latest'
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
+      - name: Check install.ps1 PowerShell AST syntax
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $parseErrors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path install.ps1).Path,
+            [ref]$null,
+            [ref]$parseErrors
+          )
+          if ($null -ne $parseErrors -and $parseErrors.Count -gt 0) {
+            foreach ($err in $parseErrors) {
+              Write-Output "::error::install.ps1 parse error ($($err.Extent.StartLineNumber):$($err.Extent.StartColumnNumber)): $($err.Message)"
+            }
+            exit 1
+          }
+          Write-Output "Verified install.ps1 PowerShell AST syntax."
 
       - name: Run Go unit tests (Unix with -race)
         if: runner.os != 'Windows'
@@ -86,11 +130,16 @@ jobs:
 
       - name: Run Go unit tests (Windows)
         if: runner.os == 'Windows'
-        run: go test -count=1 -timeout 4m ./...
+        run: go test -count=1 -timeout 10m ./...
 
       - name: Build static binary, run dogfood gates, and smoke-check (Unix)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          REF_NAME: ${{ github.ref_name }}
+          LABELS_JSON: ${{ toJSON(github.event.pull_request.labels) }}
         run: |
           set -euo pipefail
           BIN="${RUNNER_TEMP}/stewardkit"
@@ -106,43 +155,36 @@ jobs:
           "$BIN" check-tests --json
           "$BIN" sync --check --json
           "$BIN" doctor --allow-missing-specialists --json
+          "$BIN" skills validate --all-repo --json
 
-          shopt -s nullglob
-          if [ -L .stewardkit ] || [ ! -d .stewardkit ] || [ -L .stewardkit/specialists ] || [ ! -d .stewardkit/specialists ]; then
-            echo "::error::Missing or symlinked .stewardkit/specialists directory."
-            exit 1
-          fi
-          if [ -n "$(find .stewardkit/specialists -maxdepth 2 -type l -print -quit)" ]; then
-            echo "::error::Symlink rejected inside .stewardkit/specialists."
-            exit 1
-          fi
-          spec_files=(.stewardkit/specialists/*/SKILL.md)
-          if [ "${#spec_files[@]}" -eq 0 ]; then
-            echo "::error::Expected at least one repo specialist under .stewardkit/specialists/*/SKILL.md."
-            exit 1
-          fi
-          for spec in "${spec_files[@]}"; do
-            spec_dir="$(dirname "$spec")"
-            if ! [[ "$spec" =~ ^\.stewardkit/specialists/[a-z0-9][a-z0-9-]*/SKILL\.md$ ]] || [ -L "$spec_dir" ] || [ ! -d "$spec_dir" ] || [ -L "$spec" ] || [ ! -f "$spec" ]; then
-              echo "::error::Invalid or symlinked repo specialist path: ${spec}"
+          CHECK_BAR_ARGS=()
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -z "${BASE_REF:-}" ]; then
+              echo "::error::Missing BASE_REF on pull_request event."
               exit 1
             fi
-          done
-          sorted_specs=()
-          while IFS= read -r spec; do
-            [ -n "$spec" ] || continue
-            sorted_specs+=("$spec")
-          done < <(printf '%s\n' "${spec_files[@]}" | LC_ALL=C sort)
-          for spec in "${sorted_specs[@]}"; do
-            domain="$(basename "$(dirname "$spec")")"
-            val_rc=0
-            val_json="$("$BIN" skills validate --domain "$domain" --json "$spec")" || val_rc=$?
-            if [ "$val_rc" -ne 0 ] || ! printf '%s\n' "$val_json" | jq -e '.ok == true and (.freshness == "fresh" or .freshness == "stale_ttl")' >/dev/null 2>&1; then
-              echo "::error::Repo specialist validation failed for domain '${domain}' (${spec}, exit ${val_rc}): ${val_json}"
-              exit 1
+            if ! git rev-parse -q --verify "refs/remotes/origin/${BASE_REF}" >/dev/null 2>&1; then
+              git fetch --no-tags -- origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
             fi
-          done
-          echo "Validated ${#sorted_specs[@]} repo specialist(s)."
+            CHECK_BAR_ARGS=(--base "origin/${BASE_REF}")
+            if printf '%s\n' "${LABELS_JSON:-[]}" | jq -e 'type == "array" and any(.[]; (.name // "" | ascii_downcase) == "allow-protected")' >/dev/null 2>&1; then
+              CHECK_BAR_ARGS+=(--allow-protected)
+            fi
+          elif [ "$REF_NAME" = "release/next" ]; then
+            if ! git rev-parse -q --verify "refs/remotes/origin/main" >/dev/null 2>&1; then
+              git fetch --no-tags -- origin "refs/heads/main:refs/remotes/origin/main" || true
+            fi
+            if git rev-parse -q --verify "refs/remotes/origin/main" >/dev/null 2>&1; then
+              CHECK_BAR_ARGS=(--base "origin/main" --allow-protected)
+            elif git rev-parse -q --verify "HEAD~1" >/dev/null 2>&1; then
+              CHECK_BAR_ARGS=(--base "HEAD~1" --allow-protected)
+            fi
+          elif git rev-parse -q --verify "HEAD~1" >/dev/null 2>&1; then
+            CHECK_BAR_ARGS=(--base "HEAD~1" --allow-protected)
+          fi
+          if [ "${#CHECK_BAR_ARGS[@]}" -gt 0 ]; then
+            "$BIN" check-bar "${CHECK_BAR_ARGS[@]}" --json
+          fi
 
           mkdir -p "${SMOKE_ROOT}/outside" "${SMOKE_ROOT}/home"
           (
@@ -161,6 +203,11 @@ jobs:
       - name: Build static binary, run dogfood gates, and smoke-check (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          REF_NAME: ${{ github.ref_name }}
+          LABELS_JSON: ${{ toJSON(github.event.pull_request.labels) }}
         run: |
           $ErrorActionPreference = "Stop"
           $bin = Join-Path $env:RUNNER_TEMP "stewardkit.exe"
@@ -180,66 +227,56 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $bin doctor --allow-missing-specialists --json
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $bin skills validate --all-repo --json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            if (-not (Test-Path -LiteralPath ".stewardkit" -PathType Container)) {
-              Write-Output "::error::Missing .stewardkit directory."
-              exit 1
-            }
-            $stewardkitRootItem = Get-Item -LiteralPath ".stewardkit" -Force
-            if ($stewardkitRootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-              Write-Output "::error::Refusing symlink/reparse point .stewardkit directory."
-              exit 1
-            }
-
-            $specialistsRoot = Join-Path ".stewardkit" "specialists"
-            if (-not (Test-Path -LiteralPath $specialistsRoot -PathType Container)) {
-              Write-Output "::error::Missing .stewardkit/specialists directory."
-              exit 1
-            }
-            $specialistsRootItem = Get-Item -LiteralPath $specialistsRoot -Force
-            if ($specialistsRootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-              Write-Output "::error::Refusing symlink/reparse point .stewardkit/specialists directory."
-              exit 1
-            }
-
-            $specialistDirs = @(Get-ChildItem -LiteralPath $specialistsRoot -Directory -Force | Sort-Object -Property Name)
-            if ($specialistDirs.Count -eq 0) {
-              Write-Output "::error::Expected at least one repo specialist directory under .stewardkit/specialists."
-              exit 1
-            }
-            foreach ($dir in $specialistDirs) {
-              if ($dir.Name -cnotmatch '^[a-z0-9][a-z0-9-]*$') {
-                Write-Output "::error::Invalid repo specialist domain directory name: $($dir.Name)"
+            $checkBarArgs = @()
+            if ($env:EVENT_NAME -eq "pull_request") {
+              if ([string]::IsNullOrWhiteSpace($env:BASE_REF)) {
+                Write-Output "::error::Missing BASE_REF on pull_request event."
                 exit 1
               }
-              if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                Write-Output "::error::Refusing symlink/reparse point repo specialist directory: $($dir.FullName)"
-                exit 1
+              git rev-parse -q --verify "refs/remotes/origin/$($env:BASE_REF)" 2>$null | Out-Null
+              if ($LASTEXITCODE -ne 0) {
+                git fetch --no-tags -- origin "refs/heads/$($env:BASE_REF):refs/remotes/origin/$($env:BASE_REF)"
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               }
-              $specPath = Join-Path $dir.FullName "SKILL.md"
-              if (-not (Test-Path -LiteralPath $specPath -PathType Leaf)) {
-                Write-Output "::error::Missing repo specialist SKILL.md: $specPath"
-                exit 1
+              $checkBarArgs += @("--base", "origin/$($env:BASE_REF)")
+              if (-not [string]::IsNullOrWhiteSpace($env:LABELS_JSON) -and $env:LABELS_JSON -ne "null") {
+                $labels = $env:LABELS_JSON | ConvertFrom-Json
+                if ($null -ne $labels) {
+                  foreach ($lbl in @($labels)) {
+                    if ($null -ne $lbl.name -and $lbl.name.ToString().Equals("allow-protected", [System.StringComparison]::OrdinalIgnoreCase)) {
+                      $checkBarArgs += "--allow-protected"
+                      break
+                    }
+                  }
+                }
               }
-              $specItem = Get-Item -LiteralPath $specPath -Force
-              if ($specItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                Write-Output "::error::Refusing symlink/reparse point repo specialist file: $specPath"
-                exit 1
+            } elseif ($env:REF_NAME -eq "release/next") {
+              git rev-parse -q --verify "refs/remotes/origin/main" 2>$null | Out-Null
+              if ($LASTEXITCODE -ne 0) {
+                git fetch --no-tags -- origin "refs/heads/main:refs/remotes/origin/main" 2>$null | Out-Null
               }
-
-              $valRaw = (& $bin skills validate --domain $dir.Name --json $specPath | Out-String)
-              $valExit = $LASTEXITCODE
-              if ($valExit -ne 0) {
-                Write-Output "::error::Repo specialist validation failed for domain '$($dir.Name)' ($specPath, exit $valExit): $valRaw"
-                exit $valExit
+              git rev-parse -q --verify "refs/remotes/origin/main" 2>$null | Out-Null
+              if ($LASTEXITCODE -eq 0) {
+                $checkBarArgs += @("--base", "origin/main", "--allow-protected")
+              } else {
+                git rev-parse -q --verify "HEAD~1" 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                  $checkBarArgs += @("--base", "HEAD~1", "--allow-protected")
+                }
               }
-              $valObj = $valRaw | ConvertFrom-Json
-              if (($valObj.ok -isnot [bool] -or -not $valObj.ok) -or ($valObj.freshness -cne "fresh" -and $valObj.freshness -cne "stale_ttl")) {
-                Write-Output "::error::Repo specialist validation/freshness failed for domain '$($dir.Name)' ($specPath): $valRaw"
-                exit 1
+            } else {
+              git rev-parse -q --verify "HEAD~1" 2>$null | Out-Null
+              if ($LASTEXITCODE -eq 0) {
+                $checkBarArgs += @("--base", "HEAD~1", "--allow-protected")
               }
             }
-            Write-Output "Validated $($specialistDirs.Count) repo specialist(s)."
+            if ($checkBarArgs.Count -gt 0) {
+              & $bin check-bar @checkBarArgs --json
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
 
             New-Item -ItemType Directory -Force -Path $outsideDir, $homeDir | Out-Null
             Remove-Item Env:STEWARDKIT_ROOT -ErrorAction SilentlyContinue

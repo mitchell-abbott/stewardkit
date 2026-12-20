@@ -425,9 +425,9 @@ func gitignoreHasLocalConfig(root string) bool {
 		return false
 	}
 	targets := map[string]bool{
-		config.LocalConfigFilename:         true,
-		"/" + config.LocalConfigFilename:   true,
-		"./" + config.LocalConfigFilename:  true,
+		config.LocalConfigFilename:        true,
+		"/" + config.LocalConfigFilename:  true,
+		"./" + config.LocalConfigFilename: true,
 	}
 	for _, rawLine := range splitLinesNoEOL(text) {
 		stripped := strings.TrimSpace(rawLine)

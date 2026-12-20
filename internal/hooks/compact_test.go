@@ -165,13 +165,13 @@ func TestHooksCompactReminderHardeningRegressions(t *testing.T) {
 			t.Fatalf("RedactedCopy must not mutate original HookSpecificOutput")
 		}
 		for label, val := range map[string]string{
-			"Branch":                    redacted.Branch,
-			"ReminderMarkdown":          redacted.ReminderMarkdown,
-			"AdditionalContext":         redacted.AdditionalContext,
-			"HSO.HookEventName":         redacted.HookSpecificOutput.HookEventName,
-			"HSO.PermissionReason":      redacted.HookSpecificOutput.PermissionDecisionReason,
-			"HSO.AdditionalContext":     redacted.HookSpecificOutput.AdditionalContext,
-			"RequiredReads[0]":          redacted.RequiredReads[0],
+			"Branch":                redacted.Branch,
+			"ReminderMarkdown":      redacted.ReminderMarkdown,
+			"AdditionalContext":     redacted.AdditionalContext,
+			"HSO.HookEventName":     redacted.HookSpecificOutput.HookEventName,
+			"HSO.PermissionReason":  redacted.HookSpecificOutput.PermissionDecisionReason,
+			"HSO.AdditionalContext": redacted.HookSpecificOutput.AdditionalContext,
+			"RequiredReads[0]":      redacted.RequiredReads[0],
 		} {
 			if strings.Contains(val, secretToken) {
 				t.Errorf("RedactedCopy leaked secret token in %s: %q", label, val)

@@ -56,8 +56,8 @@ type GhRunner func(ctx context.Context, args []string, dir string) (CommandResul
 
 // SyncGitHubOptions configures SyncNitsGitHub.
 type SyncGitHubOptions struct {
-	GitHubRepo     *string  // nil -> detect via `git remote get-url origin`
-	NitsDir        *string  // nil -> cfg.Docs.NitsDir (disallowed in Global Mode)
+	GitHubRepo     *string // nil -> detect via `git remote get-url origin`
+	NitsDir        *string // nil -> cfg.Docs.NitsDir (disallowed in Global Mode)
 	IncludeArchive bool
 	BackfillClosed bool
 	NoWrite        bool

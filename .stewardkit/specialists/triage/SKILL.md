@@ -5,7 +5,7 @@ tailored: true
 domain: triage
 stewardkit_version: "1.2.1"
 stack_manifest_hash: "ab750d9e5b84749e1c3d9135d06debf625cdcb4a9109e25f4cd42a63ceb73bec"
-rules_hash: "21b260ba65f108953f3a1a1a406e965882416654caab5e103efa940b45c175a8"
+rules_hash: "0a0bde002b740b1b440c8f66bea049fec69358cae5716b89dd2f86665094e8f9"
 generated_at: "2026-12-18T05:34:00Z"
 ---
 

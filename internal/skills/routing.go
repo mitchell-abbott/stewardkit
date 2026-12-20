@@ -668,7 +668,7 @@ func extractValidationErrorMessages(issues []ValidationIssue) []string {
 
 // ShellQuotePOSIXArg returns a POSIX-shell-safe argument string: bare if every
 // byte is in [A-Za-z0-9._/@:+-], otherwise single-quoted with embedded single
-// quotes escaped as '\'' after stripping control characters.
+// quotes escaped as '\” after stripping control characters.
 func ShellQuotePOSIXArg(s string) string {
 	clean := SanitizeTerminalText(s)
 	if clean == "" {

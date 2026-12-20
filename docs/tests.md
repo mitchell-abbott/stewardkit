@@ -150,7 +150,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 ### internal/cli/wave1_contracts_test.go
 
-- `TestRepoGitHubWorkflowsSecurityContract`: Enforces supply-chain and expression-injection hardening across all repository GitHub Actions workflows (least-privilege top-level permissions, full commit-SHA pinning with version comments matching `scaffoldci.PinnedCheckoutAction`, `persist-credentials: false`, explicit `base.sha` checkout on PR target-branch checks, `cache: false` on privileged release setup-go steps, per-job `timeout-minutes`, and forbidding direct event or input expression interpolation inside `run:` blocks).
+- `TestRepoGitHubWorkflowsSecurityContract`: Enforces supply-chain, expression-injection, and required CI/release gate-snippet hardening across all repository GitHub Actions workflows (`ci.yml`, `release.yml`, and `pr-target-branch.yml`—including least-privilege top-level permissions, full commit-SHA pinning with version comments matching `scaffoldci.PinnedCheckoutAction`, `persist-credentials: false`, explicit `base.sha` checkout on PR target-branch checks, `cache: false` on privileged release setup-go steps, per-job `timeout-minutes`, and forbidding direct event or input expression interpolation inside `run:` blocks).
 - `TestGoModMinimalDependencyContract`: Enforces StewardKit's minimal owner-vetted direct dependency surface in `go.mod`, permitting only `github.com/pelletier/go-toml/v2`, `github.com/spf13/cobra`, `github.com/spf13/pflag`, and `mvdan.cc/sh/v3` as direct `require` entries.
 - `TestAllCLISubcommandsErrorEnvelopeAndExitCodes`: Recursively walks the Cobra command tree to verify that every concrete subcommand rejects unknown flags with a usage error exit status and every `--json` subcommand emits a single-object `{"ok":false,"error":"..."}` JSON error envelope on operational failures.
 - `TestLiveRepoSpecialistsValidAndFresh`: Runs `skills.ValidateTailoredStoreBatch` over the repository's committed `.stewardkit/specialists` store to confirm every committed team specialist passes batch validation and carries fresh version and fingerprint metadata without `stale_version` or `stale_fingerprint` drift.
@@ -328,6 +328,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 ### internal/hooks/git_run_test.go
 
 - `TestHooksGitRunHardeningRegressions`: Verifies fail-closed `pre-push` handling on empty or nil stdin, `PRE_COMMIT_*` environment fallback, genuine delete/tag-only pass-through, multi-ref duplicate-SHA reporting, single-pass `--no-renames` `pre-commit` move detection for `repo_sync`, `protected_files`, and `blocked_staged_globs`, zero-git-spawn `commit-msg` fast paths, and delegated `fix_verify_receipt` integrity enforcement (schema version, tree hash, Hard Ban attribution, and last-write-wins semantics).
+- `TestGitHooksRunRollingReleaseBaseRefOverride`: Verifies `STEWARDKIT_BASE_REF` and `--base` handling across `pre-commit`, `pre-push`, and `commit-msg` on rolling-release branches while preserving `default_branch` and `default_branch_push` enforcement on `git.default_branch`, keeping staged `protected_files` blocking active, and failing closed on invalid, nonexistent, or self-referential base refs.
 
 ### internal/hooks/guard_test.go
 
@@ -736,6 +737,20 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestChangelogPreservesLeadingIndentationAndRejectsWhitespaceOnly`: Verifies changelog entry formatting preserves leading indentation while rejecting whitespace-only unreleased sections.
 - `TestBumpOnlyFlagsAndMutuallyExclusiveModesRejected`: Verifies rejection of mutually exclusive CLI modes and bump-only flags combined with `--check` or `--extract-notes`.
 - `TestSymlinkAndContainmentGuardsAcrossAllModes`: Verifies symlink and repository-containment guards fail closed across bump, check, and note-extraction modes.
+- `TestManifestHashMatchesBumpResultAndVerifyManifestHash`: Verifies `--manifest-hash` and `--verify-manifest-hash` across text and JSON modes, confirming digest parity with `BumpResult.BumpManifestSHA256`, post-bump digest changes, and fail-closed rejection of mismatched digests, malformed hex inputs, tampered managed files, and symlinked targets.
+- `TestVerifyOnlyManagedDirtyAndPorcelainParsing`: Verifies NUL-delimited `git status --porcelain=v1 -z` parsing (including spaces, renames, copies, and malformed entries) and `--verify-only-managed-dirty` passing on clean or managed-only dirty trees while failing closed on unexpected untracked, modified, renamed out-of-scope, non-git, or symlinked paths.
+- `TestListManagedFilesSortedAndSymlinkChecked`: Verifies `--list-managed-files` outputs deterministic sorted managed file paths across static and specialist-bearing repositories in text and JSON modes while failing closed on missing or symlinked managed files.
+- `TestCheckValidatesChangelogKeepAChangelogInvariants`: Verifies `--check` validates `CHANGELOG.md` Keep a Changelog invariants including single leading `## [Unreleased]`, valid release heading syntax and SemVer strings, valid calendar dates, strictly descending unique release versions, non-empty release history, and alignment between the latest release heading and `version.go`.
+
+### tools/check-docs-parity/parity_test.go
+
+- `TestCheckDocsParity_PassingSyntheticRepo`: Verifies `CheckDocsParity` succeeds across all parity checks with non-empty checked-file coverage and no violations on a complete synthetic repository generated from compiled Go truth.
+- `TestCheckDocsParity_CLICommandsDrift`: Verifies CLI command parity detection flags missing leaf commands, bracket-grouped and brace-grouped nested subcommands in `docs/configuration.md`, and missing top-level command groups in `skills/steward-init/SKILL.md`.
+- `TestCheckDocsParity_ConfigSchemaAndAllowlistDrift`: Verifies configuration parity detection catches missing sectioned keys (even when an identical leaf name exists in another section) and missing local allowlist entries across `docs/configuration.md` and `skills/steward-init/SKILL.md`.
+- `TestCheckDocsParity_HarnessesAndBlueprintsDrift`: Verifies harness and canonical specialist blueprint parity detection flags omitted harness IDs and missing blueprint domains across `README.md`, `docs/how-it-works.md`, and `docs/configuration.md`.
+- `TestCheckDocsParity_PRTargetRulesDrift`: Verifies PR target-rule parity detection catches omitted non-releasable paths, missing rolling-release sections, undocumented `.github/` releasable exceptions in `AGENTS.md`, and renamed or missing AST declarations in `tools/check-pr-target/check.go`.
+- `TestCheckDocsParity_LegacyPythonDriftAndChangelogExclusion`: Verifies legacy Python/PyPI packaging drift detection catches obsolete install commands and removed `src/stewardkit/` paths in active docs and skills while excluding historical `CHANGELOG.md` entries.
+- `TestRunCLI_ExitCodesAndJSONEnvelopeContract`: Verifies `check-docs-parity` CLI exit statuses and output contracts across passing human/JSON runs (non-nil empty arrays and disabled HTML escaping), parity drift failures, missing-repository JSON error envelopes, unknown flags or unexpected positional arguments, and `--help`.
 
 ### tools/check-pr-target/check_test.go
 
@@ -749,6 +764,12 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestFilesJSONFileSupportsStringsObjectsAndPaginatedSlurp`: Verifies PR changed-file JSON parsing across string arrays, GitHub API file objects, and paginated array-of-arrays inputs.
 - `TestNonGuardedBaseBranchAlwaysPasses`: Verifies that PRs targeting non-guarded branches pass without restriction.
 - `TestInvalidCLIAndJSONInputsExitCleanly`: Verifies fail-closed error handling on invalid CLI flags and malformed JSON inputs.
+- `TestRequireChangelogGateAndRecommendedFields`: Verifies `--require-changelog` enforcement on `release/next` PRs touching releasable files, pass-through when `CHANGELOG.md` is updated or case-insensitive `skip-changelog` is applied, non-bypass by `allow-release` on releasable changes, human stderr remediation output, and accurate `recommended_base` and `required_labels` fields across blocked and allowed cases.
+- `TestFromGitDiffLocalClassifierAndPolicyEvaluation`: Verifies `--from-git-diff` standalone local branch classification and combined policy evaluation across releasable, non-releasable, and cross-boundary renamed diffs, fail-closed rejection of invalid git refs, `--require-changelog` / `skip-changelog` interaction, and NUL-delimited `git diff --name-status -z` parsing edge cases.
+
+### tools/internal/toolio/toolio_test.go
+
+- `TestToolIOWriteIndentedJSONAndEmitError`: Verifies `WriteIndentedJSON` HTML-unescaped indented JSON encoding and `EmitError` JSON, write-fallback, and stderr text error reporting modes.
 
 ### tools/render-manifests/manifests_test.go
 

@@ -293,7 +293,7 @@ func lookupLowerASCII[V any](m map[string]V, s string) (V, bool) {
 	return v, ok
 }
 
-// quoteEscCharForStyle returns the escape character for quoted strings of quote ('"' or '\'') under style.
+// quoteEscCharForStyle returns the escape character for quoted strings of quote ('"' or '\”) under style.
 // PowerShell uses backtick '`' in double-quoted strings and has no escape char in single-quoted strings.
 // VB.NET and COBOL have no backslash escape in string literals.
 func quoteEscCharForStyle(style lexStyle, quote byte) byte {

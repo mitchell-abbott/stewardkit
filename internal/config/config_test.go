@@ -24,16 +24,16 @@ func TestDefaultConfigForProfiles(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		profile           string
-		orch              string
-		reqSpec           bool
-		delivery          string
-		parity            bool
-		noTestFigs        bool
-		maxFollowups      int
-		allowOvernight    bool
-		securityAudit     bool
-		performanceAudit  bool
+		profile          string
+		orch             string
+		reqSpec          bool
+		delivery         string
+		parity           bool
+		noTestFigs       bool
+		maxFollowups     int
+		allowOvernight   bool
+		securityAudit    bool
+		performanceAudit bool
 	}{
 		{"light", "auto", false, "direct-merge", false, false, 0, false, true, true},
 		{"standard", "auto", false, "pull-request", false, true, 2, false, true, true},

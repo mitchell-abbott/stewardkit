@@ -41,13 +41,13 @@ var (
 
 	reservedNitCategories = buildReservedNitCategories()
 
-	issueURLRE           = regexp.MustCompile("(?:^|[\\s`\\[(])https?://[^\\s`\\[\\]()]+/issues/(\\d+)(?:[/?#][^\\s`\\[\\]()]*)?")
-	issueHashRE          = regexp.MustCompile("(?:^|[\\s`\\[(])#(\\d+)")
-	lifecycleVerbPrefix  = regexp.MustCompile(`(?i)^(?:resolved|closed|done|fixed|completed|wontfix|won(?:'|\x{2019})t\s+fix|dropped|verified)`)
-	categoryNameRE       = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,48}$`)
-	statusDelims         = map[rune]bool{' ': true, '(': true, ':': true, ';': true, ',': true, '-': true, '/': true, '\u2014': true, '\u2013': true}
-	isSymlinkOrJunction  = fsutil.IsSymlinkOrJunction
-	detectGitBranchHook  func(ctx context.Context, repoRoot string) string
+	issueURLRE          = regexp.MustCompile("(?:^|[\\s`\\[(])https?://[^\\s`\\[\\]()]+/issues/(\\d+)(?:[/?#][^\\s`\\[\\]()]*)?")
+	issueHashRE         = regexp.MustCompile("(?:^|[\\s`\\[(])#(\\d+)")
+	lifecycleVerbPrefix = regexp.MustCompile(`(?i)^(?:resolved|closed|done|fixed|completed|wontfix|won(?:'|\x{2019})t\s+fix|dropped|verified)`)
+	categoryNameRE      = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,48}$`)
+	statusDelims        = map[rune]bool{' ': true, '(': true, ':': true, ';': true, ',': true, '-': true, '/': true, '\u2014': true, '\u2013': true}
+	isSymlinkOrJunction = fsutil.IsSymlinkOrJunction
+	detectGitBranchHook func(ctx context.Context, repoRoot string) string
 )
 
 func buildReservedNitCategories() map[string]bool {

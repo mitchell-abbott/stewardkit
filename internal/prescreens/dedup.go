@@ -76,37 +76,37 @@ const (
 	dedupSingleOpBase uint32 = 4
 
 	// Multi-character operators occupy fixed IDs starting at 260.
-	dedupOpEllipsis uint32 = 260 + iota // ...
-	dedupOpStrictEq                     // ===
-	dedupOpStrictNe                     // !==
-	dedupOpUShr                         // >>>
-	dedupOpShlAssign                    // <<=
-	dedupOpShrAssign                    // >>=
-	dedupOpDefine                       // :=
-	dedupOpEq                           // ==
-	dedupOpNe                           // !=
-	dedupOpLe                           // <=
-	dedupOpGe                           // >=
-	dedupOpAnd                          // &&
-	dedupOpOr                           // ||
-	dedupOpAddAssign                    // +=
-	dedupOpSubAssign                    // -=
-	dedupOpMulAssign                    // *=
-	dedupOpDivAssign                    // /=
-	dedupOpModAssign                    // %=
-	dedupOpShl                          // <<
-	dedupOpShr                          // >>
-	dedupOpFatArrow                     // =>
-	dedupOpThinArrow                    // ->
-	dedupOpChanArrow                    // <-
-	dedupOpPipeArrow                    // |>
-	dedupOpScope                        // ::
-	dedupOpRange                        // ..
-	dedupOpPow                          // **
-	dedupOpNullCoalesce                 // ??
-	dedupOpOptChain                     // ?.
-	dedupOpInc                          // ++
-	dedupOpDec                          // --
+	dedupOpEllipsis     uint32 = 260 + iota // ...
+	dedupOpStrictEq                         // ===
+	dedupOpStrictNe                         // !==
+	dedupOpUShr                             // >>>
+	dedupOpShlAssign                        // <<=
+	dedupOpShrAssign                        // >>=
+	dedupOpDefine                           // :=
+	dedupOpEq                               // ==
+	dedupOpNe                               // !=
+	dedupOpLe                               // <=
+	dedupOpGe                               // >=
+	dedupOpAnd                              // &&
+	dedupOpOr                               // ||
+	dedupOpAddAssign                        // +=
+	dedupOpSubAssign                        // -=
+	dedupOpMulAssign                        // *=
+	dedupOpDivAssign                        // /=
+	dedupOpModAssign                        // %=
+	dedupOpShl                              // <<
+	dedupOpShr                              // >>
+	dedupOpFatArrow                         // =>
+	dedupOpThinArrow                        // ->
+	dedupOpChanArrow                        // <-
+	dedupOpPipeArrow                        // |>
+	dedupOpScope                            // ::
+	dedupOpRange                            // ..
+	dedupOpPow                              // **
+	dedupOpNullCoalesce                     // ??
+	dedupOpOptChain                         // ?.
+	dedupOpInc                              // ++
+	dedupOpDec                              // --
 
 	dedupKeywordIDStart uint32 = 300
 	dedupMaxNormID      int    = 512
@@ -462,9 +462,9 @@ var dedupImportLeadKeywords = map[string]bool{
 }
 
 type dedupKeywordMeta struct {
-	normID       uint32
-	flags        uint8
-	isDeclGroup  bool
+	normID      uint32
+	flags       uint8
+	isDeclGroup bool
 }
 
 var (

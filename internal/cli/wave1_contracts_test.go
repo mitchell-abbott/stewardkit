@@ -331,6 +331,7 @@ func TestRepoGitHubWorkflowsSecurityContract(t *testing.T) {
 		"ci.yml": false, "codeql.yml": false, "pr-target-branch.yml": false,
 		"release.yml": false, "sync-nits.yml": false, "sync-release.yml": false,
 	}
+	workflowContents := make(map[string]string, len(wfFiles))
 	for _, wfPath := range wfFiles {
 		base := filepath.Base(wfPath)
 		if _, tracked := requiredWorkflows[base]; tracked {
@@ -340,13 +341,61 @@ func TestRepoGitHubWorkflowsSecurityContract(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", base, err)
 		}
-		for _, v := range checkGitHubWorkflowText(base, string(rawBytes), scaffoldci.PinnedCheckoutAction) {
+		text := string(rawBytes)
+		workflowContents[base] = text
+		for _, v := range checkGitHubWorkflowText(base, text, scaffoldci.PinnedCheckoutAction) {
 			t.Error(v)
 		}
 	}
 	for name, seen := range requiredWorkflows {
 		if !seen {
 			t.Errorf("expected required workflow .github/workflows/%s to exist", name)
+		}
+	}
+
+	requiredWorkflowSnippets := map[string][]string{
+		"ci.yml": {
+			"types: [opened, synchronize, reopened, labeled, unlabeled]",
+			"refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}",
+			"check-bar",
+			"check-tests",
+			"sync --check",
+			"doctor",
+			"skills validate --all-repo",
+			"tools/check-docs-parity",
+			"gofmt",
+			"shellcheck install.sh",
+			"actionlint",
+			"[System.Management.Automation.Language.Parser]::ParseFile",
+			"timeout 10m",
+		},
+		"release.yml": {
+			"check-bar",
+			"skills validate --all-repo",
+			"/commits/${GITHUB_SHA}/status",
+			"stewardkit/pre-release-security-audit",
+			"code-scanning/analyses",
+			"/language:go",
+			"/language:actions",
+			"code-scanning/alerts",
+			"bump-version --manifest-hash",
+			"bump-version --verify-manifest-hash",
+			"bump-version --verify-only-managed-dirty",
+			"bump-version --list-managed-files",
+		},
+		"pr-target-branch.yml": {
+			"--require-changelog",
+		},
+	}
+	for wfName, snippets := range requiredWorkflowSnippets {
+		text, ok := workflowContents[wfName]
+		if !ok {
+			continue
+		}
+		for _, needle := range snippets {
+			if !strings.Contains(text, needle) {
+				t.Errorf("%s: missing required workflow gate invocation %q", wfName, needle)
+			}
 		}
 	}
 

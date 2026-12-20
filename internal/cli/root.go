@@ -310,7 +310,7 @@ var (
 			`|\x1b[@-Z\\-_]` +
 			`|\x1b)`,
 	)
-	lineBreakCtrlRE = regexp.MustCompile(`[\t\n\r\v\f\x{0085}\x{2028}\x{2029}]`)
+	lineBreakCtrlRE  = regexp.MustCompile(`[\t\n\r\v\f\x{0085}\x{2028}\x{2029}]`)
 	disallowedCtrlRE = regexp.MustCompile(
 		`[\x00-\x08\x0e-\x1f\x7f-\x{0084}\x{0086}-\x{009f}\x{061c}\x{200e}\x{200f}\x{202a}-\x{202e}\x{2066}-\x{2069}]`,
 	)
