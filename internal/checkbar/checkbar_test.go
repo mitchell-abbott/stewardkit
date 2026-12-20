@@ -23,15 +23,16 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
-const (
+var (
 	// Wall-clock budgets for linear-time O(N) adversarial checks.
 	// Genuine O(N^2) regressions on these inputs take minutes, whereas
 	// running `go test -race ./...` across all packages in parallel on
 	// contended CI runners (e.g., macos-latest) adds ~10x-15x jitter.
-	linearUnitTimeBudget = 5 * time.Second
-	linearEndToEndBudget = 10 * time.Second
+	linearUnitTimeBudget = testutil.LinearBudget(5 * time.Second)
+	linearEndToEndBudget = testutil.LinearBudget(10 * time.Second)
 )
 
 func runGitTest(t *testing.T, cwd string, args ...string) string {
@@ -5272,8 +5273,8 @@ func TestCheckBarWave4AGates(t *testing.T) {
 		start := time.Now()
 		checked, viols := scanCodeTestLinesForProvenance("tests/stress_test.rs", rustStress.String(), "Rust", rustSpec, nil)
 		elapsed := time.Since(start)
-		if elapsed >= time.Second {
-			t.Errorf("8,192 consecutive #[test] lines took %v (want < 1s)", elapsed)
+		if elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Errorf("8,192 consecutive #[test] lines took %v (want <= %v)", elapsed, testutil.LinearBudget(2*time.Second))
 		}
 		if checked != 1 || len(viols) != 1 {
 			t.Errorf("expected exactly 1 checked test def and 1 provenance violation (not 8192), got checked=%d viols=%v", checked, viols)

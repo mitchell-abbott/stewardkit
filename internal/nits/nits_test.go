@@ -18,6 +18,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func strPtr(s string) *string { return &s }
@@ -142,8 +143,8 @@ func TestMarkdownTableParsingStatusesFingerprintsAndLinearPerformance(t *testing
 		if got := ExtractIssueNumber(payload); got != 0 {
 			t.Fatalf("expected 0, got %d", got)
 		}
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Fatalf("ExtractIssueNumber took %v (expected < 1s)", elapsed)
+		if elapsed := time.Since(start); elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("ExtractIssueNumber took %v (expected <= %v)", elapsed, testutil.LinearBudget(2*time.Second))
 		}
 	}
 
@@ -151,8 +152,8 @@ func TestMarkdownTableParsingStatusesFingerprintsAndLinearPerformance(t *testing
 	start := time.Now()
 	bigFenceText := strings.Repeat("`", 40_000) + "\n" + strings.Repeat("x\n", 10_000)
 	parsedBig := ParseNitsText(bigFenceText, filepath.Join(tmp, "big.md"), "docs/nits/big.md", "coverage")
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("ParseNitsText on 40k fence took %v (expected < 1s)", elapsed)
+	if elapsed := time.Since(start); elapsed > testutil.LinearBudget(2*time.Second) {
+		t.Fatalf("ParseNitsText on 40k fence took %v (expected <= %v)", elapsed, testutil.LinearBudget(2*time.Second))
 	}
 	if parsedBig.HasTable {
 		t.Fatalf("expected HasTable=false for unclosed fence")
@@ -1914,8 +1915,8 @@ func TestStripTrailingLifecycleClausesLinearPerformanceAndCurlyApostrophe(t *tes
 	} {
 		start := time.Now()
 		got := stripTrailingLifecycleClauses(payload)
-		if elapsed := time.Since(start); elapsed > 3*time.Second {
-			t.Fatalf("stripTrailingLifecycleClauses took %v on %d-byte payload (expected < 3s)", elapsed, len(payload))
+		if elapsed := time.Since(start); elapsed > testutil.LinearBudget(3*time.Second) {
+			t.Fatalf("stripTrailingLifecycleClauses took %v on %d-byte payload (expected <= %v)", elapsed, len(payload), testutil.LinearBudget(3*time.Second))
 		}
 		if got != payload {
 			t.Fatalf("expected non-lifecycle payload to remain unchanged")

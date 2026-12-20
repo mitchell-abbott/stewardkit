@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 type pyDocFindingWant struct {
@@ -45,6 +47,7 @@ func assertPyDiscoverAndScan(t *testing.T, src, path string, wantTests []string,
 
 func scanPythonWithTimeout(t *testing.T, src, path string, timeout time.Duration, hangMsg string) []DocReaderFinding {
 	t.Helper()
+	timeout = testutil.LinearBudget(timeout)
 	done := make(chan []DocReaderFinding, 1)
 	go func() {
 		done <- ScanPythonSourceForDocReaders(src, path)
@@ -74,6 +77,7 @@ func buildReversedVarChain(header, tail string, chainLen int) string {
 
 func assertPythonLinearScanOK(t *testing.T, src, path, desc string, maxDur time.Duration) (DiscoveredFileTests, []DocReaderFinding) {
 	t.Helper()
+	maxDur = testutil.LinearBudget(maxDur)
 	start := time.Now()
 	disc, findings, err := DiscoverAndScanPythonSource(src, path)
 	elapsed := time.Since(start)
@@ -161,7 +165,7 @@ func TestPyR2_R1_1_ReassignmentAndLongChain(t *testing.T) {
 			src := buildReversedVarChain(tc.header, tc.tail, 1000)
 			start := time.Now()
 			findings := ScanPythonSourceForDocReaders(src, tc.path)
-			if elapsed := time.Since(start); elapsed > 2*time.Second {
+			if elapsed := time.Since(start); elapsed > testutil.LinearBudget(2*time.Second) {
 				t.Fatalf("%s took too long: %v", tc.name, elapsed)
 			}
 			assertPyDocFindings(t, findings, tc.want)
@@ -415,8 +419,8 @@ func TestPyR2_R1_5_NoUnboundedRecursion(t *testing.T) {
 		src := "x = " + strings.Repeat(`f"{`, 50000) + "1" + strings.Repeat(`}"`, 50000) + "\n"
 		start := time.Now()
 		res := DiscoverPythonTestsSource(src)
-		if time.Since(start) > 2*time.Second {
-			t.Fatalf("50,000 nested terminated f-strings took too long: %v", time.Since(start))
+		if elapsed := time.Since(start); elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("50,000 nested terminated f-strings took too long: %v", elapsed)
 		}
 		if res.ParseError == "" {
 			t.Fatal("expected ParseError for 50,000 nested terminated f-strings")
@@ -581,7 +585,7 @@ func TestPyR2_R2_3_NestedFStringBoundedRelex(t *testing.T) {
 		start := time.Now()
 		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_fstring_126.py")
 		elapsed := time.Since(start)
-		if elapsed > 2*time.Second {
+		if elapsed > testutil.LinearBudget(2*time.Second) {
 			t.Fatalf("126 nested f-strings wrapping 2 MiB payload took too long: %v", elapsed)
 		}
 		if err == nil || disc.ParseError == "" {
@@ -602,7 +606,7 @@ func TestPyR2_R2_3_NestedFStringBoundedRelex(t *testing.T) {
 		start := time.Now()
 		disc, findings, err := DiscoverAndScanPythonSource(src, "tests/test_fstring_30.py")
 		elapsed := time.Since(start)
-		if elapsed > 2*time.Second {
+		if elapsed > testutil.LinearBudget(2*time.Second) {
 			t.Fatalf("30 nested f-strings wrapping 1 MiB payload took too long: %v", elapsed)
 		}
 		if err == nil || disc.ParseError == "" {
@@ -805,7 +809,7 @@ func TestPyR4_R3_2_NamedUnicodeEscapeLinearTime(t *testing.T) {
 		start := time.Now()
 		res := DiscoverPythonTestsSource(src)
 		elapsed := time.Since(start)
-		if elapsed > 2*time.Second {
+		if elapsed > testutil.LinearBudget(2*time.Second) {
 			t.Fatalf("format-spec unclosed \\N{ scan on long line took too long: %v", elapsed)
 		}
 		if res.ParseError == "" {

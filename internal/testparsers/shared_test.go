@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func TestTypesAndReadTestFileUTF8(t *testing.T) {
@@ -1354,8 +1355,8 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 			start := time.Now()
 			got := ScanSourceForDocReaders(tc.src, tc.lang, "tests/perf")
 			elapsed := time.Since(start)
-			if elapsed > 5*time.Second {
-				t.Errorf("%s took %v, expected < 5s", tc.name, elapsed)
+			if elapsed > testutil.LinearBudget(5*time.Second) {
+				t.Errorf("%s took %v, expected <= %v", tc.name, elapsed, testutil.LinearBudget(5*time.Second))
 			}
 			if len(got) != tc.wantCount {
 				t.Errorf("%s: got %d findings, want %d", tc.name, len(got), tc.wantCount)
@@ -1438,8 +1439,8 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 			start := time.Now()
 			got := ScanSourceForDocReaders(tc.src, tc.lang, "tests/perf")
 			elapsed := time.Since(start)
-			if elapsed > 10*time.Second {
-				t.Errorf("%s took %v, expected < 10s", tc.name, elapsed)
+			if elapsed > testutil.LinearBudget(10*time.Second) {
+				t.Errorf("%s took %v, expected <= %v", tc.name, elapsed, testutil.LinearBudget(10*time.Second))
 			}
 			if len(got) != tc.wantCount {
 				t.Fatalf("%s: got %d findings (%+v), want %d", tc.name, len(got), got, tc.wantCount)
@@ -1489,8 +1490,8 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 		if got := ScanSourceForDocReaders(benign64K, "Go", "tests/perf_test.go"); len(got) != 0 {
 			t.Errorf("benign 64K temp join expected 0 findings, got %+v", got)
 		}
-		if elapsed := time.Since(start); elapsed > 5*time.Second {
-			t.Errorf("benign 64K temp join took %v, expected < 5s", elapsed)
+		if elapsed := time.Since(start); elapsed > testutil.LinearBudget(5*time.Second) {
+			t.Errorf("benign 64K temp join took %v, expected <= %v", elapsed, testutil.LinearBudget(5*time.Second))
 		}
 
 		// 2. 64 KiB+ single-line assignment with trailing ".." escaping to docs/intent.md (textUsesTemp O(N) path)
@@ -1499,8 +1500,8 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 			strings.Repeat(`"/tmp/a", `, 7000) + `"..", "docs/intent.md")` + "\n\t_, _ = os.ReadFile(p)\n}\n"
 		start = time.Now()
 		gotAssign := ScanSourceForDocReaders(assign64K, "Go", "tests/perf_test.go")
-		if elapsed := time.Since(start); elapsed > 5*time.Second {
-			t.Errorf("assign 64K temp+dotdot took %v, expected < 5s", elapsed)
+		if elapsed := time.Since(start); elapsed > testutil.LinearBudget(5*time.Second) {
+			t.Errorf("assign 64K temp+dotdot took %v, expected <= %v", elapsed, testutil.LinearBudget(5*time.Second))
 		}
 		if len(gotAssign) != 1 || gotAssign[0].DocRef != "docs/intent.md" {
 			t.Errorf("assign 64K temp+dotdot findings = %+v, want [docs/intent.md]", gotAssign)
@@ -1510,8 +1511,8 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 			strings.Repeat(`"/tmp/a", `, 7000) + `"..", "docs/intent.md")) }` + "\n"
 		start = time.Now()
 		gotDirect := ScanSourceForDocReaders(direct64K, "Go", "tests/perf_test.go")
-		if elapsed := time.Since(start); elapsed > 5*time.Second {
-			t.Errorf("direct 64K temp+dotdot took %v, expected < 5s", elapsed)
+		if elapsed := time.Since(start); elapsed > testutil.LinearBudget(5*time.Second) {
+			t.Errorf("direct 64K temp+dotdot took %v, expected <= %v", elapsed, testutil.LinearBudget(5*time.Second))
 		}
 		if len(gotDirect) != 1 || gotDirect[0].DocRef != "docs/intent.md" {
 			t.Errorf("direct 64K temp+dotdot findings = %+v, want [docs/intent.md]", gotDirect)
@@ -1578,8 +1579,8 @@ func TestDocReadersLinearTimeOnPathologicalInputs(t *testing.T) {
 			start = time.Now()
 			_ = findTempPathMatchOffset(tc.text, tc.style, tc.rawBT, true)
 			_ = findTempPathMatchOffset(tc.text, tc.style, tc.rawBT, false)
-			if elapsed := time.Since(start); elapsed > 3*time.Second {
-				t.Errorf("%s took %v, expected < 3s", tc.name, elapsed)
+			if elapsed := time.Since(start); elapsed > testutil.LinearBudget(3*time.Second) {
+				t.Errorf("%s took %v, expected <= %v", tc.name, elapsed, testutil.LinearBudget(3*time.Second))
 			}
 		}
 

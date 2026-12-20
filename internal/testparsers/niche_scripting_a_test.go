@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func nsaWriteFile(t *testing.T, dir, rel, content string) string {
@@ -608,8 +609,8 @@ func TestNSARubyDiscoveryMatcherAndLinearPerformance(t *testing.T) {
 	for idx, payload := range deepPayloads {
 		start := time.Now()
 		res := DiscoverRubyTestsSource(payload + "\n")
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Errorf("deep payload %d took %v, want < 1s", idx, elapsed)
+		if elapsed := time.Since(start); elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Errorf("deep payload %d took %v, want <= %v", idx, elapsed, testutil.LinearBudget(2*time.Second))
 		}
 		if len(res.LiteralTests) != 0 {
 			t.Errorf("deep payload %d literal_tests = %v, want empty", idx, res.LiteralTests)
@@ -640,8 +641,8 @@ func TestNSARubyDiscoveryMatcherAndLinearPerformance(t *testing.T) {
 	for idx, payload := range regexPayloads {
 		start := time.Now()
 		res := DiscoverRubyTestsSource(payload)
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Errorf("regex payload %d took %v, want < 1s", idx, elapsed)
+		if elapsed := time.Since(start); elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Errorf("regex payload %d took %v, want <= %v", idx, elapsed, testutil.LinearBudget(2*time.Second))
 		}
 		if len(res.LiteralTests) != 0 {
 			t.Errorf("regex payload %d literal_tests = %v, want empty", idx, res.LiteralTests)

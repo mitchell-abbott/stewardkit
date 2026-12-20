@@ -718,6 +718,10 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestDocReadersLinearTimeOnPathologicalInputs`: Verifies linear-time doc-reader scanning on pathological inputs without backtracking stalls.
 - `TestCheckFileForDocReadersAndMakeChecker`: Verifies file-level doc-reader scanning wrappers and language checker constructors.
 
+### internal/testutil/budget_test.go
+
+- `TestLinearBudget`: Verifies `-race`-aware linear-time test budget scaling, minimum floor clamping for non-positive or sub-floor inputs, overflow protection, and `RaceEnabled` build-tag consistency.
+
 ### internal/timeutil/timeutil_test.go
 
 - `TestValidateTimezone`: Verifies validation of `"local"`, `"UTC"`, and IANA timezone names while rejecting invalid identifiers.

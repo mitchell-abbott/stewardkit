@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 const sampleGoHelperA = `package calc
@@ -1047,8 +1048,8 @@ func ValidateSession(tokens []string, retries int, limit int) int {
 			gotSparse := extractRedactedSnippetFromFile(&tokenizedFile{
 				sparseLines: []sparseSourceLine{{line: 1, text: tc.line}},
 			}, 1, 1)
-			if dt := time.Since(t0); dt > 2*time.Second {
-				t.Fatalf("%s: streaming snippet extraction took %v (want < 2s)", tc.name, dt)
+			if dt := time.Since(t0); dt > testutil.LinearBudget(2*time.Second) {
+				t.Fatalf("%s: streaming snippet extraction took %v (want <= %v)", tc.name, dt, testutil.LinearBudget(2*time.Second))
 			}
 			if gotSlice != gotSparse {
 				t.Fatalf("%s: ExtractRedactedSnippet != extractRedactedSnippetFromFile:\n  slice=%q\n  sparse=%q", tc.name, gotSlice, gotSparse)
@@ -1113,7 +1114,7 @@ func TestDedupSecurityContainmentAndAdversarialLinearTime(t *testing.T) {
 		if len(flatHits) != 0 {
 			t.Fatalf("expected 0 findings on degenerate flat spam, got %d", len(flatHits))
 		}
-		if dtFlat > 10*time.Second {
+		if dtFlat > testutil.LinearBudget(10*time.Second) {
 			t.Fatalf("50 KiB flat spam took too long (possible non-linear blowup): %v", dtFlat)
 		}
 
@@ -1135,7 +1136,7 @@ func TestDedupSecurityContainmentAndAdversarialLinearTime(t *testing.T) {
 		if len(pHits) == 0 || len(pHits) > maxFindingsPerCategory {
 			t.Fatalf("expected bounded findings (1..%d) on periodic clone file, got %d", maxFindingsPerCategory, len(pHits))
 		}
-		if dtPeriodic > 10*time.Second {
+		if dtPeriodic > testutil.LinearBudget(10*time.Second) {
 			t.Fatalf("50 KiB periodic clone file took too long: %v", dtPeriodic)
 		}
 		t.Logf("50 KiB flat=%v, 50 KiB periodic=%v (hits=%d)", dtFlat, dtPeriodic, len(pHits))
@@ -1167,7 +1168,7 @@ func TestDedupSecurityContainmentAndAdversarialLinearTime(t *testing.T) {
 		diff := buildAddedDiff("internal/calc/added.go", sampleGoHelperA)
 		t0 := time.Now()
 		hits := ScanDiffDedup(repo, diff, "", false, DedupConfig{})
-		if dt := time.Since(t0); dt > 5*time.Second {
+		if dt := time.Since(t0); dt > testutil.LinearBudget(5*time.Second) {
 			t.Fatalf("diff-guided streaming took too long: %v", dt)
 		}
 		if len(hits) != 1 || hits[0].Path != "internal/calc/added.go" || !strings.Contains(hits[0].Summary, "internal/calc/existing.go:") {
@@ -1185,7 +1186,7 @@ func TestDedupSecurityContainmentAndAdversarialLinearTime(t *testing.T) {
 		}
 		t0 := time.Now()
 		hits := ScanDiffDedup("", sparseDiff.String(), "", false, DedupConfig{})
-		if dt := time.Since(t0); dt > 5*time.Second {
+		if dt := time.Since(t0); dt > testutil.LinearBudget(5*time.Second) {
 			t.Fatalf("3000 sparse +20000,1 missing-file hunks took too long: %v", dt)
 		}
 		if len(hits) != 0 {
@@ -1323,7 +1324,7 @@ func TestDedupSecurityContainmentAndAdversarialLinearTime(t *testing.T) {
 		t0 := time.Now()
 		hits := ScanDiffDedup(repo, diff, "", false, DedupConfig{})
 		dt := time.Since(t0)
-		if dt > 10*time.Second {
+		if dt > testutil.LinearBudget(10*time.Second) {
 			t.Fatalf("480 KiB periodic non-structural prefix took too long: %v", dt)
 		}
 		if len(hits) == 0 {

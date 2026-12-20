@@ -19,6 +19,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func writeSkillFixture(t *testing.T, root, relDir, name, description, rawContent string) string {
@@ -1580,8 +1581,8 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 		if len(largeHits) == 0 || largeHits[0].Category != "removed_safety_guard" {
 			t.Fatalf("64KiB+ deleted-line payload missed removed_safety_guard: %+v", largeHits)
 		}
-		if elapsed > 2*time.Second {
-			t.Errorf("64KiB+ deleted-line scan took %v (expected linear-time <<2s)", elapsed)
+		if elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Errorf("64KiB+ deleted-line scan took %v (expected linear-time <= %v)", elapsed, testutil.LinearBudget(2*time.Second))
 		}
 	})
 
@@ -1784,8 +1785,8 @@ func TestSanitizeTerminalTextAndReDoSHardening(t *testing.T) {
 		if got != tc.want {
 			t.Fatalf("case %d: len(got)=%d len(want)=%d", i, len(got), len(tc.want))
 		}
-		if elapsed > time.Second {
-			t.Fatalf("case %d took %v (> 1s)", i, elapsed)
+		if elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("case %d took %v (> %v)", i, elapsed, testutil.LinearBudget(2*time.Second))
 		}
 	}
 
@@ -2054,8 +2055,8 @@ func TestParseFrontmatterLinearIndentedContinuations(t *testing.T) {
 	if fm["description"] != wantDesc {
 		t.Fatalf("description length = %d, want %d", len(fm["description"]), len(wantDesc))
 	}
-	if elapsed > 5*time.Second {
-		t.Fatalf("ParseFrontmatter took %v for %d continuation lines (expected linear time < 5s)", elapsed, lineCount)
+	if elapsed > testutil.LinearBudget(5*time.Second) {
+		t.Fatalf("ParseFrontmatter took %v for %d continuation lines (expected linear time <= %v)", elapsed, lineCount, testutil.LinearBudget(5*time.Second))
 	}
 }
 

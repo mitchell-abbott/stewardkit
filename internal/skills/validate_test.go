@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func hasIssueCode(issues []ValidationIssue, code string) bool {
@@ -1649,8 +1650,8 @@ func TestValidateRound2SecurityAndRegressionFixes(t *testing.T) {
 		}
 		_, _ = replaceClosedBacktickSpans(unmatchedBT, " ")
 		_, _ = isolateBacktickSpanNegations(unmatchedBT)
-		if elapsed := time.Since(startBT); elapsed > 10*time.Second {
-			t.Errorf("unmatched distinct backtick runs (32 KiB) took %v (> 10s, non-linear regression)", elapsed)
+		if elapsed := time.Since(startBT); elapsed > testutil.LinearBudget(10*time.Second) {
+			t.Errorf("unmatched distinct backtick runs (32 KiB) took %v (> %v, non-linear regression)", elapsed, testutil.LinearBudget(10*time.Second))
 		}
 	})
 
@@ -1780,8 +1781,8 @@ func TestValidateRound2SecurityAndRegressionFixes(t *testing.T) {
 		} {
 			start := time.Now()
 			matches := findShellPayloadMatches(stress.in)
-			if elapsed := time.Since(start); elapsed > 10*time.Second {
-				t.Errorf("%s: findShellPayloadMatches took %v (> 10s, non-linear regression)", stress.name, elapsed)
+			if elapsed := time.Since(start); elapsed > testutil.LinearBudget(10*time.Second) {
+				t.Errorf("%s: findShellPayloadMatches took %v (> %v, non-linear regression)", stress.name, elapsed, testutil.LinearBudget(10*time.Second))
 			}
 			if (len(matches) > 0) != stress.wantMatch {
 				t.Errorf("%s: matched=%v, want %v", stress.name, len(matches) > 0, stress.wantMatch)
@@ -1834,8 +1835,8 @@ func TestValidateRound2SecurityAndRegressionFixes(t *testing.T) {
 		} {
 			start := time.Now()
 			_, _ = unwrapMarkdownInlineLinks(stress.in)
-			if elapsed := time.Since(start); elapsed > 10*time.Second {
-				t.Errorf("%s: unwrapMarkdownInlineLinks took %v (> 10s, non-linear regression)", stress.name, elapsed)
+			if elapsed := time.Since(start); elapsed > testutil.LinearBudget(10*time.Second) {
+				t.Errorf("%s: unwrapMarkdownInlineLinks took %v (> %v, non-linear regression)", stress.name, elapsed, testutil.LinearBudget(10*time.Second))
 			}
 		}
 	})
@@ -3060,8 +3061,8 @@ func TestValidateRound2SecurityAndRegressionFixes(t *testing.T) {
 			_, _ = stripHTMLCommentsFromLine(stress.in, false)
 			_ = extractAllHTMLComments(stress.in)
 			_, _, _, _, _ = stripInlineHTMLCommentsBacktickAware(stress.in, true)
-			if elapsed := time.Since(start); elapsed > 10*time.Second {
-				t.Errorf("%s: HTML comment scan took %v (> 10s, non-linear regression)", stress.name, elapsed)
+			if elapsed := time.Since(start); elapsed > testutil.LinearBudget(10*time.Second) {
+				t.Errorf("%s: HTML comment scan took %v (> %v, non-linear regression)", stress.name, elapsed, testutil.LinearBudget(10*time.Second))
 			}
 		}
 
@@ -3214,8 +3215,8 @@ func TestValidateRound2SecurityAndRegressionFixes(t *testing.T) {
 		} {
 			start := time.Now()
 			tc.fn()
-			if elapsed := time.Since(start); elapsed > 10*time.Second {
-				t.Errorf("%s took %v (> 10s, non-linear regression)", tc.name, elapsed)
+			if elapsed := time.Since(start); elapsed > testutil.LinearBudget(10*time.Second) {
+				t.Errorf("%s took %v (> %v, non-linear regression)", tc.name, elapsed, testutil.LinearBudget(10*time.Second))
 			}
 		}
 	})
