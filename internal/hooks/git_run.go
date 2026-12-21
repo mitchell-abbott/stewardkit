@@ -132,11 +132,42 @@ func branchNamesEqual(a, b string, caseInsensitive bool) bool {
 	return a == b
 }
 
-func bareBranchNameFromRef(ref string) string {
-	if b, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
+func cutRefPrefix(ref, prefix string, caseInsensitive bool) (string, bool) {
+	if !caseInsensitive {
+		return strings.CutPrefix(ref, prefix)
+	}
+	if len(ref) < len(prefix) {
+		return ref, false
+	}
+	for i := 0; i < len(prefix); i++ {
+		a, b := ref[i], prefix[i]
+		if a >= 'A' && a <= 'Z' {
+			a += 'a' - 'A'
+		}
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if a != b {
+			return ref, false
+		}
+	}
+	return ref[len(prefix):], true
+}
+
+func hasRefPrefix(ref, prefix string, caseInsensitive bool) bool {
+	_, ok := cutRefPrefix(ref, prefix, caseInsensitive)
+	return ok
+}
+
+func isPrePushBranchUpdate(u prePushUpdate, caseInsensitive bool) bool {
+	return hasRefPrefix(u.RemoteRef, "refs/heads/", caseInsensitive) && u.LocalSHA != "" && !isZeroOID(u.LocalSHA)
+}
+
+func bareBranchNameFromRef(ref string, caseInsensitive bool) string {
+	if b, ok := cutRefPrefix(ref, "refs/heads/", caseInsensitive); ok {
 		return b
 	}
-	if rem, ok := strings.CutPrefix(ref, "refs/remotes/"); ok {
+	if rem, ok := cutRefPrefix(ref, "refs/remotes/", caseInsensitive); ok {
 		if _, b, hasSlash := strings.Cut(rem, "/"); hasSlash {
 			return b
 		}
@@ -760,12 +791,12 @@ func parsePrePushStdin(stdin io.Reader) ([]prePushUpdate, error) {
 	return updates, nil
 }
 
-func normalizePreCommitBranchRef(raw string) string {
+func normalizePreCommitBranchRef(raw string, caseInsensitive bool) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	if strings.HasPrefix(s, "refs/") {
+	if hasRefPrefix(s, "refs/", caseInsensitive) {
 		return s
 	}
 	return "refs/heads/" + s
@@ -796,7 +827,7 @@ func resolvePreCommitOID(ctx context.Context, gitTop, raw, envName string) (stri
 func resolvePrePushUpdates(
 	ctx context.Context,
 	gitTop string,
-	hasHead bool,
+	caseInsensitive, hasHead bool,
 	headSHA string,
 	stdin io.Reader,
 	opts GitHookOptions,
@@ -835,9 +866,9 @@ func resolvePrePushUpdates(
 			}
 		}
 
-		remoteRef := normalizePreCommitBranchRef(remoteBranch)
+		remoteRef := normalizePreCommitBranchRef(remoteBranch, caseInsensitive)
 		if remoteRef == "" {
-			remoteRef = normalizePreCommitBranchRef(localBranch)
+			remoteRef = normalizePreCommitBranchRef(localBranch, caseInsensitive)
 		}
 		if remoteRef == "" {
 			if branch := currentBranchOrUnborn(ctx, gitTop); branch != "" {
@@ -847,7 +878,7 @@ func resolvePrePushUpdates(
 			}
 		}
 
-		localRef := normalizePreCommitBranchRef(localBranch)
+		localRef := normalizePreCommitBranchRef(localBranch, caseInsensitive)
 		if localRef == "" {
 			localRef = remoteRef
 		}
@@ -976,9 +1007,9 @@ func isSelfReferentialPrePushBase(normalizedBase, rawBase string, u prePushUpdat
 	if normalizedBase == "" && rawBase == "" {
 		return false
 	}
-	localBare := bareBranchNameFromRef(u.LocalRef)
-	remoteBare := bareBranchNameFromRef(u.RemoteRef)
-	rawBare := bareBranchNameFromRef(rawBase)
+	localBare := bareBranchNameFromRef(u.LocalRef, caseInsensitive)
+	remoteBare := bareBranchNameFromRef(u.RemoteRef, caseInsensitive)
+	rawBare := bareBranchNameFromRef(rawBase, caseInsensitive)
 	for _, base := range []string{normalizedBase, rawBare} {
 		if branchNamesEqual(base, localBare, caseInsensitive) || branchNamesEqual(base, remoteBare, caseInsensitive) {
 			return true
@@ -1006,7 +1037,7 @@ func checkPrePushSweepReceipt(
 
 	var branchUpdates []prePushUpdate
 	for _, u := range updates {
-		if strings.HasPrefix(u.RemoteRef, "refs/heads/") && u.LocalSHA != "" && !isZeroOID(u.LocalSHA) {
+		if isPrePushBranchUpdate(u, caseInsensitive) {
 			branchUpdates = append(branchUpdates, u)
 		}
 	}
@@ -1122,7 +1153,7 @@ func runPrePushHook(
 	stdin io.Reader,
 	opts GitHookOptions,
 ) ([]checks.CheckResult, error) {
-	updates, err := resolvePrePushUpdates(ctx, gitTop, hasHead, headSHA, stdin, opts)
+	updates, err := resolvePrePushUpdates(ctx, gitTop, caseInsensitive, hasHead, headSHA, stdin, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -1133,7 +1164,7 @@ func runPrePushHook(
 	selfRefPush := false
 	if explicitBaseSet {
 		for _, u := range updates {
-			if strings.HasPrefix(u.RemoteRef, "refs/heads/") && u.LocalSHA != "" && !isZeroOID(u.LocalSHA) &&
+			if isPrePushBranchUpdate(u, caseInsensitive) &&
 				isSelfReferentialPrePushBase(normalizedBase, diffBase, u, caseInsensitive) {
 				selfRefPush = true
 				break

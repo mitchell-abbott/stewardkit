@@ -3903,6 +3903,23 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			{"B3 HOME=/tmp eval if-false isolation", "HOME=/tmp eval 'if false; then HOME=/other; fi'; git add ~/.env", "blocked_staged_globs"},
 			{"B3 env eval HOME=/tmp child wrapper isolation", "env eval 'HOME=/tmp'; git add ~/.env", "blocked_staged_globs"},
 			{"B3b HOME=/tmp eval sh -c HOME=/other isolation", `HOME=/tmp eval 'sh -c "HOME=/other"'; git add ~/.env`, "blocked_staged_globs"},
+			{"R2-2 local at top-level non-assigning", "local HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R2-2 declare -p non-assigning", "declare -p HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R2-2 declare -f non-assigning", "declare -f HOME=/tmp; stewardkit sweep-prep --out ~/.git/hooks/pre-push", "git_hook_bypass"},
+			{"R2-2 command export -p non-assigning", "command export -p HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R2-2 readonly -p non-assigning", "readonly -p HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R2-2 typeset -F non-assigning", "typeset -F HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R2-2 readonly HOME prevents clobber", "readonly HOME; HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R2-2 declare -r HOME prevents clobber", "declare -r HOME; HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R2-2 eval readonly HOME prevents clobber", "eval 'readonly HOME'; HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R2-2 declare -i HOME non-clobber join", "declare -i HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R2-2 Gap2 export -z non-clobber", "export -z HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R2-2 Gap2 export -x non-clobber", "export -x HOME=/tmp; stewardkit sweep-prep --out ~/.git/hooks/pre-push", "git_hook_bypass"},
+			{"R2-2 Gap2 export +x non-clobber", "export +x HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R2-2 Gap2 declare +r non-clobber", "declare +r HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R2-2 Gap2 declare --bad non-clobber", "declare --bad HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R2-2 Gap2 readonly -z non-clobber", "readonly -z HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R2-2 Gap2 child sh -c resets funcDepth for local", `f() { sh -c 'local HOME=/tmp; git add ~/.env'; }; f`, "blocked_staged_globs"},
 		} {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 				Cwd:       outside,
@@ -4029,6 +4046,90 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 				fmt.Sprintf(`HOME=/tmp eval 'sh -c "HOME=/other"; HOME=%s'; git add ~/.env`, repoSlash),
 				"blocked_staged_globs",
 			},
+			{
+				"R2-1 false || HOME=<repo> && sweep-prep --out ~/.git/hooks/pre-push",
+				"backend",
+				fmt.Sprintf(`false || HOME=%s && stewardkit sweep-prep --out ~/.git/hooks/pre-push`, repoSlash),
+				"git_hook_bypass",
+			},
+			{
+				"R2-1 if true; then HOME=<repo>; fi; sweep-prep --out ~/.git/hooks/pre-push",
+				"backend",
+				fmt.Sprintf(`if true; then HOME=%s; fi; stewardkit sweep-prep --out ~/.git/hooks/pre-push`, repoSlash),
+				"git_hook_bypass",
+			},
+			{
+				"R2-1 if false; elif true; then HOME=<repo>; fi; git add ~/.env",
+				"backend",
+				fmt.Sprintf(`if false; then true; elif true; then HOME=%s; fi; git add ~/.env`, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"R2-1 true && HOME=<repo>; sweep-prep --out ~/docs/intent.md",
+				"backend",
+				fmt.Sprintf(`true && HOME=%s; stewardkit sweep-prep --out ~/docs/intent.md`, repoSlash),
+				"protected_files",
+			},
+			{
+				"R2-1 false || export HOME=<repo> && git add ~/.env",
+				"backend",
+				fmt.Sprintf(`false || export HOME=%s && git add ~/.env`, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"R2-1 for loop body export HOME=<repo>; git add ~/.env",
+				"backend",
+				fmt.Sprintf(`for _ in 1; do export HOME=%s; done; git add ~/.env`, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"R2-1 for HOME in <repo>; do git add ~/.env; done",
+				"backend",
+				fmt.Sprintf(`for HOME in %s; do git add ~/.env; done`, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"R2-1 case arm export HOME=<repo>; git add ~/.env",
+				"backend",
+				fmt.Sprintf(`case x in x) export HOME=%s ;; esac; git add ~/.env`, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"R2-1 while loop body export HOME=<repo>; git add ~/.env",
+				"backend",
+				fmt.Sprintf(`while true; do export HOME=%s; break; done; git add ~/.env`, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"R2-1 true && export HERMES_HOME=<repo>/docs; harness install --user --harness hermes",
+				"",
+				fmt.Sprintf(`true && export HERMES_HOME=%s/docs; stewardkit hooks harness install --user --harness hermes`, repoSlash),
+				"hard_ban_1_lead_edit",
+			},
+			{
+				"R2-1 HOME=/tmp eval if true HOME=<repo>; git add ~/.env",
+				"backend",
+				fmt.Sprintf(`HOME=/tmp eval 'if true; then HOME=%s; fi'; git add ~/.env`, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"R2-1 Gap1 for loop back-edge sweep-prep --out ~/.git/hooks/pre-push",
+				"backend",
+				fmt.Sprintf(`for _ in 1 2; do stewardkit sweep-prep --out ~/.git/hooks/pre-push; HOME=%s; done`, repoSlash),
+				"git_hook_bypass",
+			},
+			{
+				"R2-1 Gap1 while loop body back-edge git add ~/.env",
+				"backend",
+				fmt.Sprintf(`while true; do git add ~/.env; HOME=%s; done`, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"R2-1 Gap1 while loop cond back-edge sweep-prep --out ~/.git/hooks/pre-push",
+				"backend",
+				fmt.Sprintf(`while stewardkit sweep-prep --out ~/.git/hooks/pre-push; do HOME=%s; done`, repoSlash),
+				"git_hook_bypass",
+			},
 		} {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 				Cwd:       outside,
@@ -4068,6 +4169,19 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			Env:     env,
 		}); err != nil {
 			t.Fatalf("GrantAllowOnce(C6): %v", err)
+		}
+
+		// R2-1 branching cap: > 4 conditional HOME candidates MUST fail closed with shell_parse_limit even with allow-once --action all.
+		decBranchCap, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       outside,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{
+				"command": `if a; then HOME=/d1; elif b; then HOME=/d2; elif c; then HOME=/d3; elif d; then HOME=/d4; elif e; then HOME=/d5; fi; git status`,
+			},
+		}), outHomeOpts)
+		if err != nil || decBranchCap.Decision != GuardDecisionDeny || decBranchCap.Rule != "shell_parse_limit" {
+			t.Errorf("R2-1 >4 conditional HOME candidates = (%+v, %v), want deny/shell_parse_limit", decBranchCap, err)
 		}
 		hugeRelHome := strings.Repeat("a/", 33000) // ~66 KiB relative HOME
 		hugeAbsHome := "/" + hugeRelHome           // ~66 KiB absolute HOME

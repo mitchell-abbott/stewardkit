@@ -509,6 +509,104 @@ func TestHooksGitRunHardeningRegressions(t *testing.T) {
 			t.Errorf("pre-push default_branch_push to feat/ok = %+v, want PASS", c)
 		}
 	})
+
+	t.Run("PRE130C_R2_3_IgnorecaseRefPrefixPrePushGuards", func(t *testing.T) {
+		t.Parallel()
+		repo, home, baseEnv := initTestGitRepo(t, minimalProjectTOML)
+		runGit := func(args ...string) string {
+			t.Helper()
+			res, err := gitutil.RunGit(ctx, repo, args...)
+			if err != nil {
+				t.Fatalf("git %v: %v (stderr: %s)", args, err, res.Stderr)
+			}
+			return strings.TrimSpace(res.Stdout)
+		}
+
+		runGit("config", "core.ignorecase", "true")
+		runGit("checkout", "-b", "release/next")
+		baseSHA := runGit("rev-parse", "HEAD")
+		runGit("checkout", "-b", "feat/unswept")
+		if err := os.WriteFile(filepath.Join(repo, "unswept.go"), []byte("package app\n\nfunc Unswept() int { return 1 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "unswept.go")
+		runGit("commit", "-m", "unswept feature commit")
+		headSHA := runGit("rev-parse", "HEAD")
+		zeroOID := strings.Repeat("0", 40)
+
+		// 1. Pushing refs/HEADS/feat/unswept under core.ignorecase=true MUST fail sweep_receipt (Hard Ban #2).
+		unsweptStdin := strings.NewReader("refs/heads/feat/unswept " + headSHA + " refs/HEADS/feat/unswept " + zeroOID + "\n")
+		resUnswept, err := RunGitHook(ctx, repo, "pre-push", nil, unsweptStdin, GitHookOptions{
+			HomeDir: home,
+			Env:     baseEnv,
+		})
+		if err != nil {
+			t.Fatalf("RunGitHook(pre-push refs/HEADS/feat/unswept): %v", err)
+		}
+		if resUnswept.OK || !resUnswept.Blocked {
+			t.Errorf("pre-push refs/HEADS/feat/unswept = %+v, want blocked", resUnswept)
+		}
+		if c := findHookCheck(t, resUnswept.Checks, "sweep_receipt"); c.Status != checks.StatusFail {
+			t.Errorf("sweep_receipt for refs/HEADS/feat/unswept = %+v, want FAIL", c)
+		}
+
+		// 2. Pushing refs/HEADS/release/next when STEWARDKIT_BASE_REF=release/next under core.ignorecase=true
+		// MUST trigger self-referential base protection on BOTH sweep_receipt and check_bar.
+		envBase := make(map[string]string, len(baseEnv)+1)
+		for k, v := range baseEnv {
+			envBase[k] = v
+		}
+		envBase["STEWARDKIT_BASE_REF"] = "release/next"
+		selfRefStdin := strings.NewReader("refs/heads/release/next " + baseSHA + " refs/HEADS/release/next " + zeroOID + "\n")
+		resSelfRef, err := RunGitHook(ctx, repo, "pre-push", nil, selfRefStdin, GitHookOptions{
+			HomeDir: home,
+			Env:     envBase,
+		})
+		if err != nil {
+			t.Fatalf("RunGitHook(pre-push self-ref refs/HEADS/release/next): %v", err)
+		}
+		if resSelfRef.OK || !resSelfRef.Blocked {
+			t.Errorf("pre-push self-ref refs/HEADS/release/next = %+v, want blocked", resSelfRef)
+		}
+		if c := findHookCheck(t, resSelfRef.Checks, "check_bar"); c.Status != checks.StatusFail || !strings.Contains(c.Detail, "cannot match pushed branch ref") {
+			t.Errorf("check_bar for self-ref refs/HEADS/release/next = %+v, want FAIL cannot match pushed branch ref", c)
+		}
+		if c := findHookCheck(t, resSelfRef.Checks, "sweep_receipt"); c.Status != checks.StatusFail || !strings.Contains(c.Detail, "cannot match pushed branch ref") {
+			t.Errorf("sweep_receipt for self-ref refs/HEADS/release/next = %+v, want FAIL cannot match pushed branch ref", c)
+		}
+
+		// Direct check: refs/REMOTES/origin/release/next base ref vs refs/HEADS/release/next push triggers self-ref when caseInsensitive=true.
+		if !isSelfReferentialPrePushBase("", "refs/REMOTES/origin/release/next", prePushUpdate{
+			LocalRef:  "refs/HEADS/release/next",
+			LocalSHA:  baseSHA,
+			RemoteRef: "refs/HEADS/release/next",
+			RemoteSHA: zeroOID,
+		}, true) {
+			t.Errorf("isSelfReferentialPrePushBase(refs/REMOTES/origin/release/next vs refs/HEADS/release/next, icase=true) = false, want true")
+		}
+
+		// 3. PRE_COMMIT_REMOTE_BRANCH=REFS/HEADS/main under core.ignorecase=true MUST NOT rewrite to
+		// refs/heads/REFS/HEADS/main and MUST fail default_branch_push.
+		envPCMain := make(map[string]string, len(baseEnv)+2)
+		for k, v := range baseEnv {
+			envPCMain[k] = v
+		}
+		envPCMain["PRE_COMMIT_REMOTE_BRANCH"] = "REFS/HEADS/main"
+		envPCMain["PRE_COMMIT_TO_REF"] = headSHA
+		resPCMain, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(""), GitHookOptions{
+			HomeDir: home,
+			Env:     envPCMain,
+		})
+		if err != nil {
+			t.Fatalf("RunGitHook(pre-push PRE_COMMIT_REMOTE_BRANCH=REFS/HEADS/main): %v", err)
+		}
+		if resPCMain.OK || !resPCMain.Blocked {
+			t.Errorf("pre-push PRE_COMMIT_REMOTE_BRANCH=REFS/HEADS/main = %+v, want blocked", resPCMain)
+		}
+		if c := findHookCheck(t, resPCMain.Checks, "default_branch_push"); c.Status != checks.StatusFail {
+			t.Errorf("default_branch_push for PRE_COMMIT_REMOTE_BRANCH=REFS/HEADS/main = %+v, want FAIL", c)
+		}
+	})
 }
 
 func stampCleanFeatureReceiptForBase(

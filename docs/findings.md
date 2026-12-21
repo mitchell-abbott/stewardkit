@@ -31,6 +31,10 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R1-7` | Keep | Bar #1 (Medium) | Closed | internal/hooks/guard.go — bounded filterStewardkitPathEnvVars eliminating quadratic hop env rescanning. |
 | `PRE130C-R1-8` | Keep | Tier 2 Simplification (Low) | Closed | internal/sweepreceipt/receipt_test.go — table-driven consolidation of duplicate deny-and-purge blocks (SIMP-1). |
 | `PRE130C-R1-9` | Keep | Tier 2 Simplification (Low) | Closed | internal/delivery/workflow_test.go — extracted assertCheckpointBlockedBySecret helper (SIMP-2). |
+| `PRE130C-R2-1` | Keep | Bar #3 (High) | Closed | internal/hooks/guard.go — bounded candidate-set path-env join across current-shell conditionals (if/case/for/while/&&/\|\|) + conservative tri-state eval write merge + bounded multi-candidate consumers, preserving dead-branch isolation while closing live-branch erasure. |
+| `PRE130C-R2-2` | Keep | Bar #3 (Medium) | Closed | internal/hooks/guard.go — unified applyDeclBuiltinPathEnv ignoring top-level local, non-assigning -p/-f/-F decls, and tracking readonly/-r and non-clobber flags (-i/-n/-a/-A). |
+| `PRE130C-R2-3` | Keep | Bar #3 (Low) | Closed | internal/hooks/git_run.go — case-insensitive refs/heads/, refs/remotes/, and refs/ prefix handling (cutRefPrefix/hasRefPrefix/isPrePushBranchUpdate) across all pre-push siblings under core.ignorecase=true. |
+| `PRE130C-R2-4` | Keep | Tier 2 Simplification (Low) | Closed | internal/hooks/guard.go — consolidated duplicate path-env scanning into single zero-allocation forEachStewardkitPathEnv primitive (R2-SIMP-1). |
 
 ## Completed Branches
 
