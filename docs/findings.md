@@ -40,6 +40,8 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R3-3` | Keep | Bar #1 (High) | Closed | internal/hooks/guard.go — memoized guardPathBudget.joinCached, skipTargets short-circuit, and map[string]struct{} dedup inside classifyStewardkitCommand. |
 | `PRE130C-R3-4` | Keep | Bar #3 (High) | Closed | internal/hooks/guard.go — eliminated all fail-open path-env clobbering vectors (command -v/-V, path/case aliases, noglob,/usr/bin/time, cross-shell declare/typeset/builtin, failing redirections) via strictly monotonic observedPathEnv. |
 | `PRE130C-R3-5` | Keep | Bar #3 (High) | Closed | internal/hooks/guard.go — eliminated break/continue/return dead-tail clobbering, FuncDecl/lastpipe scope drops, and POSIX special-builtin prefix drops via command-wide monotonic observedPathEnv. |
+| `PRE130C-R4-1` | Keep | Bar #3 (High) | Closed | internal/hooks/guard.go, internal/fsutil/safe_out.go — strict fail-closed hasChdir (shell_parse_limit before allow-once) for cd/pushd/popd, env -C/--chdir, and sudo -D/--chdir/-R/--chroot combined with path-sensitive git add/stewardkit write commands, plus .git path-segment refusal in WriteFileSafelyForRepo. |
+| `PRE130C-R4-2` | Keep | Bar #1 (High) | Closed | internal/hooks/guard.go, internal/hooks/git_run.go — deduplicated insideRepoPaths/unresolvableTargets on targetCache hits (seenInside/seenUnres + cached redactedTarget) and pre-normalized/lowercased protected patterns once in matchProtectedFiles (PERF-R4-1). |
 
 ## Completed Branches
 

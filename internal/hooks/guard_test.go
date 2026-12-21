@@ -4460,6 +4460,144 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 		if elapsed := time.Since(startR33); elapsed > guardLinearBudget {
 			t.Errorf("R3-3 took %s > %v", elapsed, guardLinearBudget)
 		}
+
+		// PRE130C-R4-1: Strict fail-closed chdir + path-sensitive git/stewardkit commands deny with shell_parse_limit even with allow-once --action all.
+		for _, tc := range []struct {
+			name string
+			cwd  string
+			cmd  string
+		}{
+			{"R4-1 env -C .git/hooks sweep-prep", repo, "env -C .git/hooks stewardkit sweep-prep --out pre-push"},
+			{"R4-1 env --chdir=docs sweep-prep", repo, "env --chdir=docs stewardkit sweep-prep --out intent.md"},
+			{"R4-1 env -S -C secrets git add", repo, "env -S '-C secrets git add api.txt'"},
+			{"R4-1 sudo -D secrets git add", repo, "sudo -D secrets git add api.txt"},
+			{"R4-1 sudo -R /tmp sweep-prep", repo, "sudo -R /tmp stewardkit sweep-prep --out intent.md"},
+			{"R4-1 sudo --chd=docs sweep-prep", repo, "sudo --chd=docs stewardkit sweep-prep --out intent.md"},
+			{"R4-1 sudo --chd docs sweep-prep", repo, "sudo --chd docs stewardkit sweep-prep --out intent.md"},
+			{"R4-1 sudo --chr=/tmp sweep-prep", repo, "sudo --chr=/tmp stewardkit sweep-prep --out intent.md"},
+			{"R4-1 cd .git/hooks && sweep-prep", repo, "cd .git/hooks && stewardkit sweep-prep --out pre-push"},
+			{"R4-1 chdir docs && sweep-prep", repo, "chdir docs && stewardkit sweep-prep --out intent.md"},
+			{"R4-1 pushd docs && harness install", repo, "pushd docs && stewardkit hooks harness install --harness claude --settings intent.md"},
+			{"R4-1 cd secrets && git add", repo, "cd secrets && git add api.txt"},
+			{"R4-1 popd && git stage", repo, "popd && git stage api.txt"},
+			{"R4-1 cd <repo> && sweep-prep from outside cwd", outside, fmt.Sprintf("cd %s && stewardkit sweep-prep --out docs/intent.md", repoSlash)},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       tc.cwd,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), outHomeOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
+				t.Errorf("%s = (%+v, %v), want deny/shell_parse_limit", tc.name, dec, err)
+			}
+		}
+
+		// PRE130C-R4-1 explicit allow-once --action all non-bypassability & non-consumption proof.
+		r41Tok, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+			Action:  sweepreceipt.AllowActionAll,
+			Reason:  "R4-1 non-bypassable chdir allow-once proof",
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil || r41Tok == nil || !r41Tok.Granted || r41Tok.TokenPath == "" {
+			t.Fatalf("GrantAllowOnce(R4-1): res=%+v err=%v", r41Tok, err)
+		}
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       repo,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": "cd docs && stewardkit sweep-prep --out intent.md"},
+		}), outHomeOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
+			t.Errorf("R4-1 allow-once --action all must not bypass cd + sweep-prep: got (%+v, %v), want deny/shell_parse_limit", dec, err)
+		}
+		if _, statErr := os.Stat(r41Tok.TokenPath); statErr != nil {
+			t.Errorf("R4-1 shell_parse_limit must not consume allow_once.json (statErr=%v)", statErr)
+		}
+
+		// PRE130C-R4-1 allow cases: chdir with non-path-sensitive commands remains allowed (zero UX regression).
+		for _, tc := range []struct {
+			name string
+			cmd  string
+		}{
+			{"R4-1 allow cd subdir && go test", "cd subdir && go test ./..."},
+			{"R4-1 allow cd subdir && git status", "cd subdir && git status"},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), outHomeOpts)
+			if err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("%s = (%+v, %v), want allow", tc.name, dec, err)
+			}
+		}
+
+		// PERF-R4-1(a): Deduplicated insideRepoPaths on targetCache hits stays linear with 66KiB HOME inside repo + 20 ~/ XDG_* + 256 skills cache clear.
+		deepRepoHome := filepath.ToSlash(filepath.Join(repo, strings.Repeat("d/", 33000)))
+		var perfR41a strings.Builder
+		fmt.Fprintf(&perfR41a, "HOME=%s; ", deepRepoHome)
+		for _, k := range []string{"XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA"} {
+			for i := 0; i < 4; i++ {
+				fmt.Fprintf(&perfR41a, "%s=~/%s_%d; ", k, k, i)
+			}
+		}
+		for i := 0; i < 256; i++ {
+			perfR41a.WriteString("stewardkit skills cache clear; ")
+		}
+		startR41a := time.Now()
+		_, errR41a := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       repo,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": perfR41a.String()},
+		}), outHomeOpts)
+		if errR41a != nil {
+			t.Errorf("PERF-R4-1(a) unexpected err: %v", errR41a)
+		}
+		if elapsed := time.Since(startR41a); elapsed > guardLinearBudget {
+			t.Errorf("PERF-R4-1(a) took %s > %v", elapsed, guardLinearBudget)
+		}
+
+		// PERF-R4-1(b): Deduplicated unresolvableTargets on targetCache hits stays linear and strictly bounds dec.Reason (no 256x duplication).
+		if runtime.GOOS != "windows" {
+			loopA := filepath.Join(outside, "r41_loop_a")
+			loopB := filepath.Join(outside, "r41_loop_b")
+			if err := os.Symlink(loopB, loopA); err != nil {
+				t.Fatalf("symlink loopA -> loopB: %v", err)
+			}
+			if err := os.Symlink(loopA, loopB); err != nil {
+				t.Fatalf("symlink loopB -> loopA: %v", err)
+			}
+			var perfR41b strings.Builder
+			fmt.Fprintf(&perfR41b, "HOME=%s; ", filepath.ToSlash(loopA))
+			for _, k := range []string{"XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA"} {
+				for i := 0; i < 4; i++ {
+					fmt.Fprintf(&perfR41b, "%s=~/%s_%d; ", k, k, i)
+				}
+			}
+			for i := 0; i < 256; i++ {
+				perfR41b.WriteString("stewardkit skills cache clear; ")
+			}
+			startR41b := time.Now()
+			decR41b, errR41b := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": perfR41b.String()},
+			}), outHomeOpts)
+			if errR41b != nil || decR41b.Decision != GuardDecisionDeny || decR41b.Rule != "invalid_target_path" {
+				t.Errorf("PERF-R4-1(b) unresolvable 256x skills cache clear = (%+v, %v), want deny/invalid_target_path", decR41b, errR41b)
+			}
+			if len(decR41b.Reason) > 4096 {
+				t.Errorf("PERF-R4-1(b) dec.Reason length = %d (> 4096), expected deduplicated unresolvableTargets without 256x duplication", len(decR41b.Reason))
+			}
+			if elapsed := time.Since(startR41b); elapsed > guardLinearBudget {
+				t.Errorf("PERF-R4-1(b) took %s > %v", elapsed, guardLinearBudget)
+			}
+		}
 	})
 }
 

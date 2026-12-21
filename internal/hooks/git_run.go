@@ -246,21 +246,27 @@ func normalizeConfigRelPath(raw string, platform string) string {
 	return strings.Trim(s, "/")
 }
 
-func pathMatchesProtectedEntry(relPath, protectedEntry string, caseInsensitive bool, platform string) bool {
-	pat := normalizeConfigRelPath(protectedEntry, platform)
-	if pat == "" {
-		return false
-	}
+func normalizeCandidateRelPath(relPath string, caseInsensitive bool) string {
 	cand := relPath
 	for strings.HasPrefix(cand, "./") {
 		cand = cand[2:]
 	}
 	cand = strings.TrimRight(cand, "/")
 	if caseInsensitive {
-		candLower := strings.ToLower(cand)
-		patLower := strings.ToLower(pat)
-		return candLower == patLower || strings.HasPrefix(candLower, patLower+"/")
+		return strings.ToLower(cand)
 	}
+	return cand
+}
+
+func pathMatchesProtectedEntry(relPath, protectedEntry string, caseInsensitive bool, platform string) bool {
+	pat := normalizeConfigRelPath(protectedEntry, platform)
+	if pat == "" {
+		return false
+	}
+	if caseInsensitive {
+		pat = strings.ToLower(pat)
+	}
+	cand := normalizeCandidateRelPath(relPath, caseInsensitive)
 	return cand == pat || strings.HasPrefix(cand, pat+"/")
 }
 
@@ -268,15 +274,41 @@ func matchProtectedFiles(paths []string, protected []string, caseInsensitive boo
 	if len(paths) == 0 || len(protected) == 0 {
 		return nil
 	}
+	type normProtected struct {
+		exact  string
+		prefix string
+	}
+	normProt := make([]normProtected, 0, len(protected))
+	seenProt := make(map[string]bool, len(protected))
+	for _, prot := range protected {
+		pat := normalizeConfigRelPath(prot, platform)
+		if pat == "" {
+			continue
+		}
+		if caseInsensitive {
+			pat = strings.ToLower(pat)
+		}
+		if seenProt[pat] {
+			continue
+		}
+		seenProt[pat] = true
+		normProt = append(normProt, normProtected{exact: pat, prefix: pat + "/"})
+	}
+	if len(normProt) == 0 {
+		return nil
+	}
+
 	var hits []string
-	seen := make(map[string]bool)
+	seenPath := make(map[string]bool, len(paths))
 	for _, p := range paths {
-		for _, prot := range protected {
-			if pathMatchesProtectedEntry(p, prot, caseInsensitive, platform) {
-				if !seen[p] {
-					seen[p] = true
-					hits = append(hits, p)
-				}
+		if seenPath[p] {
+			continue
+		}
+		seenPath[p] = true
+		cand := normalizeCandidateRelPath(p, caseInsensitive)
+		for _, np := range normProt {
+			if cand == np.exact || strings.HasPrefix(cand, np.prefix) {
+				hits = append(hits, p)
 				break
 			}
 		}

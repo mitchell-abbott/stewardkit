@@ -1986,6 +1986,7 @@ type shellParseState struct {
 	expandedBytes      int
 	nestedPayloadBytes int
 	posixTestCmd       bool
+	hasChdir           bool
 	observedPathEnv    map[string][]string
 	testCmdRepoArgs    []string
 	truncated          bool
@@ -2193,6 +2194,17 @@ func buildParsedShellCmd(bin string, envVars, args []string) parsedShellCmd {
 	return pc
 }
 
+func recordShellBuiltinSideEffects(bin string, args []string, st *shellParseState) {
+	switch {
+	case isDeclBuiltin(bin):
+		st.recordObservedPathEnvSlice(args)
+	case bin == "unset":
+		st.recordObservedUnsetArgs(args)
+	case bin == "cd" || bin == "chdir" || bin == "pushd" || bin == "popd":
+		st.hasChdir = true
+	}
+}
+
 func emitCallTokens(vals, prefixEnv []string, depth int, dialect shellDialect, st *shellParseState) {
 	if st.truncated {
 		return
@@ -2212,11 +2224,7 @@ func emitCallTokens(vals, prefixEnv []string, depth int, dialect shellDialect, s
 		}
 		return
 	}
-	if isDeclBuiltin(bin) {
-		st.recordObservedPathEnvSlice(args)
-	} else if bin == "unset" {
-		st.recordObservedUnsetArgs(args)
-	}
+	recordShellBuiltinSideEffects(bin, args, st)
 	if payloads := extractNestedCommandPayloads(bin, args, dialect, st); len(payloads) > 0 {
 		parseNestedPayloads(payloads, depth, st)
 	}
@@ -2356,10 +2364,24 @@ func extractShellCommands(cmd string, depth int, dialect shellDialect, st *shell
 	parseShellCommandBody(cmd, depth, dialect, st)
 }
 
-func parseGuardShellCommandsWithPlatform(cmdStr, platform string) (cmds []parsedShellCmd, observedPathEnv map[string][]string, truncated bool, truncateReason string) {
+type parsedGuardShell struct {
+	cmds            []parsedShellCmd
+	observedPathEnv map[string][]string
+	hasChdir        bool
+	truncated       bool
+	truncateReason  string
+}
+
+func parseGuardShellCommandsWithPlatform(cmdStr, platform string) parsedGuardShell {
 	st := shellParseState{posixTestCmd: !isWinPlatform(platform)}
 	extractShellCommands(cmdStr, 0, shellDialectPOSIX, &st)
-	return st.out, st.observedPathEnv, st.truncated, st.truncateReason
+	return parsedGuardShell{
+		cmds:            st.out,
+		observedPathEnv: st.observedPathEnv,
+		hasChdir:        st.hasChdir,
+		truncated:       st.truncated,
+		truncateReason:  st.truncateReason,
+	}
 }
 
 // scanShortFlagCluster scans a POSIX short-flag cluster (e.g., `-anm`, `-uo`,
@@ -2717,9 +2739,29 @@ func spliceEnvSplitTokens(tokens []string, nextIdx int, payload string, st *shel
 	return out, true
 }
 
-func stepNonEnvWrapperFlag(spec wrapperFlagSpec, tokens []string, i int) int {
+func isSudoChdirFlag(tok string) (hit, consumesNext bool) {
+	if long, ok := strings.CutPrefix(tok, "--"); ok {
+		name, _, hasEq := strings.Cut(long, "=")
+		if len(name) >= 3 && (strings.HasPrefix("chdir", name) || strings.HasPrefix("chroot", name)) {
+			return true, !hasEq
+		}
+		return false, false
+	}
+	return scanShortFlagCluster(tok, wrapperFlagSpecs["sudo"].shortValueFlags, "DR")
+}
+
+func stepNonEnvWrapperFlag(base string, spec wrapperFlagSpec, tokens []string, i int, st *shellParseState) int {
 	tok := tokens[i]
 	i++
+	if base == "sudo" {
+		if hit, consumesNext := isSudoChdirFlag(tok); hit {
+			st.hasChdir = true
+			if consumesNext && i < len(tokens) {
+				return i + 1
+			}
+			return i
+		}
+	}
 	if spec.longFlagsWithArg[tok] {
 		if i < len(tokens) {
 			return i + 1
@@ -2744,6 +2786,10 @@ func recordEnvLongFlagUnsets(tokens []string, idx int, long string, st *shellPar
 	}
 	if strings.HasPrefix("ignore-environment", name) {
 		recordEnvIgnoreUnsets(st)
+		return
+	}
+	if strings.HasPrefix("chdir", name) {
+		st.hasChdir = true
 		return
 	}
 	if !strings.HasPrefix("unset", name) {
@@ -2772,6 +2818,9 @@ func recordEnvFlagUnsets(tokens []string, idx int, st *shellParseState) {
 		switch flag[j] {
 		case 'i':
 			recordEnvIgnoreUnsets(st)
+		case 'C':
+			st.hasChdir = true
+			return
 		case 'u':
 			val := flag[j+1:]
 			if val == "" && idx+1 < len(tokens) {
@@ -2781,7 +2830,7 @@ func recordEnvFlagUnsets(tokens []string, idx int, st *shellParseState) {
 				st.recordObservedPathEnvKey(strings.ToUpper(val), "")
 			}
 			return
-		case 'C', 'S', 'P', 'a':
+		case 'S', 'P', 'a':
 			return
 		}
 	}
@@ -2810,7 +2859,7 @@ func consumeWrapperFlags(base string, tokens []string, st *shellParseState) ([]s
 			break
 		}
 		if base != "env" {
-			i = stepNonEnvWrapperFlag(spec, tokens, i)
+			i = stepNonEnvWrapperFlag(base, spec, tokens, i, st)
 			continue
 		}
 		recordEnvFlagUnsets(tokens, i, st)
@@ -5216,10 +5265,11 @@ type guardPathResolveKey struct {
 }
 
 type guardResolvedTarget struct {
-	rel          string
-	inside       bool
-	unresolvable bool
-	dotGit       bool
+	rel            string
+	inside         bool
+	unresolvable   bool
+	dotGit         bool
+	redactedTarget string
 }
 
 type classifyJoinKey struct {
@@ -5236,6 +5286,8 @@ type guardPathBudget struct {
 	workDirCache      map[string]string
 	targetCache       map[guardPathResolveKey]guardResolvedTarget
 	classifyJoinCache map[classifyJoinKey]string
+	seenInside        map[string]struct{}
+	seenUnres         map[string]struct{}
 }
 
 func newGuardPathBudget() *guardPathBudget {
@@ -5244,7 +5296,20 @@ func newGuardPathBudget() *guardPathBudget {
 		workDirCache:      make(map[string]string),
 		targetCache:       make(map[guardPathResolveKey]guardResolvedTarget),
 		classifyJoinCache: make(map[classifyJoinKey]string),
+		seenInside:        make(map[string]struct{}),
+		seenUnres:         make(map[string]struct{}),
 	}
+}
+
+func appendDedupBudgetSet(seen *map[string]struct{}, dst []string, val string) []string {
+	if *seen == nil {
+		*seen = make(map[string]struct{}, 8)
+	}
+	if _, dup := (*seen)[val]; dup {
+		return dst
+	}
+	(*seen)[val] = struct{}{}
+	return append(dst, val)
 }
 
 func (b *guardPathBudget) charge(delta int) bool {
@@ -5707,6 +5772,22 @@ func collectRequiredAllowOnceActions(
 	return required
 }
 
+func resolveSinglePreToolUseTarget(
+	rawTarget, resolvedRoot, effectiveCwd, tildeHome, platform string,
+	gitRoots guardGitControlRoots,
+) guardResolvedTarget {
+	resolvedTarget, rel, inside, unresolvable := resolveTargetNormalizedPath(resolvedRoot, effectiveCwd, rawTarget, tildeHome, platform)
+	dotGit := inside && !unresolvable && isDotGitRelPath(rel)
+	if !dotGit && !unresolvable {
+		dotGit = targetHitsGitControlRoots(resolvedTarget, rawTarget, effectiveCwd, resolvedRoot, tildeHome, platform, gitRoots)
+	}
+	redacted := ""
+	if unresolvable {
+		redacted = prescreens.RedactSecretsInText(rawTarget)
+	}
+	return guardResolvedTarget{rel: rel, inside: inside, unresolvable: unresolvable, dotGit: dotGit, redactedTarget: redacted}
+}
+
 func resolvePreToolUseFileTargets(
 	targets []string,
 	resolvedRoot, effectiveCwd, tildeHome, platform string,
@@ -5724,22 +5805,17 @@ func resolvePreToolUseFileTargets(
 				limitExceeded = true
 				break
 			}
-			resolvedTarget, rel, inside, unresolvable := resolveTargetNormalizedPath(resolvedRoot, effectiveCwd, rawTarget, tildeHome, platform)
-			dotGit := inside && !unresolvable && isDotGitRelPath(rel)
-			if !dotGit && !unresolvable {
-				dotGit = targetHitsGitControlRoots(resolvedTarget, rawTarget, effectiveCwd, resolvedRoot, tildeHome, platform, gitRoots)
-			}
-			cached = guardResolvedTarget{rel: rel, inside: inside, unresolvable: unresolvable, dotGit: dotGit}
+			cached = resolveSinglePreToolUseTarget(rawTarget, resolvedRoot, effectiveCwd, tildeHome, platform, gitRoots)
 			budget.targetCache[key] = cached
 		}
 		if cached.dotGit {
 			dotGitHit = true
 		}
 		if cached.inside {
-			insideRepoPaths = append(insideRepoPaths, cached.rel)
+			insideRepoPaths = appendDedupBudgetSet(&budget.seenInside, insideRepoPaths, cached.rel)
 		}
 		if cached.unresolvable {
-			unresolvableTargets = append(unresolvableTargets, prescreens.RedactSecretsInText(rawTarget))
+			unresolvableTargets = appendDedupBudgetSet(&budget.seenUnres, unresolvableTargets, cached.redactedTarget)
 		}
 	}
 	return insideRepoPaths, unresolvableTargets, dotGitHit, limitExceeded
@@ -5896,41 +5972,44 @@ func evaluatePreToolUse(
 		}
 	}
 
-	var shellCmds []parsedShellCmd
-	var observedPathEnv map[string][]string
-	var shellTruncated bool
-	var shellTruncateReason string
+	var parsedShell parsedGuardShell
 	if isShell {
 		cmdStr, invalidReason := extractShellCommand(input.ToolInput)
 		if invalidReason != "" {
-			shellTruncated = true
-			shellTruncateReason = invalidReason
+			parsedShell.truncated = true
+			parsedShell.truncateReason = invalidReason
 		} else {
-			shellCmds, observedPathEnv, shellTruncated, shellTruncateReason = parseGuardShellCommandsWithPlatform(cmdStr, opts.Platform)
+			parsedShell = parseGuardShellCommandsWithPlatform(cmdStr, opts.Platform)
 		}
 	}
 
-	if dec := checkPreToolUseShellHardBans(shellCmds, observedPathEnv, resolvedRoot, effectiveCwd, cfg, event, opts, budget); dec != nil {
+	if dec := checkPreToolUseShellHardBans(parsedShell.cmds, parsedShell.observedPathEnv, resolvedRoot, effectiveCwd, cfg, event, opts, budget); dec != nil {
 		return dec, nil
 	}
 
 	hasRepoWriteCmd := false
 	hasMutatingGit := false
 	hasMutatingGhPR := false
-	for _, sc := range shellCmds {
-		if sc.bin == "git" && isMutatingGitSubcommand(sc.gitSub, sc.gitArgs) {
-			hasMutatingGit = true
+	hasPathSensitiveCmd := false
+	for _, sc := range parsedShell.cmds {
+		if sc.bin == "git" {
+			if isGitAddSubcommand(sc.gitSub) {
+				hasPathSensitiveCmd = true
+			}
+			if isMutatingGitSubcommand(sc.gitSub, sc.gitArgs) {
+				hasMutatingGit = true
+			}
 		}
 		if sc.bin == "stewardkit" {
 			cmdCwds := []string{effectiveCwd}
 			if len(sc.testCmdRepoArgs) > 0 && !targetLimitExceeded {
 				var testLim bool
-				cmdCwds, testLim = budget.resolveTestCmdBaseDirs(resolvedRoot, effectiveCwd, sc.testCmdRepoArgs, opts, observedPathEnv)
+				cmdCwds, testLim = budget.resolveTestCmdBaseDirs(resolvedRoot, effectiveCwd, sc.testCmdRepoArgs, opts, parsedShell.observedPathEnv)
 				if testLim {
 					targetLimitExceeded = true
 				}
 			}
-			cls := classifyStewardkitCommand(sc, cfg, opts, observedPathEnv, budget, targetLimitExceeded)
+			cls := classifyStewardkitCommand(sc, cfg, opts, parsedShell.observedPathEnv, budget, targetLimitExceeded)
 			if cls.limitExceeded {
 				targetLimitExceeded = true
 			}
@@ -5939,6 +6018,9 @@ func evaluatePreToolUse(
 			}
 			if cls.repoWriting {
 				hasRepoWriteCmd = true
+			}
+			if cls.repoWriting || cls.mutatingGit || len(cls.writeTargets) > 0 || len(cls.conditionalTargets) > 0 {
+				hasPathSensitiveCmd = true
 			}
 			if (len(cls.writeTargets) > 0 || len(cls.conditionalTargets) > 0) && !targetLimitExceeded {
 				swInside, swUnres, dotGit, swLim := resolveStewardkitWriteTargets(sc, cls, resolvedRoot, cmdCwds, opts, gitRoots, budget)
@@ -5986,13 +6068,23 @@ func evaluatePreToolUse(
 
 	// Fail closed when shell parsing hit a resource cap (command count, AST node
 	// budget, nested shell recursion cap, static brace expansion cap, or path
-	// resolution cap), LangBash syntax parse error, raw NUL byte, or non-Bash
-	// dialect rejection BEFORE consuming any allow-once token so truncated or
-	// rejected commands neither burn tokens nor bypass hard bans via `--action all`.
-	if shellTruncated {
+	// resolution cap), LangBash syntax parse error, raw NUL byte, non-Bash
+	// dialect rejection, or working-directory change combined with a
+	// path-sensitive git/stewardkit command BEFORE consuming any allow-once token
+	// so truncated or rejected commands neither burn tokens nor bypass hard bans
+	// via `--action all`.
+	if parsedShell.hasChdir && hasPathSensitiveCmd {
+		return denyGuardDecision(
+			cfg.Mode,
+			event,
+			"shell_parse_limit",
+			"working-directory change (cd/pushd/popd/env -C/sudo -D) combined with path-sensitive git/stewardkit command cannot be safely verified statically; use 'git -C <dir>' or explicit target paths instead",
+		), nil
+	}
+	if parsedShell.truncated {
 		reason := "shell command exceeded StewardKit parser safety limits; split the command into smaller invocations"
-		if shellTruncateReason != "" {
-			reason = fmt.Sprintf("shell command exceeded StewardKit parser safety limits (%s); split the command into smaller invocations", shellTruncateReason)
+		if parsedShell.truncateReason != "" {
+			reason = fmt.Sprintf("shell command exceeded StewardKit parser safety limits (%s); split the command into smaller invocations", parsedShell.truncateReason)
 		}
 		return denyGuardDecision(cfg.Mode, event, "shell_parse_limit", reason), nil
 	}
