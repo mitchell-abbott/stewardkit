@@ -3553,6 +3553,121 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 			assertRedactedErr("LintNits(secret symlink monolithic candidate)", err)
 		}
 	})
+
+	t.Run("PRE130B_SEC11_LintNitsStagedOnlyAndIgnorecaseParity", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		repo := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(repo, "docs", "nits"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		runGit := func(args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_TERMINAL_PROMPT=0",
+				"GIT_AUTHOR_NAME=Test",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+		hashBlob := func(content string) string {
+			t.Helper()
+			f := filepath.Join(tmp, "nit_blob")
+			if err := os.WriteFile(f, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return runGit("hash-object", "-w", f)
+		}
+
+		runGit("init", "-b", "main")
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+		cleanNit := "# Code Nits\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| N1 | Open | `a.go:1` | Clean note |\n"
+		badNit := "# Code Nits\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| N1 | UnknownBogus | `a.go:1` | Bad status |\n"
+		if err := os.WriteFile(filepath.Join(repo, "docs", "nits", "code.md"), []byte(cleanNit), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", ".")
+		runGit("commit", "-m", "init")
+
+		// 4. Unstaged broken working-tree nit does NOT fail StagedOnly when staged copy is valid.
+		if err := os.WriteFile(filepath.Join(repo, "docs", "nits", "code.md"), []byte(badNit), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repCleanStaged, err := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home})
+		if err != nil || !repCleanStaged.OK {
+			t.Fatalf("StagedOnly with unstaged broken worktree = (%+v, %v), want OK=true", repCleanStaged, err)
+		}
+
+		// 3. Staged malformed/unknown-status docs/nits/code.md fails even when working tree is clean.
+		runGit("add", "docs/nits/code.md")
+		if err := os.WriteFile(filepath.Join(repo, "docs", "nits", "code.md"), []byte(cleanNit), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repBadStaged, err := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home})
+		if err != nil || repBadStaged.OK {
+			t.Fatalf("StagedOnly with staged unknown-status nit = (%+v, %v), want OK=false", repBadStaged, err)
+		}
+
+		// Reset code.md back to clean in index.
+		runGit("add", "docs/nits/code.md")
+
+		// 2. Staged monolithic docs/nits.md fails even when removed from working tree.
+		monoOID := hashBlob("# Monolithic\n")
+		runGit("update-index", "--add", "--cacheinfo", "100644,"+monoOID+",docs/nits.md")
+		repMono, err := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home})
+		if err != nil || repMono.OK {
+			t.Fatalf("StagedOnly with staged monolithic docs/nits.md = (%+v, %v), want OK=false", repMono, err)
+		}
+		foundMono := false
+		for _, iss := range repMono.Issues {
+			if iss.Code == "monolithic_nits_file" {
+				foundMono = true
+			}
+		}
+		if !foundMono {
+			t.Errorf("expected monolithic_nits_file issue, got %+v", repMono.Issues)
+		}
+		runGit("rm", "--cached", "docs/nits.md")
+
+		// 1. Staged 120000 symlink under docs/nits/ fails closed even when absent from working tree.
+		symOID := hashBlob("../../etc/passwd")
+		runGit("update-index", "--add", "--cacheinfo", "120000,"+symOID+",docs/nits/sym.md")
+		if _, symErr := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home}); !errors.Is(symErr, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("StagedOnly with staged 120000 docs/nits/sym.md err = %v, want ErrSymlinkOrJunction", symErr)
+		}
+		runGit("rm", "--cached", "docs/nits/sym.md")
+
+		// 5. core.ignorecase=true with case-mismatched staged DOCS/nits/code.md catches unknown_status.
+		runGit("config", "core.ignorecase", "true")
+		runGit("rm", "--cached", "docs/nits/code.md")
+		badOID := hashBlob(badNit)
+		runGit("update-index", "--add", "--cacheinfo", "100644,"+badOID+",DOCS/nits/code.md")
+		repIcase, err := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home})
+		if err != nil || repIcase.OK {
+			t.Fatalf("StagedOnly core.ignorecase=true DOCS/nits/code.md = (%+v, %v), want OK=false", repIcase, err)
+		}
+		foundUnknown := false
+		for _, iss := range repIcase.Issues {
+			if iss.Code == "unknown_status" {
+				foundUnknown = true
+			}
+		}
+		if !foundUnknown {
+			t.Errorf("expected unknown_status issue under core.ignorecase=true, got %+v", repIcase.Issues)
+		}
+	})
 }
 
 func TestNitsCMD07ResolveAddDedupArchiveCategoryAndListUnlinked(t *testing.T) {

@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `fix/pre-v130-security-audit` | Dec 21, 2026, 9:56 AM CST | Completed (Dec 21, 2026, 10:36 AM CST) | Round 2 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Independent Triage 0 kept, 0 open follow-ups, 0 drops); all 13 pre-v1.3.0 security audit findings (PRE130-SEC-1..13) and 8 Round 1 findings (PRE130-R1-1..8) resolved. |
+| `fix/pre-v130-security-audit-round2` | Dec 21, 2026, 11:32 AM CST | Pre-release v1.3.0 security re-audit fixes implemented | Fresh frozen sweep & independent pre-release v1.3.0 security re-audit |
 
 ## Active Branch Steps & Kept Findings
 
@@ -18,7 +18,17 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None yet |
+| `PRE130B-SEC-1` | Keep | Bar #3 (High) | Closed | guard.go pure-FS git-control root protection (.git, gitdir:, commondir) across monorepo subdirs, worktrees, and submodules. |
+| `PRE130B-SEC-2` | Keep | Bar #3 (High) | Closed | guard.go hooks harness install --settings base anchoring, --user --home, HERMES_HOME, and sibling --home/--cache-dir external-state containment. |
+| `PRE130B-SEC-3` | Keep | Bar #3 (High) | Closed | guard.go user-config (init/backfill) and install-global (--uninstall/--home) classification, hard bans, and dry-run Cobra parity. |
+| `PRE130B-SEC-4` | Keep | Bar #3 (Medium) | Closed | git_run.go toRepoRelativePaths UTF-8 case-fold safety via prescreens.ToRepoRel and checkPreCommitSecretScan ScanDiffSecretsWithOptions core.ignorecase parity. |
+| `PRE130B-SEC-5` | Keep | Bar #3 (Low) | Closed | git_run.go readCommitMsgFileSafe NUL/trailing-separator rejection and CheckSymlinksBeforeDotDot before RawParentDirOS. |
+| `PRE130B-SEC-6` | Keep | Bar #3 (High) | Closed | sweepprep (all 4 callers) and skills/routing.go core.ignorecase=true :(icase,literal) scope parity. |
+| `PRE130B-SEC-7` | Keep | Bar #3 (High) | Closed | checkbar chunkLiteralPathspecs :(icase,literal) and gitContextCache case-folded staged index lookup with fail-closed symlink/ambiguity rejection. |
+| `PRE130B-SEC-8` | Keep | Bar #3 (Low) | Closed | checkbar checkUnconfirmedIntentWithCache 512-file cap, per-OID line memoization, bounded retained citations, and ctx.Err() checks. |
+| `PRE130B-SEC-9` | Keep | Bar #3 (Medium) | Closed | findings/hygiene.go --staged deleted-Dropped-ID archive verification strictly from staged git index blobs. |
+| `PRE130B-SEC-10` | Keep | Bar #3 (Medium) | Closed | findings/hygiene.go core.ignorecase=true staged :(icase,literal) lookup, symlink/ambiguity refusal, and case-folded ls-tree base lookup. |
+| `PRE130B-SEC-11` | Keep | Bar #3 (Low) | Closed | nits/lint.go and checkbar nits_hygiene StagedOnly index-backed lint with core.ignorecase=true and staged symlink refusal. |
 
 ## Completed Branches
 

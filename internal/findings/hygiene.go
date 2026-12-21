@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -412,25 +413,82 @@ func readGitBlobBounded(ctx context.Context, resolvedTop, spec string) (string, 
 	return "", false, nil
 }
 
-func parseLsFilesStageEntry(raw string) (mode, oid string, found bool) {
-	if raw == "" {
-		return "", "", false
+type stagedFindingsEntry struct {
+	gitPath string
+	mode    string
+	oid     string
+	isLink  bool
+	nonReg  bool
+}
+
+func isGitIgnorecaseFindings(ctx context.Context, resolvedTop string) bool {
+	res, err := gitutil.RunGit(ctx, resolvedTop, "config", "--bool", "core.ignorecase")
+	return err == nil && strings.EqualFold(strings.TrimSpace(res.Stdout), "true")
+}
+
+func formatFindingsGitPathspec(gitRel string, caseInsensitive bool) string {
+	if caseInsensitive {
+		return ":(icase,literal)" + gitRel
 	}
-	bestRank := 99
+	return ":(literal)" + gitRel
+}
+
+func joinGitPathFindings(repoSubpath, relPosix string) string {
+	clean := strings.TrimPrefix(path.Clean(relPosix), "./")
+	if repoSubpath == "" {
+		return clean
+	}
+	if clean == "" || clean == "." {
+		return repoSubpath
+	}
+	return path.Join(repoSubpath, clean)
+}
+
+func sameFindingsRel(a, b string, caseInsensitive bool) bool {
+	if caseInsensitive {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func stripFindingsDirPrefix(gitPath, dirPrefix string, caseInsensitive bool) (string, bool) {
+	prefix := dirPrefix + "/"
+	if len(gitPath) <= len(prefix) {
+		return "", false
+	}
+	if caseInsensitive {
+		if !strings.EqualFold(gitPath[:len(prefix)], prefix) {
+			return "", false
+		}
+		return gitPath[len(prefix):], true
+	}
+	if !strings.HasPrefix(gitPath, prefix) {
+		return "", false
+	}
+	return gitPath[len(prefix):], true
+}
+
+func parseLsFilesStageEntries(raw string) []stagedFindingsEntry {
+	if raw == "" {
+		return nil
+	}
+	byPath := make(map[string]stagedFindingsEntry)
+	bestRank := make(map[string]int)
 	for _, entry := range strings.Split(raw, "\x00") {
 		if entry == "" {
 			continue
 		}
-		meta, _, ok := strings.Cut(entry, "\t")
-		if !ok {
+		meta, gitPath, ok := strings.Cut(entry, "\t")
+		if !ok || gitPath == "" {
 			continue
 		}
 		fields := strings.Fields(meta)
 		if len(fields) < 3 {
 			continue
 		}
+		mode, oid, stage := fields[0], fields[1], fields[2]
 		rank := 3
-		switch fields[2] {
+		switch stage {
 		case "0":
 			rank = 0
 		case "2":
@@ -438,14 +496,191 @@ func parseLsFilesStageEntry(raw string) (mode, oid string, found bool) {
 		case "3":
 			rank = 2
 		}
-		if rank < bestRank {
-			bestRank = rank
-			mode = fields[0]
-			oid = fields[1]
-			found = true
+		isLink := mode == "120000"
+		nonReg := mode != "100644" && mode != "100755"
+		prev, exists := byPath[gitPath]
+		if !exists || rank < bestRank[gitPath] {
+			bestRank[gitPath] = rank
+			if exists && prev.isLink {
+				isLink = true
+			}
+			byPath[gitPath] = stagedFindingsEntry{
+				gitPath: gitPath,
+				mode:    mode,
+				oid:     oid,
+				isLink:  isLink,
+				nonReg:  nonReg || isLink,
+			}
+		} else if isLink {
+			prev.isLink = true
+			prev.nonReg = true
+			prev.mode = mode
+			byPath[gitPath] = prev
 		}
 	}
-	return mode, oid, found
+	out := make([]stagedFindingsEntry, 0, len(byPath))
+	for _, ent := range byPath {
+		out = append(out, ent)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].gitPath < out[j].gitPath })
+	return out
+}
+
+func resolveSingleStagedEntry(entries []stagedFindingsEntry, displayLabel string) (stagedFindingsEntry, bool, error) {
+	if len(entries) == 0 {
+		return stagedFindingsEntry{}, false, nil
+	}
+	paths := make([]string, 0, len(entries))
+	for _, ent := range entries {
+		paths = append(paths, ent.gitPath)
+		if ent.isLink {
+			return stagedFindingsEntry{}, false, wrapConfigError(
+				fsutil.ErrSymlinkOrJunction,
+				"refusing to read staged symlink: %s",
+				prescreens.RedactSecretsInText(displayLabel),
+			)
+		}
+	}
+	for _, ent := range entries {
+		if ent.nonReg {
+			return stagedFindingsEntry{}, false, newFindingsError(
+				"refusing staged non-regular git mode %s at %s",
+				ent.mode,
+				prescreens.RedactSecretsInText(ent.gitPath),
+			)
+		}
+	}
+	if len(entries) > 1 {
+		return stagedFindingsEntry{}, false, newFindingsError(
+			"ambiguous case-colliding staged findings entries for %s: %s",
+			prescreens.RedactSecretsInText(displayLabel),
+			prescreens.RedactSecretsInText(strings.Join(paths, ", ")),
+		)
+	}
+	return entries[0], true, nil
+}
+
+type lsTreeEntry struct {
+	mode    string
+	objType string
+	oid     string
+	name    string
+}
+
+func parseLsTreeEntriesZ(raw string) []lsTreeEntry {
+	if raw == "" {
+		return nil
+	}
+	var out []lsTreeEntry
+	for _, rec := range strings.Split(raw, "\x00") {
+		if rec == "" {
+			continue
+		}
+		meta, name, ok := strings.Cut(rec, "\t")
+		if !ok || name == "" {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) < 3 {
+			continue
+		}
+		out = append(out, lsTreeEntry{
+			mode:    fields[0],
+			objType: fields[1],
+			oid:     fields[2],
+			name:    name,
+		})
+	}
+	return out
+}
+
+func resolveBaseBlobOIDCaseInsensitive(
+	ctx context.Context,
+	resolvedTop, compareRef, gitRelPath string,
+) (string, bool, error) {
+	segs := strings.Split(strings.Trim(gitRelPath, "/"), "/")
+	if len(segs) == 0 || segs[0] == "" {
+		return "", false, nil
+	}
+	const maxFanout = 16
+	type treeNode struct {
+		oid    string
+		prefix string
+	}
+	curTrees := []treeNode{{oid: compareRef, prefix: ""}}
+	for idx, seg := range segs {
+		if err := ctx.Err(); err != nil {
+			return "", false, err
+		}
+		isLeaf := idx == len(segs)-1
+		var nextTrees []treeNode
+		seenTree := make(map[string]bool)
+		var leafMatches []lsTreeEntry
+		var leafPaths []string
+
+		for _, node := range curTrees {
+			tRes, tErr := gitutil.RunGit(ctx, resolvedTop, "-c", "core.quotepath=false", "ls-tree", "-z", node.oid)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", false, ctxErr
+			}
+			if tErr != nil {
+				return "", false, nil
+			}
+			for _, ent := range parseLsTreeEntriesZ(tRes.Stdout) {
+				if !strings.EqualFold(ent.name, seg) {
+					continue
+				}
+				full := ent.name
+				if node.prefix != "" {
+					full = node.prefix + "/" + ent.name
+				}
+				if ent.mode == "120000" {
+					return "", false, wrapConfigError(
+						fsutil.ErrSymlinkOrJunction,
+						"refusing to read base commit symlink for %s (%s)",
+						prescreens.RedactSecretsInText(gitRelPath),
+						prescreens.RedactSecretsInText(full),
+					)
+				}
+				if !isLeaf {
+					if ent.objType == "tree" && !seenTree[ent.oid] && len(nextTrees) < maxFanout {
+						seenTree[ent.oid] = true
+						nextTrees = append(nextTrees, treeNode{oid: ent.oid, prefix: full})
+					}
+					continue
+				}
+				if ent.objType != "blob" || (ent.mode != "100644" && ent.mode != "100755") {
+					return "", false, newFindingsError(
+						"refusing base commit non-regular mode %s at %s",
+						ent.mode,
+						prescreens.RedactSecretsInText(full),
+					)
+				}
+				leafMatches = append(leafMatches, ent)
+				leafPaths = append(leafPaths, full)
+			}
+		}
+
+		if isLeaf {
+			if len(leafMatches) == 0 {
+				return "", false, nil
+			}
+			if len(leafMatches) > 1 {
+				sort.Strings(leafPaths)
+				return "", false, newFindingsError(
+					"ambiguous case-colliding base commit findings entries for %s: %s",
+					prescreens.RedactSecretsInText(gitRelPath),
+					prescreens.RedactSecretsInText(strings.Join(leafPaths, ", ")),
+				)
+			}
+			return leafMatches[0].oid, true, nil
+		}
+		if len(nextTrees) == 0 {
+			return "", false, nil
+		}
+		curTrees = nextTrees
+	}
+	return "", false, nil
 }
 
 func loadStagedProjectFindings(
@@ -491,16 +726,14 @@ func loadStagedProjectFindings(
 		return listProjectFindings(root, cfg, effectiveBranch, normFilter, maxFollowups)
 	}
 	resolvedTop, repoSubpath := gitutil.ResolveRepoSubpath(gitTop, root)
-	gitRelPath := target.fileLabel
-	if repoSubpath != "" {
-		gitRelPath = path.Join(repoSubpath, target.fileLabel)
-	}
+	caseInsensitive := isGitIgnorecaseFindings(ctx, resolvedTop)
+	gitRelPath := joinGitPathFindings(repoSubpath, target.fileLabel)
 
 	lsRes, lsErr := gitutil.RunGit(
 		ctx,
 		resolvedTop,
 		"-c", "core.quotepath=false",
-		"ls-files", "-s", "-z", "--", ":(literal)"+gitRelPath,
+		"ls-files", "-s", "-z", "--", formatFindingsGitPathspec(gitRelPath, caseInsensitive),
 	)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
@@ -522,21 +755,18 @@ func loadStagedProjectFindings(
 		relFindingsPath: target.relFindings,
 	}
 
-	mode, oid, found := parseLsFilesStageEntry(lsRes.Stdout)
+	entry, found, entryErr := resolveSingleStagedEntry(parseLsFilesStageEntries(lsRes.Stdout), target.fileLabel)
+	if entryErr != nil {
+		return nil, entryErr
+	}
 	if !found {
 		return emptyLoaded, nil
 	}
-	if mode == "120000" {
-		return nil, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to read staged symlink: %s", target.fileLabel)
-	}
-	if mode != "100644" && mode != "100755" {
-		return emptyLoaded, nil
-	}
-	if err := validateCompareGitRef(oid, "staged blob OID"); err != nil {
+	if err := validateCompareGitRef(entry.oid, "staged blob OID"); err != nil {
 		return nil, err
 	}
 
-	blobText, exists, err := readGitBlobBounded(ctx, resolvedTop, oid)
+	blobText, exists, err := readGitBlobBounded(ctx, resolvedTop, entry.oid)
 	if err != nil {
 		return nil, err
 	}
@@ -597,6 +827,7 @@ func findDeletedCommittedDroppedIDsInternal(
 		return []string{}, 0, nil
 	}
 	resolvedTop, repoSubpath := gitutil.ResolveRepoSubpath(gitTop, repoRoot)
+	caseInsensitive := isGitIgnorecaseFindings(ctx, resolvedTop)
 
 	ledgerRelPosix := loaded.result.File
 	if ledgerRelPosix == "" {
@@ -605,10 +836,7 @@ func findDeletedCommittedDroppedIDsInternal(
 	if ledgerRelPosix == "" {
 		return []string{}, 0, nil
 	}
-	gitRelPath := ledgerRelPosix
-	if repoSubpath != "" {
-		gitRelPath = path.Join(repoSubpath, ledgerRelPosix)
-	}
+	gitRelPath := joinGitPathFindings(repoSubpath, ledgerRelPosix)
 
 	compareRef := diffBase
 	if compareRef == "" {
@@ -629,6 +857,18 @@ func findDeletedCommittedDroppedIDsInternal(
 	baseText, exists, err := readGitBlobBounded(ctx, resolvedTop, compareRef+":"+gitRelPath)
 	if err != nil {
 		return nil, 0, err
+	}
+	if !exists && caseInsensitive {
+		baseOID, foundFold, foldErr := resolveBaseBlobOIDCaseInsensitive(ctx, resolvedTop, compareRef, gitRelPath)
+		if foldErr != nil {
+			return nil, 0, foldErr
+		}
+		if foundFold {
+			baseText, exists, err = readGitBlobBounded(ctx, resolvedTop, baseOID)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
 	}
 	if !exists {
 		return []string{}, 0, nil
@@ -674,7 +914,15 @@ func findDeletedCommittedDroppedIDsInternal(
 		return []string{}, 0, nil
 	}
 
-	archiveFilesRead := resolveMissingIDsFromArchives(repoRoot, loaded, missingKeys)
+	var archiveFilesRead int
+	if opts.StagedOnly {
+		archiveFilesRead, err = resolveMissingIDsFromStagedArchives(ctx, resolvedTop, repoSubpath, ledgerRelPosix, loaded, caseInsensitive, missingKeys)
+		if err != nil {
+			return nil, 0, err
+		}
+	} else {
+		archiveFilesRead = resolveMissingIDsFromArchives(repoRoot, loaded, missingKeys)
+	}
 
 	deleted := make([]string, 0, len(missingKeys))
 	for _, id := range baseDropped {
@@ -700,6 +948,148 @@ func resolveMissingFindingIDsFromMarkdown(text string, missing map[string]bool) 
 			}
 		}
 	}
+}
+
+func resolveMissingIDsFromStagedArchives(
+	ctx context.Context,
+	resolvedTop, repoSubpath, ledgerRelPosix string,
+	loaded *loadedFindingsList,
+	caseInsensitive bool,
+	missing map[string]bool,
+) (int, error) {
+	if loaded == nil || len(missing) == 0 {
+		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	var singleArchiveGit string
+	var archiveDirGit string
+	if loaded.result != nil && loaded.result.StorageMode == "per_branch_dir" {
+		dirBase := loaded.relFindingsPath
+		if dirBase == "" {
+			dirBase = path.Dir(ledgerRelPosix)
+		}
+		archiveDirGit = joinGitPathFindings(repoSubpath, path.Join(dirBase, "archive"))
+	} else {
+		parentRel := path.Dir(ledgerRelPosix)
+		if parentRel == "." || parentRel == "" {
+			singleArchiveGit = joinGitPathFindings(repoSubpath, "findings-archive.md")
+			archiveDirGit = joinGitPathFindings(repoSubpath, "findings/archive")
+		} else {
+			singleArchiveGit = joinGitPathFindings(repoSubpath, path.Join(parentRel, "findings-archive.md"))
+			archiveDirGit = joinGitPathFindings(repoSubpath, path.Join(parentRel, "findings", "archive"))
+		}
+	}
+
+	filesRead := 0
+	if singleArchiveGit != "" {
+		lsRes, lsErr := gitutil.RunGit(
+			ctx,
+			resolvedTop,
+			"-c", "core.quotepath=false",
+			"ls-files", "-s", "-z", "--", formatFindingsGitPathspec(singleArchiveGit, caseInsensitive),
+		)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return filesRead, ctxErr
+		}
+		if lsErr != nil {
+			return filesRead, wrapFindingsError(
+				lsErr,
+				"unable to inspect staged archive %s: %s",
+				prescreens.RedactSecretsInText(singleArchiveGit),
+				gitutil.FormatGitErrDetail(lsErr, lsRes.Stderr),
+			)
+		}
+		ent, found, entErr := resolveSingleStagedEntry(parseLsFilesStageEntries(lsRes.Stdout), singleArchiveGit)
+		if entErr != nil {
+			return filesRead, entErr
+		}
+		if found {
+			if err := validateCompareGitRef(ent.oid, "staged archive blob OID"); err != nil {
+				return filesRead, err
+			}
+			text, exists, rerr := readGitBlobBounded(ctx, resolvedTop, ent.oid)
+			if rerr != nil {
+				return filesRead, rerr
+			}
+			if exists {
+				if !utf8.ValidString(text) {
+					return filesRead, wrapFindingsError(fsutil.ErrInvalidUTF8, "staged findings archive is not valid UTF-8: %s", prescreens.RedactSecretsInText(ent.gitPath))
+				}
+				filesRead++
+				resolveMissingFindingIDsFromMarkdown(text, missing)
+			}
+		}
+		if len(missing) == 0 {
+			return filesRead, nil
+		}
+	}
+
+	if archiveDirGit != "" {
+		lsRes, lsErr := gitutil.RunGit(
+			ctx,
+			resolvedTop,
+			"-c", "core.quotepath=false",
+			"ls-files", "-s", "-z", "--", formatFindingsGitPathspec(archiveDirGit, caseInsensitive),
+		)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return filesRead, ctxErr
+		}
+		if lsErr != nil {
+			return filesRead, wrapFindingsError(
+				lsErr,
+				"unable to inspect staged archive directory %s: %s",
+				prescreens.RedactSecretsInText(archiveDirGit),
+				gitutil.FormatGitErrDetail(lsErr, lsRes.Stderr),
+			)
+		}
+		entries := parseLsFilesStageEntries(lsRes.Stdout)
+		for _, ent := range entries {
+			if err := ctx.Err(); err != nil {
+				return filesRead, err
+			}
+			if sameFindingsRel(ent.gitPath, archiveDirGit, caseInsensitive) {
+				if ent.isLink {
+					return filesRead, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to traverse staged symlink archive path: %s", prescreens.RedactSecretsInText(ent.gitPath))
+				}
+				continue
+			}
+			suffix, under := stripFindingsDirPrefix(ent.gitPath, archiveDirGit, caseInsensitive)
+			if !under || suffix == "" {
+				continue
+			}
+			if ent.isLink {
+				return filesRead, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to read staged symlink archive: %s", prescreens.RedactSecretsInText(ent.gitPath))
+			}
+			if strings.Contains(suffix, "/") || !strings.HasSuffix(strings.ToLower(suffix), ".md") {
+				continue
+			}
+			if ent.nonReg {
+				return filesRead, newFindingsError("refusing staged non-regular archive git mode %s at %s", ent.mode, prescreens.RedactSecretsInText(ent.gitPath))
+			}
+			if len(missing) == 0 || filesRead >= maxFindingsArchiveFiles {
+				continue
+			}
+			if err := validateCompareGitRef(ent.oid, "staged archive blob OID"); err != nil {
+				return filesRead, err
+			}
+			text, exists, rerr := readGitBlobBounded(ctx, resolvedTop, ent.oid)
+			if rerr != nil {
+				return filesRead, rerr
+			}
+			if !exists {
+				continue
+			}
+			if !utf8.ValidString(text) {
+				return filesRead, wrapFindingsError(fsutil.ErrInvalidUTF8, "staged findings archive is not valid UTF-8: %s", prescreens.RedactSecretsInText(ent.gitPath))
+			}
+			filesRead++
+			resolveMissingFindingIDsFromMarkdown(text, missing)
+		}
+	}
+	return filesRead, nil
 }
 
 func resolveMissingIDsFromArchives(repoRoot string, loaded *loadedFindingsList, missing map[string]bool) int {

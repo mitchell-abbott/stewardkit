@@ -612,6 +612,39 @@ func TestStage5NitsAndFindingsCLI(t *testing.T) {
 			t.Errorf("nits lint --strict human output unexpected: code=%d out=%q", code, lintStrictHuman)
 		}
 
+		// Ensure both duplicate rows in the temp style nit table share the exact same
+		// logged timestamp even if the wall clock crossed a minute boundary
+		// between step 1 and step 3, so both rows deterministically hash to existingID.
+		var dupResp struct {
+			File string `json:"file"`
+		}
+		if err := json.Unmarshal([]byte(dupJSON), &dupResp); err != nil || dupResp.File == "" {
+			t.Fatalf("parse nits add --allow-duplicate output for file path: %v (%s)", err, dupJSON)
+		}
+		styleNitFile := dupResp.File
+		if !filepath.IsAbs(styleNitFile) {
+			styleNitFile = filepath.Join(wRepo, styleNitFile)
+		}
+		styleBytes, readErr := os.ReadFile(styleNitFile)
+		if readErr != nil {
+			t.Fatalf("read temp style nit file: %v", readErr)
+		}
+		styleLines := strings.Split(string(styleBytes), "\n")
+		firstRowIdx := -1
+		for idx, ln := range styleLines {
+			if strings.Contains(ln, "src/app.py:10") {
+				if firstRowIdx < 0 {
+					firstRowIdx = idx
+				} else {
+					styleLines[idx] = styleLines[firstRowIdx]
+					break
+				}
+			}
+		}
+		if err := os.WriteFile(styleNitFile, []byte(strings.Join(styleLines, "\n")), 0o644); err != nil {
+			t.Fatalf("write normalized temp style nit file: %v", err)
+		}
+
 		// 4. nits resolve fails closed on ambiguous duplicated ID, and succeeds on a unique nit ID.
 		code, ambigJSON, _ := runCLI(t, nil, "nits", "resolve", existingID, wRepo, "--home", home, "--json")
 		if code != 1 || !strings.Contains(ambigJSON, "ambiguous") {

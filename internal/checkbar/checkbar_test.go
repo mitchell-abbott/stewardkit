@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1825,6 +1826,160 @@ func TestCheckBarCaseInsensitiveMonorepoSubpath(t *testing.T) {
 	if len(divergent) != 1 || divergent[0].rel != "src/secret.py" {
 		t.Fatalf("parsePorcelainDivergentZ(ci=true) = %+v", divergent)
 	}
+
+	// 3. PRE130B-SEC-7: all 4 gates + readStagedBlobs ambiguity/symlink under core.ignorecase=true
+	// with case-mismatched monorepo repoSubpath (SubDir in Git vs subdir on disk).
+	t.Run("PRE130B_SEC7_IgnorecaseMonorepoSubpathAllFourGatesAndAmbiguity", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		top := filepath.Join(tmp, "mono")
+		sub := filepath.Join(top, "subdir")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		initGitRepoTest(t, top, "main")
+		runGitTest(t, top, "config", "core.ignorecase", "true")
+
+		cfgContent := `[stewardkit]
+profile = "strict"
+
+[stewardkit.git]
+default_branch = "main"
+
+[stewardkit.docs]
+findings = ""
+nits_dir = ""
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+no_test_figures_in_docs = true
+real_cases_only = true
+
+[stewardkit.tests]
+roots = ["tests"]
+check_doc_readers = false
+
+[stewardkit.specialists]
+storage = "repo"
+repo_dir = ".stewardkit/specialists"
+`
+		writeFileTest(t, sub, ".stewardkit.toml", cfgContent)
+
+		stageBlob := func(gitPath, content string) string {
+			t.Helper()
+			f := filepath.Join(tmp, "blob_tmp")
+			if err := os.WriteFile(f, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			oid := strings.TrimSpace(runGitTest(t, top, "hash-object", "-w", f))
+			runGitTest(t, top, "update-index", "--add", "--cacheinfo", "100644,"+oid+","+gitPath)
+			return oid
+		}
+
+		baseSkill := "---\nname: stewardkit-tailored-backend\ndescription: \"backend\"\ntailored: true\ndomain: backend\nstewardkit_version: \"1.2.1\"\nstack_manifest_hash: \"aaa\"\nrules_hash: \"bbb\"\ngenerated_at: \"2026-01-01T00:00:00Z\"\n---\n\n# Backend\nOriginal body.\n"
+		stageBlob("SubDir/.stewardkit.toml", cfgContent)
+		stageBlob("SubDir/.stewardkit/specialists/backend/SKILL.md", baseSkill)
+		stageBlob("SubDir/README.md", "# Demo\n")
+		runGitTest(t, top, "commit", "-m", "initial monorepo commit")
+		runGitTest(t, top, "checkout", "-b", "feat/sec7-icase")
+
+		// Stage violations under Git's "SubDir/..." while repo root on disk is "subdir":
+		// (a) specialist_generated_at: body edited with unchanged generated_at
+		editedSkill := strings.Replace(baseSkill, "Original body.", "Updated body without bumping generated_at.", 1)
+		stageBlob("SubDir/.stewardkit/specialists/backend/SKILL.md", editedSkill)
+		// (b) no_test_figures_in_docs: concrete test figure added to README.md
+		stageBlob("SubDir/README.md", "# Demo\n\nThe test expects 42 and costs $142.50.\n")
+		// (c) real_cases_only: Go test added without date/source provenance
+		stageBlob("SubDir/tests/alpha_test.go", "package demo\n\nimport \"testing\"\n\nfunc TestNoProvenance(t *testing.T) {}\n")
+
+		rep, err := RunCheckBar(ctx, sub, Options{
+			HomeDir:           home,
+			StagedOnly:        true,
+			IncludePrescreens: Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("RunCheckBar(icase monorepo --staged) error: %v", err)
+		}
+		if chk := findCheck(t, rep.Checks, "specialist_generated_at"); chk.Status != checks.StatusFail {
+			t.Errorf("specialist_generated_at = %+v, want FAIL under core.ignorecase=true SubDir/subdir", chk)
+		}
+		if chk := findCheck(t, rep.Checks, "no_test_figures_in_docs"); chk.Status != checks.StatusFail {
+			t.Errorf("no_test_figures_in_docs = %+v, want FAIL under core.ignorecase=true SubDir/subdir", chk)
+		}
+		if chk := findCheck(t, rep.Checks, "real_cases_only"); chk.Status != checks.StatusFail {
+			t.Errorf("real_cases_only = %+v, want FAIL under core.ignorecase=true SubDir/subdir", chk)
+		}
+
+		// (d) global_zero_footprint markers in Global Mode monorepo with case-mismatched SubDir/subdir.
+		gTop := filepath.Join(tmp, "gmono")
+		gSub := filepath.Join(gTop, "subdir")
+		if err := os.MkdirAll(gSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		initGitRepoTest(t, gTop, "main")
+		runGitTest(t, gTop, "config", "core.ignorecase", "true")
+		gInitFile := filepath.Join(tmp, "g_init.md")
+		if err := os.WriteFile(gInitFile, []byte("# Global\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gInitOID := strings.TrimSpace(runGitTest(t, gTop, "hash-object", "-w", gInitFile))
+		runGitTest(t, gTop, "update-index", "--add", "--cacheinfo", "100644,"+gInitOID+",SubDir/README.md")
+		runGitTest(t, gTop, "commit", "-m", "init global mono")
+		runGitTest(t, gTop, "checkout", "-b", "feat/sec7-global")
+		gMarkerFile := filepath.Join(tmp, "g_marker.md")
+		if err := os.WriteFile(gMarkerFile, []byte("# Global\n<!-- stewardkit:start -->\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gMarkerOID := strings.TrimSpace(runGitTest(t, gTop, "hash-object", "-w", gMarkerFile))
+		runGitTest(t, gTop, "update-index", "--add", "--cacheinfo", "100644,"+gMarkerOID+",SubDir/README.md")
+
+		gRep, err := RunCheckBar(ctx, gSub, Options{
+			HomeDir:           home,
+			StagedOnly:        true,
+			IncludePrescreens: Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("RunCheckBar(global icase monorepo --staged) error: %v", err)
+		}
+		if chk := findCheck(t, gRep.Checks, "global_zero_footprint"); chk.Status != checks.StatusFail {
+			t.Errorf("global_zero_footprint = %+v, want FAIL under core.ignorecase=true SubDir/subdir", chk)
+		}
+
+		// (e) readStagedBlobs case-folded ambiguity AND symlink fail-closed checks.
+		stageBlob("SubDir/docs/dup.md", "upper\n")
+		stageBlob("subdir/docs/dup.md", "lower\n")
+		symOID := stageBlob("SubDir/docs/sym.md", "regular\n")
+		runGitTest(t, top, "update-index", "--add", "--cacheinfo", "120000,"+symOID+",subdir/docs/sym.md")
+
+		loadedCfg, cfgErr := config.Load(ctx, sub, config.LoadOptions{HomeDir: home})
+		if cfgErr != nil {
+			t.Fatalf("config.Load: %v", cfgErr)
+		}
+		_, _, cache, prepErr := prepareGitBarGateWithOptions(ctx, sub, loadedCfg, nil, true)
+		if prepErr != nil {
+			t.Fatalf("prepareGitBarGateWithOptions: %v", prepErr)
+		}
+		gctx, gerr := cache.get()
+		if gerr != nil {
+			t.Fatalf("cache.get: %v", gerr)
+		}
+		blobs, berr := cache.readStagedBlobs(gctx, []string{"subdir/docs/dup.md", "SubDir/docs/sym.md"}, 64*1024)
+		if berr != nil {
+			t.Fatalf("readStagedBlobs: %v", berr)
+		}
+		if dupRes := blobs["subdir/docs/dup.md"]; !dupRes.found || dupRes.err == nil || !strings.Contains(dupRes.err.Error(), "ambiguous case-colliding") {
+			t.Errorf("case-colliding staged entry = %+v, want ambiguous case-colliding error", dupRes)
+		}
+		if symRes := blobs["SubDir/docs/sym.md"]; !symRes.found || !errors.Is(symRes.err, fsutil.ErrSymlinkOrJunction) {
+			t.Errorf("case-folded staged symlink = %+v, want ErrSymlinkOrJunction", symRes)
+		}
+	})
 }
 
 func TestCheckBarFigureViolationsBounded(t *testing.T) {
@@ -2047,9 +2202,13 @@ func TestCheckBarSharedGitContextEdgeCases(t *testing.T) {
 	if gotEst := estimateCmdBytes("/repo", bounded); gotEst > tightBudget {
 		t.Errorf("appendBoundedExcludePathspecs estimated %d bytes, want <= %d", gotEst, tightBudget)
 	}
-	batches := chunkLiteralPathspecs("/repo", baseArgs, manyPaths, tightBudget)
+	batches := chunkLiteralPathspecs("/repo", baseArgs, manyPaths, false, tightBudget)
 	if len(batches) < 2 {
 		t.Fatalf("chunkLiteralPathspecs expected >= 2 batches under tight budget, got %d", len(batches))
+	}
+	icaseBatches := chunkLiteralPathspecs("/repo", baseArgs, manyPaths[:2], true, tightBudget)
+	if len(icaseBatches) == 0 || !strings.HasPrefix(icaseBatches[0][0], ":(icase,literal)") {
+		t.Fatalf("chunkLiteralPathspecs(icase=true) = %v, want :(icase,literal) prefix", icaseBatches)
 	}
 	totalChunked := 0
 	for i, batch := range batches {
@@ -6313,6 +6472,157 @@ func TestCheckBarWave4AGates(t *testing.T) {
 		}
 		if _, _, stagedCancelErr := checkRepoSpecialistsFreshStaged(canceledCtx, resolvedRoot, ".stewardkit/specialists", loadedCfg, stagedCache, gctxStaged); !errors.Is(stagedCancelErr, context.Canceled) {
 			t.Errorf("checkRepoSpecialistsFreshStaged(canceledCtx) err = %v, want context.Canceled", stagedCancelErr)
+		}
+	})
+
+	t.Run("PRE130B_SEC8_UnconfirmedIntentCapsMemoizationAndCancel", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		repo := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		initGitRepoTest(t, repo, "main")
+		writeFileTest(t, repo, ".stewardkit.toml", `[stewardkit]
+profile = "standard"
+
+[stewardkit.docs]
+intent = "docs/intent"
+findings = ""
+nits_dir = ""
+`)
+		runGitTest(t, repo, "add", ".stewardkit.toml")
+		runGitTest(t, repo, "commit", "-m", "init")
+		runGitTest(t, repo, "checkout", "-b", "feat/sec8-intent")
+
+		markerBody := "# Module\n\n- Goal 1 (Inferred — confirm)\n- Goal 2 (Inferred -- confirm)\n- Goal 3 (Inferred - confirm)\n"
+		blobFile := filepath.Join(tmp, "intent_blob.md")
+		if err := os.WriteFile(blobFile, []byte(markerBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		blobOID := strings.TrimSpace(runGitTest(t, repo, "hash-object", "-w", blobFile))
+
+		// 1. Staged 513 files -> fails closed with safety scan limit.
+		var manyIdx strings.Builder
+		for i := 0; i <= maxStagedTestsDocFiles; i++ {
+			manyIdx.WriteString(fmt.Sprintf("100644 %s\tdocs/intent/doc_%04d.md\n", blobOID, i))
+		}
+		cmd513 := exec.Command("git", "-C", repo, "update-index", "--index-info")
+		cmd513.Stdin = strings.NewReader(manyIdx.String())
+		if out, err := cmd513.CombinedOutput(); err != nil {
+			t.Fatalf("git update-index 513 intent files: %v\n%s", err, string(out))
+		}
+		repCap, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: true, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("RunCheckBar(513 staged intent): %v", err)
+		}
+		if chk := findCheck(t, repCap.Checks, "unconfirmed_intent"); chk.Status != checks.StatusFail || !strings.Contains(chk.Detail, "safety scan limit") {
+			t.Errorf("513 staged intent files = %+v, want FAIL mentioning safety scan limit", chk)
+		}
+
+		// 2. 60 staged files sharing 1 blob OID -> memoized scan + capped citation (5 cited + 175 more = 180 total).
+		runGitTest(t, repo, "reset", "HEAD", "--", "docs/intent")
+		var sixtyIdx strings.Builder
+		for i := 0; i < 60; i++ {
+			sixtyIdx.WriteString(fmt.Sprintf("100644 %s\tdocs/intent/doc_%04d.md\n", blobOID, i))
+		}
+		cmd60 := exec.Command("git", "-C", repo, "update-index", "--index-info")
+		cmd60.Stdin = strings.NewReader(sixtyIdx.String())
+		if out, err := cmd60.CombinedOutput(); err != nil {
+			t.Fatalf("git update-index 60 intent files: %v\n%s", err, string(out))
+		}
+		repMemo, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: true, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("RunCheckBar(60 staged intent): %v", err)
+		}
+		if chk := findCheck(t, repMemo.Checks, "unconfirmed_intent"); chk.Status != checks.StatusWarn ||
+			!strings.Contains(chk.Detail, "180 unconfirmed intent marker(s)") ||
+			!strings.Contains(chk.Detail, "(+175 more)") {
+			t.Errorf("60 duplicate-OID staged intent = %+v, want WARN with 180 markers and (+175 more)", chk)
+		}
+
+		// 3. Cancelled context returns StatusFail cleanly.
+		loadedCfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		cancelChk := checkUnconfirmedIntentWithCache(canceledCtx, repo, loadedCfg, false, nil)
+		if cancelChk.Status != checks.StatusFail || !strings.Contains(cancelChk.Detail, "canceled") {
+			t.Errorf("canceled context unconfirmed_intent = %+v, want FAIL mentioning canceled", cancelChk)
+		}
+
+		// 4. Working-tree 513 files -> fails closed with safety scan limit.
+		wtIntentDir := filepath.Join(repo, "docs", "intent")
+		if err := os.MkdirAll(wtIntentDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i <= maxStagedTestsDocFiles; i++ {
+			p := filepath.Join(wtIntentDir, fmt.Sprintf("wt_%04d.md", i))
+			if err := os.WriteFile(p, []byte("# ok\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wtCapChk := CheckUnconfirmedIntent(repo, loadedCfg, false)
+		if wtCapChk.Status != checks.StatusFail || !strings.Contains(wtCapChk.Detail, "safety scan limit") {
+			t.Errorf("513 working-tree intent files = %+v, want FAIL mentioning safety scan limit", wtCapChk)
+		}
+	})
+
+	t.Run("PRE130B_SEC11_CheckBarStagedNitsHygiene", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		repo := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		initGitRepoTest(t, repo, "main")
+		writeFileTest(t, repo, ".stewardkit.toml", `[stewardkit]
+profile = "standard"
+
+[stewardkit.docs]
+findings = ""
+nits_dir = "docs/nits"
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+exempt_review_files = ["docs/nits"]
+`)
+		cleanNit := "# Code Nits\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| N1 | Open | `a.go:1` | Clean note |\n"
+		brokenNit := "# Code Nits\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| N1 | MysteryStatus | `a.go:1` | Bad status |\n"
+		writeFileTest(t, repo, "docs/nits/code.md", cleanNit)
+		runGitTest(t, repo, "add", ".")
+		runGitTest(t, repo, "commit", "-m", "init")
+		runGitTest(t, repo, "checkout", "-b", "feat/sec11-nits")
+
+		// 1. Unstaged broken working-tree nit MUST NOT fail check-bar --staged when staged copy is valid.
+		writeFileTest(t, repo, "docs/nits/code.md", brokenNit)
+		repUnstaged, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: true, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("RunCheckBar(--staged unstaged broken nit): %v", err)
+		}
+		if chk := findCheck(t, repUnstaged.Checks, "nits_hygiene"); chk.Status != checks.StatusPass {
+			t.Errorf("nits_hygiene --staged with unstaged broken worktree = %+v, want PASS", chk)
+		}
+
+		// 2. Stage broken nit and restore clean working tree -> check-bar --staged MUST FAIL nits_hygiene!
+		runGitTest(t, repo, "add", "docs/nits/code.md")
+		writeFileTest(t, repo, "docs/nits/code.md", cleanNit)
+		repStagedBad, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: true, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("RunCheckBar(--staged broken nit): %v", err)
+		}
+		if chk := findCheck(t, repStagedBad.Checks, "nits_hygiene"); chk.Status != checks.StatusFail || !strings.Contains(chk.Detail, "MysteryStatus") {
+			t.Errorf("nits_hygiene --staged with staged broken nit = %+v, want FAIL mentioning MysteryStatus", chk)
 		}
 	})
 }

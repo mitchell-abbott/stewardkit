@@ -9,11 +9,15 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
+
+const maxStagedNitsFiles = 512
 
 // NitDuplicateGroup records two or more open nit rows sharing the same fingerprint.
 type NitDuplicateGroup struct {
@@ -154,12 +158,13 @@ func (i NitLintIssue) MarshalJSON() ([]byte, error) {
 
 // LintOptions configures LintNits.
 type LintOptions struct {
-	Strict   bool
-	NitsDir  *string
-	HomeDir  string
-	Env      map[string]string
-	Platform string
-	Config   *config.Config
+	Strict     bool
+	StagedOnly bool
+	NitsDir    *string
+	HomeDir    string
+	Env        map[string]string
+	Platform   string
+	Config     *config.Config
 }
 
 // LintResult is the structured result returned by LintNits.
@@ -284,22 +289,13 @@ func hasNonWhitespaceLines(lines []string) bool {
 	return false
 }
 
-// ScanNitsDir scans all active category `.md` files under nitsDirAbs (contained
-// inside containmentRoot, rejecting symlinks and NTFS junctions) and aggregates
-// malformed rows, missing tables, unknown statuses, duplicate explicit IDs, and
-// duplicate open fingerprints without truncating on malformed rows.
-func ScanNitsDir(containmentRoot, labelRoot, nitsDirAbs string) (*NitsScanResult, error) {
+func aggregateParsedNitsFiles(parsedFiles []*NitsFile) *NitsScanResult {
 	res := &NitsScanResult{
 		UnknownRows:               []NitUnknownRow{},
 		MalformedRows:             []MalformedNitRow{},
 		MissingTableFiles:         []string{},
 		DuplicateIDs:              []string{},
 		DuplicateOpenFingerprints: []NitDuplicateGroup{},
-	}
-
-	activeFiles, err := DiscoverNitsFiles(containmentRoot, nitsDirAbs, false)
-	if err != nil {
-		return nil, err
 	}
 
 	type openOcc struct {
@@ -311,11 +307,7 @@ func ScanNitsDir(containmentRoot, labelRoot, nitsDirAbs string) (*NitsScanResult
 	openByFP := make(map[string][]openOcc)
 	fpMeta := make(map[string][2]string) // key -> [category, fingerprint]
 
-	for _, fpath := range activeFiles {
-		parsed, parseErr := parseNitsFileContained(fpath, containmentRoot, labelRoot)
-		if parseErr != nil {
-			return nil, parseErr
-		}
+	for _, parsed := range parsedFiles {
 		res.FilesScanned++
 		if !parsed.HasTable {
 			if hasNonWhitespaceLines(parsed.PrefixLines) {
@@ -387,7 +379,27 @@ func ScanNitsDir(containmentRoot, labelRoot, nitsDirAbs string) (*NitsScanResult
 		})
 	}
 
-	return res, nil
+	return res
+}
+
+// ScanNitsDir scans all active category `.md` files under nitsDirAbs (contained
+// inside containmentRoot, rejecting symlinks and NTFS junctions) and aggregates
+// malformed rows, missing tables, unknown statuses, duplicate explicit IDs, and
+// duplicate open fingerprints without truncating on malformed rows.
+func ScanNitsDir(containmentRoot, labelRoot, nitsDirAbs string) (*NitsScanResult, error) {
+	activeFiles, err := DiscoverNitsFiles(containmentRoot, nitsDirAbs, false)
+	if err != nil {
+		return nil, err
+	}
+	parsedFiles := make([]*NitsFile, 0, len(activeFiles))
+	for _, fpath := range activeFiles {
+		parsed, parseErr := parseNitsFileContained(fpath, containmentRoot, labelRoot)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		parsedFiles = append(parsedFiles, parsed)
+	}
+	return aggregateParsedNitsFiles(parsedFiles), nil
 }
 
 func inspectRelRegularInRoot(rootHandle *os.Root, relPosix string) (bool, error) {
@@ -442,7 +454,7 @@ func inspectRelRegularInRoot(rootHandle *os.Root, relPosix string) (bool, error)
 	return leafInfo.Mode().IsRegular(), nil
 }
 
-func checkMonolithicNitsFiles(root string, cfg *config.Config, explicitNitsDir string) ([]string, error) {
+func monolithicNitsCandidates(cfg *config.Config, explicitNitsDir string) []string {
 	candidates := map[string]bool{
 		"nits.md":      true,
 		"docs/nits.md": true,
@@ -461,6 +473,11 @@ func checkMonolithicNitsFiles(root string, cfg *config.Config, explicitNitsDir s
 		sortedCands = append(sortedCands, c)
 	}
 	sort.Strings(sortedCands)
+	return sortedCands
+}
+
+func checkMonolithicNitsFiles(root string, cfg *config.Config, explicitNitsDir string) ([]string, error) {
+	sortedCands := monolithicNitsCandidates(cfg, explicitNitsDir)
 
 	rootHandle, err := os.OpenRoot(root)
 	if err != nil {
@@ -479,6 +496,281 @@ func checkMonolithicNitsFiles(root string, cfg *config.Config, explicitNitsDir s
 		}
 	}
 	return found, nil
+}
+
+type stagedNitEntry struct {
+	gitPath string
+	mode    string
+	oid     string
+	isLink  bool
+	nonReg  bool
+}
+
+func isGitIgnorecaseNits(ctx context.Context, resolvedTop string) bool {
+	res, err := gitutil.RunGit(ctx, resolvedTop, "config", "--bool", "core.ignorecase")
+	return err == nil && strings.EqualFold(strings.TrimSpace(res.Stdout), "true")
+}
+
+func formatNitsGitPathspec(gitRel string, caseInsensitive bool) string {
+	if caseInsensitive {
+		return ":(icase,literal)" + gitRel
+	}
+	return ":(literal)" + gitRel
+}
+
+func joinGitSubpathNits(repoSubpath, relPosix string) string {
+	if repoSubpath == "" {
+		return relPosix
+	}
+	return path.Join(repoSubpath, relPosix)
+}
+
+func sameRelPathNits(a, b string, caseInsensitive bool) bool {
+	if caseInsensitive {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func stripRelDirPrefixNits(rel, relDir string, caseInsensitive bool) (string, bool) {
+	prefix := relDir + "/"
+	if len(rel) <= len(prefix) {
+		return "", false
+	}
+	if caseInsensitive {
+		if !strings.EqualFold(rel[:len(prefix)], prefix) {
+			return "", false
+		}
+		return rel[len(prefix):], true
+	}
+	if !strings.HasPrefix(rel, prefix) {
+		return "", false
+	}
+	return rel[len(prefix):], true
+}
+
+func parseStagedNitsEntries(raw string) []stagedNitEntry {
+	if raw == "" {
+		return nil
+	}
+	byPath := make(map[string]stagedNitEntry)
+	bestRank := make(map[string]int)
+	for _, rec := range strings.Split(raw, "\x00") {
+		if rec == "" {
+			continue
+		}
+		meta, gitPath, ok := strings.Cut(rec, "\t")
+		if !ok || gitPath == "" {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) < 3 {
+			continue
+		}
+		mode, oid, stage := fields[0], fields[1], fields[2]
+		rank := 3
+		switch stage {
+		case "0":
+			rank = 0
+		case "2":
+			rank = 1
+		case "3":
+			rank = 2
+		}
+		isLink := mode == "120000"
+		nonReg := mode != "100644" && mode != "100755"
+		prev, exists := byPath[gitPath]
+		if !exists || rank < bestRank[gitPath] {
+			bestRank[gitPath] = rank
+			if exists && prev.isLink {
+				isLink = true
+			}
+			byPath[gitPath] = stagedNitEntry{
+				gitPath: gitPath,
+				mode:    mode,
+				oid:     oid,
+				isLink:  isLink,
+				nonReg:  nonReg || isLink,
+			}
+		} else if isLink {
+			prev.isLink = true
+			prev.nonReg = true
+			prev.mode = mode
+			byPath[gitPath] = prev
+		}
+	}
+	out := make([]stagedNitEntry, 0, len(byPath))
+	for _, ent := range byPath {
+		out = append(out, ent)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].gitPath < out[j].gitPath })
+	return out
+}
+
+func listStagedNitsEntries(ctx context.Context, resolvedTop, gitRel string, caseInsensitive bool) ([]stagedNitEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	lsRes, lsErr := gitutil.RunGit(
+		ctx,
+		resolvedTop,
+		"-c", "core.quotepath=false",
+		"ls-files", "-s", "-z", "--",
+		formatNitsGitPathspec(gitRel, caseInsensitive),
+	)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if lsErr != nil {
+		return nil, wrapConfigError(
+			lsErr,
+			"unable to inspect staged git index for %s: %s",
+			prescreens.RedactSecretsInText(gitRel),
+			gitutil.FormatGitErrDetail(lsErr, lsRes.Stderr),
+		)
+	}
+	return parseStagedNitsEntries(lsRes.Stdout), nil
+}
+
+func readStagedNitBlob(ctx context.Context, resolvedTop, oid, displayPath string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := gitutil.ValidateGitRef(oid); err != nil || strings.Contains(oid, ":") {
+		return "", newConfigError("invalid staged git object ID for %s", prescreens.RedactSecretsInText(displayPath))
+	}
+	res, err := gitutil.RunGitWithLimits(
+		ctx,
+		resolvedTop,
+		MaxNitFileBytes,
+		gitutil.DefaultMaxStderrBytes,
+		"cat-file", "blob", oid,
+	)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+	if err != nil {
+		if errors.Is(err, gitutil.ErrOutputTooLarge) {
+			return "", wrapConfigError(
+				err,
+				"staged nit file %s exceeds maximum allowed size (%d bytes)",
+				prescreens.RedactSecretsInText(displayPath),
+				MaxNitFileBytes,
+			)
+		}
+		return "", wrapConfigError(
+			err,
+			"unable to read staged nit file %s: %s",
+			prescreens.RedactSecretsInText(displayPath),
+			gitutil.FormatGitErrDetail(err, res.Stderr),
+		)
+	}
+	if !utf8.ValidString(res.Stdout) {
+		return "", wrapConfigError(fsutil.ErrInvalidUTF8, "staged nit file is not valid UTF-8: %s", prescreens.RedactSecretsInText(displayPath))
+	}
+	return res.Stdout, nil
+}
+
+func checkStagedMonolithicNitsFiles(
+	ctx context.Context,
+	resolvedTop, repoSubpath string,
+	caseInsensitive bool,
+	cfg *config.Config,
+	explicitNitsDir string,
+) ([]string, error) {
+	sortedCands := monolithicNitsCandidates(cfg, explicitNitsDir)
+	seen := make(map[string]bool)
+	var found []string
+	for _, relPosix := range sortedCands {
+		entries, err := listStagedNitsEntries(ctx, resolvedTop, joinGitSubpathNits(repoSubpath, relPosix), caseInsensitive)
+		if err != nil {
+			return nil, err
+		}
+		for _, ent := range entries {
+			rel, inside := prescreens.ToRepoRel(ent.gitPath, repoSubpath, caseInsensitive)
+			if !inside || !sameRelPathNits(rel, relPosix, caseInsensitive) {
+				continue
+			}
+			if ent.isLink {
+				return nil, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to inspect staged symlink %s", prescreens.RedactSecretsInText(rel))
+			}
+			if ent.nonReg {
+				return nil, newConfigError("staged monolithic nits entry has non-regular git mode %s: %s", ent.mode, prescreens.RedactSecretsInText(rel))
+			}
+			if !seen[rel] {
+				seen[rel] = true
+				found = append(found, rel)
+			}
+		}
+	}
+	sort.Strings(found)
+	return found, nil
+}
+
+func scanStagedNitsDir(
+	ctx context.Context,
+	resolvedTop, repoSubpath, relDir string,
+	caseInsensitive bool,
+) (*NitsScanResult, error) {
+	entries, err := listStagedNitsEntries(ctx, resolvedTop, joinGitSubpathNits(repoSubpath, relDir), caseInsensitive)
+	if err != nil {
+		return nil, err
+	}
+
+	type targetBlob struct {
+		rel string
+		oid string
+	}
+	var targets []targetBlob
+	for _, ent := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		rel, inside := prescreens.ToRepoRel(ent.gitPath, repoSubpath, caseInsensitive)
+		if !inside || rel == "" || rel == "." {
+			continue
+		}
+		if sameRelPathNits(rel, relDir, caseInsensitive) {
+			if ent.isLink {
+				return nil, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to traverse staged symlink %s", prescreens.RedactSecretsInText(rel))
+			}
+			return nil, newConfigError("staged nits_dir path is not a directory: %s", prescreens.RedactSecretsInText(relDir))
+		}
+		suffix, under := stripRelDirPrefixNits(rel, relDir, caseInsensitive)
+		if !under || suffix == "" {
+			continue
+		}
+		if ent.isLink {
+			return nil, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to inspect staged symlink %s", prescreens.RedactSecretsInText(rel))
+		}
+		if strings.Contains(suffix, "/") {
+			continue
+		}
+		if ent.nonReg {
+			return nil, newConfigError("staged nits entry has non-regular git mode %s: %s", ent.mode, prescreens.RedactSecretsInText(rel))
+		}
+		if strings.EqualFold(suffix, "readme.md") || !strings.HasSuffix(strings.ToLower(suffix), ".md") {
+			continue
+		}
+		targets = append(targets, targetBlob{rel: rel, oid: ent.oid})
+		if len(targets) > maxStagedNitsFiles {
+			return nil, newConfigError(
+				"staged %s directory exceeds %d-file safety scan limit",
+				prescreens.RedactSecretsInText(relDir),
+				maxStagedNitsFiles,
+			)
+		}
+	}
+
+	parsedFiles := make([]*NitsFile, 0, len(targets))
+	for _, t := range targets {
+		text, rerr := readStagedNitBlob(ctx, resolvedTop, t.oid, t.rel)
+		if rerr != nil {
+			return nil, rerr
+		}
+		parsedFiles = append(parsedFiles, ParseNitsText(text, t.rel, t.rel, fileStem(t.rel)))
+	}
+	return aggregateParsedNitsFiles(parsedFiles), nil
 }
 
 func detectExemptReviewFilesDrift(cfg *config.Config, severity string) []NitLintIssue {
@@ -580,6 +872,7 @@ func LintNits(ctx context.Context, repoRoot string, opts LintOptions) (*LintResu
 		labelRoot       string
 		absDir          string
 		checkDir        bool
+		stagedScanRes   *NitsScanResult
 	)
 
 	if cfg.Mode == config.ModeGlobal {
@@ -623,30 +916,64 @@ func LintNits(ctx context.Context, repoRoot string, opts LintOptions) (*LintResu
 			if valErr != nil {
 				return nil, valErr
 			}
-			monolithicFiles, monoErr := checkMonolithicNitsFiles(root, cfg, relDir)
-			if monoErr != nil {
-				return nil, monoErr
-			}
-			for _, mf := range monolithicFiles {
-				issues = append(issues, NitLintIssue{
-					Severity: "FAIL",
-					Code:     "monolithic_nits_file",
-					File:     mf,
-					Detail:   fmt.Sprintf("monolithic %s found while categorized docs.nits_dir (%s) is enabled; split into %s/<category>.md", mf, relDir, relDir),
-				})
+
+			usedStaged := false
+			if opts.StagedOnly {
+				gitTop, topErr := gitutil.RepoRoot(ctx, root)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				if topErr == nil {
+					usedStaged = true
+					resolvedTop, repoSubpath := gitutil.ResolveRepoSubpath(gitTop, root)
+					caseInsensitive := isGitIgnorecaseNits(ctx, resolvedTop)
+					monolithicFiles, monoErr := checkStagedMonolithicNitsFiles(ctx, resolvedTop, repoSubpath, caseInsensitive, cfg, relDir)
+					if monoErr != nil {
+						return nil, monoErr
+					}
+					for _, mf := range monolithicFiles {
+						issues = append(issues, NitLintIssue{
+							Severity: "FAIL",
+							Code:     "monolithic_nits_file",
+							File:     mf,
+							Detail:   fmt.Sprintf("monolithic %s found while categorized docs.nits_dir (%s) is enabled; split into %s/<category>.md", mf, relDir, relDir),
+						})
+					}
+					stagedScanRes, err = scanStagedNitsDir(ctx, resolvedTop, repoSubpath, relDir, caseInsensitive)
+					if err != nil {
+						return nil, err
+					}
+					nitsDirLabel = relDir
+					checkDir = true
+				}
 			}
 
-			absDir, err = assertContainedNoSymlinks(filepath.Join(root, filepath.FromSlash(relDir)), root)
-			if err != nil {
-				return nil, err
+			if !usedStaged {
+				monolithicFiles, monoErr := checkMonolithicNitsFiles(root, cfg, relDir)
+				if monoErr != nil {
+					return nil, monoErr
+				}
+				for _, mf := range monolithicFiles {
+					issues = append(issues, NitLintIssue{
+						Severity: "FAIL",
+						Code:     "monolithic_nits_file",
+						File:     mf,
+						Detail:   fmt.Sprintf("monolithic %s found while categorized docs.nits_dir (%s) is enabled; split into %s/<category>.md", mf, relDir, relDir),
+					})
+				}
+
+				absDir, err = assertContainedNoSymlinks(filepath.Join(root, filepath.FromSlash(relDir)), root)
+				if err != nil {
+					return nil, err
+				}
+				if info, statErr := os.Stat(absDir); statErr == nil && !info.IsDir() {
+					return nil, newConfigError("nits_dir path is not a directory: %s", relDir)
+				}
+				containmentRoot = root
+				labelRoot = root
+				nitsDirLabel = relDir
+				checkDir = true
 			}
-			if info, statErr := os.Stat(absDir); statErr == nil && !info.IsDir() {
-				return nil, newConfigError("nits_dir path is not a directory: %s", relDir)
-			}
-			containmentRoot = root
-			labelRoot = root
-			nitsDirLabel = relDir
-			checkDir = true
 		} else if len(issues) == 0 {
 			skipped := &LintResult{
 				OK:      true,
@@ -662,9 +989,13 @@ func LintNits(ctx context.Context, repoRoot string, opts LintOptions) (*LintResu
 
 	var scanRes *NitsScanResult
 	if checkDir {
-		scanRes, err = ScanNitsDir(containmentRoot, labelRoot, absDir)
-		if err != nil {
-			return nil, err
+		if stagedScanRes != nil {
+			scanRes = stagedScanRes
+		} else {
+			scanRes, err = ScanNitsDir(containmentRoot, labelRoot, absDir)
+			if err != nil {
+				return nil, err
+			}
 		}
 		for _, mf := range scanRes.MissingTableFiles {
 			issues = append(issues, NitLintIssue{

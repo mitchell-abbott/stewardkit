@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -823,6 +824,79 @@ func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
 			Env:     orphanEnv,
 		}); cerr == nil {
 			t.Errorf("canceled context RunGitHook expected error, got (%+v, nil)", resCancel)
+		}
+	})
+
+	t.Run("PRE130B_SEC4_UTF8SubpathAndSecretScanAndSEC5CommitMsgSymlinkDotDot", func(t *testing.T) {
+		// PRE130B-SEC-4a: toRepoRelativePaths handles UTF-8 case-fold byte-length shifts (K U+212A, İ U+0130)
+		// without panicking or mis-slicing.
+		kelvinSub := "\u212a" // 3 bytes, folds to 'k' (1 byte)
+		gotKelvin := toRepoRelativePaths([]string{"k/docs/intent.md", "other/a.go"}, kelvinSub, true)
+		if len(gotKelvin) != 1 || gotKelvin[0] != "docs/intent.md" {
+			t.Errorf("toRepoRelativePaths(K, caseInsensitive=true) = %v, want [docs/intent.md]", gotKelvin)
+		}
+		gotKelvinRev := toRepoRelativePaths([]string{"\u212a/docs/intent.md"}, "k", true)
+		if len(gotKelvinRev) != 1 || gotKelvinRev[0] != "docs/intent.md" {
+			t.Errorf("toRepoRelativePaths(k vs K, caseInsensitive=true) = %v, want [docs/intent.md]", gotKelvinRev)
+		}
+		dottedISub := "\u0130" // 2 bytes, strings.ToLower produces 3 bytes ('i' + U+0307)
+		gotDottedI := toRepoRelativePaths([]string{"\u0130/app.go", "i/app.go"}, dottedISub, true)
+		if len(gotDottedI) != 1 || gotDottedI[0] != "app.go" {
+			t.Errorf("toRepoRelativePaths(İ, caseInsensitive=true) = %v, want [app.go]", gotDottedI)
+		}
+		gotASCII := toRepoRelativePaths([]string{"Services/API/app.go", "services/api"}, "services/api", true)
+		if len(gotASCII) != 1 || gotASCII[0] != "app.go" {
+			t.Errorf("toRepoRelativePaths(Services/API, caseInsensitive=true) = %v, want [app.go]", gotASCII)
+		}
+
+		// PRE130B-SEC-4b: checkPreCommitSecretScan honors caseInsensitive for monorepo subpaths.
+		monoRepo, _, _ := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, monoRepo, "checkout", "-b", "feat/sec4-ci-mono")
+		runTestGit(t, monoRepo, "config", "core.ignorecase", "true")
+		synthTok := "ghp_" + strings.Repeat("aB1cD2eF3gH4", 3)
+		writeTestFile(t, filepath.Join(monoRepo, "SERVICES", "API", "secret.go"), "package api\nconst t = \""+synthTok+"\"\n", 0o644)
+		runTestGit(t, monoRepo, "add", "SERVICES/API/secret.go")
+		resCI := checkPreCommitSecretScan(ctx, monoRepo, "services/api", true)
+		if resCI.Status != checks.StatusFail || !strings.Contains(resCI.Detail, "github_token") {
+			t.Errorf("checkPreCommitSecretScan(caseInsensitive=true) = %+v, want FAIL/github_token", resCI)
+		}
+		resCS := checkPreCommitSecretScan(ctx, monoRepo, "services/api", false)
+		if resCS.Status != checks.StatusPass {
+			t.Errorf("checkPreCommitSecretScan(caseInsensitive=false) = %+v, want PASS", resCS)
+		}
+
+		// PRE130B-SEC-5: readCommitMsgFileSafe rejects symlink/../ collapse, trailing separators, dot leaves, and NUL bytes.
+		msgRepo := t.TempDir()
+		realMsgDir := filepath.Join(msgRepo, "realdir")
+		if err := os.MkdirAll(realMsgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(msgRepo, "COMMIT_EDITMSG"), "feat: safe commit message\n", 0o644)
+		gotMsg, err := readCommitMsgFileSafe(msgRepo, "COMMIT_EDITMSG")
+		if err != nil || !strings.Contains(gotMsg, "safe commit message") {
+			t.Fatalf("readCommitMsgFileSafe(valid) = (%q, %v), want valid message", gotMsg, err)
+		}
+		for _, bad := range []string{
+			"COMMIT_EDITMSG/",
+			`COMMIT_EDITMSG\`,
+			"realdir/.",
+			"realdir/..",
+			"COMMIT_EDITMSG\x00extra",
+		} {
+			if _, err := readCommitMsgFileSafe(msgRepo, bad); err == nil {
+				t.Errorf("readCommitMsgFileSafe(%q) succeeded, want error", bad)
+			}
+		}
+		if runtime.GOOS != "windows" {
+			outsideTarget := t.TempDir()
+			writeTestFile(t, filepath.Join(outsideTarget, "COMMIT_EDITMSG"), "feat: escaped\n", 0o644)
+			symDir := filepath.Join(msgRepo, "symlink_dir")
+			if err := os.Symlink(outsideTarget, symDir); err != nil {
+				t.Fatalf("Symlink: %v", err)
+			}
+			if _, err := readCommitMsgFileSafe(msgRepo, "symlink_dir/../COMMIT_EDITMSG"); err == nil {
+				t.Errorf("readCommitMsgFileSafe(symlink_dir/../COMMIT_EDITMSG) succeeded, want symlink-before-dotdot error")
+			}
 		}
 	})
 }

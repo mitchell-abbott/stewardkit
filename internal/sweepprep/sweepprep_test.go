@@ -7582,4 +7582,220 @@ func TestPrepareSweepWave4AGates(t *testing.T) {
 				len(bRep.Chunks), bRep.SecurityAuditRequired, bRep.PerformanceAuditRequired)
 		}
 	})
+
+	t.Run("PRE130B_SEC6_CoreIgnorecaseMonorepoScopeParity", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		homeClean := filepath.Join(tmp, "home-clean")
+		homeDirty := filepath.Join(tmp, "home-dirty")
+		for _, d := range []string{homeClean, homeDirty} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		mono := filepath.Join(tmp, "mono")
+		trackedSub := filepath.Join(mono, "Services", "Api")
+		if err := os.MkdirAll(trackedSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, mono, "init", "-b", "main")
+		runGitTest(t, mono, "config", "user.email", "test@example.com")
+		runGitTest(t, mono, "config", "user.name", "Test")
+		runGitTest(t, mono, "config", "core.ignorecase", "true")
+
+		tomlCfg := "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"subagents\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\nno_test_figures_in_docs = false\nsecurity_audit_mode = \"auto\"\n"
+		mainGo := "package api\n\nfunc Health() string { return \"ok\" }\n"
+		writeF := func(p, content string) {
+			t.Helper()
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeF(filepath.Join(trackedSub, ".stewardkit.toml"), tomlCfg)
+		writeF(filepath.Join(trackedSub, "main.go"), mainGo)
+		runGitTest(t, mono, "add", ".")
+		runGitTest(t, mono, "commit", "-m", "initial monorepo service")
+		runGitTest(t, mono, "checkout", "-b", "feat/icase-monorepo")
+
+		// Commit a security-sensitive file with a synthetic secret under Services/Api/auth.go.
+		fakeToken := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		authGo := "package api\n\nimport \"crypto/subtle\"\n\nconst leaked = \"" + fakeToken + "\"\n\nfunc VerifyToken(a, b []byte) bool {\n\treturn subtle.ConstantTimeCompare(a, b) == 1\n}\n"
+		writeF(filepath.Join(trackedSub, "auth.go"), authGo)
+		runGitTest(t, mono, "add", "Services/Api/auth.go")
+		runGitTest(t, mono, "commit", "-m", "add auth verification")
+
+		// Create lowercase on-disk subpath services/api while Git index/HEAD retains Services/Api/...
+		// cleanly on BOTH case-insensitive (macOS/Windows) and case-sensitive (Linux) filesystems.
+		subDir := filepath.Join(mono, "services", "api")
+		if _, err := os.Stat(subDir); err == nil {
+			if err := os.Rename(filepath.Join(mono, "Services"), filepath.Join(mono, "Services_tmp")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(mono, "Services_tmp"), filepath.Join(mono, "services")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(mono, "services", "Api"), filepath.Join(mono, "services", "Api_tmp")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(mono, "services", "Api_tmp"), subDir); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			writeF(filepath.Join(subDir, ".stewardkit.toml"), tomlCfg)
+			writeF(filepath.Join(subDir, "main.go"), mainGo)
+			writeF(filepath.Join(subDir, "auth.go"), authGo)
+			writeF(filepath.Join(mono, ".git", "info", "exclude"), "/services/\n")
+		}
+
+		// 1. Clean PrepareSweep: sees Services/Api/auth.go via :(icase,literal)services/api,
+		// triggers security audit + secret prescreen, and mints a receipt requiring security-audit.
+		repClean, err := PrepareSweep(ctx, subDir, SweepOptions{
+			HomeDir:       homeClean,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(icase clean): %v", err)
+		}
+		if repClean.Dirty {
+			t.Fatalf("PrepareSweep(icase clean) Dirty=true (%v), want false", repClean.DirtyFiles)
+		}
+		if repClean.ZeroChangeExit {
+			t.Fatalf("PrepareSweep(icase clean) ZeroChangeExit=true, want false")
+		}
+		hasAuthRev := false
+		for _, cf := range repClean.ReviewableFiles {
+			if cf.Path == "auth.go" {
+				hasAuthRev = true
+				break
+			}
+		}
+		if !hasAuthRev {
+			t.Errorf("PrepareSweep(icase clean) ReviewableFiles = %+v, want auth.go", repClean.ReviewableFiles)
+		}
+		if strings.TrimSpace(repClean.DiffText) == "" {
+			t.Errorf("PrepareSweep(icase clean) DiffText is empty, want non-empty diff for Services/Api/auth.go")
+		}
+		if !repClean.SecurityAuditRequired {
+			t.Errorf("PrepareSweep(icase clean) SecurityAuditRequired = false, want true")
+		}
+		hasSecretFinding := false
+		for _, pf := range repClean.PrescreenFindings {
+			if pf.Category == "secret" {
+				hasSecretFinding = true
+				break
+			}
+		}
+		if !hasSecretFinding {
+			t.Errorf("PrepareSweep(icase clean) PrescreenFindings = %+v, want secret_scan finding", repClean.PrescreenFindings)
+		}
+		if !containsString(repClean.RequiredReviewPasses, sweepreceipt.PassSecurityAudit) {
+			t.Errorf("PrepareSweep(icase clean) RequiredReviewPasses = %v, want security-audit", repClean.RequiredReviewPasses)
+		}
+		verClean, vErr := sweepreceipt.VerifyReceipt(ctx, subDir, sweepreceipt.VerifyOptions{
+			BaseRef: "main",
+			HomeDir: homeClean,
+		})
+		if vErr != nil {
+			t.Fatalf("VerifyReceipt(icase clean): %v", vErr)
+		}
+		if !containsString(verClean.RequiredReviewPasses, sweepreceipt.PassSecurityAudit) {
+			t.Errorf("minted receipt RequiredReviewPasses = %v, want security-audit", verClean.RequiredReviewPasses)
+		}
+
+		// 2. PrepareBaselineSweep: git ls-files --stage -z -- :(icase,literal)services/api discovers tracked files.
+		baseRep, err := PrepareBaselineSweep(ctx, subDir, BaselineOptions{
+			HomeDir:       homeClean,
+			IncludeSkills: Bool(false),
+			SkipChecks:    true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep(icase): %v", err)
+		}
+		if baseRep.TotalTrackedFiles < 3 || len(baseRep.Chunks) == 0 {
+			t.Errorf("PrepareBaselineSweep(icase) TotalTrackedFiles=%d Chunks=%d, want >=3 files and >=1 chunk", baseRep.TotalTrackedFiles, len(baseRep.Chunks))
+		}
+		foundBaselineAuth := false
+		for _, ch := range baseRep.Chunks {
+			if containsString(ch.Files, "auth.go") {
+				foundBaselineAuth = true
+				break
+			}
+		}
+		if !foundBaselineAuth {
+			t.Errorf("PrepareBaselineSweep(icase) chunks did not include auth.go: %+v", baseRep.Chunks)
+		}
+
+		// 3. Dirty working-tree modification under Services/Api/main.go:
+		// (a) PrepareSweep sees Dirty=true and refuses to mint a receipt;
+		// (b) preparePreCommitSweep sees main.go + auth.go and SecurityAuditRequired=true;
+		// (c) prepareSimplifyScopeSweep sees Dirty=true.
+		writeF(filepath.Join(trackedSub, "main.go"), "package api\n\nfunc Health() string { return \"dirty\" }\n")
+
+		repDirty, err := PrepareSweep(ctx, subDir, SweepOptions{
+			HomeDir:       homeDirty,
+			IncludeSkills: Bool(false),
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(icase dirty): %v", err)
+		}
+		if !repDirty.Dirty || !containsString(repDirty.DirtyFiles, "main.go") {
+			t.Errorf("PrepareSweep(icase dirty) Dirty=%v DirtyFiles=%v, want true containing main.go", repDirty.Dirty, repDirty.DirtyFiles)
+		}
+		if strings.Contains(repDirty.BundleMarkdown, "recorded in external sweep receipt store.") {
+			t.Errorf("PrepareSweep(icase dirty) must not record pending receipt when dirty")
+		}
+		verDirty, vdErr := sweepreceipt.VerifyReceipt(ctx, subDir, sweepreceipt.VerifyOptions{
+			BaseRef: "main",
+			HomeDir: homeDirty,
+		})
+		if vdErr != nil || verDirty.OK || len(verDirty.RequiredReviewPasses) != 0 {
+			t.Errorf("VerifyReceipt(icase dirty) = (%+v, %v), want no receipt minted", verDirty, vdErr)
+		}
+
+		// Stage an uncommitted security-sensitive edit to Services/Api/auth.go while leaving
+		// Services/Api/main.go unstaged so pre-commit verifies BOTH staged and unstaged :(icase,literal) paths.
+		writeF(filepath.Join(trackedSub, "auth.go"), authGo+"\nfunc VerifyAdmin(a, b []byte) bool { return subtle.ConstantTimeCompare(a, b) == 1 }\n")
+		runGitTest(t, mono, "add", "Services/Api/auth.go")
+
+		repPC, err := PrepareSweep(ctx, subDir, SweepOptions{
+			HomeDir:       homeDirty,
+			IncludeSkills: Bool(false),
+			PreCommit:     true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(icase pre-commit): %v", err)
+		}
+		pcPaths := make([]string, 0, len(repPC.ReviewableFiles))
+		for _, cf := range repPC.ReviewableFiles {
+			pcPaths = append(pcPaths, cf.Path)
+		}
+		if !containsString(pcPaths, "main.go") || !containsString(pcPaths, "auth.go") {
+			t.Errorf("pre-commit ReviewableFiles = %v, want main.go and auth.go", pcPaths)
+		}
+		if !repPC.SecurityAuditRequired {
+			t.Errorf("pre-commit SecurityAuditRequired = false, want true")
+		}
+
+		repSimp, err := PrepareSweep(ctx, subDir, SweepOptions{
+			HomeDir:       homeDirty,
+			IncludeSkills: Bool(false),
+			Simplify:      true,
+			ScopePaths:    []string{"auth.go"},
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(icase simplify --scope): %v", err)
+		}
+		if !repSimp.Dirty || !containsString(repSimp.DirtyFiles, "main.go") {
+			t.Errorf("simplify --scope Dirty=%v DirtyFiles=%v, want true containing main.go", repSimp.Dirty, repSimp.DirtyFiles)
+		}
+	})
 }

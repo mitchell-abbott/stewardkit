@@ -1421,6 +1421,8 @@ type gitContextCache struct {
 	gateDiffParsed         *parsedUnifiedDiff
 	scopedDiffCache        map[string]parsedUnifiedDiff
 	stagedIndexOIDs        map[string]stagedIndexEntry
+	stagedIndexQueried     map[string]bool
+	stagedIndexLower       map[string][]string
 	stagedBlobs            map[string]cachedGitBlob
 }
 
@@ -4161,17 +4163,23 @@ func appendBoundedExcludePathspecs(dir string, baseArgs, exemptGit []string, bud
 
 // chunkLiteralPathspecs splits literal pathspecs into batches whose estimated
 // command-line length fits within budgetBytes (always emitting at least one
-// pathspec per batch so progress is guaranteed).
-func chunkLiteralPathspecs(dir string, baseArgs, gitPaths []string, budgetBytes int) [][]string {
+// pathspec per batch so progress is guaranteed). When caseInsensitive is true,
+// uses `:(icase,literal)` so Git matches paths case-insensitively under
+// core.ignorecase = true.
+func chunkLiteralPathspecs(dir string, baseArgs, gitPaths []string, caseInsensitive bool, budgetBytes int) [][]string {
 	if len(gitPaths) == 0 {
 		return nil
+	}
+	prefix := ":(literal)"
+	if caseInsensitive {
+		prefix = ":(icase,literal)"
 	}
 	baseUsed := estimateCmdBytes(dir, baseArgs)
 	var batches [][]string
 	var cur []string
 	used := baseUsed
 	for _, p := range gitPaths {
-		spec := ":(literal)" + p
+		spec := prefix + p
 		cost := len(spec) + 4
 		if len(cur) > 0 && used+cost > budgetBytes {
 			batches = append(batches, cur)
@@ -4350,7 +4358,7 @@ func collectGitPrescreenInputs(
 				reviewableRel = append(reviewableRel, item.rel)
 			}
 		}
-		for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseDivArgs, divGitPaths, cmdBudget) {
+		for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseDivArgs, divGitPaths, gctx.caseInsensitive, cmdBudget) {
 			divArgs := make([]string, 0, len(baseDivArgs)+len(batch))
 			divArgs = append(divArgs, baseDivArgs...)
 			divArgs = append(divArgs, batch...)
@@ -4389,7 +4397,7 @@ func collectGitPrescreenInputs(
 			for _, item := range headDivergent {
 				headGitPaths = append(headGitPaths, item.gitPath)
 			}
-			for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseHeadArgs, headGitPaths, cmdBudget) {
+			for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseHeadArgs, headGitPaths, gctx.caseInsensitive, cmdBudget) {
 				headArgs := make([]string, 0, len(baseHeadArgs)+len(batch))
 				headArgs = append(headArgs, baseHeadArgs...)
 				headArgs = append(headArgs, batch...)
@@ -5233,7 +5241,8 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 		findingsHygieneCheck = hygieneRep.Check
 	}
 	nitsHygieneCheck := CheckNitsHygiene(ctx, root, cfg, NitsHygieneOptions{
-		HomeDir: opts.HomeDir,
+		StagedOnly: opts.StagedOnly,
+		HomeDir:    opts.HomeDir,
 	})
 
 	checkList := make([]checks.CheckResult, 0, 16)

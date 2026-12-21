@@ -145,6 +145,13 @@ func ScanDiffSecrets(diffText, repoSubpath string, exemptPatterns []string) []Pr
 	return scanDiffSecrets(diffText, repoSubpath, exemptPatterns, false)
 }
 
+// ScanDiffSecretsWithOptions scans added unified-diff lines for high-confidence
+// secrets with configurable case-insensitive monorepo subpath matching.
+// Always returns a non-nil slice.
+func ScanDiffSecretsWithOptions(diffText, repoSubpath string, exemptPatterns []string, caseInsensitiveSubpath bool) []PrescreenFinding {
+	return scanDiffSecrets(diffText, repoSubpath, exemptPatterns, caseInsensitiveSubpath)
+}
+
 func scanDiffSecrets(diffText, repoSubpath string, exemptPatterns []string, caseInsensitiveSubpath bool) []PrescreenFinding {
 	findings := []PrescreenFinding{}
 	if diffText == "" {

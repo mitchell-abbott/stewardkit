@@ -412,6 +412,7 @@ type cachedGitBlob struct {
 
 type stagedBlobResult struct {
 	found   bool
+	oid     string
 	content string
 	err     error
 }
@@ -434,16 +435,29 @@ func parseLsFilesStageZ(raw string, dst map[string]stagedIndexEntry) []string {
 			continue
 		}
 		mode, candOID, stage := fields[0], fields[1], fields[2]
+		isLink := mode == "120000"
+		nonReg := mode != "100644" && mode != "100755"
 		if prevStage, hasPrev := stageByPath[gitPath]; hasPrev && prevStage == "0" && stage != "0" {
+			if isLink {
+				prev := dst[gitPath]
+				prev.isLink = true
+				prev.nonReg = true
+				prev.mode = mode
+				dst[gitPath] = prev
+			}
 			continue
 		}
+		prevEntry := dst[gitPath]
 		stageByPath[gitPath] = stage
 		entry := stagedIndexEntry{
 			exists: true,
 			mode:   mode,
 			oid:    candOID,
-			isLink: mode == "120000",
-			nonReg: mode != "100644" && mode != "100755",
+			isLink: isLink || prevEntry.isLink,
+			nonReg: nonReg || prevEntry.isLink,
+		}
+		if prevEntry.isLink {
+			entry.mode = "120000"
 		}
 		dst[gitPath] = entry
 		if !seen[gitPath] {
@@ -455,12 +469,65 @@ func parseLsFilesStageZ(raw string, dst map[string]stagedIndexEntry) []string {
 	return ordered
 }
 
+func (c *gitContextCache) recordStagedIndexEntries(raw string) []string {
+	if c.stagedIndexOIDs == nil {
+		c.stagedIndexOIDs = make(map[string]stagedIndexEntry)
+	}
+	if c.stagedIndexLower == nil {
+		c.stagedIndexLower = make(map[string][]string)
+	}
+	ordered := parseLsFilesStageZ(raw, c.stagedIndexOIDs)
+	for _, gp := range ordered {
+		lk := strings.ToLower(gp)
+		existing := c.stagedIndexLower[lk]
+		dup := false
+		for _, prev := range existing {
+			if prev == gp {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			existing = append(existing, gp)
+			sort.Strings(existing)
+			c.stagedIndexLower[lk] = existing
+		}
+	}
+	return ordered
+}
+
+func (c *gitContextCache) resolveStagedIndexEntry(reqPath string, caseInsensitive bool) (stagedIndexEntry, error) {
+	if !caseInsensitive {
+		return c.stagedIndexOIDs[reqPath], nil
+	}
+	matches := c.stagedIndexLower[strings.ToLower(reqPath)]
+	if len(matches) == 0 {
+		return stagedIndexEntry{exists: false}, nil
+	}
+	for _, m := range matches {
+		if ent := c.stagedIndexOIDs[m]; ent.isLink {
+			return stagedIndexEntry{exists: true, mode: "120000", isLink: true, nonReg: true}, nil
+		}
+	}
+	if len(matches) > 1 {
+		return stagedIndexEntry{exists: true}, fmt.Errorf(
+			"ambiguous case-colliding staged git index entries for %q: %s",
+			prescreens.RedactSecretsInText(reqPath),
+			prescreens.RedactSecretsInText(strings.Join(matches, ", ")),
+		)
+	}
+	return c.stagedIndexOIDs[matches[0]], nil
+}
+
 func (c *gitContextCache) loadStagedIndexEntries(gctx *gitCheckContext, gitPaths []string) error {
 	if gctx == nil || !gctx.inGitRepo || gctx.toplevelResolveErr != nil || len(gitPaths) == 0 {
 		return nil
 	}
 	if c.stagedIndexOIDs == nil {
 		c.stagedIndexOIDs = make(map[string]stagedIndexEntry, len(gitPaths))
+	}
+	if c.stagedIndexQueried == nil {
+		c.stagedIndexQueried = make(map[string]bool, len(gitPaths))
 	}
 
 	missingSet := make(map[string]bool)
@@ -469,8 +536,17 @@ func (c *gitContextCache) loadStagedIndexEntries(gctx *gitCheckContext, gitPaths
 		if p == "" || missingSet[p] {
 			continue
 		}
-		if _, cached := c.stagedIndexOIDs[p]; cached {
+		queryKey := p
+		if gctx.caseInsensitive {
+			queryKey = strings.ToLower(p)
+		}
+		if c.stagedIndexQueried[queryKey] {
 			continue
+		}
+		if !gctx.caseInsensitive {
+			if _, cached := c.stagedIndexOIDs[p]; cached {
+				continue
+			}
 		}
 		missingSet[p] = true
 		missingPaths = append(missingPaths, p)
@@ -487,7 +563,7 @@ func (c *gitContextCache) loadStagedIndexEntries(gctx *gitCheckContext, gitPaths
 		"-z",
 		"--",
 	}
-	for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseArgs, missingPaths, gitCmdBudgetBytes()) {
+	for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseArgs, missingPaths, gctx.caseInsensitive, gitCmdBudgetBytes()) {
 		args := make([]string, 0, len(baseArgs)+len(batch))
 		args = append(args, baseArgs...)
 		args = append(args, batch...)
@@ -498,12 +574,14 @@ func (c *gitContextCache) loadStagedIndexEntries(gctx *gitCheckContext, gitPaths
 				Err: lsErr,
 			}
 		}
-		parseLsFilesStageZ(lsRes.Stdout, c.stagedIndexOIDs)
+		c.recordStagedIndexEntries(lsRes.Stdout)
 	}
 	for _, p := range missingPaths {
-		if _, exists := c.stagedIndexOIDs[p]; !exists {
-			c.stagedIndexOIDs[p] = stagedIndexEntry{exists: false}
+		queryKey := p
+		if gctx.caseInsensitive {
+			queryKey = strings.ToLower(p)
 		}
+		c.stagedIndexQueried[queryKey] = true
 	}
 	return nil
 }
@@ -537,7 +615,7 @@ func (c *gitContextCache) listStagedPrefixEntries(gctx *gitCheckContext, gitPref
 			Err: lsErr,
 		}
 	}
-	return parseLsFilesStageZ(lsRes.Stdout, c.stagedIndexOIDs), nil
+	return c.recordStagedIndexEntries(lsRes.Stdout), nil
 }
 
 func readBoundedLine(br *bufio.Reader, maxLen int) (string, error) {
@@ -890,8 +968,8 @@ func (c *gitContextCache) readStagedBlobs(
 	needOIDSet := make(map[string]bool)
 	var needOIDs []string
 	for _, p := range gitPaths {
-		entry := c.stagedIndexOIDs[p]
-		if !entry.exists || entry.isLink || entry.nonReg || !oidHexRE.MatchString(entry.oid) {
+		entry, resolveErr := c.resolveStagedIndexEntry(p, gctx.caseInsensitive)
+		if resolveErr != nil || !entry.exists || entry.isLink || entry.nonReg || !oidHexRE.MatchString(entry.oid) {
 			continue
 		}
 		if cached, ok := c.stagedBlobs[entry.oid]; ok {
@@ -917,7 +995,11 @@ func (c *gitContextCache) readStagedBlobs(
 	}
 
 	for _, p := range gitPaths {
-		entry := c.stagedIndexOIDs[p]
+		entry, resolveErr := c.resolveStagedIndexEntry(p, gctx.caseInsensitive)
+		if resolveErr != nil {
+			results[p] = stagedBlobResult{found: true, err: resolveErr}
+			continue
+		}
 		if !entry.exists {
 			results[p] = stagedBlobResult{found: false}
 			continue
@@ -966,7 +1048,7 @@ func (c *gitContextCache) readStagedBlobs(
 			results[p] = stagedBlobResult{found: true, err: fsutil.ErrInvalidUTF8}
 			continue
 		}
-		results[p] = stagedBlobResult{found: true, content: blob.content}
+		results[p] = stagedBlobResult{found: true, oid: entry.oid, content: blob.content}
 	}
 	return results, nil
 }
@@ -1138,7 +1220,7 @@ func (c *gitContextCache) gateParsedDiffForCandidates(
 	baseArgs = append(baseArgs, "--")
 
 	out := newParsedUnifiedDiff()
-	for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseArgs, targetGitPaths, gitCmdBudgetBytes()) {
+	for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseArgs, targetGitPaths, gctx.caseInsensitive, gitCmdBudgetBytes()) {
 		args := make([]string, 0, len(baseArgs)+len(batch))
 		args = append(args, baseArgs...)
 		args = append(args, batch...)
@@ -2060,8 +2142,10 @@ func collectIntentDocRelFiles(containedPath, repoRoot string) ([]string, error) 
 	return collectContainedMarkdownRelFiles(containedPath, repoRoot, isMarkdownFileExt)
 }
 
-func scanContentForUnconfirmedIntent(relFile, content string, hits *[]string) {
-	redactedFile := prescreens.RedactSecretsInText(relFile)
+const maxCitedUnconfirmedIntent = 5
+
+func findUnconfirmedIntentLines(content string) []int {
+	var lineNos []int
 	var fence markdownFenceState
 	for idx, rawLine := range splitMarkdownLines(content) {
 		if fence.advance(rawLine) {
@@ -2069,8 +2153,26 @@ func scanContentForUnconfirmedIntent(relFile, content string, hits *[]string) {
 		}
 		prose := stripInlineCodeSpans(rawLine)
 		if unconfirmedIntentRE.MatchString(prose) {
-			*hits = append(*hits, fmt.Sprintf("%s:%d", redactedFile, idx+1))
+			lineNos = append(lineNos, idx+1)
 		}
+	}
+	return lineNos
+}
+
+func appendUnconfirmedIntentHits(relFile string, lineNos []int, cited *[]string, totalHits *int) {
+	if len(lineNos) == 0 {
+		return
+	}
+	*totalHits += len(lineNos)
+	if len(*cited) >= maxCitedUnconfirmedIntent {
+		return
+	}
+	redactedFile := prescreens.RedactSecretsInText(relFile)
+	for _, ln := range lineNos {
+		if len(*cited) >= maxCitedUnconfirmedIntent {
+			break
+		}
+		*cited = append(*cited, fmt.Sprintf("%s:%d", redactedFile, ln))
 	}
 }
 
@@ -2229,6 +2331,13 @@ func checkUnconfirmedIntentWithCache(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return checks.CheckResult{
+			Name:   "unconfirmed_intent",
+			Status: checks.StatusFail,
+			Detail: prescreens.RedactSecretsInText(err.Error()),
+		}
+	}
 	if cfg == nil {
 		return checks.CheckResult{
 			Name:   "unconfirmed_intent",
@@ -2289,7 +2398,8 @@ func checkUnconfirmedIntentWithCache(
 		}
 	}
 
-	var hits []string
+	var cited []string
+	totalHits := 0
 	usedStaged := false
 	if gitCache != nil && gitCache.stagedOnly {
 		gctx, gerr := gitCache.get()
@@ -2321,6 +2431,13 @@ func checkUnconfirmedIntentWithCache(
 				}
 			}
 			matchedRel, matchedGit := filterStagedIntentPaths(indexedPaths, relBaseSlash, gctx)
+			if len(matchedGit) > maxStagedTestsDocFiles {
+				return checks.CheckResult{
+					Name:   "unconfirmed_intent",
+					Status: checks.StatusFail,
+					Detail: fmt.Sprintf("staged %s directory exceeds %d-file safety scan limit (%d files)", prescreens.RedactSecretsInText(rawIntent), maxStagedTestsDocFiles, len(matchedGit)),
+				}
+			}
 			if len(matchedGit) == 0 {
 				return checks.CheckResult{
 					Name:   "unconfirmed_intent",
@@ -2336,7 +2453,15 @@ func checkUnconfirmedIntentWithCache(
 					Detail: prescreens.RedactSecretsInText(batchErr.Error()),
 				}
 			}
+			oidLines := make(map[string][]int, len(matchedGit))
 			for i, relFile := range matchedRel {
+				if err := ctx.Err(); err != nil {
+					return checks.CheckResult{
+						Name:   "unconfirmed_intent",
+						Status: checks.StatusFail,
+						Detail: prescreens.RedactSecretsInText(err.Error()),
+					}
+				}
 				res := blobs[matchedGit[i]]
 				if !res.found {
 					continue
@@ -2348,7 +2473,18 @@ func checkUnconfirmedIntentWithCache(
 						Detail: fmt.Sprintf("unable to read staged %s: %s", prescreens.RedactSecretsInText(relFile), prescreens.RedactSecretsInText(res.err.Error())),
 					}
 				}
-				scanContentForUnconfirmedIntent(relFile, res.content, &hits)
+				var lineNos []int
+				if res.oid != "" {
+					var cached bool
+					lineNos, cached = oidLines[res.oid]
+					if !cached {
+						lineNos = findUnconfirmedIntentLines(res.content)
+						oidLines[res.oid] = lineNos
+					}
+				} else {
+					lineNos = findUnconfirmedIntentLines(res.content)
+				}
+				appendUnconfirmedIntentHits(relFile, lineNos, &cited, &totalHits)
 			}
 		}
 	}
@@ -2362,6 +2498,13 @@ func checkUnconfirmedIntentWithCache(
 				Detail: prescreens.RedactSecretsInText(collectErr.Error()),
 			}
 			return res
+		}
+		if len(files) > maxStagedTestsDocFiles {
+			return checks.CheckResult{
+				Name:   "unconfirmed_intent",
+				Status: checks.StatusFail,
+				Detail: fmt.Sprintf("%s directory exceeds %d-file safety scan limit (%d files)", prescreens.RedactSecretsInText(rawIntent), maxStagedTestsDocFiles, len(files)),
+			}
 		}
 		if len(files) == 0 {
 			res := checks.CheckResult{
@@ -2383,6 +2526,13 @@ func checkUnconfirmedIntentWithCache(
 		defer rootHandle.Close()
 
 		for _, relFile := range files {
+			if err := ctx.Err(); err != nil {
+				return checks.CheckResult{
+					Name:   "unconfirmed_intent",
+					Status: checks.StatusFail,
+					Detail: prescreens.RedactSecretsInText(err.Error()),
+				}
+			}
 			content, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relFile, relFile, testparsers.MaxParserReadBytes)
 			if readErr != nil {
 				return checks.CheckResult{
@@ -2391,30 +2541,27 @@ func checkUnconfirmedIntentWithCache(
 					Detail: fmt.Sprintf("unable to read %s: %s", prescreens.RedactSecretsInText(relFile), prescreens.RedactSecretsInText(readErr.Error())),
 				}
 			}
-			scanContentForUnconfirmedIntent(relFile, content, &hits)
+			appendUnconfirmedIntentHits(relFile, findUnconfirmedIntentLines(content), &cited, &totalHits)
 		}
 	}
 
-	if len(hits) > 0 {
+	if totalHits > 0 {
 		status := checks.StatusWarn
 		if failOnUnconfirmed {
 			status = checks.StatusFail
 		}
-		const maxCited = 5
-		shown := hits
 		suffix := ""
-		if len(hits) > maxCited {
-			shown = hits[:maxCited]
-			suffix = fmt.Sprintf(" (+%d more)", len(hits)-maxCited)
+		if totalHits > len(cited) {
+			suffix = fmt.Sprintf(" (+%d more)", totalHits-len(cited))
 		}
 		return checks.CheckResult{
 			Name:   "unconfirmed_intent",
 			Status: status,
 			Detail: fmt.Sprintf(
 				"%d unconfirmed intent marker(s) in %s (%s%s) \u2014 confirm with owner and remove marker",
-				len(hits),
+				totalHits,
 				prescreens.RedactSecretsInText(rawIntent),
-				strings.Join(shown, ", "),
+				strings.Join(cited, ", "),
 				suffix,
 			),
 		}
@@ -3399,9 +3546,10 @@ func CheckRealCasesOnlyWithResolvedGit(
 
 // NitsHygieneOptions configures CheckNitsHygiene.
 type NitsHygieneOptions struct {
-	HomeDir  string
-	Env      map[string]string
-	Platform string
+	StagedOnly bool
+	HomeDir    string
+	Env        map[string]string
+	Platform   string
 }
 
 func summarizeNitsHygieneParts(parts []string) string {
@@ -3439,11 +3587,12 @@ func CheckNitsHygiene(ctx context.Context, root string, cfg *config.Config, opts
 	}
 
 	lintRes, err := nits.LintNits(ctx, root, nits.LintOptions{
-		Strict:   false,
-		HomeDir:  opts.HomeDir,
-		Env:      opts.Env,
-		Platform: opts.Platform,
-		Config:   cfg,
+		Strict:     false,
+		StagedOnly: opts.StagedOnly,
+		HomeDir:    opts.HomeDir,
+		Env:        opts.Env,
+		Platform:   opts.Platform,
+		Config:     cfg,
 	})
 	if err != nil {
 		res := checks.CheckResult{

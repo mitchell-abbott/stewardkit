@@ -1300,7 +1300,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		return nil, err
 	}
 
-	root, gitToplevel, repoSubpath, scope, err := resolveRepoAndGitRoot(ctx, rootPre)
+	root, gitToplevel, repoSubpath, scope, caseInsensitive, err := resolveRepoAndGitRoot(ctx, rootPre)
 	if err != nil {
 		return nil, err
 	}
@@ -1309,7 +1309,6 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		repoSubpath = ""
 		scope = "."
 	}
-	caseInsensitive := checkbar.IsGitIgnorecase(ctx, gitToplevel)
 
 	rawBase := cfg.Git.DefaultBranch
 	if opts.BaseRef != nil {

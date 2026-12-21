@@ -3347,6 +3347,177 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 		}
 	})
 
+	t.Run("PRE130B_SEC9_SEC10_StagedArchivesAndIgnorecaseParity", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		droppedLedger := "# Findings\n\n## Current Branch\n\n| Branch | Base | Status |\n| --- | --- | --- |\n| `feat/sec9` | `main` | Open |\n\n## Round 1 Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `F-DROP-1` | Dropped | — | Dropped | Verified out of bar |\n"
+		emptyActiveLedger := "# Findings\n\n## Current Branch\n\n| Branch | Base | Status |\n| --- | --- | --- |\n| `feat/sec9` | `main` | Open |\n\n## Round 1 Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| — | — | — | — | — |\n"
+		archiveWithDropped := "# Findings Archive\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `F-DROP-1` | Dropped | — | Dropped | Verified out of bar |\n"
+
+		// 1 & 2. StagedOnly ignores untracked/unstaged archives; passes once archive is staged.
+		repo := newFindingsTestRepo(t, ctx, tmp, "sec9_archives", installer.InitOptions{
+			Profile:      strPtr("standard"),
+			ScaffoldDocs: false,
+		})
+		initGitRepo(t, repo, "main")
+		if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "docs", "findings.md"), []byte(droppedLedger), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmdForFindingsTest(t, repo, "add", "docs/findings.md")
+		runGitCmdForFindingsTest(t, repo, "commit", "-m", "commit dropped finding")
+		runGitCmdForFindingsTest(t, repo, "checkout", "-b", "feat/sec9")
+
+		// Stage removal of F-DROP-1 from docs/findings.md, leave archives UNTRACKED on disk.
+		if err := os.WriteFile(filepath.Join(repo, "docs", "findings.md"), []byte(emptyActiveLedger), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmdForFindingsTest(t, repo, "add", "docs/findings.md")
+		if err := os.WriteFile(filepath.Join(repo, "docs", "findings-archive.md"), []byte(archiveWithDropped), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(repo, "docs", "findings", "archive"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "docs", "findings", "archive", "old.md"), []byte(archiveWithDropped), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		repUnstagedArch, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:    "main",
+			StagedOnly: true,
+			HomeDir:    home,
+		})
+		if err != nil || repUnstagedArch.OK || len(repUnstagedArch.DeletedDroppedIDs) != 1 {
+			t.Fatalf("StagedOnly=true with unstaged archive must still FAIL: err=%v rep=%+v", err, repUnstagedArch)
+		}
+
+		// Stage docs/findings-archive.md -> PASS.
+		runGitCmdForFindingsTest(t, repo, "add", "docs/findings-archive.md")
+		repStagedSingle, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:    "main",
+			StagedOnly: true,
+			HomeDir:    home,
+		})
+		if err != nil || !repStagedSingle.OK {
+			t.Fatalf("StagedOnly=true with staged docs/findings-archive.md must PASS: err=%v rep=%+v", err, repStagedSingle)
+		}
+
+		// Unstage single archive, stage docs/findings/archive/old.md -> PASS.
+		runGitCmdForFindingsTest(t, repo, "reset", "HEAD", "--", "docs/findings-archive.md")
+		runGitCmdForFindingsTest(t, repo, "add", "docs/findings/archive/old.md")
+		repStagedDir, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:    "main",
+			StagedOnly: true,
+			HomeDir:    home,
+		})
+		if err != nil || !repStagedDir.OK {
+			t.Fatalf("StagedOnly=true with staged docs/findings/archive/old.md must PASS: err=%v rep=%+v", err, repStagedDir)
+		}
+
+		// 3. Staged 120000 symlink at archive path fails closed with ErrSymlinkOrJunction.
+		runGitCmdForFindingsTest(t, repo, "reset", "HEAD", "--", "docs/findings/archive/old.md")
+		hashBlobInRepo := func(dir, content string) string {
+			t.Helper()
+			f := filepath.Join(tmp, "hash_blob_tmp")
+			if err := os.WriteFile(f, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("git", "hash-object", "-w", f)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git hash-object failed: %v\n%s", err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+		symOID := hashBlobInRepo(repo, "../../etc/passwd")
+		runGitCmdForFindingsTest(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+symOID+",docs/findings-archive.md")
+		if _, symArchErr := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:    "main",
+			StagedOnly: true,
+			HomeDir:    home,
+		}); !errors.Is(symArchErr, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("staged 120000 archive symlink err = %v, want ErrSymlinkOrJunction", symArchErr)
+		}
+
+		// 4, 5, 6, 7. core.ignorecase=true staged & base-commit parity tests.
+		icRepo := newFindingsTestRepo(t, ctx, tmp, "sec10_ignorecase", installer.InitOptions{
+			Profile:      strPtr("standard"),
+			ScaffoldDocs: false,
+		})
+		initGitRepo(t, icRepo, "main")
+		runGitCmdForFindingsTest(t, icRepo, "config", "core.ignorecase", "true")
+
+		hashContent := func(content string) string {
+			t.Helper()
+			return hashBlobInRepo(icRepo, content)
+		}
+
+		// Commit Docs/findings.md (mixed case) on main with a Dropped row.
+		baseOID := hashContent(droppedLedger)
+		runGitCmdForFindingsTest(t, icRepo, "update-index", "--add", "--cacheinfo", "100644,"+baseOID+",Docs/findings.md")
+		runGitCmdForFindingsTest(t, icRepo, "commit", "-m", "commit Docs/findings.md on main")
+		runGitCmdForFindingsTest(t, icRepo, "checkout", "-b", "feat/sec10")
+
+		// (7) Delete Dropped row in lowercase docs/findings.md -> base lookup MUST find Docs/findings.md and FAIL!
+		runGitCmdForFindingsTest(t, icRepo, "rm", "--cached", "Docs/findings.md")
+		emptyOID := hashContent(emptyActiveLedger)
+		runGitCmdForFindingsTest(t, icRepo, "update-index", "--add", "--cacheinfo", "100644,"+emptyOID+",docs/findings.md")
+		repBaseFold, err := CheckFindingsHygiene(ctx, icRepo, HygieneOptions{
+			BaseRef:    "main",
+			StagedOnly: true,
+			HomeDir:    home,
+		})
+		if err != nil || repBaseFold.OK || len(repBaseFold.DeletedDroppedIDs) != 1 {
+			t.Fatalf("core.ignorecase=true base Docs/findings.md deleted Dropped check = (%+v, %v), want FAIL with deleted F-DROP-1", repBaseFold, err)
+		}
+
+		// (4) Stage DOCS/findings.md with missing drop reason -> FAIL!
+		missingReasonDoc := "# Findings\n\n## Current Branch\n\n| Branch | Base | Status |\n| --- | --- | --- |\n| `feat/sec10` | `main` | Open |\n\n## Round 1 Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `F-BAD-1` | Dropped | — | Dropped | — |\n"
+		runGitCmdForFindingsTest(t, icRepo, "rm", "--cached", "docs/findings.md")
+		badOID := hashContent(missingReasonDoc)
+		runGitCmdForFindingsTest(t, icRepo, "update-index", "--add", "--cacheinfo", "100644,"+badOID+",DOCS/findings.md")
+		repUpper, err := CheckFindingsHygiene(ctx, icRepo, HygieneOptions{
+			BaseRef:    "main",
+			StagedOnly: true,
+			HomeDir:    home,
+		})
+		if err != nil || repUpper.OK || len(repUpper.List.MissingDropReasons) == 0 {
+			t.Fatalf("core.ignorecase=true staged DOCS/findings.md missing reason = (%+v, %v), want FAIL", repUpper, err)
+		}
+
+		// (6) Dual case-colliding staged DOCS/findings.md + docs/findings.md -> FAIL closed!
+		runGitCmdForFindingsTest(t, icRepo, "update-index", "--add", "--cacheinfo", "100644,"+baseOID+",docs/findings.md")
+		if _, ambErr := CheckFindingsHygiene(ctx, icRepo, HygieneOptions{
+			BaseRef:    "main",
+			StagedOnly: true,
+			HomeDir:    home,
+		}); ambErr == nil || !strings.Contains(ambErr.Error(), "ambiguous case-colliding") {
+			t.Fatalf("dual case-colliding staged findings err = %v, want ambiguous case-colliding error", ambErr)
+		}
+
+		// (5) Staged 120000 symlink at DOCS/findings.md -> FAIL with ErrSymlinkOrJunction!
+		runGitCmdForFindingsTest(t, icRepo, "rm", "--cached", "docs/findings.md", "DOCS/findings.md")
+		icSymOID := hashContent("../../etc/passwd")
+		runGitCmdForFindingsTest(t, icRepo, "update-index", "--add", "--cacheinfo", "120000,"+icSymOID+",DOCS/findings.md")
+		if _, icSymErr := CheckFindingsHygiene(ctx, icRepo, HygieneOptions{
+			BaseRef:    "main",
+			StagedOnly: true,
+			HomeDir:    home,
+		}); !errors.Is(icSymErr, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("core.ignorecase=true staged 120000 DOCS/findings.md err = %v, want ErrSymlinkOrJunction", icSymErr)
+		}
+	})
+
 	t.Run("IsKnownSummaryFileExtCanonicalLanguageParity", func(t *testing.T) {
 		// Every extension in all 27 canonical languages and 9 companion format families must be recognized.
 		for _, cap := range prescreens.CommentSyntaxLanguageRegistry {
