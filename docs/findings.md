@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `fix/pre-v130-security-audit-round2` | Dec 21, 2026, 11:32 AM CST | Pre-release v1.3.0 security re-audit fixes implemented | Fresh frozen sweep & independent pre-release v1.3.0 security re-audit |
+| `fix/pre-v130-security-audit-round2` | Dec 21, 2026, 11:32 AM CST | Completed (Dec 21, 2026, 12:41 PM CST) | Round 4 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Independent Triage 0 kept, 0 open follow-ups, 0 drops); all 11 post-fix pre-v1.3.0 security re-audit findings (PRE130B-SEC-1..11), 15 review findings (PRE130B-R1-1..10, R2-1..4, R3-1), and stage5_cli_test.go CI flake resolved. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -18,37 +18,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `PRE130B-SEC-1` | Keep | Bar #3 (High) | Closed | guard.go pure-FS git-control root protection (.git, gitdir:, commondir) across monorepo subdirs, worktrees, and submodules. |
-| `PRE130B-SEC-2` | Keep | Bar #3 (High) | Closed | guard.go hooks harness install --settings base anchoring, --user --home, HERMES_HOME, and sibling --home/--cache-dir external-state containment. |
-| `PRE130B-SEC-3` | Keep | Bar #3 (High) | Closed | guard.go user-config (init/backfill) and install-global (--uninstall/--home) classification, hard bans, and dry-run Cobra parity. |
-| `PRE130B-SEC-4` | Keep | Bar #3 (Medium) | Closed | git_run.go toRepoRelativePaths UTF-8 case-fold safety via prescreens.ToRepoRel and checkPreCommitSecretScan ScanDiffSecretsWithOptions core.ignorecase parity. |
-| `PRE130B-SEC-5` | Keep | Bar #3 (Low) | Closed | git_run.go readCommitMsgFileSafe NUL/trailing-separator rejection and CheckSymlinksBeforeDotDot before RawParentDirOS. |
-| `PRE130B-SEC-6` | Keep | Bar #3 (High) | Closed | sweepprep (all 4 callers) and skills/routing.go core.ignorecase=true :(icase,literal) scope parity. |
-| `PRE130B-SEC-7` | Keep | Bar #3 (High) | Closed | checkbar chunkLiteralPathspecs :(icase,literal) and gitContextCache case-folded staged index lookup with fail-closed symlink/ambiguity rejection. |
-| `PRE130B-SEC-8` | Keep | Bar #3 (Low) | Closed | checkbar checkUnconfirmedIntentWithCache 512-file cap, per-OID line memoization, bounded retained citations, and ctx.Err() checks. |
-| `PRE130B-SEC-9` | Keep | Bar #3 (Medium) | Closed | findings/hygiene.go --staged deleted-Dropped-ID archive verification strictly from staged git index blobs. |
-| `PRE130B-SEC-10` | Keep | Bar #3 (Medium) | Closed | findings/hygiene.go core.ignorecase=true staged :(icase,literal) lookup, symlink/ambiguity refusal, and case-folded ls-tree base lookup. |
-| `PRE130B-SEC-11` | Keep | Bar #3 (Low) | Closed | nits/lint.go and checkbar nits_hygiene StagedOnly index-backed lint with core.ignorecase=true and staged symlink refusal. |
-| `PRE130B-R1-1` | Keep | Bar #3 (High, Round 1) | Closed | hooks/guard.go unconditional sweep-prep external-state targets, HERMES_HOME on install-global/skills promote, Windows APPDATA/LOCALAPPDATA/USERPROFILE, and ~ expansion in --home/path flags. |
-| `PRE130B-R1-2` | Keep | Bar #3 (High, Round 1) | Closed | findings/hygiene.go exact-path verification on single-file ls-files lookups rejecting staged dir-prefix decoys. |
-| `PRE130B-R1-3` | Keep | Bar #3 (Medium, Round 1) | Closed | findings/hygiene.go unconditional ls-tree base-commit resolution rejecting 120000 symlinks, identical-OID collisions, maxFanout overflow, and ls-tree errors. |
-| `PRE130B-R1-4` | Keep | Bar #1/#3 (Medium, Round 1) | Closed | Consolidated IsGitIgnorecase, FormatLiteralPathspec, FormatSubpathScope, StagedIndexEntry/ParseLsFilesStageEntries/ListStagedEntries, and StreamBlobsBatch into internal/gitutil + UTF-8-safe prescreens.ToRepoRel. |
-| `PRE130B-R1-5` | Keep | Bar #1 / Performance (High, Round 1) | Closed | nits/lint.go streaming O(1) heap nitsScanAggregator + batched gitutil.StreamBlobsBatch with OID dedup and 4 * MaxNitFileBytes aggregate cap. |
-| `PRE130B-R1-6` | Keep | Bar #1 / Performance (Medium, Round 1) | Closed | findings/hygiene.go 2-phase batched staged archive streaming via gitutil.StreamBlobsBatch with OID dedup, early stop, and 4 * MaxFindingsFileBytes aggregate cap. |
-| `PRE130B-R1-7` | Keep | Bar #1 / Performance (Medium, Round 1) | Closed | checkbar/gates_wave4a.go O(1) dedup + lazy sort in recordStagedIndexEntries (skipping stagedIndexLower when !caseInsensitive) and 5-path cap in resolveStagedIndexEntry. |
-| `PRE130B-R1-8` | Keep | Bar #1 / Performance (Low, Round 1) | Closed | hooks/guard.go single-pass resolveTargetNormalizedPath eliminating 3x-4x redundant ResolvePathStrictCycles walks in targetHitsGitControlRoots. |
-| `PRE130B-R1-9` | Keep | Auto-Sweep Simplification (Low, Round 1) | Closed | nits/lint.go lossless lintProjectNitsDir extraction from LintNits. |
-| `PRE130B-R1-10` | Keep | Auto-Sweep Simplification (Low, Round 1) | Closed | checkbar/gates_wave4a.go lossless scanStagedUnconfirmedIntent/scanWorkingTreeUnconfirmedIntent decomposition from checkUnconfirmedIntentWithCache. |
-| `PRE130B-R2-1` | Keep | Bar #3 (High, Round 2) | Closed | hooks/guard.go Windows USERPROFILE > HOME precedence in buildStewardkitEvalCtx with symmetric defense-in-depth checks. |
-| `PRE130B-R2-2` | Keep | Bar #1 / Performance (High, Round 2) | Closed | nits/lint.go overflow-safe logical expanded bytes cap against maxTotalBytes, parse-once addParsedForTarget, and ctx.Err() check in scanStagedNitsDirWithLimits. |
-| `PRE130B-R2-3` | Keep | Bar #1 / Performance (Medium, Round 2) | Closed | checkbar/gates_wave4a.go cached per-lowercase-bucket collision resolution (invalidated on insert/update) and single-lookup reuse in readStagedBlobs. |
-| `PRE130B-R2-4` | Keep | Auto-Sweep Simplification (Low, Round 2) | Closed | checkbar/gates_wave4a.go delegate parseLsFilesStageZ to gitutil.ParseLsFilesStageEntries preserving sticky nonReg taint. |
-| `PRE130B-R3-1` | Keep | Bar #2 (Low, Round 3) | Closed | gitutil.ParseLsFilesStageEntries preserve tainting non-regular Mode (120000 / 160000) when propagating sticky IsLink/NonReg across multi-stage conflicts so checkbar, findings, and nits never emit "non-regular git mode 100644". |
+| — | — | — | — | None yet |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `fix/pre-v130-security-audit-round2` | Dec 21, 2026, 11:32 AM CST | Dec 21, 2026, 12:41 PM CST | — | Round 4 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Independent Triage 0 kept, 0 open follow-ups, 0 drops); all 11 post-fix pre-v1.3.0 security re-audit findings (PRE130B-SEC-1..11), 15 review findings (PRE130B-R1-1..10, R2-1..4, R3-1), and stage5_cli_test.go CI flake resolved. |
 | `fix/pre-v130-security-audit` | Dec 21, 2026, 9:56 AM CST | Dec 21, 2026, 10:36 AM CST | — | Round 2 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Independent Triage 0 kept, 0 open follow-ups, 0 drops); all 13 pre-v1.3.0 security audit findings (PRE130-SEC-1..13) and 8 Round 1 findings (PRE130-R1-1..8) resolved. |
 | `feat/wave5b-test-ci-simplify-clis` | Dec 20, 2026, 9:41 PM CST | Dec 20, 2026, 11:17 PM CST | — | Wave 5B (check-tests --scaffold --write, scaffold-ci --check/--pin-version, doctor scaffold_ci_drift, cleanup allowlist expansion, simplify-proof, and hooks guard hardening including Windows containmentRelativePath normalization) cleared Round 5 quad-review cleanly across Code, Security, Performance, and Refactoring with zero open findings. |
 | `feat/wave5a-git-delivery-clis` | Dec 20, 2026, 8:18 PM CST | Dec 20, 2026, 8:52 PM CST | — | Round 2 QUAD-CLEAN ALL 0s (Code 0/0/0/0, Security 0/0/0/0, Performance 0/0/0/0, Refactoring 0/0/0/0, Final Triage 0 kept): delivered Wave 5A branch start, checkpoint, and deliver CLIs, statusCheckRollup latest-run deduplication, and hooks guard parity across all modes. |
