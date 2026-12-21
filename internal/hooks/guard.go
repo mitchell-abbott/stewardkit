@@ -3486,6 +3486,13 @@ var stewardkitValueFlags = map[string]bool{
 	"--paths":          true,
 	"--repo":           true,
 	"--base":           true,
+	"--base-branch":    true,
+	"--pin-version":    true,
+	"--tests-doc":      true,
+	"--test-roots":     true,
+	"--ignore-globs":   true,
+	"--test-cmd":       true,
+	"--timeout":        true,
 	"--home":           true,
 	"--title":          true,
 	"--body":           true,
@@ -3496,9 +3503,16 @@ var stewardkitValueFlags = map[string]bool{
 	"--push-policy":    true,
 }
 
-func isMutatingStewardkitCommand(args []string) bool {
-	var positionals []string
-	dryRun := false
+func parseStewardkitBoolFlagVal(val string) bool {
+	switch strings.TrimSpace(val) {
+	case "true", "1", "t", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseStewardkitCommandFlags(args []string) (positionals []string, help, dryRun, check, write bool) {
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
 		if tok == "--" {
@@ -3509,23 +3523,35 @@ func isMutatingStewardkitCommand(args []string) bool {
 		}
 		lower := strings.ToLower(tok)
 		if lower == "--help" || lower == "-h" {
-			return false
+			help = true
+			continue
 		}
 		if lower == "--dry-run" {
 			dryRun = true
 			continue
 		}
 		if val, ok := strings.CutPrefix(lower, "--dry-run="); ok {
-			switch strings.TrimSpace(val) {
-			case "true", "1", "t", "yes":
-				dryRun = true
-			default:
-				dryRun = false
-			}
+			dryRun = parseStewardkitBoolFlagVal(val)
+			continue
+		}
+		if lower == "--check" {
+			check = true
+			continue
+		}
+		if val, ok := strings.CutPrefix(lower, "--check="); ok {
+			check = parseStewardkitBoolFlagVal(val)
+			continue
+		}
+		if lower == "--write" {
+			write = true
+			continue
+		}
+		if val, ok := strings.CutPrefix(lower, "--write="); ok {
+			write = parseStewardkitBoolFlagVal(val)
 			continue
 		}
 		if stewardkitValueFlags[tok] || stewardkitValueFlags[lower] {
-			i++ // skip flag value so e.g. `-m --dry-run` or `--paths -h` cannot spoof dry-run/help
+			i++ // skip flag value so e.g. `--pin-version --dry-run` cannot spoof flags
 			continue
 		}
 		if strings.HasPrefix(tok, "-") {
@@ -3533,14 +3559,34 @@ func isMutatingStewardkitCommand(args []string) bool {
 		}
 		positionals = append(positionals, lower)
 	}
-	if len(positionals) == 0 {
+	return positionals, help, dryRun, check, write
+}
+
+func isMutatingStewardkitCommand(args []string) bool {
+	positionals, help, dryRun, _, _ := parseStewardkitCommandFlags(args)
+	if help || dryRun || len(positionals) == 0 {
 		return false
 	}
 	switch positionals[0] {
 	case "checkpoint", "deliver":
-		return !dryRun
+		return true
 	case "branch":
-		return len(positionals) >= 2 && positionals[1] == "start" && !dryRun
+		return len(positionals) >= 2 && positionals[1] == "start"
+	default:
+		return false
+	}
+}
+
+func isRepoWritingStewardkitCommand(args []string) bool {
+	positionals, help, dryRun, check, write := parseStewardkitCommandFlags(args)
+	if help || dryRun || len(positionals) == 0 {
+		return false
+	}
+	switch positionals[0] {
+	case "check-tests":
+		return write
+	case "scaffold-ci":
+		return !check
 	default:
 		return false
 	}
@@ -3766,7 +3812,7 @@ func checkPreToolUseFreeze(
 
 func collectRequiredAllowOnceActions(
 	insideRepoPaths []string,
-	hasMutatingGit, hasMutatingGhPR bool,
+	hasRepoWriteCmd, hasMutatingGit, hasMutatingGhPR bool,
 	resolvedRoot string,
 	cfg *config.Config,
 	input GuardInput,
@@ -3804,7 +3850,7 @@ func collectRequiredAllowOnceActions(
 		isLeadSession = leadConvID != "" && strings.TrimSpace(input.ConversationID) == leadConvID
 	}
 	if !nonGitGlobal && isLeadSession && isSubagentsActive(cfg, opts) {
-		if len(insideRepoPaths) > 0 {
+		if len(insideRepoPaths) > 0 || hasRepoWriteCmd {
 			required = append(required, requiredAllowOnce{
 				action: sweepreceipt.AllowActionLeadEdit,
 				rule:   "hard_ban_1_lead_edit",
@@ -3895,14 +3941,20 @@ func evaluatePreToolUse(
 		return dec, nil
 	}
 
+	hasRepoWriteCmd := false
 	hasMutatingGit := false
 	hasMutatingGhPR := false
 	for _, sc := range shellCmds {
 		if sc.bin == "git" && isMutatingGitSubcommand(sc.gitSub, sc.gitArgs) {
 			hasMutatingGit = true
 		}
-		if sc.bin == "stewardkit" && isMutatingStewardkitCommand(sc.rawArgs) {
-			hasMutatingGit = true
+		if sc.bin == "stewardkit" {
+			if isMutatingStewardkitCommand(sc.rawArgs) {
+				hasMutatingGit = true
+			}
+			if isRepoWritingStewardkitCommand(sc.rawArgs) {
+				hasRepoWriteCmd = true
+			}
 		}
 		if sc.bin == "gh" && isMutatingGhPRCommand(sc.rawArgs) {
 			hasMutatingGhPR = true
@@ -3910,7 +3962,7 @@ func evaluatePreToolUse(
 	}
 
 	// Active sweep freeze (ALL sessions): block repo writes, mutating git/stewardkit, and mutating gh pr while frozen.
-	if !nonGitGlobal && resolvedRoot != "" && (len(insideRepoPaths) > 0 || hasMutatingGit || hasMutatingGhPR) {
+	if !nonGitGlobal && resolvedRoot != "" && (len(insideRepoPaths) > 0 || hasRepoWriteCmd || hasMutatingGit || hasMutatingGhPR) {
 		if dec, err := checkPreToolUseFreeze(ctx, resolvedRoot, cfg, event, opts); err != nil || dec != nil {
 			return dec, err
 		}
@@ -3955,6 +4007,7 @@ func evaluatePreToolUse(
 	// denied Lead attempt never burns a valid specialist protected-file token.
 	required := collectRequiredAllowOnceActions(
 		insideRepoPaths,
+		hasRepoWriteCmd,
 		hasMutatingGit,
 		hasMutatingGhPR,
 		resolvedRoot,

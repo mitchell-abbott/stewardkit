@@ -21,6 +21,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/version"
 )
 
 const (
@@ -42,6 +43,8 @@ const (
 
 var (
 	workflowBranchRE    = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+	pinVersionRE        = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+	extractPinnedTagRE  = regexp.MustCompile(`(?m)^[ \t]*TAG="\$\{STEWARDKIT_VERSION:-(v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\}"[ \t]*$`)
 	nitsDirForbiddenSet = "*?+![]${}\"'"
 	isSymlinkOrJunction = fsutil.IsSymlinkOrJunction
 )
@@ -90,20 +93,24 @@ func (a Action) MarshalJSON() ([]byte, error) {
 // Report is the structured result returned by ScaffoldCI and serialized directly
 // for `stewardkit scaffold-ci --json`.
 type Report struct {
-	OK         bool     `json:"ok"`
-	RepoRoot   string   `json:"repo"`
-	BaseBranch string   `json:"base_branch"`
-	DryRun     bool     `json:"dry_run"`
-	Force      bool     `json:"force"`
-	Actions    []Action `json:"actions"`
+	OK            bool     `json:"ok"`
+	RepoRoot      string   `json:"repo"`
+	BaseBranch    string   `json:"base_branch"`
+	DryRun        bool     `json:"dry_run"`
+	Force         bool     `json:"force"`
+	Check         bool     `json:"check"`
+	PinnedVersion string   `json:"pinned_version,omitempty"`
+	Drifted       []string `json:"drifted"`
+	Actions       []Action `json:"actions"`
 }
 
-// RedactedCopy returns a deep-copied Report with a guaranteed non-nil Actions
-// slice (`[]`, never `null`) and mandatory defense-in-depth secret redaction
-// across RepoRoot, BaseBranch, and every Action without mutating the receiver.
+// RedactedCopy returns a deep-copied Report with guaranteed non-nil Actions and
+// Drifted slices (`[]`, never `null`) and mandatory defense-in-depth secret
+// redaction across all string fields without mutating the receiver.
 func (r *Report) RedactedCopy() Report {
 	if r == nil {
 		return Report{
+			Drifted: []string{},
 			Actions: []Action{},
 		}
 	}
@@ -115,12 +122,15 @@ func (r *Report) RedactedCopy() Report {
 		actions[i] = a
 	}
 	return Report{
-		OK:         r.OK,
-		RepoRoot:   prescreens.RedactSecretsInText(r.RepoRoot),
-		BaseBranch: prescreens.RedactSecretsInText(r.BaseBranch),
-		DryRun:     r.DryRun,
-		Force:      r.Force,
-		Actions:    actions,
+		OK:            r.OK,
+		RepoRoot:      prescreens.RedactSecretsInText(r.RepoRoot),
+		BaseBranch:    prescreens.RedactSecretsInText(r.BaseBranch),
+		DryRun:        r.DryRun,
+		Force:         r.Force,
+		Check:         r.Check,
+		PinnedVersion: prescreens.RedactSecretsInText(r.PinnedVersion),
+		Drifted:       prescreens.RedactStringSlice(r.Drifted),
+		Actions:       actions,
 	}
 }
 
@@ -139,11 +149,49 @@ type Options struct {
 	// BaseBranch overrides cfg.Git.DefaultBranch when non-nil.
 	// Passing a pointer to "" fails validation rather than falling back.
 	BaseBranch *string
-	Force      bool
-	DryRun     bool
+	// PinVersion optionally pins the installed stewardkit release tag in scaffolded
+	// workflows ("vX.Y.Z", "X.Y.Z", or "current"). Empty string keeps floating latest.
+	PinVersion string
+	// Check performs a strictly read-only drift verification against existing workflow
+	// files without creating directories or writing files. Cannot combine with Force or DryRun.
+	Check  bool
+	Force  bool
+	DryRun bool
 	// Config supplies a pre-loaded or constructed Project Mode Config (e.g. from `init --scaffold-ci`).
 	// When nil, ScaffoldCI loads `.stewardkit.toml` from repoRoot without local or user layers.
 	Config *config.Config
+}
+
+// ValidatePinVersion validates and normalizes a `--pin-version` value into
+// either `""` (floating latest) or strict `"vX.Y.Z"` semver.
+func ValidatePinVersion(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if strings.EqualFold(raw, "current") {
+		cur := strings.TrimPrefix(strings.TrimSpace(version.Version), "v")
+		if !pinVersionRE.MatchString(cur) {
+			return "", newScaffoldError("current stewardkit version %q is not strict semver", prescreens.RedactSecretsInText(version.Version))
+		}
+		return "v" + cur, nil
+	}
+	if !pinVersionRE.MatchString(raw) {
+		return "", newScaffoldError(
+			"invalid --pin-version %q: expected strict semver vX.Y.Z or 'current'",
+			prescreens.RedactSecretsInText(raw),
+		)
+	}
+	return "v" + strings.TrimPrefix(raw, "v"), nil
+}
+
+// ExtractPinnedVersionFromWorkflow extracts a pinned release tag (e.g., "v1.2.1")
+// from a scaffolded GitHub Actions workflow file, or "" if the workflow tracks latest.
+func ExtractPinnedVersionFromWorkflow(content string) string {
+	m := extractPinnedTagRE.FindStringSubmatch(content)
+	if len(m) == 2 {
+		return m[1]
+	}
+	return ""
 }
 
 func jsonString(s string) string {
@@ -306,35 +354,41 @@ func ValidateScaffoldCIPaths(repoRoot string, relPaths []string) ([]string, erro
 	return resolved, nil
 }
 
-func renderInstallStewardKitStep() []string {
-	return []string{
+func renderInstallStewardKitStep(pinVersion string) []string {
+	lines := []string{
 		"      - name: Install stewardkit binary",
 		"        shell: bash",
 		"        run: |",
 		"          set -euo pipefail",
 		`          REPO="` + StewardKitReleaseRepo + `"`,
-		`          TAG="${STEWARDKIT_VERSION:-}"`,
-		`          if [ -z "${TAG}" ]; then`,
-		`            API_BODY="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \`,
-		`              --connect-timeout 15 --max-time 30 --retry 3 --retry-delay 2 \`,
-		`              -H "Accept: application/vnd.github+json" \`,
-		`              -H "User-Agent: stewardkit-ci" \`,
-		`              "https://api.github.com/repos/${REPO}/releases/latest" || true)"`,
-		`            if [ -n "${API_BODY}" ]; then`,
-		`              TAG="$(printf '%s\n' "${API_BODY}" | jq -er '.tag_name // empty' 2>/dev/null || true)"`,
-		"            fi",
-		`            if [ -z "${TAG}" ]; then`,
-		`              LATEST_URL="$(curl -fsSLI --proto '=https' --proto-redir '=https' --tlsv1.2 \`,
-		`                --connect-timeout 15 --max-time 30 --retry 3 --retry-delay 2 \`,
-		`                -H "User-Agent: stewardkit-ci" \`,
-		`                -o /dev/null -w '%{url_effective}' \`,
-		`                "https://github.com/${REPO}/releases/latest" || true)"`,
-		`              TAG_PREFIX="https://github.com/${REPO}/releases/tag/"`,
-		`              if [[ "${LATEST_URL}" == "${TAG_PREFIX}"* ]]; then`,
-		`                TAG="${LATEST_URL#"${TAG_PREFIX}"}"`,
-		"              fi",
-		"            fi",
-		"          fi",
+		`          TAG="${STEWARDKIT_VERSION:-` + pinVersion + `}"`,
+	}
+	if pinVersion == "" {
+		lines = append(lines,
+			`          if [ -z "${TAG}" ]; then`,
+			`            API_BODY="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \`,
+			`              --connect-timeout 15 --max-time 30 --retry 3 --retry-delay 2 \`,
+			`              -H "Accept: application/vnd.github+json" \`,
+			`              -H "User-Agent: stewardkit-ci" \`,
+			`              "https://api.github.com/repos/${REPO}/releases/latest" || true)"`,
+			`            if [ -n "${API_BODY}" ]; then`,
+			`              TAG="$(printf '%s\n' "${API_BODY}" | jq -er '.tag_name // empty' 2>/dev/null || true)"`,
+			"            fi",
+			`            if [ -z "${TAG}" ]; then`,
+			`              LATEST_URL="$(curl -fsSLI --proto '=https' --proto-redir '=https' --tlsv1.2 \`,
+			`                --connect-timeout 15 --max-time 30 --retry 3 --retry-delay 2 \`,
+			`                -H "User-Agent: stewardkit-ci" \`,
+			`                -o /dev/null -w '%{url_effective}' \`,
+			`                "https://github.com/${REPO}/releases/latest" || true)"`,
+			`              TAG_PREFIX="https://github.com/${REPO}/releases/tag/"`,
+			`              if [[ "${LATEST_URL}" == "${TAG_PREFIX}"* ]]; then`,
+			`                TAG="${LATEST_URL#"${TAG_PREFIX}"}"`,
+			"              fi",
+			"            fi",
+			"          fi",
+		)
+	}
+	lines = append(lines,
 		`          if [[ ! "${TAG}" =~ ^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then`,
 		`            echo "Invalid stewardkit release tag: ${TAG}" >&2`,
 		"            exit 1",
@@ -375,17 +429,28 @@ func renderInstallStewardKitStep() []string {
 		"            exit 1",
 		"          fi",
 		`          chmod 0755 "${STAGE_DIR}/extract/stewardkit"`,
-		`          mv -f "${STAGE_DIR}/extract/stewardkit" ` + StewardKitRunnerBin,
-	}
+		`          mv -f "${STAGE_DIR}/extract/stewardkit" `+StewardKitRunnerBin,
+	)
+	return lines
 }
 
 // RenderCIWorkflow renders `.github/workflows/stewardkit-ci.yml` using the
 // SHA-256-verified static StewardKit Go binary.
 func RenderCIWorkflow(cfg *config.Config, baseBranch string, withCheckBar bool) (string, error) {
+	return RenderCIWorkflowWithPin(cfg, baseBranch, withCheckBar, "")
+}
+
+// RenderCIWorkflowWithPin renders `.github/workflows/stewardkit-ci.yml` with an
+// optional pinned StewardKit release version (`""`, `"vX.Y.Z"`, or `"current"`).
+func RenderCIWorkflowWithPin(cfg *config.Config, baseBranch string, withCheckBar bool, pinVersion string) (string, error) {
 	if cfg == nil {
 		return "", newScaffoldError("config must not be nil")
 	}
 	branch, err := ValidateWorkflowBranch(baseBranch)
+	if err != nil {
+		return "", err
+	}
+	normPin, err := ValidatePinVersion(pinVersion)
 	if err != nil {
 		return "", err
 	}
@@ -424,7 +489,7 @@ func RenderCIWorkflow(cfg *config.Config, baseBranch string, withCheckBar bool) 
 		"          persist-credentials: false",
 		"",
 	)
-	lines = append(lines, renderInstallStewardKitStep()...)
+	lines = append(lines, renderInstallStewardKitStep(normPin)...)
 	lines = append(lines,
 		"",
 		"      - name: Check managed harness sync",
@@ -477,10 +542,20 @@ func RenderCIWorkflow(cfg *config.Config, baseBranch string, withCheckBar bool) 
 // RenderSyncNitsWorkflow renders `.github/workflows/stewardkit-sync-nits.yml`
 // using the SHA-256-verified static StewardKit Go binary.
 func RenderSyncNitsWorkflow(cfg *config.Config, baseBranch string) (string, error) {
+	return RenderSyncNitsWorkflowWithPin(cfg, baseBranch, "")
+}
+
+// RenderSyncNitsWorkflowWithPin renders `.github/workflows/stewardkit-sync-nits.yml`
+// with an optional pinned StewardKit release version (`""`, `"vX.Y.Z"`, or `"current"`).
+func RenderSyncNitsWorkflowWithPin(cfg *config.Config, baseBranch string, pinVersion string) (string, error) {
 	if cfg == nil {
 		return "", newScaffoldError("config must not be nil")
 	}
 	branch, err := ValidateWorkflowBranch(baseBranch)
+	if err != nil {
+		return "", err
+	}
+	normPin, err := ValidatePinVersion(pinVersion)
 	if err != nil {
 		return "", err
 	}
@@ -536,7 +611,7 @@ func RenderSyncNitsWorkflow(cfg *config.Config, baseBranch string) (string, erro
 		"          persist-credentials: false",
 		"",
 	}
-	lines = append(lines, renderInstallStewardKitStep()...)
+	lines = append(lines, renderInstallStewardKitStep(normPin)...)
 	lines = append(lines,
 		"",
 		"      - name: Sync nits to GitHub Issues",
@@ -594,38 +669,38 @@ func readRegularBytesInRoot(root, relPath string, maxBytes int64) ([]byte, bool,
 	return data, true, nil
 }
 
-// ScaffoldCI generates hardened GitHub Actions workflow files for a Project Mode repository.
-func ScaffoldCI(ctx context.Context, repoRoot string, opts Options) (*Report, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+type plannedWorkflow struct {
+	relPath string
+	content string
+}
 
+func resolveScaffoldRootAndConfig(ctx context.Context, repoRoot string, opts Options) (string, bool, *config.Config, error) {
 	expanded, err := config.ExpandUser(repoRoot)
 	if err != nil {
-		return nil, wrapScaffoldError(err, "unable to resolve repository root %s: %v", repoRoot, err)
+		return "", false, nil, wrapScaffoldError(err, "unable to resolve repository root %s: %v", repoRoot, err)
 	}
 	root, err := fsutil.ResolveDirStrictCycles(expanded)
 	if err != nil {
-		return nil, wrapScaffoldError(err, "unable to resolve repository root %s: %v", repoRoot, err)
+		return "", false, nil, wrapScaffoldError(err, "unable to resolve repository root %s: %v", repoRoot, err)
 	}
 
 	rootExists := false
 	if info, statErr := os.Stat(root); statErr == nil {
 		if !info.IsDir() {
-			return nil, newScaffoldError("repository path is not a directory: %s", root)
+			return "", false, nil, newScaffoldError("repository path is not a directory: %s", root)
 		}
 		rootExists = true
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return nil, wrapScaffoldError(statErr, "unable to inspect repository root %s: %v", root, statErr)
+		return "", false, nil, wrapScaffoldError(statErr, "unable to inspect repository root %s: %v", root, statErr)
 	} else if opts.Config == nil || !opts.DryRun {
-		return nil, newScaffoldError("repository directory does not exist: %s", root)
+		return "", false, nil, newScaffoldError("repository directory does not exist: %s", root)
 	}
 
-	var cfg *config.Config
-	if opts.Config == nil {
+	cfg := opts.Config
+	if cfg == nil {
 		cfgCandidate := filepath.Join(root, config.ConfigFilename)
 		if _, lErr := os.Lstat(cfgCandidate); errors.Is(lErr, os.ErrNotExist) {
-			return nil, newScaffoldError(
+			return "", false, nil, newScaffoldError(
 				"missing %s; scaffold-ci requires Project Mode — run `stewardkit init` first",
 				config.ConfigFilename,
 			)
@@ -635,48 +710,100 @@ func ScaffoldCI(ctx context.Context, repoRoot string, opts Options) (*Report, er
 			DisableUser:  true,
 		})
 		if loadErr != nil {
-			return nil, loadErr
+			return "", false, nil, loadErr
 		}
 		cfg = loaded
-	} else {
-		cfg = opts.Config
 	}
 
 	if cfg.Mode != config.ModeProject {
-		return nil, newScaffoldError(
+		return "", false, nil, newScaffoldError(
 			"scaffold-ci requires Project Mode (got mode=%q); run `stewardkit init` first",
 			prescreens.RedactSecretsInText(cfg.Mode),
 		)
 	}
+	return root, rootExists, cfg, nil
+}
 
-	rawBranch := cfg.Git.DefaultBranch
-	if opts.BaseBranch != nil {
-		rawBranch = *opts.BaseBranch
-	}
-	effectiveBranch, err := ValidateWorkflowBranch(rawBranch)
+func workflowEntryExistsInRoot(root, relPath string) (bool, error) {
+	rootHandle, err := os.OpenRoot(root)
 	if err != nil {
+		return false, wrapScaffoldError(err, "unable to open repository root %s: %v", root, err)
+	}
+	defer rootHandle.Close()
+
+	_, err = rootHandle.Lstat(relPath)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, wrapScaffoldError(err, "unable to inspect workflow %s: %v", relPath, err)
+}
+
+func runScaffoldCheck(root, effectiveBranch, pinVer string, planned []plannedWorkflow) (*Report, error) {
+	relPaths := make([]string, len(planned))
+	for i, item := range planned {
+		relPaths[i] = item.relPath
+	}
+	if _, err := ValidateScaffoldCIPaths(root, relPaths); err != nil {
 		return nil, err
 	}
 
-	type plannedWorkflow struct {
-		relPath string
-		content string
-	}
-
-	ciContent, err := RenderCIWorkflow(cfg, effectiveBranch, opts.WithCheckBar)
+	rootHandle, err := os.OpenRoot(root)
 	if err != nil {
-		return nil, err
+		return nil, wrapScaffoldError(err, "unable to open repository root %s: %v", root, err)
 	}
-	planned := []plannedWorkflow{{relPath: CIWorkflowRel, content: ciContent}}
+	defer rootHandle.Close()
 
-	if opts.WithSyncNits {
-		nitsContent, err := RenderSyncNitsWorkflow(cfg, effectiveBranch)
-		if err != nil {
-			return nil, err
+	actions := make([]Action, 0, len(planned))
+	drifted := make([]string, 0)
+	for _, item := range planned {
+		absPath := filepath.Join(root, filepath.FromSlash(item.relPath))
+		existing, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, item.relPath, absPath, MaxWorkflowReadBytes)
+		if errors.Is(readErr, os.ErrNotExist) {
+			actions = append(actions, Action{
+				RelPath: item.relPath,
+				Status:  "missing",
+				Detail:  "workflow file missing",
+			})
+			drifted = append(drifted, item.relPath)
+			continue
 		}
-		planned = append(planned, plannedWorkflow{relPath: SyncNitsWorkflowRel, content: nitsContent})
+		if readErr != nil {
+			return nil, wrapScaffoldError(readErr, "unable to read existing workflow %s: %v", item.relPath, readErr)
+		}
+		if strings.ReplaceAll(existing, "\r\n", "\n") == item.content {
+			actions = append(actions, Action{
+				RelPath:  item.relPath,
+				Status:   "up_to_date",
+				ByteSize: len(item.content),
+				Detail:   "matches .stewardkit.toml",
+			})
+			continue
+		}
+		actions = append(actions, Action{
+			RelPath:  item.relPath,
+			Status:   "drifted",
+			ByteSize: len(existing),
+			Detail:   "differs from expected workflow (run 'stewardkit scaffold-ci --force' to resync)",
+		})
+		drifted = append(drifted, item.relPath)
 	}
 
+	rep := &Report{
+		OK:            len(drifted) == 0,
+		RepoRoot:      root,
+		BaseBranch:    effectiveBranch,
+		Check:         true,
+		PinnedVersion: pinVer,
+		Drifted:       drifted,
+		Actions:       actions,
+	}
+	return rep, nil
+}
+
+func applyScaffoldWorkflows(root string, rootExists bool, effectiveBranch, pinVer string, opts Options, planned []plannedWorkflow) (*Report, error) {
 	if rootExists {
 		relPaths := make([]string, len(planned))
 		for i, item := range planned {
@@ -689,7 +816,6 @@ func ScaffoldCI(ctx context.Context, repoRoot string, opts Options) (*Report, er
 
 	actions := make([]Action, 0, len(planned))
 	var writes []plannedWorkflow
-
 	for _, item := range planned {
 		desiredBytes := []byte(item.content)
 		var existingBytes []byte
@@ -702,38 +828,17 @@ func ScaffoldCI(ctx context.Context, repoRoot string, opts Options) (*Report, er
 			}
 		}
 
-		if exists {
-			normalizedExisting := bytes.ReplaceAll(existingBytes, []byte("\r\n"), []byte("\n"))
-			if bytes.Equal(normalizedExisting, desiredBytes) {
-				actions = append(actions, Action{
-					RelPath:  item.relPath,
-					Status:   "unchanged",
-					ByteSize: len(desiredBytes),
-					Detail:   "up to date",
-				})
-			} else if !opts.Force {
-				actions = append(actions, Action{
-					RelPath:  item.relPath,
-					Status:   "skipped",
-					ByteSize: len(existingBytes),
-					Detail:   "exists (pass --force to overwrite)",
-				})
-			} else {
-				actions = append(actions, Action{
-					RelPath:  item.relPath,
-					Status:   "updated",
-					ByteSize: len(desiredBytes),
-					Detail:   "overwritten via --force",
-				})
-				writes = append(writes, item)
-			}
+		if !exists {
+			actions = append(actions, Action{RelPath: item.relPath, Status: "created", ByteSize: len(desiredBytes), Detail: "generated"})
+			writes = append(writes, item)
+			continue
+		}
+		if bytes.Equal(bytes.ReplaceAll(existingBytes, []byte("\r\n"), []byte("\n")), desiredBytes) {
+			actions = append(actions, Action{RelPath: item.relPath, Status: "unchanged", ByteSize: len(desiredBytes), Detail: "up to date"})
+		} else if !opts.Force {
+			actions = append(actions, Action{RelPath: item.relPath, Status: "skipped", ByteSize: len(existingBytes), Detail: "exists (pass --force to overwrite)"})
 		} else {
-			actions = append(actions, Action{
-				RelPath:  item.relPath,
-				Status:   "created",
-				ByteSize: len(desiredBytes),
-				Detail:   "generated",
-			})
+			actions = append(actions, Action{RelPath: item.relPath, Status: "updated", ByteSize: len(desiredBytes), Detail: "overwritten via --force"})
 			writes = append(writes, item)
 		}
 	}
@@ -746,12 +851,72 @@ func ScaffoldCI(ctx context.Context, repoRoot string, opts Options) (*Report, er
 		}
 	}
 
-	return &Report{
-		OK:         true,
-		RepoRoot:   root,
-		BaseBranch: effectiveBranch,
-		DryRun:     opts.DryRun,
-		Force:      opts.Force,
-		Actions:    actions,
-	}, nil
+	rep := &Report{
+		OK:            true,
+		RepoRoot:      root,
+		BaseBranch:    effectiveBranch,
+		DryRun:        opts.DryRun,
+		Force:         opts.Force,
+		PinnedVersion: pinVer,
+		Drifted:       []string{},
+		Actions:       actions,
+	}
+	return rep, nil
+}
+
+// ScaffoldCI generates or checks hardened GitHub Actions workflow files for a
+// Project Mode repository.
+func ScaffoldCI(ctx context.Context, repoRoot string, opts Options) (*Report, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if opts.Check && (opts.Force || opts.DryRun) {
+		return nil, newScaffoldError("cannot combine --check with --force or --dry-run")
+	}
+
+	pinVer, err := ValidatePinVersion(opts.PinVersion)
+	if err != nil {
+		return nil, err
+	}
+
+	root, rootExists, cfg, err := resolveScaffoldRootAndConfig(ctx, repoRoot, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	rawBranch := cfg.Git.DefaultBranch
+	if opts.BaseBranch != nil {
+		rawBranch = *opts.BaseBranch
+	}
+	effectiveBranch, err := ValidateWorkflowBranch(rawBranch)
+	if err != nil {
+		return nil, err
+	}
+
+	ciContent, err := RenderCIWorkflowWithPin(cfg, effectiveBranch, opts.WithCheckBar, pinVer)
+	if err != nil {
+		return nil, err
+	}
+	planned := []plannedWorkflow{{relPath: CIWorkflowRel, content: ciContent}}
+
+	includeSyncNits := opts.WithSyncNits
+	if !includeSyncNits && opts.Check && rootExists {
+		exists, eerr := workflowEntryExistsInRoot(root, SyncNitsWorkflowRel)
+		if eerr != nil {
+			return nil, eerr
+		}
+		includeSyncNits = exists
+	}
+	if includeSyncNits {
+		nitsContent, err := RenderSyncNitsWorkflowWithPin(cfg, effectiveBranch, pinVer)
+		if err != nil {
+			return nil, err
+		}
+		planned = append(planned, plannedWorkflow{relPath: SyncNitsWorkflowRel, content: nitsContent})
+	}
+
+	if opts.Check {
+		return runScaffoldCheck(root, effectiveBranch, pinVer, planned)
+	}
+	return applyScaffoldWorkflows(root, rootExists, effectiveBranch, pinVer, opts, planned)
 }

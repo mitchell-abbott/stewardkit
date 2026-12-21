@@ -24,20 +24,126 @@ type checkTestsDocReadersJSONPayload struct {
 }
 
 type checkTestsJSONPayload struct {
-	OK                   bool                           `json:"ok"`
-	Repo                 string                         `json:"repo"`
-	TestsDoc             string                         `json:"tests_doc"`
-	Discovered           int                            `json:"discovered"`
-	Documented           int                            `json:"documented"`
-	Missing              []string                       `json:"missing"`
-	Extra                []string                       `json:"extra"`
-	WrongSection         []testparity.WrongSectionEntry `json:"wrong_section"`
-	Duplicates           []string                       `json:"duplicates"`
-	DocReaders           []testparsers.DocReaderFinding `json:"doc_readers"`
-	ParseErrors          []string                       `json:"parse_errors"`
-	UnsupportedTestFiles []string                       `json:"unsupported_test_files"`
-	ScaffoldMarkdown     *string                        `json:"scaffold_markdown,omitempty"`
-	MissingByFile        *map[string][]string           `json:"missing_by_file,omitempty"`
+	OK                   bool                            `json:"ok"`
+	Repo                 string                          `json:"repo"`
+	TestsDoc             string                          `json:"tests_doc"`
+	Discovered           int                             `json:"discovered"`
+	Documented           int                             `json:"documented"`
+	Missing              []string                        `json:"missing"`
+	Extra                []string                        `json:"extra"`
+	WrongSection         []testparity.WrongSectionEntry  `json:"wrong_section"`
+	Duplicates           []string                        `json:"duplicates"`
+	DocReaders           []testparsers.DocReaderFinding  `json:"doc_readers"`
+	ParseErrors          []string                        `json:"parse_errors"`
+	UnsupportedTestFiles []string                        `json:"unsupported_test_files"`
+	ScaffoldMarkdown     *string                         `json:"scaffold_markdown,omitempty"`
+	MissingByFile        *map[string][]string            `json:"missing_by_file,omitempty"`
+	ScaffoldWrite        *testparity.ScaffoldWriteResult `json:"scaffold_write,omitempty"`
+}
+
+func validateCheckTestsFlags(docReadersOnly, noDocReaderCheck, scaffold, writeFlag, pruneExtra, dryRun bool) error {
+	if docReadersOnly && noDocReaderCheck {
+		return errors.New("cannot combine --doc-readers-only with --no-doc-reader-check")
+	}
+	if scaffold && docReadersOnly {
+		return errors.New("cannot combine --scaffold with --doc-readers-only")
+	}
+	if writeFlag && !scaffold {
+		return errors.New("--write requires --scaffold")
+	}
+	if pruneExtra && !writeFlag {
+		return errors.New("--prune-extra requires --scaffold --write")
+	}
+	if dryRun && !writeFlag {
+		return errors.New("--dry-run requires --scaffold --write")
+	}
+	return nil
+}
+
+func applyCheckTestsScaffoldWrite(
+	cmd *cobra.Command,
+	repo, homeFlag, docsTests string,
+	testRoots, ignoreGlobs []string,
+	checkDocReaders, pruneExtra, dryRun bool,
+	report *testparity.TestParityReport,
+) (*testparity.TestParityReport, *testparity.ScaffoldWriteResult, error) {
+	homeDir, err := resolveHomeFlag(homeFlag)
+	if err != nil {
+		return nil, nil, err
+	}
+	resolvedCfg, err := config.ResolveWithSources(cmd.Context(), repo, config.LoadOptions{
+		HomeDir: homeDir,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if resolvedCfg.Config.Mode == config.ModeExcluded {
+		return nil, nil, errors.New("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	if resolvedCfg.Config.Mode != config.ModeProject {
+		return nil, nil, errors.New("check-tests --scaffold --write requires Project Mode (.stewardkit.toml); Global Mode is zero-footprint")
+	}
+
+	writeRes, err := testparity.ApplyScaffoldToTestsDoc(repo, docsTests, report, testparity.ScaffoldWriteOptions{
+		PruneExtra: pruneExtra,
+		DryRun:     dryRun,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	redactedWrite := writeRes.RedactedCopy()
+	if !dryRun && writeRes.Applied {
+		refreshed, rerr := testparity.CheckTestsParity(repo, testparity.CheckOptions{
+			DocsTestsPath:  docsTests,
+			TestRoots:      testRoots,
+			IgnoreGlobs:    ignoreGlobs,
+			SkipDocReaders: !checkDocReaders,
+		})
+		if rerr != nil {
+			return nil, nil, rerr
+		}
+		return refreshed, &redactedWrite, nil
+	}
+	return report, &redactedWrite, nil
+}
+
+func (a *App) emitCheckTestsScaffoldWriteHuman(redacted testparity.TestParityReport, writeRes *testparity.ScaffoldWriteResult) error {
+	prefix := ""
+	if writeRes.DryRun {
+		prefix = "[dry-run] "
+	}
+	writeDetail := fmt.Sprintf(
+		"%s%s: applied=%t, added=%d, pruned=%d",
+		prefix,
+		sanitizeTerminalPath(writeRes.TestsDoc),
+		writeRes.Applied,
+		writeRes.AddedCount,
+		writeRes.PrunedCount,
+	)
+	if writeRes.DryRun {
+		ok := redacted.OK()
+		if writeRes.AddedCount > 0 || writeRes.PrunedCount > 0 {
+			ok = len(redacted.ParseErrors) == 0 && len(redacted.DocReaders) == 0
+		}
+		printTable(a.Stdout, [][3]string{{passOrFail(ok), "scaffold_write", writeDetail}})
+		return statusExitError(ok)
+	}
+	summary := fmt.Sprintf(
+		"discovered=%d documented=%d missing=%d extra=%d wrong_section=%d duplicates=%d doc_readers=%d parse_errors=%d",
+		redacted.DiscoveredCount,
+		redacted.DocumentedCount,
+		len(redacted.Missing),
+		len(redacted.Extra),
+		len(redacted.WrongSection),
+		len(redacted.Duplicates),
+		len(redacted.DocReaders),
+		len(redacted.ParseErrors),
+	)
+	printTable(a.Stdout, [][3]string{
+		{passOrFail(redacted.OK()), "scaffold_write", writeDetail},
+		{passOrFail(redacted.OK()), "tests_parity", summary},
+	})
+	return statusExitError(redacted.OK())
 }
 
 func passOrFail(ok bool) string {
@@ -64,6 +170,10 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 		noDocReaderCheck bool
 		docReadersOnly   bool
 		scaffold         bool
+		writeFlag        bool
+		pruneExtra       bool
+		dryRun           bool
+		homeFlag         string
 		asJSON           bool
 	)
 
@@ -76,11 +186,8 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 		),
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if docReadersOnly && noDocReaderCheck {
-				return a.emitError("check-tests", errors.New("cannot combine --doc-readers-only with --no-doc-reader-check"), asJSON)
-			}
-			if scaffold && docReadersOnly {
-				return a.emitError("check-tests", errors.New("cannot combine --scaffold with --doc-readers-only"), asJSON)
+			if err := validateCheckTestsFlags(docReadersOnly, noDocReaderCheck, scaffold, writeFlag, pruneExtra, dryRun); err != nil {
+				return a.emitError("check-tests", err, asJSON)
 			}
 
 			repo, err := resolveRepoRoot(args)
@@ -199,6 +306,16 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 				return a.emitError("check-tests", err, asJSON)
 			}
 
+			var writeRes *testparity.ScaffoldWriteResult
+			if writeFlag {
+				report, writeRes, err = applyCheckTestsScaffoldWrite(
+					cmd, repo, homeFlag, docsTests, testRoots, ignoreGlobs, checkDocReaders, pruneExtra, dryRun, report,
+				)
+				if err != nil {
+					return a.emitError("check-tests", err, asJSON)
+				}
+			}
+
 			redacted := report.RedactedCopy()
 
 			if asJSON {
@@ -215,6 +332,7 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 					DocReaders:           redacted.DocReaders,
 					ParseErrors:          redacted.ParseErrors,
 					UnsupportedTestFiles: redacted.UnsupportedTestFiles,
+					ScaffoldWrite:        writeRes,
 				}
 				if scaffold {
 					missingByFile := redactMissingByFile(testparity.GroupMissingTestsByFile(report))
@@ -222,13 +340,20 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 					payload.ScaffoldMarkdown = &stubs
 					payload.MissingByFile = &missingByFile
 					ok := redacted.OK()
-					if stubs != "" {
+					if writeFlag && !dryRun {
+						return a.emitCommandJSONStatus("check-tests", payload, ok)
+					}
+					if stubs != "" || (writeRes != nil && (writeRes.AddedCount > 0 || writeRes.PrunedCount > 0)) {
 						ok = len(redacted.ParseErrors) == 0 && len(redacted.DocReaders) == 0
 					}
 					return a.emitCommandJSONStatus("check-tests", payload, ok)
 				}
 
 				return a.emitCommandJSONStatus("check-tests", payload, redacted.OK())
+			}
+
+			if writeFlag {
+				return a.emitCheckTestsScaffoldWriteHuman(redacted, writeRes)
 			}
 
 			if scaffold {
@@ -330,6 +455,10 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&noDocReaderCheck, "no-doc-reader-check", false, "Skip scanning tests across supported languages for repo Markdown doc file reads.")
 	cmd.Flags().BoolVar(&docReadersOnly, "doc-readers-only", false, "Run only the universal doc-reader check without requiring .stewardkit.toml or docs/tests.md.")
 	cmd.Flags().BoolVar(&scaffold, "scaffold", false, "Emit ready-to-paste docs/tests.md Markdown stubs for missing tests in source order.")
+	cmd.Flags().BoolVar(&writeFlag, "write", false, "Atomically splice missing test stubs into the configured tests doc (requires --scaffold; Project Mode only).")
+	cmd.Flags().BoolVar(&pruneExtra, "prune-extra", false, "Also remove stale extra test entries and empty pruned sections (requires --scaffold --write).")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview --scaffold --write changes without writing files (requires --scaffold --write).")
+	cmd.Flags().StringVar(&homeFlag, "home", "", "Override user home directory for config resolution (optional).")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output test parity results as JSON.")
 	return cmd
 }

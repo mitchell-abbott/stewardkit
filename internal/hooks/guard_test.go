@@ -1938,6 +1938,12 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			`stewardkit sweep-prep --freeze`,
 			`stewardkit sweep-stamp --pass code-review --status clean`,
 			`stewardkit config --json`,
+			`stewardkit check-tests --scaffold`,
+			`stewardkit check-tests --scaffold --write --dry-run`,
+			`stewardkit scaffold-ci --check`,
+			`stewardkit scaffold-ci --dry-run`,
+			`stewardkit scaffold-ci --help`,
+			`stewardkit simplify-proof --test-cmd "go test ./..." --json`,
 		}
 		for _, cmd := range leadAllowed {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
@@ -1952,11 +1958,38 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			}
 		}
 
-		// 3. Unfrozen subagent (agent_type == "git-workflow-v1") MUST allow mutating stewardkit workflow commands.
+		// 2b. Wave 5B: repo-writing stewardkit commands (check-tests --write, scaffold-ci)
+		// MUST be denied for Lead (hard_ban_1_lead_edit), including value-flag spoofing attempts.
+		leadRepoWriteDenied := []string{
+			`stewardkit check-tests --scaffold --write`,
+			`stewardkit check-tests --write --dry-run=false`,
+			`stewardkit check-tests --tests-doc --dry-run --write`,
+			`stewardkit scaffold-ci`,
+			`stewardkit scaffold-ci --with-check-bar --pin-version current`,
+			`stewardkit scaffold-ci --pin-version --dry-run`,
+			`stewardkit scaffold-ci --base-branch --check`,
+			`stewardkit scaffold-ci --check=false`,
+		}
+		for _, cmd := range leadRepoWriteDenied {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				ToolInput: map[string]any{"command": cmd},
+			}), opts)
+			if err != nil {
+				t.Fatalf("Lead repo-write cmd %q returned unexpected error: %v", cmd, err)
+			}
+			if dec.Decision != GuardDecisionDeny || dec.Rule != "hard_ban_1_lead_edit" {
+				t.Errorf("Lead repo-write cmd %q = (%s, %s), want (deny, hard_ban_1_lead_edit)", cmd, dec.Decision, dec.Rule)
+			}
+		}
+
+		// 3. Unfrozen subagent MUST allow mutating and repo-writing stewardkit workflow commands.
 		subagentMutating := []string{
 			`stewardkit branch start feat/foo`,
 			`stewardkit checkpoint -m "wip"`,
 			`stewardkit deliver --base release/next`,
+			`stewardkit check-tests --scaffold --write`,
+			`stewardkit scaffold-ci --pin-version current`,
 		}
 		for _, cmd := range subagentMutating {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
@@ -2004,6 +2037,11 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		}
 		for _, cmd := range []string{
 			`stewardkit deliver --dry-run`,
+			`stewardkit check-tests --scaffold`,
+			`stewardkit check-tests --scaffold --write --dry-run`,
+			`stewardkit scaffold-ci --check`,
+			`stewardkit scaffold-ci --dry-run`,
+			`stewardkit simplify-proof --test-cmd "go test ./..." --json`,
 			`gh pr view 42 --json state`,
 		} {
 			decFrozenAllow, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{

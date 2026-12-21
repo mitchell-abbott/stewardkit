@@ -1358,6 +1358,8 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"sweepprep.TestRunResult", sweepprep.TestRunResult{}},
 			{"sweepprep.SweepPrepJSONPayload", sweepprep.SweepPrepJSONPayload{}},
 			{"sweepprep.BaselineSweepJSONPayload", sweepprep.BaselineSweepJSONPayload{}},
+			{"sweepprep.SimplifyProofRecord", sweepprep.SimplifyProofRecord{}},
+			{"sweepprep.SimplifyProofReport", sweepprep.SimplifyProofReport{}},
 			// sweepreceipt
 			{"sweepreceipt.PassStamp", sweepreceipt.PassStamp{}},
 			{"sweepreceipt.SweepReceipt", sweepreceipt.SweepReceipt{}},
@@ -1373,6 +1375,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"sweepreceipt.AllowOnceResult", sweepreceipt.AllowOnceResult{}},
 			// testparity
 			{"testparity.TestParityReport", testparity.TestParityReport{}},
+			{"testparity.ScaffoldWriteResult", testparity.ScaffoldWriteResult{}},
 		}
 
 		// Cross-check via AST that every exported JSON-tagged *Report/*Payload/*Result

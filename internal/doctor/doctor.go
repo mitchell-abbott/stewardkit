@@ -35,6 +35,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/scaffoldci"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/testparity"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
@@ -2985,6 +2986,9 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 	if sharedConfigError == "" {
 		results = append(results, checkFindingsHygiene(ctx, root, effectiveCfg, opts)...)
 	}
+	if ciChk, present := checkScaffoldCIDrift(ctx, root, effectiveCfg, sharedConfigError); present {
+		results = append(results, ciChk)
+	}
 
 	return &DoctorReport{
 		OK:                !checks.HasFailures(results),
@@ -3026,6 +3030,93 @@ func checkFindingsHygiene(ctx context.Context, root string, cfg *config.Config, 
 		out = append(out, *rep.NonConvergenceCheck)
 	}
 	return out
+}
+
+func readOptionalWorkflowInOpenRoot(rootHandle *os.Root, root, rel string) (string, bool, error) {
+	absPath := filepath.Join(root, filepath.FromSlash(rel))
+	content, err := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, rel, absPath, scaffoldci.MaxWorkflowReadBytes)
+	if err == nil {
+		return content, true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	return "", true, err
+}
+
+func checkScaffoldCIDrift(ctx context.Context, root string, cfg *config.Config, sharedConfigError string) (checks.CheckResult, bool) {
+	if cfg == nil || cfg.Mode != config.ModeProject || sharedConfigError != "" {
+		return checks.CheckResult{}, false
+	}
+	rootHandle, err := os.OpenRoot(root)
+	if err != nil {
+		res := checks.CheckResult{
+			Name:   "scaffold_ci_drift",
+			Status: checks.StatusWarn,
+			Detail: prescreens.RedactSecretsInText(fmt.Sprintf("unable to inspect scaffolded CI workflows: %v", err)),
+		}
+		return res, true
+	}
+	defer rootHandle.Close()
+
+	ciContent, ciExists, ciErr := readOptionalWorkflowInOpenRoot(rootHandle, root, scaffoldci.CIWorkflowRel)
+	nitsContent, nitsExists, nitsErr := readOptionalWorkflowInOpenRoot(rootHandle, root, scaffoldci.SyncNitsWorkflowRel)
+	if !ciExists && !nitsExists {
+		return checks.CheckResult{}, false
+	}
+	if ciErr != nil {
+		res := checks.CheckResult{
+			Name:   "scaffold_ci_drift",
+			Status: checks.StatusWarn,
+			Detail: prescreens.RedactSecretsInText(fmt.Sprintf("unable to inspect %s: %v", scaffoldci.CIWorkflowRel, ciErr)),
+		}
+		return res, true
+	}
+	if nitsErr != nil {
+		res := checks.CheckResult{
+			Name:   "scaffold_ci_drift",
+			Status: checks.StatusWarn,
+			Detail: prescreens.RedactSecretsInText(fmt.Sprintf("unable to inspect %s: %v", scaffoldci.SyncNitsWorkflowRel, nitsErr)),
+		}
+		return res, true
+	}
+
+	pinVersion := scaffoldci.ExtractPinnedVersionFromWorkflow(ciContent)
+	if pinVersion == "" && nitsExists {
+		pinVersion = scaffoldci.ExtractPinnedVersionFromWorkflow(nitsContent)
+	}
+	rep, serr := scaffoldci.ScaffoldCI(ctx, root, scaffoldci.Options{
+		WithCheckBar: strings.Contains(ciContent, "check-bar"),
+		WithSyncNits: nitsExists,
+		PinVersion:   pinVersion,
+		Check:        true,
+		Config:       cfg,
+	})
+	if serr != nil {
+		res := checks.CheckResult{
+			Name:   "scaffold_ci_drift",
+			Status: checks.StatusWarn,
+			Detail: prescreens.RedactSecretsInText(fmt.Sprintf("scaffolded CI drift check failed: %v", serr)),
+		}
+		return res, true
+	}
+	if rep.OK {
+		res := checks.CheckResult{
+			Name:   "scaffold_ci_drift",
+			Status: checks.StatusPass,
+			Detail: "scaffolded CI workflows match .stewardkit.toml",
+		}
+		return res, true
+	}
+	res := checks.CheckResult{
+		Name:   "scaffold_ci_drift",
+		Status: checks.StatusWarn,
+		Detail: prescreens.RedactSecretsInText(fmt.Sprintf(
+			"scaffolded CI workflow drift detected (%s): run 'stewardkit scaffold-ci --force' to resync",
+			strings.Join(rep.Drifted, ", "),
+		)),
+	}
+	return res, true
 }
 
 func isDirSafe(p string) bool {

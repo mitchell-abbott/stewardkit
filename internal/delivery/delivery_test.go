@@ -1507,6 +1507,80 @@ func TestRunCleanup_AllowlistDryRunAndSymlinkSafety(t *testing.T) {
 	if !strings.Contains(string(b), `"scratch_dir":null`) || !strings.Contains(string(b), `"items":[]`) {
 		t.Fatalf("unexpected no-scratch JSON: %s", string(b))
 	}
+
+	// 8. Expanded Wave 5B repo & scratch cleanup allowlists remove new patterns
+	//    while leaving non-matching files completely untouched.
+	t.Run("expanded_repo_and_scratch_allowlists", func(t *testing.T) {
+		t.Parallel()
+		subTmp := t.TempDir()
+		subHome := filepath.Join(subTmp, "home")
+		subRepo := filepath.Join(subTmp, "repo")
+		subScratch := filepath.Join(subTmp, "scratch")
+		for _, d := range []string{subHome, subRepo, subScratch} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+
+		repoCleanTargets := []string{"coverage.out", "cover.out", ".stewardkit-handoff-abc.md"}
+		for _, f := range repoCleanTargets {
+			writeTestFile(t, filepath.Join(subRepo, f), "ephemeral\n")
+		}
+		repoKeep := []string{"README.md", "sweep.go", "brief.txt"}
+		for _, f := range repoKeep {
+			writeTestFile(t, filepath.Join(subRepo, f), "keep\n")
+		}
+
+		scratchCleanTargets := []string{
+			"sweep_r1.md",
+			"precommit_r2.md",
+			"brief_go.md",
+			"triage_r1.md",
+			"pr-body-42.md",
+			"coverage.out",
+			"cover.out",
+			".stewardkit-handoff-xyz.md",
+		}
+		for _, f := range scratchCleanTargets {
+			writeTestFile(t, filepath.Join(subScratch, f), "ephemeral\n")
+		}
+		scratchKeep := []string{"README.md", "sweep.go", "brief.txt", "triage_notes.txt", "pr-body.txt"}
+		for _, f := range scratchKeep {
+			writeTestFile(t, filepath.Join(subScratch, f), "keep\n")
+		}
+
+		rep, err := RunCleanup(ctx, subRepo, CleanupOptions{
+			ScratchDir: String(subScratch),
+			HomeDir:    subHome,
+		})
+		if err != nil {
+			t.Fatalf("RunCleanup(expanded): %v", err)
+		}
+		wantRemoved := len(repoCleanTargets) + len(scratchCleanTargets)
+		if !rep.OK || rep.RemovedCount != wantRemoved {
+			t.Fatalf("RunCleanup(expanded) RemovedCount=%d, want %d (rep=%+v)", rep.RemovedCount, wantRemoved, rep)
+		}
+		for _, f := range repoCleanTargets {
+			if _, err := os.Stat(filepath.Join(subRepo, f)); !os.IsNotExist(err) {
+				t.Errorf("repo target %s should have been removed", f)
+			}
+		}
+		for _, f := range repoKeep {
+			if _, err := os.Stat(filepath.Join(subRepo, f)); err != nil {
+				t.Errorf("repo non-matching file %s should be untouched: %v", f, err)
+			}
+		}
+		for _, f := range scratchCleanTargets {
+			if _, err := os.Stat(filepath.Join(subScratch, f)); !os.IsNotExist(err) {
+				t.Errorf("scratch target %s should have been removed", f)
+			}
+		}
+		for _, f := range scratchKeep {
+			if _, err := os.Stat(filepath.Join(subScratch, f)); err != nil {
+				t.Errorf("scratch non-matching file %s should be untouched: %v", f, err)
+			}
+		}
+	})
 }
 
 func TestCheckDelivery_SubdirectoryFiguresParityAndUnbornHead(t *testing.T) {
@@ -2941,14 +3015,16 @@ func TestCheckDeliveryWave4AAheadFFOnlyAndEphemeralArtifacts(t *testing.T) {
 		t.Parallel()
 		home, repo := setupDeliveryRepo(t, "direct-merge", "feat/ephemeral")
 
-		// Explicitly gitignore both .pytest_cache and .stewardkit-tmp-* so working_tree stays clean.
-		writeTestFile(t, filepath.Join(repo, ".gitignore"), ".pytest_cache/\n.stewardkit-tmp*\n")
+		// Explicitly gitignore allowlisted ephemeral artifacts so working_tree stays clean.
+		writeTestFile(t, filepath.Join(repo, ".gitignore"), ".pytest_cache/\n.stewardkit-tmp*\ncoverage.out\n.stewardkit-handoff-*\n")
 		runGitTest(t, repo, "add", ".gitignore")
 		runGitTest(t, repo, "commit", "-m", "gitignore ephemeral artifacts")
 
 		// Create gitignored leftover artifacts in repo root.
 		writeTestFile(t, filepath.Join(repo, ".pytest_cache", "README.md"), "cache\n")
 		writeTestFile(t, filepath.Join(repo, ".stewardkit-tmp-foo", "scratch.txt"), "tmp\n")
+		writeTestFile(t, filepath.Join(repo, "coverage.out"), "mode: set\n")
+		writeTestFile(t, filepath.Join(repo, ".stewardkit-handoff-foo.md"), "# handoff\n")
 
 		repDirtyEph, err := CheckDelivery(ctx, repo, DeliveryOptions{
 			SkipCI:          true,
@@ -2970,6 +3046,8 @@ func TestCheckDeliveryWave4AAheadFFOnlyAndEphemeralArtifacts(t *testing.T) {
 		if eph.Status != checks.StatusFail ||
 			!strings.Contains(eph.Detail, ".pytest_cache") ||
 			!strings.Contains(eph.Detail, ".stewardkit-tmp-foo") ||
+			!strings.Contains(eph.Detail, "coverage.out") ||
+			!strings.Contains(eph.Detail, ".stewardkit-handoff-foo.md") ||
 			!strings.Contains(eph.Detail, "stewardkit cleanup") {
 			t.Fatalf("unexpected ephemeral_artifacts FAIL detail: %+v", eph)
 		}
@@ -2979,8 +3057,8 @@ func TestCheckDeliveryWave4AAheadFFOnlyAndEphemeralArtifacts(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunCleanup err: %v", err)
 		}
-		if cleanRep.RemovedCount != 2 {
-			t.Fatalf("expected 2 removed artifacts, got %+v", cleanRep)
+		if cleanRep.RemovedCount != 4 {
+			t.Fatalf("expected 4 removed artifacts, got %+v", cleanRep)
 		}
 
 		repClean, err := CheckDelivery(ctx, repo, DeliveryOptions{

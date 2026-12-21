@@ -18,6 +18,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/scaffoldci"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
@@ -276,6 +277,59 @@ func TestRunDoctorPassesHealthyRepoAndJSONPayload(t *testing.T) {
 	if nilPayload := nilReport.ToJSONPayload(); nilPayload.Checks == nil {
 		t.Errorf("nil DoctorReport.ToJSONPayload().Checks should be non-nil empty slice")
 	}
+
+	// CMD-09: scaffold_ci_drift PASS when up-to-date (including pinned version + check-bar) and non-blocking WARN on drift.
+	t.Run("scaffold_ci_drift_pass_and_warn", func(t *testing.T) {
+		ctx := context.Background()
+		kitCI, homeCI, repoCI := setupHealthyRepo(t, true, true)
+		if _, err := scaffoldci.ScaffoldCI(ctx, repoCI, scaffoldci.Options{
+			WithCheckBar: true,
+			WithSyncNits: true,
+			PinVersion:   "v1.2.1",
+		}); err != nil {
+			t.Fatalf("ScaffoldCI: %v", err)
+		}
+
+		passRep, err := RunDoctor(ctx, repoCI, DoctorOptions{
+			HomeDir:     homeCI,
+			KitRoot:     kitCI,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("RunDoctor up-to-date CI failed: %v", err)
+		}
+		if !passRep.OK {
+			t.Fatalf("expected OK=true with up-to-date scaffolded CI, got %+v", passRep.Checks)
+		}
+		ciChk := findCheck(t, passRep.Checks, "scaffold_ci_drift")
+		if ciChk.Status != checks.StatusPass {
+			t.Errorf("scaffold_ci_drift up-to-date = %+v, want PASS", ciChk)
+		}
+
+		// Mutate workflow -> doctor emits non-blocking WARN (OK stays true).
+		ciPath := filepath.Join(repoCI, filepath.FromSlash(scaffoldci.CIWorkflowRel))
+		origBytes, err := os.ReadFile(ciPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustWriteFile(t, ciPath, string(origBytes)+"# manual drift\n")
+
+		warnRep, err := RunDoctor(ctx, repoCI, DoctorOptions{
+			HomeDir:     homeCI,
+			KitRoot:     kitCI,
+			DiskUsageFn: ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("RunDoctor drifted CI failed: %v", err)
+		}
+		if !warnRep.OK {
+			t.Errorf("scaffold_ci_drift WARN must stay non-blocking (OK=true), got %+v", warnRep.Checks)
+		}
+		driftChk := findCheck(t, warnRep.Checks, "scaffold_ci_drift")
+		if driftChk.Status != checks.StatusWarn || !strings.Contains(driftChk.Detail, scaffoldci.CIWorkflowRel) {
+			t.Errorf("scaffold_ci_drift drifted = %+v, want WARN mentioning %s", driftChk, scaffoldci.CIWorkflowRel)
+		}
+	})
 }
 
 func TestValidateKitManifestsAndManifestFailures(t *testing.T) {
