@@ -1,9 +1,11 @@
 package delivery
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,6 +16,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
@@ -228,6 +231,76 @@ func TestClassifyStatusRollupDeduplicatesLatestRun(t *testing.T) {
 			t.Fatalf("StatusContext + malformed: passed=%v pending=%v failing=%v", passed, pending, failing)
 		}
 	})
+
+	t.Run("zero_timestamp_completed_only_ties_and_untimestamped_fail_closed", func(t *testing.T) {
+		t.Parallel()
+		// 1. Go zero timestamp "0001-01-01T00:00:00Z" QUEUED beats older SUCCESS in both orders.
+		completedOK := map[string]any{
+			"__typename": "CheckRun", "workflowName": "CI", "name": "zero-ts",
+			"status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-20T01:00:00Z",
+		}
+		zeroQueued := map[string]any{
+			"__typename": "CheckRun", "workflowName": "CI", "name": "zero-ts",
+			"status": "QUEUED", "conclusion": "", "startedAt": "0001-01-01T00:00:00Z",
+		}
+		for _, rollup := range [][]any{{completedOK, zeroQueued}, {zeroQueued, completedOK}} {
+			passed, pending, failing := classifyStatusRollup(rollup)
+			if !slices.Equal(pending, []string{"zero-ts"}) || len(passed) != 0 || len(failing) != 0 {
+				t.Errorf("zero-ts QUEUED must win: passed=%v pending=%v failing=%v", passed, pending, failing)
+			}
+		}
+
+		// 2. Queued-then-cancelled with completedAt only beaten by newer SUCCESS in both orders.
+		cancelledOnlyCompleted := map[string]any{
+			"__typename": "CheckRun", "workflowName": "CI", "name": "cancel-only",
+			"status": "COMPLETED", "conclusion": "CANCELLED", "completedAt": "2026-12-20T01:00:30Z",
+		}
+		newerOK := map[string]any{
+			"__typename": "CheckRun", "workflowName": "CI", "name": "cancel-only",
+			"status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-20T01:01:00Z",
+		}
+		for _, rollup := range [][]any{{cancelledOnlyCompleted, newerOK}, {newerOK, cancelledOnlyCompleted}} {
+			passed, pending, failing := classifyStatusRollup(rollup)
+			if !slices.Equal(passed, []string{"cancel-only"}) || len(pending) != 0 || len(failing) != 0 {
+				t.Errorf("completedAt-only cancelled must be superseded by newer SUCCESS: passed=%v pending=%v failing=%v", passed, pending, failing)
+			}
+		}
+
+		// 3. Equal-timestamp PENDING and FAILURE beat SUCCESS in both orders.
+		ts := "2026-12-20T01:05:00Z"
+		tieOK := map[string]any{"__typename": "CheckRun", "workflowName": "CI", "name": "tie", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": ts}
+		tieFail := map[string]any{"__typename": "CheckRun", "workflowName": "CI", "name": "tie", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": ts}
+		tiePend := map[string]any{"__typename": "CheckRun", "workflowName": "CI", "name": "tie", "status": "IN_PROGRESS", "conclusion": "", "startedAt": ts}
+		for _, rollup := range [][]any{{tieOK, tieFail}, {tieFail, tieOK}} {
+			passed, pending, failing := classifyStatusRollup(rollup)
+			if !slices.Equal(failing, []string{"tie"}) || len(passed) != 0 || len(pending) != 0 {
+				t.Errorf("equal-timestamp FAILURE must beat SUCCESS: passed=%v pending=%v failing=%v", passed, pending, failing)
+			}
+		}
+		for _, rollup := range [][]any{{tieOK, tiePend}, {tiePend, tieOK}} {
+			passed, pending, failing := classifyStatusRollup(rollup)
+			if !slices.Equal(pending, []string{"tie"}) || len(passed) != 0 || len(failing) != 0 {
+				t.Errorf("equal-timestamp PENDING must beat SUCCESS: passed=%v pending=%v failing=%v", passed, pending, failing)
+			}
+		}
+
+		// 4. Untimestamped SUCCESS must NOT overwrite FAILURE or PENDING in either order.
+		noTSOK := map[string]any{"__typename": "CheckRun", "workflowName": "CI", "name": "nots", "status": "COMPLETED", "conclusion": "SUCCESS"}
+		tsFail := map[string]any{"__typename": "CheckRun", "workflowName": "CI", "name": "nots", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": ts}
+		tsPend := map[string]any{"__typename": "CheckRun", "workflowName": "CI", "name": "nots", "status": "IN_PROGRESS", "conclusion": "", "startedAt": ts}
+		for _, rollup := range [][]any{{tsFail, noTSOK}, {noTSOK, tsFail}} {
+			passed, pending, failing := classifyStatusRollup(rollup)
+			if !slices.Equal(failing, []string{"nots"}) || len(passed) != 0 || len(pending) != 0 {
+				t.Errorf("untimestamped SUCCESS must not overwrite FAILURE: passed=%v pending=%v failing=%v", passed, pending, failing)
+			}
+		}
+		for _, rollup := range [][]any{{tsPend, noTSOK}, {noTSOK, tsPend}} {
+			passed, pending, failing := classifyStatusRollup(rollup)
+			if !slices.Equal(pending, []string{"nots"}) || len(passed) != 0 || len(failing) != 0 {
+				t.Errorf("untimestamped SUCCESS must not overwrite PENDING: passed=%v pending=%v failing=%v", passed, pending, failing)
+			}
+		}
+	})
 }
 
 func TestStartBranchWorkflow(t *testing.T) {
@@ -350,6 +423,51 @@ func TestStartBranchWorkflow(t *testing.T) {
 			DiskUsageFn: ampleDisk,
 		}); err == nil {
 			t.Fatal("ModeExcluded StartBranch expected fail-closed error, got nil")
+		}
+	})
+
+	t.Run("reflog_syntax_crafted_base_ref_and_case_insensitive_reserved", func(t *testing.T) {
+		t.Parallel()
+		repo, home, _ := initWorkflowProjectRepo(t, "pull-request", "squash", "on-delivery", false)
+
+		// @{-1} and @ rejected in both dry-run and live mode.
+		for _, bad := range []string{"@{-1}", "@", "feat/@{0}"} {
+			for _, dry := range []bool{true, false} {
+				rep, err := StartBranch(ctx, repo, BranchStartOptions{
+					Name:        bad,
+					DryRun:      dry,
+					HomeDir:     home,
+					DiskUsageFn: ampleDisk,
+				})
+				if err != nil || rep.OK || rep.Action != "blocked" || findWorkflowCheck(t, rep.Checks, "branch_name").Status != checks.StatusFail {
+					t.Errorf("StartBranch(%q, dry=%v) = (%+v, %v), want blocked branch_name FAIL", bad, dry, rep, err)
+				}
+			}
+		}
+
+		// Crafted base ref refs/heads/--detach fails closed.
+		craftedBase := "refs/heads/--detach"
+		if _, err := StartBranch(ctx, repo, BranchStartOptions{
+			Name:        "feat/from-bad-base",
+			BaseRef:     &craftedBase,
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+		}); err == nil {
+			t.Fatal("StartBranch with base refs/heads/--detach expected fail-closed error")
+		}
+
+		// Case-insensitive reserved names rejected when core.ignorecase=true.
+		runGitTest(t, repo, "config", "core.ignorecase", "true")
+		for _, ciReserved := range []string{"MAIN", "Release/Next"} {
+			rep, err := StartBranch(ctx, repo, BranchStartOptions{
+				Name:        ciReserved,
+				DryRun:      true,
+				HomeDir:     home,
+				DiskUsageFn: ampleDisk,
+			})
+			if err != nil || rep.OK || findWorkflowCheck(t, rep.Checks, "branch_name").Status != checks.StatusFail {
+				t.Errorf("StartBranch(%q, ignorecase=true) = (%+v, %v), want branch_name FAIL", ciReserved, rep, err)
+			}
 		}
 	})
 }
@@ -519,6 +637,198 @@ func TestRunCheckpointWorkflow(t *testing.T) {
 		exclHome := writeExcludedUserHome(t, t.TempDir(), exclRepo)
 		if _, err := RunCheckpoint(ctx, exclRepo, CheckpointOptions{Message: "chore: excl", HomeDir: exclHome}); err == nil {
 			t.Fatal("ModeExcluded RunCheckpoint expected fail-closed error, got nil")
+		}
+	})
+
+	t.Run("r2_hardening_dir_paths_magic_renames_rm_monorepo_msg_and_untracked_caps", func(t *testing.T) {
+		t.Parallel()
+		repo, home, _ := initWorkflowProjectRepo(t, "pull-request", "squash", "on-delivery", false)
+		runGitTest(t, repo, "checkout", "-b", "feat/cp-r2")
+
+		// 1. Directory --paths . and subdir block .env, .stewardkit.local.toml, docs/intent.md WITHOUT staging.
+		writeTestFile(t, filepath.Join(repo, ".env"), "SECRET=1\n")
+		dirEnvRep, err := RunCheckpoint(ctx, repo, CheckpointOptions{Message: "chore: dir dot", Paths: []string{"."}, HomeDir: home})
+		if err != nil || dirEnvRep.OK || findWorkflowCheck(t, dirEnvRep.Checks, "blocked_staged_globs").Status != checks.StatusFail {
+			t.Fatalf("--paths . with .env expected blocked_staged_globs FAIL, got (%+v, %v)", dirEnvRep, err)
+		}
+		if staged := runGitTest(t, repo, "diff", "--cached", "--name-only"); staged != "" {
+			t.Fatalf("--paths . with .env unexpectedly staged: %q", staged)
+		}
+		_ = os.Remove(filepath.Join(repo, ".env"))
+
+		writeTestFile(t, filepath.Join(repo, "sub", ".stewardkit.local.toml"), "[stewardkit]\n")
+		subRep, err := RunCheckpoint(ctx, repo, CheckpointOptions{Message: "chore: subdir", Paths: []string{"sub"}, HomeDir: home})
+		if err != nil || subRep.OK || findWorkflowCheck(t, subRep.Checks, "blocked_staged_globs").Status != checks.StatusFail {
+			t.Fatalf("--paths sub with local toml expected FAIL, got (%+v, %v)", subRep, err)
+		}
+		if staged := runGitTest(t, repo, "diff", "--cached", "--name-only"); staged != "" {
+			t.Fatalf("--paths sub unexpectedly staged: %q", staged)
+		}
+		_ = os.RemoveAll(filepath.Join(repo, "sub"))
+
+		writeTestFile(t, filepath.Join(repo, "docs", "intent.md"), "# Intent\n\nDir edit.\n")
+		docsDirRep, err := RunCheckpoint(ctx, repo, CheckpointOptions{Message: "docs: dir", Paths: []string{"docs"}, HomeDir: home})
+		if err != nil || docsDirRep.OK || findWorkflowCheck(t, docsDirRep.Checks, "protected_files").Status != checks.StatusFail {
+			t.Fatalf("--paths docs with intent.md expected protected_files FAIL, got (%+v, %v)", docsDirRep, err)
+		}
+		runGitTest(t, repo, "checkout", "--", "docs/intent.md")
+
+		// 2. Wildcard / pathspec magic is literalized and never stages .env.
+		writeTestFile(t, filepath.Join(repo, ".env"), "KEY=val\n")
+		for _, magic := range []string{"*", ":(glob)**"} {
+			mRep, mErr := RunCheckpoint(ctx, repo, CheckpointOptions{Message: "chore: magic", Paths: []string{magic}, HomeDir: home})
+			if mErr == nil && mRep.OK {
+				t.Errorf("--paths %q unexpectedly succeeded: %+v", magic, mRep)
+			}
+			if staged := runGitTest(t, repo, "diff", "--cached", "--name-only"); staged != "" {
+				t.Fatalf("--paths %q unexpectedly staged: %q", magic, staged)
+			}
+		}
+		_ = os.Remove(filepath.Join(repo, ".env"))
+
+		// 3. git mv docs/intent.md docs/moved.md caught by protected_files.
+		runGitTest(t, repo, "mv", "docs/intent.md", "docs/moved.md")
+		mvRep, err := RunCheckpoint(ctx, repo, CheckpointOptions{Message: "docs: move intent", HomeDir: home})
+		if err != nil || mvRep.OK || findWorkflowCheck(t, mvRep.Checks, "protected_files").Status != checks.StatusFail {
+			t.Fatalf("git mv docs/intent.md expected protected_files FAIL, got (%+v, %v)", mvRep, err)
+		}
+		runGitTest(t, repo, "reset", "--hard", "HEAD")
+
+		// 4. git rm .env is allowed (deleting a previously tracked blocked file).
+		writeTestFile(t, filepath.Join(repo, ".env"), "OLD=1\n")
+		runGitTest(t, repo, "add", "-f", ".env")
+		runGitTest(t, repo, "commit", "-m", "seed tracked env")
+		runGitTest(t, repo, "rm", ".env")
+		rmRep, err := RunCheckpoint(ctx, repo, CheckpointOptions{Message: "chore: remove tracked env", HomeDir: home})
+		if err != nil || !rmRep.OK || findWorkflowCheck(t, rmRep.Checks, "blocked_staged_globs").Status != checks.StatusPass {
+			t.Fatalf("git rm .env expected OK, got (%+v, %v)", rmRep, err)
+		}
+
+		// 5. Commit message rejects machine paths, scratchpad paths, and ======= extra.
+		writeTestFile(t, filepath.Join(repo, "app.go"), "package app\n\nfunc Hello() string { return \"msg\" }\n")
+		for _, badMsg := range []string{
+			"fix: check /Users/alice/foo",
+			"fix: check /home/alice/foo",
+			`fix: check C:\Users\alice\foo`,
+			`fix: see .gemini\antigravity\brain\x`,
+			"fix: conflict\n======= extra",
+		} {
+			msgRep, err := RunCheckpoint(ctx, repo, CheckpointOptions{Message: badMsg, Paths: []string{"app.go"}, HomeDir: home})
+			if err != nil || msgRep.OK || findWorkflowCheck(t, msgRep.Checks, "commit_message").Status != checks.StatusFail {
+				t.Errorf("bad commit message %q expected commit_message FAIL, got (%+v, %v)", badMsg, msgRep, err)
+			}
+		}
+
+		// 6. Binary non-UTF-8 untracked file skips secret scan cleanly without false failure.
+		binPath := filepath.Join(repo, "blob.bin")
+		if err := os.WriteFile(binPath, []byte{0xff, 0xfe, 0x00, 0x01}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		binRep, err := RunCheckpoint(ctx, repo, CheckpointOptions{Message: "chore: binary asset", Paths: []string{"blob.bin"}, DryRun: true, HomeDir: home})
+		if err != nil || !binRep.OK || findWorkflowCheck(t, binRep.Checks, "secret_scan").Status != checks.StatusPass {
+			t.Fatalf("binary untracked file expected secret_scan PASS, got (%+v, %v)", binRep, err)
+		}
+		_ = os.Remove(binPath)
+
+		// 7. Oversized (> 4 MiB) untracked file fails closed BEFORE git add.
+		bigPath := filepath.Join(repo, "huge.txt")
+		if err := os.WriteFile(bigPath, bytes.Repeat([]byte("a"), int(maxCheckpointUntrackedFileBytes)+16), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		bigRep, err := RunCheckpoint(ctx, repo, CheckpointOptions{Message: "chore: huge", Paths: []string{"huge.txt"}, HomeDir: home})
+		if err != nil || bigRep.OK || findWorkflowCheck(t, bigRep.Checks, "secret_scan").Status != checks.StatusFail {
+			t.Fatalf("oversized untracked file expected secret_scan FAIL, got (%+v, %v)", bigRep, err)
+		}
+		if staged := runGitTest(t, repo, "diff", "--cached", "--name-only"); staged != "" {
+			t.Fatalf("oversized untracked file unexpectedly staged: %q", staged)
+		}
+		_ = os.Remove(bigPath)
+
+		// 8. Cumulative untracked file-count cap (> 200 files) fails closed BEFORE git add.
+		manyDir := filepath.Join(repo, "many")
+		if err := os.MkdirAll(manyDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for i := range maxCheckpointUntrackedFiles + 1 {
+			writeTestFile(t, filepath.Join(manyDir, fmt.Sprintf("f%03d.txt", i)), "ok\n")
+		}
+		manyRep, err := RunCheckpoint(ctx, repo, CheckpointOptions{Message: "chore: many", Paths: []string{"many"}, HomeDir: home})
+		if err != nil || manyRep.OK || findWorkflowCheck(t, manyRep.Checks, "secret_scan").Status != checks.StatusFail {
+			t.Fatalf("untracked file-count cap expected secret_scan FAIL, got (%+v, %v)", manyRep, err)
+		}
+		if staged := runGitTest(t, repo, "diff", "--cached", "--name-only"); staged != "" {
+			t.Fatalf("untracked file-count cap unexpectedly staged: %q", staged)
+		}
+		_ = os.RemoveAll(manyDir)
+		runGitTest(t, repo, "checkout", "--", "app.go")
+
+		// 9. Global mode --paths . blocks .stewardkit.toml and docs/findings.md without staging.
+		gRepo := t.TempDir()
+		gHome := t.TempDir()
+		writeTestFile(t, filepath.Join(gRepo, "README.md"), "# Global\n")
+		initGitTestRepo(t, gRepo, "main")
+		runGitTest(t, gRepo, "checkout", "-b", "feat/global-cp")
+		writeTestFile(t, filepath.Join(gRepo, "docs", "findings.md"), "# Findings\n")
+		gRep, err := RunCheckpoint(ctx, gRepo, CheckpointOptions{Message: "chore: global dot", Paths: []string{"."}, HomeDir: gHome})
+		if err != nil || gRep.OK || findWorkflowCheck(t, gRep.Checks, "global_zero_footprint").Status != checks.StatusFail {
+			t.Fatalf("global --paths . with docs/findings.md expected FAIL, got (%+v, %v)", gRep, err)
+		}
+		if staged := runGitTest(t, gRepo, "diff", "--cached", "--name-only"); staged != "" {
+			t.Fatalf("global --paths . unexpectedly staged: %q", staged)
+		}
+
+		// 10. Monorepo out-of-subpath staged .env blocked when running checkpoint in subproject.
+		mono := t.TempDir()
+		subPkg := filepath.Join(mono, "packages", "svc")
+		cfg, _ := config.DefaultConfigForProfile("standard")
+		cfg.Harnesses = []string{"claude"}
+		if _, err := config.WriteConfig(subPkg, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(subPkg, "svc.go"), "package svc\n")
+		initGitTestRepo(t, mono, "main")
+		runGitTest(t, mono, "checkout", "-b", "feat/mono")
+		writeTestFile(t, filepath.Join(mono, ".env"), "ROOT_SECRET=1\n")
+		runGitTest(t, mono, "add", ".env")
+		monoRep, err := RunCheckpoint(ctx, subPkg, CheckpointOptions{Message: "feat: mono", HomeDir: home})
+		if err != nil || monoRep.OK || findWorkflowCheck(t, monoRep.Checks, "blocked_staged_globs").Status != checks.StatusFail {
+			t.Fatalf("monorepo out-of-subpath staged .env expected FAIL, got (%+v, %v)", monoRep, err)
+		}
+
+		// 11. git.default_branch = "refs/heads/main" blocks checkpoint on main.
+		refRepo, refHome, _ := initWorkflowProjectRepo(t, "pull-request", "squash", "on-delivery", false)
+		refCfg, err := config.Load(ctx, refRepo, config.LoadOptions{HomeDir: refHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		refCfg.Git.DefaultBranch = "refs/heads/main"
+		if _, err := config.WriteConfig(refRepo, refCfg, true); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(refRepo, "app.go"), "package app\n\nfunc Hello() string { return \"refmain\" }\n")
+		refMainRep, err := RunCheckpoint(ctx, refRepo, CheckpointOptions{Message: "chore: ref main", Paths: []string{"app.go"}, HomeDir: refHome})
+		if err != nil || refMainRep.OK || findWorkflowCheck(t, refMainRep.Checks, "branch_target").Status != checks.StatusFail {
+			t.Fatalf("refs/heads/main default_branch expected branch_target FAIL on main, got (%+v, %v)", refMainRep, err)
+		}
+
+		// 12. Leading-'-' branch name rejected fail-closed.
+		runGitTest(t, refRepo, "update-ref", "refs/heads/-evil", "HEAD")
+		runGitTest(t, refRepo, "symbolic-ref", "HEAD", "refs/heads/-evil")
+		if _, err := RunCheckpoint(ctx, refRepo, CheckpointOptions{Message: "chore: evil branch", HomeDir: refHome}); err == nil {
+			t.Fatal("leading-'-' branch name expected fail-closed error")
+		}
+
+		// 13. RunGitWithEnv keeps GIT_TERMINAL_PROMPT=0 immutable and deduplicates case-insensitively.
+		envRes, err := gitutil.RunGitWithEnv(
+			ctx, repo,
+			[]string{"GIT_TERMINAL_PROMPT=1", "STEWARDKIT_TEST_KEY=first", "stewardkit_test_key=second"},
+			"-c", "alias.showenv=!printf '%s|%s' \"$GIT_TERMINAL_PROMPT\" \"$stewardkit_test_key\"",
+			"showenv",
+		)
+		if runtime.GOOS != "windows" && err == nil {
+			if got := strings.TrimSpace(envRes.Stdout); got != "0|second" {
+				t.Errorf("RunGitWithEnv env = %q, want 0|second", got)
+			}
 		}
 	})
 }
@@ -769,7 +1079,234 @@ func TestRunDeliverWorkflow(t *testing.T) {
 				if localMain != remoteMain {
 					t.Errorf("origin main (%s) != local main (%s)", remoteMain, localMain)
 				}
+				if strategy == "no-ff" {
+					if !slices.Contains(rep.PlannedSteps, "git merge --no-ff --no-edit "+branch) ||
+						!slices.Contains(rep.ExecutedSteps, "git merge --no-ff --no-edit "+branch) {
+						t.Errorf("no-ff direct-merge must pass --no-edit; planned=%v executed=%v", rep.PlannedSteps, rep.ExecutedSteps)
+					}
+				}
 			})
+		}
+	})
+
+	t.Run("r2_hardening_pr_edit_labels_body_toctou_and_malformed_refs", func(t *testing.T) {
+		t.Parallel()
+		repo, home, _ := initWorkflowProjectRepo(t, "pull-request", "squash", "on-delivery", true)
+		runGitTest(t, repo, "checkout", "-b", "feat/deliver-r2")
+		writeTestFile(t, filepath.Join(repo, "app.go"), "package app\n\nfunc Hello() string { return \"r2\" }\n")
+		runGitTest(t, repo, "add", "app.go")
+		runGitTest(t, repo, "commit", "-m", "feat: r2")
+		stampCompleteSweepForBranch(t, repo, home, "feat/deliver-r2", "main")
+		runGitTest(t, repo, "push", "-u", "origin", "feat/deliver-r2")
+		headSHA := runGitTest(t, repo, "rev-parse", "HEAD")
+
+		// 1. Labels with spaces accepted; control chars/tabs/newlines/leading-dash rejected.
+		for _, badLbl := range []string{"--admin", "a\nb", "a\tb"} {
+			if _, err := RunDeliver(ctx, repo, DeliverOptions{Labels: []string{badLbl}, HomeDir: home, DiskUsageFn: ampleDisk}); err == nil {
+				t.Errorf("bad label %q expected fail-closed error", badLbl)
+			}
+		}
+
+		// 2. Relative symlink/../body.txt rejected before dotdot collapse.
+		if runtime.GOOS != "windows" {
+			outside := t.TempDir()
+			writeTestFile(t, filepath.Join(repo, "body-safe.txt"), "safe\n")
+			symDir := filepath.Join(repo, "symdir")
+			if err := os.Symlink(outside, symDir); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := RunDeliver(ctx, repo, DeliverOptions{
+				BodyFile:    "symdir/../body-safe.txt",
+				HomeDir:     home,
+				DiskUsageFn: ampleDisk,
+			}); err == nil {
+				t.Fatal("relative symlink/../body-safe.txt expected fail-closed error")
+			}
+			_ = os.Remove(symDir)
+			_ = os.Remove(filepath.Join(repo, "body-safe.txt"))
+		}
+
+		// 3. Crafted base ref refs/heads/--detach fails closed.
+		badBase := "refs/heads/--detach"
+		if rep, err := RunDeliver(ctx, repo, DeliverOptions{BaseRef: &badBase, HomeDir: home, DiskUsageFn: ampleDisk}); err == nil && rep.OK {
+			t.Fatalf("refs/heads/--detach expected fail-closed error or blocked report, got (%+v, %v)", rep, err)
+		}
+
+		// 4. Non-positive PR numbers (0 and -1) fail closed in both ci_checks and inspectExistingOpenPR.
+		for _, badNum := range []int{0, -1} {
+			badNumRunner := func(_ context.Context, _ []string, _ string) (*GhResult, error) {
+				payload, _ := json.Marshal(map[string]any{
+					"number": badNum, "state": "OPEN", "isDraft": false, "baseRefName": "main",
+					"headRefOid": headSHA, "mergeStateStatus": "CLEAN", "url": "https://github.com/org/repo/pull/1",
+					"statusCheckRollup": []any{
+						map[string]any{"__typename": "CheckRun", "workflowName": "CI", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+					},
+				})
+				return &GhResult{ExitCode: 0, Stdout: string(payload)}, nil
+			}
+			mergeBadRep, mergeBadErr := RunDeliver(ctx, repo, DeliverOptions{Merge: true, HomeDir: home, DiskUsageFn: ampleDisk, GhRunner: badNumRunner})
+			if mergeBadErr == nil && mergeBadRep.OK {
+				t.Errorf("PR number %d on merge must fail closed, got (%+v, %v)", badNum, mergeBadRep, mergeBadErr)
+			}
+			if _, updateBadErr := RunDeliver(ctx, repo, DeliverOptions{HomeDir: home, DiskUsageFn: ampleDisk, GhRunner: badNumRunner}); updateBadErr == nil {
+				t.Errorf("PR number %d on update must return error", badNum)
+			}
+		}
+
+		// 5. Updating an existing open PR invokes gh pr edit with --title, --body-file (TOCTOU-isolated temp snapshot), and --add-label "good first issue".
+		bodyPath := filepath.Join(t.TempDir(), "pr-body.txt")
+		writeTestFile(t, bodyPath, "ORIGINAL_VALIDATED_BODY\n")
+		var editCmd []string
+		var passedBodyPath string
+		var observedBody string
+		editRunner := func(_ context.Context, cmd []string, _ string) (*GhResult, error) {
+			if len(cmd) >= 3 && cmd[1] == "pr" && cmd[2] == "view" {
+				// Simulate TOCTOU overwrite of original body file AFTER validation, BEFORE gh runs!
+				writeTestFile(t, bodyPath, "SWAPPED_EVIL_BODY\n")
+				payload, _ := json.Marshal(map[string]any{
+					"number": 99, "state": "OPEN", "baseRefName": "main",
+					"headRefOid": headSHA, "url": "https://github.com/org/repo/pull/99",
+				})
+				return &GhResult{ExitCode: 0, Stdout: string(payload)}, nil
+			}
+			if len(cmd) >= 3 && cmd[1] == "pr" && cmd[2] == "edit" {
+				editCmd = slices.Clone(cmd)
+				for i := 0; i < len(cmd)-1; i++ {
+					if cmd[i] == "--body-file" {
+						passedBodyPath = cmd[i+1]
+						raw, rerr := os.ReadFile(passedBodyPath)
+						if rerr != nil {
+							return nil, rerr
+						}
+						observedBody = string(raw)
+					}
+				}
+				return &GhResult{ExitCode: 0}, nil
+			}
+			return &GhResult{ExitCode: 1, Stderr: "unexpected gh command"}, nil
+		}
+		editRep, err := RunDeliver(ctx, repo, DeliverOptions{
+			Title:       "feat: updated title",
+			BodyFile:    bodyPath,
+			Labels:      []string{"good first issue"},
+			HomeDir:     home,
+			DiskUsageFn: ampleDisk,
+			GhRunner:    editRunner,
+		})
+		if err != nil || !editRep.OK || editRep.Action != "pr-updated" {
+			t.Fatalf("deliver PR update with edit = (%+v, %v), want OK/pr-updated", editRep, err)
+		}
+		if !slices.Contains(editRep.PlannedSteps, "gh pr edit #99") || !slices.Contains(editRep.ExecutedSteps, "gh pr edit #99") {
+			t.Errorf("expected gh pr edit #99 in planned/executed steps; planned=%v executed=%v", editRep.PlannedSteps, editRep.ExecutedSteps)
+		}
+		if !slices.Contains(editCmd, "--title") || !slices.Contains(editCmd, "--add-label") || !slices.Contains(editCmd, "good first issue") {
+			t.Errorf("gh pr edit missing expected args: %v", editCmd)
+		}
+		if passedBodyPath == "" || passedBodyPath == bodyPath {
+			t.Errorf("expected isolated temp body path distinct from %q, got %q", bodyPath, passedBodyPath)
+		}
+		if observedBody != "ORIGINAL_VALIDATED_BODY\n" {
+			t.Errorf("gh pr edit observed body = %q, want ORIGINAL_VALIDATED_BODY\\n (TOCTOU swap must not leak)", observedBody)
+		}
+		if _, statErr := os.Stat(passedBodyPath); !os.IsNotExist(statErr) {
+			t.Errorf("temporary PR body file %q was not cleaned up (statErr=%v)", passedBodyPath, statErr)
+		}
+	})
+
+	t.Run("r2_hook_env_helpers_and_end_to_end_git_hooks_propagation", func(t *testing.T) {
+		t.Parallel()
+		// 1. Direct unit assertions on deliverPRPushEnv and deliverDirectMergeHookEnv.
+		if got := deliverPRPushEnv("release/next", "main", true, true); !slices.Equal(got, []string{"STEWARDKIT_ALLOW_PROTECTED=1", "STEWARDKIT_BASE_REF=release/next"}) {
+			t.Errorf("deliverPRPushEnv(explicit, allowProtected=true) = %v", got)
+		}
+		if got := deliverPRPushEnv("release/next", "main", false, false); !slices.Equal(got, []string{"STEWARDKIT_ALLOW_PROTECTED=0", "STEWARDKIT_BASE_REF=release/next"}) {
+			t.Errorf("deliverPRPushEnv(non-default, allowProtected=false) = %v", got)
+		}
+		if got := deliverPRPushEnv("main", "main", false, false); !slices.Equal(got, []string{"STEWARDKIT_ALLOW_PROTECTED=0", "STEWARDKIT_BASE_REF="}) {
+			t.Errorf("deliverPRPushEnv(default, allowProtected=false) = %v", got)
+		}
+		if got := deliverDirectMergeHookEnv(true); !slices.Equal(got, []string{"STEWARDKIT_ALLOW_DEFAULT_BRANCH=1", "STEWARDKIT_BASE_REF=", "STEWARDKIT_ALLOW_PROTECTED=1"}) {
+			t.Errorf("deliverDirectMergeHookEnv(true) = %v", got)
+		}
+		if got := deliverDirectMergeHookEnv(false); !slices.Equal(got, []string{"STEWARDKIT_ALLOW_DEFAULT_BRANCH=1", "STEWARDKIT_BASE_REF=", "STEWARDKIT_ALLOW_PROTECTED=0"}) {
+			t.Errorf("deliverDirectMergeHookEnv(false) = %v", got)
+		}
+
+		// 2. End-to-end POSIX Git core.hooksPath env-capture for checkpoint + deliver PR push & WIP delete.
+		if runtime.GOOS == "windows" {
+			return
+		}
+		repo, home, _ := initWorkflowProjectRepo(t, "pull-request", "squash", "every-commit", true)
+		runGitTest(t, repo, "branch", "release/next")
+		runGitTest(t, repo, "push", "-u", "origin", "release/next")
+		runGitTest(t, repo, "checkout", "-b", "feat/hook-env", "release/next")
+
+		hooksDir := t.TempDir()
+		logPath := filepath.Join(t.TempDir(), "hook-env.log")
+		preCommit := fmt.Sprintf("#!/bin/sh\nprintf 'pre-commit|PROTECTED=%%s|BASE=%%s\\n' \"${STEWARDKIT_ALLOW_PROTECTED-UNSET}\" \"${STEWARDKIT_BASE_REF-UNSET}\" >> '%s'\n", logPath)
+		prePush := fmt.Sprintf("#!/bin/sh\nprintf 'pre-push|PROTECTED=%%s|BASE=%%s\\n' \"${STEWARDKIT_ALLOW_PROTECTED-UNSET}\" \"${STEWARDKIT_BASE_REF-UNSET}\" >> '%s'\n", logPath)
+		if err := os.WriteFile(filepath.Join(hooksDir, "pre-commit"), []byte(preCommit), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hooksDir, "pre-push"), []byte(prePush), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, repo, "config", "core.hooksPath", hooksDir)
+
+		// Checkpoint under every-commit with AllowProtected=true propagates STEWARDKIT_ALLOW_PROTECTED=1 to both pre-commit and pre-push.
+		writeTestFile(t, filepath.Join(repo, "docs", "intent.md"), "# Intent\n\nHook env test.\n")
+		writeTestFile(t, filepath.Join(repo, "docs", "how-it-works.md"), "# How It Works\n\nHook env test.\n")
+		cpRep, err := RunCheckpoint(ctx, repo, CheckpointOptions{
+			Message:        "docs: owner-approved intent hook test",
+			Paths:          []string{"docs/intent.md", "docs/how-it-works.md"},
+			AllowProtected: true,
+			HomeDir:        home,
+		})
+		if err != nil || !cpRep.OK || !cpRep.Pushed {
+			t.Fatalf("checkpoint with core.hooksPath = (%+v, %v), want OK/pushed", cpRep, err)
+		}
+		cpLogBytes, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read checkpoint hook log: %v", err)
+		}
+		cpLog := string(cpLogBytes)
+		if !strings.Contains(cpLog, "pre-commit|PROTECTED=1|") || !strings.Contains(cpLog, "pre-push|PROTECTED=1|") {
+			t.Errorf("checkpoint hook log missing expected env propagation:\n%s", cpLog)
+		}
+
+		// Deliver PR push + remote WIP delete with explicit --base release/next and --allow-protected propagates both vars to BOTH pre-push calls.
+		runGitTest(t, repo, "push", "origin", "HEAD:refs/heads/wip/feat/hook-env")
+		stampCompleteSweepForBranch(t, repo, home, "feat/hook-env", "release/next")
+		_ = os.Remove(logPath)
+
+		baseNext := "release/next"
+		prCreateRunner := func(_ context.Context, cmd []string, _ string) (*GhResult, error) {
+			if len(cmd) >= 3 && cmd[1] == "pr" && cmd[2] == "view" {
+				return &GhResult{ExitCode: 1, Stderr: "no pull requests found"}, nil
+			}
+			if len(cmd) >= 3 && cmd[1] == "pr" && cmd[2] == "create" {
+				return &GhResult{ExitCode: 0, Stdout: "https://github.com/org/repo/pull/101\n"}, nil
+			}
+			return &GhResult{ExitCode: 1, Stderr: "unexpected gh command"}, nil
+		}
+		delRep, err := RunDeliver(ctx, repo, DeliverOptions{
+			BaseRef:        &baseNext,
+			Title:          "feat: hook env deliver",
+			AllowProtected: true,
+			HomeDir:        home,
+			DiskUsageFn:    ampleDisk,
+			GhRunner:       prCreateRunner,
+		})
+		if err != nil || !delRep.OK || !delRep.Pushed {
+			t.Fatalf("deliver with core.hooksPath = (%+v, %v), want OK/pushed", delRep, err)
+		}
+		delLogBytes, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read deliver hook log: %v", err)
+		}
+		delLog := string(delLogBytes)
+		if gotCount := strings.Count(delLog, "pre-push|PROTECTED=1|BASE=release/next"); gotCount != 2 {
+			t.Errorf("deliver hook log expected 2 pre-push calls with PROTECTED=1 & BASE=release/next (branch push + WIP delete), got %d:\n%s", gotCount, delLog)
 		}
 	})
 }

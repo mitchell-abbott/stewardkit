@@ -1456,8 +1456,8 @@ Deterministically stage, validate, commit, and (under `git.push_policy = "every-
 | Flag | Default | Description |
 | --- | --- | --- |
 | `repo` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`). |
-| `-m`, `--message <text>` | *(required)* | Commit message (validated against merge-conflict markers and scratchpad/machine-local paths). |
-| `--paths <path ...>` | all changes | Optional explicit repo-relative paths to stage instead of all working-tree changes. |
+| `-m`, `--message <text>` | *(required)* | Commit message (validated against merge-conflict markers and scratchpad/machine-local paths, matching `hooks run commit-msg` parity including Windows paths). |
+| `--paths <path>` | already-staged changes only | Repeatable explicit repo-relative literal pathspecs to stage before committing. Omitting `--paths` commits only already-staged changes and fails closed if nothing is staged; passing `--paths` expands directories and runs all pre-stage gates before staging and re-verifying post-stage. |
 | `--wip` | `false` | Under `git.push_policy = "every-commit"`, push the checkpoint to `wip/<branch>` rather than `<branch>`. |
 | `--allow-protected` | `false` | Permit committing explicitly owner-approved edits to `bar.protected_files`. |
 | `--dry-run` | `false` | Run all pre-flight gates and message/path checks without staging, committing, or pushing. |
@@ -1467,7 +1467,7 @@ Deterministically stage, validate, commit, and (under `git.push_policy = "every-
 ### 22. `stewardkit deliver [repo]`
 
 Execute Step 6 guarded delivery end-to-end (fails closed in `excluded` mode or non-git directories). Runs `check-delivery` (including fail-closed `sweep_receipt` verification), honors `git.delivery_mode`:
-- **`pull-request`:** Pushes `<branch>` to remote, opens or updates a PR targeting `--base` / `git.default_branch` using `--body-file` (never shell substitution), cleans up any remote `wip/<branch>` ref, and when `--merge` is passed merges **only** after full `check-delivery` passes with green CI (without `--skip-ci`).
+- **`pull-request`:** Pushes `<branch>` to remote, opens a new PR or updates an existing open PR (via `gh pr edit` when `--title`, `--body-file`, or `--label` is passed) targeting `--base` / `git.default_branch` using `--body-file` (never shell substitution), cleans up any remote `wip/<branch>` ref, and when `--merge` is passed merges **only** after full `check-delivery` passes with green CI (without `--skip-ci`).
 - **`direct-merge`:** Switches to the base branch, runs `git pull --ff-only` if a remote exists, merges per `git.merge_strategy` (`squash`, `no-ff`, or `ff-only`), pushes the updated base branch if a remote exists, and deletes the merged feature branch.
 
 Runs `stewardkit cleanup` after delivery unless `--skip-cleanup` is passed.
@@ -1476,10 +1476,10 @@ Runs `stewardkit cleanup` after delivery unless `--skip-cleanup` is passed.
 | --- | --- | --- |
 | `repo` | `.` | Target repository directory (walks upward to nearest `.stewardkit.toml`). |
 | `--base <ref>` | configured `git.default_branch` (or inferred in Global Mode) | Target base branch for delivery and `check-delivery` verification. |
-| `--title <text>` | commit/branch default | Pull request title (used in `pull-request` delivery mode). |
-| `--body-file <path>` | none | Path to a file containing the pull request body (passed directly to `gh --body-file` without shell substitution). |
+| `--title <text>` | commit/branch default | Pull request title (creates or updates an existing open PR via `gh pr edit` in `pull-request` mode) and commit title for `direct-merge` `squash` merges. |
+| `--body-file <path>` | none | Path to a file containing the pull request body (passed via a validated private temp file to `gh --body-file` without shell substitution; updates an existing open PR via `gh pr edit` when passed). |
 | `--draft` | `false` | Open the pull request as a draft (`pull-request` mode). |
-| `--label <name>` | none | Repeatable label(s) to apply to the pull request (`pull-request` mode). |
+| `--label <name>` | none | Repeatable label(s) to apply on pull request creation or update via `gh pr edit` (`pull-request` mode; allows standard GitHub labels with spaces while rejecting leading `-`, control chars, and non-space whitespace). |
 | `--merge` | `false` | In `pull-request` mode, merge the pull request only after full `check-delivery` confirms green required CI (never with `--skip-ci`). |
 | `--allow-protected` | `false` | Forward `--allow-protected` to `check-delivery` after explicit owner approval of `bar.protected_files` edits. |
 | `--skip-cleanup` | `false` | Skip running `stewardkit cleanup` after delivery completes. |

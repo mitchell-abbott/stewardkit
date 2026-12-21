@@ -1905,9 +1905,13 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			`env FOO=1 stewardkit checkpoint -m "wrapped"`,
 			`bash -c 'stewardkit deliver --base main'`,
 			`stewardkit checkpoint -m --dry-run`,
+			`stewardkit checkpoint --paths --dry-run -m "x"`,
+			`stewardkit checkpoint --paths -h -m "x"`,
+			`stewardkit checkpoint --paths --help -m "x"`,
 			`stewardkit deliver --dry-run=false`,
 			`stewardkit deliver --dry-run --dry-run=false`,
 			`stewardkit deliver -- --dry-run`,
+			`stewardkit -- DELIVER`,
 		}
 		for _, cmd := range leadDenied {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
@@ -1977,7 +1981,15 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("AcquireFreeze failed: %v", err)
 		}
-		for _, cmd := range subagentMutating {
+		frozenDenied := append(
+			append([]string(nil), subagentMutating...),
+			`stewardkit checkpoint --paths --dry-run -m "x"`,
+			`stewardkit checkpoint --paths -h -m "x"`,
+			`stewardkit checkpoint --paths --help -m "x"`,
+			`gh pr merge 42 --squash`,
+			`gh pr create --base release/next --title t --body b`,
+		)
+		for _, cmd := range frozenDenied {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 				ToolName:  "Bash",
 				AgentType: "git-workflow-v1",
@@ -1990,16 +2002,21 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 				t.Errorf("Frozen subagent cmd %q = (%s, %s), want (deny, active_freeze)", cmd, dec.Decision, dec.Rule)
 			}
 		}
-		decFrozenDry, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
-			ToolName:  "Bash",
-			AgentType: "git-workflow-v1",
-			ToolInput: map[string]any{"command": `stewardkit deliver --dry-run`},
-		}), opts)
-		if err != nil {
-			t.Fatalf("Frozen subagent --dry-run returned unexpected error: %v", err)
-		}
-		if decFrozenDry.Decision != GuardDecisionAllow {
-			t.Errorf("Frozen subagent --dry-run = (%s, %s: %s), want allow", decFrozenDry.Decision, decFrozenDry.Rule, decFrozenDry.Reason)
+		for _, cmd := range []string{
+			`stewardkit deliver --dry-run`,
+			`gh pr view 42 --json state`,
+		} {
+			decFrozenAllow, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow-v1",
+				ToolInput: map[string]any{"command": cmd},
+			}), opts)
+			if err != nil {
+				t.Fatalf("Frozen subagent allowed cmd %q returned unexpected error: %v", cmd, err)
+			}
+			if decFrozenAllow.Decision != GuardDecisionAllow {
+				t.Errorf("Frozen subagent allowed cmd %q = (%s, %s: %s), want allow", cmd, decFrozenAllow.Decision, decFrozenAllow.Rule, decFrozenAllow.Reason)
+			}
 		}
 	})
 }

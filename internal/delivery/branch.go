@@ -211,15 +211,47 @@ func gitRemoteHeadExists(ctx context.Context, gitToplevel, remote, branch string
 	return err == nil && strings.TrimSpace(res.Stdout) != ""
 }
 
-func isReservedStartBranchName(name, defaultBranch, baseRef, normalizedBase string) bool {
+func branchNamesEqual(a, b string, caseInsensitive bool) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if caseInsensitive {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func normalizeValidatedBranchRef(ctx context.Context, gitToplevel, ref, label string) (string, error) {
+	norm, err := gitutil.NormalizeBaseBranchName(ctx, gitToplevel, ref)
+	if err != nil || norm == "" {
+		detail := "empty normalized branch name"
+		if err != nil {
+			detail = compactErrorText(err.Error(), 160)
+		}
+		return "", &DeliveryError{
+			Msg: fmt.Sprintf("invalid %s %q: %s", label, prescreens.RedactSecretsInText(ref), detail),
+			Err: err,
+		}
+	}
+	if verr := gitutil.ValidateGitRef(norm); verr != nil {
+		return "", &DeliveryError{
+			Msg: fmt.Sprintf("invalid normalized %s %q: %s", label, prescreens.RedactSecretsInText(norm), compactErrorText(verr.Error(), 160)),
+			Err: verr,
+		}
+	}
+	return norm, nil
+}
+
+func isReservedStartBranchName(name, defaultBranch, normalizedDefault, baseRef, normalizedBase string, caseInsensitive bool) bool {
 	if strings.EqualFold(name, "HEAD") {
 		return true
 	}
-	if strings.HasPrefix(name, "refs/") || strings.HasPrefix(name, "origin/") {
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(lower, "refs/") || strings.HasPrefix(lower, "origin/") {
 		return true
 	}
-	for _, reserved := range []string{"main", "master", "release/next", defaultBranch, baseRef, normalizedBase} {
-		if reserved != "" && name == reserved {
+	for _, reserved := range []string{"main", "master", "release/next", defaultBranch, normalizedDefault, baseRef, normalizedBase} {
+		if branchNamesEqual(name, reserved, caseInsensitive) {
 			return true
 		}
 	}
@@ -228,7 +260,8 @@ func isReservedStartBranchName(name, defaultBranch, baseRef, normalizedBase stri
 
 func checkStartBranchName(
 	ctx context.Context,
-	gitToplevel, rawName, defaultBranch, baseRef, normalizedBase string,
+	gitToplevel, rawName, defaultBranch, normalizedDefault, baseRef, normalizedBase string,
+	caseInsensitive bool,
 ) (string, checks.CheckResult) {
 	name := strings.TrimSpace(rawName)
 	if name == "" {
@@ -238,6 +271,13 @@ func checkStartBranchName(
 			Detail: "branch name must be non-empty",
 		}
 	}
+	if name == "@" || strings.Contains(name, "@{") {
+		return name, checks.CheckResult{
+			Name:   "branch_name",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("invalid branch name %q: reflog/revision syntax is not allowed", prescreens.RedactSecretsInText(name)),
+		}
+	}
 	if err := gitutil.ValidateGitRef(name); err != nil {
 		return name, checks.CheckResult{
 			Name:   "branch_name",
@@ -245,14 +285,14 @@ func checkStartBranchName(
 			Detail: fmt.Sprintf("invalid branch name: %s", compactErrorText(err.Error(), 160)),
 		}
 	}
-	if isReservedStartBranchName(name, defaultBranch, baseRef, normalizedBase) {
+	if isReservedStartBranchName(name, defaultBranch, normalizedDefault, baseRef, normalizedBase, caseInsensitive) {
 		return name, checks.CheckResult{
 			Name:   "branch_name",
 			Status: checks.StatusFail,
 			Detail: fmt.Sprintf("branch name %q is reserved; choose a feature branch name", prescreens.RedactSecretsInText(name)),
 		}
 	}
-	if fmtRes, fmtErr := gitutil.RunGit(ctx, gitToplevel, "check-ref-format", "--branch", name); fmtErr != nil {
+	if fmtRes, fmtErr := gitutil.RunGit(ctx, gitToplevel, "check-ref-format", "refs/heads/"+name); fmtErr != nil {
 		return name, checks.CheckResult{
 			Name:   "branch_name",
 			Status: checks.StatusFail,
@@ -320,6 +360,32 @@ func checkStartRepoSync(ctx context.Context, root string, cfg *config.Config) ch
 	}
 }
 
+func collectStartBranchChecks(
+	wf workflowGitContext,
+	opts BranchStartOptions,
+	baseRef, normalizedBase, normalizedDefault string,
+) (branchName, baseSHA string, checkList []checks.CheckResult, err error) {
+	checkList = make([]checks.CheckResult, 0, 6)
+	var nameCheck, baseCheck checks.CheckResult
+	branchName, nameCheck = checkStartBranchName(wf.ctx, wf.gitToplevel, opts.Name, wf.cfg.Git.DefaultBranch, normalizedDefault, baseRef, normalizedBase, wf.caseInsensitive)
+	baseSHA, baseCheck = checkStartBaseRef(wf.ctx, wf.gitToplevel, baseRef)
+	checkList = append(checkList, nameCheck, baseCheck)
+
+	scope := gitScopeForSubpath(wf.repoSubpath, wf.caseInsensitive)
+	statusOut, statusErr := checkbar.RunPorcelainStatusZ(wf.ctx, wf.gitToplevel, scope, "normal")
+	if statusErr != nil {
+		return "", "", nil, &DeliveryError{Msg: statusErr.Error(), Err: statusErr}
+	}
+	dirtyFiles := parsePorcelainZ(statusOut, wf.repoSubpath, wf.caseInsensitive)
+	checkList = append(checkList,
+		checkDeliveryWorkingTree(len(dirtyFiles) > 0, dirtyFiles),
+		doctor.CheckGitHygiene(wf.ctx, wf.root, wf.cfg),
+		checkStartRepoSync(wf.ctx, wf.root, wf.cfg),
+		doctor.CheckDiskSpaceWithOptions(wf.root, wf.cfg, nil, opts.DiskUsageFn),
+	)
+	return branchName, baseSHA, checkList, nil
+}
+
 // StartBranch runs preflight checks and creates a clean feature branch off the
 // configured default branch (or explicit BaseRef) without tracking upstream.
 func StartBranch(ctx context.Context, repoDir string, opts BranchStartOptions) (BranchStartReport, error) {
@@ -327,10 +393,7 @@ func StartBranch(ctx context.Context, repoDir string, opts BranchStartOptions) (
 	if err != nil {
 		return BranchStartReport{}, err
 	}
-	ctx, root, cfg := wf.ctx, wf.root, wf.cfg
-	gitToplevel, repoSubpath, caseInsensitive := wf.gitToplevel, wf.repoSubpath, wf.caseInsensitive
-
-	rawBase := cfg.Git.DefaultBranch
+	rawBase := wf.cfg.Git.DefaultBranch
 	if opts.BaseRef != nil {
 		rawBase = *opts.BaseRef
 	}
@@ -338,42 +401,26 @@ func StartBranch(ctx context.Context, repoDir string, opts BranchStartOptions) (
 	if err != nil {
 		return BranchStartReport{}, err
 	}
-	normalizedBase, normErr := gitutil.NormalizeBaseBranchName(ctx, gitToplevel, baseRef)
-	if normErr != nil || normalizedBase == "" {
-		normalizedBase = strings.TrimPrefix(baseRef, "refs/heads/")
+	normalizedBase, err := normalizeValidatedBranchRef(wf.ctx, wf.gitToplevel, baseRef, "base ref")
+	if err != nil {
+		return BranchStartReport{}, err
+	}
+	normalizedDefault := wf.cfg.Git.DefaultBranch
+	if wf.cfg.Git.DefaultBranch != "" {
+		if normDef, defErr := normalizeValidatedBranchRef(wf.ctx, wf.gitToplevel, wf.cfg.Git.DefaultBranch, "default branch"); defErr == nil {
+			normalizedDefault = normDef
+		}
 	}
 
-	checkList := make([]checks.CheckResult, 0, 6)
-
-	branchName, nameCheck := checkStartBranchName(ctx, gitToplevel, opts.Name, cfg.Git.DefaultBranch, baseRef, normalizedBase)
-	checkList = append(checkList, nameCheck)
-
-	baseSHA, baseCheck := checkStartBaseRef(ctx, gitToplevel, baseRef)
-	checkList = append(checkList, baseCheck)
-
-	scope := gitScopeForSubpath(repoSubpath, caseInsensitive)
-	statusOut, statusErr := checkbar.RunPorcelainStatusZ(ctx, gitToplevel, scope, "normal")
-	if statusErr != nil {
-		return BranchStartReport{}, &DeliveryError{Msg: statusErr.Error(), Err: statusErr}
+	branchName, baseSHA, checkList, err := collectStartBranchChecks(wf, opts, baseRef, normalizedBase, normalizedDefault)
+	if err != nil {
+		return BranchStartReport{}, err
 	}
-	dirtyFiles := parsePorcelainZ(statusOut, repoSubpath, caseInsensitive)
-	checkList = append(checkList, checkDeliveryWorkingTree(len(dirtyFiles) > 0, dirtyFiles))
-
-	checkList = append(checkList, doctor.CheckGitHygiene(ctx, root, cfg))
-	checkList = append(checkList, checkStartRepoSync(ctx, root, cfg))
-	checkList = append(checkList, doctor.CheckDiskSpaceWithOptions(root, cfg, nil, opts.DiskUsageFn))
-
 	report := BranchStartReport{
-		Mode:        cfg.Mode,
-		Repo:        root,
-		GitToplevel: gitToplevel,
-		Branch:      branchName,
-		BaseRef:     baseRef,
-		BaseSHA:     baseSHA,
-		DryRun:      opts.DryRun,
-		Checks:      checkList,
+		Mode: wf.cfg.Mode, Repo: wf.root, GitToplevel: wf.gitToplevel,
+		Branch: branchName, BaseRef: baseRef, BaseSHA: baseSHA,
+		DryRun: opts.DryRun, Checks: checkList,
 	}
-
 	if checks.HasFailures(checkList) {
 		report.OK = false
 		report.Action = "blocked"
@@ -384,20 +431,16 @@ func StartBranch(ctx context.Context, repoDir string, opts BranchStartOptions) (
 		report.Action = "would-create"
 		return report, nil
 	}
-
-	swRes, swErr := gitutil.RunGit(ctx, gitToplevel, "switch", "--no-track", "-c", branchName, baseRef)
-	if swErr != nil {
+	if swRes, swErr := gitutil.RunGit(wf.ctx, wf.gitToplevel, "switch", "--no-track", "-c", branchName, baseRef); swErr != nil {
 		return BranchStartReport{}, &DeliveryError{
 			Msg: fmt.Sprintf("unable to create branch %q from %q: %s", prescreens.RedactSecretsInText(branchName), prescreens.RedactSecretsInText(baseRef), gitutil.FormatGitErrDetail(swErr, swRes.Stderr)),
 			Err: swErr,
 		}
 	}
-
-	headSHA, err := resolveHeadCommitSHA(ctx, gitToplevel, "unable to verify new HEAD after branch creation")
+	headSHA, err := resolveHeadCommitSHA(wf.ctx, wf.gitToplevel, "unable to verify new HEAD after branch creation")
 	if err != nil {
 		return BranchStartReport{}, err
 	}
-
 	report.OK = true
 	report.HeadSHA = headSHA
 	report.Action = "created"

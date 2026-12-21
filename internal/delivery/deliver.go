@@ -12,6 +12,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
@@ -100,86 +101,130 @@ func (r DeliverReport) MarshalJSON() ([]byte, error) {
 	return prescreens.MarshalJSONNoEscape(deliverReportAlias(r.RedactedCopy()))
 }
 
-func validateDeliverInputs(opts DeliverOptions, root string) (cleanLabels []string, cleanTitle, resolvedBodyFile string, err error) {
+type validatedDeliverInputs struct {
+	labels      []string
+	title       string
+	hasBodyFile bool
+	bodyContent string
+}
+
+func validateDeliverLabel(raw string) (string, error) {
+	lbl := strings.TrimSpace(raw)
+	if lbl == "" {
+		return "", &DeliveryError{Msg: "PR label must be non-empty"}
+	}
+	if strings.HasPrefix(lbl, "-") {
+		return "", &DeliveryError{
+			Msg: fmt.Sprintf("PR label %q must not start with '-'", prescreens.RedactSecretsInText(lbl)),
+		}
+	}
+	for _, r := range lbl {
+		if unicode.IsControl(r) || (r != ' ' && unicode.IsSpace(r)) {
+			return "", &DeliveryError{
+				Msg: fmt.Sprintf("PR label %q must not contain control characters or non-space whitespace", prescreens.RedactSecretsInText(lbl)),
+			}
+		}
+	}
+	return lbl, nil
+}
+
+func validateDeliverInputs(opts DeliverOptions, root string) (validatedDeliverInputs, error) {
 	if strings.IndexByte(opts.Title, 0) >= 0 {
-		return nil, "", "", &DeliveryError{Msg: "PR title must not contain NUL bytes"}
+		return validatedDeliverInputs{}, &DeliveryError{Msg: "PR title must not contain NUL bytes"}
 	}
 	for _, r := range opts.Title {
 		if unicode.IsControl(r) {
-			return nil, "", "", &DeliveryError{Msg: "PR title must not contain control characters"}
+			return validatedDeliverInputs{}, &DeliveryError{Msg: "PR title must not contain control characters"}
 		}
 	}
-	cleanTitle = strings.TrimSpace(opts.Title)
-
-	cleanLabels = make([]string, 0, len(opts.Labels))
+	out := validatedDeliverInputs{
+		title:  strings.TrimSpace(opts.Title),
+		labels: make([]string, 0, len(opts.Labels)),
+	}
 	for _, raw := range opts.Labels {
-		lbl := strings.TrimSpace(raw)
-		if lbl == "" {
-			return nil, "", "", &DeliveryError{Msg: "PR label must be non-empty"}
-		}
-		if strings.HasPrefix(lbl, "-") {
-			return nil, "", "", &DeliveryError{
-				Msg: fmt.Sprintf("PR label %q must not start with '-'", prescreens.RedactSecretsInText(lbl)),
-			}
-		}
-		for _, r := range lbl {
-			if unicode.IsSpace(r) || unicode.IsControl(r) {
-				return nil, "", "", &DeliveryError{
-					Msg: fmt.Sprintf("PR label %q must not contain whitespace or control characters", prescreens.RedactSecretsInText(lbl)),
-				}
-			}
-		}
-		cleanLabels = append(cleanLabels, lbl)
-	}
-
-	if rawBody := strings.TrimSpace(opts.BodyFile); rawBody != "" {
-		resolvedBodyFile, err = validateDeliverBodyFile(rawBody, root)
+		lbl, err := validateDeliverLabel(raw)
 		if err != nil {
-			return nil, "", "", err
+			return validatedDeliverInputs{}, err
 		}
+		out.labels = append(out.labels, lbl)
 	}
-	return cleanLabels, cleanTitle, resolvedBodyFile, nil
+	if rawBody := strings.TrimSpace(opts.BodyFile); rawBody != "" {
+		_, content, err := validateDeliverBodyFile(rawBody, root)
+		if err != nil {
+			return validatedDeliverInputs{}, err
+		}
+		out.hasBodyFile = true
+		out.bodyContent = content
+	}
+	return out, nil
 }
 
-func validateDeliverBodyFile(rawBody, root string) (string, error) {
+func validateDeliverBodyFile(rawBody, root string) (resolvedPath, bodyContent string, err error) {
 	if strings.IndexByte(rawBody, 0) >= 0 {
-		return "", &DeliveryError{Msg: "body file path must not contain NUL bytes"}
+		return "", "", &DeliveryError{Msg: "body file path must not contain NUL bytes"}
 	}
 	expanded, err := config.ExpandUser(rawBody)
 	if err != nil {
-		return "", wrapDeliveryPathErr("invalid body file path", rawBody, err)
+		return "", "", wrapDeliveryPathErr("invalid body file path", rawBody, err)
 	}
 	candidate := expanded
-	if !filepath.IsAbs(candidate) {
-		candidate = filepath.Join(root, candidate)
+	if !fsutil.IsAnchoredPath(rawBody) && !fsutil.IsAnchoredPath(expanded) {
+		candidate = fsutil.JoinPreservingRaw(root, expanded)
 	}
 	if err := fsutil.CheckSymlinksBeforeDotDot(candidate); err != nil {
-		return "", wrapDeliveryPathErr("invalid body file path", rawBody, err)
+		return "", "", wrapDeliveryPathErr("invalid body file path", rawBody, err)
 	}
 	info, lerr := os.Lstat(candidate)
 	if lerr != nil {
-		return "", wrapDeliveryPathErr("unable to inspect body file", rawBody, lerr)
+		return "", "", wrapDeliveryPathErr("unable to inspect body file", rawBody, lerr)
 	}
 	if fsutil.IsInfoSymlinkOrJunction(info) || !info.Mode().IsRegular() {
-		return "", &DeliveryError{
+		return "", "", &DeliveryError{
 			Msg: fmt.Sprintf("body file %q must be a regular non-symlink file", prescreens.RedactSecretsInText(rawBody)),
 		}
 	}
-	parentDir := filepath.Dir(candidate)
-	leaf := filepath.Base(candidate)
-	resolvedParent, perr := fsutil.ResolveDirStrictCycles(parentDir)
+	resolvedParent, perr := fsutil.ResolveDirStrictCycles(filepath.Dir(candidate))
 	if perr != nil {
-		return "", wrapDeliveryPathErr("unable to resolve body file directory", rawBody, perr)
+		return "", "", wrapDeliveryPathErr("unable to resolve body file directory", rawBody, perr)
 	}
 	rootHandle, oerr := os.OpenRoot(resolvedParent)
 	if oerr != nil {
-		return "", wrapDeliveryPathErr("unable to open body file directory", rawBody, oerr)
+		return "", "", wrapDeliveryPathErr("unable to open body file directory", rawBody, oerr)
 	}
 	defer rootHandle.Close()
-	if _, rerr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, leaf, rawBody, maxDeliverBodyFileBytes); rerr != nil {
-		return "", wrapDeliveryPathErr("unable to read body file", rawBody, rerr)
+	leaf := filepath.Base(candidate)
+	content, rerr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, leaf, rawBody, maxDeliverBodyFileBytes)
+	if rerr != nil {
+		return "", "", wrapDeliveryPathErr("unable to read body file", rawBody, rerr)
 	}
-	return filepath.Join(resolvedParent, leaf), nil
+	return filepath.Join(resolvedParent, leaf), content, nil
+}
+
+func withDeliverBodyTempFile(bodyContent string, fn func(tmpPath string) error) error {
+	f, err := os.CreateTemp("", "stewardkit-pr-body-*.md")
+	if err != nil {
+		return &DeliveryError{
+			Msg: fmt.Sprintf("unable to create temporary PR body file: %s", prescreens.RedactSecretsInText(err.Error())),
+			Err: err,
+		}
+	}
+	tmpPath := f.Name()
+	defer os.Remove(tmpPath)
+
+	if _, werr := f.WriteString(bodyContent); werr != nil {
+		_ = f.Close()
+		return &DeliveryError{
+			Msg: fmt.Sprintf("unable to write temporary PR body file: %s", prescreens.RedactSecretsInText(werr.Error())),
+			Err: werr,
+		}
+	}
+	if cerr := f.Close(); cerr != nil {
+		return &DeliveryError{
+			Msg: fmt.Sprintf("unable to close temporary PR body file: %s", prescreens.RedactSecretsInText(cerr.Error())),
+			Err: cerr,
+		}
+	}
+	return fn(tmpPath)
 }
 
 func runGhChecked(ctx context.Context, runner GhRunner, cmd []string, cwd, actionLabel string) (*GhResult, error) {
@@ -215,10 +260,10 @@ func runGhExpectSuccess(ctx context.Context, runner GhRunner, cmd []string, cwd,
 
 func appendWIPCleanupPlannedSteps(planned *[]string, branch string, hasRemoteWIP, hasLocalWIP, skipCleanup bool) {
 	if hasRemoteWIP {
-		*planned = append(*planned, "git push origin --delete wip/"+branch)
+		*planned = append(*planned, "git push origin --delete refs/heads/wip/"+branch)
 	}
 	if hasLocalWIP {
-		*planned = append(*planned, "git branch -D wip/"+branch)
+		*planned = append(*planned, "git branch -D -- wip/"+branch)
 	}
 	if !skipCleanup {
 		*planned = append(*planned, "stewardkit cleanup")
@@ -264,9 +309,13 @@ func inspectExistingOpenPR(ctx context.Context, runner GhRunner, cwd string) (vi
 	if state == nil || !strings.EqualFold(*state, "OPEN") {
 		return viewedPRInfo{}, nil
 	}
+	prNum := parseJSONExactInt(payload["number"])
+	if prNum == nil || *prNum <= 0 {
+		return viewedPRInfo{}, &DeliveryError{Msg: "gh pr view returned malformed or non-positive PR number"}
+	}
 	return viewedPRInfo{
 		open:    true,
-		number:  parseJSONExactInt(payload["number"]),
+		number:  prNum,
 		url:     strings.TrimSpace(jsonAnyToString(payload["url"])),
 		state:   state,
 		baseRef: strings.TrimSpace(jsonAnyToString(payload["baseRefName"])),
@@ -300,25 +349,26 @@ func parsePRURLAndNumber(stdout string) (url string, num *int) {
 func deleteWIPBranchIfPresent(
 	ctx context.Context,
 	gitToplevel, branch string,
+	pushEnv []string,
 	hasRemoteWIP, hasLocalWIP bool,
 	executed *[]string,
 	warnings *[]string,
 ) {
 	wipBranch := "wip/" + branch
 	if hasRemoteWIP {
-		res, err := gitutil.RunGit(ctx, gitToplevel, "push", "origin", "--delete", wipBranch)
+		res, err := gitutil.RunGitWithEnv(ctx, gitToplevel, pushEnv, "push", "origin", "--delete", "refs/heads/"+wipBranch)
 		if err != nil {
 			*warnings = append(*warnings, fmt.Sprintf("unable to delete remote %s: %s", prescreens.RedactSecretsInText(wipBranch), gitutil.FormatGitErrDetail(err, res.Stderr)))
 		} else {
-			*executed = append(*executed, "git push origin --delete "+wipBranch)
+			*executed = append(*executed, "git push origin --delete refs/heads/"+wipBranch)
 		}
 	}
 	if hasLocalWIP {
-		res, err := gitutil.RunGit(ctx, gitToplevel, "branch", "-D", wipBranch)
+		res, err := gitutil.RunGit(ctx, gitToplevel, "branch", "-D", "--", wipBranch)
 		if err != nil {
 			*warnings = append(*warnings, fmt.Sprintf("unable to delete local %s: %s", prescreens.RedactSecretsInText(wipBranch), gitutil.FormatGitErrDetail(err, res.Stderr)))
 		} else {
-			*executed = append(*executed, "git branch -D "+wipBranch)
+			*executed = append(*executed, "git branch -D -- "+wipBranch)
 		}
 	}
 }
@@ -339,6 +389,30 @@ func runPostDeliverCleanup(ctx context.Context, root string, opts DeliverOptions
 	return true
 }
 
+func deliverPRPushEnv(baseRef, defaultBranch string, explicitBase, allowProtected bool) []string {
+	env := checkpointHookEnv(allowProtected)
+	if explicitBase || baseRef != defaultBranch {
+		return append(env, "STEWARDKIT_BASE_REF="+baseRef)
+	}
+	return append(env, "STEWARDKIT_BASE_REF=")
+}
+
+func deliverDirectMergeHookEnv(allowProtected bool) []string {
+	return append([]string{"STEWARDKIT_ALLOW_DEFAULT_BRANCH=1", "STEWARDKIT_BASE_REF="}, checkpointHookEnv(allowProtected)...)
+}
+
+func resolveDeliverDefaultTitle(ctx context.Context, gitToplevel, cleanTitle, fallback string) string {
+	if cleanTitle != "" {
+		return cleanTitle
+	}
+	if logRes, logErr := gitutil.RunGit(ctx, gitToplevel, "log", "-1", "--format=%s", "HEAD"); logErr == nil {
+		if s := strings.TrimSpace(logRes.Stdout); s != "" {
+			return s
+		}
+	}
+	return fallback
+}
+
 func deliverPullRequestMerge(
 	ctx context.Context,
 	report DeliverReport,
@@ -346,8 +420,8 @@ func deliverPullRequestMerge(
 	runner GhRunner,
 	opts DeliverOptions,
 ) (DeliverReport, error) {
-	if delRep.PRNumber == nil {
-		return DeliverReport{}, &DeliveryError{Msg: "no open PR number found to merge"}
+	if delRep.PRNumber == nil || *delRep.PRNumber <= 0 {
+		return DeliverReport{}, &DeliveryError{Msg: "no valid open PR number found to merge"}
 	}
 	var mergeFlag string
 	switch delRep.MergeStrategy {
@@ -389,122 +463,318 @@ func deliverPullRequestMerge(
 	return report, nil
 }
 
+func runGhPRCreate(
+	ctx context.Context,
+	runner GhRunner,
+	delRep *DeliveryCheckReport,
+	normalizedBase, title string,
+	inputs validatedDeliverInputs,
+	draft bool,
+) (*GhResult, error) {
+	baseArgs := []string{"gh", "pr", "create", "--base", normalizedBase, "--head", delRep.Branch, "--title", title}
+	if draft {
+		baseArgs = append(baseArgs, "--draft")
+	}
+	for _, lbl := range inputs.labels {
+		baseArgs = append(baseArgs, "--label", lbl)
+	}
+	if !inputs.hasBodyFile {
+		args := append(baseArgs, "--body", fmt.Sprintf("Automated delivery from `%s` targeting `%s`.", delRep.Branch, normalizedBase))
+		return runGhExpectSuccess(ctx, runner, args, delRep.RepoRoot, "gh pr create")
+	}
+	var proc *GhResult
+	err := withDeliverBodyTempFile(inputs.bodyContent, func(tmpPath string) error {
+		args := append(baseArgs, "--body-file", tmpPath)
+		var cerr error
+		proc, cerr = runGhExpectSuccess(ctx, runner, args, delRep.RepoRoot, "gh pr create")
+		return cerr
+	})
+	return proc, err
+}
+
+func runGhPREdit(
+	ctx context.Context,
+	runner GhRunner,
+	repoRoot string,
+	prNumber int,
+	inputs validatedDeliverInputs,
+) error {
+	baseArgs := []string{"gh", "pr", "edit", strconv.Itoa(prNumber)}
+	if inputs.title != "" {
+		baseArgs = append(baseArgs, "--title", inputs.title)
+	}
+	for _, lbl := range inputs.labels {
+		baseArgs = append(baseArgs, "--add-label", lbl)
+	}
+	if !inputs.hasBodyFile {
+		_, err := runGhExpectSuccess(ctx, runner, baseArgs, repoRoot, "gh pr edit")
+		return err
+	}
+	return withDeliverBodyTempFile(inputs.bodyContent, func(tmpPath string) error {
+		args := append(baseArgs, "--body-file", tmpPath)
+		_, err := runGhExpectSuccess(ctx, runner, args, repoRoot, "gh pr edit")
+		return err
+	})
+}
+
+func planPullRequestSteps(
+	delRep *DeliveryCheckReport,
+	normalizedBase string,
+	existingPR viewedPRInfo,
+	needPush, needsEdit, hasRemoteWIP, hasLocalWIP, skipCleanup bool,
+) []string {
+	planned := make([]string, 0, 6)
+	if needPush {
+		planned = append(planned, "git push -u origin HEAD:refs/heads/"+delRep.Branch)
+	}
+	if !existingPR.open {
+		planned = append(planned, fmt.Sprintf("gh pr create --base %s --head %s", normalizedBase, delRep.Branch))
+	} else if needsEdit && existingPR.number != nil {
+		planned = append(planned, fmt.Sprintf("gh pr edit #%d", *existingPR.number))
+	}
+	appendWIPCleanupPlannedSteps(&planned, delRep.Branch, hasRemoteWIP, hasLocalWIP, skipCleanup)
+	return planned
+}
+
+func populateCreatedPRMetadata(ctx context.Context, runner GhRunner, repoRoot, stdout string, report *DeliverReport) {
+	prURL, prNum := parsePRURLAndNumber(stdout)
+	report.PRURL = prURL
+	report.PRNumber = prNum
+	if report.PRNumber == nil || report.PRURL == "" {
+		if viewed, verr := inspectExistingOpenPR(ctx, runner, repoRoot); verr == nil && viewed.open {
+			if report.PRNumber == nil {
+				report.PRNumber = viewed.number
+			}
+			if report.PRURL == "" {
+				report.PRURL = viewed.url
+			}
+		}
+	}
+	openState := "OPEN"
+	report.PRState = &openState
+}
+
+func prDeliveryAction(existingOpen, dryRun bool) string {
+	if dryRun {
+		if existingOpen {
+			return "would-update-pr"
+		}
+		return "would-create-pr"
+	}
+	if existingOpen {
+		return "pr-updated"
+	}
+	return "pr-created"
+}
+
+func executePullRequestCreateOrEdit(
+	ctx context.Context,
+	runner GhRunner,
+	delRep *DeliveryCheckReport,
+	normalizedBase string,
+	existingPR viewedPRInfo,
+	needsEdit bool,
+	inputs validatedDeliverInputs,
+	draft bool,
+	report *DeliverReport,
+) error {
+	if !existingPR.open {
+		title := resolveDeliverDefaultTitle(ctx, delRep.GitToplevel, inputs.title, delRep.Branch)
+		proc, cerr := runGhPRCreate(ctx, runner, delRep, normalizedBase, title, inputs, draft)
+		if cerr != nil {
+			return cerr
+		}
+		report.ExecutedSteps = append(report.ExecutedSteps, fmt.Sprintf("gh pr create --base %s --head %s", normalizedBase, delRep.Branch))
+		populateCreatedPRMetadata(ctx, runner, delRep.RepoRoot, proc.Stdout, report)
+		return nil
+	}
+	if !needsEdit {
+		return nil
+	}
+	if err := runGhPREdit(ctx, runner, delRep.RepoRoot, *existingPR.number, inputs); err != nil {
+		return err
+	}
+	report.ExecutedSteps = append(report.ExecutedSteps, fmt.Sprintf("gh pr edit #%d", *existingPR.number))
+	return nil
+}
+
+func (v validatedDeliverInputs) hasEditInputs() bool {
+	return v.title != "" || v.hasBodyFile || len(v.labels) > 0
+}
+
+func loadExistingPRForDeliver(
+	ctx context.Context,
+	runner GhRunner,
+	delRep *DeliveryCheckReport,
+	normalizedBase string,
+	caseInsensitive bool,
+	report *DeliverReport,
+) (viewedPRInfo, error) {
+	existingPR, err := inspectExistingOpenPR(ctx, runner, delRep.RepoRoot)
+	if err != nil {
+		return viewedPRInfo{}, err
+	}
+	if existingPR.open && existingPR.baseRef != "" && !branchNamesEqual(existingPR.baseRef, normalizedBase, caseInsensitive) {
+		return viewedPRInfo{}, &DeliveryError{
+			Msg: fmt.Sprintf("existing open PR targets base branch '%s' instead of '%s'", prescreens.RedactSecretsInText(existingPR.baseRef), prescreens.RedactSecretsInText(normalizedBase)),
+		}
+	}
+	if existingPR.open {
+		report.PRNumber, report.PRURL, report.PRState = existingPR.number, existingPR.url, existingPR.state
+	}
+	return existingPR, nil
+}
+
 func deliverPullRequestCreateOrUpdate(
 	ctx context.Context,
 	report DeliverReport,
 	delRep *DeliveryCheckReport,
-	normalizedBase, headSHA, cleanTitle, resolvedBodyFile string,
-	cleanLabels []string,
+	normalizedBase, defaultBranch, headSHA string,
+	caseInsensitive bool,
+	inputs validatedDeliverInputs,
 	runner GhRunner,
 	opts DeliverOptions,
 ) (DeliverReport, error) {
 	remRes, remErr := gitutil.RunGit(ctx, delRep.GitToplevel, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+delRep.Branch+"^{commit}")
 	needPush := remErr != nil || !strings.EqualFold(strings.TrimSpace(remRes.Stdout), headSHA)
 
-	title := cleanTitle
-	if title == "" {
-		logRes, logErr := gitutil.RunGit(ctx, delRep.GitToplevel, "log", "-1", "--format=%s", "HEAD")
-		if logErr == nil {
-			title = strings.TrimSpace(logRes.Stdout)
-		}
-		if title == "" {
-			title = delRep.Branch
-		}
-	}
-
-	existingPR, err := inspectExistingOpenPR(ctx, runner, delRep.RepoRoot)
+	existingPR, err := loadExistingPRForDeliver(ctx, runner, delRep, normalizedBase, caseInsensitive, &report)
 	if err != nil {
 		return DeliverReport{}, err
 	}
-	if existingPR.open && existingPR.baseRef != "" && existingPR.baseRef != normalizedBase {
-		return DeliverReport{}, &DeliveryError{
-			Msg: fmt.Sprintf("existing open PR targets base branch '%s' instead of '%s'", prescreens.RedactSecretsInText(existingPR.baseRef), prescreens.RedactSecretsInText(normalizedBase)),
-		}
-	}
-	if existingPR.open {
-		report.PRNumber = existingPR.number
-		report.PRURL = existingPR.url
-		report.PRState = existingPR.state
-	}
-
+	needsEdit := existingPR.open && inputs.hasEditInputs()
 	hasRemoteWIP := gitRemoteHeadExists(ctx, delRep.GitToplevel, "origin", "wip/"+delRep.Branch)
 	hasLocalWIP := gitLocalRefExists(ctx, delRep.GitToplevel, "refs/heads/wip/"+delRep.Branch)
-
-	if needPush {
-		report.PlannedSteps = append(report.PlannedSteps, "git push -u origin "+delRep.Branch)
-	}
-	var createArgs []string
-	if !existingPR.open {
-		createArgs = []string{"gh", "pr", "create", "--base", normalizedBase, "--head", delRep.Branch, "--title", title}
-		if resolvedBodyFile != "" {
-			createArgs = append(createArgs, "--body-file", resolvedBodyFile)
-		} else {
-			createArgs = append(createArgs, "--body", fmt.Sprintf("Automated delivery from `%s` targeting `%s`.", delRep.Branch, normalizedBase))
-		}
-		if opts.Draft {
-			createArgs = append(createArgs, "--draft")
-		}
-		for _, lbl := range cleanLabels {
-			createArgs = append(createArgs, "--label", lbl)
-		}
-		report.PlannedSteps = append(report.PlannedSteps, fmt.Sprintf("gh pr create --base %s --head %s", normalizedBase, delRep.Branch))
-	}
-	appendWIPCleanupPlannedSteps(&report.PlannedSteps, delRep.Branch, hasRemoteWIP, hasLocalWIP, opts.SkipCleanup)
+	report.PlannedSteps = planPullRequestSteps(delRep, normalizedBase, existingPR, needPush, needsEdit, hasRemoteWIP, hasLocalWIP, opts.SkipCleanup)
 
 	if opts.DryRun {
 		report.OK = true
-		if existingPR.open {
-			report.Action = "would-update-pr"
-		} else {
-			report.Action = "would-create-pr"
-		}
+		report.Action = prDeliveryAction(existingPR.open, true)
 		return report, nil
 	}
-
+	pushEnv := deliverPRPushEnv(delRep.BaseRef, defaultBranch, opts.BaseRef != nil, opts.AllowProtected)
 	if needPush {
-		pushRes, pushErr := gitutil.RunGit(ctx, delRep.GitToplevel, "push", "-u", "origin", delRep.Branch)
-		if pushErr != nil {
-			return DeliverReport{}, &DeliveryError{
-				Msg: fmt.Sprintf("git push failed: %s", gitutil.FormatGitErrDetail(pushErr, pushRes.Stderr)),
-				Err: pushErr,
-			}
+		if err := runDeliverGitStep(ctx, delRep.GitToplevel, pushEnv, "git push -u origin HEAD:refs/heads/"+delRep.Branch, &report.ExecutedSteps, "push", "-u", "origin", "HEAD:refs/heads/"+delRep.Branch); err != nil {
+			return DeliverReport{}, err
 		}
 		report.Pushed = true
-		report.ExecutedSteps = append(report.ExecutedSteps, "git push -u origin "+delRep.Branch)
 	}
-
-	if !existingPR.open {
-		proc, cerr := runGhExpectSuccess(ctx, runner, createArgs, delRep.RepoRoot, "gh pr create")
-		if cerr != nil {
-			return DeliverReport{}, cerr
-		}
-		report.ExecutedSteps = append(report.ExecutedSteps, fmt.Sprintf("gh pr create --base %s --head %s", normalizedBase, delRep.Branch))
-		prURL, prNum := parsePRURLAndNumber(proc.Stdout)
-		report.PRURL = prURL
-		report.PRNumber = prNum
-		if report.PRNumber == nil || report.PRURL == "" {
-			if viewed, verr := inspectExistingOpenPR(ctx, runner, delRep.RepoRoot); verr == nil && viewed.open {
-				if report.PRNumber == nil {
-					report.PRNumber = viewed.number
-				}
-				if report.PRURL == "" {
-					report.PRURL = viewed.url
-				}
-			}
-		}
-		openState := "OPEN"
-		report.PRState = &openState
+	if err := executePullRequestCreateOrEdit(ctx, runner, delRep, normalizedBase, existingPR, needsEdit, inputs, opts.Draft, &report); err != nil {
+		return DeliverReport{}, err
 	}
-
-	deleteWIPBranchIfPresent(ctx, delRep.GitToplevel, delRep.Branch, hasRemoteWIP, hasLocalWIP, &report.ExecutedSteps, &report.Warnings)
+	deleteWIPBranchIfPresent(ctx, delRep.GitToplevel, delRep.Branch, pushEnv, hasRemoteWIP, hasLocalWIP, &report.ExecutedSteps, &report.Warnings)
 	report.CleanedUp = runPostDeliverCleanup(ctx, delRep.RepoRoot, opts, &report.ExecutedSteps, &report.Warnings)
 	report.OK = true
-	if existingPR.open {
-		report.Action = "pr-updated"
-	} else {
-		report.Action = "pr-created"
-	}
+	report.Action = prDeliveryAction(existingPR.open, false)
 	return report, nil
+}
+
+func runDeliverGitStep(ctx context.Context, gitToplevel string, env []string, label string, executed *[]string, args ...string) error {
+	var res gitutil.RunResult
+	var err error
+	if len(env) > 0 {
+		res, err = gitutil.RunGitWithEnv(ctx, gitToplevel, env, args...)
+	} else {
+		res, err = gitutil.RunGit(ctx, gitToplevel, args...)
+	}
+	if err != nil {
+		return &DeliveryError{
+			Msg: fmt.Sprintf("%s failed: %s", prescreens.RedactSecretsInText(label), gitutil.FormatGitErrDetail(err, res.Stderr)),
+			Err: err,
+		}
+	}
+	*executed = append(*executed, label)
+	return nil
+}
+
+func planDirectMergeSteps(
+	delRep *DeliveryCheckReport,
+	normalizedBase, squashMsg string,
+	hasOrigin, hasOriginBase, hasRemoteBranch, hasRemoteWIP, hasLocalWIP, skipCleanup bool,
+) ([]string, error) {
+	planned := []string{"git switch " + normalizedBase}
+	if hasOriginBase {
+		planned = append(planned, "git pull --ff-only origin "+normalizedBase)
+	}
+	switch delRep.MergeStrategy {
+	case "no-ff":
+		planned = append(planned, "git merge --no-ff --no-edit "+delRep.Branch, "git branch -d -- "+delRep.Branch)
+	case "ff-only":
+		planned = append(planned, "git merge --ff-only "+delRep.Branch, "git branch -d -- "+delRep.Branch)
+	case "squash":
+		planned = append(planned, "git merge --squash "+delRep.Branch, "git commit -m "+squashMsg, "git branch -D -- "+delRep.Branch)
+	default:
+		return nil, &DeliveryError{
+			Msg: fmt.Sprintf("unsupported merge_strategy %q for direct-merge", prescreens.RedactSecretsInText(delRep.MergeStrategy)),
+		}
+	}
+	if hasOrigin {
+		planned = append(planned, "git push origin HEAD:refs/heads/"+normalizedBase)
+		if hasRemoteBranch {
+			planned = append(planned, "git push origin --delete refs/heads/"+delRep.Branch)
+		}
+	}
+	appendWIPCleanupPlannedSteps(&planned, delRep.Branch, hasRemoteWIP, hasLocalWIP, skipCleanup)
+	return planned, nil
+}
+
+func executeDirectMergeStrategy(
+	ctx context.Context,
+	delRep *DeliveryCheckReport,
+	squashMsg string,
+	hookEnv []string,
+	executed *[]string,
+) error {
+	switch delRep.MergeStrategy {
+	case "no-ff":
+		if err := runDeliverGitStep(ctx, delRep.GitToplevel, hookEnv, "git merge --no-ff --no-edit "+delRep.Branch, executed, "merge", "--no-ff", "--no-edit", delRep.Branch); err != nil {
+			return err
+		}
+		return runDeliverGitStep(ctx, delRep.GitToplevel, nil, "git branch -d -- "+delRep.Branch, executed, "branch", "-d", "--", delRep.Branch)
+	case "ff-only":
+		if err := runDeliverGitStep(ctx, delRep.GitToplevel, nil, "git merge --ff-only "+delRep.Branch, executed, "merge", "--ff-only", delRep.Branch); err != nil {
+			return err
+		}
+		return runDeliverGitStep(ctx, delRep.GitToplevel, nil, "git branch -d -- "+delRep.Branch, executed, "branch", "-d", "--", delRep.Branch)
+	case "squash":
+		if err := runDeliverGitStep(ctx, delRep.GitToplevel, nil, "git merge --squash "+delRep.Branch, executed, "merge", "--squash", delRep.Branch); err != nil {
+			return err
+		}
+		if err := runDeliverGitStep(ctx, delRep.GitToplevel, hookEnv, "git commit -m "+squashMsg, executed, "commit", "-m", squashMsg); err != nil {
+			return err
+		}
+		return runDeliverGitStep(ctx, delRep.GitToplevel, nil, "git branch -D -- "+delRep.Branch, executed, "branch", "-D", "--", delRep.Branch)
+	}
+	return nil
+}
+
+func pushAndCleanupDirectMerge(
+	ctx context.Context,
+	delRep *DeliveryCheckReport,
+	normalizedBase string,
+	hookEnv []string,
+	hasOrigin, hasRemoteBranch, hasRemoteWIP, hasLocalWIP bool,
+	report *DeliverReport,
+) error {
+	if !hasOrigin {
+		deleteWIPBranchIfPresent(ctx, delRep.GitToplevel, delRep.Branch, hookEnv, false, hasLocalWIP, &report.ExecutedSteps, &report.Warnings)
+		return nil
+	}
+	pushLabel := "git push origin HEAD:refs/heads/" + normalizedBase
+	if err := runDeliverGitStep(ctx, delRep.GitToplevel, hookEnv, pushLabel, &report.ExecutedSteps, "push", "origin", "HEAD:refs/heads/"+normalizedBase); err != nil {
+		return err
+	}
+	report.Pushed = true
+	if hasRemoteBranch {
+		res, err := gitutil.RunGitWithEnv(ctx, delRep.GitToplevel, hookEnv, "push", "origin", "--delete", "refs/heads/"+delRep.Branch)
+		if err != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("unable to delete remote branch %s: %s", prescreens.RedactSecretsInText(delRep.Branch), gitutil.FormatGitErrDetail(err, res.Stderr)))
+		} else {
+			report.ExecutedSteps = append(report.ExecutedSteps, "git push origin --delete refs/heads/"+delRep.Branch)
+		}
+	}
+	deleteWIPBranchIfPresent(ctx, delRep.GitToplevel, delRep.Branch, hookEnv, hasRemoteWIP, hasLocalWIP, &report.ExecutedSteps, &report.Warnings)
+	return nil
 }
 
 func deliverDirectMerge(
@@ -520,135 +790,78 @@ func deliverDirectMerge(
 			Msg: fmt.Sprintf("local base branch '%s' does not exist — fetch or create it before direct-merge", prescreens.RedactSecretsInText(normalizedBase)),
 		}
 	}
-
-	squashMsg := cleanTitle
-	if squashMsg == "" {
-		if logRes, logErr := gitutil.RunGit(ctx, delRep.GitToplevel, "log", "-1", "--format=%s", "HEAD"); logErr == nil {
-			squashMsg = strings.TrimSpace(logRes.Stdout)
-		}
-		if squashMsg == "" {
-			squashMsg = fmt.Sprintf("Merge branch '%s'", delRep.Branch)
-		}
-	}
-
+	squashMsg := resolveDeliverDefaultTitle(ctx, delRep.GitToplevel, cleanTitle, fmt.Sprintf("Merge branch '%s'", delRep.Branch))
 	hasOriginBase := hasOrigin && gitLocalRefExists(ctx, delRep.GitToplevel, "refs/remotes/origin/"+normalizedBase)
 	hasRemoteBranch := hasOrigin && gitRemoteHeadExists(ctx, delRep.GitToplevel, "origin", delRep.Branch)
 	hasRemoteWIP := hasOrigin && gitRemoteHeadExists(ctx, delRep.GitToplevel, "origin", "wip/"+delRep.Branch)
 	hasLocalWIP := gitLocalRefExists(ctx, delRep.GitToplevel, "refs/heads/wip/"+delRep.Branch)
 
-	report.PlannedSteps = append(report.PlannedSteps, "git switch "+normalizedBase)
-	if hasOriginBase {
-		report.PlannedSteps = append(report.PlannedSteps, "git pull --ff-only origin "+normalizedBase)
+	planned, err := planDirectMergeSteps(delRep, normalizedBase, squashMsg, hasOrigin, hasOriginBase, hasRemoteBranch, hasRemoteWIP, hasLocalWIP, opts.SkipCleanup)
+	if err != nil {
+		return DeliverReport{}, err
 	}
-	switch delRep.MergeStrategy {
-	case "no-ff":
-		report.PlannedSteps = append(report.PlannedSteps, "git merge --no-ff "+delRep.Branch, "git branch -d "+delRep.Branch)
-	case "ff-only":
-		report.PlannedSteps = append(report.PlannedSteps, "git merge --ff-only "+delRep.Branch, "git branch -d "+delRep.Branch)
-	case "squash":
-		report.PlannedSteps = append(report.PlannedSteps, "git merge --squash "+delRep.Branch, "git commit -m "+squashMsg, "git branch -D "+delRep.Branch)
-	default:
-		return DeliverReport{}, &DeliveryError{
-			Msg: fmt.Sprintf("unsupported merge_strategy %q for direct-merge", prescreens.RedactSecretsInText(delRep.MergeStrategy)),
-		}
-	}
-	if hasOrigin {
-		report.PlannedSteps = append(report.PlannedSteps, "git push origin "+normalizedBase)
-		if hasRemoteBranch {
-			report.PlannedSteps = append(report.PlannedSteps, "git push origin --delete "+delRep.Branch)
-		}
-	}
-	appendWIPCleanupPlannedSteps(&report.PlannedSteps, delRep.Branch, hasRemoteWIP, hasLocalWIP, opts.SkipCleanup)
-
+	report.PlannedSteps = planned
 	if opts.DryRun {
 		report.OK = true
 		report.Action = "would-direct-merge"
 		return report, nil
 	}
 
-	runStep := func(label string, args ...string) error {
-		res, err := gitutil.RunGit(ctx, delRep.GitToplevel, args...)
-		if err != nil {
-			return &DeliveryError{
-				Msg: fmt.Sprintf("%s failed: %s", label, gitutil.FormatGitErrDetail(err, res.Stderr)),
-				Err: err,
-			}
-		}
-		report.ExecutedSteps = append(report.ExecutedSteps, label)
-		return nil
-	}
-
-	if err := runStep("git switch "+normalizedBase, "switch", normalizedBase); err != nil {
+	if err := runDeliverGitStep(ctx, delRep.GitToplevel, nil, "git switch "+normalizedBase, &report.ExecutedSteps, "switch", normalizedBase); err != nil {
 		return DeliverReport{}, err
 	}
 	if hasOriginBase {
-		if err := runStep("git pull --ff-only origin "+normalizedBase, "pull", "--ff-only", "origin", normalizedBase); err != nil {
+		if err := runDeliverGitStep(ctx, delRep.GitToplevel, nil, "git pull --ff-only origin "+normalizedBase, &report.ExecutedSteps, "pull", "--ff-only", "origin", normalizedBase); err != nil {
 			return DeliverReport{}, err
 		}
 	}
-	switch delRep.MergeStrategy {
-	case "no-ff":
-		if err := runStep("git merge --no-ff "+delRep.Branch, "merge", "--no-ff", delRep.Branch); err != nil {
-			return DeliverReport{}, err
-		}
-		if err := runStep("git branch -d "+delRep.Branch, "branch", "-d", delRep.Branch); err != nil {
-			return DeliverReport{}, err
-		}
-	case "ff-only":
-		if err := runStep("git merge --ff-only "+delRep.Branch, "merge", "--ff-only", delRep.Branch); err != nil {
-			return DeliverReport{}, err
-		}
-		if err := runStep("git branch -d "+delRep.Branch, "branch", "-d", delRep.Branch); err != nil {
-			return DeliverReport{}, err
-		}
-	case "squash":
-		if err := runStep("git merge --squash "+delRep.Branch, "merge", "--squash", delRep.Branch); err != nil {
-			return DeliverReport{}, err
-		}
-		commitEnv := []string{"STEWARDKIT_ALLOW_DEFAULT_BRANCH=1"}
-		if opts.AllowProtected {
-			commitEnv = append(commitEnv, "STEWARDKIT_ALLOW_PROTECTED=1")
-		}
-		cRes, cErr := gitutil.RunGitWithEnv(ctx, delRep.GitToplevel, commitEnv, "commit", "-m", squashMsg)
-		if cErr != nil {
-			return DeliverReport{}, &DeliveryError{
-				Msg: fmt.Sprintf("squash commit failed: %s", gitutil.FormatGitErrDetail(cErr, cRes.Stderr)),
-				Err: cErr,
-			}
-		}
-		report.ExecutedSteps = append(report.ExecutedSteps, "git commit -m "+squashMsg)
-		if err := runStep("git branch -D "+delRep.Branch, "branch", "-D", delRep.Branch); err != nil {
-			return DeliverReport{}, err
-		}
+	hookEnv := deliverDirectMergeHookEnv(opts.AllowProtected)
+	if err := executeDirectMergeStrategy(ctx, delRep, squashMsg, hookEnv, &report.ExecutedSteps); err != nil {
+		return DeliverReport{}, err
 	}
-
-	if hasOrigin {
-		pushRes, pushErr := gitutil.RunGitWithEnv(ctx, delRep.GitToplevel, []string{"STEWARDKIT_ALLOW_DEFAULT_BRANCH=1"}, "push", "origin", normalizedBase)
-		if pushErr != nil {
-			return DeliverReport{}, &DeliveryError{
-				Msg: fmt.Sprintf("git push origin %s failed: %s", normalizedBase, gitutil.FormatGitErrDetail(pushErr, pushRes.Stderr)),
-				Err: pushErr,
-			}
-		}
-		report.ExecutedSteps = append(report.ExecutedSteps, "git push origin "+normalizedBase)
-		report.Pushed = true
-		if hasRemoteBranch {
-			res, err := gitutil.RunGit(ctx, delRep.GitToplevel, "push", "origin", "--delete", delRep.Branch)
-			if err != nil {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("unable to delete remote branch %s: %s", prescreens.RedactSecretsInText(delRep.Branch), gitutil.FormatGitErrDetail(err, res.Stderr)))
-			} else {
-				report.ExecutedSteps = append(report.ExecutedSteps, "git push origin --delete "+delRep.Branch)
-			}
-		}
-		deleteWIPBranchIfPresent(ctx, delRep.GitToplevel, delRep.Branch, hasRemoteWIP, hasLocalWIP, &report.ExecutedSteps, &report.Warnings)
-	} else {
-		deleteWIPBranchIfPresent(ctx, delRep.GitToplevel, delRep.Branch, false, hasLocalWIP, &report.ExecutedSteps, &report.Warnings)
+	if err := pushAndCleanupDirectMerge(ctx, delRep, normalizedBase, hookEnv, hasOrigin, hasRemoteBranch, hasRemoteWIP, hasLocalWIP, &report); err != nil {
+		return DeliverReport{}, err
 	}
-
 	report.CleanedUp = runPostDeliverCleanup(ctx, delRep.RepoRoot, opts, &report.ExecutedSteps, &report.Warnings)
 	report.OK = true
 	report.Action = "direct-merged"
 	return report, nil
+}
+
+func dispatchDeliverMode(
+	ctx context.Context,
+	report DeliverReport,
+	delRep *DeliveryCheckReport,
+	defaultBranch, headSHA string,
+	inputs validatedDeliverInputs,
+	opts DeliverOptions,
+) (DeliverReport, error) {
+	if verr := gitutil.ValidateGitRef(delRep.Branch); verr != nil {
+		return DeliverReport{}, &DeliveryError{
+			Msg: fmt.Sprintf("invalid feature branch name %q: %s", prescreens.RedactSecretsInText(delRep.Branch), compactErrorText(verr.Error(), 160)),
+			Err: verr,
+		}
+	}
+	normalizedBase, err := normalizeValidatedBranchRef(ctx, delRep.GitToplevel, delRep.BaseRef, "base ref")
+	if err != nil {
+		return DeliverReport{}, err
+	}
+	hasOrigin := gitRemoteExists(ctx, delRep.GitToplevel, "origin")
+	runner := opts.GhRunner
+	if runner == nil {
+		runner = defaultGhRunnerWithBlocked([]string{delRep.GitToplevel})
+	}
+	if delRep.DeliveryMode == "pull-request" {
+		if !hasOrigin {
+			return DeliverReport{}, &DeliveryError{Msg: "cannot deliver via pull-request without an 'origin' git remote"}
+		}
+		if opts.Merge {
+			return deliverPullRequestMerge(ctx, report, delRep, runner, opts)
+		}
+		caseInsensitive := checkbar.IsGitIgnorecase(ctx, delRep.GitToplevel)
+		return deliverPullRequestCreateOrUpdate(ctx, report, delRep, normalizedBase, defaultBranch, headSHA, caseInsensitive, inputs, runner, opts)
+	}
+	return deliverDirectMerge(ctx, report, delRep, normalizedBase, inputs.title, hasOrigin, opts)
 }
 
 // RunDeliver executes guarded delivery (`pull-request` create/update/merge or
@@ -658,76 +871,34 @@ func RunDeliver(ctx context.Context, repoDir string, opts DeliverOptions) (Deliv
 	if err != nil {
 		return DeliverReport{}, err
 	}
-
-	cleanLabels, cleanTitle, resolvedBodyFile, err := validateDeliverInputs(opts, root)
+	inputs, err := validateDeliverInputs(opts, root)
 	if err != nil {
 		return DeliverReport{}, err
 	}
-
 	skipCI := !(cfg.Git.DeliveryMode == "pull-request" && opts.Merge)
 	delRep, err := CheckDelivery(ctx, root, DeliveryOptions{
-		BaseRef:        opts.BaseRef,
-		SkipCI:         skipCI,
-		AllowProtected: opts.AllowProtected,
-		HomeDir:        opts.HomeDir,
-		Env:            opts.Env,
-		Platform:       opts.Platform,
-		DiskUsageFn:    opts.DiskUsageFn,
-		GhRunner:       opts.GhRunner,
+		BaseRef: opts.BaseRef, SkipCI: skipCI, AllowProtected: opts.AllowProtected,
+		HomeDir: opts.HomeDir, Env: opts.Env, Platform: opts.Platform,
+		DiskUsageFn: opts.DiskUsageFn, GhRunner: opts.GhRunner,
 	})
 	if err != nil {
 		return DeliverReport{}, err
 	}
-
 	headSHA, err := resolveHeadCommitSHA(ctx, delRep.GitToplevel, "unable to resolve HEAD commit")
 	if err != nil {
 		return DeliverReport{}, err
 	}
-
 	report := DeliverReport{
-		Mode:          delRep.Mode,
-		Repo:          delRep.RepoRoot,
-		GitToplevel:   delRep.GitToplevel,
-		Branch:        delRep.Branch,
-		BaseRef:       delRep.BaseRef,
-		DeliveryMode:  delRep.DeliveryMode,
-		MergeStrategy: delRep.MergeStrategy,
-		PushPolicy:    delRep.PushPolicy,
-		HeadSHA:       headSHA,
-		DryRun:        opts.DryRun,
-		PRNumber:      delRep.PRNumber,
-		PRState:       delRep.PRState,
-		PlannedSteps:  []string{},
-		ExecutedSteps: []string{},
-		Checks:        delRep.Checks,
-		Warnings:      []string{},
+		Mode: delRep.Mode, Repo: delRep.RepoRoot, GitToplevel: delRep.GitToplevel,
+		Branch: delRep.Branch, BaseRef: delRep.BaseRef, DeliveryMode: delRep.DeliveryMode,
+		MergeStrategy: delRep.MergeStrategy, PushPolicy: delRep.PushPolicy, HeadSHA: headSHA,
+		DryRun: opts.DryRun, PRNumber: delRep.PRNumber, PRState: delRep.PRState,
+		PlannedSteps: []string{}, ExecutedSteps: []string{}, Checks: delRep.Checks, Warnings: []string{},
 	}
-
 	if !delRep.OK {
 		report.OK = false
 		report.Action = "blocked"
 		return report, nil
 	}
-
-	normalizedBase, normErr := gitutil.NormalizeBaseBranchName(ctx, delRep.GitToplevel, delRep.BaseRef)
-	if normErr != nil || normalizedBase == "" {
-		normalizedBase = strings.TrimPrefix(delRep.BaseRef, "refs/heads/")
-	}
-	hasOrigin := gitRemoteExists(ctx, delRep.GitToplevel, "origin")
-
-	runner := opts.GhRunner
-	if runner == nil {
-		runner = defaultGhRunnerWithBlocked([]string{delRep.GitToplevel})
-	}
-
-	if delRep.DeliveryMode == "pull-request" {
-		if !hasOrigin {
-			return DeliverReport{}, &DeliveryError{Msg: "cannot deliver via pull-request without an 'origin' git remote"}
-		}
-		if opts.Merge {
-			return deliverPullRequestMerge(ctx, report, delRep, runner, opts)
-		}
-		return deliverPullRequestCreateOrUpdate(ctx, report, delRep, normalizedBase, headSHA, cleanTitle, resolvedBodyFile, cleanLabels, runner, opts)
-	}
-	return deliverDirectMerge(ctx, report, delRep, normalizedBase, cleanTitle, hasOrigin, opts)
+	return dispatchDeliverMode(ctx, report, delRep, cfg.Git.DefaultBranch, headSHA, inputs, opts)
 }

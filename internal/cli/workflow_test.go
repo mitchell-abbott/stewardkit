@@ -191,12 +191,15 @@ protected_files = ["protected.txt"]
 			t.Fatal(err)
 		}
 
-		// Dry-run JSON with -m and --paths.
+		// Dry-run JSON with -m and repeatable --paths.
 		dryPayload := runCLIJSONOK(t, "checkpoint dry-run json",
-			"checkpoint", repo, "-m", "add a", "--paths", "a.txt", "--dry-run", "--home", home, "--json",
+			"checkpoint", repo, "-m", "add a and b", "--paths", "a.txt", "--paths", "b.txt", "--dry-run", "--home", home, "--json",
 		)
 		if dryPayload["action"] != "would-commit" || dryPayload["dry_run"] != true {
 			t.Errorf("checkpoint dry-run payload = %+v", dryPayload)
+		}
+		if staged, _ := dryPayload["staged_files"].([]any); len(staged) != 2 || staged[0] != "a.txt" || staged[1] != "b.txt" {
+			t.Errorf("checkpoint dry-run staged_files = %+v, want [a.txt b.txt]", dryPayload["staged_files"])
 		}
 
 		// Dry-run human table.

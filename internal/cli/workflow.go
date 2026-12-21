@@ -148,7 +148,7 @@ func (a *App) newCheckpointCommand() *cobra.Command {
 	)
 
 	cmd.Flags().StringVarP(&messageFlag, "message", "m", "", "Commit message (required).")
-	cmd.Flags().StringArrayVar(&pathsFlag, "paths", nil, "Path to stage before committing (repeatable).")
+	cmd.Flags().StringArrayVar(&pathsFlag, "paths", nil, "Path to stage before committing (repeatable as --paths <path>; omit to commit already-staged changes only).")
 	cmd.Flags().BoolVar(&wipFlag, "wip", false, "Push to refs/heads/wip/<branch> when git.push_policy=every-commit.")
 	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
 	common.bind(cmd.Flags(), "Preview checkpoint safety gates without staging, committing, or pushing.", "Output checkpoint results as JSON.")
@@ -237,10 +237,10 @@ func (a *App) newDeliverCommand() *cobra.Command {
 	)
 
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to deliver against (default: configured git.default_branch).")
-	cmd.Flags().StringVar(&titleFlag, "title", "", "Pull request title or squash merge commit message.")
-	cmd.Flags().StringVar(&bodyFileFlag, "body-file", "", "Path to a regular UTF-8 file containing the pull request body.")
+	cmd.Flags().StringVar(&titleFlag, "title", "", "Pull request title (applied on PR create and update via gh pr edit) or squash commit message in direct-merge mode.")
+	cmd.Flags().StringVar(&bodyFileFlag, "body-file", "", "Path to a regular UTF-8 file containing the pull request body (applied on PR create and update via gh pr edit).")
 	cmd.Flags().BoolVar(&draftFlag, "draft", false, "Create pull request as a draft.")
-	cmd.Flags().StringArrayVar(&labelsFlag, "label", nil, "Label to apply when creating a pull request (repeatable).")
+	cmd.Flags().StringArrayVar(&labelsFlag, "label", nil, "Label to apply when creating or updating a pull request via gh pr edit (repeatable).")
 	cmd.Flags().BoolVar(&mergeFlag, "merge", false, "Merge the existing pull request after CI checks pass (pull-request mode).")
 	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
 	cmd.Flags().BoolVar(&skipCleanup, "skip-cleanup", false, "Skip post-delivery ephemeral artifact cleanup.")

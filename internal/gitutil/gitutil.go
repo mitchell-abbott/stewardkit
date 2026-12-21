@@ -204,23 +204,37 @@ func mergeGitEnv(base, extra []string) []string {
 	if len(extra) == 0 {
 		return base
 	}
-	overrideKeys := make(map[string]bool, len(extra))
-	validExtra := make([]string, 0, len(extra))
-	for _, entry := range extra {
+	lastIdx := make(map[string]int, len(extra))
+	for i, entry := range extra {
 		key, _, ok := strings.Cut(entry, "=")
 		if !ok || key == "" {
 			continue
 		}
-		overrideKeys[strings.ToUpper(key)] = true
-		validExtra = append(validExtra, entry)
+		upper := strings.ToUpper(key)
+		if upper == "GIT_TERMINAL_PROMPT" {
+			continue
+		}
+		lastIdx[upper] = i
 	}
-	if len(validExtra) == 0 {
+	if len(lastIdx) == 0 {
 		return base
+	}
+	validExtra := make([]string, 0, len(lastIdx))
+	for i, entry := range extra {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || key == "" {
+			continue
+		}
+		if idx, exists := lastIdx[strings.ToUpper(key)]; exists && idx == i {
+			validExtra = append(validExtra, entry)
+		}
 	}
 	out := make([]string, 0, len(base)+len(validExtra))
 	for _, entry := range base {
-		if key, _, ok := strings.Cut(entry, "="); ok && overrideKeys[strings.ToUpper(key)] {
-			continue
+		if key, _, ok := strings.Cut(entry, "="); ok {
+			if _, overridden := lastIdx[strings.ToUpper(key)]; overridden {
+				continue
+			}
 		}
 		out = append(out, entry)
 	}

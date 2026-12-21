@@ -3480,25 +3480,20 @@ func isMutatingGhPRCommand(args []string) bool {
 }
 
 var stewardkitValueFlags = map[string]bool{
+	"-C":               true,
 	"-m":               true,
 	"--message":        true,
-	"-r":               true,
+	"--paths":          true,
 	"--repo":           true,
 	"--base":           true,
-	"--from":           true,
 	"--home":           true,
 	"--title":          true,
 	"--body":           true,
 	"--body-file":      true,
-	"--remote":         true,
 	"--label":          true,
-	"--reviewer":       true,
-	"--assignee":       true,
 	"--delivery-mode":  true,
 	"--merge-strategy": true,
 	"--push-policy":    true,
-	"--file":           true,
-	"-f":               true,
 }
 
 func isMutatingStewardkitCommand(args []string) bool {
@@ -3507,7 +3502,9 @@ func isMutatingStewardkitCommand(args []string) bool {
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
 		if tok == "--" {
-			positionals = append(positionals, args[i+1:]...)
+			for _, rest := range args[i+1:] {
+				positionals = append(positionals, strings.ToLower(rest))
+			}
 			break
 		}
 		lower := strings.ToLower(tok)
@@ -3527,8 +3524,8 @@ func isMutatingStewardkitCommand(args []string) bool {
 			}
 			continue
 		}
-		if stewardkitValueFlags[lower] {
-			i++ // skip flag value so e.g. `-m --dry-run` cannot spoof dry-run
+		if stewardkitValueFlags[tok] || stewardkitValueFlags[lower] {
+			i++ // skip flag value so e.g. `-m --dry-run` or `--paths -h` cannot spoof dry-run/help
 			continue
 		}
 		if strings.HasPrefix(tok, "-") {
@@ -3912,8 +3909,8 @@ func evaluatePreToolUse(
 		}
 	}
 
-	// Active sweep freeze (ALL sessions): block repo writes and mutating git while frozen.
-	if !nonGitGlobal && resolvedRoot != "" && (len(insideRepoPaths) > 0 || hasMutatingGit) {
+	// Active sweep freeze (ALL sessions): block repo writes, mutating git/stewardkit, and mutating gh pr while frozen.
+	if !nonGitGlobal && resolvedRoot != "" && (len(insideRepoPaths) > 0 || hasMutatingGit || hasMutatingGhPR) {
 		if dec, err := checkPreToolUseFreeze(ctx, resolvedRoot, cfg, event, opts); err != nil || dec != nil {
 			return dec, err
 		}
