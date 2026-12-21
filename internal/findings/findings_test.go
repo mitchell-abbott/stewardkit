@@ -3430,14 +3430,16 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 			if err := os.WriteFile(f, []byte(content), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.Command("git", "hash-object", "-w", f)
+			cmd := exec.Command("git", "-c", "core.autocrlf=false", "hash-object", "--no-filters", "-w", f)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("git hash-object failed: %v\n%s", err, string(out))
+			var stdout, stderr strings.Builder
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("git hash-object failed: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
 			}
-			return strings.TrimSpace(string(out))
+			return strings.TrimSpace(stdout.String())
 		}
 		symOID := hashBlobInRepo(repo, "../../etc/passwd")
 		runGitCmdForFindingsTest(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+symOID+",docs/findings-archive.md")
@@ -3533,15 +3535,17 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 			if stdin != "" {
 				cmd.Stdin = strings.NewReader(stdin)
 			}
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			var stdout, stderr strings.Builder
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("git %v failed: %v\nstdout=%s\nstderr=%s", args, err, stdout.String(), stderr.String())
 			}
-			return strings.TrimSpace(string(out))
+			return strings.TrimSpace(stdout.String())
 		}
 		hashBlob := func(dir, content string) string {
 			t.Helper()
-			return gitOut(dir, content, "hash-object", "-w", "--stdin")
+			return gitOut(dir, content, "-c", "core.autocrlf=false", "hash-object", "--no-filters", "-w", "--stdin")
 		}
 
 		droppedLedger := "# Findings\n\n## Current Branch\n\n| Branch | Base | Status |\n| --- | --- | --- |\n| `main` | `main` | Completed |\n\n## Round 1 Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `F-DROP-1` | Dropped | — | Dropped | Reason: out-of-bar noise |\n"

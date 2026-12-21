@@ -1,6 +1,7 @@
 package nits
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -3577,11 +3578,13 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 				"GIT_COMMITTER_NAME=Test",
 				"GIT_COMMITTER_EMAIL=test@example.com",
 			)
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("git %v failed: %v\nstdout: %s\nstderr: %s", args, err, stdout.String(), stderr.String())
 			}
-			return strings.TrimSpace(string(out))
+			return strings.TrimSpace(stdout.String())
 		}
 		hashBlob := func(content string) string {
 			t.Helper()
@@ -3589,7 +3592,7 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 			if err := os.WriteFile(f, []byte(content), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			return runGit("hash-object", "-w", f)
+			return runGit("-c", "core.autocrlf=false", "hash-object", "-w", "--no-filters", f)
 		}
 
 		runGit("init", "-b", "main")
@@ -3695,11 +3698,13 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 			if stdin != "" {
 				cmd.Stdin = strings.NewReader(stdin)
 			}
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("git %v failed: %v\nstdout: %s\nstderr: %s", args, err, stdout.String(), stderr.String())
 			}
-			return strings.TrimSpace(string(out))
+			return strings.TrimSpace(stdout.String())
 		}
 		hashBlob := func(name, content string) string {
 			t.Helper()
@@ -3707,7 +3712,7 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 			if err := os.WriteFile(f, []byte(content), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			return runGit("", "hash-object", "-w", f)
+			return runGit("", "-c", "core.autocrlf=false", "hash-object", "-w", "--no-filters", f)
 		}
 
 		runGit("", "init", "-b", "main")

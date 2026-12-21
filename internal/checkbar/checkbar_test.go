@@ -49,11 +49,13 @@ func runGitTest(t *testing.T, cwd string, args ...string) string {
 		"GIT_CONFIG_GLOBAL="+os.DevNull,
 		"GIT_TERMINAL_PROMPT=0",
 	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v in %s failed: %v\n%s", args, cwd, err, string(out))
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("git %v in %s failed: %v\nstdout=%s\nstderr=%s", args, cwd, err, stdout.String(), stderr.String())
 	}
-	return string(out)
+	return stdout.String()
 }
 
 func initGitRepoTest(t *testing.T, dir, defaultBranch string) {
@@ -1877,7 +1879,7 @@ repo_dir = ".stewardkit/specialists"
 			if err := os.WriteFile(f, []byte(content), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			oid := strings.TrimSpace(runGitTest(t, top, "hash-object", "-w", f))
+			oid := strings.TrimSpace(runGitTest(t, top, "-c", "core.autocrlf=false", "hash-object", "--no-filters", "-w", f))
 			runGitTest(t, top, "update-index", "--add", "--cacheinfo", "100644,"+oid+","+gitPath)
 			return oid
 		}
@@ -1928,7 +1930,7 @@ repo_dir = ".stewardkit/specialists"
 		if err := os.WriteFile(gInitFile, []byte("# Global\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		gInitOID := strings.TrimSpace(runGitTest(t, gTop, "hash-object", "-w", gInitFile))
+		gInitOID := strings.TrimSpace(runGitTest(t, gTop, "-c", "core.autocrlf=false", "hash-object", "--no-filters", "-w", gInitFile))
 		runGitTest(t, gTop, "update-index", "--add", "--cacheinfo", "100644,"+gInitOID+",SubDir/README.md")
 		runGitTest(t, gTop, "commit", "-m", "init global mono")
 		runGitTest(t, gTop, "checkout", "-b", "feat/sec7-global")
@@ -1936,7 +1938,7 @@ repo_dir = ".stewardkit/specialists"
 		if err := os.WriteFile(gMarkerFile, []byte("# Global\n<!-- stewardkit:start -->\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		gMarkerOID := strings.TrimSpace(runGitTest(t, gTop, "hash-object", "-w", gMarkerFile))
+		gMarkerOID := strings.TrimSpace(runGitTest(t, gTop, "-c", "core.autocrlf=false", "hash-object", "--no-filters", "-w", gMarkerFile))
 		runGitTest(t, gTop, "update-index", "--add", "--cacheinfo", "100644,"+gMarkerOID+",SubDir/README.md")
 
 		gRep, err := RunCheckBar(ctx, gSub, Options{
@@ -3485,13 +3487,15 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 			// Store valid specialist frontmatter as a 120000 symlink blob in git index so if 120000
 			// were not filtered out by ls-tree mode check, the frontmatter-only bump below would FAIL.
 			rawBase := renderValidSkill("symlinked", fp.StewardKitVersion, fp.StackManifestHash, fp.RulesHash, `generated_at: "`+baseGenAt+`"`, "")
-			cmd := exec.Command("git", "-C", r, "hash-object", "-w", "--stdin")
+			cmd := exec.Command("git", "-C", r, "-c", "core.autocrlf=false", "hash-object", "--no-filters", "-w", "--stdin")
 			cmd.Stdin = strings.NewReader(rawBase)
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("git hash-object: %v (%s)", err, string(out))
+			var stdout, stderr strings.Builder
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("git hash-object: %v (stdout=%s stderr=%s)", err, stdout.String(), stderr.String())
 			}
-			blobOID := strings.TrimSpace(string(out))
+			blobOID := strings.TrimSpace(stdout.String())
 			runGitTest(t, r, "update-index", "--add", "--cacheinfo", "120000,"+blobOID+",.stewardkit/specialists/symlinked/SKILL.md")
 			runGitTest(t, r, "commit", "-m", "add 120000 symlink entry at base")
 
@@ -5865,7 +5869,7 @@ func TestCheckBarWave4AGates(t *testing.T) {
 		var alphaOID string
 		for nonce := 0; nonce < 512; nonce++ {
 			cand := oversizePrefix + "\nnonce=" + strconv.Itoa(nonce) + "\n"
-			cmd := exec.Command("git", "hash-object", "--stdin")
+			cmd := exec.Command("git", "-c", "core.autocrlf=false", "hash-object", "--no-filters", "--stdin")
 			cmd.Dir = repo
 			cmd.Stdin = strings.NewReader(cand)
 			out, err := cmd.Output()
@@ -5910,7 +5914,7 @@ func TestCheckBarWave4AGates(t *testing.T) {
 		var hugeOID string
 		for nonce := 0; nonce < 512; nonce++ {
 			cand := hugePrefix + "\nnonce=" + strconv.Itoa(nonce) + "\n"
-			cmd := exec.Command("git", "hash-object", "--stdin")
+			cmd := exec.Command("git", "-c", "core.autocrlf=false", "hash-object", "--no-filters", "--stdin")
 			cmd.Dir = repo
 			cmd.Stdin = strings.NewReader(cand)
 			out, err := cmd.Output()
@@ -6395,7 +6399,7 @@ func TestCheckBarWave4AGates(t *testing.T) {
 		if err := os.WriteFile(symTargetFile, []byte("../../../../etc/passwd"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		symOID := strings.TrimSpace(runGitTest(t, repo, "hash-object", "-w", symTargetFile))
+		symOID := strings.TrimSpace(runGitTest(t, repo, "-c", "core.autocrlf=false", "hash-object", "--no-filters", "-w", symTargetFile))
 		runGitTest(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+symOID+",.stewardkit/specialists/security/SKILL.md")
 
 		repSym, err := RunCheckBar(ctx, repo, Options{
@@ -6418,7 +6422,7 @@ func TestCheckBarWave4AGates(t *testing.T) {
 		if err := os.WriteFile(dummySkillFile, []byte("# dummy\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		dummyOID := strings.TrimSpace(runGitTest(t, repo, "hash-object", "-w", dummySkillFile))
+		dummyOID := strings.TrimSpace(runGitTest(t, repo, "-c", "core.autocrlf=false", "hash-object", "--no-filters", "-w", dummySkillFile))
 		var indexInfo strings.Builder
 		for i := 0; i <= maxRepoSpecialistDirEntries; i++ {
 			indexInfo.WriteString("100644 ")
@@ -6504,7 +6508,7 @@ nits_dir = ""
 		if err := os.WriteFile(blobFile, []byte(markerBody), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		blobOID := strings.TrimSpace(runGitTest(t, repo, "hash-object", "-w", blobFile))
+		blobOID := strings.TrimSpace(runGitTest(t, repo, "-c", "core.autocrlf=false", "hash-object", "--no-filters", "-w", blobFile))
 
 		// 1. Staged 513 files -> fails closed with safety scan limit.
 		var manyIdx strings.Builder

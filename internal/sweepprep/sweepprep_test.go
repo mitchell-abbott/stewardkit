@@ -7761,8 +7761,9 @@ func TestPrepareSweepWave4AGates(t *testing.T) {
 
 		// Stage an uncommitted security-sensitive edit to Services/Api/auth.go while leaving
 		// Services/Api/main.go unstaged so pre-commit verifies BOTH staged and unstaged :(icase,literal) paths.
+		// Use -f because on case-sensitive Linux, /services/ in .git/info/exclude matches Services under core.ignorecase=true.
 		writeF(filepath.Join(trackedSub, "auth.go"), authGo+"\nfunc VerifyAdmin(a, b []byte) bool { return subtle.ConstantTimeCompare(a, b) == 1 }\n")
-		runGitTest(t, mono, "add", "Services/Api/auth.go")
+		runGitTest(t, mono, "add", "-f", "Services/Api/auth.go")
 
 		repPC, err := PrepareSweep(ctx, subDir, SweepOptions{
 			HomeDir:       homeDirty,
