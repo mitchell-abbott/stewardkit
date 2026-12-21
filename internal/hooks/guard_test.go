@@ -4567,6 +4567,136 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			t.Errorf("R5-2 subagent commit --message mentioning --no-verify = (%+v, %v), want allow", dec, err)
 		}
 
+		// PRE130C-R6-1 & PRE130C-R6-2: Short-flag opt-arg / am -n / cherry-pick -s + git rebase -x / submodule foreach / bisect run / inline alias.
+		for _, tc := range []struct {
+			name       string
+			cmd        string
+			wantRule   string
+			wantSubstr string
+		}{
+			// PRE130C-R6-1 deny cases
+			{"R6-1 git am -n", "git am -n patch.mbox", "git_hook_bypass", "git am -n"},
+			{"R6-1 git am -sn", "git am -sn patch.mbox", "git_hook_bypass", "git am -n"},
+			{"R6-1 git am -S -n", "git am -S -n patch.mbox", "git_hook_bypass", "git am -n"},
+			{"R6-1 git am -p 1 -n", "git am -p 1 -n patch.mbox", "git_hook_bypass", "git am -n"},
+			{"R6-1 git commit -u --no-verify", "git commit -u --no-verify -m x", "git_hook_bypass", "--no-verify"},
+			{"R6-1 git commit -S --no-verify", "git commit -S --no-verify -m x", "git_hook_bypass", "--no-verify"},
+			{"R6-1 git cherry-pick -s --no-verify", "git cherry-pick -s --no-verify HEAD", "git_hook_bypass", "--no-verify"},
+			{"R6-1 git cherry-pick -sx --no-verify", "git cherry-pick -sx --no-verify HEAD", "git_hook_bypass", "--no-verify"},
+			{"R6-1 git cherry-pick -S --no-verify", "git cherry-pick -S --no-verify HEAD", "git_hook_bypass", "--no-verify"},
+			// PRE130C-R6-2 git rebase -x / --exec / --ex
+			{"R6-2 git rebase -x force push", "git rebase -x 'git push --force' HEAD~1", "force_push", ""},
+			{"R6-2 git rebase -x attached force push", "git rebase -x'git push --force' HEAD~1", "force_push", ""},
+			{"R6-2 git rebase -ix commit -n", "git rebase -ix 'git commit -n -m x' HEAD~1", "git_hook_bypass", "git commit -n"},
+			{"R6-2 git rebase multiple -x", "git rebase -x 'echo ok' -x 'git push --force' HEAD~1", "force_push", ""},
+			{"R6-2 git rebase --exec= git add .env", "git rebase --exec='git add .env' HEAD~1", "blocked_staged_globs", ""},
+			{"R6-2 git rebase --ex hooks uninstall", "git rebase --ex 'stewardkit hooks uninstall' HEAD~1", "git_hook_bypass", ""},
+			{"R6-2 git rebase -S -x force push", "git rebase -S -x 'git push --force' HEAD~1", "force_push", ""},
+			{"R6-2 git rebase -r -x force push", "git rebase -r -x 'git push --force' HEAD~1", "force_push", ""},
+			{"R6-2 git -C sub rebase -x git add", "git -C sub rebase -x 'git add safe.txt' HEAD~1", "shell_parse_limit", ""},
+			// PRE130C-R6-2 git submodule foreach
+			{"R6-2 git submodule foreach single arg force push", "git submodule foreach 'git push --force'", "force_push", ""},
+			{"R6-2 git submodule foreach multi arg force push", "git submodule foreach git push --force", "force_push", ""},
+			{"R6-2 git submodule foreach --recursive git add", "git submodule foreach --recursive 'git add safe.txt'", "shell_parse_limit", ""},
+			// PRE130C-R6-2 git bisect run
+			{"R6-2 git bisect run single arg force push", "git bisect run 'git push --force'", "force_push", ""},
+			{"R6-2 git bisect run multi arg force push", "git bisect run git push --force", "force_push", ""},
+			{"R6-2 git bisect run shell arg + dummy", "git bisect run 'git push --force' dummy", "force_push", ""},
+			{"R6-2 git bisect run shell arg + trailing --force", "git bisect run 'git push' --force", "force_push", ""},
+			{"R6-2 git bisect run shell arg + trailing .env", "git bisect run 'git add' .env", "blocked_staged_globs", ""},
+			{"R6-2 git bisect run shell arg sh -c + payload", "git bisect run 'sh -c' 'git push --force'", "force_push", ""},
+			{"R6-2 git -C sub bisect run git add", "git -C sub bisect run 'git add safe.txt'", "shell_parse_limit", ""},
+			// PRE130C-R6-2 inline -c alias.*
+			{"R6-2 inline shell alias force push", "git -c alias.p='!git push --force' p", "force_push", ""},
+			{"R6-2 inline shell alias + trailing --force", "git -c alias.p='!git push' p --force", "force_push", ""},
+			{"R6-2 inline shell alias + trailing push --force", "git -c alias.p='!git' p push --force", "force_push", ""},
+			{"R6-2 inline shell alias + trailing .env", "git -c alias.a='!git add' a .env", "blocked_staged_globs", ""},
+			{"R6-2 inline shell alias + trailing commit -n", "git -c alias.c='!git commit' c -n -m x", "git_hook_bypass", "git commit -n"},
+			{"R6-2 inline shell alias sh -c + payload", "git -c alias.sh='!sh -c' sh 'git push --force'", "force_push", ""},
+			{"R6-2 inline git alias force push", "git -c alias.p='push --force' p", "force_push", ""},
+			{"R6-2 inline git alias + trailing --force", "git -c alias.p='push' p --force", "force_push", ""},
+			{"R6-2 inline git alias preserves -C sub", "git -C sub -c alias.a='add' a .env", "blocked_staged_globs", ""},
+			{"R6-2 inline shell alias with -C sub git add", "git -C sub -c alias.a='!git add safe.txt' a", "shell_parse_limit", ""},
+			{"R6-2 inline git alias unclosed quote fail-closed", `git -c alias.p='push "unclosed' p`, "shell_parse_limit", ""},
+			// PRE130C-R6-2 recursion-depth stress tests
+			{"R6-2 deep chained git rebase -x recursion cap", `git rebase -x 'git rebase -x "git rebase -x \"git rebase -x \\\"git rebase -x echo\\\"\""' HEAD~1`, "shell_parse_limit", "recursion depth"},
+			{"R6-2 deep chained git submodule foreach recursion cap", "git submodule foreach git submodule foreach git submodule foreach git submodule foreach git submodule foreach git status", "shell_parse_limit", "recursion depth"},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), outHomeOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("%s = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
+			}
+			if tc.wantSubstr != "" && !strings.Contains(dec.Reason, tc.wantSubstr) {
+				t.Errorf("%s reason = %q, want substring %q", tc.name, dec.Reason, tc.wantSubstr)
+			}
+		}
+
+		// PRE130C-R6-1 & R6-2 benign allow cases (zero false positives for subagents).
+		for _, tc := range []struct {
+			name string
+			cmd  string
+		}{
+			{"R6-1 allow git am -Skeyn", "git am -Skeyn patch.mbox"},
+			{"R6-1 allow git commit -uno -m ok", "git commit -uno -m ok"},
+			{"R6-1 allow git commit -Skeyn -m ok", "git commit -Skeyn -m ok"},
+			{"R6-1 allow git merge -s --no-verify (strategy name)", "git merge -s --no-verify HEAD"},
+			{"R6-1 allow git push -n (dry-run)", "git push -n origin feat/demo"},
+			{"R6-1 allow git merge -n (no-stat)", "git merge -n origin/main"},
+			{"R6-1 allow git rebase -n (no-stat)", "git rebase -n main"},
+			{"R6-1 allow git pull -n (no-stat)", "git pull -n origin main"},
+			{"R6-1 allow git cherry-pick -n (no-commit)", "git cherry-pick -n HEAD"},
+			{"R6-2 allow git -C sub rebase -x go test", "git -C sub rebase -x 'go test ./...' HEAD~1"},
+			{"R6-2 allow git rebase --onto -x", "git rebase --onto -x HEAD~1"},
+			{"R6-2 allow git rebase -sx", "git rebase -sx HEAD~1"},
+			{"R6-2 allow git rebase -Sx", "git rebase -Sx HEAD~1"},
+			{"R6-2 allow git submodule foreach git status", "git submodule foreach 'git status'"},
+			{"R6-2 allow git bisect run go test", "git bisect run go test ./..."},
+			{"R6-2 allow git bisect run quoted go test + args", "git bisect run 'go test' ./..."},
+			{"R6-2 allow inline alias st=status", "git -c alias.st='status' st"},
+			{"R6-2 allow inline shell alias st=!git status --short", "git -c alias.st='!git status' st --short"},
+			{"R6-2 allow unused inline alias p on status", "git -c alias.p='!git push --force' status"},
+			{"R6-2 allow last-write-wins inline alias p=status", "git -c alias.p='!git push --force' -c alias.p='status' p"},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), outHomeOpts)
+			if err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("%s = (%+v, %v), want allow", tc.name, dec, err)
+			}
+		}
+
+		// PRE130C-R6-2 unconditional chdir: from a subdirectory without -C, Git still chdirs to repo root.
+		subDir := filepath.Join(repo, "sub")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			cmd  string
+		}{
+			{"R6-2 subdir inline shell alias git add without -C", "git -c alias.a='!git add safe.txt' a"},
+			{"R6-2 subdir git rebase -x git add without -C", "git rebase -x 'git add safe.txt' HEAD~1"},
+			{"R6-2 subdir git bisect run git add without -C", "git bisect run 'git add safe.txt'"},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       subDir,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), outHomeOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
+				t.Errorf("%s = (%+v, %v), want deny/shell_parse_limit", tc.name, dec, err)
+			}
+		}
+
 		// PRE130C-R4-1 allow cases: chdir with non-path-sensitive commands remains allowed (zero UX regression).
 		for _, tc := range []struct {
 			name string

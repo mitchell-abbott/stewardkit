@@ -44,6 +44,8 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R4-2` | Keep | Bar #1 (High) | Closed | internal/hooks/guard.go, internal/hooks/git_run.go — deduplicated insideRepoPaths/unresolvableTargets on targetCache hits (seenInside/seenUnres + cached redactedTarget) and pre-normalized/lowercased protected patterns once in matchProtectedFiles (PERF-R4-1). |
 | `PRE130C-R5-1` | Keep | Bar #3 (High) | Closed | internal/hooks/guard.go — upgraded wrapperFlagSpecs (sudo/nice/timeout/time) and extractFishPayloads (fishLongValueOpts/--command/--init-command) from exact maps to []gitLongOptSpec unambiguous prefix matching via matchesAnyGitLongOpt. |
 | `PRE130C-R5-2` | Keep | Bar #3 (High) | Closed | internal/hooks/guard.go — upgraded all remaining git*FlagsWithArg subcommand tables (commit/merge/cherry-pick/am/rebase/pull) to []gitLongOptSpec unambiguous prefix matching via matchesAnyGitLongOpt (+ pull -j/--deepen/--refmap and cherry-pick/am --empty). |
+| `PRE130C-R6-1` | Keep | Bar #3 (Medium) | Closed | internal/hooks/guard.go — added scanShortFlagClusterWithOptArg (-S/-u/-r), added -n to gitSubcommandShortFlagSpec("am"), removed boolean -s from cherry-pick value flags, and formatted sc.gitSub in -n deny reason. |
+| `PRE130C-R6-2` | Keep | Bar #3 (Medium) | Closed | internal/hooks/guard.go — added bounded unwrapGitEmbeddedCommands unwrapping static inline commands in git rebase -x/--exec, git submodule foreach, git bisect run, and inline git -c alias.<name>=... <name> under recursion/byte/AST limits and hasChdir. |
 
 ## Completed Branches
 
