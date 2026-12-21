@@ -165,6 +165,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 ### internal/cli/workflow_test.go
 
 - `TestWave5AWorkflowCLICommands`: Verifies `stewardkit branch start`, `stewardkit checkpoint`, and `stewardkit deliver` CLI subcommands across human and JSON outputs, `--dry-run` previews, flag validation, `--allow-protected` handling, direct-merge delivery end-to-end, fail-closed Excluded Mode rejection, and zero-repo-footprint Global Mode execution.
+- `TestWave5BWorkflowCLICommands`: Verifies `check-tests --scaffold --write` (including `--prune-extra`, `--dry-run`, and flag guards), `scaffold-ci --pin-version` and `--check` drift detection, and `simplify-proof` end-to-end CLI workflows across mutual-exclusion validation and fail-closed Excluded Mode handling.
 
 ### internal/config/config_test.go
 
@@ -548,6 +549,10 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestValidateAndPromoteRejectSymlinkFIFOAndDotDotHopUnix`: Verifies on POSIX systems that `ValidateTailoredSkillFile` and `PromoteTailoredSkill` reject symlink targets, POSIX named pipes (FIFOs) without blocking, and parent-traversal hops across symlinks.
 - `TestValidateTailoredStoreBatchSymlinkRejectionUnix`: Verifies on POSIX systems that `ValidateTailoredStoreBatch` fails closed on symlinked repository/cache store roots, symlinked domain subdirectories, symlinked `SKILL.md` files, and POSIX FIFOs without escaping `os.Root` or blocking.
 
+### internal/sweepprep/simplify_proof_test.go
+
+- `TestRunSimplifyProof`: Verifies `RunSimplifyProof` baseline saving, post-refactor verification, status inspection, and proof clearing in zero-footprint external state, non-persistence of failing baseline runs, fail-closed missing-baseline, command-hash mismatch, and failing post-test guards, symlinked proof-file refusal, Global and Excluded Mode behavior, HTML-unescaped non-nil redacted JSON serialization, and option validation errors.
+
 ### internal/sweepprep/sweepprep_test.go
 
 - `TestPrepareSweepProjectHappyPathAndExemptFiltering`: Verifies Project Mode sweep-prep bundle generation, reviewer packet structure, and exempt-file filtering.
@@ -621,6 +626,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestR2_5ConsecutiveSlashGlobsNeverOverPrune`: Verifies that ignore globs containing consecutive slashes normalize cleanly and never over-prune directories.
 - `TestR3PythonDocReaderBudgetOverflowFailsClosed`: Verifies that Python doc-reader budget exhaustion reports a parse error and fails closed rather than silently skipping checks.
 - `TestTestParityReportMarshalJSONRedactsSecrets`: Verifies that `TestParityReport` JSON marshaling disables HTML escaping, emits non-nil empty slices for zero values, and redacts embedded secrets without mutating caller structs.
+- `TestApplyScaffoldToTestsDoc`: Verifies atomic `docs.tests` stub creation and splicing under sorted headings while preserving existing test descriptions and fenced code blocks, dry-run parent safety, stale-entry and empty-section pruning under `--prune-extra`, symlink and path-traversal refusal, and structured JSON invariants.
 
 ### internal/testparsers/cfamily_parsers_test.go
 

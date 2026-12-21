@@ -18,11 +18,28 @@ import (
 var (
 	repoCleanupExact = map[string]bool{
 		".pytest_cache": true,
+		"coverage.out":  true,
+		"cover.out":     true,
 	}
 	repoCleanupPrefixes = []string{
 		"pytest-of-",
 		"tmp_pytest",
 		".stewardkit-tmp",
+		".stewardkit-handoff-",
+	}
+	scratchCleanupPrefixes = []string{
+		"pytest",
+		"sk_",
+		"xdg_",
+		".stewardkit-handoff-",
+	}
+	scratchCleanupMDPrefixes = []string{
+		"handoff_",
+		"sweep_",
+		"precommit_",
+		"brief_",
+		"triage_",
+		"pr-body-",
 	}
 )
 
@@ -184,17 +201,24 @@ func matchesRepoCleanupName(name string) bool {
 	return false
 }
 
-// matchesScratchCleanupName matches the exact Python `_SCRATCH_CLEANUP_PATTERNS`:
-// ("pytest*", "handoff_*.md", "sk_*", "xdg_*", "pr*_body.md") case-sensitively
-// in O(1) time without regex backtracking.
+// matchesScratchCleanupName matches allowlisted scratch ephemeral artifacts
+// case-sensitively in O(1) time without regex backtracking.
 func matchesScratchCleanupName(name string) bool {
-	if strings.HasPrefix(name, "pytest") ||
-		strings.HasPrefix(name, "sk_") ||
-		strings.HasPrefix(name, "xdg_") {
+	if name == "coverage.out" || name == "cover.out" {
 		return true
 	}
-	if strings.HasPrefix(name, "handoff_") && strings.HasSuffix(name, ".md") && len(name) >= len("handoff_.md") {
-		return true
+	for _, prefix := range scratchCleanupPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	if !strings.HasSuffix(name, ".md") {
+		return false
+	}
+	for _, prefix := range scratchCleanupMDPrefixes {
+		if strings.HasPrefix(name, prefix) && len(name) >= len(prefix)+len(".md") {
+			return true
+		}
 	}
 	return strings.HasPrefix(name, "pr") && strings.HasSuffix(name, "_body.md") && len(name) >= len("pr_body.md")
 }

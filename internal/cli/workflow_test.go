@@ -456,3 +456,350 @@ protected_files = ["protected.txt"]
 		}
 	})
 }
+
+func TestWave5BWorkflowCLICommands(t *testing.T) {
+	t.Parallel()
+
+	t.Run("CheckTestsScaffoldWritePruneDryRunAndGuards", func(t *testing.T) {
+		t.Parallel()
+		extraTOML := `
+[stewardkit.tests]
+roots = ["tests"]
+`
+		repo, home := setupWave5AProjectRepo(t, extraTOML)
+		if err := os.MkdirAll(filepath.Join(repo, "tests"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "tests", "alpha_test.go"), []byte("package demo\nimport \"testing\"\nfunc TestAlpha(t *testing.T) {}\nfunc TestBeta(t *testing.T) {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		initialDoc := "# Tests\n\n### tests/alpha_test.go\n\n- `TestAlpha`: existing alpha test.\n- `TestStaleExtra`: stale removed test.\n"
+		testsDocPath := filepath.Join(repo, "docs", "tests.md")
+		if err := os.WriteFile(testsDocPath, []byte(initialDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1a. --scaffold --write --dry-run (WITHOUT --prune-extra) exits 1 with ok=false because stale extra remains unpruned.
+		code, unprunedOut, _ := runCLI(t, nil,
+			"check-tests", repo, "--scaffold", "--write", "--dry-run", "--home", home, "--json",
+		)
+		if code != 1 {
+			t.Fatalf("dry-run with unpruned extra exit = %d, want 1 (out=%s)", code, unprunedOut)
+		}
+		unprunedPayload := decodeSingleJSONObject(t, "dry-run unpruned extra", unprunedOut)
+		if unprunedPayload["ok"] != false {
+			t.Errorf("dry-run unpruned extra ok = %v, want false", unprunedPayload["ok"])
+		}
+
+		// 1b. --scaffold --write --prune-extra --dry-run --json exits 0 with ok=true without modifying docs/tests.md.
+		dryPayload := runCLIJSONOK(t, "check-tests scaffold write dry-run",
+			"check-tests", repo, "--scaffold", "--write", "--prune-extra", "--dry-run", "--home", home, "--json",
+		)
+		swDry, _ := dryPayload["scaffold_write"].(map[string]any)
+		if swDry == nil || swDry["dry_run"] != true || swDry["applied"] != false || swDry["added_count"] != float64(1) || swDry["pruned_count"] != float64(1) {
+			t.Fatalf("dry-run scaffold_write = %+v", swDry)
+		}
+		if gotBytes, err := os.ReadFile(testsDocPath); err != nil || string(gotBytes) != initialDoc {
+			t.Fatalf("dry-run modified docs/tests.md: err=%v content=%q", err, string(gotBytes))
+		}
+
+		// 2. Live --scaffold --write --prune-extra --json splices missing & prunes extra -> ok: true.
+		livePayload := runCLIJSONOK(t, "check-tests scaffold write live",
+			"check-tests", repo, "--scaffold", "--write", "--prune-extra", "--home", home, "--json",
+		)
+		swLive, _ := livePayload["scaffold_write"].(map[string]any)
+		if swLive == nil || swLive["applied"] != true || swLive["added_count"] != float64(1) || swLive["pruned_count"] != float64(1) {
+			t.Fatalf("live scaffold_write = %+v", swLive)
+		}
+		if missing, _ := livePayload["missing"].([]any); len(missing) != 0 {
+			t.Errorf("missing after live write = %+v, want []", missing)
+		}
+		if extra, _ := livePayload["extra"].([]any); len(extra) != 0 {
+			t.Errorf("extra after live write+prune = %+v, want []", extra)
+		}
+
+		// 3. Human output on already-synced repo with --scaffold --write succeeds cleanly.
+		code, humanOut, errOut := runCLI(t, nil,
+			"check-tests", repo, "--scaffold", "--write", "--home", home,
+		)
+		if code != 0 {
+			t.Fatalf("human --scaffold --write failed (code=%d): %s %s", code, humanOut, errOut)
+		}
+		if !strings.Contains(humanOut, "scaffold_write") || !strings.Contains(humanOut, "tests_parity") {
+			t.Errorf("unexpected human scaffold_write output:\n%s", humanOut)
+		}
+
+		// 4. Invalid flag combinations fail closed.
+		for _, badArgs := range [][]string{
+			{"check-tests", repo, "--write", "--json"},
+			{"check-tests", repo, "--prune-extra", "--json"},
+			{"check-tests", repo, "--dry-run", "--json"},
+		} {
+			code, out, _ := runCLI(t, nil, badArgs...)
+			if code != 1 {
+				t.Errorf("%v exit = %d, want 1", badArgs, code)
+				continue
+			}
+			p := decodeSingleJSONObject(t, "bad flag combo", out)
+			if p["ok"] != false || strings.TrimSpace(p["error"].(string)) == "" {
+				t.Errorf("%v unexpected error envelope: %+v", badArgs, p)
+			}
+		}
+
+		// 5. Global Mode refuses --scaffold --write (zero footprint).
+		globalRepo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(globalRepo, "tests"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(globalRepo, "tests", "g_test.go"), []byte("package g\nimport \"testing\"\nfunc TestG(t *testing.T) {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, gOut, _ := runCLI(t, nil, "check-tests", globalRepo, "--scaffold", "--write", "--home", home, "--json")
+		if code != 1 {
+			t.Fatalf("global --scaffold --write exit = %d, want 1 (out=%s)", code, gOut)
+		}
+		gPayload := decodeSingleJSONObject(t, "global scaffold write", gOut)
+		if gPayload["ok"] != false || !strings.Contains(gPayload["error"].(string), "Project Mode") {
+			t.Errorf("unexpected global --scaffold --write error: %+v", gPayload)
+		}
+		if _, err := os.Lstat(filepath.Join(globalRepo, "docs")); !os.IsNotExist(err) {
+			t.Errorf("global --scaffold --write unexpectedly created docs/: %v", err)
+		}
+
+		// 6. Protected target (--tests-doc docs/intent.md) fails closed via bar.protected_files.
+		protRepo, protHome := setupWave5AProjectRepo(t, "\n[stewardkit.tests]\nroots = [\"tests\"]\n\n[stewardkit.bar]\nprotected_files = [\"docs/intent.md\"]\n")
+		if err := os.MkdirAll(filepath.Join(protRepo, "tests"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(protRepo, "tests", "p_test.go"), []byte("package p\nimport \"testing\"\nfunc TestP(t *testing.T) {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(protRepo, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(protRepo, "docs", "intent.md"), []byte("# Intent\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, protOut, _ := runCLI(t, nil, "check-tests", protRepo, "--scaffold", "--write", "--tests-doc", "docs/intent.md", "--home", protHome, "--json")
+		if code != 1 {
+			t.Fatalf("protected --scaffold --write exit = %d, want 1 (out=%s)", code, protOut)
+		}
+		protPayload := decodeSingleJSONObject(t, "protected scaffold write", protOut)
+		if protPayload["ok"] != false || !strings.Contains(strings.ToLower(protPayload["error"].(string)), "protected") {
+			t.Errorf("unexpected protected error: %+v", protPayload)
+		}
+
+		// 7. Day-1 missing docs/tests.md with --scaffold --write --dry-run --json exits 0 with ok=true and creates zero files.
+		day1Repo, day1Home := setupWave5AProjectRepo(t, "\n[stewardkit.tests]\nroots = [\"tests\"]\n")
+		if err := os.MkdirAll(filepath.Join(day1Repo, "tests"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(day1Repo, "tests", "d1_test.go"), []byte("package d1\nimport \"testing\"\nfunc TestDayOne(t *testing.T) {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		day1Payload := runCLIJSONOK(t, "day1 dry-run",
+			"check-tests", day1Repo, "--scaffold", "--write", "--dry-run", "--home", day1Home, "--json",
+		)
+		if swD1, _ := day1Payload["scaffold_write"].(map[string]any); swD1 == nil || swD1["dry_run"] != true || swD1["added_count"] != float64(1) {
+			t.Errorf("day1 dry-run scaffold_write = %+v", swD1)
+		}
+		if _, err := os.Lstat(filepath.Join(day1Repo, "docs", "tests.md")); !os.IsNotExist(err) {
+			t.Errorf("day1 dry-run unexpectedly created docs/tests.md: %v", err)
+		}
+
+		// 8. Excluded repo fails closed upfront on ModeExcluded before touching repo files.
+		exclHome := t.TempDir()
+		exclRepo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(exclRepo, "tests"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(exclRepo, "tests", "e_test.go"), []byte("package e\nimport \"testing\"\nfunc TestE(t *testing.T) {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resolvedExcl, err := filepath.EvalSymlinks(exclRepo)
+		if err != nil {
+			resolvedExcl = exclRepo
+		}
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+		if err != nil {
+			t.Fatalf("UserConfigPath: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(ucPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ucPath, []byte("[stewardkit.projectless]\nexclude_paths = [\""+filepath.ToSlash(resolvedExcl)+"\"]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, exclOut, _ := runCLI(t, nil, "check-tests", exclRepo, "--scaffold", "--write", "--home", exclHome, "--json")
+		if code != 1 {
+			t.Fatalf("excluded --scaffold --write exit = %d, want 1 (out=%s)", code, exclOut)
+		}
+		exclPayload := decodeSingleJSONObject(t, "excluded scaffold write", exclOut)
+		if exclPayload["ok"] != false || !strings.Contains(strings.ToLower(exclPayload["error"].(string)), "excluded") {
+			t.Errorf("unexpected excluded --scaffold --write error: %+v", exclPayload)
+		}
+		if _, err := os.Lstat(filepath.Join(exclRepo, "docs")); !os.IsNotExist(err) {
+			t.Errorf("excluded --scaffold --write unexpectedly created docs/: %v", err)
+		}
+	})
+
+	t.Run("ScaffoldCIPinVersionAndCheckDrift", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := setupWave5AProjectRepo(t, "")
+
+		// 1. Scaffold with --pin-version current --json.
+		createPayload := runCLIJSONOK(t, "scaffold-ci pin current",
+			"scaffold-ci", repo, "--pin-version", "current", "--json",
+		)
+		pinned, _ := createPayload["pinned_version"].(string)
+		if !strings.HasPrefix(pinned, "v") {
+			t.Fatalf("pinned_version = %q, want vX.Y.Z", pinned)
+		}
+
+		// 2. Read-only --check --pin-version current passes (both JSON & human).
+		checkPayload := runCLIJSONOK(t, "scaffold-ci check pass",
+			"scaffold-ci", repo, "--check", "--pin-version", "current", "--json",
+		)
+		if checkPayload["check"] != true {
+			t.Errorf("check payload check = %v, want true", checkPayload["check"])
+		}
+		code, humanPass, errOut := runCLI(t, nil, "scaffold-ci", repo, "--check", "--pin-version", "current")
+		if code != 0 || !strings.Contains(humanPass, "pin_version") || !strings.Contains(humanPass, "up_to_date") {
+			t.Errorf("human check pass failed (code=%d): stdout=%s stderr=%s", code, humanPass, errOut)
+		}
+
+		// 3. Mutate generated workflow -> --check fails with exit 1 and status drifted.
+		wfPath := filepath.Join(repo, ".github", "workflows", "stewardkit-ci.yml")
+		rawWF, err := os.ReadFile(wfPath)
+		if err != nil {
+			t.Fatalf("read scaffolded workflow: %v", err)
+		}
+		if err := os.WriteFile(wfPath, append(rawWF, []byte("\n# drifted\n")...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		code, driftOut, _ := runCLI(t, nil, "scaffold-ci", repo, "--check", "--pin-version", "current", "--json")
+		if code != 1 {
+			t.Fatalf("scaffold-ci --check on drifted workflow exit = %d, want 1 (out=%s)", code, driftOut)
+		}
+		driftPayload := decodeSingleJSONObject(t, "scaffold-ci drift", driftOut)
+		if driftPayload["ok"] != false {
+			t.Errorf("drift payload ok = %v, want false", driftPayload["ok"])
+		}
+		if drifted, _ := driftPayload["drifted"].([]any); len(drifted) == 0 {
+			t.Errorf("expected non-empty drifted list, got %+v", driftPayload["drifted"])
+		}
+
+		code, humanDrift, _ := runCLI(t, nil, "scaffold-ci", repo, "--check", "--pin-version", "current")
+		if code != 1 || !strings.Contains(humanDrift, "FAIL") || !strings.Contains(humanDrift, "drifted") {
+			t.Errorf("human drift output (code=%d):\n%s", code, humanDrift)
+		}
+	})
+
+	t.Run("SimplifyProofEndToEndMutualExclusionAndExcludedMode", func(t *testing.T) {
+		t.Parallel()
+		repo, home := setupWave5AProjectRepo(t, "")
+
+		// 1. Save green baseline.
+		savePayload := runCLIJSONOK(t, "simplify-proof save baseline",
+			"simplify-proof", repo, "--save-baseline-tests", "--test-cmd", "go version", "--home", home, "--json",
+		)
+		if savePayload["action"] != "save-baseline-tests" || savePayload["exists"] != true || savePayload["verified"] != false {
+			t.Errorf("save-baseline payload = %+v", savePayload)
+		}
+
+		// 2. Status before post verification returns exit 1 (ok=false, exists=true, verified=false).
+		code, midOut, _ := runCLI(t, nil, "simplify-proof", repo, "--status", "--home", home, "--json")
+		if code != 1 {
+			t.Fatalf("mid status exit = %d, want 1", code)
+		}
+		midPayload := decodeSingleJSONObject(t, "simplify-proof mid status", midOut)
+		if midPayload["ok"] != false || midPayload["exists"] != true || midPayload["verified"] != false {
+			t.Errorf("mid status payload = %+v", midPayload)
+		}
+
+		// 3. Verify post-tests with exact matching command -> ok=true, verified=true.
+		verifyPayload := runCLIJSONOK(t, "simplify-proof verify post",
+			"simplify-proof", repo, "--verify-post-tests", "--test-cmd", "go version", "--home", home, "--json",
+		)
+		if verifyPayload["verified"] != true {
+			t.Errorf("verify-post verified = %v, want true", verifyPayload["verified"])
+		}
+
+		// 4. Status after post verification -> exit 0 (JSON and human).
+		okStatus := runCLIJSONOK(t, "simplify-proof ok status",
+			"simplify-proof", repo, "--status", "--home", home, "--json",
+		)
+		if okStatus["verified"] != true {
+			t.Errorf("ok status verified = %v, want true", okStatus["verified"])
+		}
+		code, humanStatus, errOut := runCLI(t, nil, "simplify-proof", repo, "--home", home)
+		if code != 0 || !strings.Contains(humanStatus, "verified=true") || !strings.Contains(humanStatus, "proof_path") {
+			t.Errorf("human status (code=%d): stdout=%s stderr=%s", code, humanStatus, errOut)
+		}
+
+		// 5. Clear removes proof cleanly.
+		clearPayload := runCLIJSONOK(t, "simplify-proof clear",
+			"simplify-proof", repo, "--clear", "--home", home, "--json",
+		)
+		if clearPayload["exists"] != false {
+			t.Errorf("clear exists = %v, want false", clearPayload["exists"])
+		}
+
+		// 6. Mutually exclusive action flags fail closed.
+		code, mutexOut, _ := runCLI(t, nil,
+			"simplify-proof", repo, "--save-baseline-tests", "--verify-post-tests", "--home", home, "--json",
+		)
+		if code != 1 {
+			t.Fatalf("mutually exclusive flags exit = %d, want 1", code)
+		}
+		mutexPayload := decodeSingleJSONObject(t, "simplify-proof mutex", mutexOut)
+		if mutexPayload["ok"] != false || !strings.Contains(mutexPayload["error"].(string), "at most one") {
+			t.Errorf("unexpected mutex payload: %+v", mutexPayload)
+		}
+
+		// 6b. Explicit --timeout 0 fails closed with (1-3600) validation error.
+		code, zeroOut, _ := runCLI(t, nil,
+			"simplify-proof", repo, "--status", "--timeout", "0", "--home", home, "--json",
+		)
+		if code != 1 {
+			t.Fatalf("simplify-proof --timeout 0 exit = %d, want 1", code)
+		}
+		zeroPayload := decodeSingleJSONObject(t, "simplify-proof timeout 0", zeroOut)
+		if zeroPayload["ok"] != false || !strings.Contains(zeroPayload["error"].(string), "between 1 and 3600") {
+			t.Errorf("unexpected --timeout 0 payload: %+v", zeroPayload)
+		}
+
+		// 7. Excluded mode fails closed.
+		exclHome := t.TempDir()
+		exclRepo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(exclRepo, "x.txt"), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resolvedExcl, err := filepath.EvalSymlinks(exclRepo)
+		if err != nil {
+			resolvedExcl = exclRepo
+		}
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+		if err != nil {
+			t.Fatalf("UserConfigPath: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(ucPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ucPath, []byte("[stewardkit.projectless]\nexclude_paths = [\""+filepath.ToSlash(resolvedExcl)+"\"]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, exclOut, _ := runCLI(t, nil, "simplify-proof", exclRepo, "--status", "--home", exclHome, "--json")
+		if code != 1 {
+			t.Fatalf("excluded simplify-proof exit = %d, want 1", code)
+		}
+		exclPayload := decodeSingleJSONObject(t, "simplify-proof excluded", exclOut)
+		if exclPayload["ok"] != false || !strings.Contains(strings.ToLower(exclPayload["error"].(string)), "excluded") {
+			t.Errorf("unexpected excluded payload: %+v", exclPayload)
+		}
+	})
+}

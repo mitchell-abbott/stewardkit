@@ -2,15 +2,19 @@ package testparity_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/testparity"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func writeFile(t *testing.T, base, rel, content string) string {
@@ -1219,4 +1223,322 @@ func anyContains(items []string, needle string) bool {
 		}
 	}
 	return false
+}
+
+func TestApplyScaffoldToTestsDoc(t *testing.T) {
+	t.Parallel()
+
+	t.Run("create_new_doc_and_dry_run_skips_missing_parent", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		writeFile(t, repo, "tests/test_alpha.py", "def test_one(): pass\ndef test_two(): pass\n")
+
+		rep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{
+			DocsTestsPath: "docs/tests.md",
+			TestRoots:     []string{"tests"},
+		})
+		if err != nil {
+			t.Fatalf("CheckTestsParity: %v", err)
+		}
+
+		// Dry-run must NOT create missing docs/ directory or write file.
+		dryRes, err := testparity.ApplyScaffoldToTestsDoc(repo, "docs/tests.md", rep, testparity.ScaffoldWriteOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("ApplyScaffoldToTestsDoc(dry-run): %v", err)
+		}
+		if dryRes.Applied || !dryRes.DryRun || dryRes.AddedCount != 2 || !slices.Equal(dryRes.SectionsAdded, []string{"tests/test_alpha.py"}) {
+			t.Fatalf("unexpected dry-run result: %+v", dryRes)
+		}
+		if _, statErr := os.Stat(filepath.Join(repo, "docs")); !os.IsNotExist(statErr) {
+			t.Fatalf("dry-run unexpectedly created docs/ directory (statErr=%v)", statErr)
+		}
+
+		// Live apply creates docs/tests.md and achieves 100% parity round-trip.
+		liveRes, err := testparity.ApplyScaffoldToTestsDoc(repo, "docs/tests.md", rep, testparity.ScaffoldWriteOptions{})
+		if err != nil {
+			t.Fatalf("ApplyScaffoldToTestsDoc(live): %v", err)
+		}
+		if !liveRes.Applied || liveRes.DryRun || liveRes.AddedCount != 2 || liveRes.PrunedCount != 0 {
+			t.Fatalf("unexpected live result: %+v", liveRes)
+		}
+
+		after, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{
+			DocsTestsPath: "docs/tests.md",
+			TestRoots:     []string{"tests"},
+		})
+		if err != nil {
+			t.Fatalf("CheckTestsParity(after): %v", err)
+		}
+		if !after.OK() || len(after.Missing) != 0 || len(after.Extra) != 0 {
+			t.Fatalf("expected 100%% parity after scaffold write; missing=%v extra=%v errs=%v", after.Missing, after.Extra, after.ParseErrors)
+		}
+
+		// Re-running with clean report is a no-op (Applied=false).
+		noopRes, err := testparity.ApplyScaffoldToTestsDoc(repo, "docs/tests.md", after, testparity.ScaffoldWriteOptions{PruneExtra: true})
+		if err != nil || noopRes.Applied || noopRes.AddedCount != 0 || noopRes.PrunedCount != 0 {
+			t.Fatalf("no-op scaffold write = (%+v, %v), want Applied=false 0/0", noopRes, err)
+		}
+	})
+
+	t.Run("splice_existing_preserve_descriptions_sorted_sections_fences_and_prune_extra", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		writeFile(t, repo, "tests/test_a.py", "def test_keep(): pass\ndef test_new_a(): pass\n")
+		writeFile(t, repo, "tests/test_b.py", "def test_b_only(): pass\n")
+		writeFile(t, repo, "tests/test_c.py", "def test_c_keep(): pass\n")
+
+		initialDoc := strings.Join([]string{
+			"# Tests",
+			"",
+			"Custom intro paragraph.",
+			"",
+			"```markdown",
+			"### tests/test_b.py",
+			"Example heading inside code fence.",
+			"```",
+			"",
+			"### tests/test_a.py",
+			"",
+			"- `test_keep`: Preserved custom description verbatim.",
+			"- `test_stale_a`: Removed from code.",
+			"",
+			"### tests/test_c.py",
+			"",
+			"- `test_c_keep`: Keep C.",
+			"",
+			"### tests/test_removed.py",
+			"",
+			"- `test_gone_1`: Entire file deleted.",
+			"",
+			"## Test helpers",
+			"",
+			"- `tests/conftest.py`: Shared fixtures.",
+			"",
+		}, "\n")
+		writeFile(t, repo, "docs/tests.md", initialDoc)
+
+		rep, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{
+			DocsTestsPath: "docs/tests.md",
+			TestRoots:     []string{"tests"},
+		})
+		if err != nil {
+			t.Fatalf("CheckTestsParity: %v", err)
+		}
+
+		res, err := testparity.ApplyScaffoldToTestsDoc(repo, "docs/tests.md", rep, testparity.ScaffoldWriteOptions{PruneExtra: true})
+		if err != nil {
+			t.Fatalf("ApplyScaffoldToTestsDoc: %v", err)
+		}
+		if !res.Applied || res.AddedCount != 2 || res.PrunedCount != 2 {
+			t.Fatalf("unexpected apply counts: %+v", res)
+		}
+		if !slices.Equal(res.SectionsAdded, []string{"tests/test_b.py"}) {
+			t.Errorf("SectionsAdded = %v, want [tests/test_b.py]", res.SectionsAdded)
+		}
+		if !slices.Equal(res.SectionsPruned, []string{"tests/test_removed.py"}) {
+			t.Errorf("SectionsPruned = %v, want [tests/test_removed.py]", res.SectionsPruned)
+		}
+		// Custom description, fenced block, and trailing ## Test helpers preserved verbatim.
+		for _, want := range []string{
+			"Custom intro paragraph.",
+			"- `test_keep`: Preserved custom description verbatim.",
+			"Example heading inside code fence.",
+			"## Test helpers",
+			"- `tests/conftest.py`: Shared fixtures.",
+		} {
+			if !strings.Contains(res.RenderedMarkdown, want) {
+				t.Errorf("RenderedMarkdown missing %q:\n%s", want, res.RenderedMarkdown)
+			}
+		}
+		// New section tests/test_b.py inserted in sorted order between test_a.py and test_c.py.
+		idxA := strings.Index(res.RenderedMarkdown, "### tests/test_a.py")
+		idxB := strings.LastIndex(res.RenderedMarkdown, "### tests/test_b.py")
+		idxC := strings.Index(res.RenderedMarkdown, "### tests/test_c.py")
+		if !(idxA >= 0 && idxA < idxB && idxB < idxC) {
+			t.Errorf("sections not sorted (a=%d b=%d c=%d):\n%s", idxA, idxB, idxC, res.RenderedMarkdown)
+		}
+		if strings.Contains(res.RenderedMarkdown, "test_stale_a") || strings.Contains(res.RenderedMarkdown, "tests/test_removed.py") {
+			t.Errorf("pruned entries still present:\n%s", res.RenderedMarkdown)
+		}
+
+		// Round-trip parity check MUST now pass 100%.
+		after, err := testparity.CheckTestsParity(repo, testparity.CheckOptions{
+			DocsTestsPath: "docs/tests.md",
+			TestRoots:     []string{"tests"},
+		})
+		if err != nil || !after.OK() {
+			t.Fatalf("round-trip CheckTestsParity expected OK, got err=%v missing=%v extra=%v wrong=%v dups=%v errs=%v",
+				err, after.Missing, after.Extra, after.WrongSection, after.Duplicates, after.ParseErrors)
+		}
+	})
+
+	t.Run("symlink_and_path_traversal_refusal_and_json_invariants", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		rep := testparity.NewTestParityReport()
+		rep.Missing = []string{"tests/test_x.py::test_x"}
+
+		// Reject nil report, empty path, anchored path, and .. traversal.
+		if _, err := testparity.ApplyScaffoldToTestsDoc(repo, "docs/tests.md", nil, testparity.ScaffoldWriteOptions{}); err == nil {
+			t.Error("nil report expected error")
+		}
+		for _, badRel := range []string{"", "../escape.md", "/abs/tests.md", "docs/../tests.md"} {
+			if _, err := testparity.ApplyScaffoldToTestsDoc(repo, badRel, rep, testparity.ScaffoldWriteOptions{}); err == nil {
+				t.Errorf("bad path %q expected error", badRel)
+			}
+		}
+
+		// Reject symlinked parent dir and symlinked leaf file.
+		outside := t.TempDir()
+		requireSymlink(t, outside, filepath.Join(repo, "symdocs"))
+		if _, err := testparity.ApplyScaffoldToTestsDoc(repo, "symdocs/tests.md", rep, testparity.ScaffoldWriteOptions{DryRun: true}); err == nil {
+			t.Error("symlinked parent dir expected fail-closed error")
+		}
+		outLeaf := writeFile(t, outside, "real.md", "# Tests\n")
+		if err := os.MkdirAll(filepath.Join(repo, "realdocs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		requireSymlink(t, outLeaf, filepath.Join(repo, "realdocs", "tests.md"))
+		if _, err := testparity.ApplyScaffoldToTestsDoc(repo, "realdocs/tests.md", rep, testparity.ScaffoldWriteOptions{DryRun: true}); err == nil {
+			t.Error("symlinked leaf file expected fail-closed error")
+		}
+
+		// JSON marshaling invariants: non-nil empty slices, no HTML escape, secret redaction.
+		tok := "ghp" + "_" + strings.Repeat("aB3d", 9)
+		r := testparity.ScaffoldWriteResult{
+			TestsDoc:         "docs/<tag>&" + tok + ".md",
+			RenderedMarkdown: "# <tag>&" + tok,
+		}
+		raw, err := r.MarshalJSON()
+		if err != nil {
+			t.Fatalf("MarshalJSON: %v", err)
+		}
+		s := string(raw)
+		if strings.Contains(s, tok) || strings.Contains(s, `\u003c`) || strings.Contains(s, `:null`) {
+			t.Errorf("ScaffoldWriteResult.MarshalJSON violated invariants: %s", s)
+		}
+	})
+
+	t.Run("sensitive_control_paths_protected_files_and_raw_syntax_refusal", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		rep := testparity.NewTestParityReport()
+		rep.Missing = []string{"tests/test_x.py::test_x"}
+
+		// Sensitive repo control paths refused unconditionally.
+		for _, bad := range []string{
+			".git/hooks/pre-commit",
+			".GIT/config",
+			"sub/.git/config",
+			".stewardkit.toml",
+			".stewardkit.local.toml",
+			"sub/.stewardkit.toml",
+		} {
+			if _, err := testparity.ApplyScaffoldToTestsDoc(repo, bad, rep, testparity.ScaffoldWriteOptions{}); err == nil {
+				t.Errorf("sensitive path %q expected fail-closed error", bad)
+			}
+		}
+
+		// ProtectedFiles blocks exact and glob matches.
+		protOpts := testparity.ScaffoldWriteOptions{
+			ProtectedFiles: []string{"docs/intent.md", "docs/tests.md", "locked/*.md"},
+		}
+		for _, protPath := range []string{"docs/intent.md", "docs/tests.md", "locked/spec.md"} {
+			if _, err := testparity.ApplyScaffoldToTestsDoc(repo, protPath, rep, protOpts); err == nil {
+				t.Errorf("protected path %q expected fail-closed error", protPath)
+			}
+		}
+
+		// W5B-R2-4: plain non-glob ProtectedFiles entries are repo-root-anchored only
+		// (e.g., "tests.md" blocks "tests.md" without falsely blocking "docs/tests.md"),
+		// while explicit globs (e.g., "locked/*.md") still match.
+		rootAnchoredOpts := testparity.ScaffoldWriteOptions{
+			DryRun:         true,
+			ProtectedFiles: []string{"tests.md"},
+		}
+		if _, err := testparity.ApplyScaffoldToTestsDoc(repo, "tests.md", rep, rootAnchoredOpts); err == nil {
+			t.Error(`ProtectedFiles ["tests.md"] expected fail-closed error for "tests.md"`)
+		}
+		if res, err := testparity.ApplyScaffoldToTestsDoc(repo, "docs/tests.md", rep, rootAnchoredOpts); err != nil {
+			t.Errorf(`ProtectedFiles ["tests.md"] falsely blocked "docs/tests.md": %v`, err)
+		} else if !res.DryRun || res.Applied || res.AddedCount != 1 {
+			t.Errorf(`expected dry-run result (DryRun=true Applied=false AddedCount=1) for "docs/tests.md", got %+v`, res)
+		}
+		globOnlyOpts := testparity.ScaffoldWriteOptions{
+			DryRun:         true,
+			ProtectedFiles: []string{"locked/*.md"},
+		}
+		if _, err := testparity.ApplyScaffoldToTestsDoc(repo, "locked/spec.md", rep, globOnlyOpts); err == nil {
+			t.Error(`ProtectedFiles ["locked/*.md"] expected fail-closed error for "locked/spec.md"`)
+		}
+
+		// Tilde, trailing separators, and '.' segments refused with zero files/dirs created.
+		for _, badSyntax := range []string{
+			"~/outside/tests.md",
+			"~",
+			"docs/tests.md/",
+			`docs/tests.md\`,
+			"docs/tests.md/.",
+			".",
+		} {
+			if _, err := testparity.ApplyScaffoldToTestsDoc(repo, badSyntax, rep, testparity.ScaffoldWriteOptions{}); err == nil {
+				t.Errorf("bad syntax path %q expected fail-closed error", badSyntax)
+			}
+		}
+		if entries, err := os.ReadDir(repo); err != nil || len(entries) != 0 {
+			t.Fatalf("refused paths unexpectedly created files/dirs in repo: entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("linear_scaling_2000_missing_sections_with_trailing_helpers", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		initial := strings.Join([]string{
+			"# Tests",
+			"",
+			"### pkg/file_0500_test.go",
+			"",
+			"- `TestExisting`: Preserved verbatim.",
+			"",
+			"## Test helpers",
+			"",
+			"- `pkg/helpers.go`: Shared test fixtures.",
+			"",
+		}, "\n")
+		writeFile(t, repo, "docs/tests.md", initial)
+
+		const n = 2200
+		rep := testparity.NewTestParityReport()
+		rep.Missing = make([]string, 0, n)
+		for i := range n {
+			file := fmt.Sprintf("pkg/file_%04d_test.go", i)
+			name := fmt.Sprintf("TestCase%04d", i)
+			rep.Missing = append(rep.Missing, file+"::"+name)
+			rep.DiscoveredByFile[file] = []string{name}
+		}
+
+		start := time.Now()
+		res, err := testparity.ApplyScaffoldToTestsDoc(repo, "docs/tests.md", rep, testparity.ScaffoldWriteOptions{DryRun: true})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("ApplyScaffoldToTestsDoc(2200): %v", err)
+		}
+		if res.AddedCount != n || len(res.SectionsAdded) != n-1 {
+			t.Fatalf("counts = (added=%d, sections=%d), want (%d, %d)", res.AddedCount, len(res.SectionsAdded), n, n-1)
+		}
+		budget := testutil.LinearBudget(2 * time.Second)
+		if elapsed > budget {
+			t.Errorf("splicing %d sections took %v > linear budget %v", n, elapsed, budget)
+		}
+		if !strings.Contains(res.RenderedMarkdown, "- `TestExisting`: Preserved verbatim.") {
+			t.Error("existing custom description was not preserved")
+		}
+		idxFirst := strings.Index(res.RenderedMarkdown, "### pkg/file_0000_test.go")
+		idxMid := strings.Index(res.RenderedMarkdown, "### pkg/file_0500_test.go")
+		idxLast := strings.Index(res.RenderedMarkdown, fmt.Sprintf("### pkg/file_%04d_test.go", n-1))
+		idxHelpers := strings.Index(res.RenderedMarkdown, "## Test helpers")
+		if !(idxFirst >= 0 && idxFirst < idxMid && idxMid < idxLast && idxLast < idxHelpers) {
+			t.Errorf("sections not sorted or helpers displaced: first=%d mid=%d last=%d helpers=%d", idxFirst, idxMid, idxLast, idxHelpers)
+		}
+	})
 }

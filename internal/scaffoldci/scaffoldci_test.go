@@ -20,6 +20,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/version"
 )
 
 var (
@@ -243,7 +244,7 @@ func TestScaffoldCIDefaultWorkflowSecurityAndExactStructure(t *testing.T) {
 		"          persist-credentials: false",
 		"",
 	}
-	wantStrictLines = append(wantStrictLines, renderInstallStewardKitStep()...)
+	wantStrictLines = append(wantStrictLines, renderInstallStewardKitStep("")...)
 	wantStrictLines = append(wantStrictLines,
 		"",
 		"      - name: Check managed harness sync",
@@ -387,7 +388,7 @@ func TestScaffoldCIWithCheckBarAndSyncNits(t *testing.T) {
 		"          persist-credentials: false",
 		"",
 	}
-	wantNitsLines = append(wantNitsLines, renderInstallStewardKitStep()...)
+	wantNitsLines = append(wantNitsLines, renderInstallStewardKitStep("")...)
 	wantNitsLines = append(wantNitsLines,
 		"",
 		"      - name: Sync nits to GitHub Issues",
@@ -548,7 +549,7 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
 		t.Fatalf("json.Unmarshal failed: %v", err)
 	}
-	wantTopKeys := []string{"ok", "repo", "base_branch", "dry_run", "force", "actions"}
+	wantTopKeys := []string{"ok", "repo", "base_branch", "dry_run", "force", "check", "drifted", "actions"}
 	if len(decoded) != len(wantTopKeys) {
 		t.Fatalf("top-level JSON keys mismatch: got %v", decoded)
 	}
@@ -573,6 +574,179 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 	if firstAct["path"] != CIWorkflowRel || firstAct["action"] != "updated" {
 		t.Fatalf("unexpected first action JSON: %v", firstAct)
 	}
+
+	// 10. CMD-09: --pin-version validation, rendering, extraction, and --check drift verification.
+	t.Run("pin_version_and_check_drift_mode", func(t *testing.T) {
+		ctx := context.Background()
+		curWant := "v" + strings.TrimPrefix(strings.TrimSpace(version.Version), "v")
+		for _, tc := range []struct {
+			raw  string
+			want string
+		}{
+			{"", ""},
+			{"current", curWant},
+			{"CURRENT", curWant},
+			{"v1.2.1", "v1.2.1"},
+			{"1.2.1", "v1.2.1"},
+			{"v0.9.0", "v0.9.0"},
+		} {
+			got, verr := ValidatePinVersion(tc.raw)
+			if verr != nil || got != tc.want {
+				t.Errorf("ValidatePinVersion(%q) = (%q, %v), want (%q, nil)", tc.raw, got, verr, tc.want)
+			}
+		}
+
+		for _, bad := range []string{
+			" v1.2.1",
+			"v1.2.1 ",
+			"v1.2.1-rc.1",
+			"v1.2.1; rm -rf /",
+			"$(whoami)",
+			"v01.2.3",
+			"-v1.2.1",
+			"v1.2.1\x00",
+			"latest",
+		} {
+			if got, verr := ValidatePinVersion(bad); verr == nil {
+				t.Errorf("ValidatePinVersion(%q) unexpectedly succeeded with %q", bad, got)
+			}
+		}
+
+		// Fail-closed flag conflicts: --check cannot combine with --force or --dry-run.
+		pinRepo := t.TempDir()
+		mustWriteProjectConfig(t, pinRepo, cfg)
+		if _, cerr := ScaffoldCI(ctx, pinRepo, Options{Check: true, Force: true}); cerr == nil {
+			t.Errorf("expected error combining Check with Force")
+		}
+		if _, cerr := ScaffoldCI(ctx, pinRepo, Options{Check: true, DryRun: true}); cerr == nil {
+			t.Errorf("expected error combining Check with DryRun")
+		}
+
+		// --check on repo without workflows: strictly read-only (does NOT create .github/), reports missing + OK=false.
+		missRep, err := ScaffoldCI(ctx, pinRepo, Options{Check: true, PinVersion: "v1.2.1"})
+		if err != nil {
+			t.Fatalf("ScaffoldCI --check missing failed: %v", err)
+		}
+		if missRep.OK || !missRep.Check || missRep.PinnedVersion != "v1.2.1" || len(missRep.Drifted) != 1 || missRep.Drifted[0] != CIWorkflowRel {
+			t.Errorf("unexpected missing check report: %+v", missRep)
+		}
+		if len(missRep.Actions) != 1 || missRep.Actions[0].Status != "missing" {
+			t.Errorf("expected missing action, got %+v", missRep.Actions)
+		}
+		if _, statErr := os.Stat(filepath.Join(pinRepo, ".github")); !os.IsNotExist(statErr) {
+			t.Errorf("--check must not create .github directory (err=%v)", statErr)
+		}
+
+		// Scaffold pinned workflows (--pin-version current + WithSyncNits), verify pinned TAG & no /releases/latest curl.
+		genRep, err := ScaffoldCI(ctx, pinRepo, Options{WithCheckBar: true, WithSyncNits: true, PinVersion: "current"})
+		if err != nil {
+			t.Fatalf("ScaffoldCI pinned current failed: %v", err)
+		}
+		if !genRep.OK || genRep.PinnedVersion != curWant {
+			t.Fatalf("unexpected pinned report: %+v", genRep)
+		}
+		ciRaw, err := os.ReadFile(filepath.Join(pinRepo, filepath.FromSlash(CIWorkflowRel)))
+		if err != nil {
+			t.Fatalf("read generated CI workflow: %v", err)
+		}
+		ciText := string(ciRaw)
+		if !strings.Contains(ciText, `TAG="${STEWARDKIT_VERSION:-`+curWant+`}"`) {
+			t.Errorf("pinned workflow missing expected TAG line for %s", curWant)
+		}
+		if strings.Contains(ciText, "/releases/latest") {
+			t.Errorf("pinned workflow should skip /releases/latest curl calls")
+		}
+		if gotPin := ExtractPinnedVersionFromWorkflow(ciText); gotPin != curWant {
+			t.Errorf("ExtractPinnedVersionFromWorkflow(LF CI) = %q, want %q", gotPin, curWant)
+		}
+		if gotPin := ExtractPinnedVersionFromWorkflow(strings.ReplaceAll(ciText, "\n", "\r\n")); gotPin != curWant {
+			t.Errorf("ExtractPinnedVersionFromWorkflow(CRLF CI) = %q, want %q", gotPin, curWant)
+		}
+		nitsRaw, err := os.ReadFile(filepath.Join(pinRepo, filepath.FromSlash(SyncNitsWorkflowRel)))
+		if err != nil {
+			t.Fatalf("read generated sync-nits workflow: %v", err)
+		}
+		nitsText := string(nitsRaw)
+		if gotPin := ExtractPinnedVersionFromWorkflow(nitsText); gotPin != curWant {
+			t.Errorf("ExtractPinnedVersionFromWorkflow(LF sync-nits) = %q, want %q", gotPin, curWant)
+		}
+		if gotPin := ExtractPinnedVersionFromWorkflow(strings.ReplaceAll(nitsText, "\n", "\r\n")); gotPin != curWant {
+			t.Errorf("ExtractPinnedVersionFromWorkflow(CRLF sync-nits) = %q, want %q", gotPin, curWant)
+		}
+		for _, negative := range []string{
+			"",
+			"TAG=\"${STEWARDKIT_VERSION:-latest}\"\r\n",
+			"TAG=\"${STEWARDKIT_VERSION:-v01.2.3}\"\r\n",
+			"TAG=\"${STEWARDKIT_VERSION:-1.2.3}\"\n",
+			"TAG=\"${STEWARDKIT_VERSION:-v1.2.3}\" # trailing comment\r\n",
+		} {
+			if gotPin := ExtractPinnedVersionFromWorkflow(negative); gotPin != "" {
+				t.Errorf("ExtractPinnedVersionFromWorkflow(%q) = %q, want empty", negative, gotPin)
+			}
+		}
+
+		// --check auto-includes existing sync-nits workflow and returns OK=true when up to date.
+		okRep, err := ScaffoldCI(ctx, pinRepo, Options{WithCheckBar: true, PinVersion: "current", Check: true})
+		if err != nil {
+			t.Fatalf("ScaffoldCI --check up-to-date failed: %v", err)
+		}
+		if !okRep.OK || len(okRep.Drifted) != 0 || len(okRep.Actions) != 2 {
+			t.Errorf("expected OK=true 2 up_to_date actions, got %+v", okRep)
+		}
+
+		// CRLF checkout on disk must NOT cause false drift under --check.
+		crlfCI := strings.ReplaceAll(ciText, "\n", "\r\n")
+		if err := os.WriteFile(filepath.Join(pinRepo, filepath.FromSlash(CIWorkflowRel)), []byte(crlfCI), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		crlfRep, err := ScaffoldCI(ctx, pinRepo, Options{WithCheckBar: true, PinVersion: "current", Check: true})
+		if err != nil || !crlfRep.OK {
+			t.Errorf("CRLF checkout caused false drift: rep=%+v err=%v", crlfRep, err)
+		}
+
+		// Drift detection: mutating workflow flips --check to OK=false with status=drifted
+		// and preserves active scaffold-ci flags in the resync remediation command (W5B-R1-8).
+		if err := os.WriteFile(filepath.Join(pinRepo, filepath.FromSlash(CIWorkflowRel)), []byte(ciText+"# drift\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		driftRep, err := ScaffoldCI(ctx, pinRepo, Options{WithCheckBar: true, PinVersion: "current", Check: true})
+		if err != nil {
+			t.Fatalf("ScaffoldCI --check drifted failed: %v", err)
+		}
+		if driftRep.OK || len(driftRep.Drifted) != 1 || driftRep.Drifted[0] != CIWorkflowRel {
+			t.Errorf("expected drift on CIWorkflowRel, got %+v", driftRep)
+		}
+		wantResync := FormatResyncCommand(true, true, "main", "main", curWant)
+		if driftRep.Actions[0].Status != "drifted" || !strings.Contains(driftRep.Actions[0].Detail, wantResync) {
+			t.Errorf("expected status=drifted mentioning %q, got %+v", wantResync, driftRep.Actions[0])
+		}
+		if gotFmt := FormatResyncCommand(true, true, "release/next", "main", "v1.2.1"); gotFmt != "stewardkit scaffold-ci --with-check-bar --with-sync-nits --base-branch release/next --pin-version v1.2.1 --force" {
+			t.Errorf("FormatResyncCommand = %q", gotFmt)
+		}
+		if gotBase := FormatResyncCommand(false, false, "main", "main", ""); gotBase != "stewardkit scaffold-ci --force" {
+			t.Errorf("FormatResyncCommand(default) = %q", gotBase)
+		}
+
+		// Symlink refusal during --check on POSIX.
+		if runtime.GOOS != "windows" {
+			symRepo := t.TempDir()
+			mustWriteProjectConfig(t, symRepo, cfg)
+			wfDir := filepath.Join(symRepo, ".github", "workflows")
+			if err := os.MkdirAll(wfDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			outside := filepath.Join(t.TempDir(), "outside.yml")
+			if err := os.WriteFile(outside, []byte(ciText), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, filepath.Join(wfDir, "stewardkit-ci.yml")); err != nil {
+				t.Fatal(err)
+			}
+			if _, serr := ScaffoldCI(ctx, symRepo, Options{Check: true}); serr == nil {
+				t.Errorf("expected --check to fail closed on symlinked workflow file")
+			}
+		}
+	})
 }
 
 func TestValidateWorkflowBranchAndNitsDir(t *testing.T) {
@@ -1034,7 +1208,7 @@ func writeTestTarGz(t *testing.T, archivePath string, members []string) {
 }
 
 func TestInstallStepTarMemberCheckNoSigpipeAndRejectsDuplicates(t *testing.T) {
-	stepLines := renderInstallStewardKitStep()
+	stepLines := renderInstallStewardKitStep("")
 	stepText := strings.Join(stepLines, "\n")
 
 	// Verify all hardening flags and absence of early-exit pipes on the rendered install step.
@@ -1207,13 +1381,13 @@ func TestScaffoldCIMarshalJSONRedactsSecretsWithoutMutation(t *testing.T) {
 		}
 	}
 
-	// Verify zero-value Report emits [] rather than null for actions.
+	// Verify zero-value Report emits [] rather than null for actions and drifted.
 	zeroRaw, err := json.Marshal(Report{})
 	if err != nil {
 		t.Fatalf("json.Marshal(Report{}) failed: %v", err)
 	}
-	if !strings.Contains(string(zeroRaw), `"actions":[]`) {
-		t.Errorf("zero-value Report did not emit empty actions array: %s", string(zeroRaw))
+	if !strings.Contains(string(zeroRaw), `"actions":[]`) || !strings.Contains(string(zeroRaw), `"drifted":[]`) {
+		t.Errorf("zero-value Report did not emit empty actions/drifted arrays: %s", string(zeroRaw))
 	}
 
 	// Verify non-mutating semantics on the original Report and Action.

@@ -653,6 +653,7 @@ func TestAllCLISubcommandsErrorEnvelopeAndExitCodes(t *testing.T) {
 		"sweep-prep":           {"--json", brokenRepo},
 		"sweep-stamp":          {"--pass", "code-review", "--repo", brokenRepo, "--json"},
 		"sweep-verify":         {"--repo", brokenRepo, "--json"},
+		"simplify-proof":       {"--json", brokenRepo},
 		"skills list":          {"--json", brokenRepo},
 		"skills match":         {"--repo", brokenRepo, "--json", "backend"},
 		"skills tailor-brief":  {"--domain", "backend", "--repo", brokenRepo, "--json"},
