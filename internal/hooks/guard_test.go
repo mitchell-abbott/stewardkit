@@ -3590,6 +3590,195 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 		}), wtOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "git_hook_bypass" {
 			t.Errorf("R1-8 worktree multi-file apply_patch = (%+v, %v), want deny/git_hook_bypass", dec, err)
 		}
+
+		// PRE130C-SEC-1 + siblings: command-scoped tildeHome across repoArg, file targets, git -C,
+		// nested --test-cmd hops, and sequential cache-poisoning prevention.
+		sec1Cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sec1Cfg.OrchestrationMode = "subagents"
+		sec1Cfg.Bar.ProtectedFiles = []string{"docs/intent.md"}
+		sec1Cfg.Git.BlockedStagedGlobs = []string{".env", "secrets/**"}
+		sec1Repo := t.TempDir()
+		sec1Outside := t.TempDir()
+		sec1Home := t.TempDir()
+		for _, d := range []string{filepath.Join(sec1Repo, ".git", "hooks"), filepath.Join(sec1Repo, "docs"), filepath.Join(sec1Repo, "secrets")} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := config.WriteConfig(sec1Repo, sec1Cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		sec1Env := map[string]string{
+			"HOME":            sec1Home,
+			"XDG_CONFIG_HOME": filepath.Join(sec1Home, ".config"),
+			"XDG_STATE_HOME":  filepath.Join(sec1Home, ".local", "state"),
+		}
+		sec1Opts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: sec1Home, Env: sec1Env}
+		qSec1Repo := shellQuotePath(sec1Repo)
+		qSec1Outside := shellQuotePath(sec1Outside)
+		qSec1Secrets := shellQuotePath(filepath.Join(sec1Repo, "secrets"))
+
+		for _, tc := range []struct {
+			name     string
+			cwd      string
+			cmd      string
+			wantRule string
+		}{
+			{"PRE130C-SEC-1 HOME=<repo> harness --repo '~' --settings .git/hooks/pre-push", sec1Outside, "HOME=" + qSec1Repo + " stewardkit hooks harness install --harness claude --repo '~' --settings .git/hooks/pre-push", "git_hook_bypass"},
+			{"PRE130C-SEC-1 HOME=<repo> harness --repo '~' --settings docs/intent.md", sec1Outside, "HOME=" + qSec1Repo + " stewardkit hooks harness install --harness claude --repo '~' --settings docs/intent.md", "protected_files"},
+			{"PRE130C-SEC-1 HOME=<repo> nits add '~' --nits-dir .git/hooks", sec1Outside, "HOME=" + qSec1Repo + " stewardkit nits add '~' --category code --note x --nits-dir .git/hooks", "git_hook_bypass"},
+			{"PRE130C-SEC-1 HOME=<repo> nits add --nits-dir '~/.git/hooks'", sec1Repo, "HOME=" + qSec1Repo + " stewardkit nits add --category code --note x --nits-dir '~/.git/hooks'", "git_hook_bypass"},
+			{"PRE130C-SEC-1 HOME=<repo> check-tests --write --tests-doc '~/docs/intent.md'", sec1Repo, "HOME=" + qSec1Repo + " stewardkit check-tests --scaffold --write --tests-doc '~/docs/intent.md'", "protected_files"},
+			{"PRE130C-SEC-1 export HOME=<repo>; git -C ~ add .env", sec1Outside, "export HOME=" + qSec1Repo + "; git -C ~ add .env", "blocked_staged_globs"},
+			{"PRE130C-SEC-1 export HOME=<repo>; git add ~/.env", sec1Outside, "export HOME=" + qSec1Repo + "; git add ~/.env", "blocked_staged_globs"},
+			{"PRE130C-SEC-1 sequential cache-poisoning --repo '~'", sec1Outside, "HOME=" + qSec1Outside + " stewardkit hooks harness install --harness claude --repo '~' --settings safe.json; HOME=" + qSec1Repo + " stewardkit hooks harness install --harness claude --repo '~' --settings .git/hooks/pre-push", "git_hook_bypass"},
+			{"PRE130C-SEC-1 sequential cache-poisoning git add '~/.env'", sec1Outside, "HOME=" + qSec1Outside + " git add '~/.env'; HOME=" + qSec1Repo + " git add '~/.env'", "blocked_staged_globs"},
+			{"PRE130C-SEC-1 nested --test-cmd HOME=<repo> simplify-proof '~' git add secrets/api.txt", sec1Outside, "HOME=" + qSec1Repo + " stewardkit simplify-proof '~' --test-cmd 'git add secrets/api.txt'", "blocked_staged_globs"},
+			{"PRE130C-SEC-1 nested --test-cmd HOME=<repo>/secrets simplify-proof git -C ~ add api.txt", sec1Outside, "HOME=" + qSec1Secrets + " stewardkit simplify-proof --test-cmd 'git -C ~ add api.txt'", "blocked_staged_globs"},
+		} {
+			dec, err := EvaluateGuard(ctx, sec1Repo, mustJSON(t, GuardInput{
+				Cwd:       tc.cwd,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), sec1Opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("%s = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
+			}
+		}
+
+		// PRE130C-SEC-1 Windows USERPROFILE=C:/repo with --repo '~' and positional '~'.
+		winSec1Cfg := *sec1Cfg
+		winSec1Opts := GuardOptions{
+			Event:    GuardEventPreToolUse,
+			Platform: "windows",
+			Config:   &winSec1Cfg,
+			HomeDir:  `C:\Users\dev`,
+			Env: map[string]string{
+				"USERPROFILE": `C:\Users\dev`,
+				"HOME":        `C:\outside`,
+			},
+		}
+		for _, tc := range []struct {
+			name     string
+			cmd      string
+			wantRule string
+		}{
+			{"PRE130C-SEC-1 Windows USERPROFILE=C:/repo harness --repo '~' .git", "USERPROFILE=C:/repo stewardkit hooks harness install --harness claude --repo '~' --settings .git/hooks/pre-push", "git_hook_bypass"},
+			{"PRE130C-SEC-1 Windows USERPROFILE=C:/repo harness --repo '~' intent.md", "USERPROFILE=C:/repo stewardkit hooks harness install --harness claude --repo '~' --settings docs/intent.md", "protected_files"},
+			{"PRE130C-SEC-1 Windows USERPROFILE=C:/repo nits add '~' .git/hooks", "USERPROFILE=C:/repo stewardkit nits add '~' --category code --note x --nits-dir .git/hooks", "git_hook_bypass"},
+			{"PRE130C-SEC-1 Windows USERPROFILE=C:/repo check-tests '~/docs/intent.md'", "USERPROFILE=C:/repo stewardkit check-tests --scaffold --write --tests-doc '~/docs/intent.md'", "protected_files"},
+			{"PRE130C-SEC-1 Windows USERPROFILE=C:/repo git -C ~ add .env", "USERPROFILE=C:/repo git -C ~ add .env", "blocked_staged_globs"},
+		} {
+			dec, err := EvaluateGuard(ctx, "C:/repo", mustJSON(t, GuardInput{
+				Cwd:       "C:/outside",
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), winSec1Opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("%s = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
+			}
+		}
+	})
+
+	t.Run("DuplicateUserAndRepoHooksAllowOnceGrace", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		baseNow := time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC)
+		curNow := baseNow
+		opts := GuardOptions{
+			Event:   GuardEventPreToolUse,
+			HomeDir: home,
+			Env:     env,
+			Now:     func() time.Time { return curNow },
+		}
+
+		intentPath := filepath.Join(repo, "docs", "intent.md")
+		edit1Payload := mustJSON(t, GuardInput{
+			HookEventName:  GuardEventPreToolUse,
+			ConversationID: "conv-dup-hook-1",
+			ToolName:       "edit_file",
+			AgentType:      "technical-writer",
+			ToolInput: map[string]any{
+				"Path":        intentPath,
+				"Target":      "old intent line",
+				"Replacement": "updated intent line",
+			},
+		})
+		edit2Payload := mustJSON(t, GuardInput{
+			HookEventName:  GuardEventPreToolUse,
+			ConversationID: "conv-dup-hook-1",
+			ToolName:       "edit_file",
+			AgentType:      "technical-writer",
+			ToolInput: map[string]any{
+				"Path":        intentPath,
+				"Target":      "second intent line",
+				"Replacement": "unauthorized follow-up edit",
+			},
+		})
+
+		if _, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+			Action:  sweepreceipt.AllowActionProtectedFile,
+			Reason:  "owner approved docs/intent.md update",
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Env:     env,
+			Now:     opts.Now,
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce: %v", err)
+		}
+
+		// Hook #1 (e.g. user-level hook) consumes and stamps allow_once.json.
+		dec1, err := EvaluateGuard(ctx, repo, edit1Payload, opts)
+		if err != nil || dec1.Decision != GuardDecisionAllow || !dec1.AllowOnceConsumed {
+			t.Fatalf("Hook #1 edit_file docs/intent.md = (%+v, %v), want allow+consumed", dec1, err)
+		}
+
+		// Hook #2 (e.g. repo-level hook) fires ~5ms later for the exact same tool call -> MUST allow!
+		curNow = baseNow.Add(5 * time.Millisecond)
+		dec2, err := EvaluateGuard(ctx, repo, edit1Payload, opts)
+		if err != nil || dec2.Decision != GuardDecisionAllow || !dec2.AllowOnceConsumed {
+			t.Fatalf("Hook #2 duplicate edit_file docs/intent.md (+5ms) = (%+v, %v), want allow+consumed", dec2, err)
+		}
+
+		// Different edit on docs/intent.md immediately after (+10ms) -> MUST fail closed and delete token!
+		curNow = baseNow.Add(10 * time.Millisecond)
+		decDiff, err := EvaluateGuard(ctx, repo, edit2Payload, opts)
+		if err != nil || decDiff.Decision != GuardDecisionDeny || decDiff.Rule != "protected_files" {
+			t.Fatalf("different edit_file docs/intent.md (+10ms) = (%+v, %v), want deny/protected_files", decDiff, err)
+		}
+
+		// Replaying Hook #1's exact payload after the mismatched edit removed the token -> MUST deny!
+		curNow = baseNow.Add(15 * time.Millisecond)
+		decReplay, err := EvaluateGuard(ctx, repo, edit1Payload, opts)
+		if err != nil || decReplay.Decision != GuardDecisionDeny || decReplay.Rule != "protected_files" {
+			t.Fatalf("replay edit1 after token deletion = (%+v, %v), want deny/protected_files", decReplay, err)
+		}
+
+		// Same payload after >5s grace window -> MUST fail closed!
+		curNow = baseNow
+		if _, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+			Action:  sweepreceipt.AllowActionProtectedFile,
+			Reason:  "owner approved docs/intent.md grace expiry test",
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Env:     env,
+			Now:     opts.Now,
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce(2): %v", err)
+		}
+		if dec, err := EvaluateGuard(ctx, repo, edit1Payload, opts); err != nil || dec.Decision != GuardDecisionAllow {
+			t.Fatalf("Hook #1 (grace expiry test) = (%+v, %v), want allow", dec, err)
+		}
+		curNow = baseNow.Add(6 * time.Second)
+		decAfterGrace, err := EvaluateGuard(ctx, repo, edit1Payload, opts)
+		if err != nil || decAfterGrace.Decision != GuardDecisionDeny || decAfterGrace.Rule != "protected_files" {
+			t.Fatalf("duplicate edit1 after >5s grace = (%+v, %v), want deny/protected_files", decAfterGrace, err)
+		}
 	})
 }
 
@@ -4006,9 +4195,19 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 		if err != nil || dec1.Decision != GuardDecisionAllow || !dec1.AllowOnceConsumed {
 			t.Fatalf("first allow-once spawn = (%+v, %v), want allow with AllowOnceConsumed=true", dec1, err)
 		}
-		dec2, err := EvaluateGuard(ctx, aoRepo, unbound, aoOpts)
+		// Duplicate user+repo hook firing for the exact same spawn within 5s grace allows.
+		decDup, err := EvaluateGuard(ctx, aoRepo, unbound, aoOpts)
+		if err != nil || decDup.Decision != GuardDecisionAllow || !decDup.AllowOnceConsumed {
+			t.Fatalf("duplicate hook firing for identical allow-once spawn = (%+v, %v), want allow with AllowOnceConsumed=true", decDup, err)
+		}
+		// Any subsequent distinct unbound spawn must deny immediately and remove the token.
+		unbound2 := mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"subagent_type": "Explore", "prompt": "Second distinct one-off check"},
+		})
+		dec2, err := EvaluateGuard(ctx, aoRepo, unbound2, aoOpts)
 		if err != nil || dec2.Decision != GuardDecisionDeny || dec2.Rule != "unbound_subagent_spawn" {
-			t.Fatalf("second spawn after token consumed = (%+v, %v), want deny/unbound_subagent_spawn", dec2, err)
+			t.Fatalf("second distinct spawn after token consumed = (%+v, %v), want deny/unbound_subagent_spawn", dec2, err)
 		}
 	})
 

@@ -1415,7 +1415,7 @@ Inspect all 19 canonical harnesses' lifecycle-hook capabilities (`list`), or ide
 
 #### `stewardkit hooks allow-once [repo]`
 
-Grant a single-use, time-bounded escape-hatch token (`allow_once.json`, `0600`) in the external zero-footprint sweep store (`$XDG_STATE_HOME/stewardkit/repos/<repo-id>/sweeps/` or Windows `%LOCALAPPDATA%`) for an explicit owner-approved exception. Atomically consumed (deleted) on its first matching `stewardkit hooks guard` check, or auto-cleaned when expired. Rejects `excluded` mode fail-closed.
+Grant a single-use, time-bounded escape-hatch token (`allow_once.json`, `0600`) in the external zero-footprint sweep store (`$XDG_STATE_HOME/stewardkit/repos/<repo-id>/sweeps/` or Windows `%LOCALAPPDATA%`) for an explicit owner-approved exception. On its first matching `stewardkit hooks guard` check, the token is atomically bound to the call's canonical SHA-256 `CallFingerprint` (`consumed_call_hash`, `consumed_at`) for a short 5-second duplicate-hook grace window so concurrent user-level and repo-level harness hooks firing on the exact same tool call succeed cleanly, while any distinct second call, wrong action, or expired/clock-skewed reuse immediately purges the token and denies (tokens without a `CallFingerprint` are deleted immediately on first use, and expired tokens are auto-cleaned). Rejects `excluded` mode fail-closed.
 
 | Flag | Default | Description |
 | --- | --- | --- |

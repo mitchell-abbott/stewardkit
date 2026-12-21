@@ -849,7 +849,9 @@ func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
 			t.Errorf("toRepoRelativePaths(Services/API, caseInsensitive=true) = %v, want [app.go]", gotASCII)
 		}
 
-		// PRE130B-SEC-4b: checkPreCommitSecretScan honors caseInsensitive for monorepo subpaths.
+		// PRE130B-SEC-4b & PRE130C-SEC-1 sibling: checkPreCommitSecretScan scans the entire staged diff
+		// (normalizing in-subpath paths to repo-relative when matched, and still catching out-of-subpath
+		// staged secrets in sibling monorepo directories so they are never committed silently).
 		monoRepo, _, _ := initTestGitRepo(t, minimalProjectTOML)
 		runTestGit(t, monoRepo, "checkout", "-b", "feat/sec4-ci-mono")
 		runTestGit(t, monoRepo, "config", "core.ignorecase", "true")
@@ -857,12 +859,19 @@ func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
 		writeTestFile(t, filepath.Join(monoRepo, "SERVICES", "API", "secret.go"), "package api\nconst t = \""+synthTok+"\"\n", 0o644)
 		runTestGit(t, monoRepo, "add", "SERVICES/API/secret.go")
 		resCI := checkPreCommitSecretScan(ctx, monoRepo, "services/api", true)
-		if resCI.Status != checks.StatusFail || !strings.Contains(resCI.Detail, "github_token") {
-			t.Errorf("checkPreCommitSecretScan(caseInsensitive=true) = %+v, want FAIL/github_token", resCI)
+		if resCI.Status != checks.StatusFail || !strings.Contains(resCI.Detail, "secret.go:2 (github_token)") {
+			t.Errorf("checkPreCommitSecretScan(caseInsensitive=true) = %+v, want FAIL normalizing to secret.go:2 (github_token)", resCI)
 		}
 		resCS := checkPreCommitSecretScan(ctx, monoRepo, "services/api", false)
-		if resCS.Status != checks.StatusPass {
-			t.Errorf("checkPreCommitSecretScan(caseInsensitive=false) = %+v, want PASS", resCS)
+		if resCS.Status != checks.StatusFail || !strings.Contains(resCS.Detail, "SERVICES/API/secret.go:2 (github_token)") {
+			t.Errorf("checkPreCommitSecretScan(caseInsensitive=false) = %+v, want FAIL keeping git-top path SERVICES/API/secret.go:2", resCS)
+		}
+		runTestGit(t, monoRepo, "reset", "HEAD", "--", "SERVICES/API/secret.go")
+		writeTestFile(t, filepath.Join(monoRepo, "other-service", "leak.go"), "package other\nconst k = \""+synthTok+"\"\n", 0o644)
+		runTestGit(t, monoRepo, "add", "other-service/leak.go")
+		resSibling := checkPreCommitSecretScan(ctx, monoRepo, "services/api", true)
+		if resSibling.Status != checks.StatusFail || !strings.Contains(resSibling.Detail, "other-service/leak.go:2 (github_token)") {
+			t.Errorf("checkPreCommitSecretScan(out-of-subpath sibling) = %+v, want FAIL citing other-service/leak.go:2", resSibling)
 		}
 
 		// PRE130B-SEC-5: readCommitMsgFileSafe rejects symlink/../ collapse, trailing separators, dot leaves, and NUL bytes.

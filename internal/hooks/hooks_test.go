@@ -578,9 +578,14 @@ func TestHooksGuardPreAndPostToolUse(t *testing.T) {
 		if err != nil || decOnce.Decision != GuardDecisionAllow || !decOnce.AllowOnceConsumed {
 			t.Fatalf("first allow-once consume = (%+v, %v), want allow+consumed", decOnce, err)
 		}
-		decTwice, err := EvaluateGuard(ctx, repo, leadEdit, opts)
+		leadEditSecond := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "Edit",
+			ToolInput:     map[string]any{"file_path": filepath.Join(repo, "app2.go")},
+		})
+		decTwice, err := EvaluateGuard(ctx, repo, leadEditSecond, opts)
 		if err != nil || decTwice.Decision != GuardDecisionDeny || decTwice.Rule != "hard_ban_1_lead_edit" {
-			t.Fatalf("second attempt after single-use consume = (%+v, %v), want deny", decTwice, err)
+			t.Fatalf("second distinct attempt after single-use consume = (%+v, %v), want deny", decTwice, err)
 		}
 
 		// Expired allow-once token does not allow.
@@ -832,6 +837,33 @@ func TestHooksCompactReminderAndHarnessInstall(t *testing.T) {
 		// Unsupported harness rejected.
 		if _, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{Harness: "unknown-harness", HomeDir: home, Env: env}); err == nil {
 			t.Error("expected error for unsupported harness")
+		}
+
+		// PRE130C-SEC-1 defense-in-depth: --settings targeting .git control directories is rejected directly.
+		for _, badSettings := range []string{
+			".git/hooks/pre-push",
+			".git./hooks/pre-push",
+			"GIT~1/config",
+			"~/.git/hooks/pre-push",
+			filepath.Join(repo, ".git", "hooks", "pre-push"),
+		} {
+			if _, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{
+				Harness:      "claude",
+				SettingsPath: badSettings,
+				HomeDir:      home,
+				Env:          env,
+			}); err == nil {
+				t.Errorf("InstallHarnessHooks(--settings %q) succeeded, want .git rejection error", badSettings)
+			}
+		}
+		if _, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{
+			Harness:      "claude",
+			UserLevel:    true,
+			SettingsPath: "hooks/pre-push",
+			HomeDir:      filepath.Join(repo, ".git"),
+			Env:          env,
+		}); err == nil {
+			t.Error("InstallHarnessHooks(--user --home <repo>/.git --settings hooks/pre-push) succeeded, want .git rejection error")
 		}
 
 		// ModeExcluded rejected on install, returns excluded on check.

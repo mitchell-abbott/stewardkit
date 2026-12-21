@@ -430,8 +430,9 @@ func TestHooksGuardCompactReminderHarnessAndAllowOnceCLI(t *testing.T) {
 			t.Fatalf("expected allow_once_consumed=true, got %+v", consumedDec)
 		}
 
-		// Second Lead edit must deny again because token was single-use.
-		code, out, _ = runCLIWithStdin(t, leadEditPayload, "hooks", "guard", repo, "--event", "PreToolUse", "--home", home, "--json")
+		// Second distinct Lead edit must deny again because token was single-use.
+		leadEditPayload2 := fmt.Sprintf(`{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":%q},"cwd":%q}`, filepath.Join(repo, "src", "app2.go"), repo)
+		code, out, _ = runCLIWithStdin(t, leadEditPayload2, "hooks", "guard", repo, "--event", "PreToolUse", "--home", home, "--json")
 		if code != 2 || !strings.Contains(out, `"hard_ban_1_lead_edit"`) {
 			t.Fatalf("expected second Lead edit to deny with exit 2, got code=%d out=%s", code, out)
 		}
@@ -791,8 +792,13 @@ func TestHooksGuardCompactReminderHarnessAndAllowOnceCLI(t *testing.T) {
 			t.Fatalf("expected Global Mode allow_once_consumed=true, got %+v", allowDec)
 		}
 
-		// Second Lead edit denies again because the token was single-use, and explicit guard [repo]=sub agrees.
-		code, denyAgainOut, _ := runCLIWithStdin(t, leadEditPayload, "hooks", "guard", sub, "--event", "PreToolUse", "--home", home, "--json")
+		// Second distinct Lead edit denies again because the token was single-use, and explicit guard [repo]=sub agrees.
+		leadEditPayload2 := fmt.Sprintf(
+			`{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":%q},"cwd":%q}`,
+			filepath.Join(sub, "app2.go"),
+			sub,
+		)
+		code, denyAgainOut, _ := runCLIWithStdin(t, leadEditPayload2, "hooks", "guard", sub, "--event", "PreToolUse", "--home", home, "--json")
 		if code != 2 || !strings.Contains(denyAgainOut, `"hard_ban_1_lead_edit"`) {
 			t.Fatalf("expected second Lead edit after single-use consumption to deny (exit 2), got code=%d out=%s", code, denyAgainOut)
 		}

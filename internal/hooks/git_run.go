@@ -579,7 +579,8 @@ func checkPreCommitSecretScan(ctx context.Context, gitTop, repoSubpath string, c
 	diffRes, diffErr := gitutil.RunGit(
 		ctx, gitTop,
 		"-c", "core.quotepath=false",
-		"diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", "--",
+		"diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color",
+		"--src-prefix=a/", "--dst-prefix=b/", "-U0", "--",
 	)
 	if diffErr != nil {
 		return checks.CheckResult{
@@ -588,7 +589,7 @@ func checkPreCommitSecretScan(ctx context.Context, gitTop, repoSubpath string, c
 			Detail: fmt.Sprintf("unable to inspect staged diff for secrets: %s", gitutil.FormatGitErrDetail(diffErr, diffRes.Stderr)),
 		}
 	}
-	findings := prescreens.ScanDiffSecretsWithOptions(diffRes.Stdout, repoSubpath, nil, caseInsensitive)
+	findings := prescreens.ScanDiffSecretsWithOptions(diffRes.Stdout, "", nil, false)
 	if len(findings) == 0 {
 		return checks.CheckResult{
 			Name:   "secret_scan",
@@ -602,7 +603,13 @@ func checkPreCommitSecretScan(ctx context.Context, gitTop, repoSubpath string, c
 		if f.Line != nil {
 			ln = *f.Line
 		}
-		parts = append(parts, fmt.Sprintf("%s:%d (%s)", prescreens.RedactSecretsInText(f.Path), ln, f.RuleID))
+		displayPath := f.Path
+		if repoSubpath != "" {
+			if rel, ok := prescreens.ToRepoRel(f.Path, repoSubpath, caseInsensitive); ok && rel != "" && rel != "." {
+				displayPath = rel
+			}
+		}
+		parts = append(parts, fmt.Sprintf("%s:%d (%s)", prescreens.RedactSecretsInText(displayPath), ln, f.RuleID))
 	}
 	return checks.CheckResult{
 		Name:   "secret_scan",

@@ -26,6 +26,12 @@ const (
 	// Default and maximum TTL bounds for single-use escape-hatch tokens.
 	DefaultAllowOnceTTL = 10 * time.Minute
 	MaxAllowOnceTTL     = 60 * time.Minute
+
+	// allowOnceDuplicateHookGrace is the short grace window during which an
+	// identical PreToolUse call (exact same CallFingerprint and matching action)
+	// may re-pass after the first hook marks allow_once.json consumed, handling
+	// harnesses where both user-level and repo-level hooks fire for one call.
+	allowOnceDuplicateHookGrace = 5 * time.Second
 )
 
 var (
@@ -48,11 +54,13 @@ var (
 // AllowOnceToken is the persisted external single-use, time-bounded escape-hatch
 // token stored at `<storeDir>/allow_once.json`.
 type AllowOnceToken struct {
-	SchemaVersion int    `json:"schema_version"`
-	Action        string `json:"action"`
-	Reason        string `json:"reason"`
-	CreatedAt     string `json:"created_at"`
-	ExpiresAt     string `json:"expires_at"`
+	SchemaVersion    int    `json:"schema_version"`
+	Action           string `json:"action"`
+	Reason           string `json:"reason"`
+	CreatedAt        string `json:"created_at"`
+	ExpiresAt        string `json:"expires_at"`
+	ConsumedAt       string `json:"consumed_at,omitempty"`
+	ConsumedCallHash string `json:"consumed_call_hash,omitempty"`
 }
 
 // RedactedCopy returns a non-mutating copy of AllowOnceToken with
@@ -62,11 +70,13 @@ func (t *AllowOnceToken) RedactedCopy() AllowOnceToken {
 		return AllowOnceToken{}
 	}
 	return AllowOnceToken{
-		SchemaVersion: t.SchemaVersion,
-		Action:        prescreens.RedactSecretsInText(t.Action),
-		Reason:        prescreens.RedactSecretsInText(t.Reason),
-		CreatedAt:     prescreens.RedactSecretsInText(t.CreatedAt),
-		ExpiresAt:     prescreens.RedactSecretsInText(t.ExpiresAt),
+		SchemaVersion:    t.SchemaVersion,
+		Action:           prescreens.RedactSecretsInText(t.Action),
+		Reason:           prescreens.RedactSecretsInText(t.Reason),
+		CreatedAt:        prescreens.RedactSecretsInText(t.CreatedAt),
+		ExpiresAt:        prescreens.RedactSecretsInText(t.ExpiresAt),
+		ConsumedAt:       prescreens.RedactSecretsInText(t.ConsumedAt),
+		ConsumedCallHash: prescreens.RedactSecretsInText(t.ConsumedCallHash),
 	}
 }
 
@@ -79,14 +89,15 @@ func (t AllowOnceToken) MarshalJSON() ([]byte, error) {
 
 // AllowOnceOptions configures GrantAllowOnce and ConsumeAllowOnce.
 type AllowOnceOptions struct {
-	Action   string            `json:"action,omitempty"`
-	Reason   string            `json:"reason,omitempty"`
-	TTL      time.Duration     `json:"ttl,omitempty"`
-	HomeDir  string            `json:"home_dir,omitempty"`
-	Config   *config.Config    `json:"-"`
-	Env      map[string]string `json:"-"`
-	Platform string            `json:"-"`
-	Now      func() time.Time  `json:"-"`
+	Action          string            `json:"action,omitempty"`
+	Reason          string            `json:"reason,omitempty"`
+	TTL             time.Duration     `json:"ttl,omitempty"`
+	HomeDir         string            `json:"home_dir,omitempty"`
+	CallFingerprint string            `json:"call_fingerprint,omitempty"`
+	Config          *config.Config    `json:"-"`
+	Env             map[string]string `json:"-"`
+	Platform        string            `json:"-"`
+	Now             func() time.Time  `json:"-"`
 }
 
 // RedactedCopy returns a non-mutating copy of AllowOnceOptions with
@@ -96,14 +107,15 @@ func (o *AllowOnceOptions) RedactedCopy() AllowOnceOptions {
 		return AllowOnceOptions{}
 	}
 	return AllowOnceOptions{
-		Action:   prescreens.RedactSecretsInText(o.Action),
-		Reason:   prescreens.RedactSecretsInText(o.Reason),
-		TTL:      o.TTL,
-		HomeDir:  prescreens.RedactSecretsInText(o.HomeDir),
-		Config:   o.Config,
-		Env:      o.Env,
-		Platform: o.Platform,
-		Now:      o.Now,
+		Action:          prescreens.RedactSecretsInText(o.Action),
+		Reason:          prescreens.RedactSecretsInText(o.Reason),
+		TTL:             o.TTL,
+		HomeDir:         prescreens.RedactSecretsInText(o.HomeDir),
+		CallFingerprint: prescreens.RedactSecretsInText(o.CallFingerprint),
+		Config:          o.Config,
+		Env:             o.Env,
+		Platform:        o.Platform,
+		Now:             o.Now,
 	}
 }
 
@@ -332,7 +344,8 @@ func ConsumeAllowOnce(ctx context.Context, repoRoot string, action string, opts 
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	if !nowFn().UTC().Before(expiresAt) {
+	now := nowFn().UTC()
+	if !now.Before(expiresAt) {
 		if _, rmErr := removeRegularFileInOpenRoot(sweepsRoot, allowOnceFileName, fullPath, "expired allow-once token"); rmErr != nil {
 			return nil, rmErr
 		}
@@ -344,33 +357,104 @@ func ConsumeAllowOnce(ctx context.Context, repoRoot string, action string, opts 
 		}, nil
 	}
 
+	cleanFP := strings.TrimSpace(opts.CallFingerprint)
+	consumedHash := strings.TrimSpace(tok.ConsumedCallHash)
+	if consumedHash != "" || strings.TrimSpace(tok.ConsumedAt) != "" {
+		return consumeAlreadyMarkedAllowOnce(sweepsRoot, fullPath, cfg.Mode, cleanAction, cleanFP, consumedHash, now, &tok)
+	}
+	return consumeFreshAllowOnce(loc, sweepsRoot, fullPath, cfg.Mode, cleanAction, cleanFP, now, &tok)
+}
+
+func parseAllowOnceConsumedAt(raw string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, false
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return ts, true
+	}
+	if ts, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return ts, true
+	}
+	return time.Time{}, false
+}
+
+func consumeAlreadyMarkedAllowOnce(
+	sweepsRoot *os.Root,
+	fullPath, mode, cleanAction, cleanFP, consumedHash string,
+	now time.Time,
+	tok *AllowOnceToken,
+) (*AllowOnceResult, error) {
+	consumedAt, ok := parseAllowOnceConsumedAt(tok.ConsumedAt)
+	actionMatch := tok.Action == AllowActionAll || tok.Action == cleanAction
+	withinGrace := ok && !now.Before(consumedAt) && now.Sub(consumedAt) <= allowOnceDuplicateHookGrace
+	fpMatch := cleanFP != "" && consumedHash != "" && cleanFP == consumedHash
+	if actionMatch && withinGrace && fpMatch {
+		return &AllowOnceResult{
+			OK:        true,
+			Mode:      mode,
+			Consumed:  true,
+			TokenPath: fullPath,
+			Token:     tok,
+		}, nil
+	}
+	if _, rmErr := removeRegularFileInOpenRoot(sweepsRoot, allowOnceFileName, fullPath, "consumed allow-once token"); rmErr != nil {
+		return nil, rmErr
+	}
+	return &AllowOnceResult{
+		OK:        true,
+		Mode:      mode,
+		Consumed:  false,
+		TokenPath: fullPath,
+	}, nil
+}
+
+func consumeFreshAllowOnce(
+	loc storeLocation,
+	sweepsRoot *os.Root,
+	fullPath, mode, cleanAction, cleanFP string,
+	now time.Time,
+	tok *AllowOnceToken,
+) (*AllowOnceResult, error) {
 	if tok.Action != AllowActionAll && tok.Action != cleanAction {
 		return &AllowOnceResult{
 			OK:        true,
-			Mode:      cfg.Mode,
+			Mode:      mode,
 			Consumed:  false,
 			TokenPath: fullPath,
 		}, nil
 	}
-
-	removed, rmErr := removeRegularFileInOpenRoot(sweepsRoot, allowOnceFileName, fullPath, "allow-once token")
-	if rmErr != nil {
-		return nil, rmErr
-	}
-	if !removed {
+	if cleanFP == "" {
+		removed, rmErr := removeRegularFileInOpenRoot(sweepsRoot, allowOnceFileName, fullPath, "allow-once token")
+		if rmErr != nil {
+			return nil, rmErr
+		}
+		if !removed {
+			return &AllowOnceResult{
+				OK:        true,
+				Mode:      mode,
+				Consumed:  false,
+				TokenPath: fullPath,
+			}, nil
+		}
 		return &AllowOnceResult{
 			OK:        true,
-			Mode:      cfg.Mode,
-			Consumed:  false,
+			Mode:      mode,
+			Consumed:  true,
 			TokenPath: fullPath,
+			Token:     tok,
 		}, nil
 	}
-
+	tok.ConsumedAt = now.Format(time.RFC3339Nano)
+	tok.ConsumedCallHash = cleanFP
+	if _, werr := writeJSONToStore(loc, allowOnceFileName, "allow-once token", tok); werr != nil {
+		return nil, werr
+	}
 	return &AllowOnceResult{
 		OK:        true,
-		Mode:      cfg.Mode,
+		Mode:      mode,
 		Consumed:  true,
 		TokenPath: fullPath,
-		Token:     &tok,
+		Token:     tok,
 	}, nil
 }

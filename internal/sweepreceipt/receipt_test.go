@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
@@ -1775,6 +1776,174 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 		unbornHash, unbornZero, err := ComputeStagedNonExemptTreeHash(ctx, unbornRepo, cfg)
 		if err != nil || unbornZero || unbornHash == emptySHA256Hex || len(unbornHash) != 64 {
 			t.Errorf("ComputeStagedNonExemptTreeHash(unborn HEAD) = (%q, %v, %v), want 64-hex non-empty hash", unbornHash, unbornZero, err)
+		}
+	})
+
+	t.Run("AllowOnceDuplicateHookGraceWindow", func(t *testing.T) {
+		t.Parallel()
+		repo, home, cfg := initTestRepo(t, "strict", "subagents")
+		baseNow := time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC)
+		curNow := baseNow
+		nowFn := func() time.Time { return curNow }
+
+		grantToken := func(action string, ttl time.Duration) string {
+			t.Helper()
+			gr, err := GrantAllowOnce(ctx, repo, AllowOnceOptions{
+				Action:  action,
+				Reason:  "duplicate-hook grace regression",
+				TTL:     ttl,
+				HomeDir: home,
+				Config:  cfg,
+				Now:     nowFn,
+			})
+			if err != nil || gr == nil || !gr.Granted || gr.TokenPath == "" {
+				t.Fatalf("GrantAllowOnce(%s): res=%+v err=%v", action, gr, err)
+			}
+			return gr.TokenPath
+		}
+
+		// (a) Empty CallFingerprint preserves legacy immediate single-use deletion.
+		tokPath := grantToken(AllowActionProtectedFile, 5*time.Minute)
+		res1, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn,
+		})
+		if err != nil || res1 == nil || !res1.Consumed {
+			t.Fatalf("(a) empty-fp first consume = (%+v, %v), want consumed", res1, err)
+		}
+		if _, statErr := os.Stat(tokPath); !os.IsNotExist(statErr) {
+			t.Fatalf("(a) empty-fp should delete allow_once.json immediately, statErr=%v", statErr)
+		}
+		res2, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn,
+		})
+		if err != nil || res2 == nil || res2.Consumed {
+			t.Fatalf("(a) empty-fp second consume = (%+v, %v), want not consumed", res2, err)
+		}
+
+		// (b) Non-empty CallFingerprint allows exact-same duplicate consume within 5s
+		// AND fresh unconsumed action mismatch remains non-destructive.
+		curNow = baseNow
+		tokPath = grantToken(AllowActionProtectedFile, 5*time.Minute)
+		mismatchFresh, err := ConsumeAllowOnce(ctx, repo, AllowActionLeadEdit, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-same-call",
+		})
+		if err != nil || mismatchFresh == nil || mismatchFresh.Consumed {
+			t.Fatalf("(b) fresh action mismatch = (%+v, %v), want not consumed", mismatchFresh, err)
+		}
+		dup1, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-same-call",
+		})
+		if err != nil || dup1 == nil || !dup1.Consumed || dup1.Token == nil || dup1.Token.ConsumedCallHash != "fp-same-call" {
+			t.Fatalf("(b) first fp consume = (%+v, %v), want consumed with ConsumedCallHash", dup1, err)
+		}
+		curNow = baseNow.Add(5 * time.Millisecond)
+		dup2, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-same-call",
+		})
+		if err != nil || dup2 == nil || !dup2.Consumed {
+			t.Fatalf("(b) duplicate fp consume (+5ms) = (%+v, %v), want consumed", dup2, err)
+		}
+		curNow = baseNow.Add(allowOnceDuplicateHookGrace)
+		dupBoundary, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-same-call",
+		})
+		if err != nil || dupBoundary == nil || !dupBoundary.Consumed {
+			t.Fatalf("(b) duplicate fp consume (exact 5s boundary) = (%+v, %v), want consumed", dupBoundary, err)
+		}
+
+		// (c) Different CallFingerprint within 5s denies AND removes token immediately.
+		curNow = baseNow
+		tokPath = grantToken(AllowActionProtectedFile, 5*time.Minute)
+		if res, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-call-1",
+		}); err != nil || !res.Consumed {
+			t.Fatalf("(c) initial consume = (%+v, %v), want consumed", res, err)
+		}
+		curNow = baseNow.Add(10 * time.Millisecond)
+		diffRes, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-call-2",
+		})
+		if err != nil || diffRes == nil || diffRes.Consumed {
+			t.Fatalf("(c) different fp within 5s = (%+v, %v), want not consumed", diffRes, err)
+		}
+		if _, statErr := os.Stat(tokPath); !os.IsNotExist(statErr) {
+			t.Fatalf("(c) different fp must remove allow_once.json immediately, statErr=%v", statErr)
+		}
+
+		// (d) Same CallFingerprint after >5s denies AND removes token immediately.
+		curNow = baseNow
+		tokPath = grantToken(AllowActionProtectedFile, 5*time.Minute)
+		if res, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-stale-call",
+		}); err != nil || !res.Consumed {
+			t.Fatalf("(d) initial consume = (%+v, %v), want consumed", res, err)
+		}
+		curNow = baseNow.Add(allowOnceDuplicateHookGrace + time.Millisecond)
+		staleRes, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-stale-call",
+		})
+		if err != nil || staleRes == nil || staleRes.Consumed {
+			t.Fatalf("(d) same fp after >5s = (%+v, %v), want not consumed", staleRes, err)
+		}
+		if _, statErr := os.Stat(tokPath); !os.IsNotExist(statErr) {
+			t.Fatalf("(d) >5s grace expiry must remove allow_once.json immediately, statErr=%v", statErr)
+		}
+
+		// (e) Wrong action with already-consumed token denies AND removes token immediately.
+		curNow = baseNow
+		tokPath = grantToken(AllowActionProtectedFile, 5*time.Minute)
+		if res, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-action-call",
+		}); err != nil || !res.Consumed {
+			t.Fatalf("(e) initial consume = (%+v, %v), want consumed", res, err)
+		}
+		curNow = baseNow.Add(5 * time.Millisecond)
+		wrongActionRes, err := ConsumeAllowOnce(ctx, repo, AllowActionLeadEdit, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-action-call",
+		})
+		if err != nil || wrongActionRes == nil || wrongActionRes.Consumed {
+			t.Fatalf("(e) wrong action on consumed token = (%+v, %v), want not consumed", wrongActionRes, err)
+		}
+		if _, statErr := os.Stat(tokPath); !os.IsNotExist(statErr) {
+			t.Fatalf("(e) wrong action on consumed token must remove allow_once.json immediately, statErr=%v", statErr)
+		}
+
+		// (f) Clock skew (now < consumedAt) and expired TTL both deny AND remove token.
+		curNow = baseNow
+		tokPath = grantToken(AllowActionProtectedFile, 3*time.Second)
+		if res, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-skew",
+		}); err != nil || !res.Consumed {
+			t.Fatalf("(f) initial consume = (%+v, %v), want consumed", res, err)
+		}
+		curNow = baseNow.Add(-time.Millisecond)
+		skewRes, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-skew",
+		})
+		if err != nil || skewRes == nil || skewRes.Consumed {
+			t.Fatalf("(f) clock-skew consume = (%+v, %v), want not consumed", skewRes, err)
+		}
+		if _, statErr := os.Stat(tokPath); !os.IsNotExist(statErr) {
+			t.Fatalf("(f) clock-skew must remove allow_once.json immediately, statErr=%v", statErr)
+		}
+
+		curNow = baseNow
+		tokPath = grantToken(AllowActionProtectedFile, 3*time.Second)
+		curNow = baseNow.Add(2 * time.Second)
+		if res, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-ttl",
+		}); err != nil || !res.Consumed {
+			t.Fatalf("(f-ttl) initial consume at +2s = (%+v, %v), want consumed", res, err)
+		}
+		curNow = baseNow.Add(3 * time.Second)
+		expRes, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-ttl",
+		})
+		if err != nil || expRes == nil || expRes.Consumed {
+			t.Fatalf("(f-ttl) expired token within 5s grace = (%+v, %v), want not consumed", expRes, err)
+		}
+		if _, statErr := os.Stat(tokPath); !os.IsNotExist(statErr) {
+			t.Fatalf("(f-ttl) expired token must be removed, statErr=%v", statErr)
 		}
 	})
 }

@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `fix/pre-v130-security-audit-round2` | Dec 21, 2026, 11:32 AM CST | Completed (Dec 21, 2026, 12:41 PM CST) | Round 4 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Independent Triage 0 kept, 0 open follow-ups, 0 drops); all 11 post-fix pre-v1.3.0 security re-audit findings (PRE130B-SEC-1..11), 15 review findings (PRE130B-R1-1..10, R2-1..4, R3-1), and stage5_cli_test.go CI flake resolved. |
+| `fix/pre-v130-security-audit-final` | Dec 21, 2026, 1:49 PM CST | Final pre-release v1.3.0 security hardening implemented | Fresh frozen sweep & final pre-release v1.3.0 security re-audit |
 
 ## Active Branch Steps & Kept Findings
 
@@ -18,7 +18,10 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None yet |
+| `PRE130C-SEC-1` | Keep | Bar #3 (High) | Closed | hooks/guard.go command-scoped tildeHome across expandStewardkitRepoCandidate, resolveTargetNormalizedPath, expandWorkDir, unwrapStewardkitTestCmds, and checkPreToolUseBlockedStagedGlobs + home cache keys + harness_install.go .git rejection + git_run.go full-index staged secret scan. |
+| `PRE130C-SEC-2` | Keep | Bar #3 (Medium) | Closed | delivery/checkpoint.go ScanDiffSecretsWithOptions core.ignorecase=true monorepo parity and full-index staged secret scanning for out-of-subpath staged files. |
+| `PRE130C-SEC-3` | Keep | Bar #3 (Low) | Closed | delivery/checkpoint.go Git C-quoting in formatSyntheticAddedDiff preventing \t/\n/binary-marker diff-header injection. |
+| `PRE130C-DOGFOOD-1` | Keep | Bar #1 (Medium) | Closed | internal/sweepreceipt/allow_once.go, internal/hooks/guard.go — Bound consumed allow-once tokens to a canonical SHA-256 CallFingerprint with a short duplicate-hook grace window so concurrent user-level and repo-level harness hooks firing on the exact same PreToolUse tool call succeed cleanly while immediately purging and denying any distinct call, wrong action, or expired/clock-skewed reuse. |
 
 ## Completed Branches
 

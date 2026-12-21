@@ -614,11 +614,12 @@ func checkPreToolUseSubagentSpawn(
 
 	if resolvedRoot != "" {
 		allowOpts := sweepreceipt.AllowOnceOptions{
-			HomeDir:  opts.HomeDir,
-			Config:   cfg,
-			Env:      opts.Env,
-			Platform: opts.Platform,
-			Now:      opts.Now,
+			HomeDir:         opts.HomeDir,
+			CallFingerprint: computeGuardCallFingerprint(input, sweepreceipt.AllowActionAll),
+			Config:          cfg,
+			Env:             opts.Env,
+			Platform:        opts.Platform,
+			Now:             opts.Now,
 		}
 		res, cerr := sweepreceipt.ConsumeAllowOnce(ctx, resolvedRoot, sweepreceipt.AllowActionAll, allowOpts)
 		if cerr != nil {
