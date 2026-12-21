@@ -95,6 +95,9 @@ func matchesProtectedPattern(relPosix, pat string, caseInsensitive bool) bool {
 	if cand == p || strings.HasPrefix(cand, p+"/") {
 		return true
 	}
+	if !strings.ContainsAny(p, "*?[") {
+		return false
+	}
 	if ok, err := path.Match(p, cand); err == nil && ok {
 		return true
 	}

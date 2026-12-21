@@ -2240,6 +2240,172 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			}
 		}
 	})
+
+	t.Run("Wave5BRound2UTF8CaseFoldAndTestCmdBasePropagation", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		home := t.TempDir()
+		pkgDir := filepath.Join(repo, "pkg")
+		secretsDir := filepath.Join(repo, "secrets")
+		outsideDir := t.TempDir()
+		for _, d := range []string{pkgDir, secretsDir, filepath.Join(repo, "docs")} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.OrchestrationMode = "subagents"
+		cfg.Bar.ProtectedFiles = []string{"docs/intent.md"}
+		cfg.Git.BlockedStagedGlobs = []string{"secrets/prod.key"}
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatalf("WriteConfig: %v", err)
+		}
+		opts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: home, Platform: "linux"}
+
+		// W5B-R2-1: UTF-8 case-fold expansion/contraction must never panic or mid-rune slice.
+		for _, tc := range []struct {
+			name     string
+			cmd      string
+			wantDec  string
+			wantRule string
+		}{
+			{
+				name:     "kelvin inline flag before check-tests --write protected",
+				cmd:      "stewardkit check-tests --scaffold --write -\u212a= --tests-doc docs/intent.md",
+				wantDec:  GuardDecisionDeny,
+				wantRule: "protected_files",
+			},
+			{
+				name:     "kelvin inline flag before simplify-proof --test-cmd force push",
+				cmd:      "stewardkit simplify-proof -\u212a= --test-cmd \"git push --force\"",
+				wantDec:  GuardDecisionDeny,
+				wantRule: "force_push",
+			},
+			{
+				name:     "dotted I inline flag before simplify-proof --test-cmd force push",
+				cmd:      "stewardkit simplify-proof -\u0130=1 --test-cmd \"git push --force\"",
+				wantDec:  GuardDecisionDeny,
+				wantRule: "force_push",
+			},
+			{
+				name:    "cmd kelvin flag does not panic or mid-rune slice",
+				cmd:     "cmd /\u212agit push --force",
+				wantDec: GuardDecisionAllow,
+			},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), opts)
+			if err != nil {
+				t.Fatalf("%s: unexpected error: %v", tc.name, err)
+			}
+			if dec.Decision != tc.wantDec || (tc.wantRule != "" && dec.Rule != tc.wantRule) {
+				t.Errorf("%s: got (%s, %s: %s), want (%s, %s)", tc.name, dec.Decision, dec.Rule, dec.Reason, tc.wantDec, tc.wantRule)
+			}
+		}
+
+		// W5B-R2-1 Site 2: extractRepoSpecialistDomain segment-wise UTF-8 case folding.
+		cfgKelvin := &config.Config{Specialists: config.SpecialistsConfig{RepoDir: "\u212a"}}
+		if dom, ok := extractRepoSpecialistDomain("k/a", cfgKelvin, true, "darwin"); ok || dom != "" {
+			t.Errorf("extractRepoSpecialistDomain(k/a, repoDir=K) = (%q, %v), want (\"\", false)", dom, ok)
+		}
+		cfgLowerK := &config.Config{Specialists: config.SpecialistsConfig{RepoDir: "k"}}
+		if dom, ok := extractRepoSpecialistDomain("\u212a/go/SKILL.md", cfgLowerK, true, "darwin"); !ok || dom != "go" {
+			t.Errorf("extractRepoSpecialistDomain(K/go/SKILL.md, repoDir=k) = (%q, %v), want (\"go\", true)", dom, ok)
+		}
+
+		// W5B-R2-2: --test-cmd resolves relative git add targets against target repo root (and stacks inner -C hops).
+		quotedRepo := "'" + strings.ReplaceAll(repo, "'", `'\''`) + "'"
+		for _, tc := range []struct {
+			name string
+			cwd  string
+			cmd  string
+		}{
+			{
+				name: "subdir simplify-proof --test-cmd git add secrets/prod.key",
+				cwd:  pkgDir,
+				cmd:  `stewardkit simplify-proof --save-baseline-tests --test-cmd "git add secrets/prod.key"`,
+			},
+			{
+				name: "subdir sweep-prep --run-tests --test-cmd git add secrets/prod.key",
+				cwd:  pkgDir,
+				cmd:  `stewardkit sweep-prep --run-tests --test-cmd "git add secrets/prod.key"`,
+			},
+			{
+				name: "subdir simplify-proof --test-cmd bash -c git add secrets/prod.key",
+				cwd:  pkgDir,
+				cmd:  `stewardkit simplify-proof --save-baseline-tests --test-cmd "bash -c 'git add secrets/prod.key'"`,
+			},
+			{
+				name: "external cwd with explicit repo arg git add secrets/prod.key",
+				cwd:  outsideDir,
+				cmd:  `stewardkit simplify-proof ` + quotedRepo + ` --save-baseline-tests --test-cmd "git add secrets/prod.key"`,
+			},
+			{
+				name: "external cwd with explicit repo arg and inner git -C secrets",
+				cwd:  outsideDir,
+				cmd:  `stewardkit simplify-proof ` + quotedRepo + ` --save-baseline-tests --test-cmd "git -C secrets add prod.key"`,
+			},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       tc.cwd,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), opts)
+			if err != nil {
+				t.Fatalf("%s: unexpected error: %v", tc.name, err)
+			}
+			if dec.Decision != GuardDecisionDeny || dec.Rule != "blocked_staged_globs" {
+				t.Errorf("%s: got (%s, %s: %s), want (deny, blocked_staged_globs)", tc.name, dec.Decision, dec.Rule, dec.Reason)
+			}
+		}
+
+		// W5B-R2-2 negation + no-leak across sibling commands outside --test-cmd.
+		negRepo := t.TempDir()
+		negPkg := filepath.Join(negRepo, "pkg")
+		if err := os.MkdirAll(negPkg, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		negCfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatal(err)
+		}
+		negCfg.OrchestrationMode = "subagents"
+		negCfg.Git.BlockedStagedGlobs = []string{".env", "!pkg/.env"}
+		if _, err := config.WriteConfig(negRepo, negCfg, false); err != nil {
+			t.Fatal(err)
+		}
+
+		// Inside --test-cmd: git add .env resolves to <negRepo>/.env (blocked!).
+		decBlockEnv, err := EvaluateGuard(ctx, negRepo, mustJSON(t, GuardInput{
+			Cwd:       negPkg,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": `stewardkit simplify-proof --save-baseline-tests --test-cmd "git add .env"`},
+		}), opts)
+		if err != nil || decBlockEnv.Decision != GuardDecisionDeny || decBlockEnv.Rule != "blocked_staged_globs" {
+			t.Errorf("negated subdir --test-cmd git add .env = (%+v, %v), want deny/blocked_staged_globs", decBlockEnv, err)
+		}
+
+		// Trailing sibling outside --test-cmd: git add .env resolves to <negRepo>/pkg/.env (allowed by !pkg/.env!).
+		decSiblingOK, err := EvaluateGuard(ctx, negRepo, mustJSON(t, GuardInput{
+			Cwd:       negPkg,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": `stewardkit simplify-proof --save-baseline-tests --test-cmd "go test ./..." && git add .env`},
+		}), opts)
+		if err != nil || decSiblingOK.Decision != GuardDecisionAllow {
+			t.Errorf("trailing sibling && git add .env from pkg/ = (%+v, %v), want allow (no base leak)", decSiblingOK, err)
+		}
+	})
 }
 
 func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {

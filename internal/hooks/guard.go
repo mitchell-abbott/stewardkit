@@ -276,6 +276,8 @@ type parsedShellCmd struct {
 	gitConfigPairs []string
 	envVars        []string
 	rawArgs        []string
+	hasTestCmdBase bool
+	testCmdRepoArg string
 }
 
 type requiredAllowOnce struct {
@@ -1631,6 +1633,8 @@ type shellParseState struct {
 	expandedBytes      int
 	nestedPayloadBytes int
 	posixTestCmd       bool
+	hasTestCmdBase     bool
+	testCmdRepoArg     string
 	truncated          bool
 	truncateReason     string
 }
@@ -1711,6 +1715,10 @@ func (st *shellParseState) appendCmd(pc parsedShellCmd) {
 	if len(st.out) >= maxParsedShellCommands {
 		st.markTruncated("parsed shell command limit exceeded")
 		return
+	}
+	if st.hasTestCmdBase {
+		pc.hasTestCmdBase = true
+		pc.testCmdRepoArg = st.testCmdRepoArg
 	}
 	st.out = append(st.out, pc)
 }
@@ -1915,10 +1923,6 @@ func extractShellCommands(cmd string, depth int, dialect shellDialect, st *shell
 		return
 	}
 	parseShellCommandBody(cmd, depth, dialect, st)
-}
-
-func parseGuardShellCommands(cmdStr string) (cmds []parsedShellCmd, truncated bool, truncateReason string) {
-	return parseGuardShellCommandsWithPlatform(cmdStr, "")
 }
 
 func parseGuardShellCommandsWithPlatform(cmdStr, platform string) (cmds []parsedShellCmd, truncated bool, truncateReason string) {
@@ -2376,14 +2380,18 @@ var fishLongValueFlags = map[string]bool{
 
 func extractCmdSubshellPayload(args []string, st *shellParseState) (string, bool) {
 	for i := 0; i < len(args); i++ {
-		lower := strings.ToLower(args[i])
-		if lower == "/c" || lower == "/k" {
+		arg := args[i]
+		if len(arg) < 2 || arg[0] != '/' {
+			continue
+		}
+		if arg[1] != 'c' && arg[1] != 'C' && arg[1] != 'k' && arg[1] != 'K' {
+			continue
+		}
+		if len(arg) == 2 {
 			return joinNestedPayload(args[i+1:], st)
 		}
-		if (strings.HasPrefix(lower, "/c") || strings.HasPrefix(lower, "/k")) && len(args[i]) > 2 {
-			rest := append([]string{args[i][2:]}, args[i+1:]...)
-			return joinNestedPayload(rest, st)
-		}
+		rest := append([]string{arg[2:]}, args[i+1:]...)
+		return joinNestedPayload(rest, st)
 	}
 	return "", false
 }
@@ -3550,16 +3558,15 @@ func applyStewardkitFlagPair(res *parsedStewardkitCmd, key, val string) {
 	}
 }
 
-func applyStewardkitInlineFlag(res *parsedStewardkitCmd, tok, lower string) bool {
+func applyStewardkitInlineFlag(res *parsedStewardkitCmd, tok string) bool {
 	if !strings.HasPrefix(tok, "-") {
 		return false
 	}
-	eqIdx := strings.IndexByte(tok, '=')
-	if eqIdx <= 0 {
+	rawName, val, hasEq := strings.Cut(tok, "=")
+	if !hasEq || rawName == "" {
 		return false
 	}
-	name := lower[:eqIdx]
-	val := tok[eqIdx+1:]
+	name := strings.ToLower(rawName)
 	switch name {
 	case "--dry-run":
 		res.dryRun = parseStewardkitBoolFlagVal(val)
@@ -3572,7 +3579,7 @@ func applyStewardkitInlineFlag(res *parsedStewardkitCmd, tok, lower string) bool
 	case "--tests-doc", "--repo", "--test-cmd":
 		applyStewardkitFlagPair(res, name, val)
 	case "-c":
-		if tok[:eqIdx] == "-C" {
+		if rawName == "-C" {
 			applyStewardkitFlagPair(res, "-C", val)
 		}
 	}
@@ -3606,7 +3613,7 @@ func parseStewardkitCommand(args []string) parsedStewardkitCmd {
 			res.withSyncNits = true
 			continue
 		}
-		if applyStewardkitInlineFlag(&res, tok, lower) {
+		if applyStewardkitInlineFlag(&res, tok) {
 			continue
 		}
 		if subcmd == "check-tests" && (lower == "--test-roots" || lower == "--ignore-globs") {
@@ -3693,6 +3700,20 @@ func unwrapStewardkitTestCmds(args []string, depth int, dialect shellDialect, st
 	if sub != "simplify-proof" && sub != "sweep-prep" {
 		return
 	}
+	repoArg := parsed.repoFlag
+	if repoArg == "" && len(parsed.positionals) > 1 {
+		repoArg = parsed.positionals[1]
+	}
+	prevHasBase, prevRepoArg := st.hasTestCmdBase, st.testCmdRepoArg
+	if repoArg == "" && prevHasBase {
+		repoArg = prevRepoArg
+	}
+	st.hasTestCmdBase = true
+	st.testCmdRepoArg = repoArg
+	defer func() {
+		st.hasTestCmdBase = prevHasBase
+		st.testCmdRepoArg = prevRepoArg
+	}()
 	for _, rawCmd := range parsed.testCmds {
 		if st.truncated {
 			return
@@ -3780,37 +3801,27 @@ func extractRepoSpecialistDomain(relPath string, cfg *config.Config, caseInsensi
 	if prefix == "" {
 		return "", false
 	}
-	prefixSlash := prefix + "/"
-
-	cand := relPath
-	var rest string
-	if caseInsensitive {
-		if !strings.HasPrefix(strings.ToLower(cand), strings.ToLower(prefixSlash)) {
-			return "", false
-		}
-		rest = cand[len(prefixSlash):]
-	} else {
-		var ok bool
-		rest, ok = strings.CutPrefix(cand, prefixSlash)
-		if !ok {
-			return "", false
-		}
-	}
-	parts := strings.Split(rest, "/")
-	if len(parts) != 2 {
+	prefixSegs := strings.Split(prefix, "/")
+	candSegs := strings.Split(relPath, "/")
+	if len(candSegs) != len(prefixSegs)+2 {
 		return "", false
 	}
-	if caseInsensitive {
-		if !strings.EqualFold(parts[1], "SKILL.md") {
+	segEq := func(a, b string) bool {
+		if caseInsensitive {
+			return strings.EqualFold(a, b)
+		}
+		return a == b
+	}
+	for i, pseg := range prefixSegs {
+		if !segEq(candSegs[i], pseg) {
 			return "", false
 		}
-	} else if parts[1] != "SKILL.md" {
+	}
+	domain := candSegs[len(prefixSegs)]
+	if domain == "" || !segEq(candSegs[len(prefixSegs)+1], "SKILL.md") {
 		return "", false
 	}
-	if parts[0] == "" {
-		return "", false
-	}
-	return parts[0], true
+	return domain, true
 }
 
 type gitAddResolveKey struct {
@@ -3864,7 +3875,11 @@ func collectBlockedGitAddPaths(
 	seen map[gitAddResolveKey]bool,
 	resolvedBytes *int,
 ) (blocked []string, limitExceeded bool) {
-	gitBase, baseExceeded := resolveGitAddBaseDir(resolvedRoot, effectiveCwd, sc.gitWorkDirs, platform, resolvedBytes)
+	startBase := effectiveCwd
+	if sc.hasTestCmdBase {
+		startBase = resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, sc.testCmdRepoArg, platform)
+	}
+	gitBase, baseExceeded := resolveGitAddBaseDir(resolvedRoot, startBase, sc.gitWorkDirs, platform, resolvedBytes)
 	if baseExceeded {
 		return nil, true
 	}
@@ -4120,7 +4135,11 @@ func evaluatePreToolUse(
 			}
 			if repoWr {
 				hasRepoWriteCmd = true
-				baseDir := resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, repoArg, opts.Platform)
+				cmdCwd := effectiveCwd
+				if sc.hasTestCmdBase {
+					cmdCwd = resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, sc.testCmdRepoArg, opts.Platform)
+				}
+				baseDir := resolveStewardkitBaseDir(resolvedRoot, cmdCwd, repoArg, opts.Platform)
 				resolvedWritePaths, unresWrite, writeLim := resolvePreToolUseFileTargets(writeTargets, resolvedRoot, baseDir, opts.Platform)
 				if writeLim {
 					targetLimitExceeded = true

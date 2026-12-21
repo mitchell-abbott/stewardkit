@@ -1449,6 +1449,29 @@ func TestApplyScaffoldToTestsDoc(t *testing.T) {
 			}
 		}
 
+		// W5B-R2-4: plain non-glob ProtectedFiles entries are repo-root-anchored only
+		// (e.g., "tests.md" blocks "tests.md" without falsely blocking "docs/tests.md"),
+		// while explicit globs (e.g., "locked/*.md") still match.
+		rootAnchoredOpts := testparity.ScaffoldWriteOptions{
+			DryRun:         true,
+			ProtectedFiles: []string{"tests.md"},
+		}
+		if _, err := testparity.ApplyScaffoldToTestsDoc(repo, "tests.md", rep, rootAnchoredOpts); err == nil {
+			t.Error(`ProtectedFiles ["tests.md"] expected fail-closed error for "tests.md"`)
+		}
+		if res, err := testparity.ApplyScaffoldToTestsDoc(repo, "docs/tests.md", rep, rootAnchoredOpts); err != nil {
+			t.Errorf(`ProtectedFiles ["tests.md"] falsely blocked "docs/tests.md": %v`, err)
+		} else if !res.DryRun || res.Applied || res.AddedCount != 1 {
+			t.Errorf(`expected dry-run result (DryRun=true Applied=false AddedCount=1) for "docs/tests.md", got %+v`, res)
+		}
+		globOnlyOpts := testparity.ScaffoldWriteOptions{
+			DryRun:         true,
+			ProtectedFiles: []string{"locked/*.md"},
+		}
+		if _, err := testparity.ApplyScaffoldToTestsDoc(repo, "locked/spec.md", rep, globOnlyOpts); err == nil {
+			t.Error(`ProtectedFiles ["locked/*.md"] expected fail-closed error for "locked/spec.md"`)
+		}
+
 		// Tilde, trailing separators, and '.' segments refused with zero files/dirs created.
 		for _, badSyntax := range []string{
 			"~/outside/tests.md",
