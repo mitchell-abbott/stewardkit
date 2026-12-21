@@ -891,54 +891,36 @@ func TestRunCheckpointWorkflow(t *testing.T) {
 		// (a) Staged secret in Services/Api/main.go.
 		writeTestFile(t, filepath.Join(trackedSub, "main.go"), secretSrc)
 		runGitTest(t, mono, "add", "-f", "Services/Api/main.go")
-		repStaged, err := RunCheckpoint(ctx, subDir, CheckpointOptions{Message: "feat: staged leak", HomeDir: home})
-		if err != nil {
-			t.Fatalf("RunCheckpoint(icase staged): %v", err)
-		}
-		if repStaged.OK || repStaged.Action != "blocked" || findWorkflowCheck(t, repStaged.Checks, "secret_scan").Status != checks.StatusFail {
-			t.Errorf("icase staged secret = %+v, want blocked + secret_scan FAIL", repStaged)
-		}
+		repStaged := assertCheckpointBlockedBySecret(
+			t, ctx, subDir, mono, headBefore, "icase staged secret",
+			CheckpointOptions{Message: "feat: staged leak", HomeDir: home},
+		)
 		if len(repStaged.PrescreenFindings) == 0 || repStaged.PrescreenFindings[0].Path != "main.go" {
 			t.Errorf("icase staged secret finding path = %+v, want normalized main.go", repStaged.PrescreenFindings)
-		}
-		if gotHead := strings.TrimSpace(runGitTest(t, mono, "rev-parse", "HEAD")); gotHead != headBefore {
-			t.Errorf("icase staged secret unexpectedly committed: HEAD=%s want %s", gotHead, headBefore)
 		}
 
 		// (b) Working-tree --paths secret in Services/Api/main.go.
 		runGitTest(t, mono, "reset", "HEAD", "--", "Services/Api/main.go")
-		repWT, err := RunCheckpoint(ctx, subDir, CheckpointOptions{
-			Message: "feat: wt leak",
-			Paths:   []string{"main.go"},
-			HomeDir: home,
-		})
-		if err != nil {
-			t.Fatalf("RunCheckpoint(icase wt --paths): %v", err)
-		}
-		if repWT.OK || repWT.Action != "blocked" || findWorkflowCheck(t, repWT.Checks, "secret_scan").Status != checks.StatusFail {
-			t.Errorf("icase wt --paths secret = %+v, want blocked + secret_scan FAIL", repWT)
-		}
-		if gotHead := strings.TrimSpace(runGitTest(t, mono, "rev-parse", "HEAD")); gotHead != headBefore {
-			t.Errorf("icase wt secret unexpectedly committed: HEAD=%s want %s", gotHead, headBefore)
-		}
+		assertCheckpointBlockedBySecret(
+			t, ctx, subDir, mono, headBefore, "icase wt --paths secret",
+			CheckpointOptions{
+				Message: "feat: wt leak",
+				Paths:   []string{"main.go"},
+				HomeDir: home,
+			},
+		)
 
 		// (c) Untracked secret in Services/Api/untracked_leak.go.
 		writeTestFile(t, filepath.Join(trackedSub, "main.go"), cleanMain)
 		writeTestFile(t, filepath.Join(trackedSub, "untracked_leak.go"), secretSrc)
-		repUntracked, err := RunCheckpoint(ctx, subDir, CheckpointOptions{
-			Message: "feat: untracked leak",
-			Paths:   []string{"."},
-			HomeDir: home,
-		})
-		if err != nil {
-			t.Fatalf("RunCheckpoint(icase untracked): %v", err)
-		}
-		if repUntracked.OK || repUntracked.Action != "blocked" || findWorkflowCheck(t, repUntracked.Checks, "secret_scan").Status != checks.StatusFail {
-			t.Errorf("icase untracked secret = %+v, want blocked + secret_scan FAIL", repUntracked)
-		}
-		if gotHead := strings.TrimSpace(runGitTest(t, mono, "rev-parse", "HEAD")); gotHead != headBefore {
-			t.Errorf("icase untracked secret unexpectedly committed: HEAD=%s want %s", gotHead, headBefore)
-		}
+		assertCheckpointBlockedBySecret(
+			t, ctx, subDir, mono, headBefore, "icase untracked secret",
+			CheckpointOptions{
+				Message: "feat: untracked leak",
+				Paths:   []string{"."},
+				HomeDir: home,
+			},
+		)
 
 		// Part B: Case-sensitive monorepo with out-of-subpath staged secret in sibling other-service/leak.go.
 		csMono := filepath.Join(t.TempDir(), "mono-cs")
@@ -960,18 +942,12 @@ func TestRunCheckpointWorkflow(t *testing.T) {
 		writeTestFile(t, filepath.Join(csMono, "other-service", "leak.go"), secretSrc)
 		runGitTest(t, csMono, "add", "services/api/ok.go", "other-service/leak.go")
 
-		csRep, err := RunCheckpoint(ctx, csSub, CheckpointOptions{Message: "feat: sibling leak", HomeDir: csHome})
-		if err != nil {
-			t.Fatalf("RunCheckpoint(out-of-subpath staged secret): %v", err)
-		}
-		if csRep.OK || csRep.Action != "blocked" || findWorkflowCheck(t, csRep.Checks, "secret_scan").Status != checks.StatusFail {
-			t.Errorf("out-of-subpath staged secret = %+v, want blocked + secret_scan FAIL", csRep)
-		}
+		csRep := assertCheckpointBlockedBySecret(
+			t, ctx, csSub, csMono, csHeadBefore, "out-of-subpath staged secret",
+			CheckpointOptions{Message: "feat: sibling leak", HomeDir: csHome},
+		)
 		if len(csRep.PrescreenFindings) == 0 || csRep.PrescreenFindings[0].Path != "other-service/leak.go" {
 			t.Errorf("out-of-subpath finding = %+v, want other-service/leak.go", csRep.PrescreenFindings)
-		}
-		if gotHead := strings.TrimSpace(runGitTest(t, csMono, "rev-parse", "HEAD")); gotHead != csHeadBefore {
-			t.Errorf("out-of-subpath staged secret unexpectedly committed: HEAD=%s want %s", gotHead, csHeadBefore)
 		}
 	})
 
@@ -1010,21 +986,15 @@ func TestRunCheckpointWorkflow(t *testing.T) {
 		writeTestFile(t, nlPath, secretSrc)
 
 		for _, dryRun := range []bool{true, false} {
-			rep, err := RunCheckpoint(ctx, repo, CheckpointOptions{
-				Message: "feat: sneaky filenames",
-				Paths:   []string{"."},
-				DryRun:  dryRun,
-				HomeDir: home,
-			})
-			if err != nil {
-				t.Fatalf("RunCheckpoint(dryRun=%v, control-char filenames): %v", dryRun, err)
-			}
-			if rep.OK || rep.Action != "blocked" || findWorkflowCheck(t, rep.Checks, "secret_scan").Status != checks.StatusFail {
-				t.Errorf("RunCheckpoint(dryRun=%v) = %+v, want blocked + secret_scan FAIL", dryRun, rep)
-			}
-			if gotHead := strings.TrimSpace(runGitTest(t, repo, "rev-parse", "HEAD")); gotHead != headBefore {
-				t.Errorf("RunCheckpoint(dryRun=%v) committed despite secret: HEAD=%s want %s", dryRun, gotHead, headBefore)
-			}
+			assertCheckpointBlockedBySecret(
+				t, ctx, repo, repo, headBefore, fmt.Sprintf("dryRun=%v control-char filenames", dryRun),
+				CheckpointOptions{
+					Message: "feat: sneaky filenames",
+					Paths:   []string{"."},
+					DryRun:  dryRun,
+					HomeDir: home,
+				},
+			)
 			// Neither untracked file may have been staged (pre-stage secret_scan must block before git add).
 			stOut := runGitTest(t, repo, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall")
 			if !strings.Contains(stOut, "?? \tsecret.go\x00") || !strings.Contains(stOut, "?? src/x\nGIT binary patch\ny.go\x00") {
@@ -1032,6 +1002,26 @@ func TestRunCheckpointWorkflow(t *testing.T) {
 			}
 		}
 	})
+}
+
+func assertCheckpointBlockedBySecret(
+	t *testing.T,
+	ctx context.Context,
+	repoDir, gitRoot, headBefore, label string,
+	opts CheckpointOptions,
+) CheckpointReport {
+	t.Helper()
+	rep, err := RunCheckpoint(ctx, repoDir, opts)
+	if err != nil {
+		t.Fatalf("RunCheckpoint(%s): %v", label, err)
+	}
+	if rep.OK || rep.Action != "blocked" || findWorkflowCheck(t, rep.Checks, "secret_scan").Status != checks.StatusFail {
+		t.Errorf("%s = %+v, want blocked + secret_scan FAIL", label, rep)
+	}
+	if gotHead := strings.TrimSpace(runGitTest(t, gitRoot, "rev-parse", "HEAD")); gotHead != headBefore {
+		t.Errorf("%s unexpectedly committed: HEAD=%s want %s", label, gotHead, headBefore)
+	}
+	return rep
 }
 
 func TestRunDeliverWorkflow(t *testing.T) {

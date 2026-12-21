@@ -15,7 +15,12 @@ import (
 )
 
 const (
-	allowOnceFileName = "allow_once.json"
+	allowOnceFileName      = "allow_once.json"
+	allowOnceLockFileName  = "allow_once.lock"
+	allowOnceLockTimeout   = 2 * time.Second
+	allowOnceLockStaleAge  = 15 * time.Second
+	allowOnceLockSleepBase = 2 * time.Millisecond
+	allowOnceLockSleepMax  = 25 * time.Millisecond
 
 	// Valid single-use escape-hatch action identifiers.
 	AllowActionLeadEdit      = "lead-edit"
@@ -61,6 +66,7 @@ type AllowOnceToken struct {
 	ExpiresAt        string `json:"expires_at"`
 	ConsumedAt       string `json:"consumed_at,omitempty"`
 	ConsumedCallHash string `json:"consumed_call_hash,omitempty"`
+	ConsumedAction   string `json:"consumed_action,omitempty"`
 }
 
 // RedactedCopy returns a non-mutating copy of AllowOnceToken with
@@ -77,6 +83,7 @@ func (t *AllowOnceToken) RedactedCopy() AllowOnceToken {
 		ExpiresAt:        prescreens.RedactSecretsInText(t.ExpiresAt),
 		ConsumedAt:       prescreens.RedactSecretsInText(t.ConsumedAt),
 		ConsumedCallHash: prescreens.RedactSecretsInText(t.ConsumedCallHash),
+		ConsumedAction:   prescreens.RedactSecretsInText(t.ConsumedAction),
 	}
 }
 
@@ -214,6 +221,19 @@ func GrantAllowOnce(ctx context.Context, repoRoot string, opts AllowOnceOptions)
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+
+	sweepsRoot, sweepsAbs, err := ensureSweepsStore(loc)
+	if err != nil {
+		return nil, err
+	}
+	defer sweepsRoot.Close()
+
+	unlock, err := acquireAllowOnceLock(ctx, sweepsRoot, sweepsAbs, nowFn)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	now := nowFn().UTC()
 	tok := &AllowOnceToken{
 		SchemaVersion: CurrentSchemaVersion,
@@ -287,63 +307,31 @@ func ConsumeAllowOnce(ctx context.Context, repoRoot string, action string, opts 
 	}
 	defer sweepsRoot.Close()
 
-	fullPath := filepath.Join(sweepsAbs, allowOnceFileName)
-	rawText, readErr := fsutil.ReadRegularUTF8InOpenRoot(sweepsRoot, allowOnceFileName, fullPath, maxReceiptBytes)
-	if readErr != nil {
-		if errors.Is(readErr, os.ErrNotExist) {
-			return &AllowOnceResult{
-				OK:        true,
-				Mode:      cfg.Mode,
-				Consumed:  false,
-				TokenPath: fullPath,
-			}, nil
-		}
-		return nil, wrapReceiptError(
-			readErr,
-			"unable to read allow-once token %s: %s",
-			prescreens.RedactSecretsInText(fullPath),
-			prescreens.RedactSecretsInText(readErr.Error()),
-		)
-	}
-
-	var tok AllowOnceToken
-	if jerr := json.Unmarshal([]byte(rawText), &tok); jerr != nil {
-		return nil, wrapReceiptError(
-			jerr,
-			"corrupt allow-once token JSON at %s: %s",
-			prescreens.RedactSecretsInText(fullPath),
-			prescreens.RedactSecretsInText(jerr.Error()),
-		)
-	}
-	if tok.SchemaVersion != CurrentSchemaVersion {
-		return nil, newReceiptError(
-			"unsupported allow-once token schema_version %d at %s",
-			tok.SchemaVersion,
-			prescreens.RedactSecretsInText(fullPath),
-		)
-	}
-	if !validAllowActionSet[tok.Action] {
-		return nil, newReceiptError(
-			"corrupt allow-once token action %q at %s",
-			prescreens.RedactSecretsInText(tok.Action),
-			prescreens.RedactSecretsInText(fullPath),
-		)
-	}
-
-	expiresAt, perr := time.Parse(time.RFC3339, strings.TrimSpace(tok.ExpiresAt))
-	if perr != nil {
-		return nil, wrapReceiptError(
-			perr,
-			"corrupt allow-once token expires_at %q at %s",
-			prescreens.RedactSecretsInText(tok.ExpiresAt),
-			prescreens.RedactSecretsInText(fullPath),
-		)
-	}
-
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+
+	unlock, err := acquireAllowOnceLock(ctx, sweepsRoot, sweepsAbs, nowFn)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	fullPath := filepath.Join(sweepsAbs, allowOnceFileName)
+	tok, expiresAt, found, err := readAndValidateAllowOnceToken(sweepsRoot, fullPath)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return &AllowOnceResult{
+			OK:        true,
+			Mode:      cfg.Mode,
+			Consumed:  false,
+			TokenPath: fullPath,
+		}, nil
+	}
+
 	now := nowFn().UTC()
 	if !now.Before(expiresAt) {
 		if _, rmErr := removeRegularFileInOpenRoot(sweepsRoot, allowOnceFileName, fullPath, "expired allow-once token"); rmErr != nil {
@@ -359,10 +347,175 @@ func ConsumeAllowOnce(ctx context.Context, repoRoot string, action string, opts 
 
 	cleanFP := strings.TrimSpace(opts.CallFingerprint)
 	consumedHash := strings.TrimSpace(tok.ConsumedCallHash)
-	if consumedHash != "" || strings.TrimSpace(tok.ConsumedAt) != "" {
-		return consumeAlreadyMarkedAllowOnce(sweepsRoot, fullPath, cfg.Mode, cleanAction, cleanFP, consumedHash, now, &tok)
+	if consumedHash != "" || strings.TrimSpace(tok.ConsumedAt) != "" || strings.TrimSpace(tok.ConsumedAction) != "" {
+		return consumeAlreadyMarkedAllowOnce(sweepsRoot, fullPath, cfg.Mode, cleanAction, cleanFP, consumedHash, now, tok)
 	}
-	return consumeFreshAllowOnce(loc, sweepsRoot, fullPath, cfg.Mode, cleanAction, cleanFP, now, &tok)
+	return consumeFreshAllowOnce(loc, sweepsRoot, fullPath, cfg.Mode, cleanAction, cleanFP, now, tok)
+}
+
+func ensureSweepsStore(loc storeLocation) (*os.Root, string, error) {
+	resolvedBase, err := fsutil.ValidateDirPathNoSymlinkLeaf(loc.stateBase)
+	if err != nil {
+		return nil, "", wrapReceiptError(
+			err,
+			"invalid receipt state directory %q: %s",
+			prescreens.RedactSecretsInText(loc.stateBase),
+			prescreens.RedactSecretsInText(err.Error()),
+		)
+	}
+	sweepsRoot, sweepsAbs, err := fsutil.EnsureVerifiedSegmentsInRoot(
+		resolvedBase,
+		[]string{"stewardkit", "repos", loc.repoID, "sweeps"},
+		receiptStoreDirPerm,
+	)
+	if err != nil {
+		return nil, "", wrapReceiptError(
+			err,
+			"unable to prepare sweep receipt store: %s",
+			prescreens.RedactSecretsInText(err.Error()),
+		)
+	}
+	return sweepsRoot, sweepsAbs, nil
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	if ctx == nil {
+		<-timer.C
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func acquireAllowOnceLock(
+	ctx context.Context,
+	sweepsRoot *os.Root,
+	sweepsAbs string,
+	nowFn func() time.Time,
+) (func(), error) {
+	lockFullPath := filepath.Join(sweepsAbs, allowOnceLockFileName)
+	deadline := time.Now().Add(allowOnceLockTimeout)
+	sleep := allowOnceLockSleepBase
+	reapedStale := false
+
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		f, err := sweepsRoot.OpenFile(allowOnceLockFileName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, receiptStoreFilePerm)
+		if err == nil {
+			// Close handle immediately so Windows never hits ERROR_SHARING_VIOLATION on unlock.
+			_ = f.Close()
+			return func() {
+				_, _ = removeRegularFileInOpenRoot(sweepsRoot, allowOnceLockFileName, lockFullPath, "allow-once lock")
+			}, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, wrapReceiptError(
+				err,
+				"unable to acquire allow-once lock %s: %s",
+				prescreens.RedactSecretsInText(lockFullPath),
+				prescreens.RedactSecretsInText(err.Error()),
+			)
+		}
+
+		info, lerr := sweepsRoot.Lstat(allowOnceLockFileName)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return nil, wrapReceiptError(
+				lerr,
+				"unable to inspect allow-once lock %s: %s",
+				prescreens.RedactSecretsInText(lockFullPath),
+				prescreens.RedactSecretsInText(lerr.Error()),
+			)
+		}
+		if fsutil.IsInfoSymlinkOrJunction(info) || !info.Mode().IsRegular() {
+			return nil, newReceiptError(
+				"refusing non-regular or symlinked allow-once lock at %s",
+				prescreens.RedactSecretsInText(lockFullPath),
+			)
+		}
+		if !reapedStale && nowFn().Sub(info.ModTime()) > allowOnceLockStaleAge {
+			reapedStale = true
+			if _, rmErr := removeRegularFileInOpenRoot(sweepsRoot, allowOnceLockFileName, lockFullPath, "stale allow-once lock"); rmErr != nil {
+				return nil, rmErr
+			}
+			continue
+		}
+		if !time.Now().Before(deadline) {
+			return nil, newReceiptError(
+				"timed out waiting for allow-once lock %s",
+				prescreens.RedactSecretsInText(lockFullPath),
+			)
+		}
+		if serr := sleepWithContext(ctx, sleep); serr != nil {
+			return nil, serr
+		}
+		sleep += allowOnceLockSleepBase
+		if sleep > allowOnceLockSleepMax {
+			sleep = allowOnceLockSleepMax
+		}
+	}
+}
+
+func readAndValidateAllowOnceToken(sweepsRoot *os.Root, fullPath string) (*AllowOnceToken, time.Time, bool, error) {
+	rawText, readErr := fsutil.ReadRegularUTF8InOpenRoot(sweepsRoot, allowOnceFileName, fullPath, maxReceiptBytes)
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
+			return nil, time.Time{}, false, nil
+		}
+		return nil, time.Time{}, false, wrapReceiptError(
+			readErr,
+			"unable to read allow-once token %s: %s",
+			prescreens.RedactSecretsInText(fullPath),
+			prescreens.RedactSecretsInText(readErr.Error()),
+		)
+	}
+
+	var tok AllowOnceToken
+	if jerr := json.Unmarshal([]byte(rawText), &tok); jerr != nil {
+		return nil, time.Time{}, false, wrapReceiptError(
+			jerr,
+			"corrupt allow-once token JSON at %s: %s",
+			prescreens.RedactSecretsInText(fullPath),
+			prescreens.RedactSecretsInText(jerr.Error()),
+		)
+	}
+	if tok.SchemaVersion != CurrentSchemaVersion {
+		return nil, time.Time{}, false, newReceiptError(
+			"unsupported allow-once token schema_version %d at %s",
+			tok.SchemaVersion,
+			prescreens.RedactSecretsInText(fullPath),
+		)
+	}
+	if !validAllowActionSet[tok.Action] {
+		return nil, time.Time{}, false, newReceiptError(
+			"corrupt allow-once token action %q at %s",
+			prescreens.RedactSecretsInText(tok.Action),
+			prescreens.RedactSecretsInText(fullPath),
+		)
+	}
+
+	expiresAt, perr := time.Parse(time.RFC3339, strings.TrimSpace(tok.ExpiresAt))
+	if perr != nil {
+		return nil, time.Time{}, false, wrapReceiptError(
+			perr,
+			"corrupt allow-once token expires_at %q at %s",
+			prescreens.RedactSecretsInText(tok.ExpiresAt),
+			prescreens.RedactSecretsInText(fullPath),
+		)
+	}
+	return &tok, expiresAt, true, nil
 }
 
 func parseAllowOnceConsumedAt(raw string) (time.Time, bool) {
@@ -371,9 +524,6 @@ func parseAllowOnceConsumedAt(raw string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	if ts, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
-		return ts, true
-	}
-	if ts, err := time.Parse(time.RFC3339, trimmed); err == nil {
 		return ts, true
 	}
 	return time.Time{}, false
@@ -386,7 +536,9 @@ func consumeAlreadyMarkedAllowOnce(
 	tok *AllowOnceToken,
 ) (*AllowOnceResult, error) {
 	consumedAt, ok := parseAllowOnceConsumedAt(tok.ConsumedAt)
-	actionMatch := tok.Action == AllowActionAll || tok.Action == cleanAction
+	consumedAction := strings.TrimSpace(tok.ConsumedAction)
+	actionMatch := (tok.Action == AllowActionAll || tok.Action == cleanAction) &&
+		consumedAction != "" && consumedAction == cleanAction
 	withinGrace := ok && !now.Before(consumedAt) && now.Sub(consumedAt) <= allowOnceDuplicateHookGrace
 	fpMatch := cleanFP != "" && consumedHash != "" && cleanFP == consumedHash
 	if actionMatch && withinGrace && fpMatch {
@@ -447,6 +599,7 @@ func consumeFreshAllowOnce(
 	}
 	tok.ConsumedAt = now.Format(time.RFC3339Nano)
 	tok.ConsumedCallHash = cleanFP
+	tok.ConsumedAction = cleanAction
 	if _, werr := writeJSONToStore(loc, allowOnceFileName, "allow-once token", tok); werr != nil {
 		return nil, werr
 	}

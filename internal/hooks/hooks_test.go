@@ -887,6 +887,101 @@ func TestHooksCompactReminderAndHarnessInstall(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("PRE130C_R1_4_UniformDotGitTargetRefusal", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		dotGitDir := filepath.Join(repo, ".git")
+
+		assertNoFile := func(rel string) {
+			t.Helper()
+			if _, err := os.Stat(filepath.Join(dotGitDir, filepath.FromSlash(rel))); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("unexpected artifact inside .git/%s (stat err=%v)", rel, err)
+			}
+		}
+
+		// 1. --user --home <repo>/.git (no --settings) refused for both JSON (claude) and script (cline) harnesses.
+		for _, h := range []string{"claude", "cline"} {
+			if _, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{
+				Harness:   h,
+				UserLevel: true,
+				HomeDir:   dotGitDir,
+				Env:       env,
+			}); err == nil || !strings.Contains(err.Error(), ".git") {
+				t.Errorf("InstallHarnessHooks(--user --home .git, harness=%s) err = %v, want .git refusal", h, err)
+			}
+			if _, err := CheckHarnessHooks(ctx, repo, HarnessHookOptions{
+				Harness:   h,
+				UserLevel: true,
+				HomeDir:   dotGitDir,
+				Env:       env,
+			}); err == nil || !strings.Contains(err.Error(), ".git") {
+				t.Errorf("CheckHarnessHooks(--user --home .git, harness=%s) err = %v, want .git refusal", h, err)
+			}
+		}
+		assertNoFile(".claude/settings.json")
+		assertNoFile("Documents/Cline/Hooks/PreToolUse")
+		assertNoFile(".cline/hooks/PreToolUse")
+
+		// 2. --user --harness hermes with HERMES_HOME=<repo>/.git refused.
+		hermesEnv := make(map[string]string, len(env)+1)
+		for k, v := range env {
+			hermesEnv[k] = v
+		}
+		hermesEnv["HERMES_HOME"] = dotGitDir
+		if _, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{
+			Harness:   "hermes",
+			UserLevel: true,
+			HomeDir:   home,
+			Env:       hermesEnv,
+		}); err == nil || !strings.Contains(err.Error(), ".git") {
+			t.Errorf("InstallHarnessHooks(hermes HERMES_HOME=.git) err = %v, want .git refusal", err)
+		}
+		if _, err := CheckHarnessHooks(ctx, repo, HarnessHookOptions{
+			Harness:   "hermes",
+			UserLevel: true,
+			HomeDir:   home,
+			Env:       hermesEnv,
+		}); err == nil || !strings.Contains(err.Error(), ".git") {
+			t.Errorf("CheckHarnessHooks(hermes HERMES_HOME=.git) err = %v, want .git refusal", err)
+		}
+		assertNoFile("config.yaml")
+
+		// 3. repoRoot = <repo>/.git refused.
+		if _, err := InstallHarnessHooks(ctx, dotGitDir, HarnessHookOptions{
+			Harness: "claude",
+			HomeDir: home,
+			Env:     env,
+		}); err == nil || !strings.Contains(err.Error(), ".git") {
+			t.Errorf("InstallHarnessHooks(repoRoot=.git) err = %v, want .git refusal", err)
+		}
+		assertNoFile(".claude/settings.json")
+
+		// 4. --user with symlinked ~/.claude -> <repo>/.git refused on Unix.
+		if runtime.GOOS != "windows" {
+			symHome := t.TempDir()
+			if err := os.Symlink(dotGitDir, filepath.Join(symHome, ".claude")); err != nil {
+				t.Fatalf("symlink ~/.claude -> .git: %v", err)
+			}
+			if _, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{
+				Harness:   "claude",
+				UserLevel: true,
+				HomeDir:   symHome,
+				Env:       env,
+			}); err == nil || !strings.Contains(err.Error(), ".git") {
+				t.Errorf("InstallHarnessHooks(--user symlinked ~/.claude -> .git) err = %v, want .git refusal", err)
+			}
+			if _, err := CheckHarnessHooks(ctx, repo, HarnessHookOptions{
+				Harness:   "claude",
+				UserLevel: true,
+				HomeDir:   symHome,
+				Env:       env,
+			}); err == nil || !strings.Contains(err.Error(), ".git") {
+				t.Errorf("CheckHarnessHooks(--user symlinked ~/.claude -> .git) err = %v, want .git refusal", err)
+			}
+			assertNoFile("settings.json")
+		}
+	})
 }
 
 func TestHooksJSONMarshalingRedactionAndNoEscape(t *testing.T) {

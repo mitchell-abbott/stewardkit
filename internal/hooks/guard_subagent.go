@@ -580,7 +580,7 @@ func validateSingleSubagentPrompt(
 
 func checkPreToolUseSubagentSpawn(
 	ctx context.Context,
-	resolvedRoot string,
+	resolvedRoot, effectiveCwd string,
 	cfg *config.Config,
 	event string,
 	input GuardInput,
@@ -615,7 +615,7 @@ func checkPreToolUseSubagentSpawn(
 	if resolvedRoot != "" {
 		allowOpts := sweepreceipt.AllowOnceOptions{
 			HomeDir:         opts.HomeDir,
-			CallFingerprint: computeGuardCallFingerprint(input, sweepreceipt.AllowActionAll),
+			CallFingerprint: computeGuardCallFingerprint(input, effectiveCwd, sweepreceipt.AllowActionAll),
 			Config:          cfg,
 			Env:             opts.Env,
 			Platform:        opts.Platform,

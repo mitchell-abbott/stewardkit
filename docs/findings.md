@@ -22,6 +22,15 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-SEC-2` | Keep | Bar #3 (Medium) | Closed | delivery/checkpoint.go ScanDiffSecretsWithOptions core.ignorecase=true monorepo parity and full-index staged secret scanning for out-of-subpath staged files. |
 | `PRE130C-SEC-3` | Keep | Bar #3 (Low) | Closed | delivery/checkpoint.go Git C-quoting in formatSyntheticAddedDiff preventing \t/\n/binary-marker diff-header injection. |
 | `PRE130C-DOGFOOD-1` | Keep | Bar #1 (Medium) | Closed | internal/sweepreceipt/allow_once.go, internal/hooks/guard.go — Bound consumed allow-once tokens to a canonical SHA-256 CallFingerprint with a short duplicate-hook grace window so concurrent user-level and repo-level harness hooks firing on the exact same PreToolUse tool call succeed cleanly while immediately purging and denying any distinct call, wrong action, or expired/clock-skewed reuse. |
+| `PRE130C-R1-1` | Keep | Bar #3 (High) | Closed | internal/sweepreceipt/allow_once.go — os.Root-contained allow_once.lock serialization + ConsumedAction pinning closing concurrent single-use TOCTOU and --action all cross-action replay. |
+| `PRE130C-R1-2` | Keep | Bar #3 (Medium) | Closed | internal/hooks/{guard,guard_subagent}.go — included Cwd and EffectiveCwd in computeGuardCallFingerprint closing cross-directory relative-path replay. |
+| `PRE130C-R1-3` | Keep | Bar #3 (High) | Closed | internal/hooks/guard.go — AST-scoped bounded pathEnv tracking isolating subshells/functions/branches, propagating caller env into parseNestedPayloads, resolving --test-cmd hops before classifyStewardkitCommand, and preserving subdir on env-only nested hops. |
+| `PRE130C-R1-4` | Keep | Bar #3 (High) | Closed | internal/hooks/harness_install.go — uniform targetContainsDotGit check across all resolveHarnessTarget paths (--settings, --home, HERMES_HOME, repoRoot, dotfiles symlinks). |
+| `PRE130C-R1-5` | Keep | Bar #3 (Medium) | Closed | internal/hooks/git_run.go — branchNamesEqual(..., caseInsensitive) in checkPreCommitDefaultBranch and checkPrePushDefaultBranch for core.ignorecase=true. |
+| `PRE130C-R1-6` | Keep | Bar #1/#3 (High) | Closed | internal/hooks/guard.go — expanded tildeHome byte charging (guardPathChargeBytes + incremental resolveGitAddBaseDir budget on POSIX and simulated Windows). |
+| `PRE130C-R1-7` | Keep | Bar #1 (Medium) | Closed | internal/hooks/guard.go — bounded filterStewardkitPathEnvVars eliminating quadratic hop env rescanning. |
+| `PRE130C-R1-8` | Keep | Tier 2 Simplification (Low) | Closed | internal/sweepreceipt/receipt_test.go — table-driven consolidation of duplicate deny-and-purge blocks (SIMP-1). |
+| `PRE130C-R1-9` | Keep | Tier 2 Simplification (Low) | Closed | internal/delivery/workflow_test.go — extracted assertCheckpointBlockedBySecret helper (SIMP-2). |
 
 ## Completed Branches
 

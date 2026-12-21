@@ -10,6 +10,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
@@ -425,6 +426,87 @@ func TestHooksGitRunHardeningRegressions(t *testing.T) {
 		}
 		if c := findHookCheck(t, resValid.Checks, "fix_verify_receipt"); c.Status != checks.StatusPass {
 			t.Errorf("valid fix_verify_receipt = %+v, want PASS", c)
+		}
+	})
+
+	t.Run("PRE130C_R1_5_IgnorecaseDefaultBranchPreCommitAndPrePush", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		runGit := func(args ...string) string {
+			t.Helper()
+			res, err := gitutil.RunGit(ctx, repo, args...)
+			if err != nil {
+				t.Fatalf("git %v: %v (stderr: %s)", args, err, res.Stderr)
+			}
+			return strings.TrimSpace(res.Stdout)
+		}
+
+		// Enable core.ignorecase=true and rename default branch main -> MAIN (2-step for case-insensitive FS)
+		// while config has default_branch = "main".
+		runGit("config", "core.ignorecase", "true")
+		runGit("branch", "-m", "main", "main_tmp")
+		runGit("branch", "-m", "main_tmp", "MAIN")
+		headSHA := runGit("rev-parse", "HEAD")
+
+		// 1. pre-commit on MAIN must block default_branch under core.ignorecase=true.
+		if err := os.WriteFile(filepath.Join(repo, "ok.go"), []byte("package app\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "ok.go")
+		pcRes, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("RunGitHook(pre-commit on MAIN): %v", err)
+		}
+		if pcRes.OK || !pcRes.Blocked {
+			t.Errorf("pre-commit on MAIN (core.ignorecase=true) = %+v, want blocked", pcRes)
+		}
+		if c := findHookCheck(t, pcRes.Checks, "default_branch"); c.Status != checks.StatusFail {
+			t.Errorf("pre-commit default_branch on MAIN = %+v, want FAIL", c)
+		}
+
+		// 2. pre-push targeting refs/heads/MAIN must block default_branch_push under core.ignorecase=true.
+		zeroOID := strings.Repeat("0", 40)
+		pushMainStdin := strings.NewReader("refs/heads/MAIN " + headSHA + " refs/heads/MAIN " + zeroOID + "\n")
+		ppMainRes, err := RunGitHook(ctx, repo, "pre-push", nil, pushMainStdin, GitHookOptions{
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("RunGitHook(pre-push to MAIN): %v", err)
+		}
+		if ppMainRes.OK || !ppMainRes.Blocked {
+			t.Errorf("pre-push to refs/heads/MAIN (core.ignorecase=true) = %+v, want blocked", ppMainRes)
+		}
+		if c := findHookCheck(t, ppMainRes.Checks, "default_branch_push"); c.Status != checks.StatusFail {
+			t.Errorf("pre-push default_branch_push to MAIN = %+v, want FAIL", c)
+		}
+
+		// 3. Switching to a feature branch feat/ok passes default_branch on pre-commit and default_branch_push on pre-push.
+		runGit("checkout", "-b", "feat/ok")
+		pcFeatRes, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("RunGitHook(pre-commit on feat/ok): %v", err)
+		}
+		if c := findHookCheck(t, pcFeatRes.Checks, "default_branch"); c.Status != checks.StatusPass {
+			t.Errorf("pre-commit default_branch on feat/ok = %+v, want PASS", c)
+		}
+
+		pushFeatStdin := strings.NewReader("refs/heads/feat/ok " + headSHA + " refs/heads/feat/ok " + zeroOID + "\n")
+		ppFeatRes, err := RunGitHook(ctx, repo, "pre-push", nil, pushFeatStdin, GitHookOptions{
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("RunGitHook(pre-push to feat/ok): %v", err)
+		}
+		if c := findHookCheck(t, ppFeatRes.Checks, "default_branch_push"); c.Status != checks.StatusPass {
+			t.Errorf("pre-push default_branch_push to feat/ok = %+v, want PASS", c)
 		}
 	})
 }

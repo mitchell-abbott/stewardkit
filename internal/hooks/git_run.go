@@ -449,7 +449,7 @@ func summarizeHookChecks(hookName string, list []checks.CheckResult) (blocked bo
 	return false, fmt.Sprintf("%s passed (%d checks)", hookName, len(list))
 }
 
-func checkPreCommitDefaultBranch(ctx context.Context, gitTop, effectiveBase string, allowDefaultBranch, isInitialRepoCommit bool) checks.CheckResult {
+func checkPreCommitDefaultBranch(ctx context.Context, gitTop, effectiveBase string, caseInsensitive, allowDefaultBranch, isInitialRepoCommit bool) checks.CheckResult {
 	if isInitialRepoCommit {
 		return checks.CheckResult{
 			Name:   "default_branch",
@@ -458,7 +458,7 @@ func checkPreCommitDefaultBranch(ctx context.Context, gitTop, effectiveBase stri
 		}
 	}
 	branch := currentBranchOrUnborn(ctx, gitTop)
-	if branch != "" && branch != "HEAD" && branch == effectiveBase {
+	if branch != "" && branch != "HEAD" && branchNamesEqual(branch, effectiveBase, caseInsensitive) {
 		if allowDefaultBranch {
 			return checks.CheckResult{
 				Name:   "default_branch",
@@ -704,7 +704,7 @@ func runPreCommitHook(
 	stagedACMR, stagedAll := parseStagedNameStatusZ(stagedRes.Stdout)
 
 	results := make([]checks.CheckResult, 0, 7)
-	results = append(results, checkPreCommitDefaultBranch(ctx, gitTop, defaultBranch, allowDefaultBranch, isInitialRepoCommit))
+	results = append(results, checkPreCommitDefaultBranch(ctx, gitTop, defaultBranch, caseInsensitive, allowDefaultBranch, isInitialRepoCommit))
 	results = append(results, checkPreCommitBlockedGlobs(stagedACMR, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, cfg))
 	results = append(results, checkPreCommitProtectedFiles(stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, allowProtected, isInitialRepoCommit, opts.Platform, cfg))
 	results = append(results, checkPreCommitSecretScan(ctx, gitTop, repoSubpath, caseInsensitive))
@@ -906,11 +906,11 @@ func checkPrePushNoForcePush(ctx context.Context, gitTop string, updates []prePu
 	}
 }
 
-func checkPrePushDefaultBranch(cfg *config.Config, effectiveBase string, allowDefaultBranch bool, updates []prePushUpdate) checks.CheckResult {
+func checkPrePushDefaultBranch(cfg *config.Config, effectiveBase string, caseInsensitive, allowDefaultBranch bool, updates []prePushUpdate) checks.CheckResult {
 	defaultBranchRef := "refs/heads/" + effectiveBase
 	pushesDefault := false
 	for _, u := range updates {
-		if u.RemoteRef == defaultBranchRef {
+		if branchNamesEqual(u.RemoteRef, defaultBranchRef, caseInsensitive) {
 			pushesDefault = true
 			break
 		}
@@ -1154,7 +1154,7 @@ func runPrePushHook(
 
 	results := make([]checks.CheckResult, 0, 5)
 	results = append(results, checkPrePushNoForcePush(ctx, gitTop, updates))
-	results = append(results, checkPrePushDefaultBranch(cfg, defaultBranch, allowDefaultBranch, updates))
+	results = append(results, checkPrePushDefaultBranch(cfg, defaultBranch, caseInsensitive, allowDefaultBranch, updates))
 	results = append(results, checkPrePushSweepReceipt(ctx, resolvedRepo, gitTop, repoSubpath, cfg, diffBase, normalizedBase, explicitBaseSet, caseInsensitive, hasHead, updates, opts))
 	results = append(results, barCheck)
 	results = append(results, runTestsParityHookCheck(resolvedRepo, cfg))

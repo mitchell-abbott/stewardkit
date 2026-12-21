@@ -122,6 +122,17 @@ var (
 		"-":         true,
 	}
 
+	// currentShellWrapperBins are prefix keywords/builtins that execute their
+	// target inside the current shell environment rather than spawning a child
+	// process (unlike env/sudo/nice/nohup/timeout/exec/-).
+	currentShellWrapperBins = map[string]bool{
+		"command":   true,
+		"builtin":   true,
+		"time":      true,
+		"noglob":    true,
+		"nocorrect": true,
+	}
+
 	fishCombinatorBins = map[string]bool{
 		"and": true,
 		"or":  true,
@@ -289,7 +300,7 @@ type parsedGitCmd struct {
 
 type testCmdRepoHop struct {
 	repoArg string
-	envVars []string
+	pathEnv map[string]string
 }
 
 type parsedShellCmd struct {
@@ -300,6 +311,7 @@ type parsedShellCmd struct {
 	gitConfigPairs  []string
 	envVars         []string
 	rawArgs         []string
+	scopedPathEnv   map[string]string
 	testCmdRepoArgs []testCmdRepoHop
 }
 
@@ -1958,6 +1970,92 @@ func mergeStringSlices(a, b []string) []string {
 	return append(out, b...)
 }
 
+func filterStewardkitPathEnvVars(envVars []string) []string {
+	if len(envVars) == 0 {
+		return nil
+	}
+	var found map[string]string
+	for _, kv := range envVars {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || !isStewardkitPathEnvKey(k) {
+			continue
+		}
+		if found == nil {
+			found = make(map[string]string, len(stewardkitPathEnvKeys))
+		}
+		found[strings.ToUpper(k)] = v
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(found))
+	for _, k := range stewardkitPathEnvKeys {
+		if v, ok := found[k]; ok {
+			out = append(out, k+"="+v)
+		}
+	}
+	return out
+}
+
+func clonePathEnvMap(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func applyPathEnvSlice(dst map[string]string, vals []string) map[string]string {
+	for _, kv := range vals {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || !isStewardkitPathEnvKey(k) {
+			continue
+		}
+		if dst == nil {
+			dst = make(map[string]string, len(stewardkitPathEnvKeys))
+		}
+		dst[strings.ToUpper(k)] = v
+	}
+	return dst
+}
+
+func declBuiltinPathEnvArgs(args []string) []string {
+	afterDoubleDash := false
+	var out []string
+	for _, arg := range args {
+		if !afterDoubleDash && arg == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if k, _, ok := strings.Cut(arg, "="); ok && isStewardkitPathEnvKey(k) {
+			out = append(out, arg)
+		}
+	}
+	return out
+}
+
+func cloneBoolMap(src map[string]bool) map[string]bool {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]bool, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+type pathEnvSnapshot struct {
+	env     map[string]string
+	written map[string]bool
+}
+
 type shellParseState struct {
 	out                []parsedShellCmd
 	recursions         int
@@ -1967,9 +2065,40 @@ type shellParseState struct {
 	expandedBytes      int
 	nestedPayloadBytes int
 	posixTestCmd       bool
+	scopedPathEnv      map[string]string
+	evalWrittenKeys    map[string]bool
 	testCmdRepoArgs    []testCmdRepoHop
 	truncated          bool
 	truncateReason     string
+}
+
+func (st *shellParseState) savePathEnvScope() pathEnvSnapshot {
+	return pathEnvSnapshot{
+		env:     clonePathEnvMap(st.scopedPathEnv),
+		written: cloneBoolMap(st.evalWrittenKeys),
+	}
+}
+
+func (st *shellParseState) restorePathEnvScope(snap pathEnvSnapshot) {
+	st.scopedPathEnv = snap.env
+	st.evalWrittenKeys = snap.written
+}
+
+func (st *shellParseState) recordScopedPathEnvSlice(vals []string) {
+	for _, kv := range vals {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || !isStewardkitPathEnvKey(k) {
+			continue
+		}
+		upper := strings.ToUpper(k)
+		if st.scopedPathEnv == nil {
+			st.scopedPathEnv = make(map[string]string, len(stewardkitPathEnvKeys))
+		}
+		st.scopedPathEnv[upper] = v
+		if st.evalWrittenKeys != nil {
+			st.evalWrittenKeys[upper] = true
+		}
+	}
 }
 
 func (st *shellParseState) markTruncated(reason string) {
@@ -2049,6 +2178,9 @@ func (st *shellParseState) appendCmd(pc parsedShellCmd) {
 		st.markTruncated("parsed shell command limit exceeded")
 		return
 	}
+	if len(st.scopedPathEnv) > 0 {
+		pc.scopedPathEnv = clonePathEnvMap(st.scopedPathEnv)
+	}
 	if len(st.testCmdRepoArgs) > 0 {
 		pc.testCmdRepoArgs = slices.Clone(st.testCmdRepoArgs)
 	}
@@ -2123,28 +2255,40 @@ func parseNestedPayloads(payloads []nestedPayload, depth int, st *shellParseStat
 	}
 }
 
-func emitCallTokens(vals, prefixEnv []string, depth int, dialect shellDialect, st *shellParseState) {
-	if st.truncated {
+func runNestedPayloads(bin string, crossedChildWrapper bool, envVars []string, payloads []nestedPayload, depth int, st *shellParseState) {
+	savedScope := st.savePathEnvScope()
+	if pathVars := filterStewardkitPathEnvVars(envVars); len(pathVars) > 0 {
+		st.scopedPathEnv = applyPathEnvSlice(clonePathEnvMap(st.scopedPathEnv), pathVars)
+	}
+	if bin != "eval" || crossedChildWrapper {
+		parseNestedPayloads(payloads, depth, st)
+		st.restorePathEnvScope(savedScope)
 		return
 	}
-	bin, args, unwrappedEnv := unwrapCommandTokens(vals, dialect, st)
-	if st.truncated {
-		return
-	}
-	envVars := mergeStringSlices(prefixEnv, unwrappedEnv)
-	if bin == "" {
-		if hasGuardRelevantEnvVars(envVars) {
-			st.appendCmd(parsedShellCmd{envVars: envVars})
+	prevWritten := savedScope.written
+	st.evalWrittenKeys = make(map[string]bool, len(stewardkitPathEnvKeys))
+	parseNestedPayloads(payloads, depth, st)
+	written := st.evalWrittenKeys
+	st.evalWrittenKeys = prevWritten
+
+	nextEnv := savedScope.env
+	for k := range written {
+		v, ok := st.scopedPathEnv[k]
+		if !ok {
+			continue
 		}
-		return
+		if nextEnv == nil {
+			nextEnv = make(map[string]string, len(stewardkitPathEnvKeys))
+		}
+		nextEnv[k] = v
+		if prevWritten != nil {
+			prevWritten[k] = true
+		}
 	}
-	parseNestedPayloads(extractNestedCommandPayloads(bin, args, dialect, st), depth, st)
-	if bin == "stewardkit" {
-		unwrapStewardkitTestCmds(args, envVars, depth, dialect, st)
-	}
-	if st.truncated || !isGuardRelevantCmd(bin, envVars, args) {
-		return
-	}
+	st.scopedPathEnv = nextEnv
+}
+
+func buildParsedShellCmd(bin string, envVars, args []string) parsedShellCmd {
 	pc := parsedShellCmd{bin: bin, envVars: envVars, rawArgs: args}
 	if bin == "git" {
 		parsed := parseGitSubcommand(args)
@@ -2153,7 +2297,40 @@ func emitCallTokens(vals, prefixEnv []string, depth int, dialect shellDialect, s
 		pc.gitWorkDirs = parsed.workDirs
 		pc.gitConfigPairs = parsed.configPairs
 	}
-	st.appendCmd(pc)
+	return pc
+}
+
+func emitCallTokens(vals, prefixEnv []string, depth int, dialect shellDialect, st *shellParseState) {
+	if st.truncated {
+		return
+	}
+	bin, args, unwrappedEnv, crossedChildWrapper := unwrapCommandTokens(vals, dialect, st)
+	if st.truncated {
+		return
+	}
+	envVars := mergeStringSlices(prefixEnv, unwrappedEnv)
+	if bin == "" {
+		if len(vals) == 0 {
+			st.recordScopedPathEnvSlice(envVars)
+		}
+		if hasGuardRelevantEnvVars(envVars) {
+			st.appendCmd(parsedShellCmd{envVars: envVars})
+		}
+		return
+	}
+	if isDeclBuiltin(bin) && !crossedChildWrapper {
+		st.recordScopedPathEnvSlice(declBuiltinPathEnvArgs(args))
+	}
+	if payloads := extractNestedCommandPayloads(bin, args, dialect, st); len(payloads) > 0 {
+		runNestedPayloads(bin, crossedChildWrapper, envVars, payloads, depth, st)
+	}
+	if bin == "stewardkit" {
+		unwrapStewardkitTestCmds(args, envVars, depth, dialect, st)
+	}
+	if st.truncated || !isGuardRelevantCmd(bin, envVars, args) {
+		return
+	}
+	st.appendCmd(buildParsedShellCmd(bin, envVars, args))
 }
 
 func walkCallExpr(n *syntax.CallExpr, depth int, dialect shellDialect, st *shellParseState) {
@@ -2185,7 +2362,13 @@ func walkDeclClause(n *syntax.DeclClause, st *shellParseState) {
 	}
 	assigns := extractAssignEnvVars(n.Assigns, st)
 	rawArgs := extractDeclClauseArgs(n.Args, st)
-	if !st.truncated && isGuardRelevantCmd(variant, assigns, rawArgs) {
+	if st.truncated {
+		return
+	}
+	if isDeclBuiltin(variant) {
+		st.recordScopedPathEnvSlice(rawArgs)
+	}
+	if isGuardRelevantCmd(variant, assigns, rawArgs) {
 		st.appendCmd(parsedShellCmd{
 			bin:     variant,
 			envVars: assigns,
@@ -2194,8 +2377,187 @@ func walkDeclClause(n *syntax.DeclClause, st *shellParseState) {
 	}
 }
 
-func walkShellAST(file *syntax.File, depth int, dialect shellDialect, st *shellParseState) {
-	syntax.Walk(file, func(node syntax.Node) bool {
+func walkShellStmts(stmts []*syntax.Stmt, depth int, dialect shellDialect, st *shellParseState) {
+	for _, s := range stmts {
+		if st.truncated {
+			return
+		}
+		walkShellNode(s, depth, dialect, st)
+	}
+}
+
+func walkIsolatedStmts(stmts []*syntax.Stmt, depth int, dialect shellDialect, st *shellParseState) {
+	saved := st.savePathEnvScope()
+	walkShellStmts(stmts, depth, dialect, st)
+	st.restorePathEnvScope(saved)
+}
+
+func walkIsolatedNode(node syntax.Node, depth int, dialect shellDialect, st *shellParseState) {
+	if node == nil || st.truncated {
+		return
+	}
+	saved := st.savePathEnvScope()
+	walkShellNode(node, depth, dialect, st)
+	st.restorePathEnvScope(saved)
+}
+
+func walkIsolatedStmtInner(n *syntax.Stmt, depth int, dialect shellDialect, st *shellParseState) {
+	saved := st.savePathEnvScope()
+	if n.Cmd != nil {
+		walkShellNode(n.Cmd, depth, dialect, st)
+	}
+	for _, r := range n.Redirs {
+		if st.truncated {
+			break
+		}
+		walkShellNode(r, depth, dialect, st)
+	}
+	st.restorePathEnvScope(saved)
+}
+
+func walkScopedIfClause(n *syntax.IfClause, depth int, dialect shellDialect, st *shellParseState) {
+	saved := st.savePathEnvScope()
+	walkShellStmts(n.Cond, depth, dialect, st)
+	afterCond := st.savePathEnvScope()
+	walkShellStmts(n.Then, depth, dialect, st)
+	if n.Else != nil && !st.truncated {
+		st.restorePathEnvScope(afterCond)
+		walkShellNode(n.Else, depth, dialect, st)
+	}
+	st.restorePathEnvScope(saved)
+}
+
+func walkScopedCaseClause(n *syntax.CaseClause, depth int, dialect shellDialect, st *shellParseState) {
+	saved := st.savePathEnvScope()
+	if n.Word != nil {
+		walkShellNode(n.Word, depth, dialect, st)
+	}
+	for _, item := range n.Items {
+		if st.truncated {
+			break
+		}
+		for _, pat := range item.Patterns {
+			if st.truncated {
+				break
+			}
+			walkShellNode(pat, depth, dialect, st)
+		}
+		walkIsolatedStmts(item.Stmts, depth, dialect, st)
+	}
+	st.restorePathEnvScope(saved)
+}
+
+func walkScopedForClause(n *syntax.ForClause, depth int, dialect shellDialect, st *shellParseState) {
+	saved := st.savePathEnvScope()
+	if n.Loop != nil {
+		walkShellNode(n.Loop, depth, dialect, st)
+	}
+	walkIsolatedStmts(n.Do, depth, dialect, st)
+	st.restorePathEnvScope(saved)
+}
+
+func walkScopedWhileClause(n *syntax.WhileClause, depth int, dialect shellDialect, st *shellParseState) {
+	saved := st.savePathEnvScope()
+	walkShellStmts(n.Cond, depth, dialect, st)
+	walkIsolatedStmts(n.Do, depth, dialect, st)
+	st.restorePathEnvScope(saved)
+}
+
+func walkScopedAndChain(n *syntax.BinaryCmd, depth int, dialect shellDialect, st *shellParseState) {
+	var operands []*syntax.Stmt
+	cur := n
+	for {
+		operands = append(operands, cur.Y)
+		if cur.X != nil && !cur.X.Background && len(cur.X.Redirs) == 0 {
+			if prev, ok := cur.X.Cmd.(*syntax.BinaryCmd); ok && prev.Op == syntax.AndStmt {
+				st.astNodes++
+				if st.astNodes > maxASTWalkNodes {
+					st.markTruncated("shell AST node limit exceeded")
+					return
+				}
+				cur = prev
+				continue
+			}
+		}
+		operands = append(operands, cur.X)
+		break
+	}
+	slices.Reverse(operands)
+	walkShellNode(operands[0], depth, dialect, st)
+	afterFirst := st.savePathEnvScope()
+	for _, op := range operands[1:] {
+		if st.truncated {
+			break
+		}
+		walkShellNode(op, depth, dialect, st)
+	}
+	st.restorePathEnvScope(afterFirst)
+}
+
+func walkScopedBinaryCmd(n *syntax.BinaryCmd, depth int, dialect shellDialect, st *shellParseState) {
+	switch n.Op {
+	case syntax.Pipe, syntax.PipeAll:
+		walkIsolatedNode(n.X, depth, dialect, st)
+		walkIsolatedNode(n.Y, depth, dialect, st)
+	case syntax.AndStmt:
+		walkScopedAndChain(n, depth, dialect, st)
+	default:
+		walkShellNode(n.X, depth, dialect, st)
+		afterX := st.savePathEnvScope()
+		walkShellNode(n.Y, depth, dialect, st)
+		st.restorePathEnvScope(afterX)
+	}
+}
+
+func isolatedChildStmts(node syntax.Node) ([]*syntax.Stmt, bool) {
+	switch n := node.(type) {
+	case *syntax.Subshell:
+		return n.Stmts, true
+	case *syntax.CmdSubst:
+		return n.Stmts, true
+	case *syntax.ProcSubst:
+		return n.Stmts, true
+	default:
+		return nil, false
+	}
+}
+
+func walkScopedControlNode(node syntax.Node, depth int, dialect shellDialect, st *shellParseState) bool {
+	if stmts, ok := isolatedChildStmts(node); ok {
+		walkIsolatedStmts(stmts, depth, dialect, st)
+		return true
+	}
+	switch n := node.(type) {
+	case *syntax.Stmt:
+		if !n.Background {
+			return false
+		}
+		walkIsolatedStmtInner(n, depth, dialect, st)
+	case *syntax.FuncDecl:
+		walkIsolatedNode(n.Body, depth, dialect, st)
+	case *syntax.CoprocClause:
+		walkIsolatedNode(n.Stmt, depth, dialect, st)
+	case *syntax.IfClause:
+		walkScopedIfClause(n, depth, dialect, st)
+	case *syntax.CaseClause:
+		walkScopedCaseClause(n, depth, dialect, st)
+	case *syntax.ForClause:
+		walkScopedForClause(n, depth, dialect, st)
+	case *syntax.WhileClause:
+		walkScopedWhileClause(n, depth, dialect, st)
+	case *syntax.BinaryCmd:
+		walkScopedBinaryCmd(n, depth, dialect, st)
+	default:
+		return false
+	}
+	return true
+}
+
+func walkShellNode(root syntax.Node, depth int, dialect shellDialect, st *shellParseState) {
+	if root == nil || st.truncated {
+		return
+	}
+	syntax.Walk(root, func(node syntax.Node) bool {
 		if node == nil || st.truncated {
 			return false
 		}
@@ -2209,9 +2571,17 @@ func walkShellAST(file *syntax.File, depth int, dialect shellDialect, st *shellP
 			walkCallExpr(n, depth, dialect, st)
 		case *syntax.DeclClause:
 			walkDeclClause(n, st)
+		default:
+			if walkScopedControlNode(node, depth, dialect, st) {
+				return false
+			}
 		}
 		return !st.truncated
 	})
+}
+
+func walkShellAST(file *syntax.File, depth int, dialect shellDialect, st *shellParseState) {
+	walkShellNode(file, depth, dialect, st)
 }
 
 func parseShellCommandBody(cmd string, depth int, dialect shellDialect, st *shellParseState) {
@@ -2682,7 +3052,7 @@ func consumeWrapperFlags(base string, tokens []string, st *shellParseState) ([]s
 // `noglob`, `nocorrect`, `nohup`, `nice`, `timeout`, Zsh `-`, and Fish
 // combinators `and`/`or`/`not`), returning the unwrapped binary, its args, and
 // all stripped env assignments.
-func unwrapCommandTokens(tokens []string, dialect shellDialect, st *shellParseState) (bin string, args []string, envVars []string) {
+func unwrapCommandTokens(tokens []string, dialect shellDialect, st *shellParseState) (bin string, args []string, envVars []string, crossedChildWrapper bool) {
 	for len(tokens) > 0 && !st.truncated {
 		tok := tokens[0]
 		if isEnvAssignmentToken(tok) {
@@ -2691,15 +3061,19 @@ func unwrapCommandTokens(tokens []string, dialect shellDialect, st *shellParseSt
 			continue
 		}
 		base := commandBaseName(tok)
-		isWrapper := shellWrapperBins[base] || (dialect == shellDialectFish && fishCombinatorBins[base])
+		isFishComb := dialect == shellDialectFish && fishCombinatorBins[base]
+		isWrapper := shellWrapperBins[base] || isFishComb
 		if !isWrapper || (base == "-" && len(tokens) < 2) {
-			return base, tokens[1:], envVars
+			return base, tokens[1:], envVars, crossedChildWrapper
+		}
+		if !currentShellWrapperBins[base] && !isFishComb {
+			crossedChildWrapper = true
 		}
 		rest, wrappedEnv := consumeWrapperFlags(base, tokens[1:], st)
 		envVars = append(envVars, wrappedEnv...)
 		tokens = rest
 	}
-	return "", nil, envVars
+	return "", nil, envVars, crossedChildWrapper
 }
 
 var fishLongValueFlags = map[string]bool{
@@ -3551,6 +3925,38 @@ func expandWorkDir(dir, tildeHome string) string {
 	return expanded
 }
 
+func workDirExpandedBytes(dir, tildeHome string) int {
+	if (dir == "~" || strings.HasPrefix(dir, "~/") || strings.HasPrefix(dir, `~\`)) && tildeHome != "" {
+		return len(tildeHome) + len(dir)
+	}
+	return len(dir)
+}
+
+func finalizeGitAddBaseDir(base string, win bool, budget *guardPathBudget) (string, bool) {
+	if base == "" {
+		return "", false
+	}
+	if budget != nil {
+		if cached, ok := budget.workDirCache[base]; ok {
+			return cached, false
+		}
+		if budget.resolvedCount >= maxGuardResolvedPaths {
+			return "", true
+		}
+		budget.resolvedCount++
+	}
+	res := base
+	if !win || runtime.GOOS == "windows" {
+		if r, err := fsutil.ResolvePathStrictCycles(base); err == nil {
+			res = r
+		}
+	}
+	if budget != nil {
+		budget.workDirCache[base] = res
+	}
+	return res, false
+}
+
 func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, tildeHome, platform string, budget *guardPathBudget) (string, bool) {
 	base := effectiveCwd
 	if base == "" {
@@ -3559,12 +3965,23 @@ func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, 
 	if !hasNonEmptyWorkDir(workDirs) {
 		return base, false
 	}
+	localBytes := 0
+	usedBytes := &localBytes
+	if budget != nil {
+		usedBytes = &budget.resolvedBytes
+	}
+	if !chargeResolvedPathBytes(usedBytes, len(base)) {
+		return "", true
+	}
 	win := isWinPlatform(platform)
 	var relSegs []string
 	for _, rawDir := range workDirs {
 		dir := strings.TrimSpace(rawDir)
 		if dir == "" {
 			continue
+		}
+		if !chargeResolvedPathBytes(usedBytes, workDirExpandedBytes(dir, tildeHome)+1) {
+			return "", true
 		}
 		expanded := expandWorkDir(dir, tildeHome)
 		if isAnchoredWorkDir(expanded, win) {
@@ -3577,25 +3994,7 @@ func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, 
 	if len(relSegs) > 0 {
 		base = fsutil.JoinPreservingRawSegments(base, relSegs)
 	}
-	if base != "" && (!win || runtime.GOOS == "windows") {
-		if budget != nil {
-			if cached, ok := budget.workDirCache[base]; ok {
-				return cached, false
-			}
-		}
-		if !budget.charge(len(base)) {
-			return "", true
-		}
-		res := base
-		if r, err := fsutil.ResolvePathStrictCycles(base); err == nil {
-			res = r
-		}
-		if budget != nil {
-			budget.workDirCache[base] = res
-		}
-		return res, false
-	}
-	return base, false
+	return finalizeGitAddBaseDir(base, win, budget)
 }
 
 func extractGitAddPaths(subcmd string, subArgs []string) []string {
@@ -4196,17 +4595,6 @@ type stewardkitEvalCtx struct {
 	effEnv  map[string]string
 }
 
-func collectAmbientStewardkitEnv(sc parsedShellCmd, ambient map[string]string) {
-	if sc.bin == "" {
-		applyStewardkitPathEnvList(sc.envVars, ambient)
-		return
-	}
-	if isDeclBuiltin(sc.bin) {
-		applyStewardkitPathEnvList(sc.envVars, ambient)
-		applyStewardkitPathEnvList(sc.rawArgs, ambient)
-	}
-}
-
 func applyStewardkitPathEnvList(vals []string, dst map[string]string) {
 	for _, kv := range vals {
 		k, v, ok := strings.Cut(kv, "=")
@@ -4231,7 +4619,7 @@ func resolveStewardkitEnvHome(effEnv map[string]string, opts GuardOptions) strin
 }
 
 func buildEffectiveStewardkitEnv(scEnv []string, opts GuardOptions, ambient map[string]string) map[string]string {
-	effEnv := make(map[string]string, len(ambient)+len(scEnv)+len(stewardkitPathEnvKeys))
+	effEnv := make(map[string]string, len(stewardkitPathEnvKeys))
 	for _, k := range stewardkitPathEnvKeys {
 		if v := strings.TrimSpace(lookupEnv(opts.Env, k)); v != "" {
 			effEnv[k] = v
@@ -4244,8 +4632,40 @@ func buildEffectiveStewardkitEnv(scEnv []string, opts GuardOptions, ambient map[
 	return effEnv
 }
 
+func lastEnvValueInSlice(envVars []string, key string) (string, bool) {
+	for i := len(envVars) - 1; i >= 0; i-- {
+		k, v, ok := strings.Cut(envVars[i], "=")
+		if ok && strings.EqualFold(k, key) {
+			return strings.TrimSpace(v), true
+		}
+	}
+	return "", false
+}
+
+func lookupStewardkitHomeKey(key string, scEnv []string, opts GuardOptions, ambient map[string]string) string {
+	if v, ok := lastEnvValueInSlice(scEnv, key); ok {
+		return v
+	}
+	if ambient != nil {
+		if v, ok := ambient[key]; ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return strings.TrimSpace(lookupEnv(opts.Env, key))
+}
+
 func resolveCommandTildeHome(scEnv []string, opts GuardOptions, ambient map[string]string) string {
-	return resolveStewardkitEnvHome(buildEffectiveStewardkitEnv(scEnv, opts, ambient), opts)
+	primary, secondary := "HOME", "USERPROFILE"
+	if isWinPlatform(opts.Platform) {
+		primary, secondary = "USERPROFILE", "HOME"
+	}
+	if v := lookupStewardkitHomeKey(primary, scEnv, opts, ambient); v != "" {
+		return v
+	}
+	if v := lookupStewardkitHomeKey(secondary, scEnv, opts, ambient); v != "" {
+		return v
+	}
+	return strings.TrimSpace(opts.HomeDir)
 }
 
 func buildStewardkitEvalCtx(sc parsedShellCmd, parsed parsedStewardkitCmd, cfg *config.Config, opts GuardOptions, ambient map[string]string) stewardkitEvalCtx {
@@ -4731,14 +5151,21 @@ func unwrapStewardkitTestCmds(args, envVars []string, depth int, dialect shellDi
 	if repoArg == "" && len(parsed.positionals) > 1 {
 		repoArg = strings.TrimSpace(parsed.positionals[1])
 	}
+	savedScope := st.savePathEnvScope()
+	if hopPathEnv := filterStewardkitPathEnvVars(envVars); len(hopPathEnv) > 0 {
+		st.scopedPathEnv = applyPathEnvSlice(clonePathEnvMap(st.scopedPathEnv), hopPathEnv)
+	}
 	prevLen := len(st.testCmdRepoArgs)
 	if prevLen == 0 || repoArg != "" {
 		st.testCmdRepoArgs = append(st.testCmdRepoArgs, testCmdRepoHop{
 			repoArg: repoArg,
-			envVars: slices.Clone(envVars),
+			pathEnv: clonePathEnvMap(st.scopedPathEnv),
 		})
 	}
-	defer func() { st.testCmdRepoArgs = st.testCmdRepoArgs[:prevLen] }()
+	defer func() {
+		st.testCmdRepoArgs = st.testCmdRepoArgs[:prevLen]
+		st.restorePathEnvScope(savedScope)
+	}()
 	for _, rawCmd := range parsed.testCmds {
 		if st.truncated {
 			return
@@ -4960,6 +5387,18 @@ func expandStewardkitRepoCandidate(effectiveCwd, trimmed, tildeHome, platform st
 	return expanded, candidate
 }
 
+func guardPathChargeBytes(base, raw, tildeHome string) int {
+	trimmed := strings.TrimSpace(raw)
+	if (trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`)) && tildeHome != "" {
+		n := len(tildeHome) + len(raw)
+		if !filepath.IsAbs(tildeHome) && !fsutil.IsAnchoredPath(tildeHome) {
+			n += len(base) + 1
+		}
+		return n
+	}
+	return len(base) + 1 + len(raw)
+}
+
 func (b *guardPathBudget) resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, repoArg, tildeHome, platform string) (string, bool) {
 	trimmed := strings.TrimSpace(repoArg)
 	if trimmed == "" {
@@ -4974,7 +5413,7 @@ func (b *guardPathBudget) resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, r
 			return cached, false
 		}
 	}
-	if !b.charge(len(effectiveCwd) + 1 + len(trimmed)) {
+	if !b.charge(guardPathChargeBytes(effectiveCwd, trimmed, tildeHome)) {
 		return "", true
 	}
 	expanded, candidate := expandStewardkitRepoCandidate(effectiveCwd, trimmed, tildeHome, platform)
@@ -5001,23 +5440,17 @@ func (b *guardPathBudget) resolveTestCmdBaseDir(
 	resolvedRoot, effectiveCwd string,
 	hops []testCmdRepoHop,
 	opts GuardOptions,
-	ambient map[string]string,
-) (string, map[string]string, bool) {
+) (string, bool) {
 	cur := effectiveCwd
-	curEnv := make(map[string]string, len(ambient))
-	for k, v := range ambient {
-		curEnv[k] = v
-	}
 	for _, hop := range hops {
-		applyStewardkitPathEnvList(hop.envVars, curEnv)
-		hopHome := resolveCommandTildeHome(nil, opts, curEnv)
+		hopHome := resolveCommandTildeHome(nil, opts, hop.pathEnv)
 		next, exceeded := b.resolveStewardkitBaseDir(resolvedRoot, cur, hop.repoArg, hopHome, opts.Platform)
 		if exceeded {
-			return "", nil, true
+			return "", true
 		}
 		cur = next
 	}
-	return cur, curEnv, false
+	return cur, false
 }
 
 func isSubagentsActive(cfg *config.Config, opts GuardOptions) bool {
@@ -5093,7 +5526,7 @@ func checkSingleGitAddPath(
 	if seen[key] {
 		return "", false
 	}
-	if !budget.charge(len(targetBase) + 1 + len(stripped)) {
+	if !budget.charge(guardPathChargeBytes(targetBase, stripped, tildeHome)) {
 		return "", true
 	}
 	seen[key] = true
@@ -5121,15 +5554,14 @@ func collectBlockedGitAddPaths(
 	budget *guardPathBudget,
 ) (blocked []string, limitExceeded bool) {
 	startBase := effectiveCwd
-	cmdAmbient := ambient
 	if len(sc.testCmdRepoArgs) > 0 {
 		var exceeded bool
-		startBase, cmdAmbient, exceeded = budget.resolveTestCmdBaseDir(resolvedRoot, effectiveCwd, sc.testCmdRepoArgs, opts, ambient)
+		startBase, exceeded = budget.resolveTestCmdBaseDir(resolvedRoot, effectiveCwd, sc.testCmdRepoArgs, opts)
 		if exceeded {
 			return nil, true
 		}
 	}
-	tildeHome := resolveCommandTildeHome(sc.envVars, opts, cmdAmbient)
+	tildeHome := resolveCommandTildeHome(sc.envVars, opts, ambient)
 	gitBase, baseExceeded := resolveGitAddBaseDir(resolvedRoot, startBase, sc.gitWorkDirs, tildeHome, opts.Platform, budget)
 	if baseExceeded {
 		return nil, true
@@ -5159,13 +5591,11 @@ func checkPreToolUseBlockedStagedGlobs(
 	}
 	matcher := gitutil.CompileBlockedStagedGlobs(cfg.Git.BlockedStagedGlobs)
 	seen := make(map[gitAddResolveKey]bool)
-	ambientEnv := make(map[string]string)
 	for _, sc := range shellCmds {
-		collectAmbientStewardkitEnv(sc, ambientEnv)
 		if sc.bin != "git" || !isGitAddSubcommand(sc.gitSub) {
 			continue
 		}
-		blocked, exceeded := collectBlockedGitAddPaths(sc, resolvedRoot, effectiveCwd, opts, ambientEnv, matcher, seen, budget)
+		blocked, exceeded := collectBlockedGitAddPaths(sc, resolvedRoot, effectiveCwd, opts, sc.scopedPathEnv, matcher, seen, budget)
 		if len(blocked) > 0 {
 			slices.Sort(blocked)
 			return denyGuardDecision(
@@ -5324,7 +5754,7 @@ func resolvePreToolUseFileTargets(
 		key := guardPathResolveKey{base: effectiveCwd, arg: rawTarget, home: tildeHome}
 		cached, ok := budget.targetCache[key]
 		if !ok {
-			if !budget.charge(len(effectiveCwd) + 1 + len(rawTarget)) {
+			if !budget.charge(guardPathChargeBytes(effectiveCwd, rawTarget, tildeHome)) {
 				limitExceeded = true
 				break
 			}
@@ -5387,25 +5817,12 @@ func resolveStewardkitBatchWithBase(
 func resolveStewardkitWriteTargets(
 	sc parsedShellCmd,
 	cls stewardkitClassification,
-	resolvedRoot, effectiveCwd string,
+	resolvedRoot, cmdCwd string,
 	opts GuardOptions,
-	ambient map[string]string,
 	gitRoots guardGitControlRoots,
 	budget *guardPathBudget,
 ) (insidePaths, unresPaths []string, dotGitHit, limitExceeded bool) {
-	cmdCwd := effectiveCwd
 	tildeHome := cls.tildeHome
-	if len(sc.testCmdRepoArgs) > 0 {
-		var hopAmbient map[string]string
-		var testLim bool
-		cmdCwd, hopAmbient, testLim = budget.resolveTestCmdBaseDir(resolvedRoot, effectiveCwd, sc.testCmdRepoArgs, opts, ambient)
-		if testLim {
-			return nil, nil, false, true
-		}
-		if hopHome := resolveCommandTildeHome(sc.envVars, opts, hopAmbient); hopHome != "" {
-			tildeHome = hopHome
-		}
-	}
 	inW, unW, dgW, limW := resolveStewardkitBatchWithBase(
 		cls.writeTargets, false, sc, cls.repoArg, resolvedRoot, cmdCwd, tildeHome, opts.Platform, gitRoots, budget,
 	)
@@ -5433,7 +5850,7 @@ func evaluatePreToolUse(
 ) (*GuardDecision, error) {
 	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
 	if subagentSpawnTools[toolLower] {
-		return checkPreToolUseSubagentSpawn(ctx, resolvedRoot, cfg, event, input, opts, nonGitGlobal)
+		return checkPreToolUseSubagentSpawn(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, nonGitGlobal)
 	}
 	isFileWrite := fileWriteTools[toolLower]
 	isShell := shellExecTools[toolLower]
@@ -5506,14 +5923,24 @@ func evaluatePreToolUse(
 	hasRepoWriteCmd := false
 	hasMutatingGit := false
 	hasMutatingGhPR := false
-	ambientEnv := make(map[string]string)
 	for _, sc := range shellCmds {
-		collectAmbientStewardkitEnv(sc, ambientEnv)
 		if sc.bin == "git" && isMutatingGitSubcommand(sc.gitSub, sc.gitArgs) {
 			hasMutatingGit = true
 		}
 		if sc.bin == "stewardkit" {
-			cls := classifyStewardkitCommand(sc, cfg, opts, ambientEnv)
+			cmdCwd := effectiveCwd
+			if len(sc.testCmdRepoArgs) > 0 {
+				if targetLimitExceeded {
+					continue
+				}
+				var testLim bool
+				cmdCwd, testLim = budget.resolveTestCmdBaseDir(resolvedRoot, effectiveCwd, sc.testCmdRepoArgs, opts)
+				if testLim {
+					targetLimitExceeded = true
+					continue
+				}
+			}
+			cls := classifyStewardkitCommand(sc, cfg, opts, sc.scopedPathEnv)
 			if cls.mutatingGit {
 				hasMutatingGit = true
 			}
@@ -5521,7 +5948,7 @@ func evaluatePreToolUse(
 				hasRepoWriteCmd = true
 			}
 			if (len(cls.writeTargets) > 0 || len(cls.conditionalTargets) > 0) && !targetLimitExceeded {
-				swInside, swUnres, dotGit, swLim := resolveStewardkitWriteTargets(sc, cls, resolvedRoot, effectiveCwd, opts, ambientEnv, gitRoots, budget)
+				swInside, swUnres, dotGit, swLim := resolveStewardkitWriteTargets(sc, cls, resolvedRoot, cmdCwd, opts, gitRoots, budget)
 				if dotGit {
 					return denyGuardDecision(cfg.Mode, event, "git_hook_bypass", "modifying .git/ files via stewardkit write command is forbidden"), nil
 				}
@@ -5602,7 +6029,7 @@ func evaluatePreToolUse(
 		}
 		allowOpts := sweepreceipt.AllowOnceOptions{
 			HomeDir:         opts.HomeDir,
-			CallFingerprint: computeGuardCallFingerprint(input, requestedAction),
+			CallFingerprint: computeGuardCallFingerprint(input, effectiveCwd, requestedAction),
 			Config:          cfg,
 			Env:             opts.Env,
 			Platform:        opts.Platform,
@@ -5645,13 +6072,19 @@ func evaluatePreToolUse(
 // computeGuardCallFingerprint returns a deterministic SHA-256 fingerprint for a
 // PreToolUse guard invocation so duplicate user-level and repo-level hooks firing
 // for the exact same tool call within allowOnceDuplicateHookGrace share one
-// single-use allow-once grant while any different edit/command fails closed.
-func computeGuardCallFingerprint(input GuardInput, requestedAction string) string {
+// single-use allow-once grant while any different edit/command/cwd fails closed.
+func computeGuardCallFingerprint(input GuardInput, effectiveCwd, requestedAction string) string {
+	cleanEffectiveCwd := strings.TrimSpace(effectiveCwd)
+	if cleanEffectiveCwd != "" {
+		cleanEffectiveCwd = filepath.Clean(cleanEffectiveCwd)
+	}
 	payload := struct {
 		Action         string         `json:"action"`
 		ConversationID string         `json:"conversation_id"`
 		SessionID      string         `json:"session_id"`
 		AgentType      string         `json:"agent_type"`
+		Cwd            string         `json:"cwd"`
+		EffectiveCwd   string         `json:"effective_cwd"`
 		ToolName       string         `json:"tool_name"`
 		ToolInput      map[string]any `json:"tool_input"`
 	}{
@@ -5659,6 +6092,8 @@ func computeGuardCallFingerprint(input GuardInput, requestedAction string) strin
 		ConversationID: strings.TrimSpace(input.ConversationID),
 		SessionID:      strings.TrimSpace(input.SessionID),
 		AgentType:      strings.TrimSpace(input.AgentType),
+		Cwd:            strings.TrimSpace(input.Cwd),
+		EffectiveCwd:   cleanEffectiveCwd,
 		ToolName:       strings.TrimSpace(input.ToolName),
 		ToolInput:      input.ToolInput,
 	}

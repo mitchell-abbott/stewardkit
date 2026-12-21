@@ -3780,6 +3780,424 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			t.Fatalf("duplicate edit1 after >5s grace = (%+v, %v), want deny/protected_files", decAfterGrace, err)
 		}
 	})
+
+	t.Run("Pre130CRound1ScopedEnvCwdFingerprintAndPathBudget", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		subA := filepath.Join(repo, "subA")
+		subB := filepath.Join(repo, "subB")
+		if err := os.MkdirAll(subA, 0o755); err != nil {
+			t.Fatalf("mkdir subA: %v", err)
+		}
+		if err := os.MkdirAll(subB, 0o755); err != nil {
+			t.Fatalf("mkdir subB: %v", err)
+		}
+		outside := t.TempDir()
+		baseNow := time.Date(2026, 12, 21, 20, 30, 0, 0, time.UTC)
+		curNow := baseNow
+
+		// C2: Distinct Cwd / effectiveCwd invalidates duplicate-hook allow-once grace and purges allow_once.json.
+		c2Opts := GuardOptions{
+			Event:   GuardEventPreToolUse,
+			HomeDir: home,
+			Env:     env,
+			Now:     func() time.Time { return curNow },
+		}
+		grantC2 := func(action string) string {
+			t.Helper()
+			gr, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+				Action:  action,
+				Reason:  "C2 distinct cwd regression",
+				TTL:     5 * time.Minute,
+				HomeDir: home,
+				Env:     env,
+				Now:     c2Opts.Now,
+			})
+			if err != nil || gr == nil || !gr.Granted {
+				t.Fatalf("GrantAllowOnce(%s): res=%+v err=%v", action, gr, err)
+			}
+			return gr.TokenPath
+		}
+		tokPath := grantC2(sweepreceipt.AllowActionLeadEdit)
+		relEditA := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			Cwd:           subA,
+			ToolName:      "Edit",
+			ToolInput:     map[string]any{"file_path": "file.go"},
+		})
+		relEditB := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			Cwd:           subB,
+			ToolName:      "Edit",
+			ToolInput:     map[string]any{"file_path": "file.go"},
+		})
+		if dec, err := EvaluateGuard(ctx, "", relEditA, c2Opts); err != nil || dec.Decision != GuardDecisionAllow || !dec.AllowOnceConsumed {
+			t.Fatalf("C2 relative Edit in subA = (%+v, %v), want allow+consumed", dec, err)
+		}
+		curNow = baseNow.Add(5 * time.Millisecond)
+		if dec, err := EvaluateGuard(ctx, "", relEditB, c2Opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "hard_ban_1_lead_edit" {
+			t.Fatalf("C2 relative Edit in subB (+5ms) = (%+v, %v), want deny/hard_ban_1_lead_edit", dec, err)
+		}
+		if _, statErr := os.Stat(tokPath); !os.IsNotExist(statErr) {
+			t.Fatalf("C2 Edit distinct Cwd must purge allow_once.json, statErr=%v", statErr)
+		}
+		if dec, err := EvaluateGuard(ctx, "", relEditA, c2Opts); err != nil || dec.Decision != GuardDecisionDeny {
+			t.Fatalf("C2 Edit replay subA after purge = (%+v, %v), want deny", dec, err)
+		}
+
+		curNow = baseNow
+		tokPath = grantC2(sweepreceipt.AllowActionGitMutate)
+		relBashA := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			Cwd:           subA,
+			ToolName:      "Bash",
+			ToolInput:     map[string]any{"command": "git commit -m fix"},
+		})
+		relBashB := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			Cwd:           subB,
+			ToolName:      "Bash",
+			ToolInput:     map[string]any{"command": "git commit -m fix"},
+		})
+		if dec, err := EvaluateGuard(ctx, "", relBashA, c2Opts); err != nil || dec.Decision != GuardDecisionAllow || !dec.AllowOnceConsumed {
+			t.Fatalf("C2 Bash in subA = (%+v, %v), want allow+consumed", dec, err)
+		}
+		curNow = baseNow.Add(5 * time.Millisecond)
+		if dec, err := EvaluateGuard(ctx, "", relBashB, c2Opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "hard_ban_1_lead_git" {
+			t.Fatalf("C2 Bash in subB (+5ms) = (%+v, %v), want deny/hard_ban_1_lead_git", dec, err)
+		}
+		if _, statErr := os.Stat(tokPath); !os.IsNotExist(statErr) {
+			t.Fatalf("C2 Bash distinct Cwd must purge allow_once.json, statErr=%v", statErr)
+		}
+
+		// C3(a): Scoped AST path-env isolation prevents subshells/functions/dead branches from poisoning outer HOME=<repo>.
+		repoHomeEnv := map[string]string{
+			"HOME":            repo,
+			"USERPROFILE":     repo,
+			"XDG_CONFIG_HOME": env["XDG_CONFIG_HOME"],
+			"XDG_STATE_HOME":  env["XDG_STATE_HOME"],
+			"XDG_CACHE_HOME":  env["XDG_CACHE_HOME"],
+		}
+		repoHomeOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: home, Env: repoHomeEnv}
+		for _, tc := range []struct {
+			name     string
+			cmd      string
+			wantRule string
+		}{
+			{"C3a subshell isolation", "( HOME=/tmp ); git add ~/.env", "blocked_staged_globs"},
+			{"C3a sh -c isolation", "sh -c 'HOME=/tmp'; stewardkit sweep-prep --out ~/.git/hooks/pre-push", "git_hook_bypass"},
+			{"C3a func decl isolation", "f() { HOME=/tmp; }; stewardkit sweep-prep --out ~/docs/intent.md", "protected_files"},
+			{"C3a if false isolation", "if false; then HOME=/tmp; fi; git add ~/.env", "blocked_staged_globs"},
+			{"C3a false && isolation", "false && HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"C3a true || isolation", "true || HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"C3a pipe isolation", "HOME=/tmp | git add ~/.env", "blocked_staged_globs"},
+			{"C3a case arm isolation", "case x in y) HOME=/tmp ;; esac; git add ~/.env", "blocked_staged_globs"},
+			{"C3a for loop isolation", "for x in; do HOME=/tmp; done; git add ~/.env", "blocked_staged_globs"},
+			{"C3a while loop isolation", "while false; do HOME=/tmp; done; git add ~/.env", "blocked_staged_globs"},
+			{"B2 env HOME=/tmp isolation", "env HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"B2 HOME=/tmp env isolation", "HOME=/tmp env; git add ~/.env", "blocked_staged_globs"},
+			{"B2 env export HOME=/tmp isolation", "env export HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"B2 HOME=/tmp export FOO=1 isolation", "HOME=/tmp export FOO=1; git add ~/.env", "blocked_staged_globs"},
+			{"B3 if false eval HOME=/tmp isolation", "if false; then eval 'HOME=/tmp'; fi; git add ~/.env", "blocked_staged_globs"},
+			{"B3 HOME=/tmp eval true prefix isolation", "HOME=/tmp eval 'true'; git add ~/.env", "blocked_staged_globs"},
+			{"B3 HOME=/tmp eval if-false isolation", "HOME=/tmp eval 'if false; then HOME=/other; fi'; git add ~/.env", "blocked_staged_globs"},
+			{"B3 env eval HOME=/tmp child wrapper isolation", "env eval 'HOME=/tmp'; git add ~/.env", "blocked_staged_globs"},
+			{"B3b HOME=/tmp eval sh -c HOME=/other isolation", `HOME=/tmp eval 'sh -c "HOME=/other"'; git add ~/.env`, "blocked_staged_globs"},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       outside,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), repoHomeOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("%s = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
+			}
+		}
+
+		// C3(a) positive + C3(b) nested sh -c + C3(c) pre-classification --test-cmd hop env + C3(d) 2-level env-only hop.
+		outHomeEnv := map[string]string{
+			"HOME":            outside,
+			"USERPROFILE":     outside,
+			"HERMES_HOME":     outside,
+			"XDG_CONFIG_HOME": env["XDG_CONFIG_HOME"],
+			"XDG_STATE_HOME":  env["XDG_STATE_HOME"],
+			"XDG_CACHE_HOME":  env["XDG_CACHE_HOME"],
+		}
+		outHomeOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: home, Env: outHomeEnv}
+		repoSlash := filepath.ToSlash(repo)
+		outsideSlash := filepath.ToSlash(outside)
+		outsideSub := filepath.Join(outside, "hop_sub")
+		if err := os.MkdirAll(outsideSub, 0o755); err != nil {
+			t.Fatalf("mkdir outsideSub: %v", err)
+		}
+		outsideSubSlash := filepath.ToSlash(outsideSub)
+
+		for _, tc := range []struct {
+			name      string
+			agentType string
+			cmd       string
+			wantRule  string
+		}{
+			{
+				"C3a positive export HOME && git add ~/.env",
+				"backend",
+				fmt.Sprintf("export HOME=%s && git add ~/.env", repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"C3a positive chained true && export HOME && git add ~/.env",
+				"backend",
+				fmt.Sprintf("true && export HOME=%s && git add ~/.env", repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"C3b HOME=<repo> sh -c sweep-prep --out ~/.git/hooks/pre-push",
+				"backend",
+				fmt.Sprintf(`HOME=%s sh -c "stewardkit sweep-prep --out ~/.git/hooks/pre-push"`, repoSlash),
+				"git_hook_bypass",
+			},
+			{
+				"C3b HOME=<repo> sh -c git -C ~ add .env",
+				"backend",
+				fmt.Sprintf(`HOME=%s sh -c "git -C ~ add .env"`, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"C3c HOME=<repo> simplify-proof --test-cmd sweep-prep --out ~/.git/hooks/pre-push",
+				"backend",
+				fmt.Sprintf(`HOME=%s stewardkit simplify-proof --test-cmd "stewardkit sweep-prep --out ~/.git/hooks/pre-push"`, repoSlash),
+				"git_hook_bypass",
+			},
+			{
+				"C3c HERMES_HOME=<repo>/docs simplify-proof --test-cmd harness install --user --harness hermes (Lead)",
+				"",
+				fmt.Sprintf(`HERMES_HOME=%s/docs stewardkit simplify-proof --test-cmd "stewardkit hooks harness install --user --harness hermes"`, repoSlash),
+				"hard_ban_1_lead_edit",
+			},
+			{
+				"C3c HERMES_HOME=<repo>/.git/hooks simplify-proof --test-cmd harness install --user --harness hermes (subagent)",
+				"backend",
+				fmt.Sprintf(`HERMES_HOME=%s/.git/hooks stewardkit simplify-proof --test-cmd "stewardkit hooks harness install --user --harness hermes"`, repoSlash),
+				"git_hook_bypass",
+			},
+			{
+				"C3d 2-level nested --test-cmd env-only hop HOME=<repo>",
+				"backend",
+				fmt.Sprintf(`stewardkit simplify-proof %s --test-cmd "env HOME=%s stewardkit simplify-proof --test-cmd 'git add ~/.env'"`, outsideSubSlash, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"B1a outer HOME=<outside> --test-cmd inner sh -c HOME=<repo>; git add ~/.env",
+				"backend",
+				fmt.Sprintf(`HOME=%s stewardkit simplify-proof --test-cmd "sh -c 'HOME=%s; git add ~/.env'"`, outsideSlash, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"B1a outer HOME=<outside> --test-cmd inner sh -c HOME=<repo>; sweep-prep --out ~/.git/hooks/pre-push",
+				"backend",
+				fmt.Sprintf(`HOME=%s stewardkit simplify-proof --test-cmd "sh -c 'HOME=%s; stewardkit sweep-prep --out ~/.git/hooks/pre-push'"`, outsideSlash, repoSlash),
+				"git_hook_bypass",
+			},
+			{
+				"B1b export HOME=<repo>; simplify-proof ~ --test-cmd sh -c HOME=<outside>; git add .env",
+				"backend",
+				fmt.Sprintf(`export HOME=%s; stewardkit simplify-proof ~ --test-cmd "sh -c 'HOME=%s; git add .env'"`, repoSlash, outsideSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"B3 eval HOME=<repo>; git add ~/.env persists",
+				"backend",
+				fmt.Sprintf(`eval 'HOME=%s'; git add ~/.env`, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"B3 HOME=<repo> eval git add ~/.env propagates prefix into eval",
+				"backend",
+				fmt.Sprintf(`HOME=%s eval 'git add ~/.env'`, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"B3b eval subshell then HOME=<repo> persists",
+				"backend",
+				fmt.Sprintf(`eval '( true ); HOME=%s'; git add ~/.env`, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"B3b HOME=/tmp eval sh -c HOME=/other; HOME=<repo> persists",
+				"backend",
+				fmt.Sprintf(`HOME=/tmp eval 'sh -c "HOME=/other"; HOME=%s'; git add ~/.env`, repoSlash),
+				"blocked_staged_globs",
+			},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       outside,
+				ToolName:  "Bash",
+				AgentType: tc.agentType,
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), outHomeOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("%s = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
+			}
+		}
+
+		// C3(d) POSIX subdir-preservation check: env-only 2nd hop MUST preserve outsideSub instead of resetting to resolvedRoot.
+		if runtime.GOOS != "windows" {
+			linkPath := filepath.Join(outsideSub, "link")
+			if err := os.Symlink(repo, linkPath); err != nil {
+				t.Fatalf("symlink link -> repo: %v", err)
+			}
+			cmdPreserve := fmt.Sprintf(`stewardkit simplify-proof %s --test-cmd "env HOME=%s stewardkit simplify-proof --test-cmd 'git add link/.env'"`, outsideSubSlash, outsideSlash)
+			decPres, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       outside,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": cmdPreserve},
+			}), outHomeOpts)
+			if err != nil || decPres.Decision != GuardDecisionDeny || decPres.Rule != "blocked_staged_globs" {
+				t.Errorf("C3d env-only 2nd hop preserve outsideSub = (%+v, %v), want deny/blocked_staged_globs", decPres, err)
+			}
+		}
+
+		// C6: Adversarial 64 KiB HOME must be accounted in guardPathBudget and fail closed even under allow-once --action all.
+		if _, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+			Action:  sweepreceipt.AllowActionAll,
+			Reason:  "C6 non-bypassable path budget check",
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Env:     env,
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce(C6): %v", err)
+		}
+		hugeRelHome := strings.Repeat("a/", 33000) // ~66 KiB relative HOME
+		hugeAbsHome := "/" + hugeRelHome           // ~66 KiB absolute HOME
+
+		// C6(a): relative 64 KiB HOME + 40x git -C ~
+		var manyC strings.Builder
+		manyC.WriteString("HOME=")
+		manyC.WriteString(hugeRelHome)
+		manyC.WriteString(" git")
+		for i := 0; i < 40; i++ {
+			manyC.WriteString(" -C ~")
+		}
+		manyC.WriteString(" add safe.txt")
+		startC6a := time.Now()
+		decC6a, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       repo,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": manyC.String()},
+		}), outHomeOpts)
+		if err != nil || decC6a.Decision != GuardDecisionDeny || (decC6a.Rule != "shell_parse_limit" && decC6a.Rule != "invalid_target_path") {
+			t.Errorf("C6(a) huge relative HOME + 40x git -C ~ = (%+v, %v), want deny/(shell_parse_limit|invalid_target_path)", decC6a, err)
+		}
+		if elapsed := time.Since(startC6a); elapsed > guardLinearBudget {
+			t.Errorf("C6(a) took %s > %v", elapsed, guardLinearBudget)
+		}
+
+		// C6(b): 64 KiB HOME + git add ~/0 ... ~/60
+		var manyTildeAdd strings.Builder
+		manyTildeAdd.WriteString("HOME=")
+		manyTildeAdd.WriteString(hugeAbsHome)
+		manyTildeAdd.WriteString(" git add")
+		for i := 0; i < 60; i++ {
+			fmt.Fprintf(&manyTildeAdd, " ~/%d", i)
+		}
+		startC6b := time.Now()
+		decC6b, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       repo,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": manyTildeAdd.String()},
+		}), outHomeOpts)
+		if err != nil || decC6b.Decision != GuardDecisionDeny || decC6b.Rule != "shell_parse_limit" {
+			t.Errorf("C6(b) huge HOME + git add ~/0..59 = (%+v, %v), want deny/shell_parse_limit", decC6b, err)
+		}
+		if elapsed := time.Since(startC6b); elapsed > guardLinearBudget {
+			t.Errorf("C6(b) took %s > %v", elapsed, guardLinearBudget)
+		}
+
+		// C6(c): chained stewardkit check-tests ~/d<i> --scaffold --write --tests-doc ~/f<i>.md with 64 KiB HOME
+		var chainedCT strings.Builder
+		chainedCT.WriteString("export HOME=")
+		chainedCT.WriteString(hugeAbsHome)
+		for i := 0; i < 40; i++ {
+			fmt.Fprintf(&chainedCT, "; stewardkit check-tests ~/d%d --scaffold --write --tests-doc ~/f%d.md", i, i)
+		}
+		startC6c := time.Now()
+		decC6c, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       repo,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": chainedCT.String()},
+		}), outHomeOpts)
+		if err != nil || decC6c.Decision != GuardDecisionDeny || decC6c.Rule != "invalid_target_path" {
+			t.Errorf("C6(c) chained check-tests with huge HOME = (%+v, %v), want deny/invalid_target_path", decC6c, err)
+		}
+		if elapsed := time.Since(startC6c); elapsed > guardLinearBudget {
+			t.Errorf("C6(c) took %s > %v", elapsed, guardLinearBudget)
+		}
+
+		// C6(d): simulated Windows Platform: "windows" with 64 KiB USERPROFILE + 40x git -C ~
+		winCfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile(strict): %v", err)
+		}
+		winCfg.Mode = config.ModeProject
+		winCfg.Git.BlockedStagedGlobs = []string{".env"}
+		winOpts := GuardOptions{
+			Event:    GuardEventPreToolUse,
+			Platform: "windows",
+			Config:   winCfg,
+			HomeDir:  `C:\Users\dev`,
+			Env: map[string]string{
+				"USERPROFILE": `C:\` + strings.Repeat(`a\`, 33000),
+			},
+		}
+		var winManyC strings.Builder
+		winManyC.WriteString("git")
+		for i := 0; i < 40; i++ {
+			winManyC.WriteString(" -C ~")
+		}
+		winManyC.WriteString(" add safe.txt")
+		startC6d := time.Now()
+		decC6d, err := EvaluateGuard(ctx, "C:/repo", mustJSON(t, GuardInput{
+			Cwd:       "C:/repo",
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": winManyC.String()},
+		}), winOpts)
+		if err != nil || decC6d.Decision != GuardDecisionDeny || decC6d.Rule != "shell_parse_limit" {
+			t.Errorf("C6(d) simulated Windows huge USERPROFILE + 40x git -C ~ = (%+v, %v), want deny/shell_parse_limit", decC6d, err)
+		}
+		if elapsed := time.Since(startC6d); elapsed > guardLinearBudget {
+			t.Errorf("C6(d) took %s > %v", elapsed, guardLinearBudget)
+		}
+
+		// C7: Thousands of non-path prefix env vars on --test-cmd with 200+ inner git add commands + HOME=<repo>.
+		var c7Cmd strings.Builder
+		for i := 0; i < 2000; i++ {
+			fmt.Fprintf(&c7Cmd, "FOO_%d=val_%d ", i, i)
+		}
+		fmt.Fprintf(&c7Cmd, `HOME=%s stewardkit simplify-proof --test-cmd "sh -c '`, repoSlash)
+		for i := 0; i < 210; i++ {
+			fmt.Fprintf(&c7Cmd, "git add safe_%d.txt; ", i)
+		}
+		c7Cmd.WriteString(`git add ~/.env'"`)
+		startC7 := time.Now()
+		decC7, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       outside,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": c7Cmd.String()},
+		}), outHomeOpts)
+		if err != nil || decC7.Decision != GuardDecisionDeny || decC7.Rule != "blocked_staged_globs" {
+			t.Errorf("C7 2000 prefix env vars + 210 inner git add = (%+v, %v), want deny/blocked_staged_globs", decC7, err)
+		}
+		if elapsed := time.Since(startC7); elapsed > guardLinearBudget {
+			t.Errorf("C7 took %s > %v", elapsed, guardLinearBudget)
+		}
+	})
 }
 
 func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
@@ -4208,6 +4626,49 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 		dec2, err := EvaluateGuard(ctx, aoRepo, unbound2, aoOpts)
 		if err != nil || dec2.Decision != GuardDecisionDeny || dec2.Rule != "unbound_subagent_spawn" {
 			t.Fatalf("second distinct spawn after token consumed = (%+v, %v), want deny/unbound_subagent_spawn", dec2, err)
+		}
+
+		// C2: Identical unbound subagent spawn from a different Cwd within 5s denies and purges allow_once.json.
+		subA := filepath.Join(aoRepo, "subA")
+		subB := filepath.Join(aoRepo, "subB")
+		if err := os.MkdirAll(subA, 0o755); err != nil {
+			t.Fatalf("mkdir subA: %v", err)
+		}
+		if err := os.MkdirAll(subB, 0o755); err != nil {
+			t.Fatalf("mkdir subB: %v", err)
+		}
+		baseNow := time.Date(2026, 12, 21, 20, 30, 0, 0, time.UTC)
+		curNow := baseNow
+		cwdOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: aoHome, Env: aoEnv, Now: func() time.Time { return curNow }}
+		grCwd, err := sweepreceipt.GrantAllowOnce(ctx, aoRepo, sweepreceipt.AllowOnceOptions{
+			Action:  sweepreceipt.AllowActionAll,
+			Reason:  "C2 distinct cwd subagent test",
+			HomeDir: aoHome,
+			Env:     aoEnv,
+			Now:     cwdOpts.Now,
+		})
+		if err != nil || grCwd == nil || !grCwd.Granted {
+			t.Fatalf("GrantAllowOnce(C2 subagent): res=%+v err=%v", grCwd, err)
+		}
+		unboundA := mustJSON(t, GuardInput{
+			Cwd:       subA,
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"subagent_type": "Explore", "prompt": "Cwd-scoped check"},
+		})
+		unboundB := mustJSON(t, GuardInput{
+			Cwd:       subB,
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"subagent_type": "Explore", "prompt": "Cwd-scoped check"},
+		})
+		if dec, err := EvaluateGuard(ctx, "", unboundA, cwdOpts); err != nil || dec.Decision != GuardDecisionAllow || !dec.AllowOnceConsumed {
+			t.Fatalf("C2 subagent spawn in subA = (%+v, %v), want allow+consumed", dec, err)
+		}
+		curNow = baseNow.Add(5 * time.Millisecond)
+		if dec, err := EvaluateGuard(ctx, "", unboundB, cwdOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "unbound_subagent_spawn" {
+			t.Fatalf("C2 subagent spawn in subB (+5ms) = (%+v, %v), want deny/unbound_subagent_spawn", dec, err)
+		}
+		if _, statErr := os.Stat(grCwd.TokenPath); !os.IsNotExist(statErr) {
+			t.Fatalf("C2 subagent distinct Cwd must purge allow_once.json, statErr=%v", statErr)
 		}
 	})
 

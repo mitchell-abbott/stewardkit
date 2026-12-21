@@ -914,6 +914,20 @@ func resolveUserDotfilesAbsDir(rawDir string) (string, []string, error) {
 }
 
 func resolveHarnessTarget(capEntry HarnessHookCapability, repoRoot string, opts HarnessHookOptions) (resolvedHarnessTarget, error) {
+	target, err := resolveHarnessTargetInner(capEntry, repoRoot, opts)
+	if err != nil {
+		return resolvedHarnessTarget{}, err
+	}
+	if targetContainsDotGit(target) {
+		return resolvedHarnessTarget{}, newHooksError(
+			"invalid settings target for harness %q: resolved target enters .git control directory",
+			prescreens.RedactSecretsInText(capEntry.ID),
+		)
+	}
+	return target, nil
+}
+
+func resolveHarnessTargetInner(capEntry HarnessHookCapability, repoRoot string, opts HarnessHookOptions) (resolvedHarnessTarget, error) {
 	if customPath := strings.TrimSpace(opts.SettingsPath); customPath != "" {
 		return resolveCustomHarnessTarget(capEntry, repoRoot, customPath, opts)
 	}
