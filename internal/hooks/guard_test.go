@@ -3920,6 +3920,20 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			{"R2-2 Gap2 declare --bad non-clobber", "declare --bad HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
 			{"R2-2 Gap2 readonly -z non-clobber", "readonly -z HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
 			{"R2-2 Gap2 child sh -c resets funcDepth for local", `f() { sh -c 'local HOME=/tmp; git add ~/.env'; }; f`, "blocked_staged_globs"},
+			{"R3-1 HOME=/tmp git add ~/.env", "HOME=/tmp git add ~/.env", "blocked_staged_globs"},
+			{"R3-1 HOME=/tmp sweep-prep --out ~/.git/hooks/pre-push", "HOME=/tmp stewardkit sweep-prep --out ~/.git/hooks/pre-push", "git_hook_bypass"},
+			{"R3-1 HOME=/tmp simplify-proof ~ --test-cmd git add .env", "HOME=/tmp stewardkit simplify-proof ~ --test-cmd 'git add .env'", "blocked_staged_globs"},
+			{"R3-1 harness install --user --home /tmp --settings ~/docs/intent.md", "stewardkit hooks harness install --user --home /tmp --harness claude --settings ~/docs/intent.md", "protected_files"},
+			{"R3-4 command -v export HOME=/tmp", "command -v export HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R3-4 command -V export HOME=/tmp", "command -V export HOME=/tmp; stewardkit sweep-prep --out ~/.git/hooks/pre-push", "git_hook_bypass"},
+			{"R3-4 command -v eval HOME=/tmp", "command -v eval 'HOME=/tmp'; git add ~/.env", "blocked_staged_globs"},
+			{"R3-4 /nonexistent/export HOME=/tmp", "/nonexistent/export HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R3-4 EXPORT HOME=/tmp", "EXPORT HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R3-4 /bin/eval HOME=/tmp", "/bin/eval 'HOME=/tmp'; git add ~/.env", "blocked_staged_globs"},
+			{"R3-4 noglob export HOME=/tmp", "noglob export HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R3-4 /usr/bin/time export HOME=/tmp", "/usr/bin/time export HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R3-4 declare -g HOME=/tmp", "declare -g HOME=/tmp; git add ~/.env", "blocked_staged_globs"},
+			{"R3-4 HOME=/tmp failed redir", "HOME=/tmp </nonexistent; git add ~/.env", "blocked_staged_globs"},
 		} {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 				Cwd:       outside,
@@ -3930,6 +3944,15 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
 				t.Errorf("%s = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
 			}
+		}
+
+		// R3-1 Lead check: HERMES_HOME=~/docs with --home /tmp must still expand ~ against outer HOME=<repo>.
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       outside,
+			ToolName:  "Bash",
+			ToolInput: map[string]any{"command": "HERMES_HOME=~/docs stewardkit hooks harness install --user --home /tmp --harness hermes"},
+		}), repoHomeOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "hard_ban_1_lead_edit" {
+			t.Errorf("R3-1 Lead HERMES_HOME=~/docs --home /tmp = (%+v, %v), want deny/hard_ban_1_lead_edit", dec, err)
 		}
 
 		// C3(a) positive + C3(b) nested sh -c + C3(c) pre-classification --test-cmd hop env + C3(d) 2-level env-only hop.
@@ -4130,6 +4153,48 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 				fmt.Sprintf(`while stewardkit sweep-prep --out ~/.git/hooks/pre-push; do HOME=%s; done`, repoSlash),
 				"git_hook_bypass",
 			},
+			{
+				"R3-5 for break HOME=<repo> before HOME=/tmp",
+				"backend",
+				fmt.Sprintf(`for _ in 1; do HOME=%s; break; HOME=/tmp; done; stewardkit sweep-prep --out ~/.git/hooks/pre-push`, repoSlash),
+				"git_hook_bypass",
+			},
+			{
+				"R3-5 for continue back-edge HOME=<repo> before HOME=/tmp",
+				"backend",
+				fmt.Sprintf(`for _ in 1 2; do stewardkit sweep-prep --out ~/.git/hooks/pre-push; HOME=%s; continue; HOME=/tmp; done`, repoSlash),
+				"git_hook_bypass",
+			},
+			{
+				"R3-5 func return HOME=<repo> before HOME=/tmp",
+				"backend",
+				fmt.Sprintf(`f() { HOME=%s; return; HOME=/tmp; }; f; git add ~/.env`, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"R3-5 shopt -s lastpipe true | HOME=<repo>",
+				"backend",
+				fmt.Sprintf(`shopt -s lastpipe; true | HOME=%s; git add ~/.env`, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"R3-5 sh -c HOME=<repo> eval true; git add ~/.env",
+				"backend",
+				fmt.Sprintf(`sh -c 'HOME=%s eval true; git add ~/.env'`, repoSlash),
+				"blocked_staged_globs",
+			},
+			{
+				"R3-5 HOME=<repo> export FOO=1; sweep-prep --out ~/.git/hooks/pre-push",
+				"backend",
+				fmt.Sprintf(`HOME=%s export FOO=1; stewardkit sweep-prep --out ~/.git/hooks/pre-push`, repoSlash),
+				"git_hook_bypass",
+			},
+			{
+				"R3-5 HOME+=<repo>; git add ~/.env",
+				"backend",
+				fmt.Sprintf(`HOME+=%s; git add ~/.env`, repoSlash),
+				"blocked_staged_globs",
+			},
 		} {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 				Cwd:       outside,
@@ -4310,6 +4375,90 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 		}
 		if elapsed := time.Since(startC7); elapsed > guardLinearBudget {
 			t.Errorf("C7 took %s > %v", elapsed, guardLinearBudget)
+		}
+
+		// R3-5 unset HOME & env -u HOME fall back to opts.HomeDir (<repo>) even when Env["HOME"] is <outside>.
+		unsetHomeOpts := GuardOptions{
+			Event:   GuardEventPreToolUse,
+			HomeDir: repo,
+			Env: map[string]string{
+				"HOME":            outside,
+				"USERPROFILE":     "",
+				"XDG_CONFIG_HOME": env["XDG_CONFIG_HOME"],
+				"XDG_STATE_HOME":  env["XDG_STATE_HOME"],
+				"XDG_CACHE_HOME":  env["XDG_CACHE_HOME"],
+			},
+		}
+		for _, tc := range []struct {
+			name string
+			cmd  string
+		}{
+			{"R3-5 unset HOME fallback to HomeDir", "unset HOME; git add ~/.env"},
+			{"R3-5 env -u HOME fallback to HomeDir", "env -u HOME git add ~/.env"},
+			{"R3-5 env --unset=HOME fallback to HomeDir", "env --unset=HOME git add ~/.env"},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       outside,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), unsetHomeOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "blocked_staged_globs" {
+				t.Errorf("%s = (%+v, %v), want deny/blocked_staged_globs", tc.name, dec, err)
+			}
+		}
+
+		// R3-2 (PERF-R3-1): HOME=/a + 2000 nested `for _; do ... done` wrapping 250 `git status` commands stays linear.
+		var r32Cmd strings.Builder
+		r32Cmd.WriteString("HOME=/a; ")
+		for i := 0; i < 2000; i++ {
+			r32Cmd.WriteString("for _ in 1; do ")
+		}
+		for i := 0; i < 250; i++ {
+			r32Cmd.WriteString("git status; ")
+		}
+		for i := 0; i < 2000; i++ {
+			r32Cmd.WriteString("done; ")
+		}
+		startR32 := time.Now()
+		_, errR32 := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       outside,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": r32Cmd.String()},
+		}), outHomeOpts)
+		if errR32 != nil {
+			t.Errorf("R3-2 2000 nested for loops unexpected err: %v", errR32)
+		}
+		if elapsed := time.Since(startR32); elapsed > guardLinearBudget {
+			t.Errorf("R3-2 2000 nested for loops took %s > %v", elapsed, guardLinearBudget)
+		}
+
+		// R3-3 (PERF-R3-2): 4 conditional 64 KiB HOME candidates + 4 ~/ XDG_* candidates + 256 `skills cache clear` denies invalid_target_path within budget.
+		var r33Cmd strings.Builder
+		for i := 0; i < 4; i++ {
+			fmt.Fprintf(&r33Cmd, "HOME=/%d/%s; ", i, hugeRelHome)
+		}
+		for _, k := range []string{"XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA"} {
+			for i := 0; i < 4; i++ {
+				fmt.Fprintf(&r33Cmd, "%s=~/%s_%d; ", k, k, i)
+			}
+		}
+		for i := 0; i < 256; i++ {
+			r33Cmd.WriteString("stewardkit skills cache clear; ")
+		}
+		startR33 := time.Now()
+		decR33, errR33 := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       outside,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": r33Cmd.String()},
+		}), outHomeOpts)
+		if errR33 != nil || decR33.Decision != GuardDecisionDeny || (decR33.Rule != "invalid_target_path" && decR33.Rule != "shell_parse_limit") {
+			t.Errorf("R3-3 4x64KiB HOME + XDG + 256 skills cache clear = (%+v, %v), want deny/(invalid_target_path|shell_parse_limit)", decR33, errR33)
+		}
+		if elapsed := time.Since(startR33); elapsed > guardLinearBudget {
+			t.Errorf("R3-3 took %s > %v", elapsed, guardLinearBudget)
 		}
 	})
 }

@@ -35,6 +35,11 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R2-2` | Keep | Bar #3 (Medium) | Closed | internal/hooks/guard.go — unified applyDeclBuiltinPathEnv ignoring top-level local, non-assigning -p/-f/-F decls, and tracking readonly/-r and non-clobber flags (-i/-n/-a/-A). |
 | `PRE130C-R2-3` | Keep | Bar #3 (Low) | Closed | internal/hooks/git_run.go — case-insensitive refs/heads/, refs/remotes/, and refs/ prefix handling (cutRefPrefix/hasRefPrefix/isPrePushBranchUpdate) across all pre-push siblings under core.ignorecase=true. |
 | `PRE130C-R2-4` | Keep | Tier 2 Simplification (Low) | Closed | internal/hooks/guard.go — consolidated duplicate path-env scanning into single zero-allocation forEachStewardkitPathEnv primitive (R2-SIMP-1). |
+| `PRE130C-R3-1` | Keep | Bar #3 (High) | Closed | internal/hooks/guard.go — monotonic observedPathEnv + union(envHomes, effHomes) in ectx.tildeHomes() preventing command-prefix HOME/USERPROFILE and --home from clobbering parent-shell tilde expansion. |
+| `PRE130C-R3-2` | Keep | Bar #1 (High) | Closed | internal/hooks/guard.go — deleted control-flow scope-save/restore and joinLoopBackEdgePathEnv cloning in favor of single linear AST collection into command-wide observedPathEnv. |
+| `PRE130C-R3-3` | Keep | Bar #1 (High) | Closed | internal/hooks/guard.go — memoized guardPathBudget.joinCached, skipTargets short-circuit, and map[string]struct{} dedup inside classifyStewardkitCommand. |
+| `PRE130C-R3-4` | Keep | Bar #3 (High) | Closed | internal/hooks/guard.go — eliminated all fail-open path-env clobbering vectors (command -v/-V, path/case aliases, noglob,/usr/bin/time, cross-shell declare/typeset/builtin, failing redirections) via strictly monotonic observedPathEnv. |
+| `PRE130C-R3-5` | Keep | Bar #3 (High) | Closed | internal/hooks/guard.go — eliminated break/continue/return dead-tail clobbering, FuncDecl/lastpipe scope drops, and POSIX special-builtin prefix drops via command-wide monotonic observedPathEnv. |
 
 ## Completed Branches
 
