@@ -773,5 +773,56 @@ func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
 		if c := findHookCheck(t, resBlocked.Checks, "blocked_staged_globs"); c.Status != checks.StatusFail {
 			t.Errorf("unborn HEAD blocked_staged_globs = %+v, want FAIL", c)
 		}
+
+		// (b) Existing repo with 1 commit + `git checkout --orphan bypass` + staged docs/intent.md:
+		// MUST FAIL both protected_files and check_bar (never misclassified as initial repo commit!).
+		orphanRepo, orphanHome, orphanEnv := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, orphanRepo, "checkout", "--orphan", "bypass")
+		writeTestFile(t, filepath.Join(orphanRepo, "docs", "intent.md"), "# Tampered Intent\n", 0o644)
+		runTestGit(t, orphanRepo, "add", "docs/intent.md")
+		resOrphanProt, err := RunGitHook(ctx, orphanRepo, "pre-commit", nil, nil, GitHookOptions{
+			HomeDir: orphanHome,
+			Env:     orphanEnv,
+		})
+		if err != nil || !resOrphanProt.Blocked || resOrphanProt.OK {
+			t.Fatalf("orphan branch in existing repo expected block, got (%+v, %v)", resOrphanProt, err)
+		}
+		if c := findHookCheck(t, resOrphanProt.Checks, "protected_files"); c.Status != checks.StatusFail {
+			t.Errorf("orphan branch protected_files = %+v, want FAIL", c)
+		}
+		if c := findHookCheck(t, resOrphanProt.Checks, "check_bar"); c.Status != checks.StatusFail {
+			t.Errorf("orphan branch check_bar = %+v, want FAIL", c)
+		}
+
+		// (c) Existing repo with 1 commit + `git branch -m main old && git checkout --orphan main`:
+		// MUST FAIL default_branch (and check_bar).
+		orphanMainRepo, orphanMainHome, orphanMainEnv := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, orphanMainRepo, "branch", "-m", "main", "old")
+		runTestGit(t, orphanMainRepo, "checkout", "--orphan", "main")
+		writeTestFile(t, filepath.Join(orphanMainRepo, "app.go"), "package main\nfunc x() {}\n", 0o644)
+		runTestGit(t, orphanMainRepo, "add", "app.go")
+		resOrphanMain, err := RunGitHook(ctx, orphanMainRepo, "pre-commit", nil, nil, GitHookOptions{
+			HomeDir: orphanMainHome,
+			Env:     orphanMainEnv,
+		})
+		if err != nil || !resOrphanMain.Blocked || resOrphanMain.OK {
+			t.Fatalf("orphan main branch in existing repo expected block, got (%+v, %v)", resOrphanMain, err)
+		}
+		if c := findHookCheck(t, resOrphanMain.Checks, "default_branch"); c.Status != checks.StatusFail {
+			t.Errorf("orphan main branch default_branch = %+v, want FAIL", c)
+		}
+		if c := findHookCheck(t, resOrphanMain.Checks, "check_bar"); c.Status != checks.StatusFail {
+			t.Errorf("orphan main branch check_bar = %+v, want FAIL", c)
+		}
+
+		// (d) Canceled context fails closed immediately.
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if resCancel, cerr := RunGitHook(canceledCtx, orphanRepo, "pre-commit", nil, nil, GitHookOptions{
+			HomeDir: orphanHome,
+			Env:     orphanEnv,
+		}); cerr == nil {
+			t.Errorf("canceled context RunGitHook expected error, got (%+v, nil)", resCancel)
+		}
 	})
 }

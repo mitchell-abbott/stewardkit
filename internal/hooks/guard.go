@@ -3706,7 +3706,7 @@ func collectRequiredAllowOnceActions(
 	opts GuardOptions,
 	caseInsensitive, nonGitGlobal bool,
 ) []requiredAllowOnce {
-	if resolvedRoot == "" {
+	if resolvedRoot == "" || nonGitGlobal {
 		return nil
 	}
 	var required []requiredAllowOnce
@@ -3795,6 +3795,9 @@ func evaluatePreToolUse(
 	if !isFileWrite && !isShell {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
+	if nonGitGlobal && !isShell {
+		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
+	}
 
 	var insideRepoPaths []string
 	var unresolvableTargets []string
@@ -3837,7 +3840,7 @@ func evaluatePreToolUse(
 	}
 
 	// Active sweep freeze (ALL sessions): block repo writes and mutating git while frozen.
-	if resolvedRoot != "" && (len(insideRepoPaths) > 0 || hasMutatingGit) {
+	if !nonGitGlobal && resolvedRoot != "" && (len(insideRepoPaths) > 0 || hasMutatingGit) {
 		if dec, err := checkPreToolUseFreeze(ctx, resolvedRoot, cfg, event, opts); err != nil || dec != nil {
 			return dec, err
 		}
@@ -4242,7 +4245,7 @@ func EvaluateGuard(
 	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
 
 	if event == GuardEventStop {
-		return evaluateStopHook(ctx, resolvedRoot, cfg, input, opts, effectiveFormat)
+		return evaluateStopHook(ctx, resolvedRoot, cfg, input, opts, effectiveFormat, nonGitGlobal)
 	}
 
 	if event == GuardEventPostToolUse {

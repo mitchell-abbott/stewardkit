@@ -33,7 +33,8 @@ func newInitHookAction(scope, harness, target, action, detail string) initHookAc
 }
 
 // applyHarnessHooks evaluates or installs lifecycle hooks for a single canonical
-// harness, driven strictly from the canonical hooks capability registry.
+// harness via hooks.InstallHarnessHooks (honoring DryRun so dry-run validates
+// malformed configs and unmanaged scripts identically to live writes).
 func applyHarnessHooks(
 	ctx context.Context,
 	harnessID string,
@@ -64,22 +65,7 @@ func applyHarnessHooks(
 		UserLevel: userLevel,
 		HomeDir:   homeDir,
 		Config:    cfg,
-	}
-
-	if dryRun {
-		res, cerr := hooks.CheckHarnessHooks(ctx, repoRoot, opts)
-		if cerr != nil {
-			return "", "", "", cerr
-		}
-		targetPath := prescreens.RedactSecretsInText(res.SettingsPath)
-		switch res.Action {
-		case hooks.HarnessActionUpToDate:
-			return "unchanged", targetPath, "hooks up to date", nil
-		case hooks.HarnessActionExcluded:
-			return "skip", targetPath, "excluded by user config", nil
-		default:
-			return "install", targetPath, "events: " + prescreens.RedactSecretsInText(strings.Join(capEntry.Events, ", ")), nil
-		}
+		DryRun:    dryRun,
 	}
 
 	res, ierr := hooks.InstallHarnessHooks(ctx, repoRoot, opts)
@@ -91,11 +77,19 @@ func applyHarnessHooks(
 	if act == hooks.HarnessActionExcluded {
 		return "skip", targetPath, "excluded by user config", nil
 	}
+
 	events := res.Events
 	if len(events) == 0 {
 		events = capEntry.Events
 	}
-	return act, targetPath, "events: " + prescreens.RedactSecretsInText(strings.Join(events, ", ")), nil
+	eventsDetail := "events: " + prescreens.RedactSecretsInText(strings.Join(events, ", "))
+	if dryRun {
+		if act == hooks.HarnessActionUpToDate {
+			return "unchanged", targetPath, "hooks up to date", nil
+		}
+		return "install", targetPath, eventsDetail, nil
+	}
+	return act, targetPath, eventsDetail, nil
 }
 
 // installGlobalUserHooks installs (or previews under dryRun) user-level harness
@@ -136,6 +130,63 @@ func installGlobalUserHooks(
 	return out, nil
 }
 
+// installInitGitHooks installs (or previews under dryRun) StewardKit's native
+// Git hooks during `stewardkit init`, preserving any custom owner-managed hooks.
+func installInitGitHooks(
+	ctx context.Context,
+	repo string,
+	projCfg *config.Config,
+	dryRun bool,
+) (hookActions []initHookActionJSON, warnings []string, errs []string) {
+	if gitutil.FindGitRootPureFS(repo) == "" {
+		skipped := []initHookActionJSON{newInitHookAction("git", "", "git-hooks", "skipped", "not a git repository")}
+		return skipped, nil, nil
+	}
+
+	st, err := hooks.StatusGitHooks(ctx, repo, hooks.GitHookOptions{Config: projCfg})
+	if err != nil {
+		errList := []string{prescreens.RedactSecretsInText(fmt.Sprintf("git hooks: %v", err))}
+		return nil, nil, errList
+	}
+
+	var upToDate []string
+	var missing []string
+	for _, entry := range st.Entries {
+		switch entry.Status {
+		case hooks.HookStatusCustomExisting:
+			detail := "custom hook exists (run 'stewardkit hooks install --force' to overwrite)"
+			hookActions = append(hookActions, newInitHookAction("git", "", entry.Name, "skipped", detail))
+			warnings = append(warnings, prescreens.RedactSecretsInText(fmt.Sprintf("git hook %s: %s", entry.Name, detail)))
+		case hooks.HookStatusInstalled:
+			upToDate = append(upToDate, entry.Name)
+		case hooks.HookStatusMissing:
+			missing = append(missing, entry.Name)
+		}
+	}
+	if len(upToDate) > 0 {
+		hookActions = append(hookActions, newInitHookAction("git", "", "git-hooks", "up_to_date", strings.Join(upToDate, ", ")))
+	}
+	if len(missing) == 0 {
+		return hookActions, warnings, errs
+	}
+	if dryRun {
+		hookActions = append(hookActions, newInitHookAction("git", "", "git-hooks", "install", strings.Join(missing, ", ")))
+		return hookActions, warnings, errs
+	}
+
+	res, ierr := hooks.InstallGitHooks(ctx, repo, hooks.GitHookOptions{
+		Hooks:  missing,
+		Force:  false,
+		Config: projCfg,
+	})
+	if ierr != nil {
+		errs = append(errs, prescreens.RedactSecretsInText(fmt.Sprintf("git hooks: %v", ierr)))
+	} else if len(res.Installed) > 0 {
+		hookActions = append(hookActions, newInitHookAction("git", "", "git-hooks", "installed", strings.Join(res.Installed, ", ")))
+	}
+	return hookActions, warnings, errs
+}
+
 // installInitRepoHooks installs (or previews under dryRun) native Git hooks and
 // repo-level harness lifecycle hooks during `stewardkit init`.
 func installInitRepoHooks(
@@ -145,8 +196,6 @@ func installInitRepoHooks(
 	hasExplicitHarnesses bool,
 	dryRun bool,
 ) (hookActions []initHookActionJSON, warnings []string, errs []string) {
-	hookActions = []initHookActionJSON{}
-
 	// Load project config without ambient local/user config so `stewardkit init`
 	// stays deterministic and sandbox-safe (matching installer.InitRepo/SyncRepo).
 	var projCfg *config.Config
@@ -155,57 +204,14 @@ func installInitRepoHooks(
 	} else {
 		projCfg = &config.Config{Mode: config.ModeProject, Profile: "standard"}
 	}
-	if projCfg.Mode != config.ModeProject {
-		projCfg.Mode = config.ModeProject
+	projCfg.Mode = config.ModeProject
+
+	hookActions, warnings, errs = installInitGitHooks(ctx, repo, projCfg, dryRun)
+	if hookActions == nil {
+		hookActions = []initHookActionJSON{}
 	}
 
-	// A. Native Git hooks (pre-commit, pre-push, commit-msg).
-	if gitutil.FindGitRootPureFS(repo) == "" {
-		hookActions = append(hookActions, newInitHookAction("git", "", "git-hooks", "skipped", "not a git repository"))
-	} else {
-		st, err := hooks.StatusGitHooks(ctx, repo, hooks.GitHookOptions{Config: projCfg})
-		if err != nil {
-			errs = append(errs, prescreens.RedactSecretsInText(fmt.Sprintf("git hooks: %v", err)))
-		} else if st.Mode == config.ModeExcluded {
-			hookActions = append(hookActions, newInitHookAction("git", "", "git-hooks", "skipped", "excluded by user config"))
-		} else {
-			var upToDate []string
-			var missing []string
-			for _, entry := range st.Entries {
-				switch entry.Status {
-				case hooks.HookStatusCustomExisting:
-					detail := "custom hook exists (run 'stewardkit hooks install --force' to overwrite)"
-					hookActions = append(hookActions, newInitHookAction("git", "", entry.Name, "skipped", detail))
-					warnings = append(warnings, prescreens.RedactSecretsInText(fmt.Sprintf("git hook %s: %s", entry.Name, detail)))
-				case hooks.HookStatusInstalled:
-					upToDate = append(upToDate, entry.Name)
-				case hooks.HookStatusMissing:
-					missing = append(missing, entry.Name)
-				}
-			}
-			if len(upToDate) > 0 {
-				hookActions = append(hookActions, newInitHookAction("git", "", "git-hooks", "up_to_date", strings.Join(upToDate, ", ")))
-			}
-			if len(missing) > 0 {
-				if dryRun {
-					hookActions = append(hookActions, newInitHookAction("git", "", "git-hooks", "install", strings.Join(missing, ", ")))
-				} else {
-					res, ierr := hooks.InstallGitHooks(ctx, repo, hooks.GitHookOptions{
-						Hooks:  missing,
-						Force:  false,
-						Config: projCfg,
-					})
-					if ierr != nil {
-						errs = append(errs, prescreens.RedactSecretsInText(fmt.Sprintf("git hooks: %v", ierr)))
-					} else if len(res.Installed) > 0 {
-						hookActions = append(hookActions, newInitHookAction("git", "", "git-hooks", "installed", strings.Join(res.Installed, ", ")))
-					}
-				}
-			}
-		}
-	}
-
-	// B. Repo-level harness lifecycle hooks (explicit subset or detected global harnesses).
+	// Repo-level harness lifecycle hooks (explicit subset or detected global harnesses).
 	var targetHarnesses []string
 	useExplicit := hasExplicitHarnesses && !slices.ContainsFunc(explicitHarnesses, func(s string) bool {
 		return strings.EqualFold(strings.TrimSpace(s), config.HarnessesAll)

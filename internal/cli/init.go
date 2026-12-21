@@ -26,6 +26,7 @@ type initJSONPayload struct {
 	GitattributesStatus *string              `json:"gitattributes_status"`
 	Actions             []syncActionJSON     `json:"actions"`
 	HookActions         []initHookActionJSON `json:"hook_actions"`
+	Warnings            []string             `json:"warnings"`
 	Errors              []string             `json:"errors"`
 }
 
@@ -354,6 +355,7 @@ func (a *App) newInitCommand() *cobra.Command {
 					GitattributesStatus: prescreens.RedactStringPtr(report.GitattributesStatus),
 					Actions:             toSyncActionJSON(report.Results),
 					HookActions:         hookActions,
+					Warnings:            prescreens.RedactStringSlice(hookWarnings),
 					Errors:              prescreens.RedactStringSlice(report.Errors),
 				}
 				return a.emitCommandJSONStatus("init", payload, report.OK())
@@ -397,12 +399,14 @@ func (a *App) newInitCommand() *cobra.Command {
 					status = "INFO"
 				}
 				label := "hooks:" + sanitizeTableCell(ha.Target)
-				detail := fmt.Sprintf("%s%s (%s)", prefix, sanitizeTableCell(ha.Action), sanitizeTableCell(ha.Detail))
 				if ha.Scope == "harness" {
 					label = "hooks:" + sanitizeTableCell(ha.Harness)
-					if ha.Target != "" && ha.Target != ha.Harness {
-						detail = fmt.Sprintf("%s%s (%s: %s)", prefix, sanitizeTableCell(ha.Action), sanitizeTerminalPath(ha.Target), sanitizeTableCell(ha.Detail))
-					}
+				}
+				var detail string
+				if ha.Scope == "harness" && ha.Target != "" && ha.Target != ha.Harness {
+					detail = fmt.Sprintf("%s%s (%s: %s)", prefix, sanitizeTableCell(ha.Action), sanitizeTerminalPath(ha.Target), sanitizeTableCell(ha.Detail))
+				} else {
+					detail = fmt.Sprintf("%s%s (%s)", prefix, sanitizeTableCell(ha.Action), sanitizeTableCell(ha.Detail))
 				}
 				rows = append(rows, [3]string{status, label, detail})
 			}

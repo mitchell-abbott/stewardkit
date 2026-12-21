@@ -693,6 +693,51 @@ protected_files = ["docs/intent.md", "cwd_fallback_locked.txt"]
 		if _, err := os.Stat(filepath.Join(noHookHome, ".claude", "settings.json")); !os.IsNotExist(err) {
 			t.Errorf("--no-hooks must not write ~/.claude/settings.json (err=%v)", err)
 		}
+
+		// 4. DH-R1-2: --dry-run fails closed on malformed ~/.claude/settings.json and unmanaged Cline scripts with zero writes.
+		badClaudeHome := t.TempDir()
+		badClaudeSettings := filepath.Join(badClaudeHome, ".claude", "settings.json")
+		if err := os.MkdirAll(filepath.Dir(badClaudeSettings), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(badClaudeSettings, []byte("{broken"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, badClaudeOut, _ := runCLI(t, nil,
+			"install-global", "--mode", "copy",
+			"--harnesses", "claude",
+			"--home", badClaudeHome, "--dry-run", "--json",
+		)
+		if code != 1 {
+			t.Errorf("install-global --dry-run on malformed claude settings exit = %d, want 1 (out=%s)", code, badClaudeOut)
+		}
+		if got, err := os.ReadFile(badClaudeSettings); err != nil || string(got) != "{broken" {
+			t.Errorf("malformed claude settings mutated during --dry-run: got %q (err=%v)", string(got), err)
+		}
+
+		badClineHome := t.TempDir()
+		badClineScript := filepath.Join(badClineHome, "Documents", "Cline", "Hooks", "PreToolUse")
+		if err := os.MkdirAll(filepath.Dir(badClineScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		unmanagedBody := "#!/bin/sh\necho unmanaged-cline\n"
+		if err := os.WriteFile(badClineScript, []byte(unmanagedBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, badClineOut, _ := runCLI(t, nil,
+			"install-global", "--mode", "copy",
+			"--harnesses", "cline",
+			"--home", badClineHome, "--dry-run", "--json",
+		)
+		if code != 1 {
+			t.Errorf("install-global --dry-run on unmanaged cline script exit = %d, want 1 (out=%s)", code, badClineOut)
+		}
+		if got, err := os.ReadFile(badClineScript); err != nil || string(got) != unmanagedBody {
+			t.Errorf("unmanaged cline script mutated during --dry-run: got %q (err=%v)", string(got), err)
+		}
+		if _, err := os.Stat(filepath.Join(badClineHome, "Documents", "Cline", "Hooks", "PostToolUse")); !os.IsNotExist(err) {
+			t.Errorf("install-global --dry-run must not write PostToolUse on unmanaged PreToolUse (err=%v)", err)
+		}
 	})
 
 	t.Run("init_default_hooks_git_harness_custom_hook_dry_run_and_no_hooks", func(t *testing.T) {
@@ -761,6 +806,10 @@ protected_files = ["docs/intent.md", "cwd_fallback_locked.txt"]
 		if ocAct, ok := findHookAction(haList, "harness", "opencode", "", "skipped"); !ok || !strings.Contains(ocAct["detail"].(string), "not applicable") {
 			t.Errorf("expected opencode skipped (not applicable), got %+v", ocAct)
 		}
+		// DH-R1-4: clean init --json always emits non-nil empty warnings array [].
+		if cleanWarnings, ok := payload["warnings"].([]any); !ok || len(cleanWarnings) != 0 {
+			t.Errorf("clean init --json warnings = %#v, want non-nil empty []", payload["warnings"])
+		}
 
 		// 2. Existing custom .git/hooks/pre-commit: preserved verbatim, pre-push + commit-msg installed, exit 0.
 		customRepo := makeTempDirResolved(t)
@@ -779,6 +828,12 @@ protected_files = ["docs/intent.md", "cwd_fallback_locked.txt"]
 		customHA, _ := customPayload["hook_actions"].([]any)
 		if _, ok := findHookAction(customHA, "git", "", "pre-commit", "skipped"); !ok {
 			t.Errorf("expected pre-commit skipped action, got %+v", customHA)
+		}
+		// DH-R1-4: custom hook warning must be exposed in init --json warnings.
+		if customWarnings, ok := customPayload["warnings"].([]any); !ok || len(customWarnings) == 0 {
+			t.Errorf("custom pre-commit init --json warnings = %#v, want non-empty warning list", customPayload["warnings"])
+		} else if w0, _ := customWarnings[0].(string); !strings.Contains(w0, "pre-commit") || !strings.Contains(w0, "custom hook exists") {
+			t.Errorf("custom pre-commit warning[0] = %q, want pre-commit custom hook exists message", w0)
 		}
 		if gotBytes, err := os.ReadFile(customHookPath); err != nil || string(gotBytes) != customBody {
 			t.Errorf("custom pre-commit hook was modified: got %q (err=%v), want %q", string(gotBytes), err, customBody)
@@ -847,6 +902,31 @@ protected_files = ["docs/intent.md", "cwd_fallback_locked.txt"]
 		code, detOut, _ := runCLI(t, nil, "init", noHookRepo, "--detect", "--no-hooks", "--json")
 		if code != 1 || !strings.Contains(detOut, "cannot combine --detect") || !strings.Contains(detOut, "--no-hooks") {
 			t.Errorf("init --detect --no-hooks expected exit 1 conflict error, got code=%d out=%q", code, detOut)
+		}
+
+		// 7. DH-R1-2: init --dry-run fails closed on malformed .claude/settings.json and unmanaged .clinerules/hooks/PreToolUse.
+		badClaudeRepo := makeTempDirResolved(t)
+		writeFixtureFile(t, badClaudeRepo, ".claude/settings.json", "{broken")
+		code, badClaudeRepoOut, _ := runCLI(t, nil, "init", badClaudeRepo, "--harnesses", "claude", "--dry-run", "--json")
+		if code != 1 {
+			t.Errorf("init --dry-run on malformed .claude/settings.json exit = %d, want 1 (out=%s)", code, badClaudeRepoOut)
+		}
+		if got, err := os.ReadFile(filepath.Join(badClaudeRepo, ".claude", "settings.json")); err != nil || string(got) != "{broken" {
+			t.Errorf("malformed .claude/settings.json mutated during init --dry-run: got %q (err=%v)", string(got), err)
+		}
+
+		badClineRepo := makeTempDirResolved(t)
+		unmanagedRepoScript := "#!/bin/sh\necho unmanaged-repo-cline\n"
+		writeFixtureFile(t, badClineRepo, ".clinerules/hooks/PreToolUse", unmanagedRepoScript)
+		code, badClineRepoOut, _ := runCLI(t, nil, "init", badClineRepo, "--harnesses", "cline", "--dry-run", "--json")
+		if code != 1 {
+			t.Errorf("init --dry-run on unmanaged .clinerules/hooks/PreToolUse exit = %d, want 1 (out=%s)", code, badClineRepoOut)
+		}
+		if got, err := os.ReadFile(filepath.Join(badClineRepo, ".clinerules", "hooks", "PreToolUse")); err != nil || string(got) != unmanagedRepoScript {
+			t.Errorf("unmanaged .clinerules/hooks/PreToolUse mutated during init --dry-run: got %q (err=%v)", string(got), err)
+		}
+		if _, err := os.Stat(filepath.Join(badClineRepo, ".clinerules", "hooks", "PostToolUse")); !os.IsNotExist(err) {
+			t.Errorf("init --dry-run must not write PostToolUse on unmanaged PreToolUse (err=%v)", err)
 		}
 	})
 }

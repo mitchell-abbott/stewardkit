@@ -2220,6 +2220,35 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 			if err != nil || decNGEdit.Decision != GuardDecisionAllow || decNGEdit.Mode != config.ModeGlobal {
 				t.Fatalf("non-git (%s) file edit = (%+v, %v), want allow/global", tc.name, decNGEdit, err)
 			}
+			// DH-R1-3: non-git PreToolUse Write with invalid/NUL target path AND corrupt/active freeze lock still returns allow!
+			decNGInvalidWrite, err := EvaluateGuard(ctx, nonGitDir, mustJSON(t, GuardInput{
+				ToolName:  "Write",
+				ToolInput: map[string]any{"file_path": "bad\x00path.txt"},
+			}), ngPre)
+			if err != nil || decNGInvalidWrite.Decision != GuardDecisionAllow || decNGInvalidWrite.Mode != config.ModeGlobal {
+				t.Fatalf("non-git (%s) invalid-path Write = (%+v, %v), want allow/global", tc.name, decNGInvalidWrite, err)
+			}
+			// DH-R1-3: non-git Stop and Write return silent allow even when an external freeze lock is corrupt.
+			fRes, ferr := sweepreceipt.ReadFreezeState(ctx, nonGitDir, sweepreceipt.FreezeOptions{HomeDir: tc.home, Env: tc.env})
+			if ferr != nil || fRes == nil || fRes.FreezePath == "" {
+				t.Fatalf("ReadFreezeState(nonGitDir) = (%+v, %v), want non-empty FreezePath", fRes, ferr)
+			}
+			writeTestFile(t, fRes.FreezePath, "{corrupt freeze json", 0o600)
+			decNGWriteCorruptFreeze, err := EvaluateGuard(ctx, nonGitDir, mustJSON(t, GuardInput{
+				ToolName:  "Write",
+				ToolInput: map[string]any{"file_path": filepath.Join(nonGitDir, "notes.txt")},
+			}), ngPre)
+			if err != nil || decNGWriteCorruptFreeze.Decision != GuardDecisionAllow {
+				t.Fatalf("non-git (%s) Write with corrupt freeze = (%+v, %v), want allow", tc.name, decNGWriteCorruptFreeze, err)
+			}
+			decNGStop, err := EvaluateGuard(ctx, nonGitDir, mustJSON(t, map[string]any{"hook_event_name": "Stop"}), GuardOptions{
+				Event:   GuardEventStop,
+				HomeDir: tc.home,
+				Env:     tc.env,
+			})
+			if err != nil || decNGStop.Decision != GuardDecisionAllow || decNGStop.Mode != config.ModeGlobal {
+				t.Fatalf("non-git (%s) Stop with corrupt freeze = (%+v, %v), want allow/global", tc.name, decNGStop, err)
+			}
 			writeTestFile(t, filepath.Join(nonGitDir, "docs", "tests.md"), "100/100 passed\n", 0o644)
 			decNGPostWrite, err := EvaluateGuard(ctx, nonGitDir, mustJSON(t, GuardInput{
 				ToolName:  "Write",

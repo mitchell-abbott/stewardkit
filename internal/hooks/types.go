@@ -568,6 +568,7 @@ type CompactReminderOutput = CompactReminderResult
 type HarnessHookOptions struct {
 	Harness      string            `json:"harness,omitempty"`
 	UserLevel    bool              `json:"user_level,omitempty"`
+	DryRun       bool              `json:"dry_run,omitempty"`
 	SettingsPath string            `json:"settings_path,omitempty"`
 	HomeDir      string            `json:"home_dir,omitempty"`
 	Config       *config.Config    `json:"-"`
@@ -583,6 +584,7 @@ func (o *HarnessHookOptions) RedactedCopy() HarnessHookOptions {
 	return HarnessHookOptions{
 		Harness:      prescreens.RedactSecretsInText(o.Harness),
 		UserLevel:    o.UserLevel,
+		DryRun:       o.DryRun,
 		SettingsPath: prescreens.RedactSecretsInText(o.SettingsPath),
 		HomeDir:      prescreens.RedactSecretsInText(o.HomeDir),
 		Config:       o.Config,

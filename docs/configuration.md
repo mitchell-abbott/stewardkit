@@ -492,7 +492,7 @@ All repo-scoped commands accept an optional repo path defaulting to `.` (`[repo]
 
 ### 1. `stewardkit install-global`
 
-Install or cleanly remove global plugin assets, all 5 bundled workflow skills (`steward-init`, `steward-orchestrate`, `steward-sweep`, `steward-intent-bar`, `steward-simplify`), user-level harness lifecycle hooks (installed by default for detected/selected hook-capable harnesses, cleanly skipping `not_applicable` harnesses and repo-only `copilot`, and honoring `--dry-run` without writing; pass `--no-hooks` to opt out), and optional global rules across coding harnesses.
+Install or cleanly remove global plugin assets, all 5 bundled workflow skills (`steward-init`, `steward-orchestrate`, `steward-sweep`, `steward-intent-bar`, `steward-simplify`), user-level harness lifecycle hooks (installed by default for detected/selected hook-capable harnesses, cleanly skipping `not_applicable` harnesses and repo-only `copilot`, and honoring `--dry-run` read-only without writing while validating existing harness hook configs/scripts fail-closed; pass `--no-hooks` to opt out), and optional global rules across coding harnesses.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -502,14 +502,14 @@ Install or cleanly remove global plugin assets, all 5 bundled workflow skills (`
 | `--all` | `false` | Install across all supported harnesses even in an empty home directory. Mutually exclusive with `--harnesses`. |
 | `--mode auto\|symlink\|copy` | `auto` | `auto` uses `copy` on Windows and whenever sourcing from embedded `KitAssets` inside the standalone Go binary, and uses `symlink` with `copy` fallback for local POSIX source checkouts. Explicit `--mode symlink` is honored on POSIX source checkouts and errors with Developer Mode guidance if blocked on Windows. |
 | `--with-global-rules` | `false` | Upsert managed workflow blocks into supported global harness rules files (refuses symlinked files). |
-| `--no-hooks` | `false` | Skip default user-level harness lifecycle hook installation (by default, user-level hooks are installed for detected/selected hook-capable harnesses, cleanly skipping `not_applicable` harnesses and repo-only `copilot`, and honoring `--dry-run` read-only). |
+| `--no-hooks` | `false` | Skip default user-level harness lifecycle hook installation (by default, user-level hooks are installed for detected/selected hook-capable harnesses, cleanly skipping `not_applicable` harnesses and repo-only `copilot`, and honoring `--dry-run` read-only while validating existing harness hook configs/scripts fail-closed). |
 | `--uninstall` | `false` | Remove only `stewardkit` plugin/skills and strip managed blocks from global rules files without modifying harness settings files (deleting empty rules files; skipping symlinks; works without a local kit checkout). |
-| `--dry-run` | `false` | Preview actions (including planned user-level hook installs) without filesystem writes. |
+| `--dry-run` | `false` | Preview actions (including planned user-level hook installs, validating existing harness hook configs/scripts fail-closed) without filesystem writes. |
 | `--json` | `false` | Emit structured JSON output. |
 
 ### 2. `stewardkit init [repo]`
 
-Initialize `.stewardkit.toml`, managed harness shims, default native Git hooks (`pre-commit`, `pre-push`, `commit-msg`, when inside a git repo — preserving any custom existing hooks with a warning rather than overwriting) and repo-level harness lifecycle hooks (for explicitly specified `--harnesses` or detected installed hook-capable harnesses when `--harnesses` is omitted/`all`, cleanly skipping `not_applicable` harnesses, honoring `--dry-run` read-only, and reporting `hook_actions` in `--json` output; pass `--no-hooks` to opt out), optional `.gitignore`/`.gitattributes` entries, optional starter docs, and optional GitHub Actions CI workflow. Fails closed if `.stewardkit.toml` already exists unless `--force` is passed.
+Initialize `.stewardkit.toml`, managed harness shims, default native Git hooks (`pre-commit`, `pre-push`, `commit-msg`, when inside a git repo — preserving any custom existing hooks with a warning rather than overwriting) and repo-level harness lifecycle hooks (for explicitly specified `--harnesses` or detected installed hook-capable harnesses when `--harnesses` is omitted/`all`, cleanly skipping `not_applicable` harnesses, honoring `--dry-run` read-only while validating existing harness hook configs/scripts fail-closed, and reporting `hook_actions` alongside non-nil `warnings` surfacing preserved custom Git hooks or global-harness auto-detection warnings in `--json` output; pass `--no-hooks` to opt out), optional `.gitignore`/`.gitattributes` entries, optional starter docs, and optional GitHub Actions CI workflow. Fails closed if `.stewardkit.toml` already exists unless `--force` is passed.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -528,7 +528,7 @@ Initialize `.stewardkit.toml`, managed harness shims, default native Git hooks (
 | `--real-cases-only` | from profile | Enable `bar.real_cases_only = true`. |
 | `--no-security-audit` | `false` (`bar.security_audit = true`) | Write `bar.security_audit = false` in `.stewardkit.toml` to disable automatic security-audit triggers and `security-audit` routing (`secret_scan` stays active). Mutually exclusive with `--detect`. |
 | `--no-performance-audit` | `false` (`bar.performance_audit = true`) | Write `bar.performance_audit = false` in `.stewardkit.toml` to disable automatic performance-audit triggers, `perf_prescreen`, and `performance-audit` routing. Mutually exclusive with `--detect`. |
-| `--no-hooks` | `false` | Skip default native Git hook (`pre-commit`, `pre-push`, `commit-msg`) and repo-level harness lifecycle hook installation (`init` installs both by default while preserving custom Git hooks with a warning, honoring `--dry-run`, and emitting `hook_actions` in JSON). Mutually exclusive with `--detect`. |
+| `--no-hooks` | `false` | Skip default native Git hook (`pre-commit`, `pre-push`, `commit-msg`) and repo-level harness lifecycle hook installation (`init` installs both by default while preserving custom Git hooks with a warning, honoring `--dry-run` with fail-closed validation of existing harness hook configs/scripts, and emitting `hook_actions` and non-nil `warnings` in JSON). Mutually exclusive with `--detect`. |
 | `--default-branch <name>` | `main` | Protected default branch name. |
 | `--merge-strategy no-ff\|squash\|ff-only` | `no-ff` | Post-sweep merge strategy. |
 | `--push-policy on-delivery\|every-commit` | `on-delivery` | Set `git.push_policy` (`"on-delivery"` default: commit locally during sweeps and push once at Step 6 delivery; `"every-commit"`: push on each checkpoint/fix commit). Mutually exclusive with `--detect`. |
@@ -548,7 +548,7 @@ Initialize `.stewardkit.toml`, managed harness shims, default native Git hooks (
 | `--update-gitattributes` | `false` | Idempotently append `<nits_dir>/*.md merge=union` to `.gitattributes` (preserves existing custom `merge` / `-merge` / `!merge` / `merge=...` drivers, `CRLF`, and POSIX mode; blocks symlinks/non-files/non-UTF-8; skipped when `nits_dir = ""`). |
 | `--full` | `false` | Materialize all 8 omitted profile-governed keys plus `git.push_policy`, `bar.security_audit`, and `bar.performance_audit` explicitly instead of minimal TOML (`[stewardkit.simplify]` is always emitted). |
 | `--force` | `false` | Overwrite an existing `.stewardkit.toml`. |
-| `--dry-run` | `false` | Preview actions without writing. |
+| `--dry-run` | `false` | Preview actions without writing (validates existing harness hook configs/scripts fail-closed unless `--no-hooks` is passed). |
 | `--detect` | `false` | Purely read-only Mode B onboarding discovery: inspects git context (default branch, commits, authors, `CODEOWNERS`, workflows, `.gitattributes`), existing config/rule files (with byte sizes and managed-marker status via `O_NOFOLLOW`), docs, `.gitignore`, installed harnesses & specialist count, universal 27-language test roots/languages, and `detected_companion_formats` (9 companion UI/game/mobile/desktop/notebook/bundler/container format families), emitting `recommended_flags` and `recommended_command` with zero writes. Mutually exclusive with all mutating `init` flags (including `--dry-run`). |
 | `--home <dir>` | current home | Override user home directory for harness and specialist skill discovery (requires `--detect`). |
 | `--json` | `false` | Emit structured JSON output. |
@@ -1325,7 +1325,7 @@ Inspect each managed Git hook (`pre-commit`, `pre-push`, `commit-msg`) and class
 
 Execute a StewardKit Git hook gate deterministically (returns `ok: true` cleanly in `excluded` mode):
 
-- **`pre-commit`** (7 checks): `default_branch`, `blocked_staged_globs`, `protected_files`, `secret_scan`, `repo_sync`, `check_bar` (invoked in staged-only mode with `StagedOnly: true`, scoping diff-based gates strictly to `git diff --cached`), `tests_parity`.
+- **`pre-commit`** (7 checks): `default_branch`, `blocked_staged_globs`, `protected_files`, `secret_scan`, `repo_sync`, `check_bar` (invoked in staged-only mode with `StagedOnly: true`, scoping diff-based gates strictly to `git diff --cached`), `tests_parity`. `default_branch`, `protected_files`, and `check_bar` defer only on a **truly initial zero-commit unborn-`HEAD` commit** (`refs/heads/...` with zero existing commits in the repository), while `blocked_staged_globs`, `secret_scan`, `repo_sync`, and `tests_parity` remain enforced — and `--orphan` branches in repositories that already have commits remain blocked fail-closed.
 - **`pre-push`** (5 checks; reads git pre-push refspecs on stdin up to `1 MiB`, supports `PRE_COMMIT_FROM_REF`/`PRE_COMMIT_TO_REF`/`PRE_COMMIT_LOCAL_BRANCH`/`PRE_COMMIT_REMOTE_BRANCH`, and fails closed against `HEAD` on empty stdin): `no_force_push`, `default_branch_push`, `sweep_receipt` (enforces Hard Ban #2 via `sweepreceipt.VerifyReceipt` on each pushed branch ref's `LocalSHA` under default `git.push_policy = "on-delivery"`; deferred under `every-commit`), `check_bar` (auditing the full branch diff), `tests_parity`.
 - **`commit-msg`** (3 checks; takes the commit message file path as the first hook arg, bounded at `256 KiB`): `no_conflict_markers`, `no_machine_paths`, `fix_verify_receipt` (enforced when `STEWARDKIT_REQUIRE_FIX_VERIFY=1` and `profile != "light"`).
 
