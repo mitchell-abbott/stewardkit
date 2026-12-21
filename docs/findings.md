@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `fix/pre-v130-security-audit` | Dec 21, 2026, 9:56 AM CST | Pre-release v1.3.0 security hardening implemented; awaiting fresh re-audit | Fresh frozen sweep & independent pre-release v1.3.0 security re-audit |
+| `fix/pre-v130-security-audit` | Dec 21, 2026, 9:56 AM CST | Completed (Dec 21, 2026, 10:36 AM CST) | Round 2 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Independent Triage 0 kept, 0 open follow-ups, 0 drops); all 13 pre-v1.3.0 security audit findings (PRE130-SEC-1..13) and 8 Round 1 findings (PRE130-R1-1..8) resolved. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -18,32 +18,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `PRE130-SEC-1` | Keep | Bar #3 | Fixed | High — Managed Git hook shim missing -- before "$@" (internal/hooks/git_hooks.go). |
-| `PRE130-SEC-2` | Keep | Bar #3 | Fixed | High — Direct file-write tools missing .git/ git_hook_bypass check (internal/hooks/guard.go). |
-| `PRE130-SEC-3` | Keep | Bar #3 | Fixed | High — hooks uninstall, in-repo --out, and unclassified mutating stewardkit subcommands bypassing hooks guard (internal/hooks/guard.go). |
-| `PRE130-SEC-4` | Keep | Bar #3 | Fixed | Medium — Patch-based write tools (apply_patch/apply_diff/patch) failing open without file_path (internal/hooks/guard.go). |
-| `PRE130-SEC-5` | Keep | Bar #3 | Fixed | Low — git remote mutations and git push --mirror unclassified in hooks guard (internal/hooks/guard.go). |
-| `PRE130-SEC-6` | Keep | Bar #3 | Fixed | Medium — repo_specialists_fresh ignoring --staged index blobs/modes (internal/checkbar/checkbar.go). |
-| `PRE130-SEC-7` | Keep | Bar #3 | Fixed | Medium — sweep-prep --no-prescreens/--skip-checks minting or downgrading SweepReceipt (internal/sweepprep/sweepprep.go, internal/sweepreceipt/receipt.go). |
-| `PRE130-SEC-8` | Keep | Bar #3 | Fixed | Low — --pre-commit fix-verify stamps unbound to staged commit diff (internal/sweepreceipt/{hash,receipt,types}.go). |
-| `PRE130-SEC-9` | Keep | Bar #3 | Fixed | Low — listStagedPrefixEntries missing :(icase,literal) and UTF-8 byte slicing in filterStagedMarkdownPaths (internal/checkbar/gates_wave4a.go). |
-| `PRE130-SEC-10` | Keep | Bar #3 | Fixed | Medium — cleanup --scratch <symlink>/ trailing-slash leaf dereference (internal/delivery/cleanup.go). |
-| `PRE130-SEC-11` | Keep | Bar #3 | Fixed | Low — cleanup --home + --scratch ~ real-$HOME fence bypass (internal/delivery/cleanup.go). |
-| `PRE130-SEC-12` | Keep | Bar #3 | Fixed | Low — Windows path-alias refusal in scaffold_write and os.Root.Rename in fsutil (internal/testparity/scaffold_write.go, internal/fsutil/fsutil.go). |
-| `PRE130-SEC-13` | Keep | Bar #3 | Fixed | Low — Fail-open omitted state/headRefOid/baseRefName in checkPRCIChecks and deliver (internal/delivery/{delivery,deliver}.go). |
-| `PRE130-R1-1` | Keep | Bar #3 | Fixed | High — Complete stewardkitValueFlags, multi-value flag parsing (init/install-global/check-tests), scoped --dry-run exemptions, and Cobra flag-tree parity contract test (internal/hooks/guard.go, internal/cli/security_invariants_contract_test.go). |
-| `PRE130-R1-2` | Keep | Bar #3 | Fixed | Medium — Classify stewardkit nits sync-github (with --no-write) and fix positional [repo] extraction across findings, nits, and skills promote (internal/hooks/guard.go). |
-| `PRE130-R1-3` | Keep | Bar #1/#3 | Fixed | Medium — Validate PassStamp.StagedTreeHash against sha256HexRE before slicing in VerifyPreCommitFixVerify (internal/sweepreceipt/receipt.go). |
-| `PRE130-R1-4` | Keep | Bar #1/#3 | Fixed | Medium — Enforce cumulative maxPatchScanBytes / target-count / byte caps fail-closed, streaming quote-aware extractDiffGitTargets, Git C-escape unquoting, and copy from/copy to headers in extractFileWriteTargetsForTool (internal/hooks/guard.go). |
-| `PRE130-R1-5` | Keep | Bar #1/#3 | Fixed | Medium — Enforce maxRepoSpecialistDirEntries cap and per-candidate ctx.Err() check in checkRepoSpecialistsFreshStaged (internal/checkbar/checkbar.go). |
-| `PRE130-R1-6` | Keep | Bar #3 | Fixed | Low — Lower git push --mirror minLen to 1 so --m is denied as force_push (internal/hooks/guard.go). |
-| `PRE130-R1-7` | Keep | Bar #3 | Fixed | Low — Detect Windows NTFS .git aliases (.git., .git , GIT~N, .GIT~N, ADS :) in isDotGitRelPath (internal/hooks/guard.go). |
-| `PRE130-R1-8` | Keep | Bar #1 | Fixed | Low — Make prescreens.RedactSecretsInText lazy on error returns only in validateScaffoldSegment (internal/testparity/scaffold_write.go). |
+| — | — | — | — | None yet |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `fix/pre-v130-security-audit` | Dec 21, 2026, 9:56 AM CST | Dec 21, 2026, 10:36 AM CST | — | Round 2 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Independent Triage 0 kept, 0 open follow-ups, 0 drops); all 13 pre-v1.3.0 security audit findings (PRE130-SEC-1..13) and 8 Round 1 findings (PRE130-R1-1..8) resolved. |
 | `feat/wave5b-test-ci-simplify-clis` | Dec 20, 2026, 9:41 PM CST | Dec 20, 2026, 11:17 PM CST | — | Wave 5B (check-tests --scaffold --write, scaffold-ci --check/--pin-version, doctor scaffold_ci_drift, cleanup allowlist expansion, simplify-proof, and hooks guard hardening including Windows containmentRelativePath normalization) cleared Round 5 quad-review cleanly across Code, Security, Performance, and Refactoring with zero open findings. |
 | `feat/wave5a-git-delivery-clis` | Dec 20, 2026, 8:18 PM CST | Dec 20, 2026, 8:52 PM CST | — | Round 2 QUAD-CLEAN ALL 0s (Code 0/0/0/0, Security 0/0/0/0, Performance 0/0/0/0, Refactoring 0/0/0/0, Final Triage 0 kept): delivered Wave 5A branch start, checkpoint, and deliver CLIs, statusCheckRollup latest-run deduplication, and hooks guard parity across all modes. |
 | `fix/user-hooks-dotfiles-symlink-parents` | Dec 20, 2026, 7:08 PM CST | Dec 20, 2026, 7:20 PM CST | — | Round 2 TRIPLE-CLEAN ALL 0s (Code 0/0/0/0, Security 0/0/0/0, Refactoring 0/0/0/0, Final Triage 0 kept): preserved dotfiles-symlinked $HOME and $HERMES_HOME parent directories for default --user harness hooks while keeping leaf, broken/cyclic, symlink/.., repo-level, and custom --settings symlinks fail-closed. |
