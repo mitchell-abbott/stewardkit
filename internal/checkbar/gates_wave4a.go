@@ -1,18 +1,14 @@
 package checkbar
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -33,9 +29,8 @@ const (
 	maxProvenanceLookbackLines = 16
 	maxProvenancePostLines     = 3
 	maxProvenanceWindowBytes   = 8 * 1024
-	maxBatchHeaderLineBytes    = 512
-	minBatchTotalReadBytes     = 32 * 1024 * 1024
 	maxStagedTestsDocFiles     = 512
+	maxCitedStagedCollisions   = 5
 )
 
 // RealCasesTestDefSpec declares real_cases_only code-test definition and
@@ -412,47 +407,132 @@ type cachedGitBlob struct {
 
 type stagedBlobResult struct {
 	found   bool
+	oid     string
 	content string
 	err     error
 }
 
-func parseLsFilesStageZ(raw string, dst map[string]stagedIndexEntry) []string {
-	stageByPath := make(map[string]string)
-	var ordered []string
-	seen := make(map[string]bool)
+type cachedLowerResolution struct {
+	hasLink     bool
+	citedJoined string
+	total       int
+}
 
-	for _, rec := range strings.Split(raw, "\x00") {
-		if rec == "" {
-			continue
+func parseLsFilesStageZ(raw string, dst map[string]stagedIndexEntry) []string {
+	parsed := gitutil.ParseLsFilesStageEntries(raw)
+	ordered := make([]string, 0, len(parsed))
+	for _, ent := range parsed {
+		prev := dst[ent.GitPath]
+		isLink := ent.IsLink || prev.isLink
+		nonReg := ent.NonReg || prev.nonReg || isLink
+		mode := ent.Mode
+		if isLink {
+			mode = "120000"
+		} else if !ent.NonReg && prev.nonReg && prev.mode != "" {
+			mode = prev.mode
 		}
-		meta, gitPath, ok := strings.Cut(rec, "\t")
-		if !ok || gitPath == "" {
-			continue
-		}
-		fields := strings.Fields(meta)
-		if len(fields) < 3 {
-			continue
-		}
-		mode, candOID, stage := fields[0], fields[1], fields[2]
-		if prevStage, hasPrev := stageByPath[gitPath]; hasPrev && prevStage == "0" && stage != "0" {
-			continue
-		}
-		stageByPath[gitPath] = stage
-		entry := stagedIndexEntry{
+		dst[ent.GitPath] = stagedIndexEntry{
 			exists: true,
 			mode:   mode,
-			oid:    candOID,
-			isLink: mode == "120000",
-			nonReg: mode != "100644" && mode != "100755",
+			oid:    ent.OID,
+			isLink: isLink,
+			nonReg: nonReg,
 		}
-		dst[gitPath] = entry
-		if !seen[gitPath] {
-			seen[gitPath] = true
-			ordered = append(ordered, gitPath)
+		ordered = append(ordered, ent.GitPath)
+	}
+	return ordered
+}
+
+func (c *gitContextCache) recordStagedIndexEntries(raw string, caseInsensitive bool) []string {
+	if c.stagedIndexOIDs == nil {
+		c.stagedIndexOIDs = make(map[string]stagedIndexEntry)
+	}
+	ordered := parseLsFilesStageZ(raw, c.stagedIndexOIDs)
+	if !caseInsensitive {
+		return ordered
+	}
+	if c.stagedIndexLower == nil {
+		c.stagedIndexLower = make(map[string][]string)
+	}
+	if c.stagedIndexLowerSeen == nil {
+		c.stagedIndexLowerSeen = make(map[string]bool)
+	}
+	for _, gp := range ordered {
+		lk := strings.ToLower(gp)
+		if c.stagedIndexLowerResolved != nil {
+			delete(c.stagedIndexLowerResolved, lk)
+		}
+		if c.stagedIndexLowerSeen[gp] {
+			continue
+		}
+		c.stagedIndexLowerSeen[gp] = true
+		c.stagedIndexLower[lk] = append(c.stagedIndexLower[lk], gp)
+	}
+	return ordered
+}
+
+func (c *gitContextCache) computeLowerBucketResolution(matches []string) cachedLowerResolution {
+	var top [maxCitedStagedCollisions]string
+	topLen := 0
+	for _, m := range matches {
+		if ent := c.stagedIndexOIDs[m]; ent.isLink {
+			return cachedLowerResolution{hasLink: true, total: len(matches)}
+		}
+		pos := topLen
+		for pos > 0 && m < top[pos-1] {
+			pos--
+		}
+		if pos < maxCitedStagedCollisions {
+			if topLen < maxCitedStagedCollisions {
+				topLen++
+			}
+			copy(top[pos+1:topLen], top[pos:topLen-1])
+			top[pos] = m
 		}
 	}
-	sort.Strings(ordered)
-	return ordered
+	redacted := make([]string, topLen)
+	for i := 0; i < topLen; i++ {
+		redacted[i] = prescreens.RedactSecretsInText(top[i])
+	}
+	cited := strings.Join(redacted, ", ")
+	if len(matches) > maxCitedStagedCollisions {
+		cited += fmt.Sprintf(" (+%d more)", len(matches)-maxCitedStagedCollisions)
+	}
+	return cachedLowerResolution{
+		hasLink:     false,
+		citedJoined: cited,
+		total:       len(matches),
+	}
+}
+
+func (c *gitContextCache) resolveStagedIndexEntry(reqPath string, caseInsensitive bool) (stagedIndexEntry, error) {
+	if !caseInsensitive {
+		return c.stagedIndexOIDs[reqPath], nil
+	}
+	lk := strings.ToLower(reqPath)
+	matches := c.stagedIndexLower[lk]
+	if len(matches) == 0 {
+		return stagedIndexEntry{exists: false}, nil
+	}
+	if len(matches) == 1 {
+		return c.stagedIndexOIDs[matches[0]], nil
+	}
+	res, cached := c.stagedIndexLowerResolved[lk]
+	if !cached {
+		res = c.computeLowerBucketResolution(matches)
+		if c.stagedIndexLowerResolved == nil {
+			c.stagedIndexLowerResolved = make(map[string]cachedLowerResolution)
+		}
+		c.stagedIndexLowerResolved[lk] = res
+	}
+	if res.hasLink {
+		return stagedIndexEntry{exists: true, mode: "120000", isLink: true, nonReg: true}, nil
+	}
+	return stagedIndexEntry{exists: true}, fmt.Errorf(
+		"ambiguous case-colliding staged git index entries for %q: %s",
+		prescreens.RedactSecretsInText(reqPath),
+		res.citedJoined,
+	)
 }
 
 func (c *gitContextCache) loadStagedIndexEntries(gctx *gitCheckContext, gitPaths []string) error {
@@ -462,6 +542,9 @@ func (c *gitContextCache) loadStagedIndexEntries(gctx *gitCheckContext, gitPaths
 	if c.stagedIndexOIDs == nil {
 		c.stagedIndexOIDs = make(map[string]stagedIndexEntry, len(gitPaths))
 	}
+	if c.stagedIndexQueried == nil {
+		c.stagedIndexQueried = make(map[string]bool, len(gitPaths))
+	}
 
 	missingSet := make(map[string]bool)
 	missingPaths := make([]string, 0, len(gitPaths))
@@ -469,8 +552,17 @@ func (c *gitContextCache) loadStagedIndexEntries(gctx *gitCheckContext, gitPaths
 		if p == "" || missingSet[p] {
 			continue
 		}
-		if _, cached := c.stagedIndexOIDs[p]; cached {
+		queryKey := p
+		if gctx.caseInsensitive {
+			queryKey = strings.ToLower(p)
+		}
+		if c.stagedIndexQueried[queryKey] {
 			continue
+		}
+		if !gctx.caseInsensitive {
+			if _, cached := c.stagedIndexOIDs[p]; cached {
+				continue
+			}
 		}
 		missingSet[p] = true
 		missingPaths = append(missingPaths, p)
@@ -487,7 +579,7 @@ func (c *gitContextCache) loadStagedIndexEntries(gctx *gitCheckContext, gitPaths
 		"-z",
 		"--",
 	}
-	for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseArgs, missingPaths, gitCmdBudgetBytes()) {
+	for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseArgs, missingPaths, gctx.caseInsensitive, gitCmdBudgetBytes()) {
 		args := make([]string, 0, len(baseArgs)+len(batch))
 		args = append(args, baseArgs...)
 		args = append(args, batch...)
@@ -498,12 +590,14 @@ func (c *gitContextCache) loadStagedIndexEntries(gctx *gitCheckContext, gitPaths
 				Err: lsErr,
 			}
 		}
-		parseLsFilesStageZ(lsRes.Stdout, c.stagedIndexOIDs)
+		c.recordStagedIndexEntries(lsRes.Stdout, gctx.caseInsensitive)
 	}
 	for _, p := range missingPaths {
-		if _, exists := c.stagedIndexOIDs[p]; !exists {
-			c.stagedIndexOIDs[p] = stagedIndexEntry{exists: false}
+		queryKey := p
+		if gctx.caseInsensitive {
+			queryKey = strings.ToLower(p)
 		}
+		c.stagedIndexQueried[queryKey] = true
 	}
 	return nil
 }
@@ -515,12 +609,7 @@ func (c *gitContextCache) listStagedPrefixEntries(gctx *gitCheckContext, gitPref
 	if c.stagedIndexOIDs == nil {
 		c.stagedIndexOIDs = make(map[string]stagedIndexEntry)
 	}
-	pathspec := ":(literal)" + gitPrefix
-	if gitPrefix == "." {
-		pathspec = "."
-	} else if gctx.caseInsensitive {
-		pathspec = ":(icase,literal)" + gitPrefix
-	}
+	pathspec := gitutil.FormatSubpathScope(gitPrefix, gctx.caseInsensitive)
 	lsRes, lsErr := gitutil.RunGit(
 		c.ctx,
 		gctx.gitToplevel,
@@ -537,157 +626,12 @@ func (c *gitContextCache) listStagedPrefixEntries(gctx *gitCheckContext, gitPref
 			Err: lsErr,
 		}
 	}
-	return parseLsFilesStageZ(lsRes.Stdout, c.stagedIndexOIDs), nil
+	return c.recordStagedIndexEntries(lsRes.Stdout, gctx.caseInsensitive), nil
 }
 
-func readBoundedLine(br *bufio.Reader, maxLen int) (string, error) {
-	buf := make([]byte, 0, 128)
-	for {
-		b, err := br.ReadByte()
-		if err != nil {
-			if errors.Is(err, io.EOF) && len(buf) > 0 {
-				return strings.TrimSuffix(string(buf), "\r"), nil
-			}
-			return "", err
-		}
-		if b == '\n' {
-			return strings.TrimSuffix(string(buf), "\r"), nil
-		}
-		if len(buf) >= maxLen {
-			return "", fmt.Errorf("git cat-file --batch header line exceeded %d bytes", maxLen)
-		}
-		buf = append(buf, b)
-	}
-}
-
-func runGitCatFileBatchCheck(
-	ctx context.Context,
-	gitExe string,
-	gitToplevel string,
-	oids []string,
-	maxBytes int64,
-) (map[string]cachedGitBlob, []string, error) {
-	var stdinBuf strings.Builder
-	for _, oid := range oids {
-		stdinBuf.WriteString(oid)
-		stdinBuf.WriteByte('\n')
-	}
-
-	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
-
-	cmd := exec.CommandContext(
-		runCtx,
-		gitExe,
-		"-C", gitToplevel,
-		"-c", "core.fsmonitor=false",
-		"cat-file",
-		"--batch-check",
-	)
-	cmd.Env = gitutil.CleanGitEnv()
-	cmd.WaitDelay = gitutil.DefaultWaitDelay
-	fsutil.ConfigureProcessGroup(cmd)
-	cmd.Stdin = strings.NewReader(stdinBuf.String())
-
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, nil, &CheckBarError{Msg: fmt.Sprintf("git cat-file --batch-check pipe error: %s", prescreens.RedactSecretsInText(err.Error())), Err: err}
-	}
-	stderr := gitutil.NewLimitedBuffer(gitutil.DefaultMaxStderrBytes, nil, cancelRun)
-	cmd.Stderr = stderr
-
-	if err := cmd.Start(); err != nil {
-		return nil, nil, &CheckBarError{Msg: fmt.Sprintf("unable to start git cat-file --batch-check: %s", prescreens.RedactSecretsInText(err.Error())), Err: err}
-	}
-	pt, _ := fsutil.AttachProcessTree(cmd)
-	var stopKill func() bool
-	if pt != nil {
-		defer pt.Close()
-		stopKill = context.AfterFunc(runCtx, pt.Kill)
-	}
-
-	out := make(map[string]cachedGitBlob, len(oids))
-	fetchOIDs := make([]string, 0, len(oids))
-	var readErr error
-
-	br := bufio.NewReaderSize(stdoutPipe, 64*1024)
-	for _, reqOID := range oids {
-		hdr, herr := readBoundedLine(br, maxBatchHeaderLineBytes)
-		if herr != nil {
-			readErr = fmt.Errorf("read git cat-file --batch-check header: %w", herr)
-			cancelRun()
-			break
-		}
-		fields := strings.Fields(hdr)
-		if len(fields) == 2 && fields[1] == "missing" {
-			if !strings.EqualFold(fields[0], reqOID) {
-				readErr = fmt.Errorf("git cat-file --batch-check OID mismatch %q != %q", prescreens.RedactSecretsInText(fields[0]), prescreens.RedactSecretsInText(reqOID))
-				cancelRun()
-				break
-			}
-			out[reqOID] = cachedGitBlob{found: false, maxLimit: maxBytes}
-			continue
-		}
-		if len(fields) != 3 || !strings.EqualFold(fields[0], reqOID) || fields[1] != "blob" {
-			readErr = fmt.Errorf("unexpected git cat-file --batch-check header %q", prescreens.RedactSecretsInText(hdr))
-			cancelRun()
-			break
-		}
-		size, serr := strconv.ParseInt(fields[2], 10, 64)
-		if serr != nil || size < 0 {
-			readErr = fmt.Errorf("invalid blob size in git cat-file --batch-check header %q", prescreens.RedactSecretsInText(hdr))
-			cancelRun()
-			break
-		}
-		if size > maxBytes {
-			out[reqOID] = cachedGitBlob{
-				found:    true,
-				size:     size,
-				oversize: true,
-				maxLimit: maxBytes,
-			}
-			continue
-		}
-		fetchOIDs = append(fetchOIDs, reqOID)
-	}
-
-	_ = stdoutPipe.Close()
-	waitErr := cmd.Wait()
-	if stopKill != nil {
-		stopKill()
-	}
-
-	if readErr != nil {
-		return nil, nil, &CheckBarError{
-			Msg: fmt.Sprintf("unable to inspect staged git blobs: %s", prescreens.FormatGitErrDetail(readErr, stderr.String())),
-			Err: readErr,
-		}
-	}
-	if stderr.Exceeded() {
-		return nil, nil, &CheckBarError{
-			Msg: fmt.Sprintf("git cat-file --batch-check stderr exceeded %d bytes", gitutil.DefaultMaxStderrBytes),
-			Err: gitutil.ErrOutputTooLarge,
-		}
-	}
-	if waitErr != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, nil, &CheckBarError{
-				Msg: fmt.Sprintf("git cat-file --batch-check aborted: %s", prescreens.RedactSecretsInText(ctxErr.Error())),
-				Err: ctxErr,
-			}
-		}
-		return nil, nil, &CheckBarError{
-			Msg: fmt.Sprintf("unable to inspect staged git blobs: %s", prescreens.FormatGitErrDetail(waitErr, stderr.String())),
-			Err: waitErr,
-		}
-	}
-	return out, fetchOIDs, nil
-}
-
-// readGitBlobsBatch classifies all OIDs via a bounded `git cat-file --batch-check`
-// pass first (recording missing and oversize entries without aborting mid-stream),
-// then streams only valid size<=maxBytes blobs through a single bounded
-// `git cat-file --batch` plumbing invocation.
+// readGitBlobsBatch classifies and streams staged OIDs via gitutil.StreamBlobsBatch
+// (preflighting missing/non-blob/oversize objects via --batch-check before
+// streaming size<=maxBytes blobs through --batch).
 func readGitBlobsBatch(
 	ctx context.Context,
 	gitToplevel string,
@@ -697,175 +641,47 @@ func readGitBlobsBatch(
 	if len(oids) == 0 {
 		return map[string]cachedGitBlob{}, nil
 	}
-	if maxBytes < 0 {
+	if maxBytes <= 0 {
 		return nil, &CheckBarError{Msg: fmt.Sprintf("invalid maxBytes %d", maxBytes)}
 	}
-	for _, oid := range oids {
-		if !oidHexRE.MatchString(oid) {
-			return nil, &CheckBarError{Msg: fmt.Sprintf("invalid git object ID %q", prescreens.RedactSecretsInText(oid))}
+	out := make(map[string]cachedGitBlob, len(oids))
+	err := gitutil.StreamBlobsBatch(ctx, gitToplevel, oids, gitutil.BatchBlobOptions{
+		MaxBlobBytes: maxBytes,
+	}, func(b gitutil.BatchBlob) (bool, error) {
+		if !b.Found {
+			out[b.OID] = cachedGitBlob{found: false, maxLimit: maxBytes}
+			return true, nil
 		}
-	}
-
-	gitExe, err := gitutil.ResolveSafeGit(gitToplevel)
-	if err != nil {
-		return nil, &CheckBarError{Msg: prescreens.RedactSecretsInText(err.Error()), Err: err}
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var timeoutCancel context.CancelFunc
-		ctx, timeoutCancel = context.WithTimeout(ctx, gitutil.DefaultTimeout)
-		defer timeoutCancel()
-	}
-
-	out, fetchOIDs, err := runGitCatFileBatchCheck(ctx, gitExe, gitToplevel, oids, maxBytes)
-	if err != nil {
-		return nil, err
-	}
-	if len(fetchOIDs) == 0 {
-		return out, nil
-	}
-
-	var stdinBuf strings.Builder
-	for _, oid := range fetchOIDs {
-		stdinBuf.WriteString(oid)
-		stdinBuf.WriteByte('\n')
-	}
-
-	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
-
-	cmd := exec.CommandContext(
-		runCtx,
-		gitExe,
-		"-C", gitToplevel,
-		"-c", "core.fsmonitor=false",
-		"cat-file",
-		"--batch",
-	)
-	cmd.Env = gitutil.CleanGitEnv()
-	cmd.WaitDelay = gitutil.DefaultWaitDelay
-	fsutil.ConfigureProcessGroup(cmd)
-	cmd.Stdin = strings.NewReader(stdinBuf.String())
-
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, &CheckBarError{Msg: fmt.Sprintf("git cat-file pipe error: %s", prescreens.RedactSecretsInText(err.Error())), Err: err}
-	}
-	stderr := gitutil.NewLimitedBuffer(gitutil.DefaultMaxStderrBytes, nil, cancelRun)
-	cmd.Stderr = stderr
-
-	if err := cmd.Start(); err != nil {
-		return nil, &CheckBarError{Msg: fmt.Sprintf("unable to start git cat-file --batch: %s", prescreens.RedactSecretsInText(err.Error())), Err: err}
-	}
-	pt, _ := fsutil.AttachProcessTree(cmd)
-	var stopKill func() bool
-	if pt != nil {
-		defer pt.Close()
-		stopKill = context.AfterFunc(runCtx, pt.Kill)
-	}
-
-	totalCap := maxBytes * 4
-	if totalCap < minBatchTotalReadBytes {
-		totalCap = minBatchTotalReadBytes
-	}
-	var totalRead int64
-	var readErr error
-
-	br := bufio.NewReaderSize(stdoutPipe, 64*1024)
-	for _, reqOID := range fetchOIDs {
-		hdr, herr := readBoundedLine(br, maxBatchHeaderLineBytes)
-		if herr != nil {
-			readErr = fmt.Errorf("read git cat-file --batch header: %w", herr)
-			cancelRun()
-			break
-		}
-		fields := strings.Fields(hdr)
-		if len(fields) == 2 && fields[1] == "missing" {
-			if !strings.EqualFold(fields[0], reqOID) {
-				readErr = fmt.Errorf("git cat-file --batch OID mismatch %q != %q", prescreens.RedactSecretsInText(fields[0]), prescreens.RedactSecretsInText(reqOID))
-				cancelRun()
-				break
-			}
-			out[reqOID] = cachedGitBlob{found: false, maxLimit: maxBytes}
-			continue
-		}
-		if len(fields) != 3 || !strings.EqualFold(fields[0], reqOID) || fields[1] != "blob" {
-			readErr = fmt.Errorf("unexpected git cat-file --batch header %q", prescreens.RedactSecretsInText(hdr))
-			cancelRun()
-			break
-		}
-		size, serr := strconv.ParseInt(fields[2], 10, 64)
-		if serr != nil || size < 0 {
-			readErr = fmt.Errorf("invalid blob size in git cat-file --batch header %q", prescreens.RedactSecretsInText(hdr))
-			cancelRun()
-			break
-		}
-		if size > maxBytes {
-			readErr = fmt.Errorf("staged blob %s exceeded %d bytes (%d bytes): %w", prescreens.RedactSecretsInText(reqOID), maxBytes, size, gitutil.ErrOutputTooLarge)
-			cancelRun()
-			break
-		}
-		if totalRead+size > totalCap {
-			readErr = fmt.Errorf("batched staged blob read exceeded %d bytes: %w", totalCap, gitutil.ErrOutputTooLarge)
-			cancelRun()
-			break
-		}
-		body := make([]byte, size)
-		if size > 0 {
-			if _, berr := io.ReadFull(br, body); berr != nil {
-				readErr = fmt.Errorf("read git cat-file --batch body: %w", berr)
-				cancelRun()
-				break
+		if b.ObjType != "blob" {
+			return false, &CheckBarError{
+				Msg: fmt.Sprintf("unexpected git object type %q for %q", prescreens.RedactSecretsInText(b.ObjType), prescreens.RedactSecretsInText(b.OID)),
 			}
 		}
-		if term, terr := br.ReadByte(); terr != nil || term != '\n' {
-			if terr != nil {
-				readErr = fmt.Errorf("read git cat-file --batch delimiter: %w", terr)
-			} else {
-				readErr = fmt.Errorf("invalid git cat-file --batch delimiter byte 0x%02x", term)
+		if b.Oversize {
+			out[b.OID] = cachedGitBlob{
+				found:    true,
+				size:     b.Size,
+				oversize: true,
+				maxLimit: maxBytes,
 			}
-			cancelRun()
-			break
+			return true, nil
 		}
-		totalRead += size
-		out[reqOID] = cachedGitBlob{
+		out[b.OID] = cachedGitBlob{
 			found:    true,
-			content:  string(body),
-			size:     size,
+			content:  string(b.Content),
+			size:     b.Size,
 			maxLimit: maxBytes,
 		}
-	}
-
-	_ = stdoutPipe.Close()
-	waitErr := cmd.Wait()
-	if stopKill != nil {
-		stopKill()
-	}
-
-	if readErr != nil {
-		return nil, &CheckBarError{
-			Msg: fmt.Sprintf("unable to read staged git blobs: %s", prescreens.FormatGitErrDetail(readErr, stderr.String())),
-			Err: readErr,
-		}
-	}
-	if stderr.Exceeded() {
-		return nil, &CheckBarError{
-			Msg: fmt.Sprintf("git cat-file --batch stderr exceeded %d bytes", gitutil.DefaultMaxStderrBytes),
-			Err: gitutil.ErrOutputTooLarge,
-		}
-	}
-	if waitErr != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, &CheckBarError{
-				Msg: fmt.Sprintf("git cat-file --batch aborted: %s", prescreens.RedactSecretsInText(ctxErr.Error())),
-				Err: ctxErr,
-			}
+		return true, nil
+	})
+	if err != nil {
+		var cbErr *CheckBarError
+		if errors.As(err, &cbErr) {
+			return nil, cbErr
 		}
 		return nil, &CheckBarError{
-			Msg: fmt.Sprintf("unable to read staged git blobs: %s", prescreens.FormatGitErrDetail(waitErr, stderr.String())),
-			Err: waitErr,
+			Msg: fmt.Sprintf("unable to read staged git blobs: %s", prescreens.RedactSecretsInText(err.Error())),
+			Err: err,
 		}
 	}
 	return out, nil
@@ -887,11 +703,17 @@ func (c *gitContextCache) readStagedBlobs(
 		c.stagedBlobs = make(map[string]cachedGitBlob, len(gitPaths))
 	}
 
+	type resolvedStagedPath struct {
+		entry stagedIndexEntry
+		err   error
+	}
+	resolved := make([]resolvedStagedPath, len(gitPaths))
 	needOIDSet := make(map[string]bool)
 	var needOIDs []string
-	for _, p := range gitPaths {
-		entry := c.stagedIndexOIDs[p]
-		if !entry.exists || entry.isLink || entry.nonReg || !oidHexRE.MatchString(entry.oid) {
+	for i, p := range gitPaths {
+		entry, resolveErr := c.resolveStagedIndexEntry(p, gctx.caseInsensitive)
+		resolved[i] = resolvedStagedPath{entry: entry, err: resolveErr}
+		if resolveErr != nil || !entry.exists || entry.isLink || entry.nonReg || !oidHexRE.MatchString(entry.oid) {
 			continue
 		}
 		if cached, ok := c.stagedBlobs[entry.oid]; ok {
@@ -916,8 +738,12 @@ func (c *gitContextCache) readStagedBlobs(
 		}
 	}
 
-	for _, p := range gitPaths {
-		entry := c.stagedIndexOIDs[p]
+	for i, p := range gitPaths {
+		entry, resolveErr := resolved[i].entry, resolved[i].err
+		if resolveErr != nil {
+			results[p] = stagedBlobResult{found: true, err: resolveErr}
+			continue
+		}
 		if !entry.exists {
 			results[p] = stagedBlobResult{found: false}
 			continue
@@ -966,7 +792,7 @@ func (c *gitContextCache) readStagedBlobs(
 			results[p] = stagedBlobResult{found: true, err: fsutil.ErrInvalidUTF8}
 			continue
 		}
-		results[p] = stagedBlobResult{found: true, content: blob.content}
+		results[p] = stagedBlobResult{found: true, oid: entry.oid, content: blob.content}
 	}
 	return results, nil
 }
@@ -1138,7 +964,7 @@ func (c *gitContextCache) gateParsedDiffForCandidates(
 	baseArgs = append(baseArgs, "--")
 
 	out := newParsedUnifiedDiff()
-	for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseArgs, targetGitPaths, gitCmdBudgetBytes()) {
+	for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseArgs, targetGitPaths, gctx.caseInsensitive, gitCmdBudgetBytes()) {
 		args := make([]string, 0, len(baseArgs)+len(batch))
 		args = append(args, baseArgs...)
 		args = append(args, batch...)
@@ -2060,8 +1886,10 @@ func collectIntentDocRelFiles(containedPath, repoRoot string) ([]string, error) 
 	return collectContainedMarkdownRelFiles(containedPath, repoRoot, isMarkdownFileExt)
 }
 
-func scanContentForUnconfirmedIntent(relFile, content string, hits *[]string) {
-	redactedFile := prescreens.RedactSecretsInText(relFile)
+const maxCitedUnconfirmedIntent = 5
+
+func findUnconfirmedIntentLines(content string) []int {
+	var lineNos []int
 	var fence markdownFenceState
 	for idx, rawLine := range splitMarkdownLines(content) {
 		if fence.advance(rawLine) {
@@ -2069,8 +1897,26 @@ func scanContentForUnconfirmedIntent(relFile, content string, hits *[]string) {
 		}
 		prose := stripInlineCodeSpans(rawLine)
 		if unconfirmedIntentRE.MatchString(prose) {
-			*hits = append(*hits, fmt.Sprintf("%s:%d", redactedFile, idx+1))
+			lineNos = append(lineNos, idx+1)
 		}
+	}
+	return lineNos
+}
+
+func appendUnconfirmedIntentHits(relFile string, lineNos []int, cited *[]string, totalHits *int) {
+	if len(lineNos) == 0 {
+		return
+	}
+	*totalHits += len(lineNos)
+	if len(*cited) >= maxCitedUnconfirmedIntent {
+		return
+	}
+	redactedFile := prescreens.RedactSecretsInText(relFile)
+	for _, ln := range lineNos {
+		if len(*cited) >= maxCitedUnconfirmedIntent {
+			break
+		}
+		*cited = append(*cited, fmt.Sprintf("%s:%d", redactedFile, ln))
 	}
 }
 
@@ -2219,6 +2065,150 @@ func scanStagedTestsDocForFigures(
 	return true, true, violations, parseErrors
 }
 
+func unconfirmedIntentResult(status, detail string) checks.CheckResult {
+	return checks.CheckResult{
+		Name:   "unconfirmed_intent",
+		Status: status,
+		Detail: detail,
+	}
+}
+
+func scanStagedUnconfirmedIntent(
+	ctx context.Context,
+	resolvedRoot, contained, rawIntent string,
+	gctx *gitCheckContext,
+	gitCache *gitContextCache,
+) (cited []string, totalHits int, early *checks.CheckResult) {
+	relBase, relErr := filepath.Rel(resolvedRoot, contained)
+	if relErr != nil {
+		res := unconfirmedIntentResult(checks.StatusFail, prescreens.RedactSecretsInText(relErr.Error()))
+		return nil, 0, &res
+	}
+	relBaseSlash := filepath.ToSlash(relBase)
+	gitPrefix := joinRepoSubpathPosix(gctx.repoSubpath, relBaseSlash)
+	indexedPaths, lsErr := gitCache.listStagedPrefixEntries(gctx, gitPrefix)
+	if lsErr != nil {
+		res := unconfirmedIntentResult(checks.StatusFail, prescreens.RedactSecretsInText(lsErr.Error()))
+		return nil, 0, &res
+	}
+	matchedRel, matchedGit := filterStagedIntentPaths(indexedPaths, relBaseSlash, gctx)
+	if len(matchedGit) > maxStagedTestsDocFiles {
+		res := unconfirmedIntentResult(
+			checks.StatusFail,
+			fmt.Sprintf("staged %s directory exceeds %d-file safety scan limit (%d files)", prescreens.RedactSecretsInText(rawIntent), maxStagedTestsDocFiles, len(matchedGit)),
+		)
+		return nil, 0, &res
+	}
+	if len(matchedGit) == 0 {
+		res := unconfirmedIntentResult(checks.StatusPass, fmt.Sprintf("skipped (%s not present)", prescreens.RedactSecretsInText(rawIntent)))
+		return nil, 0, &res
+	}
+	blobs, batchErr := gitCache.readStagedBlobs(gctx, matchedGit, testparsers.MaxParserReadBytes)
+	if batchErr != nil {
+		res := unconfirmedIntentResult(checks.StatusFail, prescreens.RedactSecretsInText(batchErr.Error()))
+		return nil, 0, &res
+	}
+	oidLines := make(map[string][]int, len(matchedGit))
+	for i, relFile := range matchedRel {
+		if err := ctx.Err(); err != nil {
+			res := unconfirmedIntentResult(checks.StatusFail, prescreens.RedactSecretsInText(err.Error()))
+			return nil, 0, &res
+		}
+		blob := blobs[matchedGit[i]]
+		if !blob.found {
+			continue
+		}
+		if blob.err != nil {
+			res := unconfirmedIntentResult(
+				checks.StatusFail,
+				fmt.Sprintf("unable to read staged %s: %s", prescreens.RedactSecretsInText(relFile), prescreens.RedactSecretsInText(blob.err.Error())),
+			)
+			return nil, 0, &res
+		}
+		lineNos := findMemoizedUnconfirmedIntentLines(blob.oid, blob.content, oidLines)
+		appendUnconfirmedIntentHits(relFile, lineNos, &cited, &totalHits)
+	}
+	return cited, totalHits, nil
+}
+
+func findMemoizedUnconfirmedIntentLines(oid, content string, oidLines map[string][]int) []int {
+	if oid == "" {
+		return findUnconfirmedIntentLines(content)
+	}
+	if cached, ok := oidLines[oid]; ok {
+		return cached
+	}
+	lines := findUnconfirmedIntentLines(content)
+	oidLines[oid] = lines
+	return lines
+}
+
+func scanWorkingTreeUnconfirmedIntent(
+	ctx context.Context,
+	resolvedRoot, contained, rawIntent string,
+) (cited []string, totalHits int, early *checks.CheckResult) {
+	files, collectErr := collectIntentDocRelFiles(contained, resolvedRoot)
+	if collectErr != nil {
+		res := unconfirmedIntentResult(checks.StatusFail, prescreens.RedactSecretsInText(collectErr.Error()))
+		return nil, 0, &res
+	}
+	if len(files) > maxStagedTestsDocFiles {
+		res := unconfirmedIntentResult(
+			checks.StatusFail,
+			fmt.Sprintf("%s directory exceeds %d-file safety scan limit (%d files)", prescreens.RedactSecretsInText(rawIntent), maxStagedTestsDocFiles, len(files)),
+		)
+		return nil, 0, &res
+	}
+	if len(files) == 0 {
+		res := unconfirmedIntentResult(checks.StatusPass, fmt.Sprintf("skipped (%s not present)", prescreens.RedactSecretsInText(rawIntent)))
+		return nil, 0, &res
+	}
+
+	rootHandle, openErr := os.OpenRoot(resolvedRoot)
+	if openErr != nil {
+		res := unconfirmedIntentResult(checks.StatusFail, prescreens.RedactSecretsInText(openErr.Error()))
+		return nil, 0, &res
+	}
+	defer rootHandle.Close()
+
+	for _, relFile := range files {
+		if err := ctx.Err(); err != nil {
+			res := unconfirmedIntentResult(checks.StatusFail, prescreens.RedactSecretsInText(err.Error()))
+			return nil, 0, &res
+		}
+		content, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relFile, relFile, testparsers.MaxParserReadBytes)
+		if readErr != nil {
+			res := unconfirmedIntentResult(
+				checks.StatusFail,
+				fmt.Sprintf("unable to read %s: %s", prescreens.RedactSecretsInText(relFile), prescreens.RedactSecretsInText(readErr.Error())),
+			)
+			return nil, 0, &res
+		}
+		appendUnconfirmedIntentHits(relFile, findUnconfirmedIntentLines(content), &cited, &totalHits)
+	}
+	return cited, totalHits, nil
+}
+
+func resolveContainedIntentTarget(repoRoot, rawIntent string) (resolvedRoot, contained string, err error) {
+	resolvedRoot, err = ResolveRepoRoot(repoRoot)
+	if err != nil {
+		return "", "", err
+	}
+	expandedIntent, err := config.ExpandUser(rawIntent)
+	if err != nil {
+		return "", "", err
+	}
+	intentTarget := expandedIntent
+	if !fsutil.IsAnchoredPath(rawIntent) && !fsutil.IsAnchoredPath(expandedIntent) {
+		intentTarget = fsutil.JoinPreservingRaw(resolvedRoot, expandedIntent)
+	}
+	contained, err = fsutil.EnsureContained(resolvedRoot, intentTarget)
+	if err != nil {
+		return "", "", err
+	}
+	return resolvedRoot, contained, nil
+}
+
 func checkUnconfirmedIntentWithCache(
 	ctx context.Context,
 	repoRoot string,
@@ -2229,202 +2219,69 @@ func checkUnconfirmedIntentWithCache(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return unconfirmedIntentResult(checks.StatusFail, prescreens.RedactSecretsInText(err.Error()))
+	}
 	if cfg == nil {
-		return checks.CheckResult{
-			Name:   "unconfirmed_intent",
-			Status: checks.StatusFail,
-			Detail: "config must not be nil",
-		}
+		return unconfirmedIntentResult(checks.StatusFail, "config must not be nil")
 	}
 	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{
-			Name:   "unconfirmed_intent",
-			Status: checks.StatusFail,
-			Detail: "directory is excluded by user config (projectless.exclude_paths)",
-		}
+		return unconfirmedIntentResult(checks.StatusFail, "directory is excluded by user config (projectless.exclude_paths)")
 	}
 	if cfg.Mode != config.ModeProject {
-		return checks.CheckResult{
-			Name:   "unconfirmed_intent",
-			Status: checks.StatusPass,
-			Detail: "skipped (not in project mode)",
-		}
+		return unconfirmedIntentResult(checks.StatusPass, "skipped (not in project mode)")
 	}
 	rawIntent := strings.TrimSpace(cfg.Docs.Intent)
 	if rawIntent == "" {
-		return checks.CheckResult{
-			Name:   "unconfirmed_intent",
-			Status: checks.StatusPass,
-			Detail: "skipped (docs.intent is empty)",
-		}
+		return unconfirmedIntentResult(checks.StatusPass, "skipped (docs.intent is empty)")
+	}
+	resolvedRoot, contained, err := resolveContainedIntentTarget(repoRoot, rawIntent)
+	if err != nil {
+		return unconfirmedIntentResult(checks.StatusFail, prescreens.RedactSecretsInText(err.Error()))
 	}
 
-	resolvedRoot, err := ResolveRepoRoot(repoRoot)
-	if err != nil {
-		return checks.CheckResult{
-			Name:   "unconfirmed_intent",
-			Status: checks.StatusFail,
-			Detail: prescreens.RedactSecretsInText(err.Error()),
-		}
-	}
-
-	expandedIntent, err := config.ExpandUser(rawIntent)
-	if err != nil {
-		return checks.CheckResult{
-			Name:   "unconfirmed_intent",
-			Status: checks.StatusFail,
-			Detail: prescreens.RedactSecretsInText(err.Error()),
-		}
-	}
-	intentTarget := expandedIntent
-	if !fsutil.IsAnchoredPath(rawIntent) && !fsutil.IsAnchoredPath(expandedIntent) {
-		intentTarget = fsutil.JoinPreservingRaw(resolvedRoot, expandedIntent)
-	}
-	contained, err := fsutil.EnsureContained(resolvedRoot, intentTarget)
-	if err != nil {
-		return checks.CheckResult{
-			Name:   "unconfirmed_intent",
-			Status: checks.StatusFail,
-			Detail: prescreens.RedactSecretsInText(err.Error()),
-		}
-	}
-
-	var hits []string
+	var cited []string
+	totalHits := 0
+	var early *checks.CheckResult
 	usedStaged := false
 	if gitCache != nil && gitCache.stagedOnly {
 		gctx, gerr := gitCache.get()
 		if gerr != nil {
-			return checks.CheckResult{
-				Name:   "unconfirmed_intent",
-				Status: checks.StatusFail,
-				Detail: prescreens.RedactSecretsInText(gerr.Error()),
-			}
+			return unconfirmedIntentResult(checks.StatusFail, prescreens.RedactSecretsInText(gerr.Error()))
 		}
 		if gctx != nil && gctx.inGitRepo && gctx.toplevelResolveErr == nil {
 			usedStaged = true
-			relBase, relErr := filepath.Rel(resolvedRoot, contained)
-			if relErr != nil {
-				return checks.CheckResult{
-					Name:   "unconfirmed_intent",
-					Status: checks.StatusFail,
-					Detail: prescreens.RedactSecretsInText(relErr.Error()),
-				}
-			}
-			relBaseSlash := filepath.ToSlash(relBase)
-			gitPrefix := joinRepoSubpathPosix(gctx.repoSubpath, relBaseSlash)
-			indexedPaths, lsErr := gitCache.listStagedPrefixEntries(gctx, gitPrefix)
-			if lsErr != nil {
-				return checks.CheckResult{
-					Name:   "unconfirmed_intent",
-					Status: checks.StatusFail,
-					Detail: prescreens.RedactSecretsInText(lsErr.Error()),
-				}
-			}
-			matchedRel, matchedGit := filterStagedIntentPaths(indexedPaths, relBaseSlash, gctx)
-			if len(matchedGit) == 0 {
-				return checks.CheckResult{
-					Name:   "unconfirmed_intent",
-					Status: checks.StatusPass,
-					Detail: fmt.Sprintf("skipped (%s not present)", prescreens.RedactSecretsInText(rawIntent)),
-				}
-			}
-			blobs, batchErr := gitCache.readStagedBlobs(gctx, matchedGit, testparsers.MaxParserReadBytes)
-			if batchErr != nil {
-				return checks.CheckResult{
-					Name:   "unconfirmed_intent",
-					Status: checks.StatusFail,
-					Detail: prescreens.RedactSecretsInText(batchErr.Error()),
-				}
-			}
-			for i, relFile := range matchedRel {
-				res := blobs[matchedGit[i]]
-				if !res.found {
-					continue
-				}
-				if res.err != nil {
-					return checks.CheckResult{
-						Name:   "unconfirmed_intent",
-						Status: checks.StatusFail,
-						Detail: fmt.Sprintf("unable to read staged %s: %s", prescreens.RedactSecretsInText(relFile), prescreens.RedactSecretsInText(res.err.Error())),
-					}
-				}
-				scanContentForUnconfirmedIntent(relFile, res.content, &hits)
-			}
+			cited, totalHits, early = scanStagedUnconfirmedIntent(ctx, resolvedRoot, contained, rawIntent, gctx, gitCache)
 		}
 	}
-
 	if !usedStaged {
-		files, collectErr := collectIntentDocRelFiles(contained, resolvedRoot)
-		if collectErr != nil {
-			res := checks.CheckResult{
-				Name:   "unconfirmed_intent",
-				Status: checks.StatusFail,
-				Detail: prescreens.RedactSecretsInText(collectErr.Error()),
-			}
-			return res
-		}
-		if len(files) == 0 {
-			res := checks.CheckResult{
-				Name:   "unconfirmed_intent",
-				Status: checks.StatusPass,
-				Detail: fmt.Sprintf("skipped (%s not present)", prescreens.RedactSecretsInText(rawIntent)),
-			}
-			return res
-		}
-
-		rootHandle, openErr := os.OpenRoot(resolvedRoot)
-		if openErr != nil {
-			return checks.CheckResult{
-				Name:   "unconfirmed_intent",
-				Status: checks.StatusFail,
-				Detail: prescreens.RedactSecretsInText(openErr.Error()),
-			}
-		}
-		defer rootHandle.Close()
-
-		for _, relFile := range files {
-			content, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, relFile, relFile, testparsers.MaxParserReadBytes)
-			if readErr != nil {
-				return checks.CheckResult{
-					Name:   "unconfirmed_intent",
-					Status: checks.StatusFail,
-					Detail: fmt.Sprintf("unable to read %s: %s", prescreens.RedactSecretsInText(relFile), prescreens.RedactSecretsInText(readErr.Error())),
-				}
-			}
-			scanContentForUnconfirmedIntent(relFile, content, &hits)
-		}
+		cited, totalHits, early = scanWorkingTreeUnconfirmedIntent(ctx, resolvedRoot, contained, rawIntent)
+	}
+	if early != nil {
+		return *early
 	}
 
-	if len(hits) > 0 {
+	if totalHits > 0 {
 		status := checks.StatusWarn
 		if failOnUnconfirmed {
 			status = checks.StatusFail
 		}
-		const maxCited = 5
-		shown := hits
 		suffix := ""
-		if len(hits) > maxCited {
-			shown = hits[:maxCited]
-			suffix = fmt.Sprintf(" (+%d more)", len(hits)-maxCited)
+		if totalHits > len(cited) {
+			suffix = fmt.Sprintf(" (+%d more)", totalHits-len(cited))
 		}
-		return checks.CheckResult{
-			Name:   "unconfirmed_intent",
-			Status: status,
-			Detail: fmt.Sprintf(
+		return unconfirmedIntentResult(
+			status,
+			fmt.Sprintf(
 				"%d unconfirmed intent marker(s) in %s (%s%s) \u2014 confirm with owner and remove marker",
-				len(hits),
+				totalHits,
 				prescreens.RedactSecretsInText(rawIntent),
-				strings.Join(shown, ", "),
+				strings.Join(cited, ", "),
 				suffix,
 			),
-		}
+		)
 	}
-
-	return checks.CheckResult{
-		Name:   "unconfirmed_intent",
-		Status: checks.StatusPass,
-		Detail: fmt.Sprintf("0 unconfirmed intent markers in %s", prescreens.RedactSecretsInText(rawIntent)),
-	}
+	return unconfirmedIntentResult(checks.StatusPass, fmt.Sprintf("0 unconfirmed intent markers in %s", prescreens.RedactSecretsInText(rawIntent)))
 }
 
 // CheckUnconfirmedIntent scans cfg.Docs.Intent (single-file or --team directory
@@ -3399,9 +3256,10 @@ func CheckRealCasesOnlyWithResolvedGit(
 
 // NitsHygieneOptions configures CheckNitsHygiene.
 type NitsHygieneOptions struct {
-	HomeDir  string
-	Env      map[string]string
-	Platform string
+	StagedOnly bool
+	HomeDir    string
+	Env        map[string]string
+	Platform   string
 }
 
 func summarizeNitsHygieneParts(parts []string) string {
@@ -3439,11 +3297,12 @@ func CheckNitsHygiene(ctx context.Context, root string, cfg *config.Config, opts
 	}
 
 	lintRes, err := nits.LintNits(ctx, root, nits.LintOptions{
-		Strict:   false,
-		HomeDir:  opts.HomeDir,
-		Env:      opts.Env,
-		Platform: opts.Platform,
-		Config:   cfg,
+		Strict:     false,
+		StagedOnly: opts.StagedOnly,
+		HomeDir:    opts.HomeDir,
+		Env:        opts.Env,
+		Platform:   opts.Platform,
+		Config:     cfg,
 	})
 	if err != nil {
 		res := checks.CheckResult{

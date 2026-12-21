@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -1507,16 +1506,18 @@ func extractNonExemptDiffPathsZ(
 	raw string,
 	repoSubpath string,
 	exemptPatterns []string,
+	caseInsensitive bool,
 ) (changed []string, exemptGitPaths []string) {
-	return PartitionDiffNameStatusZ(raw, repoSubpath, exemptPatterns, runtime.GOOS == "windows", true)
+	return PartitionDiffNameStatusZ(raw, repoSubpath, exemptPatterns, caseInsensitive, true)
 }
 
 func parsePorcelainNonExemptZ(
 	raw string,
 	repoSubpath string,
 	exemptPatterns []string,
+	caseInsensitive bool,
 ) (changed []string, exemptGitPaths []string) {
-	p := NewDiffPathPartitioner(repoSubpath, exemptPatterns, runtime.GOOS == "windows", true)
+	p := NewDiffPathPartitioner(repoSubpath, exemptPatterns, caseInsensitive, true)
 	tokens := strings.Split(raw, "\x00")
 	idx := 0
 	total := len(tokens)
@@ -1629,10 +1630,8 @@ func MatchSkillsFromDiff(
 	if relSub != "." {
 		repoSubpath = filepath.ToSlash(relSub)
 	}
-	scope := "."
-	if repoSubpath != "" {
-		scope = ":(literal)" + repoSubpath
-	}
+	caseInsensitive := gitutil.IsGitIgnorecase(ctx, gitToplevel)
+	scope := gitutil.FormatSubpathScope(repoSubpath, caseInsensitive)
 
 	effectiveBase := cfg.Git.DefaultBranch
 	if opts.BaseRef != nil {
@@ -1679,7 +1678,7 @@ func MatchSkillsFromDiff(
 	}
 
 	exemptPatterns := prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
-	changedPaths, exemptGitPaths := extractNonExemptDiffPathsZ(nameStatusRes.Stdout, repoSubpath, exemptPatterns)
+	changedPaths, exemptGitPaths := extractNonExemptDiffPathsZ(nameStatusRes.Stdout, repoSubpath, exemptPatterns, caseInsensitive)
 
 	includeWT := opts.IncludeWorkingTree == nil || *opts.IncludeWorkingTree
 	var wtExemptGitPaths []string
@@ -1698,7 +1697,7 @@ func MatchSkillsFromDiff(
 		if statusErr != nil || statusRes.ExitCode != 0 {
 			return nil, DiffSkillRouting{}, nil, newSkillsError("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr))
 		}
-		wtPaths, wtEx := parsePorcelainNonExemptZ(statusRes.Stdout, repoSubpath, exemptPatterns)
+		wtPaths, wtEx := parsePorcelainNonExemptZ(statusRes.Stdout, repoSubpath, exemptPatterns, caseInsensitive)
 		wtExemptGitPaths = wtEx
 		seenPaths := make(map[string]bool, len(changedPaths))
 		for _, p := range changedPaths {
@@ -1770,10 +1769,6 @@ func MatchSkillsFromDiff(
 
 	var auditEval AuditSurfaceEvaluation
 	if len(changedPaths) > 0 && (secAuditEnabled || perfAuditEnabled) {
-		caseInsensitive := runtime.GOOS == "windows"
-		if icRes, icErr := gitutil.RunGit(ctx, gitToplevel, "config", "--bool", "--get", "core.ignorecase"); icErr == nil && icRes.ExitCode == 0 {
-			caseInsensitive = strings.EqualFold(strings.TrimSpace(icRes.Stdout), "true")
-		}
 		auditEval = EvaluateAuditSurfaces(changedPaths, diffText, AuditSurfaceOptions{
 			RepoSubpath:           repoSubpath,
 			IncludeSecurity:       secAuditEnabled,
@@ -1911,10 +1906,8 @@ func CollectTailorChangedFiles(
 	if relSub != "." {
 		repoSubpath = filepath.ToSlash(relSub)
 	}
-	scope := "."
-	if repoSubpath != "" {
-		scope = ":(literal)" + repoSubpath
-	}
+	caseInsensitive := gitutil.IsGitIgnorecase(ctx, gitToplevel)
+	scope := gitutil.FormatSubpathScope(repoSubpath, caseInsensitive)
 
 	var exemptPatterns []string
 	if cfg != nil {
@@ -1986,7 +1979,7 @@ func CollectTailorChangedFiles(
 					return nil, newSkillsError("unable to list changed files: %s", prescreens.FormatGitErrDetail(diffErr, nameStatusRes.Stderr))
 				}
 			} else {
-				diffPaths, _ := extractNonExemptDiffPathsZ(nameStatusRes.Stdout, repoSubpath, exemptPatterns)
+				diffPaths, _ := extractNonExemptDiffPathsZ(nameStatusRes.Stdout, repoSubpath, exemptPatterns, caseInsensitive)
 				appendUnique(diffPaths)
 			}
 		}
@@ -2007,7 +2000,7 @@ func CollectTailorChangedFiles(
 		return nil, ctx.Err()
 	}
 	if statusErr == nil && statusRes.ExitCode == 0 {
-		wtPaths, _ := parsePorcelainNonExemptZ(statusRes.Stdout, repoSubpath, exemptPatterns)
+		wtPaths, _ := parsePorcelainNonExemptZ(statusRes.Stdout, repoSubpath, exemptPatterns, caseInsensitive)
 		appendUnique(wtPaths)
 	} else if explicitBase {
 		return nil, newSkillsError("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr))

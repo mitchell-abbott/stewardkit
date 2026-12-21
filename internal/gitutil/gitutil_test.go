@@ -374,6 +374,241 @@ func TestGitRepoHelpersEndToEnd(t *testing.T) {
 			t.Fatalf("FindGitRootPureFS(\"   \") = %q, want \"\"", got)
 		}
 	})
+
+	t.Run("staged_helpers_ignorecase_pathspecs_and_streaming_batch", func(t *testing.T) {
+		// 1. FormatLiteralPathspec & FormatSubpathScope.
+		if got := FormatLiteralPathspec("sub/dir", false); got != ":(literal)sub/dir" {
+			t.Errorf("FormatLiteralPathspec(false) = %q", got)
+		}
+		if got := FormatLiteralPathspec("sub/dir", true); got != ":(icase,literal)sub/dir" {
+			t.Errorf("FormatLiteralPathspec(true) = %q", got)
+		}
+		if got := FormatSubpathScope("", true); got != "." {
+			t.Errorf("FormatSubpathScope(\"\") = %q, want \".\"", got)
+		}
+		if got := FormatSubpathScope(".", false); got != "." {
+			t.Errorf("FormatSubpathScope(\".\") = %q, want \".\"", got)
+		}
+		if got := FormatSubpathScope("pkg/api", true); got != ":(icase,literal)pkg/api" {
+			t.Errorf("FormatSubpathScope(pkg/api, true) = %q", got)
+		}
+		if got := FormatSubpathScope("pkg/api", false); got != ":(literal)pkg/api" {
+			t.Errorf("FormatSubpathScope(pkg/api, false) = %q", got)
+		}
+
+		// 2. IsGitIgnorecase (true, false, unset fallback).
+		icDir := initTestRepo(t, "main")
+		if _, err := RunGit(ctx, icDir, "config", "--local", "core.ignorecase", "true"); err != nil {
+			t.Fatal(err)
+		}
+		if !IsGitIgnorecase(ctx, icDir) {
+			t.Errorf("IsGitIgnorecase(true) = false, want true")
+		}
+		if _, err := RunGit(ctx, icDir, "config", "--local", "core.ignorecase", "false"); err != nil {
+			t.Fatal(err)
+		}
+		if IsGitIgnorecase(ctx, icDir) {
+			t.Errorf("IsGitIgnorecase(false) = true, want false")
+		}
+		_, _ = RunGit(ctx, icDir, "config", "--local", "--unset-all", "core.ignorecase")
+		if got := IsGitIgnorecase(ctx, nonGit); got != (runtime.GOOS == "windows") {
+			t.Errorf("IsGitIgnorecase(nonGit) = %v, want %v", got, runtime.GOOS == "windows")
+		}
+
+		// 3. ParseLsFilesStageEntries: stage precedence 0 > 2 > 3 > 1, sticky IsLink/NonReg taint, deterministic sort.
+		oidA := strings.Repeat("a", 40)
+		oidB := strings.Repeat("b", 40)
+		oidC := strings.Repeat("c", 40)
+		oidD := strings.Repeat("d", 40)
+		rawLs := strings.Join([]string{
+			// Conflict with stage 1 (symlink 120000), stage 3 (100644), stage 2 (100644) -> stage 2 wins, sticky IsLink/NonReg & Mode="120000"!
+			"120000 " + oidA + " 1\tz_conflict.md",
+			"100644 " + oidB + " 3\tz_conflict.md",
+			"100644 " + oidC + " 2\tz_conflict.md",
+			// Stage 1 + stage 3 (gitlink 160000) -> stage 3 wins, NonReg=true, IsLink=false, Mode="160000".
+			"100644 " + oidA + " 1\tm_submod",
+			"160000 " + oidB + " 3\tm_submod",
+			// Stage 2 (100644) + stage 3 (gitlink 160000) -> stage 2 wins, sticky NonReg=true & Mode="160000".
+			"100644 " + oidC + " 2\tn_submod_ours",
+			"160000 " + oidB + " 3\tn_submod_ours",
+			// Stage 1 (gitlink 160000) + stage 2 (100644) -> stage 2 wins, sticky NonReg=true & Mode="160000".
+			"160000 " + oidA + " 1\to_submod_base",
+			"100644 " + oidC + " 2\to_submod_base",
+			// Stage 2 (120000) + stage 0 (100755) -> stage 0 wins, sticky IsLink/NonReg & Mode="120000"!
+			"120000 " + oidA + " 2\ta_resolved.sh",
+			"100755 " + oidD + " 0\ta_resolved.sh",
+			// Clean executable regular file.
+			"100755 " + oidD + " 0\tb_exec.sh",
+			"",
+		}, "\x00")
+		parsed := ParseLsFilesStageEntries(rawLs)
+		if len(parsed) != 6 {
+			t.Fatalf("ParseLsFilesStageEntries len = %d, want 6: %+v", len(parsed), parsed)
+		}
+		if parsed[0].GitPath != "a_resolved.sh" || parsed[0].Stage != 0 || parsed[0].OID != oidD || !parsed[0].IsLink || !parsed[0].NonReg || parsed[0].Mode != "120000" {
+			t.Errorf("parsed[0] = %+v, want a_resolved.sh stage=0 sticky IsLink+NonReg mode=120000", parsed[0])
+		}
+		if parsed[1].GitPath != "b_exec.sh" || parsed[1].Stage != 0 || parsed[1].IsLink || parsed[1].NonReg || parsed[1].Mode != "100755" {
+			t.Errorf("parsed[1] = %+v, want b_exec.sh stage=0 clean regular mode=100755", parsed[1])
+		}
+		if parsed[2].GitPath != "m_submod" || parsed[2].Stage != 3 || parsed[2].OID != oidB || parsed[2].IsLink || !parsed[2].NonReg || parsed[2].Mode != "160000" {
+			t.Errorf("parsed[2] = %+v, want m_submod stage=3 NonReg=true IsLink=false mode=160000", parsed[2])
+		}
+		if parsed[3].GitPath != "n_submod_ours" || parsed[3].Stage != 2 || parsed[3].OID != oidC || parsed[3].IsLink || !parsed[3].NonReg || parsed[3].Mode != "160000" {
+			t.Errorf("parsed[3] = %+v, want n_submod_ours stage=2 NonReg=true IsLink=false mode=160000", parsed[3])
+		}
+		if parsed[4].GitPath != "o_submod_base" || parsed[4].Stage != 2 || parsed[4].OID != oidC || parsed[4].IsLink || !parsed[4].NonReg || parsed[4].Mode != "160000" {
+			t.Errorf("parsed[4] = %+v, want o_submod_base stage=2 NonReg=true IsLink=false mode=160000", parsed[4])
+		}
+		if parsed[5].GitPath != "z_conflict.md" || parsed[5].Stage != 2 || parsed[5].OID != oidC || !parsed[5].IsLink || !parsed[5].NonReg || parsed[5].Mode != "120000" {
+			t.Errorf("parsed[5] = %+v, want z_conflict.md stage=2 sticky IsLink+NonReg mode=120000", parsed[5])
+		}
+
+		// 4. ListStagedEntries with mixed-case pathspec + caseInsensitive toggle + validation.
+		stagedRepo := initTestRepo(t, "main")
+		if err := os.MkdirAll(filepath.Join(stagedRepo, "Docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stagedRepo, "Docs", "Guide.md"), []byte("hello guide\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stagedRepo, "Docs", "Large.txt"), []byte(strings.Repeat("X", 256)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RunGit(ctx, stagedRepo, "add", "Docs/Guide.md", "Docs/Large.txt"); err != nil {
+			t.Fatal(err)
+		}
+		icEntries, _, err := ListStagedEntries(ctx, stagedRepo, true, "docs/guide.md", "docs/large.txt")
+		if err != nil {
+			t.Fatalf("ListStagedEntries(icase=true): %v", err)
+		}
+		if len(icEntries) != 2 || icEntries[0].GitPath != "Docs/Guide.md" || icEntries[1].GitPath != "Docs/Large.txt" {
+			t.Fatalf("ListStagedEntries(icase=true) = %+v, want Docs/Guide.md & Docs/Large.txt", icEntries)
+		}
+		csEntries, _, err := ListStagedEntries(ctx, stagedRepo, false, "docs/guide.md")
+		if err != nil {
+			t.Fatalf("ListStagedEntries(icase=false): %v", err)
+		}
+		if len(csEntries) != 0 {
+			t.Errorf("ListStagedEntries(icase=false, wrong case) = %+v, want empty", csEntries)
+		}
+		if _, _, err := ListStagedEntries(ctx, stagedRepo, false); err == nil {
+			t.Errorf("ListStagedEntries(no paths) expected error")
+		}
+		if _, _, err := ListStagedEntries(ctx, stagedRepo, false, "bad\x00path"); err == nil {
+			t.Errorf("ListStagedEntries(NUL path) expected error")
+		}
+
+		// 5. StreamBlobsBatch: valid blobs, dedup, missing OID, non-blob commit OID, oversize blob,
+		// aggregate ErrBatchTotalBytesExceeded, early stop, invalid OID, and context cancellation.
+		guideOID := icEntries[0].OID
+		largeOID := icEntries[1].OID
+		commitOID, err := HeadSHA(ctx, stagedRepo)
+		if err != nil {
+			t.Fatalf("HeadSHA: %v", err)
+		}
+		missingOID := strings.Repeat("0", 40)
+
+		var seen []BatchBlob
+		err = StreamBlobsBatch(
+			ctx,
+			stagedRepo,
+			[]string{guideOID, missingOID, commitOID, largeOID, guideOID},
+			BatchBlobOptions{MaxBlobBytes: 64},
+			func(b BatchBlob) (bool, error) {
+				seen = append(seen, b)
+				return true, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("StreamBlobsBatch(mixed): %v", err)
+		}
+		if len(seen) != 4 {
+			t.Fatalf("StreamBlobsBatch(mixed) delivered %d items (want 4 deduplicated): %+v", len(seen), seen)
+		}
+		byOID := make(map[string]BatchBlob, len(seen))
+		for _, b := range seen {
+			byOID[b.OID] = b
+		}
+		if g := byOID[guideOID]; !g.Found || g.ObjType != "blob" || g.Oversize || string(g.Content) != "hello guide\n" {
+			t.Errorf("guide blob = %+v, want Found=true content='hello guide\\n'", g)
+		}
+		if m := byOID[missingOID]; m.Found || m.ObjType != "missing" || m.Content != nil {
+			t.Errorf("missing oid = %+v, want Found=false ObjType=missing", m)
+		}
+		if c := byOID[commitOID]; !c.Found || c.ObjType != "commit" || c.Content != nil {
+			t.Errorf("commit oid = %+v, want Found=true ObjType=commit nil content", c)
+		}
+		if l := byOID[largeOID]; !l.Found || l.ObjType != "blob" || !l.Oversize || l.Size != 256 || l.Content != nil {
+			t.Errorf("large blob = %+v, want Found=true Oversize=true Size=256 nil content", l)
+		}
+
+		// Aggregate MaxTotalBytes cap returns ErrBatchTotalBytesExceeded before allocating the exceeding blob.
+		var aggCount int
+		err = StreamBlobsBatch(
+			ctx,
+			stagedRepo,
+			[]string{guideOID, largeOID},
+			BatchBlobOptions{MaxBlobBytes: 512, MaxTotalBytes: 32},
+			func(b BatchBlob) (bool, error) {
+				aggCount++
+				return true, nil
+			},
+		)
+		if !errors.Is(err, ErrBatchTotalBytesExceeded) {
+			t.Errorf("StreamBlobsBatch(aggregate exceeded) err = %v, want ErrBatchTotalBytesExceeded", err)
+		}
+		if aggCount != 1 {
+			t.Errorf("StreamBlobsBatch(aggregate exceeded) delivered %d blobs before failing, want 1", aggCount)
+		}
+
+		// Early stop (keepGoing=false) cleanly stops and returns nil.
+		var earlyCount int
+		err = StreamBlobsBatch(
+			ctx,
+			stagedRepo,
+			[]string{guideOID, largeOID},
+			BatchBlobOptions{MaxBlobBytes: 512},
+			func(b BatchBlob) (bool, error) {
+				earlyCount++
+				return false, nil
+			},
+		)
+		if err != nil || earlyCount != 1 {
+			t.Errorf("StreamBlobsBatch(early stop) = (count=%d, err=%v), want (1, nil)", earlyCount, err)
+		}
+
+		// Callback error propagation.
+		sentinelErr := errors.New("stop on custom callback error")
+		err = StreamBlobsBatch(
+			ctx,
+			stagedRepo,
+			[]string{guideOID, largeOID},
+			BatchBlobOptions{MaxBlobBytes: 512},
+			func(b BatchBlob) (bool, error) {
+				return false, sentinelErr
+			},
+		)
+		if !errors.Is(err, sentinelErr) {
+			t.Errorf("StreamBlobsBatch(callback err) = %v, want sentinelErr", err)
+		}
+
+		// Invalid OID fails closed.
+		if err := StreamBlobsBatch(ctx, stagedRepo, []string{"not-an-oid"}, BatchBlobOptions{MaxBlobBytes: 64}, func(BatchBlob) (bool, error) {
+			return true, nil
+		}); err == nil {
+			t.Errorf("StreamBlobsBatch(invalid OID) expected error")
+		}
+
+		// Context cancellation returns context.Canceled cleanly.
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := StreamBlobsBatch(canceledCtx, stagedRepo, []string{guideOID}, BatchBlobOptions{MaxBlobBytes: 64}, func(BatchBlob) (bool, error) {
+			return true, nil
+		}); !errors.Is(err, context.Canceled) {
+			t.Errorf("StreamBlobsBatch(canceledCtx) = %v, want context.Canceled", err)
+		}
+	})
 }
 
 func TestRunGitWithLimitsOutputTooLarge(t *testing.T) {

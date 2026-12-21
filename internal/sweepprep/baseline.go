@@ -1214,11 +1214,10 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		effectiveBase = *validatedBaseRef
 	}
 
-	root, gitToplevel, repoSubpath, scope, err := resolveRepoAndGitRoot(ctx, rootPre)
+	root, gitToplevel, repoSubpath, scope, caseInsensitive, err := resolveRepoAndGitRoot(ctx, rootPre)
 	if err != nil {
 		return nil, err
 	}
-	caseInsensitive := checkbar.IsGitIgnorecase(ctx, gitToplevel)
 
 	gitChecks, err := resolveBaselineGitAndChecks(ctx, root, gitToplevel, scope, repoSubpath, caseInsensitive, cfg, effectiveBase, validatedBaseRef, resolvedHome, opts, testTimeout)
 	if err != nil {

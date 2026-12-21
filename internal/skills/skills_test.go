@@ -1021,6 +1021,118 @@ func TestMatchSkillsFromDiffEndToEndAndAuditToggles(t *testing.T) {
 			t.Errorf("mode=off must suppress audit domains, got %+v", rOff.Domains)
 		}
 	})
+
+	t.Run("PRE130B_SEC6_CoreIgnorecaseMonorepoScopeParity", func(t *testing.T) {
+		ctx := context.Background()
+		writeSkillFile := func(t *testing.T, p, content string) {
+			t.Helper()
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", filepath.Dir(p), err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+		}
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		mono := filepath.Join(tmp, "mono")
+		if err := os.MkdirAll(filepath.Join(mono, "Services", "Api"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmd(t, mono, "init", "-b", "main")
+		runGitCmd(t, mono, "config", "user.email", "test@example.com")
+		runGitCmd(t, mono, "config", "user.name", "Test")
+		runGitCmd(t, mono, "config", "core.ignorecase", "true")
+
+		tomlCfg := "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"subagents\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n[stewardkit.bar]\nsecurity_audit_mode = \"auto\"\n"
+		writeSkillFile(t, filepath.Join(mono, "Services", "Api", ".stewardkit.toml"), tomlCfg)
+		writeSkillFile(t, filepath.Join(mono, "Services", "Api", "main.go"), "package api\n\nfunc Health() string { return \"ok\" }\n")
+		runGitCmd(t, mono, "add", ".")
+		runGitCmd(t, mono, "commit", "-m", "initial monorepo service")
+		runGitCmd(t, mono, "checkout", "-b", "feat/icase-skills")
+
+		authSrc := "package api\n\nimport \"crypto/subtle\"\n\nfunc VerifyToken(a, b []byte) bool {\n\treturn subtle.ConstantTimeCompare(a, b) == 1\n}\n"
+		writeSkillFile(t, filepath.Join(mono, "Services", "Api", "auth.go"), authSrc)
+		runGitCmd(t, mono, "add", "Services/Api/auth.go")
+		runGitCmd(t, mono, "commit", "-m", "add auth verification")
+
+		// Simulate uppercase git index prefix (Services/Api) vs lowercase on-disk repo subpath (services/api)
+		// deterministically across case-insensitive (macOS/Windows) and case-sensitive (Linux) filesystems.
+		subDir := filepath.Join(mono, "services", "api")
+		if _, err := os.Stat(subDir); err == nil {
+			// Case-insensitive FS: two-step rename so resolved on-disk path is lowercase services/api
+			// while Git index/HEAD retains Services/Api.
+			if err := os.Rename(filepath.Join(mono, "Services"), filepath.Join(mono, "Services_tmp")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(mono, "Services_tmp"), filepath.Join(mono, "services")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(mono, "services", "Api"), filepath.Join(mono, "services", "Api_tmp")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(mono, "services", "Api_tmp"), subDir); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			// Case-sensitive FS: mirror config/files under lowercase services/api and exclude /services/
+			// from untracked status so git status/diff only sees tracked Services/Api/... entries.
+			writeSkillFile(t, filepath.Join(subDir, ".stewardkit.toml"), tomlCfg)
+			writeSkillFile(t, filepath.Join(subDir, "main.go"), "package api\n\nfunc Health() string { return \"ok\" }\n")
+			writeSkillFile(t, filepath.Join(subDir, "auth.go"), authSrc)
+			writeSkillFile(t, filepath.Join(mono, ".git", "info", "exclude"), "/services/\n")
+		}
+
+		// 1. Committed change under Services/Api/auth.go discovered via :(icase,literal)services/api.
+		changedCommitted, routingCommitted, _, err := MatchSkillsFromDiff(ctx, subDir, MatchFromDiffOptions{
+			HomeDir:            home,
+			IncludeWorkingTree: Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsFromDiff(icase monorepo committed): %v", err)
+		}
+		if !contains(changedCommitted, "auth.go") {
+			t.Fatalf("MatchSkillsFromDiff(committed) changed = %v, want auth.go", changedCommitted)
+		}
+		foundSec := false
+		for _, d := range routingCommitted.Domains {
+			if d.Domain == "security-audit" {
+				foundSec = true
+				break
+			}
+		}
+		if !foundSec {
+			t.Errorf("MatchSkillsFromDiff(committed) domains = %+v, want security-audit", routingCommitted.Domains)
+		}
+
+		// 2. Working-tree modification under Services/Api/main.go discovered by MatchSkillsFromDiff & CollectTailorChangedFiles.
+		writeSkillFile(t, filepath.Join(mono, "Services", "Api", "main.go"), "package api\n\nfunc Health() string { return \"dirty\" }\n")
+		changedWT, _, _, err := MatchSkillsFromDiff(ctx, subDir, MatchFromDiffOptions{
+			HomeDir:            home,
+			IncludeWorkingTree: Bool(true),
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsFromDiff(icase monorepo wt): %v", err)
+		}
+		if !contains(changedWT, "auth.go") || !contains(changedWT, "main.go") {
+			t.Errorf("MatchSkillsFromDiff(wt) changed = %v, want auth.go and main.go", changedWT)
+		}
+
+		loadedCfg, err := config.Load(ctx, subDir, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load(subDir): %v", err)
+		}
+		tailorChanged, err := CollectTailorChangedFiles(ctx, subDir, loadedCfg, "main", true)
+		if err != nil {
+			t.Fatalf("CollectTailorChangedFiles(icase monorepo): %v", err)
+		}
+		if !contains(tailorChanged, "auth.go") || !contains(tailorChanged, "main.go") {
+			t.Errorf("CollectTailorChangedFiles(icase monorepo) = %v, want auth.go and main.go", tailorChanged)
+		}
+	})
 }
 
 func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
@@ -1942,7 +2054,7 @@ func TestExtractDiffAndPorcelainExemptRenameSemantics(t *testing.T) {
 		"M", "docs/findings.md",
 		"",
 	}, "\x00")
-	changed, exemptGit := extractNonExemptDiffPathsZ(rawDiff, "", exempt)
+	changed, exemptGit := extractNonExemptDiffPathsZ(rawDiff, "", exempt, false)
 	if !reflect.DeepEqual(changed, []string{"src/promoted.py", ".stewardkit.toml"}) {
 		t.Fatalf("changed = %v", changed)
 	}
@@ -1963,12 +2075,22 @@ func TestExtractDiffAndPorcelainExemptRenameSemantics(t *testing.T) {
 		"R  sub/src/renamed.go", "sub/docs/findings.md",
 		"",
 	}, "\x00")
-	wtChanged, wtExempt := parsePorcelainNonExemptZ(rawPorcelain, "sub", exempt)
+	wtChanged, wtExempt := parsePorcelainNonExemptZ(rawPorcelain, "sub", exempt, false)
 	if !reflect.DeepEqual(wtChanged, []string{"src/new.go", "src/renamed.go"}) {
 		t.Fatalf("wtChanged = %v", wtChanged)
 	}
 	if !reflect.DeepEqual(wtExempt, []string{"sub/docs/nits/note.md"}) {
 		t.Fatalf("wtExempt = %v", wtExempt)
+	}
+	icDiff := strings.Join([]string{"M", "Sub/src/auth.go", ""}, "\x00")
+	icChanged, _ := extractNonExemptDiffPathsZ(icDiff, "sub", exempt, true)
+	if !reflect.DeepEqual(icChanged, []string{"src/auth.go"}) {
+		t.Fatalf("icChanged = %v, want [src/auth.go]", icChanged)
+	}
+	icPorcelain := strings.Join([]string{" M Sub/src/main.go", ""}, "\x00")
+	icWT, _ := parsePorcelainNonExemptZ(icPorcelain, "sub", exempt, true)
+	if !reflect.DeepEqual(icWT, []string{"src/main.go"}) {
+		t.Fatalf("icWT = %v, want [src/main.go]", icWT)
 	}
 }
 

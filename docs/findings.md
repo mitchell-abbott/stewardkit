@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `fix/pre-v130-security-audit` | Dec 21, 2026, 9:56 AM CST | Completed (Dec 21, 2026, 10:36 AM CST) | Round 2 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Independent Triage 0 kept, 0 open follow-ups, 0 drops); all 13 pre-v1.3.0 security audit findings (PRE130-SEC-1..13) and 8 Round 1 findings (PRE130-R1-1..8) resolved. |
+| `fix/pre-v130-security-audit-round2` | Dec 21, 2026, 11:32 AM CST | Completed (Dec 21, 2026, 12:41 PM CST) | Round 4 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Independent Triage 0 kept, 0 open follow-ups, 0 drops); all 11 post-fix pre-v1.3.0 security re-audit findings (PRE130B-SEC-1..11), 15 review findings (PRE130B-R1-1..10, R2-1..4, R3-1), and stage5_cli_test.go CI flake resolved. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -24,6 +24,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `fix/pre-v130-security-audit-round2` | Dec 21, 2026, 11:32 AM CST | Dec 21, 2026, 12:41 PM CST | — | Round 4 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Independent Triage 0 kept, 0 open follow-ups, 0 drops); all 11 post-fix pre-v1.3.0 security re-audit findings (PRE130B-SEC-1..11), 15 review findings (PRE130B-R1-1..10, R2-1..4, R3-1), and stage5_cli_test.go CI flake resolved. |
 | `fix/pre-v130-security-audit` | Dec 21, 2026, 9:56 AM CST | Dec 21, 2026, 10:36 AM CST | — | Round 2 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Independent Triage 0 kept, 0 open follow-ups, 0 drops); all 13 pre-v1.3.0 security audit findings (PRE130-SEC-1..13) and 8 Round 1 findings (PRE130-R1-1..8) resolved. |
 | `feat/wave5b-test-ci-simplify-clis` | Dec 20, 2026, 9:41 PM CST | Dec 20, 2026, 11:17 PM CST | — | Wave 5B (check-tests --scaffold --write, scaffold-ci --check/--pin-version, doctor scaffold_ci_drift, cleanup allowlist expansion, simplify-proof, and hooks guard hardening including Windows containmentRelativePath normalization) cleared Round 5 quad-review cleanly across Code, Security, Performance, and Refactoring with zero open findings. |
 | `feat/wave5a-git-delivery-clis` | Dec 20, 2026, 8:18 PM CST | Dec 20, 2026, 8:52 PM CST | — | Round 2 QUAD-CLEAN ALL 0s (Code 0/0/0/0, Security 0/0/0/0, Performance 0/0/0/0, Refactoring 0/0/0/0, Final Triage 0 kept): delivered Wave 5A branch start, checkpoint, and deliver CLIs, statusCheckRollup latest-run deduplication, and hooks guard parity across all modes. |

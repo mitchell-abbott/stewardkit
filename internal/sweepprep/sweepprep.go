@@ -749,20 +749,20 @@ func loadSweepConfig(ctx context.Context, rootPre, resolvedHome string) (*config
 	return cfg, nil
 }
 
-func resolveRepoAndGitRoot(ctx context.Context, repoRoot string) (root, gitToplevel, repoSubpath, scope string, err error) {
+func resolveRepoAndGitRoot(ctx context.Context, repoRoot string) (root, gitToplevel, repoSubpath, scope string, caseInsensitive bool, err error) {
 	root, err = resolveSweepRepoRoot(repoRoot)
 	if err != nil {
-		return "", "", "", "", err
+		return "", "", "", "", false, err
 	}
 
 	topRes, topErr := gitutil.RunGit(ctx, root, "rev-parse", "--show-toplevel")
 	if topErr != nil || strings.TrimSpace(topRes.Stdout) == "" {
-		return "", "", "", "", &SweepPrepError{Msg: "not a git repository", Err: topErr}
+		return "", "", "", "", false, &SweepPrepError{Msg: "not a git repository", Err: topErr}
 	}
 	toplevelStr := strings.TrimSpace(topRes.Stdout)
 	gitToplevel, err = fsutil.ResolvePathStrictCycles(toplevelStr)
 	if err != nil {
-		return "", "", "", "", &SweepPrepError{
+		return "", "", "", "", false, &SweepPrepError{
 			Msg: fmt.Sprintf("unable to resolve git toplevel %s: %v", toplevelStr, err),
 			Err: err,
 		}
@@ -770,19 +770,19 @@ func resolveRepoAndGitRoot(ctx context.Context, repoRoot string) (root, gitTople
 
 	relSub, err := filepath.Rel(gitToplevel, root)
 	if err != nil || relSub == ".." || strings.HasPrefix(relSub, ".."+string(os.PathSeparator)) || filepath.IsAbs(relSub) {
-		return "", "", "", "", &SweepPrepError{
+		return "", "", "", "", false, &SweepPrepError{
 			Msg: fmt.Sprintf("repository path %s is outside git worktree %s", root, gitToplevel),
 			Err: err,
 		}
 	}
+	caseInsensitive = gitutil.IsGitIgnorecase(ctx, gitToplevel)
 	if relSub == "." {
 		repoSubpath = ""
-		scope = "."
 	} else {
 		repoSubpath = filepath.ToSlash(relSub)
-		scope = ":(literal)" + repoSubpath
 	}
-	return root, gitToplevel, repoSubpath, scope, nil
+	scope = gitutil.FormatSubpathScope(repoSubpath, caseInsensitive)
+	return root, gitToplevel, repoSubpath, scope, caseInsensitive, nil
 }
 
 func resolveOptionalHomeDir(homeDir string) (string, error) {
@@ -3021,7 +3021,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		return nil, err
 	}
 
-	root, gitToplevel, repoSubpath, scope, err := resolveRepoAndGitRoot(ctx, rootPre)
+	root, gitToplevel, repoSubpath, scope, caseInsensitive, err := resolveRepoAndGitRoot(ctx, rootPre)
 	if err != nil {
 		return nil, err
 	}
@@ -3030,7 +3030,6 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		repoSubpath = ""
 		scope = "."
 	}
-	caseInsensitive := checkbar.IsGitIgnorecase(ctx, gitToplevel)
 
 	rawBase := cfg.Git.DefaultBranch
 	if opts.BaseRef != nil {
@@ -3058,30 +3057,29 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	var resolvedGitIn *checkbar.ResolvedGitInput
 	if !opts.SkipChecks {
 		diffBase := resolveSweepDiffBase(gitState)
-		// Reuse already-resolved git metadata + committed diff paths whenever
-		// collectSweepDiffs inspected the exact same diffBase..headSHA range
-		// and scope as checkbar.CheckFoldedGitBarGates (0 extra git spawns on
-		// clean trees; at most 1 porcelain -z --untracked-files=all on dirty trees).
-		if !(caseInsensitive && repoSubpath != "") {
-			// Pass pre-computed DiffText only when the working tree is clean and
-			// zero exempt files were excluded from diffs.diffText, ensuring
-			// checkbar sees an unfiltered diff identical to diffBase..headSHA.
-			unfilteredDiff := ""
-			if !gitState.hasWorktreeChanges && len(diffs.exemptFiles) == 0 {
-				unfilteredDiff = diffs.diffText
-			}
-			resolvedGitIn = &checkbar.ResolvedGitInput{
-				GitToplevel:           gitToplevel,
-				RepoSubpath:           repoSubpath,
-				EffectiveBase:         effectiveBase,
-				DiffBase:              diffBase,
-				HeadSHA:               gitState.headSHA,
-				CaseInsensitive:       caseInsensitive,
-				CommittedChangedPaths: diffs.committedPaths,
-				HasWorktreeChanges:    gitState.hasWorktreeChanges,
-				WorktreeChangedPaths:  nil,
-				DiffText:              unfilteredDiff,
-			}
+		// Reuse already-resolved git metadata + committed diff paths since
+		// collectSweepDiffs inspects the exact same diffBase..headSHA range
+		// and :(icase,literal)/:(literal) scope as checkbar.CheckFoldedGitBarGates
+		// (0 extra git spawns on clean trees; at most 1 porcelain -z
+		// --untracked-files=all on dirty trees).
+		// Pass pre-computed DiffText only when the working tree is clean and
+		// zero exempt files were excluded from diffs.diffText, ensuring
+		// checkbar sees an unfiltered diff identical to diffBase..headSHA.
+		unfilteredDiff := ""
+		if !gitState.hasWorktreeChanges && len(diffs.exemptFiles) == 0 {
+			unfilteredDiff = diffs.diffText
+		}
+		resolvedGitIn = &checkbar.ResolvedGitInput{
+			GitToplevel:           gitToplevel,
+			RepoSubpath:           repoSubpath,
+			EffectiveBase:         effectiveBase,
+			DiffBase:              diffBase,
+			HeadSHA:               gitState.headSHA,
+			CaseInsensitive:       caseInsensitive,
+			CommittedChangedPaths: diffs.committedPaths,
+			HasWorktreeChanges:    gitState.hasWorktreeChanges,
+			WorktreeChangedPaths:  nil,
+			DiffText:              unfilteredDiff,
 		}
 	}
 

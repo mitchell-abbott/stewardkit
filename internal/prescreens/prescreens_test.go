@@ -623,6 +623,16 @@ func TestSecretScanDetectsTokensRedactsSnippetsAndSkipsPlaceholders(t *testing.T
 		t.Fatalf("expected exempt file to be skipped, got %+v", exemptHits)
 	}
 
+	// PRE130B-SEC-4: Case-insensitive monorepo subpath secret scanning catches case-mismatched paths.
+	ciDiff := buildAddedDiff("SERVICES/API/config.go", "const tok = \""+ghClassic+"\"\n")
+	if csHits := ScanDiffSecretsWithOptions(ciDiff, "services/api", nil, false); len(csHits) != 0 {
+		t.Fatalf("case-sensitive subpath should ignore SERVICES/API, got %+v", csHits)
+	}
+	ciHits := ScanDiffSecretsWithOptions(ciDiff, "services/api", nil, true)
+	if len(ciHits) != 1 || ciHits[0].RuleID != "github_token" || ciHits[0].Path != "config.go" {
+		t.Fatalf("case-insensitive subpath expected 1 github_token at config.go, got %+v", ciHits)
+	}
+
 	t.Run("PRE120_SEC_1_RedactLineExcerpt_and_AdvancePEMState", func(t *testing.T) {
 		pat := "ghp_" + strings.Repeat("A1b2C3d4E5", 4)
 		pemHdr := "-----BEGIN " + "RSA PRIVATE KEY-----"

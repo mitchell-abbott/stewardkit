@@ -187,11 +187,10 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 		effectiveBase = *validatedBaseRef
 	}
 
-	root, gitToplevel, repoSubpath, scope, err := resolveRepoAndGitRoot(ctx, rootPre)
+	root, gitToplevel, repoSubpath, scope, caseInsensitive, err := resolveRepoAndGitRoot(ctx, rootPre)
 	if err != nil {
 		return nil, err
 	}
-	caseInsensitive := checkbar.IsGitIgnorecase(ctx, gitToplevel)
 
 	// Fail closed immediately on invalid/nonexistent/escaping --scope paths before running
 	// potentially expensive pre-sweep checks or opt-in tests. simplify.Analyze re-validates

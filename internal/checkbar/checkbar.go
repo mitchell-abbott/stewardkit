@@ -1210,19 +1210,7 @@ func (m protectedPathMatcher) matches(relPath string) bool {
 // gitToplevel, falling back to runtime.GOOS == "windows" when unset or
 // unreadable.
 func IsGitIgnorecase(ctx context.Context, gitToplevel string) bool {
-	res, err := gitutil.RunGit(ctx, gitToplevel, "config", "--bool", "--get", "core.ignorecase")
-	if err != nil {
-		return runtime.GOOS == "windows"
-	}
-	val := strings.ToLower(strings.TrimSpace(res.Stdout))
-	switch val {
-	case "true":
-		return true
-	case "false":
-		return false
-	default:
-		return runtime.GOOS == "windows"
-	}
+	return gitutil.IsGitIgnorecase(ctx, gitToplevel)
 }
 
 // RunPorcelainStatusZ runs `git -c core.quotepath=false status --porcelain -z`
@@ -1396,32 +1384,36 @@ type gitCheckContext struct {
 }
 
 type gitContextCache struct {
-	ctx                    context.Context
-	root                   string
-	cfg                    *config.Config
-	explicitBaseRef        *string
-	stagedOnly             bool
-	resolved               bool
-	gctx                   *gitCheckContext
-	err                    error
-	fromResolvedGit        bool
-	hasWorktreeChanges     bool
-	porcelainReady         bool
-	resolvedCommittedPaths []string
-	resolvedWorktreePaths  []string
-	diffLoaded             bool
-	diffRaw                string
-	diffErr                error
-	stagedDiffLoaded       bool
-	stagedDiffRaw          string
-	stagedDiffErr          error
-	gateDiffLoaded         bool
-	gateDiffRaw            string
-	gateDiffErr            error
-	gateDiffParsed         *parsedUnifiedDiff
-	scopedDiffCache        map[string]parsedUnifiedDiff
-	stagedIndexOIDs        map[string]stagedIndexEntry
-	stagedBlobs            map[string]cachedGitBlob
+	ctx                      context.Context
+	root                     string
+	cfg                      *config.Config
+	explicitBaseRef          *string
+	stagedOnly               bool
+	resolved                 bool
+	gctx                     *gitCheckContext
+	err                      error
+	fromResolvedGit          bool
+	hasWorktreeChanges       bool
+	porcelainReady           bool
+	resolvedCommittedPaths   []string
+	resolvedWorktreePaths    []string
+	diffLoaded               bool
+	diffRaw                  string
+	diffErr                  error
+	stagedDiffLoaded         bool
+	stagedDiffRaw            string
+	stagedDiffErr            error
+	gateDiffLoaded           bool
+	gateDiffRaw              string
+	gateDiffErr              error
+	gateDiffParsed           *parsedUnifiedDiff
+	scopedDiffCache          map[string]parsedUnifiedDiff
+	stagedIndexOIDs          map[string]stagedIndexEntry
+	stagedIndexQueried       map[string]bool
+	stagedIndexLower         map[string][]string
+	stagedIndexLowerSeen     map[string]bool
+	stagedIndexLowerResolved map[string]cachedLowerResolution
+	stagedBlobs              map[string]cachedGitBlob
 }
 
 func (c *gitContextCache) get() (*gitCheckContext, error) {
@@ -1527,15 +1519,7 @@ func resolveGitCheckContext(
 	}
 
 	caseInsensitive := IsGitIgnorecase(ctx, gitToplevel)
-
-	scope := "."
-	if repoSubpath != "" {
-		if caseInsensitive {
-			scope = ":(icase,literal)" + repoSubpath
-		} else {
-			scope = ":(literal)" + repoSubpath
-		}
-	}
+	scope := gitutil.FormatSubpathScope(repoSubpath, caseInsensitive)
 
 	rawBase := cfg.Git.DefaultBranch
 	if explicitBaseRef != nil {
@@ -4161,8 +4145,10 @@ func appendBoundedExcludePathspecs(dir string, baseArgs, exemptGit []string, bud
 
 // chunkLiteralPathspecs splits literal pathspecs into batches whose estimated
 // command-line length fits within budgetBytes (always emitting at least one
-// pathspec per batch so progress is guaranteed).
-func chunkLiteralPathspecs(dir string, baseArgs, gitPaths []string, budgetBytes int) [][]string {
+// pathspec per batch so progress is guaranteed). When caseInsensitive is true,
+// uses `:(icase,literal)` so Git matches paths case-insensitively under
+// core.ignorecase = true.
+func chunkLiteralPathspecs(dir string, baseArgs, gitPaths []string, caseInsensitive bool, budgetBytes int) [][]string {
 	if len(gitPaths) == 0 {
 		return nil
 	}
@@ -4171,7 +4157,7 @@ func chunkLiteralPathspecs(dir string, baseArgs, gitPaths []string, budgetBytes 
 	var cur []string
 	used := baseUsed
 	for _, p := range gitPaths {
-		spec := ":(literal)" + p
+		spec := gitutil.FormatLiteralPathspec(p, caseInsensitive)
 		cost := len(spec) + 4
 		if len(cur) > 0 && used+cost > budgetBytes {
 			batches = append(batches, cur)
@@ -4350,7 +4336,7 @@ func collectGitPrescreenInputs(
 				reviewableRel = append(reviewableRel, item.rel)
 			}
 		}
-		for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseDivArgs, divGitPaths, cmdBudget) {
+		for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseDivArgs, divGitPaths, gctx.caseInsensitive, cmdBudget) {
 			divArgs := make([]string, 0, len(baseDivArgs)+len(batch))
 			divArgs = append(divArgs, baseDivArgs...)
 			divArgs = append(divArgs, batch...)
@@ -4389,7 +4375,7 @@ func collectGitPrescreenInputs(
 			for _, item := range headDivergent {
 				headGitPaths = append(headGitPaths, item.gitPath)
 			}
-			for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseHeadArgs, headGitPaths, cmdBudget) {
+			for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseHeadArgs, headGitPaths, gctx.caseInsensitive, cmdBudget) {
 				headArgs := make([]string, 0, len(baseHeadArgs)+len(batch))
 				headArgs = append(headArgs, baseHeadArgs...)
 				headArgs = append(headArgs, batch...)
@@ -4763,14 +4749,7 @@ func collectResolvedGitChangedPaths(
 		}
 	}
 
-	scope := "."
-	if gitIn.RepoSubpath != "" {
-		if gitIn.CaseInsensitive {
-			scope = ":(icase,literal)" + gitIn.RepoSubpath
-		} else {
-			scope = ":(literal)" + gitIn.RepoSubpath
-		}
-	}
+	scope := gitutil.FormatSubpathScope(gitIn.RepoSubpath, gitIn.CaseInsensitive)
 	statusOut, statusErr := RunPorcelainStatusZ(ctx, resolvedTop, scope, "all")
 	if statusErr != nil {
 		return nil, statusErr
@@ -4850,14 +4829,7 @@ func CheckFoldedGitBarGatesWithResolvedGit(
 			if topErr != nil {
 				return nil, topErr
 			}
-			scope := "."
-			if gitIn.RepoSubpath != "" {
-				if gitIn.CaseInsensitive {
-					scope = ":(icase,literal)" + gitIn.RepoSubpath
-				} else {
-					scope = ":(literal)" + gitIn.RepoSubpath
-				}
-			}
+			scope := gitutil.FormatSubpathScope(gitIn.RepoSubpath, gitIn.CaseInsensitive)
 			statusOut, statusErr := RunPorcelainStatusZ(ctx, top, scope, "all")
 			if statusErr != nil {
 				return nil, statusErr
@@ -5233,7 +5205,8 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 		findingsHygieneCheck = hygieneRep.Check
 	}
 	nitsHygieneCheck := CheckNitsHygiene(ctx, root, cfg, NitsHygieneOptions{
-		HomeDir: opts.HomeDir,
+		StagedOnly: opts.StagedOnly,
+		HomeDir:    opts.HomeDir,
 	})
 
 	checkList := make([]checks.CheckResult, 0, 16)

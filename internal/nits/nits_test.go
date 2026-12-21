@@ -1,6 +1,7 @@
 package nits
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
@@ -3551,6 +3553,285 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 			}
 			_, err = LintNits(ctx, repo, LintOptions{NitsDir: &symRelDir, HomeDir: home})
 			assertRedactedErr("LintNits(secret symlink monolithic candidate)", err)
+		}
+	})
+
+	t.Run("PRE130B_SEC11_LintNitsStagedOnlyAndIgnorecaseParity", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		repo := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(repo, "docs", "nits"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		runGit := func(args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_TERMINAL_PROMPT=0",
+				"GIT_AUTHOR_NAME=Test",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("git %v failed: %v\nstdout: %s\nstderr: %s", args, err, stdout.String(), stderr.String())
+			}
+			return strings.TrimSpace(stdout.String())
+		}
+		hashBlob := func(content string) string {
+			t.Helper()
+			f := filepath.Join(tmp, "nit_blob")
+			if err := os.WriteFile(f, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return runGit("-c", "core.autocrlf=false", "hash-object", "-w", "--no-filters", f)
+		}
+
+		runGit("init", "-b", "main")
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+		cleanNit := "# Code Nits\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| N1 | Open | `a.go:1` | Clean note |\n"
+		badNit := "# Code Nits\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| N1 | UnknownBogus | `a.go:1` | Bad status |\n"
+		if err := os.WriteFile(filepath.Join(repo, "docs", "nits", "code.md"), []byte(cleanNit), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", ".")
+		runGit("commit", "-m", "init")
+
+		// 4. Unstaged broken working-tree nit does NOT fail StagedOnly when staged copy is valid.
+		if err := os.WriteFile(filepath.Join(repo, "docs", "nits", "code.md"), []byte(badNit), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repCleanStaged, err := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home})
+		if err != nil || !repCleanStaged.OK {
+			t.Fatalf("StagedOnly with unstaged broken worktree = (%+v, %v), want OK=true", repCleanStaged, err)
+		}
+
+		// 3. Staged malformed/unknown-status docs/nits/code.md fails even when working tree is clean.
+		runGit("add", "docs/nits/code.md")
+		if err := os.WriteFile(filepath.Join(repo, "docs", "nits", "code.md"), []byte(cleanNit), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repBadStaged, err := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home})
+		if err != nil || repBadStaged.OK {
+			t.Fatalf("StagedOnly with staged unknown-status nit = (%+v, %v), want OK=false", repBadStaged, err)
+		}
+
+		// Reset code.md back to clean in index.
+		runGit("add", "docs/nits/code.md")
+
+		// 2. Staged monolithic docs/nits.md fails even when removed from working tree.
+		monoOID := hashBlob("# Monolithic\n")
+		runGit("update-index", "--add", "--cacheinfo", "100644,"+monoOID+",docs/nits.md")
+		repMono, err := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home})
+		if err != nil || repMono.OK {
+			t.Fatalf("StagedOnly with staged monolithic docs/nits.md = (%+v, %v), want OK=false", repMono, err)
+		}
+		foundMono := false
+		for _, iss := range repMono.Issues {
+			if iss.Code == "monolithic_nits_file" {
+				foundMono = true
+			}
+		}
+		if !foundMono {
+			t.Errorf("expected monolithic_nits_file issue, got %+v", repMono.Issues)
+		}
+		runGit("rm", "--cached", "docs/nits.md")
+
+		// 1. Staged 120000 symlink under docs/nits/ fails closed even when absent from working tree.
+		symOID := hashBlob("../../etc/passwd")
+		runGit("update-index", "--add", "--cacheinfo", "120000,"+symOID+",docs/nits/sym.md")
+		if _, symErr := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home}); !errors.Is(symErr, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("StagedOnly with staged 120000 docs/nits/sym.md err = %v, want ErrSymlinkOrJunction", symErr)
+		}
+		runGit("rm", "--cached", "docs/nits/sym.md")
+
+		// 5. core.ignorecase=true with case-mismatched staged DOCS/nits/code.md catches unknown_status.
+		runGit("config", "core.ignorecase", "true")
+		runGit("rm", "--cached", "docs/nits/code.md")
+		badOID := hashBlob(badNit)
+		runGit("update-index", "--add", "--cacheinfo", "100644,"+badOID+",DOCS/nits/code.md")
+		repIcase, err := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home})
+		if err != nil || repIcase.OK {
+			t.Fatalf("StagedOnly core.ignorecase=true DOCS/nits/code.md = (%+v, %v), want OK=false", repIcase, err)
+		}
+		foundUnknown := false
+		for _, iss := range repIcase.Issues {
+			if iss.Code == "unknown_status" {
+				foundUnknown = true
+			}
+		}
+		if !foundUnknown {
+			t.Errorf("expected unknown_status issue under core.ignorecase=true, got %+v", repIcase.Issues)
+		}
+	})
+
+	t.Run("PRE130B_R1_4_5_9_StreamingBatchDedupCapAndUTF8Fold", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		repo := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(repo, "docs", "nits"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		runGit := func(stdin string, args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_TERMINAL_PROMPT=0",
+				"GIT_AUTHOR_NAME=Test",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if stdin != "" {
+				cmd.Stdin = strings.NewReader(stdin)
+			}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("git %v failed: %v\nstdout: %s\nstderr: %s", args, err, stdout.String(), stderr.String())
+			}
+			return strings.TrimSpace(stdout.String())
+		}
+		hashBlob := func(name, content string) string {
+			t.Helper()
+			f := filepath.Join(tmp, name)
+			if err := os.WriteFile(f, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return runGit("", "-c", "core.autocrlf=false", "hash-object", "-w", "--no-filters", f)
+		}
+
+		runGit("", "init", "-b", "main")
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+		runGit("", "add", ".stewardkit.toml")
+		runGit("", "commit", "-m", "init")
+
+		// 1. PRE130B-R1-5 & PRE130B-R2-2: 64 staged docs/nits/cat_XXXX.md files pointing to ONE shared blob OID.
+		sharedNit := "# Shared Nits\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| N1 | Open | `a.go:1` | Shared nit note |\n"
+		sharedOID := hashBlob("shared_nit.md", sharedNit)
+		var idxBuf strings.Builder
+		for i := 0; i < 64; i++ {
+			fmt.Fprintf(&idxBuf, "100644 %s\tdocs/nits/cat_%04d.md\n", sharedOID, i)
+		}
+		runGit(idxBuf.String(), "update-index", "--index-info")
+
+		repDedup, err := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home})
+		if err != nil {
+			t.Fatalf("LintNits(StagedOnly 64 shared-OID files): %v", err)
+		}
+		if repDedup.Scan == nil || repDedup.Scan.FilesScanned != 64 || repDedup.Scan.OpenRows != 64 {
+			t.Fatalf("64 shared-OID scan = %+v, want FilesScanned=64 OpenRows=64", repDedup.Scan)
+		}
+		if len(repDedup.Scan.DuplicateIDs) != 1 || repDedup.Scan.DuplicateIDs[0] != "N1" {
+			t.Errorf("64 shared-OID DuplicateIDs = %v, want [N1]", repDedup.Scan.DuplicateIDs)
+		}
+
+		// PRE130B-R2-2: 64 files sharing 1 small OID (~120 bytes -> ~7.6 KiB expanded) MUST fail
+		// closed with ErrBatchTotalBytesExceeded when expanded logical bytes exceed maxTotalBytes (512).
+		resolvedTop, err := gitutil.RepoRoot(ctx, repo)
+		if err != nil {
+			t.Fatalf("gitutil.RepoRoot: %v", err)
+		}
+		_, fanoutCapErr := scanStagedNitsDirWithLimits(ctx, resolvedTop, "", "docs/nits", false, 512, 512)
+		if !errors.Is(fanoutCapErr, gitutil.ErrBatchTotalBytesExceeded) {
+			t.Errorf("scanStagedNitsDirWithLimits(shared-OID fan-out exceeded) err = %v, want ErrBatchTotalBytesExceeded", fanoutCapErr)
+		}
+
+		// PRE130B-R2-2: parse-once parity across multiple categories sharing 1 OID with malformed row,
+		// unknown status, and duplicate open fingerprints preserves per-target file/category accurately.
+		runGit("", "rm", "--cached", "-r", "docs/nits")
+		richShared := strings.Join([]string{
+			"# Shared Rich Nits",
+			"",
+			"| ID | Status | Location | Note |",
+			"| --- | --- | --- | --- |",
+			"| R1 | Open | `x.go:10` | Same open nit |",
+			"| R2 | Open | `x.go:10` | Same open nit |",
+			"| R3 | Mystery | `x.go:20` | Unknown status row |",
+			"| broken-malformed-row",
+			"",
+		}, "\n")
+		richOID := hashBlob("rich_shared.md", richShared)
+		runGit(
+			fmt.Sprintf("100644 %s\tdocs/nits/alpha.md\n100644 %s\tdocs/nits/beta.md\n", richOID, richOID),
+			"update-index", "--index-info",
+		)
+		richScan, richErr := scanStagedNitsDirWithLimits(ctx, resolvedTop, "", "docs/nits", false, 4096, 16384)
+		if richErr != nil {
+			t.Fatalf("scanStagedNitsDirWithLimits(rich shared OID): %v", richErr)
+		}
+		if richScan.FilesScanned != 2 || richScan.OpenRows != 4 || richScan.UnknownStatusCount != 2 {
+			t.Errorf("rich shared-OID counts = %+v, want FilesScanned=2 OpenRows=4 UnknownStatusCount=2", richScan)
+		}
+		if len(richScan.MalformedRows) != 2 || richScan.MalformedRows[0].File != "docs/nits/alpha.md" || richScan.MalformedRows[1].File != "docs/nits/beta.md" {
+			t.Errorf("rich shared-OID MalformedRows = %+v, want alpha.md & beta.md", richScan.MalformedRows)
+		}
+		if len(richScan.UnknownRows) != 2 ||
+			richScan.UnknownRows[0].File != "docs/nits/alpha.md" || richScan.UnknownRows[0].Category != "alpha" ||
+			richScan.UnknownRows[1].File != "docs/nits/beta.md" || richScan.UnknownRows[1].Category != "beta" {
+			t.Errorf("rich shared-OID UnknownRows = %+v, want alpha & beta targets", richScan.UnknownRows)
+		}
+		if len(richScan.DuplicateOpenFingerprints) != 2 ||
+			richScan.DuplicateOpenFingerprints[0].Category != "alpha" ||
+			richScan.DuplicateOpenFingerprints[1].Category != "beta" {
+			t.Errorf("rich shared-OID DuplicateOpenFingerprints = %+v, want distinct alpha & beta groups", richScan.DuplicateOpenFingerprints)
+		}
+
+		// 2. PRE130B-R1-5: aggregate byte cap exceeded across distinct staged blobs fails closed with ErrBatchTotalBytesExceeded.
+		runGit("", "rm", "--cached", "-r", "docs/nits")
+		pad := strings.Repeat("x", 180)
+		var capBuf strings.Builder
+		for i := 0; i < 3; i++ {
+			body := fmt.Sprintf("# Cat %d\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| N%d | Open | `f%d.go:1` | %s |\n", i, i, i, pad)
+			oid := hashBlob(fmt.Sprintf("cap_%d.md", i), body)
+			fmt.Fprintf(&capBuf, "100644 %s\tdocs/nits/cap_%d.md\n", oid, i)
+		}
+		runGit(capBuf.String(), "update-index", "--index-info")
+
+		_, capErr := scanStagedNitsDirWithLimits(ctx, resolvedTop, "", "docs/nits", false, 512, 512)
+		if !errors.Is(capErr, gitutil.ErrBatchTotalBytesExceeded) {
+			t.Errorf("scanStagedNitsDirWithLimits(aggregate exceeded) err = %v, want ErrBatchTotalBytesExceeded", capErr)
+		}
+		_, singleErr := scanStagedNitsDirWithLimits(ctx, resolvedTop, "", "docs/nits", false, 64, 4096)
+		if !errors.Is(singleErr, gitutil.ErrOutputTooLarge) {
+			t.Errorf("scanStagedNitsDirWithLimits(single blob oversize) err = %v, want ErrOutputTooLarge", singleErr)
+		}
+
+		// 3. PRE130B-R1-4: UTF-8 multi-byte case-folding (Kelvin K U+212A & dotted İ U+0130)
+		// via prescreens.ToRepoRel never panics or mis-slices, and rejects nested 160000 non-regular entries.
+		utf8Entries := []gitutil.StagedIndexEntry{
+			{GitPath: "docs/\u212a/style.md", Mode: "100644", OID: sharedOID},
+			{GitPath: "docs/other/ignored.md", Mode: "100644", OID: sharedOID},
+		}
+		oidsK, byOIDK, kErr := collectStagedNitTargets(ctx, utf8Entries, "", "docs/k", true)
+		if kErr != nil || len(oidsK) != 1 || len(byOIDK[sharedOID]) != 1 || byOIDK[sharedOID][0].rel != "docs/\u212a/style.md" {
+			t.Errorf("collectStagedNitTargets(Kelvin U+212A) = (%v, %+v, %v), want 1 match docs/K/style.md", oidsK, byOIDK, kErr)
+		}
+		dottedEntries := []gitutil.StagedIndexEntry{
+			{GitPath: "docs/\u0130/perf.md", Mode: "100644", OID: sharedOID},
+		}
+		if _, _, iErr := collectStagedNitTargets(ctx, dottedEntries, "", "docs/i", true); iErr != nil {
+			t.Errorf("collectStagedNitTargets(dotted İ U+0130) unexpected err = %v", iErr)
+		}
+		nestedGitlink := []gitutil.StagedIndexEntry{
+			{GitPath: "docs/nits/sub/mod", Mode: "160000", OID: sharedOID, NonReg: true},
+		}
+		if _, _, glErr := collectStagedNitTargets(ctx, nestedGitlink, "", "docs/nits", false); glErr == nil {
+			t.Errorf("collectStagedNitTargets(nested 160000 gitlink) expected fail-closed error")
 		}
 	})
 }

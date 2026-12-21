@@ -258,15 +258,10 @@ func toRepoRelativePaths(gitPaths []string, repoSubpath string, caseInsensitive 
 	if repoSubpath == "" {
 		return gitPaths
 	}
-	prefix := strings.Trim(repoSubpath, "/") + "/"
-	prefixLower := strings.ToLower(prefix)
 	out := make([]string, 0, len(gitPaths))
 	for _, p := range gitPaths {
-		if caseInsensitive {
-			if strings.HasPrefix(strings.ToLower(p), prefixLower) {
-				out = append(out, p[len(prefix):])
-			}
-		} else if rel, ok := strings.CutPrefix(p, prefix); ok {
+		rel, ok := prescreens.ToRepoRel(p, repoSubpath, caseInsensitive)
+		if ok && rel != "" && rel != "." {
 			out = append(out, rel)
 		}
 	}
@@ -580,7 +575,7 @@ func checkPreCommitProtectedFiles(
 	}
 }
 
-func checkPreCommitSecretScan(ctx context.Context, gitTop, repoSubpath string) checks.CheckResult {
+func checkPreCommitSecretScan(ctx context.Context, gitTop, repoSubpath string, caseInsensitive bool) checks.CheckResult {
 	diffRes, diffErr := gitutil.RunGit(
 		ctx, gitTop,
 		"-c", "core.quotepath=false",
@@ -593,7 +588,7 @@ func checkPreCommitSecretScan(ctx context.Context, gitTop, repoSubpath string) c
 			Detail: fmt.Sprintf("unable to inspect staged diff for secrets: %s", gitutil.FormatGitErrDetail(diffErr, diffRes.Stderr)),
 		}
 	}
-	findings := prescreens.ScanDiffSecrets(diffRes.Stdout, repoSubpath, nil)
+	findings := prescreens.ScanDiffSecretsWithOptions(diffRes.Stdout, repoSubpath, nil, caseInsensitive)
 	if len(findings) == 0 {
 		return checks.CheckResult{
 			Name:   "secret_scan",
@@ -705,7 +700,7 @@ func runPreCommitHook(
 	results = append(results, checkPreCommitDefaultBranch(ctx, gitTop, defaultBranch, allowDefaultBranch, isInitialRepoCommit))
 	results = append(results, checkPreCommitBlockedGlobs(stagedACMR, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, cfg))
 	results = append(results, checkPreCommitProtectedFiles(stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, allowProtected, isInitialRepoCommit, opts.Platform, cfg))
-	results = append(results, checkPreCommitSecretScan(ctx, gitTop, repoSubpath))
+	results = append(results, checkPreCommitSecretScan(ctx, gitTop, repoSubpath, caseInsensitive))
 	results = append(results, checkPreCommitRepoSync(ctx, resolvedRepo, stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, opts.Platform, cfg))
 	results = append(results, runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, diffBase, explicitBaseSet, hasHead, isInitialRepoCommit, allowProtected, true, opts.HomeDir))
 	results = append(results, runTestsParityHookCheck(resolvedRepo, cfg))
@@ -1159,18 +1154,42 @@ func runPrePushHook(
 	return results, nil
 }
 
-func readCommitMsgFileSafe(resolvedRepo, rawPath string) (string, error) {
+func validateCommitMsgCandidate(resolvedRepo, rawPath string) (candidate, baseName string, err error) {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" {
-		return "", newHooksError("commit-msg requires a commit message file path argument")
+		return "", "", newHooksError("commit-msg requires a commit message file path argument")
 	}
-	candidate := trimmed
+	if strings.ContainsRune(trimmed, 0) {
+		return "", "", newHooksError("invalid commit message file path %q: contains NUL byte", prescreens.RedactSecretsInText(rawPath))
+	}
+	if strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, `\`) {
+		return "", "", newHooksError("invalid commit message file path %q: trailing path separator", prescreens.RedactSecretsInText(rawPath))
+	}
+	candidate = trimmed
 	if !filepath.IsAbs(candidate) {
-		candidate = fsutil.JoinPreservingRaw(resolvedRepo, candidate)
+		candidate = fsutil.JoinPreservingRawSegments(resolvedRepo, fsutil.SplitRawSegmentsOS(candidate))
 	}
-	parentDir := filepath.Dir(candidate)
-	baseName := filepath.Base(candidate)
+	if err := fsutil.CheckSymlinksBeforeDotDot(candidate); err != nil {
+		return "", "", wrapHooksError(err, "invalid commit message file path %q: %s", prescreens.RedactSecretsInText(rawPath), prescreens.RedactSecretsInText(err.Error()))
+	}
+	rawSegs := fsutil.SplitRawSegmentsOS(candidate)
+	if len(rawSegs) == 0 {
+		return "", "", newHooksError("invalid commit message file path %q", prescreens.RedactSecretsInText(rawPath))
+	}
+	baseName = rawSegs[len(rawSegs)-1]
 	if baseName == "" || baseName == "." || baseName == ".." {
+		return "", "", newHooksError("invalid commit message file path %q", prescreens.RedactSecretsInText(rawPath))
+	}
+	return candidate, baseName, nil
+}
+
+func readCommitMsgFileSafe(resolvedRepo, rawPath string) (string, error) {
+	candidate, baseName, err := validateCommitMsgCandidate(resolvedRepo, rawPath)
+	if err != nil {
+		return "", err
+	}
+	parentDir := fsutil.RawParentDirOS(candidate)
+	if parentDir == "" {
 		return "", newHooksError("invalid commit message file path %q", prescreens.RedactSecretsInText(rawPath))
 	}
 	validatedParent, err := fsutil.ValidateDirPathNoSymlinkLeaf(parentDir)

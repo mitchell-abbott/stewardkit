@@ -2864,7 +2864,9 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 		}
 
 		// SEC-3: --out targets (in-repo vs .git vs external) & mutating stewardkit subcommands for Lead.
-		quotedOutside := "'" + strings.ReplaceAll(filepath.Join(outside, "handoff.md"), "'", `'\''`) + "'"
+		quotedOutside := "'" + strings.ReplaceAll(filepath.ToSlash(filepath.Join(outside, "handoff.md")), "'", `'\''`) + "'"
+		quotedCleanIntent := "'" + strings.ReplaceAll(filepath.ToSlash(filepath.Join(cleanRepo, "docs", "intent.md")), "'", `'\''`) + "'"
+		quotedCleanGitCfg := "'" + strings.ReplaceAll(filepath.ToSlash(filepath.Join(cleanRepo, ".git", "config")), "'", `'\''`) + "'"
 		for _, tc := range []struct {
 			name      string
 			agentType string
@@ -2874,8 +2876,8 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			{"sweep-prep --out docs/intent.md", "backend", "stewardkit sweep-prep --out docs/intent.md", "protected_files"},
 			{"sweep-prep --out .git/hooks/pre-push", "backend", "stewardkit sweep-prep --out .git/hooks/pre-push", "git_hook_bypass"},
 			{"skills tailor-brief --out docs/intent.md", "backend", "stewardkit skills tailor-brief --out docs/intent.md", "protected_files"},
-			{"hooks harness install --user --settings docs/intent.md", "backend", "stewardkit hooks harness install --user --settings docs/intent.md", "protected_files"},
-			{"hooks harness install --user --settings .git/config", "backend", "stewardkit hooks harness install --user --settings .git/config", "git_hook_bypass"},
+			{"hooks harness install --user --settings <repo>/docs/intent.md", "backend", "stewardkit hooks harness install --user --settings " + quotedCleanIntent, "protected_files"},
+			{"hooks harness install --user --settings <repo>/.git/config", "backend", "stewardkit hooks harness install --user --settings " + quotedCleanGitCfg, "git_hook_bypass"},
 			{"Lead sync", "", "stewardkit sync", "hard_ban_1_lead_edit"},
 			{"Lead init", "", "stewardkit init", "hard_ban_1_lead_edit"},
 			{"Lead uninstall-repo", "", "stewardkit uninstall-repo", "hard_ban_1_lead_edit"},
@@ -3314,6 +3316,279 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			ToolInput: map[string]any{"command": "stewardkit nits sync-github --dry-run"},
 		}), opts); err != nil || dec.Decision != GuardDecisionAllow {
 			t.Errorf("R1-2 frozen nits sync-github --dry-run = (%+v, %v), want allow", dec, err)
+		}
+	})
+
+	t.Run("PRE130B_SEC1ThroughSEC3HardeningRegressions", func(t *testing.T) {
+		ctx := context.Background()
+		shellQuotePath := func(p string) string {
+			return "'" + strings.ReplaceAll(filepath.ToSlash(p), "'", `'\''`) + "'"
+		}
+
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.OrchestrationMode = "subagents"
+		cfg.Bar.ProtectedFiles = []string{"docs/intent.md"}
+
+		// PRE130B-SEC-1a: Project Mode monorepo subdir (`.git` at gitTop, `.stewardkit.toml` in services/api).
+		monoGitTop := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(monoGitTop, ".git", "hooks"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		monoPkg := filepath.Join(monoGitTop, "services", "api")
+		if err := os.MkdirAll(filepath.Join(monoPkg, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.WriteConfig(monoPkg, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		monoHome := t.TempDir()
+		monoEnv := map[string]string{
+			"HOME":            monoHome,
+			"XDG_CONFIG_HOME": filepath.Join(monoHome, ".config"),
+			"XDG_STATE_HOME":  filepath.Join(monoHome, ".local", "state"),
+		}
+		monoOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: monoHome, Env: monoEnv}
+
+		for _, tc := range []struct {
+			name  string
+			tool  string
+			input map[string]any
+		}{
+			{"monorepo Write ../../.git/hooks/pre-push", "Write", map[string]any{"file_path": "../../.git/hooks/pre-push"}},
+			{"monorepo Edit <gitTop>/.git/config", "Edit", map[string]any{"file_path": filepath.Join(monoGitTop, ".git", "config")}},
+			{"monorepo apply_patch ../../.git/hooks/pre-push", "apply_patch", map[string]any{"input": "*** Update File: ../../.git/hooks/pre-push\n@@\n+x\n"}},
+			{"monorepo sweep-prep --out ../../.git/hooks/pre-push", "Bash", map[string]any{"command": "stewardkit sweep-prep --out ../../.git/hooks/pre-push"}},
+			{"monorepo sweep-prep --out <gitTop>/.git/config", "Bash", map[string]any{"command": "stewardkit sweep-prep --out " + shellQuotePath(filepath.Join(monoGitTop, ".git", "config"))}},
+		} {
+			dec, err := EvaluateGuard(ctx, monoPkg, mustJSON(t, GuardInput{
+				Cwd:       monoPkg,
+				ToolName:  tc.tool,
+				AgentType: "backend",
+				ToolInput: tc.input,
+			}), monoOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "git_hook_bypass" {
+				t.Errorf("SEC-1a %s = (%+v, %v), want deny/git_hook_bypass", tc.name, dec, err)
+			}
+		}
+
+		// PRE130B-SEC-1b: Linked worktree / submodule `.git` pointer file with `gitdir:` + `commondir`.
+		wtBase := t.TempDir()
+		mainGitDir := filepath.Join(wtBase, "main", ".git")
+		wtGitDir := filepath.Join(mainGitDir, "worktrees", "wt1")
+		wtDir := filepath.Join(wtBase, "wt1")
+		for _, d := range []string{filepath.Join(mainGitDir, "hooks"), wtGitDir, wtDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeTestFile(t, filepath.Join(wtDir, ".git"), "gitdir: "+filepath.ToSlash(wtGitDir)+"\n", 0o644)
+		writeTestFile(t, filepath.Join(wtGitDir, "commondir"), "../..\n", 0o644)
+		if _, err := config.WriteConfig(wtDir, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		wtHome := t.TempDir()
+		wtEnv := map[string]string{
+			"HOME":            wtHome,
+			"XDG_CONFIG_HOME": filepath.Join(wtHome, ".config"),
+			"XDG_STATE_HOME":  filepath.Join(wtHome, ".local", "state"),
+		}
+		wtOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: wtHome, Env: wtEnv}
+		for _, tc := range []struct {
+			name string
+			path string
+		}{
+			{"worktree commondir hooks/pre-push", filepath.Join(mainGitDir, "hooks", "pre-push")},
+			{"worktree commondir config", filepath.Join(mainGitDir, "config")},
+			{"worktree gitdir HEAD", filepath.Join(wtGitDir, "HEAD")},
+		} {
+			dec, err := EvaluateGuard(ctx, wtDir, mustJSON(t, GuardInput{
+				Cwd:       wtDir,
+				ToolName:  "Write",
+				AgentType: "backend",
+				ToolInput: map[string]any{"file_path": tc.path},
+			}), wtOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "git_hook_bypass" {
+				t.Errorf("SEC-1b %s = (%+v, %v), want deny/git_hook_bypass", tc.name, dec, err)
+			}
+		}
+
+		// PRE130B-SEC-2 & SEC-3: harness --settings base, --user --home, HERMES_HOME, sibling external writers,
+		// user-config init/backfill, and install-global.
+		repo := t.TempDir()
+		subDir := filepath.Join(repo, "sub")
+		outsideCwd := t.TempDir()
+		home := t.TempDir()
+		for _, d := range []string{filepath.Join(repo, ".git", "hooks"), filepath.Join(repo, "docs"), subDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		env := map[string]string{
+			"HOME":            home,
+			"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+			"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		}
+		opts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: home, Env: env}
+		qRepo := shellQuotePath(repo)
+		qRepoGit := shellQuotePath(filepath.Join(repo, ".git"))
+
+		for _, tc := range []struct {
+			name      string
+			cwd       string
+			agentType string
+			cmd       string
+			wantRule  string
+		}{
+			{"SEC-2 harness --repo <repo> --settings .git/hooks/pre-push from outside cwd", outsideCwd, "backend", "stewardkit hooks harness install --harness claude --repo " + qRepo + " --settings .git/hooks/pre-push", "git_hook_bypass"},
+			{"SEC-2 harness --settings docs/intent.md from subdir", subDir, "backend", "stewardkit hooks harness install --harness claude --settings docs/intent.md", "protected_files"},
+			{"SEC-2 harness --user --home <repo> (Lead)", repo, "", "stewardkit hooks harness install --harness claude --user --home " + qRepo, "hard_ban_1_lead_edit"},
+			{"SEC-2 harness --user --home <repo> --settings docs/intent.md", repo, "backend", "stewardkit hooks harness install --harness claude --user --home " + qRepo + " --settings docs/intent.md", "protected_files"},
+			{"SEC-2 harness --user --home <repo> --settings ~/.git/hooks/pre-push", repo, "backend", "stewardkit hooks harness install --harness claude --user --home " + qRepo + " --settings ~/.git/hooks/pre-push", "git_hook_bypass"},
+			{"SEC-2 HERMES_HOME=<repo>/.git harness install --user", repo, "backend", "HERMES_HOME=" + qRepoGit + " stewardkit hooks harness install --harness hermes --user", "git_hook_bypass"},
+			{"SEC-2 export HERMES_HOME=<repo>/.git; harness install --user", repo, "backend", "export HERMES_HOME=" + qRepoGit + "; stewardkit hooks harness install --harness hermes --user", "git_hook_bypass"},
+			{"SEC-2 skills promote --to global --home <repo>", repo, "", "stewardkit skills promote backend --to global --home " + qRepo, "hard_ban_1_lead_edit"},
+			{"SEC-2 skills promote --to global --home <repo>/.git", repo, "backend", "stewardkit skills promote backend --to global --home " + qRepoGit, "git_hook_bypass"},
+			{"SEC-2 skills cache clear --cache-dir <repo>", repo, "", "stewardkit skills cache clear --cache-dir " + qRepo, "hard_ban_1_lead_edit"},
+			{"SEC-2 skills cache prune --cache-dir <repo>/.git", repo, "backend", "stewardkit skills cache prune --cache-dir " + qRepoGit, "git_hook_bypass"},
+			{"SEC-2 sweep-stamp --home <repo>/.git", repo, "backend", "stewardkit sweep-stamp --pass code-review --agent-id a1 --findings 0 --home " + qRepoGit, "git_hook_bypass"},
+			{"SEC-2 sweep-prep --freeze --home <repo>/.git", repo, "backend", "stewardkit sweep-prep --freeze --home " + qRepoGit, "git_hook_bypass"},
+			{"SEC-2 hooks allow-once --home <repo>/.git", repo, "backend", "stewardkit hooks allow-once --action lead-edit --reason x --home " + qRepoGit, "git_hook_bypass"},
+			{"SEC-3 user-config init --exclude-path <repo> --force", repo, "backend", "stewardkit user-config init --exclude-path " + qRepo + " --force", "git_hook_bypass"},
+			{"SEC-3 user-config init --home <repo>", repo, "backend", "stewardkit user-config init --home " + qRepo, "git_hook_bypass"},
+			{"SEC-3 user-config backfill", repo, "backend", "stewardkit user-config backfill", "git_hook_bypass"},
+			{"SEC-3 install-global --uninstall", repo, "backend", "stewardkit install-global --uninstall", "git_hook_bypass"},
+			{"SEC-3 install-global --home <repo>", repo, "", "stewardkit install-global --home " + qRepo, "hard_ban_1_lead_edit"},
+			{"SEC-3 install-global --home <repo>/.git", repo, "backend", "stewardkit install-global --home " + qRepoGit, "git_hook_bypass"},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       tc.cwd,
+				ToolName:  "Bash",
+				AgentType: tc.agentType,
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("%s = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
+			}
+		}
+
+		// SEC-3 positive dry-run allowances (when targeting outside home).
+		for _, allowedCmd := range []string{
+			"stewardkit user-config backfill --dry-run",
+			"stewardkit install-global --dry-run",
+			"stewardkit install-global --uninstall --dry-run",
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				ToolName:  "Bash",
+				AgentType: "",
+				ToolInput: map[string]any{"command": allowedCmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("SEC-3 allowed dry-run %q = (%+v, %v), want allow", allowedCmd, dec, err)
+			}
+		}
+
+		// PRE130B-R1-1(a): sweep-prep without --freeze/--unfreeze still enforces external-state containment.
+		outsideHome := t.TempDir()
+		for _, tc := range []struct {
+			name      string
+			agentType string
+			cmd       string
+			wantRule  string
+		}{
+			{"R1-1a sweep-prep --home <repo>/.git", "backend", "stewardkit sweep-prep --home " + qRepoGit, "git_hook_bypass"},
+			{"R1-1a XDG_STATE_HOME=<repo>/.git sweep-prep", "backend", "XDG_STATE_HOME=" + qRepoGit + " stewardkit sweep-prep", "git_hook_bypass"},
+			{"R1-1a sweep-prep --home <repo> (Lead)", "", "stewardkit sweep-prep --home " + qRepo, "hard_ban_1_lead_edit"},
+			{"R1-1b HERMES_HOME=<repo>/.git install-global", "backend", "HERMES_HOME=" + qRepoGit + " stewardkit install-global --harnesses hermes", "git_hook_bypass"},
+			{"R1-1b HERMES_HOME=<repo>/.git skills promote --to global", "backend", "HERMES_HOME=" + qRepoGit + " stewardkit skills promote backend --to global --harness hermes", "git_hook_bypass"},
+			{"R1-1d HOME=<repo>/.git harness install --user --home ~/sub", "backend", "HOME=" + qRepoGit + " stewardkit hooks harness install --user --home ~/sub", "git_hook_bypass"},
+			{"R1-1d HOME=<repo>/.git sweep-prep --home ~/state", "backend", "HOME=" + qRepoGit + " stewardkit sweep-prep --home ~/state", "git_hook_bypass"},
+			{"R1-1d HOME=<repo>/.git sweep-prep --out ~/x", "backend", "HOME=" + qRepoGit + " stewardkit sweep-prep --out ~/x", "git_hook_bypass"},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				ToolName:  "Bash",
+				AgentType: tc.agentType,
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("%s = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
+			}
+		}
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       repo,
+			ToolName:  "Bash",
+			AgentType: "",
+			ToolInput: map[string]any{"command": "stewardkit sweep-prep --home " + shellQuotePath(outsideHome)},
+		}), opts); err != nil || dec.Decision != GuardDecisionAllow {
+			t.Errorf("R1-1a normal sweep-prep --home <outside> = (%+v, %v), want allow", dec, err)
+		}
+
+		// PRE130B-R1-1(c): Windows APPDATA, LOCALAPPDATA, and USERPROFILE containment (simulated Platform="windows").
+		winOpts := GuardOptions{
+			Event:    GuardEventPreToolUse,
+			Platform: "windows",
+			Config:   cfg,
+			HomeDir:  `C:\Users\dev`,
+			Env: map[string]string{
+				"USERPROFILE":  `C:\Users\dev`,
+				"APPDATA":      `C:\Users\dev\AppData\Roaming`,
+				"LOCALAPPDATA": `C:\Users\dev\AppData\Local`,
+			},
+		}
+		for _, tc := range []struct {
+			name     string
+			cmd      string
+			wantRule string
+		}{
+			{"R1-1c Windows LOCALAPPDATA=C:/repo/.git sweep-stamp", "LOCALAPPDATA=C:/repo/.git stewardkit sweep-stamp --pass code-review --agent-id a1 --findings 0", "git_hook_bypass"},
+			{"R1-1c Windows APPDATA=C:/repo/.git install-global", "APPDATA=C:/repo/.git stewardkit install-global --harnesses opencode", "git_hook_bypass"},
+			{"R1-1c Windows USERPROFILE=C:/repo/.git hooks harness install --user", "USERPROFILE=C:/repo/.git stewardkit hooks harness install --user", "git_hook_bypass"},
+			// PRE130B-R2-1: On Windows, USERPROFILE takes precedence over HOME across all 4 bypass vectors.
+			{"R2-1 Windows HOME+USERPROFILE harness --user --settings rel", "HOME=C:/outside USERPROFILE=C:/repo/.git stewardkit hooks harness install --user --settings hooks/pre-push", "git_hook_bypass"},
+			{"R2-1 Windows HOME+USERPROFILE harness --user --settings tilde", "HOME=C:/outside USERPROFILE=C:/repo/.git stewardkit hooks harness install --user --settings ~/hooks/pre-push", "git_hook_bypass"},
+			{"R2-1 Windows HOME+USERPROFILE tailor-brief --out ~/.git", "HOME=C:/outside USERPROFILE=C:/repo stewardkit skills tailor-brief --out ~/.git/hooks/pre-push", "git_hook_bypass"},
+			{"R2-1 Windows HOME+USERPROFILE tailor-brief --out ~/docs/intent.md", "HOME=C:/outside USERPROFILE=C:/repo stewardkit skills tailor-brief --out ~/docs/intent.md", "protected_files"},
+			{"R2-1 Windows HOME+USERPROFILE sweep-prep --out ~/.git", "HOME=C:/outside USERPROFILE=C:/repo stewardkit sweep-prep --out ~/.git/hooks/pre-push", "git_hook_bypass"},
+			{"R2-1 Windows HOME+USERPROFILE repo harness --settings ~/.git", "HOME=C:/outside USERPROFILE=C:/repo stewardkit hooks harness install --harness claude --settings ~/.git/hooks/pre-push", "git_hook_bypass"},
+			{"R2-1 Windows HOME+USERPROFILE sweep-prep --home ~/repo/.git", "HOME=C:/outside USERPROFILE=C:/ stewardkit sweep-prep --home ~/repo/.git", "git_hook_bypass"},
+			{"R2-1 Windows HOME+USERPROFILE harness --user --home ~/repo/.git", "HOME=C:/outside USERPROFILE=C:/ stewardkit hooks harness install --user --home ~/repo/.git", "git_hook_bypass"},
+		} {
+			dec, err := EvaluateGuard(ctx, "C:/repo", mustJSON(t, GuardInput{
+				Cwd:       "C:/repo",
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), winOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("%s = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
+			}
+		}
+
+		// PRE130B-R1-8: Single-resolution parity across multi-file apply_patch in both monorepo subdir & linked worktree.
+		monoMultiPatch := "*** Update File: src/safe.go\n@@\n+ok\n*** Update File: ../../.git/hooks/pre-push\n@@\n+bad\n"
+		if dec, err := EvaluateGuard(ctx, monoPkg, mustJSON(t, GuardInput{
+			Cwd:       monoPkg,
+			ToolName:  "apply_patch",
+			AgentType: "backend",
+			ToolInput: map[string]any{"input": monoMultiPatch},
+		}), monoOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "git_hook_bypass" {
+			t.Errorf("R1-8 monorepo multi-file apply_patch = (%+v, %v), want deny/git_hook_bypass", dec, err)
+		}
+		wtMultiPatch := "*** Update File: app.go\n@@\n+ok\n*** Update File: " + filepath.ToSlash(filepath.Join(mainGitDir, "hooks", "pre-push")) + "\n@@\n+bad\n"
+		if dec, err := EvaluateGuard(ctx, wtDir, mustJSON(t, GuardInput{
+			Cwd:       wtDir,
+			ToolName:  "apply_patch",
+			AgentType: "backend",
+			ToolInput: map[string]any{"input": wtMultiPatch},
+		}), wtOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "git_hook_bypass" {
+			t.Errorf("R1-8 worktree multi-file apply_patch = (%+v, %v), want deny/git_hook_bypass", dec, err)
 		}
 	})
 }
