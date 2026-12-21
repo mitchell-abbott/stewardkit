@@ -840,6 +840,33 @@ func resolveCustomHarnessTarget(capEntry HarnessHookCapability, repoRoot, custom
 	}, nil
 }
 
+func resolveUserDotfilesParentDir(baseDir string, dirSegments []string) (string, []string, error) {
+	curBase := baseDir
+	for i, seg := range dirSegments {
+		cand := filepath.Join(curBase, seg)
+		info, err := os.Lstat(cand)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return curBase, dirSegments[i:], nil
+			}
+			return "", nil, wrapHooksError(err, "unable to inspect directory %q: %s", prescreens.RedactSecretsInText(cand), prescreens.RedactSecretsInText(err.Error()))
+		}
+		if fsutil.IsInfoSymlinkOrJunction(info) {
+			resolvedDir, rerr := fsutil.ResolveDirStrictCycles(cand)
+			if rerr != nil {
+				return "", nil, wrapHooksError(rerr, "invalid symlinked directory %q: %s", prescreens.RedactSecretsInText(cand), prescreens.RedactSecretsInText(rerr.Error()))
+			}
+			curBase = resolvedDir
+			continue
+		}
+		if !info.IsDir() {
+			return "", nil, newHooksError("path %q exists and is not a directory", prescreens.RedactSecretsInText(cand))
+		}
+		curBase = cand
+	}
+	return curBase, nil, nil
+}
+
 func resolveHarnessTarget(capEntry HarnessHookCapability, repoRoot string, opts HarnessHookOptions) (resolvedHarnessTarget, error) {
 	if customPath := strings.TrimSpace(opts.SettingsPath); customPath != "" {
 		return resolveCustomHarnessTarget(capEntry, repoRoot, customPath, opts)
@@ -884,20 +911,28 @@ func resolveHarnessTarget(capEntry HarnessHookCapability, repoRoot string, opts 
 		)
 	}
 	parts := strings.Split(rel, "/")
+	dirSegments := parts[:len(parts)-1]
+	fileName := parts[len(parts)-1]
+	effectiveFilePerm := filePerm
 	if capEntry.ConfigKind == "script" {
-		return resolvedHarnessTarget{
-			baseDir:  baseDir,
-			segments: parts,
-			dirPerm:  dirPerm,
-			filePerm: dirPerm,
-		}, nil
+		dirSegments = parts
+		fileName = ""
+		effectiveFilePerm = dirPerm
+	}
+	if opts.UserLevel {
+		resolvedBase, remSegs, derr := resolveUserDotfilesParentDir(baseDir, dirSegments)
+		if derr != nil {
+			return resolvedHarnessTarget{}, derr
+		}
+		baseDir = resolvedBase
+		dirSegments = remSegs
 	}
 	return resolvedHarnessTarget{
 		baseDir:  baseDir,
-		segments: parts[:len(parts)-1],
-		fileName: parts[len(parts)-1],
+		segments: dirSegments,
+		fileName: fileName,
 		dirPerm:  dirPerm,
-		filePerm: filePerm,
+		filePerm: effectiveFilePerm,
 	}, nil
 }
 
