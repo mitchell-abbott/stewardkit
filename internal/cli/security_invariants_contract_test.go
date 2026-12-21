@@ -1253,6 +1253,9 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			// config
 			{"config.ConfigDict", config.ConfigDict{}},
 			// delivery
+			{"delivery.BranchStartReport", delivery.BranchStartReport{}},
+			{"delivery.CheckpointReport", delivery.CheckpointReport{}},
+			{"delivery.DeliverReport", delivery.DeliverReport{}},
 			{"delivery.DeliveryCheckReport", delivery.DeliveryCheckReport{}},
 			{"delivery.DeliveryJSONPayload", delivery.DeliveryJSONPayload{}},
 			{"delivery.CleanupItem", delivery.CleanupItem{}},

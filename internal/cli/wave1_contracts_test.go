@@ -662,7 +662,10 @@ func TestAllCLISubcommandsErrorEnvelopeAndExitCodes(t *testing.T) {
 		"skills cache list":    {"--repo", brokenRepo, "--json"},
 		"skills cache prune":   {"--repo", brokenRepo, "--json"},
 		"skills cache clear":   {"--repo", brokenRepo, "--json"},
+		"branch start":         {"feat/x", "--json", brokenRepo},
+		"checkpoint":           {"--json", brokenRepo},
 		"check-delivery":       {"--json", brokenRepo},
+		"deliver":              {"--json", brokenRepo},
 		"cleanup":              {"--json", brokenRepo},
 	}
 

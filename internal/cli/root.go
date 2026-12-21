@@ -113,7 +113,10 @@ func (a *App) NewRootCommand() *cobra.Command {
 		a.newSweepVerifyCommand(),
 		a.newSkillsCommand(),
 		a.newHooksCommand(),
+		a.newBranchCommand(),
+		a.newCheckpointCommand(),
 		a.newCheckDeliveryCommand(),
+		a.newDeliverCommand(),
 		a.newCleanupCommand(),
 	)
 	return root

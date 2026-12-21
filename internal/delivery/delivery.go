@@ -510,49 +510,198 @@ func firstNonEmptyJSONString(fallback string, vals ...any) string {
 	return fallback
 }
 
+type rollupDedupKey struct {
+	isStatusContext bool
+	workflow        string
+	name            string
+}
+
+type rollupCandidate struct {
+	item             map[string]any
+	isStatusContext  bool
+	isPending        bool
+	severityRank     int
+	hasPrimaryTime   bool
+	primaryTime      time.Time
+	hasCompletedTime bool
+	completedTime    time.Time
+}
+
+func parseRollupTime(raw any) (time.Time, bool) {
+	s := strings.TrimSpace(jsonAnyToString(raw))
+	if s == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil || t.IsZero() {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func rollupSeverityRank(isStatusContext bool, item map[string]any) (severityRank int, isPending bool) {
+	if isStatusContext {
+		stateVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["state"])))
+		switch {
+		case ciFailStates[stateVal]:
+			return 2, false
+		case ciPendingStates[stateVal] || stateVal == "":
+			return 1, true
+		case ciPassStates[stateVal]:
+			return 0, false
+		default:
+			return 2, false
+		}
+	}
+	statusVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["status"])))
+	conclusionVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["conclusion"])))
+	switch {
+	case ciFailStates[conclusionVal]:
+		return 2, false
+	case statusVal != "COMPLETED":
+		return 1, true
+	case ciPassStates[conclusionVal]:
+		return 0, false
+	case ciPendingStates[conclusionVal] || conclusionVal == "":
+		return 1, true
+	default:
+		return 2, false
+	}
+}
+
+func buildRollupCandidate(item map[string]any) (rollupCandidate, rollupDedupKey, bool) {
+	typename := strings.TrimSpace(jsonAnyToString(item["__typename"]))
+	_, hasState := item["state"]
+	_, hasStatus := item["status"]
+	_, hasConclusion := item["conclusion"]
+	isStatusContext := typename == "StatusContext" || (hasState && !hasStatus && !hasConclusion)
+
+	severityRank, isPending := rollupSeverityRank(isStatusContext, item)
+	primaryTime, hasPrimary := parseRollupTime(item["startedAt"])
+	if !hasPrimary {
+		primaryTime, hasPrimary = parseRollupTime(item["createdAt"])
+	}
+	completedTime, hasCompleted := parseRollupTime(item["completedAt"])
+	if !hasPrimary && hasCompleted && !isPending {
+		primaryTime = completedTime
+		hasPrimary = true
+	}
+
+	var key rollupDedupKey
+	var dedupable bool
+	if isStatusContext {
+		if ctxKey := firstNonEmptyJSONString("", item["context"], item["name"]); ctxKey != "" {
+			key = rollupDedupKey{isStatusContext: true, name: ctxKey}
+			dedupable = true
+		}
+	} else if checkName := strings.TrimSpace(jsonAnyToString(item["name"])); checkName != "" {
+		key = rollupDedupKey{
+			isStatusContext: false,
+			workflow:        strings.TrimSpace(jsonAnyToString(item["workflowName"])),
+			name:            checkName,
+		}
+		dedupable = true
+	}
+	return rollupCandidate{
+		item:             item,
+		isStatusContext:  isStatusContext,
+		isPending:        isPending,
+		severityRank:     severityRank,
+		hasPrimaryTime:   hasPrimary,
+		primaryTime:      primaryTime,
+		hasCompletedTime: hasCompleted,
+		completedTime:    completedTime,
+	}, key, dedupable
+}
+
+func rollupCandidateIsNewer(cand, cur rollupCandidate) bool {
+	if cand.isPending && !cand.hasPrimaryTime && !cur.isPending {
+		return true
+	}
+	if cur.isPending && !cur.hasPrimaryTime && !cand.isPending {
+		return false
+	}
+	if cand.hasPrimaryTime && cur.hasPrimaryTime {
+		if !cand.primaryTime.Equal(cur.primaryTime) {
+			return cand.primaryTime.After(cur.primaryTime)
+		}
+		if cand.hasCompletedTime && cur.hasCompletedTime && !cand.completedTime.Equal(cur.completedTime) {
+			return cand.completedTime.After(cur.completedTime)
+		}
+		return cand.severityRank > cur.severityRank
+	}
+	return cand.severityRank > cur.severityRank
+}
+
+func classifySingleRollupCandidate(cand rollupCandidate, passed, pending, failing *[]string) {
+	item := cand.item
+	if cand.isStatusContext {
+		name := firstNonEmptyJSONString("(unnamed status)", item["context"], item["name"])
+		stateVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["state"])))
+		switch {
+		case ciFailStates[stateVal]:
+			*failing = append(*failing, name)
+		case ciPendingStates[stateVal] || stateVal == "":
+			*pending = append(*pending, name)
+		case ciPassStates[stateVal]:
+			*passed = append(*passed, name)
+		default:
+			*failing = append(*failing, fmt.Sprintf("%s (%s)", name, stateVal))
+		}
+		return
+	}
+	name := firstNonEmptyJSONString("(unnamed check)", item["name"], item["workflowName"])
+	statusVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["status"])))
+	conclusionVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["conclusion"])))
+	switch {
+	case ciFailStates[conclusionVal]:
+		*failing = append(*failing, name)
+	case statusVal != "COMPLETED":
+		*pending = append(*pending, name)
+	case ciPassStates[conclusionVal]:
+		*passed = append(*passed, name)
+	case ciPendingStates[conclusionVal] || conclusionVal == "":
+		*pending = append(*pending, name)
+	default:
+		*failing = append(*failing, fmt.Sprintf("%s (%s)", name, conclusionVal))
+	}
+}
+
 func classifyStatusRollup(rollup []any) (passed, pending, failing []string) {
+	type orderedSlot struct {
+		malformed bool
+		cand      rollupCandidate
+	}
+	slots := make([]orderedSlot, 0, len(rollup))
+	keyToSlot := make(map[rollupDedupKey]int, len(rollup))
+
 	for _, rawItem := range rollup {
 		item, ok := rawItem.(map[string]any)
 		if !ok {
+			slots = append(slots, orderedSlot{malformed: true})
+			continue
+		}
+		cand, key, dedupable := buildRollupCandidate(item)
+		if !dedupable {
+			slots = append(slots, orderedSlot{cand: cand})
+			continue
+		}
+		if slotIdx, exists := keyToSlot[key]; exists {
+			if rollupCandidateIsNewer(cand, slots[slotIdx].cand) {
+				slots[slotIdx].cand = cand
+			}
+			continue
+		}
+		keyToSlot[key] = len(slots)
+		slots = append(slots, orderedSlot{cand: cand})
+	}
+
+	for _, slot := range slots {
+		if slot.malformed {
 			failing = append(failing, "(malformed status entry)")
 			continue
 		}
-		typename := strings.TrimSpace(jsonAnyToString(item["__typename"]))
-		_, hasState := item["state"]
-		_, hasStatus := item["status"]
-		_, hasConclusion := item["conclusion"]
-		isStatusContext := typename == "StatusContext" || (hasState && !hasStatus && !hasConclusion)
-
-		if isStatusContext {
-			name := firstNonEmptyJSONString("(unnamed status)", item["context"], item["name"])
-			stateVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["state"])))
-			switch {
-			case ciFailStates[stateVal]:
-				failing = append(failing, name)
-			case ciPendingStates[stateVal] || stateVal == "":
-				pending = append(pending, name)
-			case ciPassStates[stateVal]:
-				passed = append(passed, name)
-			default:
-				failing = append(failing, fmt.Sprintf("%s (%s)", name, stateVal))
-			}
-		} else {
-			name := firstNonEmptyJSONString("(unnamed check)", item["name"], item["workflowName"])
-			statusVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["status"])))
-			conclusionVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["conclusion"])))
-			switch {
-			case ciFailStates[conclusionVal]:
-				failing = append(failing, name)
-			case statusVal != "COMPLETED":
-				pending = append(pending, name)
-			case ciPassStates[conclusionVal]:
-				passed = append(passed, name)
-			case ciPendingStates[conclusionVal] || conclusionVal == "":
-				pending = append(pending, name)
-			default:
-				failing = append(failing, fmt.Sprintf("%s (%s)", name, conclusionVal))
-			}
-		}
+		classifySingleRollupCandidate(slot.cand, &passed, &pending, &failing)
 	}
 	return passed, pending, failing
 }
@@ -697,6 +846,7 @@ func checkPRCIChecks(
 	localHeadSHA string,
 	effectiveBase string,
 	normalizedBase string,
+	caseInsensitive bool,
 	deliveryMode string,
 	skipCI bool,
 	ghRunner GhRunner,
@@ -759,11 +909,19 @@ func checkPRCIChecks(
 
 	resolvedBase := normalizedBase
 	if resolvedBase == "" {
-		if norm, normErr := gitutil.NormalizeBaseBranchName(ctx, root, effectiveBase); normErr == nil && norm != "" {
-			resolvedBase = norm
-		} else {
-			resolvedBase = strings.TrimPrefix(effectiveBase, "refs/heads/")
+		norm, normErr := gitutil.NormalizeBaseBranchName(ctx, root, effectiveBase)
+		if normErr != nil || norm == "" {
+			detail := "empty normalized base branch"
+			if normErr != nil {
+				detail = compactErrorText(normErr.Error(), 160)
+			}
+			return checks.CheckResult{
+				Name:   "ci_checks",
+				Status: checks.StatusFail,
+				Detail: fmt.Sprintf("invalid base ref %q: %s", prescreens.RedactSecretsInText(effectiveBase), detail),
+			}, nil, nil, nil, nil, nil
 		}
+		resolvedBase = norm
 	}
 
 	if proc.ExitCode != 0 {
@@ -815,10 +973,15 @@ func checkPRCIChecks(
 	prHeadRefOid = parseJSONNonEmptyString(payload["headRefOid"])
 	prMergeState = parseJSONNonEmptyString(payload["mergeStateStatus"])
 
-	prLabel := "PR"
-	if prNumber != nil {
-		prLabel = fmt.Sprintf("PR #%d", *prNumber)
+	if prNumber == nil || *prNumber <= 0 {
+		return checks.CheckResult{
+			Name:   "ci_checks",
+			Status: checks.StatusFail,
+			Detail: "gh pr view returned malformed or non-positive PR number",
+		}, nil, prState, prBaseRef, prHeadRefOid, prMergeState
 	}
+
+	prLabel := fmt.Sprintf("PR #%d", *prNumber)
 
 	if prState != nil && strings.ToUpper(*prState) != "OPEN" {
 		return checks.CheckResult{
@@ -913,7 +1076,7 @@ func checkPRCIChecks(
 			Detail: fmt.Sprintf("%s has no CI/status checks reported yet \u2014 wait for required checks or pass --skip-ci", prLabel),
 		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 	}
-	if prBaseRef != nil && *prBaseRef != "" && *prBaseRef != resolvedBase {
+	if prBaseRef != nil && *prBaseRef != "" && !branchNamesEqual(*prBaseRef, resolvedBase, caseInsensitive) {
 		return checks.CheckResult{
 			Name:   "ci_checks",
 			Status: checks.StatusFail,
@@ -1408,6 +1571,14 @@ func resolveDeliveryGitContext(
 			branch = b
 		}
 	}
+	if branch != "" && branch != "HEAD" {
+		if berr := gitutil.ValidateGitRef(branch); berr != nil {
+			return nil, &DeliveryError{
+				Msg: fmt.Sprintf("invalid current branch name %q: %s", prescreens.RedactSecretsInText(branch), compactErrorText(berr.Error(), 160)),
+				Err: berr,
+			}
+		}
+	}
 
 	caseInsensitive := checkbar.IsGitIgnorecase(ctx, gitToplevel)
 
@@ -1696,10 +1867,21 @@ func checkDeliveryBranchTarget(
 	branch string,
 	effectiveBase string,
 	defaultBranch string,
+	caseInsensitive bool,
 ) (checks.CheckResult, string) {
-	normalizedBase, normErr := gitutil.NormalizeBaseBranchName(ctx, gitToplevel, effectiveBase)
-	if normErr != nil || normalizedBase == "" {
-		normalizedBase = strings.TrimPrefix(effectiveBase, "refs/heads/")
+	normalizedBase, normErr := normalizeValidatedBranchRef(ctx, gitToplevel, effectiveBase, "base ref")
+	if normErr != nil {
+		return checks.CheckResult{
+			Name:   "branch_target",
+			Status: checks.StatusFail,
+			Detail: normErr.Error(),
+		}, ""
+	}
+	normalizedDefault := defaultBranch
+	if defaultBranch != "" {
+		if normDef, defErr := normalizeValidatedBranchRef(ctx, gitToplevel, defaultBranch, "default branch"); defErr == nil {
+			normalizedDefault = normDef
+		}
 	}
 	switch {
 	case branch == "HEAD":
@@ -1708,7 +1890,9 @@ func checkDeliveryBranchTarget(
 			Status: checks.StatusFail,
 			Detail: "detached HEAD \u2014 checkout a feature branch before delivery",
 		}, normalizedBase
-	case branch == normalizedBase || branch == defaultBranch:
+	case branchNamesEqual(branch, normalizedBase, caseInsensitive) ||
+		branchNamesEqual(branch, normalizedDefault, caseInsensitive) ||
+		branchNamesEqual(branch, defaultBranch, caseInsensitive):
 		return checks.CheckResult{
 			Name:   "branch_target",
 			Status: checks.StatusFail,
@@ -1947,6 +2131,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		gitCtx.branch,
 		gitCtx.effectiveBase,
 		cfg.Git.DefaultBranch,
+		gitCtx.caseInsensitive,
 	)
 	checkList = append(checkList, branchCheck)
 
@@ -2001,6 +2186,7 @@ func CheckDelivery(ctx context.Context, repoRoot string, opts DeliveryOptions) (
 		gitCtx.headSHA,
 		gitCtx.effectiveBase,
 		normalizedBase,
+		gitCtx.caseInsensitive,
 		cfg.Git.DeliveryMode,
 		opts.SkipCI,
 		opts.GhRunner,
