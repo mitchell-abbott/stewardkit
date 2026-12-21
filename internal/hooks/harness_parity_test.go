@@ -636,6 +636,79 @@ hooks:
 			}
 		}
 	})
+
+	t.Run("DryRunPreflightAll4EnginesNoWritesAndFailClosed", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+
+		engines := []struct {
+			harness    string
+			createdRel string
+		}{
+			{"claude", ".claude"},
+			{"antigravity", ".agents"},
+			{"hermes", ".hermes"},
+			{"cline", ".clinerules"},
+		}
+		// 1. DryRun on fresh repo returns Installed with zero files/dirs created on disk.
+		for _, tc := range engines {
+			res, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{
+				Harness: tc.harness,
+				DryRun:  true,
+				HomeDir: home,
+				Env:     env,
+			})
+			if err != nil || !res.OK || res.Action != HarnessActionInstalled || res.SettingsPath == "" || len(res.Events) == 0 {
+				t.Fatalf("DryRun fresh (%s) = (%+v, %v), want OK/installed with SettingsPath and Events", tc.harness, res, err)
+			}
+			if _, serr := os.Lstat(filepath.Join(repo, tc.createdRel)); !os.IsNotExist(serr) {
+				t.Errorf("DryRun (%s) created %s on disk (stat err=%v)", tc.harness, tc.createdRel, serr)
+			}
+		}
+
+		// 2. After real install, DryRun returns UpToDate across all 4 engines.
+		for _, tc := range engines {
+			if _, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{
+				Harness: tc.harness,
+				HomeDir: home,
+				Env:     env,
+			}); err != nil {
+				t.Fatalf("real install (%s): %v", tc.harness, err)
+			}
+			res, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{
+				Harness: tc.harness,
+				DryRun:  true,
+				HomeDir: home,
+				Env:     env,
+			})
+			if err != nil || !res.OK || res.Action != HarnessActionUpToDate {
+				t.Fatalf("DryRun up-to-date (%s) = (%+v, %v), want OK/up_to_date", tc.harness, res, err)
+			}
+		}
+
+		// 3. DryRun fails closed on malformed JSON, malformed/duplicate-key Hermes YAML, and unmanaged Cline script.
+		badRepo, badHome, badEnv := initTestGitRepo(t, minimalProjectTOML)
+		writeTestFile(t, filepath.Join(badRepo, ".claude", "settings.json"), "{broken json\n", 0o644)
+		if _, err := InstallHarnessHooks(ctx, badRepo, HarnessHookOptions{Harness: "claude", DryRun: true, HomeDir: badHome, Env: badEnv}); err == nil {
+			t.Error("DryRun(claude) should fail closed on malformed JSON")
+		}
+		writeTestFile(t, filepath.Join(badRepo, ".agents", "hooks.json"), "{broken json\n", 0o644)
+		if _, err := InstallHarnessHooks(ctx, badRepo, HarnessHookOptions{Harness: "antigravity", DryRun: true, HomeDir: badHome, Env: badEnv}); err == nil {
+			t.Error("DryRun(antigravity) should fail closed on malformed JSON")
+		}
+		writeTestFile(t, filepath.Join(badRepo, ".hermes", "config.yaml"), "hooks: [unclosed\n", 0o644)
+		if _, err := InstallHarnessHooks(ctx, badRepo, HarnessHookOptions{Harness: "hermes", DryRun: true, HomeDir: badHome, Env: badEnv}); err == nil {
+			t.Error("DryRun(hermes) should fail closed on malformed YAML")
+		}
+		writeTestFile(t, filepath.Join(badRepo, ".hermes", "config.yaml"), "hooks:\n  pre_tool_call: []\nhooks:\n  pre_tool_call: []\n", 0o644)
+		if _, err := InstallHarnessHooks(ctx, badRepo, HarnessHookOptions{Harness: "hermes", DryRun: true, HomeDir: badHome, Env: badEnv}); err == nil {
+			t.Error("DryRun(hermes) should fail closed on duplicate YAML keys")
+		}
+		writeTestFile(t, filepath.Join(badRepo, ".clinerules", "hooks", "PreToolUse"), "#!/usr/bin/env bash\necho custom\n", 0o755)
+		if _, err := InstallHarnessHooks(ctx, badRepo, HarnessHookOptions{Harness: "cline", DryRun: true, HomeDir: badHome, Env: badEnv}); err == nil {
+			t.Error("DryRun(cline) should fail closed on unmanaged Cline script missing sentinel")
+		}
+	})
 }
 
 func TestHarnessWireFormatsGuardAndCompactReminderParity(t *testing.T) {

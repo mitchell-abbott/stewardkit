@@ -1253,6 +1253,7 @@ func installJSONHooksMap(
 	specs []jsonMapEventSpec,
 	topVersion int,
 	fileLabel, encodeLabel string,
+	dryRun bool,
 ) (*HarnessHookResult, error) {
 	dirLabel := capEntry.DisplayName + " hooks directory"
 	existing, settingsPath, exists, err := readExistingHarnessJSON(target, dirLabel, fileLabel)
@@ -1328,9 +1329,13 @@ func installJSONHooksMap(
 		return nil, wrapHooksError(err, "unable to encode %s JSON: %s", encodeLabel, prescreens.RedactSecretsInText(err.Error()))
 	}
 
-	fullPath, err := writeHarnessTargetAtomic(target, encoded, dirLabel, fileLabel)
-	if err != nil {
-		return nil, err
+	fullPath := settingsPath
+	if !dryRun {
+		var werr error
+		fullPath, werr = writeHarnessTargetAtomic(target, encoded, dirLabel, fileLabel)
+		if werr != nil {
+			return nil, werr
+		}
 	}
 
 	return &HarnessHookResult{
@@ -1437,11 +1442,11 @@ func InstallHarnessHooks(
 
 	switch {
 	case capEntry.ID == "antigravity":
-		return installAntigravityHooks(cfg.Mode, target)
+		return installAntigravityHooks(cfg.Mode, target, opts.DryRun)
 	case capEntry.ID == "hermes":
-		return installHermesYAMLHooks(capEntry, cfg.Mode, target)
+		return installHermesYAMLHooks(capEntry, cfg.Mode, target, opts.DryRun)
 	case capEntry.ID == "cline":
-		return installClineScriptHooks(capEntry, cfg.Mode, target)
+		return installClineScriptHooks(capEntry, cfg.Mode, target, opts.DryRun)
 	case groupedJSONHarnessSpecs[capEntry.ID] != nil:
 		fileLabel := capEntry.DisplayName + " settings"
 		return installJSONHooksMap(
@@ -1452,6 +1457,7 @@ func InstallHarnessHooks(
 			0,
 			fileLabel,
 			fileLabel,
+			opts.DryRun,
 		)
 	default:
 		if profile, ok := flatJSONHarnessProfiles[capEntry.ID]; ok {
@@ -1463,6 +1469,7 @@ func InstallHarnessHooks(
 				profile.topVersion,
 				capEntry.DisplayName+" hooks config",
 				capEntry.DisplayName+" hooks",
+				opts.DryRun,
 			)
 		}
 		return nil, newHooksError("no installer registered for harness %q", prescreens.RedactSecretsInText(capEntry.ID))
@@ -1622,7 +1629,7 @@ func evaluateAntigravityHooksDrift(doc map[string]any) (presentEvents []string, 
 	return presentEvents, issues
 }
 
-func installAntigravityHooks(mode string, target resolvedHarnessTarget) (*HarnessHookResult, error) {
+func installAntigravityHooks(mode string, target resolvedHarnessTarget, dryRun bool) (*HarnessHookResult, error) {
 	existing, settingsPath, exists, err := readExistingHarnessJSON(target, "Antigravity hooks directory", "Antigravity hooks")
 	if err != nil {
 		return nil, err
@@ -1655,9 +1662,13 @@ func installAntigravityHooks(mode string, target resolvedHarnessTarget) (*Harnes
 		return nil, wrapHooksError(err, "unable to encode Antigravity hooks JSON: %s", prescreens.RedactSecretsInText(err.Error()))
 	}
 
-	fullPath, err := writeHarnessTargetAtomic(target, encoded, "Antigravity hooks directory", "Antigravity hooks")
-	if err != nil {
-		return nil, err
+	fullPath := settingsPath
+	if !dryRun {
+		var werr error
+		fullPath, werr = writeHarnessTargetAtomic(target, encoded, "Antigravity hooks directory", "Antigravity hooks")
+		if werr != nil {
+			return nil, werr
+		}
 	}
 
 	return &HarnessHookResult{
@@ -1903,6 +1914,7 @@ func installHermesYAMLHooks(
 	capEntry HarnessHookCapability,
 	mode string,
 	target resolvedHarnessTarget,
+	dryRun bool,
 ) (*HarnessHookResult, error) {
 	raw, settingsPath, exists, err := readExistingHarnessRaw(target, "Hermes config directory", "Hermes config")
 	if err != nil {
@@ -1983,9 +1995,13 @@ func installHermesYAMLHooks(
 		return nil, wrapHooksError(err, "unable to encode Hermes config YAML: %s", prescreens.RedactSecretsInText(err.Error()))
 	}
 
-	fullPath, err := writeHarnessTargetAtomic(target, encoded, "Hermes config directory", "Hermes config")
-	if err != nil {
-		return nil, err
+	fullPath := settingsPath
+	if !dryRun {
+		var werr error
+		fullPath, werr = writeHarnessTargetAtomic(target, encoded, "Hermes config directory", "Hermes config")
+		if werr != nil {
+			return nil, werr
+		}
 	}
 
 	return &HarnessHookResult{
@@ -2076,6 +2092,7 @@ func installClineScriptHooks(
 	capEntry HarnessHookCapability,
 	mode string,
 	target resolvedHarnessTarget,
+	dryRun bool,
 ) (*HarnessHookResult, error) {
 	scriptPerm := target.dirPerm
 	if scriptPerm == 0 {
@@ -2131,6 +2148,18 @@ func installClineScriptHooks(
 				Issues:       []string{},
 			}, nil
 		}
+	}
+
+	if dryRun {
+		return &HarnessHookResult{
+			OK:           true,
+			Mode:         mode,
+			Harness:      capEntry.ID,
+			SettingsPath: dirAbs,
+			Action:       HarnessActionInstalled,
+			Events:       slices.Clone(canonicalClineEvents),
+			Issues:       []string{},
+		}, nil
 	}
 
 	ensuredAbs, err := ensureVerifiedHarnessDirAbs(target, "Cline hooks directory")

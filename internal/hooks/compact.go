@@ -236,6 +236,14 @@ func BuildCompactReminder(
 			}
 		}
 	}
+	if cfg.Mode == config.ModeGlobal && gitTop == "" {
+		return &CompactReminderResult{
+			OK:            true,
+			Mode:          config.ModeGlobal,
+			Event:         event,
+			RequiredReads: []string{},
+		}, nil
+	}
 
 	resolvedTop, _ := gitutil.ResolveRepoSubpath(gitTop, resolvedRepo)
 	storeRepo := resolvedRepo

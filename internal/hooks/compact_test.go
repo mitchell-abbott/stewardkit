@@ -473,4 +473,54 @@ func TestHooksCompactReminderHardeningRegressions(t *testing.T) {
 			t.Errorf("BuildCompactReminder(projSub) OpenFindingsCount = %d, want 1", projRem.OpenFindingsCount)
 		}
 	})
+
+	t.Run("NonGitGlobalSilentPassThrough", func(t *testing.T) {
+		t.Parallel()
+		nonGitDir := t.TempDir()
+		ngHome := t.TempDir()
+		ngEnv := map[string]string{"HOME": ngHome, "USERPROFILE": ngHome}
+
+		ngRem, err := BuildCompactReminder(ctx, nonGitDir, CompactReminderOptions{
+			Event:   GuardEventSessionStart,
+			HomeDir: ngHome,
+			Env:     ngEnv,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(non-git): %v", err)
+		}
+		if !ngRem.OK || ngRem.Mode != config.ModeGlobal || ngRem.Event != GuardEventSessionStart {
+			t.Fatalf("BuildCompactReminder(non-git) header = %+v, want OK/global/SessionStart", ngRem)
+		}
+		if ngRem.ReminderMarkdown != "" || ngRem.AdditionalContext != "" || ngRem.HookSpecificOutput != nil {
+			t.Fatalf("BuildCompactReminder(non-git) expected silent empty reminder, got %+v", ngRem)
+		}
+		if ngRem.RequiredReads == nil || len(ngRem.RequiredReads) != 0 {
+			t.Fatalf("BuildCompactReminder(non-git) RequiredReads = %#v, want non-nil empty slice", ngRem.RequiredReads)
+		}
+
+		for _, f := range []string{HookFormatAntigravity, HookFormatGemini, HookFormatCopilot, HookFormatWindsurf, HookFormatCursor, HookFormatHermes} {
+			wire, err := FormatCompactReminderOutput(*ngRem, f)
+			if err != nil || string(wire) != "{}" {
+				t.Errorf("FormatCompactReminderOutput(non-git, %s) = (%s, %v), want {}", f, string(wire), err)
+			}
+		}
+		clineWire, err := FormatCompactReminderOutput(*ngRem, HookFormatCline)
+		if err != nil || string(clineWire) != `{"cancel":false}` {
+			t.Errorf("FormatCompactReminderOutput(non-git, cline) = (%s, %v), want {\"cancel\":false}", string(clineWire), err)
+		}
+
+		// A git repo without .stewardkit.toml (Global Mode) still emits a non-empty reminder.
+		gitGlobalRepo, gitGlobalHome, gitGlobalEnv := initTestGitRepo(t, "")
+		gitRem, err := BuildCompactReminder(ctx, gitGlobalRepo, CompactReminderOptions{
+			Event:   GuardEventSessionStart,
+			HomeDir: gitGlobalHome,
+			Env:     gitGlobalEnv,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(global git repo): %v", err)
+		}
+		if !gitRem.OK || gitRem.Mode != config.ModeGlobal || gitRem.ReminderMarkdown == "" || gitRem.HookSpecificOutput == nil {
+			t.Fatalf("BuildCompactReminder(global git repo) expected non-empty reminder, got %+v", gitRem)
+		}
+	})
 }

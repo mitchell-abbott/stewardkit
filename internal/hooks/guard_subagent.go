@@ -516,9 +516,15 @@ func discoverRepoSpecialistDomains(resolvedRoot string, cfg *config.Config) []st
 	return domains
 }
 
-func isSubagentBindingEnforced(resolvedRoot string, cfg *config.Config) (bool, []string) {
+func isSubagentBindingEnforced(resolvedRoot string, cfg *config.Config, nonGitGlobal bool) (bool, []string) {
 	if cfg == nil || strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
 		return false, nil
+	}
+	if cfg.Mode != config.ModeProject {
+		if nonGitGlobal || !cfg.RequireSpecialistSkills {
+			return false, nil
+		}
+		return true, nil
 	}
 	repoDomains := discoverRepoSpecialistDomains(resolvedRoot, cfg)
 	isAutoTailor := strings.EqualFold(strings.TrimSpace(cfg.Specialists.TailorMissing), "auto")
@@ -579,11 +585,12 @@ func checkPreToolUseSubagentSpawn(
 	event string,
 	input GuardInput,
 	opts GuardOptions,
+	nonGitGlobal bool,
 ) (*GuardDecision, error) {
 	if isNonSpawnSwarmCall(input.ToolName, input.ToolInput) {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
-	enforced, repoDomains := isSubagentBindingEnforced(resolvedRoot, cfg)
+	enforced, repoDomains := isSubagentBindingEnforced(resolvedRoot, cfg, nonGitGlobal)
 	if !enforced {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
@@ -701,11 +708,11 @@ func extractBoundedResponseText(v any) string {
 	return b.String()
 }
 
-func evaluatePostToolUseSubagent(resolvedRoot string, cfg *config.Config, input GuardInput, opts GuardOptions) *GuardDecision {
+func evaluatePostToolUseSubagent(resolvedRoot string, cfg *config.Config, input GuardInput, opts GuardOptions, nonGitGlobal bool) *GuardDecision {
 	if isNonSpawnSwarmCall(input.ToolName, input.ToolInput) {
 		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
 	}
-	if enforced, _ := isSubagentBindingEnforced(resolvedRoot, cfg); !enforced {
+	if enforced, _ := isSubagentBindingEnforced(resolvedRoot, cfg, nonGitGlobal); !enforced {
 		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
 	}
 	prompts := extractAllStringFields(input.ToolInput, subagentPromptKeys)

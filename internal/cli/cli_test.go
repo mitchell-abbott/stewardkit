@@ -603,6 +603,332 @@ protected_files = ["docs/intent.md", "cwd_fallback_locked.txt"]
 			t.Errorf("cwd fallback Stop stderr = %q, want non-empty CONTINUE active_freeze line", stopErr)
 		}
 	})
+
+	t.Run("install_global_default_hooks_dry_run_no_hooks_and_skips", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+
+		findAction := func(actions []any, harness, action string) (map[string]any, bool) {
+			for _, raw := range actions {
+				m, ok := raw.(map[string]any)
+				if ok && m["harness"] == harness && m["action"] == action {
+					return m, true
+				}
+			}
+			return nil, false
+		}
+
+		// 1. Default install-global installs user-level hooks for claude, skips copilot (repo-only) and opencode (not applicable).
+		igHome := t.TempDir()
+		payload := runCLIJSONOK(t, "install-global default hooks",
+			"install-global", "--mode", "copy",
+			"--harnesses", "claude,copilot,opencode",
+			"--home", igHome, "--json",
+		)
+		actions, _ := payload["actions"].([]any)
+		if _, ok := findAction(actions, "claude", "hooks:installed"); !ok {
+			t.Errorf("expected claude hooks:installed action, got %+v", actions)
+		}
+		if copAct, ok := findAction(actions, "copilot", "hooks:skip"); !ok || !strings.Contains(copAct["detail"].(string), "repo-level hooks only") {
+			t.Errorf("expected copilot hooks:skip (repo-level hooks only), got %+v", copAct)
+		}
+		if ocAct, ok := findAction(actions, "opencode", "hooks:skip"); !ok || !strings.Contains(ocAct["detail"].(string), "not applicable") {
+			t.Errorf("expected opencode hooks:skip (not applicable), got %+v", ocAct)
+		}
+		claudeSettings := filepath.Join(igHome, ".claude", "settings.json")
+		if _, err := os.Stat(claudeSettings); err != nil {
+			t.Fatalf("expected user-level claude settings at %s: %v", claudeSettings, err)
+		}
+		chk, err := hooks.CheckHarnessHooks(ctx, "", hooks.HarnessHookOptions{
+			Harness:   "claude",
+			UserLevel: true,
+			HomeDir:   igHome,
+			Env:       map[string]string{},
+		})
+		if err != nil || !chk.OK || chk.Action != hooks.HarnessActionUpToDate {
+			t.Errorf("CheckHarnessHooks(claude, user) = %+v (err=%v), want OK=true Action=up_to_date", chk, err)
+		}
+
+		// Re-running reports hooks:up_to_date for claude.
+		rerun := runCLIJSONOK(t, "install-global default hooks rerun",
+			"install-global", "--mode", "copy",
+			"--harnesses", "claude,copilot,opencode",
+			"--home", igHome, "--json",
+		)
+		rerunActions, _ := rerun["actions"].([]any)
+		if _, ok := findAction(rerunActions, "claude", "hooks:up_to_date"); !ok {
+			t.Errorf("expected claude hooks:up_to_date on rerun, got %+v", rerunActions)
+		}
+
+		// 2. --dry-run writes ZERO hook files and reports hooks:install.
+		dryHome := t.TempDir()
+		dryPayload := runCLIJSONOK(t, "install-global dry-run hooks",
+			"install-global", "--mode", "copy",
+			"--harnesses", "claude,copilot,opencode",
+			"--home", dryHome, "--dry-run", "--json",
+		)
+		dryActions, _ := dryPayload["actions"].([]any)
+		if _, ok := findAction(dryActions, "claude", "hooks:install"); !ok {
+			t.Errorf("expected claude hooks:install in --dry-run, got %+v", dryActions)
+		}
+		if _, err := os.Stat(filepath.Join(dryHome, ".claude", "settings.json")); !os.IsNotExist(err) {
+			t.Errorf("--dry-run must not write ~/.claude/settings.json (err=%v)", err)
+		}
+
+		// 3. --no-hooks writes skills only and ZERO hook files.
+		noHookHome := t.TempDir()
+		noHookPayload := runCLIJSONOK(t, "install-global --no-hooks",
+			"install-global", "--mode", "copy",
+			"--harnesses", "claude",
+			"--home", noHookHome, "--no-hooks", "--json",
+		)
+		noHookActions, _ := noHookPayload["actions"].([]any)
+		for _, raw := range noHookActions {
+			if m, ok := raw.(map[string]any); ok {
+				if actStr, _ := m["action"].(string); strings.HasPrefix(actStr, "hooks:") {
+					t.Errorf("--no-hooks emitted unexpected hook action: %+v", m)
+				}
+			}
+		}
+		if _, err := os.Stat(filepath.Join(noHookHome, ".claude", "settings.json")); !os.IsNotExist(err) {
+			t.Errorf("--no-hooks must not write ~/.claude/settings.json (err=%v)", err)
+		}
+
+		// 4. DH-R1-2: --dry-run fails closed on malformed ~/.claude/settings.json and unmanaged Cline scripts with zero writes.
+		badClaudeHome := t.TempDir()
+		badClaudeSettings := filepath.Join(badClaudeHome, ".claude", "settings.json")
+		if err := os.MkdirAll(filepath.Dir(badClaudeSettings), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(badClaudeSettings, []byte("{broken"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, badClaudeOut, _ := runCLI(t, nil,
+			"install-global", "--mode", "copy",
+			"--harnesses", "claude",
+			"--home", badClaudeHome, "--dry-run", "--json",
+		)
+		if code != 1 {
+			t.Errorf("install-global --dry-run on malformed claude settings exit = %d, want 1 (out=%s)", code, badClaudeOut)
+		}
+		if got, err := os.ReadFile(badClaudeSettings); err != nil || string(got) != "{broken" {
+			t.Errorf("malformed claude settings mutated during --dry-run: got %q (err=%v)", string(got), err)
+		}
+
+		badClineHome := t.TempDir()
+		badClineScript := filepath.Join(badClineHome, "Documents", "Cline", "Hooks", "PreToolUse")
+		if err := os.MkdirAll(filepath.Dir(badClineScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		unmanagedBody := "#!/bin/sh\necho unmanaged-cline\n"
+		if err := os.WriteFile(badClineScript, []byte(unmanagedBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, badClineOut, _ := runCLI(t, nil,
+			"install-global", "--mode", "copy",
+			"--harnesses", "cline",
+			"--home", badClineHome, "--dry-run", "--json",
+		)
+		if code != 1 {
+			t.Errorf("install-global --dry-run on unmanaged cline script exit = %d, want 1 (out=%s)", code, badClineOut)
+		}
+		if got, err := os.ReadFile(badClineScript); err != nil || string(got) != unmanagedBody {
+			t.Errorf("unmanaged cline script mutated during --dry-run: got %q (err=%v)", string(got), err)
+		}
+		if _, err := os.Stat(filepath.Join(badClineHome, "Documents", "Cline", "Hooks", "PostToolUse")); !os.IsNotExist(err) {
+			t.Errorf("install-global --dry-run must not write PostToolUse on unmanaged PreToolUse (err=%v)", err)
+		}
+	})
+
+	t.Run("init_default_hooks_git_harness_custom_hook_dry_run_and_no_hooks", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+
+		findHookAction := func(list []any, scope, harness, target, action string) (map[string]any, bool) {
+			for _, raw := range list {
+				m, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				if scope != "" && m["scope"] != scope {
+					continue
+				}
+				if harness != "" && m["harness"] != harness {
+					continue
+				}
+				if target != "" && m["target"] != target {
+					continue
+				}
+				if action != "" && m["action"] != action {
+					continue
+				}
+				return m, true
+			}
+			return nil, false
+		}
+
+		// 1. Git repo: installs native Git hooks + claude + copilot repo hooks, skips opencode.
+		gitRepo := makeTempDirResolved(t)
+		initGitFixture(t, gitRepo, "main")
+		payload := runCLIJSONOK(t, "init default hooks git repo",
+			"init", gitRepo, "--harnesses", "claude,copilot,opencode", "--json",
+		)
+		haList, _ := payload["hook_actions"].([]any)
+		if gitAct, ok := findHookAction(haList, "git", "", "git-hooks", "installed"); !ok {
+			t.Errorf("expected git-hooks installed action, got %+v", haList)
+		} else {
+			detail, _ := gitAct["detail"].(string)
+			for _, hk := range hooks.ManagedGitHooks {
+				if !strings.Contains(detail, hk) {
+					t.Errorf("git-hooks installed detail %q missing %q", detail, hk)
+				}
+			}
+		}
+		for _, hk := range hooks.ManagedGitHooks {
+			if _, err := os.Stat(filepath.Join(gitRepo, ".git", "hooks", hk)); err != nil {
+				t.Errorf("expected native git hook %s installed: %v", hk, err)
+			}
+		}
+		checkHome := t.TempDir()
+		for _, h := range []string{"claude", "copilot"} {
+			if _, ok := findHookAction(haList, "harness", h, "", "installed"); !ok {
+				t.Errorf("expected harness %s installed action, got %+v", h, haList)
+			}
+			chk, err := hooks.CheckHarnessHooks(ctx, gitRepo, hooks.HarnessHookOptions{
+				Harness: h,
+				HomeDir: checkHome,
+				Env:     map[string]string{},
+			})
+			if err != nil || !chk.OK || chk.Action != hooks.HarnessActionUpToDate {
+				t.Errorf("CheckHarnessHooks(%s, repo) = %+v (err=%v), want OK=true Action=up_to_date", h, chk, err)
+			}
+		}
+		if ocAct, ok := findHookAction(haList, "harness", "opencode", "", "skipped"); !ok || !strings.Contains(ocAct["detail"].(string), "not applicable") {
+			t.Errorf("expected opencode skipped (not applicable), got %+v", ocAct)
+		}
+		// DH-R1-4: clean init --json always emits non-nil empty warnings array [].
+		if cleanWarnings, ok := payload["warnings"].([]any); !ok || len(cleanWarnings) != 0 {
+			t.Errorf("clean init --json warnings = %#v, want non-nil empty []", payload["warnings"])
+		}
+
+		// 2. Existing custom .git/hooks/pre-commit: preserved verbatim, pre-push + commit-msg installed, exit 0.
+		customRepo := makeTempDirResolved(t)
+		initGitFixture(t, customRepo, "main")
+		customHookPath := filepath.Join(customRepo, ".git", "hooks", "pre-commit")
+		customBody := "#!/bin/sh\necho custom-owner-hook\n"
+		if err := os.MkdirAll(filepath.Dir(customHookPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(customHookPath, []byte(customBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		customPayload := runCLIJSONOK(t, "init preserves custom pre-commit hook",
+			"init", customRepo, "--harnesses", "claude", "--json",
+		)
+		customHA, _ := customPayload["hook_actions"].([]any)
+		if _, ok := findHookAction(customHA, "git", "", "pre-commit", "skipped"); !ok {
+			t.Errorf("expected pre-commit skipped action, got %+v", customHA)
+		}
+		// DH-R1-4: custom hook warning must be exposed in init --json warnings.
+		if customWarnings, ok := customPayload["warnings"].([]any); !ok || len(customWarnings) == 0 {
+			t.Errorf("custom pre-commit init --json warnings = %#v, want non-empty warning list", customPayload["warnings"])
+		} else if w0, _ := customWarnings[0].(string); !strings.Contains(w0, "pre-commit") || !strings.Contains(w0, "custom hook exists") {
+			t.Errorf("custom pre-commit warning[0] = %q, want pre-commit custom hook exists message", w0)
+		}
+		if gotBytes, err := os.ReadFile(customHookPath); err != nil || string(gotBytes) != customBody {
+			t.Errorf("custom pre-commit hook was modified: got %q (err=%v), want %q", string(gotBytes), err, customBody)
+		}
+		for _, hk := range []string{"pre-push", "commit-msg"} {
+			if _, err := os.Stat(filepath.Join(customRepo, ".git", "hooks", hk)); err != nil {
+				t.Errorf("expected %s installed alongside custom pre-commit: %v", hk, err)
+			}
+		}
+
+		// 3. Non-git dir: skips native Git hooks, still installs .claude/settings.json, exits 0.
+		nonGitDir := makeTempDirResolved(t)
+		nonGitPayload := runCLIJSONOK(t, "init non-git dir hooks",
+			"init", nonGitDir, "--harnesses", "claude", "--json",
+		)
+		nonGitHA, _ := nonGitPayload["hook_actions"].([]any)
+		if ngAct, ok := findHookAction(nonGitHA, "git", "", "git-hooks", "skipped"); !ok || !strings.Contains(ngAct["detail"].(string), "not a git repository") {
+			t.Errorf("expected git-hooks skipped (not a git repository), got %+v", ngAct)
+		}
+		if _, err := os.Stat(filepath.Join(nonGitDir, ".claude", "settings.json")); err != nil {
+			t.Errorf("expected .claude/settings.json in non-git dir: %v", err)
+		}
+
+		// 4. --dry-run: writes ZERO git hooks and ZERO harness hook files.
+		dryRepo := makeTempDirResolved(t)
+		initGitFixture(t, dryRepo, "main")
+		dryPayload := runCLIJSONOK(t, "init --dry-run hooks",
+			"init", dryRepo, "--harnesses", "claude", "--dry-run", "--json",
+		)
+		dryHA, _ := dryPayload["hook_actions"].([]any)
+		if _, ok := findHookAction(dryHA, "git", "", "git-hooks", "install"); !ok {
+			t.Errorf("expected git-hooks install preview in --dry-run, got %+v", dryHA)
+		}
+		if _, ok := findHookAction(dryHA, "harness", "claude", "", "install"); !ok {
+			t.Errorf("expected claude harness install preview in --dry-run, got %+v", dryHA)
+		}
+		for _, hk := range hooks.ManagedGitHooks {
+			if _, err := os.Stat(filepath.Join(dryRepo, ".git", "hooks", hk)); !os.IsNotExist(err) {
+				t.Errorf("--dry-run must not write git hook %s (err=%v)", hk, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(dryRepo, ".claude", "settings.json")); !os.IsNotExist(err) {
+			t.Errorf("--dry-run must not write .claude/settings.json (err=%v)", err)
+		}
+
+		// 5. --no-hooks: installs ZERO git hooks and ZERO harness hook files.
+		noHookRepo := makeTempDirResolved(t)
+		initGitFixture(t, noHookRepo, "main")
+		noHookPayload := runCLIJSONOK(t, "init --no-hooks",
+			"init", noHookRepo, "--harnesses", "claude", "--no-hooks", "--json",
+		)
+		noHookHA, _ := noHookPayload["hook_actions"].([]any)
+		if len(noHookHA) != 0 {
+			t.Errorf("--no-hooks expected empty hook_actions, got %+v", noHookHA)
+		}
+		for _, hk := range hooks.ManagedGitHooks {
+			if _, err := os.Stat(filepath.Join(noHookRepo, ".git", "hooks", hk)); !os.IsNotExist(err) {
+				t.Errorf("--no-hooks must not write git hook %s (err=%v)", hk, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(noHookRepo, ".claude", "settings.json")); !os.IsNotExist(err) {
+			t.Errorf("--no-hooks must not write .claude/settings.json (err=%v)", err)
+		}
+
+		// 6. --detect --no-hooks fails closed with conflict error.
+		code, detOut, _ := runCLI(t, nil, "init", noHookRepo, "--detect", "--no-hooks", "--json")
+		if code != 1 || !strings.Contains(detOut, "cannot combine --detect") || !strings.Contains(detOut, "--no-hooks") {
+			t.Errorf("init --detect --no-hooks expected exit 1 conflict error, got code=%d out=%q", code, detOut)
+		}
+
+		// 7. DH-R1-2: init --dry-run fails closed on malformed .claude/settings.json and unmanaged .clinerules/hooks/PreToolUse.
+		badClaudeRepo := makeTempDirResolved(t)
+		writeFixtureFile(t, badClaudeRepo, ".claude/settings.json", "{broken")
+		code, badClaudeRepoOut, _ := runCLI(t, nil, "init", badClaudeRepo, "--harnesses", "claude", "--dry-run", "--json")
+		if code != 1 {
+			t.Errorf("init --dry-run on malformed .claude/settings.json exit = %d, want 1 (out=%s)", code, badClaudeRepoOut)
+		}
+		if got, err := os.ReadFile(filepath.Join(badClaudeRepo, ".claude", "settings.json")); err != nil || string(got) != "{broken" {
+			t.Errorf("malformed .claude/settings.json mutated during init --dry-run: got %q (err=%v)", string(got), err)
+		}
+
+		badClineRepo := makeTempDirResolved(t)
+		unmanagedRepoScript := "#!/bin/sh\necho unmanaged-repo-cline\n"
+		writeFixtureFile(t, badClineRepo, ".clinerules/hooks/PreToolUse", unmanagedRepoScript)
+		code, badClineRepoOut, _ := runCLI(t, nil, "init", badClineRepo, "--harnesses", "cline", "--dry-run", "--json")
+		if code != 1 {
+			t.Errorf("init --dry-run on unmanaged .clinerules/hooks/PreToolUse exit = %d, want 1 (out=%s)", code, badClineRepoOut)
+		}
+		if got, err := os.ReadFile(filepath.Join(badClineRepo, ".clinerules", "hooks", "PreToolUse")); err != nil || string(got) != unmanagedRepoScript {
+			t.Errorf("unmanaged .clinerules/hooks/PreToolUse mutated during init --dry-run: got %q (err=%v)", string(got), err)
+		}
+		if _, err := os.Stat(filepath.Join(badClineRepo, ".clinerules", "hooks", "PostToolUse")); !os.IsNotExist(err) {
+			t.Errorf("init --dry-run must not write PostToolUse on unmanaged PreToolUse (err=%v)", err)
+		}
+	})
 }
 
 func TestUserConfigSubcommands(t *testing.T) {

@@ -820,6 +820,7 @@ func evaluateStopHook(
 	input GuardInput,
 	opts GuardOptions,
 	effectiveFormat string,
+	nonGitGlobal bool,
 ) (*GuardDecision, error) {
 	allow := &GuardDecision{
 		OK:              true,
@@ -828,7 +829,7 @@ func evaluateStopHook(
 		Decision:        GuardDecisionAllow,
 		EffectiveFormat: effectiveFormat,
 	}
-	if cfg.Mode == config.ModeExcluded || resolvedRoot == "" {
+	if cfg.Mode == config.ModeExcluded || nonGitGlobal || resolvedRoot == "" {
 		return allow, nil
 	}
 	if input.ContinuationActive {

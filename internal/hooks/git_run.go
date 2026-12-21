@@ -273,22 +273,44 @@ func toRepoRelativePaths(gitPaths []string, repoSubpath string, caseInsensitive 
 	return out
 }
 
+func isTrulyUnbornInitialRepo(ctx context.Context, gitTop string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	symRes, symErr := gitutil.RunGit(ctx, gitTop, "symbolic-ref", "-q", "HEAD")
+	if symErr != nil || !strings.HasPrefix(strings.TrimSpace(symRes.Stdout), "refs/heads/") {
+		return false
+	}
+	revRes, revErr := gitutil.RunGit(ctx, gitTop, "rev-list", "--all", "--max-count=1")
+	if revErr != nil {
+		return false
+	}
+	return strings.TrimSpace(revRes.Stdout) == ""
+}
+
 func runCheckBarHookCheck(
 	ctx context.Context,
 	resolvedRepo, gitTop string,
 	cfg *config.Config,
 	diffBase string,
 	explicitBaseSet bool,
-	hasHead bool,
+	hasHead, isInitialRepoCommit bool,
 	allowProtected bool,
 	stagedOnly bool,
 	homeDir string,
 ) checks.CheckResult {
 	if !hasHead {
+		if isInitialRepoCommit {
+			return checks.CheckResult{
+				Name:   "check_bar",
+				Status: checks.StatusPass,
+				Detail: "unborn HEAD: check-bar deferred until initial commit exists",
+			}
+		}
 		return checks.CheckResult{
 			Name:   "check_bar",
-			Status: checks.StatusPass,
-			Detail: "unborn HEAD: check-bar deferred until initial commit exists",
+			Status: checks.StatusFail,
+			Detail: "HEAD is unborn or unresolvable in a repository with existing commits (orphan branch or corrupt HEAD)",
 		}
 	}
 
@@ -432,7 +454,14 @@ func summarizeHookChecks(hookName string, list []checks.CheckResult) (blocked bo
 	return false, fmt.Sprintf("%s passed (%d checks)", hookName, len(list))
 }
 
-func checkPreCommitDefaultBranch(ctx context.Context, gitTop, effectiveBase string, allowDefaultBranch bool) checks.CheckResult {
+func checkPreCommitDefaultBranch(ctx context.Context, gitTop, effectiveBase string, allowDefaultBranch, isInitialRepoCommit bool) checks.CheckResult {
+	if isInitialRepoCommit {
+		return checks.CheckResult{
+			Name:   "default_branch",
+			Status: checks.StatusPass,
+			Detail: "initial commit on unborn HEAD",
+		}
+	}
 	branch := currentBranchOrUnborn(ctx, gitTop)
 	if branch != "" && branch != "HEAD" && branch == effectiveBase {
 		if allowDefaultBranch {
@@ -509,9 +538,17 @@ func checkPreCommitProtectedFiles(
 	repoSubpath string,
 	caseInsensitive bool,
 	allowProtected bool,
+	isInitialRepoCommit bool,
 	platform string,
 	cfg *config.Config,
 ) checks.CheckResult {
+	if isInitialRepoCommit {
+		return checks.CheckResult{
+			Name:   "protected_files",
+			Status: checks.StatusPass,
+			Detail: "initial commit on unborn HEAD",
+		}
+	}
 	if stagedErr != nil {
 		return checks.CheckResult{
 			Name:   "protected_files",
@@ -648,7 +685,7 @@ func runPreCommitHook(
 	resolvedRepo, gitTop, repoSubpath string,
 	cfg *config.Config,
 	defaultBranch, diffBase string,
-	explicitBaseSet, caseInsensitive, hasHead bool,
+	explicitBaseSet, caseInsensitive, hasHead, isInitialRepoCommit bool,
 	opts GitHookOptions,
 ) []checks.CheckResult {
 	allowDefaultBranch := lookupEnv(opts.Env, "STEWARDKIT_ALLOW_DEFAULT_BRANCH") == "1"
@@ -665,12 +702,12 @@ func runPreCommitHook(
 	stagedACMR, stagedAll := parseStagedNameStatusZ(stagedRes.Stdout)
 
 	results := make([]checks.CheckResult, 0, 7)
-	results = append(results, checkPreCommitDefaultBranch(ctx, gitTop, defaultBranch, allowDefaultBranch))
+	results = append(results, checkPreCommitDefaultBranch(ctx, gitTop, defaultBranch, allowDefaultBranch, isInitialRepoCommit))
 	results = append(results, checkPreCommitBlockedGlobs(stagedACMR, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, cfg))
-	results = append(results, checkPreCommitProtectedFiles(stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, allowProtected, opts.Platform, cfg))
+	results = append(results, checkPreCommitProtectedFiles(stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, allowProtected, isInitialRepoCommit, opts.Platform, cfg))
 	results = append(results, checkPreCommitSecretScan(ctx, gitTop, repoSubpath))
 	results = append(results, checkPreCommitRepoSync(ctx, resolvedRepo, stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, opts.Platform, cfg))
-	results = append(results, runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, diffBase, explicitBaseSet, hasHead, allowProtected, true, opts.HomeDir))
+	results = append(results, runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, diffBase, explicitBaseSet, hasHead, isInitialRepoCommit, allowProtected, true, opts.HomeDir))
 	results = append(results, runTestsParityHookCheck(resolvedRepo, cfg))
 	return results
 }
@@ -1078,7 +1115,7 @@ func runPrePushHook(
 	resolvedRepo, gitTop, repoSubpath string,
 	cfg *config.Config,
 	defaultBranch, diffBase, normalizedBase string,
-	explicitBaseSet, caseInsensitive, hasHead bool,
+	explicitBaseSet, caseInsensitive, hasHead, isInitialRepoCommit bool,
 	headSHA string,
 	stdin io.Reader,
 	opts GitHookOptions,
@@ -1110,7 +1147,7 @@ func runPrePushHook(
 			Detail: fmt.Sprintf("base ref %q cannot match pushed branch ref", prescreens.RedactSecretsInText(diffBase)),
 		}
 	} else {
-		barCheck = runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, diffBase, explicitBaseSet, hasHead, allowProtected, false, opts.HomeDir)
+		barCheck = runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, diffBase, explicitBaseSet, hasHead, isInitialRepoCommit, allowProtected, false, opts.HomeDir)
 	}
 
 	results := make([]checks.CheckResult, 0, 5)
@@ -1376,13 +1413,17 @@ func RunGitHook(
 			normalizedBase = normBranch
 		}
 		headSHA, headErr := gitutil.HeadSHA(ctx, resolvedTop)
+		if headErr != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		hasHead := headErr == nil
+		isInitialRepoCommit := !hasHead && isTrulyUnbornInitialRepo(ctx, resolvedTop)
 
 		switch cleanHook {
 		case "pre-commit":
-			checkResults = runPreCommitHook(ctx, resolvedRepo, resolvedTop, repoSubpath, cfg, defaultBranch, diffBase, explicitBase != "", caseInsensitive, hasHead, opts)
+			checkResults = runPreCommitHook(ctx, resolvedRepo, resolvedTop, repoSubpath, cfg, defaultBranch, diffBase, explicitBase != "", caseInsensitive, hasHead, isInitialRepoCommit, opts)
 		case "pre-push":
-			checkResults, err = runPrePushHook(ctx, resolvedRepo, resolvedTop, repoSubpath, cfg, defaultBranch, diffBase, normalizedBase, explicitBase != "", caseInsensitive, hasHead, headSHA, stdin, opts)
+			checkResults, err = runPrePushHook(ctx, resolvedRepo, resolvedTop, repoSubpath, cfg, defaultBranch, diffBase, normalizedBase, explicitBase != "", caseInsensitive, hasHead, isInitialRepoCommit, headSHA, stdin, opts)
 			if err != nil {
 				return nil, err
 			}

@@ -3704,9 +3704,9 @@ func collectRequiredAllowOnceActions(
 	cfg *config.Config,
 	input GuardInput,
 	opts GuardOptions,
-	caseInsensitive bool,
+	caseInsensitive, nonGitGlobal bool,
 ) []requiredAllowOnce {
-	if resolvedRoot == "" {
+	if resolvedRoot == "" || nonGitGlobal {
 		return nil
 	}
 	var required []requiredAllowOnce
@@ -3736,7 +3736,7 @@ func collectRequiredAllowOnceActions(
 		leadConvID := strings.TrimSpace(lookupEnv(opts.Env, "STEWARDKIT_LEAD_CONVERSATION_ID"))
 		isLeadSession = leadConvID != "" && strings.TrimSpace(input.ConversationID) == leadConvID
 	}
-	if isLeadSession && isSubagentsActive(cfg, opts) {
+	if !nonGitGlobal && isLeadSession && isSubagentsActive(cfg, opts) {
 		if len(insideRepoPaths) > 0 {
 			required = append(required, requiredAllowOnce{
 				action: sweepreceipt.AllowActionLeadEdit,
@@ -3784,15 +3784,18 @@ func evaluatePreToolUse(
 	event string,
 	input GuardInput,
 	opts GuardOptions,
-	caseInsensitive bool,
+	caseInsensitive, nonGitGlobal bool,
 ) (*GuardDecision, error) {
 	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
 	if subagentSpawnTools[toolLower] {
-		return checkPreToolUseSubagentSpawn(ctx, resolvedRoot, cfg, event, input, opts)
+		return checkPreToolUseSubagentSpawn(ctx, resolvedRoot, cfg, event, input, opts, nonGitGlobal)
 	}
 	isFileWrite := fileWriteTools[toolLower]
 	isShell := shellExecTools[toolLower]
 	if !isFileWrite && !isShell {
+		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
+	}
+	if nonGitGlobal && !isShell {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
 
@@ -3837,7 +3840,7 @@ func evaluatePreToolUse(
 	}
 
 	// Active sweep freeze (ALL sessions): block repo writes and mutating git while frozen.
-	if resolvedRoot != "" && (len(insideRepoPaths) > 0 || hasMutatingGit) {
+	if !nonGitGlobal && resolvedRoot != "" && (len(insideRepoPaths) > 0 || hasMutatingGit) {
 		if dec, err := checkPreToolUseFreeze(ctx, resolvedRoot, cfg, event, opts); err != nil || dec != nil {
 			return dec, err
 		}
@@ -3889,6 +3892,7 @@ func evaluatePreToolUse(
 		input,
 		opts,
 		caseInsensitive,
+		nonGitGlobal,
 	)
 
 	allowOnceConsumed := false
@@ -4018,11 +4022,14 @@ func evaluatePostToolUse(
 	cfg *config.Config,
 	input GuardInput,
 	opts GuardOptions,
-	caseInsensitive bool,
+	caseInsensitive, nonGitGlobal bool,
 ) *GuardDecision {
+	if nonGitGlobal {
+		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
+	}
 	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
 	if subagentSpawnTools[toolLower] {
-		return evaluatePostToolUseSubagent(resolvedRoot, cfg, input, opts)
+		return evaluatePostToolUseSubagent(resolvedRoot, cfg, input, opts, nonGitGlobal)
 	}
 	if !fileWriteTools[toolLower] || resolvedRoot == "" {
 		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
@@ -4207,9 +4214,14 @@ func EvaluateGuard(
 	}
 
 	resolvedRoot := initialRoot
-	if cfg.Mode == config.ModeGlobal && resolvedRoot != "" {
-		if gitRoot := gitutil.FindGitRootPureFS(resolvedRoot); gitRoot != "" {
+	nonGitGlobal := false
+	if cfg.Mode == config.ModeGlobal {
+		if resolvedRoot == "" {
+			nonGitGlobal = true
+		} else if gitRoot := gitutil.FindGitRootPureFS(resolvedRoot); gitRoot != "" {
 			resolvedRoot = gitRoot
+		} else {
+			nonGitGlobal = true
 		}
 	}
 
@@ -4233,16 +4245,16 @@ func EvaluateGuard(
 	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
 
 	if event == GuardEventStop {
-		return evaluateStopHook(ctx, resolvedRoot, cfg, input, opts, effectiveFormat)
+		return evaluateStopHook(ctx, resolvedRoot, cfg, input, opts, effectiveFormat, nonGitGlobal)
 	}
 
 	if event == GuardEventPostToolUse {
-		dec := evaluatePostToolUse(ctx, resolvedRoot, effectiveCwd, cfg, input, opts, caseInsensitive)
+		dec := evaluatePostToolUse(ctx, resolvedRoot, effectiveCwd, cfg, input, opts, caseInsensitive, nonGitGlobal)
 		dec.EffectiveFormat = effectiveFormat
 		return dec, nil
 	}
 
-	dec, err := evaluatePreToolUse(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, caseInsensitive)
+	dec, err := evaluatePreToolUse(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, caseInsensitive, nonGitGlobal)
 	if dec != nil {
 		dec.EffectiveFormat = effectiveFormat
 	}
