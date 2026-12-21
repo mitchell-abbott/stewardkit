@@ -421,14 +421,20 @@ func TestGitRepoHelpersEndToEnd(t *testing.T) {
 		oidC := strings.Repeat("c", 40)
 		oidD := strings.Repeat("d", 40)
 		rawLs := strings.Join([]string{
-			// Conflict with stage 1 (symlink 120000), stage 3 (100644), stage 2 (100644) -> stage 2 wins, sticky IsLink & NonReg!
+			// Conflict with stage 1 (symlink 120000), stage 3 (100644), stage 2 (100644) -> stage 2 wins, sticky IsLink/NonReg & Mode="120000"!
 			"120000 " + oidA + " 1\tz_conflict.md",
 			"100644 " + oidB + " 3\tz_conflict.md",
 			"100644 " + oidC + " 2\tz_conflict.md",
-			// Stage 1 + stage 3 (gitlink 160000) -> stage 3 wins, NonReg=true, IsLink=false.
+			// Stage 1 + stage 3 (gitlink 160000) -> stage 3 wins, NonReg=true, IsLink=false, Mode="160000".
 			"100644 " + oidA + " 1\tm_submod",
 			"160000 " + oidB + " 3\tm_submod",
-			// Stage 2 (120000) + stage 0 (100755) -> stage 0 wins, sticky IsLink & NonReg!
+			// Stage 2 (100644) + stage 3 (gitlink 160000) -> stage 2 wins, sticky NonReg=true & Mode="160000".
+			"100644 " + oidC + " 2\tn_submod_ours",
+			"160000 " + oidB + " 3\tn_submod_ours",
+			// Stage 1 (gitlink 160000) + stage 2 (100644) -> stage 2 wins, sticky NonReg=true & Mode="160000".
+			"160000 " + oidA + " 1\to_submod_base",
+			"100644 " + oidC + " 2\to_submod_base",
+			// Stage 2 (120000) + stage 0 (100755) -> stage 0 wins, sticky IsLink/NonReg & Mode="120000"!
 			"120000 " + oidA + " 2\ta_resolved.sh",
 			"100755 " + oidD + " 0\ta_resolved.sh",
 			// Clean executable regular file.
@@ -436,20 +442,26 @@ func TestGitRepoHelpersEndToEnd(t *testing.T) {
 			"",
 		}, "\x00")
 		parsed := ParseLsFilesStageEntries(rawLs)
-		if len(parsed) != 4 {
-			t.Fatalf("ParseLsFilesStageEntries len = %d, want 4: %+v", len(parsed), parsed)
+		if len(parsed) != 6 {
+			t.Fatalf("ParseLsFilesStageEntries len = %d, want 6: %+v", len(parsed), parsed)
 		}
-		if parsed[0].GitPath != "a_resolved.sh" || parsed[0].Stage != 0 || parsed[0].OID != oidD || !parsed[0].IsLink || !parsed[0].NonReg {
-			t.Errorf("parsed[0] = %+v, want a_resolved.sh stage=0 sticky IsLink+NonReg", parsed[0])
+		if parsed[0].GitPath != "a_resolved.sh" || parsed[0].Stage != 0 || parsed[0].OID != oidD || !parsed[0].IsLink || !parsed[0].NonReg || parsed[0].Mode != "120000" {
+			t.Errorf("parsed[0] = %+v, want a_resolved.sh stage=0 sticky IsLink+NonReg mode=120000", parsed[0])
 		}
-		if parsed[1].GitPath != "b_exec.sh" || parsed[1].Stage != 0 || parsed[1].IsLink || parsed[1].NonReg {
-			t.Errorf("parsed[1] = %+v, want b_exec.sh stage=0 clean regular", parsed[1])
+		if parsed[1].GitPath != "b_exec.sh" || parsed[1].Stage != 0 || parsed[1].IsLink || parsed[1].NonReg || parsed[1].Mode != "100755" {
+			t.Errorf("parsed[1] = %+v, want b_exec.sh stage=0 clean regular mode=100755", parsed[1])
 		}
-		if parsed[2].GitPath != "m_submod" || parsed[2].Stage != 3 || parsed[2].OID != oidB || parsed[2].IsLink || !parsed[2].NonReg {
-			t.Errorf("parsed[2] = %+v, want m_submod stage=3 NonReg=true IsLink=false", parsed[2])
+		if parsed[2].GitPath != "m_submod" || parsed[2].Stage != 3 || parsed[2].OID != oidB || parsed[2].IsLink || !parsed[2].NonReg || parsed[2].Mode != "160000" {
+			t.Errorf("parsed[2] = %+v, want m_submod stage=3 NonReg=true IsLink=false mode=160000", parsed[2])
 		}
-		if parsed[3].GitPath != "z_conflict.md" || parsed[3].Stage != 2 || parsed[3].OID != oidC || !parsed[3].IsLink || !parsed[3].NonReg {
-			t.Errorf("parsed[3] = %+v, want z_conflict.md stage=2 sticky IsLink+NonReg", parsed[3])
+		if parsed[3].GitPath != "n_submod_ours" || parsed[3].Stage != 2 || parsed[3].OID != oidC || parsed[3].IsLink || !parsed[3].NonReg || parsed[3].Mode != "160000" {
+			t.Errorf("parsed[3] = %+v, want n_submod_ours stage=2 NonReg=true IsLink=false mode=160000", parsed[3])
+		}
+		if parsed[4].GitPath != "o_submod_base" || parsed[4].Stage != 2 || parsed[4].OID != oidC || parsed[4].IsLink || !parsed[4].NonReg || parsed[4].Mode != "160000" {
+			t.Errorf("parsed[4] = %+v, want o_submod_base stage=2 NonReg=true IsLink=false mode=160000", parsed[4])
+		}
+		if parsed[5].GitPath != "z_conflict.md" || parsed[5].Stage != 2 || parsed[5].OID != oidC || !parsed[5].IsLink || !parsed[5].NonReg || parsed[5].Mode != "120000" {
+			t.Errorf("parsed[5] = %+v, want z_conflict.md stage=2 sticky IsLink+NonReg mode=120000", parsed[5])
 		}
 
 		// 4. ListStagedEntries with mixed-case pathspec + caseInsensitive toggle + validation.

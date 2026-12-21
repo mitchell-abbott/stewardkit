@@ -6714,8 +6714,8 @@ exempt_review_files = ["docs/nits"]
 		)
 		parseLsFilesStageZ(multiStageRaw, multiStageDst)
 		msEnt := multiStageDst["submod/file.go"]
-		if !msEnt.exists || !msEnt.nonReg || msEnt.isLink {
-			t.Errorf("multi-stage 100644(s0)+160000(s2) entry = %+v, want exists=true, nonReg=true, isLink=false", msEnt)
+		if !msEnt.exists || !msEnt.nonReg || msEnt.isLink || msEnt.mode != "160000" {
+			t.Errorf("multi-stage 100644(s0)+160000(s2) entry = %+v, want exists=true, nonReg=true, isLink=false, mode=160000", msEnt)
 		}
 		oursEnt := multiStageDst["submod/ours.go"]
 		if !oursEnt.exists || !oursEnt.nonReg || oursEnt.isLink || oursEnt.mode != "160000" {

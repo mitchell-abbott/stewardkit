@@ -43,6 +43,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130B-R2-2` | Keep | Bar #1 / Performance (High, Round 2) | Closed | nits/lint.go overflow-safe logical expanded bytes cap against maxTotalBytes, parse-once addParsedForTarget, and ctx.Err() check in scanStagedNitsDirWithLimits. |
 | `PRE130B-R2-3` | Keep | Bar #1 / Performance (Medium, Round 2) | Closed | checkbar/gates_wave4a.go cached per-lowercase-bucket collision resolution (invalidated on insert/update) and single-lookup reuse in readStagedBlobs. |
 | `PRE130B-R2-4` | Keep | Auto-Sweep Simplification (Low, Round 2) | Closed | checkbar/gates_wave4a.go delegate parseLsFilesStageZ to gitutil.ParseLsFilesStageEntries preserving sticky nonReg taint. |
+| `PRE130B-R3-1` | Keep | Bar #2 (Low, Round 3) | Closed | gitutil.ParseLsFilesStageEntries preserve tainting non-regular Mode (120000 / 160000) when propagating sticky IsLink/NonReg across multi-stage conflicts so checkbar, findings, and nits never emit "non-regular git mode 100644". |
 
 ## Completed Branches
 

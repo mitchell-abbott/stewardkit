@@ -147,17 +147,19 @@ func ParseLsFilesStageEntries(raw string) []StagedIndexEntry {
 			byPath[gitPath] = incoming
 			continue
 		}
-		mergedLink := prev.IsLink || incoming.IsLink
-		mergedNonReg := prev.NonReg || incoming.NonReg
+		winner, loser := prev, incoming
 		if stagedEntryPrecedence(incoming.Stage) < stagedEntryPrecedence(prev.Stage) {
-			incoming.IsLink = mergedLink
-			incoming.NonReg = mergedNonReg
-			byPath[gitPath] = incoming
-		} else {
-			prev.IsLink = mergedLink
-			prev.NonReg = mergedNonReg
-			byPath[gitPath] = prev
+			winner, loser = incoming, prev
 		}
+		winnerWasNonReg := winner.NonReg
+		winner.IsLink = prev.IsLink || incoming.IsLink
+		winner.NonReg = prev.NonReg || incoming.NonReg
+		if winner.IsLink {
+			winner.Mode = "120000"
+		} else if !winnerWasNonReg && loser.NonReg && loser.Mode != "" {
+			winner.Mode = loser.Mode
+		}
+		byPath[gitPath] = winner
 	}
 	out := make([]StagedIndexEntry, 0, len(byPath))
 	for _, entry := range byPath {
