@@ -44,7 +44,7 @@ const (
 var (
 	workflowBranchRE    = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
 	pinVersionRE        = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
-	extractPinnedTagRE  = regexp.MustCompile(`(?m)^[ \t]*TAG="\$\{STEWARDKIT_VERSION:-(v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\}"[ \t]*$`)
+	extractPinnedTagRE  = regexp.MustCompile(`(?m)^[ \t]*TAG="\$\{STEWARDKIT_VERSION:-(v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\}"[ \t]*\r?$`)
 	nitsDirForbiddenSet = "*?+![]${}\"'"
 	isSymlinkOrJunction = fsutil.IsSymlinkOrJunction
 )

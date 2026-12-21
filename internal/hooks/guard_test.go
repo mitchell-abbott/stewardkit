@@ -2406,6 +2406,252 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			t.Errorf("trailing sibling && git add .env from pkg/ = (%+v, %v), want allow (no base leak)", decSiblingOK, err)
 		}
 	})
+
+	t.Run("Wave5BRound3ChainedTestCmdStackAndSharedPathBudget", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		home := t.TempDir()
+		pkgDir := filepath.Join(repo, "pkg")
+		secretsDir := filepath.Join(repo, "secrets")
+		outsideDir := t.TempDir()
+		for _, d := range []string{pkgDir, secretsDir, filepath.Join(repo, "docs")} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.OrchestrationMode = "subagents"
+		cfg.Bar.ProtectedFiles = []string{"docs/intent.md", ".github/workflows/stewardkit-ci.yml"}
+		cfg.Git.BlockedStagedGlobs = []string{"secrets/prod.key"}
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatalf("WriteConfig: %v", err)
+		}
+		opts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: home, Platform: "linux"}
+		quotedRepo := "'" + strings.ReplaceAll(repo, "'", `'\''`) + "'"
+
+		// 1. W5B-R3-2: Nested --test-cmd chains from external CWD.
+		for _, tc := range []struct {
+			name     string
+			cmd      string
+			wantRule string
+		}{
+			{
+				name:     "nested simplify-proof . -> git -C secrets add prod.key",
+				cmd:      `stewardkit simplify-proof ` + quotedRepo + ` --save-baseline-tests --test-cmd "stewardkit simplify-proof . --save-baseline-tests --test-cmd 'git -C secrets add prod.key'"`,
+				wantRule: "blocked_staged_globs",
+			},
+			{
+				name:     "nested simplify-proof pkg -> stewardkit scaffold-ci . --force",
+				cmd:      `stewardkit simplify-proof ` + quotedRepo + ` --save-baseline-tests --test-cmd "stewardkit simplify-proof pkg --save-baseline-tests --test-cmd 'stewardkit scaffold-ci . --force'"`,
+				wantRule: "protected_files",
+			},
+			{
+				name:     "nested simplify-proof . -> stewardkit check-tests . --write .git/hooks/pre-commit",
+				cmd:      `stewardkit simplify-proof ` + quotedRepo + ` --save-baseline-tests --test-cmd "stewardkit simplify-proof . --save-baseline-tests --test-cmd 'stewardkit check-tests . --scaffold --write --tests-doc .git/hooks/pre-commit'"`,
+				wantRule: "git_hook_bypass",
+			},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       outsideDir,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), opts)
+			if err != nil {
+				t.Fatalf("%s: unexpected error: %v", tc.name, err)
+			}
+			if dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("%s: got (%s, %s: %s), want (deny, %s)", tc.name, dec.Decision, dec.Rule, dec.Reason, tc.wantRule)
+			}
+		}
+
+		// Gap 2A: Raw-preserving join prevents lexical collapse of symlink/.. before FindRepoRoot.
+		if runtime.GOOS != "windows" {
+			symLink := filepath.Join(outsideDir, "link")
+			if err := os.Symlink(pkgDir, symLink); err != nil {
+				t.Fatalf("symlink outsideDir/link -> pkg: %v", err)
+			}
+			for _, tc := range []struct {
+				name     string
+				cmd      string
+				wantRule string
+			}{
+				{
+					name:     "symlink link/.. check-tests --write docs/intent.md",
+					cmd:      `stewardkit check-tests link/.. --scaffold --write --tests-doc docs/intent.md`,
+					wantRule: "protected_files",
+				},
+				{
+					name:     "symlink link/.. simplify-proof --test-cmd git -C secrets add prod.key",
+					cmd:      `stewardkit simplify-proof link/.. --save-baseline-tests --test-cmd "git -C secrets add prod.key"`,
+					wantRule: "blocked_staged_globs",
+				},
+			} {
+				dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+					Cwd:       outsideDir,
+					ToolName:  "Bash",
+					AgentType: "backend",
+					ToolInput: map[string]any{"command": tc.cmd},
+				}), opts)
+				if err != nil {
+					t.Fatalf("%s: unexpected error: %v", tc.name, err)
+				}
+				if dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+					t.Errorf("%s: got (%s, %s: %s), want (deny, %s)", tc.name, dec.Decision, dec.Rule, dec.Reason, tc.wantRule)
+				}
+			}
+		}
+
+		// Gap 2B: Quoted '~/...' repo-arg expansion genuinely requires ExpandUser (git -C secrets add prod.key & scaffold-ci).
+		if userHome, herr := os.UserHomeDir(); herr == nil && userHome != "" {
+			if relToRepo, rerr := filepath.Rel(userHome, repo); rerr == nil && !filepath.IsAbs(relToRepo) {
+				tildeArg := "'~/" + strings.ReplaceAll(filepath.ToSlash(relToRepo), "'", `'\''`) + "'"
+				decTildeGit, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+					Cwd:       outsideDir,
+					ToolName:  "Bash",
+					AgentType: "backend",
+					ToolInput: map[string]any{"command": `stewardkit simplify-proof ` + tildeArg + ` --save-baseline-tests --test-cmd "git -C secrets add prod.key"`},
+				}), opts)
+				if err != nil || decTildeGit.Decision != GuardDecisionDeny || decTildeGit.Rule != "blocked_staged_globs" {
+					t.Errorf("quoted tilde repo-arg git -C secrets add prod.key = (%+v, %v), want deny/blocked_staged_globs", decTildeGit, err)
+				}
+				decTildeCI, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+					Cwd:       outsideDir,
+					ToolName:  "Bash",
+					AgentType: "backend",
+					ToolInput: map[string]any{"command": `stewardkit scaffold-ci ` + tildeArg + ` --force`},
+				}), opts)
+				if err != nil || decTildeCI.Decision != GuardDecisionDeny || decTildeCI.Rule != "protected_files" {
+					t.Errorf("quoted tilde repo-arg scaffold-ci = (%+v, %v), want deny/protected_files", decTildeCI, err)
+				}
+			}
+		}
+
+		// Trailing sibling after nested --test-cmd from negated pkg/ subdir does NOT leak stack.
+		negRepo := t.TempDir()
+		negPkg := filepath.Join(negRepo, "pkg")
+		if err := os.MkdirAll(negPkg, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		negCfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatal(err)
+		}
+		negCfg.OrchestrationMode = "subagents"
+		negCfg.Git.BlockedStagedGlobs = []string{".env", "!pkg/.env"}
+		if _, err := config.WriteConfig(negRepo, negCfg, false); err != nil {
+			t.Fatal(err)
+		}
+		decNestedSib, err := EvaluateGuard(ctx, negRepo, mustJSON(t, GuardInput{
+			Cwd:       negPkg,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{
+				"command": `stewardkit simplify-proof --save-baseline-tests --test-cmd "stewardkit simplify-proof . --save-baseline-tests --test-cmd 'go test ./...'" && git add .env`,
+			},
+		}), opts)
+		if err != nil || decNestedSib.Decision != GuardDecisionAllow {
+			t.Errorf("trailing sibling after nested --test-cmd = (%+v, %v), want allow", decNestedSib, err)
+		}
+
+		// 2. W5B-R3-3: baseCache memoization keeps repeated huge repo args strictly linear.
+		repeatGitAdds := strings.Repeat("git add safe.txt; ", 255)
+		for _, tc := range []struct {
+			name    string
+			repoArg string
+		}{
+			{"10000x pkg/.. repo arg", strings.Repeat("pkg/../", 10000)},
+			{"32768x a/ repo arg", strings.Repeat("a/", 32768)},
+		} {
+			startMemo := time.Now()
+			decMemo, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{
+					"command": fmt.Sprintf(`stewardkit simplify-proof %s --save-baseline-tests --test-cmd "bash -c '%s'"`, tc.repoArg, repeatGitAdds),
+				},
+			}), opts)
+			elapsed := time.Since(startMemo)
+			if err != nil {
+				t.Fatalf("%s: unexpected error: %v", tc.name, err)
+			}
+			if decMemo.Decision != GuardDecisionAllow && decMemo.Rule != "shell_parse_limit" {
+				t.Errorf("%s: unexpected decision (%s, %s: %s)", tc.name, decMemo.Decision, decMemo.Rule, decMemo.Reason)
+			}
+			if elapsed > guardLinearBudget {
+				t.Errorf("%s took %s (expected <= %v)", tc.name, elapsed, guardLinearBudget)
+			}
+		}
+
+		// 3. W5B-R3-3: 256 chained stewardkit write commands with distinct 64 KiB paths fail closed
+		//    under cumulative guardPathBudget and CANNOT be bypassed by allow-once --action all.
+		if _, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+			Action:  sweepreceipt.AllowActionAll,
+			Reason:  "must not bypass cumulative path budget",
+			HomeDir: home,
+			Config:  cfg,
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce: %v", err)
+		}
+		longPrefix := strings.Repeat("d/", 32768)
+		var chained strings.Builder
+		for i := range 256 {
+			if i > 0 {
+				chained.WriteString("; ")
+			}
+			fmt.Fprintf(&chained, "stewardkit check-tests --scaffold --write --tests-doc %sf%d.md", longPrefix, i)
+		}
+		startChain := time.Now()
+		decChain, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       repo,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": chained.String()},
+		}), opts)
+		elapsedChain := time.Since(startChain)
+		if err != nil {
+			t.Fatalf("256 chained check-tests write: unexpected error: %v", err)
+		}
+		if decChain.Decision != GuardDecisionDeny || (decChain.Rule != "invalid_target_path" && decChain.Rule != "shell_parse_limit") {
+			t.Errorf("256 chained 64KiB check-tests writes = (%s, %s: %s), want deny/(invalid_target_path|shell_parse_limit) even with allow-once all", decChain.Decision, decChain.Rule, decChain.Reason)
+		}
+		if elapsedChain > guardLinearBudget {
+			t.Errorf("256 chained 64KiB check-tests writes took %s (expected <= %v)", elapsedChain, guardLinearBudget)
+		}
+
+		// 4. Gap 3A: 72 chained distinct large pkg/../ repoArgs (> 2 MiB raw before path collapse)
+		//    fail closed under guardPathBudget even with allow-once --action all.
+		hops := strings.Repeat("pkg/../", 5000)
+		var dotdotChain strings.Builder
+		for i := range 72 {
+			if i > 0 {
+				dotdotChain.WriteString("; ")
+			}
+			fmt.Fprintf(&dotdotChain, "stewardkit check-tests %sd%d --scaffold --write --tests-doc docs/tests.md", hops, i)
+		}
+		startDotDot := time.Now()
+		decDotDot, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       repo,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": dotdotChain.String()},
+		}), opts)
+		elapsedDotDot := time.Since(startDotDot)
+		if err != nil {
+			t.Fatalf("72 chained distinct pkg/../ repoArgs: unexpected error: %v", err)
+		}
+		if decDotDot.Decision != GuardDecisionDeny || (decDotDot.Rule != "invalid_target_path" && decDotDot.Rule != "shell_parse_limit") {
+			t.Errorf("72 chained distinct pkg/../ repoArgs = (%s, %s: %s), want deny/(invalid_target_path|shell_parse_limit) even with allow-once all", decDotDot.Decision, decDotDot.Rule, decDotDot.Reason)
+		}
+		if elapsedDotDot > guardLinearBudget {
+			t.Errorf("72 chained distinct pkg/../ repoArgs took %s (expected <= %v)", elapsedDotDot, guardLinearBudget)
+		}
+	})
 }
 
 func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {

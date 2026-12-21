@@ -269,15 +269,14 @@ type parsedGitCmd struct {
 }
 
 type parsedShellCmd struct {
-	bin            string
-	gitSub         string
-	gitArgs        []string
-	gitWorkDirs    []string
-	gitConfigPairs []string
-	envVars        []string
-	rawArgs        []string
-	hasTestCmdBase bool
-	testCmdRepoArg string
+	bin             string
+	gitSub          string
+	gitArgs         []string
+	gitWorkDirs     []string
+	gitConfigPairs  []string
+	envVars         []string
+	rawArgs         []string
+	testCmdRepoArgs []string
 }
 
 type requiredAllowOnce struct {
@@ -1633,8 +1632,7 @@ type shellParseState struct {
 	expandedBytes      int
 	nestedPayloadBytes int
 	posixTestCmd       bool
-	hasTestCmdBase     bool
-	testCmdRepoArg     string
+	testCmdRepoArgs    []string
 	truncated          bool
 	truncateReason     string
 }
@@ -1716,9 +1714,8 @@ func (st *shellParseState) appendCmd(pc parsedShellCmd) {
 		st.markTruncated("parsed shell command limit exceeded")
 		return
 	}
-	if st.hasTestCmdBase {
-		pc.hasTestCmdBase = true
-		pc.testCmdRepoArg = st.testCmdRepoArg
+	if len(st.testCmdRepoArgs) > 0 {
+		pc.testCmdRepoArgs = slices.Clone(st.testCmdRepoArgs)
 	}
 	st.out = append(st.out, pc)
 }
@@ -3218,7 +3215,7 @@ func expandWorkDir(dir string) string {
 	return expanded
 }
 
-func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, platform string, resolvedBytes *int) (string, bool) {
+func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, platform string, budget *guardPathBudget) (string, bool) {
 	base := effectiveCwd
 	if base == "" {
 		base = resolvedRoot
@@ -3245,12 +3242,22 @@ func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, 
 		base = fsutil.JoinPreservingRawSegments(base, relSegs)
 	}
 	if base != "" && (!win || runtime.GOOS == "windows") {
-		if !chargeResolvedPathBytes(resolvedBytes, len(base)) {
+		if budget != nil {
+			if cached, ok := budget.workDirCache[base]; ok {
+				return cached, false
+			}
+		}
+		if !budget.charge(len(base)) {
 			return "", true
 		}
+		res := base
 		if r, err := fsutil.ResolvePathStrictCycles(base); err == nil {
-			return r, false
+			res = r
 		}
+		if budget != nil {
+			budget.workDirCache[base] = res
+		}
+		return res, false
 	}
 	return base, false
 }
@@ -3700,20 +3707,15 @@ func unwrapStewardkitTestCmds(args []string, depth int, dialect shellDialect, st
 	if sub != "simplify-proof" && sub != "sweep-prep" {
 		return
 	}
-	repoArg := parsed.repoFlag
+	repoArg := strings.TrimSpace(parsed.repoFlag)
 	if repoArg == "" && len(parsed.positionals) > 1 {
-		repoArg = parsed.positionals[1]
+		repoArg = strings.TrimSpace(parsed.positionals[1])
 	}
-	prevHasBase, prevRepoArg := st.hasTestCmdBase, st.testCmdRepoArg
-	if repoArg == "" && prevHasBase {
-		repoArg = prevRepoArg
+	prevLen := len(st.testCmdRepoArgs)
+	if prevLen == 0 || repoArg != "" {
+		st.testCmdRepoArgs = append(st.testCmdRepoArgs, repoArg)
 	}
-	st.hasTestCmdBase = true
-	st.testCmdRepoArg = repoArg
-	defer func() {
-		st.hasTestCmdBase = prevHasBase
-		st.testCmdRepoArg = prevRepoArg
-	}()
+	defer func() { st.testCmdRepoArgs = st.testCmdRepoArgs[:prevLen] }()
 	for _, rawCmd := range parsed.testCmds {
 		if st.truncated {
 			return
@@ -3755,27 +3757,102 @@ func isDotGitRelPath(rel string) bool {
 	return false
 }
 
-func resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, repoArg, platform string) string {
+type guardPathResolveKey struct {
+	base string
+	arg  string
+}
+
+type guardResolvedTarget struct {
+	rel          string
+	inside       bool
+	unresolvable bool
+}
+
+type guardPathBudget struct {
+	resolvedCount int
+	resolvedBytes int
+	baseCache     map[guardPathResolveKey]string
+	workDirCache  map[string]string
+	targetCache   map[guardPathResolveKey]guardResolvedTarget
+}
+
+func newGuardPathBudget() *guardPathBudget {
+	return &guardPathBudget{
+		baseCache:    make(map[guardPathResolveKey]string),
+		workDirCache: make(map[string]string),
+		targetCache:  make(map[guardPathResolveKey]guardResolvedTarget),
+	}
+}
+
+func (b *guardPathBudget) charge(delta int) bool {
+	if b == nil {
+		return true
+	}
+	if b.resolvedCount >= maxGuardResolvedPaths || !chargeResolvedPathBytes(&b.resolvedBytes, delta) {
+		return false
+	}
+	b.resolvedCount++
+	return true
+}
+
+func expandStewardkitRepoCandidate(effectiveCwd, trimmed, platform string) (expanded, candidate string) {
+	expanded, expErr := config.ExpandUser(trimmed)
+	if expErr != nil {
+		expanded = trimmed
+	}
+	candidate = expanded
+	if effectiveCwd != "" && !filepath.IsAbs(expanded) && !fsutil.IsAnchoredPath(expanded) {
+		if isWinPlatform(platform) {
+			candidate = fsutil.JoinPreservingRaw(effectiveCwd, expanded)
+		} else {
+			candidate = fsutil.JoinPreservingRawSegments(effectiveCwd, fsutil.SplitRawSegmentsOS(expanded))
+		}
+	}
+	return expanded, candidate
+}
+
+func (b *guardPathBudget) resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, repoArg, platform string) (string, bool) {
 	trimmed := strings.TrimSpace(repoArg)
 	if trimmed == "" {
 		if resolvedRoot != "" {
-			return resolvedRoot
+			return resolvedRoot, false
 		}
-		return effectiveCwd
+		return effectiveCwd, false
 	}
-	candidate := trimmed
-	if effectiveCwd != "" && !filepath.IsAbs(trimmed) && !fsutil.IsAnchoredPath(trimmed) {
-		candidate = filepath.Join(effectiveCwd, trimmed)
+	key := guardPathResolveKey{base: effectiveCwd, arg: trimmed}
+	if b != nil {
+		if cached, ok := b.baseCache[key]; ok {
+			return cached, false
+		}
 	}
+	if !b.charge(len(effectiveCwd) + 1 + len(trimmed)) {
+		return "", true
+	}
+	expanded, candidate := expandStewardkitRepoCandidate(effectiveCwd, trimmed, platform)
+	res := candidate
 	if found, err := config.FindRepoRoot(candidate); err == nil && found != "" {
-		return found
-	}
-	if resolvedRoot != "" {
-		if _, inside, _ := resolveTargetRelativeToRepo(resolvedRoot, effectiveCwd, trimmed, platform); inside {
-			return resolvedRoot
+		res = found
+	} else if resolvedRoot != "" {
+		if _, inside, unres := resolveTargetRelativeToRepo(resolvedRoot, effectiveCwd, expanded, platform); inside && !unres {
+			res = resolvedRoot
 		}
 	}
-	return candidate
+	if b != nil {
+		b.baseCache[key] = res
+	}
+	return res, false
+}
+
+func (b *guardPathBudget) resolveTestCmdBaseDir(resolvedRoot, effectiveCwd string, repoArgs []string, platform string) (string, bool) {
+	cur := effectiveCwd
+	for _, arg := range repoArgs {
+		next, exceeded := b.resolveStewardkitBaseDir(resolvedRoot, cur, arg, platform)
+		if exceeded {
+			return "", true
+		}
+		cur = next
+	}
+	return cur, false
 }
 
 func isSubagentsActive(cfg *config.Config, opts GuardOptions) bool {
@@ -3833,7 +3910,7 @@ func checkSingleGitAddPath(
 	rawPath, gitBase, resolvedRoot, platform string,
 	matcher *gitutil.BlockedGlobMatcher,
 	seen map[gitAddResolveKey]bool,
-	resolvedBytes *int,
+	budget *guardPathBudget,
 ) (blockedPath string, limitExceeded bool) {
 	stripped, anchoredToRoot := stripGitPathspecMagic(rawPath)
 	if stripped == "" {
@@ -3850,7 +3927,7 @@ func checkSingleGitAddPath(
 	if seen[key] {
 		return "", false
 	}
-	if len(seen) >= maxGuardResolvedPaths || !chargeResolvedPathBytes(resolvedBytes, len(targetBase)+1+len(stripped)) {
+	if !budget.charge(len(targetBase) + 1 + len(stripped)) {
 		return "", true
 	}
 	seen[key] = true
@@ -3873,18 +3950,22 @@ func collectBlockedGitAddPaths(
 	resolvedRoot, effectiveCwd, platform string,
 	matcher *gitutil.BlockedGlobMatcher,
 	seen map[gitAddResolveKey]bool,
-	resolvedBytes *int,
+	budget *guardPathBudget,
 ) (blocked []string, limitExceeded bool) {
 	startBase := effectiveCwd
-	if sc.hasTestCmdBase {
-		startBase = resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, sc.testCmdRepoArg, platform)
+	if len(sc.testCmdRepoArgs) > 0 {
+		var exceeded bool
+		startBase, exceeded = budget.resolveTestCmdBaseDir(resolvedRoot, effectiveCwd, sc.testCmdRepoArgs, platform)
+		if exceeded {
+			return nil, true
+		}
 	}
-	gitBase, baseExceeded := resolveGitAddBaseDir(resolvedRoot, startBase, sc.gitWorkDirs, platform, resolvedBytes)
+	gitBase, baseExceeded := resolveGitAddBaseDir(resolvedRoot, startBase, sc.gitWorkDirs, platform, budget)
 	if baseExceeded {
 		return nil, true
 	}
 	for _, rawPath := range extractGitAddPaths(sc.gitSub, sc.gitArgs) {
-		blockedPath, exceeded := checkSingleGitAddPath(rawPath, gitBase, resolvedRoot, platform, matcher, seen, resolvedBytes)
+		blockedPath, exceeded := checkSingleGitAddPath(rawPath, gitBase, resolvedRoot, platform, matcher, seen, budget)
 		if exceeded {
 			return blocked, true
 		}
@@ -3900,18 +3981,18 @@ func checkPreToolUseBlockedStagedGlobs(
 	resolvedRoot, effectiveCwd string,
 	cfg *config.Config,
 	event, platform string,
+	budget *guardPathBudget,
 ) *GuardDecision {
 	if len(cfg.Git.BlockedStagedGlobs) == 0 {
 		return nil
 	}
 	matcher := gitutil.CompileBlockedStagedGlobs(cfg.Git.BlockedStagedGlobs)
 	seen := make(map[gitAddResolveKey]bool)
-	resolvedBytes := 0
 	for _, sc := range shellCmds {
 		if sc.bin != "git" || !isGitAddSubcommand(sc.gitSub) {
 			continue
 		}
-		blocked, exceeded := collectBlockedGitAddPaths(sc, resolvedRoot, effectiveCwd, platform, matcher, seen, &resolvedBytes)
+		blocked, exceeded := collectBlockedGitAddPaths(sc, resolvedRoot, effectiveCwd, platform, matcher, seen, budget)
 		if len(blocked) > 0 {
 			slices.Sort(blocked)
 			return denyGuardDecision(
@@ -3938,6 +4019,7 @@ func checkPreToolUseShellHardBans(
 	resolvedRoot, effectiveCwd string,
 	cfg *config.Config,
 	event, platform string,
+	budget *guardPathBudget,
 ) *GuardDecision {
 	// Rule 1 (force_push — ALL sessions): block any force-push command.
 	for _, sc := range shellCmds {
@@ -3959,7 +4041,7 @@ func checkPreToolUseShellHardBans(
 	}
 
 	// Rule 3 (blocked_staged_globs — ALL sessions): block `git add` on blocked globs.
-	return checkPreToolUseBlockedStagedGlobs(shellCmds, resolvedRoot, effectiveCwd, cfg, event, platform)
+	return checkPreToolUseBlockedStagedGlobs(shellCmds, resolvedRoot, effectiveCwd, cfg, event, platform, budget)
 }
 
 func checkPreToolUseFreeze(
@@ -4052,22 +4134,63 @@ func collectRequiredAllowOnceActions(
 func resolvePreToolUseFileTargets(
 	targets []string,
 	resolvedRoot, effectiveCwd, platform string,
+	budget *guardPathBudget,
 ) (insideRepoPaths, unresolvableTargets []string, limitExceeded bool) {
-	resolvedBytes := 0
-	for i, rawTarget := range targets {
-		if i >= maxGuardResolvedPaths || !chargeResolvedPathBytes(&resolvedBytes, len(effectiveCwd)+1+len(rawTarget)) {
-			limitExceeded = true
-			break
+	if budget == nil {
+		budget = newGuardPathBudget()
+	}
+	for _, rawTarget := range targets {
+		key := guardPathResolveKey{base: effectiveCwd, arg: rawTarget}
+		cached, ok := budget.targetCache[key]
+		if !ok {
+			if !budget.charge(len(effectiveCwd) + 1 + len(rawTarget)) {
+				limitExceeded = true
+				break
+			}
+			rel, inside, unresolvable := resolveTargetRelativeToRepo(resolvedRoot, effectiveCwd, rawTarget, platform)
+			cached = guardResolvedTarget{rel: rel, inside: inside, unresolvable: unresolvable}
+			budget.targetCache[key] = cached
 		}
-		rel, inside, unresolvable := resolveTargetRelativeToRepo(resolvedRoot, effectiveCwd, rawTarget, platform)
-		if inside {
-			insideRepoPaths = append(insideRepoPaths, rel)
+		if cached.inside {
+			insideRepoPaths = append(insideRepoPaths, cached.rel)
 		}
-		if unresolvable {
+		if cached.unresolvable {
 			unresolvableTargets = append(unresolvableTargets, prescreens.RedactSecretsInText(rawTarget))
 		}
 	}
 	return insideRepoPaths, unresolvableTargets, limitExceeded
+}
+
+func resolveStewardkitWriteTargets(
+	sc parsedShellCmd,
+	writeTargets []string,
+	repoArg, resolvedRoot, effectiveCwd, platform string,
+	budget *guardPathBudget,
+) (insidePaths, unresPaths []string, dotGitHit, limitExceeded bool) {
+	cmdCwd := effectiveCwd
+	if len(sc.testCmdRepoArgs) > 0 {
+		var testLim bool
+		cmdCwd, testLim = budget.resolveTestCmdBaseDir(resolvedRoot, effectiveCwd, sc.testCmdRepoArgs, platform)
+		if testLim {
+			return nil, nil, false, true
+		}
+	}
+	baseDir := cmdCwd
+	if repoArg != "" || len(sc.testCmdRepoArgs) == 0 {
+		var baseLim bool
+		baseDir, baseLim = budget.resolveStewardkitBaseDir(resolvedRoot, cmdCwd, repoArg, platform)
+		if baseLim {
+			return nil, nil, false, true
+		}
+	}
+	resolvedWritePaths, unresWrite, writeLim := resolvePreToolUseFileTargets(writeTargets, resolvedRoot, baseDir, platform, budget)
+	for _, rel := range resolvedWritePaths {
+		if isDotGitRelPath(rel) {
+			return nil, unresWrite, true, writeLim
+		}
+		insidePaths = append(insidePaths, rel)
+	}
+	return insidePaths, unresWrite, false, writeLim
 }
 
 func evaluatePreToolUse(
@@ -4092,6 +4215,7 @@ func evaluatePreToolUse(
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
 
+	budget := newGuardPathBudget()
 	var insideRepoPaths []string
 	var unresolvableTargets []string
 	var targetLimitExceeded bool
@@ -4101,6 +4225,7 @@ func evaluatePreToolUse(
 			resolvedRoot,
 			effectiveCwd,
 			opts.Platform,
+			budget,
 		)
 	}
 
@@ -4117,7 +4242,7 @@ func evaluatePreToolUse(
 		}
 	}
 
-	if dec := checkPreToolUseShellHardBans(shellCmds, resolvedRoot, effectiveCwd, cfg, event, opts.Platform); dec != nil {
+	if dec := checkPreToolUseShellHardBans(shellCmds, resolvedRoot, effectiveCwd, cfg, event, opts.Platform, budget); dec != nil {
 		return dec, nil
 	}
 
@@ -4135,21 +4260,16 @@ func evaluatePreToolUse(
 			}
 			if repoWr {
 				hasRepoWriteCmd = true
-				cmdCwd := effectiveCwd
-				if sc.hasTestCmdBase {
-					cmdCwd = resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, sc.testCmdRepoArg, opts.Platform)
-				}
-				baseDir := resolveStewardkitBaseDir(resolvedRoot, cmdCwd, repoArg, opts.Platform)
-				resolvedWritePaths, unresWrite, writeLim := resolvePreToolUseFileTargets(writeTargets, resolvedRoot, baseDir, opts.Platform)
-				if writeLim {
-					targetLimitExceeded = true
-				}
-				unresolvableTargets = append(unresolvableTargets, unresWrite...)
-				for _, rel := range resolvedWritePaths {
-					if isDotGitRelPath(rel) {
+				if !targetLimitExceeded {
+					swInside, swUnres, dotGit, swLim := resolveStewardkitWriteTargets(sc, writeTargets, repoArg, resolvedRoot, effectiveCwd, opts.Platform, budget)
+					if dotGit {
 						return denyGuardDecision(cfg.Mode, event, "git_hook_bypass", "modifying .git/ files via stewardkit write command is forbidden"), nil
 					}
-					insideRepoPaths = append(insideRepoPaths, rel)
+					if swLim {
+						targetLimitExceeded = true
+					}
+					unresolvableTargets = append(unresolvableTargets, swUnres...)
+					insideRepoPaths = append(insideRepoPaths, swInside...)
 				}
 			}
 		}

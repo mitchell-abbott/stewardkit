@@ -657,7 +657,32 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 			t.Errorf("pinned workflow should skip /releases/latest curl calls")
 		}
 		if gotPin := ExtractPinnedVersionFromWorkflow(ciText); gotPin != curWant {
-			t.Errorf("ExtractPinnedVersionFromWorkflow = %q, want %q", gotPin, curWant)
+			t.Errorf("ExtractPinnedVersionFromWorkflow(LF CI) = %q, want %q", gotPin, curWant)
+		}
+		if gotPin := ExtractPinnedVersionFromWorkflow(strings.ReplaceAll(ciText, "\n", "\r\n")); gotPin != curWant {
+			t.Errorf("ExtractPinnedVersionFromWorkflow(CRLF CI) = %q, want %q", gotPin, curWant)
+		}
+		nitsRaw, err := os.ReadFile(filepath.Join(pinRepo, filepath.FromSlash(SyncNitsWorkflowRel)))
+		if err != nil {
+			t.Fatalf("read generated sync-nits workflow: %v", err)
+		}
+		nitsText := string(nitsRaw)
+		if gotPin := ExtractPinnedVersionFromWorkflow(nitsText); gotPin != curWant {
+			t.Errorf("ExtractPinnedVersionFromWorkflow(LF sync-nits) = %q, want %q", gotPin, curWant)
+		}
+		if gotPin := ExtractPinnedVersionFromWorkflow(strings.ReplaceAll(nitsText, "\n", "\r\n")); gotPin != curWant {
+			t.Errorf("ExtractPinnedVersionFromWorkflow(CRLF sync-nits) = %q, want %q", gotPin, curWant)
+		}
+		for _, negative := range []string{
+			"",
+			"TAG=\"${STEWARDKIT_VERSION:-latest}\"\r\n",
+			"TAG=\"${STEWARDKIT_VERSION:-v01.2.3}\"\r\n",
+			"TAG=\"${STEWARDKIT_VERSION:-1.2.3}\"\n",
+			"TAG=\"${STEWARDKIT_VERSION:-v1.2.3}\" # trailing comment\r\n",
+		} {
+			if gotPin := ExtractPinnedVersionFromWorkflow(negative); gotPin != "" {
+				t.Errorf("ExtractPinnedVersionFromWorkflow(%q) = %q, want empty", negative, gotPin)
+			}
 		}
 
 		// --check auto-includes existing sync-nits workflow and returns OK=true when up to date.
