@@ -146,7 +146,7 @@ func resolveWorkflowGitToplevel(ctx context.Context, root string) (gitToplevel, 
 	if relSub != "." {
 		repoSubpath = filepath.ToSlash(relSub)
 	}
-	caseInsensitive = checkbar.IsGitIgnorecase(ctx, gitToplevel)
+	caseInsensitive = gitutil.IsGitIgnorecase(ctx, gitToplevel)
 	return gitToplevel, repoSubpath, caseInsensitive, nil
 }
 
@@ -184,16 +184,6 @@ func resolveHeadCommitSHA(ctx context.Context, gitToplevel, errPrefix string) (s
 		}
 	}
 	return headSHA, nil
-}
-
-func gitScopeForSubpath(repoSubpath string, caseInsensitive bool) string {
-	if repoSubpath == "" {
-		return "."
-	}
-	if caseInsensitive {
-		return ":(icase,literal)" + repoSubpath
-	}
-	return ":(literal)" + repoSubpath
 }
 
 func gitRemoteExists(ctx context.Context, gitToplevel, remote string) bool {
@@ -371,7 +361,7 @@ func collectStartBranchChecks(
 	baseSHA, baseCheck = checkStartBaseRef(wf.ctx, wf.gitToplevel, baseRef)
 	checkList = append(checkList, nameCheck, baseCheck)
 
-	scope := gitScopeForSubpath(wf.repoSubpath, wf.caseInsensitive)
+	scope := gitutil.FormatSubpathScope(wf.repoSubpath, wf.caseInsensitive)
 	statusOut, statusErr := checkbar.RunPorcelainStatusZ(wf.ctx, wf.gitToplevel, scope, "normal")
 	if statusErr != nil {
 		return "", "", nil, &DeliveryError{Msg: statusErr.Error(), Err: statusErr}

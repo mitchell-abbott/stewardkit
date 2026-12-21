@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -1503,31 +1502,6 @@ func PartitionDiffNameStatusZ(
 	return p.Results()
 }
 
-func isGitIgnorecase(ctx context.Context, gitToplevel string) bool {
-	res, err := gitutil.RunGit(ctx, gitToplevel, "config", "--bool", "--get", "core.ignorecase")
-	if err != nil {
-		return runtime.GOOS == "windows"
-	}
-	switch strings.ToLower(strings.TrimSpace(res.Stdout)) {
-	case "true":
-		return true
-	case "false":
-		return false
-	default:
-		return runtime.GOOS == "windows"
-	}
-}
-
-func gitSubpathScope(repoSubpath string, caseInsensitive bool) string {
-	if repoSubpath == "" {
-		return "."
-	}
-	if caseInsensitive {
-		return ":(icase,literal)" + repoSubpath
-	}
-	return ":(literal)" + repoSubpath
-}
-
 func extractNonExemptDiffPathsZ(
 	raw string,
 	repoSubpath string,
@@ -1656,8 +1630,8 @@ func MatchSkillsFromDiff(
 	if relSub != "." {
 		repoSubpath = filepath.ToSlash(relSub)
 	}
-	caseInsensitive := isGitIgnorecase(ctx, gitToplevel)
-	scope := gitSubpathScope(repoSubpath, caseInsensitive)
+	caseInsensitive := gitutil.IsGitIgnorecase(ctx, gitToplevel)
+	scope := gitutil.FormatSubpathScope(repoSubpath, caseInsensitive)
 
 	effectiveBase := cfg.Git.DefaultBranch
 	if opts.BaseRef != nil {
@@ -1932,8 +1906,8 @@ func CollectTailorChangedFiles(
 	if relSub != "." {
 		repoSubpath = filepath.ToSlash(relSub)
 	}
-	caseInsensitive := isGitIgnorecase(ctx, gitToplevel)
-	scope := gitSubpathScope(repoSubpath, caseInsensitive)
+	caseInsensitive := gitutil.IsGitIgnorecase(ctx, gitToplevel)
+	scope := gitutil.FormatSubpathScope(repoSubpath, caseInsensitive)
 
 	var exemptPatterns []string
 	if cfg != nil {

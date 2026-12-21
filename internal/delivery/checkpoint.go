@@ -113,16 +113,6 @@ func checkCheckpointCommitMessage(msg string) checks.CheckResult {
 	return checks.CheckResult{Name: "commit_message", Status: checks.StatusPass, Detail: "commit message valid"}
 }
 
-func formatLiteralPathspec(gitPOSIX string, caseInsensitive bool) string {
-	if gitPOSIX == "." {
-		return "."
-	}
-	if caseInsensitive {
-		return ":(icase,literal)" + gitPOSIX
-	}
-	return ":(literal)" + gitPOSIX
-}
-
 func normalizeCheckpointPaths(root, repoSubpath string, rawPaths []string, caseInsensitive bool) ([]string, error) {
 	seen := make(map[string]bool, len(rawPaths))
 	specs := make([]string, 0, len(rawPaths))
@@ -153,7 +143,7 @@ func normalizeCheckpointPaths(root, repoSubpath string, rawPaths []string, caseI
 				gitPOSIX = repoSubpath + "/" + gitPOSIX
 			}
 		}
-		spec := formatLiteralPathspec(gitPOSIX, caseInsensitive)
+		spec := gitutil.FormatSubpathScope(gitPOSIX, caseInsensitive)
 		if !seen[spec] {
 			seen[spec] = true
 			specs = append(specs, spec)

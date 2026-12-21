@@ -1210,19 +1210,7 @@ func (m protectedPathMatcher) matches(relPath string) bool {
 // gitToplevel, falling back to runtime.GOOS == "windows" when unset or
 // unreadable.
 func IsGitIgnorecase(ctx context.Context, gitToplevel string) bool {
-	res, err := gitutil.RunGit(ctx, gitToplevel, "config", "--bool", "--get", "core.ignorecase")
-	if err != nil {
-		return runtime.GOOS == "windows"
-	}
-	val := strings.ToLower(strings.TrimSpace(res.Stdout))
-	switch val {
-	case "true":
-		return true
-	case "false":
-		return false
-	default:
-		return runtime.GOOS == "windows"
-	}
+	return gitutil.IsGitIgnorecase(ctx, gitToplevel)
 }
 
 // RunPorcelainStatusZ runs `git -c core.quotepath=false status --porcelain -z`
@@ -1423,6 +1411,7 @@ type gitContextCache struct {
 	stagedIndexOIDs        map[string]stagedIndexEntry
 	stagedIndexQueried     map[string]bool
 	stagedIndexLower       map[string][]string
+	stagedIndexLowerSeen   map[string]bool
 	stagedBlobs            map[string]cachedGitBlob
 }
 
@@ -1529,15 +1518,7 @@ func resolveGitCheckContext(
 	}
 
 	caseInsensitive := IsGitIgnorecase(ctx, gitToplevel)
-
-	scope := "."
-	if repoSubpath != "" {
-		if caseInsensitive {
-			scope = ":(icase,literal)" + repoSubpath
-		} else {
-			scope = ":(literal)" + repoSubpath
-		}
-	}
+	scope := gitutil.FormatSubpathScope(repoSubpath, caseInsensitive)
 
 	rawBase := cfg.Git.DefaultBranch
 	if explicitBaseRef != nil {
@@ -4170,16 +4151,12 @@ func chunkLiteralPathspecs(dir string, baseArgs, gitPaths []string, caseInsensit
 	if len(gitPaths) == 0 {
 		return nil
 	}
-	prefix := ":(literal)"
-	if caseInsensitive {
-		prefix = ":(icase,literal)"
-	}
 	baseUsed := estimateCmdBytes(dir, baseArgs)
 	var batches [][]string
 	var cur []string
 	used := baseUsed
 	for _, p := range gitPaths {
-		spec := prefix + p
+		spec := gitutil.FormatLiteralPathspec(p, caseInsensitive)
 		cost := len(spec) + 4
 		if len(cur) > 0 && used+cost > budgetBytes {
 			batches = append(batches, cur)
@@ -4771,14 +4748,7 @@ func collectResolvedGitChangedPaths(
 		}
 	}
 
-	scope := "."
-	if gitIn.RepoSubpath != "" {
-		if gitIn.CaseInsensitive {
-			scope = ":(icase,literal)" + gitIn.RepoSubpath
-		} else {
-			scope = ":(literal)" + gitIn.RepoSubpath
-		}
-	}
+	scope := gitutil.FormatSubpathScope(gitIn.RepoSubpath, gitIn.CaseInsensitive)
 	statusOut, statusErr := RunPorcelainStatusZ(ctx, resolvedTop, scope, "all")
 	if statusErr != nil {
 		return nil, statusErr
@@ -4858,14 +4828,7 @@ func CheckFoldedGitBarGatesWithResolvedGit(
 			if topErr != nil {
 				return nil, topErr
 			}
-			scope := "."
-			if gitIn.RepoSubpath != "" {
-				if gitIn.CaseInsensitive {
-					scope = ":(icase,literal)" + gitIn.RepoSubpath
-				} else {
-					scope = ":(literal)" + gitIn.RepoSubpath
-				}
-			}
+			scope := gitutil.FormatSubpathScope(gitIn.RepoSubpath, gitIn.CaseInsensitive)
 			statusOut, statusErr := RunPorcelainStatusZ(ctx, top, scope, "all")
 			if statusErr != nil {
 				return nil, statusErr

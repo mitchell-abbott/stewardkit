@@ -933,21 +933,17 @@ func containmentRelativePath(root, target, platform string) (string, bool) {
 	return strings.Join(tSegs[len(rSegs):], "/"), true
 }
 
-// resolveTargetRelativeToRepo maps rawTarget against baseDir (falling back to
-// resolvedRoot) without spawning subprocesses, returning (repoRel, insideRepo,
-// unresolvable). Fails closed as insideRepo=true, unresolvable=true whenever a
-// target contains NUL bytes, symlink cycles, or cannot be proven outside root.
-func resolveTargetRelativeToRepo(resolvedRoot, baseDir, rawTarget, platform string) (rel string, inside bool, unresolvable bool) {
+func resolveTargetNormalizedPath(resolvedRoot, baseDir, rawTarget, platform string) (resolvedTarget, rel string, inside, unresolvable bool) {
 	trimmed := strings.TrimSpace(rawTarget)
 	if trimmed == "" || resolvedRoot == "" {
-		return "", false, false
+		return "", "", false, false
 	}
 	if strings.ContainsRune(trimmed, 0) {
-		return "", true, true
+		return "", "", true, true
 	}
 	expanded, err := config.ExpandUser(trimmed)
 	if err != nil || strings.ContainsRune(expanded, 0) {
-		return "", true, true
+		return "", "", true, true
 	}
 
 	base := baseDir
@@ -971,13 +967,13 @@ func resolveTargetRelativeToRepo(resolvedRoot, baseDir, rawTarget, platform stri
 			} else if runtime.GOOS == "windows" {
 				absCand, absErr := filepath.Abs(expanded)
 				if absErr != nil {
-					return "", true, true
+					return "", "", true, true
 				}
 				candidate = absCand
 			} else if strings.EqualFold(candVol, rootVol) {
-				return "", true, true
+				return "", "", true, true
 			} else {
-				return "", false, false
+				return "", "", false, false
 			}
 		case (strings.HasPrefix(expanded, "/") || strings.HasPrefix(expanded, `\`)) &&
 			!strings.HasPrefix(expanded, `\\`) && !strings.HasPrefix(expanded, "//"):
@@ -993,7 +989,7 @@ func resolveTargetRelativeToRepo(resolvedRoot, baseDir, rawTarget, platform stri
 
 		if runtime.GOOS != "windows" {
 			relPath, in := containmentRelativePath(resolvedRoot, candidate, platform)
-			return relPath, in, false
+			return candidate, relPath, in, false
 		}
 	} else {
 		if !filepath.IsAbs(expanded) {
@@ -1003,13 +999,22 @@ func resolveTargetRelativeToRepo(resolvedRoot, baseDir, rawTarget, platform stri
 		}
 	}
 
-	resolvedTarget, resolveErr := fsutil.ResolvePathStrictCycles(candidate)
+	resolved, resolveErr := fsutil.ResolvePathStrictCycles(candidate)
 	if resolveErr != nil {
 		lexRel, _ := containmentRelativePath(resolvedRoot, candidate, platform)
-		return lexRel, true, true
+		return "", lexRel, true, true
 	}
-	relPath, in := containmentRelativePath(resolvedRoot, resolvedTarget, platform)
-	return relPath, in, false
+	relPath, in := containmentRelativePath(resolvedRoot, resolved, platform)
+	return resolved, relPath, in, false
+}
+
+// resolveTargetRelativeToRepo maps rawTarget against baseDir (falling back to
+// resolvedRoot) without spawning subprocesses, returning (repoRel, insideRepo,
+// unresolvable). Fails closed as insideRepo=true, unresolvable=true whenever a
+// target contains NUL bytes, symlink cycles, or cannot be proven outside root.
+func resolveTargetRelativeToRepo(resolvedRoot, baseDir, rawTarget, platform string) (rel string, inside bool, unresolvable bool) {
+	_, rel, inside, unresolvable = resolveTargetNormalizedPath(resolvedRoot, baseDir, rawTarget, platform)
+	return rel, inside, unresolvable
 }
 
 func isAllASCIIDigits(s string) bool {
@@ -1876,9 +1881,20 @@ func extractDeclClauseArgs(args []*syntax.Assign, st *shellParseState) []string 
 	return out
 }
 
+var stewardkitPathEnvKeys = []string{
+	"HOME",
+	"USERPROFILE",
+	"HERMES_HOME",
+	"XDG_CONFIG_HOME",
+	"XDG_STATE_HOME",
+	"XDG_CACHE_HOME",
+	"APPDATA",
+	"LOCALAPPDATA",
+}
+
 func isStewardkitPathEnvKey(name string) bool {
 	switch strings.ToUpper(name) {
-	case "HOME", "HERMES_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME":
+	case "HOME", "USERPROFILE", "HERMES_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA":
 		return true
 	default:
 		return false
@@ -4007,8 +4023,6 @@ type parsedStewardkitCmd struct {
 	user         bool
 	noWrite      bool
 	uninstall    bool
-	freeze       bool
-	unfreeze     bool
 	testsDoc     string
 	repoFlag     string
 	outFlag      string
@@ -4073,10 +4087,6 @@ func applyStewardkitBoolFlag(res *parsedStewardkitCmd, name string, val bool) bo
 		res.noWrite = val
 	case "--uninstall":
 		res.uninstall = val
-	case "--freeze":
-		res.freeze = val
-	case "--unfreeze":
-		res.unfreeze = val
 	default:
 		return false
 	}
@@ -4163,6 +4173,7 @@ type stewardkitClassification struct {
 
 type stewardkitEvalCtx struct {
 	cfg     *config.Config
+	envHome string
 	effHome string
 	effEnv  map[string]string
 }
@@ -4188,8 +4199,8 @@ func applyStewardkitPathEnvList(vals []string, dst map[string]string) {
 }
 
 func buildStewardkitEvalCtx(sc parsedShellCmd, parsed parsedStewardkitCmd, cfg *config.Config, opts GuardOptions, ambient map[string]string) stewardkitEvalCtx {
-	effEnv := make(map[string]string, len(ambient)+len(sc.envVars)+5)
-	for _, k := range []string{"HOME", "HERMES_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"} {
+	effEnv := make(map[string]string, len(ambient)+len(sc.envVars)+len(stewardkitPathEnvKeys))
+	for _, k := range stewardkitPathEnvKeys {
 		if v := strings.TrimSpace(lookupEnv(opts.Env, k)); v != "" {
 			effEnv[k] = v
 		}
@@ -4199,14 +4210,19 @@ func buildStewardkitEvalCtx(sc parsedShellCmd, parsed parsedStewardkitCmd, cfg *
 	}
 	applyStewardkitPathEnvList(sc.envVars, effEnv)
 
-	effHome := strings.TrimSpace(parsed.homeFlag)
-	if effHome == "" {
-		effHome = strings.TrimSpace(effEnv["HOME"])
+	envHome := strings.TrimSpace(effEnv["HOME"])
+	if envHome == "" {
+		envHome = strings.TrimSpace(effEnv["USERPROFILE"])
 	}
-	if effHome == "" {
-		effHome = strings.TrimSpace(opts.HomeDir)
+	if envHome == "" {
+		envHome = strings.TrimSpace(opts.HomeDir)
 	}
-	return stewardkitEvalCtx{cfg: cfg, effHome: effHome, effEnv: effEnv}
+
+	effHome := envHome
+	if rawHome := strings.TrimSpace(parsed.homeFlag); rawHome != "" {
+		effHome, _ = expandStewardkitTildePath(rawHome, envHome)
+	}
+	return stewardkitEvalCtx{cfg: cfg, envHome: envHome, effHome: effHome, effEnv: effEnv}
 }
 
 func expandStewardkitTildePath(rawPath, effHome string) (expanded string, usedTilde bool) {
@@ -4226,24 +4242,42 @@ func expandStewardkitTildePath(rawPath, effHome string) (expanded string, usedTi
 	return trimmed, false
 }
 
+var externalStateEnvKeys = []string{"XDG_STATE_HOME", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"}
+
 func appendExternalStateTargets(cls *stewardkitClassification, ectx stewardkitEvalCtx, includeCache bool) {
 	if ectx.effHome != "" {
 		cls.conditionalTargets = append(cls.conditionalTargets, ectx.effHome)
 		cls.useCwdForCond = true
 	}
-	for _, key := range []string{"XDG_STATE_HOME", "XDG_CONFIG_HOME"} {
+	if up := strings.TrimSpace(ectx.effEnv["USERPROFILE"]); up != "" && up != ectx.effHome {
+		exp, _ := expandStewardkitTildePath(up, ectx.envHome)
+		cls.conditionalTargets = append(cls.conditionalTargets, exp)
+		cls.useCwdForCond = true
+	}
+	for _, key := range externalStateEnvKeys {
 		if raw := strings.TrimSpace(ectx.effEnv[key]); raw != "" {
-			exp, _ := expandStewardkitTildePath(raw, ectx.effHome)
+			exp, _ := expandStewardkitTildePath(raw, ectx.envHome)
 			cls.conditionalTargets = append(cls.conditionalTargets, exp)
 			cls.useCwdForCond = true
 		}
 	}
 	if includeCache {
 		if raw := strings.TrimSpace(ectx.effEnv["XDG_CACHE_HOME"]); raw != "" {
-			exp, _ := expandStewardkitTildePath(raw, ectx.effHome)
+			exp, _ := expandStewardkitTildePath(raw, ectx.envHome)
 			cls.conditionalTargets = append(cls.conditionalTargets, exp)
 			cls.useCwdForCond = true
 		}
+	}
+}
+
+func appendHermesHomeTargets(cls *stewardkitClassification, ectx stewardkitEvalCtx, subRel string) {
+	if rawHermes := strings.TrimSpace(ectx.effEnv["HERMES_HOME"]); rawHermes != "" {
+		hermesDir, _ := expandStewardkitTildePath(rawHermes, ectx.effHome)
+		cls.conditionalTargets = append(cls.conditionalTargets, hermesDir)
+		if subRel != "" {
+			cls.conditionalTargets = append(cls.conditionalTargets, fsutil.JoinPreservingRaw(hermesDir, subRel))
+		}
+		cls.useCwdForCond = true
 	}
 }
 
@@ -4292,6 +4326,13 @@ func stewardkitPositionalRepo(parsed parsedStewardkitCmd, posIdx int) string {
 	return ""
 }
 
+func (e stewardkitEvalCtx) tildeHome() string {
+	if e.envHome != "" {
+		return e.envHome
+	}
+	return e.effHome
+}
+
 func classifyStewardkitSkillsCache(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
 	if len(parsed.positionals) < 3 {
 		return stewardkitClassification{}
@@ -4302,7 +4343,7 @@ func classifyStewardkitSkillsCache(parsed parsedStewardkitCmd, ectx stewardkitEv
 	}
 	var cls stewardkitClassification
 	if cd := strings.TrimSpace(parsed.cacheDirFlag); cd != "" {
-		exp, _ := expandStewardkitTildePath(cd, ectx.effHome)
+		exp, _ := expandStewardkitTildePath(cd, ectx.tildeHome())
 		cls.conditionalTargets = append(cls.conditionalTargets, exp)
 		cls.useCwdForCond = true
 	}
@@ -4317,7 +4358,7 @@ func classifyStewardkitSkills(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx
 	switch strings.ToLower(parsed.positionals[1]) {
 	case "tailor-brief":
 		if out := strings.TrimSpace(parsed.outFlag); out != "" {
-			exp, _ := expandStewardkitTildePath(out, ectx.effHome)
+			exp, _ := expandStewardkitTildePath(out, ectx.tildeHome())
 			return stewardkitClassification{conditionalTargets: []string{exp}, useCwdForCond: true}
 		}
 	case "sync-metadata":
@@ -4330,11 +4371,24 @@ func classifyStewardkitSkills(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx
 			cls.repoArg = parsed.repoFlag
 		}
 		appendExternalStateTargets(&cls, ectx, false)
+		if to != "repo" {
+			appendHermesHomeTargets(&cls, ectx, "skills")
+		}
 		return cls
 	case "cache":
 		return classifyStewardkitSkillsCache(parsed, ectx)
 	}
 	return stewardkitClassification{}
+}
+
+func appendUserHarnessHomeTargets(cls *stewardkitClassification, baseHome, userRel string) {
+	if baseHome == "" {
+		return
+	}
+	cls.conditionalTargets = append(cls.conditionalTargets, baseHome)
+	if userRel != "" {
+		cls.conditionalTargets = append(cls.conditionalTargets, fsutil.JoinPreservingRaw(baseHome, userRel))
+	}
 }
 
 func classifyStewardkitHarnessInstallUser(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
@@ -4353,16 +4407,20 @@ func classifyStewardkitHarnessInstallUser(parsed parsedStewardkitCmd, ectx stewa
 		harnessID = "claude"
 	}
 	if harnessID == "hermes" {
-		if rawHermes := strings.TrimSpace(ectx.effEnv["HERMES_HOME"]); rawHermes != "" {
-			hermesDir, _ := expandStewardkitTildePath(rawHermes, ectx.effHome)
-			cls.conditionalTargets = append(cls.conditionalTargets, hermesDir, fsutil.JoinPreservingRaw(hermesDir, "config.yaml"))
-		}
+		appendHermesHomeTargets(&cls, ectx, "config.yaml")
 	}
-	if ectx.effHome != "" {
-		cls.conditionalTargets = append(cls.conditionalTargets, ectx.effHome)
-		if capEntry, ok := LookupHarnessHookCapability(harnessID); ok && capEntry.UserPathRel != "" {
-			cls.conditionalTargets = append(cls.conditionalTargets, fsutil.JoinPreservingRaw(ectx.effHome, capEntry.UserPathRel))
-		}
+	userRel := ""
+	if capEntry, ok := LookupHarnessHookCapability(harnessID); ok {
+		userRel = capEntry.UserPathRel
+	}
+	appendUserHarnessHomeTargets(&cls, ectx.effHome, userRel)
+	if up := strings.TrimSpace(ectx.effEnv["USERPROFILE"]); up != "" && up != ectx.effHome {
+		expUp, _ := expandStewardkitTildePath(up, ectx.envHome)
+		appendUserHarnessHomeTargets(&cls, expUp, userRel)
+	}
+	if appData := strings.TrimSpace(ectx.effEnv["APPDATA"]); appData != "" {
+		expAppData, _ := expandStewardkitTildePath(appData, ectx.envHome)
+		cls.conditionalTargets = append(cls.conditionalTargets, expAppData)
 	}
 	return cls
 }
@@ -4544,13 +4602,11 @@ var stewardkitSubcmdClassifiers = map[string]stewardkitSubcmdClassifier{
 	"sweep-prep": func(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
 		var cls stewardkitClassification
 		if out := strings.TrimSpace(parsed.outFlag); out != "" {
-			exp, _ := expandStewardkitTildePath(out, ectx.effHome)
+			exp, _ := expandStewardkitTildePath(out, ectx.tildeHome())
 			cls.conditionalTargets = append(cls.conditionalTargets, exp)
 			cls.useCwdForCond = true
 		}
-		if parsed.freeze || parsed.unfreeze {
-			appendExternalStateTargets(&cls, ectx, false)
-		}
+		appendExternalStateTargets(&cls, ectx, false)
 		return cls
 	},
 	"sweep-stamp": func(_ parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
@@ -4566,6 +4622,7 @@ var stewardkitSubcmdClassifiers = map[string]stewardkitSubcmdClassifier{
 	"install-global": func(_ parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
 		var cls stewardkitClassification
 		appendExternalStateTargets(&cls, ectx, false)
+		appendHermesHomeTargets(&cls, ectx, "skills")
 		return cls
 	},
 	"sync": func(parsed parsedStewardkitCmd, _ stewardkitEvalCtx) stewardkitClassification {
@@ -4767,19 +4824,35 @@ func resolveGuardGitControlRoots(gitRoot string) guardGitControlRoots {
 	return roots
 }
 
-func targetHitsGitControlRoots(rawTarget, baseDir, resolvedRoot, platform string, gitRoots guardGitControlRoots) bool {
+func simWinTargetHitsGitControlRoots(rawTarget, baseDir, platform string, gitRoots guardGitControlRoots) bool {
+	if !isWinPlatform(platform) || runtime.GOOS == "windows" {
+		return false
+	}
+	for _, root := range []string{gitRoots.gitDir, gitRoots.gitCommonDir} {
+		if root == "" {
+			continue
+		}
+		if _, inside, unres := resolveTargetRelativeToRepo(root, baseDir, rawTarget, platform); inside && !unres {
+			return true
+		}
+	}
+	return false
+}
+
+func targetHitsGitControlRoots(resolvedTarget, rawTarget, baseDir, resolvedRoot, platform string, gitRoots guardGitControlRoots) bool {
+	if resolvedTarget == "" {
+		return simWinTargetHitsGitControlRoots(rawTarget, baseDir, platform, gitRoots)
+	}
 	if gitRoots.gitRoot != "" && gitRoots.gitRoot != resolvedRoot {
-		if rel, inside, unres := resolveTargetRelativeToRepo(gitRoots.gitRoot, baseDir, rawTarget, platform); inside && !unres && isDotGitRelPath(rel) {
+		if rel, inside := containmentRelativePath(gitRoots.gitRoot, resolvedTarget, platform); inside && isDotGitRelPath(rel) {
 			return true
 		}
 	}
-	if gitRoots.gitDir != "" {
-		if _, inside, unres := resolveTargetRelativeToRepo(gitRoots.gitDir, baseDir, rawTarget, platform); inside && !unres {
-			return true
+	for _, root := range []string{gitRoots.gitDir, gitRoots.gitCommonDir} {
+		if root == "" {
+			continue
 		}
-	}
-	if gitRoots.gitCommonDir != "" {
-		if _, inside, unres := resolveTargetRelativeToRepo(gitRoots.gitCommonDir, baseDir, rawTarget, platform); inside && !unres {
+		if _, inside := containmentRelativePath(root, resolvedTarget, platform); inside {
 			return true
 		}
 	}
@@ -5184,10 +5257,10 @@ func resolvePreToolUseFileTargets(
 				limitExceeded = true
 				break
 			}
-			rel, inside, unresolvable := resolveTargetRelativeToRepo(resolvedRoot, effectiveCwd, rawTarget, platform)
+			resolvedTarget, rel, inside, unresolvable := resolveTargetNormalizedPath(resolvedRoot, effectiveCwd, rawTarget, platform)
 			dotGit := inside && !unresolvable && isDotGitRelPath(rel)
 			if !dotGit && !unresolvable {
-				dotGit = targetHitsGitControlRoots(rawTarget, effectiveCwd, resolvedRoot, platform, gitRoots)
+				dotGit = targetHitsGitControlRoots(resolvedTarget, rawTarget, effectiveCwd, resolvedRoot, platform, gitRoots)
 			}
 			cached = guardResolvedTarget{rel: rel, inside: inside, unresolvable: unresolvable, dotGit: dotGit}
 			budget.targetCache[key] = cached
@@ -5713,7 +5786,9 @@ func EvaluateGuard(
 		rawBaseDir = strings.TrimSpace(opts.FallbackRepoDir)
 	}
 	effectiveRoot := rawBaseDir
-	if effectiveRoot != "" {
+	simWinDrivePath := isWinPlatform(opts.Platform) && runtime.GOOS != "windows" &&
+		fsutil.IsAnchoredPath(effectiveRoot) && !filepath.IsAbs(effectiveRoot)
+	if effectiveRoot != "" && !simWinDrivePath {
 		if found, ferr := config.FindRepoRoot(effectiveRoot); ferr == nil && found != "" {
 			effectiveRoot = found
 		}
@@ -5754,7 +5829,9 @@ func EvaluateGuard(
 
 	initialRoot := ""
 	if effectiveRoot != "" {
-		if r, rerr := resolveHookRepoRoot(effectiveRoot); rerr == nil {
+		if simWinDrivePath {
+			initialRoot = effectiveRoot
+		} else if r, rerr := resolveHookRepoRoot(effectiveRoot); rerr == nil {
 			initialRoot = r
 		} else {
 			expanded, expErr := config.ExpandUser(effectiveRoot)
@@ -5768,7 +5845,7 @@ func EvaluateGuard(
 	resolvedRoot := initialRoot
 	nonGitGlobal := false
 	gitRoot := ""
-	if resolvedRoot != "" {
+	if resolvedRoot != "" && !simWinDrivePath {
 		gitRoot = gitutil.FindGitRootPureFS(resolvedRoot)
 	}
 	if cfg.Mode == config.ModeGlobal {
@@ -5786,14 +5863,20 @@ func EvaluateGuard(
 		rawCwd = rawBaseDir
 	}
 	if rawCwd != "" {
-		expandedCwd, expErr := config.ExpandUser(rawCwd)
-		if expErr != nil {
-			expandedCwd = rawCwd
-		}
-		if r, rerr := fsutil.ResolvePathStrictCycles(expandedCwd); rerr == nil {
-			effectiveCwd = r
+		simWinCwd := isWinPlatform(opts.Platform) && runtime.GOOS != "windows" &&
+			fsutil.IsAnchoredPath(rawCwd) && !filepath.IsAbs(rawCwd)
+		if simWinCwd {
+			effectiveCwd = rawCwd
 		} else {
-			effectiveCwd = filepath.Clean(expandedCwd)
+			expandedCwd, expErr := config.ExpandUser(rawCwd)
+			if expErr != nil {
+				expandedCwd = rawCwd
+			}
+			if r, rerr := fsutil.ResolvePathStrictCycles(expandedCwd); rerr == nil {
+				effectiveCwd = r
+			} else {
+				effectiveCwd = filepath.Clean(expandedCwd)
+			}
 		}
 	}
 

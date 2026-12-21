@@ -775,18 +775,13 @@ func resolveRepoAndGitRoot(ctx context.Context, repoRoot string) (root, gitTople
 			Err: err,
 		}
 	}
-	caseInsensitive = checkbar.IsGitIgnorecase(ctx, gitToplevel)
+	caseInsensitive = gitutil.IsGitIgnorecase(ctx, gitToplevel)
 	if relSub == "." {
 		repoSubpath = ""
-		scope = "."
 	} else {
 		repoSubpath = filepath.ToSlash(relSub)
-		if caseInsensitive {
-			scope = ":(icase,literal)" + repoSubpath
-		} else {
-			scope = ":(literal)" + repoSubpath
-		}
 	}
+	scope = gitutil.FormatSubpathScope(repoSubpath, caseInsensitive)
 	return root, gitToplevel, repoSubpath, scope, caseInsensitive, nil
 }
 

@@ -29,6 +29,16 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130B-SEC-9` | Keep | Bar #3 (Medium) | Closed | findings/hygiene.go --staged deleted-Dropped-ID archive verification strictly from staged git index blobs. |
 | `PRE130B-SEC-10` | Keep | Bar #3 (Medium) | Closed | findings/hygiene.go core.ignorecase=true staged :(icase,literal) lookup, symlink/ambiguity refusal, and case-folded ls-tree base lookup. |
 | `PRE130B-SEC-11` | Keep | Bar #3 (Low) | Closed | nits/lint.go and checkbar nits_hygiene StagedOnly index-backed lint with core.ignorecase=true and staged symlink refusal. |
+| `PRE130B-R1-1` | Keep | Bar #3 (High, Round 1) | Closed | hooks/guard.go unconditional sweep-prep external-state targets, HERMES_HOME on install-global/skills promote, Windows APPDATA/LOCALAPPDATA/USERPROFILE, and ~ expansion in --home/path flags. |
+| `PRE130B-R1-2` | Keep | Bar #3 (High, Round 1) | Closed | findings/hygiene.go exact-path verification on single-file ls-files lookups rejecting staged dir-prefix decoys. |
+| `PRE130B-R1-3` | Keep | Bar #3 (Medium, Round 1) | Closed | findings/hygiene.go unconditional ls-tree base-commit resolution rejecting 120000 symlinks, identical-OID collisions, maxFanout overflow, and ls-tree errors. |
+| `PRE130B-R1-4` | Keep | Bar #1/#3 (Medium, Round 1) | Closed | Consolidated IsGitIgnorecase, FormatLiteralPathspec, FormatSubpathScope, StagedIndexEntry/ParseLsFilesStageEntries/ListStagedEntries, and StreamBlobsBatch into internal/gitutil + UTF-8-safe prescreens.ToRepoRel. |
+| `PRE130B-R1-5` | Keep | Bar #1 / Performance (High, Round 1) | Closed | nits/lint.go streaming O(1) heap nitsScanAggregator + batched gitutil.StreamBlobsBatch with OID dedup and 4 * MaxNitFileBytes aggregate cap. |
+| `PRE130B-R1-6` | Keep | Bar #1 / Performance (Medium, Round 1) | Closed | findings/hygiene.go 2-phase batched staged archive streaming via gitutil.StreamBlobsBatch with OID dedup, early stop, and 4 * MaxFindingsFileBytes aggregate cap. |
+| `PRE130B-R1-7` | Keep | Bar #1 / Performance (Medium, Round 1) | Closed | checkbar/gates_wave4a.go O(1) dedup + lazy sort in recordStagedIndexEntries (skipping stagedIndexLower when !caseInsensitive) and 5-path cap in resolveStagedIndexEntry. |
+| `PRE130B-R1-8` | Keep | Bar #1 / Performance (Low, Round 1) | Closed | hooks/guard.go single-pass resolveTargetNormalizedPath eliminating 3x-4x redundant ResolvePathStrictCycles walks in targetHitsGitControlRoots. |
+| `PRE130B-R1-9` | Keep | Auto-Sweep Simplification (Low, Round 1) | Closed | nits/lint.go lossless lintProjectNitsDir extraction from LintNits. |
+| `PRE130B-R1-10` | Keep | Auto-Sweep Simplification (Low, Round 1) | Closed | checkbar/gates_wave4a.go lossless scanStagedUnconfirmedIntent/scanWorkingTreeUnconfirmedIntent decomposition from checkUnconfirmedIntentWithCache. |
 
 ## Completed Branches
 

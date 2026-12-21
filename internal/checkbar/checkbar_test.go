@@ -6625,4 +6625,67 @@ exempt_review_files = ["docs/nits"]
 			t.Errorf("nits_hygiene --staged with staged broken nit = %+v, want FAIL mentioning MysteryStatus", chk)
 		}
 	})
+
+	t.Run("PRE130B_R1_7_LinearStagedIndexCollisionAndCappedError", func(t *testing.T) {
+		t.Parallel()
+		const totalCollisions = 4096
+		const baseLetters = "abcdefghijkl" // 12 letters -> 2^12 = 4096 distinct case variants
+		fakeOID := strings.Repeat("a", 40)
+		var rawBuf strings.Builder
+		rawBuf.Grow(totalCollisions * 72)
+		for i := 0; i < totalCollisions; i++ {
+			var name [len(baseLetters)]byte
+			for bit := 0; bit < len(baseLetters); bit++ {
+				ch := baseLetters[bit]
+				if (i>>bit)&1 == 1 {
+					ch -= 'a' - 'A'
+				}
+				name[bit] = ch
+			}
+			rawBuf.WriteString("100644 ")
+			rawBuf.WriteString(fakeOID)
+			rawBuf.WriteString(" 0\tdocs/")
+			rawBuf.Write(name[:])
+			rawBuf.WriteString(".md\x00")
+		}
+		rawPayload := rawBuf.String()
+
+		// 1. When caseInsensitive=false, stagedIndexLower must remain nil (zero wasted work).
+		csCache := &gitContextCache{}
+		if got := csCache.recordStagedIndexEntries(rawPayload, false); len(got) != totalCollisions {
+			t.Fatalf("case-sensitive recordStagedIndexEntries len = %d, want %d", len(got), totalCollisions)
+		}
+		if csCache.stagedIndexLower != nil {
+			t.Errorf("case-sensitive recordStagedIndexEntries populated stagedIndexLower (len=%d), want nil", len(csCache.stagedIndexLower))
+		}
+
+		// 2. When caseInsensitive=true, recording 4,096 colliding entries (plus re-recording) and
+		// resolving must complete in linear time and emit a bounded capped error message.
+		ciCache := &gitContextCache{}
+		start := time.Now()
+		if got := ciCache.recordStagedIndexEntries(rawPayload, true); len(got) != totalCollisions {
+			t.Fatalf("case-insensitive recordStagedIndexEntries len = %d, want %d", len(got), totalCollisions)
+		}
+		// Re-record to exercise O(1) dedup path without duplicates.
+		ciCache.recordStagedIndexEntries(rawPayload, true)
+		if gotLen := len(ciCache.stagedIndexLower["docs/"+baseLetters+".md"]); gotLen != totalCollisions {
+			t.Fatalf("stagedIndexLower dedup len = %d, want %d", gotLen, totalCollisions)
+		}
+		_, resolveErr := ciCache.resolveStagedIndexEntry("docs/"+baseLetters+".md", true)
+		elapsed := time.Since(start)
+		if elapsed > linearUnitTimeBudget {
+			t.Errorf("4096-way staged collision indexing/resolve took %v, exceeded linear budget %v", elapsed, linearUnitTimeBudget)
+		}
+		if resolveErr == nil {
+			t.Fatalf("expected ambiguity error for 4096 colliding staged entries, got nil")
+		}
+		errMsg := resolveErr.Error()
+		wantSuffix := fmt.Sprintf("(+%d more)", totalCollisions-maxCitedStagedCollisions)
+		if !strings.Contains(errMsg, wantSuffix) {
+			t.Errorf("resolveStagedIndexEntry error missing %q: %s", wantSuffix, errMsg)
+		}
+		if len(errMsg) >= 512 {
+			t.Errorf("resolveStagedIndexEntry error length = %d, want bounded < 512 bytes: %s", len(errMsg), errMsg)
+		}
+	})
 }
