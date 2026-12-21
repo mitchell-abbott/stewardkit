@@ -272,11 +272,10 @@ var (
 )
 
 type parsedGitCmd struct {
-	subcmd            string
-	subArgs           []string
-	workDirs          []string
-	configPairs       []string
-	inlineConfigPairs []string
+	subcmd      string
+	subArgs     []string
+	workDirs    []string
+	configPairs []string
 }
 
 type parsedShellCmd struct {
@@ -2167,30 +2166,6 @@ func parseNestedPayloads(payloads []nestedPayload, depth int, st *shellParseStat
 	}
 }
 
-func emitNestedArgvTokens(argv []string, depth int, dialect shellDialect, st *shellParseState) {
-	if st.truncated || len(argv) == 0 {
-		return
-	}
-	if depth+1 > maxShellRecursionDepth {
-		st.markTruncated("nested shell recursion depth limit exceeded")
-		return
-	}
-	if st.recursions >= maxShellRecursions {
-		st.markTruncated("nested shell recursion count limit exceeded")
-		return
-	}
-	st.recursions++
-	for _, a := range argv {
-		if !st.chargeNestedPayload(len(a)) {
-			return
-		}
-	}
-	if !st.chargeEvalNodes(len(argv)) {
-		return
-	}
-	emitCallTokens(argv, nil, depth+1, dialect, st)
-}
-
 func buildParsedShellCmd(bin string, envVars, args []string, parsedGit parsedGitCmd) parsedShellCmd {
 	pc := parsedShellCmd{bin: bin, envVars: envVars, rawArgs: args}
 	if bin == "git" {
@@ -2206,6 +2181,7 @@ func recordShellBuiltinSideEffects(bin string, args []string, st *shellParseStat
 	switch {
 	case isDeclBuiltin(bin):
 		st.recordObservedPathEnvSlice(args)
+		checkInlineGitAliasEnvSlice(args, st)
 	case bin == "unset":
 		st.recordObservedUnsetArgs(args)
 	case bin == "cd" || bin == "chdir" || bin == "pushd" || bin == "popd":
@@ -2223,6 +2199,7 @@ func emitCallTokens(vals, prefixEnv []string, depth int, dialect shellDialect, s
 	}
 	envVars := mergeStringSlices(prefixEnv, unwrappedEnv)
 	st.recordObservedPathEnvSlice(envVars)
+	checkInlineGitAliasEnvSlice(envVars, st)
 	if st.truncated {
 		return
 	}
@@ -2284,6 +2261,8 @@ func walkDeclClause(n *syntax.DeclClause, st *shellParseState) {
 	}
 	st.recordObservedPathEnvSlice(assigns)
 	st.recordObservedPathEnvSlice(rawArgs)
+	checkInlineGitAliasEnvSlice(assigns, st)
+	checkInlineGitAliasEnvSlice(rawArgs, st)
 	if !st.truncated && isGuardRelevantCmd(variant, assigns, rawArgs) {
 		st.appendCmd(parsedShellCmd{
 			bin:     variant,
@@ -2293,21 +2272,43 @@ func walkDeclClause(n *syntax.DeclClause, st *shellParseState) {
 	}
 }
 
-func recordForWordIterPathEnv(wi *syntax.WordIter, st *shellParseState) {
-	if wi == nil || wi.Name == nil || !isStewardkitPathEnvKey(wi.Name.Value) {
+func recordForWordIterValue(name, upper, v string, isPath, isGitCfg bool, st *shellParseState) {
+	if isPath {
+		st.recordObservedPathEnvKey(upper, v)
+	}
+	if !isGitCfg || st.truncated {
 		return
 	}
-	upper := strings.ToUpper(wi.Name.Value)
+	checkInlineGitAliasEnvPair(name, v, st)
+	if st.truncated {
+		return
+	}
+	kv := name + "=" + v
+	if blocked, _ := checkGitHooksPathEnvAssignment(kv); blocked {
+		st.appendCmd(parsedShellCmd{envVars: []string{kv}})
+	}
+}
+
+func recordForWordIterEnv(wi *syntax.WordIter, st *shellParseState) {
+	if wi == nil || wi.Name == nil {
+		return
+	}
+	name := wi.Name.Value
+	isPath := isStewardkitPathEnvKey(name)
+	isGitCfg := isGitConfigEnvKey(name)
+	if !isPath && !isGitCfg {
+		return
+	}
+	upper := strings.ToUpper(name)
 	for _, item := range wi.Items {
 		if st.truncated || !chargeWordNodes(item, st) {
 			return
 		}
-		vals := appendExpandedStaticWord(nil, item, st, true)
-		for _, v := range vals {
+		for _, v := range appendExpandedStaticWord(nil, item, st, true) {
 			if st.truncated {
 				return
 			}
-			st.recordObservedPathEnvKey(upper, v)
+			recordForWordIterValue(name, upper, v, isPath, isGitCfg, st)
 		}
 	}
 }
@@ -2328,7 +2329,7 @@ func walkShellAST(file *syntax.File, depth int, dialect shellDialect, st *shellP
 		case *syntax.DeclClause:
 			walkDeclClause(n, st)
 		case *syntax.WordIter:
-			recordForWordIterPathEnv(n, st)
+			recordForWordIterEnv(n, st)
 		}
 		return !st.truncated
 	})
@@ -3265,7 +3266,6 @@ func parseGitSubcommand(args []string) parsedGitCmd {
 		case tok == "-c":
 			if i+1 < len(args) {
 				out.configPairs = append(out.configPairs, args[i+1])
-				out.inlineConfigPairs = append(out.inlineConfigPairs, args[i+1])
 				i += 2
 			} else {
 				i++
@@ -3273,7 +3273,6 @@ func parseGitSubcommand(args []string) parsedGitCmd {
 			continue
 		case strings.HasPrefix(tok, "-c") && len(tok) > 2:
 			out.configPairs = append(out.configPairs, tok[2:])
-			out.inlineConfigPairs = append(out.inlineConfigPairs, tok[2:])
 			i++
 			continue
 		case tok == "--config-env":
@@ -3341,11 +3340,7 @@ func unwrapGitSubmoduleForeach(subArgs []string, depth int, st *shellParseState)
 		return
 	}
 	st.hasChdir = true
-	if len(rest) == 1 {
-		parseNestedPayloads([]nestedPayload{{cmd: rest[0], dialect: shellDialectPOSIX}}, depth, st)
-		return
-	}
-	emitNestedArgvTokens(rest, depth, shellDialectPOSIX, st)
+	parseGitUseShellPayload(rest[0], rest[1:], depth, st)
 }
 
 func parseGitUseShellPayload(cmd string, extraArgs []string, depth int, st *shellParseState) {
@@ -3395,66 +3390,65 @@ func unwrapGitBisectRun(parsed parsedGitCmd, depth int, st *shellParseState) {
 		return
 	}
 	st.hasChdir = true
-	if len(rest) == 1 || strings.ContainsAny(rest[0], " \t\n\r;|&<>()$`'\"\\") {
-		parseGitUseShellPayload(rest[0], rest[1:], depth, st)
-		return
-	}
-	emitNestedArgvTokens(rest, depth, shellDialectPOSIX, st)
+	parseGitUseShellPayload(rest[0], rest[1:], depth, st)
 }
 
-func findLastInlineGitAlias(inlineConfigPairs []string, subcmd string) (string, bool) {
-	if subcmd == "" || len(inlineConfigPairs) == 0 {
-		return "", false
-	}
-	var val string
-	found := false
-	for _, pair := range inlineConfigPairs {
-		k, v, hasEq := strings.Cut(pair, "=")
-		if !hasEq {
-			continue
-		}
-		kTrim := strings.TrimSpace(k)
-		if len(kTrim) <= len("alias.") || !strings.EqualFold(kTrim[:len("alias.")], "alias.") {
-			continue
-		}
-		if strings.EqualFold(kTrim[len("alias."):], subcmd) {
-			val = v
-			found = true
+func hasInlineGitAliasConfig(configPairs []string) bool {
+	for _, pair := range configPairs {
+		key, _, _ := strings.Cut(pair, "=")
+		key = strings.TrimSpace(key)
+		if len(key) >= 6 && strings.EqualFold(key[:6], "alias.") {
+			return true
 		}
 	}
-	return val, found
+	return false
 }
 
-func unwrapGitInlineAlias(parsed parsedGitCmd, depth int, st *shellParseState) {
-	val, ok := findLastInlineGitAlias(parsed.inlineConfigPairs, parsed.subcmd)
-	if !ok {
+func isGitConfigEnvKey(k string) bool {
+	return strings.EqualFold(k, "GIT_CONFIG_PARAMETERS") || isGitConfigKeyEnvName(k)
+}
+
+func checkInlineGitAliasEnvPair(k, v string, st *shellParseState) {
+	if st.truncated {
 		return
 	}
-	if strings.HasPrefix(val, "!") {
-		st.hasChdir = true
-		parseGitUseShellPayload(val[1:], parsed.subArgs, depth, st)
+	if strings.EqualFold(k, "GIT_CONFIG_PARAMETERS") {
+		if strings.Contains(strings.ToLower(stripQuotesAndBackslashes(v)), "alias.") {
+			st.markTruncated("inline git alias (GIT_CONFIG_PARAMETERS) cannot be safely verified statically; invoke the git subcommand directly")
+		}
 		return
 	}
-	aliasTokens, err := fsutil.SplitCommandLine(val, true)
-	if err != nil {
-		st.markTruncated("invalid inline git alias quoting")
-		return
+	if isGitConfigKeyEnvName(k) {
+		cleaned := strings.TrimSpace(stripQuotesAndBackslashes(v))
+		if len(cleaned) >= 6 && strings.EqualFold(cleaned[:6], "alias.") {
+			st.markTruncated("inline git alias (GIT_CONFIG_KEY_*) cannot be safely verified statically; invoke the git subcommand directly")
+		}
 	}
-	if len(aliasTokens) == 0 {
-		return
+}
+
+func checkInlineGitAliasEnvSlice(vals []string, st *shellParseState) {
+	for _, kv := range vals {
+		if st.truncated {
+			return
+		}
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(strings.TrimSuffix(k, "+"))
+		checkInlineGitAliasEnvPair(k, v, st)
 	}
-	aliasArgv := make([]string, 0, 1+2*len(parsed.workDirs)+len(aliasTokens)+len(parsed.subArgs))
-	aliasArgv = append(aliasArgv, "git")
-	for _, d := range parsed.workDirs {
-		aliasArgv = append(aliasArgv, "-C", d)
-	}
-	aliasArgv = append(aliasArgv, aliasTokens...)
-	aliasArgv = append(aliasArgv, parsed.subArgs...)
-	emitNestedArgvTokens(aliasArgv, depth, shellDialectPOSIX, st)
 }
 
 func unwrapGitEmbeddedCommands(parsed parsedGitCmd, depth int, st *shellParseState) {
-	if st.truncated || parsed.subcmd == "" {
+	if st.truncated {
+		return
+	}
+	if hasInlineGitAliasConfig(parsed.configPairs) {
+		st.markTruncated("inline git alias (-c/--config-env alias.*) cannot be safely verified statically; invoke the git subcommand directly")
+		return
+	}
+	if parsed.subcmd == "" {
 		return
 	}
 	switch parsed.subcmd {
@@ -3467,8 +3461,6 @@ func unwrapGitEmbeddedCommands(parsed parsedGitCmd, depth int, st *shellParseSta
 		unwrapGitSubmoduleForeach(parsed.subArgs, depth, st)
 	case "bisect":
 		unwrapGitBisectRun(parsed, depth, st)
-	default:
-		unwrapGitInlineAlias(parsed, depth, st)
 	}
 }
 

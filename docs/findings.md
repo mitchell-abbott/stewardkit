@@ -46,6 +46,8 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R5-2` | Keep | Bar #3 (High) | Closed | internal/hooks/guard.go — upgraded all remaining git*FlagsWithArg subcommand tables (commit/merge/cherry-pick/am/rebase/pull) to []gitLongOptSpec unambiguous prefix matching via matchesAnyGitLongOpt (+ pull -j/--deepen/--refmap and cherry-pick/am --empty). |
 | `PRE130C-R6-1` | Keep | Bar #3 (Medium) | Closed | internal/hooks/guard.go — added scanShortFlagClusterWithOptArg (-S/-u/-r), added -n to gitSubcommandShortFlagSpec("am"), removed boolean -s from cherry-pick value flags, and formatted sc.gitSub in -n deny reason. |
 | `PRE130C-R6-2` | Keep | Bar #3 (Medium) | Closed | internal/hooks/guard.go — added bounded unwrapGitEmbeddedCommands unwrapping static inline commands in git rebase -x/--exec, git submodule foreach, git bisect run, and inline git -c alias.<name>=... <name> under recursion/byte/AST limits and hasChdir. |
+| `PRE130C-R7-1` | Keep | Bar #3 (High) | Closed | internal/hooks/guard.go — extracted shared emitGitUseShellArgv (handling whitespace, shell metacharacters, and {} braces) across both unwrapGitSubmoduleForeach and unwrapGitBisectRun. |
+| `PRE130C-R7-2` | Keep | Bar #3 (High) | Closed | internal/hooks/guard.go — replaced inline git -c alias.* unwrapping with strict fail-closed shell_parse_limit (before allow-once) across all inline alias channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*), eliminating custom alias splitting and chained-alias bypasses. |
 
 ## Completed Branches
 

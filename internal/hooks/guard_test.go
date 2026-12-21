@@ -4493,28 +4493,34 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			}
 		}
 
+		// Shared non-bypassability & non-consumption proof helper for shell_parse_limit rules.
+		assertShellParseLimitPreservesAllowOnce := func(label, cmd string) {
+			t.Helper()
+			tok, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+				Action:  sweepreceipt.AllowActionAll,
+				Reason:  label + " non-bypassable allow-once proof",
+				TTL:     5 * time.Minute,
+				HomeDir: home,
+				Env:     env,
+			})
+			if err != nil || tok == nil || !tok.Granted || tok.TokenPath == "" {
+				t.Fatalf("GrantAllowOnce(%s): res=%+v err=%v", label, tok, err)
+			}
+			if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": cmd},
+			}), outHomeOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
+				t.Errorf("%s allow-once --action all must not bypass: got (%+v, %v), want deny/shell_parse_limit", label, dec, err)
+			}
+			if _, statErr := os.Stat(tok.TokenPath); statErr != nil {
+				t.Errorf("%s shell_parse_limit must not consume allow_once.json (statErr=%v)", label, statErr)
+			}
+		}
+
 		// PRE130C-R4-1 explicit allow-once --action all non-bypassability & non-consumption proof.
-		r41Tok, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
-			Action:  sweepreceipt.AllowActionAll,
-			Reason:  "R4-1 non-bypassable chdir allow-once proof",
-			TTL:     5 * time.Minute,
-			HomeDir: home,
-			Env:     env,
-		})
-		if err != nil || r41Tok == nil || !r41Tok.Granted || r41Tok.TokenPath == "" {
-			t.Fatalf("GrantAllowOnce(R4-1): res=%+v err=%v", r41Tok, err)
-		}
-		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
-			Cwd:       repo,
-			ToolName:  "Bash",
-			AgentType: "backend",
-			ToolInput: map[string]any{"command": "cd docs && stewardkit sweep-prep --out intent.md"},
-		}), outHomeOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
-			t.Errorf("R4-1 allow-once --action all must not bypass cd + sweep-prep: got (%+v, %v), want deny/shell_parse_limit", dec, err)
-		}
-		if _, statErr := os.Stat(r41Tok.TokenPath); statErr != nil {
-			t.Errorf("R4-1 shell_parse_limit must not consume allow_once.json (statErr=%v)", statErr)
-		}
+		assertShellParseLimitPreservesAllowOnce("R4-1", "cd docs && stewardkit sweep-prep --out intent.md")
 
 		// PRE130C-R5-1 & PRE130C-R5-2: Abbreviated wrapper, fish, and git subcommand long options.
 		for _, tc := range []struct {
@@ -4594,30 +4600,47 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			{"R6-2 git rebase -S -x force push", "git rebase -S -x 'git push --force' HEAD~1", "force_push", ""},
 			{"R6-2 git rebase -r -x force push", "git rebase -r -x 'git push --force' HEAD~1", "force_push", ""},
 			{"R6-2 git -C sub rebase -x git add", "git -C sub rebase -x 'git add safe.txt' HEAD~1", "shell_parse_limit", ""},
-			// PRE130C-R6-2 git submodule foreach
+			// PRE130C-R6-2 & PRE130C-R7-1 git submodule foreach
 			{"R6-2 git submodule foreach single arg force push", "git submodule foreach 'git push --force'", "force_push", ""},
 			{"R6-2 git submodule foreach multi arg force push", "git submodule foreach git push --force", "force_push", ""},
+			{"R7-1 git submodule foreach shell arg + dummy", "git submodule foreach 'git push --force' dummy", "force_push", ""},
+			{"R7-1 git submodule foreach shell arg + trailing --force", "git submodule foreach 'git push' --force", "force_push", ""},
+			{"R7-1 git submodule foreach shell arg + trailing .env", "git submodule foreach 'git add' .env", "blocked_staged_globs", ""},
+			{"R7-1 git submodule foreach shell arg sh -c + payload", "git submodule foreach 'sh -c' 'git push --force'", "force_push", ""},
+			{"R7-1 git submodule foreach shell arg git add safe.txt", "git submodule foreach 'git add' safe.txt", "shell_parse_limit", ""},
+			{"R7-1 git submodule foreach brace-expanded git push --force", "git submodule foreach '{,git}' push --force", "force_push", ""},
+			{"R7-1 git submodule foreach shell ! git push --force", "git submodule foreach '!' git push --force", "force_push", ""},
+			{"R7-1 git submodule foreach coproc git push --force", "git submodule foreach coproc git push --force", "force_push", ""},
 			{"R6-2 git submodule foreach --recursive git add", "git submodule foreach --recursive 'git add safe.txt'", "shell_parse_limit", ""},
-			// PRE130C-R6-2 git bisect run
+			// PRE130C-R6-2 & PRE130C-R7-1 git bisect run
 			{"R6-2 git bisect run single arg force push", "git bisect run 'git push --force'", "force_push", ""},
 			{"R6-2 git bisect run multi arg force push", "git bisect run git push --force", "force_push", ""},
 			{"R6-2 git bisect run shell arg + dummy", "git bisect run 'git push --force' dummy", "force_push", ""},
 			{"R6-2 git bisect run shell arg + trailing --force", "git bisect run 'git push' --force", "force_push", ""},
 			{"R6-2 git bisect run shell arg + trailing .env", "git bisect run 'git add' .env", "blocked_staged_globs", ""},
 			{"R6-2 git bisect run shell arg sh -c + payload", "git bisect run 'sh -c' 'git push --force'", "force_push", ""},
+			{"R7-1 git bisect run brace-expanded git push --force", "git bisect run '{,git}' push --force", "force_push", ""},
+			{"R7-1 git bisect run shell ! git push --force", "git bisect run '!' git push --force", "force_push", ""},
+			{"R7-1 git bisect run coproc git push --force", "git bisect run coproc git push --force", "force_push", ""},
 			{"R6-2 git -C sub bisect run git add", "git -C sub bisect run 'git add safe.txt'", "shell_parse_limit", ""},
-			// PRE130C-R6-2 inline -c alias.*
-			{"R6-2 inline shell alias force push", "git -c alias.p='!git push --force' p", "force_push", ""},
-			{"R6-2 inline shell alias + trailing --force", "git -c alias.p='!git push' p --force", "force_push", ""},
-			{"R6-2 inline shell alias + trailing push --force", "git -c alias.p='!git' p push --force", "force_push", ""},
-			{"R6-2 inline shell alias + trailing .env", "git -c alias.a='!git add' a .env", "blocked_staged_globs", ""},
-			{"R6-2 inline shell alias + trailing commit -n", "git -c alias.c='!git commit' c -n -m x", "git_hook_bypass", "git commit -n"},
-			{"R6-2 inline shell alias sh -c + payload", "git -c alias.sh='!sh -c' sh 'git push --force'", "force_push", ""},
-			{"R6-2 inline git alias force push", "git -c alias.p='push --force' p", "force_push", ""},
-			{"R6-2 inline git alias + trailing --force", "git -c alias.p='push' p --force", "force_push", ""},
-			{"R6-2 inline git alias preserves -C sub", "git -C sub -c alias.a='add' a .env", "blocked_staged_globs", ""},
-			{"R6-2 inline shell alias with -C sub git add", "git -C sub -c alias.a='!git add safe.txt' a", "shell_parse_limit", ""},
-			{"R6-2 inline git alias unclosed quote fail-closed", `git -c alias.p='push "unclosed' p`, "shell_parse_limit", ""},
+			// PRE130C-R7-2 fail-closed inline git alias across all 4 channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*)
+			{"R7-2 inline -c alias.* shell", "git -c alias.p='!git push --force' p", "shell_parse_limit", "inline git alias"},
+			{"R7-2 inline -c ALIAS.* uppercase", "git -c ALIAS.p='push --force' p", "shell_parse_limit", "inline git alias"},
+			{"R7-2 inline -calias.* attached", "git -calias.p='push --force' p", "shell_parse_limit", "inline git alias"},
+			{"R7-2 inline --config-env=alias.*", "git --config-env=alias.p=EVIL_ALIAS p", "shell_parse_limit", "inline git alias"},
+			{"R7-2 inline --config-env alias.*", "git --config-env alias.p=EVIL_ALIAS p", "shell_parse_limit", "inline git alias"},
+			{"R7-2 chained inline -c alias.a -> alias.b", "git -c alias.a=b -c alias.b='push --force' a", "shell_parse_limit", "inline git alias"},
+			{"R7-2 double-quoted backslash inline -c alias.*", `git -c 'alias.p="p\ush" "--f\orce"' p`, "shell_parse_limit", "inline git alias"},
+			{"R7-2 inline -c alias.* unclosed quote", `git -c alias.p='push "unclosed' p`, "shell_parse_limit", "inline git alias"},
+			{"R7-2 inline -c alias.* without subcmd", "git -c alias.p='status'", "shell_parse_limit", "inline git alias"},
+			{"R7-2 GIT_CONFIG_PARAMETERS alias.*", `GIT_CONFIG_PARAMETERS="'alias.p=!git push --force'" git p`, "shell_parse_limit", "GIT_CONFIG_PARAMETERS"},
+			{"R7-2 GIT_CONFIG_KEY_0 alias.*", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push --force' git p", "shell_parse_limit", "GIT_CONFIG_KEY_*"},
+			{"R7-2 export GIT_CONFIG_KEY_0 brace alias.{a,p}", "export GIT_CONFIG_KEY_0=alias.{a,p}; git p", "shell_parse_limit", "GIT_CONFIG_KEY_*"},
+			{"R7-2 for-loop GIT_CONFIG_KEY_0 alias.p", "for GIT_CONFIG_KEY_0 in alias.p; do export GIT_CONFIG_KEY_0; GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0='!git push --force' git p; done", "shell_parse_limit", "GIT_CONFIG_KEY_*"},
+			{"R7-2 for-loop GIT_CONFIG_PARAMETERS alias.p", `for GIT_CONFIG_PARAMETERS in "'alias.p=!git push --force'"; do export GIT_CONFIG_PARAMETERS; git p; done`, "shell_parse_limit", "GIT_CONFIG_PARAMETERS"},
+			{"R7-2 for-loop GIT_CONFIG_KEY_0 brace alias.{a,p}", "for GIT_CONFIG_KEY_0 in alias.{a,p}; do export GIT_CONFIG_KEY_0; GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0='!git push --force' git p; done", "shell_parse_limit", "GIT_CONFIG_KEY_*"},
+			{"R7-2 for-loop GIT_CONFIG_KEY_0 core.hooksPath", "for GIT_CONFIG_KEY_0 in core.hooksPath; do export GIT_CONFIG_KEY_0; GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=/tmp/hooks git commit -m x; done", "git_hook_bypass", "core.hooksPath"},
+			{"R7-2 git -c core.hooksPath still git_hook_bypass", "git -c core.hooksPath=/tmp/hooks commit -m x", "git_hook_bypass", "core.hooksPath"},
 			// PRE130C-R6-2 recursion-depth stress tests
 			{"R6-2 deep chained git rebase -x recursion cap", `git rebase -x 'git rebase -x "git rebase -x \"git rebase -x \\\"git rebase -x echo\\\"\""' HEAD~1`, "shell_parse_limit", "recursion depth"},
 			{"R6-2 deep chained git submodule foreach recursion cap", "git submodule foreach git submodule foreach git submodule foreach git submodule foreach git submodule foreach git status", "shell_parse_limit", "recursion depth"},
@@ -4655,12 +4678,13 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			{"R6-2 allow git rebase -sx", "git rebase -sx HEAD~1"},
 			{"R6-2 allow git rebase -Sx", "git rebase -Sx HEAD~1"},
 			{"R6-2 allow git submodule foreach git status", "git submodule foreach 'git status'"},
+			{"R7-1 allow git submodule foreach multi-arg git status --short", "git submodule foreach 'git status' --short"},
 			{"R6-2 allow git bisect run go test", "git bisect run go test ./..."},
 			{"R6-2 allow git bisect run quoted go test + args", "git bisect run 'go test' ./..."},
-			{"R6-2 allow inline alias st=status", "git -c alias.st='status' st"},
-			{"R6-2 allow inline shell alias st=!git status --short", "git -c alias.st='!git status' st --short"},
-			{"R6-2 allow unused inline alias p on status", "git -c alias.p='!git push --force' status"},
-			{"R6-2 allow last-write-wins inline alias p=status", "git -c alias.p='!git push --force' -c alias.p='status' p"},
+			{"R7-1 allow git bisect run negated go test", "git bisect run '!' go test ./..."},
+			{"R7-2 allow benign GIT_CONFIG_KEY_0 user.name", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=alice git status"},
+			{"R7-2 allow benign GIT_CONFIG_PARAMETERS user.name", `GIT_CONFIG_PARAMETERS="'user.name=alice'" git status`},
+			{"R7-2 allow benign for-loop GIT_CONFIG_KEY_0 user.name", "for GIT_CONFIG_KEY_0 in user.name; do export GIT_CONFIG_KEY_0; GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=alice git status; done"},
 		} {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 				Cwd:       repo,
@@ -4672,6 +4696,9 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 				t.Errorf("%s = (%+v, %v), want allow", tc.name, dec, err)
 			}
 		}
+
+		// PRE130C-R7-2 explicit allow-once --action all non-bypassability & non-consumption proof for inline git alias.
+		assertShellParseLimitPreservesAllowOnce("R7-2", "git -c alias.p='!git push --force' p")
 
 		// PRE130C-R6-2 unconditional chdir: from a subdirectory without -C, Git still chdirs to repo root.
 		subDir := filepath.Join(repo, "sub")
