@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/wave5a-git-delivery-clis` | Dec 20, 2026, 8:18 PM CST | Round 2 class fixes in progress | Round 2 Pre-Commit Triage & fresh frozen re-review |
+| `feat/wave5a-git-delivery-clis` | Dec 20, 2026, 8:18 PM CST | Completed (Dec 20, 2026, 8:52 PM CST) | Round 2 QUAD-CLEAN ALL 0s (Code 0/0/0/0, Security 0/0/0/0, Performance 0/0/0/0, Refactoring 0/0/0/0, Final Triage 0 kept): delivered Wave 5A branch start, checkpoint, and deliver CLIs, statusCheckRollup latest-run deduplication, and hooks guard parity across all modes. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -18,24 +18,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| `W5A-R1-1` | Keep | Bar #1/#2/#3 (Critical, Round 1) | Fixed in Round 2 | internal/delivery/checkpoint.go — expand concrete directory --paths via :(literal) porcelain output before path gates, switch listStagedPaths to --no-renames --name-status --diff-filter=ACMRD (ACMR for blocked/global, ACMRD for protected, monorepo out-of-subpath check), and re-verify all 4 gates post-git add. |
-| `W5A-R1-2` | Keep | Bar #3/#1 (High, Round 1) | Fixed in Round 2 | internal/delivery/{branch,checkpoint,deliver,delivery}.go — validate current branch with ValidateGitRef, fail closed on NormalizeBaseBranchName, enforce *PRNumber > 0, use explicit refspecs/--, and normalize/case-fold git.default_branch checks. |
-| `W5A-R1-3` | Keep | Bar #1/#2/#3 (High, Round 1) | Fixed in Round 2 | internal/delivery/delivery.go — reject Go zero timestamp in parseRollupTime, fall back to completedAt on completed runs without startedAt, and fail closed (failing > pending > passing) on untimestamped or tied statusCheckRollup entries. |
-| `W5A-R1-4` | Keep | Bar #1/#7 (High, Round 1) | Fixed in Round 2 | internal/delivery/{deliver,checkpoint}.go — propagate STEWARDKIT_BASE_REF and STEWARDKIT_ALLOW_PROTECTED to native Git hooks across push/commit paths and pass --no-edit to git merge --no-ff. |
-| `W5A-R1-5` | Keep | Bar #1/#4 (Medium, Round 1) | Fixed in Round 2 | internal/delivery/deliver.go, internal/cli/workflow.go, docs — invoke gh pr edit when updating an existing open PR with --title/--body-file/--label. |
-| `W5A-R1-6` | Keep | Bar #3/#1 (Medium, Round 1) | Fixed in Round 2 | internal/delivery/deliver.go — use IsAnchoredPath + JoinPreservingRaw before CheckSymlinksBeforeDotDot on --body-file and pass validated bytes via private 0o600 temp file (defer os.Remove) to eliminate user-path TOCTOU. |
-| `W5A-R1-7` | Keep | Bar #4/#1 (Medium, Round 1) | Fixed in Round 2 | internal/delivery/checkpoint.go, docs/configuration.md, docs/how-it-works.md — align docs to staged-only default and repeatable --paths <path>, and match hooks/git_run.go commit-message machine-local/Windows/conflict-marker checks. |
-| `W5A-R1-8` | Keep | Bar #1/#2 (Medium, Round 1) | Fixed in Round 2 | internal/delivery/deliver.go — allow ASCII space in --label for standard GitHub labels while rejecting leading -, control chars, and non-space whitespace. |
-| `W5A-R1-9` | Keep | Bar #3/#4 (Medium, Round 1) | Fixed in Round 2 | internal/hooks/guard.go, docs/how-it-works.md — add --paths to stewardkitValueFlags and include hasMutatingGhPR under active_freeze. |
-| `W5A-R1-10` | Keep | Bar #1 (Low, Round 1) | Fixed in Round 2 | internal/delivery/branch.go — validate branch names via git check-ref-format refs/heads/<name> and reject @/@{ shorthands. |
-| `W5A-R1-11` | Keep | Bar #1/#3 (High, Round 1) | Fixed in Round 2 | internal/delivery/checkpoint.go — stream-scan secret sources independently without combined diffBuf, enforce fail-closed cumulative untracked file/byte caps and ErrFileTooLarge checks (skipping genuine binary ErrInvalidUTF8), and single-pass IndexByte + Grow in formatSyntheticAddedDiff. |
-| `W5A-R1-12` | Keep | Auto-Sweep Simplification (Medium, Round 1) | Fixed in Round 2 | internal/delivery/checkpoint.go — decompose RunCheckpoint and scanCheckpointCandidateSecrets into focused helpers, return boolean directly in isGlobalFootprintPath, and remove unused gitToplevel param in normalizeCheckpointPaths. |
-| `W5A-R1-13` | Keep | Auto-Sweep Simplification (Medium, Round 1) | Fixed in Round 2 | internal/delivery/deliver.go — decompose deliverDirectMerge and deliverPullRequestCreateOrUpdate into focused phase helpers. |
+| — | — | — | — | None yet |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/wave5a-git-delivery-clis` | Dec 20, 2026, 8:18 PM CST | Dec 20, 2026, 8:52 PM CST | — | Round 2 QUAD-CLEAN ALL 0s (Code 0/0/0/0, Security 0/0/0/0, Performance 0/0/0/0, Refactoring 0/0/0/0, Final Triage 0 kept): delivered Wave 5A branch start, checkpoint, and deliver CLIs, statusCheckRollup latest-run deduplication, and hooks guard parity across all modes. |
 | `fix/user-hooks-dotfiles-symlink-parents` | Dec 20, 2026, 7:08 PM CST | Dec 20, 2026, 7:20 PM CST | — | Round 2 TRIPLE-CLEAN ALL 0s (Code 0/0/0/0, Security 0/0/0/0, Refactoring 0/0/0/0, Final Triage 0 kept): preserved dotfiles-symlinked $HOME and $HERMES_HOME parent directories for default --user harness hooks while keeping leaf, broken/cyclic, symlink/.., repo-level, and custom --settings symlinks fail-closed. |
 | `feat/default-hooks-install-and-init` | — | Dec 20, 2026, 6:23 PM CST | — | Default hook installation on install-global/init (--no-hooks opt-out), Option B non-git silent pass-through and safety-only Global Mode runtime hooks, unborn-HEAD initial-commit hardening, and Windows testutil.LinearBudget scaling cleared Round 2 QUAD-CLEAN ALL 0s on 423750d. |
 | `feat/wave4c-harness-parity-and-hooks` | — | Dec 20, 2026, 5:20 PM CST | — | Wave 4C (Universal 19-Harness Parity and 13-Harness Native Lifecycle Hooks) cleared Round 3 QUAD-CLEAN ALL 0s across Code, Security, Performance, and Refactoring passes on 5e4a815. |
