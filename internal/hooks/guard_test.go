@@ -4516,6 +4516,57 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			t.Errorf("R4-1 shell_parse_limit must not consume allow_once.json (statErr=%v)", statErr)
 		}
 
+		// PRE130C-R5-1 & PRE130C-R5-2: Abbreviated wrapper, fish, and git subcommand long options.
+		for _, tc := range []struct {
+			name     string
+			cmd      string
+			wantRule string
+		}{
+			{"R5-1 nice --adj force push", "nice --adj 0 git push --force", "force_push"},
+			{"R5-1 nice --a git add .env", "nice --a 0 git add .env", "blocked_staged_globs"},
+			{"R5-1 timeout --sig force push", "timeout --sig TERM 10 git push --force", "force_push"},
+			{"R5-1 timeout --ki commit --no-verify", "timeout --ki 5 10 git commit --no-verify -m x", "git_hook_bypass"},
+			{"R5-1 time --ou force push", "/usr/bin/time --ou /dev/null git push --force", "force_push"},
+			{"R5-1 time --fo git add .env", `/usr/bin/time --fo "%e" git add .env`, "blocked_staged_globs"},
+			{"R5-1 sudo --use force push", "sudo --use root git push --force", "force_push"},
+			{"R5-1 sudo --use -D sweep-prep", "sudo --use root -D docs stewardkit sweep-prep --out intent.md", "shell_parse_limit"},
+			{"R5-1 fish --com force push", `fish --com "git push --force"`, "force_push"},
+			{"R5-1 fish --com= force push", `fish --com="git push --force"`, "force_push"},
+			{"R5-1 fish --init force push", `fish --init "git push --force"`, "force_push"},
+			{"R5-1 fish --feat -- -c force push", `fish --feat -- -c "git push --force"`, "force_push"},
+			{"R5-2 git commit --mess -- --no-verify", "git commit --mess -- --no-verify", "git_hook_bypass"},
+			{"R5-2 git commit --me -- -n", "git commit --me -- -n", "git_hook_bypass"},
+			{"R5-2 git commit --au -- --no-verify", "git commit --au -- --no-verify", "git_hook_bypass"},
+			{"R5-2 git merge --in -- --no-verify", "git merge --in -- --no-verify", "git_hook_bypass"},
+			{"R5-2 git cherry-pick --ma -- --no-verify", "git cherry-pick --ma -- --no-verify", "git_hook_bypass"},
+			{"R5-2 git cherry-pick --em -- --no-verify", "git cherry-pick --em -- --no-verify", "git_hook_bypass"},
+			{"R5-2 git am --di -- --no-verify", "git am --di -- --no-verify", "git_hook_bypass"},
+			{"R5-2 git rebase --on -- --no-verify", "git rebase --on -- --no-verify", "git_hook_bypass"},
+			{"R5-2 git pull --upl -- --no-verify", "git pull --upl -- --no-verify", "git_hook_bypass"},
+			{"R5-2 git pull --deepen -- --no-verify", "git pull --deepen -- --no-verify", "git_hook_bypass"},
+			{"R5-2 git pull -j 2 --no-verify", "git pull -j 2 --no-verify", "git_hook_bypass"},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), outHomeOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("%s = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
+			}
+		}
+
+		// PRE130C-R5-2 non-false-positive check: subagent commit message mentioning --no-verify remains allowed.
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       repo,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": `git commit --message "fix --no-verify"`},
+		}), outHomeOpts); err != nil || dec.Decision != GuardDecisionAllow {
+			t.Errorf("R5-2 subagent commit --message mentioning --no-verify = (%+v, %v), want allow", dec, err)
+		}
+
 		// PRE130C-R4-1 allow cases: chdir with non-path-sensitive commands remains allowed (zero UX regression).
 		for _, tc := range []struct {
 			name string

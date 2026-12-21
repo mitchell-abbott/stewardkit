@@ -194,85 +194,69 @@ var (
 		"pull":        true,
 	}
 
-	gitPullFlagsWithArg = map[string]bool{
-		"-s":                true,
-		"--strategy":        true,
-		"-X":                true,
-		"--strategy-option": true,
-		"-o":                true,
-		"--server-option":   true,
-		"--depth":           true,
-		"--shallow-since":   true,
-		"--shallow-exclude": true,
-		"--negotiation-tip": true,
-		"--upload-pack":     true,
-		"--cleanup":         true,
+	gitPullValueLongOpts = []gitLongOptSpec{
+		{"strategy", 8, false},
+		{"strategy-option", 9, false},
+		{"server-option", 3, false},
+		{"depth", 3, false},
+		{"deepen", 3, false},
+		{"shallow-since", 9, false},
+		{"shallow-exclude", 9, false},
+		{"negotiation-tip", 9, false},
+		{"upload-pack", 3, false},
+		{"cleanup", 2, false},
+		{"jobs", 1, false},
+		{"refmap", 3, false},
 	}
 
-	gitCommitFlagsWithArg = map[string]bool{
-		"-m":                   true,
-		"--message":            true,
-		"-F":                   true,
-		"--file":               true,
-		"-c":                   true,
-		"--reedit-message":     true,
-		"-C":                   true,
-		"--reuse-message":      true,
-		"--fixup":              true,
-		"--squash":             true,
-		"-t":                   true,
-		"--template":           true,
-		"--author":             true,
-		"--date":               true,
-		"--cleanup":            true,
-		"--trailer":            true,
-		"--pathspec-from-file": true,
+	gitCommitValueLongOpts = []gitLongOptSpec{
+		{"message", 1, false},
+		{"file", 3, false},
+		{"reedit-message", 3, false},
+		{"reuse-message", 3, false},
+		{"fixup", 3, false},
+		{"squash", 2, false},
+		{"template", 2, false},
+		{"author", 2, false},
+		{"date", 2, false},
+		{"cleanup", 1, false},
+		{"trailer", 2, false},
+		{"pathspec-from-file", 11, false},
 	}
 
-	gitMergeFlagsWithArg = map[string]bool{
-		"-m":                true,
-		"-F":                true,
-		"--file":            true,
-		"-s":                true,
-		"--strategy":        true,
-		"-X":                true,
-		"--strategy-option": true,
-		"--into-name":       true,
-		"--cleanup":         true,
+	gitMergeValueLongOpts = []gitLongOptSpec{
+		{"file", 2, false},
+		{"strategy", 8, false},
+		{"strategy-option", 9, false},
+		{"into-name", 1, false},
+		{"cleanup", 2, false},
 	}
 
-	gitCherryPickFlagsWithArg = map[string]bool{
-		"-m":                true,
-		"--mainline":        true,
-		"-s":                true,
-		"--strategy":        true,
-		"-X":                true,
-		"--strategy-option": true,
-		"--cleanup":         true,
+	gitCherryPickValueLongOpts = []gitLongOptSpec{
+		{"mainline", 1, false},
+		{"strategy", 8, false},
+		{"strategy-option", 9, false},
+		{"cleanup", 2, false},
+		{"empty", 2, false},
 	}
 
-	gitAmFlagsWithArg = map[string]bool{
-		"-p":             true,
-		"-C":             true,
-		"--directory":    true,
-		"--exclude":      true,
-		"--include":      true,
-		"--whitespace":   true,
-		"--patch-format": true,
-		"--quoted-cr":    true,
+	gitAmValueLongOpts = []gitLongOptSpec{
+		{"directory", 1, false},
+		{"exclude", 2, false},
+		{"include", 3, false},
+		{"whitespace", 1, false},
+		{"patch-format", 1, false},
+		{"quoted-cr", 3, false},
+		{"empty", 2, false},
 	}
 
-	gitRebaseFlagsWithArg = map[string]bool{
-		"--onto":            true,
-		"-s":                true,
-		"--strategy":        true,
-		"-X":                true,
-		"--strategy-option": true,
-		"-x":                true,
-		"--exec":            true,
-		"--whitespace":      true,
-		"-C":                true,
-		"--empty":           true,
+	gitRebaseValueLongOpts = []gitLongOptSpec{
+		{"onto", 1, false},
+		{"strategy", 8, false},
+		{"strategy-option", 9, false},
+		{"exec", 2, false},
+		{"whitespace", 1, false},
+		{"empty", 2, false},
 	}
 
 	ghPRMutatingSubcommands = map[string]bool{
@@ -2444,31 +2428,31 @@ func commandBaseName(raw string) string {
 }
 
 type wrapperFlagSpec struct {
-	longFlagsWithArg map[string]bool
+	longValueOpts    []gitLongOptSpec
 	shortValueFlags  string
 	positionalPrefix int
 }
 
 var wrapperFlagSpecs = map[string]wrapperFlagSpec{
 	"sudo": {
-		longFlagsWithArg: map[string]bool{
-			"--user":            true,
-			"--group":           true,
-			"--close-from":      true,
-			"--prompt":          true,
-			"--host":            true,
-			"--role":            true,
-			"--type":            true,
-			"--other-user":      true,
-			"--chdir":           true,
-			"--chroot":          true,
-			"--command-timeout": true,
+		longValueOpts: []gitLongOptSpec{
+			{"user", 1, false},
+			{"group", 1, false},
+			{"close-from", 2, false},
+			{"prompt", 3, false},
+			{"host", 2, false},
+			{"role", 2, false},
+			{"type", 1, false},
+			{"other-user", 1, false},
+			{"chdir", 3, false},
+			{"chroot", 3, false},
+			{"command-timeout", 2, false},
 		},
 		shortValueFlags: "ugCphrtUDRT",
 	},
 	"nice": {
-		longFlagsWithArg: map[string]bool{
-			"--adjustment": true,
+		longValueOpts: []gitLongOptSpec{
+			{"adjustment", 1, false},
 		},
 		shortValueFlags: "n",
 	},
@@ -2476,17 +2460,17 @@ var wrapperFlagSpecs = map[string]wrapperFlagSpec{
 		shortValueFlags: "a",
 	},
 	"timeout": {
-		longFlagsWithArg: map[string]bool{
-			"--signal":     true,
-			"--kill-after": true,
+		longValueOpts: []gitLongOptSpec{
+			{"signal", 1, false},
+			{"kill-after", 1, false},
 		},
 		shortValueFlags:  "sk",
 		positionalPrefix: 1,
 	},
 	"time": {
-		longFlagsWithArg: map[string]bool{
-			"--format": true,
-			"--output": true,
+		longValueOpts: []gitLongOptSpec{
+			{"format", 1, false},
+			{"output", 1, false},
 		},
 		shortValueFlags: "fo",
 	},
@@ -2762,7 +2746,7 @@ func stepNonEnvWrapperFlag(base string, spec wrapperFlagSpec, tokens []string, i
 			return i
 		}
 	}
-	if spec.longFlagsWithArg[tok] {
+	if matchesAnyGitLongOpt(tok, spec.longValueOpts) {
 		if i < len(tokens) {
 			return i + 1
 		}
@@ -2906,13 +2890,20 @@ func unwrapCommandTokens(tokens []string, dialect shellDialect, st *shellParseSt
 	return "", nil, envVars
 }
 
-var fishLongValueFlags = map[string]bool{
-	"--debug":           true,
-	"--debug-output":    true,
-	"--profile":         true,
-	"--profile-startup": true,
-	"--features":        true,
-}
+var (
+	fishPayloadLongOpts = []gitLongOptSpec{
+		{"command", 1, true},
+		{"init-command", 3, true},
+	}
+
+	fishLongValueOpts = []gitLongOptSpec{
+		{"debug", 5, false},
+		{"debug-output", 6, false},
+		{"profile", 7, false},
+		{"profile-startup", 8, false},
+		{"features", 1, false},
+	}
+)
 
 func extractCmdSubshellPayload(args []string, st *shellParseState) (string, bool) {
 	for i := 0; i < len(args); i++ {
@@ -3015,6 +3006,20 @@ func consumeFishShortFlag(args []string, idx int) (nextIdx int, payload string, 
 	return idx + 1, "", false
 }
 
+func consumeFishLongPayloadOpt(args []string, i int) (nextIdx int, payload string, matched, hasPayload bool) {
+	arg := args[i]
+	if !matchesAnyGitLongOpt(arg, fishPayloadLongOpts) {
+		return i, "", false, false
+	}
+	if _, val, hasEq := strings.Cut(arg, "="); hasEq {
+		return i + 1, val, true, true
+	}
+	if i+1 < len(args) {
+		return i + 2, args[i+1], true, true
+	}
+	return len(args), "", true, false
+}
+
 func extractFishPayloads(args []string) []nestedPayload {
 	var payloads []nestedPayload
 	for i := 0; i < len(args); {
@@ -3022,25 +3027,14 @@ func extractFishPayloads(args []string) []nestedPayload {
 		if arg == "--" {
 			break
 		}
-		if arg == "--command" || arg == "--init-command" {
-			if i+1 < len(args) {
-				payloads = append(payloads, nestedPayload{cmd: args[i+1], dialect: shellDialectFish})
-				i += 2
-				continue
+		if nextIdx, payload, matched, hasPayload := consumeFishLongPayloadOpt(args, i); matched {
+			if hasPayload {
+				payloads = append(payloads, nestedPayload{cmd: payload, dialect: shellDialectFish})
 			}
-			break
-		}
-		if payload, ok := strings.CutPrefix(arg, "--command="); ok {
-			payloads = append(payloads, nestedPayload{cmd: payload, dialect: shellDialectFish})
-			i++
+			i = nextIdx
 			continue
 		}
-		if payload, ok := strings.CutPrefix(arg, "--init-command="); ok {
-			payloads = append(payloads, nestedPayload{cmd: payload, dialect: shellDialectFish})
-			i++
-			continue
-		}
-		if arg == "+o" || fishLongValueFlags[arg] {
+		if arg == "+o" || matchesAnyGitLongOpt(arg, fishLongValueOpts) {
 			i += 2
 			continue
 		}
@@ -3412,19 +3406,19 @@ func isForcePushCommand(subcmd string, subArgs []string) bool {
 func gitSubcommandFlagTakesArg(subcmd, flag string) bool {
 	switch subcmd {
 	case "commit":
-		return gitCommitFlagsWithArg[flag]
+		return matchesAnyGitLongOpt(flag, gitCommitValueLongOpts)
 	case "push":
-		return flag == "-o" || matchesAnyGitLongOpt(flag, gitPushValueLongOpts)
+		return matchesAnyGitLongOpt(flag, gitPushValueLongOpts)
 	case "merge":
-		return gitMergeFlagsWithArg[flag]
+		return matchesAnyGitLongOpt(flag, gitMergeValueLongOpts)
 	case "cherry-pick":
-		return gitCherryPickFlagsWithArg[flag]
+		return matchesAnyGitLongOpt(flag, gitCherryPickValueLongOpts)
 	case "am":
-		return gitAmFlagsWithArg[flag]
+		return matchesAnyGitLongOpt(flag, gitAmValueLongOpts)
 	case "rebase":
-		return gitRebaseFlagsWithArg[flag]
+		return matchesAnyGitLongOpt(flag, gitRebaseValueLongOpts)
 	case "pull":
-		return gitPullFlagsWithArg[flag]
+		return matchesAnyGitLongOpt(flag, gitPullValueLongOpts)
 	default:
 		return false
 	}
@@ -3445,7 +3439,7 @@ func gitSubcommandShortFlagSpec(subcmd string) (valueFlags, targetFlags string) 
 	case "rebase":
 		return "sXxC", ""
 	case "pull":
-		return "sXo", ""
+		return "sXoj", ""
 	default:
 		return "", ""
 	}
