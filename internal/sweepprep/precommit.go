@@ -501,12 +501,35 @@ func runPreCommitChecks(
 	return results, nil
 }
 
+func buildPreCommitNonConvergenceCheck(warnings []findings.NonConvergenceWarning, ack bool) *checks.CheckResult {
+	if len(warnings) == 0 {
+		return nil
+	}
+	parts := make([]string, 0, len(warnings))
+	for _, w := range warnings {
+		safeFile := prescreens.RedactSecretsInText(w.File)
+		if len(w.Rounds) > 0 {
+			parts = append(parts, fmt.Sprintf("%s (R%d-R%d)", safeFile, w.Rounds[0], w.Rounds[len(w.Rounds)-1]))
+		} else {
+			parts = append(parts, safeFile)
+		}
+	}
+	nc := resolveSweepNonConvergenceCheck(checks.CheckResult{
+		Name:   "non_convergence",
+		Status: checks.StatusWarn,
+		Detail: fmt.Sprintf("2+ consecutive rounds on same file: %s — pause for owner design check-in", strings.Join(parts, ", ")),
+	}, ack)
+	return &nc
+}
+
 func loadPriorFindingsForPreCommit(
 	ctx context.Context,
 	root string,
+	cfg *config.Config,
 	resolvedHome string,
 	branch string,
-) (*PreCommitPriorFindings, string, checks.CheckResult) {
+	ackNonConvergence bool,
+) (*PreCommitPriorFindings, string, checks.CheckResult, *checks.CheckResult) {
 	listOpts := findings.ListOptions{
 		StatusFilter: "all",
 		HomeDir:      resolvedHome,
@@ -530,7 +553,7 @@ func loadPriorFindingsForPreCommit(
 			Status: checks.StatusFail,
 			Detail: safeErr,
 		}
-		return prior, safeErr, check
+		return prior, safeErr, check, nil
 	}
 
 	items := make([]findings.FindingItem, len(listRes.Items))
@@ -550,6 +573,12 @@ func loadPriorFindingsForPreCommit(
 		Items:                   items,
 	}
 
+	var nonConvCheck *checks.CheckResult
+	isLight := cfg != nil && strings.EqualFold(strings.TrimSpace(cfg.Profile), "light")
+	if !isLight && listRes.NonConvergenceWarning && len(listRes.NonConvergenceWarnings) > 0 {
+		nonConvCheck = buildPreCommitNonConvergenceCheck(listRes.NonConvergenceWarnings, ackNonConvergence)
+	}
+
 	if pf.FollowupCheckinRequired || len(pf.MissingDropReasons) > 0 {
 		var alerts []string
 		if pf.FollowupCheckinRequired {
@@ -562,7 +591,7 @@ func loadPriorFindingsForPreCommit(
 			Name:   "prior_findings",
 			Status: checks.StatusWarn,
 			Detail: strings.Join(alerts, "; "),
-		}
+		}, nonConvCheck
 	}
 
 	if !pf.Exists {
@@ -570,7 +599,7 @@ func loadPriorFindingsForPreCommit(
 			Name:   "prior_findings",
 			Status: checks.StatusPass,
 			Detail: fmt.Sprintf("no prior findings ledger (%s)", pf.StorageMode),
-		}
+		}, nonConvCheck
 	}
 
 	return pf, "", checks.CheckResult{
@@ -584,7 +613,7 @@ func loadPriorFindingsForPreCommit(
 			pf.ClosedCount,
 			pf.DroppedCount,
 		),
-	}
+	}, nonConvCheck
 }
 
 func prioritizeTriageDomain(routing *skills.DiffSkillRouting) {
@@ -756,9 +785,14 @@ func runPreCommitChecksPhase(
 		}
 	}
 
-	priorFindings, priorFindingsErrNote, priorCheck := loadPriorFindingsForPreCommit(ctx, root, resolvedHome, gitState.branch)
+	priorFindings, priorFindingsErrNote, priorCheck, nonConvCheck := loadPriorFindingsForPreCommit(
+		ctx, root, cfg, resolvedHome, gitState.branch, opts.AckNonConvergence,
+	)
 	if !opts.SkipChecks || priorCheck.Status == checks.StatusFail {
 		checkList = append(checkList, priorCheck)
+	}
+	if !opts.SkipChecks && nonConvCheck != nil {
+		checkList = append(checkList, *nonConvCheck)
 	}
 
 	var testResult *TestRunResult

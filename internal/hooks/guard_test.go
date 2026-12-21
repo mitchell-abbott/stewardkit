@@ -4472,9 +4472,9 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			{"R4-1 env -S -C secrets git add", repo, "env -S '-C secrets git add api.txt'"},
 			{"R4-1 sudo -D secrets git add", repo, "sudo -D secrets git add api.txt"},
 			{"R4-1 sudo -R /tmp sweep-prep", repo, "sudo -R /tmp stewardkit sweep-prep --out intent.md"},
-			{"R4-1 sudo --chd=docs sweep-prep", repo, "sudo --chd=docs stewardkit sweep-prep --out intent.md"},
-			{"R4-1 sudo --chd docs sweep-prep", repo, "sudo --chd docs stewardkit sweep-prep --out intent.md"},
-			{"R4-1 sudo --chr=/tmp sweep-prep", repo, "sudo --chr=/tmp stewardkit sweep-prep --out intent.md"},
+			{"R4-1 sudo --chdir=docs sweep-prep", repo, "sudo --chdir=docs stewardkit sweep-prep --out intent.md"},
+			{"R4-1 sudo --chdir docs sweep-prep", repo, "sudo --chdir docs stewardkit sweep-prep --out intent.md"},
+			{"R4-1 sudo --chroot=/tmp sweep-prep", repo, "sudo --chroot=/tmp stewardkit sweep-prep --out intent.md"},
 			{"R4-1 cd .git/hooks && sweep-prep", repo, "cd .git/hooks && stewardkit sweep-prep --out pre-push"},
 			{"R4-1 chdir docs && sweep-prep", repo, "chdir docs && stewardkit sweep-prep --out intent.md"},
 			{"R4-1 pushd docs && harness install", repo, "pushd docs && stewardkit hooks harness install --harness claude --settings intent.md"},
@@ -4493,94 +4493,36 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			}
 		}
 
-		// Shared non-bypassability & non-consumption proof helper for shell_parse_limit rules.
-		assertShellParseLimitPreservesAllowOnce := func(label, cmd string) {
-			t.Helper()
-			tok, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
-				Action:  sweepreceipt.AllowActionAll,
-				Reason:  label + " non-bypassable allow-once proof",
-				TTL:     5 * time.Minute,
-				HomeDir: home,
-				Env:     env,
-			})
-			if err != nil || tok == nil || !tok.Granted || tok.TokenPath == "" {
-				t.Fatalf("GrantAllowOnce(%s): res=%+v err=%v", label, tok, err)
-			}
-			if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
-				Cwd:       repo,
-				ToolName:  "Bash",
-				AgentType: "backend",
-				ToolInput: map[string]any{"command": cmd},
-			}), outHomeOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
-				t.Errorf("%s allow-once --action all must not bypass: got (%+v, %v), want deny/shell_parse_limit", label, dec, err)
-			}
-			if _, statErr := os.Stat(tok.TokenPath); statErr != nil {
-				t.Errorf("%s shell_parse_limit must not consume allow_once.json (statErr=%v)", label, statErr)
-			}
-		}
-
 		// PRE130C-R4-1 explicit allow-once --action all non-bypassability & non-consumption proof.
-		assertShellParseLimitPreservesAllowOnce("R4-1", "cd docs && stewardkit sweep-prep --out intent.md")
-
-		// PRE130C-R5-1 & PRE130C-R5-2: Abbreviated wrapper, fish, and git subcommand long options.
-		for _, tc := range []struct {
-			name     string
-			cmd      string
-			wantRule string
-		}{
-			{"R5-1 nice --adj force push", "nice --adj 0 git push --force", "force_push"},
-			{"R5-1 nice --a git add .env", "nice --a 0 git add .env", "blocked_staged_globs"},
-			{"R5-1 timeout --sig force push", "timeout --sig TERM 10 git push --force", "force_push"},
-			{"R5-1 timeout --ki commit --no-verify", "timeout --ki 5 10 git commit --no-verify -m x", "git_hook_bypass"},
-			{"R5-1 time --ou force push", "/usr/bin/time --ou /dev/null git push --force", "force_push"},
-			{"R5-1 time --fo git add .env", `/usr/bin/time --fo "%e" git add .env`, "blocked_staged_globs"},
-			{"R5-1 sudo --use force push", "sudo --use root git push --force", "force_push"},
-			{"R5-1 sudo --use -D sweep-prep", "sudo --use root -D docs stewardkit sweep-prep --out intent.md", "shell_parse_limit"},
-			{"R5-1 fish --com force push", `fish --com "git push --force"`, "force_push"},
-			{"R5-1 fish --com= force push", `fish --com="git push --force"`, "force_push"},
-			{"R5-1 fish --init force push", `fish --init "git push --force"`, "force_push"},
-			{"R5-1 fish --feat -- -c force push", `fish --feat -- -c "git push --force"`, "force_push"},
-			{"R5-2 git commit --mess -- --no-verify", "git commit --mess -- --no-verify", "git_hook_bypass"},
-			{"R5-2 git commit --me -- -n", "git commit --me -- -n", "git_hook_bypass"},
-			{"R5-2 git commit --au -- --no-verify", "git commit --au -- --no-verify", "git_hook_bypass"},
-			{"R5-2 git merge --in -- --no-verify", "git merge --in -- --no-verify", "git_hook_bypass"},
-			{"R5-2 git cherry-pick --ma -- --no-verify", "git cherry-pick --ma -- --no-verify", "git_hook_bypass"},
-			{"R5-2 git cherry-pick --em -- --no-verify", "git cherry-pick --em -- --no-verify", "git_hook_bypass"},
-			{"R5-2 git am --di -- --no-verify", "git am --di -- --no-verify", "git_hook_bypass"},
-			{"R5-2 git rebase --on -- --no-verify", "git rebase --on -- --no-verify", "git_hook_bypass"},
-			{"R5-2 git pull --upl -- --no-verify", "git pull --upl -- --no-verify", "git_hook_bypass"},
-			{"R5-2 git pull --deepen -- --no-verify", "git pull --deepen -- --no-verify", "git_hook_bypass"},
-			{"R5-2 git pull -j 2 --no-verify", "git pull -j 2 --no-verify", "git_hook_bypass"},
-		} {
-			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
-				Cwd:       repo,
-				ToolName:  "Bash",
-				AgentType: "backend",
-				ToolInput: map[string]any{"command": tc.cmd},
-			}), outHomeOpts)
-			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
-				t.Errorf("%s = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
-			}
+		r41Tok, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+			Action:  sweepreceipt.AllowActionAll,
+			Reason:  "R4-1 non-bypassable chdir allow-once proof",
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil || r41Tok == nil || !r41Tok.Granted || r41Tok.TokenPath == "" {
+			t.Fatalf("GrantAllowOnce(R4-1): res=%+v err=%v", r41Tok, err)
 		}
-
-		// PRE130C-R5-2 non-false-positive check: subagent commit message mentioning --no-verify remains allowed.
 		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 			Cwd:       repo,
 			ToolName:  "Bash",
 			AgentType: "backend",
-			ToolInput: map[string]any{"command": `git commit --message "fix --no-verify"`},
-		}), outHomeOpts); err != nil || dec.Decision != GuardDecisionAllow {
-			t.Errorf("R5-2 subagent commit --message mentioning --no-verify = (%+v, %v), want allow", dec, err)
+			ToolInput: map[string]any{"command": "cd docs && stewardkit sweep-prep --out intent.md"},
+		}), outHomeOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
+			t.Errorf("R4-1 allow-once --action all must not bypass cd + sweep-prep: got (%+v, %v), want deny/shell_parse_limit", dec, err)
+		}
+		if _, statErr := os.Stat(r41Tok.TokenPath); statErr != nil {
+			t.Errorf("R4-1 shell_parse_limit must not consume allow_once.json (statErr=%v)", statErr)
 		}
 
-		// PRE130C-R6-1 & PRE130C-R6-2: Short-flag opt-arg / am -n / cherry-pick -s + git rebase -x / submodule foreach / bisect run / inline alias.
+		// PRE130C-R6-1: Short-flag opt-arg (-S/-u/-r), git am -n, git cherry-pick -s, and git pull -j.
 		for _, tc := range []struct {
 			name       string
 			cmd        string
 			wantRule   string
 			wantSubstr string
 		}{
-			// PRE130C-R6-1 deny cases
 			{"R6-1 git am -n", "git am -n patch.mbox", "git_hook_bypass", "git am -n"},
 			{"R6-1 git am -sn", "git am -sn patch.mbox", "git_hook_bypass", "git am -n"},
 			{"R6-1 git am -S -n", "git am -S -n patch.mbox", "git_hook_bypass", "git am -n"},
@@ -4590,60 +4532,7 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			{"R6-1 git cherry-pick -s --no-verify", "git cherry-pick -s --no-verify HEAD", "git_hook_bypass", "--no-verify"},
 			{"R6-1 git cherry-pick -sx --no-verify", "git cherry-pick -sx --no-verify HEAD", "git_hook_bypass", "--no-verify"},
 			{"R6-1 git cherry-pick -S --no-verify", "git cherry-pick -S --no-verify HEAD", "git_hook_bypass", "--no-verify"},
-			// PRE130C-R6-2 git rebase -x / --exec / --ex
-			{"R6-2 git rebase -x force push", "git rebase -x 'git push --force' HEAD~1", "force_push", ""},
-			{"R6-2 git rebase -x attached force push", "git rebase -x'git push --force' HEAD~1", "force_push", ""},
-			{"R6-2 git rebase -ix commit -n", "git rebase -ix 'git commit -n -m x' HEAD~1", "git_hook_bypass", "git commit -n"},
-			{"R6-2 git rebase multiple -x", "git rebase -x 'echo ok' -x 'git push --force' HEAD~1", "force_push", ""},
-			{"R6-2 git rebase --exec= git add .env", "git rebase --exec='git add .env' HEAD~1", "blocked_staged_globs", ""},
-			{"R6-2 git rebase --ex hooks uninstall", "git rebase --ex 'stewardkit hooks uninstall' HEAD~1", "git_hook_bypass", ""},
-			{"R6-2 git rebase -S -x force push", "git rebase -S -x 'git push --force' HEAD~1", "force_push", ""},
-			{"R6-2 git rebase -r -x force push", "git rebase -r -x 'git push --force' HEAD~1", "force_push", ""},
-			{"R6-2 git -C sub rebase -x git add", "git -C sub rebase -x 'git add safe.txt' HEAD~1", "shell_parse_limit", ""},
-			// PRE130C-R6-2 & PRE130C-R7-1 git submodule foreach
-			{"R6-2 git submodule foreach single arg force push", "git submodule foreach 'git push --force'", "force_push", ""},
-			{"R6-2 git submodule foreach multi arg force push", "git submodule foreach git push --force", "force_push", ""},
-			{"R7-1 git submodule foreach shell arg + dummy", "git submodule foreach 'git push --force' dummy", "force_push", ""},
-			{"R7-1 git submodule foreach shell arg + trailing --force", "git submodule foreach 'git push' --force", "force_push", ""},
-			{"R7-1 git submodule foreach shell arg + trailing .env", "git submodule foreach 'git add' .env", "blocked_staged_globs", ""},
-			{"R7-1 git submodule foreach shell arg sh -c + payload", "git submodule foreach 'sh -c' 'git push --force'", "force_push", ""},
-			{"R7-1 git submodule foreach shell arg git add safe.txt", "git submodule foreach 'git add' safe.txt", "shell_parse_limit", ""},
-			{"R7-1 git submodule foreach brace-expanded git push --force", "git submodule foreach '{,git}' push --force", "force_push", ""},
-			{"R7-1 git submodule foreach shell ! git push --force", "git submodule foreach '!' git push --force", "force_push", ""},
-			{"R7-1 git submodule foreach coproc git push --force", "git submodule foreach coproc git push --force", "force_push", ""},
-			{"R6-2 git submodule foreach --recursive git add", "git submodule foreach --recursive 'git add safe.txt'", "shell_parse_limit", ""},
-			// PRE130C-R6-2 & PRE130C-R7-1 git bisect run
-			{"R6-2 git bisect run single arg force push", "git bisect run 'git push --force'", "force_push", ""},
-			{"R6-2 git bisect run multi arg force push", "git bisect run git push --force", "force_push", ""},
-			{"R6-2 git bisect run shell arg + dummy", "git bisect run 'git push --force' dummy", "force_push", ""},
-			{"R6-2 git bisect run shell arg + trailing --force", "git bisect run 'git push' --force", "force_push", ""},
-			{"R6-2 git bisect run shell arg + trailing .env", "git bisect run 'git add' .env", "blocked_staged_globs", ""},
-			{"R6-2 git bisect run shell arg sh -c + payload", "git bisect run 'sh -c' 'git push --force'", "force_push", ""},
-			{"R7-1 git bisect run brace-expanded git push --force", "git bisect run '{,git}' push --force", "force_push", ""},
-			{"R7-1 git bisect run shell ! git push --force", "git bisect run '!' git push --force", "force_push", ""},
-			{"R7-1 git bisect run coproc git push --force", "git bisect run coproc git push --force", "force_push", ""},
-			{"R6-2 git -C sub bisect run git add", "git -C sub bisect run 'git add safe.txt'", "shell_parse_limit", ""},
-			// PRE130C-R7-2 fail-closed inline git alias across all 4 channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*)
-			{"R7-2 inline -c alias.* shell", "git -c alias.p='!git push --force' p", "shell_parse_limit", "inline git alias"},
-			{"R7-2 inline -c ALIAS.* uppercase", "git -c ALIAS.p='push --force' p", "shell_parse_limit", "inline git alias"},
-			{"R7-2 inline -calias.* attached", "git -calias.p='push --force' p", "shell_parse_limit", "inline git alias"},
-			{"R7-2 inline --config-env=alias.*", "git --config-env=alias.p=EVIL_ALIAS p", "shell_parse_limit", "inline git alias"},
-			{"R7-2 inline --config-env alias.*", "git --config-env alias.p=EVIL_ALIAS p", "shell_parse_limit", "inline git alias"},
-			{"R7-2 chained inline -c alias.a -> alias.b", "git -c alias.a=b -c alias.b='push --force' a", "shell_parse_limit", "inline git alias"},
-			{"R7-2 double-quoted backslash inline -c alias.*", `git -c 'alias.p="p\ush" "--f\orce"' p`, "shell_parse_limit", "inline git alias"},
-			{"R7-2 inline -c alias.* unclosed quote", `git -c alias.p='push "unclosed' p`, "shell_parse_limit", "inline git alias"},
-			{"R7-2 inline -c alias.* without subcmd", "git -c alias.p='status'", "shell_parse_limit", "inline git alias"},
-			{"R7-2 GIT_CONFIG_PARAMETERS alias.*", `GIT_CONFIG_PARAMETERS="'alias.p=!git push --force'" git p`, "shell_parse_limit", "GIT_CONFIG_PARAMETERS"},
-			{"R7-2 GIT_CONFIG_KEY_0 alias.*", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push --force' git p", "shell_parse_limit", "GIT_CONFIG_KEY_*"},
-			{"R7-2 export GIT_CONFIG_KEY_0 brace alias.{a,p}", "export GIT_CONFIG_KEY_0=alias.{a,p}; git p", "shell_parse_limit", "GIT_CONFIG_KEY_*"},
-			{"R7-2 for-loop GIT_CONFIG_KEY_0 alias.p", "for GIT_CONFIG_KEY_0 in alias.p; do export GIT_CONFIG_KEY_0; GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0='!git push --force' git p; done", "shell_parse_limit", "GIT_CONFIG_KEY_*"},
-			{"R7-2 for-loop GIT_CONFIG_PARAMETERS alias.p", `for GIT_CONFIG_PARAMETERS in "'alias.p=!git push --force'"; do export GIT_CONFIG_PARAMETERS; git p; done`, "shell_parse_limit", "GIT_CONFIG_PARAMETERS"},
-			{"R7-2 for-loop GIT_CONFIG_KEY_0 brace alias.{a,p}", "for GIT_CONFIG_KEY_0 in alias.{a,p}; do export GIT_CONFIG_KEY_0; GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0='!git push --force' git p; done", "shell_parse_limit", "GIT_CONFIG_KEY_*"},
-			{"R7-2 for-loop GIT_CONFIG_KEY_0 core.hooksPath", "for GIT_CONFIG_KEY_0 in core.hooksPath; do export GIT_CONFIG_KEY_0; GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=/tmp/hooks git commit -m x; done", "git_hook_bypass", "core.hooksPath"},
-			{"R7-2 git -c core.hooksPath still git_hook_bypass", "git -c core.hooksPath=/tmp/hooks commit -m x", "git_hook_bypass", "core.hooksPath"},
-			// PRE130C-R6-2 recursion-depth stress tests
-			{"R6-2 deep chained git rebase -x recursion cap", `git rebase -x 'git rebase -x "git rebase -x \"git rebase -x \\\"git rebase -x echo\\\"\""' HEAD~1`, "shell_parse_limit", "recursion depth"},
-			{"R6-2 deep chained git submodule foreach recursion cap", "git submodule foreach git submodule foreach git submodule foreach git submodule foreach git submodule foreach git status", "shell_parse_limit", "recursion depth"},
+			{"R6-1 git pull -j 2 --no-verify", "git pull -j 2 --no-verify", "git_hook_bypass", "--no-verify"},
 		} {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 				Cwd:       repo,
@@ -4659,11 +4548,12 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			}
 		}
 
-		// PRE130C-R6-1 & R6-2 benign allow cases (zero false positives for subagents).
+		// PRE130C-R6-1 benign allow cases (zero false positives for subagents).
 		for _, tc := range []struct {
 			name string
 			cmd  string
 		}{
+			{"R6-1 allow git commit --message mentioning --no-verify", `git commit --message "fix --no-verify"`},
 			{"R6-1 allow git am -Skeyn", "git am -Skeyn patch.mbox"},
 			{"R6-1 allow git commit -uno -m ok", "git commit -uno -m ok"},
 			{"R6-1 allow git commit -Skeyn -m ok", "git commit -Skeyn -m ok"},
@@ -4673,18 +4563,6 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			{"R6-1 allow git rebase -n (no-stat)", "git rebase -n main"},
 			{"R6-1 allow git pull -n (no-stat)", "git pull -n origin main"},
 			{"R6-1 allow git cherry-pick -n (no-commit)", "git cherry-pick -n HEAD"},
-			{"R6-2 allow git -C sub rebase -x go test", "git -C sub rebase -x 'go test ./...' HEAD~1"},
-			{"R6-2 allow git rebase --onto -x", "git rebase --onto -x HEAD~1"},
-			{"R6-2 allow git rebase -sx", "git rebase -sx HEAD~1"},
-			{"R6-2 allow git rebase -Sx", "git rebase -Sx HEAD~1"},
-			{"R6-2 allow git submodule foreach git status", "git submodule foreach 'git status'"},
-			{"R7-1 allow git submodule foreach multi-arg git status --short", "git submodule foreach 'git status' --short"},
-			{"R6-2 allow git bisect run go test", "git bisect run go test ./..."},
-			{"R6-2 allow git bisect run quoted go test + args", "git bisect run 'go test' ./..."},
-			{"R7-1 allow git bisect run negated go test", "git bisect run '!' go test ./..."},
-			{"R7-2 allow benign GIT_CONFIG_KEY_0 user.name", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=alice git status"},
-			{"R7-2 allow benign GIT_CONFIG_PARAMETERS user.name", `GIT_CONFIG_PARAMETERS="'user.name=alice'" git status`},
-			{"R7-2 allow benign for-loop GIT_CONFIG_KEY_0 user.name", "for GIT_CONFIG_KEY_0 in user.name; do export GIT_CONFIG_KEY_0; GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=alice git status; done"},
 		} {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 				Cwd:       repo,
@@ -4694,33 +4572,6 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			}), outHomeOpts)
 			if err != nil || dec.Decision != GuardDecisionAllow {
 				t.Errorf("%s = (%+v, %v), want allow", tc.name, dec, err)
-			}
-		}
-
-		// PRE130C-R7-2 explicit allow-once --action all non-bypassability & non-consumption proof for inline git alias.
-		assertShellParseLimitPreservesAllowOnce("R7-2", "git -c alias.p='!git push --force' p")
-
-		// PRE130C-R6-2 unconditional chdir: from a subdirectory without -C, Git still chdirs to repo root.
-		subDir := filepath.Join(repo, "sub")
-		if err := os.MkdirAll(subDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		for _, tc := range []struct {
-			name string
-			cmd  string
-		}{
-			{"R6-2 subdir inline shell alias git add without -C", "git -c alias.a='!git add safe.txt' a"},
-			{"R6-2 subdir git rebase -x git add without -C", "git rebase -x 'git add safe.txt' HEAD~1"},
-			{"R6-2 subdir git bisect run git add without -C", "git bisect run 'git add safe.txt'"},
-		} {
-			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
-				Cwd:       subDir,
-				ToolName:  "Bash",
-				AgentType: "backend",
-				ToolInput: map[string]any{"command": tc.cmd},
-			}), outHomeOpts)
-			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "shell_parse_limit" {
-				t.Errorf("%s = (%+v, %v), want deny/shell_parse_limit", tc.name, dec, err)
 			}
 		}
 

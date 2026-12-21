@@ -409,6 +409,79 @@ protected_files = ["protected.txt"]
 		}
 	})
 
+	t.Run("SweepPrepAckNonConvergenceCLI", func(t *testing.T) {
+		t.Parallel()
+		repo, home := setupWave5AProjectRepo(t, "")
+		stdCfg := strings.Join([]string{
+			`[stewardkit]`,
+			`profile = "standard"`,
+			`harnesses = ["claude"]`,
+			``,
+			`[stewardkit.git]`,
+			`default_branch = "main"`,
+			`delivery_mode = "direct-merge"`,
+			``,
+			`[stewardkit.hygiene]`,
+			`min_free_disk_gb = 0`,
+			``,
+			`[stewardkit.docs]`,
+			`findings = "docs/findings.md"`,
+			``,
+		}, "\n")
+		if err := os.WriteFile(filepath.Join(repo, ".stewardkit.toml"), []byte(stdCfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runCLIJSONOK(t, "sync standard repo", "sync", repo, "--json")
+		runGitFixture(t, repo, "add", "-A")
+		runGitFixture(t, repo, "commit", "-m", "switch to standard profile")
+
+		runGitFixture(t, repo, "checkout", "-b", "feat/nonconv-cli")
+		if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n\nfunc V() int { return 2 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		findingsBody := strings.Join([]string{
+			"# Findings",
+			"",
+			"## Active Branch Findings",
+			"| ID | Triage | Bar | Status | Summary |",
+			"| --- | --- | --- | --- | --- |",
+			"| `R1-1` | Keep | Bug | Closed | First fix in `app.go:3` |",
+			"| `R2-1` | Keep | Bug | Open | Second round hit in `app.go:3` |",
+			"",
+		}, "\n")
+		if err := os.WriteFile(filepath.Join(repo, "docs", "findings.md"), []byte(findingsBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitFixture(t, repo, "add", "-A")
+		runGitFixture(t, repo, "commit", "-m", "two rounds on app.go")
+
+		// Without --ack-non-convergence: exit 1, ok=false, freeze_active=false, non_convergence=FAIL.
+		codeFail, outFail, errFail := runCLI(t, nil,
+			"sweep-prep", repo, "--base", "main", "--freeze", "--no-skills", "--home", home, "--json",
+		)
+		if codeFail != 1 {
+			t.Fatalf("sweep-prep without --ack-non-convergence exit = %d, want 1 (out=%s err=%s)", codeFail, outFail, errFail)
+		}
+		failPayload := decodeSingleJSONObject(t, "sweep-prep nonconv fail", outFail)
+		if failPayload["ok"] != false || failPayload["freeze_active"] != false {
+			t.Errorf("sweep-prep fail payload ok=%v freeze_active=%v, want false/false", failPayload["ok"], failPayload["freeze_active"])
+		}
+
+		// With --ack-non-convergence: exit 0, ok=true, freeze_active=true.
+		ackPayload := runCLIJSONOK(t, "sweep-prep --ack-non-convergence",
+			"sweep-prep", repo, "--base", "main", "--freeze", "--ack-non-convergence", "--no-skills", "--home", home, "--json",
+		)
+		if ackPayload["freeze_active"] != true {
+			t.Errorf("sweep-prep --ack-non-convergence freeze_active = %v, want true", ackPayload["freeze_active"])
+		}
+		runCLIJSONOK(t, "sweep-prep --unfreeze",
+			"sweep-prep", repo, "--unfreeze", "--home", home, "--json",
+		)
+	})
+
 	t.Run("GlobalModeZeroRepoFootprint", func(t *testing.T) {
 		t.Parallel()
 		home := t.TempDir()

@@ -62,6 +62,7 @@ type BaselineOptions struct {
 	OutPath               *string
 	SkipChecks            bool
 	AllowProtected        bool
+	AckNonConvergence     bool
 	IncludeSkills         *bool
 	RunTests              bool
 	TestCmd               *string
@@ -803,6 +804,7 @@ func resolveBaselineGitAndChecks(
 			dirty,
 			dirtyFiles,
 			opts.AllowProtected,
+			opts.AckNonConvergence,
 			resolvedHome,
 			opts.DiskUsageFn,
 			true,

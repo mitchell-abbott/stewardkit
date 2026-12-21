@@ -247,6 +247,7 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 			dirty,
 			dirtyFiles,
 			opts.AllowProtected,
+			opts.AckNonConvergence,
 			resolvedHome,
 			opts.DiskUsageFn,
 			true, // Scoped read-only analysis is valid on any branch (like baseline)

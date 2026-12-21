@@ -194,69 +194,86 @@ var (
 		"pull":        true,
 	}
 
-	gitPullValueLongOpts = []gitLongOptSpec{
-		{"strategy", 8, false},
-		{"strategy-option", 9, false},
-		{"server-option", 3, false},
-		{"depth", 3, false},
-		{"deepen", 3, false},
-		{"shallow-since", 9, false},
-		{"shallow-exclude", 9, false},
-		{"negotiation-tip", 9, false},
-		{"upload-pack", 3, false},
-		{"cleanup", 2, false},
-		{"jobs", 1, false},
-		{"refmap", 3, false},
+	gitPullFlagsWithArg = map[string]bool{
+		"-s":                true,
+		"--strategy":        true,
+		"-X":                true,
+		"--strategy-option": true,
+		"-o":                true,
+		"--server-option":   true,
+		"-j":                true,
+		"--jobs":            true,
+		"--depth":           true,
+		"--shallow-since":   true,
+		"--shallow-exclude": true,
+		"--negotiation-tip": true,
+		"--upload-pack":     true,
+		"--cleanup":         true,
 	}
 
-	gitCommitValueLongOpts = []gitLongOptSpec{
-		{"message", 1, false},
-		{"file", 3, false},
-		{"reedit-message", 3, false},
-		{"reuse-message", 3, false},
-		{"fixup", 3, false},
-		{"squash", 2, false},
-		{"template", 2, false},
-		{"author", 2, false},
-		{"date", 2, false},
-		{"cleanup", 1, false},
-		{"trailer", 2, false},
-		{"pathspec-from-file", 11, false},
+	gitCommitFlagsWithArg = map[string]bool{
+		"-m":                   true,
+		"--message":            true,
+		"-F":                   true,
+		"--file":               true,
+		"-c":                   true,
+		"--reedit-message":     true,
+		"-C":                   true,
+		"--reuse-message":      true,
+		"--fixup":              true,
+		"--squash":             true,
+		"-t":                   true,
+		"--template":           true,
+		"--author":             true,
+		"--date":               true,
+		"--cleanup":            true,
+		"--trailer":            true,
+		"--pathspec-from-file": true,
 	}
 
-	gitMergeValueLongOpts = []gitLongOptSpec{
-		{"file", 2, false},
-		{"strategy", 8, false},
-		{"strategy-option", 9, false},
-		{"into-name", 1, false},
-		{"cleanup", 2, false},
+	gitMergeFlagsWithArg = map[string]bool{
+		"-m":                true,
+		"-F":                true,
+		"--file":            true,
+		"-s":                true,
+		"--strategy":        true,
+		"-X":                true,
+		"--strategy-option": true,
+		"--into-name":       true,
+		"--cleanup":         true,
 	}
 
-	gitCherryPickValueLongOpts = []gitLongOptSpec{
-		{"mainline", 1, false},
-		{"strategy", 8, false},
-		{"strategy-option", 9, false},
-		{"cleanup", 2, false},
-		{"empty", 2, false},
+	gitCherryPickFlagsWithArg = map[string]bool{
+		"-m":                true,
+		"--mainline":        true,
+		"--strategy":        true,
+		"-X":                true,
+		"--strategy-option": true,
+		"--cleanup":         true,
 	}
 
-	gitAmValueLongOpts = []gitLongOptSpec{
-		{"directory", 1, false},
-		{"exclude", 2, false},
-		{"include", 3, false},
-		{"whitespace", 1, false},
-		{"patch-format", 1, false},
-		{"quoted-cr", 3, false},
-		{"empty", 2, false},
+	gitAmFlagsWithArg = map[string]bool{
+		"-p":             true,
+		"-C":             true,
+		"--directory":    true,
+		"--exclude":      true,
+		"--include":      true,
+		"--whitespace":   true,
+		"--patch-format": true,
+		"--quoted-cr":    true,
 	}
 
-	gitRebaseValueLongOpts = []gitLongOptSpec{
-		{"onto", 1, false},
-		{"strategy", 8, false},
-		{"strategy-option", 9, false},
-		{"exec", 2, false},
-		{"whitespace", 1, false},
-		{"empty", 2, false},
+	gitRebaseFlagsWithArg = map[string]bool{
+		"--onto":            true,
+		"-s":                true,
+		"--strategy":        true,
+		"-X":                true,
+		"--strategy-option": true,
+		"-x":                true,
+		"--exec":            true,
+		"--whitespace":      true,
+		"-C":                true,
+		"--empty":           true,
 	}
 
 	ghPRMutatingSubcommands = map[string]bool{
@@ -2166,13 +2183,14 @@ func parseNestedPayloads(payloads []nestedPayload, depth int, st *shellParseStat
 	}
 }
 
-func buildParsedShellCmd(bin string, envVars, args []string, parsedGit parsedGitCmd) parsedShellCmd {
+func buildParsedShellCmd(bin string, envVars, args []string) parsedShellCmd {
 	pc := parsedShellCmd{bin: bin, envVars: envVars, rawArgs: args}
 	if bin == "git" {
-		pc.gitSub = parsedGit.subcmd
-		pc.gitArgs = parsedGit.subArgs
-		pc.gitWorkDirs = parsedGit.workDirs
-		pc.gitConfigPairs = parsedGit.configPairs
+		parsed := parseGitSubcommand(args)
+		pc.gitSub = parsed.subcmd
+		pc.gitArgs = parsed.subArgs
+		pc.gitWorkDirs = parsed.workDirs
+		pc.gitConfigPairs = parsed.configPairs
 	}
 	return pc
 }
@@ -2181,7 +2199,6 @@ func recordShellBuiltinSideEffects(bin string, args []string, st *shellParseStat
 	switch {
 	case isDeclBuiltin(bin):
 		st.recordObservedPathEnvSlice(args)
-		checkInlineGitAliasEnvSlice(args, st)
 	case bin == "unset":
 		st.recordObservedUnsetArgs(args)
 	case bin == "cd" || bin == "chdir" || bin == "pushd" || bin == "popd":
@@ -2199,7 +2216,6 @@ func emitCallTokens(vals, prefixEnv []string, depth int, dialect shellDialect, s
 	}
 	envVars := mergeStringSlices(prefixEnv, unwrappedEnv)
 	st.recordObservedPathEnvSlice(envVars)
-	checkInlineGitAliasEnvSlice(envVars, st)
 	if st.truncated {
 		return
 	}
@@ -2213,18 +2229,13 @@ func emitCallTokens(vals, prefixEnv []string, depth int, dialect shellDialect, s
 	if payloads := extractNestedCommandPayloads(bin, args, dialect, st); len(payloads) > 0 {
 		parseNestedPayloads(payloads, depth, st)
 	}
-	var parsedGit parsedGitCmd
-	switch bin {
-	case "stewardkit":
+	if bin == "stewardkit" {
 		unwrapStewardkitTestCmds(args, depth, dialect, st)
-	case "git":
-		parsedGit = parseGitSubcommand(args)
-		unwrapGitEmbeddedCommands(parsedGit, depth, st)
 	}
 	if st.truncated || !isGuardRelevantCmd(bin, envVars, args) {
 		return
 	}
-	st.appendCmd(buildParsedShellCmd(bin, envVars, args, parsedGit))
+	st.appendCmd(buildParsedShellCmd(bin, envVars, args))
 }
 
 func walkCallExpr(n *syntax.CallExpr, depth int, dialect shellDialect, st *shellParseState) {
@@ -2261,8 +2272,6 @@ func walkDeclClause(n *syntax.DeclClause, st *shellParseState) {
 	}
 	st.recordObservedPathEnvSlice(assigns)
 	st.recordObservedPathEnvSlice(rawArgs)
-	checkInlineGitAliasEnvSlice(assigns, st)
-	checkInlineGitAliasEnvSlice(rawArgs, st)
 	if !st.truncated && isGuardRelevantCmd(variant, assigns, rawArgs) {
 		st.appendCmd(parsedShellCmd{
 			bin:     variant,
@@ -2272,43 +2281,21 @@ func walkDeclClause(n *syntax.DeclClause, st *shellParseState) {
 	}
 }
 
-func recordForWordIterValue(name, upper, v string, isPath, isGitCfg bool, st *shellParseState) {
-	if isPath {
-		st.recordObservedPathEnvKey(upper, v)
-	}
-	if !isGitCfg || st.truncated {
+func recordForWordIterPathEnv(wi *syntax.WordIter, st *shellParseState) {
+	if wi == nil || wi.Name == nil || !isStewardkitPathEnvKey(wi.Name.Value) {
 		return
 	}
-	checkInlineGitAliasEnvPair(name, v, st)
-	if st.truncated {
-		return
-	}
-	kv := name + "=" + v
-	if blocked, _ := checkGitHooksPathEnvAssignment(kv); blocked {
-		st.appendCmd(parsedShellCmd{envVars: []string{kv}})
-	}
-}
-
-func recordForWordIterEnv(wi *syntax.WordIter, st *shellParseState) {
-	if wi == nil || wi.Name == nil {
-		return
-	}
-	name := wi.Name.Value
-	isPath := isStewardkitPathEnvKey(name)
-	isGitCfg := isGitConfigEnvKey(name)
-	if !isPath && !isGitCfg {
-		return
-	}
-	upper := strings.ToUpper(name)
+	upper := strings.ToUpper(wi.Name.Value)
 	for _, item := range wi.Items {
 		if st.truncated || !chargeWordNodes(item, st) {
 			return
 		}
-		for _, v := range appendExpandedStaticWord(nil, item, st, true) {
+		vals := appendExpandedStaticWord(nil, item, st, true)
+		for _, v := range vals {
 			if st.truncated {
 				return
 			}
-			recordForWordIterValue(name, upper, v, isPath, isGitCfg, st)
+			st.recordObservedPathEnvKey(upper, v)
 		}
 	}
 }
@@ -2329,7 +2316,7 @@ func walkShellAST(file *syntax.File, depth int, dialect shellDialect, st *shellP
 		case *syntax.DeclClause:
 			walkDeclClause(n, st)
 		case *syntax.WordIter:
-			recordForWordIterEnv(n, st)
+			recordForWordIterPathEnv(n, st)
 		}
 		return !st.truncated
 	})
@@ -2463,31 +2450,31 @@ func commandBaseName(raw string) string {
 }
 
 type wrapperFlagSpec struct {
-	longValueOpts    []gitLongOptSpec
+	longFlagsWithArg map[string]bool
 	shortValueFlags  string
 	positionalPrefix int
 }
 
 var wrapperFlagSpecs = map[string]wrapperFlagSpec{
 	"sudo": {
-		longValueOpts: []gitLongOptSpec{
-			{"user", 1, false},
-			{"group", 1, false},
-			{"close-from", 2, false},
-			{"prompt", 3, false},
-			{"host", 2, false},
-			{"role", 2, false},
-			{"type", 1, false},
-			{"other-user", 1, false},
-			{"chdir", 3, false},
-			{"chroot", 3, false},
-			{"command-timeout", 2, false},
+		longFlagsWithArg: map[string]bool{
+			"--user":            true,
+			"--group":           true,
+			"--close-from":      true,
+			"--prompt":          true,
+			"--host":            true,
+			"--role":            true,
+			"--type":            true,
+			"--other-user":      true,
+			"--chdir":           true,
+			"--chroot":          true,
+			"--command-timeout": true,
 		},
 		shortValueFlags: "ugCphrtUDRT",
 	},
 	"nice": {
-		longValueOpts: []gitLongOptSpec{
-			{"adjustment", 1, false},
+		longFlagsWithArg: map[string]bool{
+			"--adjustment": true,
 		},
 		shortValueFlags: "n",
 	},
@@ -2495,17 +2482,17 @@ var wrapperFlagSpecs = map[string]wrapperFlagSpec{
 		shortValueFlags: "a",
 	},
 	"timeout": {
-		longValueOpts: []gitLongOptSpec{
-			{"signal", 1, false},
-			{"kill-after", 1, false},
+		longFlagsWithArg: map[string]bool{
+			"--signal":     true,
+			"--kill-after": true,
 		},
 		shortValueFlags:  "sk",
 		positionalPrefix: 1,
 	},
 	"time": {
-		longValueOpts: []gitLongOptSpec{
-			{"format", 1, false},
-			{"output", 1, false},
+		longFlagsWithArg: map[string]bool{
+			"--format": true,
+			"--output": true,
 		},
 		shortValueFlags: "fo",
 	},
@@ -2761,7 +2748,7 @@ func spliceEnvSplitTokens(tokens []string, nextIdx int, payload string, st *shel
 func isSudoChdirFlag(tok string) (hit, consumesNext bool) {
 	if long, ok := strings.CutPrefix(tok, "--"); ok {
 		name, _, hasEq := strings.Cut(long, "=")
-		if len(name) >= 3 && (strings.HasPrefix("chdir", name) || strings.HasPrefix("chroot", name)) {
+		if name == "chdir" || name == "chroot" {
 			return true, !hasEq
 		}
 		return false, false
@@ -2781,7 +2768,7 @@ func stepNonEnvWrapperFlag(base string, spec wrapperFlagSpec, tokens []string, i
 			return i
 		}
 	}
-	if matchesAnyGitLongOpt(tok, spec.longValueOpts) {
+	if spec.longFlagsWithArg[tok] {
 		if i < len(tokens) {
 			return i + 1
 		}
@@ -2925,20 +2912,13 @@ func unwrapCommandTokens(tokens []string, dialect shellDialect, st *shellParseSt
 	return "", nil, envVars
 }
 
-var (
-	fishPayloadLongOpts = []gitLongOptSpec{
-		{"command", 1, true},
-		{"init-command", 3, true},
-	}
-
-	fishLongValueOpts = []gitLongOptSpec{
-		{"debug", 5, false},
-		{"debug-output", 6, false},
-		{"profile", 7, false},
-		{"profile-startup", 8, false},
-		{"features", 1, false},
-	}
-)
+var fishLongValueFlags = map[string]bool{
+	"--debug":           true,
+	"--debug-output":    true,
+	"--profile":         true,
+	"--profile-startup": true,
+	"--features":        true,
+}
 
 func extractCmdSubshellPayload(args []string, st *shellParseState) (string, bool) {
 	for i := 0; i < len(args); i++ {
@@ -3016,40 +2996,11 @@ func extractPwshSubshellPayload(args []string, st *shellParseState) (string, boo
 	return "", false
 }
 
-type flagPayloadSpec struct {
-	dialect           shellDialect
-	shortPayloadFlags string
-	shortValueFlags   string
-	shortOptArgFlags  string
-	longPayloadOpts   []gitLongOptSpec
-	longValueOpts     []gitLongOptSpec
-	extraValueToken   string
-}
-
-var (
-	fishFlagPayloadSpec = flagPayloadSpec{
-		dialect:           shellDialectFish,
-		shortPayloadFlags: "cC",
-		shortValueFlags:   "dopf",
-		longPayloadOpts:   fishPayloadLongOpts,
-		longValueOpts:     fishLongValueOpts,
-		extraValueToken:   "+o",
-	}
-	gitRebaseExecPayloadSpec = flagPayloadSpec{
-		dialect:           shellDialectPOSIX,
-		shortPayloadFlags: "x",
-		shortValueFlags:   "sXC",
-		shortOptArgFlags:  "Sr",
-		longPayloadOpts:   []gitLongOptSpec{{"exec", 2, true}},
-		longValueOpts:     gitRebaseValueLongOpts,
-	}
-)
-
-func consumeFlagPayloadShort(args []string, idx int, spec flagPayloadSpec) (nextIdx int, payload string, hasPayload bool) {
+func consumeFishShortFlag(args []string, idx int) (nextIdx int, payload string, hasPayload bool) {
 	arg := args[idx]
 	for j := 1; j < len(arg); j++ {
-		c := arg[j]
-		if strings.IndexByte(spec.shortPayloadFlags, c) >= 0 {
+		switch arg[j] {
+		case 'c', 'C':
 			if j+1 < len(arg) {
 				return idx + 1, arg[j+1:], true
 			}
@@ -3057,56 +3008,58 @@ func consumeFlagPayloadShort(args []string, idx int, spec flagPayloadSpec) (next
 				return idx + 2, args[idx+1], true
 			}
 			return idx + 1, "", false
-		}
-		if strings.IndexByte(spec.shortValueFlags, c) >= 0 {
-			if j+1 == len(arg) && idx+1 < len(args) {
+		case 'd', 'o', 'p', 'f':
+			if j+1 < len(arg) {
+				return idx + 1, "", false
+			}
+			if idx+1 < len(args) {
 				return idx + 2, "", false
 			}
-			return idx + 1, "", false
-		}
-		if strings.IndexByte(spec.shortOptArgFlags, c) >= 0 {
 			return idx + 1, "", false
 		}
 	}
 	return idx + 1, "", false
 }
 
-func consumeFlagPayloadLong(args []string, i int, opts []gitLongOptSpec) (nextIdx int, payload string, matched, hasPayload bool) {
+func consumeFishLongPayload(args []string, i int) (nextIdx int, payload string, matched, hasPayload bool) {
 	arg := args[i]
-	if !matchesAnyGitLongOpt(arg, opts) {
-		return i, "", false, false
+	if arg == "--command" || arg == "--init-command" {
+		if i+1 < len(args) {
+			return i + 2, args[i+1], true, true
+		}
+		return len(args), "", true, false
 	}
-	if _, val, hasEq := strings.Cut(arg, "="); hasEq {
-		return i + 1, val, true, true
+	if p, ok := strings.CutPrefix(arg, "--command="); ok {
+		return i + 1, p, true, true
 	}
-	if i+1 < len(args) {
-		return i + 2, args[i+1], true, true
+	if p, ok := strings.CutPrefix(arg, "--init-command="); ok {
+		return i + 1, p, true, true
 	}
-	return len(args), "", true, false
+	return i, "", false, false
 }
 
-func extractFlagPayloads(args []string, spec flagPayloadSpec) []nestedPayload {
+func extractFishPayloads(args []string) []nestedPayload {
 	var payloads []nestedPayload
 	for i := 0; i < len(args); {
 		arg := args[i]
 		if arg == "--" {
 			break
 		}
-		if nextIdx, payload, matched, hasPayload := consumeFlagPayloadLong(args, i, spec.longPayloadOpts); matched {
+		if nextIdx, payload, matched, hasPayload := consumeFishLongPayload(args, i); matched {
 			if hasPayload {
-				payloads = append(payloads, nestedPayload{cmd: payload, dialect: spec.dialect})
+				payloads = append(payloads, nestedPayload{cmd: payload, dialect: shellDialectFish})
 			}
 			i = nextIdx
 			continue
 		}
-		if (spec.extraValueToken != "" && arg == spec.extraValueToken) || matchesAnyGitLongOpt(arg, spec.longValueOpts) {
+		if arg == "+o" || fishLongValueFlags[arg] {
 			i += 2
 			continue
 		}
 		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
-			nextIdx, payload, hasPayload := consumeFlagPayloadShort(args, i, spec)
+			nextIdx, payload, hasPayload := consumeFishShortFlag(args, i)
 			if hasPayload {
-				payloads = append(payloads, nestedPayload{cmd: payload, dialect: spec.dialect})
+				payloads = append(payloads, nestedPayload{cmd: payload, dialect: shellDialectFish})
 			}
 			i = nextIdx
 			continue
@@ -3114,10 +3067,6 @@ func extractFlagPayloads(args []string, spec flagPayloadSpec) []nestedPayload {
 		i++
 	}
 	return payloads
-}
-
-func extractFishPayloads(args []string) []nestedPayload {
-	return extractFlagPayloads(args, fishFlagPayloadSpec)
 }
 
 func isZshQuoteAlterOption(opt string) bool {
@@ -3302,168 +3251,6 @@ func parseGitSubcommand(args []string) parsedGitCmd {
 	return out
 }
 
-func extractGitRebaseExecPayloads(subArgs []string) []nestedPayload {
-	return extractFlagPayloads(subArgs, gitRebaseExecPayloadSpec)
-}
-
-func findFirstNonFlagToken(args []string) (idx int, tok string, ok bool) {
-	for i, arg := range args {
-		if arg == "--" {
-			return 0, "", false
-		}
-		if strings.HasPrefix(arg, "-") {
-			continue
-		}
-		return i, arg, true
-	}
-	return 0, "", false
-}
-
-func unwrapGitSubmoduleForeach(subArgs []string, depth int, st *shellParseState) {
-	actIdx, action, ok := findFirstNonFlagToken(subArgs)
-	if !ok || !strings.EqualFold(action, "foreach") {
-		return
-	}
-	j := actIdx + 1
-	for j < len(subArgs) {
-		if subArgs[j] == "--" {
-			j++
-			break
-		}
-		if !strings.HasPrefix(subArgs[j], "-") {
-			break
-		}
-		j++
-	}
-	rest := subArgs[j:]
-	if len(rest) == 0 {
-		return
-	}
-	st.hasChdir = true
-	parseGitUseShellPayload(rest[0], rest[1:], depth, st)
-}
-
-func parseGitUseShellPayload(cmd string, extraArgs []string, depth int, st *shellParseState) {
-	if len(extraArgs) == 0 {
-		parseNestedPayloads([]nestedPayload{{cmd: cmd, dialect: shellDialectPOSIX}}, depth, st)
-		return
-	}
-	remaining := maxNestedPayloadBytes - st.nestedPayloadBytes
-	total := len(cmd)
-	if total > remaining {
-		st.markTruncated("nested shell payload byte limit exceeded")
-		return
-	}
-	for _, arg := range extraArgs {
-		if len(arg)+3 > remaining-total {
-			st.markTruncated("nested shell payload byte limit exceeded")
-			return
-		}
-		extra := 3 + len(arg) + 3*strings.Count(arg, "'")
-		if extra > remaining-total {
-			st.markTruncated("nested shell payload byte limit exceeded")
-			return
-		}
-		total += extra
-	}
-	var b strings.Builder
-	b.Grow(total)
-	b.WriteString(cmd)
-	for _, arg := range extraArgs {
-		b.WriteString(" '")
-		b.WriteString(strings.ReplaceAll(arg, "'", `'\''`))
-		b.WriteByte('\'')
-	}
-	parseNestedPayloads([]nestedPayload{{cmd: b.String(), dialect: shellDialectPOSIX}}, depth, st)
-}
-
-func unwrapGitBisectRun(parsed parsedGitCmd, depth int, st *shellParseState) {
-	actIdx, action, ok := findFirstNonFlagToken(parsed.subArgs)
-	if !ok || !strings.EqualFold(action, "run") {
-		return
-	}
-	rest := parsed.subArgs[actIdx+1:]
-	if len(rest) > 1 && rest[0] == "--" {
-		rest = rest[1:]
-	}
-	if len(rest) == 0 {
-		return
-	}
-	st.hasChdir = true
-	parseGitUseShellPayload(rest[0], rest[1:], depth, st)
-}
-
-func hasInlineGitAliasConfig(configPairs []string) bool {
-	for _, pair := range configPairs {
-		key, _, _ := strings.Cut(pair, "=")
-		key = strings.TrimSpace(key)
-		if len(key) >= 6 && strings.EqualFold(key[:6], "alias.") {
-			return true
-		}
-	}
-	return false
-}
-
-func isGitConfigEnvKey(k string) bool {
-	return strings.EqualFold(k, "GIT_CONFIG_PARAMETERS") || isGitConfigKeyEnvName(k)
-}
-
-func checkInlineGitAliasEnvPair(k, v string, st *shellParseState) {
-	if st.truncated {
-		return
-	}
-	if strings.EqualFold(k, "GIT_CONFIG_PARAMETERS") {
-		if strings.Contains(strings.ToLower(stripQuotesAndBackslashes(v)), "alias.") {
-			st.markTruncated("inline git alias (GIT_CONFIG_PARAMETERS) cannot be safely verified statically; invoke the git subcommand directly")
-		}
-		return
-	}
-	if isGitConfigKeyEnvName(k) {
-		cleaned := strings.TrimSpace(stripQuotesAndBackslashes(v))
-		if len(cleaned) >= 6 && strings.EqualFold(cleaned[:6], "alias.") {
-			st.markTruncated("inline git alias (GIT_CONFIG_KEY_*) cannot be safely verified statically; invoke the git subcommand directly")
-		}
-	}
-}
-
-func checkInlineGitAliasEnvSlice(vals []string, st *shellParseState) {
-	for _, kv := range vals {
-		if st.truncated {
-			return
-		}
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(strings.TrimSuffix(k, "+"))
-		checkInlineGitAliasEnvPair(k, v, st)
-	}
-}
-
-func unwrapGitEmbeddedCommands(parsed parsedGitCmd, depth int, st *shellParseState) {
-	if st.truncated {
-		return
-	}
-	if hasInlineGitAliasConfig(parsed.configPairs) {
-		st.markTruncated("inline git alias (-c/--config-env alias.*) cannot be safely verified statically; invoke the git subcommand directly")
-		return
-	}
-	if parsed.subcmd == "" {
-		return
-	}
-	switch parsed.subcmd {
-	case "rebase":
-		if payloads := extractGitRebaseExecPayloads(parsed.subArgs); len(payloads) > 0 {
-			st.hasChdir = true
-			parseNestedPayloads(payloads, depth, st)
-		}
-	case "submodule":
-		unwrapGitSubmoduleForeach(parsed.subArgs, depth, st)
-	case "bisect":
-		unwrapGitBisectRun(parsed, depth, st)
-	}
-}
-
 type gitLongOptSpec struct {
 	full    string
 	minLen  int
@@ -3637,19 +3424,19 @@ func isForcePushCommand(subcmd string, subArgs []string) bool {
 func gitSubcommandFlagTakesArg(subcmd, flag string) bool {
 	switch subcmd {
 	case "commit":
-		return matchesAnyGitLongOpt(flag, gitCommitValueLongOpts)
+		return gitCommitFlagsWithArg[flag]
 	case "push":
-		return matchesAnyGitLongOpt(flag, gitPushValueLongOpts)
+		return flag == "-o" || matchesAnyGitLongOpt(flag, gitPushValueLongOpts)
 	case "merge":
-		return matchesAnyGitLongOpt(flag, gitMergeValueLongOpts)
+		return gitMergeFlagsWithArg[flag]
 	case "cherry-pick":
-		return matchesAnyGitLongOpt(flag, gitCherryPickValueLongOpts)
+		return gitCherryPickFlagsWithArg[flag]
 	case "am":
-		return matchesAnyGitLongOpt(flag, gitAmValueLongOpts)
+		return gitAmFlagsWithArg[flag]
 	case "rebase":
-		return matchesAnyGitLongOpt(flag, gitRebaseValueLongOpts)
+		return gitRebaseFlagsWithArg[flag]
 	case "pull":
-		return matchesAnyGitLongOpt(flag, gitPullValueLongOpts)
+		return gitPullFlagsWithArg[flag]
 	default:
 		return false
 	}

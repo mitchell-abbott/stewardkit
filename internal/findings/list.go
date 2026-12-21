@@ -124,7 +124,7 @@ func (f FindingItem) MarshalJSON() ([]byte, error) {
 }
 
 // NonConvergenceWarning records a file appearing in non-dropped Bar findings
-// across 3 or more consecutive review rounds.
+// across 2 or more consecutive review rounds.
 type NonConvergenceWarning struct {
 	File       string   `json:"file"`
 	Rounds     []int    `json:"rounds"`
@@ -1043,7 +1043,7 @@ func detectNonConvergenceWarnings(items []FindingItem) []NonConvergenceWarning {
 			rounds = append(rounds, r)
 		}
 		slices.Sort(rounds)
-		run := longestConsecutiveRun(rounds, 3)
+		run := longestConsecutiveRun(rounds, 2)
 		if len(run) == 0 {
 			continue
 		}
