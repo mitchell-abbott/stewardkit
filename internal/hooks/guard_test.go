@@ -1883,6 +1883,125 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			t.Errorf("PERF-R10-2 multi-specialist batch took %s (expected <= %v)", elapsed, guardLinearBudget)
 		}
 	})
+
+	t.Run("Wave5AMutatingStewardkitWorkflowCommands", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"subagents\"\n")
+		opts := GuardOptions{
+			Event:   GuardEventPreToolUse,
+			HomeDir: home,
+			Env:     env,
+		}
+
+		// 1. Lead session (agent_type == "") MUST deny mutating stewardkit workflow commands (Hard Ban #1)
+		// including path-qualified, Windows .exe, wrapper/subshell forms, and spoofed `-m --dry-run` / `--dry-run=false`.
+		leadDenied := []string{
+			`stewardkit branch start feat/foo`,
+			`stewardkit checkpoint -m "wip"`,
+			`stewardkit deliver --base release/next`,
+			`/usr/local/bin/stewardkit deliver --merge`,
+			`'C:\Tools\stewardkit.exe' branch start feat/win`,
+			`C:/Tools/stewardkit.exe checkpoint -m "win"`,
+			`env FOO=1 stewardkit checkpoint -m "wrapped"`,
+			`bash -c 'stewardkit deliver --base main'`,
+			`stewardkit checkpoint -m --dry-run`,
+			`stewardkit deliver --dry-run=false`,
+			`stewardkit deliver --dry-run --dry-run=false`,
+			`stewardkit deliver -- --dry-run`,
+		}
+		for _, cmd := range leadDenied {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				ToolInput: map[string]any{"command": cmd},
+			}), opts)
+			if err != nil {
+				t.Fatalf("Lead cmd %q returned unexpected error: %v", cmd, err)
+			}
+			if dec.Decision != GuardDecisionDeny || dec.Rule != "hard_ban_1_lead_git" {
+				t.Errorf("Lead cmd %q = (%s, %s), want (deny, hard_ban_1_lead_git)", cmd, dec.Decision, dec.Rule)
+			}
+		}
+
+		// 2. Lead session MUST allow --dry-run, --help/-h, and read-only/orchestration stewardkit commands.
+		leadAllowed := []string{
+			`stewardkit branch start feat/foo --dry-run`,
+			`stewardkit checkpoint -m "wip" --dry-run`,
+			`stewardkit deliver --dry-run`,
+			`stewardkit deliver --dry-run=true`,
+			`stewardkit deliver --help`,
+			`stewardkit branch start -h`,
+			`stewardkit check-delivery --json`,
+			`stewardkit sweep-prep --freeze`,
+			`stewardkit sweep-stamp --pass code-review --status clean`,
+			`stewardkit config --json`,
+		}
+		for _, cmd := range leadAllowed {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				ToolInput: map[string]any{"command": cmd},
+			}), opts)
+			if err != nil {
+				t.Fatalf("Lead allowed cmd %q returned unexpected error: %v", cmd, err)
+			}
+			if dec.Decision != GuardDecisionAllow {
+				t.Errorf("Lead allowed cmd %q = (%s, %s: %s), want allow", cmd, dec.Decision, dec.Rule, dec.Reason)
+			}
+		}
+
+		// 3. Unfrozen subagent (agent_type == "git-workflow-v1") MUST allow mutating stewardkit workflow commands.
+		subagentMutating := []string{
+			`stewardkit branch start feat/foo`,
+			`stewardkit checkpoint -m "wip"`,
+			`stewardkit deliver --base release/next`,
+		}
+		for _, cmd := range subagentMutating {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow-v1",
+				ToolInput: map[string]any{"command": cmd},
+			}), opts)
+			if err != nil {
+				t.Fatalf("Unfrozen subagent cmd %q returned unexpected error: %v", cmd, err)
+			}
+			if dec.Decision != GuardDecisionAllow {
+				t.Errorf("Unfrozen subagent cmd %q = (%s, %s: %s), want allow", cmd, dec.Decision, dec.Rule, dec.Reason)
+			}
+		}
+
+		// 4. Active Sweep Freeze MUST deny mutating stewardkit workflow commands EVEN for subagents,
+		// while still allowing --dry-run previews.
+		if _, err := sweepreceipt.AcquireFreeze(ctx, repo, sweepreceipt.FreezeOptions{
+			HomeDir: home,
+			Env:     env,
+			Reason:  "frozen review sweep",
+		}); err != nil {
+			t.Fatalf("AcquireFreeze failed: %v", err)
+		}
+		for _, cmd := range subagentMutating {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Bash",
+				AgentType: "git-workflow-v1",
+				ToolInput: map[string]any{"command": cmd},
+			}), opts)
+			if err != nil {
+				t.Fatalf("Frozen subagent cmd %q returned unexpected error: %v", cmd, err)
+			}
+			if dec.Decision != GuardDecisionDeny || dec.Rule != "active_freeze" {
+				t.Errorf("Frozen subagent cmd %q = (%s, %s), want (deny, active_freeze)", cmd, dec.Decision, dec.Rule)
+			}
+		}
+		decFrozenDry, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Bash",
+			AgentType: "git-workflow-v1",
+			ToolInput: map[string]any{"command": `stewardkit deliver --dry-run`},
+		}), opts)
+		if err != nil {
+			t.Fatalf("Frozen subagent --dry-run returned unexpected error: %v", err)
+		}
+		if decFrozenDry.Decision != GuardDecisionAllow {
+			t.Errorf("Frozen subagent --dry-run = (%s, %s: %s), want allow", decFrozenDry.Decision, decFrozenDry.Rule, decFrozenDry.Reason)
+		}
+	})
 }
 
 func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {

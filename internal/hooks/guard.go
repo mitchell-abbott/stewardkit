@@ -1604,7 +1604,7 @@ func isDeclBuiltin(bin string) bool {
 }
 
 func isGuardRelevantCmd(bin string, envVars, rawArgs []string) bool {
-	if bin == "git" || bin == "gh" || hasGuardRelevantEnvVars(envVars) {
+	if bin == "git" || bin == "gh" || bin == "stewardkit" || hasGuardRelevantEnvVars(envVars) {
 		return true
 	}
 	return isDeclBuiltin(bin) && hasGuardRelevantEnvVars(rawArgs)
@@ -3479,6 +3479,76 @@ func isMutatingGhPRCommand(args []string) bool {
 	return ghPRMutatingSubcommands[strings.ToLower(args[i])]
 }
 
+var stewardkitValueFlags = map[string]bool{
+	"-m":               true,
+	"--message":        true,
+	"-r":               true,
+	"--repo":           true,
+	"--base":           true,
+	"--from":           true,
+	"--home":           true,
+	"--title":          true,
+	"--body":           true,
+	"--body-file":      true,
+	"--remote":         true,
+	"--label":          true,
+	"--reviewer":       true,
+	"--assignee":       true,
+	"--delivery-mode":  true,
+	"--merge-strategy": true,
+	"--push-policy":    true,
+	"--file":           true,
+	"-f":               true,
+}
+
+func isMutatingStewardkitCommand(args []string) bool {
+	var positionals []string
+	dryRun := false
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok == "--" {
+			positionals = append(positionals, args[i+1:]...)
+			break
+		}
+		lower := strings.ToLower(tok)
+		if lower == "--help" || lower == "-h" {
+			return false
+		}
+		if lower == "--dry-run" {
+			dryRun = true
+			continue
+		}
+		if val, ok := strings.CutPrefix(lower, "--dry-run="); ok {
+			switch strings.TrimSpace(val) {
+			case "true", "1", "t", "yes":
+				dryRun = true
+			default:
+				dryRun = false
+			}
+			continue
+		}
+		if stewardkitValueFlags[lower] {
+			i++ // skip flag value so e.g. `-m --dry-run` cannot spoof dry-run
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			continue
+		}
+		positionals = append(positionals, lower)
+	}
+	if len(positionals) == 0 {
+		return false
+	}
+	switch positionals[0] {
+	case "checkpoint", "deliver":
+		return !dryRun
+	case "branch":
+		return len(positionals) >= 2 && positionals[1] == "start" && !dryRun
+	default:
+		return false
+	}
+}
+
 func isSubagentsActive(cfg *config.Config, opts GuardOptions) bool {
 	if cfg == nil {
 		return false
@@ -3832,6 +3902,9 @@ func evaluatePreToolUse(
 	hasMutatingGhPR := false
 	for _, sc := range shellCmds {
 		if sc.bin == "git" && isMutatingGitSubcommand(sc.gitSub, sc.gitArgs) {
+			hasMutatingGit = true
+		}
+		if sc.bin == "stewardkit" && isMutatingStewardkitCommand(sc.rawArgs) {
 			hasMutatingGit = true
 		}
 		if sc.bin == "gh" && isMutatingGhPRCommand(sc.rawArgs) {

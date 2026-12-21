@@ -510,49 +510,173 @@ func firstNonEmptyJSONString(fallback string, vals ...any) string {
 	return fallback
 }
 
+type rollupDedupKey struct {
+	isStatusContext bool
+	workflow        string
+	name            string
+}
+
+type rollupCandidate struct {
+	item             map[string]any
+	isStatusContext  bool
+	isPending        bool
+	hasPrimaryTime   bool
+	primaryTime      time.Time
+	hasCompletedTime bool
+	completedTime    time.Time
+	origIdx          int
+}
+
+func parseRollupTime(raw any) (time.Time, bool) {
+	s := strings.TrimSpace(jsonAnyToString(raw))
+	if s == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func buildRollupCandidate(item map[string]any, origIdx int) (rollupCandidate, rollupDedupKey, bool) {
+	typename := strings.TrimSpace(jsonAnyToString(item["__typename"]))
+	_, hasState := item["state"]
+	_, hasStatus := item["status"]
+	_, hasConclusion := item["conclusion"]
+	isStatusContext := typename == "StatusContext" || (hasState && !hasStatus && !hasConclusion)
+
+	primaryTime, hasPrimary := parseRollupTime(item["startedAt"])
+	if !hasPrimary {
+		primaryTime, hasPrimary = parseRollupTime(item["createdAt"])
+	}
+	completedTime, hasCompleted := parseRollupTime(item["completedAt"])
+
+	var isPending bool
+	var key rollupDedupKey
+	var dedupable bool
+	if isStatusContext {
+		stateVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["state"])))
+		isPending = ciPendingStates[stateVal] || stateVal == ""
+		ctxKey := firstNonEmptyJSONString("", item["context"], item["name"])
+		if ctxKey != "" {
+			key = rollupDedupKey{isStatusContext: true, name: ctxKey}
+			dedupable = true
+		}
+	} else {
+		statusVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["status"])))
+		conclusionVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["conclusion"])))
+		isPending = !ciFailStates[conclusionVal] && (statusVal != "COMPLETED" || ciPendingStates[conclusionVal] || conclusionVal == "")
+		checkName := strings.TrimSpace(jsonAnyToString(item["name"]))
+		if checkName != "" {
+			key = rollupDedupKey{
+				isStatusContext: false,
+				workflow:        strings.TrimSpace(jsonAnyToString(item["workflowName"])),
+				name:            checkName,
+			}
+			dedupable = true
+		}
+	}
+	return rollupCandidate{
+		item:             item,
+		isStatusContext:  isStatusContext,
+		isPending:        isPending,
+		hasPrimaryTime:   hasPrimary,
+		primaryTime:      primaryTime,
+		hasCompletedTime: hasCompleted,
+		completedTime:    completedTime,
+		origIdx:          origIdx,
+	}, key, dedupable
+}
+
+func rollupCandidateIsNewer(cand, cur rollupCandidate) bool {
+	if cand.isPending && !cand.hasPrimaryTime && !cur.isPending {
+		return true
+	}
+	if cur.isPending && !cur.hasPrimaryTime && !cand.isPending {
+		return false
+	}
+	if cand.hasPrimaryTime && cur.hasPrimaryTime {
+		if !cand.primaryTime.Equal(cur.primaryTime) {
+			return cand.primaryTime.After(cur.primaryTime)
+		}
+		if cand.hasCompletedTime && cur.hasCompletedTime && !cand.completedTime.Equal(cur.completedTime) {
+			return cand.completedTime.After(cur.completedTime)
+		}
+		return cand.origIdx > cur.origIdx
+	}
+	return cand.origIdx > cur.origIdx
+}
+
+func classifySingleRollupCandidate(cand rollupCandidate, passed, pending, failing *[]string) {
+	item := cand.item
+	if cand.isStatusContext {
+		name := firstNonEmptyJSONString("(unnamed status)", item["context"], item["name"])
+		stateVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["state"])))
+		switch {
+		case ciFailStates[stateVal]:
+			*failing = append(*failing, name)
+		case ciPendingStates[stateVal] || stateVal == "":
+			*pending = append(*pending, name)
+		case ciPassStates[stateVal]:
+			*passed = append(*passed, name)
+		default:
+			*failing = append(*failing, fmt.Sprintf("%s (%s)", name, stateVal))
+		}
+		return
+	}
+	name := firstNonEmptyJSONString("(unnamed check)", item["name"], item["workflowName"])
+	statusVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["status"])))
+	conclusionVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["conclusion"])))
+	switch {
+	case ciFailStates[conclusionVal]:
+		*failing = append(*failing, name)
+	case statusVal != "COMPLETED":
+		*pending = append(*pending, name)
+	case ciPassStates[conclusionVal]:
+		*passed = append(*passed, name)
+	case ciPendingStates[conclusionVal] || conclusionVal == "":
+		*pending = append(*pending, name)
+	default:
+		*failing = append(*failing, fmt.Sprintf("%s (%s)", name, conclusionVal))
+	}
+}
+
 func classifyStatusRollup(rollup []any) (passed, pending, failing []string) {
-	for _, rawItem := range rollup {
+	type orderedSlot struct {
+		malformed bool
+		cand      rollupCandidate
+	}
+	slots := make([]orderedSlot, 0, len(rollup))
+	keyToSlot := make(map[rollupDedupKey]int, len(rollup))
+
+	for idx, rawItem := range rollup {
 		item, ok := rawItem.(map[string]any)
 		if !ok {
+			slots = append(slots, orderedSlot{malformed: true})
+			continue
+		}
+		cand, key, dedupable := buildRollupCandidate(item, idx)
+		if !dedupable {
+			slots = append(slots, orderedSlot{cand: cand})
+			continue
+		}
+		if slotIdx, exists := keyToSlot[key]; exists {
+			if rollupCandidateIsNewer(cand, slots[slotIdx].cand) {
+				slots[slotIdx].cand = cand
+			}
+			continue
+		}
+		keyToSlot[key] = len(slots)
+		slots = append(slots, orderedSlot{cand: cand})
+	}
+
+	for _, slot := range slots {
+		if slot.malformed {
 			failing = append(failing, "(malformed status entry)")
 			continue
 		}
-		typename := strings.TrimSpace(jsonAnyToString(item["__typename"]))
-		_, hasState := item["state"]
-		_, hasStatus := item["status"]
-		_, hasConclusion := item["conclusion"]
-		isStatusContext := typename == "StatusContext" || (hasState && !hasStatus && !hasConclusion)
-
-		if isStatusContext {
-			name := firstNonEmptyJSONString("(unnamed status)", item["context"], item["name"])
-			stateVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["state"])))
-			switch {
-			case ciFailStates[stateVal]:
-				failing = append(failing, name)
-			case ciPendingStates[stateVal] || stateVal == "":
-				pending = append(pending, name)
-			case ciPassStates[stateVal]:
-				passed = append(passed, name)
-			default:
-				failing = append(failing, fmt.Sprintf("%s (%s)", name, stateVal))
-			}
-		} else {
-			name := firstNonEmptyJSONString("(unnamed check)", item["name"], item["workflowName"])
-			statusVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["status"])))
-			conclusionVal := strings.ToUpper(strings.TrimSpace(jsonAnyToString(item["conclusion"])))
-			switch {
-			case ciFailStates[conclusionVal]:
-				failing = append(failing, name)
-			case statusVal != "COMPLETED":
-				pending = append(pending, name)
-			case ciPassStates[conclusionVal]:
-				passed = append(passed, name)
-			case ciPendingStates[conclusionVal] || conclusionVal == "":
-				pending = append(pending, name)
-			default:
-				failing = append(failing, fmt.Sprintf("%s (%s)", name, conclusionVal))
-			}
-		}
+		classifySingleRollupCandidate(slot.cand, &passed, &pending, &failing)
 	}
 	return passed, pending, failing
 }

@@ -162,6 +162,10 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestTestHygieneASTContract`: AST-walks all `*_test.go` files across the repository to prevent combining `t.Parallel()` with `t.Setenv()` or `os.Chdir()` across test and subtest hierarchies and to forbid `time.Sleep` outside explicitly allowlisted subprocess kill-timeout tests.
 - `TestNoMachineSpecificPathsInGoSource`: AST-walks all non-test Go source files under `cmd/`, `internal/`, and `tools/` to ensure no developer workstation path literals (`/Users/` or `C:\Users\`) are hardcoded in production code.
 
+### internal/cli/workflow_test.go
+
+- `TestWave5AWorkflowCLICommands`: Verifies `stewardkit branch start`, `stewardkit checkpoint`, and `stewardkit deliver` CLI subcommands across human and JSON outputs, `--dry-run` previews, flag validation, `--allow-protected` handling, direct-merge delivery end-to-end, fail-closed Excluded Mode rejection, and zero-repo-footprint Global Mode execution.
+
 ### internal/config/config_test.go
 
 - `TestDefaultConfigForProfiles`: Verifies default configuration values across all workflow profiles (`light`, `standard`, `strict`).
@@ -206,6 +210,13 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestCheckDeliveryExplicitNullOrEmptyHeadRefOidFailsClosed`: Verifies that `check-delivery` `ci_checks` fails closed when `gh pr view` returns an explicit JSON `null`, empty, or whitespace-only `headRefOid`.
 - `TestCheckDeliverySweepReceiptFailClosed`: Verifies that `CheckDelivery` enforces the `sweep_receipt` gate fail-closed when no receipt exists, when a required pass such as `refactoring` is omitted, when triage reuses a reviewer agent identifier in violation of independent triage rules, and after a post-sweep non-exempt code edit, while passing cleanly once all required passes are stamped and remaining valid across exempt-only ledger commits.
 - `TestCheckDeliveryWave4AAheadFFOnlyAndEphemeralArtifacts`: Verifies `check-delivery` pre-delivery checks for `ahead_of_base` divergence detection, `ff_only_possible` fast-forward merge feasibility, and `ephemeral_artifacts` leftover scratch and cache detection.
+
+### internal/delivery/workflow_test.go
+
+- `TestClassifyStatusRollupDeduplicatesLatestRun`: Verifies `statusCheckRollup` deduplication to the latest run per `CheckRun` workflow/name and `StatusContext` context across input orderings so superseded cancelled runs pass when replaced by newer successes while newer failures, pending runs, untimestamped queued runs, and malformed entries still fail closed.
+- `TestStartBranchWorkflow`: Verifies `StartBranch` dry-run previews, happy-path feature-branch creation, HTML-unescaped non-nil JSON serialization, fail-closed blocking on reserved or invalid names, dirty working trees, and sync drift, Global Mode operation, and fail-closed Excluded Mode rejection.
+- `TestRunCheckpointWorkflow`: Verifies `RunCheckpoint` staged and explicit `--paths` dry-run and live commits, `on-delivery` local-only behavior, `every-commit` branch and `wip/<branch>` pushing, pre-staging safety gates (`blocked_staged_globs`, `protected_files`, `global_zero_footprint`, `secret_scan`, and commit-message validation), and explicit `--allow-protected` override handling.
+- `TestRunDeliverWorkflow`: Verifies `RunDeliver` end-to-end across `pull-request` creation, update, dry-run, `--merge` green-CI gating, `ff-only` pull-request merge refusal, and `direct-merge` delivery across `squash`, `no-ff`, and `ff-only` merge strategies with post-delivery cleanup handling.
 
 ### internal/detect/detect_test.go
 
@@ -340,7 +351,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 ### internal/hooks/guard_test.go
 
-- `TestHooksGuardHardeningRegressions`: Verifies `EvaluateGuard` resistance to shell and git parser bypass vectors (backgrounding, subshells, command substitutions, redirections, shell wrappers, pathspec magic, `git -C`, and mutating subcommand flag precedence), cross-session `git_hook_bypass` blocking (`--no-verify`, `-n`, and `core.hooksPath` overrides), subdirectory `cwd`, Global Mode `.git` root freeze resolution, case-folded prefix and Windows drive/root-relative containment, fail-closed NUL/symlink-loop handling, non-destructive multi-rule `allow-once` token preservation, and zero-git-spawn Global and Excluded Mode evaluation.
+- `TestHooksGuardHardeningRegressions`: Verifies `EvaluateGuard` resistance to shell and git parser bypass vectors (backgrounding, subshells, command substitutions, redirections, shell wrappers, pathspec magic, `git -C`, and mutating subcommand flag precedence), cross-session `git_hook_bypass` blocking (`--no-verify`, `-n`, and `core.hooksPath` overrides), Lead Hard Ban and active-freeze enforcement on mutating `stewardkit {branch start, checkpoint, deliver}` commands (while permitting `--dry-run`), subdirectory `cwd`, Global Mode `.git` root freeze resolution, case-folded prefix and Windows drive/root-relative containment, fail-closed NUL/symlink-loop handling, non-destructive multi-rule `allow-once` token preservation, and zero-git-spawn Global and Excluded Mode evaluation.
 - `TestGuardSubagentSpawnBindingAndCitation`: Verifies `EvaluateGuard` enforces specialist `SKILL.md` path and `Loaded skill:` citation binding on `PreToolUse` subagent-spawning tool calls (`Agent`, `Task`, `invoke_subagent`)—including built-in read-only `research`, `Explore`, and `Plan` subagents—under delegating orchestration modes (with single-use `allow-once --action all` override and clean pass in `single-agent` or Excluded Mode), and verifies `PostToolUse` `Loaded skill:` citation checking on subagent responses.
 - `TestGuardAntigravityProtojsonAndStopHook`: Verifies Antigravity wire-format auto-detection and `--format antigravity` strict protojson output on allow, deny, `SessionStart` compact reminders, and `Stop` active-freeze continuation reminders, alongside `swarm` subagent-spawn specialist binding with real regular-file `SKILL.md` verification and Lead conversation identification via `STEWARDKIT_LEAD_CONVERSATION_ID`.
 

@@ -200,12 +200,34 @@ func ResolveSafeGit(dir string) (string, error) {
 	return gitExe, nil
 }
 
-// RunGitWithLimits runs git in dir with direct argument passing (never invokes
-// a shell), GIT_TERMINAL_PROMPT=0, a default timeout of DefaultTimeout if ctx
-// has no deadline, cmd.WaitDelay = DefaultWaitDelay, and strict stdout/stderr
-// byte limits. If output exceeds maxStdout or maxStderr, the child process is
-// immediately cancelled and ErrOutputTooLarge is returned.
-func RunGitWithLimits(ctx context.Context, dir string, maxStdout, maxStderr int64, args ...string) (RunResult, error) {
+func mergeGitEnv(base, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	overrideKeys := make(map[string]bool, len(extra))
+	validExtra := make([]string, 0, len(extra))
+	for _, entry := range extra {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || key == "" {
+			continue
+		}
+		overrideKeys[strings.ToUpper(key)] = true
+		validExtra = append(validExtra, entry)
+	}
+	if len(validExtra) == 0 {
+		return base
+	}
+	out := make([]string, 0, len(base)+len(validExtra))
+	for _, entry := range base {
+		if key, _, ok := strings.Cut(entry, "="); ok && overrideKeys[strings.ToUpper(key)] {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, validExtra...)
+}
+
+func runGitWithOptions(ctx context.Context, dir string, maxStdout, maxStderr int64, extraEnv []string, args ...string) (RunResult, error) {
 	if maxStdout < 0 {
 		return RunResult{ExitCode: -1}, fmt.Errorf("maxStdout must be non-negative (got %d)", maxStdout)
 	}
@@ -233,7 +255,7 @@ func RunGitWithLimits(ctx context.Context, dir string, maxStdout, maxStderr int6
 	gitArgs = append(gitArgs, args...)
 
 	cmd := exec.CommandContext(runCtx, gitExe, gitArgs...)
-	cmd.Env = CleanGitEnv()
+	cmd.Env = mergeGitEnv(CleanGitEnv(), extraEnv)
 	cmd.WaitDelay = DefaultWaitDelay
 	fsutil.ConfigureProcessGroup(cmd)
 
@@ -270,6 +292,21 @@ func RunGitWithLimits(ctx context.Context, dir string, maxStdout, maxStderr int6
 		return res, err
 	}
 	return res, nil
+}
+
+// RunGitWithLimits runs git in dir with direct argument passing (never invokes
+// a shell), GIT_TERMINAL_PROMPT=0, a default timeout of DefaultTimeout if ctx
+// has no deadline, cmd.WaitDelay = DefaultWaitDelay, and strict stdout/stderr
+// byte limits. If output exceeds maxStdout or maxStderr, the child process is
+// immediately cancelled and ErrOutputTooLarge is returned.
+func RunGitWithLimits(ctx context.Context, dir string, maxStdout, maxStderr int64, args ...string) (RunResult, error) {
+	return runGitWithOptions(ctx, dir, maxStdout, maxStderr, nil, args...)
+}
+
+// RunGitWithEnv runs git in dir like RunGit while merging extraEnv (KEY=VALUE)
+// overrides case-insensitively on top of CleanGitEnv().
+func RunGitWithEnv(ctx context.Context, dir string, extraEnv []string, args ...string) (RunResult, error) {
+	return runGitWithOptions(ctx, dir, DefaultMaxStdoutBytes, DefaultMaxStderrBytes, extraEnv, args...)
 }
 
 // RunGit runs git in dir with direct argument passing (never invokes a shell),
