@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/wave5b-test-ci-simplify-clis` | Dec 20, 2026, 9:41 PM CST | Completed (Dec 20, 2026, 10:49 PM CST) | Wave 5B (check-tests --scaffold --write, scaffold-ci --check/--pin-version, doctor scaffold_ci_drift, cleanup allowlist expansion, simplify-proof, and hooks guard hardening) cleared Round 4 quad-review cleanly across Code, Security, Performance, and Refactoring with zero open findings. |
+| `feat/wave5b-test-ci-simplify-clis` | Dec 20, 2026, 9:41 PM CST | Completed (Dec 20, 2026, 11:17 PM CST) | Wave 5B (check-tests --scaffold --write, scaffold-ci --check/--pin-version, doctor scaffold_ci_drift, cleanup allowlist expansion, simplify-proof, and hooks guard hardening including Windows containmentRelativePath normalization) cleared Round 5 quad-review cleanly across Code, Security, Performance, and Refactoring with zero open findings. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -24,7 +24,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
-| `feat/wave5b-test-ci-simplify-clis` | Dec 20, 2026, 9:41 PM CST | Dec 20, 2026, 10:49 PM CST | — | Wave 5B (check-tests --scaffold --write, scaffold-ci --check/--pin-version, doctor scaffold_ci_drift, cleanup allowlist expansion, simplify-proof, and hooks guard hardening) cleared Round 4 quad-review cleanly across Code, Security, Performance, and Refactoring with zero open findings. |
+| `feat/wave5b-test-ci-simplify-clis` | Dec 20, 2026, 9:41 PM CST | Dec 20, 2026, 11:17 PM CST | — | Wave 5B (check-tests --scaffold --write, scaffold-ci --check/--pin-version, doctor scaffold_ci_drift, cleanup allowlist expansion, simplify-proof, and hooks guard hardening including Windows containmentRelativePath normalization) cleared Round 5 quad-review cleanly across Code, Security, Performance, and Refactoring with zero open findings. |
 | `feat/wave5a-git-delivery-clis` | Dec 20, 2026, 8:18 PM CST | Dec 20, 2026, 8:52 PM CST | — | Round 2 QUAD-CLEAN ALL 0s (Code 0/0/0/0, Security 0/0/0/0, Performance 0/0/0/0, Refactoring 0/0/0/0, Final Triage 0 kept): delivered Wave 5A branch start, checkpoint, and deliver CLIs, statusCheckRollup latest-run deduplication, and hooks guard parity across all modes. |
 | `fix/user-hooks-dotfiles-symlink-parents` | Dec 20, 2026, 7:08 PM CST | Dec 20, 2026, 7:20 PM CST | — | Round 2 TRIPLE-CLEAN ALL 0s (Code 0/0/0/0, Security 0/0/0/0, Refactoring 0/0/0/0, Final Triage 0 kept): preserved dotfiles-symlinked $HOME and $HERMES_HOME parent directories for default --user harness hooks while keeping leaf, broken/cyclic, symlink/.., repo-level, and custom --settings symlinks fail-closed. |
 | `feat/default-hooks-install-and-init` | — | Dec 20, 2026, 6:23 PM CST | — | Default hook installation on install-global/init (--no-hooks opt-out), Option B non-git silent pass-through and safety-only Global Mode runtime hooks, unborn-HEAD initial-commit hardening, and Windows testutil.LinearBudget scaling cleared Round 2 QUAD-CLEAN ALL 0s on 423750d. |
