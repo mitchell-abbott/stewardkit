@@ -518,6 +518,8 @@ func (c *gitContextCache) listStagedPrefixEntries(gctx *gitCheckContext, gitPref
 	pathspec := ":(literal)" + gitPrefix
 	if gitPrefix == "." {
 		pathspec = "."
+	} else if gctx.caseInsensitive {
+		pathspec = ":(icase,literal)" + gitPrefix
 	}
 	lsRes, lsErr := gitutil.RunGit(
 		c.ctx,
@@ -2072,6 +2074,23 @@ func scanContentForUnconfirmedIntent(relFile, content string, hits *[]string) {
 	}
 }
 
+func stripRelPathPrefixSegs(rel, relBaseSlash string, caseInsensitive bool) ([]string, bool) {
+	relSegs := strings.Split(rel, "/")
+	if relBaseSlash == "." {
+		return relSegs, true
+	}
+	baseSegs := strings.Split(relBaseSlash, "/")
+	if len(relSegs) <= len(baseSegs) {
+		return nil, false
+	}
+	for i, bSeg := range baseSegs {
+		if !sameRelPath(relSegs[i], bSeg, caseInsensitive) {
+			return nil, false
+		}
+	}
+	return relSegs[len(baseSegs):], true
+}
+
 func filterStagedMarkdownPaths(
 	gitPaths []string,
 	relBaseSlash string,
@@ -2086,20 +2105,13 @@ func filterStagedMarkdownPaths(
 			continue
 		}
 		if relBaseSlash == "." || !matchRelPathExact(rel, relBaseSlash, gctx.caseInsensitive) {
-			if relBaseSlash != "." && !matchRelPathOrDescendant(rel, relBaseSlash, gctx.caseInsensitive) {
+			segs, underBase := stripRelPathPrefixSegs(rel, relBaseSlash, gctx.caseInsensitive)
+			if !underBase || len(segs) == 0 {
 				continue
 			}
 			if !matchDirFile(path.Base(rel)) {
 				continue
 			}
-			suffix := rel
-			if relBaseSlash != "." {
-				suffix = strings.TrimPrefix(rel, relBaseSlash+"/")
-				if gctx.caseInsensitive && len(rel) > len(relBaseSlash)+1 {
-					suffix = rel[len(relBaseSlash)+1:]
-				}
-			}
-			segs := strings.Split(suffix, "/")
 			if len(segs) > maxTestsDocDirDepth+1 {
 				continue
 			}

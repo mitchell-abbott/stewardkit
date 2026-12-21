@@ -39,6 +39,22 @@ const (
 )
 
 var (
+	patchWriteTools = map[string]bool{
+		"apply_patch": true,
+		"apply_diff":  true,
+		"patch":       true,
+	}
+
+	patchPayloadKeys = []string{
+		"input",
+		"patch",
+		"diff",
+		"patch_text",
+		"patchText",
+		"content",
+		"raw",
+	}
+
 	fileWriteTools = map[string]bool{
 		"write":                        true,
 		"edit":                         true,
@@ -343,24 +359,125 @@ func denyGuardDecision(mode, event, rule, reason string) *GuardDecision {
 	}
 }
 
-func extractFileWriteTargets(toolInput map[string]any) []string {
+const maxPatchScanBytes = 4 << 20
+
+var codexPatchHeaderPrefixes = []string{
+	"*** Update File:",
+	"*** Add File:",
+	"*** Delete File:",
+	"*** Move to:",
+}
+
+func normalizePatchHeaderPath(raw string) string {
+	if tab := strings.IndexByte(raw, '\t'); tab >= 0 {
+		raw = raw[:tab]
+	}
+	p := strings.TrimSpace(raw)
+	if len(p) >= 2 && p[0] == '"' && p[len(p)-1] == '"' {
+		p = p[1 : len(p)-1]
+	}
+	if p == "" || p == "/dev/null" {
+		return ""
+	}
+	if stripped, ok := strings.CutPrefix(p, "a/"); ok {
+		p = stripped
+	} else if stripped, ok := strings.CutPrefix(p, "b/"); ok {
+		p = stripped
+	}
+	return strings.TrimSpace(p)
+}
+
+func extractDiffGitTargets(rest string, addPath func(string)) {
+	rest = strings.TrimSpace(rest)
+	if strings.HasPrefix(rest, "a/") {
+		if idx := strings.Index(rest, " b/"); idx > 2 {
+			addPath(rest[2:idx])
+			addPath(rest[idx+3:])
+			return
+		}
+	}
+	for _, field := range strings.Fields(rest) {
+		if clean := normalizePatchHeaderPath(field); clean != "" {
+			addPath(clean)
+		}
+	}
+}
+
+func extractPatchLineTarget(line string, addPath func(string)) {
+	for _, prefix := range codexPatchHeaderPrefixes {
+		if rest, ok := strings.CutPrefix(line, prefix); ok {
+			addPath(strings.TrimSpace(rest))
+			return
+		}
+	}
+	if rest, ok := strings.CutPrefix(line, "diff --git "); ok {
+		extractDiffGitTargets(rest, addPath)
+		return
+	}
+	for _, prefix := range []string{"+++ ", "--- ", "rename from ", "rename to "} {
+		if rest, ok := strings.CutPrefix(line, prefix); ok {
+			if clean := normalizePatchHeaderPath(rest); clean != "" {
+				addPath(clean)
+			}
+			return
+		}
+	}
+}
+
+func extractPatchTargets(patch string, addPath func(string)) {
+	rem := patch
+	if len(rem) > maxPatchScanBytes {
+		rem = rem[:maxPatchScanBytes]
+	}
+	for len(rem) > 0 {
+		var line string
+		if nl := strings.IndexByte(rem, '\n'); nl >= 0 {
+			line = rem[:nl]
+			rem = rem[nl+1:]
+		} else {
+			line = rem
+			rem = ""
+		}
+		line = strings.TrimSuffix(line, "\r")
+		extractPatchLineTarget(line, addPath)
+	}
+}
+
+var fileWritePathKeys = []string{
+	"file_path",
+	"filePath",
+	"filepath",
+	"path",
+	"Path",
+	"TargetFile",
+	"target_file",
+	"target_path",
+	"targetPath",
+	"filename",
+	"file",
+	"notebook_path",
+	"AbsolutePath",
+}
+
+func collectMapPathTargets(m map[string]any, addPath func(string)) {
+	for _, k := range fileWritePathKeys {
+		if v, ok := m[k].(string); ok {
+			addPath(v)
+		}
+	}
+}
+
+func collectPatchPayloads(toolInput map[string]any, addPath func(string)) {
+	for _, k := range patchPayloadKeys {
+		if v, ok := toolInput[k].(string); ok && v != "" {
+			extractPatchTargets(v, addPath)
+		}
+	}
+}
+
+func extractFileWriteTargetsForTool(toolLower string, toolInput map[string]any) []string {
 	if len(toolInput) == 0 {
 		return nil
-	}
-	keys := []string{
-		"file_path",
-		"filePath",
-		"filepath",
-		"path",
-		"Path",
-		"TargetFile",
-		"target_file",
-		"target_path",
-		"targetPath",
-		"filename",
-		"file",
-		"notebook_path",
-		"AbsolutePath",
 	}
 	seen := make(map[string]bool)
 	var out []string
@@ -371,21 +488,16 @@ func extractFileWriteTargets(toolInput map[string]any) []string {
 			out = append(out, p)
 		}
 	}
-	for _, k := range keys {
-		if v, ok := toolInput[k].(string); ok {
-			addPath(v)
-		}
-	}
+	collectMapPathTargets(toolInput, addPath)
 	if edits, ok := toolInput["edits"].([]any); ok {
 		for _, item := range edits {
 			if m, ok := item.(map[string]any); ok {
-				for _, k := range keys {
-					if v, ok := m[k].(string); ok {
-						addPath(v)
-					}
-				}
+				collectMapPathTargets(m, addPath)
 			}
 		}
+	}
+	if patchWriteTools[toolLower] {
+		collectPatchPayloads(toolInput, addPath)
 	}
 	return out
 }
@@ -2713,6 +2825,7 @@ var (
 		{"force", 3, false},
 		{"force-with-lease", 7, true},
 		{"force-if-includes", 7, false},
+		{"mirror", 2, false},
 	}
 	gitPushValueLongOpts = []gitLongOptSpec{
 		{"push-option", 2, false},
@@ -3446,6 +3559,23 @@ func isMutatingGitBisect(subArgs []string) bool {
 	return false
 }
 
+func isMutatingGitRemote(subArgs []string) bool {
+	for _, arg := range subArgs {
+		if arg == "--" {
+			return false
+		}
+		if arg == "-h" || arg == "--help" {
+			return false
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		action := strings.ToLower(arg)
+		return action != "show" && action != "get-url"
+	}
+	return false
+}
+
 func isMutatingGitSubcommand(subcmd string, subArgs []string) bool {
 	if gitAlwaysMutatingSubcommands[subcmd] {
 		return true
@@ -3465,6 +3595,8 @@ func isMutatingGitSubcommand(subcmd string, subArgs []string) bool {
 		return isMutatingGitNotes(subArgs)
 	case "bisect":
 		return isMutatingGitBisect(subArgs)
+	case "remote":
+		return isMutatingGitRemote(subArgs)
 	case "config":
 		mut, _ := isMutatingGitConfig(subArgs)
 		return mut
@@ -3519,6 +3651,28 @@ var stewardkitValueFlags = map[string]bool{
 	"--test-cmd":       true,
 	"--timeout":        true,
 	"--out":            true,
+	"--nits-dir":       true,
+	"--settings":       true,
+	"--to":             true,
+	"--hooks":          true,
+	"--id":             true,
+	"--status":         true,
+	"--summary":        true,
+	"--triage":         true,
+	"--bar":            true,
+	"--branch":         true,
+	"--branch-status":  true,
+	"--step":           true,
+	"--reason":         true,
+	"--category":       true,
+	"--location":       true,
+	"--note":           true,
+	"--issue":          true,
+	"--scratch":        true,
+	"--domain":         true,
+	"--harness":        true,
+	"--profile":        true,
+	"--from":           true,
 	"--prev-sha":       true,
 	"--grep":           true,
 	"--scope":          true,
@@ -3542,8 +3696,14 @@ type parsedStewardkitCmd struct {
 	check        bool
 	write        bool
 	withSyncNits bool
+	detect       bool
+	user         bool
 	testsDoc     string
 	repoFlag     string
+	outFlag      string
+	nitsDir      string
+	settingsFlag string
+	toFlag       string
 	testCmds     []string
 }
 
@@ -3562,9 +3722,37 @@ func applyStewardkitFlagPair(res *parsedStewardkitCmd, key, val string) {
 		res.testsDoc = val
 	case "--repo", "-C":
 		res.repoFlag = val
+	case "--out":
+		res.outFlag = val
+	case "--nits-dir":
+		res.nitsDir = val
+	case "--settings":
+		res.settingsFlag = val
+	case "--to":
+		res.toFlag = val
 	case "--test-cmd":
 		res.testCmds = append(res.testCmds, val)
 	}
+}
+
+func applyStewardkitBoolFlag(res *parsedStewardkitCmd, name string, val bool) bool {
+	switch name {
+	case "--dry-run":
+		res.dryRun = val
+	case "--check":
+		res.check = val
+	case "--write":
+		res.write = val
+	case "--with-sync-nits":
+		res.withSyncNits = val
+	case "--detect":
+		res.detect = val
+	case "--user":
+		res.user = val
+	default:
+		return false
+	}
+	return true
 }
 
 func applyStewardkitInlineFlag(res *parsedStewardkitCmd, tok string) bool {
@@ -3576,23 +3764,23 @@ func applyStewardkitInlineFlag(res *parsedStewardkitCmd, tok string) bool {
 		return false
 	}
 	name := strings.ToLower(rawName)
-	switch name {
-	case "--dry-run":
-		res.dryRun = parseStewardkitBoolFlagVal(val)
-	case "--check":
-		res.check = parseStewardkitBoolFlagVal(val)
-	case "--write":
-		res.write = parseStewardkitBoolFlagVal(val)
-	case "--with-sync-nits":
-		res.withSyncNits = parseStewardkitBoolFlagVal(val)
-	case "--tests-doc", "--repo", "--test-cmd":
-		applyStewardkitFlagPair(res, name, val)
-	case "-c":
-		if rawName == "-C" {
-			applyStewardkitFlagPair(res, "-C", val)
-		}
+	if applyStewardkitBoolFlag(res, name, parseStewardkitBoolFlagVal(val)) {
+		return true
 	}
+	if rawName == "-C" {
+		applyStewardkitFlagPair(res, "-C", val)
+		return true
+	}
+	applyStewardkitFlagPair(res, name, val)
 	return true
+}
+
+func applyStewardkitStandaloneBool(res *parsedStewardkitCmd, lower string) bool {
+	if lower == "--help" || lower == "-h" {
+		res.help = true
+		return true
+	}
+	return applyStewardkitBoolFlag(res, lower, true)
 }
 
 func parseStewardkitCommand(args []string) parsedStewardkitCmd {
@@ -3605,24 +3793,7 @@ func parseStewardkitCommand(args []string) parsedStewardkitCmd {
 			break
 		}
 		lower := strings.ToLower(tok)
-		switch lower {
-		case "--help", "-h":
-			res.help = true
-			continue
-		case "--dry-run":
-			res.dryRun = true
-			continue
-		case "--check":
-			res.check = true
-			continue
-		case "--write":
-			res.write = true
-			continue
-		case "--with-sync-nits":
-			res.withSyncNits = true
-			continue
-		}
-		if applyStewardkitInlineFlag(&res, tok) {
+		if applyStewardkitStandaloneBool(&res, lower) || applyStewardkitInlineFlag(&res, tok) {
 			continue
 		}
 		if subcmd == "check-tests" && (lower == "--test-roots" || lower == "--ignore-globs") {
@@ -3653,48 +3824,229 @@ func parseStewardkitCommand(args []string) parsedStewardkitCmd {
 	return res
 }
 
-func classifyStewardkitCommand(args []string, cfg *config.Config) (mutatingGit, repoWriting bool, writeTargets []string, repoArg string) {
+type stewardkitClassification struct {
+	mutatingGit        bool
+	repoWriting        bool
+	writeTargets       []string
+	conditionalTargets []string
+	repoArg            string
+	useCwdForCond      bool
+}
+
+func isStewardkitHooksUninstall(args []string) bool {
+	parsed := parseStewardkitCommand(args)
+	if parsed.help || len(parsed.positionals) < 2 {
+		return false
+	}
+	return strings.EqualFold(parsed.positionals[0], "hooks") && strings.EqualFold(parsed.positionals[1], "uninstall")
+}
+
+func stewardkitPositionalRepo(parsed parsedStewardkitCmd, posIdx int) string {
+	if parsed.repoFlag != "" {
+		return parsed.repoFlag
+	}
+	if len(parsed.positionals) > posIdx {
+		return parsed.positionals[posIdx]
+	}
+	return ""
+}
+
+func classifyStewardkitSkills(parsed parsedStewardkitCmd) stewardkitClassification {
+	if len(parsed.positionals) < 2 {
+		return stewardkitClassification{}
+	}
+	switch strings.ToLower(parsed.positionals[1]) {
+	case "tailor-brief":
+		if out := strings.TrimSpace(parsed.outFlag); out != "" {
+			return stewardkitClassification{conditionalTargets: []string{out}, useCwdForCond: true}
+		}
+	case "sync-metadata":
+		return stewardkitClassification{repoWriting: true, repoArg: stewardkitPositionalRepo(parsed, 2)}
+	case "promote":
+		to := strings.ToLower(strings.TrimSpace(parsed.toFlag))
+		if to == "" || to == "repo" {
+			return stewardkitClassification{repoWriting: true, repoArg: stewardkitPositionalRepo(parsed, 2)}
+		}
+	}
+	return stewardkitClassification{}
+}
+
+func classifyStewardkitHooks(parsed parsedStewardkitCmd) stewardkitClassification {
+	if len(parsed.positionals) < 2 {
+		return stewardkitClassification{}
+	}
+	switch strings.ToLower(parsed.positionals[1]) {
+	case "install":
+		return stewardkitClassification{repoWriting: true, repoArg: stewardkitPositionalRepo(parsed, 2)}
+	case "harness":
+		if len(parsed.positionals) < 3 || !strings.EqualFold(parsed.positionals[2], "install") {
+			return stewardkitClassification{}
+		}
+		settings := strings.TrimSpace(parsed.settingsFlag)
+		if parsed.user {
+			if settings != "" {
+				return stewardkitClassification{conditionalTargets: []string{settings}, useCwdForCond: true}
+			}
+			return stewardkitClassification{}
+		}
+		cls := stewardkitClassification{repoWriting: true, repoArg: stewardkitPositionalRepo(parsed, 3)}
+		if settings != "" {
+			cls.conditionalTargets = []string{settings}
+			cls.useCwdForCond = true
+		}
+		return cls
+	}
+	return stewardkitClassification{}
+}
+
+var (
+	stewardkitMutatingFindingsActions = map[string]bool{
+		"record":   true,
+		"drop":     true,
+		"complete": true,
+		"archive":  true,
+	}
+	stewardkitMutatingNitsActions = map[string]bool{
+		"add":     true,
+		"resolve": true,
+		"archive": true,
+	}
+)
+
+func classifyStewardkitFindings(parsed parsedStewardkitCmd, cfg *config.Config) stewardkitClassification {
+	if len(parsed.positionals) < 2 || !stewardkitMutatingFindingsActions[strings.ToLower(parsed.positionals[1])] {
+		return stewardkitClassification{}
+	}
+	target := "docs/findings.md"
+	if cfg != nil && strings.TrimSpace(cfg.Docs.Findings) != "" {
+		target = strings.TrimSpace(cfg.Docs.Findings)
+	}
+	if cfg == nil || cfg.Mode == config.ModeProject || parsed.repoFlag != "" {
+		return stewardkitClassification{repoWriting: true, writeTargets: []string{target}, repoArg: parsed.repoFlag}
+	}
+	return stewardkitClassification{}
+}
+
+func classifyStewardkitNits(parsed parsedStewardkitCmd, cfg *config.Config) stewardkitClassification {
+	if len(parsed.positionals) < 2 || !stewardkitMutatingNitsActions[strings.ToLower(parsed.positionals[1])] {
+		return stewardkitClassification{}
+	}
+	nitsTarget := strings.TrimSpace(parsed.nitsDir)
+	if nitsTarget == "" && cfg != nil {
+		nitsTarget = strings.TrimSpace(cfg.Docs.NitsDir)
+	}
+	if nitsTarget == "" {
+		nitsTarget = "docs/nits"
+	}
+	if cfg == nil || cfg.Mode == config.ModeProject {
+		return stewardkitClassification{repoWriting: true, writeTargets: []string{nitsTarget}, repoArg: parsed.repoFlag}
+	}
+	if strings.TrimSpace(parsed.nitsDir) != "" {
+		return stewardkitClassification{conditionalTargets: []string{parsed.nitsDir}, useCwdForCond: true}
+	}
+	return stewardkitClassification{}
+}
+
+func classifyStewardkitCheckTests(parsed parsedStewardkitCmd, cfg *config.Config) stewardkitClassification {
+	if !parsed.write {
+		return stewardkitClassification{}
+	}
+	target := strings.TrimSpace(parsed.testsDoc)
+	if target == "" && cfg != nil {
+		target = strings.TrimSpace(cfg.Docs.Tests)
+	}
+	if target == "" {
+		target = "docs/tests.md"
+	}
+	return stewardkitClassification{repoWriting: true, writeTargets: []string{target}, repoArg: stewardkitPositionalRepo(parsed, 1)}
+}
+
+func classifyStewardkitScaffoldCI(parsed parsedStewardkitCmd) stewardkitClassification {
+	if parsed.check {
+		return stewardkitClassification{}
+	}
+	targets := []string{".github/workflows/stewardkit-ci.yml"}
+	if parsed.withSyncNits {
+		targets = append(targets, ".github/workflows/stewardkit-sync-nits.yml")
+	}
+	return stewardkitClassification{repoWriting: true, writeTargets: targets, repoArg: stewardkitPositionalRepo(parsed, 1)}
+}
+
+func classifyStewardkitRepoWriteSubcmd(sub string, parsed parsedStewardkitCmd) stewardkitClassification {
+	switch sub {
+	case "sync":
+		if parsed.check {
+			return stewardkitClassification{}
+		}
+	case "init":
+		if parsed.detect {
+			return stewardkitClassification{}
+		}
+	case "uninstall-repo", "cleanup":
+		// Always mutates repo state when not --dry-run/--help.
+	default:
+		return stewardkitClassification{}
+	}
+	return stewardkitClassification{repoWriting: true, repoArg: stewardkitPositionalRepo(parsed, 1)}
+}
+
+type stewardkitSubcmdClassifier func(parsed parsedStewardkitCmd, cfg *config.Config) stewardkitClassification
+
+var stewardkitSubcmdClassifiers = map[string]stewardkitSubcmdClassifier{
+	"checkpoint": func(parsedStewardkitCmd, *config.Config) stewardkitClassification {
+		return stewardkitClassification{mutatingGit: true}
+	},
+	"deliver": func(parsedStewardkitCmd, *config.Config) stewardkitClassification {
+		return stewardkitClassification{mutatingGit: true}
+	},
+	"branch": func(parsed parsedStewardkitCmd, _ *config.Config) stewardkitClassification {
+		if len(parsed.positionals) >= 2 && strings.EqualFold(parsed.positionals[1], "start") {
+			return stewardkitClassification{mutatingGit: true}
+		}
+		return stewardkitClassification{}
+	},
+	"check-tests": classifyStewardkitCheckTests,
+	"scaffold-ci": func(parsed parsedStewardkitCmd, _ *config.Config) stewardkitClassification {
+		return classifyStewardkitScaffoldCI(parsed)
+	},
+	"sweep-prep": func(parsed parsedStewardkitCmd, _ *config.Config) stewardkitClassification {
+		if out := strings.TrimSpace(parsed.outFlag); out != "" {
+			return stewardkitClassification{conditionalTargets: []string{out}, useCwdForCond: true}
+		}
+		return stewardkitClassification{}
+	},
+	"sync": func(parsed parsedStewardkitCmd, _ *config.Config) stewardkitClassification {
+		return classifyStewardkitRepoWriteSubcmd("sync", parsed)
+	},
+	"init": func(parsed parsedStewardkitCmd, _ *config.Config) stewardkitClassification {
+		return classifyStewardkitRepoWriteSubcmd("init", parsed)
+	},
+	"uninstall-repo": func(parsed parsedStewardkitCmd, _ *config.Config) stewardkitClassification {
+		return classifyStewardkitRepoWriteSubcmd("uninstall-repo", parsed)
+	},
+	"cleanup": func(parsed parsedStewardkitCmd, _ *config.Config) stewardkitClassification {
+		return classifyStewardkitRepoWriteSubcmd("cleanup", parsed)
+	},
+	"skills": func(parsed parsedStewardkitCmd, _ *config.Config) stewardkitClassification {
+		return classifyStewardkitSkills(parsed)
+	},
+	"hooks": func(parsed parsedStewardkitCmd, _ *config.Config) stewardkitClassification {
+		return classifyStewardkitHooks(parsed)
+	},
+	"findings": classifyStewardkitFindings,
+	"nits":     classifyStewardkitNits,
+}
+
+func classifyStewardkitCommand(args []string, cfg *config.Config) stewardkitClassification {
 	parsed := parseStewardkitCommand(args)
 	if parsed.help || parsed.dryRun || len(parsed.positionals) == 0 {
-		return false, false, nil, ""
+		return stewardkitClassification{}
 	}
-	sub := strings.ToLower(parsed.positionals[0])
-	repoArg = parsed.repoFlag
-	if repoArg == "" && len(parsed.positionals) >= 2 && (sub == "check-tests" || sub == "scaffold-ci") {
-		repoArg = parsed.positionals[1]
+	fn := stewardkitSubcmdClassifiers[strings.ToLower(parsed.positionals[0])]
+	if fn == nil {
+		return stewardkitClassification{}
 	}
-	switch sub {
-	case "checkpoint", "deliver":
-		return true, false, nil, ""
-	case "branch":
-		if len(parsed.positionals) >= 2 && strings.ToLower(parsed.positionals[1]) == "start" {
-			return true, false, nil, ""
-		}
-		return false, false, nil, ""
-	case "check-tests":
-		if !parsed.write {
-			return false, false, nil, ""
-		}
-		target := strings.TrimSpace(parsed.testsDoc)
-		if target == "" && cfg != nil {
-			target = strings.TrimSpace(cfg.Docs.Tests)
-		}
-		if target == "" {
-			target = "docs/tests.md"
-		}
-		return false, true, []string{target}, repoArg
-	case "scaffold-ci":
-		if parsed.check {
-			return false, false, nil, ""
-		}
-		targets := []string{".github/workflows/stewardkit-ci.yml"}
-		if parsed.withSyncNits {
-			targets = append(targets, ".github/workflows/stewardkit-sync-nits.yml")
-		}
-		return false, true, targets, repoArg
-	default:
-		return false, false, nil, ""
-	}
+	return fn(parsed, cfg)
 }
 
 func unwrapStewardkitTestCmds(args []string, depth int, dialect shellDialect, st *shellParseState) {
@@ -4035,10 +4387,13 @@ func checkPreToolUseShellHardBans(
 		}
 	}
 
-	// Rule 2 (git_hook_bypass — ALL sessions): block --no-verify, commit -n, and core.hooksPath overrides.
+	// Rule 2 (git_hook_bypass — ALL sessions): block --no-verify, commit -n, core.hooksPath overrides, and stewardkit hooks uninstall.
 	for _, sc := range shellCmds {
 		if bypass, reason := isGitHookBypassCommand(sc); bypass {
 			return denyGuardDecision(cfg.Mode, event, "git_hook_bypass", reason)
+		}
+		if sc.bin == "stewardkit" && isStewardkitHooksUninstall(sc.rawArgs) {
+			return denyGuardDecision(cfg.Mode, event, "git_hook_bypass", "uninstalling StewardKit git hooks via 'stewardkit hooks uninstall' is forbidden by StewardKit workflow rules (never bypass git hooks)")
 		}
 	}
 
@@ -4163,10 +4518,46 @@ func resolvePreToolUseFileTargets(
 	return insideRepoPaths, unresolvableTargets, limitExceeded
 }
 
+func resolveStewardkitTargetBatch(
+	targets []string,
+	resolvedRoot, baseDir, platform string,
+	budget *guardPathBudget,
+) (insidePaths, unresPaths []string, dotGitHit, limitExceeded bool) {
+	resolvedWrite, unresWrite, writeLim := resolvePreToolUseFileTargets(targets, resolvedRoot, baseDir, platform, budget)
+	for _, rel := range resolvedWrite {
+		if isDotGitRelPath(rel) {
+			return nil, unresWrite, true, writeLim
+		}
+		insidePaths = append(insidePaths, rel)
+	}
+	return insidePaths, unresWrite, false, writeLim
+}
+
+func resolveStewardkitBatchWithBase(
+	targets []string,
+	useCwd bool,
+	sc parsedShellCmd,
+	repoArg, resolvedRoot, cmdCwd, platform string,
+	budget *guardPathBudget,
+) (insidePaths, unresPaths []string, dotGitHit, limitExceeded bool) {
+	if len(targets) == 0 {
+		return nil, nil, false, false
+	}
+	baseDir := cmdCwd
+	if !useCwd && (repoArg != "" || len(sc.testCmdRepoArgs) == 0) {
+		var baseLim bool
+		baseDir, baseLim = budget.resolveStewardkitBaseDir(resolvedRoot, cmdCwd, repoArg, platform)
+		if baseLim {
+			return nil, nil, false, true
+		}
+	}
+	return resolveStewardkitTargetBatch(targets, resolvedRoot, baseDir, platform, budget)
+}
+
 func resolveStewardkitWriteTargets(
 	sc parsedShellCmd,
-	writeTargets []string,
-	repoArg, resolvedRoot, effectiveCwd, platform string,
+	cls stewardkitClassification,
+	resolvedRoot, effectiveCwd, platform string,
 	budget *guardPathBudget,
 ) (insidePaths, unresPaths []string, dotGitHit, limitExceeded bool) {
 	cmdCwd := effectiveCwd
@@ -4177,22 +4568,19 @@ func resolveStewardkitWriteTargets(
 			return nil, nil, false, true
 		}
 	}
-	baseDir := cmdCwd
-	if repoArg != "" || len(sc.testCmdRepoArgs) == 0 {
-		var baseLim bool
-		baseDir, baseLim = budget.resolveStewardkitBaseDir(resolvedRoot, cmdCwd, repoArg, platform)
-		if baseLim {
-			return nil, nil, false, true
-		}
+	inW, unW, dgW, limW := resolveStewardkitBatchWithBase(
+		cls.writeTargets, false, sc, cls.repoArg, resolvedRoot, cmdCwd, platform, budget,
+	)
+	if dgW || limW {
+		return nil, unW, dgW, limW
 	}
-	resolvedWritePaths, unresWrite, writeLim := resolvePreToolUseFileTargets(writeTargets, resolvedRoot, baseDir, platform, budget)
-	for _, rel := range resolvedWritePaths {
-		if isDotGitRelPath(rel) {
-			return nil, unresWrite, true, writeLim
-		}
-		insidePaths = append(insidePaths, rel)
+	inC, unC, dgC, limC := resolveStewardkitBatchWithBase(
+		cls.conditionalTargets, cls.useCwdForCond, sc, cls.repoArg, resolvedRoot, cmdCwd, platform, budget,
+	)
+	if dgC {
+		return nil, append(unW, unC...), true, limC
 	}
-	return insidePaths, unresWrite, false, writeLim
+	return append(inW, inC...), append(unW, unC...), false, limC
 }
 
 func evaluatePreToolUse(
@@ -4222,13 +4610,29 @@ func evaluatePreToolUse(
 	var unresolvableTargets []string
 	var targetLimitExceeded bool
 	if isFileWrite {
+		writeTargets := extractFileWriteTargetsForTool(toolLower, input.ToolInput)
+		if patchWriteTools[toolLower] && !nonGitGlobal && resolvedRoot != "" && len(writeTargets) == 0 {
+			return denyGuardDecision(
+				cfg.Mode,
+				event,
+				"invalid_target_path",
+				"patch write tool payload contains no extractable file targets; provide explicit patch headers",
+			), nil
+		}
 		insideRepoPaths, unresolvableTargets, targetLimitExceeded = resolvePreToolUseFileTargets(
-			extractFileWriteTargets(input.ToolInput),
+			writeTargets,
 			resolvedRoot,
 			effectiveCwd,
 			opts.Platform,
 			budget,
 		)
+		if !nonGitGlobal {
+			for _, rel := range insideRepoPaths {
+				if isDotGitRelPath(rel) {
+					return denyGuardDecision(cfg.Mode, event, "git_hook_bypass", "modifying .git/ files is forbidden by StewardKit workflow rules (never bypass git hooks)"), nil
+				}
+			}
+		}
 	}
 
 	var shellCmds []parsedShellCmd
@@ -4256,23 +4660,23 @@ func evaluatePreToolUse(
 			hasMutatingGit = true
 		}
 		if sc.bin == "stewardkit" {
-			mutGit, repoWr, writeTargets, repoArg := classifyStewardkitCommand(sc.rawArgs, cfg)
-			if mutGit {
+			cls := classifyStewardkitCommand(sc.rawArgs, cfg)
+			if cls.mutatingGit {
 				hasMutatingGit = true
 			}
-			if repoWr {
+			if cls.repoWriting {
 				hasRepoWriteCmd = true
-				if !targetLimitExceeded {
-					swInside, swUnres, dotGit, swLim := resolveStewardkitWriteTargets(sc, writeTargets, repoArg, resolvedRoot, effectiveCwd, opts.Platform, budget)
-					if dotGit {
-						return denyGuardDecision(cfg.Mode, event, "git_hook_bypass", "modifying .git/ files via stewardkit write command is forbidden"), nil
-					}
-					if swLim {
-						targetLimitExceeded = true
-					}
-					unresolvableTargets = append(unresolvableTargets, swUnres...)
-					insideRepoPaths = append(insideRepoPaths, swInside...)
+			}
+			if (len(cls.writeTargets) > 0 || len(cls.conditionalTargets) > 0) && !targetLimitExceeded {
+				swInside, swUnres, dotGit, swLim := resolveStewardkitWriteTargets(sc, cls, resolvedRoot, effectiveCwd, opts.Platform, budget)
+				if dotGit {
+					return denyGuardDecision(cfg.Mode, event, "git_hook_bypass", "modifying .git/ files via stewardkit write command is forbidden"), nil
 				}
+				if swLim {
+					targetLimitExceeded = true
+				}
+				unresolvableTargets = append(unresolvableTargets, swUnres...)
+				insideRepoPaths = append(insideRepoPaths, swInside...)
 			}
 		}
 		if sc.bin == "gh" && isMutatingGhPRCommand(sc.rawArgs) {
@@ -4477,7 +4881,7 @@ func evaluatePostToolUse(
 		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
 	}
 
-	targets := extractFileWriteTargets(input.ToolInput)
+	targets := extractFileWriteTargetsForTool(toolLower, input.ToolInput)
 	var notes []string
 	docsTestsNorm := normalizeConfigRelPath(cfg.Docs.Tests, opts.Platform)
 	checkedTestsDoc := false

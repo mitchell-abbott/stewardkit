@@ -180,6 +180,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	home, repo := setupDeliveryRepo(t, "pull-request", "feat/ship")
+	headSHA := runGitTest(t, repo, "rev-parse", "HEAD")
 
 	// 1. Clean feature branch + green CheckRun & StatusContext -> PASS + exact check order & JSON schema
 	greenPayload := mustJSON(t, map[string]any{
@@ -187,6 +188,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 		"state":            "OPEN",
 		"isDraft":          false,
 		"baseRefName":      "main",
+		"headRefOid":       headSHA,
 		"mergeStateStatus": "CLEAN",
 		"statusCheckRollup": []map[string]any{
 			{"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"},
@@ -324,6 +326,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 				"number":            42,
 				"state":             "OPEN",
 				"baseRefName":       "main",
+				"headRefOid":        headSHA,
 				"mergeStateStatus":  tc.mergeStateStatus,
 				"statusCheckRollup": tc.rollup,
 			})
@@ -359,6 +362,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 				"state":            st,
 				"isDraft":          false,
 				"baseRefName":      "main",
+				"headRefOid":       headSHA,
 				"mergeStateStatus": "CLEAN",
 				"statusCheckRollup": []map[string]any{
 					{"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"},
@@ -385,11 +389,11 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 	// 5. Draft PRs (isDraft=true or mergeStateStatus=DRAFT) -> FAIL
 	for i, draftCase := range []map[string]any{
 		{
-			"number": 42, "state": "OPEN", "isDraft": true, "baseRefName": "main", "mergeStateStatus": "CLEAN",
+			"number": 42, "state": "OPEN", "isDraft": true, "baseRefName": "main", "headRefOid": headSHA, "mergeStateStatus": "CLEAN",
 			"statusCheckRollup": []map[string]any{{"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}},
 		},
 		{
-			"number": 42, "state": "OPEN", "isDraft": false, "baseRefName": "main", "mergeStateStatus": "DRAFT",
+			"number": 42, "state": "OPEN", "isDraft": false, "baseRefName": "main", "headRefOid": headSHA, "mergeStateStatus": "DRAFT",
 			"statusCheckRollup": []map[string]any{{"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}},
 		},
 	} {
@@ -418,7 +422,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 		t.Run("merge_state_"+badState, func(t *testing.T) {
 			t.Parallel()
 			payload := mustJSON(t, map[string]any{
-				"number": 42, "state": "OPEN", "isDraft": false, "baseRefName": "main", "mergeStateStatus": badState,
+				"number": 42, "state": "OPEN", "isDraft": false, "baseRefName": "main", "headRefOid": headSHA, "mergeStateStatus": badState,
 				"statusCheckRollup": []map[string]any{{"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}},
 			})
 			rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
@@ -443,7 +447,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 	t.Run("malformed_non_list_rollup", func(t *testing.T) {
 		t.Parallel()
 		malformedNonList := mustJSON(t, map[string]any{
-			"number": 42, "state": "OPEN", "baseRefName": "main", "mergeStateStatus": "CLEAN",
+			"number": 42, "state": "OPEN", "baseRefName": "main", "headRefOid": headSHA, "mergeStateStatus": "CLEAN",
 			"statusCheckRollup": map[string]any{"not": "a list"},
 		})
 		repML, err := CheckDelivery(ctx, repo, DeliveryOptions{
@@ -459,7 +463,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 	t.Run("malformed_entry_rollup", func(t *testing.T) {
 		t.Parallel()
 		malformedEntry := mustJSON(t, map[string]any{
-			"number": 42, "state": "OPEN", "baseRefName": "main", "mergeStateStatus": "CLEAN",
+			"number": 42, "state": "OPEN", "baseRefName": "main", "headRefOid": headSHA, "mergeStateStatus": "CLEAN",
 			"statusCheckRollup": []any{"not-a-dict"},
 		})
 		repME, err := CheckDelivery(ctx, repo, DeliveryOptions{
@@ -479,7 +483,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 	t.Run("empty_clean_rollup", func(t *testing.T) {
 		t.Parallel()
 		emptyClean := mustJSON(t, map[string]any{
-			"number": 42, "state": "OPEN", "baseRefName": "main", "mergeStateStatus": "CLEAN",
+			"number": 42, "state": "OPEN", "baseRefName": "main", "headRefOid": headSHA, "mergeStateStatus": "CLEAN",
 			"statusCheckRollup": []any{},
 		})
 		repEC, err := CheckDelivery(ctx, repo, DeliveryOptions{
@@ -496,7 +500,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 		t.Run("empty_"+badEmpty+"_rollup", func(t *testing.T) {
 			t.Parallel()
 			payload := mustJSON(t, map[string]any{
-				"number": 42, "state": "OPEN", "baseRefName": "main", "mergeStateStatus": badEmpty,
+				"number": 42, "state": "OPEN", "baseRefName": "main", "headRefOid": headSHA, "mergeStateStatus": badEmpty,
 				"statusCheckRollup": []any{},
 			})
 			rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
@@ -514,7 +518,7 @@ func TestCheckDelivery_GatesAndCIChecks(t *testing.T) {
 	t.Run("base_branch_mismatch", func(t *testing.T) {
 		t.Parallel()
 		mismatchPayload := mustJSON(t, map[string]any{
-			"number": 42, "state": "OPEN", "baseRefName": "release/next", "mergeStateStatus": "CLEAN",
+			"number": 42, "state": "OPEN", "baseRefName": "release/next", "headRefOid": headSHA, "mergeStateStatus": "CLEAN",
 			"statusCheckRollup": []map[string]any{{"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}},
 		})
 		repMis, err := CheckDelivery(ctx, repo, DeliveryOptions{
@@ -1443,6 +1447,30 @@ func TestRunCleanup_AllowlistDryRunAndSymlinkSafety(t *testing.T) {
 		t.Fatalf("expected unsafe scratch root for ancestor of home, got %v", err)
 	}
 
+	// PRE130-SEC-11: with HomeDir set, BOTH `--scratch ~` (expanded to HomeDir)
+	// and `--scratch <ambient-real-$HOME>` MUST be refused as unsafe scratch roots.
+	sentinelInHome := filepath.Join(nestedHome, "coverage.out")
+	writeTestFile(t, sentinelInHome, "keep-home-artifact\n")
+	_, err = RunCleanup(ctx, externalRepo, CleanupOptions{
+		ScratchDir: String("~"),
+		HomeDir:    nestedHome,
+	})
+	if !errors.As(err, &dErr) || !strings.Contains(err.Error(), "unsafe scratch root") {
+		t.Fatalf("expected unsafe scratch root for --scratch ~ with HomeDir, got %v", err)
+	}
+	if _, statErr := os.Lstat(sentinelInHome); statErr != nil {
+		t.Fatalf("expected file inside HomeDir to remain untouched after refused --scratch ~: %v", statErr)
+	}
+	if realHome, herr := os.UserHomeDir(); herr == nil && realHome != "" {
+		_, err = RunCleanup(ctx, externalRepo, CleanupOptions{
+			ScratchDir: String(realHome),
+			HomeDir:    nestedHome,
+		})
+		if !errors.As(err, &dErr) || !strings.Contains(err.Error(), "unsafe scratch root") {
+			t.Fatalf("expected unsafe scratch root for real ambient $HOME %q even with --home override, got %v", realHome, err)
+		}
+	}
+
 	// 4. Parent traversal '..' in --scratch MUST be refused before symlink/resolve checks
 	if err := os.MkdirAll(filepath.Join(scratch, "sub"), 0o755); err != nil {
 		t.Fatalf("mkdir scratch/sub: %v", err)
@@ -1455,18 +1483,30 @@ func TestRunCleanup_AllowlistDryRunAndSymlinkSafety(t *testing.T) {
 		t.Fatalf("expected parent traversal DeliveryError, got %v", err)
 	}
 
-	// 5. Symlink scratch directory MUST be refused
+	// 5. Symlink scratch directory (including trailing `/` and `/.` forms, PRE130-SEC-10) MUST be refused
 	if symlinksOK {
 		symlinkScratch := filepath.Join(tmp, "scratch_link")
 		if err := os.Symlink(scratch, symlinkScratch); err != nil {
 			t.Fatalf("symlink scratch: %v", err)
 		}
-		_, err = RunCleanup(ctx, repo, CleanupOptions{
-			ScratchDir: String(symlinkScratch),
-			HomeDir:    home,
-		})
-		if !errors.As(err, &dErr) || !strings.Contains(err.Error(), "symlink or junction scratch") {
-			t.Fatalf("expected symlink scratch DeliveryError, got %v", err)
+		sentinelScratchFile := filepath.Join(scratch, "coverage.out")
+		writeTestFile(t, sentinelScratchFile, "must-not-delete-via-symlink\n")
+		for _, linkForm := range []string{
+			symlinkScratch,
+			symlinkScratch + "/",
+			symlinkScratch + "/.",
+			symlinkScratch + "/.//",
+		} {
+			_, err = RunCleanup(ctx, repo, CleanupOptions{
+				ScratchDir: String(linkForm),
+				HomeDir:    home,
+			})
+			if !errors.As(err, &dErr) || !strings.Contains(err.Error(), "symlink or junction scratch") {
+				t.Fatalf("expected symlink scratch DeliveryError for %q, got %v", linkForm, err)
+			}
+		}
+		if _, statErr := os.Lstat(sentinelScratchFile); statErr != nil {
+			t.Fatalf("expected file inside scratch target to remain untouched after refused symlink forms: %v", statErr)
 		}
 		_, err = RunCleanup(ctx, repo, CleanupOptions{
 			ScratchDir: String(symlinkScratch + string(os.PathSeparator) + "sub" + string(os.PathSeparator) + ".."),
@@ -2566,6 +2606,8 @@ func TestCheckDeliveryExplicitNullOrEmptyHeadRefOidFailsClosed(t *testing.T) {
 	runGitTest(t, repo, "push", "-u", "origin", "main")
 	runGitTest(t, repo, "push", "-u", "origin", "feat/head-oid-null")
 
+	headSHA := runGitTest(t, repo, "rev-parse", "HEAD")
+
 	makeRunner := func(payload map[string]any) GhRunner {
 		raw := mustJSON(t, payload)
 		return func(_ context.Context, _ []string, _ string) (*GhResult, error) {
@@ -2579,6 +2621,7 @@ func TestCheckDeliveryExplicitNullOrEmptyHeadRefOidFailsClosed(t *testing.T) {
 			"state":            "OPEN",
 			"isDraft":          false,
 			"baseRefName":      "main",
+			"headRefOid":       headSHA,
 			"mergeStateStatus": "CLEAN",
 			"statusCheckRollup": []map[string]any{
 				{"__typename": "CheckRun", "name": "ci/test", "status": "COMPLETED", "conclusion": "SUCCESS"},
@@ -2619,25 +2662,39 @@ func TestCheckDeliveryExplicitNullOrEmptyHeadRefOidFailsClosed(t *testing.T) {
 		})
 	}
 
-	t.Run("omitted_key_preserves_fixture_compat", func(t *testing.T) {
-		t.Parallel()
-		p := basePayload() // headRefOid key omitted
-		rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
-			SkipSweepVerify: true,
-			HomeDir:         home,
-			DiskUsageFn:     ampleDisk,
-			GhRunner:        makeRunner(p),
-		})
-		if err != nil {
-			t.Fatalf("CheckDelivery(omitted) unexpected err: %v", err)
+	// PRE130-SEC-13: omitted, null, or empty state / headRefOid / baseRefName MUST all fail closed.
+	for _, field := range []string{"headRefOid", "state", "baseRefName"} {
+		for _, mode := range []string{"omitted", "null", "empty"} {
+			t.Run(field+"_"+mode+"_fails_closed", func(t *testing.T) {
+				t.Parallel()
+				p := basePayload()
+				switch mode {
+				case "omitted":
+					delete(p, field)
+				case "null":
+					p[field] = nil
+				case "empty":
+					p[field] = "   "
+				}
+				rep, err := CheckDelivery(ctx, repo, DeliveryOptions{
+					SkipSweepVerify: true,
+					HomeDir:         home,
+					DiskUsageFn:     ampleDisk,
+					GhRunner:        makeRunner(p),
+				})
+				if err != nil {
+					t.Fatalf("CheckDelivery(%s=%s) unexpected err: %v", field, mode, err)
+				}
+				if rep.OK {
+					t.Fatalf("%s=%s must fail closed (OK=false), checks=%+v", field, mode, rep.Checks)
+				}
+				ci := checksByName(rep.Checks)["ci_checks"]
+				if ci.Status != checks.StatusFail || !strings.Contains(ci.Detail, field) {
+					t.Fatalf("%s=%s expected ci_checks FAIL mentioning %s, got %+v", field, mode, field, ci)
+				}
+			})
 		}
-		if !rep.OK {
-			t.Fatalf("omitted headRefOid should remain compatible for legacy mock fixtures, checks=%+v", rep.Checks)
-		}
-		if ci := checksByName(rep.Checks)["ci_checks"]; ci.Status != checks.StatusPass {
-			t.Fatalf("expected ci_checks PASS when headRefOid key is omitted, got %+v", ci)
-		}
-	})
+	}
 }
 
 func TestCheckDeliverySweepReceiptFailClosed(t *testing.T) {

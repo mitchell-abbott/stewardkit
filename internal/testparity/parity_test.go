@@ -1472,7 +1472,7 @@ func TestApplyScaffoldToTestsDoc(t *testing.T) {
 			t.Error(`ProtectedFiles ["locked/*.md"] expected fail-closed error for "locked/spec.md"`)
 		}
 
-		// Tilde, trailing separators, and '.' segments refused with zero files/dirs created.
+		// Tilde, trailing separators, '.' segments, and Windows path aliases (PRE130-SEC-12) refused with zero files/dirs created.
 		for _, badSyntax := range []string{
 			"~/outside/tests.md",
 			"~",
@@ -1480,6 +1480,19 @@ func TestApplyScaffoldToTestsDoc(t *testing.T) {
 			`docs/tests.md\`,
 			"docs/tests.md/.",
 			".",
+			".stewardkit.local.toml.",
+			".stewardkit.toml.",
+			"docs/intent.md.",
+			"docs/intent.md ",
+			".git./hooks/pre-commit",
+			"GIT~1/config",
+			".GIT~1/config",
+			"docs/intent.md:$DATA",
+			"docs/CON.md",
+			"docs/NUL.md",
+			"docs/COM1.txt",
+			"docs/LPT9.md",
+			"docs/bad\x01.md",
 		} {
 			if _, err := testparity.ApplyScaffoldToTestsDoc(repo, badSyntax, rep, testparity.ScaffoldWriteOptions{}); err == nil {
 				t.Errorf("bad syntax path %q expected fail-closed error", badSyntax)

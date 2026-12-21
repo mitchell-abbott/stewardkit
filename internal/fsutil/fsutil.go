@@ -1567,12 +1567,7 @@ func writeFileAtomicInResolvedRoot(
 		return "", reLeafErr
 	}
 
-	tmpParts := make([]string, 0, len(stack)+1)
-	tmpParts = append(tmpParts, rootResolved)
-	tmpParts = append(tmpParts, stack[:len(stack)-1]...)
-	tmpParts = append(tmpParts, tmpBase)
-	fullTmp := filepath.Join(tmpParts...)
-	if err := os.Rename(fullTmp, fullTarget); err != nil {
+	if err := rootHandle.Rename(tmpRel, leafRel); err != nil {
 		return "", err
 	}
 	renamed = true

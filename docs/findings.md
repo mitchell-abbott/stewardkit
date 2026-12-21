@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/wave5b-test-ci-simplify-clis` | Dec 20, 2026, 9:41 PM CST | Completed (Dec 20, 2026, 11:17 PM CST) | Wave 5B (check-tests --scaffold --write, scaffold-ci --check/--pin-version, doctor scaffold_ci_drift, cleanup allowlist expansion, simplify-proof, and hooks guard hardening including Windows containmentRelativePath normalization) cleared Round 5 quad-review cleanly across Code, Security, Performance, and Refactoring with zero open findings. |
+| `fix/pre-v130-security-audit` | Dec 21, 2026, 9:56 AM CST | Pre-release v1.3.0 security hardening implemented; awaiting fresh re-audit | Fresh frozen sweep & independent pre-release v1.3.0 security re-audit |
 
 ## Active Branch Steps & Kept Findings
 
@@ -18,7 +18,19 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None yet |
+| `PRE130-SEC-1` | Keep | Bar #3 | Fixed | High — Managed Git hook shim missing -- before "$@" (internal/hooks/git_hooks.go). |
+| `PRE130-SEC-2` | Keep | Bar #3 | Fixed | High — Direct file-write tools missing .git/ git_hook_bypass check (internal/hooks/guard.go). |
+| `PRE130-SEC-3` | Keep | Bar #3 | Fixed | High — hooks uninstall, in-repo --out, and unclassified mutating stewardkit subcommands bypassing hooks guard (internal/hooks/guard.go). |
+| `PRE130-SEC-4` | Keep | Bar #3 | Fixed | Medium — Patch-based write tools (apply_patch/apply_diff/patch) failing open without file_path (internal/hooks/guard.go). |
+| `PRE130-SEC-5` | Keep | Bar #3 | Fixed | Low — git remote mutations and git push --mirror unclassified in hooks guard (internal/hooks/guard.go). |
+| `PRE130-SEC-6` | Keep | Bar #3 | Fixed | Medium — repo_specialists_fresh ignoring --staged index blobs/modes (internal/checkbar/checkbar.go). |
+| `PRE130-SEC-7` | Keep | Bar #3 | Fixed | Medium — sweep-prep --no-prescreens/--skip-checks minting or downgrading SweepReceipt (internal/sweepprep/sweepprep.go, internal/sweepreceipt/receipt.go). |
+| `PRE130-SEC-8` | Keep | Bar #3 | Fixed | Low — --pre-commit fix-verify stamps unbound to staged commit diff (internal/sweepreceipt/{hash,receipt,types}.go). |
+| `PRE130-SEC-9` | Keep | Bar #3 | Fixed | Low — listStagedPrefixEntries missing :(icase,literal) and UTF-8 byte slicing in filterStagedMarkdownPaths (internal/checkbar/gates_wave4a.go). |
+| `PRE130-SEC-10` | Keep | Bar #3 | Fixed | Medium — cleanup --scratch <symlink>/ trailing-slash leaf dereference (internal/delivery/cleanup.go). |
+| `PRE130-SEC-11` | Keep | Bar #3 | Fixed | Low — cleanup --home + --scratch ~ real-$HOME fence bypass (internal/delivery/cleanup.go). |
+| `PRE130-SEC-12` | Keep | Bar #3 | Fixed | Low — Windows path-alias refusal in scaffold_write and os.Root.Rename in fsutil (internal/testparity/scaffold_write.go, internal/fsutil/fsutil.go). |
+| `PRE130-SEC-13` | Keep | Bar #3 | Fixed | Low — Fail-open omitted state/headRefOid/baseRefName in checkPRCIChecks and deliver (internal/delivery/{delivery,deliver}.go). |
 
 ## Completed Branches
 

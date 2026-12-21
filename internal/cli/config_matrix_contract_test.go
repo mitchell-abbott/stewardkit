@@ -20,6 +20,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/delivery"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
@@ -37,6 +38,15 @@ func cmInitGitRepo(t *testing.T, repo, defaultBranch string, commit bool) {
 		runGitFixture(t, repo, "add", "-A")
 		runGitFixture(t, repo, "commit", "-m", "initial commit")
 	}
+}
+
+func cmGitHeadSHA(t *testing.T, repo string) string {
+	t.Helper()
+	res, err := gitutil.RunGit(context.Background(), repo, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD: %v (%s)", err, res.Stderr)
+	}
+	return strings.TrimSpace(res.Stdout)
 }
 
 func cmFindCheck(t *testing.T, list []checks.CheckResult, name string) checks.CheckResult {
@@ -991,16 +1001,18 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 	runGitFixture(t, repo, "push", "-u", "origin", "release/next")
 	runGitFixture(t, repo, "checkout", "feat/work")
 	runGitFixture(t, repo, "fetch", "origin")
+	featHeadSHA := cmGitHeadSHA(t, repo)
 
-	greenReleasePR := `{
+	greenReleasePR := fmt.Sprintf(`{
   "number": 88,
   "state": "OPEN",
   "baseRefName": "release/next",
+  "headRefOid": %q,
   "mergeStateStatus": "CLEAN",
   "statusCheckRollup": [
     {"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}
   ]
-}`
+}`, featHeadSHA)
 
 	// Unpushed feature branch MUST fail remote_sync even when gh reports green PR checks.
 	t.Run("unpushed_branch_fails_remote_sync", func(t *testing.T) {
@@ -1053,15 +1065,16 @@ func TestConfigMatrixDeliveryFailsClosedExcludedCleanupAndRemoteBaseRefs(t *test
 
 		t.Run("origin_main", func(t *testing.T) {
 			t.Parallel()
-			greenMainPR := `{
+			greenMainPR := fmt.Sprintf(`{
   "number": 89,
   "state": "OPEN",
   "baseRefName": "main",
+  "headRefOid": %q,
   "mergeStateStatus": "CLEAN",
   "statusCheckRollup": [
     {"__typename": "CheckRun", "name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}
   ]
-}`
+}`, featHeadSHA)
 			repOriginMain, err := delivery.CheckDelivery(ctx, repo, delivery.DeliveryOptions{
 				BaseRef:         delivery.String("origin/main"),
 				SkipSweepVerify: true,

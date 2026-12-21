@@ -138,7 +138,7 @@ func TestGitHooksInstallStatusAndUninstall(t *testing.T) {
 			if rerr != nil {
 				t.Fatalf("read installed hook %s: %v", h, rerr)
 			}
-			if !strings.Contains(string(raw), ManagedHookMarker) || !strings.Contains(string(raw), "exec stewardkit hooks run "+h) {
+			if !strings.Contains(string(raw), ManagedHookMarker) || !strings.Contains(string(raw), "exec stewardkit hooks run "+h+" -- \"$@\"") {
 				t.Errorf("hook %s unexpected content: %q", h, string(raw))
 			}
 			if runtime.GOOS != "windows" {

@@ -112,7 +112,7 @@ func resolveTargetHooks(requested []string) ([]string, error) {
 }
 
 func renderManagedHookScript(hookName string) string {
-	return fmt.Sprintf("#!/bin/sh\n%s v1 (%s)\nexec stewardkit hooks run %s \"$@\"\n", ManagedHookMarker, hookName, hookName)
+	return fmt.Sprintf("#!/bin/sh\n%s v1 (%s)\nexec stewardkit hooks run %s -- \"$@\"\n", ManagedHookMarker, hookName, hookName)
 }
 
 func resolveGitHooksDir(ctx context.Context, repoRoot string) (gitToplevel, hooksDir string, err error) {

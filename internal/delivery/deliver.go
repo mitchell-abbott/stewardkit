@@ -313,12 +313,18 @@ func inspectExistingOpenPR(ctx context.Context, runner GhRunner, cwd string) (vi
 	if prNum == nil || *prNum <= 0 {
 		return viewedPRInfo{}, &DeliveryError{Msg: "gh pr view returned malformed or non-positive PR number"}
 	}
+	baseRef := parseJSONNonEmptyString(payload["baseRefName"])
+	if baseRef == nil {
+		return viewedPRInfo{}, &DeliveryError{
+			Msg: fmt.Sprintf("PR #%d returned missing/empty baseRefName payload", *prNum),
+		}
+	}
 	return viewedPRInfo{
 		open:    true,
 		number:  prNum,
 		url:     strings.TrimSpace(jsonAnyToString(payload["url"])),
 		state:   state,
-		baseRef: strings.TrimSpace(jsonAnyToString(payload["baseRefName"])),
+		baseRef: *baseRef,
 	}, nil
 }
 
@@ -614,7 +620,12 @@ func loadExistingPRForDeliver(
 	if err != nil {
 		return viewedPRInfo{}, err
 	}
-	if existingPR.open && existingPR.baseRef != "" && !branchNamesEqual(existingPR.baseRef, normalizedBase, caseInsensitive) {
+	if existingPR.open && existingPR.baseRef == "" {
+		return viewedPRInfo{}, &DeliveryError{
+			Msg: "existing open PR returned missing/empty baseRefName payload",
+		}
+	}
+	if existingPR.open && !branchNamesEqual(existingPR.baseRef, normalizedBase, caseInsensitive) {
 		return viewedPRInfo{}, &DeliveryError{
 			Msg: fmt.Sprintf("existing open PR targets base branch '%s' instead of '%s'", prescreens.RedactSecretsInText(existingPR.baseRef), prescreens.RedactSecretsInText(normalizedBase)),
 		}

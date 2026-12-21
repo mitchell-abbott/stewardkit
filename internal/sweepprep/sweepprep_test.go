@@ -6150,7 +6150,7 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 		repCherry, err := PrepareSweep(ctx, cherryRepo, SweepOptions{
 			HomeDir:       cherryHome,
 			IncludeSkills: Bool(false),
-			SkipChecks:    true,
+			SkipChecks:    false,
 			DiskUsageFn:   ampleDisk,
 		})
 		if err != nil {
@@ -6273,7 +6273,7 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 		repFailRec, err := PrepareSweep(ctx, repo, SweepOptions{
 			HomeDir:       blockedHome,
 			IncludeSkills: Bool(false),
-			SkipChecks:    true,
+			SkipChecks:    false,
 			DiskUsageFn:   ampleDisk,
 		})
 		if err != nil {
@@ -6294,6 +6294,42 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 		}
 		if !foundWarn {
 			t.Errorf("expected sweep_receipt WARN check on RecordPendingReceipt failure, got checks=%+v", repFailRec.Checks)
+		}
+
+		// PRE130-SEC-7: --skip-checks and --no-prescreens MUST NOT mint or downgrade a sweep receipt.
+		previewHome := t.TempDir()
+		repSkip, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       previewHome,
+			IncludeSkills: Bool(false),
+			SkipChecks:    true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(SkipChecks=true): %v", err)
+		}
+		if strings.Contains(repSkip.BundleMarkdown, "recorded in external sweep receipt store.") {
+			t.Errorf("SkipChecks=true must not record a delivery sweep receipt")
+		}
+		verSkip, err := sweepreceipt.VerifyReceipt(ctx, repo, sweepreceipt.VerifyOptions{BaseRef: "main", HomeDir: previewHome})
+		if err != nil || verSkip.OK {
+			t.Errorf("VerifyReceipt after SkipChecks=true = (%+v, %v), want OK=false (no receipt minted)", verSkip, err)
+		}
+
+		repNoPS, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:           previewHome,
+			IncludeSkills:     Bool(false),
+			IncludePrescreens: Bool(false),
+			DiskUsageFn:       ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(IncludePrescreens=false): %v", err)
+		}
+		if strings.Contains(repNoPS.BundleMarkdown, "recorded in external sweep receipt store.") {
+			t.Errorf("IncludePrescreens=false must not record a delivery sweep receipt")
+		}
+		verNoPS, err := sweepreceipt.VerifyReceipt(ctx, repo, sweepreceipt.VerifyOptions{BaseRef: "main", HomeDir: previewHome})
+		if err != nil || verNoPS.OK {
+			t.Errorf("VerifyReceipt after IncludePrescreens=false = (%+v, %v), want OK=false (no receipt minted)", verNoPS, err)
 		}
 
 		// Direct RenderHandoffBundle check: secret token + newline + backticks in

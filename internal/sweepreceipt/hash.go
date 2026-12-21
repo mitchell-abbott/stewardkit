@@ -16,11 +16,103 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
+const emptyGitTreeOID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
 type diffRawEntry struct {
 	path   string
 	status string
 	mode   string
 	oid    string
+}
+
+// ComputeStagedNonExemptTreeHash computes a deterministic 64-hex SHA-256 digest
+// of all non-exempt staged changes (`git diff --cached --raw --no-abbrev --no-renames -z`)
+// relative to HEAD (or git's empty tree OID when HEAD is unborn), filtering out
+// cfg.Bar.ExemptReviewFiles and respecting monorepo repoSubpath.
+func ComputeStagedNonExemptTreeHash(
+	ctx context.Context,
+	repoRoot string,
+	cfg *config.Config,
+) (treeHash string, zeroChangeExit bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg != nil && cfg.Mode == config.ModeExcluded {
+		return "", false, newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+
+	expandedRepo, err := config.ExpandUser(repoRoot)
+	if err != nil {
+		return "", false, wrapReceiptError(err, "unable to expand repository root: %s", prescreens.RedactSecretsInText(err.Error()))
+	}
+	resolvedRepo, err := fsutil.ResolveDirStrictCycles(expandedRepo)
+	if err != nil {
+		return "", false, wrapReceiptError(err, "unable to resolve repository root: %s", prescreens.RedactSecretsInText(err.Error()))
+	}
+
+	gitToplevel, err := gitutil.RepoRoot(ctx, resolvedRepo)
+	if err != nil {
+		return "", false, err
+	}
+	_, repoSubpath := gitutil.ResolveRepoSubpath(gitToplevel, resolvedRepo)
+	if cfg != nil && cfg.Mode == config.ModeGlobal {
+		repoSubpath = ""
+	}
+	caseInsensitive := checkbar.IsGitIgnorecase(ctx, gitToplevel)
+
+	return computeStagedNonExemptTreeHashFromGit(ctx, gitToplevel, repoSubpath, caseInsensitive, cfg)
+}
+
+func computeStagedNonExemptTreeHashFromGit(
+	ctx context.Context,
+	gitToplevel, repoSubpath string,
+	caseInsensitive bool,
+	cfg *config.Config,
+) (treeHash string, zeroChangeExit bool, err error) {
+	baseTarget := "HEAD"
+	headRes, headErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+	if headErr != nil || !oidHexRE.MatchString(strings.TrimSpace(headRes.Stdout)) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", false, ctxErr
+		}
+		baseTarget = emptyGitTreeOID
+	}
+
+	diffArgs := []string{
+		"-c", "core.quotepath=false",
+		"diff",
+		"--cached",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--no-color",
+		"--raw",
+		"--no-abbrev",
+		"--no-renames",
+		"-z",
+		baseTarget,
+	}
+	if repoSubpath != "" {
+		if caseInsensitive {
+			diffArgs = append(diffArgs, "--", ":(icase,literal)"+repoSubpath)
+		} else {
+			diffArgs = append(diffArgs, "--", ":(literal)"+repoSubpath)
+		}
+	}
+	diffRes, diffErr := gitutil.RunGit(ctx, gitToplevel, diffArgs...)
+	if diffErr != nil {
+		return "", false, wrapReceiptError(
+			diffErr,
+			"unable to list staged files against %q: %s",
+			prescreens.RedactSecretsInText(baseTarget),
+			gitutil.FormatGitErrDetail(diffErr, diffRes.Stderr),
+		)
+	}
+
+	hash, zero := hashNonExemptDiffRaw(diffRes.Stdout, repoSubpath, caseInsensitive, cfg)
+	return hash, zero, nil
 }
 
 // ComputeNonExemptTreeHash computes a deterministic 64-hex SHA-256 digest of
@@ -308,8 +400,13 @@ func computeNonExemptTreeHashFromGit(
 		)
 	}
 
+	hash, zero := hashNonExemptDiffRaw(diffRes.Stdout, repoSubpath, caseInsensitive, cfg)
+	return effectiveBase, resolvedHeadSHA, hash, zero, nil
+}
+
+func hashNonExemptDiffRaw(rawStdout, repoSubpath string, caseInsensitive bool, cfg *config.Config) (treeHash string, zeroChangeExit bool) {
 	normExempt := buildExemptPatterns(cfg)
-	rawEntries := parseDiffRawZ(diffRes.Stdout)
+	rawEntries := parseDiffRawZ(rawStdout)
 	nonExempt := make([]diffRawEntry, 0, len(rawEntries))
 	for _, ent := range rawEntries {
 		relPath, inside := prescreens.ToRepoRel(ent.path, repoSubpath, caseInsensitive)
@@ -328,7 +425,7 @@ func computeNonExemptTreeHashFromGit(
 	}
 
 	if len(nonExempt) == 0 {
-		return effectiveBase, resolvedHeadSHA, emptySHA256Hex, true, nil
+		return emptySHA256Hex, true
 	}
 
 	sort.Slice(nonExempt, func(i, j int) bool {
@@ -355,7 +452,7 @@ func computeNonExemptTreeHashFromGit(
 		_, _ = h.Write([]byte(ch.oid))
 		_, _ = h.Write([]byte{'\n'})
 	}
-	return effectiveBase, resolvedHeadSHA, hex.EncodeToString(h.Sum(nil)), false, nil
+	return hex.EncodeToString(h.Sum(nil)), false
 }
 
 func resolveCommitRef(ctx context.Context, gitToplevel, ref string) (string, error) {
