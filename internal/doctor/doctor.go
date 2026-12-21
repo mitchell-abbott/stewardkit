@@ -3057,10 +3057,9 @@ func checkScaffoldCIDrift(ctx context.Context, root string, cfg *config.Config, 
 		}
 		return res, true
 	}
-	defer rootHandle.Close()
-
 	ciContent, ciExists, ciErr := readOptionalWorkflowInOpenRoot(rootHandle, root, scaffoldci.CIWorkflowRel)
 	nitsContent, nitsExists, nitsErr := readOptionalWorkflowInOpenRoot(rootHandle, root, scaffoldci.SyncNitsWorkflowRel)
+	_ = rootHandle.Close()
 	if !ciExists && !nitsExists {
 		return checks.CheckResult{}, false
 	}
@@ -3081,12 +3080,13 @@ func checkScaffoldCIDrift(ctx context.Context, root string, cfg *config.Config, 
 		return res, true
 	}
 
+	withCheckBar := strings.Contains(ciContent, "check-bar")
 	pinVersion := scaffoldci.ExtractPinnedVersionFromWorkflow(ciContent)
 	if pinVersion == "" && nitsExists {
 		pinVersion = scaffoldci.ExtractPinnedVersionFromWorkflow(nitsContent)
 	}
 	rep, serr := scaffoldci.ScaffoldCI(ctx, root, scaffoldci.Options{
-		WithCheckBar: strings.Contains(ciContent, "check-bar"),
+		WithCheckBar: withCheckBar,
 		WithSyncNits: nitsExists,
 		PinVersion:   pinVersion,
 		Check:        true,
@@ -3108,12 +3108,14 @@ func checkScaffoldCIDrift(ctx context.Context, root string, cfg *config.Config, 
 		}
 		return res, true
 	}
+	resyncCmd := scaffoldci.FormatResyncCommand(withCheckBar, nitsExists, rep.BaseBranch, cfg.Git.DefaultBranch, pinVersion)
 	res := checks.CheckResult{
 		Name:   "scaffold_ci_drift",
 		Status: checks.StatusWarn,
 		Detail: prescreens.RedactSecretsInText(fmt.Sprintf(
-			"scaffolded CI workflow drift detected (%s): run 'stewardkit scaffold-ci --force' to resync",
+			"scaffolded CI workflow drift detected (%s): run '%s' to resync",
 			strings.Join(rep.Drifted, ", "),
+			resyncCmd,
 		)),
 	}
 	return res, true

@@ -679,7 +679,8 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 			t.Errorf("CRLF checkout caused false drift: rep=%+v err=%v", crlfRep, err)
 		}
 
-		// Drift detection: mutating workflow flips --check to OK=false with status=drifted.
+		// Drift detection: mutating workflow flips --check to OK=false with status=drifted
+		// and preserves active scaffold-ci flags in the resync remediation command (W5B-R1-8).
 		if err := os.WriteFile(filepath.Join(pinRepo, filepath.FromSlash(CIWorkflowRel)), []byte(ciText+"# drift\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -690,8 +691,15 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 		if driftRep.OK || len(driftRep.Drifted) != 1 || driftRep.Drifted[0] != CIWorkflowRel {
 			t.Errorf("expected drift on CIWorkflowRel, got %+v", driftRep)
 		}
-		if driftRep.Actions[0].Status != "drifted" {
-			t.Errorf("expected status=drifted, got %+v", driftRep.Actions[0])
+		wantResync := FormatResyncCommand(true, true, "main", "main", curWant)
+		if driftRep.Actions[0].Status != "drifted" || !strings.Contains(driftRep.Actions[0].Detail, wantResync) {
+			t.Errorf("expected status=drifted mentioning %q, got %+v", wantResync, driftRep.Actions[0])
+		}
+		if gotFmt := FormatResyncCommand(true, true, "release/next", "main", "v1.2.1"); gotFmt != "stewardkit scaffold-ci --with-check-bar --with-sync-nits --base-branch release/next --pin-version v1.2.1 --force" {
+			t.Errorf("FormatResyncCommand = %q", gotFmt)
+		}
+		if gotBase := FormatResyncCommand(false, false, "main", "main", ""); gotBase != "stewardkit scaffold-ci --force" {
+			t.Errorf("FormatResyncCommand(default) = %q", gotBase)
 		}
 
 		// Symlink refusal during --check on POSIX.

@@ -326,8 +326,9 @@ func TestRunDoctorPassesHealthyRepoAndJSONPayload(t *testing.T) {
 			t.Errorf("scaffold_ci_drift WARN must stay non-blocking (OK=true), got %+v", warnRep.Checks)
 		}
 		driftChk := findCheck(t, warnRep.Checks, "scaffold_ci_drift")
-		if driftChk.Status != checks.StatusWarn || !strings.Contains(driftChk.Detail, scaffoldci.CIWorkflowRel) {
-			t.Errorf("scaffold_ci_drift drifted = %+v, want WARN mentioning %s", driftChk, scaffoldci.CIWorkflowRel)
+		wantResync := "stewardkit scaffold-ci --with-check-bar --with-sync-nits --pin-version v1.2.1 --force"
+		if driftChk.Status != checks.StatusWarn || !strings.Contains(driftChk.Detail, scaffoldci.CIWorkflowRel) || !strings.Contains(driftChk.Detail, wantResync) {
+			t.Errorf("scaffold_ci_drift drifted = %+v, want WARN mentioning %s and %q", driftChk, scaffoldci.CIWorkflowRel, wantResync)
 		}
 	})
 }

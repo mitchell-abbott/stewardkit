@@ -1630,6 +1630,7 @@ type shellParseState struct {
 	expandedArgs       int
 	expandedBytes      int
 	nestedPayloadBytes int
+	posixTestCmd       bool
 	truncated          bool
 	truncateReason     string
 }
@@ -1798,6 +1799,9 @@ func emitCallTokens(vals, prefixEnv []string, depth int, dialect shellDialect, s
 		return
 	}
 	parseNestedPayloads(extractNestedCommandPayloads(bin, args, dialect, st), depth, st)
+	if bin == "stewardkit" {
+		unwrapStewardkitTestCmds(args, depth, dialect, st)
+	}
 	if st.truncated || !isGuardRelevantCmd(bin, envVars, args) {
 		return
 	}
@@ -1914,7 +1918,11 @@ func extractShellCommands(cmd string, depth int, dialect shellDialect, st *shell
 }
 
 func parseGuardShellCommands(cmdStr string) (cmds []parsedShellCmd, truncated bool, truncateReason string) {
-	var st shellParseState
+	return parseGuardShellCommandsWithPlatform(cmdStr, "")
+}
+
+func parseGuardShellCommandsWithPlatform(cmdStr, platform string) (cmds []parsedShellCmd, truncated bool, truncateReason string) {
+	st := shellParseState{posixTestCmd: !isWinPlatform(platform)}
 	extractShellCommands(cmdStr, 0, shellDialectPOSIX, &st)
 	return st.out, st.truncated, st.truncateReason
 }
@@ -3493,6 +3501,13 @@ var stewardkitValueFlags = map[string]bool{
 	"--ignore-globs":   true,
 	"--test-cmd":       true,
 	"--timeout":        true,
+	"--out":            true,
+	"--prev-sha":       true,
+	"--grep":           true,
+	"--scope":          true,
+	"--max-bytes":      true,
+	"--test-timeout":   true,
+	"--cache-dir":      true,
 	"--home":           true,
 	"--title":          true,
 	"--body":           true,
@@ -3503,8 +3518,20 @@ var stewardkitValueFlags = map[string]bool{
 	"--push-policy":    true,
 }
 
+type parsedStewardkitCmd struct {
+	positionals  []string
+	help         bool
+	dryRun       bool
+	check        bool
+	write        bool
+	withSyncNits bool
+	testsDoc     string
+	repoFlag     string
+	testCmds     []string
+}
+
 func parseStewardkitBoolFlagVal(val string) bool {
-	switch strings.TrimSpace(val) {
+	switch strings.ToLower(strings.TrimSpace(val)) {
 	case "true", "1", "t", "yes":
 		return true
 	default:
@@ -3512,84 +3539,222 @@ func parseStewardkitBoolFlagVal(val string) bool {
 	}
 }
 
-func parseStewardkitCommandFlags(args []string) (positionals []string, help, dryRun, check, write bool) {
+func applyStewardkitFlagPair(res *parsedStewardkitCmd, key, val string) {
+	switch key {
+	case "--tests-doc":
+		res.testsDoc = val
+	case "--repo", "-C":
+		res.repoFlag = val
+	case "--test-cmd":
+		res.testCmds = append(res.testCmds, val)
+	}
+}
+
+func applyStewardkitInlineFlag(res *parsedStewardkitCmd, tok, lower string) bool {
+	if !strings.HasPrefix(tok, "-") {
+		return false
+	}
+	eqIdx := strings.IndexByte(tok, '=')
+	if eqIdx <= 0 {
+		return false
+	}
+	name := lower[:eqIdx]
+	val := tok[eqIdx+1:]
+	switch name {
+	case "--dry-run":
+		res.dryRun = parseStewardkitBoolFlagVal(val)
+	case "--check":
+		res.check = parseStewardkitBoolFlagVal(val)
+	case "--write":
+		res.write = parseStewardkitBoolFlagVal(val)
+	case "--with-sync-nits":
+		res.withSyncNits = parseStewardkitBoolFlagVal(val)
+	case "--tests-doc", "--repo", "--test-cmd":
+		applyStewardkitFlagPair(res, name, val)
+	case "-c":
+		if tok[:eqIdx] == "-C" {
+			applyStewardkitFlagPair(res, "-C", val)
+		}
+	}
+	return true
+}
+
+func parseStewardkitCommand(args []string) parsedStewardkitCmd {
+	var res parsedStewardkitCmd
+	subcmd := ""
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
 		if tok == "--" {
-			for _, rest := range args[i+1:] {
-				positionals = append(positionals, strings.ToLower(rest))
-			}
+			res.positionals = append(res.positionals, args[i+1:]...)
 			break
 		}
 		lower := strings.ToLower(tok)
-		if lower == "--help" || lower == "-h" {
-			help = true
+		switch lower {
+		case "--help", "-h":
+			res.help = true
+			continue
+		case "--dry-run":
+			res.dryRun = true
+			continue
+		case "--check":
+			res.check = true
+			continue
+		case "--write":
+			res.write = true
+			continue
+		case "--with-sync-nits":
+			res.withSyncNits = true
 			continue
 		}
-		if lower == "--dry-run" {
-			dryRun = true
+		if applyStewardkitInlineFlag(&res, tok, lower) {
 			continue
 		}
-		if val, ok := strings.CutPrefix(lower, "--dry-run="); ok {
-			dryRun = parseStewardkitBoolFlagVal(val)
-			continue
-		}
-		if lower == "--check" {
-			check = true
-			continue
-		}
-		if val, ok := strings.CutPrefix(lower, "--check="); ok {
-			check = parseStewardkitBoolFlagVal(val)
-			continue
-		}
-		if lower == "--write" {
-			write = true
-			continue
-		}
-		if val, ok := strings.CutPrefix(lower, "--write="); ok {
-			write = parseStewardkitBoolFlagVal(val)
+		if subcmd == "check-tests" && (lower == "--test-roots" || lower == "--ignore-globs") {
+			for i+1 < len(args) && (!strings.HasPrefix(args[i+1], "-") || args[i+1] == "-") {
+				i++
+			}
 			continue
 		}
 		if stewardkitValueFlags[tok] || stewardkitValueFlags[lower] {
-			i++ // skip flag value so e.g. `--pin-version --dry-run` cannot spoof flags
+			if i+1 < len(args) {
+				key := lower
+				if tok == "-C" {
+					key = "-C"
+				}
+				applyStewardkitFlagPair(&res, key, args[i+1])
+				i++ // skip flag value so e.g. `--pin-version --dry-run` cannot spoof flags
+			}
 			continue
 		}
 		if strings.HasPrefix(tok, "-") {
 			continue
 		}
-		positionals = append(positionals, lower)
+		if subcmd == "" {
+			subcmd = lower
+		}
+		res.positionals = append(res.positionals, tok)
 	}
-	return positionals, help, dryRun, check, write
+	return res
 }
 
-func isMutatingStewardkitCommand(args []string) bool {
-	positionals, help, dryRun, _, _ := parseStewardkitCommandFlags(args)
-	if help || dryRun || len(positionals) == 0 {
-		return false
+func classifyStewardkitCommand(args []string, cfg *config.Config) (mutatingGit, repoWriting bool, writeTargets []string, repoArg string) {
+	parsed := parseStewardkitCommand(args)
+	if parsed.help || parsed.dryRun || len(parsed.positionals) == 0 {
+		return false, false, nil, ""
 	}
-	switch positionals[0] {
+	sub := strings.ToLower(parsed.positionals[0])
+	repoArg = parsed.repoFlag
+	if repoArg == "" && len(parsed.positionals) >= 2 && (sub == "check-tests" || sub == "scaffold-ci") {
+		repoArg = parsed.positionals[1]
+	}
+	switch sub {
 	case "checkpoint", "deliver":
-		return true
+		return true, false, nil, ""
 	case "branch":
-		return len(positionals) >= 2 && positionals[1] == "start"
+		if len(parsed.positionals) >= 2 && strings.ToLower(parsed.positionals[1]) == "start" {
+			return true, false, nil, ""
+		}
+		return false, false, nil, ""
+	case "check-tests":
+		if !parsed.write {
+			return false, false, nil, ""
+		}
+		target := strings.TrimSpace(parsed.testsDoc)
+		if target == "" && cfg != nil {
+			target = strings.TrimSpace(cfg.Docs.Tests)
+		}
+		if target == "" {
+			target = "docs/tests.md"
+		}
+		return false, true, []string{target}, repoArg
+	case "scaffold-ci":
+		if parsed.check {
+			return false, false, nil, ""
+		}
+		targets := []string{".github/workflows/stewardkit-ci.yml"}
+		if parsed.withSyncNits {
+			targets = append(targets, ".github/workflows/stewardkit-sync-nits.yml")
+		}
+		return false, true, targets, repoArg
 	default:
-		return false
+		return false, false, nil, ""
 	}
 }
 
-func isRepoWritingStewardkitCommand(args []string) bool {
-	positionals, help, dryRun, check, write := parseStewardkitCommandFlags(args)
-	if help || dryRun || len(positionals) == 0 {
-		return false
+func unwrapStewardkitTestCmds(args []string, depth int, dialect shellDialect, st *shellParseState) {
+	if st.truncated {
+		return
 	}
-	switch positionals[0] {
-	case "check-tests":
-		return write
-	case "scaffold-ci":
-		return !check
-	default:
-		return false
+	parsed := parseStewardkitCommand(args)
+	if parsed.help || len(parsed.positionals) == 0 || len(parsed.testCmds) == 0 {
+		return
 	}
+	sub := strings.ToLower(parsed.positionals[0])
+	if sub != "simplify-proof" && sub != "sweep-prep" {
+		return
+	}
+	for _, rawCmd := range parsed.testCmds {
+		if st.truncated {
+			return
+		}
+		if depth+1 > maxShellRecursionDepth {
+			st.markTruncated("nested shell recursion depth limit exceeded")
+			return
+		}
+		if st.recursions >= maxShellRecursions {
+			st.markTruncated("nested shell recursion count limit exceeded")
+			return
+		}
+		st.recursions++
+		if !st.chargeNestedPayload(len(rawCmd)) {
+			return
+		}
+		if strings.TrimSpace(rawCmd) == "" && !strings.ContainsRune(rawCmd, 0) {
+			continue
+		}
+		argv, err := fsutil.SplitCommandLine(rawCmd, st.posixTestCmd)
+		if err != nil {
+			st.markTruncated("invalid --test-cmd: " + err.Error())
+			return
+		}
+		if !st.chargeEvalNodes(len(argv)) {
+			return
+		}
+		emitCallTokens(argv, nil, depth+1, dialect, st)
+	}
+}
+
+func isDotGitRelPath(rel string) bool {
+	norm := strings.ReplaceAll(strings.TrimSpace(rel), `\`, "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if strings.EqualFold(seg, ".git") {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, repoArg, platform string) string {
+	trimmed := strings.TrimSpace(repoArg)
+	if trimmed == "" {
+		if resolvedRoot != "" {
+			return resolvedRoot
+		}
+		return effectiveCwd
+	}
+	candidate := trimmed
+	if effectiveCwd != "" && !filepath.IsAbs(trimmed) && !fsutil.IsAnchoredPath(trimmed) {
+		candidate = filepath.Join(effectiveCwd, trimmed)
+	}
+	if found, err := config.FindRepoRoot(candidate); err == nil && found != "" {
+		return found
+	}
+	if resolvedRoot != "" {
+		if _, inside, _ := resolveTargetRelativeToRepo(resolvedRoot, effectiveCwd, trimmed, platform); inside {
+			return resolvedRoot
+		}
+	}
+	return candidate
 }
 
 func isSubagentsActive(cfg *config.Config, opts GuardOptions) bool {
@@ -3933,7 +4098,7 @@ func evaluatePreToolUse(
 			shellTruncated = true
 			shellTruncateReason = invalidReason
 		} else {
-			shellCmds, shellTruncated, shellTruncateReason = parseGuardShellCommands(cmdStr)
+			shellCmds, shellTruncated, shellTruncateReason = parseGuardShellCommandsWithPlatform(cmdStr, opts.Platform)
 		}
 	}
 
@@ -3949,11 +4114,24 @@ func evaluatePreToolUse(
 			hasMutatingGit = true
 		}
 		if sc.bin == "stewardkit" {
-			if isMutatingStewardkitCommand(sc.rawArgs) {
+			mutGit, repoWr, writeTargets, repoArg := classifyStewardkitCommand(sc.rawArgs, cfg)
+			if mutGit {
 				hasMutatingGit = true
 			}
-			if isRepoWritingStewardkitCommand(sc.rawArgs) {
+			if repoWr {
 				hasRepoWriteCmd = true
+				baseDir := resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, repoArg, opts.Platform)
+				resolvedWritePaths, unresWrite, writeLim := resolvePreToolUseFileTargets(writeTargets, resolvedRoot, baseDir, opts.Platform)
+				if writeLim {
+					targetLimitExceeded = true
+				}
+				unresolvableTargets = append(unresolvableTargets, unresWrite...)
+				for _, rel := range resolvedWritePaths {
+					if isDotGitRelPath(rel) {
+						return denyGuardDecision(cfg.Mode, event, "git_hook_bypass", "modifying .git/ files via stewardkit write command is forbidden"), nil
+					}
+					insideRepoPaths = append(insideRepoPaths, rel)
+				}
 			}
 		}
 		if sc.bin == "gh" && isMutatingGhPRCommand(sc.rawArgs) {

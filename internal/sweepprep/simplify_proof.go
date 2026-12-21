@@ -46,7 +46,7 @@ var simplifyProofSHA256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 type SimplifyProofOptions struct {
 	Action         string
 	TestCmd        *string
-	TestTimeoutSec int
+	TestTimeoutSec *int
 	HomeDir        string
 	Env            map[string]string
 	Platform       string
@@ -160,7 +160,6 @@ type simplifyProofContext struct {
 	repoRoot   string
 	cfg        *config.Config
 	loc        simplifyProofStoreLoc
-	headSHA    string
 	timeoutSec int
 }
 
@@ -200,7 +199,6 @@ func RunSimplifyProof(ctx context.Context, repoDir string, opts SimplifyProofOpt
 		repoRoot:   repoRoot,
 		cfg:        cfg,
 		loc:        loc,
-		headSHA:    bestEffortSimplifyHeadSHA(ctx, repoRoot),
 		timeoutSec: timeoutSec,
 	}
 
@@ -232,9 +230,9 @@ func validateSimplifyProofOptions(opts SimplifyProofOptions) (string, int, error
 		}
 	}
 
-	timeoutSec := opts.TestTimeoutSec
-	if timeoutSec == 0 {
-		timeoutSec = defaultTestTimeoutSec
+	timeoutSec := defaultTestTimeoutSec
+	if opts.TestTimeoutSec != nil {
+		timeoutSec = *opts.TestTimeoutSec
 	}
 	if timeoutSec < 1 || timeoutSec > maxSimplifyProofTimeoutSec {
 		return "", 0, &SweepPrepError{
@@ -396,16 +394,21 @@ func loadSimplifyProofRecord(loc simplifyProofStoreLoc) (*SimplifyProofRecord, s
 			Err: uerr,
 		}
 	}
-	if err := validateLoadedSimplifyProofRecord(&rec, fullPath); err != nil {
+	if err := validateLoadedSimplifyProofRecord(&rec, loc.repoID, fullPath); err != nil {
 		return nil, fullPath, false, err
 	}
 	return &rec, fullPath, true, nil
 }
 
-func validateLoadedSimplifyProofRecord(rec *SimplifyProofRecord, fullPath string) error {
+func validateLoadedSimplifyProofRecord(rec *SimplifyProofRecord, expectedRepoID, fullPath string) error {
 	if rec.SchemaVersion != simplifyProofSchemaVersion {
 		return &SweepPrepError{
 			Msg: fmt.Sprintf("unsupported simplify proof schema_version %d at %s", rec.SchemaVersion, prescreens.RedactSecretsInText(fullPath)),
+		}
+	}
+	if rec.RepoID != expectedRepoID {
+		return &SweepPrepError{
+			Msg: fmt.Sprintf("simplify proof repo_id mismatch at %s", prescreens.RedactSecretsInText(fullPath)),
 		}
 	}
 	if !simplifyProofSHA256RE.MatchString(rec.CommandSHA256) {
@@ -517,12 +520,16 @@ func runSimplifyProofSaveBaseline(
 	testCheck.Name = "baseline_tests"
 
 	if !testRes.Passed {
+		_, removedPath, rmErr := removeSimplifyProofRecord(pctx.loc)
+		if rmErr != nil {
+			return SimplifyProofReport{}, rmErr
+		}
 		return SimplifyProofReport{
 			OK:         false,
 			Mode:       pctx.cfg.Mode,
 			Action:     SimplifyProofActionSaveBaseline,
 			Repo:       pctx.repoRoot,
-			ProofPath:  pctx.loc.proofPath,
+			ProofPath:  removedPath,
 			Exists:     false,
 			Verified:   false,
 			TestResult: testRes,
@@ -536,7 +543,7 @@ func runSimplifyProofSaveBaseline(
 		RepoID:              pctx.loc.repoID,
 		Command:             testRes.Command,
 		CommandSHA256:       cmdHash,
-		BaselineHeadSHA:     pctx.headSHA,
+		BaselineHeadSHA:     bestEffortSimplifyHeadSHA(ctx, pctx.repoRoot),
 		BaselinePassed:      true,
 		BaselineExitCode:    testExitCodeOrMinusOne(testRes.ExitCode),
 		BaselineDurationSec: testRes.DurationSec,
@@ -634,7 +641,7 @@ func runSimplifyProofVerifyPost(
 	pctx simplifyProofContext,
 	testCmd *string,
 ) (SimplifyProofReport, error) {
-	rec, fullPath, preChecks, blocked, err := verifyPostBaselineAndCommand(pctx, testCmd)
+	rec, _, preChecks, blocked, err := verifyPostBaselineAndCommand(pctx, testCmd)
 	if err != nil {
 		return SimplifyProofReport{}, err
 	}
@@ -649,45 +656,34 @@ func runSimplifyProofVerifyPost(
 	postCheck.Name = "post_tests"
 	allChecks := append(preChecks, postCheck)
 
-	if !testRes.Passed {
-		return SimplifyProofReport{
-			OK:         false,
-			Mode:       pctx.cfg.Mode,
-			Action:     SimplifyProofActionVerifyPost,
-			Repo:       pctx.repoRoot,
-			ProofPath:  fullPath,
-			Exists:     true,
-			Verified:   false,
-			Record:     rec,
-			TestResult: testRes,
-			Checks:     allChecks,
-			Detail:     "post-refactor test command failed — proof was not marked verified",
-		}, nil
-	}
-
 	updated := *rec
-	updated.PostHeadSHA = pctx.headSHA
-	updated.PostVerified = true
+	updated.PostHeadSHA = bestEffortSimplifyHeadSHA(ctx, pctx.repoRoot)
+	updated.PostVerified = testRes.Passed
 	updated.PostExitCode = testExitCodeOrMinusOne(testRes.ExitCode)
 	updated.PostDurationSec = testRes.DurationSec
-	updated.PostVerifiedAt = time.Now().UTC().Format(time.RFC3339)
+	updated.PostVerifiedAt = ""
+	detail := "post-refactor test command failed — proof was not marked verified"
+	if testRes.Passed {
+		updated.PostVerifiedAt = time.Now().UTC().Format(time.RFC3339)
+		detail = "post-refactor tests passed with matching baseline command"
+	}
 
 	savedPath, err := saveSimplifyProofRecord(pctx.loc, updated)
 	if err != nil {
 		return SimplifyProofReport{}, err
 	}
 	return SimplifyProofReport{
-		OK:         true,
+		OK:         testRes.Passed,
 		Mode:       pctx.cfg.Mode,
 		Action:     SimplifyProofActionVerifyPost,
 		Repo:       pctx.repoRoot,
 		ProofPath:  savedPath,
 		Exists:     true,
-		Verified:   true,
+		Verified:   testRes.Passed,
 		Record:     &updated,
 		TestResult: testRes,
 		Checks:     allChecks,
-		Detail:     "post-refactor tests passed with matching baseline command",
+		Detail:     detail,
 	}, nil
 }
 

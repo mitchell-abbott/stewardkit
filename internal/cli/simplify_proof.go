@@ -6,7 +6,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepprep"
 )
 
@@ -58,11 +57,11 @@ func (a *App) newSimplifyProofCommand() *cobra.Command {
 			}
 
 			opts := sweepprep.SimplifyProofOptions{
-				Action:         action,
-				TestTimeoutSec: timeoutSec,
-				HomeDir:        homeDir,
+				Action:  action,
+				HomeDir: homeDir,
 			}
 			applyChangedFlag(cmd.Flags(), "test-cmd", testCmdFlag, &opts.TestCmd)
+			applyChangedFlag(cmd.Flags(), "timeout", timeoutSec, &opts.TestTimeoutSec)
 
 			report, err := sweepprep.RunSimplifyProof(cmd.Context(), repo, opts)
 			if err != nil {
@@ -81,7 +80,7 @@ func (a *App) newSimplifyProofCommand() *cobra.Command {
 				redacted.Mode,
 				redacted.Exists,
 				redacted.Verified,
-				prescreens.RedactSecretsInText(redacted.Detail),
+				sanitizeTerminalText(redacted.Detail),
 			)
 			rows = append(rows,
 				[3]string{"INFO", "simplify_proof", summary},

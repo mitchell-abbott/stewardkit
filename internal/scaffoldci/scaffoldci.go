@@ -64,11 +64,11 @@ func (e *ScaffoldCIError) Unwrap() error {
 }
 
 func newScaffoldError(format string, args ...any) error {
-	return &ScaffoldCIError{Msg: fmt.Sprintf(format, args...)}
+	return &ScaffoldCIError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...))}
 }
 
 func wrapScaffoldError(err error, format string, args ...any) error {
-	return &ScaffoldCIError{Msg: fmt.Sprintf(format, args...), Err: err}
+	return &ScaffoldCIError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...)), Err: err}
 }
 
 // Action describes one workflow file action taken (or planned under dry-run) by ScaffoldCI.
@@ -192,6 +192,26 @@ func ExtractPinnedVersionFromWorkflow(content string) string {
 		return m[1]
 	}
 	return ""
+}
+
+// FormatResyncCommand builds the exact `stewardkit scaffold-ci ... --force`
+// command preserving the active scaffold-ci flags for drift remediation messages.
+func FormatResyncCommand(withCheckBar, withSyncNits bool, baseBranch, defaultBranch, pinVersion string) string {
+	parts := []string{"stewardkit scaffold-ci"}
+	if withCheckBar {
+		parts = append(parts, "--with-check-bar")
+	}
+	if withSyncNits {
+		parts = append(parts, "--with-sync-nits")
+	}
+	if baseBranch != "" && baseBranch != defaultBranch {
+		parts = append(parts, "--base-branch "+baseBranch)
+	}
+	if pinVersion != "" {
+		parts = append(parts, "--pin-version "+pinVersion)
+	}
+	parts = append(parts, "--force")
+	return strings.Join(parts, " ")
 }
 
 func jsonString(s string) string {
@@ -741,15 +761,7 @@ func workflowEntryExistsInRoot(root, relPath string) (bool, error) {
 	return false, wrapScaffoldError(err, "unable to inspect workflow %s: %v", relPath, err)
 }
 
-func runScaffoldCheck(root, effectiveBranch, pinVer string, planned []plannedWorkflow) (*Report, error) {
-	relPaths := make([]string, len(planned))
-	for i, item := range planned {
-		relPaths[i] = item.relPath
-	}
-	if _, err := ValidateScaffoldCIPaths(root, relPaths); err != nil {
-		return nil, err
-	}
-
+func runScaffoldCheck(root, effectiveBranch, pinVer, resyncCmd string, planned []plannedWorkflow) (*Report, error) {
 	rootHandle, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, wrapScaffoldError(err, "unable to open repository root %s: %v", root, err)
@@ -786,7 +798,7 @@ func runScaffoldCheck(root, effectiveBranch, pinVer string, planned []plannedWor
 			RelPath:  item.relPath,
 			Status:   "drifted",
 			ByteSize: len(existing),
-			Detail:   "differs from expected workflow (run 'stewardkit scaffold-ci --force' to resync)",
+			Detail:   fmt.Sprintf("differs from expected workflow (run '%s' to resync)", resyncCmd),
 		})
 		drifted = append(drifted, item.relPath)
 	}
@@ -804,16 +816,6 @@ func runScaffoldCheck(root, effectiveBranch, pinVer string, planned []plannedWor
 }
 
 func applyScaffoldWorkflows(root string, rootExists bool, effectiveBranch, pinVer string, opts Options, planned []plannedWorkflow) (*Report, error) {
-	if rootExists {
-		relPaths := make([]string, len(planned))
-		for i, item := range planned {
-			relPaths[i] = item.relPath
-		}
-		if _, err := ValidateScaffoldCIPaths(root, relPaths); err != nil {
-			return nil, err
-		}
-	}
-
 	actions := make([]Action, 0, len(planned))
 	var writes []plannedWorkflow
 	for _, item := range planned {
@@ -915,8 +917,19 @@ func ScaffoldCI(ctx context.Context, repoRoot string, opts Options) (*Report, er
 		planned = append(planned, plannedWorkflow{relPath: SyncNitsWorkflowRel, content: nitsContent})
 	}
 
+	if rootExists {
+		relPaths := make([]string, len(planned))
+		for i, item := range planned {
+			relPaths[i] = item.relPath
+		}
+		if _, err := ValidateScaffoldCIPaths(root, relPaths); err != nil {
+			return nil, err
+		}
+	}
+
 	if opts.Check {
-		return runScaffoldCheck(root, effectiveBranch, pinVer, planned)
+		resyncCmd := FormatResyncCommand(opts.WithCheckBar, includeSyncNits, effectiveBranch, cfg.Git.DefaultBranch, pinVer)
+		return runScaffoldCheck(root, effectiveBranch, pinVer, resyncCmd, planned)
 	}
 	return applyScaffoldWorkflows(root, rootExists, effectiveBranch, pinVer, opts, planned)
 }

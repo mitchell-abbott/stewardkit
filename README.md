@@ -435,7 +435,7 @@ jobs:
       - run: stewardkit doctor --allow-missing-specialists --json
 ```
 
-*(All 23 CLI subcommands support `--json`, plus built-in Cobra `stewardkit completion bash|zsh|fish|powershell`; `sync`, `uninstall-repo`, `check-tests`, and `scaffold-ci` ignore user and local configs so CI stays strictly isolated. For automated nits-to-Issues sync on merged PRs touching `docs/nits/**`, pass `--with-sync-nits` to `stewardkit scaffold-ci` or see [`.github/workflows/sync-nits.yml`](https://github.com/mitchell-abbott/stewardkit/blob/main/.github/workflows/sync-nits.yml) and [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md#13-stewardkit-scaffold-ci-repo).)*
+*(All 23 CLI subcommands support `--json`, plus built-in Cobra `stewardkit completion bash|zsh|fish|powershell`; `sync`, `uninstall-repo`, read-only `check-tests` [while `--scaffold --write` resolves user/local config for Project Mode and `projectless.exclude_paths`], and `scaffold-ci` ignore user and local configs so CI stays strictly isolated. For automated nits-to-Issues sync on merged PRs touching `docs/nits/**`, pass `--with-sync-nits` to `stewardkit scaffold-ci` or see [`.github/workflows/sync-nits.yml`](https://github.com/mitchell-abbott/stewardkit/blob/main/.github/workflows/sync-nits.yml) and [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md#13-stewardkit-scaffold-ci-repo).)*
 
 ## Security Highlights, Documentation, & License
 

@@ -850,80 +850,17 @@ func ParseTestsDocEntries(text, sourceDoc string) []DocTestEntry {
 			continue
 		}
 
-		bullet := bulletRE.FindStringSubmatch(rawLine)
-		if bullet == nil {
+		name, isDescriptive, ok := parseTestsDocBulletLine(rawLine)
+		if !ok {
 			continue
 		}
-		body := strings.TrimSpace(bullet[1])
-
-		if m := backtickQuoteRE.FindStringSubmatch(body); m != nil {
-			quoted := m[1]
-			entries = append(entries, DocTestEntry{
-				File:          currentFile,
-				Name:          unescapeQuoted(quoted[1 : len(quoted)-1]),
-				Line:          lineNo,
-				IsDescriptive: false,
-				SourceDoc:     sourceDoc,
-			})
-			continue
-		}
-
-		if m := doubleQuoteRE.FindStringSubmatch(body); m != nil {
-			entries = append(entries, DocTestEntry{
-				File:          currentFile,
-				Name:          unescapeQuoted(m[1]),
-				Line:          lineNo,
-				IsDescriptive: false,
-				SourceDoc:     sourceDoc,
-			})
-			continue
-		}
-
-		if m := singleQuoteRE.FindStringSubmatch(body); m != nil {
-			entries = append(entries, DocTestEntry{
-				File:          currentFile,
-				Name:          unescapeQuoted(m[1]),
-				Line:          lineNo,
-				IsDescriptive: false,
-				SourceDoc:     sourceDoc,
-			})
-			continue
-		}
-
-		if m := backtickIdentRE.FindStringSubmatch(body); m != nil {
-			name := strings.ReplaceAll(strings.TrimSpace(m[1]), "::", ".")
-			entries = append(entries, DocTestEntry{
-				File:          currentFile,
-				Name:          name,
-				Line:          lineNo,
-				IsDescriptive: false,
-				SourceDoc:     sourceDoc,
-			})
-			continue
-		}
-
-		if m := bareTestIdentRE.FindStringSubmatch(body); m != nil {
-			name := strings.ReplaceAll(strings.TrimSpace(m[1]), "::", ".")
-			entries = append(entries, DocTestEntry{
-				File:          currentFile,
-				Name:          name,
-				Line:          lineNo,
-				IsDescriptive: false,
-				SourceDoc:     sourceDoc,
-			})
-			continue
-		}
-
-		if colonIdx := strings.IndexByte(body, ':'); colonIdx >= 0 {
-			label := strings.TrimSpace(body[:colonIdx])
-			entries = append(entries, DocTestEntry{
-				File:          currentFile,
-				Name:          label,
-				Line:          lineNo,
-				IsDescriptive: true,
-				SourceDoc:     sourceDoc,
-			})
-		}
+		entries = append(entries, DocTestEntry{
+			File:          currentFile,
+			Name:          name,
+			Line:          lineNo,
+			IsDescriptive: isDescriptive,
+			SourceDoc:     sourceDoc,
+		})
 	}
 
 	return entries

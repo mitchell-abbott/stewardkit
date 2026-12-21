@@ -408,6 +408,74 @@ func TestRunSimplifyProof(t *testing.T) {
 		}
 	})
 
+	t.Run("FailedRunsInvalidateStaleProofOnDisk", func(t *testing.T) {
+		t.Parallel()
+		repo, home := setupSimplifyProofProjectRepo(t, "")
+		writeFile(t, filepath.Join(repo, "go.mod"), "module example.com/staleproof\n\ngo 1.24\n")
+		writeFile(t, filepath.Join(repo, "ok_test.go"), "package staleproof\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n")
+		cmdGoTest := "go test ."
+
+		// 1. Achieve full verified proof (green baseline + green post).
+		if rep, err := RunSimplifyProof(ctx, repo, SimplifyProofOptions{
+			Action:  SimplifyProofActionSaveBaseline,
+			TestCmd: &cmdGoTest,
+			HomeDir: home,
+		}); err != nil || !rep.OK {
+			t.Fatalf("green baseline = (%+v, %v)", rep, err)
+		}
+		if rep, err := RunSimplifyProof(ctx, repo, SimplifyProofOptions{
+			Action:  SimplifyProofActionVerifyPost,
+			TestCmd: &cmdGoTest,
+			HomeDir: home,
+		}); err != nil || !rep.OK || !rep.Verified {
+			t.Fatalf("green post = (%+v, %v)", rep, err)
+		}
+
+		// 2. Break test -> failing verify-post-tests MUST invalidate on-disk PostVerified so status returns OK=false, Verified=false.
+		writeFile(t, filepath.Join(repo, "ok_test.go"), "package staleproof\nimport \"testing\"\nfunc TestOK(t *testing.T) { t.Fatal(\"broken\") }\n")
+		failPost, err := RunSimplifyProof(ctx, repo, SimplifyProofOptions{
+			Action:  SimplifyProofActionVerifyPost,
+			TestCmd: &cmdGoTest,
+			HomeDir: home,
+		})
+		if err != nil || failPost.OK || failPost.Verified {
+			t.Fatalf("failing post = (%+v, %v), want OK=false Verified=false", failPost, err)
+		}
+		stAfterFailPost, err := RunSimplifyProof(ctx, repo, SimplifyProofOptions{
+			Action:  SimplifyProofActionStatus,
+			HomeDir: home,
+		})
+		if err != nil || stAfterFailPost.OK || !stAfterFailPost.Exists || stAfterFailPost.Verified {
+			t.Fatalf("status after failing verify-post = (%+v, %v), want OK=false Exists=true Verified=false", stAfterFailPost, err)
+		}
+
+		// 3. Re-green, re-verify, then break test and run failing save-baseline-tests -> MUST remove stale proof on disk!
+		writeFile(t, filepath.Join(repo, "ok_test.go"), "package staleproof\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n")
+		if rep, err := RunSimplifyProof(ctx, repo, SimplifyProofOptions{
+			Action:  SimplifyProofActionVerifyPost,
+			TestCmd: &cmdGoTest,
+			HomeDir: home,
+		}); err != nil || !rep.OK || !rep.Verified {
+			t.Fatalf("re-green post = (%+v, %v)", rep, err)
+		}
+		writeFile(t, filepath.Join(repo, "ok_test.go"), "package staleproof\nimport \"testing\"\nfunc TestOK(t *testing.T) { t.Fatal(\"broken again\") }\n")
+		failBase, err := RunSimplifyProof(ctx, repo, SimplifyProofOptions{
+			Action:  SimplifyProofActionSaveBaseline,
+			TestCmd: &cmdGoTest,
+			HomeDir: home,
+		})
+		if err != nil || failBase.OK || failBase.Exists || failBase.Verified || failBase.Record != nil {
+			t.Fatalf("failing save-baseline = (%+v, %v), want OK=false Exists=false Verified=false Record=nil", failBase, err)
+		}
+		stAfterFailBase, err := RunSimplifyProof(ctx, repo, SimplifyProofOptions{
+			Action:  SimplifyProofActionStatus,
+			HomeDir: home,
+		})
+		if err != nil || stAfterFailBase.OK || stAfterFailBase.Exists || stAfterFailBase.Verified {
+			t.Fatalf("status after failing save-baseline = (%+v, %v), want OK=false Exists=false Verified=false", stAfterFailBase, err)
+		}
+	})
+
 	t.Run("OptionValidationErrors", func(t *testing.T) {
 		t.Parallel()
 		repo, home := setupSimplifyProofProjectRepo(t, "")
@@ -419,14 +487,21 @@ func TestRunSimplifyProof(t *testing.T) {
 		}
 		if _, err := RunSimplifyProof(ctx, repo, SimplifyProofOptions{
 			Action:         SimplifyProofActionStatus,
-			TestTimeoutSec: -5,
+			TestTimeoutSec: Int(0),
+			HomeDir:        home,
+		}); err == nil || !strings.Contains(err.Error(), "got 0") {
+			t.Errorf("expected error for explicit zero timeout, got %v", err)
+		}
+		if _, err := RunSimplifyProof(ctx, repo, SimplifyProofOptions{
+			Action:         SimplifyProofActionStatus,
+			TestTimeoutSec: Int(-5),
 			HomeDir:        home,
 		}); err == nil {
 			t.Errorf("expected error for negative timeout")
 		}
 		if _, err := RunSimplifyProof(ctx, repo, SimplifyProofOptions{
 			Action:         SimplifyProofActionStatus,
-			TestTimeoutSec: 3601,
+			TestTimeoutSec: Int(3601),
 			HomeDir:        home,
 		}); err == nil {
 			t.Errorf("expected error for >3600 timeout")

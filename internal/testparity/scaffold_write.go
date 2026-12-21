@@ -4,8 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"regexp"
-	"slices"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -21,8 +22,9 @@ var extraLineSuffixRE = regexp.MustCompile(`\s+\(line \d+\)$`)
 
 // ScaffoldWriteOptions configures ApplyScaffoldToTestsDoc.
 type ScaffoldWriteOptions struct {
-	PruneExtra bool
-	DryRun     bool
+	PruneExtra     bool
+	DryRun         bool
+	ProtectedFiles []string
 }
 
 // ScaffoldWriteResult summarizes the result of ApplyScaffoldToTestsDoc.
@@ -63,16 +65,65 @@ func (r ScaffoldWriteResult) MarshalJSON() ([]byte, error) {
 	return prescreens.MarshalJSONNoEscape(scaffoldWriteResultAlias(r.RedactedCopy()))
 }
 
-func validateScaffoldRelPath(resolvedRoot, testsDocRel string) (relPosix string, parentSegs []string, leaf string, err error) {
-	rawRel := strings.TrimSpace(testsDocRel)
+func validateScaffoldRelSyntax(rawRel string) error {
 	if rawRel == "" || strings.IndexByte(rawRel, 0) >= 0 {
-		return "", nil, "", errors.New("tests doc path must be non-empty and free of NUL bytes")
+		return errors.New("tests doc path must be non-empty and free of NUL bytes")
+	}
+	if rawRel == "~" || strings.HasPrefix(rawRel, "~/") || strings.HasPrefix(rawRel, `~\`) {
+		return fmt.Errorf("tests doc path %q must not use home-directory tilde expansion", prescreens.RedactSecretsInText(rawRel))
+	}
+	if strings.HasSuffix(rawRel, "/") || strings.HasSuffix(rawRel, `\`) {
+		return fmt.Errorf("tests doc path %q must not end with a directory separator", prescreens.RedactSecretsInText(rawRel))
 	}
 	if fsutil.IsAnchoredPath(rawRel) {
-		return "", nil, "", fmt.Errorf("tests doc path %q must be relative to repository root", prescreens.RedactSecretsInText(rawRel))
+		return fmt.Errorf("tests doc path %q must be relative to repository root", prescreens.RedactSecretsInText(rawRel))
 	}
-	if slices.Contains(fsutil.SplitRawSegments(rawRel), "..") {
-		return "", nil, "", fmt.Errorf("tests doc path %q must not contain parent traversal '..'", prescreens.RedactSecretsInText(rawRel))
+	for _, seg := range fsutil.SplitRawSegments(rawRel) {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("tests doc path %q must not contain '.' or '..' segments", prescreens.RedactSecretsInText(rawRel))
+		}
+	}
+	return nil
+}
+
+func matchesProtectedPattern(relPosix, pat string, caseInsensitive bool) bool {
+	cand, p := relPosix, pat
+	if caseInsensitive {
+		cand = strings.ToLower(cand)
+		p = strings.ToLower(p)
+	}
+	if cand == p || strings.HasPrefix(cand, p+"/") {
+		return true
+	}
+	if ok, err := path.Match(p, cand); err == nil && ok {
+		return true
+	}
+	return posixPathMatch(cand, p)
+}
+
+func checkScaffoldTargetPolicy(relPosix string, parts, protectedFiles []string) error {
+	for _, seg := range parts {
+		if strings.EqualFold(seg, ".git") {
+			return fmt.Errorf("refusing to write git control path %q", prescreens.RedactSecretsInText(relPosix))
+		}
+	}
+	base := parts[len(parts)-1]
+	if strings.EqualFold(base, config.ConfigFilename) || strings.EqualFold(base, config.LocalConfigFilename) {
+		return fmt.Errorf("refusing to write StewardKit config file %q", prescreens.RedactSecretsInText(relPosix))
+	}
+	caseInsensitive := runtime.GOOS == "windows" || runtime.GOOS == "darwin"
+	for _, pat := range prescreens.NormalizeExemptPatterns(protectedFiles) {
+		if matchesProtectedPattern(relPosix, pat, caseInsensitive) {
+			return fmt.Errorf("refusing to write protected file %q (configured in bar.protected_files)", prescreens.RedactSecretsInText(relPosix))
+		}
+	}
+	return nil
+}
+
+func validateScaffoldRelPath(resolvedRoot, testsDocRel string, protectedFiles []string) (relPosix string, parentSegs []string, leaf string, err error) {
+	rawRel := strings.TrimSpace(testsDocRel)
+	if err := validateScaffoldRelSyntax(rawRel); err != nil {
+		return "", nil, "", err
 	}
 	joined := fsutil.JoinPreservingRaw(resolvedRoot, rawRel)
 	if err := fsutil.CheckSymlinksBeforeDotDot(joined); err != nil {
@@ -87,10 +138,13 @@ func validateScaffoldRelPath(resolvedRoot, testsDocRel string) (relPosix string,
 		return "", nil, "", fmt.Errorf("tests doc path %q escapes repository root", prescreens.RedactSecretsInText(rawRel))
 	}
 	parts := strings.Split(relPosix, "/")
+	if err := checkScaffoldTargetPolicy(relPosix, parts, protectedFiles); err != nil {
+		return "", nil, "", err
+	}
 	return relPosix, parts[:len(parts)-1], parts[len(parts)-1], nil
 }
 
-func resolveScaffoldTarget(repoRoot, testsDocRel string) (resolvedRoot, relPosix string, parentSegs []string, leaf string, err error) {
+func resolveScaffoldTarget(repoRoot, testsDocRel string, protectedFiles []string) (resolvedRoot, relPosix string, parentSegs []string, leaf string, err error) {
 	expandedRoot, err := config.ExpandUser(strings.TrimSpace(repoRoot))
 	if err != nil {
 		return "", "", nil, "", fmt.Errorf("invalid repo root %q: %s", prescreens.RedactSecretsInText(repoRoot), prescreens.RedactSecretsInText(err.Error()))
@@ -99,7 +153,7 @@ func resolveScaffoldTarget(repoRoot, testsDocRel string) (resolvedRoot, relPosix
 	if err != nil {
 		return "", "", nil, "", fmt.Errorf("unable to resolve repo root %q: %s", prescreens.RedactSecretsInText(repoRoot), prescreens.RedactSecretsInText(err.Error()))
 	}
-	relPosix, parentSegs, leaf, err = validateScaffoldRelPath(resolvedRoot, testsDocRel)
+	relPosix, parentSegs, leaf, err = validateScaffoldRelPath(resolvedRoot, testsDocRel, protectedFiles)
 	return resolvedRoot, relPosix, parentSegs, leaf, err
 }
 
@@ -251,30 +305,26 @@ func appendStubsToSection(block *testsDocBlock, names []string) {
 	block.lines = updated
 }
 
-func insertSortedFileSection(blocks []testsDocBlock, newBlock testsDocBlock) []testsDocBlock {
-	insertIdx := -1
-	lastFileIdx := -1
+func mergeSortedFileSections(blocks, pendingNew []testsDocBlock, lastFileIdx int) []testsDocBlock {
+	out := make([]testsDocBlock, 0, len(blocks)+len(pendingNew))
+	if lastFileIdx < 0 {
+		out = append(out, blocks...)
+		return append(out, pendingNew...)
+	}
+	p := 0
 	for i, b := range blocks {
-		if !b.isFileSection {
-			continue
+		if b.isFileSection {
+			for p < len(pendingNew) && pendingNew[p].relFile < b.relFile {
+				out = append(out, pendingNew[p])
+				p++
+			}
 		}
-		lastFileIdx = i
-		if b.relFile > newBlock.relFile {
-			insertIdx = i
-			break
-		}
-	}
-	if insertIdx < 0 {
-		if lastFileIdx >= 0 {
-			insertIdx = lastFileIdx + 1
-		} else {
-			insertIdx = len(blocks)
+		out = append(out, b)
+		if i == lastFileIdx && p < len(pendingNew) {
+			out = append(out, pendingNew[p:]...)
+			p = len(pendingNew)
 		}
 	}
-	out := make([]testsDocBlock, 0, len(blocks)+1)
-	out = append(out, blocks[:insertIdx]...)
-	out = append(out, newBlock)
-	out = append(out, blocks[insertIdx:]...)
 	return out
 }
 
@@ -286,6 +336,18 @@ func spliceMissingIntoBlocks(
 	if len(missingByFile) == 0 {
 		return blocks, []string{}, []string{}, addedFiles
 	}
+	existingIdx := make(map[string]int, len(blocks))
+	lastFileIdx := -1
+	for i, b := range blocks {
+		if !b.isFileSection {
+			continue
+		}
+		lastFileIdx = i
+		if _, seen := existingIdx[b.relFile]; !seen {
+			existingIdx[b.relFile] = i
+		}
+	}
+
 	files := make([]string, 0, len(missingByFile))
 	for f := range missingByFile {
 		files = append(files, f)
@@ -294,21 +356,15 @@ func spliceMissingIntoBlocks(
 
 	added = []string{}
 	sectionsAdded = []string{}
+	var pendingNew []testsDocBlock
 	for _, relFile := range files {
 		names := missingByFile[relFile]
 		if len(names) == 0 {
 			continue
 		}
 		addedFiles[relFile] = true
-		matchedIdx := -1
-		for i := range blocks {
-			if blocks[i].isFileSection && blocks[i].relFile == relFile {
-				matchedIdx = i
-				break
-			}
-		}
-		if matchedIdx >= 0 {
-			appendStubsToSection(&blocks[matchedIdx], names)
+		if idx, exists := existingIdx[relFile]; exists {
+			appendStubsToSection(&blocks[idx], names)
 		} else {
 			safeFile := strings.TrimSpace(sanitizeStubText(relFile))
 			secLines := make([]string, 0, len(names)+2)
@@ -316,7 +372,7 @@ func spliceMissingIntoBlocks(
 			for _, name := range names {
 				secLines = append(secLines, formatStubBullet(name))
 			}
-			blocks = insertSortedFileSection(blocks, testsDocBlock{
+			pendingNew = append(pendingNew, testsDocBlock{
 				isFileSection: true,
 				relFile:       relFile,
 				lines:         secLines,
@@ -326,6 +382,9 @@ func spliceMissingIntoBlocks(
 		for _, name := range names {
 			added = append(added, relFile+"::"+name)
 		}
+	}
+	if len(pendingNew) > 0 {
+		blocks = mergeSortedFileSections(blocks, pendingNew, lastFileIdx)
 	}
 	return blocks, added, sectionsAdded, addedFiles
 }
@@ -443,7 +502,7 @@ func ApplyScaffoldToTestsDoc(repoRoot, testsDocRel string, report *TestParityRep
 	if report == nil {
 		return ScaffoldWriteResult{}, errors.New("test parity report must not be nil")
 	}
-	resolvedRoot, relPosix, parentSegs, leaf, err := resolveScaffoldTarget(repoRoot, testsDocRel)
+	resolvedRoot, relPosix, parentSegs, leaf, err := resolveScaffoldTarget(repoRoot, testsDocRel, opts.ProtectedFiles)
 	if err != nil {
 		return ScaffoldWriteResult{}, err
 	}

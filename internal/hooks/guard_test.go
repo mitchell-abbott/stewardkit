@@ -2056,6 +2056,189 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 				t.Errorf("Frozen subagent allowed cmd %q = (%s, %s: %s), want allow", cmd, decFrozenAllow.Decision, decFrozenAllow.Rule, decFrozenAllow.Reason)
 			}
 		}
+
+		// 5. W5B-R1-1 & W5B-R1-2: protected_files, .git/* write block, and static --test-cmd wrapper unwrapping.
+		r2Repo, r2Home, r2Env := initTestGitRepo(t, `[stewardkit]
+schema_version = 1
+profile = "strict"
+orchestration_mode = "subagents"
+
+[stewardkit.bar]
+protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".github/workflows/stewardkit-sync-nits.yml"]
+`)
+		pkgSubdir := filepath.Join(r2Repo, "pkg")
+		if err := os.MkdirAll(pkgSubdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		r2Opts := GuardOptions{
+			Event:   GuardEventPreToolUse,
+			HomeDir: r2Home,
+			Env:     r2Env,
+		}
+
+		for _, tc := range []struct {
+			name      string
+			agentType string
+			cwd       string
+			platform  string
+			cmd       string
+			wantDec   string
+			wantRule  string
+		}{
+			{
+				name:      "subagent check-tests --write targeting protected docs/intent.md",
+				agentType: "backend",
+				cmd:       `stewardkit check-tests --scaffold --write --tests-doc docs/intent.md`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "protected_files",
+			},
+			{
+				name:      "Gap #1 uppercase --write=TRUE targeting protected docs/intent.md",
+				agentType: "backend",
+				cmd:       `stewardkit check-tests --scaffold --write=TRUE --tests-doc docs/intent.md`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "protected_files",
+			},
+			{
+				name:      "Gap #1 mixed-case --write=True targeting protected docs/intent.md",
+				agentType: "backend",
+				cmd:       `stewardkit check-tests --scaffold --write=True --tests-doc docs/intent.md`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "protected_files",
+			},
+			{
+				name:      "Gap #1 uppercase --with-sync-nits=TRUE targeting protected sync-nits workflow",
+				agentType: "devops",
+				cmd:       `stewardkit scaffold-ci --with-sync-nits=TRUE`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "protected_files",
+			},
+			{
+				name:      "Gap #2 subdirectory CWD check-tests --write targeting protected docs/intent.md",
+				agentType: "backend",
+				cwd:       pkgSubdir,
+				cmd:       `stewardkit check-tests --scaffold --write --tests-doc docs/intent.md`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "protected_files",
+			},
+			{
+				name:      "Gap #2 subdirectory CWD scaffold-ci targeting protected workflow",
+				agentType: "devops",
+				cwd:       pkgSubdir,
+				cmd:       `stewardkit scaffold-ci`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "protected_files",
+			},
+			{
+				name:      "Gap #2 greedy --test-roots prevents ../outside spoofing repoArg",
+				agentType: "backend",
+				cmd:       `stewardkit check-tests --test-roots tests ../outside --scaffold --write --tests-doc docs/intent.md`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "protected_files",
+			},
+			{
+				name:      "subagent check-tests --write targeting .git/hooks/pre-commit",
+				agentType: "backend",
+				cmd:       `stewardkit check-tests --scaffold --write --tests-doc .git/hooks/pre-commit`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "git_hook_bypass",
+			},
+			{
+				name:      "Gap #2 nested sub/.git/config denied fail-closed",
+				agentType: "backend",
+				cmd:       `stewardkit check-tests --scaffold --write --tests-doc sub/.git/config`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "git_hook_bypass",
+			},
+			{
+				name:      "subagent scaffold-ci targeting protected workflow file",
+				agentType: "devops",
+				cmd:       `stewardkit scaffold-ci`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "protected_files",
+			},
+			{
+				name:      "simplify-proof --test-cmd git push --force",
+				agentType: "backend",
+				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd "git push --force"`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "force_push",
+			},
+			{
+				name:      "Gap #3 Windows --test-cmd preserves backslash git.exe path",
+				agentType: "backend",
+				platform:  "windows",
+				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd 'C:\git\git.exe push --force'`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "force_push",
+			},
+			{
+				name:      "simplify-proof --test-cmd= git commit --no-verify",
+				agentType: "backend",
+				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd="git commit --no-verify -m x"`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "git_hook_bypass",
+			},
+			{
+				name:      "simplify-proof --test-cmd git add .env",
+				agentType: "backend",
+				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd "git add .env"`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "blocked_staged_globs",
+			},
+			{
+				name:      "simplify-proof --test-cmd bash -c force push",
+				agentType: "backend",
+				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd "bash -c 'git push --force'"`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "force_push",
+			},
+			{
+				name:      "lead simplify-proof --test-cmd stewardkit checkpoint",
+				agentType: "",
+				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd "stewardkit checkpoint -m x"`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "hard_ban_1_lead_git",
+			},
+			{
+				name:      "sweep-prep --run-tests --test-cmd git push --force",
+				agentType: "backend",
+				cmd:       `stewardkit sweep-prep --run-tests --test-cmd "git push --force"`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "force_push",
+			},
+			{
+				name:      "simplify-proof --test-cmd unclosed quote fails closed",
+				agentType: "backend",
+				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd "'unterminated"`,
+				wantDec:   GuardDecisionDeny,
+				wantRule:  "shell_parse_limit",
+			},
+			{
+				name:      "simplify-proof --test-cmd benign go test allowed",
+				agentType: "backend",
+				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd "go test ./..."`,
+				wantDec:   GuardDecisionAllow,
+				wantRule:  "",
+			},
+		} {
+			caseOpts := r2Opts
+			if tc.platform != "" {
+				caseOpts.Platform = tc.platform
+			}
+			dec, err := EvaluateGuard(ctx, r2Repo, mustJSON(t, GuardInput{
+				Cwd:       tc.cwd,
+				ToolName:  "Bash",
+				AgentType: tc.agentType,
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), caseOpts)
+			if err != nil {
+				t.Fatalf("%s: unexpected error: %v", tc.name, err)
+			}
+			if dec.Decision != tc.wantDec || (tc.wantRule != "" && dec.Rule != tc.wantRule) {
+				t.Errorf("%s: got (%s, %s: %s), want (%s, %s)", tc.name, dec.Decision, dec.Rule, dec.Reason, tc.wantDec, tc.wantRule)
+			}
+		}
 	})
 }
 

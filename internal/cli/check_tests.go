@@ -60,33 +60,68 @@ func validateCheckTestsFlags(docReadersOnly, noDocReaderCheck, scaffold, writeFl
 	return nil
 }
 
-func applyCheckTestsScaffoldWrite(
-	cmd *cobra.Command,
-	repo, homeFlag, docsTests string,
-	testRoots, ignoreGlobs []string,
-	checkDocReaders, pruneExtra, dryRun bool,
-	report *testparity.TestParityReport,
-) (*testparity.TestParityReport, *testparity.ScaffoldWriteResult, error) {
+func resolveCheckTestsWriteConfig(cmd *cobra.Command, repo, homeFlag string) (*config.Config, error) {
 	homeDir, err := resolveHomeFlag(homeFlag)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	resolvedCfg, err := config.ResolveWithSources(cmd.Context(), repo, config.LoadOptions{
 		HomeDir: homeDir,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if resolvedCfg.Config.Mode == config.ModeExcluded {
-		return nil, nil, errors.New("directory is excluded by user config (projectless.exclude_paths)")
+		return nil, errors.New("directory is excluded by user config (projectless.exclude_paths)")
 	}
 	if resolvedCfg.Config.Mode != config.ModeProject {
-		return nil, nil, errors.New("check-tests --scaffold --write requires Project Mode (.stewardkit.toml); Global Mode is zero-footprint")
+		return nil, errors.New("check-tests --scaffold --write requires Project Mode (.stewardkit.toml); Global Mode is zero-footprint")
+	}
+	return resolvedCfg.Config, nil
+}
+
+func firstFatalScaffoldParseError(parseErrors []string) string {
+	for _, pe := range parseErrors {
+		if !strings.HasPrefix(pe, "tests doc not found:") {
+			return pe
+		}
+	}
+	return ""
+}
+
+func projectedDryRunParityOK(report *testparity.TestParityReport, writeRes testparity.ScaffoldWriteResult) bool {
+	if len(report.DocReaders) > 0 || len(report.WrongSection) > 0 || len(report.Duplicates) > 0 {
+		return false
+	}
+	if len(report.Extra) > writeRes.PrunedCount {
+		return false
+	}
+	if len(report.Missing) > 0 && writeRes.AddedCount < len(report.Missing) {
+		return false
+	}
+	for _, pe := range report.ParseErrors {
+		if writeRes.AddedCount > 0 && strings.HasPrefix(pe, "tests doc not found:") {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func applyCheckTestsScaffoldWrite(
+	repo, docsTests string,
+	testRoots, ignoreGlobs, protectedFiles []string,
+	checkDocReaders, pruneExtra, dryRun bool,
+	report *testparity.TestParityReport,
+) (*testparity.TestParityReport, *testparity.ScaffoldWriteResult, error) {
+	if fatalErr := firstFatalScaffoldParseError(report.ParseErrors); fatalErr != "" {
+		return nil, nil, errors.New(prescreens.RedactSecretsInText(fatalErr))
 	}
 
 	writeRes, err := testparity.ApplyScaffoldToTestsDoc(repo, docsTests, report, testparity.ScaffoldWriteOptions{
-		PruneExtra: pruneExtra,
-		DryRun:     dryRun,
+		PruneExtra:     pruneExtra,
+		DryRun:         dryRun,
+		ProtectedFiles: protectedFiles,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -107,7 +142,7 @@ func applyCheckTestsScaffoldWrite(
 	return report, &redactedWrite, nil
 }
 
-func (a *App) emitCheckTestsScaffoldWriteHuman(redacted testparity.TestParityReport, writeRes *testparity.ScaffoldWriteResult) error {
+func (a *App) emitCheckTestsScaffoldWriteHuman(redacted testparity.TestParityReport, writeRes *testparity.ScaffoldWriteResult, dryRunOK bool) error {
 	prefix := ""
 	if writeRes.DryRun {
 		prefix = "[dry-run] "
@@ -121,12 +156,8 @@ func (a *App) emitCheckTestsScaffoldWriteHuman(redacted testparity.TestParityRep
 		writeRes.PrunedCount,
 	)
 	if writeRes.DryRun {
-		ok := redacted.OK()
-		if writeRes.AddedCount > 0 || writeRes.PrunedCount > 0 {
-			ok = len(redacted.ParseErrors) == 0 && len(redacted.DocReaders) == 0
-		}
-		printTable(a.Stdout, [][3]string{{passOrFail(ok), "scaffold_write", writeDetail}})
-		return statusExitError(ok)
+		printTable(a.Stdout, [][3]string{{passOrFail(dryRunOK), "scaffold_write", writeDetail}})
+		return statusExitError(dryRunOK)
 	}
 	summary := fmt.Sprintf(
 		"discovered=%d documented=%d missing=%d extra=%d wrong_section=%d duplicates=%d doc_readers=%d parse_errors=%d",
@@ -193,6 +224,14 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 			repo, err := resolveRepoRoot(args)
 			if err != nil {
 				return a.emitError("check-tests", err, asJSON)
+			}
+
+			var writeCfg *config.Config
+			if writeFlag {
+				writeCfg, err = resolveCheckTestsWriteConfig(cmd, repo, homeFlag)
+				if err != nil {
+					return a.emitError("check-tests", err, asJSON)
+				}
 			}
 
 			var docsTests string
@@ -307,12 +346,16 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 			}
 
 			var writeRes *testparity.ScaffoldWriteResult
+			dryRunOK := false
 			if writeFlag {
 				report, writeRes, err = applyCheckTestsScaffoldWrite(
-					cmd, repo, homeFlag, docsTests, testRoots, ignoreGlobs, checkDocReaders, pruneExtra, dryRun, report,
+					repo, docsTests, testRoots, ignoreGlobs, writeCfg.Bar.ProtectedFiles, checkDocReaders, pruneExtra, dryRun, report,
 				)
 				if err != nil {
 					return a.emitError("check-tests", err, asJSON)
+				}
+				if dryRun {
+					dryRunOK = projectedDryRunParityOK(report, *writeRes)
 				}
 			}
 
@@ -339,11 +382,12 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 					stubs := prescreens.RedactSecretsInText(testparity.RenderMissingTestStubsFromGroups(missingByFile))
 					payload.ScaffoldMarkdown = &stubs
 					payload.MissingByFile = &missingByFile
-					ok := redacted.OK()
-					if writeFlag && !dryRun {
-						return a.emitCommandJSONStatus("check-tests", payload, ok)
+					if writeFlag && dryRun {
+						payload.OK = dryRunOK
+						return a.emitCommandJSONStatus("check-tests", payload, dryRunOK)
 					}
-					if stubs != "" || (writeRes != nil && (writeRes.AddedCount > 0 || writeRes.PrunedCount > 0)) {
+					ok := redacted.OK()
+					if !writeFlag && stubs != "" {
 						ok = len(redacted.ParseErrors) == 0 && len(redacted.DocReaders) == 0
 					}
 					return a.emitCommandJSONStatus("check-tests", payload, ok)
@@ -353,7 +397,7 @@ func (a *App) newCheckTestsCommand() *cobra.Command {
 			}
 
 			if writeFlag {
-				return a.emitCheckTestsScaffoldWriteHuman(redacted, writeRes)
+				return a.emitCheckTestsScaffoldWriteHuman(redacted, writeRes, dryRunOK)
 			}
 
 			if scaffold {

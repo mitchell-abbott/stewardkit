@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/wave5a-git-delivery-clis` | Dec 20, 2026, 8:18 PM CST | Completed (Dec 20, 2026, 8:52 PM CST) | Round 2 QUAD-CLEAN ALL 0s (Code 0/0/0/0, Security 0/0/0/0, Performance 0/0/0/0, Refactoring 0/0/0/0, Final Triage 0 kept): delivered Wave 5A branch start, checkpoint, and deliver CLIs, statusCheckRollup latest-run deduplication, and hooks guard parity across all modes. |
+| `feat/wave5b-test-ci-simplify-clis` | Dec 20, 2026, 9:41 PM CST | Round 2 class fixes in progress | Round 2 Pre-Commit Triage & fresh frozen re-review |
 
 ## Active Branch Steps & Kept Findings
 
@@ -18,7 +18,18 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None yet |
+| `W5B-R1-1` | Keep | Bar #3 (High, Round 1) | Fixed in Round 2 | internal/testparity/scaffold_write.go, internal/cli/check_tests.go, internal/hooks/guard.go — block .git/*, .stewardkit.toml, .stewardkit.local.toml, and bar.protected_files on check-tests --scaffold --write, and feed repo-writing stewardkit targets into hooks guard Rule 5 protected_files / .git denial. |
+| `W5B-R1-2` | Keep | Bar #3 (High, Round 1) | Fixed in Round 2 | internal/hooks/guard.go — unwrap static --test-cmd payloads on stewardkit simplify-proof and stewardkit sweep-prep into emitCallTokens and expand stewardkitValueFlags for sweep-prep/simplify-proof. |
+| `W5B-R1-3` | Keep | Bar #1/#3 (High, Round 1) | Fixed in Round 2 | internal/sweepprep/simplify_proof.go — remove stale proof.json on failed --save-baseline-tests and persist PostVerified: false on failed --verify-post-tests. |
+| `W5B-R1-4` | Keep | Bar #1 (Medium, Round 1) | Fixed in Round 2 | internal/cli/check_tests.go — project post-write parity accurately under --scaffold --write --dry-run so JSON ok, human status, and exit code match live --write. |
+| `W5B-R1-5` | Keep | Bar #1/#3 (Medium, Round 1) | Fixed in Round 2 | internal/testparity/scaffold_write.go — reject tilde prefixes, trailing separators, and ./.. segments upfront in validateScaffoldRelPath. |
+| `W5B-R1-6` | Keep | Bar #3 (Medium, Round 1) | Fixed in Round 2 | internal/cli/check_tests.go — enforce ModeExcluded and Project Mode before calling CheckTestsParity when --write is set. |
+| `W5B-R1-7` | Keep | Bar #1 (Low, Round 1) | Fixed in Round 2 | internal/sweepprep/simplify_proof.go, internal/cli/simplify_proof.go — use *int for TestTimeoutSec so explicit --timeout 0 fails (1-3600) validation. |
+| `W5B-R1-8` | Keep | Bar #2 (Low, Round 1) | Fixed in Round 2 | internal/scaffoldci/scaffoldci.go, internal/doctor/doctor.go — format resync instructions via shared FormatResyncCommand preserving active --with-check-bar, --with-sync-nits, --pin-version, and --base-branch flags. |
+| `W5B-R1-9` | Keep | Bar #4 (Low, Round 1) | Fixed in Round 2 | docs/how-it-works.md, docs/configuration.md, README.md — align docs with compiled symbols (scaffoldci.ScaffoldCI with Check: true), scaffold_ci_drift PASS behavior, check-tests --home / scaffold_write / single-file limit / user-config resolution under --write, and simplify-proof default --status / --timeout range. |
+| `W5B-R1-10` | Keep | Bar #1 (Medium, Round 1) | Fixed in Round 2 | internal/testparity/scaffold_write.go — linearize spliceMissingIntoBlocks to O(M + K log K) single-pass merge. |
+| `W5B-R1-11` | Keep | Auto-Sweep Simplification (Medium, Round 1) | Fixed in Round 2 | internal/testparity/parity.go — delegate ParseTestsDocEntries bullet parsing to parseTestsDocBulletLine. |
+| `W5B-R1-12` | Keep | Bar #3 / Auto-Sweep Simplification (Low, Round 1) | Fixed in Round 2 | internal/scaffoldci/scaffoldci.go — hoist duplicate ValidateScaffoldCIPaths preamble into ScaffoldCI. |
 
 ## Completed Branches
 

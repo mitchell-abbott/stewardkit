@@ -2,6 +2,7 @@ package testparity_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -9,9 +10,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/testparity"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func writeFile(t *testing.T, base, rel, content string) string {
@@ -1413,6 +1416,106 @@ func TestApplyScaffoldToTestsDoc(t *testing.T) {
 		s := string(raw)
 		if strings.Contains(s, tok) || strings.Contains(s, `\u003c`) || strings.Contains(s, `:null`) {
 			t.Errorf("ScaffoldWriteResult.MarshalJSON violated invariants: %s", s)
+		}
+	})
+
+	t.Run("sensitive_control_paths_protected_files_and_raw_syntax_refusal", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		rep := testparity.NewTestParityReport()
+		rep.Missing = []string{"tests/test_x.py::test_x"}
+
+		// Sensitive repo control paths refused unconditionally.
+		for _, bad := range []string{
+			".git/hooks/pre-commit",
+			".GIT/config",
+			"sub/.git/config",
+			".stewardkit.toml",
+			".stewardkit.local.toml",
+			"sub/.stewardkit.toml",
+		} {
+			if _, err := testparity.ApplyScaffoldToTestsDoc(repo, bad, rep, testparity.ScaffoldWriteOptions{}); err == nil {
+				t.Errorf("sensitive path %q expected fail-closed error", bad)
+			}
+		}
+
+		// ProtectedFiles blocks exact and glob matches.
+		protOpts := testparity.ScaffoldWriteOptions{
+			ProtectedFiles: []string{"docs/intent.md", "docs/tests.md", "locked/*.md"},
+		}
+		for _, protPath := range []string{"docs/intent.md", "docs/tests.md", "locked/spec.md"} {
+			if _, err := testparity.ApplyScaffoldToTestsDoc(repo, protPath, rep, protOpts); err == nil {
+				t.Errorf("protected path %q expected fail-closed error", protPath)
+			}
+		}
+
+		// Tilde, trailing separators, and '.' segments refused with zero files/dirs created.
+		for _, badSyntax := range []string{
+			"~/outside/tests.md",
+			"~",
+			"docs/tests.md/",
+			`docs/tests.md\`,
+			"docs/tests.md/.",
+			".",
+		} {
+			if _, err := testparity.ApplyScaffoldToTestsDoc(repo, badSyntax, rep, testparity.ScaffoldWriteOptions{}); err == nil {
+				t.Errorf("bad syntax path %q expected fail-closed error", badSyntax)
+			}
+		}
+		if entries, err := os.ReadDir(repo); err != nil || len(entries) != 0 {
+			t.Fatalf("refused paths unexpectedly created files/dirs in repo: entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("linear_scaling_2000_missing_sections_with_trailing_helpers", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		initial := strings.Join([]string{
+			"# Tests",
+			"",
+			"### pkg/file_0500_test.go",
+			"",
+			"- `TestExisting`: Preserved verbatim.",
+			"",
+			"## Test helpers",
+			"",
+			"- `pkg/helpers.go`: Shared test fixtures.",
+			"",
+		}, "\n")
+		writeFile(t, repo, "docs/tests.md", initial)
+
+		const n = 2200
+		rep := testparity.NewTestParityReport()
+		rep.Missing = make([]string, 0, n)
+		for i := range n {
+			file := fmt.Sprintf("pkg/file_%04d_test.go", i)
+			name := fmt.Sprintf("TestCase%04d", i)
+			rep.Missing = append(rep.Missing, file+"::"+name)
+			rep.DiscoveredByFile[file] = []string{name}
+		}
+
+		start := time.Now()
+		res, err := testparity.ApplyScaffoldToTestsDoc(repo, "docs/tests.md", rep, testparity.ScaffoldWriteOptions{DryRun: true})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("ApplyScaffoldToTestsDoc(2200): %v", err)
+		}
+		if res.AddedCount != n || len(res.SectionsAdded) != n-1 {
+			t.Fatalf("counts = (added=%d, sections=%d), want (%d, %d)", res.AddedCount, len(res.SectionsAdded), n, n-1)
+		}
+		budget := testutil.LinearBudget(2 * time.Second)
+		if elapsed > budget {
+			t.Errorf("splicing %d sections took %v > linear budget %v", n, elapsed, budget)
+		}
+		if !strings.Contains(res.RenderedMarkdown, "- `TestExisting`: Preserved verbatim.") {
+			t.Error("existing custom description was not preserved")
+		}
+		idxFirst := strings.Index(res.RenderedMarkdown, "### pkg/file_0000_test.go")
+		idxMid := strings.Index(res.RenderedMarkdown, "### pkg/file_0500_test.go")
+		idxLast := strings.Index(res.RenderedMarkdown, fmt.Sprintf("### pkg/file_%04d_test.go", n-1))
+		idxHelpers := strings.Index(res.RenderedMarkdown, "## Test helpers")
+		if !(idxFirst >= 0 && idxFirst < idxMid && idxMid < idxLast && idxLast < idxHelpers) {
+			t.Errorf("sections not sorted or helpers displaced: first=%d mid=%d last=%d helpers=%d", idxFirst, idxMid, idxLast, idxHelpers)
 		}
 	})
 }
