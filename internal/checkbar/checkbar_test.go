@@ -6251,5 +6251,68 @@ func TestCheckBarWave4AGates(t *testing.T) {
 		if freshSym.Status != checks.StatusFail || !strings.Contains(freshSym.Detail, "120000") {
 			t.Errorf("staged mode 120000 symlink specialist = %+v, want FAIL mentioning 120000", freshSym)
 		}
+
+		// 3. PRE130-R1-5: staging maxRepoSpecialistDirEntries+1 (513) <domain>/SKILL.md entries
+		// pointing to the same blob OID fails closed immediately with "exceeds maximum entry limit".
+		runGitTest(t, repo, "reset", "HEAD", "--", ".stewardkit/specialists/security/SKILL.md")
+		dummySkillFile := filepath.Join(tmp, "dummy_skill.md")
+		if err := os.WriteFile(dummySkillFile, []byte("# dummy\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dummyOID := strings.TrimSpace(runGitTest(t, repo, "hash-object", "-w", dummySkillFile))
+		var indexInfo strings.Builder
+		for i := 0; i <= maxRepoSpecialistDirEntries; i++ {
+			indexInfo.WriteString("100644 ")
+			indexInfo.WriteString(dummyOID)
+			indexInfo.WriteString("\t.stewardkit/specialists/domain-")
+			indexInfo.WriteString(strconv.Itoa(i))
+			indexInfo.WriteString("/SKILL.md\n")
+		}
+		updCmd := exec.Command("git", "-C", repo, "update-index", "--index-info")
+		updCmd.Stdin = strings.NewReader(indexInfo.String())
+		if out, uErr := updCmd.CombinedOutput(); uErr != nil {
+			t.Fatalf("git update-index --index-info (513 entries) failed: %v\n%s", uErr, string(out))
+		}
+
+		repCap, err := RunCheckBar(ctx, repo, Options{
+			HomeDir:           home,
+			StagedOnly:        true,
+			IncludePrescreens: Bool(false),
+		})
+		if err != nil {
+			t.Fatalf("RunCheckBar(--staged 513 specialists): %v", err)
+		}
+		freshCap := findCheck(t, repCap.Checks, "repo_specialists_fresh")
+		if freshCap.Status != checks.StatusFail || !strings.Contains(freshCap.Detail, "exceeds maximum entry limit") {
+			t.Errorf("staged 513 specialists = %+v, want FAIL mentioning exceeds maximum entry limit", freshCap)
+		}
+
+		// 4. PRE130-R1-5: cancelled context returns context.Canceled cleanly (both RunCheckBar and checkRepoSpecialistsFreshStaged).
+		runGitTest(t, repo, "reset", "HEAD", "--", ".stewardkit/specialists")
+		runGitTest(t, repo, "update-index", "--add", "--cacheinfo", "100644,"+dummyOID+",.stewardkit/specialists/backend/SKILL.md")
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, cancelErr := RunCheckBar(canceledCtx, repo, Options{
+			HomeDir:           home,
+			StagedOnly:        true,
+			IncludePrescreens: Bool(false),
+		}); !errors.Is(cancelErr, context.Canceled) {
+			t.Errorf("RunCheckBar(canceledCtx, --staged) err = %v, want context.Canceled", cancelErr)
+		}
+		loadedCfg, cfgErr := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if cfgErr != nil {
+			t.Fatalf("config.Load: %v", cfgErr)
+		}
+		_, resolvedRoot, stagedCache, prepErr := prepareGitBarGateWithOptions(ctx, repo, loadedCfg, nil, true)
+		if prepErr != nil {
+			t.Fatalf("prepareGitBarGateWithOptions: %v", prepErr)
+		}
+		gctxStaged, gerr := stagedCache.get()
+		if gerr != nil {
+			t.Fatalf("stagedCache.get: %v", gerr)
+		}
+		if _, _, stagedCancelErr := checkRepoSpecialistsFreshStaged(canceledCtx, resolvedRoot, ".stewardkit/specialists", loadedCfg, stagedCache, gctxStaged); !errors.Is(stagedCancelErr, context.Canceled) {
+			t.Errorf("checkRepoSpecialistsFreshStaged(canceledCtx) err = %v, want context.Canceled", stagedCancelErr)
+		}
 	})
 }

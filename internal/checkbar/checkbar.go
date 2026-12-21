@@ -3189,15 +3189,35 @@ func classifyStagedSpecialists(
 	gitCache *gitContextCache,
 	gctx *gitCheckContext,
 ) (candidates []stagedSpecialistCandidate, violations []RepoSpecialistFreshnessViolation) {
+	safeRepoDir := prescreens.RedactSecretsInText(repoDir)
 	violations = make([]RepoSpecialistFreshnessViolation, 0)
+	matchedEntries := 0
 	for _, gp := range gitPaths {
 		rel, inside := prescreens.ToRepoRel(gp, gctx.repoSubpath, gctx.caseInsensitive)
 		if !inside || rel == "" || rel == "." {
 			continue
 		}
+		isExactRepoDir := matchRelPathExact(rel, repoDir, gctx.caseInsensitive)
+		var suffixSegs []string
+		if !isExactRepoDir {
+			var under bool
+			suffixSegs, under = stripRelPathPrefixSegs(rel, repoDir, gctx.caseInsensitive)
+			if !under || len(suffixSegs) == 0 {
+				continue
+			}
+		}
+		matchedEntries++
+		if matchedEntries > maxRepoSpecialistDirEntries {
+			limitViol := invalidRepoSpecialistViolation(
+				safeRepoDir,
+				"",
+				fmt.Sprintf("specialists.repo_dir exceeds maximum entry limit (%d)", maxRepoSpecialistDirEntries),
+			)
+			return nil, []RepoSpecialistFreshnessViolation{limitViol}
+		}
 		safeRel := prescreens.RedactSecretsInText(rel)
 		idxEntry := gitCache.stagedIndexOIDs[gp]
-		if matchRelPathExact(rel, repoDir, gctx.caseInsensitive) {
+		if isExactRepoDir {
 			reason := "specialists.repo_dir is not a directory in staged index"
 			if idxEntry.isLink {
 				reason = "specialists.repo_dir is a symlink (mode 120000) in staged index"
@@ -3205,10 +3225,6 @@ func classifyStagedSpecialists(
 				reason = fmt.Sprintf("specialists.repo_dir has non-regular git mode %s in staged index", idxEntry.mode)
 			}
 			violations = append(violations, invalidRepoSpecialistViolation(safeRel, "", reason))
-			continue
-		}
-		suffixSegs, under := stripRelPathPrefixSegs(rel, repoDir, gctx.caseInsensitive)
-		if !under || len(suffixSegs) == 0 {
 			continue
 		}
 		if idxEntry.isLink {
@@ -3285,6 +3301,9 @@ func checkRepoSpecialistsFreshStaged(
 
 	pkt, ctxErr := skills.InspectRepoContext(ctx, root, cfg, skills.TailorContextOptions{})
 	if ctxErr != nil {
+		if ctx.Err() != nil {
+			return checks.CheckResult{}, nil, ctx.Err()
+		}
 		return checks.CheckResult{}, nil, &CheckBarError{
 			Msg: fmt.Sprintf(
 				"unable to inspect live repository context for repo_specialists_fresh: %s",
@@ -3296,6 +3315,9 @@ func checkRepoSpecialistsFreshStaged(
 
 	checkedCount := 0
 	for _, cand := range candidates {
+		if err := ctx.Err(); err != nil {
+			return checks.CheckResult{}, nil, err
+		}
 		safeSkillRel := prescreens.RedactSecretsInText(cand.relPath)
 		safeDomain := prescreens.RedactSecretsInText(cand.domain)
 		blob := blobs[cand.gitPath]
@@ -3412,6 +3434,9 @@ func checkRepoSpecialistsFresh(
 	// Build live repository context ONCE and reuse across all repo specialists.
 	pkt, ctxErr := skills.InspectRepoContext(ctx, root, cfg, skills.TailorContextOptions{})
 	if ctxErr != nil {
+		if ctx.Err() != nil {
+			return checks.CheckResult{}, nil, ctx.Err()
+		}
 		return checks.CheckResult{}, nil, &CheckBarError{
 			Msg: fmt.Sprintf(
 				"unable to inspect live repository context for repo_specialists_fresh: %s",

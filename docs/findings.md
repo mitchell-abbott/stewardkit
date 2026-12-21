@@ -31,6 +31,14 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130-SEC-11` | Keep | Bar #3 | Fixed | Low — cleanup --home + --scratch ~ real-$HOME fence bypass (internal/delivery/cleanup.go). |
 | `PRE130-SEC-12` | Keep | Bar #3 | Fixed | Low — Windows path-alias refusal in scaffold_write and os.Root.Rename in fsutil (internal/testparity/scaffold_write.go, internal/fsutil/fsutil.go). |
 | `PRE130-SEC-13` | Keep | Bar #3 | Fixed | Low — Fail-open omitted state/headRefOid/baseRefName in checkPRCIChecks and deliver (internal/delivery/{delivery,deliver}.go). |
+| `PRE130-R1-1` | Keep | Bar #3 | Fixed | High — Complete stewardkitValueFlags, multi-value flag parsing (init/install-global/check-tests), scoped --dry-run exemptions, and Cobra flag-tree parity contract test (internal/hooks/guard.go, internal/cli/security_invariants_contract_test.go). |
+| `PRE130-R1-2` | Keep | Bar #3 | Fixed | Medium — Classify stewardkit nits sync-github (with --no-write) and fix positional [repo] extraction across findings, nits, and skills promote (internal/hooks/guard.go). |
+| `PRE130-R1-3` | Keep | Bar #1/#3 | Fixed | Medium — Validate PassStamp.StagedTreeHash against sha256HexRE before slicing in VerifyPreCommitFixVerify (internal/sweepreceipt/receipt.go). |
+| `PRE130-R1-4` | Keep | Bar #1/#3 | Fixed | Medium — Enforce cumulative maxPatchScanBytes / target-count / byte caps fail-closed, streaming quote-aware extractDiffGitTargets, Git C-escape unquoting, and copy from/copy to headers in extractFileWriteTargetsForTool (internal/hooks/guard.go). |
+| `PRE130-R1-5` | Keep | Bar #1/#3 | Fixed | Medium — Enforce maxRepoSpecialistDirEntries cap and per-candidate ctx.Err() check in checkRepoSpecialistsFreshStaged (internal/checkbar/checkbar.go). |
+| `PRE130-R1-6` | Keep | Bar #3 | Fixed | Low — Lower git push --mirror minLen to 1 so --m is denied as force_push (internal/hooks/guard.go). |
+| `PRE130-R1-7` | Keep | Bar #3 | Fixed | Low — Detect Windows NTFS .git aliases (.git., .git , GIT~N, .GIT~N, ADS :) in isDotGitRelPath (internal/hooks/guard.go). |
+| `PRE130-R1-8` | Keep | Bar #1 | Fixed | Low — Make prescreens.RedactSecretsInText lazy on error returns only in validateScaffoldSegment (internal/testparity/scaffold_write.go). |
 
 ## Completed Branches
 

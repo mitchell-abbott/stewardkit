@@ -718,9 +718,9 @@ func VerifyPreCommitFixVerify(ctx context.Context, repoRoot string, opts VerifyO
 		return false, "", err
 	}
 	stampedHash := strings.TrimSpace(latestStamp.StagedTreeHash)
-	if stampedHash == "" {
+	if !sha256HexRE.MatchString(stampedHash) {
 		return false, fmt.Sprintf(
-			"pre-commit fix-verify stamp (%s) is not bound to a staged diff hash; re-run 'stewardkit sweep-stamp --pass fix-verify --pre-commit'",
+			"pre-commit fix-verify stamp (%s) is missing or has an invalid staged_tree_hash; re-run 'stewardkit sweep-stamp --pass fix-verify --pre-commit'",
 			treeHash[:12],
 		), nil
 	}

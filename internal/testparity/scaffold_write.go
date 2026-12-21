@@ -98,19 +98,18 @@ func isScaffoldGitMetaAlias(seg string) bool {
 }
 
 func validateScaffoldSegment(seg, rawRel string) error {
-	safeRel := prescreens.RedactSecretsInText(rawRel)
 	if seg == "." || seg == ".." {
-		return fmt.Errorf("tests doc path %q must not contain '.' or '..' segments", safeRel)
+		return fmt.Errorf("tests doc path %q must not contain '.' or '..' segments", prescreens.RedactSecretsInText(rawRel))
 	}
 	if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
-		return fmt.Errorf("tests doc path %q contains segment with trailing dot or space", safeRel)
+		return fmt.Errorf("tests doc path %q contains segment with trailing dot or space", prescreens.RedactSecretsInText(rawRel))
 	}
 	if strings.ContainsRune(seg, ':') {
-		return fmt.Errorf("tests doc path %q must not contain ':' characters", safeRel)
+		return fmt.Errorf("tests doc path %q must not contain ':' characters", prescreens.RedactSecretsInText(rawRel))
 	}
 	for _, r := range seg {
 		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
-			return fmt.Errorf("tests doc path %q must not contain control characters", safeRel)
+			return fmt.Errorf("tests doc path %q must not contain control characters", prescreens.RedactSecretsInText(rawRel))
 		}
 	}
 	stem := seg
@@ -118,10 +117,10 @@ func validateScaffoldSegment(seg, rawRel string) error {
 		stem = stem[:dot]
 	}
 	if isScaffoldGitMetaAlias(seg) || isScaffoldGitMetaAlias(stem) {
-		return fmt.Errorf("refusing to write git control path %q", safeRel)
+		return fmt.Errorf("refusing to write git control path %q", prescreens.RedactSecretsInText(rawRel))
 	}
 	if scaffoldWindowsReservedDevices[strings.ToLower(strings.TrimRight(stem, " "))] {
-		return fmt.Errorf("tests doc path %q must not contain reserved Windows device name", safeRel)
+		return fmt.Errorf("tests doc path %q must not contain reserved Windows device name", prescreens.RedactSecretsInText(rawRel))
 	}
 	return nil
 }

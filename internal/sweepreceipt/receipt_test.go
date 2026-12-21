@@ -1692,7 +1692,7 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 		runGit(t, repo, "add", "src/fix.go")
 
 		// Stamp fix-verify --pre-commit against the staged diff.
-		if _, err := StampPass(ctx, repo, StampOptions{
+		stampRes, err := StampPass(ctx, repo, StampOptions{
 			BaseRef:   "main",
 			Pass:      PassFixVerify,
 			AgentID:   "triager-1",
@@ -1700,7 +1700,8 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 			PreCommit: true,
 			HomeDir:   home,
 			Config:    cfg,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("StampPass(pre-commit fix-verify): %v", err)
 		}
 
@@ -1716,6 +1717,44 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 		ok, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
 		if err != nil || !ok {
 			t.Fatalf("VerifyPreCommitFixVerify(exempt-only staged edit) = (%v, %q, %v), want true", ok, detail, err)
+		}
+
+		// PRE130-R1-3: tampered on-disk receipt with empty, short (<12), or secret-like non-hex
+		// staged_tree_hash MUST fail closed without panicking or echoing secrets.
+		origRaw, err := os.ReadFile(stampRes.ReceiptPath)
+		if err != nil {
+			t.Fatalf("read receipt %s: %v", stampRes.ReceiptPath, err)
+		}
+		var baseRec SweepReceipt
+		if err := json.Unmarshal(origRaw, &baseRec); err != nil {
+			t.Fatalf("unmarshal receipt: %v", err)
+		}
+		secretLikeHash := "ghp_" + "12345678901234567890"
+		for _, badHash := range []string{"", "abc", secretLikeHash} {
+			tampered := baseRec
+			tampered.Stamps = append([]PassStamp(nil), baseRec.Stamps...)
+			for i := range tampered.Stamps {
+				if tampered.Stamps[i].Pass == PassFixVerify {
+					tampered.Stamps[i].StagedTreeHash = badHash
+				}
+			}
+			tamperedJSON, mErr := json.MarshalIndent(tampered, "", "  ")
+			if mErr != nil {
+				t.Fatalf("marshal tampered receipt (%q): %v", badHash, mErr)
+			}
+			if wErr := os.WriteFile(stampRes.ReceiptPath, tamperedJSON, 0o600); wErr != nil {
+				t.Fatalf("write tampered receipt (%q): %v", badHash, wErr)
+			}
+			okBad, detailBad, errBad := VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+			if errBad != nil || okBad || !strings.Contains(detailBad, "missing or has an invalid staged_tree_hash") {
+				t.Errorf("VerifyPreCommitFixVerify(bad staged_tree_hash=%q) = (%v, %q, %v), want (false, invalid staged_tree_hash..., nil)", badHash, okBad, detailBad, errBad)
+			}
+			if strings.Contains(detailBad, secretLikeHash) || strings.Contains(detailBad, "ghp_") {
+				t.Errorf("VerifyPreCommitFixVerify leaked non-hex secret-like staged_tree_hash in detail: %q", detailBad)
+			}
+		}
+		if wErr := os.WriteFile(stampRes.ReceiptPath, origRaw, 0o600); wErr != nil {
+			t.Fatalf("restore receipt: %v", wErr)
 		}
 
 		// Modifying and re-staging a non-exempt file invalidates the staged hash -> MUST FAIL CLOSED!

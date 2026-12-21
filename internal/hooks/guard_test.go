@@ -2993,6 +2993,329 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			}
 		}
 	})
+
+	t.Run("Pre130Round1FlagParityNitsPatchAndNTFSRegressions", func(t *testing.T) {
+		ctx := context.Background()
+		repo := t.TempDir()
+		home := t.TempDir()
+		env := map[string]string{
+			"HOME":            home,
+			"XDG_CONFIG_HOME": filepath.Join(home, ".config"),
+			"XDG_STATE_HOME":  filepath.Join(home, ".local", "state"),
+		}
+		if err := os.MkdirAll(filepath.Join(repo, "docs", "nits"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.OrchestrationMode = "subagents"
+		cfg.Bar.ProtectedFiles = []string{"docs/intent.md", "docs/my intent.md", "docs/findings.md", "docs/nits"}
+		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		opts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: home, Env: env}
+
+		// Repo with active allow-once --action all to prove hard bans & fail-closed patch limits/escapes cannot be bypassed.
+		allowRepo := t.TempDir()
+		allowHome := t.TempDir()
+		allowEnv := map[string]string{
+			"HOME":            allowHome,
+			"XDG_CONFIG_HOME": filepath.Join(allowHome, ".config"),
+			"XDG_STATE_HOME":  filepath.Join(allowHome, ".local", "state"),
+		}
+		if _, err := config.WriteConfig(allowRepo, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sweepreceipt.GrantAllowOnce(ctx, allowRepo, sweepreceipt.AllowOnceOptions{
+			Action:  sweepreceipt.AllowActionAll,
+			Reason:  "must never bypass R1 hard bans or patch fail-closed rules",
+			HomeDir: allowHome,
+			Env:     allowEnv,
+			Config:  cfg,
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce: %v", err)
+		}
+		allowOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: allowHome, Env: allowEnv}
+
+		// PRE130-R1-1: Flag-value spoofing, multi-value flags, and scoped --dry-run exemptions.
+		quotedRepo := "'" + strings.ReplaceAll(repo, "'", `'\''`) + "'"
+		for _, tc := range []struct {
+			name      string
+			agentType string
+			cmd       string
+			wantRule  string
+		}{
+			{"spoof --task --help", "backend", "stewardkit skills tailor-brief --domain backend --task --help --out .git/hooks/pre-push", "git_hook_bypass"},
+			{"spoof --task --dry-run", "backend", "stewardkit skills tailor-brief --domain backend --task --dry-run --out docs/intent.md", "protected_files"},
+			{"spoof --recommended-specialist-catalog --dry-run", "", "stewardkit init --recommended-specialist-catalog --dry-run", "hard_ban_1_lead_edit"},
+			{"spoof --copilot-apply-to --detect", "", "stewardkit init --copilot-apply-to --detect", "hard_ban_1_lead_edit"},
+			{"multi-value init --harnesses claude cursor <repo>", "", "stewardkit init --harnesses claude cursor " + quotedRepo, "hard_ban_1_lead_edit"},
+			{"multi-value init --harnesses claude cursor -- <repo>", "", "stewardkit init --harnesses claude cursor -- " + quotedRepo, "hard_ban_1_lead_edit"},
+			{"unsupported --dry-run hooks install", "", "stewardkit hooks install --dry-run", "hard_ban_1_lead_edit"},
+			{"unsupported --dry-run hooks harness install", "", "stewardkit hooks harness install --dry-run", "hard_ban_1_lead_edit"},
+			{"unsupported --dry-run sweep-prep --out", "backend", "stewardkit sweep-prep --dry-run --out docs/intent.md", "protected_files"},
+			{"unsupported --dry-run skills tailor-brief --out", "backend", "stewardkit skills tailor-brief --dry-run --out docs/intent.md", "protected_files"},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				ToolName:  "Bash",
+				AgentType: tc.agentType,
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("R1-1 %s = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
+			}
+		}
+		for _, allowedDryRun := range []string{
+			"stewardkit check-tests --scaffold --write --dry-run",
+			"stewardkit init --dry-run",
+			"stewardkit sync --dry-run",
+			"stewardkit nits sync-github --dry-run",
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				ToolName:  "Bash",
+				AgentType: "",
+				ToolInput: map[string]any{"command": allowedDryRun},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("R1-1 supported dry-run %q = (%+v, %v), want allow", allowedDryRun, dec, err)
+			}
+		}
+
+		// PRE130-R1-2: nits sync-github + exact positional [repo] indices.
+		for _, tc := range []struct {
+			name      string
+			agentType string
+			cmd       string
+			wantRule  string
+		}{
+			{"Lead nits sync-github", "", "stewardkit nits sync-github", "protected_files"},
+			{"Lead nits sync-github --no-write", "", "stewardkit nits sync-github --no-write", "hard_ban_1_lead_git"},
+			{"subagent nits sync-github --repo owner/repo", "backend", "stewardkit nits sync-github --repo owner/repo", "protected_files"},
+			{"positional findings record [repo]", "backend", "stewardkit findings record --id F-1 --status Open --summary x " + quotedRepo, "protected_files"},
+			{"positional nits add [repo]", "backend", "stewardkit nits add --category code --summary x " + quotedRepo, "protected_files"},
+			{"positional nits resolve <id> [repo]", "backend", "stewardkit nits resolve N-1 " + quotedRepo, "protected_files"},
+			{"skills promote <domain> --to repo --repo <repo>", "", "stewardkit skills promote backend --to repo --repo " + quotedRepo, "hard_ban_1_lead_edit"},
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				ToolName:  "Bash",
+				AgentType: tc.agentType,
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), opts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("R1-2 %s = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
+			}
+		}
+
+		// PRE130-R1-4: Bounded fail-closed patch scanner, Git C-escape unquoting, and copy from/to.
+		for _, tc := range []struct {
+			name     string
+			useAllow bool
+			input    map[string]any
+			wantRule string
+		}{
+			{
+				name:     "C-quoted octal .git bypass",
+				useAllow: true,
+				input:    map[string]any{"patch": "--- /dev/null\n+++ \"b/\\056git/hooks/pre-push\"\n@@ -0,0 +1 @@\n+x\n"},
+				wantRule: "git_hook_bypass",
+			},
+			{
+				name:     "C-quoted octal protected file",
+				useAllow: false,
+				input:    map[string]any{"patch": "--- a/docs/intent.md\n+++ \"b/docs/\\151ntent.md\"\n@@ -1 +1 @@\n+x\n"},
+				wantRule: "protected_files",
+			},
+			{
+				name:     "C-quoted path with spaces in diff --git",
+				useAllow: false,
+				input:    map[string]any{"patch": "diff --git \"a/docs/my intent.md\" \"b/docs/my intent.md\"\n@@ -1 +1 @@\n+x\n"},
+				wantRule: "protected_files",
+			},
+			{
+				name:     "malformed hex escape fail-closed even with allow-once all",
+				useAllow: true,
+				input:    map[string]any{"patch": "+++ \"b/docs/\\x41.md\"\n"},
+				wantRule: "invalid_target_path",
+			},
+			{
+				name:     "decoded NUL octal escape fail-closed even with allow-once all",
+				useAllow: true,
+				input:    map[string]any{"patch": "+++ \"b/docs/\\000.md\"\n"},
+				wantRule: "invalid_target_path",
+			},
+			{
+				name:     "out-of-range octal \\400 fail-closed even with allow-once all",
+				useAllow: true,
+				input:    map[string]any{"patch": "+++ \"b/\\400git/hooks/pre-push\"\n"},
+				wantRule: "invalid_target_path",
+			},
+			{
+				name:     "out-of-range octal \\456 fail-closed even with allow-once all",
+				useAllow: true,
+				input:    map[string]any{"patch": "+++ \"b/\\456git/hooks/pre-push\"\n"},
+				wantRule: "invalid_target_path",
+			},
+			{
+				name:     "unterminated quote fail-closed even with allow-once all",
+				useAllow: true,
+				input:    map[string]any{"patch": "+++ \"b/docs/intent.md\n"},
+				wantRule: "invalid_target_path",
+			},
+			{
+				name:     "copy to .git/hooks/pre-push",
+				useAllow: true,
+				input:    map[string]any{"patch": "copy from scripts/x.sh\ncopy to .git/hooks/pre-push\n"},
+				wantRule: "git_hook_bypass",
+			},
+			{
+				name:     "copy to docs/intent.md",
+				useAllow: false,
+				input:    map[string]any{"patch": "copy from README.md\ncopy to docs/intent.md\n"},
+				wantRule: "protected_files",
+			},
+			{
+				name:     "single payload > maxPatchScanBytes fail-closed even with allow-once all",
+				useAllow: true,
+				input:    map[string]any{"patch": strings.Repeat("a", maxPatchScanBytes+1)},
+				wantRule: "invalid_target_path",
+			},
+			{
+				name:     "cumulative payload across keys > maxPatchScanBytes fail-closed",
+				useAllow: true,
+				input: map[string]any{
+					"input": strings.Repeat("a", maxPatchScanBytes/2+1),
+					"patch": strings.Repeat("b", maxPatchScanBytes/2+1),
+				},
+				wantRule: "invalid_target_path",
+			},
+		} {
+			targetRepo, targetOpts := repo, opts
+			if tc.useAllow {
+				targetRepo, targetOpts = allowRepo, allowOpts
+			}
+			dec, err := EvaluateGuard(ctx, targetRepo, mustJSON(t, GuardInput{
+				Cwd:       targetRepo,
+				ToolName:  "apply_patch",
+				AgentType: "backend",
+				ToolInput: tc.input,
+			}), targetOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("R1-4 %s = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
+			}
+		}
+
+		// > 512 distinct patch targets fail-closed even with allow-once all.
+		var manyTargets strings.Builder
+		for i := 0; i < maxGuardResolvedPaths+5; i++ {
+			fmt.Fprintf(&manyTargets, "*** Update File: src/f%d.go\n", i)
+		}
+		if dec, err := EvaluateGuard(ctx, allowRepo, mustJSON(t, GuardInput{
+			Cwd:       allowRepo,
+			ToolName:  "apply_patch",
+			AgentType: "backend",
+			ToolInput: map[string]any{"input": manyTargets.String()},
+		}), allowOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_target_path" {
+			t.Errorf("R1-4 >512 targets = (%+v, %v), want deny/invalid_target_path", dec, err)
+		}
+
+		// Pathological space-filled diff --git line stays linear and fails closed rapidly.
+		var spaceLine strings.Builder
+		spaceLine.WriteString("diff --git ")
+		for i := 0; i < 2000; i++ {
+			fmt.Fprintf(&spaceLine, "f%d ", i)
+		}
+		start := time.Now()
+		if dec, err := EvaluateGuard(ctx, allowRepo, mustJSON(t, GuardInput{
+			Cwd:       allowRepo,
+			ToolName:  "apply_patch",
+			AgentType: "backend",
+			ToolInput: map[string]any{"patch": spaceLine.String()},
+		}), allowOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_target_path" {
+			t.Errorf("R1-4 space-filled diff --git = (%+v, %v), want deny/invalid_target_path", dec, err)
+		}
+		if elapsed := time.Since(start); elapsed > guardLinearBudget {
+			t.Errorf("R1-4 space-filled diff --git took %v, exceeded linear budget %v", elapsed, guardLinearBudget)
+		}
+
+		// PRE130-R1-6: git push --m unambiguously resolves to --mirror -> force_push (even with allow-once all).
+		if dec, err := EvaluateGuard(ctx, allowRepo, mustJSON(t, GuardInput{
+			Cwd:       allowRepo,
+			ToolName:  "Bash",
+			AgentType: "git-workflow",
+			ToolInput: map[string]any{"command": "git push --m origin"},
+		}), allowOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "force_push" {
+			t.Errorf("R1-6 git push --m = (%+v, %v), want deny/force_push", dec, err)
+		}
+
+		// PRE130-R1-7: Windows NTFS .git aliases blocked (even with allow-once all); non-.git names allowed.
+		for _, ntfsAlias := range []string{
+			".git/config",
+			".git./hooks/pre-commit",
+			".git /hooks/pre-commit",
+			"GIT~1/config",
+			".GIT~1/hooks/pre-push",
+			".git:$DATA",
+			".git.:$DATA",
+		} {
+			if dec, err := EvaluateGuard(ctx, allowRepo, mustJSON(t, GuardInput{
+				Cwd:       allowRepo,
+				ToolName:  "Write",
+				AgentType: "backend",
+				ToolInput: map[string]any{"file_path": ntfsAlias},
+			}), allowOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "git_hook_bypass" {
+				t.Errorf("R1-7 NTFS alias %q = (%+v, %v), want deny/git_hook_bypass", ntfsAlias, dec, err)
+			}
+		}
+		for _, safePath := range []string{
+			".github/workflows/ci.yml",
+			".gitignore",
+			".gitattributes",
+			"src/git~abc/a.go",
+		} {
+			if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				ToolName:  "Write",
+				AgentType: "backend",
+				ToolInput: map[string]any{"file_path": safePath},
+			}), opts); err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("R1-7 non-.git safe path %q = (%+v, %v), want allow", safePath, dec, err)
+			}
+		}
+
+		// Freeze check on nits sync-github --no-write (subagent must still be blocked by active_freeze).
+		if _, err := sweepreceipt.AcquireFreeze(ctx, repo, sweepreceipt.FreezeOptions{
+			Reason:            "R1-2 nits sync-github freeze check",
+			HeadSHA:           strings.Repeat("c", 40),
+			NonExemptTreeHash: strings.Repeat("d", 64),
+			Branch:            "feat/r1-check",
+			HomeDir:           home,
+			Env:               env,
+			Config:            cfg,
+		}); err != nil {
+			t.Fatalf("AcquireFreeze: %v", err)
+		}
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       repo,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": "stewardkit nits sync-github --no-write"},
+		}), opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "active_freeze" {
+			t.Errorf("R1-2 frozen nits sync-github --no-write = (%+v, %v), want deny/active_freeze", dec, err)
+		}
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       repo,
+			ToolName:  "Bash",
+			AgentType: "",
+			ToolInput: map[string]any{"command": "stewardkit nits sync-github --dry-run"},
+		}), opts); err != nil || dec.Decision != GuardDecisionAllow {
+			t.Errorf("R1-2 frozen nits sync-github --dry-run = (%+v, %v), want allow", dec, err)
+		}
+	})
 }
 
 func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
