@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/default-hooks-install-and-init` | — | Completed (Dec 20, 2026, 6:23 PM CST) | Default hook installation on install-global/init (--no-hooks opt-out), Option B non-git silent pass-through and safety-only Global Mode runtime hooks, unborn-HEAD initial-commit hardening, and Windows testutil.LinearBudget scaling cleared Round 2 QUAD-CLEAN ALL 0s on 423750d. |
+| `fix/user-hooks-dotfiles-symlink-parents` | Dec 20, 2026, 7:08 PM CST | Completed (Dec 20, 2026, 7:20 PM CST) | Round 2 TRIPLE-CLEAN ALL 0s (Code 0/0/0/0, Security 0/0/0/0, Refactoring 0/0/0/0, Final Triage 0 kept): preserved dotfiles-symlinked $HOME and $HERMES_HOME parent directories for default --user harness hooks while keeping leaf, broken/cyclic, symlink/.., repo-level, and custom --settings symlinks fail-closed. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -24,6 +24,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `fix/user-hooks-dotfiles-symlink-parents` | Dec 20, 2026, 7:08 PM CST | Dec 20, 2026, 7:20 PM CST | — | Round 2 TRIPLE-CLEAN ALL 0s (Code 0/0/0/0, Security 0/0/0/0, Refactoring 0/0/0/0, Final Triage 0 kept): preserved dotfiles-symlinked $HOME and $HERMES_HOME parent directories for default --user harness hooks while keeping leaf, broken/cyclic, symlink/.., repo-level, and custom --settings symlinks fail-closed. |
 | `feat/default-hooks-install-and-init` | — | Dec 20, 2026, 6:23 PM CST | — | Default hook installation on install-global/init (--no-hooks opt-out), Option B non-git silent pass-through and safety-only Global Mode runtime hooks, unborn-HEAD initial-commit hardening, and Windows testutil.LinearBudget scaling cleared Round 2 QUAD-CLEAN ALL 0s on 423750d. |
 | `feat/wave4c-harness-parity-and-hooks` | — | Dec 20, 2026, 5:20 PM CST | — | Wave 4C (Universal 19-Harness Parity and 13-Harness Native Lifecycle Hooks) cleared Round 3 QUAD-CLEAN ALL 0s across Code, Security, Performance, and Refactoring passes on 5e4a815. |
 | `fix/ci-flakiness-and-test-budgets` | — | Dec 20, 2026, 3:32 PM CST | — | CI flakiness fix (split macOS off -race in ci.yml with uniform explicit Go test timeout across all OS runners, added test-only -race-aware internal/testutil.LinearBudget across linear-time regression tests, deduplicated prescreens/hooks linear-time test helpers, and aligned docs/tests/CHANGELOG) cleared Round 3 frozen 3-pass re-review (Code, Security, Refactoring) + Final Independent Triage with 0 kept findings on fix/ci-flakiness-and-test-budgets @ 2b412c0. |

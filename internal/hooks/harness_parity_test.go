@@ -709,6 +709,298 @@ hooks:
 			t.Error("DryRun(cline) should fail closed on unmanaged Cline script missing sentinel")
 		}
 	})
+
+	t.Run("UserLevelDotfilesSymlinkParentDirPreservedWhileLeafAndBrokenSymlinksRefused", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX dotfiles symlink test")
+		}
+
+		assertFailClosed := func(label string, opts HarnessHookOptions) {
+			t.Helper()
+			dry := opts
+			dry.DryRun = true
+			if _, err := InstallHarnessHooks(ctx, "", dry); err == nil {
+				t.Errorf("%s DryRun expected fail-closed error, got nil", label)
+			}
+			if _, err := InstallHarnessHooks(ctx, "", opts); err == nil {
+				t.Errorf("%s Install expected fail-closed error, got nil", label)
+			}
+			if _, err := CheckHarnessHooks(ctx, "", opts); err == nil {
+				t.Errorf("%s Check expected fail-closed error, got nil", label)
+			}
+		}
+
+		assertLeafSymlinkFailClosed := func(label string, opts HarnessHookOptions, linkPath, targetPath, targetContent string) {
+			t.Helper()
+			writeTestFile(t, targetPath, targetContent, 0o600)
+			_ = os.Remove(linkPath)
+			if err := os.Symlink(targetPath, linkPath); err != nil {
+				t.Fatal(err)
+			}
+			assertFailClosed(label, opts)
+			if got, rerr := os.ReadFile(targetPath); rerr != nil || string(got) != targetContent {
+				t.Errorf("%s target %s was modified: (%q, %v)", label, targetPath, string(got), rerr)
+			}
+		}
+
+		assertDryRunInstallRerunCheck := func(label string, opts HarnessHookOptions, absentBeforePath, expectedAfterPath string, checkMissingBefore bool) {
+			t.Helper()
+			dry := opts
+			dry.DryRun = true
+			if dryRes, err := InstallHarnessHooks(ctx, "", dry); err != nil || !dryRes.OK || dryRes.Action != HarnessActionInstalled {
+				t.Fatalf("%s DryRun = (%+v, %v), want OK/installed", label, dryRes, err)
+			}
+			if _, serr := os.Lstat(absentBeforePath); !os.IsNotExist(serr) {
+				t.Fatalf("%s DryRun unexpectedly created %s (stat err=%v)", label, absentBeforePath, serr)
+			}
+			if checkMissingBefore {
+				if chkBefore, err := CheckHarnessHooks(ctx, "", opts); err != nil || chkBefore.OK || chkBefore.Action != HarnessActionMissing {
+					t.Fatalf("%s Check before install = (%+v, %v), want missing", label, chkBefore, err)
+				}
+				if _, serr := os.Lstat(absentBeforePath); !os.IsNotExist(serr) {
+					t.Fatalf("%s Check unexpectedly created %s (stat err=%v)", label, absentBeforePath, serr)
+				}
+			}
+			if instRes, err := InstallHarnessHooks(ctx, "", opts); err != nil || !instRes.OK || instRes.Action != HarnessActionInstalled {
+				t.Fatalf("%s Install = (%+v, %v), want OK/installed", label, instRes, err)
+			}
+			if _, serr := os.Stat(expectedAfterPath); serr != nil {
+				t.Fatalf("%s expected %s created: %v", label, expectedAfterPath, serr)
+			}
+			if rerunRes, err := InstallHarnessHooks(ctx, "", opts); err != nil || !rerunRes.OK || rerunRes.Action != HarnessActionUpToDate {
+				t.Fatalf("%s rerun = (%+v, %v), want OK/up_to_date", label, rerunRes, err)
+			}
+			if chkRes, err := CheckHarnessHooks(ctx, "", opts); err != nil || !chkRes.OK || chkRes.Action != HarnessActionUpToDate {
+				t.Fatalf("%s Check = (%+v, %v), want OK/up_to_date", label, chkRes, err)
+			}
+		}
+
+		home := t.TempDir()
+		extVol := t.TempDir()
+		dotfiles := t.TempDir()
+		env := map[string]string{"HOME": home, "USERPROFILE": home}
+
+		// Positive 1: antigravity ~/.gemini -> <extVol>/.gemini with missing config/ subdir.
+		extGemini := filepath.Join(extVol, ".gemini")
+		if err := os.MkdirAll(extGemini, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(extGemini, filepath.Join(home, ".gemini")); err != nil {
+			t.Fatal(err)
+		}
+		agOpts := HarnessHookOptions{Harness: "antigravity", UserLevel: true, HomeDir: home, Env: env}
+		assertDryRunInstallRerunCheck(
+			"antigravity dotfiles",
+			agOpts,
+			filepath.Join(extGemini, "config"),
+			filepath.Join(extGemini, "config", "hooks.json"),
+			false,
+		)
+
+		// Positive 2: claude ~/.claude -> <dotfiles>/claude, hermes ~/.hermes -> <dotfiles>/hermes,
+		// cline ~/Documents/Cline/Hooks -> <dotfiles>/cline-hooks.
+		for _, tc := range []struct {
+			harness   string
+			targetDir string
+			linkPath  string
+		}{
+			{"claude", filepath.Join(dotfiles, "claude"), filepath.Join(home, ".claude")},
+			{"hermes", filepath.Join(dotfiles, "hermes"), filepath.Join(home, ".hermes")},
+			{"cline", filepath.Join(dotfiles, "cline-hooks"), filepath.Join(home, "Documents", "Cline", "Hooks")},
+		} {
+			if err := os.MkdirAll(tc.targetDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(tc.linkPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(tc.targetDir, tc.linkPath); err != nil {
+				t.Fatal(err)
+			}
+			uOpts := HarnessHookOptions{Harness: tc.harness, UserLevel: true, HomeDir: home, Env: env}
+			if inst, err := InstallHarnessHooks(ctx, "", uOpts); err != nil || !inst.OK || inst.Action != HarnessActionInstalled {
+				t.Fatalf("%s dotfiles Install = (%+v, %v), want OK/installed", tc.harness, inst, err)
+			}
+			if chk, err := CheckHarnessHooks(ctx, "", uOpts); err != nil || !chk.OK || chk.Action != HarnessActionUpToDate {
+				t.Fatalf("%s dotfiles Check = (%+v, %v), want OK/up_to_date", tc.harness, chk, err)
+			}
+		}
+
+		// Negative 1-2: leaf file/script symlinks inside resolved dotfiles dirs must fail closed without touching targets.
+		outside := t.TempDir()
+		assertLeafSymlinkFailClosed(
+			"antigravity leaf symlink",
+			agOpts,
+			filepath.Join(extGemini, "config", "hooks.json"),
+			filepath.Join(outside, "evil.json"),
+			`{"untouched":true}`,
+		)
+		assertLeafSymlinkFailClosed(
+			"cline leaf script symlink",
+			HarnessHookOptions{Harness: "cline", UserLevel: true, HomeDir: home, Env: env},
+			filepath.Join(dotfiles, "cline-hooks", "PreToolUse"),
+			filepath.Join(outside, "evil.sh"),
+			"#!/usr/bin/env bash\necho untouched\n",
+		)
+
+		// Negative 3-6: broken symlink, cyclic symlink, regular-file symlink target, and blocking regular file parent.
+		negHome := t.TempDir()
+		negEnv := map[string]string{"HOME": negHome, "USERPROFILE": negHome}
+		regTarget := filepath.Join(outside, "regular-file")
+		writeTestFile(t, regTarget, "not a dir", 0o600)
+		for _, link := range []struct{ target, path string }{
+			{filepath.Join(outside, "nonexistent"), filepath.Join(negHome, ".gemini")},
+			{filepath.Join(negHome, ".claude"), filepath.Join(negHome, ".claude")},
+			{regTarget, filepath.Join(negHome, ".hermes")},
+		} {
+			if err := os.Symlink(link.target, link.path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeTestFile(t, filepath.Join(negHome, ".codex"), "blocking file", 0o600)
+		for _, h := range []string{"antigravity", "claude", "hermes", "codex"} {
+			assertFailClosed("negative parent ("+h+")", HarnessHookOptions{Harness: h, UserLevel: true, HomeDir: negHome, Env: negEnv})
+		}
+
+		// DS-R1-1: HERMES_HOME dotfiles symlink parity (direct symlink + symlinked ancestor with missing child + fail-closed cases).
+		hHome := t.TempDir()
+		hExtVol := t.TempDir()
+		hExtHermes := filepath.Join(hExtVol, "hermes")
+		if err := os.MkdirAll(hExtHermes, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(hExtHermes, filepath.Join(hHome, ".hermes")); err != nil {
+			t.Fatal(err)
+		}
+		directHermesOpts := HarnessHookOptions{
+			Harness:   "hermes",
+			UserLevel: true,
+			HomeDir:   hHome,
+			Env:       map[string]string{"HOME": hHome, "USERPROFILE": hHome, "HERMES_HOME": filepath.Join(hHome, ".hermes")},
+		}
+		assertDryRunInstallRerunCheck(
+			"DS-R1-1 direct HERMES_HOME",
+			directHermesOpts,
+			filepath.Join(hExtHermes, "config.yaml"),
+			filepath.Join(hExtHermes, "config.yaml"),
+			false,
+		)
+
+		hExtConfig := filepath.Join(hExtVol, ".config")
+		if err := os.MkdirAll(hExtConfig, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(hExtConfig, filepath.Join(hHome, ".config")); err != nil {
+			t.Fatal(err)
+		}
+		nestedHermesOpts := HarnessHookOptions{
+			Harness:   "hermes",
+			UserLevel: true,
+			HomeDir:   hHome,
+			Env:       map[string]string{"HOME": hHome, "USERPROFILE": hHome, "HERMES_HOME": filepath.Join(hHome, ".config", "hermes")},
+		}
+		assertDryRunInstallRerunCheck(
+			"DS-R1-1 ancestor HERMES_HOME",
+			nestedHermesOpts,
+			filepath.Join(hExtConfig, "hermes"),
+			filepath.Join(hExtConfig, "hermes", "config.yaml"),
+			true,
+		)
+
+		otherYAML := filepath.Join(hExtVol, "other.yaml")
+		assertLeafSymlinkFailClosed(
+			"DS-R1-1 HERMES_HOME leaf config.yaml symlink",
+			directHermesOpts,
+			filepath.Join(hExtHermes, "config.yaml"),
+			otherYAML,
+			"untouched: true\n",
+		)
+
+		brokenHermesLink := filepath.Join(hHome, "broken-hermes")
+		cyclicHermesLink := filepath.Join(hHome, "cyclic-hermes")
+		regHermesLink := filepath.Join(hHome, "reg-hermes")
+		for _, link := range []struct{ target, path string }{
+			{filepath.Join(hExtVol, "nonexistent"), brokenHermesLink},
+			{cyclicHermesLink, cyclicHermesLink},
+			{otherYAML, regHermesLink},
+		} {
+			if err := os.Symlink(link.target, link.path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, badCase := range []struct{ name, path string }{
+			{"broken_symlink", brokenHermesLink},
+			{"missing_child_under_broken_symlink", filepath.Join(brokenHermesLink, "sub")},
+			{"cyclic_symlink", cyclicHermesLink},
+			{"regular_file_target", regHermesLink},
+			{"symlink_dotdot_traversal", hHome + "/.hermes/../escaped"},
+		} {
+			assertFailClosed(
+				"DS-R1-1 HERMES_HOME "+badCase.name,
+				HarnessHookOptions{
+					Harness:   "hermes",
+					UserLevel: true,
+					HomeDir:   hHome,
+					Env:       map[string]string{"HOME": hHome, "USERPROFILE": hHome, "HERMES_HOME": badCase.path},
+				},
+			)
+		}
+
+		// Security boundary: UserLevel=true + explicit SettingsPath traversing a dotfiles-symlinked parent STILL fails closed.
+		customHome := t.TempDir()
+		customExtGemini := filepath.Join(t.TempDir(), ".gemini")
+		if err := os.MkdirAll(filepath.Join(customExtGemini, "config"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(customExtGemini, filepath.Join(customHome, ".gemini")); err != nil {
+			t.Fatal(err)
+		}
+		customEnv := map[string]string{"HOME": customHome, "USERPROFILE": customHome}
+		for _, settingsPath := range []string{
+			"~/.gemini/config/hooks.json",
+			filepath.Join(customHome, ".gemini", "config", "hooks.json"),
+		} {
+			assertFailClosed(
+				"explicit SettingsPath ("+settingsPath+") with UserLevel=true",
+				HarnessHookOptions{
+					Harness:      "antigravity",
+					UserLevel:    true,
+					SettingsPath: settingsPath,
+					HomeDir:      customHome,
+					Env:          customEnv,
+				},
+			)
+		}
+
+		// Coverage: nested multi-segment dotfiles symlinks (~/.gemini -> <ext1>/.gemini and <ext1>/.gemini/config -> <ext2>/antigravity-config).
+		multiHome := t.TempDir()
+		multiExt1 := filepath.Join(t.TempDir(), ".gemini")
+		multiExt2 := filepath.Join(t.TempDir(), "antigravity-config")
+		for _, dir := range []string{multiExt1, multiExt2} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(multiExt1, filepath.Join(multiHome, ".gemini")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(multiExt2, filepath.Join(multiExt1, "config")); err != nil {
+			t.Fatal(err)
+		}
+		assertDryRunInstallRerunCheck(
+			"nested multi-segment dotfiles",
+			HarnessHookOptions{
+				Harness:   "antigravity",
+				UserLevel: true,
+				HomeDir:   multiHome,
+				Env:       map[string]string{"HOME": multiHome, "USERPROFILE": multiHome},
+			},
+			filepath.Join(multiExt2, "hooks.json"),
+			filepath.Join(multiExt2, "hooks.json"),
+			false,
+		)
+	})
 }
 
 func TestHarnessWireFormatsGuardAndCompactReminderParity(t *testing.T) {

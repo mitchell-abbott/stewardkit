@@ -346,7 +346,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 ### internal/hooks/harness_parity_test.go
 
-- `TestHarnessHookRegistryAndInstallCheckAll19Harnesses`: Verifies canonical hook-registry ordering, idempotent repo-level and user-level installation, drift checking, surgical comment-preserving Hermes YAML merging, Cline managed-script validation, fail-closed rejection with rationales for non-applicable harnesses, and symlink refusal across JSON, YAML, and script targets.
+- `TestHarnessHookRegistryAndInstallCheckAll19Harnesses`: Verifies canonical hook-registry ordering, idempotent repo-level and user-level installation, drift checking, surgical comment-preserving Hermes YAML merging, Cline managed-script validation, fail-closed rejection with rationales for non-applicable harnesses, dotfiles-symlinked user-level parent preservation (including `$HERMES_HOME`), and symlink refusal across JSON, YAML, and script targets.
 - `TestHarnessWireFormatsGuardAndCompactReminderParity`: Verifies wire-format validation, stdin payload auto-detection and normalization, `PreToolUse`, `PostToolUse`, and `Stop` guard evaluation, and wire-formatted guard and compaction-reminder output across every supported lifecycle-hook harness format.
 
 ### internal/hooks/hooks_test.go
