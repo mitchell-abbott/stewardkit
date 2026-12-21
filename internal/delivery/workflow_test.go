@@ -1153,6 +1153,39 @@ func TestRunDeliverWorkflow(t *testing.T) {
 			}
 		}
 
+		// PRE130-SEC-13: open PR omitting or emptying baseRefName MUST fail closed on deliver update.
+		for _, emptyBaseCase := range []struct {
+			name    string
+			payload map[string]any
+		}{
+			{
+				name: "omitted",
+				payload: map[string]any{
+					"number": 99, "state": "OPEN", "headRefOid": headSHA,
+					"url": "https://github.com/org/repo/pull/99",
+				},
+			},
+			{
+				name: "empty",
+				payload: map[string]any{
+					"number": 99, "state": "OPEN", "baseRefName": "   ", "headRefOid": headSHA,
+					"url": "https://github.com/org/repo/pull/99",
+				},
+			},
+		} {
+			missingBaseRunner := func(_ context.Context, cmd []string, _ string) (*GhResult, error) {
+				if len(cmd) >= 3 && cmd[1] == "pr" && cmd[2] == "view" {
+					raw, _ := json.Marshal(emptyBaseCase.payload)
+					return &GhResult{ExitCode: 0, Stdout: string(raw)}, nil
+				}
+				return &GhResult{ExitCode: 1, Stderr: "unexpected gh command"}, nil
+			}
+			_, emptyBaseErr := RunDeliver(ctx, repo, DeliverOptions{HomeDir: home, DiskUsageFn: ampleDisk, GhRunner: missingBaseRunner})
+			if emptyBaseErr == nil || !strings.Contains(emptyBaseErr.Error(), "baseRefName") {
+				t.Errorf("open PR with %s baseRefName err = %v, want error mentioning baseRefName", emptyBaseCase.name, emptyBaseErr)
+			}
+		}
+
 		// 5. Updating an existing open PR invokes gh pr edit with --title, --body-file (TOCTOU-isolated temp snapshot), and --add-label "good first issue".
 		bodyPath := filepath.Join(t.TempDir(), "pr-body.txt")
 		writeTestFile(t, bodyPath, "ORIGINAL_VALIDATED_BODY\n")

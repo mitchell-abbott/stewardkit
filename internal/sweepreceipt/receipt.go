@@ -212,7 +212,7 @@ func RecordPendingReceipt(
 		if orchMode != "" {
 			rec.OrchestrationMode = orchMode
 		}
-		rec.RequiredReviewPasses = cleanRequired
+		rec.RequiredReviewPasses = unionRequiredPasses(existing.RequiredReviewPasses, cleanRequired)
 		if rec.Stamps == nil {
 			rec.Stamps = []PassStamp{}
 		}
@@ -306,14 +306,24 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 		}
 	}
 
+	var stagedTreeHash string
+	if opts.PreCommit && pass == PassFixVerify {
+		sh, _, serr := ComputeStagedNonExemptTreeHash(ctx, storeRepo, cfg)
+		if serr != nil {
+			return nil, serr
+		}
+		stagedTreeHash = sh
+	}
+
 	newStamp := PassStamp{
-		Pass:          pass,
-		AgentID:       strings.TrimSpace(opts.AgentID),
-		LoadedSkill:   strings.TrimSpace(opts.LoadedSkill),
-		Findings:      opts.Findings,
-		SeverityTally: tally,
-		PreCommit:     opts.PreCommit,
-		StampedAt:     nowStr,
+		Pass:           pass,
+		AgentID:        strings.TrimSpace(opts.AgentID),
+		LoadedSkill:    strings.TrimSpace(opts.LoadedSkill),
+		Findings:       opts.Findings,
+		SeverityTally:  tally,
+		PreCommit:      opts.PreCommit,
+		StagedTreeHash: stagedTreeHash,
+		StampedAt:      nowStr,
 	}
 
 	replaced := false
@@ -480,6 +490,12 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 		}
 		if strings.ToLower(strings.TrimSpace(cfg.Profile)) != "light" && !slices.Contains(required, PassTriage) {
 			issues = append(issues, "sweep receipt is missing required 'triage' pass for non-light profile; re-run 'stewardkit sweep-prep'")
+		}
+		if cfg.Bar.EffectiveSecurityAuditMode() == "always" && !slices.Contains(required, PassSecurityAudit) {
+			issues = append(issues, "sweep receipt is missing required 'security-audit' pass for bar.security_audit_mode=always; re-run 'stewardkit sweep-prep'")
+		}
+		if cfg.Bar.EffectivePerformanceAuditMode() == "always" && !slices.Contains(required, PassPerformanceAudit) {
+			issues = append(issues, "sweep receipt is missing required 'performance-audit' pass for bar.performance_audit_mode=always; re-run 'stewardkit sweep-prep'")
 		}
 	}
 
@@ -685,5 +701,57 @@ func VerifyPreCommitFixVerify(ctx context.Context, repoRoot string, opts VerifyO
 		), nil
 	}
 
+	var liveStagedHash string
+	if opts.PreResolvedGit != nil {
+		gitToplevel, repoSubpath, _, _, _, caseInsensitive, verr := validatePreResolvedGit(opts.PreResolvedGit, opts.BaseRef)
+		if verr != nil {
+			return false, "", verr
+		}
+		if cfg.Mode == config.ModeGlobal {
+			repoSubpath = ""
+		}
+		liveStagedHash, _, err = computeStagedNonExemptTreeHashFromGit(ctx, gitToplevel, repoSubpath, caseInsensitive, cfg)
+	} else {
+		liveStagedHash, _, err = ComputeStagedNonExemptTreeHash(ctx, storeRepo, cfg)
+	}
+	if err != nil {
+		return false, "", err
+	}
+	stampedHash := strings.TrimSpace(latestStamp.StagedTreeHash)
+	if !sha256HexRE.MatchString(stampedHash) {
+		return false, fmt.Sprintf(
+			"pre-commit fix-verify stamp (%s) is missing or has an invalid staged_tree_hash; re-run 'stewardkit sweep-stamp --pass fix-verify --pre-commit'",
+			treeHash[:12],
+		), nil
+	}
+	if stampedHash != liveStagedHash {
+		return false, fmt.Sprintf(
+			"staged changes (%s) no longer match pre-commit fix-verify stamp (%s); re-verify fixes and re-run 'stewardkit sweep-stamp --pass fix-verify --pre-commit'",
+			liveStagedHash[:12],
+			stampedHash[:12],
+		), nil
+	}
+
 	return true, fmt.Sprintf("verified pre-commit fix-verify stamp (%s)", treeHash[:12]), nil
+}
+
+func unionRequiredPasses(existing, incoming []string) []string {
+	seen := make(map[string]bool, len(existing)+len(incoming))
+	for _, p := range existing {
+		if validPasses[p] && p != PassFixVerify {
+			seen[p] = true
+		}
+	}
+	for _, p := range incoming {
+		if validPasses[p] && p != PassFixVerify {
+			seen[p] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for _, p := range canonicalPassOrder {
+		if seen[p] {
+			out = append(out, p)
+		}
+	}
+	return out
 }

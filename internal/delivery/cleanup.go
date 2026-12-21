@@ -285,14 +285,83 @@ func unsafeExactScratchRoots() map[string]bool {
 	return resolved
 }
 
-func isUnsafeScratchRoot(resolvedScratch, home, root string) bool {
+func resolveAmbientHomeBestEffort() string {
+	rawHome, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(rawHome) == "" {
+		return ""
+	}
+	resolved, err := fsutil.ResolvePathStrictCycles(rawHome)
+	if err != nil {
+		return ""
+	}
+	return resolved
+}
+
+func expandScratchPath(rawScratchArg, effectiveHome string, hasExplicitHome bool) (string, error) {
+	if hasExplicitHome {
+		if rawScratchArg == "~" {
+			return effectiveHome, nil
+		}
+		if strings.HasPrefix(rawScratchArg, "~/") || strings.HasPrefix(rawScratchArg, `~\`) {
+			return fsutil.JoinPreservingRaw(effectiveHome, rawScratchArg[2:]), nil
+		}
+		return rawScratchArg, nil
+	}
+	return config.ExpandUser(rawScratchArg)
+}
+
+func isUnsafeScratchRoot(resolvedScratch, home, ambientHome, root string) bool {
 	if filepath.Dir(resolvedScratch) == resolvedScratch {
 		return true
 	}
 	if fsutil.IsWithinRoot(resolvedScratch, home) || fsutil.IsWithinRoot(resolvedScratch, root) {
 		return true
 	}
+	if ambientHome != "" && fsutil.IsWithinRoot(resolvedScratch, ambientHome) {
+		return true
+	}
 	return unsafeExactScratchRoots()[normPathForCompare(resolvedScratch)]
+}
+
+func resolveValidatedScratchDir(rawScratchArg, home, ambientHome, root string, hasExplicitHome bool) (string, error) {
+	if strings.TrimSpace(rawScratchArg) == "" {
+		return "", &DeliveryError{Msg: "scratch directory path must be non-empty"}
+	}
+	rawScratch, expErr := expandScratchPath(rawScratchArg, home, hasExplicitHome)
+	if expErr != nil {
+		return "", &DeliveryError{
+			Msg: fmt.Sprintf("unable to resolve scratch directory %s: %v", prescreens.RedactSecretsInText(rawScratchArg), expErr),
+			Err: expErr,
+		}
+	}
+	if hasRawDotDotSegment(rawScratch) {
+		return "", &DeliveryError{
+			Msg: fmt.Sprintf("refusing to clean scratch directory with parent traversal '..': %s", prescreens.RedactSecretsInText(rawScratch)),
+		}
+	}
+	validatedScratch, valErr := fsutil.ValidateDirPathNoSymlinkLeaf(rawScratch)
+	if valErr != nil {
+		if errors.Is(valErr, fsutil.ErrSymlinkOrJunction) {
+			return "", &DeliveryError{
+				Msg: fmt.Sprintf("refusing to clean symlink or junction scratch directory: %s", prescreens.RedactSecretsInText(rawScratch)),
+				Err: valErr,
+			}
+		}
+		return "", &DeliveryError{
+			Msg: fmt.Sprintf("unable to inspect scratch directory %s: %v", prescreens.RedactSecretsInText(rawScratch), valErr),
+			Err: valErr,
+		}
+	}
+	rs, rerr := resolveExistingDeliveryDir(validatedScratch, rawScratch, "scratch", "inspect")
+	if rerr != nil {
+		return "", rerr
+	}
+	if isUnsafeScratchRoot(rs, home, ambientHome, root) {
+		return "", &DeliveryError{
+			Msg: fmt.Sprintf("refusing to clean unsafe scratch root: %s", prescreens.RedactSecretsInText(rs)),
+		}
+	}
+	return rs, nil
 }
 
 type pendingSubdir struct {
@@ -656,7 +725,9 @@ func RunCleanup(ctx context.Context, repoRoot string, opts CleanupOptions) (*Cle
 		}
 	}
 
+	ambientHome := resolveAmbientHomeBestEffort()
 	home := resolvedHome
+	hasExplicitHome := strings.TrimSpace(opts.HomeDir) != ""
 	if home == "" {
 		rawHome, herr := os.UserHomeDir()
 		if herr != nil {
@@ -676,42 +747,9 @@ func RunCleanup(ctx context.Context, repoRoot string, opts CleanupOptions) (*Cle
 
 	var resolvedScratch *string
 	if opts.ScratchDir != nil {
-		rawScratchArg := *opts.ScratchDir
-		if strings.TrimSpace(rawScratchArg) == "" {
-			return nil, &DeliveryError{Msg: "scratch directory path must be non-empty"}
-		}
-		rawScratch, expErr := config.ExpandUser(rawScratchArg)
-		if expErr != nil {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("unable to resolve scratch directory %s: %v", rawScratchArg, expErr),
-				Err: expErr,
-			}
-		}
-		if hasRawDotDotSegment(rawScratch) {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("refusing to clean scratch directory with parent traversal '..': %s", rawScratch),
-			}
-		}
-		isLink, linkErr := fsutil.IsSymlinkOrJunction(rawScratch)
-		if linkErr != nil {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("unable to inspect scratch directory %s: %v", rawScratch, linkErr),
-				Err: linkErr,
-			}
-		}
-		if isLink {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("refusing to clean symlink or junction scratch directory: %s", rawScratch),
-			}
-		}
-		rs, rerr := resolveExistingDeliveryDir(rawScratch, rawScratch, "scratch", "inspect")
-		if rerr != nil {
-			return nil, rerr
-		}
-		if isUnsafeScratchRoot(rs, home, root) {
-			return nil, &DeliveryError{
-				Msg: fmt.Sprintf("refusing to clean unsafe scratch root: %s", rs),
-			}
+		rs, serr := resolveValidatedScratchDir(*opts.ScratchDir, home, ambientHome, root, hasExplicitHome)
+		if serr != nil {
+			return nil, serr
 		}
 		resolvedScratch = &rs
 	}

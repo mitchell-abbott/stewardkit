@@ -757,8 +757,8 @@ func TestSweepReceiptFreezeAndAllowOnceLifecycle(t *testing.T) {
 			HeadSHA:           headSHA,
 			NonExemptTreeHash: treeHash,
 			Stamps: []PassStamp{
-				{Pass: PassFixVerify, AgentID: "triager-1", Findings: 3, PreCommit: true},
-				{Pass: PassFixVerify, AgentID: "triager-2", Findings: 0, SeverityTally: "0/0/0/0", PreCommit: true},
+				{Pass: PassFixVerify, AgentID: "triager-1", Findings: 3, PreCommit: true, StagedTreeHash: emptySHA256Hex},
+				{Pass: PassFixVerify, AgentID: "triager-2", Findings: 0, SeverityTally: "0/0/0/0", PreCommit: true, StagedTreeHash: emptySHA256Hex},
 			},
 		})
 		verified, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
@@ -773,7 +773,7 @@ func TestSweepReceiptFreezeAndAllowOnceLifecycle(t *testing.T) {
 			HeadSHA:           headSHA,
 			NonExemptTreeHash: treeHash,
 			Stamps: []PassStamp{
-				{Pass: PassFixVerify, AgentID: "   ", Findings: 0, PreCommit: true},
+				{Pass: PassFixVerify, AgentID: "   ", Findings: 0, PreCommit: true, StagedTreeHash: emptySHA256Hex},
 			},
 		})
 		verified, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})

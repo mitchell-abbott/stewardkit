@@ -983,7 +983,14 @@ func checkPRCIChecks(
 
 	prLabel := fmt.Sprintf("PR #%d", *prNumber)
 
-	if prState != nil && strings.ToUpper(*prState) != "OPEN" {
+	if prState == nil || *prState == "" {
+		return checks.CheckResult{
+			Name:   "ci_checks",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("%s returned missing/empty state payload", prLabel),
+		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
+	}
+	if strings.ToUpper(*prState) != "OPEN" {
 		return checks.CheckResult{
 			Name:   "ci_checks",
 			Status: checks.StatusFail,
@@ -1003,14 +1010,14 @@ func checkPRCIChecks(
 		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 	}
 
-	if _, hasHeadOID := payload["headRefOid"]; hasHeadOID && prHeadRefOid == nil {
+	if prHeadRefOid == nil || *prHeadRefOid == "" {
 		return checks.CheckResult{
 			Name:   "ci_checks",
 			Status: checks.StatusFail,
-			Detail: fmt.Sprintf("%s returned malformed/empty headRefOid payload", prLabel),
+			Detail: fmt.Sprintf("%s returned missing/empty headRefOid payload", prLabel),
 		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 	}
-	if prHeadRefOid != nil && *prHeadRefOid != "" && !strings.EqualFold(*prHeadRefOid, localHeadSHA) {
+	if !strings.EqualFold(*prHeadRefOid, localHeadSHA) {
 		safePROID := compactErrorText(shortOID(*prHeadRefOid), 64)
 		safeHeadOID := shortOID(localHeadSHA)
 		return checks.CheckResult{
@@ -1076,7 +1083,14 @@ func checkPRCIChecks(
 			Detail: fmt.Sprintf("%s has no CI/status checks reported yet \u2014 wait for required checks or pass --skip-ci", prLabel),
 		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
 	}
-	if prBaseRef != nil && *prBaseRef != "" && !branchNamesEqual(*prBaseRef, resolvedBase, caseInsensitive) {
+	if prBaseRef == nil || *prBaseRef == "" {
+		return checks.CheckResult{
+			Name:   "ci_checks",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("%s returned missing/empty baseRefName payload", prLabel),
+		}, prNumber, prState, prBaseRef, prHeadRefOid, prMergeState
+	}
+	if !branchNamesEqual(*prBaseRef, resolvedBase, caseInsensitive) {
 		return checks.CheckResult{
 			Name:   "ci_checks",
 			Status: checks.StatusFail,

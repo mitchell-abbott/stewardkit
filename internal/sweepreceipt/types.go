@@ -88,13 +88,14 @@ func wrapReceiptError(err error, format string, args ...any) error {
 
 // PassStamp records a single completed review, audit, triage, or fix-verify pass.
 type PassStamp struct {
-	Pass          string `json:"pass"`
-	AgentID       string `json:"agent_id"`
-	LoadedSkill   string `json:"loaded_skill"`
-	Findings      int    `json:"findings"`
-	SeverityTally string `json:"severity_tally,omitempty"`
-	PreCommit     bool   `json:"pre_commit,omitempty"`
-	StampedAt     string `json:"stamped_at"`
+	Pass           string `json:"pass"`
+	AgentID        string `json:"agent_id"`
+	LoadedSkill    string `json:"loaded_skill"`
+	Findings       int    `json:"findings"`
+	SeverityTally  string `json:"severity_tally,omitempty"`
+	PreCommit      bool   `json:"pre_commit,omitempty"`
+	StagedTreeHash string `json:"staged_tree_hash,omitempty"`
+	StampedAt      string `json:"stamped_at"`
 }
 
 // RedactedCopy returns a non-mutating copy of PassStamp with defense-in-depth
@@ -104,13 +105,14 @@ func (s *PassStamp) RedactedCopy() PassStamp {
 		return PassStamp{}
 	}
 	return PassStamp{
-		Pass:          prescreens.RedactSecretsInText(s.Pass),
-		AgentID:       prescreens.RedactSecretsInText(s.AgentID),
-		LoadedSkill:   prescreens.RedactSecretsInText(s.LoadedSkill),
-		Findings:      s.Findings,
-		SeverityTally: prescreens.RedactSecretsInText(s.SeverityTally),
-		PreCommit:     s.PreCommit,
-		StampedAt:     prescreens.RedactSecretsInText(s.StampedAt),
+		Pass:           prescreens.RedactSecretsInText(s.Pass),
+		AgentID:        prescreens.RedactSecretsInText(s.AgentID),
+		LoadedSkill:    prescreens.RedactSecretsInText(s.LoadedSkill),
+		Findings:       s.Findings,
+		SeverityTally:  prescreens.RedactSecretsInText(s.SeverityTally),
+		PreCommit:      s.PreCommit,
+		StagedTreeHash: prescreens.RedactSecretsInText(s.StagedTreeHash),
+		StampedAt:      prescreens.RedactSecretsInText(s.StampedAt),
 	}
 }
 

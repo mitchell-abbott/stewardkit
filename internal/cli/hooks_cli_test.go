@@ -260,6 +260,35 @@ func TestHooksGitInstallStatusRunAndUninstallCLI(t *testing.T) {
 			t.Fatalf("expected un-swept on-delivery pre-push to block (exit 1), got code=%d out=%s", code, out)
 		}
 
+		// 4b. PRE130-SEC-1: `--` separator prevents flag-like remote names (--help, --home=...)
+		// from hijacking Cobra flag parsing in `hooks run pre-push -- "$@"`!
+		exclHome := t.TempDir()
+		writeExcludedUserConfig(t, exclHome, repo)
+		for _, remoteArg := range []string{"--help", "--home=" + exclHome} {
+			// Un-swept push still blocked by sweep_receipt.
+			code, out, _ = runCLIWithStdin(t, pushStdin, "hooks", "run", "pre-push", "--repo", repo, "--home", home, "--json", "--", remoteArg, "https://example.invalid/repo.git")
+			if code != 1 || !strings.Contains(out, `"sweep_receipt"`) || !strings.Contains(out, `"blocked": true`) {
+				t.Fatalf("pre-push with remote %q expected sweep_receipt block (exit 1), got code=%d out=%s", remoteArg, code, out)
+			}
+			// Default-branch push still blocked by default_branch_push.
+			mainPush := fmt.Sprintf("refs/heads/main %s refs/heads/main %s\n", headSHA, zeroOID)
+			code, out, _ = runCLIWithStdin(t, mainPush, "hooks", "run", "pre-push", "--repo", repo, "--home", home, "--json", "--", remoteArg, "https://example.invalid/repo.git")
+			if code != 1 || !strings.Contains(out, `"default_branch_push"`) || !strings.Contains(out, `"blocked": true`) {
+				t.Fatalf("pre-push default branch with remote %q expected default_branch_push block, got code=%d out=%s", remoteArg, code, out)
+			}
+			// Non-fast-forward force push still blocked by no_force_push (use base commit OID as remote).
+			baseRes, baseErr := gitutil.RunGit(context.Background(), repo, "rev-parse", "main")
+			if baseErr != nil || baseRes.ExitCode != 0 {
+				t.Fatalf("rev-parse main failed: %v %s", baseErr, baseRes.Stderr)
+			}
+			baseSHA := strings.TrimSpace(baseRes.Stdout)
+			forcePush := fmt.Sprintf("refs/heads/feat/hooks-run-cli %s refs/heads/feat/hooks-run-cli %s\n", baseSHA, headSHA)
+			code, out, _ = runCLIWithStdin(t, forcePush, "hooks", "run", "pre-push", "--repo", repo, "--home", home, "--json", "--", remoteArg, "https://example.invalid/repo.git")
+			if code != 1 || !strings.Contains(out, `"no_force_push"`) || !strings.Contains(out, `"blocked": true`) {
+				t.Fatalf("pre-push force push with remote %q expected no_force_push block, got code=%d out=%s", remoteArg, code, out)
+			}
+		}
+
 		// 5. After sweep-prep + stamping required passes, pre-push passes!
 		code, spOut, spErr := runCLI(t, nil, "sweep-prep", repo, "--home", home, "--no-skills", "--json")
 		if code != 0 {

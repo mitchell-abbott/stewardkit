@@ -1621,6 +1621,162 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 			t.Fatalf("Project Mode ServiceA receipt unexpectedly invalidated by root-only edit: %+v", svcVer)
 		}
 	})
+
+	t.Run("PRE130_SEC7_MonotonicRequiredPassesAndAlwaysAuditVerify", func(t *testing.T) {
+		repo, home, cfg := initTestRepo(t, "strict", "subagents")
+		writeTestFile(t, filepath.Join(repo, "src", "app.go"), "package app\n\nfunc Sec7() int { return 1 }\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "sec7 change")
+		headSHA := runGit(t, repo, "rev-parse", "HEAD")
+		treeHash, _, err := ComputeNonExemptTreeHash(ctx, repo, "main", headSHA, cfg)
+		if err != nil {
+			t.Fatalf("ComputeNonExemptTreeHash: %v", err)
+		}
+
+		// First sweep-prep records security-audit + code-review + triage.
+		if _, err := RecordPendingReceipt(repo, "main", headSHA, treeHash, false, []string{PassCodeReview, PassSecurityAudit, PassTriage}, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
+			t.Fatalf("RecordPendingReceipt(first): %v", err)
+		}
+		// Second sweep-prep for the SAME treeHash omitting security-audit MUST NOT downgrade it;
+		// adding performance-audit unions cleanly in canonical pass order.
+		if _, err := RecordPendingReceipt(repo, "main", headSHA, treeHash, false, []string{PassCodeReview, PassPerformanceAudit, PassTriage}, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
+			t.Fatalf("RecordPendingReceipt(second): %v", err)
+		}
+		verUnion, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil {
+			t.Fatalf("VerifyReceipt(union): %v", err)
+		}
+		wantUnion := []string{PassCodeReview, PassSecurityAudit, PassPerformanceAudit, PassTriage}
+		if !slices.Equal(verUnion.RequiredReviewPasses, wantUnion) {
+			t.Errorf("RequiredReviewPasses after monotonic union = %v, want %v", verUnion.RequiredReviewPasses, wantUnion)
+		}
+
+		// Defense-in-depth VerifyReceipt: bar.security_audit_mode="always" / performance_audit_mode="always"
+		// fail closed if the receipt is missing those passes even when code-review + triage are stamped clean.
+		repoAlways, homeAlways, cfgAlways := initTestRepo(t, "strict", "single-agent")
+		writeTestFile(t, filepath.Join(repoAlways, "src", "always.go"), "package app\n\nfunc Always() int { return 2 }\n")
+		runGit(t, repoAlways, "add", ".")
+		runGit(t, repoAlways, "commit", "-m", "always change")
+		headAlways := runGit(t, repoAlways, "rev-parse", "HEAD")
+		hashAlways, _, err := ComputeNonExemptTreeHash(ctx, repoAlways, "main", headAlways, cfgAlways)
+		if err != nil {
+			t.Fatalf("ComputeNonExemptTreeHash(always): %v", err)
+		}
+		if _, err := RecordPendingReceipt(repoAlways, "main", headAlways, hashAlways, false, []string{PassCodeReview, PassTriage}, cfgAlways, config.ResolveOptions{HomeDir: homeAlways}); err != nil {
+			t.Fatalf("RecordPendingReceipt(always): %v", err)
+		}
+		for _, p := range []string{PassCodeReview, PassTriage} {
+			if _, err := StampPass(ctx, repoAlways, StampOptions{BaseRef: "main", Pass: p, HomeDir: homeAlways, Config: cfgAlways}); err != nil {
+				t.Fatalf("StampPass(%s): %v", p, err)
+			}
+		}
+
+		secAlwaysCfg := *cfgAlways
+		secAlwaysCfg.Bar.SecurityAuditMode = "always"
+		verSecAlways, err := VerifyReceipt(ctx, repoAlways, VerifyOptions{BaseRef: "main", HomeDir: homeAlways, Config: &secAlwaysCfg})
+		if err != nil || verSecAlways.OK || !strings.Contains(strings.Join(verSecAlways.Issues, "; "), PassSecurityAudit) {
+			t.Errorf("VerifyReceipt(security_audit_mode=always missing pass) = (%+v, %v), want OK=false mentioning security-audit", verSecAlways, err)
+		}
+
+		perfAlwaysCfg := *cfgAlways
+		perfAlwaysCfg.Bar.PerformanceAuditMode = "always"
+		verPerfAlways, err := VerifyReceipt(ctx, repoAlways, VerifyOptions{BaseRef: "main", HomeDir: homeAlways, Config: &perfAlwaysCfg})
+		if err != nil || verPerfAlways.OK || !strings.Contains(strings.Join(verPerfAlways.Issues, "; "), PassPerformanceAudit) {
+			t.Errorf("VerifyReceipt(performance_audit_mode=always missing pass) = (%+v, %v), want OK=false mentioning performance-audit", verPerfAlways, err)
+		}
+	})
+
+	t.Run("PRE130_SEC8_PreCommitFixVerifyBoundToStagedDiff", func(t *testing.T) {
+		repo, home, cfg := initTestRepo(t, "strict", "subagents")
+		writeTestFile(t, filepath.Join(repo, "src", "fix.go"), "package app\n\nfunc Fix() int { return 1 }\n")
+		runGit(t, repo, "add", "src/fix.go")
+
+		// Stamp fix-verify --pre-commit against the staged diff.
+		stampRes, err := StampPass(ctx, repo, StampOptions{
+			BaseRef:   "main",
+			Pass:      PassFixVerify,
+			AgentID:   "triager-1",
+			Findings:  0,
+			PreCommit: true,
+			HomeDir:   home,
+			Config:    cfg,
+		})
+		if err != nil {
+			t.Fatalf("StampPass(pre-commit fix-verify): %v", err)
+		}
+
+		// Matching staged diff passes verification.
+		ok, detail, err := VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil || !ok {
+			t.Fatalf("VerifyPreCommitFixVerify(matching staged) = (%v, %q, %v), want true", ok, detail, err)
+		}
+
+		// Staging ONLY an exempt file (docs/findings.md) preserves the non-exempt staged hash -> still PASSES.
+		writeTestFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings\n\nExempt update.\n")
+		runGit(t, repo, "add", "docs/findings.md")
+		ok, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil || !ok {
+			t.Fatalf("VerifyPreCommitFixVerify(exempt-only staged edit) = (%v, %q, %v), want true", ok, detail, err)
+		}
+
+		// PRE130-R1-3: tampered on-disk receipt with empty, short (<12), or secret-like non-hex
+		// staged_tree_hash MUST fail closed without panicking or echoing secrets.
+		origRaw, err := os.ReadFile(stampRes.ReceiptPath)
+		if err != nil {
+			t.Fatalf("read receipt %s: %v", stampRes.ReceiptPath, err)
+		}
+		var baseRec SweepReceipt
+		if err := json.Unmarshal(origRaw, &baseRec); err != nil {
+			t.Fatalf("unmarshal receipt: %v", err)
+		}
+		secretLikeHash := "ghp_" + "12345678901234567890"
+		for _, badHash := range []string{"", "abc", secretLikeHash} {
+			tampered := baseRec
+			tampered.Stamps = append([]PassStamp(nil), baseRec.Stamps...)
+			for i := range tampered.Stamps {
+				if tampered.Stamps[i].Pass == PassFixVerify {
+					tampered.Stamps[i].StagedTreeHash = badHash
+				}
+			}
+			tamperedJSON, mErr := json.MarshalIndent(tampered, "", "  ")
+			if mErr != nil {
+				t.Fatalf("marshal tampered receipt (%q): %v", badHash, mErr)
+			}
+			if wErr := os.WriteFile(stampRes.ReceiptPath, tamperedJSON, 0o600); wErr != nil {
+				t.Fatalf("write tampered receipt (%q): %v", badHash, wErr)
+			}
+			okBad, detailBad, errBad := VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+			if errBad != nil || okBad || !strings.Contains(detailBad, "missing or has an invalid staged_tree_hash") {
+				t.Errorf("VerifyPreCommitFixVerify(bad staged_tree_hash=%q) = (%v, %q, %v), want (false, invalid staged_tree_hash..., nil)", badHash, okBad, detailBad, errBad)
+			}
+			if strings.Contains(detailBad, secretLikeHash) || strings.Contains(detailBad, "ghp_") {
+				t.Errorf("VerifyPreCommitFixVerify leaked non-hex secret-like staged_tree_hash in detail: %q", detailBad)
+			}
+		}
+		if wErr := os.WriteFile(stampRes.ReceiptPath, origRaw, 0o600); wErr != nil {
+			t.Fatalf("restore receipt: %v", wErr)
+		}
+
+		// Modifying and re-staging a non-exempt file invalidates the staged hash -> MUST FAIL CLOSED!
+		writeTestFile(t, filepath.Join(repo, "src", "fix.go"), "package app\n\nfunc Fix() int { return 999 }\n")
+		runGit(t, repo, "add", "src/fix.go")
+		ok, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil || ok || !strings.Contains(detail, "staged changes") {
+			t.Fatalf("VerifyPreCommitFixVerify(tampered staged diff) = (%v, %q, %v), want (false, staged changes..., nil)", ok, detail, err)
+		}
+
+		// Unborn HEAD repo: ComputeStagedNonExemptTreeHash compares against git empty tree OID cleanly.
+		unbornRepo := t.TempDir()
+		runGit(t, unbornRepo, "init", "-b", "main")
+		runGit(t, unbornRepo, "config", "user.email", "test@example.com")
+		runGit(t, unbornRepo, "config", "user.name", "Test")
+		writeTestFile(t, filepath.Join(unbornRepo, "hello.go"), "package main\n")
+		runGit(t, unbornRepo, "add", "hello.go")
+		unbornHash, unbornZero, err := ComputeStagedNonExemptTreeHash(ctx, unbornRepo, cfg)
+		if err != nil || unbornZero || unbornHash == emptySHA256Hex || len(unbornHash) != 64 {
+			t.Errorf("ComputeStagedNonExemptTreeHash(unborn HEAD) = (%q, %v, %v), want 64-hex non-empty hash", unbornHash, unbornZero, err)
+		}
+	})
 }
 
 func jsonStringLiteral(t *testing.T, s string) string {

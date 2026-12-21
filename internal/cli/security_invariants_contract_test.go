@@ -19,8 +19,12 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/cli"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/delivery"
 	"github.com/mitchell-abbott/stewardkit/internal/detect"
@@ -2373,6 +2377,141 @@ func demo(ctx context.Context, gitBin, raw, safeVal string) {
 			if !foundShow {
 				t.Errorf("git call #%d failed to expand \"show\" from composite literal / local slice variable", i+1)
 			}
+		}
+	})
+
+	t.Run("HooksGuardStewardkitFlagParity", func(t *testing.T) {
+		t.Parallel()
+		rootCmd := cli.NewApp(&bytes.Buffer{}, &bytes.Buffer{}).NewRootCommand()
+		guardValueFlags := hooks.GuardStewardkitValueFlagsForTest()
+		guardMultiFlags := hooks.GuardStewardkitMultiValueFlagsForTest()
+		guardDryRunCmds := hooks.GuardStewardkitDryRunSubcommandsForTest()
+
+		// (a) Walk the entire Cobra tree recursively: every non-bool flag (--name and
+		// non-empty -shorthand) must be tracked in hooks guard's stewardkitValueFlags.
+		cobraValueFlags := make(map[string]string) // flag token -> example command path
+		cobraDryRunCmds := make(map[string]bool)
+		var walkCmd func(cmd *cobra.Command, prefix string)
+		walkCmd = func(cmd *cobra.Command, prefix string) {
+			cmdPath := prefix
+			if cmd != rootCmd {
+				if cmdPath == "" {
+					cmdPath = cmd.Name()
+				} else {
+					cmdPath = cmdPath + " " + cmd.Name()
+				}
+			}
+			collectFlagSet := func(fs *pflag.FlagSet) {
+				if fs == nil {
+					return
+				}
+				fs.VisitAll(func(f *pflag.Flag) {
+					if f.Name == "dry-run" && cmdPath != "" {
+						cobraDryRunCmds[cmdPath] = true
+					}
+					if f.Value == nil || f.Value.Type() == "bool" || f.NoOptDefVal != "" {
+						return
+					}
+					longTok := "--" + strings.ToLower(f.Name)
+					if _, exists := cobraValueFlags[longTok]; !exists {
+						cobraValueFlags[longTok] = cmdPath
+					}
+					if f.Shorthand != "" {
+						shortTok := "-" + f.Shorthand
+						if _, exists := cobraValueFlags[shortTok]; !exists {
+							cobraValueFlags[shortTok] = cmdPath
+						}
+					}
+				})
+			}
+			collectFlagSet(cmd.Flags())
+			collectFlagSet(cmd.PersistentFlags())
+			for _, sub := range cmd.Commands() {
+				if sub.Name() == "help" || sub.Name() == "completion" {
+					continue
+				}
+				walkCmd(sub, cmdPath)
+			}
+		}
+		walkCmd(rootCmd, "")
+
+		var missingFlags []string
+		for tok, where := range cobraValueFlags {
+			if !guardValueFlags[tok] {
+				missingFlags = append(missingFlags, fmt.Sprintf("%s (on %q)", tok, where))
+			}
+		}
+		sort.Strings(missingFlags)
+		if len(missingFlags) > 0 {
+			t.Errorf("hooks guard stewardkitValueFlags missing %d Cobra non-bool flag(s): %s", len(missingFlags), strings.Join(missingFlags, ", "))
+		}
+
+		// (b) Extract multiValueFlagsBySubcommand from internal/cli/root.go AST and assert 1:1 parity.
+		cliMultiFlags := make(map[string]map[string]bool)
+		for _, f := range snap.filesInTopDirs("internal") {
+			if f.relPath != "internal/cli/root.go" {
+				continue
+			}
+			for _, decl := range f.parsed.Decls {
+				gd, ok := decl.(*ast.GenDecl)
+				if !ok || gd.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok || len(vs.Names) == 0 || vs.Names[0].Name != "multiValueFlagsBySubcommand" || len(vs.Values) == 0 {
+						continue
+					}
+					cl, ok := vs.Values[0].(*ast.CompositeLit)
+					if !ok {
+						t.Fatalf("multiValueFlagsBySubcommand is not a composite literal")
+					}
+					for _, elt := range cl.Elts {
+						kv, ok := elt.(*ast.KeyValueExpr)
+						if !ok {
+							continue
+						}
+						subKey, ok := evalConstStringExpr(kv.Key)
+						if !ok {
+							continue
+						}
+						innerLit, ok := kv.Value.(*ast.CompositeLit)
+						if !ok {
+							continue
+						}
+						innerMap := make(map[string]bool)
+						for _, innerElt := range innerLit.Elts {
+							ikv, ok := innerElt.(*ast.KeyValueExpr)
+							if !ok {
+								continue
+							}
+							flagKey, ok := evalConstStringExpr(ikv.Key)
+							if ok {
+								innerMap[flagKey] = true
+							}
+						}
+						cliMultiFlags[subKey] = innerMap
+					}
+				}
+			}
+		}
+		if len(cliMultiFlags) == 0 {
+			t.Fatalf("failed to parse multiValueFlagsBySubcommand from internal/cli/root.go")
+		}
+		if !reflect.DeepEqual(cliMultiFlags, guardMultiFlags) {
+			t.Errorf("hooks guard stewardkitMultiValueFlags (%v) != internal/cli/root.go multiValueFlagsBySubcommand (%v)", guardMultiFlags, cliMultiFlags)
+		}
+
+		// (c) Every subcommand in guardDryRunCmds must actually register --dry-run in Cobra.
+		var bogusDryRun []string
+		for cmdPath := range guardDryRunCmds {
+			if !cobraDryRunCmds[cmdPath] {
+				bogusDryRun = append(bogusDryRun, cmdPath)
+			}
+		}
+		sort.Strings(bogusDryRun)
+		if len(bogusDryRun) > 0 {
+			t.Errorf("hooks guard stewardkitDryRunSubcommands lists subcommand(s) that do NOT register --dry-run in Cobra: %s", strings.Join(bogusDryRun, ", "))
 		}
 	})
 }

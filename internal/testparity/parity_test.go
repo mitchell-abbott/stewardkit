@@ -1472,7 +1472,7 @@ func TestApplyScaffoldToTestsDoc(t *testing.T) {
 			t.Error(`ProtectedFiles ["locked/*.md"] expected fail-closed error for "locked/spec.md"`)
 		}
 
-		// Tilde, trailing separators, and '.' segments refused with zero files/dirs created.
+		// Tilde, trailing separators, '.' segments, and Windows path aliases (PRE130-SEC-12) refused with zero files/dirs created.
 		for _, badSyntax := range []string{
 			"~/outside/tests.md",
 			"~",
@@ -1480,6 +1480,19 @@ func TestApplyScaffoldToTestsDoc(t *testing.T) {
 			`docs/tests.md\`,
 			"docs/tests.md/.",
 			".",
+			".stewardkit.local.toml.",
+			".stewardkit.toml.",
+			"docs/intent.md.",
+			"docs/intent.md ",
+			".git./hooks/pre-commit",
+			"GIT~1/config",
+			".GIT~1/config",
+			"docs/intent.md:$DATA",
+			"docs/CON.md",
+			"docs/NUL.md",
+			"docs/COM1.txt",
+			"docs/LPT9.md",
+			"docs/bad\x01.md",
 		} {
 			if _, err := testparity.ApplyScaffoldToTestsDoc(repo, badSyntax, rep, testparity.ScaffoldWriteOptions{}); err == nil {
 				t.Errorf("bad syntax path %q expected fail-closed error", badSyntax)
@@ -1539,6 +1552,43 @@ func TestApplyScaffoldToTestsDoc(t *testing.T) {
 		idxHelpers := strings.Index(res.RenderedMarkdown, "## Test helpers")
 		if !(idxFirst >= 0 && idxFirst < idxMid && idxMid < idxLast && idxLast < idxHelpers) {
 			t.Errorf("sections not sorted or helpers displaced: first=%d mid=%d last=%d helpers=%d", idxFirst, idxMid, idxLast, idxHelpers)
+		}
+	})
+
+	t.Run("lazy_redaction_deep_path_linear_and_secret_redacted_on_error", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		rep := testparity.NewTestParityReport()
+		rep.Missing = []string{"tests/test_x.py::test_x"}
+
+		// 1. Deeply nested valid multi-thousand-segment path validates in strictly O(N) time (PRE130-R1-8).
+		deepRel := strings.Repeat("a/", 2000) + "tests.md"
+		start := time.Now()
+		res, err := testparity.ApplyScaffoldToTestsDoc(repo, deepRel, rep, testparity.ScaffoldWriteOptions{DryRun: true})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("ApplyScaffoldToTestsDoc(2000 segments) failed: %v", err)
+		}
+		if !res.DryRun || res.AddedCount != 1 {
+			t.Fatalf("unexpected dry-run result for deep path: %+v", res)
+		}
+		budget := testutil.LinearBudget(2 * time.Second)
+		if elapsed > budget {
+			t.Errorf("validating 2000-segment path took %v > linear budget %v", elapsed, budget)
+		}
+
+		// 2. Invalid segment inside a secret-bearing path still returns a redacted error with zero raw secret.
+		fakeToken := "ghp_" + "Ab3Cd4Ef5Gh6Ij7Kl8Mn9Op0Qr1St2Uv3Wx4"
+		secretBadRel := fakeToken + "/CON.md"
+		_, badErr := testparity.ApplyScaffoldToTestsDoc(repo, secretBadRel, rep, testparity.ScaffoldWriteOptions{DryRun: true})
+		if badErr == nil {
+			t.Fatal("expected fail-closed error for secret-bearing CON.md path")
+		}
+		if strings.Contains(badErr.Error(), fakeToken) {
+			t.Errorf("error leaked raw secret token: %v", badErr)
+		}
+		if !strings.Contains(badErr.Error(), "reserved Windows device name") {
+			t.Errorf("unexpected error message: %v", badErr)
 		}
 	})
 }

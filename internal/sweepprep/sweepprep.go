@@ -3181,25 +3181,33 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	)
 
 	if hasTreeHash && !gitState.dirty {
-		resolveOpts := config.ResolveOptions{HomeDir: resolvedHome}
-		if _, recErr := sweepreceipt.RecordPendingReceipt(
-			root,
-			effectiveBase,
-			gitState.headSHA,
-			nonExemptTreeHash,
-			effectiveZeroChange,
-			requiredReviewPasses,
-			cfg,
-			resolveOpts,
-		); recErr != nil {
-			pendingReceiptError = fmt.Sprintf("unable to record pending sweep receipt: %s", prescreens.SanitizeSubprocessErrorText(recErr.Error()))
+		if opts.SkipChecks || !includePrescreens {
 			audit.checkList = append(audit.checkList, checks.CheckResult{
 				Name:   "sweep_receipt",
 				Status: checks.StatusWarn,
-				Detail: pendingReceiptError,
+				Detail: "skipped recording delivery sweep receipt because --skip-checks or --no-prescreens was set (preview bundle only)",
 			})
 		} else {
-			pendingReceiptRecorded = true
+			resolveOpts := config.ResolveOptions{HomeDir: resolvedHome}
+			if _, recErr := sweepreceipt.RecordPendingReceipt(
+				root,
+				effectiveBase,
+				gitState.headSHA,
+				nonExemptTreeHash,
+				effectiveZeroChange,
+				requiredReviewPasses,
+				cfg,
+				resolveOpts,
+			); recErr != nil {
+				pendingReceiptError = fmt.Sprintf("unable to record pending sweep receipt: %s", prescreens.SanitizeSubprocessErrorText(recErr.Error()))
+				audit.checkList = append(audit.checkList, checks.CheckResult{
+					Name:   "sweep_receipt",
+					Status: checks.StatusWarn,
+					Detail: pendingReceiptError,
+				})
+			} else {
+				pendingReceiptRecorded = true
+			}
 		}
 	}
 

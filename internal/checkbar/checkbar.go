@@ -3177,10 +3177,186 @@ func validateRepoSpecialistEntry(
 	return valid, valViol, nil
 }
 
+type stagedSpecialistCandidate struct {
+	gitPath string
+	relPath string
+	domain  string
+}
+
+func classifyStagedSpecialists(
+	gitPaths []string,
+	repoDir string,
+	gitCache *gitContextCache,
+	gctx *gitCheckContext,
+) (candidates []stagedSpecialistCandidate, violations []RepoSpecialistFreshnessViolation) {
+	safeRepoDir := prescreens.RedactSecretsInText(repoDir)
+	violations = make([]RepoSpecialistFreshnessViolation, 0)
+	matchedEntries := 0
+	for _, gp := range gitPaths {
+		rel, inside := prescreens.ToRepoRel(gp, gctx.repoSubpath, gctx.caseInsensitive)
+		if !inside || rel == "" || rel == "." {
+			continue
+		}
+		isExactRepoDir := matchRelPathExact(rel, repoDir, gctx.caseInsensitive)
+		var suffixSegs []string
+		if !isExactRepoDir {
+			var under bool
+			suffixSegs, under = stripRelPathPrefixSegs(rel, repoDir, gctx.caseInsensitive)
+			if !under || len(suffixSegs) == 0 {
+				continue
+			}
+		}
+		matchedEntries++
+		if matchedEntries > maxRepoSpecialistDirEntries {
+			limitViol := invalidRepoSpecialistViolation(
+				safeRepoDir,
+				"",
+				fmt.Sprintf("specialists.repo_dir exceeds maximum entry limit (%d)", maxRepoSpecialistDirEntries),
+			)
+			return nil, []RepoSpecialistFreshnessViolation{limitViol}
+		}
+		safeRel := prescreens.RedactSecretsInText(rel)
+		idxEntry := gitCache.stagedIndexOIDs[gp]
+		if isExactRepoDir {
+			reason := "specialists.repo_dir is not a directory in staged index"
+			if idxEntry.isLink {
+				reason = "specialists.repo_dir is a symlink (mode 120000) in staged index"
+			} else if idxEntry.nonReg {
+				reason = fmt.Sprintf("specialists.repo_dir has non-regular git mode %s in staged index", idxEntry.mode)
+			}
+			violations = append(violations, invalidRepoSpecialistViolation(safeRel, "", reason))
+			continue
+		}
+		if idxEntry.isLink {
+			violations = append(violations, invalidRepoSpecialistViolation(safeRel, "", "staged specialist entry is a symlink (mode 120000, refused for containment safety)"))
+			continue
+		}
+		if idxEntry.nonReg {
+			violations = append(violations, invalidRepoSpecialistViolation(safeRel, "", fmt.Sprintf("staged specialist entry has non-regular git mode %s", idxEntry.mode)))
+			continue
+		}
+		if len(suffixSegs) == 1 {
+			violations = append(violations, invalidRepoSpecialistViolation(safeRel, "", "unexpected non-directory entry inside specialists.repo_dir"))
+			continue
+		}
+		if len(suffixSegs) != 2 || suffixSegs[1] != "SKILL.md" {
+			violations = append(violations, invalidRepoSpecialistViolation(safeRel, "", "unexpected file or nesting inside specialists.repo_dir (only <domain>/SKILL.md is allowed)"))
+			continue
+		}
+		rawDomain := suffixSegs[0]
+		slug, slugErr := skills.ValidateDomainSlug(rawDomain)
+		if slugErr != nil || slug != rawDomain {
+			reason := "invalid specialist domain slug: directory name must match canonical domain slug exactly"
+			if slugErr != nil {
+				reason = fmt.Sprintf("invalid specialist domain slug: %s", prescreens.RedactSecretsInText(slugErr.Error()))
+			}
+			violations = append(violations, invalidRepoSpecialistViolation(safeRel, "", reason))
+			continue
+		}
+		candidates = append(candidates, stagedSpecialistCandidate{
+			gitPath: gp,
+			relPath: rel,
+			domain:  slug,
+		})
+	}
+	return candidates, violations
+}
+
+func checkRepoSpecialistsFreshStaged(
+	ctx context.Context,
+	root, repoDir string,
+	cfg *config.Config,
+	gitCache *gitContextCache,
+	gctx *gitCheckContext,
+) (checks.CheckResult, []RepoSpecialistFreshnessViolation, error) {
+	gitPrefix := repoDir
+	if gctx.repoSubpath != "" {
+		gitPrefix = gctx.repoSubpath + "/" + repoDir
+	}
+	gitPaths, err := gitCache.listStagedPrefixEntries(gctx, gitPrefix)
+	if err != nil {
+		return checks.CheckResult{}, nil, err
+	}
+	candidates, violations := classifyStagedSpecialists(gitPaths, repoDir, gitCache, gctx)
+	if len(candidates) == 0 && len(violations) == 0 {
+		res := checks.CheckResult{
+			Name:   "repo_specialists_fresh",
+			Status: checks.StatusPass,
+			Detail: "no repo specialists present",
+		}
+		return res, []RepoSpecialistFreshnessViolation{}, nil
+	}
+	if len(candidates) == 0 {
+		return formatRepoSpecialistsFreshResult(violations, 0), violations, nil
+	}
+
+	candGitPaths := make([]string, len(candidates))
+	for i, c := range candidates {
+		candGitPaths[i] = c.gitPath
+	}
+	blobs, batchErr := gitCache.readStagedBlobs(gctx, candGitPaths, skills.MaxSkillReadBytes)
+	if batchErr != nil {
+		return checks.CheckResult{}, nil, batchErr
+	}
+
+	pkt, ctxErr := skills.InspectRepoContext(ctx, root, cfg, skills.TailorContextOptions{})
+	if ctxErr != nil {
+		if ctx.Err() != nil {
+			return checks.CheckResult{}, nil, ctx.Err()
+		}
+		return checks.CheckResult{}, nil, &CheckBarError{
+			Msg: fmt.Sprintf(
+				"unable to inspect live repository context for repo_specialists_fresh: %s",
+				prescreens.RedactSecretsInText(ctxErr.Error()),
+			),
+			Err: ctxErr,
+		}
+	}
+
+	checkedCount := 0
+	for _, cand := range candidates {
+		if err := ctx.Err(); err != nil {
+			return checks.CheckResult{}, nil, err
+		}
+		safeSkillRel := prescreens.RedactSecretsInText(cand.relPath)
+		safeDomain := prescreens.RedactSecretsInText(cand.domain)
+		blob := blobs[cand.gitPath]
+		if blob.err != nil {
+			violations = append(violations, invalidRepoSpecialistViolation(safeSkillRel, safeDomain, prescreens.RedactSecretsInText(blob.err.Error())))
+			continue
+		}
+		if !blob.found {
+			violations = append(violations, invalidRepoSpecialistViolation(safeSkillRel, safeDomain, "staged SKILL.md blob missing from git index"))
+			continue
+		}
+		valRes, valErr := skills.ValidateTailoredSkillContent(ctx, cand.relPath, blob.content, skills.ValidateTailoredOptions{
+			Domain:  cand.domain,
+			Config:  cfg,
+			Context: pkt,
+		})
+		if valErr != nil {
+			if ctx.Err() != nil {
+				return checks.CheckResult{}, nil, ctx.Err()
+			}
+			violations = append(violations, invalidRepoSpecialistViolation(safeSkillRel, safeDomain, prescreens.RedactSecretsInText(valErr.Error())))
+			continue
+		}
+		valid, valViol := evaluateTailoredValidationOutcome(valRes, safeSkillRel, safeDomain)
+		if valid {
+			checkedCount++
+		}
+		if valViol != nil {
+			violations = append(violations, *valViol)
+		}
+	}
+	return formatRepoSpecialistsFreshResult(violations, checkedCount), violations, nil
+}
+
 func checkRepoSpecialistsFresh(
 	ctx context.Context,
 	root string,
 	cfg *config.Config,
+	gitCache *gitContextCache,
 ) (checks.CheckResult, []RepoSpecialistFreshnessViolation, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -3209,6 +3385,16 @@ func checkRepoSpecialistsFresh(
 	}
 	if len(cfgViols) > 0 {
 		return formatRepoSpecialistsFreshResult(cfgViols, 0), cfgViols, nil
+	}
+
+	if gitCache != nil && gitCache.stagedOnly {
+		gctx, gerr := gitCache.get()
+		if gerr != nil {
+			return checks.CheckResult{}, nil, gerr
+		}
+		if gctx != nil && gctx.inGitRepo && gctx.toplevelResolveErr == nil {
+			return checkRepoSpecialistsFreshStaged(ctx, root, repoDir, cfg, gitCache, gctx)
+		}
 	}
 
 	rootHandle, openErr := openRepoRoot(root)
@@ -3248,6 +3434,9 @@ func checkRepoSpecialistsFresh(
 	// Build live repository context ONCE and reuse across all repo specialists.
 	pkt, ctxErr := skills.InspectRepoContext(ctx, root, cfg, skills.TailorContextOptions{})
 	if ctxErr != nil {
+		if ctx.Err() != nil {
+			return checks.CheckResult{}, nil, ctx.Err()
+		}
 		return checks.CheckResult{}, nil, &CheckBarError{
 			Msg: fmt.Sprintf(
 				"unable to inspect live repository context for repo_specialists_fresh: %s",
@@ -4463,7 +4652,7 @@ func CheckRepoSpecialistsFreshGate(
 	if err != nil {
 		return checks.CheckResult{}, err
 	}
-	res, _, err := checkRepoSpecialistsFresh(ctx, resolvedRoot, cfg)
+	res, _, err := checkRepoSpecialistsFresh(ctx, resolvedRoot, cfg, nil)
 	if err != nil {
 		return checks.CheckResult{}, err
 	}
@@ -4994,7 +5183,7 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 	if err != nil {
 		return nil, err
 	}
-	specFreshCheck, specFreshViolations, err := checkRepoSpecialistsFresh(ctx, root, cfg)
+	specFreshCheck, specFreshViolations, err := checkRepoSpecialistsFresh(ctx, root, cfg, gitCache)
 	if err != nil {
 		return nil, err
 	}

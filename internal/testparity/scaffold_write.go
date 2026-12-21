@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
@@ -65,8 +66,67 @@ func (r ScaffoldWriteResult) MarshalJSON() ([]byte, error) {
 	return prescreens.MarshalJSONNoEscape(scaffoldWriteResultAlias(r.RedactedCopy()))
 }
 
+var scaffoldWindowsReservedDevices = map[string]bool{
+	"con": true, "prn": true, "aux": true, "nul": true,
+	"com0": true, "com1": true, "com2": true, "com3": true, "com4": true,
+	"com5": true, "com6": true, "com7": true, "com8": true, "com9": true,
+	"lpt0": true, "lpt1": true, "lpt2": true, "lpt3": true, "lpt4": true,
+	"lpt5": true, "lpt6": true, "lpt7": true, "lpt8": true, "lpt9": true,
+	"com\u00b9": true, "com\u00b2": true, "com\u00b3": true,
+	"lpt\u00b9": true, "lpt\u00b2": true, "lpt\u00b3": true,
+}
+
+func isScaffoldGitMetaAlias(seg string) bool {
+	lower := strings.ToLower(seg)
+	if lower == ".git" {
+		return true
+	}
+	trimmed := strings.TrimPrefix(lower, ".")
+	if !strings.HasPrefix(trimmed, "git~") {
+		return false
+	}
+	rest := trimmed[len("git~"):]
+	if len(rest) == 0 {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateScaffoldSegment(seg, rawRel string) error {
+	if seg == "." || seg == ".." {
+		return fmt.Errorf("tests doc path %q must not contain '.' or '..' segments", prescreens.RedactSecretsInText(rawRel))
+	}
+	if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+		return fmt.Errorf("tests doc path %q contains segment with trailing dot or space", prescreens.RedactSecretsInText(rawRel))
+	}
+	if strings.ContainsRune(seg, ':') {
+		return fmt.Errorf("tests doc path %q must not contain ':' characters", prescreens.RedactSecretsInText(rawRel))
+	}
+	for _, r := range seg {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return fmt.Errorf("tests doc path %q must not contain control characters", prescreens.RedactSecretsInText(rawRel))
+		}
+	}
+	stem := seg
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	if isScaffoldGitMetaAlias(seg) || isScaffoldGitMetaAlias(stem) {
+		return fmt.Errorf("refusing to write git control path %q", prescreens.RedactSecretsInText(rawRel))
+	}
+	if scaffoldWindowsReservedDevices[strings.ToLower(strings.TrimRight(stem, " "))] {
+		return fmt.Errorf("tests doc path %q must not contain reserved Windows device name", prescreens.RedactSecretsInText(rawRel))
+	}
+	return nil
+}
+
 func validateScaffoldRelSyntax(rawRel string) error {
-	if rawRel == "" || strings.IndexByte(rawRel, 0) >= 0 {
+	if strings.TrimSpace(rawRel) == "" || strings.IndexByte(rawRel, 0) >= 0 {
 		return errors.New("tests doc path must be non-empty and free of NUL bytes")
 	}
 	if rawRel == "~" || strings.HasPrefix(rawRel, "~/") || strings.HasPrefix(rawRel, `~\`) {
@@ -79,8 +139,8 @@ func validateScaffoldRelSyntax(rawRel string) error {
 		return fmt.Errorf("tests doc path %q must be relative to repository root", prescreens.RedactSecretsInText(rawRel))
 	}
 	for _, seg := range fsutil.SplitRawSegments(rawRel) {
-		if seg == "." || seg == ".." {
-			return fmt.Errorf("tests doc path %q must not contain '.' or '..' segments", prescreens.RedactSecretsInText(rawRel))
+		if err := validateScaffoldSegment(seg, rawRel); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -124,7 +184,7 @@ func checkScaffoldTargetPolicy(relPosix string, parts, protectedFiles []string) 
 }
 
 func validateScaffoldRelPath(resolvedRoot, testsDocRel string, protectedFiles []string) (relPosix string, parentSegs []string, leaf string, err error) {
-	rawRel := strings.TrimSpace(testsDocRel)
+	rawRel := testsDocRel
 	if err := validateScaffoldRelSyntax(rawRel); err != nil {
 		return "", nil, "", err
 	}
