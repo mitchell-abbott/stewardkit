@@ -867,6 +867,20 @@ func resolveUserDotfilesParentDir(baseDir string, dirSegments []string) (string,
 	return curBase, nil, nil
 }
 
+func resolveUserDotfilesAbsDir(rawDir string) (string, []string, error) {
+	if strings.ContainsRune(rawDir, 0) {
+		return "", nil, newHooksError("invalid path containing NUL byte")
+	}
+	if err := fsutil.CheckSymlinksBeforeDotDot(rawDir); err != nil {
+		return "", nil, wrapHooksError(err, "invalid directory path %q: %s", prescreens.RedactSecretsInText(rawDir), prescreens.RedactSecretsInText(err.Error()))
+	}
+	resolved, err := fsutil.ResolveDirStrictCycles(rawDir)
+	if err != nil {
+		return "", nil, wrapHooksError(err, "invalid directory path %q: %s", prescreens.RedactSecretsInText(rawDir), prescreens.RedactSecretsInText(err.Error()))
+	}
+	return splitDirCreationAnchor(resolved)
+}
+
 func resolveHarnessTarget(capEntry HarnessHookCapability, repoRoot string, opts HarnessHookOptions) (resolvedHarnessTarget, error) {
 	if customPath := strings.TrimSpace(opts.SettingsPath); customPath != "" {
 		return resolveCustomHarnessTarget(capEntry, repoRoot, customPath, opts)
@@ -885,7 +899,7 @@ func resolveHarnessTarget(capEntry HarnessHookCapability, repoRoot string, opts 
 
 	if capEntry.ID == "hermes" && opts.UserLevel {
 		if hermesHome := resolveHermesHomeOverride(baseDir, opts); hermesHome != "" {
-			hBase, hSegs, herr := splitExistingRootAndSegments(hermesHome)
+			hBase, hSegs, herr := resolveUserDotfilesAbsDir(hermesHome)
 			if herr != nil {
 				return resolvedHarnessTarget{}, herr
 			}

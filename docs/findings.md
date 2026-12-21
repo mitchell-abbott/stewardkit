@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/default-hooks-install-and-init` | — | Completed (Dec 20, 2026, 6:23 PM CST) | Default hook installation on install-global/init (--no-hooks opt-out), Option B non-git silent pass-through and safety-only Global Mode runtime hooks, unborn-HEAD initial-commit hardening, and Windows testutil.LinearBudget scaling cleared Round 2 QUAD-CLEAN ALL 0s on 423750d. |
+| `fix/user-hooks-dotfiles-symlink-parents` | Dec 20, 2026, 7:08 PM CST | Round 2 fixes complete; awaiting fresh frozen re-review | Round 2 fresh frozen re-review & delivery |
 
 ## Active Branch Steps & Kept Findings
 
@@ -18,7 +18,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | None yet |
+| `DS-R1-1` | Keep | Bar #1/#4 (Medium, Round 1) | Fixed in Round 2 | internal/hooks/harness_install.go — $HERMES_HOME early-return sibling path in resolveHarnessTarget called splitExistingRootAndSegments before resolveUserDotfilesParentDir, rejecting dotfiles-symlinked $HERMES_HOME dirs and symlinked ancestor dirs under --user; fixed via resolveUserDotfilesAbsDir (fsutil.CheckSymlinksBeforeDotDot + fsutil.ResolveDirStrictCycles + splitDirCreationAnchor), pinning regression tests, and doc updates. |
 
 ## Completed Branches
 
