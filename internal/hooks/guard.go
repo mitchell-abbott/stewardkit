@@ -607,7 +607,9 @@ func containmentRelativePath(root, target, platform string) (string, bool) {
 		if rel == "." {
 			return "", true
 		}
-		return rel, true
+		// Normalize host OS separators via filepath.ToSlash (a no-op on POSIX, and
+		// handles backslash paths when Platform="linux" is evaluated on Windows).
+		return filepath.ToSlash(rel), true
 	}
 
 	// Case-insensitive POSIX (macOS APFS/HFS+): fold segments via strings.EqualFold

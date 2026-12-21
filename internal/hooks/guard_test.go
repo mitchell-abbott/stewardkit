@@ -2264,7 +2264,7 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
 			t.Fatalf("WriteConfig: %v", err)
 		}
-		opts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: home, Platform: "linux"}
+		opts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: home}
 
 		// W5B-R2-1: UTF-8 case-fold expansion/contraction must never panic or mid-rune slice.
 		for _, tc := range []struct {
@@ -2309,6 +2309,20 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			if dec.Decision != tc.wantDec || (tc.wantRule != "" && dec.Rule != tc.wantRule) {
 				t.Errorf("%s: got (%s, %s: %s), want (%s, %s)", tc.name, dec.Decision, dec.Rule, dec.Reason, tc.wantDec, tc.wantRule)
 			}
+		}
+
+		// Pin explicit simulated Platform:"linux" on host paths (verifies containmentRelativePath
+		// filepath.ToSlash normalization when Platform:"linux" is evaluated on Windows hosts).
+		linuxSimOpts := opts
+		linuxSimOpts.Platform = "linux"
+		decLinuxSim, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       repo,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": "stewardkit check-tests --scaffold --write --tests-doc docs/intent.md"},
+		}), linuxSimOpts)
+		if err != nil || decLinuxSim.Decision != GuardDecisionDeny || decLinuxSim.Rule != "protected_files" {
+			t.Errorf("simulated Platform:linux check-tests --write docs/intent.md = (%+v, %v), want deny/protected_files", decLinuxSim, err)
 		}
 
 		// W5B-R2-1 Site 2: extractRepoSpecialistDomain segment-wise UTF-8 case folding.
@@ -2430,7 +2444,7 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 		if _, err := config.WriteConfig(repo, cfg, false); err != nil {
 			t.Fatalf("WriteConfig: %v", err)
 		}
-		opts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: home, Platform: "linux"}
+		opts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: home}
 		quotedRepo := "'" + strings.ReplaceAll(repo, "'", `'\''`) + "'"
 
 		// 1. W5B-R3-2: Nested --test-cmd chains from external CWD.
