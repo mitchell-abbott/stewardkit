@@ -1384,35 +1384,36 @@ type gitCheckContext struct {
 }
 
 type gitContextCache struct {
-	ctx                    context.Context
-	root                   string
-	cfg                    *config.Config
-	explicitBaseRef        *string
-	stagedOnly             bool
-	resolved               bool
-	gctx                   *gitCheckContext
-	err                    error
-	fromResolvedGit        bool
-	hasWorktreeChanges     bool
-	porcelainReady         bool
-	resolvedCommittedPaths []string
-	resolvedWorktreePaths  []string
-	diffLoaded             bool
-	diffRaw                string
-	diffErr                error
-	stagedDiffLoaded       bool
-	stagedDiffRaw          string
-	stagedDiffErr          error
-	gateDiffLoaded         bool
-	gateDiffRaw            string
-	gateDiffErr            error
-	gateDiffParsed         *parsedUnifiedDiff
-	scopedDiffCache        map[string]parsedUnifiedDiff
-	stagedIndexOIDs        map[string]stagedIndexEntry
-	stagedIndexQueried     map[string]bool
-	stagedIndexLower       map[string][]string
-	stagedIndexLowerSeen   map[string]bool
-	stagedBlobs            map[string]cachedGitBlob
+	ctx                      context.Context
+	root                     string
+	cfg                      *config.Config
+	explicitBaseRef          *string
+	stagedOnly               bool
+	resolved                 bool
+	gctx                     *gitCheckContext
+	err                      error
+	fromResolvedGit          bool
+	hasWorktreeChanges       bool
+	porcelainReady           bool
+	resolvedCommittedPaths   []string
+	resolvedWorktreePaths    []string
+	diffLoaded               bool
+	diffRaw                  string
+	diffErr                  error
+	stagedDiffLoaded         bool
+	stagedDiffRaw            string
+	stagedDiffErr            error
+	gateDiffLoaded           bool
+	gateDiffRaw              string
+	gateDiffErr              error
+	gateDiffParsed           *parsedUnifiedDiff
+	scopedDiffCache          map[string]parsedUnifiedDiff
+	stagedIndexOIDs          map[string]stagedIndexEntry
+	stagedIndexQueried       map[string]bool
+	stagedIndexLower         map[string][]string
+	stagedIndexLowerSeen     map[string]bool
+	stagedIndexLowerResolved map[string]cachedLowerResolution
+	stagedBlobs              map[string]cachedGitBlob
 }
 
 func (c *gitContextCache) get() (*gitCheckContext, error) {

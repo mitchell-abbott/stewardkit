@@ -412,55 +412,34 @@ type stagedBlobResult struct {
 	err     error
 }
 
-func parseLsFilesStageZ(raw string, dst map[string]stagedIndexEntry) []string {
-	stageByPath := make(map[string]string)
-	var ordered []string
-	seen := make(map[string]bool)
+type cachedLowerResolution struct {
+	hasLink     bool
+	citedJoined string
+	total       int
+}
 
-	for _, rec := range strings.Split(raw, "\x00") {
-		if rec == "" {
-			continue
+func parseLsFilesStageZ(raw string, dst map[string]stagedIndexEntry) []string {
+	parsed := gitutil.ParseLsFilesStageEntries(raw)
+	ordered := make([]string, 0, len(parsed))
+	for _, ent := range parsed {
+		prev := dst[ent.GitPath]
+		isLink := ent.IsLink || prev.isLink
+		nonReg := ent.NonReg || prev.nonReg || isLink
+		mode := ent.Mode
+		if isLink {
+			mode = "120000"
+		} else if !ent.NonReg && prev.nonReg && prev.mode != "" {
+			mode = prev.mode
 		}
-		meta, gitPath, ok := strings.Cut(rec, "\t")
-		if !ok || gitPath == "" {
-			continue
-		}
-		fields := strings.Fields(meta)
-		if len(fields) < 3 {
-			continue
-		}
-		mode, candOID, stage := fields[0], fields[1], fields[2]
-		isLink := mode == "120000"
-		nonReg := mode != "100644" && mode != "100755"
-		if prevStage, hasPrev := stageByPath[gitPath]; hasPrev && prevStage == "0" && stage != "0" {
-			if isLink {
-				prev := dst[gitPath]
-				prev.isLink = true
-				prev.nonReg = true
-				prev.mode = mode
-				dst[gitPath] = prev
-			}
-			continue
-		}
-		prevEntry := dst[gitPath]
-		stageByPath[gitPath] = stage
-		entry := stagedIndexEntry{
+		dst[ent.GitPath] = stagedIndexEntry{
 			exists: true,
 			mode:   mode,
-			oid:    candOID,
-			isLink: isLink || prevEntry.isLink,
-			nonReg: nonReg || prevEntry.isLink,
+			oid:    ent.OID,
+			isLink: isLink,
+			nonReg: nonReg,
 		}
-		if prevEntry.isLink {
-			entry.mode = "120000"
-		}
-		dst[gitPath] = entry
-		if !seen[gitPath] {
-			seen[gitPath] = true
-			ordered = append(ordered, gitPath)
-		}
+		ordered = append(ordered, ent.GitPath)
 	}
-	sort.Strings(ordered)
 	return ordered
 }
 
@@ -479,50 +458,81 @@ func (c *gitContextCache) recordStagedIndexEntries(raw string, caseInsensitive b
 		c.stagedIndexLowerSeen = make(map[string]bool)
 	}
 	for _, gp := range ordered {
+		lk := strings.ToLower(gp)
+		if c.stagedIndexLowerResolved != nil {
+			delete(c.stagedIndexLowerResolved, lk)
+		}
 		if c.stagedIndexLowerSeen[gp] {
 			continue
 		}
 		c.stagedIndexLowerSeen[gp] = true
-		lk := strings.ToLower(gp)
 		c.stagedIndexLower[lk] = append(c.stagedIndexLower[lk], gp)
 	}
 	return ordered
+}
+
+func (c *gitContextCache) computeLowerBucketResolution(matches []string) cachedLowerResolution {
+	var top [maxCitedStagedCollisions]string
+	topLen := 0
+	for _, m := range matches {
+		if ent := c.stagedIndexOIDs[m]; ent.isLink {
+			return cachedLowerResolution{hasLink: true, total: len(matches)}
+		}
+		pos := topLen
+		for pos > 0 && m < top[pos-1] {
+			pos--
+		}
+		if pos < maxCitedStagedCollisions {
+			if topLen < maxCitedStagedCollisions {
+				topLen++
+			}
+			copy(top[pos+1:topLen], top[pos:topLen-1])
+			top[pos] = m
+		}
+	}
+	redacted := make([]string, topLen)
+	for i := 0; i < topLen; i++ {
+		redacted[i] = prescreens.RedactSecretsInText(top[i])
+	}
+	cited := strings.Join(redacted, ", ")
+	if len(matches) > maxCitedStagedCollisions {
+		cited += fmt.Sprintf(" (+%d more)", len(matches)-maxCitedStagedCollisions)
+	}
+	return cachedLowerResolution{
+		hasLink:     false,
+		citedJoined: cited,
+		total:       len(matches),
+	}
 }
 
 func (c *gitContextCache) resolveStagedIndexEntry(reqPath string, caseInsensitive bool) (stagedIndexEntry, error) {
 	if !caseInsensitive {
 		return c.stagedIndexOIDs[reqPath], nil
 	}
-	matches := c.stagedIndexLower[strings.ToLower(reqPath)]
+	lk := strings.ToLower(reqPath)
+	matches := c.stagedIndexLower[lk]
 	if len(matches) == 0 {
 		return stagedIndexEntry{exists: false}, nil
 	}
-	for _, m := range matches {
-		if ent := c.stagedIndexOIDs[m]; ent.isLink {
-			return stagedIndexEntry{exists: true, mode: "120000", isLink: true, nonReg: true}, nil
-		}
+	if len(matches) == 1 {
+		return c.stagedIndexOIDs[matches[0]], nil
 	}
-	if len(matches) > 1 {
-		sorted := append([]string(nil), matches...)
-		sort.Strings(sorted)
-		shown := sorted
-		suffix := ""
-		if len(shown) > maxCitedStagedCollisions {
-			suffix = fmt.Sprintf(" (+%d more)", len(shown)-maxCitedStagedCollisions)
-			shown = shown[:maxCitedStagedCollisions]
+	res, cached := c.stagedIndexLowerResolved[lk]
+	if !cached {
+		res = c.computeLowerBucketResolution(matches)
+		if c.stagedIndexLowerResolved == nil {
+			c.stagedIndexLowerResolved = make(map[string]cachedLowerResolution)
 		}
-		redacted := make([]string, len(shown))
-		for i, p := range shown {
-			redacted[i] = prescreens.RedactSecretsInText(p)
-		}
-		return stagedIndexEntry{exists: true}, fmt.Errorf(
-			"ambiguous case-colliding staged git index entries for %q: %s%s",
-			prescreens.RedactSecretsInText(reqPath),
-			strings.Join(redacted, ", "),
-			suffix,
-		)
+		c.stagedIndexLowerResolved[lk] = res
 	}
-	return c.stagedIndexOIDs[matches[0]], nil
+	if res.hasLink {
+		return stagedIndexEntry{exists: true, mode: "120000", isLink: true, nonReg: true}, nil
+	}
+	return stagedIndexEntry{exists: true}, fmt.Errorf(
+		"ambiguous case-colliding staged git index entries for %q: %s",
+		prescreens.RedactSecretsInText(reqPath),
+		res.citedJoined,
+	)
 }
 
 func (c *gitContextCache) loadStagedIndexEntries(gctx *gitCheckContext, gitPaths []string) error {
@@ -693,10 +703,16 @@ func (c *gitContextCache) readStagedBlobs(
 		c.stagedBlobs = make(map[string]cachedGitBlob, len(gitPaths))
 	}
 
+	type resolvedStagedPath struct {
+		entry stagedIndexEntry
+		err   error
+	}
+	resolved := make([]resolvedStagedPath, len(gitPaths))
 	needOIDSet := make(map[string]bool)
 	var needOIDs []string
-	for _, p := range gitPaths {
+	for i, p := range gitPaths {
 		entry, resolveErr := c.resolveStagedIndexEntry(p, gctx.caseInsensitive)
+		resolved[i] = resolvedStagedPath{entry: entry, err: resolveErr}
 		if resolveErr != nil || !entry.exists || entry.isLink || entry.nonReg || !oidHexRE.MatchString(entry.oid) {
 			continue
 		}
@@ -722,8 +738,8 @@ func (c *gitContextCache) readStagedBlobs(
 		}
 	}
 
-	for _, p := range gitPaths {
-		entry, resolveErr := c.resolveStagedIndexEntry(p, gctx.caseInsensitive)
+	for i, p := range gitPaths {
+		entry, resolveErr := resolved[i].entry, resolved[i].err
 		if resolveErr != nil {
 			results[p] = stagedBlobResult{found: true, err: resolveErr}
 			continue

@@ -6660,32 +6660,74 @@ exempt_review_files = ["docs/nits"]
 		}
 
 		// 2. When caseInsensitive=true, recording 4,096 colliding entries (plus re-recording) and
-		// resolving must complete in linear time and emit a bounded capped error message.
+		// resolving ALL 4,096 variants must complete in linear time (O(1) cached bucket resolution)
+		// and emit a bounded capped error message with the lexicographically smallest 5 paths.
 		ciCache := &gitContextCache{}
 		start := time.Now()
-		if got := ciCache.recordStagedIndexEntries(rawPayload, true); len(got) != totalCollisions {
-			t.Fatalf("case-insensitive recordStagedIndexEntries len = %d, want %d", len(got), totalCollisions)
+		recorded := ciCache.recordStagedIndexEntries(rawPayload, true)
+		if len(recorded) != totalCollisions {
+			t.Fatalf("case-insensitive recordStagedIndexEntries len = %d, want %d", len(recorded), totalCollisions)
 		}
 		// Re-record to exercise O(1) dedup path without duplicates.
 		ciCache.recordStagedIndexEntries(rawPayload, true)
 		if gotLen := len(ciCache.stagedIndexLower["docs/"+baseLetters+".md"]); gotLen != totalCollisions {
 			t.Fatalf("stagedIndexLower dedup len = %d, want %d", gotLen, totalCollisions)
 		}
-		_, resolveErr := ciCache.resolveStagedIndexEntry("docs/"+baseLetters+".md", true)
+		wantSuffix := fmt.Sprintf("(+%d more)", totalCollisions-maxCitedStagedCollisions)
+		wantSmallest := "docs/ABCDEFGHIJKL.md"
+		for _, gp := range recorded {
+			_, resolveErr := ciCache.resolveStagedIndexEntry(gp, true)
+			if resolveErr == nil {
+				t.Fatalf("expected ambiguity error for colliding staged entry %q, got nil", gp)
+			}
+			errMsg := resolveErr.Error()
+			if !strings.Contains(errMsg, wantSuffix) {
+				t.Fatalf("resolveStagedIndexEntry(%q) error missing %q: %s", gp, wantSuffix, errMsg)
+			}
+			if !strings.Contains(errMsg, wantSmallest) {
+				t.Fatalf("resolveStagedIndexEntry(%q) error missing lexicographically smallest entry %q: %s", gp, wantSmallest, errMsg)
+			}
+			if len(errMsg) >= 512 {
+				t.Fatalf("resolveStagedIndexEntry(%q) error length = %d, want bounded < 512 bytes: %s", gp, len(errMsg), errMsg)
+			}
+		}
 		elapsed := time.Since(start)
 		if elapsed > linearUnitTimeBudget {
-			t.Errorf("4096-way staged collision indexing/resolve took %v, exceeded linear budget %v", elapsed, linearUnitTimeBudget)
+			t.Errorf("4096-way staged collision indexing + 4096 resolves took %v, exceeded linear budget %v", elapsed, linearUnitTimeBudget)
 		}
-		if resolveErr == nil {
-			t.Fatalf("expected ambiguity error for 4096 colliding staged entries, got nil")
+
+		// 3. Cache invalidation (PRE130B-R2-3): updating an already-seen colliding path to a
+		// 120000 symlink must invalidate stagedIndexLowerResolved for the entire lowercase bucket.
+		symlinkUpdate := fmt.Sprintf("120000 %s 0\tdocs/%s.md\x00", fakeOID, strings.ToUpper(baseLetters))
+		ciCache.recordStagedIndexEntries(symlinkUpdate, true)
+		linkEnt, linkErr := ciCache.resolveStagedIndexEntry("docs/"+baseLetters+".md", true)
+		if linkErr != nil || !linkEnt.exists || !linkEnt.isLink || !linkEnt.nonReg || linkEnt.mode != "120000" {
+			t.Fatalf("after symlink update in colliding bucket, resolveStagedIndexEntry = (%+v, %v), want isLink=true/nonReg=true/mode=120000", linkEnt, linkErr)
 		}
-		errMsg := resolveErr.Error()
-		wantSuffix := fmt.Sprintf("(+%d more)", totalCollisions-maxCitedStagedCollisions)
-		if !strings.Contains(errMsg, wantSuffix) {
-			t.Errorf("resolveStagedIndexEntry error missing %q: %s", wantSuffix, errMsg)
+
+		// 4. Sticky nonReg taint preservation (PRE130B-R2-4): multi-stage (single batch) and
+		// multi-batch merges of a 160000 gitlink + 100644 regular file must preserve nonReg=true.
+		multiStageDst := make(map[string]stagedIndexEntry)
+		multiStageRaw := fmt.Sprintf(
+			"100644 %s 0\tsubmod/file.go\x00160000 %s 2\tsubmod/file.go\x00160000 %s 2\tsubmod/ours.go\x00100644 %s 3\tsubmod/ours.go\x00",
+			fakeOID, fakeOID, fakeOID, fakeOID,
+		)
+		parseLsFilesStageZ(multiStageRaw, multiStageDst)
+		msEnt := multiStageDst["submod/file.go"]
+		if !msEnt.exists || !msEnt.nonReg || msEnt.isLink {
+			t.Errorf("multi-stage 100644(s0)+160000(s2) entry = %+v, want exists=true, nonReg=true, isLink=false", msEnt)
 		}
-		if len(errMsg) >= 512 {
-			t.Errorf("resolveStagedIndexEntry error length = %d, want bounded < 512 bytes: %s", len(errMsg), errMsg)
+		oursEnt := multiStageDst["submod/ours.go"]
+		if !oursEnt.exists || !oursEnt.nonReg || oursEnt.isLink || oursEnt.mode != "160000" {
+			t.Errorf("multi-stage 160000(s2)+100644(s3) entry = %+v, want exists=true, nonReg=true, isLink=false, mode=160000", oursEnt)
+		}
+
+		multiBatchDst := make(map[string]stagedIndexEntry)
+		parseLsFilesStageZ(fmt.Sprintf("160000 %s 0\tsubmod/dir\x00", fakeOID), multiBatchDst)
+		parseLsFilesStageZ(fmt.Sprintf("100644 %s 0\tsubmod/dir\x00", fakeOID), multiBatchDst)
+		mbEnt := multiBatchDst["submod/dir"]
+		if !mbEnt.exists || !mbEnt.nonReg || mbEnt.isLink || mbEnt.mode != "160000" {
+			t.Errorf("multi-batch 160000 then 100644 entry = %+v, want exists=true, nonReg=true, isLink=false, mode=160000", mbEnt)
 		}
 	})
 }

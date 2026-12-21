@@ -322,14 +322,27 @@ func (a *nitsScanAggregator) add(parsed *NitsFile) {
 	if parsed == nil {
 		return
 	}
+	a.addParsedForTarget(parsed, parsed.RelPosix, parsed.Category)
+}
+
+func (a *nitsScanAggregator) addParsedForTarget(parsed *NitsFile, relPosix, category string) {
+	if parsed == nil {
+		return
+	}
 	a.res.FilesScanned++
 	if !parsed.HasTable {
 		if hasNonWhitespaceLines(parsed.PrefixLines) {
-			a.res.MissingTableFiles = append(a.res.MissingTableFiles, parsed.RelPosix)
+			a.res.MissingTableFiles = append(a.res.MissingTableFiles, relPosix)
 		}
 		return
 	}
-	a.res.MalformedRows = append(a.res.MalformedRows, parsed.MalformedRowDetails...)
+	for _, mr := range parsed.MalformedRowDetails {
+		a.res.MalformedRows = append(a.res.MalformedRows, MalformedNitRow{
+			File: relPosix,
+			Line: mr.Line,
+			Raw:  mr.Raw,
+		})
+	}
 
 	for _, row := range parsed.Rows {
 		a.res.TotalRows++
@@ -348,17 +361,17 @@ func (a *nitsScanAggregator) add(parsed *NitsFile) {
 		switch row.StatusBucket {
 		case "open":
 			a.res.OpenRows++
-			dedupFP := computeDedupFingerprint(parsed.Category, row.Location, row.Note)
-			fpKey := parsed.Category + "\x00" + dedupFP
-			a.openByFP[fpKey] = append(a.openByFP[fpKey], nitOpenOcc{file: parsed.RelPosix, line: row.Line})
-			a.fpMeta[fpKey] = [2]string{parsed.Category, dedupFP}
+			dedupFP := computeDedupFingerprint(category, row.Location, row.Note)
+			fpKey := category + "\x00" + dedupFP
+			a.openByFP[fpKey] = append(a.openByFP[fpKey], nitOpenOcc{file: relPosix, line: row.Line})
+			a.fpMeta[fpKey] = [2]string{category, dedupFP}
 		case "resolved", "closed":
 			a.res.ResolvedRows++
 		default:
 			a.res.UnknownStatusCount++
 			a.res.UnknownRows = append(a.res.UnknownRows, NitUnknownRow{
-				Category: parsed.Category,
-				File:     parsed.RelPosix,
+				Category: category,
+				File:     relPosix,
 				Line:     row.Line,
 				Status:   stripSingleInlineCode(UnescapeMDTablePipes(row.Status)),
 			})
@@ -722,6 +735,7 @@ func scanStagedNitsDirWithLimits(
 		return agg.finish(), nil
 	}
 
+	var totalLogicalBytes int64
 	streamErr := gitutil.StreamBlobsBatch(
 		ctx,
 		resolvedTop,
@@ -757,9 +771,24 @@ func scanStagedNitsDirWithLimits(
 					prescreens.RedactSecretsInText(firstRel),
 				)
 			}
-			text := string(blob.Content)
+			if len(targets) == 0 {
+				return true, nil
+			}
+			blobLen := int64(len(blob.Content))
+			if blobLen > 0 && int64(len(targets)) > (maxTotalBytes-totalLogicalBytes)/blobLen {
+				return false, fmt.Errorf(
+					"%w: expanded staged nit files exceed %d-byte aggregate read limit",
+					gitutil.ErrBatchTotalBytesExceeded,
+					maxTotalBytes,
+				)
+			}
+			totalLogicalBytes += int64(len(targets)) * blobLen
+			baseParsed := ParseNitsText(string(blob.Content), targets[0].rel, targets[0].rel, targets[0].category)
 			for _, t := range targets {
-				agg.add(ParseNitsText(text, t.rel, t.rel, t.category))
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				agg.addParsedForTarget(baseParsed, t.rel, t.category)
 			}
 			return true, nil
 		},

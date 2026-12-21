@@ -4198,6 +4198,20 @@ func applyStewardkitPathEnvList(vals []string, dst map[string]string) {
 	}
 }
 
+func resolveStewardkitEnvHome(effEnv map[string]string, opts GuardOptions) string {
+	primary, secondary := "HOME", "USERPROFILE"
+	if isWinPlatform(opts.Platform) {
+		primary, secondary = "USERPROFILE", "HOME"
+	}
+	if v := strings.TrimSpace(effEnv[primary]); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(effEnv[secondary]); v != "" {
+		return v
+	}
+	return strings.TrimSpace(opts.HomeDir)
+}
+
 func buildStewardkitEvalCtx(sc parsedShellCmd, parsed parsedStewardkitCmd, cfg *config.Config, opts GuardOptions, ambient map[string]string) stewardkitEvalCtx {
 	effEnv := make(map[string]string, len(ambient)+len(sc.envVars)+len(stewardkitPathEnvKeys))
 	for _, k := range stewardkitPathEnvKeys {
@@ -4210,14 +4224,7 @@ func buildStewardkitEvalCtx(sc parsedShellCmd, parsed parsedStewardkitCmd, cfg *
 	}
 	applyStewardkitPathEnvList(sc.envVars, effEnv)
 
-	envHome := strings.TrimSpace(effEnv["HOME"])
-	if envHome == "" {
-		envHome = strings.TrimSpace(effEnv["USERPROFILE"])
-	}
-	if envHome == "" {
-		envHome = strings.TrimSpace(opts.HomeDir)
-	}
-
+	envHome := resolveStewardkitEnvHome(effEnv, opts)
 	effHome := envHome
 	if rawHome := strings.TrimSpace(parsed.homeFlag); rawHome != "" {
 		effHome, _ = expandStewardkitTildePath(rawHome, envHome)
@@ -4242,17 +4249,22 @@ func expandStewardkitTildePath(rawPath, effHome string) (expanded string, usedTi
 	return trimmed, false
 }
 
-var externalStateEnvKeys = []string{"XDG_STATE_HOME", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"}
+var (
+	homeAliasEnvKeys     = []string{"HOME", "USERPROFILE"}
+	externalStateEnvKeys = []string{"XDG_STATE_HOME", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"}
+)
 
 func appendExternalStateTargets(cls *stewardkitClassification, ectx stewardkitEvalCtx, includeCache bool) {
 	if ectx.effHome != "" {
 		cls.conditionalTargets = append(cls.conditionalTargets, ectx.effHome)
 		cls.useCwdForCond = true
 	}
-	if up := strings.TrimSpace(ectx.effEnv["USERPROFILE"]); up != "" && up != ectx.effHome {
-		exp, _ := expandStewardkitTildePath(up, ectx.envHome)
-		cls.conditionalTargets = append(cls.conditionalTargets, exp)
-		cls.useCwdForCond = true
+	for _, key := range homeAliasEnvKeys {
+		if alt := strings.TrimSpace(ectx.effEnv[key]); alt != "" && alt != ectx.effHome {
+			exp, _ := expandStewardkitTildePath(alt, ectx.envHome)
+			cls.conditionalTargets = append(cls.conditionalTargets, exp)
+			cls.useCwdForCond = true
+		}
 	}
 	for _, key := range externalStateEnvKeys {
 		if raw := strings.TrimSpace(ectx.effEnv[key]); raw != "" {
@@ -4414,9 +4426,11 @@ func classifyStewardkitHarnessInstallUser(parsed parsedStewardkitCmd, ectx stewa
 		userRel = capEntry.UserPathRel
 	}
 	appendUserHarnessHomeTargets(&cls, ectx.effHome, userRel)
-	if up := strings.TrimSpace(ectx.effEnv["USERPROFILE"]); up != "" && up != ectx.effHome {
-		expUp, _ := expandStewardkitTildePath(up, ectx.envHome)
-		appendUserHarnessHomeTargets(&cls, expUp, userRel)
+	for _, key := range homeAliasEnvKeys {
+		if alt := strings.TrimSpace(ectx.effEnv[key]); alt != "" && alt != ectx.effHome {
+			expAlt, _ := expandStewardkitTildePath(alt, ectx.envHome)
+			appendUserHarnessHomeTargets(&cls, expAlt, userRel)
+		}
 	}
 	if appData := strings.TrimSpace(ectx.effEnv["APPDATA"]); appData != "" {
 		expAppData, _ := expandStewardkitTildePath(appData, ectx.envHome)

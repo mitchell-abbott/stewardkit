@@ -39,6 +39,10 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130B-R1-8` | Keep | Bar #1 / Performance (Low, Round 1) | Closed | hooks/guard.go single-pass resolveTargetNormalizedPath eliminating 3x-4x redundant ResolvePathStrictCycles walks in targetHitsGitControlRoots. |
 | `PRE130B-R1-9` | Keep | Auto-Sweep Simplification (Low, Round 1) | Closed | nits/lint.go lossless lintProjectNitsDir extraction from LintNits. |
 | `PRE130B-R1-10` | Keep | Auto-Sweep Simplification (Low, Round 1) | Closed | checkbar/gates_wave4a.go lossless scanStagedUnconfirmedIntent/scanWorkingTreeUnconfirmedIntent decomposition from checkUnconfirmedIntentWithCache. |
+| `PRE130B-R2-1` | Keep | Bar #3 (High, Round 2) | Closed | hooks/guard.go Windows USERPROFILE > HOME precedence in buildStewardkitEvalCtx with symmetric defense-in-depth checks. |
+| `PRE130B-R2-2` | Keep | Bar #1 / Performance (High, Round 2) | Closed | nits/lint.go overflow-safe logical expanded bytes cap against maxTotalBytes, parse-once addParsedForTarget, and ctx.Err() check in scanStagedNitsDirWithLimits. |
+| `PRE130B-R2-3` | Keep | Bar #1 / Performance (Medium, Round 2) | Closed | checkbar/gates_wave4a.go cached per-lowercase-bucket collision resolution (invalidated on insert/update) and single-lookup reuse in readStagedBlobs. |
+| `PRE130B-R2-4` | Keep | Auto-Sweep Simplification (Low, Round 2) | Closed | checkbar/gates_wave4a.go delegate parseLsFilesStageZ to gitutil.ParseLsFilesStageEntries preserving sticky nonReg taint. |
 
 ## Completed Branches
 

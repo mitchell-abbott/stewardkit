@@ -3715,7 +3715,7 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 		runGit("", "add", ".stewardkit.toml")
 		runGit("", "commit", "-m", "init")
 
-		// 1. PRE130B-R1-5: 64 staged docs/nits/cat_XXXX.md files pointing to ONE shared blob OID.
+		// 1. PRE130B-R1-5 & PRE130B-R2-2: 64 staged docs/nits/cat_XXXX.md files pointing to ONE shared blob OID.
 		sharedNit := "# Shared Nits\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| N1 | Open | `a.go:1` | Shared nit note |\n"
 		sharedOID := hashBlob("shared_nit.md", sharedNit)
 		var idxBuf strings.Builder
@@ -3735,6 +3735,57 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 			t.Errorf("64 shared-OID DuplicateIDs = %v, want [N1]", repDedup.Scan.DuplicateIDs)
 		}
 
+		// PRE130B-R2-2: 64 files sharing 1 small OID (~120 bytes -> ~7.6 KiB expanded) MUST fail
+		// closed with ErrBatchTotalBytesExceeded when expanded logical bytes exceed maxTotalBytes (512).
+		resolvedTop, err := gitutil.RepoRoot(ctx, repo)
+		if err != nil {
+			t.Fatalf("gitutil.RepoRoot: %v", err)
+		}
+		_, fanoutCapErr := scanStagedNitsDirWithLimits(ctx, resolvedTop, "", "docs/nits", false, 512, 512)
+		if !errors.Is(fanoutCapErr, gitutil.ErrBatchTotalBytesExceeded) {
+			t.Errorf("scanStagedNitsDirWithLimits(shared-OID fan-out exceeded) err = %v, want ErrBatchTotalBytesExceeded", fanoutCapErr)
+		}
+
+		// PRE130B-R2-2: parse-once parity across multiple categories sharing 1 OID with malformed row,
+		// unknown status, and duplicate open fingerprints preserves per-target file/category accurately.
+		runGit("", "rm", "--cached", "-r", "docs/nits")
+		richShared := strings.Join([]string{
+			"# Shared Rich Nits",
+			"",
+			"| ID | Status | Location | Note |",
+			"| --- | --- | --- | --- |",
+			"| R1 | Open | `x.go:10` | Same open nit |",
+			"| R2 | Open | `x.go:10` | Same open nit |",
+			"| R3 | Mystery | `x.go:20` | Unknown status row |",
+			"| broken-malformed-row",
+			"",
+		}, "\n")
+		richOID := hashBlob("rich_shared.md", richShared)
+		runGit(
+			fmt.Sprintf("100644 %s\tdocs/nits/alpha.md\n100644 %s\tdocs/nits/beta.md\n", richOID, richOID),
+			"update-index", "--index-info",
+		)
+		richScan, richErr := scanStagedNitsDirWithLimits(ctx, resolvedTop, "", "docs/nits", false, 4096, 16384)
+		if richErr != nil {
+			t.Fatalf("scanStagedNitsDirWithLimits(rich shared OID): %v", richErr)
+		}
+		if richScan.FilesScanned != 2 || richScan.OpenRows != 4 || richScan.UnknownStatusCount != 2 {
+			t.Errorf("rich shared-OID counts = %+v, want FilesScanned=2 OpenRows=4 UnknownStatusCount=2", richScan)
+		}
+		if len(richScan.MalformedRows) != 2 || richScan.MalformedRows[0].File != "docs/nits/alpha.md" || richScan.MalformedRows[1].File != "docs/nits/beta.md" {
+			t.Errorf("rich shared-OID MalformedRows = %+v, want alpha.md & beta.md", richScan.MalformedRows)
+		}
+		if len(richScan.UnknownRows) != 2 ||
+			richScan.UnknownRows[0].File != "docs/nits/alpha.md" || richScan.UnknownRows[0].Category != "alpha" ||
+			richScan.UnknownRows[1].File != "docs/nits/beta.md" || richScan.UnknownRows[1].Category != "beta" {
+			t.Errorf("rich shared-OID UnknownRows = %+v, want alpha & beta targets", richScan.UnknownRows)
+		}
+		if len(richScan.DuplicateOpenFingerprints) != 2 ||
+			richScan.DuplicateOpenFingerprints[0].Category != "alpha" ||
+			richScan.DuplicateOpenFingerprints[1].Category != "beta" {
+			t.Errorf("rich shared-OID DuplicateOpenFingerprints = %+v, want distinct alpha & beta groups", richScan.DuplicateOpenFingerprints)
+		}
+
 		// 2. PRE130B-R1-5: aggregate byte cap exceeded across distinct staged blobs fails closed with ErrBatchTotalBytesExceeded.
 		runGit("", "rm", "--cached", "-r", "docs/nits")
 		pad := strings.Repeat("x", 180)
@@ -3746,10 +3797,6 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 		}
 		runGit(capBuf.String(), "update-index", "--index-info")
 
-		resolvedTop, err := gitutil.RepoRoot(ctx, repo)
-		if err != nil {
-			t.Fatalf("gitutil.RepoRoot: %v", err)
-		}
 		_, capErr := scanStagedNitsDirWithLimits(ctx, resolvedTop, "", "docs/nits", false, 512, 512)
 		if !errors.Is(capErr, gitutil.ErrBatchTotalBytesExceeded) {
 			t.Errorf("scanStagedNitsDirWithLimits(aggregate exceeded) err = %v, want ErrBatchTotalBytesExceeded", capErr)

@@ -3543,12 +3543,22 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			},
 		}
 		for _, tc := range []struct {
-			name string
-			cmd  string
+			name     string
+			cmd      string
+			wantRule string
 		}{
-			{"R1-1c Windows LOCALAPPDATA=C:/repo/.git sweep-stamp", "LOCALAPPDATA=C:/repo/.git stewardkit sweep-stamp --pass code-review --agent-id a1 --findings 0"},
-			{"R1-1c Windows APPDATA=C:/repo/.git install-global", "APPDATA=C:/repo/.git stewardkit install-global --harnesses opencode"},
-			{"R1-1c Windows USERPROFILE=C:/repo/.git hooks harness install --user", "USERPROFILE=C:/repo/.git stewardkit hooks harness install --user"},
+			{"R1-1c Windows LOCALAPPDATA=C:/repo/.git sweep-stamp", "LOCALAPPDATA=C:/repo/.git stewardkit sweep-stamp --pass code-review --agent-id a1 --findings 0", "git_hook_bypass"},
+			{"R1-1c Windows APPDATA=C:/repo/.git install-global", "APPDATA=C:/repo/.git stewardkit install-global --harnesses opencode", "git_hook_bypass"},
+			{"R1-1c Windows USERPROFILE=C:/repo/.git hooks harness install --user", "USERPROFILE=C:/repo/.git stewardkit hooks harness install --user", "git_hook_bypass"},
+			// PRE130B-R2-1: On Windows, USERPROFILE takes precedence over HOME across all 4 bypass vectors.
+			{"R2-1 Windows HOME+USERPROFILE harness --user --settings rel", "HOME=C:/outside USERPROFILE=C:/repo/.git stewardkit hooks harness install --user --settings hooks/pre-push", "git_hook_bypass"},
+			{"R2-1 Windows HOME+USERPROFILE harness --user --settings tilde", "HOME=C:/outside USERPROFILE=C:/repo/.git stewardkit hooks harness install --user --settings ~/hooks/pre-push", "git_hook_bypass"},
+			{"R2-1 Windows HOME+USERPROFILE tailor-brief --out ~/.git", "HOME=C:/outside USERPROFILE=C:/repo stewardkit skills tailor-brief --out ~/.git/hooks/pre-push", "git_hook_bypass"},
+			{"R2-1 Windows HOME+USERPROFILE tailor-brief --out ~/docs/intent.md", "HOME=C:/outside USERPROFILE=C:/repo stewardkit skills tailor-brief --out ~/docs/intent.md", "protected_files"},
+			{"R2-1 Windows HOME+USERPROFILE sweep-prep --out ~/.git", "HOME=C:/outside USERPROFILE=C:/repo stewardkit sweep-prep --out ~/.git/hooks/pre-push", "git_hook_bypass"},
+			{"R2-1 Windows HOME+USERPROFILE repo harness --settings ~/.git", "HOME=C:/outside USERPROFILE=C:/repo stewardkit hooks harness install --harness claude --settings ~/.git/hooks/pre-push", "git_hook_bypass"},
+			{"R2-1 Windows HOME+USERPROFILE sweep-prep --home ~/repo/.git", "HOME=C:/outside USERPROFILE=C:/ stewardkit sweep-prep --home ~/repo/.git", "git_hook_bypass"},
+			{"R2-1 Windows HOME+USERPROFILE harness --user --home ~/repo/.git", "HOME=C:/outside USERPROFILE=C:/ stewardkit hooks harness install --user --home ~/repo/.git", "git_hook_bypass"},
 		} {
 			dec, err := EvaluateGuard(ctx, "C:/repo", mustJSON(t, GuardInput{
 				Cwd:       "C:/repo",
@@ -3556,8 +3566,8 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 				AgentType: "backend",
 				ToolInput: map[string]any{"command": tc.cmd},
 			}), winOpts)
-			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "git_hook_bypass" {
-				t.Errorf("%s = (%+v, %v), want deny/git_hook_bypass", tc.name, dec, err)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("%s = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
 			}
 		}
 
