@@ -1644,11 +1644,13 @@ func parseGuardShellCommandsWithPlatform(cmdStr, platform string) parsedGuardShe
 	}
 }
 
-// scanShortFlagCluster scans a POSIX short-flag cluster (e.g., `-anm`, `-uo`,
-// `-uofoo`) in a single linear pass. When a byte in valueFlags is seen,
+// scanShortFlagClusterOpt scans a POSIX short-flag cluster (e.g., `-anm`,
+// `-uo`, `-Skey`) in a single linear pass. When a byte in valueFlags is seen,
 // trailing bytes belong to that flag's attached argument and consumesNext is
-// true iff it is the last byte. Any byte in targetFlags encountered before a
-// value flag sets hitTarget = true.
+// true iff it is the last byte. When a byte in optValueFlags is seen, any
+// trailing bytes belong to that flag's optional attached argument and
+// consumesNext is always false. Any byte in targetFlags encountered before a
+// value or optional-value flag sets hitTarget = true.
 func scanShortFlagClusterOpt(arg, valueFlags, optValueFlags, targetFlags string) (hitTarget bool, consumesNext bool) {
 	if len(arg) < 2 || arg[0] != '-' || strings.HasPrefix(arg, "--") {
 		return false, false
@@ -2136,9 +2138,9 @@ func gitSubcommandShortFlagSpec(subcmd string) (valueFlags, optValueFlags, targe
 	case "am":
 		return "pC", "S", "n"
 	case "rebase":
-		return "sXxC", "S", ""
+		return "sXxC", "Sr", ""
 	case "pull":
-		return "sXoj", "S", ""
+		return "sXoj", "Sr", ""
 	default:
 		return "", "", ""
 	}

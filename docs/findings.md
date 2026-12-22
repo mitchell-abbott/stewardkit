@@ -28,6 +28,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `W1A-R1-3` | Keep | Bar #3 (High) | Closed | internal/hooks/guard.go — scoped --squash (commit) and --include (am) by subcommand in isGitHookBypassLongValueFlag so boolean --squash/--include on sibling git subcommands cannot swallow --no-verify/-n. |
 | `W1A-R1-4` | Keep | Bar #2 (Medium) | Closed | internal/hooks/guard.go — added optional-attached-arg stop bytes (u on commit, S on commit/am/merge/cherry-pick/rebase/pull) in short-flag cluster scanning fixing false positives on -auno/-aSjohn. |
 | `W1A-R1-5` | Keep | Bar #4 (Medium) | Closed | docs/how-it-works.md, docs/configuration.md — removed deleted wrapper names (time, noglob, nocorrect, nohup, nice, timeout) and clarified zsh vs non-Bash inline subshell wording. |
+| `W1A-R2-SEC-1` | Keep | Bar #3 (Medium) | Closed | internal/hooks/guard.go — restored 'Sr' optValueFlags on rebase and pull in gitSubcommandShortFlagSpec (short-flag regression vs release/next from W1A-R1-4) and pinned -rmerges/-rrebase-cousins/-rno-rebase-cousins tests. |
 
 ## Completed Branches
 

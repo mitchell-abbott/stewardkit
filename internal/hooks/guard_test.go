@@ -4346,6 +4346,10 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			{"W1A-R1-4 git commit -au -n", "git commit -au -n -m msg", "git_hook_bypass", "git commit -n"},
 			{"W1A-R1-4 git commit -aS -n", "git commit -aS -n -m msg", "git_hook_bypass", "git commit -n"},
 			{"W1A-R1-4 git merge -Sm --no-verify", "git merge -Sm --no-verify feat", "git_hook_bypass", "--no-verify"},
+			// W1A-R2-SEC-1: optional-attached-arg -r on pull/rebase
+			{"W1A-R2-SEC-1 git pull -rmerges --no-verify", "git pull -rmerges --no-verify origin main", "git_hook_bypass", "--no-verify"},
+			{"W1A-R2-SEC-1 git rebase -rrebase-cousins --no-verify", "git rebase -rrebase-cousins --no-verify main", "git_hook_bypass", "--no-verify"},
+			{"W1A-R2-SEC-1 git rebase -rno-rebase-cousins --no-verify", "git rebase -rno-rebase-cousins --no-verify main", "git_hook_bypass", "--no-verify"},
 		} {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 				Cwd:       repo,
@@ -4381,6 +4385,8 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			{"W1A-R1-4 allow git commit -auno", `git commit -auno -m "msg"`},
 			{"W1A-R1-4 allow git commit -aSjohn@example.com", `git commit -aSjohn@example.com -m "msg"`},
 			{"W1A-R1-4 allow git am -3Sjohn@example.com", "git am -3Sjohn@example.com patch.mbox"},
+			{"W1A-R2-SEC-1 allow git pull -rmerges", "git pull -rmerges origin main"},
+			{"W1A-R2-SEC-1 allow git rebase -rrebase-cousins", "git rebase -rrebase-cousins main"},
 		} {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 				Cwd:       repo,
