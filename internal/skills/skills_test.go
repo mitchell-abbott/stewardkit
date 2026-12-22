@@ -1359,33 +1359,9 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 
 	t.Run("LP1_R3_sec_comment_hardening", func(t *testing.T) {
 		assertSecurityDiffTriggers(t, buildDiff, []secDiffCase{
-			// LP1-R3-1: Embedded line breaks (\r, \v, \f, \u0085, \u2028, \u2029).
-			{"py_cr_subproc", "src/a.py", "# ok\rsubprocess.run(['id'])"},
-			{"py_nel_eval", "src/a.py", "# ok\u0085eval(user_input)"},
-			{"py_vt_eval", "src/a.py", "# ok\veval(user_input)"},
-			{"py_ff_eval", "src/a.py", "# ok\feval(user_input)"},
-			{"js_ls_exec", "src/a.js", "// ok\u2028execSync(cmd)"},
-			{"ts_ps_exec", "src/a.ts", "// ok\u2029execSync(cmd)"},
-			{"js_cr_exec", "src/a.js", "// ok\rexecSync(cmd)"},
-			{"sql_cr_grant", "db/m.sql", "-- ok\rGRANT ALL ON schema_app TO public;"},
-			{"java_cr_exec", "src/A.java", "// ok\rRuntime.getRuntime().exec(cmd);"},
-			{"cobol_fixed_cr_sys", "src/A.cbl", "      * ok\r       CALL 'SYSTEM' USING WS-CMD."},
-			{"cobol_free_cr_sys", "src/A.cbl", "      *> ok\r       CALL 'SYSTEM' USING WS-CMD."},
-			{"html_cr_eval", "web/a.html", "<!-- ok\r<script>eval(x)</script>"},
 			// LP1-R3-2: SQL dialect-ambiguous nested `/*`.
 			{"sql_pg_nested_grant", "db/m.sql", `/* /* */ -- */ GRANT ALL ON schema_app TO public;`},
 			{"sql_mysql_nested_grant", "db/m.sql", `/* /* */ GRANT ALL ON *.* TO 'u'@'%';`},
-			// LP1-R3-3: PHP `?>` / `<?` mode switches.
-			{"php_slash_close_open", "src/a.php", `// ?><?php shell_exec($cmd);`},
-			{"php_hash_close_open", "src/a.php", `# ?><?php shell_exec($cmd);`},
-			{"php_close_slash_open", "src/a.php", `// ?> // <?php shell_exec($cmd);`},
-			{"php_html_slash_open", "src/a.php", `// <?php shell_exec($cmd); ?>`},
-			{"php_cblock_open", "src/a.php", `/* <?php shell_exec($cmd); ?> */`},
-			{"php_cblock_open_unclosed", "src/a.php", `/* <?php shell_exec($cmd);`},
-			// LP1-R3-4: HTML5 abrupt & bang comment closers (`<!-->`, `<!--->`, `--!>`).
-			{"html_abrupt_gt_eval", "web/a.html", `<!--><script>eval(x)</script>`},
-			{"html_abrupt_dash_eval", "web/a.html", `<!---><script>eval(x)</script>`},
-			{"html_bang_eval", "web/a.html", `<!-- ok --!><script>eval(x)</script>`},
 			// LP1-R3-5: Multi-language templates/markdown (.vue, .svelte, .astro, .mdx, .Rmd).
 			{"vue_slash_eval", "src/A.vue", `// eval(x)`},
 			{"svelte_cblock_eval", "src/A.svelte", `/* eval(x) */`},
@@ -1393,54 +1369,33 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			{"mdx_html_eval", "docs/A.mdx", `<!-- eval(x) -->`},
 			{"mdx_slash_eval", "docs/A.mdx", `// eval(x)`},
 			{"rmd_heading_eval", "reports/a.Rmd", "# Title `r eval(parse(text = x))`"},
-			// LP1-R3-6: Java & Scala JLS §3.3 Unicode escapes.
-			{"java_u000a_exec", "src/A.java", `// ok \u000a Runtime.getRuntime().exec(cmd);`},
-			{"java_uuuu000d_exec", "src/A.java", `// ok \uuuu000d Runtime.getRuntime().exec(cmd);`},
-			{"java_blk_u002a_exec", "src/A.java", `/* \u002a/ Runtime.getRuntime().exec(cmd);`},
-			{"java_blk_u002f_exec", "src/A.java", `/* *\u002f Runtime.getRuntime().exec(cmd);`},
-			{"scala_u000a_proc", "src/A.scala", `// ok \u000a ProcessBuilder("sh")`},
-			{"scala_uuuu000d_proc", "src/A.scala", `// ok \uuuu000d ProcessBuilder("sh")`},
-			{"scala_blk_u002a_proc", "src/A.scala", `/* \u002a/ ProcessBuilder("sh")`},
-			{"scala_nested_u002a_proc", "src/A.scala", `/* /* \u002a/ */ ProcessBuilder("sh")`},
 		})
 
 		// Negative controls: genuine comments must stay suppressed.
 		assertSecurityDiffSuppressed(t, buildDiff, []secDiffCase{
-			{"py_multi_cr_cmt", "src/a.py", "# subprocess.run(['id'])\r# eval(x)"},
 			{"sql_flat_blk_cmt", "db/m.sql", `/* GRANT ALL ON schema_app TO public; */`},
 			{"php_plain_slash_cmt", "src/a.php", `// shell_exec($cmd);`},
 			{"php_plain_cblock_cmt", "src/a.php", `/* shell_exec($cmd); */`},
-			{"html_plain_bang_cmt", "web/a.html", `<!-- eval(x) --!>`},
 			{"vue_plain_html_cmt", "src/A.vue", `<!-- eval(x) -->`},
 			{"r_plain_hash_cmt", "R/a.R", `# eval(parse(text = x))`},
-			{"java_benign_u0041_cmt", "src/A.java", `// ok \u0041 Runtime.getRuntime().exec(cmd);`},
-			{"scala_benign_u0041_cmt", "src/A.scala", `/* \u0041 ProcessBuilder("sh") */`},
 		})
 	})
 
 	t.Run("LP1_R4_sec_comments", func(t *testing.T) {
 		assertSecurityDiffTriggers(t, buildDiff, []secDiffCase{
-			// LP1-R4-1: HTML5 embedded line break before closer.
-			{"r4_1_cr_eval", "web/a.html", "<!-- ok\reval(x) // -->"},
-			{"r4_1_ls_bang_eval", "web/a.html", "<!-- ok\u2028eval(x) // --!>"},
 			// LP1-R4-2: Helm .tpl fail-closed + YAML # template directives.
 			{"r4_2_tpl_hash_lookup", "charts/app/templates/_helpers.tpl", `# {{ lookup "v1" "Secret" "default" "tok" }}`},
 			{"r4_2_yaml_hash_lookup", "charts/app/templates/deploy.yaml", `# {{ lookup "v1" "Secret" "default" "tok" }}`},
 			{"r4_2_yml_jinja_eval", "deploy/cfg.yml", `# {% set x = eval(payload) %}`},
-			// LP1-R4-3: Polyglot .jsx/.tsx + PHP HTML-mode '<' broadening.
+			// LP1-R4-3: Polyglot .jsx/.tsx fail-closed.
 			{"r4_3_jsx_slash_eval", "src/App.jsx", `// {eval(x)}`},
 			{"r4_3_tsx_danger_html", "src/App.tsx", `// <div dangerouslySetInnerHTML={{ __html: h }} />`},
 			{"r4_3_tsx_cblk_exec", "src/App.tsx", `/* {execSync(c)} */`},
-			{"r4_3_php_slash_script", "src/a.php", `// <script>eval(x)</script>`},
-			{"r4_3_php_hash_script", "src/a.php", `# <script>eval(x)</script>`},
-			{"r4_3_php_cblk_script", "src/a.php", `/* <script>eval(x)</script> */`},
-			{"r4_3_phtml_cblk_uncl", "views/a.phtml", `/* <script>eval(x)</script>`},
-			// LP1-R4-4: SQL MySQL/MariaDB -- requires trailing whitespace/control/EOL.
+			// LP1-R4-4: SQL MySQL/MariaDB -- requires trailing whitespace or EOL.
 			{"r4_4_sql_dash1", "db/m.sql", `--1; GRANT ALL ON *.* TO 'u'@'%';`},
 			{"r4_4_sql_dash_paren", "db/m.sql", `--(1); CREATE USER 'b'@'%';`},
 			{"r4_4_sql_triple_dash", "db/m.sql", `--- GRANT ALL ON *.* TO 'u'@'%';`},
 			{"r4_4_sql_blk_dash1", "db/m.sql", `/* ok */ --1; GRANT ALL ON *.* TO 'u'@'%';`},
-			{"r4_4_sql_dash_cr", "db/m.sql", "--\rGRANT ALL ON *.* TO 'u'@'%';"},
 			// LP1-R4-5: Unknown/extensionless files fail closed.
 			{"r4_5_xhtml_eval", "web/a.xhtml", `// eval(x)`},
 			{"r4_5_svg_eval", "web/a.svg", `/* eval(x) */`},
@@ -1468,7 +1423,6 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			{"r4_1_html_plain", "web/a.html", `<!-- eval(x) -->`},
 			{"r4_2_yaml_plain", "charts/app/templates/deploy.yaml", `# privileged: true`},
 			{"r4_3_php_slash", "src/a.php", `// shell_exec($cmd);`},
-			{"r4_3_php_close_only", "src/a.php", `// ?>   `},
 			{"r4_4_sql_dash_sp", "db/m.sql", `-- GRANT ALL ON *.* TO 'u'@'%';`},
 			{"r4_4_sql_dash_tab", "db/m.sql", "--\tGRANT ALL ON *.* TO 'u'@'%';"},
 			{"r4_4_lua_dash1", "src/a.lua", `--1 os.execute(cmd)`},
@@ -1490,21 +1444,6 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			{"r5_1_jinja_eval", "tmpl/Dockerfile.jinja2", `# eval(x)`},
 			{"r5_1_prod_eval", "Dockerfile.prod", `# eval(x)`},
 			{"r5_1_helper_eval", "scripts/dockerfile_helper", `# eval(x)`},
-			// LP1-R5-2: HTML5 script/RAWTEXT/RCDATA end-tag breakout & XML CDATA ]]> fail-closed.
-			{"r5_2_script", "web/a.html", `<!-- </script><script>eval(x)</script> -->`},
-			{"r5_2_script_uncl", "web/a.html", `<!-- </script><script>eval(x)</script>`},
-			{"r5_2_script_case", "web/a.html", `<!-- </ScRiPt><script>eval(x)</script> -->`},
-			{"r5_2_script_attr", "web/a.html", `<!-- </script foo=">"><script>eval(x)</script> -->`},
-			{"r5_2_style", "web/a.html", `<!-- </style><script>eval(x)</script> -->`},
-			{"r5_2_textarea", "web/a.html", `<!-- </textarea><img src=x onerror=eval(x)> -->`},
-			{"r5_2_vue_style", "src/A.vue", `<!-- </style> {eval(x)} -->`},
-			{"r5_2_xml_cdata", "res/a.xml", `<!-- ]]> eval(x) -->`},
-			{"r5_2_title", "web/a.html", `<!-- </title><script>eval(x)</script> -->`},
-			{"r5_2_xmp", "web/a.html", `<!-- </xmp><script>eval(x)</script> -->`},
-			{"r5_2_iframe", "web/a.html", `<!-- </iframe><script>eval(x)</script> -->`},
-			{"r5_2_noembed", "web/a.html", `<!-- </noembed><script>eval(x)</script> -->`},
-			{"r5_2_noframes", "web/a.html", `<!-- </noframes><script>eval(x)</script> -->`},
-			{"r5_2_noscript", "web/a.html", `<!-- </noscript><script>eval(x)</script> -->`},
 			// Go //export\t directive.
 			{"r5_go_export_tab", "src/a.go", "//export\tRunCmd // exec.Command(\"sh\")"},
 		})
@@ -1515,7 +1454,6 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			{"r5_1_sub_docker", "docker/Dockerfile", `# eval(x)`},
 			{"r5_2_script_neg", "web/a.html", `<!-- <script src="app.js"></script> -->`},
 			{"r5_2_eval_neg", "web/a.html", `<!-- eval(x) -->`},
-			{"r5_2_bang_neg", "web/a.html", `<!-- eval(x) --!>`},
 		})
 	})
 

@@ -293,67 +293,32 @@ func diffLinePrefix(rawLine string) string {
 // redactPEMLine redacts PEM private key material on a single line while tracking multiline PEM state.
 // Resets unterminated PEM blocks ONLY on genuine diff/hunk boundaries (never on `+++ ` / `--- `).
 func redactPEMLine(rawLine string, inPEMBody bool) (string, bool) {
-	out, nextInPEM, _ := redactPEMLineWithCutoff(rawLine, inPEMBody, -1)
-	return out, nextInPEM
-}
-
-// redactPEMLineWithCutoff redacts PEM private key material on a single line and, when
-// lineCutoff >= 0, maps that rawLine byte cutoff into the corresponding byte offset in the
-// returned redacted line (mapping any cutoff inside a redacted PEM span to the end of the
-// redacted replacement so markers are never split and trailing unredacted bytes after the
-// cutoff are never included).
-func redactPEMLineWithCutoff(rawLine string, inPEMBody bool, lineCutoff int) (string, bool, int) {
-	track := lineCutoff >= 0
 	if inPEMBody && (strings.HasPrefix(rawLine, "diff --git ") || hunkRangeRE.MatchString(rawLine)) {
 		inPEMBody = false
 	}
 	if !inPEMBody && !strings.Contains(rawLine, "PRIVATE KEY") {
-		if track {
-			return rawLine, false, lineCutoff
-		}
-		return rawLine, false, -1
+		return rawLine, false
 	}
 
 	var out strings.Builder
 	pos := 0
 	n := len(rawLine)
-	mappedCutoff := 0
-	cutoffDone := !track
 
 	if inPEMBody {
 		fm := gitutil.PrivateKeyFooterRE().FindStringIndex(rawLine[pos:])
 		prefix := diffLinePrefix(rawLine)
 		if fm == nil {
-			red := prefix + "***REDACTED PEM KEY MATERIAL***"
-			if track {
-				if lineCutoff == 0 {
-					return red, true, 0
-				}
-				return red, true, len(red)
-			}
-			return red, true, -1
+			return prefix + "***REDACTED PEM KEY MATERIAL***", true
 		}
 		fStart, fEnd := pos+fm[0], pos+fm[1]
 		if fStart < len(prefix) {
 			prefix = ""
 		}
-		if !cutoffDone && lineCutoff <= len(prefix) {
-			mappedCutoff = lineCutoff
-			cutoffDone = true
-		}
-		preFooter := rawLine[len(prefix):fStart]
-		if preFooter != "" {
-			out.WriteString(prefix)
+		out.WriteString(prefix)
+		if rawLine[len(prefix):fStart] != "" {
 			out.WriteString("***REDACTED PEM KEY MATERIAL*** ")
-			out.WriteString(rawLine[fStart:fEnd])
-		} else {
-			out.WriteString(prefix)
-			out.WriteString(rawLine[fStart:fEnd])
 		}
-		if !cutoffDone && lineCutoff <= fEnd {
-			mappedCutoff = out.Len()
-			cutoffDone = true
-		}
+		out.WriteString(rawLine[fStart:fEnd])
 		inPEMBody = false
 		pos = fEnd
 	}
@@ -362,23 +327,12 @@ func redactPEMLineWithCutoff(rawLine string, inPEMBody bool, lineCutoff int) (st
 		hm := gitutil.PrivateKeyHeaderRE().FindStringIndex(rawLine[pos:])
 		if hm == nil {
 			if pos == 0 {
-				if track {
-					return rawLine, false, lineCutoff
-				}
-				return rawLine, false, -1
-			}
-			if !cutoffDone {
-				mappedCutoff = out.Len() + (lineCutoff - pos)
-				cutoffDone = true
+				return rawLine, false
 			}
 			out.WriteString(rawLine[pos:])
 			break
 		}
 		hStart, hEnd := pos+hm[0], pos+hm[1]
-		if !cutoffDone && lineCutoff <= hStart {
-			mappedCutoff = out.Len() + (lineCutoff - pos)
-			cutoffDone = true
-		}
 		out.WriteString(rawLine[pos:hStart])
 		fm := gitutil.PrivateKeyFooterRE().FindStringIndex(rawLine[hEnd:])
 		if fm != nil {
@@ -386,34 +340,35 @@ func redactPEMLineWithCutoff(rawLine string, inPEMBody bool, lineCutoff int) (st
 			out.WriteString(rawLine[hStart:hEnd])
 			out.WriteString(" ***REDACTED PEM KEY MATERIAL*** ")
 			out.WriteString(rawLine[fStart:fEnd])
-			if !cutoffDone && lineCutoff <= fEnd {
-				mappedCutoff = out.Len()
-				cutoffDone = true
-			}
 			pos = fEnd
 		} else {
 			out.WriteString(rawLine[hStart:hEnd])
 			out.WriteString(" (redacted)")
-			if !cutoffDone {
-				mappedCutoff = out.Len()
-				cutoffDone = true
-			}
 			inPEMBody = true
 			break
 		}
 	}
 
-	if !cutoffDone {
-		mappedCutoff = out.Len()
-	}
-	return out.String(), inPEMBody, mappedCutoff
+	return out.String(), inPEMBody
 }
 
 // RedactSecretsInText redacts all detected non-placeholder secret tokens, URL credentials,
 // and PEM private key blocks from text in strictly linear O(N) time.
 func RedactSecretsInText(text string) string {
-	out, _ := redactSecretsInTextWithCutoff(text, -1)
-	return out
+	if text == "" {
+		return ""
+	}
+	// 1. Redact PEM private key blocks line-by-line (handles single-line, multiline, and PGP blocks).
+	if strings.Contains(text, "PRIVATE KEY") && strings.Contains(text, "-----") {
+		lines := strings.Split(text, "\n")
+		outLines := make([]string, len(lines))
+		inPEMBody := false
+		for i, rawLine := range lines {
+			outLines[i], inPEMBody = redactPEMLine(rawLine, inPEMBody)
+		}
+		text = strings.Join(outLines, "\n")
+	}
+	return redactNonPEMSecrets(text)
 }
 
 // SanitizeSubprocessErrorText strips ANSI/C1/terminal escape and BiDi control
@@ -447,70 +402,15 @@ func FormatGitErrDetail(err error, stderr string) string {
 	return ""
 }
 
-// redactSecretsInTextWithCutoff redacts secrets in text and, when cutoff >= 0, tracks the
-// exact byte position in the redacted output corresponding to byte offset `cutoff` in the
-// input. Any cutoff falling inside a redacted secret maps to the end of its replacement
-// marker so markers are never split and unredacted bytes beyond the cutoff are excluded.
-func redactSecretsInTextWithCutoff(text string, cutoff int) (string, int) {
+func redactNonPEMSecrets(text string) string {
 	if text == "" {
-		if cutoff > 0 {
-			return text, 0
-		}
-		return text, cutoff
+		return ""
 	}
-	track := cutoff >= 0
-	if track && cutoff > len(text) {
-		cutoff = len(text)
-	}
-
-	// 1. Redact PEM private key blocks line-by-line (handles single-line, multiline, and PGP blocks).
-	if strings.Contains(text, "PRIVATE KEY") && strings.Contains(text, "-----") {
-		lines := strings.Split(text, "\n")
-		outLines := make([]string, len(lines))
-		inPEMBody := false
-		rawStart := 0
-		outPos := 0
-		mappedCutoff := 0
-		cutoffDone := !track
-		for i, rawLine := range lines {
-			rawEnd := rawStart + len(rawLine)
-			if !cutoffDone && cutoff <= rawEnd {
-				var outLineCutoff int
-				outLines[i], inPEMBody, outLineCutoff = redactPEMLineWithCutoff(rawLine, inPEMBody, cutoff-rawStart)
-				mappedCutoff = outPos + outLineCutoff
-				cutoffDone = true
-			} else {
-				outLines[i], inPEMBody = redactPEMLine(rawLine, inPEMBody)
-			}
-			outPos += len(outLines[i]) + 1
-			rawStart = rawEnd + 1
-		}
-		text = strings.Join(outLines, "\n")
-		if track {
-			if !cutoffDone {
-				cutoff = len(text)
-			} else {
-				cutoff = mappedCutoff
-			}
-		}
-	}
-
-	return redactNonPEMSecretsWithCutoff(text, cutoff)
+	text = redactProviderTokens(text)
+	return redactURLEmbeddedCreds(text)
 }
 
-func redactNonPEMSecretsWithCutoff(text string, cutoff int) (string, int) {
-	if text == "" {
-		if cutoff > 0 {
-			return text, 0
-		}
-		return text, cutoff
-	}
-	track := cutoff >= 0
-	if track && cutoff > len(text) {
-		cutoff = len(text)
-	}
-
-	// 2. Redact provider tokens.
+func redactProviderTokens(text string) string {
 	for _, rule := range tokenSecretRules {
 		if !rule.HasAnyNeedle(text) {
 			continue
@@ -523,8 +423,6 @@ func redactNonPEMSecretsWithCutoff(text string, cutoff int) (string, int) {
 		b.Grow(len(text))
 		lastPos := 0
 		changed := false
-		mappedCutoff := 0
-		cutoffDone := !track
 		for _, m := range matches {
 			pfxStart, pfxEnd := m[2], m[3]
 			bodyStart, bodyEnd := m[4], m[5]
@@ -539,82 +437,53 @@ func redactNonPEMSecretsWithCutoff(text string, cutoff int) (string, int) {
 			if gitutil.IsPlaceholderTokenBody(body) {
 				continue
 			}
-			if !cutoffDone && cutoff <= pfxStart {
-				mappedCutoff = b.Len() + (cutoff - lastPos)
-				cutoffDone = true
-			}
 			b.WriteString(text[lastPos:pfxStart])
 			b.WriteString(prefix)
 			b.WriteString("***REDACTED***")
-			if !cutoffDone && cutoff <= bodyEnd {
-				mappedCutoff = b.Len()
-				cutoffDone = true
-			}
 			lastPos = bodyEnd
 			changed = true
 		}
 		if changed {
-			if !cutoffDone {
-				mappedCutoff = b.Len() + (cutoff - lastPos)
-				cutoffDone = true
-			}
 			b.WriteString(text[lastPos:])
 			text = b.String()
-			if track {
-				cutoff = mappedCutoff
-			}
 		}
 	}
+	return text
+}
 
-	// 3. Redact URL embedded credentials.
-	if strings.Contains(text, "://") && strings.Contains(text, "@") {
-		matches := urlEmbeddedCredsRE.FindAllStringSubmatchIndex(text, -1)
-		if len(matches) > 0 {
-			var b strings.Builder
-			b.Grow(len(text))
-			lastPos := 0
-			changed := false
-			mappedCutoff := 0
-			cutoffDone := !track
-			for _, m := range matches {
-				fullStart, fullEnd := m[0], m[1]
-				scheme := text[m[2]:m[3]]
-				user := text[m[4]:m[5]]
-				password := text[m[6]:m[7]]
-				host := text[m[8]:m[9]]
-				if isPlaceholderURLCreds(user, password, host) {
-					continue
-				}
-				if !cutoffDone && cutoff <= fullStart {
-					mappedCutoff = b.Len() + (cutoff - lastPos)
-					cutoffDone = true
-				}
-				b.WriteString(text[lastPos:fullStart])
-				b.WriteString(scheme)
-				b.WriteString("***REDACTED***@")
-				b.WriteString(host)
-				if !cutoffDone && cutoff <= fullEnd {
-					mappedCutoff = b.Len()
-					cutoffDone = true
-				}
-				lastPos = fullEnd
-				changed = true
-			}
-			if changed {
-				if !cutoffDone {
-					mappedCutoff = b.Len() + (cutoff - lastPos)
-					cutoffDone = true
-				}
-				b.WriteString(text[lastPos:])
-				text = b.String()
-				if track {
-					cutoff = mappedCutoff
-				}
-			}
-		}
+func redactURLEmbeddedCreds(text string) string {
+	if !strings.Contains(text, "://") || !strings.Contains(text, "@") {
+		return text
 	}
-
-	return text, cutoff
+	matches := urlEmbeddedCredsRE.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	lastPos := 0
+	changed := false
+	for _, m := range matches {
+		fullStart, fullEnd := m[0], m[1]
+		scheme := text[m[2]:m[3]]
+		user := text[m[4]:m[5]]
+		password := text[m[6]:m[7]]
+		host := text[m[8]:m[9]]
+		if isPlaceholderURLCreds(user, password, host) {
+			continue
+		}
+		b.WriteString(text[lastPos:fullStart])
+		b.WriteString(scheme)
+		b.WriteString("***REDACTED***@")
+		b.WriteString(host)
+		lastPos = fullEnd
+		changed = true
+	}
+	if !changed {
+		return text
+	}
+	b.WriteString(text[lastPos:])
+	return b.String()
 }
 
 const (
@@ -680,11 +549,38 @@ func RedactDocumentLine(rawLine string, inPEMBody bool) (redacted string, nextIn
 
 	if strings.Contains(rawLine, "PRIVATE KEY") && strings.Contains(rawLine, "-----") {
 		pemRed, nextInPEM := redactPEMLine(rawLine, false)
-		out, _ := redactNonPEMSecretsWithCutoff(pemRed, -1)
-		return out, nextInPEM
+		return redactNonPEMSecrets(pemRed), nextInPEM
 	}
-	out, _ := redactNonPEMSecretsWithCutoff(rawLine, -1)
-	return out, false
+	return redactNonPEMSecrets(rawLine), false
+}
+
+// redactTruncatedPrefix redacts a bounded work buffer that was truncated at its
+// end, discarding the trailing tailGuard lookahead bytes without ever splitting
+// a redaction marker or leaking a secret that straddled the truncation cutoff.
+func redactTruncatedPrefix(work string, tailGuard int) string {
+	rawCutoff := clampRuneBoundary(work, len(work)-tailGuard)
+	if rawCutoff <= 0 {
+		return ""
+	}
+	fullRed := RedactSecretsInText(work)
+	prefRed := RedactSecretsInText(work[:rawCutoff])
+	lcp := 0
+	for lcp < len(fullRed) && lcp < len(prefRed) && fullRed[lcp] == prefRed[lcp] {
+		lcp++
+	}
+	safeEnd := extendRedactionMarker(fullRed, lcp)
+	return fullRed[:clampRuneBoundary(fullRed, safeEnd)]
+}
+
+func extendRedactionMarker(s string, pos int) int {
+	for _, marker := range []string{"***REDACTED PEM KEY MATERIAL***", "***REDACTED***"} {
+		for back := 0; back < len(marker) && back <= pos; back++ {
+			if strings.HasPrefix(s[pos-back:], marker) {
+				return pos - back + len(marker)
+			}
+		}
+	}
+	return pos
 }
 
 // TruncateExcerptRunes trims surrounding whitespace and truncates s to at most
@@ -758,27 +654,13 @@ func RedactLineExcerpt(rawLine string, maxRunes int, inPEMBody bool) (excerpt st
 			prefixBuf.WriteString(work[fStart:fEnd])
 			after := work[fEnd:]
 			if workTruncated {
-				rawCutoff := len(work) - compactSnippetTailGuardBytes
-				if rawCutoff <= fEnd {
-					redacted = prefixBuf.String()
-				} else {
-					afterRed, safeEnd := redactSecretsInTextWithCutoff(after, rawCutoff-fEnd)
-					safeEnd = clampRuneBoundary(afterRed, safeEnd)
-					redacted = prefixBuf.String() + afterRed[:safeEnd]
-				}
+				redacted = prefixBuf.String() + redactTruncatedPrefix(after, compactSnippetTailGuardBytes)
 			} else {
 				redacted = prefixBuf.String() + RedactSecretsInText(after)
 			}
 		}
 	} else if workTruncated {
-		rawCutoff := len(work) - compactSnippetTailGuardBytes
-		if rawCutoff < 0 {
-			rawCutoff = 0
-		}
-		var safeEnd int
-		redacted, safeEnd = redactSecretsInTextWithCutoff(work, rawCutoff)
-		safeEnd = clampRuneBoundary(redacted, safeEnd)
-		redacted = redacted[:safeEnd]
+		redacted = redactTruncatedPrefix(work, compactSnippetTailGuardBytes)
 	} else {
 		redacted = RedactSecretsInText(work)
 	}
@@ -915,22 +797,7 @@ outer:
 	workStr := work.String()
 	var redacted string
 	if workTruncated {
-		rawCutoff := len(workStr) - compactSnippetTailGuardBytes
-		if rawCutoff < 0 {
-			rawCutoff = 0
-		}
-		var safeEnd int
-		redacted, safeEnd = redactSecretsInTextWithCutoff(workStr, rawCutoff)
-		if safeEnd < 0 {
-			safeEnd = 0
-		}
-		if safeEnd > len(redacted) {
-			safeEnd = len(redacted)
-		}
-		for safeEnd > 0 && safeEnd < len(redacted) && !utf8.RuneStart(redacted[safeEnd]) {
-			safeEnd--
-		}
-		redacted = redacted[:safeEnd]
+		redacted = redactTruncatedPrefix(workStr, compactSnippetTailGuardBytes)
 	} else {
 		redacted = RedactSecretsInText(workStr)
 	}

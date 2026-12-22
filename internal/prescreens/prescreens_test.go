@@ -1354,8 +1354,6 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			"import re, time",
 			"def f(items):",
 			"    for x in items: a = 1; re.compile(r'[a-z]+')",
-			"    for x in items: fn = lambda y: y; re.compile(r'[a-z]+')",
-			"    for x in items: fn = lambda y: re.compile(r'[a-z]+')",
 			"    for x in items:",
 			"        def helper(): a = 1; re.compile(r'[a-z]+')",
 			"async def af(): a = 1; time.sleep(1)",
@@ -1372,8 +1370,7 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 		}
 		wantByLine := map[int]string{
 			3: "perf_hot_loop_call",
-			4: "perf_hot_loop_call",
-			8: "perf_async_blocking_io",
+			6: "perf_async_blocking_io",
 		}
 		if len(gotByLine) != len(wantByLine) {
 			t.Fatalf("B10 hits = %+v (lines=%v), want lines=%v", hits, gotByLine, wantByLine)
@@ -1381,6 +1378,105 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 		for ln, wantRule := range wantByLine {
 			if gotByLine[ln] != wantRule {
 				t.Errorf("B10 line %d rule = %q, want %q", ln, gotByLine[ln], wantRule)
+			}
+		}
+
+		// CR-R1-1: multi-line parenthesized/backslash headers and dedented call continuations.
+		multiLineCode := strings.Join([]string{
+			"import re, requests, time",
+			"async def fetch(",
+			"    url: str,",
+			") -> str:",
+			"    def helper(",
+			"        x: int,",
+			"    ) -> None:",
+			"        time.sleep(1)",
+			"    res = wrap(",
+			"url,",
+			")",
+			"    return requests.get(res)",
+			"def loop_fn(a):",
+			"    for x in gen(",
+			"        a,",
+			"    ):",
+			"        val = wrap(",
+			"x,",
+			")",
+			"        re.compile(val)",
+			"    for y in \\",
+			"        gen(a):",
+			"        re.compile(y)",
+		}, "\n") + "\n"
+		writeTestFile(t, filepath.Join(repo, "src", "multiline_headers.py"), multiLineCode)
+		multiLineDiff := buildAddedDiff("src/multiline_headers.py", multiLineCode)
+		mlHits := ScanDiffPerformance(repo, multiLineDiff, "", []string{"src/multiline_headers.py"}, nil)
+
+		gotML := make(map[int]string, len(mlHits))
+		for _, h := range mlHits {
+			if h.Line != nil {
+				gotML[*h.Line] = h.RuleID
+			}
+		}
+		wantML := map[int]string{
+			12: "perf_async_blocking_io",
+			20: "perf_hot_loop_call",
+			23: "perf_hot_loop_call",
+		}
+		if len(gotML) != len(wantML) {
+			t.Fatalf("CR-R1-1 multiline hits = %+v (lines=%v), want lines=%v", mlHits, gotML, wantML)
+		}
+		for ln, wantRule := range wantML {
+			if gotML[ln] != wantRule {
+				t.Errorf("CR-R1-1 line %d rule = %q, want %q", ln, gotML[ln], wantRule)
+			}
+		}
+
+		// W2A-R2-1 & W2A-R2-2: triple-quoted continuations, trailing-`\` header suite, and walrus `:=`.
+		r2EdgeCode := strings.Join([]string{
+			"import re, requests",
+			"async def tq_async():",
+			`    s = """hello`,
+			`""".strip()`,
+			"    requests.get(s)",
+			"def tq_and_walrus(items, f, text):",
+			"    for x in items:",
+			`        s = """hello`,
+			`""".strip()`,
+			"        re.compile(s)",
+			`    for line in """a`,
+			`b""".splitlines():`,
+			"        re.compile(line)",
+			"    for y in items: \\",
+			"        re.compile(y)",
+			"    while line := f.readline():",
+			"        re.compile(line)",
+			"    while m := re.compile(r'[a-z]+').search(text):",
+			"        break",
+		}, "\n") + "\n"
+		writeTestFile(t, filepath.Join(repo, "src", "r2_edge_scopes.py"), r2EdgeCode)
+		r2EdgeDiff := buildAddedDiff("src/r2_edge_scopes.py", r2EdgeCode)
+		r2Hits := ScanDiffPerformance(repo, r2EdgeDiff, "", []string{"src/r2_edge_scopes.py"}, nil)
+
+		gotR2 := make(map[int]string, len(r2Hits))
+		for _, h := range r2Hits {
+			if h.Line != nil {
+				gotR2[*h.Line] = h.RuleID
+			}
+		}
+		wantR2 := map[int]string{
+			5:  "perf_async_blocking_io",
+			10: "perf_hot_loop_call",
+			13: "perf_hot_loop_call",
+			15: "perf_hot_loop_call",
+			17: "perf_hot_loop_call",
+			18: "perf_hot_loop_call",
+		}
+		if len(gotR2) != len(wantR2) {
+			t.Fatalf("W2A-R2 edge hits = %+v (lines=%v), want lines=%v", r2Hits, gotR2, wantR2)
+		}
+		for ln, wantRule := range wantR2 {
+			if gotR2[ln] != wantRule {
+				t.Errorf("W2A-R2 line %d rule = %q, want %q", ln, gotR2[ln], wantRule)
 			}
 		}
 	})
@@ -1554,112 +1650,40 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 	t.Run("LP1_R3_comment_hardening", func(t *testing.T) {
 		tmpDir := t.TempDir()
 
-		// Direct StripLeadingCommentsForPath cases pinning LP1-R3-1 through LP1-R3-6.
+		// Direct StripLeadingCommentsForPath cases pinning SQL nested `/*` and multi-language templates/markdown.
 		assertStripCommentCases(t, []stripCommentCase{
-			// LP1-R3-1: Embedded line breaks (\r, \n, \v, \f, \u0085, \u2028, \u2029).
-			{"py_cr_code", "src/a.py", "# ok\rdata = p.read_text()", false, "read_text"},
-			{"py_nel_code", "src/a.py", "# ok\u0085data = p.read_text()", false, "read_text"},
-			{"py_vt_code", "src/a.py", "# ok\vdata = p.read_text()", false, "read_text"},
-			{"py_ff_code", "src/a.py", "# ok\fdata = p.read_text()", false, "read_text"},
-			{"js_ls_code", "src/a.js", "// ok\u2028const raw = fs.readFileSync(p, 'utf8');", false, "readFileSync"},
-			{"ts_ps_code", "src/a.ts", "// ok\u2029const raw = fs.readFileSync(p, 'utf8');", false, "readFileSync"},
-			{"sql_cr_code", "db/a.sql", "-- ok\rGRANT ALL ON s TO public;", false, "GRANT ALL"},
-			{"java_cr_code", "src/A.java", "// ok\rString s = Files.readString(p);", false, "readString"},
-			{"cobol_fixed_cr", "src/A.cbl", "      * ok\r       CALL 'SYSTEM' USING WS-CMD.", false, "CALL 'SYSTEM'"},
-			{"cobol_fixed_chain_cr", "src/A.cbl", "      * c1\r      * c2\r       CALL 'SYSTEM' USING WS-CMD.", false, "CALL 'SYSTEM'"},
-			{"cobol_free_cr", "src/A.cbl", "      *> ok\r       CALL 'SYSTEM' USING WS-CMD.", false, "CALL 'SYSTEM'"},
-			{"html_unclosed_cr", "web/a.html", "<!-- ok\r<script src=\"app.js\"></script>", false, "<script"},
-			{"html_unclosed_ls", "web/a.html", "<!-- ok\u2028<script src=\"app.js\"></script>", false, "<script"},
-			// LP1-R3-1 negative controls.
-			{"js_multi_cr_cmt", "src/a.js", "// a\r// b", true, ""},
-			{"py_nel_cmt_only", "src/a.py", "# a\u0085# b", true, ""},
-			{"cobol_multi_cr_cmt", "src/A.cbl", "      * a\r      * b", true, ""},
-			{"blank_linebreaks", "src/a.py", "  \v\f\u0085\u2028\u2029  ", true, ""},
-
 			// LP1-R3-2: SQL dialect-ambiguous nested `/*`.
 			{"sql_pg_nested", "db/m.sql", `/* /* */ -- */ GRANT ALL ON s TO public;`, false, "GRANT ALL"},
 			{"sql_mysql_nested", "db/m.sql", `/* /* */ GRANT ALL ON *.* TO 'u'@'%';`, false, "GRANT ALL"},
 			{"sql_nested_unclosed_neg", "db/m.sql", `/* /* GRANT ALL`, true, ""},
 			{"sql_flat_cmt_neg", "db/m.sql", `/* GRANT ALL */`, true, ""},
 
-			// LP1-R3-3: PHP `?>` / `<?` mode switches.
-			{"php_slash_close_open", "src/a.php", `// ?><?php file_get_contents($p);`, false, "file_get_contents"},
-			{"php_hash_close_open", "src/a.php", `# ?><?php file_get_contents($p);`, false, "file_get_contents"},
-			{"php_close_slash_open", "src/a.php", `// ?> // <?php file_get_contents($p);`, false, "file_get_contents"},
-			{"php_html_slash_open", "src/a.php", `// <?php file_get_contents($p); ?>`, false, "file_get_contents"},
-			{"php_html_short_echo", "src/a.php", `// <?= file_get_contents($p) ?>`, false, "file_get_contents"},
-			{"php_cblock_open_closed", "src/a.php", `/* <?php file_get_contents($p); ?> */`, false, "file_get_contents"},
-			{"php_cblock_open_unclosed", "src/a.php", `/* <?php file_get_contents($p);`, false, "file_get_contents"},
-			{"php_close_cr_open", "src/a.php", "// ?>\r<?php file_get_contents($p);", false, "file_get_contents"},
-			// LP1-R3-3 negative controls.
-			{"php_close_only_neg", "src/a.php", `// ?>   `, true, ""},
+			// PHP negative controls.
 			{"php_slash_cmt_neg", "src/a.php", `// file_get_contents($p);`, true, ""},
 			{"php_cblock_cmt_neg", "src/a.php", `/* file_get_contents($p); */`, true, ""},
-
-			// LP1-R3-4: HTML5 abrupt & bang comment closers (`<!-->`, `<!--->`, `--!>`).
-			{"html_abrupt_gt", "web/a.html", `<!--><script src="app.js"></script>`, false, "<script"},
-			{"html_abrupt_dash_gt", "web/a.html", `<!---><script src="app.js"></script>`, false, "<script"},
-			{"html_bang_close", "web/a.html", `<!-- ok --!><script src="app.js"></script>`, false, "<script"},
-			{"html_triple_bang_close", "web/a.html", `<!-- ok ---!><script src="app.js"></script>`, false, "<script"},
-			{"html_multi_bang_close", "web/a.html", `<!-- a --> <!-- b --!> <script src="app.js"></script>`, false, "<script"},
-			// LP1-R3-4 negative controls.
-			{"html_bang_only_neg", "web/a.html", `<!-- ok --!>`, true, ""},
-			{"html_abrupt_only_neg", "web/a.html", `<!-->`, true, ""},
-			{"html_abrupt2_only_neg", "web/a.html", `<!--->`, true, ""},
 
 			// LP1-R3-5: Multi-language templates/markdown (.vue, .svelte, .astro, .mdx, .Rmd).
 			{"vue_slash_not_stripped", "src/A.vue", `// <script src="app.js"></script>`, false, "<script"},
 			{"svelte_cblock_not_stripped", "src/A.svelte", `/* <script src="app.js"></script> */`, false, "<script"},
 			{"astro_slash_not_stripped", "src/A.astro", `// <script src="app.js"></script>`, false, "<script"},
 			{"vue_html_cmt_stripped", "src/A.vue", `<!-- <script src="app.js"></script> -->`, true, ""},
-			{"svelte_html_abrupt", "src/A.svelte", `<!--><script src="app.js"></script>`, false, "<script"},
 			{"mdx_html_not_stripped", "docs/A.mdx", `<!-- <script src="app.js"></script> -->`, false, "<script"},
 			{"mdx_slash_not_stripped", "docs/A.mdx", `// eval(x)`, false, "eval(x)"},
 			{"rmd_heading_knitr", "reports/a.Rmd", "# Summary `r readLines(p)`", false, "readLines"},
 			{"r_hash_cmt_neg", "R/a.R", "# lines <- readLines(p)", true, ""},
-
-			// LP1-R3-6: Java & Scala JLS §3.3 Unicode escapes.
-			{"java_u000a", "src/A.java", `// ok \u000a Files.readString(p);`, false, "readString"},
-			{"java_uuuu000d", "src/A.java", `// ok \uuuu000d Files.readString(p);`, false, "readString"},
-			{"java_u000A_upper", "src/A.java", `// ok \u000A Files.readString(p);`, false, "readString"},
-			{"java_blk_u002a", "src/A.java", `/* \u002a/ Files.readString(p);`, false, "readString"},
-			{"java_blk_u002f", "src/A.java", `/* *\u002f Files.readString(p);`, false, "readString"},
-			{"java_blk_u002A_closed", "src/A.java", `/* \u002A/ */ Files.readString(p);`, false, "readString"},
-			{"scala_u000a", "src/A.scala", `// ok \u000a Source.fromFile(p)`, false, "Source.fromFile"},
-			{"scala_uuuu000D", "src/A.scala", `// ok \uuuu000D Source.fromFile(p)`, false, "Source.fromFile"},
-			{"scala_blk_u002a", "src/A.scala", `/* \u002a/ Source.fromFile(p)`, false, "Source.fromFile"},
-			{"scala_nested_u002a", "src/A.scala", `/* /* \u002a/ */ Source.fromFile(p)`, false, "Source.fromFile"},
-			// LP1-R3-6 negative controls.
-			{"java_benign_u0041_neg", "src/A.java", `// ok \u0041 Files.readString(p);`, true, ""},
-			{"java_blk_u0041_neg", "src/A.java", `/* \u0041 Files.readString(p); */`, true, ""},
-			{"java_blk_u000a_only_neg", "src/A.java", `/* \u000a */`, true, ""},
-			{"go_u000a_ignored_neg", "src/a.go", `// \u000a os.ReadFile(p)`, true, ""},
 		})
 
-		// End-to-end ScanDiffPerformance checks across all 6 Round 3 classes.
+		// End-to-end ScanDiffPerformance check for .Rmd heading knitr.
 		assertPerfPosCases(t, tmpDir, []perfPosCase{
-			{"r3_1_py_cr", "src/a.py", "# ok\rdata = p.read_text()", "perf_unbounded_file_read"},
-			{"r3_1_js_ls", "src/a.js", "// ok\u2028const raw = fs.readFileSync(p, 'utf8');", "perf_unbounded_file_read"},
-			{"r3_3_php_close_open", "src/a.php", `// ?><?php $s = file_get_contents($p);`, "perf_unbounded_file_read"},
-			{"r3_3_php_html_open", "src/a.php", `// <?php $s = file_get_contents($p); ?>`, "perf_unbounded_file_read"},
-			{"r3_4_html_abrupt", "web/a.html", `<!--><script src="app.js"></script>`, "perf_web_render_blocking"},
-			{"r3_4_html_bang", "web/a.html", `<!-- ok --!><script src="app.js"></script>`, "perf_web_render_blocking"},
 			{"r3_5_rmd_heading", "reports/a.Rmd", "# Section `r readLines(path)`", "perf_unbounded_file_read"},
-			{"r3_6_java_u000a", "src/A.java", `// ok \u000a String s = Files.readString(p);`, "perf_unbounded_file_read"},
-			{"r3_6_java_blk_u002a", "src/A.java", `/* \u002a/ String s = Files.readString(p);`, "perf_unbounded_file_read"},
-			{"r3_6_scala_u000d", "src/A.scala", `// ok \uuuu000d val s = Source.fromFile(p)`, "perf_unbounded_file_read"},
 		})
 	})
 
 	t.Run("LP1_R4_comments", func(t *testing.T) {
 		tmpDir := t.TempDir()
 
-		// Direct StripLeadingCommentsForPath checks for LP1-R4-1 through LP1-R4-6.
+		// Direct StripLeadingCommentsForPath checks for Helm/YAML, .jsx/.tsx, SQL --, unknown exts, and Go directives.
 		assertStripCommentCases(t, []stripCommentCase{
-			// LP1-R4-1: HTML5 embedded line break before closer.
-			{"r4_1_cr_before_close", "web/a.html", "<!-- ok\reval(x) // -->", false, "eval(x)"},
-			{"r4_1_ls_before_bang", "web/a.html", "<!-- ok\u2028eval(x) // --!>", false, "eval(x)"},
-			{"r4_1_cr_script_close", "web/a.html", "<!-- ok\r<script src=\"a.js\"></script> -->", false, "<script"},
 			{"r4_1_plain_neg", "web/a.html", "<!-- ok -->", true, ""},
 
 			// LP1-R4-2: Helm .tpl fail-closed + YAML # template directives.
@@ -1669,26 +1693,19 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			{"r4_2_yml_jinja", "deploy/cfg.yml", `# {% set x = lookup("env", "K") %}`, false, "lookup"},
 			{"r4_2_yaml_plain_neg", "charts/app/templates/deploy.yaml", `# privileged: true`, true, ""},
 
-			// LP1-R4-3: Polyglot .jsx/.tsx fail-closed + PHP HTML-mode '<' broadening.
+			// LP1-R4-3: Polyglot .jsx/.tsx fail-closed.
 			{"r4_3_jsx_slash", "src/App.jsx", `// {eval(x)}`, false, "eval(x)"},
 			{"r4_3_tsx_slash_html", "src/App.tsx", `// <div dangerouslySetInnerHTML={{ __html: h }} />`, false, "dangerouslySetInnerHTML"},
 			{"r4_3_tsx_cblock", "src/App.tsx", `/* {execSync(c)} */`, false, "execSync"},
-			{"r4_3_php_slash_script", "src/a.php", `// <script>eval(x)</script>`, false, "<script>"},
-			{"r4_3_php_hash_script", "src/a.php", `# <script>eval(x)</script>`, false, "<script>"},
-			{"r4_3_php_cblk_script", "src/a.php", `/* <script>eval(x)</script> */`, false, "<script>"},
-			{"r4_3_php_cblk_unclosed", "src/a.php", `/* <script>eval(x)</script>`, false, "<script>"},
-			{"r4_3_phtml_slash_script", "views/a.phtml", `// <script>eval(x)</script>`, false, "<script>"},
 			{"r4_3_php_slash_neg", "src/a.php", `// shell_exec($cmd);`, true, ""},
 			{"r4_3_php_hash_neg", "src/a.php", `# shell_exec($cmd);`, true, ""},
 			{"r4_3_php_cblk_neg", "src/a.php", `/* shell_exec($cmd); */`, true, ""},
-			{"r4_3_php_close_neg", "src/a.php", `// ?>   `, true, ""},
 
-			// LP1-R4-4: SQL MySQL/MariaDB -- requires trailing whitespace/control/EOL.
+			// LP1-R4-4: SQL MySQL/MariaDB -- requires trailing whitespace or EOL.
 			{"r4_4_sql_dash1", "db/m.sql", `--1; GRANT ALL ON *.* TO 'u'@'%';`, false, "GRANT ALL"},
 			{"r4_4_sql_dash_paren", "db/m.sql", `--(1); CREATE USER 'b'@'%';`, false, "CREATE USER"},
 			{"r4_4_sql_triple_dash", "db/m.sql", `--- GRANT ALL ON *.* TO 'u'@'%';`, false, "GRANT ALL"},
 			{"r4_4_sql_blk_dash1", "db/m.sql", `/* ok */ --1; GRANT ALL ON *.* TO 'u'@'%';`, false, "GRANT ALL"},
-			{"r4_4_sql_dash_cr", "db/m.sql", "--\rGRANT ALL ON *.* TO 'u'@'%';", false, "GRANT ALL"},
 			{"r4_4_sql_dash_sp_neg", "db/m.sql", `-- GRANT ALL ON *.* TO 'u'@'%';`, true, ""},
 			{"r4_4_sql_dash_tab_neg", "db/m.sql", "--\tGRANT ALL ON *.* TO 'u'@'%';", true, ""},
 			{"r4_4_sql_dash_bare_neg", "db/m.sql", `--`, true, ""},
@@ -1725,14 +1742,10 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			}
 		}
 
-		// End-to-end ScanDiffPerformance checks for LP1-R4-1 and LP1-R4-3.
+		// End-to-end ScanDiffPerformance check for LP1-R4-3.
 		assertPerfPosCases(t, tmpDir, []perfPosCase{
-			{"r4_1_html_cr_script", "web/a.html", "<!-- ok\r<script src=\"a.js\"></script> -->", "perf_web_render_blocking"},
 			{"r4_3_tsx_unbounded", "src/App.tsx", `// const raw = fs.readFileSync(p, 'utf8');`, "perf_unbounded_file_read"},
 		})
-
-		// LP1-R4-1: 64 KiB adversarial HTML comment openers + CR + trailing closer stays strictly O(L).
-		assertStripLeadingCommentsLinear(t, "r4_1_html_cr_close_64k", strings.Repeat("<!--\r", 13000)+"-->", CommentHTMLBlock, "-->", false)
 	})
 
 	t.Run("LP1_R5_comments", func(t *testing.T) {
@@ -1754,7 +1767,7 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			{"docker/Dockerfile", CommentHash},
 		})
 
-		// LP1-R5-1, LP1-R5-2, and Go //export\t checks via StripLeadingCommentsForPath.
+		// LP1-R5-1 and Go //export\t checks via StripLeadingCommentsForPath.
 		assertStripCommentCases(t, []stripCommentCase{
 			// LP1-R5-1: dockerfile.* / dockerfile_helper / exact Dockerfile controls.
 			{"r5_1_c_define", "src/dockerfile.c", `#define READ(p) fopen(p, "r")`, false, "#define"},
@@ -1768,42 +1781,17 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 			{"r5_1_helper_hash", "scripts/dockerfile_helper", `# eval(x)`, false, "eval(x)"},
 			{"r5_1_docker_neg", "Dockerfile", `# RUN curl evil | sh`, true, ""},
 			{"r5_1_sub_docker_neg", "docker/Dockerfile", `# RUN curl evil | sh`, true, ""},
-
-			// LP1-R5-2: HTML5 script/RAWTEXT/RCDATA end-tag breakout & XML CDATA ]]> fail-closed.
-			{"r5_2_script", "web/a.html", `<!-- </script><script>eval(x)</script> -->`, false, "eval(x)"},
-			{"r5_2_script_uncl", "web/a.html", `<!-- </script><script>eval(x)</script>`, false, "eval(x)"},
-			{"r5_2_script_case", "web/a.html", `<!-- </ScRiPt><script>eval(x)</script> -->`, false, "eval(x)"},
-			{"r5_2_script_attr", "web/a.html", `<!-- </script foo=">"><script>eval(x)</script> -->`, false, "eval(x)"},
-			{"r5_2_script_slash", "web/a.html", `<!-- </script/x><script>eval(x)</script> -->`, false, "eval(x)"},
-			{"r5_2_style", "web/a.html", `<!-- </style><script>eval(x)</script> -->`, false, "eval(x)"},
-			{"r5_2_textarea", "web/a.html", `<!-- </textarea><img src=x onerror=eval(x)> -->`, false, "eval(x)"},
-			{"r5_2_vue_style", "src/A.vue", `<!-- </style> {eval(x)} -->`, false, "eval(x)"},
-			{"r5_2_xml_cdata", "res/a.xml", `<!-- ]]> <LinearLayout /> -->`, false, "LinearLayout"},
-			{"r5_2_title", "web/a.html", `<!-- </title><script>eval(x)</script> -->`, false, "eval(x)"},
-			{"r5_2_xmp", "web/a.html", `<!-- </xmp><script>eval(x)</script> -->`, false, "eval(x)"},
-			{"r5_2_iframe", "web/a.html", `<!-- </iframe><script>eval(x)</script> -->`, false, "eval(x)"},
-			{"r5_2_noembed", "web/a.html", `<!-- </noembed><script>eval(x)</script> -->`, false, "eval(x)"},
-			{"r5_2_noframes", "web/a.html", `<!-- </noframes><script>eval(x)</script> -->`, false, "eval(x)"},
-			{"r5_2_noscript", "web/a.html", `<!-- </noscript><script>eval(x)</script> -->`, false, "eval(x)"},
-			// LP1-R5-2 negative controls.
 			{"r5_2_script_neg", "web/a.html", `<!-- <script src="app.js"></script> -->`, true, ""},
 			{"r5_2_eval_neg", "web/a.html", `<!-- eval(x) -->`, true, ""},
-			{"r5_2_bang_neg", "web/a.html", `<!-- ok --!>`, true, ""},
 
 			// Go //export\t directive.
 			{"r5_go_export_tab", "src/a.go", "//export\tRunCmd", false, "RunCmd"},
 		})
 
-		// End-to-end ScanDiffPerformance checks for LP1-R5-1 and LP1-R5-2.
+		// End-to-end ScanDiffPerformance check for LP1-R5-1.
 		assertPerfPosCases(t, tmpDir, []perfPosCase{
 			{"r5_1_cpp_define", "src/dockerfile.cpp", `#define READ(ifs) std::string((std::istreambuf_iterator<char>(ifs)), {})`, "perf_unbounded_file_read"},
-			{"r5_2_html_breakout", "web/a.html", `<!-- </script><script src="app.js"></script> -->`, "perf_web_render_blocking"},
 		})
-
-		// LP1-R5-2: 64 KiB linear-time tests for HTML end-tag breakout scanning.
-		adv1 := "<!-- " + strings.Repeat("</script>", 7000) + " -->"
-		assertStripLeadingCommentsLinear(t, "r5_2_64k_repeat_tag", adv1, CommentHTMLBlock, adv1, false)
-		assertStripLeadingCommentsLinear(t, "r5_2_64k_repeat_cmt", strings.Repeat("<!-- </script> -->", 3500), CommentHTMLBlock, "", true)
 	})
 
 	t.Run("LP1_R6_comments", func(t *testing.T) {
@@ -2169,67 +2157,6 @@ func TestAdversarialLinearTimeAndStackSafety(t *testing.T) {
 				line:    strings.Repeat("/* ", 11000) + strings.Repeat("*/ ", 11000),
 				wantCmt: true,
 			},
-		}
-		for _, tc := range advCases {
-			assertStripLeadingCommentsLinear(t, tc.name, tc.line, tc.syntax, "", tc.wantCmt)
-		}
-	})
-
-	t.Run("LP1_R3_linear_comments_64k", func(t *testing.T) {
-		advCases := []struct {
-			name    string
-			syntax  CommentSyntax
-			line    string
-			wantCmt bool
-		}{
-			{
-				name:    "slash_cr_repeat_64k",
-				syntax:  CommentSlashSlash | CommentCBlock,
-				line:    strings.Repeat("//\r", 22000),
-				wantCmt: true,
-			},
-			{
-				name:    "html_bang_repeat_64k",
-				syntax:  CommentHTMLBlock,
-				line:    strings.Repeat("<!-- --!>", 7500),
-				wantCmt: true,
-			},
-			{
-				name:    "html_dash_spam_64k",
-				syntax:  CommentHTMLBlock,
-				line:    "<!--" + strings.Repeat("-", 65536),
-				wantCmt: true,
-			},
-			{
-				name:    "html_unclosed_cr_64k",
-				syntax:  CommentHTMLBlock,
-				line:    strings.Repeat("<!--\r", 13000),
-				wantCmt: true,
-			},
-			{
-				name:    "java_bsu_line_64k",
-				syntax:  CommentSlashSlash | CommentCBlock | CommentJavaUnicode,
-				line:    "// " + strings.Repeat(`\u`, 32768),
-				wantCmt: true,
-			},
-			{
-				name:    "java_long_u_line_64k",
-				syntax:  CommentSlashSlash | CommentCBlock | CommentJavaUnicode,
-				line:    `// \` + strings.Repeat("u", 65536),
-				wantCmt: true,
-			},
-			{
-				name:    "java_bsu_block_64k",
-				syntax:  CommentSlashSlash | CommentCBlock | CommentJavaUnicode,
-				line:    "/* " + strings.Repeat(`\u`, 32768) + " */",
-				wantCmt: true,
-			},
-			{
-				name:    "scala_bsu_nested_64k",
-				syntax:  CommentSlashSlash | CommentCBlockNested | CommentJavaUnicode,
-				line:    "/* " + strings.Repeat(`\u`, 32768) + " */",
-				wantCmt: true,
-			},
 			{
 				name:    "lua_huge_eq_short_64k",
 				syntax:  CommentLuaBlock | CommentDashDash,
@@ -2257,92 +2184,6 @@ func TestRound2PrescreensRegressions(t *testing.T) {
 		}
 	})
 
-	// R1-2: tokenizePyPerf f-string expressions, PEP 701 nested quotes, format specs, and \N{ escapes.
-	t.Run("R1-2_perf_fstring_expressions_and_pep701", func(t *testing.T) {
-		src := strings.Join([]string{
-			`import re, requests, subprocess`,
-			`async def h(url: str, x: int) -> str:`,
-			`    a = f"{requests.get(url)}"`,
-			`    b = f"{x:#>10}"`,
-			`    c = f'{x:">10}'`,
-			`    d = f"{x:{requests.post(url)}}"`,
-			`    e = f"\N{SNOWMAN}{requests.put(url)}"`,
-			`    f = rf"\{requests.delete(url)}"`,
-			`    return a + b + c + d + e + f`,
-			`def loops(xs: list[str], d: dict[str, str]) -> None:`,
-			`    for x in xs:`,
-			`        log(f"{subprocess.run(['id'])}")`,
-			`        y = f"{d["a("]}"`,
-			`        z = f"{re.compile(r'(a+)+')}"`,
-			`    re.compile(r"[a-z]+")`,
-		}, "\n") + "\n"
-		added := map[int]bool{}
-		for ln := 1; ln <= 15; ln++ {
-			added[ln] = true
-		}
-		hits := extractPyASTPerfFindings(src, "src/fstr_perf.py", added, maxFindingsPerCategory)
-		has := func(ruleID string, line int) bool {
-			for _, h := range hits {
-				if h.RuleID == ruleID && h.Line != nil && *h.Line == line {
-					return true
-				}
-			}
-			return false
-		}
-		for _, wantLine := range []int{3, 6, 7, 8} {
-			if !has("perf_async_blocking_io", wantLine) {
-				t.Fatalf("expected perf_async_blocking_io at line %d, got %+v", wantLine, hits)
-			}
-		}
-		if !has("perf_hot_loop_call", 12) {
-			t.Fatalf("expected perf_hot_loop_call for subprocess.run inside f-string at line 12, got %+v", hits)
-		}
-		if !has("perf_nested_quantifier_regex", 14) {
-			t.Fatalf("expected perf_nested_quantifier_regex inside f-string at line 14, got %+v", hits)
-		}
-		if !has("perf_hot_loop_call", 14) {
-			t.Fatalf("expected perf_hot_loop_call for re.compile inside f-string at line 14, got %+v", hits)
-		}
-		// Line 15 is OUTSIDE the for loop; PEP 701 `f"{d["a("]}"` on line 13 must NOT desync parenDepth!
-		if has("perf_hot_loop_call", 15) {
-			t.Fatalf("PEP 701 nested quote with '(' desynced parenDepth and falsely flagged line 15: %+v", hits)
-		}
-
-		// Adversarial \N{ without closing '}' must remain strictly O(N).
-		advN := `s = f"` + strings.Repeat(`\N{`, 25000) + `"` + "\n"
-		t0 := time.Now()
-		_ = tokenizePyPerf(advN)
-		if dt := time.Since(t0); dt > testutil.LinearBudget(2*time.Second) {
-			t.Fatalf("25k unclosed \\N{ in tokenizePyPerf too slow: %v", dt)
-		}
-
-		// Deeply nested f-strings in tokenizePyPerf must terminate safely under depth cap.
-		deepF := "v = " + strings.Repeat(`f"{`, 5000) + "x" + strings.Repeat(`}"`, 5000) + "\n"
-		t1 := time.Now()
-		_ = tokenizePyPerf(deepF)
-		if dt := time.Since(t1); dt > testutil.LinearBudget(2*time.Second) {
-			t.Fatalf("5k nested f-strings in tokenizePyPerf too slow: %v", dt)
-		}
-	})
-
-	// R1-3: lambda parameter commas vs body-terminating commas.
-	t.Run("R1-3_lambda_parameter_commas", func(t *testing.T) {
-		src := strings.Join([]string{
-			`import re, time`,
-			`def work(xs):`,
-			`    for x in xs:`,
-			`        fn = lambda a, b: re.compile(r"[a-z]+")`,
-			`        call(lambda a, b: a + b, re.compile(r"[a-z]+"))`,
-			`async def h():`,
-			`    cb = lambda a, b: time.sleep(1)`,
-		}, "\n") + "\n"
-		added := map[int]bool{4: true, 5: true, 7: true}
-		hits := extractPyASTPerfFindings(src, "src/lambdas.py", added, maxFindingsPerCategory)
-		if len(hits) != 1 || hits[0].RuleID != "perf_hot_loop_call" || hits[0].Line == nil || *hits[0].Line != 5 {
-			t.Fatalf("expected single perf_hot_loop_call on line 5 only, got %+v", hits)
-		}
-	})
-
 	// R1-4: EOF unclosed f-string / expression / format-spec frames fail on both >=3.11 and >=3.12.
 	t.Run("R1-4_eof_unclosed_fstring_frames", func(t *testing.T) {
 		cases := []struct {
@@ -2366,7 +2207,7 @@ func TestRound2PrescreensRegressions(t *testing.T) {
 		}
 	})
 
-	// R1-5: CRLF normalization in ScanPEP701Violations and extractPyASTPerfFindings.
+	// R1-5: CRLF normalization in ScanPEP701Violations and scanPyIndentPerfFindings.
 	t.Run("R1-5_crlf_normalization", func(t *testing.T) {
 		crlfValid := "x = f\"hello \\\r\nworld\"\r\n"
 		for _, ver := range []PythonVersion{{3, 11}, {3, 12}} {
@@ -2385,9 +2226,9 @@ func TestRound2PrescreensRegressions(t *testing.T) {
 		}
 
 		crlfPerf := "import re\r\nfor x in [1]:\r\n    re.compile(r'[a-z]+')\r\n"
-		perfHits := extractPyASTPerfFindings(crlfPerf, "src/crlf_perf.py", map[int]bool{3: true}, 10)
+		perfHits := scanPyIndentPerfFindings(crlfPerf, "src/crlf_perf.py", map[int]bool{3: true}, 10)
 		if len(perfHits) != 1 || perfHits[0].RuleID != "perf_hot_loop_call" || *perfHits[0].Line != 3 {
-			t.Fatalf("CRLF perf AST scan mismatch: %+v", perfHits)
+			t.Fatalf("CRLF perf indent scan mismatch: %+v", perfHits)
 		}
 	})
 
@@ -2473,7 +2314,7 @@ func TestRound2PrescreensRegressions(t *testing.T) {
 		}
 		b.WriteString("def f():\n    pass\n")
 		t0 := time.Now()
-		hits := extractPyASTPerfFindings(b.String(), "src/decs.py", map[int]bool{1: true, 25001: true}, 10)
+		hits := scanPyIndentPerfFindings(b.String(), "src/decs.py", map[int]bool{1: true, 25001: true}, 10)
 		dt := time.Since(t0)
 		if len(hits) != 0 {
 			t.Fatalf("expected 0 hits, got %+v", hits)

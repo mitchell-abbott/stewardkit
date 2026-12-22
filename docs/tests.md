@@ -450,7 +450,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks`: Verifies that performance pre-screen findings emit advisory warnings without causing hard gate failures.
 - `TestRunnerOptionsAndJSONContract`: Verifies pre-screen runner options (exemptions, audit toggles, base refs) and structured JSON output contracts.
 - `TestAdversarialLinearTimeAndStackSafety`: Verifies linear-time execution and bounded stack depth on adversarial diffs and Python inputs.
-- `TestRound2PrescreensRegressions`: Verifies regression fixes covering self-scan cleanliness, f-string expressions, lambda parameters, unclosed EOF frames, `CRLF` normalization, PEM footers, decorator runs, deduplication, exempt path cleaning, case-insensitive subpaths, bounded snippets, and bounded Python source caching.
+- `TestRound2PrescreensRegressions`: Verifies regression fixes covering self-scan cleanliness, unclosed EOF frames, `CRLF` normalization, PEM footers, decorator runs, deduplication, exempt path cleaning, case-insensitive subpaths, bounded snippets, and bounded Python source caching.
 - `TestSanitizeSubprocessErrorText`: Verifies redaction of secrets, credentials, and terminal control characters from subprocess error strings, along with shared `MarshalJSONNoEscape`, non-mutating `RedactStringSlice`, and `PythonReprString` formatting helpers.
 - `TestPrescreenJSONNoEscapeNonNilAndRedaction`: Verifies that `PrescreenFinding` and `PrescreenReport` JSON marshaling disables HTML escaping, emits non-nil empty slices, and redacts embedded secrets and URL credentials across direct and struct-value serialization.
 - `TestSharedSecretRedactionHelpers`: Verifies shared pointer and slice secret-redaction helpers (`RedactStringPtr`, `RedactStringSlice`, and related redaction utilities) handle nil, empty, and secret-bearing inputs without mutating caller memory.
@@ -632,7 +632,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 - `TestCFamilyFileMatchers`: Verifies filename and path matchers for C-family and mainstream language test files.
 - `TestPythonDiscoveryTopLevelAsyncClassesUnittestAndOptOut`: Verifies Python test discovery for top-level sync/async functions, `pytest` and `unittest` classes, and `__test__ = False` opt-outs.
-- `TestPythonDocReaderScanning`: Verifies AST-backed Python doc-reader detection across direct reads, `Path` expressions, variable aliases, and negative `tmp_path` fixtures.
+- `TestPythonDocReaderScanning`: Verifies lexer-backed Python doc-reader detection across direct reads, `Path` expressions, variable aliases, and negative `tmp_path` fixtures.
 - `TestPythonParserOnRealRepoTestsDir`: Verifies the Python test parser against representative fixture test suites without false positives or parse failures.
 - `TestJSTSDiscoveryLiteralsModifiersGenericsAndTemplates`: Verifies JavaScript/TypeScript test discovery across string literals, template literals, `.only`/`.skip`/`.each` modifiers, nested `describe` scopes, and generic type arguments.
 - `TestGoDiscovery`: Verifies Go `Test*` function discovery while excluding helpers, benchmarks, fuzzers, and non-test functions.
@@ -659,18 +659,8 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 ### internal/testparsers/python_r2_test.go
 
-- `TestPyR2_R1_1_ReassignmentAndLongChain`: Verifies termination, accurate flagging, local shadowing, and linear-time evaluation on long variable reassignment and cyclic assignment chains.
-- `TestPyR2_R1_2_FStringFormatSpecs`: Verifies lexing and parsing of nested f-string format specifications and expression fields.
-- `TestPyR2_R1_3_FStringDocReaderAST`: Verifies doc-reader detection inside f-string expressions, format specs, implicit concatenations, nested f-strings, kwargs, lambdas, multiline f-strings, and debug expressions while ignoring `tmp_path`.
-- `TestPyR2_R1_4_MatchCaseSoftKeywords`: Verifies handling of `match` and `case` soft keywords in both annotated assignments and compound pattern-matching blocks.
-- `TestPyR2_R1_5_NoUnboundedRecursion`: Verifies bounded recursion depth and stack safety on deeply nested parentheses, f-strings, attribute chains, path divisions, unary operators, and conditional blocks.
 - `TestPyR2_R1_8_DiscoverAndScanPythonSource`: Verifies parity between single-pass combined Python discovery/scanning and standalone helpers across valid, doc-reading, and syntax-error sources.
-- `TestPyR2_R2_2_ChainedPostfixLinearTime`: Verifies linear-time scanning on long chained `open` and `read_text` postfix expressions with and without temporary paths.
-- `TestPyR2_R2_3_NestedFStringBoundedRelex`: Verifies bounded re-lexing and depth caps on deeply nested f-strings while preserving detection on valid nested f-strings.
 - `TestPyR3_DocReaderBudgetOverflowFailsClosed`: Verifies that Python doc-reader budget overflow returns an error across file scanners and adapter hooks while convenience helpers degrade cleanly.
-- `TestPyR4_R3_1_ChainedAssignmentAndManyFuncsLinearTime`: Verifies linear-time scanning on wide chained assignments, large list literals, tuple unpacking, and files with many module-level doc variables and test functions.
-- `TestPyR4_R3_2_NamedUnicodeEscapeLinearTime`: Verifies linear-time scanning on unclosed and valid named Unicode escapes inside f-string bodies and format specifications without suppressing subsequent findings.
-- `TestPyR6_R5_1_NoConditionalBacktrackingLinearTime`: Verifies linear-time parsing without exponential backtracking across nested subscripts, unclosed ternaries, PEP 695 type parameters, PEP 634 match guards, and comprehensions.
 
 ### internal/testparsers/r2_adversarial_a_test.go
 
