@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
@@ -18,137 +19,9 @@ const (
 	disabledPerformanceAuditMD = "disabled (`bar.performance_audit_mode = \"off\"` / `bar.performance_audit = false`)"
 )
 
-func isInlineUnicodeControl(r rune) bool {
-	switch r {
-	case 0x061C, // ARABIC LETTER MARK
-		0x200E, // LEFT-TO-RIGHT MARK
-		0x200F, // RIGHT-TO-LEFT MARK
-		0x2028, // LINE SEPARATOR
-		0x2029, // PARAGRAPH SEPARATOR
-		0x202A, // LEFT-TO-RIGHT EMBEDDING
-		0x202B, // RIGHT-TO-LEFT EMBEDDING
-		0x202C, // POP DIRECTIONAL FORMATTING
-		0x202D, // LEFT-TO-RIGHT OVERRIDE
-		0x202E, // RIGHT-TO-LEFT OVERRIDE
-		0x2066, // LEFT-TO-RIGHT ISOLATE
-		0x2067, // RIGHT-TO-LEFT ISOLATE
-		0x2068, // FIRST STRONG ISOLATE
-		0x2069: // POP DIRECTIONAL ISOLATE
-		return true
-	default:
-		return false
-	}
-}
-
-func sanitizeInlineControlChars(value string) string {
-	var b strings.Builder
-	b.Grow(len(value))
-	for _, r := range value {
-		switch {
-		case r == '\r':
-			b.WriteString(`\r`)
-		case r == '\n':
-			b.WriteString(`\n`)
-		case r == '\t':
-			b.WriteString(`\t`)
-		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F):
-			fmt.Fprintf(&b, `\x%02x`, r)
-		case isInlineUnicodeControl(r):
-			fmt.Fprintf(&b, `\u%04x`, r)
-		default:
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
-
-func maxBacktickRun(s string) int {
-	maxRun := 0
-	cur := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] == '`' {
-			cur++
-			if cur > maxRun {
-				maxRun = cur
-			}
-		} else {
-			cur = 0
-		}
-	}
-	return maxRun
-}
-
 // renderInlineCode renders value as a safe CommonMark §6.1 inline code span.
 func renderInlineCode(value string) string {
-	sanitized := sanitizeInlineControlChars(value)
-	maxRun := maxBacktickRun(sanitized)
-	delim := strings.Repeat("`", maxRun+1)
-	needsSpacePad := strings.HasPrefix(sanitized, "`") ||
-		strings.HasSuffix(sanitized, "`") ||
-		(strings.HasPrefix(sanitized, " ") &&
-			strings.HasSuffix(sanitized, " ") &&
-			strings.Trim(sanitized, " ") != "")
-	if needsSpacePad {
-		return delim + " " + sanitized + " " + delim
-	}
-	return delim + sanitized + delim
-}
-
-// escapeMDCell sanitizes inline control characters and escapes pipes (accounting
-// for preceding backslashes) in strictly O(len(value)) single-pass time.
-func escapeMDCell(value string) string {
-	sanitized := sanitizeInlineControlChars(value)
-	if strings.IndexByte(sanitized, '|') < 0 {
-		return sanitized
-	}
-	var b strings.Builder
-	b.Grow(len(sanitized) + 8)
-	n := len(sanitized)
-	for i := 0; i < n; {
-		if sanitized[i] == '\\' {
-			j := i
-			for j < n && sanitized[j] == '\\' {
-				j++
-			}
-			if j < n && sanitized[j] == '|' {
-				bsCount := j - i
-				for k := 0; k < 2*bsCount+1; k++ {
-					b.WriteByte('\\')
-				}
-				b.WriteByte('|')
-				i = j + 1
-				continue
-			}
-			b.WriteString(sanitized[i:j])
-			i = j
-			continue
-		}
-		if sanitized[i] == '|' {
-			b.WriteString(`\|`)
-			i++
-			continue
-		}
-		b.WriteByte(sanitized[i])
-		i++
-	}
-	return b.String()
-}
-
-func safeBacktickFence(content string) string {
-	n := maxBacktickRun(content) + 1
-	if n < 3 {
-		n = 3
-	}
-	return strings.Repeat("`", n)
-}
-
-func renderFencedBlock(content, lang string) string {
-	fence := safeBacktickFence(content)
-	body := content
-	if !strings.HasSuffix(body, "\n") {
-		body += "\n"
-	}
-	return fence + lang + "\n" + body + fence
+	return mdutil.FormatInlineCode(mdutil.SanitizeInlineControlChars(value))
 }
 
 func formatChangedFileBullet(cf ChangedFile) string {
@@ -327,29 +200,29 @@ func renderSpecialistBindingsLines(sr *skills.DiffSkillRouting) []string {
 			switch {
 			case dom.Matched && dom.TailoredSkill != nil:
 				ts := dom.TailoredSkill
-				specCell = escapeMDCell(renderInlineCode(prescreens.SanitizeSubprocessErrorText(ts.Name)))
-				sourceCell = fmt.Sprintf("%s [tailored]", escapeMDCell(renderInlineCode(ts.Storage)))
-				pathCell = escapeMDCell(renderInlineCode(prescreens.SanitizeSubprocessErrorText(ts.Path)))
+				specCell = mdutil.EscapeTableCell(renderInlineCode(prescreens.SanitizeSubprocessErrorText(ts.Name)))
+				sourceCell = fmt.Sprintf("%s [tailored]", mdutil.EscapeTableCell(renderInlineCode(ts.Storage)))
+				pathCell = mdutil.EscapeTableCell(renderInlineCode(prescreens.SanitizeSubprocessErrorText(ts.Path)))
 				fresh := ts.Freshness
 				if fresh == "" {
 					fresh = "fresh"
 				}
-				scoreCell = escapeMDCell(renderInlineCode(fresh))
+				scoreCell = mdutil.EscapeTableCell(renderInlineCode(fresh))
 			case dom.Matched && len(dom.Matches) > 0:
 				top := dom.Matches[0]
-				specCell = escapeMDCell(renderInlineCode(prescreens.SanitizeSubprocessErrorText(top.Skill.Name)))
+				specCell = mdutil.EscapeTableCell(renderInlineCode(prescreens.SanitizeSubprocessErrorText(top.Skill.Name)))
 				sourceCell = "`installed`"
-				pathCell = escapeMDCell(renderInlineCode(prescreens.SanitizeSubprocessErrorText(top.Skill.Path)))
+				pathCell = mdutil.EscapeTableCell(renderInlineCode(prescreens.SanitizeSubprocessErrorText(top.Skill.Path)))
 				scoreCell = fmt.Sprintf("%.2f", top.Score)
 			case dom.Source == "tailor_required":
 				specCell = "_tailor required_"
-				sourceCell = fmt.Sprintf("`tailor_required` (%s)", escapeMDCell(renderInlineCode(dom.TailorReason)))
+				sourceCell = fmt.Sprintf("`tailor_required` (%s)", mdutil.EscapeTableCell(renderInlineCode(dom.TailorReason)))
 				pathCell = "_pending_"
 				scoreCell = "-"
 			default:
 				specCell = "_unmatched_"
 				if dom.TailorReason != "" {
-					sourceCell = fmt.Sprintf("_unmatched_ (%s)", escapeMDCell(renderInlineCode(dom.TailorReason)))
+					sourceCell = fmt.Sprintf("_unmatched_ (%s)", mdutil.EscapeTableCell(renderInlineCode(dom.TailorReason)))
 				} else {
 					sourceCell = "_unmatched_"
 				}
@@ -358,7 +231,7 @@ func renderSpecialistBindingsLines(sr *skills.DiffSkillRouting) []string {
 			}
 			out = append(out, fmt.Sprintf(
 				"| %s | %s | %s | %s | %s |",
-				escapeMDCell(renderInlineCode(dom.Domain)),
+				mdutil.EscapeTableCell(renderInlineCode(dom.Domain)),
 				specCell,
 				sourceCell,
 				pathCell,
@@ -593,9 +466,9 @@ func renderChecksSection(chks []checks.CheckResult, skipChecks bool) []string {
 	for _, chk := range chks {
 		out = append(out, fmt.Sprintf(
 			"| %s | %s | %s |",
-			escapeMDCell(chk.Status),
-			escapeMDCell(renderInlineCode(chk.Name)),
-			escapeMDCell(prescreens.RedactSecretsInText(chk.Detail)),
+			mdutil.EscapeTableCell(chk.Status),
+			mdutil.EscapeTableCell(renderInlineCode(chk.Name)),
+			mdutil.EscapeTableCell(prescreens.RedactSecretsInText(chk.Detail)),
 		))
 	}
 	return out
@@ -608,9 +481,9 @@ func renderAuditTriggerTable(triggers []perfspecs.TriggerInput) []string {
 		reasonsText := prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))
 		out = append(out, fmt.Sprintf(
 			"| %s | %s | %s |",
-			escapeMDCell(renderInlineCode(trig.Category)),
-			escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
-			escapeMDCell(reasonsText),
+			mdutil.EscapeTableCell(renderInlineCode(trig.Category)),
+			mdutil.EscapeTableCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
+			mdutil.EscapeTableCell(reasonsText),
 		))
 	}
 	return out
@@ -683,12 +556,12 @@ func renderPrescreensSection(chks []checks.CheckResult, findings []prescreens.Pr
 		}
 		out = append(out, fmt.Sprintf(
 			"| %s | %s | %s | %s | %s | %s |",
-			escapeMDCell(pf.Severity),
-			escapeMDCell(renderInlineCode(pf.Category)),
-			escapeMDCell(renderInlineCode(pf.RuleID)),
-			escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(loc))),
-			escapeMDCell(prescreens.RedactSecretsInText(pf.Summary)),
-			escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(pf.Snippet))),
+			mdutil.EscapeTableCell(pf.Severity),
+			mdutil.EscapeTableCell(renderInlineCode(pf.Category)),
+			mdutil.EscapeTableCell(renderInlineCode(pf.RuleID)),
+			mdutil.EscapeTableCell(renderInlineCode(prescreens.RedactSecretsInText(loc))),
+			mdutil.EscapeTableCell(prescreens.RedactSecretsInText(pf.Summary)),
+			mdutil.EscapeTableCell(renderInlineCode(prescreens.RedactSecretsInText(pf.Snippet))),
 		))
 	}
 	return out
@@ -727,12 +600,12 @@ func renderInteractionRefsSection(refs []InteractionRef) []string {
 			truncNote = " _(truncated)_"
 		}
 		out = append(out,
-			fmt.Sprintf("### %s (%s)%s", renderInlineCode(prescreens.RedactSecretsInText(ref.Query)), sanitizeInlineControlChars(ref.Source), truncNote),
+			fmt.Sprintf("### %s (%s)%s", renderInlineCode(prescreens.RedactSecretsInText(ref.Query)), mdutil.SanitizeInlineControlChars(ref.Source), truncNote),
 			"",
 		)
 		if len(ref.Matches) > 0 {
 			refBody := prescreens.RedactSecretsInText(strings.Join(ref.Matches, "\n"))
-			out = append(out, renderFencedBlock(refBody, "text"))
+			out = append(out, mdutil.RenderFencedBlock(refBody, "text"))
 		} else if ref.TimedOut {
 			out = append(out, "_Matches omitted due to grep query timeout._")
 		} else if ref.Truncated {
@@ -898,8 +771,8 @@ func renderRequiredReviewPassesLines(in HandoffRenderInput) []string {
 		lines = append(lines, fmt.Sprintf(
 			"| %d | %s | %s |",
 			i+1,
-			escapeMDCell(renderInlineCode(safePass)),
-			escapeMDCell(renderInlineCode(stampCmd)),
+			mdutil.EscapeTableCell(renderInlineCode(safePass)),
+			mdutil.EscapeTableCell(renderInlineCode(stampCmd)),
 		))
 	}
 	lines = append(lines,
@@ -970,17 +843,17 @@ func renderHandoffHeader(in HandoffRenderInput, orchMode string, safeSimplifyTri
 func renderHandoffDiffBlocks(in HandoffRenderInput, safeDiffStat, safeDiffText, safeIncStat, safeIncrementalDiffText string) []string {
 	lines := []string{"", "## Diff Stat", ""}
 	if safeDiffStat != "" {
-		lines = append(lines, renderFencedBlock(safeDiffStat, "text"))
+		lines = append(lines, mdutil.RenderFencedBlock(safeDiffStat, "text"))
 	} else {
 		lines = append(lines, "_No non-exempt changes._")
 	}
 	if in.PrevSHA != nil {
 		lines = append(lines, "", "## Incremental Fix Diff", "", fmt.Sprintf("- **Range:** %s..%s", renderInlineCode(*in.PrevSHA), renderInlineCode(in.HeadSHA)), "")
 		if safeIncStat != "" {
-			lines = append(lines, renderFencedBlock(safeIncStat, "text"), "")
+			lines = append(lines, mdutil.RenderFencedBlock(safeIncStat, "text"), "")
 		}
 		if safeIncrementalDiffText != "" {
-			lines = append(lines, renderFencedBlock(safeIncrementalDiffText, "diff"))
+			lines = append(lines, mdutil.RenderFencedBlock(safeIncrementalDiffText, "diff"))
 		} else {
 			lines = append(lines, "_No non-exempt changes since previous checkpoint._")
 		}
@@ -990,7 +863,7 @@ func renderHandoffDiffBlocks(in HandoffRenderInput, safeDiffStat, safeDiffText, 
 	if in.ZeroChangeExit || safeDiffText == "" {
 		return append(lines, "_No non-exempt changes (zero-change exit)._")
 	}
-	return append(lines, renderFencedBlock(safeDiffText, "diff"))
+	return append(lines, mdutil.RenderFencedBlock(safeDiffText, "diff"))
 }
 
 func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
@@ -1006,7 +879,7 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 
 	safeSimplifyTriggers := make([]string, len(in.SimplifyTriggers))
 	for i, trig := range in.SimplifyTriggers {
-		safeSimplifyTriggers[i] = sanitizeInlineControlChars(prescreens.RedactSecretsInText(trig))
+		safeSimplifyTriggers[i] = mdutil.SanitizeInlineControlChars(prescreens.RedactSecretsInText(trig))
 	}
 
 	lines := renderHandoffHeader(in, orchMode, safeSimplifyTriggers)
@@ -1095,7 +968,7 @@ func renderTestRunSection(tr *TestRunResult) []string {
 	lines = append(lines, "")
 	if tr.OutputExcerpt != "" {
 		safeExcerpt := prescreens.SanitizeSubprocessErrorText(tr.OutputExcerpt)
-		lines = append(lines, renderFencedBlock(safeExcerpt, "text"))
+		lines = append(lines, mdutil.RenderFencedBlock(safeExcerpt, "text"))
 	} else {
 		lines = append(lines, "_No command output._")
 	}
@@ -1144,13 +1017,13 @@ func renderBaselineChunkPlan(in BaselineRenderInput) []string {
 		lines = append(lines, fmt.Sprintf(
 			"| %d | %s | %d | %d | %s | %s | %s | %s |",
 			chunk.Index,
-			escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(chunk.Subsystem))),
+			mdutil.EscapeTableCell(renderInlineCode(prescreens.RedactSecretsInText(chunk.Subsystem))),
 			len(chunk.Files),
 			chunk.TotalBytes,
 			yesNoLabel(chunk.Oversized),
 			auditRequiredLabel(in.SecurityAuditEnabled, chunk.SecurityAuditRequired, "disabled"),
 			auditRequiredLabel(in.PerformanceAuditEnabled, chunk.PerformanceAuditRequired, "disabled"),
-			escapeMDCell(formatChunkSpecialistsSummary(chunk.SpecialistRouting)),
+			mdutil.EscapeTableCell(formatChunkSpecialistsSummary(chunk.SpecialistRouting)),
 		))
 	}
 	for _, chunk := range in.Chunks {
@@ -1325,7 +1198,7 @@ func renderPriorFindingsSection(pf *PreCommitPriorFindings, errNote string, alre
 	var out []string
 	if errNote != "" {
 		safeErr := prescreens.SanitizeSubprocessErrorText(errNote)
-		out = append(out, fmt.Sprintf("> **Warning:** Unable to read active findings ledger: %s", sanitizeInlineControlChars(safeErr)))
+		out = append(out, fmt.Sprintf("> **Warning:** Unable to read active findings ledger: %s", mdutil.SanitizeInlineControlChars(safeErr)))
 		return out
 	}
 	if pf == nil {
@@ -1398,11 +1271,11 @@ func renderPriorFindingsSection(pf *PreCommitPriorFindings, errNote string, alre
 		}
 		out = append(out, fmt.Sprintf(
 			"| %s | %s | %s | %s | %s |",
-			escapeMDCell(renderInlineCode(item.ID)),
-			escapeMDCell(renderInlineCode(item.Category)),
-			escapeMDCell(triageCell),
-			escapeMDCell(renderInlineCode(item.Status)),
-			escapeMDCell(item.Summary),
+			mdutil.EscapeTableCell(renderInlineCode(item.ID)),
+			mdutil.EscapeTableCell(renderInlineCode(item.Category)),
+			mdutil.EscapeTableCell(triageCell),
+			mdutil.EscapeTableCell(renderInlineCode(item.Status)),
+			mdutil.EscapeTableCell(item.Summary),
 		))
 	}
 	return out
@@ -1502,10 +1375,10 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 		lines = append(lines, "_No non-exempt uncommitted changes (zero-change exit)._")
 	} else {
 		if safeDiffStat != "" {
-			lines = append(lines, "### Diff Stat", "", renderFencedBlock(safeDiffStat, "text"), "")
+			lines = append(lines, "### Diff Stat", "", mdutil.RenderFencedBlock(safeDiffStat, "text"), "")
 		}
 		if safeDiffText != "" {
-			lines = append(lines, "### Diff", "", renderFencedBlock(safeDiffText, "diff"))
+			lines = append(lines, "### Diff", "", mdutil.RenderFencedBlock(safeDiffText, "diff"))
 		} else {
 			lines = append(lines, "_No non-exempt diff content._")
 		}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 	"github.com/mitchell-abbott/stewardkit/internal/timeutil"
@@ -38,7 +39,7 @@ type NitRow struct {
 // EffectiveID returns the row's explicit ID cell (stripped of inline code fences)
 // when present, or falls back to its deterministic 16-hex-char Fingerprint.
 func (r NitRow) EffectiveID() string {
-	if id := stripSingleInlineCode(UnescapeMDTablePipes(r.ID)); id != "" {
+	if id := mdutil.UnwrapSingleInlineCode(mdutil.UnescapeTablePipes(r.ID)); id != "" {
 		return id
 	}
 	return r.Fingerprint
@@ -285,65 +286,30 @@ func (r ArchiveResult) MarshalJSON() ([]byte, error) {
 	return prescreens.MarshalJSONNoEscape(alias(r.RedactedCopy()))
 }
 
-func isNitsTableTerminatorLine(line string) bool {
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" {
-		return true
-	}
-	if _, _, isFence := MatchFenceOpen(line); isFence {
-		return true
-	}
-	strippedLead := strings.TrimLeft(line, " ")
-	indent := len(line) - len(strippedLead)
-	if indent <= 3 && strings.HasPrefix(strippedLead, "#") {
-		hashes := 0
-		for hashes < len(strippedLead) && strippedLead[hashes] == '#' {
-			hashes++
-		}
-		if hashes >= 1 && hashes <= 6 && (hashes == len(strippedLead) || strippedLead[hashes] == ' ' || strippedLead[hashes] == '\t') {
-			return true
-		}
-	}
-	return false
-}
-
 // ParseNitsText parses a categorized nits Markdown document (3-column or 4-column table in any column order),
 // ignoring tables inside fenced code blocks.
 func ParseNitsText(text, filePath, relPosix, category string) *NitsFile {
-	lines := SplitLFLines(text)
+	doc := mdutil.ParseGFM(text, mdutil.ParseOptions{})
+	lines := doc.Lines
+	fenced := doc.FencedCodeLineMask()
 	total := len(lines)
 
 	tableStart := -1
 	var headerCells []string
 	var sepCells []string
 	colMap := make(map[string]int)
-	inFencePrefix := ""
 
 	for idx := 0; idx < total-1; idx++ {
-		rawLine := lines[idx]
-		strippedLead := strings.TrimLeft(rawLine, " ")
-		indent := len(rawLine) - len(strippedLead)
-
-		if inFencePrefix != "" {
-			if indent <= 3 &&
-				strings.HasPrefix(strippedLead, inFencePrefix) &&
-				strings.TrimSpace(strings.TrimLeft(strippedLead, inFencePrefix[:1])) == "" {
-				inFencePrefix = ""
-			}
+		if fenced[idx] {
 			continue
 		}
 
-		if fenceSeq, _, ok := MatchFenceOpen(rawLine); ok {
-			inFencePrefix = fenceSeq
-			continue
-		}
-
-		hdr, ok := SplitMDTableRow(rawLine)
+		hdr, ok := mdutil.SplitTableRow(lines[idx])
 		if !ok || len(hdr) < 3 || len(hdr) > 5 {
 			continue
 		}
-		sep, ok := SplitMDTableRow(lines[idx+1])
-		if !ok || len(sep) != len(hdr) || !IsSeparatorRow(sep) {
+		sep, ok := mdutil.SplitTableRow(lines[idx+1])
+		if !ok || len(sep) != len(hdr) || !mdutil.IsTableSeparatorRow(sep) {
 			continue
 		}
 
@@ -416,11 +382,22 @@ func ParseNitsText(text, filePath, relPosix, category string) *NitsFile {
 	noteCol := colMap["note"]
 	expectedWidth := len(headerCells)
 
+	atxHeadingLines := make(map[int]bool)
+	for _, h := range doc.Headings() {
+		if !h.IsATX || !h.TopLevel {
+			continue
+		}
+		idx := h.Line - 1
+		if idx >= 0 && idx < total && strings.HasPrefix(strings.TrimLeft(lines[idx], " "), "#") {
+			atxHeadingLines[idx] = true
+		}
+	}
+
 	blockStart := tableStart + 2
 	blockEnd := blockStart
 	lastPipeIdx := blockStart - 1
 	for blockEnd < total {
-		if isNitsTableTerminatorLine(lines[blockEnd]) {
+		if strings.TrimSpace(lines[blockEnd]) == "" || fenced[blockEnd] || atxHeadingLines[blockEnd] {
 			break
 		}
 		if strings.Contains(lines[blockEnd], "|") {
@@ -434,7 +411,7 @@ func ParseNitsText(text, filePath, relPosix, category string) *NitsFile {
 	malformedRowDetails := make([]MalformedNitRow, 0)
 	rawTableLines := make([]RawTableLine, 0)
 	for rowIdx := blockStart; rowIdx <= lastPipeIdx; rowIdx++ {
-		cells, ok := SplitMDTableRow(lines[rowIdx])
+		cells, ok := mdutil.SplitTableRow(lines[rowIdx])
 		if !ok || len(cells) != expectedWidth {
 			malformedRows = append(malformedRows, rowIdx+1)
 			malformedRowDetails = append(malformedRowDetails, MalformedNitRow{
@@ -604,7 +581,7 @@ func RenderNitsFile(nf *NitsFile, forceIssueCol bool) string {
 			outLines = append(outLines, "| --- | --- | --- | --- | --- |")
 			emitRawUpTo(0)
 			for i, r := range nf.Rows {
-				outLines = append(outLines, FormatMDTableRow([]string{r.ID, r.Status, r.Issue, r.Location, r.Note}))
+				outLines = append(outLines, mdutil.FormatTableRow([]string{r.ID, r.Status, r.Issue, r.Location, r.Note}))
 				emitRawUpTo(i + 1)
 			}
 		case needsIDCol:
@@ -612,7 +589,7 @@ func RenderNitsFile(nf *NitsFile, forceIssueCol bool) string {
 			outLines = append(outLines, "| --- | --- | --- | --- |")
 			emitRawUpTo(0)
 			for i, r := range nf.Rows {
-				outLines = append(outLines, FormatMDTableRow([]string{r.ID, r.Status, r.Location, r.Note}))
+				outLines = append(outLines, mdutil.FormatTableRow([]string{r.ID, r.Status, r.Location, r.Note}))
 				emitRawUpTo(i + 1)
 			}
 		default:
@@ -620,13 +597,13 @@ func RenderNitsFile(nf *NitsFile, forceIssueCol bool) string {
 			outLines = append(outLines, "| --- | --- | --- | --- |")
 			emitRawUpTo(0)
 			for i, r := range nf.Rows {
-				outLines = append(outLines, FormatMDTableRow([]string{r.Status, r.Issue, r.Location, r.Note}))
+				outLines = append(outLines, mdutil.FormatTableRow([]string{r.Status, r.Issue, r.Location, r.Note}))
 				emitRawUpTo(i + 1)
 			}
 		}
 	} else {
-		outLines = append(outLines, FormatMDTableRow(nf.HeaderCells))
-		outLines = append(outLines, FormatMDTableRow(nf.SeparatorCells))
+		outLines = append(outLines, mdutil.FormatTableRow(nf.HeaderCells))
+		outLines = append(outLines, mdutil.FormatTableRow(nf.SeparatorCells))
 		width := len(nf.HeaderCells)
 		emitRawUpTo(0)
 		for i, r := range nf.Rows {
@@ -640,7 +617,7 @@ func RenderNitsFile(nf *NitsFile, forceIssueCol bool) string {
 			}
 			cells[nf.LocationCol] = r.Location
 			cells[nf.NoteCol] = r.Note
-			outLines = append(outLines, FormatMDTableRow(cells))
+			outLines = append(outLines, mdutil.FormatTableRow(cells))
 			emitRawUpTo(i + 1)
 		}
 	}
@@ -656,9 +633,9 @@ func RenderNitsFile(nf *NitsFile, forceIssueCol bool) string {
 func formatRowForNitsFile(nf *NitsFile, row NitRow, forceIssueCol bool) string {
 	if nf.IssueCol < 0 && forceIssueCol {
 		if nf.IDCol >= 0 {
-			return FormatMDTableRow([]string{row.ID, row.Status, row.Issue, row.Location, row.Note})
+			return mdutil.FormatTableRow([]string{row.ID, row.Status, row.Issue, row.Location, row.Note})
 		}
-		return FormatMDTableRow([]string{row.Status, row.Issue, row.Location, row.Note})
+		return mdutil.FormatTableRow([]string{row.Status, row.Issue, row.Location, row.Note})
 	}
 	width := len(nf.HeaderCells)
 	cells := make([]string, width)
@@ -671,7 +648,7 @@ func formatRowForNitsFile(nf *NitsFile, row NitRow, forceIssueCol bool) string {
 	}
 	cells[nf.LocationCol] = row.Location
 	cells[nf.NoteCol] = row.Note
-	return FormatMDTableRow(cells)
+	return mdutil.FormatTableRow(cells)
 }
 
 // ResolveExistingRepoRoot expands and resolves repoRoot, verifying that it
@@ -1443,13 +1420,13 @@ func AddNit(ctx context.Context, repoRoot string, opts AddNitOptions) (*AddNitRe
 		fullNote = fmt.Sprintf("%s (logged %s)", cleanNote, timestamp)
 	}
 
-	statusCell := FormatMDInlineCode(EscapeMDTablePipes(cleanStatus))
+	statusCell := mdutil.FormatInlineCode(mdutil.EscapeTablePipes(cleanStatus))
 	issueCell := ""
 	if cleanIssue != "" {
-		issueCell = EscapeMDTablePipes(cleanIssue)
+		issueCell = mdutil.EscapeTablePipes(cleanIssue)
 	}
-	locationCell := FormatMDInlineCode(EscapeMDTablePipes(cleanLocation))
-	noteCell := EscapeMDTablePipes(fullNote)
+	locationCell := mdutil.FormatInlineCode(mdutil.EscapeTablePipes(cleanLocation))
+	noteCell := mdutil.EscapeTablePipes(fullNote)
 
 	var (
 		stateMode       string
@@ -1466,7 +1443,7 @@ func AddNit(ctx context.Context, repoRoot string, opts AddNitOptions) (*AddNitRe
 		}
 		stateMode = cfg.Projectless.StateMode
 		if stateMode == "chat" {
-			renderedRow := FormatMDTableRow([]string{statusCell, issueCell, locationCell, noteCell})
+			renderedRow := mdutil.FormatTableRow([]string{statusCell, issueCell, locationCell, noteCell})
 			return &AddNitResult{
 				Category:    cat,
 				File:        "",
@@ -1563,10 +1540,10 @@ func AddNit(ctx context.Context, repoRoot string, opts AddNitOptions) (*AddNitRe
 					res := &AddNitResult{
 						Category:     cat,
 						File:         fileLabel,
-						Status:       stripSingleInlineCode(UnescapeMDTablePipes(existing.Status)),
-						Issue:        UnescapeMDTablePipes(existing.Issue),
-						Location:     stripSingleInlineCode(UnescapeMDTablePipes(existing.Location)),
-						Note:         UnescapeMDTablePipes(existing.Note),
+						Status:       mdutil.UnwrapSingleInlineCode(mdutil.UnescapeTablePipes(existing.Status)),
+						Issue:        mdutil.UnescapeTablePipes(existing.Issue),
+						Location:     mdutil.UnwrapSingleInlineCode(mdutil.UnescapeTablePipes(existing.Location)),
+						Note:         mdutil.UnescapeTablePipes(existing.Note),
 						Timestamp:    timestamp,
 						RenderedRow:  formatRowForNitsFile(parsed, existing, false),
 						CreatedFile:  false,
@@ -1599,7 +1576,7 @@ func AddNit(ctx context.Context, repoRoot string, opts AddNitOptions) (*AddNitRe
 		return nil, wrapNitsError(statErr, "unable to inspect nits file %s: %v", fileLabel, statErr)
 	} else {
 		title := categoryTitle(cat)
-		renderedRow = FormatMDTableRow([]string{statusCell, issueCell, locationCell, noteCell})
+		renderedRow = mdutil.FormatTableRow([]string{statusCell, issueCell, locationCell, noteCell})
 		updatedText = fmt.Sprintf(
 			"# %s Nits\n\n"+
 				"Out-of-bar items in the `%s` category (sweep-exempt; addressed strictly on the owner's schedule).\n\n"+

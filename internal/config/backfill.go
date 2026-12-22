@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
+	"github.com/pelletier/go-toml/v2/unstable"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 )
@@ -108,76 +109,7 @@ func detectLineEnding(text string) string {
 	return "\n"
 }
 
-// --- Comment- and multiline-string-aware TOML lexical scanner ---
-
-func scanTOMLBasicString(text string, pos int) int {
-	n := len(text)
-	if strings.HasPrefix(text[pos:], `"""`) {
-		j := pos + 3
-		for j < n {
-			if text[j] == '\\' {
-				j += 2
-				continue
-			}
-			if strings.HasPrefix(text[j:], `"""`) {
-				runEnd := j + 3
-				for runEnd < n && text[runEnd] == '"' {
-					runEnd++
-				}
-				return runEnd
-			}
-			j++
-		}
-		return n
-	}
-	j := pos + 1
-	for j < n {
-		ch := text[j]
-		if ch == '\\' {
-			j += 2
-			continue
-		}
-		if ch == '"' {
-			return j + 1
-		}
-		j++
-	}
-	return n
-}
-
-func scanTOMLLiteralString(text string, pos int) int {
-	n := len(text)
-	if strings.HasPrefix(text[pos:], `'''`) {
-		j := pos + 3
-		for j < n {
-			if strings.HasPrefix(text[j:], `'''`) {
-				runEnd := j + 3
-				for runEnd < n && text[runEnd] == '\'' {
-					runEnd++
-				}
-				return runEnd
-			}
-			j++
-		}
-		return n
-	}
-	j := pos + 1
-	for j < n {
-		if text[j] == '\'' {
-			return j + 1
-		}
-		j++
-	}
-	return n
-}
-
-func skipTOMLWS(text string, pos int) int {
-	n := len(text)
-	for pos < n && (text[pos] == ' ' || text[pos] == '\t') {
-		pos++
-	}
-	return pos
-}
+// --- AST-backed TOML position scanner (github.com/pelletier/go-toml/v2/unstable) ---
 
 func skipTOMLLine(text string, pos int) int {
 	n := len(text)
@@ -190,13 +122,6 @@ func skipTOMLLine(text string, pos int) int {
 	return n
 }
 
-func isTOMLBareKeyByte(b byte) bool {
-	return (b >= 'A' && b <= 'Z') ||
-		(b >= 'a' && b <= 'z') ||
-		(b >= '0' && b <= '9') ||
-		b == '_' || b == '-'
-}
-
 func tomlPathAt(section, keyPath []string, idx int) string {
 	if idx < len(section) {
 		return section[idx]
@@ -204,226 +129,45 @@ func tomlPathAt(section, keyPath []string, idx int) string {
 	return keyPath[idx-len(section)]
 }
 
-func parseTOMLKeyPath(text string, pos int) ([]string, int, bool) {
-	n := len(text)
-	var parts []string
-	for {
-		pos = skipTOMLWS(text, pos)
-		if pos >= n {
-			return nil, pos, false
-		}
-		ch := text[pos]
-		switch ch {
-		case '"':
-			if strings.HasPrefix(text[pos:], `"""`) {
-				return nil, pos, false
-			}
-			end := scanTOMLBasicString(text, pos)
-			if end < pos+2 || text[end-1] != '"' {
-				return nil, pos, false
-			}
-			raw := text[pos+1 : end-1]
-			if strings.IndexByte(raw, '\\') < 0 {
-				if strings.IndexAny(raw, "\r\n") >= 0 {
-					return nil, pos, false
-				}
-				parts = append(parts, raw)
-				pos = end
-			} else {
-				var tmp map[string]any
-				if err := toml.Unmarshal([]byte("k = "+text[pos:end]), &tmp); err != nil {
-					return nil, pos, false
-				}
-				s, ok := tmp["k"].(string)
-				if !ok {
-					return nil, pos, false
-				}
-				parts = append(parts, s)
-				pos = end
-			}
-		case '\'':
-			if strings.HasPrefix(text[pos:], `'''`) {
-				return nil, pos, false
-			}
-			end := scanTOMLLiteralString(text, pos)
-			if end < pos+2 || text[end-1] != '\'' {
-				return nil, pos, false
-			}
-			raw := text[pos+1 : end-1]
-			if strings.IndexAny(raw, "\r\n") >= 0 {
-				return nil, pos, false
-			}
-			parts = append(parts, raw)
-			pos = end
-		default:
-			start := pos
-			for pos < n && isTOMLBareKeyByte(text[pos]) {
-				pos++
-			}
-			if pos == start {
-				return nil, pos, false
-			}
-			parts = append(parts, text[start:pos])
-		}
-		pos = skipTOMLWS(text, pos)
-		if pos < n && text[pos] == '.' {
-			pos++
-			continue
-		}
-		return parts, pos, true
+func collectTOMLKeys(expr *unstable.Node, dst []string) ([]string, int) {
+	dst = dst[:0]
+	lastEnd := -1
+	it := expr.Key()
+	for it.Next() {
+		k := it.Node()
+		dst = append(dst, string(k.Data))
+		lastEnd = int(k.Raw.Offset + k.Raw.Length)
 	}
+	return dst, lastEnd
 }
 
-func scanTOMLValue(text string, pos int) int {
-	n := len(text)
-	if pos >= n {
-		return n
+func tomlKeyValueValSpan(text string, expr *unstable.Node, lastKeyEnd int) (int, int) {
+	kvEnd := int(expr.Raw.Offset + expr.Raw.Length)
+	if lastKeyEnd < 0 || kvEnd > len(text) || lastKeyEnd > kvEnd {
+		return -1, -1
 	}
-	ch := text[pos]
-	if ch == '"' {
-		return scanTOMLBasicString(text, pos)
+	if val := expr.Value(); val.Raw.Length > 0 {
+		return int(val.Raw.Offset), kvEnd
 	}
-	if ch == '\'' {
-		return scanTOMLLiteralString(text, pos)
+	// go-toml/v2/unstable v2.4.3 leaves Node.Raw zero on Array nodes; locate '=' after the last key.
+	eq := strings.IndexByte(text[lastKeyEnd:kvEnd], '=')
+	if eq < 0 {
+		return -1, -1
 	}
-	if ch == '[' || ch == '{' {
-		closeByte := byte(']')
-		if ch == '{' {
-			closeByte = '}'
-		}
-		stack := []byte{closeByte}
-		j := pos + 1
-		for j < n && len(stack) > 0 {
-			c := text[j]
-			if c == '"' {
-				j = scanTOMLBasicString(text, j)
-				continue
-			}
-			if c == '\'' {
-				j = scanTOMLLiteralString(text, j)
-				continue
-			}
-			if c == '#' {
-				j = skipTOMLLine(text, j)
-				continue
-			}
-			if c == '[' {
-				stack = append(stack, ']')
-			} else if c == '{' {
-				stack = append(stack, '}')
-			} else if c == stack[len(stack)-1] {
-				stack = stack[:len(stack)-1]
-			}
-			j++
-		}
-		return j
+	valStart := lastKeyEnd + eq + 1
+	for valStart < kvEnd && (text[valStart] == ' ' || text[valStart] == '\t') {
+		valStart++
 	}
-	j := pos
-	for j < n && text[j] != '#' && text[j] != '\r' && text[j] != '\n' {
-		j++
+	if valStart >= kvEnd {
+		return -1, -1
 	}
-	for j > pos && (text[j-1] == ' ' || text[j-1] == '\t') {
-		j--
-	}
-	return j
-}
-
-// ReplaceTOMLHarnessesWithAll surgically replaces `[stewardkit].harnesses` in TOML text
-// with `"all"`, preserving comments, layout, and LF/CRLF line endings, and verifying via
-// TOML round-trip that only `stewardkit.harnesses` changed semantically.
-func ReplaceTOMLHarnessesWithAll(text string) (string, error) {
-	var origParsed map[string]any
-	if err := toml.Unmarshal([]byte(text), &origParsed); err != nil {
-		return "", wrapConfigError(err, "invalid TOML: %v", err)
-	}
-
-	n := len(text)
-	pos := 0
-	var section []string
-	matchStart, matchEnd := -1, -1
-
-	for pos < n {
-		pos = skipTOMLWS(text, pos)
-		if pos >= n {
-			break
-		}
-		ch := text[pos]
-		if ch == '\r' || ch == '\n' {
-			pos++
-			continue
-		}
-		if ch == '#' {
-			pos = skipTOMLLine(text, pos)
-			continue
-		}
-		if ch == '[' {
-			offset := 1
-			if strings.HasPrefix(text[pos:], "[[") {
-				offset = 2
-			}
-			lineEnd := skipTOMLLine(text, pos)
-			if sec, _, ok := parseTOMLKeyPath(text, pos+offset); ok {
-				section = sec
-			}
-			pos = lineEnd
-			continue
-		}
-
-		keyPath, afterKey, ok := parseTOMLKeyPath(text, pos)
-		if !ok {
-			pos = skipTOMLLine(text, pos)
-			continue
-		}
-		afterKey = skipTOMLWS(text, afterKey)
-		if afterKey >= n || text[afterKey] != '=' {
-			pos = skipTOMLLine(text, afterKey)
-			continue
-		}
-		valStart := skipTOMLWS(text, afterKey+1)
-		valEnd := scanTOMLValue(text, valStart)
-
-		if len(section) == 0 || section[0] == "stewardkit" {
-			fullLen := len(section) + len(keyPath)
-			if fullLen == 2 && tomlPathAt(section, keyPath, 0) == "stewardkit" && tomlPathAt(section, keyPath, 1) == "harnesses" {
-				matchStart, matchEnd = valStart, valEnd
-				break
-			}
-		}
-		pos = skipTOMLLine(text, valEnd)
-	}
-
-	if matchStart < 0 {
-		return "", newConfigError(
-			`unable to safely locate [stewardkit].harnesses in .stewardkit.toml to rewrite to "all" ` +
-				`(inline tables such as ` + "`stewardkit = { harnesses = [...] }`" + ` must be updated manually)`,
-		)
-	}
-
-	updated := text[:matchStart] + `"` + HarnessesAll + `"` + text[matchEnd:]
-
-	var newParsed map[string]any
-	if err := toml.Unmarshal([]byte(updated), &newParsed); err != nil {
-		return "", wrapConfigError(err, "rewritten .stewardkit.toml failed TOML validation: %v", err)
-	}
-
-	origWK, origOK := origParsed["stewardkit"].(map[string]any)
-	newWK, newOK := newParsed["stewardkit"].(map[string]any)
-	if !origOK || !newOK || newWK["harnesses"] != HarnessesAll {
-		return "", newConfigError(`rewritten .stewardkit.toml did not set stewardkit.harnesses = "all"`)
-	}
-
-	origOther := copyWithoutKey(origParsed, "stewardkit")
-	newOther := copyWithoutKey(newParsed, "stewardkit")
-	origWKRest := copyWithoutKey(origWK, "harnesses")
-	newWKRest := copyWithoutKey(newWK, "harnesses")
-	if !reflect.DeepEqual(origOther, newOther) || !reflect.DeepEqual(origWKRest, newWKRest) {
-		return "", newConfigError("rewritten .stewardkit.toml altered settings outside stewardkit.harnesses; aborting")
-	}
-
-	return updated, nil
+	return valStart, kvEnd
 }
 
 type tomlScanInfo struct {
+	harnessesValStart int
+	harnessesValEnd   int
+
 	catalogValStart int
 	catalogValEnd   int
 
@@ -438,103 +182,129 @@ type tomlScanInfo struct {
 	dottedKeyPrefix string // "<tableName>." inside [stewardkit], or "stewardkit.<tableName>." at root
 }
 
-func scanTOMLForBackfill(text, tableName string) tomlScanInfo {
+func scanTOMLPositions(text, tableName string) (tomlScanInfo, error) {
 	info := tomlScanInfo{
-		catalogValStart: -1,
-		catalogValEnd:   -1,
-		insertPos:       -1,
-		dottedInsertPos: -1,
+		harnessesValStart: -1,
+		harnessesValEnd:   -1,
+		catalogValStart:   -1,
+		catalogValEnd:     -1,
+		insertPos:         -1,
+		dottedInsertPos:   -1,
 	}
-	n := len(text)
-	pos := 0
-	var section []string
 
-	for pos < n {
-		pos = skipTOMLWS(text, pos)
-		if pos >= n {
-			break
-		}
-		ch := text[pos]
-		if ch == '\r' || ch == '\n' {
-			pos++
-			continue
-		}
-		if ch == '#' {
-			pos = skipTOMLLine(text, pos)
-			continue
-		}
-		if ch == '[' {
-			offset := 1
-			isArrayTable := false
-			if strings.HasPrefix(text[pos:], "[[") {
-				offset = 2
-				isArrayTable = true
+	var p unstable.Parser
+	p.Reset([]byte(text))
+
+	var section []string
+	var keyPath []string
+
+	for p.NextExpression() {
+		expr := p.Expression()
+		switch expr.Kind {
+		case unstable.Table, unstable.ArrayTable:
+			var lastKeyEnd int
+			section, lastKeyEnd = collectTOMLKeys(expr, section)
+			if tableName != "" && len(section) >= 2 && section[0] == "stewardkit" && section[1] == tableName {
+				if expr.Kind == unstable.Table && len(section) == 2 {
+					info.hasTableHeader = true
+					info.insertPos = skipTOMLLine(text, lastKeyEnd)
+				} else if len(section) >= 3 {
+					info.hasSubtableHeader = true
+				}
 			}
-			lineEnd := skipTOMLLine(text, pos)
-			if sec, _, ok := parseTOMLKeyPath(text, pos+offset); ok {
-				section = sec
-				if tableName != "" && len(sec) >= 2 && sec[0] == "stewardkit" && sec[1] == tableName {
-					if !isArrayTable && len(sec) == 2 {
-						info.hasTableHeader = true
-						info.insertPos = lineEnd
-					} else if len(sec) >= 3 {
-						info.hasSubtableHeader = true
+
+		case unstable.KeyValue:
+			if len(section) > 0 && section[0] != "stewardkit" {
+				continue
+			}
+			var lastKeyEnd int
+			keyPath, lastKeyEnd = collectTOMLKeys(expr, keyPath)
+			kvEnd := int(expr.Raw.Offset + expr.Raw.Length)
+			lineEnd := skipTOMLLine(text, kvEnd)
+
+			fullLen := len(section) + len(keyPath)
+			if fullLen == 2 && tomlPathAt(section, keyPath, 0) == "stewardkit" {
+				switch tomlPathAt(section, keyPath, 1) {
+				case "harnesses":
+					if info.harnessesValStart < 0 {
+						info.harnessesValStart, info.harnessesValEnd = tomlKeyValueValSpan(text, expr, lastKeyEnd)
+					}
+				case "recommended_specialist_catalog":
+					info.catalogValStart, info.catalogValEnd = tomlKeyValueValSpan(text, expr, lastKeyEnd)
+				case tableName:
+					if tableName != "" && expr.Value().Kind == unstable.InlineTable {
+						info.hasInlineTable = true
 					}
 				}
 			}
-			pos = lineEnd
-			continue
-		}
 
-		keyPath, afterKey, ok := parseTOMLKeyPath(text, pos)
-		if !ok {
-			pos = skipTOMLLine(text, pos)
-			continue
-		}
-		afterKey = skipTOMLWS(text, afterKey)
-		if afterKey >= n || text[afterKey] != '=' {
-			pos = skipTOMLLine(text, afterKey)
-			continue
-		}
-		valStart := skipTOMLWS(text, afterKey+1)
-		valEnd := scanTOMLValue(text, valStart)
-		lineEnd := skipTOMLLine(text, valEnd)
-
-		if len(section) > 0 && section[0] != "stewardkit" {
-			pos = lineEnd
-			continue
-		}
-
-		fullLen := len(section) + len(keyPath)
-		if fullLen == 2 && tomlPathAt(section, keyPath, 0) == "stewardkit" {
-			second := tomlPathAt(section, keyPath, 1)
-			if second == "recommended_specialist_catalog" {
-				info.catalogValStart = valStart
-				info.catalogValEnd = valEnd
-			} else if tableName != "" && second == tableName && valStart < n && text[valStart] == '{' {
-				info.hasInlineTable = true
-			}
-		}
-
-		if tableName != "" {
-			if len(section) == 2 && section[0] == "stewardkit" && section[1] == tableName {
-				info.insertPos = lineEnd
-			} else if (len(section) == 0 || (len(section) == 1 && section[0] == "stewardkit")) &&
-				fullLen >= 3 &&
-				tomlPathAt(section, keyPath, 0) == "stewardkit" &&
-				tomlPathAt(section, keyPath, 1) == tableName {
-				info.hasDottedInWK = true
-				info.dottedInsertPos = lineEnd
-				if len(section) == 1 {
-					info.dottedKeyPrefix = tableName + "."
-				} else {
-					info.dottedKeyPrefix = "stewardkit." + tableName + "."
+			if tableName != "" {
+				if len(section) == 2 && section[0] == "stewardkit" && section[1] == tableName {
+					info.insertPos = lineEnd
+				} else if (len(section) == 0 || (len(section) == 1 && section[0] == "stewardkit")) &&
+					fullLen >= 3 &&
+					tomlPathAt(section, keyPath, 0) == "stewardkit" &&
+					tomlPathAt(section, keyPath, 1) == tableName {
+					info.hasDottedInWK = true
+					info.dottedInsertPos = lineEnd
+					if len(section) == 1 {
+						info.dottedKeyPrefix = tableName + "."
+					} else {
+						info.dottedKeyPrefix = "stewardkit." + tableName + "."
+					}
 				}
 			}
 		}
-		pos = lineEnd
 	}
-	return info
+
+	if err := p.Error(); err != nil {
+		return tomlScanInfo{}, wrapConfigError(err, "invalid TOML: %v", err)
+	}
+	return info, nil
+}
+
+// ReplaceTOMLHarnessesWithAll surgically replaces `[stewardkit].harnesses` in TOML text
+// with `"all"`, preserving comments, layout, and LF/CRLF line endings, and verifying via
+// TOML round-trip that only `stewardkit.harnesses` changed semantically.
+func ReplaceTOMLHarnessesWithAll(text string) (string, error) {
+	var origParsed map[string]any
+	if err := toml.Unmarshal([]byte(text), &origParsed); err != nil {
+		return "", wrapConfigError(err, "invalid TOML: %v", err)
+	}
+
+	scan, err := scanTOMLPositions(text, "")
+	if err != nil {
+		return "", err
+	}
+	if scan.harnessesValStart < 0 {
+		return "", newConfigError(
+			`unable to safely locate [stewardkit].harnesses in .stewardkit.toml to rewrite to "all" ` +
+				`(inline tables such as ` + "`stewardkit = { harnesses = [...] }`" + ` must be updated manually)`,
+		)
+	}
+
+	updated := text[:scan.harnessesValStart] + `"` + HarnessesAll + `"` + text[scan.harnessesValEnd:]
+
+	var newParsed map[string]any
+	if err := toml.Unmarshal([]byte(updated), &newParsed); err != nil {
+		return "", wrapConfigError(err, "rewritten .stewardkit.toml failed TOML validation: %v", err)
+	}
+
+	origWK, origOK := origParsed["stewardkit"].(map[string]any)
+	newWK, newOK := newParsed["stewardkit"].(map[string]any)
+	if !origOK || !newOK || newWK["harnesses"] != HarnessesAll {
+		return "", newConfigError(`rewritten .stewardkit.toml did not set stewardkit.harnesses = "all"`)
+	}
+
+	origOther := copyWithoutKeys(origParsed, "stewardkit")
+	newOther := copyWithoutKeys(newParsed, "stewardkit")
+	origWKRest := copyWithoutKeys(origWK, "harnesses")
+	newWKRest := copyWithoutKeys(newWK, "harnesses")
+	if !reflect.DeepEqual(origOther, newOther) || !reflect.DeepEqual(origWKRest, newWKRest) {
+		return "", newConfigError("rewritten .stewardkit.toml altered settings outside stewardkit.harnesses; aborting")
+	}
+
+	return updated, nil
 }
 
 func backfillTOML(
@@ -606,7 +376,10 @@ func backfillTOML(
 
 	// Step 1: Surgically clear legacy default recommended_specialist_catalog -> ""
 	if needClearCatalog {
-		scan := scanTOMLForBackfill(updated, "")
+		scan, err := scanTOMLPositions(updated, "")
+		if err != nil {
+			return "", nil, nil, false, err
+		}
 		if scan.catalogValStart < 0 {
 			return "", nil, nil, false, newConfigError(
 				"unable to safely locate [stewardkit].recommended_specialist_catalog in %s "+
@@ -625,7 +398,10 @@ func backfillTOML(
 			continue
 		}
 		addedByTable[pt.tableName] = pt.missingSpecs
-		scan := scanTOMLForBackfill(updated, pt.tableName)
+		scan, err := scanTOMLPositions(updated, pt.tableName)
+		if err != nil {
+			return "", nil, nil, false, err
+		}
 		switch {
 		case scan.hasTableHeader && scan.insertPos >= 0:
 			var block strings.Builder
@@ -720,8 +496,8 @@ func verifyBackfillSemanticDiff(
 	tableNames []string,
 	addedByTable map[string][]backfillKeySpec,
 ) error {
-	origOther := copyWithoutKey(origParsed, "stewardkit")
-	newOther := copyWithoutKey(newParsed, "stewardkit")
+	origOther := copyWithoutKeys(origParsed, "stewardkit")
+	newOther := copyWithoutKeys(newParsed, "stewardkit")
 	if !reflect.DeepEqual(origOther, newOther) {
 		return newConfigError("rewritten %s altered top-level settings outside [stewardkit]; aborting", label)
 	}
@@ -793,16 +569,6 @@ func verifyBackfillSemanticDiff(
 		}
 	}
 	return nil
-}
-
-func copyWithoutKey(m map[string]any, exclude string) map[string]any {
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		if k != exclude {
-			out[k] = v
-		}
-	}
-	return out
 }
 
 func copyWithoutKeys(m map[string]any, excludes ...string) map[string]any {

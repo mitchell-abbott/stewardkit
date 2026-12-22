@@ -392,19 +392,19 @@ func TestFindingsRecordAndDropSingleFilePreservesDroppedAndEscapesGFM(t *testing
 		t.Fatalf("sanitized step missing in:\n%s", ctrlText)
 	}
 
-	// 7. Linear-time h2RE sanity check (zero ReDoS on long whitespace runs).
+	// 7. Linear-time H2 section scanning sanity check (zero ReDoS on long whitespace runs).
 	longH2 := "## a" + strings.Repeat(" ", 20_000) + "b"
 	start := time.Now()
-	m := h2RE.FindStringSubmatch(longH2)
+	secs := findSections([]string{longH2})
 	elapsed := time.Since(start)
-	if len(m) != 2 {
-		t.Fatalf("h2RE did not match longH2")
+	if len(secs) != 1 {
+		t.Fatalf("findSections did not match longH2: got %+v", secs)
 	}
 	if elapsed > testutil.LinearBudget(3*time.Second) {
-		t.Fatalf("h2RE took %v (expected <= %v)", elapsed, testutil.LinearBudget(3*time.Second))
+		t.Fatalf("findSections took %v (expected <= %v)", elapsed, testutil.LinearBudget(3*time.Second))
 	}
-	if h2RE.MatchString("##    ") {
-		t.Fatalf("h2RE must not match whitespace-only heading")
+	if emptySecs := findSections([]string{"##    "}); len(emptySecs) != 0 {
+		t.Fatalf("findSections must not match whitespace-only heading: got %+v", emptySecs)
 	}
 }
 
@@ -2695,6 +2695,106 @@ func TestClearActiveBranchRowsLinearTimeManyTables(t *testing.T) {
 			t.Fatalf("expected preserved Dropped row %q not found in output", wantRow)
 		}
 	}
+
+	t.Run("many_narrative_findings_sections_without_tables_linear_time", func(t *testing.T) {
+		const numSections = 600
+		secLines := make([]string, 0, numSections*5+32)
+		secLines = append(secLines, "# Findings", "")
+		for i := 1; i <= numSections; i++ {
+			secLines = append(secLines,
+				fmt.Sprintf("## Round %d Findings", i),
+				"",
+				fmt.Sprintf("Narrative summary for round %d without any Markdown table.", i),
+				"",
+			)
+		}
+		secLines = append(secLines,
+			"## Final Findings",
+			"",
+			"| ID | Status | Summary |",
+			"| --- | --- | --- |",
+			"| `R-FIX` | Fixed | Cleared active finding |",
+			"| `R-DROP` | Dropped | Preserved dropped finding |",
+			"",
+			"## Completed Branches",
+			"",
+			"| Branch | Started | Completed | Merge Commit | Summary |",
+			"| --- | --- | --- | --- | --- |",
+			"| `feat/prev` | Jan 1, 2026 | Jan 2, 2026 | `abc1234` | Preserved history |",
+		)
+
+		tStart := time.Now()
+		gotOut, gotCleared := clearActiveBranchRows(secLines)
+		tElapsed := time.Since(tStart)
+
+		if gotCleared != 1 {
+			t.Fatalf("clearActiveBranchRows cleared = %d, want 1", gotCleared)
+		}
+		if tElapsed > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("clearActiveBranchRows on %d narrative findings sections took %v (expected linear-time <= %v)", numSections, tElapsed, testutil.LinearBudget(2*time.Second))
+		}
+		joined := strings.Join(gotOut, "\n")
+		for _, want := range []string{
+			"## Round 1 Findings",
+			"Narrative summary for round 1 without any Markdown table.",
+			fmt.Sprintf("## Round %d Findings", numSections),
+			fmt.Sprintf("Narrative summary for round %d without any Markdown table.", numSections),
+			"| `R-DROP` | Dropped | Preserved dropped finding |",
+			"| `feat/prev` | Jan 1, 2026 | Jan 2, 2026 | `abc1234` | Preserved history |",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("expected %q to be preserved in output", want)
+			}
+		}
+		if strings.Contains(joined, "| `R-FIX` |") {
+			t.Fatalf("expected Fixed row R-FIX to be cleared")
+		}
+	})
+
+	t.Run("setext_and_nested_headings_not_classified_as_sections", func(t *testing.T) {
+		setextLines := []string{
+			"# Findings",
+			"",
+			"## Active Branch",
+			"",
+			"| ID | Status | Summary |",
+			"| --- | --- | --- |",
+			"| `F-1` | Fixed | First active finding |",
+			"",
+			"##nospace",
+			"---",
+			"",
+			"#nospace",
+			"===",
+			"",
+			"- list item",
+			"  ## Nested Findings",
+			"",
+			"> ## Quoted Findings",
+			"",
+			"| ID | Status | Summary |",
+			"| --- | --- | --- |",
+			"| `F-2` | Fixed | Still inside Active Branch |",
+			"| `D-1` | Dropped | Preserved dropped reason |",
+		}
+
+		secs := findSections(setextLines)
+		if len(secs) != 1 || secs[0].heading != "Active Branch" || secs[0].endIdx != len(setextLines) {
+			t.Fatalf("expected single Active Branch section spanning full doc, got %+v", secs)
+		}
+
+		gotOut, gotCleared := clearActiveBranchRows(setextLines)
+		if gotCleared != 2 {
+			t.Fatalf("clearActiveBranchRows cleared = %d, want 2 (both F-1 and F-2)", gotCleared)
+		}
+		joined := strings.Join(gotOut, "\n")
+		if strings.Contains(joined, "| `F-1` |") || strings.Contains(joined, "| `F-2` |") {
+			t.Fatalf("expected both F-1 and F-2 to be cleared, got:\n%s", joined)
+		}
+		if !strings.Contains(joined, "| `D-1` | Dropped | Preserved dropped reason |") {
+			t.Fatalf("expected D-1 to be preserved, got:\n%s", joined)
+		}
+	})
 }
 
 func runGitCmdForFindingsTest(t *testing.T, repo string, args ...string) {
@@ -3636,8 +3736,12 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 			rel := fmt.Sprintf("docs/findings/archive/a_%02d.md", i)
 			runGitCmdForFindingsTest(t, archRepo, "update-index", "--add", "--cacheinfo", "100644,"+aMatchOID+","+rel)
 		}
+		archSnap, err := gitutil.NewStagedSnapshot(archRepo, "", false)
+		if err != nil {
+			t.Fatalf("NewStagedSnapshot: %v", err)
+		}
 		missingDedup := map[string]bool{"f-drop-1": true}
-		dedupRead, err := resolveStagedArchiveDirMissingIDs(ctx, archRepo, "docs/findings/archive", false, missingDedup, 4*MaxFindingsFileBytes)
+		dedupRead, err := resolveStagedArchiveDirMissingIDs(ctx, archSnap, "docs/findings/archive", missingDedup, 4*MaxFindingsFileBytes)
 		if err != nil || dedupRead != 1 || len(missingDedup) != 0 {
 			t.Fatalf("PRE130B-R1-6 64-file OID dedup = (read=%d, missing=%v, err=%v), want (read=1, empty, nil)", dedupRead, missingDedup, err)
 		}
@@ -3656,21 +3760,24 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 		runGitCmdForFindingsTest(t, archRepo, "update-index", "--add", "--cacheinfo", "100644,"+aMatchOID+",docs/findings/archive/01_match.md")
 		runGitCmdForFindingsTest(t, archRepo, "update-index", "--add", "--cacheinfo", "100644,"+aOther1OID+",docs/findings/archive/02_other.md")
 		runGitCmdForFindingsTest(t, archRepo, "update-index", "--add", "--cacheinfo", "100644,"+aOther2OID+",docs/findings/archive/03_other.md")
+		archSnapEarly, _ := gitutil.NewStagedSnapshot(archRepo, "", false)
 		missingEarly := map[string]bool{"f-drop-1": true}
-		earlyRead, err := resolveStagedArchiveDirMissingIDs(ctx, archRepo, "docs/findings/archive", false, missingEarly, 4*MaxFindingsFileBytes)
+		earlyRead, err := resolveStagedArchiveDirMissingIDs(ctx, archSnapEarly, "docs/findings/archive", missingEarly, 4*MaxFindingsFileBytes)
 		if err != nil || earlyRead != 1 || len(missingEarly) != 0 {
 			t.Fatalf("PRE130B-R1-6 early stop = (read=%d, missing=%v, err=%v), want (read=1, empty, nil)", earlyRead, missingEarly, err)
 		}
 
 		// (5c) Phase 1 symlink preflight STILL catches 99_link.md even when 01_match.md would resolve F-DROP-1!
 		runGitCmdForFindingsTest(t, archRepo, "update-index", "--add", "--cacheinfo", "120000,"+aSymOID+",docs/findings/archive/99_link.md")
-		if _, symDirErr := resolveStagedArchiveDirMissingIDs(ctx, archRepo, "docs/findings/archive", false, map[string]bool{"f-drop-1": true}, 4*MaxFindingsFileBytes); !errors.Is(symDirErr, fsutil.ErrSymlinkOrJunction) {
+		archSnapSym, _ := gitutil.NewStagedSnapshot(archRepo, "", false)
+		if _, symDirErr := resolveStagedArchiveDirMissingIDs(ctx, archSnapSym, "docs/findings/archive", map[string]bool{"f-drop-1": true}, 4*MaxFindingsFileBytes); !errors.Is(symDirErr, fsutil.ErrSymlinkOrJunction) {
 			t.Fatalf("PRE130B-R1-6 Phase 1 symlink preflight err = %v, want ErrSymlinkOrJunction", symDirErr)
 		}
 
 		// (5d) Aggregate byte cap wraps gitutil.ErrBatchTotalBytesExceeded!
 		runGitCmdForFindingsTest(t, archRepo, "rm", "--cached", "docs/findings/archive/01_match.md", "docs/findings/archive/99_link.md")
-		if _, capErr := resolveStagedArchiveDirMissingIDs(ctx, archRepo, "docs/findings/archive", false, map[string]bool{"f-drop-1": true}, 64); !errors.Is(capErr, gitutil.ErrBatchTotalBytesExceeded) {
+		archSnapCap, _ := gitutil.NewStagedSnapshot(archRepo, "", false)
+		if _, capErr := resolveStagedArchiveDirMissingIDs(ctx, archSnapCap, "docs/findings/archive", map[string]bool{"f-drop-1": true}, 64); !errors.Is(capErr, gitutil.ErrBatchTotalBytesExceeded) {
 			t.Fatalf("PRE130B-R1-6 aggregate byte cap err = %v, want wrapping ErrBatchTotalBytesExceeded", capErr)
 		}
 	})

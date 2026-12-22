@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -463,246 +462,6 @@ func mergePerformanceTriggers(base, extra []skills.PerformanceTrigger) []skills.
 	return out
 }
 
-// fnmatchCase matches name against a single fnmatch pattern (case-sensitive,
-// supporting '*', '?', '[...]', '[!...]'). Strictly O(len(name)*len(pattern))
-// with zero exponential backtracking.
-func fnmatchCase(name, pat []rune) bool {
-	ni, pi := 0, 0
-	starIdx := -1
-	matchIdx := 0
-	nLen, pLen := len(name), len(pat)
-
-	for ni < nLen {
-		if pi < pLen && pat[pi] == '*' {
-			starIdx = pi
-			matchIdx = ni
-			pi++
-			continue
-		}
-		if pi < pLen && pat[pi] == '?' {
-			ni++
-			pi++
-			continue
-		}
-		if pi < pLen && pat[pi] == '[' {
-			matched, nextPi, ok := matchBracketClass(name[ni], pat, pi)
-			if ok {
-				if matched {
-					ni++
-					pi = nextPi
-					continue
-				}
-			} else if name[ni] == '[' {
-				ni++
-				pi++
-				continue
-			}
-		} else if pi < pLen && pat[pi] == name[ni] {
-			ni++
-			pi++
-			continue
-		}
-		if starIdx != -1 {
-			pi = starIdx + 1
-			matchIdx++
-			ni = matchIdx
-			continue
-		}
-		return false
-	}
-	for pi < pLen && pat[pi] == '*' {
-		pi++
-	}
-	return pi == pLen
-}
-
-func matchBracketClass(ch rune, pat []rune, start int) (bool, int, bool) {
-	n := len(pat)
-	j := start + 1
-	if j >= n {
-		return false, start, false
-	}
-	negate := false
-	if pat[j] == '!' {
-		negate = true
-		j++
-	}
-	if j < n && pat[j] == ']' {
-		j++
-	}
-	for j < n && pat[j] != ']' {
-		j++
-	}
-	if j >= n {
-		return false, start, false
-	}
-	contentStart := start + 1
-	if negate {
-		contentStart++
-	}
-	hit := false
-	for k := contentStart; k < j; k++ {
-		if k+2 < j && pat[k+1] == '-' {
-			lo, hi := pat[k], pat[k+2]
-			if lo <= hi && ch >= lo && ch <= hi {
-				hit = true
-			}
-			k += 2
-			continue
-		}
-		if pat[k] == ch {
-			hit = true
-		}
-	}
-	if negate {
-		hit = !hit
-	}
-	return hit, j + 1, true
-}
-
-type compiledIgnoreGlob struct {
-	fullPatRunes  []rune
-	posixValid    bool
-	hasDoubleStar bool
-	patSegRunes   [][]rune
-	isDoubleStar  []bool
-}
-
-func compilePosixGlob(pattern string) compiledIgnoreGlob {
-	compiled := compiledIgnoreGlob{
-		fullPatRunes: []rune(pattern),
-	}
-	if pattern == "" {
-		return compiled
-	}
-	trimmed := strings.TrimRight(pattern, "/")
-	if trimmed == "" || strings.HasPrefix(trimmed, "/") {
-		return compiled
-	}
-	rawSegs := strings.Split(trimmed, "/")
-	patSegRunes := make([][]rune, len(rawSegs))
-	isDoubleStar := make([]bool, len(rawSegs))
-	hasDoubleStar := false
-	for i, seg := range rawSegs {
-		patSegRunes[i] = []rune(seg)
-		if seg == "**" {
-			isDoubleStar[i] = true
-			hasDoubleStar = true
-		}
-	}
-	compiled.posixValid = true
-	compiled.hasDoubleStar = hasDoubleStar
-	compiled.patSegRunes = patSegRunes
-	compiled.isDoubleStar = isDoubleStar
-	return compiled
-}
-
-func compileIgnoreGlobs(ignoreGlobs []string) []compiledIgnoreGlob {
-	if len(ignoreGlobs) == 0 {
-		return nil
-	}
-	out := make([]compiledIgnoreGlob, len(ignoreGlobs))
-	for i, rawPattern := range ignoreGlobs {
-		pattern := strings.ReplaceAll(rawPattern, `\`, "/")
-		out[i] = compilePosixGlob(pattern)
-	}
-	return out
-}
-
-func splitPathSegRunes(normRel string) [][]rune {
-	segs := strings.Split(normRel, "/")
-	out := make([][]rune, len(segs))
-	for i, s := range segs {
-		out[i] = []rune(s)
-	}
-	return out
-}
-
-func (g *compiledIgnoreGlob) matchPosixSegs(pathSegs [][]rune) bool {
-	if !g.posixValid {
-		return false
-	}
-	pn := len(pathSegs)
-	qn := len(g.patSegRunes)
-	if !g.hasDoubleStar {
-		if qn > pn {
-			return false
-		}
-		offset := pn - qn
-		for i := range g.patSegRunes {
-			if !fnmatchCase(pathSegs[offset+i], g.patSegRunes[i]) {
-				return false
-			}
-		}
-		return true
-	}
-
-	// Single-pass O(P*Q) time / O(Q) space rolling DP for suffix matching:
-	// prev[j] is true iff patSegs[0..j-1] matches some suffix pathSegs[start..i-1]
-	// for 0 <= start <= i. Keeping prev[0] = curr[0] = true allows a match to
-	// start at any segment boundary in 0..pn.
-	buf := make([]bool, 2*(qn+1))
-	prev := buf[:qn+1]
-	curr := buf[qn+1:]
-	prev[0] = true
-	for j := 1; j <= qn; j++ {
-		if g.isDoubleStar[j-1] {
-			prev[j] = prev[j-1]
-		}
-	}
-	for i := 1; i <= pn; i++ {
-		curr[0] = true
-		pathSeg := pathSegs[i-1]
-		for j := 1; j <= qn; j++ {
-			if g.isDoubleStar[j-1] {
-				curr[j] = curr[j-1] || prev[j]
-			} else if prev[j-1] && fnmatchCase(pathSeg, g.patSegRunes[j-1]) {
-				curr[j] = true
-			} else {
-				curr[j] = false
-			}
-		}
-		prev, curr = curr, prev
-	}
-	return prev[qn]
-}
-
-func posixPathMatch(normRel, pattern string) bool {
-	if pattern == "" {
-		return false
-	}
-	compiled := compilePosixGlob(pattern)
-	if !compiled.posixValid {
-		return false
-	}
-	return compiled.matchPosixSegs(splitPathSegRunes(normRel))
-}
-
-func isIgnoredByCompiledGlobs(relFile, fname string, compiled []compiledIgnoreGlob) bool {
-	if len(compiled) == 0 {
-		return false
-	}
-	normRel := filepath.ToSlash(relFile)
-	nameRunes := []rune(normRel)
-	fnameRunes := []rune(fname)
-	var pathSegs [][]rune
-	for i := range compiled {
-		g := &compiled[i]
-		if fnmatchCase(nameRunes, g.fullPatRunes) || fnmatchCase(fnameRunes, g.fullPatRunes) {
-			return true
-		}
-		if g.posixValid {
-			if pathSegs == nil {
-				pathSegs = splitPathSegRunes(normRel)
-			}
-			if g.matchPosixSegs(pathSegs) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 type baselineGitAndChecks struct {
 	headSHA    string
 	branch     string
@@ -781,11 +540,11 @@ func resolveBaselineGitAndChecks(
 		}
 	}
 
-	statusOut, statusErr := runSweepPorcelainStatusZ(ctx, gitToplevel, scope, "")
+	statusOut, statusErr := gitutil.RunPorcelainStatusZ(ctx, gitToplevel, scope, "")
 	if statusErr != nil {
-		return baselineGitAndChecks{}, statusErr
+		return baselineGitAndChecks{}, &SweepPrepError{Msg: statusErr.Error(), Err: statusErr}
 	}
-	dirtyFiles := parsePorcelainZ(statusOut, repoSubpath, caseInsensitive)
+	dirtyFiles := gitutil.PorcelainDirtyFiles(gitutil.ParsePorcelainZ(statusOut), repoSubpath, caseInsensitive)
 	dirty := len(dirtyFiles) > 0
 
 	var (
@@ -864,7 +623,10 @@ func collectBaselineTrackedFiles(
 
 	tracked := parseLsFilesStageZ(lsRes.Stdout, repoSubpath, caseInsensitive)
 	exemptPatterns := prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
-	compiledIgnoreGlobs := compileIgnoreGlobs(cfg.Tests.IgnoreGlobs)
+	caseInsensitiveFnmatch := false
+	compiledIgnoreGlobs := gitutil.CompileIgnoreGlobsWithOptions(cfg.Tests.IgnoreGlobs, gitutil.IgnoreGlobOptions{
+		CaseInsensitiveFnmatch: &caseInsensitiveFnmatch,
+	})
 
 	inv := baselineFileInventory{
 		totalTrackedFiles:     len(tracked),
@@ -886,7 +648,7 @@ func collectBaselineTrackedFiles(
 		gitMode := item.gitMode
 		posixName := path.Base(relPath)
 		isPolicyFile := nonExemptPolicyFilenames[strings.ToLower(posixName)]
-		if prescreens.IsPathExempt(relPath, exemptPatterns) || (!isPolicyFile && isIgnoredByCompiledGlobs(relPath, posixName, compiledIgnoreGlobs)) {
+		if prescreens.IsPathExempt(relPath, exemptPatterns) || (!isPolicyFile && compiledIgnoreGlobs.Match(relPath)) {
 			inv.excludedFilesCount++
 			continue
 		}

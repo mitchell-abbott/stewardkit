@@ -709,14 +709,6 @@ func validateBaseRef(ref, label string) (string, error) {
 	return validRef, nil
 }
 
-func runSweepPorcelainStatusZ(ctx context.Context, gitToplevel, scope, untrackedMode string) (string, error) {
-	out, err := checkbar.RunPorcelainStatusZ(ctx, gitToplevel, scope, untrackedMode)
-	if err != nil {
-		return "", &SweepPrepError{Msg: err.Error(), Err: err}
-	}
-	return out, nil
-}
-
 func resolveSweepRepoRoot(repoRoot string) (string, error) {
 	root, err := checkbar.ResolveRepoRoot(repoRoot)
 	if err != nil {
@@ -798,76 +790,6 @@ func resolveSweepHomeDirs(homeDir, skillsHome string) (string, string, error) {
 		}
 	}
 	return resolvedHome, resolvedSkillsHome, nil
-}
-
-type porcelainEntry struct {
-	xy             string
-	gitPath        string
-	oldGitPath     string
-	isRenameOrCopy bool
-}
-
-func parsePorcelainEntries(raw string) []porcelainEntry {
-	if raw == "" {
-		return nil
-	}
-	var entries []porcelainEntry
-	rest := raw
-	nextToken := func() (string, bool) {
-		if len(rest) == 0 {
-			return "", false
-		}
-		if nul := strings.IndexByte(rest, 0); nul >= 0 {
-			tok := rest[:nul]
-			rest = rest[nul+1:]
-			return tok, true
-		}
-		tok := rest
-		rest = ""
-		return tok, true
-	}
-	for {
-		entry, ok := nextToken()
-		if !ok {
-			break
-		}
-		if len(entry) < 4 {
-			continue
-		}
-		xy := entry[:2]
-		gitPath := entry[3:]
-		isRC := strings.ContainsAny(xy, "RC")
-		var oldGitPath string
-		if isRC {
-			if oldTok, hasOld := nextToken(); hasOld {
-				oldGitPath = oldTok
-			}
-		}
-		entries = append(entries, porcelainEntry{
-			xy:             xy,
-			gitPath:        gitPath,
-			oldGitPath:     oldGitPath,
-			isRenameOrCopy: isRC,
-		})
-	}
-	return entries
-}
-
-func dirtyFilesFromPorcelain(entries []porcelainEntry, repoSubpath string, caseInsensitive bool) []string {
-	dirty := make([]string, 0, len(entries))
-	seen := make(map[string]bool, len(entries))
-	for _, e := range entries {
-		rel, _ := prescreens.ToRepoRel(e.gitPath, repoSubpath, caseInsensitive)
-		if rel != "" && !seen[rel] {
-			seen[rel] = true
-			dirty = append(dirty, rel)
-		}
-	}
-	return dirty
-}
-
-func parsePorcelainZ(raw, repoSubpath string, caseInsensitive bool) []string {
-	return dirtyFilesFromPorcelain(parsePorcelainEntries(raw), repoSubpath, caseInsensitive)
 }
 
 func parseDiffNameStatusZ(
@@ -2314,11 +2236,11 @@ func resolveSweepGitState(
 		}
 	}
 
-	statusOut, statusErr := runSweepPorcelainStatusZ(ctx, gitToplevel, scope, "normal")
+	statusOut, statusErr := gitutil.RunPorcelainStatusZ(ctx, gitToplevel, scope, "normal")
 	if statusErr != nil {
-		return sweepGitState{}, statusErr
+		return sweepGitState{}, &SweepPrepError{Msg: statusErr.Error(), Err: statusErr}
 	}
-	dirtyFiles := parsePorcelainZ(statusOut, repoSubpath, caseInsensitive)
+	dirtyFiles := gitutil.PorcelainDirtyFiles(gitutil.ParsePorcelainZ(statusOut), repoSubpath, caseInsensitive)
 
 	return sweepGitState{
 		headSHA:            headSHA,

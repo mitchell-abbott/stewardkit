@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
@@ -362,11 +361,11 @@ func collectStartBranchChecks(
 	checkList = append(checkList, nameCheck, baseCheck)
 
 	scope := gitutil.FormatSubpathScope(wf.repoSubpath, wf.caseInsensitive)
-	statusOut, statusErr := checkbar.RunPorcelainStatusZ(wf.ctx, wf.gitToplevel, scope, "normal")
+	statusOut, statusErr := gitutil.RunPorcelainStatusZ(wf.ctx, wf.gitToplevel, scope, "normal")
 	if statusErr != nil {
 		return "", "", nil, &DeliveryError{Msg: statusErr.Error(), Err: statusErr}
 	}
-	dirtyFiles := parsePorcelainZ(statusOut, wf.repoSubpath, wf.caseInsensitive)
+	dirtyFiles := gitutil.PorcelainDirtyFiles(gitutil.ParsePorcelainZ(statusOut), wf.repoSubpath, wf.caseInsensitive)
 	checkList = append(checkList,
 		checkDeliveryWorkingTree(len(dirtyFiles) > 0, dirtyFiles),
 		doctor.CheckGitHygiene(wf.ctx, wf.root, wf.cfg),

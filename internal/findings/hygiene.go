@@ -8,12 +8,12 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
@@ -279,12 +279,12 @@ func buildNonConvergenceCheck(list *FindingsListResult) checks.CheckResult {
 	}
 }
 
-func hasCompletedBranchesRow(lines []string, sections []mdSection, targetBranch string) bool {
+func hasCompletedBranchesRow(lines []string, fenced []bool, sections []mdSection, targetBranch string) bool {
 	compSec := findSectionByKeywords(sections, []string{"completed branches"})
 	if compSec == nil {
 		return false
 	}
-	table := findTableInRange(lines, compSec.startIdx+1, compSec.endIdx)
+	table := findTableInRangeWithMask(lines, fenced, compSec.startIdx+1, compSec.endIdx)
 	if table == nil {
 		return false
 	}
@@ -300,8 +300,8 @@ func hasCompletedBranchesRow(lines []string, sections []mdSection, targetBranch 
 	return false
 }
 
-func hasPerBranchCompletedRow(lines []string, sections []mdSection, targetBranch string) bool {
-	table := findActiveBranchTable(lines, sections, "per_branch_dir")
+func hasPerBranchCompletedRow(lines []string, fenced []bool, sections []mdSection, targetBranch string) bool {
+	table := findActiveBranchTableWithMask(lines, fenced, sections, "per_branch_dir")
 	if table == nil {
 		return false
 	}
@@ -322,12 +322,14 @@ func hasPerBranchCompletedRow(lines []string, sections []mdSection, targetBranch
 }
 
 func hasBranchCompletionStamp(rawText, storageMode, targetBranch string) bool {
-	lines := nits.SplitLFLines(rawText)
-	sections := findSections(lines)
-	if hasCompletedBranchesRow(lines, sections, targetBranch) {
+	doc := mdutil.ParseGFM(rawText, mdutil.ParseOptions{})
+	lines := doc.Lines
+	fenced := doc.FencedCodeLineMask()
+	sections := findSectionsFromDoc(doc, lines)
+	if hasCompletedBranchesRow(lines, fenced, sections, targetBranch) {
 		return true
 	}
-	return storageMode == "per_branch_dir" && hasPerBranchCompletedRow(lines, sections, targetBranch)
+	return storageMode == "per_branch_dir" && hasPerBranchCompletedRow(lines, fenced, sections, targetBranch)
 }
 
 func validateCompareGitRef(ref, label string) error {
@@ -340,131 +342,104 @@ func validateCompareGitRef(ref, label string) error {
 	return nil
 }
 
-func isFatalCatFileStderr(stderr string) bool {
-	lower := strings.ToLower(stderr)
-	return strings.Contains(lower, "corrupt") ||
-		strings.Contains(lower, "permission denied") ||
-		strings.Contains(lower, "unable to read") ||
-		strings.Contains(lower, "bad object") ||
-		strings.Contains(lower, "short read")
-}
-
-// readGitBlobBounded reads a git blob with a strict MaxFindingsFileBytes (10 MiB)
-// stdout cap, returning (content, true, nil) on success, ("", false, nil) only
-// when the object/path genuinely does not exist, and failing closed on context
-// cancellation, ErrOutputTooLarge, spawn errors, or unexpected git failures.
-func readGitBlobBounded(ctx context.Context, resolvedTop, spec string) (string, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return "", false, err
-	}
-	res, err := gitutil.RunGitWithLimits(
-		ctx,
-		resolvedTop,
-		MaxFindingsFileBytes,
-		gitutil.DefaultMaxStderrBytes,
-		"cat-file", "blob", spec,
-	)
-	if err == nil {
-		return res.Stdout, true, nil
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", false, ctxErr
-	}
-	if errors.Is(err, gitutil.ErrOutputTooLarge) {
-		return "", false, wrapFindingsError(
-			err,
-			"git blob %s exceeds maximum allowed size (%d bytes)",
-			prescreens.RedactSecretsInText(spec),
-			MaxFindingsFileBytes,
-		)
-	}
-	if res.ExitCode < 0 || isFatalCatFileStderr(res.Stderr) {
-		return "", false, wrapFindingsError(
-			err,
-			"unable to read git blob %s: %s",
-			prescreens.RedactSecretsInText(spec),
-			gitutil.FormatGitErrDetail(err, res.Stderr),
-		)
-	}
-
-	// Verify non-existence via `git cat-file -e`. If `-e` succeeds (object exists)
-	// or hits a context/spawn error, fail closed instead of treating it as absent.
-	existRes, existErr := gitutil.RunGit(ctx, resolvedTop, "cat-file", "-e", spec)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", false, ctxErr
-	}
-	if existErr == nil {
-		return "", false, wrapFindingsError(
-			err,
-			"unable to read existing git blob %s: %s",
-			prescreens.RedactSecretsInText(spec),
-			gitutil.FormatGitErrDetail(err, res.Stderr),
-		)
-	}
-	if existRes.ExitCode < 0 || isFatalCatFileStderr(existRes.Stderr) {
-		return "", false, wrapFindingsError(
-			existErr,
-			"unable to inspect git blob %s: %s",
-			prescreens.RedactSecretsInText(spec),
-			gitutil.FormatGitErrDetail(existErr, existRes.Stderr),
-		)
-	}
-	return "", false, nil
-}
-
-func joinGitPathFindings(repoSubpath, relPosix string) string {
-	clean := strings.TrimPrefix(path.Clean(relPosix), "./")
-	if repoSubpath == "" {
-		return clean
-	}
-	if clean == "" || clean == "." {
-		return repoSubpath
-	}
-	return path.Join(repoSubpath, clean)
-}
-
-func resolveSingleStagedEntry(
-	entries []gitutil.StagedIndexEntry,
-	expectedGitPath, displayLabel string,
-	caseInsensitive, rejectDirChildren bool,
-) (gitutil.StagedIndexEntry, bool, error) {
-	var matched gitutil.StagedIndexEntry
-	found := false
-	for _, ent := range entries {
-		rel, inside := prescreens.ToRepoRel(ent.GitPath, expectedGitPath, caseInsensitive)
-		if !inside {
-			continue
+func readStagedSingleFindingsFile(
+	ctx context.Context,
+	snap *gitutil.StagedSnapshot,
+	gitRelPath, displayLabel, fileKind string,
+	rejectDirChildren bool,
+) (string, bool, error) {
+	if err := snap.LoadPaths(ctx, []string{gitRelPath}); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", false, ctxErr
 		}
-		if rel != "." {
-			if rejectDirChildren && rel != "" {
-				return gitutil.StagedIndexEntry{}, false, newFindingsError(
-					"staged directory exists at configured single-file findings path %s (%s)",
+		return "", false, wrapFindingsError(
+			err,
+			"unable to inspect staged index entry for %s: %s",
+			prescreens.RedactSecretsInText(displayLabel),
+			prescreens.RedactSecretsInText(err.Error()),
+		)
+	}
+	if rejectDirChildren {
+		if childPath, hasDir := snap.HasPrefixChildren(gitRelPath); hasDir {
+			if ent, ok := snap.Lookup(gitRelPath); ok && ent.IsLink {
+				return "", false, wrapConfigError(
+					fsutil.ErrSymlinkOrJunction,
+					"refusing to read staged symlink: %s",
 					prescreens.RedactSecretsInText(displayLabel),
-					prescreens.RedactSecretsInText(ent.GitPath),
 				)
 			}
-			continue
+			return "", false, newFindingsError(
+				"staged directory exists at configured single-file findings path %s (%s)",
+				prescreens.RedactSecretsInText(displayLabel),
+				prescreens.RedactSecretsInText(childPath),
+			)
 		}
-		if ent.IsLink {
-			return gitutil.StagedIndexEntry{}, false, wrapConfigError(
+	}
+
+	resMap, err := snap.ReadBlobs(ctx, []string{gitRelPath}, gitutil.StagedBlobValidation{
+		MaxBlobBytes: MaxFindingsFileBytes,
+		RequireUTF8:  true,
+	})
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", false, ctxErr
+		}
+		return "", false, wrapFindingsError(
+			err,
+			"unable to read staged %s %s: %s",
+			fileKind,
+			prescreens.RedactSecretsInText(displayLabel),
+			prescreens.RedactSecretsInText(err.Error()),
+		)
+	}
+	res := resMap[gitRelPath]
+	if !res.Found {
+		return "", false, nil
+	}
+	if res.Err != nil {
+		if errors.Is(res.Err, fsutil.ErrSymlinkOrJunction) {
+			return "", false, wrapConfigError(
 				fsutil.ErrSymlinkOrJunction,
 				"refusing to read staged symlink: %s",
 				prescreens.RedactSecretsInText(displayLabel),
 			)
 		}
-		if ent.NonReg {
-			return gitutil.StagedIndexEntry{}, false, newFindingsError(
+		if errors.Is(res.Err, gitutil.ErrStagedNonRegular) {
+			ent, _ := snap.Lookup(gitRelPath)
+			return "", false, newFindingsError(
 				"refusing staged non-regular git mode %s at %s",
 				ent.Mode,
 				prescreens.RedactSecretsInText(ent.GitPath),
 			)
 		}
-		if !found {
-			matched = ent
-			found = true
+		if errors.Is(res.Err, gitutil.ErrStagedBlobMissing) {
+			return "", false, nil
 		}
+		if errors.Is(res.Err, gitutil.ErrOutputTooLarge) {
+			return "", false, wrapFindingsError(
+				res.Err,
+				"git blob %s exceeds maximum allowed size (%d bytes)",
+				prescreens.RedactSecretsInText(displayLabel),
+				MaxFindingsFileBytes,
+			)
+		}
+		if errors.Is(res.Err, fsutil.ErrInvalidUTF8) {
+			return "", false, wrapFindingsError(
+				fsutil.ErrInvalidUTF8,
+				"staged %s is not valid UTF-8: %s",
+				fileKind,
+				prescreens.RedactSecretsInText(displayLabel),
+			)
+		}
+		return "", false, wrapFindingsError(
+			res.Err,
+			"unable to read staged %s %s: %s",
+			fileKind,
+			prescreens.RedactSecretsInText(displayLabel),
+			prescreens.RedactSecretsInText(res.Err.Error()),
+		)
 	}
-	return matched, found, nil
+	return res.Content, true, nil
 }
 
 func resolveBaseBlobOID(
@@ -480,7 +455,7 @@ func resolveBaseBlobOID(
 		return "", false, ctxErr
 	}
 	if tErr != nil {
-		if errors.Is(tErr, gitutil.ErrOutputTooLarge) || tRes.ExitCode < 0 || isFatalCatFileStderr(tRes.Stderr) {
+		if errors.Is(tErr, gitutil.ErrOutputTooLarge) || tRes.ExitCode < 0 || gitutil.IsFatalCatFileStderr(tRes.Stderr) {
 			return "", false, wrapFindingsError(
 				tErr,
 				"unable to inspect base commit tree %s: %s",
@@ -500,7 +475,7 @@ func resolveBaseBlobOID(
 				gitutil.FormatGitErrDetail(tErr, tRes.Stderr),
 			)
 		}
-		if existRes.ExitCode < 0 || isFatalCatFileStderr(existRes.Stderr) {
+		if existRes.ExitCode < 0 || gitutil.IsFatalCatFileStderr(existRes.Stderr) {
 			return "", false, wrapFindingsError(
 				existErr,
 				"unable to inspect base commit tree %s: %s",
@@ -577,59 +552,29 @@ func loadStagedProjectFindings(
 		return nil, err
 	}
 
-	gitTop, topErr := gitutil.RepoRoot(ctx, root)
+	snap, snapErr := gitutil.OpenStagedSnapshot(ctx, root)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
-	if topErr != nil {
+	if snapErr != nil {
 		// Outside a git repository, fall back to normal project ledger inspection.
 		return listProjectFindings(root, cfg, effectiveBranch, normFilter, maxFollowups)
 	}
-	resolvedTop, repoSubpath := gitutil.ResolveRepoSubpath(gitTop, root)
-	caseInsensitive := gitutil.IsGitIgnorecase(ctx, resolvedTop)
-	gitRelPath := joinGitPathFindings(repoSubpath, target.fileLabel)
+	gitRelPath := snap.ToGitPath(target.fileLabel)
 
-	entries, lsStderr, lsErr := gitutil.ListStagedEntries(ctx, resolvedTop, caseInsensitive, gitRelPath)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, ctxErr
-	}
-	if lsErr != nil {
-		return nil, wrapFindingsError(
-			lsErr,
-			"unable to inspect staged index entry for %s: %s",
-			prescreens.RedactSecretsInText(target.fileLabel),
-			gitutil.FormatGitErrDetail(lsErr, lsStderr),
-		)
-	}
-
-	emptyLoaded := &loadedFindingsList{
-		result: newEmptyListResult(
-			config.ModeProject, "", target.storageMode, target.fileLabel, effectiveBranch, normFilter, maxFollowups,
-		),
-		absFindingsPath: target.absFindings,
-		relFindingsPath: target.relFindings,
-	}
-
-	entry, found, entryErr := resolveSingleStagedEntry(entries, gitRelPath, target.fileLabel, caseInsensitive, true)
-	if entryErr != nil {
-		return nil, entryErr
-	}
-	if !found {
-		return emptyLoaded, nil
-	}
-	if err := validateCompareGitRef(entry.OID, "staged blob OID"); err != nil {
-		return nil, err
-	}
-
-	blobText, exists, err := readGitBlobBounded(ctx, resolvedTop, entry.OID)
+	blobText, exists, err := readStagedSingleFindingsFile(ctx, snap, gitRelPath, target.fileLabel, "findings file", true)
 	if err != nil {
 		return nil, err
 	}
 	if !exists {
-		return emptyLoaded, nil
-	}
-	if !utf8.ValidString(blobText) {
-		return nil, wrapFindingsError(fsutil.ErrInvalidUTF8, "staged findings file is not valid UTF-8: %s", target.fileLabel)
+		return &loadedFindingsList{
+			result: newEmptyListResult(
+				config.ModeProject, "", target.storageMode, target.fileLabel, effectiveBranch, normFilter, maxFollowups,
+			),
+			absFindingsPath: target.absFindings,
+			relFindingsPath: target.relFindings,
+			stagedSnap:      snap,
+		}, nil
 	}
 
 	return &loadedFindingsList{
@@ -639,6 +584,7 @@ func loadStagedProjectFindings(
 		rawText:         blobText,
 		absFindingsPath: target.absFindings,
 		relFindingsPath: target.relFindings,
+		stagedSnap:      snap,
 	}, nil
 }
 
@@ -674,15 +620,18 @@ func findDeletedCommittedDroppedIDsInternal(
 		}
 	}
 
-	gitTop, err := gitutil.RepoRoot(ctx, repoRoot)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, 0, ctxErr
+	snap := loaded.stagedSnap
+	if snap == nil {
+		var snapErr error
+		snap, snapErr = gitutil.OpenStagedSnapshot(ctx, repoRoot)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, 0, ctxErr
+		}
+		if snapErr != nil {
+			return []string{}, 0, nil
+		}
 	}
-	if err != nil {
-		return []string{}, 0, nil
-	}
-	resolvedTop, repoSubpath := gitutil.ResolveRepoSubpath(gitTop, repoRoot)
-	caseInsensitive := gitutil.IsGitIgnorecase(ctx, resolvedTop)
+	resolvedTop := snap.GitToplevel()
 
 	ledgerRelPosix := loaded.result.File
 	if ledgerRelPosix == "" {
@@ -691,7 +640,7 @@ func findDeletedCommittedDroppedIDsInternal(
 	if ledgerRelPosix == "" {
 		return []string{}, 0, nil
 	}
-	gitRelPath := joinGitPathFindings(repoSubpath, ledgerRelPosix)
+	gitRelPath := snap.ToGitPath(ledgerRelPosix)
 
 	compareRef := diffBase
 	if compareRef == "" {
@@ -716,15 +665,18 @@ func findDeletedCommittedDroppedIDsInternal(
 	if !exists {
 		return []string{}, 0, nil
 	}
-	baseText, exists, err := readGitBlobBounded(ctx, resolvedTop, baseOID)
+	baseText, exists, err := snap.ReadBlobBounded(ctx, baseOID, MaxFindingsFileBytes)
 	if err != nil {
-		return nil, 0, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, 0, ctxErr
+		}
+		return nil, 0, wrapFindingsError(err, "%s", prescreens.RedactSecretsInText(err.Error()))
 	}
 	if !exists {
 		return []string{}, 0, nil
 	}
 
-	baseParsed := parseActiveFindingsLines(nits.SplitLFLines(baseText))
+	baseParsed := parseActiveFindingsLines(mdutil.SplitLFLines(baseText))
 	var baseDropped []string
 	baseSeen := make(map[string]bool)
 	for _, item := range baseParsed.items {
@@ -766,7 +718,7 @@ func findDeletedCommittedDroppedIDsInternal(
 
 	var archiveFilesRead int
 	if opts.StagedOnly {
-		archiveFilesRead, err = resolveMissingIDsFromStagedArchives(ctx, resolvedTop, repoSubpath, ledgerRelPosix, loaded, caseInsensitive, missingKeys)
+		archiveFilesRead, err = resolveMissingIDsFromStagedArchives(ctx, snap, ledgerRelPosix, loaded, missingKeys)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -785,8 +737,10 @@ func findDeletedCommittedDroppedIDsInternal(
 }
 
 func resolveMissingFindingIDsFromMarkdown(text string, missing map[string]bool) {
-	lines := nits.SplitLFLines(text)
-	for _, table := range findFindingsTablesInRange(lines, 0, len(lines)) {
+	doc := mdutil.ParseGFM(text, mdutil.ParseOptions{})
+	lines := doc.Lines
+	fenced := doc.FencedCodeLineMask()
+	for _, table := range findFindingsTablesInRangeWithMask(lines, fenced, 0, len(lines)) {
 		items, _ := parseTableItemsWithDiagnostics(table, false)
 		for _, item := range items {
 			key := strings.ToLower(strings.TrimSpace(item.ID))
@@ -800,151 +754,42 @@ func resolveMissingFindingIDsFromMarkdown(text string, missing map[string]bool) 
 	}
 }
 
-func collectStagedArchiveDirOIDs(
-	ctx context.Context,
-	resolvedTop, archiveDirGit string,
-	caseInsensitive bool,
-) ([]string, map[string]string, error) {
-	entries, lsStderr, lsErr := gitutil.ListStagedEntries(ctx, resolvedTop, caseInsensitive, archiveDirGit)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, nil, ctxErr
-	}
-	if lsErr != nil {
-		return nil, nil, wrapFindingsError(
-			lsErr,
-			"unable to inspect staged archive directory %s: %s",
-			prescreens.RedactSecretsInText(archiveDirGit),
-			gitutil.FormatGitErrDetail(lsErr, lsStderr),
-		)
-	}
-
-	candCount := 0
-	var uniqueOIDs []string
-	oidPath := make(map[string]string)
-	for _, ent := range entries {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		rel, inside := prescreens.ToRepoRel(ent.GitPath, archiveDirGit, caseInsensitive)
-		if !inside {
-			continue
-		}
-		if ent.IsLink {
-			return nil, nil, wrapConfigError(
-				fsutil.ErrSymlinkOrJunction,
-				"refusing to read staged symlink archive: %s",
-				prescreens.RedactSecretsInText(ent.GitPath),
-			)
-		}
-		if rel == "." {
-			if ent.NonReg {
-				return nil, nil, newFindingsError(
-					"refusing staged non-regular archive git mode %s at %s",
-					ent.Mode,
-					prescreens.RedactSecretsInText(ent.GitPath),
-				)
-			}
-			continue
-		}
-		if strings.Contains(rel, "/") || !strings.HasSuffix(strings.ToLower(rel), ".md") {
-			continue
-		}
-		if ent.NonReg {
-			return nil, nil, newFindingsError(
-				"refusing staged non-regular archive git mode %s at %s",
-				ent.Mode,
-				prescreens.RedactSecretsInText(ent.GitPath),
-			)
-		}
-		candCount++
-		if candCount > maxFindingsArchiveFiles {
-			return nil, nil, newFindingsError(
-				"staged archive directory %s exceeds %d-file safety limit",
-				prescreens.RedactSecretsInText(archiveDirGit),
-				maxFindingsArchiveFiles,
-			)
-		}
-		if err := validateCompareGitRef(ent.OID, "staged archive blob OID"); err != nil {
-			return nil, nil, err
-		}
-		if _, seen := oidPath[ent.OID]; !seen {
-			oidPath[ent.OID] = ent.GitPath
-			uniqueOIDs = append(uniqueOIDs, ent.OID)
-		}
-	}
-	return uniqueOIDs, oidPath, nil
-}
-
 func resolveStagedArchiveDirMissingIDs(
 	ctx context.Context,
-	resolvedTop, archiveDirGit string,
-	caseInsensitive bool,
+	snap *gitutil.StagedSnapshot,
+	archiveDirGit string,
 	missing map[string]bool,
 	maxTotalBytes int64,
 ) (int, error) {
-	// Phase 1: Inspect ALL staged entries under archiveDirGit before streaming
-	// blobs so symlinks, non-regular modes, and file-count caps always fail closed.
-	uniqueOIDs, oidPath, err := collectStagedArchiveDirOIDs(ctx, resolvedTop, archiveDirGit, caseInsensitive)
-	if err != nil {
-		return 0, err
-	}
-	if len(uniqueOIDs) == 0 || len(missing) == 0 {
+	if len(missing) == 0 {
 		return 0, nil
 	}
-
-	// Phase 2: Stream deduplicated candidate blobs via gitutil.StreamBlobsBatch
-	// with aggregate byte cap and early stop once all missing IDs are resolved.
 	filesRead := 0
-	streamErr := gitutil.StreamBlobsBatch(
+	streamErr := snap.StreamPrefixBlobs(
 		ctx,
-		resolvedTop,
-		uniqueOIDs,
-		gitutil.BatchBlobOptions{
+		archiveDirGit,
+		gitutil.StagedBlobValidation{
 			MaxBlobBytes:  MaxFindingsFileBytes,
 			MaxTotalBytes: maxTotalBytes,
+			MaxFiles:      maxFindingsArchiveFiles,
+			RequireUTF8:   true,
 		},
-		func(blob gitutil.BatchBlob) (bool, error) {
-			displayPath := oidPath[blob.OID]
-			if displayPath == "" {
-				displayPath = blob.OID
-			}
-			if !blob.Found {
-				return false, newFindingsError(
-					"staged findings archive blob %s missing from object database",
-					prescreens.RedactSecretsInText(blob.OID),
-				)
-			}
-			if blob.Oversize {
-				return false, wrapFindingsError(
-					gitutil.ErrOutputTooLarge,
-					"staged findings archive %s exceeds maximum allowed size (%d bytes)",
-					prescreens.RedactSecretsInText(displayPath),
-					MaxFindingsFileBytes,
-				)
-			}
-			if blob.ObjType != "blob" {
-				return false, newFindingsError(
-					"staged findings archive %s has unexpected git object type %q",
-					prescreens.RedactSecretsInText(displayPath),
-					prescreens.RedactSecretsInText(blob.ObjType),
-				)
-			}
-			if !utf8.Valid(blob.Content) {
-				return false, wrapFindingsError(
-					fsutil.ErrInvalidUTF8,
-					"staged findings archive is not valid UTF-8: %s",
-					prescreens.RedactSecretsInText(displayPath),
-				)
-			}
+		func(_ gitutil.StagedIndexEntry, relUnder string) bool {
+			return !strings.Contains(relUnder, "/") && strings.HasSuffix(strings.ToLower(relUnder), ".md")
+		},
+		func(blob gitutil.StagedPrefixBlob) (bool, error) {
 			filesRead++
 			resolveMissingFindingIDsFromMarkdown(string(blob.Content), missing)
-			if len(missing) == 0 {
-				return false, nil
-			}
-			return true, nil
+			return len(missing) > 0, nil
 		},
 	)
 	if streamErr != nil {
+		if errors.Is(streamErr, context.Canceled) || errors.Is(streamErr, context.DeadlineExceeded) {
+			return filesRead, streamErr
+		}
+		if errors.Is(streamErr, fsutil.ErrSymlinkOrJunction) {
+			return filesRead, wrapConfigError(streamErr, "%s", prescreens.RedactSecretsInText(streamErr.Error()))
+		}
 		if errors.Is(streamErr, gitutil.ErrBatchTotalBytesExceeded) {
 			return filesRead, wrapFindingsError(
 				streamErr,
@@ -953,16 +798,16 @@ func resolveStagedArchiveDirMissingIDs(
 				maxTotalBytes,
 			)
 		}
-		return filesRead, streamErr
+		return filesRead, wrapFindingsError(streamErr, "%s", prescreens.RedactSecretsInText(streamErr.Error()))
 	}
 	return filesRead, nil
 }
 
 func resolveMissingIDsFromStagedArchives(
 	ctx context.Context,
-	resolvedTop, repoSubpath, ledgerRelPosix string,
+	snap *gitutil.StagedSnapshot,
+	ledgerRelPosix string,
 	loaded *loadedFindingsList,
-	caseInsensitive bool,
 	missing map[string]bool,
 ) (int, error) {
 	if loaded == nil || len(missing) == 0 {
@@ -979,51 +824,27 @@ func resolveMissingIDsFromStagedArchives(
 		if dirBase == "" {
 			dirBase = path.Dir(ledgerRelPosix)
 		}
-		archiveDirGit = joinGitPathFindings(repoSubpath, path.Join(dirBase, "archive"))
+		archiveDirGit = snap.ToGitPath(path.Join(dirBase, "archive"))
 	} else {
 		parentRel := path.Dir(ledgerRelPosix)
 		if parentRel == "." || parentRel == "" {
-			singleArchiveGit = joinGitPathFindings(repoSubpath, "findings-archive.md")
-			archiveDirGit = joinGitPathFindings(repoSubpath, "findings/archive")
+			singleArchiveGit = snap.ToGitPath("findings-archive.md")
+			archiveDirGit = snap.ToGitPath("findings/archive")
 		} else {
-			singleArchiveGit = joinGitPathFindings(repoSubpath, path.Join(parentRel, "findings-archive.md"))
-			archiveDirGit = joinGitPathFindings(repoSubpath, path.Join(parentRel, "findings", "archive"))
+			singleArchiveGit = snap.ToGitPath(path.Join(parentRel, "findings-archive.md"))
+			archiveDirGit = snap.ToGitPath(path.Join(parentRel, "findings", "archive"))
 		}
 	}
 
 	filesRead := 0
 	if singleArchiveGit != "" {
-		entries, lsStderr, lsErr := gitutil.ListStagedEntries(ctx, resolvedTop, caseInsensitive, singleArchiveGit)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return filesRead, ctxErr
+		text, exists, rerr := readStagedSingleFindingsFile(ctx, snap, singleArchiveGit, singleArchiveGit, "findings archive", false)
+		if rerr != nil {
+			return filesRead, rerr
 		}
-		if lsErr != nil {
-			return filesRead, wrapFindingsError(
-				lsErr,
-				"unable to inspect staged archive %s: %s",
-				prescreens.RedactSecretsInText(singleArchiveGit),
-				gitutil.FormatGitErrDetail(lsErr, lsStderr),
-			)
-		}
-		ent, found, entErr := resolveSingleStagedEntry(entries, singleArchiveGit, singleArchiveGit, caseInsensitive, false)
-		if entErr != nil {
-			return filesRead, entErr
-		}
-		if found {
-			if err := validateCompareGitRef(ent.OID, "staged archive blob OID"); err != nil {
-				return filesRead, err
-			}
-			text, exists, rerr := readGitBlobBounded(ctx, resolvedTop, ent.OID)
-			if rerr != nil {
-				return filesRead, rerr
-			}
-			if exists {
-				if !utf8.ValidString(text) {
-					return filesRead, wrapFindingsError(fsutil.ErrInvalidUTF8, "staged findings archive is not valid UTF-8: %s", prescreens.RedactSecretsInText(ent.GitPath))
-				}
-				filesRead++
-				resolveMissingFindingIDsFromMarkdown(text, missing)
-			}
+		if exists {
+			filesRead++
+			resolveMissingFindingIDsFromMarkdown(text, missing)
 		}
 		if len(missing) == 0 {
 			return filesRead, nil
@@ -1031,7 +852,7 @@ func resolveMissingIDsFromStagedArchives(
 	}
 
 	if archiveDirGit != "" {
-		dirRead, err := resolveStagedArchiveDirMissingIDs(ctx, resolvedTop, archiveDirGit, caseInsensitive, missing, 4*MaxFindingsFileBytes)
+		dirRead, err := resolveStagedArchiveDirMissingIDs(ctx, snap, archiveDirGit, missing, 4*MaxFindingsFileBytes)
 		filesRead += dirRead
 		if err != nil {
 			return filesRead, err

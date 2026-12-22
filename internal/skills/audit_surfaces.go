@@ -1,7 +1,6 @@
 package skills
 
 import (
-	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -11,6 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
@@ -1251,67 +1251,6 @@ func isRemovedGuardSkippedDocPath(relPath string) bool {
 		strings.HasSuffix(lower, ".txt")
 }
 
-// matchAuditPathSegments matches pathSegs against patSegs where "**" matches
-// zero or more path segments and all other segments use path.Match, using O(M*N)
-// iterative DP with zero exponential backtracking.
-func matchAuditPathSegments(patSegs, pathSegs []string) bool {
-	m := len(patSegs)
-	n := len(pathSegs)
-	dp := make([]bool, n+1)
-	dp[0] = true
-	for i := 0; i < m; i++ {
-		next := make([]bool, n+1)
-		p := patSegs[i]
-		if p == "**" {
-			seen := false
-			for j := 0; j <= n; j++ {
-				if dp[j] {
-					seen = true
-				}
-				next[j] = seen
-			}
-		} else {
-			for j := 0; j < n; j++ {
-				if !dp[j] {
-					continue
-				}
-				if matched, err := path.Match(p, pathSegs[j]); err == nil && matched {
-					next[j+1] = true
-				}
-			}
-		}
-		dp = next
-	}
-	return dp[n]
-}
-
-// matchAuditPathPattern matches a repo-relative file path against a configured
-// bar.security_audit_paths / bar.performance_audit_paths entry.
-// Supports exact paths, directory prefixes (when pattern contains no glob
-// metacharacters), basename globs without '/' (e.g. "*.sql"), and multi-segment
-// globs including "**".
-func matchAuditPathPattern(relPath, pattern string, caseInsensitive bool) bool {
-	normPath := normalizeMatchPath(relPath)
-	normPat := strings.TrimRight(normalizeMatchPath(pattern), "/")
-	if normPath == "" || normPat == "" {
-		return false
-	}
-	if caseInsensitive {
-		normPath = strings.ToLower(normPath)
-		normPat = strings.ToLower(normPat)
-	}
-	hasGlob := strings.ContainsAny(normPat, "*?[")
-	if !hasGlob {
-		return normPath == normPat || strings.HasPrefix(normPath, normPat+"/")
-	}
-	if !strings.Contains(normPat, "/") {
-		base := path.Base(normPath)
-		matched, err := path.Match(normPat, base)
-		return err == nil && matched
-	}
-	return matchAuditPathSegments(posixParts(normPat), posixParts(normPath))
-}
-
 func extractDiffHeaderDstPath(rawLine, repoSubpath string, caseInsensitive bool) string {
 	rest := strings.TrimPrefix(rawLine, "diff --git ")
 	if rest == "" {
@@ -1546,14 +1485,14 @@ func (a *auditSurfaceAccumulator) matchConfiguredPaths(relPath string) {
 	}
 	if a.secActive && len(a.opts.SecurityAuditPaths) > 0 {
 		for _, pat := range a.opts.SecurityAuditPaths {
-			if matchAuditPathPattern(relPath, pat, a.caseInsensitive) {
+			if gitutil.MatchAuditPathPattern(relPath, pat, a.caseInsensitive) {
 				a.addSec("configured_audit_path", relPath, "path matches configured bar.security_audit_paths pattern: "+pat)
 			}
 		}
 	}
 	if a.perfActive && len(a.opts.PerformanceAuditPaths) > 0 {
 		for _, pat := range a.opts.PerformanceAuditPaths {
-			if matchAuditPathPattern(relPath, pat, a.caseInsensitive) {
+			if gitutil.MatchAuditPathPattern(relPath, pat, a.caseInsensitive) {
 				a.addPerf("configured_audit_path", relPath, "path matches configured bar.performance_audit_paths pattern: "+pat)
 			}
 		}

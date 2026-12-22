@@ -9,6 +9,10 @@ import (
 	"strings"
 )
 
+// ErrNotDirectory is returned when a required directory path component exists
+// as a non-directory entry (such as a regular file or FIFO).
+var ErrNotDirectory = errors.New("path component is not a directory")
+
 func volumeNameForOS(p, goos string) string {
 	if goos != "windows" {
 		return ""
@@ -217,7 +221,7 @@ func VerifyExistingDirNotSymlink(path string) error {
 		return fmt.Errorf("%w: refusing symlink or junction directory: %s", ErrSymlinkOrJunction, path)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("path is not a directory: %s", path)
+		return fmt.Errorf("%w: %s", ErrNotDirectory, path)
 	}
 	return nil
 }
@@ -280,7 +284,7 @@ func OpenVerifiedDirRoot(dir string) (*os.Root, error) {
 		return nil, fmt.Errorf("%w: refusing symlink or junction directory: %s", ErrSymlinkOrJunction, dir)
 	}
 	if !linfo.IsDir() {
-		return nil, fmt.Errorf("path is not a directory: %s", dir)
+		return nil, fmt.Errorf("%w: %s", ErrNotDirectory, dir)
 	}
 	rootHandle, err := os.OpenRoot(stripped)
 	if err != nil {
@@ -310,7 +314,7 @@ func openVerifiedChildFromLstat(cur *os.Root, nextPath, seg string, linfo os.Fil
 		return nil, "", fmt.Errorf("%w: refusing symlink or junction directory: %s", ErrSymlinkOrJunction, nextPath)
 	}
 	if !linfo.IsDir() {
-		return nil, "", fmt.Errorf("path is not a directory: %s", nextPath)
+		return nil, "", fmt.Errorf("%w: %s", ErrNotDirectory, nextPath)
 	}
 	next, oerr := cur.OpenRoot(seg)
 	if oerr != nil {
@@ -424,7 +428,7 @@ func EnsureVerifiedSegmentsInRoot(baseDir string, segments []string, dirPerm os.
 			return nil, "", fmt.Errorf("%w: refusing symlink or junction base directory: %s", ErrSymlinkOrJunction, baseDir)
 		}
 		if !linfo.IsDir() {
-			return nil, "", fmt.Errorf("base path is not a directory: %s", baseDir)
+			return nil, "", fmt.Errorf("%w: base %s", ErrNotDirectory, baseDir)
 		}
 	} else if errors.Is(lerr, os.ErrNotExist) {
 		if mkErr := os.MkdirAll(resolvedBase, dirPerm); mkErr != nil {
@@ -450,4 +454,220 @@ func EnsureVerifiedSegmentsInRoot(baseDir string, segments []string, dirPerm os.
 		curPath = nextPath
 	}
 	return cur, curPath, nil
+}
+
+func validateOpenRootSegment(seg string) error {
+	if seg == "" || seg == "." || seg == ".." ||
+		strings.ContainsRune(seg, '/') ||
+		strings.ContainsRune(seg, 0) ||
+		(runtime.GOOS == "windows" && strings.ContainsRune(seg, '\\')) {
+		return fmt.Errorf("%w: invalid directory segment: %s", ErrInvalidPath, seg)
+	}
+	return nil
+}
+
+func splitOpenRootRelSegments(relPath string) ([]string, error) {
+	if strings.ContainsRune(relPath, 0) {
+		return nil, fmt.Errorf("%w: path contains NUL byte", ErrInvalidPath)
+	}
+	if IsAnchoredPath(relPath) {
+		return nil, fmt.Errorf("%w: path must be relative: %s", ErrInvalidPath, relPath)
+	}
+	raw := splitRawSegments(relPath, runtime.GOOS == "windows")
+	parts := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return nil, fmt.Errorf("%w: parent traversal ('..') is not allowed: %s", ErrInvalidPath, relPath)
+		}
+		parts = append(parts, seg)
+	}
+	return parts, nil
+}
+
+// OpenVerifiedChildRoot opens direct child directory name inside parent as a
+// confined *os.Root handle, enforcing Lstat -> reject symlink/junction ->
+// verify directory -> parent.OpenRoot(name) -> Stat(".") -> os.SameFile.
+// Missing children return os.ErrNotExist; symlinks/junctions wrap
+// ErrSymlinkOrJunction; non-directory entries wrap ErrNotDirectory; invalid
+// segment names wrap ErrInvalidPath.
+func OpenVerifiedChildRoot(parent *os.Root, name string) (*os.Root, error) {
+	if parent == nil {
+		return nil, fmt.Errorf("%w: nil parent root", ErrInvalidPath)
+	}
+	if err := validateOpenRootSegment(name); err != nil {
+		return nil, err
+	}
+	linfo, lerr := parent.Lstat(name)
+	if lerr != nil {
+		return nil, lerr
+	}
+	next, _, err := openVerifiedChildFromLstat(parent, name, name, linfo)
+	if err != nil {
+		return nil, err
+	}
+	return next, nil
+}
+
+// OpenVerifiedSegmentsInOpenRoot descends zero or more directory segments from
+// an already-open rootHandle via OpenVerifiedChildRoot. When len(segments) == 0,
+// it returns (rootHandle, false, nil) so callers do not close the shared handle.
+// Intermediate *os.Root handles are closed explicitly on every iteration
+// (never via defer inside the loop).
+func OpenVerifiedSegmentsInOpenRoot(rootHandle *os.Root, segments []string) (dirRoot *os.Root, owned bool, err error) {
+	if rootHandle == nil {
+		return nil, false, fmt.Errorf("%w: nil root handle", ErrInvalidPath)
+	}
+	if len(segments) == 0 {
+		return rootHandle, false, nil
+	}
+	for _, seg := range segments {
+		if err := validateOpenRootSegment(seg); err != nil {
+			return nil, false, err
+		}
+	}
+	cur := rootHandle
+	curOwned := false
+	for _, seg := range segments {
+		next, stepErr := OpenVerifiedChildRoot(cur, seg)
+		if stepErr != nil {
+			if curOwned {
+				_ = cur.Close()
+			}
+			return nil, false, stepErr
+		}
+		if curOwned {
+			_ = cur.Close()
+		}
+		cur = next
+		curOwned = true
+	}
+	return cur, curOwned, nil
+}
+
+// ValidateExistingAncestorsInOpenRoot walks every existing parent directory
+// component of relPath inside rootHandle via OpenVerifiedChildRoot, stopping
+// cleanly on the first os.ErrNotExist. It fails closed with
+// ErrSymlinkOrJunction if any existing ancestor is a symlink/junction (or
+// swaps concurrently), ErrNotDirectory if any existing ancestor is not a
+// directory, or ErrInvalidPath if rootHandle is nil or relPath is invalid.
+// Intermediate *os.Root handles are closed explicitly on every iteration.
+func ValidateExistingAncestorsInOpenRoot(rootHandle *os.Root, relPath string) error {
+	if rootHandle == nil {
+		return fmt.Errorf("%w: nil root handle", ErrInvalidPath)
+	}
+	parts, err := splitOpenRootRelSegments(relPath)
+	if err != nil {
+		return err
+	}
+	if len(parts) <= 1 {
+		return nil
+	}
+	cur := rootHandle
+	curOwned := false
+	walked := make([]string, 0, len(parts)-1)
+	for _, seg := range parts[:len(parts)-1] {
+		walked = append(walked, seg)
+		next, stepErr := OpenVerifiedChildRoot(cur, seg)
+		if curOwned {
+			_ = cur.Close()
+			curOwned = false
+		}
+		if stepErr != nil {
+			if errors.Is(stepErr, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("parent path %s: %w", strings.Join(walked, "/"), stepErr)
+		}
+		cur = next
+		curOwned = true
+	}
+	if curOwned {
+		_ = cur.Close()
+	}
+	return nil
+}
+
+// RelPathInOpenRootResult holds the verified parent *os.Root handle and Lstat
+// metadata for a relative path inspected inside an open *os.Root.
+// Callers MUST call Close() (or close ParentRoot when ParentOwned is true)
+// when InspectRelPathInOpenRoot returns Exists == true.
+type RelPathInOpenRootResult struct {
+	ParentRoot          *os.Root
+	ParentOwned         bool
+	LeafName            string
+	Info                os.FileInfo
+	Exists              bool
+	IsSymlinkOrJunction bool
+	IsDir               bool
+	IsRegular           bool
+}
+
+// Close closes ParentRoot when ParentOwned is true.
+func (r *RelPathInOpenRootResult) Close() error {
+	if r == nil || !r.ParentOwned || r.ParentRoot == nil {
+		return nil
+	}
+	err := r.ParentRoot.Close()
+	r.ParentRoot = nil
+	r.ParentOwned = false
+	return err
+}
+
+// InspectRelPathInOpenRoot walks the parent segments of relPath inside
+// rootHandle via OpenVerifiedSegmentsInOpenRoot and Lstats the final leaf
+// segment. Missing parents or leaves return Exists: false with a nil error (and
+// no owned ParentRoot handle to close). Symlink/junction or non-directory
+// parent components fail closed with ErrSymlinkOrJunction or ErrNotDirectory.
+// When Exists is true, ParentRoot is the verified parent *os.Root for LeafName
+// and must be closed via Close() when ParentOwned is true.
+func InspectRelPathInOpenRoot(rootHandle *os.Root, relPath string) (RelPathInOpenRootResult, error) {
+	if rootHandle == nil {
+		return RelPathInOpenRootResult{}, fmt.Errorf("%w: nil root handle", ErrInvalidPath)
+	}
+	parts, err := splitOpenRootRelSegments(relPath)
+	if err != nil {
+		return RelPathInOpenRootResult{}, err
+	}
+	if len(parts) == 0 {
+		return RelPathInOpenRootResult{}, fmt.Errorf("%w: path must identify an entry inside root: %s", ErrInvalidPath, relPath)
+	}
+	parentSegs := parts[:len(parts)-1]
+	leaf := parts[len(parts)-1]
+	if err := validateOpenRootSegment(leaf); err != nil {
+		return RelPathInOpenRootResult{}, err
+	}
+
+	parentRoot, parentOwned, err := OpenVerifiedSegmentsInOpenRoot(rootHandle, parentSegs)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return RelPathInOpenRootResult{LeafName: leaf, Exists: false}, nil
+		}
+		return RelPathInOpenRootResult{}, err
+	}
+
+	linfo, lerr := parentRoot.Lstat(leaf)
+	if lerr != nil {
+		if parentOwned {
+			_ = parentRoot.Close()
+		}
+		if errors.Is(lerr, os.ErrNotExist) {
+			return RelPathInOpenRootResult{LeafName: leaf, Exists: false}, nil
+		}
+		return RelPathInOpenRootResult{}, lerr
+	}
+
+	isSym := IsInfoSymlinkOrJunction(linfo)
+	return RelPathInOpenRootResult{
+		ParentRoot:          parentRoot,
+		ParentOwned:         parentOwned,
+		LeafName:            leaf,
+		Info:                linfo,
+		Exists:              true,
+		IsSymlinkOrJunction: isSym,
+		IsDir:               !isSym && linfo.IsDir(),
+		IsRegular:           !isSym && linfo.Mode().IsRegular(),
+	}, nil
 }

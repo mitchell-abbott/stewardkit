@@ -2911,6 +2911,63 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 			t.Errorf("BackfillProjectConfigTOML must NOT write push_policy into shared .stewardkit.toml:\n%s", resProj.Content)
 		}
 	})
+
+	t.Run("unstable_ast_harnesses_arrays_and_catalog_string_variants", func(t *testing.T) {
+		// 1. Multiline harnesses array with '#' comments (including ']' in comments) preserves layout & trailing comment.
+		multilineHarnesses := "# Top comment\r\n" +
+			"[stewardkit]\r\n" +
+			"profile = \"standard\"\r\n" +
+			"harnesses = [\r\n" +
+			"  # comment with ] decoy\r\n" +
+			"  \"claude\", # inline ]\r\n" +
+			"  \"codex\",\r\n" +
+			"] # keep trailing\r\n" +
+			"\r\n" +
+			"[stewardkit.docs]\r\n" +
+			"intent = \"docs/intent.md\"\r\n"
+		gotMulti, err := config.ReplaceTOMLHarnessesWithAll(multilineHarnesses)
+		if err != nil {
+			t.Fatalf("ReplaceTOMLHarnessesWithAll(multiline): %v", err)
+		}
+		if !strings.Contains(gotMulti, "harnesses = \"all\" # keep trailing\r\n") || !strings.Contains(gotMulti, "# Top comment\r\n") {
+			t.Errorf("multiline harnesses rewrite unexpected:\n%q", gotMulti)
+		}
+
+		// 2. Root-level dotted stewardkit.harnesses and quoted key.
+		rootHarnesses := "stewardkit.profile = \"standard\"\nstewardkit.\"harnesses\" = [\"claude\", \"codex\"] # keep\n"
+		gotRoot, err := config.ReplaceTOMLHarnessesWithAll(rootHarnesses)
+		if err != nil {
+			t.Fatalf("ReplaceTOMLHarnessesWithAll(root dotted): %v", err)
+		}
+		if !strings.Contains(gotRoot, "stewardkit.\"harnesses\" = \"all\" # keep\n") {
+			t.Errorf("root dotted harnesses rewrite unexpected:\n%q", gotRoot)
+		}
+
+		// 3. Inline stewardkit table fails closed.
+		if _, err := config.ReplaceTOMLHarnessesWithAll("stewardkit = { harnesses = [\"claude\"] }\n"); err == nil || !strings.Contains(err.Error(), "inline") {
+			t.Errorf("expected inline table error from ReplaceTOMLHarnessesWithAll, got: %v", err)
+		}
+
+		// 4. Literal, multiline basic, and multiline literal legacy recommended_specialist_catalog strings.
+		catalogVariants := []struct {
+			name string
+			val  string
+		}{
+			{"literal", "'" + config.LegacyDefaultSpecialistCatalog + "'"},
+			{"multiline_basic", "\"\"\"\n" + config.LegacyDefaultSpecialistCatalog + "\"\"\""},
+			{"multiline_literal", "'''\n" + config.LegacyDefaultSpecialistCatalog + "'''"},
+		}
+		for _, tc := range catalogVariants {
+			in := "[stewardkit]\nprofile = \"standard\"\nrecommended_specialist_catalog = " + tc.val + " # keep\n"
+			res, err := config.BackfillProjectConfigTOML(in, config.ConfigFilename)
+			if err != nil {
+				t.Fatalf("BackfillProjectConfigTOML(%s): %v", tc.name, err)
+			}
+			if !strings.Contains(res.Content, "recommended_specialist_catalog = \"\" # keep\n") || res.Config.RecommendedSpecialistCatalog != "" {
+				t.Errorf("%s catalog variant unexpected:\n%s", tc.name, res.Content)
+			}
+		}
+	})
 }
 
 func TestSimplifyConfigValidationPrecedenceAndUserConfig(t *testing.T) {

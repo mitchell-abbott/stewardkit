@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 )
 
 // Strictly linear-time RE2 hunk header regex (zero backtracking).
@@ -245,46 +247,7 @@ func decodeGitCQuotedPath(raw string) (string, bool) {
 // (strings.EqualFold) on full slash-delimited path segments (UTF-8 byte-length safe).
 // Mirrors Python `stewardkit._git_utils._to_repo_rel`.
 func ToRepoRel(gitPath, repoSubpath string, caseInsensitive bool) (string, bool) {
-	norm := strings.TrimLeft(gitPath, "/")
-	if repoSubpath == "" {
-		return norm, true
-	}
-	sub := strings.Trim(strings.ReplaceAll(repoSubpath, `\`, "/"), "/")
-	if sub == "" {
-		return norm, true
-	}
-	if !caseInsensitive {
-		prefix := sub + "/"
-		if strings.HasPrefix(norm, prefix) {
-			return norm[len(prefix):], true
-		}
-		if norm == sub {
-			return ".", true
-		}
-		return norm, false
-	}
-
-	slashIdx := -1
-	searchFrom := 0
-	for rem := strings.Count(sub, "/") + 1; rem > 0; rem-- {
-		rel := strings.IndexByte(norm[searchFrom:], '/')
-		if rel < 0 {
-			slashIdx = -1
-			break
-		}
-		slashIdx = searchFrom + rel
-		searchFrom = slashIdx + 1
-	}
-	if slashIdx >= 0 {
-		if strings.EqualFold(norm[:slashIdx], sub) {
-			return norm[slashIdx+1:], true
-		}
-		return norm, false
-	}
-	if strings.EqualFold(norm, sub) {
-		return ".", true
-	}
-	return norm, false
+	return gitutil.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
 }
 
 // NormalizeExemptPatterns normalizes exempt file/directory prefixes to clean POSIX form,

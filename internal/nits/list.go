@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
@@ -159,46 +160,6 @@ func ValidateCategory(category string) (string, error) {
 func IsResolvedStatus(rawStatus string) bool {
 	bucket := ClassifyNitStatus(rawStatus)
 	return bucket == "resolved" || bucket == "closed"
-}
-
-// stripSingleInlineCode removes a single enclosing CommonMark inline-code fence
-// (the exact inverse of FormatMDInlineCode) while preserving plain text and
-// multi-span values such as "`a.go`, `b.go`".
-func stripSingleInlineCode(text string) string {
-	s := strings.TrimSpace(text)
-	if len(s) < 2 || s[0] != '`' || s[len(s)-1] != '`' {
-		return s
-	}
-	openLen := 0
-	for openLen < len(s) && s[openLen] == '`' {
-		openLen++
-	}
-	closeLen := 0
-	for closeLen < len(s) && s[len(s)-1-closeLen] == '`' {
-		closeLen++
-	}
-	if openLen != closeLen || openLen*2 >= len(s) {
-		return s
-	}
-	inner := s[openLen : len(s)-closeLen]
-	for i := 0; i < len(inner); {
-		if inner[i] != '`' {
-			i++
-			continue
-		}
-		run := 0
-		for i < len(inner) && inner[i] == '`' {
-			run++
-			i++
-		}
-		if run == openLen {
-			return s
-		}
-	}
-	if len(inner) >= 2 && inner[0] == ' ' && inner[len(inner)-1] == ' ' && strings.TrimSpace(inner) != "" {
-		inner = inner[1 : len(inner)-1]
-	}
-	return inner
 }
 
 // ListNits deterministically discovers, parses, filters, and counts categorized nits
@@ -373,11 +334,11 @@ func ListNits(ctx context.Context, repo string, opts ListNitsOptions) (*NitsList
 					Category:    cat,
 					File:        parsed.RelPosix,
 					Archived:    archived,
-					Status:      stripSingleInlineCode(UnescapeMDTablePipes(row.Status)),
+					Status:      mdutil.UnwrapSingleInlineCode(mdutil.UnescapeTablePipes(row.Status)),
 					IsResolved:  isResolved,
-					Issue:       UnescapeMDTablePipes(row.Issue),
-					Location:    stripSingleInlineCode(UnescapeMDTablePipes(row.Location)),
-					Note:        UnescapeMDTablePipes(row.Note),
+					Issue:       mdutil.UnescapeTablePipes(row.Issue),
+					Location:    mdutil.UnwrapSingleInlineCode(mdutil.UnescapeTablePipes(row.Location)),
+					Note:        mdutil.UnescapeTablePipes(row.Note),
 				})
 			}
 		}

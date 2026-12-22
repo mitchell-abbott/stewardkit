@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
@@ -292,7 +293,7 @@ func TestHooksCompactReminderHardeningRegressions(t *testing.T) {
 			t.Errorf("ReminderMarkdown missing sanitized BiDi branch:\n%s", bidiRem.ReminderMarkdown)
 		}
 
-		// 3. Direct unit checks for CommonMark §6.1 formatMDInlineCode edge cases.
+		// 3. Direct unit checks for CommonMark §6.1 mdutil.FormatInlineCode edge cases.
 		for _, tc := range []struct {
 			in   string
 			want string
@@ -303,8 +304,8 @@ func TestHooksCompactReminderHardeningRegressions(t *testing.T) {
 			{in: "`lead", want: "`` `lead ``"},
 			{in: " padded ", want: "`  padded  `"},
 		} {
-			if got := formatMDInlineCode(tc.in); got != tc.want {
-				t.Errorf("formatMDInlineCode(%q) = %q, want %q", tc.in, got, tc.want)
+			if got := mdutil.FormatInlineCode(tc.in); got != tc.want {
+				t.Errorf("mdutil.FormatInlineCode(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		}
 	})

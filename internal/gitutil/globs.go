@@ -1,6 +1,10 @@
 package gitutil
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/bmatcuk/doublestar/v4"
+)
 
 // NormalizeBlockedStagedGlobPattern parses a git.blocked_staged_globs entry into
 // (negated, anchored, dirOnly, segments), matching StewardKit v0.9.0 semantics:
@@ -30,196 +34,80 @@ func NormalizeBlockedStagedGlobPattern(pattern string) (negated, anchored, dirOn
 	return negated, anchored, dirOnly, segments
 }
 
-type globTokenKind uint8
-
-const (
-	globTokenLiteral globTokenKind = iota
-	globTokenStar
-	globTokenAny
-	globTokenClass
-)
-
-type runeRange struct {
-	lo rune
-	hi rune
-}
-
-type globCharClass struct {
-	negate   bool
-	literals []rune
-	ranges   []runeRange
-}
-
-func (c *globCharClass) match(r rune) bool {
-	hit := false
-	for _, lit := range c.literals {
-		if lit == r {
-			hit = true
-			break
-		}
+// SanitizeDoublestarPattern transforms pat in strictly O(len(pat)) time so it
+// is always a valid doublestar.Match pattern with gitignore/fnmatch semantics:
+//   - literal '\', '{', and '}' are escaped so brace expansion and stray
+//     backslash escapes are disabled
+//   - closed character classes '[...]' (including leading ']' after '[', '[!',
+//     or '[^') are preserved with any internal '\' escaped
+//   - unclosed '[' characters are escaped to '\[' in O(1) amortized time using
+//     a precomputed lastClose index so adversarial inputs like "*[[[[..."
+//     complete linearly without ErrBadPattern
+func SanitizeDoublestarPattern(pat string) string {
+	n := len(pat)
+	if n == 0 {
+		return ""
 	}
-	if !hit {
-		for _, rg := range c.ranges {
-			if rg.lo <= r && r <= rg.hi {
-				hit = true
-				break
-			}
-		}
-	}
-	if c.negate {
-		return !hit
-	}
-	return hit
-}
+	lastClose := strings.LastIndexByte(pat, ']')
 
-type globToken struct {
-	kind  globTokenKind
-	lit   rune
-	class *globCharClass
-}
-
-type compiledSegment struct {
-	isDoubleStar bool
-	tokens       []globToken
-}
-
-// compileSegment pre-parses a single lowercase glob segment into tokens in
-// O(len(seg)) time, resolving all character classes and unclosed '[' brackets
-// up front so matching is guaranteed O(len(text) * len(pattern)) even on
-// adversarial inputs like "*[[[[...".
-func compileSegment(seg string) compiledSegment {
-	if seg == "**" {
-		return compiledSegment{isDoubleStar: true}
-	}
-	pr := []rune(seg)
-	n := len(pr)
-	lastClose := -1
-	for i := n - 1; i >= 0; i-- {
-		if pr[i] == ']' {
-			lastClose = i
-			break
-		}
+	// Fast path: if pat has none of '\', '{', '}', '[', return unchanged.
+	if !strings.ContainsAny(pat, `\{}[`) {
+		return pat
 	}
 
-	tokens := make([]globToken, 0, n)
+	var b strings.Builder
+	b.Grow(n + 8)
 	for i := 0; i < n; {
-		switch pr[i] {
-		case '*':
-			if len(tokens) == 0 || tokens[len(tokens)-1].kind != globTokenStar {
-				tokens = append(tokens, globToken{kind: globTokenStar})
-			}
-			i++
-		case '?':
-			tokens = append(tokens, globToken{kind: globTokenAny})
+		c := pat[i]
+		switch c {
+		case '\\', '{', '}':
+			b.WriteByte('\\')
+			b.WriteByte(c)
 			i++
 		case '[':
-			if cls, nextIdx, ok := parseCharClass(pr, i, lastClose); ok {
-				tokens = append(tokens, globToken{kind: globTokenClass, class: cls})
-				i = nextIdx
-			} else {
-				tokens = append(tokens, globToken{kind: globTokenLiteral, lit: '['})
-				i++
+			j := i + 1
+			if j < n && (pat[j] == '!' || pat[j] == '^') {
+				j++
 			}
+			classStart := j
+			if classStart < n && pat[classStart] == ']' {
+				// Leading ']' right after '[', '[!', or '[^' is a literal member
+				// of the class; a closing ']' must appear strictly after it.
+				j = classStart + 1
+			}
+			if lastClose < j {
+				b.WriteString(`\[`)
+				i++
+				continue
+			}
+			closeIdx := -1
+			for k := j; k <= lastClose; k++ {
+				if pat[k] == ']' {
+					closeIdx = k
+					break
+				}
+			}
+			if closeIdx == -1 {
+				b.WriteString(`\[`)
+				i++
+				continue
+			}
+			b.WriteByte('[')
+			for k := i + 1; k < closeIdx; k++ {
+				if pat[k] == '\\' {
+					b.WriteString(`\\`)
+				} else {
+					b.WriteByte(pat[k])
+				}
+			}
+			b.WriteByte(']')
+			i = closeIdx + 1
 		default:
-			tokens = append(tokens, globToken{kind: globTokenLiteral, lit: pr[i]})
+			b.WriteByte(c)
 			i++
 		}
 	}
-	return compiledSegment{tokens: tokens}
-}
-
-// parseCharClass parses a Python fnmatch character class starting at pat[start] == '['.
-// Uses precomputed lastClose so unclosed '[' resolves in O(1) and closed classes
-// advance start past closeIdx, ensuring O(len(pat)) total compile time.
-func parseCharClass(pat []rune, start, lastClose int) (*globCharClass, int, bool) {
-	n := len(pat)
-	i := start + 1
-	if i >= n {
-		return nil, start, false
-	}
-	negate := false
-	if pat[i] == '!' {
-		negate = true
-		i++
-	}
-	if i >= n {
-		return nil, start, false
-	}
-	classStart := i
-	// A leading ']' right after '[' or '[!' is treated as a literal character in
-	// the class, so a valid closing ']' must appear strictly after classStart.
-	if lastClose <= classStart {
-		return nil, start, false
-	}
-	closeIdx := -1
-	for j := classStart + 1; j <= lastClose; j++ {
-		if pat[j] == ']' {
-			closeIdx = j
-			break
-		}
-	}
-	if closeIdx == -1 {
-		return nil, start, false
-	}
-
-	cls := &globCharClass{negate: negate}
-	for j := classStart; j < closeIdx; j++ {
-		if j+2 < closeIdx && pat[j+1] == '-' {
-			cls.ranges = append(cls.ranges, runeRange{lo: pat[j], hi: pat[j+2]})
-			j += 2
-		} else {
-			cls.literals = append(cls.literals, pat[j])
-		}
-	}
-	return cls, closeIdx + 1, true
-}
-
-// matchCompiledSegment matches a single path segment rune slice against pre-compiled
-// glob tokens in strict O(len(sr) * len(pattern)) worst-case time and O(1) extra space.
-func matchCompiledSegment(sr []rune, tokens []globToken) bool {
-	si, pi := 0, 0
-	starPi, starSi := -1, -1
-
-	for si < len(sr) {
-		if pi < len(tokens) {
-			tok := tokens[pi]
-			switch tok.kind {
-			case globTokenStar:
-				starPi = pi
-				starSi = si
-				pi++
-				continue
-			case globTokenAny:
-				si++
-				pi++
-				continue
-			case globTokenClass:
-				if tok.class.match(sr[si]) {
-					si++
-					pi++
-					continue
-				}
-			case globTokenLiteral:
-				if tok.lit == sr[si] {
-					si++
-					pi++
-					continue
-				}
-			}
-		}
-		if starPi != -1 {
-			starSi++
-			si = starSi
-			pi = starPi + 1
-			continue
-		}
-		return false
-	}
-
-	for pi < len(tokens) && tokens[pi].kind == globTokenStar {
-		pi++
-	}
-	return pi == len(tokens)
+	return b.String()
 }
 
 type compiledBlockedPattern struct {
@@ -227,17 +115,16 @@ type compiledBlockedPattern struct {
 	dirOnly       bool
 	matchBasename bool
 	matchAll      bool
-	baseSeg       compiledSegment
-	effectiveSegs []compiledSegment
+	dsPattern     string
 }
 
-func collapseAndCompileSegments(segs []string) []compiledSegment {
-	out := make([]compiledSegment, 0, len(segs))
+func collapseDoubleStars(segs []string) []string {
+	out := make([]string, 0, len(segs))
 	for _, seg := range segs {
-		if seg == "**" && len(out) > 0 && out[len(out)-1].isDoubleStar {
+		if seg == "**" && len(out) > 0 && out[len(out)-1] == "**" {
 			continue
 		}
-		out = append(out, compileSegment(seg))
+		out = append(out, seg)
 	}
 	return out
 }
@@ -251,7 +138,7 @@ func compileBlockedPatterns(patterns []string) []compiledBlockedPattern {
 		}
 		patSegs := make([]string, len(rawSegs))
 		for i, seg := range rawSegs {
-			patSegs[i] = strings.ToLower(seg)
+			patSegs[i] = SanitizeDoublestarPattern(strings.ToLower(seg))
 		}
 
 		cp := compiledBlockedPattern{
@@ -260,145 +147,71 @@ func compileBlockedPatterns(patterns []string) []compiledBlockedPattern {
 		}
 		switch {
 		case dirOnly:
+			// In doublestar/v4, "foo/**" matches "foo" itself (0 trailing segments).
+			// Appending "**/*" (and guarding len(pathSegs) >= 2) guarantees a
+			// directory-only rule "foo/" ONLY matches paths strictly beneath "foo/",
+			// never a regular file literally named "foo" or "a/foo".
 			var effective []string
 			if anchored || len(patSegs) > 1 {
-				effective = make([]string, 0, len(patSegs)+1)
+				effective = make([]string, 0, len(patSegs)+2)
 				effective = append(effective, patSegs...)
 				effective = append(effective, "**")
 			} else {
-				effective = make([]string, 0, len(patSegs)+2)
+				effective = make([]string, 0, len(patSegs)+3)
 				effective = append(effective, "**")
 				effective = append(effective, patSegs...)
 				effective = append(effective, "**")
 			}
-			cp.effectiveSegs = collapseAndCompileSegments(effective)
+			effective = collapseDoubleStars(effective)
+			effective = append(effective, "*")
+			cp.dsPattern = strings.Join(effective, "/")
 		case !anchored && len(patSegs) == 1:
 			cp.matchBasename = true
 			if patSegs[0] == "**" {
 				cp.matchAll = true
 			} else {
-				cp.baseSeg = compileSegment(patSegs[0])
+				cp.dsPattern = patSegs[0]
 			}
 		default:
-			cp.effectiveSegs = collapseAndCompileSegments(patSegs)
+			effective := collapseDoubleStars(patSegs)
+			if len(effective) == 1 && effective[0] == "**" {
+				cp.matchAll = true
+			} else {
+				// Preserve strict trailing '**' semantics requiring at least one
+				// remaining path segment (never matching the bare parent file).
+				if len(effective) > 1 && effective[len(effective)-1] == "**" {
+					effective = append(effective, "*")
+				}
+				cp.dsPattern = strings.Join(effective, "/")
+			}
 		}
 		compiled = append(compiled, cp)
 	}
 	return compiled
 }
 
-// matchGlobSegmentsCompiled matches normalized path segment rune slices against
-// pre-compiled glob pattern segments using O(P * S) iterative DP with two
-// reused ping-pong DP buffers (zero per-step allocations).
-func matchGlobSegmentsCompiled(pathRunes [][]rune, patSegs []compiledSegment, dpBuf, nextDPBuf *[]bool) bool {
-	m := len(patSegs)
-	n := len(pathRunes)
-	if m == 0 {
-		return n == 0
-	}
-
-	needed := n + 1
-	if cap(*dpBuf) < needed {
-		*dpBuf = make([]bool, needed)
-	}
-	if cap(*nextDPBuf) < needed {
-		*nextDPBuf = make([]bool, needed)
-	}
-	dp := (*dpBuf)[:needed]
-	nextDP := (*nextDPBuf)[:needed]
-
-	clear(dp)
-	dp[0] = true
-
-	for i, pat := range patSegs {
-		clear(nextDP)
-		if pat.isDoubleStar {
-			if i == m-1 {
-				// Trailing '**' requires at least one remaining path segment.
-				seen := false
-				for j := 1; j <= n; j++ {
-					if dp[j-1] {
-						seen = true
-					}
-					nextDP[j] = seen
-				}
-			} else {
-				// Non-trailing '**' matches zero or more path segments.
-				seen := false
-				for j := 0; j <= n; j++ {
-					if dp[j] {
-						seen = true
-					}
-					nextDP[j] = seen
-				}
-			}
-		} else {
-			for j := 1; j <= n; j++ {
-				if dp[j-1] && matchCompiledSegment(pathRunes[j-1], pat.tokens) {
-					nextDP[j] = true
-				}
-			}
-		}
-		dp, nextDP = nextDP, dp
-	}
-	return dp[n]
-}
-
-func splitNormalizedPathRunes(pathStr string) [][]rune {
+func normalizeBlockedMatchPath(pathStr string) (normPath, baseName string, segCount int) {
 	relNorm := strings.ReplaceAll(pathStr, `\`, "/")
 	rawParts := strings.Split(relNorm, "/")
-	relRunes := make([][]rune, 0, len(rawParts))
+	parts := make([]string, 0, len(rawParts))
 	for _, seg := range rawParts {
 		if seg != "" && seg != "." {
-			relRunes = append(relRunes, []rune(strings.ToLower(seg)))
+			parts = append(parts, strings.ToLower(seg))
 		}
 	}
-	return relRunes
-}
-
-func matchesCompiledBlockedGlobs(relRunes [][]rune, compiled []compiledBlockedPattern, dpBuf, nextDPBuf *[]bool) bool {
-	if len(relRunes) == 0 {
-		return false
+	if len(parts) == 0 {
+		return "", "", 0
 	}
-	nameRunes := relRunes[len(relRunes)-1]
-
-	blocked := false
-	for i := range compiled {
-		cp := &compiled[i]
-		var matched bool
-		switch {
-		case cp.dirOnly:
-			if len(relRunes) < 2 {
-				matched = false
-			} else {
-				matched = matchGlobSegmentsCompiled(relRunes, cp.effectiveSegs, dpBuf, nextDPBuf)
-			}
-		case cp.matchBasename:
-			if cp.matchAll {
-				matched = true
-			} else {
-				matched = matchCompiledSegment(nameRunes, cp.baseSeg.tokens)
-			}
-		default:
-			matched = matchGlobSegmentsCompiled(relRunes, cp.effectiveSegs, dpBuf, nextDPBuf)
-		}
-
-		if matched {
-			blocked = !cp.negated
-		}
-	}
-	return blocked
+	return strings.Join(parts, "/"), parts[len(parts)-1], len(parts)
 }
 
 // BlockedGlobMatcher pre-compiles an ordered list of git.blocked_staged_globs
-// patterns and reuses internal DP scratch buffers across repeated Match calls.
+// patterns backed by doublestar/v4 (hardcoded POSIX '/' separator) with
+// last-match-wins '!' negation semantics.
 //
-// A BlockedGlobMatcher instance is not safe for concurrent use by multiple
-// goroutines; construct one instance per goroutine when matching concurrently.
+// A compiled BlockedGlobMatcher is immutable and safe for concurrent Match calls.
 type BlockedGlobMatcher struct {
-	compiled  []compiledBlockedPattern
-	dpBuf     []bool
-	nextDPBuf []bool
+	compiled []compiledBlockedPattern
 }
 
 // CompileBlockedStagedGlobs pre-compiles ordered gitignore-style patterns
@@ -416,8 +229,32 @@ func (m *BlockedGlobMatcher) Match(pathStr string) bool {
 	if m == nil || len(m.compiled) == 0 {
 		return false
 	}
-	relRunes := splitNormalizedPathRunes(pathStr)
-	return matchesCompiledBlockedGlobs(relRunes, m.compiled, &m.dpBuf, &m.nextDPBuf)
+	normPath, baseName, segCount := normalizeBlockedMatchPath(pathStr)
+	if segCount == 0 {
+		return false
+	}
+
+	blocked := false
+	for i := range m.compiled {
+		cp := &m.compiled[i]
+		var matched bool
+		switch {
+		case cp.dirOnly:
+			if segCount >= 2 {
+				matched, _ = doublestar.Match(cp.dsPattern, normPath)
+			}
+		case cp.matchAll:
+			matched = true
+		case cp.matchBasename:
+			matched, _ = doublestar.Match(cp.dsPattern, baseName)
+		default:
+			matched, _ = doublestar.Match(cp.dsPattern, normPath)
+		}
+		if matched {
+			blocked = !cp.negated
+		}
+	}
+	return blocked
 }
 
 // MatchesBlockedStagedGlob reports whether pathStr is blocked by ordered gitignore-style
@@ -427,8 +264,7 @@ func MatchesBlockedStagedGlob(pathStr string, patterns []string) bool {
 }
 
 // MatchBlockedStagedGlobs filters paths and returns those blocked by ordered patterns
-// (honoring '!' negation rules with last-match-wins semantics). Patterns are
-// compiled once and DP buffers are reused across all paths.
+// (honoring '!' negation rules with last-match-wins semantics).
 func MatchBlockedStagedGlobs(paths []string, patterns []string) []string {
 	if len(paths) == 0 || len(patterns) == 0 {
 		return nil

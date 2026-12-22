@@ -11,12 +11,12 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
@@ -90,67 +90,18 @@ func buildRealCasesTestDefLanguageRegistry() map[string]RealCasesTestDefSpec {
 	return reg
 }
 
-// markdownFenceState tracks CommonMark fenced code blocks (``` / ~~~).
-type markdownFenceState struct {
-	char byte
-	len  int
-}
-
-// advance updates the fence state for rawLine and reports whether rawLine is
-// inside (or delimiting) a CommonMark fenced code block.
-func (f *markdownFenceState) advance(rawLine string) bool {
-	strippedLead := strings.TrimLeft(rawLine, " ")
-	indent := len(rawLine) - len(strippedLead)
-
-	if f.len > 0 {
-		if indent <= 3 && len(strippedLead) >= f.len && strippedLead[0] == f.char {
-			k := 0
-			for k < len(strippedLead) && strippedLead[k] == f.char {
-				k++
-			}
-			if k >= f.len && strings.TrimSpace(strippedLead[k:]) == "" {
-				f.char = 0
-				f.len = 0
-			}
-		}
-		return true
+func headingLineSet(doc *mdutil.Document) map[int]bool {
+	headings := doc.Headings()
+	if len(headings) == 0 {
+		return nil
 	}
-
-	if indent <= 3 && len(strippedLead) >= 3 && (strippedLead[0] == '`' || strippedLead[0] == '~') {
-		fc := strippedLead[0]
-		k := 0
-		for k < len(strippedLead) && strippedLead[k] == fc {
-			k++
-		}
-		if k >= 3 {
-			infoStr := strippedLead[k:]
-			if !(fc == '`' && strings.IndexByte(infoStr, '`') >= 0) {
-				f.char = fc
-				f.len = k
-				return true
-			}
+	set := make(map[int]bool, len(headings))
+	for _, h := range headings {
+		if h.IsATX && h.TopLevel {
+			set[h.Line] = true
 		}
 	}
-	return false
-}
-
-// yamlFrontmatterEndLine returns the 0-based line index immediately following a
-// valid leading YAML frontmatter block (`---` on line 0 through closing `---`),
-// or 0 if lines does not start with YAML frontmatter.
-func yamlFrontmatterEndLine(lines []string) int {
-	if len(lines) < 2 {
-		return 0
-	}
-	first := strings.TrimPrefix(lines[0], "\ufeff")
-	if strings.TrimRight(first, " \t") != "---" {
-		return 0
-	}
-	for i := 1; i < len(lines); i++ {
-		if strings.TrimRight(lines[i], " \t") == "---" {
-			return i + 1
-		}
-	}
-	return 0
+	return set
 }
 
 type diffAddedLine struct {
@@ -219,360 +170,73 @@ func joinRepoSubpathPosix(repoSubpath, relPath string) string {
 	return path.Join(repoSubpath, norm)
 }
 
-// --- P3: Batched staged index lookup + bounded `git cat-file --batch` reader ---
+// --- P3: Staged index lookup + bounded `git cat-file --batch` reader via gitutil.StagedSnapshot ---
 
-type stagedIndexEntry struct {
-	exists bool
-	mode   string
-	oid    string
-	isLink bool
-	nonReg bool
-}
-
-type cachedGitBlob struct {
-	found    bool
-	content  string
-	size     int64
-	oversize bool
-	maxLimit int64
-}
-
-type stagedBlobResult struct {
-	found   bool
-	oid     string
-	content string
-	err     error
-}
-
-func mergeStagedIndexEntry(prev, cur stagedIndexEntry) stagedIndexEntry {
-	isLink := cur.isLink || prev.isLink
-	nonReg := cur.nonReg || prev.nonReg || isLink
-	mode := cur.mode
-	if isLink {
-		mode = "120000"
-	} else if !cur.nonReg && prev.nonReg && prev.mode != "" {
-		mode = prev.mode
+func (c *gitContextCache) stagedSnapshot(gctx *gitCheckContext) (*gitutil.StagedSnapshot, error) {
+	if c.StagedSnapshot != nil {
+		return c.StagedSnapshot, nil
 	}
-	return stagedIndexEntry{
-		exists: true,
-		mode:   mode,
-		oid:    cur.oid,
-		isLink: isLink,
-		nonReg: nonReg,
-	}
-}
-
-func parseLsFilesStageZ(raw string, dst map[string]stagedIndexEntry) []string {
-	parsed := gitutil.ParseLsFilesStageEntries(raw)
-	ordered := make([]string, 0, len(parsed))
-	for _, ent := range parsed {
-		cur := stagedIndexEntry{
-			exists: true,
-			mode:   ent.Mode,
-			oid:    ent.OID,
-			isLink: ent.IsLink,
-			nonReg: ent.NonReg,
-		}
-		dst[ent.GitPath] = mergeStagedIndexEntry(dst[ent.GitPath], cur)
-		ordered = append(ordered, ent.GitPath)
-	}
-	return ordered
-}
-
-func (c *gitContextCache) recordStagedIndexEntries(raw string, caseInsensitive bool) []string {
-	if c.stagedIndexOIDs == nil {
-		c.stagedIndexOIDs = make(map[string]stagedIndexEntry)
-	}
-	ordered := parseLsFilesStageZ(raw, c.stagedIndexOIDs)
-	if !caseInsensitive {
-		return ordered
-	}
-	if c.stagedIndexLower == nil {
-		c.stagedIndexLower = make(map[string]stagedIndexEntry)
-	}
-	for _, gp := range ordered {
-		lk := strings.ToLower(gp)
-		c.stagedIndexLower[lk] = mergeStagedIndexEntry(c.stagedIndexLower[lk], c.stagedIndexOIDs[gp])
-	}
-	return ordered
-}
-
-func (c *gitContextCache) resolveStagedIndexEntry(reqPath string, caseInsensitive bool) stagedIndexEntry {
-	if caseInsensitive {
-		if lower := c.stagedIndexLower[strings.ToLower(reqPath)]; lower.exists && (lower.isLink || lower.nonReg) {
-			return lower
-		}
-	}
-	if ent, ok := c.stagedIndexOIDs[reqPath]; ok {
-		return ent
-	}
-	if !caseInsensitive {
-		return stagedIndexEntry{}
-	}
-	return c.stagedIndexLower[strings.ToLower(reqPath)]
-}
-
-func (c *gitContextCache) loadStagedIndexEntries(gctx *gitCheckContext, gitPaths []string) error {
-	if gctx == nil || !gctx.inGitRepo || gctx.toplevelResolveErr != nil || len(gitPaths) == 0 {
-		return nil
-	}
-	if c.stagedIndexOIDs == nil {
-		c.stagedIndexOIDs = make(map[string]stagedIndexEntry, len(gitPaths))
-	}
-	if c.stagedIndexQueried == nil {
-		c.stagedIndexQueried = make(map[string]bool, len(gitPaths))
-	}
-
-	missingSet := make(map[string]bool)
-	missingPaths := make([]string, 0, len(gitPaths))
-	for _, p := range gitPaths {
-		if p == "" || missingSet[p] {
-			continue
-		}
-		queryKey := p
-		if gctx.caseInsensitive {
-			queryKey = strings.ToLower(p)
-		}
-		if c.stagedIndexQueried[queryKey] {
-			continue
-		}
-		if !gctx.caseInsensitive {
-			if _, cached := c.stagedIndexOIDs[p]; cached {
-				continue
-			}
-		}
-		missingSet[p] = true
-		missingPaths = append(missingPaths, p)
-	}
-	if len(missingPaths) == 0 {
-		return nil
-	}
-	if err := requireNonEmptyGitToplevel(gctx.gitToplevel); err != nil {
-		return err
-	}
-	sort.Strings(missingPaths)
-
-	baseArgs := []string{
-		"-c", "core.quotepath=false",
-		"ls-files",
-		"-s",
-		"-z",
-		"--",
-	}
-	for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseArgs, missingPaths, gctx.caseInsensitive, gitCmdBudgetBytes()) {
-		args := make([]string, 0, len(baseArgs)+len(batch))
-		args = append(args, baseArgs...)
-		args = append(args, batch...)
-		lsRes, lsErr := gitutil.RunGit(c.ctx, gctx.gitToplevel, args...)
-		if lsErr != nil {
-			return &CheckBarError{
-				Msg: fmt.Sprintf("unable to inspect staged git index entries: %s", prescreens.FormatGitErrDetail(lsErr, lsRes.Stderr)),
-				Err: lsErr,
-			}
-		}
-		c.recordStagedIndexEntries(lsRes.Stdout, gctx.caseInsensitive)
-	}
-	for _, p := range missingPaths {
-		queryKey := p
-		if gctx.caseInsensitive {
-			queryKey = strings.ToLower(p)
-		}
-		c.stagedIndexQueried[queryKey] = true
-	}
-	return nil
-}
-
-func (c *gitContextCache) listStagedPrefixEntries(gctx *gitCheckContext, gitPrefix string) ([]string, error) {
-	if gctx == nil || !gctx.inGitRepo || gctx.toplevelResolveErr != nil || gitPrefix == "" {
+	if gctx == nil || !gctx.inGitRepo || gctx.toplevelResolveErr != nil {
 		return nil, nil
 	}
-	if c.stagedIndexOIDs == nil {
-		c.stagedIndexOIDs = make(map[string]stagedIndexEntry)
-	}
 	if err := requireNonEmptyGitToplevel(gctx.gitToplevel); err != nil {
 		return nil, err
 	}
-	pathspec := gitutil.FormatSubpathScope(gitPrefix, gctx.caseInsensitive)
-	lsRes, lsErr := gitutil.RunGit(
-		c.ctx,
-		gctx.gitToplevel,
-		"-c", "core.quotepath=false",
-		"ls-files",
-		"-s",
-		"-z",
-		"--",
-		pathspec,
-	)
-	if lsErr != nil {
+	snap, err := gitutil.NewStagedSnapshot(gctx.gitToplevel, gctx.repoSubpath, gctx.caseInsensitive)
+	if err != nil {
 		return nil, &CheckBarError{
-			Msg: fmt.Sprintf("unable to list staged git index entries: %s", prescreens.FormatGitErrDetail(lsErr, lsRes.Stderr)),
-			Err: lsErr,
+			Msg: prescreens.RedactSecretsInText(err.Error()),
+			Err: err,
 		}
 	}
-	return c.recordStagedIndexEntries(lsRes.Stdout, gctx.caseInsensitive), nil
+	c.StagedSnapshot = snap
+	return snap, nil
 }
 
-// readGitBlobsBatch classifies and streams staged OIDs via gitutil.StreamBlobsBatch
-// (preflighting missing/non-blob/oversize objects via --batch-check before
-// streaming size<=maxBytes blobs through --batch).
-func readGitBlobsBatch(
-	ctx context.Context,
-	gitToplevel string,
-	oids []string,
-	maxBytes int64,
-) (map[string]cachedGitBlob, error) {
-	if len(oids) == 0 {
-		return map[string]cachedGitBlob{}, nil
+func (c *gitContextCache) loadStagedPrefix(gctx *gitCheckContext, gitPrefix string) ([]gitutil.StagedIndexEntry, error) {
+	if gitPrefix == "" {
+		return nil, nil
 	}
-	if maxBytes <= 0 {
-		return nil, &CheckBarError{Msg: fmt.Sprintf("invalid maxBytes %d", maxBytes)}
-	}
-	if err := requireNonEmptyGitToplevel(gitToplevel); err != nil {
+	snap, err := c.stagedSnapshot(gctx)
+	if err != nil || snap == nil {
 		return nil, err
 	}
-	out := make(map[string]cachedGitBlob, len(oids))
-	err := gitutil.StreamBlobsBatch(ctx, gitToplevel, oids, gitutil.BatchBlobOptions{
+	entries, err := snap.LoadPrefix(c.ctx, gitPrefix)
+	if err != nil {
+		return nil, &CheckBarError{
+			Msg: prescreens.RedactSecretsInText(err.Error()),
+			Err: err,
+		}
+	}
+	return entries, nil
+}
+
+func (c *gitContextCache) readStagedUTF8Blobs(
+	gctx *gitCheckContext,
+	gitPaths []string,
+	maxBytes int64,
+) (map[string]gitutil.StagedBlobResult, error) {
+	if len(gitPaths) == 0 {
+		return map[string]gitutil.StagedBlobResult{}, nil
+	}
+	snap, err := c.stagedSnapshot(gctx)
+	if err != nil {
+		return nil, err
+	}
+	if snap == nil {
+		return map[string]gitutil.StagedBlobResult{}, nil
+	}
+	blobs, err := snap.ReadBlobs(c.ctx, gitPaths, gitutil.StagedBlobValidation{
 		MaxBlobBytes: maxBytes,
-	}, func(b gitutil.BatchBlob) (bool, error) {
-		if !b.Found {
-			out[b.OID] = cachedGitBlob{found: false, maxLimit: maxBytes}
-			return true, nil
-		}
-		if b.ObjType != "blob" {
-			return false, &CheckBarError{
-				Msg: fmt.Sprintf("unexpected git object type %q for %q", prescreens.RedactSecretsInText(b.ObjType), prescreens.RedactSecretsInText(b.OID)),
-			}
-		}
-		if b.Oversize {
-			out[b.OID] = cachedGitBlob{
-				found:    true,
-				size:     b.Size,
-				oversize: true,
-				maxLimit: maxBytes,
-			}
-			return true, nil
-		}
-		out[b.OID] = cachedGitBlob{
-			found:    true,
-			content:  string(b.Content),
-			size:     b.Size,
-			maxLimit: maxBytes,
-		}
-		return true, nil
+		RequireUTF8:  true,
 	})
 	if err != nil {
-		var cbErr *CheckBarError
-		if errors.As(err, &cbErr) {
-			return nil, cbErr
-		}
 		return nil, &CheckBarError{
 			Msg: fmt.Sprintf("unable to read staged git blobs: %s", prescreens.RedactSecretsInText(err.Error())),
 			Err: err,
 		}
 	}
-	return out, nil
-}
-
-func (c *gitContextCache) readStagedBlobs(
-	gctx *gitCheckContext,
-	gitPaths []string,
-	maxBytes int64,
-) (map[string]stagedBlobResult, error) {
-	results := make(map[string]stagedBlobResult, len(gitPaths))
-	if len(gitPaths) == 0 {
-		return results, nil
-	}
-	if err := c.loadStagedIndexEntries(gctx, gitPaths); err != nil {
-		return nil, err
-	}
-	if c.stagedBlobs == nil {
-		c.stagedBlobs = make(map[string]cachedGitBlob, len(gitPaths))
-	}
-
-	resolved := make([]stagedIndexEntry, len(gitPaths))
-	needOIDSet := make(map[string]bool)
-	var needOIDs []string
-	for i, p := range gitPaths {
-		entry := c.resolveStagedIndexEntry(p, gctx.caseInsensitive)
-		resolved[i] = entry
-		if !entry.exists || entry.isLink || entry.nonReg || !oidHexRE.MatchString(entry.oid) {
-			continue
-		}
-		if cached, ok := c.stagedBlobs[entry.oid]; ok {
-			if !cached.oversize || cached.maxLimit >= maxBytes {
-				continue
-			}
-		}
-		if !needOIDSet[entry.oid] {
-			needOIDSet[entry.oid] = true
-			needOIDs = append(needOIDs, entry.oid)
-		}
-	}
-	sort.Strings(needOIDs)
-
-	if len(needOIDs) > 0 {
-		fetched, err := readGitBlobsBatch(c.ctx, gctx.gitToplevel, needOIDs, maxBytes)
-		if err != nil {
-			return nil, err
-		}
-		for oid, blob := range fetched {
-			c.stagedBlobs[oid] = blob
-		}
-	}
-
-	for i, p := range gitPaths {
-		entry := resolved[i]
-		if !entry.exists {
-			results[p] = stagedBlobResult{found: false}
-			continue
-		}
-		if entry.isLink {
-			results[p] = stagedBlobResult{found: true, err: fsutil.ErrSymlinkOrJunction}
-			continue
-		}
-		if entry.nonReg {
-			results[p] = stagedBlobResult{
-				found: true,
-				err:   fmt.Errorf("staged entry has non-regular git mode %s", entry.mode),
-			}
-			continue
-		}
-		if !oidHexRE.MatchString(entry.oid) {
-			results[p] = stagedBlobResult{
-				found: true,
-				err:   fmt.Errorf("staged entry has invalid git object ID %q", prescreens.RedactSecretsInText(entry.oid)),
-			}
-			continue
-		}
-		blob, ok := c.stagedBlobs[entry.oid]
-		if !ok {
-			results[p] = stagedBlobResult{
-				found: true,
-				err:   fmt.Errorf("staged git object %s missing from batch read cache", prescreens.RedactSecretsInText(entry.oid)),
-			}
-			continue
-		}
-		if !blob.found {
-			results[p] = stagedBlobResult{
-				found: true,
-				err:   fmt.Errorf("staged git object %s missing from object database", prescreens.RedactSecretsInText(entry.oid)),
-			}
-			continue
-		}
-		if blob.oversize || blob.size > maxBytes {
-			results[p] = stagedBlobResult{
-				found: true,
-				err:   fmt.Errorf("staged file exceeds %d-byte safety read limit (%d bytes): %w", maxBytes, blob.size, gitutil.ErrOutputTooLarge),
-			}
-			continue
-		}
-		if !utf8.ValidString(blob.content) {
-			results[p] = stagedBlobResult{found: true, err: fsutil.ErrInvalidUTF8}
-			continue
-		}
-		results[p] = stagedBlobResult{found: true, oid: entry.oid, content: blob.content}
-	}
-	return results, nil
+	return blobs, nil
 }
 
 // --- P2: Path-scoped diff caching & ResolvedGitInput bridge ---
@@ -643,12 +307,16 @@ func (c *gitContextCache) collectGateCandidatePaths(gctx *gitCheckContext) ([]st
 			}
 		}
 		if err := c.ensurePorcelain(gctx); err != nil {
+			var cbErr *CheckBarError
+			if errors.As(err, &cbErr) {
+				return nil, cbErr
+			}
 			return nil, &CheckBarError{
-				Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(err, gctx.porcelainRes.Stderr)),
+				Msg: prescreens.RedactSecretsInText(err.Error()),
 				Err: err,
 			}
 		}
-		for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
+		for _, rel := range gitutil.PorcelainChangedPaths(gitutil.ParsePorcelainZ(gctx.porcelainRaw), gctx.repoSubpath, gctx.caseInsensitive) {
 			addRel(rel)
 		}
 	}
@@ -739,7 +407,7 @@ func (c *gitContextCache) gateParsedDiffForCandidates(
 
 	baseArgs := buildGateDiffBaseArgs(c.stagedOnly, gctx)
 	out := newParsedUnifiedDiff()
-	for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseArgs, targetGitPaths, gctx.caseInsensitive, gitCmdBudgetBytes()) {
+	for _, batch := range gitutil.ChunkLiteralPathspecs(gctx.gitToplevel, baseArgs, targetGitPaths, gctx.caseInsensitive, gitutil.GitCmdBudgetBytes()) {
 		args := append(append(make([]string, 0, len(baseArgs)+len(batch)), baseArgs...), batch...)
 		diffRes, diffErr := gitutil.RunGit(c.ctx, gctx.gitToplevel, args...)
 		if diffErr != nil {
@@ -843,7 +511,7 @@ func newGitContextCacheFromResolvedGit(ctx context.Context, resolvedRoot string,
 
 func readGateTargetUTF8(
 	stagedOnly bool,
-	stagedBlobs map[string]stagedBlobResult,
+	stagedBlobs map[string]gitutil.StagedBlobResult,
 	rootHandle *os.Root,
 	rel string,
 	gitPath string,
@@ -851,13 +519,13 @@ func readGateTargetUTF8(
 ) (content string, found bool, err error) {
 	if stagedOnly {
 		res := stagedBlobs[gitPath]
-		if !res.found {
+		if !res.Found {
 			return "", false, nil
 		}
-		if res.err != nil {
-			return "", true, res.err
+		if res.Err != nil {
+			return "", true, res.Err
 		}
-		return res.content, true, nil
+		return res.Content, true, nil
 	}
 	c, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, rel, rel, maxBytes)
 	if readErr != nil {
@@ -869,15 +537,15 @@ func readGateTargetUTF8(
 	return c, true, nil
 }
 
-func capUntrackedEntries(untracked []porcelainPathEntry) []porcelainPathEntry {
-	if len(untracked) > maxUntrackedDiffFiles {
-		return untracked[:maxUntrackedDiffFiles]
+func capUntrackedEntries(untracked []gitutil.PorcelainPath) []gitutil.PorcelainPath {
+	if len(untracked) > gitutil.DefaultMaxUntrackedDiffFiles {
+		return untracked[:gitutil.DefaultMaxUntrackedDiffFiles]
 	}
 	return untracked
 }
 
 func readUntrackedUTF8Text(rootHandle *os.Root, rel string) (content string, ok bool, err error) {
-	c, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, rel, rel, maxUntrackedFileBytes)
+	c, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, rel, rel, gitutil.DefaultMaxUntrackedFileBytes)
 	if readErr != nil {
 		if errors.Is(readErr, os.ErrNotExist) {
 			return "", false, nil
@@ -923,97 +591,32 @@ func collectContainedMarkdownRelFiles(containedPath, repoRoot string, matchFile 
 			}
 		}
 
-		cur := repoRootHandle
-		ownsCur := false
-		for i, seg := range parts[:len(parts)-1] {
-			segRel := strings.Join(parts[:i+1], "/")
-			segInfo, lerr := cur.Lstat(seg)
-			if lerr != nil {
-				if ownsCur {
-					_ = cur.Close()
-				}
-				if errors.Is(lerr, os.ErrNotExist) {
-					return nil, nil
-				}
-				return nil, fmt.Errorf("%s: %w", prescreens.RedactSecretsInText(segRel), lerr)
+		res, inspectErr := fsutil.InspectRelPathInOpenRoot(repoRootHandle, relBaseSlash)
+		if inspectErr != nil {
+			if errors.Is(inspectErr, fsutil.ErrNotDirectory) {
+				return nil, fmt.Errorf("%s: %w", prescreens.RedactSecretsInText(relBaseSlash), fsutil.ErrNotRegularFile)
 			}
-			if fsutil.IsInfoSymlinkOrJunction(segInfo) {
-				if ownsCur {
-					_ = cur.Close()
-				}
-				return nil, fmt.Errorf("%s: %w", prescreens.RedactSecretsInText(segRel), fsutil.ErrSymlinkOrJunction)
-			}
-			if !segInfo.IsDir() {
-				if ownsCur {
-					_ = cur.Close()
-				}
-				return nil, fmt.Errorf("%s: %w", prescreens.RedactSecretsInText(segRel), fsutil.ErrNotRegularFile)
-			}
-			next, openErr := cur.OpenRoot(seg)
-			if ownsCur {
-				_ = cur.Close()
-			}
-			if openErr != nil {
-				return nil, fmt.Errorf("%s: %w", prescreens.RedactSecretsInText(segRel), openErr)
-			}
-			ninfo, statErr := next.Stat(".")
-			if statErr != nil {
-				_ = next.Close()
-				return nil, fmt.Errorf("%s: %w", prescreens.RedactSecretsInText(segRel), statErr)
-			}
-			if !ninfo.IsDir() || !os.SameFile(segInfo, ninfo) {
-				_ = next.Close()
-				return nil, fmt.Errorf("%s: directory changed concurrently while opening", prescreens.RedactSecretsInText(segRel))
-			}
-			cur = next
-			ownsCur = true
+			return nil, fmt.Errorf("%s: %w", prescreens.RedactSecretsInText(relBaseSlash), inspectErr)
 		}
-
-		leaf := parts[len(parts)-1]
-		linfo, lerr := cur.Lstat(leaf)
-		if lerr != nil {
-			if ownsCur {
-				_ = cur.Close()
-			}
-			if errors.Is(lerr, os.ErrNotExist) {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("%s: %w", prescreens.RedactSecretsInText(relBaseSlash), lerr)
+		if !res.Exists {
+			return nil, nil
 		}
-		if fsutil.IsInfoSymlinkOrJunction(linfo) {
-			if ownsCur {
-				_ = cur.Close()
-			}
+		if res.IsSymlinkOrJunction {
+			_ = res.Close()
 			return nil, fmt.Errorf("%s: %w", prescreens.RedactSecretsInText(relBaseSlash), fsutil.ErrSymlinkOrJunction)
 		}
-		if linfo.Mode().IsRegular() {
-			if ownsCur {
-				_ = cur.Close()
-			}
+		if res.IsRegular {
+			_ = res.Close()
 			return []string{relBaseSlash}, nil
 		}
-		if !linfo.IsDir() {
-			if ownsCur {
-				_ = cur.Close()
-			}
+		if !res.IsDir {
+			_ = res.Close()
 			return nil, fmt.Errorf("%s: %w", prescreens.RedactSecretsInText(relBaseSlash), fsutil.ErrNotRegularFile)
 		}
-
-		sub, openErr := cur.OpenRoot(leaf)
-		if ownsCur {
-			_ = cur.Close()
-		}
+		sub, openErr := fsutil.OpenVerifiedChildRoot(res.ParentRoot, res.LeafName)
+		_ = res.Close()
 		if openErr != nil {
 			return nil, fmt.Errorf("%s: %w", prescreens.RedactSecretsInText(relBaseSlash), openErr)
-		}
-		sinfo, statErr := sub.Stat(".")
-		if statErr != nil {
-			_ = sub.Close()
-			return nil, fmt.Errorf("%s: %w", prescreens.RedactSecretsInText(relBaseSlash), statErr)
-		}
-		if !sinfo.IsDir() || !os.SameFile(linfo, sinfo) {
-			_ = sub.Close()
-			return nil, fmt.Errorf("%s: directory changed concurrently while opening", prescreens.RedactSecretsInText(relBaseSlash))
 		}
 		startRoot = sub
 		ownsStart = true
@@ -1072,24 +675,24 @@ func shouldSkipFigurePattern(spec figurePatternSpec, prose string, hasLetter, al
 	}
 }
 
-// scanMarkdownLinesForFigures scans lines of a Markdown file for concrete test
-// figures using StewardKit's canonical figurePatterns, stripInlineCodeSpans,
-// stripSafeTechTokens, and isHeadingLine logic.
+// scanMarkdownForFigures scans a Markdown document for concrete test figures
+// using StewardKit's canonical figurePatterns, mdutil.ParseGFM,
+// mdutil.StripInlineCodeSpans, and stripSafeTechTokens logic.
 // When lineFilter is non-nil, fence and PEM states still advance across every
 // line, but figure matching runs only on lines where lineFilter[lineNo] is true.
 // When skipFrontmatter is true, a leading YAML frontmatter block (`---`...`---`)
 // is skipped.
-func scanMarkdownLinesForFigures(
+func scanMarkdownForFigures(
 	redactedFile string,
-	lines []string,
+	content string,
 	allowISODates bool,
 	skipFrontmatter bool,
 	lineFilter map[int]bool,
 	maxViolations int,
 ) []FigureViolation {
-	return scanMarkdownLinesWithPatterns(
+	return scanMarkdownWithPatterns(
 		redactedFile,
-		lines,
+		content,
 		figurePatterns,
 		allowISODates,
 		skipFrontmatter,
@@ -1169,38 +772,43 @@ func scanProseLineWithPatterns(
 	return false
 }
 
-func scanMarkdownLinesWithPatterns(
+func scanMarkdownWithPatterns(
 	redactedFile string,
-	lines []string,
+	content string,
 	patterns []figurePatternSpec,
 	allowISODates bool,
 	skipFrontmatter bool,
 	lineFilter map[int]bool,
 	maxViolations int,
 ) []FigureViolation {
-	if maxViolations <= 0 || len(lines) == 0 {
+	if maxViolations <= 0 || content == "" {
 		return nil
 	}
 
+	doc := mdutil.ParseGFM(content, mdutil.ParseOptions{StripFrontmatter: skipFrontmatter})
+	lines := doc.Lines
+	if len(lines) == 0 {
+		return nil
+	}
+	fencedMask := doc.FencedCodeLineMask()
+	headingLines := headingLineSet(doc)
+
 	var violations []FigureViolation
-	var fence markdownFenceState
 	inPEMBody := false
 	startIdx := 0
-	if skipFrontmatter {
-		startIdx = yamlFrontmatterEndLine(lines)
+	if skipFrontmatter && doc.HasFrontmatter {
+		startIdx = doc.BodyStartLine - 1
 	}
 
 	for idx := startIdx; idx < len(lines); idx++ {
 		lineNo := idx + 1
 		rawLine := lines[idx]
 
-		if fence.advance(rawLine) {
-			if fence.len > 0 {
-				inPEMBody = false
-			}
+		if idx < len(fencedMask) && fencedMask[idx] {
+			inPEMBody = false
 			continue
 		}
-		if isHeadingLine(rawLine) {
+		if headingLines[lineNo] {
 			inPEMBody = prescreens.AdvancePEMState(rawLine, inPEMBody)
 			continue
 		}
@@ -1219,7 +827,7 @@ func scanMarkdownLinesWithPatterns(
 		redactedLine, nextInPEM := prescreens.RedactDocumentLine(rawLine, inPEMBody)
 		inPEMBody = nextInPEM
 
-		prose := stripSafeTechTokens(stripInlineCodeSpans(redactedLine))
+		prose := stripSafeTechTokens(mdutil.StripInlineCodeSpans(redactedLine))
 		hasDigit, hasLetter := scanProseFlags(prose)
 		if !hasDigit {
 			continue
@@ -1355,14 +963,14 @@ func collectGlobalFootprintPathViolations(
 	}
 
 	if err := gitCache.ensurePorcelain(gctx); err != nil {
-		return fmt.Errorf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(err, gctx.porcelainRes.Stderr))
+		return fmt.Errorf("%s", prescreens.RedactSecretsInText(err.Error()))
 	}
-	forEachPorcelainZEntry(gctx.porcelainRaw, func(xy, destGit, _ string, _ bool) {
-		if xy == "!!" {
+	gitutil.ForEachPorcelainZEntry(gctx.porcelainRaw, func(e gitutil.PorcelainEntry) {
+		if e.XY == "!!" {
 			return
 		}
-		if xy == "??" || xy[0] == 'A' || xy[0] == 'R' || xy[0] == 'C' {
-			rel, inside := prescreens.ToRepoRel(destGit, gctx.repoSubpath, gctx.caseInsensitive)
+		if e.XY == "??" || e.X == 'A' || e.X == 'R' || e.X == 'C' {
+			rel, inside := prescreens.ToRepoRel(e.GitPath, gctx.repoSubpath, gctx.caseInsensitive)
 			if inside && rel != "" && rel != "." && isGlobalFootprintPath(rel, gctx.caseInsensitive) {
 				addViolation(rel)
 			}
@@ -1394,9 +1002,9 @@ func collectGlobalFootprintMarkerViolations(
 		return nil
 	}
 	if err := gitCache.ensurePorcelain(gctx); err != nil {
-		return fmt.Errorf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(err, gctx.porcelainRes.Stderr))
+		return fmt.Errorf("%s", prescreens.RedactSecretsInText(err.Error()))
 	}
-	untracked := parsePorcelainUntrackedZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive)
+	untracked := gitutil.PorcelainUntrackedPaths(gitutil.ParsePorcelainZ(gctx.porcelainRaw), gctx.repoSubpath, gctx.caseInsensitive)
 	if len(untracked) == 0 {
 		return nil
 	}
@@ -1408,16 +1016,16 @@ func collectGlobalFootprintMarkerViolations(
 	defer rootHandle.Close()
 
 	for _, item := range capUntrackedEntries(untracked) {
-		content, ok, readErr := readUntrackedUTF8Text(rootHandle, item.rel)
+		content, ok, readErr := readUntrackedUTF8Text(rootHandle, item.Rel)
 		if readErr != nil {
-			return fmt.Errorf("unable to scan untracked file %s: %s", prescreens.RedactSecretsInText(item.rel), prescreens.RedactSecretsInText(readErr.Error()))
+			return fmt.Errorf("unable to scan untracked file %s: %s", prescreens.RedactSecretsInText(item.Rel), prescreens.RedactSecretsInText(readErr.Error()))
 		}
 		if !ok {
 			continue
 		}
-		for idx, line := range splitMarkdownLines(content) {
+		for idx, line := range mdutil.SplitLFLines(content) {
 			if strings.Contains(line, stewardkitStartMarker) {
-				addViolation(fmt.Sprintf("%s:%d introduces %s", item.rel, idx+1, stewardkitStartMarker))
+				addViolation(fmt.Sprintf("%s:%d introduces %s", item.Rel, idx+1, stewardkitStartMarker))
 				break
 			}
 		}
@@ -1613,13 +1221,17 @@ func collectIntentDocRelFiles(containedPath, repoRoot string) ([]string, error) 
 const maxCitedUnconfirmedIntent = 5
 
 func findUnconfirmedIntentLines(content string) []int {
+	if content == "" {
+		return nil
+	}
+	doc := mdutil.ParseGFM(content, mdutil.ParseOptions{StripFrontmatter: false})
+	fencedMask := doc.FencedCodeLineMask()
 	var lineNos []int
-	var fence markdownFenceState
-	for idx, rawLine := range splitMarkdownLines(content) {
-		if fence.advance(rawLine) {
+	for idx, rawLine := range doc.Lines {
+		if idx < len(fencedMask) && fencedMask[idx] {
 			continue
 		}
-		prose := stripInlineCodeSpans(rawLine)
+		prose := mdutil.StripInlineCodeSpans(rawLine)
 		if unconfirmedIntentRE.MatchString(prose) {
 			lineNos = append(lineNos, idx+1)
 		}
@@ -1662,14 +1274,15 @@ func stripRelPathPrefixSegs(rel, relBaseSlash string, caseInsensitive bool) ([]s
 }
 
 func filterStagedMarkdownPaths(
-	gitPaths []string,
+	entries []gitutil.StagedIndexEntry,
 	relBaseSlash string,
 	gctx *gitCheckContext,
 	matchDirFile func(string) bool,
 ) ([]string, []string) {
 	var matchedRel []string
 	var matchedGit []string
-	for _, gp := range gitPaths {
+	for _, ent := range entries {
+		gp := ent.GitPath
 		rel, inside := prescreens.ToRepoRel(gp, gctx.repoSubpath, gctx.caseInsensitive)
 		if !inside || rel == "" || rel == "." {
 			continue
@@ -1702,8 +1315,8 @@ func filterStagedMarkdownPaths(
 	return matchedRel, matchedGit
 }
 
-func filterStagedIntentPaths(gitPaths []string, relBaseSlash string, gctx *gitCheckContext) ([]string, []string) {
-	return filterStagedMarkdownPaths(gitPaths, relBaseSlash, gctx, isMarkdownFileExt)
+func filterStagedIntentPaths(entries []gitutil.StagedIndexEntry, relBaseSlash string, gctx *gitCheckContext) ([]string, []string) {
+	return filterStagedMarkdownPaths(entries, relBaseSlash, gctx, isMarkdownFileExt)
 }
 
 func scanStagedTestsDocForFigures(
@@ -1733,11 +1346,11 @@ func scanStagedTestsDocForFigures(
 		gitPrefix = "."
 	}
 
-	indexedPaths, lsErr := gitCache.listStagedPrefixEntries(gctx, gitPrefix)
+	indexedEntries, lsErr := gitCache.loadStagedPrefix(gctx, gitPrefix)
 	if lsErr != nil {
 		return true, false, []FigureViolation{}, []string{prescreens.RedactSecretsInText(lsErr.Error())}
 	}
-	matchedRel, matchedGit := filterStagedMarkdownPaths(indexedPaths, relBaseSlash, gctx, isTestsDocMarkdownFile)
+	matchedRel, matchedGit := filterStagedMarkdownPaths(indexedEntries, relBaseSlash, gctx, isTestsDocMarkdownFile)
 	if len(matchedGit) == 0 {
 		return true, false, []FigureViolation{}, []string{}
 	}
@@ -1747,7 +1360,7 @@ func scanStagedTestsDocForFigures(
 		}
 	}
 
-	blobs, batchErr := gitCache.readStagedBlobs(gctx, matchedGit, testparsers.MaxParserReadBytes)
+	blobs, batchErr := gitCache.readStagedUTF8Blobs(gctx, matchedGit, testparsers.MaxParserReadBytes)
 	if batchErr != nil {
 		return true, true, []FigureViolation{}, []string{prescreens.RedactSecretsInText(batchErr.Error())}
 	}
@@ -1756,13 +1369,13 @@ func scanStagedTestsDocForFigures(
 	parseErrors = []string{}
 	for i, relFile := range matchedRel {
 		res := blobs[matchedGit[i]]
-		if !res.found {
+		if !res.Found {
 			continue
 		}
 		redactedFile := prescreens.RedactSecretsInText(relFile)
-		if res.err != nil {
-			redactedErr := prescreens.RedactSecretsInText(res.err.Error())
-			if errors.Is(res.err, fsutil.ErrInvalidUTF8) {
+		if res.Err != nil {
+			redactedErr := prescreens.RedactSecretsInText(res.Err.Error())
+			if errors.Is(res.Err, fsutil.ErrInvalidUTF8) {
 				parseErrors = append(parseErrors, fmt.Sprintf("%s: unable to decode UTF-8: %s", redactedFile, redactedErr))
 			} else {
 				parseErrors = append(parseErrors, fmt.Sprintf("%s: unable to read staged file: %s", redactedFile, redactedErr))
@@ -1773,9 +1386,9 @@ func scanStagedTestsDocForFigures(
 		if remaining <= 0 {
 			return true, true, violations, parseErrors
 		}
-		found := scanMarkdownLinesForFigures(
+		found := scanMarkdownForFigures(
 			redactedFile,
-			splitMarkdownLines(res.content),
+			res.Content,
 			allowISODates,
 			false,
 			nil,
@@ -1810,12 +1423,12 @@ func scanStagedUnconfirmedIntent(
 	}
 	relBaseSlash := filepath.ToSlash(relBase)
 	gitPrefix := joinRepoSubpathPosix(gctx.repoSubpath, relBaseSlash)
-	indexedPaths, lsErr := gitCache.listStagedPrefixEntries(gctx, gitPrefix)
+	indexedEntries, lsErr := gitCache.loadStagedPrefix(gctx, gitPrefix)
 	if lsErr != nil {
 		res := unconfirmedIntentResult(checks.StatusFail, prescreens.RedactSecretsInText(lsErr.Error()))
 		return nil, 0, &res
 	}
-	matchedRel, matchedGit := filterStagedIntentPaths(indexedPaths, relBaseSlash, gctx)
+	matchedRel, matchedGit := filterStagedIntentPaths(indexedEntries, relBaseSlash, gctx)
 	if len(matchedGit) > maxStagedTestsDocFiles {
 		res := unconfirmedIntentResult(
 			checks.StatusFail,
@@ -1827,7 +1440,7 @@ func scanStagedUnconfirmedIntent(
 		res := unconfirmedIntentResult(checks.StatusPass, fmt.Sprintf("skipped (%s not present)", prescreens.RedactSecretsInText(rawIntent)))
 		return nil, 0, &res
 	}
-	blobs, batchErr := gitCache.readStagedBlobs(gctx, matchedGit, testparsers.MaxParserReadBytes)
+	blobs, batchErr := gitCache.readStagedUTF8Blobs(gctx, matchedGit, testparsers.MaxParserReadBytes)
 	if batchErr != nil {
 		res := unconfirmedIntentResult(checks.StatusFail, prescreens.RedactSecretsInText(batchErr.Error()))
 		return nil, 0, &res
@@ -1839,17 +1452,17 @@ func scanStagedUnconfirmedIntent(
 			return nil, 0, &res
 		}
 		blob := blobs[matchedGit[i]]
-		if !blob.found {
+		if !blob.Found {
 			continue
 		}
-		if blob.err != nil {
+		if blob.Err != nil {
 			res := unconfirmedIntentResult(
 				checks.StatusFail,
-				fmt.Sprintf("unable to read staged %s: %s", prescreens.RedactSecretsInText(relFile), prescreens.RedactSecretsInText(blob.err.Error())),
+				fmt.Sprintf("unable to read staged %s: %s", prescreens.RedactSecretsInText(relFile), prescreens.RedactSecretsInText(blob.Err.Error())),
 			)
 			return nil, 0, &res
 		}
-		lineNos := findMemoizedUnconfirmedIntentLines(blob.oid, blob.content, oidLines)
+		lineNos := findMemoizedUnconfirmedIntentLines(blob.OID, blob.Content, oidLines)
 		appendUnconfirmedIntentHits(relFile, lineNos, &cited, &totalHits)
 	}
 	return cited, totalHits, nil
@@ -2114,12 +1727,12 @@ func scanDiffMarkdownForFiguresWithCache(
 		targetGitPaths = append(targetGitPaths, parsed.gitPathByRel[rel])
 	}
 
-	var stagedBlobs map[string]stagedBlobResult
+	var stagedBlobs map[string]gitutil.StagedBlobResult
 	var rootHandle *os.Root
 	if gitCache.stagedOnly {
 		if len(targetGitPaths) > 0 {
 			var batchErr error
-			stagedBlobs, batchErr = gitCache.readStagedBlobs(gctx, targetGitPaths, testparsers.MaxParserReadBytes)
+			stagedBlobs, batchErr = gitCache.readStagedUTF8Blobs(gctx, targetGitPaths, testparsers.MaxParserReadBytes)
 			if batchErr != nil {
 				return nil, nil, batchErr
 			}
@@ -2158,9 +1771,9 @@ func scanDiffMarkdownForFiguresWithCache(
 
 		lineFilter := buildAddedLineSet(parsed.addedByFile[rel])
 		remaining := maxViolations - len(violations)
-		foundViols := scanMarkdownLinesWithPatterns(
+		foundViols := scanMarkdownWithPatterns(
 			redactedFile,
-			splitMarkdownLines(content),
+			content,
 			diffMarkdownFigurePatterns,
 			cfg.Bar.RealCasesOnly,
 			true,
@@ -2173,21 +1786,25 @@ func scanDiffMarkdownForFiguresWithCache(
 	// Also scan untracked non-exempt .md files when !stagedOnly.
 	if !gitCache.stagedOnly && len(violations) < maxViolations {
 		if porErr := gitCache.ensurePorcelain(gctx); porErr != nil {
+			var cbErr *CheckBarError
+			if errors.As(porErr, &cbErr) {
+				return nil, nil, cbErr
+			}
 			return nil, nil, &CheckBarError{
-				Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(porErr, gctx.porcelainRes.Stderr)),
+				Msg: prescreens.RedactSecretsInText(porErr.Error()),
 				Err: porErr,
 			}
 		}
-		untracked := parsePorcelainUntrackedZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive)
+		untracked := gitutil.PorcelainUntrackedPaths(gitutil.ParsePorcelainZ(gctx.porcelainRaw), gctx.repoSubpath, gctx.caseInsensitive)
 		for _, item := range capUntrackedEntries(untracked) {
 			if len(violations) >= maxViolations {
 				break
 			}
-			if seenFiles[item.rel] || !matchTarget(item.rel) {
+			if seenFiles[item.Rel] || !matchTarget(item.Rel) {
 				continue
 			}
-			redactedFile := prescreens.RedactSecretsInText(item.rel)
-			content, ok, readErr := readUntrackedUTF8Text(rootHandle, item.rel)
+			redactedFile := prescreens.RedactSecretsInText(item.Rel)
+			content, ok, readErr := readUntrackedUTF8Text(rootHandle, item.Rel)
 			if readErr != nil {
 				parseErrors = append(parseErrors, fmt.Sprintf("%s: unable to read untracked file: %s", redactedFile, prescreens.RedactSecretsInText(readErr.Error())))
 				continue
@@ -2196,9 +1813,9 @@ func scanDiffMarkdownForFiguresWithCache(
 				continue
 			}
 			remaining := maxViolations - len(violations)
-			foundViols := scanMarkdownLinesWithPatterns(
+			foundViols := scanMarkdownWithPatterns(
 				redactedFile,
-				splitMarkdownLines(content),
+				content,
 				diffMarkdownFigurePatterns,
 				cfg.Bar.RealCasesOnly,
 				true,
@@ -2322,8 +1939,13 @@ func writeBoundedWindowLine(buf *strings.Builder, line string) {
 }
 
 func scanDocsTestsLinesForProvenance(rel, content string, addedSet map[int]bool) (int, []string) {
-	lines := splitMarkdownLines(content)
-	var fence markdownFenceState
+	if content == "" {
+		return 0, nil
+	}
+	doc := mdutil.ParseGFM(content, mdutil.ParseOptions{StripFrontmatter: false})
+	lines := doc.Lines
+	fencedMask := doc.FencedCodeLineMask()
+	headingLines := headingLineSet(doc)
 	redactedFile := prescreens.RedactSecretsInText(rel)
 	checked := 0
 	var violations []string
@@ -2331,7 +1953,7 @@ func scanDocsTestsLinesForProvenance(rel, content string, addedSet map[int]bool)
 	for idx := 0; idx < len(lines); idx++ {
 		lineNo := idx + 1
 		rawLine := lines[idx]
-		if fence.advance(rawLine) {
+		if idx < len(fencedMask) && fencedMask[idx] {
 			continue
 		}
 		if (addedSet != nil && !addedSet[lineNo]) || !realCaseBulletRE.MatchString(rawLine) {
@@ -2342,7 +1964,7 @@ func scanDocsTestsLinesForProvenance(rel, content string, addedSet map[int]bool)
 		writeBoundedWindowLine(&entryBuf, rawLine)
 		for j := idx + 1; j < len(lines) && entryBuf.Len() < maxProvenanceWindowBytes; j++ {
 			cont := lines[j]
-			if strings.TrimSpace(cont) == "" || isHeadingLine(cont) || realCaseBulletRE.MatchString(cont) {
+			if strings.TrimSpace(cont) == "" || headingLines[j+1] || realCaseBulletRE.MatchString(cont) {
 				break
 			}
 			if !strings.HasPrefix(cont, " ") && !strings.HasPrefix(cont, "\t") {
@@ -2665,7 +2287,7 @@ func scanCodeTestLinesForProvenance(rel, content string, adapter *testparsers.La
 	if len(disc.LiteralTests) == 0 {
 		return 0, nil
 	}
-	lines := splitMarkdownLines(content)
+	lines := mdutil.SplitLFLines(content)
 	syntax := commentSyntaxForProvenance(rel, adapter)
 	defLines := locateDiscoveredTestLines(lines, disc.LiteralTests, syntax)
 	leadStart := computeTestLeadStarts(lines, defLines, syntax)
@@ -2697,7 +2319,7 @@ func scanDocsTestsRealCaseProvenance(
 	rootHandle *os.Root,
 	parsed parsedUnifiedDiff,
 	docsTestsNorm string,
-	untracked []porcelainPathEntry,
+	untracked []gitutil.PorcelainPath,
 ) (int, []string, []string, error) {
 	if docsTestsNorm == "" {
 		return 0, nil, nil, nil
@@ -2716,10 +2338,10 @@ func scanDocsTestsRealCaseProvenance(
 		}
 	}
 
-	var stagedBlobs map[string]stagedBlobResult
+	var stagedBlobs map[string]gitutil.StagedBlobResult
 	if gitCache.stagedOnly && len(targetGitPaths) > 0 {
 		var batchErr error
-		stagedBlobs, batchErr = gitCache.readStagedBlobs(gctx, targetGitPaths, testparsers.MaxParserReadBytes)
+		stagedBlobs, batchErr = gitCache.readStagedUTF8Blobs(gctx, targetGitPaths, testparsers.MaxParserReadBytes)
 		if batchErr != nil {
 			return 0, nil, nil, batchErr
 		}
@@ -2747,18 +2369,18 @@ func scanDocsTestsRealCaseProvenance(
 
 	if !gitCache.stagedOnly {
 		for _, item := range capUntrackedEntries(untracked) {
-			if seenFiles[item.rel] || !matchesDocsTests(item.rel) {
+			if seenFiles[item.Rel] || !matchesDocsTests(item.Rel) {
 				continue
 			}
-			content, ok, readErr := readUntrackedUTF8Text(rootHandle, item.rel)
+			content, ok, readErr := readUntrackedUTF8Text(rootHandle, item.Rel)
 			if readErr != nil {
-				readErrs = append(readErrs, fmt.Sprintf("%s: %s", prescreens.RedactSecretsInText(item.rel), prescreens.RedactSecretsInText(readErr.Error())))
+				readErrs = append(readErrs, fmt.Sprintf("%s: %s", prescreens.RedactSecretsInText(item.Rel), prescreens.RedactSecretsInText(readErr.Error())))
 				continue
 			}
 			if !ok {
 				continue
 			}
-			n, v := scanDocsTestsLinesForProvenance(item.rel, content, nil)
+			n, v := scanDocsTestsLinesForProvenance(item.Rel, content, nil)
 			checked += n
 			violations = append(violations, v...)
 		}
@@ -2773,7 +2395,7 @@ func scanCodeTestsRealCaseProvenance(
 	cfg *config.Config,
 	rootHandle *os.Root,
 	parsed parsedUnifiedDiff,
-	untracked []porcelainPathEntry,
+	untracked []gitutil.PorcelainPath,
 ) (int, []string, []string, error) {
 	type codeTarget struct {
 		rel     string
@@ -2807,10 +2429,10 @@ func scanCodeTestsRealCaseProvenance(
 		}
 	}
 
-	var stagedBlobs map[string]stagedBlobResult
+	var stagedBlobs map[string]gitutil.StagedBlobResult
 	if gitCache.stagedOnly && len(targetGitPaths) > 0 {
 		var batchErr error
-		stagedBlobs, batchErr = gitCache.readStagedBlobs(gctx, targetGitPaths, testparsers.MaxParserReadBytes)
+		stagedBlobs, batchErr = gitCache.readStagedUTF8Blobs(gctx, targetGitPaths, testparsers.MaxParserReadBytes)
 		if batchErr != nil {
 			return 0, nil, nil, batchErr
 		}
@@ -2838,16 +2460,16 @@ func scanCodeTestsRealCaseProvenance(
 
 	if !gitCache.stagedOnly {
 		for _, item := range capUntrackedEntries(untracked) {
-			if seenFiles[item.rel] {
+			if seenFiles[item.Rel] {
 				continue
 			}
-			t, ok := resolveTarget(item.rel, "")
+			t, ok := resolveTarget(item.Rel, "")
 			if !ok {
 				continue
 			}
-			content, okRead, readErr := readUntrackedUTF8Text(rootHandle, item.rel)
+			content, okRead, readErr := readUntrackedUTF8Text(rootHandle, item.Rel)
 			if readErr != nil {
-				readErrs = append(readErrs, fmt.Sprintf("%s: %s", prescreens.RedactSecretsInText(item.rel), prescreens.RedactSecretsInText(readErr.Error())))
+				readErrs = append(readErrs, fmt.Sprintf("%s: %s", prescreens.RedactSecretsInText(item.Rel), prescreens.RedactSecretsInText(readErr.Error())))
 				continue
 			}
 			if !okRead {
@@ -2928,17 +2550,17 @@ func checkRealCasesOnlyWithCache(
 
 	var (
 		rootHandle *os.Root
-		untracked  []porcelainPathEntry
+		untracked  []gitutil.PorcelainPath
 	)
 	if !gitCache.stagedOnly {
 		if porErr := gitCache.ensurePorcelain(gctx); porErr != nil {
 			return checks.CheckResult{
 				Name:   "real_cases_only",
 				Status: checks.StatusFail,
-				Detail: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(porErr, gctx.porcelainRes.Stderr)),
+				Detail: prescreens.RedactSecretsInText(porErr.Error()),
 			}
 		}
-		untracked = parsePorcelainUntrackedZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive)
+		untracked = gitutil.PorcelainUntrackedPaths(gitutil.ParsePorcelainZ(gctx.porcelainRaw), gctx.repoSubpath, gctx.caseInsensitive)
 
 		h, openErr := os.OpenRoot(root)
 		if openErr != nil {

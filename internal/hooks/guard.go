@@ -32,13 +32,6 @@ const (
 	maxNestedPayloadBytes     = 2 << 20
 	maxGuardResolvedPaths     = 512
 	maxGuardResolvedPathBytes = 2 << 20
-
-	// maxPathEnvCandidatesPerKey bounds the number of distinct conditional
-	// candidate values tracked per path-affecting environment variable (HOME,
-	// USERPROFILE, HERMES_HOME, XDG_*, APPDATA, LOCALAPPDATA). Exceeding this
-	// bound fails closed with shell_parse_limit before allow-once.
-	maxPathEnvCandidatesPerKey = 4
-	maxTestCmdResolvedBaseDirs = maxPathEnvCandidatesPerKey * 2
 )
 
 var (
@@ -197,14 +190,15 @@ type parsedGitCmd struct {
 }
 
 type parsedShellCmd struct {
-	bin             string
-	gitSub          string
-	gitArgs         []string
-	gitWorkDirs     []string
-	gitConfigPairs  []string
-	envVars         []string
-	rawArgs         []string
-	testCmdRepoArgs []string
+	bin            string
+	gitSub         string
+	gitArgs        []string
+	gitWorkDirs    []string
+	gitConfigPairs []string
+	envVars        []string
+	rawArgs        []string
+	inTestCmd      bool
+	testCmdRepoArg string
 }
 
 type requiredAllowOnce struct {
@@ -338,68 +332,6 @@ func (c *patchTargetCollector) addPath(raw string) {
 	c.targetBytes += len(raw)
 }
 
-var gitCEscapeMap = map[byte]byte{
-	'\\': '\\',
-	'"':  '"',
-	'a':  '\a',
-	'b':  '\b',
-	'f':  '\f',
-	'n':  '\n',
-	'r':  '\r',
-	't':  '\t',
-	'v':  '\v',
-}
-
-func decodeGitCEscape(s string, i int) (byte, int, string) {
-	if i >= len(s) {
-		return 0, i, "truncated escape sequence in quoted patch path"
-	}
-	if b, ok := gitCEscapeMap[s[i]]; ok {
-		return b, i + 1, ""
-	}
-	if s[i] >= '0' && s[i] <= '3' && i+2 < len(s) {
-		d1, d2 := s[i+1], s[i+2]
-		if d1 >= '0' && d1 <= '7' && d2 >= '0' && d2 <= '7' {
-			val := int(s[i]-'0')*64 + int(d1-'0')*8 + int(d2-'0')
-			if val == 0 || val > 0xff {
-				return 0, i + 3, "decoded NUL or out-of-range octal escape in quoted patch path"
-			}
-			return byte(val), i + 3, ""
-		}
-	}
-	return 0, i + 1, "invalid C-escape sequence in quoted patch path"
-}
-
-func unquoteGitCPath(quoted string) (string, string) {
-	if len(quoted) < 2 || quoted[len(quoted)-1] != '"' {
-		return "", "unterminated quoted patch path"
-	}
-	inner := quoted[1 : len(quoted)-1]
-	var b strings.Builder
-	b.Grow(len(inner))
-	for i := 0; i < len(inner); {
-		ch := inner[i]
-		if ch == '"' {
-			return "", "unescaped quote inside quoted patch path"
-		}
-		if ch == 0 {
-			return "", "NUL byte in quoted patch path"
-		}
-		if ch != '\\' {
-			b.WriteByte(ch)
-			i++
-			continue
-		}
-		dec, next, inv := decodeGitCEscape(inner, i+1)
-		if inv != "" {
-			return "", inv
-		}
-		b.WriteByte(dec)
-		i = next
-	}
-	return b.String(), ""
-}
-
 func normalizePatchHeaderPath(raw string) (string, string) {
 	if tab := strings.IndexByte(raw, '\t'); tab >= 0 {
 		raw = raw[:tab]
@@ -408,12 +340,15 @@ func normalizePatchHeaderPath(raw string) (string, string) {
 	if p == "" {
 		return "", ""
 	}
-	if p[0] == '"' {
-		decoded, inv := unquoteGitCPath(p)
-		if inv != "" {
-			return "", inv
+	if strings.HasPrefix(p, "\"") {
+		if len(p) < 2 || p[len(p)-1] != '"' {
+			return "", "unterminated quoted patch path"
 		}
-		p = decoded
+		inner := p[1 : len(p)-1]
+		if strings.ContainsAny(inner, "\\\"\x00") {
+			return "", "escaped or invalid quoted patch path"
+		}
+		p = inner
 	} else if strings.ContainsRune(p, 0) {
 		return "", "NUL byte in patch path"
 	}
@@ -428,39 +363,6 @@ func normalizePatchHeaderPath(raw string) (string, string) {
 	return p, ""
 }
 
-func isPatchHeaderSpace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\r'
-}
-
-func scanDiffGitToken(s string, pos int) (tok string, next int, invalidReason string) {
-	for pos < len(s) && isPatchHeaderSpace(s[pos]) {
-		pos++
-	}
-	if pos >= len(s) {
-		return "", pos, ""
-	}
-	if s[pos] == '"' {
-		for i := pos + 1; i < len(s); i++ {
-			if s[i] == '\\' {
-				i++
-				if i >= len(s) {
-					return "", len(s), "truncated escape sequence in diff --git header"
-				}
-				continue
-			}
-			if s[i] == '"' {
-				return s[pos : i+1], i + 1, ""
-			}
-		}
-		return "", len(s), "unterminated quoted path in diff --git header"
-	}
-	end := pos
-	for end < len(s) && !isPatchHeaderSpace(s[end]) {
-		end++
-	}
-	return s[pos:end], end, ""
-}
-
 func extractDiffGitTargets(rest string, col *patchTargetCollector) {
 	rest = strings.TrimSpace(rest)
 	if strings.HasPrefix(rest, "a/") && !strings.ContainsRune(rest, '"') {
@@ -470,19 +372,37 @@ func extractDiffGitTargets(rest string, col *patchTargetCollector) {
 			return
 		}
 	}
+	if strings.ContainsRune(rest, '"') && strings.ContainsRune(rest, '\\') {
+		col.failInvalid("escaped quoted path in diff --git header")
+		return
+	}
 	for pos := 0; pos < len(rest) && !col.stopped(); {
-		tok, next, inv := scanDiffGitToken(rest, pos)
-		if inv != "" {
-			col.failInvalid(inv)
-			return
+		for pos < len(rest) && (rest[pos] == ' ' || rest[pos] == '\t' || rest[pos] == '\r') {
+			pos++
 		}
-		if tok == "" {
+		if pos >= len(rest) {
 			break
 		}
-		pos = next
-		clean, normInv := normalizePatchHeaderPath(tok)
-		if normInv != "" {
-			col.failInvalid(normInv)
+		var tok string
+		if rest[pos] == '"' {
+			end := strings.IndexByte(rest[pos+1:], '"')
+			if end < 0 {
+				col.failInvalid("unterminated quoted path in diff --git header")
+				return
+			}
+			tok = rest[pos : pos+1+end+1]
+			pos += end + 2
+		} else {
+			end := pos
+			for end < len(rest) && rest[end] != ' ' && rest[end] != '\t' && rest[end] != '\r' {
+				end++
+			}
+			tok = rest[pos:end]
+			pos = end
+		}
+		clean, inv := normalizePatchHeaderPath(tok)
+		if inv != "" {
+			col.failInvalid(inv)
 			return
 		}
 		col.addPath(clean)
@@ -1223,26 +1143,6 @@ func extractDeclClauseArgs(args []*syntax.Assign, st *shellParseState) []string 
 	return out
 }
 
-var stewardkitPathEnvKeys = []string{
-	"HOME",
-	"USERPROFILE",
-	"HERMES_HOME",
-	"XDG_CONFIG_HOME",
-	"XDG_STATE_HOME",
-	"XDG_CACHE_HOME",
-	"APPDATA",
-	"LOCALAPPDATA",
-}
-
-func isStewardkitPathEnvKey(name string) bool {
-	switch strings.ToUpper(name) {
-	case "HOME", "USERPROFILE", "HERMES_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA":
-		return true
-	default:
-		return false
-	}
-}
-
 func hasGuardRelevantEnvVars(vals []string) bool {
 	for _, kv := range vals {
 		if bypass, _ := checkGitHooksPathEnvAssignment(kv); bypass {
@@ -1280,22 +1180,6 @@ func mergeStringSlices(a, b []string) []string {
 	return append(out, b...)
 }
 
-// forEachStewardkitPathEnv invokes fn for every KEY=VAL or KEY+=VAL entry in
-// vals whose key is in stewardkitPathEnvKeys, passing the canonical uppercase
-// key and value.
-func forEachStewardkitPathEnv(vals []string, fn func(upperKey, val string)) {
-	for _, kv := range vals {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSuffix(k, "+")
-		if isStewardkitPathEnvKey(k) {
-			fn(strings.ToUpper(k), v)
-		}
-	}
-}
-
 type shellParseState struct {
 	out                []parsedShellCmd
 	recursions         int
@@ -1304,48 +1188,10 @@ type shellParseState struct {
 	nestedPayloadBytes int
 	posixTestCmd       bool
 	hasChdir           bool
-	observedPathEnv    map[string][]string
-	testCmdRepoArgs    []string
+	inTestCmd          bool
+	testCmdRepoArg     string
 	truncated          bool
 	truncateReason     string
-}
-
-func (st *shellParseState) recordObservedPathEnvKey(upperKey, val string) {
-	if st.truncated {
-		return
-	}
-	trimmed := strings.TrimSpace(val)
-	if st.observedPathEnv == nil {
-		st.observedPathEnv = make(map[string][]string, len(stewardkitPathEnvKeys))
-	}
-	vals := st.observedPathEnv[upperKey]
-	if slices.Contains(vals, trimmed) {
-		return
-	}
-	vals = append(vals, trimmed)
-	if len(vals) > maxPathEnvCandidatesPerKey {
-		st.markTruncated("path environment branching limit exceeded")
-		return
-	}
-	st.observedPathEnv[upperKey] = vals
-}
-
-func (st *shellParseState) recordObservedPathEnvSlice(vals []string) {
-	forEachStewardkitPathEnv(vals, st.recordObservedPathEnvKey)
-}
-
-func (st *shellParseState) recordObservedUnsetArgs(args []string) {
-	for _, arg := range args {
-		if st.truncated {
-			return
-		}
-		if arg == "--" || strings.HasPrefix(arg, "-") {
-			continue
-		}
-		if isStewardkitPathEnvKey(arg) {
-			st.recordObservedPathEnvKey(strings.ToUpper(arg), "")
-		}
-	}
 }
 
 func (st *shellParseState) markTruncated(reason string) {
@@ -1404,8 +1250,9 @@ func (st *shellParseState) appendCmd(pc parsedShellCmd) {
 		st.markTruncated("parsed shell command limit exceeded")
 		return
 	}
-	if len(st.testCmdRepoArgs) > 0 {
-		pc.testCmdRepoArgs = slices.Clone(st.testCmdRepoArgs)
+	if st.inTestCmd {
+		pc.inTestCmd = true
+		pc.testCmdRepoArg = st.testCmdRepoArg
 	}
 	st.out = append(st.out, pc)
 }
@@ -1456,17 +1303,6 @@ func buildParsedShellCmd(bin string, envVars, args []string) parsedShellCmd {
 	return pc
 }
 
-func recordShellBuiltinSideEffects(bin string, args []string, st *shellParseState) {
-	switch {
-	case isDeclBuiltin(bin):
-		st.recordObservedPathEnvSlice(args)
-	case bin == "unset":
-		st.recordObservedUnsetArgs(args)
-	case bin == "cd" || bin == "chdir" || bin == "pushd" || bin == "popd":
-		st.hasChdir = true
-	}
-}
-
 func emitCallTokens(vals, prefixEnv []string, depth int, st *shellParseState) {
 	if st.truncated {
 		return
@@ -1476,17 +1312,15 @@ func emitCallTokens(vals, prefixEnv []string, depth int, st *shellParseState) {
 		return
 	}
 	envVars := mergeStringSlices(prefixEnv, unwrappedEnv)
-	st.recordObservedPathEnvSlice(envVars)
-	if st.truncated {
-		return
-	}
 	if bin == "" {
 		if hasGuardRelevantEnvVars(envVars) {
 			st.appendCmd(parsedShellCmd{envVars: envVars})
 		}
 		return
 	}
-	recordShellBuiltinSideEffects(bin, args, st)
+	if bin == "cd" || bin == "chdir" || bin == "pushd" || bin == "popd" {
+		st.hasChdir = true
+	}
 	if payloads := extractNestedCommandPayloads(bin, args, st); len(payloads) > 0 {
 		parseNestedPayloads(payloads, depth, st)
 	}
@@ -1528,34 +1362,12 @@ func walkDeclClause(n *syntax.DeclClause, st *shellParseState) {
 	}
 	assigns := extractAssignEnvVars(n.Assigns, st)
 	rawArgs := extractDeclClauseArgs(n.Args, st)
-	if st.truncated {
-		return
-	}
-	st.recordObservedPathEnvSlice(assigns)
-	st.recordObservedPathEnvSlice(rawArgs)
 	if !st.truncated && isGuardRelevantCmd(variant, assigns, rawArgs) {
 		st.appendCmd(parsedShellCmd{
 			bin:     variant,
 			envVars: assigns,
 			rawArgs: rawArgs,
 		})
-	}
-}
-
-func recordForWordIterPathEnv(wi *syntax.WordIter, st *shellParseState) {
-	if wi == nil || wi.Name == nil || !isStewardkitPathEnvKey(wi.Name.Value) {
-		return
-	}
-	upper := strings.ToUpper(wi.Name.Value)
-	for _, item := range wi.Items {
-		if st.truncated || !chargeWordNodes(item, st) {
-			return
-		}
-		v := evalStaticWord(item, st)
-		if st.truncated {
-			return
-		}
-		st.recordObservedPathEnvKey(upper, v)
 	}
 }
 
@@ -1574,8 +1386,6 @@ func walkShellAST(file *syntax.File, depth int, st *shellParseState) {
 			walkCallExpr(n, depth, st)
 		case *syntax.DeclClause:
 			walkDeclClause(n, st)
-		case *syntax.WordIter:
-			recordForWordIterPathEnv(n, st)
 		}
 		return !st.truncated
 	})
@@ -1625,22 +1435,20 @@ func extractShellCommands(cmd string, depth int, st *shellParseState) {
 }
 
 type parsedGuardShell struct {
-	cmds            []parsedShellCmd
-	observedPathEnv map[string][]string
-	hasChdir        bool
-	truncated       bool
-	truncateReason  string
+	cmds           []parsedShellCmd
+	hasChdir       bool
+	truncated      bool
+	truncateReason string
 }
 
 func parseGuardShellCommandsWithPlatform(cmdStr, platform string) parsedGuardShell {
 	st := shellParseState{posixTestCmd: !isWinPlatform(platform)}
 	extractShellCommands(cmdStr, 0, &st)
 	return parsedGuardShell{
-		cmds:            st.out,
-		observedPathEnv: st.observedPathEnv,
-		hasChdir:        st.hasChdir,
-		truncated:       st.truncated,
-		truncateReason:  st.truncateReason,
+		cmds:           st.out,
+		hasChdir:       st.hasChdir,
+		truncated:      st.truncated,
+		truncateReason: st.truncateReason,
 	}
 }
 
@@ -1709,51 +1517,19 @@ func commandBaseName(raw string) string {
 	return strings.TrimSuffix(lower, ".exe")
 }
 
-func recordEnvIgnoreUnsets(st *shellParseState) {
-	st.recordObservedPathEnvKey("HOME", "")
-	st.recordObservedPathEnvKey("USERPROFILE", "")
-}
-
 func consumeEnvLongFlag(tokens []string, idx int, long string, st *shellParseState) int {
-	name, eqVal, hasEq := strings.Cut(long, "=")
+	name, _, hasEq := strings.Cut(long, "=")
 	switch name {
 	case "split-string":
 		st.markTruncated("env -S/--split-string cannot be safely validated statically")
 		return len(tokens)
-	case "ignore-environment":
-		recordEnvIgnoreUnsets(st)
-		return idx + 1
 	case "chdir":
 		st.hasChdir = true
-	case "unset":
-		val := eqVal
-		if !hasEq && idx+1 < len(tokens) {
-			val = tokens[idx+1]
-		}
-		if isStewardkitPathEnvKey(val) {
-			st.recordObservedPathEnvKey(strings.ToUpper(val), "")
-		}
-	case "argv0":
+	case "unset", "argv0":
 	default:
 		return idx + 1
 	}
-	if !hasEq && idx+1 < len(tokens) {
-		return idx + 2
-	}
-	return idx + 1
-}
-
-func consumeEnvShortUnset(tokens []string, idx int, rest string, st *shellParseState) int {
-	val := rest
-	next := idx + 1
-	if val == "" && idx+1 < len(tokens) {
-		val = tokens[idx+1]
-		next = idx + 2
-	}
-	if isStewardkitPathEnvKey(val) {
-		st.recordObservedPathEnvKey(strings.ToUpper(val), "")
-	}
-	return next
+	return consumeFlagArgIfTail(tokens, idx, !hasEq)
 }
 
 func consumeEnvShortFlag(tokens []string, idx int, flag string, st *shellParseState) int {
@@ -1762,14 +1538,10 @@ func consumeEnvShortFlag(tokens []string, idx int, flag string, st *shellParseSt
 		case 'S':
 			st.markTruncated("env -S/--split-string cannot be safely validated statically")
 			return len(tokens)
-		case 'i':
-			recordEnvIgnoreUnsets(st)
 		case 'C':
 			st.hasChdir = true
 			return consumeFlagArgIfTail(tokens, idx, j+1 == len(flag))
-		case 'u':
-			return consumeEnvShortUnset(tokens, idx, flag[j+1:], st)
-		case 'P', 'a':
+		case 'u', 'P', 'a':
 			return consumeFlagArgIfTail(tokens, idx, j+1 == len(flag))
 		}
 	}
@@ -1787,10 +1559,6 @@ func consumeEnvFlag(tokens []string, idx int, st *shellParseState) int {
 	flag := tokens[idx]
 	if long, ok := strings.CutPrefix(flag, "--"); ok {
 		return consumeEnvLongFlag(tokens, idx, long, st)
-	}
-	if flag == "-" {
-		recordEnvIgnoreUnsets(st)
-		return idx + 1
 	}
 	return consumeEnvShortFlag(tokens, idx, flag, st)
 }
@@ -2414,32 +2182,27 @@ func workDirExpandedBytes(dir, tildeHome string) int {
 	return len(dir)
 }
 
-func finalizeGitAddBaseDir(base string, win bool, budget *guardPathBudget) (string, bool) {
-	if base == "" {
-		return "", false
+func chargeResolvedPath(count, bytes *int, delta int) bool {
+	if *count >= maxGuardResolvedPaths || !chargeResolvedPathBytes(bytes, delta) {
+		return false
 	}
-	if budget != nil {
-		if cached, ok := budget.workDirCache[base]; ok {
-			return cached, false
-		}
-		if budget.resolvedCount >= maxGuardResolvedPaths {
-			return "", true
-		}
-		budget.resolvedCount++
-	}
-	res := base
-	if !win || runtime.GOOS == "windows" {
-		if r, err := fsutil.ResolvePathStrictCycles(base); err == nil {
-			res = r
-		}
-	}
-	if budget != nil {
-		budget.workDirCache[base] = res
-	}
-	return res, false
+	*count++
+	return true
 }
 
-func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, tildeHome, platform string, budget *guardPathBudget) (string, bool) {
+func finalizeGitAddBaseDir(base string, win bool) string {
+	if base == "" {
+		return ""
+	}
+	if !win || runtime.GOOS == "windows" {
+		if r, err := fsutil.ResolvePathStrictCycles(base); err == nil {
+			return r
+		}
+	}
+	return base
+}
+
+func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, tildeHome, platform string, resolvedBytes *int) (string, bool) {
 	base := effectiveCwd
 	if base == "" {
 		base = resolvedRoot
@@ -2447,12 +2210,7 @@ func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, 
 	if !hasNonEmptyWorkDir(workDirs) {
 		return base, false
 	}
-	localBytes := 0
-	usedBytes := &localBytes
-	if budget != nil {
-		usedBytes = &budget.resolvedBytes
-	}
-	if !chargeResolvedPathBytes(usedBytes, len(base)) {
+	if !chargeResolvedPathBytes(resolvedBytes, len(base)) {
 		return "", true
 	}
 	win := isWinPlatform(platform)
@@ -2462,7 +2220,7 @@ func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, 
 		if dir == "" {
 			continue
 		}
-		if !chargeResolvedPathBytes(usedBytes, workDirExpandedBytes(dir, tildeHome)+1) {
+		if !chargeResolvedPathBytes(resolvedBytes, workDirExpandedBytes(dir, tildeHome)+1) {
 			return "", true
 		}
 		expanded := expandWorkDir(dir, tildeHome)
@@ -2476,7 +2234,7 @@ func resolveGitAddBaseDir(resolvedRoot, effectiveCwd string, workDirs []string, 
 	if len(relSegs) > 0 {
 		base = fsutil.JoinPreservingRawSegments(base, relSegs)
 	}
-	return finalizeGitAddBaseDir(base, win, budget)
+	return finalizeGitAddBaseDir(base, win), false
 }
 
 func extractGitAddPaths(subcmd string, subArgs []string) []string {
@@ -3062,46 +2820,17 @@ func parseStewardkitCommand(args []string) parsedStewardkitCmd {
 type stewardkitClassification struct {
 	mutatingGit        bool
 	repoWriting        bool
-	limitExceeded      bool
 	writeTargets       []string
 	conditionalTargets []string
-	condSeen           map[string]struct{}
 	repoArg            string
-	tildeHomes         []string
 	useCwdForCond      bool
 }
 
 func (c *stewardkitClassification) addConditionalTarget(val string) {
-	trimmed := strings.TrimSpace(val)
-	if trimmed == "" {
-		return
+	if trimmed := strings.TrimSpace(val); trimmed != "" {
+		c.conditionalTargets = append(c.conditionalTargets, trimmed)
+		c.useCwdForCond = true
 	}
-	if c.condSeen == nil {
-		c.condSeen = make(map[string]struct{}, 8)
-	}
-	if _, exists := c.condSeen[trimmed]; exists {
-		return
-	}
-	c.condSeen[trimmed] = struct{}{}
-	c.conditionalTargets = append(c.conditionalTargets, trimmed)
-	c.useCwdForCond = true
-}
-
-type stewardkitEvalCtx struct {
-	cfg         *config.Config
-	envHomes    []string
-	effHomes    []string
-	effEnv      map[string][]string
-	budget      *guardPathBudget
-	skipTargets bool
-}
-
-func appendUniqueNonEmpty(dst []string, val string) []string {
-	trimmed := strings.TrimSpace(val)
-	if trimmed == "" || slices.Contains(dst, trimmed) {
-		return dst
-	}
-	return append(dst, trimmed)
 }
 
 func hasTildePrefix(s string) bool {
@@ -3109,170 +2838,18 @@ func hasTildePrefix(s string) bool {
 	return trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`)
 }
 
-func sliceHasTildePrefix(vals []string) bool {
-	for _, v := range vals {
-		if hasTildePrefix(v) {
-			return true
-		}
-	}
-	return false
-}
-
-func resolveEnvKeyCandidates(key string, opts GuardOptions, observed map[string][]string) (values []string, hasEmpty bool) {
-	if base := strings.TrimSpace(lookupEnv(opts.Env, key)); base == "" {
-		hasEmpty = true
-	} else {
-		values = appendUniqueNonEmpty(values, base)
-	}
-	for _, raw := range observed[key] {
-		if trimmed := strings.TrimSpace(raw); trimmed == "" {
-			hasEmpty = true
-		} else {
-			values = appendUniqueNonEmpty(values, trimmed)
-		}
-	}
-	return values, hasEmpty
-}
-
-func buildEffectiveStewardkitEnv(opts GuardOptions, observed map[string][]string) map[string][]string {
-	effEnv := make(map[string][]string, len(stewardkitPathEnvKeys))
-	for _, k := range stewardkitPathEnvKeys {
-		if vals, _ := resolveEnvKeyCandidates(k, opts, observed); len(vals) > 0 {
-			effEnv[k] = vals
-		}
-	}
-	return effEnv
-}
-
-func resolveCommandTildeHomes(opts GuardOptions, observed map[string][]string) []string {
+func resolveFirstTildeHome(opts GuardOptions) string {
 	primary, secondary := "HOME", "USERPROFILE"
 	if isWinPlatform(opts.Platform) {
 		primary, secondary = "USERPROFILE", "HOME"
 	}
-	homes, primaryMayEmpty := resolveEnvKeyCandidates(primary, opts, observed)
-	needFallback := len(homes) == 0 || primaryMayEmpty
-	if needFallback || len(observed[secondary]) > 0 {
-		secHomes, secMayEmpty := resolveEnvKeyCandidates(secondary, opts, observed)
-		for _, h := range secHomes {
-			homes = appendUniqueNonEmpty(homes, h)
-		}
-		if needFallback && (len(secHomes) == 0 || secMayEmpty) {
-			homes = appendUniqueNonEmpty(homes, opts.HomeDir)
-		}
+	if v := strings.TrimSpace(lookupEnv(opts.Env, primary)); v != "" {
+		return v
 	}
-	return homes
-}
-
-func resolveFirstTildeHome(opts GuardOptions) string {
-	if homes := resolveCommandTildeHomes(opts, nil); len(homes) > 0 {
-		return homes[0]
+	if v := strings.TrimSpace(lookupEnv(opts.Env, secondary)); v != "" {
+		return v
 	}
-	return ""
-}
-
-func (e *stewardkitEvalCtx) expandTildePaths(rawPath string, homes []string) ([]string, bool) {
-	trimmed := strings.TrimSpace(rawPath)
-	if trimmed == "" {
-		return nil, true
-	}
-	if !hasTildePrefix(trimmed) || len(homes) == 0 {
-		return []string{trimmed}, true
-	}
-	var out []string
-	for _, h := range homes {
-		if trimmed == "~" {
-			out = appendUniqueNonEmpty(out, h)
-			continue
-		}
-		joined, ok := e.budget.joinCached(h, trimmed[2:])
-		if !ok {
-			return nil, false
-		}
-		out = appendUniqueNonEmpty(out, joined)
-	}
-	return out, true
-}
-
-func buildStewardkitEvalCtx(parsed parsedStewardkitCmd, cfg *config.Config, opts GuardOptions, observed map[string][]string, budget *guardPathBudget) (stewardkitEvalCtx, bool) {
-	effEnv := buildEffectiveStewardkitEnv(opts, observed)
-	envHomes := resolveCommandTildeHomes(opts, observed)
-	ectx := stewardkitEvalCtx{cfg: cfg, envHomes: envHomes, effHomes: envHomes, effEnv: effEnv, budget: budget}
-	if rawHome := strings.TrimSpace(parsed.homeFlag); rawHome != "" {
-		effHomes, ok := ectx.expandTildePaths(rawHome, envHomes)
-		if !ok {
-			return stewardkitEvalCtx{}, false
-		}
-		ectx.effHomes = effHomes
-	}
-	return ectx, true
-}
-
-var (
-	homeAliasEnvKeys     = []string{"HOME", "USERPROFILE"}
-	externalStateEnvKeys = []string{"XDG_STATE_HOME", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"}
-)
-
-func appendExpandedEnvTargets(cls *stewardkitClassification, ectx stewardkitEvalCtx, rawVals, homes, skipVals []string) {
-	if cls.limitExceeded || ectx.skipTargets {
-		return
-	}
-	for _, raw := range rawVals {
-		if slices.Contains(skipVals, raw) {
-			continue
-		}
-		exps, ok := ectx.expandTildePaths(raw, homes)
-		if !ok {
-			cls.limitExceeded = true
-			return
-		}
-		for _, exp := range exps {
-			cls.addConditionalTarget(exp)
-		}
-	}
-}
-
-func appendExternalStateTargets(cls *stewardkitClassification, ectx stewardkitEvalCtx, includeCache bool) {
-	if cls.limitExceeded || ectx.skipTargets {
-		return
-	}
-	for _, h := range ectx.effHomes {
-		cls.addConditionalTarget(h)
-	}
-	tildeHomes := ectx.tildeHomes()
-	for _, key := range homeAliasEnvKeys {
-		appendExpandedEnvTargets(cls, ectx, ectx.effEnv[key], tildeHomes, ectx.effHomes)
-	}
-	for _, key := range externalStateEnvKeys {
-		appendExpandedEnvTargets(cls, ectx, ectx.effEnv[key], tildeHomes, nil)
-	}
-	if includeCache {
-		appendExpandedEnvTargets(cls, ectx, ectx.effEnv["XDG_CACHE_HOME"], tildeHomes, nil)
-	}
-}
-
-func appendHermesHomeTargets(cls *stewardkitClassification, ectx stewardkitEvalCtx, subRel string) {
-	if cls.limitExceeded || ectx.skipTargets {
-		return
-	}
-	tildeHomes := ectx.tildeHomes()
-	for _, rawHermes := range ectx.effEnv["HERMES_HOME"] {
-		dirs, ok := ectx.expandTildePaths(rawHermes, tildeHomes)
-		if !ok {
-			cls.limitExceeded = true
-			return
-		}
-		for _, hermesDir := range dirs {
-			cls.addConditionalTarget(hermesDir)
-			if subRel != "" {
-				joined, ok := ectx.budget.joinCached(hermesDir, subRel)
-				if !ok {
-					cls.limitExceeded = true
-					return
-				}
-				cls.addConditionalTarget(joined)
-			}
-		}
-	}
+	return strings.TrimSpace(opts.HomeDir)
 }
 
 func isStewardkitUserConfigTamper(parsed parsedStewardkitCmd) (bool, string) {
@@ -3320,32 +2897,7 @@ func stewardkitPositionalRepo(parsed parsedStewardkitCmd, posIdx int) string {
 	return ""
 }
 
-func (e stewardkitEvalCtx) tildeHomes() []string {
-	out := make([]string, 0, len(e.envHomes)+len(e.effHomes))
-	for _, h := range e.envHomes {
-		out = appendUniqueNonEmpty(out, h)
-	}
-	for _, h := range e.effHomes {
-		out = appendUniqueNonEmpty(out, h)
-	}
-	return out
-}
-
-func appendExpandedConditionalTarget(cls *stewardkitClassification, ectx stewardkitEvalCtx, rawPath string, homes []string) {
-	if cls.limitExceeded || ectx.skipTargets || strings.TrimSpace(rawPath) == "" {
-		return
-	}
-	exps, ok := ectx.expandTildePaths(rawPath, homes)
-	if !ok {
-		cls.limitExceeded = true
-		return
-	}
-	for _, exp := range exps {
-		cls.addConditionalTarget(exp)
-	}
-}
-
-func classifyStewardkitSkillsCache(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
+func classifyStewardkitSkillsCache(parsed parsedStewardkitCmd) stewardkitClassification {
 	if len(parsed.positionals) < 3 {
 		return stewardkitClassification{}
 	}
@@ -3354,19 +2906,19 @@ func classifyStewardkitSkillsCache(parsed parsedStewardkitCmd, ectx stewardkitEv
 		return stewardkitClassification{}
 	}
 	var cls stewardkitClassification
-	appendExpandedConditionalTarget(&cls, ectx, parsed.cacheDirFlag, ectx.tildeHomes())
-	appendExternalStateTargets(&cls, ectx, true)
+	cls.addConditionalTarget(parsed.cacheDirFlag)
+	cls.addConditionalTarget(parsed.homeFlag)
 	return cls
 }
 
-func classifyStewardkitSkills(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
+func classifyStewardkitSkills(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 	if len(parsed.positionals) < 2 {
 		return stewardkitClassification{}
 	}
 	switch strings.ToLower(parsed.positionals[1]) {
 	case "tailor-brief":
 		var cls stewardkitClassification
-		appendExpandedConditionalTarget(&cls, ectx, parsed.outFlag, ectx.tildeHomes())
+		cls.addConditionalTarget(parsed.outFlag)
 		return cls
 	case "sync-metadata":
 		return stewardkitClassification{repoWriting: true, repoArg: stewardkitPositionalRepo(parsed, 2)}
@@ -3377,96 +2929,58 @@ func classifyStewardkitSkills(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx
 			cls.repoWriting = true
 			cls.repoArg = parsed.repoFlag
 		}
-		appendExternalStateTargets(&cls, ectx, false)
-		if to != "repo" {
-			appendHermesHomeTargets(&cls, ectx, "skills")
-		}
+		cls.addConditionalTarget(parsed.homeFlag)
 		return cls
 	case "cache":
-		return classifyStewardkitSkillsCache(parsed, ectx)
+		return classifyStewardkitSkillsCache(parsed)
 	}
 	return stewardkitClassification{}
 }
 
-func appendUserHarnessHomeTargets(cls *stewardkitClassification, ectx stewardkitEvalCtx, baseHome, userRel string) {
-	if cls.limitExceeded || baseHome == "" {
-		return
-	}
-	cls.addConditionalTarget(baseHome)
-	if userRel != "" {
-		joined, ok := ectx.budget.joinCached(baseHome, userRel)
-		if !ok {
-			cls.limitExceeded = true
-			return
-		}
-		cls.addConditionalTarget(joined)
-	}
-}
-
-func appendUserHarnessSettingsTargets(cls *stewardkitClassification, ectx stewardkitEvalCtx, settings string) {
-	if hasTildePrefix(settings) || fsutil.IsAnchoredPath(settings) || len(ectx.effHomes) == 0 {
-		appendExpandedConditionalTarget(cls, ectx, settings, ectx.tildeHomes())
-		return
-	}
-	for _, h := range ectx.effHomes {
-		joined, ok := ectx.budget.joinCached(h, settings)
-		if !ok {
-			cls.limitExceeded = true
-			return
-		}
-		cls.addConditionalTarget(joined)
-	}
-}
-
-func appendUserHarnessAliasTargets(cls *stewardkitClassification, ectx stewardkitEvalCtx, userRel string) {
-	tildeHomes := ectx.tildeHomes()
-	for _, key := range homeAliasEnvKeys {
-		for _, alt := range ectx.effEnv[key] {
-			if cls.limitExceeded || slices.Contains(ectx.effHomes, alt) {
-				continue
-			}
-			exps, ok := ectx.expandTildePaths(alt, tildeHomes)
-			if !ok {
-				cls.limitExceeded = true
-				return
-			}
-			for _, expAlt := range exps {
-				appendUserHarnessHomeTargets(cls, ectx, expAlt, userRel)
-			}
-		}
-	}
-	appendExpandedEnvTargets(cls, ectx, ectx.effEnv["APPDATA"], tildeHomes, nil)
-}
-
-func classifyStewardkitHarnessInstallUser(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
-	if ectx.skipTargets {
-		return stewardkitClassification{}
-	}
+func classifyStewardkitHarnessInstallUser(parsed parsedStewardkitCmd, opts GuardOptions) stewardkitClassification {
 	var cls stewardkitClassification
-	cls.useCwdForCond = true
+	tildeHome := resolveFirstTildeHome(opts)
+	baseHome := strings.TrimSpace(parsed.homeFlag)
+	if baseHome != "" {
+		if expanded, err := expandGuardUserPath(baseHome, tildeHome); err == nil {
+			baseHome = expanded
+		}
+	} else {
+		baseHome = tildeHome
+	}
 	if settings := strings.TrimSpace(parsed.settingsFlag); settings != "" {
-		appendUserHarnessSettingsTargets(&cls, ectx, settings)
+		if hasTildePrefix(settings) {
+			if baseHome != "" {
+				if expanded, err := expandGuardUserPath(settings, baseHome); err == nil {
+					cls.addConditionalTarget(expanded)
+				}
+			}
+			cls.addConditionalTarget(settings)
+		} else if fsutil.IsAnchoredPath(settings) || baseHome == "" {
+			cls.addConditionalTarget(settings)
+		} else {
+			cls.addConditionalTarget(fsutil.JoinPreservingRaw(baseHome, settings))
+		}
 		return cls
 	}
 	harnessID := strings.ToLower(strings.TrimSpace(parsed.harnessFlag))
 	if harnessID == "" {
 		harnessID = "claude"
 	}
-	if harnessID == "hermes" {
-		appendHermesHomeTargets(&cls, ectx, "config.yaml")
-	}
 	userRel := ""
 	if capEntry, ok := LookupHarnessHookCapability(harnessID); ok {
 		userRel = capEntry.UserPathRel
 	}
-	for _, h := range ectx.effHomes {
-		appendUserHarnessHomeTargets(&cls, ectx, h, userRel)
+	if baseHome != "" {
+		cls.addConditionalTarget(baseHome)
+		if userRel != "" {
+			cls.addConditionalTarget(fsutil.JoinPreservingRaw(baseHome, userRel))
+		}
 	}
-	appendUserHarnessAliasTargets(&cls, ectx, userRel)
 	return cls
 }
 
-func classifyStewardkitHooks(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
+func classifyStewardkitHooks(parsed parsedStewardkitCmd, _ *config.Config, opts GuardOptions) stewardkitClassification {
 	if len(parsed.positionals) < 2 {
 		return stewardkitClassification{}
 	}
@@ -3475,19 +2989,19 @@ func classifyStewardkitHooks(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx)
 		return stewardkitClassification{repoWriting: true, repoArg: stewardkitPositionalRepo(parsed, 2)}
 	case "allow-once":
 		var cls stewardkitClassification
-		appendExternalStateTargets(&cls, ectx, false)
+		cls.addConditionalTarget(parsed.homeFlag)
 		return cls
 	case "harness":
 		if len(parsed.positionals) < 3 || !strings.EqualFold(parsed.positionals[2], "install") {
 			return stewardkitClassification{}
 		}
 		if parsed.user {
-			return classifyStewardkitHarnessInstallUser(parsed, ectx)
+			return classifyStewardkitHarnessInstallUser(parsed, opts)
 		}
 		cls := stewardkitClassification{repoWriting: true, repoArg: stewardkitPositionalRepo(parsed, 3)}
-		if settings := strings.TrimSpace(parsed.settingsFlag); settings != "" && !ectx.skipTargets {
+		if settings := strings.TrimSpace(parsed.settingsFlag); settings != "" {
 			if hasTildePrefix(settings) {
-				appendExpandedConditionalTarget(&cls, ectx, settings, ectx.tildeHomes())
+				cls.addConditionalTarget(settings)
 			} else {
 				// Non-~ relative --settings anchors to repoArg/resolvedRoot (matching resolveCustomHarnessTarget).
 				cls.writeTargets = append(cls.writeTargets, settings)
@@ -3513,11 +3027,10 @@ var (
 	}
 )
 
-func classifyStewardkitFindings(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
+func classifyStewardkitFindings(parsed parsedStewardkitCmd, cfg *config.Config, _ GuardOptions) stewardkitClassification {
 	if len(parsed.positionals) < 2 || !stewardkitMutatingFindingsActions[strings.ToLower(parsed.positionals[1])] {
 		return stewardkitClassification{}
 	}
-	cfg := ectx.cfg
 	target := "docs/findings.md"
 	if cfg != nil && strings.TrimSpace(cfg.Docs.Findings) != "" {
 		target = strings.TrimSpace(cfg.Docs.Findings)
@@ -3527,7 +3040,7 @@ func classifyStewardkitFindings(parsed parsedStewardkitCmd, ectx stewardkitEvalC
 	if cfg == nil || cfg.Mode == config.ModeProject || repoArg != "" {
 		cls = stewardkitClassification{repoWriting: true, writeTargets: []string{target}, repoArg: repoArg}
 	}
-	appendExternalStateTargets(&cls, ectx, false)
+	cls.addConditionalTarget(parsed.homeFlag)
 	return cls
 }
 
@@ -3542,7 +3055,7 @@ func resolveNitsTargetDir(parsed parsedStewardkitCmd, cfg *config.Config) string
 	return nitsTarget
 }
 
-func classifyStewardkitNits(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
+func classifyStewardkitNits(parsed parsedStewardkitCmd, cfg *config.Config, _ GuardOptions) stewardkitClassification {
 	if len(parsed.positionals) < 2 {
 		return stewardkitClassification{}
 	}
@@ -3558,7 +3071,6 @@ func classifyStewardkitNits(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx) 
 	if len(parsed.positionals) > repoIdx {
 		repoArg = parsed.positionals[repoIdx]
 	}
-	cfg := ectx.cfg
 	isProject := cfg == nil || cfg.Mode == config.ModeProject
 	nitsTarget := resolveNitsTargetDir(parsed, cfg)
 	cls := stewardkitClassification{mutatingGit: action == "sync-github", repoArg: repoArg}
@@ -3571,15 +3083,14 @@ func classifyStewardkitNits(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx) 
 			cls.useCwdForCond = true
 		}
 	}
-	appendExternalStateTargets(&cls, ectx, false)
+	cls.addConditionalTarget(parsed.homeFlag)
 	return cls
 }
 
-func classifyStewardkitCheckTests(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
+func classifyStewardkitCheckTests(parsed parsedStewardkitCmd, cfg *config.Config, _ GuardOptions) stewardkitClassification {
 	if !parsed.write {
 		return stewardkitClassification{}
 	}
-	cfg := ectx.cfg
 	target := strings.TrimSpace(parsed.testsDoc)
 	if target == "" && cfg != nil {
 		target = strings.TrimSpace(cfg.Docs.Tests)
@@ -3619,57 +3130,56 @@ func classifyStewardkitRepoWriteSubcmd(sub string, parsed parsedStewardkitCmd) s
 	return stewardkitClassification{repoWriting: true, repoArg: stewardkitPositionalRepo(parsed, 1)}
 }
 
-type stewardkitSubcmdClassifier func(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification
+type stewardkitSubcmdClassifier func(parsed parsedStewardkitCmd, cfg *config.Config, opts GuardOptions) stewardkitClassification
 
 var stewardkitSubcmdClassifiers = map[string]stewardkitSubcmdClassifier{
-	"checkpoint": func(parsedStewardkitCmd, stewardkitEvalCtx) stewardkitClassification {
+	"checkpoint": func(parsedStewardkitCmd, *config.Config, GuardOptions) stewardkitClassification {
 		return stewardkitClassification{mutatingGit: true}
 	},
-	"deliver": func(parsedStewardkitCmd, stewardkitEvalCtx) stewardkitClassification {
+	"deliver": func(parsedStewardkitCmd, *config.Config, GuardOptions) stewardkitClassification {
 		return stewardkitClassification{mutatingGit: true}
 	},
-	"branch": func(parsed parsedStewardkitCmd, _ stewardkitEvalCtx) stewardkitClassification {
+	"branch": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 		if len(parsed.positionals) >= 2 && strings.EqualFold(parsed.positionals[1], "start") {
 			return stewardkitClassification{mutatingGit: true}
 		}
 		return stewardkitClassification{}
 	},
 	"check-tests": classifyStewardkitCheckTests,
-	"scaffold-ci": func(parsed parsedStewardkitCmd, _ stewardkitEvalCtx) stewardkitClassification {
+	"scaffold-ci": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 		return classifyStewardkitScaffoldCI(parsed)
 	},
-	"sweep-prep": func(parsed parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
+	"sweep-prep": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 		var cls stewardkitClassification
-		appendExpandedConditionalTarget(&cls, ectx, parsed.outFlag, ectx.tildeHomes())
-		appendExternalStateTargets(&cls, ectx, false)
+		cls.addConditionalTarget(parsed.outFlag)
+		cls.addConditionalTarget(parsed.homeFlag)
 		return cls
 	},
-	"sweep-stamp": func(_ parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
+	"sweep-stamp": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 		var cls stewardkitClassification
-		appendExternalStateTargets(&cls, ectx, false)
+		cls.addConditionalTarget(parsed.homeFlag)
 		return cls
 	},
-	"simplify-proof": func(_ parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
+	"simplify-proof": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 		var cls stewardkitClassification
-		appendExternalStateTargets(&cls, ectx, false)
+		cls.addConditionalTarget(parsed.homeFlag)
 		return cls
 	},
-	"install-global": func(_ parsedStewardkitCmd, ectx stewardkitEvalCtx) stewardkitClassification {
+	"install-global": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 		var cls stewardkitClassification
-		appendExternalStateTargets(&cls, ectx, false)
-		appendHermesHomeTargets(&cls, ectx, "skills")
+		cls.addConditionalTarget(parsed.homeFlag)
 		return cls
 	},
-	"sync": func(parsed parsedStewardkitCmd, _ stewardkitEvalCtx) stewardkitClassification {
+	"sync": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 		return classifyStewardkitRepoWriteSubcmd("sync", parsed)
 	},
-	"init": func(parsed parsedStewardkitCmd, _ stewardkitEvalCtx) stewardkitClassification {
+	"init": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 		return classifyStewardkitRepoWriteSubcmd("init", parsed)
 	},
-	"uninstall-repo": func(parsed parsedStewardkitCmd, _ stewardkitEvalCtx) stewardkitClassification {
+	"uninstall-repo": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 		return classifyStewardkitRepoWriteSubcmd("uninstall-repo", parsed)
 	},
-	"cleanup": func(parsed parsedStewardkitCmd, _ stewardkitEvalCtx) stewardkitClassification {
+	"cleanup": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 		return classifyStewardkitRepoWriteSubcmd("cleanup", parsed)
 	},
 	"skills":   classifyStewardkitSkills,
@@ -3692,14 +3202,7 @@ func stewardkitSupportsDryRun(positionals []string) bool {
 	return false
 }
 
-func classifyStewardkitCommand(
-	sc parsedShellCmd,
-	cfg *config.Config,
-	opts GuardOptions,
-	observed map[string][]string,
-	budget *guardPathBudget,
-	skipTargets bool,
-) stewardkitClassification {
+func classifyStewardkitCommand(sc parsedShellCmd, cfg *config.Config, opts GuardOptions) stewardkitClassification {
 	parsed := parseStewardkitCommand(sc.rawArgs)
 	if parsed.help || len(parsed.positionals) == 0 {
 		return stewardkitClassification{}
@@ -3711,17 +3214,7 @@ func classifyStewardkitCommand(
 	if fn == nil {
 		return stewardkitClassification{}
 	}
-	if skipTargets {
-		cls := fn(parsed, stewardkitEvalCtx{cfg: cfg, skipTargets: true})
-		return stewardkitClassification{mutatingGit: cls.mutatingGit, repoWriting: cls.repoWriting}
-	}
-	ectx, ok := buildStewardkitEvalCtx(parsed, cfg, opts, observed, budget)
-	if !ok {
-		return stewardkitClassification{limitExceeded: true}
-	}
-	cls := fn(parsed, ectx)
-	cls.tildeHomes = ectx.tildeHomes()
-	return cls
+	return fn(parsed, cfg, opts)
 }
 
 func unwrapStewardkitTestCmds(args []string, depth int, st *shellParseState) {
@@ -3736,15 +3229,20 @@ func unwrapStewardkitTestCmds(args []string, depth int, st *shellParseState) {
 	if sub != "simplify-proof" && sub != "sweep-prep" {
 		return
 	}
+	if st.inTestCmd {
+		st.markTruncated("nested --test-cmd unwrapping is not supported")
+		return
+	}
 	repoArg := strings.TrimSpace(parsed.repoFlag)
 	if repoArg == "" && len(parsed.positionals) > 1 {
 		repoArg = strings.TrimSpace(parsed.positionals[1])
 	}
-	prevLen := len(st.testCmdRepoArgs)
-	if prevLen == 0 || repoArg != "" {
-		st.testCmdRepoArgs = append(st.testCmdRepoArgs, repoArg)
-	}
-	defer func() { st.testCmdRepoArgs = st.testCmdRepoArgs[:prevLen] }()
+	st.inTestCmd = true
+	st.testCmdRepoArg = repoArg
+	defer func() {
+		st.inTestCmd = false
+		st.testCmdRepoArg = ""
+	}()
 	for _, rawCmd := range parsed.testCmds {
 		if st.truncated {
 			return
@@ -3910,88 +3408,6 @@ func targetHitsGitControlRoots(resolvedTarget, rawTarget, baseDir, resolvedRoot,
 	return false
 }
 
-type guardPathResolveKey struct {
-	base string
-	arg  string
-	home string
-}
-
-type guardResolvedTarget struct {
-	rel            string
-	inside         bool
-	unresolvable   bool
-	dotGit         bool
-	redactedTarget string
-}
-
-type classifyJoinKey struct {
-	base string
-	rel  string
-}
-
-type guardPathBudget struct {
-	resolvedCount     int
-	resolvedBytes     int
-	classifyCount     int
-	classifyBytes     int
-	baseCache         map[guardPathResolveKey]string
-	workDirCache      map[string]string
-	targetCache       map[guardPathResolveKey]guardResolvedTarget
-	classifyJoinCache map[classifyJoinKey]string
-	seenInside        map[string]struct{}
-	seenUnres         map[string]struct{}
-}
-
-func newGuardPathBudget() *guardPathBudget {
-	return &guardPathBudget{
-		baseCache:         make(map[guardPathResolveKey]string),
-		workDirCache:      make(map[string]string),
-		targetCache:       make(map[guardPathResolveKey]guardResolvedTarget),
-		classifyJoinCache: make(map[classifyJoinKey]string),
-		seenInside:        make(map[string]struct{}),
-		seenUnres:         make(map[string]struct{}),
-	}
-}
-
-func appendDedupBudgetSet(seen *map[string]struct{}, dst []string, val string) []string {
-	if *seen == nil {
-		*seen = make(map[string]struct{}, 8)
-	}
-	if _, dup := (*seen)[val]; dup {
-		return dst
-	}
-	(*seen)[val] = struct{}{}
-	return append(dst, val)
-}
-
-func (b *guardPathBudget) charge(delta int) bool {
-	if b == nil {
-		return true
-	}
-	if b.resolvedCount >= maxGuardResolvedPaths || !chargeResolvedPathBytes(&b.resolvedBytes, delta) {
-		return false
-	}
-	b.resolvedCount++
-	return true
-}
-
-func (b *guardPathBudget) joinCached(base, rel string) (string, bool) {
-	if b == nil {
-		return fsutil.JoinPreservingRaw(base, rel), true
-	}
-	key := classifyJoinKey{base: base, rel: rel}
-	if cached, ok := b.classifyJoinCache[key]; ok {
-		return cached, true
-	}
-	if b.classifyCount >= maxGuardResolvedPaths || !chargeResolvedPathBytes(&b.classifyBytes, len(base)+1+len(rel)) {
-		return "", false
-	}
-	b.classifyCount++
-	joined := fsutil.JoinPreservingRaw(base, rel)
-	b.classifyJoinCache[key] = joined
-	return joined, true
-}
-
 func expandStewardkitRepoCandidate(effectiveCwd, trimmed, tildeHome, platform string) (expanded, candidate string) {
 	expanded, expErr := expandGuardUserPath(trimmed, tildeHome)
 	if expErr != nil {
@@ -4008,34 +3424,13 @@ func expandStewardkitRepoCandidate(effectiveCwd, trimmed, tildeHome, platform st
 	return expanded, candidate
 }
 
-func guardPathChargeBytes(base, raw, tildeHome string) int {
-	trimmed := strings.TrimSpace(raw)
-	if (trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`)) && tildeHome != "" {
-		n := len(tildeHome) + len(raw)
-		if !filepath.IsAbs(tildeHome) && !fsutil.IsAnchoredPath(tildeHome) {
-			n += len(base) + 1
-		}
-		return n
-	}
-	return len(base) + 1 + len(raw)
-}
-
-func (b *guardPathBudget) resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, repoArg, tildeHome, platform string) (string, bool) {
+func resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, repoArg, tildeHome, platform string) string {
 	trimmed := strings.TrimSpace(repoArg)
 	if trimmed == "" {
 		if resolvedRoot != "" {
-			return resolvedRoot, false
+			return resolvedRoot
 		}
-		return effectiveCwd, false
-	}
-	key := guardPathResolveKey{base: effectiveCwd, arg: trimmed, home: tildeHome}
-	if b != nil {
-		if cached, ok := b.baseCache[key]; ok {
-			return cached, false
-		}
-	}
-	if !b.charge(guardPathChargeBytes(effectiveCwd, trimmed, tildeHome)) {
-		return "", true
+		return effectiveCwd
 	}
 	expanded, candidate := expandStewardkitRepoCandidate(effectiveCwd, trimmed, tildeHome, platform)
 	res := candidate
@@ -4051,59 +3446,7 @@ func (b *guardPathBudget) resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, r
 			res = resolvedRoot
 		}
 	}
-	if b != nil {
-		b.baseCache[key] = res
-	}
-	return res, false
-}
-
-func (b *guardPathBudget) resolveTestCmdHopBaseDirs(
-	resolvedRoot string,
-	curDirs []string,
-	repoArg string,
-	opts GuardOptions,
-	observed map[string][]string,
-) ([]string, bool) {
-	hopHomes := []string{""}
-	if hasTildePrefix(repoArg) {
-		if homes := resolveCommandTildeHomes(opts, observed); len(homes) > 0 {
-			hopHomes = homes
-		}
-	}
-	var nextDirs []string
-	for _, cur := range curDirs {
-		for _, hopHome := range hopHomes {
-			next, exceeded := b.resolveStewardkitBaseDir(resolvedRoot, cur, repoArg, hopHome, opts.Platform)
-			if exceeded {
-				return nil, true
-			}
-			if slices.Contains(nextDirs, next) {
-				continue
-			}
-			nextDirs = append(nextDirs, next)
-			if len(nextDirs) > maxTestCmdResolvedBaseDirs {
-				return nil, true
-			}
-		}
-	}
-	return nextDirs, false
-}
-
-func (b *guardPathBudget) resolveTestCmdBaseDirs(
-	resolvedRoot, effectiveCwd string,
-	hops []string,
-	opts GuardOptions,
-	observed map[string][]string,
-) ([]string, bool) {
-	curDirs := []string{effectiveCwd}
-	for _, repoArg := range hops {
-		var exceeded bool
-		curDirs, exceeded = b.resolveTestCmdHopBaseDirs(resolvedRoot, curDirs, repoArg, opts, observed)
-		if exceeded {
-			return nil, true
-		}
-	}
-	return curDirs, false
+	return res
 }
 
 func isSubagentsActive(cfg *config.Config, opts GuardOptions) bool {
@@ -4155,14 +3498,13 @@ func extractRepoSpecialistDomain(relPath string, cfg *config.Config, caseInsensi
 type gitAddResolveKey struct {
 	base string
 	path string
-	home string
 }
 
 func checkSingleGitAddPath(
 	rawPath, gitBase, resolvedRoot, tildeHome, platform string,
 	matcher *gitutil.BlockedGlobMatcher,
 	seen map[gitAddResolveKey]bool,
-	budget *guardPathBudget,
+	resolvedCount, resolvedBytes *int,
 ) (blockedPath string, limitExceeded bool) {
 	if rawPath == "" {
 		return "", false
@@ -4170,11 +3512,11 @@ func checkSingleGitAddPath(
 	if strings.ContainsRune(rawPath, 0) {
 		return prescreens.RedactSecretsInText(rawPath), false
 	}
-	key := gitAddResolveKey{base: gitBase, path: rawPath, home: tildeHome}
+	key := gitAddResolveKey{base: gitBase, path: rawPath}
 	if seen[key] {
 		return "", false
 	}
-	if !budget.charge(guardPathChargeBytes(gitBase, rawPath, tildeHome)) {
+	if !chargeResolvedPath(resolvedCount, resolvedBytes, len(gitBase)+1+len(rawPath)) {
 		return "", true
 	}
 	seen[key] = true
@@ -4192,19 +3534,33 @@ func checkSingleGitAddPath(
 	return "", false
 }
 
-func collectBlockedGitAddPathsForBase(
-	workDirs, addPaths []string,
-	resolvedRoot, startBase, tildeHome, platform string,
+func collectBlockedGitAddPaths(
+	sc parsedShellCmd,
+	resolvedRoot, effectiveCwd, tildeHome string,
+	opts GuardOptions,
 	matcher *gitutil.BlockedGlobMatcher,
 	seen map[gitAddResolveKey]bool,
-	budget *guardPathBudget,
+	resolvedCount, resolvedBytes *int,
 ) (blocked []string, limitExceeded bool) {
-	gitBase, baseExceeded := resolveGitAddBaseDir(resolvedRoot, startBase, workDirs, tildeHome, platform, budget)
+	addPaths := extractGitAddPaths(sc.gitSub, sc.gitArgs)
+	if len(addPaths) == 0 {
+		return nil, false
+	}
+	base := effectiveCwd
+	if sc.inTestCmd {
+		if repoArg := strings.TrimSpace(sc.testCmdRepoArg); repoArg != "" {
+			if !chargeResolvedPath(resolvedCount, resolvedBytes, len(effectiveCwd)+1+len(repoArg)) {
+				return nil, true
+			}
+		}
+		base = resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, sc.testCmdRepoArg, tildeHome, opts.Platform)
+	}
+	gitBase, baseExceeded := resolveGitAddBaseDir(resolvedRoot, base, sc.gitWorkDirs, tildeHome, opts.Platform, resolvedBytes)
 	if baseExceeded {
 		return nil, true
 	}
 	for _, rawPath := range addPaths {
-		blockedPath, exceeded := checkSingleGitAddPath(rawPath, gitBase, resolvedRoot, tildeHome, platform, matcher, seen, budget)
+		blockedPath, exceeded := checkSingleGitAddPath(rawPath, gitBase, resolvedRoot, tildeHome, opts.Platform, matcher, seen, resolvedCount, resolvedBytes)
 		if exceeded {
 			return blocked, true
 		}
@@ -4215,53 +3571,13 @@ func collectBlockedGitAddPathsForBase(
 	return blocked, false
 }
 
-func collectBlockedGitAddPaths(
-	sc parsedShellCmd,
-	resolvedRoot, effectiveCwd string,
-	opts GuardOptions,
-	observed map[string][]string,
-	matcher *gitutil.BlockedGlobMatcher,
-	seen map[gitAddResolveKey]bool,
-	budget *guardPathBudget,
-) (blocked []string, limitExceeded bool) {
-	addPaths := extractGitAddPaths(sc.gitSub, sc.gitArgs)
-	if len(addPaths) == 0 {
-		return nil, false
-	}
-	startBases := []string{effectiveCwd}
-	if len(sc.testCmdRepoArgs) > 0 {
-		var exceeded bool
-		startBases, exceeded = budget.resolveTestCmdBaseDirs(resolvedRoot, effectiveCwd, sc.testCmdRepoArgs, opts, observed)
-		if exceeded {
-			return nil, true
-		}
-	}
-	tildeHomes := []string{""}
-	if sliceHasTildePrefix(sc.gitWorkDirs) || sliceHasTildePrefix(addPaths) {
-		if homes := resolveCommandTildeHomes(opts, observed); len(homes) > 0 {
-			tildeHomes = homes
-		}
-	}
-	for _, startBase := range startBases {
-		for _, tildeHome := range tildeHomes {
-			hits, exceeded := collectBlockedGitAddPathsForBase(sc.gitWorkDirs, addPaths, resolvedRoot, startBase, tildeHome, opts.Platform, matcher, seen, budget)
-			blocked = append(blocked, hits...)
-			if exceeded {
-				return blocked, true
-			}
-		}
-	}
-	return blocked, false
-}
-
 func checkPreToolUseBlockedStagedGlobs(
 	shellCmds []parsedShellCmd,
-	observedPathEnv map[string][]string,
-	resolvedRoot, effectiveCwd string,
+	resolvedRoot, effectiveCwd, tildeHome string,
 	cfg *config.Config,
 	event string,
 	opts GuardOptions,
-	budget *guardPathBudget,
+	resolvedCount, resolvedBytes *int,
 ) *GuardDecision {
 	if len(cfg.Git.BlockedStagedGlobs) == 0 {
 		return nil
@@ -4272,7 +3588,7 @@ func checkPreToolUseBlockedStagedGlobs(
 		if sc.bin != "git" || !isGitAddSubcommand(sc.gitSub) {
 			continue
 		}
-		blocked, exceeded := collectBlockedGitAddPaths(sc, resolvedRoot, effectiveCwd, opts, observedPathEnv, matcher, seen, budget)
+		blocked, exceeded := collectBlockedGitAddPaths(sc, resolvedRoot, effectiveCwd, tildeHome, opts, matcher, seen, resolvedCount, resolvedBytes)
 		if len(blocked) > 0 {
 			slices.Sort(blocked)
 			return denyGuardDecision(
@@ -4296,12 +3612,11 @@ func checkPreToolUseBlockedStagedGlobs(
 
 func checkPreToolUseShellHardBans(
 	shellCmds []parsedShellCmd,
-	observedPathEnv map[string][]string,
-	resolvedRoot, effectiveCwd string,
+	resolvedRoot, effectiveCwd, tildeHome string,
 	cfg *config.Config,
 	event string,
 	opts GuardOptions,
-	budget *guardPathBudget,
+	resolvedCount, resolvedBytes *int,
 ) *GuardDecision {
 	// Rule 1 (force_push — ALL sessions): block any force-push command.
 	for _, sc := range shellCmds {
@@ -4329,7 +3644,7 @@ func checkPreToolUseShellHardBans(
 	}
 
 	// Rule 3 (blocked_staged_globs — ALL sessions): block `git add` on blocked globs.
-	return checkPreToolUseBlockedStagedGlobs(shellCmds, observedPathEnv, resolvedRoot, effectiveCwd, cfg, event, opts, budget)
+	return checkPreToolUseBlockedStagedGlobs(shellCmds, resolvedRoot, effectiveCwd, tildeHome, cfg, event, opts, resolvedCount, resolvedBytes)
 }
 
 func checkPreToolUseFreeze(
@@ -4422,136 +3737,81 @@ func collectRequiredAllowOnceActions(
 func resolveSinglePreToolUseTarget(
 	rawTarget, resolvedRoot, effectiveCwd, tildeHome, platform string,
 	gitRoots guardGitControlRoots,
-) guardResolvedTarget {
+) (rel string, inside, unresolvable, dotGit bool) {
 	resolvedTarget, rel, inside, unresolvable := resolveTargetNormalizedPath(resolvedRoot, effectiveCwd, rawTarget, tildeHome, platform)
-	dotGit := inside && !unresolvable && isDotGitRelPath(rel)
+	dotGit = inside && !unresolvable && isDotGitRelPath(rel)
 	if !dotGit && !unresolvable {
 		dotGit = targetHitsGitControlRoots(resolvedTarget, rawTarget, effectiveCwd, resolvedRoot, tildeHome, platform, gitRoots)
 	}
-	redacted := ""
-	if unresolvable {
-		redacted = prescreens.RedactSecretsInText(rawTarget)
-	}
-	return guardResolvedTarget{rel: rel, inside: inside, unresolvable: unresolvable, dotGit: dotGit, redactedTarget: redacted}
+	return rel, inside, unresolvable, dotGit
 }
 
 func resolvePreToolUseFileTargets(
 	targets []string,
 	resolvedRoot, effectiveCwd, tildeHome, platform string,
 	gitRoots guardGitControlRoots,
-	budget *guardPathBudget,
+	resolvedCount, resolvedBytes *int,
 ) (insideRepoPaths, unresolvableTargets []string, dotGitHit, limitExceeded bool) {
-	if budget == nil {
-		budget = newGuardPathBudget()
-	}
 	for _, rawTarget := range targets {
-		key := guardPathResolveKey{base: effectiveCwd, arg: rawTarget, home: tildeHome}
-		cached, ok := budget.targetCache[key]
-		if !ok {
-			if !budget.charge(guardPathChargeBytes(effectiveCwd, rawTarget, tildeHome)) {
-				limitExceeded = true
-				break
-			}
-			cached = resolveSinglePreToolUseTarget(rawTarget, resolvedRoot, effectiveCwd, tildeHome, platform, gitRoots)
-			budget.targetCache[key] = cached
+		if !chargeResolvedPath(resolvedCount, resolvedBytes, len(effectiveCwd)+1+len(rawTarget)) {
+			limitExceeded = true
+			break
 		}
-		if cached.dotGit {
+		rel, inside, unresolvable, dotGit := resolveSinglePreToolUseTarget(rawTarget, resolvedRoot, effectiveCwd, tildeHome, platform, gitRoots)
+		if dotGit {
 			dotGitHit = true
 		}
-		if cached.inside {
-			insideRepoPaths = appendDedupBudgetSet(&budget.seenInside, insideRepoPaths, cached.rel)
+		if inside {
+			insideRepoPaths = append(insideRepoPaths, rel)
 		}
-		if cached.unresolvable {
-			unresolvableTargets = appendDedupBudgetSet(&budget.seenUnres, unresolvableTargets, cached.redactedTarget)
+		if unresolvable {
+			unresolvableTargets = append(unresolvableTargets, prescreens.RedactSecretsInText(rawTarget))
 		}
 	}
 	return insideRepoPaths, unresolvableTargets, dotGitHit, limitExceeded
 }
 
-func resolveStewardkitTargetBatch(
-	targets []string,
-	resolvedRoot, baseDir, tildeHome, platform string,
-	gitRoots guardGitControlRoots,
-	budget *guardPathBudget,
-) (insidePaths, unresPaths []string, dotGitHit, limitExceeded bool) {
-	resolvedWrite, unresWrite, dg, writeLim := resolvePreToolUseFileTargets(targets, resolvedRoot, baseDir, tildeHome, platform, gitRoots, budget)
-	if dg {
-		return nil, unresWrite, true, writeLim
-	}
-	return resolvedWrite, unresWrite, false, writeLim
-}
-
-func resolveStewardkitBatchForSingleBase(
-	targets []string,
-	resolveBase bool,
-	repoArg, resolvedRoot, cmdCwd, tildeHome, platform string,
-	gitRoots guardGitControlRoots,
-	budget *guardPathBudget,
-) (insidePaths, unresPaths []string, dotGitHit, limitExceeded bool) {
-	baseDir := cmdCwd
-	if resolveBase {
-		var baseLim bool
-		baseDir, baseLim = budget.resolveStewardkitBaseDir(resolvedRoot, cmdCwd, repoArg, tildeHome, platform)
-		if baseLim {
-			return nil, nil, false, true
-		}
-	}
-	return resolveStewardkitTargetBatch(targets, resolvedRoot, baseDir, tildeHome, platform, gitRoots, budget)
-}
-
-func resolveStewardkitBatchWithBase(
-	targets []string,
-	useCwd bool,
-	sc parsedShellCmd,
-	repoArg, resolvedRoot string,
-	cmdCwds, tildeHomes []string,
-	platform string,
-	gitRoots guardGitControlRoots,
-	budget *guardPathBudget,
-) (insidePaths, unresPaths []string, dotGitHit, limitExceeded bool) {
-	if len(targets) == 0 {
-		return nil, nil, false, false
-	}
-	homes := []string{""}
-	if (hasTildePrefix(repoArg) || sliceHasTildePrefix(targets)) && len(tildeHomes) > 0 {
-		homes = tildeHomes
-	}
-	resolveBase := !useCwd && (repoArg != "" || len(sc.testCmdRepoArgs) == 0)
-	for _, cmdCwd := range cmdCwds {
-		for _, th := range homes {
-			inB, unB, dgB, limB := resolveStewardkitBatchForSingleBase(targets, resolveBase, repoArg, resolvedRoot, cmdCwd, th, platform, gitRoots, budget)
-			unresPaths = append(unresPaths, unB...)
-			if dgB || limB {
-				return nil, unresPaths, dgB, limB
-			}
-			insidePaths = append(insidePaths, inB...)
-		}
-	}
-	return insidePaths, unresPaths, false, false
-}
-
 func resolveStewardkitWriteTargets(
 	sc parsedShellCmd,
 	cls stewardkitClassification,
-	resolvedRoot string,
-	cmdCwds []string,
-	opts GuardOptions,
+	resolvedRoot, cmdCwd, tildeHome, platform string,
 	gitRoots guardGitControlRoots,
-	budget *guardPathBudget,
+	resolvedCount, resolvedBytes *int,
 ) (insidePaths, unresPaths []string, dotGitHit, limitExceeded bool) {
-	inW, unW, dgW, limW := resolveStewardkitBatchWithBase(
-		cls.writeTargets, false, sc, cls.repoArg, resolvedRoot, cmdCwds, cls.tildeHomes, opts.Platform, gitRoots, budget,
-	)
-	if dgW || limW {
-		return nil, unW, dgW, limW
+	runBatch := func(targets []string, useCwd bool) bool {
+		if len(targets) == 0 {
+			return false
+		}
+		baseDir := cmdCwd
+		if !useCwd && (cls.repoArg != "" || !sc.inTestCmd) {
+			if repoArg := strings.TrimSpace(cls.repoArg); repoArg != "" {
+				if !chargeResolvedPath(resolvedCount, resolvedBytes, len(cmdCwd)+1+len(repoArg)) {
+					limitExceeded = true
+					return true
+				}
+			}
+			baseDir = resolveStewardkitBaseDir(resolvedRoot, cmdCwd, cls.repoArg, tildeHome, platform)
+		}
+		inB, unB, dgB, limB := resolvePreToolUseFileTargets(targets, resolvedRoot, baseDir, tildeHome, platform, gitRoots, resolvedCount, resolvedBytes)
+		unresPaths = append(unresPaths, unB...)
+		if dgB {
+			dotGitHit = true
+			return true
+		}
+		if limB {
+			limitExceeded = true
+			return true
+		}
+		insidePaths = append(insidePaths, inB...)
+		return false
 	}
-	inC, unC, dgC, limC := resolveStewardkitBatchWithBase(
-		cls.conditionalTargets, cls.useCwdForCond, sc, cls.repoArg, resolvedRoot, cmdCwds, cls.tildeHomes, opts.Platform, gitRoots, budget,
-	)
-	if dgC {
-		return nil, append(unW, unC...), true, limC
+	if runBatch(cls.writeTargets, false) {
+		return nil, unresPaths, dotGitHit, limitExceeded
 	}
-	return append(inW, inC...), append(unW, unC...), false, limC
+	if runBatch(cls.conditionalTargets, cls.useCwdForCond) {
+		return nil, unresPaths, dotGitHit, limitExceeded
+	}
+	return insidePaths, unresPaths, false, false
 }
 
 func evaluatePreToolUse(
@@ -4577,7 +3837,8 @@ func evaluatePreToolUse(
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
 
-	budget := newGuardPathBudget()
+	tildeHome := resolveFirstTildeHome(opts)
+	resolvedCount, resolvedBytes := 0, 0
 	var insideRepoPaths []string
 	var unresolvableTargets []string
 	var targetLimitExceeded bool
@@ -4604,10 +3865,11 @@ func evaluatePreToolUse(
 			writeTargets,
 			resolvedRoot,
 			effectiveCwd,
-			resolveFirstTildeHome(opts),
+			tildeHome,
 			opts.Platform,
 			gitRoots,
-			budget,
+			&resolvedCount,
+			&resolvedBytes,
 		)
 		if !nonGitGlobal && resolvedRoot != "" {
 			targetLimitExceeded = patchLim || resolveLim
@@ -4630,7 +3892,7 @@ func evaluatePreToolUse(
 		}
 	}
 
-	if dec := checkPreToolUseShellHardBans(parsedShell.cmds, parsedShell.observedPathEnv, resolvedRoot, effectiveCwd, cfg, event, opts, budget); dec != nil {
+	if dec := checkPreToolUseShellHardBans(parsedShell.cmds, resolvedRoot, effectiveCwd, tildeHome, cfg, event, opts, &resolvedCount, &resolvedBytes); dec != nil {
 		return dec, nil
 	}
 
@@ -4648,18 +3910,18 @@ func evaluatePreToolUse(
 			}
 		}
 		if sc.bin == "stewardkit" {
-			cmdCwds := []string{effectiveCwd}
-			if len(sc.testCmdRepoArgs) > 0 && !targetLimitExceeded {
-				var testLim bool
-				cmdCwds, testLim = budget.resolveTestCmdBaseDirs(resolvedRoot, effectiveCwd, sc.testCmdRepoArgs, opts, parsedShell.observedPathEnv)
-				if testLim {
-					targetLimitExceeded = true
+			cmdCwd := effectiveCwd
+			if sc.inTestCmd && !targetLimitExceeded {
+				if repoArg := strings.TrimSpace(sc.testCmdRepoArg); repoArg != "" {
+					if !chargeResolvedPath(&resolvedCount, &resolvedBytes, len(effectiveCwd)+1+len(repoArg)) {
+						targetLimitExceeded = true
+					}
+				}
+				if !targetLimitExceeded {
+					cmdCwd = resolveStewardkitBaseDir(resolvedRoot, effectiveCwd, sc.testCmdRepoArg, tildeHome, opts.Platform)
 				}
 			}
-			cls := classifyStewardkitCommand(sc, cfg, opts, parsedShell.observedPathEnv, budget, targetLimitExceeded)
-			if cls.limitExceeded {
-				targetLimitExceeded = true
-			}
+			cls := classifyStewardkitCommand(sc, cfg, opts)
 			if cls.mutatingGit {
 				hasMutatingGit = true
 			}
@@ -4670,7 +3932,9 @@ func evaluatePreToolUse(
 				hasPathSensitiveCmd = true
 			}
 			if (len(cls.writeTargets) > 0 || len(cls.conditionalTargets) > 0) && !targetLimitExceeded {
-				swInside, swUnres, dotGit, swLim := resolveStewardkitWriteTargets(sc, cls, resolvedRoot, cmdCwds, opts, gitRoots, budget)
+				swInside, swUnres, dotGit, swLim := resolveStewardkitWriteTargets(
+					sc, cls, resolvedRoot, cmdCwd, tildeHome, opts.Platform, gitRoots, &resolvedCount, &resolvedBytes,
+				)
 				if dotGit {
 					return denyGuardDecision(cfg.Mode, event, "git_hook_bypass", "modifying .git/ files via stewardkit write command is forbidden"), nil
 				}
