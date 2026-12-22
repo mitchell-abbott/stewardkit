@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/wave2a-python-prescreens-purge` | Dec 21, 2026, 11:57 PM CST | Round 3 closed-class fixes implemented | Round 3 Pre-Commit Fix-Verification Triage & fresh frozen re-review with --ack-non-convergence |
+| `refactor/wave2a-python-prescreens-purge` | Dec 21, 2026, 11:57 PM CST | Completed (Dec 22, 2026, 12:38 AM CST) | Wave 2A complete (net -6,075 lines): purged D-A1..D-A5 false-path bloat across internal/testparsers and internal/prescreens with zero new dependencies, unified Python doc-reader scanning under DocReaderModeLexer, and verified O(N) bounds across all scanners. Round 3 frozen quad review clean (0/0/0/0). |
 
 ## Active Branch Steps & Kept Findings
 
@@ -23,22 +23,14 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R6-2` | Dropped | Bar #3 (Medium) | Dropped | internal/hooks/guard.go — added bounded unwrapGitEmbeddedCommands unwrapping static inline commands in git rebase -x/--exec, git submodule foreach, git bisect run, and inline git -c alias.<name>=... <name> under recursion/byte/AST limits and hasChdir. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `PRE130C-R7-1` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — extracted shared emitGitUseShellArgv (handling whitespace, shell metacharacters, and {} braces) across both unwrapGitSubmoduleForeach and unwrapGitBisectRun. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `PRE130C-R7-2` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — replaced inline git -c alias.* unwrapping with strict fail-closed shell_parse_limit (before allow-once) across all inline alias channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*), eliminating custom alias splitting and chained-alias bypasses. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
-| `W2A-R1-1` | Keep | Bar #1 / Bar #3 (Low) | Fixed | internal/testparsers/python.go, doc_readers.go — classified RHS once before iterating targets in with ... as and unpaired tuple bindings to eliminate O(targets * \|RHS\|) DoS. |
-| `W2A-R1-2` | Keep | Bar #1 / Bar #3 (Medium) | Fixed | internal/testparsers/python.go — replaced per-test maps.Clone(modTemp/modDoc) in pyScanDocReaders with an O(writes) undo journal eliminating O(T * M) quadratic blowup. |
-| `W2A-R1-3` | Keep | Bar #1 / Bar #2 (Low) | Fixed | internal/prescreens/perf.go — carried bracket depth and trailing backslash continuations across lines in scanPyIndentPerfFindings so multi-line async def/for/def headers track scope accurately. |
-| `W2A-R1-4` | Keep | Bar #4 / Bar #6 (Low) | Fixed | docs/tests.md, docs/configuration.md — updated stale Python doc-reader descriptions to unified lexer-backed file-I/O scanning. |
-| `W2A-R1-5` | Keep | Tier 2 Simplification (Low) | Fixed | internal/testparsers/doc_readers.go — removed dead step < 0 reverse-scan branch and unused end/step params from scanTopLevelSemicolon. |
-| `W2A-R1-6` | Keep | Tier 2 Simplification (Low) | Fixed | internal/testparsers/doc_readers.go — collapsed findAll{PHP,Perl,PowerShell,SQL}ReadAPIs directly into first-match find*ReadAPI helpers. |
-| `W2A-R1-7` | Keep | Tier 2 Simplification (Low) | Fixed | internal/prescreens/comments.go, internal/testparsers/python.go — hoisted COBOL fixed-format check before loop dropping dead atLineStart, and split pyParseAndDiscover losslessly. |
 | `W2A-R1-D1` | Dropped | — | Dropped | Security SEC-2A-2 — Dropped: Duplicate of W2A-R1-2 (PERF-R1-1). (Dec 21, 2026, 11:57 PM CST) |
 | `W2A-R1-D2` | Dropped | — | Dropped | Code Review coverage.md note — Dropped: Out-of-bar — expected consequence of owner-approved Wave 2A D-A1/D-A3 purge unifying Python onto statement-level DocReaderModeLexer. (Dec 21, 2026, 11:57 PM CST) |
-| `W2A-R2-1` | Keep | Bar #1 / Bar #2 (Medium) | Fixed | internal/prescreens/perf.go — included tripleQuote != 0 in wasCont and pending-header continuation checks and stripped trailing backslash continuations in scanPyIndentPerfFindings (owner-approved Round 3 closed-class fix). |
-| `W2A-R2-2` | Keep | Bar #1 / Bar #2 (Medium) | Fixed | internal/prescreens/perf.go — skipped Python walrus := operator in findDepthZeroColon so while/if/elif headers push scope cleanly (owner-approved Round 3 closed-class fix). |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `refactor/wave2a-python-prescreens-purge` | Dec 21, 2026, 11:57 PM CST | Dec 22, 2026, 12:38 AM CST | — | Wave 2A complete (net -6,075 lines): purged D-A1..D-A5 false-path bloat across internal/testparsers and internal/prescreens with zero new dependencies, unified Python doc-reader scanning under DocReaderModeLexer, and verified O(N) bounds across all scanners. Round 3 frozen quad review clean (0/0/0/0). |
 | `refactor/wave1b-skills-validate-purge` | Dec 21, 2026, 10:37 PM CST | Dec 21, 2026, 11:05 PM CST | — | Wave 1B complete (net -5,027 lines): purged Category A1-A4 false-path bloat from internal/skills/validate.go, deleted redundant promotion frontmatter re-parser, and consolidated all internal/skills YAML parsers onto go.yaml.in/yaml/v4 (zero alias expansion, zero new deps). Round 3 frozen quad review clean (0/0/0/0). |
 | `refactor/wave1a-hooks-and-existing-deps` | Dec 21, 2026, 9:34 PM CST | Dec 21, 2026, 9:57 PM CST | — | Wave 1A Round 3 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Triage 0 kept/0 follow-ups/0 nits); deleted ~2,900 net lines across guard.go Category A1-A7 and consolidated helm.go/bats.go/go_lang.go/checkbar.go onto existing yaml/v4, LangBats, and go/parser. |
 | `chore/sync-stewardkit-v130` | — | Dec 21, 2026, 7:35 PM CST | — | Round 1 DOUBLE-CLEAN (Code Review 0, Security Audit 0/0/0/0, Final Triage 0 kept/0 follow-ups/0 nits); backfilled v1.3.0 [stewardkit.bar] defaults in .stewardkit.toml and synced specialist rules_hash preserving generated_at verbatim. |
