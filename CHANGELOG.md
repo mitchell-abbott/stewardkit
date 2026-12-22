@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-22
+
 ### Added
 
 - **Code-First Test-Stub Splicing, CI Drift/Pinning, Expanded Cleanup, & Simplify Proof (`check-tests`, `scaffold-ci`, `doctor`, `cleanup`, `simplify-proof`, `hooks guard`):** Added atomic Project Mode `docs.tests` stub splicing and stale-entry pruning (`stewardkit check-tests --scaffold --write [--prune-extra] [--dry-run]`, `internal/testparity/scaffold_write.go`), read-only CI workflow drift checking and explicit release-tag pinning (`stewardkit scaffold-ci --check` and `--pin-version <vX.Y.Z|current>`, plus optional `doctor` `scaffold_ci_drift` advisory), expanded `stewardkit cleanup` repo-root (`coverage.out`, `cover.out`, `.stewardkit-handoff-*`) and `--scratch` (`sweep_*.md`, `precommit_*.md`, `brief_*.md`, `triage_*.md`, `pr-body-*.md`, `coverage.out`, `cover.out`, `.stewardkit-handoff-*`) allowlists, the 23rd CLI subcommand **`stewardkit simplify-proof`** (`--save-baseline-tests`, `--verify-post-tests`, `--status`, `--clear`, `--test-cmd`, `--timeout`, `--home`, `--json`) for shell-free identical pre/post refactor test proof stored in zero-footprint external state, and `hooks guard` Hard Ban #1 / `active_freeze` coverage for repo-writing `check-tests --scaffold --write` and `scaffold-ci`.

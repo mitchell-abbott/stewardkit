@@ -3,7 +3,7 @@ name: stewardkit-tailored-triage
 description: "Repo-tailored Independent Triage & Fix-Verification Specialist for Go (strict profile)"
 tailored: true
 domain: triage
-stewardkit_version: "1.2.1"
+stewardkit_version: "1.3.0"
 stack_manifest_hash: "d86876205879e025b0e9faa0d69631efc9a827fe14ed90454867bab545cc46d0"
 rules_hash: "2cb009f333ac822a99d7bf9e8d18dfdd04862fea07c946597e1a34ad47b27439"
 generated_at: "2026-12-21T23:20:09Z"
