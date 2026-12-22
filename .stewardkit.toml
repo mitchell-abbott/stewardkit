@@ -30,6 +30,10 @@ no_test_figures_in_docs = true
 require_tests_doc_parity = true
 protected_files = ["docs/intent.md"]
 exempt_review_files = ["docs/findings.md", "docs/nits"]
+security_audit_mode = "auto"
+security_audit_paths = []
+performance_audit_mode = "auto"
+performance_audit_paths = []
 
 [stewardkit.docs]
 intent = "docs/intent.md"
