@@ -1472,7 +1472,7 @@ func TestCheckRepoSyncCheckTestsParityCheckDocReadersAndNitsHygiene(t *testing.T
 			t.Errorf("excluded findings_hygiene = %+v, want PASS excluded", fh)
 		}
 
-		// 6. C1: 3 consecutive rounds on the same file emit conditional non_convergence WARN right after findings_hygiene.
+		// 6. C1: 2+ consecutive rounds on the same file emit conditional non_convergence WARN right after findings_hygiene.
 		nonConvFindings := `# Findings & Sweep Log
 
 ## Current Branch Overview
@@ -1487,7 +1487,6 @@ func TestCheckRepoSyncCheckTestsParityCheckDocReadersAndNitsHygiene(t *testing.T
 | --- | --- | --- | --- | --- |
 | ` + "`R1-1`" + ` | Keep | Bug | Closed | Fix bug in ` + "`internal/hooks/guard.go:100`" + ` |
 | ` + "`DG-R2-1`" + ` | Keep | Security | Closed | Follow-on fix in ` + "`internal/hooks/guard.go:250`" + ` |
-| ` + "`S3-R3-1`" + ` | Keep | Performance | Closed | Third round hit on ` + "`internal/hooks/guard.go:400`" + ` |
 `
 		mustWriteFile(t, filepath.Join(repo, "docs", "findings.md"), nonConvFindings)
 		repNonConv, err := RunDoctor(context.Background(), repo, DoctorOptions{
@@ -1508,8 +1507,8 @@ func TestCheckRepoSyncCheckTestsParityCheckDocReadersAndNitsHygiene(t *testing.T
 			t.Fatalf("expected non_convergence immediately after findings_hygiene (fh=%d nc=%d), checks=%+v", fhIdx, ncIdx, repNonConv.Checks)
 		}
 		ncChk := repNonConv.Checks[ncIdx]
-		if ncChk.Status != checks.StatusWarn || !strings.Contains(ncChk.Detail, "internal/hooks/guard.go") {
-			t.Errorf("non_convergence check = %+v, want WARN mentioning internal/hooks/guard.go", ncChk)
+		if ncChk.Status != checks.StatusWarn || !strings.Contains(ncChk.Detail, "2+ consecutive rounds") || !strings.Contains(ncChk.Detail, "internal/hooks/guard.go (R1-R2)") {
+			t.Errorf("non_convergence check = %+v, want WARN mentioning 2+ consecutive rounds and internal/hooks/guard.go (R1-R2)", ncChk)
 		}
 
 		// 7. C1: Deleting a committed Dropped finding from main fails findings_hygiene via BaseRef = cfg.Git.DefaultBranch.

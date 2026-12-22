@@ -304,6 +304,7 @@ type SweepOptions struct {
 	PrevSHA               *string
 	AllowProtected        bool
 	AllowDirty            bool
+	AckNonConvergence     bool
 	GrepPatterns          []string
 	AutoRefs              *bool
 	IncludeSkills         *bool
@@ -1003,6 +1004,19 @@ func runFoldedBarGateChecksWithResolvedGit(
 	return []checks.CheckResult{protCheck, figCheck, specGenCheck, specFreshCheck, intentPropCheck}, nil
 }
 
+func resolveSweepNonConvergenceCheck(nc checks.CheckResult, ack bool) checks.CheckResult {
+	if nc.Status != checks.StatusWarn {
+		return nc
+	}
+	if ack {
+		nc.Detail += " (acknowledged via --ack-non-convergence)"
+		return nc
+	}
+	nc.Status = checks.StatusFail
+	nc.Detail += " (re-run with --ack-non-convergence only after owner check-in)"
+	return nc
+}
+
 func runPreSweepChecks(
 	ctx context.Context,
 	repoRoot string,
@@ -1012,6 +1026,7 @@ func runPreSweepChecks(
 	dirty bool,
 	dirtyFiles []string,
 	allowProtected bool,
+	ackNonConvergence bool,
 	homeDir string,
 	diskUsageFn doctor.DiskUsageFunc,
 	baselineMode bool,
@@ -1027,6 +1042,7 @@ func runPreSweepChecks(
 		dirtyFiles,
 		allowProtected,
 		false,
+		ackNonConvergence,
 		homeDir,
 		"",
 		diskUsageFn,
@@ -1046,6 +1062,7 @@ func runPreSweepChecksWithResolvedGit(
 	dirtyFiles []string,
 	allowProtected bool,
 	allowDirty bool,
+	ackNonConvergence bool,
 	homeDir string,
 	resolvedDiffBase string,
 	diskUsageFn doctor.DiskUsageFunc,
@@ -1117,7 +1134,7 @@ func runPreSweepChecksWithResolvedGit(
 	} else {
 		results = append(results, hygRep.Check)
 		if hygRep.NonConvergenceCheck != nil {
-			results = append(results, *hygRep.NonConvergenceCheck)
+			results = append(results, resolveSweepNonConvergenceCheck(*hygRep.NonConvergenceCheck, ackNonConvergence))
 		}
 	}
 
@@ -2521,6 +2538,7 @@ func runSweepPreChecksAndTests(
 			gitState.dirtyFiles,
 			opts.AllowProtected,
 			opts.AllowDirty,
+			opts.AckNonConvergence,
 			resolvedHome,
 			resolveSweepDiffBase(gitState),
 			opts.DiskUsageFn,

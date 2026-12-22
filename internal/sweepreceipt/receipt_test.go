@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +14,9 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
@@ -1775,6 +1778,382 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 		unbornHash, unbornZero, err := ComputeStagedNonExemptTreeHash(ctx, unbornRepo, cfg)
 		if err != nil || unbornZero || unbornHash == emptySHA256Hex || len(unbornHash) != 64 {
 			t.Errorf("ComputeStagedNonExemptTreeHash(unborn HEAD) = (%q, %v, %v), want 64-hex non-empty hash", unbornHash, unbornZero, err)
+		}
+	})
+
+	t.Run("AllowOnceDuplicateHookGraceWindow", func(t *testing.T) {
+		t.Parallel()
+		repo, home, cfg := initTestRepo(t, "strict", "subagents")
+		baseNow := time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC)
+		curNow := baseNow
+		nowFn := func() time.Time { return curNow }
+
+		grantToken := func(action string, ttl time.Duration) string {
+			t.Helper()
+			gr, err := GrantAllowOnce(ctx, repo, AllowOnceOptions{
+				Action:  action,
+				Reason:  "duplicate-hook grace regression",
+				TTL:     ttl,
+				HomeDir: home,
+				Config:  cfg,
+				Now:     nowFn,
+			})
+			if err != nil || gr == nil || !gr.Granted || gr.TokenPath == "" {
+				t.Fatalf("GrantAllowOnce(%s): res=%+v err=%v", action, gr, err)
+			}
+			return gr.TokenPath
+		}
+
+		// (a) Empty CallFingerprint preserves legacy immediate single-use deletion.
+		tokPath := grantToken(AllowActionProtectedFile, 5*time.Minute)
+		res1, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn,
+		})
+		if err != nil || res1 == nil || !res1.Consumed {
+			t.Fatalf("(a) empty-fp first consume = (%+v, %v), want consumed", res1, err)
+		}
+		if _, statErr := os.Stat(tokPath); !os.IsNotExist(statErr) {
+			t.Fatalf("(a) empty-fp should delete allow_once.json immediately, statErr=%v", statErr)
+		}
+		res2, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn,
+		})
+		if err != nil || res2 == nil || res2.Consumed {
+			t.Fatalf("(a) empty-fp second consume = (%+v, %v), want not consumed", res2, err)
+		}
+
+		// (b) Non-empty CallFingerprint allows exact-same duplicate consume within 5s
+		// AND fresh unconsumed action mismatch remains non-destructive.
+		curNow = baseNow
+		tokPath = grantToken(AllowActionProtectedFile, 5*time.Minute)
+		mismatchFresh, err := ConsumeAllowOnce(ctx, repo, AllowActionLeadEdit, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-same-call",
+		})
+		if err != nil || mismatchFresh == nil || mismatchFresh.Consumed {
+			t.Fatalf("(b) fresh action mismatch = (%+v, %v), want not consumed", mismatchFresh, err)
+		}
+		dup1, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-same-call",
+		})
+		if err != nil || dup1 == nil || !dup1.Consumed || dup1.Token == nil || dup1.Token.ConsumedCallHash != "fp-same-call" || dup1.Token.ConsumedAction != AllowActionProtectedFile {
+			t.Fatalf("(b) first fp consume = (%+v, %v), want consumed with ConsumedCallHash and ConsumedAction", dup1, err)
+		}
+		curNow = baseNow.Add(5 * time.Millisecond)
+		dup2, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-same-call",
+		})
+		if err != nil || dup2 == nil || !dup2.Consumed {
+			t.Fatalf("(b) duplicate fp consume (+5ms) = (%+v, %v), want consumed", dup2, err)
+		}
+		curNow = baseNow.Add(allowOnceDuplicateHookGrace)
+		dupBoundary, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: "fp-same-call",
+		})
+		if err != nil || dupBoundary == nil || !dupBoundary.Consumed {
+			t.Fatalf("(b) duplicate fp consume (exact 5s boundary) = (%+v, %v), want consumed", dupBoundary, err)
+		}
+
+		// (c)-(f-ttl) Table-driven deny-and-purge cases covering fingerprint mismatch,
+		// >5s grace expiry, action mismatch (including AllowActionAll cross-action replay),
+		// clock skew, and expired TTL.
+		denyCases := []struct {
+			name         string
+			grantAction  string
+			firstAction  string
+			secondAction string
+			firstFP      string
+			secondFP     string
+			ttl          time.Duration
+			firstOffset  time.Duration
+			secondOffset time.Duration
+		}{
+			{
+				name:         "(c) different_fp_within_5s",
+				grantAction:  AllowActionProtectedFile,
+				firstAction:  AllowActionProtectedFile,
+				secondAction: AllowActionProtectedFile,
+				firstFP:      "fp-call-1",
+				secondFP:     "fp-call-2",
+				ttl:          5 * time.Minute,
+				secondOffset: 10 * time.Millisecond,
+			},
+			{
+				name:         "(d) same_fp_after_5s_grace",
+				grantAction:  AllowActionProtectedFile,
+				firstAction:  AllowActionProtectedFile,
+				secondAction: AllowActionProtectedFile,
+				firstFP:      "fp-stale-call",
+				secondFP:     "fp-stale-call",
+				ttl:          5 * time.Minute,
+				secondOffset: allowOnceDuplicateHookGrace + time.Millisecond,
+			},
+			{
+				name:         "(e) wrong_action_on_consumed_token",
+				grantAction:  AllowActionProtectedFile,
+				firstAction:  AllowActionProtectedFile,
+				secondAction: AllowActionLeadEdit,
+				firstFP:      "fp-action-call",
+				secondFP:     "fp-action-call",
+				ttl:          5 * time.Minute,
+				secondOffset: 5 * time.Millisecond,
+			},
+			{
+				name:         "(e-all) all_token_cross_action_same_fp",
+				grantAction:  AllowActionAll,
+				firstAction:  AllowActionProtectedFile,
+				secondAction: AllowActionLeadEdit,
+				firstFP:      "fp-all-shared",
+				secondFP:     "fp-all-shared",
+				ttl:          5 * time.Minute,
+				secondOffset: 5 * time.Millisecond,
+			},
+			{
+				name:         "(f) clock_skew_now_before_consumed_at",
+				grantAction:  AllowActionProtectedFile,
+				firstAction:  AllowActionProtectedFile,
+				secondAction: AllowActionProtectedFile,
+				firstFP:      "fp-skew",
+				secondFP:     "fp-skew",
+				ttl:          3 * time.Second,
+				secondOffset: -time.Millisecond,
+			},
+			{
+				name:         "(f-ttl) expired_ttl_within_5s_grace",
+				grantAction:  AllowActionProtectedFile,
+				firstAction:  AllowActionProtectedFile,
+				secondAction: AllowActionProtectedFile,
+				firstFP:      "fp-ttl",
+				secondFP:     "fp-ttl",
+				ttl:          3 * time.Second,
+				firstOffset:  2 * time.Second,
+				secondOffset: 3 * time.Second,
+			},
+		}
+		for _, tc := range denyCases {
+			curNow = baseNow
+			tokPath = grantToken(tc.grantAction, tc.ttl)
+			curNow = baseNow.Add(tc.firstOffset)
+			if res, err := ConsumeAllowOnce(ctx, repo, tc.firstAction, AllowOnceOptions{
+				HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: tc.firstFP,
+			}); err != nil || res == nil || !res.Consumed {
+				t.Fatalf("%s initial consume = (%+v, %v), want consumed", tc.name, res, err)
+			}
+			curNow = baseNow.Add(tc.secondOffset)
+			res, err := ConsumeAllowOnce(ctx, repo, tc.secondAction, AllowOnceOptions{
+				HomeDir: home, Config: cfg, Now: nowFn, CallFingerprint: tc.secondFP,
+			})
+			if err != nil || res == nil || res.Consumed {
+				t.Fatalf("%s second consume = (%+v, %v), want not consumed", tc.name, res, err)
+			}
+			if _, statErr := os.Stat(tokPath); !os.IsNotExist(statErr) {
+				t.Fatalf("%s must remove allow_once.json immediately, statErr=%v", tc.name, statErr)
+			}
+		}
+	})
+
+	t.Run("AllowOnceConcurrentDistinctCallersSingleWinner", func(t *testing.T) {
+		t.Parallel()
+		repo, home, cfg := initTestRepo(t, "strict", "subagents")
+		gr, err := GrantAllowOnce(ctx, repo, AllowOnceOptions{
+			Action:  AllowActionAll,
+			Reason:  "concurrent distinct callers race check",
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Config:  cfg,
+		})
+		if err != nil || gr == nil || !gr.Granted || gr.TokenPath == "" {
+			t.Fatalf("GrantAllowOnce: res=%+v err=%v", gr, err)
+		}
+
+		const workers = 8
+		start := make(chan struct{})
+		results := make([]*AllowOnceResult, workers)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				results[idx], errs[idx] = ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+					HomeDir:         home,
+					Config:          cfg,
+					CallFingerprint: fmt.Sprintf("fp-distinct-%d", idx),
+				})
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		winners := 0
+		for i := 0; i < workers; i++ {
+			if errs[i] != nil {
+				t.Fatalf("worker %d returned unexpected error: %v", i, errs[i])
+			}
+			if results[i] != nil && results[i].Consumed {
+				winners++
+			}
+		}
+		if winners != 1 {
+			t.Fatalf("concurrent distinct callers winners = %d, want strictly 1", winners)
+		}
+		if _, statErr := os.Stat(gr.TokenPath); !os.IsNotExist(statErr) {
+			t.Fatalf("allow_once.json should be purged after distinct-caller race, statErr=%v", statErr)
+		}
+		lockPath := filepath.Join(filepath.Dir(gr.TokenPath), allowOnceLockFileName)
+		if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
+			t.Fatalf("allow_once.lock should be removed after unlock, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("AllowOnceConcurrentIdenticalDuplicateHooksAllPass", func(t *testing.T) {
+		t.Parallel()
+		repo, home, cfg := initTestRepo(t, "strict", "subagents")
+		gr, err := GrantAllowOnce(ctx, repo, AllowOnceOptions{
+			Action:  AllowActionProtectedFile,
+			Reason:  "concurrent duplicate hooks race check",
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Config:  cfg,
+		})
+		if err != nil || gr == nil || !gr.Granted || gr.TokenPath == "" {
+			t.Fatalf("GrantAllowOnce: res=%+v err=%v", gr, err)
+		}
+
+		const workers = 6
+		start := make(chan struct{})
+		results := make([]*AllowOnceResult, workers)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				results[idx], errs[idx] = ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+					HomeDir:         home,
+					Config:          cfg,
+					CallFingerprint: "fp-identical-hook-call",
+				})
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		for i := 0; i < workers; i++ {
+			if errs[i] != nil {
+				t.Fatalf("worker %d returned unexpected error: %v", i, errs[i])
+			}
+			if results[i] == nil || !results[i].Consumed {
+				t.Fatalf("worker %d result = %+v, want Consumed=true", i, results[i])
+			}
+		}
+		lockPath := filepath.Join(filepath.Dir(gr.TokenPath), allowOnceLockFileName)
+		if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
+			t.Fatalf("allow_once.lock should be removed after unlock, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("AllowOnceStaleLockRecovery", func(t *testing.T) {
+		t.Parallel()
+		repo, home, cfg := initTestRepo(t, "strict", "subagents")
+		curNow := time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time { return curNow }
+
+		gr, err := GrantAllowOnce(ctx, repo, AllowOnceOptions{
+			Action:  AllowActionProtectedFile,
+			Reason:  "stale lock recovery regression",
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Config:  cfg,
+			Now:     nowFn,
+		})
+		if err != nil || gr == nil || !gr.Granted || gr.TokenPath == "" {
+			t.Fatalf("GrantAllowOnce: res=%+v err=%v", gr, err)
+		}
+
+		lockPath := filepath.Join(filepath.Dir(gr.TokenPath), allowOnceLockFileName)
+		if err := os.WriteFile(lockPath, []byte("stale\n"), 0o600); err != nil {
+			t.Fatalf("seed stale lock: %v", err)
+		}
+		staleTime := curNow.Add(-(allowOnceLockStaleAge + 5*time.Second))
+		if err := os.Chtimes(lockPath, staleTime, staleTime); err != nil {
+			t.Fatalf("os.Chtimes stale lock: %v", err)
+		}
+
+		res, err := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+			HomeDir:         home,
+			Config:          cfg,
+			Now:             nowFn,
+			CallFingerprint: "fp-after-stale-lock",
+		})
+		if err != nil || res == nil || !res.Consumed {
+			t.Fatalf("ConsumeAllowOnce after stale lock = (%+v, %v), want Consumed=true", res, err)
+		}
+		if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
+			t.Fatalf("allow_once.lock should be removed after stale recovery and unlock, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("AllowOnceLockRejectsDirectoryAndSymlink", func(t *testing.T) {
+		t.Parallel()
+		repo, home, cfg := initTestRepo(t, "strict", "subagents")
+
+		gr, err := GrantAllowOnce(ctx, repo, AllowOnceOptions{
+			Action:  AllowActionProtectedFile,
+			Reason:  "seed sweeps dir for lock rejection check",
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Config:  cfg,
+		})
+		if err != nil || gr == nil || !gr.Granted || gr.TokenPath == "" {
+			t.Fatalf("GrantAllowOnce seed: res=%+v err=%v", gr, err)
+		}
+		lockPath := filepath.Join(filepath.Dir(gr.TokenPath), allowOnceLockFileName)
+
+		assertLockRejected := func(kind string) {
+			t.Helper()
+			if _, gErr := GrantAllowOnce(ctx, repo, AllowOnceOptions{
+				Action:  AllowActionProtectedFile,
+				Reason:  "must fail closed on " + kind + " lock",
+				TTL:     5 * time.Minute,
+				HomeDir: home,
+				Config:  cfg,
+			}); gErr == nil || !strings.Contains(gErr.Error(), "non-regular or symlinked allow-once lock") {
+				t.Errorf("GrantAllowOnce with %s lock err = %v, want non-regular or symlinked allow-once lock refusal", kind, gErr)
+			}
+			if _, cErr := ConsumeAllowOnce(ctx, repo, AllowActionProtectedFile, AllowOnceOptions{
+				HomeDir:         home,
+				Config:          cfg,
+				CallFingerprint: "fp-" + kind + "-lock",
+			}); cErr == nil || !strings.Contains(cErr.Error(), "non-regular or symlinked allow-once lock") {
+				t.Errorf("ConsumeAllowOnce with %s lock err = %v, want non-regular or symlinked allow-once lock refusal", kind, cErr)
+			}
+		}
+
+		// 1. Directory at allow_once.lock must fail closed on both Grant and Consume.
+		if err := os.Mkdir(lockPath, 0o700); err != nil {
+			t.Fatalf("mkdir allow_once.lock: %v", err)
+		}
+		assertLockRejected("directory")
+		if err := os.Remove(lockPath); err != nil {
+			t.Fatalf("remove dir allow_once.lock: %v", err)
+		}
+
+		// 2. Symlink at allow_once.lock must fail closed on both Grant and Consume without touching target.
+		decoy := filepath.Join(t.TempDir(), "outside.txt")
+		if err := os.WriteFile(decoy, []byte("keep\n"), 0o600); err != nil {
+			t.Fatalf("write decoy: %v", err)
+		}
+		if err := os.Symlink(decoy, lockPath); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlinks require elevated privileges on Windows: %v", err)
+			}
+			t.Fatalf("os.Symlink allow_once.lock: %v", err)
+		}
+		assertLockRejected("symlink")
+		if raw, rErr := os.ReadFile(decoy); rErr != nil || string(raw) != "keep\n" {
+			t.Errorf("decoy symlink target unexpectedly altered: raw=%q err=%v", string(raw), rErr)
 		}
 	})
 }

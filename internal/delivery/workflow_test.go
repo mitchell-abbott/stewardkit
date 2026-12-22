@@ -18,6 +18,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
@@ -831,6 +832,196 @@ func TestRunCheckpointWorkflow(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("PRE130C_SEC2_IgnorecaseAndOutOfSubpathStagedSecretScan", func(t *testing.T) {
+		t.Parallel()
+		fakeToken := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		secretSrc := "package api\n\nconst token = \"" + fakeToken + "\"\n"
+		cleanMain := "package api\n\nfunc Health() string { return \"ok\" }\n"
+
+		// Part A: Monorepo with core.ignorecase=true and case-mismatched subpath
+		// (Git tracks Services/Api/... while .stewardkit.toml root is services/api).
+		mono := filepath.Join(t.TempDir(), "mono-icase")
+		home := t.TempDir()
+		trackedSub := filepath.Join(mono, "Services", "Api")
+		cfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Harnesses = []string{"claude"}
+		cfg.Bar.RequireTestsDocParity = false
+		if err := os.MkdirAll(trackedSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.WriteConfig(trackedSub, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(trackedSub, "main.go"), cleanMain)
+		initGitTestRepo(t, mono, "main")
+		runGitTest(t, mono, "config", "core.ignorecase", "true")
+		runGitTest(t, mono, "checkout", "-b", "feat/icase-checkpoint")
+		headBefore := strings.TrimSpace(runGitTest(t, mono, "rev-parse", "HEAD"))
+
+		subDir := filepath.Join(mono, "services", "api")
+		if _, statErr := os.Stat(subDir); statErr == nil {
+			if err := os.Rename(filepath.Join(mono, "Services"), filepath.Join(mono, "Services_tmp")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(mono, "Services_tmp"), filepath.Join(mono, "services")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(mono, "services", "Api"), filepath.Join(mono, "services", "Api_tmp")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(mono, "services", "Api_tmp"), subDir); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := os.MkdirAll(subDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := config.WriteConfig(subDir, cfg, false); err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, filepath.Join(subDir, "main.go"), cleanMain)
+			// Exclude only the mirrored lowercase config/main.go so untracked files under Services/Api remain visible.
+			writeTestFile(t, filepath.Join(mono, ".git", "info", "exclude"), "/services/api/.stewardkit.toml\n/services/api/main.go\n")
+		}
+
+		// (a) Staged secret in Services/Api/main.go.
+		writeTestFile(t, filepath.Join(trackedSub, "main.go"), secretSrc)
+		runGitTest(t, mono, "add", "-f", "Services/Api/main.go")
+		repStaged := assertCheckpointBlockedBySecret(
+			t, ctx, subDir, mono, headBefore, "icase staged secret",
+			CheckpointOptions{Message: "feat: staged leak", HomeDir: home},
+		)
+		if len(repStaged.PrescreenFindings) == 0 || repStaged.PrescreenFindings[0].Path != "main.go" {
+			t.Errorf("icase staged secret finding path = %+v, want normalized main.go", repStaged.PrescreenFindings)
+		}
+
+		// (b) Working-tree --paths secret in Services/Api/main.go.
+		runGitTest(t, mono, "reset", "HEAD", "--", "Services/Api/main.go")
+		assertCheckpointBlockedBySecret(
+			t, ctx, subDir, mono, headBefore, "icase wt --paths secret",
+			CheckpointOptions{
+				Message: "feat: wt leak",
+				Paths:   []string{"main.go"},
+				HomeDir: home,
+			},
+		)
+
+		// (c) Untracked secret in Services/Api/untracked_leak.go.
+		writeTestFile(t, filepath.Join(trackedSub, "main.go"), cleanMain)
+		writeTestFile(t, filepath.Join(trackedSub, "untracked_leak.go"), secretSrc)
+		assertCheckpointBlockedBySecret(
+			t, ctx, subDir, mono, headBefore, "icase untracked secret",
+			CheckpointOptions{
+				Message: "feat: untracked leak",
+				Paths:   []string{"."},
+				HomeDir: home,
+			},
+		)
+
+		// Part B: Case-sensitive monorepo with out-of-subpath staged secret in sibling other-service/leak.go.
+		csMono := filepath.Join(t.TempDir(), "mono-cs")
+		csHome := t.TempDir()
+		csSub := filepath.Join(csMono, "services", "api")
+		if err := os.MkdirAll(csSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.WriteConfig(csSub, cfg, false); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(csSub, "ok.go"), cleanMain)
+		initGitTestRepo(t, csMono, "main")
+		runGitTest(t, csMono, "config", "core.ignorecase", "false")
+		runGitTest(t, csMono, "checkout", "-b", "feat/cs-sibling-leak")
+		csHeadBefore := strings.TrimSpace(runGitTest(t, csMono, "rev-parse", "HEAD"))
+
+		writeTestFile(t, filepath.Join(csSub, "ok.go"), "package api\n\nfunc Health() string { return \"v2\" }\n")
+		writeTestFile(t, filepath.Join(csMono, "other-service", "leak.go"), secretSrc)
+		runGitTest(t, csMono, "add", "services/api/ok.go", "other-service/leak.go")
+
+		csRep := assertCheckpointBlockedBySecret(
+			t, ctx, csSub, csMono, csHeadBefore, "out-of-subpath staged secret",
+			CheckpointOptions{Message: "feat: sibling leak", HomeDir: csHome},
+		)
+		if len(csRep.PrescreenFindings) == 0 || csRep.PrescreenFindings[0].Path != "other-service/leak.go" {
+			t.Errorf("out-of-subpath finding = %+v, want other-service/leak.go", csRep.PrescreenFindings)
+		}
+	})
+
+	t.Run("PRE130C_SEC3_SyntheticDiffCQuotingHeaderInjection", func(t *testing.T) {
+		t.Parallel()
+		fakeToken := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		secretSrc := "package leak\n\nconst key = \"" + fakeToken + "\"\n"
+
+		// Cross-OS unit test: verify C-quoting + prescreens.ScanDiffSecretsWithOptions round-trip
+		// on ALL OSes (including Windows) for tabs, embedded newlines/fake binary headers, and quotes/controls.
+		trickyPaths := []string{
+			"\tsecret.go",
+			"src/x\nGIT binary patch\ny.go",
+			"src/x\nBinary files a/x and b/x differ\ny.go",
+			"src/a\"b\\c\x01.go",
+		}
+		for _, p := range trickyPaths {
+			diff := formatSyntheticAddedDiff(p, secretSrc)
+			findings := prescreens.ScanDiffSecretsWithOptions(diff, "", nil, false)
+			if len(findings) != 1 || findings[0].Path != p {
+				t.Errorf("formatSyntheticAddedDiff(%q) findings = %+v, want 1 finding with exact path %q", p, findings, p)
+			}
+		}
+
+		// End-to-end RunCheckpoint on non-Windows with real untracked control-character filenames.
+		if runtime.GOOS == "windows" {
+			return
+		}
+		repo, home, _ := initWorkflowProjectRepo(t, "pull-request", "squash", "on-delivery", false)
+		runGitTest(t, repo, "checkout", "-b", "feat/sec3-cquote")
+		headBefore := strings.TrimSpace(runGitTest(t, repo, "rev-parse", "HEAD"))
+
+		tabPath := filepath.Join(repo, "\tsecret.go")
+		nlPath := filepath.Join(repo, "src", "x\nGIT binary patch\ny.go")
+		writeTestFile(t, tabPath, secretSrc)
+		writeTestFile(t, nlPath, secretSrc)
+
+		for _, dryRun := range []bool{true, false} {
+			assertCheckpointBlockedBySecret(
+				t, ctx, repo, repo, headBefore, fmt.Sprintf("dryRun=%v control-char filenames", dryRun),
+				CheckpointOptions{
+					Message: "feat: sneaky filenames",
+					Paths:   []string{"."},
+					DryRun:  dryRun,
+					HomeDir: home,
+				},
+			)
+			// Neither untracked file may have been staged (pre-stage secret_scan must block before git add).
+			stOut := runGitTest(t, repo, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall")
+			if !strings.Contains(stOut, "?? \tsecret.go\x00") || !strings.Contains(stOut, "?? src/x\nGIT binary patch\ny.go\x00") {
+				t.Errorf("RunCheckpoint(dryRun=%v) unexpectedly staged untracked secret files; status=%q", dryRun, stOut)
+			}
+		}
+	})
+}
+
+func assertCheckpointBlockedBySecret(
+	t *testing.T,
+	ctx context.Context,
+	repoDir, gitRoot, headBefore, label string,
+	opts CheckpointOptions,
+) CheckpointReport {
+	t.Helper()
+	rep, err := RunCheckpoint(ctx, repoDir, opts)
+	if err != nil {
+		t.Fatalf("RunCheckpoint(%s): %v", label, err)
+	}
+	if rep.OK || rep.Action != "blocked" || findWorkflowCheck(t, rep.Checks, "secret_scan").Status != checks.StatusFail {
+		t.Errorf("%s = %+v, want blocked + secret_scan FAIL", label, rep)
+	}
+	if gotHead := strings.TrimSpace(runGitTest(t, gitRoot, "rev-parse", "HEAD")); gotHead != headBefore {
+		t.Errorf("%s unexpectedly committed: HEAD=%s want %s", label, gotHead, headBefore)
+	}
+	return rep
 }
 
 func TestRunDeliverWorkflow(t *testing.T) {

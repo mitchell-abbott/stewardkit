@@ -5,8 +5,8 @@ tailored: true
 domain: security-audit
 stewardkit_version: "1.2.1"
 stack_manifest_hash: "d86876205879e025b0e9faa0d69631efc9a827fe14ed90454867bab545cc46d0"
-rules_hash: "27631b4998bc7669b555a26599a95fc45661764615b0e4658d829a9af0b8ead3"
-generated_at: "2026-12-18T02:43:00Z"
+rules_hash: "2cb009f333ac822a99d7bf9e8d18dfdd04862fea07c946597e1a34ad47b27439"
+generated_at: "2026-12-21T23:20:09Z"
 ---
 
 # Application Security Audit Specialist (`security-audit`) — StewardKit
@@ -55,6 +55,9 @@ Every code change touching security-sensitive packages MUST uphold these reposit
 8. **Universal Language-Registry Parity Rule (`AGENTS.md`, `docs/intent.md` 1.18)**:
    - Every language-aware CLI command, static detector, prescreen, audit trigger, specialist router, manifest detector, auto-ref extractor, and Bar checker MUST maintain 100% parity across all 27 canonical languages (`testparsers.AllLanguageAdapters`) and all 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`).
    - Unlinked ad-hoc extension maps and duplicated per-language test-file classifiers are **banned** because silent omissions create security blind spots in audit triggers, doc-reader checks, and static gates: require an explicit per-language capability registry keyed by all canonical languages (declaring `not_applicable` plus a non-empty rationale ONLY for genuinely non-applicable declarative/markup/data DSLs—never silently omitting a language), delegate test-path classification to `testparsers.MatchesTestPath`, and enforce parity in CI via `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`).
+9. **HARD ARCHITECTURAL BLOCKER — `hooks guard` Threat-Model Boundary & Anti-Scope-Creep (`AGENTS.md`, `docs/intent.md` 1.28)**:
+   - `stewardkit hooks guard` (`internal/hooks/guard.go`) is strictly a `<10ms` static `LangBash` AST (`mvdan.cc/sh/v3/syntax`) defense-in-depth guardrail against ordinary/accidental agent workflow violations — **NOT** an adversarial OS jailbreak sandbox. All five of the following are **explicitly blocked non-goals** enforced at the native Git hook (`pre-commit`/`pre-push`/`commit-msg`), `os.Root`/sink refusal, branch-protection/CI, and human/PR review boundaries: (1) reintroducing a hand-rolled fallback shell scanner/lexer for `LangBash` parse errors; (2) emulating non-Bash shell dialects (`cmd.exe`, PowerShell, Fish, Zsh-only syntax/options such as `rcquotes`/`=(...)`, and GNU-vs-FreeBSD `env -S` quoting/flag parity beyond simple `O(N)` structural fail-closed checks); (3) symbolic evaluation of runtime indirection (variable/parameter/array expansion, command-output synthesis, encoded pipes, external rc aliases/functions, opaque scripts, or language interpreters); (4) **shell control-flow, scoping, clobbering, or cwd emulation** (`hooks guard` uses strictly monotonic fail-closed structural invariants rather than emulating `if`/`case`/`for`/`while`/`break`/`continue`/`eval`/builtin-flag state machines or shell cwd tracking); and (5) **adversarial CLI flag-smuggling & wrapper-obfuscation arms races** (obscure GNU/Git `getopt_long` prefix tricks, arbitrary wrapper flag matrices, and adversarial command-smuggling tricks).
+   - Never raise security audit findings requesting any of (1)–(5), and never ask Round 2+ fixes to invent new parsers or command unwrappers mid-sweep (prefer small fail-closed checks or drop out-of-boundary items unless the owner explicitly approves a design change).
 
 ## Domain Failure Modes & Anti-Patterns
 
@@ -87,8 +90,9 @@ Actively hunt for these concrete vulnerability classes across every diff and cal
   - Unpinned `@v4`/`@main` GitHub Actions tags instead of full 40-hex commit SHAs in `internal/scaffoldci/` or `.github/workflows/`.
   - Interpolating `${{ github.event.* }}` or branch/PR inputs directly inside `run:` shell scripts instead of passing via `env:` variables.
   - Missing `permissions:` least-privilege scoping, missing `persist-credentials: false`, or omitting SHA-256 verification when downloading release binaries.
-- **Gate E Scope Creep (Out-of-Bar Anti-Pattern)**:
+- **Gate E & `hooks guard` Scope Creep (Out-of-Bar Anti-Patterns)**:
   - Raising findings that ask `internal/skills/validate.go` to implement semantic English NLP parsers, double-negation inversion grammar rules, or multi-verb prose disambiguation — explicitly blocked by `docs/intent.md` 1.17 and `AGENTS.md`.
+  - Raising findings that ask `internal/hooks/guard.go` to implement any of the five blocked non-goals in `docs/intent.md` 1.28 — fallback shell lexers, non-Bash dialect emulation, runtime-indirection evaluation, shell control-flow/scoping/clobbering/cwd emulation, or adversarial CLI flag-smuggling / wrapper-obfuscation arms races — or requesting new parsers/unwrappers mid-sweep on Round 2+ fixes instead of small fail-closed checks or dropping out-of-boundary items.
 - **Silent Language Blind Spots in Security Triggers & Bar Checkers**:
   - Introducing unlinked ad-hoc extension maps or duplicated per-language test-file classifiers that silently omit canonical languages (`testparsers.AllLanguageAdapters`) or companion format families (`perfspecs.ExtraSurfacePerfSpecs`) instead of delegating to `testparsers.MatchesTestPath` and an explicit capability registry verified by `TestUniversalLanguageParityContract`, allowing security-sensitive diffs or test files to evade audit triggers or Bar checks.
 

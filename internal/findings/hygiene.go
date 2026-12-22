@@ -102,7 +102,7 @@ func newSkippedHygieneReport(mode, detail string) *HygieneReport {
 
 // CheckFindingsHygiene evaluates GATE-01 (findings ledger structural integrity,
 // dropped-row retention, branch scoping, and optional completion/zero-open gates)
-// and GATE-17 (3+ consecutive round same-file non-convergence warning).
+// and GATE-17 (2+ consecutive round same-file non-convergence warning).
 func CheckFindingsHygiene(ctx context.Context, repoRoot string, opts HygieneOptions) (*HygieneReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -262,7 +262,7 @@ func buildNonConvergenceCheck(list *FindingsListResult) checks.CheckResult {
 		return checks.CheckResult{
 			Name:   "non_convergence",
 			Status: checks.StatusPass,
-			Detail: "no 3-round same-file non-convergence detected",
+			Detail: "no 2-round same-file non-convergence detected",
 		}
 	}
 	parts := make([]string, 0, len(list.NonConvergenceWarnings))
@@ -276,7 +276,7 @@ func buildNonConvergenceCheck(list *FindingsListResult) checks.CheckResult {
 	return checks.CheckResult{
 		Name:   "non_convergence",
 		Status: checks.StatusWarn,
-		Detail: fmt.Sprintf("3+ consecutive rounds on same file: %s — pause for owner design check-in", strings.Join(parts, ", ")),
+		Detail: fmt.Sprintf("2+ consecutive rounds on same file: %s — pause for owner design check-in", strings.Join(parts, ", ")),
 	}
 }
 

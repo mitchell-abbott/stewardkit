@@ -730,10 +730,42 @@ func resolveHermesHomeOverride(homeResolved string, opts HarnessHookOptions) str
 	return raw
 }
 
+func targetContainsDotGit(t resolvedHarnessTarget) bool {
+	if isDotGitRelPath(t.baseDir) || isDotGitSegment(t.fileName) {
+		return true
+	}
+	for _, seg := range t.segments {
+		if isDotGitSegment(seg) {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveCustomHarnessTarget(capEntry HarnessHookCapability, repoRoot, customPath string, opts HarnessHookOptions) (resolvedHarnessTarget, error) {
 	if strings.ContainsRune(customPath, 0) {
 		return resolvedHarnessTarget{}, newHooksError("invalid custom settings path containing NUL byte")
 	}
+	if isDotGitRelPath(customPath) {
+		return resolvedHarnessTarget{}, newHooksError(
+			"invalid settings path %q: targeting .git control directories is forbidden",
+			prescreens.RedactSecretsInText(customPath),
+		)
+	}
+	target, err := resolveCustomHarnessTargetInner(capEntry, repoRoot, customPath, opts)
+	if err != nil {
+		return resolvedHarnessTarget{}, err
+	}
+	if targetContainsDotGit(target) {
+		return resolvedHarnessTarget{}, newHooksError(
+			"invalid settings path %q: resolved target enters .git control directory",
+			prescreens.RedactSecretsInText(customPath),
+		)
+	}
+	return target, nil
+}
+
+func resolveCustomHarnessTargetInner(capEntry HarnessHookCapability, repoRoot, customPath string, opts HarnessHookOptions) (resolvedHarnessTarget, error) {
 	isScript := capEntry.ConfigKind == "script"
 	if !isScript && rawTrailingSepOrDotLeaf(customPath, opts.Platform) {
 		return resolvedHarnessTarget{}, newHooksError("invalid settings file path %q", prescreens.RedactSecretsInText(customPath))
@@ -882,6 +914,20 @@ func resolveUserDotfilesAbsDir(rawDir string) (string, []string, error) {
 }
 
 func resolveHarnessTarget(capEntry HarnessHookCapability, repoRoot string, opts HarnessHookOptions) (resolvedHarnessTarget, error) {
+	target, err := resolveHarnessTargetInner(capEntry, repoRoot, opts)
+	if err != nil {
+		return resolvedHarnessTarget{}, err
+	}
+	if targetContainsDotGit(target) {
+		return resolvedHarnessTarget{}, newHooksError(
+			"invalid settings target for harness %q: resolved target enters .git control directory",
+			prescreens.RedactSecretsInText(capEntry.ID),
+		)
+	}
+	return target, nil
+}
+
+func resolveHarnessTargetInner(capEntry HarnessHookCapability, repoRoot string, opts HarnessHookOptions) (resolvedHarnessTarget, error) {
 	if customPath := strings.TrimSpace(opts.SettingsPath); customPath != "" {
 		return resolveCustomHarnessTarget(capEntry, repoRoot, customPath, opts)
 	}

@@ -215,6 +215,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 		prevSHAFlag           string
 		allowProtected        bool
 		allowDirty            bool
+		ackNonConvergence     bool
 		grepPatterns          []string
 		noAutoRefs            bool
 		noSkills              bool
@@ -295,6 +296,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 					OutPath:               outPath,
 					SkipChecks:            skipChecks,
 					AllowProtected:        allowProtected,
+					AckNonConvergence:     ackNonConvergence,
 					IncludeSkills:         sweepprep.Bool(!noSkills),
 					RunTests:              runTests,
 					TestCmd:               testCmdPtr,
@@ -379,6 +381,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				PrevSHA:               prevSHAPtr,
 				AllowProtected:        allowProtected,
 				AllowDirty:            allowDirty,
+				AckNonConvergence:     ackNonConvergence,
 				GrepPatterns:          grepPatterns,
 				AutoRefs:              sweepprep.Bool(!noAutoRefs),
 				IncludeSkills:         sweepprep.Bool(!noSkills),
@@ -603,6 +606,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 	cmd.Flags().StringVar(&prevSHAFlag, "prev-sha", "", "Previous checkpoint commit ref to compute an incremental fix diff (<prev-sha>..HEAD).")
 	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
 	cmd.Flags().BoolVar(&allowDirty, "allow-dirty", false, "Downgrade dirty working_tree from FAIL to WARN for preview bundles (never bypasses --freeze).")
+	cmd.Flags().BoolVar(&ackNonConvergence, "ack-non-convergence", false, "Acknowledge 2+ consecutive same-file review rounds after an owner design check-in (downgrades non_convergence FAIL to WARN).")
 	cmd.Flags().StringArrayVar(&grepPatterns, "grep", nil, "Bundle fixed-string repo-wide git grep results for this pattern (repeatable).")
 	cmd.Flags().BoolVar(&noAutoRefs, "no-auto-refs", false, "Disable automatic changed-symbol reference lookups in the handoff bundle.")
 	cmd.Flags().BoolVar(&noSkills, "no-skills", false, "Skip embedded specialist skill routing in the handoff bundle.")

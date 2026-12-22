@@ -18,6 +18,54 @@ func splitAnchorForSafeWalk(raw, defaultBase string) (string, []string) {
 	})
 }
 
+// isWinGitShortname matches Windows NTFS 8.3 shortname aliases for `.git` (e.g., GIT~1).
+func isWinGitShortname(seg string) bool {
+	if len(seg) < 5 || !strings.EqualFold(seg[:4], "git~") {
+		return false
+	}
+	for i := 4; i < len(seg); i++ {
+		if seg[i] < '0' || seg[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// pathContainsDotGitSegment reports whether any path segment in p is `.git`
+// (case-insensitively, plus Windows NTFS ADS, trailing-dot/space, and
+// GIT~N / .GIT~N shortname aliases on Windows). Normal files such as
+// `.gitignore`, `.gitattributes`, `.gitkeep`, and `.github/...` return false.
+func pathContainsDotGitSegment(p string) bool {
+	return pathContainsDotGitSegmentForOS(p, runtime.GOOS == "windows")
+}
+
+func pathContainsDotGitSegmentForOS(p string, isWin bool) bool {
+	trimmed := p
+	if isWin {
+		trimmed = stripWinExtendedPrefixAlways(trimmed)
+	}
+	if vol := filepath.VolumeName(trimmed); vol != "" {
+		trimmed = trimmed[len(vol):]
+	} else if isWin && len(trimmed) >= 2 && trimmed[1] == ':' &&
+		((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z')) {
+		trimmed = trimmed[2:]
+	}
+	for _, seg := range strings.FieldsFunc(trimmed, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if strings.EqualFold(seg, ".git") {
+			return true
+		}
+		if isWin {
+			segNoADS, _, _ := strings.Cut(seg, ":")
+			clean := strings.TrimRight(segNoADS, ". ")
+			if strings.EqualFold(clean, ".git") || isWinGitShortname(clean) ||
+				(strings.HasPrefix(clean, ".") && isWinGitShortname(clean[1:])) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func findRepoAncestor(p, resolvedRepo string, repoInfo os.FileInfo) string {
 	if resolvedRepo == "" {
 		return ""
@@ -213,6 +261,10 @@ func WriteFileSafelyForRepo(outPath, repoRoot string, data []byte) (string, erro
 		}
 	} else if !errors.Is(lerr, os.ErrNotExist) {
 		return "", fmt.Errorf("unable to inspect output path %s: %w", current, lerr)
+	}
+
+	if pathContainsDotGitSegment(rawOut) || pathContainsDotGitSegment(current) {
+		return "", fmt.Errorf("%w: refusing to write inside .git control directory: %s", ErrInvalidPath, outPath)
 	}
 
 	if matchedAnc := findRepoAncestor(current, resolvedRepo, repoInfo); matchedAnc != "" {

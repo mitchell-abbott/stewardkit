@@ -339,11 +339,63 @@ func checkCheckpointGlobalFootprint(candidatesRepo, candidatesGit []string, cfg 
 	}
 }
 
+func needsGitDiffPathQuoting(p string) bool {
+	for i := 0; i < len(p); i++ {
+		b := p[i]
+		if b < 0x20 || b == 0x7f || b == '"' || b == '\\' {
+			return true
+		}
+	}
+	return false
+}
+
+func formatGitDiffHeaderPath(prefix, gitPath string) string {
+	full := prefix + gitPath
+	if !needsGitDiffPathQuoting(full) {
+		return full
+	}
+	var b strings.Builder
+	b.Grow(len(full) + 8)
+	b.WriteByte('"')
+	for i := 0; i < len(full); i++ {
+		c := full[i]
+		switch c {
+		case '\\', '"':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		case '\a':
+			b.WriteString(`\a`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\v':
+			b.WriteString(`\v`)
+		default:
+			if c < 0x20 || c == 0x7f {
+				fmt.Fprintf(&b, `\%03o`, c)
+			} else {
+				b.WriteByte(c)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
 func formatSyntheticAddedDiff(gitPath, content string) string {
+	hdrA := formatGitDiffHeaderPath("a/", gitPath)
+	hdrB := formatGitDiffHeaderPath("b/", gitPath)
 	lineCount := strings.Count(content, "\n") + 1
 	var b strings.Builder
-	b.Grow(len(content) + 3*len(gitPath) + 2*lineCount + 64)
-	fmt.Fprintf(&b, "diff --git a/%s b/%s\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n", gitPath, gitPath, gitPath, lineCount)
+	b.Grow(len(content) + len(hdrA) + 2*len(hdrB) + 2*lineCount + 64)
+	fmt.Fprintf(&b, "diff --git %s %s\n--- /dev/null\n+++ %s\n@@ -0,0 +1,%d @@\n", hdrA, hdrB, hdrB, lineCount)
 	rem := content
 	for {
 		idx := strings.IndexByte(rem, '\n')
@@ -378,6 +430,7 @@ func appendCappedFindings(dst, extra []prescreens.PrescreenFinding) []prescreens
 func scanSingleUntrackedFile(
 	rootHandle *os.Root,
 	uPath, repoSubpath string,
+	caseInsensitive bool,
 	totalBytes *int64,
 	findings []prescreens.PrescreenFinding,
 ) ([]prescreens.PrescreenFinding, string) {
@@ -405,11 +458,12 @@ func scanSingleUntrackedFile(
 		}
 		return findings, fmt.Sprintf("unable to read untracked file %q for secret scan: %s", prescreens.RedactSecretsInText(uPath), prescreens.RedactSecretsInText(readErr.Error()))
 	}
-	return appendCappedFindings(findings, prescreens.ScanDiffSecrets(formatSyntheticAddedDiff(uPath, text), repoSubpath, nil)), ""
+	return appendCappedFindings(findings, prescreens.ScanDiffSecretsWithOptions(formatSyntheticAddedDiff(uPath, text), repoSubpath, nil, caseInsensitive)), ""
 }
 
 func scanUntrackedCheckpointSecrets(
 	gitToplevel, repoSubpath string,
+	caseInsensitive bool,
 	untrackedGitPaths []string,
 	findings []prescreens.PrescreenFinding,
 ) ([]prescreens.PrescreenFinding, string, error) {
@@ -431,7 +485,7 @@ func scanUntrackedCheckpointSecrets(
 	var totalBytes int64
 	for _, uPath := range untrackedGitPaths {
 		var failDetail string
-		findings, failDetail = scanSingleUntrackedFile(rootHandle, uPath, repoSubpath, &totalBytes, findings)
+		findings, failDetail = scanSingleUntrackedFile(rootHandle, uPath, repoSubpath, caseInsensitive, &totalBytes, findings)
 		if failDetail != "" {
 			return findings, failDetail, nil
 		}
@@ -442,6 +496,7 @@ func scanUntrackedCheckpointSecrets(
 func scanCheckpointCandidateSecrets(
 	ctx context.Context,
 	gitToplevel, repoSubpath string,
+	caseInsensitive bool,
 	literalPathspecs, untrackedGitPaths []string,
 ) (checks.CheckResult, []prescreens.PrescreenFinding, error) {
 	stagedDiff, err := gitutil.RunGit(
@@ -456,7 +511,15 @@ func scanCheckpointCandidateSecrets(
 			Err: err,
 		}
 	}
-	findings := appendCappedFindings([]prescreens.PrescreenFinding{}, prescreens.ScanDiffSecrets(stagedDiff.Stdout, repoSubpath, nil))
+	stagedFindings := prescreens.ScanDiffSecretsWithOptions(stagedDiff.Stdout, "", nil, false)
+	if repoSubpath != "" {
+		for i := range stagedFindings {
+			if rel, inside := prescreens.ToRepoRel(stagedFindings[i].Path, repoSubpath, caseInsensitive); inside && rel != "" && rel != "." {
+				stagedFindings[i].Path = rel
+			}
+		}
+	}
+	findings := appendCappedFindings([]prescreens.PrescreenFinding{}, stagedFindings)
 
 	if len(literalPathspecs) > 0 && len(findings) < maxCheckpointSecretFindings {
 		args := append(
@@ -474,10 +537,10 @@ func scanCheckpointCandidateSecrets(
 				Err: wtErr,
 			}
 		}
-		findings = appendCappedFindings(findings, prescreens.ScanDiffSecrets(wtDiff.Stdout, repoSubpath, nil))
+		findings = appendCappedFindings(findings, prescreens.ScanDiffSecretsWithOptions(wtDiff.Stdout, repoSubpath, nil, caseInsensitive))
 	}
 
-	findings, failDetail, err := scanUntrackedCheckpointSecrets(gitToplevel, repoSubpath, untrackedGitPaths, findings)
+	findings, failDetail, err := scanUntrackedCheckpointSecrets(gitToplevel, repoSubpath, caseInsensitive, untrackedGitPaths, findings)
 	if err != nil {
 		return checks.CheckResult{}, nil, err
 	}
@@ -648,7 +711,7 @@ func stageAndVerifyCheckpoint(
 	}
 	report.StagedFiles = refreshed.allRepo
 	postChecks := evaluateCheckpointPathGates(wf, refreshed.acmrRepo, refreshed.acmrGit, refreshed.allRepo, allowProtected)
-	postSec, postFindings, serr := scanCheckpointCandidateSecrets(wf.ctx, wf.gitToplevel, wf.repoSubpath, nil, nil)
+	postSec, postFindings, serr := scanCheckpointCandidateSecrets(wf.ctx, wf.gitToplevel, wf.repoSubpath, wf.caseInsensitive, nil, nil)
 	if serr != nil {
 		return false, serr
 	}
@@ -725,7 +788,7 @@ func RunCheckpoint(ctx context.Context, repoDir string, opts CheckpointOptions) 
 	}
 	checkList = append(checkList, evaluateCheckpointPathGates(wf, cands.acmrRepo, cands.acmrGit, cands.allRepo, opts.AllowProtected)...)
 
-	secCheck, secFindings, err := scanCheckpointCandidateSecrets(wf.ctx, wf.gitToplevel, wf.repoSubpath, cands.literalSpecs, cands.untrackedGit)
+	secCheck, secFindings, err := scanCheckpointCandidateSecrets(wf.ctx, wf.gitToplevel, wf.repoSubpath, wf.caseInsensitive, cands.literalSpecs, cands.untrackedGit)
 	if err != nil {
 		return CheckpointReport{}, err
 	}

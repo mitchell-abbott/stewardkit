@@ -2952,8 +2952,9 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 		initGitRepo(t, repo, "feat/nonconv")
 		findingsPath := filepath.Join(repo, "docs", "findings.md")
 
-		// 3 consecutive rounds (R1, DG-R2, S3-R3) on same file -> WARN.
-		// 2 rounds on internal/two.go -> NO warning.
+		// 3 consecutive rounds (R1, DG-R2, S3-R3) on internal/hooks/guard.go -> WARN.
+		// 2 consecutive rounds (R1, DG-R2) on internal/two.go -> WARN (2-round threshold).
+		// Single round R1 on internal/single.go -> NO warning.
 		// Non-consecutive rounds R1, R3, R5 on internal/gap.go -> NO warning.
 		// Dropped round R2 on internal/dropped.go breaks streak -> NO warning.
 		doc := "# Findings & Sweep Log\n\n" +
@@ -2964,7 +2965,7 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 			"## Active Branch Steps & Kept Findings\n\n" +
 			"| ID | Triage | Bar | Status | Summary |\n" +
 			"| --- | --- | --- | --- | --- |\n" +
-			"| `R1-1` | Keep | Bug | Closed | Fix bug in `internal/hooks/guard.go:100` and `internal/two.go:1` and `internal/gap.go:1` and `internal/dropped.go:1` |\n" +
+			"| `R1-1` | Keep | Bug | Closed | Fix bug in `internal/hooks/guard.go:100`, `internal/two.go:1`, `internal/single.go:1`, `internal/gap.go:1`, `internal/dropped.go:1` |\n" +
 			"| `DG-R2-1` | Keep | Security | Closed | Follow-on fix in internal/hooks/guard.go:250 and internal/two.go:2 |\n" +
 			"| `DG-R2-2` | Dropped | — | Dropped | Out-of-bar note on internal/dropped.go:2 |\n" +
 			"| `S3-R3-2` | Keep | Performance | Closed | Third round hit on `./internal/hooks/guard.go:400-420`, `internal/gap.go:3`, `internal/dropped.go:3` |\n" +
@@ -2983,18 +2984,26 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 		if !rep.OK || rep.Check.Status != checks.StatusPass {
 			t.Fatalf("expected hygiene PASS alongside non-convergence WARN, got %+v", rep)
 		}
-		if !rep.List.NonConvergenceWarning || len(rep.List.NonConvergenceWarnings) != 1 {
-			t.Fatalf("expected exactly 1 NonConvergenceWarning, got flag=%v warnings=%+v",
+		if !rep.List.NonConvergenceWarning || len(rep.List.NonConvergenceWarnings) != 2 {
+			t.Fatalf("expected exactly 2 NonConvergenceWarnings, got flag=%v warnings=%+v",
 				rep.List.NonConvergenceWarning, rep.List.NonConvergenceWarnings)
 		}
-		w := rep.List.NonConvergenceWarnings[0]
-		if w.File != "internal/hooks/guard.go" ||
-			!reflect.DeepEqual(w.Rounds, []int{1, 2, 3}) ||
-			!reflect.DeepEqual(w.FindingIDs, []string{"R1-1", "DG-R2-1", "S3-R3-2"}) {
-			t.Fatalf("unexpected NonConvergenceWarning: %+v", w)
+		w0 := rep.List.NonConvergenceWarnings[0]
+		if w0.File != "internal/hooks/guard.go" ||
+			!reflect.DeepEqual(w0.Rounds, []int{1, 2, 3}) ||
+			!reflect.DeepEqual(w0.FindingIDs, []string{"R1-1", "DG-R2-1", "S3-R3-2"}) {
+			t.Fatalf("unexpected NonConvergenceWarning[0]: %+v", w0)
+		}
+		w1 := rep.List.NonConvergenceWarnings[1]
+		if w1.File != "internal/two.go" ||
+			!reflect.DeepEqual(w1.Rounds, []int{1, 2}) ||
+			!reflect.DeepEqual(w1.FindingIDs, []string{"R1-1", "DG-R2-1"}) {
+			t.Fatalf("unexpected NonConvergenceWarning[1]: %+v", w1)
 		}
 		if rep.NonConvergenceCheck == nil || rep.NonConvergenceCheck.Status != checks.StatusWarn ||
-			!strings.Contains(rep.NonConvergenceCheck.Detail, "internal/hooks/guard.go (R1-R3)") {
+			!strings.Contains(rep.NonConvergenceCheck.Detail, "2+ consecutive rounds") ||
+			!strings.Contains(rep.NonConvergenceCheck.Detail, "internal/hooks/guard.go (R1-R3)") ||
+			!strings.Contains(rep.NonConvergenceCheck.Detail, "internal/two.go (R1-R2)") {
 			t.Fatalf("unexpected NonConvergenceCheck: %+v", rep.NonConvergenceCheck)
 		}
 	})

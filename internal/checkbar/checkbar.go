@@ -5225,8 +5225,11 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 		unconfirmedIntentCheck,
 		realCasesOnlyCheck,
 		findingsHygieneCheck,
-		nitsHygieneCheck,
 	)
+	if hygieneErr == nil && hygieneRep != nil && hygieneRep.NonConvergenceCheck != nil && hygieneRep.NonConvergenceCheck.Status != checks.StatusPass {
+		checkList = append(checkList, *hygieneRep.NonConvergenceCheck)
+	}
+	checkList = append(checkList, nitsHygieneCheck)
 	prescreenFindings := []prescreens.PrescreenFinding{}
 
 	includePrescreens := opts.IncludePrescreens == nil || *opts.IncludePrescreens

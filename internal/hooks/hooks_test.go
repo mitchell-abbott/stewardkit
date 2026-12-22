@@ -578,9 +578,14 @@ func TestHooksGuardPreAndPostToolUse(t *testing.T) {
 		if err != nil || decOnce.Decision != GuardDecisionAllow || !decOnce.AllowOnceConsumed {
 			t.Fatalf("first allow-once consume = (%+v, %v), want allow+consumed", decOnce, err)
 		}
-		decTwice, err := EvaluateGuard(ctx, repo, leadEdit, opts)
+		leadEditSecond := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "Edit",
+			ToolInput:     map[string]any{"file_path": filepath.Join(repo, "app2.go")},
+		})
+		decTwice, err := EvaluateGuard(ctx, repo, leadEditSecond, opts)
 		if err != nil || decTwice.Decision != GuardDecisionDeny || decTwice.Rule != "hard_ban_1_lead_edit" {
-			t.Fatalf("second attempt after single-use consume = (%+v, %v), want deny", decTwice, err)
+			t.Fatalf("second distinct attempt after single-use consume = (%+v, %v), want deny", decTwice, err)
 		}
 
 		// Expired allow-once token does not allow.
@@ -834,6 +839,33 @@ func TestHooksCompactReminderAndHarnessInstall(t *testing.T) {
 			t.Error("expected error for unsupported harness")
 		}
 
+		// PRE130C-SEC-1 defense-in-depth: --settings targeting .git control directories is rejected directly.
+		for _, badSettings := range []string{
+			".git/hooks/pre-push",
+			".git./hooks/pre-push",
+			"GIT~1/config",
+			"~/.git/hooks/pre-push",
+			filepath.Join(repo, ".git", "hooks", "pre-push"),
+		} {
+			if _, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{
+				Harness:      "claude",
+				SettingsPath: badSettings,
+				HomeDir:      home,
+				Env:          env,
+			}); err == nil {
+				t.Errorf("InstallHarnessHooks(--settings %q) succeeded, want .git rejection error", badSettings)
+			}
+		}
+		if _, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{
+			Harness:      "claude",
+			UserLevel:    true,
+			SettingsPath: "hooks/pre-push",
+			HomeDir:      filepath.Join(repo, ".git"),
+			Env:          env,
+		}); err == nil {
+			t.Error("InstallHarnessHooks(--user --home <repo>/.git --settings hooks/pre-push) succeeded, want .git rejection error")
+		}
+
 		// ModeExcluded rejected on install, returns excluded on check.
 		exclOpts := HarnessHookOptions{Config: excludedConfig(), HomeDir: home, Env: env}
 		if _, err := InstallHarnessHooks(ctx, repo, exclOpts); err == nil {
@@ -853,6 +885,101 @@ func TestHooksCompactReminderAndHarnessInstall(t *testing.T) {
 			if _, err := InstallHarnessHooks(ctx, symRepo, HarnessHookOptions{HomeDir: symHome, Env: symEnv}); err == nil {
 				t.Fatal("expected InstallHarnessHooks to reject symlinked .claude directory")
 			}
+		}
+	})
+
+	t.Run("PRE130C_R1_4_UniformDotGitTargetRefusal", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		dotGitDir := filepath.Join(repo, ".git")
+
+		assertNoFile := func(rel string) {
+			t.Helper()
+			if _, err := os.Stat(filepath.Join(dotGitDir, filepath.FromSlash(rel))); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("unexpected artifact inside .git/%s (stat err=%v)", rel, err)
+			}
+		}
+
+		// 1. --user --home <repo>/.git (no --settings) refused for both JSON (claude) and script (cline) harnesses.
+		for _, h := range []string{"claude", "cline"} {
+			if _, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{
+				Harness:   h,
+				UserLevel: true,
+				HomeDir:   dotGitDir,
+				Env:       env,
+			}); err == nil || !strings.Contains(err.Error(), ".git") {
+				t.Errorf("InstallHarnessHooks(--user --home .git, harness=%s) err = %v, want .git refusal", h, err)
+			}
+			if _, err := CheckHarnessHooks(ctx, repo, HarnessHookOptions{
+				Harness:   h,
+				UserLevel: true,
+				HomeDir:   dotGitDir,
+				Env:       env,
+			}); err == nil || !strings.Contains(err.Error(), ".git") {
+				t.Errorf("CheckHarnessHooks(--user --home .git, harness=%s) err = %v, want .git refusal", h, err)
+			}
+		}
+		assertNoFile(".claude/settings.json")
+		assertNoFile("Documents/Cline/Hooks/PreToolUse")
+		assertNoFile(".cline/hooks/PreToolUse")
+
+		// 2. --user --harness hermes with HERMES_HOME=<repo>/.git refused.
+		hermesEnv := make(map[string]string, len(env)+1)
+		for k, v := range env {
+			hermesEnv[k] = v
+		}
+		hermesEnv["HERMES_HOME"] = dotGitDir
+		if _, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{
+			Harness:   "hermes",
+			UserLevel: true,
+			HomeDir:   home,
+			Env:       hermesEnv,
+		}); err == nil || !strings.Contains(err.Error(), ".git") {
+			t.Errorf("InstallHarnessHooks(hermes HERMES_HOME=.git) err = %v, want .git refusal", err)
+		}
+		if _, err := CheckHarnessHooks(ctx, repo, HarnessHookOptions{
+			Harness:   "hermes",
+			UserLevel: true,
+			HomeDir:   home,
+			Env:       hermesEnv,
+		}); err == nil || !strings.Contains(err.Error(), ".git") {
+			t.Errorf("CheckHarnessHooks(hermes HERMES_HOME=.git) err = %v, want .git refusal", err)
+		}
+		assertNoFile("config.yaml")
+
+		// 3. repoRoot = <repo>/.git refused.
+		if _, err := InstallHarnessHooks(ctx, dotGitDir, HarnessHookOptions{
+			Harness: "claude",
+			HomeDir: home,
+			Env:     env,
+		}); err == nil || !strings.Contains(err.Error(), ".git") {
+			t.Errorf("InstallHarnessHooks(repoRoot=.git) err = %v, want .git refusal", err)
+		}
+		assertNoFile(".claude/settings.json")
+
+		// 4. --user with symlinked ~/.claude -> <repo>/.git refused on Unix.
+		if runtime.GOOS != "windows" {
+			symHome := t.TempDir()
+			if err := os.Symlink(dotGitDir, filepath.Join(symHome, ".claude")); err != nil {
+				t.Fatalf("symlink ~/.claude -> .git: %v", err)
+			}
+			if _, err := InstallHarnessHooks(ctx, repo, HarnessHookOptions{
+				Harness:   "claude",
+				UserLevel: true,
+				HomeDir:   symHome,
+				Env:       env,
+			}); err == nil || !strings.Contains(err.Error(), ".git") {
+				t.Errorf("InstallHarnessHooks(--user symlinked ~/.claude -> .git) err = %v, want .git refusal", err)
+			}
+			if _, err := CheckHarnessHooks(ctx, repo, HarnessHookOptions{
+				Harness:   "claude",
+				UserLevel: true,
+				HomeDir:   symHome,
+				Env:       env,
+			}); err == nil || !strings.Contains(err.Error(), ".git") {
+				t.Errorf("CheckHarnessHooks(--user symlinked ~/.claude -> .git) err = %v, want .git refusal", err)
+			}
+			assertNoFile("settings.json")
 		}
 	})
 }

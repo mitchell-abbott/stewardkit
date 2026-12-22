@@ -132,11 +132,42 @@ func branchNamesEqual(a, b string, caseInsensitive bool) bool {
 	return a == b
 }
 
-func bareBranchNameFromRef(ref string) string {
-	if b, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
+func cutRefPrefix(ref, prefix string, caseInsensitive bool) (string, bool) {
+	if !caseInsensitive {
+		return strings.CutPrefix(ref, prefix)
+	}
+	if len(ref) < len(prefix) {
+		return ref, false
+	}
+	for i := 0; i < len(prefix); i++ {
+		a, b := ref[i], prefix[i]
+		if a >= 'A' && a <= 'Z' {
+			a += 'a' - 'A'
+		}
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if a != b {
+			return ref, false
+		}
+	}
+	return ref[len(prefix):], true
+}
+
+func hasRefPrefix(ref, prefix string, caseInsensitive bool) bool {
+	_, ok := cutRefPrefix(ref, prefix, caseInsensitive)
+	return ok
+}
+
+func isPrePushBranchUpdate(u prePushUpdate, caseInsensitive bool) bool {
+	return hasRefPrefix(u.RemoteRef, "refs/heads/", caseInsensitive) && u.LocalSHA != "" && !isZeroOID(u.LocalSHA)
+}
+
+func bareBranchNameFromRef(ref string, caseInsensitive bool) string {
+	if b, ok := cutRefPrefix(ref, "refs/heads/", caseInsensitive); ok {
 		return b
 	}
-	if rem, ok := strings.CutPrefix(ref, "refs/remotes/"); ok {
+	if rem, ok := cutRefPrefix(ref, "refs/remotes/", caseInsensitive); ok {
 		if _, b, hasSlash := strings.Cut(rem, "/"); hasSlash {
 			return b
 		}
@@ -215,21 +246,27 @@ func normalizeConfigRelPath(raw string, platform string) string {
 	return strings.Trim(s, "/")
 }
 
-func pathMatchesProtectedEntry(relPath, protectedEntry string, caseInsensitive bool, platform string) bool {
-	pat := normalizeConfigRelPath(protectedEntry, platform)
-	if pat == "" {
-		return false
-	}
+func normalizeCandidateRelPath(relPath string, caseInsensitive bool) string {
 	cand := relPath
 	for strings.HasPrefix(cand, "./") {
 		cand = cand[2:]
 	}
 	cand = strings.TrimRight(cand, "/")
 	if caseInsensitive {
-		candLower := strings.ToLower(cand)
-		patLower := strings.ToLower(pat)
-		return candLower == patLower || strings.HasPrefix(candLower, patLower+"/")
+		return strings.ToLower(cand)
 	}
+	return cand
+}
+
+func pathMatchesProtectedEntry(relPath, protectedEntry string, caseInsensitive bool, platform string) bool {
+	pat := normalizeConfigRelPath(protectedEntry, platform)
+	if pat == "" {
+		return false
+	}
+	if caseInsensitive {
+		pat = strings.ToLower(pat)
+	}
+	cand := normalizeCandidateRelPath(relPath, caseInsensitive)
 	return cand == pat || strings.HasPrefix(cand, pat+"/")
 }
 
@@ -237,15 +274,41 @@ func matchProtectedFiles(paths []string, protected []string, caseInsensitive boo
 	if len(paths) == 0 || len(protected) == 0 {
 		return nil
 	}
+	type normProtected struct {
+		exact  string
+		prefix string
+	}
+	normProt := make([]normProtected, 0, len(protected))
+	seenProt := make(map[string]bool, len(protected))
+	for _, prot := range protected {
+		pat := normalizeConfigRelPath(prot, platform)
+		if pat == "" {
+			continue
+		}
+		if caseInsensitive {
+			pat = strings.ToLower(pat)
+		}
+		if seenProt[pat] {
+			continue
+		}
+		seenProt[pat] = true
+		normProt = append(normProt, normProtected{exact: pat, prefix: pat + "/"})
+	}
+	if len(normProt) == 0 {
+		return nil
+	}
+
 	var hits []string
-	seen := make(map[string]bool)
+	seenPath := make(map[string]bool, len(paths))
 	for _, p := range paths {
-		for _, prot := range protected {
-			if pathMatchesProtectedEntry(p, prot, caseInsensitive, platform) {
-				if !seen[p] {
-					seen[p] = true
-					hits = append(hits, p)
-				}
+		if seenPath[p] {
+			continue
+		}
+		seenPath[p] = true
+		cand := normalizeCandidateRelPath(p, caseInsensitive)
+		for _, np := range normProt {
+			if cand == np.exact || strings.HasPrefix(cand, np.prefix) {
+				hits = append(hits, p)
 				break
 			}
 		}
@@ -449,7 +512,7 @@ func summarizeHookChecks(hookName string, list []checks.CheckResult) (blocked bo
 	return false, fmt.Sprintf("%s passed (%d checks)", hookName, len(list))
 }
 
-func checkPreCommitDefaultBranch(ctx context.Context, gitTop, effectiveBase string, allowDefaultBranch, isInitialRepoCommit bool) checks.CheckResult {
+func checkPreCommitDefaultBranch(ctx context.Context, gitTop, effectiveBase string, caseInsensitive, allowDefaultBranch, isInitialRepoCommit bool) checks.CheckResult {
 	if isInitialRepoCommit {
 		return checks.CheckResult{
 			Name:   "default_branch",
@@ -458,7 +521,7 @@ func checkPreCommitDefaultBranch(ctx context.Context, gitTop, effectiveBase stri
 		}
 	}
 	branch := currentBranchOrUnborn(ctx, gitTop)
-	if branch != "" && branch != "HEAD" && branch == effectiveBase {
+	if branch != "" && branch != "HEAD" && branchNamesEqual(branch, effectiveBase, caseInsensitive) {
 		if allowDefaultBranch {
 			return checks.CheckResult{
 				Name:   "default_branch",
@@ -579,7 +642,8 @@ func checkPreCommitSecretScan(ctx context.Context, gitTop, repoSubpath string, c
 	diffRes, diffErr := gitutil.RunGit(
 		ctx, gitTop,
 		"-c", "core.quotepath=false",
-		"diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", "--",
+		"diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color",
+		"--src-prefix=a/", "--dst-prefix=b/", "-U0", "--",
 	)
 	if diffErr != nil {
 		return checks.CheckResult{
@@ -588,7 +652,7 @@ func checkPreCommitSecretScan(ctx context.Context, gitTop, repoSubpath string, c
 			Detail: fmt.Sprintf("unable to inspect staged diff for secrets: %s", gitutil.FormatGitErrDetail(diffErr, diffRes.Stderr)),
 		}
 	}
-	findings := prescreens.ScanDiffSecretsWithOptions(diffRes.Stdout, repoSubpath, nil, caseInsensitive)
+	findings := prescreens.ScanDiffSecretsWithOptions(diffRes.Stdout, "", nil, false)
 	if len(findings) == 0 {
 		return checks.CheckResult{
 			Name:   "secret_scan",
@@ -602,7 +666,13 @@ func checkPreCommitSecretScan(ctx context.Context, gitTop, repoSubpath string, c
 		if f.Line != nil {
 			ln = *f.Line
 		}
-		parts = append(parts, fmt.Sprintf("%s:%d (%s)", prescreens.RedactSecretsInText(f.Path), ln, f.RuleID))
+		displayPath := f.Path
+		if repoSubpath != "" {
+			if rel, ok := prescreens.ToRepoRel(f.Path, repoSubpath, caseInsensitive); ok && rel != "" && rel != "." {
+				displayPath = rel
+			}
+		}
+		parts = append(parts, fmt.Sprintf("%s:%d (%s)", prescreens.RedactSecretsInText(displayPath), ln, f.RuleID))
 	}
 	return checks.CheckResult{
 		Name:   "secret_scan",
@@ -697,7 +767,7 @@ func runPreCommitHook(
 	stagedACMR, stagedAll := parseStagedNameStatusZ(stagedRes.Stdout)
 
 	results := make([]checks.CheckResult, 0, 7)
-	results = append(results, checkPreCommitDefaultBranch(ctx, gitTop, defaultBranch, allowDefaultBranch, isInitialRepoCommit))
+	results = append(results, checkPreCommitDefaultBranch(ctx, gitTop, defaultBranch, caseInsensitive, allowDefaultBranch, isInitialRepoCommit))
 	results = append(results, checkPreCommitBlockedGlobs(stagedACMR, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, cfg))
 	results = append(results, checkPreCommitProtectedFiles(stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, allowProtected, isInitialRepoCommit, opts.Platform, cfg))
 	results = append(results, checkPreCommitSecretScan(ctx, gitTop, repoSubpath, caseInsensitive))
@@ -753,12 +823,12 @@ func parsePrePushStdin(stdin io.Reader) ([]prePushUpdate, error) {
 	return updates, nil
 }
 
-func normalizePreCommitBranchRef(raw string) string {
+func normalizePreCommitBranchRef(raw string, caseInsensitive bool) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	if strings.HasPrefix(s, "refs/") {
+	if hasRefPrefix(s, "refs/", caseInsensitive) {
 		return s
 	}
 	return "refs/heads/" + s
@@ -789,7 +859,7 @@ func resolvePreCommitOID(ctx context.Context, gitTop, raw, envName string) (stri
 func resolvePrePushUpdates(
 	ctx context.Context,
 	gitTop string,
-	hasHead bool,
+	caseInsensitive, hasHead bool,
 	headSHA string,
 	stdin io.Reader,
 	opts GitHookOptions,
@@ -828,9 +898,9 @@ func resolvePrePushUpdates(
 			}
 		}
 
-		remoteRef := normalizePreCommitBranchRef(remoteBranch)
+		remoteRef := normalizePreCommitBranchRef(remoteBranch, caseInsensitive)
 		if remoteRef == "" {
-			remoteRef = normalizePreCommitBranchRef(localBranch)
+			remoteRef = normalizePreCommitBranchRef(localBranch, caseInsensitive)
 		}
 		if remoteRef == "" {
 			if branch := currentBranchOrUnborn(ctx, gitTop); branch != "" {
@@ -840,7 +910,7 @@ func resolvePrePushUpdates(
 			}
 		}
 
-		localRef := normalizePreCommitBranchRef(localBranch)
+		localRef := normalizePreCommitBranchRef(localBranch, caseInsensitive)
 		if localRef == "" {
 			localRef = remoteRef
 		}
@@ -899,11 +969,11 @@ func checkPrePushNoForcePush(ctx context.Context, gitTop string, updates []prePu
 	}
 }
 
-func checkPrePushDefaultBranch(cfg *config.Config, effectiveBase string, allowDefaultBranch bool, updates []prePushUpdate) checks.CheckResult {
+func checkPrePushDefaultBranch(cfg *config.Config, effectiveBase string, caseInsensitive, allowDefaultBranch bool, updates []prePushUpdate) checks.CheckResult {
 	defaultBranchRef := "refs/heads/" + effectiveBase
 	pushesDefault := false
 	for _, u := range updates {
-		if u.RemoteRef == defaultBranchRef {
+		if branchNamesEqual(u.RemoteRef, defaultBranchRef, caseInsensitive) {
 			pushesDefault = true
 			break
 		}
@@ -969,9 +1039,9 @@ func isSelfReferentialPrePushBase(normalizedBase, rawBase string, u prePushUpdat
 	if normalizedBase == "" && rawBase == "" {
 		return false
 	}
-	localBare := bareBranchNameFromRef(u.LocalRef)
-	remoteBare := bareBranchNameFromRef(u.RemoteRef)
-	rawBare := bareBranchNameFromRef(rawBase)
+	localBare := bareBranchNameFromRef(u.LocalRef, caseInsensitive)
+	remoteBare := bareBranchNameFromRef(u.RemoteRef, caseInsensitive)
+	rawBare := bareBranchNameFromRef(rawBase, caseInsensitive)
 	for _, base := range []string{normalizedBase, rawBare} {
 		if branchNamesEqual(base, localBare, caseInsensitive) || branchNamesEqual(base, remoteBare, caseInsensitive) {
 			return true
@@ -999,7 +1069,7 @@ func checkPrePushSweepReceipt(
 
 	var branchUpdates []prePushUpdate
 	for _, u := range updates {
-		if strings.HasPrefix(u.RemoteRef, "refs/heads/") && u.LocalSHA != "" && !isZeroOID(u.LocalSHA) {
+		if isPrePushBranchUpdate(u, caseInsensitive) {
 			branchUpdates = append(branchUpdates, u)
 		}
 	}
@@ -1115,7 +1185,7 @@ func runPrePushHook(
 	stdin io.Reader,
 	opts GitHookOptions,
 ) ([]checks.CheckResult, error) {
-	updates, err := resolvePrePushUpdates(ctx, gitTop, hasHead, headSHA, stdin, opts)
+	updates, err := resolvePrePushUpdates(ctx, gitTop, caseInsensitive, hasHead, headSHA, stdin, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -1126,7 +1196,7 @@ func runPrePushHook(
 	selfRefPush := false
 	if explicitBaseSet {
 		for _, u := range updates {
-			if strings.HasPrefix(u.RemoteRef, "refs/heads/") && u.LocalSHA != "" && !isZeroOID(u.LocalSHA) &&
+			if isPrePushBranchUpdate(u, caseInsensitive) &&
 				isSelfReferentialPrePushBase(normalizedBase, diffBase, u, caseInsensitive) {
 				selfRefPush = true
 				break
@@ -1147,7 +1217,7 @@ func runPrePushHook(
 
 	results := make([]checks.CheckResult, 0, 5)
 	results = append(results, checkPrePushNoForcePush(ctx, gitTop, updates))
-	results = append(results, checkPrePushDefaultBranch(cfg, defaultBranch, allowDefaultBranch, updates))
+	results = append(results, checkPrePushDefaultBranch(cfg, defaultBranch, caseInsensitive, allowDefaultBranch, updates))
 	results = append(results, checkPrePushSweepReceipt(ctx, resolvedRepo, gitTop, repoSubpath, cfg, diffBase, normalizedBase, explicitBaseSet, caseInsensitive, hasHead, updates, opts))
 	results = append(results, barCheck)
 	results = append(results, runTestsParityHookCheck(resolvedRepo, cfg))

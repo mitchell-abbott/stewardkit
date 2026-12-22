@@ -6998,7 +6998,7 @@ func TestPrepareSweepWave4AGates(t *testing.T) {
 	t.Run("non_convergence", func(t *testing.T) {
 		t.Parallel()
 		home, repo := initProjectRepo(t, t.TempDir(), nil)
-		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'round3'\n")
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'round2'\n")
 		writeFile(t, filepath.Join(repo, "docs", "findings.md"), strings.Join([]string{
 			"# Findings",
 			"",
@@ -7006,30 +7006,127 @@ func TestPrepareSweepWave4AGates(t *testing.T) {
 			"| ID | Triage | Bar | Status | Summary |",
 			"|---|---|---|---|---|",
 			"| R1-F1 | Kept | Bug | Closed | First bug in src/app.py:2 |",
-			"| R2-F1 | Kept | Bug | Closed | Regression in src/app.py:2 |",
-			"| R3-F1 | Kept | Bug | Open | Third-round bug in src/app.py:2 |",
+			"| R2-F1 | Kept | Bug | Open | Second-round regression in src/app.py:2 |",
 			"",
 		}, "\n"))
 		runGitTest(t, repo, "add", "-A")
-		runGitTest(t, repo, "commit", "-m", "three consecutive rounds on same file")
+		runGitTest(t, repo, "commit", "-m", "two consecutive rounds on same file")
 
-		rep, err := PrepareSweep(ctx, repo, SweepOptions{
+		// 1. Default (AckNonConvergence=false): 2 consecutive rounds FAIL sweep-prep and refuse --freeze!
+		repFail, err := PrepareSweep(ctx, repo, SweepOptions{
 			HomeDir:       home,
 			IncludeSkills: Bool(false),
+			Freeze:        true,
 			DiskUsageFn:   ampleDisk,
 		})
 		if err != nil {
-			t.Fatalf("PrepareSweep(non_convergence) failed: %v", err)
+			t.Fatalf("PrepareSweep(non_convergence fail) failed: %v", err)
 		}
-		if !rep.OK {
-			t.Fatalf("expected OK=true (non_convergence is WARN, not FAIL), checks=%+v", rep.Checks)
+		if repFail.OK {
+			t.Fatalf("expected OK=false without --ack-non-convergence, checks=%+v", repFail.Checks)
 		}
-		nc, ok := findCheck(rep.Checks, "non_convergence")
-		if !ok || nc.Status != checks.StatusWarn {
-			t.Fatalf("expected non_convergence WARN, got (%+v, ok=%v)", nc, ok)
+		if repFail.FreezeActive {
+			t.Fatalf("expected FreezeActive=false when non_convergence fails, got FreezePath=%q", repFail.FreezePath)
 		}
-		if !strings.Contains(nc.Detail, "src/app.py") || !strings.Contains(nc.Detail, "R1-R3") {
-			t.Errorf("expected non_convergence detail to cite src/app.py and R1-R3, got %q", nc.Detail)
+		freezeState, fErr := sweepreceipt.ReadFreezeState(ctx, repo, sweepreceipt.FreezeOptions{HomeDir: home})
+		if fErr != nil || freezeState.Active {
+			t.Fatalf("expected no active freeze lockfile after non_convergence FAIL, got state=%+v err=%v", freezeState, fErr)
+		}
+		ncFail, ok := findCheck(repFail.Checks, "non_convergence")
+		if !ok || ncFail.Status != checks.StatusFail {
+			t.Fatalf("expected non_convergence FAIL, got (%+v, ok=%v)", ncFail, ok)
+		}
+		if !strings.Contains(ncFail.Detail, "src/app.py") || !strings.Contains(ncFail.Detail, "R1-R2") || !strings.Contains(ncFail.Detail, "--ack-non-convergence") {
+			t.Errorf("expected non_convergence FAIL detail to cite src/app.py, R1-R2, and --ack-non-convergence, got %q", ncFail.Detail)
+		}
+
+		// 2. AckNonConvergence=true: downgrades non_convergence to WARN, returns OK=true, and acquires --freeze!
+		repAck, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:           home,
+			IncludeSkills:     Bool(false),
+			Freeze:            true,
+			AckNonConvergence: true,
+			DiskUsageFn:       ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(non_convergence ack) failed: %v", err)
+		}
+		if !repAck.OK || !repAck.FreezeActive {
+			t.Fatalf("expected OK=true and FreezeActive=true with AckNonConvergence=true, got ok=%v freeze=%v checks=%+v", repAck.OK, repAck.FreezeActive, repAck.Checks)
+		}
+		ncAck, ok := findCheck(repAck.Checks, "non_convergence")
+		if !ok || ncAck.Status != checks.StatusWarn || !strings.Contains(ncAck.Detail, "acknowledged via --ack-non-convergence") {
+			t.Fatalf("expected non_convergence WARN with ack note, got (%+v, ok=%v)", ncAck, ok)
+		}
+		if _, rErr := sweepreceipt.ReleaseFreeze(ctx, repo, sweepreceipt.FreezeOptions{HomeDir: home}); rErr != nil {
+			t.Fatalf("ReleaseFreeze: %v", rErr)
+		}
+
+		// 3. --pre-commit mode also enforces fail-closed non_convergence unless AckNonConvergence=true.
+		writeFile(t, filepath.Join(repo, "src", "app.py"), "def greet() -> str:\n    return 'round2-fix'\n")
+		pcFail, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:       home,
+			IncludeSkills: Bool(false),
+			PreCommit:     true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(pre-commit non_convergence fail) failed: %v", err)
+		}
+		if pcFail.OK {
+			t.Fatalf("expected pre-commit OK=false on 2-round non-convergence without ack, checks=%+v", pcFail.Checks)
+		}
+		if pcNC, ok := findCheck(pcFail.Checks, "non_convergence"); !ok || pcNC.Status != checks.StatusFail {
+			t.Fatalf("expected pre-commit non_convergence FAIL, got (%+v, ok=%v)", pcNC, ok)
+		}
+		pcAck, err := PrepareSweep(ctx, repo, SweepOptions{
+			HomeDir:           home,
+			IncludeSkills:     Bool(false),
+			PreCommit:         true,
+			AckNonConvergence: true,
+			DiskUsageFn:       ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(pre-commit non_convergence ack) failed: %v", err)
+		}
+		if !pcAck.OK {
+			t.Fatalf("expected pre-commit OK=true with AckNonConvergence=true, checks=%+v", pcAck.Checks)
+		}
+		if pcNC, ok := findCheck(pcAck.Checks, "non_convergence"); !ok || pcNC.Status != checks.StatusWarn {
+			t.Fatalf("expected pre-commit non_convergence WARN with ack, got (%+v, ok=%v)", pcNC, ok)
+		}
+
+		// 4. Light profile skips non_convergence in --pre-commit mode (config-matrix parity).
+		lightHome, lightRepo := initProjectRepo(t, t.TempDir(), func(c *config.Config) {
+			c.Profile = "light"
+		})
+		writeFile(t, filepath.Join(lightRepo, "docs", "findings.md"), strings.Join([]string{
+			"# Findings",
+			"",
+			"## Active Branch Findings",
+			"| ID | Triage | Bar | Status | Summary |",
+			"|---|---|---|---|---|",
+			"| R1-F1 | Kept | Bug | Closed | First bug in src/app.py:2 |",
+			"| R2-F1 | Kept | Bug | Open | Second-round regression in src/app.py:2 |",
+			"",
+		}, "\n"))
+		runGitTest(t, lightRepo, "add", "-A")
+		runGitTest(t, lightRepo, "commit", "-m", "light profile two rounds")
+		writeFile(t, filepath.Join(lightRepo, "src", "app.py"), "def greet() -> str:\n    return 'light-fix'\n")
+		pcLight, err := PrepareSweep(ctx, lightRepo, SweepOptions{
+			HomeDir:       lightHome,
+			IncludeSkills: Bool(false),
+			PreCommit:     true,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(light pre-commit) failed: %v", err)
+		}
+		if !pcLight.OK {
+			t.Fatalf("expected light profile pre-commit OK=true without --ack-non-convergence, checks=%+v", pcLight.Checks)
+		}
+		if pcNC, ok := findCheck(pcLight.Checks, "non_convergence"); ok {
+			t.Errorf("expected light profile pre-commit to skip non_convergence, got %+v", pcNC)
 		}
 	})
 

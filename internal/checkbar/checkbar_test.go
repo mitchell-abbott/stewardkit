@@ -5353,6 +5353,34 @@ func TestCheckBarWave4AGates(t *testing.T) {
 		if fh := findCheck(t, lightRep.Checks, "findings_hygiene"); fh.Status != checks.StatusPass || !strings.Contains(fh.Detail, "light") {
 			t.Errorf("light findings_hygiene = %+v, want PASS skipped in light profile", fh)
 		}
+
+		// 4. 2+ consecutive rounds on the same file emit conditional non_convergence WARN
+		// right after findings_hygiene while keeping rep.OK=true (non-blocking for CI).
+		nonConvFindings := validFindings + "| `R1-1` | Keep | Bug | Closed | First fix in `internal/app.go:10` |\n| `R2-1` | Keep | Bug | Closed | Second round fix in `internal/app.go:20` |\n"
+		writeFileTest(t, repo, "docs/findings.md", nonConvFindings)
+		ncRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("non_convergence RunCheckBar failed: %v", err)
+		}
+		if !ncRep.OK {
+			t.Fatalf("expected OK=true when non_convergence is WARN, got checks=%+v", ncRep.Checks)
+		}
+		if fh := findCheck(t, ncRep.Checks, "findings_hygiene"); fh.Status != checks.StatusPass {
+			t.Errorf("findings_hygiene = %+v, want PASS", fh)
+		}
+		ncChk := findCheck(t, ncRep.Checks, "non_convergence")
+		if ncChk.Status != checks.StatusWarn || !strings.Contains(ncChk.Detail, "2+ consecutive rounds") || !strings.Contains(ncChk.Detail, "internal/app.go (R1-R2)") {
+			t.Errorf("check-bar non_convergence = %+v, want WARN mentioning 2+ consecutive rounds and internal/app.go (R1-R2)", ncChk)
+		}
+		lightNCRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false), Config: lightCfg})
+		if err != nil {
+			t.Fatalf("light non_convergence RunCheckBar failed: %v", err)
+		}
+		for _, c := range lightNCRep.Checks {
+			if c.Name == "non_convergence" {
+				t.Errorf("light profile check-bar must not emit non_convergence, got %+v", c)
+			}
+		}
 	})
 
 	t.Run("Round2_SEC4_InHunkSpoofing", func(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
@@ -425,6 +426,185 @@ func TestHooksGitRunHardeningRegressions(t *testing.T) {
 		}
 		if c := findHookCheck(t, resValid.Checks, "fix_verify_receipt"); c.Status != checks.StatusPass {
 			t.Errorf("valid fix_verify_receipt = %+v, want PASS", c)
+		}
+	})
+
+	t.Run("PRE130C_R1_5_IgnorecaseDefaultBranchPreCommitAndPrePush", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		runGit := func(args ...string) string {
+			t.Helper()
+			res, err := gitutil.RunGit(ctx, repo, args...)
+			if err != nil {
+				t.Fatalf("git %v: %v (stderr: %s)", args, err, res.Stderr)
+			}
+			return strings.TrimSpace(res.Stdout)
+		}
+
+		// Enable core.ignorecase=true and rename default branch main -> MAIN (2-step for case-insensitive FS)
+		// while config has default_branch = "main".
+		runGit("config", "core.ignorecase", "true")
+		runGit("branch", "-m", "main", "main_tmp")
+		runGit("branch", "-m", "main_tmp", "MAIN")
+		headSHA := runGit("rev-parse", "HEAD")
+
+		// 1. pre-commit on MAIN must block default_branch under core.ignorecase=true.
+		if err := os.WriteFile(filepath.Join(repo, "ok.go"), []byte("package app\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "ok.go")
+		pcRes, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("RunGitHook(pre-commit on MAIN): %v", err)
+		}
+		if pcRes.OK || !pcRes.Blocked {
+			t.Errorf("pre-commit on MAIN (core.ignorecase=true) = %+v, want blocked", pcRes)
+		}
+		if c := findHookCheck(t, pcRes.Checks, "default_branch"); c.Status != checks.StatusFail {
+			t.Errorf("pre-commit default_branch on MAIN = %+v, want FAIL", c)
+		}
+
+		// 2. pre-push targeting refs/heads/MAIN must block default_branch_push under core.ignorecase=true.
+		zeroOID := strings.Repeat("0", 40)
+		pushMainStdin := strings.NewReader("refs/heads/MAIN " + headSHA + " refs/heads/MAIN " + zeroOID + "\n")
+		ppMainRes, err := RunGitHook(ctx, repo, "pre-push", nil, pushMainStdin, GitHookOptions{
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("RunGitHook(pre-push to MAIN): %v", err)
+		}
+		if ppMainRes.OK || !ppMainRes.Blocked {
+			t.Errorf("pre-push to refs/heads/MAIN (core.ignorecase=true) = %+v, want blocked", ppMainRes)
+		}
+		if c := findHookCheck(t, ppMainRes.Checks, "default_branch_push"); c.Status != checks.StatusFail {
+			t.Errorf("pre-push default_branch_push to MAIN = %+v, want FAIL", c)
+		}
+
+		// 3. Switching to a feature branch feat/ok passes default_branch on pre-commit and default_branch_push on pre-push.
+		runGit("checkout", "-b", "feat/ok")
+		pcFeatRes, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("RunGitHook(pre-commit on feat/ok): %v", err)
+		}
+		if c := findHookCheck(t, pcFeatRes.Checks, "default_branch"); c.Status != checks.StatusPass {
+			t.Errorf("pre-commit default_branch on feat/ok = %+v, want PASS", c)
+		}
+
+		pushFeatStdin := strings.NewReader("refs/heads/feat/ok " + headSHA + " refs/heads/feat/ok " + zeroOID + "\n")
+		ppFeatRes, err := RunGitHook(ctx, repo, "pre-push", nil, pushFeatStdin, GitHookOptions{
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("RunGitHook(pre-push to feat/ok): %v", err)
+		}
+		if c := findHookCheck(t, ppFeatRes.Checks, "default_branch_push"); c.Status != checks.StatusPass {
+			t.Errorf("pre-push default_branch_push to feat/ok = %+v, want PASS", c)
+		}
+	})
+
+	t.Run("PRE130C_R2_3_IgnorecaseRefPrefixPrePushGuards", func(t *testing.T) {
+		t.Parallel()
+		repo, home, baseEnv := initTestGitRepo(t, minimalProjectTOML)
+		runGit := func(args ...string) string {
+			t.Helper()
+			res, err := gitutil.RunGit(ctx, repo, args...)
+			if err != nil {
+				t.Fatalf("git %v: %v (stderr: %s)", args, err, res.Stderr)
+			}
+			return strings.TrimSpace(res.Stdout)
+		}
+
+		runGit("config", "core.ignorecase", "true")
+		runGit("checkout", "-b", "release/next")
+		baseSHA := runGit("rev-parse", "HEAD")
+		runGit("checkout", "-b", "feat/unswept")
+		if err := os.WriteFile(filepath.Join(repo, "unswept.go"), []byte("package app\n\nfunc Unswept() int { return 1 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "unswept.go")
+		runGit("commit", "-m", "unswept feature commit")
+		headSHA := runGit("rev-parse", "HEAD")
+		zeroOID := strings.Repeat("0", 40)
+
+		// 1. Pushing refs/HEADS/feat/unswept under core.ignorecase=true MUST fail sweep_receipt (Hard Ban #2).
+		unsweptStdin := strings.NewReader("refs/heads/feat/unswept " + headSHA + " refs/HEADS/feat/unswept " + zeroOID + "\n")
+		resUnswept, err := RunGitHook(ctx, repo, "pre-push", nil, unsweptStdin, GitHookOptions{
+			HomeDir: home,
+			Env:     baseEnv,
+		})
+		if err != nil {
+			t.Fatalf("RunGitHook(pre-push refs/HEADS/feat/unswept): %v", err)
+		}
+		if resUnswept.OK || !resUnswept.Blocked {
+			t.Errorf("pre-push refs/HEADS/feat/unswept = %+v, want blocked", resUnswept)
+		}
+		if c := findHookCheck(t, resUnswept.Checks, "sweep_receipt"); c.Status != checks.StatusFail {
+			t.Errorf("sweep_receipt for refs/HEADS/feat/unswept = %+v, want FAIL", c)
+		}
+
+		// 2. Pushing refs/HEADS/release/next when STEWARDKIT_BASE_REF=release/next under core.ignorecase=true
+		// MUST trigger self-referential base protection on BOTH sweep_receipt and check_bar.
+		envBase := make(map[string]string, len(baseEnv)+1)
+		for k, v := range baseEnv {
+			envBase[k] = v
+		}
+		envBase["STEWARDKIT_BASE_REF"] = "release/next"
+		selfRefStdin := strings.NewReader("refs/heads/release/next " + baseSHA + " refs/HEADS/release/next " + zeroOID + "\n")
+		resSelfRef, err := RunGitHook(ctx, repo, "pre-push", nil, selfRefStdin, GitHookOptions{
+			HomeDir: home,
+			Env:     envBase,
+		})
+		if err != nil {
+			t.Fatalf("RunGitHook(pre-push self-ref refs/HEADS/release/next): %v", err)
+		}
+		if resSelfRef.OK || !resSelfRef.Blocked {
+			t.Errorf("pre-push self-ref refs/HEADS/release/next = %+v, want blocked", resSelfRef)
+		}
+		if c := findHookCheck(t, resSelfRef.Checks, "check_bar"); c.Status != checks.StatusFail || !strings.Contains(c.Detail, "cannot match pushed branch ref") {
+			t.Errorf("check_bar for self-ref refs/HEADS/release/next = %+v, want FAIL cannot match pushed branch ref", c)
+		}
+		if c := findHookCheck(t, resSelfRef.Checks, "sweep_receipt"); c.Status != checks.StatusFail || !strings.Contains(c.Detail, "cannot match pushed branch ref") {
+			t.Errorf("sweep_receipt for self-ref refs/HEADS/release/next = %+v, want FAIL cannot match pushed branch ref", c)
+		}
+
+		// Direct check: refs/REMOTES/origin/release/next base ref vs refs/HEADS/release/next push triggers self-ref when caseInsensitive=true.
+		if !isSelfReferentialPrePushBase("", "refs/REMOTES/origin/release/next", prePushUpdate{
+			LocalRef:  "refs/HEADS/release/next",
+			LocalSHA:  baseSHA,
+			RemoteRef: "refs/HEADS/release/next",
+			RemoteSHA: zeroOID,
+		}, true) {
+			t.Errorf("isSelfReferentialPrePushBase(refs/REMOTES/origin/release/next vs refs/HEADS/release/next, icase=true) = false, want true")
+		}
+
+		// 3. PRE_COMMIT_REMOTE_BRANCH=REFS/HEADS/main under core.ignorecase=true MUST NOT rewrite to
+		// refs/heads/REFS/HEADS/main and MUST fail default_branch_push.
+		envPCMain := make(map[string]string, len(baseEnv)+2)
+		for k, v := range baseEnv {
+			envPCMain[k] = v
+		}
+		envPCMain["PRE_COMMIT_REMOTE_BRANCH"] = "REFS/HEADS/main"
+		envPCMain["PRE_COMMIT_TO_REF"] = headSHA
+		resPCMain, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(""), GitHookOptions{
+			HomeDir: home,
+			Env:     envPCMain,
+		})
+		if err != nil {
+			t.Fatalf("RunGitHook(pre-push PRE_COMMIT_REMOTE_BRANCH=REFS/HEADS/main): %v", err)
+		}
+		if resPCMain.OK || !resPCMain.Blocked {
+			t.Errorf("pre-push PRE_COMMIT_REMOTE_BRANCH=REFS/HEADS/main = %+v, want blocked", resPCMain)
+		}
+		if c := findHookCheck(t, resPCMain.Checks, "default_branch_push"); c.Status != checks.StatusFail {
+			t.Errorf("default_branch_push for PRE_COMMIT_REMOTE_BRANCH=REFS/HEADS/main = %+v, want FAIL", c)
 		}
 	})
 }
@@ -849,7 +1029,9 @@ func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
 			t.Errorf("toRepoRelativePaths(Services/API, caseInsensitive=true) = %v, want [app.go]", gotASCII)
 		}
 
-		// PRE130B-SEC-4b: checkPreCommitSecretScan honors caseInsensitive for monorepo subpaths.
+		// PRE130B-SEC-4b & PRE130C-SEC-1 sibling: checkPreCommitSecretScan scans the entire staged diff
+		// (normalizing in-subpath paths to repo-relative when matched, and still catching out-of-subpath
+		// staged secrets in sibling monorepo directories so they are never committed silently).
 		monoRepo, _, _ := initTestGitRepo(t, minimalProjectTOML)
 		runTestGit(t, monoRepo, "checkout", "-b", "feat/sec4-ci-mono")
 		runTestGit(t, monoRepo, "config", "core.ignorecase", "true")
@@ -857,12 +1039,19 @@ func TestGitHooksRunRollingReleaseBaseRefOverride(t *testing.T) {
 		writeTestFile(t, filepath.Join(monoRepo, "SERVICES", "API", "secret.go"), "package api\nconst t = \""+synthTok+"\"\n", 0o644)
 		runTestGit(t, monoRepo, "add", "SERVICES/API/secret.go")
 		resCI := checkPreCommitSecretScan(ctx, monoRepo, "services/api", true)
-		if resCI.Status != checks.StatusFail || !strings.Contains(resCI.Detail, "github_token") {
-			t.Errorf("checkPreCommitSecretScan(caseInsensitive=true) = %+v, want FAIL/github_token", resCI)
+		if resCI.Status != checks.StatusFail || !strings.Contains(resCI.Detail, "secret.go:2 (github_token)") {
+			t.Errorf("checkPreCommitSecretScan(caseInsensitive=true) = %+v, want FAIL normalizing to secret.go:2 (github_token)", resCI)
 		}
 		resCS := checkPreCommitSecretScan(ctx, monoRepo, "services/api", false)
-		if resCS.Status != checks.StatusPass {
-			t.Errorf("checkPreCommitSecretScan(caseInsensitive=false) = %+v, want PASS", resCS)
+		if resCS.Status != checks.StatusFail || !strings.Contains(resCS.Detail, "SERVICES/API/secret.go:2 (github_token)") {
+			t.Errorf("checkPreCommitSecretScan(caseInsensitive=false) = %+v, want FAIL keeping git-top path SERVICES/API/secret.go:2", resCS)
+		}
+		runTestGit(t, monoRepo, "reset", "HEAD", "--", "SERVICES/API/secret.go")
+		writeTestFile(t, filepath.Join(monoRepo, "other-service", "leak.go"), "package other\nconst k = \""+synthTok+"\"\n", 0o644)
+		runTestGit(t, monoRepo, "add", "other-service/leak.go")
+		resSibling := checkPreCommitSecretScan(ctx, monoRepo, "services/api", true)
+		if resSibling.Status != checks.StatusFail || !strings.Contains(resSibling.Detail, "other-service/leak.go:2 (github_token)") {
+			t.Errorf("checkPreCommitSecretScan(out-of-subpath sibling) = %+v, want FAIL citing other-service/leak.go:2", resSibling)
 		}
 
 		// PRE130B-SEC-5: readCommitMsgFileSafe rejects symlink/../ collapse, trailing separators, dot leaves, and NUL bytes.
