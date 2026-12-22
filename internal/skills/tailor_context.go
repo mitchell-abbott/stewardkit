@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/pelletier/go-toml/v2"
+	"go.yaml.in/yaml/v4"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
@@ -114,9 +115,6 @@ var (
 	godotFeaturesRE     = regexp.MustCompile(`config/features=PackedStringArray\(([^)]+)\)`)
 	godotNameRE         = regexp.MustCompile(`config/name="([^"]{1,128})"`)
 	zigMinVerRE         = regexp.MustCompile(`minimum_zig_version\s*=\s*"([^"]{1,32})"`)
-	helmAPIVerRE        = regexp.MustCompile(`^\s*apiVersion:\s*["']?([^"'\r\n#]{1,32})["']?(?:\s*(?:#.*)?)?$`)
-	helmAppVerRE        = regexp.MustCompile(`^\s*appVersion:\s*["']?([^"'\r\n#]{1,32})["']?(?:\s*(?:#.*)?)?$`)
-	helmDepNameRE       = regexp.MustCompile(`^\s*-\s*name:\s*["']?([A-Za-z0-9_.-]{1,64})["']?(?:\s*(?:#.*)?)?$`)
 	rDescVerRE          = regexp.MustCompile(`(?i)\bR\s*\(([^)]{1,32})\)`)
 	rDescPkgRE          = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9.]{0,63})(?:[\s(]|$)`)
 	cpanRequiresRE      = regexp.MustCompile(`^\s*(?:requires|recommends|suggests)\s+["']([^"']{1,128})["'](?:\s*,\s*["']([^"']{1,32})["'])?`)
@@ -127,9 +125,6 @@ var (
 	tfProviderSrcRE     = regexp.MustCompile(`(?:source\s*=\s*"([^"]{1,160})"|provider\s+"([^"]{1,160})")`)
 	psd1PSVerRE         = regexp.MustCompile(`(?i)PowerShellVersion\s*=\s*["']([^"']{1,32})["']`)
 	dockerfileFromRE    = regexp.MustCompile(`(?i)^\s*FROM\s+(?:--platform=[^\s]+\s+)?([^\s]+)`)
-	composeServiceRE    = regexp.MustCompile(`^  ([A-Za-z0-9][A-Za-z0-9_.-]{0,63}):(?:\s*(?:#.*)?)?$`)
-	pubspecSDKRE        = regexp.MustCompile(`^\s*sdk:\s*["']?([^"'\r\n#]{1,64})["']?(?:\s*(?:#.*)?)?$`)
-	pubspecDepRE        = regexp.MustCompile(`^  ([a-z0-9_]{1,64}):`)
 	stewardkitManagedRE = regexp.MustCompile(`(?s)<!--\s*stewardkit:start\s*-->.*?<!--\s*stewardkit:end\s*-->`)
 
 	// Context-specific secret redaction patterns (linear-time RE2, compiled once).
@@ -1461,11 +1456,27 @@ func parseComposerJSONSummary(relPath, content string) ManifestSummary {
 	return summary
 }
 
-func stripYAMLInlineComment(s string) string {
-	if idx := strings.IndexByte(s, '#'); idx >= 0 {
-		return strings.TrimSpace(s[:idx])
+// parseYAMLMappingRoot decodes content into a top-level yaml.MappingNode via
+// go.yaml.in/yaml/v4 without expanding YAML aliases.
+func parseYAMLMappingRoot(content string) *yaml.Node {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(content), &doc); err != nil {
+		return nil
 	}
-	return strings.TrimSpace(s)
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil
+	}
+	return doc.Content[0]
+}
+
+// yamlScalarValue returns a trimmed non-empty scalar string strictly from a
+// yaml.ScalarNode, never dereferencing yaml.AliasNode (zero alias expansion).
+func yamlScalarValue(n *yaml.Node) (string, bool) {
+	if n == nil || n.Kind != yaml.ScalarNode || n.Tag == "!!null" {
+		return "", false
+	}
+	val := strings.TrimSpace(n.Value)
+	return val, val != ""
 }
 
 func parsePubspecYAMLSummary(relPath, content string) ManifestSummary {
@@ -1474,30 +1485,38 @@ func parsePubspecYAMLSummary(relPath, content string) ManifestSummary {
 		Ecosystem: "Dart / Flutter",
 		Languages: []string{"Dart"},
 	}
-	section := ""
+	root := parseYAMLMappingRoot(content)
+	if root == nil {
+		return summary
+	}
 	seenDeps := make(map[string]bool)
-	for _, rawLine := range strings.Split(content, "\n") {
-		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		key, ok := yamlScalarValue(root.Content[i])
+		if !ok {
 			continue
 		}
-		if !strings.HasPrefix(rawLine, " ") && !strings.HasPrefix(rawLine, "\t") {
-			header := stripYAMLInlineComment(trimmed)
-			if strings.HasSuffix(header, ":") {
-				section = strings.TrimSpace(strings.TrimSuffix(header, ":"))
-			} else {
-				section = ""
-			}
+		valNode := root.Content[i+1]
+		if valNode.Kind != yaml.MappingNode {
 			continue
 		}
-		if section == "environment" && summary.Runtime == "" {
-			if m := pubspecSDKRE.FindStringSubmatch(rawLine); len(m) == 2 {
-				summary.Runtime = sanitizeFact("dart " + strings.TrimSpace(m[1]))
+		switch key {
+		case "environment":
+			if summary.Runtime != "" {
+				continue
 			}
-		}
-		if section == "dependencies" || section == "dev_dependencies" {
-			if m := pubspecDepRE.FindStringSubmatch(rawLine); len(m) == 2 {
-				summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, m[1], maxExtractedDeps)
+			for j := 0; j+1 < len(valNode.Content); j += 2 {
+				if k, ok := yamlScalarValue(valNode.Content[j]); ok && k == "sdk" {
+					if sdkVal, ok := yamlScalarValue(valNode.Content[j+1]); ok {
+						summary.Runtime = sanitizeFact("dart " + sdkVal)
+						break
+					}
+				}
+			}
+		case "dependencies", "dev_dependencies":
+			for j := 0; j+1 < len(valNode.Content); j += 2 {
+				if depName, ok := yamlScalarValue(valNode.Content[j]); ok {
+					summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, depName, maxExtractedDeps)
+				}
 			}
 		}
 	}
@@ -1729,36 +1748,51 @@ func parseChartYAMLSummary(relPath, content string) ManifestSummary {
 		Ecosystem: "Helm",
 		Languages: []string{"Helm"},
 	}
+	root := parseYAMLMappingRoot(content)
+	if root == nil {
+		return summary
+	}
 	var rtParts []string
 	seenAPIVer := false
 	seenAppVer := false
-	inDeps := false
 	seenDeps := make(map[string]bool)
-	for _, rawLine := range strings.Split(content, "\n") {
-		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		key, ok := yamlScalarValue(root.Content[i])
+		if !ok {
 			continue
 		}
-		if !strings.HasPrefix(rawLine, " ") && !strings.HasPrefix(rawLine, "\t") {
-			inDeps = stripYAMLInlineComment(trimmed) == "dependencies:"
+		valNode := root.Content[i+1]
+		switch key {
+		case "apiVersion":
 			if !seenAPIVer {
-				if m := helmAPIVerRE.FindStringSubmatch(rawLine); len(m) == 2 {
+				if v, ok := yamlScalarValue(valNode); ok {
 					seenAPIVer = true
-					rtParts = append(rtParts, "helm "+strings.TrimSpace(m[1]))
+					rtParts = append(rtParts, "helm "+v)
+				}
+			}
+		case "appVersion":
+			if !seenAppVer {
+				if v, ok := yamlScalarValue(valNode); ok {
+					seenAppVer = true
+					rtParts = append(rtParts, "app "+v)
+				}
+			}
+		case "dependencies":
+			if valNode.Kind != yaml.SequenceNode {
+				continue
+			}
+			for _, item := range valNode.Content {
+				if item.Kind != yaml.MappingNode {
 					continue
 				}
-			}
-			if !seenAppVer {
-				if m := helmAppVerRE.FindStringSubmatch(rawLine); len(m) == 2 {
-					seenAppVer = true
-					rtParts = append(rtParts, "app "+strings.TrimSpace(m[1]))
+				for j := 0; j+1 < len(item.Content); j += 2 {
+					if k, ok := yamlScalarValue(item.Content[j]); ok && k == "name" {
+						if depName, ok := yamlScalarValue(item.Content[j+1]); ok {
+							summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, depName, maxExtractedDeps)
+						}
+						break
+					}
 				}
-			}
-			continue
-		}
-		if inDeps {
-			if m := helmDepNameRE.FindStringSubmatch(rawLine); len(m) == 2 {
-				summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, m[1], maxExtractedDeps)
 			}
 		}
 	}
@@ -2292,20 +2326,23 @@ func parseDockerComposeSummary(relPath, content string) ManifestSummary {
 		Path:      relPath,
 		Ecosystem: "Docker Compose",
 	}
-	inServices := false
+	root := parseYAMLMappingRoot(content)
+	if root == nil {
+		return summary
+	}
 	seen := make(map[string]bool)
-	for _, rawLine := range strings.Split(content, "\n") {
-		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		key, ok := yamlScalarValue(root.Content[i])
+		if !ok || key != "services" {
 			continue
 		}
-		if !strings.HasPrefix(rawLine, " ") && !strings.HasPrefix(rawLine, "\t") {
-			inServices = stripYAMLInlineComment(trimmed) == "services:"
+		valNode := root.Content[i+1]
+		if valNode.Kind != yaml.MappingNode {
 			continue
 		}
-		if inServices {
-			if m := composeServiceRE.FindStringSubmatch(rawLine); len(m) == 2 {
-				summary.Scripts = appendCappedUnique(summary.Scripts, seen, "service:"+m[1], maxExtractedScripts)
+		for j := 0; j+1 < len(valNode.Content); j += 2 {
+			if svcName, ok := yamlScalarValue(valNode.Content[j]); ok {
+				summary.Scripts = appendCappedUnique(summary.Scripts, seen, "service:"+svcName, maxExtractedScripts)
 			}
 		}
 	}

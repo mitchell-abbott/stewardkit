@@ -6,7 +6,6 @@ package skills
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -16,11 +15,11 @@ import (
 	"runtime"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
-	"unicode"
 	"unicode/utf8"
+
+	"go.yaml.in/yaml/v4"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
@@ -794,127 +793,6 @@ func ToDiffMatchJSONPayload(
 	}
 }
 
-// hasUnpairedJSONSurrogate scans the inner content of a valid JSON string literal
-// (excluding surrounding quotes) and reports whether any \uXXXX escape represents
-// an unpaired UTF-16 surrogate code point (U+D800..U+DFFF).
-func hasUnpairedJSONSurrogate(inner string) bool {
-	n := len(inner)
-	for i := 0; i < n; i++ {
-		if inner[i] != '\\' {
-			continue
-		}
-		if i+1 >= n {
-			return false
-		}
-		esc := inner[i+1]
-		if esc != 'u' {
-			i++
-			continue
-		}
-		if i+6 > n {
-			return false
-		}
-		cp, err := strconv.ParseUint(inner[i+2:i+6], 16, 32)
-		if err != nil {
-			i++
-			continue
-		}
-		if cp >= 0xD800 && cp <= 0xDBFF {
-			// High surrogate: must be immediately followed by a low surrogate \uDC00..\uDFFF.
-			if i+12 <= n && inner[i+6] == '\\' && inner[i+7] == 'u' {
-				cp2, err2 := strconv.ParseUint(inner[i+8:i+12], 16, 32)
-				if err2 == nil && cp2 >= 0xDC00 && cp2 <= 0xDFFF {
-					i += 11
-					continue
-				}
-			}
-			return true
-		}
-		if cp >= 0xDC00 && cp <= 0xDFFF {
-			// Lone low surrogate.
-			return true
-		}
-		i += 5
-	}
-	return false
-}
-
-func unquoteYAMLScalar(val string) string {
-	if len(val) >= 2 && val[0] == val[len(val)-1] {
-		switch val[0] {
-		case '\'':
-			inner := val[1 : len(val)-1]
-			if strings.Contains(strings.ReplaceAll(inner, "''", ""), "'") {
-				return val
-			}
-			return strings.ReplaceAll(inner, "''", "'")
-		case '"':
-			var decoded string
-			if err := json.Unmarshal([]byte(val), &decoded); err != nil {
-				return val
-			}
-			inner := val[1 : len(val)-1]
-			if hasUnpairedJSONSurrogate(inner) {
-				return inner
-			}
-			return decoded
-		}
-	}
-	return val
-}
-
-func finalizeBlockScalar(lines []string, style string) string {
-	trimmed := slices.Clone(lines)
-	for len(trimmed) > 0 && strings.TrimSpace(trimmed[len(trimmed)-1]) == "" {
-		trimmed = trimmed[:len(trimmed)-1]
-	}
-	if len(trimmed) == 0 {
-		return ""
-	}
-	if style == "literal" {
-		minIndent := -1
-		for _, line := range trimmed {
-			if strings.TrimSpace(line) == "" {
-				continue
-			}
-			indent := len(line) - len(strings.TrimLeft(line, " \t"))
-			if minIndent < 0 || indent < minIndent {
-				minIndent = indent
-			}
-		}
-		if minIndent < 0 {
-			return ""
-		}
-		dedented := make([]string, len(trimmed))
-		for i, line := range trimmed {
-			if len(line) >= minIndent {
-				dedented[i] = line[minIndent:]
-			} else {
-				dedented[i] = ""
-			}
-		}
-		return strings.Trim(strings.Join(dedented, "\n"), "\n")
-	}
-
-	var paragraphs []string
-	var currentPara []string
-	for _, line := range trimmed {
-		stripped := strings.TrimSpace(line)
-		if stripped == "" {
-			if len(currentPara) > 0 {
-				paragraphs = append(paragraphs, strings.Join(currentPara, " "))
-				currentPara = nil
-			}
-		} else {
-			currentPara = append(currentPara, stripped)
-		}
-	}
-	if len(currentPara) > 0 {
-		paragraphs = append(paragraphs, strings.Join(currentPara, " "))
-	}
-	return strings.Join(paragraphs, "\n")
-}
-
 // splitFrontmatterLines mirrors Python's str.splitlines() for CRLF, LF, and CR
 // line endings without adding a trailing empty element after a final newline.
 func splitFrontmatterLines(text string) []string {
@@ -932,119 +810,102 @@ func splitFrontmatterLines(text string) []string {
 	return strings.Split(norm, "\n")
 }
 
-// ParseFrontmatter parses simple YAML frontmatter (`---\n...\n---`) using pure
-// stdlib. Returns nil if frontmatter is missing, unclosed, or malformed, and a
-// non-nil map[string]string when valid.
-//
-// Supports UTF-8 BOM stripping, CRLF/CR/LF line endings, quoted/unquoted values,
-// plain indented continuations, and folded (`>`, `>-`, `>+`) or literal
-// (`|`, `|-`, `|+`) block scalars.
-func ParseFrontmatter(text string) map[string]string {
+// splitYAMLFrontmatterBlock splits a Markdown document on its opening and
+// closing `---` delimiter lines (after BOM stripping and LF normalization),
+// returning the raw LF-normalized frontmatter text and the verbatim remainder
+// starting at the closing `---` delimiter line.
+func splitYAMLFrontmatterBlock(text string) (hasBOM bool, lineEnding, openDelim, fmBody, restAfterFM string, ok bool) {
+	hasBOM = strings.HasPrefix(text, "\ufeff")
 	cleaned := strings.TrimPrefix(text, "\ufeff")
-	lines := splitFrontmatterLines(cleaned)
-	if len(lines) == 0 || strings.TrimRight(lines[0], " \t") != "---" {
-		return nil
+	lineEnding = "\n"
+	if strings.Contains(cleaned, "\r\n") {
+		lineEnding = "\r\n"
+	}
+	norm := cleaned
+	if strings.IndexByte(norm, '\r') >= 0 {
+		norm = strings.ReplaceAll(norm, "\r\n", "\n")
+		if strings.IndexByte(norm, '\r') >= 0 {
+			norm = strings.ReplaceAll(norm, "\r", "\n")
+		}
 	}
 
-	endIdx := -1
-	for idx := 1; idx < len(lines); idx++ {
-		if strings.TrimRight(lines[idx], " \t") == "---" {
-			endIdx = idx
+	firstNL := strings.IndexByte(norm, '\n')
+	if firstNL < 0 {
+		return false, "", "", "", "", false
+	}
+	openDelim = norm[:firstNL]
+	if strings.TrimRight(openDelim, " \t") != "---" {
+		return false, "", "", "", "", false
+	}
+
+	rest := norm[firstNL+1:]
+	for pos := 0; pos <= len(rest); {
+		var line string
+		var nextPos int
+		if nl := strings.IndexByte(rest[pos:], '\n'); nl >= 0 {
+			line = rest[pos : pos+nl]
+			nextPos = pos + nl + 1
+		} else {
+			line = rest[pos:]
+			nextPos = len(rest) + 1
+		}
+		if strings.TrimRight(line, " \t") == "---" {
+			return hasBOM, lineEnding, openDelim, rest[:pos], rest[pos:], true
+		}
+		if nextPos > len(rest) {
 			break
 		}
+		pos = nextPos
 	}
-	if endIdx < 0 {
+	return false, "", "", "", "", false
+}
+
+// ParseFrontmatter parses YAML frontmatter (`---\n...\n---`) via go.yaml.in/yaml/v4
+// without expanding YAML aliases. Returns nil if frontmatter is missing, unclosed,
+// or malformed, and a non-nil map[string]string when valid.
+func ParseFrontmatter(text string) map[string]string {
+	_, _, _, fmBody, _, ok := splitYAMLFrontmatterBlock(text)
+	if !ok {
+		return nil
+	}
+	if strings.TrimSpace(fmBody) == "" {
+		return make(map[string]string)
+	}
+
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(fmBody), &doc); err != nil {
+		return nil
+	}
+	if doc.Kind == 0 || len(doc.Content) == 0 {
+		return make(map[string]string)
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
 		return nil
 	}
 
-	data := make(map[string]string)
-	var currentKey string
-	hasCurrentKey := false
-	blockStyle := ""
-	var blockLines []string
-	var contParts []string
-	hasCont := false
-
-	flushBlock := func() {
-		if hasCurrentKey && blockStyle != "" {
-			data[currentKey] = finalizeBlockScalar(blockLines, blockStyle)
-		}
-		blockStyle = ""
-		blockLines = nil
-	}
-
-	flushPlain := func() {
-		if !hasCont {
-			return
-		}
-		if hasCurrentKey {
-			data[currentKey] = strings.TrimSpace(strings.Join(contParts, " "))
-		}
-		contParts = nil
-		hasCont = false
-	}
-
-	for _, raw := range lines[1:endIdx] {
-		isIndented := strings.HasPrefix(raw, " ") || strings.HasPrefix(raw, "\t")
-		if blockStyle != "" {
-			if strings.TrimSpace(raw) == "" || isIndented {
-				blockLines = append(blockLines, raw)
-				continue
-			}
-			flushBlock()
-		}
-
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || strings.HasPrefix(strings.TrimLeftFunc(raw, unicode.IsSpace), "#") {
-			continue
-		}
-		if isIndented && hasCurrentKey {
-			if !hasCont {
-				hasCont = true
-				if cur := data[currentKey]; cur != "" {
-					contParts = append(contParts, cur)
-				}
-			}
-			contParts = append(contParts, trimmed)
-			continue
-		}
-
-		flushPlain()
-
-		colonIdx := strings.IndexByte(raw, ':')
-		if colonIdx < 0 {
+	data := make(map[string]string, len(root.Content)/2)
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		kNode, vNode := root.Content[i], root.Content[i+1]
+		if kNode.Kind != yaml.ScalarNode || kNode.Tag == "!!null" || strings.TrimSpace(kNode.Value) == "" {
 			return nil
 		}
-		key := strings.TrimSpace(raw[:colonIdx])
-		if key == "" {
-			return nil
-		}
-		val := strings.TrimSpace(raw[colonIdx+1:])
-
-		switch val {
-		case ">", ">-", ">+":
+		key := kNode.Value
+		if vNode.Kind != yaml.ScalarNode {
+			// Non-scalar values (sequences, nested maps, or aliases) are never expanded.
 			data[key] = ""
-			currentKey = key
-			hasCurrentKey = true
-			blockStyle = "folded"
-			blockLines = nil
-			continue
-		case "|", "|-", "|+":
-			data[key] = ""
-			currentKey = key
-			hasCurrentKey = true
-			blockStyle = "literal"
-			blockLines = nil
 			continue
 		}
-
-		data[key] = unquoteYAMLScalar(val)
-		currentKey = key
-		hasCurrentKey = true
+		if vNode.Tag == "!!null" {
+			data[key] = ""
+			continue
+		}
+		val := vNode.Value
+		if vNode.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
+			val = strings.TrimRight(val, "\n")
+		}
+		data[key] = val
 	}
-
-	flushBlock()
-	flushPlain()
 	return data
 }
 

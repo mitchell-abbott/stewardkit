@@ -1,6 +1,7 @@
 package skills
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"go.yaml.in/yaml/v4"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
@@ -1741,12 +1744,6 @@ func PromoteTailoredSkill(opts PromoteTailoredOptions) (*PromoteTailoredResult, 
 		}
 	}
 
-	if target == "global" {
-		if err := validatePromotedGlobalFrontmatterName(srcContent); err != nil {
-			return nil, err
-		}
-	}
-
 	nowStr := resolveClock(opts.Store.Now).Format(time.RFC3339)
 	stamped, err := stampPromotedFrontmatter(srcContent, promotedFrom, nowStr)
 	if err != nil {
@@ -2090,185 +2087,86 @@ func promoteStatus(exists, dryRun bool) string {
 }
 
 // stampPromotedFrontmatter updates or inserts promoted_from and promoted_at keys
-// inside a valid YAML frontmatter block using YAML-1.2/JSON-safe quoting, cleanly
-// skipping multiline/block-scalar continuation lines and deduplicating repeated keys.
+// inside a valid YAML frontmatter block via go.yaml.in/yaml/v4, deduplicating
+// repeated or mixed-case keys and preserving existing keys, BOM, line endings,
+// and Markdown body verbatim.
 func stampPromotedFrontmatter(content, promotedFrom, promotedAt string) (string, error) {
-	hasBOM := strings.HasPrefix(content, "\ufeff")
-	body := strings.TrimPrefix(content, "\ufeff")
+	hasBOM, lineEnding, openDelim, fmBody, restAfterFM, ok := splitYAMLFrontmatterBlock(content)
+	if !ok {
+		return "", newSkillsError("cannot stamp promoted metadata: missing or unclosed YAML frontmatter")
+	}
 
-	lineEnding := "\n"
-	if strings.Contains(body, "\r\n") {
-		lineEnding = "\r\n"
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(fmBody), &doc); err != nil {
+		return "", wrapSkillsError(err, "cannot stamp promoted metadata: invalid YAML frontmatter: %v", err)
 	}
-	norm := strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\r", "\n")
-	lines := strings.Split(norm, "\n")
-	if len(lines) < 3 || strings.TrimRight(lines[0], " \t") != "---" {
-		return "", newSkillsError("cannot stamp promoted metadata: missing YAML frontmatter")
+	var mapping *yaml.Node
+	switch {
+	case doc.Kind == yaml.DocumentNode && len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode:
+		mapping = doc.Content[0]
+	case doc.Kind == 0 || len(doc.Content) == 0:
+		mapping = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	default:
+		return "", newSkillsError("cannot stamp promoted metadata: YAML frontmatter must be a mapping")
 	}
-	endIdx := -1
-	for i := 1; i < len(lines); i++ {
-		if strings.TrimRight(lines[i], " \t") == "---" {
-			endIdx = i
-			break
+
+	makeScalar := func(val string, quoted bool) *yaml.Node {
+		style := yaml.Style(0)
+		if quoted {
+			style = yaml.DoubleQuotedStyle
 		}
-	}
-	if endIdx < 0 {
-		return "", newSkillsError("cannot stamp promoted metadata: unclosed YAML frontmatter")
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: val, Style: style}
 	}
 
-	fromLine := "promoted_from: " + quoteYAMLString(promotedFrom)
-	atLine := "promoted_at: " + quoteYAMLString(promotedAt)
-
-	fmLines := make([]string, 0, endIdx+2)
+	updated := make([]*yaml.Node, 0, len(mapping.Content)+4)
 	replacedFrom := false
 	replacedAt := false
-	skipContinuation := false
-
-	for i := 1; i < endIdx; i++ {
-		raw := lines[i]
-		isIndented := strings.HasPrefix(raw, " ") || strings.HasPrefix(raw, "\t")
-		if skipContinuation {
-			if isIndented || strings.TrimSpace(raw) == "" {
-				continue
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		kNode, vNode := mapping.Content[i], mapping.Content[i+1]
+		if kNode.Kind == yaml.ScalarNode && strings.EqualFold(kNode.Value, "promoted_from") {
+			if !replacedFrom {
+				updated = append(updated, makeScalar("promoted_from", false), makeScalar(promotedFrom, true))
+				replacedFrom = true
 			}
-			skipContinuation = false
+			continue
 		}
-		if !isIndented {
-			if colon := strings.IndexByte(raw, ':'); colon > 0 {
-				key := strings.TrimSpace(raw[:colon])
-				if strings.EqualFold(key, "promoted_from") {
-					if !replacedFrom {
-						fmLines = append(fmLines, fromLine)
-						replacedFrom = true
-					}
-					skipContinuation = true
-					continue
-				}
-				if strings.EqualFold(key, "promoted_at") {
-					if !replacedAt {
-						fmLines = append(fmLines, atLine)
-						replacedAt = true
-					}
-					skipContinuation = true
-					continue
-				}
+		if kNode.Kind == yaml.ScalarNode && strings.EqualFold(kNode.Value, "promoted_at") {
+			if !replacedAt {
+				updated = append(updated, makeScalar("promoted_at", false), makeScalar(promotedAt, true))
+				replacedAt = true
 			}
+			continue
 		}
-		fmLines = append(fmLines, raw)
+		updated = append(updated, kNode, vNode)
 	}
 	if !replacedFrom {
-		fmLines = append(fmLines, fromLine)
+		updated = append(updated, makeScalar("promoted_from", false), makeScalar(promotedFrom, true))
 	}
 	if !replacedAt {
-		fmLines = append(fmLines, atLine)
+		updated = append(updated, makeScalar("promoted_at", false), makeScalar(promotedAt, true))
+	}
+	mapping.Content = updated
+
+	var encoded bytes.Buffer
+	enc := yaml.NewEncoder(&encoded)
+	enc.SetIndent(2)
+	if err := enc.Encode(mapping); err != nil {
+		_ = enc.Close()
+		return "", wrapSkillsError(err, "cannot encode stamped YAML frontmatter: %v", err)
+	}
+	if err := enc.Close(); err != nil {
+		return "", wrapSkillsError(err, "cannot finalize stamped YAML frontmatter: %v", err)
 	}
 
-	rebuilt := make([]string, 0, 1+len(fmLines)+len(lines)-endIdx)
-	rebuilt = append(rebuilt, lines[0])
-	rebuilt = append(rebuilt, fmLines...)
-	rebuilt = append(rebuilt, lines[endIdx:]...)
-
-	out := strings.Join(rebuilt, lineEnding)
+	fmOut := strings.TrimSuffix(encoded.String(), "\n")
+	out := openDelim + "\n" + fmOut + "\n" + restAfterFM
+	if lineEnding == "\r\n" {
+		out = strings.ReplaceAll(out, "\n", "\r\n")
+	}
 	if hasBOM {
 		out = "\ufeff" + out
 	}
 	return out, nil
-}
-
-// validatePromotedGlobalFrontmatterName strictly validates YAML frontmatter keys
-// and the `name:` scalar before global promotion so YAML-parser differentials
-// (escaped quotes, trailing comments, tags/anchors, quoted/flow/merge keys,
-// multiline continuations, duplicate `name:` keys, or `...` document markers)
-// can never smuggle a reserved StewardKit managed skill name (`steward-*`) into
-// global harness skill directories.
-func validatePromotedGlobalFrontmatterName(srcContent string) error {
-	cleaned := strings.TrimPrefix(srcContent, "\ufeff")
-	lines := splitFrontmatterLines(cleaned)
-	if len(lines) == 0 || strings.TrimRight(lines[0], " \t") != "---" {
-		return newSkillsError("cannot promote skill globally: missing YAML frontmatter")
-	}
-	endIdx := -1
-	for i := 1; i < len(lines); i++ {
-		if strings.TrimRight(lines[i], " \t") == "---" {
-			endIdx = i
-			break
-		}
-	}
-	if endIdx < 0 {
-		return newSkillsError("cannot promote skill globally: unclosed YAML frontmatter")
-	}
-
-	sawTopLevelKey := false
-	sawName := false
-	afterName := false
-	for _, raw := range lines[1:endIdx] {
-		if strings.ContainsAny(raw, "\u0085\u2028\u2029") {
-			return newSkillsError("refusing Unicode line-break character inside frontmatter during global promotion")
-		}
-		isIndented := strings.HasPrefix(raw, " ") || strings.HasPrefix(raw, "\t")
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			// Preserve afterName across blank and comment lines.
-			continue
-		}
-		if isIndented {
-			if !sawTopLevelKey || afterName {
-				return newSkillsError("refusing indented root mapping or multiline continuation for frontmatter 'name' during global promotion")
-			}
-			continue
-		}
-		if strings.TrimRight(raw, " \t") == "..." {
-			return newSkillsError("refusing YAML document-end marker '...' inside frontmatter during global promotion")
-		}
-		afterName = false
-
-		colonIdx := strings.IndexByte(raw, ':')
-		if colonIdx <= 0 {
-			return newSkillsError("malformed frontmatter key line during global promotion")
-		}
-		rawKey := strings.TrimRight(raw[:colonIdx], " \t")
-		if !strictFMKeyRE.MatchString(rawKey) {
-			return newSkillsError("refusing non-plain frontmatter key %q during global promotion", sanitizeFact(rawKey))
-		}
-		sawTopLevelKey = true
-		if !strings.EqualFold(rawKey, "name") {
-			continue
-		}
-		if sawName {
-			return newSkillsError("refusing duplicate frontmatter 'name' key during global promotion")
-		}
-		sawName = true
-		afterName = true
-
-		val := strings.Trim(raw[colonIdx+1:], " \t")
-		if val == "" {
-			return newSkillsError("refusing empty frontmatter 'name' value during global promotion")
-		}
-		if val[0] == '"' || val[0] == '\'' {
-			q := val[0]
-			if len(val) < 2 || val[len(val)-1] != q {
-				return newSkillsError("refusing unclosed or trailing-annotated quoted frontmatter 'name' during global promotion")
-			}
-			inner := val[1 : len(val)-1]
-			if strings.IndexByte(inner, q) >= 0 {
-				return newSkillsError("refusing internal quotes in frontmatter 'name' during global promotion")
-			}
-			if q == '"' && strings.IndexByte(inner, '\\') >= 0 {
-				return newSkillsError("refusing backslash escapes in double-quoted frontmatter 'name' during global promotion")
-			}
-			val = inner
-		}
-		if !strictFMNameValRE.MatchString(val) {
-			return newSkillsError("refusing invalid frontmatter 'name' %q during global promotion", sanitizeFact(val))
-		}
-		if isReservedManagedSkillName(val) {
-			return newSkillsError("refusing to promote skill with reserved StewardKit managed name %q", sanitizeFact(val))
-		}
-	}
-	if fm := ParseFrontmatter(srcContent); fm != nil && isReservedManagedSkillName(fm["name"]) {
-		return newSkillsError("refusing to promote skill with reserved StewardKit managed name %q", sanitizeFact(fm["name"]))
-	}
-	return nil
 }
 
 func formatPromotionValidationError(srcPath string, res *TailoredValidationResult) error {
