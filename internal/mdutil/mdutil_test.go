@@ -142,11 +142,11 @@ func TestParseGFMAndFrontmatter(t *testing.T) {
 		}
 
 		wantHeadings := []Heading{
-			{Level: 1, Text: "Top Heading", Line: 5},
-			{Level: 2, Text: "Sub Heading", Line: 7},
-			{Level: 1, Text: "Setext Title", Line: 15},
-			{Level: 2, Text: "Multi Line Setext", Line: 18},
-			{Level: 3, Text: "", Line: 22},
+			{Level: 1, Text: "Top Heading", Line: 5, IsATX: true, TopLevel: true},
+			{Level: 2, Text: "Sub Heading", Line: 7, IsATX: true, TopLevel: true},
+			{Level: 1, Text: "Setext Title", Line: 15, IsATX: false, TopLevel: true},
+			{Level: 2, Text: "Multi Line Setext", Line: 18, IsATX: false, TopLevel: true},
+			{Level: 3, Text: "", Line: 22, IsATX: true, TopLevel: true},
 		}
 		gotHeadings := doc.Headings()
 		if !reflect.DeepEqual(gotHeadings, wantHeadings) {
@@ -184,6 +184,121 @@ func TestParseGFMAndFrontmatter(t *testing.T) {
 			}()
 		}
 		wg.Wait()
+	})
+
+	t.Run("heading_is_atx_and_top_level", func(t *testing.T) {
+		t.Parallel()
+		src := strings.Join([]string{
+			"# H1",
+			" ## H2 with 1 space ##",
+			"  ### H3 with 2 spaces",
+			"   ####\tH4 with 3 spaces and tab",
+			"##### H5",
+			"###### H6 ###",
+			"",
+			"Setext H1",
+			"=========",
+			"",
+			"Setext H2",
+			"---------",
+			"",
+			"##nospace",
+			"---",
+			"",
+			"#nospace",
+			"===",
+			"",
+			"> # quoted",
+			">",
+			">\t## tab quoted",
+			">",
+			"> ##nospace",
+			"> ---",
+			"",
+			"- # item",
+			"",
+			"- ##nospace",
+			"  ---",
+			"",
+			"1. ### ordered",
+			"",
+		}, "\n")
+
+		doc := ParseGFM(src, ParseOptions{})
+		want := []Heading{
+			{Level: 1, Text: "H1", Line: 1, IsATX: true, TopLevel: true},
+			{Level: 2, Text: "H2 with 1 space", Line: 2, IsATX: true, TopLevel: true},
+			{Level: 3, Text: "H3 with 2 spaces", Line: 3, IsATX: true, TopLevel: true},
+			{Level: 4, Text: "H4 with 3 spaces and tab", Line: 4, IsATX: true, TopLevel: true},
+			{Level: 5, Text: "H5", Line: 5, IsATX: true, TopLevel: true},
+			{Level: 6, Text: "H6", Line: 6, IsATX: true, TopLevel: true},
+			{Level: 1, Text: "Setext H1", Line: 8, IsATX: false, TopLevel: true},
+			{Level: 2, Text: "Setext H2", Line: 11, IsATX: false, TopLevel: true},
+			{Level: 2, Text: "##nospace", Line: 14, IsATX: false, TopLevel: true},
+			{Level: 1, Text: "#nospace", Line: 17, IsATX: false, TopLevel: true},
+			{Level: 1, Text: "quoted", Line: 20, IsATX: true, TopLevel: false},
+			{Level: 2, Text: "tab quoted", Line: 22, IsATX: true, TopLevel: false},
+			{Level: 2, Text: "##nospace", Line: 24, IsATX: false, TopLevel: false},
+			{Level: 1, Text: "item", Line: 27, IsATX: true, TopLevel: false},
+			{Level: 2, Text: "##nospace", Line: 29, IsATX: false, TopLevel: false},
+			{Level: 3, Text: "ordered", Line: 32, IsATX: true, TopLevel: false},
+		}
+		got := doc.Headings()
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("Headings() =\n%+v\nwant:\n%+v", got, want)
+		}
+	})
+
+	t.Run("parse_gfm_linear_stress", func(t *testing.T) {
+		t.Parallel()
+		const budget = 2 * time.Second
+
+		var distinct strings.Builder
+		for k := 1; k <= 420; k++ {
+			distinct.WriteString(strings.Repeat("`", k))
+			distinct.WriteByte(' ')
+		}
+		ticksPayload := distinct.String()
+
+		src := strings.Join([]string{
+			"# Stress Title",
+			"",
+			"Prose with unmatched runs: " + ticksPayload,
+			"",
+			"| Col A | Col B |",
+			"| --- | --- |",
+			"| " + ticksPayload + " | " + ticksPayload + " |",
+			"",
+			"```go",
+			"var ok = true",
+			"```",
+			"",
+			"## After Fence",
+			"",
+		}, "\n")
+
+		t0 := time.Now()
+		doc := ParseGFM(src, ParseOptions{})
+		spans := doc.CodeBlockSpans()
+		headings := doc.Headings()
+		elapsed := time.Since(t0)
+
+		if elapsed > budget {
+			t.Errorf("ParseGFM took %v on 420+ distinct unmatched backtick runs (budget %v)", elapsed, budget)
+		}
+		wantSpans := []CodeBlockSpan{
+			{StartLine: 9, EndLine: 11, Fenced: true, Info: "go"},
+		}
+		if !reflect.DeepEqual(spans, wantSpans) {
+			t.Errorf("CodeBlockSpans() = %+v, want %+v", spans, wantSpans)
+		}
+		wantHeadings := []Heading{
+			{Level: 1, Text: "Stress Title", Line: 1, IsATX: true, TopLevel: true},
+			{Level: 2, Text: "After Fence", Line: 13, IsATX: true, TopLevel: true},
+		}
+		if !reflect.DeepEqual(headings, wantHeadings) {
+			t.Errorf("Headings() = %+v, want %+v", headings, wantHeadings)
+		}
 	})
 }
 

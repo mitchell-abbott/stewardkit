@@ -2695,6 +2695,106 @@ func TestClearActiveBranchRowsLinearTimeManyTables(t *testing.T) {
 			t.Fatalf("expected preserved Dropped row %q not found in output", wantRow)
 		}
 	}
+
+	t.Run("many_narrative_findings_sections_without_tables_linear_time", func(t *testing.T) {
+		const numSections = 600
+		secLines := make([]string, 0, numSections*5+32)
+		secLines = append(secLines, "# Findings", "")
+		for i := 1; i <= numSections; i++ {
+			secLines = append(secLines,
+				fmt.Sprintf("## Round %d Findings", i),
+				"",
+				fmt.Sprintf("Narrative summary for round %d without any Markdown table.", i),
+				"",
+			)
+		}
+		secLines = append(secLines,
+			"## Final Findings",
+			"",
+			"| ID | Status | Summary |",
+			"| --- | --- | --- |",
+			"| `R-FIX` | Fixed | Cleared active finding |",
+			"| `R-DROP` | Dropped | Preserved dropped finding |",
+			"",
+			"## Completed Branches",
+			"",
+			"| Branch | Started | Completed | Merge Commit | Summary |",
+			"| --- | --- | --- | --- | --- |",
+			"| `feat/prev` | Jan 1, 2026 | Jan 2, 2026 | `abc1234` | Preserved history |",
+		)
+
+		tStart := time.Now()
+		gotOut, gotCleared := clearActiveBranchRows(secLines)
+		tElapsed := time.Since(tStart)
+
+		if gotCleared != 1 {
+			t.Fatalf("clearActiveBranchRows cleared = %d, want 1", gotCleared)
+		}
+		if tElapsed > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("clearActiveBranchRows on %d narrative findings sections took %v (expected linear-time <= %v)", numSections, tElapsed, testutil.LinearBudget(2*time.Second))
+		}
+		joined := strings.Join(gotOut, "\n")
+		for _, want := range []string{
+			"## Round 1 Findings",
+			"Narrative summary for round 1 without any Markdown table.",
+			fmt.Sprintf("## Round %d Findings", numSections),
+			fmt.Sprintf("Narrative summary for round %d without any Markdown table.", numSections),
+			"| `R-DROP` | Dropped | Preserved dropped finding |",
+			"| `feat/prev` | Jan 1, 2026 | Jan 2, 2026 | `abc1234` | Preserved history |",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("expected %q to be preserved in output", want)
+			}
+		}
+		if strings.Contains(joined, "| `R-FIX` |") {
+			t.Fatalf("expected Fixed row R-FIX to be cleared")
+		}
+	})
+
+	t.Run("setext_and_nested_headings_not_classified_as_sections", func(t *testing.T) {
+		setextLines := []string{
+			"# Findings",
+			"",
+			"## Active Branch",
+			"",
+			"| ID | Status | Summary |",
+			"| --- | --- | --- |",
+			"| `F-1` | Fixed | First active finding |",
+			"",
+			"##nospace",
+			"---",
+			"",
+			"#nospace",
+			"===",
+			"",
+			"- list item",
+			"  ## Nested Findings",
+			"",
+			"> ## Quoted Findings",
+			"",
+			"| ID | Status | Summary |",
+			"| --- | --- | --- |",
+			"| `F-2` | Fixed | Still inside Active Branch |",
+			"| `D-1` | Dropped | Preserved dropped reason |",
+		}
+
+		secs := findSections(setextLines)
+		if len(secs) != 1 || secs[0].heading != "Active Branch" || secs[0].endIdx != len(setextLines) {
+			t.Fatalf("expected single Active Branch section spanning full doc, got %+v", secs)
+		}
+
+		gotOut, gotCleared := clearActiveBranchRows(setextLines)
+		if gotCleared != 2 {
+			t.Fatalf("clearActiveBranchRows cleared = %d, want 2 (both F-1 and F-2)", gotCleared)
+		}
+		joined := strings.Join(gotOut, "\n")
+		if strings.Contains(joined, "| `F-1` |") || strings.Contains(joined, "| `F-2` |") {
+			t.Fatalf("expected both F-1 and F-2 to be cleared, got:\n%s", joined)
+		}
+		if !strings.Contains(joined, "| `D-1` | Dropped | Preserved dropped reason |") {
+			t.Fatalf("expected D-1 to be preserved, got:\n%s", joined)
+		}
+	})
 }
 
 func runGitCmdForFindingsTest(t *testing.T, repo string, args ...string) {

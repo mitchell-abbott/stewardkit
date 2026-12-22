@@ -13,6 +13,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/markers"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
@@ -161,7 +162,7 @@ func matchesProtectedPattern(relPosix, pat string, caseInsensitive bool) bool {
 	if ok, err := path.Match(p, cand); err == nil && ok {
 		return true
 	}
-	return posixPathMatch(cand, p)
+	return gitutil.PosixPathMatch(cand, p)
 }
 
 func checkScaffoldTargetPolicy(relPosix string, parts, protectedFiles []string) error {

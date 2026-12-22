@@ -2566,6 +2566,49 @@ func TestParseNitsTextMalformedRowsDetection(t *testing.T) {
 			t.Fatalf("expected non-nil empty MalformedRows when HasTable=false, got %#v", noTable.MalformedRows)
 		}
 	})
+
+	t.Run("setext_and_nested_headings_do_not_terminate_table", func(t *testing.T) {
+		setextMD := strings.Join([]string{
+			"| Status | Location | Note |",
+			"| --- | --- | --- |",
+			"| `Open` | `a.go:1` | First row |",
+			"> quote",
+			"##nospace",
+			"---",
+			"| `Open` | `b.go:2` | Second row after setext |",
+		}, "\n") + "\n"
+
+		nfSetext := ParseNitsText(setextMD, "/tmp/setext.md", "docs/nits/setext.md", "setext")
+		if !nfSetext.HasTable || len(nfSetext.Rows) != 2 {
+			t.Fatalf("Setext ##nospace\\n--- must not terminate nits table: HasTable=%v rows=%+v", nfSetext.HasTable, nfSetext.Rows)
+		}
+		if nfSetext.Rows[0].Location != "`a.go:1`" || nfSetext.Rows[1].Location != "`b.go:2`" {
+			t.Fatalf("unexpected rows across setext heading: %+v", nfSetext.Rows)
+		}
+		if got := RenderNitsFile(nfSetext, false); got != setextMD {
+			t.Fatalf("setext round-trip mismatch:\ngot:\n%s\nwant:\n%s", got, setextMD)
+		}
+
+		nestedMD := strings.Join([]string{
+			"| Status | Location | Note |",
+			"| --- | --- | --- |",
+			"| `Open` | `a.go:1` | First row |",
+			"- list item",
+			"  ## Nested Heading",
+			"| `Open` | `b.go:2` | Second row after nested heading |",
+		}, "\n") + "\n"
+
+		nfNested := ParseNitsText(nestedMD, "/tmp/nested.md", "docs/nits/nested.md", "nested")
+		if !nfNested.HasTable || len(nfNested.Rows) != 2 {
+			t.Fatalf("nested list ATX heading must not terminate nits table: HasTable=%v rows=%+v", nfNested.HasTable, nfNested.Rows)
+		}
+		if nfNested.Rows[0].Location != "`a.go:1`" || nfNested.Rows[1].Location != "`b.go:2`" {
+			t.Fatalf("unexpected rows across nested heading: %+v", nfNested.Rows)
+		}
+		if got := RenderNitsFile(nfNested, false); got != nestedMD {
+			t.Fatalf("nested round-trip mismatch:\ngot:\n%s\nwant:\n%s", got, nestedMD)
+		}
+	})
 }
 
 func TestNitsJSONMarshalingNoEscapeAndNonNilSlices(t *testing.T) {

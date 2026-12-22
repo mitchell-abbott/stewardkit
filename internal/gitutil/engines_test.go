@@ -263,6 +263,119 @@ func TestStagedSnapshotAndChunkingHelpers(t *testing.T) {
 			t.Fatalf("DiffChunkAccumulator.String() = %q, want %q", acc.String(), want)
 		}
 	})
+
+	t.Run("to_repo_rel_dot_and_dot_slash_subpaths", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			gitPath string
+			subpath string
+			ci      bool
+			wantRel string
+			wantIn  bool
+		}{
+			{"docs/a.md", "", false, "docs/a.md", true},
+			{"docs/a.md", "", true, "docs/a.md", true},
+			{"docs/a.md", ".", false, "docs/a.md", true},
+			{"docs/a.md", ".", true, "docs/a.md", true},
+			{"docs/a.md", "./", false, "docs/a.md", true},
+			{"docs/a.md", "./", true, "docs/a.md", true},
+			{"docs/a.md", "./.", false, "docs/a.md", true},
+			{"docs/a.md", "./.", true, "docs/a.md", true},
+			{"./docs/a.md", ".", false, "docs/a.md", true},
+			{"./docs/a.md", "./", true, "docs/a.md", true},
+			{"sub/docs/a.md", "./sub", false, "docs/a.md", true},
+			{"sub/docs/a.md", "./sub", true, "docs/a.md", true},
+			{"./sub/docs/a.md", "././sub/", false, "docs/a.md", true},
+			{"SUB/docs/a.md", "./sub", true, "docs/a.md", true},
+			{"SUB/docs/a.md", "./sub", false, "SUB/docs/a.md", false},
+			{"sub", "./sub", false, ".", true},
+			{"SUB", "./sub", true, ".", true},
+			{"sub_other/a.md", "./sub", false, "sub_other/a.md", false},
+			{"sub_other/a.md", "./sub", true, "sub_other/a.md", false},
+			{".stewardkit/skill.md", ".", false, ".stewardkit/skill.md", true},
+			{".stewardkit/skill.md", "./.stewardkit", false, "skill.md", true},
+		}
+		for _, tc := range cases {
+			gotRel, gotIn := ToRepoRel(tc.gitPath, tc.subpath, tc.ci)
+			if gotRel != tc.wantRel || gotIn != tc.wantIn {
+				t.Errorf("ToRepoRel(%q, %q, %v) = (%q, %v), want (%q, %v)", tc.gitPath, tc.subpath, tc.ci, gotRel, gotIn, tc.wantRel, tc.wantIn)
+			}
+		}
+	})
+
+	t.Run("root_dot_prefix_stream_and_has_children", func(t *testing.T) {
+		t.Parallel()
+		repo := initTestGitRepoForEngines(t)
+		writeFileForEnginesTest(t, repo, "root.md", []byte("# Root\n"))
+		writeFileForEnginesTest(t, repo, "nested/doc.md", []byte("# Nested\n"))
+		runGitForEnginesTest(t, repo, "add", ".")
+
+		ctx := context.Background()
+		snap, err := OpenStagedSnapshot(ctx, repo)
+		if err != nil {
+			t.Fatalf("OpenStagedSnapshot: %v", err)
+		}
+		dotPrefix := snap.ToGitPath(".")
+		if dotPrefix != "." {
+			t.Fatalf("ToGitPath(\".\") = %q, want \".\"", dotPrefix)
+		}
+
+		var gotPaths []string
+		var gotRels []string
+		err = snap.StreamPrefixBlobs(ctx, dotPrefix, StagedBlobValidation{
+			MaxBlobBytes:               1024,
+			MaxTotalBytes:              4096,
+			RequireUTF8:                true,
+			RejectNonDirAtPrefix:       true,
+			RejectAnyNonRegUnderPrefix: true,
+		}, func(_ StagedIndexEntry, relUnder string) bool {
+			gotRels = append(gotRels, relUnder)
+			return true
+		}, func(b StagedPrefixBlob) (bool, error) {
+			for _, e := range b.Entries {
+				gotPaths = append(gotPaths, e.GitPath)
+			}
+			return true, nil
+		})
+		if err != nil {
+			t.Fatalf("StreamPrefixBlobs(ToGitPath(\".\")): %v", err)
+		}
+		slices.Sort(gotPaths)
+		slices.Sort(gotRels)
+		want := []string{"nested/doc.md", "root.md"}
+		if !slices.Equal(gotPaths, want) {
+			t.Fatalf("StreamPrefixBlobs(\".\") paths = %v, want %v", gotPaths, want)
+		}
+		if !slices.Equal(gotRels, want) {
+			t.Fatalf("StreamPrefixBlobs(\".\") relUnder = %v, want %v", gotRels, want)
+		}
+
+		if child, ok := snap.HasPrefixChildren("."); !ok || child != "nested/doc.md" {
+			t.Fatalf("HasPrefixChildren(\".\") = (%q, %v), want (nested/doc.md, true)", child, ok)
+		}
+	})
+
+	t.Run("is_fatal_cat_file_stderr", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			stderr string
+			want   bool
+		}{
+			{"fatal: object 1234 is corrupt", true},
+			{"error: Permission Denied reading packfile", true},
+			{"error: unable to read sha1 file of foo", true},
+			{"fatal: bad object deadbeef", true},
+			{"error: short read on loose object", true},
+			{"", false},
+			{"fatal: Not a valid object name deadbeef", false},
+			{"deadbeef missing", false},
+		}
+		for _, tc := range cases {
+			if got := IsFatalCatFileStderr(tc.stderr); got != tc.want {
+				t.Errorf("IsFatalCatFileStderr(%q) = %v, want %v", tc.stderr, got, tc.want)
+			}
+		}
+	})
 }
 
 func TestPorcelainStatusAndParsers(t *testing.T) {
@@ -363,6 +476,53 @@ func TestPorcelainStatusAndParsers(t *testing.T) {
 		entries := ParsePorcelainZ(raw)
 		if len(entries) != 2 {
 			t.Fatalf("expected 2 porcelain entries, got %+v", entries)
+		}
+	})
+
+	t.Run("dot_repo_subpath_porcelain_helpers", func(t *testing.T) {
+		t.Parallel()
+		raw := strings.Join([]string{
+			"RM new_name.go",
+			"old_name.go",
+			" M worktree_only.go",
+			"MM both.go",
+			"?? untracked.go",
+			"!! ignored.log",
+			"",
+		}, "\x00")
+		entries := ParsePorcelainZ(raw)
+
+		for _, ci := range []bool{false, true} {
+			changed := PorcelainChangedPaths(entries, ".", ci)
+			wantChanged := []string{"new_name.go", "old_name.go", "worktree_only.go", "both.go", "untracked.go"}
+			if !slices.Equal(changed, wantChanged) {
+				t.Errorf("PorcelainChangedPaths(\".\", ci=%v) = %v, want %v", ci, changed, wantChanged)
+			}
+
+			untracked := PorcelainUntrackedPaths(entries, ".", ci)
+			if len(untracked) != 1 || untracked[0].Rel != "untracked.go" || untracked[0].GitPath != "untracked.go" {
+				t.Errorf("PorcelainUntrackedPaths(\".\", ci=%v) = %+v", ci, untracked)
+			}
+
+			wtDiv := PorcelainDivergentPaths(entries, ".", ci, PorcelainDivergentWorktree, nil)
+			wtRels := make([]string, len(wtDiv))
+			for i, p := range wtDiv {
+				wtRels[i] = p.Rel
+			}
+			wantWT := []string{"new_name.go", "worktree_only.go", "both.go"}
+			if !slices.Equal(wtRels, wantWT) {
+				t.Errorf("PorcelainDivergentPaths(\".\", ci=%v, worktree) = %v, want %v", ci, wtRels, wantWT)
+			}
+
+			headDiv := PorcelainDivergentPaths(entries, ".", ci, PorcelainDivergentHead, nil)
+			headRels := make([]string, len(headDiv))
+			for i, p := range headDiv {
+				headRels[i] = p.Rel
+			}
+			wantHead := []string{"new_name.go", "old_name.go", "both.go"}
+			if !slices.Equal(headRels, wantHead) {
+				t.Errorf("PorcelainDivergentPaths(\".\", ci=%v, head) = %v, want %v", ci, headRels, wantHead)
+			}
 		}
 	})
 }

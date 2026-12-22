@@ -6850,4 +6850,197 @@ exempt_review_files = ["docs/nits"]
 			t.Errorf("Go same-line block comment provenanced = (checked=%d, viols=%v), want (1, 0)", checked, viols)
 		}
 	})
+
+	t.Run("W3A_R1_CR1_LeadingThematicBreakKeepsFenceMasked", func(t *testing.T) {
+		tmp := t.TempDir()
+
+		// 1. ScanTestsDocForFigures (skipFrontmatter=false): fenced code block
+		// between leading --- thematic breaks stays masked with 0 false positives.
+		figRepo := filepath.Join(tmp, "fig_repo")
+		thematicFenceTestsDoc := "---\n```text\nReturns 42 items and $19.99 on 2026-12-20\n```\n---\n\n### tests/test_core.py\n\n- `test_ok`: verifies clean behavior.\n"
+		writeFileTest(t, figRepo, "docs/tests.md", thematicFenceTestsDoc)
+		if viols, errs := ScanTestsDocForFigures(figRepo, "docs/tests.md", false); len(errs) != 0 || len(viols) != 0 {
+			t.Errorf("ScanTestsDocForFigures leading thematic break + fence: want 0 violations/errors, got viols=%+v errs=%v", viols, errs)
+		}
+
+		// Sanity check: prose figure after the closing --- is still caught.
+		writeFileTest(t, figRepo, "docs/tests.md", thematicFenceTestsDoc+"- `test_leak`: returns $42.50.\n")
+		if viols, errs := ScanTestsDocForFigures(figRepo, "docs/tests.md", false); len(errs) != 0 || len(viols) != 1 || viols[0].Match != "$42.50" {
+			t.Errorf("ScanTestsDocForFigures prose after thematic break: want 1 violation ($42.50), got viols=%+v errs=%v", viols, errs)
+		}
+
+		// 2. CheckUnconfirmedIntent: fenced code block between leading --- thematic
+		// breaks stays masked with 0 false positives.
+		intentRepo := filepath.Join(tmp, "intent_repo")
+		intentCfg, _ := config.DefaultConfigForProfile("standard")
+		intentCfg.Mode = config.ModeProject
+		intentCfg.Docs.Intent = "docs/intent.md"
+		thematicFenceIntent := "---\n```text\n- Example 42 items (Inferred -- confirm)\n```\n---\n\n# Intent\n\n- Confirmed owner decision.\n"
+		writeFileTest(t, intentRepo, "docs/intent.md", thematicFenceIntent)
+		if res := CheckUnconfirmedIntent(intentRepo, intentCfg, true); res.Status != checks.StatusPass {
+			t.Errorf("CheckUnconfirmedIntent leading thematic break + fence: want PASS, got %+v", res)
+		}
+
+		// Sanity check: unconfirmed prose after closing --- still fails.
+		writeFileTest(t, intentRepo, "docs/intent.md", thematicFenceIntent+"- Pending item (Inferred -- confirm)\n")
+		if res := CheckUnconfirmedIntent(intentRepo, intentCfg, true); res.Status != checks.StatusFail {
+			t.Errorf("CheckUnconfirmedIntent prose after thematic break: want FAIL, got %+v", res)
+		}
+
+		// 3. CheckRealCasesOnlyProvenance: fenced code block between leading ---
+		// thematic breaks stays masked with 0 false positives.
+		provContent := "---\n```text\n- `test_fenced_example`: hypothetical 42 items\n```\n---\n"
+		if checked, viols := scanDocsTestsLinesForProvenance("docs/tests.md", provContent, nil); checked != 0 || len(viols) != 0 {
+			t.Errorf("scanDocsTestsLinesForProvenance leading thematic break + fence: want (0, 0), got (%d, %v)", checked, viols)
+		}
+
+		provHome := filepath.Join(tmp, "prov_home")
+		if err := os.MkdirAll(provHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		provRepo := filepath.Join(tmp, "prov_repo")
+		initGitRepoTest(t, provRepo, "main")
+		opts := defaultProjectConfigOpts()
+		opts.realCasesOnly = true
+		opts.requireTestsDocParity = true
+		writeProjectConfigTest(t, provRepo, opts)
+		writeFileTest(t, provRepo, "docs/tests.md", "# Tests\n\n### tests/test_core.py\n\n- `test_legacy`: existing test.\n")
+		runGitTest(t, provRepo, "add", ".")
+		runGitTest(t, provRepo, "commit", "-m", "initial")
+		runGitTest(t, provRepo, "checkout", "-b", "feat/thematic-fence-prov")
+
+		writeFileTest(t, provRepo, "docs/tests.md",
+			"---\n```text\n- `test_fenced_example`: hypothetical 42 items\n```\n---\n\n### tests/test_core.py\n\n- `test_legacy`: existing test.\n- `test_real`: observed on 2026-12-18 (source: issue #42).\n",
+		)
+		provCfg, err := config.Load(ctx, provRepo, config.LoadOptions{HomeDir: provHome})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		if res := CheckRealCasesOnlyProvenance(ctx, provRepo, provCfg, "main", false); res.Status != checks.StatusPass {
+			t.Errorf("CheckRealCasesOnlyProvenance leading thematic break + fence: want PASS, got %+v", res)
+		}
+	})
+
+	t.Run("W3A_R1_CR2_SEC1_HeadingLineSetTopLevelATXOnly", func(t *testing.T) {
+		tmp := t.TempDir()
+
+		// 1. docs/tests.md (ScanTestsDocForFigures): Setext headings and blockquote/list
+		// headings MUST be flagged, while legitimate top-level ATX headings remain skipped.
+		testsDocRepo := filepath.Join(tmp, "tests_doc_repo")
+		writeFileTest(t, testsDocRepo, "docs/atx_clean.md",
+			"# Tests $42.50\n## Suite 98.5% coverage\n### tests/test_2026_03_15.py\n###### Summary 42 items\n\n- `test_ok`: clean description.\n",
+		)
+		if viols, errs := ScanTestsDocForFigures(testsDocRepo, "docs/atx_clean.md", false); len(errs) != 0 || len(viols) != 0 {
+			t.Errorf("top-level ATX headings should be skipped in docs/tests.md, got viols=%+v errs=%v", viols, errs)
+		}
+
+		for _, tc := range []struct {
+			name      string
+			content   string
+			wantMatch string
+		}{
+			{"setext_dash", "Returns 42 items\n---\n", "42 items"},
+			{"setext_eq", "Expected 98.5% coverage\n===\n", "98.5%"},
+			{"setext_nospace_hash", "##nospace 42 items\n---\n", "42 items"},
+			{"blockquote_heading", "> # Expected $42.50\n", "$42.50"},
+			{"list_heading", "- # Expected $42.50\n", "$42.50"},
+		} {
+			rel := "docs/" + tc.name + ".md"
+			writeFileTest(t, testsDocRepo, rel, tc.content)
+			viols, errs := ScanTestsDocForFigures(testsDocRepo, rel, false)
+			if len(errs) != 0 {
+				t.Fatalf("(%s) unexpected errors: %v", tc.name, errs)
+			}
+			if len(viols) == 0 || viols[0].Match != tc.wantMatch {
+				t.Errorf("(%s) ScanTestsDocForFigures = %+v, want violation matching %q", tc.name, viols, tc.wantMatch)
+			}
+		}
+
+		// 2. Diff-added non-exempt .md (no_test_figures_in_docs): Setext headings and
+		// blockquote headings MUST be flagged, while top-level ATX headings remain skipped.
+		diffHome := filepath.Join(tmp, "diff_home")
+		if err := os.MkdirAll(diffHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		diffRepo := filepath.Join(tmp, "diff_repo")
+		initGitRepoTest(t, diffRepo, "main")
+		opts := defaultProjectConfigOpts()
+		writeProjectConfigTest(t, diffRepo, opts)
+		writeFileTest(t, diffRepo, "docs/tests.md", "# Tests\n\n- `test_ok`: verifies behavior.\n")
+		writeFileTest(t, diffRepo, "docs/guide.md", "# Guide\n")
+		runGitTest(t, diffRepo, "add", ".")
+		runGitTest(t, diffRepo, "commit", "-m", "initial")
+		runGitTest(t, diffRepo, "checkout", "-b", "feat/heading-scope")
+
+		// Legitimate top-level ATX headings added to docs/guide.md stay skipped.
+		writeFileTest(t, diffRepo, "docs/guide.md", "# Guide\n\n# Budget $42.50\n## Suite 560 unit tests\n###### Coverage 98.5%\n")
+		cleanRep, err := RunCheckBar(ctx, diffRepo, Options{HomeDir: diffHome, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("top-level ATX diff RunCheckBar failed: %v", err)
+		}
+		if fig := findCheck(t, cleanRep.Checks, "no_test_figures_in_docs"); fig.Status != checks.StatusPass {
+			t.Errorf("top-level ATX headings in diff-added .md should PASS, got %+v (violations=%+v)", fig, cleanRep.FigureViolations)
+		}
+
+		for _, tc := range []struct {
+			name    string
+			snippet string
+		}{
+			{"setext_dash_diff", "Runs 560 unit tests\n---\n"},
+			{"setext_eq_diff", "Expected 98.5% coverage\n===\n"},
+			{"setext_nospace_hash_diff", "##nospace $42.50\n---\n"},
+			{"blockquote_heading_diff", "> # Expected $42.50\n"},
+		} {
+			writeFileTest(t, diffRepo, "docs/guide.md", "# Guide\n\n"+tc.snippet)
+			failRep, err := RunCheckBar(ctx, diffRepo, Options{HomeDir: diffHome, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("(%s) RunCheckBar failed: %v", tc.name, err)
+			}
+			if fig := findCheck(t, failRep.Checks, "no_test_figures_in_docs"); fig.Status != checks.StatusFail || !strings.Contains(fig.Detail, "docs/guide.md") {
+				t.Errorf("(%s) expected FAIL citing docs/guide.md, got %+v (violations=%+v)", tc.name, fig, failRep.FigureViolations)
+			}
+		}
+
+		// 3. real_cases_only: indented Setext underline / nested container headings inside
+		// a provenance bullet continuation must NOT prematurely break the continuation scan.
+		contContent := "# Tests\n\n### tests/test_core.py\n\n" +
+			"- `test_setext_dash_cont`: reproduces parser bug\n" +
+			"  - separator details\n" +
+			"    ---\n" +
+			"  observed on 2026-12-18 (source: issue #42)\n" +
+			"- `test_setext_eq_cont`: reproduces header bug\n" +
+			"  > section details\n" +
+			"  > ===\n" +
+			"  observed on 2026-12-19 (source: issue #43)\n" +
+			"- `test_indented_atx_cont`: reproduces nested heading bug\n" +
+			"  # nested note\n" +
+			"  observed on 2026-12-20 (source: issue #44)\n"
+		if checked, viols := scanDocsTestsLinesForProvenance("docs/tests.md", contContent, nil); checked != 3 || len(viols) != 0 {
+			t.Errorf("indented Setext/nested heading in provenance continuation: want (3, 0), got (%d, %v)", checked, viols)
+		}
+
+		rcHome := filepath.Join(tmp, "rc_home")
+		if err := os.MkdirAll(rcHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rcRepo := filepath.Join(tmp, "rc_repo")
+		initGitRepoTest(t, rcRepo, "main")
+		rcOpts := defaultProjectConfigOpts()
+		rcOpts.realCasesOnly = true
+		rcOpts.requireTestsDocParity = true
+		writeProjectConfigTest(t, rcRepo, rcOpts)
+		writeFileTest(t, rcRepo, "docs/tests.md", "# Tests\n\n### tests/test_core.py\n\n- `test_legacy`: existing test.\n")
+		runGitTest(t, rcRepo, "add", ".")
+		runGitTest(t, rcRepo, "commit", "-m", "initial")
+		runGitTest(t, rcRepo, "checkout", "-b", "feat/setext-cont")
+
+		writeFileTest(t, rcRepo, "docs/tests.md", contContent)
+		rcCfg, err := config.Load(ctx, rcRepo, config.LoadOptions{HomeDir: rcHome})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		if res := CheckRealCasesOnlyProvenance(ctx, rcRepo, rcCfg, "main", false); res.Status != checks.StatusPass {
+			t.Errorf("CheckRealCasesOnlyProvenance with indented Setext continuation: want PASS, got %+v", res)
+		}
+	})
 }

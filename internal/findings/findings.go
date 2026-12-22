@@ -337,6 +337,9 @@ func findSectionsFromDoc(doc *mdutil.Document, lines []string) []mdSection {
 	var starts []secStart
 	total := len(lines)
 	for _, h := range doc.Headings() {
+		if !h.IsATX || !h.TopLevel {
+			continue
+		}
 		idx := h.Line - 1
 		if idx < 0 || idx >= total {
 			continue
@@ -448,21 +451,8 @@ func scanTablesInRangeWithMask(lines []string, fenced []bool, start, end int, fi
 	return tables
 }
 
-func scanTablesInRange(lines []string, start, end int, firstOnly bool, match func(hdr []string) bool) []*mdTable {
-	fenced := parseFindingsDocFromLines(lines).FencedCodeLineMask()
-	return scanTablesInRangeWithMask(lines, fenced, start, end, firstOnly, match)
-}
-
 func findTableInRangeWithMask(lines []string, fenced []bool, start, end int) *mdTable {
 	tables := scanTablesInRangeWithMask(lines, fenced, start, end, true, nil)
-	if len(tables) == 0 {
-		return nil
-	}
-	return tables[0]
-}
-
-func findTableInRange(lines []string, start, end int) *mdTable {
-	tables := scanTablesInRange(lines, start, end, true, nil)
 	if len(tables) == 0 {
 		return nil
 	}
@@ -850,20 +840,10 @@ func updateBranchStatusTable(
 	notesText *string,
 	startedText *string,
 ) ([]string, string) {
-	sections := findSections(lines)
-	var table *mdTable
-	if storageMode == "per_branch_dir" {
-		firstEnd := len(lines)
-		if len(sections) > 0 {
-			firstEnd = sections[0].startIdx
-		}
-		table = findTableInRange(lines, 0, firstEnd)
-	}
-	if table == nil {
-		if branchSec := findSectionByKeywords(sections, []string{"current branch"}); branchSec != nil {
-			table = findTableInRange(lines, branchSec.startIdx+1, branchSec.endIdx)
-		}
-	}
+	doc := parseFindingsDocFromLines(lines)
+	fenced := doc.FencedCodeLineMask()
+	sections := findSectionsFromDoc(doc, lines)
+	table := findActiveBranchTableWithMask(lines, fenced, sections, storageMode)
 	if table == nil {
 		return lines, "\u2014"
 	}
@@ -934,8 +914,8 @@ func updateBranchStatusTable(
 	return replaceTableRows(lines, table, rows), startedVal
 }
 
-func insertStepBullet(lines []string, section *mdSection, bulletLine string) []string {
-	table := findTableInRange(lines, section.startIdx+1, section.endIdx)
+func insertStepBullet(lines []string, fenced []bool, section *mdSection, bulletLine string) []string {
+	table := findTableInRangeWithMask(lines, fenced, section.startIdx+1, section.endIdx)
 	searchEnd := section.endIdx
 	if table != nil {
 		searchEnd = table.headerIdx
@@ -1202,11 +1182,13 @@ func RecordFinding(ctx context.Context, repoRoot string, opts RecordOptions) (*F
 		lines, _ = updateBranchStatusTable(lines, fctx.storageMode, fctx.branch, cleanBranchStatus, nil, &tsCopy)
 	}
 
-	sections := findSections(lines)
+	doc := parseFindingsDocFromLines(lines)
+	fenced := doc.FencedCodeLineMask()
+	sections := findSectionsFromDoc(doc, lines)
 	keptSec := findSectionByKeywords(sections, []string{"kept findings", "active branch"})
 	var table *mdTable
 	if keptSec != nil {
-		table = findTableInRange(lines, keptSec.startIdx+1, keptSec.endIdx)
+		table = findTableInRangeWithMask(lines, fenced, keptSec.startIdx+1, keptSec.endIdx)
 	}
 
 	updatedExisting := false
@@ -1285,9 +1267,11 @@ func RecordFinding(ctx context.Context, repoRoot string, opts RecordOptions) (*F
 	}
 
 	if stepBullet != "" {
-		sectionsAfter := findSections(lines)
+		docAfter := parseFindingsDocFromLines(lines)
+		fencedAfter := docAfter.FencedCodeLineMask()
+		sectionsAfter := findSectionsFromDoc(docAfter, lines)
 		if keptAfter := findSectionByKeywords(sectionsAfter, []string{"kept findings", "active branch"}); keptAfter != nil {
-			lines = insertStepBullet(lines, keptAfter, stepBullet)
+			lines = insertStepBullet(lines, fencedAfter, keptAfter, stepBullet)
 		}
 	}
 
@@ -1356,16 +1340,18 @@ func DropFinding(ctx context.Context, repoRoot string, opts DropOptions) (*Findi
 	if err != nil {
 		return nil, err
 	}
-	sections := findSections(lines)
+	doc := parseFindingsDocFromLines(lines)
+	fenced := doc.FencedCodeLineMask()
+	sections := findSectionsFromDoc(doc, lines)
 	keptSec := findSectionByKeywords(sections, []string{"kept findings", "active branch"})
 	droppedSec := findSectionByKeywords(sections, []string{"dropped findings"})
 
 	var keptTable, droppedTable *mdTable
 	if keptSec != nil {
-		keptTable = findTableInRange(lines, keptSec.startIdx+1, keptSec.endIdx)
+		keptTable = findTableInRangeWithMask(lines, fenced, keptSec.startIdx+1, keptSec.endIdx)
 	}
 	if droppedSec != nil {
-		droppedTable = findTableInRange(lines, droppedSec.startIdx+1, droppedSec.endIdx)
+		droppedTable = findTableInRangeWithMask(lines, fenced, droppedSec.startIdx+1, droppedSec.endIdx)
 	}
 
 	updatedExisting := false
@@ -1500,7 +1486,9 @@ func makePlaceholderRowForTable(headers []string) []string {
 // preserving all Dropped rows and their reasons (and never modifying any
 // `## Dropped Findings` or `## Completed Branches` section).
 func clearActiveBranchRows(lines []string) ([]string, int) {
-	sections := findSections(lines)
+	doc := parseFindingsDocFromLines(lines)
+	fenced := doc.FencedCodeLineMask()
+	sections := findSectionsFromDoc(doc, lines)
 	completedSec := findSectionByKeywords(sections, []string{"completed branches"})
 	activeEnd := len(lines)
 	if completedSec != nil {
@@ -1516,7 +1504,7 @@ func clearActiveBranchRows(lines []string) ([]string, int) {
 
 	var tables []*mdTable
 	if keptSec := findSectionByKeywords(activeSections, []string{"active branch", "kept findings"}); keptSec != nil {
-		tables = findFindingsTablesInRange(lines, keptSec.startIdx+1, keptSec.endIdx)
+		tables = findFindingsTablesInRangeWithMask(lines, fenced, keptSec.startIdx+1, keptSec.endIdx)
 	} else {
 		for i := range activeSections {
 			lower := strings.ToLower(activeSections[i].heading)
@@ -1524,7 +1512,7 @@ func clearActiveBranchRows(lines []string) ([]string, int) {
 				!strings.Contains(lower, "dropped") &&
 				!strings.Contains(lower, "completed") &&
 				!strings.Contains(lower, "archive") {
-				if found := findFindingsTablesInRange(lines, activeSections[i].startIdx+1, activeSections[i].endIdx); len(found) > 0 {
+				if found := findFindingsTablesInRangeWithMask(lines, fenced, activeSections[i].startIdx+1, activeSections[i].endIdx); len(found) > 0 {
 					tables = found
 					break
 				}
@@ -1535,7 +1523,7 @@ func clearActiveBranchRows(lines []string) ([]string, int) {
 			if len(activeSections) > 0 {
 				topEnd = activeSections[0].startIdx
 			}
-			tables = findFindingsTablesInRange(lines, 0, topEnd)
+			tables = findFindingsTablesInRangeWithMask(lines, fenced, 0, topEnd)
 		}
 	}
 
@@ -1681,11 +1669,13 @@ func CompleteBranch(ctx context.Context, repoRoot string, opts CompleteOptions) 
 	} else {
 		var startedVal string
 		lines, startedVal = updateBranchStatusTable(lines, "single_file", fctx.branch, statusLabel, &cleanSummary, nil)
-		sections := findSections(lines)
+		doc := parseFindingsDocFromLines(lines)
+		fenced := doc.FencedCodeLineMask()
+		sections := findSectionsFromDoc(doc, lines)
 		compSec := findSectionByKeywords(sections, []string{"completed branches"})
 		var compTable *mdTable
 		if compSec != nil {
-			compTable = findTableInRange(lines, compSec.startIdx+1, compSec.endIdx)
+			compTable = findTableInRangeWithMask(lines, fenced, compSec.startIdx+1, compSec.endIdx)
 		}
 		if compTable != nil {
 			compRow := make([]string, len(compTable.headerCells))
@@ -2107,8 +2097,10 @@ func ArchiveFindings(ctx context.Context, repoRoot string, opts ArchiveOptions) 
 		return nil, err
 	}
 
-	lines := mdutil.SplitLFLines(mainText)
-	sections := findSections(lines)
+	doc := mdutil.ParseGFM(mainText, mdutil.ParseOptions{})
+	lines := doc.Lines
+	fenced := doc.FencedCodeLineMask()
+	sections := findSectionsFromDoc(doc, lines)
 	compSec := findSectionByKeywords(sections, []string{"completed branches"})
 	if compSec == nil {
 		return &FindingsActionResult{
@@ -2123,7 +2115,7 @@ func ArchiveFindings(ctx context.Context, repoRoot string, opts ArchiveOptions) 
 			Detail:        "no Completed Branches section to archive",
 		}, nil
 	}
-	compTable := findTableInRange(lines, compSec.startIdx+1, compSec.endIdx)
+	compTable := findTableInRangeWithMask(lines, fenced, compSec.startIdx+1, compSec.endIdx)
 	if compTable == nil {
 		return &FindingsActionResult{
 			Action:        "archive",
@@ -2219,7 +2211,8 @@ func ArchiveFindings(ctx context.Context, repoRoot string, opts ArchiveOptions) 
 		}
 	}
 
-	archTable := findTableInRange(archLines, 0, len(archLines))
+	archDoc := parseFindingsDocFromLines(archLines)
+	archTable := findTableInRangeWithMask(archLines, archDoc.FencedCodeLineMask(), 0, len(archLines))
 	if archTable != nil {
 		existingReal := make([][]string, 0, len(archTable.rows))
 		existingRendered := make(map[string]bool, len(archTable.rows))

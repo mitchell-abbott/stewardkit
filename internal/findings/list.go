@@ -552,12 +552,6 @@ func findFindingsTablesInRangeWithMask(lines []string, fenced []bool, start, end
 	})
 }
 
-func findFindingsTablesInRange(lines []string, start, end int) []*mdTable {
-	return scanTablesInRange(lines, start, end, false, func(hdr []string) bool {
-		return colIndex(hdr, []string{"id"}) >= 0 && colIndex(hdr, []string{"status"}) >= 0
-	})
-}
-
 func cleanFindingCell(cell string) string {
 	return strings.TrimSpace(mdutil.UnescapeTablePipes(cell))
 }

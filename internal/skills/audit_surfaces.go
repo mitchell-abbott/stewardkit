@@ -1251,15 +1251,6 @@ func isRemovedGuardSkippedDocPath(relPath string) bool {
 		strings.HasSuffix(lower, ".txt")
 }
 
-// matchAuditPathPattern matches a repo-relative file path against a configured
-// bar.security_audit_paths / bar.performance_audit_paths entry.
-// Supports exact paths, directory prefixes (when pattern contains no glob
-// metacharacters), basename globs without '/' (e.g. "*.sql"), and multi-segment
-// globs including "**".
-func matchAuditPathPattern(relPath, pattern string, caseInsensitive bool) bool {
-	return gitutil.MatchAuditPathPattern(relPath, pattern, caseInsensitive)
-}
-
 func extractDiffHeaderDstPath(rawLine, repoSubpath string, caseInsensitive bool) string {
 	rest := strings.TrimPrefix(rawLine, "diff --git ")
 	if rest == "" {
@@ -1494,14 +1485,14 @@ func (a *auditSurfaceAccumulator) matchConfiguredPaths(relPath string) {
 	}
 	if a.secActive && len(a.opts.SecurityAuditPaths) > 0 {
 		for _, pat := range a.opts.SecurityAuditPaths {
-			if matchAuditPathPattern(relPath, pat, a.caseInsensitive) {
+			if gitutil.MatchAuditPathPattern(relPath, pat, a.caseInsensitive) {
 				a.addSec("configured_audit_path", relPath, "path matches configured bar.security_audit_paths pattern: "+pat)
 			}
 		}
 	}
 	if a.perfActive && len(a.opts.PerformanceAuditPaths) > 0 {
 		for _, pat := range a.opts.PerformanceAuditPaths {
-			if matchAuditPathPattern(relPath, pat, a.caseInsensitive) {
+			if gitutil.MatchAuditPathPattern(relPath, pat, a.caseInsensitive) {
 				a.addPerf("configured_audit_path", relPath, "path matches configured bar.performance_audit_paths pattern: "+pat)
 			}
 		}

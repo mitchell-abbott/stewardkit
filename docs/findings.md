@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/wave2b-checkbar-findings-nits-purge` | Dec 22, 2026, 10:13 AM CST | Completed (Dec 22, 2026, 11:25 AM CST) | Wave 2B (Lane C purge + Wasm parser roadmap) cleared Round 3 frozen quad re-review (0 Code, 0/0/0/0 Security, 0/0/0/0 Performance, 0 Refactoring) and distinct final independent triage (0 kept findings). |
+| `refactor/wave3a-shared-engines-deps-borderline` | Dec 22, 2026, 1:33 PM CST | Round 2 Fixed — Ready for Re-Review | Wave 2B (Lane C purge + Wasm parser roadmap) cleared Round 3 frozen quad re-review (0 Code, 0/0/0/0 Security, 0/0/0/0 Performance, 0 Refactoring) and distinct final independent triage (0 kept findings). |
 
 ## Active Branch Steps & Kept Findings
 
@@ -15,6 +15,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Step 3 — Round 2 Pre-Commit Triage & Fresh Frozen Re-Review Sweep (`Dec 18, 2026, 12:03 AM CST`):** Round 2 Pre-Commit Triage returned `READY TO COMMIT`; on frozen commit `671a6b7`, Fresh Code Re-Reviewer R2 returned `CLEAN — 0 Bar findings` and Fresh Independent Security Re-Auditor R2 returned `0/0/0/0` CLEAN (`0 Critical | 0 High | 0 Medium | 0 Low`; Round 1 Performance Audit `0/0/0/0` CLEAN carried forward), completing the branch sweep.
 - **Round 1 Frozen Sweep & Round 2 Class Fixes (Dec 18, 2026, 6:24 PM CST):** internal/nits/nits.go — Lossless round-trip of malformed/interleaved nits table rows across RenderNitsFile, AddNit, ArchiveNits, and SyncNitsGitHub (RawTableLines anchor preservation).
 - **Round 2 Frozen Re-Review & Round 3 Class Fix (Dec 18, 2026, 6:54 PM CST):** internal/detect/, internal/scaffoldci/, internal/installer/, internal/cli/ — Added non-mutating defense-in-depth secret redaction across detect, scaffoldci, installer, all registered report/payload MarshalJSON structs, and CLI human/JSON wrappers (fixing embedded MarshalJSON ok-field promotion on skills promote/cache), locked class-wide via blanket reflection secret-injection in AllJSONReportStructsEmitNonNilArraysAndNoHTMLEscape.
+- **Round 1 Frozen Quad Review & Independent Triage (Dec 22, 2026, 1:33 PM CST):** internal/checkbar/gates_wave4a.go:786,1225,1943 — Unconditional StripFrontmatter: true leaves fencedMask/headingLines unpopulated on leading lines when a document opens with a thematic break.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -25,6 +26,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R7-2` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — replaced inline git -c alias.* unwrapping with strict fail-closed shell_parse_limit (before allow-once) across all inline alias channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*), eliminating custom alias splitting and chained-alias bypasses. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `W2A-R1-D1` | Dropped | — | Dropped | Security SEC-2A-2 — Dropped: Duplicate of W2A-R1-2 (PERF-R1-1). (Dec 21, 2026, 11:57 PM CST) |
 | `W2A-R1-D2` | Dropped | — | Dropped | Code Review coverage.md note — Dropped: Out-of-bar — expected consequence of owner-approved Wave 2A D-A1/D-A3 purge unifying Python onto statement-level DocReaderModeLexer. (Dec 21, 2026, 11:57 PM CST) |
+| `W3A-R1-1` | Keep | Code (Medium) | Fixed | internal/checkbar/gates_wave4a.go — Passed StripFrontmatter: skipFrontmatter in scanMarkdownWithPatterns and false in findUnconfirmedIntentLines and scanDocsTestsLinesForProvenance so leading thematic breaks preserve fence and heading masks. |
+| `W3A-R1-2` | Keep | Security / Code (Medium) | Fixed | internal/mdutil/mdutil.go, internal/checkbar/gates_wave4a.go, internal/findings/findings.go, internal/nits/nits.go — Populated Heading.IsATX and Heading.TopLevel in mdutil.Document.Headings and filtered headingLineSet, findSectionsFromDoc, and ParseNitsText to top-level ATX headings so Setext and nested headings cannot bypass figure scans or truncate sections. |
+| `W3A-R1-3` | Keep | Code / Refactoring (Medium) | Fixed | internal/gitutil/staged.go & internal/prescreens/diff.go — Normalized leading ./ and . repoSubpath in gitutil.ToRepoRel and delegated prescreens.ToRepoRel to gitutil.ToRepoRel, eliminating duplication and root-subpath drops. |
+| `W3A-R1-4` | Keep | Performance (High) | Fixed | internal/mdutil/mdutil.go — Replaced full goldmark inline and table parsing in ParseGFM with a block-only CommonMark parser so block AST extraction runs without inline parsers or throwaway inline allocations. |
+| `W3A-R1-5` | Keep | Performance (Medium) | Fixed | internal/findings/findings.go, internal/findings/hygiene.go, internal/findings/list.go — Reused a single parsed mdutil.Document and FencedCodeLineMask across findings table lookup and mutation helpers, removing redundant re-parse wrappers. |
+| `W3A-R1-6` | Keep | Refactoring (Low) | Fixed | internal/skills/audit_surfaces.go, internal/testparity/parity.go, internal/testparity/scaffold_write.go — Removed empty unexported passthrough wrappers matchAuditPathPattern and posixPathMatch and called gitutil.MatchAuditPathPattern and gitutil.PosixPathMatch directly. |
+| `W3A-R1-7` | Keep | Refactoring (Low) | Fixed | internal/gitutil/staged.go & internal/findings/hygiene.go — Exported gitutil.IsFatalCatFileStderr and removed the duplicated unexported isFatalCatFileStderr helper in internal/findings/hygiene.go. |
 
 ## Completed Branches
 

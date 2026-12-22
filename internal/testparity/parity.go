@@ -497,10 +497,6 @@ func walkRootPreOrder(
 	})
 }
 
-func posixPathMatch(normRel, pattern string) bool {
-	return gitutil.PosixPathMatch(normRel, pattern)
-}
-
 func compileIgnoreMatcher(ignoreGlobs []string) (*gitutil.IgnoreGlobMatcher, func(string) bool) {
 	if len(ignoreGlobs) == 0 {
 		return nil, nil

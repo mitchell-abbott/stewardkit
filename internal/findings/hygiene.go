@@ -342,15 +342,6 @@ func validateCompareGitRef(ref, label string) error {
 	return nil
 }
 
-func isFatalCatFileStderr(stderr string) bool {
-	lower := strings.ToLower(stderr)
-	return strings.Contains(lower, "corrupt") ||
-		strings.Contains(lower, "permission denied") ||
-		strings.Contains(lower, "unable to read") ||
-		strings.Contains(lower, "bad object") ||
-		strings.Contains(lower, "short read")
-}
-
 func readStagedSingleFindingsFile(
 	ctx context.Context,
 	snap *gitutil.StagedSnapshot,
@@ -464,7 +455,7 @@ func resolveBaseBlobOID(
 		return "", false, ctxErr
 	}
 	if tErr != nil {
-		if errors.Is(tErr, gitutil.ErrOutputTooLarge) || tRes.ExitCode < 0 || isFatalCatFileStderr(tRes.Stderr) {
+		if errors.Is(tErr, gitutil.ErrOutputTooLarge) || tRes.ExitCode < 0 || gitutil.IsFatalCatFileStderr(tRes.Stderr) {
 			return "", false, wrapFindingsError(
 				tErr,
 				"unable to inspect base commit tree %s: %s",
@@ -484,7 +475,7 @@ func resolveBaseBlobOID(
 				gitutil.FormatGitErrDetail(tErr, tRes.Stderr),
 			)
 		}
-		if existRes.ExitCode < 0 || isFatalCatFileStderr(existRes.Stderr) {
+		if existRes.ExitCode < 0 || gitutil.IsFatalCatFileStderr(existRes.Stderr) {
 			return "", false, wrapFindingsError(
 				existErr,
 				"unable to inspect base commit tree %s: %s",
@@ -746,8 +737,10 @@ func findDeletedCommittedDroppedIDsInternal(
 }
 
 func resolveMissingFindingIDsFromMarkdown(text string, missing map[string]bool) {
-	lines := mdutil.SplitLFLines(text)
-	for _, table := range findFindingsTablesInRange(lines, 0, len(lines)) {
+	doc := mdutil.ParseGFM(text, mdutil.ParseOptions{})
+	lines := doc.Lines
+	fenced := doc.FencedCodeLineMask()
+	for _, table := range findFindingsTablesInRangeWithMask(lines, fenced, 0, len(lines)) {
 		items, _ := parseTableItemsWithDiagnostics(table, false)
 		for _, item := range items {
 			key := strings.ToLower(strings.TrimSpace(item.ID))

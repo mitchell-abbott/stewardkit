@@ -7,9 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
-	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
 	"github.com/yuin/goldmark/util"
@@ -72,10 +70,21 @@ type Heading struct {
 	Text string
 	// Line is the 1-based line number in Document.Raw where the heading starts.
 	Line int
+	// IsATX reports whether this heading was parsed from CommonMark ATX syntax
+	// (`#`..`######`) rather than a Setext underline (`===` / `---`).
+	IsATX bool
+	// TopLevel reports whether this heading is a direct child of Document.Root
+	// (not nested inside a blockquote, list item, or other container block).
+	TopLevel bool
 }
 
 var (
-	gfmMarkdown = goldmark.New(goldmark.WithExtensions(extension.Table))
+	// gfmBlockParser runs CommonMark block-structure parsing with zero inline
+	// parsers so ParseGFM executes in strictly O(N) time with zero throwaway
+	// inline AST allocations.
+	gfmBlockParser = parser.NewParser(
+		parser.WithBlockParsers(parser.DefaultBlockParsers()...),
+	)
 
 	// inlineCodeParser parses only inline CommonMark §6.1 code spans over raw
 	// lines (ignoring block triggers such as 4-space indentation, headings,
@@ -140,8 +149,9 @@ func StripYAMLFrontmatter(raw string) (body string, bodyStartLine int, hasFrontm
 }
 
 // ParseGFM normalizes line endings to LF, optionally strips leading YAML
-// frontmatter, builds O(N) line-start offsets, and parses the body with
-// goldmark + GFM tables.
+// frontmatter, builds O(N) line-start offsets, and parses the body with a
+// block-only CommonMark goldmark AST parser (fenced/indented code blocks and
+// headings, with zero inline parsers for strictly O(N) parse time).
 func ParseGFM(raw string, opts ParseOptions) *Document {
 	norm := normalizeLF(raw)
 	lines := splitNormalizedLFLines(norm)
@@ -155,7 +165,7 @@ func ParseGFM(raw string, opts ParseOptions) *Document {
 
 	bodyBytes := []byte(body)
 	lineStarts := buildLineStarts(body)
-	root := gfmMarkdown.Parser().Parse(text.NewReader(bodyBytes))
+	root := gfmBlockParser.Parse(text.NewReader(bodyBytes))
 
 	return &Document{
 		Raw:            norm,
@@ -342,14 +352,86 @@ func (d *Document) Headings() []Heading {
 			}
 			headingText = strings.Join(parts, " ")
 		}
+		topLevel := h.Parent() == d.Root
+		isATX := false
+		if idx := line - 1; idx >= 0 && idx < len(d.Lines) {
+			if topLevel {
+				isATX = isTopLevelATXHeadingLine(d.Lines[idx], h.Level)
+			} else {
+				bodyIdx := line - d.BodyStartLine
+				lineStart := -1
+				if bodyIdx >= 0 && bodyIdx < len(d.LineStarts) {
+					lineStart = d.LineStarts[bodyIdx]
+				}
+				isATX = isNestedATXHeading(h, d.Body, lineStart)
+			}
+		}
 		headings = append(headings, Heading{
-			Level: h.Level,
-			Text:  headingText,
-			Line:  line,
+			Level:    h.Level,
+			Text:     headingText,
+			Line:     line,
+			IsATX:    isATX,
+			TopLevel: topLevel,
 		})
 		return ast.WalkSkipChildren, nil
 	})
 	return headings
+}
+
+func isTopLevelATXHeadingLine(rawLine string, level int) bool {
+	if level < 1 || level > 6 {
+		return false
+	}
+	i := 0
+	for i < len(rawLine) && i < 3 && rawLine[i] == ' ' {
+		i++
+	}
+	hashStart := i
+	for i < len(rawLine) && rawLine[i] == '#' {
+		i++
+	}
+	if i-hashStart != level {
+		return false
+	}
+	return i == len(rawLine) || rawLine[i] == ' ' || rawLine[i] == '\t'
+}
+
+func isNestedATXHeading(h *ast.Heading, body string, lineStart int) bool {
+	if h.Level < 1 || h.Level > 6 {
+		return false
+	}
+	switch h.Lines().Len() {
+	case 0:
+		// CommonMark Setext headings always carry at least one content line.
+		return true
+	case 1:
+		if h.Level >= 3 {
+			// CommonMark Setext headings are restricted to levels 1 and 2.
+			return true
+		}
+		seg := h.Lines().At(0)
+		if lineStart < 0 || seg.Start < lineStart || seg.Start > len(body) {
+			return false
+		}
+		prefix := body[lineStart:seg.Start]
+		end := len(prefix)
+		for end > 0 && (prefix[end-1] == ' ' || prefix[end-1] == '\t') {
+			end--
+		}
+		// Non-empty ATX headings require at least one space or tab after `#`.
+		if end == len(prefix) {
+			return false
+		}
+		hashes := 0
+		for end > 0 && prefix[end-1] == '#' {
+			end--
+			hashes++
+		}
+		return hashes == h.Level
+	default:
+		// ATX headings are always single-line; multi-line headings are Setext.
+		return false
+	}
 }
 
 // StripInlineCodeSpans parses line with goldmark's inline code-span parser and

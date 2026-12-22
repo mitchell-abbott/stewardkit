@@ -384,6 +384,9 @@ func ParseNitsText(text, filePath, relPosix, category string) *NitsFile {
 
 	atxHeadingLines := make(map[int]bool)
 	for _, h := range doc.Headings() {
+		if !h.IsATX || !h.TopLevel {
+			continue
+		}
 		idx := h.Line - 1
 		if idx >= 0 && idx < total && strings.HasPrefix(strings.TrimLeft(lines[idx], " "), "#") {
 			atxHeadingLines[idx] = true

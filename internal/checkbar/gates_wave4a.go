@@ -97,7 +97,9 @@ func headingLineSet(doc *mdutil.Document) map[int]bool {
 	}
 	set := make(map[int]bool, len(headings))
 	for _, h := range headings {
-		set[h.Line] = true
+		if h.IsATX && h.TopLevel {
+			set[h.Line] = true
+		}
 	}
 	return set
 }
@@ -783,7 +785,7 @@ func scanMarkdownWithPatterns(
 		return nil
 	}
 
-	doc := mdutil.ParseGFM(content, mdutil.ParseOptions{StripFrontmatter: true})
+	doc := mdutil.ParseGFM(content, mdutil.ParseOptions{StripFrontmatter: skipFrontmatter})
 	lines := doc.Lines
 	if len(lines) == 0 {
 		return nil
@@ -1222,7 +1224,7 @@ func findUnconfirmedIntentLines(content string) []int {
 	if content == "" {
 		return nil
 	}
-	doc := mdutil.ParseGFM(content, mdutil.ParseOptions{StripFrontmatter: true})
+	doc := mdutil.ParseGFM(content, mdutil.ParseOptions{StripFrontmatter: false})
 	fencedMask := doc.FencedCodeLineMask()
 	var lineNos []int
 	for idx, rawLine := range doc.Lines {
@@ -1940,7 +1942,7 @@ func scanDocsTestsLinesForProvenance(rel, content string, addedSet map[int]bool)
 	if content == "" {
 		return 0, nil
 	}
-	doc := mdutil.ParseGFM(content, mdutil.ParseOptions{StripFrontmatter: true})
+	doc := mdutil.ParseGFM(content, mdutil.ParseOptions{StripFrontmatter: false})
 	lines := doc.Lines
 	fencedMask := doc.FencedCodeLineMask()
 	headingLines := headingLineSet(doc)

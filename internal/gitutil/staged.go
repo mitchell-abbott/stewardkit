@@ -626,11 +626,17 @@ func StreamBlobsBatch(
 // slash-delimited path segments (UTF-8 byte-length safe).
 func ToRepoRel(gitPath, repoSubpath string, caseInsensitive bool) (string, bool) {
 	norm := strings.TrimLeft(gitPath, "/")
+	for strings.HasPrefix(norm, "./") {
+		norm = strings.TrimLeft(norm[2:], "/")
+	}
 	if repoSubpath == "" {
 		return norm, true
 	}
 	sub := strings.Trim(strings.ReplaceAll(repoSubpath, `\`, "/"), "/")
-	if sub == "" {
+	for strings.HasPrefix(sub, "./") {
+		sub = strings.TrimLeft(sub[2:], "/")
+	}
+	if sub == "" || sub == "." {
 		return norm, true
 	}
 	if !caseInsensitive {
@@ -1018,7 +1024,10 @@ func (s *StagedSnapshot) LoadPrefix(ctx context.Context, gitPrefix string) ([]St
 	return entries, nil
 }
 
-func isFatalCatFileStderr(stderr string) bool {
+// IsFatalCatFileStderr reports whether stderr from `git cat-file` indicates a
+// fatal repository, object-corruption, permission, or I/O error rather than a
+// genuinely missing object.
+func IsFatalCatFileStderr(stderr string) bool {
 	lower := strings.ToLower(stderr)
 	return strings.Contains(lower, "corrupt") ||
 		strings.Contains(lower, "permission denied") ||
@@ -1065,7 +1074,7 @@ func (s *StagedSnapshot) ReadBlobBounded(ctx context.Context, oidOrSpec string, 
 	if errors.Is(err, ErrOutputTooLarge) {
 		return "", false, fmt.Errorf("git blob %s exceeds maximum allowed size (%d bytes): %w", safeSpec, maxBytes, ErrOutputTooLarge)
 	}
-	if res.ExitCode < 0 || isFatalCatFileStderr(res.Stderr) {
+	if res.ExitCode < 0 || IsFatalCatFileStderr(res.Stderr) {
 		return "", false, wrapGitErr("unable to read git blob "+safeSpec, err, res.Stderr)
 	}
 
@@ -1078,7 +1087,7 @@ func (s *StagedSnapshot) ReadBlobBounded(ctx context.Context, oidOrSpec string, 
 	if existErr == nil {
 		return "", false, wrapGitErr("unable to read existing git blob "+safeSpec, err, res.Stderr)
 	}
-	if existRes.ExitCode < 0 || isFatalCatFileStderr(existRes.Stderr) {
+	if existRes.ExitCode < 0 || IsFatalCatFileStderr(existRes.Stderr) {
 		return "", false, wrapGitErr("unable to inspect git blob "+safeSpec, existErr, existRes.Stderr)
 	}
 	return "", false, nil
