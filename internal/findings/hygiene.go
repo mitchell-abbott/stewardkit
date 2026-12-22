@@ -7,7 +7,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -429,35 +428,23 @@ func resolveSingleStagedEntry(
 	expectedGitPath, displayLabel string,
 	caseInsensitive, rejectDirChildren bool,
 ) (gitutil.StagedIndexEntry, bool, error) {
-	if len(entries) == 0 {
-		return gitutil.StagedIndexEntry{}, false, nil
-	}
-	var exact []gitutil.StagedIndexEntry
-	var exactPaths []string
-	var children []string
+	var matched gitutil.StagedIndexEntry
+	found := false
 	for _, ent := range entries {
 		rel, inside := prescreens.ToRepoRel(ent.GitPath, expectedGitPath, caseInsensitive)
 		if !inside {
 			continue
 		}
-		if rel == "." {
-			exact = append(exact, ent)
-			exactPaths = append(exactPaths, ent.GitPath)
-		} else if rel != "" {
-			children = append(children, ent.GitPath)
+		if rel != "." {
+			if rejectDirChildren && rel != "" {
+				return gitutil.StagedIndexEntry{}, false, newFindingsError(
+					"staged directory exists at configured single-file findings path %s (%s)",
+					prescreens.RedactSecretsInText(displayLabel),
+					prescreens.RedactSecretsInText(ent.GitPath),
+				)
+			}
+			continue
 		}
-	}
-	if rejectDirChildren && len(children) > 0 {
-		return gitutil.StagedIndexEntry{}, false, newFindingsError(
-			"staged directory exists at configured single-file findings path %s (%s)",
-			prescreens.RedactSecretsInText(displayLabel),
-			prescreens.RedactSecretsInText(children[0]),
-		)
-	}
-	if len(exact) == 0 {
-		return gitutil.StagedIndexEntry{}, false, nil
-	}
-	for _, ent := range exact {
 		if ent.IsLink {
 			return gitutil.StagedIndexEntry{}, false, wrapConfigError(
 				fsutil.ErrSymlinkOrJunction,
@@ -465,8 +452,6 @@ func resolveSingleStagedEntry(
 				prescreens.RedactSecretsInText(displayLabel),
 			)
 		}
-	}
-	for _, ent := range exact {
 		if ent.NonReg {
 			return gitutil.StagedIndexEntry{}, false, newFindingsError(
 				"refusing staged non-regular git mode %s at %s",
@@ -474,30 +459,58 @@ func resolveSingleStagedEntry(
 				prescreens.RedactSecretsInText(ent.GitPath),
 			)
 		}
+		if !found {
+			matched = ent
+			found = true
+		}
 	}
-	if len(exact) > 1 {
-		return gitutil.StagedIndexEntry{}, false, newFindingsError(
-			"ambiguous case-colliding staged findings entries for %s: %s",
-			prescreens.RedactSecretsInText(displayLabel),
-			prescreens.RedactSecretsInText(strings.Join(exactPaths, ", ")),
-		)
-	}
-	return exact[0], true, nil
+	return matched, found, nil
 }
 
-type lsTreeEntry struct {
-	mode    string
-	objType string
-	oid     string
-	name    string
-}
-
-func parseLsTreeEntriesZ(raw string) []lsTreeEntry {
-	if raw == "" {
-		return nil
+func resolveBaseBlobOID(
+	ctx context.Context,
+	resolvedTop, compareRef, gitRelPath string,
+) (string, bool, error) {
+	cleanPath := strings.Trim(gitRelPath, "/")
+	if cleanPath == "" {
+		return "", false, nil
 	}
-	var out []lsTreeEntry
-	for _, rec := range strings.Split(raw, "\x00") {
+	tRes, tErr := gitutil.RunGit(ctx, resolvedTop, "-c", "core.quotepath=false", "ls-tree", "-z", compareRef, "--", ":(literal)"+cleanPath)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", false, ctxErr
+	}
+	if tErr != nil {
+		if errors.Is(tErr, gitutil.ErrOutputTooLarge) || tRes.ExitCode < 0 || isFatalCatFileStderr(tRes.Stderr) {
+			return "", false, wrapFindingsError(
+				tErr,
+				"unable to inspect base commit tree %s: %s",
+				prescreens.RedactSecretsInText(compareRef),
+				gitutil.FormatGitErrDetail(tErr, tRes.Stderr),
+			)
+		}
+		existRes, existErr := gitutil.RunGit(ctx, resolvedTop, "cat-file", "-e", compareRef+"^{tree}")
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", false, ctxErr
+		}
+		if existErr == nil {
+			return "", false, wrapFindingsError(
+				tErr,
+				"unable to list existing base commit tree %s: %s",
+				prescreens.RedactSecretsInText(compareRef),
+				gitutil.FormatGitErrDetail(tErr, tRes.Stderr),
+			)
+		}
+		if existRes.ExitCode < 0 || isFatalCatFileStderr(existRes.Stderr) {
+			return "", false, wrapFindingsError(
+				existErr,
+				"unable to inspect base commit tree %s: %s",
+				prescreens.RedactSecretsInText(compareRef),
+				gitutil.FormatGitErrDetail(existErr, existRes.Stderr),
+			)
+		}
+		return "", false, nil
+	}
+	for _, rec := range strings.Split(tRes.Stdout, "\x00") {
 		if rec == "" {
 			continue
 		}
@@ -509,185 +522,23 @@ func parseLsTreeEntriesZ(raw string) []lsTreeEntry {
 		if len(fields) < 3 {
 			continue
 		}
-		out = append(out, lsTreeEntry{
-			mode:    fields[0],
-			objType: fields[1],
-			oid:     fields[2],
-			name:    name,
-		})
-	}
-	return out
-}
-
-func classifyTopLevelLsTreeErr(ctx context.Context, resolvedTop, compareRef string, tRes gitutil.RunResult, tErr error) error {
-	if errors.Is(tErr, gitutil.ErrOutputTooLarge) || tRes.ExitCode < 0 || isFatalCatFileStderr(tRes.Stderr) {
-		return wrapFindingsError(
-			tErr,
-			"unable to inspect base commit tree %s: %s",
-			prescreens.RedactSecretsInText(compareRef),
-			gitutil.FormatGitErrDetail(tErr, tRes.Stderr),
-		)
-	}
-	existRes, existErr := gitutil.RunGit(ctx, resolvedTop, "cat-file", "-e", compareRef+"^{tree}")
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
-	}
-	if existErr == nil {
-		return wrapFindingsError(
-			tErr,
-			"unable to list existing base commit tree %s: %s",
-			prescreens.RedactSecretsInText(compareRef),
-			gitutil.FormatGitErrDetail(tErr, tRes.Stderr),
-		)
-	}
-	if existRes.ExitCode < 0 || isFatalCatFileStderr(existRes.Stderr) {
-		return wrapFindingsError(
-			existErr,
-			"unable to inspect base commit tree %s: %s",
-			prescreens.RedactSecretsInText(compareRef),
-			gitutil.FormatGitErrDetail(existErr, existRes.Stderr),
-		)
-	}
-	return nil
-}
-
-type baseTreeNode struct {
-	oid    string
-	prefix string
-}
-
-func stepBaseTreeLevel(
-	ctx context.Context,
-	resolvedTop, compareRef, gitRelPath, seg string,
-	idx int,
-	isLeaf, caseInsensitive bool,
-	curTrees []baseTreeNode,
-	maxFanout int,
-) (nextTrees []baseTreeNode, leafOID string, leafFound bool, err error) {
-	seenTreePath := make(map[string]bool)
-	var leafMatches []lsTreeEntry
-	var leafPaths []string
-
-	for _, node := range curTrees {
-		tRes, tErr := gitutil.RunGit(ctx, resolvedTop, "-c", "core.quotepath=false", "ls-tree", "-z", node.oid)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, "", false, ctxErr
-		}
-		if tErr != nil {
-			if idx == 0 {
-				if cerr := classifyTopLevelLsTreeErr(ctx, resolvedTop, compareRef, tRes, tErr); cerr != nil {
-					return nil, "", false, cerr
-				}
-				return nil, "", false, nil
-			}
-			return nil, "", false, wrapFindingsError(
-				tErr,
-				"unable to traverse base commit tree %s for %s: %s",
-				prescreens.RedactSecretsInText(node.oid),
-				prescreens.RedactSecretsInText(gitRelPath),
-				gitutil.FormatGitErrDetail(tErr, tRes.Stderr),
+		mode, objType, oid := fields[0], fields[1], fields[2]
+		if mode == "120000" {
+			return "", false, wrapConfigError(
+				fsutil.ErrSymlinkOrJunction,
+				"refusing to read base commit symlink for %s (%s)",
+				prescreens.RedactSecretsInText(cleanPath),
+				prescreens.RedactSecretsInText(name),
 			)
 		}
-		for _, ent := range parseLsTreeEntriesZ(tRes.Stdout) {
-			matched := ent.name == seg
-			if caseInsensitive {
-				matched = strings.EqualFold(ent.name, seg)
-			}
-			if !matched {
-				continue
-			}
-			full := ent.name
-			if node.prefix != "" {
-				full = node.prefix + "/" + ent.name
-			}
-			if ent.mode == "120000" {
-				return nil, "", false, wrapConfigError(
-					fsutil.ErrSymlinkOrJunction,
-					"refusing to read base commit symlink for %s (%s)",
-					prescreens.RedactSecretsInText(gitRelPath),
-					prescreens.RedactSecretsInText(full),
-				)
-			}
-			if !isLeaf {
-				if ent.mode == "160000" {
-					return nil, "", false, newFindingsError(
-						"refusing base commit non-regular mode %s at %s",
-						ent.mode,
-						prescreens.RedactSecretsInText(full),
-					)
-				}
-				if ent.objType != "tree" || seenTreePath[full] {
-					continue
-				}
-				if len(nextTrees) >= maxFanout {
-					return nil, "", false, newFindingsError(
-						"base commit case-folding fanout exceeded %d matching directories for %s",
-						maxFanout,
-						prescreens.RedactSecretsInText(gitRelPath),
-					)
-				}
-				seenTreePath[full] = true
-				nextTrees = append(nextTrees, baseTreeNode{oid: ent.oid, prefix: full})
-				continue
-			}
-			if ent.objType != "blob" || (ent.mode != "100644" && ent.mode != "100755") {
-				return nil, "", false, newFindingsError(
-					"refusing base commit non-regular mode %s at %s",
-					ent.mode,
-					prescreens.RedactSecretsInText(full),
-				)
-			}
-			leafMatches = append(leafMatches, ent)
-			leafPaths = append(leafPaths, full)
+		if objType != "blob" || (mode != "100644" && mode != "100755") {
+			return "", false, newFindingsError(
+				"refusing base commit non-regular mode %s at %s",
+				mode,
+				prescreens.RedactSecretsInText(name),
+			)
 		}
-	}
-
-	if !isLeaf {
-		return nextTrees, "", false, nil
-	}
-	if len(leafMatches) == 0 {
-		return nil, "", false, nil
-	}
-	if len(leafMatches) > 1 {
-		sort.Strings(leafPaths)
-		return nil, "", false, newFindingsError(
-			"ambiguous case-colliding base commit findings entries for %s: %s",
-			prescreens.RedactSecretsInText(gitRelPath),
-			prescreens.RedactSecretsInText(strings.Join(leafPaths, ", ")),
-		)
-	}
-	return nil, leafMatches[0].oid, true, nil
-}
-
-func resolveBaseBlobOID(
-	ctx context.Context,
-	resolvedTop, compareRef, gitRelPath string,
-	caseInsensitive bool,
-) (string, bool, error) {
-	segs := strings.Split(strings.Trim(gitRelPath, "/"), "/")
-	if len(segs) == 0 || segs[0] == "" {
-		return "", false, nil
-	}
-	const maxFanout = 16
-	curTrees := []baseTreeNode{{oid: compareRef, prefix: ""}}
-	for idx, seg := range segs {
-		if err := ctx.Err(); err != nil {
-			return "", false, err
-		}
-		isLeaf := idx == len(segs)-1
-		nextTrees, leafOID, leafFound, err := stepBaseTreeLevel(
-			ctx, resolvedTop, compareRef, gitRelPath, seg, idx, isLeaf, caseInsensitive, curTrees, maxFanout,
-		)
-		if err != nil {
-			return "", false, err
-		}
-		if isLeaf {
-			return leafOID, leafFound, nil
-		}
-		if len(nextTrees) == 0 {
-			return "", false, nil
-		}
-		curTrees = nextTrees
+		return oid, true, nil
 	}
 	return "", false, nil
 }
@@ -858,7 +709,7 @@ func findDeletedCommittedDroppedIDsInternal(
 		}
 	}
 
-	baseOID, exists, err := resolveBaseBlobOID(ctx, resolvedTop, compareRef, gitRelPath, caseInsensitive)
+	baseOID, exists, err := resolveBaseBlobOID(ctx, resolvedTop, compareRef, gitRelPath)
 	if err != nil {
 		return nil, 0, err
 	}

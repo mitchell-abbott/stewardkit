@@ -367,26 +367,22 @@ var PythonReprString = prescreens.PythonReprString
 var (
 	oidHexRE = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
 
-	// Digit- and symbol-prefixed safe technical tokens stripped after letter-prefixed tokens.
-	safeTechRatioRE   = regexp.MustCompile(`\b\d+:\d+`)
-	safeTechHyphenRE  = regexp.MustCompile(`\b\d+(?:-level|-column|-item|-based|-bit|-way|-to-\d+|-byte|-part|-line|-step|-stage|-tier|-pass)`)
-	safeTechSectionRE = regexp.MustCompile(`§\d+(?:\.\d+)*`)
-	safeTech83RE      = regexp.MustCompile(`\b8\.3\b`)
+	// Package-level RE2 compiled once from SafeRuntimeVersionLanguageRegistry +
+	// standard technical prefixes so safe version/protocol labels are stripped in
+	// a single linear O(N) pass before structural figure detection.
+	safeTechTokenRE = regexp.MustCompile(buildSafeTechTokenPattern())
 )
 
 type figurePatternSpec struct {
 	reason            string
 	re                *regexp.Regexp
-	matchLower        bool
 	startsWithWB      bool
 	rejectPrevDigit   bool
 	rejectPrevComma   bool
 	requireTrailingWB bool
 }
 
-// Concrete test-figure patterns in priority order (strictly linear-time RE2).
-// Case-insensitive patterns match against ASCII-lowercased prose to avoid
-// per-byte unicode.SimpleFold overhead while preserving exact byte offsets.
+// Concrete test-figure patterns in priority order (strictly linear-time structural RE2).
 var figurePatterns = []figurePatternSpec{
 	{
 		reason: "currency",
@@ -404,12 +400,14 @@ var figurePatterns = []figurePatternSpec{
 		startsWithWB: true,
 	},
 	{
-		reason:     "quantity_with_unit",
-		matchLower: true,
-	},
-	{
-		reason:     "assertion_figure",
-		matchLower: true,
+		reason: "quantity_with_unit",
+		re: regexp.MustCompile(
+			`(?i)\b\d+(?:,\d{3})*(?:\.\d+)?\s*(?:ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|bytes?|kb|kib|mb|mib|gb|gib|items?|rows?|entries|files?|lines?|tests?|cases?|errors?|warnings?|retries|attempts?|chars?|characters?)\b`,
+		),
+		startsWithWB:      true,
+		rejectPrevDigit:   true,
+		rejectPrevComma:   true,
+		requireTrailingWB: true,
 	},
 	{
 		reason:            "decimal_number",
@@ -446,251 +444,6 @@ var skipDocsDirs = map[string]bool{
 	"coverage":      true,
 }
 
-var quantityUnits = map[string]bool{
-	"ms": true, "sec": true, "secs": true, "second": true, "seconds": true,
-	"minute": true, "minutes": true, "min": true, "mins": true,
-	"hour": true, "hours": true, "hr": true, "hrs": true,
-	"day": true, "days": true,
-	"byte": true, "bytes": true, "kb": true, "kib": true,
-	"mb": true, "mib": true, "gb": true, "gib": true,
-	"item": true, "items": true, "row": true, "rows": true, "entries": true,
-	"file": true, "files": true, "line": true, "lines": true,
-	"test": true, "tests": true, "case": true, "cases": true,
-	"error": true, "errors": true, "warning": true, "warnings": true,
-	"retries": true, "attempt": true, "attempts": true,
-	"char": true, "chars": true, "character": true, "characters": true,
-}
-
-func isASCIIDigit(b byte) bool {
-	return b >= '0' && b <= '9'
-}
-
-func isASCIILetter(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-}
-
-func isASCIIWhitespace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
-}
-
-func isWordBeforeByte(s string, idx int) bool {
-	if idx <= 0 || idx > len(s) {
-		return false
-	}
-	if c := s[idx-1]; c < utf8.RuneSelf {
-		return isASCIIWordByte(c)
-	}
-	r, _ := utf8.DecodeLastRuneInString(s[:idx])
-	return isWordRune(r)
-}
-
-// findAssertionFigureMatches matches Python's `assertion_figure` pattern
-// (`\b(?:returns?|expects?|asserts?|yields?|equals?|produces?|computes?|totals?
-//
-//	|exits?(?:\s++with)?+(?:\s++code)?+|status(?:\s++code)?+|exit\s++code
-//	|count\s++of|score\s++of|limit\s++of|threshold\s++of)\s++-?\d++(?:,\d{3})*+(?:\.\d++)?+\b`)
-//
-// in strictly O(len(lower)) single-pass time with zero regex NFA overhead.
-// When maxMatches > 0, stops once maxMatches non-overlapping matches are collected.
-func findAssertionFigureMatches(lower string, occupiedMask []bool, maxMatches int) [][2]int {
-	if maxMatches == 0 {
-		return nil
-	}
-	const (
-		assertNone uint8 = iota
-		assertDirect
-		assertExit
-		assertStatus
-		assertOf
-	)
-
-	var out [][2]int
-	n := len(lower)
-	for i := 0; i < n; {
-		b := lower[i]
-		if b < 'a' || b > 'z' {
-			i++
-			continue
-		}
-		start := i
-		for i < n && lower[i] >= 'a' && lower[i] <= 'z' {
-			i++
-		}
-		wEnd := i
-
-		if isWordBeforeByte(lower, start) {
-			continue
-		}
-
-		kind := assertNone
-		switch lower[start:wEnd] {
-		case "return", "returns",
-			"expect", "expects",
-			"assert", "asserts",
-			"yield", "yields",
-			"equal", "equals",
-			"produce", "produces",
-			"compute", "computes",
-			"total", "totals":
-			kind = assertDirect
-		case "exit", "exits":
-			kind = assertExit
-		case "status":
-			kind = assertStatus
-		case "count", "score", "limit", "threshold":
-			kind = assertOf
-		}
-		if kind == assertNone {
-			continue
-		}
-
-		j := wEnd
-		if j >= n || !isASCIIWhitespace(lower[j]) {
-			continue
-		}
-		for j < n && isASCIIWhitespace(lower[j]) {
-			j++
-		}
-
-		switch kind {
-		case assertExit:
-			if j+4 < n && lower[j:j+4] == "with" && isASCIIWhitespace(lower[j+4]) {
-				j += 4
-				for j < n && isASCIIWhitespace(lower[j]) {
-					j++
-				}
-			}
-			if j+4 < n && lower[j:j+4] == "code" && isASCIIWhitespace(lower[j+4]) {
-				j += 4
-				for j < n && isASCIIWhitespace(lower[j]) {
-					j++
-				}
-			}
-		case assertStatus:
-			if j+4 < n && lower[j:j+4] == "code" && isASCIIWhitespace(lower[j+4]) {
-				j += 4
-				for j < n && isASCIIWhitespace(lower[j]) {
-					j++
-				}
-			}
-		case assertOf:
-			if !(j+2 < n && lower[j:j+2] == "of" && isASCIIWhitespace(lower[j+2])) {
-				continue
-			}
-			j += 2
-			for j < n && isASCIIWhitespace(lower[j]) {
-				j++
-			}
-		}
-
-		if j < n && lower[j] == '-' {
-			j++
-		}
-		if j >= n || !isASCIIDigit(lower[j]) {
-			continue
-		}
-		j++
-		for j < n && isASCIIDigit(lower[j]) {
-			j++
-		}
-		for j+3 < n && lower[j] == ',' && isASCIIDigit(lower[j+1]) && isASCIIDigit(lower[j+2]) && isASCIIDigit(lower[j+3]) {
-			j += 4
-		}
-		if j+1 < n && lower[j] == '.' && isASCIIDigit(lower[j+1]) {
-			j += 2
-			for j < n && isASCIIDigit(lower[j]) {
-				j++
-			}
-		}
-		end := j
-		if isWordAtByte(lower, end) {
-			continue
-		}
-
-		overlaps := false
-		for p := start; p < end && p < len(occupiedMask); p++ {
-			if occupiedMask[p] {
-				overlaps = true
-				break
-			}
-		}
-		if !overlaps {
-			out = append(out, [2]int{start, end})
-			if maxMatches > 0 && len(out) >= maxMatches {
-				return out
-			}
-		}
-		i = end
-	}
-	return out
-}
-
-// findQuantityWithUnitMatches matches Python's `quantity_with_unit` pattern
-// (`(?<![\d,])\b\d++(?:,\d{3})*+(?:\.\d++)?+\s*+(?:ms|...|characters?)\b`)
-// in strictly O(len(s)) single-pass time with zero regex NFA overhead.
-// When maxMatches > 0, stops once maxMatches non-overlapping matches are collected.
-func findQuantityWithUnitMatches(lower string, occupiedMask []bool, maxMatches int) [][2]int {
-	if maxMatches == 0 {
-		return nil
-	}
-	var out [][2]int
-	n := len(lower)
-	for i := 0; i < n; {
-		if !isASCIIDigit(lower[i]) {
-			i++
-			continue
-		}
-		if i > 0 && (lower[i-1] == ',' || isWordBeforeByte(lower, i)) {
-			for i < n && isASCIIDigit(lower[i]) {
-				i++
-			}
-			continue
-		}
-		start := i
-		j := i + 1
-		for j < n && isASCIIDigit(lower[j]) {
-			j++
-		}
-		for j+3 < n && lower[j] == ',' && isASCIIDigit(lower[j+1]) && isASCIIDigit(lower[j+2]) && isASCIIDigit(lower[j+3]) {
-			j += 4
-		}
-		afterComma := j
-		if j+1 < n && lower[j] == '.' && isASCIIDigit(lower[j+1]) {
-			j += 2
-			for j < n && isASCIIDigit(lower[j]) {
-				j++
-			}
-		}
-		for j < n && isASCIIWhitespace(lower[j]) {
-			j++
-		}
-		wStart := j
-		for j < n && lower[j] >= 'a' && lower[j] <= 'z' {
-			j++
-		}
-		wEnd := j
-		if wEnd > wStart && quantityUnits[lower[wStart:wEnd]] && !isWordAtByte(lower, wEnd) {
-			overlaps := false
-			for p := start; p < wEnd && p < len(occupiedMask); p++ {
-				if occupiedMask[p] {
-					overlaps = true
-					break
-				}
-			}
-			if !overlaps {
-				out = append(out, [2]int{start, wEnd})
-				if maxMatches > 0 && len(out) >= maxMatches {
-					return out
-				}
-			}
-			i = wEnd
-			continue
-		}
-		i = afterComma
-	}
-	return out
-}
-
 func isASCIIWordByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
@@ -708,26 +461,6 @@ func isWordAtByte(s string, idx int) bool {
 	}
 	r, _ := utf8.DecodeRuneInString(s[idx:])
 	return isWordRune(r)
-}
-
-func asciiLower(s string) string {
-	hasUpper := false
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 'A' && s[i] <= 'Z' {
-			hasUpper = true
-			break
-		}
-	}
-	if !hasUpper {
-		return s
-	}
-	b := []byte(s)
-	for i, c := range b {
-		if c >= 'A' && c <= 'Z' {
-			b[i] = c + ('a' - 'A')
-		}
-	}
-	return string(b)
 }
 
 func hasASCIIDigit(s string) bool {
@@ -752,27 +485,6 @@ func scanProseFlags(s string) (hasDigit, hasLetter bool) {
 		}
 	}
 	return hasDigit, hasLetter
-}
-
-func replaceAllWithTrailingWB(s string, lower string, re *regexp.Regexp, checkTrailingWB bool) string {
-	matches := re.FindAllStringIndex(lower, -1)
-	if len(matches) == 0 {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	pos := 0
-	for _, m := range matches {
-		start, end := m[0], m[1]
-		if checkTrailingWB && isWordAtByte(s, end) {
-			continue
-		}
-		b.WriteString(s[pos:start])
-		b.WriteByte(' ')
-		pos = end
-	}
-	b.WriteString(s[pos:])
-	return b.String()
 }
 
 // SafeRuntimeVersionLanguageSpec declares safe runtime version prefixes
@@ -817,226 +529,49 @@ var SafeRuntimeVersionLanguageRegistry = []SafeRuntimeVersionLanguageSpec{
 	{Name: "Helm", Status: prescreens.LanguageSupported, RuntimeTokens: []string{"helm"}, SampleVersion: "Helm 3.16"},
 }
 
-// stripSafeTechLetterTokens strips letter-prefixed safe technical tokens
-// (standards/protocols, RFC/PEP/CVE/CWE/WCAG, v-versions, and language/OS
-// version labels) in a single O(len(s)) pass with zero allocations when no
-// token matches.
-func stripSafeTechLetterTokens(s string) string {
-	const (
-		safeClassNone    uint8 = iota
-		safeClassA             // optional single sep ([/\s#-]), \d+(?:[.-]\d+)*, trailing !word
-		safeClassB             // \s+, \d+(?:\.\d+)*, trailing !word
-		safeClassC             // \d+(?:\.\d+)*, trailing !word
-		safeClassRuntime       // \s+, \d+(?:\.\d+)*\+?, no trailing !word
-	)
-
-	n := len(s)
-	var b strings.Builder
-	var wordBuf [16]byte
-	matchedAny := false
-	pos := 0
-
-	for i := 0; i < n; {
-		if !isASCIILetter(s[i]) {
-			i++
-			continue
+func buildSafeTechTokenPattern() string {
+	seen := make(map[string]bool)
+	var runtimes []string
+	addRuntime := func(tok string) {
+		lower := strings.ToLower(strings.TrimSpace(tok))
+		if lower == "" || lower == "r" || seen[lower] {
+			return
 		}
-		start := i
-		wLen := 0
-		for i < n && isASCIILetter(s[i]) {
-			if wLen < len(wordBuf) {
-				wordBuf[wLen] = s[i] | 0x20
-			}
-			wLen++
-			i++
-		}
-		wEnd := i
-
-		if wLen > len(wordBuf) || isWordBeforeByte(s, start) {
-			continue
-		}
-
-		prefixEnd := wEnd
-		cls := safeClassNone
-		switch string(wordBuf[:wLen]) {
-		case "utf", "iso", "sha", "md", "aes", "rsa", "ecdsa", "base", "pkcs",
-			"ieee", "ecma", "hcl", "tls", "ssl", "https", "http", "html",
-			"css", "es", "ipv", "oauth", "posix", "ascii", "ansi":
-			cls = safeClassA
-		case "rfc", "pep", "cve", "cwe", "wcag":
-			cls = safeClassB
-		case "v":
-			cls = safeClassC
-		case "python", "windows", "macos", "linux", "go", "rust", "java",
-			"kotlin", "swift", "php", "ruby", "perl", "lua", "dart", "scala",
-			"elixir", "gleam", "zig", "bats", "bash", "shell", "zsh",
-			"powershell", "sql", "postgresql", "postgres", "mysql",
-			"sqlite", "cobol", "terraform", "opentofu", "opa", "rego", "helm",
-			"typescript", "javascript", "deno", "bun":
-			cls = safeClassRuntime
-		case "r":
-			// Require uppercase 'R' so R runtime versions ("R 4.4") stay allowlisted
-			// while lowercase statistics/variables ("r 0.95", "r 12.5") are still flagged.
-			if s[start] == 'R' {
-				cls = safeClassRuntime
-			}
-		case "vb":
-			cls = safeClassRuntime
-			if wEnd+4 <= n && s[wEnd] == '.' && (s[wEnd+1]|0x20) == 'n' && (s[wEnd+2]|0x20) == 'e' && (s[wEnd+3]|0x20) == 't' {
-				prefixEnd = wEnd + 4
-			}
-		case "node":
-			cls = safeClassRuntime
-			if wEnd+3 <= n && s[wEnd] == '.' && (s[wEnd+1]|0x20) == 'j' && (s[wEnd+2]|0x20) == 's' {
-				prefixEnd = wEnd + 3
-			}
-		case "c":
-			if wEnd < n && s[wEnd] == '#' {
-				prefixEnd = wEnd + 1
-				cls = safeClassRuntime
-			} else if wEnd+1 < n && s[wEnd] == '+' && s[wEnd+1] == '+' {
-				prefixEnd = wEnd + 2
-				cls = safeClassRuntime
-			}
-		}
-
-		if cls == safeClassNone {
-			continue
-		}
-
-		j := prefixEnd
-		end := -1
-		switch cls {
-		case safeClassA:
-			if j < n && (s[j] == '/' || s[j] == '#' || s[j] == '-' || isASCIIWhitespace(s[j])) {
-				j++
-			}
-			if next := scanNumericVersion(s, j, true); next >= 0 && !isWordAtByte(s, next) {
-				end = next
-			}
-		case safeClassB:
-			wsStart := j
-			for j < n && isASCIIWhitespace(s[j]) {
-				j++
-			}
-			if j > wsStart {
-				if next := scanNumericVersion(s, j, false); next >= 0 && !isWordAtByte(s, next) {
-					end = next
-				}
-			}
-		case safeClassC:
-			if next := scanNumericVersion(s, j, false); next >= 0 && !isWordAtByte(s, next) {
-				end = next
-			}
-		case safeClassRuntime:
-			wsStart := j
-			for j < n && isASCIIWhitespace(s[j]) {
-				j++
-			}
-			if j > wsStart {
-				if next := scanNumericVersion(s, j, false); next >= 0 {
-					if next < n && s[next] == '+' {
-						next++
-					}
-					end = next
-				}
-			}
-		}
-
-		if end > start {
-			if !matchedAny {
-				b.Grow(n)
-				matchedAny = true
-			}
-			b.WriteString(s[pos:start])
-			b.WriteByte(' ')
-			pos = end
-			i = end
+		seen[lower] = true
+		runtimes = append(runtimes, lower)
+	}
+	for _, spec := range SafeRuntimeVersionLanguageRegistry {
+		for _, tok := range spec.RuntimeTokens {
+			addRuntime(tok)
 		}
 	}
-
-	if !matchedAny {
-		return s
+	for _, osTok := range []string{"windows", "macos", "linux"} {
+		addRuntime(osTok)
 	}
-	b.WriteString(s[pos:])
-	return b.String()
-}
-
-// scanNumericVersion scans a dotted numeric version starting at byte offset j
-// in s (and hyphen-separated numeric segments when allowHyphen is true).
-// Returns the byte offset immediately after the scanned version, or -1 if s[j]
-// is not an ASCII digit.
-func scanNumericVersion(s string, j int, allowHyphen bool) int {
-	n := len(s)
-	if j >= n || !isASCIIDigit(s[j]) {
-		return -1
-	}
-	j++
-	for j < n && isASCIIDigit(s[j]) {
-		j++
-	}
-	for j+1 < n && (s[j] == '.' || (allowHyphen && s[j] == '-')) && isASCIIDigit(s[j+1]) {
-		j += 2
-		for j < n && isASCIIDigit(s[j]) {
-			j++
+	// Longest-first ensures "node.js" precedes "node" and "vb.net" precedes "vb".
+	sort.Slice(runtimes, func(i, j int) bool {
+		if len(runtimes[i]) != len(runtimes[j]) {
+			return len(runtimes[i]) > len(runtimes[j])
 		}
+		return runtimes[i] < runtimes[j]
+	})
+	escaped := make([]string, len(runtimes))
+	for i, tok := range runtimes {
+		escaped[i] = regexp.QuoteMeta(tok)
 	}
-	return j
-}
-
-func hasDigitColonDigit(s string) bool {
-	for i := 0; i < len(s); {
-		rel := strings.IndexByte(s[i:], ':')
-		if rel < 0 {
-			return false
-		}
-		idx := i + rel
-		if idx > 0 && idx+1 < len(s) && isASCIIDigit(s[idx-1]) && isASCIIDigit(s[idx+1]) {
-			return true
-		}
-		i = idx + 1
-	}
-	return false
-}
-
-func hasDigitHyphenLetter(s string) bool {
-	for i := 0; i < len(s); {
-		rel := strings.IndexByte(s[i:], '-')
-		if rel < 0 {
-			return false
-		}
-		idx := i + rel
-		if idx > 0 && idx+1 < len(s) && isASCIIDigit(s[idx-1]) && isASCIILetter(s[idx+1]) {
-			return true
-		}
-		i = idx + 1
-	}
-	return false
+	return `\b(?i:utf|iso|sha|md|aes|rsa|ecdsa|base|pkcs|ieee|ecma|hcl|tls|ssl|https?|html|css|es|ipv|oauth|posix|ascii|ansi)[/\s#-]?\d+(?:[.-]\d+)*\b` +
+		`|\b(?i:rfc|pep|cve|cwe|wcag)\s+\d+(?:\.\d+)*\b` +
+		`|\b(?i:v)\d+(?:\.\d+)*\b` +
+		`|\b(?i:` + strings.Join(escaped, "|") + `)\s+\d+(?:\.\d+)*\+?` +
+		`|\b(?-i:R)\s+\d+(?:\.\d+)*\+?` +
+		`|\b\d+:\d+\b`
 }
 
 func stripSafeTechTokens(s string) string {
-	hasDigit, hasLetter := scanProseFlags(s)
-	if !hasDigit {
+	if !hasASCIIDigit(s) {
 		return s
 	}
-	// 1. Letter-prefixed tokens first (so e.g. UTF-8:1, v2-level, v8.3 match leftmost).
-	if hasLetter {
-		s = stripSafeTechLetterTokens(s)
-	}
-	// 2. Digit- and symbol-prefixed tokens guarded by cheap literal byte checks.
-	if hasDigitColonDigit(s) {
-		s = replaceAllWithTrailingWB(s, s, safeTechRatioRE, true)
-	}
-	if hasLetter && hasDigitHyphenLetter(s) {
-		s = replaceAllWithTrailingWB(s, asciiLower(s), safeTechHyphenRE, true)
-	}
-	if strings.Contains(s, "§") {
-		s = replaceAllWithTrailingWB(s, s, safeTechSectionRE, false)
-	}
-	if strings.Contains(s, "8.3") {
-		s = replaceAllWithTrailingWB(s, s, safeTech83RE, false)
-	}
-	return s
+	return safeTechTokenRE.ReplaceAllString(s, " ")
 }
 
 func isHeadingLine(line string) bool {
@@ -1386,36 +921,34 @@ type gitCheckContext struct {
 }
 
 type gitContextCache struct {
-	ctx                      context.Context
-	root                     string
-	cfg                      *config.Config
-	explicitBaseRef          *string
-	stagedOnly               bool
-	resolved                 bool
-	gctx                     *gitCheckContext
-	err                      error
-	fromResolvedGit          bool
-	hasWorktreeChanges       bool
-	porcelainReady           bool
-	resolvedCommittedPaths   []string
-	resolvedWorktreePaths    []string
-	diffLoaded               bool
-	diffRaw                  string
-	diffErr                  error
-	stagedDiffLoaded         bool
-	stagedDiffRaw            string
-	stagedDiffErr            error
-	gateDiffLoaded           bool
-	gateDiffRaw              string
-	gateDiffErr              error
-	gateDiffParsed           *parsedUnifiedDiff
-	scopedDiffCache          map[string]parsedUnifiedDiff
-	stagedIndexOIDs          map[string]stagedIndexEntry
-	stagedIndexQueried       map[string]bool
-	stagedIndexLower         map[string][]string
-	stagedIndexLowerSeen     map[string]bool
-	stagedIndexLowerResolved map[string]cachedLowerResolution
-	stagedBlobs              map[string]cachedGitBlob
+	ctx                    context.Context
+	root                   string
+	cfg                    *config.Config
+	explicitBaseRef        *string
+	stagedOnly             bool
+	resolved               bool
+	gctx                   *gitCheckContext
+	err                    error
+	fromResolvedGit        bool
+	hasWorktreeChanges     bool
+	porcelainReady         bool
+	resolvedCommittedPaths []string
+	resolvedWorktreePaths  []string
+	diffLoaded             bool
+	diffRaw                string
+	diffErr                error
+	stagedDiffLoaded       bool
+	stagedDiffRaw          string
+	stagedDiffErr          error
+	gateDiffLoaded         bool
+	gateDiffRaw            string
+	gateDiffErr            error
+	gateDiffParsed         *parsedUnifiedDiff
+	scopedDiffCache        map[string]parsedUnifiedDiff
+	stagedIndexOIDs        map[string]stagedIndexEntry
+	stagedIndexLower       map[string]stagedIndexEntry
+	stagedIndexQueried     map[string]bool
+	stagedBlobs            map[string]cachedGitBlob
 }
 
 func (c *gitContextCache) get() (*gitCheckContext, error) {
@@ -1435,6 +968,10 @@ func (c *gitContextCache) stagedDiffNameStatusZ(gctx *gitCheckContext) (string, 
 	c.stagedDiffLoaded = true
 	if gctx == nil || !gctx.inGitRepo || gctx.toplevelResolveErr != nil {
 		return "", nil
+	}
+	if err := requireNonEmptyGitToplevel(gctx.gitToplevel); err != nil {
+		c.stagedDiffErr = err
+		return "", err
 	}
 	diffRes, diffErr := gitutil.RunGit(
 		c.ctx,
@@ -1469,6 +1006,10 @@ func (c *gitContextCache) committedDiffNameStatusZ(gctx *gitCheckContext) (strin
 	if gctx == nil || gctx.headSHA == "" || gctx.diffBase == "" {
 		return "", nil
 	}
+	if err := requireNonEmptyGitToplevel(gctx.gitToplevel); err != nil {
+		c.diffErr = err
+		return "", err
+	}
 	diffRes, diffErr := gitutil.RunGit(
 		c.ctx,
 		gctx.gitToplevel,
@@ -1485,7 +1026,7 @@ func (c *gitContextCache) committedDiffNameStatusZ(gctx *gitCheckContext) (strin
 	)
 	if diffErr != nil {
 		c.diffErr = &CheckBarError{
-			Msg: fmt.Sprintf("unable to inspect git diff against %s: %s", PythonReprString(gctx.effectiveBase), prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
+			Msg: fmt.Sprintf("unable to inspect git diff against %s: %s", PythonReprString(prescreens.RedactSecretsInText(gctx.effectiveBase)), prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
 			Err: diffErr,
 		}
 		return "", c.diffErr
@@ -1548,7 +1089,7 @@ func resolveGitCheckContext(
 			baseProbe, probeErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", effectiveBase+"^{commit}")
 			if probeErr != nil || !oidHexRE.MatchString(strings.TrimSpace(baseProbe.Stdout)) {
 				return nil, &CheckBarError{
-					Msg: fmt.Sprintf("base ref %s could not be resolved; pass --base <ref>", PythonReprString(effectiveBase)),
+					Msg: fmt.Sprintf("base ref %s could not be resolved; pass --base <ref>", PythonReprString(prescreens.RedactSecretsInText(effectiveBase))),
 				}
 			}
 			baseSHA = strings.TrimSpace(baseProbe.Stdout)
@@ -1564,7 +1105,7 @@ func resolveGitCheckContext(
 		if baseSHA == "" {
 			if explicitBaseRef != nil {
 				return nil, &CheckBarError{
-					Msg: fmt.Sprintf("base ref %s could not be resolved; pass --base <ref>", PythonReprString(effectiveBase)),
+					Msg: fmt.Sprintf("base ref %s could not be resolved; pass --base <ref>", PythonReprString(prescreens.RedactSecretsInText(effectiveBase))),
 				}
 			}
 		} else {
@@ -1683,24 +1224,6 @@ func validateIntentPropagationGate(
 	return ctx, intentPath, nil, nil
 }
 
-func validateResolvedGitBase(gateName string, gitIn ResolvedGitInput) *checks.CheckResult {
-	if gitIn.HeadSHA == "" {
-		return &checks.CheckResult{
-			Name:   gateName,
-			Status: checks.StatusPass,
-			Detail: "skipped (HEAD has no commits yet)",
-		}
-	}
-	if gitIn.DiffBase == "" {
-		return &checks.CheckResult{
-			Name:   gateName,
-			Status: checks.StatusPass,
-			Detail: fmt.Sprintf("skipped (base ref %s not found)", PythonReprString(prescreens.RedactSecretsInText(gitIn.EffectiveBase))),
-		}
-	}
-	return nil
-}
-
 func resolveGitContextForBarGate(
 	root string,
 	gitCache *gitContextCache,
@@ -1749,12 +1272,52 @@ func resolveGitContextForBarGate(
 	return gctx, nil, nil
 }
 
+func walkResolvedGitChangedPaths(
+	gitCache *gitContextCache,
+	gctx *gitCheckContext,
+	includeCommitted bool,
+	addRel func(string),
+) error {
+	if includeCommitted {
+		for _, rel := range gitCache.resolvedCommittedPaths {
+			addRel(rel)
+		}
+	}
+	if !gitCache.hasWorktreeChanges {
+		return nil
+	}
+	if gitCache.resolvedWorktreePaths != nil {
+		for _, rel := range gitCache.resolvedWorktreePaths {
+			addRel(rel)
+		}
+		return nil
+	}
+	if err := gitCache.ensurePorcelain(gctx); err != nil {
+		return err
+	}
+	for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
+		addRel(rel)
+	}
+	return nil
+}
+
 func collectGitCacheChangedPaths(
 	gitCache *gitContextCache,
 	gctx *gitCheckContext,
 	includeCommitted bool,
 ) (map[string]bool, error) {
 	changedPaths := make(map[string]bool)
+	addRel := func(rel string) {
+		if rel != "" && rel != "." {
+			changedPaths[rel] = true
+		}
+	}
+	if gitCache.fromResolvedGit {
+		if err := walkResolvedGitChangedPaths(gitCache, gctx, includeCommitted, addRel); err != nil {
+			return nil, err
+		}
+		return changedPaths, nil
+	}
 	if gitCache.stagedOnly {
 		stagedStdout, stagedErr := gitCache.stagedDiffNameStatusZ(gctx)
 		if stagedErr != nil {
@@ -1943,7 +1506,7 @@ func checkProtectedFiles(
 		if gctx.headSHA == "" {
 			advisoryNote = "HEAD has no commits yet; inspected working tree only"
 		} else if gctx.diffBase == "" {
-			advisoryNote = fmt.Sprintf("base ref %s not found; inspected working tree only", PythonReprString(gctx.effectiveBase))
+			advisoryNote = fmt.Sprintf("base ref %s not found; inspected working tree only", PythonReprString(prescreens.RedactSecretsInText(gctx.effectiveBase)))
 		} else {
 			includeCommitted = true
 		}
@@ -2093,48 +1656,6 @@ type baseSpecialistBlob struct {
 	size int64
 }
 
-type baseSpecialistEntry struct {
-	rel  string
-	blob baseSpecialistBlob
-}
-
-type baseSpecialistIndex struct {
-	exact map[string]baseSpecialistBlob
-	fold  map[string]baseSpecialistBlob
-	order []baseSpecialistEntry
-}
-
-func (idx *baseSpecialistIndex) add(rel string, blob baseSpecialistBlob, caseInsensitive bool) {
-	if _, exists := idx.exact[rel]; !exists {
-		idx.exact[rel] = blob
-		idx.order = append(idx.order, baseSpecialistEntry{rel: rel, blob: blob})
-	}
-	if caseInsensitive {
-		lower := strings.ToLower(rel)
-		if _, exists := idx.fold[lower]; !exists {
-			idx.fold[lower] = blob
-		}
-	}
-}
-
-func (idx *baseSpecialistIndex) lookup(rel string, caseInsensitive bool) (baseSpecialistBlob, bool) {
-	if blob, ok := idx.exact[rel]; ok {
-		return blob, true
-	}
-	if !caseInsensitive {
-		return baseSpecialistBlob{}, false
-	}
-	if blob, ok := idx.fold[strings.ToLower(rel)]; ok {
-		return blob, true
-	}
-	for _, ent := range idx.order {
-		if strings.EqualFold(ent.rel, rel) {
-			return ent.blob, true
-		}
-	}
-	return baseSpecialistBlob{}, false
-}
-
 func parseLsTreeBlobEntries(raw string, emit func(gitPath string, blob baseSpecialistBlob)) {
 	if raw == "" {
 		return
@@ -2166,43 +1687,6 @@ func parseLsTreeBlobEntries(raw string, emit func(gitPath string, blob baseSpeci
 	}
 }
 
-func parseLsTreeSubtrees(raw string, targetSeg string) []struct {
-	name string
-	oid  string
-} {
-	if raw == "" {
-		return nil
-	}
-	var out []struct {
-		name string
-		oid  string
-	}
-	for _, rec := range strings.Split(raw, "\x00") {
-		if rec == "" {
-			continue
-		}
-		meta, name, ok := strings.Cut(rec, "\t")
-		if !ok || name == "" {
-			continue
-		}
-		fields := strings.Fields(meta)
-		if len(fields) != 3 {
-			continue
-		}
-		mode, objType, oid := fields[0], fields[1], fields[2]
-		if mode != "040000" || objType != "tree" || !oidHexRE.MatchString(oid) {
-			continue
-		}
-		if strings.EqualFold(name, targetSeg) {
-			out = append(out, struct {
-				name string
-				oid  string
-			}{name: name, oid: oid})
-		}
-	}
-	return out
-}
-
 type specialistDiskEntry struct {
 	relPath string
 	content string
@@ -2223,150 +1707,97 @@ func wrapLsTreeError(ctx context.Context, effectiveBase, abortPhase, failPhase s
 	}
 }
 
+func findCaseFoldTreeEntryOID(raw, seg string) (string, bool) {
+	for _, rec := range strings.Split(raw, "\x00") {
+		meta, name, ok := strings.Cut(rec, "\t")
+		if !ok || !strings.EqualFold(name, seg) {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) == 3 && fields[0] == "040000" && fields[1] == "tree" && oidHexRE.MatchString(fields[2]) {
+			return fields[2], true
+		}
+	}
+	return "", false
+}
+
+func resolveCaseFoldTreeOID(
+	ctx context.Context,
+	gitToplevel, effectiveBase, diffBase, gitRepoDir string,
+) (string, bool, error) {
+	curOID := diffBase
+	matchedAny := false
+	for _, seg := range strings.Split(gitRepoDir, "/") {
+		if seg == "" {
+			continue
+		}
+		lsRes, lsErr := gitutil.RunGit(
+			ctx, gitToplevel,
+			"-c", "core.quotepath=false",
+			"ls-tree", "-d", "-z", curOID,
+		)
+		if lsErr != nil {
+			return "", false, wrapLsTreeError(ctx, effectiveBase, "checking base specialists", "list base specialist tree", lsErr, lsRes.Stderr)
+		}
+		nextOID, ok := findCaseFoldTreeEntryOID(lsRes.Stdout, seg)
+		if !ok {
+			return "", false, nil
+		}
+		curOID = nextOID
+		matchedAny = true
+	}
+	return curOID, matchedAny, nil
+}
+
 func loadBaseSpecialistBlobs(
 	ctx context.Context,
-	gitToplevel string,
-	effectiveBase string,
-	diffBase string,
-	repoSubpath string,
-	repoDir string,
+	gitToplevel, effectiveBase, diffBase, repoSubpath, repoDir string,
 	dirSegs []string,
 	caseInsensitive bool,
-	diskEntries []specialistDiskEntry,
-) (*baseSpecialistIndex, error) {
-	idx := &baseSpecialistIndex{
-		exact: make(map[string]baseSpecialistBlob),
-		fold:  make(map[string]baseSpecialistBlob),
+) (map[string]baseSpecialistBlob, error) {
+	if err := requireNonEmptyGitToplevel(gitToplevel); err != nil {
+		return nil, err
 	}
-
+	blobs := make(map[string]baseSpecialistBlob)
 	gitRepoDir := repoDir
 	if repoSubpath != "" {
 		gitRepoDir = repoSubpath + "/" + repoDir
 	}
 
-	lsRes, lsErr := gitutil.RunGit(
-		ctx,
-		gitToplevel,
-		"-c", "core.quotepath=false",
-		"ls-tree",
-		"-r",
-		"-l",
-		"-z",
-		diffBase,
-		"--",
-		":(literal)"+gitRepoDir,
-	)
+	lsRes, lsErr := gitutil.RunGit(ctx, gitToplevel, "-c", "core.quotepath=false", "ls-tree", "-r", "-l", "-z", diffBase, "--", ":(literal)"+gitRepoDir)
 	if lsErr != nil {
 		return nil, wrapLsTreeError(ctx, effectiveBase, "checking base specialists", "list base specialist tree", lsErr, lsRes.Stderr)
 	}
+	pathPrefix := ""
+	if caseInsensitive && lsRes.Stdout == "" {
+		leafOID, found, foldErr := resolveCaseFoldTreeOID(ctx, gitToplevel, effectiveBase, diffBase, gitRepoDir)
+		if foldErr != nil || !found {
+			return blobs, foldErr
+		}
+		lsRes, lsErr = gitutil.RunGit(ctx, gitToplevel, "-c", "core.quotepath=false", "ls-tree", "-r", "-l", "-z", leafOID)
+		if lsErr != nil {
+			return nil, wrapLsTreeError(ctx, effectiveBase, "checking base specialists", "list base specialist tree", lsErr, lsRes.Stderr)
+		}
+		pathPrefix = gitRepoDir + "/"
+	}
 
 	parseLsTreeBlobEntries(lsRes.Stdout, func(gitPath string, blob baseSpecialistBlob) {
+		if pathPrefix != "" {
+			gitPath = pathPrefix + gitPath
+		}
 		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-		if !inside || rel == "" || rel == "." {
+		if !inside || rel == "" || rel == "." || !matchRepoSpecialistSkillPathSegs(rel, dirSegs, caseInsensitive) {
 			return
 		}
-		if !matchRepoSpecialistSkillPathSegs(rel, dirSegs, caseInsensitive) {
-			return
+		key := rel
+		if caseInsensitive {
+			key = strings.ToLower(rel)
 		}
-		idx.add(rel, blob, caseInsensitive)
+		if _, exists := blobs[key]; !exists {
+			blobs[key] = blob
+		}
 	})
-
-	if !caseInsensitive {
-		return idx, nil
-	}
-
-	// git ls-tree does not support :(icase) pathspec magic and matches :(literal)
-	// case-sensitively even when core.ignorecase = true. If any modified on-disk
-	// specialist was not found under the exact-cased gitRepoDir prefix (e.g. a
-	// case-mismatched monorepo subpath or repo_dir), resolve matching tree OIDs
-	// segment-by-segment using case-folding and list any non-exact subtrees.
-	hasUnmatched := false
-	for _, item := range diskEntries {
-		if _, found := idx.lookup(item.relPath, true); !found {
-			hasUnmatched = true
-			break
-		}
-	}
-	if !hasUnmatched {
-		return idx, nil
-	}
-
-	type treeNode struct {
-		oid        string
-		exactMatch bool
-	}
-	const maxCaseFoldTreeFanout = 16
-	curTrees := []treeNode{{oid: diffBase, exactMatch: true}}
-	gitDirSegs := strings.Split(gitRepoDir, "/")
-	for _, seg := range gitDirSegs {
-		if seg == "" {
-			continue
-		}
-		var nextTrees []treeNode
-		seenOID := make(map[string]bool)
-		for _, node := range curTrees {
-			tRes, tErr := gitutil.RunGit(
-				ctx,
-				gitToplevel,
-				"-c", "core.quotepath=false",
-				"ls-tree",
-				"-z",
-				node.oid,
-			)
-			if tErr != nil {
-				return nil, wrapLsTreeError(ctx, effectiveBase, "traversing base specialist path", "traverse base specialist tree", tErr, tRes.Stderr)
-			}
-			for _, child := range parseLsTreeSubtrees(tRes.Stdout, seg) {
-				if seenOID[child.oid] {
-					continue
-				}
-				seenOID[child.oid] = true
-				nextTrees = append(nextTrees, treeNode{
-					oid:        child.oid,
-					exactMatch: node.exactMatch && child.name == seg,
-				})
-				if len(nextTrees) >= maxCaseFoldTreeFanout {
-					break
-				}
-			}
-			if len(nextTrees) >= maxCaseFoldTreeFanout {
-				break
-			}
-		}
-		curTrees = nextTrees
-		if len(curTrees) == 0 {
-			break
-		}
-	}
-
-	for _, leaf := range curTrees {
-		if leaf.exactMatch {
-			// Exact-cased subtree was already listed by the initial ls-tree call.
-			continue
-		}
-		subRes, subErr := gitutil.RunGit(
-			ctx,
-			gitToplevel,
-			"-c", "core.quotepath=false",
-			"ls-tree",
-			"-r",
-			"-l",
-			"-z",
-			leaf.oid,
-		)
-		if subErr != nil {
-			return nil, wrapLsTreeError(ctx, effectiveBase, "listing base specialists", "list base specialist tree", subErr, subRes.Stderr)
-		}
-		parseLsTreeBlobEntries(subRes.Stdout, func(subPath string, blob baseSpecialistBlob) {
-			rel := repoDir + "/" + subPath
-			if !matchRepoSpecialistSkillPathSegs(rel, dirSegs, true) {
-				return
-			}
-			idx.add(rel, blob, true)
-		})
-	}
-
-	return idx, nil
+	return blobs, nil
 }
 
 func evaluateSpecialistGeneratedAt(
@@ -2462,7 +1893,7 @@ func evaluateSpecialistGeneratedAt(
 		}, []SpecialistGeneratedAtViolation{}, nil
 	}
 
-	baseIndex, lsErr := loadBaseSpecialistBlobs(
+	baseBlobs, lsErr := loadBaseSpecialistBlobs(
 		ctx,
 		gitToplevel,
 		effectiveBase,
@@ -2471,7 +1902,6 @@ func evaluateSpecialistGeneratedAt(
 		repoDir,
 		dirSegs,
 		caseInsensitive,
-		diskEntries,
 	)
 	if lsErr != nil {
 		return checks.CheckResult{}, nil, lsErr
@@ -2481,7 +1911,11 @@ func evaluateSpecialistGeneratedAt(
 	checkedExisting := 0
 
 	for _, item := range diskEntries {
-		baseBlob, existsAtBase := baseIndex.lookup(item.relPath, caseInsensitive)
+		lookupKey := item.relPath
+		if caseInsensitive {
+			lookupKey = strings.ToLower(item.relPath)
+		}
+		baseBlob, existsAtBase := baseBlobs[lookupKey]
 		if !existsAtBase {
 			// Newly added specialist (or non-regular entry such as 120000 symlink at base).
 			continue
@@ -3844,7 +3278,7 @@ func checkNoTestFiguresGate(
 			))
 		}
 		if len(figParseErrors) > 0 {
-			parts = append(parts, fmt.Sprintf("%d parse error(s)", len(figParseErrors)))
+			parts = append(parts, fmt.Sprintf("%d parse error(s): %s", len(figParseErrors), prescreens.RedactSecretsInText(figParseErrors[0])))
 		}
 		return checks.CheckResult{
 			Name:   "no_test_figures_in_docs",
@@ -4640,57 +4074,36 @@ type ResolvedGitInput struct {
 	DiffText              string
 }
 
-func collectResolvedGitChangedPaths(
+func prepareResolvedGitBarGate(
 	ctx context.Context,
+	root string,
+	cfg *config.Config,
 	gitIn ResolvedGitInput,
-	resolvedTop string,
-) (map[string]bool, error) {
-	changedPaths := make(map[string]bool, len(gitIn.CommittedChangedPaths))
-	for _, rel := range gitIn.CommittedChangedPaths {
-		if rel != "" && rel != "." {
-			changedPaths[rel] = true
+	requireGitToplevel bool,
+) (context.Context, string, *gitContextCache, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg == nil {
+		return ctx, "", nil, &CheckBarError{Msg: "config must not be nil"}
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return ctx, "", nil, &CheckBarError{
+			Msg: "directory is excluded by user config (projectless.exclude_paths)",
 		}
 	}
-
-	if !gitIn.HasWorktreeChanges {
-		return changedPaths, nil
+	resolvedRoot, err := ResolveRepoRoot(root)
+	if err != nil {
+		return ctx, "", nil, err
 	}
-	if gitIn.WorktreeChangedPaths != nil {
-		for _, rel := range gitIn.WorktreeChangedPaths {
-			if rel != "" && rel != "." {
-				changedPaths[rel] = true
-			}
-		}
-		return changedPaths, nil
+	if requireGitToplevel && strings.TrimSpace(gitIn.GitToplevel) == "" {
+		return ctx, "", nil, &CheckBarError{Msg: "resolved git toplevel must not be empty"}
 	}
-
-	if resolvedTop == "" {
-		if strings.TrimSpace(gitIn.GitToplevel) == "" {
-			return nil, &CheckBarError{Msg: "resolved git toplevel must not be empty"}
-		}
-		var topErr error
-		resolvedTop, topErr = fsutil.ResolveDirStrictCycles(gitIn.GitToplevel)
-		if topErr != nil {
-			return nil, &CheckBarError{
-				Msg: fmt.Sprintf(
-					"unable to resolve git worktree %s: %s",
-					prescreens.RedactSecretsInText(gitIn.GitToplevel),
-					prescreens.RedactSecretsInText(topErr.Error()),
-				),
-				Err: topErr,
-			}
-		}
+	gitCache, err := newGitContextCacheFromResolvedGit(ctx, resolvedRoot, cfg, gitIn)
+	if err != nil {
+		return ctx, "", nil, err
 	}
-
-	scope := gitutil.FormatSubpathScope(gitIn.RepoSubpath, gitIn.CaseInsensitive)
-	statusOut, statusErr := RunPorcelainStatusZ(ctx, resolvedTop, scope, "all")
-	if statusErr != nil {
-		return nil, statusErr
-	}
-	for _, rel := range parsePorcelainChangedPathsZ(statusOut, gitIn.RepoSubpath, gitIn.CaseInsensitive) {
-		changedPaths[rel] = true
-	}
-	return changedPaths, nil
+	return ctx, resolvedRoot, gitCache, nil
 }
 
 // CheckFoldedGitBarGatesWithResolvedGit evaluates protected_files,
@@ -4706,195 +4119,33 @@ func CheckFoldedGitBarGatesWithResolvedGit(
 	allowProtected bool,
 	gitIn ResolvedGitInput,
 ) (protCheck, specGenCheck, intentPropCheck checks.CheckResult, err error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if cfg == nil {
-		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, &CheckBarError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-	resolvedRoot, err := ResolveRepoRoot(root)
+	ctx, resolvedRoot, gitCache, err := prepareResolvedGitBarGate(ctx, root, cfg, gitIn, false)
 	if err != nil {
 		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
 	}
-
-	var (
-		resolvedTop      string
-		worktreeLoaded   bool
-		worktreePaths    []string
-		fullPathsLoaded  bool
-		fullChangedPaths map[string]bool
-	)
-	resolveTopOnce := func() (string, error) {
-		if resolvedTop != "" {
-			return resolvedTop, nil
-		}
-		if strings.TrimSpace(gitIn.GitToplevel) == "" {
-			return "", &CheckBarError{Msg: "resolved git toplevel must not be empty"}
-		}
-		top, topErr := fsutil.ResolveDirStrictCycles(gitIn.GitToplevel)
-		if topErr != nil {
-			return "", &CheckBarError{
-				Msg: fmt.Sprintf(
-					"unable to resolve git worktree %s: %s",
-					prescreens.RedactSecretsInText(gitIn.GitToplevel),
-					prescreens.RedactSecretsInText(topErr.Error()),
-				),
-				Err: topErr,
-			}
-		}
-		resolvedTop = top
-		return resolvedTop, nil
-	}
-	loadWorktreeOnce := func() ([]string, error) {
-		if !gitIn.HasWorktreeChanges {
-			return nil, nil
-		}
-		if gitIn.WorktreeChangedPaths != nil {
-			return gitIn.WorktreeChangedPaths, nil
-		}
-		if !worktreeLoaded {
-			top, topErr := resolveTopOnce()
-			if topErr != nil {
-				return nil, topErr
-			}
-			scope := gitutil.FormatSubpathScope(gitIn.RepoSubpath, gitIn.CaseInsensitive)
-			statusOut, statusErr := RunPorcelainStatusZ(ctx, top, scope, "all")
-			if statusErr != nil {
-				return nil, statusErr
-			}
-			worktreePaths = parsePorcelainChangedPathsZ(statusOut, gitIn.RepoSubpath, gitIn.CaseInsensitive)
-			worktreeLoaded = true
-		}
-		return worktreePaths, nil
-	}
-	getChangedPaths := func(includeCommitted bool) (map[string]bool, error) {
-		if includeCommitted && fullPathsLoaded {
-			return fullChangedPaths, nil
-		}
-		wtPaths, wtErr := loadWorktreeOnce()
-		if wtErr != nil {
-			return nil, wtErr
-		}
-		capHint := len(wtPaths)
-		if includeCommitted {
-			capHint += len(gitIn.CommittedChangedPaths)
-		}
-		changedPaths := make(map[string]bool, capHint)
-		if includeCommitted {
-			for _, rel := range gitIn.CommittedChangedPaths {
-				if rel != "" && rel != "." {
-					changedPaths[rel] = true
-				}
-			}
-		}
-		for _, rel := range wtPaths {
-			if rel != "" && rel != "." {
-				changedPaths[rel] = true
-			}
-		}
-		if includeCommitted {
-			fullChangedPaths = changedPaths
-			fullPathsLoaded = true
-		}
-		return changedPaths, nil
-	}
-
-	// 1. protected_files
-	_, protectedPatterns, protSkip, err := validateProtectedFilesGate(ctx, cfg)
+	protCheck, _, err = checkProtectedFiles(ctx, resolvedRoot, cfg, allowProtected, gitCache)
 	if err != nil {
 		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
 	}
-	if protSkip != nil {
-		protCheck = *protSkip
-	} else {
-		var advisoryNote string
-		includeCommitted := false
-		if gitIn.HeadSHA == "" {
-			advisoryNote = "HEAD has no commits yet; inspected working tree only"
-		} else if gitIn.DiffBase == "" {
-			advisoryNote = fmt.Sprintf(
-				"base ref %s not found; inspected working tree only",
-				PythonReprString(prescreens.RedactSecretsInText(gitIn.EffectiveBase)),
-			)
-		} else {
-			includeCommitted = true
-		}
-		changedPaths, cpErr := getChangedPaths(includeCommitted)
-		if cpErr != nil {
-			return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, cpErr
-		}
-		protCheck, _ = evaluateProtectedFilesFromPaths(protectedPatterns, allowProtected, gitIn.CaseInsensitive, advisoryNote, changedPaths)
-	}
-
-	// 2. specialist_generated_at
-	_, repoDir, specSkip, err := validateSpecialistGeneratedAtGate(ctx, cfg)
+	_, _, specSkip, err := validateSpecialistGeneratedAtGate(ctx, cfg)
 	if err != nil {
 		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
 	}
 	if specSkip != nil {
 		specGenCheck = *specSkip
 	} else {
-		top, topErr := resolveTopOnce()
-		if topErr != nil {
-			return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, topErr
+		if strings.TrimSpace(gitIn.GitToplevel) == "" {
+			return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, &CheckBarError{Msg: "resolved git toplevel must not be empty"}
 		}
-		if gitSkip := validateResolvedGitBase("specialist_generated_at", gitIn); gitSkip != nil {
-			specGenCheck = *gitSkip
-		} else {
-			if _, berr := validateBarBaseRef(gitIn.DiffBase); berr != nil {
-				return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, berr
-			}
-			changedPaths, cpErr := getChangedPaths(true)
-			if cpErr != nil {
-				return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, cpErr
-			}
-			effectiveBase := gitIn.EffectiveBase
-			if effectiveBase == "" {
-				effectiveBase = gitIn.DiffBase
-			}
-			specGenCheck, _, err = evaluateSpecialistGeneratedAt(
-				ctx,
-				resolvedRoot,
-				top,
-				gitIn.RepoSubpath,
-				effectiveBase,
-				gitIn.DiffBase,
-				gitIn.CaseInsensitive,
-				repoDir,
-				changedPaths,
-				nil,
-			)
-			if err != nil {
-				return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
-			}
-		}
-	}
-
-	// 3. intent_propagation
-	_, _, intentSkip, err := validateIntentPropagationGate(ctx, cfg)
-	if err != nil {
-		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
-	}
-	if intentSkip != nil {
-		intentPropCheck = *intentSkip
-	} else if gitSkip := validateResolvedGitBase("intent_propagation", gitIn); gitSkip != nil {
-		intentPropCheck = *gitSkip
-	} else {
-		changedPaths, cpErr := getChangedPaths(true)
-		if cpErr != nil {
-			return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, cpErr
-		}
-		intentPropCheck, err = checkIntentPropagationFromPaths(resolvedRoot, cfg, changedPaths, gitIn.CaseInsensitive)
+		specGenCheck, _, err = checkSpecialistGeneratedAt(ctx, resolvedRoot, cfg, gitCache)
 		if err != nil {
 			return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
 		}
 	}
-
+	intentPropCheck, err = checkIntentPropagation(ctx, resolvedRoot, cfg, gitCache)
+	if err != nil {
+		return checks.CheckResult{}, checks.CheckResult{}, checks.CheckResult{}, err
+	}
 	return protCheck, specGenCheck, intentPropCheck, nil
 }
 
@@ -4907,60 +4158,18 @@ func CheckSpecialistGeneratedAtWithResolvedGit(
 	cfg *config.Config,
 	gitIn ResolvedGitInput,
 ) (checks.CheckResult, error) {
-	ctx, repoDir, skipRes, err := validateSpecialistGeneratedAtGate(ctx, cfg)
+	ctx, _, skipRes, err := validateSpecialistGeneratedAtGate(ctx, cfg)
 	if err != nil {
 		return checks.CheckResult{}, err
 	}
 	if skipRes != nil {
 		return *skipRes, nil
 	}
-
-	resolvedRoot, err := ResolveRepoRoot(root)
+	ctx, resolvedRoot, gitCache, err := prepareResolvedGitBarGate(ctx, root, cfg, gitIn, true)
 	if err != nil {
 		return checks.CheckResult{}, err
 	}
-	if strings.TrimSpace(gitIn.GitToplevel) == "" {
-		return checks.CheckResult{}, &CheckBarError{Msg: "resolved git toplevel must not be empty"}
-	}
-	resolvedTop, err := fsutil.ResolveDirStrictCycles(gitIn.GitToplevel)
-	if err != nil {
-		return checks.CheckResult{}, &CheckBarError{
-			Msg: fmt.Sprintf(
-				"unable to resolve git worktree %s: %s",
-				prescreens.RedactSecretsInText(gitIn.GitToplevel),
-				prescreens.RedactSecretsInText(err.Error()),
-			),
-			Err: err,
-		}
-	}
-	if gitSkip := validateResolvedGitBase("specialist_generated_at", gitIn); gitSkip != nil {
-		return *gitSkip, nil
-	}
-	if _, berr := validateBarBaseRef(gitIn.DiffBase); berr != nil {
-		return checks.CheckResult{}, berr
-	}
-
-	changedPaths, err := collectResolvedGitChangedPaths(ctx, gitIn, resolvedTop)
-	if err != nil {
-		return checks.CheckResult{}, err
-	}
-
-	effectiveBase := gitIn.EffectiveBase
-	if effectiveBase == "" {
-		effectiveBase = gitIn.DiffBase
-	}
-	res, _, err := evaluateSpecialistGeneratedAt(
-		ctx,
-		resolvedRoot,
-		resolvedTop,
-		gitIn.RepoSubpath,
-		effectiveBase,
-		gitIn.DiffBase,
-		gitIn.CaseInsensitive,
-		repoDir,
-		changedPaths,
-		nil,
-	)
+	res, _, err := checkSpecialistGeneratedAt(ctx, resolvedRoot, cfg, gitCache)
 	if err != nil {
 		return checks.CheckResult{}, err
 	}
@@ -4983,21 +4192,11 @@ func CheckIntentPropagationWithResolvedGit(
 	if skipRes != nil {
 		return *skipRes, nil
 	}
-
-	resolvedRoot, err := ResolveRepoRoot(root)
+	ctx, resolvedRoot, gitCache, err := prepareResolvedGitBarGate(ctx, root, cfg, gitIn, false)
 	if err != nil {
 		return checks.CheckResult{}, err
 	}
-	if gitSkip := validateResolvedGitBase("intent_propagation", gitIn); gitSkip != nil {
-		return *gitSkip, nil
-	}
-
-	changedPaths, err := collectResolvedGitChangedPaths(ctx, gitIn, "")
-	if err != nil {
-		return checks.CheckResult{}, err
-	}
-
-	return checkIntentPropagationFromPaths(resolvedRoot, cfg, changedPaths, gitIn.CaseInsensitive)
+	return checkIntentPropagation(ctx, resolvedRoot, cfg, gitCache)
 }
 
 // RunCheckBar executes all automated Bar gates (protected_files, doc_readers,

@@ -44,7 +44,6 @@ var (
 
 	issueURLRE          = regexp.MustCompile("(?:^|[\\s`\\[(])https?://[^\\s`\\[\\]()]+/issues/(\\d+)(?:[/?#][^\\s`\\[\\]()]*)?")
 	issueHashRE         = regexp.MustCompile("(?:^|[\\s`\\[(])#(\\d+)")
-	lifecycleVerbPrefix = regexp.MustCompile(`(?i)^(?:resolved|closed|done|fixed|completed|wontfix|won(?:'|\x{2019})t\s+fix|dropped|verified)`)
 	categoryNameRE      = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,48}$`)
 	statusDelims        = map[rune]bool{' ': true, '(': true, ':': true, ';': true, ',': true, '-': true, '/': true, '\u2014': true, '\u2013': true}
 	isSymlinkOrJunction = fsutil.IsSymlinkOrJunction
@@ -421,95 +420,72 @@ func findMatchingOpenParen(text string, closeIdx int) int {
 	return -1
 }
 
-func matchesLifecycleVerb(s string) bool {
-	if len(s) == 0 {
+func splitTrailingParen(note string) (prefix, inner string, ok bool) {
+	base := strings.TrimSpace(note)
+	if strings.HasSuffix(base, ".") {
+		base = strings.TrimRightFunc(base[:len(base)-1], unicode.IsSpace)
+	}
+	if !strings.HasSuffix(base, ")") {
+		return "", "", false
+	}
+	openIdx := findMatchingOpenParen(base, len(base)-1)
+	if openIdx < 0 {
+		return "", "", false
+	}
+	return base[:openIdx], base[openIdx+1 : len(base)-1], true
+}
+
+func isLifecycleWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+func isLifecycleVerbPrefix(s string) bool {
+	var buf [12]byte
+	n, i := 0, 0
+	for i < len(s) && n < len(buf) {
+		if strings.HasPrefix(s[i:], "\u2019") {
+			buf[n] = '\''
+			n++
+			i += len("\u2019")
+			continue
+		}
+		b := s[i]
+		if !isLifecycleWordByte(b) && b != '\'' {
+			break
+		}
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		buf[n] = b
+		n++
+		i++
+	}
+	if i < len(s) && isLifecycleWordByte(s[i]) {
 		return false
 	}
-	var probe string
-	switch s[0] {
-	case 'r', 'R', 'c', 'C', 'd', 'D', 'f', 'F', 'v', 'V':
-		// Longest fixed-length verb is "completed" (9 bytes) + 1 trailing boundary byte.
-		if len(s) > 10 {
-			probe = s[:10]
-		} else {
-			probe = s
-		}
-	case 'w', 'W':
-		if len(s) >= 7 && strings.EqualFold(s[:7], "wontfix") {
-			if len(s) > 8 {
-				probe = s[:8]
-			} else {
-				probe = s
-			}
-		} else if len(s) >= 8 && strings.EqualFold(s[:3], "won") {
-			idx := 3
-			switch {
-			case s[idx] == '\'':
-				idx++
-			case strings.HasPrefix(s[idx:], "\u2019"):
-				idx += len("\u2019")
-			default:
-				return false
-			}
-			if idx >= len(s) || (s[idx] != 't' && s[idx] != 'T') {
-				return false
-			}
-			idx++
-			wsStart := idx
-			for idx < len(s) {
-				r, sz := utf8.DecodeRuneInString(s[idx:])
-				if !unicode.IsSpace(r) {
-					break
-				}
-				idx += sz
-			}
-			if idx == wsStart || idx+3 > len(s) {
-				return false
-			}
-			end := idx + 4 // "fix" + 1 trailing boundary byte
-			if end > len(s) {
-				end = len(s)
-			}
-			probe = s[:end]
-		} else {
+	switch string(buf[:n]) {
+	case "resolved", "closed", "done", "fixed", "completed", "wontfix", "dropped", "verified":
+		return true
+	case "won't":
+		rest := strings.TrimLeftFunc(s[i:], unicode.IsSpace)
+		if len(rest) == len(s[i:]) || len(rest) < 3 || !strings.EqualFold(rest[:3], "fix") {
 			return false
 		}
+		return len(rest) == 3 || !isLifecycleWordByte(rest[3])
 	default:
 		return false
 	}
-
-	loc := lifecycleVerbPrefix.FindStringIndex(probe)
-	if loc == nil {
-		return false
-	}
-	if loc[1] == len(probe) {
-		return true
-	}
-	ch := probe[loc[1]]
-	isWordOrHyphen := (ch >= 'A' && ch <= 'Z') ||
-		(ch >= 'a' && ch <= 'z') ||
-		(ch >= '0' && ch <= '9') ||
-		ch == '_' || ch == '-'
-	return !isWordOrHyphen
 }
 
 func stripTrailingLifecycleClauses(note string) string {
 	cur := strings.TrimSpace(note)
 	for {
-		base := cur
-		if strings.HasSuffix(cur, ".") {
-			base = strings.TrimRightFunc(cur[:len(cur)-1], unicode.IsSpace)
-		}
-		if !strings.HasSuffix(base, ")") {
+		prefix, inner, ok := splitTrailingParen(cur)
+		if !ok {
 			break
 		}
-		openIdx := findMatchingOpenParen(base, len(base)-1)
-		if openIdx < 0 {
-			break
-		}
-		inner := base[openIdx+1 : len(base)-1]
-		if matchesLifecycleVerb(strings.TrimLeftFunc(inner, unicode.IsSpace)) {
-			cur = strings.TrimRightFunc(base[:openIdx], unicode.IsSpace)
+		if isLifecycleVerbPrefix(strings.TrimLeftFunc(inner, unicode.IsSpace)) {
+			cur = strings.TrimRightFunc(prefix, unicode.IsSpace)
 			continue
 		}
 
@@ -524,27 +500,23 @@ func stripTrailingLifecycleClauses(note string) string {
 					depth--
 				}
 			case ';':
-				if depth == 0 {
-					rhs := strings.TrimLeftFunc(inner[pos+1:], unicode.IsSpace)
-					if matchesLifecycleVerb(rhs) {
-						splitPos = pos
-					}
+				if depth == 0 && isLifecycleVerbPrefix(strings.TrimLeftFunc(inner[pos+1:], unicode.IsSpace)) {
+					splitPos = pos
 				}
 			}
 			if splitPos >= 0 {
 				break
 			}
 		}
-		if splitPos >= 0 {
-			keptInner := strings.TrimRightFunc(inner[:splitPos], unicode.IsSpace)
-			if keptInner != "" {
-				cur = base[:openIdx] + "(" + keptInner + ")"
-			} else {
-				cur = strings.TrimRightFunc(base[:openIdx], unicode.IsSpace)
-			}
-			continue
+		if splitPos < 0 {
+			break
 		}
-		break
+		keptInner := strings.TrimRightFunc(inner[:splitPos], unicode.IsSpace)
+		if keptInner != "" {
+			cur = prefix + "(" + keptInner + ")"
+		} else {
+			cur = strings.TrimRightFunc(prefix, unicode.IsSpace)
+		}
 	}
 	return cur
 }
@@ -570,38 +542,23 @@ func FormatNitMarker(fingerprint string) string {
 }
 
 func hasLoggedProvenance(note string) bool {
-	cur := strings.TrimSpace(note)
-	base := cur
-	if strings.HasSuffix(cur, ".") {
-		base = strings.TrimRightFunc(cur[:len(cur)-1], unicode.IsSpace)
-	}
-	if !strings.HasSuffix(base, ")") {
+	_, inner, ok := splitTrailingParen(note)
+	if !ok {
 		return false
 	}
-	openIdx := findMatchingOpenParen(base, len(base)-1)
-	if openIdx < 0 {
-		return false
-	}
-	inner := strings.ToLower(strings.TrimSpace(base[openIdx+1 : len(base)-1]))
-	return strings.HasPrefix(inner, "logged ") || strings.Contains(inner, ", logged ")
+	lower := strings.ToLower(strings.TrimSpace(inner))
+	return strings.HasPrefix(lower, "logged ") || strings.Contains(lower, ", logged ")
 }
 
 func stripTrailingLoggedProvenance(note string) string {
 	cur := strings.TrimSpace(note)
-	base := cur
-	if strings.HasSuffix(cur, ".") {
-		base = strings.TrimRightFunc(cur[:len(cur)-1], unicode.IsSpace)
-	}
-	if !strings.HasSuffix(base, ")") {
+	prefix, inner, ok := splitTrailingParen(cur)
+	if !ok {
 		return cur
 	}
-	openIdx := findMatchingOpenParen(base, len(base)-1)
-	if openIdx < 0 {
-		return cur
-	}
-	inner := strings.ToLower(strings.TrimSpace(base[openIdx+1 : len(base)-1]))
-	if strings.HasPrefix(inner, "logged ") || strings.Contains(inner, ", logged ") {
-		return strings.TrimRightFunc(base[:openIdx], unicode.IsSpace)
+	lower := strings.ToLower(strings.TrimSpace(inner))
+	if strings.HasPrefix(lower, "logged ") || strings.Contains(lower, ", logged ") {
+		return strings.TrimRightFunc(prefix, unicode.IsSpace)
 	}
 	return cur
 }

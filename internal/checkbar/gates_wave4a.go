@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -24,239 +25,70 @@ import (
 )
 
 const (
-	stewardkitStartMarker      = "<!-- stewardkit:start -->"
-	maxProvenanceAttrLines     = 8
-	maxProvenanceLookbackLines = 16
-	maxProvenancePostLines     = 3
-	maxProvenanceWindowBytes   = 8 * 1024
-	maxStagedTestsDocFiles     = 512
-	maxCitedStagedCollisions   = 5
+	stewardkitStartMarker    = "<!-- stewardkit:start -->"
+	maxProvenanceBeforeLines = 6
+	maxProvenanceAfterLines  = 2
+	maxProvenanceWindowBytes = 8 * 1024
+	maxStagedTestsDocFiles   = 512
 )
 
-// RealCasesTestDefSpec declares real_cases_only code-test definition and
-// attribute/decorator syntax for one canonical language.
+// RealCasesTestDefSpec declares real_cases_only code-test discovery support
+// for one canonical language (delegating parsing to testparsers.AllLanguageAdapters).
 type RealCasesTestDefSpec struct {
-	Name          string
-	Status        prescreens.LanguageSupportStatus
-	Rationale     string
-	TestDefRE     *regexp.Regexp
-	AttrRE        *regexp.Regexp
-	TestAttrRE    *regexp.Regexp
-	AttrTestDefRE *regexp.Regexp
+	Name      string
+	Status    prescreens.LanguageSupportStatus
+	Rationale string
 }
 
 var (
 	// GATE-08: linear-time RE2 for unconfirmed intent markers in docs.intent.
 	unconfirmedIntentRE = regexp.MustCompile(`(?i)\(inferred\s*(?:—|--|-)\s*confirm\)`)
 
-	// GATE-14: pure structural RE2 patterns for real_cases_only provenance (zero NLP).
+	// GATE-14: strict structured RE2 patterns for real_cases_only provenance (zero NLP).
 	realCaseBulletRE = regexp.MustCompile("^-[ \t]+`[^`]+`:")
-	realCaseDateRE   = regexp.MustCompile(`(?i)(?:\b(?:19|20)\d{2}-\d{2}-\d{2}\b|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(?:19|20)\d{2}\b|\b(?:19|20)\d{2}\b)`)
-	realCaseSourceRE = regexp.MustCompile(`(?i)(?:https?://|\b(?:source\s*:|ref\s*:|sec\b|rfc\b|cve-|incidents?\b|filings?\b|specs?\b|post-?mortems?\b|issues?\b|pr\s*#|tickets?\b|cases?\b|reports?\b|outages?\b|bugs?\b|commits?\b|advisor(?:y|ies)\b))`)
+	realCaseDateRE   = regexp.MustCompile(`(?i)\b(?:(?:19|20)\d{2}-\d{2}-\d{2}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(?:19|20)\d{2})\b`)
+	realCaseSourceRE = regexp.MustCompile(`(?i)(?:https?://|\b(?:real[_ -]?case|source|ref|incident|ticket|issue)\s*:|\b(?:issue|pr|incident|ticket)\s*#\d+|\bCVE-\d{4}-\d+\b|\bRFC\s+\d+\b|\bSEC\b)`)
 
-	// RealCasesTestDefLanguageRegistry declares code-test definition and
-	// attribute/decorator patterns keyed by all 27 canonical languages from
-	// testparsers.SupportedLanguageNames(). Standalone attributes/decorators
-	// (such as #[test], @Test, @pytest.mark.*, [Fact], [Theory]) are strictly
-	// decoupled from test declarations so lookback remains O(N) and attributed
-	// tests never false-fail.
-	RealCasesTestDefLanguageRegistry = map[string]RealCasesTestDefSpec{
-		"Python": {
-			Name:      "Python",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`(?i)^\s*(?:async\s+)?def\s+test_\w+\s*\(`),
-			AttrRE:    regexp.MustCompile(`^\s*@\w`),
-		},
-		"JS/TS/TSX": {
-			Name:      "JS/TS/TSX",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`^\s*(?:it|test)(?:\.(?:only|skip|todo|each|concurrent|failing))?\s*\(`),
-		},
-		"Go": {
-			Name:      "Go",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`^\s*func\s+(?:Test|Fuzz|Benchmark|Example)\w*\s*\(`),
-		},
-		"Rust": {
-			Name:          "Rust",
-			Status:        prescreens.LanguageSupported,
-			TestDefRE:     regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+test_\w+\s*(?:<[^>]*>)?\s*\(`),
-			AttrRE:        regexp.MustCompile(`^\s*#\[`),
-			TestAttrRE:    regexp.MustCompile(`(?i)^\s*#\[[^\]]*\btest\b`),
-			AttrTestDefRE: regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+\w+\s*(?:<[^>]*>)?\s*\(`),
-		},
-		"Java": {
-			Name:          "Java",
-			Status:        prescreens.LanguageSupported,
-			TestDefRE:     regexp.MustCompile(`^\s*(?:(?:public|protected|private|static|final|synchronized)\s+)*(?:void|[A-Za-z_][\w<>\[\]]*)\s+test[A-Za-z0-9_]*\s*\(`),
-			AttrRE:        regexp.MustCompile(`^\s*@\w`),
-			TestAttrRE:    regexp.MustCompile(`^\s*@(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b`),
-			AttrTestDefRE: regexp.MustCompile(`^\s*(?:(?:public|protected|private|static|final|synchronized)\s+)*(?:void|[A-Za-z_][\w<>\[\]]*)\s+[A-Za-z_]\w*\s*\(`),
-		},
-		"Kotlin": {
-			Name:          "Kotlin",
-			Status:        prescreens.LanguageSupported,
-			TestDefRE:     regexp.MustCompile("^\\s*(?:(?:public|internal|private|suspend|override)\\s+)*fun\\s+(?:`[^`]+`|test\\w*)\\s*\\("),
-			AttrRE:        regexp.MustCompile(`^\s*@\w`),
-			TestAttrRE:    regexp.MustCompile(`^\s*@(?:Test|ParameterizedTest|RepeatedTest)\b`),
-			AttrTestDefRE: regexp.MustCompile("^\\s*(?:(?:public|internal|private|suspend|override)\\s+)*fun\\s+(?:`[^`]+`|[A-Za-z_]\\w*)\\s*\\("),
-		},
-		"C#": {
-			Name:          "C#",
-			Status:        prescreens.LanguageSupported,
-			TestDefRE:     regexp.MustCompile(`^\s*(?:(?:public|internal|private|protected|static|async|virtual|override)\s+)*(?:void|Task(?:<[^>]+>)?|[A-Za-z_][\w<>?]*)\s+Test\w*\s*\(`),
-			AttrRE:        regexp.MustCompile(`^\s*\[\s*[A-Za-z_]`),
-			TestAttrRE:    regexp.MustCompile(`^\s*\[\s*(?:Fact|Theory|Test|TestMethod|TestCase|DataTestMethod)\b`),
-			AttrTestDefRE: regexp.MustCompile(`^\s*(?:(?:public|internal|private|protected|static|async|virtual|override)\s+)*(?:void|Task(?:<[^>]+>)?|[A-Za-z_][\w<>?]*)\s+[A-Za-z_]\w*\s*\(`),
-		},
-		"Swift": {
-			Name:          "Swift",
-			Status:        prescreens.LanguageSupported,
-			TestDefRE:     regexp.MustCompile(`^\s*(?:(?:public|internal|private|fileprivate|open|override|static|class|final|nonisolated)\s+)*func\s+test\w*\s*\(`),
-			AttrRE:        regexp.MustCompile(`^\s*@\w`),
-			TestAttrRE:    regexp.MustCompile(`^\s*@Test\b`),
-			AttrTestDefRE: regexp.MustCompile(`^\s*(?:(?:public|internal|private|fileprivate|open|override|static|class|final|nonisolated)\s+)*func\s+[A-Za-z_]\w*\s*\(`),
-		},
-		"PHP": {
-			Name:          "PHP",
-			Status:        prescreens.LanguageSupported,
-			TestDefRE:     regexp.MustCompile(`(?i)^\s*(?:(?:public|protected|private|static|final)\s+)*function\s+test\w*\s*\(`),
-			AttrRE:        regexp.MustCompile(`^\s*#\[`),
-			TestAttrRE:    regexp.MustCompile(`(?i)^\s*#\[[^\]]*\btest\b`),
-			AttrTestDefRE: regexp.MustCompile(`(?i)^\s*(?:(?:public|protected|private|static|final)\s+)*function\s+[A-Za-z_]\w*\s*\(`),
-		},
-		"Zig": {
-			Name:      "Zig",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`^\s*test\s+(?:"|\{)`),
-		},
-		"C/C++": {
-			Name:      "C/C++",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`^\s*(?:TEST(?:_F|_P)?|TYPED_TEST(?:_P)?|TEST_CASE|SCENARIO|BOOST_(?:AUTO|FIXTURE)_TEST_CASE|DOCTEST_TEST_CASE|START_TEST)\s*\(|^\s*(?:static\s+)?void\s+test_\w+\s*\(`),
-		},
-		"Dart": {
-			Name:      "Dart",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`^\s*(?:test|testWidgets)\s*\(`),
-		},
-		"Gleam": {
-			Name:      "Gleam",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`^\s*pub\s+fn\s+\w+_test\s*\(`),
-		},
-		"Elixir": {
-			Name:      "Elixir",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`^\s*test\s+(?:"|')`),
-			AttrRE:    regexp.MustCompile(`^\s*@\w`),
-		},
-		"Scala": {
-			Name:          "Scala",
-			Status:        prescreens.LanguageSupported,
-			TestDefRE:     regexp.MustCompile(`^\s*(?:test|it|scenario|property)\s*\(|^\s*def\s+test\w*\s*\(|\bin\s*\{`),
-			AttrRE:        regexp.MustCompile(`^\s*@\w`),
-			TestAttrRE:    regexp.MustCompile(`^\s*@Test\b`),
-			AttrTestDefRE: regexp.MustCompile(`^\s*def\s+[A-Za-z_]\w*\s*\(`),
-		},
-		"Ruby": {
-			Name:      "Ruby",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`^\s*(?:def\s+test_\w+|(?:it|specify|example|test)\s+(?:"|'))`),
-		},
-		"Lua": {
-			Name:      "Lua",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`^\s*(?:(?:local\s+)?function\s+(?:[\w.]+[:.])?test\w*\s*\(|it\s*\()`),
-		},
-		"Perl": {
-			Name:      "Perl",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`^\s*(?:sub\s+test_\w+|subtest\s+(?:"|'))`),
-		},
-		"Bats": {
-			Name:      "Bats",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`^\s*@test\s+(?:"|')`),
-		},
-		"PowerShell": {
-			Name:      "PowerShell",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`(?i)^\s*It\s+(?:"|')`),
-		},
-		"R": {
-			Name:      "R",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`^\s*test_that\s*\(|^\s*test_\w+\s*<-\s*function\s*\(`),
-		},
-		"VB.NET": {
-			Name:          "VB.NET",
-			Status:        prescreens.LanguageSupported,
-			TestDefRE:     regexp.MustCompile(`(?i)^\s*(?:(?:Public|Friend|Private|Protected|Shared|Async|Overrides)\s+)*(?:Sub|Function)\s+Test\w*\s*\(`),
-			AttrRE:        regexp.MustCompile(`^\s*<[A-Za-z_]`),
-			TestAttrRE:    regexp.MustCompile(`(?i)^\s*<(?:Fact|Theory|Test|TestMethod|TestCase)\b`),
-			AttrTestDefRE: regexp.MustCompile(`(?i)^\s*(?:(?:Public|Friend|Private|Protected|Shared|Async|Overrides)\s+)*(?:Sub|Function)\s+[A-Za-z_]\w*\s*\(`),
-		},
-		"SQL": {
-			Name:      "SQL",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`(?i)^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE)\s+(?:[\w."]+\.)?"?test_\w+"?\s*\(`),
-		},
-		"COBOL": {
-			Name:      "COBOL",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`(?i)^\s*(?:TESTCASE|TESTSUITE|PROGRAM-ID\.\s+TEST|[A-Z0-9-]*TEST[A-Z0-9-]*\s*\.)`),
-		},
-		"Terraform/OpenTofu": {
-			Name:      "Terraform/OpenTofu",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`^\s*run\s+"[^"]+"\s*\{`),
-		},
-		"OPA/Rego": {
-			Name:      "OPA/Rego",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`^\s*test_\w+\b`),
-		},
-		"Helm": {
-			Name:      "Helm",
-			Status:    prescreens.LanguageSupported,
-			TestDefRE: regexp.MustCompile(`^\s*-\s*it\s*:`),
-		},
-	}
+	// RealCasesTestDefLanguageRegistry declares code-test discovery support
+	// keyed by all 27 canonical languages from testparsers.AllLanguageAdapters.
+	RealCasesTestDefLanguageRegistry = buildRealCasesTestDefLanguageRegistry()
 
-	// GATE-10: assertion- and test-figure patterns for diff-added lines in
-	// non-docs.tests Markdown files (avoids false positives on product-doc
-	// section numbers like "docs/intent.md 1.28", latency specs like "Sub-10ms",
-	// and whole-number doc idioms like "100% parity").
+	// GATE-10: strictly structural test-figure patterns for diff-added lines in
+	// non-docs.tests Markdown files (zero English verbs; avoids false positives
+	// on product-doc section numbers like "docs/intent.md 1.28", latency specs
+	// like "Sub-10ms", and whole-number doc idioms like "100% parity").
 	diffMarkdownFigurePatterns = []figurePatternSpec{
 		{
 			reason: "currency",
 			re:     regexp.MustCompile(`[$€£¥]\s*\d[\d,]*(?:\.\d+)?`),
 		},
 		{
-			reason:       "assertion_number",
-			re:           regexp.MustCompile(`\b(?:expects?|returns?|yields?|equals?|asserts?|produces?|outputs?|computes?)\s+-?\d+(?:,\d{3})*(?:\.\d+)?(?:%|\b)`),
-			matchLower:   true,
-			startsWithWB: true,
-		},
-		{
 			reason:            "test_count_figure",
-			re:                regexp.MustCompile(`\b\d[\d,]*\s+(?:(?:unit|integration|contract|regression|passing|failing)\s+)?(?:tests?|test\s+cases?|subtests?|assertions?)\b|\b\d[\d,]*\s+checks?\s+pass(?:ed|ing)?\b`),
-			matchLower:        true,
+			re:                regexp.MustCompile(`(?i)\b\d[\d,]*\s+(?:(?:unit|integration|contract|regression|passing|failing)\s+)?(?:tests?|test\s+cases?|subtests?|assertions?)\b|\b\d[\d,]*\s+checks?\s+pass(?:ed|ing)?\b`),
 			startsWithWB:      true,
 			rejectPrevDigit:   true,
 			rejectPrevComma:   true,
 			requireTrailingWB: true,
 		},
 		{
-			reason:          "test_percentage_figure",
-			re:              regexp.MustCompile(`\b\d+\.\d+%|\b\d+(?:\.\d+)?%\s+(?:test|coverage|pass(?:ed|ing|es|rate)?|fail(?:ed|ing|ure|s|rate)?|accuracy|precision|recall|error(?:[- ]rate)?)\b`),
-			matchLower:      true,
+			reason:          "decimal_percentage",
+			re:              regexp.MustCompile(`(?i)\b\d+\.\d+%|\b\d+(?:\.\d+)?%\s+(?:test|coverage|pass(?:ed|ing|es|rate)?|fail(?:ed|ing|ure|s|rate)?|accuracy|precision|recall|error(?:[- ]rate)?)\b`),
 			startsWithWB:    true,
 			rejectPrevDigit: true,
 		},
 	}
 )
+
+func buildRealCasesTestDefLanguageRegistry() map[string]RealCasesTestDefSpec {
+	reg := make(map[string]RealCasesTestDefSpec, len(testparsers.AllLanguageAdapters))
+	for _, adapter := range testparsers.AllLanguageAdapters {
+		reg[adapter.Name] = RealCasesTestDefSpec{
+			Name:   adapter.Name,
+			Status: prescreens.LanguageSupported,
+		}
+	}
+	return reg
+}
 
 // markdownFenceState tracks CommonMark fenced code blocks (``` / ~~~).
 type markdownFenceState struct {
@@ -412,32 +244,36 @@ type stagedBlobResult struct {
 	err     error
 }
 
-type cachedLowerResolution struct {
-	hasLink     bool
-	citedJoined string
-	total       int
+func mergeStagedIndexEntry(prev, cur stagedIndexEntry) stagedIndexEntry {
+	isLink := cur.isLink || prev.isLink
+	nonReg := cur.nonReg || prev.nonReg || isLink
+	mode := cur.mode
+	if isLink {
+		mode = "120000"
+	} else if !cur.nonReg && prev.nonReg && prev.mode != "" {
+		mode = prev.mode
+	}
+	return stagedIndexEntry{
+		exists: true,
+		mode:   mode,
+		oid:    cur.oid,
+		isLink: isLink,
+		nonReg: nonReg,
+	}
 }
 
 func parseLsFilesStageZ(raw string, dst map[string]stagedIndexEntry) []string {
 	parsed := gitutil.ParseLsFilesStageEntries(raw)
 	ordered := make([]string, 0, len(parsed))
 	for _, ent := range parsed {
-		prev := dst[ent.GitPath]
-		isLink := ent.IsLink || prev.isLink
-		nonReg := ent.NonReg || prev.nonReg || isLink
-		mode := ent.Mode
-		if isLink {
-			mode = "120000"
-		} else if !ent.NonReg && prev.nonReg && prev.mode != "" {
-			mode = prev.mode
-		}
-		dst[ent.GitPath] = stagedIndexEntry{
+		cur := stagedIndexEntry{
 			exists: true,
-			mode:   mode,
+			mode:   ent.Mode,
 			oid:    ent.OID,
-			isLink: isLink,
-			nonReg: nonReg,
+			isLink: ent.IsLink,
+			nonReg: ent.NonReg,
 		}
+		dst[ent.GitPath] = mergeStagedIndexEntry(dst[ent.GitPath], cur)
 		ordered = append(ordered, ent.GitPath)
 	}
 	return ordered
@@ -452,87 +288,28 @@ func (c *gitContextCache) recordStagedIndexEntries(raw string, caseInsensitive b
 		return ordered
 	}
 	if c.stagedIndexLower == nil {
-		c.stagedIndexLower = make(map[string][]string)
-	}
-	if c.stagedIndexLowerSeen == nil {
-		c.stagedIndexLowerSeen = make(map[string]bool)
+		c.stagedIndexLower = make(map[string]stagedIndexEntry)
 	}
 	for _, gp := range ordered {
 		lk := strings.ToLower(gp)
-		if c.stagedIndexLowerResolved != nil {
-			delete(c.stagedIndexLowerResolved, lk)
-		}
-		if c.stagedIndexLowerSeen[gp] {
-			continue
-		}
-		c.stagedIndexLowerSeen[gp] = true
-		c.stagedIndexLower[lk] = append(c.stagedIndexLower[lk], gp)
+		c.stagedIndexLower[lk] = mergeStagedIndexEntry(c.stagedIndexLower[lk], c.stagedIndexOIDs[gp])
 	}
 	return ordered
 }
 
-func (c *gitContextCache) computeLowerBucketResolution(matches []string) cachedLowerResolution {
-	var top [maxCitedStagedCollisions]string
-	topLen := 0
-	for _, m := range matches {
-		if ent := c.stagedIndexOIDs[m]; ent.isLink {
-			return cachedLowerResolution{hasLink: true, total: len(matches)}
-		}
-		pos := topLen
-		for pos > 0 && m < top[pos-1] {
-			pos--
-		}
-		if pos < maxCitedStagedCollisions {
-			if topLen < maxCitedStagedCollisions {
-				topLen++
-			}
-			copy(top[pos+1:topLen], top[pos:topLen-1])
-			top[pos] = m
+func (c *gitContextCache) resolveStagedIndexEntry(reqPath string, caseInsensitive bool) stagedIndexEntry {
+	if caseInsensitive {
+		if lower := c.stagedIndexLower[strings.ToLower(reqPath)]; lower.exists && (lower.isLink || lower.nonReg) {
+			return lower
 		}
 	}
-	redacted := make([]string, topLen)
-	for i := 0; i < topLen; i++ {
-		redacted[i] = prescreens.RedactSecretsInText(top[i])
+	if ent, ok := c.stagedIndexOIDs[reqPath]; ok {
+		return ent
 	}
-	cited := strings.Join(redacted, ", ")
-	if len(matches) > maxCitedStagedCollisions {
-		cited += fmt.Sprintf(" (+%d more)", len(matches)-maxCitedStagedCollisions)
-	}
-	return cachedLowerResolution{
-		hasLink:     false,
-		citedJoined: cited,
-		total:       len(matches),
-	}
-}
-
-func (c *gitContextCache) resolveStagedIndexEntry(reqPath string, caseInsensitive bool) (stagedIndexEntry, error) {
 	if !caseInsensitive {
-		return c.stagedIndexOIDs[reqPath], nil
+		return stagedIndexEntry{}
 	}
-	lk := strings.ToLower(reqPath)
-	matches := c.stagedIndexLower[lk]
-	if len(matches) == 0 {
-		return stagedIndexEntry{exists: false}, nil
-	}
-	if len(matches) == 1 {
-		return c.stagedIndexOIDs[matches[0]], nil
-	}
-	res, cached := c.stagedIndexLowerResolved[lk]
-	if !cached {
-		res = c.computeLowerBucketResolution(matches)
-		if c.stagedIndexLowerResolved == nil {
-			c.stagedIndexLowerResolved = make(map[string]cachedLowerResolution)
-		}
-		c.stagedIndexLowerResolved[lk] = res
-	}
-	if res.hasLink {
-		return stagedIndexEntry{exists: true, mode: "120000", isLink: true, nonReg: true}, nil
-	}
-	return stagedIndexEntry{exists: true}, fmt.Errorf(
-		"ambiguous case-colliding staged git index entries for %q: %s",
-		prescreens.RedactSecretsInText(reqPath),
-		res.citedJoined,
-	)
+	return c.stagedIndexLower[strings.ToLower(reqPath)]
 }
 
 func (c *gitContextCache) loadStagedIndexEntries(gctx *gitCheckContext, gitPaths []string) error {
@@ -569,6 +346,9 @@ func (c *gitContextCache) loadStagedIndexEntries(gctx *gitCheckContext, gitPaths
 	}
 	if len(missingPaths) == 0 {
 		return nil
+	}
+	if err := requireNonEmptyGitToplevel(gctx.gitToplevel); err != nil {
+		return err
 	}
 	sort.Strings(missingPaths)
 
@@ -609,6 +389,9 @@ func (c *gitContextCache) listStagedPrefixEntries(gctx *gitCheckContext, gitPref
 	if c.stagedIndexOIDs == nil {
 		c.stagedIndexOIDs = make(map[string]stagedIndexEntry)
 	}
+	if err := requireNonEmptyGitToplevel(gctx.gitToplevel); err != nil {
+		return nil, err
+	}
 	pathspec := gitutil.FormatSubpathScope(gitPrefix, gctx.caseInsensitive)
 	lsRes, lsErr := gitutil.RunGit(
 		c.ctx,
@@ -643,6 +426,9 @@ func readGitBlobsBatch(
 	}
 	if maxBytes <= 0 {
 		return nil, &CheckBarError{Msg: fmt.Sprintf("invalid maxBytes %d", maxBytes)}
+	}
+	if err := requireNonEmptyGitToplevel(gitToplevel); err != nil {
+		return nil, err
 	}
 	out := make(map[string]cachedGitBlob, len(oids))
 	err := gitutil.StreamBlobsBatch(ctx, gitToplevel, oids, gitutil.BatchBlobOptions{
@@ -703,17 +489,13 @@ func (c *gitContextCache) readStagedBlobs(
 		c.stagedBlobs = make(map[string]cachedGitBlob, len(gitPaths))
 	}
 
-	type resolvedStagedPath struct {
-		entry stagedIndexEntry
-		err   error
-	}
-	resolved := make([]resolvedStagedPath, len(gitPaths))
+	resolved := make([]stagedIndexEntry, len(gitPaths))
 	needOIDSet := make(map[string]bool)
 	var needOIDs []string
 	for i, p := range gitPaths {
-		entry, resolveErr := c.resolveStagedIndexEntry(p, gctx.caseInsensitive)
-		resolved[i] = resolvedStagedPath{entry: entry, err: resolveErr}
-		if resolveErr != nil || !entry.exists || entry.isLink || entry.nonReg || !oidHexRE.MatchString(entry.oid) {
+		entry := c.resolveStagedIndexEntry(p, gctx.caseInsensitive)
+		resolved[i] = entry
+		if !entry.exists || entry.isLink || entry.nonReg || !oidHexRE.MatchString(entry.oid) {
 			continue
 		}
 		if cached, ok := c.stagedBlobs[entry.oid]; ok {
@@ -739,11 +521,7 @@ func (c *gitContextCache) readStagedBlobs(
 	}
 
 	for i, p := range gitPaths {
-		entry, resolveErr := resolved[i].entry, resolved[i].err
-		if resolveErr != nil {
-			results[p] = stagedBlobResult{found: true, err: resolveErr}
-			continue
-		}
+		entry := resolved[i]
 		if !entry.exists {
 			results[p] = stagedBlobResult{found: false}
 			continue
@@ -799,6 +577,13 @@ func (c *gitContextCache) readStagedBlobs(
 
 // --- P2: Path-scoped diff caching & ResolvedGitInput bridge ---
 
+func requireNonEmptyGitToplevel(gitToplevel string) error {
+	if strings.TrimSpace(gitToplevel) == "" {
+		return &CheckBarError{Msg: "resolved git toplevel must not be empty"}
+	}
+	return nil
+}
+
 func (c *gitContextCache) ensurePorcelain(gctx *gitCheckContext) error {
 	if c.porcelainReady {
 		return gctx.porcelainErr
@@ -809,6 +594,10 @@ func (c *gitContextCache) ensurePorcelain(gctx *gitCheckContext) error {
 	}
 	if c.fromResolvedGit && !c.hasWorktreeChanges {
 		return nil
+	}
+	if err := requireNonEmptyGitToplevel(gctx.gitToplevel); err != nil {
+		gctx.porcelainErr = err
+		return err
 	}
 	out, err := RunPorcelainStatusZ(c.ctx, gctx.gitToplevel, gctx.scope, "all")
 	if err != nil {
@@ -825,12 +614,13 @@ func (c *gitContextCache) collectGateCandidatePaths(gctx *gitCheckContext) ([]st
 	}
 	seen := make(map[string]bool)
 	addRel := func(rel string) {
-		if rel != "" && rel != "." && !seen[rel] {
+		if rel != "" && rel != "." {
 			seen[rel] = true
 		}
 	}
 
-	if c.stagedOnly {
+	switch {
+	case c.stagedOnly:
 		stagedNS, err := c.stagedDiffNameStatusZ(gctx)
 		if err != nil {
 			return nil, err
@@ -838,44 +628,28 @@ func (c *gitContextCache) collectGateCandidatePaths(gctx *gitCheckContext) ([]st
 		for _, rel := range parseDiffChangedPathsZ(stagedNS, gctx.repoSubpath, gctx.caseInsensitive) {
 			addRel(rel)
 		}
-	} else {
-		if c.fromResolvedGit {
-			for _, rel := range c.resolvedCommittedPaths {
+	case c.fromResolvedGit:
+		if err := walkResolvedGitChangedPaths(c, gctx, true, addRel); err != nil {
+			return nil, err
+		}
+	default:
+		if gctx.headSHA != "" && gctx.diffBase != "" {
+			committedNS, err := c.committedDiffNameStatusZ(gctx)
+			if err != nil {
+				return nil, err
+			}
+			for _, rel := range parseDiffChangedPathsZ(committedNS, gctx.repoSubpath, gctx.caseInsensitive) {
 				addRel(rel)
 			}
-			if c.hasWorktreeChanges {
-				if c.resolvedWorktreePaths != nil {
-					for _, rel := range c.resolvedWorktreePaths {
-						addRel(rel)
-					}
-				} else {
-					if err := c.ensurePorcelain(gctx); err != nil {
-						return nil, err
-					}
-					for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
-						addRel(rel)
-					}
-				}
+		}
+		if err := c.ensurePorcelain(gctx); err != nil {
+			return nil, &CheckBarError{
+				Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(err, gctx.porcelainRes.Stderr)),
+				Err: err,
 			}
-		} else {
-			if gctx.headSHA != "" && gctx.diffBase != "" {
-				committedNS, err := c.committedDiffNameStatusZ(gctx)
-				if err != nil {
-					return nil, err
-				}
-				for _, rel := range parseDiffChangedPathsZ(committedNS, gctx.repoSubpath, gctx.caseInsensitive) {
-					addRel(rel)
-				}
-			}
-			if err := c.ensurePorcelain(gctx); err != nil {
-				return nil, &CheckBarError{
-					Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(err, gctx.porcelainRes.Stderr)),
-					Err: err,
-				}
-			}
-			for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
-				addRel(rel)
-			}
+		}
+		for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
+			addRel(rel)
 		}
 	}
 
@@ -885,6 +659,39 @@ func (c *gitContextCache) collectGateCandidatePaths(gctx *gitCheckContext) ([]st
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+func filterGateTargetGitPaths(candidates []string, repoSubpath string, matchRel func(string) bool) []string {
+	var targetGitPaths []string
+	seenGitPath := make(map[string]bool)
+	for _, rel := range candidates {
+		if matchRel != nil && !matchRel(rel) {
+			continue
+		}
+		gitPath := joinRepoSubpathPosix(repoSubpath, rel)
+		if !seenGitPath[gitPath] {
+			seenGitPath[gitPath] = true
+			targetGitPaths = append(targetGitPaths, gitPath)
+		}
+	}
+	sort.Strings(targetGitPaths)
+	return targetGitPaths
+}
+
+func buildGateDiffBaseArgs(stagedOnly bool, gctx *gitCheckContext) []string {
+	baseArgs := []string{
+		"-c", "core.quotepath=false",
+		"diff", "--no-ext-diff", "--no-textconv", "--no-color",
+		"--unified=0", "--src-prefix=a/", "--dst-prefix=b/",
+	}
+	if stagedOnly || gctx.headSHA == "" {
+		baseArgs = append(baseArgs, "--cached")
+	} else if gctx.diffBase != "" {
+		baseArgs = append(baseArgs, gctx.diffBase)
+	} else {
+		baseArgs = append(baseArgs, gctx.headSHA)
+	}
+	return append(baseArgs, "--")
 }
 
 // gateParsedDiffForCandidates returns parsed added lines for candidate paths
@@ -920,54 +727,20 @@ func (c *gitContextCache) gateParsedDiffForCandidates(
 	if err != nil {
 		return parsedUnifiedDiff{}, err
 	}
-	var targetGitPaths []string
-	seenGitPath := make(map[string]bool)
-	for _, rel := range candidates {
-		if matchRel != nil && !matchRel(rel) {
-			continue
-		}
-		gitPath := joinRepoSubpathPosix(gctx.repoSubpath, rel)
-		if !seenGitPath[gitPath] {
-			seenGitPath[gitPath] = true
-			targetGitPaths = append(targetGitPaths, gitPath)
-		}
-	}
+	targetGitPaths := filterGateTargetGitPaths(candidates, gctx.repoSubpath, matchRel)
 	if len(targetGitPaths) == 0 {
 		empty := newParsedUnifiedDiff()
-		if cacheKey != "" {
-			if c.scopedDiffCache == nil {
-				c.scopedDiffCache = make(map[string]parsedUnifiedDiff)
-			}
-			c.scopedDiffCache[cacheKey] = empty
-		}
+		c.storeScopedDiffCache(cacheKey, empty)
 		return empty, nil
 	}
-	sort.Strings(targetGitPaths)
-
-	baseArgs := []string{
-		"-c", "core.quotepath=false",
-		"diff",
-		"--no-ext-diff",
-		"--no-textconv",
-		"--no-color",
-		"--unified=0",
-		"--src-prefix=a/",
-		"--dst-prefix=b/",
+	if err := requireNonEmptyGitToplevel(gctx.gitToplevel); err != nil {
+		return parsedUnifiedDiff{}, err
 	}
-	if c.stagedOnly || gctx.headSHA == "" {
-		baseArgs = append(baseArgs, "--cached")
-	} else if gctx.diffBase != "" {
-		baseArgs = append(baseArgs, gctx.diffBase)
-	} else {
-		baseArgs = append(baseArgs, gctx.headSHA)
-	}
-	baseArgs = append(baseArgs, "--")
 
+	baseArgs := buildGateDiffBaseArgs(c.stagedOnly, gctx)
 	out := newParsedUnifiedDiff()
 	for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseArgs, targetGitPaths, gctx.caseInsensitive, gitCmdBudgetBytes()) {
-		args := make([]string, 0, len(baseArgs)+len(batch))
-		args = append(args, baseArgs...)
-		args = append(args, batch...)
+		args := append(append(make([]string, 0, len(baseArgs)+len(batch)), baseArgs...), batch...)
 		diffRes, diffErr := gitutil.RunGit(c.ctx, gctx.gitToplevel, args...)
 		if diffErr != nil {
 			return parsedUnifiedDiff{}, &CheckBarError{
@@ -978,42 +751,49 @@ func (c *gitContextCache) gateParsedDiffForCandidates(
 		appendWalkedDiffToParsed(&out, diffRes.Stdout, gctx.repoSubpath, gctx.caseInsensitive)
 	}
 	sort.Strings(out.files)
-
-	if cacheKey != "" {
-		if c.scopedDiffCache == nil {
-			c.scopedDiffCache = make(map[string]parsedUnifiedDiff)
-		}
-		c.scopedDiffCache[cacheKey] = out
-	}
+	c.storeScopedDiffCache(cacheKey, out)
 	return out, nil
 }
 
-func newGitContextCacheFromResolvedGit(
-	ctx context.Context,
-	resolvedRoot string,
-	cfg *config.Config,
-	gitIn ResolvedGitInput,
-) (*gitContextCache, error) {
-	if strings.TrimSpace(gitIn.GitToplevel) == "" {
-		return &gitContextCache{
-			ctx:             ctx,
-			root:            resolvedRoot,
-			cfg:             cfg,
-			resolved:        true,
-			fromResolvedGit: true,
-			porcelainReady:  true,
-			gctx:            &gitCheckContext{inGitRepo: false},
-		}, nil
+func (c *gitContextCache) storeScopedDiffCache(cacheKey string, val parsedUnifiedDiff) {
+	if cacheKey == "" {
+		return
 	}
-	resolvedTop, err := fsutil.ResolveDirStrictCycles(gitIn.GitToplevel)
-	if err != nil {
-		return nil, &CheckBarError{
-			Msg: fmt.Sprintf(
-				"unable to resolve git worktree %s: %s",
-				prescreens.RedactSecretsInText(gitIn.GitToplevel),
-				prescreens.RedactSecretsInText(err.Error()),
-			),
-			Err: err,
+	if c.scopedDiffCache == nil {
+		c.scopedDiffCache = make(map[string]parsedUnifiedDiff)
+	}
+	c.scopedDiffCache[cacheKey] = val
+}
+
+func newGitContextCacheFromResolvedGit(ctx context.Context, resolvedRoot string, cfg *config.Config, gitIn ResolvedGitInput) (*gitContextCache, error) {
+	resolvedTop := ""
+	if strings.TrimSpace(gitIn.GitToplevel) == "" {
+		hasResolvedRefs := gitIn.HeadSHA != "" || gitIn.DiffBase != "" ||
+			len(gitIn.CommittedChangedPaths) > 0 || gitIn.WorktreeChangedPaths != nil ||
+			gitIn.DiffText != "" || gitIn.HasWorktreeChanges
+		if !hasResolvedRefs {
+			return &gitContextCache{
+				ctx:             ctx,
+				root:            resolvedRoot,
+				cfg:             cfg,
+				resolved:        true,
+				fromResolvedGit: true,
+				porcelainReady:  true,
+				gctx:            &gitCheckContext{inGitRepo: false},
+			}, nil
+		}
+	} else {
+		var err error
+		resolvedTop, err = fsutil.ResolveDirStrictCycles(gitIn.GitToplevel)
+		if err != nil {
+			return nil, &CheckBarError{
+				Msg: fmt.Sprintf(
+					"unable to resolve git worktree %s: %s",
+					prescreens.RedactSecretsInText(gitIn.GitToplevel),
+					prescreens.RedactSecretsInText(err.Error()),
+				),
+				Err: err,
+			}
 		}
 	}
 	if strings.TrimSpace(gitIn.DiffBase) != "" {
@@ -1027,14 +807,7 @@ func newGitContextCacheFromResolvedGit(
 		}
 	}
 
-	scope := "."
-	if gitIn.RepoSubpath != "" {
-		if gitIn.CaseInsensitive {
-			scope = ":(icase,literal)" + gitIn.RepoSubpath
-		} else {
-			scope = ":(literal)" + gitIn.RepoSubpath
-		}
-	}
+	scope := gitutil.FormatSubpathScope(gitIn.RepoSubpath, gitIn.CaseInsensitive)
 	effectiveBase := gitIn.EffectiveBase
 	if effectiveBase == "" {
 		effectiveBase = gitIn.DiffBase
@@ -1286,11 +1059,11 @@ func shouldSkipFigurePattern(spec figurePatternSpec, prose string, hasLetter, al
 	switch spec.reason {
 	case "currency":
 		return !strings.ContainsAny(prose, "$€£¥")
-	case "percentage", "test_percentage_figure":
+	case "percentage", "decimal_percentage":
 		return strings.IndexByte(prose, '%') < 0
 	case "iso_date":
 		return strings.IndexByte(prose, '-') < 0 || (!strings.Contains(prose, "19") && !strings.Contains(prose, "20"))
-	case "quantity_with_unit", "assertion_figure", "assertion_number", "test_count_figure":
+	case "quantity_with_unit", "test_count_figure":
 		return !hasLetter
 	case "decimal_number":
 		return strings.IndexByte(prose, '.') < 0
@@ -1325,6 +1098,77 @@ func scanMarkdownLinesForFigures(
 	)
 }
 
+func scanProseLineWithPatterns(
+	redactedFile, redactedLine, prose string,
+	lineNo int,
+	patterns []figurePatternSpec,
+	hasLetter, allowISODates bool,
+	maxViolations int,
+	violations *[]FigureViolation,
+) bool {
+	var occupiedMask []bool
+	var excerpt string
+	excerptReady := false
+
+	for _, spec := range patterns {
+		if shouldSkipFigurePattern(spec, prose, hasLetter, allowISODates) {
+			continue
+		}
+		for off := 0; off < len(prose); {
+			if spec.startsWithWB && off > 0 && isASCIIWordByte(prose[off-1]) {
+				for off < len(prose) && isASCIIWordByte(prose[off]) {
+					off++
+				}
+				if off >= len(prose) {
+					break
+				}
+			}
+			loc := spec.re.FindStringIndex(prose[off:])
+			if loc == nil {
+				break
+			}
+			start, end := off+loc[0], off+loc[1]
+			if end <= off {
+				off++
+			} else {
+				off = end
+			}
+			if start > 0 {
+				prev := prose[start-1]
+				if (spec.rejectPrevDigit && prev >= '0' && prev <= '9') || (spec.rejectPrevComma && prev == ',') {
+					continue
+				}
+			}
+			if spec.requireTrailingWB && isWordAtByte(prose, end) {
+				continue
+			}
+			if occupiedMask == nil {
+				occupiedMask = make([]bool, len(prose))
+			} else if slices.Contains(occupiedMask[start:end], true) {
+				continue
+			}
+			for p := start; p < end; p++ {
+				occupiedMask[p] = true
+			}
+			if !excerptReady {
+				excerpt = prescreens.TruncateExcerptRunes(redactedLine, 120)
+				excerptReady = true
+			}
+			*violations = append(*violations, FigureViolation{
+				File:    redactedFile,
+				Line:    lineNo,
+				Match:   strings.Clone(prose[start:end]),
+				Reason:  spec.reason,
+				Excerpt: excerpt,
+			})
+			if len(*violations) >= maxViolations {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func scanMarkdownLinesWithPatterns(
 	redactedFile string,
 	lines []string,
@@ -1356,21 +1200,17 @@ func scanMarkdownLinesWithPatterns(
 			}
 			continue
 		}
-
 		if isHeadingLine(rawLine) {
 			inPEMBody = prescreens.AdvancePEMState(rawLine, inPEMBody)
 			continue
 		}
-
 		if inPEMBody && !strings.Contains(rawLine, "PRIVATE KEY") {
 			continue
 		}
-
 		if lineFilter != nil && !lineFilter[lineNo] {
 			inPEMBody = prescreens.AdvancePEMState(rawLine, inPEMBody)
 			continue
 		}
-
 		if !inPEMBody && !hasASCIIDigit(rawLine) {
 			inPEMBody = prescreens.AdvancePEMState(rawLine, false)
 			continue
@@ -1379,126 +1219,13 @@ func scanMarkdownLinesWithPatterns(
 		redactedLine, nextInPEM := prescreens.RedactDocumentLine(rawLine, inPEMBody)
 		inPEMBody = nextInPEM
 
-		prose := stripInlineCodeSpans(redactedLine)
-		prose = stripSafeTechTokens(prose)
-
+		prose := stripSafeTechTokens(stripInlineCodeSpans(redactedLine))
 		hasDigit, hasLetter := scanProseFlags(prose)
 		if !hasDigit {
 			continue
 		}
-
-		var proseLower string
-		if hasLetter {
-			proseLower = asciiLower(prose)
-		}
-		var occupiedMask []bool
-		var excerpt string
-		excerptReady := false
-
-		for _, spec := range patterns {
-			if shouldSkipFigurePattern(spec, prose, hasLetter, allowISODates) {
-				continue
-			}
-			remaining := maxViolations - len(violations)
-			if remaining <= 0 {
-				return violations
-			}
-			recordMatch := func(start, end int, checkOverlap bool) bool {
-				if start > 0 {
-					prev := prose[start-1]
-					if spec.rejectPrevDigit && prev >= '0' && prev <= '9' {
-						return false
-					}
-					if spec.rejectPrevComma && prev == ',' {
-						return false
-					}
-				}
-				if spec.requireTrailingWB && isWordAtByte(prose, end) {
-					return false
-				}
-				if occupiedMask == nil {
-					occupiedMask = make([]bool, len(prose))
-				} else if checkOverlap {
-					for p := start; p < end; p++ {
-						if occupiedMask[p] {
-							return false
-						}
-					}
-				}
-				for p := start; p < end; p++ {
-					occupiedMask[p] = true
-				}
-				if !excerptReady {
-					excerpt = prescreens.TruncateExcerptRunes(redactedLine, 120)
-					excerptReady = true
-				}
-				violations = append(violations, FigureViolation{
-					File:    redactedFile,
-					Line:    lineNo,
-					Match:   strings.Clone(prose[start:end]),
-					Reason:  spec.reason,
-					Excerpt: excerpt,
-				})
-				return len(violations) >= maxViolations
-			}
-			switch spec.reason {
-			case "quantity_with_unit":
-				for _, loc := range findQuantityWithUnitMatches(proseLower, occupiedMask, remaining) {
-					if recordMatch(loc[0], loc[1], false) {
-						return violations
-					}
-				}
-			case "assertion_figure":
-				for _, loc := range findAssertionFigureMatches(proseLower, occupiedMask, remaining) {
-					if recordMatch(loc[0], loc[1], false) {
-						return violations
-					}
-				}
-			default:
-				target := prose
-				if spec.matchLower {
-					target = proseLower
-				}
-				const (
-					figureMatchMinBatchSize = 8
-					figureMatchBatchSize    = 1024
-				)
-				for off := 0; off < len(target); {
-					if spec.startsWithWB && off > 0 && isASCIIWordByte(target[off-1]) {
-						for off < len(target) && isASCIIWordByte(target[off]) {
-							off++
-						}
-						if off >= len(target) {
-							break
-						}
-					}
-					batch := maxViolations - len(violations)
-					if batch < figureMatchMinBatchSize {
-						batch = figureMatchMinBatchSize
-					} else if batch > figureMatchBatchSize {
-						batch = figureMatchBatchSize
-					}
-					batchLocs := spec.re.FindAllStringIndex(target[off:], batch)
-					if len(batchLocs) == 0 {
-						break
-					}
-					baseOff := off
-					for _, loc := range batchLocs {
-						if recordMatch(baseOff+loc[0], baseOff+loc[1], true) {
-							return violations
-						}
-					}
-					if len(batchLocs) < batch {
-						break
-					}
-					lastEnd := baseOff + batchLocs[len(batchLocs)-1][1]
-					if lastEnd <= off {
-						off++
-					} else {
-						off = lastEnd
-					}
-				}
-			}
+		if scanProseLineWithPatterns(redactedFile, redactedLine, prose, lineNo, patterns, hasLetter, allowISODates, maxViolations, &violations) {
+			return violations
 		}
 	}
 
@@ -1828,6 +1555,36 @@ func CheckGlobalZeroFootprint(
 	return checkGlobalZeroFootprintWithCache(resolvedRoot, cfg, gitCache)
 }
 
+func runGateWithResolvedGit(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	gateName string,
+	skipFn func(cfg *config.Config) *checks.CheckResult,
+	gitIn ResolvedGitInput,
+	runFn func(ctx context.Context, resolvedRoot string, gitCache *gitContextCache) checks.CheckResult,
+) checks.CheckResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg == nil {
+		return checks.CheckResult{Name: gateName, Status: checks.StatusFail, Detail: "config must not be nil"}
+	}
+	if cfg.Mode == config.ModeExcluded {
+		return checks.CheckResult{Name: gateName, Status: checks.StatusFail, Detail: "directory is excluded by user config (projectless.exclude_paths)"}
+	}
+	if skipFn != nil {
+		if skip := skipFn(cfg); skip != nil {
+			return *skip
+		}
+	}
+	ctx, resolvedRoot, gitCache, err := prepareResolvedGitBarGate(ctx, root, cfg, gitIn, false)
+	if err != nil {
+		return checks.CheckResult{Name: gateName, Status: checks.StatusFail, Detail: prescreens.RedactSecretsInText(err.Error())}
+	}
+	return runFn(ctx, resolvedRoot, gitCache)
+}
+
 // CheckGlobalZeroFootprintWithResolvedGit evaluates global_zero_footprint using
 // caller-supplied git metadata (and optional pre-computed DiffText) to avoid
 // redundant git subprocess spawns.
@@ -1837,47 +1594,14 @@ func CheckGlobalZeroFootprintWithResolvedGit(
 	cfg *config.Config,
 	gitIn ResolvedGitInput,
 ) checks.CheckResult {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if cfg == nil {
-		return checks.CheckResult{
-			Name:   "global_zero_footprint",
-			Status: checks.StatusFail,
-			Detail: "config must not be nil",
+	return runGateWithResolvedGit(ctx, root, cfg, "global_zero_footprint", func(c *config.Config) *checks.CheckResult {
+		if c.Mode != config.ModeGlobal {
+			return &checks.CheckResult{Name: "global_zero_footprint", Status: checks.StatusPass, Detail: "project mode: global zero-footprint check not applicable"}
 		}
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{
-			Name:   "global_zero_footprint",
-			Status: checks.StatusFail,
-			Detail: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-	if cfg.Mode != config.ModeGlobal {
-		return checks.CheckResult{
-			Name:   "global_zero_footprint",
-			Status: checks.StatusPass,
-			Detail: "project mode: global zero-footprint check not applicable",
-		}
-	}
-	resolvedRoot, err := ResolveRepoRoot(root)
-	if err != nil {
-		return checks.CheckResult{
-			Name:   "global_zero_footprint",
-			Status: checks.StatusFail,
-			Detail: prescreens.RedactSecretsInText(err.Error()),
-		}
-	}
-	gitCache, err := newGitContextCacheFromResolvedGit(ctx, resolvedRoot, cfg, gitIn)
-	if err != nil {
-		return checks.CheckResult{
-			Name:   "global_zero_footprint",
-			Status: checks.StatusFail,
-			Detail: prescreens.RedactSecretsInText(err.Error()),
-		}
-	}
-	return checkGlobalZeroFootprintWithCache(resolvedRoot, cfg, gitCache)
+		return nil
+	}, gitIn, func(_ context.Context, resolvedRoot string, gitCache *gitContextCache) checks.CheckResult {
+		return checkGlobalZeroFootprintWithCache(resolvedRoot, cfg, gitCache)
+	})
 }
 
 // --- GATE-08: unconfirmed_intent (C3 fail-closed + C6 --staged support) ---
@@ -2531,109 +2255,21 @@ func CheckNoTestFiguresGateWithResolvedGit(
 	cfg *config.Config,
 	gitIn ResolvedGitInput,
 ) checks.CheckResult {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if cfg == nil {
-		return checks.CheckResult{
-			Name:   "no_test_figures_in_docs",
-			Status: checks.StatusFail,
-			Detail: "config must not be nil",
+	return runGateWithResolvedGit(ctx, root, cfg, "no_test_figures_in_docs", func(c *config.Config) *checks.CheckResult {
+		if c.Mode != config.ModeProject || !c.Bar.NoTestFiguresInDocs {
+			var parseErrors []string
+			res, _ := checkNoTestFiguresGate(ctx, root, c, nil, &parseErrors)
+			return &res
 		}
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{
-			Name:   "no_test_figures_in_docs",
-			Status: checks.StatusFail,
-			Detail: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-	if cfg.Mode != config.ModeProject || !cfg.Bar.NoTestFiguresInDocs {
+		return nil
+	}, gitIn, func(c context.Context, resolvedRoot string, gitCache *gitContextCache) checks.CheckResult {
 		var parseErrors []string
-		res, _ := checkNoTestFiguresGate(ctx, root, cfg, nil, &parseErrors)
+		res, _ := checkNoTestFiguresGate(c, resolvedRoot, cfg, gitCache, &parseErrors)
 		return res
-	}
-	resolvedRoot, err := ResolveRepoRoot(root)
-	if err != nil {
-		return checks.CheckResult{
-			Name:   "no_test_figures_in_docs",
-			Status: checks.StatusFail,
-			Detail: prescreens.RedactSecretsInText(err.Error()),
-		}
-	}
-	gitCache, err := newGitContextCacheFromResolvedGit(ctx, resolvedRoot, cfg, gitIn)
-	if err != nil {
-		return checks.CheckResult{
-			Name:   "no_test_figures_in_docs",
-			Status: checks.StatusFail,
-			Detail: prescreens.RedactSecretsInText(err.Error()),
-		}
-	}
-	var parseErrors []string
-	res, _ := checkNoTestFiguresGate(ctx, resolvedRoot, cfg, gitCache, &parseErrors)
-	return res
+	})
 }
 
-// --- GATE-14: real_cases_only structural provenance check (C2+P1+C3+R4) ---
-
-func commentSyntaxForProvenancePath(relPath string) prescreens.CommentSyntax {
-	syntax := prescreens.CommentSyntaxForPath(relPath)
-	if syntax != 0 {
-		return syntax
-	}
-	switch strings.ToLower(path.Ext(relPath)) {
-	case ".jsx", ".tsx":
-		return prescreens.CommentSlashSlash | prescreens.CommentCBlock
-	default:
-		return 0
-	}
-}
-
-func isCommentOrDocstringLineForSyntax(rawLine string, syntax prescreens.CommentSyntax, langName string) bool {
-	trimmed := strings.TrimSpace(rawLine)
-	if trimmed == "" {
-		return false
-	}
-	if syntax&prescreens.CommentSlashSlash != 0 && strings.HasPrefix(trimmed, "//") {
-		return true
-	}
-	if syntax&(prescreens.CommentCBlock|prescreens.CommentCBlockNested|prescreens.CommentSQLCBlock) != 0 {
-		if strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") || strings.HasSuffix(trimmed, "*/") {
-			return true
-		}
-	}
-	if syntax&prescreens.CommentHash != 0 && strings.HasPrefix(trimmed, "#") {
-		return true
-	}
-	if syntax&prescreens.CommentPHPHash != 0 && strings.HasPrefix(trimmed, "#") && !strings.HasPrefix(trimmed, "#[") {
-		return true
-	}
-	if syntax&(prescreens.CommentDashDash|prescreens.CommentLuaBlock|prescreens.CommentSQLDash) != 0 && strings.HasPrefix(trimmed, "--") {
-		return true
-	}
-	if syntax&prescreens.CommentApostrophe != 0 && strings.HasPrefix(trimmed, "'") {
-		return true
-	}
-	if syntax&prescreens.CommentCOBOL != 0 && (strings.HasPrefix(trimmed, "*>") || prescreens.IsCOBOLFixedFormatComment(rawLine)) {
-		return true
-	}
-	if syntax&prescreens.CommentPSBlock != 0 && (strings.HasPrefix(trimmed, "<#") || strings.HasPrefix(trimmed, "#>")) {
-		return true
-	}
-	if syntax&prescreens.CommentHTMLBlock != 0 && strings.HasPrefix(trimmed, "<!--") {
-		return true
-	}
-	switch langName {
-	case "Python":
-		return strings.HasPrefix(trimmed, `"""`) || strings.HasPrefix(trimmed, `'''`)
-	case "Elixir":
-		return strings.HasPrefix(trimmed, "@doc") || strings.HasPrefix(trimmed, `"""`)
-	case "Perl":
-		return strings.HasPrefix(trimmed, "=pod") || strings.HasPrefix(trimmed, "=head")
-	default:
-		return false
-	}
-}
+// --- GATE-14: real_cases_only structural provenance check ---
 
 func pathMatchesTestRoots(rel string, roots []string, ignoreGlobs []string, caseInsensitive bool) bool {
 	if len(ignoreGlobs) > 0 && prescreens.IsPathExempt(rel, prescreens.NormalizeExemptPatterns(ignoreGlobs)) {
@@ -2685,30 +2321,6 @@ func writeBoundedWindowLine(buf *strings.Builder, line string) {
 	buf.WriteByte('\n')
 }
 
-func isRealCaseTestDefAt(lines []string, idx int, spec RealCasesTestDefSpec) bool {
-	rawLine := lines[idx]
-	if spec.TestDefRE != nil && spec.TestDefRE.MatchString(rawLine) {
-		return true
-	}
-	if spec.AttrTestDefRE == nil || spec.TestAttrRE == nil || !spec.AttrTestDefRE.MatchString(rawLine) {
-		return false
-	}
-	limit := idx - maxProvenanceAttrLines
-	if limit < 0 {
-		limit = 0
-	}
-	for k := idx - 1; k >= limit; k-- {
-		if spec.AttrRE != nil && spec.AttrRE.MatchString(lines[k]) {
-			if spec.TestAttrRE.MatchString(lines[k]) {
-				return true
-			}
-			continue
-		}
-		break
-	}
-	return false
-}
-
 func scanDocsTestsLinesForProvenance(rel, content string, addedSet map[int]bool) (int, []string) {
 	lines := splitMarkdownLines(content)
 	var fence markdownFenceState
@@ -2745,72 +2357,334 @@ func scanDocsTestsLinesForProvenance(rel, content string, addedSet map[int]bool)
 	return checked, violations
 }
 
-func scanCodeTestLinesForProvenance(rel, content, langName string, spec RealCasesTestDefSpec, addedSet map[int]bool) (int, []string) {
+func lastTestNameLeaf(name string) string {
+	leaf := strings.TrimSpace(name)
+	for _, sep := range []string{" :: ", "::", " > "} {
+		if idx := strings.LastIndex(leaf, sep); idx >= 0 && idx+len(sep) < len(leaf) {
+			leaf = strings.TrimSpace(leaf[idx+len(sep):])
+		}
+	}
+	if !strings.ContainsAny(leaf, " \t") {
+		if idx := strings.LastIndex(leaf, "."); idx >= 0 && idx+1 < len(leaf) {
+			leaf = strings.TrimSpace(leaf[idx+1:])
+		}
+	}
+	return leaf
+}
+
+func commentSyntaxForProvenance(rel string, adapter *testparsers.LanguageAdapter) prescreens.CommentSyntax {
+	syntax := prescreens.CommentSyntaxForPath(rel)
+	if syntax == 0 && adapter != nil && adapter.Name == "JS/TS/TSX" {
+		syntax = prescreens.CommentSlashSlash | prescreens.CommentCBlock
+	}
+	syntax &^= prescreens.CommentGoDirective | prescreens.CommentTemplateBraces
+	return syntax
+}
+
+func isLeadingCommentLine(rawLine string, syntax prescreens.CommentSyntax) bool {
+	trimmed := strings.TrimSpace(rawLine)
+	if trimmed == "" || syntax == 0 {
+		return false
+	}
+	if _, isCommentOnly := prescreens.StripLeadingComments(rawLine, syntax); isCommentOnly {
+		return true
+	}
+	return syntax&(prescreens.CommentCBlock|prescreens.CommentCBlockNested|prescreens.CommentSQLCBlock|prescreens.CommentCOBOL) != 0 &&
+		strings.HasPrefix(trimmed, "*")
+}
+
+func isLeadingCommentOrAttrLine(rawLine string, syntax prescreens.CommentSyntax) bool {
+	if isLeadingCommentLine(rawLine, syntax) {
+		return true
+	}
+	trimmed := strings.TrimSpace(rawLine)
+	if trimmed == "" {
+		return false
+	}
+	isBatsTestDecl := strings.HasPrefix(trimmed, "@test") && len(trimmed) > 5 && (trimmed[5] == ' ' || trimmed[5] == '\t')
+	return (strings.HasPrefix(trimmed, "@") && !isBatsTestDecl) ||
+		strings.HasPrefix(trimmed, "#[") ||
+		strings.HasPrefix(trimmed, "[") ||
+		strings.HasPrefix(trimmed, "<")
+}
+
+func isImportOrPackageLine(trimmed string) bool {
+	for _, kw := range []string{"import", "imports", "use", "using", "package", "namespace", "from", "#include"} {
+		if len(trimmed) < len(kw) || !strings.EqualFold(trimmed[:len(kw)], kw) {
+			continue
+		}
+		if len(trimmed) == len(kw) {
+			return true
+		}
+		switch trimmed[len(kw)] {
+		case ' ', '\t', ';', '(', '{', '"', '\'', '`', '<':
+			return true
+		}
+	}
+	return false
+}
+
+func isMinimalQuoteEscape(b byte) bool {
+	return b == '"' || b == '\'' || b == '\\'
+}
+
+func quoteBitMask(q byte) uint8 {
+	switch q {
+	case '"':
+		return 1
+	case '\'':
+		return 2
+	case '`':
+		return 4
+	default:
+		return 0
+	}
+}
+
+func addTestIndexLine(idx map[string][]int, key string, lineIdx int) {
+	if key == "" {
+		return
+	}
+	pos := idx[key]
+	if len(pos) > 0 && pos[len(pos)-1] == lineIdx {
+		return
+	}
+	idx[key] = append(pos, lineIdx)
+}
+
+func scanQuotedLiteral(line string, start int) (string, int, bool) {
+	q := line[start]
+	var sb strings.Builder
+	hasEsc := false
+	for j := start + 1; j < len(line); j++ {
+		ch := line[j]
+		if ch == '\\' && j+1 < len(line) && isMinimalQuoteEscape(line[j+1]) {
+			if !hasEsc {
+				sb.WriteString(line[start+1 : j])
+				hasEsc = true
+			}
+			sb.WriteByte(line[j+1])
+			j++
+			continue
+		}
+		if ch == q {
+			if hasEsc {
+				return sb.String(), j + 1, true
+			}
+			return line[start+1 : j], j + 1, true
+		}
+		if hasEsc {
+			sb.WriteByte(ch)
+		}
+	}
+	return "", start + 1, false
+}
+
+func indexTestSourceLine(idx map[string][]int, lineIdx int, line string, syntax prescreens.CommentSyntax) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || isLeadingCommentLine(line, syntax) {
+		return
+	}
+	code := trimmed
+	if syntax != 0 {
+		stripped, isCommentOnly := prescreens.StripLeadingComments(line, syntax)
+		if isCommentOnly {
+			return
+		}
+		if stripped != "" {
+			code = stripped
+		}
+	}
+	if isImportOrPackageLine(code) {
+		return
+	}
+	helmRest := code
+	if rest, ok := strings.CutPrefix(helmRest, "-"); ok && (len(rest) == 0 || rest[0] == ' ' || rest[0] == '\t') {
+		helmRest = strings.TrimSpace(rest)
+	}
+	if val, ok := strings.CutPrefix(helmRest, "it:"); ok {
+		addTestIndexLine(idx, strings.TrimSpace(val), lineIdx)
+	}
+
+	var unclosedMask uint8
+	for i := 0; i < len(code); {
+		ch := code[i]
+		if mask := quoteBitMask(ch); mask != 0 {
+			if unclosedMask&mask != 0 {
+				i++
+				continue
+			}
+			lit, next, ok := scanQuotedLiteral(code, i)
+			if ok {
+				addTestIndexLine(idx, lit, lineIdx)
+			} else {
+				unclosedMask |= mask
+			}
+			i = next
+			continue
+		}
+		if !isASCIIWordByte(ch) {
+			i++
+			continue
+		}
+		j := i + 1
+		hasHyphen := false
+		for j < len(code) {
+			if isASCIIWordByte(code[j]) {
+				j++
+				continue
+			}
+			if code[j] == '-' && j+1 < len(code) && isASCIIWordByte(code[j+1]) {
+				hasHyphen = true
+				j++
+				continue
+			}
+			break
+		}
+		tok := code[i:j]
+		addTestIndexLine(idx, tok, lineIdx)
+		if hasHyphen {
+			for _, part := range strings.Split(tok, "-") {
+				addTestIndexLine(idx, part, lineIdx)
+			}
+		}
+		i = j
+	}
+}
+
+func indexTestSourceLines(lines []string, syntax prescreens.CommentSyntax) map[string][]int {
+	idx := make(map[string][]int, len(lines))
+	for i, line := range lines {
+		indexTestSourceLine(idx, i, line, syntax)
+	}
+	return idx
+}
+
+func findFirstLineAtOrAfter(idx map[string][]int, key string, cursor int) int {
+	positions := idx[key]
+	if len(positions) == 0 {
+		return -1
+	}
+	pos := sort.SearchInts(positions, cursor)
+	if pos >= len(positions) {
+		return -1
+	}
+	return positions[pos]
+}
+
+func locateDiscoveredTestLines(lines []string, discovered []string, syntax prescreens.CommentSyntax) []int {
+	if len(lines) == 0 || len(discovered) == 0 {
+		return nil
+	}
+	idx := indexTestSourceLines(lines, syntax)
+	var defLines []int
+	cursor := 0
+	for _, fullName := range discovered {
+		leaf := lastTestNameLeaf(fullName)
+		if leaf == "" {
+			continue
+		}
+		matchIdx := findFirstLineAtOrAfter(idx, fullName, cursor)
+		if matchIdx < 0 && leaf != fullName {
+			matchIdx = findFirstLineAtOrAfter(idx, leaf, cursor)
+		}
+		if matchIdx < 0 {
+			continue
+		}
+		if len(defLines) == 0 || defLines[len(defLines)-1] != matchIdx {
+			defLines = append(defLines, matchIdx)
+		}
+		cursor = matchIdx
+	}
+	return defLines
+}
+
+func lineSelfClosesBraces(rawLine string) bool {
+	depth := 0
+	sawOpen := false
+	for i := 0; i < len(rawLine); i++ {
+		switch rawLine[i] {
+		case '{':
+			depth++
+			sawOpen = true
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return sawOpen && depth == 0
+}
+
+func computeTestLeadStarts(lines []string, defLines []int, syntax prescreens.CommentSyntax) []int {
+	leadStart := make([]int, len(defLines))
+	for k, idx := range defLines {
+		floor := max(0, idx-maxProvenanceBeforeLines)
+		if k > 0 && floor <= defLines[k-1] {
+			floor = defLines[k-1] + 1
+		}
+		start := idx
+		for j := idx - 1; j >= floor; j-- {
+			if !isLeadingCommentOrAttrLine(lines[j], syntax) {
+				break
+			}
+			start = j
+		}
+		leadStart[k] = start
+	}
+	return leadStart
+}
+
+func buildCodeTestProvenanceWindow(lines []string, leadStart, idx, nextLeadStart int) string {
+	var window strings.Builder
+	for j := leadStart; j <= idx; j++ {
+		writeBoundedWindowLine(&window, lines[j])
+	}
+	if lineSelfClosesBraces(lines[idx]) {
+		return window.String()
+	}
+	forwardEnd := min(nextLeadStart-1, idx+maxProvenanceAfterLines)
+	for j := idx + 1; j <= forwardEnd; j++ {
+		trimmed := strings.TrimSpace(lines[j])
+		if trimmed == "" || strings.HasPrefix(trimmed, "}") {
+			break
+		}
+		writeBoundedWindowLine(&window, lines[j])
+		if strings.HasSuffix(trimmed, "}") {
+			break
+		}
+	}
+	return window.String()
+}
+
+func scanCodeTestLinesForProvenance(rel, content string, adapter *testparsers.LanguageAdapter, addedSet map[int]bool) (int, []string) {
+	if adapter == nil || adapter.DiscoverSource == nil {
+		return 0, nil
+	}
+	disc := adapter.DiscoverSource(content)
+	if len(disc.LiteralTests) == 0 {
+		return 0, nil
+	}
 	lines := splitMarkdownLines(content)
-	syntax := commentSyntaxForProvenancePath(rel)
+	syntax := commentSyntaxForProvenance(rel, adapter)
+	defLines := locateDiscoveredTestLines(lines, disc.LiteralTests, syntax)
+	leadStart := computeTestLeadStarts(lines, defLines, syntax)
 	redactedFile := prescreens.RedactSecretsInText(rel)
 	checked := 0
 	var violations []string
 
-	for idx := 0; idx < len(lines); idx++ {
+	for k, idx := range defLines {
 		lineNo := idx + 1
 		if addedSet != nil && !addedSet[lineNo] {
 			continue
 		}
-		if !isRealCaseTestDefAt(lines, idx, spec) {
-			continue
-		}
 		checked++
-
-		// Step upward across at most maxProvenanceAttrLines attribute/decorator lines.
-		attrStart := idx
-		attrLimit := idx - maxProvenanceAttrLines
-		if attrLimit < 0 {
-			attrLimit = 0
+		nextLeadStart := len(lines)
+		if k+1 < len(leadStart) {
+			nextLeadStart = leadStart[k+1]
 		}
-		if spec.AttrRE != nil {
-			for attrStart > attrLimit && spec.AttrRE.MatchString(lines[attrStart-1]) {
-				attrStart--
-			}
-		}
-
-		// From the top of the attribute block, scan at most maxProvenanceLookbackLines
-		// contiguous comment/docstring lines (strictly O(1) bounded per test def).
-		commentStart := attrStart
-		commentLimit := attrStart - maxProvenanceLookbackLines
-		if commentLimit < 0 {
-			commentLimit = 0
-		}
-		for commentStart > commentLimit {
-			if addedSet != nil && !addedSet[commentStart] {
-				break
-			}
-			if !isCommentOrDocstringLineForSyntax(lines[commentStart-1], syntax, langName) {
-				break
-			}
-			commentStart--
-		}
-
-		var window strings.Builder
-		for j := commentStart; j < attrStart; j++ {
-			writeBoundedWindowLine(&window, lines[j])
-		}
-		for j := attrStart; j < idx; j++ {
-			writeBoundedWindowLine(&window, lines[j])
-		}
-		writeBoundedWindowLine(&window, lines[idx])
-		postLimit := idx + maxProvenancePostLines
-		if postLimit >= len(lines) {
-			postLimit = len(lines) - 1
-		}
-		for j := idx + 1; j <= postLimit; j++ {
-			if (addedSet != nil && !addedSet[j+1]) || !isCommentOrDocstringLineForSyntax(lines[j], syntax, langName) {
-				break
-			}
-			writeBoundedWindowLine(&window, lines[j])
-		}
-
-		if reason := checkProvenanceLineMissing(window.String()); reason != "" {
+		windowText := buildCodeTestProvenanceWindow(lines, leadStart[k], idx, nextLeadStart)
+		if reason := checkProvenanceLineMissing(windowText); reason != "" {
 			violations = append(violations, fmt.Sprintf("%s:%d (%s)", redactedFile, lineNo, reason))
 		}
 	}
@@ -2902,10 +2776,9 @@ func scanCodeTestsRealCaseProvenance(
 	untracked []porcelainPathEntry,
 ) (int, []string, []string, error) {
 	type codeTarget struct {
-		rel      string
-		gitPath  string
-		langName string
-		spec     RealCasesTestDefSpec
+		rel     string
+		gitPath string
+		adapter *testparsers.LanguageAdapter
 	}
 	resolveTarget := func(rel, gitPath string) (codeTarget, bool) {
 		adapter, ok := testparsers.AdapterForTestPath(rel)
@@ -2919,7 +2792,7 @@ func scanCodeTestsRealCaseProvenance(
 		if !hasSpec || spec.Status != prescreens.LanguageSupported {
 			return codeTarget{}, false
 		}
-		return codeTarget{rel: rel, gitPath: gitPath, langName: adapter.Name, spec: spec}, true
+		return codeTarget{rel: rel, gitPath: gitPath, adapter: adapter}, true
 	}
 
 	var targets []codeTarget
@@ -2958,7 +2831,7 @@ func scanCodeTestsRealCaseProvenance(
 			readErrs = append(readErrs, fmt.Sprintf("%s: %s", prescreens.RedactSecretsInText(t.rel), prescreens.RedactSecretsInText(readErr.Error())))
 			continue
 		}
-		n, v := scanCodeTestLinesForProvenance(t.rel, content, t.langName, t.spec, buildAddedLineSet(parsed.addedByFile[t.rel]))
+		n, v := scanCodeTestLinesForProvenance(t.rel, content, t.adapter, buildAddedLineSet(parsed.addedByFile[t.rel]))
 		checked += n
 		violations = append(violations, v...)
 	}
@@ -2980,7 +2853,7 @@ func scanCodeTestsRealCaseProvenance(
 			if !okRead {
 				continue
 			}
-			n, v := scanCodeTestLinesForProvenance(t.rel, content, t.langName, t.spec, nil)
+			n, v := scanCodeTestLinesForProvenance(t.rel, content, t.adapter, nil)
 			checked += n
 			violations = append(violations, v...)
 		}
@@ -3209,47 +3082,14 @@ func CheckRealCasesOnlyWithResolvedGit(
 	cfg *config.Config,
 	gitIn ResolvedGitInput,
 ) checks.CheckResult {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if cfg == nil {
-		return checks.CheckResult{
-			Name:   "real_cases_only",
-			Status: checks.StatusFail,
-			Detail: "config must not be nil",
+	return runGateWithResolvedGit(ctx, root, cfg, "real_cases_only", func(c *config.Config) *checks.CheckResult {
+		if c.Mode != config.ModeProject || !c.Bar.RealCasesOnly {
+			return &checks.CheckResult{Name: "real_cases_only", Status: checks.StatusPass, Detail: "bar.real_cases_only is disabled"}
 		}
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{
-			Name:   "real_cases_only",
-			Status: checks.StatusFail,
-			Detail: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-	if cfg.Mode != config.ModeProject || !cfg.Bar.RealCasesOnly {
-		return checks.CheckResult{
-			Name:   "real_cases_only",
-			Status: checks.StatusPass,
-			Detail: "bar.real_cases_only is disabled",
-		}
-	}
-	resolvedRoot, err := ResolveRepoRoot(root)
-	if err != nil {
-		return checks.CheckResult{
-			Name:   "real_cases_only",
-			Status: checks.StatusFail,
-			Detail: prescreens.RedactSecretsInText(err.Error()),
-		}
-	}
-	gitCache, err := newGitContextCacheFromResolvedGit(ctx, resolvedRoot, cfg, gitIn)
-	if err != nil {
-		return checks.CheckResult{
-			Name:   "real_cases_only",
-			Status: checks.StatusFail,
-			Detail: prescreens.RedactSecretsInText(err.Error()),
-		}
-	}
-	return checkRealCasesOnlyWithCache(ctx, resolvedRoot, cfg, gitCache)
+		return nil
+	}, gitIn, func(c context.Context, resolvedRoot string, gitCache *gitContextCache) checks.CheckResult {
+		return checkRealCasesOnlyWithCache(c, resolvedRoot, cfg, gitCache)
+	})
 }
 
 // --- GATE-11: nits_hygiene ---

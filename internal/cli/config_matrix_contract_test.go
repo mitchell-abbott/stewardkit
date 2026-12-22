@@ -380,7 +380,7 @@ func TestConfigMatrixStandardProfileAbsentTestsDocSkipsFiguresWarn(t *testing.T)
 	}
 
 	// 2. If docs/tests.md DOES exist under parity-off standard profile, figures are still scanned and caught
-	writeFixtureFile(t, stdRepo, "docs/tests.md", "# Tests\n\n### tests/test_app.py\n- `test_app`: expects 42\n")
+	writeFixtureFile(t, stdRepo, "docs/tests.md", "# Tests\n\n### tests/test_app.py\n- `test_app`: total is $42.50\n")
 	barPresent, err := checkbar.RunCheckBar(ctx, stdRepo, checkbar.Options{HomeDir: home})
 	if err != nil {
 		t.Fatalf("RunCheckBar(present) failed: %v", err)

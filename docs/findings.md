@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/wave2a-python-prescreens-purge` | Dec 21, 2026, 11:57 PM CST | Completed (Dec 22, 2026, 12:38 AM CST) | Wave 2A complete (net -6,075 lines): purged D-A1..D-A5 false-path bloat across internal/testparsers and internal/prescreens with zero new dependencies, unified Python doc-reader scanning under DocReaderModeLexer, and verified O(N) bounds across all scanners. Round 3 frozen quad review clean (0/0/0/0). |
+| `refactor/wave2b-checkbar-findings-nits-purge` | Dec 22, 2026, 10:13 AM CST | Completed (Dec 22, 2026, 11:25 AM CST) | Wave 2B (Lane C purge + Wasm parser roadmap) cleared Round 3 frozen quad re-review (0 Code, 0/0/0/0 Security, 0/0/0/0 Performance, 0 Refactoring) and distinct final independent triage (0 kept findings). |
 
 ## Active Branch Steps & Kept Findings
 
@@ -30,6 +30,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `refactor/wave2b-checkbar-findings-nits-purge` | Dec 22, 2026, 10:13 AM CST | Dec 22, 2026, 11:25 AM CST | — | Wave 2B (Lane C purge + Wasm parser roadmap) cleared Round 3 frozen quad re-review (0 Code, 0/0/0/0 Security, 0/0/0/0 Performance, 0 Refactoring) and distinct final independent triage (0 kept findings). |
 | `refactor/wave2a-python-prescreens-purge` | Dec 21, 2026, 11:57 PM CST | Dec 22, 2026, 12:38 AM CST | — | Wave 2A complete (net -6,075 lines): purged D-A1..D-A5 false-path bloat across internal/testparsers and internal/prescreens with zero new dependencies, unified Python doc-reader scanning under DocReaderModeLexer, and verified O(N) bounds across all scanners. Round 3 frozen quad review clean (0/0/0/0). |
 | `refactor/wave1b-skills-validate-purge` | Dec 21, 2026, 10:37 PM CST | Dec 21, 2026, 11:05 PM CST | — | Wave 1B complete (net -5,027 lines): purged Category A1-A4 false-path bloat from internal/skills/validate.go, deleted redundant promotion frontmatter re-parser, and consolidated all internal/skills YAML parsers onto go.yaml.in/yaml/v4 (zero alias expansion, zero new deps). Round 3 frozen quad review clean (0/0/0/0). |
 | `refactor/wave1a-hooks-and-existing-deps` | Dec 21, 2026, 9:34 PM CST | Dec 21, 2026, 9:57 PM CST | — | Wave 1A Round 3 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Triage 0 kept/0 follow-ups/0 nits); deleted ~2,900 net lines across guard.go Category A1-A7 and consolidated helm.go/bats.go/go_lang.go/checkbar.go onto existing yaml/v4, LangBats, and go/parser. |
