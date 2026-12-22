@@ -4353,6 +4353,34 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			t.Errorf("C6(d) took %s > %v", elapsed, guardLinearBudget)
 		}
 
+		// Simulated Windows Bash HOME override with non-empty ambient USERPROFILE (Git Bash expands ~ via HOME).
+		winHomeOverrideOpts := GuardOptions{
+			Event:    GuardEventPreToolUse,
+			Platform: "windows",
+			Config:   winCfg,
+			HomeDir:  `C:\Users\outside`,
+			Env: map[string]string{
+				"USERPROFILE": `C:\Users\outside`,
+				"HOME":        `C:\Users\outside`,
+			},
+		}
+		if decWinHome, err := EvaluateGuard(ctx, "C:/repo", mustJSON(t, GuardInput{
+			Cwd:       "C:/outside",
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": "HOME=C:/repo stewardkit sweep-prep --out ~/.git/hooks/pre-push"},
+		}), winHomeOverrideOpts); err != nil || decWinHome.Decision != GuardDecisionDeny || decWinHome.Rule != "git_hook_bypass" {
+			t.Errorf("Windows Bash HOME override with non-empty USERPROFILE = (%+v, %v), want deny/git_hook_bypass", decWinHome, err)
+		}
+		if decWinHuge, err := EvaluateGuard(ctx, "C:/repo", mustJSON(t, GuardInput{
+			Cwd:       "C:/repo",
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": manyTildeAdd.String()},
+		}), winHomeOverrideOpts); err != nil || decWinHuge.Decision != GuardDecisionDeny || decWinHuge.Rule != "shell_parse_limit" {
+			t.Errorf("Windows Bash huge HOME override + git add ~/0..59 = (%+v, %v), want deny/shell_parse_limit", decWinHuge, err)
+		}
+
 		// C7: Thousands of non-path prefix env vars on --test-cmd with 200+ inner git add commands + HOME=<repo>.
 		var c7Cmd strings.Builder
 		for i := 0; i < 2000; i++ {

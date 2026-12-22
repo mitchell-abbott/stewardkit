@@ -4511,12 +4511,13 @@ func resolveCommandTildeHomes(opts GuardOptions, observed map[string][]string) [
 		primary, secondary = "USERPROFILE", "HOME"
 	}
 	homes, primaryMayEmpty := resolveEnvKeyCandidates(primary, opts, observed)
-	if len(homes) == 0 || primaryMayEmpty {
+	needFallback := len(homes) == 0 || primaryMayEmpty
+	if needFallback || len(observed[secondary]) > 0 {
 		secHomes, secMayEmpty := resolveEnvKeyCandidates(secondary, opts, observed)
 		for _, h := range secHomes {
 			homes = appendUniqueNonEmpty(homes, h)
 		}
-		if len(secHomes) == 0 || secMayEmpty {
+		if needFallback && (len(secHomes) == 0 || secMayEmpty) {
 			homes = appendUniqueNonEmpty(homes, opts.HomeDir)
 		}
 	}

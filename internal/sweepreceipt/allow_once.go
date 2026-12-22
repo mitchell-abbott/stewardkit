@@ -419,6 +419,12 @@ func acquireAllowOnceLock(
 			}, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
+			if info, lerr := sweepsRoot.Lstat(allowOnceLockFileName); lerr == nil && (fsutil.IsInfoSymlinkOrJunction(info) || !info.Mode().IsRegular()) {
+				return nil, newReceiptError(
+					"refusing non-regular or symlinked allow-once lock at %s",
+					prescreens.RedactSecretsInText(lockFullPath),
+				)
+			}
 			return nil, wrapReceiptError(
 				err,
 				"unable to acquire allow-once lock %s: %s",
