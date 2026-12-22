@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -346,6 +347,9 @@ func (c *gitContextCache) loadStagedIndexEntries(gctx *gitCheckContext, gitPaths
 	if len(missingPaths) == 0 {
 		return nil
 	}
+	if err := requireNonEmptyGitToplevel(gctx.gitToplevel); err != nil {
+		return err
+	}
 	sort.Strings(missingPaths)
 
 	baseArgs := []string{
@@ -385,6 +389,9 @@ func (c *gitContextCache) listStagedPrefixEntries(gctx *gitCheckContext, gitPref
 	if c.stagedIndexOIDs == nil {
 		c.stagedIndexOIDs = make(map[string]stagedIndexEntry)
 	}
+	if err := requireNonEmptyGitToplevel(gctx.gitToplevel); err != nil {
+		return nil, err
+	}
 	pathspec := gitutil.FormatSubpathScope(gitPrefix, gctx.caseInsensitive)
 	lsRes, lsErr := gitutil.RunGit(
 		c.ctx,
@@ -419,6 +426,9 @@ func readGitBlobsBatch(
 	}
 	if maxBytes <= 0 {
 		return nil, &CheckBarError{Msg: fmt.Sprintf("invalid maxBytes %d", maxBytes)}
+	}
+	if err := requireNonEmptyGitToplevel(gitToplevel); err != nil {
+		return nil, err
 	}
 	out := make(map[string]cachedGitBlob, len(oids))
 	err := gitutil.StreamBlobsBatch(ctx, gitToplevel, oids, gitutil.BatchBlobOptions{
@@ -567,6 +577,13 @@ func (c *gitContextCache) readStagedBlobs(
 
 // --- P2: Path-scoped diff caching & ResolvedGitInput bridge ---
 
+func requireNonEmptyGitToplevel(gitToplevel string) error {
+	if strings.TrimSpace(gitToplevel) == "" {
+		return &CheckBarError{Msg: "resolved git toplevel must not be empty"}
+	}
+	return nil
+}
+
 func (c *gitContextCache) ensurePorcelain(gctx *gitCheckContext) error {
 	if c.porcelainReady {
 		return gctx.porcelainErr
@@ -578,8 +595,7 @@ func (c *gitContextCache) ensurePorcelain(gctx *gitCheckContext) error {
 	if c.fromResolvedGit && !c.hasWorktreeChanges {
 		return nil
 	}
-	if strings.TrimSpace(gctx.gitToplevel) == "" {
-		err := &CheckBarError{Msg: "resolved git toplevel must not be empty"}
+	if err := requireNonEmptyGitToplevel(gctx.gitToplevel); err != nil {
 		gctx.porcelainErr = err
 		return err
 	}
@@ -598,12 +614,13 @@ func (c *gitContextCache) collectGateCandidatePaths(gctx *gitCheckContext) ([]st
 	}
 	seen := make(map[string]bool)
 	addRel := func(rel string) {
-		if rel != "" && rel != "." && !seen[rel] {
+		if rel != "" && rel != "." {
 			seen[rel] = true
 		}
 	}
 
-	if c.stagedOnly {
+	switch {
+	case c.stagedOnly:
 		stagedNS, err := c.stagedDiffNameStatusZ(gctx)
 		if err != nil {
 			return nil, err
@@ -611,44 +628,28 @@ func (c *gitContextCache) collectGateCandidatePaths(gctx *gitCheckContext) ([]st
 		for _, rel := range parseDiffChangedPathsZ(stagedNS, gctx.repoSubpath, gctx.caseInsensitive) {
 			addRel(rel)
 		}
-	} else {
-		if c.fromResolvedGit {
-			for _, rel := range c.resolvedCommittedPaths {
+	case c.fromResolvedGit:
+		if err := walkResolvedGitChangedPaths(c, gctx, true, addRel); err != nil {
+			return nil, err
+		}
+	default:
+		if gctx.headSHA != "" && gctx.diffBase != "" {
+			committedNS, err := c.committedDiffNameStatusZ(gctx)
+			if err != nil {
+				return nil, err
+			}
+			for _, rel := range parseDiffChangedPathsZ(committedNS, gctx.repoSubpath, gctx.caseInsensitive) {
 				addRel(rel)
 			}
-			if c.hasWorktreeChanges {
-				if c.resolvedWorktreePaths != nil {
-					for _, rel := range c.resolvedWorktreePaths {
-						addRel(rel)
-					}
-				} else {
-					if err := c.ensurePorcelain(gctx); err != nil {
-						return nil, err
-					}
-					for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
-						addRel(rel)
-					}
-				}
+		}
+		if err := c.ensurePorcelain(gctx); err != nil {
+			return nil, &CheckBarError{
+				Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(err, gctx.porcelainRes.Stderr)),
+				Err: err,
 			}
-		} else {
-			if gctx.headSHA != "" && gctx.diffBase != "" {
-				committedNS, err := c.committedDiffNameStatusZ(gctx)
-				if err != nil {
-					return nil, err
-				}
-				for _, rel := range parseDiffChangedPathsZ(committedNS, gctx.repoSubpath, gctx.caseInsensitive) {
-					addRel(rel)
-				}
-			}
-			if err := c.ensurePorcelain(gctx); err != nil {
-				return nil, &CheckBarError{
-					Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(err, gctx.porcelainRes.Stderr)),
-					Err: err,
-				}
-			}
-			for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
-				addRel(rel)
-			}
+		}
+		for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
+			addRel(rel)
 		}
 	}
 
@@ -658,6 +659,39 @@ func (c *gitContextCache) collectGateCandidatePaths(gctx *gitCheckContext) ([]st
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+func filterGateTargetGitPaths(candidates []string, repoSubpath string, matchRel func(string) bool) []string {
+	var targetGitPaths []string
+	seenGitPath := make(map[string]bool)
+	for _, rel := range candidates {
+		if matchRel != nil && !matchRel(rel) {
+			continue
+		}
+		gitPath := joinRepoSubpathPosix(repoSubpath, rel)
+		if !seenGitPath[gitPath] {
+			seenGitPath[gitPath] = true
+			targetGitPaths = append(targetGitPaths, gitPath)
+		}
+	}
+	sort.Strings(targetGitPaths)
+	return targetGitPaths
+}
+
+func buildGateDiffBaseArgs(stagedOnly bool, gctx *gitCheckContext) []string {
+	baseArgs := []string{
+		"-c", "core.quotepath=false",
+		"diff", "--no-ext-diff", "--no-textconv", "--no-color",
+		"--unified=0", "--src-prefix=a/", "--dst-prefix=b/",
+	}
+	if stagedOnly || gctx.headSHA == "" {
+		baseArgs = append(baseArgs, "--cached")
+	} else if gctx.diffBase != "" {
+		baseArgs = append(baseArgs, gctx.diffBase)
+	} else {
+		baseArgs = append(baseArgs, gctx.headSHA)
+	}
+	return append(baseArgs, "--")
 }
 
 // gateParsedDiffForCandidates returns parsed added lines for candidate paths
@@ -693,54 +727,20 @@ func (c *gitContextCache) gateParsedDiffForCandidates(
 	if err != nil {
 		return parsedUnifiedDiff{}, err
 	}
-	var targetGitPaths []string
-	seenGitPath := make(map[string]bool)
-	for _, rel := range candidates {
-		if matchRel != nil && !matchRel(rel) {
-			continue
-		}
-		gitPath := joinRepoSubpathPosix(gctx.repoSubpath, rel)
-		if !seenGitPath[gitPath] {
-			seenGitPath[gitPath] = true
-			targetGitPaths = append(targetGitPaths, gitPath)
-		}
-	}
+	targetGitPaths := filterGateTargetGitPaths(candidates, gctx.repoSubpath, matchRel)
 	if len(targetGitPaths) == 0 {
 		empty := newParsedUnifiedDiff()
-		if cacheKey != "" {
-			if c.scopedDiffCache == nil {
-				c.scopedDiffCache = make(map[string]parsedUnifiedDiff)
-			}
-			c.scopedDiffCache[cacheKey] = empty
-		}
+		c.storeScopedDiffCache(cacheKey, empty)
 		return empty, nil
 	}
-	sort.Strings(targetGitPaths)
-
-	baseArgs := []string{
-		"-c", "core.quotepath=false",
-		"diff",
-		"--no-ext-diff",
-		"--no-textconv",
-		"--no-color",
-		"--unified=0",
-		"--src-prefix=a/",
-		"--dst-prefix=b/",
+	if err := requireNonEmptyGitToplevel(gctx.gitToplevel); err != nil {
+		return parsedUnifiedDiff{}, err
 	}
-	if c.stagedOnly || gctx.headSHA == "" {
-		baseArgs = append(baseArgs, "--cached")
-	} else if gctx.diffBase != "" {
-		baseArgs = append(baseArgs, gctx.diffBase)
-	} else {
-		baseArgs = append(baseArgs, gctx.headSHA)
-	}
-	baseArgs = append(baseArgs, "--")
 
+	baseArgs := buildGateDiffBaseArgs(c.stagedOnly, gctx)
 	out := newParsedUnifiedDiff()
 	for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseArgs, targetGitPaths, gctx.caseInsensitive, gitCmdBudgetBytes()) {
-		args := make([]string, 0, len(baseArgs)+len(batch))
-		args = append(args, baseArgs...)
-		args = append(args, batch...)
+		args := append(append(make([]string, 0, len(baseArgs)+len(batch)), baseArgs...), batch...)
 		diffRes, diffErr := gitutil.RunGit(c.ctx, gctx.gitToplevel, args...)
 		if diffErr != nil {
 			return parsedUnifiedDiff{}, &CheckBarError{
@@ -751,26 +751,26 @@ func (c *gitContextCache) gateParsedDiffForCandidates(
 		appendWalkedDiffToParsed(&out, diffRes.Stdout, gctx.repoSubpath, gctx.caseInsensitive)
 	}
 	sort.Strings(out.files)
-
-	if cacheKey != "" {
-		if c.scopedDiffCache == nil {
-			c.scopedDiffCache = make(map[string]parsedUnifiedDiff)
-		}
-		c.scopedDiffCache[cacheKey] = out
-	}
+	c.storeScopedDiffCache(cacheKey, out)
 	return out, nil
 }
 
-func newGitContextCacheFromResolvedGit(
-	ctx context.Context,
-	resolvedRoot string,
-	cfg *config.Config,
-	gitIn ResolvedGitInput,
-) (*gitContextCache, error) {
+func (c *gitContextCache) storeScopedDiffCache(cacheKey string, val parsedUnifiedDiff) {
+	if cacheKey == "" {
+		return
+	}
+	if c.scopedDiffCache == nil {
+		c.scopedDiffCache = make(map[string]parsedUnifiedDiff)
+	}
+	c.scopedDiffCache[cacheKey] = val
+}
+
+func newGitContextCacheFromResolvedGit(ctx context.Context, resolvedRoot string, cfg *config.Config, gitIn ResolvedGitInput) (*gitContextCache, error) {
 	resolvedTop := ""
 	if strings.TrimSpace(gitIn.GitToplevel) == "" {
 		hasResolvedRefs := gitIn.HeadSHA != "" || gitIn.DiffBase != "" ||
-			len(gitIn.CommittedChangedPaths) > 0 || gitIn.WorktreeChangedPaths != nil || gitIn.DiffText != ""
+			len(gitIn.CommittedChangedPaths) > 0 || gitIn.WorktreeChangedPaths != nil ||
+			gitIn.DiffText != "" || gitIn.HasWorktreeChanges
 		if !hasResolvedRefs {
 			return &gitContextCache{
 				ctx:             ctx,
@@ -807,14 +807,7 @@ func newGitContextCacheFromResolvedGit(
 		}
 	}
 
-	scope := "."
-	if gitIn.RepoSubpath != "" {
-		if gitIn.CaseInsensitive {
-			scope = ":(icase,literal)" + gitIn.RepoSubpath
-		} else {
-			scope = ":(literal)" + gitIn.RepoSubpath
-		}
-	}
+	scope := gitutil.FormatSubpathScope(gitIn.RepoSubpath, gitIn.CaseInsensitive)
 	effectiveBase := gitIn.EffectiveBase
 	if effectiveBase == "" {
 		effectiveBase = gitIn.DiffBase
@@ -1151,17 +1144,8 @@ func scanProseLineWithPatterns(
 			}
 			if occupiedMask == nil {
 				occupiedMask = make([]bool, len(prose))
-			} else {
-				overlaps := false
-				for p := start; p < end; p++ {
-					if occupiedMask[p] {
-						overlaps = true
-						break
-					}
-				}
-				if overlaps {
-					continue
-				}
+			} else if slices.Contains(occupiedMask[start:end], true) {
+				continue
 			}
 			for p := start; p < end; p++ {
 				occupiedMask[p] = true
@@ -2374,13 +2358,18 @@ func scanDocsTestsLinesForProvenance(rel, content string, addedSet map[int]bool)
 }
 
 func lastTestNameLeaf(name string) string {
-	leaf := name
-	for _, sep := range []string{" :: ", "::", " > ", "."} {
+	leaf := strings.TrimSpace(name)
+	for _, sep := range []string{" :: ", "::", " > "} {
 		if idx := strings.LastIndex(leaf, sep); idx >= 0 && idx+len(sep) < len(leaf) {
-			leaf = leaf[idx+len(sep):]
+			leaf = strings.TrimSpace(leaf[idx+len(sep):])
 		}
 	}
-	return strings.TrimSpace(leaf)
+	if !strings.ContainsAny(leaf, " \t") {
+		if idx := strings.LastIndex(leaf, "."); idx >= 0 && idx+1 < len(leaf) {
+			leaf = strings.TrimSpace(leaf[idx+1:])
+		}
+	}
+	return leaf
 }
 
 func isLeadingCommentLine(rawLine string) bool {
@@ -2396,10 +2385,180 @@ func isLeadingCommentLine(rawLine string) bool {
 		strings.HasPrefix(trimmed, "<!--")
 }
 
+func isLeadingCommentOrAttrLine(rawLine string) bool {
+	if isLeadingCommentLine(rawLine) {
+		return true
+	}
+	trimmed := strings.TrimSpace(rawLine)
+	if trimmed == "" {
+		return false
+	}
+	return strings.HasPrefix(trimmed, "@") ||
+		strings.HasPrefix(trimmed, "#[") ||
+		strings.HasPrefix(trimmed, "[") ||
+		strings.HasPrefix(trimmed, "<")
+}
+
+func isImportOrPackageLine(trimmed string) bool {
+	for _, kw := range []string{"import", "use", "package", "from"} {
+		if !strings.HasPrefix(trimmed, kw) {
+			continue
+		}
+		if len(trimmed) == len(kw) {
+			return true
+		}
+		switch trimmed[len(kw)] {
+		case ' ', '\t', '(', '{', '"', '\'', '`':
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isMinimalQuoteEscape(b byte) bool {
+	return b == '"' || b == '\'' || b == '\\'
+}
+
+func quoteBitMask(q byte) uint8 {
+	switch q {
+	case '"':
+		return 1
+	case '\'':
+		return 2
+	case '`':
+		return 4
+	default:
+		return 0
+	}
+}
+
+func addTestIndexLine(idx map[string][]int, key string, lineIdx int) {
+	if key == "" {
+		return
+	}
+	pos := idx[key]
+	if len(pos) > 0 && pos[len(pos)-1] == lineIdx {
+		return
+	}
+	idx[key] = append(pos, lineIdx)
+}
+
+func scanQuotedLiteral(line string, start int) (string, int, bool) {
+	q := line[start]
+	var sb strings.Builder
+	hasEsc := false
+	for j := start + 1; j < len(line); j++ {
+		ch := line[j]
+		if ch == '\\' && j+1 < len(line) && isMinimalQuoteEscape(line[j+1]) {
+			if !hasEsc {
+				sb.WriteString(line[start+1 : j])
+				hasEsc = true
+			}
+			sb.WriteByte(line[j+1])
+			j++
+			continue
+		}
+		if ch == q {
+			if hasEsc {
+				return sb.String(), j + 1, true
+			}
+			return line[start+1 : j], j + 1, true
+		}
+		if hasEsc {
+			sb.WriteByte(ch)
+		}
+	}
+	return "", start + 1, false
+}
+
+func indexTestSourceLine(idx map[string][]int, lineIdx int, line string) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || isLeadingCommentLine(line) || isImportOrPackageLine(trimmed) {
+		return
+	}
+	helmRest := trimmed
+	if rest, ok := strings.CutPrefix(helmRest, "-"); ok && (len(rest) == 0 || rest[0] == ' ' || rest[0] == '\t') {
+		helmRest = strings.TrimSpace(rest)
+	}
+	if val, ok := strings.CutPrefix(helmRest, "it:"); ok {
+		addTestIndexLine(idx, strings.TrimSpace(val), lineIdx)
+	}
+
+	var unclosedMask uint8
+	for i := 0; i < len(line); {
+		ch := line[i]
+		if mask := quoteBitMask(ch); mask != 0 {
+			if unclosedMask&mask != 0 {
+				i++
+				continue
+			}
+			lit, next, ok := scanQuotedLiteral(line, i)
+			if ok {
+				addTestIndexLine(idx, lit, lineIdx)
+			} else {
+				unclosedMask |= mask
+			}
+			i = next
+			continue
+		}
+		if !isASCIIIdentByte(ch) {
+			i++
+			continue
+		}
+		j := i + 1
+		hasHyphen := false
+		for j < len(line) {
+			if isASCIIIdentByte(line[j]) {
+				j++
+				continue
+			}
+			if line[j] == '-' && j+1 < len(line) && isASCIIIdentByte(line[j+1]) {
+				hasHyphen = true
+				j++
+				continue
+			}
+			break
+		}
+		tok := line[i:j]
+		addTestIndexLine(idx, tok, lineIdx)
+		if hasHyphen {
+			for _, part := range strings.Split(tok, "-") {
+				addTestIndexLine(idx, part, lineIdx)
+			}
+		}
+		i = j
+	}
+}
+
+func indexTestSourceLines(lines []string) map[string][]int {
+	idx := make(map[string][]int, len(lines))
+	for i, line := range lines {
+		indexTestSourceLine(idx, i, line)
+	}
+	return idx
+}
+
+func findFirstLineAtOrAfter(idx map[string][]int, key string, cursor int) int {
+	positions := idx[key]
+	if len(positions) == 0 {
+		return -1
+	}
+	pos := sort.SearchInts(positions, cursor)
+	if pos >= len(positions) {
+		return -1
+	}
+	return positions[pos]
+}
+
 func locateDiscoveredTestLines(lines []string, discovered []string) []int {
 	if len(lines) == 0 || len(discovered) == 0 {
 		return nil
 	}
+	idx := indexTestSourceLines(lines)
 	var defLines []int
 	cursor := 0
 	for _, fullName := range discovered {
@@ -2407,18 +2566,77 @@ func locateDiscoveredTestLines(lines []string, discovered []string) []int {
 		if leaf == "" {
 			continue
 		}
-		for i := cursor; i < len(lines); i++ {
-			if isLeadingCommentLine(lines[i]) {
-				continue
-			}
-			if strings.Contains(lines[i], leaf) || (leaf != fullName && strings.Contains(lines[i], fullName)) {
-				defLines = append(defLines, i)
-				cursor = i + 1
-				break
+		matchIdx := findFirstLineAtOrAfter(idx, fullName, cursor)
+		if matchIdx < 0 && leaf != fullName {
+			matchIdx = findFirstLineAtOrAfter(idx, leaf, cursor)
+		}
+		if matchIdx < 0 {
+			continue
+		}
+		if len(defLines) == 0 || defLines[len(defLines)-1] != matchIdx {
+			defLines = append(defLines, matchIdx)
+		}
+		cursor = matchIdx
+	}
+	return defLines
+}
+
+func lineSelfClosesBraces(rawLine string) bool {
+	depth := 0
+	sawOpen := false
+	for i := 0; i < len(rawLine); i++ {
+		switch rawLine[i] {
+		case '{':
+			depth++
+			sawOpen = true
+		case '}':
+			if depth > 0 {
+				depth--
 			}
 		}
 	}
-	return defLines
+	return sawOpen && depth == 0
+}
+
+func computeTestLeadStarts(lines []string, defLines []int) []int {
+	leadStart := make([]int, len(defLines))
+	for k, idx := range defLines {
+		floor := max(0, idx-maxProvenanceBeforeLines)
+		if k > 0 && floor <= defLines[k-1] {
+			floor = defLines[k-1] + 1
+		}
+		start := idx
+		for j := idx - 1; j >= floor; j-- {
+			if !isLeadingCommentOrAttrLine(lines[j]) {
+				break
+			}
+			start = j
+		}
+		leadStart[k] = start
+	}
+	return leadStart
+}
+
+func buildCodeTestProvenanceWindow(lines []string, leadStart, idx, nextLeadStart int) string {
+	var window strings.Builder
+	for j := leadStart; j <= idx; j++ {
+		writeBoundedWindowLine(&window, lines[j])
+	}
+	if lineSelfClosesBraces(lines[idx]) {
+		return window.String()
+	}
+	forwardEnd := min(nextLeadStart-1, idx+maxProvenanceAfterLines)
+	for j := idx + 1; j <= forwardEnd; j++ {
+		trimmed := strings.TrimSpace(lines[j])
+		if trimmed == "" || strings.HasPrefix(trimmed, "}") {
+			break
+		}
+		writeBoundedWindowLine(&window, lines[j])
+		if strings.HasSuffix(trimmed, "}") {
+			break
+		}
+	}
+	return window.String()
 }
 
 func scanCodeTestLinesForProvenance(rel, content string, adapter *testparsers.LanguageAdapter, addedSet map[int]bool) (int, []string) {
@@ -2431,31 +2649,25 @@ func scanCodeTestLinesForProvenance(rel, content string, adapter *testparsers.La
 	}
 	lines := splitMarkdownLines(content)
 	defLines := locateDiscoveredTestLines(lines, disc.LiteralTests)
+	leadStart := computeTestLeadStarts(lines, defLines)
 	redactedFile := prescreens.RedactSecretsInText(rel)
 	checked := 0
 	var violations []string
-	prevDefIdx := -1
 
-	for _, idx := range defLines {
+	for k, idx := range defLines {
 		lineNo := idx + 1
 		if addedSet != nil && !addedSet[lineNo] {
-			prevDefIdx = idx
 			continue
 		}
 		checked++
-		winStart := max(0, idx-maxProvenanceBeforeLines)
-		if prevDefIdx >= 0 && winStart <= prevDefIdx {
-			winStart = prevDefIdx + 1
+		nextLeadStart := len(lines)
+		if k+1 < len(leadStart) {
+			nextLeadStart = leadStart[k+1]
 		}
-		winEnd := min(len(lines)-1, idx+maxProvenanceAfterLines)
-		var window strings.Builder
-		for j := winStart; j <= winEnd; j++ {
-			writeBoundedWindowLine(&window, lines[j])
-		}
-		if reason := checkProvenanceLineMissing(window.String()); reason != "" {
+		windowText := buildCodeTestProvenanceWindow(lines, leadStart[k], idx, nextLeadStart)
+		if reason := checkProvenanceLineMissing(windowText); reason != "" {
 			violations = append(violations, fmt.Sprintf("%s:%d (%s)", redactedFile, lineNo, reason))
 		}
-		prevDefIdx = idx
 	}
 	return checked, violations
 }

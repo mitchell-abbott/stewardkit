@@ -1980,6 +1980,65 @@ repo_dir = ".stewardkit/specialists"
 			t.Errorf("case-folded staged symlink = %+v, want ErrSymlinkOrJunction", symRes)
 		}
 	})
+
+	// 4. W2B-R1-4: case-insensitive loadBaseSpecialistBlobs walks only the target
+	// directory path via ls-tree -d (never unscoped whole-repo ls-tree -r), returning
+	// empty map when absent and accurately resolving case-mismatched monorepo subpaths.
+	t.Run("W2B_R1_4_LoadBaseSpecialistBlobsCaseFoldScoped", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		tmp := t.TempDir()
+
+		// (a) Absent base specialist dir in a repo with unrelated trees returns empty map without error.
+		absentRepo := filepath.Join(tmp, "absent")
+		initGitRepoTest(t, absentRepo, "main")
+		runGitTest(t, absentRepo, "config", "core.ignorecase", "true")
+		writeFileTest(t, absentRepo, "unrelated/deep/file.txt", "hello\n")
+		writeFileTest(t, absentRepo, "README.md", "# Demo\n")
+		runGitTest(t, absentRepo, "add", ".")
+		runGitTest(t, absentRepo, "commit", "-m", "init without specialists")
+		absentBase := strings.TrimSpace(runGitTest(t, absentRepo, "rev-parse", "HEAD"))
+
+		leafOID, found, foldErr := resolveCaseFoldTreeOID(ctx, absentRepo, "main", absentBase, ".stewardkit/specialists")
+		if foldErr != nil || found || leafOID != "" {
+			t.Fatalf("resolveCaseFoldTreeOID(absent) = (%q, %v, %v), want (\"\", false, nil)", leafOID, found, foldErr)
+		}
+		emptyBlobs, err := loadBaseSpecialistBlobs(
+			ctx, absentRepo, "main", absentBase, "", ".stewardkit/specialists",
+			[]string{".stewardkit", "specialists"}, true,
+		)
+		if err != nil {
+			t.Fatalf("loadBaseSpecialistBlobs(absent) unexpected error: %v", err)
+		}
+		if len(emptyBlobs) != 0 {
+			t.Errorf("loadBaseSpecialistBlobs(absent) = %+v, want empty map", emptyBlobs)
+		}
+
+		// (b) Case-mismatched monorepo subpath AND specialist repo_dir (SubDir/.StewardKit/Specialists)
+		// resolves base specialist blobs accurately via resolveCaseFoldTreeOID.
+		monoRepo := filepath.Join(tmp, "mono_casefold")
+		initGitRepoTest(t, monoRepo, "main")
+		runGitTest(t, monoRepo, "config", "core.ignorecase", "true")
+		writeFileTest(t, monoRepo, "SubDir/.StewardKit/Specialists/backend/SKILL.md", "# Backend\n")
+		writeFileTest(t, monoRepo, "OtherDir/.StewardKit/Specialists/other/SKILL.md", "# Other\n")
+		runGitTest(t, monoRepo, "add", ".")
+		runGitTest(t, monoRepo, "commit", "-m", "init mixed-case monorepo specialists")
+		monoBase := strings.TrimSpace(runGitTest(t, monoRepo, "rev-parse", "HEAD"))
+
+		matchedBlobs, err := loadBaseSpecialistBlobs(
+			ctx, monoRepo, "main", monoBase, "subdir", ".stewardkit/specialists",
+			[]string{".stewardkit", "specialists"}, true,
+		)
+		if err != nil {
+			t.Fatalf("loadBaseSpecialistBlobs(mono casefold) unexpected error: %v", err)
+		}
+		if len(matchedBlobs) != 1 {
+			t.Fatalf("loadBaseSpecialistBlobs(mono casefold) len = %d (%+v), want 1", len(matchedBlobs), matchedBlobs)
+		}
+		if _, ok := matchedBlobs[".stewardkit/specialists/backend/skill.md"]; !ok {
+			t.Errorf("expected key .stewardkit/specialists/backend/skill.md in %+v", matchedBlobs)
+		}
+	})
 }
 
 func TestCheckBarFigureViolationsBounded(t *testing.T) {
@@ -6554,6 +6613,198 @@ exempt_review_files = ["docs/nits"]
 		mbEnt := multiBatchDst["submod/dir"]
 		if !mbEnt.exists || !mbEnt.nonReg || mbEnt.isLink || mbEnt.mode != "160000" {
 			t.Errorf("multi-batch 160000 then 100644 entry = %+v, want exists=true, nonReg=true, isLink=false, mode=160000", mbEnt)
+		}
+	})
+
+	t.Run("W2B_R1_1_IndexedProvenanceLinearAndNoTheft", func(t *testing.T) {
+		t.Parallel()
+		findAdapter := func(name string) *testparsers.LanguageAdapter {
+			t.Helper()
+			for i := range testparsers.AllLanguageAdapters {
+				if testparsers.AllLanguageAdapters[i].Name == name {
+					return &testparsers.AllLanguageAdapters[i]
+				}
+			}
+			t.Fatalf("missing canonical language adapter %q", name)
+			return nil
+		}
+
+		// (a) Linear-time budget for 2,100+ Bats escaped-quote tests & Helm alias-expanded titles.
+		batsAdapter := findAdapter("Bats")
+		var batsSrc strings.Builder
+		const stressN = 2100
+		for i := 0; i < stressN; i++ {
+			fmt.Fprintf(&batsSrc, "@test \"handles \\\"quoted\\\" case %d\" {\n  true\n}\n", i)
+		}
+		batsStart := time.Now()
+		batsChecked, batsViols := scanCodeTestLinesForProvenance("tests/stress.bats", batsSrc.String(), batsAdapter, nil)
+		if elapsed := time.Since(batsStart); elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Errorf("2,100 Bats escaped-quote tests took %v (want <= %v)", elapsed, testutil.LinearBudget(2*time.Second))
+		}
+		if batsChecked != stressN || len(batsViols) != stressN {
+			t.Errorf("Bats escaped-quote scan = (checked=%d, viols=%d), want (%d, %d)", batsChecked, len(batsViols), stressN, stressN)
+		}
+
+		helmAdapter := findAdapter("Helm")
+		var helmSrc strings.Builder
+		helmSrc.WriteString("suite: alias stress\ntemplates:\n  - templates/deploy.yaml\nanchors:\n  title: &alias_title \"alias expanded title\"\ntests:\n")
+		for i := 0; i < stressN; i++ {
+			helmSrc.WriteString("  - it: *alias_title\n    asserts:\n      - isKind:\n          of: Deployment\n")
+		}
+		helmStart := time.Now()
+		_, _ = scanCodeTestLinesForProvenance("charts/app/tests/alias_test.yaml", helmSrc.String(), helmAdapter, nil)
+		if elapsed := time.Since(helmStart); elapsed > testutil.LinearBudget(2*time.Second) {
+			t.Errorf("2,100 Helm alias-expanded titles took %v (want <= %v)", elapsed, testutil.LinearBudget(2*time.Second))
+		}
+
+		// (b) 2 tests on one line both resolve cleanly without advancing past the line or duplicating defLines.
+		jsLines := []string{
+			`it("first", () => {}); it("second", () => {});`,
+			`const ref = "second";`,
+			`it("third", () => {});`,
+		}
+		gotDefLines := locateDiscoveredTestLines(jsLines, []string{"first", "second", "third"})
+		if len(gotDefLines) != 2 || gotDefLines[0] != 0 || gotDefLines[1] != 2 {
+			t.Errorf("2 tests on one line locateDiscoveredTestLines = %v, want [0 2]", gotDefLines)
+		}
+
+		// (c) Natural-language dotted titles stay intact; dotted identifiers still split.
+		if got := lastTestNameLeaf("Suite :: loads config.toml"); got != "loads config.toml" {
+			t.Errorf("lastTestNameLeaf(natural dotted) = %q, want %q", got, "loads config.toml")
+		}
+		if got := lastTestNameLeaf("checks v1.2"); got != "checks v1.2" {
+			t.Errorf("lastTestNameLeaf(bats dotted) = %q, want %q", got, "checks v1.2")
+		}
+		if got := lastTestNameLeaf("Pkg.Class.testMethod"); got != "testMethod" {
+			t.Errorf("lastTestNameLeaf(dotted ident) = %q, want %q", got, "testMethod")
+		}
+		jsAdapter := findAdapter("JS/TS/TSX")
+		jsDotSrc := "it(\"loads config.toml\", () => {\n  expect(true).toBe(true);\n});\n"
+		if checked, viols := scanCodeTestLinesForProvenance("tests/cfg.test.js", jsDotSrc, jsAdapter, nil); checked != 1 || len(viols) != 1 {
+			t.Errorf("JS dotted title unprovenanced = (checked=%d, viols=%v), want (1, 1)", checked, viols)
+		}
+		jsDotProv := "// 2026-03-15 source: https://example.com/issue/9\n" + jsDotSrc
+		if checked, viols := scanCodeTestLinesForProvenance("tests/cfg.test.js", jsDotProv, jsAdapter, nil); checked != 1 || len(viols) != 0 {
+			t.Errorf("JS dotted title provenanced = (checked=%d, viols=%v), want (1, 0)", checked, viols)
+		}
+
+		// (d) import/use/from and helper_test_a non-theft.
+		pyAdapter := findAdapter("Python")
+		pyNoTheft := "# 2026-03-15 source: https://example.com/issue/1\nfrom mypkg import test_a\n# 2026-03-15 source: https://example.com/issue/2\ndef helper_test_a():\n    return 1\n\ndef test_a():\n    assert True\n"
+		if checked, viols := scanCodeTestLinesForProvenance("tests/test_a.py", pyNoTheft, pyAdapter, nil); checked != 1 || len(viols) != 1 || !strings.Contains(viols[0], ":7 ") {
+			t.Errorf("Python import/helper_test_a non-theft = (checked=%d, viols=%v), want violation at :7", checked, viols)
+		}
+		rustAdapter := findAdapter("Rust")
+		rustNoTheft := "// 2026-03-15 source: https://example.com/issue/1\nuse crate::test_b;\n// 2026-03-15 source: https://example.com/issue/2\nfn helper_test_b() {}\n\n#[test]\nfn test_b() {}\n"
+		if checked, viols := scanCodeTestLinesForProvenance("tests/test_b.rs", rustNoTheft, rustAdapter, nil); checked != 1 || len(viols) != 1 || !strings.Contains(viols[0], ":7 ") {
+			t.Errorf("Rust use/helper_test_b non-theft = (checked=%d, viols=%v), want violation at :7", checked, viols)
+		}
+
+		// (e) Adjacent-test forward & backward non-theft.
+		goAdapter := findAdapter("Go")
+		fwdSrc := "package demo\n\nfunc TestA() {}\n// 2026-03-15 source: https://example.com/issue/42\nfunc TestB() {}\n"
+		if checked, viols := scanCodeTestLinesForProvenance("pkg/a_test.go", fwdSrc, goAdapter, nil); checked != 2 || len(viols) != 1 || !strings.Contains(viols[0], ":3 ") {
+			t.Errorf("adjacent forward non-theft = (checked=%d, viols=%v), want 1 violation at :3", checked, viols)
+		}
+		bwdSrc := "package demo\n\nfunc TestA() {\n\t// 2026-03-15 source: https://example.com/issue/42\n\tok()\n}\nfunc TestB() {\n\tok()\n}\n"
+		if checked, viols := scanCodeTestLinesForProvenance("pkg/b_test.go", bwdSrc, goAdapter, nil); checked != 2 || len(viols) != 1 || !strings.Contains(viols[0], ":7 ") {
+			t.Errorf("adjacent backward non-theft = (checked=%d, viols=%v), want 1 violation at :7", checked, viols)
+		}
+	})
+
+	t.Run("W2B_R1_2_And_3_EmptyGitToplevelFailClosedAndEffectiveBaseRedaction", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		repo := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFileTest(t, repo, "docs/guide.md", "# Guide\n")
+		writeFileTest(t, repo, "docs/tests.md", "# Tests\n")
+		writeFileTest(t, repo, "README.md", "# Readme\n")
+
+		fakeSHA := strings.Repeat("a", 40)
+		fakeHead := strings.Repeat("b", 40)
+
+		projCfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatal(err)
+		}
+		projCfg.Mode = config.ModeProject
+		projCfg.Bar.NoTestFiguresInDocs = true
+		projCfg.Bar.RealCasesOnly = true
+		projCfg.Bar.RequireTestsDocParity = true
+
+		// 1. W2B-R1-2: empty GitToplevel + empty DiffText + populated DiffBase/HeadSHA/CommittedChangedPaths
+		// MUST fail closed with "resolved git toplevel must not be empty" across all three ResolvedGit gates.
+		badGitIn := ResolvedGitInput{
+			GitToplevel:           "",
+			DiffText:              "",
+			DiffBase:              fakeSHA,
+			HeadSHA:               fakeHead,
+			CommittedChangedPaths: []string{"docs/guide.md", "docs/tests.md", "README.md"},
+		}
+		if res := CheckNoTestFiguresGateWithResolvedGit(ctx, repo, projCfg, badGitIn); res.Status != checks.StatusFail || !strings.Contains(res.Detail, "resolved git toplevel must not be empty") {
+			t.Errorf("CheckNoTestFiguresGateWithResolvedGit(empty toplevel) = %+v, want FAIL with empty-toplevel error", res)
+		}
+		if res := CheckRealCasesOnlyWithResolvedGit(ctx, repo, projCfg, badGitIn); res.Status != checks.StatusFail || !strings.Contains(res.Detail, "resolved git toplevel must not be empty") {
+			t.Errorf("CheckRealCasesOnlyWithResolvedGit(empty toplevel) = %+v, want FAIL with empty-toplevel error", res)
+		}
+		globalCfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		globalCfg.Mode = config.ModeGlobal
+		if res := CheckGlobalZeroFootprintWithResolvedGit(ctx, repo, globalCfg, badGitIn); res.Status != checks.StatusFail || !strings.Contains(res.Detail, "resolved git toplevel must not be empty") {
+			t.Errorf("CheckGlobalZeroFootprintWithResolvedGit(empty toplevel) = %+v, want FAIL with empty-toplevel error", res)
+		}
+
+		// 2. W2B-R1-3: ResolvedGitInput{GitToplevel: "", HasWorktreeChanges: true} returns *CheckBarError
+		// (NOT non-git WARN/PASS).
+		dirtyEmptyTop := ResolvedGitInput{
+			GitToplevel:        "",
+			HasWorktreeChanges: true,
+		}
+		_, _, _, foldedErr := CheckFoldedGitBarGatesWithResolvedGit(ctx, repo, projCfg, false, dirtyEmptyTop)
+		var cbErr *CheckBarError
+		if !errors.As(foldedErr, &cbErr) || !strings.Contains(foldedErr.Error(), "resolved git toplevel must not be empty") {
+			t.Errorf("CheckFoldedGitBarGatesWithResolvedGit(HasWorktreeChanges=true, empty GitToplevel) err = %v, want *CheckBarError", foldedErr)
+		}
+
+		// 3. W2B-R1-2: secret-bearing effectiveBase is redacted in resolveGitCheckContext and committedDiffNameStatusZ errors.
+		secretRepo := filepath.Join(tmp, "secret_base_repo")
+		initGitRepoTest(t, secretRepo, "main")
+		writeFileTest(t, secretRepo, "README.md", "# Secret Base Test\n")
+		runGitTest(t, secretRepo, "add", ".")
+		runGitTest(t, secretRepo, "commit", "-m", "init")
+		secretRef := "refs/heads/ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		resolvedSecretRepo, resErr := fsutil.ResolveDirStrictCycles(secretRepo)
+		if resErr != nil {
+			t.Fatal(resErr)
+		}
+		_, refErr := resolveGitCheckContext(ctx, resolvedSecretRepo, projCfg, &secretRef)
+		if refErr == nil {
+			t.Fatalf("expected error for nonexistent secret-bearing base ref")
+		}
+		if strings.Contains(refErr.Error(), "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789") {
+			t.Errorf("resolveGitCheckContext leaked raw secret in error: %s", refErr.Error())
+		}
+
+		badCache := &gitContextCache{ctx: ctx}
+		badGctx := &gitCheckContext{
+			inGitRepo:     true,
+			gitToplevel:   resolvedSecretRepo,
+			effectiveBase: secretRef,
+			diffBase:      strings.Repeat("f", 40),
+			headSHA:       strings.Repeat("e", 40),
+			scope:         ".",
+		}
+		_, diffErr := badCache.committedDiffNameStatusZ(badGctx)
+		if diffErr == nil {
+			t.Fatalf("expected error from committedDiffNameStatusZ on nonexistent SHAs")
+		}
+		if strings.Contains(diffErr.Error(), "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789") {
+			t.Errorf("committedDiffNameStatusZ leaked raw secret in error: %s", diffErr.Error())
 		}
 	})
 }

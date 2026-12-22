@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/wave2a-python-prescreens-purge` | Dec 21, 2026, 11:57 PM CST | Completed (Dec 22, 2026, 12:38 AM CST) | Wave 2A complete (net -6,075 lines): purged D-A1..D-A5 false-path bloat across internal/testparsers and internal/prescreens with zero new dependencies, unified Python doc-reader scanning under DocReaderModeLexer, and verified O(N) bounds across all scanners. Round 3 frozen quad review clean (0/0/0/0). |
+| `refactor/wave2b-checkbar-findings-nits-purge` | Dec 22, 2026, 10:13 AM CST | In Review (Round 2) | Round 2 Pre-Commit Fix-Verification Triage & fresh frozen re-review |
 
 ## Active Branch Steps & Kept Findings
 
@@ -25,6 +25,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R7-2` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — replaced inline git -c alias.* unwrapping with strict fail-closed shell_parse_limit (before allow-once) across all inline alias channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*), eliminating custom alias splitting and chained-alias bypasses. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `W2A-R1-D1` | Dropped | — | Dropped | Security SEC-2A-2 — Dropped: Duplicate of W2A-R1-2 (PERF-R1-1). (Dec 21, 2026, 11:57 PM CST) |
 | `W2A-R1-D2` | Dropped | — | Dropped | Code Review coverage.md note — Dropped: Out-of-bar — expected consequence of owner-approved Wave 2A D-A1/D-A3 purge unifying Python onto statement-level DocReaderModeLexer. (Dec 21, 2026, 11:57 PM CST) |
+| `W2B-R1-1` | Keep (High — Code/Perf/Security) | Bar #1 / Bar #2 / Perf | Fixed | internal/checkbar/gates_wave4a.go — replaced quadratic locateDiscoveredTestLines with O(bytes) single-pass inverted index supporting multi-test lines and dotted natural-language titles, and bounded scanCodeTestLinesForProvenance strictly between adjacent test definitions. |
+| `W2B-R1-2` | Keep (Medium — Security) | Bar #3 | Fixed | internal/checkbar/checkbar.go, gates_wave4a.go — added fail-closed requireNonEmptyGitToplevel guard across all 8 git helpers and redacted effectiveBase in error diagnostics. |
+| `W2B-R1-3` | Keep (Medium — Code/Refactoring) | Bar #1 / Simplify | Fixed | internal/checkbar/gates_wave4a.go — added HasWorktreeChanges to hasResolvedRefs and reused gitutil.FormatSubpathScope in newGitContextCacheFromResolvedGit (restoring fail-closed invariant and reducing length below 80 lines). |
+| `W2B-R1-4` | Keep (Medium — Performance) | Bar #1 / Perf | Fixed | internal/checkbar/checkbar.go — replaced unscoped whole-repo git ls-tree -r -l fallback in loadBaseSpecialistBlobs with a single-path git ls-tree -d -z segment walk (resolveCaseFoldTreeOID). |
+| `W2B-R1-5` | Keep (Low — Refactoring) | Tier 2 Simplification | Fixed | internal/checkbar/gates_wave4a.go — replaced manual overlap loop in scanProseLineWithPatterns with slices.Contains, reducing nesting from 5 to 3. |
+| `W2B-R1-6` | Keep (Low — Refactoring) | Tier 2 Simplification | Fixed | internal/checkbar/checkbar.go, gates_wave4a.go — extracted shared walkResolvedGitChangedPaths reducing nesting from 5 to 2/3 in both collectGitCacheChangedPaths and collectGateCandidatePaths. |
+| `W2B-R1-7` | Keep (Medium — Code) | Bar #4 | Fixed | docs/how-it-works.md, CHANGELOG.md — removed stale §1.2/2-level/8.3 safe-token examples and clarified internal/nits lifecycle-clause simplification in changelog. |
 
 ## Completed Branches
 

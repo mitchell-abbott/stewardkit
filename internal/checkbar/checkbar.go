@@ -969,6 +969,10 @@ func (c *gitContextCache) stagedDiffNameStatusZ(gctx *gitCheckContext) (string, 
 	if gctx == nil || !gctx.inGitRepo || gctx.toplevelResolveErr != nil {
 		return "", nil
 	}
+	if err := requireNonEmptyGitToplevel(gctx.gitToplevel); err != nil {
+		c.stagedDiffErr = err
+		return "", err
+	}
 	diffRes, diffErr := gitutil.RunGit(
 		c.ctx,
 		gctx.gitToplevel,
@@ -1002,6 +1006,10 @@ func (c *gitContextCache) committedDiffNameStatusZ(gctx *gitCheckContext) (strin
 	if gctx == nil || gctx.headSHA == "" || gctx.diffBase == "" {
 		return "", nil
 	}
+	if err := requireNonEmptyGitToplevel(gctx.gitToplevel); err != nil {
+		c.diffErr = err
+		return "", err
+	}
 	diffRes, diffErr := gitutil.RunGit(
 		c.ctx,
 		gctx.gitToplevel,
@@ -1018,7 +1026,7 @@ func (c *gitContextCache) committedDiffNameStatusZ(gctx *gitCheckContext) (strin
 	)
 	if diffErr != nil {
 		c.diffErr = &CheckBarError{
-			Msg: fmt.Sprintf("unable to inspect git diff against %s: %s", PythonReprString(gctx.effectiveBase), prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
+			Msg: fmt.Sprintf("unable to inspect git diff against %s: %s", PythonReprString(prescreens.RedactSecretsInText(gctx.effectiveBase)), prescreens.FormatGitErrDetail(diffErr, diffRes.Stderr)),
 			Err: diffErr,
 		}
 		return "", c.diffErr
@@ -1081,7 +1089,7 @@ func resolveGitCheckContext(
 			baseProbe, probeErr := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", effectiveBase+"^{commit}")
 			if probeErr != nil || !oidHexRE.MatchString(strings.TrimSpace(baseProbe.Stdout)) {
 				return nil, &CheckBarError{
-					Msg: fmt.Sprintf("base ref %s could not be resolved; pass --base <ref>", PythonReprString(effectiveBase)),
+					Msg: fmt.Sprintf("base ref %s could not be resolved; pass --base <ref>", PythonReprString(prescreens.RedactSecretsInText(effectiveBase))),
 				}
 			}
 			baseSHA = strings.TrimSpace(baseProbe.Stdout)
@@ -1097,7 +1105,7 @@ func resolveGitCheckContext(
 		if baseSHA == "" {
 			if explicitBaseRef != nil {
 				return nil, &CheckBarError{
-					Msg: fmt.Sprintf("base ref %s could not be resolved; pass --base <ref>", PythonReprString(effectiveBase)),
+					Msg: fmt.Sprintf("base ref %s could not be resolved; pass --base <ref>", PythonReprString(prescreens.RedactSecretsInText(effectiveBase))),
 				}
 			}
 		} else {
@@ -1264,35 +1272,49 @@ func resolveGitContextForBarGate(
 	return gctx, nil, nil
 }
 
+func walkResolvedGitChangedPaths(
+	gitCache *gitContextCache,
+	gctx *gitCheckContext,
+	includeCommitted bool,
+	addRel func(string),
+) error {
+	if includeCommitted {
+		for _, rel := range gitCache.resolvedCommittedPaths {
+			addRel(rel)
+		}
+	}
+	if !gitCache.hasWorktreeChanges {
+		return nil
+	}
+	if gitCache.resolvedWorktreePaths != nil {
+		for _, rel := range gitCache.resolvedWorktreePaths {
+			addRel(rel)
+		}
+		return nil
+	}
+	if err := gitCache.ensurePorcelain(gctx); err != nil {
+		return err
+	}
+	for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
+		addRel(rel)
+	}
+	return nil
+}
+
 func collectGitCacheChangedPaths(
 	gitCache *gitContextCache,
 	gctx *gitCheckContext,
 	includeCommitted bool,
 ) (map[string]bool, error) {
 	changedPaths := make(map[string]bool)
-	if gitCache.fromResolvedGit {
-		if includeCommitted {
-			for _, rel := range gitCache.resolvedCommittedPaths {
-				if rel != "" && rel != "." {
-					changedPaths[rel] = true
-				}
-			}
+	addRel := func(rel string) {
+		if rel != "" && rel != "." {
+			changedPaths[rel] = true
 		}
-		if gitCache.hasWorktreeChanges {
-			if gitCache.resolvedWorktreePaths != nil {
-				for _, rel := range gitCache.resolvedWorktreePaths {
-					if rel != "" && rel != "." {
-						changedPaths[rel] = true
-					}
-				}
-			} else {
-				if err := gitCache.ensurePorcelain(gctx); err != nil {
-					return nil, err
-				}
-				for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
-					changedPaths[rel] = true
-				}
-			}
+	}
+	if gitCache.fromResolvedGit {
+		if err := walkResolvedGitChangedPaths(gitCache, gctx, includeCommitted, addRel); err != nil {
+			return nil, err
 		}
 		return changedPaths, nil
 	}
@@ -1685,60 +1707,86 @@ func wrapLsTreeError(ctx context.Context, effectiveBase, abortPhase, failPhase s
 	}
 }
 
+func findCaseFoldTreeEntryOID(raw, seg string) (string, bool) {
+	for _, rec := range strings.Split(raw, "\x00") {
+		meta, name, ok := strings.Cut(rec, "\t")
+		if !ok || !strings.EqualFold(name, seg) {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) == 3 && fields[0] == "040000" && fields[1] == "tree" && oidHexRE.MatchString(fields[2]) {
+			return fields[2], true
+		}
+	}
+	return "", false
+}
+
+func resolveCaseFoldTreeOID(
+	ctx context.Context,
+	gitToplevel, effectiveBase, diffBase, gitRepoDir string,
+) (string, bool, error) {
+	curOID := diffBase
+	matchedAny := false
+	for _, seg := range strings.Split(gitRepoDir, "/") {
+		if seg == "" {
+			continue
+		}
+		lsRes, lsErr := gitutil.RunGit(
+			ctx, gitToplevel,
+			"-c", "core.quotepath=false",
+			"ls-tree", "-d", "-z", curOID,
+		)
+		if lsErr != nil {
+			return "", false, wrapLsTreeError(ctx, effectiveBase, "checking base specialists", "list base specialist tree", lsErr, lsRes.Stderr)
+		}
+		nextOID, ok := findCaseFoldTreeEntryOID(lsRes.Stdout, seg)
+		if !ok {
+			return "", false, nil
+		}
+		curOID = nextOID
+		matchedAny = true
+	}
+	return curOID, matchedAny, nil
+}
+
 func loadBaseSpecialistBlobs(
 	ctx context.Context,
-	gitToplevel string,
-	effectiveBase string,
-	diffBase string,
-	repoSubpath string,
-	repoDir string,
+	gitToplevel, effectiveBase, diffBase, repoSubpath, repoDir string,
 	dirSegs []string,
 	caseInsensitive bool,
 ) (map[string]baseSpecialistBlob, error) {
+	if err := requireNonEmptyGitToplevel(gitToplevel); err != nil {
+		return nil, err
+	}
 	blobs := make(map[string]baseSpecialistBlob)
-
 	gitRepoDir := repoDir
 	if repoSubpath != "" {
 		gitRepoDir = repoSubpath + "/" + repoDir
 	}
 
-	lsRes, lsErr := gitutil.RunGit(
-		ctx,
-		gitToplevel,
-		"-c", "core.quotepath=false",
-		"ls-tree",
-		"-r",
-		"-l",
-		"-z",
-		diffBase,
-		"--",
-		":(literal)"+gitRepoDir,
-	)
+	lsRes, lsErr := gitutil.RunGit(ctx, gitToplevel, "-c", "core.quotepath=false", "ls-tree", "-r", "-l", "-z", diffBase, "--", ":(literal)"+gitRepoDir)
 	if lsErr != nil {
 		return nil, wrapLsTreeError(ctx, effectiveBase, "checking base specialists", "list base specialist tree", lsErr, lsRes.Stderr)
 	}
+	pathPrefix := ""
 	if caseInsensitive && lsRes.Stdout == "" {
-		lsRes, lsErr = gitutil.RunGit(
-			ctx,
-			gitToplevel,
-			"-c", "core.quotepath=false",
-			"ls-tree",
-			"-r",
-			"-l",
-			"-z",
-			diffBase,
-		)
+		leafOID, found, foldErr := resolveCaseFoldTreeOID(ctx, gitToplevel, effectiveBase, diffBase, gitRepoDir)
+		if foldErr != nil || !found {
+			return blobs, foldErr
+		}
+		lsRes, lsErr = gitutil.RunGit(ctx, gitToplevel, "-c", "core.quotepath=false", "ls-tree", "-r", "-l", "-z", leafOID)
 		if lsErr != nil {
 			return nil, wrapLsTreeError(ctx, effectiveBase, "checking base specialists", "list base specialist tree", lsErr, lsRes.Stderr)
 		}
+		pathPrefix = gitRepoDir + "/"
 	}
 
 	parseLsTreeBlobEntries(lsRes.Stdout, func(gitPath string, blob baseSpecialistBlob) {
-		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-		if !inside || rel == "" || rel == "." {
-			return
+		if pathPrefix != "" {
+			gitPath = pathPrefix + gitPath
 		}
-		if !matchRepoSpecialistSkillPathSegs(rel, dirSegs, caseInsensitive) {
+		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+		if !inside || rel == "" || rel == "." || !matchRepoSpecialistSkillPathSegs(rel, dirSegs, caseInsensitive) {
 			return
 		}
 		key := rel
@@ -1749,7 +1797,6 @@ func loadBaseSpecialistBlobs(
 			blobs[key] = blob
 		}
 	})
-
 	return blobs, nil
 }
 
@@ -3231,7 +3278,7 @@ func checkNoTestFiguresGate(
 			))
 		}
 		if len(figParseErrors) > 0 {
-			parts = append(parts, fmt.Sprintf("%d parse error(s)", len(figParseErrors)))
+			parts = append(parts, fmt.Sprintf("%d parse error(s): %s", len(figParseErrors), prescreens.RedactSecretsInText(figParseErrors[0])))
 		}
 		return checks.CheckResult{
 			Name:   "no_test_figures_in_docs",
