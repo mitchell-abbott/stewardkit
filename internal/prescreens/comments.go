@@ -31,10 +31,8 @@ const (
 	CommentCBlockNested
 	// CommentSQLCBlock enables SQL `/* ... */` block comments excluding MySQL/MariaDB executable conditional comments `/*! ... */` and `/*M! ... */`.
 	CommentSQLCBlock
-	// CommentPHPHash enables PHP `#` line comments excluding PHP 8+ `#[Attribute]` (`#[`) and HTML-mode `<`/`?>` checks.
+	// CommentPHPHash enables PHP `#` line comments excluding PHP 8+ `#[Attribute]` (`#[`).
 	CommentPHPHash
-	// CommentJavaUnicode enables JLS §3.3 Unicode escape fail-closed checks inside Java/Scala comments.
-	CommentJavaUnicode
 	// CommentSQLDash enables SQL `--` line comments requiring trailing whitespace, line break, or end-of-line (MySQL/MariaDB parity).
 	CommentSQLDash
 	// CommentTemplateBraces fails closed on `#` line comments containing template
@@ -112,7 +110,7 @@ var CommentSyntaxLanguageRegistry = []CommentSyntaxCapability{
 	},
 	{Name: "Go", Status: LanguageSupported, Extensions: []string{".go"}, Syntax: CommentSlashSlash | CommentCBlock | CommentGoDirective},
 	{Name: "Rust", Status: LanguageSupported, Extensions: []string{".rs"}, Syntax: CommentSlashSlash | CommentCBlockNested},
-	{Name: "Java", Status: LanguageSupported, Extensions: []string{".java"}, Syntax: CommentSlashSlash | CommentCBlock | CommentJavaUnicode},
+	{Name: "Java", Status: LanguageSupported, Extensions: []string{".java"}, Syntax: CommentSlashSlash | CommentCBlock},
 	{Name: "Kotlin", Status: LanguageSupported, Extensions: []string{".kt", ".kts"}, Syntax: CommentSlashSlash | CommentCBlockNested},
 	{Name: "C#", Status: LanguageSupported, Extensions: []string{".cs"}, Syntax: CommentSlashSlash | CommentCBlock},
 	{Name: "Swift", Status: LanguageSupported, Extensions: []string{".swift"}, Syntax: CommentSlashSlash | CommentCBlockNested},
@@ -122,7 +120,7 @@ var CommentSyntaxLanguageRegistry = []CommentSyntaxCapability{
 	{Name: "Dart", Status: LanguageSupported, Extensions: []string{".dart"}, Syntax: CommentSlashSlash | CommentCBlockNested},
 	{Name: "Gleam", Status: LanguageSupported, Extensions: []string{".gleam"}, Syntax: CommentSlashSlash},
 	{Name: "Elixir", Status: LanguageSupported, Extensions: []string{".ex", ".exs"}, Syntax: CommentHash},
-	{Name: "Scala", Status: LanguageSupported, Extensions: []string{".scala", ".sc"}, Syntax: CommentSlashSlash | CommentCBlockNested | CommentJavaUnicode},
+	{Name: "Scala", Status: LanguageSupported, Extensions: []string{".scala", ".sc"}, Syntax: CommentSlashSlash | CommentCBlockNested},
 	{Name: "Ruby", Status: LanguageSupported, Extensions: []string{".rb", ".rake", ".gemspec"}, Syntax: CommentHash},
 	{Name: "Lua", Status: LanguageSupported, Extensions: []string{".lua", ".rockspec"}, Syntax: CommentDashDash | CommentLuaBlock},
 	{Name: "Perl", Status: LanguageSupported, Extensions: []string{".pl", ".pm", ".t"}, Syntax: CommentHash},
@@ -384,189 +382,6 @@ func findNestedCBlockClose(s string) int {
 	return -1
 }
 
-// leadingLineBreakWidth reports the byte width (1, 2, or 3) if s starts with
-// an ASCII or Unicode line-break sequence (\r, \n, \v, \f, U+0085, U+2028, or
-// U+2029), or 0 otherwise.
-func leadingLineBreakWidth(s string) int {
-	if len(s) == 0 {
-		return 0
-	}
-	switch s[0] {
-	case '\r', '\n', '\v', '\f':
-		return 1
-	case 0xc2:
-		if len(s) >= 2 && s[1] == 0x85 {
-			return 2
-		}
-	case 0xe2:
-		if len(s) >= 3 && s[1] == 0x80 && (s[2] == 0xa8 || s[2] == 0xa9) {
-			return 3
-		}
-	}
-	return 0
-}
-
-// indexEmbeddedLineBreak returns the byte index and width of the first embedded
-// line-break sequence in s, or (-1, 0) if absent.
-func indexEmbeddedLineBreak(s string) (idx, width int) {
-	for i := 0; i < len(s); i++ {
-		if b := s[i]; b > '\r' && b < 0xc2 {
-			continue
-		}
-		if w := leadingLineBreakWidth(s[i:]); w > 0 {
-			return i, w
-		}
-	}
-	return -1, 0
-}
-
-// findHTMLCommentCloseOrLineBreak locates the earliest HTML5 comment closer
-// (`<!-->`, `<!--->`, `-->`, or `--!>`) or embedded line-break sequence in s
-// (the slice immediately after `<!--`) in strictly O(len(s)) time and zero
-// heap allocations. It returns the byte offset where the closer or line break
-// starts (closeStart), the byte offset immediately after it (afterClose), and
-// whether a line break matched (isLineBreak), or (-1, -1, false) if neither is
-// present.
-func findHTMLCommentCloseOrLineBreak(s string) (closeStart, afterClose int, isLineBreak bool) {
-	if strings.HasPrefix(s, ">") {
-		return 0, 1, false
-	}
-	if strings.HasPrefix(s, "->") {
-		return 0, 2, false
-	}
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if b > '\r' && b < 0xc2 && b != '-' {
-			continue
-		}
-		if b == '-' {
-			if strings.HasPrefix(s[i:], "-->") {
-				return i, i + 3, false
-			}
-			if strings.HasPrefix(s[i:], "--!>") {
-				return i, i + 4, false
-			}
-			continue
-		}
-		if w := leadingLineBreakWidth(s[i:]); w > 0 {
-			return i, i + w, true
-		}
-	}
-	return -1, -1, false
-}
-
-func isHTMLTagNameTerminator(b byte) bool {
-	switch b {
-	case ' ', '\t', '\n', '\f', '\r', '/', '>':
-		return true
-	}
-	return false
-}
-
-func hasASCIICaseInsensitiveTagPrefix(s, tag string) bool {
-	n := len(tag)
-	if len(s) <= n || !isHTMLTagNameTerminator(s[n]) {
-		return false
-	}
-	for i := 0; i < n; i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != tag[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// matchHTMLRawTextEndTagName reports the byte length of a leading HTML5
-// script/RAWTEXT/RCDATA end-tag name (case-insensitive ASCII) in s when
-// immediately followed by an HTML tag-name terminator byte, or 0 otherwise.
-// Runs in O(1) time with zero heap allocations.
-func matchHTMLRawTextEndTagName(s string) int {
-	if len(s) < 4 {
-		return 0
-	}
-	first := s[0]
-	if first >= 'A' && first <= 'Z' {
-		first += 'a' - 'A'
-	}
-	switch first {
-	case 's':
-		if hasASCIICaseInsensitiveTagPrefix(s, "script") {
-			return 6
-		}
-		if hasASCIICaseInsensitiveTagPrefix(s, "style") {
-			return 5
-		}
-	case 't':
-		if hasASCIICaseInsensitiveTagPrefix(s, "textarea") {
-			return 8
-		}
-		if hasASCIICaseInsensitiveTagPrefix(s, "title") {
-			return 5
-		}
-	case 'x':
-		if hasASCIICaseInsensitiveTagPrefix(s, "xmp") {
-			return 3
-		}
-	case 'i':
-		if hasASCIICaseInsensitiveTagPrefix(s, "iframe") {
-			return 6
-		}
-	case 'n':
-		if hasASCIICaseInsensitiveTagPrefix(s, "noembed") {
-			return 7
-		}
-		if hasASCIICaseInsensitiveTagPrefix(s, "noframes") {
-			return 8
-		}
-		if hasASCIICaseInsensitiveTagPrefix(s, "noscript") {
-			return 8
-		}
-	}
-	return 0
-}
-
-// hasHTMLRawTextEndTagBreakout reports whether an HTML comment body contains an
-// HTML5 script/RAWTEXT/RCDATA end-tag sequence (`</script`, `</style`,
-// `</textarea`, `</title`, `</xmp`, `</iframe`, `</noembed`, `</noframes`,
-// `</noscript` followed by an HTML tag-name terminator) with additional markup
-// or non-whitespace payload following it on the same line. Runs in strictly
-// O(len(body)) time with zero heap allocations.
-func hasHTMLRawTextEndTagBreakout(body string) bool {
-	for i := 0; i < len(body); {
-		rel := strings.IndexByte(body[i:], '<')
-		if rel < 0 {
-			return false
-		}
-		i += rel
-		if i+2 < len(body) && body[i+1] == '/' {
-			if tagLen := matchHTMLRawTextEndTagName(body[i+2:]); tagLen > 0 {
-				afterName := i + 2 + tagLen
-				if strings.IndexByte(body[afterName:], '<') >= 0 {
-					return true
-				}
-				gt := strings.IndexByte(body[afterName:], '>')
-				if gt < 0 {
-					return false
-				}
-				for j := afterName + gt + 1; j < len(body); j++ {
-					switch body[j] {
-					case ' ', '\t', '\r', '\n', '\f':
-					default:
-						return true
-					}
-				}
-				return false
-			}
-		}
-		i++
-	}
-	return false
-}
-
 // hasHTMLCommentDirective reports whether an HTML comment immediately after
 // `<!--` (rest) or its comment body starts an executable directive (`<!--#`
 // SSI, `<!--[` IE/MSO conditional, `<!--/*/` Thymeleaf prototype-only) or
@@ -582,42 +397,108 @@ func hasHTMLCommentDirective(rest, body string) bool {
 		strings.Contains(body, "<?")
 }
 
-// hasJavaCommentUnicodeEscape reports whether s contains a JLS §3.3 Unicode
-// escape (`\u+XXXX`) that can terminate a line comment (000a/000d when !isBlock)
-// or close/alter a block comment (002a/002f when isBlock). Runs in strictly
-// O(len(s)) time with zero heap allocations.
-func hasJavaCommentUnicodeEscape(s string, isBlock bool) bool {
-	n := len(s)
-	for i := 0; i < n; {
-		rel := strings.IndexByte(s[i:], '\\')
-		if rel < 0 {
-			return false
-		}
-		i += rel + 1
-		uStart := i
-		for i < n && s[i] == 'u' {
-			i++
-		}
-		if i == uStart {
-			continue
-		}
-		if i+4 > n {
-			return false
-		}
-		if s[i] == '0' && s[i+1] == '0' {
-			d2, d3 := s[i+2], s[i+3]
-			if !isBlock {
-				if d2 == '0' && (d3 == 'a' || d3 == 'A' || d3 == 'd' || d3 == 'D') {
-					return true
-				}
-			} else {
-				if d2 == '2' && (d3 == 'a' || d3 == 'A' || d3 == 'f' || d3 == 'F') {
-					return true
-				}
-			}
-		}
+func stripLuaBlockComment(rem string) (next string, unclosed bool, matched bool) {
+	eq := 0
+	for 3+eq < len(rem) && rem[3+eq] == '=' {
+		eq++
 	}
-	return false
+	if 3+eq >= len(rem) || rem[3+eq] != '[' {
+		return "", false, false
+	}
+	bodyStart := 3 + eq + 1
+	end := findLuaLongBracketClose(rem[bodyStart:], eq)
+	if end < 0 {
+		return "", true, true
+	}
+	return rem[bodyStart+end:], false, true
+}
+
+func stripLeadingLineComment(rem string, syntax CommentSyntax) (code string, isComment bool, matched bool) {
+	prefixLen := 0
+	switch {
+	case syntax&CommentSlashSlash != 0 && strings.HasPrefix(rem, "//"):
+		prefixLen = 2
+	case syntax&CommentHash != 0 && strings.HasPrefix(rem, "#"):
+		prefixLen = 1
+	case syntax&CommentPHPHash != 0 && strings.HasPrefix(rem, "#") && !strings.HasPrefix(rem, "#["):
+		prefixLen = 1
+	case syntax&CommentDashDash != 0 && strings.HasPrefix(rem, "--"):
+		prefixLen = 2
+	case syntax&CommentSQLDash != 0 && strings.HasPrefix(rem, "--") &&
+		(len(rem) == 2 || rem[2] == ' ' || rem[2] == '\t'):
+		prefixLen = 2
+	case syntax&CommentApostrophe != 0 && strings.HasPrefix(rem, "'"):
+		prefixLen = 1
+	case syntax&CommentCOBOL != 0 && strings.HasPrefix(rem, "*>"):
+		prefixLen = 2
+	default:
+		return "", false, false
+	}
+	rest := rem[prefixLen:]
+	if syntax&CommentTemplateBraces != 0 && (strings.Contains(rest, "{{") || strings.Contains(rest, "{%") || strings.Contains(rest, "<%")) {
+		return rem, false, true
+	}
+	if syntax&CommentGoDirective != 0 && (strings.HasPrefix(rem, "//go:") || strings.HasPrefix(rem, "//export ") || strings.HasPrefix(rem, "//export\t") || strings.Contains(rest, "#cgo")) {
+		return rem, false, true
+	}
+	return "", true, true
+}
+
+func stripLeadingBlockComment(rem string, syntax CommentSyntax) (next string, done bool, isComment bool, matched bool) {
+	if syntax&CommentCBlockNested != 0 && strings.HasPrefix(rem, "/*") {
+		end := findNestedCBlockClose(rem[2:])
+		if end < 0 {
+			return "", true, true, true
+		}
+		return rem[2+end:], false, false, true
+	}
+	if syntax&CommentCBlock != 0 && strings.HasPrefix(rem, "/*") {
+		endRel := strings.Index(rem[2:], "*/")
+		body := rem[2:]
+		if endRel >= 0 {
+			body = rem[2 : 2+endRel]
+		}
+		if syntax&CommentGoDirective != 0 && strings.Contains(body, "#cgo") {
+			return rem, true, false, true
+		}
+		if endRel < 0 {
+			return "", true, true, true
+		}
+		return rem[2+endRel+2:], false, false, true
+	}
+	if syntax&CommentSQLCBlock != 0 && strings.HasPrefix(rem, "/*") && !strings.HasPrefix(rem, "/*!") && !strings.HasPrefix(rem, "/*M!") {
+		endRel := strings.Index(rem[2:], "*/")
+		if endRel < 0 {
+			return "", true, true, true
+		}
+		if strings.Contains(rem[2:2+endRel], "/*") {
+			return rem, true, false, true
+		}
+		return rem[2+endRel+2:], false, false, true
+	}
+	if syntax&CommentPSBlock != 0 && strings.HasPrefix(rem, "<#") {
+		endRel := strings.Index(rem[2:], "#>")
+		if endRel < 0 {
+			return "", true, true, true
+		}
+		return rem[2+endRel+2:], false, false, true
+	}
+	if syntax&CommentHTMLBlock != 0 && strings.HasPrefix(rem, "<!--") {
+		rest := rem[4:]
+		endRel := strings.Index(rest, "-->")
+		body := rest
+		if endRel >= 0 {
+			body = rest[:endRel]
+		}
+		if syntax&CommentTemplateBraces != 0 && hasHTMLCommentDirective(rest, body) {
+			return rem, true, false, true
+		}
+		if endRel < 0 {
+			return "", true, true, true
+		}
+		return rest[endRel+3:], false, false, true
+	}
+	return "", false, false, false
 }
 
 // StripLeadingComments strips leading whitespace and any closed same-line block
@@ -633,11 +514,6 @@ func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, is
 
 	for {
 		if atLineStart && syntax&CommentCOBOL != 0 && IsCOBOLFixedFormatComment(rem) {
-			if idx, w := indexEmbeddedLineBreak(rem[7:]); idx >= 0 {
-				rem = rem[7+idx+w:]
-				atLineStart = true
-				continue
-			}
 			return "", true
 		}
 
@@ -645,179 +521,33 @@ func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, is
 		if rem == "" {
 			return "", true
 		}
-		if w := leadingLineBreakWidth(rem); w > 0 {
-			rem = rem[w:]
-			atLineStart = true
-			continue
-		}
 
 		// Lua block comments (`--[[ ... ]]` and arbitrary-level `--[=[ ... ]=]`)
 		// must be checked before `--` line comments.
 		if syntax&CommentLuaBlock != 0 && strings.HasPrefix(rem, "--[") {
-			eq := 0
-			for 3+eq < len(rem) && rem[3+eq] == '=' {
-				eq++
-			}
-			if 3+eq < len(rem) && rem[3+eq] == '[' {
-				bodyStart := 3 + eq + 1
-				end := findLuaLongBracketClose(rem[bodyStart:], eq)
-				if end < 0 {
+			if next, unclosed, matched := stripLuaBlockComment(rem); matched {
+				if unclosed {
 					return "", true
 				}
-				rem = rem[bodyStart+end:]
+				rem = next
 				atLineStart = false
 				continue
 			}
 		}
 
-		prefixLen := 0
-		switch {
-		case syntax&CommentSlashSlash != 0 && strings.HasPrefix(rem, "//"):
-			prefixLen = 2
-		case syntax&CommentHash != 0 && strings.HasPrefix(rem, "#"):
-			prefixLen = 1
-		case syntax&CommentPHPHash != 0 && strings.HasPrefix(rem, "#") && !strings.HasPrefix(rem, "#["):
-			prefixLen = 1
-		case syntax&CommentDashDash != 0 && strings.HasPrefix(rem, "--"):
-			prefixLen = 2
-		case syntax&CommentSQLDash != 0 && strings.HasPrefix(rem, "--") &&
-			(len(rem) == 2 || rem[2] == ' ' || rem[2] == '\t' || leadingLineBreakWidth(rem[2:]) > 0):
-			prefixLen = 2
-		case syntax&CommentApostrophe != 0 && strings.HasPrefix(rem, "'"):
-			prefixLen = 1
-		case syntax&CommentCOBOL != 0 && strings.HasPrefix(rem, "*>"):
-			prefixLen = 2
-		}
-		if prefixLen > 0 {
-			rest := rem[prefixLen:]
-			brIdx, brWidth := indexEmbeddedLineBreak(rest)
-			seg := rest
-			if brIdx >= 0 {
-				seg = rest[:brIdx]
-			}
-			if syntax&CommentPHPHash != 0 {
-				openRel := strings.IndexByte(seg, '<')
-				closeRel := strings.Index(seg, "?>")
-				if openRel >= 0 && (closeRel < 0 || openRel < closeRel) {
-					return rem, false
-				}
-				if closeRel >= 0 {
-					tail := rest[closeRel+2:]
-					for len(tail) > 0 {
-						if tail[0] == ' ' || tail[0] == '\t' {
-							tail = tail[1:]
-							continue
-						}
-						if w := leadingLineBreakWidth(tail); w > 0 {
-							tail = tail[w:]
-							continue
-						}
-						break
-					}
-					if tail == "" {
-						return "", true
-					}
-					return tail, false
-				}
-			}
-			if syntax&CommentTemplateBraces != 0 && (strings.Contains(seg, "{{") || strings.Contains(seg, "{%") || strings.Contains(seg, "<%")) {
-				return rem, false
-			}
-			if syntax&CommentGoDirective != 0 && (strings.HasPrefix(rem, "//go:") || strings.HasPrefix(rem, "//export ") || strings.HasPrefix(rem, "//export\t") || strings.Contains(seg, "#cgo")) {
-				return rem, false
-			}
-			if syntax&CommentJavaUnicode != 0 && hasJavaCommentUnicodeEscape(seg, false) {
-				return rem, false
-			}
-			if brIdx >= 0 {
-				rem = rest[brIdx+brWidth:]
-				atLineStart = true
-				continue
-			}
-			return "", true
+		if code, isComment, matched := stripLeadingLineComment(rem, syntax); matched {
+			return code, isComment
 		}
 
-		if syntax&CommentCBlockNested != 0 && strings.HasPrefix(rem, "/*") {
-			end := findNestedCBlockClose(rem[2:])
-			if syntax&CommentJavaUnicode != 0 {
-				body := rem[2:]
-				if end >= 2 {
-					body = rem[2 : 2+end-2]
-				}
-				if hasJavaCommentUnicodeEscape(body, true) {
-					return rem, false
-				}
-			}
-			if end < 0 {
-				return "", true
-			}
-			rem = rem[2+end:]
-			atLineStart = false
-			continue
+		next, done, isComment, matched := stripLeadingBlockComment(rem, syntax)
+		if !matched {
+			return rem, false
 		}
-		if syntax&CommentCBlock != 0 && strings.HasPrefix(rem, "/*") {
-			endRel := strings.Index(rem[2:], "*/")
-			body := rem[2:]
-			if endRel >= 0 {
-				body = rem[2 : 2+endRel]
-			}
-			if syntax&CommentPHPHash != 0 && strings.IndexByte(body, '<') >= 0 {
-				return rem, false
-			}
-			if syntax&CommentGoDirective != 0 && strings.Contains(body, "#cgo") {
-				return rem, false
-			}
-			if syntax&CommentJavaUnicode != 0 && hasJavaCommentUnicodeEscape(body, true) {
-				return rem, false
-			}
-			if endRel < 0 {
-				return "", true
-			}
-			rem = rem[2+endRel+2:]
-			atLineStart = false
-			continue
+		if done {
+			return next, isComment
 		}
-		if syntax&CommentSQLCBlock != 0 && strings.HasPrefix(rem, "/*") && !strings.HasPrefix(rem, "/*!") && !strings.HasPrefix(rem, "/*M!") {
-			endRel := strings.Index(rem[2:], "*/")
-			if endRel < 0 {
-				return "", true
-			}
-			if strings.Contains(rem[2:2+endRel], "/*") {
-				return rem, false
-			}
-			rem = rem[2+endRel+2:]
-			atLineStart = false
-			continue
-		}
-		if syntax&CommentPSBlock != 0 && strings.HasPrefix(rem, "<#") {
-			endRel := strings.Index(rem[2:], "#>")
-			if endRel < 0 {
-				return "", true
-			}
-			rem = rem[2+endRel+2:]
-			atLineStart = false
-			continue
-		}
-		if syntax&CommentHTMLBlock != 0 && strings.HasPrefix(rem, "<!--") {
-			rest := rem[4:]
-			closeStart, afterClose, isBreak := findHTMLCommentCloseOrLineBreak(rest)
-			body := rest
-			if closeStart >= 0 {
-				body = rest[:closeStart]
-			}
-			if hasHTMLRawTextEndTagBreakout(body) || strings.Contains(body, "]]>") ||
-				(syntax&CommentTemplateBraces != 0 && hasHTMLCommentDirective(rest, body)) {
-				return rem, false
-			}
-			if afterClose < 0 {
-				return "", true
-			}
-			rem = rest[afterClose:]
-			atLineStart = isBreak
-			continue
-		}
-
-		return rem, false
+		rem = next
+		atLineStart = false
 	}
 }
 

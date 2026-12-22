@@ -113,20 +113,7 @@ func TestRegistryCanonicalAdaptersAndContracts(t *testing.T) {
 		switch adapter.DocReaderMode {
 		case testparsers.DocReaderModeAST:
 			astCount++
-			if adapter.Name != "Python" {
-				t.Errorf("unexpected AST adapter %q", adapter.Name)
-			}
-			if adapter.CheckDocReaders == nil {
-				t.Errorf("adapter %q (ast) has nil CheckDocReaders", adapter.Name)
-			}
-			if adapter.CheckDocReadersSource == nil {
-				t.Errorf("adapter %q (ast) has nil CheckDocReadersSource", adapter.Name)
-			} else {
-				sourceDocReaderCount++
-			}
-			if adapter.DiscoverAndCheckDocReadersSource == nil {
-				t.Errorf("adapter %q (ast) has nil DiscoverAndCheckDocReadersSource", adapter.Name)
-			}
+			t.Errorf("unexpected AST adapter %q (Python now uses DocReaderModeLexer)", adapter.Name)
 		case testparsers.DocReaderModeLexer:
 			lexerCount++
 			if adapter.CheckDocReaders == nil {
@@ -137,7 +124,11 @@ func TestRegistryCanonicalAdaptersAndContracts(t *testing.T) {
 			} else {
 				sourceDocReaderCount++
 			}
-			if adapter.DiscoverAndCheckDocReadersSource != nil {
+			if adapter.Name == "Python" {
+				if adapter.DiscoverAndCheckDocReadersSource == nil {
+					t.Errorf("adapter %q (lexer) has nil DiscoverAndCheckDocReadersSource", adapter.Name)
+				}
+			} else if adapter.DiscoverAndCheckDocReadersSource != nil {
 				t.Errorf("adapter %q (lexer) unexpectedly defines DiscoverAndCheckDocReadersSource", adapter.Name)
 			}
 		case testparsers.DocReaderModeNonFileIODSL:
@@ -157,8 +148,8 @@ func TestRegistryCanonicalAdaptersAndContracts(t *testing.T) {
 		}
 	}
 
-	if astCount != 1 || lexerCount != 24 || dslCount != 2 {
-		t.Errorf("doc_reader_mode counts: ast=%d lexer=%d non_file_io_dsl=%d, want 1/24/2", astCount, lexerCount, dslCount)
+	if astCount != 0 || lexerCount != 25 || dslCount != 2 {
+		t.Errorf("doc_reader_mode counts: ast=%d lexer=%d non_file_io_dsl=%d, want 0/25/2", astCount, lexerCount, dslCount)
 	}
 	if sourceDocReaderCount != 25 {
 		t.Errorf("CheckDocReadersSource count = %d, want 25", sourceDocReaderCount)

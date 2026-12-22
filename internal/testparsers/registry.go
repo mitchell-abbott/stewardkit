@@ -9,14 +9,6 @@ import (
 	"strings"
 )
 
-func checkPythonDocReadersSource(source, relFile string) ([]DocReaderFinding, error) {
-	stmts, parseErr := pyParseSource(source)
-	if parseErr != "" {
-		return nil, fmt.Errorf("Python syntax error: %s", parseErr)
-	}
-	return pyScanParsedForDocReaders(stmts, relFile)
-}
-
 func makeLexerDocReaderSourceChecker(langName string) func(source, relFile string) ([]DocReaderFinding, error) {
 	spec, ok := DocReaderSpecs[langName]
 	if !ok {
@@ -37,7 +29,7 @@ var AllLanguageAdapters = []LanguageAdapter{
 		MatchesFile:                      IsPythonTestFile,
 		Discover:                         DiscoverPythonTests,
 		DiscoverSource:                   DiscoverPythonTestsSource,
-		DocReaderMode:                    DocReaderModeAST,
+		DocReaderMode:                    DocReaderModeLexer,
 		CheckDocReaders:                  ScanPythonFileForDocReaders,
 		CheckDocReadersSource:            checkPythonDocReadersSource,
 		DiscoverAndCheckDocReadersSource: DiscoverAndScanPythonSource,
