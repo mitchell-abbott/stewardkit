@@ -18,6 +18,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/templates"
@@ -32,10 +33,6 @@ var (
 	mergeCommitRE = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
 	nonSlugRE     = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
 	multiDashRE   = regexp.MustCompile(`-{2,}`)
-	// h2RE mirrors Python's possessive `^##[ \t]++(.+)$`: requires at least one
-	// space/tab after `##` followed by at least one non-space/tab character.
-	h2RE = regexp.MustCompile(`^##[ \t]+([^ \t].*)$`)
-	h1RE = regexp.MustCompile(`^#[ \t]+`)
 
 	reservedBranchSlugs = buildReservedBranchSlugs()
 
@@ -306,22 +303,7 @@ func validateMergeCommit(sha string) (string, error) {
 }
 
 func normalizeIDCell(cell string) string {
-	text := strings.TrimSpace(cell)
-	if strings.HasPrefix(text, "`") {
-		lead := 0
-		for lead < len(text) && text[lead] == '`' {
-			lead++
-		}
-		fence := strings.Repeat("`", lead)
-		if len(text) >= 2*lead && strings.HasSuffix(text, fence) {
-			inner := text[lead : len(text)-lead]
-			if len(inner) >= 2 && strings.HasPrefix(inner, " ") && strings.HasSuffix(inner, " ") && strings.TrimSpace(inner) != "" {
-				inner = inner[1 : len(inner)-1]
-			}
-			text = strings.TrimSpace(inner)
-		}
-	}
-	return nits.UnescapeMDTablePipes(text)
+	return mdutil.UnescapeTablePipes(strings.TrimSpace(mdutil.UnwrapSingleInlineCode(cell)))
 }
 
 func isPlaceholderRow(cells []string) bool {
@@ -340,43 +322,35 @@ func isPlaceholderRow(cells []string) bool {
 	return true
 }
 
-func isFenceClose(rawLine, inFencePrefix string) bool {
-	strippedLead := strings.TrimLeft(rawLine, " ")
-	indent := len(rawLine) - len(strippedLead)
-	return indent <= 3 &&
-		strings.HasPrefix(strippedLead, inFencePrefix) &&
-		strings.TrimSpace(strings.TrimLeft(strippedLead, inFencePrefix[:1])) == ""
+func parseFindingsDocFromLines(lines []string) *mdutil.Document {
+	if len(lines) == 0 {
+		return mdutil.ParseGFM("", mdutil.ParseOptions{})
+	}
+	return mdutil.ParseGFM(strings.Join(lines, "\n")+"\n", mdutil.ParseOptions{})
 }
 
-func findSections(lines []string) []mdSection {
+func findSectionsFromDoc(doc *mdutil.Document, lines []string) []mdSection {
 	type secStart struct {
 		heading  string
 		startIdx int
 	}
 	var starts []secStart
-	inFencePrefix := ""
 	total := len(lines)
-
-	for idx, rawLine := range lines {
-		if inFencePrefix != "" {
-			if isFenceClose(rawLine, inFencePrefix) {
-				inFencePrefix = ""
-			}
+	for _, h := range doc.Headings() {
+		idx := h.Line - 1
+		if idx < 0 || idx >= total {
 			continue
 		}
-
-		if fenceSeq, _, ok := nits.MatchFenceOpen(rawLine); ok {
-			inFencePrefix = fenceSeq
-			continue
-		}
-
-		if m2 := h2RE.FindStringSubmatch(rawLine); len(m2) == 2 {
-			heading := strings.TrimSpace(m2[1])
-			if heading != "" {
-				starts = append(starts, secStart{heading: heading, startIdx: idx})
+		rawLine := lines[idx]
+		switch h.Level {
+		case 2:
+			if strings.HasPrefix(rawLine, "##") && h.Text != "" {
+				starts = append(starts, secStart{heading: h.Text, startIdx: idx})
 			}
-		} else if idx > 0 && h1RE.MatchString(rawLine) && len(starts) > 0 {
-			starts = append(starts, secStart{heading: "", startIdx: idx})
+		case 1:
+			if idx > 0 && strings.HasPrefix(rawLine, "#") && len(starts) > 0 {
+				starts = append(starts, secStart{heading: "", startIdx: idx})
+			}
 		}
 	}
 
@@ -398,12 +372,16 @@ func findSections(lines []string) []mdSection {
 	return sections
 }
 
+func findSections(lines []string) []mdSection {
+	return findSectionsFromDoc(parseFindingsDocFromLines(lines), lines)
+}
+
 func isNewTableHeaderAt(lines []string, rowIdx, limit int, cells []string) bool {
 	if len(cells) < 2 || rowIdx+1 >= limit {
 		return false
 	}
-	nextSep, ok := nits.SplitMDTableRow(lines[rowIdx+1])
-	return ok && len(nextSep) == len(cells) && nits.IsSeparatorRow(nextSep)
+	nextSep, ok := mdutil.SplitTableRow(lines[rowIdx+1])
+	return ok && len(nextSep) == len(cells) && mdutil.IsTableSeparatorRow(nextSep)
 }
 
 func formatMalformedTableRow(lineNum, expectedCols int, cells []string, rowOK bool) string {
@@ -413,30 +391,20 @@ func formatMalformedTableRow(lineNum, expectedCols int, cells []string, rowOK bo
 	return fmt.Sprintf("line %d: expected %d columns, got %d", lineNum, expectedCols, len(cells))
 }
 
-func scanTablesInRange(lines []string, start, end int, firstOnly bool, match func(hdr []string) bool) []*mdTable {
-	inFencePrefix := ""
+func scanTablesInRangeWithMask(lines []string, fenced []bool, start, end int, firstOnly bool, match func(hdr []string) bool) []*mdTable {
 	limit := min(end, len(lines))
 	var tables []*mdTable
 	for idx := max(0, start); idx < limit-1; idx++ {
-		rawLine := lines[idx]
-		if inFencePrefix != "" {
-			if isFenceClose(rawLine, inFencePrefix) {
-				inFencePrefix = ""
-			}
+		if idx < len(fenced) && fenced[idx] {
 			continue
 		}
 
-		if fenceSeq, _, ok := nits.MatchFenceOpen(rawLine); ok {
-			inFencePrefix = fenceSeq
-			continue
-		}
-
-		hdr, ok := nits.SplitMDTableRow(rawLine)
+		hdr, ok := mdutil.SplitTableRow(lines[idx])
 		if !ok || len(hdr) < 2 {
 			continue
 		}
-		sep, ok := nits.SplitMDTableRow(lines[idx+1])
-		if !ok || len(sep) != len(hdr) || !nits.IsSeparatorRow(sep) {
+		sep, ok := mdutil.SplitTableRow(lines[idx+1])
+		if !ok || len(sep) != len(hdr) || !mdutil.IsTableSeparatorRow(sep) {
 			continue
 		}
 
@@ -445,7 +413,7 @@ func scanTablesInRange(lines []string, start, end int, firstOnly bool, match fun
 		rowIdx := idx + 2
 		for rowIdx < limit {
 			rawRow := lines[rowIdx]
-			cells, rowOK := nits.SplitMDTableRow(rawRow)
+			cells, rowOK := mdutil.SplitTableRow(rawRow)
 			if rowOK && len(cells) == len(hdr) {
 				rows = append(rows, cells)
 				rowIdx++
@@ -480,6 +448,19 @@ func scanTablesInRange(lines []string, start, end int, firstOnly bool, match fun
 	return tables
 }
 
+func scanTablesInRange(lines []string, start, end int, firstOnly bool, match func(hdr []string) bool) []*mdTable {
+	fenced := parseFindingsDocFromLines(lines).FencedCodeLineMask()
+	return scanTablesInRangeWithMask(lines, fenced, start, end, firstOnly, match)
+}
+
+func findTableInRangeWithMask(lines []string, fenced []bool, start, end int) *mdTable {
+	tables := scanTablesInRangeWithMask(lines, fenced, start, end, true, nil)
+	if len(tables) == 0 {
+		return nil
+	}
+	return tables[0]
+}
+
 func findTableInRange(lines []string, start, end int) *mdTable {
 	tables := scanTablesInRange(lines, start, end, true, nil)
 	if len(tables) == 0 {
@@ -492,7 +473,7 @@ func replaceTableRows(lines []string, table *mdTable, newRows [][]string) []stri
 	out := make([]string, 0, table.sepIdx+1+len(newRows)+(len(lines)-table.endIdx))
 	out = append(out, lines[:table.sepIdx+1]...)
 	for _, r := range newRows {
-		out = append(out, nits.FormatMDTableRow(r))
+		out = append(out, mdutil.FormatTableRow(r))
 	}
 	out = append(out, lines[table.endIdx:]...)
 	return out
@@ -510,8 +491,8 @@ func renderLines(lines []string) string {
 }
 
 func renderPerBranchScaffold(branchName, defaultBranch string) string {
-	branchCell := nits.FormatMDInlineCode(nits.EscapeMDTablePipes(branchName))
-	defaultCell := nits.FormatMDInlineCode(nits.EscapeMDTablePipes(defaultBranch))
+	branchCell := mdutil.FormatInlineCode(mdutil.EscapeTablePipes(branchName))
+	defaultCell := mdutil.FormatInlineCode(mdutil.EscapeTablePipes(defaultBranch))
 	return "# Sweep Log: " + branchCell + "\n\n" +
 		"| Branch | Status | Notes |\n" +
 		"| --- | --- | --- |\n" +
@@ -531,7 +512,7 @@ func renderPerBranchScaffold(branchName, defaultBranch string) string {
 func renderSingleFileScaffold(cfg *config.Config, branchName string) string {
 	base := templates.RenderFindingsScaffold(cfg)
 	if branchName != "" {
-		branchCell := nits.FormatMDInlineCode(nits.EscapeMDTablePipes(branchName))
+		branchCell := mdutil.FormatInlineCode(mdutil.EscapeTablePipes(branchName))
 		base = strings.Replace(base, "`<active-branch>`", branchCell, 1)
 	}
 	return base
@@ -755,7 +736,7 @@ func readExistingOrScaffold(fctx *findingsContext) ([]string, bool, error) {
 		if err != nil {
 			return nil, false, err
 		}
-		return nits.SplitLFLines(text), false, nil
+		return mdutil.SplitLFLines(text), false, nil
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return nil, false, wrapFindingsError(statErr, "unable to read findings file %s: %v", fctx.fileLabel, statErr)
 	}
@@ -766,7 +747,7 @@ func readExistingOrScaffold(fctx *findingsContext) ([]string, bool, error) {
 	} else {
 		scaffold = renderSingleFileScaffold(fctx.cfg, fctx.branch)
 	}
-	return nits.SplitLFLines(scaffold), true, nil
+	return mdutil.SplitLFLines(scaffold), true, nil
 }
 
 func wrapWriteErr(err error, useFindingsErr bool) error {
@@ -930,7 +911,7 @@ func updateBranchStatusTable(
 		case branch == "" && hasRealStarted:
 			startedVal = rawStarted
 		case startedText != nil:
-			escapedStarted := nits.EscapeMDTablePipes(*startedText)
+			escapedStarted := mdutil.EscapeTablePipes(*startedText)
 			row[startedCol] = escapedStarted
 			startedVal = escapedStarted
 		default:
@@ -940,13 +921,13 @@ func updateBranchStatusTable(
 	}
 
 	if branchCol >= 0 && branch != "" {
-		row[branchCol] = nits.FormatMDInlineCode(nits.EscapeMDTablePipes(branch))
+		row[branchCol] = mdutil.FormatInlineCode(mdutil.EscapeTablePipes(branch))
 	}
 	if statusCol >= 0 {
-		row[statusCol] = nits.EscapeMDTablePipes(statusText)
+		row[statusCol] = mdutil.EscapeTablePipes(statusText)
 	}
 	if notesCol >= 0 && notesText != nil {
-		row[notesCol] = nits.EscapeMDTablePipes(*notesText)
+		row[notesCol] = mdutil.EscapeTablePipes(*notesText)
 	}
 
 	rows[0] = row
@@ -1161,19 +1142,19 @@ func RecordFinding(ctx context.Context, repoRoot string, opts RecordOptions) (*F
 		return nil, err
 	}
 
-	idCell := nits.FormatMDInlineCode(nits.EscapeMDTablePipes(cleanID))
-	statusCell := nits.EscapeMDTablePipes(cleanStatus)
-	summaryCell := nits.EscapeMDTablePipes(cleanSummary)
+	idCell := mdutil.FormatInlineCode(mdutil.EscapeTablePipes(cleanID))
+	statusCell := mdutil.EscapeTablePipes(cleanStatus)
+	summaryCell := mdutil.EscapeTablePipes(cleanSummary)
 	triageVal := cleanTriage
 	if triageVal == "" {
 		triageVal = "Keep"
 	}
-	triageCell := nits.EscapeMDTablePipes(triageVal)
+	triageCell := mdutil.EscapeTablePipes(triageVal)
 	barVal := cleanBar
 	if barVal == "" {
 		barVal = "\u2014"
 	}
-	barCell := nits.EscapeMDTablePipes(barVal)
+	barCell := mdutil.EscapeTablePipes(barVal)
 
 	stepBullet := ""
 	if cleanStep != "" {
@@ -1183,9 +1164,9 @@ func RecordFinding(ctx context.Context, repoRoot string, opts RecordOptions) (*F
 	if fctx.storageMode == "chat" {
 		var rowMD string
 		if cleanTriage != "" || cleanBar != "" {
-			rowMD = nits.FormatMDTableRow([]string{idCell, triageCell, barCell, statusCell, summaryCell})
+			rowMD = mdutil.FormatTableRow([]string{idCell, triageCell, barCell, statusCell, summaryCell})
 		} else {
-			rowMD = nits.FormatMDTableRow([]string{idCell, statusCell, summaryCell})
+			rowMD = mdutil.FormatTableRow([]string{idCell, statusCell, summaryCell})
 		}
 		var snippetLines []string
 		if cleanBranchStatus != "" {
@@ -1248,7 +1229,7 @@ func RecordFinding(ctx context.Context, repoRoot string, opts RecordOptions) (*F
 					cleanBar != "",
 				)
 				newRows = append(newRows, updatedRow)
-				renderedRow = nits.FormatMDTableRow(updatedRow)
+				renderedRow = mdutil.FormatTableRow(updatedRow)
 				updatedExisting = true
 			} else {
 				newRows = append(newRows, existing)
@@ -1273,7 +1254,7 @@ func RecordFinding(ctx context.Context, repoRoot string, opts RecordOptions) (*F
 				false,
 			)
 			filtered = append(filtered, appended)
-			renderedRow = nits.FormatMDTableRow(appended)
+			renderedRow = mdutil.FormatTableRow(appended)
 			newRows = filtered
 		}
 		lines = replaceTableRows(lines, table, newRows)
@@ -1282,11 +1263,11 @@ func RecordFinding(ctx context.Context, repoRoot string, opts RecordOptions) (*F
 		if cleanTriage != "" || cleanBar != "" {
 			hdrLine = "| ID | Triage | Bar | Status | Summary |"
 			sepLine = "| --- | --- | --- | --- | --- |"
-			renderedRow = nits.FormatMDTableRow([]string{idCell, triageCell, barCell, statusCell, summaryCell})
+			renderedRow = mdutil.FormatTableRow([]string{idCell, triageCell, barCell, statusCell, summaryCell})
 		} else {
 			hdrLine = "| ID | Status | Summary |"
 			sepLine = "| --- | --- | --- |"
-			renderedRow = nits.FormatMDTableRow([]string{idCell, statusCell, summaryCell})
+			renderedRow = mdutil.FormatTableRow([]string{idCell, statusCell, summaryCell})
 		}
 		if keptSec != nil {
 			insertAt := keptSec.endIdx
@@ -1343,17 +1324,17 @@ func DropFinding(ctx context.Context, repoRoot string, opts DropOptions) (*Findi
 		return nil, err
 	}
 
-	idCell := nits.FormatMDInlineCode(nits.EscapeMDTablePipes(cleanID))
+	idCell := mdutil.FormatInlineCode(mdutil.EscapeTablePipes(cleanID))
 	var droppedDetail string
 	if cleanSummary != "" {
 		droppedDetail = fmt.Sprintf("%s \u2014 Dropped: %s (%s)", cleanSummary, cleanReason, timestamp)
 	} else {
 		droppedDetail = fmt.Sprintf("%s (%s)", cleanReason, timestamp)
 	}
-	droppedDetailCell := nits.EscapeMDTablePipes(droppedDetail)
+	droppedDetailCell := mdutil.EscapeTablePipes(droppedDetail)
 
 	if fctx.storageMode == "chat" {
-		rowMD := nits.FormatMDTableRow([]string{idCell, "Dropped", droppedDetailCell})
+		rowMD := mdutil.FormatTableRow([]string{idCell, "Dropped", droppedDetailCell})
 		return &FindingsActionResult{
 			Action:           "drop",
 			Mode:             fctx.mode,
@@ -1427,7 +1408,7 @@ func DropFinding(ctx context.Context, repoRoot string, opts DropOptions) (*Findi
 			if cleanSummary != "" {
 				existing[textCol] = droppedDetailCell
 			} else if prior != "" && !placeholderMarkers[strings.ToLower(prior)] && candidateTable == keptTable {
-				suffix := nits.EscapeMDTablePipes(fmt.Sprintf("Dropped: %s (%s)", cleanReason, timestamp))
+				suffix := mdutil.EscapeTablePipes(fmt.Sprintf("Dropped: %s (%s)", cleanReason, timestamp))
 				existing[textCol] = prior + " \u2014 " + suffix
 			} else {
 				existing[textCol] = droppedDetailCell
@@ -1437,7 +1418,7 @@ func DropFinding(ctx context.Context, repoRoot string, opts DropOptions) (*Findi
 		newRows := make([][]string, len(candidateTable.rows))
 		copy(newRows, candidateTable.rows)
 		newRows[matchIdx] = existing
-		renderedRow = nits.FormatMDTableRow(existing)
+		renderedRow = mdutil.FormatTableRow(existing)
 		lines = replaceTableRows(lines, candidateTable, newRows)
 		updatedExisting = true
 		break
@@ -1468,10 +1449,10 @@ func DropFinding(ctx context.Context, repoRoot string, opts DropOptions) (*Findi
 				false,
 			)
 			newRows = append(newRows, appended)
-			renderedRow = nits.FormatMDTableRow(appended)
+			renderedRow = mdutil.FormatTableRow(appended)
 			lines = replaceTableRows(lines, targetTable, newRows)
 		} else {
-			renderedRow = nits.FormatMDTableRow([]string{idCell, "Dropped", droppedDetailCell})
+			renderedRow = mdutil.FormatTableRow([]string{idCell, "Dropped", droppedDetailCell})
 			lines = appendMarkdownTableSection(
 				lines,
 				"## Dropped Findings",
@@ -1616,7 +1597,7 @@ func clearActiveBranchRows(lines []string) ([]string, int) {
 	for _, edit := range edits {
 		out = append(out, lines[cursor:edit.table.sepIdx+1]...)
 		for _, r := range edit.keptRows {
-			out = append(out, nits.FormatMDTableRow(r))
+			out = append(out, mdutil.FormatTableRow(r))
 		}
 		cursor = edit.table.endIdx
 	}
@@ -1642,15 +1623,15 @@ func CompleteBranch(ctx context.Context, repoRoot string, opts CompleteOptions) 
 	}
 
 	statusLabel := fmt.Sprintf("Completed (%s)", timestamp)
-	branchCell := nits.FormatMDInlineCode(nits.EscapeMDTablePipes(fctx.branch))
+	branchCell := mdutil.FormatInlineCode(mdutil.EscapeTablePipes(fctx.branch))
 	shaCell := "\u2014"
 	if cleanSHA != "" {
-		shaCell = nits.FormatMDInlineCode(cleanSHA)
+		shaCell = mdutil.FormatInlineCode(cleanSHA)
 	}
-	summaryCell := nits.EscapeMDTablePipes(cleanSummary)
+	summaryCell := mdutil.EscapeTablePipes(cleanSummary)
 
 	if fctx.storageMode == "chat" {
-		rowMD := nits.FormatMDTableRow([]string{branchCell, "\u2014", timestamp, shaCell, summaryCell})
+		rowMD := mdutil.FormatTableRow([]string{branchCell, "\u2014", timestamp, shaCell, summaryCell})
 		return &FindingsActionResult{
 			Action:           "complete",
 			Mode:             fctx.mode,
@@ -1692,10 +1673,10 @@ func CompleteBranch(ctx context.Context, repoRoot string, opts CompleteOptions) 
 			notesText = fmt.Sprintf("%s (merge commit `%s`)", cleanSummary, cleanSHA)
 		}
 		lines, _ = updateBranchStatusTable(lines, "per_branch_dir", fctx.branch, statusLabel, &notesText, nil)
-		renderedRow = nits.FormatMDTableRow([]string{
+		renderedRow = mdutil.FormatTableRow([]string{
 			branchCell,
-			nits.EscapeMDTablePipes(statusLabel),
-			nits.EscapeMDTablePipes(notesText),
+			mdutil.EscapeTablePipes(statusLabel),
+			mdutil.EscapeTablePipes(notesText),
 		})
 	} else {
 		var startedVal string
@@ -1763,7 +1744,7 @@ func CompleteBranch(ctx context.Context, repoRoot string, opts CompleteOptions) 
 						existing[sumCol] = summaryCell
 					}
 					newRows = append(newRows, existing)
-					renderedRow = nits.FormatMDTableRow(existing)
+					renderedRow = mdutil.FormatTableRow(existing)
 					updatedExisting = true
 					continue
 				}
@@ -1774,12 +1755,12 @@ func CompleteBranch(ctx context.Context, repoRoot string, opts CompleteOptions) 
 				prepended = append(prepended, compRow)
 				prepended = append(prepended, newRows...)
 				newRows = prepended
-				renderedRow = nits.FormatMDTableRow(compRow)
+				renderedRow = mdutil.FormatTableRow(compRow)
 			}
 			lines = replaceTableRows(lines, compTable, newRows)
 		} else {
 			compRow := []string{branchCell, startedVal, timestamp, shaCell, summaryCell}
-			renderedRow = nits.FormatMDTableRow(compRow)
+			renderedRow = mdutil.FormatTableRow(compRow)
 			lines = appendMarkdownTableSection(
 				lines,
 				"## Completed Branches",
@@ -2126,7 +2107,7 @@ func ArchiveFindings(ctx context.Context, repoRoot string, opts ArchiveOptions) 
 		return nil, err
 	}
 
-	lines := nits.SplitLFLines(mainText)
+	lines := mdutil.SplitLFLines(mainText)
 	sections := findSections(lines)
 	compSec := findSectionByKeywords(sections, []string{"completed branches"})
 	if compSec == nil {
@@ -2224,7 +2205,7 @@ func ArchiveFindings(ctx context.Context, repoRoot string, opts ArchiveOptions) 
 		if err != nil {
 			return nil, err
 		}
-		archLines = nits.SplitLFLines(existingArchiveText)
+		archLines = mdutil.SplitLFLines(existingArchiveText)
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return nil, wrapFindingsError(statErr, "unable to read archive file %s: %v", archiveLabel, statErr)
 	} else {
@@ -2233,8 +2214,8 @@ func ArchiveFindings(ctx context.Context, repoRoot string, opts ArchiveOptions) 
 			"",
 			fmt.Sprintf("Completed branch history archived from `%s`.", fctx.fileLabel),
 			"",
-			nits.FormatMDTableRow(compTable.headerCells),
-			nits.FormatMDTableRow(compTable.sepCells),
+			mdutil.FormatTableRow(compTable.headerCells),
+			mdutil.FormatTableRow(compTable.sepCells),
 		}
 	}
 
@@ -2245,7 +2226,7 @@ func ArchiveFindings(ctx context.Context, repoRoot string, opts ArchiveOptions) 
 		for _, r := range archTable.rows {
 			if !isPlaceholderRow(r) {
 				existingReal = append(existingReal, r)
-				existingRendered[nits.FormatMDTableRow(r)] = true
+				existingRendered[mdutil.FormatTableRow(r)] = true
 			}
 		}
 		mergedArchRows := make([][]string, len(existingReal), len(existingReal)+len(toArchive))
@@ -2254,7 +2235,7 @@ func ArchiveFindings(ctx context.Context, repoRoot string, opts ArchiveOptions) 
 		colMapInfo := buildArchiveColMap(compTable.headerCells, archTable.headerCells)
 		for _, row := range toArchive {
 			reconciled := reconcileArchiveRow(row, compTable.headerCells, archTable.headerCells, &colMapInfo)
-			rendered := nits.FormatMDTableRow(reconciled)
+			rendered := mdutil.FormatTableRow(reconciled)
 			if !existingRendered[rendered] {
 				existingRendered[rendered] = true
 				mergedArchRows = append(mergedArchRows, reconciled)
@@ -2272,11 +2253,11 @@ func ArchiveFindings(ctx context.Context, repoRoot string, opts ArchiveOptions) 
 			out = append(out, "")
 		}
 		out = append(out,
-			nits.FormatMDTableRow(compTable.headerCells),
-			nits.FormatMDTableRow(compTable.sepCells),
+			mdutil.FormatTableRow(compTable.headerCells),
+			mdutil.FormatTableRow(compTable.sepCells),
 		)
 		for _, row := range toArchive {
-			rendered := nits.FormatMDTableRow(row)
+			rendered := mdutil.FormatTableRow(row)
 			if !existingSet[rendered] {
 				existingSet[rendered] = true
 				out = append(out, rendered)

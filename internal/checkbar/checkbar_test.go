@@ -20,6 +20,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
@@ -1003,7 +1004,7 @@ func TestCheckBarPrescreensAndUntrackedAdversarial(t *testing.T) {
 	// Binary untracked file with NUL byte + secret-like text (must be skipped!)
 	writeFileTest(t, repo, "src/blob.bin", "\x00"+fakeGH+"\n")
 	// Oversized untracked file (> 256 KiB) with secret at start (must be skipped by bounded read!)
-	oversized := "TOKEN = \"" + fakeGH + "\"\n" + strings.Repeat("x", maxUntrackedFileBytes+64)
+	oversized := "TOKEN = \"" + fakeGH + "\"\n" + strings.Repeat("x", int(gitutil.DefaultMaxUntrackedFileBytes)+64)
 	writeFileTest(t, repo, "src/huge_untracked.py", oversized)
 
 	// Symlinked untracked file pointing outside repo with secret (must be rejected fail-closed!)
@@ -1253,25 +1254,25 @@ func CalculateInvoiceSum(amounts []int, rebatePct int, levyRate int) int {
 func TestCheckBarLinearPerformanceAndAdversarialInputs(t *testing.T) {
 	t.Parallel()
 
-	// 1. 100k unmatched backticks in stripInlineCodeSpans must stay strictly linear O(N)
+	// 1. 100k unmatched backticks in mdutil.StripInlineCodeSpans must stay strictly linear O(N)
 	t0 := time.Now()
 	ticks100k := strings.Repeat("`a", 50_000)
 	// Odd number of single ticks + alternating distinct lengths
 	unmatched := "`" + strings.Repeat("`` ", 33_333)
-	_ = stripInlineCodeSpans(ticks100k)
-	_ = stripInlineCodeSpans(unmatched)
+	_ = mdutil.StripInlineCodeSpans(ticks100k)
+	_ = mdutil.StripInlineCodeSpans(unmatched)
 	// 100k distinct-ish unmatched single backticks interleaved with increasing runs
 	var distinctTicks strings.Builder
 	for k := 1; k <= 400; k++ {
 		distinctTicks.WriteString(strings.Repeat("`", k))
 		distinctTicks.WriteByte(' ')
 	}
-	gotDistinct := stripInlineCodeSpans(distinctTicks.String())
+	gotDistinct := mdutil.StripInlineCodeSpans(distinctTicks.String())
 	if gotDistinct != distinctTicks.String() {
 		t.Errorf("unmatched distinct backtick runs should be preserved verbatim")
 	}
 	if elapsed := time.Since(t0); elapsed > linearUnitTimeBudget {
-		t.Errorf("stripInlineCodeSpans took %v on adversarial backticks (expected < %v)", elapsed, linearUnitTimeBudget)
+		t.Errorf("mdutil.StripInlineCodeSpans took %v on adversarial backticks (expected < %v)", elapsed, linearUnitTimeBudget)
 	}
 
 	// 2. Long comma-separated digits, unclosed distinct backticks, and 5,000 dense figures
@@ -1368,7 +1369,7 @@ func TestCheckBarLinearPerformanceAndAdversarialInputs(t *testing.T) {
 			},
 		}
 		for _, tc := range cases {
-			var acc diffChunkAccumulator
+			var acc gitutil.DiffChunkAccumulator
 			ref := ""
 			for _, ch := range tc.chunks {
 				acc.Append(ch)
@@ -1387,7 +1388,7 @@ func TestCheckBarLinearPerformanceAndAdversarialInputs(t *testing.T) {
 
 		// Linear-time sanity check across thousands of multi-batch chunks.
 		tStart := time.Now()
-		var largeAcc diffChunkAccumulator
+		var largeAcc gitutil.DiffChunkAccumulator
 		chunk := strings.Repeat("x", 255) // no trailing newline -> separator inserted between batches
 		const batches = 5_000
 		for i := 0; i < batches; i++ {
@@ -1813,19 +1814,20 @@ func TestCheckBarCaseInsensitiveMonorepoSubpath(t *testing.T) {
 	}
 
 	porcelainZ := "M  packages/pkga/docs/intent.md\x00AD packages/pkga/src/secret.py\x00?? packages/pkga/src/new.py\x00"
-	porcChanged := parsePorcelainChangedPathsZ(porcelainZ, "Packages/PkgA", true)
+	porcelainEntries := gitutil.ParsePorcelainZ(porcelainZ)
+	porcChanged := gitutil.PorcelainChangedPaths(porcelainEntries, "Packages/PkgA", true)
 	if len(porcChanged) != 3 || porcChanged[0] != "docs/intent.md" || porcChanged[1] != "src/secret.py" || porcChanged[2] != "src/new.py" {
-		t.Fatalf("parsePorcelainChangedPathsZ(ci=true) = %v", porcChanged)
+		t.Fatalf("PorcelainChangedPaths(ci=true) = %v", porcChanged)
 	}
 
-	untracked := parsePorcelainUntrackedZ(porcelainZ, "Packages/PkgA", true)
-	if len(untracked) != 1 || untracked[0].rel != "src/new.py" {
-		t.Fatalf("parsePorcelainUntrackedZ(ci=true) = %+v", untracked)
+	untracked := gitutil.PorcelainUntrackedPaths(porcelainEntries, "Packages/PkgA", true)
+	if len(untracked) != 1 || untracked[0].Rel != "src/new.py" {
+		t.Fatalf("PorcelainUntrackedPaths(ci=true) = %+v", untracked)
 	}
 
-	divergent := parsePorcelainDivergentZ(porcelainZ, "Packages/PkgA", nil, true)
-	if len(divergent) != 1 || divergent[0].rel != "src/secret.py" {
-		t.Fatalf("parsePorcelainDivergentZ(ci=true) = %+v", divergent)
+	divergent := gitutil.PorcelainDivergentPaths(porcelainEntries, "Packages/PkgA", true, gitutil.PorcelainDivergentWorktree, nil)
+	if len(divergent) != 1 || divergent[0].Rel != "src/secret.py" {
+		t.Fatalf("PorcelainDivergentPaths(ci=true) = %+v", divergent)
 	}
 
 	// 3. PRE130B-SEC-7: all 4 gates + readStagedBlobs ambiguity/symlink under core.ignorecase=true
@@ -1969,14 +1971,14 @@ repo_dir = ".stewardkit/specialists"
 		if gerr != nil {
 			t.Fatalf("cache.get: %v", gerr)
 		}
-		blobs, berr := cache.readStagedBlobs(gctx, []string{"subdir/docs/dup.md", "SubDir/docs/sym.md"}, 64*1024)
+		blobs, berr := cache.readStagedUTF8Blobs(gctx, []string{"subdir/docs/dup.md", "SubDir/docs/sym.md"}, 64*1024)
 		if berr != nil {
-			t.Fatalf("readStagedBlobs: %v", berr)
+			t.Fatalf("readStagedUTF8Blobs: %v", berr)
 		}
-		if dupRes := blobs["subdir/docs/dup.md"]; !dupRes.found || dupRes.err != nil || dupRes.content != "upper\n" {
-			t.Errorf("case-insensitive staged entry = %+v, want found=true content=%q", dupRes, "upper\n")
+		if dupRes := blobs["subdir/docs/dup.md"]; !dupRes.Found || dupRes.Err != nil || dupRes.Content != "upper\n" {
+			t.Errorf("case-insensitive staged entry = %+v, want Found=true Content=%q", dupRes, "upper\n")
 		}
-		if symRes := blobs["SubDir/docs/sym.md"]; !symRes.found || !errors.Is(symRes.err, fsutil.ErrSymlinkOrJunction) {
+		if symRes := blobs["SubDir/docs/sym.md"]; !symRes.Found || !errors.Is(symRes.Err, fsutil.ErrSymlinkOrJunction) {
 			t.Errorf("case-folded staged symlink = %+v, want ErrSymlinkOrJunction", symRes)
 		}
 	})
@@ -2254,31 +2256,31 @@ func TestCheckBarSharedGitContextEdgeCases(t *testing.T) {
 		manyPaths[i] = "docs/nits/category_" + strings.Repeat("x", 30) + "_" + string(rune('a'+(i%26))) + ".md"
 	}
 	tightBudget := 512
-	bounded := appendBoundedExcludePathspecs("/repo", baseArgs, manyPaths, tightBudget)
+	bounded := gitutil.AppendBoundedExcludePathspecs("/repo", baseArgs, manyPaths, tightBudget)
 	if len(bounded) <= len(baseArgs) || len(bounded) >= len(baseArgs)+len(manyPaths) {
-		t.Errorf("appendBoundedExcludePathspecs len = %d, want strictly between %d and %d", len(bounded), len(baseArgs), len(baseArgs)+len(manyPaths))
+		t.Errorf("AppendBoundedExcludePathspecs len = %d, want strictly between %d and %d", len(bounded), len(baseArgs), len(baseArgs)+len(manyPaths))
 	}
-	if gotEst := estimateCmdBytes("/repo", bounded); gotEst > tightBudget {
-		t.Errorf("appendBoundedExcludePathspecs estimated %d bytes, want <= %d", gotEst, tightBudget)
+	if gotEst := gitutil.EstimateCmdBytes("/repo", bounded); gotEst > tightBudget {
+		t.Errorf("AppendBoundedExcludePathspecs estimated %d bytes, want <= %d", gotEst, tightBudget)
 	}
-	batches := chunkLiteralPathspecs("/repo", baseArgs, manyPaths, false, tightBudget)
+	batches := gitutil.ChunkLiteralPathspecs("/repo", baseArgs, manyPaths, false, tightBudget)
 	if len(batches) < 2 {
-		t.Fatalf("chunkLiteralPathspecs expected >= 2 batches under tight budget, got %d", len(batches))
+		t.Fatalf("ChunkLiteralPathspecs expected >= 2 batches under tight budget, got %d", len(batches))
 	}
-	icaseBatches := chunkLiteralPathspecs("/repo", baseArgs, manyPaths[:2], true, tightBudget)
+	icaseBatches := gitutil.ChunkLiteralPathspecs("/repo", baseArgs, manyPaths[:2], true, tightBudget)
 	if len(icaseBatches) == 0 || !strings.HasPrefix(icaseBatches[0][0], ":(icase,literal)") {
-		t.Fatalf("chunkLiteralPathspecs(icase=true) = %v, want :(icase,literal) prefix", icaseBatches)
+		t.Fatalf("ChunkLiteralPathspecs(icase=true) = %v, want :(icase,literal) prefix", icaseBatches)
 	}
 	totalChunked := 0
 	for i, batch := range batches {
 		totalChunked += len(batch)
 		batchArgs := append(append([]string{}, baseArgs...), batch...)
-		if est := estimateCmdBytes("/repo", batchArgs); est > tightBudget {
-			t.Errorf("chunkLiteralPathspecs batch %d estimated %d bytes, want <= %d", i, est, tightBudget)
+		if est := gitutil.EstimateCmdBytes("/repo", batchArgs); est > tightBudget {
+			t.Errorf("ChunkLiteralPathspecs batch %d estimated %d bytes, want <= %d", i, est, tightBudget)
 		}
 	}
 	if totalChunked != len(manyPaths) {
-		t.Errorf("chunkLiteralPathspecs total = %d, want %d", totalChunked, len(manyPaths))
+		t.Errorf("ChunkLiteralPathspecs total = %d, want %d", totalChunked, len(manyPaths))
 	}
 }
 
@@ -2495,26 +2497,29 @@ func TestCheckBarR3_1CommittedHeadSecretMaskedByStagedChanges(t *testing.T) {
 			"!! src/ignored.py",
 		}, "\x00") + "\x00"
 
-		got := parsePorcelainHeadDivergentZ(raw, "", exempt, false)
-		want := []porcelainPathEntry{
-			{gitPath: "src/from_exempt_dest.py", rel: "src/from_exempt_dest.py"},
-			{gitPath: "src/overwrite_dest.py", rel: "src/overwrite_dest.py"},
-			{gitPath: "src/clean_src.py", rel: "src/clean_src.py"},
-			{gitPath: "src/copy_dest.py", rel: "src/copy_dest.py"},
-			{gitPath: "src/copy_src.py", rel: "src/copy_src.py"},
-			{gitPath: "src/unmerged_au.py", rel: "src/unmerged_au.py"},
-			{gitPath: "src/unmerged_aa.py", rel: "src/unmerged_aa.py"},
-			{gitPath: "src/unmerged_uu.py", rel: "src/unmerged_uu.py"},
-			{gitPath: "src/mod.py", rel: "src/mod.py"},
-			{gitPath: "src/del.py", rel: "src/del.py"},
-			{gitPath: "src/typechange.py", rel: "src/typechange.py"},
+		allowNonExempt := func(rel, _ string, inside bool) bool {
+			return inside && rel != "" && rel != "." && !prescreens.IsPathExempt(rel, exempt)
+		}
+		got := gitutil.PorcelainDivergentPaths(gitutil.ParsePorcelainZ(raw), "", false, gitutil.PorcelainDivergentHead, allowNonExempt)
+		want := []gitutil.PorcelainPath{
+			{GitPath: "src/from_exempt_dest.py", Rel: "src/from_exempt_dest.py"},
+			{GitPath: "src/overwrite_dest.py", Rel: "src/overwrite_dest.py"},
+			{GitPath: "src/clean_src.py", Rel: "src/clean_src.py"},
+			{GitPath: "src/copy_dest.py", Rel: "src/copy_dest.py"},
+			{GitPath: "src/copy_src.py", Rel: "src/copy_src.py"},
+			{GitPath: "src/unmerged_au.py", Rel: "src/unmerged_au.py"},
+			{GitPath: "src/unmerged_aa.py", Rel: "src/unmerged_aa.py"},
+			{GitPath: "src/unmerged_uu.py", Rel: "src/unmerged_uu.py"},
+			{GitPath: "src/mod.py", Rel: "src/mod.py"},
+			{GitPath: "src/del.py", Rel: "src/del.py"},
+			{GitPath: "src/typechange.py", Rel: "src/typechange.py"},
 		}
 		if len(got) != len(want) {
-			t.Fatalf("parsePorcelainHeadDivergentZ len = %d (%+v), want %d (%+v)", len(got), got, len(want), want)
+			t.Fatalf("PorcelainDivergentPaths(Head) len = %d (%+v), want %d (%+v)", len(got), got, len(want), want)
 		}
 		for i := range want {
 			if got[i] != want[i] {
-				t.Errorf("parsePorcelainHeadDivergentZ[%d] = %+v, want %+v", i, got[i], want[i])
+				t.Errorf("PorcelainDivergentPaths(Head)[%d] = %+v, want %+v", i, got[i], want[i])
 			}
 		}
 
@@ -2526,23 +2531,24 @@ func TestCheckBarR3_1CommittedHeadSecretMaskedByStagedChanges(t *testing.T) {
 			"M  packages/pkgb/src/outside.py",
 		}, "\x00") + "\x00"
 
-		gotCI := parsePorcelainHeadDivergentZ(monoRaw, "Packages/PkgA", exempt, true)
-		wantCI := []porcelainPathEntry{
-			{gitPath: "packages/pkga/src/secret.py", rel: "src/secret.py"},
-			{gitPath: "packages/pkga/src/conflict.py", rel: "src/conflict.py"},
+		monoEntries := gitutil.ParsePorcelainZ(monoRaw)
+		gotCI := gitutil.PorcelainDivergentPaths(monoEntries, "Packages/PkgA", true, gitutil.PorcelainDivergentHead, allowNonExempt)
+		wantCI := []gitutil.PorcelainPath{
+			{GitPath: "packages/pkga/src/secret.py", Rel: "src/secret.py"},
+			{GitPath: "packages/pkga/src/conflict.py", Rel: "src/conflict.py"},
 		}
 		if len(gotCI) != len(wantCI) {
-			t.Fatalf("parsePorcelainHeadDivergentZ(ci=true) = %+v, want %+v", gotCI, wantCI)
+			t.Fatalf("PorcelainDivergentPaths(Head, ci=true) = %+v, want %+v", gotCI, wantCI)
 		}
 		for i := range wantCI {
 			if gotCI[i] != wantCI[i] {
-				t.Errorf("parsePorcelainHeadDivergentZ(ci=true)[%d] = %+v, want %+v", i, gotCI[i], wantCI[i])
+				t.Errorf("PorcelainDivergentPaths(Head, ci=true)[%d] = %+v, want %+v", i, gotCI[i], wantCI[i])
 			}
 		}
 
 		// Case-sensitive mode rejects mismatched subpath casing
-		if gotCS := parsePorcelainHeadDivergentZ(monoRaw, "Packages/PkgA", exempt, false); len(gotCS) != 0 {
-			t.Errorf("parsePorcelainHeadDivergentZ(ci=false) = %+v, want empty", gotCS)
+		if gotCS := gitutil.PorcelainDivergentPaths(monoEntries, "Packages/PkgA", false, gitutil.PorcelainDivergentHead, allowNonExempt); len(gotCS) != 0 {
+			t.Errorf("PorcelainDivergentPaths(Head, ci=false) = %+v, want empty", gotCS)
 		}
 	})
 }
@@ -6180,7 +6186,11 @@ func TestCheckBarWave4AGates(t *testing.T) {
 			caseInsensitive: true,
 		}
 		matchedRel, matchedGit := filterStagedMarkdownPaths(
-			[]string{"docs/\u212a/a.md", "docs/\u212a/sub/b.md", "docs/other/c.md"},
+			[]gitutil.StagedIndexEntry{
+				{GitPath: "docs/\u212a/a.md"},
+				{GitPath: "docs/\u212a/sub/b.md"},
+				{GitPath: "docs/other/c.md"},
+			},
 			"docs/k",
 			gctx,
 			isMarkdownFileExt,
@@ -6548,71 +6558,33 @@ exempt_review_files = ["docs/nits"]
 		}
 		rawPayload := rawBuf.String()
 
-		// 1. When caseInsensitive=false, stagedIndexLower must remain nil (zero wasted work).
-		csCache := &gitContextCache{}
-		if got := csCache.recordStagedIndexEntries(rawPayload, false); len(got) != totalCollisions {
-			t.Fatalf("case-sensitive recordStagedIndexEntries len = %d, want %d", len(got), totalCollisions)
-		}
-		if csCache.stagedIndexLower != nil {
-			t.Errorf("case-sensitive recordStagedIndexEntries populated stagedIndexLower (len=%d), want nil", len(csCache.stagedIndexLower))
-		}
-
-		// 2. When caseInsensitive=true, recording 4,096 entries and resolving via flat
-		// exact + lowercase lookup completes in linear time with sticky symlink taint.
-		ciCache := &gitContextCache{}
+		// 1. Parsing 4,096 case-collision staged index entries completes in strictly linear time.
 		start := time.Now()
-		recorded := ciCache.recordStagedIndexEntries(rawPayload, true)
-		if len(recorded) != totalCollisions {
-			t.Fatalf("case-insensitive recordStagedIndexEntries len = %d, want %d", len(recorded), totalCollisions)
+		parsed := gitutil.ParseLsFilesStageEntries(rawPayload)
+		if len(parsed) != totalCollisions {
+			t.Fatalf("ParseLsFilesStageEntries len = %d, want %d", len(parsed), totalCollisions)
 		}
-		for _, gp := range recorded {
-			ent := ciCache.resolveStagedIndexEntry(gp, true)
-			if !ent.exists || ent.oid != fakeOID {
-				t.Fatalf("resolveStagedIndexEntry(%q) = %+v, want exists=true oid=%s", gp, ent, fakeOID)
-			}
-		}
-		// Case-insensitive lookup for an unrecorded case variant hits stagedIndexLower.
-		lowerEnt := ciCache.resolveStagedIndexEntry("DOCS/"+strings.ToUpper(baseLetters)+".MD", true)
-		if !lowerEnt.exists || lowerEnt.oid != fakeOID {
-			t.Fatalf("case-insensitive fallback resolveStagedIndexEntry = %+v, want exists=true", lowerEnt)
-		}
-		elapsed := time.Since(start)
-		if elapsed > linearUnitTimeBudget {
-			t.Errorf("4096-way staged indexing + resolves took %v, exceeded linear budget %v", elapsed, linearUnitTimeBudget)
+		if elapsed := time.Since(start); elapsed > linearUnitTimeBudget {
+			t.Errorf("4096-way ParseLsFilesStageEntries took %v, exceeded linear budget %v", elapsed, linearUnitTimeBudget)
 		}
 
-		// 3. Updating an entry in the lowercase bucket to a 120000 symlink propagates sticky
-		// isLink/nonReg taint into stagedIndexLower.
-		symlinkUpdate := fmt.Sprintf("120000 %s 0\tdocs/%s.md\x00", fakeOID, strings.ToUpper(baseLetters))
-		ciCache.recordStagedIndexEntries(symlinkUpdate, true)
-		linkEnt := ciCache.resolveStagedIndexEntry("DOCS/"+baseLetters+".md", true)
-		if !linkEnt.exists || !linkEnt.isLink || !linkEnt.nonReg || linkEnt.mode != "120000" {
-			t.Fatalf("after symlink update in lowercase bucket, resolveStagedIndexEntry = %+v, want isLink=true/nonReg=true/mode=120000", linkEnt)
-		}
-
-		// 4. Sticky nonReg taint preservation (PRE130B-R2-4): multi-stage (single batch) and
-		// multi-batch merges of a 160000 gitlink + 100644 regular file must preserve nonReg=true.
-		multiStageDst := make(map[string]stagedIndexEntry)
+		// 2. Sticky nonReg taint preservation (PRE130B-R2-4): multi-stage merges of a
+		// 160000 gitlink + 100644 regular file must preserve NonReg=true and mode 160000.
 		multiStageRaw := fmt.Sprintf(
 			"100644 %s 0\tsubmod/file.go\x00160000 %s 2\tsubmod/file.go\x00160000 %s 2\tsubmod/ours.go\x00100644 %s 3\tsubmod/ours.go\x00",
 			fakeOID, fakeOID, fakeOID, fakeOID,
 		)
-		parseLsFilesStageZ(multiStageRaw, multiStageDst)
-		msEnt := multiStageDst["submod/file.go"]
-		if !msEnt.exists || !msEnt.nonReg || msEnt.isLink || msEnt.mode != "160000" {
-			t.Errorf("multi-stage 100644(s0)+160000(s2) entry = %+v, want exists=true, nonReg=true, isLink=false, mode=160000", msEnt)
+		multiStageByPath := make(map[string]gitutil.StagedIndexEntry)
+		for _, ent := range gitutil.ParseLsFilesStageEntries(multiStageRaw) {
+			multiStageByPath[ent.GitPath] = ent
 		}
-		oursEnt := multiStageDst["submod/ours.go"]
-		if !oursEnt.exists || !oursEnt.nonReg || oursEnt.isLink || oursEnt.mode != "160000" {
-			t.Errorf("multi-stage 160000(s2)+100644(s3) entry = %+v, want exists=true, nonReg=true, isLink=false, mode=160000", oursEnt)
+		msEnt, msOK := multiStageByPath["submod/file.go"]
+		if !msOK || !msEnt.NonReg || msEnt.IsLink || msEnt.Mode != "160000" {
+			t.Errorf("multi-stage 100644(s0)+160000(s2) entry = %+v, want NonReg=true, IsLink=false, Mode=160000", msEnt)
 		}
-
-		multiBatchDst := make(map[string]stagedIndexEntry)
-		parseLsFilesStageZ(fmt.Sprintf("160000 %s 0\tsubmod/dir\x00", fakeOID), multiBatchDst)
-		parseLsFilesStageZ(fmt.Sprintf("100644 %s 0\tsubmod/dir\x00", fakeOID), multiBatchDst)
-		mbEnt := multiBatchDst["submod/dir"]
-		if !mbEnt.exists || !mbEnt.nonReg || mbEnt.isLink || mbEnt.mode != "160000" {
-			t.Errorf("multi-batch 160000 then 100644 entry = %+v, want exists=true, nonReg=true, isLink=false, mode=160000", mbEnt)
+		oursEnt, oursOK := multiStageByPath["submod/ours.go"]
+		if !oursOK || !oursEnt.NonReg || oursEnt.IsLink || oursEnt.Mode != "160000" {
+			t.Errorf("multi-stage 160000(s2)+100644(s3) entry = %+v, want NonReg=true, IsLink=false, Mode=160000", oursEnt)
 		}
 	})
 

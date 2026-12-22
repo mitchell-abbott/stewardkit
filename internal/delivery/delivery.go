@@ -1115,35 +1115,6 @@ func validateDeliveryGitRef(ref, label string) (string, error) {
 	return validRef, nil
 }
 
-func parsePorcelainZ(raw, repoSubpath string, caseInsensitive bool) []string {
-	dirty := []string{}
-	if raw == "" {
-		return dirty
-	}
-	tokens := strings.Split(raw, "\x00")
-	seen := make(map[string]bool)
-	idx := 0
-	total := len(tokens)
-	for idx < total {
-		entry := tokens[idx]
-		idx++
-		if len(entry) < 4 {
-			continue
-		}
-		xy := entry[:2]
-		pathStr := entry[3:]
-		rel, _ := prescreens.ToRepoRel(pathStr, repoSubpath, caseInsensitive)
-		if rel != "" && !seen[rel] {
-			seen[rel] = true
-			dirty = append(dirty, rel)
-		}
-		if strings.ContainsAny(xy, "RC") && idx < total {
-			idx++
-		}
-	}
-	return dirty
-}
-
 type diffNameStatusEntry struct {
 	isRenameOrCopy bool
 	oldGit         string
@@ -1185,38 +1156,6 @@ func changedPathsFromDiffEntries(entries []diffNameStatusEntry, repoSubpath stri
 			rel, inside := prescreens.ToRepoRel(ent.gitPath, repoSubpath, caseInsensitive)
 			if inside && rel != "" && rel != "." {
 				out = append(out, rel)
-			}
-		}
-	}
-	return out
-}
-
-func parsePorcelainChangedPathsZ(raw, repoSubpath string, caseInsensitive bool) []string {
-	tokens := strings.Split(raw, "\x00")
-	var out []string
-	idx := 0
-	total := len(tokens)
-	for idx < total {
-		entry := tokens[idx]
-		idx++
-		if len(entry) < 4 {
-			continue
-		}
-		xy := entry[:2]
-		if xy == "!!" {
-			continue
-		}
-		destGit := entry[3:]
-		destRel, destInside := prescreens.ToRepoRel(destGit, repoSubpath, caseInsensitive)
-		if destInside && destRel != "" && destRel != "." {
-			out = append(out, destRel)
-		}
-		if strings.ContainsAny(xy, "RC") && idx < total {
-			srcGit := tokens[idx]
-			idx++
-			srcRel, srcInside := prescreens.ToRepoRel(srcGit, repoSubpath, caseInsensitive)
-			if srcInside && srcRel != "" && srcRel != "." {
-				out = append(out, srcRel)
 			}
 		}
 	}
@@ -1605,11 +1544,11 @@ func resolveDeliveryGitContext(
 		}
 	}
 
-	statusOut, statusErr := checkbar.RunPorcelainStatusZ(ctx, gitToplevel, scope, "normal")
+	statusOut, statusErr := gitutil.RunPorcelainStatusZ(ctx, gitToplevel, scope, "normal")
 	if statusErr != nil {
 		return nil, &DeliveryError{Msg: statusErr.Error(), Err: statusErr}
 	}
-	dirtyFiles := parsePorcelainZ(statusOut, repoSubpath, caseInsensitive)
+	dirtyFiles := gitutil.PorcelainDirtyFiles(gitutil.ParsePorcelainZ(statusOut), repoSubpath, caseInsensitive)
 	dirty := len(dirtyFiles) > 0
 
 	return &deliveryGitContext{
@@ -1666,11 +1605,11 @@ func (g *deliveryGitContext) loadWorktreeChangedPaths(ctx context.Context) ([]st
 	if g.worktreeChangedLoaded {
 		return g.worktreeChangedPaths, nil
 	}
-	wtOut, wtErr := checkbar.RunPorcelainStatusZ(ctx, g.gitToplevel, g.scope, "all")
+	wtOut, wtErr := gitutil.RunPorcelainStatusZ(ctx, g.gitToplevel, g.scope, "all")
 	if wtErr != nil {
 		return nil, &DeliveryError{Msg: wtErr.Error(), Err: wtErr}
 	}
-	g.worktreeChangedPaths = parsePorcelainChangedPathsZ(wtOut, g.repoSubpath, g.caseInsensitive)
+	g.worktreeChangedPaths = gitutil.PorcelainChangedPaths(gitutil.ParsePorcelainZ(wtOut), g.repoSubpath, g.caseInsensitive)
 	if g.worktreeChangedPaths == nil {
 		g.worktreeChangedPaths = []string{}
 	}

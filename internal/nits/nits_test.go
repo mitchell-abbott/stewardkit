@@ -3746,7 +3746,11 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 		if err != nil {
 			t.Fatalf("gitutil.RepoRoot: %v", err)
 		}
-		_, fanoutCapErr := scanStagedNitsDirWithLimits(ctx, resolvedTop, "", "docs/nits", false, 512, 512)
+		fanoutSnap, err := gitutil.NewStagedSnapshot(resolvedTop, "", false)
+		if err != nil {
+			t.Fatalf("NewStagedSnapshot: %v", err)
+		}
+		_, fanoutCapErr := scanStagedNitsDirWithLimits(ctx, fanoutSnap, "docs/nits", 512, 512)
 		if !errors.Is(fanoutCapErr, gitutil.ErrBatchTotalBytesExceeded) {
 			t.Errorf("scanStagedNitsDirWithLimits(shared-OID fan-out exceeded) err = %v, want ErrBatchTotalBytesExceeded", fanoutCapErr)
 		}
@@ -3770,7 +3774,8 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 			fmt.Sprintf("100644 %s\tdocs/nits/alpha.md\n100644 %s\tdocs/nits/beta.md\n", richOID, richOID),
 			"update-index", "--index-info",
 		)
-		richScan, richErr := scanStagedNitsDirWithLimits(ctx, resolvedTop, "", "docs/nits", false, 4096, 16384)
+		richSnap, _ := gitutil.NewStagedSnapshot(resolvedTop, "", false)
+		richScan, richErr := scanStagedNitsDirWithLimits(ctx, richSnap, "docs/nits", 4096, 16384)
 		if richErr != nil {
 			t.Fatalf("scanStagedNitsDirWithLimits(rich shared OID): %v", richErr)
 		}
@@ -3802,36 +3807,31 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 		}
 		runGit(capBuf.String(), "update-index", "--index-info")
 
-		_, capErr := scanStagedNitsDirWithLimits(ctx, resolvedTop, "", "docs/nits", false, 512, 512)
+		capSnap, _ := gitutil.NewStagedSnapshot(resolvedTop, "", false)
+		_, capErr := scanStagedNitsDirWithLimits(ctx, capSnap, "docs/nits", 512, 512)
 		if !errors.Is(capErr, gitutil.ErrBatchTotalBytesExceeded) {
 			t.Errorf("scanStagedNitsDirWithLimits(aggregate exceeded) err = %v, want ErrBatchTotalBytesExceeded", capErr)
 		}
-		_, singleErr := scanStagedNitsDirWithLimits(ctx, resolvedTop, "", "docs/nits", false, 64, 4096)
+		singleSnap, _ := gitutil.NewStagedSnapshot(resolvedTop, "", false)
+		_, singleErr := scanStagedNitsDirWithLimits(ctx, singleSnap, "docs/nits", 64, 4096)
 		if !errors.Is(singleErr, gitutil.ErrOutputTooLarge) {
 			t.Errorf("scanStagedNitsDirWithLimits(single blob oversize) err = %v, want ErrOutputTooLarge", singleErr)
 		}
 
 		// 3. PRE130B-R1-4: UTF-8 multi-byte case-folding (Kelvin K U+212A & dotted İ U+0130)
-		// via prescreens.ToRepoRel never panics or mis-slices, and rejects nested 160000 non-regular entries.
-		utf8Entries := []gitutil.StagedIndexEntry{
-			{GitPath: "docs/\u212a/style.md", Mode: "100644", OID: sharedOID},
-			{GitPath: "docs/other/ignored.md", Mode: "100644", OID: sharedOID},
+		// via gitutil.ToRepoRel never panics or mis-slices, and nested 160000 gitlinks fail closed.
+		if relK, okK := gitutil.ToRepoRel("docs/\u212a/style.md", "docs/k", true); !okK || relK != "style.md" {
+			t.Errorf("gitutil.ToRepoRel(Kelvin U+212A) = (%q, %v), want (style.md, true)", relK, okK)
 		}
-		oidsK, byOIDK, kErr := collectStagedNitTargets(ctx, utf8Entries, "", "docs/k", true)
-		if kErr != nil || len(oidsK) != 1 || len(byOIDK[sharedOID]) != 1 || byOIDK[sharedOID][0].rel != "docs/\u212a/style.md" {
-			t.Errorf("collectStagedNitTargets(Kelvin U+212A) = (%v, %+v, %v), want 1 match docs/K/style.md", oidsK, byOIDK, kErr)
+		if _, okI := gitutil.ToRepoRel("docs/\u0130/perf.md", "docs/i", true); okI {
+			t.Errorf("gitutil.ToRepoRel(dotted İ U+0130) = true, want false")
 		}
-		dottedEntries := []gitutil.StagedIndexEntry{
-			{GitPath: "docs/\u0130/perf.md", Mode: "100644", OID: sharedOID},
-		}
-		if _, _, iErr := collectStagedNitTargets(ctx, dottedEntries, "", "docs/i", true); iErr != nil {
-			t.Errorf("collectStagedNitTargets(dotted İ U+0130) unexpected err = %v", iErr)
-		}
-		nestedGitlink := []gitutil.StagedIndexEntry{
-			{GitPath: "docs/nits/sub/mod", Mode: "160000", OID: sharedOID, NonReg: true},
-		}
-		if _, _, glErr := collectStagedNitTargets(ctx, nestedGitlink, "", "docs/nits", false); glErr == nil {
-			t.Errorf("collectStagedNitTargets(nested 160000 gitlink) expected fail-closed error")
+		runGit("", "rm", "--cached", "-r", "docs/nits")
+		headOID := strings.TrimSpace(runGit("", "rev-parse", "HEAD"))
+		runGit(fmt.Sprintf("160000 %s\tdocs/nits/sub/mod\n", headOID), "update-index", "--index-info")
+		gitlinkSnap, _ := gitutil.NewStagedSnapshot(resolvedTop, "", false)
+		if _, glErr := scanStagedNitsDirWithLimits(ctx, gitlinkSnap, "docs/nits", 4096, 16384); !errors.Is(glErr, gitutil.ErrStagedNonRegular) {
+			t.Errorf("scanStagedNitsDirWithLimits(nested 160000 gitlink) err = %v, want ErrStagedNonRegular", glErr)
 		}
 	})
 }

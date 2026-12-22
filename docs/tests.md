@@ -297,6 +297,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestWriteFileAtomicInRoot`: Verifies root-confined atomic writes refusing out-of-root and symlinked destinations.
 - `TestFreeDiskGB`: Verifies native free-disk-space querying on valid directories and error reporting on invalid paths.
 - `TestVerifiedDirRootAndSymlinkLeafHelpers`: Verifies cross-OS trailing directory-marker stripping, volume-name parsing, parent-traversal segment detection, symlink-leaf and symlink-before-parent-traversal rejection in `VerifyExistingDirNotSymlink` and `ValidateDirPathNoSymlinkLeaf`, and TOCTOU-safe segment-by-segment `os.Root` directory opening and private-mode creation in `OpenVerifiedDirRoot`, `OpenVerifiedSegmentsInRoot`, and `EnsureVerifiedSegmentsInRoot` without mutating targets through symlinks or invalid segments.
+- `TestOpenRootAncestorWalkers`: Verifies `os.Root` ancestor-walking helpers (`OpenVerifiedChildRoot`, `OpenVerifiedSegmentsInOpenRoot`, `ValidateExistingAncestorsInOpenRoot`, and `InspectRelPathInOpenRoot`) across valid top-level and nested files or directories, missing paths, invalid or traversal segments, non-directory intermediates, symlink rejection, owned-handle cleanup, and literal POSIX backslashes.
 
 ### internal/fsutil/fsutil_unix_test.go
 
@@ -311,6 +312,13 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 ### internal/fsutil/safe_out_unix_test.go
 
 - `TestWriteFileSafelyForRepoSymlinksLoopsFIFOAndLiteralBackslashUnix`: Verifies on POSIX systems that `WriteFileSafelyForRepo` preserves literal backslashes in filenames while rejecting symlink leaf targets, in-repo symlink directory traversals, symlink loops, dangling intermediate symlinks, and POSIX named pipes (FIFOs) without blocking.
+
+### internal/gitutil/engines_test.go
+
+- `TestStagedSnapshotAndChunkingHelpers`: Verifies `StagedSnapshot` subpath mapping, prefix child detection, bounded blob and batch reads, UTF-8 and size-limit enforcement, deduplicated prefix blob streaming with logical-byte and file-count limits, sticky symlink taint on case-insensitive lookups, bounded exclude/literal pathspec chunking, and `DiffChunkAccumulator` concatenation.
+- `TestPorcelainStatusAndParsers`: Verifies `ParsePorcelainZ`, `RunPorcelainStatusZ`, and porcelain filter helpers across renames, copies, staged/worktree modifications, untracked and ignored entries, subpath scoping, dirty-file collection, and worktree, HEAD, and dual-staged divergence classification.
+- `TestSynthesizeUntrackedDiff`: Verifies `EscapeSyntheticDiffPath` and `os.Root`-contained `SynthesizeUntrackedDiff` across silent strict-UTF-8 and diagnostic modes, handling empty files, binary skipping, invalid UTF-8 replacement, symlink refusal, file-count and byte caps, and header path transforms.
+- `TestDoublestarBlockedAndIgnoreGlobs`: Verifies `doublestar/v4`-backed pattern sanitization, linear-time unclosed-bracket handling, literal brace preservation, directory-only glob boundaries, POSIX suffix and ignore-glob matching, safe directory pruning without over-pruning, case-sensitivity options, and audit path pattern matching.
 
 ### internal/gitutil/gitutil_test.go
 
@@ -400,6 +408,13 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestMalformedMarkersReturnMarkerErrorWithFilenameAndLineNumbers`: Verifies that unclosed, stray, reversed, duplicate, and nested markers return `MarkerError` with filename and offending line numbers.
 - `TestRemoveManagedBlockPreservesEOLAndHandlesAllPositions`: Verifies managed-block removal across standalone, leading, middle, trailing, and absent positions while preserving surrounding line endings.
 - `TestMarkersIgnoreInlineProseAndFencedCodeBlocks`: Verifies that marker scanning, extraction, upsert, and removal ignore inline prose mentions and backtick/tilde fenced code blocks.
+
+### internal/mdutil/mdutil_test.go
+
+- `TestParseGFMAndFrontmatter`: Verifies `StripYAMLFrontmatter` across empty, standard, BOM/`CRLF`, unclosed, and malformed frontmatter cases, `ParseGFM` heading extraction and line-offset mapping without misparsing frontmatter as Setext headings, and race-free concurrent parsing.
+- `TestCodeBlockSpansAndMasks`: Verifies `CodeBlockSpans`, `FencedCodeLineMask`, and `AllCodeLineMask` across backtick, tilde, indented, empty, unclosed, nested, frontmatter-offset, blockquote, and list-item code blocks as well as invalid backtick info strings.
+- `TestInlineCodeHelpers`: Verifies `StripInlineCodeSpans` escape handling, unmatched backtick preservation, and linear-time adversarial backtick performance, alongside `UnwrapSingleInlineCode` edge cases and lossless round-tripping with `FormatInlineCode`.
+- `TestTableAndMarkdownFormatting`: Verifies strict LF line splitting (`SplitLFLines`), GFM table row splitting, separator detection, pipe and control-character cell escaping (`EscapeTablePipes`, `UnescapeTablePipes`, `EscapeTableCell`), and dynamic backtick fencing (`MaxBacktickRun`, `SafeBacktickFence`, `RenderFencedBlock`).
 
 ### internal/nits/nits_test.go
 

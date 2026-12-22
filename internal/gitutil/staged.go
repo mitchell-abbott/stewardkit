@@ -8,10 +8,12 @@ import (
 	"io"
 	"math"
 	"os/exec"
+	"path"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 )
@@ -19,12 +21,35 @@ import (
 const (
 	maxBatchHeaderLineBytes         = 512
 	defaultMinBatchTotalBytes int64 = 32 * 1024 * 1024
+
+	// WindowsGitCmdBudgetBytes caps estimated git command-line length on Windows
+	// well below CreateProcess's 32 KiB limit.
+	WindowsGitCmdBudgetBytes = 15 * 1024
+	// UnixGitCmdBudgetBytes caps estimated git command-line length on Unix-like
+	// systems safely below ARG_MAX.
+	UnixGitCmdBudgetBytes = 128 * 1024
 )
 
-// ErrBatchTotalBytesExceeded indicates StreamBlobsBatch stopped before reading
-// a blob whose size would cause the aggregate bytes read across the batch to
-// exceed BatchBlobOptions.MaxTotalBytes.
-var ErrBatchTotalBytesExceeded = errors.New("staged blob batch aggregate size limit exceeded")
+var (
+	// ErrBatchTotalBytesExceeded indicates StreamBlobsBatch stopped before reading
+	// a blob whose size would cause the aggregate bytes read across the batch to
+	// exceed BatchBlobOptions.MaxTotalBytes.
+	ErrBatchTotalBytesExceeded = errors.New("staged blob batch aggregate size limit exceeded")
+	// ErrStagedNonRegular indicates a staged git index entry has a non-regular
+	// mode (e.g. gitlink/submodule 160000 or tree) rather than 100644/100755.
+	ErrStagedNonRegular = errors.New("staged entry has non-regular git mode")
+	// ErrStagedBlobMissing indicates a staged git object ID could not be found
+	// in the repository object database.
+	ErrStagedBlobMissing = errors.New("staged git object missing from object database")
+	// ErrStagedNonBlob indicates a staged git object resolved to a non-blob type.
+	ErrStagedNonBlob = errors.New("staged git object is not a blob")
+	// ErrStagedFileLimitExceeded indicates a staged prefix scan matched more
+	// files than configured in StagedBlobValidation.MaxFiles.
+	ErrStagedFileLimitExceeded = errors.New("staged prefix exceeds maximum file limit")
+	// ErrStagedPrefixNotDir indicates a staged prefix resolved to a file rather
+	// than a directory when RejectNonDirAtPrefix is set.
+	ErrStagedPrefixNotDir = errors.New("staged prefix path is not a directory")
+)
 
 // StagedIndexEntry describes one deduplicated entry from `git ls-files -s -z`.
 type StagedIndexEntry struct {
@@ -593,4 +618,856 @@ func StreamBlobsBatch(
 		return nil
 	}
 	return streamCatFileBatch(ctx, gitExe, dir, fetchOIDs, maxBlobBytes, maxTotalBytes, fn)
+}
+
+// ToRepoRel converts a git-toplevel-relative POSIX path to a repo-relative
+// POSIX path under repoSubpath. When caseInsensitive is true, repoSubpath
+// prefix matching uses Unicode case-folding (strings.EqualFold) on full
+// slash-delimited path segments (UTF-8 byte-length safe).
+func ToRepoRel(gitPath, repoSubpath string, caseInsensitive bool) (string, bool) {
+	norm := strings.TrimLeft(gitPath, "/")
+	if repoSubpath == "" {
+		return norm, true
+	}
+	sub := strings.Trim(strings.ReplaceAll(repoSubpath, `\`, "/"), "/")
+	if sub == "" {
+		return norm, true
+	}
+	if !caseInsensitive {
+		prefix := sub + "/"
+		if strings.HasPrefix(norm, prefix) {
+			return norm[len(prefix):], true
+		}
+		if norm == sub {
+			return ".", true
+		}
+		return norm, false
+	}
+
+	slashIdx := -1
+	searchFrom := 0
+	for rem := strings.Count(sub, "/") + 1; rem > 0; rem-- {
+		rel := strings.IndexByte(norm[searchFrom:], '/')
+		if rel < 0 {
+			slashIdx = -1
+			break
+		}
+		slashIdx = searchFrom + rel
+		searchFrom = slashIdx + 1
+	}
+	if slashIdx >= 0 {
+		if strings.EqualFold(norm[:slashIdx], sub) {
+			return norm[slashIdx+1:], true
+		}
+		return norm, false
+	}
+	if strings.EqualFold(norm, sub) {
+		return ".", true
+	}
+	return norm, false
+}
+
+// StagedBlobValidation configures size, file-count, and content validation
+// limits for StagedSnapshot blob read and prefix streaming operations.
+type StagedBlobValidation struct {
+	MaxBlobBytes  int64 // required > 0 for blob reads and prefix streams
+	MaxTotalBytes int64 // optional aggregate cap (0 -> StreamBlobsBatch default)
+	MaxFiles      int   // optional max matched files for StreamPrefixBlobs (0 = unlimited)
+	RequireUTF8   bool  // fail closed with fsutil.ErrInvalidUTF8 on non-UTF-8 content
+	// RejectNonDirAtPrefix fails closed in StreamPrefixBlobs with
+	// ErrStagedPrefixNotDir if an index entry sits directly at gitPrefix.
+	RejectNonDirAtPrefix bool
+	// RejectAnyNonRegUnderPrefix fails closed in StreamPrefixBlobs on any
+	// non-regular entry strictly under gitPrefix before filter is evaluated.
+	RejectAnyNonRegUnderPrefix bool
+	// CountLogicalBytes accounts for duplicate OIDs mapped to multiple staged
+	// paths against MaxTotalBytes (preventing identical-blob amplification).
+	CountLogicalBytes bool
+}
+
+// StagedBlobResult holds the per-path outcome of StagedSnapshot.ReadBlobs.
+type StagedBlobResult struct {
+	Found   bool
+	OID     string
+	Content string
+	Size    int64
+	Err     error
+}
+
+// StagedPrefixBlob carries one validated blob streamed by
+// StagedSnapshot.StreamPrefixBlobs along with all matching staged index entries
+// sharing its OID in deterministic sorted GitPath order.
+type StagedPrefixBlob struct {
+	OID     string
+	Entries []StagedIndexEntry
+	Size    int64
+	Content []byte
+}
+
+type cachedStagedBlob struct {
+	found    bool
+	content  string
+	size     int64
+	oversize bool
+	maxLimit int64
+}
+
+// StagedSnapshot caches staged git index entries (with sticky symlink/non-regular
+// taint across conflict stages and case-insensitive variants) and fetched blobs
+// for a single git worktree and optional repository subpath.
+//
+// A StagedSnapshot is not safe for concurrent mutation across goroutines.
+type StagedSnapshot struct {
+	gitToplevel     string
+	repoSubpath     string
+	caseInsensitive bool
+	entries         map[string]StagedIndexEntry
+	entriesLower    map[string]StagedIndexEntry
+	queried         map[string]bool
+	blobs           map[string]cachedStagedBlob
+}
+
+// NewStagedSnapshot constructs a StagedSnapshot from an already-resolved git
+// worktree top-level directory, optional slash-normalized repository subpath,
+// and core.ignorecase flag.
+func NewStagedSnapshot(resolvedTop, repoSubpath string, caseInsensitive bool) (*StagedSnapshot, error) {
+	if strings.TrimSpace(resolvedTop) == "" {
+		return nil, errors.New("resolved git toplevel must not be empty")
+	}
+	sub := strings.Trim(repoSubpath, "/")
+	if sub == "." {
+		sub = ""
+	}
+	return &StagedSnapshot{
+		gitToplevel:     resolvedTop,
+		repoSubpath:     sub,
+		caseInsensitive: caseInsensitive,
+		entries:         make(map[string]StagedIndexEntry),
+		entriesLower:    make(map[string]StagedIndexEntry),
+		queried:         make(map[string]bool),
+		blobs:           make(map[string]cachedStagedBlob),
+	}, nil
+}
+
+// OpenStagedSnapshot resolves the enclosing git worktree, repository subpath,
+// and core.ignorecase setting for repoRoot and returns a new StagedSnapshot.
+func OpenStagedSnapshot(ctx context.Context, repoRoot string) (*StagedSnapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	gitTop, err := RepoRoot(ctx, repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	resolvedRepo, resErr := fsutil.ResolveDirStrictCycles(repoRoot)
+	if resErr != nil {
+		resolvedRepo = repoRoot
+	}
+	resolvedTop, repoSubpath := ResolveRepoSubpath(gitTop, resolvedRepo)
+	caseInsensitive := IsGitIgnorecase(ctx, resolvedTop)
+	return NewStagedSnapshot(resolvedTop, repoSubpath, caseInsensitive)
+}
+
+// GitToplevel returns the resolved git worktree top-level directory.
+func (s *StagedSnapshot) GitToplevel() string {
+	if s == nil {
+		return ""
+	}
+	return s.gitToplevel
+}
+
+// RepoSubpath returns the slash-normalized subpath of the repo relative to GitToplevel.
+func (s *StagedSnapshot) RepoSubpath() string {
+	if s == nil {
+		return ""
+	}
+	return s.repoSubpath
+}
+
+// CaseInsensitive reports whether git core.ignorecase is enabled for the snapshot.
+func (s *StagedSnapshot) CaseInsensitive() bool {
+	if s == nil {
+		return false
+	}
+	return s.caseInsensitive
+}
+
+// ToGitPath converts a repo-relative POSIX path into a git-toplevel-relative path.
+func (s *StagedSnapshot) ToGitPath(relPosix string) string {
+	clean := strings.TrimPrefix(path.Clean(relPosix), "./")
+	clean = strings.TrimLeft(clean, "/")
+	sub := ""
+	if s != nil {
+		sub = s.repoSubpath
+	}
+	if clean == "" || clean == "." {
+		if sub == "" {
+			return "."
+		}
+		return sub
+	}
+	if sub == "" {
+		return clean
+	}
+	return path.Join(sub, clean)
+}
+
+// FromGitPath converts a git-toplevel-relative path into a repo-relative path
+// using the snapshot's repoSubpath and caseInsensitive setting.
+func (s *StagedSnapshot) FromGitPath(gitPath string) (string, bool) {
+	if s == nil {
+		return ToRepoRel(gitPath, "", false)
+	}
+	return ToRepoRel(gitPath, s.repoSubpath, s.caseInsensitive)
+}
+
+func mergeStagedIndexEntries(prev, cur StagedIndexEntry, hasPrev bool) StagedIndexEntry {
+	if !hasPrev {
+		return cur
+	}
+	isLink := cur.IsLink || prev.IsLink
+	nonReg := cur.NonReg || prev.NonReg || isLink
+	mode := cur.Mode
+	if isLink {
+		mode = "120000"
+	} else if !cur.NonReg && prev.NonReg && prev.Mode != "" {
+		mode = prev.Mode
+	}
+	return StagedIndexEntry{
+		GitPath: cur.GitPath,
+		Mode:    mode,
+		OID:     cur.OID,
+		Stage:   cur.Stage,
+		IsLink:  isLink,
+		NonReg:  nonReg,
+	}
+}
+
+func (s *StagedSnapshot) recordEntries(entries []StagedIndexEntry) {
+	if s.entries == nil {
+		s.entries = make(map[string]StagedIndexEntry, len(entries))
+	}
+	if s.caseInsensitive && s.entriesLower == nil {
+		s.entriesLower = make(map[string]StagedIndexEntry, len(entries))
+	}
+	for _, ent := range entries {
+		prev, hasPrev := s.entries[ent.GitPath]
+		merged := mergeStagedIndexEntries(prev, ent, hasPrev)
+		s.entries[ent.GitPath] = merged
+		if s.caseInsensitive {
+			lk := strings.ToLower(ent.GitPath)
+			prevLower, hasLower := s.entriesLower[lk]
+			s.entriesLower[lk] = mergeStagedIndexEntries(prevLower, merged, hasLower)
+		}
+	}
+}
+
+// Lookup looks up gitPath in the snapshot's loaded index entries. Under
+// caseInsensitive mode, any tainted (symlink or non-regular) case-variant fails
+// closed ahead of exact-case lookup.
+func (s *StagedSnapshot) Lookup(gitPath string) (StagedIndexEntry, bool) {
+	if s == nil || gitPath == "" {
+		return StagedIndexEntry{}, false
+	}
+	if s.caseInsensitive {
+		if lower, ok := s.entriesLower[strings.ToLower(gitPath)]; ok && (lower.IsLink || lower.NonReg) {
+			return lower, true
+		}
+	}
+	if ent, ok := s.entries[gitPath]; ok {
+		return ent, true
+	}
+	if !s.caseInsensitive {
+		return StagedIndexEntry{}, false
+	}
+	ent, ok := s.entriesLower[strings.ToLower(gitPath)]
+	return ent, ok
+}
+
+// HasPrefixChildren reports whether any loaded staged index entry is strictly a
+// descendant beneath gitPrefix (useful for detecting a staged directory at a
+// configured single-file path). Returns the lexicographically first child
+// GitPath and true if present.
+func (s *StagedSnapshot) HasPrefixChildren(gitPrefix string) (string, bool) {
+	if s == nil || gitPrefix == "" || len(s.entries) == 0 {
+		return "", false
+	}
+	var firstChild string
+	for gp := range s.entries {
+		rel, inside := ToRepoRel(gp, gitPrefix, s.caseInsensitive)
+		if !inside || rel == "" || rel == "." {
+			continue
+		}
+		if firstChild == "" || gp < firstChild {
+			firstChild = gp
+		}
+	}
+	return firstChild, firstChild != ""
+}
+
+// LoadPaths queries `git ls-files -s -z` in command-budgeted chunks for any
+// gitPaths not already queried in the snapshot and caches the parsed entries.
+func (s *StagedSnapshot) LoadPaths(ctx context.Context, gitPaths []string) error {
+	if s == nil {
+		return errors.New("StagedSnapshot must not be nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(gitPaths) == 0 {
+		return nil
+	}
+	if s.entries == nil {
+		s.entries = make(map[string]StagedIndexEntry, len(gitPaths))
+	}
+	if s.queried == nil {
+		s.queried = make(map[string]bool, len(gitPaths))
+	}
+
+	missingSet := make(map[string]bool, len(gitPaths))
+	missingPaths := make([]string, 0, len(gitPaths))
+	for _, p := range gitPaths {
+		if p == "" {
+			continue
+		}
+		if strings.ContainsRune(p, 0) {
+			return errors.New("LoadPaths path must not contain NUL bytes")
+		}
+		if missingSet[p] {
+			continue
+		}
+		queryKey := p
+		if s.caseInsensitive {
+			queryKey = strings.ToLower(p)
+		}
+		if s.queried[queryKey] {
+			continue
+		}
+		if !s.caseInsensitive {
+			if _, cached := s.entries[p]; cached {
+				continue
+			}
+		}
+		missingSet[p] = true
+		missingPaths = append(missingPaths, p)
+	}
+	if len(missingPaths) == 0 {
+		return nil
+	}
+	sort.Strings(missingPaths)
+
+	baseArgs := []string{
+		"-c", "core.quotepath=false",
+		"ls-files",
+		"-s",
+		"-z",
+		"--",
+	}
+	for _, batch := range ChunkLiteralPathspecs(s.gitToplevel, baseArgs, missingPaths, s.caseInsensitive, GitCmdBudgetBytes()) {
+		args := make([]string, 0, len(baseArgs)+len(batch))
+		args = append(args, baseArgs...)
+		args = append(args, batch...)
+		lsRes, lsErr := RunGit(ctx, s.gitToplevel, args...)
+		if lsErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return wrapGitErr("unable to inspect staged git index entries", lsErr, lsRes.Stderr)
+		}
+		s.recordEntries(ParseLsFilesStageEntries(lsRes.Stdout))
+	}
+	for _, p := range missingPaths {
+		queryKey := p
+		if s.caseInsensitive {
+			queryKey = strings.ToLower(p)
+		}
+		s.queried[queryKey] = true
+	}
+	return nil
+}
+
+// LoadPrefix lists and caches all staged index entries matching gitPrefix via
+// ListStagedEntries, returning them in deterministic sorted GitPath order.
+func (s *StagedSnapshot) LoadPrefix(ctx context.Context, gitPrefix string) ([]StagedIndexEntry, error) {
+	if s == nil {
+		return nil, errors.New("StagedSnapshot must not be nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if gitPrefix == "" {
+		return nil, nil
+	}
+	entries, stderr, err := ListStagedEntries(ctx, s.gitToplevel, s.caseInsensitive, gitPrefix)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, wrapGitErr("unable to list staged git index entries", err, stderr)
+	}
+	s.recordEntries(entries)
+	return entries, nil
+}
+
+func isFatalCatFileStderr(stderr string) bool {
+	lower := strings.ToLower(stderr)
+	return strings.Contains(lower, "corrupt") ||
+		strings.Contains(lower, "permission denied") ||
+		strings.Contains(lower, "unable to read") ||
+		strings.Contains(lower, "bad object") ||
+		strings.Contains(lower, "short read")
+}
+
+// ReadBlobBounded reads a single git blob by OID or object spec with a strict
+// maxBytes cap. Returns (content, true, nil) on success, ("", false, nil) only
+// when the object genuinely does not exist (verified via `git cat-file -e`),
+// and fails closed on context cancellation, ErrOutputTooLarge, spawn errors,
+// fatal/corrupt git stderr, or unexpected git failures.
+func (s *StagedSnapshot) ReadBlobBounded(ctx context.Context, oidOrSpec string, maxBytes int64) (string, bool, error) {
+	if s == nil {
+		return "", false, errors.New("StagedSnapshot must not be nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	if maxBytes <= 0 {
+		return "", false, fmt.Errorf("maxBytes must be > 0 (got %d)", maxBytes)
+	}
+	if err := ValidateGitRef(oidOrSpec); err != nil {
+		return "", false, err
+	}
+	res, err := RunGitWithLimits(
+		ctx,
+		s.gitToplevel,
+		maxBytes,
+		DefaultMaxStderrBytes,
+		"cat-file", "blob", oidOrSpec,
+	)
+	if err == nil {
+		return res.Stdout, true, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", false, ctxErr
+	}
+	safeSpec := SanitizeGitErrText(oidOrSpec)
+	if errors.Is(err, ErrOutputTooLarge) {
+		return "", false, fmt.Errorf("git blob %s exceeds maximum allowed size (%d bytes): %w", safeSpec, maxBytes, ErrOutputTooLarge)
+	}
+	if res.ExitCode < 0 || isFatalCatFileStderr(res.Stderr) {
+		return "", false, wrapGitErr("unable to read git blob "+safeSpec, err, res.Stderr)
+	}
+
+	// Verify non-existence via `git cat-file -e` so existing-but-unreadable
+	// objects or fatal git errors always fail closed.
+	existRes, existErr := RunGit(ctx, s.gitToplevel, "cat-file", "-e", oidOrSpec)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", false, ctxErr
+	}
+	if existErr == nil {
+		return "", false, wrapGitErr("unable to read existing git blob "+safeSpec, err, res.Stderr)
+	}
+	if existRes.ExitCode < 0 || isFatalCatFileStderr(existRes.Stderr) {
+		return "", false, wrapGitErr("unable to inspect git blob "+safeSpec, existErr, existRes.Stderr)
+	}
+	return "", false, nil
+}
+
+// ReadBlobs loads any missing index entries for gitPaths, batch-fetches any
+// uncached blob OIDs via StreamBlobsBatch, caches results by OID, and returns a
+// per-path StagedBlobResult map enforcing symlink, non-regular, size, and
+// optional UTF-8 validation.
+func (s *StagedSnapshot) ReadBlobs(
+	ctx context.Context,
+	gitPaths []string,
+	opts StagedBlobValidation,
+) (map[string]StagedBlobResult, error) {
+	if s == nil {
+		return nil, errors.New("StagedSnapshot must not be nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	results := make(map[string]StagedBlobResult, len(gitPaths))
+	if len(gitPaths) == 0 {
+		return results, nil
+	}
+	if opts.MaxBlobBytes <= 0 {
+		return nil, fmt.Errorf("MaxBlobBytes must be > 0 (got %d)", opts.MaxBlobBytes)
+	}
+	if err := s.LoadPaths(ctx, gitPaths); err != nil {
+		return nil, err
+	}
+	if s.blobs == nil {
+		s.blobs = make(map[string]cachedStagedBlob, len(gitPaths))
+	}
+
+	type lookupOutcome struct {
+		entry StagedIndexEntry
+		found bool
+	}
+	resolved := make([]lookupOutcome, len(gitPaths))
+	needOIDSet := make(map[string]bool)
+	var needOIDs []string
+	for i, p := range gitPaths {
+		ent, ok := s.Lookup(p)
+		resolved[i] = lookupOutcome{entry: ent, found: ok}
+		if !ok || ent.IsLink || ent.NonReg || !commitOIDHexRE.MatchString(ent.OID) {
+			continue
+		}
+		if cached, cachedOK := s.blobs[ent.OID]; cachedOK {
+			if !cached.oversize || cached.maxLimit >= opts.MaxBlobBytes {
+				continue
+			}
+		}
+		if !needOIDSet[ent.OID] {
+			needOIDSet[ent.OID] = true
+			needOIDs = append(needOIDs, ent.OID)
+		}
+	}
+	sort.Strings(needOIDs)
+
+	if len(needOIDs) > 0 {
+		err := StreamBlobsBatch(ctx, s.gitToplevel, needOIDs, BatchBlobOptions{
+			MaxBlobBytes:  opts.MaxBlobBytes,
+			MaxTotalBytes: opts.MaxTotalBytes,
+		}, func(b BatchBlob) (bool, error) {
+			if !b.Found {
+				s.blobs[b.OID] = cachedStagedBlob{found: false, maxLimit: opts.MaxBlobBytes}
+				return true, nil
+			}
+			if b.ObjType != "blob" {
+				return false, fmt.Errorf("%w: unexpected git object type %q for %q", ErrStagedNonBlob, SanitizeGitErrText(b.ObjType), SanitizeGitErrText(b.OID))
+			}
+			if b.Oversize {
+				s.blobs[b.OID] = cachedStagedBlob{
+					found:    true,
+					size:     b.Size,
+					oversize: true,
+					maxLimit: opts.MaxBlobBytes,
+				}
+				return true, nil
+			}
+			s.blobs[b.OID] = cachedStagedBlob{
+				found:    true,
+				content:  string(b.Content),
+				size:     b.Size,
+				maxLimit: opts.MaxBlobBytes,
+			}
+			return true, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	for i, p := range gitPaths {
+		out := resolved[i]
+		if !out.found {
+			results[p] = StagedBlobResult{Found: false}
+			continue
+		}
+		ent := out.entry
+		if ent.IsLink {
+			results[p] = StagedBlobResult{Found: true, Err: fsutil.ErrSymlinkOrJunction}
+			continue
+		}
+		if ent.NonReg {
+			results[p] = StagedBlobResult{
+				Found: true,
+				Err:   fmt.Errorf("%w %s", ErrStagedNonRegular, SanitizeGitErrText(ent.Mode)),
+			}
+			continue
+		}
+		if !commitOIDHexRE.MatchString(ent.OID) {
+			results[p] = StagedBlobResult{
+				Found: true,
+				Err:   fmt.Errorf("staged entry has invalid git object ID %q", SanitizeGitErrText(ent.OID)),
+			}
+			continue
+		}
+		blob, ok := s.blobs[ent.OID]
+		if !ok || !blob.found {
+			results[p] = StagedBlobResult{
+				Found: true,
+				Err:   fmt.Errorf("%w: %s", ErrStagedBlobMissing, SanitizeGitErrText(ent.OID)),
+			}
+			continue
+		}
+		if blob.oversize || blob.size > opts.MaxBlobBytes {
+			results[p] = StagedBlobResult{
+				Found: true,
+				Size:  blob.size,
+				Err:   fmt.Errorf("staged file exceeds %d-byte safety read limit (%d bytes): %w", opts.MaxBlobBytes, blob.size, ErrOutputTooLarge),
+			}
+			continue
+		}
+		if opts.RequireUTF8 && !utf8.ValidString(blob.content) {
+			results[p] = StagedBlobResult{Found: true, Size: blob.size, Err: fsutil.ErrInvalidUTF8}
+			continue
+		}
+		results[p] = StagedBlobResult{Found: true, OID: ent.OID, Content: blob.content, Size: blob.size}
+	}
+	return results, nil
+}
+
+// StreamPrefixBlobs performs a two-phase fail-closed prefix scan over staged
+// entries beneath gitPrefix:
+//  1. Lists all staged entries under gitPrefix via LoadPrefix and validates
+//     symlinks, non-regular entries, prefix-is-file conflicts, OID syntax, and
+//     opts.MaxFiles across ALL entries before streaming any blob body.
+//  2. Deduplicates matched OIDs and streams their bodies via StreamBlobsBatch,
+//     enforcing per-blob, aggregate (and optional logical-expansion), and UTF-8
+//     caps while invoking fn for each StagedPrefixBlob.
+func (s *StagedSnapshot) StreamPrefixBlobs(
+	ctx context.Context,
+	gitPrefix string,
+	opts StagedBlobValidation,
+	filter func(ent StagedIndexEntry, relUnderPrefix string) bool,
+	fn func(StagedPrefixBlob) (keepGoing bool, err error),
+) error {
+	if s == nil {
+		return errors.New("StagedSnapshot must not be nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fn == nil {
+		return errors.New("prefix blob callback must not be nil")
+	}
+	maxBlobBytes, maxTotalBytes, err := normalizeBatchOptions(BatchBlobOptions{
+		MaxBlobBytes:  opts.MaxBlobBytes,
+		MaxTotalBytes: opts.MaxTotalBytes,
+	})
+	if err != nil {
+		return err
+	}
+	entries, err := s.LoadPrefix(ctx, gitPrefix)
+	if err != nil {
+		return err
+	}
+
+	var uniqueOIDs []string
+	targetsByOID := make(map[string][]StagedIndexEntry)
+	matchedCount := 0
+
+	for _, ent := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		relUnder, inside := ToRepoRel(ent.GitPath, gitPrefix, s.caseInsensitive)
+		if !inside {
+			continue
+		}
+		if relUnder == "." {
+			if ent.IsLink {
+				return fmt.Errorf("refusing to traverse staged symlink %s: %w", SanitizeGitErrText(ent.GitPath), fsutil.ErrSymlinkOrJunction)
+			}
+			if opts.RejectNonDirAtPrefix {
+				return fmt.Errorf("%w: %s", ErrStagedPrefixNotDir, SanitizeGitErrText(gitPrefix))
+			}
+			if ent.NonReg {
+				return fmt.Errorf("%w %s at %s", ErrStagedNonRegular, SanitizeGitErrText(ent.Mode), SanitizeGitErrText(ent.GitPath))
+			}
+			continue
+		}
+		if relUnder == "" {
+			continue
+		}
+		if ent.IsLink {
+			return fmt.Errorf("refusing to read staged symlink %s: %w", SanitizeGitErrText(ent.GitPath), fsutil.ErrSymlinkOrJunction)
+		}
+		if opts.RejectAnyNonRegUnderPrefix && ent.NonReg {
+			return fmt.Errorf("%w %s at %s", ErrStagedNonRegular, SanitizeGitErrText(ent.Mode), SanitizeGitErrText(ent.GitPath))
+		}
+		if filter != nil && !filter(ent, relUnder) {
+			continue
+		}
+		if ent.NonReg {
+			return fmt.Errorf("%w %s at %s", ErrStagedNonRegular, SanitizeGitErrText(ent.Mode), SanitizeGitErrText(ent.GitPath))
+		}
+		matchedCount++
+		if opts.MaxFiles > 0 && matchedCount > opts.MaxFiles {
+			return fmt.Errorf("%w (%d files) under %s", ErrStagedFileLimitExceeded, opts.MaxFiles, SanitizeGitErrText(gitPrefix))
+		}
+		if !commitOIDHexRE.MatchString(ent.OID) {
+			return fmt.Errorf("invalid staged blob OID %q for %s", SanitizeGitErrText(ent.OID), SanitizeGitErrText(ent.GitPath))
+		}
+		if _, seen := targetsByOID[ent.OID]; !seen {
+			uniqueOIDs = append(uniqueOIDs, ent.OID)
+		}
+		targetsByOID[ent.OID] = append(targetsByOID[ent.OID], ent)
+	}
+
+	if len(uniqueOIDs) == 0 {
+		return nil
+	}
+
+	var totalLogicalBytes int64
+	return StreamBlobsBatch(ctx, s.gitToplevel, uniqueOIDs, BatchBlobOptions{
+		MaxBlobBytes:  maxBlobBytes,
+		MaxTotalBytes: maxTotalBytes,
+	}, func(blob BatchBlob) (bool, error) {
+		targets := targetsByOID[blob.OID]
+		firstPath := blob.OID
+		if len(targets) > 0 {
+			firstPath = targets[0].GitPath
+		}
+		safeFirst := SanitizeGitErrText(firstPath)
+		if blob.Oversize {
+			return false, fmt.Errorf("staged blob %s exceeds maximum allowed size (%d bytes): %w", safeFirst, maxBlobBytes, ErrOutputTooLarge)
+		}
+		if !blob.Found {
+			return false, fmt.Errorf("%w: %s", ErrStagedBlobMissing, SanitizeGitErrText(blob.OID))
+		}
+		if blob.ObjType != "blob" {
+			return false, fmt.Errorf("%w: %s has object type %q", ErrStagedNonBlob, safeFirst, SanitizeGitErrText(blob.ObjType))
+		}
+		if opts.RequireUTF8 && !utf8.Valid(blob.Content) {
+			return false, fmt.Errorf("staged file %s is not valid UTF-8: %w", safeFirst, fsutil.ErrInvalidUTF8)
+		}
+		if len(targets) == 0 {
+			return true, nil
+		}
+		if opts.CountLogicalBytes {
+			blobLen := int64(len(blob.Content))
+			if blobLen > 0 && int64(len(targets)) > (maxTotalBytes-totalLogicalBytes)/blobLen {
+				return false, fmt.Errorf("%w: expanded staged files under %s exceed %d-byte aggregate limit", ErrBatchTotalBytesExceeded, SanitizeGitErrText(gitPrefix), maxTotalBytes)
+			}
+			totalLogicalBytes += int64(len(targets)) * blobLen
+		}
+		return fn(StagedPrefixBlob{
+			OID:     blob.OID,
+			Entries: targets,
+			Size:    blob.Size,
+			Content: blob.Content,
+		})
+	})
+}
+
+// GitCmdBudgetBytes returns the safe per-invocation command-line byte budget
+// for git subprocesses on the current OS.
+func GitCmdBudgetBytes() int {
+	if runtime.GOOS == "windows" {
+		return WindowsGitCmdBudgetBytes
+	}
+	return UnixGitCmdBudgetBytes
+}
+
+// EstimateCmdBytes estimates the command-line byte size of invoking git in dir
+// with args, accounting for flag/quoting overhead.
+func EstimateCmdBytes(dir string, args []string) int {
+	total := 16 + len(dir)
+	for _, a := range args {
+		total += len(a) + 4
+	}
+	return total
+}
+
+// AppendBoundedExcludePathspecs appends as many `:(exclude,literal)<p>`
+// pathspecs from exemptGit as fit within budgetBytes; any omitted exempt paths
+// remain safely post-filtered by callers.
+func AppendBoundedExcludePathspecs(dir string, baseArgs, exemptGit []string, budgetBytes int) []string {
+	args := make([]string, len(baseArgs), len(baseArgs)+len(exemptGit))
+	copy(args, baseArgs)
+	used := EstimateCmdBytes(dir, baseArgs)
+	for _, p := range exemptGit {
+		spec := ":(exclude,literal)" + p
+		cost := len(spec) + 4
+		if used+cost > budgetBytes {
+			break
+		}
+		args = append(args, spec)
+		used += cost
+	}
+	return args
+}
+
+// ChunkLiteralPathspecs splits literal pathspecs into batches whose estimated
+// command-line length fits within budgetBytes (always emitting at least one
+// pathspec per batch so progress is guaranteed). When caseInsensitive is true,
+// uses `:(icase,literal)` so Git matches paths case-insensitively under
+// core.ignorecase = true.
+func ChunkLiteralPathspecs(dir string, baseArgs, gitPaths []string, caseInsensitive bool, budgetBytes int) [][]string {
+	if len(gitPaths) == 0 {
+		return nil
+	}
+	baseUsed := EstimateCmdBytes(dir, baseArgs)
+	var batches [][]string
+	var cur []string
+	used := baseUsed
+	for _, p := range gitPaths {
+		spec := FormatLiteralPathspec(p, caseInsensitive)
+		cost := len(spec) + 4
+		if len(cur) > 0 && used+cost > budgetBytes {
+			batches = append(batches, cur)
+			cur = nil
+			used = baseUsed
+		}
+		cur = append(cur, spec)
+		used += cost
+	}
+	if len(cur) > 0 {
+		batches = append(batches, cur)
+	}
+	return batches
+}
+
+// DiffChunkAccumulator appends unified-diff chunks in O(total bytes) amortized
+// time while avoiding an extra copy for single-chunk diffs. Non-empty chunks
+// are separated by '\n' whenever the preceding chunk did not end with '\n'.
+type DiffChunkAccumulator struct {
+	first      string
+	buf        strings.Builder
+	usingBuf   bool
+	endsWithNL bool
+}
+
+// Append appends chunk to the accumulator, inserting a '\n' separator if a
+// previous non-empty chunk did not end with '\n'.
+func (a *DiffChunkAccumulator) Append(chunk string) {
+	if chunk == "" {
+		return
+	}
+	if !a.usingBuf {
+		if a.first == "" {
+			a.first = chunk
+			a.endsWithNL = chunk[len(chunk)-1] == '\n'
+			return
+		}
+		a.buf.Grow(len(a.first) + len(chunk) + 1)
+		a.buf.WriteString(a.first)
+		a.first = ""
+		a.usingBuf = true
+	}
+	if !a.endsWithNL {
+		a.buf.WriteByte('\n')
+	}
+	a.buf.WriteString(chunk)
+	a.endsWithNL = chunk[len(chunk)-1] == '\n'
+}
+
+// String returns the concatenated diff output.
+func (a *DiffChunkAccumulator) String() string {
+	if a.usingBuf {
+		return a.buf.String()
+	}
+	return a.first
 }

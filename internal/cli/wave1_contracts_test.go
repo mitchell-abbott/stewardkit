@@ -469,10 +469,14 @@ func verifyWorkflowParserSelfChecks(t *testing.T) {
 
 // TestGoModMinimalDependencyContract enforces StewardKit's minimal owner-vetted
 // dependency surface: only `github.com/pelletier/go-toml/v2`,
-// `github.com/spf13/cobra`, `github.com/spf13/pflag`, `mvdan.cc/sh/v3`, and
+// `github.com/spf13/cobra`, `github.com/spf13/pflag`, `mvdan.cc/sh/v3`,
 // `go.yaml.in/yaml/v4` (owner-approved docs/intent.md 1.4: pure-Go YAML v4,
 // zero transitive deps, for Hermes comment-preserving config.yaml hook
-// management) may appear as direct `require` entries in `go.mod`.
+// management), `github.com/yuin/goldmark` (owner-vetted pure-Go MIT
+// zero-transitive-dep CommonMark parser), and
+// `github.com/bmatcuk/doublestar/v4` (owner-vetted pure-Go MIT
+// zero-transitive-dep doublestar glob matcher) may appear as direct `require`
+// entries in `go.mod`.
 func TestGoModMinimalDependencyContract(t *testing.T) {
 	t.Parallel()
 	root := repoRootForContractTest(t)
@@ -482,13 +486,15 @@ func TestGoModMinimalDependencyContract(t *testing.T) {
 	}
 
 	allowedDirect := map[string]bool{
-		"github.com/pelletier/go-toml/v2": true,
-		"github.com/spf13/cobra":          true,
-		"github.com/spf13/pflag":          true,
-		"mvdan.cc/sh/v3":                  true,
-		"go.yaml.in/yaml/v4":              true, // owner-approved (docs/intent.md 1.4): pure-Go YAML v4, zero transitive deps, for Hermes comment-preserving config.yaml hook management
+		"github.com/pelletier/go-toml/v2":  true,
+		"github.com/spf13/cobra":           true,
+		"github.com/spf13/pflag":           true,
+		"mvdan.cc/sh/v3":                   true,
+		"go.yaml.in/yaml/v4":               true, // owner-approved (docs/intent.md 1.4): pure-Go YAML v4, zero transitive deps, for Hermes comment-preserving config.yaml hook management
+		"github.com/yuin/goldmark":         true, // owner-vetted: pure-Go MIT, zero transitive deps, CommonMark Markdown AST parser
+		"github.com/bmatcuk/doublestar/v4": true, // owner-vetted: pure-Go MIT, zero transitive deps, doublestar glob matcher
 	}
-	const allowedDirectList = "github.com/pelletier/go-toml/v2, github.com/spf13/cobra, github.com/spf13/pflag, mvdan.cc/sh/v3, go.yaml.in/yaml/v4"
+	const allowedDirectList = "github.com/pelletier/go-toml/v2, github.com/spf13/cobra, github.com/spf13/pflag, mvdan.cc/sh/v3, go.yaml.in/yaml/v4, github.com/yuin/goldmark, github.com/bmatcuk/doublestar/v4"
 	seenDirect := make(map[string]bool)
 
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")

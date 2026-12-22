@@ -1952,3 +1952,235 @@ func TestVerifiedDirRootAndSymlinkLeafHelpers(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenRootAncestorWalkers(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	outside := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(tmp, "a", "b", "c"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "top.txt"), []byte("top"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "a", "file.txt"), []byte("mid"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "a", "b", "c", "leaf.txt"), []byte("leaf"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "ext.txt"), []byte("ext"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	hasSymlinks := false
+	if err := os.Symlink(outside, filepath.Join(tmp, "a", "sym_dir")); err == nil {
+		hasSymlinks = true
+		if err := os.Symlink(filepath.Join(outside, "ext.txt"), filepath.Join(tmp, "a", "sym_file")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rootHandle, err := OpenVerifiedDirRoot(tmp)
+	if err != nil {
+		t.Fatalf("OpenVerifiedDirRoot: %v", err)
+	}
+	t.Cleanup(func() { _ = rootHandle.Close() })
+
+	t.Run("OpenVerifiedChildRoot", func(t *testing.T) {
+		if _, err := OpenVerifiedChildRoot(nil, "a"); !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("nil parent err = %v, want ErrInvalidPath", err)
+		}
+		for _, bad := range []string{"", ".", "..", "a/b", "a\x00b"} {
+			if _, err := OpenVerifiedChildRoot(rootHandle, bad); !errors.Is(err, ErrInvalidPath) {
+				t.Errorf("OpenVerifiedChildRoot(%q) err = %v, want ErrInvalidPath", bad, err)
+			}
+		}
+		if _, err := OpenVerifiedChildRoot(rootHandle, "missing"); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("missing child err = %v, want os.ErrNotExist", err)
+		}
+		if _, err := OpenVerifiedChildRoot(rootHandle, "top.txt"); !errors.Is(err, ErrNotDirectory) {
+			t.Errorf("file child err = %v, want ErrNotDirectory", err)
+		}
+
+		childA, err := OpenVerifiedChildRoot(rootHandle, "a")
+		if err != nil {
+			t.Fatalf("OpenVerifiedChildRoot(a) failed: %v", err)
+		}
+		defer childA.Close()
+		if _, err := childA.Lstat("file.txt"); err != nil {
+			t.Errorf("childA.Lstat(file.txt) failed: %v", err)
+		}
+		if hasSymlinks {
+			if _, err := OpenVerifiedChildRoot(childA, "sym_dir"); !errors.Is(err, ErrSymlinkOrJunction) {
+				t.Errorf("symlink child err = %v, want ErrSymlinkOrJunction", err)
+			}
+		}
+	})
+
+	t.Run("OpenVerifiedSegmentsInOpenRoot", func(t *testing.T) {
+		if _, _, err := OpenVerifiedSegmentsInOpenRoot(nil, []string{"a"}); !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("nil root err = %v, want ErrInvalidPath", err)
+		}
+		gotRoot, owned, err := OpenVerifiedSegmentsInOpenRoot(rootHandle, nil)
+		if err != nil || owned || gotRoot != rootHandle {
+			t.Fatalf("empty segments = (%v, %v, %v), want (rootHandle, false, nil)", gotRoot, owned, err)
+		}
+		for _, bad := range [][]string{{"a", ".."}, {"a", ""}, {"a", "."}, {"a", "b/c"}} {
+			if _, _, err := OpenVerifiedSegmentsInOpenRoot(rootHandle, bad); !errors.Is(err, ErrInvalidPath) {
+				t.Errorf("OpenVerifiedSegmentsInOpenRoot(%v) err = %v, want ErrInvalidPath", bad, err)
+			}
+		}
+		if _, _, err := OpenVerifiedSegmentsInOpenRoot(rootHandle, []string{"a", "missing", "c"}); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("missing intermediate err = %v, want os.ErrNotExist", err)
+		}
+		if _, _, err := OpenVerifiedSegmentsInOpenRoot(rootHandle, []string{"a", "file.txt", "c"}); !errors.Is(err, ErrNotDirectory) {
+			t.Errorf("non-dir intermediate err = %v, want ErrNotDirectory", err)
+		}
+		if hasSymlinks {
+			if _, _, err := OpenVerifiedSegmentsInOpenRoot(rootHandle, []string{"a", "sym_dir"}); !errors.Is(err, ErrSymlinkOrJunction) {
+				t.Errorf("symlink segment err = %v, want ErrSymlinkOrJunction", err)
+			}
+		}
+		leafRoot, owned, err := OpenVerifiedSegmentsInOpenRoot(rootHandle, []string{"a", "b", "c"})
+		if err != nil {
+			t.Fatalf("OpenVerifiedSegmentsInOpenRoot([a b c]) failed: %v", err)
+		}
+		if !owned || leafRoot == nil || leafRoot == rootHandle {
+			t.Fatalf("expected owned leaf *os.Root, got (%v, owned=%v)", leafRoot, owned)
+		}
+		defer leafRoot.Close()
+		content, err := ReadRegularUTF8InOpenRoot(leafRoot, "leaf.txt", "a/b/c/leaf.txt", 1024)
+		if err != nil || content != "leaf" {
+			t.Errorf("ReadRegularUTF8InOpenRoot(leaf.txt) = (%q, %v), want (\"leaf\", nil)", content, err)
+		}
+	})
+
+	t.Run("ValidateExistingAncestorsInOpenRoot", func(t *testing.T) {
+		if err := ValidateExistingAncestorsInOpenRoot(nil, "a/b.txt"); !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("nil root err = %v, want ErrInvalidPath", err)
+		}
+		for _, bad := range []string{"/abs/file.md", "../escape.md", "a/../b.md", "a/b\x00c.md"} {
+			if err := ValidateExistingAncestorsInOpenRoot(rootHandle, bad); !errors.Is(err, ErrInvalidPath) {
+				t.Errorf("ValidateExistingAncestorsInOpenRoot(%q) err = %v, want ErrInvalidPath", bad, err)
+			}
+		}
+		for _, okPath := range []string{"", ".", "top.txt", "a/b/c/leaf.txt", "a/missing/deep/file.md", "missing/file.md"} {
+			if err := ValidateExistingAncestorsInOpenRoot(rootHandle, okPath); err != nil {
+				t.Errorf("ValidateExistingAncestorsInOpenRoot(%q) unexpected err = %v", okPath, err)
+			}
+		}
+		if err := ValidateExistingAncestorsInOpenRoot(rootHandle, "a/file.txt/child.md"); !errors.Is(err, ErrNotDirectory) {
+			t.Errorf("non-dir ancestor err = %v, want ErrNotDirectory", err)
+		}
+		if hasSymlinks {
+			if err := ValidateExistingAncestorsInOpenRoot(rootHandle, "a/sym_dir/child.md"); !errors.Is(err, ErrSymlinkOrJunction) {
+				t.Errorf("symlink ancestor err = %v, want ErrSymlinkOrJunction", err)
+			}
+		}
+	})
+
+	t.Run("InspectRelPathInOpenRoot", func(t *testing.T) {
+		if _, err := InspectRelPathInOpenRoot(nil, "top.txt"); !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("nil root err = %v, want ErrInvalidPath", err)
+		}
+		for _, bad := range []string{"", ".", "./", "/abs/x", "../x", "a/../b", "a/b\x00c"} {
+			if _, err := InspectRelPathInOpenRoot(rootHandle, bad); !errors.Is(err, ErrInvalidPath) {
+				t.Errorf("InspectRelPathInOpenRoot(%q) err = %v, want ErrInvalidPath", bad, err)
+			}
+		}
+
+		// Top-level regular file: ParentRoot is shared rootHandle (ParentOwned=false).
+		topRes, err := InspectRelPathInOpenRoot(rootHandle, "top.txt")
+		if err != nil {
+			t.Fatalf("InspectRelPathInOpenRoot(top.txt) failed: %v", err)
+		}
+		if !topRes.Exists || !topRes.IsRegular || topRes.IsDir || topRes.IsSymlinkOrJunction || topRes.ParentOwned || topRes.ParentRoot != rootHandle || topRes.LeafName != "top.txt" {
+			t.Errorf("unexpected top.txt result: %+v", topRes)
+		}
+		if err := topRes.Close(); err != nil {
+			t.Errorf("topRes.Close() err = %v", err)
+		}
+
+		// Nested regular file: ParentRoot is owned and must close cleanly.
+		leafRes, err := InspectRelPathInOpenRoot(rootHandle, "a/b/c/leaf.txt")
+		if err != nil {
+			t.Fatalf("InspectRelPathInOpenRoot(a/b/c/leaf.txt) failed: %v", err)
+		}
+		if !leafRes.Exists || !leafRes.IsRegular || leafRes.IsDir || leafRes.IsSymlinkOrJunction || !leafRes.ParentOwned || leafRes.LeafName != "leaf.txt" {
+			t.Errorf("unexpected nested file result: %+v", leafRes)
+		}
+		f, finfo, oerr := OpenRegularInOpenRoot(leafRes.ParentRoot, leafRes.LeafName)
+		if oerr != nil {
+			t.Fatalf("OpenRegularInOpenRoot from InspectRelPathInOpenRoot failed: %v", oerr)
+		}
+		_ = f.Close()
+		if !os.SameFile(leafRes.Info, finfo) {
+			t.Errorf("os.SameFile mismatch for inspected leaf.txt")
+		}
+		if err := leafRes.Close(); err != nil {
+			t.Errorf("leafRes.Close() err = %v", err)
+		}
+
+		// Nested directory.
+		dirRes, err := InspectRelPathInOpenRoot(rootHandle, "a/b/c")
+		if err != nil {
+			t.Fatalf("InspectRelPathInOpenRoot(a/b/c) failed: %v", err)
+		}
+		if !dirRes.Exists || !dirRes.IsDir || dirRes.IsRegular || dirRes.IsSymlinkOrJunction || !dirRes.ParentOwned || dirRes.LeafName != "c" {
+			t.Errorf("unexpected nested dir result: %+v", dirRes)
+		}
+		_ = dirRes.Close()
+
+		// Missing leaf and missing intermediate parent both return Exists=false with nil error and no owned handle.
+		for _, missing := range []string{"a/b/missing.txt", "missing/b/leaf.txt"} {
+			mRes, err := InspectRelPathInOpenRoot(rootHandle, missing)
+			if err != nil {
+				t.Errorf("InspectRelPathInOpenRoot(%q) err = %v, want nil", missing, err)
+			}
+			if mRes.Exists || mRes.ParentOwned || mRes.ParentRoot != nil {
+				t.Errorf("InspectRelPathInOpenRoot(%q) = %+v, want Exists=false and nil ParentRoot", missing, mRes)
+			}
+		}
+
+		// Non-directory intermediate parent fails closed with ErrNotDirectory.
+		if _, err := InspectRelPathInOpenRoot(rootHandle, "a/file.txt/child"); !errors.Is(err, ErrNotDirectory) {
+			t.Errorf("non-dir parent err = %v, want ErrNotDirectory", err)
+		}
+
+		if hasSymlinks {
+			// Symlink intermediate parent fails closed with ErrSymlinkOrJunction.
+			if _, err := InspectRelPathInOpenRoot(rootHandle, "a/sym_dir/ext.txt"); !errors.Is(err, ErrSymlinkOrJunction) {
+				t.Errorf("symlink parent err = %v, want ErrSymlinkOrJunction", err)
+			}
+			// Symlink leaves are reported cleanly with IsSymlinkOrJunction=true, IsDir=false, IsRegular=false.
+			for _, symLeaf := range []string{"a/sym_file", "a/sym_dir"} {
+				sRes, err := InspectRelPathInOpenRoot(rootHandle, symLeaf)
+				if err != nil {
+					t.Fatalf("InspectRelPathInOpenRoot(%q) err = %v", symLeaf, err)
+				}
+				if !sRes.Exists || !sRes.IsSymlinkOrJunction || sRes.IsDir || sRes.IsRegular {
+					t.Errorf("InspectRelPathInOpenRoot(%q) = %+v, want Exists=true IsSymlinkOrJunction=true IsDir=false IsRegular=false", symLeaf, sRes)
+				}
+				_ = sRes.Close()
+			}
+		}
+
+		if runtime.GOOS != "windows" {
+			litFile := filepath.Join(tmp, "a", `lit\file.txt`)
+			if err := os.WriteFile(litFile, []byte("lit"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			litRes, err := InspectRelPathInOpenRoot(rootHandle, `a/lit\file.txt`)
+			if err != nil {
+				t.Fatalf("InspectRelPathInOpenRoot(literal backslash) err = %v", err)
+			}
+			if !litRes.Exists || !litRes.IsRegular || litRes.LeafName != `lit\file.txt` {
+				t.Errorf("InspectRelPathInOpenRoot(literal backslash) = %+v", litRes)
+			}
+			_ = litRes.Close()
+		}
+	})
+}

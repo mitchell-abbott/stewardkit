@@ -14,6 +14,8 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
@@ -271,6 +273,7 @@ type loadedFindingsList struct {
 	rawText         string
 	absFindingsPath string
 	relFindingsPath string
+	stagedSnap      *gitutil.StagedSnapshot
 }
 
 // ListFindings parses the active findings ledger for repo, computes counts and
@@ -543,6 +546,12 @@ func emptyListResultWithOptionalBranch(
 	return newEmptyListResult(mode, stateMode, storageMode, "", cleanBranch, normFilter, maxFollowups), nil
 }
 
+func findFindingsTablesInRangeWithMask(lines []string, fenced []bool, start, end int) []*mdTable {
+	return scanTablesInRangeWithMask(lines, fenced, start, end, false, func(hdr []string) bool {
+		return colIndex(hdr, []string{"id"}) >= 0 && colIndex(hdr, []string{"status"}) >= 0
+	})
+}
+
 func findFindingsTablesInRange(lines []string, start, end int) []*mdTable {
 	return scanTablesInRange(lines, start, end, false, func(hdr []string) bool {
 		return colIndex(hdr, []string{"id"}) >= 0 && colIndex(hdr, []string{"status"}) >= 0
@@ -550,7 +559,7 @@ func findFindingsTablesInRange(lines []string, start, end int) []*mdTable {
 }
 
 func cleanFindingCell(cell string) string {
-	return strings.TrimSpace(nits.UnescapeMDTablePipes(cell))
+	return strings.TrimSpace(mdutil.UnescapeTablePipes(cell))
 }
 
 func normalizeTokenForMatch(s string) string {
@@ -719,6 +728,7 @@ type parsedFindingsData struct {
 	unknownStatuses []string
 	malformedRows   []string
 	sections        []mdSection
+	fenced          []bool
 }
 
 func appendParsedTables(dst *parsedFindingsData, tables []*mdTable, fromDroppedSection bool) {
@@ -733,8 +743,10 @@ func appendParsedTables(dst *parsedFindingsData, tables []*mdTable, fromDroppedS
 }
 
 func parseActiveFindingsLines(lines []string) parsedFindingsData {
-	sections := findSections(lines)
-	out := parsedFindingsData{sections: sections}
+	doc := parseFindingsDocFromLines(lines)
+	fenced := doc.FencedCodeLineMask()
+	sections := findSectionsFromDoc(doc, lines)
+	out := parsedFindingsData{sections: sections, fenced: fenced}
 
 	completedSec := findSectionByKeywords(sections, []string{"completed branches"})
 	activeEnd := len(lines)
@@ -754,10 +766,10 @@ func parseActiveFindingsLines(lines []string) parsedFindingsData {
 
 	if keptSec != nil || droppedSec != nil {
 		if keptSec != nil {
-			appendParsedTables(&out, findFindingsTablesInRange(lines, keptSec.startIdx+1, keptSec.endIdx), false)
+			appendParsedTables(&out, findFindingsTablesInRangeWithMask(lines, fenced, keptSec.startIdx+1, keptSec.endIdx), false)
 		}
 		if droppedSec != nil && (keptSec == nil || droppedSec.startIdx != keptSec.startIdx) {
-			appendParsedTables(&out, findFindingsTablesInRange(lines, droppedSec.startIdx+1, droppedSec.endIdx), true)
+			appendParsedTables(&out, findFindingsTablesInRangeWithMask(lines, fenced, droppedSec.startIdx+1, droppedSec.endIdx), true)
 		}
 		return out
 	}
@@ -769,7 +781,7 @@ func parseActiveFindingsLines(lines []string) parsedFindingsData {
 		if strings.Contains(lower, "findings") &&
 			!strings.Contains(lower, "completed") &&
 			!strings.Contains(lower, "archive") {
-			if tables := findFindingsTablesInRange(lines, activeSections[i].startIdx+1, activeSections[i].endIdx); len(tables) > 0 {
+			if tables := findFindingsTablesInRangeWithMask(lines, fenced, activeSections[i].startIdx+1, activeSections[i].endIdx); len(tables) > 0 {
 				appendParsedTables(&out, tables, false)
 				return out
 			}
@@ -780,35 +792,36 @@ func parseActiveFindingsLines(lines []string) parsedFindingsData {
 	if len(activeSections) > 0 {
 		topEnd = activeSections[0].startIdx
 	}
-	if tables := findFindingsTablesInRange(lines, 0, topEnd); len(tables) > 0 {
+	if tables := findFindingsTablesInRangeWithMask(lines, fenced, 0, topEnd); len(tables) > 0 {
 		appendParsedTables(&out, tables, false)
 	}
 	return out
 }
 
-func findActiveBranchTable(lines []string, sections []mdSection, storageMode string) *mdTable {
+func findActiveBranchTableWithMask(lines []string, fenced []bool, sections []mdSection, storageMode string) *mdTable {
 	if storageMode == "per_branch_dir" {
 		firstEnd := len(lines)
 		if len(sections) > 0 {
 			firstEnd = sections[0].startIdx
 		}
-		if tbl := findTableInRange(lines, 0, firstEnd); tbl != nil {
+		if tbl := findTableInRangeWithMask(lines, fenced, 0, firstEnd); tbl != nil {
 			return tbl
 		}
 	}
 	if branchSec := findSectionByKeywords(sections, []string{"current branch"}); branchSec != nil {
-		return findTableInRange(lines, branchSec.startIdx+1, branchSec.endIdx)
+		return findTableInRangeWithMask(lines, fenced, branchSec.startIdx+1, branchSec.endIdx)
 	}
 	return nil
 }
 
 func detectMixedActiveBranches(
 	lines []string,
+	fenced []bool,
 	sections []mdSection,
 	storageMode, activeBranch string,
 	hasActiveNonDropped bool,
 ) ([]string, []string) {
-	table := findActiveBranchTable(lines, sections, storageMode)
+	table := findActiveBranchTableWithMask(lines, fenced, sections, storageMode)
 	if table == nil {
 		return []string{}, nil
 	}
@@ -991,7 +1004,7 @@ func buildFindingsListResult(
 	maxFollowups int,
 ) *FindingsListResult {
 	return buildFindingsListResultFromLines(
-		nits.SplitLFLines(text),
+		mdutil.SplitLFLines(text),
 		mode, stateMode, storageMode, file, branch, statusFilter, maxFollowups,
 	)
 }
@@ -1062,7 +1075,7 @@ func buildFindingsListResultFromLines(
 	}
 
 	hasActiveNonDropped := res.TotalCount-res.DroppedCount > 0
-	mixed, branchMalformed := detectMixedActiveBranches(lines, parsed.sections, storageMode, branch, hasActiveNonDropped)
+	mixed, branchMalformed := detectMixedActiveBranches(lines, parsed.fenced, parsed.sections, storageMode, branch, hasActiveNonDropped)
 	if len(mixed) > 0 {
 		res.MixedActiveBranches = mixed
 	}

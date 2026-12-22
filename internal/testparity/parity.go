@@ -9,12 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strings"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
@@ -238,30 +238,20 @@ func normalizeRelPosix(rel string) string {
 }
 
 func openSubdirRootErr(parent *os.Root, name string) (*os.Root, error) {
-	linfo, err := parent.Lstat(name)
-	if err != nil {
+	child, err := fsutil.OpenVerifiedChildRoot(parent, name)
+	if err == nil {
+		return child, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if fsutil.IsInfoSymlinkOrJunction(linfo) {
+	if errors.Is(err, fsutil.ErrSymlinkOrJunction) {
 		return nil, fsutil.ErrSymlinkOrJunction
 	}
-	if !linfo.IsDir() {
-		return nil, fmt.Errorf("%q is not a directory", prescreens.RedactSecretsInText(name))
+	if errors.Is(err, fsutil.ErrNotDirectory) {
+		return nil, fmt.Errorf("%q is not a directory: %w", prescreens.RedactSecretsInText(name), fsutil.ErrNotDirectory)
 	}
-	child, err := parent.OpenRoot(name)
-	if err != nil {
-		return nil, err
-	}
-	cinfo, err := child.Stat(".")
-	if err != nil {
-		_ = child.Close()
-		return nil, err
-	}
-	if !cinfo.IsDir() || !os.SameFile(linfo, cinfo) {
-		_ = child.Close()
-		return nil, fmt.Errorf("%q changed concurrently while opening", prescreens.RedactSecretsInText(name))
-	}
-	return child, nil
+	return nil, fmt.Errorf("%s", prescreens.RedactSecretsInText(err.Error()))
 }
 
 // OpenSubdirRoot opens direct child directory name inside parent as a confined
@@ -284,29 +274,18 @@ func openRelSubdirRoot(repoRootHandle *os.Root, startRelPosix string) (*os.Root,
 	if norm == "." {
 		return repoRootHandle, false
 	}
-	cur := repoRootHandle
-	ownsCur := false
+	var segs []string
 	for _, seg := range strings.Split(norm, "/") {
 		if seg == "" || seg == "." {
 			continue
 		}
-		if seg == ".." {
-			if ownsCur {
-				_ = cur.Close()
-			}
-			return nil, false
-		}
-		next, ok := OpenSubdirRoot(cur, seg)
-		if ownsCur {
-			_ = cur.Close()
-		}
-		if !ok {
-			return nil, false
-		}
-		cur = next
-		ownsCur = true
+		segs = append(segs, seg)
 	}
-	return cur, ownsCur
+	dirRoot, owned, err := fsutil.OpenVerifiedSegmentsInOpenRoot(repoRootHandle, segs)
+	if err != nil {
+		return nil, false
+	}
+	return dirRoot, owned
 }
 
 // RootWalkOptions configures confined pre-order directory traversal over an
@@ -518,293 +497,16 @@ func walkRootPreOrder(
 	})
 }
 
-func fnmatchMatch(name, pattern string) bool {
-	if runtime.GOOS == "windows" {
-		name = strings.ToLower(name)
-		pattern = strings.ToLower(pattern)
-	}
-	return fnmatchCase([]rune(name), []rune(pattern))
-}
-
-// fnmatchCase implements Python fnmatch.fnmatchcase semantics (*, ?, [seq], [!seq])
-// where '*' matches across '/' separators, in bounded non-exponential time.
-func fnmatchCase(name, pat []rune) bool {
-	ni, pi := 0, 0
-	starIdx := -1
-	matchIdx := 0
-
-	for ni < len(name) {
-		if pi < len(pat) {
-			switch pat[pi] {
-			case '*':
-				starIdx = pi
-				matchIdx = ni
-				pi++
-				continue
-			case '?':
-				ni++
-				pi++
-				continue
-			case '[':
-				if matched, nextPi, valid := matchCharClass(name[ni], pat, pi); valid {
-					if matched {
-						ni++
-						pi = nextPi
-						continue
-					}
-				} else if name[ni] == '[' {
-					// Unclosed '[' matches literal '[' in Python fnmatch.
-					ni++
-					pi++
-					continue
-				}
-			default:
-				if pat[pi] == name[ni] {
-					ni++
-					pi++
-					continue
-				}
-			}
-		}
-		if starIdx != -1 {
-			pi = starIdx + 1
-			matchIdx++
-			ni = matchIdx
-			continue
-		}
-		return false
-	}
-
-	for pi < len(pat) && pat[pi] == '*' {
-		pi++
-	}
-	return pi == len(pat)
-}
-
-func matchCharClass(ch rune, pat []rune, start int) (matched bool, nextPi int, valid bool) {
-	j := start + 1
-	n := len(pat)
-	if j >= n {
-		return false, start, false
-	}
-	negate := false
-	if pat[j] == '!' {
-		negate = true
-		j++
-	}
-	if j < n && pat[j] == ']' {
-		j++
-	}
-	for j < n && pat[j] != ']' {
-		j++
-	}
-	if j >= n {
-		return false, start, false
-	}
-
-	// Pattern class spans pat[contentStart:j].
-	contentStart := start + 1
-	if negate {
-		contentStart++
-	}
-	hit := false
-	for k := contentStart; k < j; k++ {
-		if k+2 < j && pat[k+1] == '-' {
-			lo, hi := pat[k], pat[k+2]
-			if lo <= hi && ch >= lo && ch <= hi {
-				hit = true
-			}
-			k += 2
-			continue
-		}
-		if pat[k] == ch {
-			hit = true
-		}
-	}
-	if negate {
-		hit = !hit
-	}
-	return hit, j + 1, true
-}
-
 func posixPathMatch(normRel, pattern string) bool {
-	if pattern == "" {
-		return false
-	}
-	pattern = strings.TrimRight(pattern, "/")
-	if pattern == "" || strings.HasPrefix(pattern, "/") {
-		return false
-	}
-	pathSegs := strings.Split(normRel, "/")
-	patSegs := strings.Split(pattern, "/")
-
-	// Match pattern against any suffix of pathSegs (matching PurePosixPath.match).
-	// Use memoized DP over (pathIdx, patIdx) to support '**' in O(len(pathSegs)*len(patSegs)).
-	hasDoubleStar := false
-	for _, s := range patSegs {
-		if s == "**" {
-			hasDoubleStar = true
-			break
-		}
-	}
-	if !hasDoubleStar {
-		if len(patSegs) > len(pathSegs) {
-			return false
-		}
-		offset := len(pathSegs) - len(patSegs)
-		for i := range patSegs {
-			if !fnmatchCase([]rune(pathSegs[offset+i]), []rune(patSegs[i])) {
-				return false
-			}
-		}
-		return true
-	}
-
-	pn := len(pathSegs)
-	qn := len(patSegs)
-	patRunes := make([][]rune, qn)
-	for j, seg := range patSegs {
-		if seg != "**" {
-			patRunes[j] = []rune(seg)
-		}
-	}
-
-	// Single-pass O(pn*qn) rolling-row DP: allowing a match to start at any
-	// segment boundary (curr[0] = true for every i in 0..pn) matches patSegs
-	// against any suffix of pathSegs in one pass with a single flat allocation.
-	buf := make([]bool, 2*(qn+1))
-	prev := buf[:qn+1]
-	curr := buf[qn+1:]
-
-	prev[0] = true
-	for j := 1; j <= qn; j++ {
-		if patSegs[j-1] == "**" {
-			prev[j] = prev[j-1]
-		}
-	}
-	for i := 1; i <= pn; i++ {
-		segRunes := []rune(pathSegs[i-1])
-		curr[0] = true
-		for j := 1; j <= qn; j++ {
-			if patSegs[j-1] == "**" {
-				curr[j] = curr[j-1] || prev[j]
-			} else {
-				curr[j] = prev[j-1] && fnmatchCase(segRunes, patRunes[j-1])
-			}
-		}
-		prev, curr = curr, prev
-	}
-	return prev[qn]
+	return gitutil.PosixPathMatch(normRel, pattern)
 }
 
-func normalizeIgnoreGlobs(ignoreGlobs []string) []string {
+func compileIgnoreMatcher(ignoreGlobs []string) (*gitutil.IgnoreGlobMatcher, func(string) bool) {
 	if len(ignoreGlobs) == 0 {
-		return nil
+		return nil, nil
 	}
-	norm := make([]string, len(ignoreGlobs))
-	for i, raw := range ignoreGlobs {
-		norm[i] = strings.ReplaceAll(raw, `\`, "/")
-	}
-	return norm
-}
-
-func isIgnored(relFile, fname string, normIgnoreGlobs []string) bool {
-	if len(normIgnoreGlobs) == 0 {
-		return false
-	}
-	normRel := strings.ReplaceAll(relFile, `\`, "/")
-	for _, pattern := range normIgnoreGlobs {
-		if fnmatchMatch(normRel, pattern) || fnmatchMatch(fname, pattern) {
-			return true
-		}
-		if posixPathMatch(normRel, pattern) {
-			return true
-		}
-	}
-	return false
-}
-
-// shouldPruneIgnoredDir reports whether an ignore glob unambiguously matches
-// EVERY possible descendant file inside relDirPosix (at any depth), allowing
-// directory traversal to skip the entire subtree safely.
-//
-// File-only patterns (e.g. "tests/fixtures/*.py", "*.snap", "tests/fixtures/foo.py")
-// and single-level relative patterns (e.g. "fixtures/*" against "tests/fixtures")
-// never prune the directory so non-ignored sibling or nested files are still visited.
-func shouldPruneIgnoredDir(relDirPosix string, normIgnoreGlobs []string) bool {
-	if len(normIgnoreGlobs) == 0 || relDirPosix == "" || relDirPosix == "." {
-		return false
-	}
-	normDir := strings.Trim(strings.ReplaceAll(relDirPosix, `\`, "/"), "/")
-	if normDir == "" {
-		return false
-	}
-	for _, pattern := range normIgnoreGlobs {
-		if pattern == "" || strings.HasPrefix(pattern, "/") {
-			continue
-		}
-		trimmed := strings.TrimRight(pattern, "/")
-		// Consecutive slashes in a pattern (e.g. "tests//**", "tests///**",
-		// "a/**//**") split into empty segments in posixPathMatch and require
-		// literal "//" in fnmatchMatch, which never match normalized relative
-		// paths — never prune directories on such globs.
-		if trimmed == "" || strings.Contains(trimmed, "//") {
-			continue
-		}
-		// 1. fnmatchMatch with a trailing '*' matches normDir -> also matches
-		//    normDir + "/" + anyDescendant because fnmatch '*' crosses '/'.
-		if strings.HasSuffix(pattern, "*") && fnmatchMatch(normDir, pattern) {
-			return true
-		}
-		// 2. Pattern ending in "/*" matches normDir + "/" + anyDescendant via
-		//    fnmatchMatch whenever its prefix matches normDir.
-		if strings.HasSuffix(pattern, "/*") {
-			prefix := strings.TrimSuffix(pattern, "/*")
-			if prefix != "" && fnmatchMatch(normDir, prefix) {
-				return true
-			}
-		}
-		// 3. Pattern ending in a single "/**" (no trailing slash) matches
-		//    normDir + "/" + anyDescendant via fnmatchMatch whenever its prefix
-		//    matches normDir.
-		if strings.HasSuffix(pattern, "/**") {
-			prefix := strings.TrimSuffix(pattern, "/**")
-			if prefix != "" && fnmatchMatch(normDir, prefix) {
-				return true
-			}
-		}
-		// 4. PurePosixPath.match with trailing "/**" (ignoring trailing slashes,
-		//    matching posixPathMatch) matches normDir + "/" + anyDescendant
-		//    whenever prefix matches normDir via posixPathMatch.
-		if trimmed == "**" {
-			return true
-		}
-		if strings.HasSuffix(trimmed, "/**") {
-			prefix := trimmed
-			for strings.HasSuffix(prefix, "/**") {
-				prefix = strings.TrimSuffix(prefix, "/**")
-			}
-			if strings.HasSuffix(prefix, "/") {
-				continue
-			}
-			if prefix == "" || prefix == "**" {
-				return true
-			}
-			if posixPathMatch(normDir, prefix) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func makeDirPruner(normIgnoreGlobs []string) func(string) bool {
-	if len(normIgnoreGlobs) == 0 {
-		return nil
-	}
-	return func(relDirPosix string) bool {
-		return shouldPruneIgnoredDir(relDirPosix, normIgnoreGlobs)
-	}
+	matcher := gitutil.CompileIgnoreGlobs(ignoreGlobs)
+	return matcher, matcher.ShouldPruneDir
 }
 
 func unescapeQuoted(text string) string {
@@ -931,8 +633,7 @@ func FindDocReaderTests(repoRoot string, opts FindDocReadersOptions) ([]testpars
 	findings := []testparsers.DocReaderFinding{}
 	parseErrors := []string{}
 	visited := make(map[string]bool)
-	normIgnoreGlobs := normalizeIgnoreGlobs(opts.IgnoreGlobs)
-	pruneDir := makeDirPruner(normIgnoreGlobs)
+	ignoreMatcher, pruneDir := compileIgnoreMatcher(opts.IgnoreGlobs)
 
 	for _, testRoot := range defaultTestRoots(opts.TestRoots) {
 		absRoot, errMsg := resolveContainedTestRoot(root, testRoot)
@@ -956,7 +657,7 @@ func FindDocReaderTests(repoRoot string, opts FindDocReadersOptions) ([]testpars
 				return
 			}
 			visited[relFile] = true
-			if isIgnored(relFile, fname, normIgnoreGlobs) {
+			if ignoreMatcher.Match(relFile) {
 				return
 			}
 			adapter, source, hasSource, merr := testparsers.MatchAdapterInOpenRoot(dirRoot, fname, fpath, relFile)
@@ -1017,8 +718,7 @@ func FindUnsupportedLanguageTestFiles(repoRoot string, testRoots, ignoreGlobs []
 
 	found := []string{}
 	visited := make(map[string]bool)
-	normIgnoreGlobs := normalizeIgnoreGlobs(ignoreGlobs)
-	pruneDir := makeDirPruner(normIgnoreGlobs)
+	ignoreMatcher, pruneDir := compileIgnoreMatcher(ignoreGlobs)
 
 	for _, testRoot := range defaultTestRoots(testRoots) {
 		absRoot, errMsg := resolveContainedTestRoot(root, testRoot)
@@ -1041,7 +741,7 @@ func FindUnsupportedLanguageTestFiles(repoRoot string, testRoots, ignoreGlobs []
 				return
 			}
 			visited[relFile] = true
-			if isIgnored(relFile, fname, normIgnoreGlobs) {
+			if ignoreMatcher.Match(relFile) {
 				return
 			}
 			if !testparsers.UnsupportedTestFileRe.MatchString(fname) {
@@ -1142,8 +842,7 @@ func CheckTestsParity(repoRoot string, opts CheckOptions) (*TestParityReport, er
 	dynamicCountsByFile := make(map[string]int)
 	var unsupportedFiles []string
 	visitedFiles := make(map[string]bool)
-	normIgnoreGlobs := normalizeIgnoreGlobs(opts.IgnoreGlobs)
-	pruneDir := makeDirPruner(normIgnoreGlobs)
+	ignoreMatcher, pruneDir := compileIgnoreMatcher(opts.IgnoreGlobs)
 
 	for _, absRoot := range resolvedRoots {
 		relStart, rerr := relPosixPath(root, absRoot)
@@ -1158,7 +857,7 @@ func CheckTestsParity(repoRoot string, opts CheckOptions) (*TestParityReport, er
 				return
 			}
 			visitedFiles[relFile] = true
-			if isIgnored(relFile, fname, normIgnoreGlobs) {
+			if ignoreMatcher.Match(relFile) {
 				return
 			}
 

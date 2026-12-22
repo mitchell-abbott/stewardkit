@@ -23,6 +23,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
@@ -1262,7 +1263,7 @@ func TestMarkdownRenderingSafetyAndFences(t *testing.T) {
 	t.Parallel()
 	// Dynamic backtick fence escaping
 	contentWithTicks := "before\n````python\ncode\n````\nafter"
-	fenced := renderFencedBlock(contentWithTicks, "diff")
+	fenced := mdutil.RenderFencedBlock(contentWithTicks, "diff")
 	if !strings.HasPrefix(fenced, "`````diff\n") || !strings.HasSuffix(fenced, "\n`````") {
 		t.Errorf("expected 5-backtick fence, got:\n%s", fenced)
 	}
@@ -1277,8 +1278,8 @@ func TestMarkdownRenderingSafetyAndFences(t *testing.T) {
 	}
 
 	// Pipe escaping with preceding backslashes
-	if got := escapeMDCell(`a|b\|c\\|d`); got != `a\|b\\\|c\\\\\|d` {
-		t.Errorf("escapeMDCell = %q, want %q", got, `a\|b\\\|c\\\\\|d`)
+	if got := mdutil.EscapeTableCell(`a|b\|c\\|d`); got != `a\|b\\\|c\\\\\|d` {
+		t.Errorf("EscapeTableCell = %q, want %q", got, `a\|b\\\|c\\\\\|d`)
 	}
 
 	// RenderHandoffBundle direct unit test with triggers & prescreens
@@ -2059,14 +2060,17 @@ func TestPosixPathMatchRollingDPParity(t *testing.T) {
 		{"a/b/c.x", "a/**/c.?", true},
 	}
 
+	caseInsensitiveFnmatch := false
 	for _, tc := range cases {
-		if got := posixPathMatch(tc.normRel, tc.pattern); got != tc.want {
-			t.Errorf("posixPathMatch(%q, %q) = %v, want %v", tc.normRel, tc.pattern, got, tc.want)
+		if got := gitutil.PosixPathMatch(tc.normRel, tc.pattern); got != tc.want {
+			t.Errorf("PosixPathMatch(%q, %q) = %v, want %v", tc.normRel, tc.pattern, got, tc.want)
 		}
-		compiled := compileIgnoreGlobs([]string{tc.pattern})
-		gotCompiled := compiled[0].matchPosixSegs(splitPathSegRunes(tc.normRel))
+		compiled := gitutil.CompileIgnoreGlobsWithOptions([]string{tc.pattern}, gitutil.IgnoreGlobOptions{
+			CaseInsensitiveFnmatch: &caseInsensitiveFnmatch,
+		})
+		gotCompiled := compiled.MatchPosixSuffix(tc.normRel)
 		if gotCompiled != tc.want {
-			t.Errorf("compiled matchPosixSegs(%q, %q) = %v, want %v", tc.normRel, tc.pattern, gotCompiled, tc.want)
+			t.Errorf("compiled MatchPosixSuffix(%q, %q) = %v, want %v", tc.normRel, tc.pattern, gotCompiled, tc.want)
 		}
 	}
 }
@@ -2783,8 +2787,8 @@ func TestPrepareSweepPreCommitBlockedStagedSymlinkLedgerAndUnbornHead(t *testing
 		}
 		t.Cleanup(func() { _ = os.Chmod(unreadablePath, 0o644) })
 
-		statLines, diffText := synthesizePreCommitUntrackedDiff(repo, []preCommitPathEntry{
-			{rel: "unreadable.txt", gitPath: "unreadable.txt"},
+		statLines, diffText := synthesizePreCommitUntrackedDiff(repo, []gitutil.PorcelainPath{
+			{Rel: "unreadable.txt", GitPath: "unreadable.txt"},
 		})
 		joinedStats := strings.Join(statLines, "\n")
 		if strings.Contains(joinedStats, "skipped (symlink or non-regular file)") {

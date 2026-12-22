@@ -392,19 +392,19 @@ func TestFindingsRecordAndDropSingleFilePreservesDroppedAndEscapesGFM(t *testing
 		t.Fatalf("sanitized step missing in:\n%s", ctrlText)
 	}
 
-	// 7. Linear-time h2RE sanity check (zero ReDoS on long whitespace runs).
+	// 7. Linear-time H2 section scanning sanity check (zero ReDoS on long whitespace runs).
 	longH2 := "## a" + strings.Repeat(" ", 20_000) + "b"
 	start := time.Now()
-	m := h2RE.FindStringSubmatch(longH2)
+	secs := findSections([]string{longH2})
 	elapsed := time.Since(start)
-	if len(m) != 2 {
-		t.Fatalf("h2RE did not match longH2")
+	if len(secs) != 1 {
+		t.Fatalf("findSections did not match longH2: got %+v", secs)
 	}
 	if elapsed > testutil.LinearBudget(3*time.Second) {
-		t.Fatalf("h2RE took %v (expected <= %v)", elapsed, testutil.LinearBudget(3*time.Second))
+		t.Fatalf("findSections took %v (expected <= %v)", elapsed, testutil.LinearBudget(3*time.Second))
 	}
-	if h2RE.MatchString("##    ") {
-		t.Fatalf("h2RE must not match whitespace-only heading")
+	if emptySecs := findSections([]string{"##    "}); len(emptySecs) != 0 {
+		t.Fatalf("findSections must not match whitespace-only heading: got %+v", emptySecs)
 	}
 }
 
@@ -3636,8 +3636,12 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 			rel := fmt.Sprintf("docs/findings/archive/a_%02d.md", i)
 			runGitCmdForFindingsTest(t, archRepo, "update-index", "--add", "--cacheinfo", "100644,"+aMatchOID+","+rel)
 		}
+		archSnap, err := gitutil.NewStagedSnapshot(archRepo, "", false)
+		if err != nil {
+			t.Fatalf("NewStagedSnapshot: %v", err)
+		}
 		missingDedup := map[string]bool{"f-drop-1": true}
-		dedupRead, err := resolveStagedArchiveDirMissingIDs(ctx, archRepo, "docs/findings/archive", false, missingDedup, 4*MaxFindingsFileBytes)
+		dedupRead, err := resolveStagedArchiveDirMissingIDs(ctx, archSnap, "docs/findings/archive", missingDedup, 4*MaxFindingsFileBytes)
 		if err != nil || dedupRead != 1 || len(missingDedup) != 0 {
 			t.Fatalf("PRE130B-R1-6 64-file OID dedup = (read=%d, missing=%v, err=%v), want (read=1, empty, nil)", dedupRead, missingDedup, err)
 		}
@@ -3656,21 +3660,24 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 		runGitCmdForFindingsTest(t, archRepo, "update-index", "--add", "--cacheinfo", "100644,"+aMatchOID+",docs/findings/archive/01_match.md")
 		runGitCmdForFindingsTest(t, archRepo, "update-index", "--add", "--cacheinfo", "100644,"+aOther1OID+",docs/findings/archive/02_other.md")
 		runGitCmdForFindingsTest(t, archRepo, "update-index", "--add", "--cacheinfo", "100644,"+aOther2OID+",docs/findings/archive/03_other.md")
+		archSnapEarly, _ := gitutil.NewStagedSnapshot(archRepo, "", false)
 		missingEarly := map[string]bool{"f-drop-1": true}
-		earlyRead, err := resolveStagedArchiveDirMissingIDs(ctx, archRepo, "docs/findings/archive", false, missingEarly, 4*MaxFindingsFileBytes)
+		earlyRead, err := resolveStagedArchiveDirMissingIDs(ctx, archSnapEarly, "docs/findings/archive", missingEarly, 4*MaxFindingsFileBytes)
 		if err != nil || earlyRead != 1 || len(missingEarly) != 0 {
 			t.Fatalf("PRE130B-R1-6 early stop = (read=%d, missing=%v, err=%v), want (read=1, empty, nil)", earlyRead, missingEarly, err)
 		}
 
 		// (5c) Phase 1 symlink preflight STILL catches 99_link.md even when 01_match.md would resolve F-DROP-1!
 		runGitCmdForFindingsTest(t, archRepo, "update-index", "--add", "--cacheinfo", "120000,"+aSymOID+",docs/findings/archive/99_link.md")
-		if _, symDirErr := resolveStagedArchiveDirMissingIDs(ctx, archRepo, "docs/findings/archive", false, map[string]bool{"f-drop-1": true}, 4*MaxFindingsFileBytes); !errors.Is(symDirErr, fsutil.ErrSymlinkOrJunction) {
+		archSnapSym, _ := gitutil.NewStagedSnapshot(archRepo, "", false)
+		if _, symDirErr := resolveStagedArchiveDirMissingIDs(ctx, archSnapSym, "docs/findings/archive", map[string]bool{"f-drop-1": true}, 4*MaxFindingsFileBytes); !errors.Is(symDirErr, fsutil.ErrSymlinkOrJunction) {
 			t.Fatalf("PRE130B-R1-6 Phase 1 symlink preflight err = %v, want ErrSymlinkOrJunction", symDirErr)
 		}
 
 		// (5d) Aggregate byte cap wraps gitutil.ErrBatchTotalBytesExceeded!
 		runGitCmdForFindingsTest(t, archRepo, "rm", "--cached", "docs/findings/archive/01_match.md", "docs/findings/archive/99_link.md")
-		if _, capErr := resolveStagedArchiveDirMissingIDs(ctx, archRepo, "docs/findings/archive", false, map[string]bool{"f-drop-1": true}, 64); !errors.Is(capErr, gitutil.ErrBatchTotalBytesExceeded) {
+		archSnapCap, _ := gitutil.NewStagedSnapshot(archRepo, "", false)
+		if _, capErr := resolveStagedArchiveDirMissingIDs(ctx, archSnapCap, "docs/findings/archive", map[string]bool{"f-drop-1": true}, 64); !errors.Is(capErr, gitutil.ErrBatchTotalBytesExceeded) {
 			t.Fatalf("PRE130B-R1-6 aggregate byte cap err = %v, want wrapping ErrBatchTotalBytesExceeded", capErr)
 		}
 	})

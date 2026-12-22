@@ -10,6 +10,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
@@ -44,31 +45,6 @@ func resolveRequiredSkillReads(resolvedRepo string) []string {
 	return out
 }
 
-// formatMDInlineCode wraps s in a CommonMark §6.1 inline code span using a
-// dynamic backtick fence (longest consecutive run of '`' + 1) and single-space
-// padding when s starts or ends with a backtick or ASCII space so untrusted
-// values (such as git branch names containing backticks) can never break out
-// of the code span.
-func formatMDInlineCode(s string) string {
-	maxRun := 0
-	curRun := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] == '`' {
-			curRun++
-			if curRun > maxRun {
-				maxRun = curRun
-			}
-		} else {
-			curRun = 0
-		}
-	}
-	fence := strings.Repeat("`", maxRun+1)
-	if len(s) > 0 && (s[0] == '`' || s[len(s)-1] == '`' || s[0] == ' ' || s[len(s)-1] == ' ') {
-		return fence + " " + s + " " + fence
-	}
-	return fence + s + fence
-}
-
 func formatCompactReminderMarkdown(res *CompactReminderResult) string {
 	var b strings.Builder
 	safeEvent := skills.SanitizeTerminalText(res.Event)
@@ -83,15 +59,15 @@ func formatCompactReminderMarkdown(res *CompactReminderResult) string {
 	fmt.Fprintf(
 		&b,
 		"- **Mode:** %s | **Profile:** %s | **Orchestration:** %s\n",
-		formatMDInlineCode(safeMode),
-		formatMDInlineCode(safeProfile),
-		formatMDInlineCode(safeOrch),
+		mdutil.FormatInlineCode(safeMode),
+		mdutil.FormatInlineCode(safeProfile),
+		mdutil.FormatInlineCode(safeOrch),
 	)
 	fmt.Fprintf(
 		&b,
 		"- **Push Policy:** %s | **Delivery Mode:** %s\n",
-		formatMDInlineCode(safePush),
-		formatMDInlineCode(safeDelivery),
+		mdutil.FormatInlineCode(safePush),
+		mdutil.FormatInlineCode(safeDelivery),
 	)
 	if res.Branch != "" || res.HeadSHA != "" {
 		branch := skills.SanitizeTerminalText(res.Branch)
@@ -102,13 +78,13 @@ func formatCompactReminderMarkdown(res *CompactReminderResult) string {
 		if sha == "" {
 			sha = "(unborn)"
 		}
-		fmt.Fprintf(&b, "- **Git State:** branch %s @ %s\n", formatMDInlineCode(branch), formatMDInlineCode(sha))
+		fmt.Fprintf(&b, "- **Git State:** branch %s @ %s\n", mdutil.FormatInlineCode(branch), mdutil.FormatInlineCode(sha))
 	}
 	freezeLabel := "inactive"
 	if res.FreezeActive {
 		freezeLabel = "ACTIVE (repo edits & git mutations blocked — run `stewardkit sweep-prep --unfreeze` after sweep completes)"
 	}
-	fmt.Fprintf(&b, "- **Sweep State:** freeze=%s | receipt=%s | open_findings=%d\n\n", freezeLabel, formatMDInlineCode(safeReceipt), res.OpenFindingsCount)
+	fmt.Fprintf(&b, "- **Sweep State:** freeze=%s | receipt=%s | open_findings=%d\n\n", freezeLabel, mdutil.FormatInlineCode(safeReceipt), res.OpenFindingsCount)
 
 	b.WriteString("### Hard Bans (Always Active — Even After Context Compaction)\n")
 	b.WriteString("1. **Lead never edits or mutates git when subagents are active** (`subagents`, or `auto` with subagents): delegate repo edits and git/PR commands to matched specialists.\n")
@@ -124,7 +100,7 @@ func formatCompactReminderMarkdown(res *CompactReminderResult) string {
 			if safeRead == "" {
 				continue
 			}
-			fmt.Fprintf(&b, "- %s\n", formatMDInlineCode(safeRead))
+			fmt.Fprintf(&b, "- %s\n", mdutil.FormatInlineCode(safeRead))
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")

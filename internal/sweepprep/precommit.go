@@ -1,11 +1,8 @@
 package sweepprep
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"sort"
 	"strings"
@@ -15,7 +12,6 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
-	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
@@ -27,11 +23,6 @@ const (
 	preCommitMaxUntrackedTotalBytes = 1024 * 1024
 )
 
-type preCommitPathEntry struct {
-	rel     string
-	gitPath string
-}
-
 func isPathBlocked(rel, gitPath string, matcher *gitutil.BlockedGlobMatcher) bool {
 	if matcher == nil {
 		return false
@@ -40,103 +31,6 @@ func isPathBlocked(rel, gitPath string, matcher *gitutil.BlockedGlobMatcher) boo
 		return true
 	}
 	return gitPath != "" && gitPath != rel && matcher.Match(gitPath)
-}
-
-func untrackedEntriesFromPorcelain(entries []porcelainEntry, repoSubpath string, caseInsensitive bool) []preCommitPathEntry {
-	out := make([]preCommitPathEntry, 0)
-	seen := make(map[string]bool)
-	for _, e := range entries {
-		if e.isRenameOrCopy {
-			continue
-		}
-		if e.xy == "??" {
-			rel, inside := prescreens.ToRepoRel(e.gitPath, repoSubpath, caseInsensitive)
-			if inside && rel != "" && rel != "." && !seen[rel] {
-				seen[rel] = true
-				out = append(out, preCommitPathEntry{rel: rel, gitPath: e.gitPath})
-			}
-		}
-	}
-	return out
-}
-
-func divergentEntriesFromPorcelain(
-	entries []porcelainEntry,
-	repoSubpath string,
-	exemptPatterns []string,
-	blockedMatcher *gitutil.BlockedGlobMatcher,
-	caseInsensitive bool,
-) []preCommitPathEntry {
-	out := make([]preCommitPathEntry, 0)
-	seenGit := make(map[string]bool)
-	addIfReviewable := func(gitPath string) {
-		if gitPath == "" || seenGit[gitPath] {
-			return
-		}
-		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-		relArg := ""
-		if inside {
-			relArg = rel
-		}
-		if isPathBlocked(relArg, gitPath, blockedMatcher) {
-			return
-		}
-		if !inside || rel == "" || rel == "." {
-			return
-		}
-		if prescreens.IsPathExempt(rel, exemptPatterns) {
-			return
-		}
-		seenGit[gitPath] = true
-		out = append(out, preCommitPathEntry{rel: rel, gitPath: gitPath})
-	}
-
-	for _, e := range entries {
-		x, y := e.xy[0], e.xy[1]
-		if x == ' ' || x == '?' || x == '!' || y == ' ' {
-			continue
-		}
-		addIfReviewable(e.gitPath)
-		if e.isRenameOrCopy && e.oldGitPath != "" {
-			addIfReviewable(e.oldGitPath)
-		}
-	}
-	return out
-}
-
-func divergentGitPathsFromPorcelain(
-	entries []porcelainEntry,
-	repoSubpath string,
-	blockedMatcher *gitutil.BlockedGlobMatcher,
-	caseInsensitive bool,
-) map[string]bool {
-	divergent := make(map[string]bool)
-	recordIfNotBlocked := func(gitPath string) {
-		if gitPath == "" || divergent[gitPath] {
-			return
-		}
-		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-		relArg := ""
-		if inside {
-			relArg = rel
-		}
-		if isPathBlocked(relArg, gitPath, blockedMatcher) {
-			return
-		}
-		divergent[gitPath] = true
-	}
-
-	for _, e := range entries {
-		x, y := e.xy[0], e.xy[1]
-		if x == ' ' || x == '?' || x == '!' || y == ' ' {
-			continue
-		}
-		recordIfNotBlocked(e.gitPath)
-		if e.isRenameOrCopy && e.oldGitPath != "" {
-			recordIfNotBlocked(e.oldGitPath)
-		}
-	}
-	return divergent
 }
 
 func parsePreCommitTrackedNameStatusZ(
@@ -280,19 +174,11 @@ func parsePreCommitTrackedNameStatusZ(
 	return reviewable, exempt, blockedRel, excludedGitPaths, trackedReviewableGitPaths
 }
 
-func escapePreCommitDiffPath(p string) string {
-	p = strings.ReplaceAll(p, `\`, `\\`)
-	p = strings.ReplaceAll(p, "\n", `\n`)
-	p = strings.ReplaceAll(p, "\r", `\r`)
-	p = strings.ReplaceAll(p, "\t", `\t`)
-	return p
-}
-
 // synthesizePreCommitUntrackedDiff safely reads untracked non-exempt, non-blocked
 // regular text files inside a single os.Root handle (refusing symlinks, junctions,
 // FIFOs, binary files containing NUL bytes, and oversized files) and emits bounded
 // unified diffs and stat lines.
-func synthesizePreCommitUntrackedDiff(root string, untracked []preCommitPathEntry) ([]string, string) {
+func synthesizePreCommitUntrackedDiff(root string, untracked []gitutil.PorcelainPath) ([]string, string) {
 	if len(untracked) == 0 {
 		return nil, ""
 	}
@@ -302,130 +188,21 @@ func synthesizePreCommitUntrackedDiff(root string, untracked []preCommitPathEntr
 	}
 	defer rootHandle.Close()
 
-	var (
-		statLines  []string
-		chunks     strings.Builder
-		totalBytes int64
-	)
-
-	for idx, item := range untracked {
-		safeGitPath := escapePreCommitDiffPath(item.gitPath)
-		safeRelPath := escapePreCommitDiffPath(item.rel)
-
-		if idx >= preCommitMaxUntrackedFiles {
-			remainingCount := len(untracked) - idx
-			statLines = append(statLines, fmt.Sprintf(" ... %d additional untracked file(s) omitted (max %d files)", remainingCount, preCommitMaxUntrackedFiles))
-			fmt.Fprintf(&chunks, "# [%d additional untracked file(s) omitted: exceeds %d-file pre-commit diff cap]\n", remainingCount, preCommitMaxUntrackedFiles)
-			break
-		}
-
-		f, info, err := fsutil.OpenRegularInOpenRoot(rootHandle, item.rel)
-		if err != nil {
-			if errors.Is(err, fsutil.ErrSymlinkOrJunction) || errors.Is(err, fsutil.ErrNotRegularFile) || errors.Is(err, fsutil.ErrPathEscapesRoot) {
-				statLines = append(statLines, fmt.Sprintf(" %s (untracked) | skipped (symlink or non-regular file)", safeRelPath))
-				fmt.Fprintf(
-					&chunks,
-					"diff --git a/%s b/%s\n# [untracked symlink or non-regular file skipped for safety]\n",
-					safeGitPath, safeGitPath,
-				)
-			}
-			continue
-		}
-
-		remaining := preCommitMaxUntrackedTotalBytes - totalBytes
-		if remaining <= 0 {
-			_ = f.Close()
-			statLines = append(statLines, fmt.Sprintf(" %s (untracked) | omitted (exceeds total cap, %d bytes)", safeRelPath, info.Size()))
-			fmt.Fprintf(
-				&chunks,
-				"diff --git a/%s b/%s\n--- /dev/null\n+++ b/%s\n# [untracked file omitted: exceeds total %d-byte pre-commit diff cap]\n",
-				safeGitPath, safeGitPath, safeGitPath, preCommitMaxUntrackedTotalBytes,
-			)
-			continue
-		}
-
-		readCap := int64(preCommitMaxUntrackedFileBytes)
-		if remaining < readCap {
-			readCap = remaining
-		}
-
-		if info.Size() > readCap {
-			// Still probe the first 8 KiB for NUL bytes so binary files report cleanly.
-			probe, _ := io.ReadAll(io.LimitReader(f, 8192))
-			_ = f.Close()
-			if bytes.IndexByte(probe, 0) >= 0 {
-				statLines = append(statLines, fmt.Sprintf(" %s (untracked) | Bin 0 -> %d bytes", safeRelPath, info.Size()))
-				fmt.Fprintf(
-					&chunks,
-					"diff --git a/%s b/%s\nnew file mode 100644\nBinary files /dev/null and b/%s differ\n",
-					safeGitPath, safeGitPath, safeGitPath,
-				)
-			} else {
-				statLines = append(statLines, fmt.Sprintf(" %s (untracked) | omitted (exceeds cap, %d bytes)", safeRelPath, info.Size()))
-				fmt.Fprintf(
-					&chunks,
-					"diff --git a/%s b/%s\n--- /dev/null\n+++ b/%s\n# [untracked file omitted: %d bytes exceeds pre-commit diff byte cap]\n",
-					safeGitPath, safeGitPath, safeGitPath, info.Size(),
-				)
-			}
-			continue
-		}
-
-		data, readErr := io.ReadAll(io.LimitReader(f, readCap+1))
-		_ = f.Close()
-		if readErr != nil {
-			continue
-		}
-		if bytes.IndexByte(data, 0) >= 0 {
-			statLines = append(statLines, fmt.Sprintf(" %s (untracked) | Bin 0 -> %d bytes", safeRelPath, info.Size()))
-			fmt.Fprintf(
-				&chunks,
-				"diff --git a/%s b/%s\nnew file mode 100644\nBinary files /dev/null and b/%s differ\n",
-				safeGitPath, safeGitPath, safeGitPath,
-			)
-			continue
-		}
-		if int64(len(data)) > readCap {
-			statLines = append(statLines, fmt.Sprintf(" %s (untracked) | omitted (exceeds cap)", safeRelPath))
-			fmt.Fprintf(
-				&chunks,
-				"diff --git a/%s b/%s\n--- /dev/null\n+++ b/%s\n# [untracked file omitted: exceeds pre-commit diff byte cap]\n",
-				safeGitPath, safeGitPath, safeGitPath,
-			)
-			continue
-		}
-
-		totalBytes += int64(len(data))
-		text := decodeUTF8Replace(data)
-		lines := strings.Split(text, "\n")
-		if len(lines) > 0 && lines[len(lines)-1] == "" {
-			lines = lines[:len(lines)-1]
-		}
-
-		if len(lines) == 0 {
-			statLines = append(statLines, fmt.Sprintf(" %s (untracked) | 0", safeRelPath))
-			fmt.Fprintf(
-				&chunks,
-				"diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n",
-				safeGitPath, safeGitPath, safeGitPath,
-			)
-			continue
-		}
-
-		statLines = append(statLines, fmt.Sprintf(" %s (untracked) | %d +", safeRelPath, len(lines)))
-		fmt.Fprintf(
-			&chunks,
-			"diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n",
-			safeGitPath, safeGitPath, safeGitPath, len(lines),
-		)
-		for _, ln := range lines {
-			chunks.WriteByte('+')
-			chunks.WriteString(ln)
-			chunks.WriteByte('\n')
-		}
+	relPaths := make([]string, len(untracked))
+	gitPaths := make([]string, len(untracked))
+	for i, item := range untracked {
+		relPaths[i] = item.Rel
+		gitPaths[i] = item.GitPath
 	}
-
-	return statLines, chunks.String()
+	res := gitutil.SynthesizeUntrackedDiff(rootHandle, relPaths, gitutil.UntrackedDiffOptions{
+		MaxFiles:        preCommitMaxUntrackedFiles,
+		MaxFileBytes:    preCommitMaxUntrackedFileBytes,
+		MaxTotalBytes:   preCommitMaxUntrackedTotalBytes,
+		GitPaths:        gitPaths,
+		RequireUTF8:     false,
+		EmitDiagnostics: true,
+	})
+	return res.StatLines, res.Diff
 }
 
 func runPreCommitChecks(
@@ -638,7 +415,7 @@ type preCommitGitState struct {
 	baseSHA          string
 	branch           string
 	mergeBase        *string
-	porcelainEntries []porcelainEntry
+	porcelainEntries []gitutil.PorcelainEntry
 	dirtyFiles       []string
 	dirty            bool
 }
@@ -650,7 +427,7 @@ type preCommitFileSet struct {
 	excludedGitPaths     []string
 	hasTrackedReviewable bool
 	stagedDiffGitPaths   []string
-	untrackedReviewable  []preCommitPathEntry
+	untrackedReviewable  []gitutil.PorcelainPath
 }
 
 type preCommitDiffBundle struct {
@@ -732,12 +509,12 @@ func resolvePreCommitGitState(
 		}
 	}
 
-	statusOut, statusErr := runSweepPorcelainStatusZ(ctx, gitToplevel, scope, "all")
+	statusOut, statusErr := gitutil.RunPorcelainStatusZ(ctx, gitToplevel, scope, "all")
 	if statusErr != nil {
-		return preCommitGitState{}, statusErr
+		return preCommitGitState{}, &SweepPrepError{Msg: statusErr.Error(), Err: statusErr}
 	}
-	porcelainEntries := parsePorcelainEntries(statusOut)
-	dirtyFiles := dirtyFilesFromPorcelain(porcelainEntries, repoSubpath, caseInsensitive)
+	porcelainEntries := gitutil.ParsePorcelainZ(statusOut)
+	dirtyFiles := gitutil.PorcelainDirtyFiles(porcelainEntries, repoSubpath, caseInsensitive)
 
 	return preCommitGitState{
 		hasHead:          hasHead,
@@ -888,12 +665,23 @@ func collectPreCommitChangedFiles(
 				blockedMatcher,
 				caseInsensitive,
 			)
-			divergentGit := divergentGitPathsFromPorcelain(
+			divergentEntries := gitutil.PorcelainDivergentPaths(
 				gitState.porcelainEntries,
 				repoSubpath,
-				blockedMatcher,
 				caseInsensitive,
+				gitutil.PorcelainDivergentStagedAndWorktree,
+				func(rel, gitPath string, inside bool) bool {
+					relArg := ""
+					if inside {
+						relArg = rel
+					}
+					return !isPathBlocked(relArg, gitPath, blockedMatcher)
+				},
 			)
+			divergentGit := make(map[string]bool, len(divergentEntries))
+			for _, d := range divergentEntries {
+				divergentGit[d.GitPath] = true
+			}
 			seenRevPath := make(map[string]bool, len(reviewableFiles))
 			for _, cf := range reviewableFiles {
 				seenRevPath[cf.Path] = true
@@ -931,20 +719,20 @@ func collectPreCommitChangedFiles(
 	}
 
 	// 2. Collect untracked files and classify into blocked / exempt / reviewable.
-	untrackedAll := untrackedEntriesFromPorcelain(gitState.porcelainEntries, repoSubpath, caseInsensitive)
-	untrackedReviewable := make([]preCommitPathEntry, 0, len(untrackedAll))
+	untrackedAll := gitutil.PorcelainUntrackedPaths(gitState.porcelainEntries, repoSubpath, caseInsensitive)
+	untrackedReviewable := make([]gitutil.PorcelainPath, 0, len(untrackedAll))
 	for _, item := range untrackedAll {
-		if isPathBlocked(item.rel, item.gitPath, blockedMatcher) {
-			if !seenBlocked[item.rel] {
-				seenBlocked[item.rel] = true
-				blockedFiles = append(blockedFiles, item.rel)
+		if isPathBlocked(item.Rel, item.GitPath, blockedMatcher) {
+			if !seenBlocked[item.Rel] {
+				seenBlocked[item.Rel] = true
+				blockedFiles = append(blockedFiles, item.Rel)
 			}
 			continue
 		}
-		if prescreens.IsPathExempt(item.rel, exemptPatterns) {
+		if prescreens.IsPathExempt(item.Rel, exemptPatterns) {
 			exemptFiles = append(exemptFiles, ChangedFile{
 				Status:  "??",
-				Path:    item.rel,
+				Path:    item.Rel,
 				OldPath: nil,
 				Exempt:  true,
 			})
@@ -952,7 +740,7 @@ func collectPreCommitChangedFiles(
 		}
 		reviewableFiles = append(reviewableFiles, ChangedFile{
 			Status:  "??",
-			Path:    item.rel,
+			Path:    item.Rel,
 			OldPath: nil,
 			Exempt:  false,
 		})
@@ -1061,7 +849,21 @@ func assemblePreCommitDiff(
 
 		// On unborn HEAD, also include unstaged edits on top of staged files.
 		if !gitState.hasHead {
-			divergent := divergentEntriesFromPorcelain(gitState.porcelainEntries, repoSubpath, exemptPatterns, blockedMatcher, caseInsensitive)
+			divergent := gitutil.PorcelainDivergentPaths(
+				gitState.porcelainEntries,
+				repoSubpath,
+				caseInsensitive,
+				gitutil.PorcelainDivergentStagedAndWorktree,
+				func(rel, gitPath string, inside bool) bool {
+					if !inside || rel == "" || rel == "." {
+						return false
+					}
+					if isPathBlocked(rel, gitPath, blockedMatcher) {
+						return false
+					}
+					return !prescreens.IsPathExempt(rel, exemptPatterns)
+				},
+			)
 			if len(divergent) > 0 {
 				divStatArgs := []string{
 					"-c", "core.quotepath=false",
@@ -1083,8 +885,8 @@ func assemblePreCommitDiff(
 					"--",
 				}
 				for _, d := range divergent {
-					divStatArgs = append(divStatArgs, ":(literal)"+d.gitPath)
-					divArgs = append(divArgs, ":(literal)"+d.gitPath)
+					divStatArgs = append(divStatArgs, ":(literal)"+d.GitPath)
+					divArgs = append(divArgs, ":(literal)"+d.GitPath)
 				}
 				divStatRes, divStatErr := gitutil.RunGit(ctx, gitToplevel, divStatArgs...)
 				if divStatErr != nil {

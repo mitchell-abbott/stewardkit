@@ -1757,7 +1757,6 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 		allowedNormalizers := map[string]bool{
 			"internal/checkbar/checkbar.go:normalizeRepoRelDir":    true,
 			"internal/checkbar/checkbar.go:normalizeProtectedPath": true,
-			"internal/sweepprep/baseline.go:compileIgnoreGlobs":    true,
 			"internal/skills/tailor_store.go:loadPromotionSource":  true,
 		}
 		files := snap.filesInSubtrees(
@@ -1873,8 +1872,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 		// Tiny allowlist for proven bounded prefix probes / helpers that enforce
 		// maxBytes+1 dynamically when rejectOversize is enabled.
 		allowedBoundedReadAll := map[string]bool{
-			"internal/sweepprep/precommit.go:synthesizePreCommitUntrackedDiff": true, // 8192-byte NUL binary probe
-			"internal/doctor/disk.go:readBoundedRegularFile":                   true, // sets limit = maxBytes+1 when rejectOversize
+			"internal/doctor/disk.go:readBoundedRegularFile": true, // sets limit = maxBytes+1 when rejectOversize
 		}
 
 		files := snap.files

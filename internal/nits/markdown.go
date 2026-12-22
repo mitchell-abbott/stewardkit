@@ -21,6 +21,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
@@ -110,147 +111,40 @@ func MatchFenceOpen(line string) (fenceSeq, info string, ok bool) {
 // SplitLFLines splits text strictly on LF, CRLF, or CR line endings (never C0/Unicode
 // line separators such as U+001C, U+0085, U+2028, or U+2029).
 func SplitLFLines(text string) []string {
-	if text == "" {
-		return []string{}
-	}
-	normalized := strings.ReplaceAll(text, "\r\n", "\n")
-	normalized = strings.ReplaceAll(normalized, "\r", "\n")
-	normalized = strings.TrimSuffix(normalized, "\n")
-	return strings.Split(normalized, "\n")
-}
-
-func isEscapedAt(text string, idx int) bool {
-	backslashes := 0
-	for pos := idx - 1; pos >= 0 && text[pos] == '\\'; pos-- {
-		backslashes++
-	}
-	return backslashes%2 == 1
+	return mdutil.SplitLFLines(text)
 }
 
 // SplitMDTableRow splits a GFM Markdown table row on unescaped `|` only, preserving `\|`
 // inside cells, in strictly O(N) linear time.
 func SplitMDTableRow(line string) ([]string, bool) {
-	stripped := strings.TrimSpace(line)
-	if len(stripped) < 2 || stripped[0] != '|' || stripped[len(stripped)-1] != '|' {
-		return nil, false
-	}
-	if isEscapedAt(stripped, len(stripped)-1) {
-		return nil, false
-	}
-
-	inner := stripped[1 : len(stripped)-1]
-	var cells []string
-	var cur strings.Builder
-	backslashes := 0
-	for i := 0; i < len(inner); i++ {
-		b := inner[i]
-		if b == '|' && backslashes%2 == 0 {
-			cells = append(cells, strings.TrimSpace(cur.String()))
-			cur.Reset()
-			backslashes = 0
-			continue
-		}
-		cur.WriteByte(b)
-		if b == '\\' {
-			backslashes++
-		} else {
-			backslashes = 0
-		}
-	}
-	cells = append(cells, strings.TrimSpace(cur.String()))
-	return cells, true
+	return mdutil.SplitTableRow(line)
 }
 
 // IsSeparatorRow reports whether every cell in cells is a valid GFM table separator (`^:?-+:?$`).
 func IsSeparatorRow(cells []string) bool {
-	if len(cells) == 0 {
-		return false
-	}
-	for _, cell := range cells {
-		s := strings.TrimSpace(cell)
-		if len(s) == 0 {
-			return false
-		}
-		if s[0] == ':' {
-			s = s[1:]
-		}
-		if len(s) > 0 && s[len(s)-1] == ':' {
-			s = s[:len(s)-1]
-		}
-		if len(s) == 0 {
-			return false
-		}
-		for i := 0; i < len(s); i++ {
-			if s[i] != '-' {
-				return false
-			}
-		}
-	}
-	return true
+	return mdutil.IsTableSeparatorRow(cells)
 }
 
 // FormatMDTableRow renders cells as a canonical GFM Markdown table row (`| a | b |`).
 func FormatMDTableRow(cells []string) string {
-	return "| " + strings.Join(cells, " | ") + " |"
+	return mdutil.FormatTableRow(cells)
 }
 
 // EscapeMDTablePipes escapes unescaped GFM table pipes (`|` -> `\|`) in strictly O(N) linear time.
 // Already-escaped pipes (odd run of preceding backslashes) are preserved verbatim; even runs of
 // preceding backslashes have a backslash inserted before `|`.
 func EscapeMDTablePipes(text string) string {
-	if !strings.ContainsRune(text, '|') {
-		return text
-	}
-	var b strings.Builder
-	b.Grow(len(text) + 4)
-	backslashes := 0
-	for i := 0; i < len(text); i++ {
-		ch := text[i]
-		if ch == '|' {
-			if backslashes%2 == 0 {
-				b.WriteByte('\\')
-			}
-			b.WriteByte('|')
-			backslashes = 0
-			continue
-		}
-		b.WriteByte(ch)
-		if ch == '\\' {
-			backslashes++
-		} else {
-			backslashes = 0
-		}
-	}
-	return b.String()
+	return mdutil.EscapeTablePipes(text)
 }
 
 // UnescapeMDTablePipes unescapes Markdown table pipe escapes (`\|` -> `|`) when rendering outside tables.
 func UnescapeMDTablePipes(text string) string {
-	return strings.ReplaceAll(text, `\|`, "|")
+	return mdutil.UnescapeTablePipes(text)
 }
 
 // FormatMDInlineCode wraps text in a GFM-safe inline code span using dynamic backtick fences.
 func FormatMDInlineCode(text string) string {
-	maxRun := 0
-	curRun := 0
-	for i := 0; i < len(text); i++ {
-		if text[i] == '`' {
-			curRun++
-			if curRun > maxRun {
-				maxRun = curRun
-			}
-		} else {
-			curRun = 0
-		}
-	}
-	fence := strings.Repeat("`", maxRun+1)
-	needsPad := strings.HasPrefix(text, "`") ||
-		strings.HasSuffix(text, "`") ||
-		(len(text) >= 2 && strings.HasPrefix(text, " ") && strings.HasSuffix(text, " ") && strings.TrimSpace(text) != "")
-	if needsPad {
-		return fence + " " + text + " " + fence
-	}
-	return fence + text + fence
+	return mdutil.FormatInlineCode(text)
 }
 
 func isCellLineBreak(r rune) bool {

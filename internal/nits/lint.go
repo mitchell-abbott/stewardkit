@@ -9,11 +9,11 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
@@ -346,7 +346,7 @@ func (a *nitsScanAggregator) addParsedForTarget(parsed *NitsFile, relPosix, cate
 
 	for _, row := range parsed.Rows {
 		a.res.TotalRows++
-		if explicitID := stripSingleInlineCode(UnescapeMDTablePipes(row.ID)); explicitID != "" {
+		if explicitID := mdutil.UnwrapSingleInlineCode(mdutil.UnescapeTablePipes(row.ID)); explicitID != "" {
 			idKey := strings.ToLower(explicitID)
 			if a.seenIDs[idKey] {
 				if !a.dupIDSeen[idKey] {
@@ -373,7 +373,7 @@ func (a *nitsScanAggregator) addParsedForTarget(parsed *NitsFile, relPosix, cate
 				Category: category,
 				File:     relPosix,
 				Line:     row.Line,
-				Status:   stripSingleInlineCode(UnescapeMDTablePipes(row.Status)),
+				Status:   mdutil.UnwrapSingleInlineCode(mdutil.UnescapeTablePipes(row.Status)),
 			})
 		}
 	}
@@ -454,58 +454,6 @@ func ScanNitsDir(containmentRoot, labelRoot, nitsDirAbs string) (*NitsScanResult
 	return agg.finish(), nil
 }
 
-func inspectRelRegularInRoot(rootHandle *os.Root, relPosix string) (bool, error) {
-	parts := strings.Split(relPosix, "/")
-	if len(parts) == 0 {
-		return false, nil
-	}
-	cur := rootHandle
-	ownsCur := false
-	defer func() {
-		if ownsCur && cur != nil {
-			_ = cur.Close()
-		}
-	}()
-
-	for _, seg := range parts[:len(parts)-1] {
-		info, err := cur.Lstat(seg)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return false, nil
-			}
-			return false, wrapConfigError(err, "unable to inspect %s: %s", prescreens.RedactSecretsInText(relPosix), prescreens.RedactSecretsInText(err.Error()))
-		}
-		if fsutil.IsInfoSymlinkOrJunction(info) {
-			return false, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to traverse symlink or junction while checking %s", prescreens.RedactSecretsInText(relPosix))
-		}
-		if !info.IsDir() {
-			return false, nil
-		}
-		next, openErr := cur.OpenRoot(seg)
-		if openErr != nil {
-			return false, wrapConfigError(openErr, "unable to open directory while checking %s: %s", prescreens.RedactSecretsInText(relPosix), prescreens.RedactSecretsInText(openErr.Error()))
-		}
-		if ownsCur {
-			_ = cur.Close()
-		}
-		cur = next
-		ownsCur = true
-	}
-
-	leaf := parts[len(parts)-1]
-	leafInfo, err := cur.Lstat(leaf)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, wrapConfigError(err, "unable to inspect %s: %s", prescreens.RedactSecretsInText(relPosix), prescreens.RedactSecretsInText(err.Error()))
-	}
-	if fsutil.IsInfoSymlinkOrJunction(leafInfo) {
-		return false, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to inspect symlink or junction %s", prescreens.RedactSecretsInText(relPosix))
-	}
-	return leafInfo.Mode().IsRegular(), nil
-}
-
 func monolithicNitsCandidates(cfg *config.Config, explicitNitsDir string) []string {
 	candidates := map[string]bool{
 		"nits.md":      true,
@@ -531,7 +479,7 @@ func monolithicNitsCandidates(cfg *config.Config, explicitNitsDir string) []stri
 func checkMonolithicNitsFiles(root string, cfg *config.Config, explicitNitsDir string) ([]string, error) {
 	sortedCands := monolithicNitsCandidates(cfg, explicitNitsDir)
 
-	rootHandle, err := os.OpenRoot(root)
+	rootHandle, err := fsutil.OpenVerifiedDirRoot(root)
 	if err != nil {
 		return nil, wrapConfigError(err, "unable to open repository root %s: %s", prescreens.RedactSecretsInText(root), prescreens.RedactSecretsInText(err.Error()))
 	}
@@ -539,60 +487,33 @@ func checkMonolithicNitsFiles(root string, cfg *config.Config, explicitNitsDir s
 
 	var found []string
 	for _, relPosix := range sortedCands {
-		exists, inspectErr := inspectRelRegularInRoot(rootHandle, relPosix)
+		res, inspectErr := fsutil.InspectRelPathInOpenRoot(rootHandle, relPosix)
 		if inspectErr != nil {
-			return nil, inspectErr
+			if errors.Is(inspectErr, fsutil.ErrNotDirectory) {
+				continue
+			}
+			if errors.Is(inspectErr, fsutil.ErrSymlinkOrJunction) {
+				return nil, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to traverse symlink or junction while checking %s", prescreens.RedactSecretsInText(relPosix))
+			}
+			return nil, wrapConfigError(inspectErr, "unable to inspect %s: %s", prescreens.RedactSecretsInText(relPosix), prescreens.RedactSecretsInText(inspectErr.Error()))
 		}
-		if exists {
+		if !res.Exists {
+			continue
+		}
+		_ = res.Close()
+		if res.IsSymlinkOrJunction {
+			return nil, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to inspect symlink or junction %s", prescreens.RedactSecretsInText(relPosix))
+		}
+		if res.IsRegular {
 			found = append(found, relPosix)
 		}
 	}
 	return found, nil
 }
 
-func joinGitSubpathNits(repoSubpath, relPosix string) string {
-	if repoSubpath == "" {
-		return relPosix
-	}
-	return path.Join(repoSubpath, relPosix)
-}
-
-func sameRelPathNits(a, b string, caseInsensitive bool) bool {
-	if caseInsensitive {
-		return strings.EqualFold(a, b)
-	}
-	return a == b
-}
-
-func listStagedNitsIndex(
-	ctx context.Context,
-	resolvedTop string,
-	caseInsensitive bool,
-	label string,
-	gitPaths ...string,
-) ([]gitutil.StagedIndexEntry, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	entries, stderr, err := gitutil.ListStagedEntries(ctx, resolvedTop, caseInsensitive, gitPaths...)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, ctxErr
-	}
-	if err != nil {
-		return nil, wrapConfigError(
-			err,
-			"unable to inspect staged git index for %s: %s",
-			prescreens.RedactSecretsInText(label),
-			gitutil.FormatGitErrDetail(err, stderr),
-		)
-	}
-	return entries, nil
-}
-
 func checkStagedMonolithicNitsFiles(
 	ctx context.Context,
-	resolvedTop, repoSubpath string,
-	caseInsensitive bool,
+	snap *gitutil.StagedSnapshot,
 	cfg *config.Config,
 	explicitNitsDir string,
 ) ([]string, error) {
@@ -602,28 +523,29 @@ func checkStagedMonolithicNitsFiles(
 	}
 	gitCands := make([]string, len(sortedCands))
 	for i, relPosix := range sortedCands {
-		gitCands[i] = joinGitSubpathNits(repoSubpath, relPosix)
+		gitCands[i] = snap.ToGitPath(relPosix)
 	}
-	entries, err := listStagedNitsIndex(ctx, resolvedTop, caseInsensitive, strings.Join(sortedCands, ", "), gitCands...)
-	if err != nil {
-		return nil, err
+	if err := snap.LoadPaths(ctx, gitCands); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, wrapConfigError(
+			err,
+			"unable to inspect staged git index for %s: %s",
+			prescreens.RedactSecretsInText(strings.Join(sortedCands, ", ")),
+			prescreens.RedactSecretsInText(err.Error()),
+		)
 	}
 	seen := make(map[string]bool)
 	var found []string
-	for _, ent := range entries {
-		rel, inside := prescreens.ToRepoRel(ent.GitPath, repoSubpath, caseInsensitive)
+	for i, relPosix := range sortedCands {
+		ent, ok := snap.Lookup(gitCands[i])
+		if !ok {
+			continue
+		}
+		rel, inside := snap.FromGitPath(ent.GitPath)
 		if !inside {
-			continue
-		}
-		matched := false
-		for _, cand := range sortedCands {
-			if sameRelPathNits(rel, cand, caseInsensitive) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			continue
+			rel = relPosix
 		}
 		if ent.IsLink {
 			return nil, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to inspect staged symlink %s", prescreens.RedactSecretsInText(rel))
@@ -645,144 +567,56 @@ type stagedNitTarget struct {
 	category string
 }
 
-func collectStagedNitTargets(
-	ctx context.Context,
-	entries []gitutil.StagedIndexEntry,
-	repoSubpath, relDir string,
-	caseInsensitive bool,
-) (uniqueOIDs []string, targetsByOID map[string][]stagedNitTarget, err error) {
-	targetsByOID = make(map[string][]stagedNitTarget)
-	targetCount := 0
-	for _, ent := range entries {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		rel, inside := prescreens.ToRepoRel(ent.GitPath, repoSubpath, caseInsensitive)
-		if !inside || rel == "" || rel == "." {
-			continue
-		}
-		suffix, under := prescreens.ToRepoRel(rel, relDir, caseInsensitive)
-		if !under {
-			continue
-		}
-		if suffix == "." {
-			if ent.IsLink {
-				return nil, nil, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to traverse staged symlink %s", prescreens.RedactSecretsInText(rel))
-			}
-			return nil, nil, newConfigError("staged nits_dir path is not a directory: %s", prescreens.RedactSecretsInText(relDir))
-		}
-		if suffix == "" {
-			continue
-		}
-		if ent.IsLink {
-			return nil, nil, wrapConfigError(fsutil.ErrSymlinkOrJunction, "refusing to inspect staged symlink %s", prescreens.RedactSecretsInText(rel))
-		}
-		if ent.NonReg {
-			return nil, nil, newConfigError("staged nits entry has non-regular git mode %s: %s", ent.Mode, prescreens.RedactSecretsInText(rel))
-		}
-		if strings.Contains(suffix, "/") {
-			continue
-		}
-		if strings.EqualFold(suffix, "readme.md") || !strings.HasSuffix(strings.ToLower(suffix), ".md") {
-			continue
-		}
-		targetCount++
-		if targetCount > maxStagedNitsFiles {
-			return nil, nil, newConfigError(
-				"staged %s directory exceeds %d-file safety scan limit",
-				prescreens.RedactSecretsInText(relDir),
-				maxStagedNitsFiles,
-			)
-		}
-		if _, seenOID := targetsByOID[ent.OID]; !seenOID {
-			uniqueOIDs = append(uniqueOIDs, ent.OID)
-		}
-		targetsByOID[ent.OID] = append(targetsByOID[ent.OID], stagedNitTarget{
-			rel:      rel,
-			category: fileStem(rel),
-		})
-	}
-	return uniqueOIDs, targetsByOID, nil
-}
-
 func scanStagedNitsDir(
 	ctx context.Context,
-	resolvedTop, repoSubpath, relDir string,
-	caseInsensitive bool,
+	snap *gitutil.StagedSnapshot,
+	relDir string,
 ) (*NitsScanResult, error) {
-	return scanStagedNitsDirWithLimits(ctx, resolvedTop, repoSubpath, relDir, caseInsensitive, MaxNitFileBytes, 4*MaxNitFileBytes)
+	return scanStagedNitsDirWithLimits(ctx, snap, relDir, MaxNitFileBytes, 4*MaxNitFileBytes)
 }
 
 func scanStagedNitsDirWithLimits(
 	ctx context.Context,
-	resolvedTop, repoSubpath, relDir string,
-	caseInsensitive bool,
+	snap *gitutil.StagedSnapshot,
+	relDir string,
 	maxBlobBytes, maxTotalBytes int64,
 ) (*NitsScanResult, error) {
-	gitDir := joinGitSubpathNits(repoSubpath, relDir)
-	entries, err := listStagedNitsIndex(ctx, resolvedTop, caseInsensitive, gitDir, gitDir)
-	if err != nil {
-		return nil, err
-	}
-
-	uniqueOIDs, targetsByOID, err := collectStagedNitTargets(ctx, entries, repoSubpath, relDir, caseInsensitive)
-	if err != nil {
-		return nil, err
-	}
-
+	gitDir := snap.ToGitPath(relDir)
 	agg := newNitsScanAggregator()
-	if len(uniqueOIDs) == 0 {
-		return agg.finish(), nil
-	}
 
-	var totalLogicalBytes int64
-	streamErr := gitutil.StreamBlobsBatch(
+	streamErr := snap.StreamPrefixBlobs(
 		ctx,
-		resolvedTop,
-		uniqueOIDs,
-		gitutil.BatchBlobOptions{
-			MaxBlobBytes:  maxBlobBytes,
-			MaxTotalBytes: maxTotalBytes,
+		gitDir,
+		gitutil.StagedBlobValidation{
+			MaxBlobBytes:               maxBlobBytes,
+			MaxTotalBytes:              maxTotalBytes,
+			MaxFiles:                   maxStagedNitsFiles,
+			RequireUTF8:                true,
+			RejectNonDirAtPrefix:       true,
+			RejectAnyNonRegUnderPrefix: true,
+			CountLogicalBytes:          true,
 		},
-		func(blob gitutil.BatchBlob) (bool, error) {
-			targets := targetsByOID[blob.OID]
-			firstRel := relDir
-			if len(targets) > 0 {
-				firstRel = targets[0].rel
+		func(_ gitutil.StagedIndexEntry, relUnder string) bool {
+			if strings.Contains(relUnder, "/") {
+				return false
 			}
-			if blob.Oversize {
-				return false, wrapConfigError(
-					gitutil.ErrOutputTooLarge,
-					"staged nit file %s exceeds maximum allowed size (%d bytes)",
-					prescreens.RedactSecretsInText(firstRel),
-					maxBlobBytes,
-				)
-			}
-			if !blob.Found || blob.ObjType != "blob" {
-				return false, newConfigError(
-					"unable to read staged nit file %s: staged git object missing or non-blob",
-					prescreens.RedactSecretsInText(firstRel),
-				)
-			}
-			if !utf8.Valid(blob.Content) {
-				return false, wrapConfigError(
-					fsutil.ErrInvalidUTF8,
-					"staged nit file is not valid UTF-8: %s",
-					prescreens.RedactSecretsInText(firstRel),
-				)
+			return !strings.EqualFold(relUnder, "readme.md") && strings.HasSuffix(strings.ToLower(relUnder), ".md")
+		},
+		func(blob gitutil.StagedPrefixBlob) (bool, error) {
+			targets := make([]stagedNitTarget, 0, len(blob.Entries))
+			for _, ent := range blob.Entries {
+				rel, inside := snap.FromGitPath(ent.GitPath)
+				if !inside || rel == "" || rel == "." {
+					continue
+				}
+				targets = append(targets, stagedNitTarget{
+					rel:      rel,
+					category: fileStem(rel),
+				})
 			}
 			if len(targets) == 0 {
 				return true, nil
 			}
-			blobLen := int64(len(blob.Content))
-			if blobLen > 0 && int64(len(targets)) > (maxTotalBytes-totalLogicalBytes)/blobLen {
-				return false, fmt.Errorf(
-					"%w: expanded staged nit files exceed %d-byte aggregate read limit",
-					gitutil.ErrBatchTotalBytesExceeded,
-					maxTotalBytes,
-				)
-			}
-			totalLogicalBytes += int64(len(targets)) * blobLen
 			baseParsed := ParseNitsText(string(blob.Content), targets[0].rel, targets[0].rel, targets[0].category)
 			for _, t := range targets {
 				if err := ctx.Err(); err != nil {
@@ -827,18 +661,16 @@ func lintProjectNitsDir(
 	stagedOnly bool,
 ) (monolithicFiles []string, stagedScanRes *NitsScanResult, absDir string, err error) {
 	if stagedOnly {
-		gitTop, topErr := gitutil.RepoRoot(ctx, root)
+		snap, snapErr := gitutil.OpenStagedSnapshot(ctx, root)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, nil, "", ctxErr
 		}
-		if topErr == nil {
-			resolvedTop, repoSubpath := gitutil.ResolveRepoSubpath(gitTop, root)
-			caseInsensitive := gitutil.IsGitIgnorecase(ctx, resolvedTop)
-			monolithicFiles, err = checkStagedMonolithicNitsFiles(ctx, resolvedTop, repoSubpath, caseInsensitive, cfg, relDir)
+		if snapErr == nil {
+			monolithicFiles, err = checkStagedMonolithicNitsFiles(ctx, snap, cfg, relDir)
 			if err != nil {
 				return nil, nil, "", err
 			}
-			stagedScanRes, err = scanStagedNitsDir(ctx, resolvedTop, repoSubpath, relDir, caseInsensitive)
+			stagedScanRes, err = scanStagedNitsDir(ctx, snap, relDir)
 			if err != nil {
 				return nil, nil, "", err
 			}
@@ -1144,7 +976,7 @@ func isHexPrefix(s string) bool {
 }
 
 func rowMatchesResolveID(row NitRow, queryID string) bool {
-	if explicitID := stripSingleInlineCode(UnescapeMDTablePipes(row.ID)); explicitID != "" {
+	if explicitID := mdutil.UnwrapSingleInlineCode(mdutil.UnescapeTablePipes(row.ID)); explicitID != "" {
 		if strings.EqualFold(explicitID, queryID) {
 			return true
 		}
@@ -1361,16 +1193,16 @@ func ResolveNit(ctx context.Context, repoRoot string, opts ResolveOptions) (*Res
 	parsed := matched.file
 	row := &parsed.Rows[matched.rowIdx]
 
-	oldStatus := stripSingleInlineCode(UnescapeMDTablePipes(row.Status))
-	row.Status = FormatMDInlineCode(EscapeMDTablePipes(normStatus))
+	oldStatus := mdutil.UnwrapSingleInlineCode(mdutil.UnescapeTablePipes(row.Status))
+	row.Status = mdutil.FormatInlineCode(mdutil.EscapeTablePipes(normStatus))
 	row.StatusBucket = ClassifyNitStatus(normStatus)
 
 	if cleanIssue != "" {
-		row.Issue = EscapeMDTablePipes(cleanIssue)
+		row.Issue = mdutil.EscapeTablePipes(cleanIssue)
 		row.IssueNumber = ExtractIssueNumber(cleanIssue)
 	}
 	if cleanNote != "" {
-		escapedNote := EscapeMDTablePipes(cleanNote)
+		escapedNote := mdutil.EscapeTablePipes(cleanNote)
 		if strings.TrimSpace(row.Note) != "" {
 			row.Note = fmt.Sprintf("%s (%s)", strings.TrimSpace(row.Note), escapedNote)
 		} else {
@@ -1398,9 +1230,9 @@ func ResolveNit(ctx context.Context, repoRoot string, opts ResolveOptions) (*Res
 		Line:        row.Line,
 		OldStatus:   oldStatus,
 		Status:      normStatus,
-		Issue:       UnescapeMDTablePipes(row.Issue),
-		Location:    stripSingleInlineCode(UnescapeMDTablePipes(row.Location)),
-		Note:        UnescapeMDTablePipes(row.Note),
+		Issue:       mdutil.UnescapeTablePipes(row.Issue),
+		Location:    mdutil.UnwrapSingleInlineCode(mdutil.UnescapeTablePipes(row.Location)),
+		Note:        mdutil.UnescapeTablePipes(row.Note),
 		RenderedRow: renderedRow,
 		Written:     written,
 		DryRun:      opts.DryRun,

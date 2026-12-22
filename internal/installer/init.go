@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"slices"
 	"strings"
 
@@ -58,60 +57,29 @@ type InitOptions struct {
 }
 
 func validateExistingAncestorDirs(rootHandle *os.Root, relPath string) error {
-	clean := path.Clean(strings.ReplaceAll(relPath, `\`, "/"))
-	if clean == "" || clean == "." || clean == "/" {
+	err := fsutil.ValidateExistingAncestorsInOpenRoot(rootHandle, relPath)
+	if err == nil {
 		return nil
 	}
-	parts := strings.Split(clean, "/")
-	if len(parts) <= 1 {
-		return nil
-	}
-	cur := ""
-	for _, seg := range parts[:len(parts)-1] {
-		if seg == "" || seg == "." {
-			continue
+	safeRel := prescreens.RedactSecretsInText(relPath)
+	safeErr := prescreens.RedactSecretsInText(err.Error())
+	switch {
+	case errors.Is(err, fsutil.ErrSymlinkOrJunction):
+		return &config.ConfigError{
+			Msg: fmt.Sprintf("parent path for %s is a symlink or junction: %s", safeRel, safeErr),
+			Err: fsutil.ErrSymlinkOrJunction,
 		}
-		if cur == "" {
-			cur = seg
-		} else {
-			cur = cur + "/" + seg
+	case errors.Is(err, fsutil.ErrNotDirectory):
+		return &config.ConfigError{
+			Msg: fmt.Sprintf("parent path for %s exists and is not a directory: %s", safeRel, safeErr),
+			Err: fsutil.ErrNotDirectory,
 		}
-		info, err := rootHandle.Lstat(cur)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return &config.ConfigError{
-				Msg: fmt.Sprintf(
-					"unable to inspect parent path %s for %s: %s",
-					prescreens.RedactSecretsInText(cur),
-					prescreens.RedactSecretsInText(relPath),
-					prescreens.RedactSecretsInText(err.Error()),
-				),
-				Err: err,
-			}
-		}
-		if fsutil.IsInfoSymlinkOrJunction(info) {
-			return &config.ConfigError{
-				Msg: fmt.Sprintf(
-					"parent path %s for %s is a symlink or junction",
-					prescreens.RedactSecretsInText(cur),
-					prescreens.RedactSecretsInText(relPath),
-				),
-				Err: fsutil.ErrSymlinkOrJunction,
-			}
-		}
-		if !info.IsDir() {
-			return &config.ConfigError{
-				Msg: fmt.Sprintf(
-					"parent path %s for %s exists and is not a directory",
-					prescreens.RedactSecretsInText(cur),
-					prescreens.RedactSecretsInText(relPath),
-				),
-			}
+	default:
+		return &config.ConfigError{
+			Msg: fmt.Sprintf("unable to inspect parent path for %s: %s", safeRel, safeErr),
+			Err: err,
 		}
 	}
-	return nil
 }
 
 func resolveScaffoldTarget(root string, rootExists bool, relDoc string) (string, error) {

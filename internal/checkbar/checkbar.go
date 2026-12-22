@@ -26,7 +26,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,15 +48,10 @@ import (
 )
 
 const (
-	maxUntrackedDiffFiles       = 100
-	maxUntrackedFileBytes       = 256 * 1024
-	maxUntrackedTotalBytes      = 1024 * 1024
 	maxFigureViolations         = 10_000
 	maxTestsDocDirDepth         = 32
 	maxSpecialistSkillBytes     = 1024 * 1024
 	maxRepoSpecialistDirEntries = 512
-	windowsGitCmdBudgetBytes    = 15 * 1024
-	unixGitCmdBudgetBytes       = 128 * 1024
 )
 
 // CheckBarError is returned when RunCheckBar cannot validate inputs, mode, or git state.
@@ -574,25 +568,6 @@ func stripSafeTechTokens(s string) string {
 	return safeTechTokenRE.ReplaceAllString(s, " ")
 }
 
-func isHeadingLine(line string) bool {
-	trimmed := strings.TrimLeftFunc(line, unicode.IsSpace)
-	if !strings.HasPrefix(trimmed, "#") {
-		return false
-	}
-	count := 0
-	for count < len(trimmed) && trimmed[count] == '#' {
-		count++
-	}
-	if count < 1 || count > 6 {
-		return false
-	}
-	if count == len(trimmed) {
-		return true
-	}
-	r, _ := utf8.DecodeRuneInString(trimmed[count:])
-	return unicode.IsSpace(r)
-}
-
 // ValidateLabeledGitRef validates ref via gitutil.ValidateGitRef and returns a
 // *CheckBarError formatted with label (e.g. "base ref" or "prev sha") on
 // rejection.
@@ -617,74 +592,6 @@ func ValidateLabeledGitRef(ref, label string) (string, error) {
 
 func validateBarBaseRef(ref string) (string, error) {
 	return ValidateLabeledGitRef(ref, "base ref")
-}
-
-// stripInlineCodeSpans replaces CommonMark inline backtick code spans with spaces
-// in strictly O(len(line)) time and O(len(line)) space.
-func stripInlineCodeSpans(line string) string {
-	if strings.IndexByte(line, '`') < 0 {
-		return line
-	}
-	type tickRun struct {
-		start   int
-		end     int
-		tickLen int
-	}
-	var runs []tickRun
-	byLen := make(map[int][]int)
-
-	n := len(line)
-	for i := 0; i < n; {
-		if line[i] != '`' {
-			i++
-			continue
-		}
-		j := i + 1
-		for j < n && line[j] == '`' {
-			j++
-		}
-		tickLen := j - i
-		runIdx := len(runs)
-		runs = append(runs, tickRun{start: i, end: j, tickLen: tickLen})
-		byLen[tickLen] = append(byLen[tickLen], runIdx)
-		i = j
-	}
-
-	var out strings.Builder
-	out.Grow(n)
-	pos := 0
-	r := 0
-	totalRuns := len(runs)
-	for r < totalRuns {
-		run := runs[r]
-		if run.start < pos {
-			r++
-			continue
-		}
-		q := byLen[run.tickLen]
-		for len(q) > 0 && q[0] <= r {
-			q = q[1:]
-		}
-		if len(q) > 0 {
-			closeR := q[0]
-			q = q[1:]
-			byLen[run.tickLen] = q
-			closeEnd := runs[closeR].end
-			out.WriteString(line[pos:run.start])
-			out.WriteByte(' ')
-			pos = closeEnd
-			r = closeR + 1
-		} else {
-			byLen[run.tickLen] = q
-			out.WriteString(line[pos:run.end])
-			pos = run.end
-			r++
-		}
-	}
-	if pos < n {
-		out.WriteString(line[pos:])
-	}
-	return out.String()
 }
 
 type protectedPathMatcher struct {
@@ -754,24 +661,11 @@ func IsGitIgnorecase(ctx context.Context, gitToplevel string) bool {
 // scoped to scope inside gitToplevel. When untrackedMode is non-empty (e.g.
 // "normal" or "all"), `--untracked-files=<untrackedMode>` is passed.
 func RunPorcelainStatusZ(ctx context.Context, gitToplevel, scope, untrackedMode string) (string, error) {
-	args := []string{
-		"-c", "core.quotepath=false",
-		"status",
-		"--porcelain",
-		"-z",
+	out, err := gitutil.RunPorcelainStatusZ(ctx, gitToplevel, scope, untrackedMode)
+	if err != nil {
+		return "", &CheckBarError{Msg: prescreens.RedactSecretsInText(err.Error()), Err: err}
 	}
-	if untrackedMode != "" {
-		args = append(args, "--untracked-files="+untrackedMode)
-	}
-	args = append(args, "--", scope)
-	statusRes, statusErr := gitutil.RunGit(ctx, gitToplevel, args...)
-	if statusErr != nil {
-		return "", &CheckBarError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(statusErr, statusRes.Stderr)),
-			Err: statusErr,
-		}
-	}
-	return statusRes.Stdout, nil
+	return out, nil
 }
 
 // RunRepoSyncAndDocChecks executes the folded repo_sync and tests_parity /
@@ -820,29 +714,6 @@ func RunRepoSyncAndDocChecks(
 	}, nil
 }
 
-func forEachPorcelainZEntry(raw string, fn func(xy, pathA, pathB string, hasB bool)) {
-	tokens := strings.Split(raw, "\x00")
-	idx := 0
-	total := len(tokens)
-	for idx < total {
-		entry := tokens[idx]
-		idx++
-		if len(entry) < 4 {
-			continue
-		}
-		xy := entry[:2]
-		pathA := entry[3:]
-		pathB := ""
-		hasB := false
-		if strings.ContainsAny(xy, "RC") && idx < total {
-			pathB = tokens[idx]
-			idx++
-			hasB = true
-		}
-		fn(xy, pathA, pathB, hasB)
-	}
-}
-
 func parseDiffChangedPathsZ(raw, repoSubpath string, caseInsensitive bool) []string {
 	var out []string
 	skills.ForEachDiffNameStatusZEntry(raw, func(_, pathA, pathB string, isRenameOrCopy bool) {
@@ -858,26 +729,6 @@ func parseDiffChangedPathsZ(raw, repoSubpath string, caseInsensitive bool) []str
 		rel, inside := prescreens.ToRepoRel(pathA, repoSubpath, caseInsensitive)
 		if inside && rel != "" && rel != "." {
 			out = append(out, rel)
-		}
-	})
-	return out
-}
-
-func parsePorcelainChangedPathsZ(raw, repoSubpath string, caseInsensitive bool) []string {
-	var out []string
-	forEachPorcelainZEntry(raw, func(xy, destGit, srcGit string, hasSrc bool) {
-		if xy == "!!" {
-			return
-		}
-		destRel, destInside := prescreens.ToRepoRel(destGit, repoSubpath, caseInsensitive)
-		if destInside && destRel != "" && destRel != "." {
-			out = append(out, destRel)
-		}
-		if hasSrc {
-			srcRel, srcInside := prescreens.ToRepoRel(srcGit, repoSubpath, caseInsensitive)
-			if srcInside && srcRel != "" && srcRel != "." {
-				out = append(out, srcRel)
-			}
 		}
 	})
 	return out
@@ -916,11 +767,11 @@ type gitCheckContext struct {
 	baseSHA            string
 	diffBase           string
 	porcelainRaw       string
-	porcelainRes       gitutil.RunResult
 	porcelainErr       error
 }
 
 type gitContextCache struct {
+	*gitutil.StagedSnapshot
 	ctx                    context.Context
 	root                   string
 	cfg                    *config.Config
@@ -945,10 +796,6 @@ type gitContextCache struct {
 	gateDiffErr            error
 	gateDiffParsed         *parsedUnifiedDiff
 	scopedDiffCache        map[string]parsedUnifiedDiff
-	stagedIndexOIDs        map[string]stagedIndexEntry
-	stagedIndexLower       map[string]stagedIndexEntry
-	stagedIndexQueried     map[string]bool
-	stagedBlobs            map[string]cachedGitBlob
 }
 
 func (c *gitContextCache) get() (*gitCheckContext, error) {
@@ -1121,17 +968,7 @@ func resolveGitCheckContext(
 		}
 	}
 
-	statusRes, statusErr := gitutil.RunGit(
-		ctx,
-		gitToplevel,
-		"-c", "core.quotepath=false",
-		"status",
-		"--porcelain",
-		"-z",
-		"--untracked-files=all",
-		"--",
-		scope,
-	)
+	porcelainRaw, porcelainErr := RunPorcelainStatusZ(ctx, gitToplevel, scope, "all")
 
 	return &gitCheckContext{
 		inGitRepo:       true,
@@ -1143,9 +980,8 @@ func resolveGitCheckContext(
 		headSHA:         headSHA,
 		baseSHA:         baseSHA,
 		diffBase:        diffBase,
-		porcelainRaw:    statusRes.Stdout,
-		porcelainRes:    statusRes,
-		porcelainErr:    statusErr,
+		porcelainRaw:    porcelainRaw,
+		porcelainErr:    porcelainErr,
 	}, nil
 }
 
@@ -1295,7 +1131,7 @@ func walkResolvedGitChangedPaths(
 	if err := gitCache.ensurePorcelain(gctx); err != nil {
 		return err
 	}
-	for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
+	for _, rel := range gitutil.PorcelainChangedPaths(gitutil.ParsePorcelainZ(gctx.porcelainRaw), gctx.repoSubpath, gctx.caseInsensitive) {
 		addRel(rel)
 	}
 	return nil
@@ -1338,12 +1174,16 @@ func collectGitCacheChangedPaths(
 		}
 	}
 	if gctx.porcelainErr != nil {
+		var cbErr *CheckBarError
+		if errors.As(gctx.porcelainErr, &cbErr) {
+			return nil, cbErr
+		}
 		return nil, &CheckBarError{
-			Msg: fmt.Sprintf("unable to inspect git working tree status: %s", prescreens.FormatGitErrDetail(gctx.porcelainErr, gctx.porcelainRes.Stderr)),
+			Msg: prescreens.RedactSecretsInText(gctx.porcelainErr.Error()),
 			Err: gctx.porcelainErr,
 		}
 	}
-	for _, rel := range parsePorcelainChangedPathsZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive) {
+	for _, rel := range gitutil.PorcelainChangedPaths(gitutil.ParsePorcelainZ(gctx.porcelainRaw), gctx.repoSubpath, gctx.caseInsensitive) {
 		changedPaths[rel] = true
 	}
 	return changedPaths, nil
@@ -1849,19 +1689,19 @@ func evaluateSpecialistGeneratedAt(
 		for i, relPath := range matchedPaths {
 			gitPaths[i] = joinRepoSubpathPosix(repoSubpath, relPath)
 		}
-		stagedBlobs, batchErr := gitCache.readStagedBlobs(gctx, gitPaths, maxSpecialistSkillBytes)
+		stagedBlobs, batchErr := gitCache.readStagedUTF8Blobs(gctx, gitPaths, maxSpecialistSkillBytes)
 		if batchErr != nil {
 			return checks.CheckResult{}, nil, batchErr
 		}
 		for i, relPath := range matchedPaths {
 			res := stagedBlobs[gitPaths[i]]
-			if !res.found {
+			if !res.Found {
 				continue
 			}
 			diskEntries = append(diskEntries, specialistDiskEntry{
 				relPath: relPath,
-				content: res.content,
-				readErr: res.err,
+				content: res.Content,
+				readErr: res.Err,
 			})
 		}
 	} else {
@@ -2102,41 +1942,25 @@ func statIntentTargetInOpenRoot(rootHandle *os.Root, relPath string) intentTarge
 	if rootHandle == nil || relPath == "" {
 		return intentTargetMissing
 	}
-	parts := strings.Split(relPath, "/")
-	for _, seg := range parts {
+	for _, seg := range strings.Split(relPath, "/") {
 		if seg == "" || seg == "." || seg == ".." || strings.ContainsRune(seg, 0) {
 			return intentTargetMissing
 		}
 	}
-	cur := rootHandle
-	ownsCur := false
-	defer func() {
-		if ownsCur && cur != nil {
-			_ = cur.Close()
-		}
-	}()
-	for _, seg := range parts[:len(parts)-1] {
-		next, ok := testparity.OpenSubdirRoot(cur, seg)
-		if ownsCur {
-			_ = cur.Close()
-			ownsCur = false
-		}
-		if !ok {
-			return intentTargetMissing
-		}
-		cur = next
-		ownsCur = true
-	}
-	leaf := parts[len(parts)-1]
-	linfo, lerr := cur.Lstat(leaf)
-	if lerr != nil || fsutil.IsInfoSymlinkOrJunction(linfo) {
+	res, err := fsutil.InspectRelPathInOpenRoot(rootHandle, relPath)
+	if err != nil || !res.Exists {
 		return intentTargetMissing
 	}
-	if linfo.Mode().IsRegular() {
+	defer res.Close()
+	if res.IsSymlinkOrJunction {
+		return intentTargetMissing
+	}
+	if res.IsRegular {
 		return intentTargetFile
 	}
-	if linfo.IsDir() {
-		if dirRoot, ok := testparity.OpenSubdirRoot(cur, leaf); ok {
+	if res.IsDir {
+		dirRoot, openErr := fsutil.OpenVerifiedChildRoot(res.ParentRoot, res.LeafName)
+		if openErr == nil {
 			_ = dirRoot.Close()
 			return intentTargetDir
 		}
@@ -2229,76 +2053,63 @@ func resolveRepoSpecialistsDirConfig(rawDir string) (repoDir string, dirSegs []s
 }
 
 // openVerifiedRepoSpecialistsDir walks every ancestor segment of dirSegs through
-// rootHandle, rejecting symlinks, junctions, non-directories, and symlink swaps
-// fail-closed. On success the caller owns and must close dirRoot.
+// rootHandle via fsutil.OpenVerifiedChildRoot, rejecting symlinks, junctions,
+// non-directories, and symlink swaps fail-closed. On success the caller owns
+// and must close dirRoot.
 func openVerifiedRepoSpecialistsDir(
 	rootHandle *os.Root,
 	dirSegs []string,
 ) (dirRoot *os.Root, leafLinfo os.FileInfo, missing bool, viol *RepoSpecialistFreshnessViolation) {
+	if len(dirSegs) == 0 {
+		return nil, nil, true, nil
+	}
 	curRoot := rootHandle
 	ownsCur := false
-	keepCur := false
-	defer func() {
-		if ownsCur && !keepCur && curRoot != nil {
-			_ = curRoot.Close()
-		}
-	}()
 
 	curRel := ""
-	for i, seg := range dirSegs {
+	for _, seg := range dirSegs {
 		if curRel == "" {
 			curRel = seg
 		} else {
 			curRel = curRel + "/" + seg
 		}
 		safeCurRel := prescreens.RedactSecretsInText(curRel)
-		linfo, lerr := curRoot.Lstat(seg)
-		if lerr != nil {
-			if errors.Is(lerr, os.ErrNotExist) {
-				return nil, nil, true, nil
-			}
-			v := invalidRepoSpecialistViolation(
-				safeCurRel,
-				"",
-				fmt.Sprintf("unable to inspect specialists.repo_dir: %s", prescreens.RedactSecretsInText(lerr.Error())),
-			)
-			return nil, nil, false, &v
-		}
-		if fsutil.IsInfoSymlinkOrJunction(linfo) {
-			v := invalidRepoSpecialistViolation(safeCurRel, "", "specialists.repo_dir path is a symlink or junction (refused for containment safety)")
-			return nil, nil, false, &v
-		}
-		if !linfo.IsDir() {
-			v := invalidRepoSpecialistViolation(safeCurRel, "", "specialists.repo_dir path is not a directory")
-			return nil, nil, false, &v
-		}
-		nextRoot, subErr := curRoot.OpenRoot(seg)
-		if subErr != nil {
-			v := invalidRepoSpecialistViolation(
-				safeCurRel,
-				"",
-				fmt.Sprintf("unable to open specialists.repo_dir: %s", prescreens.RedactSecretsInText(subErr.Error())),
-			)
-			return nil, nil, false, &v
-		}
-		sinfo, statErr := nextRoot.Stat(".")
-		if statErr != nil || !sinfo.IsDir() || !os.SameFile(linfo, sinfo) {
-			_ = nextRoot.Close()
-			v := invalidRepoSpecialistViolation(safeCurRel, "", "specialists.repo_dir identity verification failed (possible symlink swap)")
-			return nil, nil, false, &v
-		}
+		nextRoot, stepErr := fsutil.OpenVerifiedChildRoot(curRoot, seg)
 		if ownsCur {
 			_ = curRoot.Close()
+			ownsCur = false
+		}
+		if stepErr != nil {
+			if errors.Is(stepErr, os.ErrNotExist) {
+				return nil, nil, true, nil
+			}
+			var reason string
+			switch {
+			case errors.Is(stepErr, fsutil.ErrSymlinkOrJunction):
+				if strings.Contains(stepErr.Error(), "changed during open") {
+					reason = "specialists.repo_dir identity verification failed (possible symlink swap)"
+				} else {
+					reason = "specialists.repo_dir path is a symlink or junction (refused for containment safety)"
+				}
+			case errors.Is(stepErr, fsutil.ErrNotDirectory):
+				reason = "specialists.repo_dir path is not a directory"
+			default:
+				reason = fmt.Sprintf("unable to open specialists.repo_dir: %s", prescreens.RedactSecretsInText(stepErr.Error()))
+			}
+			v := invalidRepoSpecialistViolation(safeCurRel, "", reason)
+			return nil, nil, false, &v
 		}
 		curRoot = nextRoot
 		ownsCur = true
-		if i == len(dirSegs)-1 {
-			leafLinfo = linfo
-		}
 	}
 
-	keepCur = true
-	return curRoot, leafLinfo, false, nil
+	sinfo, statErr := curRoot.Stat(".")
+	if statErr != nil || !sinfo.IsDir() {
+		_ = curRoot.Close()
+		v := invalidRepoSpecialistViolation(prescreens.RedactSecretsInText(curRel), "", "specialists.repo_dir identity verification failed (possible symlink swap)")
+		return nil, nil, false, &v
+	}
+	return curRoot, sinfo, false, nil
 }
 
 func readRepoSpecialistDirEntries(
@@ -2535,15 +2346,16 @@ type stagedSpecialistCandidate struct {
 }
 
 func classifyStagedSpecialists(
-	gitPaths []string,
+	entries []gitutil.StagedIndexEntry,
 	repoDir string,
-	gitCache *gitContextCache,
+	snap *gitutil.StagedSnapshot,
 	gctx *gitCheckContext,
 ) (candidates []stagedSpecialistCandidate, violations []RepoSpecialistFreshnessViolation) {
 	safeRepoDir := prescreens.RedactSecretsInText(repoDir)
 	violations = make([]RepoSpecialistFreshnessViolation, 0)
 	matchedEntries := 0
-	for _, gp := range gitPaths {
+	for _, ent := range entries {
+		gp := ent.GitPath
 		rel, inside := prescreens.ToRepoRel(gp, gctx.repoSubpath, gctx.caseInsensitive)
 		if !inside || rel == "" || rel == "." {
 			continue
@@ -2567,23 +2379,26 @@ func classifyStagedSpecialists(
 			return nil, []RepoSpecialistFreshnessViolation{limitViol}
 		}
 		safeRel := prescreens.RedactSecretsInText(rel)
-		idxEntry := gitCache.stagedIndexOIDs[gp]
+		idxEntry := ent
+		if looked, ok := snap.Lookup(gp); ok {
+			idxEntry = looked
+		}
 		if isExactRepoDir {
 			reason := "specialists.repo_dir is not a directory in staged index"
-			if idxEntry.isLink {
+			if idxEntry.IsLink {
 				reason = "specialists.repo_dir is a symlink (mode 120000) in staged index"
-			} else if idxEntry.nonReg {
-				reason = fmt.Sprintf("specialists.repo_dir has non-regular git mode %s in staged index", idxEntry.mode)
+			} else if idxEntry.NonReg {
+				reason = fmt.Sprintf("specialists.repo_dir has non-regular git mode %s in staged index", idxEntry.Mode)
 			}
 			violations = append(violations, invalidRepoSpecialistViolation(safeRel, "", reason))
 			continue
 		}
-		if idxEntry.isLink {
+		if idxEntry.IsLink {
 			violations = append(violations, invalidRepoSpecialistViolation(safeRel, "", "staged specialist entry is a symlink (mode 120000, refused for containment safety)"))
 			continue
 		}
-		if idxEntry.nonReg {
-			violations = append(violations, invalidRepoSpecialistViolation(safeRel, "", fmt.Sprintf("staged specialist entry has non-regular git mode %s", idxEntry.mode)))
+		if idxEntry.NonReg {
+			violations = append(violations, invalidRepoSpecialistViolation(safeRel, "", fmt.Sprintf("staged specialist entry has non-regular git mode %s", idxEntry.Mode)))
 			continue
 		}
 		if len(suffixSegs) == 1 {
@@ -2624,11 +2439,11 @@ func checkRepoSpecialistsFreshStaged(
 	if gctx.repoSubpath != "" {
 		gitPrefix = gctx.repoSubpath + "/" + repoDir
 	}
-	gitPaths, err := gitCache.listStagedPrefixEntries(gctx, gitPrefix)
+	entries, err := gitCache.loadStagedPrefix(gctx, gitPrefix)
 	if err != nil {
 		return checks.CheckResult{}, nil, err
 	}
-	candidates, violations := classifyStagedSpecialists(gitPaths, repoDir, gitCache, gctx)
+	candidates, violations := classifyStagedSpecialists(entries, repoDir, gitCache.StagedSnapshot, gctx)
 	if len(candidates) == 0 && len(violations) == 0 {
 		res := checks.CheckResult{
 			Name:   "repo_specialists_fresh",
@@ -2645,7 +2460,7 @@ func checkRepoSpecialistsFreshStaged(
 	for i, c := range candidates {
 		candGitPaths[i] = c.gitPath
 	}
-	blobs, batchErr := gitCache.readStagedBlobs(gctx, candGitPaths, skills.MaxSkillReadBytes)
+	blobs, batchErr := gitCache.readStagedUTF8Blobs(gctx, candGitPaths, skills.MaxSkillReadBytes)
 	if batchErr != nil {
 		return checks.CheckResult{}, nil, batchErr
 	}
@@ -2672,15 +2487,15 @@ func checkRepoSpecialistsFreshStaged(
 		safeSkillRel := prescreens.RedactSecretsInText(cand.relPath)
 		safeDomain := prescreens.RedactSecretsInText(cand.domain)
 		blob := blobs[cand.gitPath]
-		if blob.err != nil {
-			violations = append(violations, invalidRepoSpecialistViolation(safeSkillRel, safeDomain, prescreens.RedactSecretsInText(blob.err.Error())))
+		if blob.Err != nil {
+			violations = append(violations, invalidRepoSpecialistViolation(safeSkillRel, safeDomain, prescreens.RedactSecretsInText(blob.Err.Error())))
 			continue
 		}
-		if !blob.found {
+		if !blob.Found {
 			violations = append(violations, invalidRepoSpecialistViolation(safeSkillRel, safeDomain, "staged SKILL.md blob missing from git index"))
 			continue
 		}
-		valRes, valErr := skills.ValidateTailoredSkillContent(ctx, cand.relPath, blob.content, skills.ValidateTailoredOptions{
+		valRes, valErr := skills.ValidateTailoredSkillContent(ctx, cand.relPath, blob.Content, skills.ValidateTailoredOptions{
 			Domain:  cand.domain,
 			Config:  cfg,
 			Context: pkt,
@@ -3029,16 +2844,6 @@ func collectTestsDocRelFiles(containedPath, repoRoot string) ([]string, error) {
 	return collectContainedMarkdownRelFiles(containedPath, repoRoot, isTestsDocMarkdownFile)
 }
 
-func splitMarkdownLines(content string) []string {
-	if content == "" {
-		return nil
-	}
-	norm := strings.ReplaceAll(content, "\r\n", "\n")
-	norm = strings.ReplaceAll(norm, "\r", "\n")
-	norm = strings.TrimSuffix(norm, "\n")
-	return strings.Split(norm, "\n")
-}
-
 func scanTestsDocRelFilesForFigures(
 	root string,
 	relFiles []string,
@@ -3064,9 +2869,9 @@ func scanTestsDocRelFilesForFigures(
 		if remaining <= 0 {
 			return violations, parseErrors
 		}
-		found := scanMarkdownLinesForFigures(
+		found := scanMarkdownForFigures(
 			redactedFile,
-			splitMarkdownLines(content),
+			content,
 			allowISODates,
 			false,
 			nil,
@@ -3313,270 +3118,12 @@ func partitionDiffPathsZ(raw, repoSubpath string, exemptPatterns []string, caseI
 	return skills.PartitionDiffNameStatusZ(raw, repoSubpath, exemptPatterns, caseInsensitive, false)
 }
 
-type porcelainPathEntry struct {
-	rel     string
-	gitPath string
-}
-
-func parsePorcelainUntrackedZ(raw, repoSubpath string, caseInsensitive bool) []porcelainPathEntry {
-	var untracked []porcelainPathEntry
-	forEachPorcelainZEntry(raw, func(xy, gitPath, _ string, _ bool) {
-		if xy != "??" {
-			return
-		}
-		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-		if inside && rel != "" && rel != "." {
-			untracked = append(untracked, porcelainPathEntry{rel: rel, gitPath: gitPath})
-		}
-	})
-	return untracked
-}
-
-func collectNonExemptPorcelainPathsZ(
-	raw, repoSubpath string,
-	exemptPatterns []string,
-	caseInsensitive bool,
-	selectPaths func(xy, destGit, srcGit string, hasSrc bool, emit func(gitPath string)),
-) []porcelainPathEntry {
-	var out []porcelainPathEntry
-	seenGit := make(map[string]bool)
-	emit := func(gitPath string) {
-		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
-		if !inside || rel == "" || rel == "." {
-			return
-		}
-		if prescreens.IsPathExempt(rel, exemptPatterns) {
-			return
-		}
-		if !seenGit[gitPath] {
-			seenGit[gitPath] = true
-			out = append(out, porcelainPathEntry{rel: rel, gitPath: gitPath})
-		}
-	}
-	forEachPorcelainZEntry(raw, func(xy, destGit, srcGit string, hasSrc bool) {
-		selectPaths(xy, destGit, srcGit, hasSrc, emit)
-	})
-	return out
-}
-
-// parsePorcelainDivergentZ extracts non-exempt tracked paths where the working
-// tree (Y) diverges from the index (y != ' ', including " M", " D", " T",
-// unborn " A", "AD", "MM", "MD", "AM", "RM", "RD"), while skipping untracked
-// ("??"), ignored ("!!"), and non-divergent staged entries (y == ' ', e.g.,
-// "A ", "M ") so normal staged files are never double-diffed.
-func parsePorcelainDivergentZ(
-	raw, repoSubpath string,
-	exemptPatterns []string,
-	caseInsensitive bool,
-) []porcelainPathEntry {
-	return collectNonExemptPorcelainPathsZ(raw, repoSubpath, exemptPatterns, caseInsensitive, func(xy, gitPath, _ string, _ bool, emit func(string)) {
-		x, y := xy[0], xy[1]
-		if x == '?' || x == '!' || y == ' ' {
-			return
-		}
-		emit(gitPath)
-	})
-}
-
-// parsePorcelainHeadDivergentZ extracts non-exempt paths where the index (X)
-// diverges from HEAD (x != ' ', excluding untracked "??", ignored "!!", and
-// non-unmerged staged adds "A "/"AM"/"AD"/"AT" which do not exist in HEAD).
-// For renames and copies ("R"/"C"), both destination and source paths are
-// considered so staged renames to exempt paths or overwrites of committed files
-// still surface committed diffBase..HEAD content.
-func parsePorcelainHeadDivergentZ(
-	raw, repoSubpath string,
-	exemptPatterns []string,
-	caseInsensitive bool,
-) []porcelainPathEntry {
-	return collectNonExemptPorcelainPathsZ(raw, repoSubpath, exemptPatterns, caseInsensitive, func(xy, destGit, srcGit string, hasSrc bool, emit func(string)) {
-		x, y := xy[0], xy[1]
-		if x == ' ' || x == '?' || x == '!' {
-			return
-		}
-		if x == 'A' && y != 'U' && y != 'A' {
-			return
-		}
-		emit(destGit)
-		if hasSrc && srcGit != "" {
-			emit(srcGit)
-		}
-	})
-}
-
-func escapeSyntheticDiffPath(p string) string {
-	p = strings.ReplaceAll(p, `\`, `\\`)
-	p = strings.ReplaceAll(p, "\n", `\n`)
-	p = strings.ReplaceAll(p, "\r", `\r`)
-	p = strings.ReplaceAll(p, "\t", `\t`)
-	return p
-}
-
-func synthesizeUntrackedDiff(root string, untracked []porcelainPathEntry, exemptPatterns []string) (string, []string) {
-	var chunks strings.Builder
-	var addedRelPaths []string
-	var totalBytes int64
-
-	for _, item := range untracked {
-		if prescreens.IsPathExempt(item.rel, exemptPatterns) {
-			continue
-		}
-		if len(addedRelPaths) >= maxUntrackedDiffFiles {
-			break
-		}
-		addedRelPaths = append(addedRelPaths, item.rel)
-		if totalBytes >= maxUntrackedTotalBytes {
-			continue
-		}
-		remaining := maxUntrackedTotalBytes - totalBytes
-		readCap := int64(maxUntrackedFileBytes)
-		if remaining < readCap {
-			readCap = remaining
-		}
-		text, err := fsutil.ReadRegularUTF8InRoot(root, item.rel, readCap)
-		if err != nil {
-			continue
-		}
-		if strings.ContainsRune(text, 0) {
-			continue
-		}
-		totalBytes += int64(len(text))
-		lines := strings.Split(text, "\n")
-		if len(lines) > 0 && lines[len(lines)-1] == "" {
-			lines = lines[:len(lines)-1]
-		}
-		if len(lines) == 0 {
-			continue
-		}
-		safeGitPath := escapeSyntheticDiffPath(item.gitPath)
-		safeRelPath := escapeSyntheticDiffPath(item.rel)
-		if len(exemptPatterns) > 0 && prescreens.IsPathExempt(safeRelPath, exemptPatterns) {
-			safeGitPath = safeGitPath + "#untracked"
-		}
-		fmt.Fprintf(
-			&chunks,
-			"diff --git a/%s b/%s\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n",
-			safeGitPath, safeGitPath, safeGitPath, len(lines),
-		)
-		for _, ln := range lines {
-			chunks.WriteByte('+')
-			chunks.WriteString(ln)
-			chunks.WriteByte('\n')
-		}
-	}
-
-	return chunks.String(), addedRelPaths
-}
-
 type gitPrescreenInputs struct {
 	diffText        string
 	changedPaths    []string
 	repoSubpath     string
 	exemptPatterns  []string
 	caseInsensitive bool
-}
-
-func gitCmdBudgetBytes() int {
-	if runtime.GOOS == "windows" {
-		return windowsGitCmdBudgetBytes
-	}
-	return unixGitCmdBudgetBytes
-}
-
-func estimateCmdBytes(dir string, args []string) int {
-	total := 16 + len(dir)
-	for _, a := range args {
-		total += len(a) + 4
-	}
-	return total
-}
-
-// appendBoundedExcludePathspecs appends as many `:(exclude,literal)<p>` pathspecs
-// as fit within budgetBytes; any omitted exempt paths remain safely post-filtered
-// by prescreens' exemptPatterns check.
-func appendBoundedExcludePathspecs(dir string, baseArgs, exemptGit []string, budgetBytes int) []string {
-	args := make([]string, len(baseArgs), len(baseArgs)+len(exemptGit))
-	copy(args, baseArgs)
-	used := estimateCmdBytes(dir, baseArgs)
-	for _, p := range exemptGit {
-		spec := ":(exclude,literal)" + p
-		cost := len(spec) + 4
-		if used+cost > budgetBytes {
-			break
-		}
-		args = append(args, spec)
-		used += cost
-	}
-	return args
-}
-
-// chunkLiteralPathspecs splits literal pathspecs into batches whose estimated
-// command-line length fits within budgetBytes (always emitting at least one
-// pathspec per batch so progress is guaranteed). When caseInsensitive is true,
-// uses `:(icase,literal)` so Git matches paths case-insensitively under
-// core.ignorecase = true.
-func chunkLiteralPathspecs(dir string, baseArgs, gitPaths []string, caseInsensitive bool, budgetBytes int) [][]string {
-	if len(gitPaths) == 0 {
-		return nil
-	}
-	baseUsed := estimateCmdBytes(dir, baseArgs)
-	var batches [][]string
-	var cur []string
-	used := baseUsed
-	for _, p := range gitPaths {
-		spec := gitutil.FormatLiteralPathspec(p, caseInsensitive)
-		cost := len(spec) + 4
-		if len(cur) > 0 && used+cost > budgetBytes {
-			batches = append(batches, cur)
-			cur = nil
-			used = baseUsed
-		}
-		cur = append(cur, spec)
-		used += cost
-	}
-	if len(cur) > 0 {
-		batches = append(batches, cur)
-	}
-	return batches
-}
-
-// diffChunkAccumulator appends unified-diff chunks in O(total bytes) amortized
-// time while avoiding an extra copy for single-chunk diffs. Non-empty chunks
-// are separated by '\n' whenever the preceding chunk did not end with '\n'.
-type diffChunkAccumulator struct {
-	first      string
-	buf        strings.Builder
-	usingBuf   bool
-	endsWithNL bool
-}
-
-func (a *diffChunkAccumulator) Append(chunk string) {
-	if chunk == "" {
-		return
-	}
-	if !a.usingBuf {
-		if a.first == "" {
-			a.first = chunk
-			a.endsWithNL = chunk[len(chunk)-1] == '\n'
-			return
-		}
-		a.buf.Grow(len(a.first) + len(chunk) + 1)
-		a.buf.WriteString(a.first)
-		a.first = ""
-		a.usingBuf = true
-	}
-	if !a.endsWithNL {
-		a.buf.WriteByte('\n')
-	}
-	a.buf.WriteString(chunk)
-	a.endsWithNL = chunk[len(chunk)-1] == '\n'
-}
-
-func (a *diffChunkAccumulator) String() string {
-	if a.usingBuf {
-		return a.buf.String()
-	}
-	return a.first
 }
 
 func collectGitPrescreenInputs(
@@ -3627,9 +3174,9 @@ func collectGitPrescreenInputs(
 	}
 	reviewableRel, exemptGit := partitionDiffPathsZ(nsRes.Stdout, gctx.repoSubpath, exemptPatterns, gctx.caseInsensitive)
 
-	cmdBudget := gitCmdBudgetBytes()
+	cmdBudget := gitutil.GitCmdBudgetBytes()
 
-	var diffAcc diffChunkAccumulator
+	var diffAcc gitutil.DiffChunkAccumulator
 	if len(reviewableRel) > 0 {
 		baseDiffArgs := []string{
 			"-c", "core.quotepath=false",
@@ -3642,7 +3189,7 @@ func collectGitPrescreenInputs(
 		}
 		baseDiffArgs = append(baseDiffArgs, diffTargetArgs...)
 		baseDiffArgs = append(baseDiffArgs, "--", gctx.scope)
-		diffArgs := appendBoundedExcludePathspecs(gctx.gitToplevel, baseDiffArgs, exemptGit, cmdBudget)
+		diffArgs := gitutil.AppendBoundedExcludePathspecs(gctx.gitToplevel, baseDiffArgs, exemptGit, cmdBudget)
 		diffRes, diffErr := gitutil.RunGit(ctx, gctx.gitToplevel, diffArgs...)
 		if diffErr != nil {
 			return nil, &CheckBarError{
@@ -3665,7 +3212,7 @@ func collectGitPrescreenInputs(
 
 	if gctx.porcelainErr != nil {
 		return nil, &CheckBarError{
-			Msg: fmt.Sprintf("unable to inspect working tree status for prescreens: %s", prescreens.FormatGitErrDetail(gctx.porcelainErr, gctx.porcelainRes.Stderr)),
+			Msg: fmt.Sprintf("unable to inspect working tree status for prescreens: %s", prescreens.RedactSecretsInText(gctx.porcelainErr.Error())),
 			Err: gctx.porcelainErr,
 		}
 	}
@@ -3675,11 +3222,16 @@ func collectGitPrescreenInputs(
 		seenRel[r] = true
 	}
 
+	porcelainEntries := gitutil.ParsePorcelainZ(gctx.porcelainRaw)
+	allowNonExempt := func(rel, _ string, inside bool) bool {
+		return inside && rel != "" && rel != "." && !prescreens.IsPathExempt(rel, exemptPatterns)
+	}
+
 	// Close index vs. working-tree divergence blind spots for any tracked entry
 	// where y != ' ' (including " M", " D", " T", unborn " A", "AD", "MM", "AM"),
 	// strictly scoped to divergent paths so normal staged "A "/"M " files (y == ' ')
 	// are never double-diffed.
-	divergent := parsePorcelainDivergentZ(gctx.porcelainRaw, gctx.repoSubpath, exemptPatterns, gctx.caseInsensitive)
+	divergent := gitutil.PorcelainDivergentPaths(porcelainEntries, gctx.repoSubpath, gctx.caseInsensitive, gitutil.PorcelainDivergentWorktree, allowNonExempt)
 	if len(divergent) > 0 {
 		baseDivArgs := []string{
 			"-c", "core.quotepath=false",
@@ -3697,13 +3249,13 @@ func collectGitPrescreenInputs(
 		baseDivArgs = append(baseDivArgs, "--")
 		divGitPaths := make([]string, 0, len(divergent))
 		for _, item := range divergent {
-			divGitPaths = append(divGitPaths, item.gitPath)
-			if !seenRel[item.rel] {
-				seenRel[item.rel] = true
-				reviewableRel = append(reviewableRel, item.rel)
+			divGitPaths = append(divGitPaths, item.GitPath)
+			if !seenRel[item.Rel] {
+				seenRel[item.Rel] = true
+				reviewableRel = append(reviewableRel, item.Rel)
 			}
 		}
-		for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseDivArgs, divGitPaths, gctx.caseInsensitive, cmdBudget) {
+		for _, batch := range gitutil.ChunkLiteralPathspecs(gctx.gitToplevel, baseDivArgs, divGitPaths, gctx.caseInsensitive, cmdBudget) {
 			divArgs := make([]string, 0, len(baseDivArgs)+len(batch))
 			divArgs = append(divArgs, baseDivArgs...)
 			divArgs = append(divArgs, batch...)
@@ -3724,7 +3276,7 @@ func collectGitPrescreenInputs(
 	// overwrites, or typechanges. Intentionally do NOT append headDivergent to
 	// reviewableRel so working-tree file counts for python_compat remain exact.
 	if gctx.headSHA != "" && gctx.diffBase != "" && gctx.diffBase != gctx.headSHA {
-		headDivergent := parsePorcelainHeadDivergentZ(gctx.porcelainRaw, gctx.repoSubpath, exemptPatterns, gctx.caseInsensitive)
+		headDivergent := gitutil.PorcelainDivergentPaths(porcelainEntries, gctx.repoSubpath, gctx.caseInsensitive, gitutil.PorcelainDivergentHead, allowNonExempt)
 		if len(headDivergent) > 0 {
 			baseHeadArgs := []string{
 				"-c", "core.quotepath=false",
@@ -3740,9 +3292,9 @@ func collectGitPrescreenInputs(
 			}
 			headGitPaths := make([]string, 0, len(headDivergent))
 			for _, item := range headDivergent {
-				headGitPaths = append(headGitPaths, item.gitPath)
+				headGitPaths = append(headGitPaths, item.GitPath)
 			}
-			for _, batch := range chunkLiteralPathspecs(gctx.gitToplevel, baseHeadArgs, headGitPaths, gctx.caseInsensitive, cmdBudget) {
+			for _, batch := range gitutil.ChunkLiteralPathspecs(gctx.gitToplevel, baseHeadArgs, headGitPaths, gctx.caseInsensitive, cmdBudget) {
 				headArgs := make([]string, 0, len(baseHeadArgs)+len(batch))
 				headArgs = append(headArgs, baseHeadArgs...)
 				headArgs = append(headArgs, batch...)
@@ -3758,14 +3310,41 @@ func collectGitPrescreenInputs(
 		}
 	}
 
-	untracked := parsePorcelainUntrackedZ(gctx.porcelainRaw, gctx.repoSubpath, gctx.caseInsensitive)
+	untracked := gitutil.PorcelainUntrackedPaths(porcelainEntries, gctx.repoSubpath, gctx.caseInsensitive)
 	if len(untracked) > 0 {
-		untrackedDiff, untrackedRel := synthesizeUntrackedDiff(root, untracked, exemptPatterns)
-		diffAcc.Append(untrackedDiff)
-		for _, rel := range untrackedRel {
-			if !seenRel[rel] {
-				seenRel[rel] = true
-				reviewableRel = append(reviewableRel, rel)
+		relPaths := make([]string, 0, len(untracked))
+		gitPaths := make([]string, 0, len(untracked))
+		for _, item := range untracked {
+			if prescreens.IsPathExempt(item.Rel, exemptPatterns) {
+				continue
+			}
+			relPaths = append(relPaths, item.Rel)
+			gitPaths = append(gitPaths, item.GitPath)
+		}
+		if len(relPaths) > 0 {
+			if rootHandle, openErr := os.OpenRoot(root); openErr == nil {
+				synth := gitutil.SynthesizeUntrackedDiff(rootHandle, relPaths, gitutil.UntrackedDiffOptions{
+					MaxFiles:        gitutil.DefaultMaxUntrackedDiffFiles,
+					MaxFileBytes:    gitutil.DefaultMaxUntrackedFileBytes,
+					MaxTotalBytes:   gitutil.DefaultMaxUntrackedTotalBytes,
+					GitPaths:        gitPaths,
+					RequireUTF8:     true,
+					EmitDiagnostics: false,
+					TransformHeaderPath: func(safeRelPath, safeGitPath string) string {
+						if len(exemptPatterns) > 0 && prescreens.IsPathExempt(safeRelPath, exemptPatterns) {
+							return safeGitPath + "#untracked"
+						}
+						return safeGitPath
+					},
+				})
+				_ = rootHandle.Close()
+				diffAcc.Append(synth.Diff)
+				for _, rel := range synth.AddedRelPaths {
+					if !seenRel[rel] {
+						seenRel[rel] = true
+						reviewableRel = append(reviewableRel, rel)
+					}
+				}
 			}
 		}
 	}

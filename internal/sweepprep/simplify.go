@@ -11,6 +11,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
@@ -227,11 +228,11 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 		}
 	}
 
-	statusOut, statusErr := runSweepPorcelainStatusZ(ctx, gitToplevel, scope, "")
+	statusOut, statusErr := gitutil.RunPorcelainStatusZ(ctx, gitToplevel, scope, "")
 	if statusErr != nil {
-		return nil, statusErr
+		return nil, &SweepPrepError{Msg: statusErr.Error(), Err: statusErr}
 	}
-	dirtyFiles := parsePorcelainZ(statusOut, repoSubpath, caseInsensitive)
+	dirtyFiles := gitutil.PorcelainDirtyFiles(gitutil.ParsePorcelainZ(statusOut), repoSubpath, caseInsensitive)
 	dirty := len(dirtyFiles) > 0
 
 	var checkList []checks.CheckResult
@@ -525,13 +526,13 @@ func renderSimplifyCandidatesSection(raw *simplify.SimplifyReport) []string {
 			locCell := renderInlineCodeList(locs)
 			lines = append(lines, fmt.Sprintf(
 				"| %s | %s | %d | %d | %d | %s | %s |",
-				escapeMDCell(renderInlineCode(cl.Partition)),
-				escapeMDCell(renderInlineCode(cl.CloneType)),
+				mdutil.EscapeTableCell(renderInlineCode(cl.Partition)),
+				mdutil.EscapeTableCell(renderInlineCode(cl.CloneType)),
 				cl.LineCount,
 				cl.TokenCount,
 				len(cl.Occurrences),
-				escapeMDCell(locCell),
-				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(cl.Snippet))),
+				mdutil.EscapeTableCell(locCell),
+				mdutil.EscapeTableCell(renderInlineCode(prescreens.RedactSecretsInText(cl.Snippet))),
 			))
 		}
 	}
@@ -549,13 +550,13 @@ func renderSimplifyCandidatesSection(raw *simplify.SimplifyReport) []string {
 			loc := prescreens.RedactSecretsInText(fmt.Sprintf("%s:%d-%d", h.Path, h.StartLine, h.EndLine))
 			lines = append(lines, fmt.Sprintf(
 				"| %s | %s | %d | %d | %d | %s | %s |",
-				escapeMDCell(renderInlineCode(loc)),
-				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(h.Symbol))),
+				mdutil.EscapeTableCell(renderInlineCode(loc)),
+				mdutil.EscapeTableCell(renderInlineCode(prescreens.RedactSecretsInText(h.Symbol))),
 				h.LineCount,
 				h.MaxNestingDepth,
 				h.BranchCount,
-				escapeMDCell(prescreens.RedactSecretsInText(h.Reason)),
-				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(h.Snippet))),
+				mdutil.EscapeTableCell(prescreens.RedactSecretsInText(h.Reason)),
+				mdutil.EscapeTableCell(renderInlineCode(prescreens.RedactSecretsInText(h.Snippet))),
 			))
 		}
 	}
@@ -577,11 +578,11 @@ func renderSimplifyCandidatesSection(raw *simplify.SimplifyReport) []string {
 			}
 			lines = append(lines, fmt.Sprintf(
 				"| %s | %s | %s | %s | %s |",
-				escapeMDCell(renderInlineCode(loc)),
-				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(u.Symbol))),
+				mdutil.EscapeTableCell(renderInlineCode(loc)),
+				mdutil.EscapeTableCell(renderInlineCode(prescreens.RedactSecretsInText(u.Symbol))),
 				verifyCell,
-				escapeMDCell(prescreens.RedactSecretsInText(u.Note)),
-				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(u.Snippet))),
+				mdutil.EscapeTableCell(prescreens.RedactSecretsInText(u.Note)),
+				mdutil.EscapeTableCell(renderInlineCode(prescreens.RedactSecretsInText(u.Snippet))),
 			))
 		}
 	}
@@ -599,10 +600,10 @@ func renderSimplifyCandidatesSection(raw *simplify.SimplifyReport) []string {
 			loc := prescreens.RedactSecretsInText(fmt.Sprintf("%s:%d-%d", p.Path, p.StartLine, p.EndLine))
 			lines = append(lines, fmt.Sprintf(
 				"| %s | %s | %s | %s |",
-				escapeMDCell(renderInlineCode(p.RuleID)),
-				escapeMDCell(renderInlineCode(loc)),
-				escapeMDCell(prescreens.RedactSecretsInText(p.Summary)),
-				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(p.Snippet))),
+				mdutil.EscapeTableCell(renderInlineCode(p.RuleID)),
+				mdutil.EscapeTableCell(renderInlineCode(loc)),
+				mdutil.EscapeTableCell(prescreens.RedactSecretsInText(p.Summary)),
+				mdutil.EscapeTableCell(renderInlineCode(prescreens.RedactSecretsInText(p.Snippet))),
 			))
 		}
 	}
