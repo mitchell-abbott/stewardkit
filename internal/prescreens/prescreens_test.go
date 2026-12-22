@@ -1430,6 +1430,55 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 				t.Errorf("CR-R1-1 line %d rule = %q, want %q", ln, gotML[ln], wantRule)
 			}
 		}
+
+		// W2A-R2-1 & W2A-R2-2: triple-quoted continuations, trailing-`\` header suite, and walrus `:=`.
+		r2EdgeCode := strings.Join([]string{
+			"import re, requests",
+			"async def tq_async():",
+			`    s = """hello`,
+			`""".strip()`,
+			"    requests.get(s)",
+			"def tq_and_walrus(items, f, text):",
+			"    for x in items:",
+			`        s = """hello`,
+			`""".strip()`,
+			"        re.compile(s)",
+			`    for line in """a`,
+			`b""".splitlines():`,
+			"        re.compile(line)",
+			"    for y in items: \\",
+			"        re.compile(y)",
+			"    while line := f.readline():",
+			"        re.compile(line)",
+			"    while m := re.compile(r'[a-z]+').search(text):",
+			"        break",
+		}, "\n") + "\n"
+		writeTestFile(t, filepath.Join(repo, "src", "r2_edge_scopes.py"), r2EdgeCode)
+		r2EdgeDiff := buildAddedDiff("src/r2_edge_scopes.py", r2EdgeCode)
+		r2Hits := ScanDiffPerformance(repo, r2EdgeDiff, "", []string{"src/r2_edge_scopes.py"}, nil)
+
+		gotR2 := make(map[int]string, len(r2Hits))
+		for _, h := range r2Hits {
+			if h.Line != nil {
+				gotR2[*h.Line] = h.RuleID
+			}
+		}
+		wantR2 := map[int]string{
+			5:  "perf_async_blocking_io",
+			10: "perf_hot_loop_call",
+			13: "perf_hot_loop_call",
+			15: "perf_hot_loop_call",
+			17: "perf_hot_loop_call",
+			18: "perf_hot_loop_call",
+		}
+		if len(gotR2) != len(wantR2) {
+			t.Fatalf("W2A-R2 edge hits = %+v (lines=%v), want lines=%v", r2Hits, gotR2, wantR2)
+		}
+		for ln, wantRule := range wantR2 {
+			if gotR2[ln] != wantRule {
+				t.Errorf("W2A-R2 line %d rule = %q, want %q", ln, gotR2[ln], wantRule)
+			}
+		}
 	})
 
 	t.Run("B11_isPerfExcludedPath_dot_prefix_not_stripped", func(t *testing.T) {

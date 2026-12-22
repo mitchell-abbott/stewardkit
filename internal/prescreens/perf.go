@@ -1099,13 +1099,19 @@ func advanceParenDepth(code string, depth int) int {
 	return depth
 }
 
-func hasTrailingOddBackslash(code string) bool {
+func trimPyLineContinuation(code string, tripleQuote byte) (string, bool) {
+	if tripleQuote != 0 {
+		return code, false
+	}
 	s := strings.TrimRight(code, " \t")
 	n := 0
 	for i := len(s) - 1; i >= 0 && s[i] == '\\'; i-- {
 		n++
 	}
-	return n%2 == 1
+	if n%2 == 0 {
+		return code, false
+	}
+	return s[:len(s)-1], true
 }
 
 func findDepthZeroColon(s string, startDepth int) int {
@@ -1119,6 +1125,10 @@ func findDepthZeroColon(s string, startDepth int) int {
 				depth--
 			}
 		case ':':
+			if i+1 < len(s) && s[i+1] == '=' {
+				i++
+				continue
+			}
 			if depth == 0 {
 				return i
 			}
@@ -1312,12 +1322,12 @@ func scanPyIndentPerfFindings(
 
 	for idx, rawLine := range lines {
 		lineno := idx + 1
-		wasCont := parenDepth > 0 || lineCont
+		wasCont := tripleQuote != 0 || parenDepth > 0 || lineCont
 		prevDepth := parenDepth
 		code, nextTriple := stripPyLineStringsAndComments(rawLine, tripleQuote)
 		tripleQuote = nextTriple
 		parenDepth = advanceParenDepth(code, prevDepth)
-		lineCont = tripleQuote == 0 && hasTrailingOddBackslash(code)
+		code, lineCont = trimPyLineContinuation(code, tripleQuote)
 
 		trimmed := strings.TrimSpace(code)
 		if trimmed == "" {
@@ -1337,7 +1347,7 @@ func scanPyIndentPerfFindings(
 			checkLoop := curLoop
 			if kind != "" {
 				checkLoop, _, _ = pyHeaderScopes(kind, curLoop, curAsync)
-				if parenDepth > 0 || lineCont {
+				if tripleQuote != 0 || parenDepth > 0 || lineCont {
 					pending = pyPendingHeader{kind: kind, indent: indent, curLoop: curLoop, curAsync: curAsync}
 				} else {
 					pending = pyPendingHeader{}

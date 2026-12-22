@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/wave2a-python-prescreens-purge` | Dec 21, 2026, 11:57 PM CST | Round 2 class fixes implemented | Round 2 Pre-Commit Fix-Verification Triage & fresh frozen re-review |
+| `refactor/wave2a-python-prescreens-purge` | Dec 21, 2026, 11:57 PM CST | Round 3 closed-class fixes implemented | Round 3 Pre-Commit Fix-Verification Triage & fresh frozen re-review with --ack-non-convergence |
 
 ## Active Branch Steps & Kept Findings
 
@@ -32,6 +32,8 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `W2A-R1-7` | Keep | Tier 2 Simplification (Low) | Fixed | internal/prescreens/comments.go, internal/testparsers/python.go — hoisted COBOL fixed-format check before loop dropping dead atLineStart, and split pyParseAndDiscover losslessly. |
 | `W2A-R1-D1` | Dropped | — | Dropped | Security SEC-2A-2 — Dropped: Duplicate of W2A-R1-2 (PERF-R1-1). (Dec 21, 2026, 11:57 PM CST) |
 | `W2A-R1-D2` | Dropped | — | Dropped | Code Review coverage.md note — Dropped: Out-of-bar — expected consequence of owner-approved Wave 2A D-A1/D-A3 purge unifying Python onto statement-level DocReaderModeLexer. (Dec 21, 2026, 11:57 PM CST) |
+| `W2A-R2-1` | Keep | Bar #1 / Bar #2 (Medium) | Fixed | internal/prescreens/perf.go — included tripleQuote != 0 in wasCont and pending-header continuation checks and stripped trailing backslash continuations in scanPyIndentPerfFindings (owner-approved Round 3 closed-class fix). |
+| `W2A-R2-2` | Keep | Bar #1 / Bar #2 (Medium) | Fixed | internal/prescreens/perf.go — skipped Python walrus := operator in findDepthZeroColon so while/if/elif headers push scope cleanly (owner-approved Round 3 closed-class fix). |
 
 ## Completed Branches
 
