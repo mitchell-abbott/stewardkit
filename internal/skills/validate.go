@@ -203,6 +203,18 @@ var (
 		"triage":            true,
 	}
 
+	// HardBlockerRequiredDomains lists the canonical engineering, review, and triage
+	// specialist domains whose Markdown bodies MUST mirror every `(Hard Blocker)`
+	// heading declared in AGENTS.md.
+	HardBlockerRequiredDomains = map[string]bool{
+		"backend":        true,
+		"code-review":    true,
+		"security-audit": true,
+		"triage":         true,
+		"refactoring":    true,
+		"testing":        true,
+	}
+
 	// Required metadata keys that must be canonical lowercase and unique in frontmatter.
 	uniqueFrontmatterKeys = map[string]bool{
 		"name":                true,
@@ -741,6 +753,25 @@ func ValidateTailoredSkillContent(
 				"Scope & Stack Context",
 				"section '## Scope & Stack Context' does not reference any concrete detected stack, manifest, language, ecosystem, or policy fact from this repository",
 			)
+		}
+	}
+	if pkt != nil && len(pkt.Policy.HardBlockerHeadings) > 0 && (HardBlockerRequiredDomains[expectedDomain] || HardBlockerRequiredDomains[res.Domain]) {
+		normBody := normalizeHardBlockerText(visibleTailoredBodyText(parsedBody.bodyLines, parsedBody.lineInFence))
+		for _, heading := range pkt.Policy.HardBlockerHeadings {
+			normHeading := normalizeHardBlockerText(heading)
+			if normHeading == "" {
+				continue
+			}
+			if !strings.Contains(normBody, normHeading) {
+				addErr(
+					"missing_hard_blocker",
+					"",
+					fmt.Sprintf(
+						"specialist Markdown body does not mirror AGENTS.md Hard Blocker %q; update SKILL.md Markdown body and generated_at; skills sync-metadata cannot clear body drift",
+						sanitizeFact(heading),
+					),
+				)
+			}
 		}
 	}
 
@@ -1587,6 +1618,29 @@ func containsTokenFold(lowerHaystack, needle string) bool {
 		}
 		start = abs + 1
 	}
+}
+
+func normalizeHardBlockerText(s string) string {
+	cleaned := hardBlockerInlineStripper.Replace(s)
+	return strings.ToLower(strings.Join(strings.Fields(cleaned), " "))
+}
+
+func visibleTailoredBodyText(bodyLines []string, lineInFence []bool) string {
+	var b strings.Builder
+	inComment := false
+	for i, line := range bodyLines {
+		if i < len(lineInFence) && lineInFence[i] {
+			inComment = false
+			b.WriteString(line)
+			b.WriteByte('\n')
+			continue
+		}
+		visible, nextComment := stripHTMLCommentsFromLine(line, inComment)
+		inComment = nextComment
+		b.WriteString(visible)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func isStackGrounded(scopeText string, pkt *RepoContextPacket) bool {

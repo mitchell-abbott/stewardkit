@@ -3675,6 +3675,52 @@ func checkPreToolUseFreeze(
 	return nil, nil
 }
 
+func isDeleteFileTool(toolLower string) bool {
+	switch toolLower {
+	case "delete_file", "remove_file", "rm_file":
+		return true
+	default:
+		return false
+	}
+}
+
+func matchBlockedNewFiles(resolvedRoot string, insideRepoPaths, patterns []string) []string {
+	if resolvedRoot == "" || len(insideRepoPaths) == 0 || len(patterns) == 0 {
+		return nil
+	}
+	matcher := gitutil.CompileBlockedStagedGlobs(patterns)
+	seen := make(map[string]bool)
+	var matched []string
+	for _, rel := range insideRepoPaths {
+		trimmed := strings.TrimSuffix(strings.TrimSpace(rel), "/")
+		if trimmed == "" || trimmed == "." || seen[trimmed] {
+			continue
+		}
+		if !matcher.Match(trimmed) {
+			continue
+		}
+		seen[trimmed] = true
+		matched = append(matched, trimmed)
+	}
+	if len(matched) == 0 {
+		return nil
+	}
+	rootHandle, err := fsutil.OpenVerifiedDirRoot(resolvedRoot)
+	if err != nil {
+		return nil
+	}
+	defer rootHandle.Close()
+
+	var hits []string
+	for _, rel := range matched {
+		if _, lerr := rootHandle.Lstat(rel); os.IsNotExist(lerr) {
+			hits = append(hits, rel)
+		}
+	}
+	slices.Sort(hits)
+	return hits
+}
+
 func collectRequiredAllowOnceActions(
 	insideRepoPaths []string,
 	hasRepoWriteCmd, hasMutatingGit, hasMutatingGhPR bool,
@@ -3701,6 +3747,23 @@ func collectRequiredAllowOnceActions(
 					strings.Join(prescreens.RedactStringSlice(protectedHits), ", "),
 				),
 			})
+		}
+	}
+
+	// Rule 5b (blocked_new_globs — ALL sessions, Project Mode): block unapproved creation of new files matching bar.blocked_new_globs.
+	if cfg.Mode == config.ModeProject && len(insideRepoPaths) > 0 && len(cfg.Bar.BlockedNewGlobs) > 0 {
+		toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
+		if !isDeleteFileTool(toolLower) {
+			if blockedHits := matchBlockedNewFiles(resolvedRoot, insideRepoPaths, cfg.Bar.BlockedNewGlobs); len(blockedHits) > 0 {
+				required = append(required, requiredAllowOnce{
+					action: sweepreceipt.AllowActionProtectedFile,
+					rule:   "blocked_new_globs",
+					reason: fmt.Sprintf(
+						"creating new file(s) matching bar.blocked_new_globs (%s) blocked; obtain owner approval and run 'stewardkit hooks allow-once --action protected-file --reason \"...\"'",
+						strings.Join(prescreens.RedactStringSlice(blockedHits), ", "),
+					),
+				})
+			}
 		}
 	}
 

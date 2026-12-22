@@ -886,6 +886,8 @@ func runFoldedBarGateChecksWithResolvedGit(
 		protCheck       checks.CheckResult
 		specGenCheck    checks.CheckResult
 		intentPropCheck checks.CheckResult
+		blockedNewCheck checks.CheckResult
+		ratchetCheck    checks.CheckResult
 		err             error
 	)
 	if resolvedGitIn != nil {
@@ -894,6 +896,18 @@ func runFoldedBarGateChecksWithResolvedGit(
 		)
 	} else {
 		protCheck, specGenCheck, intentPropCheck, err = checkbar.CheckFoldedGitBarGates(
+			ctx, repoRoot, cfg, allowProtected, protBaseRef,
+		)
+	}
+	if err != nil {
+		return nil, wrapCheckBarError(err)
+	}
+	if resolvedGitIn != nil {
+		blockedNewCheck, ratchetCheck, err = checkbar.CheckArchGuardrailBarGatesWithResolvedGit(
+			ctx, repoRoot, cfg, allowProtected, *resolvedGitIn,
+		)
+	} else {
+		blockedNewCheck, ratchetCheck, err = checkbar.CheckArchGuardrailBarGates(
 			ctx, repoRoot, cfg, allowProtected, protBaseRef,
 		)
 	}
@@ -914,7 +928,7 @@ func runFoldedBarGateChecksWithResolvedGit(
 		}
 		figCheck = checkbar.CheckNoTestFiguresGateForBase(ctx, repoRoot, cfg, figBase)
 	}
-	return []checks.CheckResult{protCheck, figCheck, specGenCheck, specFreshCheck, intentPropCheck}, nil
+	return []checks.CheckResult{protCheck, blockedNewCheck, ratchetCheck, figCheck, specGenCheck, specFreshCheck, intentPropCheck}, nil
 }
 
 func resolveSweepNonConvergenceCheck(nc checks.CheckResult, ack bool) checks.CheckResult {

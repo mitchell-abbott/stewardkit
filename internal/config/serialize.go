@@ -174,6 +174,14 @@ func DumpConfig(cfg *Config, full bool) (string, error) {
 	lines = append(lines,
 		fmt.Sprintf("protected_files = %s", tomlStrList(cfg.Bar.ProtectedFiles)),
 		fmt.Sprintf("exempt_review_files = %s", tomlStrList(cfg.Bar.ExemptReviewFiles)),
+	)
+	if full || len(cfg.Bar.BlockedNewGlobs) > 0 {
+		lines = append(lines, fmt.Sprintf("blocked_new_globs = %s", tomlStrList(cfg.Bar.BlockedNewGlobs)))
+	}
+	if full || len(cfg.Bar.RatchetNoGrowthGlobs) > 0 {
+		lines = append(lines, fmt.Sprintf("ratchet_no_growth_globs = %s", tomlStrList(cfg.Bar.RatchetNoGrowthGlobs)))
+	}
+	lines = append(lines,
 		"",
 		"[stewardkit.docs]",
 		fmt.Sprintf("intent = %s", tomlStr(cfg.Docs.Intent)),

@@ -1624,6 +1624,8 @@ func (g *deliveryGitContext) buildResolvedGitInput(ctx context.Context, cfg *con
 		(cfg.Mode == config.ModeProject &&
 			(cfg.Bar.NoTestFiguresInDocs ||
 				cfg.Bar.RealCasesOnly ||
+				len(cfg.Bar.BlockedNewGlobs) > 0 ||
+				len(cfg.Bar.RatchetNoGrowthGlobs) > 0 ||
 				(cfg.Specialists.Storage == "repo" && strings.TrimSpace(cfg.Specialists.RepoDir) != "") ||
 				strings.TrimSpace(cfg.Docs.Intent) != ""))
 	if needResolvedPaths {
@@ -1917,9 +1919,22 @@ func runDeliveryBarAndDocGates(
 		return nil, gitInErr
 	}
 
+	var gateErr error
+	blockedNewCheck, ratchetCheck, archErr := checkbar.CheckArchGuardrailBarGatesWithResolvedGit(ctx, root, cfg, allowProtected, resolvedGitIn)
+	if archErr != nil {
+		if _, gateErr = appendCheckBarGateResult(checkList, checks.CheckResult{}, archErr); gateErr != nil {
+			return nil, gateErr
+		}
+	}
+	if len(cfg.Bar.BlockedNewGlobs) > 0 || blockedNewCheck.Status != checks.StatusPass {
+		checkList = append(checkList, blockedNewCheck)
+	}
+	if len(cfg.Bar.RatchetNoGrowthGlobs) > 0 || ratchetCheck.Status != checks.StatusPass {
+		checkList = append(checkList, ratchetCheck)
+	}
+
 	checkList = append(checkList, checkbar.CheckNoTestFiguresGateWithResolvedGit(ctx, root, cfg, resolvedGitIn))
 
-	var gateErr error
 	specGenCheck, specGenErr := checkbar.CheckSpecialistGeneratedAtWithResolvedGit(ctx, root, cfg, resolvedGitIn)
 	if checkList, gateErr = appendCheckBarGateResult(checkList, specGenCheck, specGenErr); gateErr != nil {
 		return nil, gateErr

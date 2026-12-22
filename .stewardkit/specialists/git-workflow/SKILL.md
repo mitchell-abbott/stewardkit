@@ -5,7 +5,7 @@ tailored: true
 domain: git-workflow
 stewardkit_version: "1.3.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "90c53ea2478157ed82e8306a78b6a51c5ada7dd4c16a23668be072f89e69a87a"
+rules_hash: "4206233111dbf6b2e5c3bdb783fbbddc7e5c0390fa4c42f77977773cf840df4b"
 generated_at: "2026-12-18T02:43:00Z"
 promoted_from: "cache:6b6f47094b338803/git-workflow"
 promoted_at: "2026-12-16T01:46:39Z"

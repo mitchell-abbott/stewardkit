@@ -12,6 +12,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
@@ -22,6 +23,11 @@ const (
 	maxSubagentResponseBytes       = 1 << 20 // 1 MiB
 	maxDiscoveredSpecialistDomains = 64
 	maxSubagentSkillPathChecks     = 16
+
+	maxSubagentPromptScanBytes        = 256 << 10 // 256 KiB
+	maxSubagentBlockedNewCandidates   = 64
+	maxSubagentAbsCanonicalizeLookups = 64
+	subagentBlockedNewDirProbeFile    = "__stewardkit_probe__.go"
 
 	missingSubagentCitationContext = "Specialist citation missing: subagent reply omitted 'Loaded skill: <name> (<path>)' (or '[tailored]'). Treat uncited replies as incomplete per steward-orchestrate and re-run bound to a matched specialist SKILL.md."
 )
@@ -46,6 +52,13 @@ var (
 	subagentSingleQuoteSkillRE = regexp.MustCompile(`(?i)'((?:[^\r\n']*[/\\])?SKILL\.md)'`)
 	subagentParenSkillRE       = regexp.MustCompile(`(?i)\(((?:[^\r\n()]*[/\\])?SKILL\.md)\)`)
 	loadedSkillCitationRE      = regexp.MustCompile(`(?i)loaded skill:\s+\S+`)
+
+	subagentBacktickTokenRE    = regexp.MustCompile("`([^`\\r\\n]{1,512})`")
+	subagentDoubleQuoteTokenRE = regexp.MustCompile(`"([^"\r\n]{1,512})"`)
+	subagentSingleQuoteTokenRE = regexp.MustCompile(`'([^'\r\n]{1,512})'`)
+	subagentParenTokenRE       = regexp.MustCompile(`\(([^()\r\n]{1,512})\)`)
+	subagentLineSuffixRE       = regexp.MustCompile(`(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$`)
+	subagentSourceExtRE        = regexp.MustCompile(`(?i)\.(?:go|py|js|jsx|ts|tsx|mjs|cjs|mts|cts|rs|java|kt|kts|rb|php|c|cc|cpp|cxx|h|hh|hpp|hxx|cs|swift|scala|dart|ex|exs|lua|zig|sh|bash|zsh|ps1|sql|html|htm|css|scss|sass|less|json|yaml|yml|toml|xml|md|proto|tf|tfvars|txt|env|pem|key)$`)
 
 	subagentPromptKeys = []string{"prompt", "Prompt", "task", "Task", "message", "Message", "brief", "Brief"}
 	subagentTypeKeys   = []string{"subagent_type", "SubagentType", "type_name", "TypeName", "Role", "role", "name", "Name"}
@@ -578,6 +591,241 @@ func validateSingleSubagentPrompt(
 	return hasSkillRef && hasExistingSkill && hasCitationReq, hasSkillRef, hasExistingSkill, hasCitationReq
 }
 
+type subagentPathCandidate struct {
+	rel     string
+	display string
+	isDir   bool
+}
+
+func extractSubagentTaskStrings(toolInput map[string]any) []string {
+	if len(toolInput) == 0 {
+		return nil
+	}
+	var out []string
+	for _, key := range []string{"tasks", "Tasks"} {
+		raw, ok := toolInput[key]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case []string:
+			for _, s := range v {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		case []any:
+			for _, item := range v {
+				if s, ok := item.(string); ok {
+					if trimmed := strings.TrimSpace(s); trimmed != "" {
+						out = append(out, trimmed)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func cleanPromptPathToken(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for {
+		prev := s
+		s = strings.TrimLeft(s, "`\"'([{<")
+		s = strings.TrimRight(s, "`\"')]}>.,;:!?")
+		if len(s) >= 2 && s[0] == '*' && s[len(s)-1] == '*' {
+			s = strings.Trim(s, "*")
+		}
+		if s == prev {
+			break
+		}
+	}
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") || strings.HasPrefix(strings.ToLower(s), "mailto:") {
+		return ""
+	}
+	if eq := strings.IndexByte(s, '='); eq > 0 && eq < len(s)-1 {
+		lhs := s[:eq]
+		if !strings.ContainsAny(lhs, `/\`) {
+			s = strings.TrimLeft(s[eq+1:], "`\"'([{<")
+			s = strings.TrimRight(s, "`\"')]}>.,;:!?")
+		}
+	}
+	if s == "" || strings.Contains(s, "://") {
+		return ""
+	}
+	s = subagentLineSuffixRE.ReplaceAllString(s, "")
+	return strings.TrimSpace(s)
+}
+
+func normalizeSubagentCandidatePath(
+	raw, resolvedRoot string,
+	opts GuardOptions,
+	absLookups *int,
+) (rel string, isDir bool, ok bool) {
+	cand := cleanPromptPathToken(raw)
+	if cand == "" || strings.HasPrefix(cand, "-") || strings.ContainsAny(cand, "*?\x00") || hasRawDotDotSegment(cand) {
+		return "", false, false
+	}
+	if strings.HasPrefix(cand, "~/") || strings.HasPrefix(cand, `~\`) {
+		expanded, expandedOK := expandSkillTildePath(cand, opts.HomeDir)
+		if !expandedOK {
+			return "", false, false
+		}
+		cand = expanded
+	}
+	winPlat := isWinPlatform(opts.Platform)
+	isDir = strings.HasSuffix(cand, "/") || (winPlat && strings.HasSuffix(cand, `\`))
+
+	isAbs := filepath.IsAbs(cand) || strings.HasPrefix(cand, "/") || (winPlat && fsutil.IsAnchoredPath(cand))
+	if isAbs {
+		relPath, inside := containmentRelativePath(resolvedRoot, cand, opts.Platform)
+		if !inside && !winPlat && *absLookups < maxSubagentAbsCanonicalizeLookups {
+			*absLookups++
+			canonical := canonicalizeStoreDirForMatch(cand)
+			if canonical != cand {
+				relPath, inside = containmentRelativePath(resolvedRoot, canonical, opts.Platform)
+			}
+		}
+		if !inside || relPath == "" {
+			return "", false, false
+		}
+		rel = strings.TrimSuffix(relPath, "/")
+	} else {
+		hasSep := strings.ContainsRune(cand, '/') || (winPlat && strings.ContainsRune(cand, '\\'))
+		if !hasSep && !subagentSourceExtRE.MatchString(cand) {
+			return "", false, false
+		}
+		slashed := cand
+		if winPlat {
+			slashed = strings.ReplaceAll(slashed, `\`, "/")
+		}
+		for strings.HasPrefix(slashed, "./") {
+			slashed = slashed[2:]
+		}
+		clean := path.Clean(slashed)
+		if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+			return "", false, false
+		}
+		rel = strings.TrimSuffix(clean, "/")
+	}
+	if rel == "" || rel == "." {
+		return "", false, false
+	}
+	if strings.EqualFold(path.Base(rel), "SKILL.md") {
+		return "", false, false
+	}
+	return rel, isDir, true
+}
+
+func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot string, patterns []string, opts GuardOptions) []string {
+	if resolvedRoot == "" || len(prompts) == 0 || len(patterns) == 0 {
+		return nil
+	}
+	matcher := gitutil.CompileBlockedStagedGlobs(patterns)
+	seen := make(map[string]bool)
+	var matched []subagentPathCandidate
+	absLookups := 0
+
+	consider := func(raw string) bool {
+		if len(matched) >= maxSubagentBlockedNewCandidates {
+			return false
+		}
+		rel, isDir, ok := normalizeSubagentCandidatePath(raw, resolvedRoot, opts, &absLookups)
+		if !ok {
+			return true
+		}
+		display := rel
+		probe := rel
+		if isDir {
+			display = rel + "/"
+			probe = rel + "/" + subagentBlockedNewDirProbeFile
+		}
+		if seen[display] {
+			return true
+		}
+		if !matcher.Match(probe) {
+			return true
+		}
+		seen[display] = true
+		matched = append(matched, subagentPathCandidate{
+			rel:     rel,
+			display: display,
+			isDir:   isDir,
+		})
+		return len(matched) < maxSubagentBlockedNewCandidates
+	}
+
+	remainingBytes := maxSubagentPromptScanBytes
+	delimREs := []*regexp.Regexp{
+		subagentBacktickTokenRE,
+		subagentDoubleQuoteTokenRE,
+		subagentSingleQuoteTokenRE,
+		subagentParenTokenRE,
+	}
+	for _, prompt := range prompts {
+		if remainingBytes <= 0 || len(matched) >= maxSubagentBlockedNewCandidates {
+			break
+		}
+		text := prompt
+		if len(text) > remainingBytes {
+			text = text[:remainingBytes]
+		}
+		remainingBytes -= len(text)
+
+		for _, re := range delimREs {
+			for _, m := range re.FindAllStringSubmatch(text, maxSubagentBlockedNewCandidates*4) {
+				if len(m) < 2 {
+					continue
+				}
+				if !consider(m[1]) {
+					break
+				}
+			}
+			if len(matched) >= maxSubagentBlockedNewCandidates {
+				break
+			}
+		}
+		if len(matched) >= maxSubagentBlockedNewCandidates {
+			break
+		}
+		for _, field := range strings.Fields(text) {
+			if idx := strings.Index(field, "]("); idx >= 0 && idx+2 < len(field) {
+				if !consider(field[idx+2:]) {
+					break
+				}
+			}
+			if !consider(field) {
+				break
+			}
+		}
+	}
+
+	if len(matched) == 0 {
+		return nil
+	}
+
+	rootHandle, err := fsutil.OpenVerifiedDirRoot(resolvedRoot)
+	if err != nil {
+		return nil
+	}
+	defer rootHandle.Close()
+
+	var hits []string
+	for _, cand := range matched {
+		if _, lerr := rootHandle.Lstat(cand.rel); os.IsNotExist(lerr) {
+			hits = append(hits, cand.display)
+		}
+	}
+	slices.Sort(hits)
+	return hits
+}
+
 func checkPreToolUseSubagentSpawn(
 	ctx context.Context,
 	resolvedRoot, effectiveCwd string,
@@ -590,38 +838,69 @@ func checkPreToolUseSubagentSpawn(
 	if isNonSpawnSwarmCall(input.ToolName, input.ToolInput) {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
-	enforced, repoDomains := isSubagentBindingEnforced(resolvedRoot, cfg, nonGitGlobal)
-	if !enforced {
-		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
-	}
-
 	prompts := extractAllStringFields(input.ToolInput, subagentPromptKeys)
-	allValid := len(prompts) > 0
-	failHasSkillRef, failHasExisting, failHasCitation := false, false, false
-	for _, prompt := range prompts {
-		ok, hasRef, hasEx, hasCit := validateSingleSubagentPrompt(prompt, resolvedRoot, cfg, opts)
-		if !ok {
-			allValid = false
-			failHasSkillRef = hasRef
-			failHasExisting = hasEx
-			failHasCitation = hasCit
-			break
+
+	var required []requiredAllowOnce
+
+	enforced, repoDomains := isSubagentBindingEnforced(resolvedRoot, cfg, nonGitGlobal)
+	if enforced {
+		allValid := len(prompts) > 0
+		failHasSkillRef, failHasExisting, failHasCitation := false, false, false
+		for _, prompt := range prompts {
+			ok, hasRef, hasEx, hasCit := validateSingleSubagentPrompt(prompt, resolvedRoot, cfg, opts)
+			if !ok {
+				allValid = false
+				failHasSkillRef = hasRef
+				failHasExisting = hasEx
+				failHasCitation = hasCit
+				break
+			}
+		}
+		if !allValid {
+			subagentType := ""
+			if types := extractAllStringFields(input.ToolInput, subagentTypeKeys); len(types) > 0 {
+				subagentType = types[0]
+			}
+			required = append(required, requiredAllowOnce{
+				action: sweepreceipt.AllowActionAll,
+				rule:   "unbound_subagent_spawn",
+				reason: formatUnboundSubagentReason(subagentType, failHasSkillRef, failHasExisting, failHasCitation, repoDomains),
+			})
 		}
 	}
-	if allValid {
+
+	if cfg.Mode == config.ModeProject && !nonGitGlobal && resolvedRoot != "" && len(cfg.Bar.BlockedNewGlobs) > 0 {
+		scanTexts := append(slices.Clone(prompts), extractSubagentTaskStrings(input.ToolInput)...)
+		if blockedHits := matchSubagentBlockedNewPaths(scanTexts, resolvedRoot, cfg.Bar.BlockedNewGlobs, opts); len(blockedHits) > 0 {
+			required = append(required, requiredAllowOnce{
+				action: sweepreceipt.AllowActionProtectedFile,
+				rule:   "blocked_new_globs",
+				reason: fmt.Sprintf(
+					"subagent spawn blocked: prompt targets new path(s) matching bar.blocked_new_globs (%s); pause for explicit owner approval before spawning the subagent, then run 'stewardkit hooks allow-once --action protected-file --reason \"...\"'",
+					strings.Join(prescreens.RedactStringSlice(blockedHits), ", "),
+				),
+			})
+		}
+	}
+
+	if len(required) == 0 {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
 
 	if resolvedRoot != "" {
+		requestedAction := required[0].action
+		if len(required) > 1 {
+			requestedAction = sweepreceipt.AllowActionAll
+		}
 		allowOpts := sweepreceipt.AllowOnceOptions{
 			HomeDir:         opts.HomeDir,
-			CallFingerprint: computeGuardCallFingerprint(input, effectiveCwd, sweepreceipt.AllowActionAll),
+			CallFingerprint: computeGuardCallFingerprint(input, effectiveCwd, requestedAction),
 			Config:          cfg,
 			Env:             opts.Env,
 			Platform:        opts.Platform,
 			Now:             opts.Now,
 		}
-		res, cerr := sweepreceipt.ConsumeAllowOnce(ctx, resolvedRoot, sweepreceipt.AllowActionAll, allowOpts)
+		res, cerr := sweepreceipt.ConsumeAllowOnce(ctx, resolvedRoot, requestedAction, allowOpts)
 		if cerr != nil {
 			return nil, wrapHooksError(cerr, "unable to inspect allow-once token: %s", prescreens.RedactSecretsInText(cerr.Error()))
 		}
@@ -630,12 +909,23 @@ func checkPreToolUseSubagentSpawn(
 		}
 	}
 
-	subagentType := ""
-	if types := extractAllStringFields(input.ToolInput, subagentTypeKeys); len(types) > 0 {
-		subagentType = types[0]
+	if len(required) == 1 {
+		return denyGuardDecision(cfg.Mode, event, required[0].rule, required[0].reason), nil
 	}
-	reason := formatUnboundSubagentReason(subagentType, failHasSkillRef, failHasExisting, failHasCitation, repoDomains)
-	return denyGuardDecision(cfg.Mode, event, "unbound_subagent_spawn", reason), nil
+	ruleNames := make([]string, len(required))
+	for i, r := range required {
+		ruleNames[i] = r.rule
+	}
+	return denyGuardDecision(
+		cfg.Mode,
+		event,
+		required[0].rule,
+		fmt.Sprintf(
+			"multiple guards triggered (%s): %s; grant a single-use '--action all' exception via 'stewardkit hooks allow-once --action all --reason \"...\"'",
+			strings.Join(ruleNames, ", "),
+			required[0].reason,
+		),
+	), nil
 }
 
 func appendBoundedResponseText(b *strings.Builder, v any, depth int) {

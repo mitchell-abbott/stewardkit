@@ -5076,3 +5076,292 @@ func TestGuardAntigravityProtojsonAndStopHook(t *testing.T) {
 		}
 	})
 }
+
+func TestGuardBlockedNewGlobsPreToolUse(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	mustJSON := func(t *testing.T, v any) []byte {
+		t.Helper()
+		b, err := prescreens.MarshalJSONNoEscape(v)
+		if err != nil {
+			t.Fatalf("MarshalJSONNoEscape: %v", err)
+		}
+		return b
+	}
+
+	blockedTOML := strings.Replace(
+		minimalProjectTOML,
+		`protected_files = ["docs/intent.md"]`,
+		`protected_files = ["docs/intent.md"]`+"\n"+`blocked_new_globs = ["internal/langlex/**", "internal/testparsers/*.go", "!internal/testparsers/*_test.go"]`,
+		1,
+	)
+	repo, home, env := initTestGitRepo(t, blockedTOML)
+	writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", "backend", "SKILL.md"), "---\nname: backend\n---\n# Backend\n", 0o644)
+	writeTestFile(t, filepath.Join(repo, "internal", "testparsers", "cfamily.go"), "package testparsers\n", 0o644)
+
+	baseNow := time.Date(2026, 12, 22, 22, 0, 0, 0, time.UTC)
+	preOpts := GuardOptions{
+		Event:   GuardEventPreToolUse,
+		HomeDir: home,
+		Env:     env,
+		Now:     func() time.Time { return baseNow },
+	}
+	boundPrefix := "First read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md). "
+
+	t.Run("FileWriteBlockedNewGlobs", func(t *testing.T) {
+		// 1. write_file creating new internal/langlex/profile.go matching blocked_new_globs -> denied.
+		createBlocked := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "write_file",
+			AgentType:     "backend",
+			ToolInput:     map[string]any{"Path": filepath.Join(repo, "internal", "langlex", "profile.go")},
+		})
+		decCreate, err := EvaluateGuard(ctx, repo, createBlocked, preOpts)
+		if err != nil || decCreate.Decision != GuardDecisionDeny || decCreate.Rule != "blocked_new_globs" {
+			t.Fatalf("write_file new blocked_new_globs = (%+v, %v), want deny/blocked_new_globs", decCreate, err)
+		}
+		if !strings.Contains(decCreate.Reason, "internal/langlex/profile.go") || !strings.Contains(decCreate.Reason, "--action protected-file") {
+			t.Fatalf("blocked_new_globs reason missing path or allow-once guidance: %q", decCreate.Reason)
+		}
+
+		// 2. edit_file editing an EXISTING file matching blocked_new_globs -> allowed.
+		editExisting := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "edit_file",
+			AgentType:     "backend",
+			ToolInput:     map[string]any{"Path": filepath.Join(repo, "internal", "testparsers", "cfamily.go")},
+		})
+		decExisting, err := EvaluateGuard(ctx, repo, editExisting, preOpts)
+		if err != nil || decExisting.Decision != GuardDecisionAllow {
+			t.Fatalf("edit_file existing file matching blocked_new_globs = (%+v, %v), want allow", decExisting, err)
+		}
+
+		// 3. write_file creating a new file excluded by '!' negation (!internal/testparsers/*_test.go) -> allowed.
+		createNegated := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "write_file",
+			AgentType:     "backend",
+			ToolInput:     map[string]any{"Path": filepath.Join(repo, "internal", "testparsers", "new_lang_test.go")},
+		})
+		decNegated, err := EvaluateGuard(ctx, repo, createNegated, preOpts)
+		if err != nil || decNegated.Decision != GuardDecisionAllow {
+			t.Fatalf("write_file negated !internal/testparsers/*_test.go = (%+v, %v), want allow", decNegated, err)
+		}
+
+		// 4. delete_file on a path matching blocked_new_globs -> allowed (delete-only tools never blocked).
+		deleteTool := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "delete_file",
+			AgentType:     "backend",
+			ToolInput:     map[string]any{"targetPath": filepath.Join(repo, "internal", "langlex", "profile.go")},
+		})
+		decDelete, err := EvaluateGuard(ctx, repo, deleteTool, preOpts)
+		if err != nil || decDelete.Decision != GuardDecisionAllow {
+			t.Fatalf("delete_file matching blocked_new_globs = (%+v, %v), want allow", decDelete, err)
+		}
+
+		// 5. write_file unlocked by allow-once --action protected-file -> allowed and token consumed.
+		if _, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+			Action:  sweepreceipt.AllowActionProtectedFile,
+			Reason:  "owner approved new internal/langlex/profile.go",
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Env:     env,
+			Now:     preOpts.Now,
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce(file-write): %v", err)
+		}
+		decUnlocked, err := EvaluateGuard(ctx, repo, createBlocked, preOpts)
+		if err != nil || decUnlocked.Decision != GuardDecisionAllow || !decUnlocked.AllowOnceConsumed {
+			t.Fatalf("write_file with allow-once protected-file = (%+v, %v), want allow+consumed", decUnlocked, err)
+		}
+		// Distinct subsequent file creation must be denied after token consumption.
+		createSecond := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "write_file",
+			AgentType:     "backend",
+			ToolInput:     map[string]any{"Path": filepath.Join(repo, "internal", "langlex", "second.go")},
+		})
+		decSecond, err := EvaluateGuard(ctx, repo, createSecond, preOpts)
+		if err != nil || decSecond.Decision != GuardDecisionDeny || decSecond.Rule != "blocked_new_globs" {
+			t.Fatalf("second distinct write_file after token consumed = (%+v, %v), want deny/blocked_new_globs", decSecond, err)
+		}
+	})
+
+	t.Run("SubagentSpawnBlockedNewGlobs", func(t *testing.T) {
+		// 1. invoke_subagent targeting new internal/langlex/profile.go -> blocked BEFORE subagent spawns.
+		spawnNewFile := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   boundPrefix + "Create `internal/langlex/profile.go` with a new lexer.",
+			},
+		})
+		decFile, err := EvaluateGuard(ctx, repo, spawnNewFile, preOpts)
+		if err != nil || decFile.Decision != GuardDecisionDeny || decFile.Rule != "blocked_new_globs" {
+			t.Fatalf("invoke_subagent new file = (%+v, %v), want deny/blocked_new_globs", decFile, err)
+		}
+		if !strings.Contains(decFile.Reason, "internal/langlex/profile.go") {
+			t.Fatalf("subagent blocked_new_globs reason missing path: %q", decFile.Reason)
+		}
+
+		// 2. invoke_subagent targeting new directory internal/langlex/ -> blocked BEFORE subagent spawns.
+		spawnNewDir := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   boundPrefix + "Build the new package under internal/langlex/ and wire it up.",
+			},
+		})
+		decDir, err := EvaluateGuard(ctx, repo, spawnNewDir, preOpts)
+		if err != nil || decDir.Decision != GuardDecisionDeny || decDir.Rule != "blocked_new_globs" {
+			t.Fatalf("invoke_subagent new dir = (%+v, %v), want deny/blocked_new_globs", decDir, err)
+		}
+		if !strings.Contains(decDir.Reason, "internal/langlex/") {
+			t.Fatalf("subagent blocked_new_globs dir reason missing dir path: %q", decDir.Reason)
+		}
+
+		// 3. Absolute path inside repo in prompt (including symlinked TempDir root on macOS) -> blocked.
+		absTarget := filepath.Join(repo, "internal", "langlex", "abs_profile.go")
+		spawnAbsFile := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "Agent",
+			ToolInput: map[string]any{
+				"prompt": boundPrefix + fmt.Sprintf("Implement %q now.", absTarget),
+			},
+		})
+		decAbs, err := EvaluateGuard(ctx, repo, spawnAbsFile, preOpts)
+		if err != nil || decAbs.Decision != GuardDecisionDeny || decAbs.Rule != "blocked_new_globs" {
+			t.Fatalf("Agent absolute new file = (%+v, %v), want deny/blocked_new_globs", decAbs, err)
+		}
+
+		// 4. swarm(action="add") with blocked new path in tasks -> blocked; swarm(action="status") -> allowed.
+		swarmBlocked := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "swarm",
+			ToolInput: map[string]any{
+				"action": "add",
+				"name":   "lexer-worker",
+				"brief":  boundPrefix + "Implement the assigned slice.",
+				"tasks":  []any{"Create internal/langlex/tokens.go"},
+			},
+		})
+		decSwarm, err := EvaluateGuard(ctx, repo, swarmBlocked, preOpts)
+		if err != nil || decSwarm.Decision != GuardDecisionDeny || decSwarm.Rule != "blocked_new_globs" {
+			t.Fatalf("swarm add new blocked path in tasks = (%+v, %v), want deny/blocked_new_globs", decSwarm, err)
+		}
+		swarmStatus := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "swarm",
+			ToolInput:     map[string]any{"action": "status"},
+		})
+		if decStat, err := EvaluateGuard(ctx, repo, swarmStatus, preOpts); err != nil || decStat.Decision != GuardDecisionAllow {
+			t.Fatalf("swarm status = (%+v, %v), want allow", decStat, err)
+		}
+
+		// 5. invoke_subagent referencing an EXISTING file matching the glob -> allowed.
+		spawnExisting := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "research",
+				"Prompt":   boundPrefix + "Inspect `internal/testparsers/cfamily.go` for parser behavior.",
+			},
+		})
+		decExisting, err := EvaluateGuard(ctx, repo, spawnExisting, preOpts)
+		if err != nil || decExisting.Decision != GuardDecisionAllow {
+			t.Fatalf("invoke_subagent existing file = (%+v, %v), want allow", decExisting, err)
+		}
+
+		// 6. Negated path, URLs, '..' traversal, glob patterns, and SKILL.md references are NOT blocked.
+		spawnSafeRefs := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "Task",
+			ToolInput: map[string]any{
+				"prompt": boundPrefix + "Add `internal/testparsers/extra_test.go`, see https://example.com/internal/langlex/profile.go, ignore ../internal/langlex/out.go and glob `internal/langlex/**`.",
+			},
+		})
+		decSafe, err := EvaluateGuard(ctx, repo, spawnSafeRefs, preOpts)
+		if err != nil || decSafe.Decision != GuardDecisionAllow {
+			t.Fatalf("Task safe refs (negated/URL/dotdot/glob/SKILL.md) = (%+v, %v), want allow", decSafe, err)
+		}
+
+		// 7. Unbound subagent targeting blocked new path MUST NOT bypass unbound_subagent_spawn with --action protected-file
+		//    and MUST NOT consume the protected-file token!
+		if _, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+			Action:  sweepreceipt.AllowActionProtectedFile,
+			Reason:  "owner approved internal/langlex/profile.go for bound subagent",
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Env:     env,
+			Now:     preOpts.Now,
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce(subagent): %v", err)
+		}
+		spawnUnboundBlocked := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   "Create internal/langlex/profile.go without specialist binding.",
+			},
+		})
+		decUnbound, err := EvaluateGuard(ctx, repo, spawnUnboundBlocked, preOpts)
+		if err != nil || decUnbound.Decision != GuardDecisionDeny || decUnbound.Rule != "unbound_subagent_spawn" {
+			t.Fatalf("unbound+blocked subagent with protected-file token = (%+v, %v), want deny/unbound_subagent_spawn", decUnbound, err)
+		}
+
+		// 8. Bound invoke_subagent unlocked by the unconsumed allow-once --action protected-file token -> allowed & consumed!
+		decUnlocked, err := EvaluateGuard(ctx, repo, spawnNewFile, preOpts)
+		if err != nil || decUnlocked.Decision != GuardDecisionAllow || !decUnlocked.AllowOnceConsumed {
+			t.Fatalf("bound invoke_subagent with allow-once protected-file = (%+v, %v), want allow+consumed", decUnlocked, err)
+		}
+		// Subsequent distinct spawn after token consumed -> denied again.
+		decAfterConsume, err := EvaluateGuard(ctx, repo, spawnNewDir, preOpts)
+		if err != nil || decAfterConsume.Decision != GuardDecisionDeny || decAfterConsume.Rule != "blocked_new_globs" {
+			t.Fatalf("subsequent invoke_subagent after token consumed = (%+v, %v), want deny/blocked_new_globs", decAfterConsume, err)
+		}
+	})
+
+	t.Run("GlobalModeSkipsBlockedNewGlobs", func(t *testing.T) {
+		globalRepo := t.TempDir()
+		globalHome := t.TempDir()
+		globalEnv := map[string]string{
+			"HOME":            globalHome,
+			"XDG_CONFIG_HOME": filepath.Join(globalHome, ".config"),
+			"XDG_CACHE_HOME":  filepath.Join(globalHome, ".cache"),
+		}
+		globalCfg := defaultGlobalConfig()
+		globalCfg.Bar.BlockedNewGlobs = []string{"internal/langlex/**"}
+		globalOpts := GuardOptions{
+			Event:   GuardEventPreToolUse,
+			HomeDir: globalHome,
+			Env:     globalEnv,
+			Config:  globalCfg,
+		}
+
+		writePayload := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "write_file",
+			AgentType:     "backend",
+			ToolInput:     map[string]any{"Path": filepath.Join(globalRepo, "internal", "langlex", "profile.go")},
+		})
+		if dec, err := EvaluateGuard(ctx, globalRepo, writePayload, globalOpts); err != nil || dec.Mode != config.ModeGlobal || dec.Decision != GuardDecisionAllow {
+			t.Fatalf("Global Mode write_file blocked_new_globs = (%+v, %v), want global/allow", dec, err)
+		}
+
+		spawnPayload := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   "Create internal/langlex/profile.go now.",
+			},
+		})
+		if dec, err := EvaluateGuard(ctx, globalRepo, spawnPayload, globalOpts); err != nil || dec.Mode != config.ModeGlobal || dec.Decision != GuardDecisionAllow {
+			t.Fatalf("Global Mode invoke_subagent blocked_new_globs = (%+v, %v), want global/allow", dec, err)
+		}
+	})
+}

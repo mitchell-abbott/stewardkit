@@ -11,6 +11,8 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/bmatcuk/doublestar/v4"
+
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -178,6 +180,8 @@ var (
 		"performance_audit_paths",
 		"protected_files",
 		"exempt_review_files",
+		"blocked_new_globs",
+		"ratchet_no_growth_globs",
 	)
 	docsKeys = toSet(
 		"intent",
@@ -465,6 +469,8 @@ type BarConfig struct {
 	PerformanceAuditPaths []string `json:"performance_audit_paths"`
 	ProtectedFiles        []string `json:"protected_files"`
 	ExemptReviewFiles     []string `json:"exempt_review_files"`
+	BlockedNewGlobs       []string `json:"blocked_new_globs"`
+	RatchetNoGrowthGlobs  []string `json:"ratchet_no_growth_globs"`
 }
 
 // DefaultBarConfig returns a BarConfig with standard Project Mode defaults.
@@ -481,6 +487,8 @@ func DefaultBarConfig() BarConfig {
 		PerformanceAuditPaths: []string{},
 		ProtectedFiles:        []string{"docs/intent.md"},
 		ExemptReviewFiles:     []string{"docs/findings.md", "docs/nits"},
+		BlockedNewGlobs:       []string{},
+		RatchetNoGrowthGlobs:  []string{},
 	}
 }
 
@@ -499,6 +507,8 @@ func DefaultGlobalBarConfig() BarConfig {
 		PerformanceAuditPaths: []string{},
 		ProtectedFiles:        []string{},
 		ExemptReviewFiles:     []string{},
+		BlockedNewGlobs:       []string{},
+		RatchetNoGrowthGlobs:  []string{},
 	}
 }
 
@@ -589,6 +599,80 @@ func validateAuditPathGlobs(values []string, fieldName string) ([]string, error)
 	return cleaned, nil
 }
 
+func validateBarGlobList(key string, globs []string) ([]string, error) {
+	cleaned := make([]string, 0, len(globs))
+	for i, item := range globs {
+		safeItem := prescreens.RedactSecretsInText(item)
+		for _, r := range item {
+			if unicode.IsControl(r) {
+				return nil, newConfigError(
+					"%s[%d] must not contain control characters (got %q)",
+					key,
+					i,
+					safeItem,
+				)
+			}
+		}
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			return nil, newConfigError("%s[%d] must be a non-empty string", key, i)
+		}
+		negated := strings.HasPrefix(trimmed, "!")
+		rawPat := trimmed
+		if negated {
+			rawPat = trimmed[1:]
+		}
+		trimmedRawPat := strings.TrimSpace(rawPat)
+		if trimmedRawPat == "" {
+			return nil, newConfigError("%s[%d] negation pattern must not be empty", key, i)
+		}
+		if fsutil.IsAnchoredPath(rawPat) || fsutil.IsAnchoredPath(trimmedRawPat) {
+			return nil, newConfigError(
+				"%s[%d] must be a relative glob pattern inside the repo (got %q)",
+				key,
+				i,
+				safeItem,
+			)
+		}
+		norm := strings.ReplaceAll(rawPat, `\`, "/")
+		if strings.HasPrefix(norm, "/") {
+			return nil, newConfigError(
+				"%s[%d] must be a relative glob pattern inside the repo (got %q)",
+				key,
+				i,
+				safeItem,
+			)
+		}
+		for _, seg := range strings.Split(norm, "/") {
+			if seg == ".." {
+				return nil, newConfigError(
+					"%s[%d] must not contain '..' traversal segments (got %q)",
+					key,
+					i,
+					safeItem,
+				)
+			}
+		}
+		_, _, _, segs := gitutil.NormalizeBlockedStagedGlobPattern(trimmed)
+		if len(segs) == 0 {
+			if negated {
+				return nil, newConfigError("%s[%d] negation pattern must not be empty", key, i)
+			}
+			return nil, newConfigError("%s[%d] pattern must not be empty", key, i)
+		}
+		if !doublestar.ValidatePattern(norm) {
+			return nil, newConfigError(
+				"%s[%d] contains invalid glob pattern (got %q)",
+				key,
+				i,
+				safeItem,
+			)
+		}
+		cleaned = append(cleaned, trimmed)
+	}
+	return cleaned, nil
+}
+
 // Validate normalizes and validates BarConfig in place.
 func (b *BarConfig) Validate() error {
 	secMode, err := validateAuditModeField(b.SecurityAuditMode, "bar.security_audit_mode")
@@ -643,12 +727,22 @@ func (b *BarConfig) Validate() error {
 			)
 		}
 	}
+	blockedNew, err := validateBarGlobList("bar.blocked_new_globs", b.BlockedNewGlobs)
+	if err != nil {
+		return err
+	}
+	ratchetNoGrowth, err := validateBarGlobList("bar.ratchet_no_growth_globs", b.RatchetNoGrowthGlobs)
+	if err != nil {
+		return err
+	}
 	b.SecurityAuditMode = secMode
 	b.PerformanceAuditMode = perfMode
 	b.SecurityAuditPaths = secPaths
 	b.PerformanceAuditPaths = perfPaths
 	b.ProtectedFiles = protected
 	b.ExemptReviewFiles = exempt
+	b.BlockedNewGlobs = blockedNew
+	b.RatchetNoGrowthGlobs = ratchetNoGrowth
 	return nil
 }
 
@@ -1101,6 +1195,8 @@ func (d *ConfigDict) RedactedCopy() ConfigDict {
 				PerformanceAuditPaths: []string{},
 				ProtectedFiles:        []string{},
 				ExemptReviewFiles:     []string{},
+				BlockedNewGlobs:       []string{},
+				RatchetNoGrowthGlobs:  []string{},
 			},
 			Tests: TestsConfig{
 				Roots:       []string{},
@@ -1148,6 +1244,8 @@ func (d *ConfigDict) RedactedCopy() ConfigDict {
 			PerformanceAuditPaths: prescreens.RedactStringSlice(d.Bar.PerformanceAuditPaths),
 			ProtectedFiles:        prescreens.RedactStringSlice(d.Bar.ProtectedFiles),
 			ExemptReviewFiles:     prescreens.RedactStringSlice(d.Bar.ExemptReviewFiles),
+			BlockedNewGlobs:       prescreens.RedactStringSlice(d.Bar.BlockedNewGlobs),
+			RatchetNoGrowthGlobs:  prescreens.RedactStringSlice(d.Bar.RatchetNoGrowthGlobs),
 		},
 		Docs: DocsConfig{
 			Intent:      prescreens.RedactSecretsInText(d.Docs.Intent),
@@ -1224,6 +1322,8 @@ func (c *Config) ToDict() ConfigDict {
 			PerformanceAuditPaths: nonNilStrings(c.Bar.PerformanceAuditPaths),
 			ProtectedFiles:        nonNilStrings(c.Bar.ProtectedFiles),
 			ExemptReviewFiles:     nonNilStrings(c.Bar.ExemptReviewFiles),
+			BlockedNewGlobs:       nonNilStrings(c.Bar.BlockedNewGlobs),
+			RatchetNoGrowthGlobs:  nonNilStrings(c.Bar.RatchetNoGrowthGlobs),
 		},
 		Docs: c.Docs,
 		Tests: TestsConfig{
@@ -1283,6 +1383,8 @@ func (d ConfigDict) FlatItems() []KeyValue {
 		{"bar.performance_audit_paths", d.Bar.PerformanceAuditPaths},
 		{"bar.protected_files", d.Bar.ProtectedFiles},
 		{"bar.exempt_review_files", d.Bar.ExemptReviewFiles},
+		{"bar.blocked_new_globs", d.Bar.BlockedNewGlobs},
+		{"bar.ratchet_no_growth_globs", d.Bar.RatchetNoGrowthGlobs},
 		{"docs.intent", d.Docs.Intent},
 		{"docs.how_it_works", d.Docs.HowItWorks},
 		{"docs.tests", d.Docs.Tests},

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -800,6 +801,108 @@ func DiffToWriter(ctx context.Context, dir, baseRef string, w io.Writer, exclude
 		return wrapGitErr("generate diff for "+safeDiffRange, err, stderr.String())
 	}
 	return nil
+}
+
+// DiffNumstatEntry represents one file record from `git diff --numstat -z --no-renames`.
+type DiffNumstatEntry struct {
+	Path    string
+	Added   int
+	Deleted int
+	Binary  bool
+}
+
+// ParseDiffNumstatZ parses NUL-delimited `git diff --numstat -z --no-renames`
+// output into DiffNumstatEntry records (`<added>\t<deleted>\t<path>\0`, or
+// `-\t-\t<path>\0` for binary files). Literal backslashes, spaces, tabs, and
+// newlines in file paths are preserved verbatim; empty or malformed chunks are
+// safely ignored.
+func ParseDiffNumstatZ(raw string) []DiffNumstatEntry {
+	if raw == "" {
+		return []DiffNumstatEntry{}
+	}
+	chunks := strings.Split(raw, "\x00")
+	entries := make([]DiffNumstatEntry, 0, len(chunks))
+	for _, rec := range chunks {
+		if rec == "" {
+			continue
+		}
+		addedStr, rest, ok := strings.Cut(rec, "\t")
+		if !ok {
+			continue
+		}
+		deletedStr, filePath, ok := strings.Cut(rest, "\t")
+		if !ok || filePath == "" {
+			continue
+		}
+		if addedStr == "-" && deletedStr == "-" {
+			entries = append(entries, DiffNumstatEntry{
+				Path:   filePath,
+				Binary: true,
+			})
+			continue
+		}
+		added, errA := strconv.Atoi(addedStr)
+		deleted, errD := strconv.Atoi(deletedStr)
+		if errA != nil || errD != nil || added < 0 || deleted < 0 {
+			continue
+		}
+		entries = append(entries, DiffNumstatEntry{
+			Path:    filePath,
+			Added:   added,
+			Deleted: deleted,
+		})
+	}
+	return entries
+}
+
+// DiffNumstat executes `git diff --numstat -z --no-renames` in dir and returns
+// per-file addition, deletion, and binary stats.
+//
+// When stagedOnly is true, `--cached` is passed (comparing the index against
+// HEAD, or against diffRange if non-empty). When stagedOnly is false and
+// diffRange is non-empty, diffRange (e.g. "main..HEAD", "main...HEAD", or
+// "main") is validated via ValidateGitRef and passed to git diff. Paths (if
+// any) are always passed after "--" so no path can be interpreted as a git flag.
+func DiffNumstat(ctx context.Context, dir string, diffRange string, stagedOnly bool, paths []string) ([]DiffNumstatEntry, error) {
+	if diffRange != "" {
+		if err := ValidateGitRef(diffRange); err != nil {
+			return nil, err
+		}
+	}
+	for _, p := range paths {
+		if p == "" || strings.ContainsRune(p, 0) {
+			return nil, errors.New("DiffNumstat path must be non-empty and contain no NUL bytes")
+		}
+	}
+	args := make([]string, 0, 12+len(paths))
+	args = append(args,
+		"-c", "core.quotepath=false",
+		"diff",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--no-color",
+		"--no-renames",
+		"--numstat",
+		"-z",
+	)
+	if stagedOnly {
+		args = append(args, "--cached")
+	}
+	if diffRange != "" {
+		args = append(args, diffRange)
+	}
+	args = append(args, "--")
+	args = append(args, paths...)
+
+	res, err := RunGit(ctx, dir, args...)
+	if err != nil {
+		label := "generate diff numstat"
+		if diffRange != "" {
+			label += " for " + SanitizeGitErrText(diffRange)
+		}
+		return nil, wrapGitErr(label, err, res.Stderr)
+	}
+	return ParseDiffNumstatZ(res.Stdout), nil
 }
 
 // IsWorkingTreeClean reports whether dir has no staged, unstaged, or untracked changes.

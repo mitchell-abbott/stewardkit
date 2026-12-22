@@ -23,6 +23,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/version"
 )
@@ -95,37 +96,39 @@ var (
 	}
 
 	// All regexes below are linear-time RE2 patterns compiled once at init.
-	reqPkgNameRE        = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._-]{0,127})`)
-	gemDeclRE           = regexp.MustCompile(`^\s*gem\s+["']([^"']{1,128})["']`)
-	rubyVerRE           = regexp.MustCompile(`^\s*ruby\s+["']([^"']{1,64})["']`)
-	makefileTargetRE    = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\s*:`)
-	csprojTargetFwRE    = regexp.MustCompile(`<TargetFrameworks?>([^<]{1,128})</TargetFrameworks?>`)
-	csprojPkgRefRE      = regexp.MustCompile(`<PackageReference\s+[^>]*Include=["']([^"']{1,128})["']`)
-	pomJavaVerRE        = regexp.MustCompile(`<(?:java\.version|maven\.compiler\.(?:release|source|target))>([^<]{1,32})</`)
-	pomArtifactRE       = regexp.MustCompile(`<artifactId>([^<]{1,128})</artifactId>`)
-	gradleToolchainRE   = regexp.MustCompile(`(?:jvmToolchain\(\s*|sourceCompatibility\s*=\s*|JavaVersion\.VERSION_)["']?([A-Za-z0-9_.]{1,32})["']?(?:[\s,)]|$)`)
-	gradleDepRE         = regexp.MustCompile(`(?:implementation|api|testImplementation|runtimeOnly)\s*\(?\s*["']([^"']{1,160})["']`)
-	swiftToolsVerRE     = regexp.MustCompile(`//\s*swift-tools-version:\s*([0-9.]+)`)
-	swiftPkgDepRE       = regexp.MustCompile(`\.package\([^)]*url:\s*"([^"]{1,200})"`)
-	elixirVerRE         = regexp.MustCompile(`elixir:\s*"([^"]{1,64})"`)
-	elixirDepRE         = regexp.MustCompile(`\{:([a-z0-9_]{1,64})\s*,`)
-	cmakeMinVerRE       = regexp.MustCompile(`(?i)cmake_minimum_required\s*\(\s*VERSION\s+([0-9.]+)`)
-	cmakeFindPkgRE      = regexp.MustCompile(`(?i)find_package\s*\(\s*([A-Za-z0-9_+-]{1,64})(?:[\s)]|$)`)
-	sbtScalaVerRE       = regexp.MustCompile(`scalaVersion\s*:=\s*"([^"]{1,32})"`)
-	godotFeaturesRE     = regexp.MustCompile(`config/features=PackedStringArray\(([^)]+)\)`)
-	godotNameRE         = regexp.MustCompile(`config/name="([^"]{1,128})"`)
-	zigMinVerRE         = regexp.MustCompile(`minimum_zig_version\s*=\s*"([^"]{1,32})"`)
-	rDescVerRE          = regexp.MustCompile(`(?i)\bR\s*\(([^)]{1,32})\)`)
-	rDescPkgRE          = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9.]{0,63})(?:[\s(]|$)`)
-	cpanRequiresRE      = regexp.MustCompile(`^\s*(?:requires|recommends|suggests)\s+["']([^"']{1,128})["'](?:\s*,\s*["']([^"']{1,32})["'])?`)
-	perlBuildDepRE      = regexp.MustCompile(`["']([A-Za-z][A-Za-z0-9_:]{0,127})["']\s*=>\s*["']?([^"',}\n]{1,32})["']?`)
-	perlMinVerRE        = regexp.MustCompile(`(?:MIN_PERL_VERSION|perl)\s*=>\s*["']?([0-9._v]{1,32})["']?`)
-	rockspecDepRE       = regexp.MustCompile(`^["']([A-Za-z][A-Za-z0-9_.-]{0,63})(?:\s*([<>=~]+\s*[0-9.]+))?["']$`)
-	tfReqVerRE          = regexp.MustCompile(`required_version\s*=\s*"([^"]{1,64})"`)
-	tfProviderSrcRE     = regexp.MustCompile(`(?:source\s*=\s*"([^"]{1,160})"|provider\s+"([^"]{1,160})")`)
-	psd1PSVerRE         = regexp.MustCompile(`(?i)PowerShellVersion\s*=\s*["']([^"']{1,32})["']`)
-	dockerfileFromRE    = regexp.MustCompile(`(?i)^\s*FROM\s+(?:--platform=[^\s]+\s+)?([^\s]+)`)
-	stewardkitManagedRE = regexp.MustCompile(`(?s)<!--\s*stewardkit:start\s*-->.*?<!--\s*stewardkit:end\s*-->`)
+	reqPkgNameRE              = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._-]{0,127})`)
+	gemDeclRE                 = regexp.MustCompile(`^\s*gem\s+["']([^"']{1,128})["']`)
+	rubyVerRE                 = regexp.MustCompile(`^\s*ruby\s+["']([^"']{1,64})["']`)
+	makefileTargetRE          = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\s*:`)
+	csprojTargetFwRE          = regexp.MustCompile(`<TargetFrameworks?>([^<]{1,128})</TargetFrameworks?>`)
+	csprojPkgRefRE            = regexp.MustCompile(`<PackageReference\s+[^>]*Include=["']([^"']{1,128})["']`)
+	pomJavaVerRE              = regexp.MustCompile(`<(?:java\.version|maven\.compiler\.(?:release|source|target))>([^<]{1,32})</`)
+	pomArtifactRE             = regexp.MustCompile(`<artifactId>([^<]{1,128})</artifactId>`)
+	gradleToolchainRE         = regexp.MustCompile(`(?:jvmToolchain\(\s*|sourceCompatibility\s*=\s*|JavaVersion\.VERSION_)["']?([A-Za-z0-9_.]{1,32})["']?(?:[\s,)]|$)`)
+	gradleDepRE               = regexp.MustCompile(`(?:implementation|api|testImplementation|runtimeOnly)\s*\(?\s*["']([^"']{1,160})["']`)
+	swiftToolsVerRE           = regexp.MustCompile(`//\s*swift-tools-version:\s*([0-9.]+)`)
+	swiftPkgDepRE             = regexp.MustCompile(`\.package\([^)]*url:\s*"([^"]{1,200})"`)
+	elixirVerRE               = regexp.MustCompile(`elixir:\s*"([^"]{1,64})"`)
+	elixirDepRE               = regexp.MustCompile(`\{:([a-z0-9_]{1,64})\s*,`)
+	cmakeMinVerRE             = regexp.MustCompile(`(?i)cmake_minimum_required\s*\(\s*VERSION\s+([0-9.]+)`)
+	cmakeFindPkgRE            = regexp.MustCompile(`(?i)find_package\s*\(\s*([A-Za-z0-9_+-]{1,64})(?:[\s)]|$)`)
+	sbtScalaVerRE             = regexp.MustCompile(`scalaVersion\s*:=\s*"([^"]{1,32})"`)
+	godotFeaturesRE           = regexp.MustCompile(`config/features=PackedStringArray\(([^)]+)\)`)
+	godotNameRE               = regexp.MustCompile(`config/name="([^"]{1,128})"`)
+	zigMinVerRE               = regexp.MustCompile(`minimum_zig_version\s*=\s*"([^"]{1,32})"`)
+	rDescVerRE                = regexp.MustCompile(`(?i)\bR\s*\(([^)]{1,32})\)`)
+	rDescPkgRE                = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9.]{0,63})(?:[\s(]|$)`)
+	cpanRequiresRE            = regexp.MustCompile(`^\s*(?:requires|recommends|suggests)\s+["']([^"']{1,128})["'](?:\s*,\s*["']([^"']{1,32})["'])?`)
+	perlBuildDepRE            = regexp.MustCompile(`["']([A-Za-z][A-Za-z0-9_:]{0,127})["']\s*=>\s*["']?([^"',}\n]{1,32})["']?`)
+	perlMinVerRE              = regexp.MustCompile(`(?:MIN_PERL_VERSION|perl)\s*=>\s*["']?([0-9._v]{1,32})["']?`)
+	rockspecDepRE             = regexp.MustCompile(`^["']([A-Za-z][A-Za-z0-9_.-]{0,63})(?:\s*([<>=~]+\s*[0-9.]+))?["']$`)
+	tfReqVerRE                = regexp.MustCompile(`required_version\s*=\s*"([^"]{1,64})"`)
+	tfProviderSrcRE           = regexp.MustCompile(`(?:source\s*=\s*"([^"]{1,160})"|provider\s+"([^"]{1,160})")`)
+	psd1PSVerRE               = regexp.MustCompile(`(?i)PowerShellVersion\s*=\s*["']([^"']{1,32})["']`)
+	dockerfileFromRE          = regexp.MustCompile(`(?i)^\s*FROM\s+(?:--platform=[^\s]+\s+)?([^\s]+)`)
+	stewardkitManagedRE       = regexp.MustCompile(`(?s)<!--\s*stewardkit:start\s*-->.*?<!--\s*stewardkit:end\s*-->`)
+	hardBlockerTagRE          = regexp.MustCompile(`(?i)\(\s*hard\s+blocker\s*\)`)
+	hardBlockerInlineStripper = strings.NewReplacer("`", "", "*", "", "_", "")
 
 	// Context-specific secret redaction patterns (linear-time RE2, compiled once).
 	authHeaderBearerBasicRE = regexp.MustCompile(`(?i)((?:Proxy-)?Authorization["']?\s*[:=]\s*["']?(?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]{8,})`)
@@ -192,6 +195,10 @@ var ManifestLanguageRegistry = []ManifestLanguageCapability{
 type TailorContextOptions struct {
 	// StewardKitVersion overrides version.Version in TailorFingerprint when non-empty (useful in tests).
 	StewardKitVersion string
+	// AgentsMDOverride optionally supplies AGENTS.md content (for example, staged
+	// index bytes during `check-bar --staged`) instead of reading AGENTS.md from
+	// the working tree.
+	AgentsMDOverride *string
 }
 
 // TailorFingerprint captures the deterministic SHA-256 hashes governing cache freshness.
@@ -257,34 +264,36 @@ func (m ManifestSummary) MarshalJSON() ([]byte, error) {
 
 // RepoPolicyCues holds concise, secret-redacted policy and rules facts for a repository.
 type RepoPolicyCues struct {
-	Mode              string   `json:"mode"`
-	Profile           string   `json:"profile"`
-	OrchestrationMode string   `json:"orchestration_mode"`
-	DefaultBranch     string   `json:"default_branch"`
-	PushPolicy        string   `json:"push_policy,omitempty"`
-	TestCommand       []string `json:"test_command,omitempty"`
-	ProtectedFiles    []string `json:"protected_files,omitempty"`
-	RuleFiles         []string `json:"rule_files,omitempty"`
-	IntentFile        string   `json:"intent_file,omitempty"`
-	RulesExcerpt      string   `json:"rules_excerpt,omitempty"`
-	IntentExcerpt     string   `json:"intent_excerpt,omitempty"`
+	Mode                string   `json:"mode"`
+	Profile             string   `json:"profile"`
+	OrchestrationMode   string   `json:"orchestration_mode"`
+	DefaultBranch       string   `json:"default_branch"`
+	PushPolicy          string   `json:"push_policy,omitempty"`
+	TestCommand         []string `json:"test_command,omitempty"`
+	ProtectedFiles      []string `json:"protected_files,omitempty"`
+	RuleFiles           []string `json:"rule_files,omitempty"`
+	HardBlockerHeadings []string `json:"hard_blocker_headings,omitempty"`
+	IntentFile          string   `json:"intent_file,omitempty"`
+	RulesExcerpt        string   `json:"rules_excerpt,omitempty"`
+	IntentExcerpt       string   `json:"intent_excerpt,omitempty"`
 }
 
 // RedactedCopy returns a deep copy of RepoPolicyCues with defense-in-depth
 // secret redaction applied.
 func (p RepoPolicyCues) RedactedCopy() RepoPolicyCues {
 	return RepoPolicyCues{
-		Mode:              prescreens.RedactSecretsInText(p.Mode),
-		Profile:           prescreens.RedactSecretsInText(p.Profile),
-		OrchestrationMode: prescreens.RedactSecretsInText(p.OrchestrationMode),
-		DefaultBranch:     prescreens.RedactSecretsInText(p.DefaultBranch),
-		PushPolicy:        prescreens.RedactSecretsInText(p.PushPolicy),
-		TestCommand:       redactOptionalStringSlice(p.TestCommand),
-		ProtectedFiles:    redactOptionalStringSlice(p.ProtectedFiles),
-		RuleFiles:         redactOptionalStringSlice(p.RuleFiles),
-		IntentFile:        prescreens.RedactSecretsInText(p.IntentFile),
-		RulesExcerpt:      prescreens.RedactSecretsInText(p.RulesExcerpt),
-		IntentExcerpt:     prescreens.RedactSecretsInText(p.IntentExcerpt),
+		Mode:                prescreens.RedactSecretsInText(p.Mode),
+		Profile:             prescreens.RedactSecretsInText(p.Profile),
+		OrchestrationMode:   prescreens.RedactSecretsInText(p.OrchestrationMode),
+		DefaultBranch:       prescreens.RedactSecretsInText(p.DefaultBranch),
+		PushPolicy:          prescreens.RedactSecretsInText(p.PushPolicy),
+		TestCommand:         redactOptionalStringSlice(p.TestCommand),
+		ProtectedFiles:      redactOptionalStringSlice(p.ProtectedFiles),
+		RuleFiles:           redactOptionalStringSlice(p.RuleFiles),
+		HardBlockerHeadings: redactOptionalStringSlice(p.HardBlockerHeadings),
+		IntentFile:          prescreens.RedactSecretsInText(p.IntentFile),
+		RulesExcerpt:        prescreens.RedactSecretsInText(p.RulesExcerpt),
+		IntentExcerpt:       prescreens.RedactSecretsInText(p.IntentExcerpt),
 	}
 }
 
@@ -778,13 +787,22 @@ func InspectRepoContext(
 	}
 
 	rulesHashEntries := make([]hashedFileEntry, 0, len(ruleCandidates))
+	agentsContent := ""
 	for _, relPath := range ruleCandidates {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		content, ok, warnMsg := readConfinedRepoFile(rootHandle, relPath, maxManifestReadBytes)
-		if warnMsg != "" {
-			addWarning(warnMsg)
+		var content string
+		var ok bool
+		if relPath == "AGENTS.md" && opts.AgentsMDOverride != nil {
+			content = *opts.AgentsMDOverride
+			ok = true
+		} else {
+			var warnMsg string
+			content, ok, warnMsg = readConfinedRepoFile(rootHandle, relPath, maxManifestReadBytes)
+			if warnMsg != "" {
+				addWarning(warnMsg)
+			}
 		}
 		if !ok {
 			continue
@@ -795,6 +813,9 @@ func InspectRepoContext(
 		})
 		switch relPath {
 		case "AGENTS.md", "GEMINI.md", "CLAUDE.md":
+			if relPath == "AGENTS.md" {
+				agentsContent = content
+			}
 			policy.RuleFiles = append(policy.RuleFiles, relPath)
 			if policy.RulesExcerpt == "" {
 				if excerpt := extractRuleExcerpt(content); excerpt != "" {
@@ -805,6 +826,25 @@ func InspectRepoContext(
 		if intentRel != "" && relPath == intentRel {
 			policy.IntentFile = sanitizeFact(intentRel)
 			policy.IntentExcerpt = extractBoundedExcerpt(content, maxPolicyExcerptChars)
+		}
+	}
+	if rawHeadings := ExtractHardBlockerHeadings(agentsContent); len(rawHeadings) > 0 {
+		headings := make([]string, 0, len(rawHeadings))
+		seenSanitized := make(map[string]bool, len(rawHeadings))
+		for _, h := range rawHeadings {
+			safe := sanitizeFact(h)
+			if safe == "" {
+				continue
+			}
+			key := strings.ToLower(safe)
+			if seenSanitized[key] {
+				continue
+			}
+			seenSanitized[key] = true
+			headings = append(headings, safe)
+		}
+		if len(headings) > 0 {
+			policy.HardBlockerHeadings = headings
 		}
 	}
 
@@ -892,6 +932,44 @@ func extractRuleExcerpt(raw string) string {
 		return ""
 	}
 	return extractBoundedExcerpt(stripped, maxPolicyExcerptChars)
+}
+
+// ExtractHardBlockerHeadings deterministically extracts all `(Hard Blocker)`
+// headings from the unmanaged portion of AGENTS.md using mdutil's CommonMark
+// goldmark AST parser (ignoring managed blocks and fenced/indented code blocks).
+// Each returned heading has its `(Hard Blocker)` tag removed, inline backticks
+// and bold/italic markers (`*`, `_`) stripped, whitespace collapsed, surrounding
+// punctuation/spaces trimmed, and duplicates removed in document order.
+func ExtractHardBlockerHeadings(agentsMD string) []string {
+	if strings.TrimSpace(agentsMD) == "" {
+		return nil
+	}
+	unmanaged := stewardkitManagedRE.ReplaceAllString(agentsMD, "")
+	if strings.TrimSpace(unmanaged) == "" {
+		return nil
+	}
+	doc := mdutil.ParseGFM(unmanaged, mdutil.ParseOptions{})
+	var out []string
+	seen := make(map[string]bool)
+	for _, h := range doc.Headings() {
+		if !hardBlockerTagRE.MatchString(h.Text) {
+			continue
+		}
+		cleaned := hardBlockerTagRE.ReplaceAllString(h.Text, " ")
+		cleaned = hardBlockerInlineStripper.Replace(cleaned)
+		cleaned = strings.Join(strings.Fields(cleaned), " ")
+		cleaned = strings.Trim(cleaned, " \t\r\n-:;,.—–/|")
+		if cleaned == "" {
+			continue
+		}
+		key := strings.ToLower(cleaned)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, cleaned)
+	}
+	return out
 }
 
 // extractBoundedExcerpt lazily scans up to maxPolicyExcerptLines non-empty lines
@@ -2445,6 +2523,9 @@ func (p *RepoContextPacket) RenderCompactRepoContext() string {
 	}
 	if len(p.Policy.RuleFiles) > 0 {
 		fmt.Fprintf(&b, "- **Repo Rule Files**: %s\n", markdownCodeSpanList(p.Policy.RuleFiles))
+	}
+	if len(p.Policy.HardBlockerHeadings) > 0 {
+		fmt.Fprintf(&b, "- **Hard Blockers (`AGENTS.md`)**: %s\n", markdownCodeSpanList(p.Policy.HardBlockerHeadings))
 	}
 	if p.Policy.IntentFile != "" {
 		fmt.Fprintf(&b, "- **Intent Doc**: %s\n", markdownCodeSpan(sanitizeFact(p.Policy.IntentFile)))

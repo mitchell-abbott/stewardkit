@@ -19,6 +19,8 @@ type checkBarJSONPayload struct {
 	AllowProtected                    bool                                        `json:"allow_protected"`
 	Checks                            []checks.CheckResult                        `json:"checks"`
 	ProtectedViolations               []string                                    `json:"protected_violations"`
+	BlockedNewViolations              []string                                    `json:"blocked_new_violations"`
+	RatchetNoGrowthViolations         []checkbar.RatchetNoGrowthViolation         `json:"ratchet_no_growth_violations"`
 	DocReaders                        []testparsers.DocReaderFinding              `json:"doc_readers"`
 	FigureViolations                  []checkbar.FigureViolation                  `json:"figure_violations"`
 	SpecialistGeneratedAtViolations   []checkbar.SpecialistGeneratedAtViolation   `json:"specialist_generated_at_violations"`
@@ -38,7 +40,7 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 
 	cmd := a.newRepoHomeCommand(
 		"check-bar [repo]",
-		"Verify Bar gates: protected_files, universal doc_readers, no_test_figures_in_docs, specialist_generated_at, repo_specialists_fresh, intent_propagation, git_hygiene, global_zero_footprint, unconfirmed_intent, real_cases_only, findings_hygiene, and nits_hygiene.",
+		"Verify Bar gates: protected_files, blocked_new_globs, ratchet_no_growth_globs, universal doc_readers, no_test_figures_in_docs, specialist_generated_at, repo_specialists_fresh, intent_propagation, git_hygiene, global_zero_footprint, unconfirmed_intent, real_cases_only, findings_hygiene, and nits_hygiene.",
 		"check-bar",
 		&common,
 		func(cmd *cobra.Command, homeDir, repo string) error {
@@ -66,6 +68,8 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 					AllowProtected:                    redacted.AllowProtected,
 					Checks:                            redacted.Checks,
 					ProtectedViolations:               redacted.ProtectedViolations,
+					BlockedNewViolations:              redacted.BlockedNewViolations,
+					RatchetNoGrowthViolations:         redacted.RatchetNoGrowthViolations,
 					DocReaders:                        redacted.DocReaders,
 					FigureViolations:                  redacted.FigureViolations,
 					SpecialistGeneratedAtViolations:   redacted.SpecialistGeneratedAtViolations,
@@ -78,6 +82,8 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 			rows := make([][3]string, 0,
 				len(redacted.Checks)+
 					len(redacted.ProtectedViolations)+
+					len(redacted.BlockedNewViolations)+
+					len(redacted.RatchetNoGrowthViolations)+
 					len(redacted.DocReaders)+
 					len(redacted.FigureViolations)+
 					len(redacted.SpecialistGeneratedAtViolations)+
@@ -94,6 +100,18 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 			}
 			for _, p := range redacted.ProtectedViolations {
 				rows = append(rows, [3]string{protRowStatus, "protected_file", p})
+			}
+			for _, p := range redacted.BlockedNewViolations {
+				rows = append(rows, [3]string{protRowStatus, "blocked_new_glob", p})
+			}
+			for _, rv := range redacted.RatchetNoGrowthViolations {
+				var detail string
+				if rv.Binary {
+					detail = fmt.Sprintf("%s (binary)", rv.Path)
+				} else {
+					detail = fmt.Sprintf("%s (+%d/-%d, net +%d)", rv.Path, rv.Added, rv.Deleted, rv.NetDelta)
+				}
+				rows = append(rows, [3]string{protRowStatus, "ratchet_no_growth_glob", detail})
 			}
 			for _, dr := range redacted.DocReaders {
 				rows = append(rows, [3]string{
@@ -148,7 +166,7 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 	)
 
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against for protected_files, specialist_generated_at, intent_propagation, and static pre-screens (default: configured git.default_branch).")
-	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
+	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files, bar.blocked_new_globs, and bar.ratchet_no_growth_globs violations from FAIL to WARN after explicit owner approval.")
 	cmd.Flags().BoolVar(&staged, "staged", false, "Scope diff-based Bar gates and static pre-screens strictly to staged index changes (ignoring unstaged working-tree edits).")
 	cmd.Flags().BoolVar(&noPrescreens, "no-prescreens", false, "Skip static pre-screens (secret_scan, python_compat, perf_prescreen, dedup_prescreen).")
 	common.bind(cmd.Flags(), "Output check-bar results as JSON.")

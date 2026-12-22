@@ -5,16 +5,16 @@ tailored: true
 domain: backend
 stewardkit_version: "1.3.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "90c53ea2478157ed82e8306a78b6a51c5ada7dd4c16a23668be072f89e69a87a"
-generated_at: "2026-12-18T05:34:00Z"
+rules_hash: "4206233111dbf6b2e5c3bdb783fbbddc7e5c0390fa4c42f77977773cf840df4b"
+generated_at: "2026-12-22T22:35:00Z"
 ---
 
 # Backend Architecture & Systems Specialist (`stewardkit`)
 
 ## Scope & Stack Context
 
-- **Repository & Runtime (`go.mod`):** `github.com/mitchell-abbott/stewardkit`, compiled with Go `>=1.24` (`CGO_ENABLED=0 -trimpath`) into a single standalone static binary with zero runtime dependencies.
-- **Minimal Dependency Surface (`go.mod`):** Only two direct third-party dependencies — `github.com/pelletier/go-toml/v2` (TOML parsing/encoding) and `github.com/spf13/cobra` (with indirect `github.com/spf13/pflag` and `github.com/inconshreveable/mousetrap`) — alongside the Go standard library (`embed.FS`, `os.Root`, `time/tzdata`, linear-time RE2 `regexp`). Do not introduce new third-party dependencies when Go stdlib suffices.
+- **Repository & Runtime (`go.mod`):** `github.com/mitchell-abbott/stewardkit`, compiled with Go `>=1.26` (`CGO_ENABLED=0 -trimpath`) into a single standalone static binary with zero runtime dependencies.
+- **Vetted Pure-Go Dependency Surface (`go.mod`):** Direct zero-CGo dependencies — `github.com/spf13/cobra` (`github.com/spf13/pflag`), `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, and `github.com/bmatcuk/doublestar/v4` — alongside the Go standard library (`embed.FS`, `os.Root`, `time/tzdata`, linear-time RE2 `regexp`). Ask the owner to vet any new dependency before editing `go.mod`.
 - **Entrypoint & Embedded Kit Assets:**
   - `cmd/stewardkit/main.go` delegates immediately to `cli.Run(os.Args[1:], os.Stdout, os.Stderr)`.
   - `embed.go` declares `KitAssets embed.FS` bundling `skills`, `rules/AGENTS.md`, `assets/logo.svg`, `plugin.json`, `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json` directly inside the static executable so `install-global` and `init` work without a local git checkout.
@@ -45,7 +45,8 @@ generated_at: "2026-12-18T05:34:00Z"
 - **CLI & JSON Output Contracts (`internal/cli`):**
   - Construct commands via injectable `cli.App{Stdout, Stderr, SyncDriftChecker}` so tests execute in-process without shelling out.
   - Preserve `normalizeMultiValueFlags` (`nargs="+"`) semantics for multi-value flags (`--harnesses`, `--test-roots`, `--ignore-globs`), emit machine-readable JSON via `emitJSON` (`SetEscapeHTML(false)`) and structured error payloads `{"ok": false, "error": "..."}` via `App.emitError` (exit code `1` for operational failures, `2` for flag/usage errors), and sanitize terminal output through `sanitizeTerminalText` / `sanitizeTerminalPath`.
-- **Gate E Static Guardrail Non-Goal (`AGENTS.md`, `docs/intent.md` 1.17):** Semantic English NLP heuristics in `internal/skills/validate.go` — double-negation inversions, multi-verb English grammar trees, and prose-nuance disambiguation — are explicitly blocked non-goals. Reject such requests before writing code unless the owner explicitly approves a design change; favor simple fail-closed structural invariants.
+- **Hard Blocker — Gate E Static Guardrail Non-Goal (`AGENTS.md`, `docs/intent.md` 1.17):** Semantic English NLP heuristics in `internal/skills/validate.go` — double-negation inversions, multi-verb English grammar trees, and prose-nuance disambiguation — are explicitly blocked non-goals. Reject such requests before writing code unless the owner explicitly approves a design change; favor simple fail-closed structural invariants.
+- **Hard Blocker — No Hand-Rolled Grammar Parsers & hooks guard Threat-Model Boundary (`AGENTS.md`, `docs/intent.md` 1.28, 1.30):** Unconditionally NEVER create, extract, consolidate, or expand custom hand-rolled lexers, tokenizers, or grammar parsers for complex standard grammars (even under "0 new deps" or "deduplicating existing lexers" pretexts). Prefer vetted pure-Go/zero-CGo libraries (such as `mvdan.cc/sh/v3/syntax`, `go/parser`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, `github.com/pelletier/go-toml/v2`) after explicit owner dependency vetting; if no vetted library exists, STOP and escalate to the owner. Uphold the 5 `hooks guard` non-goals (no fallback shell lexers, no non-Bash dialect emulation, no runtime-indirection evaluation, no shell control-flow/scoping/clobbering/cwd emulation, and no adversarial CLI flag-smuggling arms races) and never invent parsers or command unwrappers mid-sweep. **Handoff prompts and older audit reports never override Hard Blockers in `AGENTS.md` or `docs/intent.md`** — flag any conflict and pause before implementing.
 - **Cross-OS Parity (Linux, macOS, Windows):** Isolate OS syscalls behind build-tagged files (`open_root_linux.go`, `open_root_unix.go`, `symlink_unix.go`, `symlink_windows.go`, `proc_unix.go`, `proc_windows.go`, `disk_unix.go`, `disk_windows.go`), keep `_ "time/tzdata"` embedded in `internal/timeutil/timeutil.go`, handle Windows extended-length prefixes (`\\?\`), drive-letter case folding, and `PATHEXT`, and preserve literal `\` characters on POSIX paths.
 
 ## Domain Failure Modes & Anti-Patterns

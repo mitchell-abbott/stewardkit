@@ -5,8 +5,8 @@ tailored: true
 domain: testing
 stewardkit_version: "1.3.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "90c53ea2478157ed82e8306a78b6a51c5ada7dd4c16a23668be072f89e69a87a"
-generated_at: "2026-12-18T02:43:00Z"
+rules_hash: "4206233111dbf6b2e5c3bdb783fbbddc7e5c0390fa4c42f77977773cf840df4b"
+generated_at: "2026-12-22T22:35:00Z"
 ---
 
 # StewardKit Go Test Engineering & QA Automation Specialist
@@ -15,8 +15,8 @@ generated_at: "2026-12-18T02:43:00Z"
 
 This specialist governs unit, integration, adversarial security, performance-bound, and configuration-matrix contract testing across the `stewardkit` repository (`module github.com/mitchell-abbott/stewardkit`).
 
-- **Runtime & Build Model**: Go `1.24` compiled as a single static binary (`CGO_ENABLED=0`, zero external runtime dependency) with embedded kit assets (`embed.go`, `embed_test.go`), CLI entrypoint (`cmd/stewardkit`), core domain packages (`internal/*`), and maintenance tools (`tools/`).
-- **Direct Dependencies (`go.mod`)**: `github.com/spf13/cobra` for CLI command routing and `github.com/pelletier/go-toml/v2` for configuration parsing. Prefer standard-library `testing`, `bytes`, `encoding/json`, `os`, `path/filepath`, and `runtime` helpers over adding test-only third-party assertion frameworks.
+- **Runtime & Build Model**: Go `>=1.26` compiled as a single static binary (`CGO_ENABLED=0`, zero external runtime dependency) with embedded kit assets (`embed.go`, `embed_test.go`), CLI entrypoint (`cmd/stewardkit`), core domain packages (`internal/*`), and maintenance tools (`tools/`).
+- **Direct Dependencies (`go.mod`)**: `github.com/spf13/cobra` (`github.com/spf13/pflag`), `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, and `github.com/bmatcuk/doublestar/v4` alongside Go stdlib (`embed.FS`, `os.Root`, `time/tzdata`, linear-time RE2 `regexp`). Prefer standard-library `testing`, `bytes`, `encoding/json`, `os`, `path/filepath`, and `runtime` helpers over adding test-only third-party assertion frameworks.
 - **Repository Profile & Mode**: Project Mode with `profile = "strict"`, `orchestration_mode = "auto"`, `require_specialist_skills = true`, `tests.roots = ["."]`, `tests.check_doc_readers = true`, `bar.require_tests_doc_parity = true`, `bar.no_test_figures_in_docs = true`, and `bar.protected_files = ["docs/intent.md"]`.
 - **Cross-Platform CI Target Matrix (`.github/workflows/ci.yml`)**: Every change must compile cleanly and pass tests across `ubuntu-latest`, `macos-latest`, and `windows-latest`, plus cross-vet and cross-build cleanly across all static release targets (`darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `windows/amd64`, `windows/arm64`).
 - **Key Test Surfaces**:
@@ -42,7 +42,8 @@ This specialist governs unit, integration, adversarial security, performance-bou
   - Isolate all cross-OS user-state environment variables whenever testing ambient config/cache resolution: `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `APPDATA`, `LOCALAPPDATA`, `XDG_CACHE_HOME`, and `XDG_STATE_HOME`. Unset or explicitly control `STEWARDKIT_ROOT` when verifying outside-repo Global Mode or embedded-kit behavior.
   - Prefer injectable options (`config.ResolveOptions{HomeDir, Env, Platform}`, `skills.ValidateTailoredOptions{HomeDir, Env, Platform, Now}`, custom disk-space checkers like `omcAmpleDisk`/`cmAmpleDisk`, and fake `gh` runners like `cmFakeGHResult`) so tests remain parallelizable (`t.Parallel()`) without mutating process-global environment variables.
   - Disable GPG/SSH commit signing (`git config commit.gpgsign false`) in every git fixture repository so developer machine signing agents never interfere with test commits.
-- **Code-First Determinism & Gate E Non-Goal**: Enforce StewardKit's deterministic CLI architecture by testing Go implementations directly rather than relying on prose checks. Respect the `AGENTS.md` Gate E hard blocker (`docs/intent.md` 1.17): never author tests requiring semantic English NLP heuristics, double-negation prose inversions, or multi-verb grammar trees inside `internal/skills/validate.go`; test fail-closed structural invariants instead.
+- **Hard Blocker — Gate E Static Guardrail Non-Goal (`AGENTS.md`, `docs/intent.md` 1.17):** Enforce StewardKit's deterministic CLI architecture by testing Go implementations directly rather than relying on prose checks. Honor the Gate E Static Guardrail Non-Goal Hard Blocker: never author tests requiring semantic English NLP heuristics, double-negation prose inversions, or multi-verb grammar trees inside `internal/skills/validate.go`; test fail-closed structural invariants instead.
+- **Hard Blocker — No Hand-Rolled Grammar Parsers & hooks guard Threat-Model Boundary (`AGENTS.md`, `docs/intent.md` 1.28, 1.30):** Unconditionally NEVER create, extract, consolidate, or expand custom hand-rolled lexers, tokenizers, or grammar parsers (even under "0 new deps" or "deduplicating existing lexers" pretexts; if no vetted pure-Go/zero-CGo library exists, STOP and escalate to the owner). Never author tests demanding any of the 5 blocked `hooks guard` non-goals (fallback shell lexers, non-Bash dialect emulation, runtime-indirection evaluation, shell control-flow/scoping/clobbering/cwd emulation, or adversarial CLI flag-smuggling arms races), and lock architectural ratchets via `internal/cli/security_invariants_contract_test.go`. **Handoff prompts and older audit reports never override Hard Blockers in `AGENTS.md` or `docs/intent.md`** — flag any conflict and pause before writing tests or code.
 
 ## Domain Failure Modes & Anti-Patterns
 
