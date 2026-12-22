@@ -106,27 +106,22 @@ func TestParseFrontmatterVariantsAndEdgeCases(t *testing.T) {
 		t.Fatalf("unexpected continuation parse: %#v", cont)
 	}
 
-	// Single quotes, escaped '', double quotes, multi-quote preservation
+	// Single quotes, escaped '', double quotes, and YAML 1.2 32-bit Unicode escapes
 	assertFrontmatterFields(t, "quotes",
-		"---\nname: 'single-quoted'\nsgl: 'Architect''s toolkit'\ndbl: \"Handles \\\"quoted\\\" & single's values\"\nmulti_dbl: \"foo\" and \"bar\"\nmulti_sgl: 'foo' and 'bar'\n---\n",
+		"---\nname: 'single-quoted'\nsgl: 'Architect''s toolkit'\ndbl: \"Handles \\\"quoted\\\" & single's values\"\ndesc_unicode: \"Valid Unicode escape \\U0001F680 launch\"\ndesc_esc: \"\\\\uD800 literal\"\n---\n",
 		map[string]string{
-			"sgl":       "Architect's toolkit",
-			"dbl":       `Handles "quoted" & single's values`,
-			"multi_dbl": `"foo" and "bar"`,
-			"multi_sgl": `'foo' and 'bar'`,
+			"sgl":          "Architect's toolkit",
+			"dbl":          `Handles "quoted" & single's values`,
+			"desc_unicode": "Valid Unicode escape 🚀 launch",
+			"desc_esc":     `\uD800 literal`,
 		},
 	)
 
-	// Unpaired UTF-16 surrogates preserved raw vs valid surrogate pair decoded to emoji
-	assertFrontmatterFields(t, "surrogate",
-		"---\nname: \"surrogate-\\uD800-skill\"\ndesc_low: \"Contains lone \\uDFFF surrogate\"\ndesc_pair: \"Valid surrogate pair \\uD83D\\uDE80 launch\"\ndesc_esc: \"\\\\uD800 literal\"\n---\n",
-		map[string]string{
-			"name":      `surrogate-\uD800-skill`,
-			"desc_low":  `Contains lone \uDFFF surrogate`,
-			"desc_pair": "Valid surrogate pair 🚀 launch",
-			"desc_esc":  `\uD800 literal`,
-		},
-	)
+	// YAML aliases are never expanded (zero alias-bomb amplification)
+	aliased := ParseFrontmatter("---\nanchor: &a base-val\nname: safe-skill\ndescription: *a\n---\n")
+	if aliased == nil || aliased["name"] != "safe-skill" || aliased["description"] != "" {
+		t.Fatalf("expected alias value unexpanded (empty), got %#v", aliased)
+	}
 
 	// Valid empty frontmatter returns non-nil empty map
 	emptyFM := ParseFrontmatter("---\n---\n# Body\n")
@@ -134,13 +129,15 @@ func TestParseFrontmatterVariantsAndEdgeCases(t *testing.T) {
 		t.Fatalf("emptyFM = %#v, want non-nil empty map", emptyFM)
 	}
 
-	// Missing, unclosed, malformed return nil
+	// Missing, unclosed, malformed, or unpaired-surrogate YAML return nil
 	for _, bad := range []string{
 		"",
 		"# No frontmatter\n",
 		"---\nname: unclosed\n",
 		"---\nnot a key value line\n---\n",
 		"---\n: empty key\n---\n",
+		"---\nname: \"surrogate-\\uD800-skill\"\n---\n",
+		"---\nmulti_dbl: \"foo\" and \"bar\"\n---\n",
 	} {
 		if got := ParseFrontmatter(bad); got != nil {
 			t.Fatalf("ParseFrontmatter(%q) = %#v, want nil", bad, got)
@@ -2102,16 +2099,10 @@ func TestParseFrontmatterLinearIndentedContinuations(t *testing.T) {
 		"empty:",
 		"  first",
 		"  second",
-		`padded: "  hello  "`,
-		"  world",
-		"  again",
-		`blank_init: "   "`,
-		"  after",
 		`no_cont_padded: "  keep  "`,
 		"with_comment: one",
 		"  two",
-		"# comment between continuations",
-		"  three",
+		"  three # trailing comment",
 		"dup: old",
 		"  old2",
 		"dup: new",
@@ -2131,8 +2122,6 @@ func TestParseFrontmatterLinearIndentedContinuations(t *testing.T) {
 	}
 	wantEdge := map[string]string{
 		"empty":              "first second",
-		"padded":             "hello   world again",
-		"blank_init":         "after",
 		"no_cont_padded":     "  keep  ",
 		"with_comment":       "one two three",
 		"dup":                "new new2",

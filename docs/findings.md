@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/wave1a-hooks-and-existing-deps` | Dec 21, 2026, 9:34 PM CST | Completed (Dec 21, 2026, 9:57 PM CST) | Wave 1A Round 3 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Triage 0 kept/0 follow-ups/0 nits); deleted ~2,900 net lines across guard.go Category A1-A7 and consolidated helm.go/bats.go/go_lang.go/checkbar.go onto existing yaml/v4, LangBats, and go/parser. |
+| `refactor/wave1b-skills-validate-purge` | Dec 21, 2026, 10:37 PM CST | Completed (Dec 21, 2026, 11:05 PM CST) | Wave 1B complete (net -5,027 lines): purged Category A1-A4 false-path bloat from internal/skills/validate.go, deleted redundant promotion frontmatter re-parser, and consolidated all internal/skills YAML parsers onto go.yaml.in/yaml/v4 (zero alias expansion, zero new deps). Round 3 frozen quad review clean (0/0/0/0). |
 
 ## Active Branch Steps & Kept Findings
 
@@ -28,6 +28,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `refactor/wave1b-skills-validate-purge` | Dec 21, 2026, 10:37 PM CST | Dec 21, 2026, 11:05 PM CST | — | Wave 1B complete (net -5,027 lines): purged Category A1-A4 false-path bloat from internal/skills/validate.go, deleted redundant promotion frontmatter re-parser, and consolidated all internal/skills YAML parsers onto go.yaml.in/yaml/v4 (zero alias expansion, zero new deps). Round 3 frozen quad review clean (0/0/0/0). |
 | `refactor/wave1a-hooks-and-existing-deps` | Dec 21, 2026, 9:34 PM CST | Dec 21, 2026, 9:57 PM CST | — | Wave 1A Round 3 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Triage 0 kept/0 follow-ups/0 nits); deleted ~2,900 net lines across guard.go Category A1-A7 and consolidated helm.go/bats.go/go_lang.go/checkbar.go onto existing yaml/v4, LangBats, and go/parser. |
 | `chore/sync-stewardkit-v130` | — | Dec 21, 2026, 7:35 PM CST | — | Round 1 DOUBLE-CLEAN (Code Review 0, Security Audit 0/0/0/0, Final Triage 0 kept/0 follow-ups/0 nits); backfilled v1.3.0 [stewardkit.bar] defaults in .stewardkit.toml and synced specialist rules_hash preserving generated_at verbatim. |
 | `fix/pre-v130-security-audit-final` | Dec 21, 2026, 1:49 PM CST | Dec 21, 2026, 6:48 PM CST | `9a5f8e5` | All genuine v1.3.0 pre-release security, dogfooding, and performance findings resolved; 2-round fail-closed non_convergence gate enforced; hooks guard Non-Goals #4/#5 codified and -362 net lines of adversarial-smuggling bloat deleted; Step 3 branch quad-review (0/0/0/0) and Step 4 full release-scope security re-audit (0 Critical \| 0 High \| 0 Medium \| 0 Low across all 4 lanes) clean. |

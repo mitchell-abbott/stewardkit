@@ -341,6 +341,18 @@ func TestInspectRepoContextManifestsFingerprintsAndRender(t *testing.T) {
 		if !foundPub || !foundComp {
 			t.Fatalf("expected both pubspec.yaml and docker-compose.yml manifests, got %+v", yPkt.Manifests)
 		}
+
+		// YAML alias bombs must never be expanded in pubspec/Chart/docker-compose manifest parsers.
+		aliasBomb := "a: &a [x, x, x]\nb: &b [*a, *a, *a]\nservices: *b\nenvironment: *b\ndependencies: *b\napiVersion: *a\n"
+		if s := parsePubspecYAMLSummary("pubspec.yaml", aliasBomb); s.Runtime != "" || len(s.KeyDeps) != 0 {
+			t.Errorf("parsePubspecYAMLSummary expanded YAML alias: %+v", s)
+		}
+		if s := parseChartYAMLSummary("Chart.yaml", aliasBomb); s.Runtime != "" || len(s.KeyDeps) != 0 {
+			t.Errorf("parseChartYAMLSummary expanded YAML alias: %+v", s)
+		}
+		if s := parseDockerComposeSummary("docker-compose.yml", aliasBomb); len(s.Scripts) != 0 {
+			t.Errorf("parseDockerComposeSummary expanded YAML alias: %+v", s)
+		}
 	})
 
 	t.Run("s5_f4_compact_context_and_overlay_wrap_untrusted_values_in_code_spans", func(t *testing.T) {
@@ -742,6 +754,50 @@ func TestInspectRepoContextContainmentSizeCapAndSecretRedaction(t *testing.T) {
 			}
 			if tc.file == "DESCRIPTION" && !slices.Equal(sum.KeyDeps, []string{"testthat"}) {
 				t.Errorf("DESCRIPTION KeyDeps = %v, want [testthat]", sum.KeyDeps)
+			}
+		}
+
+		// CR-1: unquoted inline provider tokens in YAML manifests must NOT break yaml.Unmarshal
+		// via pre-parse `***REDACTED***` alias corruption, while preserving full extraction + zero leakage.
+		unquotedYAMLManifests := []struct {
+			file       string
+			content    string
+			wantRT     string
+			wantDep    string
+			wantScript string
+		}{
+			{
+				file:    "pubspec.yaml",
+				content: "name: demo\napi_token: " + ghpTok + "\nenvironment:\n  sdk: '>=3.5.0 <4.0.0'\ndependencies:\n  http: ^1.2.0\n  leaked: " + ghpTok + "\n",
+				wantRT:  "dart >=3.5.0 <4.0.0",
+				wantDep: "http",
+			},
+			{
+				file:    "Chart.yaml",
+				content: "apiVersion: v2\nappVersion: 1.4.0\ntoken: " + ghpTok + "\ndependencies:\n  - name: " + ghpTok + "\n  - name: redis\n",
+				wantRT:  "helm v2, app 1.4.0",
+				wantDep: "redis",
+			},
+			{
+				file:       "docker-compose.yml",
+				content:    "services:\n  api:\n    environment:\n      GH_TOKEN: " + ghpTok + "\n  worker:\n    image: alpine\n",
+				wantScript: "service:worker",
+			},
+		}
+		for _, tc := range unquotedYAMLManifests {
+			sum := extractManifestSummary(tc.file, tc.content)
+			joined := sum.Runtime + " " + strings.Join(sum.KeyDeps, " ") + " " + strings.Join(sum.Scripts, " ")
+			if strings.Contains(joined, "aB3d") || strings.Contains(joined, ghpTok) {
+				t.Errorf("unquoted YAML manifest %s leaked secret in summary: %+v", tc.file, sum)
+			}
+			if tc.wantRT != "" && sum.Runtime != tc.wantRT {
+				t.Errorf("unquoted YAML manifest %s Runtime = %q, want %q", tc.file, sum.Runtime, tc.wantRT)
+			}
+			if tc.wantDep != "" && !slices.Contains(sum.KeyDeps, tc.wantDep) {
+				t.Errorf("unquoted YAML manifest %s KeyDeps = %v, want %q", tc.file, sum.KeyDeps, tc.wantDep)
+			}
+			if tc.wantScript != "" && !slices.Contains(sum.Scripts, tc.wantScript) {
+				t.Errorf("unquoted YAML manifest %s Scripts = %v, want %q", tc.file, sum.Scripts, tc.wantScript)
 			}
 		}
 
@@ -2008,41 +2064,6 @@ func TestPromoteTailoredSkillGlobalRepoDryRunForceAndSafety(t *testing.T) {
 		}); err == nil {
 			t.Fatal("expected global promote to reject reserved steward-* frontmatter name")
 		}
-
-		// Strict global frontmatter name validation (SEC-R2-MED-1).
-		validFM := []string{
-			"---\nname: my-backend\ndomain: backend\n---\nbody\n",
-			"---\nname: \"stewardkit-tailored-backend\"\ndomain: backend\n---\nbody\n",
-			"---\nname: 'my-backend'\ndomain: backend\n---\nbody\n",
-		}
-		for _, v := range validFM {
-			if err := validatePromotedGlobalFrontmatterName(v); err != nil {
-				t.Errorf("expected valid frontmatter to pass, got err=%v for:\n%s", err, v)
-			}
-		}
-		invalidFM := []struct {
-			label string
-			doc   string
-		}{
-			{"quoted_trailing_comment", "---\nname: \"steward-sweep\" # note\ndomain: backend\n---\n"},
-			{"double_quoted_hex_escape", "---\nname: \"\\x73teward-sweep\"\ndomain: backend\n---\n"},
-			{"yaml_tag", "---\nname: !!str steward-sweep\ndomain: backend\n---\n"},
-			{"multiline_quoted", "---\nname: \"steward-\n  sweep\"\ndomain: backend\n---\n"},
-			{"empty_then_blank_then_indented", "---\nname:\n\n  steward-sweep\ndomain: backend\n---\n"},
-			{"safe_then_blank_then_indented", "---\nname: safe\n\n  steward-sweep\ndomain: backend\n---\n"},
-			{"duplicate_name_key", "---\nname: safe\nname: steward-sweep\ndomain: backend\n---\n"},
-			{"quoted_key", "---\n\"name\": steward-sweep\ndomain: backend\n---\n"},
-			{"flow_mapping", "---\n{name: steward-sweep}\n---\n"},
-			{"doc_end_marker", "---\n...\nname: safe\n---\n"},
-			{"indented_root_mapping", "---\n  name: steward-sweep\n---\n"},
-			{"comment_then_indented_root_mapping", "---\n# note\n  name: steward-sweep\n---\n"},
-			{"unicode_line_sep_smuggling", "---\ndescription: safe\u2028name: steward-sweep\n---\n"},
-		}
-		for _, tc := range invalidFM {
-			if err := validatePromotedGlobalFrontmatterName(tc.doc); err == nil {
-				t.Errorf("validatePromotedGlobalFrontmatterName(%s) passed, want fail-closed error", tc.label)
-			}
-		}
 	})
 
 	t.Run("stamp_promoted_frontmatter_multiline_block_duplicates_and_yaml_quoting", func(t *testing.T) {
@@ -2066,6 +2087,25 @@ func TestPromoteTailoredSkillGlobalRepoDryRunForceAndSafety(t *testing.T) {
 		parsed := ParseFrontmatter(stamped)
 		if parsed == nil || parsed["promoted_from"] != val || parsed["promoted_at"] != "2026-07-01T15:30:00Z" || parsed["domain"] != "backend" {
 			t.Fatalf("unexpected parsed frontmatter after stamp: %+v\nraw:\n%s", parsed, stamped)
+		}
+
+		// CR-2: >80-column space-bearing promoted_from must stay on a single YAML line (WithLineWidth(-1))
+		// and pass full Gate A-E ValidateTailoredSkillContent without line-wrapping corruption.
+		longFrom := "file:docs/team specialists/custom backend specialist directory/backend/SKILL.md"
+		stampedLong, err := stampPromotedFrontmatter(doc, longFrom, fixedNow.Format(time.RFC3339))
+		if err != nil {
+			t.Fatalf("stampPromotedFrontmatter(long >80-col): %v", err)
+		}
+		wantSingleLine := "promoted_from: \"" + longFrom + "\""
+		if !strings.Contains(stampedLong, wantSingleLine+"\n") {
+			t.Fatalf("expected single-line promoted_from without 80-col wrap (%q), got:\n%s", wantSingleLine, stampedLong)
+		}
+		valLong, err := ValidateTailoredSkillContent(context.Background(), "SKILL.md", stampedLong, ValidateTailoredOptions{
+			Domain: "backend",
+			Now:    func() time.Time { return fixedNow },
+		})
+		if err != nil || !valLong.OK {
+			t.Fatalf("ValidateTailoredSkillContent(stamped >80-col promoted_from) = (ok=%v, err=%v, errors=%+v)", valLong.OK, err, valLong.Errors)
 		}
 	})
 
