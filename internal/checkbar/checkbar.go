@@ -34,6 +34,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"go.yaml.in/yaml/v4"
+
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
@@ -2009,81 +2011,23 @@ func matchRepoSpecialistSkillPathSegs(relPath string, dirSegs []string, caseInse
 	return leaf == "SKILL.md"
 }
 
-func parseYAMLFrontmatterSingleLineValue(rawVal string) (string, bool) {
-	val := strings.Trim(rawVal, " \t")
-	if val == "" {
-		return "", false
-	}
-	switch val[0] {
-	case '!', '&', '*', '[', '{', '?', '@', '`', '>', '|':
-		return "", false
-	case '"':
-		if len(val) < 2 || val[len(val)-1] != '"' {
-			return "", false
-		}
-		decoded, err := strconv.Unquote(val)
-		if err != nil || decoded == "" {
-			return "", false
-		}
-		return decoded, true
-	case '\'':
-		if len(val) < 2 || val[len(val)-1] != '\'' {
-			return "", false
-		}
-		inner := val[1 : len(val)-1]
-		var b strings.Builder
-		b.Grow(len(inner))
-		for i := 0; i < len(inner); i++ {
-			if inner[i] == '\'' {
-				if i+1 < len(inner) && inner[i+1] == '\'' {
-					b.WriteByte('\'')
-					i++
-					continue
-				}
-				return "", false
-			}
-			b.WriteByte(inner[i])
-		}
-		decoded := b.String()
-		if decoded == "" {
-			return "", false
-		}
-		return decoded, true
-	default:
-		if idx := strings.Index(val, " #"); idx >= 0 {
-			val = strings.TrimRight(val[:idx], " \t")
-		} else if idx := strings.Index(val, "\t#"); idx >= 0 {
-			val = strings.TrimRight(val[:idx], " \t")
-		}
-		if val == "" || val[0] == '#' {
-			return "", false
-		}
-		return val, true
-	}
-}
-
 // parseSpecialistFrontmatterAndBody normalizes line endings to LF, splits a
 // Markdown document strictly into YAML frontmatter (delimited by opening `---`
 // on line 1 and closing `---`) and body, and extracts `generated_at` strictly
-// from top-level frontmatter.
+// from top-level frontmatter via go.yaml.in/yaml/v4.
 func parseSpecialistFrontmatterAndBody(raw string) (genAt, body string, ok bool) {
 	norm := strings.TrimPrefix(raw, "\ufeff")
 	norm = strings.ReplaceAll(norm, "\r\n", "\n")
 	norm = strings.ReplaceAll(norm, "\r", "\n")
 
 	firstNL := strings.IndexByte(norm, '\n')
-	if firstNL < 0 {
-		return "", "", false
-	}
-	if strings.TrimRight(norm[:firstNL], " \t") != "---" {
+	if firstNL < 0 || strings.TrimRight(norm[:firstNL], " \t") != "---" {
 		return "", "", false
 	}
 
 	rest := norm[firstNL+1:]
-	var fmLines []string
-	foundClose := false
-	pos := 0
-	for pos <= len(rest) {
+	frontmatter, foundClose := "", false
+	for pos := 0; pos <= len(rest); {
 		var line string
 		var nextPos int
 		if nl := strings.IndexByte(rest[pos:], '\n'); nl >= 0 {
@@ -2094,15 +2038,13 @@ func parseSpecialistFrontmatterAndBody(raw string) (genAt, body string, ok bool)
 			nextPos = len(rest) + 1
 		}
 		if strings.TrimRight(line, " \t") == "---" {
-			foundClose = true
+			frontmatter = rest[:pos]
 			if nextPos <= len(rest) {
 				body = rest[nextPos:]
-			} else {
-				body = ""
 			}
+			foundClose = true
 			break
 		}
-		fmLines = append(fmLines, line)
 		if nextPos > len(rest) {
 			break
 		}
@@ -2112,42 +2054,33 @@ func parseSpecialistFrontmatterAndBody(raw string) (genAt, body string, ok bool)
 		return "", "", false
 	}
 
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(frontmatter), &doc); err != nil {
+		return "", "", false
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+		return "", "", false
+	}
+
 	foundGenAt := false
-	inGenAtKey := false
-	for _, line := range fmLines {
-		isIndented := strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if isIndented {
-			if inGenAtKey {
-				return "", "", false
-			}
-			continue
-		}
-		inGenAtKey = false
-		colonIdx := strings.IndexByte(line, ':')
-		if colonIdx <= 0 {
-			continue
-		}
-		if colonIdx+1 < len(line) && line[colonIdx+1] != ' ' && line[colonIdx+1] != '\t' {
-			continue
-		}
-		key := strings.TrimRight(line[:colonIdx], " \t")
-		if key != "generated_at" {
+	mapping := doc.Content[0]
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		kNode, vNode := mapping.Content[i], mapping.Content[i+1]
+		if kNode.Kind != yaml.ScalarNode || kNode.Anchor != "" || kNode.Style&yaml.TaggedStyle != 0 || kNode.Value != "generated_at" {
 			continue
 		}
 		if foundGenAt {
 			return "", "", false
 		}
-		val, valOK := parseYAMLFrontmatterSingleLineValue(line[colonIdx+1:])
-		if !valOK {
+		if vNode.Kind != yaml.ScalarNode ||
+			vNode.Anchor != "" ||
+			vNode.Tag == "!!null" ||
+			vNode.Style&(yaml.TaggedStyle|yaml.LiteralStyle|yaml.FoldedStyle) != 0 ||
+			vNode.Value == "" {
 			return "", "", false
 		}
-		genAt = val
+		genAt = vNode.Value
 		foundGenAt = true
-		inGenAtKey = true
 	}
 	if !foundGenAt {
 		return "", "", false

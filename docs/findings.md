@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `chore/sync-stewardkit-v130` | — | Completed (Dec 21, 2026, 7:35 PM CST) | Round 1 DOUBLE-CLEAN (Code Review 0, Security Audit 0/0/0/0, Final Triage 0 kept/0 follow-ups/0 nits); backfilled v1.3.0 [stewardkit.bar] defaults in .stewardkit.toml and synced specialist rules_hash preserving generated_at verbatim. |
+| `refactor/wave1a-hooks-and-existing-deps` | Dec 21, 2026, 9:34 PM CST | Completed (Dec 21, 2026, 9:57 PM CST) | Wave 1A Round 3 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Triage 0 kept/0 follow-ups/0 nits); deleted ~2,900 net lines across guard.go Category A1-A7 and consolidated helm.go/bats.go/go_lang.go/checkbar.go onto existing yaml/v4, LangBats, and go/parser. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -28,6 +28,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `refactor/wave1a-hooks-and-existing-deps` | Dec 21, 2026, 9:34 PM CST | Dec 21, 2026, 9:57 PM CST | — | Wave 1A Round 3 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Triage 0 kept/0 follow-ups/0 nits); deleted ~2,900 net lines across guard.go Category A1-A7 and consolidated helm.go/bats.go/go_lang.go/checkbar.go onto existing yaml/v4, LangBats, and go/parser. |
 | `chore/sync-stewardkit-v130` | — | Dec 21, 2026, 7:35 PM CST | — | Round 1 DOUBLE-CLEAN (Code Review 0, Security Audit 0/0/0/0, Final Triage 0 kept/0 follow-ups/0 nits); backfilled v1.3.0 [stewardkit.bar] defaults in .stewardkit.toml and synced specialist rules_hash preserving generated_at verbatim. |
 | `fix/pre-v130-security-audit-final` | Dec 21, 2026, 1:49 PM CST | Dec 21, 2026, 6:48 PM CST | `9a5f8e5` | All genuine v1.3.0 pre-release security, dogfooding, and performance findings resolved; 2-round fail-closed non_convergence gate enforced; hooks guard Non-Goals #4/#5 codified and -362 net lines of adversarial-smuggling bloat deleted; Step 3 branch quad-review (0/0/0/0) and Step 4 full release-scope security re-audit (0 Critical \| 0 High \| 0 Medium \| 0 Low across all 4 lanes) clean. |
 | `fix/pre-v130-security-audit-round2` | Dec 21, 2026, 11:32 AM CST | Dec 21, 2026, 12:41 PM CST | — | Round 4 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Independent Triage 0 kept, 0 open follow-ups, 0 drops); all 11 post-fix pre-v1.3.0 security re-audit findings (PRE130B-SEC-1..11), 15 review findings (PRE130B-R1-1..10, R2-1..4, R3-1), and stage5_cli_test.go CI flake resolved. |

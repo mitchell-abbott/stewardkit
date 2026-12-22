@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func assertNestedInterpNoStackOverflow(
@@ -78,25 +81,31 @@ func TestR2AdversarialGroupB_NestedInterpolationsNoStackOverflow(t *testing.T) {
 	})
 
 	t.Run("bats_dollar_group_50k", func(t *testing.T) {
-		assertNestedInterpNoStackOverflow(
-			t,
-			DiscoverBatsTestsSource,
-			strings.Repeat(`$(`, depth),
-			false,
-			"x="+strings.Repeat(`$(`, balancedDepth)+"echo ok"+strings.Repeat(`)`, balancedDepth)+"\n"+`@test "after deep dollar" { true; }`+"\n",
-			"after deep dollar",
-		)
+		// mvdan.cc/sh/v3/syntax bounds AST nesting via maxNesting (10,000 open nodes)
+		// to prevent stack overflow, returning a clean ParseError on 50k unclosed `$(`.
+		unclosed := DiscoverBatsTestsSource(strings.Repeat(`$(`, depth))
+		if unclosed.ParseError == "" {
+			t.Fatalf("expected non-empty ParseError on 50k unclosed $(, got %+v", unclosed)
+		}
+		const batsBalancedDepth = 500
+		balSrc := "x=" + strings.Repeat(`$(`, batsBalancedDepth) + "echo ok" + strings.Repeat(`)`, batsBalancedDepth) + "\n" + `@test "after deep dollar" { true; }` + "\n"
+		balRes := DiscoverBatsTestsSource(balSrc)
+		if balRes.ParseError != "" || len(balRes.LiteralTests) != 1 || balRes.LiteralTests[0] != "after deep dollar" {
+			t.Fatalf("expected [after deep dollar] with no ParseError, got %+v", balRes)
+		}
 	})
 
 	t.Run("bats_dquote_dollar_50k", func(t *testing.T) {
-		assertNestedInterpNoStackOverflow(
-			t,
-			DiscoverBatsTestsSource,
-			strings.Repeat(`"$(`, depth),
-			false,
-			"x="+strings.Repeat(`"$(`, balancedDepth)+"echo ok"+strings.Repeat(`)"`, balancedDepth)+"\n"+`@test "after deep dquote dollar" { true; }`+"\n",
-			"after deep dquote dollar",
-		)
+		unclosed := DiscoverBatsTestsSource(strings.Repeat(`"$(`, depth))
+		if unclosed.ParseError == "" {
+			t.Fatalf("expected non-empty ParseError on 50k unclosed \"$(, got %+v", unclosed)
+		}
+		const batsBalancedDepth = 500
+		balSrc := "x=" + strings.Repeat(`"$(`, batsBalancedDepth) + "echo ok" + strings.Repeat(`)"`, batsBalancedDepth) + "\n" + `@test "after deep dquote dollar" { true; }` + "\n"
+		balRes := DiscoverBatsTestsSource(balSrc)
+		if balRes.ParseError != "" || len(balRes.LiteralTests) != 1 || balRes.LiteralTests[0] != "after deep dquote dollar" {
+			t.Fatalf("expected [after deep dquote dollar] with no ParseError, got %+v", balRes)
+		}
 	})
 
 	t.Run("powershell_dquote_subexpr_50k", func(t *testing.T) {
@@ -488,5 +497,66 @@ func TestR2AdversarialGroupB_OutputBudgetLargeSuiteTitle(t *testing.T) {
 		src := "suite: " + bigSuite + "\ntests:\n" +
 			strings.Repeat("  - it: dup\n", dups)
 		assertBudgetExceeded(t, DiscoverHelmTestsSource(src))
+	})
+
+	t.Run("helm_yaml_alias_bombs_bounded", func(t *testing.T) {
+		budget := testutil.LinearBudget(2 * time.Second)
+
+		// (a) Cubic 3-level duplicate-key alias bomb: &m with 2000 `it:` keys aliased 2000 times
+		// in tests[] must fail closed with ExceededOutputBudgetResult() immediately.
+		var sbA strings.Builder
+		sbA.WriteString("anchors:\n  m: &m\n")
+		for i := 0; i < 2000; i++ {
+			sbA.WriteString("    it: dup\n")
+		}
+		sbA.WriteString("tests:\n")
+		for i := 0; i < 2000; i++ {
+			sbA.WriteString("  - *m\n")
+		}
+		startA := time.Now()
+		assertBudgetExceeded(t, DiscoverHelmTestsSource(sbA.String()))
+		if elapsed := time.Since(startA); elapsed > budget {
+			t.Errorf("helm cubic alias bomb took %v, want <= %v", elapsed, budget)
+		}
+
+		// (b) Quadratic unique-key non-`it` &m x - *m alias CPU bomb: memoized itemTitlesCache
+		// ensures &m's keys are scanned only once.
+		var sbB strings.Builder
+		sbB.WriteString("anchors:\n  m: &m\n")
+		for i := 0; i < 2000; i++ {
+			fmt.Fprintf(&sbB, "    k%d: v%d\n", i, i)
+		}
+		sbB.WriteString("tests:\n")
+		for i := 0; i < 2000; i++ {
+			sbB.WriteString("  - *m\n")
+		}
+		sbB.WriteString("  - it: after memoized aliases\n")
+		startB := time.Now()
+		resB := DiscoverHelmTestsSource(sbB.String())
+		if elapsed := time.Since(startB); elapsed > budget {
+			t.Errorf("helm non-it alias memoization bomb took %v, want <= %v", elapsed, budget)
+		}
+		if resB.ParseError != "" || len(resB.LiteralTests) != 1 || resB.LiteralTests[0] != "after memoized aliases" {
+			t.Errorf("helm non-it alias memoization got %+v, want [after memoized aliases]", resB)
+		}
+
+		// (c) 64 KiB whitespace-only &p x - it: *p alias bomb: memoized scalarCache ensures
+		// the 64 KiB whitespace scalar is trimmed at most once.
+		var sbC strings.Builder
+		sbC.WriteString("anchors:\n  p: &p \"")
+		sbC.WriteString(strings.Repeat(" ", 64*1024))
+		sbC.WriteString("\"\ntests:\n")
+		for i := 0; i < 2000; i++ {
+			sbC.WriteString("  - it: *p\n")
+		}
+		sbC.WriteString("  - it: after whitespace alias\n")
+		startC := time.Now()
+		resC := DiscoverHelmTestsSource(sbC.String())
+		if elapsed := time.Since(startC); elapsed > budget {
+			t.Errorf("helm whitespace alias memoization bomb took %v, want <= %v", elapsed, budget)
+		}
+		if resC.ParseError != "" || len(resC.LiteralTests) != 1 || resC.LiteralTests[0] != "after whitespace alias" {
+			t.Errorf("helm whitespace alias memoization got %+v, want [after whitespace alias]", resC)
+		}
 	})
 }

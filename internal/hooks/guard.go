@@ -5,15 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"math"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
-	"unicode"
 
 	"mvdan.cc/sh/v3/syntax"
 
@@ -32,10 +29,6 @@ const (
 	maxParsedShellCommands    = 256
 	maxASTWalkNodes           = 32768
 	maxShellRecursions        = 64
-	maxBraceExpandedArgs      = 64
-	maxStaticBraceDepth       = 16
-	maxTotalExpandedArgs      = 1024
-	maxTotalExpandedBytes     = 2 << 20
 	maxNestedPayloadBytes     = 2 << 20
 	maxGuardResolvedPaths     = 512
 	maxGuardResolvedPathBytes = 2 << 20
@@ -115,33 +108,23 @@ var (
 	}
 
 	shellWrapperBins = map[string]bool{
-		"command":   true,
-		"builtin":   true,
-		"exec":      true,
-		"env":       true,
-		"sudo":      true,
-		"time":      true,
-		"noglob":    true,
-		"nocorrect": true,
-		"nohup":     true,
-		"nice":      true,
-		"timeout":   true,
-		"-":         true,
+		"command": true,
+		"builtin": true,
+		"exec":    true,
+		"env":     true,
+		"sudo":    true,
 	}
 
-	fishCombinatorBins = map[string]bool{
-		"and": true,
-		"or":  true,
-		"not": true,
+	posixSubshellBins = map[string]bool{
+		"sh":   true,
+		"bash": true,
+		"zsh":  true,
+		"dash": true,
+		"ksh":  true,
+		"ash":  true,
 	}
 
-	subshellExecBins = map[string]bool{
-		"sh":         true,
-		"bash":       true,
-		"zsh":        true,
-		"dash":       true,
-		"ksh":        true,
-		"ash":        true,
+	nonBashSubshellBins = map[string]bool{
 		"fish":       true,
 		"pwsh":       true,
 		"powershell": true,
@@ -192,88 +175,6 @@ var (
 		"am":          true,
 		"rebase":      true,
 		"pull":        true,
-	}
-
-	gitPullFlagsWithArg = map[string]bool{
-		"-s":                true,
-		"--strategy":        true,
-		"-X":                true,
-		"--strategy-option": true,
-		"-o":                true,
-		"--server-option":   true,
-		"-j":                true,
-		"--jobs":            true,
-		"--depth":           true,
-		"--shallow-since":   true,
-		"--shallow-exclude": true,
-		"--negotiation-tip": true,
-		"--upload-pack":     true,
-		"--cleanup":         true,
-	}
-
-	gitCommitFlagsWithArg = map[string]bool{
-		"-m":                   true,
-		"--message":            true,
-		"-F":                   true,
-		"--file":               true,
-		"-c":                   true,
-		"--reedit-message":     true,
-		"-C":                   true,
-		"--reuse-message":      true,
-		"--fixup":              true,
-		"--squash":             true,
-		"-t":                   true,
-		"--template":           true,
-		"--author":             true,
-		"--date":               true,
-		"--cleanup":            true,
-		"--trailer":            true,
-		"--pathspec-from-file": true,
-	}
-
-	gitMergeFlagsWithArg = map[string]bool{
-		"-m":                true,
-		"-F":                true,
-		"--file":            true,
-		"-s":                true,
-		"--strategy":        true,
-		"-X":                true,
-		"--strategy-option": true,
-		"--into-name":       true,
-		"--cleanup":         true,
-	}
-
-	gitCherryPickFlagsWithArg = map[string]bool{
-		"-m":                true,
-		"--mainline":        true,
-		"--strategy":        true,
-		"-X":                true,
-		"--strategy-option": true,
-		"--cleanup":         true,
-	}
-
-	gitAmFlagsWithArg = map[string]bool{
-		"-p":             true,
-		"-C":             true,
-		"--directory":    true,
-		"--exclude":      true,
-		"--include":      true,
-		"--whitespace":   true,
-		"--patch-format": true,
-		"--quoted-cr":    true,
-	}
-
-	gitRebaseFlagsWithArg = map[string]bool{
-		"--onto":            true,
-		"-s":                true,
-		"--strategy":        true,
-		"-X":                true,
-		"--strategy-option": true,
-		"-x":                true,
-		"--exec":            true,
-		"--whitespace":      true,
-		"-C":                true,
-		"--empty":           true,
 	}
 
 	ghPRMutatingSubcommands = map[string]bool{
@@ -1053,52 +954,12 @@ func isAllASCIIDigits(s string) bool {
 	return true
 }
 
-func parseHexDigit(b byte) (uint32, bool) {
-	switch {
-	case b >= '0' && b <= '9':
-		return uint32(b - '0'), true
-	case b >= 'a' && b <= 'f':
-		return uint32(b-'a') + 10, true
-	case b >= 'A' && b <= 'F':
-		return uint32(b-'A') + 10, true
-	default:
-		return 0, false
-	}
-}
-
-func scanAnsiCHex(s string, start, maxDigits int) (val uint32, count int) {
-	for count < maxDigits && start+count < len(s) {
-		d, ok := parseHexDigit(s[start+count])
-		if !ok {
-			break
-		}
-		val = (val << 4) | d
-		count++
-	}
-	return val, count
-}
-
-func scanAnsiCOctal(s string, start int) (val byte, count int) {
-	var acc uint32
-	for count < 3 && start+count < len(s) {
-		c := s[start+count]
-		if c < '0' || c > '7' {
-			break
-		}
-		acc = (acc << 3) | uint32(c-'0')
-		count++
-	}
-	return byte(acc & 0xff), count
-}
-
-func decodeAnsiCSimpleEscape(ch byte) (byte, bool) {
+func decodeSimpleAnsiCEscape(ch byte) (byte, bool) {
 	switch ch {
 	case 'a':
 		return '\a', true
 	case 'b':
 		return '\b', true
-	case 'e', 'E':
-		return 0x1b, true
 	case 'f':
 		return '\f', true
 	case 'n':
@@ -1116,71 +977,39 @@ func decodeAnsiCSimpleEscape(ch byte) (byte, bool) {
 	}
 }
 
-func decodeAnsiCControl(s string, i int, b *strings.Builder) (int, bool) {
-	if i+1 >= len(s) {
-		return i, false
-	}
-	next := s[i+1]
-	if next == '\\' && i+2 < len(s) && s[i+2] == '\\' {
-		b.WriteByte('\\' & 0x1f)
-		return i + 2, true
-	}
-	if next == '?' {
-		b.WriteByte(0x7f)
-	} else {
-		b.WriteByte(next & 0x1f)
-	}
-	return i + 1, true
+func isUnsafeAnsiCEscape(ch byte) bool {
+	return ch == 'x' || ch == 'u' || ch == 'U' || ch == 'c' || (ch >= '0' && ch <= '7')
 }
 
-func decodeAnsiCHexOrUnicode(s string, i int, b *strings.Builder) (int, bool) {
-	ch := s[i]
-	if ch == 'x' {
-		val, count := scanAnsiCHex(s, i+1, 2)
-		if count == 0 {
-			return i, false
+func decodeAnsiCSimple(s string, st *shellParseState) string {
+	if strings.ContainsRune(s, 0) {
+		st.markTruncated("ANSI-C NUL escape cannot be safely validated statically")
+		return ""
+	}
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
 		}
-		b.WriteByte(byte(val))
-		return i + count, true
-	}
-	maxDigits := 4
-	if ch == 'U' {
-		maxDigits = 8
-	}
-	val, count := scanAnsiCHex(s, i+1, maxDigits)
-	if count == 0 {
-		return i, false
-	}
-	if val <= unicode.MaxRune {
-		b.WriteRune(rune(val))
-	}
-	return i + count, true
-}
-
-func decodeAnsiCEscape(s string, i int, b *strings.Builder) int {
-	ch := s[i]
-	if simple, ok := decodeAnsiCSimpleEscape(ch); ok {
-		b.WriteByte(simple)
-		return i
-	}
-	if ch >= '0' && ch <= '7' {
-		val, count := scanAnsiCOctal(s, i)
-		b.WriteByte(val)
-		return i + count - 1
-	}
-	if ch == 'x' || ch == 'u' || ch == 'U' {
-		if nextI, ok := decodeAnsiCHexOrUnicode(s, i, b); ok {
-			return nextI
+		i++
+		ch := s[i]
+		if simple, ok := decodeSimpleAnsiCEscape(ch); ok {
+			b.WriteByte(simple)
+			continue
 		}
-	}
-	if ch == 'c' {
-		if nextI, ok := decodeAnsiCControl(s, i, b); ok {
-			return nextI
+		if isUnsafeAnsiCEscape(ch) {
+			st.markTruncated("ANSI-C hex/octal/unicode/control escape in $'...' cannot be safely validated statically")
+			return ""
 		}
+		b.WriteByte('\\')
+		b.WriteByte(ch)
 	}
-	b.WriteByte('\\')
-	b.WriteByte(ch)
-	return i
+	return b.String()
 }
 
 func transformBackslashEscapes(s string, onEscape func(s string, i int, b *strings.Builder) int) string {
@@ -1197,16 +1026,6 @@ func transformBackslashEscapes(s string, onEscape func(s string, i int, b *strin
 		b.WriteByte(s[i])
 	}
 	return b.String()
-}
-
-// decodeAnsiCEscapes decodes Bash ANSI-C $'...' escape sequences in O(N) time,
-// truncating at the first decoded NUL byte to match Bash ansicstr() semantics.
-func decodeAnsiCEscapes(s string) string {
-	decoded := transformBackslashEscapes(s, decodeAnsiCEscape)
-	if nul := strings.IndexByte(decoded, 0); nul >= 0 {
-		return decoded[:nul]
-	}
-	return decoded
 }
 
 func unescapeUnquotedLit(s string) string {
@@ -1241,16 +1060,19 @@ func unescapeDblQuotedLit(s string) string {
 	})
 }
 
-func writeStaticDblQuoted(dq *syntax.DblQuoted, b *strings.Builder) {
+func writeStaticDblQuoted(dq *syntax.DblQuoted, b *strings.Builder, st *shellParseState) {
 	for _, part := range dq.Parts {
+		if st.truncated {
+			return
+		}
 		switch p := part.(type) {
 		case *syntax.Lit:
 			b.WriteString(unescapeDblQuotedLit(p.Value))
 		case *syntax.DblQuoted:
-			writeStaticDblQuoted(p, b)
+			writeStaticDblQuoted(p, b, st)
 		case *syntax.SglQuoted:
 			if p.Dollar {
-				b.WriteString(decodeAnsiCEscapes(p.Value))
+				b.WriteString(decodeAnsiCSimple(p.Value, st))
 			} else {
 				b.WriteString(p.Value)
 			}
@@ -1258,515 +1080,42 @@ func writeStaticDblQuoted(dq *syntax.DblQuoted, b *strings.Builder) {
 	}
 }
 
-func writeStaticWordPart(part syntax.WordPart, b *strings.Builder) bool {
+func writeStaticWordPart(part syntax.WordPart, b *strings.Builder, st *shellParseState) {
 	switch p := part.(type) {
 	case *syntax.Lit:
 		b.WriteString(unescapeUnquotedLit(p.Value))
-		return false
 	case *syntax.SglQuoted:
 		if p.Dollar {
-			b.WriteString(decodeAnsiCEscapes(p.Value))
+			b.WriteString(decodeAnsiCSimple(p.Value, st))
 		} else {
 			b.WriteString(p.Value)
 		}
-		return true
 	case *syntax.DblQuoted:
-		writeStaticDblQuoted(p, b)
-		return true
+		writeStaticDblQuoted(p, b, st)
 	case *syntax.ExtGlob:
 		b.WriteString(p.Op.String())
 		if p.Pattern != nil {
 			b.WriteString(p.Pattern.Value)
 		}
 		b.WriteByte(')')
-		return false
-	default:
-		return false
 	}
 }
 
-// evalStaticWord resolves static literal, single-quoted, ANSI-C $'...',
+// evalStaticWord resolves static literal, single-quoted, simple ANSI-C $'...',
 // double-quoted ("..." and $"..."), and extglob word parts without executing
 // runtime expansions (whose nested commands are visited by syntax.Walk).
-func evalStaticWord(w *syntax.Word) string {
+func evalStaticWord(w *syntax.Word, st *shellParseState) string {
 	if w == nil || len(w.Parts) == 0 {
 		return ""
 	}
 	var b strings.Builder
 	for _, part := range w.Parts {
-		writeStaticWordPart(part, &b)
+		if st.truncated {
+			return ""
+		}
+		writeStaticWordPart(part, &b, st)
 	}
 	return b.String()
-}
-
-type braceInspectState struct {
-	depth              int
-	totalOpen          int
-	totalCommas        int
-	totalDots          int
-	closedOpen         int
-	closedCommas       int
-	hasUnmatchedClosed bool
-	hasExpansion       bool
-	tooDeep            bool
-	commas             [maxStaticBraceDepth + 1]int
-	hasDots            [maxStaticBraceDepth + 1]bool
-}
-
-func (bs *braceInspectState) openBrace() {
-	bs.totalOpen++
-	bs.depth++
-	if bs.depth <= maxStaticBraceDepth {
-		bs.commas[bs.depth] = 0
-		bs.hasDots[bs.depth] = false
-	}
-}
-
-func (bs *braceInspectState) inTrackedBrace() bool {
-	return bs.depth <= maxStaticBraceDepth && (bs.depth > 0 || bs.hasUnmatchedClosed)
-}
-
-func (bs *braceInspectState) recordClosedSlot(slot int) bool {
-	if bs.commas[slot] == 0 && !bs.hasDots[slot] {
-		return false
-	}
-	bs.hasExpansion = true
-	bs.closedOpen++
-	bs.closedCommas += bs.commas[slot]
-	bs.commas[slot] = 0
-	bs.hasDots[slot] = false
-	if bs.closedOpen > maxBraceExpandedArgs || bs.closedCommas > maxBraceExpandedArgs {
-		bs.tooDeep = true
-	}
-	return true
-}
-
-func (bs *braceInspectState) closeBrace() {
-	if bs.depth == 0 {
-		if bs.hasUnmatchedClosed && bs.recordClosedSlot(0) {
-			bs.hasUnmatchedClosed = false
-		}
-		return
-	}
-	d := bs.depth
-	bs.depth--
-	if d > maxStaticBraceDepth {
-		bs.tooDeep = true
-		return
-	}
-	if !bs.recordClosedSlot(d) && bs.depth == 0 {
-		bs.hasUnmatchedClosed = true
-	}
-}
-
-func (bs *braceInspectState) scanBraceSep(s string, i int) int {
-	if s[i] == ',' {
-		bs.totalCommas++
-		if bs.inTrackedBrace() {
-			bs.commas[bs.depth]++
-		}
-		return i
-	}
-	if bs.inTrackedBrace() && i+1 < len(s) && s[i+1] == '.' {
-		bs.totalDots++
-		bs.hasDots[bs.depth] = true
-		return i + 1
-	}
-	return i
-}
-
-func (bs *braceInspectState) scanLit(s string) {
-	for i := 0; i < len(s) && !bs.tooDeep; i++ {
-		switch s[i] {
-		case '\\':
-			i++
-		case '{':
-			bs.openBrace()
-		case '}':
-			bs.closeBrace()
-		case ',', '.':
-			i = bs.scanBraceSep(s, i)
-		}
-	}
-}
-
-func inspectStaticBraces(w *syntax.Word) (hasBrace, tooDeep bool) {
-	if w == nil {
-		return false, false
-	}
-	var bs braceInspectState
-	for _, part := range w.Parts {
-		lit, ok := part.(*syntax.Lit)
-		if !ok {
-			continue
-		}
-		bs.scanLit(lit.Value)
-		if bs.tooDeep {
-			return true, true
-		}
-	}
-	if !bs.hasExpansion {
-		return false, false
-	}
-	return true, bs.totalCommas > maxBraceExpandedArgs || bs.totalOpen > maxBraceExpandedArgs || bs.totalDots > maxBraceExpandedArgs
-}
-
-type expandedWord struct {
-	val    string
-	quoted bool
-}
-
-type seqBraceBounds struct {
-	from         int64
-	to           int64
-	step         uint64
-	upward       bool
-	isChar       bool
-	width        int
-	maxElemBytes int
-}
-
-func isSingleASCIILetter(s string) bool {
-	return len(s) == 1 && isASCIIAlphaByte(s[0])
-}
-
-func hasSeqLeadingZero(s string) bool {
-	if len(s) > 0 && (s[0] == '-' || s[0] == '+') {
-		s = s[1:]
-	}
-	return len(s) > 1 && s[0] == '0'
-}
-
-func parseSequenceStep(elems []*syntax.Word) (uint64, bool) {
-	if len(elems) == 2 {
-		return 1, true
-	}
-	n, err := strconv.ParseInt(evalStaticWord(elems[2]), 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	if n == 0 {
-		return 1, true
-	}
-	if n < 0 {
-		return -uint64(n), true
-	}
-	return uint64(n), true
-}
-
-func parseSequenceBraceBounds(be *syntax.BraceExp) (seqBraceBounds, bool) {
-	if len(be.Elems) < 2 || len(be.Elems) > 3 {
-		return seqBraceBounds{}, false
-	}
-	step, ok := parseSequenceStep(be.Elems)
-	if !ok {
-		return seqBraceBounds{}, false
-	}
-	fromLit := evalStaticWord(be.Elems[0])
-	toLit := evalStaticWord(be.Elems[1])
-	from, err1 := strconv.ParseInt(fromLit, 10, 64)
-	to, err2 := strconv.ParseInt(toLit, 10, 64)
-	if err1 == nil && err2 == nil {
-		maxLen := max(len(fromLit), len(toLit))
-		width := 0
-		if hasSeqLeadingZero(fromLit) || hasSeqLeadingZero(toLit) {
-			width = maxLen
-		}
-		return seqBraceBounds{
-			from:         from,
-			to:           to,
-			step:         step,
-			upward:       from <= to,
-			width:        width,
-			maxElemBytes: maxLen,
-		}, true
-	}
-	if isSingleASCIILetter(fromLit) && isSingleASCIILetter(toLit) {
-		cf, ct := int64(fromLit[0]), int64(toLit[0])
-		return seqBraceBounds{
-			from:         cf,
-			to:           ct,
-			step:         step,
-			upward:       cf <= ct,
-			isChar:       true,
-			maxElemBytes: 1,
-		}, true
-	}
-	return seqBraceBounds{}, false
-}
-
-func debitBytes(remBytes *int, n int) bool {
-	if n < 0 || n > *remBytes {
-		return false
-	}
-	*remBytes -= n
-	return true
-}
-
-func formatSequenceLiteral(be *syntax.BraceExp, remBytes *int) ([]expandedWord, bool) {
-	if !debitBytes(remBytes, 2) {
-		return nil, true
-	}
-	var b strings.Builder
-	b.WriteByte('{')
-	for i, elem := range be.Elems {
-		if i > 0 {
-			if !debitBytes(remBytes, 2) {
-				return nil, true
-			}
-			b.WriteString("..")
-		}
-		s := evalStaticWord(elem)
-		if !debitBytes(remBytes, len(s)) {
-			return nil, true
-		}
-		b.WriteString(s)
-	}
-	b.WriteByte('}')
-	return []expandedWord{{val: b.String()}}, false
-}
-
-func formatSequenceValue(cur int64, b seqBraceBounds) string {
-	if b.isChar && cur >= 0 && cur <= math.MaxUint8 {
-		return string(byte(cur))
-	}
-	if b.width > 0 {
-		return fmt.Sprintf("%0*d", b.width, cur)
-	}
-	return strconv.FormatInt(cur, 10)
-}
-
-func expandStaticSequenceBrace(be *syntax.BraceExp, limit int, remBytes *int) ([]expandedWord, bool) {
-	if limit <= 0 || *remBytes < 0 {
-		return nil, true
-	}
-	b, ok := parseSequenceBraceBounds(be)
-	if !ok {
-		return formatSequenceLiteral(be, remBytes)
-	}
-	var diff uint64
-	if b.upward {
-		diff = uint64(b.to) - uint64(b.from)
-	} else {
-		diff = uint64(b.from) - uint64(b.to)
-	}
-	if diff/b.step >= uint64(limit) {
-		return nil, true
-	}
-	count := int(diff/b.step) + 1
-	if b.maxElemBytes > 0 && count > *remBytes/b.maxElemBytes {
-		return nil, true
-	}
-	*remBytes -= count * b.maxElemBytes
-	out := make([]expandedWord, 0, count)
-	cur := b.from
-	for i := 0; i < count; i++ {
-		out = append(out, expandedWord{val: formatSequenceValue(cur, b)})
-		if i+1 == count {
-			break
-		}
-		if b.upward {
-			cur = int64(uint64(cur) + b.step)
-		} else {
-			cur = int64(uint64(cur) - b.step)
-		}
-	}
-	return out, false
-}
-
-func sumExpandedBytes(words []expandedWord) int {
-	total := 0
-	for _, w := range words {
-		total += len(w.val)
-	}
-	return total
-}
-
-func debitExpandedSuffix(acc []expandedWord, extraPerElem int, remBytes *int) bool {
-	if *remBytes < 0 {
-		return false
-	}
-	if len(acc) == 0 {
-		return true
-	}
-	if extraPerElem > 0 && len(acc) > *remBytes/extraPerElem {
-		return false
-	}
-	total := len(acc) * extraPerElem
-	for _, ew := range acc {
-		if len(ew.val) > *remBytes-total {
-			return false
-		}
-		total += len(ew.val)
-	}
-	*remBytes -= total
-	return true
-}
-
-func debitCartesianBytes(prefixes, suffixes []expandedWord, remBytes *int) bool {
-	if *remBytes < 0 {
-		return false
-	}
-	preBytes := sumExpandedBytes(prefixes)
-	sufBytes := sumExpandedBytes(suffixes)
-	if preBytes > 0 && len(suffixes) > *remBytes/preBytes {
-		return false
-	}
-	left := preBytes * len(suffixes)
-	if sufBytes > 0 && len(prefixes) > (*remBytes-left)/sufBytes {
-		return false
-	}
-	*remBytes -= left + sufBytes*len(prefixes)
-	return true
-}
-
-func cartesianAppend(prefixes, suffixes []expandedWord, limit int, remBytes *int) ([]expandedWord, bool) {
-	if len(suffixes) == 0 {
-		return prefixes, false
-	}
-	if len(prefixes) > limit/len(suffixes) {
-		return nil, true
-	}
-	if !debitCartesianBytes(prefixes, suffixes, remBytes) {
-		return nil, true
-	}
-	out := make([]expandedWord, 0, len(prefixes)*len(suffixes))
-	for _, pre := range prefixes {
-		for _, suf := range suffixes {
-			out = append(out, expandedWord{
-				val:    pre.val + suf.val,
-				quoted: pre.quoted || suf.quoted,
-			})
-		}
-	}
-	return out, false
-}
-
-func expandStaticBraceElems(elems []*syntax.Word, limit int, remBytes *int) ([]expandedWord, bool) {
-	if len(elems) > limit {
-		return nil, true
-	}
-	out := make([]expandedWord, 0, len(elems))
-	for _, elem := range elems {
-		var parts []syntax.WordPart
-		if elem != nil {
-			parts = elem.Parts
-		}
-		expanded, exceeded := expandStaticWordParts(parts, limit-len(out), remBytes)
-		if exceeded {
-			return nil, true
-		}
-		out = append(out, expanded...)
-		if len(out) > limit {
-			return nil, true
-		}
-	}
-	return out, false
-}
-
-func flushPendingSuffix(acc []expandedWord, pending *strings.Builder, pendingQuoted bool, remBytes *int) ([]expandedWord, bool) {
-	if pending.Len() == 0 && !pendingQuoted {
-		return acc, false
-	}
-	suf := pending.String()
-	pending.Reset()
-	if len(suf) > 0 && !debitExpandedSuffix(acc, len(suf), remBytes) {
-		return nil, true
-	}
-	for i := range acc {
-		if len(suf) > 0 {
-			acc[i].val += suf
-		}
-		if pendingQuoted {
-			acc[i].quoted = true
-		}
-	}
-	return acc, false
-}
-
-func expandStaticBracePart(acc []expandedWord, be *syntax.BraceExp, limit int, remBytes *int) ([]expandedWord, bool) {
-	elemLimit := limit / len(acc)
-	var alts []expandedWord
-	var exceeded bool
-	if be.Sequence {
-		alts, exceeded = expandStaticSequenceBrace(be, elemLimit, remBytes)
-	} else {
-		alts, exceeded = expandStaticBraceElems(be.Elems, elemLimit, remBytes)
-	}
-	if exceeded {
-		return nil, true
-	}
-	return cartesianAppend(acc, alts, limit, remBytes)
-}
-
-func expandStaticWordParts(parts []syntax.WordPart, limit int, remBytes *int) ([]expandedWord, bool) {
-	if limit <= 0 || *remBytes < 0 {
-		return nil, true
-	}
-	acc := []expandedWord{{}}
-	var pending strings.Builder
-	pendingQuoted := false
-	for _, part := range parts {
-		be, ok := part.(*syntax.BraceExp)
-		if !ok {
-			if writeStaticWordPart(part, &pending) {
-				pendingQuoted = true
-			}
-			if pending.Len() > *remBytes {
-				return nil, true
-			}
-			continue
-		}
-		var exceeded bool
-		acc, exceeded = flushPendingSuffix(acc, &pending, pendingQuoted, remBytes)
-		pendingQuoted = false
-		if exceeded {
-			return nil, true
-		}
-		acc, exceeded = expandStaticBracePart(acc, be, limit, remBytes)
-		if exceeded {
-			return nil, true
-		}
-	}
-	return flushPendingSuffix(acc, &pending, pendingQuoted, remBytes)
-}
-
-func appendExpandedWordValues(dst []string, words []expandedWord, elideEmpty bool) []string {
-	for _, ew := range words {
-		if elideEmpty && ew.val == "" && !ew.quoted {
-			continue
-		}
-		dst = append(dst, ew.val)
-	}
-	return dst
-}
-
-func appendExpandedStaticWord(dst []string, w *syntax.Word, st *shellParseState, elideEmpty bool) []string {
-	hasBrace, tooDeep := inspectStaticBraces(w)
-	if tooDeep {
-		st.markTruncated("static brace expansion limit exceeded")
-		return dst
-	}
-	if !hasBrace || !syntax.SplitBraces(w) {
-		return append(dst, evalStaticWord(w))
-	}
-	wordLimit := min(maxBraceExpandedArgs, maxTotalExpandedArgs-st.expandedArgs)
-	workRem := maxTotalExpandedBytes - st.expandedBytes
-	if wordLimit <= 0 || workRem < 0 {
-		st.markTruncated("static brace expansion limit exceeded")
-		return dst
-	}
-	startRem := workRem
-	expanded, exceeded := expandStaticWordParts(w.Parts, wordLimit, &workRem)
-	if exceeded {
-		st.markTruncated("static brace expansion limit exceeded")
-		return dst
-	}
-	spent := startRem - workRem
-	if !st.chargeExpandedWords(len(expanded), spent) {
-		return dst
-	}
-	return appendExpandedWordValues(dst, expanded, elideEmpty)
 }
 
 func chargeWordNodes(w *syntax.Word, st *shellParseState) bool {
@@ -1784,46 +1133,8 @@ func chargeWordNodes(w *syntax.Word, st *shellParseState) bool {
 	return true
 }
 
-func appendPrefixedAssignValues(dst []string, prefix string, vals []string, st *shellParseState) []string {
-	if st.truncated || len(vals) == 0 {
-		return dst
-	}
-	if len(prefix) > 0 && len(vals) > (maxTotalExpandedBytes-st.expandedBytes)/len(prefix) {
-		st.markTruncated("shell assignment expansion byte limit exceeded")
-		return dst
-	}
-	for _, v := range vals {
-		if !st.chargeExpandedBytes(len(prefix)) || !st.chargeExpandedBytes(len(v)) {
-			return dst
-		}
-		dst = append(dst, prefix+v)
-	}
-	return dst
-}
-
-func appendScalarAssignValues(dst []string, prefix string, val *syntax.Word, st *shellParseState, expandScalar bool) []string {
-	if !chargeWordNodes(val, st) {
-		return dst
-	}
-	if !expandScalar {
-		v := evalStaticWord(val)
-		if !st.chargeExpandedBytes(len(prefix)) || !st.chargeExpandedBytes(len(v)) {
-			return dst
-		}
-		return append(dst, prefix+v)
-	}
-	if val == nil {
-		if !st.chargeExpandedBytes(len(prefix)) {
-			return dst
-		}
-		return append(dst, prefix)
-	}
-	vals := appendExpandedStaticWord(nil, val, st, false)
-	return appendPrefixedAssignValues(dst, prefix, vals, st)
-}
-
-func appendArrayAssignValues(dst []string, prefix string, arr *syntax.ArrayExpr, st *shellParseState) []string {
-	for _, elem := range arr.Elems {
+func appendArrayAssignElems(dst []string, prefix string, elems []*syntax.ArrayElem, st *shellParseState) []string {
+	for _, elem := range elems {
 		if !st.chargeEvalNodes(1) {
 			break
 		}
@@ -1833,16 +1144,16 @@ func appendArrayAssignValues(dst []string, prefix string, arr *syntax.ArrayExpr,
 		if !chargeWordNodes(elem.Value, st) {
 			break
 		}
-		vals := appendExpandedStaticWord(nil, elem.Value, st, true)
-		dst = appendPrefixedAssignValues(dst, prefix, vals, st)
-		if st.truncated {
+		v := evalStaticWord(elem.Value, st)
+		if !st.chargeNestedPayload(len(prefix) + len(v)) {
 			break
 		}
+		dst = append(dst, prefix+v)
 	}
 	return dst
 }
 
-func appendAssignValues(dst []string, a *syntax.Assign, st *shellParseState, expandScalar bool) []string {
+func appendAssignValues(dst []string, a *syntax.Assign, st *shellParseState) []string {
 	if a == nil || a.Name == nil || !st.chargeEvalNodes(1) {
 		return dst
 	}
@@ -1851,10 +1162,17 @@ func appendAssignValues(dst []string, a *syntax.Assign, st *shellParseState, exp
 		op = "+="
 	}
 	prefix := a.Name.Value + op
-	if a.Array == nil {
-		return appendScalarAssignValues(dst, prefix, a.Value, st, expandScalar)
+	if a.Array != nil {
+		return appendArrayAssignElems(dst, prefix, a.Array.Elems, st)
 	}
-	return appendArrayAssignValues(dst, prefix, a.Array, st)
+	if !chargeWordNodes(a.Value, st) {
+		return dst
+	}
+	v := evalStaticWord(a.Value, st)
+	if !st.chargeNestedPayload(len(prefix) + len(v)) {
+		return dst
+	}
+	return append(dst, prefix+v)
 }
 
 func extractAssignEnvVars(assigns []*syntax.Assign, st *shellParseState) []string {
@@ -1863,7 +1181,7 @@ func extractAssignEnvVars(assigns []*syntax.Assign, st *shellParseState) []strin
 		if st.truncated {
 			break
 		}
-		out = appendAssignValues(out, a, st, false)
+		out = appendAssignValues(out, a, st)
 	}
 	return out
 }
@@ -1876,7 +1194,7 @@ func appendDeclClauseArg(dst []string, a *syntax.Assign, st *shellParseState) []
 		if !st.chargeEvalNodes(1) || !chargeWordNodes(a.Value, st) {
 			return dst
 		}
-		return appendExpandedStaticWord(dst, a.Value, st, true)
+		return append(dst, evalStaticWord(a.Value, st))
 	}
 	if a.Naked {
 		if !st.chargeEvalNodes(1) {
@@ -1884,7 +1202,7 @@ func appendDeclClauseArg(dst []string, a *syntax.Assign, st *shellParseState) []
 		}
 		return append(dst, a.Name.Value)
 	}
-	return appendAssignValues(dst, a, st, true)
+	return appendAssignValues(dst, a, st)
 }
 
 func extractDeclClauseArgs(args []*syntax.Assign, st *shellParseState) []string {
@@ -1983,8 +1301,6 @@ type shellParseState struct {
 	recursions         int
 	astNodes           int
 	evalNodes          int
-	expandedArgs       int
-	expandedBytes      int
 	nestedPayloadBytes int
 	posixTestCmd       bool
 	hasChdir           bool
@@ -2059,27 +1375,6 @@ func (st *shellParseState) chargeEvalNodes(n int) bool {
 	return st.chargeBudget(&st.evalNodes, n, maxASTWalkNodes, "shell AST node limit exceeded")
 }
 
-func (st *shellParseState) chargeExpandedBytes(n int) bool {
-	return st.chargeBudget(&st.expandedBytes, n, maxTotalExpandedBytes, "static brace expansion byte limit exceeded")
-}
-
-func (st *shellParseState) chargeExpandedWords(count, bytes int) bool {
-	if st.truncated {
-		return false
-	}
-	if count > maxTotalExpandedArgs-st.expandedArgs {
-		st.markTruncated("static brace expansion limit exceeded")
-		return false
-	}
-	if bytes > maxTotalExpandedBytes-st.expandedBytes {
-		st.markTruncated("static brace expansion byte limit exceeded")
-		return false
-	}
-	st.expandedArgs += count
-	st.expandedBytes += bytes
-	return true
-}
-
 func (st *shellParseState) chargeNestedPayload(n int) bool {
 	return st.chargeBudget(&st.nestedPayloadBytes, n, maxNestedPayloadBytes, "nested shell payload byte limit exceeded")
 }
@@ -2115,69 +1410,35 @@ func (st *shellParseState) appendCmd(pc parsedShellCmd) {
 	st.out = append(st.out, pc)
 }
 
-type shellDialect uint8
-
-const (
-	shellDialectPOSIX shellDialect = iota
-	shellDialectZsh
-	shellDialectCmd
-	shellDialectPwsh
-	shellDialectFish
-)
-
-type nestedPayload struct {
-	cmd              string
-	dialect          shellDialect
-	failClosedReason string
-}
-
-func dialectFailClosedReason(dialect shellDialect, cmd string) string {
-	switch dialect {
-	case shellDialectCmd:
-		if strings.ContainsAny(cmd, "'^") || strings.Contains(cmd, `\"`) {
-			return "cmd.exe quote or escape syntax cannot be safely validated"
-		}
-	case shellDialectPwsh:
-		if strings.ContainsRune(cmd, '`') || strings.Contains(cmd, `\"`) {
-			return "PowerShell escape syntax cannot be safely validated"
-		}
-	case shellDialectFish:
-		if strings.Contains(cmd, `\'`) || strings.Contains(cmd, `\\`) {
-			return "fish backslash-quote syntax cannot be safely validated"
-		}
-	}
-	return ""
-}
-
-func extractNestedCommandPayloads(bin string, args []string, dialect shellDialect, st *shellParseState) []nestedPayload {
+func extractNestedCommandPayloads(bin string, args []string, st *shellParseState) []string {
 	if bin == "eval" {
 		evalArgs := args
 		if len(evalArgs) > 0 && evalArgs[0] == "--" {
 			evalArgs = evalArgs[1:]
 		}
 		if payload, ok := joinNestedPayload(evalArgs, st); ok {
-			return []nestedPayload{{cmd: payload, dialect: dialect}}
+			return []string{payload}
 		}
 		return nil
 	}
-	if subshellExecBins[bin] {
-		return extractSubshellPayloads(bin, args, st)
+	if nonBashSubshellBins[bin] {
+		if hasNonBashInlineCommandFlag(bin, args) {
+			st.markTruncated(fmt.Sprintf("non-Bash subshell %s inline command cannot be safely validated statically", bin))
+		}
+		return nil
+	}
+	if posixSubshellBins[bin] {
+		if payload, ok := extractPOSIXSubshellPayload(args); ok {
+			return []string{payload}
+		}
 	}
 	return nil
 }
 
-func parseNestedPayloads(payloads []nestedPayload, depth int, st *shellParseState) {
-	for _, p := range payloads {
-		extractShellCommands(p.cmd, depth+1, p.dialect, st)
+func parseNestedPayloads(payloads []string, depth int, st *shellParseState) {
+	for _, cmd := range payloads {
+		extractShellCommands(cmd, depth+1, st)
 		if st.truncated {
-			return
-		}
-		reason := p.failClosedReason
-		if reason == "" {
-			reason = dialectFailClosedReason(p.dialect, p.cmd)
-		}
-		if reason != "" {
-			st.markTruncated(reason)
 			return
 		}
 	}
@@ -2206,11 +1467,11 @@ func recordShellBuiltinSideEffects(bin string, args []string, st *shellParseStat
 	}
 }
 
-func emitCallTokens(vals, prefixEnv []string, depth int, dialect shellDialect, st *shellParseState) {
+func emitCallTokens(vals, prefixEnv []string, depth int, st *shellParseState) {
 	if st.truncated {
 		return
 	}
-	bin, args, unwrappedEnv := unwrapCommandTokens(vals, dialect, st)
+	bin, args, unwrappedEnv := unwrapCommandTokens(vals, st)
 	if st.truncated {
 		return
 	}
@@ -2226,11 +1487,11 @@ func emitCallTokens(vals, prefixEnv []string, depth int, dialect shellDialect, s
 		return
 	}
 	recordShellBuiltinSideEffects(bin, args, st)
-	if payloads := extractNestedCommandPayloads(bin, args, dialect, st); len(payloads) > 0 {
+	if payloads := extractNestedCommandPayloads(bin, args, st); len(payloads) > 0 {
 		parseNestedPayloads(payloads, depth, st)
 	}
 	if bin == "stewardkit" {
-		unwrapStewardkitTestCmds(args, depth, dialect, st)
+		unwrapStewardkitTestCmds(args, depth, st)
 	}
 	if st.truncated || !isGuardRelevantCmd(bin, envVars, args) {
 		return
@@ -2238,7 +1499,7 @@ func emitCallTokens(vals, prefixEnv []string, depth int, dialect shellDialect, s
 	st.appendCmd(buildParsedShellCmd(bin, envVars, args))
 }
 
-func walkCallExpr(n *syntax.CallExpr, depth int, dialect shellDialect, st *shellParseState) {
+func walkCallExpr(n *syntax.CallExpr, depth int, st *shellParseState) {
 	assigns := extractAssignEnvVars(n.Assigns, st)
 	if st.truncated {
 		return
@@ -2252,12 +1513,12 @@ func walkCallExpr(n *syntax.CallExpr, depth int, dialect shellDialect, st *shell
 		if !chargeWordNodes(arg, st) {
 			return
 		}
-		vals = appendExpandedStaticWord(vals, arg, st, true)
+		vals = append(vals, evalStaticWord(arg, st))
 		if st.truncated {
 			return
 		}
 	}
-	emitCallTokens(vals, assigns, depth, dialect, st)
+	emitCallTokens(vals, assigns, depth, st)
 }
 
 func walkDeclClause(n *syntax.DeclClause, st *shellParseState) {
@@ -2290,17 +1551,15 @@ func recordForWordIterPathEnv(wi *syntax.WordIter, st *shellParseState) {
 		if st.truncated || !chargeWordNodes(item, st) {
 			return
 		}
-		vals := appendExpandedStaticWord(nil, item, st, true)
-		for _, v := range vals {
-			if st.truncated {
-				return
-			}
-			st.recordObservedPathEnvKey(upper, v)
+		v := evalStaticWord(item, st)
+		if st.truncated {
+			return
 		}
+		st.recordObservedPathEnvKey(upper, v)
 	}
 }
 
-func walkShellAST(file *syntax.File, depth int, dialect shellDialect, st *shellParseState) {
+func walkShellAST(file *syntax.File, depth int, st *shellParseState) {
 	syntax.Walk(file, func(node syntax.Node) bool {
 		if node == nil || st.truncated {
 			return false
@@ -2312,7 +1571,7 @@ func walkShellAST(file *syntax.File, depth int, dialect shellDialect, st *shellP
 		}
 		switch n := node.(type) {
 		case *syntax.CallExpr:
-			walkCallExpr(n, depth, dialect, st)
+			walkCallExpr(n, depth, st)
 		case *syntax.DeclClause:
 			walkDeclClause(n, st)
 		case *syntax.WordIter:
@@ -2322,7 +1581,7 @@ func walkShellAST(file *syntax.File, depth int, dialect shellDialect, st *shellP
 	})
 }
 
-func parseShellCommandBody(cmd string, depth int, dialect shellDialect, st *shellParseState) {
+func parseShellCommandBody(cmd string, depth int, st *shellParseState) {
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	file, err := parser.Parse(strings.NewReader(cmd), "")
 	if err != nil {
@@ -2330,11 +1589,11 @@ func parseShellCommandBody(cmd string, depth int, dialect shellDialect, st *shel
 		return
 	}
 	if file != nil {
-		walkShellAST(file, depth, dialect, st)
+		walkShellAST(file, depth, st)
 	}
 }
 
-func extractShellCommands(cmd string, depth int, dialect shellDialect, st *shellParseState) {
+func extractShellCommands(cmd string, depth int, st *shellParseState) {
 	if st.truncated {
 		return
 	}
@@ -2357,12 +1616,12 @@ func extractShellCommands(cmd string, depth int, dialect shellDialect, st *shell
 	}
 	if nul := strings.IndexByte(cmd, 0); nul >= 0 {
 		if strings.TrimSpace(cmd[:nul]) != "" {
-			parseShellCommandBody(cmd[:nul], depth, dialect, st)
+			parseShellCommandBody(cmd[:nul], depth, st)
 		}
 		st.markTruncated("raw NUL byte in shell command")
 		return
 	}
-	parseShellCommandBody(cmd, depth, dialect, st)
+	parseShellCommandBody(cmd, depth, st)
 }
 
 type parsedGuardShell struct {
@@ -2375,7 +1634,7 @@ type parsedGuardShell struct {
 
 func parseGuardShellCommandsWithPlatform(cmdStr, platform string) parsedGuardShell {
 	st := shellParseState{posixTestCmd: !isWinPlatform(platform)}
-	extractShellCommands(cmdStr, 0, shellDialectPOSIX, &st)
+	extractShellCommands(cmdStr, 0, &st)
 	return parsedGuardShell{
 		cmds:            st.out,
 		observedPathEnv: st.observedPathEnv,
@@ -2385,13 +1644,14 @@ func parseGuardShellCommandsWithPlatform(cmdStr, platform string) parsedGuardShe
 	}
 }
 
-// scanShortFlagClusterWithOptArg scans a POSIX short-flag cluster (e.g., `-anm`,
-// `-Skey`, `-uo`) in a single linear pass. When a byte in valueFlags is seen,
-// trailing bytes are its attached argument and consumesNext is true iff it is
-// the last byte. When a byte in optArgFlags is seen, trailing bytes (if any) are
-// its optional argument and consumesNext is always false. Any byte in
-// targetFlags encountered before a value or optional-arg flag sets hitTarget.
-func scanShortFlagClusterWithOptArg(arg, valueFlags, optArgFlags, targetFlags string) (hitTarget bool, consumesNext bool) {
+// scanShortFlagClusterOpt scans a POSIX short-flag cluster (e.g., `-anm`,
+// `-uo`, `-Skey`) in a single linear pass. When a byte in valueFlags is seen,
+// trailing bytes belong to that flag's attached argument and consumesNext is
+// true iff it is the last byte. When a byte in optValueFlags is seen, any
+// trailing bytes belong to that flag's optional attached argument and
+// consumesNext is always false. Any byte in targetFlags encountered before a
+// value or optional-value flag sets hitTarget = true.
+func scanShortFlagClusterOpt(arg, valueFlags, optValueFlags, targetFlags string) (hitTarget bool, consumesNext bool) {
 	if len(arg) < 2 || arg[0] != '-' || strings.HasPrefix(arg, "--") {
 		return false, false
 	}
@@ -2403,7 +1663,7 @@ func scanShortFlagClusterWithOptArg(arg, valueFlags, optArgFlags, targetFlags st
 		if valueFlags != "" && strings.IndexByte(valueFlags, c) >= 0 {
 			return hitTarget, i == len(arg)-1
 		}
-		if optArgFlags != "" && strings.IndexByte(optArgFlags, c) >= 0 {
+		if optValueFlags != "" && strings.IndexByte(optValueFlags, c) >= 0 {
 			return hitTarget, false
 		}
 	}
@@ -2411,7 +1671,7 @@ func scanShortFlagClusterWithOptArg(arg, valueFlags, optArgFlags, targetFlags st
 }
 
 func scanShortFlagCluster(arg, valueFlags, targetFlags string) (hitTarget bool, consumesNext bool) {
-	return scanShortFlagClusterWithOptArg(arg, valueFlags, "", targetFlags)
+	return scanShortFlagClusterOpt(arg, valueFlags, "", targetFlags)
 }
 
 func isEnvAssignmentToken(tok string) bool {
@@ -2449,300 +1709,90 @@ func commandBaseName(raw string) string {
 	return strings.TrimSuffix(lower, ".exe")
 }
 
-type wrapperFlagSpec struct {
-	longFlagsWithArg map[string]bool
-	shortValueFlags  string
-	positionalPrefix int
+func recordEnvIgnoreUnsets(st *shellParseState) {
+	st.recordObservedPathEnvKey("HOME", "")
+	st.recordObservedPathEnvKey("USERPROFILE", "")
 }
 
-var wrapperFlagSpecs = map[string]wrapperFlagSpec{
-	"sudo": {
-		longFlagsWithArg: map[string]bool{
-			"--user":            true,
-			"--group":           true,
-			"--close-from":      true,
-			"--prompt":          true,
-			"--host":            true,
-			"--role":            true,
-			"--type":            true,
-			"--other-user":      true,
-			"--chdir":           true,
-			"--chroot":          true,
-			"--command-timeout": true,
-		},
-		shortValueFlags: "ugCphrtUDRT",
-	},
-	"nice": {
-		longFlagsWithArg: map[string]bool{
-			"--adjustment": true,
-		},
-		shortValueFlags: "n",
-	},
-	"exec": {
-		shortValueFlags: "a",
-	},
-	"timeout": {
-		longFlagsWithArg: map[string]bool{
-			"--signal":     true,
-			"--kill-after": true,
-		},
-		shortValueFlags:  "sk",
-		positionalPrefix: 1,
-	},
-	"time": {
-		longFlagsWithArg: map[string]bool{
-			"--format": true,
-			"--output": true,
-		},
-		shortValueFlags: "fo",
-	},
-}
-
-func isEnvSplitSpace(c byte) bool {
-	switch c {
-	case ' ', '\t', '\n', '\r', '\f', '\v':
-		return true
-	default:
-		return false
-	}
-}
-
-func decodeEnvSplitControl(c byte) (byte, bool) {
-	switch c {
-	case 'n':
-		return '\n', true
-	case 'r':
-		return '\r', true
-	case 't':
-		return '\t', true
-	case 'f':
-		return '\f', true
-	case 'v':
-		return '\v', true
-	default:
-		return 0, false
-	}
-}
-
-func scanEnvSplitSingleQuote(s string, i int, cur *strings.Builder) (int, bool) {
-	for i < len(s) {
-		if s[i] == '\\' {
-			return 0, false
-		}
-		if s[i] == '\'' {
-			return i + 1, true
-		}
-		cur.WriteByte(s[i])
-		i++
-	}
-	return 0, false
-}
-
-func scanEnvSplitDoubleEscape(c byte, cur *strings.Builder) bool {
-	if c == 'c' {
-		return false
-	}
-	if c == '_' {
-		cur.WriteByte(' ')
-		return true
-	}
-	if ctrl, ok := decodeEnvSplitControl(c); ok {
-		cur.WriteByte(ctrl)
-		return true
-	}
-	if c == '"' || c == '\'' || c == '\\' || c == '$' || c == '#' {
-		cur.WriteByte(c)
-		return true
-	}
-	cur.WriteByte('\\')
-	cur.WriteByte(c)
-	return true
-}
-
-func scanEnvSplitDoubleQuote(s string, i int, cur *strings.Builder) (int, bool) {
-	for i < len(s) {
-		if s[i] == '"' {
-			return i + 1, true
-		}
-		if s[i] == '\\' {
-			if i+1 >= len(s) || !scanEnvSplitDoubleEscape(s[i+1], cur) {
-				return 0, false
-			}
-			i += 2
-			continue
-		}
-		cur.WriteByte(s[i])
-		i++
-	}
-	return 0, false
-}
-
-type envSplitScanner struct {
-	words  []string
-	cur    strings.Builder
-	inWord bool
-}
-
-func (es *envSplitScanner) flush() {
-	if !es.inWord {
-		return
-	}
-	es.words = append(es.words, es.cur.String())
-	es.cur.Reset()
-	es.inWord = false
-}
-
-func (es *envSplitScanner) stepUnquotedEscape(c byte) bool {
-	if c == 'c' {
-		return true
-	}
-	if c == '_' {
-		es.flush()
-		return false
-	}
-	es.inWord = true
-	if ctrl, ok := decodeEnvSplitControl(c); ok {
-		es.cur.WriteByte(ctrl)
-	} else {
-		es.cur.WriteByte(c)
-	}
-	return false
-}
-
-func (es *envSplitScanner) stepSpecial(s string, i int) (nextIdx int, handled bool, stop bool, ok bool) {
-	switch s[i] {
-	case '\'':
-		es.inWord = true
-		next, valid := scanEnvSplitSingleQuote(s, i+1, &es.cur)
-		return next, true, false, valid
-	case '"':
-		es.inWord = true
-		next, valid := scanEnvSplitDoubleQuote(s, i+1, &es.cur)
-		return next, true, false, valid
-	case '\\':
-		if i+1 >= len(s) {
-			return 0, true, false, false
-		}
-		return i + 2, true, es.stepUnquotedEscape(s[i+1]), true
-	default:
-		return i, false, false, true
-	}
-}
-
-// splitEnvSplitString splits a GNU/FreeBSD `env -S` payload into argv tokens
-// in a single O(N) non-recursive pass. Fails closed on unclosed quotes,
-// trailing lone backslashes, or `\` inside single quotes (GNU vs FreeBSD
-// divergence).
-func splitEnvSplitString(s string) ([]string, bool) {
-	var es envSplitScanner
-	for i := 0; i < len(s); {
-		ch := s[i]
-		if isEnvSplitSpace(ch) {
-			es.flush()
-			i++
-			continue
-		}
-		if ch == '#' && !es.inWord {
-			break
-		}
-		next, handled, stop, ok := es.stepSpecial(s, i)
-		if !ok {
-			return nil, false
-		}
-		if stop {
-			break
-		}
-		if handled {
-			i = next
-			continue
-		}
-		es.inWord = true
-		es.cur.WriteByte(ch)
-		i++
-	}
-	es.flush()
-	return es.words, true
-}
-
-func consumeEnvShortFlag(tokens []string, idx int, flag string) (nextIdx int, payload string, hasSplit bool) {
-	nextIdx = idx + 1
-	hitSplit, consumesNext := scanShortFlagCluster(flag, "uCSPa", "S")
-	if !hitSplit {
-		if consumesNext && nextIdx < len(tokens) {
-			return nextIdx + 1, "", false
-		}
-		return nextIdx, "", false
-	}
-	if consumesNext {
-		if nextIdx < len(tokens) {
-			return nextIdx + 1, tokens[nextIdx], true
-		}
-		return nextIdx, "", false
-	}
-	if sIdx := strings.IndexByte(flag[1:], 'S'); sIdx >= 0 {
-		return nextIdx, flag[1+sIdx+1:], true
-	}
-	return nextIdx, "", false
-}
-
-func consumeEnvLongFlag(tokens []string, idx int, long string) (nextIdx int, payload string, hasSplit bool) {
-	nextIdx = idx + 1
+func consumeEnvLongFlag(tokens []string, idx int, long string, st *shellParseState) int {
 	name, eqVal, hasEq := strings.Cut(long, "=")
-	if name == "" {
-		return nextIdx, "", false
-	}
-	if strings.HasPrefix("split-string", name) {
-		if hasEq {
-			return nextIdx, eqVal, true
+	switch name {
+	case "split-string":
+		st.markTruncated("env -S/--split-string cannot be safely validated statically")
+		return len(tokens)
+	case "ignore-environment":
+		recordEnvIgnoreUnsets(st)
+		return idx + 1
+	case "chdir":
+		st.hasChdir = true
+	case "unset":
+		val := eqVal
+		if !hasEq && idx+1 < len(tokens) {
+			val = tokens[idx+1]
 		}
-		if nextIdx < len(tokens) {
-			return nextIdx + 1, tokens[nextIdx], true
+		if isStewardkitPathEnvKey(val) {
+			st.recordObservedPathEnvKey(strings.ToUpper(val), "")
 		}
-		return nextIdx, "", false
+	case "argv0":
+	default:
+		return idx + 1
 	}
-	if strings.HasPrefix("unset", name) || strings.HasPrefix("chdir", name) || strings.HasPrefix("argv0", name) {
-		if !hasEq && nextIdx < len(tokens) {
-			return nextIdx + 1, "", false
-		}
+	if !hasEq && idx+1 < len(tokens) {
+		return idx + 2
 	}
-	return nextIdx, "", false
+	return idx + 1
 }
 
-// consumeEnvWrapperFlag advances past a single `env` flag (and its argument, if
-// any) and returns any `-S`/`--split-string` payload extracted from it.
-func consumeEnvWrapperFlag(tokens []string, idx int) (nextIdx int, payload string, hasSplit bool) {
+func consumeEnvShortUnset(tokens []string, idx int, rest string, st *shellParseState) int {
+	val := rest
+	next := idx + 1
+	if val == "" && idx+1 < len(tokens) {
+		val = tokens[idx+1]
+		next = idx + 2
+	}
+	if isStewardkitPathEnvKey(val) {
+		st.recordObservedPathEnvKey(strings.ToUpper(val), "")
+	}
+	return next
+}
+
+func consumeEnvShortFlag(tokens []string, idx int, flag string, st *shellParseState) int {
+	for j := 1; j < len(flag); j++ {
+		switch flag[j] {
+		case 'S':
+			st.markTruncated("env -S/--split-string cannot be safely validated statically")
+			return len(tokens)
+		case 'i':
+			recordEnvIgnoreUnsets(st)
+		case 'C':
+			st.hasChdir = true
+			return consumeFlagArgIfTail(tokens, idx, j+1 == len(flag))
+		case 'u':
+			return consumeEnvShortUnset(tokens, idx, flag[j+1:], st)
+		case 'P', 'a':
+			return consumeFlagArgIfTail(tokens, idx, j+1 == len(flag))
+		}
+	}
+	return idx + 1
+}
+
+func consumeFlagArgIfTail(tokens []string, idx int, atTail bool) int {
+	if atTail && idx+1 < len(tokens) {
+		return idx + 2
+	}
+	return idx + 1
+}
+
+func consumeEnvFlag(tokens []string, idx int, st *shellParseState) int {
 	flag := tokens[idx]
 	if long, ok := strings.CutPrefix(flag, "--"); ok {
-		return consumeEnvLongFlag(tokens, idx, long)
+		return consumeEnvLongFlag(tokens, idx, long, st)
 	}
-	if len(flag) <= 1 {
-		return idx + 1, "", false
+	if flag == "-" {
+		recordEnvIgnoreUnsets(st)
+		return idx + 1
 	}
-	return consumeEnvShortFlag(tokens, idx, flag)
-}
-
-func spliceEnvSplitTokens(tokens []string, nextIdx int, payload string, st *shellParseState) ([]string, bool) {
-	if st.recursions >= maxShellRecursions {
-		st.markTruncated("nested shell recursion count limit exceeded")
-		return nil, false
-	}
-	st.recursions++
-	if !st.chargeNestedPayload(len(payload)) {
-		return nil, false
-	}
-	split, ok := splitEnvSplitString(payload)
-	if !ok {
-		st.markTruncated("invalid quote in env -S payload")
-		return nil, false
-	}
-	tail := tokens[nextIdx:]
-	if !st.chargeEvalNodes(len(split) + len(tail)) {
-		return nil, false
-	}
-	out := make([]string, 0, len(split)+len(tail))
-	out = append(out, split...)
-	out = append(out, tail...)
-	return out, true
+	return consumeEnvShortFlag(tokens, idx, flag, st)
 }
 
 func isSudoChdirFlag(tok string) (hit, consumesNext bool) {
@@ -2753,104 +1803,50 @@ func isSudoChdirFlag(tok string) (hit, consumesNext bool) {
 		}
 		return false, false
 	}
-	return scanShortFlagCluster(tok, wrapperFlagSpecs["sudo"].shortValueFlags, "DR")
+	return scanShortFlagCluster(tok, "ugCphrtUDRT", "DR")
 }
 
-func stepNonEnvWrapperFlag(base string, spec wrapperFlagSpec, tokens []string, i int, st *shellParseState) int {
+func isSudoValueLongFlag(tok string) bool {
+	switch tok {
+	case "--user", "--group", "--close-from", "--prompt", "--host", "--role", "--type", "--other-user", "--command-timeout":
+		return true
+	default:
+		return false
+	}
+}
+
+func stepSudoWrapperFlag(tokens []string, i int, st *shellParseState) int {
 	tok := tokens[i]
-	i++
-	if base == "sudo" {
-		if hit, consumesNext := isSudoChdirFlag(tok); hit {
-			st.hasChdir = true
-			if consumesNext && i < len(tokens) {
-				return i + 1
-			}
-			return i
-		}
-	}
-	if spec.longFlagsWithArg[tok] {
-		if i < len(tokens) {
-			return i + 1
-		}
-		return i
-	}
-	if _, consumesNext := scanShortFlagCluster(tok, spec.shortValueFlags, ""); consumesNext && i < len(tokens) {
-		return i + 1
-	}
-	return i
-}
-
-func recordEnvIgnoreUnsets(st *shellParseState) {
-	st.recordObservedPathEnvKey("HOME", "")
-	st.recordObservedPathEnvKey("USERPROFILE", "")
-}
-
-func recordEnvLongFlagUnsets(tokens []string, idx int, long string, st *shellParseState) {
-	name, eqVal, hasEq := strings.Cut(long, "=")
-	if name == "" {
-		return
-	}
-	if strings.HasPrefix("ignore-environment", name) {
-		recordEnvIgnoreUnsets(st)
-		return
-	}
-	if strings.HasPrefix("chdir", name) {
+	if hit, consumesNext := isSudoChdirFlag(tok); hit {
 		st.hasChdir = true
-		return
+		return consumeFlagArgIfTail(tokens, i, consumesNext)
 	}
-	if !strings.HasPrefix("unset", name) {
-		return
+	if isSudoValueLongFlag(tok) {
+		return consumeFlagArgIfTail(tokens, i, true)
 	}
-	val := eqVal
-	if !hasEq && idx+1 < len(tokens) {
-		val = tokens[idx+1]
-	}
-	if isStewardkitPathEnvKey(val) {
-		st.recordObservedPathEnvKey(strings.ToUpper(val), "")
-	}
+	_, consumesNext := scanShortFlagCluster(tok, "ugCphrtUDRT", "")
+	return consumeFlagArgIfTail(tokens, i, consumesNext)
 }
 
-func recordEnvFlagUnsets(tokens []string, idx int, st *shellParseState) {
-	flag := tokens[idx]
-	if long, ok := strings.CutPrefix(flag, "--"); ok {
-		recordEnvLongFlagUnsets(tokens, idx, long, st)
-		return
-	}
-	if flag == "-" {
-		recordEnvIgnoreUnsets(st)
-		return
-	}
-	for j := 1; j < len(flag); j++ {
-		switch flag[j] {
-		case 'i':
-			recordEnvIgnoreUnsets(st)
-		case 'C':
-			st.hasChdir = true
-			return
-		case 'u':
-			val := flag[j+1:]
-			if val == "" && idx+1 < len(tokens) {
-				val = tokens[idx+1]
-			}
-			if isStewardkitPathEnvKey(val) {
-				st.recordObservedPathEnvKey(strings.ToUpper(val), "")
-			}
-			return
-		case 'S', 'P', 'a':
-			return
-		}
+func stepWrapperFlag(base string, tokens []string, i int, st *shellParseState) int {
+	switch base {
+	case "env":
+		return consumeEnvFlag(tokens, i, st)
+	case "sudo":
+		return stepSudoWrapperFlag(tokens, i, st)
+	case "exec":
+		return consumeFlagArgIfTail(tokens, i, tokens[i] == "-a")
+	default:
+		return i + 1
 	}
 }
 
 // consumeWrapperFlags advances past leading env assignments and wrapper flags
-// for a single wrapper binary, splicing `env -S` payloads in place into argv
-// and returning the remaining tokens along with any captured env assignments.
+// for a single wrapper binary, returning the remaining tokens and captured env.
 func consumeWrapperFlags(base string, tokens []string, st *shellParseState) ([]string, []string) {
-	spec := wrapperFlagSpecs[base]
 	var envVars []string
-
 	i := 0
-	for i < len(tokens) {
+	for i < len(tokens) && !st.truncated {
 		tok := tokens[i]
 		if isEnvAssignmentToken(tok) {
 			envVars = append(envVars, tok)
@@ -2864,35 +1860,15 @@ func consumeWrapperFlags(base string, tokens []string, st *shellParseState) ([]s
 		if !strings.HasPrefix(tok, "-") {
 			break
 		}
-		if base != "env" {
-			i = stepNonEnvWrapperFlag(base, spec, tokens, i, st)
-			continue
-		}
-		recordEnvFlagUnsets(tokens, i, st)
-		nextIdx, payload, hasSplit := consumeEnvWrapperFlag(tokens, i)
-		if !hasSplit {
-			i = nextIdx
-			continue
-		}
-		spliced, ok := spliceEnvSplitTokens(tokens, nextIdx, payload, st)
-		if !ok {
-			return nil, envVars
-		}
-		tokens = spliced
-		i = 0
-	}
-	if spec.positionalPrefix > 0 && i+spec.positionalPrefix < len(tokens) {
-		i += spec.positionalPrefix
+		i = stepWrapperFlag(base, tokens, i, st)
 	}
 	return tokens[i:], envVars
 }
 
-// unwrapCommandTokens strips leading KEY=VAL env assignments and common shell
-// wrapper commands (`env`, `command`, `builtin`, `exec`, `sudo`, `time`,
-// `noglob`, `nocorrect`, `nohup`, `nice`, `timeout`, Zsh `-`, and Fish
-// combinators `and`/`or`/`not`), returning the unwrapped binary, its args, and
-// all stripped env assignments.
-func unwrapCommandTokens(tokens []string, dialect shellDialect, st *shellParseState) (bin string, args []string, envVars []string) {
+// unwrapCommandTokens strips leading KEY=VAL env assignments and standard
+// shell wrapper commands (`env`, `command`, `builtin`, `exec`, `sudo`),
+// returning the unwrapped binary, its args, and stripped env assignments.
+func unwrapCommandTokens(tokens []string, st *shellParseState) (bin string, args []string, envVars []string) {
 	for len(tokens) > 0 && !st.truncated {
 		tok := tokens[0]
 		if isEnvAssignmentToken(tok) {
@@ -2901,8 +1877,7 @@ func unwrapCommandTokens(tokens []string, dialect shellDialect, st *shellParseSt
 			continue
 		}
 		base := commandBaseName(tok)
-		isWrapper := shellWrapperBins[base] || (dialect == shellDialectFish && fishCombinatorBins[base])
-		if !isWrapper || (base == "-" && len(tokens) < 2) {
+		if !shellWrapperBins[base] {
 			return base, tokens[1:], envVars
 		}
 		rest, wrappedEnv := consumeWrapperFlags(base, tokens[1:], st)
@@ -2912,229 +1887,90 @@ func unwrapCommandTokens(tokens []string, dialect shellDialect, st *shellParseSt
 	return "", nil, envVars
 }
 
-var fishLongValueFlags = map[string]bool{
-	"--debug":           true,
-	"--debug-output":    true,
-	"--profile":         true,
-	"--profile-startup": true,
-	"--features":        true,
-}
-
-func extractCmdSubshellPayload(args []string, st *shellParseState) (string, bool) {
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if len(arg) < 2 || arg[0] != '/' {
+func hasCmdInlineFlag(args []string) bool {
+	for _, arg := range args {
+		if len(arg) < 2 || (arg[0] != '/' && arg[0] != '-') {
 			continue
 		}
-		if arg[1] != 'c' && arg[1] != 'C' && arg[1] != 'k' && arg[1] != 'K' {
-			continue
-		}
-		if len(arg) == 2 {
-			return joinNestedPayload(args[i+1:], st)
-		}
-		rest := append([]string{arg[2:]}, args[i+1:]...)
-		return joinNestedPayload(rest, st)
-	}
-	return "", false
-}
-
-func isPwshCommandFlag(name string) bool {
-	return name == "cmd" || name == "cwa" || (len(name) > 0 && strings.HasPrefix("commandwithargs", name))
-}
-
-var pwshValueFlagPrefixes = []struct {
-	full   string
-	minLen int
-}{
-	{"executionpolicy", 2},
-	{"workingdirectory", 2},
-	{"windowstyle", 1},
-	{"inputformat", 2},
-	{"outputformat", 2},
-	{"configurationname", 3},
-	{"settingsfile", 2},
-	{"custompipename", 2},
-}
-
-func isPwshValueFlag(name string) bool {
-	switch name {
-	case "ep", "wd", "if", "of":
-		return true
-	}
-	for _, spec := range pwshValueFlagPrefixes {
-		if len(name) >= spec.minLen && strings.HasPrefix(spec.full, name) {
+		if c := arg[1]; c == 'c' || c == 'C' || c == 'k' || c == 'K' {
 			return true
 		}
 	}
 	return false
 }
 
-func extractPwshSubshellPayload(args []string, st *shellParseState) (string, bool) {
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
+func hasPwshInlineFlag(args []string) bool {
+	for _, arg := range args {
 		if arg == "--" {
-			return "", false
+			return false
 		}
 		if len(arg) < 2 || (arg[0] != '-' && arg[0] != '/') {
 			continue
 		}
-		name, colonVal, hasColon := strings.Cut(strings.ToLower(arg[1:]), ":")
-		if isPwshCommandFlag(name) {
-			if hasColon {
-				rest := append([]string{colonVal}, args[i+1:]...)
-				return joinNestedPayload(rest, st)
-			}
-			return joinNestedPayload(args[i+1:], st)
-		}
-		if len(name) > 0 && strings.HasPrefix("file", name) {
-			return "", false
-		}
-		if isPwshValueFlag(name) && !hasColon {
-			i++
-		}
-	}
-	return "", false
-}
-
-func consumeFishShortFlag(args []string, idx int) (nextIdx int, payload string, hasPayload bool) {
-	arg := args[idx]
-	for j := 1; j < len(arg); j++ {
-		switch arg[j] {
-		case 'c', 'C':
-			if j+1 < len(arg) {
-				return idx + 1, arg[j+1:], true
-			}
-			if idx+1 < len(args) {
-				return idx + 2, args[idx+1], true
-			}
-			return idx + 1, "", false
-		case 'd', 'o', 'p', 'f':
-			if j+1 < len(arg) {
-				return idx + 1, "", false
-			}
-			if idx+1 < len(args) {
-				return idx + 2, "", false
-			}
-			return idx + 1, "", false
-		}
-	}
-	return idx + 1, "", false
-}
-
-func consumeFishLongPayload(args []string, i int) (nextIdx int, payload string, matched, hasPayload bool) {
-	arg := args[i]
-	if arg == "--command" || arg == "--init-command" {
-		if i+1 < len(args) {
-			return i + 2, args[i+1], true, true
-		}
-		return len(args), "", true, false
-	}
-	if p, ok := strings.CutPrefix(arg, "--command="); ok {
-		return i + 1, p, true, true
-	}
-	if p, ok := strings.CutPrefix(arg, "--init-command="); ok {
-		return i + 1, p, true, true
-	}
-	return i, "", false, false
-}
-
-func extractFishPayloads(args []string) []nestedPayload {
-	var payloads []nestedPayload
-	for i := 0; i < len(args); {
-		arg := args[i]
-		if arg == "--" {
-			break
-		}
-		if nextIdx, payload, matched, hasPayload := consumeFishLongPayload(args, i); matched {
-			if hasPayload {
-				payloads = append(payloads, nestedPayload{cmd: payload, dialect: shellDialectFish})
-			}
-			i = nextIdx
-			continue
-		}
-		if arg == "+o" || fishLongValueFlags[arg] {
-			i += 2
-			continue
-		}
-		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1 {
-			nextIdx, payload, hasPayload := consumeFishShortFlag(args, i)
-			if hasPayload {
-				payloads = append(payloads, nestedPayload{cmd: payload, dialect: shellDialectFish})
-			}
-			i = nextIdx
-			continue
-		}
-		i++
-	}
-	return payloads
-}
-
-func isZshQuoteAlterOption(opt string) bool {
-	const maxOptLen = len("cshjunkiequotes")
-	var b strings.Builder
-	for i := 0; i < len(opt); i++ {
-		c := opt[i]
-		if c == '_' || c == '-' {
-			continue
-		}
-		if b.Len() >= maxOptLen {
-			return false
-		}
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		b.WriteByte(c)
-	}
-	norm := b.String()
-	return norm == "rcquotes" || norm == "cshjunkiequotes"
-}
-
-func checkZshShortQuoteOpt(arg string, args []string, i int) bool {
-	for j := 1; j < len(arg); j++ {
-		if arg[j] == 'O' {
-			return false
-		}
-		if arg[j] == 'o' {
-			if j+1 < len(arg) {
-				return isZshQuoteAlterOption(arg[j+1:])
-			}
-			if i+1 < len(args) {
-				return isZshQuoteAlterOption(args[i+1])
-			}
-			return false
+		name, _, _ := strings.Cut(strings.ToLower(arg[1:]), ":")
+		switch name {
+		case "c", "cmd", "command", "cwa", "commandwithargs", "e", "ec", "enc", "encodedcommand":
+			return true
 		}
 	}
 	return false
 }
 
-func stepPOSIXShellFlag(arg string, args []string, i int, isZsh bool) (advance int, hitC bool, quoteAlter bool, handled bool) {
+func hasFishInlineFlag(args []string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			return false
+		}
+		if arg == "--command" || arg == "--init-command" || strings.HasPrefix(arg, "--command=") || strings.HasPrefix(arg, "--init-command=") {
+			return true
+		}
+		if len(arg) > 1 && arg[0] == '-' && arg[1] != '-' {
+			if hit, _ := scanShortFlagCluster(arg, "dopf", "cC"); hit {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasNonBashInlineCommandFlag(bin string, args []string) bool {
+	switch bin {
+	case "cmd":
+		return hasCmdInlineFlag(args)
+	case "pwsh", "powershell":
+		return hasPwshInlineFlag(args)
+	case "fish":
+		return hasFishInlineFlag(args)
+	default:
+		return false
+	}
+}
+
+func stepPOSIXShellFlag(arg string) (advance int, hitC bool, handled bool) {
 	if arg == "--rcfile" || arg == "--init-file" {
-		return 2, false, false, true
+		return 2, false, true
 	}
 	if strings.HasPrefix(arg, "--") {
-		return 1, false, isZsh && isZshQuoteAlterOption(arg[2:]), true
+		return 1, false, true
 	}
 	if strings.HasPrefix(arg, "-") && len(arg) > 1 {
-		qa := isZsh && checkZshShortQuoteOpt(arg, args, i)
 		c, consumesNext := scanShortFlagCluster(arg, "oO", "c")
 		if consumesNext {
-			return 2, c, qa, true
+			return 2, c, true
 		}
-		return 1, c, qa, true
+		return 1, c, true
 	}
 	if strings.HasPrefix(arg, "+") && len(arg) > 1 {
 		if _, consumesNext := scanShortFlagCluster("-"+arg[1:], "oO", ""); consumesNext {
-			return 2, false, false, true
+			return 2, false, true
 		}
-		return 1, false, false, true
+		return 1, false, true
 	}
-	return 0, false, false, false
+	return 0, false, false
 }
 
-func extractPOSIXSubshellPayload(bin string, args []string) (nestedPayload, bool) {
+func extractPOSIXSubshellPayload(args []string) (string, bool) {
 	hasC := false
-	failClosed := ""
-	isZsh := bin == "zsh"
 	i := 0
 	for i < len(args) {
 		arg := args[i]
@@ -3145,48 +1981,19 @@ func extractPOSIXSubshellPayload(bin string, args []string) (nestedPayload, bool
 		if strings.ContainsAny(arg, " \t\n\r") {
 			break
 		}
-		adv, c, qa, handled := stepPOSIXShellFlag(arg, args, i, isZsh)
+		adv, c, handled := stepPOSIXShellFlag(arg)
 		if !handled {
 			break
 		}
 		if c {
 			hasC = true
 		}
-		if qa {
-			failClosed = "zsh quote-altering option cannot be safely validated"
-		}
 		i += adv
 	}
 	if !hasC || i >= len(args) {
-		return nestedPayload{}, false
+		return "", false
 	}
-	dialect := shellDialectPOSIX
-	if isZsh {
-		dialect = shellDialectZsh
-	}
-	return nestedPayload{cmd: args[i], dialect: dialect, failClosedReason: failClosed}, true
-}
-
-func extractSubshellPayloads(bin string, args []string, st *shellParseState) []nestedPayload {
-	switch bin {
-	case "cmd":
-		if payload, ok := extractCmdSubshellPayload(args, st); ok {
-			return []nestedPayload{{cmd: payload, dialect: shellDialectCmd}}
-		}
-		return nil
-	case "pwsh", "powershell":
-		if payload, ok := extractPwshSubshellPayload(args, st); ok {
-			return []nestedPayload{{cmd: payload, dialect: shellDialectPwsh}}
-		}
-		return nil
-	case "fish":
-		return extractFishPayloads(args)
-	default:
-		if payload, ok := extractPOSIXSubshellPayload(bin, args); ok {
-			return []nestedPayload{payload}
-		}
-		return nil
-	}
+	return args[i], true
 }
 
 // parseGitSubcommand extracts the git subcommand, its arguments, sequential
@@ -3251,134 +2058,6 @@ func parseGitSubcommand(args []string) parsedGitCmd {
 	return out
 }
 
-type gitLongOptSpec struct {
-	full    string
-	minLen  int
-	allowEq bool
-}
-
-var (
-	gitPushForceLongOpts = []gitLongOptSpec{
-		{"force", 3, false},
-		{"force-with-lease", 7, true},
-		{"force-if-includes", 7, false},
-		{"mirror", 1, false},
-	}
-	gitPushValueLongOpts = []gitLongOptSpec{
-		{"push-option", 2, false},
-		{"repo", 3, false},
-		{"receive-pack", 4, false},
-		{"exec", 1, false},
-	}
-	gitConfigSectionLongOpts = []gitLongOptSpec{
-		{"remove-section", 3, false},
-		{"rename-section", 3, false},
-	}
-	gitConfigMutatingLongOpts = []gitLongOptSpec{
-		{"add", 2, false},
-		{"replace-all", 3, false},
-		{"unset", 5, false},
-		{"unset-all", 6, false},
-		{"edit", 2, false},
-	}
-	gitConfigValueLongOpts = []gitLongOptSpec{
-		{"file", 3, false},
-		{"blob", 2, false},
-		{"type", 1, false},
-		{"default", 1, false},
-		{"comment", 1, false},
-		{"value", 1, false},
-		{"url", 2, false},
-	}
-	gitConfigReadOnlyLongOpts = []gitLongOptSpec{
-		{"get", 3, false},
-		{"get-all", 5, false},
-		{"get-regexp", 5, false},
-		{"get-urlmatch", 5, false},
-		{"get-color", 9, false},
-		{"get-colorbool", 10, false},
-		{"list", 2, false},
-		{"help", 1, false},
-	}
-	gitAddValueLongOpts = []gitLongOptSpec{
-		{"chmod", 1, false},
-		{"pathspec-from-file", 11, false},
-	}
-	gitBranchMutatingLongOpts = []gitLongOptSpec{
-		{"delete", 1, false},
-		{"move", 2, false},
-		{"copy", 3, false},
-		{"force", 4, false},
-		{"set-upstream-to", 2, true},
-		{"unset-upstream", 1, false},
-		{"edit-description", 1, false},
-	}
-	gitBranchReadOnlyBoolLongOpts = []gitLongOptSpec{
-		{"list", 1, false},
-		{"all", 2, false},
-		{"remotes", 3, false},
-		{"show-current", 2, false},
-		{"verbose", 1, false},
-	}
-	gitBranchReadOnlyOptArgLongOpts = []gitLongOptSpec{
-		{"merged", 2, true},
-		{"no-merged", 4, true},
-	}
-	gitBranchReadOnlyReqArgLongOpts = []gitLongOptSpec{
-		{"contains", 3, true},
-		{"no-contains", 6, true},
-		{"points-at", 1, true},
-		{"sort", 2, true},
-		{"format", 4, true},
-	}
-	gitTagMutatingLongOpts = []gitLongOptSpec{
-		{"annotate", 1, false},
-		{"sign", 2, false},
-		{"no-sign", 4, false},
-		{"local-user", 2, true},
-		{"delete", 1, false},
-		{"force", 4, false},
-		{"message", 3, true},
-		{"file", 2, true},
-		{"edit", 1, false},
-		{"create-reflog", 2, false},
-	}
-	gitTagReadOnlyNoConsumeLongOpts = []gitLongOptSpec{
-		{"list", 2, false},
-		{"verify", 1, false},
-		{"merged", 3, true},
-		{"no-merged", 4, true},
-	}
-	gitTagReadOnlyValueLongOpts = []gitLongOptSpec{
-		{"format", 4, true},
-		{"sort", 2, true},
-		{"points-at", 1, true},
-		{"contains", 3, true},
-		{"no-contains", 6, true},
-	}
-)
-
-func matchesGitLongOpt(arg, fullName string, minLen int, allowEq bool) bool {
-	long, ok := strings.CutPrefix(arg, "--")
-	if !ok {
-		return false
-	}
-	name, _, hasEq := strings.Cut(long, "=")
-	if hasEq && !allowEq {
-		return false
-	}
-	return len(name) >= minLen && strings.HasPrefix(fullName, name)
-}
-
-func matchesAnyGitLongOpt(arg string, specs []gitLongOptSpec) bool {
-	for _, s := range specs {
-		if matchesGitLongOpt(arg, s.full, s.minLen, s.allowEq) {
-			return true
-		}
-	}
-	return false
-}
-
 func isGitAddSubcommand(subcmd string) bool {
 	return subcmd == "add" || subcmd == "stage"
 }
@@ -3395,11 +2074,14 @@ func isForcePushCommand(subcmd string, subArgs []string) bool {
 			continue
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
-			if arg == "-o" || matchesAnyGitLongOpt(arg, gitPushValueLongOpts) {
+			switch arg {
+			case "-o", "--push-option", "--repo", "--receive-pack", "--exec":
 				i++
 				continue
+			case "--force", "--force-with-lease", "--force-if-includes", "--mirror":
+				return true
 			}
-			if matchesAnyGitLongOpt(arg, gitPushForceLongOpts) {
+			if strings.HasPrefix(arg, "--force-with-lease=") {
 				return true
 			}
 			if !strings.HasPrefix(arg, "--") && len(arg) > 1 {
@@ -3421,31 +2103,32 @@ func isForcePushCommand(subcmd string, subArgs []string) bool {
 	return false
 }
 
-func gitSubcommandFlagTakesArg(subcmd, flag string) bool {
-	switch subcmd {
-	case "commit":
-		return gitCommitFlagsWithArg[flag]
-	case "push":
-		return flag == "-o" || matchesAnyGitLongOpt(flag, gitPushValueLongOpts)
-	case "merge":
-		return gitMergeFlagsWithArg[flag]
-	case "cherry-pick":
-		return gitCherryPickFlagsWithArg[flag]
-	case "am":
-		return gitAmFlagsWithArg[flag]
-	case "rebase":
-		return gitRebaseFlagsWithArg[flag]
-	case "pull":
-		return gitPullFlagsWithArg[flag]
+func isGitHookBypassLongValueFlag(subcmd, arg string) bool {
+	switch arg {
+	case "--squash":
+		return subcmd == "commit"
+	case "--include":
+		return subcmd == "am"
+	case "--message", "--file", "--reedit-message", "--reuse-message",
+		"--fixup", "--template", "--author", "--date",
+		"--cleanup", "--trailer", "--pathspec-from-file",
+		"--strategy", "--strategy-option", "--into-name",
+		"--mainline", "--directory", "--exclude",
+		"--whitespace", "--patch-format", "--quoted-cr",
+		"--onto", "--exec", "--empty",
+		"--push-option", "--repo", "--receive-pack",
+		"--server-option", "--jobs", "--depth", "--shallow-since",
+		"--shallow-exclude", "--negotiation-tip", "--upload-pack":
+		return true
 	default:
 		return false
 	}
 }
 
-func gitSubcommandShortFlagSpec(subcmd string) (valueFlags, optArgFlags, targetFlags string) {
+func gitSubcommandShortFlagSpec(subcmd string) (valueFlags, optValueFlags, targetFlags string) {
 	switch subcmd {
 	case "commit":
-		return "mFcCt", "Su", "n"
+		return "mFcCt", "uS", "n"
 	case "push":
 		return "o", "", ""
 	case "merge":
@@ -3512,16 +2195,14 @@ func checkGitHooksPathEnvAssignment(tok string) (bool, string) {
 }
 
 func stepGitConfigFlag(arg string) (mutating, section, readOnly, consumesNext bool) {
-	if matchesAnyGitLongOpt(arg, gitConfigSectionLongOpts) {
+	switch arg {
+	case "--remove-section", "--rename-section":
 		return true, true, false, false
-	}
-	if arg == "-e" || matchesAnyGitLongOpt(arg, gitConfigMutatingLongOpts) {
+	case "-e", "--edit", "--add", "--replace-all", "--unset", "--unset-all":
 		return true, false, false, false
-	}
-	if arg == "-l" || arg == "-h" || matchesAnyGitLongOpt(arg, gitConfigReadOnlyLongOpts) {
+	case "-l", "-h", "--list", "--help", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool":
 		return false, false, true, false
-	}
-	if arg == "-f" || arg == "-t" || matchesAnyGitLongOpt(arg, gitConfigValueLongOpts) {
+	case "-f", "-t", "--file", "--blob", "--type", "--default", "--comment", "--value", "--url":
 		return false, false, false, true
 	}
 	if !strings.HasPrefix(arg, "--") && len(arg) > 1 {
@@ -3655,7 +2336,7 @@ func isGitHookBypassCommand(sc parsedShellCmd) (bool, string) {
 	if !gitNoVerifyBypassSubcmds[sc.gitSub] {
 		return false, ""
 	}
-	valueFlags, optArgFlags, targetFlags := gitSubcommandShortFlagSpec(sc.gitSub)
+	valueFlags, optValueFlags, targetFlags := gitSubcommandShortFlagSpec(sc.gitSub)
 	for i := 0; i < len(sc.gitArgs); i++ {
 		arg := sc.gitArgs[i]
 		if arg == "--" {
@@ -3664,15 +2345,15 @@ func isGitHookBypassCommand(sc parsedShellCmd) (bool, string) {
 		if !strings.HasPrefix(arg, "-") {
 			continue
 		}
-		if matchesGitLongOpt(arg, "no-verify", 4, false) {
+		if arg == "--no-verify" {
 			return true, fmt.Sprintf("git %s --no-verify is forbidden by StewardKit workflow rules (never bypass git hooks)", sc.gitSub)
 		}
-		if gitSubcommandFlagTakesArg(sc.gitSub, arg) {
+		if isGitHookBypassLongValueFlag(sc.gitSub, arg) {
 			i++
 			continue
 		}
 		if !strings.HasPrefix(arg, "--") && len(arg) > 1 {
-			hitTarget, consumesNext := scanShortFlagClusterWithOptArg(arg, valueFlags, optArgFlags, targetFlags)
+			hitTarget, consumesNext := scanShortFlagClusterOpt(arg, valueFlags, optValueFlags, targetFlags)
 			if hitTarget {
 				return true, fmt.Sprintf("git %s -n (--no-verify) is forbidden by StewardKit workflow rules (never bypass git hooks)", sc.gitSub)
 			}
@@ -3682,47 +2363,6 @@ func isGitHookBypassCommand(sc parsedShellCmd) (bool, string) {
 		}
 	}
 	return false, ""
-}
-
-func stripGitPathspecMagic(raw string) (cleaned string, anchoredToRoot bool) {
-	if !strings.HasPrefix(raw, ":") {
-		return raw, false
-	}
-	if strings.HasPrefix(raw, ":(") {
-		if closeIdx := strings.IndexByte(raw[2:], ')'); closeIdx >= 0 {
-			magicBody := strings.ToLower(raw[2 : 2+closeIdx])
-			for _, part := range strings.Split(magicBody, ",") {
-				if strings.TrimSpace(part) == "top" {
-					anchoredToRoot = true
-				}
-			}
-			return raw[2+closeIdx+1:], anchoredToRoot
-		}
-		return raw, false
-	}
-	i := 1
-	matched := false
-	for i < len(raw) {
-		switch raw[i] {
-		case '/':
-			anchoredToRoot = true
-			matched = true
-			i++
-		case '!', '^':
-			matched = true
-			i++
-		default:
-			goto done
-		}
-	}
-done:
-	if !matched {
-		return raw, false
-	}
-	if i < len(raw) && raw[i] == ':' {
-		i++
-	}
-	return raw[i:], anchoredToRoot
 }
 
 func isAnchoredWorkDir(expanded string, win bool) bool {
@@ -3852,7 +2492,7 @@ func extractGitAddPaths(subcmd string, subArgs []string) []string {
 			continue
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
-			if matchesAnyGitLongOpt(arg, gitAddValueLongOpts) {
+			if arg == "--chmod" || arg == "--pathspec-from-file" {
 				i++
 			}
 			continue
@@ -3905,22 +2545,17 @@ func evalGitListOrMutateArgs(
 }
 
 func stepGitBranchFlag(arg string) (mutating, readOnly, consumesNext bool) {
-	if matchesAnyGitLongOpt(arg, gitBranchMutatingLongOpts) {
+	name, _, hasEq := strings.Cut(arg, "=")
+	switch name {
+	case "--delete", "--move", "--copy", "--force", "--set-upstream-to", "--unset-upstream", "--edit-description":
 		return true, false, false
+	case "-l", "-a", "-r", "-v", "-vv", "--list", "--all", "--remotes", "--show-current", "--verbose", "--merged", "--no-merged":
+		return false, true, false
+	case "--contains", "--no-contains", "--points-at", "--sort", "--format":
+		return false, true, !hasEq
 	}
 	if !strings.HasPrefix(arg, "--") && len(arg) > 1 && strings.ContainsAny(arg[1:], "dDmMcCuf") {
 		return true, false, false
-	}
-	switch arg {
-	case "-l", "-a", "-r", "-v", "-vv":
-		return false, true, false
-	}
-	if matchesAnyGitLongOpt(arg, gitBranchReadOnlyBoolLongOpts) ||
-		matchesAnyGitLongOpt(arg, gitBranchReadOnlyOptArgLongOpts) {
-		return false, true, false
-	}
-	if matchesAnyGitLongOpt(arg, gitBranchReadOnlyReqArgLongOpts) {
-		return false, true, !strings.Contains(arg, "=")
 	}
 	return false, false, false
 }
@@ -3930,18 +2565,22 @@ func isMutatingGitBranch(subArgs []string) bool {
 }
 
 func stepGitTagFlag(arg string) (mutating, readOnly, consumesNext bool) {
-	if matchesAnyGitLongOpt(arg, gitTagMutatingLongOpts) {
+	name, _, hasEq := strings.Cut(arg, "=")
+	switch name {
+	case "--annotate", "--sign", "--no-sign", "--local-user", "--delete", "--force", "--message", "--file", "--edit", "--create-reflog":
 		return true, false, false
-	}
-	if !strings.HasPrefix(arg, "--") && len(arg) > 1 && strings.ContainsAny(arg[1:], "asudfmFe") {
-		return true, false, false
-	}
-	if matchesAnyGitLongOpt(arg, gitTagReadOnlyNoConsumeLongOpts) ||
-		(!strings.HasPrefix(arg, "--") && len(arg) > 1 && strings.ContainsAny(arg[1:], "lv")) {
+	case "--list", "--verify", "--merged", "--no-merged":
 		return false, true, false
+	case "--format", "--sort", "--points-at", "--contains", "--no-contains":
+		return false, true, !hasEq
 	}
-	if matchesAnyGitLongOpt(arg, gitTagReadOnlyValueLongOpts) {
-		return false, true, !strings.Contains(arg, "=")
+	if !strings.HasPrefix(arg, "--") && len(arg) > 1 {
+		if strings.ContainsAny(arg[1:], "asudfmFe") {
+			return true, false, false
+		}
+		if strings.ContainsAny(arg[1:], "lv") {
+			return false, true, false
+		}
 	}
 	return false, false, false
 }
@@ -3994,7 +2633,7 @@ func isMutatingGitNotes(subArgs []string) bool {
 		if arg == "--" {
 			return false
 		}
-		if matchesGitLongOpt(arg, "ref", 1, false) {
+		if arg == "--ref" {
 			i++
 			continue
 		}
@@ -5085,7 +3724,7 @@ func classifyStewardkitCommand(
 	return cls
 }
 
-func unwrapStewardkitTestCmds(args []string, depth int, dialect shellDialect, st *shellParseState) {
+func unwrapStewardkitTestCmds(args []string, depth int, st *shellParseState) {
 	if st.truncated {
 		return
 	}
@@ -5133,7 +3772,7 @@ func unwrapStewardkitTestCmds(args []string, depth int, dialect shellDialect, st
 		if !st.chargeEvalNodes(len(argv)) {
 			return
 		}
-		emitCallTokens(argv, nil, depth+1, dialect, st)
+		emitCallTokens(argv, nil, depth+1, st)
 	}
 }
 
@@ -5525,30 +4164,25 @@ func checkSingleGitAddPath(
 	seen map[gitAddResolveKey]bool,
 	budget *guardPathBudget,
 ) (blockedPath string, limitExceeded bool) {
-	stripped, anchoredToRoot := stripGitPathspecMagic(rawPath)
-	if stripped == "" {
+	if rawPath == "" {
 		return "", false
 	}
-	if strings.ContainsRune(stripped, 0) {
+	if strings.ContainsRune(rawPath, 0) {
 		return prescreens.RedactSecretsInText(rawPath), false
 	}
-	targetBase := gitBase
-	if anchoredToRoot && resolvedRoot != "" {
-		targetBase = resolvedRoot
-	}
-	key := gitAddResolveKey{base: targetBase, path: stripped, home: tildeHome}
+	key := gitAddResolveKey{base: gitBase, path: rawPath, home: tildeHome}
 	if seen[key] {
 		return "", false
 	}
-	if !budget.charge(guardPathChargeBytes(targetBase, stripped, tildeHome)) {
+	if !budget.charge(guardPathChargeBytes(gitBase, rawPath, tildeHome)) {
 		return "", true
 	}
 	seen[key] = true
-	_, rel, inside, unresolvable := resolveTargetNormalizedPath(resolvedRoot, targetBase, stripped, tildeHome, platform)
+	_, rel, inside, unresolvable := resolveTargetNormalizedPath(resolvedRoot, gitBase, rawPath, tildeHome, platform)
 	if unresolvable {
 		return prescreens.RedactSecretsInText(rawPath), false
 	}
-	cand := stripped
+	cand := rawPath
 	if inside && rel != "" {
 		cand = rel
 	}
@@ -6080,12 +4714,11 @@ func evaluatePreToolUse(
 	}
 
 	// Fail closed when shell parsing hit a resource cap (command count, AST node
-	// budget, nested shell recursion cap, static brace expansion cap, or path
-	// resolution cap), LangBash syntax parse error, raw NUL byte, non-Bash
-	// dialect rejection, or working-directory change combined with a
-	// path-sensitive git/stewardkit command BEFORE consuming any allow-once token
-	// so truncated or rejected commands neither burn tokens nor bypass hard bans
-	// via `--action all`.
+	// budget, nested shell recursion cap, or path resolution cap), LangBash syntax
+	// parse error, raw NUL byte, non-Bash dialect rejection, or working-directory
+	// change combined with a path-sensitive git/stewardkit command BEFORE
+	// consuming any allow-once token so truncated or rejected commands neither
+	// burn tokens nor bypass hard bans via `--action all`.
 	if parsedShell.hasChdir && hasPathSensitiveCmd {
 		return denyGuardDecision(
 			cfg.Mode,

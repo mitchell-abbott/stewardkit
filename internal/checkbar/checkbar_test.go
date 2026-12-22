@@ -3183,6 +3183,72 @@ func TestCheckProtectedFilesGate(t *testing.T) {
 			}
 		})
 
+		// 1b. Direct YAML frontmatter parser edge-case parity (yaml/v4 Node).
+		t.Run("yaml_v4_frontmatter_edge_cases", func(t *testing.T) {
+			validCases := []struct {
+				name      string
+				raw       string
+				wantGenAt string
+				wantBody  string
+			}{
+				{
+					name:      "bom_crlf_double_quoted_and_exact_body",
+					raw:       "\ufeff---\r\nname: demo\r\ngenerated_at: \"2026-12-18T05:34:00Z\"\r\n---\r\n\r\n# Body\r\nLine 2\r\n",
+					wantGenAt: "2026-12-18T05:34:00Z",
+					wantBody:  "\n# Body\nLine 2\n",
+				},
+				{
+					name:      "single_quoted_and_nested_ignored",
+					raw:       "---\nmeta:\n  generated_at: '2000-01-01T00:00:00Z'\ngenerated_at: '2026-12-18T05:34:00Z'\n---\n# Body\n",
+					wantGenAt: "2026-12-18T05:34:00Z",
+					wantBody:  "# Body\n",
+				},
+				{
+					name:      "unquoted_timestamp_with_inline_comment",
+					raw:       "---\ngenerated_at: 2026-12-18T05:34:00Z # trailing comment\n---\n",
+					wantGenAt: "2026-12-18T05:34:00Z",
+					wantBody:  "",
+				},
+				{
+					name:      "closing_delimiter_at_eof_without_trailing_newline",
+					raw:       "---\ngenerated_at: \"2026-12-18T05:34:00Z\"\n---",
+					wantGenAt: "2026-12-18T05:34:00Z",
+					wantBody:  "",
+				},
+			}
+			for _, tc := range validCases {
+				gotGen, gotBody, ok := parseSpecialistFrontmatterAndBody(tc.raw)
+				if !ok || gotGen != tc.wantGenAt || gotBody != tc.wantBody {
+					t.Errorf("%s: got (%q, %q, %v), want (%q, %q, true)", tc.name, gotGen, gotBody, ok, tc.wantGenAt, tc.wantBody)
+				}
+			}
+
+			invalidCases := []struct {
+				name string
+				raw  string
+			}{
+				{name: "missing_opening_delim", raw: "generated_at: \"2026-12-18T05:34:00Z\"\n---\n# Body\n"},
+				{name: "unclosed_frontmatter", raw: "---\ngenerated_at: \"2026-12-18T05:34:00Z\"\n# Body\n"},
+				{name: "duplicate_generated_at", raw: "---\ngenerated_at: \"2026-12-18T05:34:00Z\"\ngenerated_at: \"2026-12-19T05:34:00Z\"\n---\n# Body\n"},
+				{name: "null_value", raw: "---\ngenerated_at: null\n---\n# Body\n"},
+				{name: "empty_value", raw: "---\ngenerated_at:\n---\n# Body\n"},
+				{name: "empty_string", raw: "---\ngenerated_at: \"\"\n---\n# Body\n"},
+				{name: "anchored_value", raw: "---\ngenerated_at: &ts \"2026-12-18T05:34:00Z\"\n---\n# Body\n"},
+				{name: "alias_value", raw: "---\nbase: &ts \"2026-12-18T05:34:00Z\"\ngenerated_at: *ts\n---\n# Body\n"},
+				{name: "explicit_tag", raw: "---\ngenerated_at: !!str \"2026-12-18T05:34:00Z\"\n---\n# Body\n"},
+				{name: "literal_block_scalar", raw: "---\ngenerated_at: |\n  2026-12-18T05:34:00Z\n---\n# Body\n"},
+				{name: "folded_block_scalar", raw: "---\ngenerated_at: >\n  2026-12-18T05:34:00Z\n---\n# Body\n"},
+				{name: "sequence_value", raw: "---\ngenerated_at: [\"2026-12-18T05:34:00Z\"]\n---\n# Body\n"},
+				{name: "mapping_value", raw: "---\ngenerated_at: {ts: \"2026-12-18T05:34:00Z\"}\n---\n# Body\n"},
+				{name: "nested_only", raw: "---\nmeta:\n  generated_at: \"2026-12-18T05:34:00Z\"\n---\n# Body\n"},
+			}
+			for _, tc := range invalidCases {
+				if gotGen, gotBody, ok := parseSpecialistFrontmatterAndBody(tc.raw); ok {
+					t.Errorf("%s: expected ok=false, got (%q, %q, true)", tc.name, gotGen, gotBody)
+				}
+			}
+		})
+
 		// 2. Newly added, deleted, legacy non-frontmatter base, and non-matching paths -> specialist_generated_at PASS.
 		t.Run("new_deleted_legacy_and_non_matching_paths", func(t *testing.T) {
 			h, r, pkt := setupSpecialistRepo(t, "repo", ".stewardkit/specialists")
