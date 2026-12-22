@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/wave3a-shared-engines-deps-borderline` | Dec 22, 2026, 1:33 PM CST | Round 2 Fixed — Ready for Re-Review | Wave 2B (Lane C purge + Wasm parser roadmap) cleared Round 3 frozen quad re-review (0 Code, 0/0/0/0 Security, 0/0/0/0 Performance, 0 Refactoring) and distinct final independent triage (0 kept findings). |
+| `refactor/wave3a-shared-engines-deps-borderline` | Dec 22, 2026, 1:33 PM CST | Round 3 Fixed — Ready for Final Re-Review | Wave 2B (Lane C purge + Wasm parser roadmap) cleared Round 3 frozen quad re-review (0 Code, 0/0/0/0 Security, 0/0/0/0 Performance, 0 Refactoring) and distinct final independent triage (0 kept findings). |
 
 ## Active Branch Steps & Kept Findings
 
@@ -33,6 +33,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `W3A-R1-5` | Keep | Performance (Medium) | Fixed | internal/findings/findings.go, internal/findings/hygiene.go, internal/findings/list.go — Reused a single parsed mdutil.Document and FencedCodeLineMask across findings table lookup and mutation helpers, removing redundant re-parse wrappers. |
 | `W3A-R1-6` | Keep | Refactoring (Low) | Fixed | internal/skills/audit_surfaces.go, internal/testparity/parity.go, internal/testparity/scaffold_write.go — Removed empty unexported passthrough wrappers matchAuditPathPattern and posixPathMatch and called gitutil.MatchAuditPathPattern and gitutil.PosixPathMatch directly. |
 | `W3A-R1-7` | Keep | Refactoring (Low) | Fixed | internal/gitutil/staged.go & internal/findings/hygiene.go — Exported gitutil.IsFatalCatFileStderr and removed the duplicated unexported isFatalCatFileStderr helper in internal/findings/hygiene.go. |
+| `W3A-R2-1` | Keep | Code (Low) | Fixed | docs/how-it-works.md & docs/tests.md — Removed stale extension.Table claim for internal/mdutil (documenting block-only parser.DefaultBlockParsers() + linear-time inline-code/table helpers) and aligned TestGoModMinimalDependencyContract direct require entries with wave1_contracts_test.go. |
 
 ## Completed Branches
 
