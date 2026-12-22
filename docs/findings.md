@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/wave3a-shared-engines-deps-borderline` | Dec 22, 2026, 1:33 PM CST | Round 3 Fixed — Ready for Final Re-Review | Wave 2B (Lane C purge + Wasm parser roadmap) cleared Round 3 frozen quad re-review (0 Code, 0/0/0/0 Security, 0/0/0/0 Performance, 0 Refactoring) and distinct final independent triage (0 kept findings). |
+| `refactor/wave3a-shared-engines-deps-borderline` | Dec 22, 2026, 1:33 PM CST | Completed (Dec 22, 2026, 2:01 PM CST) | Wave 3A shared engines (gitutil.StagedSnapshot, porcelain, untracked_diff, fsutil os.Root walkers, internal/mdutil via goldmark, doublestar/v4 globs), go-toml/v2/unstable config backfill, and hooks guard B1/B2/B4 cleanups cleared frozen Round 3 sweep cleanly across code-review, security-audit, performance-audit, refactoring, and independent triage |
 
 ## Active Branch Steps & Kept Findings
 
@@ -39,6 +39,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `refactor/wave3a-shared-engines-deps-borderline` | Dec 22, 2026, 1:33 PM CST | Dec 22, 2026, 2:01 PM CST | — | Wave 3A shared engines (gitutil.StagedSnapshot, porcelain, untracked_diff, fsutil os.Root walkers, internal/mdutil via goldmark, doublestar/v4 globs), go-toml/v2/unstable config backfill, and hooks guard B1/B2/B4 cleanups cleared frozen Round 3 sweep cleanly across code-review, security-audit, performance-audit, refactoring, and independent triage |
 | `refactor/wave2b-checkbar-findings-nits-purge` | Dec 22, 2026, 10:13 AM CST | Dec 22, 2026, 11:25 AM CST | — | Wave 2B (Lane C purge + Wasm parser roadmap) cleared Round 3 frozen quad re-review (0 Code, 0/0/0/0 Security, 0/0/0/0 Performance, 0 Refactoring) and distinct final independent triage (0 kept findings). |
 | `refactor/wave2a-python-prescreens-purge` | Dec 21, 2026, 11:57 PM CST | Dec 22, 2026, 12:38 AM CST | — | Wave 2A complete (net -6,075 lines): purged D-A1..D-A5 false-path bloat across internal/testparsers and internal/prescreens with zero new dependencies, unified Python doc-reader scanning under DocReaderModeLexer, and verified O(N) bounds across all scanners. Round 3 frozen quad review clean (0/0/0/0). |
 | `refactor/wave1b-skills-validate-purge` | Dec 21, 2026, 10:37 PM CST | Dec 21, 2026, 11:05 PM CST | — | Wave 1B complete (net -5,027 lines): purged Category A1-A4 false-path bloat from internal/skills/validate.go, deleted redundant promotion frontmatter re-parser, and consolidated all internal/skills YAML parsers onto go.yaml.in/yaml/v4 (zero alias expansion, zero new deps). Round 3 frozen quad review clean (0/0/0/0). |
