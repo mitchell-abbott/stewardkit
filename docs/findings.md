@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/wave1b-skills-validate-purge` | Dec 21, 2026, 10:37 PM CST | Round 2 class fixes implemented | Round 2 Pre-Commit Fix-Verification Triage & fresh frozen re-review |
+| `refactor/wave1b-skills-validate-purge` | Dec 21, 2026, 10:37 PM CST | Round 3 closed-class fix implemented | Round 3 Pre-Commit Fix-Verification Triage & fresh frozen re-review with --ack-non-convergence |
 
 ## Active Branch Steps & Kept Findings
 
@@ -30,6 +30,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `W1B-R1-5` | Keep | Bar #4 (Medium) | Fixed | docs/configuration.md, docs/how-it-works.md — updated stale Gate B/E HTML-comment and inline-code-span prose to match post-Wave-1B behavior. |
 | `W1B-R1-6` | Keep | Tier 2 Simplification (Low) | Fixed | internal/skills/tailor_context.go — extracted yamlMappingScalar helper to reduce nesting depth in parsePubspecYAMLSummary and parseChartYAMLSummary. |
 | `W1B-R1-7` | Keep | Tier 2 Simplification (Low) | Fixed | internal/skills/validate.go — extracted decodeStrictFrontmatterScalar to split decodeStrictFrontmatterYAML losslessly. |
+| `W1B-R2-SEC-1` | Keep | Bar #1 / Bar #3 (Medium) | Fixed | internal/skills/validate.go — closed O(1) neverMindRE (Hard Bans/never mind) straddle across winStart in isClauseNegated and changed neverMindRE replacement from space to comma to close whitespace-bridging sibling across withoutDirectRE and multi-word directProhibitorRE branches (owner-approved Round 3 closed-class fix). |
 
 ## Completed Branches
 

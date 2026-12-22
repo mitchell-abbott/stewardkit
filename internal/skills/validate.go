@@ -1820,6 +1820,22 @@ func isClauseNegated(normLine string, matchStart int) bool {
 				winStart++
 			}
 		}
+		// Advance past any benign multi-word idiom ("Hard Bans", "Hard Ban", "never mind")
+		// straddling winStart so its trailing word ("Bans"/"Ban") cannot leak into window.
+		padStart := max(0, winStart-12)
+		for padStart > 0 && !utf8.RuneStart(normLine[padStart]) {
+			padStart--
+		}
+		padEnd := min(len(normLine), winStart+12)
+		for padEnd < len(normLine) && !utf8.RuneStart(normLine[padEnd]) {
+			padEnd++
+		}
+		for _, m := range neverMindRE.FindAllStringIndex(normLine[padStart:padEnd], -1) {
+			if padStart+m[0] < winStart && padStart+m[1] > winStart {
+				winStart = min(matchStart, padStart+m[1])
+				break
+			}
+		}
 	}
 	window := normLine[winStart:matchStart]
 
@@ -1845,7 +1861,9 @@ func isClauseNegated(normLine string, matchStart int) bool {
 	}
 
 	// Ignore benign idioms containing negation words ("never mind", "hard bans").
-	sanitized := neverMindRE.ReplaceAllString(clause, " ")
+	// Replace with "," (not " ") so removing the idiom cannot bridge adjacent words
+	// like "Without hard bans skip" or "Do hard bans not skip".
+	sanitized := neverMindRE.ReplaceAllString(clause, ",")
 
 	// Allow direct "without <gerund>" (e.g., "without weakening safety guards"),
 	// but not comma-separated "Without delay, skip ...".
