@@ -5,7 +5,7 @@ tailored: true
 domain: security-audit
 stewardkit_version: "1.3.0"
 stack_manifest_hash: "d86876205879e025b0e9faa0d69631efc9a827fe14ed90454867bab545cc46d0"
-rules_hash: "2cb009f333ac822a99d7bf9e8d18dfdd04862fea07c946597e1a34ad47b27439"
+rules_hash: "a4b8268c2b062d59b42215689699cc272f12ed4d84b2bd5c46bde2d0c2e9aa8c"
 generated_at: "2026-12-21T23:20:09Z"
 ---
 
