@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `chore/sync-stewardkit-v130` | — | Completed (Dec 21, 2026, 7:35 PM CST) | Round 1 DOUBLE-CLEAN (Code Review 0, Security Audit 0/0/0/0, Final Triage 0 kept/0 follow-ups/0 nits); backfilled v1.3.0 [stewardkit.bar] defaults in .stewardkit.toml and synced specialist rules_hash preserving generated_at verbatim. |
+| `refactor/wave1a-hooks-and-existing-deps` | Dec 21, 2026, 9:34 PM CST | Round 2 class fixes implemented | Round 2 Pre-Commit Fix-Verification Triage & fresh frozen re-review |
 
 ## Active Branch Steps & Kept Findings
 
@@ -23,6 +23,11 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R6-2` | Dropped | Bar #3 (Medium) | Dropped | internal/hooks/guard.go — added bounded unwrapGitEmbeddedCommands unwrapping static inline commands in git rebase -x/--exec, git submodule foreach, git bisect run, and inline git -c alias.<name>=... <name> under recursion/byte/AST limits and hasChdir. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `PRE130C-R7-1` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — extracted shared emitGitUseShellArgv (handling whitespace, shell metacharacters, and {} braces) across both unwrapGitSubmoduleForeach and unwrapGitBisectRun. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `PRE130C-R7-2` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — replaced inline git -c alias.* unwrapping with strict fail-closed shell_parse_limit (before allow-once) across all inline alias channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*), eliminating custom alias splitting and chained-alias bypasses. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
+| `W1A-R1-1` | Keep | Bar #1/#3 (High) | Closed | internal/testparsers/helm.go — memoized per-document yaml.Node scalar/item lookups, added cumulative maxHelmVisitedNodes work cap and eager TestOutputBudget inside extracted helmExtractTests closing YAML alias amplification DoS and complexity hotspot (SEC-1/PERF-W1A-1/REF-R1-2). |
+| `W1A-R1-2` | Keep | Bar #1 (High) | Closed | internal/testparsers/bats.go — switched batsNormalizeTaggedHeaders to streaming syntax.Parser.Words with O(len(line)) multiline fallback fixing single-line, pipeline-body, and multiline tagged Bats 1.8+ @test headers (REF-R1-1). |
+| `W1A-R1-3` | Keep | Bar #3 (High) | Closed | internal/hooks/guard.go — scoped --squash (commit) and --include (am) by subcommand in isGitHookBypassLongValueFlag so boolean --squash/--include on sibling git subcommands cannot swallow --no-verify/-n. |
+| `W1A-R1-4` | Keep | Bar #2 (Medium) | Closed | internal/hooks/guard.go — added optional-attached-arg stop bytes (u on commit, S on commit/am/merge/cherry-pick/rebase/pull) in short-flag cluster scanning fixing false positives on -auno/-aSjohn. |
+| `W1A-R1-5` | Keep | Bar #4 (Medium) | Closed | docs/how-it-works.md, docs/configuration.md — removed deleted wrapper names (time, noglob, nocorrect, nohup, nice, timeout) and clarified zsh vs non-Bash inline subshell wording. |
 
 ## Completed Branches
 

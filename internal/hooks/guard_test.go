@@ -4335,6 +4335,17 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			{"R6-1 git cherry-pick -sx --no-verify", "git cherry-pick -sx --no-verify HEAD", "git_hook_bypass", "--no-verify"},
 			{"R6-1 git cherry-pick -S --no-verify", "git cherry-pick -S --no-verify HEAD", "git_hook_bypass", "--no-verify"},
 			{"R6-1 git pull -j 2 --no-verify", "git pull -j 2 --no-verify", "git_hook_bypass", "--no-verify"},
+			// W1A-R1-3: subcommand-scoped --squash (commit-only) & --include (am-only)
+			{"W1A-R1-3 git merge --squash --no-verify", "git merge --squash --no-verify feat", "git_hook_bypass", "--no-verify"},
+			{"W1A-R1-3 git pull --squash --no-verify", "git pull --squash --no-verify origin feat", "git_hook_bypass", "--no-verify"},
+			{"W1A-R1-3 git commit --include --no-verify", "git commit --include --no-verify -m msg", "git_hook_bypass", "--no-verify"},
+			{"W1A-R1-3 git commit --include -n", "git commit --include -n -m msg", "git_hook_bypass", "git commit -n"},
+			// W1A-R1-4: optional-attached-arg short flags u/S inside short clusters
+			{"W1A-R1-4 git commit -nu", "git commit -nu -m msg", "git_hook_bypass", "git commit -n"},
+			{"W1A-R1-4 git commit -nSjohn", "git commit -nSjohn -m msg", "git_hook_bypass", "git commit -n"},
+			{"W1A-R1-4 git commit -au -n", "git commit -au -n -m msg", "git_hook_bypass", "git commit -n"},
+			{"W1A-R1-4 git commit -aS -n", "git commit -aS -n -m msg", "git_hook_bypass", "git commit -n"},
+			{"W1A-R1-4 git merge -Sm --no-verify", "git merge -Sm --no-verify feat", "git_hook_bypass", "--no-verify"},
 		} {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 				Cwd:       repo,
@@ -4365,6 +4376,11 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			{"R6-1 allow git rebase -n (no-stat)", "git rebase -n main"},
 			{"R6-1 allow git pull -n (no-stat)", "git pull -n origin main"},
 			{"R6-1 allow git cherry-pick -n (no-commit)", "git cherry-pick -n HEAD"},
+			{"W1A-R1-3 allow git commit --squash HEAD", "git commit --squash HEAD -m msg"},
+			{"W1A-R1-3 allow git am --include foo", "git am --include foo patch"},
+			{"W1A-R1-4 allow git commit -auno", `git commit -auno -m "msg"`},
+			{"W1A-R1-4 allow git commit -aSjohn@example.com", `git commit -aSjohn@example.com -m "msg"`},
+			{"W1A-R1-4 allow git am -3Sjohn@example.com", "git am -3Sjohn@example.com patch.mbox"},
 		} {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 				Cwd:       repo,

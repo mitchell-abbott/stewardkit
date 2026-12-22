@@ -84,12 +84,62 @@ func batsUnescapeDblQuotedLit(raw string) string {
 	return out.String()
 }
 
+func batsWordIsAtTest(w *syntax.Word) bool {
+	return w != nil && w.Lit() == "@test"
+}
+
 func batsWordStartsWithOption(w *syntax.Word) bool {
 	if w == nil || len(w.Parts) == 0 {
 		return false
 	}
 	lit, ok := w.Parts[0].(*syntax.Lit)
 	return ok && strings.HasPrefix(lit.Value, "--")
+}
+
+func batsNormalizeTaggedLine(lineParser *syntax.Parser, line, trimmed string) (string, bool) {
+	wordIdx := 0
+	sawOption := false
+	lastOptEnd := 0
+	offset := 0
+
+	for w, err := range lineParser.WordsSeq(strings.NewReader(line)) {
+		if err != nil {
+			break
+		}
+		if wordIdx == 0 {
+			if !batsWordIsAtTest(w) {
+				return "", false
+			}
+			wordIdx++
+			continue
+		}
+		if batsWordStartsWithOption(w) {
+			sawOption = true
+			lastOptEnd = int(w.End().Offset())
+			wordIdx++
+			continue
+		}
+		if !sawOption {
+			return "", false
+		}
+		offset = int(w.Pos().Offset())
+		break
+	}
+
+	if !sawOption {
+		return "", false
+	}
+	if offset == 0 && lastOptEnd > 0 && lastOptEnd < len(line) {
+		rest := strings.TrimLeft(line[lastOptEnd:], " \t")
+		if rest != "" && !strings.HasPrefix(rest, "--") {
+			offset = len(line) - len(rest)
+		}
+	}
+	if offset <= 0 || offset >= len(line) {
+		return "", false
+	}
+	indent := line[:len(line)-len(trimmed)]
+	return indent + "@test " + line[offset:], true
 }
 
 // batsNormalizeTaggedHeaders strips Bats 1.8+ `@test --tags=...` option words
@@ -114,28 +164,10 @@ func batsNormalizeTaggedHeaders(source string) string {
 		if !strings.HasPrefix(after, "--") {
 			continue
 		}
-		file, err := lineParser.Parse(strings.NewReader(line), "")
-		if err != nil || file == nil || len(file.Stmts) != 1 {
-			continue
+		if rewritten, ok := batsNormalizeTaggedLine(lineParser, line, trimmed); ok {
+			lines[i] = rewritten
+			changed = true
 		}
-		ce, ok := file.Stmts[0].Cmd.(*syntax.CallExpr)
-		if !ok || len(ce.Args) < 3 || ce.Args[0].Lit() != "@test" {
-			continue
-		}
-		argIdx := 1
-		for argIdx < len(ce.Args) && batsWordStartsWithOption(ce.Args[argIdx]) {
-			argIdx++
-		}
-		if argIdx == 1 || argIdx >= len(ce.Args) {
-			continue
-		}
-		offset := int(ce.Args[argIdx].Pos().Offset())
-		if offset <= 0 || offset >= len(line) {
-			continue
-		}
-		indent := line[:len(line)-len(trimmed)]
-		lines[i] = indent + "@test " + line[offset:]
-		changed = true
 	}
 	if !changed {
 		return source

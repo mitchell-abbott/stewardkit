@@ -169,11 +169,20 @@ func TestBatsDiscoveryHandlesQuotedTagsHeredocsCommentsAndDynamicTitles(t *testi
 		}, 5,
 	)
 
-	// Multi-byte UTF-8 inside --tags option preserves exact byte offset of test title.
+	// Multi-byte UTF-8 inside --tags option preserves exact byte offset of test title,
+	// plus single-line, header-line pipeline, and multiline description tagged @test blocks.
 	seiAssertDiscover(t, t.TempDir(), "utf8_tags.bats",
-		"@test --tags=\"日本語,ci\" \"runs utf8 tagged\" {\n  true\n}\n",
-		DiscoverBatsTests, "bats utf8 tags",
-		[]string{"runs utf8 tagged"}, 0,
+		"@test --tags=\"日本語,ci\" \"runs utf8 tagged\" {\n  true\n}\n"+
+			"@test --tags=slow \"runs fast\" { true; }\n"+
+			"@test --tags=slow \"pipe\" { echo hi | grep hi; }\n"+
+			"@test --tags=slow \"line one\nline two\" {\n  true\n}\n",
+		DiscoverBatsTests, "bats tagged edge cases",
+		[]string{
+			"runs utf8 tagged",
+			"runs fast",
+			"pipe",
+			"line one\nline two",
+		}, 0,
 	)
 }
 

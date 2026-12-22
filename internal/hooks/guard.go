@@ -1649,7 +1649,7 @@ func parseGuardShellCommandsWithPlatform(cmdStr, platform string) parsedGuardShe
 // trailing bytes belong to that flag's attached argument and consumesNext is
 // true iff it is the last byte. Any byte in targetFlags encountered before a
 // value flag sets hitTarget = true.
-func scanShortFlagCluster(arg, valueFlags, targetFlags string) (hitTarget bool, consumesNext bool) {
+func scanShortFlagClusterOpt(arg, valueFlags, optValueFlags, targetFlags string) (hitTarget bool, consumesNext bool) {
 	if len(arg) < 2 || arg[0] != '-' || strings.HasPrefix(arg, "--") {
 		return false, false
 	}
@@ -1661,8 +1661,15 @@ func scanShortFlagCluster(arg, valueFlags, targetFlags string) (hitTarget bool, 
 		if valueFlags != "" && strings.IndexByte(valueFlags, c) >= 0 {
 			return hitTarget, i == len(arg)-1
 		}
+		if optValueFlags != "" && strings.IndexByte(optValueFlags, c) >= 0 {
+			return hitTarget, false
+		}
 	}
 	return hitTarget, false
+}
+
+func scanShortFlagCluster(arg, valueFlags, targetFlags string) (hitTarget bool, consumesNext bool) {
+	return scanShortFlagClusterOpt(arg, valueFlags, "", targetFlags)
 }
 
 func isEnvAssignmentToken(tok string) bool {
@@ -2094,13 +2101,17 @@ func isForcePushCommand(subcmd string, subArgs []string) bool {
 	return false
 }
 
-func isGitHookBypassLongValueFlag(arg string) bool {
+func isGitHookBypassLongValueFlag(subcmd, arg string) bool {
 	switch arg {
+	case "--squash":
+		return subcmd == "commit"
+	case "--include":
+		return subcmd == "am"
 	case "--message", "--file", "--reedit-message", "--reuse-message",
-		"--fixup", "--squash", "--template", "--author", "--date",
+		"--fixup", "--template", "--author", "--date",
 		"--cleanup", "--trailer", "--pathspec-from-file",
 		"--strategy", "--strategy-option", "--into-name",
-		"--mainline", "--directory", "--exclude", "--include",
+		"--mainline", "--directory", "--exclude",
 		"--whitespace", "--patch-format", "--quoted-cr",
 		"--onto", "--exec", "--empty",
 		"--push-option", "--repo", "--receive-pack",
@@ -2112,24 +2123,24 @@ func isGitHookBypassLongValueFlag(arg string) bool {
 	}
 }
 
-func gitSubcommandShortFlagSpec(subcmd string) (valueFlags, targetFlags string) {
+func gitSubcommandShortFlagSpec(subcmd string) (valueFlags, optValueFlags, targetFlags string) {
 	switch subcmd {
 	case "commit":
-		return "mFcCt", "n"
+		return "mFcCt", "uS", "n"
 	case "push":
-		return "o", ""
+		return "o", "", ""
 	case "merge":
-		return "mFsX", ""
+		return "mFsX", "S", ""
 	case "cherry-pick":
-		return "mX", ""
+		return "mX", "S", ""
 	case "am":
-		return "pC", "n"
+		return "pC", "S", "n"
 	case "rebase":
-		return "sXxC", ""
+		return "sXxC", "S", ""
 	case "pull":
-		return "sXoj", ""
+		return "sXoj", "S", ""
 	default:
-		return "", ""
+		return "", "", ""
 	}
 }
 
@@ -2323,7 +2334,7 @@ func isGitHookBypassCommand(sc parsedShellCmd) (bool, string) {
 	if !gitNoVerifyBypassSubcmds[sc.gitSub] {
 		return false, ""
 	}
-	valueFlags, targetFlags := gitSubcommandShortFlagSpec(sc.gitSub)
+	valueFlags, optValueFlags, targetFlags := gitSubcommandShortFlagSpec(sc.gitSub)
 	for i := 0; i < len(sc.gitArgs); i++ {
 		arg := sc.gitArgs[i]
 		if arg == "--" {
@@ -2335,15 +2346,12 @@ func isGitHookBypassCommand(sc parsedShellCmd) (bool, string) {
 		if arg == "--no-verify" {
 			return true, fmt.Sprintf("git %s --no-verify is forbidden by StewardKit workflow rules (never bypass git hooks)", sc.gitSub)
 		}
-		if isGitHookBypassLongValueFlag(arg) {
+		if isGitHookBypassLongValueFlag(sc.gitSub, arg) {
 			i++
 			continue
 		}
-		if (sc.gitSub == "commit" && strings.HasPrefix(arg, "-u")) || strings.HasPrefix(arg, "-S") {
-			continue
-		}
 		if !strings.HasPrefix(arg, "--") && len(arg) > 1 {
-			hitTarget, consumesNext := scanShortFlagCluster(arg, valueFlags, targetFlags)
+			hitTarget, consumesNext := scanShortFlagClusterOpt(arg, valueFlags, optValueFlags, targetFlags)
 			if hitTarget {
 				return true, fmt.Sprintf("git %s -n (--no-verify) is forbidden by StewardKit workflow rules (never bypass git hooks)", sc.gitSub)
 			}
@@ -4704,12 +4712,11 @@ func evaluatePreToolUse(
 	}
 
 	// Fail closed when shell parsing hit a resource cap (command count, AST node
-	// budget, nested shell recursion cap, static brace expansion cap, or path
-	// resolution cap), LangBash syntax parse error, raw NUL byte, non-Bash
-	// dialect rejection, or working-directory change combined with a
-	// path-sensitive git/stewardkit command BEFORE consuming any allow-once token
-	// so truncated or rejected commands neither burn tokens nor bypass hard bans
-	// via `--action all`.
+	// budget, nested shell recursion cap, or path resolution cap), LangBash syntax
+	// parse error, raw NUL byte, non-Bash dialect rejection, or working-directory
+	// change combined with a path-sensitive git/stewardkit command BEFORE
+	// consuming any allow-once token so truncated or rejected commands neither
+	// burn tokens nor bypass hard bans via `--action all`.
 	if parsedShell.hasChdir && hasPathSensitiveCmd {
 		return denyGuardDecision(
 			cfg.Mode,

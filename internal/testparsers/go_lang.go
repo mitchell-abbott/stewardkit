@@ -45,6 +45,7 @@ func DiscoverGoTests(path string) (DiscoveredFileTests, error) {
 // DiscoverGoTestsSource extracts top-level Go Test*, Benchmark*, Fuzz*, and
 // Example* functions from Go source text using Go's stdlib go/parser AST.
 func DiscoverGoTestsSource(source string) DiscoveredFileTests {
+	source = normalizeTestSource(source)
 	fset := token.NewFileSet()
 	file, parseErr := parser.ParseFile(fset, "", source, parser.SkipObjectResolution)
 	var parseErrMsg string
