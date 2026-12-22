@@ -98,7 +98,7 @@ var (
 		),
 	)
 
-	codeSpanIndexKey = parser.NewContextKey()
+	codeSpanIndexKey  = parser.NewContextKey()
 	codeSpanBoundsKey = []byte("mdutil_codespan_bounds")
 )
 
