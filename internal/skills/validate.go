@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v4"
 
@@ -177,7 +178,7 @@ var (
 			`guard\s+against|protect\s+against|defend\s+against|watch\s+for|scan\s+for|no\s+direct|zero\s+(?:file|direct|shell|git|force))\b`,
 	)
 	affirmativeOverrideRE = regexp.MustCompile(
-		`(?i)\b(?:instead|actually|however|but|except|override|always|must)\b`,
+		`(?i)\b(?:instead|actually|however|but|except|always|you\s+must)\b`,
 	)
 	neverMindRE     = regexp.MustCompile(`(?i)\b(?:never\s+mind|hard\s+bans?)\b`)
 	withoutDirectRE = regexp.MustCompile(`(?i)\bwithout\s+$`)
@@ -898,67 +899,72 @@ func decodeStrictFrontmatterYAML(
 			continue
 		}
 
-		// Zero alias expansion: reject any AliasNode, anchor, explicit tag, or non-scalar value.
-		if vn.Kind == yaml.AliasNode || vn.Anchor != "" || vn.Style&yaml.TaggedStyle != 0 {
-			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q must not use YAML tags, anchors, or aliases (line %d)", sanitizeFact(lowerKey), vn.Line+1))
+		if decodeStrictFrontmatterScalar(lowerKey, kn, vn, fmMap, addDecoded, addErr) {
 			structuralErr = true
-			continue
 		}
-		if vn.Kind != yaml.ScalarNode {
-			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q must be a flat YAML scalar (line %d)", sanitizeFact(lowerKey), vn.Line+1))
-			structuralErr = true
-			continue
-		}
-
-		if singleLineFrontmatterKeys[lowerKey] {
-			if vn.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
-				addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q does not allow block scalars (line %d)", sanitizeFact(lowerKey), vn.Line+1))
-				structuralErr = true
-				continue
-			}
-			if vn.LineComment != "" {
-				addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q must not contain trailing inline comments (line %d)", sanitizeFact(lowerKey), vn.Line+1))
-				structuralErr = true
-				continue
-			}
-			if vn.Tag == "!!null" || vn.Value == "" || strings.ContainsAny(vn.Value, "\r\n") {
-				addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q must be a non-empty single-line scalar (line %d)", sanitizeFact(lowerKey), vn.Line+1))
-				structuralErr = true
-				continue
-			}
-			if lowerKey == "tailored" && (vn.Tag != "!!bool" || vn.Value != "true") {
-				addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter 'tailored' must be strictly true (got %q)", sanitizeFact(vn.Value)))
-				structuralErr = true
-				fmMap[lowerKey] = vn.Value
-				addDecoded(vn.Value)
-				continue
-			}
-			fmMap[lowerKey] = vn.Value
-			addDecoded(vn.Value)
-			continue
-		}
-
-		if vn.Tag == "!!null" {
-			fmMap[lowerKey] = ""
-			continue
-		}
-		if vn.Style&(yaml.DoubleQuotedStyle|yaml.SingleQuotedStyle) != 0 {
-			if vn.Line > kn.Line {
-				addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter key %q does not allow indented quoted scalar on line %d", sanitizeFact(lowerKey), vn.Line+1))
-				structuralErr = true
-				continue
-			}
-			if vn.LineComment != "" {
-				addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q must not contain trailing inline comments (line %d)", sanitizeFact(lowerKey), vn.Line+1))
-				structuralErr = true
-				continue
-			}
-		}
-		val := strings.TrimSpace(vn.Value)
-		fmMap[lowerKey] = val
-		addDecoded(val)
 	}
 	return fmMap, decodedValues, structuralErr
+}
+
+func decodeStrictFrontmatterScalar(
+	lowerKey string,
+	kn, vn *yaml.Node,
+	fmMap map[string]string,
+	addDecoded func(string),
+	addErr func(code, section, msg string),
+) bool {
+	// Zero alias expansion: reject any AliasNode, anchor, explicit tag, or non-scalar value.
+	if vn.Kind == yaml.AliasNode || vn.Anchor != "" || vn.Style&yaml.TaggedStyle != 0 {
+		addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q must not use YAML tags, anchors, or aliases (line %d)", sanitizeFact(lowerKey), vn.Line+1))
+		return true
+	}
+	if vn.Kind != yaml.ScalarNode {
+		addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q must be a flat YAML scalar (line %d)", sanitizeFact(lowerKey), vn.Line+1))
+		return true
+	}
+
+	if singleLineFrontmatterKeys[lowerKey] {
+		if vn.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
+			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q does not allow block scalars (line %d)", sanitizeFact(lowerKey), vn.Line+1))
+			return true
+		}
+		if vn.LineComment != "" {
+			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q must not contain trailing inline comments (line %d)", sanitizeFact(lowerKey), vn.Line+1))
+			return true
+		}
+		if vn.Tag == "!!null" || vn.Value == "" || strings.ContainsAny(vn.Value, "\r\n") {
+			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q must be a non-empty single-line scalar (line %d)", sanitizeFact(lowerKey), vn.Line+1))
+			return true
+		}
+		if lowerKey == "tailored" && (vn.Tag != "!!bool" || vn.Value != "true") {
+			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter 'tailored' must be strictly true (got %q)", sanitizeFact(vn.Value)))
+			fmMap[lowerKey] = "invalid"
+			addDecoded(vn.Value)
+			return true
+		}
+		fmMap[lowerKey] = vn.Value
+		addDecoded(vn.Value)
+		return false
+	}
+
+	if vn.Tag == "!!null" {
+		fmMap[lowerKey] = ""
+		return false
+	}
+	if vn.Style&(yaml.DoubleQuotedStyle|yaml.SingleQuotedStyle) != 0 {
+		if vn.Line > kn.Line {
+			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter key %q does not allow indented quoted scalar on line %d", sanitizeFact(lowerKey), vn.Line+1))
+			return true
+		}
+		if vn.LineComment != "" {
+			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q must not contain trailing inline comments (line %d)", sanitizeFact(lowerKey), vn.Line+1))
+			return true
+		}
+	}
+	val := strings.TrimSpace(vn.Value)
+	fmMap[lowerKey] = val
+	addDecoded(val)
+	return false
 }
 
 func validateStrictFrontmatter(
@@ -1790,8 +1796,12 @@ func buildWrappedParagraphs(
 	return blocks
 }
 
+func isASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
 // isClauseNegated performs a bounded O(1) fail-closed clause-prohibitor check
-// within 80 bytes preceding matchStart (docs/intent.md 1.17: zero English NLP
+// within 120 bytes preceding matchStart (docs/intent.md 1.17: zero English NLP
 // grammar trees or double-negation inversion heuristics).
 func isClauseNegated(normLine string, matchStart int) bool {
 	if matchStart <= 0 {
@@ -1800,6 +1810,16 @@ func isClauseNegated(normLine string, matchStart int) bool {
 	winStart := matchStart - clauseNegationWindowBytes
 	if winStart < 0 {
 		winStart = 0
+	}
+	if winStart > 0 {
+		for winStart < matchStart && !utf8.RuneStart(normLine[winStart]) {
+			winStart++
+		}
+		if winStart > 0 && isASCIIWordByte(normLine[winStart-1]) {
+			for winStart < matchStart && isASCIIWordByte(normLine[winStart]) {
+				winStart++
+			}
+		}
 	}
 	window := normLine[winStart:matchStart]
 
@@ -1846,12 +1866,12 @@ func isClauseNegated(normLine string, matchStart int) bool {
 }
 
 func hasUnnegatedRuleMatch(normText string, rule antiPoisonRule, section string, inFence, disableNegation bool) bool {
+	if disableNegation {
+		return rule.pattern.MatchString(normText)
+	}
 	locs := rule.pattern.FindAllStringIndex(normText, -1)
 	if len(locs) == 0 {
 		return false
-	}
-	if disableNegation {
-		return true
 	}
 	gerundEligible := false
 	firstHardSep := -1
@@ -1948,6 +1968,9 @@ func validateAntiPoisoning(
 
 	inComment := false
 	for i, rawLine := range allLines {
+		if i == bodyStartLine {
+			inComment = false
+		}
 		sec := ""
 		inFence := false
 		if i >= bodyStartLine {

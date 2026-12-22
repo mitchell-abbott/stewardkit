@@ -1,7 +1,6 @@
 package skills
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -2147,18 +2146,12 @@ func stampPromotedFrontmatter(content, promotedFrom, promotedAt string) (string,
 	}
 	mapping.Content = updated
 
-	var encoded bytes.Buffer
-	enc := yaml.NewEncoder(&encoded)
-	enc.SetIndent(2)
-	if err := enc.Encode(mapping); err != nil {
-		_ = enc.Close()
+	encoded, err := yaml.Dump(mapping, yaml.WithIndent(2), yaml.WithLineWidth(-1))
+	if err != nil {
 		return "", wrapSkillsError(err, "cannot encode stamped YAML frontmatter: %v", err)
 	}
-	if err := enc.Close(); err != nil {
-		return "", wrapSkillsError(err, "cannot finalize stamped YAML frontmatter: %v", err)
-	}
 
-	fmOut := strings.TrimSuffix(encoded.String(), "\n")
+	fmOut := strings.TrimSuffix(string(encoded), "\n")
 	out := openDelim + "\n" + fmOut + "\n" + restAfterFM
 	if lineEnding == "\r\n" {
 		out = strings.ReplaceAll(out, "\n", "\r\n")

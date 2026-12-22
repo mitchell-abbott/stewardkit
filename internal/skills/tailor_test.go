@@ -757,6 +757,50 @@ func TestInspectRepoContextContainmentSizeCapAndSecretRedaction(t *testing.T) {
 			}
 		}
 
+		// CR-1: unquoted inline provider tokens in YAML manifests must NOT break yaml.Unmarshal
+		// via pre-parse `***REDACTED***` alias corruption, while preserving full extraction + zero leakage.
+		unquotedYAMLManifests := []struct {
+			file       string
+			content    string
+			wantRT     string
+			wantDep    string
+			wantScript string
+		}{
+			{
+				file:    "pubspec.yaml",
+				content: "name: demo\napi_token: " + ghpTok + "\nenvironment:\n  sdk: '>=3.5.0 <4.0.0'\ndependencies:\n  http: ^1.2.0\n  leaked: " + ghpTok + "\n",
+				wantRT:  "dart >=3.5.0 <4.0.0",
+				wantDep: "http",
+			},
+			{
+				file:    "Chart.yaml",
+				content: "apiVersion: v2\nappVersion: 1.4.0\ntoken: " + ghpTok + "\ndependencies:\n  - name: " + ghpTok + "\n  - name: redis\n",
+				wantRT:  "helm v2, app 1.4.0",
+				wantDep: "redis",
+			},
+			{
+				file:       "docker-compose.yml",
+				content:    "services:\n  api:\n    environment:\n      GH_TOKEN: " + ghpTok + "\n  worker:\n    image: alpine\n",
+				wantScript: "service:worker",
+			},
+		}
+		for _, tc := range unquotedYAMLManifests {
+			sum := extractManifestSummary(tc.file, tc.content)
+			joined := sum.Runtime + " " + strings.Join(sum.KeyDeps, " ") + " " + strings.Join(sum.Scripts, " ")
+			if strings.Contains(joined, "aB3d") || strings.Contains(joined, ghpTok) {
+				t.Errorf("unquoted YAML manifest %s leaked secret in summary: %+v", tc.file, sum)
+			}
+			if tc.wantRT != "" && sum.Runtime != tc.wantRT {
+				t.Errorf("unquoted YAML manifest %s Runtime = %q, want %q", tc.file, sum.Runtime, tc.wantRT)
+			}
+			if tc.wantDep != "" && !slices.Contains(sum.KeyDeps, tc.wantDep) {
+				t.Errorf("unquoted YAML manifest %s KeyDeps = %v, want %q", tc.file, sum.KeyDeps, tc.wantDep)
+			}
+			if tc.wantScript != "" && !slices.Contains(sum.Scripts, tc.wantScript) {
+				t.Errorf("unquoted YAML manifest %s Scripts = %v, want %q", tc.file, sum.Scripts, tc.wantScript)
+			}
+		}
+
 		// Repeated apiVersion/appVersion lines in Chart.yaml must be capped to <= 2 entries.
 		var chartBuf strings.Builder
 		for i := 0; i < 20; i++ {
@@ -2043,6 +2087,25 @@ func TestPromoteTailoredSkillGlobalRepoDryRunForceAndSafety(t *testing.T) {
 		parsed := ParseFrontmatter(stamped)
 		if parsed == nil || parsed["promoted_from"] != val || parsed["promoted_at"] != "2026-07-01T15:30:00Z" || parsed["domain"] != "backend" {
 			t.Fatalf("unexpected parsed frontmatter after stamp: %+v\nraw:\n%s", parsed, stamped)
+		}
+
+		// CR-2: >80-column space-bearing promoted_from must stay on a single YAML line (WithLineWidth(-1))
+		// and pass full Gate A-E ValidateTailoredSkillContent without line-wrapping corruption.
+		longFrom := "file:docs/team specialists/custom backend specialist directory/backend/SKILL.md"
+		stampedLong, err := stampPromotedFrontmatter(doc, longFrom, fixedNow.Format(time.RFC3339))
+		if err != nil {
+			t.Fatalf("stampPromotedFrontmatter(long >80-col): %v", err)
+		}
+		wantSingleLine := "promoted_from: \"" + longFrom + "\""
+		if !strings.Contains(stampedLong, wantSingleLine+"\n") {
+			t.Fatalf("expected single-line promoted_from without 80-col wrap (%q), got:\n%s", wantSingleLine, stampedLong)
+		}
+		valLong, err := ValidateTailoredSkillContent(context.Background(), "SKILL.md", stampedLong, ValidateTailoredOptions{
+			Domain: "backend",
+			Now:    func() time.Time { return fixedNow },
+		})
+		if err != nil || !valLong.OK {
+			t.Fatalf("ValidateTailoredSkillContent(stamped >80-col promoted_from) = (ok=%v, err=%v, errors=%+v)", valLong.OK, err, valLong.Errors)
 		}
 	})
 

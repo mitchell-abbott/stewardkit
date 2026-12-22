@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/wave1a-hooks-and-existing-deps` | Dec 21, 2026, 9:34 PM CST | Completed (Dec 21, 2026, 9:57 PM CST) | Wave 1A Round 3 QUAD-CLEAN ALL 0s (Code/Security/Performance/Refactoring 0/0/0/0; Final Triage 0 kept/0 follow-ups/0 nits); deleted ~2,900 net lines across guard.go Category A1-A7 and consolidated helm.go/bats.go/go_lang.go/checkbar.go onto existing yaml/v4, LangBats, and go/parser. |
+| `refactor/wave1b-skills-validate-purge` | Dec 21, 2026, 10:37 PM CST | Round 2 class fixes implemented | Round 2 Pre-Commit Fix-Verification Triage & fresh frozen re-review |
 
 ## Active Branch Steps & Kept Findings
 
@@ -23,6 +23,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R6-2` | Dropped | Bar #3 (Medium) | Dropped | internal/hooks/guard.go — added bounded unwrapGitEmbeddedCommands unwrapping static inline commands in git rebase -x/--exec, git submodule foreach, git bisect run, and inline git -c alias.<name>=... <name> under recursion/byte/AST limits and hasChdir. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `PRE130C-R7-1` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — extracted shared emitGitUseShellArgv (handling whitespace, shell metacharacters, and {} braces) across both unwrapGitSubmoduleForeach and unwrapGitBisectRun. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `PRE130C-R7-2` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — replaced inline git -c alias.* unwrapping with strict fail-closed shell_parse_limit (before allow-once) across all inline alias channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*), eliminating custom alias splitting and chained-alias bypasses. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
+| `W1B-R1-1` | Keep | Bar #1 (High) | Fixed | internal/skills/tailor_context.go — moved pubspec.yaml, Chart.yaml, and docker-compose.yml into pre-redaction structured-parser switch so unquoted secrets do not break yaml.Unmarshal. |
+| `W1B-R1-2` | Keep | Bar #1 (High) | Fixed | internal/skills/tailor_store.go — disabled line wrapping in stampPromotedFrontmatter via yaml.Dump(..., yaml.WithIndent(2), yaml.WithLineWidth(-1)) so long space-bearing promoted_from values stay single-line for Gate A. |
+| `W1B-R1-3` | Keep | Bar #1 (Medium) | Fixed | internal/skills/validate.go — aligned isClauseNegated lookback winStart to UTF-8 rune start and ASCII word boundary and fixed stale lookback byte-window comment. |
+| `W1B-R1-4` | Keep | Bar #2 (Medium) | Fixed | internal/skills/validate.go — removed bare override and qualified you\s+must in affirmativeOverrideRE to stop false positives on legitimate standing-rule guardrails. |
+| `W1B-R1-5` | Keep | Bar #4 (Medium) | Fixed | docs/configuration.md, docs/how-it-works.md — updated stale Gate B/E HTML-comment and inline-code-span prose to match post-Wave-1B behavior. |
+| `W1B-R1-6` | Keep | Tier 2 Simplification (Low) | Fixed | internal/skills/tailor_context.go — extracted yamlMappingScalar helper to reduce nesting depth in parsePubspecYAMLSummary and parseChartYAMLSummary. |
+| `W1B-R1-7` | Keep | Tier 2 Simplification (Low) | Fixed | internal/skills/validate.go — extracted decodeStrictFrontmatterScalar to split decodeStrictFrontmatterYAML losslessly. |
 
 ## Completed Branches
 

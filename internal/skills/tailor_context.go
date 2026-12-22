@@ -1013,8 +1013,9 @@ func truncateRunesStreaming(s string, maxChars int) string {
 
 func extractManifestSummary(relPath, content string) ManifestSummary {
 	lower := strings.ToLower(path.Base(relPath))
-	// Structured JSON/TOML parsers decode full values before redaction via sanitizeFact
-	// (so inline-secret redaction cannot break JSON/TOML quoting syntax).
+	// Structured JSON/TOML/YAML parsers decode full values before redaction via sanitizeFact
+	// (so inline-secret redaction cannot break JSON/TOML/YAML syntax such as turning unquoted
+	// tokens into `***REDACTED***` alias markers).
 	switch {
 	case lower == "package.json":
 		return parsePackageJSONSummary(relPath, content)
@@ -1030,6 +1031,12 @@ func extractManifestSummary(relPath, content string) ManifestSummary {
 		return parseRenvLockSummary(relPath, content)
 	case strings.HasSuffix(lower, ".uproject"):
 		return parseUProjectSummary(relPath, content)
+	case lower == "pubspec.yaml":
+		return parsePubspecYAMLSummary(relPath, content)
+	case lower == "chart.yaml":
+		return parseChartYAMLSummary(relPath, content)
+	case lower == "docker-compose.yml":
+		return parseDockerComposeSummary(relPath, content)
 	}
 
 	// All regex/line-based manifest parsers receive secret-redacted text BEFORE
@@ -1047,8 +1054,6 @@ func extractManifestSummary(relPath, content string) ManifestSummary {
 		return parseGradleSummary(relPath, redacted, lower == "build.gradle.kts")
 	case lower == "gemfile":
 		return parseGemfileSummary(relPath, redacted)
-	case lower == "pubspec.yaml":
-		return parsePubspecYAMLSummary(relPath, redacted)
 	case lower == "package.swift":
 		return parsePackageSwiftSummary(relPath, redacted)
 	case lower == "project.godot":
@@ -1063,8 +1068,6 @@ func extractManifestSummary(relPath, content string) ManifestSummary {
 		return parseBuildSbtSummary(relPath, redacted)
 	case lower == "cmakelists.txt":
 		return parseCMakeSummary(relPath, redacted)
-	case lower == "chart.yaml":
-		return parseChartYAMLSummary(relPath, redacted)
 	case lower == "description":
 		return parseRDescriptionSummary(relPath, redacted)
 	case lower == "cpanfile":
@@ -1079,8 +1082,6 @@ func extractManifestSummary(relPath, content string) ManifestSummary {
 		return parseMakefileSummary(relPath, redacted)
 	case lower == "dockerfile":
 		return parseDockerfileSummary(relPath, redacted)
-	case lower == "docker-compose.yml":
-		return parseDockerComposeSummary(relPath, redacted)
 	case strings.HasSuffix(lower, ".csproj"):
 		return parseDotNetProjSummary(relPath, redacted, "C#")
 	case strings.HasSuffix(lower, ".vbproj"):
@@ -1479,6 +1480,20 @@ func yamlScalarValue(n *yaml.Node) (string, bool) {
 	return val, val != ""
 }
 
+// yamlMappingScalar looks up the first matching scalar targetKey inside a
+// yaml.MappingNode and returns its scalar value without expanding YAML aliases.
+func yamlMappingScalar(m *yaml.Node, targetKey string) (string, bool) {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return "", false
+	}
+	for j := 0; j+1 < len(m.Content); j += 2 {
+		if k, ok := yamlScalarValue(m.Content[j]); ok && k == targetKey {
+			return yamlScalarValue(m.Content[j+1])
+		}
+	}
+	return "", false
+}
+
 func parsePubspecYAMLSummary(relPath, content string) ManifestSummary {
 	summary := ManifestSummary{
 		Path:      relPath,
@@ -1504,16 +1519,11 @@ func parsePubspecYAMLSummary(relPath, content string) ManifestSummary {
 			if summary.Runtime != "" {
 				continue
 			}
-			for j := 0; j+1 < len(valNode.Content); j += 2 {
-				if k, ok := yamlScalarValue(valNode.Content[j]); ok && k == "sdk" {
-					if sdkVal, ok := yamlScalarValue(valNode.Content[j+1]); ok {
-						summary.Runtime = sanitizeFact("dart " + sdkVal)
-						break
-					}
-				}
+			if sdkVal, ok := yamlMappingScalar(valNode, "sdk"); ok {
+				summary.Runtime = sanitizeFact("dart " + sdkVal)
 			}
 		case "dependencies", "dev_dependencies":
-			for j := 0; j+1 < len(valNode.Content); j += 2 {
+			for j := 0; j+1 < len(valNode.Content) && len(summary.KeyDeps) < maxExtractedDeps; j += 2 {
 				if depName, ok := yamlScalarValue(valNode.Content[j]); ok {
 					summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, depName, maxExtractedDeps)
 				}
@@ -1782,16 +1792,11 @@ func parseChartYAMLSummary(relPath, content string) ManifestSummary {
 				continue
 			}
 			for _, item := range valNode.Content {
-				if item.Kind != yaml.MappingNode {
-					continue
+				if len(summary.KeyDeps) >= maxExtractedDeps {
+					break
 				}
-				for j := 0; j+1 < len(item.Content); j += 2 {
-					if k, ok := yamlScalarValue(item.Content[j]); ok && k == "name" {
-						if depName, ok := yamlScalarValue(item.Content[j+1]); ok {
-							summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, depName, maxExtractedDeps)
-						}
-						break
-					}
+				if depName, ok := yamlMappingScalar(item, "name"); ok {
+					summary.KeyDeps = appendCappedUnique(summary.KeyDeps, seenDeps, depName, maxExtractedDeps)
 				}
 			}
 		}
@@ -2340,7 +2345,7 @@ func parseDockerComposeSummary(relPath, content string) ManifestSummary {
 		if valNode.Kind != yaml.MappingNode {
 			continue
 		}
-		for j := 0; j+1 < len(valNode.Content); j += 2 {
+		for j := 0; j+1 < len(valNode.Content) && len(summary.Scripts) < maxExtractedScripts; j += 2 {
 			if svcName, ok := yamlScalarValue(valNode.Content[j]); ok {
 				summary.Scripts = appendCappedUnique(summary.Scripts, seen, "service:"+svcName, maxExtractedScripts)
 			}
