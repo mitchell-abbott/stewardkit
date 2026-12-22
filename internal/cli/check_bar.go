@@ -165,7 +165,7 @@ func (a *App) newCheckBarCommand() *cobra.Command {
 		},
 	)
 
-	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against for protected_files, specialist_generated_at, intent_propagation, and static pre-screens (default: configured git.default_branch).")
+	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against for protected_files, blocked_new_globs, ratchet_no_growth_globs, specialist_generated_at, intent_propagation, and static pre-screens (default: configured git.default_branch).")
 	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files, bar.blocked_new_globs, and bar.ratchet_no_growth_globs violations from FAIL to WARN after explicit owner approval.")
 	cmd.Flags().BoolVar(&staged, "staged", false, "Scope diff-based Bar gates and static pre-screens strictly to staged index changes (ignoring unstaged working-tree edits).")
 	cmd.Flags().BoolVar(&noPrescreens, "no-prescreens", false, "Skip static pre-screens (secret_scan, python_compat, perf_prescreen, dedup_prescreen).")

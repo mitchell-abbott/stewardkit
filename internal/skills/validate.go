@@ -756,7 +756,7 @@ func ValidateTailoredSkillContent(
 		}
 	}
 	if pkt != nil && len(pkt.Policy.HardBlockerHeadings) > 0 && (HardBlockerRequiredDomains[expectedDomain] || HardBlockerRequiredDomains[res.Domain]) {
-		normBody := normalizeHardBlockerText(visibleTailoredBodyText(parsedBody.bodyLines, parsedBody.lineInFence))
+		normBody := normalizeHardBlockerText(parsedBody.visibleBody)
 		for _, heading := range pkt.Policy.HardBlockerHeadings {
 			normHeading := normalizeHardBlockerText(heading)
 			if normHeading == "" {
@@ -1215,6 +1215,7 @@ type parsedMarkdownBody struct {
 	reqCounts      map[string]int
 	reqSections    map[string]*parsedSectionStats
 	scopeText      string
+	visibleBody    string
 	totalBodyRunes int
 }
 
@@ -1327,7 +1328,14 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 	currentReq := ""
 	currentH2 := ""
 
+	totalVisibleBytes := 0
+	for _, line := range bodyLines {
+		totalVisibleBytes += len(line) + 1
+	}
+
 	var scopeBuilder strings.Builder
+	var visibleBuilder strings.Builder
+	visibleBuilder.Grow(totalVisibleBytes)
 
 	for i, line := range bodyLines {
 		if inFence {
@@ -1339,6 +1347,8 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 				fenceLen = 0
 				continue
 			}
+			visibleBuilder.WriteString(line)
+			visibleBuilder.WriteByte('\n')
 			if strings.TrimSpace(line) != "" {
 				n := nonWhitespaceRuneCount(line)
 				res.totalBodyRunes += n
@@ -1379,6 +1389,9 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 				continue
 			}
 		}
+
+		visibleBuilder.WriteString(visible)
+		visibleBuilder.WriteByte('\n')
 
 		if lvl, title, ok := parseATXHeading(visible); ok {
 			if lvl == 2 {
@@ -1423,6 +1436,7 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 	}
 
 	res.scopeText = scopeBuilder.String()
+	res.visibleBody = visibleBuilder.String()
 	return res
 }
 
@@ -1623,24 +1637,6 @@ func containsTokenFold(lowerHaystack, needle string) bool {
 func normalizeHardBlockerText(s string) string {
 	cleaned := hardBlockerInlineStripper.Replace(s)
 	return strings.ToLower(strings.Join(strings.Fields(cleaned), " "))
-}
-
-func visibleTailoredBodyText(bodyLines []string, lineInFence []bool) string {
-	var b strings.Builder
-	inComment := false
-	for i, line := range bodyLines {
-		if i < len(lineInFence) && lineInFence[i] {
-			inComment = false
-			b.WriteString(line)
-			b.WriteByte('\n')
-			continue
-		}
-		visible, nextComment := stripHTMLCommentsFromLine(line, inComment)
-		inComment = nextComment
-		b.WriteString(visible)
-		b.WriteByte('\n')
-	}
-	return b.String()
 }
 
 func isStackGrounded(scopeText string, pkt *RepoContextPacket) bool {

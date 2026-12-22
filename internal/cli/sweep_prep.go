@@ -604,7 +604,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 	cmd.Flags().StringArrayVar(&scopePaths, "scope", nil, "Repository-relative file or directory path to analyze for simplification (requires --simplify; repeatable; cannot combine with --baseline).")
 	cmd.Flags().IntVar(&maxBytesFlag, "max-bytes", 0, "Maximum byte budget per baseline chunk (requires --baseline; default: 100000).")
 	cmd.Flags().StringVar(&prevSHAFlag, "prev-sha", "", "Previous checkpoint commit ref to compute an incremental fix diff (<prev-sha>..HEAD).")
-	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
+	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files, bar.blocked_new_globs, and bar.ratchet_no_growth_globs violations from FAIL to WARN after explicit owner approval.")
 	cmd.Flags().BoolVar(&allowDirty, "allow-dirty", false, "Downgrade dirty working_tree from FAIL to WARN for preview bundles (never bypasses --freeze).")
 	cmd.Flags().BoolVar(&ackNonConvergence, "ack-non-convergence", false, "Acknowledge 2+ consecutive same-file review rounds after an owner design check-in (downgrades non_convergence FAIL to WARN).")
 	cmd.Flags().StringArrayVar(&grepPatterns, "grep", nil, "Bundle fixed-string repo-wide git grep results for this pattern (repeatable).")

@@ -54,7 +54,7 @@ func (a *App) newCheckDeliveryCommand() *cobra.Command {
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to validate against (default: configured git.default_branch).")
 	cmd.Flags().BoolVar(&skipCI, "skip-ci", false, "Skip querying GitHub PR CI/status checks via `gh pr view`.")
 	cmd.Flags().BoolVar(&skipSweepVerify, "skip-sweep-verify", false, "Skip verifying the external sweep receipt for required review passes.")
-	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
+	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files, bar.blocked_new_globs, and bar.ratchet_no_growth_globs violations from FAIL to WARN after explicit owner approval.")
 	common.bind(cmd.Flags(), "Output check-delivery results as JSON.")
 	return cmd
 }

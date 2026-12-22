@@ -3675,52 +3675,6 @@ func checkPreToolUseFreeze(
 	return nil, nil
 }
 
-func isDeleteFileTool(toolLower string) bool {
-	switch toolLower {
-	case "delete_file", "remove_file", "rm_file":
-		return true
-	default:
-		return false
-	}
-}
-
-func matchBlockedNewFiles(resolvedRoot string, insideRepoPaths, patterns []string) []string {
-	if resolvedRoot == "" || len(insideRepoPaths) == 0 || len(patterns) == 0 {
-		return nil
-	}
-	matcher := gitutil.CompileBlockedStagedGlobs(patterns)
-	seen := make(map[string]bool)
-	var matched []string
-	for _, rel := range insideRepoPaths {
-		trimmed := strings.TrimSuffix(strings.TrimSpace(rel), "/")
-		if trimmed == "" || trimmed == "." || seen[trimmed] {
-			continue
-		}
-		if !matcher.Match(trimmed) {
-			continue
-		}
-		seen[trimmed] = true
-		matched = append(matched, trimmed)
-	}
-	if len(matched) == 0 {
-		return nil
-	}
-	rootHandle, err := fsutil.OpenVerifiedDirRoot(resolvedRoot)
-	if err != nil {
-		return nil
-	}
-	defer rootHandle.Close()
-
-	var hits []string
-	for _, rel := range matched {
-		if _, lerr := rootHandle.Lstat(rel); os.IsNotExist(lerr) {
-			hits = append(hits, rel)
-		}
-	}
-	slices.Sort(hits)
-	return hits
-}
-
 func collectRequiredAllowOnceActions(
 	insideRepoPaths []string,
 	hasRepoWriteCmd, hasMutatingGit, hasMutatingGhPR bool,
@@ -3826,6 +3780,9 @@ func resolvePreToolUseFileTargets(
 		}
 		if inside {
 			insideRepoPaths = append(insideRepoPaths, rel)
+		}
+		if lexRel, lexInside := lexicalPreToolUseRelPath(resolvedRoot, effectiveCwd, rawTarget, tildeHome, platform); lexInside && lexRel != "" && (!inside || lexRel != rel) {
+			insideRepoPaths = append(insideRepoPaths, lexRel)
 		}
 		if unresolvable {
 			unresolvableTargets = append(unresolvableTargets, prescreens.RedactSecretsInText(rawTarget))
@@ -4079,52 +4036,7 @@ func evaluatePreToolUse(
 		nonGitGlobal,
 	)
 
-	allowOnceConsumed := false
-	if len(required) > 0 {
-		requestedAction := required[0].action
-		if len(required) > 1 {
-			requestedAction = sweepreceipt.AllowActionAll
-		}
-		allowOpts := sweepreceipt.AllowOnceOptions{
-			HomeDir:         opts.HomeDir,
-			CallFingerprint: computeGuardCallFingerprint(input, effectiveCwd, requestedAction),
-			Config:          cfg,
-			Env:             opts.Env,
-			Platform:        opts.Platform,
-			Now:             opts.Now,
-		}
-		res, cerr := sweepreceipt.ConsumeAllowOnce(ctx, resolvedRoot, requestedAction, allowOpts)
-		if cerr != nil {
-			return nil, wrapHooksError(cerr, "unable to inspect allow-once token: %s", prescreens.RedactSecretsInText(cerr.Error()))
-		}
-		if res != nil && res.Consumed {
-			allowOnceConsumed = true
-		} else {
-			if len(required) == 1 {
-				return denyGuardDecision(cfg.Mode, event, required[0].rule, required[0].reason), nil
-			}
-			ruleNames := make([]string, len(required))
-			for i, r := range required {
-				ruleNames[i] = r.rule
-			}
-			return denyGuardDecision(
-				cfg.Mode,
-				event,
-				required[0].rule,
-				fmt.Sprintf(
-					"multiple guards triggered (%s): %s; delegate to a matched specialist or grant a single-use '--action all' exception via 'stewardkit hooks allow-once --action all --reason \"...\"'",
-					strings.Join(ruleNames, ", "),
-					required[0].reason,
-				),
-			), nil
-		}
-	}
-
-	reason := ""
-	if allowOnceConsumed {
-		reason = "allowed via single-use stewardkit hooks allow-once token"
-	}
-	return allowGuardDecision(cfg.Mode, event, reason, "", allowOnceConsumed), nil
+	return resolveRequiredAllowOnce(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, required, "delegate to a matched specialist or grant")
 }
 
 // computeGuardCallFingerprint returns a deterministic SHA-256 fingerprint for a

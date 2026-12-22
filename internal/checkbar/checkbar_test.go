@@ -4884,6 +4884,21 @@ func TestCheckBarWave4AGates(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// Intent-to-add (`git add -N`, porcelain " A") fails when !stagedOnly.
+		writeFileTest(t, repo, "docs/nits/intent.md", "# Intent-to-add nit\n")
+		runGitTest(t, repo, "add", "-N", "docs/nits/intent.md")
+		repIntent, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("global intent-to-add RunCheckBar failed: %v", err)
+		}
+		if zf := findCheck(t, repIntent.Checks, "global_zero_footprint"); zf.Status != checks.StatusFail || !strings.Contains(zf.Detail, "docs/nits/intent.md") {
+			t.Errorf("git add -N docs/nits/intent.md expected FAIL, got %+v", zf)
+		}
+		runGitTest(t, repo, "reset", "--", "docs/nits/intent.md")
+		if err := os.Remove(filepath.Join(repo, "docs", "nits", "intent.md")); err != nil {
+			t.Fatal(err)
+		}
+
 		// Diff-added `<!-- stewardkit:start -->` in README.md fails global_zero_footprint.
 		writeFileTest(t, repo, "README.md", "# Third-Party Repo\n\n<!-- stewardkit:start -->\nmanaged\n<!-- stewardkit:end -->\n")
 		runGitTest(t, repo, "add", "README.md")
@@ -7196,6 +7211,31 @@ func TestCheckBarBlockedNewGlobs(t *testing.T) {
 			deletedRep.OK, findCheck(t, deletedRep.Checks, "blocked_new_globs"))
 	}
 
+	// 6b. Intent-to-add (`git add -N`, porcelain " A") new matching file fails in full mode, passes in staged mode.
+	writeFileTest(t, repo, "legacy/intent_add.go", "package legacy\n")
+	runGitTest(t, repo, "add", "-N", "legacy/intent_add.go")
+	intentFull, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("intent-to-add full: %v", err)
+	}
+	if intentFull.OK || findCheck(t, intentFull.Checks, "blocked_new_globs").Status != checks.StatusFail ||
+		!slices.Equal(intentFull.BlockedNewViolations, []string{"legacy/intent_add.go"}) {
+		t.Errorf("git add -N full expected FAIL on legacy/intent_add.go, got ok=%v check=%+v viols=%v",
+			intentFull.OK, findCheck(t, intentFull.Checks, "blocked_new_globs"), intentFull.BlockedNewViolations)
+	}
+	intentStaged, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: true, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("intent-to-add staged: %v", err)
+	}
+	if !intentStaged.OK || findCheck(t, intentStaged.Checks, "blocked_new_globs").Status != checks.StatusPass {
+		t.Errorf("git add -N staged expected PASS, got ok=%v check=%+v",
+			intentStaged.OK, findCheck(t, intentStaged.Checks, "blocked_new_globs"))
+	}
+	runGitTest(t, repo, "reset", "--", "legacy/intent_add.go")
+	if err := os.Remove(filepath.Join(repo, "legacy", "intent_add.go")); err != nil {
+		t.Fatal(err)
+	}
+
 	// 7. Global Mode skips blocked_new_globs.
 	globalRepo := filepath.Join(tmp, "global_repo")
 	initGitRepoTest(t, globalRepo, "main")
@@ -7358,6 +7398,176 @@ func TestCheckBarRatchetNoGrowthGlobs(t *testing.T) {
 	}
 	if _, ok := zeroDict["ratchet_no_growth_violations"].([]map[string]any); !ok {
 		t.Errorf("ToDict missing non-nil ratchet_no_growth_violations: %#v", zeroDict["ratchet_no_growth_violations"])
+	}
+
+	// 8. Staged binary `git mv` out of ratchet scope passes, while staged case-only rename
+	// of a binary file under core.ignorecase=true is NOT mistakenly dropped as deleted.
+	t.Run("staged_binary_mv_and_case_only_rename", func(t *testing.T) {
+		mvOpts := defaultProjectConfigOpts()
+		mvOpts.ratchetNoGrowthGlobs = []string{"monolith/**"}
+		mvHome, mvRepo := setupProjectFeatureRepoTest(t, tmp, "ratchet_mv_repo", "feat/ratchet-mv", map[string]string{
+			"monolith/old.bin":  "bin\x00one\xff\xfe",
+			"monolith/Blob.bin": "bin\x00two\xff\xfe",
+			"docs/tests.md":     "# Tests\n",
+		}, mvOpts)
+
+		// Direct unit assertions on collectStagedDeletedKeys.
+		delOut := collectStagedDeletedKeys("R100\x00monolith/old.bin\x00archive/moved.bin\x00", "", false)
+		if !delOut["monolith/old.bin"] {
+			t.Errorf("collectStagedDeletedKeys(R100 out of scope) = %v, want monolith/old.bin deleted", delOut)
+		}
+		delCaseOnly := collectStagedDeletedKeys("R100\x00monolith/Blob.bin\x00monolith/blob.bin\x00", "", true)
+		if delCaseOnly["monolith/blob.bin"] {
+			t.Errorf("collectStagedDeletedKeys(case-only rename icase=true) = %v, must NOT mark destination monolith/blob.bin deleted", delCaseOnly)
+		}
+
+		// End-to-end staged `git mv` of binary file out of ratchet scope PASSES.
+		if err := os.MkdirAll(filepath.Join(mvRepo, "archive"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, mvRepo, "mv", "monolith/old.bin", "archive/moved.bin")
+		for _, staged := range []bool{true, false} {
+			mvRep, err := RunCheckBar(ctx, mvRepo, Options{HomeDir: mvHome, StagedOnly: staged, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("staged binary git mv out of scope (staged=%v): %v", staged, err)
+			}
+			if !mvRep.OK || findCheck(t, mvRep.Checks, "ratchet_no_growth_globs").Status != checks.StatusPass || len(mvRep.RatchetNoGrowthViolations) != 0 {
+				t.Errorf("binary git mv out of scope (staged=%v) expected PASS, got ok=%v check=%+v viols=%+v",
+					staged, mvRep.OK, findCheck(t, mvRep.Checks, "ratchet_no_growth_globs"), mvRep.RatchetNoGrowthViolations)
+			}
+		}
+		runGitTest(t, mvRepo, "commit", "-m", "move binary out of monolith")
+
+		// End-to-end staged case-only rename of binary file under core.ignorecase=true is caught (not dropped as deleted).
+		runGitTest(t, mvRepo, "config", "--local", "core.ignorecase", "true")
+		runGitTest(t, mvRepo, "mv", "monolith/Blob.bin", "monolith/blob_tmp.bin")
+		runGitTest(t, mvRepo, "mv", "monolith/blob_tmp.bin", "monolith/blob.bin")
+		writeFileTest(t, mvRepo, "monolith/blob.bin", "bin\x00two\xff\xfe\x01\x02\x03")
+		runGitTest(t, mvRepo, "add", "monolith/blob.bin")
+
+		caseRep, err := RunCheckBar(ctx, mvRepo, Options{HomeDir: mvHome, StagedOnly: true, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("staged case-only binary rename RunCheckBar: %v", err)
+		}
+		if caseRep.OK || findCheck(t, caseRep.Checks, "ratchet_no_growth_globs").Status != checks.StatusFail || len(caseRep.RatchetNoGrowthViolations) != 1 || !caseRep.RatchetNoGrowthViolations[0].Binary {
+			t.Errorf("staged case-only binary rename expected FAIL with 1 binary violation, got ok=%v check=%+v viols=%+v",
+				caseRep.OK, findCheck(t, caseRep.Checks, "ratchet_no_growth_globs"), caseRep.RatchetNoGrowthViolations)
+		}
+	})
+}
+
+func TestPathsExistingAtTreeCaseInsensitive(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRoot := filepath.Join(tmp, "monorepo")
+	initGitRepoTest(t, gitRoot, "main")
+	runGitTest(t, gitRoot, "config", "--local", "core.ignorecase", "true")
+
+	cfgOpts := defaultProjectConfigOpts()
+	cfgOpts.blockedNewGlobs = []string{"legacy/**"}
+	subDir := filepath.Join(gitRoot, "Services", "API")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectConfigTest(t, subDir, cfgOpts)
+	writeFileTest(t, gitRoot, "Services/API/docs/tests.md", "# Tests\n")
+	writeFileTest(t, gitRoot, "Services/API/RootFile.Txt", "root\n")
+	writeFileTest(t, gitRoot, "Services/API/Legacy/Nested/Deep/Existing.Go", "package deep\n")
+	writeFileTest(t, gitRoot, "Other/Unrelated/Tree/File.Txt", "unrelated\n")
+	runGitTest(t, gitRoot, "add", ".")
+	runGitTest(t, gitRoot, "commit", "-m", "seed monorepo")
+	runGitTest(t, gitRoot, "checkout", "-b", "feat/icase-tree")
+
+	baseSHA := strings.TrimSpace(runGitTest(t, gitRoot, "rev-parse", "main"))
+
+	// 1. Direct pathsExistingAtTree check with monorepo subpath (case-mismatched "services/api").
+	subCtx := &gitCheckContext{
+		gitToplevel:     gitRoot,
+		repoSubpath:     "services/api",
+		effectiveBase:   "main",
+		diffBase:        baseSHA,
+		caseInsensitive: true,
+	}
+	existed, err := pathsExistingAtTree(ctx, subCtx, baseSHA, []string{
+		"legacy/nested/deep/existing.go",
+		"LEGACY/NESTED/DEEP/BRAND_NEW.GO",
+		"rootfile.txt",
+		"legacy/nested",
+		"missing/dir/file.go",
+	})
+	if err != nil {
+		t.Fatalf("pathsExistingAtTree(subpath): %v", err)
+	}
+	if !existed["legacy/nested/deep/existing.go"] {
+		t.Errorf("expected mixed-case nested existing path to be found, got %v", existed)
+	}
+	if !existed["rootfile.txt"] {
+		t.Errorf("expected mixed-case root path to be found, got %v", existed)
+	}
+	for _, absent := range []string{"legacy/nested/deep/brand_new.go", "legacy/nested", "missing/dir/file.go"} {
+		if existed[absent] {
+			t.Errorf("path %q should NOT be marked as existing at base, got %v", absent, existed)
+		}
+	}
+
+	// 2. Missing monorepo subpath returns empty map with nil error.
+	missingSubCtx := &gitCheckContext{
+		gitToplevel:     gitRoot,
+		repoSubpath:     "services/does-not-exist",
+		effectiveBase:   "main",
+		diffBase:        baseSHA,
+		caseInsensitive: true,
+	}
+	missingExisted, err := pathsExistingAtTree(ctx, missingSubCtx, baseSHA, []string{"legacy/nested/deep/existing.go"})
+	if err != nil || len(missingExisted) != 0 {
+		t.Fatalf("pathsExistingAtTree(missing subpath) = (%v, %v), want (empty, nil)", missingExisted, err)
+	}
+
+	// 3. Repo-root scope (empty repoSubpath) resolves nested mixed-case paths accurately.
+	rootCtx := &gitCheckContext{
+		gitToplevel:     gitRoot,
+		repoSubpath:     "",
+		effectiveBase:   "main",
+		diffBase:        baseSHA,
+		caseInsensitive: true,
+	}
+	rootExisted, err := pathsExistingAtTree(ctx, rootCtx, baseSHA, []string{
+		"services/api/legacy/nested/deep/existing.go",
+		"services/api/legacy/nested/deep/brand_new.go",
+	})
+	if err != nil {
+		t.Fatalf("pathsExistingAtTree(root): %v", err)
+	}
+	if !rootExisted["services/api/legacy/nested/deep/existing.go"] || rootExisted["services/api/legacy/nested/deep/brand_new.go"] {
+		t.Errorf("pathsExistingAtTree(root) = %v, want only existing.go true", rootExisted)
+	}
+
+	// 4. End-to-end blocked_new_globs in monorepo subpath with core.ignorecase=true:
+	// modifying existing mixed-case file passes, adding a new sibling fails.
+	writeFileTest(t, gitRoot, "Services/API/Legacy/Nested/Deep/Existing.Go", "package deep\n\nfunc Updated() {}\n")
+	editRep, err := RunCheckBar(ctx, subDir, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("monorepo edit RunCheckBar: %v", err)
+	}
+	if !editRep.OK || findCheck(t, editRep.Checks, "blocked_new_globs").Status != checks.StatusPass {
+		t.Errorf("editing existing mixed-case file expected PASS, got ok=%v check=%+v",
+			editRep.OK, findCheck(t, editRep.Checks, "blocked_new_globs"))
+	}
+
+	writeFileTest(t, gitRoot, "Services/API/Legacy/Nested/Deep/BrandNew.Go", "package deep\n")
+	newRep, err := RunCheckBar(ctx, subDir, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("monorepo new file RunCheckBar: %v", err)
+	}
+	if newRep.OK || findCheck(t, newRep.Checks, "blocked_new_globs").Status != checks.StatusFail {
+		t.Errorf("adding new nested file expected FAIL, got ok=%v check=%+v",
+			newRep.OK, findCheck(t, newRep.Checks, "blocked_new_globs"))
 	}
 }
 

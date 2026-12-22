@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/wave3a-shared-engines-deps-borderline` | Dec 22, 2026, 1:33 PM CST | Completed (Dec 22, 2026, 4:52 PM CST) | Wave 3A shared engines (gitutil.StagedSnapshot, porcelain, untracked_diff, fsutil os.Root walkers, internal/mdutil via goldmark, doublestar/v4 globs), go-toml/v2/unstable config backfill, and hooks guard B1/B2/B4 cleanups cleared frozen Round 3 sweep cleanly across code-review, security-audit, performance-audit, refactoring, and independent triage |
+| `feat/hard-blocker-enforcement-gates` | Dec 22, 2026, 5:19 PM CST | Round 2 Fixes Applied (Awaiting Pre-Commit Fix-Verification Triage) | Wave 3A shared engines (gitutil.StagedSnapshot, porcelain, untracked_diff, fsutil os.Root walkers, internal/mdutil via goldmark, doublestar/v4 globs), go-toml/v2/unstable config backfill, and hooks guard B1/B2/B4 cleanups cleared frozen Round 3 sweep cleanly across code-review, security-audit, performance-audit, refactoring, and independent triage |
 
 ## Active Branch Steps & Kept Findings
 
@@ -16,6 +16,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Round 1 Frozen Sweep & Round 2 Class Fixes (Dec 18, 2026, 6:24 PM CST):** internal/nits/nits.go — Lossless round-trip of malformed/interleaved nits table rows across RenderNitsFile, AddNit, ArchiveNits, and SyncNitsGitHub (RawTableLines anchor preservation).
 - **Round 2 Frozen Re-Review & Round 3 Class Fix (Dec 18, 2026, 6:54 PM CST):** internal/detect/, internal/scaffoldci/, internal/installer/, internal/cli/ — Added non-mutating defense-in-depth secret redaction across detect, scaffoldci, installer, all registered report/payload MarshalJSON structs, and CLI human/JSON wrappers (fixing embedded MarshalJSON ok-field promotion on skills promote/cache), locked class-wide via blanket reflection secret-injection in AllJSONReportStructsEmitNonNilArraysAndNoHTMLEscape.
 - **Round 1 Frozen Quad Review & Independent Triage (Dec 22, 2026, 1:33 PM CST):** internal/checkbar/gates_wave4a.go:786,1225,1943 — Unconditional StripFrontmatter: true leaves fencedMask/headingLines unpopulated on leading lines when a document opens with a thematic break.
+- **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 22, 2026, 5:19 PM CST):** T1 (CR-1/SEC-4): Aligned bar.ratchet_no_growth_globs runtime scope across docs/intent.md (1.30), docs/configuration.md, docs/how-it-works.md, skills/steward-orchestrate/SKILL.md, rules/AGENTS.md, README.md, and CHANGELOG.md (git diff --numstat across check-bar/sweep-prep/check-delivery/Git hooks; zero-subprocess hooks guard for bar.blocked_new_globs).
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -26,6 +27,22 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R7-2` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — replaced inline git -c alias.* unwrapping with strict fail-closed shell_parse_limit (before allow-once) across all inline alias channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*), eliminating custom alias splitting and chained-alias bypasses. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `W2A-R1-D1` | Dropped | — | Dropped | Security SEC-2A-2 — Dropped: Duplicate of W2A-R1-2 (PERF-R1-1). (Dec 21, 2026, 11:57 PM CST) |
 | `W2A-R1-D2` | Dropped | — | Dropped | Code Review coverage.md note — Dropped: Out-of-bar — expected consequence of owner-approved Wave 2A D-A1/D-A3 purge unifying Python onto statement-level DocReaderModeLexer. (Dec 21, 2026, 11:57 PM CST) |
+| `HBG-R1-1` | Keep | Bar #4 | Fixed | T1 (CR-1/SEC-4): Aligned bar.ratchet_no_growth_globs runtime scope across docs/intent.md (1.30), docs/configuration.md, docs/how-it-works.md, skills/steward-orchestrate/SKILL.md, rules/AGENTS.md, README.md, and CHANGELOG.md (git diff --numstat across check-bar/sweep-prep/check-delivery/Git hooks; zero-subprocess hooks guard for bar.blocked_new_globs). |
+| `HBG-R1-2` | Keep | Bar #3 | Fixed | T2 (SEC-1): Hardened gitutil.DiffNumstat with :(literal)/:(icase,literal) pathspec isolation and ChunkLiteralPathspecs argv budget chunking. |
+| `HBG-R1-3` | Keep | Bar #3 | Fixed | T3 (SEC-2): Hardened hooks guard blocked_new_globs file-write and subagent-spawn checks to fail closed on missing roots, non-directory ancestors, and intermediate/in-root/dangling symlinks. |
+| `HBG-R1-4` | Keep | Bar #3 | Fixed | T4 (SEC-3): Replaced stewardkitManagedRE in internal/skills/tailor_context.go with fence-aware fail-closed stripManagedBlockFailClosed via markers.RemoveManagedBlock. |
+| `HBG-R1-5` | Keep | Bar #4 | Fixed | T5 (CR-5): Updated CLI flag descriptions (check_bar.go, sweep_prep.go, delivery.go, workflow.go) and docs/configuration.md sections (sweep-prep, skills validate Gate D, check-bar 18 gates/JSON, check-delivery conditional gates, checkpoint, deliver). |
+| `HBG-R1-6` | Keep | Bar #6 | Fixed | T6 (CR-6): Aligned docs/tests.md entries with Go tests (zero concrete test figures), added TestPathsExistingAtTreeCaseInsensitive, and updated Round 2 test coverage descriptions. |
+| `HBG-R1-7` | Keep | Bar #1 | Fixed | T7 (CR-2): Added intent-to-add (git add -N) porcelain detection via isPorcelainAddedEntry across blocked_new_globs and global_zero_footprint in internal/checkbar/gates_wave4a.go. |
+| `HBG-R1-8` | Keep | Bar #1 | Fixed | T8 (CR-3): Fixed collectStagedDeletedKeys in internal/checkbar/gates_wave4a.go so staged binary git mv out of scope passes while case-only binary renames under core.ignorecase=true are caught. |
+| `HBG-R1-9` | Keep | Bar #1 | Fixed | T9 (CR-4): Implemented caseFoldTreeWalker for pathsExistingAtTree in internal/checkbar/gates_wave4a.go covering monorepo subpaths, missing subpaths, and repo-root scopes under core.ignorecase=true. |
+| `HBG-R1-10` | Keep | Bar #3 | Fixed | T10 (SEC-5): Replaced visibleTailoredBodyText with single-pass parsedBody.visibleBody in internal/skills/validate.go so HTML comments before fence openers or inside info strings cannot spoof Gate D missing_hard_blocker. |
+| `HBG-R1-11` | Keep | Bar #1 | Fixed | T11 (CR-7): Replaced ad-hoc subagentSourceExtRE with canonical 27-language + 9-companion-format SubagentKnownSourceExt in internal/hooks/guard_subagent.go, locked in TestUniversalLanguageParityContract. |
+| `HBG-R1-12` | Keep | Bar #1 | Fixed | T12 (PERF-1): Bounded subagent prompt delimited-token and seen-token extraction in internal/hooks/guard_subagent.go for linear-time large-prompt scanning. |
+| `HBG-R1-13` | Keep | Bar #1 | Fixed | T13 (PERF-2): Added fast-path hardBlockerTagRE pre-check in ExtractHardBlockerHeadings and single-pass visibleBuilder preallocation in parseMarkdownTailoredBody. |
+| `HBG-R1-14` | Keep | Bar #1 | Fixed | T14 (REF-1): Deduplicated validateProjectGlobBarGate, ensurePorcelainCheckBarError, and anyPathMatches in internal/checkbar/gates_wave4a.go. |
+| `HBG-R1-15` | Keep | Bar #1 | Fixed | T15 (REF-2): Extracted shared resolveRequiredAllowOnce and blocked-new helpers from guard.go into guard_subagent.go, preserving Lead vs. subagent multi-rule deny wording parity while achieving net shrinkage on guard.go. |
+| `HBG-R1-16` | Keep | Bar #1 | Fixed | T16 (REF-3): Extracted wrapDiffNumstatErr in internal/gitutil/gitutil.go and cleaned up redundant Round 2 helper code. |
 
 ## Completed Branches
 

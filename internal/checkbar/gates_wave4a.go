@@ -969,7 +969,7 @@ func collectGlobalFootprintPathViolations(
 		if e.XY == "!!" {
 			return
 		}
-		if e.XY == "??" || e.X == 'A' || e.X == 'R' || e.X == 'C' {
+		if isPorcelainAddedEntry(e) {
 			rel, inside := prescreens.ToRepoRel(e.GitPath, gctx.repoSubpath, gctx.caseInsensitive)
 			if inside && rel != "" && rel != "." && isGlobalFootprintPath(rel, gctx.caseInsensitive) {
 				addViolation(rel)
@@ -1785,15 +1785,8 @@ func scanDiffMarkdownForFiguresWithCache(
 
 	// Also scan untracked non-exempt .md files when !stagedOnly.
 	if !gitCache.stagedOnly && len(violations) < maxViolations {
-		if porErr := gitCache.ensurePorcelain(gctx); porErr != nil {
-			var cbErr *CheckBarError
-			if errors.As(porErr, &cbErr) {
-				return nil, nil, cbErr
-			}
-			return nil, nil, &CheckBarError{
-				Msg: prescreens.RedactSecretsInText(porErr.Error()),
-				Err: porErr,
-			}
+		if porErr := ensurePorcelainCheckBarError(gitCache, gctx); porErr != nil {
+			return nil, nil, porErr
 		}
 		untracked := gitutil.PorcelainUntrackedPaths(gitutil.ParsePorcelainZ(gctx.porcelainRaw), gctx.repoSubpath, gctx.caseInsensitive)
 		for _, item := range capUntrackedEntries(untracked) {
@@ -2828,6 +2821,33 @@ func normBarPathKey(rel string, caseInsensitive bool) string {
 	return rel
 }
 
+func isPorcelainAddedEntry(e gitutil.PorcelainEntry) bool {
+	return e.XY == "??" || e.X == 'A' || e.Y == 'A' || e.X == 'R' || e.X == 'C' || e.Y == 'R' || e.Y == 'C'
+}
+
+func ensurePorcelainCheckBarError(gitCache *gitContextCache, gctx *gitCheckContext) error {
+	if porErr := gitCache.ensurePorcelain(gctx); porErr != nil {
+		var cbErr *CheckBarError
+		if errors.As(porErr, &cbErr) {
+			return cbErr
+		}
+		return &CheckBarError{
+			Msg: prescreens.RedactSecretsInText(porErr.Error()),
+			Err: porErr,
+		}
+	}
+	return nil
+}
+
+func anyPathMatches(paths []string, matcher *gitutil.BlockedGlobMatcher) bool {
+	for _, rel := range paths {
+		if matcher.Match(rel) {
+			return true
+		}
+	}
+	return false
+}
+
 func countTextLines(content string) int {
 	if content == "" {
 		return 0
@@ -2839,9 +2859,11 @@ func countTextLines(content string) int {
 	return n
 }
 
-func validateBlockedNewGlobsGate(
+func validateProjectGlobBarGate(
 	ctx context.Context,
 	cfg *config.Config,
+	gateName string,
+	globs []string,
 ) (context.Context, *checks.CheckResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -2856,55 +2878,175 @@ func validateBlockedNewGlobsGate(
 	}
 	if cfg.Mode != config.ModeProject {
 		skip := checks.CheckResult{
-			Name:   "blocked_new_globs",
+			Name:   gateName,
 			Status: checks.StatusPass,
-			Detail: "skipped (global mode \u2014 no bar.blocked_new_globs)",
+			Detail: fmt.Sprintf("skipped (global mode \u2014 no bar.%s)", gateName),
 		}
 		return ctx, &skip, nil
 	}
-	if len(cfg.Bar.BlockedNewGlobs) == 0 {
+	if len(globs) == 0 {
 		skip := checks.CheckResult{
-			Name:   "blocked_new_globs",
+			Name:   gateName,
 			Status: checks.StatusPass,
-			Detail: "no bar.blocked_new_globs configured",
+			Detail: fmt.Sprintf("no bar.%s configured", gateName),
 		}
 		return ctx, &skip, nil
 	}
 	return ctx, nil, nil
 }
 
-func validateRatchetNoGrowthGlobsGate(
+type lsTreeEntry struct {
+	objType string
+	oid     string
+}
+
+type caseFoldTreeWalker struct {
+	ctx           context.Context
+	gitToplevel   string
+	effectiveBase string
+	cache         map[string]map[string][]lsTreeEntry
+}
+
+func (w *caseFoldTreeWalker) entriesForTree(treeOID string) (map[string][]lsTreeEntry, error) {
+	if cached, ok := w.cache[treeOID]; ok {
+		return cached, nil
+	}
+	lsRes, lsErr := gitutil.RunGit(
+		w.ctx, w.gitToplevel,
+		"-c", "core.quotepath=false",
+		"ls-tree", "-z", treeOID,
+	)
+	if lsErr != nil {
+		return nil, wrapLsTreeError(w.ctx, w.effectiveBase, "checking base paths", "list base paths", lsErr, lsRes.Stderr)
+	}
+	byLower := make(map[string][]lsTreeEntry)
+	for _, rec := range strings.Split(lsRes.Stdout, "\x00") {
+		if rec == "" {
+			continue
+		}
+		meta, name, ok := strings.Cut(rec, "\t")
+		if !ok || name == "" {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) != 3 || !oidHexRE.MatchString(fields[2]) {
+			continue
+		}
+		lower := strings.ToLower(name)
+		byLower[lower] = append(byLower[lower], lsTreeEntry{
+			objType: fields[1],
+			oid:     fields[2],
+		})
+	}
+	w.cache[treeOID] = byLower
+	return byLower, nil
+}
+
+func (w *caseFoldTreeWalker) stepSubtrees(curOIDs []string, seg string) ([]string, error) {
+	lowerSeg := strings.ToLower(seg)
+	var next []string
+	var seen map[string]bool
+	for _, oid := range curOIDs {
+		byLower, err := w.entriesForTree(oid)
+		if err != nil {
+			return nil, err
+		}
+		for _, ent := range byLower[lowerSeg] {
+			if ent.objType != "tree" {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[string]bool, 2)
+			}
+			if seen[ent.oid] {
+				continue
+			}
+			seen[ent.oid] = true
+			next = append(next, ent.oid)
+		}
+	}
+	return next, nil
+}
+
+func (w *caseFoldTreeWalker) hasLeafEntry(curOIDs []string, seg string) (bool, error) {
+	lowerSeg := strings.ToLower(seg)
+	for _, oid := range curOIDs {
+		byLower, err := w.entriesForTree(oid)
+		if err != nil {
+			return false, err
+		}
+		for _, ent := range byLower[lowerSeg] {
+			if ent.objType != "tree" {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func splitNonEmptySlashSegments(p string) []string {
+	raw := strings.Split(p, "/")
+	segs := make([]string, 0, len(raw))
+	for _, s := range raw {
+		if s != "" && s != "." {
+			segs = append(segs, s)
+		}
+	}
+	return segs
+}
+
+func pathsExistingAtTreeCaseInsensitive(
 	ctx context.Context,
-	cfg *config.Config,
-) (context.Context, *checks.CheckResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
+	gctx *gitCheckContext,
+	treeRef string,
+	relPaths []string,
+) (map[string]bool, error) {
+	existed := make(map[string]bool)
+	walker := &caseFoldTreeWalker{
+		ctx:           ctx,
+		gitToplevel:   gctx.gitToplevel,
+		effectiveBase: gctx.effectiveBase,
+		cache:         make(map[string]map[string][]lsTreeEntry),
 	}
-	if cfg == nil {
-		return ctx, nil, &CheckBarError{Msg: "config must not be nil"}
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return ctx, nil, &CheckBarError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
+	baseTreeOIDs := []string{treeRef}
+	for _, seg := range splitNonEmptySlashSegments(gctx.repoSubpath) {
+		var stepErr error
+		baseTreeOIDs, stepErr = walker.stepSubtrees(baseTreeOIDs, seg)
+		if stepErr != nil {
+			return nil, stepErr
+		}
+		if len(baseTreeOIDs) == 0 {
+			return existed, nil
 		}
 	}
-	if cfg.Mode != config.ModeProject {
-		skip := checks.CheckResult{
-			Name:   "ratchet_no_growth_globs",
-			Status: checks.StatusPass,
-			Detail: "skipped (global mode \u2014 no bar.ratchet_no_growth_globs)",
+	for _, rel := range relPaths {
+		segs := splitNonEmptySlashSegments(rel)
+		if len(segs) == 0 {
+			continue
 		}
-		return ctx, &skip, nil
-	}
-	if len(cfg.Bar.RatchetNoGrowthGlobs) == 0 {
-		skip := checks.CheckResult{
-			Name:   "ratchet_no_growth_globs",
-			Status: checks.StatusPass,
-			Detail: "no bar.ratchet_no_growth_globs configured",
+		curOIDs := baseTreeOIDs
+		for _, dirSeg := range segs[:len(segs)-1] {
+			var stepErr error
+			curOIDs, stepErr = walker.stepSubtrees(curOIDs, dirSeg)
+			if stepErr != nil {
+				return nil, stepErr
+			}
+			if len(curOIDs) == 0 {
+				break
+			}
 		}
-		return ctx, &skip, nil
+		if len(curOIDs) == 0 {
+			continue
+		}
+		found, leafErr := walker.hasLeafEntry(curOIDs, segs[len(segs)-1])
+		if leafErr != nil {
+			return nil, leafErr
+		}
+		if found {
+			existed[strings.ToLower(rel)] = true
+		}
 	}
-	return ctx, nil, nil
+	return existed, nil
 }
 
 func pathsExistingAtTree(
@@ -2921,36 +3063,7 @@ func pathsExistingAtTree(
 		return nil, err
 	}
 	if gctx.caseInsensitive {
-		want := make(map[string]bool, len(relPaths))
-		for _, rel := range relPaths {
-			want[strings.ToLower(rel)] = true
-		}
-		targetTree := treeRef
-		if gctx.repoSubpath != "" {
-			subOID, found, foldErr := resolveCaseFoldTreeOID(ctx, gctx.gitToplevel, gctx.effectiveBase, treeRef, gctx.repoSubpath)
-			if foldErr != nil || !found {
-				return existed, foldErr
-			}
-			targetTree = subOID
-		}
-		lsRes, lsErr := gitutil.RunGit(
-			ctx, gctx.gitToplevel,
-			"-c", "core.quotepath=false",
-			"ls-tree", "-r", "--name-only", "-z", targetTree,
-		)
-		if lsErr != nil {
-			return nil, wrapLsTreeError(ctx, gctx.effectiveBase, "checking base paths", "list base paths", lsErr, lsRes.Stderr)
-		}
-		for _, p := range strings.Split(lsRes.Stdout, "\x00") {
-			if p == "" {
-				continue
-			}
-			key := strings.ToLower(p)
-			if want[key] {
-				existed[key] = true
-			}
-		}
-		return existed, nil
+		return pathsExistingAtTreeCaseInsensitive(ctx, gctx, treeRef, relPaths)
 	}
 
 	gitPaths := filterGateTargetGitPaths(relPaths, gctx.repoSubpath, nil)
@@ -2994,16 +3107,117 @@ func workingTreePathExists(rootHandle *os.Root, rel string) bool {
 
 func collectStagedDeletedKeys(raw, repoSubpath string, caseInsensitive bool) map[string]bool {
 	deleted := make(map[string]bool)
-	skills.ForEachDiffNameStatusZEntry(raw, func(status, pathA, _ string, _ bool) {
-		if status == "" || status[0] != 'D' {
+	present := make(map[string]bool)
+	addKey := func(dst map[string]bool, gitPath string) {
+		rel, inside := prescreens.ToRepoRel(gitPath, repoSubpath, caseInsensitive)
+		if inside && rel != "" && rel != "." {
+			dst[normBarPathKey(rel, caseInsensitive)] = true
+		}
+	}
+	skills.ForEachDiffNameStatusZEntry(raw, func(status, pathA, pathB string, isRenameOrCopy bool) {
+		if status == "" {
 			return
 		}
-		rel, inside := prescreens.ToRepoRel(pathA, repoSubpath, caseInsensitive)
-		if inside && rel != "" && rel != "." {
-			deleted[normBarPathKey(rel, caseInsensitive)] = true
+		switch status[0] {
+		case 'D':
+			addKey(deleted, pathA)
+		case 'R':
+			addKey(deleted, pathA)
+			if isRenameOrCopy && pathB != "" {
+				addKey(present, pathB)
+			}
+		case 'C':
+			if isRenameOrCopy && pathB != "" {
+				addKey(present, pathB)
+			}
+		default:
+			addKey(present, pathA)
 		}
 	})
+	for key := range present {
+		delete(deleted, key)
+	}
 	return deleted
+}
+
+func collectBlockedNewFullCandidates(
+	ctx context.Context,
+	root string,
+	gctx *gitCheckContext,
+	gitCache *gitContextCache,
+	matcher *gitutil.BlockedGlobMatcher,
+) (map[string]bool, error) {
+	candidateSet := make(map[string]bool)
+
+	if gctx.headSHA != "" && gctx.diffBase != "" {
+		needCommittedNS := !gitCache.fromResolvedGit || anyPathMatches(gitCache.resolvedCommittedPaths, matcher)
+		if needCommittedNS {
+			committedNS, committedErr := gitCache.committedDiffNameStatusZ(gctx)
+			if committedErr != nil {
+				return nil, committedErr
+			}
+			for _, rel := range collectAddedPathsFromNameStatusZ(committedNS, gctx.repoSubpath, gctx.caseInsensitive) {
+				if matcher.Match(rel) {
+					candidateSet[rel] = true
+				}
+			}
+		}
+	}
+
+	needPorcelain := !gitCache.fromResolvedGit || gitCache.hasWorktreeChanges
+	if needPorcelain && gitCache.fromResolvedGit && gitCache.resolvedWorktreePaths != nil {
+		needPorcelain = anyPathMatches(gitCache.resolvedWorktreePaths, matcher)
+	}
+	if needPorcelain {
+		if porErr := ensurePorcelainCheckBarError(gitCache, gctx); porErr != nil {
+			return nil, porErr
+		}
+		gitutil.ForEachPorcelainZEntry(gctx.porcelainRaw, func(e gitutil.PorcelainEntry) {
+			if e.XY == "!!" || !isPorcelainAddedEntry(e) {
+				return
+			}
+			rel, inside := prescreens.ToRepoRel(e.GitPath, gctx.repoSubpath, gctx.caseInsensitive)
+			if inside && rel != "" && rel != "." && matcher.Match(rel) {
+				candidateSet[rel] = true
+			}
+		})
+	}
+
+	if len(candidateSet) == 0 {
+		return candidateSet, nil
+	}
+
+	rootHandle, openErr := openRepoRoot(root)
+	if openErr != nil {
+		return nil, openErr
+	}
+	defer rootHandle.Close()
+
+	existingCandidates := make([]string, 0, len(candidateSet))
+	for rel := range candidateSet {
+		if !workingTreePathExists(rootHandle, rel) {
+			delete(candidateSet, rel)
+			continue
+		}
+		existingCandidates = append(existingCandidates, rel)
+	}
+
+	baseTree := gctx.diffBase
+	if baseTree == "" {
+		baseTree = gctx.headSHA
+	}
+	if len(existingCandidates) > 0 && baseTree != "" {
+		existedAtBase, lsErr := pathsExistingAtTree(ctx, gctx, baseTree, existingCandidates)
+		if lsErr != nil {
+			return nil, lsErr
+		}
+		for _, rel := range existingCandidates {
+			if existedAtBase[normBarPathKey(rel, gctx.caseInsensitive)] {
+				delete(candidateSet, rel)
+			}
+		}
+	}
+	return candidateSet, nil
 }
 
 func checkBlockedNewGlobs(
@@ -3013,7 +3227,7 @@ func checkBlockedNewGlobs(
 	allowProtected bool,
 	gitCache *gitContextCache,
 ) (checks.CheckResult, []string, error) {
-	ctx, skipRes, err := validateBlockedNewGlobsGate(ctx, cfg)
+	ctx, skipRes, err := validateProjectGlobBarGate(ctx, cfg, "blocked_new_globs", cfg.Bar.BlockedNewGlobs)
 	if err != nil {
 		return checks.CheckResult{}, nil, err
 	}
@@ -3030,107 +3244,22 @@ func checkBlockedNewGlobs(
 		return *nonGitRes, []string{}, nil
 	}
 
-	candidateSet := make(map[string]bool)
+	var candidateSet map[string]bool
 	if gitCache.stagedOnly {
 		stagedNS, stagedErr := gitCache.stagedDiffNameStatusZ(gctx)
 		if stagedErr != nil {
 			return checks.CheckResult{}, nil, stagedErr
 		}
+		candidateSet = make(map[string]bool)
 		for _, rel := range collectAddedPathsFromNameStatusZ(stagedNS, gctx.repoSubpath, gctx.caseInsensitive) {
 			if matcher.Match(rel) {
 				candidateSet[rel] = true
 			}
 		}
 	} else {
-		if gctx.headSHA != "" && gctx.diffBase != "" {
-			needCommittedNS := true
-			if gitCache.fromResolvedGit {
-				needCommittedNS = false
-				for _, rel := range gitCache.resolvedCommittedPaths {
-					if matcher.Match(rel) {
-						needCommittedNS = true
-						break
-					}
-				}
-			}
-			if needCommittedNS {
-				committedNS, committedErr := gitCache.committedDiffNameStatusZ(gctx)
-				if committedErr != nil {
-					return checks.CheckResult{}, nil, committedErr
-				}
-				for _, rel := range collectAddedPathsFromNameStatusZ(committedNS, gctx.repoSubpath, gctx.caseInsensitive) {
-					if matcher.Match(rel) {
-						candidateSet[rel] = true
-					}
-				}
-			}
-		}
-
-		needPorcelain := !gitCache.fromResolvedGit || gitCache.hasWorktreeChanges
-		if needPorcelain && gitCache.fromResolvedGit && gitCache.resolvedWorktreePaths != nil {
-			needPorcelain = false
-			for _, rel := range gitCache.resolvedWorktreePaths {
-				if matcher.Match(rel) {
-					needPorcelain = true
-					break
-				}
-			}
-		}
-		if needPorcelain {
-			if porErr := gitCache.ensurePorcelain(gctx); porErr != nil {
-				var cbErr *CheckBarError
-				if errors.As(porErr, &cbErr) {
-					return checks.CheckResult{}, nil, cbErr
-				}
-				return checks.CheckResult{}, nil, &CheckBarError{
-					Msg: prescreens.RedactSecretsInText(porErr.Error()),
-					Err: porErr,
-				}
-			}
-			gitutil.ForEachPorcelainZEntry(gctx.porcelainRaw, func(e gitutil.PorcelainEntry) {
-				if e.XY == "!!" {
-					return
-				}
-				if e.XY == "??" || e.X == 'A' || e.X == 'R' || e.X == 'C' {
-					rel, inside := prescreens.ToRepoRel(e.GitPath, gctx.repoSubpath, gctx.caseInsensitive)
-					if inside && rel != "" && rel != "." && matcher.Match(rel) {
-						candidateSet[rel] = true
-					}
-				}
-			})
-		}
-
-		if len(candidateSet) > 0 {
-			rootHandle, openErr := openRepoRoot(root)
-			if openErr != nil {
-				return checks.CheckResult{}, nil, openErr
-			}
-			defer rootHandle.Close()
-
-			existingCandidates := make([]string, 0, len(candidateSet))
-			for rel := range candidateSet {
-				if !workingTreePathExists(rootHandle, rel) {
-					delete(candidateSet, rel)
-					continue
-				}
-				existingCandidates = append(existingCandidates, rel)
-			}
-
-			baseTree := gctx.diffBase
-			if baseTree == "" {
-				baseTree = gctx.headSHA
-			}
-			if len(existingCandidates) > 0 && baseTree != "" {
-				existedAtBase, lsErr := pathsExistingAtTree(ctx, gctx, baseTree, existingCandidates)
-				if lsErr != nil {
-					return checks.CheckResult{}, nil, lsErr
-				}
-				for _, rel := range existingCandidates {
-					if existedAtBase[normBarPathKey(rel, gctx.caseInsensitive)] {
-						delete(candidateSet, rel)
-					}
-				}
-			}
+		candidateSet, err = collectBlockedNewFullCandidates(ctx, root, gctx, gitCache, matcher)
+		if err != nil {
+			return checks.CheckResult{}, nil, err
 		}
 	}
 
@@ -3168,6 +3297,127 @@ func checkBlockedNewGlobs(
 	}, []string{}, nil
 }
 
+func appendNumstatRatchetViolations(
+	ctx context.Context,
+	gctx *gitCheckContext,
+	matcher *gitutil.BlockedGlobMatcher,
+	diffRange string,
+	stagedOnly bool,
+	matchedGitPaths []string,
+	errLabel string,
+	isBinaryDeleted func(rel, key string) bool,
+	seenRel map[string]bool,
+	violations []RatchetNoGrowthViolation,
+) ([]RatchetNoGrowthViolation, error) {
+	entries, numErr := gitutil.DiffNumstat(ctx, gctx.gitToplevel, diffRange, stagedOnly, matchedGitPaths, gctx.caseInsensitive)
+	if numErr != nil {
+		return nil, &CheckBarError{
+			Msg: fmt.Sprintf("unable to compute %s for ratchet_no_growth_globs: %s", errLabel, prescreens.RedactSecretsInText(numErr.Error())),
+			Err: numErr,
+		}
+	}
+	for _, ent := range entries {
+		rel, inside := prescreens.ToRepoRel(ent.Path, gctx.repoSubpath, gctx.caseInsensitive)
+		if !inside || rel == "" || rel == "." || !matcher.Match(rel) {
+			continue
+		}
+		key := normBarPathKey(rel, gctx.caseInsensitive)
+		if seenRel[key] {
+			continue
+		}
+		seenRel[key] = true
+		if ent.Binary {
+			if isBinaryDeleted != nil && isBinaryDeleted(rel, key) {
+				continue
+			}
+			violations = append(violations, RatchetNoGrowthViolation{
+				Path:   rel,
+				Binary: true,
+			})
+			continue
+		}
+		if net := ent.Added - ent.Deleted; net > 0 {
+			violations = append(violations, RatchetNoGrowthViolation{
+				Path:     rel,
+				Added:    ent.Added,
+				Deleted:  ent.Deleted,
+				NetDelta: net,
+			})
+		}
+	}
+	return violations, nil
+}
+
+func collectUntrackedRatchetViolations(
+	gctx *gitCheckContext,
+	gitCache *gitContextCache,
+	rootHandle *os.Root,
+	matcher *gitutil.BlockedGlobMatcher,
+	diffRange string,
+	matchedRels []string,
+	seenRel map[string]bool,
+	violations []RatchetNoGrowthViolation,
+) ([]RatchetNoGrowthViolation, error) {
+	var extraRels []string
+	if diffRange == "" {
+		extraRels = matchedRels
+	} else if !gitCache.fromResolvedGit || gitCache.hasWorktreeChanges {
+		if porErr := ensurePorcelainCheckBarError(gitCache, gctx); porErr != nil {
+			return nil, porErr
+		}
+		for _, item := range gitutil.PorcelainUntrackedPaths(gitutil.ParsePorcelainZ(gctx.porcelainRaw), gctx.repoSubpath, gctx.caseInsensitive) {
+			if matcher.Match(item.Rel) {
+				extraRels = append(extraRels, item.Rel)
+			}
+		}
+	}
+	for _, rel := range extraRels {
+		key := normBarPathKey(rel, gctx.caseInsensitive)
+		if seenRel[key] {
+			continue
+		}
+		seenRel[key] = true
+
+		content, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, rel, rel, gitutil.DefaultMaxUntrackedFileBytes)
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				continue
+			}
+			if errors.Is(readErr, fsutil.ErrInvalidUTF8) {
+				violations = append(violations, RatchetNoGrowthViolation{
+					Path:   rel,
+					Binary: true,
+				})
+				continue
+			}
+			return nil, &CheckBarError{
+				Msg: fmt.Sprintf(
+					"unable to read %q for ratchet_no_growth_globs: %s",
+					prescreens.RedactSecretsInText(rel),
+					prescreens.RedactSecretsInText(readErr.Error()),
+				),
+				Err: readErr,
+			}
+		}
+		if strings.ContainsRune(content, 0) {
+			violations = append(violations, RatchetNoGrowthViolation{
+				Path:   rel,
+				Binary: true,
+			})
+			continue
+		}
+		if lines := countTextLines(content); lines > 0 {
+			violations = append(violations, RatchetNoGrowthViolation{
+				Path:     rel,
+				Added:    lines,
+				Deleted:  0,
+				NetDelta: lines,
+			})
+		}
+	}
+	return violations, nil
+}
+
 func checkRatchetNoGrowthGlobs(
 	ctx context.Context,
 	root string,
@@ -3175,7 +3425,7 @@ func checkRatchetNoGrowthGlobs(
 	allowProtected bool,
 	gitCache *gitContextCache,
 ) (checks.CheckResult, []RatchetNoGrowthViolation, error) {
-	ctx, skipRes, err := validateRatchetNoGrowthGlobsGate(ctx, cfg)
+	ctx, skipRes, err := validateProjectGlobBarGate(ctx, cfg, "ratchet_no_growth_globs", cfg.Bar.RatchetNoGrowthGlobs)
 	if err != nil {
 		return checks.CheckResult{}, nil, err
 	}
@@ -3217,57 +3467,19 @@ func checkRatchetNoGrowthGlobs(
 	violations := make([]RatchetNoGrowthViolation, 0)
 	seenRel := make(map[string]bool, len(matchedRels))
 
-	numstatBaseArgs := []string{
-		"-c", "core.quotepath=false",
-		"diff", "--no-ext-diff", "--no-textconv", "--no-color",
-		"--no-renames", "--numstat", "-z",
-	}
-
 	if gitCache.stagedOnly {
 		stagedNS, stagedErr := gitCache.stagedDiffNameStatusZ(gctx)
 		if stagedErr != nil {
 			return checks.CheckResult{}, nil, stagedErr
 		}
 		stagedDeleted := collectStagedDeletedKeys(stagedNS, gctx.repoSubpath, gctx.caseInsensitive)
-
-		budgetArgs := append(append([]string(nil), numstatBaseArgs...), "--cached", "--")
-		for _, batch := range gitutil.ChunkLiteralPathspecs(gctx.gitToplevel, budgetArgs, matchedGitPaths, gctx.caseInsensitive, gitutil.GitCmdBudgetBytes()) {
-			entries, numErr := gitutil.DiffNumstat(ctx, gctx.gitToplevel, "", true, batch)
-			if numErr != nil {
-				return checks.CheckResult{}, nil, &CheckBarError{
-					Msg: fmt.Sprintf("unable to compute staged numstat for ratchet_no_growth_globs: %s", prescreens.RedactSecretsInText(numErr.Error())),
-					Err: numErr,
-				}
-			}
-			for _, ent := range entries {
-				rel, inside := prescreens.ToRepoRel(ent.Path, gctx.repoSubpath, gctx.caseInsensitive)
-				if !inside || rel == "" || rel == "." || !matcher.Match(rel) {
-					continue
-				}
-				key := normBarPathKey(rel, gctx.caseInsensitive)
-				if seenRel[key] {
-					continue
-				}
-				seenRel[key] = true
-				if ent.Binary {
-					if stagedDeleted[key] {
-						continue
-					}
-					violations = append(violations, RatchetNoGrowthViolation{
-						Path:   rel,
-						Binary: true,
-					})
-					continue
-				}
-				if net := ent.Added - ent.Deleted; net > 0 {
-					violations = append(violations, RatchetNoGrowthViolation{
-						Path:     rel,
-						Added:    ent.Added,
-						Deleted:  ent.Deleted,
-						NetDelta: net,
-					})
-				}
-			}
+		violations, err = appendNumstatRatchetViolations(
+			ctx, gctx, matcher, "", true, matchedGitPaths, "staged numstat",
+			func(_, key string) bool { return stagedDeleted[key] },
+			seenRel, violations,
+		)
+		if err != nil {
+			return checks.CheckResult{}, nil, err
 		}
 	} else {
 		rootHandle, openErr := openRepoRoot(root)
@@ -3281,113 +3493,23 @@ func checkRatchetNoGrowthGlobs(
 			diffRange = gctx.headSHA
 		}
 		if diffRange != "" {
-			budgetArgs := append(append([]string(nil), numstatBaseArgs...), diffRange, "--")
-			for _, batch := range gitutil.ChunkLiteralPathspecs(gctx.gitToplevel, budgetArgs, matchedGitPaths, gctx.caseInsensitive, gitutil.GitCmdBudgetBytes()) {
-				entries, numErr := gitutil.DiffNumstat(ctx, gctx.gitToplevel, diffRange, false, batch)
-				if numErr != nil {
-					return checks.CheckResult{}, nil, &CheckBarError{
-						Msg: fmt.Sprintf("unable to compute numstat for ratchet_no_growth_globs: %s", prescreens.RedactSecretsInText(numErr.Error())),
-						Err: numErr,
-					}
-				}
-				for _, ent := range entries {
-					rel, inside := prescreens.ToRepoRel(ent.Path, gctx.repoSubpath, gctx.caseInsensitive)
-					if !inside || rel == "" || rel == "." || !matcher.Match(rel) {
-						continue
-					}
-					key := normBarPathKey(rel, gctx.caseInsensitive)
-					if seenRel[key] {
-						continue
-					}
-					seenRel[key] = true
-					if ent.Binary {
-						if !workingTreePathExists(rootHandle, rel) {
-							continue
-						}
-						violations = append(violations, RatchetNoGrowthViolation{
-							Path:   rel,
-							Binary: true,
-						})
-						continue
-					}
-					if net := ent.Added - ent.Deleted; net > 0 {
-						violations = append(violations, RatchetNoGrowthViolation{
-							Path:     rel,
-							Added:    ent.Added,
-							Deleted:  ent.Deleted,
-							NetDelta: net,
-						})
-					}
-				}
+			violations, err = appendNumstatRatchetViolations(
+				ctx, gctx, matcher, diffRange, false, matchedGitPaths, "numstat",
+				func(rel, _ string) bool { return !workingTreePathExists(rootHandle, rel) },
+				seenRel, violations,
+			)
+			if err != nil {
+				return checks.CheckResult{}, nil, err
 			}
 		}
 
 		// Account for untracked ("??") matching files (and working-tree files on unborn HEAD)
 		// not covered by git diff --numstat.
-		var extraRels []string
-		if diffRange == "" {
-			extraRels = matchedRels
-		} else if !gitCache.fromResolvedGit || gitCache.hasWorktreeChanges {
-			if porErr := gitCache.ensurePorcelain(gctx); porErr != nil {
-				var cbErr *CheckBarError
-				if errors.As(porErr, &cbErr) {
-					return checks.CheckResult{}, nil, cbErr
-				}
-				return checks.CheckResult{}, nil, &CheckBarError{
-					Msg: prescreens.RedactSecretsInText(porErr.Error()),
-					Err: porErr,
-				}
-			}
-			for _, item := range gitutil.PorcelainUntrackedPaths(gitutil.ParsePorcelainZ(gctx.porcelainRaw), gctx.repoSubpath, gctx.caseInsensitive) {
-				if matcher.Match(item.Rel) {
-					extraRels = append(extraRels, item.Rel)
-				}
-			}
-		}
-
-		for _, rel := range extraRels {
-			key := normBarPathKey(rel, gctx.caseInsensitive)
-			if seenRel[key] {
-				continue
-			}
-			seenRel[key] = true
-
-			content, readErr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, rel, rel, gitutil.DefaultMaxUntrackedFileBytes)
-			if readErr != nil {
-				if errors.Is(readErr, os.ErrNotExist) {
-					continue
-				}
-				if errors.Is(readErr, fsutil.ErrInvalidUTF8) {
-					violations = append(violations, RatchetNoGrowthViolation{
-						Path:   rel,
-						Binary: true,
-					})
-					continue
-				}
-				return checks.CheckResult{}, nil, &CheckBarError{
-					Msg: fmt.Sprintf(
-						"unable to read %q for ratchet_no_growth_globs: %s",
-						prescreens.RedactSecretsInText(rel),
-						prescreens.RedactSecretsInText(readErr.Error()),
-					),
-					Err: readErr,
-				}
-			}
-			if strings.ContainsRune(content, 0) {
-				violations = append(violations, RatchetNoGrowthViolation{
-					Path:   rel,
-					Binary: true,
-				})
-				continue
-			}
-			if lines := countTextLines(content); lines > 0 {
-				violations = append(violations, RatchetNoGrowthViolation{
-					Path:     rel,
-					Added:    lines,
-					Deleted:  0,
-					NetDelta: lines,
-				})
-			}
+		violations, err = collectUntrackedRatchetViolations(
+			gctx, gitCache, rootHandle, matcher, diffRange, matchedRels, seenRel, violations,
+		)
+		if err != nil {
+			return checks.CheckResult{}, nil, err
 		}
 	}
 
@@ -3427,27 +3549,13 @@ func checkRatchetNoGrowthGlobs(
 	}, []RatchetNoGrowthViolation{}, nil
 }
 
-// CheckArchGuardrailBarGates evaluates the blocked_new_globs and
-// ratchet_no_growth_globs Bar gates in a single pass sharing one gitContextCache.
-func CheckArchGuardrailBarGates(
+func runArchGuardrailBarGates(
 	ctx context.Context,
-	root string,
+	resolvedRoot string,
 	cfg *config.Config,
 	allowProtected bool,
-	baseRef *string,
+	gitCache *gitContextCache,
 ) (blockedNewCheck, ratchetCheck checks.CheckResult, err error) {
-	if cfg == nil {
-		return checks.CheckResult{}, checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{}, checks.CheckResult{}, &CheckBarError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
-	ctx, resolvedRoot, gitCache, err := prepareGitBarGate(ctx, root, cfg, baseRef)
-	if err != nil {
-		return checks.CheckResult{}, checks.CheckResult{}, err
-	}
 	blockedNewCheck, _, err = checkBlockedNewGlobs(ctx, resolvedRoot, cfg, allowProtected, gitCache)
 	if err != nil {
 		return checks.CheckResult{}, checks.CheckResult{}, err
@@ -3457,6 +3565,22 @@ func CheckArchGuardrailBarGates(
 		return checks.CheckResult{}, checks.CheckResult{}, err
 	}
 	return blockedNewCheck, ratchetCheck, nil
+}
+
+// CheckArchGuardrailBarGates evaluates the blocked_new_globs and
+// ratchet_no_growth_globs Bar gates in a single pass sharing one gitContextCache.
+func CheckArchGuardrailBarGates(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	allowProtected bool,
+	baseRef *string,
+) (blockedNewCheck, ratchetCheck checks.CheckResult, err error) {
+	ctx, resolvedRoot, gitCache, err := prepareGitBarGate(ctx, root, cfg, baseRef)
+	if err != nil {
+		return checks.CheckResult{}, checks.CheckResult{}, err
+	}
+	return runArchGuardrailBarGates(ctx, resolvedRoot, cfg, allowProtected, gitCache)
 }
 
 // CheckArchGuardrailBarGatesWithResolvedGit evaluates blocked_new_globs and
@@ -3469,25 +3593,9 @@ func CheckArchGuardrailBarGatesWithResolvedGit(
 	allowProtected bool,
 	gitIn ResolvedGitInput,
 ) (blockedNewCheck, ratchetCheck checks.CheckResult, err error) {
-	if cfg == nil {
-		return checks.CheckResult{}, checks.CheckResult{}, &CheckBarError{Msg: "config must not be nil"}
-	}
-	if cfg.Mode == config.ModeExcluded {
-		return checks.CheckResult{}, checks.CheckResult{}, &CheckBarError{
-			Msg: "directory is excluded by user config (projectless.exclude_paths)",
-		}
-	}
 	ctx, resolvedRoot, gitCache, err := prepareResolvedGitBarGate(ctx, root, cfg, gitIn, false)
 	if err != nil {
 		return checks.CheckResult{}, checks.CheckResult{}, err
 	}
-	blockedNewCheck, _, err = checkBlockedNewGlobs(ctx, resolvedRoot, cfg, allowProtected, gitCache)
-	if err != nil {
-		return checks.CheckResult{}, checks.CheckResult{}, err
-	}
-	ratchetCheck, _, err = checkRatchetNoGrowthGlobs(ctx, resolvedRoot, cfg, allowProtected, gitCache)
-	if err != nil {
-		return checks.CheckResult{}, checks.CheckResult{}, err
-	}
-	return blockedNewCheck, ratchetCheck, nil
+	return runArchGuardrailBarGates(ctx, resolvedRoot, cfg, allowProtected, gitCache)
 }

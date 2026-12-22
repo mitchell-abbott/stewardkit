@@ -23,6 +23,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/markers"
 	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/version"
@@ -126,7 +127,6 @@ var (
 	tfProviderSrcRE           = regexp.MustCompile(`(?:source\s*=\s*"([^"]{1,160})"|provider\s+"([^"]{1,160})")`)
 	psd1PSVerRE               = regexp.MustCompile(`(?i)PowerShellVersion\s*=\s*["']([^"']{1,32})["']`)
 	dockerfileFromRE          = regexp.MustCompile(`(?i)^\s*FROM\s+(?:--platform=[^\s]+\s+)?([^\s]+)`)
-	stewardkitManagedRE       = regexp.MustCompile(`(?s)<!--\s*stewardkit:start\s*-->.*?<!--\s*stewardkit:end\s*-->`)
 	hardBlockerTagRE          = regexp.MustCompile(`(?i)\(\s*hard\s+blocker\s*\)`)
 	hardBlockerInlineStripper = strings.NewReplacer("`", "", "*", "", "_", "")
 
@@ -818,7 +818,7 @@ func InspectRepoContext(
 			}
 			policy.RuleFiles = append(policy.RuleFiles, relPath)
 			if policy.RulesExcerpt == "" {
-				if excerpt := extractRuleExcerpt(content); excerpt != "" {
+				if excerpt := extractRuleExcerpt(content, relPath); excerpt != "" {
 					policy.RulesExcerpt = excerpt
 				}
 			}
@@ -926,8 +926,21 @@ func sanitizeFact(s string) string {
 	return SanitizeTerminalText(redactTailorContextSecrets(s))
 }
 
-func extractRuleExcerpt(raw string) string {
-	stripped := stewardkitManagedRE.ReplaceAllString(raw, "")
+// stripManagedBlockFailClosed removes a valid standalone StewardKit managed
+// block outside fenced code blocks via markers.RemoveManagedBlock. On any
+// malformed marker error (*markers.MarkerError), it fails closed by returning
+// content intact so no unmanaged rules or `(Hard Blocker)` headings can ever
+// be silently swallowed.
+func stripManagedBlockFailClosed(content, filename string) string {
+	stripped, _, err := markers.RemoveManagedBlock(content, filename)
+	if err != nil {
+		return content
+	}
+	return stripped
+}
+
+func extractRuleExcerpt(raw, filename string) string {
+	stripped := stripManagedBlockFailClosed(raw, filename)
 	if strings.TrimSpace(stripped) == "" {
 		return ""
 	}
@@ -944,8 +957,8 @@ func ExtractHardBlockerHeadings(agentsMD string) []string {
 	if strings.TrimSpace(agentsMD) == "" {
 		return nil
 	}
-	unmanaged := stewardkitManagedRE.ReplaceAllString(agentsMD, "")
-	if strings.TrimSpace(unmanaged) == "" {
+	unmanaged := stripManagedBlockFailClosed(agentsMD, "AGENTS.md")
+	if strings.TrimSpace(unmanaged) == "" || !hardBlockerTagRE.MatchString(unmanaged) {
 		return nil
 	}
 	doc := mdutil.ParseGFM(unmanaged, mdutil.ParseOptions{})
