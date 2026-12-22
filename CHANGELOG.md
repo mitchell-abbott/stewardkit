@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- **Hooks Guard Bloat Removal & Parser Consolidation onto Existing Dependencies (`internal/hooks`, `internal/testparsers`, `internal/checkbar`):** Removed out-of-scope false-path bloat from `internal/hooks/guard.go` under `docs/intent.md` 1.28 Non-Goals #1–#5 (deleting the static Bash brace/sequence expander, replacing the hand-rolled `env -S` lexer with fail-closed `shell_parse_limit`, replacing non-Bash `cmd`/`pwsh`/`fish`/`zsh` emulators with `O(N)` fail-closed checks, replacing Git `getopt_long` prefix tables and flag-smuggling matrices with exact long/short flag checks, replacing the hand-rolled `$'...'` `ansicstr()` decoder with fail-closed hex/octal/NUL checks, and removing exotic wrapper flag matrices and git pathspec-magic parsing); consolidated hand-rolled parsers onto existing vetted dependencies with zero new `go.mod` entries—`go.yaml.in/yaml/v4` in `internal/testparsers/helm.go` and `internal/checkbar/checkbar.go` (YAML frontmatter), `mvdan.cc/sh/v3/syntax` (`LangBats`) in `internal/testparsers/bats.go`, and Go stdlib `go/parser` in `internal/testparsers/go_lang.go`.
+
 ## [1.3.0] - 2026-12-22
 
 ### Added

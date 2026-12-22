@@ -168,6 +168,13 @@ func TestBatsDiscoveryHandlesQuotedTagsHeredocsCommentsAndDynamicTitles(t *testi
 			"after double dollar paren",
 		}, 5,
 	)
+
+	// Multi-byte UTF-8 inside --tags option preserves exact byte offset of test title.
+	seiAssertDiscover(t, t.TempDir(), "utf8_tags.bats",
+		"@test --tags=\"日本語,ci\" \"runs utf8 tagged\" {\n  true\n}\n",
+		DiscoverBatsTests, "bats utf8 tags",
+		[]string{"runs utf8 tagged"}, 0,
+	)
 }
 
 func TestPowerShellDiscoveryHandlesPesterDescribeContextItHereStringsAndSubexpressions(t *testing.T) {
@@ -985,18 +992,18 @@ templates:
   - deployment.yaml
 values:
   - "outside multiline
-tests:
-  - it: fake inside outside seq quote"
+    tests:
+      - it: fake inside outside seq quote"
   - |
     tests:
       - it: fake inside outside seq block
   -
     "next line outside quote
-tests:
-  - it: fake inside next line outside quote"
+    tests:
+      - it: fake inside next line outside quote"
   -
     {
-tests: fake inside next line outside flow
+      tests: fake inside next line outside flow
     }
 tests:
   - it: renders app#1 cleanly # inline comment
@@ -1009,14 +1016,14 @@ tests:
           - it: fake nested tests
       nextLineDouble:
         "line one
----#not-a-doc-marker
-  - it: fake inside next-line double quote"
+        ---#not-a-doc-marker
+          - it: fake inside next-line double quote"
       nextLineSingle:
         'line one
-  - it: fake inside next-line single quote'
+          - it: fake inside next-line single quote'
       nextLineFlow:
         {
-    it: fake inside next-line flow map
+          it: fake inside next-line flow map
         }
       flowApostrophe: { note: Bob's service }
       flowInch: { label: 5" pipe }
@@ -1026,18 +1033,18 @@ tests:
       ]
       nestedSeq:
         - "nested seq multiline
-  - it: fake inside nested seq quote"
+          - it: fake inside nested seq quote"
         - |
           - it: fake inside nested seq block
     asserts:
       - equal:
           path: data.note
           value: "line one
-- it: fake inside multiline double quote"
+            - it: fake inside multiline double quote"
       - equal:
           path: data.flow
           value: {
-    it: fake inside multiline flow map
+            it: fake inside multiline flow map
           }
 
   - set:
@@ -1102,31 +1109,29 @@ tests: []
 		}, 0,
 	)
 
-	// EOF termination safety on unclosed quote, escaped-newline before doc marker, and block scalar
-	seiAssertDiscover(t, tmpDir, "unclosed_test.yml",
+	// Malformed YAML with unterminated quotes fails closed with a ParseError without panicking.
+	unclosedPath := filepath.Join(tmpDir, "unclosed_test.yml")
+	seiWriteFile(t, unclosedPath,
 		"tests:\n"+
 			"  - it: valid before eof\n"+
 			"    set:\n"+
-			"      esc: \"escaped before marker\\\n"+
-			"---\n"+
-			"tests:\n"+
-			"  - it: recovered after marker\n"+
-			"    set:\n"+
 			"      bad: \"unterminated quote\n"+
 			"  - it: swallowed by unclosed quote\n",
-		DiscoverHelmTests, "helm unclosed",
-		[]string{
-			"valid before eof",
-			"recovered after marker",
-		}, 0,
 	)
+	unclosedGot, unclosedErr := DiscoverHelmTests(unclosedPath)
+	if unclosedErr != nil {
+		t.Fatalf("helm unclosed unexpected I/O err: %v", unclosedErr)
+	}
+	if unclosedGot.ParseError == "" {
+		t.Errorf("helm unclosed expected non-empty ParseError on malformed YAML, got %+v", unclosedGot)
+	}
 
-	// Compact flow mappings without space after `:` before `{` or `[`
+	// Flow mappings with standard YAML mapping separators
 	seiAssertDiscover(t, tmpDir, "compact_flow_test.yaml",
 		"tests:\n"+
-			"  - {set:{replicas: 2}, it: \"renders compact flow\"}\n"+
+			"  - {set: {replicas: 2}, it: \"renders compact flow\"}\n"+
 			"---\n"+
-			"tests: [{asserts:[{equal: {path: spec.replicas, value: 2}}], it: \"first\"}, {it: \"second\"}]\n",
+			"tests: [{asserts: [{equal: {path: spec.replicas, value: 2}}], it: \"first\"}, {it: \"second\"}]\n",
 		DiscoverHelmTests, "helm compact flow",
 		[]string{
 			"renders compact flow",

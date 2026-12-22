@@ -78,25 +78,31 @@ func TestR2AdversarialGroupB_NestedInterpolationsNoStackOverflow(t *testing.T) {
 	})
 
 	t.Run("bats_dollar_group_50k", func(t *testing.T) {
-		assertNestedInterpNoStackOverflow(
-			t,
-			DiscoverBatsTestsSource,
-			strings.Repeat(`$(`, depth),
-			false,
-			"x="+strings.Repeat(`$(`, balancedDepth)+"echo ok"+strings.Repeat(`)`, balancedDepth)+"\n"+`@test "after deep dollar" { true; }`+"\n",
-			"after deep dollar",
-		)
+		// mvdan.cc/sh/v3/syntax bounds AST nesting via maxNesting (10,000 open nodes)
+		// to prevent stack overflow, returning a clean ParseError on 50k unclosed `$(`.
+		unclosed := DiscoverBatsTestsSource(strings.Repeat(`$(`, depth))
+		if unclosed.ParseError == "" {
+			t.Fatalf("expected non-empty ParseError on 50k unclosed $(, got %+v", unclosed)
+		}
+		const batsBalancedDepth = 500
+		balSrc := "x=" + strings.Repeat(`$(`, batsBalancedDepth) + "echo ok" + strings.Repeat(`)`, batsBalancedDepth) + "\n" + `@test "after deep dollar" { true; }` + "\n"
+		balRes := DiscoverBatsTestsSource(balSrc)
+		if balRes.ParseError != "" || len(balRes.LiteralTests) != 1 || balRes.LiteralTests[0] != "after deep dollar" {
+			t.Fatalf("expected [after deep dollar] with no ParseError, got %+v", balRes)
+		}
 	})
 
 	t.Run("bats_dquote_dollar_50k", func(t *testing.T) {
-		assertNestedInterpNoStackOverflow(
-			t,
-			DiscoverBatsTestsSource,
-			strings.Repeat(`"$(`, depth),
-			false,
-			"x="+strings.Repeat(`"$(`, balancedDepth)+"echo ok"+strings.Repeat(`)"`, balancedDepth)+"\n"+`@test "after deep dquote dollar" { true; }`+"\n",
-			"after deep dquote dollar",
-		)
+		unclosed := DiscoverBatsTestsSource(strings.Repeat(`"$(`, depth))
+		if unclosed.ParseError == "" {
+			t.Fatalf("expected non-empty ParseError on 50k unclosed \"$(, got %+v", unclosed)
+		}
+		const batsBalancedDepth = 500
+		balSrc := "x=" + strings.Repeat(`"$(`, batsBalancedDepth) + "echo ok" + strings.Repeat(`)"`, batsBalancedDepth) + "\n" + `@test "after deep dquote dollar" { true; }` + "\n"
+		balRes := DiscoverBatsTestsSource(balSrc)
+		if balRes.ParseError != "" || len(balRes.LiteralTests) != 1 || balRes.LiteralTests[0] != "after deep dquote dollar" {
+			t.Fatalf("expected [after deep dquote dollar] with no ParseError, got %+v", balRes)
+		}
 	})
 
 	t.Run("powershell_dquote_subexpr_50k", func(t *testing.T) {
