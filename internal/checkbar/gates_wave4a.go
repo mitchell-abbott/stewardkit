@@ -2372,51 +2372,56 @@ func lastTestNameLeaf(name string) string {
 	return leaf
 }
 
-func isLeadingCommentLine(rawLine string) bool {
-	trimmed := strings.TrimSpace(rawLine)
-	if trimmed == "" {
-		return false
+func commentSyntaxForProvenance(rel string, adapter *testparsers.LanguageAdapter) prescreens.CommentSyntax {
+	syntax := prescreens.CommentSyntaxForPath(rel)
+	if syntax == 0 && adapter != nil && adapter.Name == "JS/TS/TSX" {
+		syntax = prescreens.CommentSlashSlash | prescreens.CommentCBlock
 	}
-	return strings.HasPrefix(trimmed, "//") ||
-		strings.HasPrefix(trimmed, "/*") ||
-		strings.HasPrefix(trimmed, "*") ||
-		(strings.HasPrefix(trimmed, "#") && !strings.HasPrefix(trimmed, "#[")) ||
-		strings.HasPrefix(trimmed, "--") ||
-		strings.HasPrefix(trimmed, "<!--")
+	syntax &^= prescreens.CommentGoDirective | prescreens.CommentTemplateBraces
+	return syntax
 }
 
-func isLeadingCommentOrAttrLine(rawLine string) bool {
-	if isLeadingCommentLine(rawLine) {
+func isLeadingCommentLine(rawLine string, syntax prescreens.CommentSyntax) bool {
+	trimmed := strings.TrimSpace(rawLine)
+	if trimmed == "" || syntax == 0 {
+		return false
+	}
+	if _, isCommentOnly := prescreens.StripLeadingComments(rawLine, syntax); isCommentOnly {
+		return true
+	}
+	return syntax&(prescreens.CommentCBlock|prescreens.CommentCBlockNested|prescreens.CommentSQLCBlock|prescreens.CommentCOBOL) != 0 &&
+		strings.HasPrefix(trimmed, "*")
+}
+
+func isLeadingCommentOrAttrLine(rawLine string, syntax prescreens.CommentSyntax) bool {
+	if isLeadingCommentLine(rawLine, syntax) {
 		return true
 	}
 	trimmed := strings.TrimSpace(rawLine)
 	if trimmed == "" {
 		return false
 	}
-	return strings.HasPrefix(trimmed, "@") ||
+	isBatsTestDecl := strings.HasPrefix(trimmed, "@test") && len(trimmed) > 5 && (trimmed[5] == ' ' || trimmed[5] == '\t')
+	return (strings.HasPrefix(trimmed, "@") && !isBatsTestDecl) ||
 		strings.HasPrefix(trimmed, "#[") ||
 		strings.HasPrefix(trimmed, "[") ||
 		strings.HasPrefix(trimmed, "<")
 }
 
 func isImportOrPackageLine(trimmed string) bool {
-	for _, kw := range []string{"import", "use", "package", "from"} {
-		if !strings.HasPrefix(trimmed, kw) {
+	for _, kw := range []string{"import", "imports", "use", "using", "package", "namespace", "from", "#include"} {
+		if len(trimmed) < len(kw) || !strings.EqualFold(trimmed[:len(kw)], kw) {
 			continue
 		}
 		if len(trimmed) == len(kw) {
 			return true
 		}
 		switch trimmed[len(kw)] {
-		case ' ', '\t', '(', '{', '"', '\'', '`':
+		case ' ', '\t', ';', '(', '{', '"', '\'', '`', '<':
 			return true
 		}
 	}
 	return false
-}
-
-func isASCIIIdentByte(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 func isMinimalQuoteEscape(b byte) bool {
@@ -2475,12 +2480,25 @@ func scanQuotedLiteral(line string, start int) (string, int, bool) {
 	return "", start + 1, false
 }
 
-func indexTestSourceLine(idx map[string][]int, lineIdx int, line string) {
+func indexTestSourceLine(idx map[string][]int, lineIdx int, line string, syntax prescreens.CommentSyntax) {
 	trimmed := strings.TrimSpace(line)
-	if trimmed == "" || isLeadingCommentLine(line) || isImportOrPackageLine(trimmed) {
+	if trimmed == "" || isLeadingCommentLine(line, syntax) {
 		return
 	}
-	helmRest := trimmed
+	code := trimmed
+	if syntax != 0 {
+		stripped, isCommentOnly := prescreens.StripLeadingComments(line, syntax)
+		if isCommentOnly {
+			return
+		}
+		if stripped != "" {
+			code = stripped
+		}
+	}
+	if isImportOrPackageLine(code) {
+		return
+	}
+	helmRest := code
 	if rest, ok := strings.CutPrefix(helmRest, "-"); ok && (len(rest) == 0 || rest[0] == ' ' || rest[0] == '\t') {
 		helmRest = strings.TrimSpace(rest)
 	}
@@ -2489,14 +2507,14 @@ func indexTestSourceLine(idx map[string][]int, lineIdx int, line string) {
 	}
 
 	var unclosedMask uint8
-	for i := 0; i < len(line); {
-		ch := line[i]
+	for i := 0; i < len(code); {
+		ch := code[i]
 		if mask := quoteBitMask(ch); mask != 0 {
 			if unclosedMask&mask != 0 {
 				i++
 				continue
 			}
-			lit, next, ok := scanQuotedLiteral(line, i)
+			lit, next, ok := scanQuotedLiteral(code, i)
 			if ok {
 				addTestIndexLine(idx, lit, lineIdx)
 			} else {
@@ -2505,25 +2523,25 @@ func indexTestSourceLine(idx map[string][]int, lineIdx int, line string) {
 			i = next
 			continue
 		}
-		if !isASCIIIdentByte(ch) {
+		if !isASCIIWordByte(ch) {
 			i++
 			continue
 		}
 		j := i + 1
 		hasHyphen := false
-		for j < len(line) {
-			if isASCIIIdentByte(line[j]) {
+		for j < len(code) {
+			if isASCIIWordByte(code[j]) {
 				j++
 				continue
 			}
-			if line[j] == '-' && j+1 < len(line) && isASCIIIdentByte(line[j+1]) {
+			if code[j] == '-' && j+1 < len(code) && isASCIIWordByte(code[j+1]) {
 				hasHyphen = true
 				j++
 				continue
 			}
 			break
 		}
-		tok := line[i:j]
+		tok := code[i:j]
 		addTestIndexLine(idx, tok, lineIdx)
 		if hasHyphen {
 			for _, part := range strings.Split(tok, "-") {
@@ -2534,10 +2552,10 @@ func indexTestSourceLine(idx map[string][]int, lineIdx int, line string) {
 	}
 }
 
-func indexTestSourceLines(lines []string) map[string][]int {
+func indexTestSourceLines(lines []string, syntax prescreens.CommentSyntax) map[string][]int {
 	idx := make(map[string][]int, len(lines))
 	for i, line := range lines {
-		indexTestSourceLine(idx, i, line)
+		indexTestSourceLine(idx, i, line, syntax)
 	}
 	return idx
 }
@@ -2554,11 +2572,11 @@ func findFirstLineAtOrAfter(idx map[string][]int, key string, cursor int) int {
 	return positions[pos]
 }
 
-func locateDiscoveredTestLines(lines []string, discovered []string) []int {
+func locateDiscoveredTestLines(lines []string, discovered []string, syntax prescreens.CommentSyntax) []int {
 	if len(lines) == 0 || len(discovered) == 0 {
 		return nil
 	}
-	idx := indexTestSourceLines(lines)
+	idx := indexTestSourceLines(lines, syntax)
 	var defLines []int
 	cursor := 0
 	for _, fullName := range discovered {
@@ -2598,7 +2616,7 @@ func lineSelfClosesBraces(rawLine string) bool {
 	return sawOpen && depth == 0
 }
 
-func computeTestLeadStarts(lines []string, defLines []int) []int {
+func computeTestLeadStarts(lines []string, defLines []int, syntax prescreens.CommentSyntax) []int {
 	leadStart := make([]int, len(defLines))
 	for k, idx := range defLines {
 		floor := max(0, idx-maxProvenanceBeforeLines)
@@ -2607,7 +2625,7 @@ func computeTestLeadStarts(lines []string, defLines []int) []int {
 		}
 		start := idx
 		for j := idx - 1; j >= floor; j-- {
-			if !isLeadingCommentOrAttrLine(lines[j]) {
+			if !isLeadingCommentOrAttrLine(lines[j], syntax) {
 				break
 			}
 			start = j
@@ -2648,8 +2666,9 @@ func scanCodeTestLinesForProvenance(rel, content string, adapter *testparsers.La
 		return 0, nil
 	}
 	lines := splitMarkdownLines(content)
-	defLines := locateDiscoveredTestLines(lines, disc.LiteralTests)
-	leadStart := computeTestLeadStarts(lines, defLines)
+	syntax := commentSyntaxForProvenance(rel, adapter)
+	defLines := locateDiscoveredTestLines(lines, disc.LiteralTests, syntax)
+	leadStart := computeTestLeadStarts(lines, defLines, syntax)
 	redactedFile := prescreens.RedactSecretsInText(rel)
 	checked := 0
 	var violations []string

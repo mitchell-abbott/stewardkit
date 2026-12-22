@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/wave2b-checkbar-findings-nits-purge` | Dec 22, 2026, 10:13 AM CST | In Review (Round 2) | Round 2 Pre-Commit Fix-Verification Triage & fresh frozen re-review |
+| `refactor/wave2b-checkbar-findings-nits-purge` | Dec 22, 2026, 10:13 AM CST | In Review (Round 3) | Round 3 Pre-Commit Fix-Verification Triage & fresh frozen re-review with --ack-non-convergence |
 
 ## Active Branch Steps & Kept Findings
 
@@ -32,6 +32,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `W2B-R1-5` | Keep (Low — Refactoring) | Tier 2 Simplification | Fixed | internal/checkbar/gates_wave4a.go — replaced manual overlap loop in scanProseLineWithPatterns with slices.Contains, reducing nesting from 5 to 3. |
 | `W2B-R1-6` | Keep (Low — Refactoring) | Tier 2 Simplification | Fixed | internal/checkbar/checkbar.go, gates_wave4a.go — extracted shared walkResolvedGitChangedPaths reducing nesting from 5 to 2/3 in both collectGitCacheChangedPaths and collectGateCandidatePaths. |
 | `W2B-R1-7` | Keep (Medium — Code) | Bar #4 | Fixed | docs/how-it-works.md, CHANGELOG.md — removed stale §1.2/2-level/8.3 safe-token examples and clarified internal/nits lifecycle-clause simplification in changelog. |
+| `W2B-R2-1` | Keep (Medium — Code) | Bar #1 / Bar #2 / Intent 1.18 (Medium) | Fixed | internal/checkbar/gates_wave4a.go — delegated isLeadingCommentLine to 27-language prescreens.StripLeadingComments (covering VB.NET, PowerShell, COBOL, TSX fallback, Go directives, block continuations, Bats @test exclusion, and multi-language imports) and reused isASCIIWordByte (owner-approved Round 3 closed-class fix). |
 
 ## Completed Branches
 

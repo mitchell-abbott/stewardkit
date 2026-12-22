@@ -6663,7 +6663,7 @@ exempt_review_files = ["docs/nits"]
 			`const ref = "second";`,
 			`it("third", () => {});`,
 		}
-		gotDefLines := locateDiscoveredTestLines(jsLines, []string{"first", "second", "third"})
+		gotDefLines := locateDiscoveredTestLines(jsLines, []string{"first", "second", "third"}, prescreens.CommentSlashSlash|prescreens.CommentCBlock)
 		if len(gotDefLines) != 2 || gotDefLines[0] != 0 || gotDefLines[1] != 2 {
 			t.Errorf("2 tests on one line locateDiscoveredTestLines = %v, want [0 2]", gotDefLines)
 		}
@@ -6805,6 +6805,77 @@ exempt_review_files = ["docs/nits"]
 		}
 		if strings.Contains(diffErr.Error(), "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789") {
 			t.Errorf("committedDiffNameStatusZ leaked raw secret in error: %s", diffErr.Error())
+		}
+	})
+
+	t.Run("W2B_R2_1_All27LangProvenanceCommentsAndNonTheft", func(t *testing.T) {
+		t.Parallel()
+		findAdapter := func(name string) *testparsers.LanguageAdapter {
+			t.Helper()
+			for i := range testparsers.AllLanguageAdapters {
+				if testparsers.AllLanguageAdapters[i].Name == name {
+					return &testparsers.AllLanguageAdapters[i]
+				}
+			}
+			t.Fatalf("missing canonical language adapter %q", name)
+			return nil
+		}
+
+		// 1. VB.NET: apostrophe provenance passes; comment mention & Imports do not hijack Public Sub TestFoo().
+		vbAdapter := findAdapter("VB.NET")
+		vbPass := "Imports Demo.TestFoo\nPublic Class FooTests\n    ' 2026-03-15 source: https://example.com/issue/42\n    <Fact>\n    Public Sub TestFoo()\n    End Sub\nEnd Class\n"
+		if checked, viols := scanCodeTestLinesForProvenance("tests/FooTests.vb", vbPass, vbAdapter, nil); checked != 1 || len(viols) != 0 {
+			t.Errorf("VB.NET provenanced = (checked=%d, viols=%v), want (1, 0)", checked, viols)
+		}
+		vbFail := "Imports Demo.TestFoo\nPublic Class FooTests\n    ' mentions TestFoo\n    <Fact>\n    Public Sub TestFoo()\n    End Sub\nEnd Class\n"
+		if checked, viols := scanCodeTestLinesForProvenance("tests/FooTests.vb", vbFail, vbAdapter, nil); checked != 1 || len(viols) != 1 || !strings.Contains(viols[0], ":5 ") {
+			t.Errorf("VB.NET unprovenanced non-hijack = (checked=%d, viols=%v), want 1 violation at :5", checked, viols)
+		}
+
+		// 2. PowerShell: <# ... #> block comment provenance passes and does not hijack It "works".
+		psAdapter := findAdapter("PowerShell")
+		psPass := "Describe \"App\" {\n    <# 2026-03-15 source: https://example.com/issue/42 #>\n    It \"works\" {\n        $true | Should -Be $true\n    }\n}\n"
+		if checked, viols := scanCodeTestLinesForProvenance("tests/app.Tests.ps1", psPass, psAdapter, nil); checked != 1 || len(viols) != 0 {
+			t.Errorf("PowerShell provenanced = (checked=%d, viols=%v), want (1, 0)", checked, viols)
+		}
+		psFail := "Describe \"App\" {\n    <# mentions works #>\n    It \"works\" {\n        $true | Should -Be $true\n    }\n}\n"
+		if checked, viols := scanCodeTestLinesForProvenance("tests/app.Tests.ps1", psFail, psAdapter, nil); checked != 1 || len(viols) != 1 || !strings.Contains(viols[0], ":3 ") {
+			t.Errorf("PowerShell unprovenanced non-hijack = (checked=%d, viols=%v), want 1 violation at :3", checked, viols)
+		}
+
+		// 3. COBOL: fixed-format column-7 * and free-format *> provenance comments both pass.
+		cobolAdapter := findAdapter("COBOL")
+		cobolFixed := "000100* 2026-03-15 source: https://example.com/issue/42\n       TESTCASE 'adds'\n"
+		if checked, viols := scanCodeTestLinesForProvenance("tests/calc_test.cbl", cobolFixed, cobolAdapter, nil); checked != 1 || len(viols) != 0 {
+			t.Errorf("COBOL fixed-format provenanced = (checked=%d, viols=%v), want (1, 0)", checked, viols)
+		}
+		cobolFree := "*> 2026-03-15 source: https://example.com/issue/42\n       TESTCASE 'subtracts'\n"
+		if checked, viols := scanCodeTestLinesForProvenance("tests/calc_test.cbl", cobolFree, cobolAdapter, nil); checked != 1 || len(viols) != 0 {
+			t.Errorf("COBOL free-format provenanced = (checked=%d, viols=%v), want (1, 0)", checked, viols)
+		}
+
+		// 4. TSX: // and /* ... */ provenance comments both pass despite CommentSyntaxForPath(".tsx") == 0.
+		jsAdapter := findAdapter("JS/TS/TSX")
+		tsxSrc := "// 2026-03-15 source: https://example.com/issue/42\nit(\"renders button\", () => { expect(true).toBe(true); });\n\n/*\n * 2026-03-15 source: https://example.com/issue/42\n */\nit(\"clicks button\", () => { expect(true).toBe(true); });\n"
+		if checked, viols := scanCodeTestLinesForProvenance("src/Button.test.tsx", tsxSrc, jsAdapter, nil); checked != 2 || len(viols) != 0 {
+			t.Errorf("TSX // and /* */ provenanced = (checked=%d, viols=%v), want (2, 0)", checked, viols)
+		}
+
+		// 5. Go: //go:noinline directive bridges provenance comment to func TestDir; blank line still breaks window.
+		goAdapter := findAdapter("Go")
+		goDirSrc := "package demo\n\n// 2026-03-15 source: https://example.com/issue/42\n//go:noinline\nfunc TestDir(t *testing.T) {}\n\n// 2026-03-15 source: https://example.com/issue/42\n\nfunc TestBlank(t *testing.T) {}\n"
+		if checked, viols := scanCodeTestLinesForProvenance("pkg/dir_test.go", goDirSrc, goAdapter, nil); checked != 2 || len(viols) != 1 || !strings.Contains(viols[0], ":9 ") {
+			t.Errorf("Go //go:noinline + blank line = (checked=%d, viols=%v), want 1 violation at :9", checked, viols)
+		}
+
+		// 6. Same-line block comment before Go test def is indexed and checked.
+		goInlineFail := "package demo\n\n/* note */ func TestInline(t *testing.T) {}\n"
+		if checked, viols := scanCodeTestLinesForProvenance("pkg/inline_test.go", goInlineFail, goAdapter, nil); checked != 1 || len(viols) != 1 || !strings.Contains(viols[0], ":3 ") {
+			t.Errorf("Go same-line block comment unprovenanced = (checked=%d, viols=%v), want 1 violation at :3", checked, viols)
+		}
+		goInlinePass := "package demo\n\n// 2026-03-15 source: https://example.com/issue/42\n/* note */ func TestInline(t *testing.T) {}\n"
+		if checked, viols := scanCodeTestLinesForProvenance("pkg/inline_test.go", goInlinePass, goAdapter, nil); checked != 1 || len(viols) != 0 {
+			t.Errorf("Go same-line block comment provenanced = (checked=%d, viols=%v), want (1, 0)", checked, viols)
 		}
 	})
 }
