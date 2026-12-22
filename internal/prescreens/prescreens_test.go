@@ -1380,6 +1380,56 @@ func TestPerfPrescreenAdvisoryWarnsWithoutFailingChecks(t *testing.T) {
 				t.Errorf("B10 line %d rule = %q, want %q", ln, gotByLine[ln], wantRule)
 			}
 		}
+
+		// CR-R1-1: multi-line parenthesized/backslash headers and dedented call continuations.
+		multiLineCode := strings.Join([]string{
+			"import re, requests, time",
+			"async def fetch(",
+			"    url: str,",
+			") -> str:",
+			"    def helper(",
+			"        x: int,",
+			"    ) -> None:",
+			"        time.sleep(1)",
+			"    res = wrap(",
+			"url,",
+			")",
+			"    return requests.get(res)",
+			"def loop_fn(a):",
+			"    for x in gen(",
+			"        a,",
+			"    ):",
+			"        val = wrap(",
+			"x,",
+			")",
+			"        re.compile(val)",
+			"    for y in \\",
+			"        gen(a):",
+			"        re.compile(y)",
+		}, "\n") + "\n"
+		writeTestFile(t, filepath.Join(repo, "src", "multiline_headers.py"), multiLineCode)
+		multiLineDiff := buildAddedDiff("src/multiline_headers.py", multiLineCode)
+		mlHits := ScanDiffPerformance(repo, multiLineDiff, "", []string{"src/multiline_headers.py"}, nil)
+
+		gotML := make(map[int]string, len(mlHits))
+		for _, h := range mlHits {
+			if h.Line != nil {
+				gotML[*h.Line] = h.RuleID
+			}
+		}
+		wantML := map[int]string{
+			12: "perf_async_blocking_io",
+			20: "perf_hot_loop_call",
+			23: "perf_hot_loop_call",
+		}
+		if len(gotML) != len(wantML) {
+			t.Fatalf("CR-R1-1 multiline hits = %+v (lines=%v), want lines=%v", mlHits, gotML, wantML)
+		}
+		for ln, wantRule := range wantML {
+			if gotML[ln] != wantRule {
+				t.Errorf("CR-R1-1 line %d rule = %q, want %q", ln, gotML[ln], wantRule)
+			}
+		}
 	})
 
 	t.Run("B11_isPerfExcludedPath_dot_prefix_not_stripped", func(t *testing.T) {

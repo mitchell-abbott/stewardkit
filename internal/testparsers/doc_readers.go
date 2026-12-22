@@ -116,33 +116,22 @@ func (s DocReaderLangSpec) findReadAPI(maskedLine string) (int, int, bool) {
 	return loc[0], loc[1], true
 }
 
-func findAllPHPReadAPIs(maskedLine string) [][2]int {
-	var spans [][2]int
+func findPHPReadAPI(maskedLine string) (int, int, bool) {
 	for _, loc := range phpReadAPIRE.FindAllStringIndex(maskedLine, -1) {
 		start, end := loc[0], loc[1]
 		if start > 0 && (maskedLine[start-1] == '$' || maskedLine[start-1] == '>') {
 			continue
 		}
-		spans = append(spans, [2]int{start, end})
+		return start, end, true
 	}
-	return spans
+	return 0, 0, false
 }
 
-func findPHPReadAPI(maskedLine string) (int, int, bool) {
-	spans := findAllPHPReadAPIs(maskedLine)
-	if len(spans) == 0 {
-		return 0, 0, false
-	}
-	return spans[0][0], spans[0][1], true
-}
-
-func findAllPerlReadAPIs(maskedLine string) [][2]int {
-	var spans [][2]int
+func findPerlReadAPI(maskedLine string) (int, int, bool) {
 	for _, loc := range perlReadAPIRE.FindAllStringIndex(maskedLine, -1) {
 		start, end := loc[0], loc[1]
 		if strings.HasPrefix(maskedLine[start:], "Path::Tiny->") {
-			spans = append(spans, [2]int{start, end})
-			continue
+			return start, end, true
 		}
 		if start > 0 {
 			switch maskedLine[start-1] {
@@ -150,114 +139,57 @@ func findAllPerlReadAPIs(maskedLine string) [][2]int {
 				continue
 			}
 		}
-		spans = append(spans, [2]int{start, end})
+		return start, end, true
 	}
-	return spans
+	return 0, 0, false
 }
 
-func findPerlReadAPI(maskedLine string) (int, int, bool) {
-	spans := findAllPerlReadAPIs(maskedLine)
-	if len(spans) == 0 {
-		return 0, 0, false
-	}
-	return spans[0][0], spans[0][1], true
-}
-
-func findAllPowerShellReadAPIs(maskedLine string) [][2]int {
+func findPowerShellReadAPI(maskedLine string) (int, int, bool) {
 	n := len(maskedLine)
-	var spans [][2]int
 	for _, loc := range psReadAPIRE.FindAllStringSubmatchIndex(maskedLine, -1) {
 		mStart, mEnd := loc[0], loc[1]
 		switch {
 		case loc[2] >= 0:
 			// Group 1: cmdlets / File::Read* with (?<![$.-])
 			if mStart == 0 || (maskedLine[mStart-1] != '$' && maskedLine[mStart-1] != '.' && maskedLine[mStart-1] != '-') {
-				spans = append(spans, [2]int{mStart, mEnd})
+				return mStart, mEnd, true
 			}
 		case loc[4] >= 0:
 			// Group 2: [(System.)?IO.File]::Read*
-			spans = append(spans, [2]int{mStart, mEnd})
+			return mStart, mEnd, true
 		case loc[6] >= 0:
 			// Group 3: (?:^|[;|&({=])\s*(?:gc|cat|type)\s+ with (?!=)
 			if mEnd == n || maskedLine[mEnd] != '=' {
-				spans = append(spans, [2]int{mStart, mEnd})
+				return mStart, mEnd, true
 			}
 		}
 	}
-	return spans
+	return 0, 0, false
 }
 
-func findPowerShellReadAPI(maskedLine string) (int, int, bool) {
-	spans := findAllPowerShellReadAPIs(maskedLine)
-	if len(spans) == 0 {
-		return 0, 0, false
-	}
-	return spans[0][0], spans[0][1], true
-}
-
-func findAllSQLCopyFrom(maskedLine string) [][2]int {
-	copyStart := -1
-	var spans [][2]int
+func findSQLReadAPI(maskedLine string) (int, int, bool) {
+	simpleLoc := sqlSimpleReadAPIRE.FindStringIndex(maskedLine)
+	copyStart, copyEnd, hasCopy := -1, -1, false
+	curCopy := -1
 	for _, loc := range sqlCopyTokenRE.FindAllStringIndex(maskedLine, -1) {
 		s, e := loc[0], loc[1]
 		tok := maskedLine[s:e]
 		if tok == ";" {
-			copyStart = -1
-			continue
-		}
-		if strings.EqualFold(tok, "COPY") {
-			copyStart = s
-			continue
-		}
-		// FROM
-		if copyStart >= 0 {
-			spans = append(spans, [2]int{copyStart, e})
-			copyStart = -1
+			curCopy = -1
+		} else if strings.EqualFold(tok, "COPY") {
+			curCopy = s
+		} else if curCopy >= 0 {
+			copyStart, copyEnd, hasCopy = curCopy, e, true
+			break
 		}
 	}
-	return spans
-}
-
-func findAllSQLReadAPIs(maskedLine string) [][2]int {
-	simpleLocs := sqlSimpleReadAPIRE.FindAllStringIndex(maskedLine, -1)
-	copySpans := findAllSQLCopyFrom(maskedLine)
-	if len(simpleLocs) == 0 {
-		return copySpans
+	if simpleLoc != nil && (!hasCopy || simpleLoc[0] <= copyStart) {
+		return simpleLoc[0], simpleLoc[1], true
 	}
-	if len(copySpans) == 0 {
-		spans := make([][2]int, len(simpleLocs))
-		for i, loc := range simpleLocs {
-			spans[i] = [2]int{loc[0], loc[1]}
-		}
-		return spans
+	if hasCopy {
+		return copyStart, copyEnd, true
 	}
-	// Merge two already-sorted span lists in linear time.
-	out := make([][2]int, 0, len(simpleLocs)+len(copySpans))
-	i, j := 0, 0
-	for i < len(simpleLocs) && j < len(copySpans) {
-		if simpleLocs[i][0] <= copySpans[j][0] {
-			out = append(out, [2]int{simpleLocs[i][0], simpleLocs[i][1]})
-			i++
-		} else {
-			out = append(out, copySpans[j])
-			j++
-		}
-	}
-	for ; i < len(simpleLocs); i++ {
-		out = append(out, [2]int{simpleLocs[i][0], simpleLocs[i][1]})
-	}
-	for ; j < len(copySpans); j++ {
-		out = append(out, copySpans[j])
-	}
-	return out
-}
-
-func findSQLReadAPI(maskedLine string) (int, int, bool) {
-	spans := findAllSQLReadAPIs(maskedLine)
-	if len(spans) == 0 {
-		return 0, 0, false
-	}
-	return spans[0][0], spans[0][1], true
+	return 0, 0, false
 }
 
 func hasSyntheticFixtureSegment(lowerPath string) bool {
@@ -1805,37 +1737,26 @@ func textUsesTemp(text, maskedText string, spec DocReaderLangSpec, tempVars map[
 	return interpolationUsesTemp(text, spec, tempVars)
 }
 
-func scanTopLevelSemicolon(s string, start, end, step, parenDepth int) (pos, newParenDepth int, hitSemi bool) {
-	if step == 0 || (step > 0 && start >= end) || (step < 0 && start <= end) {
-		return end, parenDepth, false
-	}
-	openParen, closeParen := byte('('), byte(')')
-	openBrack, closeBrack := byte('['), byte(']')
-	openBrace, closeBrace := byte('{'), byte('}')
-	if step < 0 {
-		openParen, closeParen = closeParen, openParen
-		openBrack, closeBrack = closeBrack, openBrack
-		openBrace, closeBrace = closeBrace, openBrace
-	}
+func scanTopLevelSemicolon(s string, start, parenDepth int) (pos, newParenDepth int, hitSemi bool) {
 	bracketDepth := 0
 	braceDepth := 0
-	for i := start; (step > 0 && i < end) || (step < 0 && i > end); i += step {
+	for i := start; i < len(s); i++ {
 		switch s[i] {
-		case openParen:
+		case '(':
 			parenDepth++
-		case closeParen:
+		case ')':
 			if parenDepth > 0 {
 				parenDepth--
 			}
-		case openBrack:
+		case '[':
 			bracketDepth++
-		case closeBrack:
+		case ']':
 			if bracketDepth > 0 {
 				bracketDepth--
 			}
-		case openBrace:
+		case '{':
 			braceDepth++
-		case closeBrace:
+		case '}':
 			if braceDepth > 0 {
 				braceDepth--
 			}
@@ -1845,7 +1766,7 @@ func scanTopLevelSemicolon(s string, start, end, step, parenDepth int) (pos, new
 			}
 		}
 	}
-	return end, parenDepth, false
+	return len(s), parenDepth, false
 }
 
 func extendReadStatementWindow(lines []string, idx int, window, maskedWindow string, spec DocReaderLangSpec) (string, string) {
@@ -1860,7 +1781,7 @@ func extendReadStatementWindow(lines []string, idx int, window, maskedWindow str
 	for lookahead := idx + 1; lookahead < idx+3 && lookahead < len(lines); lookahead++ {
 		nxt := lines[lookahead]
 		maskedNxt := maskQuotedStrings(nxt, spec.CommentStyle, spec.RawBacktickStrings)
-		nxtEnd, newDepth, hitSemi := scanTopLevelSemicolon(maskedNxt, 0, len(maskedNxt), 1, depth)
+		nxtEnd, newDepth, hitSemi := scanTopLevelSemicolon(maskedNxt, 0, depth)
 		parts = append(parts, nxt[:nxtEnd])
 		maskedParts = append(maskedParts, maskedNxt[:nxtEnd])
 		depth = newDepth
@@ -1899,6 +1820,60 @@ func resolveReadStatementRefs(
 	return refs
 }
 
+type docBindingKind uint8
+
+const (
+	docBindingClear docBindingKind = iota
+	docBindingTemp
+	docBindingDoc
+)
+
+type docBindingValue struct {
+	kind   docBindingKind
+	docRef string
+}
+
+func classifyDocReaderBinding(
+	rhs, maskedRHS string,
+	spec DocReaderLangSpec,
+	relFile string,
+	tempVars map[string]bool,
+	docVars map[string]string,
+) docBindingValue {
+	if _, _, rhsIsRead := spec.findReadAPI(maskedRHS); rhsIsRead {
+		return docBindingValue{kind: docBindingClear}
+	}
+	if textUsesTemp(rhs, maskedRHS, spec, tempVars) {
+		return docBindingValue{kind: docBindingTemp}
+	}
+	if rhsRefs := extractDocRefsFromText(rhs, maskedRHS, spec.CommentStyle, spec.RawBacktickStrings, relFile); len(rhsRefs) > 0 {
+		return docBindingValue{kind: docBindingDoc, docRef: rhsRefs[0]}
+	}
+	if copiedRef, ok := firstDocVarRef(maskedRHS, docVars, spec.CaseInsensitive); ok {
+		return docBindingValue{kind: docBindingDoc, docRef: copiedRef}
+	}
+	return docBindingValue{kind: docBindingClear}
+}
+
+func applyDocReaderBinding(
+	varKey string,
+	val docBindingValue,
+	tempVars map[string]bool,
+	docVars map[string]string,
+) {
+	switch val.kind {
+	case docBindingTemp:
+		tempVars[varKey] = true
+		delete(docVars, varKey)
+	case docBindingDoc:
+		docVars[varKey] = val.docRef
+		delete(tempVars, varKey)
+	default:
+		delete(tempVars, varKey)
+		delete(docVars, varKey)
+	}
+}
+
 func trackDocReaderBinding(
 	rawVar, rhs, maskedRHS string,
 	spec DocReaderLangSpec,
@@ -1906,29 +1881,8 @@ func trackDocReaderBinding(
 	tempVars map[string]bool,
 	docVars map[string]string,
 ) {
-	varKey := normalizeVar(rawVar, spec.CaseInsensitive)
-	if _, _, rhsIsRead := spec.findReadAPI(maskedRHS); rhsIsRead {
-		delete(tempVars, varKey)
-		delete(docVars, varKey)
-		return
-	}
-	if textUsesTemp(rhs, maskedRHS, spec, tempVars) {
-		tempVars[varKey] = true
-		delete(docVars, varKey)
-		return
-	}
-	if rhsRefs := extractDocRefsFromText(rhs, maskedRHS, spec.CommentStyle, spec.RawBacktickStrings, relFile); len(rhsRefs) > 0 {
-		docVars[varKey] = rhsRefs[0]
-		delete(tempVars, varKey)
-		return
-	}
-	if copiedRef, ok := firstDocVarRef(maskedRHS, docVars, spec.CaseInsensitive); ok {
-		docVars[varKey] = copiedRef
-		delete(tempVars, varKey)
-		return
-	}
-	delete(tempVars, varKey)
-	delete(docVars, varKey)
+	val := classifyDocReaderBinding(rhs, maskedRHS, spec, relFile, tempVars, docVars)
+	applyDocReaderBinding(normalizeVar(rawVar, spec.CaseInsensitive), val, tempVars, docVars)
 }
 
 type docReaderDedupKey struct {
@@ -1954,7 +1908,7 @@ func (c *docReaderScanCtx) scanLine(line string, lineno, lineIdx int, allowExten
 	}
 	maskedLine := maskQuotedStrings(line, c.spec.CommentStyle, c.spec.RawBacktickStrings)
 	for pos := 0; pos < len(maskedLine); {
-		stmtEnd, _, hitSemi := scanTopLevelSemicolon(maskedLine, pos, len(maskedLine), 1, 0)
+		stmtEnd, _, hitSemi := scanTopLevelSemicolon(maskedLine, pos, 0)
 		stmt := line[pos:stmtEnd]
 		maskedStmt := maskedLine[pos:stmtEnd]
 		pos = stmtEnd

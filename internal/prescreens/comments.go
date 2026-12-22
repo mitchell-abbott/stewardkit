@@ -510,13 +510,11 @@ func stripLeadingBlockComment(rem string, syntax CommentSyntax) (next string, do
 // Otherwise it returns the remaining executable code slice and false.
 func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, isCommentOnly bool) {
 	rem := strings.TrimRight(rawLine, " \t\r")
-	atLineStart := true
+	if syntax&CommentCOBOL != 0 && IsCOBOLFixedFormatComment(rem) {
+		return "", true
+	}
 
 	for {
-		if atLineStart && syntax&CommentCOBOL != 0 && IsCOBOLFixedFormatComment(rem) {
-			return "", true
-		}
-
 		rem = strings.TrimLeft(rem, " \t")
 		if rem == "" {
 			return "", true
@@ -530,7 +528,6 @@ func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, is
 					return "", true
 				}
 				rem = next
-				atLineStart = false
 				continue
 			}
 		}
@@ -547,7 +544,6 @@ func StripLeadingComments(rawLine string, syntax CommentSyntax) (code string, is
 			return next, isComment
 		}
 		rem = next
-		atLineStart = false
 	}
 }
 

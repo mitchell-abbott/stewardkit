@@ -632,7 +632,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 - `TestCFamilyFileMatchers`: Verifies filename and path matchers for C-family and mainstream language test files.
 - `TestPythonDiscoveryTopLevelAsyncClassesUnittestAndOptOut`: Verifies Python test discovery for top-level sync/async functions, `pytest` and `unittest` classes, and `__test__ = False` opt-outs.
-- `TestPythonDocReaderScanning`: Verifies AST-backed Python doc-reader detection across direct reads, `Path` expressions, variable aliases, and negative `tmp_path` fixtures.
+- `TestPythonDocReaderScanning`: Verifies lexer-backed Python doc-reader detection across direct reads, `Path` expressions, variable aliases, and negative `tmp_path` fixtures.
 - `TestPythonParserOnRealRepoTestsDir`: Verifies the Python test parser against representative fixture test suites without false positives or parse failures.
 - `TestJSTSDiscoveryLiteralsModifiersGenericsAndTemplates`: Verifies JavaScript/TypeScript test discovery across string literals, template literals, `.only`/`.skip`/`.each` modifiers, nested `describe` scopes, and generic type arguments.
 - `TestGoDiscovery`: Verifies Go `Test*` function discovery while excluding helpers, benchmarks, fuzzers, and non-test functions.

@@ -4,8 +4,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func TestPyR2_R1_8_DiscoverAndScanPythonSource(t *testing.T) {
@@ -77,6 +81,89 @@ func TestPyR2_R1_8_DiscoverAndScanPythonSource(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("SEC2A1_unpaired_tuple_and_with_as_linear_time", func(t *testing.T) {
+		targets := strings.Repeat("a,", 4000) + "b"
+		largeRHS := `helper("` + strings.Repeat("x", 40000) + `", Path("README.md"))`
+		tupleSrc := "from pathlib import Path\ndef test_unpack():\n    " + targets + " = " + largeRHS + "\n    _ = b.read_text()\n"
+		start := time.Now()
+		_, findings, err := DiscoverAndScanPythonSource(tupleSrc, "tests/test_sec2a1_tuple.py")
+		if err != nil {
+			t.Fatalf("unexpected error on unpaired tuple: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > testutil.LinearBudget(3*time.Second) {
+			t.Errorf("unpaired tuple 4000 targets x 40KiB RHS took %v (> %v)", elapsed, testutil.LinearBudget(3*time.Second))
+		}
+		if len(findings) != 1 || findings[0].DocRef != "README.md" {
+			t.Errorf("expected 1 README.md finding from unpaired tuple, got %+v", findings)
+		}
+
+		largeWithExpr := `tempfile.TemporaryDirectory(prefix="` + strings.Repeat("y", 40000) + `")`
+		withSrc := "import tempfile\nfrom pathlib import Path\ndef test_with():\n    with " + largeWithExpr + " as (" + targets + "):\n        _ = (Path(b) / 'README.md').read_text()\n"
+		start = time.Now()
+		_, withFindings, err := DiscoverAndScanPythonSource(withSrc, "tests/test_sec2a1_with.py")
+		if err != nil {
+			t.Fatalf("unexpected error on with-as tuple: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > testutil.LinearBudget(3*time.Second) {
+			t.Errorf("with-as 4000 targets x 40KiB expr took %v (> %v)", elapsed, testutil.LinearBudget(3*time.Second))
+		}
+		if len(withFindings) != 0 {
+			t.Errorf("expected 0 findings for TemporaryDirectory with-as, got %+v", withFindings)
+		}
+	})
+
+	t.Run("PERF_R1_1_5000_module_vars_2000_tests_linear_and_isolated", func(t *testing.T) {
+		const numModVars = 5000
+		const numFuncs = 2000
+		var sb strings.Builder
+		sb.Grow(numModVars*32 + numFuncs*32 + 512)
+		sb.WriteString("from pathlib import Path\n")
+		for i := 0; i < numModVars; i++ {
+			sb.WriteString("M")
+			sb.WriteString(strconv.Itoa(i))
+			sb.WriteString(" = Path(\"README.md\")\n")
+		}
+		// test_0 shadows M0 via param, overwrites M1 with tmp_path, and defines local temp var.
+		sb.WriteString("def test_0(M0, tmp_path):\n")
+		sb.WriteString("    _ = M0.read_text()\n")
+		sb.WriteString("    M1 = tmp_path / \"README.md\"\n")
+		sb.WriteString("    _ = M1.read_text()\n")
+		sb.WriteString("    local_tmp = tmp_path\n")
+		sb.WriteString("    _ = (local_tmp / \"AGENTS.md\").read_text()\n")
+		// test_1 verifies M0 and M1 module bindings were restored cleanly and local_tmp did not leak.
+		sb.WriteString("def test_1():\n")
+		sb.WriteString("    _ = M0.read_text()\n")
+		sb.WriteString("    _ = M1.read_text()\n")
+		sb.WriteString("    _ = (local_tmp / \"AGENTS.md\").read_text()\n")
+		for i := 2; i < numFuncs; i++ {
+			sb.WriteString("def test_")
+			sb.WriteString(strconv.Itoa(i))
+			sb.WriteString("():\n    pass\n")
+		}
+
+		start := time.Now()
+		disc, findings, err := DiscoverAndScanPythonSource(sb.String(), "tests/test_perf_r1_1.py")
+		elapsed := time.Since(start)
+		if err != nil || disc.ParseError != "" {
+			t.Fatalf("unexpected error: err=%v parse=%s", err, disc.ParseError)
+		}
+		if elapsed > testutil.LinearBudget(5*time.Second) {
+			t.Errorf("5000 modVars x 2000 funcs took %v (> %v, quadratic clone regression)", elapsed, testutil.LinearBudget(5*time.Second))
+		}
+		if len(disc.LiteralTests) != numFuncs {
+			t.Fatalf("expected %d discovered tests, got %d", numFuncs, len(disc.LiteralTests))
+		}
+		if len(findings) != 3 {
+			t.Fatalf("expected 3 findings in test_1 (M0, M1, local_tmp/AGENTS.md), got %+v", findings)
+		}
+		wantRefs := []string{"README.md", "README.md", "AGENTS.md"}
+		for i, wantRef := range wantRefs {
+			if findings[i].TestName != "test_1" || findings[i].DocRef != wantRef {
+				t.Errorf("finding[%d] = (%q, %q), want (\"test_1\", %q)", i, findings[i].TestName, findings[i].DocRef, wantRef)
+			}
+		}
+	})
 }
 
 func TestPyR3_DocReaderBudgetOverflowFailsClosed(t *testing.T) {

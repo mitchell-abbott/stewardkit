@@ -3,7 +3,6 @@ package testparsers
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -26,7 +25,7 @@ var (
 	pyDefHeaderRE    = regexp.MustCompile(`^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
 	pyClassHeaderRE  = regexp.MustCompile(`^class\s+([A-Za-z_][A-Za-z0-9_]*)`)
 	pyOptOutAssignRE = regexp.MustCompile(`^__test__\s*(?::[^=]+)?=\s*(False|True)\b`)
-	pyWithAsRE       = regexp.MustCompile(`^\s*with\s+(.+?)\s+as\s+([A-Za-z_][A-Za-z0-9_,\s()*]*)\s*:\s*$`)
+	pyWithAsRE       = regexp.MustCompile(`^\s*with\s+(.+?)\s+as\s+([(\s*]*[A-Za-z_][A-Za-z0-9_,\s()*]*)\s*:\s*$`)
 	pyIdentOnlyRE    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
@@ -476,6 +475,31 @@ func isPyHeaderLead(trimmed string) bool {
 		strings.HasPrefix(trimmed, "class\t")
 }
 
+func (s *pyParserState) dispatchHeader(header, rawEndLine string, indent, startLine, endLine int, res *pyScanResult) bool {
+	if res.parseErr = s.handleHeader(header, rawEndLine, indent, startLine, endLine); res.parseErr != "" {
+		return true
+	}
+	if s.budgetExceeded {
+		res.budgetExceeded = true
+		return true
+	}
+	return false
+}
+
+func finalizePyScan(st *pyParserState, res *pyScanResult, tripleQuote byte, parenDepth int, collectingHeader bool, headerStartLine, lineCount int) {
+	switch {
+	case tripleQuote != 0:
+		res.parseErr = "unclosed triple-quoted string"
+	case parenDepth != 0:
+		res.parseErr = "unclosed delimiter"
+	case collectingHeader:
+		res.parseErr = fmt.Sprintf("incomplete header starting on line %d", headerStartLine)
+	default:
+		st.popBlocksTo(0, lineCount)
+		res.tests = st.tests
+	}
+}
+
 func pyParseAndDiscover(source string) pyScanResult {
 	lines := strings.Split(normalizeTestSource(source), "\n")
 	res := pyScanResult{
@@ -485,11 +509,8 @@ func pyParseAndDiscover(source string) pyScanResult {
 	st := newPyParserState()
 
 	var tripleQuote byte
-	parenDepth := 0
-	lineCont := false
-	collectingHeader := false
-	headerIndent := 0
-	headerStartLine := 0
+	var parenDepth, headerIndent, headerStartLine int
+	var lineCont, collectingHeader bool
 	var headerBuf strings.Builder
 
 	for i, rawLine := range lines {
@@ -505,17 +526,14 @@ func pyParseAndDiscover(source string) pyScanResult {
 		}
 		res.lines[i] = rawLine[:commentEnd]
 		tripleQuote, parenDepth, lineCont = nextTriple, nextDepth, nextCont
+		complete := tripleQuote == 0 && parenDepth == 0 && !lineCont
 
 		if collectingHeader {
 			headerBuf.WriteByte(' ')
 			headerBuf.WriteString(strings.TrimSpace(codeLine))
-			if tripleQuote == 0 && parenDepth == 0 && !lineCont {
+			if complete {
 				collectingHeader = false
-				if res.parseErr = st.handleHeader(headerBuf.String(), res.lines[i], headerIndent, headerStartLine, lineno); res.parseErr != "" {
-					return res
-				}
-				if st.budgetExceeded {
-					res.budgetExceeded = true
+				if st.dispatchHeader(headerBuf.String(), res.lines[i], headerIndent, headerStartLine, lineno, &res) {
 					return res
 				}
 			}
@@ -534,12 +552,8 @@ func pyParseAndDiscover(source string) pyScanResult {
 		st.popBlocksTo(indent, i)
 
 		if isPyHeaderLead(trimmed) {
-			if tripleQuote == 0 && parenDepth == 0 && !lineCont {
-				if res.parseErr = st.handleHeader(trimmed, res.lines[i], indent, lineno, lineno); res.parseErr != "" {
-					return res
-				}
-				if st.budgetExceeded {
-					res.budgetExceeded = true
+			if complete {
+				if st.dispatchHeader(trimmed, res.lines[i], indent, lineno, lineno, &res) {
 					return res
 				}
 				continue
@@ -561,18 +575,91 @@ func pyParseAndDiscover(source string) pyScanResult {
 		}
 	}
 
-	switch {
-	case tripleQuote != 0:
-		res.parseErr = "unclosed triple-quoted string"
-	case parenDepth != 0:
-		res.parseErr = "unclosed delimiter"
-	case collectingHeader:
-		res.parseErr = fmt.Sprintf("incomplete header starting on line %d", headerStartLine)
-	default:
-		st.popBlocksTo(0, len(lines))
-		res.tests = st.tests
-	}
+	finalizePyScan(st, &res, tripleQuote, parenDepth, collectingHeader, headerStartLine, len(lines))
 	return res
+}
+
+type pyTempUndo struct {
+	key     string
+	prev    bool
+	existed bool
+}
+
+type pyDocUndo struct {
+	key     string
+	prev    string
+	existed bool
+}
+
+type pyScopeJournal struct {
+	tempVars map[string]bool
+	docVars  map[string]string
+	tempLog  []pyTempUndo
+	docLog   []pyDocUndo
+}
+
+func (j *pyScopeJournal) setTemp(key string) {
+	prevT, hadT := j.tempVars[key]
+	j.tempLog = append(j.tempLog, pyTempUndo{key: key, prev: prevT, existed: hadT})
+	j.tempVars[key] = true
+	if prevD, hadD := j.docVars[key]; hadD {
+		j.docLog = append(j.docLog, pyDocUndo{key: key, prev: prevD, existed: true})
+		delete(j.docVars, key)
+	}
+}
+
+func (j *pyScopeJournal) apply(key string, val docBindingValue) {
+	switch val.kind {
+	case docBindingTemp:
+		j.setTemp(key)
+	case docBindingDoc:
+		prevD, hadD := j.docVars[key]
+		j.docLog = append(j.docLog, pyDocUndo{key: key, prev: prevD, existed: hadD})
+		j.docVars[key] = val.docRef
+		if prevT, hadT := j.tempVars[key]; hadT {
+			j.tempLog = append(j.tempLog, pyTempUndo{key: key, prev: prevT, existed: true})
+			delete(j.tempVars, key)
+		}
+	default:
+		if prevT, hadT := j.tempVars[key]; hadT {
+			j.tempLog = append(j.tempLog, pyTempUndo{key: key, prev: prevT, existed: true})
+			delete(j.tempVars, key)
+		}
+		if prevD, hadD := j.docVars[key]; hadD {
+			j.docLog = append(j.docLog, pyDocUndo{key: key, prev: prevD, existed: true})
+			delete(j.docVars, key)
+		}
+	}
+}
+
+func (j *pyScopeJournal) rollback() {
+	for i := len(j.tempLog) - 1; i >= 0; i-- {
+		u := j.tempLog[i]
+		if u.existed {
+			j.tempVars[u.key] = u.prev
+		} else {
+			delete(j.tempVars, u.key)
+		}
+	}
+	for i := len(j.docLog) - 1; i >= 0; i-- {
+		u := j.docLog[i]
+		if u.existed {
+			j.docVars[u.key] = u.prev
+		} else {
+			delete(j.docVars, u.key)
+		}
+	}
+	j.tempLog = j.tempLog[:0]
+	j.docLog = j.docLog[:0]
+}
+
+func pyApplyTargets(targets []string, val docBindingValue, applyFn func(name string, val docBindingValue)) {
+	for _, target := range targets {
+		name := strings.TrimSpace(strings.TrimLeft(target, "*"))
+		if name != "" && name != "_" && pyIdentOnlyRE.MatchString(name) {
+			applyFn(name, val)
+		}
+	}
 }
 
 func pyTrackStmtBindings(
@@ -583,16 +670,11 @@ func pyTrackStmtBindings(
 	relFile string,
 	tempVars map[string]bool,
 	docVars map[string]string,
+	applyFn func(name string, val docBindingValue),
 ) {
 	if m := pyWithAsRE.FindStringSubmatchIndex(maskedStmt); m != nil {
-		exprRaw := stmt[m[2]:m[3]]
-		exprMasked := maskedStmt[m[2]:m[3]]
-		for _, target := range pySplitTopLevelCommas(maskedStmt[m[4]:m[5]]) {
-			name := strings.TrimSpace(strings.TrimLeft(target, "*"))
-			if name != "" && name != "_" && pyIdentOnlyRE.MatchString(name) {
-				trackDocReaderBinding(name, exprRaw, exprMasked, spec, relFile, tempVars, docVars)
-			}
-		}
+		val := classifyDocReaderBinding(stmt[m[2]:m[3]], maskedStmt[m[2]:m[3]], spec, relFile, tempVars, docVars)
+		pyApplyTargets(pySplitTopLevelCommas(maskedStmt[m[4]:m[5]]), val, applyFn)
 		return
 	}
 	if !hasAssign {
@@ -605,22 +687,26 @@ func pyTrackStmtBindings(
 		lhsTargets := pySplitTopLevelCommas(lhs)
 		rhsItems := pySplitTopLevelCommas(rhs)
 		maskedRHSItems := pySplitTopLevelCommas(maskedRHS)
-		paired := len(lhsTargets) == len(rhsItems) && len(rhsItems) == len(maskedRHSItems)
-		for i, target := range lhsTargets {
-			name := strings.TrimSpace(strings.TrimLeft(target, "*"))
-			if name == "" || name == "_" || !pyIdentOnlyRE.MatchString(name) {
-				continue
+		if len(lhsTargets) == len(rhsItems) && len(rhsItems) == len(maskedRHSItems) {
+			vals := make([]docBindingValue, len(rhsItems))
+			for i := range rhsItems {
+				vals[i] = classifyDocReaderBinding(rhsItems[i], maskedRHSItems[i], spec, relFile, tempVars, docVars)
 			}
-			if paired {
-				trackDocReaderBinding(name, rhsItems[i], maskedRHSItems[i], spec, relFile, tempVars, docVars)
-			} else {
-				trackDocReaderBinding(name, rhs, maskedRHS, spec, relFile, tempVars, docVars)
+			for i, target := range lhsTargets {
+				name := strings.TrimSpace(strings.TrimLeft(target, "*"))
+				if name != "" && name != "_" && pyIdentOnlyRE.MatchString(name) {
+					applyFn(name, vals[i])
+				}
 			}
+			return
 		}
+		val := classifyDocReaderBinding(rhs, maskedRHS, spec, relFile, tempVars, docVars)
+		pyApplyTargets(lhsTargets, val, applyFn)
 		return
 	}
 	if rawVar, rhsVal, maskedRHSVal, ok := extractBinding(stmt, maskedStmt, spec, opStart, opEnd, true); ok {
-		trackDocReaderBinding(rawVar, rhsVal, maskedRHSVal, spec, relFile, tempVars, docVars)
+		val := classifyDocReaderBinding(rhsVal, maskedRHSVal, spec, relFile, tempVars, docVars)
+		applyFn(normalizeVar(rawVar, spec.CaseInsensitive), val)
 	}
 }
 
@@ -628,6 +714,9 @@ func pyScanDocReaders(scan pyScanResult, relFile string) []DocReaderFinding {
 	spec := DocReaderSpecs["Python"]
 	modTemp := make(map[string]bool)
 	modDoc := make(map[string]string)
+	modApply := func(name string, val docBindingValue) {
+		applyDocReaderBinding(name, val, modTemp, modDoc)
+	}
 
 	for _, idx := range scan.topLevelLines {
 		line := scan.lines[idx]
@@ -636,27 +725,25 @@ func pyScanDocReaders(scan pyScanResult, relFile string) []DocReaderFinding {
 		}
 		masked := maskQuotedStrings(line, spec.CommentStyle, false)
 		opStart, opEnd, hasAssign := findAssignmentSplitIndex(masked)
-		pyTrackStmtBindings(line, masked, opStart, opEnd, hasAssign, spec, relFile, modTemp, modDoc)
+		pyTrackStmtBindings(line, masked, opStart, opEnd, hasAssign, spec, relFile, modTemp, modDoc, modApply)
 	}
 
 	findings := []DocReaderFinding{}
+	journal := pyScopeJournal{tempVars: modTemp, docVars: modDoc}
 	for _, test := range scan.tests {
-		tempVars := maps.Clone(modTemp)
-		docVars := maps.Clone(modDoc)
 		for _, p := range test.params {
-			tempVars[p] = true
-			delete(docVars, p)
+			journal.setTemp(p)
 		}
 		sc := docReaderScanCtx{
 			lines:    scan.lines,
 			spec:     spec,
 			relFile:  relFile,
 			testName: test.name,
-			tempVars: tempVars,
-			docVars:  docVars,
+			tempVars: modTemp,
+			docVars:  modDoc,
 			seen:     make(map[docReaderDedupKey]bool),
 			trackCustom: func(stmt, maskedStmt string, opStart, opEnd int, hasAssign bool) {
-				pyTrackStmtBindings(stmt, maskedStmt, opStart, opEnd, hasAssign, spec, relFile, tempVars, docVars)
+				pyTrackStmtBindings(stmt, maskedStmt, opStart, opEnd, hasAssign, spec, relFile, modTemp, modDoc, journal.apply)
 			},
 		}
 		if test.inlineBody != "" {
@@ -669,6 +756,7 @@ func pyScanDocReaders(scan pyScanResult, relFile string) []DocReaderFinding {
 			}
 		}
 		findings = append(findings, sc.findings...)
+		journal.rollback()
 	}
 	return findings
 }

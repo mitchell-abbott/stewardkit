@@ -1085,8 +1085,31 @@ func stripPyLineStringsAndComments(line string, tripleQuote byte) (string, byte)
 	return b.String(), tripleQuote
 }
 
-func findDepthZeroColon(s string) int {
-	depth := 0
+func advanceParenDepth(code string, depth int) int {
+	for i := 0; i < len(code); i++ {
+		switch code[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return depth
+}
+
+func hasTrailingOddBackslash(code string) bool {
+	s := strings.TrimRight(code, " \t")
+	n := 0
+	for i := len(s) - 1; i >= 0 && s[i] == '\\'; i-- {
+		n++
+	}
+	return n%2 == 1
+}
+
+func findDepthZeroColon(s string, startDepth int) int {
+	depth := startDepth
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
 		case '(', '[', '{':
@@ -1171,6 +1194,21 @@ func pyHeaderScopes(kind string, curLoop, curAsync bool) (headerLoop, bodyLoop, 
 	}
 }
 
+type pyPendingHeader struct {
+	kind     string
+	indent   int
+	curLoop  bool
+	curAsync bool
+}
+
+func topPyIndentScope(stack []pyIndentScope) (bool, bool) {
+	if len(stack) == 0 {
+		return false, false
+	}
+	top := stack[len(stack)-1]
+	return top.inLoop, top.inAsync
+}
+
 func popPyIndentScopes(stack []pyIndentScope, indent int, isElseOrElif bool) ([]pyIndentScope, bool, bool) {
 	if isElseOrElif {
 		for len(stack) > 0 && stack[len(stack)-1].indent > indent {
@@ -1185,11 +1223,8 @@ func popPyIndentScopes(stack []pyIndentScope, indent int, isElseOrElif bool) ([]
 			stack = stack[:len(stack)-1]
 		}
 	}
-	if len(stack) == 0 {
-		return stack, false, false
-	}
-	top := stack[len(stack)-1]
-	return stack, top.inLoop, top.inAsync
+	curLoop, curAsync := topPyIndentScope(stack)
+	return stack, curLoop, curAsync
 }
 
 func appendPySegmentFindings(
@@ -1236,6 +1271,25 @@ func appendPySegmentFindings(
 	return true
 }
 
+func resolvePyLineScope(
+	stack []pyIndentScope,
+	pending pyPendingHeader,
+	rawLine, trimmed string,
+	wasCont bool,
+) ([]pyIndentScope, pyPendingHeader, int, string, bool, bool) {
+	if wasCont {
+		if pending.kind != "" {
+			return stack, pending, pending.indent, pending.kind, pending.curLoop, pending.curAsync
+		}
+		curLoop, curAsync := topPyIndentScope(stack)
+		return stack, pending, 0, "", curLoop, curAsync
+	}
+	indent := pyLineIndent(rawLine)
+	kind := pyHeaderKind(trimmed)
+	stack, curLoop, curAsync := popPyIndentScopes(stack, indent, kind == "else_elif")
+	return stack, pyPendingHeader{}, indent, kind, curLoop, curAsync
+}
+
 // scanPyIndentPerfFindings scans Python source in strictly linear O(N) time
 // using an indentation-based scope stack to detect expensive calls inside loops
 // (`perf_hot_loop_call`) and synchronous blocking I/O inside `async def`
@@ -1252,31 +1306,50 @@ func scanPyIndentPerfFindings(
 	findings := make([]PrescreenFinding, 0)
 	stack := make([]pyIndentScope, 0, 16)
 	var tripleQuote byte
+	var parenDepth int
+	var lineCont bool
+	var pending pyPendingHeader
 
 	for idx, rawLine := range lines {
 		lineno := idx + 1
+		wasCont := parenDepth > 0 || lineCont
+		prevDepth := parenDepth
 		code, nextTriple := stripPyLineStringsAndComments(rawLine, tripleQuote)
 		tripleQuote = nextTriple
+		parenDepth = advanceParenDepth(code, prevDepth)
+		lineCont = tripleQuote == 0 && hasTrailingOddBackslash(code)
+
 		trimmed := strings.TrimSpace(code)
 		if trimmed == "" {
 			continue
 		}
-		indent := pyLineIndent(rawLine)
-		kind := pyHeaderKind(trimmed)
+
+		var indent int
+		var kind string
 		var curLoop, curAsync bool
-		stack, curLoop, curAsync = popPyIndentScopes(stack, indent, kind == "else_elif")
+		stack, pending, indent, kind, curLoop, curAsync = resolvePyLineScope(stack, pending, rawLine, trimmed, wasCont)
 
 		colonIdx := -1
-		if kind != "" && !strings.HasPrefix(trimmed, "@") {
-			colonIdx = findDepthZeroColon(trimmed)
+		if kind != "" {
+			colonIdx = findDepthZeroColon(trimmed, prevDepth)
 		}
 		if colonIdx < 0 {
-			if addedLines[lineno] && !appendPySegmentFindings(&findings, relPath, trimmed, rawLine, lineno, maxRemaining, curLoop, curAsync) {
+			checkLoop := curLoop
+			if kind != "" {
+				checkLoop, _, _ = pyHeaderScopes(kind, curLoop, curAsync)
+				if parenDepth > 0 || lineCont {
+					pending = pyPendingHeader{kind: kind, indent: indent, curLoop: curLoop, curAsync: curAsync}
+				} else {
+					pending = pyPendingHeader{}
+				}
+			}
+			if addedLines[lineno] && !appendPySegmentFindings(&findings, relPath, trimmed, rawLine, lineno, maxRemaining, checkLoop, curAsync) {
 				return findings
 			}
 			continue
 		}
 
+		pending = pyPendingHeader{}
 		headerLoop, bodyLoop, bodyAsync := pyHeaderScopes(kind, curLoop, curAsync)
 		if addedLines[lineno] && !appendPySegmentFindings(&findings, relPath, trimmed[:colonIdx], rawLine, lineno, maxRemaining, headerLoop, curAsync) {
 			return findings

@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/wave1b-skills-validate-purge` | Dec 21, 2026, 10:37 PM CST | Completed (Dec 21, 2026, 11:05 PM CST) | Wave 1B complete (net -5,027 lines): purged Category A1-A4 false-path bloat from internal/skills/validate.go, deleted redundant promotion frontmatter re-parser, and consolidated all internal/skills YAML parsers onto go.yaml.in/yaml/v4 (zero alias expansion, zero new deps). Round 3 frozen quad review clean (0/0/0/0). |
+| `refactor/wave2a-python-prescreens-purge` | Dec 21, 2026, 11:57 PM CST | Round 2 class fixes implemented | Round 2 Pre-Commit Fix-Verification Triage & fresh frozen re-review |
 
 ## Active Branch Steps & Kept Findings
 
@@ -23,6 +23,15 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R6-2` | Dropped | Bar #3 (Medium) | Dropped | internal/hooks/guard.go — added bounded unwrapGitEmbeddedCommands unwrapping static inline commands in git rebase -x/--exec, git submodule foreach, git bisect run, and inline git -c alias.<name>=... <name> under recursion/byte/AST limits and hasChdir. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `PRE130C-R7-1` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — extracted shared emitGitUseShellArgv (handling whitespace, shell metacharacters, and {} braces) across both unwrapGitSubmoduleForeach and unwrapGitBisectRun. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `PRE130C-R7-2` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — replaced inline git -c alias.* unwrapping with strict fail-closed shell_parse_limit (before allow-once) across all inline alias channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*), eliminating custom alias splitting and chained-alias bypasses. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
+| `W2A-R1-1` | Keep | Bar #1 / Bar #3 (Low) | Fixed | internal/testparsers/python.go, doc_readers.go — classified RHS once before iterating targets in with ... as and unpaired tuple bindings to eliminate O(targets * \|RHS\|) DoS. |
+| `W2A-R1-2` | Keep | Bar #1 / Bar #3 (Medium) | Fixed | internal/testparsers/python.go — replaced per-test maps.Clone(modTemp/modDoc) in pyScanDocReaders with an O(writes) undo journal eliminating O(T * M) quadratic blowup. |
+| `W2A-R1-3` | Keep | Bar #1 / Bar #2 (Low) | Fixed | internal/prescreens/perf.go — carried bracket depth and trailing backslash continuations across lines in scanPyIndentPerfFindings so multi-line async def/for/def headers track scope accurately. |
+| `W2A-R1-4` | Keep | Bar #4 / Bar #6 (Low) | Fixed | docs/tests.md, docs/configuration.md — updated stale Python doc-reader descriptions to unified lexer-backed file-I/O scanning. |
+| `W2A-R1-5` | Keep | Tier 2 Simplification (Low) | Fixed | internal/testparsers/doc_readers.go — removed dead step < 0 reverse-scan branch and unused end/step params from scanTopLevelSemicolon. |
+| `W2A-R1-6` | Keep | Tier 2 Simplification (Low) | Fixed | internal/testparsers/doc_readers.go — collapsed findAll{PHP,Perl,PowerShell,SQL}ReadAPIs directly into first-match find*ReadAPI helpers. |
+| `W2A-R1-7` | Keep | Tier 2 Simplification (Low) | Fixed | internal/prescreens/comments.go, internal/testparsers/python.go — hoisted COBOL fixed-format check before loop dropping dead atLineStart, and split pyParseAndDiscover losslessly. |
+| `W2A-R1-D1` | Dropped | — | Dropped | Security SEC-2A-2 — Dropped: Duplicate of W2A-R1-2 (PERF-R1-1). (Dec 21, 2026, 11:57 PM CST) |
+| `W2A-R1-D2` | Dropped | — | Dropped | Code Review coverage.md note — Dropped: Out-of-bar — expected consequence of owner-approved Wave 2A D-A1/D-A3 purge unifying Python onto statement-level DocReaderModeLexer. (Dec 21, 2026, 11:57 PM CST) |
 
 ## Completed Branches
 
