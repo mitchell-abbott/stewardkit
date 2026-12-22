@@ -100,7 +100,7 @@ func TestStage4CheckBarCLIBehaviorAndSanitization(t *testing.T) {
 	badRepo := filepath.Join(tmp, "bad_cli_repo")
 	writeFixtureFile(t, badRepo, "docs/tests.md",
 		"### tests/test_x.py\n"+
-			"- `test_x`: \x1b[31mRED\x1b[0m \u202ebidi\u202c expects 42\n",
+			"- `test_x`: \x1b[31mRED\x1b[0m \u202ebidi\u202c $42.50\n",
 	)
 	writeFixtureFile(t, badRepo, config.ConfigFilename,
 		"[stewardkit]\nprofile = \"standard\"\n\n[stewardkit.bar]\nprotected_files = []\n",
@@ -129,7 +129,7 @@ func TestStage4CheckBarCLIBehaviorAndSanitization(t *testing.T) {
 		t.Errorf("unexpected json payload: %v", jPayload)
 	}
 	figList := jPayload["figure_violations"].([]any)
-	if len(figList) != 1 || figList[0].(map[string]any)["match"] != "expects 42" {
+	if len(figList) != 1 || figList[0].(map[string]any)["match"] != "$42.50" {
 		t.Errorf("unexpected figure_violations: %v", figList)
 	}
 
@@ -186,15 +186,15 @@ func TestStage4CheckBarCLIBehaviorAndSanitization(t *testing.T) {
 		writeFixtureFile(t, secRepo, "docs/tests/suite_"+filePAT+".md",
 			strings.Join([]string{
 				"# Suite",
-				"- PAT expects 42 with " + pat,
+				"- PAT cost $42.50 with " + pat,
 				"- URL took 15ms calling " + credURL,
 				"- URL figure password " + figCredURL,
 				"- Slack figure token " + slackFigTok,
-				strings.Repeat("a", 108) + " " + straddlePAT + " expects 99",
+				strings.Repeat("a", 108) + " " + straddlePAT + " $99.50",
 				pemHdr,
 				"+9876543210ms/tail",
 				pemBodySecret + "+12ms/tail",
-				"tail+77777ms " + pemFtr + " expects 7",
+				"tail+77777ms " + pemFtr + " $7.50",
 				"",
 			}, "\n"),
 		)
@@ -323,7 +323,7 @@ func TestStage4RichCheckBarGatesAndModes(t *testing.T) {
 	// 1d. Concrete test figure in docs/tests.md (backtick-escaped ignored, bare figure flagged)
 	writeFixtureFile(t, fixtureRepo, "docs/tests.md",
 		"# Tests\n\n### tests/test_app.py\n\n"+
-			"- `test_add`: Ignores `$99.00` in backticks, but flags $142.50 and expects 42 on 2026-03-15.\n",
+			"- `test_add`: Ignores `$99.00` in backticks, but flags $142.50 and 42ms on 2026-03-15.\n",
 	)
 
 	// 1e. Secret token + PEM private key in diff (constructed via concatenation)

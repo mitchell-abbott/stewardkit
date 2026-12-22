@@ -531,6 +531,239 @@ func toPerfTriggerInputs(triggers []skills.PerformanceTrigger) []perfspecs.Trigg
 	return inputs
 }
 
+func toSecTriggerInputs(triggers []skills.SecurityTrigger) []perfspecs.TriggerInput {
+	if len(triggers) == 0 {
+		return nil
+	}
+	inputs := make([]perfspecs.TriggerInput, len(triggers))
+	for i, t := range triggers {
+		inputs[i] = perfspecs.TriggerInput{
+			Category: t.Category,
+			Path:     t.Path,
+			Reasons:  t.Reasons,
+		}
+	}
+	return inputs
+}
+
+func defaultOrchMode(mode string) string {
+	if mode == "" {
+		return "auto"
+	}
+	return mode
+}
+
+func formatWorkingTreeLabel(dirty bool, dirtyFiles []string) string {
+	if dirty {
+		return fmt.Sprintf("dirty (%d paths)", len(dirtyFiles))
+	}
+	return "clean"
+}
+
+func formatMergeBaseLine(mergeBase *string) string {
+	if mergeBase != nil && *mergeBase != "" {
+		return fmt.Sprintf("- **Merge-Base:** %s", renderInlineCode(*mergeBase))
+	}
+	return "- **Merge-Base:** `none`"
+}
+
+func yesNoLabel(v bool) string {
+	if v {
+		return "yes"
+	}
+	return "no"
+}
+
+func auditRequiredLabel(enabled, required bool, disabledText string) string {
+	if !enabled {
+		return disabledText
+	}
+	return yesNoLabel(required)
+}
+
+func renderChecksSection(chks []checks.CheckResult, skipChecks bool) []string {
+	if skipChecks && len(chks) == 0 {
+		return []string{"_Checks skipped via `--skip-checks`._"}
+	}
+	var out []string
+	if skipChecks {
+		out = append(out, "_Standard pre-sweep checks skipped via `--skip-checks`._", "")
+	}
+	out = append(out, "| Status | Check | Detail |", "| --- | --- | --- |")
+	for _, chk := range chks {
+		out = append(out, fmt.Sprintf(
+			"| %s | %s | %s |",
+			escapeMDCell(chk.Status),
+			escapeMDCell(renderInlineCode(chk.Name)),
+			escapeMDCell(prescreens.RedactSecretsInText(chk.Detail)),
+		))
+	}
+	return out
+}
+
+func renderAuditTriggerTable(triggers []perfspecs.TriggerInput) []string {
+	out := make([]string, 0, len(triggers)+2)
+	out = append(out, "| Category | Path | Reasons |", "| --- | --- | --- |")
+	for _, trig := range triggers {
+		reasonsText := prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))
+		out = append(out, fmt.Sprintf(
+			"| %s | %s | %s |",
+			escapeMDCell(renderInlineCode(trig.Category)),
+			escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
+			escapeMDCell(reasonsText),
+		))
+	}
+	return out
+}
+
+func renderPerfFocusAreas(triggers []skills.PerformanceTrigger) []string {
+	focusDomains := perfspecs.ResolvePerfFocusDomains(toPerfTriggerInputs(triggers))
+	if len(focusDomains) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(focusDomains)+3)
+	out = append(out, "", "**Audit Focus Areas:**", "")
+	for _, fd := range focusDomains {
+		out = append(out, fmt.Sprintf("- **%s:** %s", fd[1], fd[2]))
+	}
+	return out
+}
+
+func renderSecurityAuditSection(enabled, required bool, triggers []skills.SecurityTrigger) []string {
+	out := []string{"", "## Security Audit Trigger", ""}
+	if !enabled {
+		return append(out, "**Security Audit Required:** "+disabledSecurityAuditMD)
+	}
+	if !required || len(triggers) == 0 {
+		return append(out, "**Security Audit Required:** no (no security-sensitive surfaces detected)")
+	}
+	out = append(out, fmt.Sprintf("**Security Audit Required:** yes (%d trigger(s) detected)", len(triggers)), "")
+	return append(out, renderAuditTriggerTable(toSecTriggerInputs(triggers))...)
+}
+
+func renderPerformanceAuditSection(enabled, required bool, triggers []skills.PerformanceTrigger) []string {
+	out := []string{"", "## Performance Audit Trigger", ""}
+	if !enabled {
+		return append(out, "**Performance Audit Required:** "+disabledPerformanceAuditMD)
+	}
+	if !required || len(triggers) == 0 {
+		return append(out, "**Performance Audit Required:** no (no performance-sensitive surfaces detected)")
+	}
+	out = append(out, fmt.Sprintf("**Performance Audit Required:** yes (%d trigger(s) detected)", len(triggers)))
+	out = append(out, renderPerfFocusAreas(triggers)...)
+	out = append(out, "")
+	return append(out, renderAuditTriggerTable(toPerfTriggerInputs(triggers))...)
+}
+
+func renderPrescreensSection(chks []checks.CheckResult, findings []prescreens.PrescreenFinding) []string {
+	prescreensRan := len(findings) > 0
+	if !prescreensRan {
+		for _, c := range chks {
+			if c.Name == "secret_scan" || c.Name == "python_compat" || c.Name == "perf_prescreen" || c.Name == "dedup_prescreen" {
+				prescreensRan = true
+				break
+			}
+		}
+	}
+	if !prescreensRan {
+		return nil
+	}
+	out := []string{"", "## Static Pre-Screens", ""}
+	if len(findings) == 0 {
+		return append(out, "_No static pre-screen findings._")
+	}
+	out = append(out,
+		"| Severity | Category | Rule | Location | Summary | Snippet |",
+		"| --- | --- | --- | --- | --- | --- |",
+	)
+	for _, pf := range findings {
+		loc := pf.Path
+		if pf.Line != nil {
+			loc = fmt.Sprintf("%s:%d", pf.Path, *pf.Line)
+		}
+		out = append(out, fmt.Sprintf(
+			"| %s | %s | %s | %s | %s | %s |",
+			escapeMDCell(pf.Severity),
+			escapeMDCell(renderInlineCode(pf.Category)),
+			escapeMDCell(renderInlineCode(pf.RuleID)),
+			escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(loc))),
+			escapeMDCell(prescreens.RedactSecretsInText(pf.Summary)),
+			escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(pf.Snippet))),
+		))
+	}
+	return out
+}
+
+func renderChangedFilesSection(reviewable, exempt []ChangedFile) []string {
+	out := []string{"", "## Changed Files", "", fmt.Sprintf("### Reviewable Files (%d)", len(reviewable)), ""}
+	if len(reviewable) > 0 {
+		for _, cf := range reviewable {
+			out = append(out, formatChangedFileBullet(cf))
+		}
+	} else {
+		out = append(out, "_None._")
+	}
+	out = append(out, "", fmt.Sprintf("### Exempt Files (%d)", len(exempt)), "")
+	if len(exempt) > 0 {
+		for _, cf := range exempt {
+			out = append(out, formatChangedFileBullet(cf))
+		}
+	} else {
+		out = append(out, "_None._")
+	}
+	return out
+}
+
+func renderInteractionRefsSection(refs []InteractionRef) []string {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := []string{"", "## Interaction Surface & Repo-Wide References", ""}
+	for _, ref := range refs {
+		truncNote := ""
+		if ref.TimedOut {
+			truncNote = " _(timed out)_"
+		} else if ref.Truncated {
+			truncNote = " _(truncated)_"
+		}
+		out = append(out,
+			fmt.Sprintf("### %s (%s)%s", renderInlineCode(prescreens.RedactSecretsInText(ref.Query)), sanitizeInlineControlChars(ref.Source), truncNote),
+			"",
+		)
+		if len(ref.Matches) > 0 {
+			refBody := prescreens.RedactSecretsInText(strings.Join(ref.Matches, "\n"))
+			out = append(out, renderFencedBlock(refBody, "text"))
+		} else if ref.TimedOut {
+			out = append(out, "_Matches omitted due to grep query timeout._")
+		} else if ref.Truncated {
+			out = append(out, "_Matches omitted due to 32 KiB reference cap._")
+		} else {
+			out = append(out, "_No matches._")
+		}
+		out = append(out, "")
+	}
+	return out
+}
+
+func appendSpecialistBindingsBlock(
+	lines []string,
+	headingPrefix, title string,
+	routing *skills.DiffSkillRouting,
+	advisoryLines []string,
+) []string {
+	if routing == nil {
+		return lines
+	}
+	lines = append(lines, "", headingPrefix+" "+title, "")
+	lines = append(lines, advisoryLines...)
+	lines = append(lines, renderSpecialistBindingsLines(routing)...)
+	if len(routing.TailorRequiredDomains) > 0 {
+		lines = append(lines, "", headingPrefix+" Tailored Specialist Actions", "")
+		lines = append(lines, renderTailoredSpecialistActionsLines(routing)...)
+	}
+	return lines
+}
+
 // HandoffRenderInput holds all inputs for RenderHandoffBundle.
 type HandoffRenderInput struct {
 	Mode                     string
@@ -682,35 +915,7 @@ func RenderHandoffBundle(in HandoffRenderInput) string {
 	return renderHandoffBundle(in, false)
 }
 
-func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
-	orchMode := in.OrchestrationMode
-	if orchMode == "" {
-		orchMode = "auto"
-	}
-	safeDiffStat := in.DiffStat
-	safeDiffText := in.DiffText
-	safeIncStat := in.IncrementalDiffStat
-	safeIncrementalDiffText := in.IncrementalDiffText
-	if !alreadyRedacted {
-		safeDiffStat = prescreens.RedactSecretsInText(in.DiffStat)
-		safeDiffText = prescreens.RedactSecretsInText(in.DiffText)
-		safeIncStat = prescreens.RedactSecretsInText(in.IncrementalDiffStat)
-		safeIncrementalDiffText = prescreens.RedactSecretsInText(in.IncrementalDiffText)
-	}
-
-	wtLabel := "clean"
-	if in.Dirty {
-		wtLabel = fmt.Sprintf("dirty (%d paths)", len(in.DirtyFiles))
-	}
-	mergeBaseLine := "- **Merge-Base:** `none`"
-	if in.MergeBase != nil && *in.MergeBase != "" {
-		mergeBaseLine = fmt.Sprintf("- **Merge-Base:** %s", renderInlineCode(*in.MergeBase))
-	}
-	zeroLabel := "no"
-	if in.ZeroChangeExit {
-		zeroLabel = "yes"
-	}
-
+func renderHandoffHeader(in HandoffRenderInput, orchMode string, safeSimplifyTriggers []string) []string {
 	lines := []string{
 		"# Frozen Review Handoff Bundle",
 		"",
@@ -721,7 +926,7 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 		fmt.Sprintf("- **Branch:** %s", renderInlineCode(in.Branch)),
 		fmt.Sprintf("- **Base:** %s at %s", renderInlineCode(in.BaseRef), renderInlineCode(in.BaseSHA)),
 		fmt.Sprintf("- **HEAD:** %s", renderInlineCode(in.HeadSHA)),
-		mergeBaseLine,
+		formatMergeBaseLine(in.MergeBase),
 	}
 	if in.PrevSHA != nil {
 		lines = append(lines, fmt.Sprintf("- **Previous Checkpoint:** %s", renderInlineCode(*in.PrevSHA)))
@@ -731,19 +936,11 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 		scopeLabel = simplify.ScopeDiff
 	}
 	if in.SimplifyMode {
-		checkinLabel := "no"
-		if in.OwnerCheckinRequired {
-			checkinLabel = "yes"
-		}
 		lines = append(lines,
 			"- **Simplify Mode:** yes",
 			fmt.Sprintf("- **Simplify Scope:** %s", renderInlineCode(prescreens.RedactSecretsInText(scopeLabel))),
-			fmt.Sprintf("- **Owner Plan Check-In Required:** %s", checkinLabel),
+			fmt.Sprintf("- **Owner Plan Check-In Required:** %s", yesNoLabel(in.OwnerCheckinRequired)),
 		)
-	}
-	safeSimplifyTriggers := make([]string, len(in.SimplifyTriggers))
-	for i, trig := range in.SimplifyTriggers {
-		safeSimplifyTriggers[i] = sanitizeInlineControlChars(prescreens.RedactSecretsInText(trig))
 	}
 	var simplifySummaryLine string
 	switch {
@@ -758,228 +955,27 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 	default:
 		simplifySummaryLine = "- **Simplification:** not required (0 diff candidates)"
 	}
-
 	lines = append(lines,
-		fmt.Sprintf("- **Working Tree:** %s", wtLabel),
-		fmt.Sprintf("- **Zero-Change Exit:** %s", zeroLabel),
+		fmt.Sprintf("- **Working Tree:** %s", formatWorkingTreeLabel(in.Dirty, in.DirtyFiles)),
+		fmt.Sprintf("- **Zero-Change Exit:** %s", yesNoLabel(in.ZeroChangeExit)),
 		simplifySummaryLine,
 	)
 	if in.SimplifyMode && in.OwnerCheckinRequired {
 		lines = append(lines, "")
 		lines = append(lines, renderOwnerCheckinNotice(scopeLabel)...)
 	}
-	lines = append(lines, renderRequiredReviewPassesLines(in)...)
-	lines = append(lines,
-		"",
-		"## Pre-Sweep Verification",
-		"",
-	)
+	return append(lines, renderRequiredReviewPassesLines(in)...)
+}
 
-	if in.SkipChecks && len(in.Checks) == 0 {
-		lines = append(lines, "_Checks skipped via `--skip-checks`._")
-	} else {
-		if in.SkipChecks {
-			lines = append(lines, "_Standard pre-sweep checks skipped via `--skip-checks`._", "")
-		}
-		lines = append(lines,
-			"| Status | Check | Detail |",
-			"| --- | --- | --- |",
-		)
-		for _, chk := range in.Checks {
-			lines = append(lines, fmt.Sprintf(
-				"| %s | %s | %s |",
-				escapeMDCell(chk.Status),
-				escapeMDCell(renderInlineCode(chk.Name)),
-				escapeMDCell(prescreens.RedactSecretsInText(chk.Detail)),
-			))
-		}
-	}
-
-	lines = append(lines, "", "## Security Audit Trigger", "")
-	if !in.SecurityAuditEnabled {
-		lines = append(lines, "**Security Audit Required:** "+disabledSecurityAuditMD)
-	} else if in.SecurityAuditRequired && len(in.SecurityTriggers) > 0 {
-		lines = append(lines,
-			fmt.Sprintf("**Security Audit Required:** yes (%d trigger(s) detected)", len(in.SecurityTriggers)),
-			"",
-			"| Category | Path | Reasons |",
-			"| --- | --- | --- |",
-		)
-		for _, trig := range in.SecurityTriggers {
-			reasonsText := prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))
-			lines = append(lines, fmt.Sprintf(
-				"| %s | %s | %s |",
-				escapeMDCell(renderInlineCode(trig.Category)),
-				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
-				escapeMDCell(reasonsText),
-			))
-		}
-	} else {
-		lines = append(lines, "**Security Audit Required:** no (no security-sensitive surfaces detected)")
-	}
-
-	lines = append(lines, "", "## Performance Audit Trigger", "")
-	if !in.PerformanceAuditEnabled {
-		lines = append(lines, "**Performance Audit Required:** "+disabledPerformanceAuditMD)
-	} else if in.PerformanceAuditRequired && len(in.PerformanceTriggers) > 0 {
-		lines = append(lines,
-			fmt.Sprintf("**Performance Audit Required:** yes (%d trigger(s) detected)", len(in.PerformanceTriggers)),
-		)
-		focusDomains := perfspecs.ResolvePerfFocusDomains(toPerfTriggerInputs(in.PerformanceTriggers))
-		if len(focusDomains) > 0 {
-			lines = append(lines, "", "**Audit Focus Areas:**", "")
-			for _, fd := range focusDomains {
-				lines = append(lines, fmt.Sprintf("- **%s:** %s", fd[1], fd[2]))
-			}
-		}
-		lines = append(lines,
-			"",
-			"| Category | Path | Reasons |",
-			"| --- | --- | --- |",
-		)
-		for _, trig := range in.PerformanceTriggers {
-			reasonsText := prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))
-			lines = append(lines, fmt.Sprintf(
-				"| %s | %s | %s |",
-				escapeMDCell(renderInlineCode(trig.Category)),
-				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
-				escapeMDCell(reasonsText),
-			))
-		}
-	} else {
-		lines = append(lines, "**Performance Audit Required:** no (no performance-sensitive surfaces detected)")
-	}
-
-	if in.SimplifyRequired && !in.SimplifyMode {
-		lines = append(lines, "", "## Simplification Trigger", "")
-		trigSummary := "diff candidates detected"
-		if len(safeSimplifyTriggers) > 0 {
-			trigSummary = strings.Join(safeSimplifyTriggers, ", ")
-		}
-		lines = append(lines,
-			fmt.Sprintf("**Simplification Required:** yes (%s)", trigSummary),
-			"",
-			renderSimplifyTriggerGuidance(in.Profile, orchMode),
-		)
-		if len(safeSimplifyTriggers) > 0 {
-			lines = append(lines, "")
-			for _, trig := range safeSimplifyTriggers {
-				lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(trig)))
-			}
-		}
-	}
-
-	prescreensRan := len(in.PrescreenFindings) > 0
-	if !prescreensRan {
-		for _, c := range in.Checks {
-			if c.Name == "secret_scan" || c.Name == "python_compat" || c.Name == "perf_prescreen" || c.Name == "dedup_prescreen" {
-				prescreensRan = true
-				break
-			}
-		}
-	}
-	if prescreensRan {
-		lines = append(lines, "", "## Static Pre-Screens", "")
-		if len(in.PrescreenFindings) > 0 {
-			lines = append(lines,
-				"| Severity | Category | Rule | Location | Summary | Snippet |",
-				"| --- | --- | --- | --- | --- | --- |",
-			)
-			for _, pf := range in.PrescreenFindings {
-				loc := pf.Path
-				if pf.Line != nil {
-					loc = fmt.Sprintf("%s:%d", pf.Path, *pf.Line)
-				}
-				safeLoc := prescreens.RedactSecretsInText(loc)
-				safeSummary := prescreens.RedactSecretsInText(pf.Summary)
-				safeSnippet := prescreens.RedactSecretsInText(pf.Snippet)
-				lines = append(lines, fmt.Sprintf(
-					"| %s | %s | %s | %s | %s | %s |",
-					escapeMDCell(pf.Severity),
-					escapeMDCell(renderInlineCode(pf.Category)),
-					escapeMDCell(renderInlineCode(pf.RuleID)),
-					escapeMDCell(renderInlineCode(safeLoc)),
-					escapeMDCell(safeSummary),
-					escapeMDCell(renderInlineCode(safeSnippet)),
-				))
-			}
-		} else {
-			lines = append(lines, "_No static pre-screen findings._")
-		}
-	}
-
-	if in.SimplifyMode || in.SimplifyRequired {
-		lines = append(lines, "", "## Simplification & Deduplication Candidates", "")
-		lines = append(lines, renderSimplifyCandidatesSection(in.SimplifyReport)...)
-	}
-
-	if in.LiveRepoContext != nil {
-		lines = append(lines, "", "## Live Repo-Context Packet", "")
-		lines = append(lines, renderLiveRepoContextLines(in.LiveRepoContext)...)
-	}
-
-	if in.SpecialistRouting != nil {
-		lines = append(lines, "", "## Per-Task Focus Overlay", "")
-		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Profile, orchMode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired, in.SimplifyRequired)...)
-		lines = append(lines, "", "## Recommended Specialist Bindings", "")
-		if (in.SimplifyMode || in.SimplifyRequired) && in.Profile == "light" {
-			lines = append(lines, renderLightProfileSimplifyAdvisory(orchMode), "")
-		}
-		lines = append(lines, renderSpecialistBindingsLines(in.SpecialistRouting)...)
-		if len(in.SpecialistRouting.TailorRequiredDomains) > 0 {
-			lines = append(lines, "", "## Tailored Specialist Actions", "")
-			lines = append(lines, renderTailoredSpecialistActionsLines(in.SpecialistRouting)...)
-		}
-	}
-
-	if in.TestResult != nil {
-		lines = append(lines, "", "## Verification & Test Run", "")
-		lines = append(lines, renderTestRunSection(in.TestResult)...)
-	}
-
-	lines = append(lines,
-		"",
-		"## Changed Files",
-		"",
-		fmt.Sprintf("### Reviewable Files (%d)", len(in.ReviewableFiles)),
-		"",
-	)
-	if len(in.ReviewableFiles) > 0 {
-		for _, cf := range in.ReviewableFiles {
-			lines = append(lines, formatChangedFileBullet(cf))
-		}
-	} else {
-		lines = append(lines, "_None._")
-	}
-
-	lines = append(lines,
-		"",
-		fmt.Sprintf("### Exempt Files (%d)", len(in.ExemptFiles)),
-		"",
-	)
-	if len(in.ExemptFiles) > 0 {
-		for _, cf := range in.ExemptFiles {
-			lines = append(lines, formatChangedFileBullet(cf))
-		}
-	} else {
-		lines = append(lines, "_None._")
-	}
-
-	lines = append(lines, "", "## Diff Stat", "")
+func renderHandoffDiffBlocks(in HandoffRenderInput, safeDiffStat, safeDiffText, safeIncStat, safeIncrementalDiffText string) []string {
+	lines := []string{"", "## Diff Stat", ""}
 	if safeDiffStat != "" {
 		lines = append(lines, renderFencedBlock(safeDiffStat, "text"))
 	} else {
 		lines = append(lines, "_No non-exempt changes._")
 	}
-
 	if in.PrevSHA != nil {
-		lines = append(lines,
-			"",
-			"## Incremental Fix Diff",
-			"",
-			fmt.Sprintf("- **Range:** %s..%s", renderInlineCode(*in.PrevSHA), renderInlineCode(in.HeadSHA)),
-			"",
-		)
+		lines = append(lines, "", "## Incremental Fix Diff", "", fmt.Sprintf("- **Range:** %s..%s", renderInlineCode(*in.PrevSHA), renderInlineCode(in.HeadSHA)), "")
 		if safeIncStat != "" {
 			lines = append(lines, renderFencedBlock(safeIncStat, "text"), "")
 		}
@@ -989,41 +985,75 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 			lines = append(lines, "_No non-exempt changes since previous checkpoint._")
 		}
 	}
+	lines = append(lines, renderInteractionRefsSection(in.InteractionRefs)...)
+	lines = append(lines, "", "## Full Frozen Diff", "")
+	if in.ZeroChangeExit || safeDiffText == "" {
+		return append(lines, "_No non-exempt changes (zero-change exit)._")
+	}
+	return append(lines, renderFencedBlock(safeDiffText, "diff"))
+}
 
-	if len(in.InteractionRefs) > 0 {
-		lines = append(lines, "", "## Interaction Surface & Repo-Wide References", "")
-		for _, ref := range in.InteractionRefs {
-			truncNote := ""
-			if ref.TimedOut {
-				truncNote = " _(timed out)_"
-			} else if ref.Truncated {
-				truncNote = " _(truncated)_"
-			}
-			lines = append(lines,
-				fmt.Sprintf("### %s (%s)%s", renderInlineCode(prescreens.RedactSecretsInText(ref.Query)), sanitizeInlineControlChars(ref.Source), truncNote),
-				"",
-			)
-			if len(ref.Matches) > 0 {
-				refBody := prescreens.RedactSecretsInText(strings.Join(ref.Matches, "\n"))
-				lines = append(lines, renderFencedBlock(refBody, "text"))
-			} else if ref.TimedOut {
-				lines = append(lines, "_Matches omitted due to grep query timeout._")
-			} else if ref.Truncated {
-				lines = append(lines, "_Matches omitted due to 32 KiB reference cap._")
-			} else {
-				lines = append(lines, "_No matches._")
-			}
+func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
+	orchMode := defaultOrchMode(in.OrchestrationMode)
+	safeDiffStat, safeDiffText := in.DiffStat, in.DiffText
+	safeIncStat, safeIncrementalDiffText := in.IncrementalDiffStat, in.IncrementalDiffText
+	if !alreadyRedacted {
+		safeDiffStat = prescreens.RedactSecretsInText(in.DiffStat)
+		safeDiffText = prescreens.RedactSecretsInText(in.DiffText)
+		safeIncStat = prescreens.RedactSecretsInText(in.IncrementalDiffStat)
+		safeIncrementalDiffText = prescreens.RedactSecretsInText(in.IncrementalDiffText)
+	}
+
+	safeSimplifyTriggers := make([]string, len(in.SimplifyTriggers))
+	for i, trig := range in.SimplifyTriggers {
+		safeSimplifyTriggers[i] = sanitizeInlineControlChars(prescreens.RedactSecretsInText(trig))
+	}
+
+	lines := renderHandoffHeader(in, orchMode, safeSimplifyTriggers)
+	lines = append(lines, "", "## Pre-Sweep Verification", "")
+	lines = append(lines, renderChecksSection(in.Checks, in.SkipChecks)...)
+	lines = append(lines, renderSecurityAuditSection(in.SecurityAuditEnabled, in.SecurityAuditRequired, in.SecurityTriggers)...)
+	lines = append(lines, renderPerformanceAuditSection(in.PerformanceAuditEnabled, in.PerformanceAuditRequired, in.PerformanceTriggers)...)
+
+	if in.SimplifyRequired && !in.SimplifyMode {
+		trigSummary := "diff candidates detected"
+		if len(safeSimplifyTriggers) > 0 {
+			trigSummary = strings.Join(safeSimplifyTriggers, ", ")
+		}
+		lines = append(lines, "", "## Simplification Trigger", "", fmt.Sprintf("**Simplification Required:** yes (%s)", trigSummary), "", renderSimplifyTriggerGuidance(in.Profile, orchMode))
+		if len(safeSimplifyTriggers) > 0 {
 			lines = append(lines, "")
+			for _, trig := range safeSimplifyTriggers {
+				lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(trig)))
+			}
 		}
 	}
 
-	lines = append(lines, "", "## Full Frozen Diff", "")
-	if in.ZeroChangeExit || safeDiffText == "" {
-		lines = append(lines, "_No non-exempt changes (zero-change exit)._")
-	} else {
-		lines = append(lines, renderFencedBlock(safeDiffText, "diff"))
+	lines = append(lines, renderPrescreensSection(in.Checks, in.PrescreenFindings)...)
+	if in.SimplifyMode || in.SimplifyRequired {
+		lines = append(lines, "", "## Simplification & Deduplication Candidates", "")
+		lines = append(lines, renderSimplifyCandidatesSection(in.SimplifyReport)...)
+	}
+	if in.LiveRepoContext != nil {
+		lines = append(lines, "", "## Live Repo-Context Packet", "")
+		lines = append(lines, renderLiveRepoContextLines(in.LiveRepoContext)...)
+	}
+	if in.SpecialistRouting != nil {
+		lines = append(lines, "", "## Per-Task Focus Overlay", "")
+		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Profile, orchMode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired, in.SimplifyRequired)...)
+		var advisory []string
+		if (in.SimplifyMode || in.SimplifyRequired) && in.Profile == "light" {
+			advisory = []string{renderLightProfileSimplifyAdvisory(orchMode), ""}
+		}
+		lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory)
+	}
+	if in.TestResult != nil {
+		lines = append(lines, "", "## Verification & Test Run", "")
+		lines = append(lines, renderTestRunSection(in.TestResult)...)
 	}
 
+	lines = append(lines, renderChangedFilesSection(in.ReviewableFiles, in.ExemptFiles)...)
+	lines = append(lines, renderHandoffDiffBlocks(in, safeDiffStat, safeDiffText, safeIncStat, safeIncrementalDiffText)...)
 	if in.SimplifyMode || in.SimplifyRequired {
 		lines = append(lines, "", "## Lossless Simplification Guardrails", "")
 		lines = append(lines, renderLosslessGuardrailsSection(in.OwnerCheckinRequired)...)
@@ -1101,93 +1131,60 @@ type BaselineRenderInput struct {
 	SpecialistRouting        *skills.DiffSkillRouting
 }
 
-// RenderBaselineBundle renders the self-contained Baseline Whole-Repo Sweep Bundle Markdown document.
-func RenderBaselineBundle(in BaselineRenderInput) string {
-	orchMode := in.OrchestrationMode
-	if orchMode == "" {
-		orchMode = "auto"
-	}
-	wtLabel := "clean"
-	if in.Dirty {
-		wtLabel = fmt.Sprintf("dirty (%d paths)", len(in.DirtyFiles))
-	}
-	secLabel := "no"
-	if !in.SecurityAuditEnabled {
-		secLabel = disabledSecurityAuditMD
-	} else if in.SecurityAuditRequired {
-		secLabel = "yes"
-	}
-	perfLabel := "no"
-	if !in.PerformanceAuditEnabled {
-		perfLabel = disabledPerformanceAuditMD
-	} else if in.PerformanceAuditRequired {
-		perfLabel = "yes"
-	}
-
-	lines := []string{
-		"# Baseline Whole-Repo Sweep Bundle",
-		"",
-		"> Do not attempt to read .git/; review only the assigned chunk files listed below.",
-		"",
-		fmt.Sprintf("- **Mode:** %s", renderInlineCode(in.Mode)),
-		fmt.Sprintf("- **Orchestration Mode:** %s", renderInlineCode(orchMode)),
-		fmt.Sprintf("- **Branch:** %s", renderInlineCode(in.Branch)),
-		fmt.Sprintf("- **HEAD:** %s", renderInlineCode(in.HeadSHA)),
-		fmt.Sprintf("- **Working Tree:** %s", wtLabel),
-		fmt.Sprintf("- **Tracked Files:** %d", in.TotalTrackedFiles),
-		fmt.Sprintf("- **Excluded Files:** %d", in.ExcludedFilesCount),
-		fmt.Sprintf("- **Total Included Bytes:** %d", in.TotalBytes),
-		fmt.Sprintf("- **Max Bytes Per Chunk:** %d", in.MaxBytes),
-		fmt.Sprintf("- **Chunks:** %d", len(in.Chunks)),
-		fmt.Sprintf("- **Security Audit Required:** %s", secLabel),
-		fmt.Sprintf("- **Performance Audit Required:** %s", perfLabel),
-	}
-	if in.SimplifyMode {
-		scopeLabel := in.SimplifyScope
-		if scopeLabel == "" {
-			scopeLabel = simplify.ScopeBaseline
-		}
-		checkinLabel := "no"
-		if in.OwnerCheckinRequired {
-			checkinLabel = "yes"
-		}
-		lines = append(lines,
-			"- **Simplify Mode:** yes",
-			fmt.Sprintf("- **Simplify Scope:** %s", renderInlineCode(prescreens.RedactSecretsInText(scopeLabel))),
-			fmt.Sprintf("- **Owner Plan Check-In Required:** %s", checkinLabel),
-		)
-		if in.OwnerCheckinRequired {
-			lines = append(lines, "")
-			lines = append(lines, renderOwnerCheckinNotice(scopeLabel)...)
-		}
+func renderBaselineChunkPlan(in BaselineRenderInput) []string {
+	lines := []string{"", "## Chunk Dispatch Plan", ""}
+	if len(in.Chunks) == 0 {
+		return append(lines, "_No non-exempt tracked files to review._")
 	}
 	lines = append(lines,
-		"",
-		"## Pre-Sweep Verification",
-		"",
+		"| Chunk | Subsystem | Files | Bytes | Oversized | Security Audit | Performance Audit | Specialists |",
+		"| --- | --- | --- | --- | --- | --- | --- | --- |",
 	)
-
-	if in.SkipChecks && len(in.Checks) == 0 {
-		lines = append(lines, "_Checks skipped via `--skip-checks`._")
-	} else {
-		if in.SkipChecks {
-			lines = append(lines, "_Standard pre-sweep checks skipped via `--skip-checks`._", "")
-		}
+	for _, chunk := range in.Chunks {
+		lines = append(lines, fmt.Sprintf(
+			"| %d | %s | %d | %d | %s | %s | %s | %s |",
+			chunk.Index,
+			escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(chunk.Subsystem))),
+			len(chunk.Files),
+			chunk.TotalBytes,
+			yesNoLabel(chunk.Oversized),
+			auditRequiredLabel(in.SecurityAuditEnabled, chunk.SecurityAuditRequired, "disabled"),
+			auditRequiredLabel(in.PerformanceAuditEnabled, chunk.PerformanceAuditRequired, "disabled"),
+			escapeMDCell(formatChunkSpecialistsSummary(chunk.SpecialistRouting)),
+		))
+	}
+	for _, chunk := range in.Chunks {
+		safeSub := prescreens.RedactSecretsInText(chunk.Subsystem)
 		lines = append(lines,
-			"| Status | Check | Detail |",
-			"| --- | --- | --- |",
+			"",
+			fmt.Sprintf("### Chunk %d: %s", chunk.Index, renderInlineCode(safeSub)),
+			"",
+			fmt.Sprintf("- **Subsystem:** %s", renderInlineCode(safeSub)),
+			fmt.Sprintf("- **Files:** %d", len(chunk.Files)),
+			fmt.Sprintf("- **Total Bytes:** %d", chunk.TotalBytes),
+			fmt.Sprintf("- **Oversized:** %s", yesNoLabel(chunk.Oversized)),
+			fmt.Sprintf("- **Security Audit Required:** %s", auditRequiredLabel(in.SecurityAuditEnabled, chunk.SecurityAuditRequired, disabledSecurityAuditMD)),
+			fmt.Sprintf("- **Performance Audit Required:** %s", auditRequiredLabel(in.PerformanceAuditEnabled, chunk.PerformanceAuditRequired, disabledPerformanceAuditMD)),
 		)
-		for _, chk := range in.Checks {
-			lines = append(lines, fmt.Sprintf(
-				"| %s | %s | %s |",
-				escapeMDCell(chk.Status),
-				escapeMDCell(renderInlineCode(chk.Name)),
-				escapeMDCell(prescreens.RedactSecretsInText(chk.Detail)),
-			))
+		if len(chunk.SecurityTriggers) > 0 {
+			lines = append(lines, "", "#### Security Triggers", "")
+			lines = append(lines, renderAuditTriggerTable(toSecTriggerInputs(chunk.SecurityTriggers))...)
+		}
+		if len(chunk.PerformanceTriggers) > 0 {
+			lines = append(lines, "", "#### Performance Triggers", "")
+			lines = append(lines, renderAuditTriggerTable(toPerfTriggerInputs(chunk.PerformanceTriggers))...)
+		}
+		lines = appendSpecialistBindingsBlock(lines, "####", "Recommended Specialist Bindings", chunk.SpecialistRouting, nil)
+		lines = append(lines, "", "#### Assigned Files", "")
+		for _, relPath := range chunk.Files {
+			lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(prescreens.RedactSecretsInText(relPath))))
 		}
 	}
+	return lines
+}
 
-	lines = append(lines, "", "## Security Audit Trigger", "")
+func renderBaselineAuditSummary(in BaselineRenderInput) []string {
+	lines := []string{"", "## Security Audit Trigger", ""}
 	if !in.SecurityAuditEnabled {
 		lines = append(lines, "**Security Audit Required:** "+disabledSecurityAuditMD)
 	} else if in.SecurityAuditRequired {
@@ -1199,11 +1196,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 			}
 			secTriggerCount += len(ch.SecurityTriggers)
 		}
-		lines = append(lines, fmt.Sprintf(
-			"**Security Audit Required:** yes (%d trigger(s) across chunk(s): %s)",
-			secTriggerCount,
-			strings.Join(secChunks, ", "),
-		))
+		lines = append(lines, fmt.Sprintf("**Security Audit Required:** yes (%d trigger(s) across chunk(s): %s)", secTriggerCount, strings.Join(secChunks, ", ")))
 	} else {
 		lines = append(lines, "**Security Audit Required:** no (no security-sensitive surfaces detected)")
 	}
@@ -1220,155 +1213,75 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 			}
 			allPerfTriggers = append(allPerfTriggers, ch.PerformanceTriggers...)
 		}
-		lines = append(lines, fmt.Sprintf(
-			"**Performance Audit Required:** yes (%d trigger(s) across chunk(s): %s)",
-			len(allPerfTriggers),
-			strings.Join(perfChunks, ", "),
-		))
-		focusDomains := perfspecs.ResolvePerfFocusDomains(toPerfTriggerInputs(allPerfTriggers))
-		if len(focusDomains) > 0 {
-			lines = append(lines, "", "**Audit Focus Areas:**", "")
-			for _, fd := range focusDomains {
-				lines = append(lines, fmt.Sprintf("- **%s:** %s", fd[1], fd[2]))
-			}
-		}
+		lines = append(lines, fmt.Sprintf("**Performance Audit Required:** yes (%d trigger(s) across chunk(s): %s)", len(allPerfTriggers), strings.Join(perfChunks, ", ")))
+		lines = append(lines, renderPerfFocusAreas(allPerfTriggers)...)
 	} else {
 		lines = append(lines, "**Performance Audit Required:** no (no performance-sensitive surfaces detected)")
 	}
+	return lines
+}
+
+// RenderBaselineBundle renders the self-contained Baseline Whole-Repo Sweep Bundle Markdown document.
+func RenderBaselineBundle(in BaselineRenderInput) string {
+	orchMode := defaultOrchMode(in.OrchestrationMode)
+	lines := []string{
+		"# Baseline Whole-Repo Sweep Bundle",
+		"",
+		"> Do not attempt to read .git/; review only the assigned chunk files listed below.",
+		"",
+		fmt.Sprintf("- **Mode:** %s", renderInlineCode(in.Mode)),
+		fmt.Sprintf("- **Orchestration Mode:** %s", renderInlineCode(orchMode)),
+		fmt.Sprintf("- **Branch:** %s", renderInlineCode(in.Branch)),
+		fmt.Sprintf("- **HEAD:** %s", renderInlineCode(in.HeadSHA)),
+		fmt.Sprintf("- **Working Tree:** %s", formatWorkingTreeLabel(in.Dirty, in.DirtyFiles)),
+		fmt.Sprintf("- **Tracked Files:** %d", in.TotalTrackedFiles),
+		fmt.Sprintf("- **Excluded Files:** %d", in.ExcludedFilesCount),
+		fmt.Sprintf("- **Total Included Bytes:** %d", in.TotalBytes),
+		fmt.Sprintf("- **Max Bytes Per Chunk:** %d", in.MaxBytes),
+		fmt.Sprintf("- **Chunks:** %d", len(in.Chunks)),
+		fmt.Sprintf("- **Security Audit Required:** %s", auditRequiredLabel(in.SecurityAuditEnabled, in.SecurityAuditRequired, disabledSecurityAuditMD)),
+		fmt.Sprintf("- **Performance Audit Required:** %s", auditRequiredLabel(in.PerformanceAuditEnabled, in.PerformanceAuditRequired, disabledPerformanceAuditMD)),
+	}
+	if in.SimplifyMode {
+		scopeLabel := in.SimplifyScope
+		if scopeLabel == "" {
+			scopeLabel = simplify.ScopeBaseline
+		}
+		lines = append(lines,
+			"- **Simplify Mode:** yes",
+			fmt.Sprintf("- **Simplify Scope:** %s", renderInlineCode(prescreens.RedactSecretsInText(scopeLabel))),
+			fmt.Sprintf("- **Owner Plan Check-In Required:** %s", yesNoLabel(in.OwnerCheckinRequired)),
+		)
+		if in.OwnerCheckinRequired {
+			lines = append(lines, "")
+			lines = append(lines, renderOwnerCheckinNotice(scopeLabel)...)
+		}
+	}
+	lines = append(lines, "", "## Pre-Sweep Verification", "")
+	lines = append(lines, renderChecksSection(in.Checks, in.SkipChecks)...)
+	lines = append(lines, renderBaselineAuditSummary(in)...)
 
 	if in.SimplifyMode {
 		lines = append(lines, "", "## Simplification & Deduplication Candidates", "")
 		lines = append(lines, renderSimplifyCandidatesSection(in.SimplifyReport)...)
-		if in.SpecialistRouting != nil {
-			lines = append(lines, "", "## Simplification Specialist Bindings", "")
-			if in.Profile == "light" {
-				lines = append(lines, renderLightProfileSimplifyAdvisory(orchMode), "")
-			}
-			lines = append(lines, renderSpecialistBindingsLines(in.SpecialistRouting)...)
-			if len(in.SpecialistRouting.TailorRequiredDomains) > 0 {
-				lines = append(lines, "", "## Tailored Specialist Actions", "")
-				lines = append(lines, renderTailoredSpecialistActionsLines(in.SpecialistRouting)...)
-			}
+		var advisory []string
+		if in.Profile == "light" {
+			advisory = []string{renderLightProfileSimplifyAdvisory(orchMode), ""}
 		}
+		lines = appendSpecialistBindingsBlock(lines, "##", "Simplification Specialist Bindings", in.SpecialistRouting, advisory)
 		lines = append(lines, "", "## Lossless Simplification Guardrails", "")
 		lines = append(lines, renderLosslessGuardrailsSection(in.OwnerCheckinRequired)...)
 	}
-
 	if in.LiveRepoContext != nil {
 		lines = append(lines, "", "## Live Repo-Context Packet", "")
 		lines = append(lines, renderLiveRepoContextLines(in.LiveRepoContext)...)
 	}
-
 	if in.TestRun != nil {
 		lines = append(lines, "", "## Verification & Test Run", "")
 		lines = append(lines, renderTestRunSection(in.TestRun)...)
 	}
 
-	lines = append(lines, "", "## Chunk Dispatch Plan", "")
-	if len(in.Chunks) == 0 {
-		lines = append(lines, "_No non-exempt tracked files to review._")
-	} else {
-		lines = append(lines,
-			"| Chunk | Subsystem | Files | Bytes | Oversized | Security Audit | Performance Audit | Specialists |",
-			"| --- | --- | --- | --- | --- | --- | --- | --- |",
-		)
-		for _, chunk := range in.Chunks {
-			specSummary := formatChunkSpecialistsSummary(chunk.SpecialistRouting)
-			secCell := "no"
-			if !in.SecurityAuditEnabled {
-				secCell = "disabled"
-			} else if chunk.SecurityAuditRequired {
-				secCell = "yes"
-			}
-			perfCell := "no"
-			if !in.PerformanceAuditEnabled {
-				perfCell = "disabled"
-			} else if chunk.PerformanceAuditRequired {
-				perfCell = "yes"
-			}
-			oversizedCell := "no"
-			if chunk.Oversized {
-				oversizedCell = "yes"
-			}
-			lines = append(lines, fmt.Sprintf(
-				"| %d | %s | %d | %d | %s | %s | %s | %s |",
-				chunk.Index,
-				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(chunk.Subsystem))),
-				len(chunk.Files),
-				chunk.TotalBytes,
-				oversizedCell,
-				secCell,
-				perfCell,
-				escapeMDCell(specSummary),
-			))
-		}
-
-		for _, chunk := range in.Chunks {
-			safeSub := prescreens.RedactSecretsInText(chunk.Subsystem)
-			chSecLabel := "no"
-			if !in.SecurityAuditEnabled {
-				chSecLabel = disabledSecurityAuditMD
-			} else if chunk.SecurityAuditRequired {
-				chSecLabel = "yes"
-			}
-			chPerfLabel := "no"
-			if !in.PerformanceAuditEnabled {
-				chPerfLabel = disabledPerformanceAuditMD
-			} else if chunk.PerformanceAuditRequired {
-				chPerfLabel = "yes"
-			}
-			oversizedLabel := "no"
-			if chunk.Oversized {
-				oversizedLabel = "yes"
-			}
-			lines = append(lines,
-				"",
-				fmt.Sprintf("### Chunk %d: %s", chunk.Index, renderInlineCode(safeSub)),
-				"",
-				fmt.Sprintf("- **Subsystem:** %s", renderInlineCode(safeSub)),
-				fmt.Sprintf("- **Files:** %d", len(chunk.Files)),
-				fmt.Sprintf("- **Total Bytes:** %d", chunk.TotalBytes),
-				fmt.Sprintf("- **Oversized:** %s", oversizedLabel),
-				fmt.Sprintf("- **Security Audit Required:** %s", chSecLabel),
-				fmt.Sprintf("- **Performance Audit Required:** %s", chPerfLabel),
-			)
-			if len(chunk.SecurityTriggers) > 0 {
-				lines = append(lines, "", "#### Security Triggers", "", "| Category | Path | Reasons |", "| --- | --- | --- |")
-				for _, trig := range chunk.SecurityTriggers {
-					lines = append(lines, fmt.Sprintf(
-						"| %s | %s | %s |",
-						escapeMDCell(renderInlineCode(trig.Category)),
-						escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
-						escapeMDCell(prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))),
-					))
-				}
-			}
-			if len(chunk.PerformanceTriggers) > 0 {
-				lines = append(lines, "", "#### Performance Triggers", "", "| Category | Path | Reasons |", "| --- | --- | --- |")
-				for _, trig := range chunk.PerformanceTriggers {
-					lines = append(lines, fmt.Sprintf(
-						"| %s | %s | %s |",
-						escapeMDCell(renderInlineCode(trig.Category)),
-						escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
-						escapeMDCell(prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))),
-					))
-				}
-			}
-			if chunk.SpecialistRouting != nil {
-				lines = append(lines, "", "#### Recommended Specialist Bindings", "")
-				lines = append(lines, renderSpecialistBindingsLines(chunk.SpecialistRouting)...)
-				if len(chunk.SpecialistRouting.TailorRequiredDomains) > 0 {
-					lines = append(lines, "", "#### Tailored Specialist Actions", "")
-					lines = append(lines, renderTailoredSpecialistActionsLines(chunk.SpecialistRouting)...)
-				}
-			}
-			lines = append(lines, "", "#### Assigned Files", "")
-			for _, relPath := range chunk.Files {
-				lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(prescreens.RedactSecretsInText(relPath))))
-			}
-		}
-	}
-
+	lines = append(lines, renderBaselineChunkPlan(in)...)
 	lines = append(lines, "")
 	return strings.Join(lines, "\n")
 }
@@ -1503,22 +1416,7 @@ func RenderPreCommitBundle(in PreCommitRenderInput) string {
 	return renderPreCommitBundle(in, false)
 }
 
-func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string {
-	orchMode := in.OrchestrationMode
-	if orchMode == "" {
-		orchMode = "auto"
-	}
-	safeDiffStat := in.DiffStat
-	safeDiffText := in.DiffText
-	if !alreadyRedacted {
-		safeDiffStat = prescreens.RedactSecretsInText(in.DiffStat)
-		safeDiffText = prescreens.RedactSecretsInText(in.DiffText)
-	}
-
-	wtLabel := "clean"
-	if in.Dirty {
-		wtLabel = fmt.Sprintf("dirty (%d paths)", len(in.DirtyFiles))
-	}
+func renderPreCommitHeader(in PreCommitRenderInput, orchMode string) []string {
 	baseSHALabel := in.BaseSHA
 	if baseSHALabel == "" {
 		if in.HeadSHA != "" {
@@ -1531,14 +1429,6 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 	if headSHALabel == "" {
 		headSHALabel = "(unborn)"
 	}
-	mergeBaseLine := "- **Merge-Base:** `none`"
-	if in.MergeBase != nil && *in.MergeBase != "" {
-		mergeBaseLine = fmt.Sprintf("- **Merge-Base:** %s", renderInlineCode(*in.MergeBase))
-	}
-	zeroLabel := "no"
-	if in.ZeroChangeExit {
-		zeroLabel = "yes"
-	}
 
 	lines := []string{
 		"# Pre-Commit Fix-Verification Handoff Bundle",
@@ -1550,205 +1440,58 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 	if in.Profile != "" {
 		lines = append(lines, fmt.Sprintf("- **Profile:** %s", renderInlineCode(in.Profile)))
 	}
-	lines = append(lines,
+	return append(lines,
 		fmt.Sprintf("- **Orchestration Mode:** %s", renderInlineCode(orchMode)),
 		"- **Pre-Commit Mode:** yes",
 		fmt.Sprintf("- **Branch:** %s", renderInlineCode(in.Branch)),
 		fmt.Sprintf("- **Base:** %s at %s", renderInlineCode(in.BaseRef), renderInlineCode(baseSHALabel)),
 		fmt.Sprintf("- **HEAD:** %s", renderInlineCode(headSHALabel)),
-		mergeBaseLine,
-		fmt.Sprintf("- **Working Tree:** %s", wtLabel),
-		fmt.Sprintf("- **Zero-Change Exit:** %s", zeroLabel),
-		"",
-		"## Pre-Sweep Verification",
-		"",
+		formatMergeBaseLine(in.MergeBase),
+		fmt.Sprintf("- **Working Tree:** %s", formatWorkingTreeLabel(in.Dirty, in.DirtyFiles)),
+		fmt.Sprintf("- **Zero-Change Exit:** %s", yesNoLabel(in.ZeroChangeExit)),
 	)
+}
 
-	if in.SkipChecks && len(in.Checks) == 0 {
-		lines = append(lines, "_Checks skipped via `--skip-checks`._")
-	} else {
-		if in.SkipChecks {
-			lines = append(lines, "_Standard pre-sweep checks skipped via `--skip-checks`._", "")
-		}
-		lines = append(lines,
-			"| Status | Check | Detail |",
-			"| --- | --- | --- |",
-		)
-		for _, chk := range in.Checks {
-			lines = append(lines, fmt.Sprintf(
-				"| %s | %s | %s |",
-				escapeMDCell(chk.Status),
-				escapeMDCell(renderInlineCode(chk.Name)),
-				escapeMDCell(prescreens.RedactSecretsInText(chk.Detail)),
-			))
-		}
+func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string {
+	orchMode := defaultOrchMode(in.OrchestrationMode)
+	safeDiffStat, safeDiffText := in.DiffStat, in.DiffText
+	if !alreadyRedacted {
+		safeDiffStat = prescreens.RedactSecretsInText(in.DiffStat)
+		safeDiffText = prescreens.RedactSecretsInText(in.DiffText)
 	}
 
+	lines := renderPreCommitHeader(in, orchMode)
+	lines = append(lines, "", "## Pre-Sweep Verification", "")
+	lines = append(lines, renderChecksSection(in.Checks, in.SkipChecks)...)
 	lines = append(lines, "", "## Prior Findings Regression Checklist", "")
 	lines = append(lines, renderPriorFindingsSection(in.PriorFindings, in.PriorFindingsError, alreadyRedacted)...)
-
-	lines = append(lines, "", "## Security Audit Trigger", "")
-	if !in.SecurityAuditEnabled {
-		lines = append(lines, "**Security Audit Required:** "+disabledSecurityAuditMD)
-	} else if in.SecurityAuditRequired && len(in.SecurityTriggers) > 0 {
-		lines = append(lines,
-			fmt.Sprintf("**Security Audit Required:** yes (%d trigger(s) detected)", len(in.SecurityTriggers)),
-			"",
-			"| Category | Path | Reasons |",
-			"| --- | --- | --- |",
-		)
-		for _, trig := range in.SecurityTriggers {
-			reasonsText := prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))
-			lines = append(lines, fmt.Sprintf(
-				"| %s | %s | %s |",
-				escapeMDCell(renderInlineCode(trig.Category)),
-				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
-				escapeMDCell(reasonsText),
-			))
-		}
-	} else {
-		lines = append(lines, "**Security Audit Required:** no (no security-sensitive surfaces detected)")
-	}
-
-	lines = append(lines, "", "## Performance Audit Trigger", "")
-	if !in.PerformanceAuditEnabled {
-		lines = append(lines, "**Performance Audit Required:** "+disabledPerformanceAuditMD)
-	} else if in.PerformanceAuditRequired && len(in.PerformanceTriggers) > 0 {
-		lines = append(lines,
-			fmt.Sprintf("**Performance Audit Required:** yes (%d trigger(s) detected)", len(in.PerformanceTriggers)),
-		)
-		focusDomains := perfspecs.ResolvePerfFocusDomains(toPerfTriggerInputs(in.PerformanceTriggers))
-		if len(focusDomains) > 0 {
-			lines = append(lines, "", "**Audit Focus Areas:**", "")
-			for _, fd := range focusDomains {
-				lines = append(lines, fmt.Sprintf("- **%s:** %s", fd[1], fd[2]))
-			}
-		}
-		lines = append(lines,
-			"",
-			"| Category | Path | Reasons |",
-			"| --- | --- | --- |",
-		)
-		for _, trig := range in.PerformanceTriggers {
-			reasonsText := prescreens.RedactSecretsInText(strings.Join(trig.Reasons, "; "))
-			lines = append(lines, fmt.Sprintf(
-				"| %s | %s | %s |",
-				escapeMDCell(renderInlineCode(trig.Category)),
-				escapeMDCell(renderInlineCode(prescreens.RedactSecretsInText(trig.Path))),
-				escapeMDCell(reasonsText),
-			))
-		}
-	} else {
-		lines = append(lines, "**Performance Audit Required:** no (no performance-sensitive surfaces detected)")
-	}
-
-	prescreensRan := len(in.PrescreenFindings) > 0
-	if !prescreensRan {
-		for _, c := range in.Checks {
-			if c.Name == "secret_scan" || c.Name == "python_compat" || c.Name == "perf_prescreen" || c.Name == "dedup_prescreen" {
-				prescreensRan = true
-				break
-			}
-		}
-	}
-	if prescreensRan {
-		lines = append(lines, "", "## Static Pre-Screens", "")
-		if len(in.PrescreenFindings) > 0 {
-			lines = append(lines,
-				"| Severity | Category | Rule | Location | Summary | Snippet |",
-				"| --- | --- | --- | --- | --- | --- |",
-			)
-			for _, pf := range in.PrescreenFindings {
-				loc := pf.Path
-				if pf.Line != nil {
-					loc = fmt.Sprintf("%s:%d", pf.Path, *pf.Line)
-				}
-				safeLoc := prescreens.RedactSecretsInText(loc)
-				safeSummary := prescreens.RedactSecretsInText(pf.Summary)
-				safeSnippet := prescreens.RedactSecretsInText(pf.Snippet)
-				lines = append(lines, fmt.Sprintf(
-					"| %s | %s | %s | %s | %s | %s |",
-					escapeMDCell(pf.Severity),
-					escapeMDCell(renderInlineCode(pf.Category)),
-					escapeMDCell(renderInlineCode(pf.RuleID)),
-					escapeMDCell(renderInlineCode(safeLoc)),
-					escapeMDCell(safeSummary),
-					escapeMDCell(renderInlineCode(safeSnippet)),
-				))
-			}
-		} else {
-			lines = append(lines, "_No static pre-screen findings._")
-		}
-	}
+	lines = append(lines, renderSecurityAuditSection(in.SecurityAuditEnabled, in.SecurityAuditRequired, in.SecurityTriggers)...)
+	lines = append(lines, renderPerformanceAuditSection(in.PerformanceAuditEnabled, in.PerformanceAuditRequired, in.PerformanceTriggers)...)
+	lines = append(lines, renderPrescreensSection(in.Checks, in.PrescreenFindings)...)
 
 	if in.LiveRepoContext != nil {
 		lines = append(lines, "", "## Live Repo-Context Packet", "")
 		lines = append(lines, renderLiveRepoContextLines(in.LiveRepoContext)...)
 	}
-
 	if in.SpecialistRouting != nil {
 		lines = append(lines, "", "## Per-Task Focus Overlay", "")
 		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Profile, orchMode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired, false)...)
-		lines = append(lines, "", "## Recommended Specialist Bindings", "")
+		var advisory []string
 		if in.Profile == "light" {
-			lines = append(lines,
-				"_Light profile (`profile = light`): independent triage is skipped by policy; specialist bindings below remain available for review._",
-				"",
-			)
+			advisory = []string{"_Light profile (`profile = light`): independent triage is skipped by policy; specialist bindings below remain available for review._", ""}
 		} else if orchMode == "single-agent" {
-			lines = append(lines,
-				"- **Single-Agent Triage Hat:** `orchestration_mode = single-agent` — perform pre-commit fix-verification triage sequentially against the Prior Findings Regression Checklist without subagent delegation.",
-				"",
-			)
+			advisory = []string{"- **Single-Agent Triage Hat:** `orchestration_mode = single-agent` — perform pre-commit fix-verification triage sequentially against the Prior Findings Regression Checklist without subagent delegation.", ""}
 		}
-		lines = append(lines, renderSpecialistBindingsLines(in.SpecialistRouting)...)
-		if len(in.SpecialistRouting.TailorRequiredDomains) > 0 {
-			lines = append(lines, "", "## Tailored Specialist Actions", "")
-			lines = append(lines, renderTailoredSpecialistActionsLines(in.SpecialistRouting)...)
-		}
+		lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory)
 	}
-
 	if in.TestResult != nil {
 		lines = append(lines, "", "## Verification & Test Run", "")
 		lines = append(lines, renderTestRunSection(in.TestResult)...)
 	}
 
-	lines = append(lines,
-		"",
-		"## Changed Files",
-		"",
-		fmt.Sprintf("### Reviewable Files (%d)", len(in.ReviewableFiles)),
-		"",
-	)
-	if len(in.ReviewableFiles) > 0 {
-		for _, cf := range in.ReviewableFiles {
-			lines = append(lines, formatChangedFileBullet(cf))
-		}
-	} else {
-		lines = append(lines, "_None._")
-	}
-
-	lines = append(lines,
-		"",
-		fmt.Sprintf("### Exempt Files (%d)", len(in.ExemptFiles)),
-		"",
-	)
-	if len(in.ExemptFiles) > 0 {
-		for _, cf := range in.ExemptFiles {
-			lines = append(lines, formatChangedFileBullet(cf))
-		}
-	} else {
-		lines = append(lines, "_None._")
-	}
-
+	lines = append(lines, renderChangedFilesSection(in.ReviewableFiles, in.ExemptFiles)...)
 	if len(in.BlockedFiles) > 0 {
-		lines = append(lines,
-			"",
-			fmt.Sprintf("### Blocked Files Excluded (%d)", len(in.BlockedFiles)),
-			"",
-			"_Files matching `git.blocked_staged_globs` are omitted from the diff to prevent secret leakage._",
-			"",
-		)
+		lines = append(lines, "", fmt.Sprintf("### Blocked Files Excluded (%d)", len(in.BlockedFiles)), "", "_Files matching `git.blocked_staged_globs` are omitted from the diff to prevent secret leakage._", "")
 		for _, p := range in.BlockedFiles {
 			lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(prescreens.RedactSecretsInText(p))))
 		}
@@ -1768,33 +1511,7 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 		}
 	}
 
-	if len(in.InteractionRefs) > 0 {
-		lines = append(lines, "", "## Interaction Surface & Repo-Wide References", "")
-		for _, ref := range in.InteractionRefs {
-			truncNote := ""
-			if ref.TimedOut {
-				truncNote = " _(timed out)_"
-			} else if ref.Truncated {
-				truncNote = " _(truncated)_"
-			}
-			lines = append(lines,
-				fmt.Sprintf("### %s (%s)%s", renderInlineCode(prescreens.RedactSecretsInText(ref.Query)), sanitizeInlineControlChars(ref.Source), truncNote),
-				"",
-			)
-			if len(ref.Matches) > 0 {
-				refBody := prescreens.RedactSecretsInText(strings.Join(ref.Matches, "\n"))
-				lines = append(lines, renderFencedBlock(refBody, "text"))
-			} else if ref.TimedOut {
-				lines = append(lines, "_Matches omitted due to grep query timeout._")
-			} else if ref.Truncated {
-				lines = append(lines, "_Matches omitted due to 32 KiB reference cap._")
-			} else {
-				lines = append(lines, "_No matches._")
-			}
-			lines = append(lines, "")
-		}
-	}
-
+	lines = append(lines, renderInteractionRefsSection(in.InteractionRefs)...)
 	lines = append(lines, "")
 	return strings.Join(lines, "\n")
 }

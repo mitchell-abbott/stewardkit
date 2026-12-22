@@ -409,14 +409,7 @@ type simplifyScopeRenderInput struct {
 }
 
 func renderSimplifyScopeBundle(in simplifyScopeRenderInput) string {
-	orchMode := in.OrchestrationMode
-	if orchMode == "" {
-		orchMode = "auto"
-	}
-	wtLabel := "clean"
-	if in.Dirty {
-		wtLabel = fmt.Sprintf("dirty (%d paths)", len(in.DirtyFiles))
-	}
+	orchMode := defaultOrchMode(in.OrchestrationMode)
 	var rep *simplify.SimplifyReport
 	if in.SimplifyReport != nil {
 		rc := in.SimplifyReport.RedactedCopy()
@@ -440,32 +433,13 @@ func renderSimplifyScopeBundle(in simplifyScopeRenderInput) string {
 		"- **Owner Plan Check-In Required:** yes",
 		fmt.Sprintf("- **Branch:** %s", renderInlineCode(in.Branch)),
 		fmt.Sprintf("- **HEAD:** %s", renderInlineCode(in.HeadSHA)),
-		fmt.Sprintf("- **Working Tree:** %s", wtLabel),
+		fmt.Sprintf("- **Working Tree:** %s", formatWorkingTreeLabel(in.Dirty, in.DirtyFiles)),
 		"",
 	}
 
 	lines = append(lines, renderOwnerCheckinNotice(simplify.ScopePaths)...)
-
 	lines = append(lines, "", "## Pre-Sweep Verification", "")
-	if in.SkipChecks && len(in.Checks) == 0 {
-		lines = append(lines, "_Checks skipped via `--skip-checks`._")
-	} else {
-		if in.SkipChecks {
-			lines = append(lines, "_Standard pre-sweep checks skipped via `--skip-checks`._", "")
-		}
-		lines = append(lines,
-			"| Status | Check | Detail |",
-			"| --- | --- | --- |",
-		)
-		for _, chk := range in.Checks {
-			lines = append(lines, fmt.Sprintf(
-				"| %s | %s | %s |",
-				escapeMDCell(chk.Status),
-				escapeMDCell(renderInlineCode(chk.Name)),
-				escapeMDCell(prescreens.RedactSecretsInText(chk.Detail)),
-			))
-		}
-	}
+	lines = append(lines, renderChecksSection(in.Checks, in.SkipChecks)...)
 
 	lines = append(lines, "", "## Scoped File Inventory", "")
 	if rep != nil && len(rep.ScannedFiles) > 0 {
@@ -489,17 +463,11 @@ func renderSimplifyScopeBundle(in simplifyScopeRenderInput) string {
 		lines = append(lines, renderLiveRepoContextLines(in.LiveRepoContext)...)
 	}
 
-	if in.SpecialistRouting != nil {
-		lines = append(lines, "", "## Recommended Specialist Bindings", "")
-		if in.Profile == "light" {
-			lines = append(lines, renderLightProfileSimplifyAdvisory(orchMode), "")
-		}
-		lines = append(lines, renderSpecialistBindingsLines(in.SpecialistRouting)...)
-		if len(in.SpecialistRouting.TailorRequiredDomains) > 0 {
-			lines = append(lines, "", "## Tailored Specialist Actions", "")
-			lines = append(lines, renderTailoredSpecialistActionsLines(in.SpecialistRouting)...)
-		}
+	var advisory []string
+	if in.Profile == "light" {
+		advisory = []string{renderLightProfileSimplifyAdvisory(orchMode), ""}
 	}
+	lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory)
 
 	if in.TestResult != nil {
 		lines = append(lines, "", "## Verification & Test Run", "")

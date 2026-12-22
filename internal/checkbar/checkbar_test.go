@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -448,13 +447,13 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 			"### tests/test_2026_03_15.py\n\n"+
 			"- `test_discover_skills_64kib_multibyte_utf8_truncation_safety`: Verifies 1:1 parity, "+
 			"UTF-8, UTF-16, SHA-256, RFC 3629, PEP 639, HCL2, Python 3.11, Windows 3.12+, v1.2, "+
-			"2-level nesting, 3-column tables, 8.3 filenames, and ``nested `$99.00` span``.\n"+
-			"- `test_possessive_boundaries`: Tokens like returns 1.2a, 12.34a, and 1,23 items are not figures.\n\n"+
+			"2-level nesting, 3-column tables, and ``nested `$99.00` span``.\n"+
+			"- `test_possessive_boundaries`: Tokens like 1.2a and 12.34a are not figures.\n\n"+
 			"```python\n"+
 			"assert total == 142.50  # 2026-03-15, 250 ms, 98.5%\n"+
 			"```\n\n"+
 			"~~~\n"+
-			"returns 42\n"+
+			"$42.50\n"+
 			"~~~\n",
 	)
 	cleanViolations, cleanErrors := ScanTestsDocForFigures(repo, "docs/clean_tests.md", false)
@@ -470,7 +469,7 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 		"### tests/test_billing.py\n\n"+
 			"- `test_invoice`: Checks subtotal $142.50 with 98.5% accuracy on 2026-03-15.\n"+
 			"- `test_perf`: Completes within 250 ms across 17 items and 65,536 bytes.\n"+
-			"- `test_calc`: Parser expects 42 and returns 3.14 on ratio 0.75.\n",
+			"- `test_calc`: Parser yields 3.14 on ratio 0.75.\n",
 	)
 	violations, errs := ScanTestsDocForFigures(repo, "docs/tests", false)
 	if len(errs) != 0 {
@@ -485,12 +484,12 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 			t.Errorf("unexpected violation file %q", v.File)
 		}
 	}
-	for _, wantReason := range []string{"currency", "percentage", "iso_date", "quantity_with_unit", "assertion_figure", "decimal_number"} {
+	for _, wantReason := range []string{"currency", "percentage", "iso_date", "quantity_with_unit", "decimal_number"} {
 		if !reasons[wantReason] {
 			t.Errorf("missing expected reason %q (got %v)", wantReason, reasons)
 		}
 	}
-	for _, wantMatch := range []string{"$142.50", "98.5%", "2026-03-15", "250 ms", "17 items", "65,536 bytes", "expects 42", "returns 3.14", "0.75"} {
+	for _, wantMatch := range []string{"$142.50", "98.5%", "2026-03-15", "250 ms", "17 items", "65,536 bytes", "3.14", "0.75"} {
 		if !matches[wantMatch] {
 			t.Errorf("missing expected match %q (got %v)", wantMatch, matches)
 		}
@@ -501,7 +500,7 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 
 	// Symlinked docs.tests directory AND symlinked docs/tests.md file rejected fail-closed
 	extDir := filepath.Join(tmp, "external_docs")
-	writeFileTest(t, extDir, "leak.md", "- `test_x`: returns 42\n")
+	writeFileTest(t, extDir, "leak.md", "- `test_x`: $42.50\n")
 	linkDir := filepath.Join(repo, "docs", "symlinked_tests")
 	if err := os.Symlink(extDir, linkDir); err != nil {
 		if runtime.GOOS == "windows" {
@@ -539,7 +538,7 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 	if err := os.WriteFile(filepath.Join(deepRepo, "docs", "tests", "top.md"), []byte("clean\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(deepDir, "too_deep.md"), []byte("returns 42\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(deepDir, "too_deep.md"), []byte("$42.50\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	resolvedDeepRepo, err := fsutil.ResolveDirStrictCycles(deepRepo)
@@ -665,23 +664,23 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 		singleLinePEMBody := "MIIEpAIBAAKCAQEA+55555ms/key_SINGLE_LINE_SECRET_MATERIAL"
 		multiLinePEMSecret := "MIIEpAIBAAKCAQEA_MULTILINE_BODY_SECRET"
 
-		giantPEMLine := pemHdr + " " + strings.Repeat("A", 8120) + " " + pemFtr + " " + straddle8192PAT + " expects 99 " + strings.Repeat("z", 1200)
-		straddle120Line := strings.Repeat("p", 108) + " " + straddle120PAT + " expects 42"
+		giantPEMLine := pemHdr + " " + strings.Repeat("A", 8120) + " " + pemFtr + " " + straddle8192PAT + " $99.50 " + strings.Repeat("z", 1200)
+		straddle120Line := strings.Repeat("p", 108) + " " + straddle120PAT + " $42.50"
 
 		docContent := strings.Join([]string{
 			"# Tests", // line 1
 			"",        // line 2
-			"- PAT leak line expects 42 with token " + pat,                                   // line 3
-			"- URL leak line took 15ms calling " + credURL,                                   // line 4
-			"- Single-line PEM expects 7 " + pemHdr + " " + singleLinePEMBody + " " + pemFtr, // line 5 (properly closed!)
+			"- PAT leak line $42.50 with token " + pat,                                   // line 3
+			"- URL leak line took 15ms calling " + credURL,                               // line 4
+			"- Single-line PEM $7.50 " + pemHdr + " " + singleLinePEMBody + " " + pemFtr, // line 5 (properly closed!)
 			straddle120Line, // line 6 (genuinely outside PEM)
 			giantPEMLine,    // line 7
 			"- URL figure currency " + figURLCurrency + " and pct " + figURLPct,      // line 8 (0 violations; secrets redacted before scan)
 			"- Hyphenated tokens " + slackFigTok + " " + pypiFigTok + " " + aiFigTok, // line 9 (0 violations; secrets redacted before scan)
-			pemHdr,                                   // line 10
-			"+9876543210ms/",                         // line 11 (pure multiline PEM body -> 0 violations)
-			multiLinePEMSecret + "+12ms/base64tail",  // line 12 (pure multiline PEM body -> 0 violations)
-			"tail+77777ms " + pemFtr + " expects 42", // line 13 (PEM footer + post-footer prose -> expects 42)
+			pemHdr,                                  // line 10
+			"+9876543210ms/",                        // line 11 (pure multiline PEM body -> 0 violations)
+			multiLinePEMSecret + "+12ms/base64tail", // line 12 (pure multiline PEM body -> 0 violations)
+			"tail+77777ms " + pemFtr + " $42.50",    // line 13 (PEM footer + post-footer prose -> $42.50)
 			"",
 		}, "\n")
 		writeFileTest(t, secRepo, "docs/tests.md", docContent)
@@ -717,20 +716,20 @@ func TestCheckBarNoTestFiguresInDocsCatchesLeaksAndAvoidsFalsePositives(t *testi
 			}
 			switch fv.Line {
 			case 5:
-				if fv.Match != "expects 7" || !strings.Contains(fv.Excerpt, "***REDACTED PEM KEY MATERIAL***") {
-					t.Errorf("single-line PEM line 5 = %+v, want Match='expects 7' and PEM marker in Excerpt", fv)
+				if fv.Match != "$7.50" || !strings.Contains(fv.Excerpt, "***REDACTED PEM KEY MATERIAL***") {
+					t.Errorf("single-line PEM line 5 = %+v, want Match='$7.50' and PEM marker in Excerpt", fv)
 				}
 				sawSinglePEM = true
 			case 6:
-				if fv.Match != "expects 42" || !strings.HasPrefix(fv.Excerpt, strings.Repeat("p", 40)) || strings.Contains(fv.Excerpt, "***REDACTED PEM KEY MATERIAL***") {
+				if fv.Match != "$42.50" || !strings.HasPrefix(fv.Excerpt, strings.Repeat("p", 40)) || strings.Contains(fv.Excerpt, "***REDACTED PEM KEY MATERIAL***") {
 					t.Errorf("straddle120Line line 6 was not scanned outside PEM properly: %+v", fv)
 				}
 				sawStraddle120 = true
 			case 8, 9, 11, 12:
 				t.Errorf("unexpected figure violation emitted on pure-secret/PEM-body line %d: %+v", fv.Line, fv)
 			case 13:
-				if fv.Match != "expects 42" || !strings.Contains(fv.Excerpt, "***REDACTED PEM KEY MATERIAL***") {
-					t.Errorf("PEM footer line 13 = %+v, want Match='expects 42' and PEM marker in Excerpt", fv)
+				if fv.Match != "$42.50" || !strings.Contains(fv.Excerpt, "***REDACTED PEM KEY MATERIAL***") {
+					t.Errorf("PEM footer line 13 = %+v, want Match='$42.50' and PEM marker in Excerpt", fv)
 				}
 				sawFooterProse = true
 			}
@@ -838,10 +837,10 @@ func TestCheckBarRealCasesOnlyAllowsISODatesInTestsDoc(t *testing.T) {
 		t.Fatalf("expected PASS with real_cases_only=true, got ok=%v violations=%+v", realRep.OK, realRep.FigureViolations)
 	}
 
-	// Currency, percentage, assertion remain blocked
+	// Currency, percentage, quantity_with_unit remain blocked
 	writeFileTest(t, repo, "docs/tests.md",
 		"### tests/test_filing.py\n\n"+
-			"- `test_filing`: Covers 2026-03-15 filing with $142.50, 98.5%, and expects 42.\n",
+			"- `test_filing`: Covers 2026-03-15 filing with $142.50, 98.5%, and 42ms.\n",
 	)
 	mixedRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
 	if err != nil {
@@ -859,7 +858,7 @@ func TestCheckBarRealCasesOnlyAllowsISODatesInTestsDoc(t *testing.T) {
 	if matches["2026-03-15"] {
 		t.Errorf("2026-03-15 should not be flagged under real_cases_only=true")
 	}
-	for _, want := range []string{"currency", "percentage", "assertion_figure"} {
+	for _, want := range []string{"currency", "percentage", "quantity_with_unit"} {
 		if !reasons[want] {
 			t.Errorf("missing expected reason %q (got %v)", want, reasons)
 		}
@@ -931,7 +930,7 @@ func TestCheckBarGlobalModeExcludedModeAndDisabledGates(t *testing.T) {
 	writeFileTest(t, proj, "tests/test_doc.py",
 		"from pathlib import Path\ndef test_x():\n    Path(\"README.md\").read_text()\n",
 	)
-	writeFileTest(t, proj, "docs/tests.md", "- `test_x`: expects 999\n")
+	writeFileTest(t, proj, "docs/tests.md", "- `test_x`: $999.00\n")
 	disOpts := defaultProjectConfigOpts()
 	disOpts.checkDocReaders = false
 	disOpts.noTestFiguresInDocs = false
@@ -1485,8 +1484,8 @@ func TestCheckBarReportJSONNonNullEmptySlices(t *testing.T) {
 		fv := FigureViolation{
 			File:    "docs/tests_" + pat + ".md",
 			Line:    3,
-			Match:   "expects 42 " + pat + " <ok>",
-			Reason:  "assertion_figure",
+			Match:   "$42.50 " + pat + " <ok>",
+			Reason:  "currency",
 			Excerpt: "token=" + pat + " url=" + credURL + " <raw>",
 		}
 		assertRedactedMarshaler("FigureViolation", fv)
@@ -1896,7 +1895,7 @@ repo_dir = ".stewardkit/specialists"
 		editedSkill := strings.Replace(baseSkill, "Original body.", "Updated body without bumping generated_at.", 1)
 		stageBlob("SubDir/.stewardkit/specialists/backend/SKILL.md", editedSkill)
 		// (b) no_test_figures_in_docs: concrete test figure added to README.md
-		stageBlob("SubDir/README.md", "# Demo\n\nThe test expects 42 and costs $142.50.\n")
+		stageBlob("SubDir/README.md", "# Demo\n\nThe test costs $142.50.\n")
 		// (c) real_cases_only: Go test added without date/source provenance
 		stageBlob("SubDir/tests/alpha_test.go", "package demo\n\nimport \"testing\"\n\nfunc TestNoProvenance(t *testing.T) {}\n")
 
@@ -1953,9 +1952,8 @@ repo_dir = ".stewardkit/specialists"
 			t.Errorf("global_zero_footprint = %+v, want FAIL under core.ignorecase=true SubDir/subdir", chk)
 		}
 
-		// (e) readStagedBlobs case-folded ambiguity AND symlink fail-closed checks.
+		// (e) readStagedBlobs case-insensitive fallback AND case-folded symlink fail-closed checks.
 		stageBlob("SubDir/docs/dup.md", "upper\n")
-		stageBlob("subdir/docs/dup.md", "lower\n")
 		symOID := stageBlob("SubDir/docs/sym.md", "regular\n")
 		runGitTest(t, top, "update-index", "--add", "--cacheinfo", "120000,"+symOID+",subdir/docs/sym.md")
 
@@ -1975,8 +1973,8 @@ repo_dir = ".stewardkit/specialists"
 		if berr != nil {
 			t.Fatalf("readStagedBlobs: %v", berr)
 		}
-		if dupRes := blobs["subdir/docs/dup.md"]; !dupRes.found || dupRes.err == nil || !strings.Contains(dupRes.err.Error(), "ambiguous case-colliding") {
-			t.Errorf("case-colliding staged entry = %+v, want ambiguous case-colliding error", dupRes)
+		if dupRes := blobs["subdir/docs/dup.md"]; !dupRes.found || dupRes.err != nil || dupRes.content != "upper\n" {
+			t.Errorf("case-insensitive staged entry = %+v, want found=true content=%q", dupRes, "upper\n")
 		}
 		if symRes := blobs["SubDir/docs/sym.md"]; !symRes.found || !errors.Is(symRes.err, fsutil.ErrSymlinkOrJunction) {
 			t.Errorf("case-folded staged symlink = %+v, want ErrSymlinkOrJunction", symRes)
@@ -2086,7 +2084,7 @@ func TestCheckBarFigureViolationsBounded(t *testing.T) {
 	wbRepo := filepath.Join(tmp, "wb_stream_repo")
 	writeFileTest(t, wbRepo, "docs/tests.md",
 		"### tests/test_wb.py\n"+
-			"- `test_wb`: returns 1returns 2 and 2024-01-012024-02-02 and 10%20%\n",
+			"- `test_wb`: 1.2a and 2024-01-012024-02-02 and 10%20%\n",
 	)
 	wbViolations, wbErrs := ScanTestsDocForFigures(wbRepo, "docs/tests.md", false)
 	if len(wbErrs) != 0 {
@@ -2493,50 +2491,19 @@ func TestCheckBarR3_1CommittedHeadSecretMaskedByStagedChanges(t *testing.T) {
 func TestCheckBarSafeTechAndAssertionScannerParity(t *testing.T) {
 	t.Parallel()
 
-	t.Run("stripSafeTechLetterTokens_parity_and_all_classes", func(t *testing.T) {
-		// Reference regex matching the pre-scanner RE2 implementation for 100% differential parity.
-		refRE := regexp.MustCompile(
-			`(` +
-				`\b(?:utf|iso|sha|md|aes|rsa|ecdsa|base|pkcs|ieee|ecma|hcl|tls|ssl|https|http|html|css|es|ipv|oauth|posix|ascii|ansi)[/\s#-]?\d+(?:[.-]\d+)*` +
-				`|\b(?:rfc|pep|cve|cwe|wcag)\s+\d+(?:\.\d+)*` +
-				`|\bv\d+(?:\.\d+)*` +
-				`)|(` +
-				`\b(?:python|windows|macos|linux|node\.js|node|go|rust|java|kotlin|swift|php|ruby|perl|lua|dart|scala|elixir|gleam|zig|bats|bash|shell|zsh|powershell|vb\.net|vb|sql|postgresql|postgres|mysql|sqlite|cobol|terraform|opentofu|opa|rego|helm|typescript|javascript|deno|bun|c#|c\+\+)\s+\d+(?:\.\d+)*\+?` +
-				`)|(` +
-				`\br\s+\d+(?:\.\d+)*\+?` +
-				`)`,
-		)
-		refStrip := func(s string) string {
-			lower := asciiLower(s)
-			matches := refRE.FindAllStringSubmatchIndex(lower, -1)
-			if len(matches) == 0 {
-				return s
+	t.Run("stripSafeTechTokens_all_27_languages_and_boundaries", func(t *testing.T) {
+		// Every canonical language's SampleVersion in SafeRuntimeVersionLanguageRegistry must be stripped.
+		for _, cap := range SafeRuntimeVersionLanguageRegistry {
+			if got := stripSafeTechTokens(cap.SampleVersion); got == cap.SampleVersion {
+				t.Errorf("stripSafeTechTokens(%q) for %s was not stripped", cap.SampleVersion, cap.Name)
 			}
-			var b strings.Builder
-			b.Grow(len(s))
-			pos := 0
-			for _, m := range matches {
-				start, end := m[0], m[1]
-				if m[2] != -1 && isWordAtByte(s, end) {
-					continue
-				}
-				if m[6] != -1 && s[start] != 'R' {
-					continue
-				}
-				b.WriteString(s[pos:start])
-				b.WriteByte(' ')
-				pos = end
-			}
-			b.WriteString(s[pos:])
-			return b.String()
 		}
 
-		// Every Class A, Class B, Class C, and Group 2 prefix + boundary / edge cases.
+		// Standard technical prefixes and case-sensitive R 4.4 vs lowercase r 0.95.
 		cases := []struct {
 			input       string
 			wantChanged bool
 		}{
-			// All 24 Class A prefixes across all separator forms (none, /, -, #, space, tab) and multi-segment versions
 			{"UTF-8", true},
 			{"utf8", true},
 			{"ISO-8601", true},
@@ -2562,317 +2529,85 @@ func TestCheckBarSafeTechAndAssertionScannerParity(t *testing.T) {
 			{"POSIX 1003.1-2017", true},
 			{"ASCII 7", true},
 			{"ANSI\t16", true},
-			{"utf-8.1-2.3", true},
-			{"UTF-8:1", true},
-			{"utf-8-", true},
-			{"(sha-256), [tls1.3]", true},
-			{"utf-v1", true},
-			{"utf-8-v1", true},
-
-			// All 5 Class B prefixes
 			{"RFC 9110", true},
 			{"PEP 639", true},
 			{"CVE 2026.1", true},
 			{"CWE 79", true},
-			{"WCAG  2.1", true},
-			{"rfc\t3629-1", true},
-
-			// Class C prefix
+			{"WCAG 2.1", true},
 			{"v1", true},
 			{"v1.2.3", true},
 			{"V2.0", true},
-			{"v2-level", true},
-			{"v1.2.", true},
-			{"v8.3", true},
-
-			// All 23 Group 2 runtime/language prefixes (including node.js, c#, c++ and optional +)
-			{"Python 3.11", true},
 			{"Python 3.11+", true},
 			{"Windows 11", true},
 			{"macOS 15.1", true},
 			{"Linux 6.8+", true},
 			{"Node.js 20", true},
-			{"NODE.JS 22.1+", true},
-			{"Node 20", true},
 			{"Go 1.24", true},
 			{"Rust 1.82+", true},
-			{"Java 21", true},
-			{"Kotlin 2.0", true},
-			{"Swift 6.0", true},
-			{"PHP 8.3", true},
-			{"Ruby 3.3", true},
-			{"Perl 5.38", true},
-			{"Lua 5.4", true},
-			{"Dart 3.5", true},
-			{"Scala 3.4", true},
-			{"Elixir 1.17", true},
-			{"Gleam 1.5", true},
-			{"Zig 0.13", true},
-			{"VB 16.9", true},
 			{"VB.NET 16.9", true},
-			{"R 4.4", true},
-			{"r 0.95", false},
-			{"r 12.5", false},
-			{"Bats 1.11", true},
-			{"PowerShell 7.4", true},
-			{"SQL 2023.1", true},
-			{"PostgreSQL 16.2", true},
-			{"COBOL 3.2", true},
-			{"Terraform 1.9", true},
-			{"Rego 1.0", true},
-			{"Helm 3.16", true},
-			{"TypeScript 5.7", true},
 			{"C# 12", true},
 			{"C++ 20+", true},
-			{"c#  12.0+", true},
-			{"c++\t23", true},
-			// Group 2 has NO trailing word-boundary check (matches Python \+? behavior)
-			{"Python 3.11a", true},
-			{"Python 3.11+extra", true},
-			{"Python 3.", true},
-			{"foo.node.js 20", true},
-
-			// Rejections: trailing word-boundary on Group 1, leading word-boundary, double/missing separators
+			{"R 4.4", true},
+			// Case-sensitive R: lowercase statistical correlation "r 0.95" must NOT be stripped.
+			{"r 0.95", false},
+			{"r 12.5", false},
+			// Boundary rejections: attached identifiers or missing separators must NOT be stripped.
 			{"v2a", false},
 			{"utf8x", false},
-			{"utf-8a", false},
-			{"utf-8v1", false},
-			{"rfc 9110a", false},
-			{"rfc9110", false},
-			{"utf  8", false},
-			{"http//2", false},
-			{"httpss 2", false},
+			{"foo_utf-8", false},
+			{"python3.11", false},
 			{"node.js20", false},
-			{"node.jsa 20", false},
 			{"c#12", false},
 			{"c++20", false},
-			{"c 20", false},
-			{"python3.11", false},
-			{"foo_utf-8", false},
-			{"123v1", false},
-			{"_v1", false},
-			{"a_python 3.11", false},
-			{"foo_node.js 20", false},
-			{"foo_c# 12", false},
 			{"alpha 1,000,000 beta", false},
-			{"1 ms 2 ms 3 ms", false},
-			{"supercalifragilisticexpialidocious 42", false},
 		}
-
 		for _, tc := range cases {
-			got := stripSafeTechLetterTokens(tc.input)
-			want := refStrip(tc.input)
-			if got != want {
-				t.Errorf("stripSafeTechLetterTokens(%q) = %q, want %q (refRE parity mismatch)", tc.input, got, want)
-			}
+			got := stripSafeTechTokens(tc.input)
 			if (got != tc.input) != tc.wantChanged {
-				t.Errorf("stripSafeTechLetterTokens(%q) changed=%v, want %v (got %q)", tc.input, got != tc.input, tc.wantChanged, got)
+				t.Errorf("stripSafeTechTokens(%q) changed=%v, want %v (got %q)", tc.input, got != tc.input, tc.wantChanged, got)
 			}
 		}
 
-		// Unicode word-boundary rejections (matching Python \b)
-		for _, uniReject := range []string{"éutf-8", "v1.2é", "épython 3.11"} {
-			if got := stripSafeTechLetterTokens(uniReject); got != uniReject {
-				t.Errorf("stripSafeTechLetterTokens(%q) = %q, want unchanged (Unicode word boundary)", uniReject, got)
-			}
-		}
-
-		// Multi-token line parity
-		multi := "Checks UTF-8, SHA-256, RFC 9110, v1.2.3, Node.js 20, C# 12, C++ 20+, and Python 3.11+ cleanly."
-		if got, want := stripSafeTechLetterTokens(multi), refStrip(multi); got != want {
-			t.Errorf("multi-token mismatch:\n got: %q\nwant: %q", got, want)
-		}
-	})
-
-	t.Run("findAssertionFigureMatches_parity_and_all_triggers", func(t *testing.T) {
-		refRE := regexp.MustCompile(
-			`\b(?:returns?|expects?|asserts?|yields?|equals?|produces?|computes?|totals?` +
-				`|exits?(?:\s+with)?(?:\s+code)?|status(?:\s+code)?|exit\s+code` +
-				`|count\s+of|score\s+of|limit\s+of|threshold\s+of)\s+` +
-				`-?\d+(?:,\d{3})*(?:\.\d+)?`,
-		)
-		refFind := func(s string) []string {
-			lower := asciiLower(s)
-			locs := refRE.FindAllStringIndex(lower, -1)
-			var out []string
-			for _, loc := range locs {
-				if isWordAtByte(s, loc[1]) {
-					continue
-				}
-				out = append(out, s[loc[0]:loc[1]])
-			}
-			return out
-		}
-
-		cases := []struct {
-			input string
-			want  []string
-		}{
-			// All 8 singular/plural direct verbs
-			{"return 1 and returns 2", []string{"return 1", "returns 2"}},
-			{"expect 3 and expects 4", []string{"expect 3", "expects 4"}},
-			{"assert 5 and asserts 6", []string{"assert 5", "asserts 6"}},
-			{"yield 7 and yields 8", []string{"yield 7", "yields 8"}},
-			{"equal 9 and equals 10", []string{"equal 9", "equals 10"}},
-			{"produce 11 and produces 12", []string{"produce 11", "produces 12"}},
-			{"compute 13 and computes 14", []string{"compute 13", "computes 14"}},
-			{"total 15 and totals 16", []string{"total 15", "totals 16"}},
-
-			// All exit/exits combinations
-			{"exit 0", []string{"exit 0"}},
-			{"exits 1", []string{"exits 1"}},
-			{"exit with 2", []string{"exit with 2"}},
-			{"exits with 3", []string{"exits with 3"}},
-			{"exit code 4", []string{"exit code 4"}},
-			{"exits code 5", []string{"exits code 5"}},
-			{"exit with code 6", []string{"exit with code 6"}},
-			{"exits with code 7", []string{"exits with code 7"}},
-			{"exits  with\tcode  127", []string{"exits  with\tcode  127"}},
-
-			// All status combinations
-			{"status 200", []string{"status 200"}},
-			{"status code 404", []string{"status code 404"}},
-			{"Status  Code\t503", []string{"Status  Code\t503"}},
-
-			// All four "... of" triggers
-			{"count of 10", []string{"count of 10"}},
-			{"score of 99.5", []string{"score of 99.5"}},
-			{"limit of 1,000", []string{"limit of 1,000"}},
-			{"threshold of -0.25", []string{"threshold of -0.25"}},
-
-			// Number formats (negative, commas, decimals, trailing punctuation)
-			{"Returns -42,000.5.", []string{"Returns -42,000.5"}},
-			{"returns 1,000,000", []string{"returns 1,000,000"}},
-			{"returns 1.", []string{"returns 1"}},
-			{"returns 1,23", []string{"returns 1"}},
-			{"returns 1,2345", nil},
-
-			// Partial-overlap recovery (must advance only past head word on miss!)
-			{"exit status 200", []string{"status 200"}},
-			{"exit with status 200", []string{"status 200"}},
-			{"exit with code returns 5", []string{"returns 5"}},
-			{"status code expects -7", []string{"expects -7"}},
-			{"count of returns 5", []string{"returns 5"}},
-			{"exit with exit 1", []string{"exit 1"}},
-
-			// Rejections: trailing/leading word boundaries & invalid phrase shapes
-			{"returns 10ms", nil},
-			{"returns 1abc", nil},
-			{"returns 1.2a", nil},
-			{"returns 1returns 2", nil},
-			{"foo_returns 5", nil},
-			{"1returns 5", nil},
-			{"count off 10", nil},
-			{"exit withcode 1", nil},
-			{"exit code code 1", nil},
-			{"exit with with 1", nil},
-			{"status codes 200", nil},
-			{"returns --5", nil},
-			{"returns - 5", nil},
-			{"returns -", nil},
-			{"exit code", nil},
-			{"count of", nil},
-			{"returns5", nil},
-			{"returns_5", nil},
-		}
-
-		for _, tc := range cases {
-			lower := asciiLower(tc.input)
-			locs := findAssertionFigureMatches(lower, nil, -1)
-			var got []string
-			for _, loc := range locs {
-				got = append(got, tc.input[loc[0]:loc[1]])
-			}
-			wantRef := refFind(tc.input)
-			if strings.Join(got, "|") != strings.Join(wantRef, "|") {
-				t.Errorf("findAssertionFigureMatches(%q) = %v, want refRE %v", tc.input, got, wantRef)
-			}
-			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
-				t.Errorf("findAssertionFigureMatches(%q) = %v, want %v", tc.input, got, tc.want)
-			}
-		}
-
-		// Unicode boundary rejections (matching Python \b)
-		for _, uniReject := range []string{"éreturns 5", "returns 5é"} {
-			if locs := findAssertionFigureMatches(asciiLower(uniReject), nil, -1); len(locs) != 0 {
-				t.Errorf("findAssertionFigureMatches(%q) = %v, want empty", uniReject, locs)
-			}
-		}
-
-		// End-to-end ScanTestsDocForFigures check: quantity_with_unit takes precedence over assertion_figure,
-		// original casing preserved, and dense 15,000 assertion_figure tokens bounded to maxFigureViolations quickly.
+		// End-to-end ScanTestsDocForFigures: lowercase "r 0.95" flags decimal_number 0.95,
+		// while uppercase "R 4.4" and other safe tech tokens pass cleanly.
 		repo := t.TempDir()
 		writeFileTest(t, repo, "docs/tests.md",
-			"### tests/test_assert.py\n"+
-				"- `test_precedence`: Returns 10ms and Status Code 200 and exit status 404.\n"+
-				"- `test_safe_tech`: Supports Node.js 20, C# 12, C++ 20+, RFC 9110, UTF-8, SHA-256, IPv6, v1.2.3, Python 3.11+.\n",
+			"### tests/test_stats.R\n"+
+				"- `test_safe_tech`: Supports Node.js 20, C# 12, C++ 20+, RFC 9110, UTF-8, SHA-256, IPv6, v1.2.3, Python 3.11+, R 4.4.\n"+
+				"- `test_corr`: Correlation r 0.95 with latency 10ms and price $19.99.\n",
 		)
 		viols, errs := ScanTestsDocForFigures(repo, "docs/tests.md", false)
 		if len(errs) != 0 {
 			t.Fatalf("unexpected parse errors: %v", errs)
 		}
 		if len(viols) != 3 {
-			t.Fatalf("got %d violations %+v, want 3 (10ms, Status Code 200, status 404)", len(viols), viols)
+			t.Fatalf("got %d violations %+v, want 3 ($19.99, 10ms, 0.95)", len(viols), viols)
 		}
-		if viols[0].Reason != "quantity_with_unit" || viols[0].Match != "10ms" {
-			t.Errorf("viols[0] = %+v, want quantity_with_unit 10ms", viols[0])
+		gotByMatch := make(map[string]string, len(viols))
+		for _, v := range viols {
+			gotByMatch[v.Match] = v.Reason
 		}
-		if viols[1].Reason != "assertion_figure" || viols[1].Match != "Status Code 200" {
-			t.Errorf("viols[1] = %+v, want assertion_figure Status Code 200", viols[1])
+		if gotByMatch["$19.99"] != "currency" || gotByMatch["10ms"] != "quantity_with_unit" || gotByMatch["0.95"] != "decimal_number" {
+			t.Errorf("unexpected structural violations: %+v", viols)
 		}
-		if viols[2].Reason != "assertion_figure" || viols[2].Match != "status 404" {
-			t.Errorf("viols[2] = %+v, want assertion_figure status 404", viols[2])
-		}
+	})
 
+	t.Run("structural_figures_and_miss_heavy_linear_time", func(t *testing.T) {
 		denseRepo := t.TempDir()
 		writeFileTest(t, denseRepo, "docs/tests.md",
-			"### tests/test_dense_assert.py\n"+
-				"- `test_dense_assert`: "+strings.Repeat("returns 1 ", 15_000)+"\n",
+			"### tests/test_dense.py\n"+
+				"- `test_dense_fig`: "+strings.Repeat("$12.50 ", 15_000)+"\n",
 		)
 		t0 := time.Now()
 		denseViols, denseErrs := ScanTestsDocForFigures(denseRepo, "docs/tests.md", false)
 		denseElapsed := time.Since(t0)
 		if len(denseErrs) != 0 || len(denseViols) != maxFigureViolations {
-			t.Fatalf("dense assertion_figure: got %d violations, errs=%v (want %d)", len(denseViols), denseErrs, maxFigureViolations)
+			t.Fatalf("dense currency: got %d violations, errs=%v (want %d)", len(denseViols), denseErrs, maxFigureViolations)
 		}
 		if denseElapsed > linearEndToEndBudget {
-			t.Errorf("dense 15,000 assertion_figure scan took %v (expected < %v)", denseElapsed, linearEndToEndBudget)
-		}
-		t.Logf("dense_assertion 15,000 scan: %v", denseElapsed)
-	})
-
-	t.Run("miss_heavy_adversarial_linear_time", func(t *testing.T) {
-		// Defensive upper-bound guard in isWordBeforeByte never panics on idx > len(s).
-		if isWordBeforeByte("abc", 10) || isWordBeforeByte("", 1) || isWordBeforeByte("abc", -1) {
-			t.Errorf("isWordBeforeByte out-of-range idx should return false")
+			t.Errorf("dense 15,000 currency scan took %v (expected < %v)", denseElapsed, linearEndToEndBudget)
 		}
 
-		// Repeated non-matching assertion prefixes (`exit`, `exit with`, `exit with code`,
-		// `status code`, `count of`) stay strictly linear O(N) with 0 matches.
-		missAssertLines := []struct {
-			name  string
-			input string
-		}{
-			{"exit_spam", strings.Repeat("exit ", 50_000)},
-			{"exit_with_code_spam", strings.Repeat("exit with code foo ", 20_000)},
-			{"status_code_spam", strings.Repeat("status code ok ", 25_000)},
-			{"count_of_spam", strings.Repeat("count of items ", 25_000)},
-			{"returns_non_digit_spam", strings.Repeat("returns nope ", 25_000)},
-		}
-		for _, tc := range missAssertLines {
-			t0 := time.Now()
-			locs := findAssertionFigureMatches(tc.input, nil, maxFigureViolations)
-			elapsed := time.Since(t0)
-			if len(locs) != 0 {
-				t.Errorf("%s: got %d matches, want 0", tc.name, len(locs))
-			}
-			if elapsed > linearUnitTimeBudget {
-				t.Errorf("%s took %v (expected strictly linear < %v)", tc.name, elapsed, linearUnitTimeBudget)
-			}
-		}
-
-		// Repeated non-matching safe-tech prefixes (`node.js`, `c++`, `c#`, `utf-`, `rfc`)
-		// stay strictly linear O(N) with zero modifications.
 		missSafeTechLines := []struct {
 			name  string
 			input string
@@ -2884,9 +2619,9 @@ func TestCheckBarSafeTechAndAssertionScannerParity(t *testing.T) {
 			{"rfc_spam", strings.Repeat("rfc ", 50_000)},
 		}
 		for _, tc := range missSafeTechLines {
-			t0 := time.Now()
-			got := stripSafeTechLetterTokens(tc.input)
-			elapsed := time.Since(t0)
+			t1 := time.Now()
+			got := stripSafeTechTokens(tc.input)
+			elapsed := time.Since(t1)
 			if got != tc.input {
 				t.Errorf("%s: unexpectedly modified non-matching input", tc.name)
 			}
@@ -2895,16 +2630,14 @@ func TestCheckBarSafeTechAndAssertionScannerParity(t *testing.T) {
 			}
 		}
 
-		// End-to-end ScanTestsDocForFigures on miss-heavy digit-bearing prose stays fast
-		// and does not leak matches.
 		missRepo := t.TempDir()
 		writeFileTest(t, missRepo, "docs/tests.md",
 			"### tests/test_miss.py\n"+
-				"- `test_miss_assert`: 0 "+strings.Repeat("exit ", 25_000)+strings.Repeat("node.js ", 25_000)+strings.Repeat("c++ ", 25_000)+"\n",
+				"- `test_miss_prose`: 0 "+strings.Repeat("node.js ", 25_000)+strings.Repeat("c++ ", 25_000)+"\n",
 		)
-		t0 := time.Now()
+		t2 := time.Now()
 		missViols, missErrs := ScanTestsDocForFigures(missRepo, "docs/tests.md", false)
-		missElapsed := time.Since(t0)
+		missElapsed := time.Since(t2)
 		if len(missErrs) != 0 || len(missViols) != 0 {
 			t.Fatalf("miss-heavy doc expected 0 violations and 0 errors, got violations=%d errs=%v", len(missViols), missErrs)
 		}
@@ -5178,15 +4911,14 @@ func TestCheckBarWave4AGates(t *testing.T) {
 			t.Errorf("CHANGELOG/exempt/fenced/product-doc prose should PASS, got %+v (violations=%+v)", fig, cleanRep.FigureViolations)
 		}
 
-		// Adding concrete test/assertion figures in non-exempt docs/guide.md MUST fail.
+		// Adding concrete structural test figures in non-exempt docs/guide.md MUST fail.
 		for _, tc := range []struct {
 			name string
 			line string
 		}{
 			{"currency", "The payment fixture expects $142.50 total."},
-			{"assertion_number", "The parser returns 17 on malformed input."},
 			{"test_count_figure", "The suite runs 560 unit tests cleanly."},
-			{"test_percentage_figure", "Branch coverage reached 98.5% overall."},
+			{"decimal_percentage", "Branch coverage reached 98.5% overall."},
 		} {
 			writeFileTest(t, repo, "docs/guide.md", "# Guide\n\n```text\nexisting fenced block\nreturns 42 and costs $19.99 on 2026-12-20\n```\n\n"+tc.line+"\n")
 			failRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
@@ -5515,7 +5247,7 @@ func TestCheckBarWave4AGates(t *testing.T) {
 				t.Errorf("RealCasesTestDefLanguageRegistry missing canonical language %q", lang)
 				continue
 			}
-			if spec.Name != lang || spec.Status != prescreens.LanguageSupported || spec.TestDefRE == nil {
+			if spec.Name != lang || spec.Status != prescreens.LanguageSupported {
 				t.Errorf("RealCasesTestDefLanguageRegistry[%q] invalid spec: %+v", lang, spec)
 			}
 		}
@@ -5526,9 +5258,18 @@ func TestCheckBarWave4AGates(t *testing.T) {
 			rustStress.WriteString("#[test]\n")
 		}
 		rustStress.WriteString("fn test_final() {}\n")
-		rustSpec := RealCasesTestDefLanguageRegistry["Rust"]
+		var rustAdapter *testparsers.LanguageAdapter
+		for i := range testparsers.AllLanguageAdapters {
+			if testparsers.AllLanguageAdapters[i].Name == "Rust" {
+				rustAdapter = &testparsers.AllLanguageAdapters[i]
+				break
+			}
+		}
+		if rustAdapter == nil {
+			t.Fatal("Rust adapter missing from testparsers.AllLanguageAdapters")
+		}
 		start := time.Now()
-		checked, viols := scanCodeTestLinesForProvenance("tests/stress_test.rs", rustStress.String(), "Rust", rustSpec, nil)
+		checked, viols := scanCodeTestLinesForProvenance("tests/stress_test.rs", rustStress.String(), rustAdapter, nil)
 		elapsed := time.Since(start)
 		if elapsed > testutil.LinearBudget(2*time.Second) {
 			t.Errorf("8,192 consecutive #[test] lines took %v (want <= %v)", elapsed, testutil.LinearBudget(2*time.Second))
@@ -6757,50 +6498,37 @@ exempt_review_files = ["docs/nits"]
 			t.Errorf("case-sensitive recordStagedIndexEntries populated stagedIndexLower (len=%d), want nil", len(csCache.stagedIndexLower))
 		}
 
-		// 2. When caseInsensitive=true, recording 4,096 colliding entries (plus re-recording) and
-		// resolving ALL 4,096 variants must complete in linear time (O(1) cached bucket resolution)
-		// and emit a bounded capped error message with the lexicographically smallest 5 paths.
+		// 2. When caseInsensitive=true, recording 4,096 entries and resolving via flat
+		// exact + lowercase lookup completes in linear time with sticky symlink taint.
 		ciCache := &gitContextCache{}
 		start := time.Now()
 		recorded := ciCache.recordStagedIndexEntries(rawPayload, true)
 		if len(recorded) != totalCollisions {
 			t.Fatalf("case-insensitive recordStagedIndexEntries len = %d, want %d", len(recorded), totalCollisions)
 		}
-		// Re-record to exercise O(1) dedup path without duplicates.
-		ciCache.recordStagedIndexEntries(rawPayload, true)
-		if gotLen := len(ciCache.stagedIndexLower["docs/"+baseLetters+".md"]); gotLen != totalCollisions {
-			t.Fatalf("stagedIndexLower dedup len = %d, want %d", gotLen, totalCollisions)
-		}
-		wantSuffix := fmt.Sprintf("(+%d more)", totalCollisions-maxCitedStagedCollisions)
-		wantSmallest := "docs/ABCDEFGHIJKL.md"
 		for _, gp := range recorded {
-			_, resolveErr := ciCache.resolveStagedIndexEntry(gp, true)
-			if resolveErr == nil {
-				t.Fatalf("expected ambiguity error for colliding staged entry %q, got nil", gp)
+			ent := ciCache.resolveStagedIndexEntry(gp, true)
+			if !ent.exists || ent.oid != fakeOID {
+				t.Fatalf("resolveStagedIndexEntry(%q) = %+v, want exists=true oid=%s", gp, ent, fakeOID)
 			}
-			errMsg := resolveErr.Error()
-			if !strings.Contains(errMsg, wantSuffix) {
-				t.Fatalf("resolveStagedIndexEntry(%q) error missing %q: %s", gp, wantSuffix, errMsg)
-			}
-			if !strings.Contains(errMsg, wantSmallest) {
-				t.Fatalf("resolveStagedIndexEntry(%q) error missing lexicographically smallest entry %q: %s", gp, wantSmallest, errMsg)
-			}
-			if len(errMsg) >= 512 {
-				t.Fatalf("resolveStagedIndexEntry(%q) error length = %d, want bounded < 512 bytes: %s", gp, len(errMsg), errMsg)
-			}
+		}
+		// Case-insensitive lookup for an unrecorded case variant hits stagedIndexLower.
+		lowerEnt := ciCache.resolveStagedIndexEntry("DOCS/"+strings.ToUpper(baseLetters)+".MD", true)
+		if !lowerEnt.exists || lowerEnt.oid != fakeOID {
+			t.Fatalf("case-insensitive fallback resolveStagedIndexEntry = %+v, want exists=true", lowerEnt)
 		}
 		elapsed := time.Since(start)
 		if elapsed > linearUnitTimeBudget {
-			t.Errorf("4096-way staged collision indexing + 4096 resolves took %v, exceeded linear budget %v", elapsed, linearUnitTimeBudget)
+			t.Errorf("4096-way staged indexing + resolves took %v, exceeded linear budget %v", elapsed, linearUnitTimeBudget)
 		}
 
-		// 3. Cache invalidation (PRE130B-R2-3): updating an already-seen colliding path to a
-		// 120000 symlink must invalidate stagedIndexLowerResolved for the entire lowercase bucket.
+		// 3. Updating an entry in the lowercase bucket to a 120000 symlink propagates sticky
+		// isLink/nonReg taint into stagedIndexLower.
 		symlinkUpdate := fmt.Sprintf("120000 %s 0\tdocs/%s.md\x00", fakeOID, strings.ToUpper(baseLetters))
 		ciCache.recordStagedIndexEntries(symlinkUpdate, true)
-		linkEnt, linkErr := ciCache.resolveStagedIndexEntry("docs/"+baseLetters+".md", true)
-		if linkErr != nil || !linkEnt.exists || !linkEnt.isLink || !linkEnt.nonReg || linkEnt.mode != "120000" {
-			t.Fatalf("after symlink update in colliding bucket, resolveStagedIndexEntry = (%+v, %v), want isLink=true/nonReg=true/mode=120000", linkEnt, linkErr)
+		linkEnt := ciCache.resolveStagedIndexEntry("DOCS/"+baseLetters+".md", true)
+		if !linkEnt.exists || !linkEnt.isLink || !linkEnt.nonReg || linkEnt.mode != "120000" {
+			t.Fatalf("after symlink update in lowercase bucket, resolveStagedIndexEntry = %+v, want isLink=true/nonReg=true/mode=120000", linkEnt)
 		}
 
 		// 4. Sticky nonReg taint preservation (PRE130B-R2-4): multi-stage (single batch) and

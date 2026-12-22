@@ -244,6 +244,10 @@ func TestUniversalLanguageParityContract(t *testing.T) {
 		assertExactOrder(t, "checkbar.SafeRuntimeVersionLanguageRegistry", verNames, canonLangs)
 
 		// checkbar.RealCasesTestDefLanguageRegistry (27) — GATE-14 C2 parity lock.
+		adapterByName := make(map[string]testparsers.LanguageAdapter, len(testparsers.AllLanguageAdapters))
+		for _, a := range testparsers.AllLanguageAdapters {
+			adapterByName[a.Name] = a
+		}
 		canonSet := make(map[string]bool, len(canonLangs))
 		for _, lang := range canonLangs {
 			canonSet[lang] = true
@@ -257,9 +261,9 @@ func TestUniversalLanguageParityContract(t *testing.T) {
 			}
 			switch spec.Status {
 			case prescreens.LanguageSupported:
-				hasTestPattern := spec.TestDefRE != nil || (spec.TestAttrRE != nil && spec.AttrTestDefRE != nil)
-				if !hasTestPattern {
-					t.Errorf("checkbar.RealCasesTestDefLanguageRegistry[%q] supported without compiled test-definition pattern", lang)
+				adapter, hasAdapter := adapterByName[lang]
+				if !hasAdapter || adapter.DiscoverSource == nil {
+					t.Errorf("checkbar.RealCasesTestDefLanguageRegistry[%q] supported without canonical testparsers.LanguageAdapter.DiscoverSource", lang)
 				}
 			case prescreens.LanguageNotApplicable:
 				if strings.TrimSpace(spec.Rationale) == "" {

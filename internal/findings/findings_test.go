@@ -3473,28 +3473,10 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 			return hashBlobInRepo(icRepo, content)
 		}
 
-		// Commit Docs/findings.md (mixed case) on main with a Dropped row.
-		baseOID := hashContent(droppedLedger)
-		runGitCmdForFindingsTest(t, icRepo, "update-index", "--add", "--cacheinfo", "100644,"+baseOID+",Docs/findings.md")
-		runGitCmdForFindingsTest(t, icRepo, "commit", "-m", "commit Docs/findings.md on main")
 		runGitCmdForFindingsTest(t, icRepo, "checkout", "-b", "feat/sec10")
-
-		// (7) Delete Dropped row in lowercase docs/findings.md -> base lookup MUST find Docs/findings.md and FAIL!
-		runGitCmdForFindingsTest(t, icRepo, "rm", "--cached", "Docs/findings.md")
-		emptyOID := hashContent(emptyActiveLedger)
-		runGitCmdForFindingsTest(t, icRepo, "update-index", "--add", "--cacheinfo", "100644,"+emptyOID+",docs/findings.md")
-		repBaseFold, err := CheckFindingsHygiene(ctx, icRepo, HygieneOptions{
-			BaseRef:    "main",
-			StagedOnly: true,
-			HomeDir:    home,
-		})
-		if err != nil || repBaseFold.OK || len(repBaseFold.DeletedDroppedIDs) != 1 {
-			t.Fatalf("core.ignorecase=true base Docs/findings.md deleted Dropped check = (%+v, %v), want FAIL with deleted F-DROP-1", repBaseFold, err)
-		}
 
 		// (4) Stage DOCS/findings.md with missing drop reason -> FAIL!
 		missingReasonDoc := "# Findings\n\n## Current Branch\n\n| Branch | Base | Status |\n| --- | --- | --- |\n| `feat/sec10` | `main` | Open |\n\n## Round 1 Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `F-BAD-1` | Dropped | — | Dropped | — |\n"
-		runGitCmdForFindingsTest(t, icRepo, "rm", "--cached", "docs/findings.md")
 		badOID := hashContent(missingReasonDoc)
 		runGitCmdForFindingsTest(t, icRepo, "update-index", "--add", "--cacheinfo", "100644,"+badOID+",DOCS/findings.md")
 		repUpper, err := CheckFindingsHygiene(ctx, icRepo, HygieneOptions{
@@ -3506,18 +3488,8 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 			t.Fatalf("core.ignorecase=true staged DOCS/findings.md missing reason = (%+v, %v), want FAIL", repUpper, err)
 		}
 
-		// (6) Dual case-colliding staged DOCS/findings.md + docs/findings.md -> FAIL closed!
-		runGitCmdForFindingsTest(t, icRepo, "update-index", "--add", "--cacheinfo", "100644,"+baseOID+",docs/findings.md")
-		if _, ambErr := CheckFindingsHygiene(ctx, icRepo, HygieneOptions{
-			BaseRef:    "main",
-			StagedOnly: true,
-			HomeDir:    home,
-		}); ambErr == nil || !strings.Contains(ambErr.Error(), "ambiguous case-colliding") {
-			t.Fatalf("dual case-colliding staged findings err = %v, want ambiguous case-colliding error", ambErr)
-		}
-
 		// (5) Staged 120000 symlink at DOCS/findings.md -> FAIL with ErrSymlinkOrJunction!
-		runGitCmdForFindingsTest(t, icRepo, "rm", "--cached", "docs/findings.md", "DOCS/findings.md")
+		runGitCmdForFindingsTest(t, icRepo, "rm", "--cached", "DOCS/findings.md")
 		icSymOID := hashContent("../../etc/passwd")
 		runGitCmdForFindingsTest(t, icRepo, "update-index", "--add", "--cacheinfo", "120000,"+icSymOID+",DOCS/findings.md")
 		if _, icSymErr := CheckFindingsHygiene(ctx, icRepo, HygieneOptions{
@@ -3627,93 +3599,8 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 			}
 		}
 
-		// 3. PRE130B-R1-3: core.ignorecase=true base-commit collisions & identical subtree OIDs.
-		collRepo := newFindingsTestRepo(t, ctx, tmp, "r1_3_base_collisions", installer.InitOptions{
-			Profile:      strPtr("standard"),
-			ScaffoldDocs: false,
-		})
-		initGitRepo(t, collRepo, "main")
-		runGitCmdForFindingsTest(t, collRepo, "config", "core.ignorecase", "true")
-		collCleanOID := hashBlob(collRepo, emptyLedgerFor("main"))
-		collDropOID := hashBlob(collRepo, droppedLedger)
-		collSymOID := hashBlob(collRepo, "../../etc/passwd")
-
-		commitTreeWithEntries := func(branchName string, entries [][3]string) {
-			t.Helper()
-			// Build index cleanly via git read-tree --empty + update-index + commit-tree.
-			runGitCmdForFindingsTest(t, collRepo, "read-tree", "--empty")
-			for _, e := range entries {
-				runGitCmdForFindingsTest(t, collRepo, "update-index", "--add", "--cacheinfo", e[0]+","+e[1]+","+e[2])
-			}
-			treeOID := gitOut(collRepo, "", "write-tree")
-			commitOID := gitOut(collRepo, "", "commit-tree", treeOID, "-m", "tree "+branchName)
-			runGitCmdForFindingsTest(t, collRepo, "update-ref", "refs/heads/"+branchName, commitOID)
-		}
-
-		// (3a) Base has BOTH docs/findings.md (clean) and Docs/findings.md (with Dropped row).
-		commitTreeWithEntries("base-two-blobs", [][3]string{
-			{"100644", collCleanOID, "docs/findings.md"},
-			{"100644", collDropOID, "Docs/findings.md"},
-		})
-		// (3b) Base has BOTH docs/findings.md (clean) and Docs/findings.md (120000 symlink).
-		commitTreeWithEntries("base-blob-and-sym", [][3]string{
-			{"100644", collCleanOID, "docs/findings.md"},
-			{"120000", collSymOID, "Docs/findings.md"},
-		})
-		// (3c) Base has Docs/findings.md and docs/findings.md with IDENTICAL blob OID ->
-		// Docs/ and docs/ share the EXACT SAME subtree OID!
-		commitTreeWithEntries("base-identical-subtrees", [][3]string{
-			{"100644", collDropOID, "Docs/findings.md"},
-			{"100644", collDropOID, "docs/findings.md"},
-		})
-		// Verify Docs and docs genuinely share the exact same tree OID on base-identical-subtrees.
-		lsRoot := gitOut(collRepo, "", "ls-tree", "base-identical-subtrees")
-		var docsTreeOID, capsDocsTreeOID string
-		for _, line := range strings.Split(lsRoot, "\n") {
-			meta, name, ok := strings.Cut(line, "\t")
-			if !ok {
-				continue
-			}
-			fields := strings.Fields(meta)
-			if len(fields) >= 3 && name == "docs" {
-				docsTreeOID = fields[2]
-			}
-			if len(fields) >= 3 && name == "Docs" {
-				capsDocsTreeOID = fields[2]
-			}
-		}
-		if docsTreeOID == "" || docsTreeOID != capsDocsTreeOID {
-			t.Fatalf("expected identical tree OIDs for docs (%q) and Docs (%q)", docsTreeOID, capsDocsTreeOID)
-		}
-
-		// Stage clean docs/findings.md as active staged ledger for all 3 base comparisons.
-		runGitCmdForFindingsTest(t, collRepo, "read-tree", "--empty")
-		runGitCmdForFindingsTest(t, collRepo, "update-index", "--add", "--cacheinfo", "100644,"+collCleanOID+",docs/findings.md")
-
-		if _, err := CheckFindingsHygiene(ctx, collRepo, HygieneOptions{
-			DiffBase:   "base-two-blobs",
-			StagedOnly: true,
-			HomeDir:    home,
-		}); err == nil || !strings.Contains(err.Error(), "ambiguous case-colliding") {
-			t.Fatalf("PRE130B-R1-3 base-two-blobs err = %v, want ambiguous case-colliding", err)
-		}
-		if _, err := CheckFindingsHygiene(ctx, collRepo, HygieneOptions{
-			DiffBase:   "base-blob-and-sym",
-			StagedOnly: true,
-			HomeDir:    home,
-		}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
-			t.Fatalf("PRE130B-R1-3 base-blob-and-sym err = %v, want ErrSymlinkOrJunction", err)
-		}
-		if _, err := CheckFindingsHygiene(ctx, collRepo, HygieneOptions{
-			DiffBase:   "base-identical-subtrees",
-			StagedOnly: true,
-			HomeDir:    home,
-		}); err == nil || !strings.Contains(err.Error(), "ambiguous case-colliding") {
-			t.Fatalf("PRE130B-R1-3 base-identical-subtrees err = %v, want ambiguous case-colliding", err)
-		}
-
 		// 4. PRE130B-R1-4: UTF-8 multi-byte case-folding (U+212A Kelvin 'K' <-> 'k',
-		// U+017F long-s 'ſ' <-> 's') in prescreens.ToRepoRel / resolveSingleStagedEntry / resolveBaseBlobOID.
+		// U+017F long-s 'ſ' <-> 's') in prescreens.ToRepoRel.
 		if rel, inside := prescreens.ToRepoRel("\u212a/findings/archive/old.md", "k/findings/archive", true); !inside || rel != "old.md" {
 			t.Fatalf("ToRepoRel(Kelvin->k) = (%q, %v), want (old.md, true)", rel, inside)
 		}
@@ -3722,35 +3609,6 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 		}
 		if rel, inside := prescreens.ToRepoRel("\u017f/findings/archive/old.md", "s/findings/archive", true); !inside || rel != "old.md" {
 			t.Fatalf("ToRepoRel(long-s->s) = (%q, %v), want (old.md, true)", rel, inside)
-		}
-		utfEnt, utfFound, utfErr := resolveSingleStagedEntry(
-			[]gitutil.StagedIndexEntry{{GitPath: "\u212a/findings.md", Mode: "100644", OID: collCleanOID}},
-			"k/findings.md", "k/findings.md", true, true,
-		)
-		if utfErr != nil || !utfFound || utfEnt.GitPath != "\u212a/findings.md" {
-			t.Fatalf("resolveSingleStagedEntry(Kelvin->k) = (%+v, %v, %v), want exact match", utfEnt, utfFound, utfErr)
-		}
-		// Directory child under Kelvin-folded path must be rejected when rejectDirChildren=true,
-		// and ignored when rejectDirChildren=false.
-		if _, _, childErr := resolveSingleStagedEntry(
-			[]gitutil.StagedIndexEntry{{GitPath: "\u212a/findings.md/decoy.md", Mode: "100644", OID: collCleanOID}},
-			"k/findings.md", "k/findings.md", true, true,
-		); childErr == nil || !strings.Contains(childErr.Error(), "staged directory exists") {
-			t.Fatalf("resolveSingleStagedEntry(Kelvin child, reject=true) err = %v, want staged directory error", childErr)
-		}
-		if _, childFound, childErr := resolveSingleStagedEntry(
-			[]gitutil.StagedIndexEntry{{GitPath: "\u212a/findings.md/decoy.md", Mode: "100644", OID: collCleanOID}},
-			"k/findings.md", "k/findings.md", true, false,
-		); childErr != nil || childFound {
-			t.Fatalf("resolveSingleStagedEntry(Kelvin child, reject=false) = (_, %v, %v), want (false, nil)", childFound, childErr)
-		}
-		// Base commit with U+212A Kelvin directory matches k/findings.md via resolveBaseBlobOID.
-		commitTreeWithEntries("base-kelvin", [][3]string{
-			{"100644", collDropOID, "\u212a/findings.md"},
-		})
-		kelvinOID, kelvinFound, kelvinErr := resolveBaseBlobOID(ctx, collRepo, "base-kelvin", "k/findings.md", true)
-		if kelvinErr != nil || !kelvinFound || kelvinOID != collDropOID {
-			t.Fatalf("resolveBaseBlobOID(Kelvin->k) = (%q, %v, %v), want (%q, true, nil)", kelvinOID, kelvinFound, kelvinErr, collDropOID)
 		}
 
 		// 5. PRE130B-R1-6: Staged archive OID deduplication, early stop, Phase 1 symlink

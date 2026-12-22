@@ -39,30 +39,21 @@ import (
 )
 
 const (
-	maxAutoSymbols             = 20
-	maxGrepLinesPerQuery       = 25
-	maxGrepLineChars           = 512
-	maxGrepRawLineBytes        = 4096
-	grepQueryTimeout           = 15 * time.Second
-	maxInteractionRefBytes     = 32_768
-	maxTestOutputBytes         = 16_384
-	maxSymbolLineLen           = 512
-	defaultTestTimeoutSec      = 300
-	defaultBaselineMaxByte     = 100_000
-	maxPEMCarry                = 63
-	syntheticPEMHeader         = "-----BEGIN " + "PRIVATE KEY-----\n"
-	syntheticPEMRedactedPrefix = "-----BEGIN " + "PRIVATE KEY----- (redacted)\n"
+	maxAutoSymbols         = 20
+	maxGrepLinesPerQuery   = 25
+	maxGrepLineChars       = 512
+	maxGrepRawLineBytes    = 4096
+	grepQueryTimeout       = 15 * time.Second
+	maxInteractionRefBytes = 32_768
+	maxTestOutputBytes     = 16_384
+	maxSymbolLineLen       = 512
+	defaultTestTimeoutSec  = 300
+	defaultBaselineMaxByte = 100_000
 )
 
 var (
 	oidHexRE     = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
 	hunkHeaderRE = regexp.MustCompile(`^@@\s+-[0-9,]+\s+\+[0-9,]+\s+@@\s*(.*)$`)
-	pemHeaderRE  = regexp.MustCompile(
-		`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----`,
-	)
-	pemFooterRE = regexp.MustCompile(
-		`-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----`,
-	)
 
 	// Strictly linear-time RE2 patterns (zero nested quantifiers) covering all 27 canonical languages.
 	// Leading declaration modifiers (public/private/static/async/export/pub(...)/etc.) are stripped
@@ -1789,10 +1780,6 @@ func collectInteractionRefsWithFilter(
 }
 
 func sanitizeAndTruncateTailUTF8(data []byte, maxBytes int, alreadyTruncated bool, headDropped bool) (string, bool) {
-	return sanitizeAndTruncateTailUTF8WithPEM(data, maxBytes, alreadyTruncated, headDropped, false)
-}
-
-func sanitizeAndTruncateTailUTF8WithPEM(data []byte, maxBytes int, alreadyTruncated bool, headDropped bool, startsInPEM bool) (string, bool) {
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
@@ -1806,14 +1793,7 @@ func sanitizeAndTruncateTailUTF8WithPEM(data []byte, maxBytes int, alreadyTrunca
 			data = data[skip:]
 		}
 	}
-	decoded := decodeUTF8Replace(data)
-	var redacted string
-	if startsInPEM && decoded != "" {
-		redacted = prescreens.SanitizeSubprocessErrorText(syntheticPEMHeader + decoded)
-		redacted = strings.TrimPrefix(redacted, syntheticPEMRedactedPrefix)
-	} else {
-		redacted = prescreens.SanitizeSubprocessErrorText(decoded)
-	}
+	redacted := prescreens.SanitizeSubprocessErrorText(decodeUTF8Replace(data))
 	if len(redacted) > maxBytes {
 		tail := redacted[len(redacted)-maxBytes:]
 		skip := 0
@@ -1849,10 +1829,6 @@ type tailBuffer struct {
 	headDropped     bool
 	minKeep         int
 	maxKeep         int
-
-	evictedInPEM  bool
-	evictCarry    [maxPEMCarry]byte
-	evictCarryLen int
 }
 
 func (tb *tailBuffer) effectiveCapLocked() int {
@@ -1870,124 +1846,6 @@ func (tb *tailBuffer) effectiveCapLocked() int {
 	tb.minKeep = minKeep
 	tb.maxKeep = maxKeep
 	return maxKeep
-}
-
-func (tb *tailBuffer) feedEvictedPEMLocked(p []byte) {
-	if len(p) == 0 {
-		return
-	}
-
-	if tb.evictCarryLen > 0 {
-		take := len(p)
-		if take > 64 {
-			take = 64
-		}
-		hasNL := false
-		if nl := bytes.IndexByte(p[:take], '\n'); nl >= 0 {
-			take = nl
-			hasNL = true
-		}
-		var seamBuf [maxPEMCarry + 64]byte
-		copy(seamBuf[:tb.evictCarryLen], tb.evictCarry[:tb.evictCarryLen])
-		copy(seamBuf[tb.evictCarryLen:tb.evictCarryLen+take], p[:take])
-		seam := seamBuf[:tb.evictCarryLen+take]
-
-		seamPos := 0
-		matched := false
-		if bytes.Contains(seam, []byte("-----")) && bytes.Contains(seam, []byte("PRIVATE KEY")) {
-			for seamPos < len(seam) {
-				if !tb.evictedInPEM {
-					hm := pemHeaderRE.FindIndex(seam[seamPos:])
-					if hm == nil {
-						break
-					}
-					tb.evictedInPEM = true
-					seamPos += hm[1]
-					matched = true
-				} else {
-					fm := pemFooterRE.FindIndex(seam[seamPos:])
-					if fm == nil {
-						break
-					}
-					tb.evictedInPEM = false
-					seamPos += fm[1]
-					matched = true
-				}
-			}
-		}
-		if matched {
-			if seamPos > tb.evictCarryLen {
-				p = p[seamPos-tb.evictCarryLen:]
-			}
-			tb.evictCarryLen = 0
-		} else if !hasNL && len(p) <= 64 {
-			rem := seam
-			if len(rem) > maxPEMCarry {
-				rem = rem[len(rem)-maxPEMCarry:]
-			}
-			copy(tb.evictCarry[:len(rem)], rem)
-			tb.evictCarryLen = len(rem)
-			return
-		} else {
-			tb.evictCarryLen = 0
-		}
-	}
-
-	if len(p) == 0 {
-		return
-	}
-
-	pos := 0
-	if bytes.Contains(p, []byte("-----")) && bytes.Contains(p, []byte("PRIVATE KEY")) {
-		for pos < len(p) {
-			if !tb.evictedInPEM {
-				hm := pemHeaderRE.FindIndex(p[pos:])
-				if hm == nil {
-					break
-				}
-				tb.evictedInPEM = true
-				pos += hm[1]
-			} else {
-				fm := pemFooterRE.FindIndex(p[pos:])
-				if fm == nil {
-					break
-				}
-				tb.evictedInPEM = false
-				pos += fm[1]
-			}
-		}
-	}
-
-	rem := p[pos:]
-	if lastNL := bytes.LastIndexByte(rem, '\n'); lastNL >= 0 {
-		rem = rem[lastNL+1:]
-	}
-	if len(rem) > maxPEMCarry {
-		rem = rem[len(rem)-maxPEMCarry:]
-	}
-	copy(tb.evictCarry[:len(rem)], rem)
-	tb.evictCarryLen = len(rem)
-}
-
-func (tb *tailBuffer) evictFromRingLocked(n int) {
-	if n <= 0 || tb.length == 0 {
-		return
-	}
-	if n > tb.length {
-		n = tb.length
-	}
-	capBytes := len(tb.buf)
-	first := capBytes - tb.head
-	if first > n {
-		first = n
-	}
-	tb.feedEvictedPEMLocked(tb.buf[tb.head : tb.head+first])
-	if rem := n - first; rem > 0 {
-		tb.feedEvictedPEMLocked(tb.buf[:rem])
-	}
-	tb.head = (tb.head + n) % capBytes
-	tb.length -= n
-	tb.headDropped = true
 }
 
 func (tb *tailBuffer) writeChunk(p []byte) {
@@ -2009,7 +1867,6 @@ func (tb *tailBuffer) writeChunk(p []byte) {
 	capBytes := tb.effectiveCapLocked()
 	if capBytes == 0 {
 		tb.headDropped = true
-		tb.feedEvictedPEMLocked(p)
 		return
 	}
 	if len(tb.buf) != capBytes {
@@ -2019,22 +1876,19 @@ func (tb *tailBuffer) writeChunk(p []byte) {
 	}
 
 	if len(p) >= capBytes {
-		if tb.length > 0 {
-			tb.evictFromRingLocked(tb.length)
-		}
-		excess := len(p) - capBytes
-		if excess > 0 {
+		if tb.length > 0 || len(p) > capBytes {
 			tb.headDropped = true
-			tb.feedEvictedPEMLocked(p[:excess])
 		}
-		copy(tb.buf, p[excess:])
+		copy(tb.buf, p[len(p)-capBytes:])
 		tb.head = 0
 		tb.length = capBytes
 		return
 	}
 
 	if overflow := tb.length + len(p) - capBytes; overflow > 0 {
-		tb.evictFromRingLocked(overflow)
+		tb.head = (tb.head + overflow) % capBytes
+		tb.length -= overflow
+		tb.headDropped = true
 	}
 	tail := (tb.head + tb.length) % capBytes
 	first := capBytes - tail
@@ -2048,7 +1902,7 @@ func (tb *tailBuffer) writeChunk(p []byte) {
 	tb.length += len(p)
 }
 
-func (tb *tailBuffer) snapshotWithPEM() ([]byte, bool, bool, bool) {
+func (tb *tailBuffer) snapshot() ([]byte, bool, bool) {
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
 
@@ -2063,39 +1917,7 @@ func (tb *tailBuffer) snapshotWithPEM() ([]byte, bool, bool, bool) {
 			copy(out[first:], tb.buf[:rem])
 		}
 	}
-
-	startsInPEM := tb.evictedInPEM
-	if tb.evictCarryLen > 0 && len(out) > 0 {
-		take := len(out)
-		if take > 64 {
-			take = 64
-		}
-		if nl := bytes.IndexByte(out[:take], '\n'); nl >= 0 {
-			take = nl
-		}
-		var seamBuf [maxPEMCarry + 64]byte
-		copy(seamBuf[:tb.evictCarryLen], tb.evictCarry[:tb.evictCarryLen])
-		copy(seamBuf[tb.evictCarryLen:tb.evictCarryLen+take], out[:take])
-		seam := seamBuf[:tb.evictCarryLen+take]
-		if bytes.Contains(seam, []byte("-----")) && bytes.Contains(seam, []byte("PRIVATE KEY")) {
-			if !startsInPEM {
-				if hm := pemHeaderRE.FindIndex(seam); hm != nil && hm[0] < tb.evictCarryLen && hm[1] > tb.evictCarryLen {
-					startsInPEM = true
-				}
-			} else {
-				if fm := pemFooterRE.FindIndex(seam); fm != nil && fm[0] < tb.evictCarryLen && fm[1] > tb.evictCarryLen {
-					startsInPEM = false
-				}
-			}
-		}
-	}
-
-	return out, tb.streamTruncated, tb.headDropped, startsInPEM
-}
-
-func (tb *tailBuffer) snapshot() ([]byte, bool, bool) {
-	out, streamTrunc, headDropped, _ := tb.snapshotWithPEM()
-	return out, streamTrunc, headDropped
+	return out, tb.streamTruncated, tb.headDropped
 }
 
 func runOptInTests(
@@ -2230,9 +2052,9 @@ func runOptInTests(
 		_ = pr.Close()
 	}
 
-	combined, wasStreamTrunc, headDropped, startsInPEM := tb.snapshotWithPEM()
+	combined, wasStreamTrunc, headDropped := tb.snapshot()
 	durationSec := math.Round(time.Since(t0).Seconds()*1000) / 1000
-	excerpt, truncated := sanitizeAndTruncateTailUTF8WithPEM(combined, maxTestOutputBytes, wasStreamTrunc, headDropped, startsInPEM)
+	excerpt, truncated := sanitizeAndTruncateTailUTF8(combined, maxTestOutputBytes, wasStreamTrunc, headDropped)
 
 	sanitizedCmd := make([]string, len(argv))
 	for i, arg := range argv {

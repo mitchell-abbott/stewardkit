@@ -11,8 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
@@ -35,12 +33,6 @@ var (
 		".svg", ".csv", ".tsv", ".mk", ".cmake", ".gradle",
 		".hcl", ".tfvars", ".proto", ".graphql", ".gql",
 		".lock", ".properties", ".plist", ".nix", ".bazel", ".bzl",
-	}
-
-	knownSummaryFileNames = map[string]bool{
-		"Makefile": true, "Dockerfile": true, "Containerfile": true, "Justfile": true,
-		"Procfile": true, "Gemfile": true, "Rakefile": true, "Vagrantfile": true,
-		"Jenkinsfile": true, "Brewfile": true, "CODEOWNERS": true, "LICENSE": true,
 	}
 )
 
@@ -597,51 +589,23 @@ func isPlaceholderBranchName(val string) bool {
 	return strings.HasPrefix(trimmed, "<") && strings.HasSuffix(trimmed, ">")
 }
 
-func indexReasonLabel(lower string) int {
-	const needle = "reason:"
-	offset := 0
-	for {
-		pos := strings.Index(lower[offset:], needle)
-		if pos < 0 {
-			return -1
-		}
-		abs := offset + pos
-		if abs == 0 {
-			return abs
-		}
-		prev, _ := utf8.DecodeLastRuneInString(lower[:abs])
-		if !unicode.IsLetter(prev) && !unicode.IsDigit(prev) {
-			return abs
-		}
-		offset = abs + len(needle)
-	}
-}
-
 func hasDropReason(summary string) bool {
-	trimmed := strings.TrimSpace(summary)
-	if trimmed == "" {
-		return false
-	}
-	lower := strings.ToLower(trimmed)
+	lower := strings.ToLower(strings.TrimSpace(summary))
 	if isBareDroppedOrPlaceholder(lower) {
 		return false
 	}
-
-	if idx := indexReasonLabel(lower); idx >= 0 {
-		after := lower[idx+len("reason:"):]
-		after = strings.TrimLeft(after, "*_ \t")
-		after = strings.TrimRight(after, "*_ \t")
-		return !isBareDroppedOrPlaceholder(after)
+	if _, after, ok := strings.Cut(lower, "reason:"); ok {
+		return !isBareDroppedOrPlaceholder(strings.Trim(after, "*_ \t"))
 	}
-
 	bare := strings.TrimSpace(strings.Trim(lower, "`"))
-	for _, prefix := range []string{"dropped:", "dropped \u2014", "dropped \u2013", "dropped -"} {
-		if strings.HasPrefix(bare, prefix) {
-			after := strings.TrimSpace(bare[len(prefix):])
-			return !isBareDroppedOrPlaceholder(after)
+	if rest, ok := strings.CutPrefix(bare, "dropped"); ok {
+		rest = strings.TrimSpace(rest)
+		for _, sep := range []string{":", "\u2014", "\u2013", "-"} {
+			if after, matched := strings.CutPrefix(rest, sep); matched {
+				return !isBareDroppedOrPlaceholder(after)
+			}
 		}
 	}
-
 	return true
 }
 
@@ -902,70 +866,32 @@ func parseFindingRound(id string) (int, bool) {
 	return n, true
 }
 
-func isPlausibleFileExt(ext string) bool {
-	if len(ext) < 2 || len(ext) > 13 || ext[0] != '.' {
-		return false
-	}
-	hasLetter := false
-	for i := 1; i < len(ext); i++ {
-		c := ext[i]
-		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-		isDigit := c >= '0' && c <= '9'
-		if !isLetter && !isDigit {
-			return false
-		}
-		if isLetter {
-			hasLetter = true
-		}
-	}
-	return hasLetter
-}
-
-func normalizeSummaryFileToken(raw string) (string, bool) {
-	tok := strings.Trim(raw, "()[]{}<>'\",;")
-	tok = strings.TrimRight(tok, ".:")
-	tok = strings.Trim(tok, "`")
-	tok = strings.Trim(tok, "()[]{}<>'\",;")
-	tok = strings.TrimRight(tok, ".:")
-	if tok == "" || strings.Contains(tok, "://") || strings.Contains(tok, "@") {
-		return "", false
-	}
-	tok = fileHashLineRE.ReplaceAllString(tok, "")
-	tok = fileLineSuffixRE.ReplaceAllString(tok, "")
-	tok = strings.TrimRight(tok, ".:")
-	if tok == "" || strings.Contains(tok, ":") || strings.HasPrefix(tok, "/") || strings.Contains(tok, `\`) {
-		return "", false
-	}
-	tok = strings.TrimPrefix(tok, "./")
-	clean := path.Clean(tok)
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
-		return "", false
-	}
-	base := path.Base(clean)
-	ext := strings.ToLower(path.Ext(base))
-	if knownSummaryFileExts[ext] || knownSummaryFileNames[base] {
-		return clean, true
-	}
-	if strings.Contains(clean, "/") && isPlausibleFileExt(ext) {
-		return clean, true
-	}
-	return "", false
-}
-
 func extractFilePathsFromSummary(summary string) []string {
 	if strings.TrimSpace(summary) == "" {
 		return nil
 	}
-	fields := strings.Fields(summary)
 	seen := make(map[string]bool)
 	var files []string
-	for _, f := range fields {
-		norm, ok := normalizeSummaryFileToken(f)
-		if !ok || seen[norm] {
+	for _, raw := range strings.Fields(summary) {
+		tok := strings.TrimRight(strings.Trim(raw, "()[]{}<>'\",;"), ".:")
+		tok = strings.TrimRight(strings.Trim(tok, "`()[]{}<>'\",;"), ".:")
+		if tok == "" || strings.Contains(tok, "://") || strings.Contains(tok, "@") {
 			continue
 		}
-		seen[norm] = true
-		files = append(files, norm)
+		tok = fileLineSuffixRE.ReplaceAllString(fileHashLineRE.ReplaceAllString(tok, ""), "")
+		tok = strings.TrimRight(tok, ".:")
+		if tok == "" || strings.ContainsAny(tok, `:\`) || strings.HasPrefix(tok, "/") {
+			continue
+		}
+		clean := path.Clean(strings.TrimPrefix(tok, "./"))
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+			continue
+		}
+		if !knownSummaryFileExts[strings.ToLower(path.Ext(clean))] || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		files = append(files, clean)
 	}
 	return files
 }
