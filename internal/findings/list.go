@@ -272,7 +272,6 @@ func newEmptyListResult(
 
 type loadedFindingsList struct {
 	result          *FindingsListResult
-	rawText         string
 	lines           []string
 	fenced          []bool
 	sections        []mdSection
@@ -413,7 +412,6 @@ func listExternalFindings(
 	)
 	return &loadedFindingsList{
 		result:          res,
-		rawText:         text,
 		lines:           lines,
 		fenced:          fenced,
 		sections:        sections,
@@ -540,7 +538,6 @@ func listProjectFindings(
 	)
 	return &loadedFindingsList{
 		result:          res,
-		rawText:         text,
 		lines:           lines,
 		fenced:          fenced,
 		sections:        sections,

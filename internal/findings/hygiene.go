@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -396,14 +397,6 @@ func hasBranchCompletionStampFromParsed(lines []string, fenced []bool, sections 
 	return storageMode == "per_branch_dir" && hasPerBranchCompletedRow(lines, fenced, sections, targetBranch)
 }
 
-func hasBranchCompletionStamp(rawText, storageMode, targetBranch string) bool {
-	doc := mdutil.ParseGFM(rawText, mdutil.ParseOptions{})
-	lines := doc.Lines
-	fenced := doc.FencedCodeLineMask()
-	sections := findSectionsFromDoc(doc, lines)
-	return hasBranchCompletionStampFromParsed(lines, fenced, sections, storageMode, targetBranch)
-}
-
 func validateCompareGitRef(ref, label string) error {
 	if err := gitutil.ValidateGitRef(ref); err != nil {
 		return newFindingsError("invalid %s %q: %v", label, prescreens.RedactSecretsInText(ref), err)
@@ -517,36 +510,17 @@ func readStagedSingleFindingsFile(
 func resolveBaseBlobOID(
 	ctx context.Context,
 	resolvedTop, compareRef, gitRelPath string,
+	caseInsensitive bool,
 ) (string, bool, error) {
 	cleanPath := strings.Trim(gitRelPath, "/")
-	if cleanPath == "" {
+	if cleanPath == "" || cleanPath == "." {
 		return "", false, nil
 	}
-	tRes, tErr := gitutil.RunGit(ctx, resolvedTop, "-c", "core.quotepath=false", "ls-tree", "-z", compareRef, "--", ":(literal)"+cleanPath)
+	existRes, existErr := gitutil.RunGit(ctx, resolvedTop, "cat-file", "-e", compareRef+"^{tree}")
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return "", false, ctxErr
 	}
-	if tErr != nil {
-		if errors.Is(tErr, gitutil.ErrOutputTooLarge) || tRes.ExitCode < 0 || gitutil.IsFatalCatFileStderr(tRes.Stderr) {
-			return "", false, wrapFindingsError(
-				tErr,
-				"unable to inspect base commit tree %s: %s",
-				prescreens.RedactSecretsInText(compareRef),
-				gitutil.FormatGitErrDetail(tErr, tRes.Stderr),
-			)
-		}
-		existRes, existErr := gitutil.RunGit(ctx, resolvedTop, "cat-file", "-e", compareRef+"^{tree}")
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return "", false, ctxErr
-		}
-		if existErr == nil {
-			return "", false, wrapFindingsError(
-				tErr,
-				"unable to list existing base commit tree %s: %s",
-				prescreens.RedactSecretsInText(compareRef),
-				gitutil.FormatGitErrDetail(tErr, tRes.Stderr),
-			)
-		}
+	if existErr != nil {
 		if existRes.ExitCode < 0 || gitutil.IsFatalCatFileStderr(existRes.Stderr) {
 			return "", false, wrapFindingsError(
 				existErr,
@@ -557,37 +531,30 @@ func resolveBaseBlobOID(
 		}
 		return "", false, nil
 	}
-	for _, rec := range strings.Split(tRes.Stdout, "\x00") {
-		if rec == "" {
-			continue
-		}
-		meta, name, ok := strings.Cut(rec, "\t")
-		if !ok || name == "" {
-			continue
-		}
-		fields := strings.Fields(meta)
-		if len(fields) < 3 {
-			continue
-		}
-		mode, objType, oid := fields[0], fields[1], fields[2]
-		if mode == "120000" {
-			return "", false, wrapConfigError(
-				fsutil.ErrSymlinkOrJunction,
-				"refusing to read base commit symlink for %s (%s)",
-				prescreens.RedactSecretsInText(cleanPath),
-				prescreens.RedactSecretsInText(name),
-			)
-		}
-		if objType != "blob" || (mode != "100644" && mode != "100755") {
-			return "", false, newFindingsError(
-				"refusing base commit non-regular mode %s at %s",
-				mode,
-				prescreens.RedactSecretsInText(name),
-			)
-		}
-		return oid, true, nil
+
+	ent, exists, err := lookupCommitTreeEntry(ctx, resolvedTop, compareRef, cleanPath, caseInsensitive)
+	if err != nil {
+		return "", false, err
 	}
-	return "", false, nil
+	if !exists {
+		return "", false, nil
+	}
+	if ent.mode == "120000" {
+		return "", false, wrapFindingsError(
+			fsutil.ErrSymlinkOrJunction,
+			"refusing to read base commit symlink for %s (%s)",
+			prescreens.RedactSecretsInText(cleanPath),
+			prescreens.RedactSecretsInText(ent.gitPath),
+		)
+	}
+	if ent.objType != "blob" || (ent.mode != "100644" && ent.mode != "100755") {
+		return "", false, newFindingsError(
+			"refusing base commit non-regular mode %s at %s",
+			ent.mode,
+			prescreens.RedactSecretsInText(ent.gitPath),
+		)
+	}
+	return ent.oid, true, nil
 }
 
 func loadStagedProjectFindings(
@@ -654,7 +621,6 @@ func loadStagedProjectFindings(
 	)
 	return &loadedFindingsList{
 		result:          res,
-		rawText:         blobText,
 		lines:           lines,
 		fenced:          fenced,
 		sections:        sections,
@@ -698,13 +664,128 @@ func parseLsTreeZOutput(raw string) []commitTreeEntry {
 	return out
 }
 
+func isValidGitOID(oid string) bool {
+	if len(oid) != 40 && len(oid) != 64 {
+		return false
+	}
+	for i := 0; i < len(oid); i++ {
+		c := oid[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func lookupCommitTreeEntryCaseInsensitive(
+	ctx context.Context,
+	resolvedTop, commitRef, cleanPath string,
+) (commitTreeEntry, bool, error) {
+	rawSegs := strings.Split(cleanPath, "/")
+	segs := make([]string, 0, len(rawSegs))
+	for _, s := range rawSegs {
+		if s != "" && s != "." {
+			segs = append(segs, s)
+		}
+	}
+	if len(segs) == 0 {
+		return commitTreeEntry{}, false, nil
+	}
+
+	curTreeSpec := commitRef + "^{tree}"
+	matchedSegs := make([]string, 0, len(segs))
+	for i, seg := range segs {
+		lsRes, lsErr := gitutil.RunGit(ctx, resolvedTop, "-c", "core.quotepath=false", "ls-tree", "-z", curTreeSpec)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return commitTreeEntry{}, false, ctxErr
+		}
+		if lsErr != nil {
+			return commitTreeEntry{}, false, wrapFindingsError(
+				lsErr,
+				"unable to inspect commit tree %s at %s: %s",
+				prescreens.RedactSecretsInText(commitRef),
+				prescreens.RedactSecretsInText(cleanPath),
+				gitutil.FormatGitErrDetail(lsErr, lsRes.Stderr),
+			)
+		}
+
+		var matches []commitTreeEntry
+		var symlinkMatch *commitTreeEntry
+		for _, ent := range parseLsTreeZOutput(lsRes.Stdout) {
+			if !strings.EqualFold(ent.gitPath, seg) {
+				continue
+			}
+			matches = append(matches, ent)
+			if ent.mode == "120000" && symlinkMatch == nil {
+				e := ent
+				symlinkMatch = &e
+			}
+		}
+
+		// Sticky symlink taint (fail-closed): if ANY case-folded match has mode
+		// 120000, refuse immediately even when an exact-case regular file or
+		// directory also exists alongside it.
+		if symlinkMatch != nil {
+			symPath := strings.Join(append(matchedSegs[:len(matchedSegs):len(matchedSegs)], symlinkMatch.gitPath), "/")
+			return commitTreeEntry{}, false, wrapFindingsError(
+				fsutil.ErrSymlinkOrJunction,
+				"refusing to traverse committed symlink %s for %s",
+				prescreens.RedactSecretsInText(symPath),
+				prescreens.RedactSecretsInText(cleanPath),
+			)
+		}
+
+		if len(matches) == 0 {
+			return commitTreeEntry{}, false, nil
+		}
+		if len(matches) > 1 {
+			colliding := make([]string, 0, len(matches))
+			for _, m := range matches {
+				p := strings.Join(append(matchedSegs[:len(matchedSegs):len(matchedSegs)], m.gitPath), "/")
+				colliding = append(colliding, prescreens.RedactSecretsInText(p))
+			}
+			slices.Sort(colliding)
+			return commitTreeEntry{}, false, newFindingsError(
+				"ambiguous case-colliding entries in commit tree %s for %s: %s",
+				prescreens.RedactSecretsInText(commitRef),
+				prescreens.RedactSecretsInText(cleanPath),
+				strings.Join(colliding, ", "),
+			)
+		}
+
+		match := matches[0]
+		matchedSegs = append(matchedSegs, match.gitPath)
+		if i == len(segs)-1 {
+			match.gitPath = strings.Join(matchedSegs, "/")
+			return match, true, nil
+		}
+		if match.mode != "040000" || match.objType != "tree" {
+			return commitTreeEntry{}, false, nil
+		}
+		if !isValidGitOID(match.oid) {
+			return commitTreeEntry{}, false, newFindingsError(
+				"invalid git tree OID %q in commit tree %s at %s",
+				prescreens.RedactSecretsInText(match.oid),
+				prescreens.RedactSecretsInText(commitRef),
+				prescreens.RedactSecretsInText(strings.Join(matchedSegs, "/")),
+			)
+		}
+		curTreeSpec = match.oid
+	}
+	return commitTreeEntry{}, false, nil
+}
+
 func lookupCommitTreeEntry(
 	ctx context.Context,
 	resolvedTop, commitRef, gitRelPath string,
+	caseInsensitive bool,
 ) (commitTreeEntry, bool, error) {
 	cleanPath := strings.Trim(gitRelPath, "/")
 	if cleanPath == "" || cleanPath == "." {
 		return commitTreeEntry{}, false, nil
+	}
+	if caseInsensitive {
+		return lookupCommitTreeEntryCaseInsensitive(ctx, resolvedTop, commitRef, cleanPath)
 	}
 	lsRes, lsErr := gitutil.RunGit(ctx, resolvedTop, "-c", "core.quotepath=false", "ls-tree", "-z", commitRef, "--", ":(literal)"+cleanPath)
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -738,7 +819,7 @@ func lookupCommitTreeEntry(
 		}
 		if pEntries := parseLsTreeZOutput(pRes.Stdout); len(pEntries) > 0 {
 			if pEntries[0].mode == "120000" {
-				return commitTreeEntry{}, false, wrapConfigError(
+				return commitTreeEntry{}, false, wrapFindingsError(
 					fsutil.ErrSymlinkOrJunction,
 					"refusing to traverse committed symlink %s for %s",
 					prescreens.RedactSecretsInText(pEntries[0].gitPath),
@@ -873,7 +954,7 @@ func loadCommitProjectFindings(
 	}
 
 	relFindingsGit := snap.ToGitPath(relFindings)
-	baseEnt, baseExists, err := lookupCommitTreeEntry(ctx, resolvedTop, commitRef, relFindingsGit)
+	baseEnt, baseExists, err := lookupCommitTreeEntry(ctx, resolvedTop, commitRef, relFindingsGit, snap.CaseInsensitive())
 	if err != nil {
 		return nil, err
 	}
@@ -938,7 +1019,7 @@ func loadCommitProjectFindings(
 		fileLabel = path.Join(relFindings, slug+".md")
 		if baseExists {
 			targetGitPath := snap.ToGitPath(fileLabel)
-			targetEnt, targetExists, err = lookupCommitTreeEntry(ctx, resolvedTop, commitRef, targetGitPath)
+			targetEnt, targetExists, err = lookupCommitTreeEntry(ctx, resolvedTop, commitRef, targetGitPath, snap.CaseInsensitive())
 			if err != nil {
 				return nil, err
 			}
@@ -964,7 +1045,6 @@ func loadCommitProjectFindings(
 	)
 	return &loadedFindingsList{
 		result:          res,
-		rawText:         blobText,
 		lines:           lines,
 		fenced:          fenced,
 		sections:        sections,
@@ -1047,7 +1127,7 @@ func findDeletedCommittedDroppedIDsInternal(
 		}
 	}
 
-	baseOID, exists, err := resolveBaseBlobOID(ctx, resolvedTop, compareRef, gitRelPath)
+	baseOID, exists, err := resolveBaseBlobOID(ctx, resolvedTop, compareRef, gitRelPath, snap.CaseInsensitive())
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1266,7 +1346,7 @@ func resolveCommitArchiveDirMissingIDs(
 		return 0, nil
 	}
 	resolvedTop := snap.GitToplevel()
-	dirEnt, exists, err := lookupCommitTreeEntry(ctx, resolvedTop, commitRef, archiveDirGit)
+	dirEnt, exists, err := lookupCommitTreeEntry(ctx, resolvedTop, commitRef, archiveDirGit, snap.CaseInsensitive())
 	if err != nil {
 		return 0, err
 	}
@@ -1307,8 +1387,12 @@ func resolveCommitArchiveDirMissingIDs(
 	var uniqueOIDs []string
 	pathsByOID := make(map[string][]string)
 	matchedCount := 0
+	archiveBasePath := dirEnt.gitPath
+	if archiveBasePath == "" {
+		archiveBasePath = archiveDirGit
+	}
 	for _, child := range parseLsTreeZOutput(lsRes.Stdout) {
-		childPath := path.Join(archiveDirGit, child.gitPath)
+		childPath := path.Join(archiveBasePath, child.gitPath)
 		if child.mode == "120000" {
 			return 0, wrapConfigError(
 				fsutil.ErrSymlinkOrJunction,
@@ -1456,19 +1540,28 @@ func resolveMissingIDsFromCommitArchives(
 
 	filesRead := 0
 	if singleArchiveGit != "" {
-		ent, exists, err := lookupCommitTreeEntry(ctx, snap.GitToplevel(), commitRef, singleArchiveGit)
+		ent, exists, err := lookupCommitTreeEntry(ctx, snap.GitToplevel(), commitRef, singleArchiveGit, snap.CaseInsensitive())
 		if err != nil {
 			return filesRead, err
 		}
 		if exists {
-			text, rerr := readCommitRegularBlob(ctx, snap, ent, singleArchiveGit, "findings archive")
-			if rerr != nil {
-				return filesRead, rerr
+			if ent.mode == "120000" {
+				return filesRead, wrapFindingsError(
+					fsutil.ErrSymlinkOrJunction,
+					"refusing to read committed symlink: %s",
+					prescreens.RedactSecretsInText(singleArchiveGit),
+				)
 			}
-			filesRead++
-			resolveMissingFindingIDsFromMarkdown(text, missing)
-			if len(missing) == 0 {
-				return filesRead, nil
+			if ent.objType != "tree" {
+				text, rerr := readCommitRegularBlob(ctx, snap, ent, singleArchiveGit, "findings archive")
+				if rerr != nil {
+					return filesRead, rerr
+				}
+				filesRead++
+				resolveMissingFindingIDsFromMarkdown(text, missing)
+				if len(missing) == 0 {
+					return filesRead, nil
+				}
 			}
 		}
 	}
