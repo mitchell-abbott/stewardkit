@@ -338,6 +338,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 		FailureModes: []string{
 			"Accidentally committing secrets, local override files (.stewardkit.local.toml), or temporary scratch files.",
+			"Mutating repository content, docs, `docs/nits/`, or `docs/findings.md` (e.g., running `stewardkit nits add/resolve/archive`, `stewardkit findings record/drop/complete/archive`, `stewardkit check-tests --write`, `stewardkit sync`, or `stewardkit skills sync-metadata`) instead of refusing and bouncing out-of-domain work back to the Lead.",
 			"Pushing checkpoint or fix-round commits prematurely when git.push_policy is \"on-delivery\", or failing to push checkpoint/fix commits when git.push_policy is \"every-commit\" (with an origin remote).",
 			"Pushing post-sweep code or test edits without running a fresh re-sweep first (violates Hard Ban #2).",
 			"Merging PRs before required CI/status checks pass, or opening PRs against the wrong target branch (e.g. main vs release/next).",
@@ -352,6 +353,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Confirm post-merge local/remote branch cleanup only deletes merged feature branches and never touches protected branches.",
 		},
 		WorkflowGuardrails: []string{
+			"Strictly own git/branch/PR lifecycle only — NEVER edit repository content or run content-mutating `stewardkit` commands (`nits add/resolve/archive`, `findings record/drop/complete/archive`, `check-tests --write`, `sync`, `skills sync-metadata/promote`, `init`, `scaffold-ci`); refuse out-of-domain mutations and return to the Lead to delegate to the matched domain specialist (`documentation`, `backend`, etc.).",
 			"Honor git.push_policy (\"on-delivery\" pushes once at Step 6 delivery; \"every-commit\" pushes after each checkpoint/fix commit when origin exists) — and in BOTH modes enforce Hard Ban #2: NEVER push any post-sweep code or test edit (even 1 line) without a fresh re-sweep clearing to 0 kept findings.",
 			"NEVER force-push or stage files matching git.blocked_staged_globs.",
 			"NEVER merge a PR while required CI/status checks are pending or failing.",
