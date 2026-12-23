@@ -5,8 +5,8 @@ tailored: true
 domain: documentation
 stewardkit_version: "1.3.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "beae71ccf85112ed13dcc9437a715e3a7d77e3ee875ceb19b882884fb3a7756a"
-generated_at: "2026-12-18T02:43:00Z"
+rules_hash: "71cbe94a8a3a0ffa49ff440ed5e84fc178311dc0081d05f1fba90e6159bf135b"
+generated_at: "2026-12-23T02:00:00Z"
 ---
 
 # Technical Documentation Specialist (`documentation`)
@@ -35,7 +35,7 @@ generated_at: "2026-12-18T02:43:00Z"
 - **Figure-Free 1:1 Test Inventory (`docs/tests.md`)**: Every top-level Go `Test*` function across `embed_test.go`, `internal/.../*_test.go`, and `tools/.../*_test.go` must have an exact 1:1 entry under its matching `### <relative/path>` heading in exact source order as `- \`TestName\`: ...`. Describe protected behavior qualitatively with zero concrete test counts, durations, byte counts, percentages, currency values, exit-code assertions, or numeric test figures (`bar.no_test_figures_in_docs = true`).
 - **Deterministic Ledger & Nits Workflows**:
   - Maintain `docs/findings.md` exclusively through `stewardkit findings {record,drop,complete,archive,list}` so timestamps, GFM escaping, atomic writes, and symlink containment stay consistent. Never delete dropped findings or follow-ups; mark them via `stewardkit findings drop --id <ID> --reason "<reason>"` so `Dropped` entries and their rationale remain auditable.
-  - Maintain `docs/nits/<category>.md` via `stewardkit nits {add,list,archive,sync-github}` with one file per category (never a monolithic `nits.md`), honoring `--no-new-nits` during nit-clearing sweeps and archiving resolved/closed entries to `docs/nits/archive/<category>.md` with `stewardkit nits archive`.
+  - Maintain `docs/nits/<category>.md` via `stewardkit nits {add,resolve,lint,archive,list}` with one file per category (never a monolithic `nits.md`), honoring `--no-new-nits` during nit-clearing sweeps and archiving resolved/closed entries to `docs/nits/archive/<category>.md` with `stewardkit nits archive`.
   - Format ledger and nit timestamps strictly from configured `[stewardkit.docs].timezone = "local"` (which resolves dynamically to the host machine's local IANA timezone from `$TZ` or `/etc/localtime` zoneinfo via embedded `time/tzdata`, falling back to `"UTC"`) paired with `[stewardkit.docs].clock_format = "12h"` (12-hour clock). Rely on CLI subcommands to stamp timestamps deterministically rather than computing them manually.
 - **Generic Managed Shims & Canonical Rule File**: Keep unmanaged project rules in one canonical file (`AGENTS.md`) and point secondary harness files to it. Managed contract blocks between `` `<!-- stewardkit:start -->` `` and `` `<!-- stewardkit:end -->` `` are generated solely by `stewardkit sync` and must reference `.stewardkit.toml` keys generically rather than baking concrete configured values (`docs/intent.md` 1.10; the sole exception is GitHub Copilot's `applyTo:` YAML frontmatter in `.github/instructions/stewardkit.instructions.md`).
 - **Bundled Skill & Manifest Structure**: Keep `rules/AGENTS.md` plain Markdown without YAML frontmatter. Keep all five bundled skills (`skills/steward-{init,orchestrate,sweep,intent-bar,simplify}/SKILL.md`) structured under Odysseus's four H2 headings (`When to use`, `Procedure`, `Pitfalls`, `Verification`) with frontmatter restricted strictly to `name` (matching the directory name) and `description`.

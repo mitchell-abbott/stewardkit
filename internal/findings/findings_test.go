@@ -3813,4 +3813,302 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("RequireClearedActiveAndPostMergeRollover", func(t *testing.T) {
+		// 0. Zero-value and nil HygieneReport marshal non-nil UnclearedActiveIDs and redact secrets.
+		rawZero, err := json.Marshal(HygieneReport{})
+		if err != nil {
+			t.Fatalf("json.Marshal(HygieneReport{}): %v", err)
+		}
+		if !strings.Contains(string(rawZero), `"uncleared_active_ids":[]`) || strings.Contains(string(rawZero), `"uncleared_active_ids":null`) {
+			t.Fatalf("HygieneReport{} must serialize non-nil uncleared_active_ids: %s", string(rawZero))
+		}
+		var nilRep *HygieneReport
+		nilCopy := nilRep.RedactedCopy()
+		if nilCopy.UnclearedActiveIDs == nil || nilCopy.DeletedDroppedIDs == nil {
+			t.Fatalf("(*HygieneReport)(nil).RedactedCopy() returned nil slices: %+v", nilCopy)
+		}
+		tok := "ghp_" + strings.Repeat("A1b2C3d4", 4) + "WXYZ"
+		secRep := HygieneReport{
+			UnclearedActiveCount: 1,
+			UnclearedActiveIDs:   []string{"F-" + tok + "<tag>"},
+		}
+		rawSec, err := secRep.MarshalJSON()
+		if err != nil {
+			t.Fatalf("secRep.MarshalJSON(): %v", err)
+		}
+		if strings.Contains(string(rawSec), tok) || strings.Contains(string(rawSec), `\u003c`) {
+			t.Fatalf("HygieneReport.MarshalJSON leaked secret or HTML-escaped: %s", string(rawSec))
+		}
+
+		// 1. single_file: completed branch with Fixed row fails even when RequireClearedActive=false;
+		//    RequireClearedActive=true fails on Fixed and Open Follow-Up rows; Dropped-only passes;
+		//    post-ClearActive passes both on branch and post-merge rollover on release/next.
+		sfRepo := newFindingsTestRepo(t, ctx, tmp, "hygiene_single_file_clear", installer.InitOptions{
+			Profile:       strPtr("strict"),
+			DefaultBranch: strPtr("release/next"),
+			ScaffoldDocs:  true,
+		})
+		initGitRepo(t, sfRepo, "release/next")
+		runGitCmdForFindingsTest(t, sfRepo, "checkout", "-b", "feat/hardening")
+
+		sfPath := filepath.Join(sfRepo, "docs", "findings.md")
+		writeSingleFile := func(doc string) {
+			t.Helper()
+			if err := os.WriteFile(sfPath, []byte(doc), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// 1a. Completed branch with uncleared Fixed row -> FAIL even with RequireClearedActive=false.
+		writeSingleFile("# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n" +
+			"| Branch | Started | Status | Next Gate |\n" +
+			"| --- | --- | --- | --- |\n" +
+			"| `feat/hardening` | — | Completed | Done |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n" +
+			"| ID | Triage | Bar | Status | Summary |\n" +
+			"| --- | --- | --- | --- | --- |\n" +
+			"| `F-FIX-1` | Keep | Bug | Fixed | Fixed bug |\n" +
+			"| `F-DROP-1` | Dropped | — | Dropped | Intentional design choice |\n\n" +
+			"## Completed Branches\n\n" +
+			"| Branch | Started | Completed | Merge Commit | Summary |\n" +
+			"| --- | --- | --- | --- | --- |\n" +
+			"| `feat/hardening` | — | Dec 22, 2026 | — | Completed |\n")
+
+		repCompFixed, err := CheckFindingsHygiene(ctx, sfRepo, HygieneOptions{
+			BaseRef:              "release/next",
+			RequireClearedActive: false,
+			HomeDir:              home,
+		})
+		if err != nil {
+			t.Fatalf("CheckFindingsHygiene(completed+fixed): %v", err)
+		}
+		if repCompFixed.OK || repCompFixed.Check.Status != checks.StatusFail ||
+			repCompFixed.UnclearedActiveCount != 1 || !reflect.DeepEqual(repCompFixed.UnclearedActiveIDs, []string{"F-FIX-1"}) ||
+			!strings.Contains(repCompFixed.Check.Detail, "1 uncleared active finding row(s) in completed single-file ledger (open=0, closed=1, followup=0)") {
+			t.Fatalf("expected FAIL for completed branch with uncleared Fixed row, got rep=%+v list=%+v", repCompFixed, repCompFixed.List)
+		}
+
+		// 1b. In-progress branch with Fixed + Open Follow-Up rows:
+		//     - RequireClearedActive=false -> PASS (still in progress)
+		//     - RequireClearedActive=true + RequireZeroOpen=true -> FAIL listing closed=1, followup=1
+		//     - RequireClearedActive=true + RequireZeroOpen=false -> FAIL listing open=0, closed=1, followup=1
+		writeSingleFile("# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n" +
+			"| Branch | Started | Status | Next Gate |\n" +
+			"| --- | --- | --- | --- |\n" +
+			"| `feat/hardening` | — | In progress | Sweep |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n" +
+			"| ID | Triage | Bar | Status | Summary |\n" +
+			"| --- | --- | --- | --- | --- |\n" +
+			"| `F-FIX-1` | Keep | Bug | Fixed | Fixed bug |\n" +
+			"| `F-FU-1` | Keep | Bug | Open Follow-Up | Follow up later |\n" +
+			"| `F-DROP-1` | Dropped | — | Dropped | Intentional design choice |\n")
+
+		repInProg, err := CheckFindingsHygiene(ctx, sfRepo, HygieneOptions{
+			BaseRef:              "release/next",
+			RequireClearedActive: false,
+			HomeDir:              home,
+		})
+		if err != nil || !repInProg.OK || repInProg.UnclearedActiveCount != 2 {
+			t.Fatalf("expected in-progress single_file without RequireClearedActive to PASS with UnclearedActiveCount=2, got err=%v rep=%+v", err, repInProg)
+		}
+
+		repReqClearZeroOpen, err := CheckFindingsHygiene(ctx, sfRepo, HygieneOptions{
+			BaseRef:              "release/next",
+			RequireZeroOpen:      true,
+			RequireClearedActive: true,
+			HomeDir:              home,
+		})
+		if err != nil || repReqClearZeroOpen.OK ||
+			!strings.Contains(repReqClearZeroOpen.Check.Detail, "2 uncleared active finding row(s) in single-file ledger (closed=1, followup=1)") {
+			t.Fatalf("expected FAIL for RequireClearedActive+RequireZeroOpen, got err=%v rep=%+v", err, repReqClearZeroOpen)
+		}
+
+		repReqClearNoZeroOpen, err := CheckFindingsHygiene(ctx, sfRepo, HygieneOptions{
+			BaseRef:              "release/next",
+			RequireZeroOpen:      false,
+			RequireClearedActive: true,
+			HomeDir:              home,
+		})
+		if err != nil || repReqClearNoZeroOpen.OK ||
+			!strings.Contains(repReqClearNoZeroOpen.Check.Detail, "2 uncleared active finding row(s) in completed single-file ledger (open=0, closed=1, followup=1)") {
+			t.Fatalf("expected FAIL for RequireClearedActive without RequireZeroOpen, got err=%v rep=%+v", err, repReqClearNoZeroOpen)
+		}
+
+		// 1c. Dropped-only + ClearActive: true passes on branch AND post-merge rollover on release/next.
+		if _, err := CompleteBranch(ctx, sfRepo, CompleteOptions{
+			Summary:     "Completed feat/hardening cleanly",
+			ClearActive: true,
+			HomeDir:     home,
+			Now:         &now,
+		}); err != nil {
+			t.Fatalf("CompleteBranch(ClearActive:true): %v", err)
+		}
+		repBranchClean, err := CheckFindingsHygiene(ctx, sfRepo, HygieneOptions{
+			BaseRef:              "release/next",
+			RequireZeroOpen:      true,
+			RequireCompleted:     true,
+			RequireClearedActive: true,
+			HomeDir:              home,
+		})
+		if err != nil || !repBranchClean.OK || repBranchClean.UnclearedActiveCount != 0 || len(repBranchClean.UnclearedActiveIDs) != 0 || repBranchClean.List.DroppedCount != 1 {
+			t.Fatalf("expected PASS after ClearActive=true preserving Dropped row, got err=%v rep=%+v", err, repBranchClean)
+		}
+
+		// Commit completed cleared ledger, merge to release/next, start a fresh branch -> zero mixed-branch errors!
+		runGitCmdForFindingsTest(t, sfRepo, "add", "docs/findings.md")
+		runGitCmdForFindingsTest(t, sfRepo, "commit", "-m", "complete feat/hardening")
+		runGitCmdForFindingsTest(t, sfRepo, "checkout", "release/next")
+		runGitCmdForFindingsTest(t, sfRepo, "merge", "--no-ff", "feat/hardening", "-m", "merge feat/hardening")
+		repRolloverBase, err := CheckFindingsHygiene(ctx, sfRepo, HygieneOptions{
+			BaseRef: "release/next",
+			HomeDir: home,
+		})
+		if err != nil || !repRolloverBase.OK || repRolloverBase.UnclearedActiveCount != 0 {
+			t.Fatalf("expected post-merge release/next rollover PASS, got err=%v rep=%+v", err, repRolloverBase)
+		}
+		runGitCmdForFindingsTest(t, sfRepo, "checkout", "-b", "feat/next-pr")
+		repNextBranch, err := CheckFindingsHygiene(ctx, sfRepo, HygieneOptions{
+			BaseRef: "release/next",
+			HomeDir: home,
+		})
+		if err != nil || !repNextBranch.OK || len(repNextBranch.List.MixedActiveBranches) != 0 {
+			t.Fatalf("expected next branch after ClearActive merge to have zero mixed-branch failures, got err=%v rep=%+v", err, repNextBranch)
+		}
+
+		// 2. per_branch_dir: passes with Fixed / Open Follow-Up rows even when RequireClearedActive=true.
+		pbRepo := newFindingsTestRepo(t, ctx, tmp, "hygiene_per_branch_dir", installer.InitOptions{
+			Profile:      strPtr("strict"),
+			DocsFindings: strPtr("docs/findings"),
+			ScaffoldDocs: true,
+		})
+		initGitRepo(t, pbRepo, "main")
+		runGitCmdForFindingsTest(t, pbRepo, "checkout", "-b", "feat/pb-keep")
+		pbFile := filepath.Join(pbRepo, "docs", "findings", "feat-pb-keep.md")
+		pbDoc := "# Sweep Log: `feat/pb-keep`\n\n" +
+			"| Branch | Status | Notes |\n" +
+			"| --- | --- | --- |\n" +
+			"| `feat/pb-keep` | Completed | Done |\n\n" +
+			"## Kept Findings\n\n" +
+			"| ID | Status | Summary |\n" +
+			"| --- | --- | --- |\n" +
+			"| `PB-1` | Fixed | Fixed in branch |\n" +
+			"| `PB-2` | Open Follow-Up | Follow up |\n" +
+			"| `PB-3` | Dropped | Out of bar nit |\n"
+		if err := os.WriteFile(pbFile, []byte(pbDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repPB, err := CheckFindingsHygiene(ctx, pbRepo, HygieneOptions{
+			BaseRef:              "main",
+			RequireZeroOpen:      true,
+			RequireCompleted:     true,
+			RequireClearedActive: true,
+			HomeDir:              home,
+		})
+		if err != nil || !repPB.OK || repPB.UnclearedActiveCount != 0 || len(repPB.UnclearedActiveIDs) != 0 {
+			t.Fatalf("per_branch_dir should PASS with Fixed/Follow-Up rows even under RequireClearedActive=true, got err=%v rep=%+v", err, repPB)
+		}
+
+		// 3. Global external mode: fails when uncleared active rows exist, passes after ClearActive=true.
+		extHome := filepath.Join(tmp, "hygiene_ext_clear_home")
+		if err := os.MkdirAll(extHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: extHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ucOpts := config.DefaultUserConfigInitOptions()
+		ucOpts.StateMode = "external"
+		ucOpts.Force = true
+		if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+			t.Fatal(err)
+		}
+		extRepo := filepath.Join(tmp, "hygiene_ext_clear_repo")
+		if err := os.MkdirAll(extRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		initGitRepo(t, extRepo, "feat/ext-branch")
+		if _, err := RecordFinding(ctx, extRepo, RecordOptions{
+			FindingID: "EXT-1",
+			Status:    "Fixed",
+			Summary:   "Fixed external finding",
+			HomeDir:   extHome,
+			Now:       &now,
+		}); err != nil {
+			t.Fatalf("RecordFinding external: %v", err)
+		}
+		repExtFail, err := CheckFindingsHygiene(ctx, extRepo, HygieneOptions{
+			RequireZeroOpen:      true,
+			RequireClearedActive: true,
+			HomeDir:              extHome,
+		})
+		if err != nil || repExtFail.OK || repExtFail.UnclearedActiveCount != 1 {
+			t.Fatalf("expected Global external uncleared active row FAIL, got err=%v rep=%+v", err, repExtFail)
+		}
+		if _, err := CompleteBranch(ctx, extRepo, CompleteOptions{
+			Summary:     "Completed external branch",
+			ClearActive: true,
+			HomeDir:     extHome,
+			Now:         &now,
+		}); err != nil {
+			t.Fatalf("CompleteBranch external: %v", err)
+		}
+		repExtPass, err := CheckFindingsHygiene(ctx, extRepo, HygieneOptions{
+			RequireZeroOpen:      true,
+			RequireCompleted:     true,
+			RequireClearedActive: true,
+			HomeDir:              extHome,
+		})
+		if err != nil || !repExtPass.OK || repExtPass.UnclearedActiveCount != 0 {
+			t.Fatalf("expected Global external PASS after ClearActive=true, got err=%v rep=%+v", err, repExtPass)
+		}
+
+		// 4. light, disabled (docs.findings = ""), Global chat, and excluded skip cleanly with non-nil UnclearedActiveIDs.
+		lightRepo := newFindingsTestRepo(t, ctx, tmp, "hygiene_clear_light", installer.InitOptions{
+			Profile: strPtr("light"),
+		})
+		disRepo := newFindingsTestRepo(t, ctx, tmp, "hygiene_clear_disabled", installer.InitOptions{
+			Profile:      strPtr("standard"),
+			DocsFindings: strPtr(""),
+		})
+		chatRepo := filepath.Join(tmp, "hygiene_clear_chat")
+		if err := os.MkdirAll(chatRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		exclHome := filepath.Join(tmp, "hygiene_clear_excl_home")
+		if err := os.MkdirAll(exclHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		exclUCPath, _ := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+		exclOpts := config.DefaultUserConfigInitOptions()
+		exclOpts.ExcludePaths = []string{chatRepo}
+		exclOpts.Force = true
+		if _, err := config.WriteUserConfig(exclUCPath, exclOpts); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name string
+			repo string
+			home string
+		}{
+			{"light", lightRepo, home},
+			{"disabled", disRepo, home},
+			{"global_chat", chatRepo, home},
+			{"excluded", chatRepo, exclHome},
+		} {
+			r, err := CheckFindingsHygiene(ctx, tc.repo, HygieneOptions{
+				RequireZeroOpen:      true,
+				RequireCompleted:     true,
+				RequireClearedActive: true,
+				HomeDir:              tc.home,
+			})
+			if err != nil || !r.OK || r.UnclearedActiveIDs == nil || len(r.UnclearedActiveIDs) != 0 {
+				t.Errorf("%s: expected clean skip with non-nil empty UnclearedActiveIDs, got err=%v rep=%+v", tc.name, err, r)
+			}
+		}
+	})
 }

@@ -63,15 +63,15 @@ Scale ceremony to `[stewardkit].profile`:
 
 ### 4. Pre/Post Test Proof & Coherent Lossless Execution
 
-1. **Green baseline proof (before editing):** run **`stewardkit simplify-proof --save-baseline-tests`** (using `[stewardkit.tests].command` or `--test-cmd <cmd>`, executing directly without a shell and recording a zero-footprint external baseline proof record with its command hash) and confirm a clean green baseline. Stop if baseline tests fail — never refactor on top of red tests.
+1. **Green baseline proof (before editing):** run the repository's own test command directly (e.g., `[stewardkit.tests].command` or the project's standard test suite) and confirm a clean green baseline. Stop if baseline tests fail — never refactor on top of red tests.
 2. **Coherent lossless edits:** perform a whole-round coherence check (`steward-orchestrate`), then apply all approved simplifications atomically in one coherent round (delegate to matched specialist(s) with disjoint file ownership when subagents are active; run Implementer hat inline under `single-agent`/fallback). Never mix feature changes or bug fixes into the refactoring diff.
-3. **Green post-refactor proof & Bar checks:** run **`stewardkit simplify-proof --verify-post-tests`** (re-running the identical test command to green and verifying an exact command-hash match against the saved baseline proof), run **`stewardkit check-tests`** (when `bar.require_tests_doc_parity = true`, updating `docs.tests` via `stewardkit check-tests --scaffold --write [--prune-extra]` if helper tests changed), and verify **`stewardkit check-bar`** passes cleanly.
+3. **Green post-refactor proof & Bar checks:** re-run the identical repository test command directly after refactoring to prove identical green tests, run **`stewardkit check-tests`** (when `bar.require_tests_doc_parity = true`, updating `docs.tests` via `stewardkit check-tests --scaffold --write [--prune-extra]` if helper tests changed), and verify **`stewardkit check-bar`** passes cleanly.
 
 ### 5. Mandatory Frozen `steward-sweep` & Delivery
 
-1. Every simplification change MUST clear a full frozen read-only **`steward-sweep`** before delivery: checkpoint commit (pushing per `git.push_policy`; delegated when subagents active), `stewardkit sweep-prep`, frozen read-only review (plus security/performance audits if triggered), independent triage (`profile != light`), Round 2+ pre-commit Fix-Verification Triage via `stewardkit sweep-prep --pre-commit` for any fix round, and fresh re-review until **0 kept findings** and 0 open owner calls.
+1. Every simplification change MUST clear a full frozen read-only **`steward-sweep`** before delivery: checkpoint commit (`git commit`, pushing per `git.push_policy`; delegated when subagents active), `stewardkit sweep-prep`, frozen read-only review (plus security/performance audits if triggered), independent triage (`profile != light`), Round 2+ pre-commit Fix-Verification Triage via `stewardkit sweep-prep --pre-commit` for any fix round, and fresh re-review until **0 kept findings** and 0 open owner calls.
 2. Never push any post-sweep code or test edit without a fresh re-sweep.
-3. Deliver per `git.delivery_mode` (`pull-request` / `direct-merge`) after `stewardkit check-delivery` passes (never merge PRs before required CI/status checks pass), then run **`stewardkit cleanup`**.
+3. Deliver per `git.delivery_mode` (`pull-request` / `direct-merge`) after `stewardkit check-bar` and `stewardkit sweep-verify` pass (protected natively on `git push` by `stewardkit hooks run pre-push`; never merge PRs before required `gh pr checks` / CI status checks pass), then manually remove any ephemeral temp scratchpads/`--basetemp` without following symlinks.
 
 ## Pitfalls
 
@@ -85,5 +85,5 @@ Scale ceremony to `[stewardkit].profile`:
 
 1. Work lives on a feature branch (never `git.default_branch`), and deterministic simplification analysis ran via automatic `stewardkit sweep-prep` (`simplify.auto_sweep = true`, `owner_checkin_required = false`) or explicit `stewardkit sweep-prep --simplify` (with Owner Plan Check-In approved for `--scope` or `--baseline`).
 2. Read-only discovery bound a matched `refactoring` specialist (`Loaded skill: ...` or `[tailored]`) and independent triage (`profile != light`) bound a distinct `triage` specialist (or dedicated single-agent hats without fabricating delegation), enforcing Lossless Invariants, Rule-of-Three, and zero-caller verification.
-3. Identical pre-refactor and post-refactor test runs are green (verified via `stewardkit simplify-proof --save-baseline-tests` and `--verify-post-tests`), `stewardkit check-bar` passes, and `stewardkit check-tests` passes when `bar.require_tests_doc_parity = true`.
-4. The refactored diff cleared a full frozen `steward-sweep` with **0 kept findings** (including Round 2+ pre-commit Fix-Verification Triage if fixes occurred), passed `stewardkit check-delivery`, and completed `stewardkit cleanup`.
+3. Identical pre-refactor and post-refactor test runs of the repository's test command are green, `stewardkit check-bar` passes, and `stewardkit check-tests` passes when `bar.require_tests_doc_parity = true`.
+4. The refactored diff cleared a full frozen `steward-sweep` with **0 kept findings** (including Round 2+ pre-commit Fix-Verification Triage if fixes occurred), passed `stewardkit check-bar`, `stewardkit sweep-verify`, native `pre-push` hook enforcement, and required CI checks, and cleaned up ephemeral temps without following symlinks.

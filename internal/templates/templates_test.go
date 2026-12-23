@@ -319,7 +319,10 @@ func TestAllStarterDocScaffolds(t *testing.T) {
 	if nitsReadme != templates.ScaffoldNitsReadme(baseCfg) {
 		t.Error("ScaffoldNitsReadme should be invariant across configs")
 	}
-	if len(nitsReadme) != 1570 || sha256Hex(nitsReadme) != "fae8124c4953aab51f8be2bf31c2f59fac6dc06a34ecb3b5bfdd38ce6542bf25" {
-		t.Errorf("nits readme drifted from v0.9.0: len=%d sha256=%s", len(nitsReadme), sha256Hex(nitsReadme))
+	if len(nitsReadme) != 1328 || sha256Hex(nitsReadme) != "14b587fd66059252908714018ceb2867f01aa7fb48fcfa6a377d4cbb67ba7914" {
+		t.Errorf("nits readme drifted: len=%d sha256=%s", len(nitsReadme), sha256Hex(nitsReadme))
+	}
+	if strings.Contains(nitsReadme, "sync-github") {
+		t.Error("nits readme must not mention removed nits sync-github command")
 	}
 }

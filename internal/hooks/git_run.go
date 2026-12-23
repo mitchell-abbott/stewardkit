@@ -14,6 +14,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
@@ -1058,13 +1059,13 @@ func checkPrePushSweepReceipt(
 	explicitBaseSet, caseInsensitive, hasHead bool,
 	updates []prePushUpdate,
 	opts GitHookOptions,
-) checks.CheckResult {
+) (checks.CheckResult, bool) {
 	if strings.EqualFold(strings.TrimSpace(cfg.Git.PushPolicy), "every-commit") {
 		return checks.CheckResult{
 			Name:   "sweep_receipt",
 			Status: checks.StatusPass,
 			Detail: "push_policy=every-commit: sweep receipt verification deferred until delivery",
-		}
+		}, false
 	}
 
 	var branchUpdates []prePushUpdate
@@ -1079,20 +1080,20 @@ func checkPrePushSweepReceipt(
 				Name:   "sweep_receipt",
 				Status: checks.StatusFail,
 				Detail: "Hard Ban #2 (fail-closed): no pre-push ref updates could be determined for HEAD",
-			}
+			}, false
 		}
 		if len(updates) == 0 {
 			return checks.CheckResult{
 				Name:   "sweep_receipt",
 				Status: checks.StatusPass,
 				Detail: "unborn HEAD: no branch commits to verify",
-			}
+			}, false
 		}
 		return checks.CheckResult{
 			Name:   "sweep_receipt",
 			Status: checks.StatusPass,
 			Detail: "no non-delete branch commits being pushed",
-		}
+		}, false
 	}
 
 	baseSHA, baseErr := resolveBaseCommitSHA(ctx, gitTop, diffBase)
@@ -1101,7 +1102,7 @@ func checkPrePushSweepReceipt(
 			Name:   "sweep_receipt",
 			Status: checks.StatusFail,
 			Detail: fmt.Sprintf("Hard Ban #2 (un-swept push blocked): %s", prescreens.SanitizeSubprocessErrorText(baseErr.Error())),
-		}
+		}, false
 	}
 
 	type verifyOutcome struct {
@@ -1110,9 +1111,11 @@ func checkPrePushSweepReceipt(
 	}
 	verifiedBySHA := make(map[string]verifyOutcome, len(branchUpdates))
 	var receiptProblems []string
+	allZeroChangeExit := true
 
 	for _, u := range branchUpdates {
 		if explicitBaseSet && isSelfReferentialPrePushBase(normalizedBase, diffBase, u, caseInsensitive) {
+			allZeroChangeExit = false
 			receiptProblems = append(receiptProblems, fmt.Sprintf(
 				"%s: base ref %q cannot match pushed branch ref",
 				prescreens.RedactSecretsInText(u.RemoteRef),
@@ -1134,7 +1137,7 @@ func checkPrePushSweepReceipt(
 					Name:   "sweep_receipt",
 					Status: checks.StatusFail,
 					Detail: fmt.Sprintf("Hard Ban #2 (un-swept push blocked): %s", prescreens.SanitizeSubprocessErrorText(ctxErr.Error())),
-				}
+				}, false
 			}
 
 			vRes, vErr := sweepreceipt.VerifyReceipt(ctx, resolvedRepo, sweepreceipt.VerifyOptions{
@@ -1156,6 +1159,9 @@ func checkPrePushSweepReceipt(
 			outcome = verifyOutcome{res: vRes, err: vErr}
 			verifiedBySHA[shaKey] = outcome
 		}
+		if outcome.err != nil || outcome.res == nil || !outcome.res.ZeroChangeExit {
+			allZeroChangeExit = false
+		}
 		if problem := formatReceiptVerifyProblem(u.RemoteRef, outcome.res, outcome.err); problem != "" {
 			receiptProblems = append(receiptProblems, problem)
 		}
@@ -1166,13 +1172,106 @@ func checkPrePushSweepReceipt(
 			Name:   "sweep_receipt",
 			Status: checks.StatusFail,
 			Detail: fmt.Sprintf("Hard Ban #2 (un-swept push blocked): %s", strings.Join(receiptProblems, " | ")),
-		}
+		}, false
 	}
 	return checks.CheckResult{
 		Name:   "sweep_receipt",
 		Status: checks.StatusPass,
 		Detail: fmt.Sprintf("verified sweep receipt for %d pushed branch ref(s)", len(branchUpdates)),
+	}, allZeroChangeExit
+}
+
+func checkPrePushFindingsHygiene(
+	ctx context.Context,
+	resolvedRepo string,
+	cfg *config.Config,
+	diffBase string,
+	caseInsensitive, hasHead, selfRefPush, allZeroChangeExit bool,
+	updates []prePushUpdate,
+	opts GitHookOptions,
+) checks.CheckResult {
+	if cfg == nil || cfg.Mode == config.ModeExcluded {
+		return checks.CheckResult{
+			Name:   "findings_hygiene",
+			Status: checks.StatusPass,
+			Detail: "excluded by user config",
+		}
 	}
+	if strings.EqualFold(strings.TrimSpace(cfg.Profile), "light") {
+		return checks.CheckResult{
+			Name:   "findings_hygiene",
+			Status: checks.StatusPass,
+			Detail: "skipped in light profile",
+		}
+	}
+	pushPolicy := strings.TrimSpace(cfg.Git.PushPolicy)
+	if pushPolicy != "" && !strings.EqualFold(pushPolicy, "on-delivery") {
+		return checks.CheckResult{
+			Name:   "findings_hygiene",
+			Status: checks.StatusPass,
+			Detail: fmt.Sprintf("push_policy=%s: findings completion check deferred until delivery", pushPolicy),
+		}
+	}
+	if selfRefPush {
+		return checks.CheckResult{
+			Name:   "findings_hygiene",
+			Status: checks.StatusPass,
+			Detail: "skipped due to self-referential base ref",
+		}
+	}
+	hasBranchUpdate := false
+	for _, u := range updates {
+		if isPrePushBranchUpdate(u, caseInsensitive) {
+			hasBranchUpdate = true
+			break
+		}
+	}
+	if !hasHead || !hasBranchUpdate {
+		return checks.CheckResult{
+			Name:   "findings_hygiene",
+			Status: checks.StatusPass,
+			Detail: "no non-delete branch commits being pushed",
+		}
+	}
+	if cfg.Mode == config.ModeProject && strings.TrimSpace(cfg.Docs.Findings) == "" {
+		return checks.CheckResult{
+			Name:   "findings_hygiene",
+			Status: checks.StatusPass,
+			Detail: "findings disabled",
+		}
+	}
+	if cfg.Mode == config.ModeGlobal && cfg.Projectless.StateMode != "external" {
+		return checks.CheckResult{
+			Name:   "findings_hygiene",
+			Status: checks.StatusPass,
+			Detail: "global chat mode",
+		}
+	}
+	if allZeroChangeExit {
+		return checks.CheckResult{
+			Name:   "findings_hygiene",
+			Status: checks.StatusPass,
+			Detail: "zero non-exempt changes: findings completion check skipped",
+		}
+	}
+	rep, err := findings.CheckFindingsHygiene(ctx, resolvedRepo, findings.HygieneOptions{
+		BaseRef:              diffBase,
+		RequireZeroOpen:      true,
+		RequireCompleted:     true,
+		RequireClearedActive: true,
+		HomeDir:              opts.HomeDir,
+		Config:               cfg,
+		Env:                  opts.Env,
+		Platform:             opts.Platform,
+	})
+	if err != nil {
+		return checks.CheckResult{
+			Name:   "findings_hygiene",
+			Status: checks.StatusFail,
+			Detail: fmt.Sprintf("findings hygiene check failed: %s", prescreens.SanitizeSubprocessErrorText(err.Error())),
+		}
+	}
+	return rep.Check
 }
 
 func runPrePushHook(
@@ -1215,12 +1314,15 @@ func runPrePushHook(
 		barCheck = runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, diffBase, explicitBaseSet, hasHead, isInitialRepoCommit, allowProtected, false, opts.HomeDir)
 	}
 
-	results := make([]checks.CheckResult, 0, 5)
+	sweepCheck, allZeroChangeExit := checkPrePushSweepReceipt(ctx, resolvedRepo, gitTop, repoSubpath, cfg, diffBase, normalizedBase, explicitBaseSet, caseInsensitive, hasHead, updates, opts)
+
+	results := make([]checks.CheckResult, 0, 6)
 	results = append(results, checkPrePushNoForcePush(ctx, gitTop, updates))
 	results = append(results, checkPrePushDefaultBranch(cfg, defaultBranch, caseInsensitive, allowDefaultBranch, updates))
-	results = append(results, checkPrePushSweepReceipt(ctx, resolvedRepo, gitTop, repoSubpath, cfg, diffBase, normalizedBase, explicitBaseSet, caseInsensitive, hasHead, updates, opts))
+	results = append(results, sweepCheck)
 	results = append(results, barCheck)
 	results = append(results, runTestsParityHookCheck(resolvedRepo, cfg))
+	results = append(results, checkPrePushFindingsHygiene(ctx, resolvedRepo, cfg, diffBase, caseInsensitive, hasHead, selfRefPush, allZeroChangeExit, updates, opts))
 	return results, nil
 }
 

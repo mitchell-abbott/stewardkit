@@ -150,10 +150,14 @@ func TestPR2CLICommandsHumanJSONErrorsAndSanitization(t *testing.T) {
 		t.Errorf("sync fix human: code=%d out=%q err=%q", code, fixHuman, errOut)
 	}
 
-	// 3. scaffold-ci (human + JSON + --with-check-bar --with-sync-nits --force)
-	code, sciOut, errOut := runCLI(t, nil, "scaffold-ci", repo, "--with-check-bar", "--with-sync-nits", "--force")
-	if code != 0 || !strings.Contains(sciOut, "stewardkit-ci.yml") || !strings.Contains(sciOut, "stewardkit-sync-nits.yml") {
+	// 3. scaffold-ci (human + JSON + --with-check-bar --force; removed --with-sync-nits exits 2)
+	code, sciOut, errOut := runCLI(t, nil, "scaffold-ci", repo, "--with-check-bar", "--force")
+	if code != 0 || !strings.Contains(sciOut, "stewardkit-ci.yml") {
 		t.Errorf("scaffold-ci human failed: code=%d out=%q err=%q", code, sciOut, errOut)
+	}
+	code, _, errOut = runCLI(t, nil, "scaffold-ci", repo, "--with-sync-nits")
+	if code != 2 || !strings.Contains(errOut, "unknown flag") {
+		t.Errorf("scaffold-ci --with-sync-nits expected exit 2 unknown flag, got code=%d stderr=%q", code, errOut)
 	}
 	// Invalid base branch fails with exit code 1
 	code, _, errOut = runCLI(t, nil, "scaffold-ci", repo, "--base-branch", "bad branch;rm")

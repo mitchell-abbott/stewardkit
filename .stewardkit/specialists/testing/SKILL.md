@@ -5,7 +5,7 @@ tailored: true
 domain: testing
 stewardkit_version: "1.3.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "beae71ccf85112ed13dcc9437a715e3a7d77e3ee875ceb19b882884fb3a7756a"
+rules_hash: "71cbe94a8a3a0ffa49ff440ed5e84fc178311dc0081d05f1fba90e6159bf135b"
 generated_at: "2026-12-22T22:35:00Z"
 ---
 

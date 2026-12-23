@@ -1971,7 +1971,7 @@ func CheckTestsParity(ctx context.Context, repoRoot string, cfg *config.Config) 
 }
 
 // CheckDocReaders runs the universal 27-language doc-reader scan used by
-// sweep-prep and check-delivery when full tests.md parity is disabled or in Global Mode.
+// sweep-prep when full tests.md parity is disabled or in Global Mode.
 func CheckDocReaders(ctx context.Context, repoRoot string, cfg *config.Config) checks.CheckResult {
 	_ = ctx
 	if cfg == nil {
@@ -3058,9 +3058,8 @@ func checkScaffoldCIDrift(ctx context.Context, root string, cfg *config.Config, 
 		return res, true
 	}
 	ciContent, ciExists, ciErr := readOptionalWorkflowInOpenRoot(rootHandle, root, scaffoldci.CIWorkflowRel)
-	nitsContent, nitsExists, nitsErr := readOptionalWorkflowInOpenRoot(rootHandle, root, scaffoldci.SyncNitsWorkflowRel)
 	_ = rootHandle.Close()
-	if !ciExists && !nitsExists {
+	if !ciExists {
 		return checks.CheckResult{}, false
 	}
 	if ciErr != nil {
@@ -3071,23 +3070,11 @@ func checkScaffoldCIDrift(ctx context.Context, root string, cfg *config.Config, 
 		}
 		return res, true
 	}
-	if nitsErr != nil {
-		res := checks.CheckResult{
-			Name:   "scaffold_ci_drift",
-			Status: checks.StatusWarn,
-			Detail: prescreens.RedactSecretsInText(fmt.Sprintf("unable to inspect %s: %v", scaffoldci.SyncNitsWorkflowRel, nitsErr)),
-		}
-		return res, true
-	}
 
 	withCheckBar := strings.Contains(ciContent, "check-bar")
 	pinVersion := scaffoldci.ExtractPinnedVersionFromWorkflow(ciContent)
-	if pinVersion == "" && nitsExists {
-		pinVersion = scaffoldci.ExtractPinnedVersionFromWorkflow(nitsContent)
-	}
 	rep, serr := scaffoldci.ScaffoldCI(ctx, root, scaffoldci.Options{
 		WithCheckBar: withCheckBar,
-		WithSyncNits: nitsExists,
 		PinVersion:   pinVersion,
 		Check:        true,
 		Config:       cfg,
@@ -3108,7 +3095,7 @@ func checkScaffoldCIDrift(ctx context.Context, root string, cfg *config.Config, 
 		}
 		return res, true
 	}
-	resyncCmd := scaffoldci.FormatResyncCommand(withCheckBar, nitsExists, rep.BaseBranch, cfg.Git.DefaultBranch, pinVersion)
+	resyncCmd := scaffoldci.FormatResyncCommand(withCheckBar, rep.BaseBranch, cfg.Git.DefaultBranch, pinVersion)
 	res := checks.CheckResult{
 		Name:   "scaffold_ci_drift",
 		Status: checks.StatusWarn,

@@ -38,12 +38,3 @@
   pass_filenames: false
   always_run: true
   stages: [pre-push]
-
-- id: stewardkit-check-delivery
-  name: stewardkit check-delivery --skip-ci
-  description: Verify delivery readiness gates (working tree, branch, sweep receipt, sync, tests, Bar) before pushing.
-  entry: stewardkit check-delivery --skip-ci
-  language: system
-  pass_filenames: false
-  always_run: true
-  stages: [pre-push]

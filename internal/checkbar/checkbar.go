@@ -725,8 +725,8 @@ func RunPorcelainStatusZ(ctx context.Context, gitToplevel, scope, untrackedMode 
 }
 
 // RunRepoSyncAndDocChecks executes the folded repo_sync and tests_parity /
-// doc_readers checks shared by sweep-prep and check-delivery across Project
-// Mode and Global Mode, failing closed on ModeExcluded.
+// doc_readers checks shared by sweep-prep across Project Mode and Global Mode,
+// failing closed on ModeExcluded.
 func RunRepoSyncAndDocChecks(
 	ctx context.Context,
 	repoRoot string,
@@ -3713,9 +3713,8 @@ func CheckFoldedGitBarGates(
 	return protCheck, specGenCheck, intentPropCheck, nil
 }
 
-// ResolvedGitInput supplies pre-resolved git metadata so callers like
-// check-delivery can run specialist_generated_at and intent_propagation without
-// re-running rev-parse, merge-base, core.ignorecase, diff, or (on clean trees
+// ResolvedGitInput supplies pre-resolved git metadata so callers can run
+// specialist_generated_at and intent_propagation without re-running rev-parse, merge-base, core.ignorecase, diff, or (on clean trees
 // or when WorktreeChangedPaths is supplied) working-tree status.
 type ResolvedGitInput struct {
 	GitToplevel           string

@@ -323,13 +323,13 @@ func TestRepoGitHubWorkflowsSecurityContract(t *testing.T) {
 		}
 	}
 	sort.Strings(wfFiles)
-	if len(wfFiles) < 6 {
-		t.Fatalf("expected at least 6 workflow files under .github/workflows, found %d", len(wfFiles))
+	if len(wfFiles) < 5 {
+		t.Fatalf("expected at least 5 workflow files under .github/workflows, found %d", len(wfFiles))
 	}
 
 	requiredWorkflows := map[string]bool{
 		"ci.yml": false, "codeql.yml": false, "pr-target-branch.yml": false,
-		"release.yml": false, "sync-nits.yml": false, "sync-release.yml": false,
+		"release.yml": false, "sync-release.yml": false,
 	}
 	workflowContents := make(map[string]string, len(wfFiles))
 	for _, wfPath := range wfFiles {
@@ -649,7 +649,6 @@ func TestAllCLISubcommandsErrorEnvelopeAndExitCodes(t *testing.T) {
 		"nits lint":            {"--json", brokenRepo},
 		"nits archive":         {"--json", brokenRepo},
 		"nits list":            {"--json", brokenRepo},
-		"nits sync-github":     {"--json", brokenRepo},
 		"findings record":      {"--id", "F1", "--status", "open", "--summary", "t", "--json", brokenRepo},
 		"findings drop":        {"--id", "F1", "--reason", "r", "--json", brokenRepo},
 		"findings complete":    {"--summary", "done", "--json", brokenRepo},
@@ -659,7 +658,6 @@ func TestAllCLISubcommandsErrorEnvelopeAndExitCodes(t *testing.T) {
 		"sweep-prep":           {"--json", brokenRepo},
 		"sweep-stamp":          {"--pass", "code-review", "--repo", brokenRepo, "--json"},
 		"sweep-verify":         {"--repo", brokenRepo, "--json"},
-		"simplify-proof":       {"--json", brokenRepo},
 		"skills list":          {"--json", brokenRepo},
 		"skills match":         {"--repo", brokenRepo, "--json", "backend"},
 		"skills tailor-brief":  {"--domain", "backend", "--repo", brokenRepo, "--json"},
@@ -669,11 +667,6 @@ func TestAllCLISubcommandsErrorEnvelopeAndExitCodes(t *testing.T) {
 		"skills cache list":    {"--repo", brokenRepo, "--json"},
 		"skills cache prune":   {"--repo", brokenRepo, "--json"},
 		"skills cache clear":   {"--repo", brokenRepo, "--json"},
-		"branch start":         {"feat/x", "--json", brokenRepo},
-		"checkpoint":           {"--json", brokenRepo},
-		"check-delivery":       {"--json", brokenRepo},
-		"deliver":              {"--json", brokenRepo},
-		"cleanup":              {"--json", brokenRepo},
 	}
 
 	// Pure in-memory read-only `cobra.NoArgs` commands that inspect only compiled
@@ -843,9 +836,7 @@ func TestTestHygieneASTContract(t *testing.T) {
 
 	// Explicitly allowlisted real subprocess kill-timeout verification tests ONLY.
 	allowedTimeSleep := map[string]bool{
-		"internal/delivery/delivery_test.go:TestResolveGhExecutableWithBlocked_MonorepoSubdirAndCheckDelivery": true,
-		"internal/gitutil/gitutil_test.go:TestRunGitTimeoutAndWaitDelay":                                       true,
-		"internal/nits/nits_test.go:TestDefaultGhRunnerAllowlistSafeResolutionAndGitEnv":                       true,
+		"internal/gitutil/gitutil_test.go:TestRunGitTimeoutAndWaitDelay": true,
 	}
 
 	var testFiles []string

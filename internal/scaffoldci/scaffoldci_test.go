@@ -205,9 +205,6 @@ func TestScaffoldCIDefaultWorkflowSecurityAndExactStructure(t *testing.T) {
 	if strictRep.Actions[0].RelPath != CIWorkflowRel || strictRep.Actions[0].Status != "created" {
 		t.Fatalf("unexpected strict action: %+v", strictRep.Actions[0])
 	}
-	if _, err := os.Lstat(filepath.Join(strictRepo, SyncNitsWorkflowRel)); err == nil {
-		t.Fatal("sync-nits workflow must not be created by default")
-	}
 
 	strictBytes, err := os.ReadFile(filepath.Join(strictRepo, CIWorkflowRel))
 	if err != nil {
@@ -295,23 +292,21 @@ func TestScaffoldCIWithCheckBarAndSyncNits(t *testing.T) {
 	tmp := t.TempDir()
 	cfg := mustDefaultConfigForProfile(t, "standard")
 	cfg.Harnesses = []string{"claude"}
-	cfg.Docs.NitsDir = "custom/nits-log"
 
 	repo := filepath.Join(tmp, "full_opts_repo")
 	mustWriteProjectConfig(t, repo, cfg)
 
 	rep, err := ScaffoldCI(context.Background(), repo, Options{
 		WithCheckBar: true,
-		WithSyncNits: true,
 		BaseBranch:   strPtr("release/v2"),
 	})
 	if err != nil {
 		t.Fatalf("ScaffoldCI failed: %v", err)
 	}
-	if !rep.OK || rep.BaseBranch != "release/v2" || len(rep.Actions) != 2 {
+	if !rep.OK || rep.BaseBranch != "release/v2" || len(rep.Actions) != 1 {
 		t.Fatalf("unexpected report: %+v", rep)
 	}
-	if rep.Actions[0].RelPath != CIWorkflowRel || rep.Actions[1].RelPath != SyncNitsWorkflowRel {
+	if rep.Actions[0].RelPath != CIWorkflowRel {
 		t.Fatalf("unexpected action paths: %+v", rep.Actions)
 	}
 
@@ -335,93 +330,6 @@ func TestScaffoldCIWithCheckBarAndSyncNits(t *testing.T) {
 	if strings.Contains(ciText, "--doc-readers-only") {
 		t.Error("CI workflow must not duplicate --doc-readers-only when withCheckBar is true and parity is false")
 	}
-
-	nitsBytes, err := os.ReadFile(filepath.Join(repo, SyncNitsWorkflowRel))
-	if err != nil {
-		t.Fatal(err)
-	}
-	nitsText := string(nitsBytes)
-	assertWorkflowHardened(t, nitsText)
-
-	wantNitsLines := []string{
-		"name: Sync Nits to Issues",
-		"",
-		"on:",
-		"  pull_request:",
-		"    types: [closed]",
-		`    branches: ["release/v2"]`,
-		`    paths: ["custom/nits-log/**"]`,
-		"  workflow_dispatch:",
-		"    inputs:",
-		"      backfill_closed:",
-		`        description: "Backfill GitHub issues for archived/closed nits"`,
-		"        required: false",
-		"        type: boolean",
-		"        default: false",
-		"      dry_run:",
-		`        description: "Preview sync actions without creating or updating GitHub issues"`,
-		"        required: false",
-		"        type: boolean",
-		"        default: false",
-		"",
-		"permissions:",
-		"  contents: read",
-		"  issues: write",
-		"",
-		"concurrency:",
-		"  group: stewardkit-sync-nits",
-		"  cancel-in-progress: false",
-		"",
-		"jobs:",
-		"  sync-nits:",
-		"    # Merged fork PRs receive a read-only GITHUB_TOKEN on pull_request; sync them via workflow_dispatch.",
-		"    if: >-",
-		"      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release/v2') ||",
-		"      (github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository)",
-		"    runs-on: ubuntu-latest",
-		"    timeout-minutes: 10",
-		"    steps:",
-		"      - name: Checkout repository",
-		"        uses: " + PinnedCheckoutAction,
-		"        with:",
-		"          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}",
-		"          persist-credentials: false",
-		"",
-	}
-	wantNitsLines = append(wantNitsLines, renderInstallStewardKitStep("")...)
-	wantNitsLines = append(wantNitsLines,
-		"",
-		"      - name: Sync nits to GitHub Issues",
-		"        shell: bash",
-		"        env:",
-		"          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
-		"          INPUT_BACKFILL_CLOSED: ${{ inputs.backfill_closed }}",
-		"          INPUT_DRY_RUN: ${{ inputs.dry_run }}",
-		"        run: |",
-		"          set -euo pipefail",
-		`          args=(nits sync-github --repo "$GITHUB_REPOSITORY" --include-archive --no-write)`,
-		`          if [ "${INPUT_BACKFILL_CLOSED:-false}" = "true" ]; then`,
-		"            args+=(--backfill-closed)",
-		"          fi",
-		`          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then`,
-		"            args+=(--dry-run)",
-		"          fi",
-		`          `+StewardKitRunnerBin+` "${args[@]}"`,
-	)
-	assertWorkflowMatchesLines(t, "sync-nits workflow", nitsText, wantNitsLines)
-
-	// Disabled docs.nits_dir ("") fails closed before creating .github/workflows
-	noNitsCfg := mustDefaultConfigForProfile(t, "standard")
-	noNitsCfg.Docs.NitsDir = ""
-	noNitsRepo := filepath.Join(tmp, "no_nits_repo")
-	mustWriteProjectConfig(t, noNitsRepo, noNitsCfg)
-	var scErr *ScaffoldCIError
-	if _, err := ScaffoldCI(context.Background(), noNitsRepo, Options{WithSyncNits: true}); !errors.As(err, &scErr) || !strings.Contains(err.Error(), "nits_dir") {
-		t.Fatalf("expected ScaffoldCIError(nits_dir), got %v", err)
-	}
-	if _, err := os.Lstat(filepath.Join(noNitsRepo, ".github", "workflows")); err == nil {
-		t.Fatal("disabled nits_dir must fail before creating .github/workflows")
-	}
 }
 
 func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
@@ -434,11 +342,11 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 	mustWriteProjectConfig(t, repo, cfg)
 
 	// 1. Dry-run creates no files or directories
-	dry, err := ScaffoldCI(context.Background(), repo, Options{WithSyncNits: true, DryRun: true})
+	dry, err := ScaffoldCI(context.Background(), repo, Options{DryRun: true})
 	if err != nil {
 		t.Fatalf("dry-run failed: %v", err)
 	}
-	if !dry.DryRun || len(dry.Actions) != 2 || dry.Actions[0].Status != "created" || dry.Actions[1].Status != "created" {
+	if !dry.DryRun || len(dry.Actions) != 1 || dry.Actions[0].Status != "created" {
 		t.Fatalf("unexpected dry-run report: %+v", dry)
 	}
 	if _, err := os.Lstat(filepath.Join(repo, ".github", "workflows")); err == nil {
@@ -458,12 +366,12 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 		t.Fatal("dry-run must not create non-existent repo")
 	}
 
-	// 3. First real run creates both workflows
-	first, err := ScaffoldCI(context.Background(), repo, Options{WithSyncNits: true})
+	// 3. First real run creates workflow
+	first, err := ScaffoldCI(context.Background(), repo, Options{})
 	if err != nil {
 		t.Fatalf("first real run failed: %v", err)
 	}
-	if first.Actions[0].Status != "created" || first.Actions[1].Status != "created" {
+	if first.Actions[0].Status != "created" {
 		t.Fatalf("unexpected first run actions: %+v", first.Actions)
 	}
 	ciPath := filepath.Join(repo, CIWorkflowRel)
@@ -473,7 +381,7 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 	}
 
 	// 4. Second run is idempotent -> unchanged
-	second, err := ScaffoldCI(context.Background(), repo, Options{WithSyncNits: true})
+	second, err := ScaffoldCI(context.Background(), repo, Options{})
 	if err != nil {
 		t.Fatalf("second run failed: %v", err)
 	}
@@ -488,11 +396,11 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 	if err := os.WriteFile(ciPath, crlfBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	crlfRep, err := ScaffoldCI(context.Background(), repo, Options{WithSyncNits: true})
+	crlfRep, err := ScaffoldCI(context.Background(), repo, Options{})
 	if err != nil {
 		t.Fatalf("CRLF run failed: %v", err)
 	}
-	if crlfRep.Actions[0].Status != "unchanged" || crlfRep.Actions[1].Status != "unchanged" {
+	if crlfRep.Actions[0].Status != "unchanged" {
 		t.Fatalf("expected CRLF unchanged, got %+v", crlfRep.Actions)
 	}
 	afterCRLF, _ := os.ReadFile(ciPath)
@@ -505,11 +413,11 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 	if err := os.WriteFile(ciPath, customContent, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	skipped, err := ScaffoldCI(context.Background(), repo, Options{WithSyncNits: true})
+	skipped, err := ScaffoldCI(context.Background(), repo, Options{})
 	if err != nil {
 		t.Fatalf("skip run failed: %v", err)
 	}
-	if skipped.Actions[0].Status != "skipped" || !strings.Contains(skipped.Actions[0].Detail, "force") || skipped.Actions[1].Status != "unchanged" {
+	if skipped.Actions[0].Status != "skipped" || !strings.Contains(skipped.Actions[0].Detail, "force") {
 		t.Fatalf("unexpected skip actions: %+v", skipped.Actions)
 	}
 	if got, _ := os.ReadFile(ciPath); !bytes.Equal(got, customContent) {
@@ -517,7 +425,7 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 	}
 
 	// 7. Dry-run with --force reports updated without modifying file
-	dryForce, err := ScaffoldCI(context.Background(), repo, Options{WithSyncNits: true, Force: true, DryRun: true})
+	dryForce, err := ScaffoldCI(context.Background(), repo, Options{Force: true, DryRun: true})
 	if err != nil {
 		t.Fatalf("dry-force run failed: %v", err)
 	}
@@ -529,11 +437,11 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 	}
 
 	// 8. Real run with --force overwrites cleanly
-	forced, err := ScaffoldCI(context.Background(), repo, Options{WithSyncNits: true, Force: true})
+	forced, err := ScaffoldCI(context.Background(), repo, Options{Force: true})
 	if err != nil {
 		t.Fatalf("forced run failed: %v", err)
 	}
-	if forced.Actions[0].Status != "updated" || forced.Actions[0].Detail != "overwritten via --force" || forced.Actions[1].Status != "unchanged" {
+	if forced.Actions[0].Status != "updated" || forced.Actions[0].Detail != "overwritten via --force" {
 		t.Fatalf("unexpected forced actions: %+v", forced.Actions)
 	}
 	if got, _ := os.ReadFile(ciPath); !bytes.Equal(got, origCI) {
@@ -559,7 +467,7 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 		}
 	}
 	actionsAny, ok := decoded["actions"].([]any)
-	if !ok || len(actionsAny) != 2 {
+	if !ok || len(actionsAny) != 1 {
 		t.Fatalf("unexpected actions JSON: %v", decoded["actions"])
 	}
 	firstAct, ok := actionsAny[0].(map[string]any)
@@ -637,8 +545,8 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 			t.Errorf("--check must not create .github directory (err=%v)", statErr)
 		}
 
-		// Scaffold pinned workflows (--pin-version current + WithSyncNits), verify pinned TAG & no /releases/latest curl.
-		genRep, err := ScaffoldCI(ctx, pinRepo, Options{WithCheckBar: true, WithSyncNits: true, PinVersion: "current"})
+		// Scaffold pinned workflow (--pin-version current), verify pinned TAG & no /releases/latest curl.
+		genRep, err := ScaffoldCI(ctx, pinRepo, Options{WithCheckBar: true, PinVersion: "current"})
 		if err != nil {
 			t.Fatalf("ScaffoldCI pinned current failed: %v", err)
 		}
@@ -662,17 +570,6 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 		if gotPin := ExtractPinnedVersionFromWorkflow(strings.ReplaceAll(ciText, "\n", "\r\n")); gotPin != curWant {
 			t.Errorf("ExtractPinnedVersionFromWorkflow(CRLF CI) = %q, want %q", gotPin, curWant)
 		}
-		nitsRaw, err := os.ReadFile(filepath.Join(pinRepo, filepath.FromSlash(SyncNitsWorkflowRel)))
-		if err != nil {
-			t.Fatalf("read generated sync-nits workflow: %v", err)
-		}
-		nitsText := string(nitsRaw)
-		if gotPin := ExtractPinnedVersionFromWorkflow(nitsText); gotPin != curWant {
-			t.Errorf("ExtractPinnedVersionFromWorkflow(LF sync-nits) = %q, want %q", gotPin, curWant)
-		}
-		if gotPin := ExtractPinnedVersionFromWorkflow(strings.ReplaceAll(nitsText, "\n", "\r\n")); gotPin != curWant {
-			t.Errorf("ExtractPinnedVersionFromWorkflow(CRLF sync-nits) = %q, want %q", gotPin, curWant)
-		}
 		for _, negative := range []string{
 			"",
 			"TAG=\"${STEWARDKIT_VERSION:-latest}\"\r\n",
@@ -685,13 +582,13 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 			}
 		}
 
-		// --check auto-includes existing sync-nits workflow and returns OK=true when up to date.
+		// --check returns OK=true when up to date.
 		okRep, err := ScaffoldCI(ctx, pinRepo, Options{WithCheckBar: true, PinVersion: "current", Check: true})
 		if err != nil {
 			t.Fatalf("ScaffoldCI --check up-to-date failed: %v", err)
 		}
-		if !okRep.OK || len(okRep.Drifted) != 0 || len(okRep.Actions) != 2 {
-			t.Errorf("expected OK=true 2 up_to_date actions, got %+v", okRep)
+		if !okRep.OK || len(okRep.Drifted) != 0 || len(okRep.Actions) != 1 {
+			t.Errorf("expected OK=true 1 up_to_date action, got %+v", okRep)
 		}
 
 		// CRLF checkout on disk must NOT cause false drift under --check.
@@ -716,14 +613,14 @@ func TestScaffoldCIIdempotencyDryRunForceAndJSONSchema(t *testing.T) {
 		if driftRep.OK || len(driftRep.Drifted) != 1 || driftRep.Drifted[0] != CIWorkflowRel {
 			t.Errorf("expected drift on CIWorkflowRel, got %+v", driftRep)
 		}
-		wantResync := FormatResyncCommand(true, true, "main", "main", curWant)
+		wantResync := FormatResyncCommand(true, "main", "main", curWant)
 		if driftRep.Actions[0].Status != "drifted" || !strings.Contains(driftRep.Actions[0].Detail, wantResync) {
 			t.Errorf("expected status=drifted mentioning %q, got %+v", wantResync, driftRep.Actions[0])
 		}
-		if gotFmt := FormatResyncCommand(true, true, "release/next", "main", "v1.2.1"); gotFmt != "stewardkit scaffold-ci --with-check-bar --with-sync-nits --base-branch release/next --pin-version v1.2.1 --force" {
+		if gotFmt := FormatResyncCommand(true, "release/next", "main", "v1.2.1"); gotFmt != "stewardkit scaffold-ci --with-check-bar --base-branch release/next --pin-version v1.2.1 --force" {
 			t.Errorf("FormatResyncCommand = %q", gotFmt)
 		}
-		if gotBase := FormatResyncCommand(false, false, "main", "main", ""); gotBase != "stewardkit scaffold-ci --force" {
+		if gotBase := FormatResyncCommand(false, "main", "main", ""); gotBase != "stewardkit scaffold-ci --force" {
 			t.Errorf("FormatResyncCommand(default) = %q", gotBase)
 		}
 
@@ -780,89 +677,6 @@ func TestValidateWorkflowBranchAndNitsDir(t *testing.T) {
 		got, err := ValidateWorkflowBranch(okBranch)
 		if err != nil || got != okBranch {
 			t.Errorf("ValidateWorkflowBranch(%q) = (%q, %v)", okBranch, got, err)
-		}
-	}
-
-	// Strict docs.nits_dir validation (anchored, traversal, wildcards, expressions, control/newlines, quotes)
-	invalidNitsDirs := []string{
-		"",
-		"   ",
-		"/etc/nits",
-		`\\server\share\nits`,
-		"C:/nits",
-		"C:nits",
-		"foo:bar",
-		".",
-		"..",
-		"./docs/nits",
-		"docs/./nits",
-		"docs/../evil",
-		"docs//nits",
-		"//",
-		"docs/*",
-		"docs/?",
-		"docs/a+b",
-		"!docs/nits",
-		"docs/[a]",
-		"docs/${{ github.ref }}",
-		"docs/nits\ninjected: true",
-		"docs/nits\rinjected",
-		"\tdocs/nits",
-		"docs/nits\x1b",
-		"docs/nits\x7f",
-		"docs/nits\u0085",
-		"docs/nits\x85",
-		"docs/nits\u2028",
-		"docs/nits\u2029",
-		`docs/"nits"`,
-		"docs/'nits'",
-	}
-	baseRepo := filepath.Join(t.TempDir(), "nits_val_repo")
-	if err := os.MkdirAll(baseRepo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, badDir := range invalidNitsDirs {
-		badCfg, err := config.DefaultConfigForProfile("standard")
-		if err != nil {
-			t.Fatal(err)
-		}
-		badCfg.Docs.NitsDir = badDir
-		if _, err := ValidateNitsDirForWorkflow(badCfg); !errors.As(err, &scErr) || !strings.Contains(err.Error(), "nits_dir") {
-			t.Errorf("ValidateNitsDirForWorkflow(%q) should fail with nits_dir error, got %v", badDir, err)
-		}
-		if _, err := RenderSyncNitsWorkflow(badCfg, "main"); !errors.As(err, &scErr) {
-			t.Errorf("RenderSyncNitsWorkflow(%q) should fail, got %v", badDir, err)
-		}
-		if _, err := ScaffoldCI(context.Background(), baseRepo, Options{WithSyncNits: true, Config: badCfg}); !errors.As(err, &scErr) {
-			t.Errorf("ScaffoldCI(%q) should fail, got %v", badDir, err)
-		}
-	}
-	if _, err := os.Lstat(filepath.Join(baseRepo, ".github")); err == nil {
-		t.Fatal("invalid nits_dir must never create .github")
-	}
-
-	validCases := []struct {
-		raw  string
-		want string
-	}{
-		{"docs/nits", "docs/nits"},
-		{"custom/nits-log", "custom/nits-log"},
-		{"docs/nits/", "docs/nits"},
-		{`docs\nits`, "docs/nits"},
-	}
-	for _, tc := range validCases {
-		okCfg, _ := config.DefaultConfigForProfile("standard")
-		okCfg.Docs.NitsDir = tc.raw
-		got, err := ValidateNitsDirForWorkflow(okCfg)
-		if err != nil || got != tc.want {
-			t.Errorf("ValidateNitsDirForWorkflow(%q) = (%q, %v), want %q", tc.raw, got, err, tc.want)
-		}
-		rendered, err := RenderSyncNitsWorkflow(okCfg, "main")
-		if err != nil {
-			t.Fatalf("RenderSyncNitsWorkflow(%q) failed: %v", tc.raw, err)
-		}
-		if !strings.Contains(rendered, `paths: ["`+tc.want+`/**"]`) {
-			t.Errorf("rendered workflow missing paths filter for %q", tc.want)
 		}
 	}
 }
@@ -1048,26 +862,6 @@ func TestRenderWorkflowsDeterministicGoBinaryContract(t *testing.T) {
 			t.Errorf("CI(%+v) hasCheckBar=%v, want %v", tc, hasCheckBar, tc.wantCheckBarCmd)
 		}
 	}
-
-	cfg, err := config.DefaultConfigForProfile("standard")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Docs.NitsDir = "custom/nits-log"
-	nits1, err := RenderSyncNitsWorkflow(cfg, "release/v2")
-	if err != nil {
-		t.Fatalf("RenderSyncNitsWorkflow failed: %v", err)
-	}
-	nits2, err := RenderSyncNitsWorkflow(cfg, "release/v2")
-	if err != nil {
-		t.Fatalf("RenderSyncNitsWorkflow second render failed: %v", err)
-	}
-	nitsSum1 := sha256.Sum256([]byte(nits1))
-	nitsSum2 := sha256.Sum256([]byte(nits2))
-	if hex.EncodeToString(nitsSum1[:]) != hex.EncodeToString(nitsSum2[:]) {
-		t.Fatalf("RenderSyncNitsWorkflow is non-deterministic")
-	}
-	assertWorkflowHardened(t, nits1)
 }
 
 func TestValidateScaffoldCIPathsPropagatesSymlinkCheckErrors(t *testing.T) {

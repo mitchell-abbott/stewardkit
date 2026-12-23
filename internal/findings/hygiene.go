@@ -22,16 +22,17 @@ const maxFindingsArchiveFiles = 512
 
 // HygieneOptions configures CheckFindingsHygiene.
 type HygieneOptions struct {
-	BaseRef          string
-	DiffBase         string
-	StagedOnly       bool
-	Branch           string
-	RequireCompleted bool
-	RequireZeroOpen  bool
-	HomeDir          string
-	Config           *config.Config
-	Env              map[string]string
-	Platform         string
+	BaseRef              string
+	DiffBase             string
+	StagedOnly           bool
+	Branch               string
+	RequireCompleted     bool
+	RequireZeroOpen      bool
+	RequireClearedActive bool
+	HomeDir              string
+	Config               *config.Config
+	Env                  map[string]string
+	Platform             string
 }
 
 // HygieneReport is the structured result returned by CheckFindingsHygiene.
@@ -43,6 +44,8 @@ type HygieneReport struct {
 	List                   *FindingsListResult `json:"list,omitempty"`
 	DeletedDroppedIDs      []string            `json:"deleted_dropped_ids"`
 	MissingCompletionStamp bool                `json:"missing_completion_stamp"`
+	UnclearedActiveCount   int                 `json:"uncleared_active_count"`
+	UnclearedActiveIDs     []string            `json:"uncleared_active_ids"`
 }
 
 func redactCheckResult(c checks.CheckResult) checks.CheckResult {
@@ -58,7 +61,8 @@ func redactCheckResult(c checks.CheckResult) checks.CheckResult {
 func (r *HygieneReport) RedactedCopy() HygieneReport {
 	if r == nil {
 		return HygieneReport{
-			DeletedDroppedIDs: []string{},
+			DeletedDroppedIDs:  []string{},
+			UnclearedActiveIDs: []string{},
 		}
 	}
 	out := HygieneReport{
@@ -67,6 +71,8 @@ func (r *HygieneReport) RedactedCopy() HygieneReport {
 		Check:                  redactCheckResult(r.Check),
 		DeletedDroppedIDs:      prescreens.RedactStringSlice(r.DeletedDroppedIDs),
 		MissingCompletionStamp: r.MissingCompletionStamp,
+		UnclearedActiveCount:   r.UnclearedActiveCount,
+		UnclearedActiveIDs:     prescreens.RedactStringSlice(r.UnclearedActiveIDs),
 	}
 	if r.NonConvergenceCheck != nil {
 		nc := redactCheckResult(*r.NonConvergenceCheck)
@@ -95,7 +101,8 @@ func newSkippedHygieneReport(mode, detail string) *HygieneReport {
 			Status: checks.StatusPass,
 			Detail: detail,
 		},
-		DeletedDroppedIDs: []string{},
+		DeletedDroppedIDs:  []string{},
+		UnclearedActiveIDs: []string{},
 	}
 }
 
@@ -166,12 +173,23 @@ func CheckFindingsHygiene(ctx context.Context, repoRoot string, opts HygieneOpti
 		return nil, err
 	}
 
-	missingCompletion := false
-	if opts.RequireCompleted && list.Exists && targetBranch != "" {
-		missingCompletion = !hasBranchCompletionStamp(loaded.rawText, list.StorageMode, targetBranch)
+	hasCompletionStamp := false
+	if list.Exists && targetBranch != "" && (opts.RequireCompleted || list.StorageMode == "single_file") {
+		hasCompletionStamp = hasBranchCompletionStamp(loaded.rawText, list.StorageMode, targetBranch)
+	}
+	branchCompleted := list.Exists && list.StorageMode == "single_file" && targetBranch != "" && hasCompletionStamp
+	missingCompletion := opts.RequireCompleted && list.Exists && targetBranch != "" && !hasCompletionStamp
+
+	unclearedActiveIDs := []string{}
+	if list.Exists && list.StorageMode == "single_file" {
+		for _, item := range list.Items {
+			if item.Category != "dropped" {
+				unclearedActiveIDs = append(unclearedActiveIDs, item.ID)
+			}
+		}
 	}
 
-	hygieneCheck, ok := buildFindingsHygieneCheck(list, opts, targetBranch, deletedDroppedIDs, missingCompletion)
+	hygieneCheck, ok := buildFindingsHygieneCheck(list, opts, targetBranch, deletedDroppedIDs, missingCompletion, branchCompleted)
 	nonConvCheck := buildNonConvergenceCheck(list)
 
 	return &HygieneReport{
@@ -182,6 +200,8 @@ func CheckFindingsHygiene(ctx context.Context, repoRoot string, opts HygieneOpti
 		List:                   list,
 		DeletedDroppedIDs:      deletedDroppedIDs,
 		MissingCompletionStamp: missingCompletion,
+		UnclearedActiveCount:   len(unclearedActiveIDs),
+		UnclearedActiveIDs:     unclearedActiveIDs,
 	}, nil
 }
 
@@ -191,6 +211,7 @@ func buildFindingsHygieneCheck(
 	targetBranch string,
 	deletedDroppedIDs []string,
 	missingCompletion bool,
+	branchCompleted bool,
 ) (checks.CheckResult, bool) {
 	var failReasons []string
 	if opts.RequireZeroOpen && list.OpenCount > 0 {
@@ -216,6 +237,23 @@ func buildFindingsHygieneCheck(
 	}
 	if missingCompletion {
 		failReasons = append(failReasons, fmt.Sprintf("missing completion stamp for branch %s", targetBranch))
+	}
+	if list.Exists && list.StorageMode == "single_file" && (opts.RequireClearedActive || branchCompleted) {
+		if opts.RequireZeroOpen {
+			if remaining := list.ClosedCount + list.OpenFollowupCount; remaining > 0 {
+				failReasons = append(failReasons, fmt.Sprintf(
+					"%d uncleared active finding row(s) in single-file ledger (closed=%d, followup=%d); run 'stewardkit findings complete --summary \"...\"' to clear active rows while preserving Dropped rows",
+					remaining, list.ClosedCount, list.OpenFollowupCount,
+				))
+			}
+		} else {
+			if unclearedCount := list.OpenCount + list.ClosedCount + list.OpenFollowupCount; unclearedCount > 0 {
+				failReasons = append(failReasons, fmt.Sprintf(
+					"%d uncleared active finding row(s) in completed single-file ledger (open=%d, closed=%d, followup=%d); run 'stewardkit findings complete --summary \"...\"' to clear active rows while preserving Dropped rows",
+					unclearedCount, list.OpenCount, list.ClosedCount, list.OpenFollowupCount,
+				))
+			}
+		}
 	}
 
 	if len(failReasons) > 0 {

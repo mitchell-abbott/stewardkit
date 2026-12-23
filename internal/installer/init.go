@@ -369,7 +369,6 @@ func prevalidateInitTargets(
 	if opts.ScaffoldCI {
 		if _, err := scaffoldci.ScaffoldCI(ctx, root, scaffoldci.Options{
 			WithCheckBar: false,
-			WithSyncNits: false,
 			Force:        opts.Force,
 			DryRun:       true,
 			Config:       cfg,
@@ -455,7 +454,6 @@ func applyInitScaffolds(
 	if opts.ScaffoldCI {
 		ciReport, err := scaffoldci.ScaffoldCI(ctx, root, scaffoldci.Options{
 			WithCheckBar: false,
-			WithSyncNits: false,
 			Force:        opts.Force,
 			DryRun:       opts.DryRun,
 			Config:       cfg,
