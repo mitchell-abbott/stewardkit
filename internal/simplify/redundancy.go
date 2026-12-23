@@ -30,7 +30,7 @@ func scanRedundancyPatterns(
 	switch spec.family {
 	case familyBrace:
 		if spec.id == langShader {
-			braceMatch := buildMatchingBraceMap(tokens)
+			braceMatch := buildMatchingDelimMap(tokens, "{", "}")
 			patterns = append(patterns, scanBraceIfRedundancies(relPath, spec.id, tokens, braceMatch)...)
 		} else {
 			braceMatch, parenMatch := buildMatchingDelimMaps(tokens)
@@ -74,41 +74,24 @@ func sortAndCapRedundancyPatterns(patterns []RedundancyPattern) []RedundancyPatt
 	return patterns
 }
 
-// buildMatchingBraceMap precomputes matching `{` <-> `}` indices in strictly O(N) time.
-func buildMatchingBraceMap(tokens []token) []int {
+// buildMatchingDelimMap precomputes matching open <-> close punctuation token indices in strictly O(N) time.
+func buildMatchingDelimMap(tokens []token, open, close string) []int {
 	match := make([]int, len(tokens))
 	for i := range match {
 		match[i] = -1
 	}
 	var stack []int
 	for i, tok := range tokens {
-		if tok.kind == tokPunct && tok.text == "{" {
-			stack = append(stack, i)
-		} else if tok.kind == tokPunct && tok.text == "}" && len(stack) > 0 {
-			open := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			match[open] = i
-			match[i] = open
+		if tok.kind != tokPunct {
+			continue
 		}
-	}
-	return match
-}
-
-// buildMatchingParenMap precomputes matching `(` <-> `)` indices in strictly O(N) time.
-func buildMatchingParenMap(tokens []token) []int {
-	match := make([]int, len(tokens))
-	for i := range match {
-		match[i] = -1
-	}
-	var stack []int
-	for i, tok := range tokens {
-		if tok.kind == tokPunct && tok.text == "(" {
+		if tok.text == open {
 			stack = append(stack, i)
-		} else if tok.kind == tokPunct && tok.text == ")" && len(stack) > 0 {
-			open := stack[len(stack)-1]
+		} else if tok.text == close && len(stack) > 0 {
+			openIdx := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			match[open] = i
-			match[i] = open
+			match[openIdx] = i
+			match[i] = openIdx
 		}
 	}
 	return match
@@ -314,8 +297,8 @@ func scanBraceIfRedundancies(relPath string, lang langID, tokens []token, braceM
 		if i > 0 && isKW(tokens[i-1], "else") {
 			continue
 		}
-		// Find the `{` opening this `if`'s body (skipping parens/brackets and inline struct literals in Go conditions).
-		open1 := findIfBodyOpenBrace(tokens, i+1, braceMatch)
+		// Find the `{` opening this `if`'s body (skipping parens/brackets).
+		open1 := findIfBodyOpenBrace(tokens, i+1)
 		if open1 < 0 {
 			continue
 		}
@@ -518,7 +501,7 @@ func scanShellIfRedundancies(relPath string, tokens []token) []RedundancyPattern
 	return out
 }
 
-func findIfBodyOpenBrace(tokens []token, start int, braceMatch []int) int {
+func findIfBodyOpenBrace(tokens []token, start int) int {
 	parenDepth := 0
 	bracketDepth := 0
 	limit := min(start+128, len(tokens))
@@ -539,15 +522,6 @@ func findIfBodyOpenBrace(tokens []token, start int, braceMatch []int) int {
 			}
 		case "{":
 			if parenDepth == 0 && bracketDepth == 0 {
-				// In Go, `if x := T{}; ok {` has `{}` followed by `;` or `,` or `.` before the real body `{`.
-				closeB := braceMatch[k]
-				if closeB > k && closeB+1 < len(tokens) {
-					next := tokens[closeB+1].text
-					if next == ";" || next == "," || next == "." || next == "==" || next == "!=" || next == "&&" || next == "||" {
-						k = closeB
-						continue
-					}
-				}
 				return k
 			}
 		case "}":
@@ -798,16 +772,6 @@ func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, b
 		)
 
 		switch lang {
-		case langGo:
-			if braceDepth == 0 && tok.kind == tokIdent && tok.text == "func" && i+2 < n && tokens[i+1].kind == tokIdent {
-				candName := tokens[i+1].text
-				if candName[0] >= 'a' && candName[0] <= 'z' && !isExcludedHelperName(candName, langGo) && tokens[i+2].text == "(" {
-					cp := parenMatch[i+2]
-					if cp > i+2 {
-						name, openParen, closeParen, declLine, matched = candName, i+2, cp, int(tok.line), true
-					}
-				}
-			}
 		case langJSTS:
 			if braceDepth == 0 && tok.kind == tokIdent && tok.text == "function" &&
 				!isPrecededByKeywordsOnLine(tokens, i, "export", "default") &&
@@ -834,60 +798,24 @@ func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, b
 			}
 		case langJava, langCSharp, langKotlin, langSwift, langPHP:
 			if tok.kind == tokIdent && (tok.text == "private" || (lang == langSwift && tok.text == "fileprivate")) {
-				limit := min(i+24, n)
-				angleDepth := 0
-				for k := i + 1; k < limit; k++ {
-					t := tokens[k].text
-					if t == ";" || t == "{" || t == "}" || t == "=" {
-						break
-					}
-					if t == "<" {
-						angleDepth++
-						continue
-					}
-					if t == ">" && angleDepth > 0 {
-						angleDepth--
-						continue
-					}
-					if angleDepth == 0 && t == "(" && k > i+1 && tokens[k-1].kind == tokIdent {
-						candName := tokens[k-1].text
-						if !nonFuncHeaderKeywords[candName] && !isExcludedHelperName(candName, lang) {
-							cp := parenMatch[k]
-							if cp > k {
-								name, openParen, closeParen, declLine, matched = candName, k, cp, int(tok.line), true
-							}
+				if openP := findModifierFuncOpenParen(tokens, i); openP > 0 && tokens[openP-1].kind == tokIdent {
+					candName := tokens[openP-1].text
+					if !nonFuncHeaderKeywords[candName] && !isExcludedHelperName(candName, lang) {
+						if cp := parenMatch[openP]; cp > openP {
+							name, openParen, closeParen, declLine, matched = candName, openP, cp, int(tok.line), true
 						}
-						break
 					}
 				}
 			}
 		case langCCpp:
 			if braceDepth == 0 && tok.kind == tokIdent && tok.text == "static" &&
 				!isPrecededByKeywordsOnLine(tokens, i, "extern", "typedef") {
-				limit := min(i+24, n)
-				angleDepth := 0
-				for k := i + 1; k < limit; k++ {
-					t := tokens[k].text
-					if t == ";" || t == "{" || t == "}" || t == "=" {
-						break
-					}
-					if t == "<" {
-						angleDepth++
-						continue
-					}
-					if t == ">" && angleDepth > 0 {
-						angleDepth--
-						continue
-					}
-					if angleDepth == 0 && t == "(" && k > i+1 && tokens[k-1].kind == tokIdent {
-						candName := tokens[k-1].text
-						if !nonFuncHeaderKeywords[candName] && !isExcludedHelperName(candName, langCCpp) {
-							cp := parenMatch[k]
-							if cp > k {
-								name, openParen, closeParen, declLine, matched = candName, k, cp, int(tok.line), true
-							}
+				if openP := findModifierFuncOpenParen(tokens, i); openP > 0 && tokens[openP-1].kind == tokIdent {
+					candName := tokens[openP-1].text
+					if !nonFuncHeaderKeywords[candName] && !isExcludedHelperName(candName, langCCpp) {
+						if cp := parenMatch[openP]; cp > openP {
+							name, openParen, closeParen, declLine, matched = candName, openP, cp, int(tok.line), true
 						}
-						break
 					}
 				}
 			}
@@ -984,7 +912,7 @@ func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, b
 
 		// Locate function body `{` using language-specific boundary rules so bodyless or
 		// expression-bodied declarations never bleed into a subsequent braced block.
-		openBrace := locatePassthroughBodyBrace(lang, tokens, closeParen, parenMatch)
+		openBrace := locatePassthroughBodyBrace(lang, tokens, closeParen)
 		if openBrace < 0 {
 			continue
 		}
@@ -1019,7 +947,7 @@ func scanBracePassthroughWrappers(relPath string, lang langID, tokens []token, b
 // locatePassthroughBodyBrace finds the opening `{` of a braced function body immediately
 // following closeParen according to per-language header syntax, returning -1 if the
 // declaration is bodyless, expression-bodied, or hits another declaration boundary first.
-func locatePassthroughBodyBrace(lang langID, tokens []token, closeParen int, parenMatch []int) int {
+func locatePassthroughBodyBrace(lang langID, tokens []token, closeParen int) int {
 	n := len(tokens)
 	switch lang {
 	case langDart:
@@ -1134,7 +1062,7 @@ func locatePassthroughBodyBrace(lang langID, tokens []token, closeParen int, par
 			if t == "=>" && (lang == langCSharp || lang == langJava || lang == langPHP) {
 				return -1
 			}
-			if tok.kind == tokIdent && isPassthroughHeaderStopKeyword(lang, tokens, k, closeParen, parenMatch) {
+			if tok.kind == tokIdent && isPassthroughHeaderStopKeyword(lang, tokens, k) {
 				return -1
 			}
 		}
@@ -1142,27 +1070,10 @@ func locatePassthroughBodyBrace(lang langID, tokens []token, closeParen int, par
 	}
 }
 
-func isPassthroughHeaderStopKeyword(lang langID, tokens []token, k, closeParen int, parenMatch []int) bool {
+func isPassthroughHeaderStopKeyword(lang langID, tokens []token, k int) bool {
 	n := len(tokens)
 	t := tokens[k].text
 	switch lang {
-	case langGo:
-		if t == "type" || t == "var" || t == "const" {
-			return true
-		}
-		if t == "func" {
-			if k+1 < n && tokens[k+1].kind == tokIdent {
-				return true
-			}
-			// Also stop on a new-line receiver method `func (r *T) name(`, while allowing `func(int) int`.
-			if tokens[k].line > tokens[closeParen].line && k+1 < n && tokens[k+1].text == "(" {
-				cp := parenMatch[k+1]
-				if cp > k+1 && cp+2 < n && tokens[cp+1].kind == tokIdent && tokens[cp+1].text != "func" && tokens[cp+2].text == "(" {
-					return true
-				}
-			}
-		}
-		return false
 	case langJSTS:
 		switch t {
 		case "function", "export", "class", "interface", "enum", "namespace", "const", "let", "var":
@@ -1255,18 +1166,6 @@ func extractBraceParamNames(lang langID, paramToks []token) ([]paramSpec, bool) 
 	params := make([]paramSpec, 0, len(chunks))
 
 	switch lang {
-	case langGo:
-		for idx, ch := range chunks {
-			if len(ch) == 0 || ch[0].kind != tokIdent {
-				return nil, false
-			}
-			// If single token and last chunk, it's an unnamed type (e.g. `func f(int)`).
-			if len(ch) == 1 && idx == len(chunks)-1 {
-				return nil, false
-			}
-			variadic := len(ch) >= 2 && ch[1].text == "..."
-			params = append(params, paramSpec{name: ch[0].text, variadic: variadic})
-		}
 	case langJSTS:
 		for _, ch := range chunks {
 			if len(ch) == 0 {
@@ -1494,19 +1393,11 @@ func matchPassthroughBody(lang langID, selfName string, params []paramSpec, body
 	}
 	for i, p := range params {
 		ch := argChunks[i]
-		if p.variadic {
-			if lang == langGo {
-				if len(ch) != 2 || ch[0].kind != tokIdent || ch[0].text != p.name || ch[1].text != "..." {
-					return "", false
-				}
-				continue
+		if p.variadic && lang == langJSTS {
+			if len(ch) != 2 || ch[0].text != "..." || ch[1].kind != tokIdent || ch[1].text != p.name {
+				return "", false
 			}
-			if lang == langJSTS {
-				if len(ch) != 2 || ch[0].text != "..." || ch[1].kind != tokIdent || ch[1].text != p.name {
-					return "", false
-				}
-				continue
-			}
+			continue
 		}
 		if len(ch) != 1 || ch[0].kind != tokIdent {
 			return "", false
@@ -1705,9 +1596,124 @@ func scanKeywordRedundancies(relPath string, lang langID, tokens []token) []Redu
 	}
 }
 
+type keywordIfConfig struct {
+	lang            langID
+	foldCase        bool
+	endTokenLen     int    // 1 for `end` (Lua/Ruby/Elixir), 2 for `End If` (VB.NET)
+	formAFmt        string // printf format with 2 %s (boolVal, opp)
+	formBFmt        string // printf format with 2 %s (boolVal, opp); empty disables Form B
+	allowFormBTrail bool   // true when `;` or `end` cleanly terminates Form B
+}
+
+func checkKeywordIfRedundancy(
+	relPath string,
+	cfg keywordIfConfig,
+	tokens []token,
+	ifIdx, body1Start, elseIdx, endIdx int,
+) (RedundancyPattern, bool) {
+	n := len(tokens)
+	hasElse := elseIdx >= body1Start
+	body1End := endIdx
+	if hasElse {
+		body1End = elseIdx
+	}
+	body1 := tokens[body1Start:body1End]
+	startLine := int(tokens[ifIdx].line)
+
+	if boolVal, isExplicit1, ok := matchLiteralBoolReturn(cfg.lang, body1, false); ok {
+		opp := oppositeBool(boolVal)
+		if hasElse {
+			if boolVal2, isExplicit2, ok2 := matchLiteralBoolReturn(cfg.lang, tokens[elseIdx+1:endIdx], false); ok2 && boolVal2 == opp && isExplicit1 == isExplicit2 {
+				return RedundancyPattern{
+					RuleID:    RuleRedundantBoolReturn,
+					Path:      relPath,
+					StartLine: startLine,
+					EndLine:   int(tokens[endIdx].line),
+					Summary:   fmt.Sprintf(cfg.formAFmt, boolVal, opp),
+				}, true
+			}
+		} else if isExplicit1 && cfg.formBFmt != "" {
+			retIdx := endIdx + cfg.endTokenLen
+			if retIdx+1 < n && tokens[retIdx].kind == tokIdent && tokens[retIdx+1].kind == tokIdent {
+				var retMatch, oppMatch bool
+				if cfg.foldCase {
+					retMatch = equalFoldASCII(tokens[retIdx].text, "return")
+					oppMatch = strings.EqualFold(tokens[retIdx+1].text, opp)
+				} else {
+					retMatch = tokens[retIdx].text == "return"
+					oppMatch = tokens[retIdx+1].text == opp
+				}
+				if retMatch && oppMatch {
+					after := retIdx + 2
+					endsCleanly := after >= n ||
+						tokens[after].line > tokens[retIdx+1].line ||
+						(cfg.allowFormBTrail && (tokens[after].text == ";" || tokens[after].text == "end"))
+					if endsCleanly {
+						return RedundancyPattern{
+							RuleID:    RuleRedundantBoolReturn,
+							Path:      relPath,
+							StartLine: startLine,
+							EndLine:   int(tokens[retIdx+1].line),
+							Summary:   fmt.Sprintf(cfg.formBFmt, boolVal, opp),
+						}, true
+					}
+				}
+			}
+		}
+	}
+
+	if hasElse && len(body1) <= 256 {
+		same := false
+		if cfg.foldCase {
+			same = tokensEqualFold(body1, tokens[elseIdx+1:endIdx])
+		} else {
+			same = tokensEqualExact(body1, tokens[elseIdx+1:endIdx])
+		}
+		if same {
+			return RedundancyPattern{
+				RuleID:    RuleIdenticalIfElseBranch,
+				Path:      relPath,
+				StartLine: startLine,
+				EndLine:   int(tokens[endIdx].line),
+				Summary:   "Identical if/else branches: both branches execute identical logic",
+			}, true
+		}
+	}
+	return RedundancyPattern{}, false
+}
+
+var (
+	luaKeywordIfCfg = keywordIfConfig{
+		lang:            langLua,
+		endTokenLen:     1,
+		formAFmt:        "Redundant boolean return (`if ... then return %s else return %s end`): return the condition directly",
+		formBFmt:        "Redundant boolean return (`if ... then return %s end return %s`): return the condition directly",
+		allowFormBTrail: true,
+	}
+	rubyKeywordIfCfg = keywordIfConfig{
+		lang:            langRuby,
+		endTokenLen:     1,
+		formAFmt:        "Redundant boolean return (`if ... %s else %s end`): return the condition directly",
+		formBFmt:        "Redundant boolean return (`if ... return %s end; return %s`): return the condition directly",
+		allowFormBTrail: true,
+	}
+	elixirKeywordIfCfg = keywordIfConfig{
+		lang:        langElixir,
+		endTokenLen: 1,
+		formAFmt:    "Redundant boolean return (`if ... do %s else %s end`): return the condition directly",
+	}
+	vbnetKeywordIfCfg = keywordIfConfig{
+		lang:        langVBNet,
+		foldCase:    true,
+		endTokenLen: 2,
+		formAFmt:    "Redundant boolean return (`If ... Then Return %s Else Return %s End If`): return the condition directly",
+		formBFmt:    "Redundant boolean return (`If ... Then Return %s End If / Return %s`): return the condition directly",
+	}
+)
+
 func scanLuaRedundancies(relPath string, tokens []token) []RedundancyPattern {
 	n := len(tokens)
-	parenMatch := buildMatchingParenMap(tokens)
+	parenMatch := buildMatchingDelimMap(tokens, "(", ")")
 
 	type luaFrame struct {
 		openIdx  int
@@ -1780,47 +1786,8 @@ func scanLuaRedundancies(relPath string, tokens []token) []RedundancyPattern {
 			if thenIdx < 0 {
 				continue
 			}
-			body1End := endIdx
-			if elseIdx > thenIdx {
-				body1End = elseIdx
-			}
-			body1 := tokens[thenIdx+1 : body1End]
-			if boolVal, isExplicit1, ok := matchLiteralBoolReturn(langLua, body1, false); ok {
-				opp := oppositeBool(boolVal)
-				if elseIdx > thenIdx {
-					if boolVal2, isExplicit2, ok2 := matchLiteralBoolReturn(langLua, tokens[elseIdx+1:endIdx], false); ok2 && boolVal2 == opp && isExplicit1 == isExplicit2 {
-						out = append(out, RedundancyPattern{
-							RuleID:    RuleRedundantBoolReturn,
-							Path:      relPath,
-							StartLine: int(tok.line),
-							EndLine:   int(tokens[endIdx].line),
-							Summary:   fmt.Sprintf("Redundant boolean return (`if ... then return %s else return %s end`): return the condition directly", boolVal, opp),
-						})
-						continue
-					}
-				} else if isExplicit1 && endIdx+2 < n && tokens[endIdx+1].kind == tokIdent && tokens[endIdx+1].text == "return" &&
-					tokens[endIdx+2].kind == tokIdent && tokens[endIdx+2].text == opp {
-					after := endIdx + 3
-					if after >= n || tokens[after].text == ";" || tokens[after].text == "end" || tokens[after].line > tokens[endIdx+2].line {
-						out = append(out, RedundancyPattern{
-							RuleID:    RuleRedundantBoolReturn,
-							Path:      relPath,
-							StartLine: int(tok.line),
-							EndLine:   int(tokens[endIdx+2].line),
-							Summary:   fmt.Sprintf("Redundant boolean return (`if ... then return %s end return %s`): return the condition directly", boolVal, opp),
-						})
-						continue
-					}
-				}
-			}
-			if elseIdx > thenIdx && len(body1) <= 256 && tokensEqualExact(body1, tokens[elseIdx+1:endIdx]) {
-				out = append(out, RedundancyPattern{
-					RuleID:    RuleIdenticalIfElseBranch,
-					Path:      relPath,
-					StartLine: int(tok.line),
-					EndLine:   int(tokens[endIdx].line),
-					Summary:   "Identical if/else branches: both branches execute identical logic",
-				})
+			if rp, ok := checkKeywordIfRedundancy(relPath, luaKeywordIfCfg, tokens, i, thenIdx+1, elseIdx, endIdx); ok {
+				out = append(out, rp)
 				continue
 			}
 		}
@@ -1853,7 +1820,7 @@ func scanLuaRedundancies(relPath string, tokens []token) []RedundancyPattern {
 
 func scanRubyRedundancies(relPath string, tokens []token) []RedundancyPattern {
 	n := len(tokens)
-	parenMatch := buildMatchingParenMap(tokens)
+	parenMatch := buildMatchingDelimMap(tokens, "(", ")")
 
 	type rbFrame struct {
 		openIdx   int
@@ -1869,21 +1836,6 @@ func scanRubyRedundancies(relPath string, tokens []token) []RedundancyPattern {
 	for i := range matchEnd {
 		matchEnd[i] = -1
 		matchElse[i] = -1
-	}
-
-	isStmtStart := func(idx int) bool {
-		if idx == 0 {
-			return true
-		}
-		prev := tokens[idx-1]
-		if prev.line < tokens[idx].line {
-			return true
-		}
-		switch prev.text {
-		case ";", "then", "do", "=", "(", "else":
-			return true
-		}
-		return false
 	}
 
 	var stack []rbFrame
@@ -1923,11 +1875,11 @@ func scanRubyRedundancies(relPath string, tokens []token) []RedundancyPattern {
 				stack = append(stack, rbFrame{openIdx: i, kind: "def", elseIdx: -1})
 			}
 		case "if":
-			if isStmtStart(i) {
+			if isKeywordStmtStart(tokens, i) {
 				stack = append(stack, rbFrame{openIdx: i, kind: "if", elseIdx: -1})
 			}
 		case "unless", "while", "until":
-			if isStmtStart(i) {
+			if isKeywordStmtStart(tokens, i) {
 				stack = append(stack, rbFrame{openIdx: i, kind: "other", elseIdx: -1})
 			}
 		case "case", "for", "begin", "do":
@@ -1979,51 +1931,8 @@ func scanRubyRedundancies(relPath string, tokens []token) []RedundancyPattern {
 			if body1Start < 0 || body1Start >= endIdx {
 				continue
 			}
-			body1End := endIdx
-			if elseIdx >= body1Start {
-				body1End = elseIdx
-			}
-			body1 := tokens[body1Start:body1End]
-			if boolVal, isExplicit1, ok := matchLiteralBoolReturn(langRuby, body1, false); ok {
-				opp := oppositeBool(boolVal)
-				if elseIdx >= body1Start {
-					if boolVal2, isExplicit2, ok2 := matchLiteralBoolReturn(langRuby, tokens[elseIdx+1:endIdx], false); ok2 && boolVal2 == opp && isExplicit1 == isExplicit2 {
-						out = append(out, RedundancyPattern{
-							RuleID:    RuleRedundantBoolReturn,
-							Path:      relPath,
-							StartLine: int(tok.line),
-							EndLine:   int(tokens[endIdx].line),
-							Summary:   fmt.Sprintf("Redundant boolean return (`if ... %s else %s end`): return the condition directly", boolVal, opp),
-						})
-						continue
-					}
-				} else if isExplicit1 && endIdx+2 < n && tokens[endIdx+1].kind == tokIdent && tokens[endIdx+1].text == "return" &&
-					tokens[endIdx+2].kind == tokIdent && tokens[endIdx+2].text == opp {
-					afterOpp := endIdx + 3
-					endsCleanly := afterOpp >= n ||
-						tokens[afterOpp].text == ";" ||
-						tokens[afterOpp].text == "end" ||
-						tokens[afterOpp].line > tokens[endIdx+2].line
-					if endsCleanly {
-						out = append(out, RedundancyPattern{
-							RuleID:    RuleRedundantBoolReturn,
-							Path:      relPath,
-							StartLine: int(tok.line),
-							EndLine:   int(tokens[endIdx+2].line),
-							Summary:   fmt.Sprintf("Redundant boolean return (`if ... return %s end; return %s`): return the condition directly", boolVal, opp),
-						})
-						continue
-					}
-				}
-			}
-			if elseIdx >= body1Start && len(body1) <= 256 && tokensEqualExact(body1, tokens[elseIdx+1:endIdx]) {
-				out = append(out, RedundancyPattern{
-					RuleID:    RuleIdenticalIfElseBranch,
-					Path:      relPath,
-					StartLine: int(tok.line),
-					EndLine:   int(tokens[endIdx].line),
-					Summary:   "Identical if/else branches: both branches execute identical logic",
-				})
+			if rp, ok := checkKeywordIfRedundancy(relPath, rubyKeywordIfCfg, tokens, i, body1Start, elseIdx, endIdx); ok {
+				out = append(out, rp)
 				continue
 			}
 		}
@@ -2068,7 +1977,7 @@ func scanRubyRedundancies(relPath string, tokens []token) []RedundancyPattern {
 
 func scanElixirRedundancies(relPath string, tokens []token) []RedundancyPattern {
 	n := len(tokens)
-	parenMatch := buildMatchingParenMap(tokens)
+	parenMatch := buildMatchingDelimMap(tokens, "(", ")")
 
 	cachedLine := int32(-1)
 	lastInlineDo := -1
@@ -2151,29 +2060,8 @@ func scanElixirRedundancies(relPath string, tokens []token) []RedundancyPattern 
 			if doIdx < 0 {
 				continue
 			}
-			body1 := tokens[doIdx+1 : elseIdx]
-			body2 := tokens[elseIdx+1 : endIdx]
-			if boolVal, isExplicit1, ok := matchLiteralBoolReturn(langElixir, body1, false); ok {
-				opp := oppositeBool(boolVal)
-				if boolVal2, isExplicit2, ok2 := matchLiteralBoolReturn(langElixir, body2, false); ok2 && boolVal2 == opp && isExplicit1 == isExplicit2 {
-					out = append(out, RedundancyPattern{
-						RuleID:    RuleRedundantBoolReturn,
-						Path:      relPath,
-						StartLine: int(tok.line),
-						EndLine:   int(tokens[endIdx].line),
-						Summary:   fmt.Sprintf("Redundant boolean return (`if ... do %s else %s end`): return the condition directly", boolVal, opp),
-					})
-					continue
-				}
-			}
-			if len(body1) <= 256 && tokensEqualExact(body1, body2) {
-				out = append(out, RedundancyPattern{
-					RuleID:    RuleIdenticalIfElseBranch,
-					Path:      relPath,
-					StartLine: int(tok.line),
-					EndLine:   int(tokens[endIdx].line),
-					Summary:   "Identical if/else branches: both branches execute identical logic",
-				})
+			if rp, ok := checkKeywordIfRedundancy(relPath, elixirKeywordIfCfg, tokens, i, doIdx+1, elseIdx, endIdx); ok {
+				out = append(out, rp)
 				continue
 			}
 		}
@@ -2211,7 +2099,7 @@ func scanElixirRedundancies(relPath string, tokens []token) []RedundancyPattern 
 
 func scanVBNetRedundancies(relPath string, tokens []token) []RedundancyPattern {
 	n := len(tokens)
-	parenMatch := buildMatchingParenMap(tokens)
+	parenMatch := buildMatchingDelimMap(tokens, "(", ")")
 
 	type vbFrame struct {
 		openIdx   int
@@ -2335,47 +2223,8 @@ func scanVBNetRedundancies(relPath string, tokens []token) []RedundancyPattern {
 			if thenIdx < 0 {
 				continue
 			}
-			body1End := endIdx
-			if elseIdx > thenIdx {
-				body1End = elseIdx
-			}
-			body1 := tokens[thenIdx+1 : body1End]
-			if boolVal, isExplicit1, ok := matchLiteralBoolReturn(langVBNet, body1, false); ok {
-				opp := oppositeBool(boolVal)
-				if elseIdx > thenIdx {
-					if boolVal2, isExplicit2, ok2 := matchLiteralBoolReturn(langVBNet, tokens[elseIdx+1:endIdx], false); ok2 && boolVal2 == opp && isExplicit1 == isExplicit2 {
-						out = append(out, RedundancyPattern{
-							RuleID:    RuleRedundantBoolReturn,
-							Path:      relPath,
-							StartLine: int(tok.line),
-							EndLine:   int(tokens[endIdx].line),
-							Summary:   fmt.Sprintf("Redundant boolean return (`If ... Then Return %s Else Return %s End If`): return the condition directly", boolVal, opp),
-						})
-						continue
-					}
-				} else if isExplicit1 && endIdx+3 < n && tokens[endIdx+2].kind == tokIdent && equalFoldASCII(tokens[endIdx+2].text, "return") &&
-					tokens[endIdx+3].kind == tokIdent && strings.EqualFold(tokens[endIdx+3].text, opp) {
-					after := endIdx + 4
-					if after >= n || tokens[after].line > tokens[endIdx+3].line {
-						out = append(out, RedundancyPattern{
-							RuleID:    RuleRedundantBoolReturn,
-							Path:      relPath,
-							StartLine: int(tok.line),
-							EndLine:   int(tokens[endIdx+3].line),
-							Summary:   fmt.Sprintf("Redundant boolean return (`If ... Then Return %s End If / Return %s`): return the condition directly", boolVal, opp),
-						})
-						continue
-					}
-				}
-			}
-			if elseIdx > thenIdx && len(body1) <= 256 && tokensEqualFold(body1, tokens[elseIdx+1:endIdx]) {
-				out = append(out, RedundancyPattern{
-					RuleID:    RuleIdenticalIfElseBranch,
-					Path:      relPath,
-					StartLine: int(tok.line),
-					EndLine:   int(tokens[endIdx].line),
-					Summary:   "Identical if/else branches: both branches execute identical logic",
-				})
+			if rp, ok := checkKeywordIfRedundancy(relPath, vbnetKeywordIfCfg, tokens, i, thenIdx+1, elseIdx, endIdx); ok {
+				out = append(out, rp)
 				continue
 			}
 		}

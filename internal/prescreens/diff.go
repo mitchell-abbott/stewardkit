@@ -329,16 +329,3 @@ func isPathExemptWithOS(relPath string, normExempt []string, foldBackslash bool)
 	}
 	return false
 }
-
-// normalizeLineEndings lazily converts CRLF ("\r\n") and lone CR ("\r") to LF ("\n").
-// Zero allocations when source contains no '\r'.
-func normalizeLineEndings(source string) string {
-	if strings.IndexByte(source, '\r') < 0 {
-		return source
-	}
-	source = strings.ReplaceAll(source, "\r\n", "\n")
-	if strings.IndexByte(source, '\r') >= 0 {
-		source = strings.ReplaceAll(source, "\r", "\n")
-	}
-	return source
-}

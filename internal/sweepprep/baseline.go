@@ -1218,33 +1218,12 @@ func (c *verifiedDirRootCache) inspectFile(relPath string) (int, baselineInspect
 					continue
 				}
 
-				dinfo, lerr := curRoot.Lstat(seg)
-				if lerr != nil {
-					if errors.Is(lerr, os.ErrNotExist) {
-						return 0, baselineInspectSkip
-					}
-					if isSymlinkLoopErr(lerr) {
-						return 0, baselineInspectIntermediateSymlink
-					}
-					return 0, baselineInspectSkip
-				}
-				if fsutil.IsInfoSymlinkOrJunction(dinfo) {
-					return 0, baselineInspectIntermediateSymlink
-				}
-				if !dinfo.IsDir() {
-					return 0, baselineInspectSkip
-				}
-
-				nextRoot, oerr := curRoot.OpenRoot(seg)
+				nextRoot, oerr := fsutil.OpenVerifiedChildRoot(curRoot, seg)
 				if oerr != nil {
-					if errors.Is(oerr, os.ErrNotExist) {
+					if !errors.Is(oerr, fsutil.ErrSymlinkOrJunction) &&
+						(errors.Is(oerr, os.ErrNotExist) || errors.Is(oerr, fsutil.ErrNotDirectory) || errors.Is(oerr, os.ErrPermission)) {
 						return 0, baselineInspectSkip
 					}
-					return 0, baselineInspectIntermediateSymlink
-				}
-				sinfo, serr := nextRoot.Stat(".")
-				if serr != nil || !os.SameFile(dinfo, sinfo) {
-					_ = nextRoot.Close()
 					return 0, baselineInspectIntermediateSymlink
 				}
 

@@ -378,7 +378,7 @@ func looksLikePEP695GenericDef(s string, pos int) bool {
 //   - PEP 695 `type Alias = ...`, `def f[T](...)`, `class C[T]:` when minVersion < 3.12
 //   - PEP 654 `except*` when minVersion < 3.11
 func ScanPEP701Violations(source, relPath string, minVersion PythonVersion) []PrescreenFinding {
-	source = normalizeLineEndings(source)
+	source = fsutil.NormalizeLineEndings(source)
 	findings := []PrescreenFinding{}
 	minVerStr := minVersion.String()
 

@@ -633,7 +633,7 @@ func collectContainedMarkdownRelFiles(containedPath, repoRoot string, matchFile 
 		StartRelPosix:       startPrefix,
 		RejectPathSepInName: true,
 		VerifyEntryLstat:    true,
-		SkipDir:             func(name, _ string) bool { return skipDocsDirs[name] },
+		SkipDir:             func(name, _ string) bool { return fsutil.IsDefaultSkipDirExact(name) },
 		MatchFile:           matchFile,
 		VisitFile: func(_ *os.Root, relFilePosix, _, _ string) {
 			collected = append(collected, relFilePosix)
@@ -1300,7 +1300,7 @@ func filterStagedMarkdownPaths(
 			}
 			skip := false
 			for _, dirSeg := range segs[:len(segs)-1] {
-				if skipDocsDirs[dirSeg] {
+				if fsutil.IsDefaultSkipDirExact(dirSeg) {
 					skip = true
 					break
 				}

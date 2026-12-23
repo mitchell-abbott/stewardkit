@@ -1,10 +1,8 @@
 package simplify
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"runtime"
@@ -12,7 +10,6 @@ import (
 	"sort"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
@@ -242,59 +239,17 @@ func verifyTargetInOpenRoot(rootHandle *os.Root, cleanParts []string, rawLabel s
 	return false, nil
 }
 
-type walkBudgetState struct {
-	fileCount       int
-	totalBytes      int64
-	visitedDirs     int
-	visitedEntries  int
-	truncated       bool
-	loadedPaths     map[string]bool
-	loadedByLower   map[string][]os.FileInfo
-	caseInsensitive bool
+var simplifyWalkBudget = fsutil.RootWalkBudget{
+	MaxFiles:      maxFiles,
+	MaxDirs:       maxWalkDirs,
+	MaxEntries:    maxWalkEntries,
+	MaxDirDepth:   maxDirDepth,
+	MaxFileBytes:  maxFileBytes,
+	MaxTotalBytes: maxTotalBytes,
 }
 
-func newWalkBudgetState(caseInsensitive bool) *walkBudgetState {
-	return &walkBudgetState{
-		loadedPaths:     make(map[string]bool),
-		loadedByLower:   make(map[string][]os.FileInfo),
-		caseInsensitive: caseInsensitive,
-	}
-}
-
-func (s *walkBudgetState) budgetExhausted() bool {
-	if s.fileCount >= maxFiles || s.totalBytes >= maxTotalBytes {
-		s.truncated = true
-		return true
-	}
-	return false
-}
-
-func (s *walkBudgetState) isLoaded(relPath string, curInfo os.FileInfo) bool {
-	if s.loadedPaths[relPath] {
-		return true
-	}
-	lower := strings.ToLower(relPath)
-	prevs := s.loadedByLower[lower]
-	if len(prevs) == 0 {
-		return false
-	}
-	if s.caseInsensitive {
-		return true
-	}
-	if curInfo != nil {
-		for _, prevInfo := range prevs {
-			if prevInfo != nil && os.SameFile(prevInfo, curInfo) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (s *walkBudgetState) markLoaded(relPath string, info os.FileInfo) {
-	s.loadedPaths[relPath] = true
-	lower := strings.ToLower(relPath)
-	s.loadedByLower[lower] = append(s.loadedByLower[lower], info)
+func newSimplifyWalkState(caseInsensitive bool) *fsutil.RootWalkState {
+	return fsutil.NewRootWalkState(simplifyWalkBudget, caseInsensitive)
 }
 
 type loadedSourceFile struct {
@@ -311,14 +266,11 @@ func loadSourceFileInRoot(
 	openRel string,
 	relPath string,
 	knownLinfo os.FileInfo,
-	state *walkBudgetState,
+	state *fsutil.RootWalkState,
 	normExempt []string,
 	ignoreMatcher *gitutil.BlockedGlobMatcher,
 ) (loadedSourceFile, bool) {
-	if state.budgetExhausted() {
-		return loadedSourceFile{}, false
-	}
-	if state.isLoaded(relPath, knownLinfo) {
+	if state.BudgetExhausted() || state.IsLoaded(relPath, knownLinfo) {
 		return loadedSourceFile{}, false
 	}
 	spec, ok := langSpecForPath(relPath)
@@ -332,59 +284,15 @@ func loadSourceFileInRoot(
 		return loadedSourceFile{}, false
 	}
 
-	remainingBytes := maxTotalBytes - state.totalBytes
-	if remainingBytes <= 0 {
-		state.truncated = true
+	data, ok := fsutil.ReadBudgetedRegularUTF8InOpenRoot(openRoot, openRel, relPath, knownLinfo, state, nil)
+	if !ok {
 		return loadedSourceFile{}, false
 	}
-	limitBytes := min(maxFileBytes, remainingBytes)
-
-	if knownLinfo != nil && (knownLinfo.Size() <= 0 || knownLinfo.Size() > limitBytes) {
-		if knownLinfo.Size() > limitBytes {
-			state.truncated = true
-		}
-		return loadedSourceFile{}, false
-	}
-
-	f, finfo, openErr := fsutil.OpenRegularInOpenRoot(openRoot, openRel)
-	if openErr != nil {
-		return loadedSourceFile{}, false
-	}
-	defer f.Close()
-
-	if state.isLoaded(relPath, finfo) {
-		return loadedSourceFile{}, false
-	}
-	state.markLoaded(relPath, finfo)
-
-	if finfo.Size() > limitBytes {
-		state.fileCount++
-		state.totalBytes += min(finfo.Size(), limitBytes)
-		state.truncated = true
-		return loadedSourceFile{}, false
-	}
-
-	data, readErr := io.ReadAll(io.LimitReader(f, limitBytes+1))
-	// Always charge attempted reads against scan budgets even when rejected below.
-	state.fileCount++
-	charged := int64(len(data))
-	if charged == 0 && finfo.Size() > 0 {
-		charged = min(finfo.Size(), limitBytes)
-	}
-	state.totalBytes += charged
-	if int64(len(data)) > limitBytes {
-		state.truncated = true
-		return loadedSourceFile{}, false
-	}
-	if readErr != nil || len(data) == 0 || bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
-		return loadedSourceFile{}, false
-	}
-
 	return loadedSourceFile{
 		relPath:   relPath,
 		partition: prescreens.ClassifyDedupPartition(relPath),
 		spec:      spec,
-		content:   normalizeLineEndings(string(data)),
+		content:   fsutil.NormalizeLineEndings(string(data)),
 	}, true
 }
 
@@ -393,102 +301,26 @@ func loadSourceFileInRoot(
 func walkSubtreeStreaming(
 	startRoot *os.Root,
 	startRelDir string,
-	state *walkBudgetState,
+	state *fsutil.RootWalkState,
 	normExempt []string,
 	ignoreMatcher *gitutil.BlockedGlobMatcher,
 	onFile func(loadedSourceFile),
 ) {
-	if startRoot == nil || state.budgetExhausted() {
-		return
-	}
-
-	var walkDir func(dirRoot *os.Root, relDir string, depth int)
-	walkDir = func(dirRoot *os.Root, relDir string, depth int) {
-		if depth > maxDirDepth {
-			state.truncated = true
-			return
-		}
-		if state.budgetExhausted() {
-			return
-		}
-		if state.visitedDirs >= maxWalkDirs || state.visitedEntries >= maxWalkEntries {
-			state.truncated = true
-			return
-		}
-		state.visitedDirs++
-
-		df, openErr := dirRoot.Open(".")
-		if openErr != nil {
-			return
-		}
-		remainingEntries := maxWalkEntries - state.visitedEntries
-		entries, readErr := df.ReadDir(remainingEntries)
-		_ = df.Close()
-		state.visitedEntries += len(entries)
-		if readErr == nil && len(entries) >= remainingEntries {
-			state.truncated = true
-		}
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return
-		}
-
-		sort.Slice(entries, func(i, j int) bool {
-			return entries[i].Name() < entries[j].Name()
-		})
-
-		for _, ent := range entries {
-			if state.budgetExhausted() {
-				return
+	fsutil.WalkRootBounded(startRoot, fsutil.BoundedWalkOptions{
+		StartRelDir: startRelDir,
+		State:       state,
+		SkipDir: func(name, relPath string) bool {
+			if fsutil.IsDefaultSkipDir(name) {
+				return true
 			}
-			name := ent.Name()
-			if name == "" || name == "." || name == ".." {
-				continue
-			}
-			linfo, lerr := dirRoot.Lstat(name)
-			if lerr != nil || fsutil.IsInfoSymlinkOrJunction(linfo) {
-				continue
-			}
-
-			relPath := name
-			if relDir != "" {
-				relPath = relDir + "/" + name
-			}
-
-			if linfo.IsDir() {
-				if state.visitedDirs >= maxWalkDirs || state.visitedEntries >= maxWalkEntries {
-					state.truncated = true
-					continue
-				}
-				if builtInSkipDirs[strings.ToLower(name)] {
-					continue
-				}
-				if len(normExempt) > 0 && prescreens.IsPathExempt(relPath, normExempt) {
-					continue
-				}
-				childRoot, cerr := dirRoot.OpenRoot(name)
-				if cerr != nil {
-					continue
-				}
-				cinfo, serr := childRoot.Stat(".")
-				if serr != nil || fsutil.IsInfoSymlinkOrJunction(cinfo) || !cinfo.IsDir() || !os.SameFile(linfo, cinfo) {
-					_ = childRoot.Close()
-					continue
-				}
-				walkDir(childRoot, relPath, depth+1)
-				_ = childRoot.Close()
-				continue
-			}
-
-			if !linfo.Mode().IsRegular() {
-				continue
-			}
+			return len(normExempt) > 0 && prescreens.IsPathExempt(relPath, normExempt)
+		},
+		VisitFile: func(dirRoot *os.Root, name, relPath string, linfo os.FileInfo) {
 			if sf, ok := loadSourceFileInRoot(dirRoot, name, relPath, linfo, state, normExempt, ignoreMatcher); ok {
 				onFile(sf)
 			}
-		}
-	}
-
-	walkDir(startRoot, startRelDir, 0)
+		},
+	})
 }
 
 // openVerifiedSubdirRoot walks relDir segments inside rootHandle verifying Lstat + SameFile at each step,
@@ -510,35 +342,45 @@ func openVerifiedSubdirRoot(rootHandle *os.Root, relDir string) (*os.Root, error
 	return dirRoot, nil
 }
 
-// loadVerifiedFilePathInRoot opens a repo-relative file path segment-by-segment inside rootHandle.
-func loadVerifiedFilePathInRoot(
-	rootHandle *os.Root,
-	relPath string,
-	state *walkBudgetState,
-	normExempt []string,
-	ignoreMatcher *gitutil.BlockedGlobMatcher,
-) (loadedSourceFile, bool) {
-	norm := path.Clean(normalizeRelPathForOS(relPath))
+// openVerifiedParentDirInRoot validates relPath, opens any intermediate parent directory
+// segments strictly inside rootHandle, and returns the parent *os.Root, an optional close
+// callback (nil when parent is rootHandle itself), leaf baseName, and cleaned relPath.
+func openVerifiedParentDirInRoot(rootHandle *os.Root, relPath string) (dirRoot *os.Root, closeDir func(), baseName, norm string, ok bool) {
+	norm = path.Clean(normalizeRelPathForOS(relPath))
 	if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "../") {
-		return loadedSourceFile{}, false
+		return nil, nil, "", "", false
 	}
 	parts := strings.Split(norm, "/")
 	for _, seg := range parts {
 		if seg == "" || seg == "." || seg == ".." {
-			return loadedSourceFile{}, false
+			return nil, nil, "", "", false
 		}
 	}
-	dirPart := ""
-	baseName := parts[len(parts)-1]
-	dirRoot := rootHandle
-	if len(parts) > 1 {
-		dirPart = strings.Join(parts[:len(parts)-1], "/")
-		subRoot, err := openVerifiedSubdirRoot(rootHandle, dirPart)
-		if err != nil || subRoot == nil {
-			return loadedSourceFile{}, false
-		}
-		defer subRoot.Close()
-		dirRoot = subRoot
+	baseName = parts[len(parts)-1]
+	if len(parts) == 1 {
+		return rootHandle, nil, baseName, norm, true
+	}
+	subRoot, err := openVerifiedSubdirRoot(rootHandle, strings.Join(parts[:len(parts)-1], "/"))
+	if err != nil || subRoot == nil {
+		return nil, nil, "", "", false
+	}
+	return subRoot, func() { _ = subRoot.Close() }, baseName, norm, true
+}
+
+// loadVerifiedFilePathInRoot opens a repo-relative file path segment-by-segment inside rootHandle.
+func loadVerifiedFilePathInRoot(
+	rootHandle *os.Root,
+	relPath string,
+	state *fsutil.RootWalkState,
+	normExempt []string,
+	ignoreMatcher *gitutil.BlockedGlobMatcher,
+) (loadedSourceFile, bool) {
+	dirRoot, closeDir, baseName, norm, ok := openVerifiedParentDirInRoot(rootHandle, relPath)
+	if !ok {
+		return loadedSourceFile{}, false
+	}
+	if closeDir != nil {
+		defer closeDir()
 	}
 	linfo, lerr := dirRoot.Lstat(baseName)
 	if lerr != nil || fsutil.IsInfoSymlinkOrJunction(linfo) || !linfo.Mode().IsRegular() {
@@ -548,31 +390,18 @@ func loadVerifiedFilePathInRoot(
 }
 
 func readVerifiedFileLinesInRoot(rootHandle *os.Root, relPath string) ([]string, bool) {
-	norm := path.Clean(normalizeRelPathForOS(relPath))
-	if norm == "" || norm == "." || norm == ".." || strings.HasPrefix(norm, "/") || strings.HasPrefix(norm, "../") {
+	dirRoot, closeDir, baseName, norm, ok := openVerifiedParentDirInRoot(rootHandle, relPath)
+	if !ok {
 		return nil, false
 	}
-	parts := strings.Split(norm, "/")
-	for _, seg := range parts {
-		if seg == "" || seg == "." || seg == ".." {
-			return nil, false
-		}
-	}
-	dirRoot := rootHandle
-	baseName := parts[len(parts)-1]
-	if len(parts) > 1 {
-		subRoot, err := openVerifiedSubdirRoot(rootHandle, strings.Join(parts[:len(parts)-1], "/"))
-		if err != nil || subRoot == nil {
-			return nil, false
-		}
-		defer subRoot.Close()
-		dirRoot = subRoot
+	if closeDir != nil {
+		defer closeDir()
 	}
 	content, err := fsutil.ReadRegularUTF8InOpenRoot(dirRoot, baseName, norm, maxFileBytes)
 	if err != nil || strings.IndexByte(content, 0) >= 0 {
 		return nil, false
 	}
-	return strings.Split(normalizeLineEndings(content), "\n"), true
+	return strings.Split(fsutil.NormalizeLineEndings(content), "\n"), true
 }
 
 func populateWinningSnippets(
@@ -735,7 +564,7 @@ type simplifyAnalysisState struct {
 	normExempt      []string
 	ignoreMatcher   *gitutil.BlockedGlobMatcher
 	caseInsensitive bool
-	walkState       *walkBudgetState
+	walkState       *fsutil.RootWalkState
 
 	hotspots              []ComplexityHotspot
 	redundancies          []RedundancyPattern
@@ -768,7 +597,7 @@ func newSimplifyAnalysisState(
 		normExempt:      prescreens.NormalizeExemptPatterns(opts.ExemptPatterns),
 		ignoreMatcher:   gitutil.CompileBlockedStagedGlobs(opts.IgnoreGlobs),
 		caseInsensitive: caseInsensitive,
-		walkState:       newWalkBudgetState(caseInsensitive),
+		walkState:       newSimplifyWalkState(caseInsensitive),
 		inScopeFileSet:  make(map[string]bool),
 	}
 	// Identifier counting state for Detector 3 Pass 2.
@@ -787,40 +616,53 @@ func (s *simplifyAnalysisState) analyzeInScopeFile(sf loadedSourceFile) {
 	s.scannedFiles = append(s.scannedFiles, sf.relPath)
 	s.inScopeFileSet[sf.relPath] = true
 
-	var lines []string
-	if sf.partition == prescreens.PartitionProd &&
-		(sf.spec.id == langGo || sf.spec.id == langRust || sf.spec.id == langDart || sf.spec.id == langElixir) {
-		lines = strings.Split(sf.content, "\n")
-	}
-	var tokens []token
-	var strippedIndent []indentLine
-	if sf.spec.family == familyIndent {
-		strippedIndent = stripIndentLangLines(sf.content)
-	} else if sf.spec.family == familyBrace || sf.spec.family == familyKeyword {
-		tokens = tokenizeFile(sf.content, sf.spec.style)
+	var (
+		hotspots     []ComplexityHotspot
+		redundancies []RedundancyPattern
+		helperDefs   []privateHelperDef
+	)
+
+	if sf.spec.id == langGo {
+		hotspots, redundancies, helperDefs = analyzeGoFileAST(sf.relPath, sf.content, sf.partition == prescreens.PartitionProd)
+	} else {
+		var lines []string
+		if sf.partition == prescreens.PartitionProd &&
+			(sf.spec.id == langRust || sf.spec.id == langDart || sf.spec.id == langElixir) {
+			lines = strings.Split(sf.content, "\n")
+		}
+		var tokens []token
+		var strippedIndent []indentLine
+		if sf.spec.family == familyIndent {
+			strippedIndent = stripIndentLangLines(sf.content)
+		} else if sf.spec.family == familyBrace || sf.spec.family == familyKeyword {
+			tokens = tokenizeFile(sf.content, sf.spec.style)
+		}
+
+		// Detector 2: Structural Complexity Hotspots.
+		hotspots = scanComplexityHotspots(sf.relPath, sf.spec, tokens, strippedIndent)
+		// Detector 4: Trivial Redundancy Patterns.
+		redundancies = scanRedundancyPatterns(sf.relPath, sf.spec, tokens, strippedIndent)
+		// Detector 3 Pass 1: Private helper definitions in non-test source files.
+		if sf.partition == prescreens.PartitionProd {
+			helperDefs = extractPrivateHelpers(sf.relPath, sf.spec, tokens, lines, strippedIndent)
+		}
 	}
 
-	// Detector 2: Structural Complexity Hotspots (periodically pruned to bound memory).
-	if h := scanComplexityHotspots(sf.relPath, sf.spec, tokens, strippedIndent); len(h) > 0 {
-		s.hotspots = append(s.hotspots, h...)
+	// Periodically prune accumulated hotspots/redundancies to bound memory.
+	if len(hotspots) > 0 {
+		s.hotspots = append(s.hotspots, hotspots...)
 		if len(s.hotspots) >= 4*maxFindingsPerDetector {
 			s.hotspots = sortAndCapComplexityHotspots(s.hotspots)
 		}
 	}
-
-	// Detector 4: Trivial Redundancy Patterns (periodically pruned to bound memory).
-	if r := scanRedundancyPatterns(sf.relPath, sf.spec, tokens, strippedIndent); len(r) > 0 {
-		s.redundancies = append(s.redundancies, r...)
+	if len(redundancies) > 0 {
+		s.redundancies = append(s.redundancies, redundancies...)
 		if len(s.redundancies) >= 4*maxFindingsPerDetector {
 			s.redundancies = sortAndCapRedundancyPatterns(s.redundancies)
 		}
 	}
-
-	// Detector 3 Pass 1: Private helper definitions in non-test source files.
-	if sf.partition == prescreens.PartitionProd {
-		if defs := extractPrivateHelpers(sf.relPath, sf.spec, tokens, lines, strippedIndent); len(defs) > 0 {
-			s.helperDefs = append(s.helperDefs, defs...)
-		}
+	if len(helperDefs) > 0 {
+		s.helperDefs = append(s.helperDefs, helperDefs...)
 	}
 
 	if s.scope.coversWholeRepo && !s.baselineHashOverflow {
@@ -877,12 +719,12 @@ func (s *simplifyAnalysisState) finalizeWholeRepoWalk() {
 			s.unusedCandidates = collectUnusedFromHashes(s.helperDefs, s.baselineIdentHashes)
 		} else {
 			s.candidateSymbolCounts, s.hasFoldedCandidate = initCandidateSymbolCounts(s.helperDefs)
-			pass2State := newWalkBudgetState(s.caseInsensitive)
+			pass2State := newSimplifyWalkState(s.caseInsensitive)
 			walkSubtreeStreaming(s.rootHandle, "", pass2State, s.normExempt, s.ignoreMatcher, func(sf loadedSourceFile) {
 				countCandidateIdentifiers(sf.content, sf.spec.style, s.candidateSymbolCounts, s.hasFoldedCandidate)
 			})
-			if pass2State.truncated {
-				s.walkState.truncated = true
+			if pass2State.Truncated {
+				s.walkState.Truncated = true
 			}
 			s.unusedCandidates = collectUnusedFromCounts(s.helperDefs, s.candidateSymbolCounts)
 		}
@@ -992,7 +834,7 @@ func (s *simplifyAnalysisState) runSeededRepoWalk() ([]prescreens.CloneCluster, 
 		if len(s.helperDefs) > 0 {
 			// Tiny bounded fallback only for in-scope files not visited if repo walk truncated early.
 			if len(visitedInScope) < len(s.scannedFiles) {
-				fallbackState := newWalkBudgetState(s.caseInsensitive)
+				fallbackState := newSimplifyWalkState(s.caseInsensitive)
 				for _, relPath := range s.scannedFiles {
 					if visitedInScope[relPath] || (s.caseInsensitive && visitedInScopeLower[strings.ToLower(relPath)]) {
 						continue
@@ -1022,7 +864,7 @@ func (s *simplifyAnalysisState) populateReport(
 	dedupTruncated bool,
 ) {
 	if dedupTruncated {
-		s.walkState.truncated = true
+		s.walkState.Truncated = true
 	}
 
 	filteredClusters := filterAndRankCloneClusters(
@@ -1044,7 +886,7 @@ func (s *simplifyAnalysisState) populateReport(
 	report.ScannedFiles = nonNilStrings(s.scannedFiles)
 	report.ScannedFileCount = len(s.scannedFiles)
 	report.TotalRepoFilesScanned = s.totalRepoFilesScanned
-	report.Truncated = s.walkState.truncated
+	report.Truncated = s.walkState.Truncated
 	report.CloneClusters = filteredClusters
 	report.ComplexityHotspots = s.hotspots
 	report.UnusedHelperCandidates = s.unusedCandidates

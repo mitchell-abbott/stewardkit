@@ -95,6 +95,65 @@ func isShellStmtStart(tokens []token, idx int) bool {
 	return false
 }
 
+func isKeywordStmtStart(tokens []token, idx int) bool {
+	if idx == 0 {
+		return true
+	}
+	prev := tokens[idx-1]
+	if prev.line < tokens[idx].line {
+		return true
+	}
+	switch prev.text {
+	case ";", "then", "do", "=", "(", "else":
+		return true
+	}
+	return false
+}
+
+type nestingCounters struct {
+	curControlDepth int
+	maxNestingDepth int
+}
+
+func (n *nestingCounters) enterControl() {
+	n.curControlDepth++
+	if n.curControlDepth > n.maxNestingDepth {
+		n.maxNestingDepth = n.curControlDepth
+	}
+}
+
+func (n *nestingCounters) exitControl() {
+	if n.curControlDepth > 0 {
+		n.curControlDepth--
+	}
+}
+
+func appendComplexityHotspot(
+	hotspots []ComplexityHotspot,
+	relPath, symbol string,
+	startLine, endLine, maxNesting, branchCount int,
+) []ComplexityHotspot {
+	if endLine < startLine {
+		endLine = startLine
+	}
+	lineCount := endLine - startLine + 1
+	if maxNesting < complexityNestingThreshold &&
+		lineCount < complexityLineCountThreshold &&
+		branchCount < complexityBranchCountThreshold {
+		return hotspots
+	}
+	return append(hotspots, ComplexityHotspot{
+		Path:            relPath,
+		Symbol:          strings.Clone(symbol),
+		StartLine:       startLine,
+		EndLine:         endLine,
+		LineCount:       lineCount,
+		MaxNestingDepth: maxNesting,
+		BranchCount:     branchCount,
+		Reason:          formatComplexityReason(maxNesting, lineCount, branchCount),
+	})
+}
+
 var indentControlLeadKeywords = map[string]bool{
 	"if": true, "elif": true, "else": true, "for": true, "while": true,
 	"try": true, "except": true, "finally": true, "with": true,
@@ -171,74 +230,22 @@ func scanComplexityHotspots(
 	}
 }
 
-func isGoControlHeaderStmt(tokens []token, stmtStart, curIdx int) bool {
-	if stmtStart >= curIdx || tokens[stmtStart].kind != tokIdent {
-		return false
-	}
-	switch tokens[stmtStart].text {
-	case "if", "for", "switch":
-		return true
-	case "else":
-		return stmtStart+1 < curIdx && tokens[stmtStart+1].kind == tokIdent && tokens[stmtStart+1].text == "if"
-	}
-	return false
-}
-
-func isGoControlHeaderBraceLiteral(tokens []token, stmtStart, openIdx, closeIdx, parenDepth, bracketDepth int) bool {
-	if closeIdx <= openIdx || closeIdx+1 >= len(tokens) {
-		return false
-	}
-	if parenDepth > 0 || bracketDepth > 0 {
-		return true
-	}
-	next := tokens[closeIdx+1].text
-	switch next {
-	case ",", ".", "[", "{", ")", "]", "==", "!=", "&&", "||", "+", "-", "*", "/", "<", "<=", ">", ">=":
-		return true
-	case ";":
-		// Distinguish `if x := T{}; ok {` from `if cond { body() }; nextStmt()`.
-		lower := max(stmtStart+1, openIdx-128)
-		for k := openIdx - 1; k >= lower; k-- {
-			if tokens[k].text == ":=" || tokens[k].text == "=" || tokens[k].text == "==" || tokens[k].text == "!=" {
-				semiLine := tokens[closeIdx+1].line
-				limit := min(closeIdx+64, len(tokens))
-				for m := closeIdx + 2; m < limit && tokens[m].line == semiLine; m++ {
-					if tokens[m].text == "{" {
-						return true
-					}
-				}
-				break
-			}
-		}
-	}
-	return false
-}
-
 func scanBraceComplexity(relPath string, lang langID, tokens []token) []ComplexityHotspot {
 	if len(tokens) == 0 {
 		return nil
 	}
 	var hotspots []ComplexityHotspot
-	var braceMatch []int
-	if lang == langGo {
-		braceMatch = buildMatchingBraceMap(tokens)
-	}
 
 	type funcFrame struct {
-		symbol          string
-		startLine       int
-		baseBraceDepth  int
-		curControlDepth int
-		maxNestingDepth int
-		branchCount     int
-	}
-	type braceFrame struct {
-		isCtrl           bool
-		restoreStmtStart int // >= 0 when closing `}` restores stmtStart (Go composite literal in control header)
+		symbol         string
+		startLine      int
+		baseBraceDepth int
+		branchCount    int
+		nestingCounters
 	}
 
 	var active *funcFrame
-	var controlBraceStack []braceFrame
+	var controlBraceStack []bool
 	braceDepth := 0
 	parenDepth := 0
 	bracketDepth := 0
@@ -257,25 +264,10 @@ func scanBraceComplexity(relPath string, lang langID, tokens []token) []Complexi
 			tok.kind == tokIdent && isShellStmtStart(tokens, i) {
 			switch tok.text {
 			case "if", "for", "while", "until", "case":
-				active.curControlDepth++
-				if active.curControlDepth > active.maxNestingDepth {
-					active.maxNestingDepth = active.curControlDepth
-				}
+				active.enterControl()
 			case "fi", "done", "esac":
-				if active.curControlDepth > 0 {
-					active.curControlDepth--
-				}
+				active.exitControl()
 			}
-		}
-
-		// In Go, `if`, `for`, and `switch` are reserved statement-opening keywords and
-		// preceding statements do not require semicolons; anchor `stmtStart` directly on
-		// the control keyword so init `;` and composite literals work after any prior
-		// statement, `case ...:`, `default:`, label, or `else`.
-		if lang == langGo && active != nil && parenDepth == 0 && bracketDepth == 0 &&
-			tok.kind == tokIdent && (tok.text == "if" || tok.text == "for" || tok.text == "switch") {
-			stmtStart = i
-			continue
 		}
 
 		if tok.kind == tokPunct {
@@ -327,81 +319,42 @@ func scanBraceComplexity(relPath string, lang langID, tokens []token) []Complexi
 
 			// Inside an active function body.
 			braceDepth++
-			if lang == langGo && isGoControlHeaderStmt(tokens, stmtStart, i) &&
-				isGoControlHeaderBraceLiteral(tokens, stmtStart, i, braceMatch[i], parenDepth, bracketDepth) {
-				controlBraceStack = append(controlBraceStack, braceFrame{
-					isCtrl:           false,
-					restoreStmtStart: stmtStart,
-				})
-				stmtStart = i + 1
-				continue
-			}
-
 			isCtrl := parenDepth == 0 && bracketDepth == 0 && isBraceControlHeader(lang, tokens, stmtStart, i)
-			controlBraceStack = append(controlBraceStack, braceFrame{
-				isCtrl:           isCtrl,
-				restoreStmtStart: -1,
-			})
+			controlBraceStack = append(controlBraceStack, isCtrl)
 			if isCtrl {
-				active.curControlDepth++
-				if active.curControlDepth > active.maxNestingDepth {
-					active.maxNestingDepth = active.curControlDepth
-				}
+				active.enterControl()
 			}
 			stmtStart = i + 1
 			continue
 		}
 
 		if tok.kind == tokPunct && tok.text == "}" {
-			nextStmtStart := i + 1
 			if active != nil {
 				if braceDepth == active.baseBraceDepth {
-					endLine := int(tok.line)
-					lineCount := endLine - active.startLine + 1
-					if lineCount < 1 {
-						lineCount = 1
-					}
-					if active.maxNestingDepth >= complexityNestingThreshold ||
-						lineCount >= complexityLineCountThreshold ||
-						active.branchCount >= complexityBranchCountThreshold {
-						hotspots = append(hotspots, ComplexityHotspot{
-							Path:            relPath,
-							Symbol:          strings.Clone(active.symbol),
-							StartLine:       active.startLine,
-							EndLine:         endLine,
-							LineCount:       lineCount,
-							MaxNestingDepth: active.maxNestingDepth,
-							BranchCount:     active.branchCount,
-							Reason:          formatComplexityReason(active.maxNestingDepth, lineCount, active.branchCount),
-						})
-					}
+					hotspots = appendComplexityHotspot(
+						hotspots, relPath, active.symbol, active.startLine, int(tok.line), active.maxNestingDepth, active.branchCount,
+					)
 					active = nil
 					controlBraceStack = controlBraceStack[:0]
 					parenDepth = 0
 					bracketDepth = 0
 				} else if len(controlBraceStack) > 0 {
-					frame := controlBraceStack[len(controlBraceStack)-1]
+					isCtrl := controlBraceStack[len(controlBraceStack)-1]
 					controlBraceStack = controlBraceStack[:len(controlBraceStack)-1]
-					if frame.isCtrl && active.curControlDepth > 0 {
-						active.curControlDepth--
-					}
-					if frame.restoreStmtStart >= 0 {
-						nextStmtStart = frame.restoreStmtStart
+					if isCtrl {
+						active.exitControl()
 					}
 				}
 			}
 			if braceDepth > 0 {
 				braceDepth--
 			}
-			stmtStart = nextStmtStart
+			stmtStart = i + 1
 			continue
 		}
 
 		if tok.kind == tokPunct && tok.text == ";" {
 			if parenDepth > 0 || bracketDepth > 0 {
-				continue
-			}
-			if lang == langGo && isGoControlHeaderStmt(tokens, stmtStart, i) {
 				continue
 			}
 			stmtStart = i + 1
@@ -455,11 +408,6 @@ func isBraceControlHeader(lang langID, tokens []token, stmtStart, braceIdx int) 
 			if lang == langPowerShell && mapHasLowerASCII(braceControlKeywords, t.text) {
 				return true
 			}
-		}
-		// Go `case ...:` or `default:` inside switch/select starts a sub-statement;
-		// reset scan after `:` so a struct literal after `case 1: x := T{}` is not a control block.
-		if t.kind == tokPunct && t.text == ":" {
-			continue
 		}
 	}
 	return false
@@ -526,24 +474,8 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 		}
 		switch t.text {
 		case "func":
-			// Go / Swift: `func Name(...)` or Go method `func (r *T) Name(...)`
+			// Swift: `func Name(...)`
 			next := k + 1
-			if next < braceIdx && tokens[next].text == "(" {
-				// Could be Go method receiver `(r *T) Name(...)` or anonymous `func(...)`.
-				closeRecv := findMatchingParen(tokens, next, braceIdx)
-				if closeRecv > 0 && closeRecv+1 < braceIdx && tokens[closeRecv+1].kind == tokIdent {
-					sym := tokens[closeRecv+1].text
-					if !nonFuncHeaderKeywords[sym] {
-						lastSym, lastLine, foundKW = sym, int(t.line), true
-					}
-					continue
-				}
-				// Top-level var assignment: `var f = func(...) {`
-				if k >= 2 && (tokens[k-1].text == "=" || tokens[k-1].text == ":=") && tokens[k-2].kind == tokIdent {
-					lastSym, lastLine, foundKW = tokens[k-2].text, int(t.line), true
-				}
-				continue
-			}
 			if next < braceIdx && tokens[next].kind == tokIdent && !nonFuncHeaderKeywords[tokens[next].text] {
 				lastSym, lastLine, foundKW = tokens[next].text, int(t.line), true
 			}
@@ -612,7 +544,7 @@ func matchBraceFuncHeader(tokens []token, stmtStart, braceIdx int, lang langID) 
 
 	// 3. Method / C-family / Java / C# / Dart / Shader / JS class method: `[mods/type] name(...) [trailing] {`
 	// Skip languages whose functions always use explicit keywords or dedicated matchers above.
-	if lang == langGo || lang == langRust || lang == langZig || lang == langGleam ||
+	if lang == langRust || lang == langZig || lang == langGleam ||
 		lang == langPerl || lang == langPowerShell || lang == langR ||
 		lang == langKotlin || lang == langScala || lang == langPHP {
 		return "", 0, false
@@ -871,25 +803,9 @@ func scanIndentComplexity(relPath string, lang langID, strippedLines []indentLin
 
 	var stack []*indentFunc
 	finalize := func(fn *indentFunc) {
-		endLine := fn.lastCodeLine
-		if endLine < fn.startLine {
-			endLine = fn.startLine
-		}
-		lineCount := endLine - fn.startLine + 1
-		if fn.maxNestingDepth >= complexityNestingThreshold ||
-			lineCount >= complexityLineCountThreshold ||
-			fn.branchCount >= complexityBranchCountThreshold {
-			hotspots = append(hotspots, ComplexityHotspot{
-				Path:            relPath,
-				Symbol:          strings.Clone(fn.symbol),
-				StartLine:       fn.startLine,
-				EndLine:         endLine,
-				LineCount:       lineCount,
-				MaxNestingDepth: fn.maxNestingDepth,
-				BranchCount:     fn.branchCount,
-				Reason:          formatComplexityReason(fn.maxNestingDepth, lineCount, fn.branchCount),
-			})
-		}
+		hotspots = appendComplexityHotspot(
+			hotspots, relPath, fn.symbol, fn.startLine, fn.lastCodeLine, fn.maxNestingDepth, fn.branchCount,
+		)
 	}
 
 	for idx, sLine := range strippedLines {
@@ -1021,6 +937,45 @@ func countIndentLineBranches(trimmed string) int {
 	return count
 }
 
+type kwBlock struct {
+	isFunc    bool
+	isControl bool
+	isRepeat  bool // Lua `repeat ... until`
+}
+
+type kwFunc struct {
+	symbol       string
+	startLine    int
+	blockBaseIdx int
+	branchCount  int
+	nestingCounters
+}
+
+func closeKeywordBlock(
+	relPath string,
+	endLine int,
+	blocks []kwBlock,
+	active *kwFunc,
+	hotspots []ComplexityHotspot,
+) ([]kwBlock, *kwFunc, []ComplexityHotspot) {
+	if len(blocks) == 0 {
+		return blocks, active, hotspots
+	}
+	popped := blocks[len(blocks)-1]
+	blocks = blocks[:len(blocks)-1]
+	if active != nil {
+		if popped.isFunc && len(blocks) == active.blockBaseIdx {
+			hotspots = appendComplexityHotspot(
+				hotspots, relPath, active.symbol, active.startLine, endLine, active.maxNestingDepth, active.branchCount,
+			)
+			active = nil
+		} else if popped.isControl {
+			active.exitControl()
+		}
+	}
+	return blocks, active, hotspots
+}
+
 func scanKeywordComplexity(relPath string, lang langID, tokens []token) []ComplexityHotspot {
 	if len(tokens) == 0 {
 		return nil
@@ -1032,38 +987,8 @@ func scanKeywordComplexity(relPath string, lang langID, tokens []token) []Comple
 		return scanCOBOLComplexity(relPath, tokens)
 	}
 	var hotspots []ComplexityHotspot
-
-	type kwBlock struct {
-		isFunc    bool
-		isControl bool
-		isRepeat  bool // Lua `repeat ... until`
-	}
-	type kwFunc struct {
-		symbol          string
-		startLine       int
-		blockBaseIdx    int
-		curControlDepth int
-		maxNestingDepth int
-		branchCount     int
-	}
-
 	var blocks []kwBlock
 	var active *kwFunc
-
-	isStmtStart := func(idx int) bool {
-		if idx == 0 {
-			return true
-		}
-		prev := tokens[idx-1]
-		if prev.line < tokens[idx].line {
-			return true
-		}
-		switch prev.text {
-		case ";", "then", "do", "=", "(", "else":
-			return true
-		}
-		return false
-	}
 
 	cachedElixirLine := int32(-1)
 	lastElixirInlineDoIdx := -1
@@ -1116,59 +1041,26 @@ func scanKeywordComplexity(relPath string, lang langID, tokens []token) []Comple
 				}
 				blocks = append(blocks, kwBlock{})
 			case "if", "unless", "while", "until":
-				if !isStmtStart(i) {
+				if !isKeywordStmtStart(tokens, i) {
 					continue // Ruby trailing modifier `return if cond`
 				}
 				blocks = append(blocks, kwBlock{isControl: true})
 				if active != nil {
-					active.curControlDepth++
-					if active.curControlDepth > active.maxNestingDepth {
-						active.maxNestingDepth = active.curControlDepth
-					}
+					active.enterControl()
 				}
 			case "case", "for", "begin":
 				blocks = append(blocks, kwBlock{isControl: true})
 				if active != nil {
-					active.curControlDepth++
-					if active.curControlDepth > active.maxNestingDepth {
-						active.maxNestingDepth = active.curControlDepth
-					}
+					active.enterControl()
 				}
 			case "class", "module", "do":
 				isCtrl := tok.text == "do"
 				blocks = append(blocks, kwBlock{isControl: isCtrl})
 				if active != nil && isCtrl {
-					active.curControlDepth++
-					if active.curControlDepth > active.maxNestingDepth {
-						active.maxNestingDepth = active.curControlDepth
-					}
+					active.enterControl()
 				}
 			case "end":
-				if len(blocks) > 0 {
-					popped := blocks[len(blocks)-1]
-					blocks = blocks[:len(blocks)-1]
-					if active != nil && popped.isFunc && len(blocks) == active.blockBaseIdx {
-						endLine := int(tok.line)
-						lineCount := max(endLine-active.startLine+1, 1)
-						if active.maxNestingDepth >= complexityNestingThreshold ||
-							lineCount >= complexityLineCountThreshold ||
-							active.branchCount >= complexityBranchCountThreshold {
-							hotspots = append(hotspots, ComplexityHotspot{
-								Path:            relPath,
-								Symbol:          strings.Clone(active.symbol),
-								StartLine:       active.startLine,
-								EndLine:         endLine,
-								LineCount:       lineCount,
-								MaxNestingDepth: active.maxNestingDepth,
-								BranchCount:     active.branchCount,
-								Reason:          formatComplexityReason(active.maxNestingDepth, lineCount, active.branchCount),
-							})
-						}
-						active = nil
-					} else if active != nil && popped.isControl && active.curControlDepth > 0 {
-						active.curControlDepth--
-					}
-				}
+				blocks, active, hotspots = closeKeywordBlock(relPath, int(tok.line), blocks, active, hotspots)
 			}
 
 		case langElixir:
@@ -1193,39 +1085,12 @@ func scanKeywordComplexity(relPath string, lang langID, tokens []token) []Comple
 				}
 				blocks = append(blocks, kwBlock{isControl: true})
 				if active != nil {
-					active.curControlDepth++
-					if active.curControlDepth > active.maxNestingDepth {
-						active.maxNestingDepth = active.curControlDepth
-					}
+					active.enterControl()
 				}
 			case "defmodule", "fn":
 				blocks = append(blocks, kwBlock{})
 			case "end":
-				if len(blocks) > 0 {
-					popped := blocks[len(blocks)-1]
-					blocks = blocks[:len(blocks)-1]
-					if active != nil && popped.isFunc && len(blocks) == active.blockBaseIdx {
-						endLine := int(tok.line)
-						lineCount := max(endLine-active.startLine+1, 1)
-						if active.maxNestingDepth >= complexityNestingThreshold ||
-							lineCount >= complexityLineCountThreshold ||
-							active.branchCount >= complexityBranchCountThreshold {
-							hotspots = append(hotspots, ComplexityHotspot{
-								Path:            relPath,
-								Symbol:          strings.Clone(active.symbol),
-								StartLine:       active.startLine,
-								EndLine:         endLine,
-								LineCount:       lineCount,
-								MaxNestingDepth: active.maxNestingDepth,
-								BranchCount:     active.branchCount,
-								Reason:          formatComplexityReason(active.maxNestingDepth, lineCount, active.branchCount),
-							})
-						}
-						active = nil
-					} else if active != nil && popped.isControl && active.curControlDepth > 0 {
-						active.curControlDepth--
-					}
-				}
+				blocks, active, hotspots = closeKeywordBlock(relPath, int(tok.line), blocks, active, hotspots)
 			}
 
 		case langLua:
@@ -1251,52 +1116,22 @@ func scanKeywordComplexity(relPath string, lang langID, tokens []token) []Comple
 			case "if", "for", "while":
 				blocks = append(blocks, kwBlock{isControl: true})
 				if active != nil {
-					active.curControlDepth++
-					if active.curControlDepth > active.maxNestingDepth {
-						active.maxNestingDepth = active.curControlDepth
-					}
+					active.enterControl()
 				}
 			case "repeat":
 				blocks = append(blocks, kwBlock{isControl: true, isRepeat: true})
 				if active != nil {
-					active.curControlDepth++
-					if active.curControlDepth > active.maxNestingDepth {
-						active.maxNestingDepth = active.curControlDepth
-					}
+					active.enterControl()
 				}
 			case "until":
 				if len(blocks) > 0 && blocks[len(blocks)-1].isRepeat {
 					blocks = blocks[:len(blocks)-1]
-					if active != nil && active.curControlDepth > 0 {
-						active.curControlDepth--
+					if active != nil {
+						active.exitControl()
 					}
 				}
 			case "end":
-				if len(blocks) > 0 {
-					popped := blocks[len(blocks)-1]
-					blocks = blocks[:len(blocks)-1]
-					if active != nil && popped.isFunc && len(blocks) == active.blockBaseIdx {
-						endLine := int(tok.line)
-						lineCount := max(endLine-active.startLine+1, 1)
-						if active.maxNestingDepth >= complexityNestingThreshold ||
-							lineCount >= complexityLineCountThreshold ||
-							active.branchCount >= complexityBranchCountThreshold {
-							hotspots = append(hotspots, ComplexityHotspot{
-								Path:            relPath,
-								Symbol:          strings.Clone(active.symbol),
-								StartLine:       active.startLine,
-								EndLine:         endLine,
-								LineCount:       lineCount,
-								MaxNestingDepth: active.maxNestingDepth,
-								BranchCount:     active.branchCount,
-								Reason:          formatComplexityReason(active.maxNestingDepth, lineCount, active.branchCount),
-							})
-						}
-						active = nil
-					} else if active != nil && popped.isControl && active.curControlDepth > 0 {
-						active.curControlDepth--
-					}
-				}
+				blocks, active, hotspots = closeKeywordBlock(relPath, int(tok.line), blocks, active, hotspots)
 			}
 		}
 	}
@@ -1386,12 +1221,11 @@ func scanVBNetComplexity(relPath string, tokens []token) []ComplexityHotspot {
 		isControl bool
 	}
 	type vbFunc struct {
-		symbol          string
-		startLine       int
-		blockBaseIdx    int
-		curControlDepth int
-		maxNestingDepth int
-		branchCount     int
+		symbol       string
+		startLine    int
+		blockBaseIdx int
+		branchCount  int
+		nestingCounters
 	}
 
 	var hotspots []ComplexityHotspot
@@ -1421,22 +1255,9 @@ func scanVBNetComplexity(relPath string, tokens []token) []ComplexityHotspot {
 					if len(blocks) > active.blockBaseIdx && blocks[active.blockBaseIdx].isFunc {
 						blocks = blocks[:active.blockBaseIdx]
 					}
-					endLine := int(tokens[i+1].line)
-					lineCount := max(endLine-active.startLine+1, 1)
-					if active.maxNestingDepth >= complexityNestingThreshold ||
-						lineCount >= complexityLineCountThreshold ||
-						active.branchCount >= complexityBranchCountThreshold {
-						hotspots = append(hotspots, ComplexityHotspot{
-							Path:            relPath,
-							Symbol:          strings.Clone(active.symbol),
-							StartLine:       active.startLine,
-							EndLine:         endLine,
-							LineCount:       lineCount,
-							MaxNestingDepth: active.maxNestingDepth,
-							BranchCount:     active.branchCount,
-							Reason:          formatComplexityReason(active.maxNestingDepth, lineCount, active.branchCount),
-						})
-					}
+					hotspots = appendComplexityHotspot(
+						hotspots, relPath, active.symbol, active.startLine, int(tokens[i+1].line), active.maxNestingDepth, active.branchCount,
+					)
 					active = nil
 				}
 				i++
@@ -1444,8 +1265,8 @@ func scanVBNetComplexity(relPath string, tokens []token) []ComplexityHotspot {
 			case vbTokIf, vbTokWhile, vbTokSelect, vbTokTry, vbTokUsing, vbTokWith:
 				if len(blocks) > 0 && blocks[len(blocks)-1].isControl {
 					blocks = blocks[:len(blocks)-1]
-					if active != nil && active.curControlDepth > 0 {
-						active.curControlDepth--
+					if active != nil {
+						active.exitControl()
 					}
 				}
 				i++
@@ -1492,41 +1313,29 @@ func scanVBNetComplexity(relPath string, tokens []token) []ComplexityHotspot {
 		case vbTokIf:
 			if active != nil && !isVBNetSingleLineIf(tokens, i) {
 				blocks = append(blocks, vbBlock{isControl: true})
-				active.curControlDepth++
-				if active.curControlDepth > active.maxNestingDepth {
-					active.maxNestingDepth = active.curControlDepth
-				}
+				active.enterControl()
 			}
 		case vbTokWhile:
 			if active != nil && !isVBNetDoOrLoopWhile(tokens, i) {
 				blocks = append(blocks, vbBlock{isControl: true})
-				active.curControlDepth++
-				if active.curControlDepth > active.maxNestingDepth {
-					active.maxNestingDepth = active.curControlDepth
-				}
+				active.enterControl()
 			}
 		case vbTokWith:
 			// Skip object initializer `New Foo With { .X = 1 }` (no matching `End With`).
 			if active != nil && !(i+1 < n && tokens[i+1].text == "{") {
 				blocks = append(blocks, vbBlock{isControl: true})
-				active.curControlDepth++
-				if active.curControlDepth > active.maxNestingDepth {
-					active.maxNestingDepth = active.curControlDepth
-				}
+				active.enterControl()
 			}
 		case vbTokFor, vbTokDo, vbTokSelect, vbTokTry, vbTokUsing:
 			if active != nil {
 				blocks = append(blocks, vbBlock{isControl: true})
-				active.curControlDepth++
-				if active.curControlDepth > active.maxNestingDepth {
-					active.maxNestingDepth = active.curControlDepth
-				}
+				active.enterControl()
 			}
 		case vbTokNext, vbTokLoop:
 			if len(blocks) > 0 && blocks[len(blocks)-1].isControl {
 				blocks = blocks[:len(blocks)-1]
-				if active != nil && active.curControlDepth > 0 {
-					active.curControlDepth--
+				if active != nil {
+					active.exitControl()
 				}
 			}
 		}
@@ -1575,12 +1384,11 @@ var cobolKeywordKinds = map[string]cobolTokKind{
 
 func scanCOBOLComplexity(relPath string, tokens []token) []ComplexityHotspot {
 	type cobolPara struct {
-		symbol          string
-		startLine       int
-		lastLine        int
-		curControlDepth int
-		maxNestingDepth int
-		branchCount     int
+		symbol      string
+		startLine   int
+		lastLine    int
+		branchCount int
+		nestingCounters
 	}
 
 	var hotspots []ComplexityHotspot
@@ -1589,22 +1397,9 @@ func scanCOBOLComplexity(relPath string, tokens []token) []ComplexityHotspot {
 		if p == nil {
 			return
 		}
-		endLine := max(p.lastLine, p.startLine)
-		lineCount := endLine - p.startLine + 1
-		if p.maxNestingDepth >= complexityNestingThreshold ||
-			lineCount >= complexityLineCountThreshold ||
-			p.branchCount >= complexityBranchCountThreshold {
-			hotspots = append(hotspots, ComplexityHotspot{
-				Path:            relPath,
-				Symbol:          strings.Clone(p.symbol),
-				StartLine:       p.startLine,
-				EndLine:         endLine,
-				LineCount:       lineCount,
-				MaxNestingDepth: p.maxNestingDepth,
-				BranchCount:     p.branchCount,
-				Reason:          formatComplexityReason(p.maxNestingDepth, lineCount, p.branchCount),
-			})
-		}
+		hotspots = appendComplexityHotspot(
+			hotspots, relPath, p.symbol, p.startLine, p.lastLine, p.maxNestingDepth, p.branchCount,
+		)
 	}
 
 	inProcDiv := false
@@ -1695,10 +1490,7 @@ func scanCOBOLComplexity(relPath string, tokens []token) []ComplexityHotspot {
 		switch cobKW {
 		case cobolTokIfEval:
 			active.branchCount++
-			active.curControlDepth++
-			if active.curControlDepth > active.maxNestingDepth {
-				active.maxNestingDepth = active.curControlDepth
-			}
+			active.enterControl()
 		case cobolTokPerform:
 			// Inline PERFORM (followed by UNTIL/VARYING/WITH or body on next line) opens a scope.
 			isInline := false
@@ -1715,15 +1507,10 @@ func scanCOBOLComplexity(relPath string, tokens []token) []ComplexityHotspot {
 			}
 			if isInline {
 				active.branchCount++
-				active.curControlDepth++
-				if active.curControlDepth > active.maxNestingDepth {
-					active.maxNestingDepth = active.curControlDepth
-				}
+				active.enterControl()
 			}
 		case cobolTokEndScope:
-			if active.curControlDepth > 0 {
-				active.curControlDepth--
-			}
+			active.exitControl()
 		case cobolTokBranch:
 			active.branchCount++
 		}

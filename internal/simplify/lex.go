@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
@@ -88,32 +89,6 @@ type langSpec struct {
 // zero unlinked ad-hoc extension map drift.
 var simplifyExtSpecs map[string]langSpec
 
-var builtInSkipDirs = map[string]bool{
-	".git":          true,
-	"vendor":        true,
-	"node_modules":  true,
-	"dist":          true,
-	"build":         true,
-	"target":        true,
-	".venv":         true,
-	"venv":          true,
-	"__pycache__":   true,
-	".pytest_cache": true,
-	".terraform":    true,
-	".next":         true,
-	".nuxt":         true,
-	".dart_tool":    true,
-	".gradle":       true,
-	".zig-cache":    true,
-	"zig-out":       true,
-	"_build":        true,
-	"bin":           true,
-	"obj":           true,
-	"deps":          true,
-	"out":           true,
-	"coverage":      true,
-}
-
 var builtInGeneratedSuffixes = []string{
 	".min.js",
 	".min.css",
@@ -156,7 +131,7 @@ func isBuiltInSkippedPath(relPath string) bool {
 		if seg == "" || seg == "." {
 			continue
 		}
-		if builtInSkipDirs[strings.ToLower(seg)] {
+		if fsutil.IsDefaultSkipDir(seg) {
 			return true
 		}
 	}
@@ -421,14 +396,6 @@ func skipLuaLongBracketComment(source string, start, eq int) (int, int32) {
 		j = k
 	}
 	return n, newlines
-}
-
-func normalizeLineEndings(s string) string {
-	if strings.IndexByte(s, '\r') < 0 {
-		return s
-	}
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	return strings.ReplaceAll(s, "\r", "\n")
 }
 
 // tokenizeFile performs a single-pass O(N) comment/string-aware lexical scan of source.

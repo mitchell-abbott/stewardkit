@@ -471,32 +471,6 @@ var figurePatterns = []figurePatternSpec{
 	},
 }
 
-var skipDocsDirs = map[string]bool{
-	".git":          true,
-	".venv":         true,
-	"venv":          true,
-	"node_modules":  true,
-	"__pycache__":   true,
-	".pytest_cache": true,
-	"dist":          true,
-	"build":         true,
-	"target":        true,
-	"vendor":        true,
-	".zig-cache":    true,
-	"zig-out":       true,
-	"_build":        true,
-	".dart_tool":    true,
-	".gradle":       true,
-	"bin":           true,
-	"obj":           true,
-	"deps":          true,
-	"out":           true,
-	".next":         true,
-	".nuxt":         true,
-	".terraform":    true,
-	"coverage":      true,
-}
-
 func isASCIIWordByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }

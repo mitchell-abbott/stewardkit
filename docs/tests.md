@@ -291,6 +291,12 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 
 - `TestWriteFileSafelyForRepoSymlinksLoopsFIFOAndLiteralBackslashUnix`: Verifies on POSIX systems that `WriteFileSafelyForRepo` preserves literal backslashes in filenames while rejecting symlink leaf targets, in-repo symlink directory traversals, symlink loops, dangling intermediate symlinks, and POSIX named pipes (FIFOs) without blocking.
 
+### internal/fsutil/walk_root_test.go
+
+- `TestWalkRootBounded`: Verifies bounded `os.Root` directory traversal across deterministic lexicographical ordering, `StartRelDir` prefixing, default skip-directory pruning without counting skipped directories, depth, directory, entry, file, and total-byte budget caps, symlink directory and file rejection without charging budget, nil root and state guards, and fail-closed empty budgets.
+- `TestReadBudgetedRegularUTF8InOpenRoot`: Verifies budgeted regular UTF-8 reading inside open `os.Root` handles, `onRead` callback timing, already-loaded deduplication without double-charging, budget charging on NUL-bearing, invalid-UTF-8, empty, and oversized files, pre-filtering via known `FileInfo` metadata, and case-insensitive versus case-sensitive `os.SameFile` path aliasing.
+- `TestDefaultSkipDirsAndNormalizeLineEndings`: Verifies canonical default skip-directory matching in case-insensitive (`IsDefaultSkipDir`) versus exact-case (`IsDefaultSkipDirExact`) modes and lazy `NormalizeLineEndings` conversion across empty, `LF`, `CRLF`, lone `CR`, and mixed line-ending inputs.
+
 ### internal/gitutil/engines_test.go
 
 - `TestStagedSnapshotAndChunkingHelpers`: Verifies `StagedSnapshot` subpath mapping, prefix child detection, bounded blob and batch reads, UTF-8 and size-limit enforcement, deduplicated prefix blob streaming with logical-byte and file-count limits, sticky symlink taint on case-insensitive lookups, bounded exclude/literal pathspec chunking, and `DiffChunkAccumulator` concatenation.
@@ -463,6 +469,11 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 ### internal/scaffoldci/scaffoldci_unix_test.go
 
 - `TestScaffoldCIRejectsPOSIXFIFOWithoutBlocking`: Verifies that `scaffold-ci` rejects POSIX named pipes (FIFOs) without blocking.
+
+### internal/simplify/go_ast_test.go
+
+- `TestGoASTComplexityAndUnusedHelpers`: Verifies single-parse Go AST complexity analysis (distinguishing flat `else if` ladders, composite literals, bare blocks, and function literals from deeply nested `else` blocks and switch/loop nesting, excluding `default:` from branch counts, and covering top-level `var` function literals) alongside unexported free helper detection honoring nearby `//go:linkname` and `//export` compiler directives, bodyless declarations, method receivers, and exported symbols.
+- `TestGoASTRedundancyAndMalformedInput`: Verifies single-parse Go AST redundancy detection for redundant boolean returns (including `if`/`else` and switch-case forms while excluding `else if` chains), identical `if`/`else` branches (ignoring comments and semicolons while preserving literal fidelity and enforcing token bounds), private passthrough wrappers (including selector, zero-argument, and variadic forms while rejecting mismatches, generics, unnamed or blank parameters, self-recursion, methods, exports, reordered arguments, extra returns, and bodyless functions), and fail-closed linear-time handling of malformed Go sources.
 
 ### internal/simplify/simplify_test.go
 

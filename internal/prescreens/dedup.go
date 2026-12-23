@@ -1,10 +1,8 @@
 package prescreens
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"runtime"
@@ -364,32 +362,6 @@ var DedupCompanionRegistry = []LanguageCapability{
 	{Name: "Containers & Serverless", Status: LanguageNotApplicable, Rationale: "Dockerfiles and serverless YAML/TOML manifests are declarative infrastructure descriptors"},
 }
 
-var dedupBuiltInSkipDirs = map[string]bool{
-	".git":          true,
-	"vendor":        true,
-	"node_modules":  true,
-	"dist":          true,
-	"build":         true,
-	"target":        true,
-	".venv":         true,
-	"venv":          true,
-	"__pycache__":   true,
-	".pytest_cache": true,
-	".terraform":    true,
-	".next":         true,
-	".nuxt":         true,
-	".dart_tool":    true,
-	".gradle":       true,
-	".zig-cache":    true,
-	"zig-out":       true,
-	"_build":        true,
-	"bin":           true,
-	"obj":           true,
-	"deps":          true,
-	"out":           true,
-	"coverage":      true,
-}
-
 var dedupTestDirSegments = map[string]bool{
 	"test":              true,
 	"tests":             true,
@@ -544,7 +516,7 @@ func dedupLexStyleForPath(relPath string) (lexStyle, bool) {
 		if seg == "" || seg == "." {
 			continue
 		}
-		if dedupBuiltInSkipDirs[strings.ToLower(seg)] {
+		if fsutil.IsDefaultSkipDir(seg) {
 			return 0, false
 		}
 	}
@@ -1662,62 +1634,26 @@ func extractRedactedSnippetFromFile(tf *tokenizedFile, startLine, endLine int) s
 	return compactSnippetLines(selected[:collected])
 }
 
+var dedupWalkBudget = fsutil.RootWalkBudget{
+	MaxFiles:      dedupMaxRepoFiles,
+	MaxDirs:       dedupMaxVisitedDirs,
+	MaxEntries:    dedupMaxVisitedEntries,
+	MaxDirDepth:   dedupMaxDirDepth,
+	MaxFileBytes:  dedupMaxFileBytes,
+	MaxTotalBytes: dedupMaxRepoTotalBytes,
+}
+
 // dedupLoadState tracks scan-wide I/O budgets and case-insensitive/same-file duplicate tracking
 // shared across priority path loading, repo directory walking, and synthetic missing diff files.
 type dedupLoadState struct {
-	resolvedRoot    string
-	fileCount       int
-	totalBytes      int64
-	visitedDirs     int
-	visitedEntries  int
-	truncated       bool
-	loadedPaths     map[string]bool
-	loadedByLower   map[string][]os.FileInfo
-	caseInsensitive bool
+	*fsutil.RootWalkState
+	resolvedRoot string
 }
 
 func newDedupLoadState(caseInsensitive bool) *dedupLoadState {
 	return &dedupLoadState{
-		loadedPaths:     make(map[string]bool),
-		loadedByLower:   make(map[string][]os.FileInfo),
-		caseInsensitive: caseInsensitive,
+		RootWalkState: fsutil.NewRootWalkState(dedupWalkBudget, caseInsensitive),
 	}
-}
-
-func (s *dedupLoadState) budgetExhausted() bool {
-	if s.fileCount >= dedupMaxRepoFiles || s.totalBytes >= dedupMaxRepoTotalBytes {
-		s.truncated = true
-		return true
-	}
-	return false
-}
-
-func (s *dedupLoadState) isLoaded(relPath string, curInfo os.FileInfo) bool {
-	if s.loadedPaths[relPath] {
-		return true
-	}
-	lower := strings.ToLower(relPath)
-	prevs := s.loadedByLower[lower]
-	if len(prevs) == 0 {
-		return false
-	}
-	if s.caseInsensitive {
-		return true
-	}
-	if curInfo != nil {
-		for _, prevInfo := range prevs {
-			if prevInfo != nil && os.SameFile(prevInfo, curInfo) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (s *dedupLoadState) markLoaded(relPath string, info os.FileInfo) {
-	s.loadedPaths[relPath] = true
-	lower := strings.ToLower(relPath)
-	s.loadedByLower[lower] = append(s.loadedByLower[lower], info)
 }
 
 // loadRepoFile opens and tokenizes a single regular UTF-8 source file strictly inside openRoot,
@@ -1737,10 +1673,7 @@ func loadRepoFile(
 	onRawFile func(relPath, partition, content string),
 	fromRepoWalk bool,
 ) (tokenizedFile, bool) {
-	if state.budgetExhausted() {
-		return tokenizedFile{}, false
-	}
-	if state.isLoaded(relPath, knownLinfo) {
+	if state.BudgetExhausted() || state.IsLoaded(relPath, knownLinfo) {
 		return tokenizedFile{}, false
 	}
 	style, hasDedupStyle := dedupLexStyleForPath(relPath)
@@ -1765,63 +1698,16 @@ func loadRepoFile(
 		return tokenizedFile{}, false
 	}
 
-	remainingBytes := dedupMaxRepoTotalBytes - state.totalBytes
-	if remainingBytes <= 0 {
-		state.truncated = true
-		return tokenizedFile{}, false
-	}
-	limitBytes := min(dedupMaxFileBytes, remainingBytes)
-
-	if knownLinfo != nil {
-		if knownLinfo.Size() <= 0 {
-			return tokenizedFile{}, false
-		}
-		if knownLinfo.Size() > limitBytes {
-			state.truncated = true
-			return tokenizedFile{}, false
-		}
-	}
-
-	f, finfo, openErr := fsutil.OpenRegularInOpenRoot(openRoot, openRel)
-	if openErr != nil {
-		return tokenizedFile{}, false
-	}
-	defer f.Close()
-
-	if state.isLoaded(relPath, finfo) {
-		return tokenizedFile{}, false
-	}
-	state.markLoaded(relPath, finfo)
-
-	if finfo.Size() > limitBytes {
-		state.fileCount++
-		state.totalBytes += min(finfo.Size(), limitBytes)
-		state.truncated = true
-		return tokenizedFile{}, false
-	}
-
-	data, readErr := io.ReadAll(io.LimitReader(f, limitBytes+1))
+	var onRead func()
 	if fromRepoWalk {
-		notifyDedupRepoWalkFileRead(state.resolvedRoot, relPath)
+		onRead = func() { notifyDedupRepoWalkFileRead(state.resolvedRoot, relPath) }
 	}
-	// Always charge attempted reads against scan I/O budgets even when rejected below.
-	state.fileCount++
-	charged := int64(len(data))
-	if charged == 0 && finfo.Size() > 0 {
-		charged = min(finfo.Size(), limitBytes)
-	}
-	state.totalBytes += charged
-
-	if int64(len(data)) > limitBytes {
-		state.truncated = true
-		return tokenizedFile{}, false
-	}
-	if readErr != nil || len(data) == 0 ||
-		bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+	data, ok := fsutil.ReadBudgetedRegularUTF8InOpenRoot(openRoot, openRel, relPath, knownLinfo, state.RootWalkState, onRead)
+	if !ok {
 		return tokenizedFile{}, false
 	}
 
-	normContent := normalizeLineEndings(string(data))
+	normContent := fsutil.NormalizeLineEndings(string(data))
 	if onRawFile != nil {
 		onRawFile(relPath, part, normContent)
 	}
@@ -1860,101 +1746,27 @@ func walkRepoSourceFilesStreaming(
 	onRawFile func(relPath, partition, content string),
 	onFile func(tf tokenizedFile),
 ) {
-	if rootHandle == nil || (!needProd && !needTest && extraFileMatcher == nil && onRawFile == nil) || state.budgetExhausted() {
+	if rootHandle == nil || (!needProd && !needTest && extraFileMatcher == nil && onRawFile == nil) || state.BudgetExhausted() {
 		return
 	}
 
-	var walkDir func(dirRoot *os.Root, relDir string, depth int)
-	walkDir = func(dirRoot *os.Root, relDir string, depth int) {
-		if depth > dedupMaxDirDepth {
-			state.truncated = true
-			return
-		}
-		if state.budgetExhausted() {
-			return
-		}
-		if state.visitedDirs >= dedupMaxVisitedDirs || state.visitedEntries >= dedupMaxVisitedEntries {
-			state.truncated = true
-			return
-		}
-		state.visitedDirs++
-
-		df, openErr := dirRoot.Open(".")
-		if openErr != nil {
-			return
-		}
-		remainingEntries := dedupMaxVisitedEntries - state.visitedEntries
-		entries, readErr := df.ReadDir(remainingEntries)
-		_ = df.Close()
-		state.visitedEntries += len(entries)
-		if readErr == nil && len(entries) >= remainingEntries {
-			state.truncated = true
-		}
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return
-		}
-		sort.Slice(entries, func(i, j int) bool {
-			return entries[i].Name() < entries[j].Name()
-		})
-
-		for _, ent := range entries {
-			if state.budgetExhausted() {
-				return
+	fsutil.WalkRootBounded(rootHandle, fsutil.BoundedWalkOptions{
+		State: state.RootWalkState,
+		SkipDir: func(name, relPath string) bool {
+			if fsutil.IsDefaultSkipDir(name) {
+				return true
 			}
-			name := ent.Name()
-			if name == "" || name == "." || name == ".." {
-				continue
+			if !needTest && extraFileMatcher == nil && onRawFile == nil && dedupTestDirSegments[strings.ToLower(name)] {
+				return true
 			}
-
-			linfo, lerr := dirRoot.Lstat(name)
-			if lerr != nil || fsutil.IsInfoSymlinkOrJunction(linfo) {
-				continue
-			}
-
-			relPath := name
-			if relDir != "" {
-				relPath = relDir + "/" + name
-			}
-
-			if linfo.IsDir() {
-				if state.visitedDirs >= dedupMaxVisitedDirs || state.visitedEntries >= dedupMaxVisitedEntries {
-					state.truncated = true
-					continue
-				}
-				lowerName := strings.ToLower(name)
-				if dedupBuiltInSkipDirs[lowerName] {
-					continue
-				}
-				if !needTest && extraFileMatcher == nil && onRawFile == nil && dedupTestDirSegments[lowerName] {
-					continue
-				}
-				if len(normExempt) > 0 && IsPathExempt(relPath, normExempt) {
-					continue
-				}
-				childRoot, cerr := dirRoot.OpenRoot(name)
-				if cerr != nil {
-					continue
-				}
-				cinfo, serr := childRoot.Stat(".")
-				if serr != nil || fsutil.IsInfoSymlinkOrJunction(cinfo) || !cinfo.IsDir() || !os.SameFile(linfo, cinfo) {
-					_ = childRoot.Close()
-					continue
-				}
-				walkDir(childRoot, relPath, depth+1)
-				_ = childRoot.Close()
-				continue
-			}
-
-			if !linfo.Mode().IsRegular() {
-				continue
-			}
+			return len(normExempt) > 0 && IsPathExempt(relPath, normExempt)
+		},
+		VisitFile: func(dirRoot *os.Root, name, relPath string, linfo os.FileInfo) {
 			if tf, ok := loadRepoFile(dirRoot, name, relPath, linfo, state, normExempt, ignoreMatcher, needProd, needTest, keepLines, extraFileMatcher, onRawFile, true); ok {
 				onFile(tf)
 			}
-		}
-	}
-
-	walkDir(rootHandle, "", 0)
+		},
+	})
 }
 
 func buildHashIndex(files []tokenizedFile, window int) *dedupHashIndex {
@@ -2373,13 +2185,13 @@ func addSyntheticMissingDiffFiles(
 	prodFiles *[]tokenizedFile,
 	testFiles *[]tokenizedFile,
 ) {
-	if state.budgetExhausted() {
+	if state.BudgetExhausted() {
 		return
 	}
 
 	missingPaths := make([]string, 0)
 	for p := range addedByPath {
-		if state.isLoaded(p, nil) {
+		if state.IsLoaded(p, nil) {
 			continue
 		}
 		// Never synthesize if the path exists on disk (e.g. skipped because symlink, binary, or oversized).
@@ -2395,10 +2207,10 @@ func addSyntheticMissingDiffFiles(
 
 	synthLinesUsed := 0
 	for _, p := range missingPaths {
-		if state.budgetExhausted() || synthLinesUsed >= dedupMaxSyntheticTotalLines {
+		if state.BudgetExhausted() || synthLinesUsed >= dedupMaxSyntheticTotalLines {
 			break
 		}
-		if state.isLoaded(p, nil) {
+		if state.IsLoaded(p, nil) {
 			continue
 		}
 		style, ok := dedupLexStyleForPath(p)
@@ -2438,7 +2250,7 @@ func addSyntheticMissingDiffFiles(
 			continue
 		}
 
-		remainingBytes := dedupMaxRepoTotalBytes - state.totalBytes
+		remainingBytes := dedupMaxRepoTotalBytes - state.TotalBytes
 		limitBytes := min(dedupMaxFileBytes, remainingBytes)
 		if limitBytes <= 0 {
 			break
@@ -2477,10 +2289,10 @@ func addSyntheticMissingDiffFiles(
 		}
 
 		joined := joinedBuilder.String()
-		state.fileCount++
-		state.totalBytes += int64(len(joined))
+		state.FileCount++
+		state.TotalBytes += int64(len(joined))
 		synthLinesUsed += len(sparse)
-		state.markLoaded(p, nil)
+		state.MarkLoaded(p, nil)
 
 		if !utf8.ValidString(joined) {
 			continue
@@ -2948,7 +2760,7 @@ func ScanRepoDedupClustersAndDiffWithOptions(
 		}
 
 		clusters = finalizeRepoCloneClusters(rootHandle, clusters, nil)
-		return clusters, diffFindings, state.truncated
+		return clusters, diffFindings, state.Truncated
 	}
 
 	// Seeded mode (ScopeDiff and subset ScopePaths):
@@ -3053,7 +2865,7 @@ func ScanRepoDedupClustersAndDiffWithOptions(
 		if opts.OnWalkComplete != nil {
 			opts.OnWalkComplete()
 		}
-		return clusters, diffFindings, state.truncated
+		return clusters, diffFindings, state.Truncated
 	}
 
 	// 4. Phase 3: Single streaming os.Root walk over untouched repo files.
@@ -3167,7 +2979,7 @@ func ScanRepoDedupClustersAndDiffWithOptions(
 	}
 	clusters = finalizeRepoCloneClusters(rootHandle, clusters, seedLineCache)
 
-	return clusters, diffFindings, state.truncated
+	return clusters, diffFindings, state.Truncated
 }
 
 func finalizeRepoCloneClusters(rootHandle *os.Root, clusters []CloneCluster, seedLineCache map[string][]string) []CloneCluster {
@@ -3203,7 +3015,7 @@ func finalizeRepoCloneClusters(rootHandle *os.Root, clusters []CloneCluster, see
 		lines, cached := lineCache[occ.Path]
 		if !cached {
 			if content, rerr := fsutil.ReadRegularUTF8InOpenRoot(rootHandle, occ.Path, occ.Path, dedupMaxFileBytes); rerr == nil && strings.IndexByte(content, 0) < 0 {
-				lines = strings.Split(normalizeLineEndings(content), "\n")
+				lines = strings.Split(fsutil.NormalizeLineEndings(content), "\n")
 			}
 			lineCache[occ.Path] = lines
 		}

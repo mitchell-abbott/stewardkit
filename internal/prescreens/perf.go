@@ -9,6 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
@@ -1312,7 +1313,7 @@ func scanPyIndentPerfFindings(
 	if maxRemaining <= 0 || len(addedLines) == 0 || strings.IndexByte(source, 0) >= 0 {
 		return nil
 	}
-	lines := strings.Split(normalizeLineEndings(source), "\n")
+	lines := strings.Split(fsutil.NormalizeLineEndings(source), "\n")
 	findings := make([]PrescreenFinding, 0)
 	stack := make([]pyIndentScope, 0, 16)
 	var tripleQuote byte
