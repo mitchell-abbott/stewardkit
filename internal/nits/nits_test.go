@@ -983,7 +983,7 @@ func TestGlobalModesArchiveSyncParseFileAndTitleTruncation(t *testing.T) {
 	_ = os.MkdirAll(chatHome, 0o755)
 
 	var ne *NitsError
-	if _, err := ArchiveNits(ctx, globalRepo, ArchiveOptions{HomeDir: chatHome}); !errors.As(err, &ne) || !strings.Contains(err.Error(), "chat") {
+	if _, err := ArchiveNits(ctx, globalRepo, ArchiveOptions{HomeDir: chatHome}); !errors.As(err, &ne) || !strings.Contains(err.Error(), "chat") || !strings.Contains(err.Error(), "resolve or archive nits") {
 		t.Fatalf("expected chat mode error on ArchiveNits, got %v", err)
 	}
 

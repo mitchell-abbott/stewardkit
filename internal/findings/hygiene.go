@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
@@ -25,6 +26,7 @@ type HygieneOptions struct {
 	BaseRef              string
 	DiffBase             string
 	StagedOnly           bool
+	CommitRef            string
 	Branch               string
 	RequireCompleted     bool
 	RequireZeroOpen      bool
@@ -148,17 +150,36 @@ func CheckFindingsHygiene(ctx context.Context, repoRoot string, opts HygieneOpti
 		return newSkippedHygieneReport(cfg.Mode, "global chat mode"), nil
 	}
 
+	commitRef := strings.TrimSpace(opts.CommitRef)
+	if opts.StagedOnly && commitRef != "" {
+		return nil, newFindingsError("cannot combine StagedOnly and CommitRef in CheckFindingsHygiene")
+	}
+	if commitRef != "" {
+		if err := validateCompareGitRef(commitRef, "commit ref"); err != nil {
+			return nil, err
+		}
+	}
+
 	listOpts := ListOptions{
 		StatusFilter: "all",
 		HomeDir:      opts.HomeDir,
+		Env:          opts.Env,
+		Platform:     opts.Platform,
 	}
 	if trimmedBranch := strings.TrimSpace(opts.Branch); trimmedBranch != "" {
-		listOpts.Branch = &trimmedBranch
+		if strings.EqualFold(trimmedBranch, "HEAD") {
+			empty := ""
+			listOpts.Branch = &empty
+		} else {
+			listOpts.Branch = &trimmedBranch
+		}
 	}
 
 	var loaded *loadedFindingsList
 	if opts.StagedOnly && cfg.Mode == config.ModeProject {
 		loaded, err = loadStagedProjectFindings(ctx, root, cfg, listOpts)
+	} else if commitRef != "" && cfg.Mode == config.ModeProject {
+		loaded, err = loadCommitProjectFindings(ctx, root, cfg, commitRef, listOpts)
 	} else {
 		loaded, err = listFindingsResolved(ctx, root, cfg, listOpts)
 	}
@@ -173,14 +194,19 @@ func CheckFindingsHygiene(ctx context.Context, repoRoot string, opts HygieneOpti
 		return nil, err
 	}
 
+	detachedHead := targetBranch == "" || strings.EqualFold(targetBranch, "HEAD")
 	hasCompletionStamp := false
-	if list.Exists && targetBranch != "" && (opts.RequireCompleted || list.StorageMode == "single_file") {
-		hasCompletionStamp = hasBranchCompletionStamp(loaded.rawText, list.StorageMode, targetBranch)
+	if list.Exists && !detachedHead && (opts.RequireCompleted || list.StorageMode == "single_file") {
+		hasCompletionStamp = hasBranchCompletionStampFromParsed(loaded.lines, loaded.fenced, loaded.sections, list.StorageMode, targetBranch)
 	}
-	branchCompleted := list.Exists && list.StorageMode == "single_file" && targetBranch != "" && hasCompletionStamp
-	missingCompletion := opts.RequireCompleted && list.Exists && targetBranch != "" && !hasCompletionStamp
+	branchCompleted := list.Exists && list.StorageMode == "single_file" && !detachedHead && hasCompletionStamp
+	missingCompletion := opts.RequireCompleted && list.Exists && (detachedHead || !hasCompletionStamp)
 
-	unclearedActiveIDs := []string{}
+	unclearedCap := list.TotalCount - list.DroppedCount
+	if unclearedCap < 0 {
+		unclearedCap = 0
+	}
+	unclearedActiveIDs := make([]string, 0, unclearedCap)
 	if list.Exists && list.StorageMode == "single_file" {
 		for _, item := range list.Items {
 			if item.Category != "dropped" {
@@ -236,7 +262,11 @@ func buildFindingsHygieneCheck(
 		failReasons = append(failReasons, fmt.Sprintf("deleted committed Dropped finding(s): %s", strings.Join(deletedDroppedIDs, ", ")))
 	}
 	if missingCompletion {
-		failReasons = append(failReasons, fmt.Sprintf("missing completion stamp for branch %s", targetBranch))
+		if targetBranch == "" || strings.EqualFold(targetBranch, "HEAD") {
+			failReasons = append(failReasons, "cannot verify completion stamp: unable to determine target branch (detached HEAD)")
+		} else {
+			failReasons = append(failReasons, fmt.Sprintf("missing completion stamp for branch %s", targetBranch))
+		}
 	}
 	if list.Exists && list.StorageMode == "single_file" && (opts.RequireClearedActive || branchCompleted) {
 		if opts.RequireZeroOpen {
@@ -359,15 +389,19 @@ func hasPerBranchCompletedRow(lines []string, fenced []bool, sections []mdSectio
 	return false
 }
 
+func hasBranchCompletionStampFromParsed(lines []string, fenced []bool, sections []mdSection, storageMode, targetBranch string) bool {
+	if hasCompletedBranchesRow(lines, fenced, sections, targetBranch) {
+		return true
+	}
+	return storageMode == "per_branch_dir" && hasPerBranchCompletedRow(lines, fenced, sections, targetBranch)
+}
+
 func hasBranchCompletionStamp(rawText, storageMode, targetBranch string) bool {
 	doc := mdutil.ParseGFM(rawText, mdutil.ParseOptions{})
 	lines := doc.Lines
 	fenced := doc.FencedCodeLineMask()
 	sections := findSectionsFromDoc(doc, lines)
-	if hasCompletedBranchesRow(lines, fenced, sections, targetBranch) {
-		return true
-	}
-	return storageMode == "per_branch_dir" && hasPerBranchCompletedRow(lines, fenced, sections, targetBranch)
+	return hasBranchCompletionStampFromParsed(lines, fenced, sections, storageMode, targetBranch)
 }
 
 func validateCompareGitRef(ref, label string) error {
@@ -615,13 +649,326 @@ func loadStagedProjectFindings(
 		}, nil
 	}
 
+	res, lines, fenced, sections := buildFindingsListResultWithParsed(
+		blobText, config.ModeProject, "", target.storageMode, target.fileLabel, effectiveBranch, normFilter, maxFollowups,
+	)
 	return &loadedFindingsList{
-		result: buildFindingsListResult(
-			blobText, config.ModeProject, "", target.storageMode, target.fileLabel, effectiveBranch, normFilter, maxFollowups,
-		),
+		result:          res,
 		rawText:         blobText,
+		lines:           lines,
+		fenced:          fenced,
+		sections:        sections,
 		absFindingsPath: target.absFindings,
 		relFindingsPath: target.relFindings,
+		stagedSnap:      snap,
+	}, nil
+}
+
+type commitTreeEntry struct {
+	mode    string
+	objType string
+	oid     string
+	gitPath string
+}
+
+func parseLsTreeZOutput(raw string) []commitTreeEntry {
+	if raw == "" {
+		return nil
+	}
+	var out []commitTreeEntry
+	for _, rec := range strings.Split(raw, "\x00") {
+		if rec == "" {
+			continue
+		}
+		meta, name, ok := strings.Cut(rec, "\t")
+		if !ok || name == "" {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) < 3 {
+			continue
+		}
+		out = append(out, commitTreeEntry{
+			mode:    fields[0],
+			objType: fields[1],
+			oid:     fields[2],
+			gitPath: name,
+		})
+	}
+	return out
+}
+
+func lookupCommitTreeEntry(
+	ctx context.Context,
+	resolvedTop, commitRef, gitRelPath string,
+) (commitTreeEntry, bool, error) {
+	cleanPath := strings.Trim(gitRelPath, "/")
+	if cleanPath == "" || cleanPath == "." {
+		return commitTreeEntry{}, false, nil
+	}
+	lsRes, lsErr := gitutil.RunGit(ctx, resolvedTop, "-c", "core.quotepath=false", "ls-tree", "-z", commitRef, "--", ":(literal)"+cleanPath)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return commitTreeEntry{}, false, ctxErr
+	}
+	if lsErr != nil {
+		return commitTreeEntry{}, false, wrapFindingsError(
+			lsErr,
+			"unable to inspect commit tree %s at %s: %s",
+			prescreens.RedactSecretsInText(commitRef),
+			prescreens.RedactSecretsInText(cleanPath),
+			gitutil.FormatGitErrDetail(lsErr, lsRes.Stderr),
+		)
+	}
+	if entries := parseLsTreeZOutput(lsRes.Stdout); len(entries) > 0 {
+		return entries[0], true, nil
+	}
+	for parent := path.Dir(cleanPath); parent != "." && parent != "" && parent != "/"; parent = path.Dir(parent) {
+		pRes, pErr := gitutil.RunGit(ctx, resolvedTop, "-c", "core.quotepath=false", "ls-tree", "-z", commitRef, "--", ":(literal)"+parent)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return commitTreeEntry{}, false, ctxErr
+		}
+		if pErr != nil {
+			return commitTreeEntry{}, false, wrapFindingsError(
+				pErr,
+				"unable to inspect commit tree %s at %s: %s",
+				prescreens.RedactSecretsInText(commitRef),
+				prescreens.RedactSecretsInText(parent),
+				gitutil.FormatGitErrDetail(pErr, pRes.Stderr),
+			)
+		}
+		if pEntries := parseLsTreeZOutput(pRes.Stdout); len(pEntries) > 0 {
+			if pEntries[0].mode == "120000" {
+				return commitTreeEntry{}, false, wrapConfigError(
+					fsutil.ErrSymlinkOrJunction,
+					"refusing to traverse committed symlink %s for %s",
+					prescreens.RedactSecretsInText(pEntries[0].gitPath),
+					prescreens.RedactSecretsInText(cleanPath),
+				)
+			}
+			break
+		}
+	}
+	return commitTreeEntry{}, false, nil
+}
+
+func readCommitRegularBlob(
+	ctx context.Context,
+	snap *gitutil.StagedSnapshot,
+	ent commitTreeEntry,
+	displayLabel, fileKind string,
+) (string, error) {
+	if ent.mode == "120000" {
+		return "", wrapConfigError(
+			fsutil.ErrSymlinkOrJunction,
+			"refusing to read committed symlink: %s",
+			prescreens.RedactSecretsInText(displayLabel),
+		)
+	}
+	if ent.objType != "blob" || (ent.mode != "100644" && ent.mode != "100755") {
+		return "", newFindingsError(
+			"refusing committed non-regular git mode %s at %s",
+			ent.mode,
+			prescreens.RedactSecretsInText(displayLabel),
+		)
+	}
+	text, exists, err := snap.ReadBlobBounded(ctx, ent.oid, MaxFindingsFileBytes)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		if errors.Is(err, gitutil.ErrOutputTooLarge) {
+			return "", wrapFindingsError(
+				err,
+				"git blob %s exceeds maximum allowed size (%d bytes)",
+				prescreens.RedactSecretsInText(displayLabel),
+				MaxFindingsFileBytes,
+			)
+		}
+		return "", wrapFindingsError(
+			err,
+			"unable to read committed %s %s: %s",
+			fileKind,
+			prescreens.RedactSecretsInText(displayLabel),
+			prescreens.RedactSecretsInText(err.Error()),
+		)
+	}
+	if !exists {
+		return "", newFindingsError(
+			"committed %s blob missing for %s",
+			fileKind,
+			prescreens.RedactSecretsInText(displayLabel),
+		)
+	}
+	if !utf8.ValidString(text) {
+		return "", wrapFindingsError(
+			fsutil.ErrInvalidUTF8,
+			"committed %s is not valid UTF-8: %s",
+			fileKind,
+			prescreens.RedactSecretsInText(displayLabel),
+		)
+	}
+	return text, nil
+}
+
+func loadCommitProjectFindings(
+	ctx context.Context,
+	root string,
+	cfg *config.Config,
+	commitRef string,
+	opts ListOptions,
+) (*loadedFindingsList, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	normFilter, err := normalizeListStatusFilter(opts.StatusFilter)
+	if err != nil {
+		return nil, err
+	}
+	maxFollowups := cfg.Hygiene.MaxFollowupsBeforeCheckin
+
+	var rawBranch string
+	if opts.Branch == nil {
+		rawBranch = detectGitBranch(ctx, root)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	} else {
+		rawBranch = *opts.Branch
+	}
+	effectiveBranch, err := sanitizeFindingsInput(rawBranch, "branch", false)
+	if err != nil {
+		return nil, err
+	}
+
+	relFindings, err := config.ValidateRelPath(cfg.Docs.Findings, "docs.findings", false)
+	if err != nil {
+		return nil, err
+	}
+
+	snap, snapErr := gitutil.OpenStagedSnapshot(ctx, root)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if snapErr != nil {
+		return nil, wrapFindingsError(
+			snapErr,
+			"unable to open git repository for commit %s: %s",
+			prescreens.RedactSecretsInText(commitRef),
+			prescreens.RedactSecretsInText(snapErr.Error()),
+		)
+	}
+	resolvedTop := snap.GitToplevel()
+
+	existRes, existErr := gitutil.RunGit(ctx, resolvedTop, "cat-file", "-e", commitRef+"^{tree}")
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if existErr != nil {
+		return nil, wrapFindingsError(
+			existErr,
+			"unable to resolve commit tree %s: %s",
+			prescreens.RedactSecretsInText(commitRef),
+			gitutil.FormatGitErrDetail(existErr, existRes.Stderr),
+		)
+	}
+
+	relFindingsGit := snap.ToGitPath(relFindings)
+	baseEnt, baseExists, err := lookupCommitTreeEntry(ctx, resolvedTop, commitRef, relFindingsGit)
+	if err != nil {
+		return nil, err
+	}
+	if baseExists && baseEnt.mode == "120000" {
+		return nil, wrapConfigError(
+			fsutil.ErrSymlinkOrJunction,
+			"refusing to read committed symlink: %s",
+			prescreens.RedactSecretsInText(relFindings),
+		)
+	}
+
+	isSingleFile := strings.HasSuffix(strings.ToLower(relFindings), ".md") ||
+		(baseExists && baseEnt.objType == "blob" && (baseEnt.mode == "100644" || baseEnt.mode == "100755"))
+
+	var (
+		storageMode  string
+		fileLabel    string
+		targetEnt    commitTreeEntry
+		targetExists bool
+	)
+	if isSingleFile {
+		if baseExists && baseEnt.objType == "tree" {
+			return nil, newFindingsError(
+				"docs.findings path is a directory, not a file in commit %s: %s",
+				prescreens.RedactSecretsInText(commitRef),
+				prescreens.RedactSecretsInText(relFindings),
+			)
+		}
+		if baseExists && (baseEnt.objType != "blob" || (baseEnt.mode != "100644" && baseEnt.mode != "100755")) {
+			return nil, newFindingsError(
+				"refusing committed non-regular git mode %s at %s",
+				baseEnt.mode,
+				prescreens.RedactSecretsInText(relFindings),
+			)
+		}
+		storageMode = "single_file"
+		fileLabel = relFindings
+		targetEnt = baseEnt
+		targetExists = baseExists
+	} else {
+		if baseExists && baseEnt.objType != "tree" {
+			return nil, newFindingsError(
+				"docs.findings directory path is not a directory in commit %s (mode %s): %s",
+				prescreens.RedactSecretsInText(commitRef),
+				baseEnt.mode,
+				prescreens.RedactSecretsInText(relFindings),
+			)
+		}
+		if effectiveBranch == "" || strings.EqualFold(effectiveBranch, "HEAD") {
+			return nil, newFindingsError(
+				"unable to determine active branch for per-branch findings directory; pass --branch explicitly",
+			)
+		}
+		slug, slugErr := SlugifyBranchName(effectiveBranch)
+		if slugErr != nil {
+			return nil, slugErr
+		}
+		if strings.EqualFold(slug+".md", "readme.md") {
+			return nil, newFindingsError("refusing to target README.md as a branch findings file")
+		}
+		storageMode = "per_branch_dir"
+		fileLabel = path.Join(relFindings, slug+".md")
+		if baseExists {
+			targetGitPath := snap.ToGitPath(fileLabel)
+			targetEnt, targetExists, err = lookupCommitTreeEntry(ctx, resolvedTop, commitRef, targetGitPath)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if !targetExists {
+		return &loadedFindingsList{
+			result: newEmptyListResult(
+				config.ModeProject, "", storageMode, fileLabel, effectiveBranch, normFilter, maxFollowups,
+			),
+			relFindingsPath: relFindings,
+			stagedSnap:      snap,
+		}, nil
+	}
+
+	blobText, err := readCommitRegularBlob(ctx, snap, targetEnt, fileLabel, "findings file")
+	if err != nil {
+		return nil, err
+	}
+	res, lines, fenced, sections := buildFindingsListResultWithParsed(
+		blobText, config.ModeProject, "", storageMode, fileLabel, effectiveBranch, normFilter, maxFollowups,
+	)
+	return &loadedFindingsList{
+		result:          res,
+		rawText:         blobText,
+		lines:           lines,
+		fenced:          fenced,
+		sections:        sections,
+		relFindingsPath: relFindings,
 		stagedSnap:      snap,
 	}, nil
 }
@@ -682,7 +1029,11 @@ func findDeletedCommittedDroppedIDsInternal(
 
 	compareRef := diffBase
 	if compareRef == "" {
-		mbRes, mbErr := gitutil.RunGit(ctx, resolvedTop, "merge-base", baseRef, "HEAD")
+		targetRef := "HEAD"
+		if trimmedCommit := strings.TrimSpace(opts.CommitRef); trimmedCommit != "" {
+			targetRef = trimmedCommit
+		}
+		mbRes, mbErr := gitutil.RunGit(ctx, resolvedTop, "merge-base", baseRef, targetRef)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, 0, ctxErr
 		}
@@ -757,6 +1108,11 @@ func findDeletedCommittedDroppedIDsInternal(
 	var archiveFilesRead int
 	if opts.StagedOnly {
 		archiveFilesRead, err = resolveMissingIDsFromStagedArchives(ctx, snap, ledgerRelPosix, loaded, missingKeys)
+		if err != nil {
+			return nil, 0, err
+		}
+	} else if trimmedCommit := strings.TrimSpace(opts.CommitRef); trimmedCommit != "" {
+		archiveFilesRead, err = resolveMissingIDsFromCommitArchives(ctx, snap, trimmedCommit, ledgerRelPosix, loaded, missingKeys)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -891,6 +1247,233 @@ func resolveMissingIDsFromStagedArchives(
 
 	if archiveDirGit != "" {
 		dirRead, err := resolveStagedArchiveDirMissingIDs(ctx, snap, archiveDirGit, missing, 4*MaxFindingsFileBytes)
+		filesRead += dirRead
+		if err != nil {
+			return filesRead, err
+		}
+	}
+	return filesRead, nil
+}
+
+func resolveCommitArchiveDirMissingIDs(
+	ctx context.Context,
+	snap *gitutil.StagedSnapshot,
+	commitRef, archiveDirGit string,
+	missing map[string]bool,
+	maxTotalBytes int64,
+) (int, error) {
+	if len(missing) == 0 {
+		return 0, nil
+	}
+	resolvedTop := snap.GitToplevel()
+	dirEnt, exists, err := lookupCommitTreeEntry(ctx, resolvedTop, commitRef, archiveDirGit)
+	if err != nil {
+		return 0, err
+	}
+	if !exists {
+		return 0, nil
+	}
+	if dirEnt.mode == "120000" {
+		return 0, wrapConfigError(
+			fsutil.ErrSymlinkOrJunction,
+			"refusing to traverse committed symlink archive directory %s",
+			prescreens.RedactSecretsInText(archiveDirGit),
+		)
+	}
+	if dirEnt.objType != "tree" {
+		if dirEnt.mode != "100644" && dirEnt.mode != "100755" {
+			return 0, newFindingsError(
+				"refusing committed non-regular git mode %s at %s",
+				dirEnt.mode,
+				prescreens.RedactSecretsInText(archiveDirGit),
+			)
+		}
+		return 0, nil
+	}
+
+	lsRes, lsErr := gitutil.RunGit(ctx, resolvedTop, "-c", "core.quotepath=false", "ls-tree", "-z", dirEnt.oid)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, ctxErr
+	}
+	if lsErr != nil {
+		return 0, wrapFindingsError(
+			lsErr,
+			"unable to list committed archive directory %s: %s",
+			prescreens.RedactSecretsInText(archiveDirGit),
+			gitutil.FormatGitErrDetail(lsErr, lsRes.Stderr),
+		)
+	}
+
+	var uniqueOIDs []string
+	pathsByOID := make(map[string][]string)
+	matchedCount := 0
+	for _, child := range parseLsTreeZOutput(lsRes.Stdout) {
+		childPath := path.Join(archiveDirGit, child.gitPath)
+		if child.mode == "120000" {
+			return 0, wrapConfigError(
+				fsutil.ErrSymlinkOrJunction,
+				"refusing to read committed symlink archive %s",
+				prescreens.RedactSecretsInText(childPath),
+			)
+		}
+		if child.objType == "tree" || !strings.HasSuffix(strings.ToLower(child.gitPath), ".md") {
+			continue
+		}
+		if child.objType != "blob" || (child.mode != "100644" && child.mode != "100755") {
+			return 0, newFindingsError(
+				"refusing committed non-regular git mode %s at %s",
+				child.mode,
+				prescreens.RedactSecretsInText(childPath),
+			)
+		}
+		matchedCount++
+		if matchedCount > maxFindingsArchiveFiles {
+			return 0, wrapFindingsError(
+				gitutil.ErrStagedFileLimitExceeded,
+				"committed findings archives in %s exceeded maximum file limit (%d)",
+				prescreens.RedactSecretsInText(archiveDirGit),
+				maxFindingsArchiveFiles,
+			)
+		}
+		if _, seen := pathsByOID[child.oid]; !seen {
+			uniqueOIDs = append(uniqueOIDs, child.oid)
+		}
+		pathsByOID[child.oid] = append(pathsByOID[child.oid], childPath)
+	}
+	if len(uniqueOIDs) == 0 {
+		return 0, nil
+	}
+
+	filesRead := 0
+	var totalLogicalBytes int64
+	streamErr := gitutil.StreamBlobsBatch(ctx, resolvedTop, uniqueOIDs, gitutil.BatchBlobOptions{
+		MaxBlobBytes:  MaxFindingsFileBytes,
+		MaxTotalBytes: maxTotalBytes,
+	}, func(blob gitutil.BatchBlob) (bool, error) {
+		targets := pathsByOID[blob.OID]
+		firstPath := blob.OID
+		if len(targets) > 0 {
+			firstPath = targets[0]
+		}
+		safeFirst := prescreens.RedactSecretsInText(firstPath)
+		if blob.Oversize {
+			return false, wrapFindingsError(
+				gitutil.ErrOutputTooLarge,
+				"committed findings archive %s exceeds maximum allowed size (%d bytes)",
+				safeFirst,
+				MaxFindingsFileBytes,
+			)
+		}
+		if !blob.Found {
+			return false, wrapFindingsError(
+				gitutil.ErrStagedBlobMissing,
+				"committed findings archive blob missing: %s",
+				prescreens.RedactSecretsInText(blob.OID),
+			)
+		}
+		if blob.ObjType != "blob" {
+			return false, wrapFindingsError(
+				gitutil.ErrStagedNonBlob,
+				"committed findings archive %s has non-blob type %q",
+				safeFirst,
+				prescreens.RedactSecretsInText(blob.ObjType),
+			)
+		}
+		if !utf8.Valid(blob.Content) {
+			return false, wrapFindingsError(
+				fsutil.ErrInvalidUTF8,
+				"committed findings archive is not valid UTF-8: %s",
+				safeFirst,
+			)
+		}
+		blobLen := int64(len(blob.Content))
+		if blobLen > 0 && int64(len(targets)) > (maxTotalBytes-totalLogicalBytes)/blobLen {
+			return false, wrapFindingsError(
+				gitutil.ErrBatchTotalBytesExceeded,
+				"committed findings archives in %s exceeded aggregate read limit (%d bytes)",
+				prescreens.RedactSecretsInText(archiveDirGit),
+				maxTotalBytes,
+			)
+		}
+		totalLogicalBytes += int64(len(targets)) * blobLen
+		filesRead++
+		resolveMissingFindingIDsFromMarkdown(string(blob.Content), missing)
+		return len(missing) > 0, nil
+	})
+	if streamErr != nil {
+		if errors.Is(streamErr, context.Canceled) || errors.Is(streamErr, context.DeadlineExceeded) {
+			return filesRead, streamErr
+		}
+		if errors.Is(streamErr, gitutil.ErrBatchTotalBytesExceeded) {
+			return filesRead, wrapFindingsError(
+				streamErr,
+				"committed findings archives in %s exceeded aggregate read limit (%d bytes)",
+				prescreens.RedactSecretsInText(archiveDirGit),
+				maxTotalBytes,
+			)
+		}
+		var fe *FindingsError
+		if errors.As(streamErr, &fe) {
+			return filesRead, streamErr
+		}
+		return filesRead, wrapFindingsError(streamErr, "%s", prescreens.RedactSecretsInText(streamErr.Error()))
+	}
+	return filesRead, nil
+}
+
+func resolveMissingIDsFromCommitArchives(
+	ctx context.Context,
+	snap *gitutil.StagedSnapshot,
+	commitRef, ledgerRelPosix string,
+	loaded *loadedFindingsList,
+	missing map[string]bool,
+) (int, error) {
+	if loaded == nil || len(missing) == 0 {
+		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	var singleArchiveGit string
+	var archiveDirGit string
+	if loaded.result != nil && loaded.result.StorageMode == "per_branch_dir" {
+		dirBase := loaded.relFindingsPath
+		if dirBase == "" {
+			dirBase = path.Dir(ledgerRelPosix)
+		}
+		archiveDirGit = snap.ToGitPath(path.Join(dirBase, "archive"))
+	} else {
+		parentRel := path.Dir(ledgerRelPosix)
+		if parentRel == "." || parentRel == "" {
+			singleArchiveGit = snap.ToGitPath("findings-archive.md")
+			archiveDirGit = snap.ToGitPath("findings/archive")
+		} else {
+			singleArchiveGit = snap.ToGitPath(path.Join(parentRel, "findings-archive.md"))
+			archiveDirGit = snap.ToGitPath(path.Join(parentRel, "findings", "archive"))
+		}
+	}
+
+	filesRead := 0
+	if singleArchiveGit != "" {
+		ent, exists, err := lookupCommitTreeEntry(ctx, snap.GitToplevel(), commitRef, singleArchiveGit)
+		if err != nil {
+			return filesRead, err
+		}
+		if exists {
+			text, rerr := readCommitRegularBlob(ctx, snap, ent, singleArchiveGit, "findings archive")
+			if rerr != nil {
+				return filesRead, rerr
+			}
+			filesRead++
+			resolveMissingFindingIDsFromMarkdown(text, missing)
+			if len(missing) == 0 {
+				return filesRead, nil
+			}
+		}
+	}
+	if archiveDirGit != "" {
+		dirRead, err := resolveCommitArchiveDirMissingIDs(ctx, snap, commitRef, archiveDirGit, missing, 4*MaxFindingsFileBytes)
 		filesRead += dirRead
 		if err != nil {
 			return filesRead, err

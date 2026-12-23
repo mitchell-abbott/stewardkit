@@ -86,6 +86,8 @@ type ListOptions struct {
 	StatusFilter string  // "" or "all" | "open" | "closed" | "dropped" | "followup"
 	Branch       *string // nil -> auto-detect current git branch
 	HomeDir      string
+	Env          map[string]string
+	Platform     string
 }
 
 // FindingItem represents a single active finding row parsed from a findings ledger.
@@ -271,6 +273,9 @@ func newEmptyListResult(
 type loadedFindingsList struct {
 	result          *FindingsListResult
 	rawText         string
+	lines           []string
+	fenced          []bool
+	sections        []mdSection
 	absFindingsPath string
 	relFindingsPath string
 	stagedSnap      *gitutil.StagedSnapshot
@@ -288,7 +293,11 @@ func ListFindings(ctx context.Context, repo string, opts ListOptions) (*Findings
 		return nil, err
 	}
 
-	resolved, err := config.ResolveWithSources(ctx, root, config.LoadOptions{HomeDir: opts.HomeDir})
+	resolved, err := config.ResolveWithSources(ctx, root, config.LoadOptions{
+		HomeDir:  opts.HomeDir,
+		Env:      opts.Env,
+		Platform: opts.Platform,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -348,16 +357,19 @@ func listFindingsResolved(
 	}
 
 	if cfg.Mode == config.ModeGlobal {
-		return listExternalFindings(root, opts.HomeDir, effectiveBranch, normFilter, maxFollowups)
+		return listExternalFindings(root, opts.HomeDir, opts.Env, opts.Platform, effectiveBranch, normFilter, maxFollowups)
 	}
 	return listProjectFindings(root, cfg, effectiveBranch, normFilter, maxFollowups)
 }
 
 func listExternalFindings(
-	root, homeDir, effectiveBranch, normFilter string,
+	root, homeDir string,
+	env map[string]string,
+	platform string,
+	effectiveBranch, normFilter string,
 	maxFollowups int,
 ) (*loadedFindingsList, error) {
-	resolveOpts := config.ResolveOptions{HomeDir: homeDir}
+	resolveOpts := config.ResolveOptions{HomeDir: homeDir, Env: env, Platform: platform}
 	stateBase, err := config.ExternalStateBase(resolveOpts)
 	if err != nil {
 		return nil, err
@@ -396,11 +408,15 @@ func listExternalFindings(
 	if err != nil {
 		return nil, err
 	}
+	res, lines, fenced, sections := buildFindingsListResultWithParsed(
+		text, config.ModeGlobal, "external", "single_file", targetPath, effectiveBranch, normFilter, maxFollowups,
+	)
 	return &loadedFindingsList{
-		result: buildFindingsListResult(
-			text, config.ModeGlobal, "external", "single_file", targetPath, effectiveBranch, normFilter, maxFollowups,
-		),
+		result:          res,
 		rawText:         text,
+		lines:           lines,
+		fenced:          fenced,
+		sections:        sections,
 		absFindingsPath: targetPath,
 	}, nil
 }
@@ -519,11 +535,15 @@ func listProjectFindings(
 		return nil, err
 	}
 
+	res, lines, fenced, sections := buildFindingsListResultWithParsed(
+		text, config.ModeProject, "", storageMode, fileLabel, effectiveBranch, normFilter, maxFollowups,
+	)
 	return &loadedFindingsList{
-		result: buildFindingsListResult(
-			text, config.ModeProject, "", storageMode, fileLabel, effectiveBranch, normFilter, maxFollowups,
-		),
+		result:          res,
 		rawText:         text,
+		lines:           lines,
+		fenced:          fenced,
+		sections:        sections,
 		absFindingsPath: absFindings,
 		relFindingsPath: relFindings,
 	}, nil
@@ -993,14 +1013,15 @@ func detectNonConvergenceWarnings(items []FindingItem) []NonConvergenceWarning {
 	return warnings
 }
 
-func buildFindingsListResult(
+func buildFindingsListResultWithParsed(
 	text, mode, stateMode, storageMode, file, branch, statusFilter string,
 	maxFollowups int,
-) *FindingsListResult {
-	return buildFindingsListResultFromLines(
-		mdutil.SplitLFLines(text),
-		mode, stateMode, storageMode, file, branch, statusFilter, maxFollowups,
+) (*FindingsListResult, []string, []bool, []mdSection) {
+	lines := mdutil.SplitLFLines(text)
+	res, parsed := buildFindingsListResultFromLinesWithParsed(
+		lines, mode, stateMode, storageMode, file, branch, statusFilter, maxFollowups,
 	)
+	return res, lines, parsed.fenced, parsed.sections
 }
 
 func buildFindingsListResultFromLines(
@@ -1008,6 +1029,17 @@ func buildFindingsListResultFromLines(
 	mode, stateMode, storageMode, file, branch, statusFilter string,
 	maxFollowups int,
 ) *FindingsListResult {
+	res, _ := buildFindingsListResultFromLinesWithParsed(
+		lines, mode, stateMode, storageMode, file, branch, statusFilter, maxFollowups,
+	)
+	return res
+}
+
+func buildFindingsListResultFromLinesWithParsed(
+	lines []string,
+	mode, stateMode, storageMode, file, branch, statusFilter string,
+	maxFollowups int,
+) (*FindingsListResult, parsedFindingsData) {
 	parsed := parseActiveFindingsLines(lines)
 
 	res := &FindingsListResult{
@@ -1081,7 +1113,7 @@ func buildFindingsListResultFromLines(
 	res.NonConvergenceWarnings = warnings
 	res.NonConvergenceWarning = len(warnings) > 0
 	res.FollowupCheckinRequired = maxFollowups > 0 && res.OpenFollowupCount > maxFollowups
-	return res
+	return res, parsed
 }
 
 func completeBranchIntegrityBlockers(lines []string, storageMode, branch string) []string {

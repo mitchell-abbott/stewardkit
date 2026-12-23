@@ -1,6 +1,6 @@
 // Package nits implements pure-stdlib categorized nits logging, archiving,
-// counting, one-way GitHub Issues synchronization, and shared GFM Markdown
-// table & symlink/junction containment helpers reused by findings and doctor.
+// counting, and shared GFM Markdown table & symlink/junction containment
+// helpers reused by findings and doctor.
 package nits
 
 import (
@@ -26,9 +26,6 @@ import (
 )
 
 var (
-	// NitMarkerRE matches the hidden HTML comment fingerprint marker embedded in synced GitHub Issues.
-	NitMarkerRE = regexp.MustCompile(`<!--\s*stewardkit-nit:\s*([0-9a-fA-F]{16})\s*-->`)
-
 	// FenceOpenRE matches a GFM fenced code block opener with 0-3 leading spaces.
 	FenceOpenRE = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
 
@@ -428,11 +425,6 @@ func ComputeNitFingerprint(category, location, note string) string {
 	payload := normCat + "\n" + normLoc + "\n" + normNote
 	sum := sha256.Sum256([]byte(payload))
 	return hex.EncodeToString(sum[:])[:16]
-}
-
-// FormatNitMarker formats the hidden HTML comment marker embedded in synced GitHub Issue bodies.
-func FormatNitMarker(fingerprint string) string {
-	return fmt.Sprintf("<!-- stewardkit-nit: %s -->", fingerprint)
 }
 
 func hasLoggedProvenance(note string) bool {

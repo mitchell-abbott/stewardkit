@@ -2475,7 +2475,6 @@ var stewardkitValueFlags = map[string]bool{
 	"--bar":                            true,
 	"--base":                           true,
 	"--base-branch":                    true,
-	"--body":                           true,
 	"--branch":                         true,
 	"--branch-status":                  true,
 	"--cache-dir":                      true,
@@ -2488,17 +2487,13 @@ var stewardkitValueFlags = map[string]bool{
 	"--docs-findings":                  true,
 	"--docs-how-it-works":              true,
 	"--docs-intent":                    true,
-	"--docs-nits-dir":                  true,
 	"--docs-tests":                     true,
 	"--domain":                         true,
 	"--event":                          true,
 	"--exclude-path":                   true,
-	"--exempt-review-files":            true,
 	"--file":                           true,
 	"--findings":                       true,
-	"--findings-storage":               true,
 	"--format":                         true,
-	"--from":                           true,
 	"--grep":                           true,
 	"--harness":                        true,
 	"--harnesses":                      true,
@@ -2514,34 +2509,26 @@ var stewardkitValueFlags = map[string]bool{
 	"--loaded-skill":                   true,
 	"--location":                       true,
 	"--max-bytes":                      true,
-	"--max-followups":                  true,
-	"--max-tokens":                     true,
 	"--merge-commit":                   true,
 	"--merge-strategy":                 true,
 	"--min-free-disk-gb":               true,
 	"--min-free-gb":                    true,
-	"--min-match-score":                true,
 	"--mode":                           true,
 	"--nits-dir":                       true,
 	"--note":                           true,
 	"--orchestration-mode":             true,
 	"--out":                            true,
 	"--pass":                           true,
-	"--performance-audit-mode":         true,
 	"--pin-version":                    true,
 	"--prev-sha":                       true,
 	"--profile":                        true,
-	"--protected-files":                true,
 	"--push-policy":                    true,
 	"--reason":                         true,
 	"--recommended-specialist-catalog": true,
 	"--repo":                           true,
 	"--scope":                          true,
-	"--security-audit-mode":            true,
 	"--settings":                       true,
 	"--severity-tally":                 true,
-	"--skills-mode":                    true,
-	"--specialists-storage":            true,
 	"--state-mode":                     true,
 	"--status":                         true,
 	"--step":                           true,
@@ -2771,7 +2758,6 @@ func parseStewardkitCommand(args []string) parsedStewardkitCmd {
 }
 
 type stewardkitClassification struct {
-	mutatingGit        bool
 	repoWriting        bool
 	writeTargets       []string
 	conditionalTargets []string
@@ -3872,13 +3858,10 @@ func evaluatePreToolUse(
 				}
 			}
 			cls := classifyStewardkitCommand(sc, cfg, opts)
-			if cls.mutatingGit {
-				hasMutatingGit = true
-			}
 			if cls.repoWriting {
 				hasRepoWriteCmd = true
 			}
-			if cls.repoWriting || cls.mutatingGit || len(cls.writeTargets) > 0 || len(cls.conditionalTargets) > 0 {
+			if cls.repoWriting || len(cls.writeTargets) > 0 || len(cls.conditionalTargets) > 0 {
 				hasPathSensitiveCmd = true
 			}
 			if (len(cls.writeTargets) > 0 || len(cls.conditionalTargets) > 0) && !targetLimitExceeded {

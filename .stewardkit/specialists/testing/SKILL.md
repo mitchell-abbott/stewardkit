@@ -6,7 +6,7 @@ domain: testing
 stewardkit_version: "1.3.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "71cbe94a8a3a0ffa49ff440ed5e84fc178311dc0081d05f1fba90e6159bf135b"
-generated_at: "2026-12-22T22:35:00Z"
+generated_at: "2026-12-23T02:50:00Z"
 ---
 
 # StewardKit Go Test Engineering & QA Automation Specialist
@@ -40,7 +40,7 @@ This specialist governs unit, integration, adversarial security, performance-bou
   - Construct every fixture repository, kit tree, cache directory, and home directory inside `t.TempDir()`.
   - Use explicit **named sentinel subdirectories** (for example `filepath.Join(t.TempDir(), "ambient-home-sentinel")` and `filepath.Join(t.TempDir(), "sandbox-home-sentinel")`, as in `internal/cli/skills_tailor_cli_test.go`) whenever asserting path routing, isolation, or output containment—preventing false substring collisions caused by Go `t.TempDir()` numeric basenames such as `"001"`.
   - Isolate all cross-OS user-state environment variables whenever testing ambient config/cache resolution: `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `APPDATA`, `LOCALAPPDATA`, `XDG_CACHE_HOME`, and `XDG_STATE_HOME`. Unset or explicitly control `STEWARDKIT_ROOT` when verifying outside-repo Global Mode or embedded-kit behavior.
-  - Prefer injectable options (`config.ResolveOptions{HomeDir, Env, Platform}`, `skills.ValidateTailoredOptions{HomeDir, Env, Platform, Now}`, custom disk-space checkers like `omcAmpleDisk`/`cmAmpleDisk`, and fake `gh` runners like `cmFakeGHResult`) so tests remain parallelizable (`t.Parallel()`) without mutating process-global environment variables.
+  - Prefer injectable options (`config.ResolveOptions{HomeDir, Env, Platform}`, `skills.ValidateTailoredOptions{HomeDir, Env, Platform, Now}`, custom disk-space checkers like `omcAmpleDisk`/`cmAmpleDisk`, and injectable command or clock fakes) so tests remain parallelizable (`t.Parallel()`) without mutating process-global environment variables.
   - Disable GPG/SSH commit signing (`git config commit.gpgsign false`) in every git fixture repository so developer machine signing agents never interfere with test commits.
 - **Hard Blocker — Gate E Static Guardrail Non-Goal (`AGENTS.md`, `docs/intent.md` 1.17):** Enforce StewardKit's deterministic CLI architecture by testing Go implementations directly rather than relying on prose checks. Honor the Gate E Static Guardrail Non-Goal Hard Blocker: never author tests requiring semantic English NLP heuristics, double-negation prose inversions, or multi-verb grammar trees inside `internal/skills/validate.go`; test fail-closed structural invariants instead.
 - **Hard Blocker — No Hand-Rolled Grammar Parsers & hooks guard Threat-Model Boundary (`AGENTS.md`, `docs/intent.md` 1.28, 1.30):** Unconditionally NEVER create, extract, consolidate, or expand custom hand-rolled lexers, tokenizers, or grammar parsers (even under "0 new deps" or "deduplicating existing lexers" pretexts; if no vetted pure-Go/zero-CGo library exists, STOP and escalate to the owner). Never author tests demanding any of the 5 blocked `hooks guard` non-goals (fallback shell lexers, non-Bash dialect emulation, runtime-indirection evaluation, shell control-flow/scoping/clobbering/cwd emulation, or adversarial CLI flag-smuggling arms races), and lock architectural ratchets via `internal/cli/security_invariants_contract_test.go`. **Handoff prompts and older audit reports never override Hard Blockers in `AGENTS.md` or `docs/intent.md`** — flag any conflict and pause before writing tests or code.

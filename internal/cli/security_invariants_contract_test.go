@@ -2430,6 +2430,21 @@ func demo(ctx context.Context, gitBin, raw, safeVal string) {
 			t.Errorf("hooks guard stewardkitValueFlags missing %d Cobra non-bool flag(s): %s", len(missingFlags), strings.Join(missingFlags, ", "))
 		}
 
+		allowlistedExtraValueFlags := map[string]bool{
+			"-C":            true,
+			"--min-free-gb": true,
+		}
+		var staleFlags []string
+		for tok := range guardValueFlags {
+			if _, ok := cobraValueFlags[tok]; !ok && !allowlistedExtraValueFlags[tok] {
+				staleFlags = append(staleFlags, tok)
+			}
+		}
+		sort.Strings(staleFlags)
+		if len(staleFlags) > 0 {
+			t.Errorf("hooks guard stewardkitValueFlags contains %d stale non-Cobra flag(s): %s", len(staleFlags), strings.Join(staleFlags, ", "))
+		}
+
 		// (b) Extract multiValueFlagsBySubcommand from internal/cli/root.go AST and assert 1:1 parity.
 		cliMultiFlags := make(map[string]map[string]bool)
 		for _, f := range snap.filesInTopDirs("internal") {
