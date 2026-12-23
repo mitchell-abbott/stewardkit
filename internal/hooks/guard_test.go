@@ -5904,14 +5904,18 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 		}{
 			{"nits_add", gitHeader + "Run stewardkit nits add --category style --location a.go --note \"x\"", "stewardkit nits add"},
 			{"nits_add_even_with_dry_run", gitHeader + "Run stewardkit nits add --dry-run --category style --location a.go --note \"x\"", "stewardkit nits add"},
+			{"nits_add_eq_quoted_help_in_note", gitHeader + `Run stewardkit nits add --category=style --location=a.go --note="See --help"`, "stewardkit nits add"},
 			{"nits_resolve", gitHeader + "Run stewardkit nits resolve N-1", "stewardkit nits resolve"},
 			{"nits_archive", gitHeader + "Run stewardkit nits archive", "stewardkit nits archive"},
 			{"nits_archive_dry_run_false", gitHeader + "Run stewardkit nits archive --dry-run=false", "stewardkit nits archive"},
 			{"findings_record", gitHeader + "Run stewardkit findings record --id F1 --status Open --summary \"bug\"", "stewardkit findings record"},
 			{"findings_record_quoted_dry_run_in_summary", gitHeader + "Run stewardkit findings record --id F1 --status Open --summary \"Honor --dry-run flag\"", "stewardkit findings record"},
+			{"findings_record_eq_quoted_dry_run_in_summary", gitHeader + `Run stewardkit findings record --id=F1 --status=Open --summary="Honor --dry-run flag"`, "stewardkit findings record"},
 			{"findings_drop", gitHeader + "Run stewardkit findings drop --id F1 --reason \"out of bar\"", "stewardkit findings drop"},
+			{"findings_drop_eq_single_quoted_dry_run_in_reason", gitHeader + "Run stewardkit findings drop --id=F1 --reason='not --dry-run'", "stewardkit findings drop"},
 			{"findings_complete", gitHeader + "Run stewardkit findings complete", "stewardkit findings complete"},
 			{"findings_complete_dry_run_false", gitHeader + "Run stewardkit findings complete --dry-run=false", "stewardkit findings complete"},
+			{"findings_complete_eq_quoted_dry_run_in_summary", gitHeader + `Run stewardkit findings complete --summary="Fix --dry-run handling"`, "stewardkit findings complete"},
 			{"findings_archive", gitHeader + "Run stewardkit findings archive", "stewardkit findings archive"},
 			{"check_tests_write", gitHeader + "Run stewardkit check-tests --scaffold --write", "stewardkit check-tests --write"},
 			{"check_tests_write_true", gitHeader + "Run stewardkit check-tests --scaffold --write=true", "stewardkit check-tests --write"},
@@ -5921,10 +5925,15 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 			{"sync_check_false", gitHeader + "Run stewardkit sync --check=false", "stewardkit sync"},
 			{"sync_dry_run_false", gitHeader + "Run stewardkit sync --dry-run=false", "stewardkit sync"},
 			{"skills_sync_metadata", gitHeader + "Run stewardkit skills sync-metadata", "stewardkit skills sync-metadata"},
+			{"skills_sync_metadata_check_nonexistent", gitHeader + "Run stewardkit skills sync-metadata --check", "stewardkit skills sync-metadata"},
 			{"skills_sync_metadata_check_false", gitHeader + "Run stewardkit skills sync-metadata --check=false", "stewardkit skills sync-metadata"},
 			{"skills_promote", gitHeader + "Run stewardkit skills promote backend", "stewardkit skills promote"},
+			{"skills_promote_check_nonexistent", gitHeader + "Run stewardkit skills promote backend --check", "stewardkit skills promote"},
 			{"init_plain", gitHeader + "Run stewardkit init", "stewardkit init"},
 			{"init_dry_run_false", gitHeader + "Run stewardkit init --dry-run=false", "stewardkit init"},
+			{"init_detect_false", gitHeader + "Run stewardkit init --detect=false", "stewardkit init"},
+			{"uninstall_repo_plain", gitHeader + "Run stewardkit uninstall-repo", "stewardkit uninstall-repo"},
+			{"uninstall_repo_dry_run_false", gitHeader + "Run stewardkit uninstall-repo --dry-run=false", "stewardkit uninstall-repo"},
 			{"scaffold_ci_plain", gitHeader + "Run stewardkit scaffold-ci", "stewardkit scaffold-ci"},
 			{"scaffold_ci_check_false", gitHeader + "Run stewardkit scaffold-ci --check=false", "stewardkit scaffold-ci"},
 			{"relative_path_binary", gitHeader + "Run ./stewardkit nits archive", "stewardkit nits archive"},
@@ -5999,10 +6008,10 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 			"stewardkit nits --nits-dir archive list",
 			"stewardkit findings list",
 			"stewardkit findings record --id F1 --status Open --summary x --dry-run",
+			`stewardkit findings record --id=F1 --status=Open --summary="ok" --dry-run`,
 			"stewardkit findings complete --dry-run=true",
 			"stewardkit findings archive --dry-run",
 			"stewardkit findings drop --id F1 --reason x --dry-run",
-			"stewardkit skills sync-metadata --check",
 			"stewardkit skills sync-metadata --dry-run",
 			"stewardkit skills promote backend --dry-run",
 			"stewardkit skills match --from-diff",
@@ -6010,6 +6019,9 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 			"stewardkit skills tailor-brief --domain git-workflow",
 			"stewardkit skills cache list",
 			"stewardkit init --dry-run",
+			"stewardkit init --detect",
+			"stewardkit init --detect=true",
+			"stewardkit uninstall-repo --dry-run",
 			"stewardkit scaffold-ci --check",
 			"stewardkit scaffold-ci --dry-run",
 			"stewardkit nits archive --help",
@@ -6032,6 +6044,8 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 		docPrompts := []string{
 			"Read .stewardkit/specialists/documentation/SKILL.md first and cite Loaded skill: stewardkit-tailored-documentation (.stewardkit/specialists/documentation/SKILL.md) [tailored].\nUpdate .stewardkit/specialists/git-workflow/SKILL.md and run `stewardkit nits archive` and `stewardkit sync`.",
 			"Read .stewardkit/specialists/documentation/SKILL.md, update .stewardkit/specialists/git-workflow/SKILL.md, and cite Loaded skill: stewardkit-tailored-documentation (.stewardkit/specialists/documentation/SKILL.md). Run stewardkit findings complete.",
+			"Read .stewardkit/specialists/documentation/SKILL.md first and cite Loaded skill: stewardkit-tailored-documentation (.stewardkit/specialists/documentation/SKILL.md) [tailored]. Update .stewardkit/specialists/git-workflow/SKILL.md and run stewardkit sync.",
+			"Read .stewardkit/specialists/documentation/SKILL.md, update .stewardkit/specialists/git-workflow/SKILL.md, and cite Loaded skill: <name> (<path>).",
 		}
 		for i, p := range docPrompts {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
@@ -6059,6 +6073,10 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 				name:   "single_line_loaded_skill",
 				prompt: "Cite Loaded skill: git-workflow (.stewardkit/specialists/git-workflow/SKILL.md) and documentation (.stewardkit/specialists/documentation/SKILL.md).",
 			},
+			{
+				name:   "single_line_two_loaded_skill_clauses",
+				prompt: "Loaded skill: a (.stewardkit/specialists/git-workflow/SKILL.md); Loaded skill: b (.stewardkit/specialists/documentation/SKILL.md)",
+			},
 		}
 		for _, tc := range bundlePrompts {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
@@ -6071,6 +6089,58 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 			if !strings.Contains(dec.Reason, "documentation") || !strings.Contains(dec.Reason, "git-workflow") {
 				t.Errorf("%s: expected both domains in deny reason, got %q", tc.name, dec.Reason)
 			}
+		}
+
+		// swarm(action="add") with git-workflow in brief and explicit second Loaded skill: in tasks -> DENIED.
+		decSwarmBundle, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "swarm",
+			ToolInput: map[string]any{
+				"action": "add",
+				"name":   "bundle-worker",
+				"brief":  gitHeader + "Commit the branch.",
+				"tasks": []any{
+					"Also bind Loaded skill: stewardkit-tailored-documentation (.stewardkit/specialists/documentation/SKILL.md) [tailored]",
+				},
+			},
+		}), preOpts)
+		if err != nil || decSwarmBundle.Decision != GuardDecisionDeny || decSwarmBundle.Rule != "subagent_domain_mismatch" {
+			t.Fatalf("swarm tasks explicit Loaded skill bundling = (%+v, %v), want deny/subagent_domain_mismatch", decSwarmBundle, err)
+		}
+		if !strings.Contains(decSwarmBundle.Reason, "documentation") || !strings.Contains(decSwarmBundle.Reason, "git-workflow") {
+			t.Errorf("swarm tasks bundling missing both domains: %q", decSwarmBundle.Reason)
+		}
+
+		// Passive mention of documentation/SKILL.md in swarm tasks stays cleanly bound to git-workflow.
+		decSwarmPassiveRO, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "swarm",
+			ToolInput: map[string]any{
+				"action": "add",
+				"name":   "git-passive-ro",
+				"brief":  "Read .stewardkit/specialists/git-workflow/SKILL.md first.\nCite Loaded skill: <name> (<path>).\nRun stewardkit check-bar --json.",
+				"tasks": []any{
+					"Do not modify .stewardkit/specialists/documentation/SKILL.md during commit.",
+				},
+			},
+		}), preOpts)
+		if err != nil || decSwarmPassiveRO.Decision != GuardDecisionAllow {
+			t.Fatalf("swarm passive SKILL.md mention in tasks (read-only) = (%+v, %v), want allow", decSwarmPassiveRO, err)
+		}
+		decSwarmPassiveMut, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "swarm",
+			ToolInput: map[string]any{
+				"action": "add",
+				"name":   "git-passive-mut",
+				"brief":  "Read .stewardkit/specialists/git-workflow/SKILL.md first.\nCite Loaded skill: <name> (<path>).",
+				"tasks": []any{
+					"Mention .stewardkit/specialists/documentation/SKILL.md and run stewardkit sync.",
+				},
+			},
+		}), preOpts)
+		if err != nil || decSwarmPassiveMut.Decision != GuardDecisionDeny || decSwarmPassiveMut.Rule != "subagent_domain_mismatch" {
+			t.Fatalf("swarm passive SKILL.md mention in tasks (mutating) = (%+v, %v), want deny/subagent_domain_mismatch", decSwarmPassiveMut, err)
+		}
+		if strings.Contains(decSwarmPassiveMut.Reason, "bundling") || !strings.Contains(decSwarmPassiveMut.Reason, "stewardkit sync") {
+			t.Errorf("swarm passive tasks mention misclassified: %q", decSwarmPassiveMut.Reason)
 		}
 
 		// Citing the exact same domain twice (relative + absolute) with read-only work stays allowed.
@@ -6193,6 +6263,186 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 		}), preOpts)
 		if err != nil || decLargeMut.Decision != GuardDecisionDeny || decLargeMut.Rule != "subagent_domain_mismatch" {
 			t.Fatalf("large mutating git-workflow prompt = (%+v, %v), want deny/subagent_domain_mismatch", decLargeMut, err)
+		}
+	})
+
+	t.Run("UTF8CaseFoldPrefixesAndUntrustedFrontmatterDomainValidation", func(t *testing.T) {
+		// Expanding UTF-8 runes (Ⱥ U+023A, Ⱦ U+023E) before "Loaded skill:" must never panic
+		// and must still resolve git-workflow and deny mutating commands.
+		for _, tc := range []struct {
+			name   string
+			prefix string
+		}{
+			{"expanding_U023A", strings.Repeat("\u023a", 15)},
+			{"expanding_U023E", strings.Repeat("\u023e", 15)},
+		} {
+			p := tc.prefix + "Loaded skill: stewardkit-tailored-git-workflow (.stewardkit/specialists/git-workflow/SKILL.md)\nRun stewardkit sync."
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Agent",
+				ToolInput: map[string]any{"prompt": p},
+			}), preOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
+				t.Fatalf("%s = (%+v, %v), want deny/subagent_domain_mismatch", tc.name, dec, err)
+			}
+			if !strings.Contains(dec.Reason, "git-workflow") || !strings.Contains(dec.Reason, "stewardkit sync") {
+				t.Errorf("%s unexpected deny reason: %q", tc.name, dec.Reason)
+			}
+		}
+
+		// Contracting UTF-8 rune (K U+212A Kelvin sign) before "Loaded skill:" must NOT shift
+		// slice index backward into an earlier passive SKILL.md mention.
+		kelvinRO := "Read .stewardkit/specialists/documentation/SKILL.md " +
+			strings.Repeat("\u212a", 30) +
+			" Loaded skill: stewardkit-tailored-git-workflow (.stewardkit/specialists/git-workflow/SKILL.md).\nRun stewardkit check-bar --json."
+		decKelvinRO, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": kelvinRO},
+		}), preOpts)
+		if err != nil || decKelvinRO.Decision != GuardDecisionAllow {
+			t.Fatalf("contracting U+212A read-only = (%+v, %v), want allow", decKelvinRO, err)
+		}
+		kelvinMut := "Read .stewardkit/specialists/documentation/SKILL.md " +
+			strings.Repeat("\u212a", 30) +
+			" Loaded skill: stewardkit-tailored-git-workflow (.stewardkit/specialists/git-workflow/SKILL.md).\nRun stewardkit sync."
+		decKelvinMut, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": kelvinMut},
+		}), preOpts)
+		if err != nil || decKelvinMut.Decision != GuardDecisionDeny || decKelvinMut.Rule != "subagent_domain_mismatch" {
+			t.Fatalf("contracting U+212A mutating = (%+v, %v), want deny/subagent_domain_mismatch", decKelvinMut, err)
+		}
+		if strings.Contains(decKelvinMut.Reason, "bundling") || !strings.Contains(decKelvinMut.Reason, "stewardkit sync") {
+			t.Errorf("contracting U+212A misclassified: %q", decKelvinMut.Reason)
+		}
+
+		// Untrusted frontmatter domain payloads (ANSI/OSC/BiDi/zero-width/oversized) must fail
+		// ValidateDomainSlug, never leak into GuardDecision.Reason, and cleanly fall back to
+		// validated repo/parent slugs.
+		fmRepo, fmHome, fmEnv := initTestGitRepo(t, repoSpecTOML)
+		fmOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: fmHome, Env: fmEnv}
+		writeTestFile(t, filepath.Join(fmRepo, ".stewardkit", "specialists", "git-workflow", "SKILL.md"),
+			"---\nname: git-workflow\ndomain: \"git-workflow\u200b\"\n---\n# Git Workflow\n", 0o644)
+		writeTestFile(t, filepath.Join(fmRepo, ".stewardkit", "specialists", "documentation", "SKILL.md"),
+			"---\nname: doc\ndomain: \"evil\x1b[31m\x1b]0;osc\x07\u202ebidi\"\n---\n# Doc\n", 0o644)
+		oversizedDom := strings.Repeat("a", 80)
+		writeTestFile(t, filepath.Join(fmRepo, ".stewardkit", "specialists", "INVALID_DIR", "SKILL.md"),
+			"---\nname: bad\ndomain: \""+oversizedDom+"\"\n---\n# Bad\n", 0o644)
+
+		// Zero-width space in git-workflow frontmatter falls back to repo slug "git-workflow" and denies mutation.
+		decZWS, err := EvaluateGuard(ctx, fmRepo, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": "Loaded skill: git-workflow (.stewardkit/specialists/git-workflow/SKILL.md)\nRun stewardkit sync."},
+		}), fmOpts)
+		if err != nil || decZWS.Decision != GuardDecisionDeny || decZWS.Rule != "subagent_domain_mismatch" {
+			t.Fatalf("zero-width frontmatter fallback = (%+v, %v), want deny/subagent_domain_mismatch", decZWS, err)
+		}
+		if strings.Contains(decZWS.Reason, "\u200b") || !strings.Contains(decZWS.Reason, "git-workflow") || !strings.Contains(decZWS.Reason, "stewardkit sync") {
+			t.Errorf("zero-width frontmatter reason leaked or wrong: %q", decZWS.Reason)
+		}
+
+		// ANSI/OSC/BiDi frontmatter falls back to validated "documentation" slug; raw payload never enters Reason.
+		decANSI, err := EvaluateGuard(ctx, fmRepo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"prompt": "Loaded skill: git-workflow (.stewardkit/specialists/git-workflow/SKILL.md)\nLoaded skill: doc (.stewardkit/specialists/documentation/SKILL.md)",
+			},
+		}), fmOpts)
+		if err != nil || decANSI.Decision != GuardDecisionDeny || decANSI.Rule != "subagent_domain_mismatch" {
+			t.Fatalf("ANSI/OSC/BiDi frontmatter bundling = (%+v, %v), want deny/subagent_domain_mismatch", decANSI, err)
+		}
+		for _, forbidden := range []string{"\x1b", "\x07", "\u202e", "evil", "bidi"} {
+			if strings.Contains(decANSI.Reason, forbidden) {
+				t.Errorf("untrusted frontmatter payload %q leaked into Reason: %q", forbidden, decANSI.Reason)
+			}
+		}
+		if !strings.Contains(decANSI.Reason, "documentation") || !strings.Contains(decANSI.Reason, "git-workflow") {
+			t.Errorf("expected validated fallback slugs in Reason: %q", decANSI.Reason)
+		}
+
+		// Oversized frontmatter + invalid dir name produces no domain and never leaks oversized string.
+		decOver, err := EvaluateGuard(ctx, fmRepo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"prompt": "Loaded skill: git-workflow (.stewardkit/specialists/git-workflow/SKILL.md)\nLoaded skill: bad (.stewardkit/specialists/INVALID_DIR/SKILL.md)\nRun stewardkit check-bar --json.",
+			},
+		}), fmOpts)
+		if err != nil || decOver.Decision != GuardDecisionAllow {
+			t.Fatalf("invalid oversized frontmatter + invalid dir = (%+v, %v), want allow (ignored)", decOver, err)
+		}
+		if strings.Contains(decOver.Reason, oversizedDom) {
+			t.Errorf("oversized frontmatter leaked into Reason: %q", decOver.Reason)
+		}
+	})
+
+	t.Run("AbsInRepoIntermediateSymlinkSkillRejected", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX symlink test")
+		}
+		symRepo, symHome, symEnv := initTestGitRepo(t, repoSpecTOML)
+		symOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: symHome, Env: symEnv}
+		writeTestFile(t, filepath.Join(symRepo, ".stewardkit", "specialists", "git-workflow", "SKILL.md"),
+			"---\nname: git-workflow\ndomain: git-workflow\n---\n# Git Workflow\n", 0o644)
+
+		// 1. Intermediate symlink pointing outside repo: <repo>/linkext/sub/SKILL.md -> <outside>/sub/SKILL.md
+		extDir := t.TempDir()
+		writeTestFile(t, filepath.Join(extDir, "sub", "SKILL.md"),
+			"---\nname: ext\ndomain: external-canary\n---\n# External\n", 0o644)
+		if err := os.Symlink(extDir, filepath.Join(symRepo, "linkext")); err != nil {
+			t.Fatalf("symlink linkext: %v", err)
+		}
+		absExtLink := filepath.Join(symRepo, "linkext", "sub", "SKILL.md")
+
+		// 2. Intermediate symlink pointing inside repo: <repo>/linkin/sub/SKILL.md -> <repo>/real-target/sub/SKILL.md
+		realTarget := filepath.Join(symRepo, "real-target")
+		writeTestFile(t, filepath.Join(realTarget, "sub", "SKILL.md"),
+			"---\nname: inrepo\ndomain: inrepo-canary\n---\n# InRepo\n", 0o644)
+		if err := os.Symlink(realTarget, filepath.Join(symRepo, "linkin")); err != nil {
+			t.Fatalf("symlink linkin: %v", err)
+		}
+		absInLink := filepath.Join(symRepo, "linkin", "sub", "SKILL.md")
+
+		for _, tc := range []struct {
+			name    string
+			absPath string
+			canary  string
+		}{
+			{"external_target", absExtLink, "external-canary"},
+			{"in_repo_target", absInLink, "inrepo-canary"},
+		} {
+			// Sole skill reference MUST fail closed as unbound_subagent_spawn.
+			decUnbound, err := EvaluateGuard(ctx, symRepo, mustJSON(t, GuardInput{
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"prompt": fmt.Sprintf("Read %s and cite Loaded skill: x (%s).\nRun stewardkit check-bar --json.", tc.absPath, tc.absPath),
+				},
+			}), symOpts)
+			if err != nil || decUnbound.Decision != GuardDecisionDeny || decUnbound.Rule != "unbound_subagent_spawn" {
+				t.Fatalf("%s sole skill = (%+v, %v), want deny/unbound_subagent_spawn", tc.name, decUnbound, err)
+			}
+
+			// Paired on second Loaded skill line: domain resolution MUST NOT follow/read it.
+			decPairRO, err := EvaluateGuard(ctx, symRepo, mustJSON(t, GuardInput{
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"prompt": fmt.Sprintf("Loaded skill: git-workflow (.stewardkit/specialists/git-workflow/SKILL.md)\nLoaded skill: x (%s)\nRun stewardkit check-bar --json.", tc.absPath),
+				},
+			}), symOpts)
+			if err != nil || decPairRO.Decision != GuardDecisionAllow {
+				t.Fatalf("%s paired read-only = (%+v, %v), want allow (symlink refused)", tc.name, decPairRO, err)
+			}
+
+			decPairMut, err := EvaluateGuard(ctx, symRepo, mustJSON(t, GuardInput{
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"prompt": fmt.Sprintf("Loaded skill: git-workflow (.stewardkit/specialists/git-workflow/SKILL.md)\nLoaded skill: x (%s)\nRun stewardkit nits archive.", tc.absPath),
+				},
+			}), symOpts)
+			if err != nil || decPairMut.Decision != GuardDecisionDeny || decPairMut.Rule != "subagent_domain_mismatch" {
+				t.Fatalf("%s paired mutating = (%+v, %v), want deny/subagent_domain_mismatch", tc.name, decPairMut, err)
+			}
+			if strings.Contains(decPairMut.Reason, tc.canary) || strings.Contains(decPairMut.Reason, "bundling") || !strings.Contains(decPairMut.Reason, "stewardkit nits archive") {
+				t.Errorf("%s intermediate symlink was followed or misclassified: %q", tc.name, decPairMut.Reason)
+			}
 		}
 	})
 }

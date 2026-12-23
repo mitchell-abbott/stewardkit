@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/wave3b-shared-walker-go-ast-and-simplify-cleanup` | Dec 22, 2026, 10:46 PM CST | Completed (Dec 22, 2026, 11:23 PM CST) | Wave 3B (Hard-Blocker compliant): added shared bounded os.Root walker/reader in internal/fsutil/walk_root.go, migrated Go simplify analysis onto stdlib go/parser+go/ast+go/scanner in internal/simplify/go_ast.go, and consolidated non-lexer boilerplate across simplify, prescreens, sweepprep, testparity, checkbar, and testparsers. Cleared Round 3 frozen sweep (0/0/0/0/0) and 34/34 -race packages. |
+| `feat/subagent-domain-mismatch-guard` | Dec 23, 2026, 10:00 AM CST | In Progress (Round 2 fixes) | Wave 3B (Hard-Blocker compliant): added shared bounded os.Root walker/reader in internal/fsutil/walk_root.go, migrated Go simplify analysis onto stdlib go/parser+go/ast+go/scanner in internal/simplify/go_ast.go, and consolidated non-lexer boilerplate across simplify, prescreens, sweepprep, testparity, checkbar, and testparsers. Cleared Round 3 frozen sweep (0/0/0/0/0) and 34/34 -race packages. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -20,6 +20,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Round 2 Frozen Re-Review, Independent Triage, & Round 3 Class Fix (Dec 22, 2026, 5:45 PM CST):** R2-SEC-1: Removed hasRawDotDotSegment fail-open bailouts across lexicalRelWithinResolvedRoot, lexicalPreToolUseRelPath, and normalizeSubagentCandidatePath (switching candidate tilde expansion to expandGuardUserPath while keeping SKILL.md helpers fail-closed on '..'), extracted shared buildWinTargetCandidate from guard.go into guard_subagent.go for Windows drive/root-relative parity, passed effectiveCwd for subdir '..' subagent prompt normalization, and tightened filterMissingOrUnsafeInRoot to enforce cand.isDir on regular-file directory probes.
 - **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 22, 2026, 8:48 PM CST):** internal/hooks/git_run.go:1184, internal/findings/hygiene.go:176 — Pre-push findings_hygiene inspected checked-out HEAD/working tree instead of each pushed commit tree/ref, failed open on detached HEAD RequireCompleted, and failed open on unknown push_policy. Fix: Added CommitRef commit-tree/archive loader in findings.CheckFindingsHygiene, failed closed on detached HEAD RequireCompleted and unknown push_policy, and validated every non-delete pushed branch update in checkPrePushFindingsHygiene.
 - **Wave 3B Round 1 Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 22, 2026, 10:46 PM CST):** internal/simplify/go_ast.go:468-493 — goBlocksIdentical copied []byte(content[s1:e1]) on every nested if/else before token capping and re-scanned large comments/literals quadratically. Fix: Convert srcBytes once in analyzeGoFileAST, pass zero-copy subslices, and enforce per-branch plus per-file byte-scan budgets.
+- **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 23, 2026, 10:00 AM CST):** internal/hooks/guard_subagent.go — Unified abs-path os.Root confinement checking lexicalRelWithinResolvedRoot before ValidateDirPathNoSymlinkLeaf to block in-repo intermediate symlink bypasses and remove duplicated confinement clone
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -30,6 +31,9 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R7-2` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — replaced inline git -c alias.* unwrapping with strict fail-closed shell_parse_limit (before allow-once) across all inline alias channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*), eliminating custom alias splitting and chained-alias bypasses. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `W2A-R1-D1` | Dropped | — | Dropped | Security SEC-2A-2 — Dropped: Duplicate of W2A-R1-2 (PERF-R1-1). (Dec 21, 2026, 11:57 PM CST) |
 | `W2A-R1-D2` | Dropped | — | Dropped | Code Review coverage.md note — Dropped: Out-of-bar — expected consequence of owner-approved Wave 2A D-A1/D-A3 purge unifying Python onto statement-level DocReaderModeLexer. (Dec 21, 2026, 11:57 PM CST) |
+| `R1-1` | Keep | Bar #3 (Medium) | Fixed | internal/hooks/guard_subagent.go — Unified abs-path os.Root confinement checking lexicalRelWithinResolvedRoot before ValidateDirPathNoSymlinkLeaf to block in-repo intermediate symlink bypasses and remove duplicated confinement clone |
+| `R1-2` | Keep | Bar #1 (High) | Fixed | internal/hooks/guard_subagent.go — Replaced UTF-8-unsafe strings.ToLower slicing with indexFoldASCII, validated all 3 domain tiers via skills.ValidateDomainSlug, bounded Loaded skill clause scanning, added swarm tasks parity, and decomposed resolveSubagentBoundDomains |
+| `R1-3` | Keep | Bar #1 (Medium) | Fixed | internal/hooks/guard_subagent.go — Aligned subagent_domain_mismatch CLI matrix (exempt init --detect, remove nonexistent skills --check, add uninstall-repo), fixed =-joined quoted flag values, decomposed inspectSubagentStewardkitCmd, and synced docs |
 
 ## Completed Branches
 

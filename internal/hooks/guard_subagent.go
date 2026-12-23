@@ -265,6 +265,13 @@ func normalizeSafeRelSkillPath(rawRel string) (string, bool) {
 	return clean, true
 }
 
+func relSkillParentBase(cleanRel string) string {
+	if dir := path.Dir(cleanRel); dir != "." && dir != "/" {
+		return path.Base(dir)
+	}
+	return ""
+}
+
 func openRegularNonSymlinkRelSkill(rootHandle *os.Root, rawRel string) (*os.File, string, bool) {
 	if rootHandle == nil {
 		return nil, "", false
@@ -280,6 +287,85 @@ func openRegularNonSymlinkRelSkill(rootHandle *os.Root, rawRel string) (*os.File
 	return f, cleanRel, true
 }
 
+func openRegularNonSymlinkAbsSkill(
+	rootHandle *os.Root,
+	rawAbs, resolvedRoot, platform string,
+) (f *os.File, repoRel, parentBase string, ok bool) {
+	if rawAbs == "" || strings.IndexByte(rawAbs, 0) >= 0 || hasRawDotDotSegment(rawAbs) || !filepath.IsAbs(rawAbs) {
+		return nil, "", "", false
+	}
+	// Check lexical containment within resolvedRoot BEFORE ValidateDirPathNoSymlinkLeaf
+	// so in-repo absolute paths traversing an intermediate symlink are opened strictly
+	// through rootHandle (which rejects all internal and external symlinks) and fail closed.
+	if resolvedRoot != "" {
+		if lexRel, inside := lexicalRelWithinResolvedRoot(resolvedRoot, rawAbs, platform); inside {
+			if rootHandle == nil {
+				return nil, "", "", false
+			}
+			rf, cleanRel, openOK := openRegularNonSymlinkRelSkill(rootHandle, lexRel)
+			if !openOK {
+				return nil, "", "", false
+			}
+			return rf, cleanRel, relSkillParentBase(cleanRel), true
+		}
+	}
+	if err := fsutil.CheckSymlinksBeforeDotDot(rawAbs); err != nil {
+		return nil, "", "", false
+	}
+	parentDir := fsutil.RawParentDirOS(rawAbs)
+	baseName := filepath.Base(rawAbs)
+	if parentDir == "" || baseName == "" || baseName == "." || baseName == ".." {
+		return nil, "", "", false
+	}
+	validatedParent, err := fsutil.ValidateDirPathNoSymlinkLeaf(parentDir)
+	if err != nil {
+		return nil, "", "", false
+	}
+	if resolvedRoot != "" {
+		joined := fsutil.JoinPreservingRaw(validatedParent, baseName)
+		if rel, inside := containmentRelativePath(resolvedRoot, joined, platform); inside {
+			if rootHandle == nil {
+				return nil, "", "", false
+			}
+			rf, cleanRel, openOK := openRegularNonSymlinkRelSkill(rootHandle, rel)
+			if !openOK {
+				return nil, "", "", false
+			}
+			return rf, cleanRel, relSkillParentBase(cleanRel), true
+		}
+	}
+	parentRoot, err := fsutil.OpenVerifiedDirRoot(validatedParent)
+	if err != nil {
+		return nil, "", "", false
+	}
+	defer parentRoot.Close()
+
+	rf, _, err := fsutil.OpenRegularInOpenRoot(parentRoot, baseName)
+	if err != nil {
+		return nil, "", "", false
+	}
+	return rf, "", filepath.Base(validatedParent), true
+}
+
+func openRegularNonSymlinkSkill(
+	rootHandle *os.Root,
+	raw, resolvedRoot string,
+	opts GuardOptions,
+) (f *os.File, repoRel, parentBase string, ok bool) {
+	expanded, expOK := expandSkillTildePath(raw, opts.HomeDir)
+	if !expOK {
+		return nil, "", "", false
+	}
+	if filepath.IsAbs(expanded) {
+		return openRegularNonSymlinkAbsSkill(rootHandle, expanded, resolvedRoot, opts.Platform)
+	}
+	rf, cleanRel, openOK := openRegularNonSymlinkRelSkill(rootHandle, expanded)
+	if !openOK {
+		return nil, "", "", false
+	}
+	return rf, cleanRel, relSkillParentBase(cleanRel), true
+}
+
 func isRegularNonSymlinkRelSkill(rootHandle *os.Root, rawRel string) bool {
 	f, _, ok := openRegularNonSymlinkRelSkill(rootHandle, rawRel)
 	if !ok {
@@ -290,14 +376,15 @@ func isRegularNonSymlinkRelSkill(rootHandle *os.Root, rawRel string) bool {
 }
 
 func readSkillPrefixBounded(f *os.File, maxBytes int64) ([]byte, error) {
-	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	// Read maxBytes+1 to satisfy the bounded-read security invariant contract.
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(b)) > maxBytes {
-		b = b[:maxBytes]
+	if int64(len(data)) > maxBytes {
+		data = data[:maxBytes]
 	}
-	return b, nil
+	return data, nil
 }
 
 func readRegularNonSymlinkSkill(
@@ -306,66 +393,8 @@ func readRegularNonSymlinkSkill(
 	opts GuardOptions,
 	maxBytes int64,
 ) (data []byte, repoRel, parentBase string, ok bool) {
-	expanded, expOK := expandSkillTildePath(raw, opts.HomeDir)
-	if !expOK {
-		return nil, "", "", false
-	}
-	if !filepath.IsAbs(expanded) {
-		f, cleanRel, openOK := openRegularNonSymlinkRelSkill(rootHandle, expanded)
-		if !openOK {
-			return nil, "", "", false
-		}
-		defer f.Close()
-		b, err := readSkillPrefixBounded(f, maxBytes)
-		if err != nil {
-			return nil, "", "", false
-		}
-		if dir := path.Dir(cleanRel); dir != "." && dir != "/" {
-			parentBase = path.Base(dir)
-		}
-		return b, cleanRel, parentBase, true
-	}
-	if expanded == "" || strings.IndexByte(expanded, 0) >= 0 || hasRawDotDotSegment(expanded) {
-		return nil, "", "", false
-	}
-	if err := fsutil.CheckSymlinksBeforeDotDot(expanded); err != nil {
-		return nil, "", "", false
-	}
-	parentDir := fsutil.RawParentDirOS(expanded)
-	baseName := filepath.Base(expanded)
-	if parentDir == "" || baseName == "" || baseName == "." || baseName == ".." {
-		return nil, "", "", false
-	}
-	validatedParent, err := fsutil.ValidateDirPathNoSymlinkLeaf(parentDir)
-	if err != nil {
-		return nil, "", "", false
-	}
-	if rootHandle != nil && resolvedRoot != "" {
-		joined := fsutil.JoinPreservingRaw(validatedParent, baseName)
-		if rel, inside := containmentRelativePath(resolvedRoot, joined, opts.Platform); inside {
-			f, cleanRel, openOK := openRegularNonSymlinkRelSkill(rootHandle, rel)
-			if !openOK {
-				return nil, "", "", false
-			}
-			defer f.Close()
-			b, rerr := readSkillPrefixBounded(f, maxBytes)
-			if rerr != nil {
-				return nil, "", "", false
-			}
-			if dir := path.Dir(cleanRel); dir != "." && dir != "/" {
-				parentBase = path.Base(dir)
-			}
-			return b, cleanRel, parentBase, true
-		}
-	}
-	parentRoot, err := fsutil.OpenVerifiedDirRoot(validatedParent)
-	if err != nil {
-		return nil, "", "", false
-	}
-	defer parentRoot.Close()
-
-	f, _, err := fsutil.OpenRegularInOpenRoot(parentRoot, baseName)
-	if err != nil {
+	f, repoRel, parentBase, openOK := openRegularNonSymlinkSkill(rootHandle, raw, resolvedRoot, opts)
+	if !openOK {
 		return nil, "", "", false
 	}
 	defer f.Close()
@@ -373,11 +402,156 @@ func readRegularNonSymlinkSkill(
 	if err != nil {
 		return nil, "", "", false
 	}
-	return b, "", filepath.Base(validatedParent), true
+	return b, repoRel, parentBase, true
+}
+
+// indexFoldASCII finds the first ASCII case-insensitive occurrence of
+// lowerNeedle (which must be ASCII lowercase) in s. Because ASCII bytes
+// (0x00..0x7F) never appear inside multi-byte UTF-8 sequences, the returned
+// byte offset is always a valid slice index in s (0 <= idx <= len(s)), even
+// when s contains Unicode characters whose strings.ToLower byte length differs.
+func indexFoldASCII(s, lowerNeedle string) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return 0
+	}
+	if n > len(s) {
+		return -1
+	}
+	first := lowerNeedle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	lastStart := len(s) - n
+	for i := 0; i <= lastStart; i++ {
+		c := s[i]
+		if c != first && c != firstUpper {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			sc := s[i+j]
+			if sc >= 'A' && sc <= 'Z' {
+				sc += 'a' - 'A'
+			}
+			if sc != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+func resolveSkillDomainFromData(
+	data []byte,
+	repoRel, parentBase string,
+	cfg *config.Config,
+	caseInsensitive bool,
+	platform string,
+) string {
+	if fm := skills.ParseFrontmatter(string(data)); fm != nil {
+		if slug, err := skills.ValidateDomainSlug(strings.ToLower(strings.TrimSpace(fm["domain"]))); err == nil {
+			return slug
+		}
+	}
+	if repoRel != "" {
+		if extracted, ok := extractRepoSpecialistDomain(repoRel, cfg, caseInsensitive, platform); ok {
+			if slug, err := skills.ValidateDomainSlug(strings.ToLower(strings.TrimSpace(extracted))); err == nil {
+				return slug
+			}
+		}
+	}
+	if parentBase != "" {
+		if slug, err := skills.ValidateDomainSlug(strings.ToLower(strings.TrimSpace(parentBase))); err == nil {
+			return slug
+		}
+	}
+	return ""
+}
+
+func loadedSkillClauseEnd(after string) int {
+	const needle = "loaded skill:"
+	start := len(needle)
+	if start >= len(after) {
+		return len(after)
+	}
+	end := len(after)
+	if nextIdx := indexFoldASCII(after[start:], needle); nextIdx >= 0 {
+		if pos := start + nextIdx; pos < end {
+			end = pos
+		}
+	}
+	for i := start; i < end; i++ {
+		if after[i] == ';' {
+			return i
+		}
+		if after[i] == '.' && i+1 < end && (after[i+1] == ' ' || after[i+1] == '\t') {
+			return i
+		}
+	}
+	return end
+}
+
+func extractLoadedSkillDomainsFromText(text string, resolveOne func(string) (string, bool), dst map[string]bool) {
+	const needle = "loaded skill:"
+	for start := 0; start < len(text); {
+		end := len(text)
+		for i := start; i < len(text); i++ {
+			if text[i] == '\n' || text[i] == '\r' {
+				end = i
+				break
+			}
+		}
+		line := text[start:end]
+		start = end + 1
+		if line == "" {
+			continue
+		}
+		for pos := 0; pos < len(line); {
+			relIdx := indexFoldASCII(line[pos:], needle)
+			if relIdx < 0 {
+				break
+			}
+			idx := pos + relIdx
+			after := line[idx:]
+			clauseLen := loadedSkillClauseEnd(after)
+			clause := after[:clauseLen]
+
+			foundAfter := false
+			for _, cand := range extractSubagentSkillPaths(clause) {
+				if dom, ok := resolveOne(cand); ok {
+					dst[dom] = true
+					foundAfter = true
+				}
+			}
+			if !foundAfter && idx > 0 {
+				prefixDoms := make(map[string]bool, 2)
+				for _, cand := range extractSubagentSkillPaths(line[:idx]) {
+					if dom, ok := resolveOne(cand); ok {
+						prefixDoms[dom] = true
+						if len(prefixDoms) > 1 {
+							break
+						}
+					}
+				}
+				if len(prefixDoms) == 1 {
+					for dom := range prefixDoms {
+						dst[dom] = true
+					}
+				}
+			}
+			pos = idx + clauseLen
+		}
+	}
 }
 
 func resolveSubagentBoundDomains(
-	prompts []string,
+	prompts, taskTexts []string,
 	resolvedRoot string,
 	cfg *config.Config,
 	opts GuardOptions,
@@ -412,20 +586,7 @@ func resolveSubagentBoundDomains(
 			domainCache[raw] = ""
 			return "", false
 		}
-		dom := ""
-		if fm := skills.ParseFrontmatter(string(data)); fm != nil {
-			dom = strings.ToLower(strings.TrimSpace(fm["domain"]))
-		}
-		if dom == "" && repoRel != "" {
-			if extracted, ok := extractRepoSpecialistDomain(repoRel, cfg, caseInsensitive, opts.Platform); ok {
-				dom = strings.ToLower(strings.TrimSpace(extracted))
-			}
-		}
-		if dom == "" && parentBase != "" {
-			if slug, err := skills.ValidateDomainSlug(strings.ToLower(strings.TrimSpace(parentBase))); err == nil {
-				dom = slug
-			}
-		}
+		dom := resolveSkillDomainFromData(data, repoRel, parentBase, cfg, caseInsensitive, opts.Platform)
 		domainCache[raw] = dom
 		return dom, dom != ""
 	}
@@ -446,39 +607,19 @@ func resolveSubagentBoundDomains(
 		}
 		remainingBytes -= len(text)
 		nonAuthorTexts = append(nonAuthorTexts, text)
-
-		for start := 0; start < len(text); {
-			end := len(text)
-			for i := start; i < len(text); i++ {
-				if text[i] == '\n' || text[i] == '\r' {
-					end = i
-					break
-				}
+		extractLoadedSkillDomainsFromText(text, resolveOne, loadedSet)
+	}
+	if len(nonAuthorTexts) > 0 {
+		for _, taskText := range taskTexts {
+			if remainingBytes <= 0 {
+				break
 			}
-			line := text[start:end]
-			start = end + 1
-			if line == "" {
-				continue
+			text := taskText
+			if len(text) > remainingBytes {
+				text = text[:remainingBytes]
 			}
-			lowerLine := strings.ToLower(line)
-			idx := strings.Index(lowerLine, "loaded skill:")
-			if idx < 0 {
-				continue
-			}
-			foundAfter := false
-			for _, cand := range extractSubagentSkillPaths(line[idx:]) {
-				if dom, ok := resolveOne(cand); ok {
-					loadedSet[dom] = true
-					foundAfter = true
-				}
-			}
-			if !foundAfter {
-				for _, cand := range extractSubagentSkillPaths(line) {
-					if dom, ok := resolveOne(cand); ok {
-						loadedSet[dom] = true
-					}
-				}
-			}
+			remainingBytes -= len(text)
+			extractLoadedSkillDomainsFromText(text, resolveOne, loadedSet)
 		}
 	}
 
@@ -595,28 +736,24 @@ func parseStewardkitBoolFlag(tok string) (string, bool, bool) {
 	}
 	rawName, rawVal, hasEq := strings.Cut(tok, "=")
 	lowerName := strings.ToLower(rawName)
+	var name string
 	switch lowerName {
-	case "--help", "--version", "--dry-run", "--check", "--write", "--prune-extra":
-		if !hasEq {
-			return lowerName, true, true
+	case "--help", "--version", "--dry-run", "--check", "--detect", "--write", "--prune-extra":
+		name = lowerName
+	default:
+		if rawName != "-h" && rawName != "-v" {
+			return "", false, false
 		}
-		b, err := strconv.ParseBool(strings.TrimSpace(rawVal))
-		if err != nil {
-			return lowerName, false, true
-		}
-		return lowerName, b, true
+		name = rawName
 	}
-	if rawName == "-h" || rawName == "-v" {
-		if !hasEq {
-			return rawName, true, true
-		}
-		b, err := strconv.ParseBool(strings.TrimSpace(rawVal))
-		if err != nil {
-			return rawName, false, true
-		}
-		return rawName, b, true
+	if !hasEq {
+		return name, true, true
 	}
-	return "", false, false
+	b, err := strconv.ParseBool(strings.TrimSpace(rawVal))
+	if err != nil {
+		return name, false, true
+	}
+	return name, b, true
 }
 
 func isStewardkitValueFlag(tok string) bool {
@@ -633,119 +770,78 @@ func isStewardkitValueFlag(tok string) bool {
 	return tok == "-c"
 }
 
-func inspectSubagentStewardkitCmd(fields []string, startIdx int, closeDelim byte) (string, bool) {
-	var (
-		subcmd        string
-		subsub        string
-		helpOrVersion bool
-		dryRun        bool
-		checkFlag     bool
-		writeFlag     bool
-		pruneExtra    bool
-	)
+func tokenEndsWithDelim(raw string, delim byte) bool {
+	if delim == 0 {
+		return false
+	}
+	trimmed := strings.TrimRight(raw, ".,;:!?")
+	return len(trimmed) > 0 && trimmed[len(trimmed)-1] == delim
+}
 
-	limit := min(len(fields), startIdx+1+maxSubagentCommandTokens)
-	for j := startIdx + 1; j < limit; j++ {
-		raw := fields[j]
-		if matched, _ := isStewardkitBinaryToken(raw); matched {
-			break
+func consumeSubagentQuotedSpan(fields []string, startIdx, limit int, firstToken string, quote, closeDelim byte) (int, bool) {
+	if quote == 0 || quote == closeDelim {
+		return startIdx, false
+	}
+	trimmedEnd := strings.TrimRight(firstToken, ".,;:!?")
+	if len(trimmedEnd) > 1 && trimmedEnd[len(trimmedEnd)-1] == quote {
+		return startIdx, false
+	}
+	idx := startIdx
+	for idx+1 < limit {
+		idx++
+		cand := fields[idx]
+		if tokenEndsWithDelim(cand, quote) {
+			return idx, false
 		}
-		hitClose := closeDelim != 0 && strings.HasSuffix(strings.TrimRight(raw, ".,;:!?"), string(closeDelim))
-
-		tok := cleanStewardkitArgToken(raw)
-		if tok == "" {
-			if hitClose {
-				break
-			}
-			continue
-		}
-		if tok == "--" {
-			break
-		}
-
-		if name, b, ok := parseStewardkitBoolFlag(tok); ok {
-			switch name {
-			case "-h", "--help", "-v", "--version":
-				helpOrVersion = b
-			case "--dry-run":
-				dryRun = b
-			case "--check":
-				checkFlag = b
-			case "--write":
-				writeFlag = b
-			case "--prune-extra":
-				pruneExtra = b
-			}
-			if hitClose {
-				break
-			}
-			continue
-		}
-
-		if strings.HasPrefix(tok, "-") {
-			if !strings.Contains(tok, "=") {
-				lower := strings.ToLower(tok)
-				if multi := stewardkitMultiValueFlags[subcmd]; multi[lower] {
-					for j+1 < limit {
-						nextClean := cleanStewardkitArgToken(fields[j+1])
-						if strings.HasPrefix(nextClean, "-") && nextClean != "-" {
-							break
-						}
-						j++
-						if closeDelim != 0 && strings.HasSuffix(strings.TrimRight(fields[j], ".,;:!?"), string(closeDelim)) {
-							hitClose = true
-							break
-						}
-					}
-				} else if isStewardkitValueFlag(tok) && j+1 < limit {
-					nextRaw := fields[j+1]
-					nextClean := cleanStewardkitArgToken(nextRaw)
-					if !strings.HasPrefix(nextClean, "-") || nextClean == "-" || subcmd != "" {
-						j++
-						if closeDelim != 0 && strings.HasSuffix(strings.TrimRight(nextRaw, ".,;:!?"), string(closeDelim)) {
-							hitClose = true
-						} else if len(nextRaw) > 0 && (nextRaw[0] == '"' || nextRaw[0] == '\'') && nextRaw[0] != closeDelim {
-							quote := nextRaw[0]
-							trimmedEnd := strings.TrimRight(nextRaw, ".,;:!?")
-							if len(trimmedEnd) == 1 || trimmedEnd[len(trimmedEnd)-1] != quote {
-								for j+1 < limit {
-									j++
-									cand := strings.TrimRight(fields[j], ".,;:!?")
-									if strings.HasSuffix(cand, string(quote)) {
-										break
-									}
-									if closeDelim != 0 && strings.HasSuffix(cand, string(closeDelim)) {
-										hitClose = true
-										break
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-			if hitClose {
-				break
-			}
-			continue
-		}
-
-		lowerTok := strings.ToLower(tok)
-		if subcmd == "" {
-			subcmd = lowerTok
-		} else if subsub == "" && (subcmd == "nits" || subcmd == "findings" || subcmd == "skills") {
-			subsub = lowerTok
-		}
-
-		if hitClose {
-			break
+		if tokenEndsWithDelim(cand, closeDelim) {
+			return idx, true
 		}
 	}
+	return idx, false
+}
 
-	if helpOrVersion || subcmd == "" {
-		return "", false
+func consumeSubagentFlagValue(fields []string, idx, limit int, tok, subcmd string, closeDelim byte) (int, bool) {
+	if strings.Contains(tok, "=") {
+		raw := fields[idx]
+		if tokenEndsWithDelim(raw, closeDelim) {
+			return idx, true
+		}
+		if _, rawVal, hasEq := strings.Cut(raw, "="); hasEq && len(rawVal) > 0 && (rawVal[0] == '"' || rawVal[0] == '\'') {
+			return consumeSubagentQuotedSpan(fields, idx, limit, rawVal, rawVal[0], closeDelim)
+		}
+		return idx, false
 	}
+	lower := strings.ToLower(tok)
+	if multi := stewardkitMultiValueFlags[subcmd]; multi[lower] {
+		for idx+1 < limit {
+			nextClean := cleanStewardkitArgToken(fields[idx+1])
+			if strings.HasPrefix(nextClean, "-") && nextClean != "-" {
+				break
+			}
+			idx++
+			if tokenEndsWithDelim(fields[idx], closeDelim) {
+				return idx, true
+			}
+		}
+		return idx, false
+	}
+	if isStewardkitValueFlag(tok) && idx+1 < limit {
+		nextRaw := fields[idx+1]
+		nextClean := cleanStewardkitArgToken(nextRaw)
+		if !strings.HasPrefix(nextClean, "-") || nextClean == "-" || subcmd != "" {
+			idx++
+			if tokenEndsWithDelim(nextRaw, closeDelim) {
+				return idx, true
+			}
+			if len(nextRaw) > 0 && (nextRaw[0] == '"' || nextRaw[0] == '\'') {
+				return consumeSubagentQuotedSpan(fields, idx, limit, nextRaw, nextRaw[0], closeDelim)
+			}
+		}
+	}
+	return idx, false
+}
 
+func classifyMutatingStewardkitCmd(subcmd, subsub string, dryRun, checkFlag, detectFlag, writeFlag, pruneExtra bool) (string, bool) {
 	switch subcmd {
 	case "nits":
 		switch subsub {
@@ -781,21 +877,107 @@ func inspectSubagentStewardkitCmd(fields []string, startIdx int, closeDelim byte
 	case "skills":
 		switch subsub {
 		case "sync-metadata", "promote":
-			if !checkFlag && !dryRun {
+			if !dryRun {
 				return "stewardkit skills " + subsub, true
 			}
 		}
 	case "init":
-		if !dryRun {
+		if !dryRun && !detectFlag {
 			return "stewardkit init", true
+		}
+	case "uninstall-repo":
+		if !dryRun {
+			return "stewardkit uninstall-repo", true
 		}
 	case "scaffold-ci":
 		if !dryRun && !checkFlag {
 			return "stewardkit scaffold-ci", true
 		}
 	}
-
 	return "", false
+}
+
+func inspectSubagentStewardkitCmd(fields []string, startIdx int, closeDelim byte) (string, bool) {
+	var (
+		subcmd        string
+		subsub        string
+		helpOrVersion bool
+		dryRun        bool
+		checkFlag     bool
+		detectFlag    bool
+		writeFlag     bool
+		pruneExtra    bool
+	)
+
+	limit := min(len(fields), startIdx+1+maxSubagentCommandTokens)
+	for j := startIdx + 1; j < limit; j++ {
+		raw := fields[j]
+		if matched, _ := isStewardkitBinaryToken(raw); matched {
+			break
+		}
+		hitClose := tokenEndsWithDelim(raw, closeDelim)
+
+		tok := cleanStewardkitArgToken(raw)
+		if tok == "" {
+			if hitClose {
+				break
+			}
+			continue
+		}
+		if tok == "--" {
+			break
+		}
+
+		if name, b, ok := parseStewardkitBoolFlag(tok); ok {
+			switch name {
+			case "-h", "--help", "-v", "--version":
+				helpOrVersion = b
+			case "--dry-run":
+				dryRun = b
+			case "--check":
+				checkFlag = b
+			case "--detect":
+				detectFlag = b
+			case "--write":
+				writeFlag = b
+			case "--prune-extra":
+				pruneExtra = b
+			}
+			if hitClose {
+				break
+			}
+			continue
+		}
+
+		if strings.HasPrefix(tok, "-") {
+			if !hitClose {
+				var consumedClose bool
+				j, consumedClose = consumeSubagentFlagValue(fields, j, limit, tok, subcmd, closeDelim)
+				hitClose = hitClose || consumedClose
+			}
+			if hitClose {
+				break
+			}
+			continue
+		}
+
+		lowerTok := strings.ToLower(tok)
+		if subcmd == "" {
+			subcmd = lowerTok
+		} else if subsub == "" && (subcmd == "nits" || subcmd == "findings" || subcmd == "skills") {
+			subsub = lowerTok
+		}
+
+		if hitClose {
+			break
+		}
+	}
+
+	if helpOrVersion || subcmd == "" {
+		return "", false
+	}
+
+	return classifyMutatingStewardkitCmd(subcmd, subsub, dryRun, checkFlag, detectFlag, writeFlag, pruneExtra)
 }
 
 func findSubagentMutatingStewardkitCommands(texts []string) []string {
@@ -815,12 +997,15 @@ func findSubagentMutatingStewardkitCommands(texts []string) []string {
 			text = text[:remainingBytes]
 		}
 		remainingBytes -= len(text)
+		if indexFoldASCII(text, "stewardkit") < 0 {
+			continue
+		}
 
 		for _, seg := range splitSubagentCommandSegments(text) {
 			if len(matched) >= maxSubagentMatchedMutatingCommands {
 				break
 			}
-			if !strings.Contains(strings.ToLower(seg), "stewardkit") {
+			if indexFoldASCII(seg, "stewardkit") < 0 {
 				continue
 			}
 			fields := strings.Fields(seg)
@@ -845,35 +1030,8 @@ func findSubagentMutatingStewardkitCommands(texts []string) []string {
 }
 
 func isRegularNonSymlinkAbsSkill(rawAbs, resolvedRoot, platform string, rootHandle *os.Root) bool {
-	if rawAbs == "" || strings.IndexByte(rawAbs, 0) >= 0 || hasRawDotDotSegment(rawAbs) || !filepath.IsAbs(rawAbs) {
-		return false
-	}
-	if err := fsutil.CheckSymlinksBeforeDotDot(rawAbs); err != nil {
-		return false
-	}
-	parentDir := fsutil.RawParentDirOS(rawAbs)
-	baseName := filepath.Base(rawAbs)
-	if parentDir == "" || baseName == "" || baseName == "." || baseName == ".." {
-		return false
-	}
-	validatedParent, err := fsutil.ValidateDirPathNoSymlinkLeaf(parentDir)
-	if err != nil {
-		return false
-	}
-	if rootHandle != nil && resolvedRoot != "" {
-		joined := fsutil.JoinPreservingRaw(validatedParent, baseName)
-		if rel, inside := containmentRelativePath(resolvedRoot, joined, platform); inside {
-			return isRegularNonSymlinkRelSkill(rootHandle, rel)
-		}
-	}
-	parentRoot, err := fsutil.OpenVerifiedDirRoot(validatedParent)
-	if err != nil {
-		return false
-	}
-	defer parentRoot.Close()
-
-	f, _, err := fsutil.OpenRegularInOpenRoot(parentRoot, baseName)
-	if err != nil {
+	f, _, _, ok := openRegularNonSymlinkAbsSkill(rootHandle, rawAbs, resolvedRoot, platform)
+	if !ok {
 		return false
 	}
 	_ = f.Close()
@@ -1229,7 +1387,7 @@ func validateSingleSubagentPrompt(
 	}
 	skillPaths := extractSubagentSkillPaths(prompt)
 	hasSkillRef = len(skillPaths) > 0
-	hasCitationReq = strings.Contains(strings.ToLower(prompt), "loaded skill:")
+	hasCitationReq = indexFoldASCII(prompt, "loaded skill:") >= 0
 	hasExistingSkill = hasSkillRef && hasExistingRegularSkillFile(skillPaths, resolvedRoot, opts)
 	return hasSkillRef && hasExistingSkill && hasCitationReq, hasSkillRef, hasExistingSkill, hasCitationReq
 }
@@ -1782,6 +1940,7 @@ func checkPreToolUseSubagentSpawn(
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
 	prompts := extractAllStringFields(input.ToolInput, subagentPromptKeys)
+	taskTexts := extractSubagentTaskStrings(input.ToolInput)
 
 	var required []requiredAllowOnce
 
@@ -1810,7 +1969,7 @@ func checkPreToolUseSubagentSpawn(
 				reason: formatUnboundSubagentReason(subagentType, failHasSkillRef, failHasExisting, failHasCitation, repoDomains),
 			})
 		} else {
-			loadedDomains, boundDomain := resolveSubagentBoundDomains(prompts, resolvedRoot, cfg, opts)
+			loadedDomains, boundDomain := resolveSubagentBoundDomains(prompts, taskTexts, resolvedRoot, cfg, opts)
 			if len(loadedDomains) >= 2 {
 				required = append(required, requiredAllowOnce{
 					action: sweepreceipt.AllowActionAll,
@@ -1821,7 +1980,7 @@ func checkPreToolUseSubagentSpawn(
 					),
 				})
 			} else if boundDomain == "git-workflow" {
-				scanTexts := append(slices.Clone(prompts), extractSubagentTaskStrings(input.ToolInput)...)
+				scanTexts := append(slices.Clone(prompts), taskTexts...)
 				if mutatingCmds := findSubagentMutatingStewardkitCommands(scanTexts); len(mutatingCmds) > 0 {
 					required = append(required, requiredAllowOnce{
 						action: sweepreceipt.AllowActionAll,
@@ -1838,7 +1997,7 @@ func checkPreToolUseSubagentSpawn(
 	}
 
 	if cfg.Mode == config.ModeProject && !nonGitGlobal && resolvedRoot != "" && len(cfg.Bar.BlockedNewGlobs) > 0 {
-		scanTexts := append(slices.Clone(prompts), extractSubagentTaskStrings(input.ToolInput)...)
+		scanTexts := append(slices.Clone(prompts), taskTexts...)
 		if blockedHits := matchSubagentBlockedNewPaths(scanTexts, resolvedRoot, effectiveCwd, cfg.Bar.BlockedNewGlobs, opts); len(blockedHits) > 0 {
 			required = append(required, requiredAllowOnce{
 				action: sweepreceipt.AllowActionProtectedFile,
