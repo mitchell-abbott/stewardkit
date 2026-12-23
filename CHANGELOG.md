@@ -29,6 +29,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **Redundant Wrapper & Sync Commands (`internal/delivery`, `internal/cli`, `internal/nits`, `internal/scaffoldci`, `internal/sweepprep`, `docs/intent.md` `1.21`):** Removed the 7 redundant wrapper/sync commands (`deliver`, `check-delivery`, `branch start`, `checkpoint`, `cleanup`, `simplify-proof`, and `nits sync-github`) plus `scaffold-ci --with-sync-nits` / `.github/workflows/stewardkit-sync-nits.yml` (keeping `stewardkit scaffold-ci` and `init --scaffold-ci` with `--with-check-bar` intact). Standard `git` and `gh` workflows remain protected directly by native `pre-commit`/`commit-msg`/`pre-push` Git hooks, `stewardkit hooks guard`, `stewardkit check-bar`, and `stewardkit sweep-verify`.
 
+### Fixed
+
+- **Windows `allow_once.lock` Transient NTFS Retry (`internal/sweepreceipt`):** Added bounded retry handling in `internal/sweepreceipt/allow_once.go` (`isTransientWindowsLockErr`, `acquireAllowOnceLockWithOptions`, `waitForAllowOnceLockRetry`, and `releaseAllowOnceLock`) for transient Windows NTFS `ERROR_ACCESS_DENIED` (`STATUS_DELETE_PENDING`), `ERROR_SHARING_VIOLATION`, and `ERROR_LOCK_VIOLATION` errors during `allow_once.lock` acquisition, inspection, stale-lock cleanup, and release, while preserving immediate symlink and non-regular lock rejection, unchanged POSIX fail-fast semantics, and fail-closed deadline behavior.
+
 ## [1.3.0] - 2026-12-22
 
 ### Added
