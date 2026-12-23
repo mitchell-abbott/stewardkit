@@ -393,6 +393,7 @@ func runCheckBarHookCheck(
 		BaseRef:                basePtr,
 		AllowProtected:         allowProtected,
 		StagedOnly:             stagedOnly,
+		CheckCommittedHead:     !stagedOnly,
 		IncludePrescreens:      checkbar.Bool(true),
 		SkipAdvisoryPrescreens: true,
 		SkipDocReaders:         true,

@@ -537,7 +537,11 @@ func relativePartsLexical(child string, bases ...string) ([]string, bool) {
 	return nil, false
 }
 
-func ensureAnchorDir(rawAnchor string) (string, error) {
+func ensureAnchorDir(rawAnchor string, dirPerm os.FileMode) (string, error) {
+	dirPerm = dirPerm.Perm()
+	if dirPerm == 0 {
+		dirPerm = 0o755
+	}
 	info, statErr := os.Stat(rawAnchor)
 	if statErr == nil {
 		if !info.IsDir() {
@@ -584,7 +588,7 @@ func ensureAnchorDir(rawAnchor string) (string, error) {
 		if isLink {
 			return "", wrapNitsError(fsutil.ErrSymlinkOrJunction, "refusing to traverse or modify symlink or junction: %s", seg)
 		}
-		if mkErr := os.Mkdir(seg, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+		if mkErr := os.Mkdir(seg, dirPerm); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
 			return "", wrapNitsError(mkErr, "unable to create state anchor directory %s: %v", seg, mkErr)
 		}
 		isLinkAfter, err := isSymlinkOrJunction(seg)
@@ -737,14 +741,27 @@ func AssertContainedMaybeUncreated(target, container, anchor string) (string, er
 }
 
 // MkdirContainedNoSymlinks creates directory downward from anchor one component at a time
-// using a Go 1.24 os.Root handle pinned to anchor, strictly rejecting any symlink or NTFS
-// junction or non-directory component encountered before or after creation.
+// using a Go 1.24 os.Root handle pinned to anchor with default 0o755 directory permissions,
+// strictly rejecting any symlink or NTFS junction or non-directory component encountered
+// before or after creation.
 func MkdirContainedNoSymlinks(directory, anchor string) (string, error) {
+	return MkdirContainedNoSymlinksWithPerm(directory, anchor, 0o755)
+}
+
+// MkdirContainedNoSymlinksWithPerm creates directory downward from anchor one component at a time
+// using a Go 1.24 os.Root handle pinned to anchor with dirPerm (defaulting to 0o755 when 0),
+// strictly rejecting any symlink or NTFS junction or non-directory component encountered
+// before or after creation.
+func MkdirContainedNoSymlinksWithPerm(directory, anchor string, dirPerm os.FileMode) (string, error) {
+	dirPerm = dirPerm.Perm()
+	if dirPerm == 0 {
+		dirPerm = 0o755
+	}
 	rawAnchor, err := config.ExpandUser(anchor)
 	if err != nil {
 		return "", wrapNitsError(err, "unable to resolve state anchor %s: %v", anchor, err)
 	}
-	anchorResolved, err := ensureAnchorDir(rawAnchor)
+	anchorResolved, err := ensureAnchorDir(rawAnchor, dirPerm)
 	if err != nil {
 		return "", err
 	}
@@ -840,7 +857,7 @@ func MkdirContainedNoSymlinks(directory, anchor string) (string, error) {
 			if err := checkSymlinkOrJunction(nil, fullSeg); err != nil {
 				return "", err
 			}
-			if mkErr := rootHandle.Mkdir(segSlash, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			if mkErr := rootHandle.Mkdir(segSlash, dirPerm); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
 				return "", wrapNitsError(mkErr, "unable to create directory %s: %v", fullSeg, mkErr)
 			}
 			reInfo, reErr := rootHandle.Lstat(segSlash)
@@ -888,17 +905,38 @@ func WrapWriteError[E error](err error, useDomainErr bool, wrapDomain func(error
 }
 
 // WriteContainedMarkdownFile optionally creates parent directories under containmentRoot
-// without traversing symlinks or NTFS junctions and atomically writes text to targetPath.
-// Shared with internal/findings.
+// without traversing symlinks or NTFS junctions and atomically writes text to targetPath
+// using default repo permissions (0o755 dirs, 0o644 files). Shared with internal/findings.
 func WriteContainedMarkdownFile(
 	targetPath, containmentRoot, text string,
 	createParents bool,
 	checkLink func(string) (bool, error),
 ) error {
+	return WriteContainedMarkdownFileWithPerm(targetPath, containmentRoot, text, createParents, 0o755, 0o644, checkLink)
+}
+
+// WriteContainedMarkdownFileWithPerm optionally creates parent directories under containmentRoot
+// with dirPerm (defaulting to 0o755 when 0) without traversing symlinks or NTFS junctions and
+// atomically writes text to targetPath with filePerm (defaulting to 0o644 when 0).
+// Shared with internal/findings.
+func WriteContainedMarkdownFileWithPerm(
+	targetPath, containmentRoot, text string,
+	createParents bool,
+	dirPerm, filePerm os.FileMode,
+	checkLink func(string) (bool, error),
+) error {
+	dirPerm = dirPerm.Perm()
+	if dirPerm == 0 {
+		dirPerm = 0o755
+	}
+	filePerm = filePerm.Perm()
+	if filePerm == 0 {
+		filePerm = 0o644
+	}
 	if createParents {
-		if _, err := MkdirContainedNoSymlinks(filepath.Dir(targetPath), containmentRoot); err != nil {
+		if _, err := MkdirContainedNoSymlinksWithPerm(filepath.Dir(targetPath), containmentRoot, dirPerm); err != nil {
 			return err
 		}
 	}
-	return fsutil.WriteContainedFileNoSymlinks(containmentRoot, targetPath, []byte(text), 0o644, checkLink)
+	return fsutil.WriteContainedFileNoSymlinks(containmentRoot, targetPath, []byte(text), filePerm, checkLink)
 }

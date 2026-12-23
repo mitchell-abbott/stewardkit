@@ -413,6 +413,25 @@ func readStagedSingleFindingsFile(
 	gitRelPath, displayLabel, fileKind string,
 	rejectDirChildren bool,
 ) (string, bool, error) {
+	if err := snap.CheckAncestors(ctx, []string{gitRelPath}); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", false, ctxErr
+		}
+		if errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			return "", false, wrapConfigError(
+				err,
+				"refusing to traverse staged symlink for %s: %s",
+				prescreens.RedactSecretsInText(displayLabel),
+				prescreens.RedactSecretsInText(err.Error()),
+			)
+		}
+		return "", false, wrapFindingsError(
+			err,
+			"unable to inspect staged index entry for %s: %s",
+			prescreens.RedactSecretsInText(displayLabel),
+			prescreens.RedactSecretsInText(err.Error()),
+		)
+	}
 	if err := snap.LoadPaths(ctx, []string{gitRelPath}); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", false, ctxErr
@@ -449,6 +468,14 @@ func readStagedSingleFindingsFile(
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", false, ctxErr
 		}
+		if errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			return "", false, wrapConfigError(
+				err,
+				"refusing to traverse staged symlink for %s: %s",
+				prescreens.RedactSecretsInText(displayLabel),
+				prescreens.RedactSecretsInText(err.Error()),
+			)
+		}
 		return "", false, wrapFindingsError(
 			err,
 			"unable to read staged %s %s: %s",
@@ -476,9 +503,6 @@ func readStagedSingleFindingsFile(
 				ent.Mode,
 				prescreens.RedactSecretsInText(ent.GitPath),
 			)
-		}
-		if errors.Is(res.Err, gitutil.ErrStagedBlobMissing) {
-			return "", false, nil
 		}
 		if errors.Is(res.Err, gitutil.ErrOutputTooLarge) {
 			return "", false, wrapFindingsError(

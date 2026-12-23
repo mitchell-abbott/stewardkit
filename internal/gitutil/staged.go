@@ -945,12 +945,12 @@ func (s *StagedSnapshot) LoadPaths(ctx context.Context, gitPaths []string) error
 		if strings.ContainsRune(p, 0) {
 			return errors.New("LoadPaths path must not contain NUL bytes")
 		}
-		if missingSet[p] {
-			continue
-		}
 		queryKey := p
 		if s.caseInsensitive {
 			queryKey = strings.ToLower(p)
+		}
+		if missingSet[queryKey] {
+			continue
 		}
 		if s.queried[queryKey] {
 			continue
@@ -960,7 +960,7 @@ func (s *StagedSnapshot) LoadPaths(ctx context.Context, gitPaths []string) error
 				continue
 			}
 		}
-		missingSet[p] = true
+		missingSet[queryKey] = true
 		missingPaths = append(missingPaths, p)
 	}
 	if len(missingPaths) == 0 {
@@ -998,6 +998,91 @@ func (s *StagedSnapshot) LoadPaths(ctx context.Context, gitPaths []string) error
 	return nil
 }
 
+func collectStrictAncestorPaths(gitPaths []string) ([]string, error) {
+	if len(gitPaths) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool)
+	var ancestors []string
+	for _, raw := range gitPaths {
+		if strings.ContainsRune(raw, 0) {
+			return nil, errors.New("CheckAncestors path must not contain NUL bytes")
+		}
+		norm := strings.TrimLeft(raw, "/")
+		for strings.HasPrefix(norm, "./") {
+			norm = strings.TrimLeft(norm[2:], "/")
+		}
+		norm = strings.TrimRight(norm, "/")
+		if norm == "" || norm == "." {
+			continue
+		}
+		rawSegs := strings.Split(norm, "/")
+		segs := make([]string, 0, len(rawSegs))
+		for _, seg := range rawSegs {
+			if seg == "" || seg == "." {
+				continue
+			}
+			segs = append(segs, seg)
+		}
+		if len(segs) <= 1 {
+			continue
+		}
+		cur := segs[0]
+		for i := 0; i < len(segs)-1; i++ {
+			if i > 0 {
+				cur += "/" + segs[i]
+			}
+			if !seen[cur] {
+				seen[cur] = true
+				ancestors = append(ancestors, cur)
+			}
+		}
+	}
+	sort.Strings(ancestors)
+	return ancestors, nil
+}
+
+// CheckAncestors verifies that no strict parent directory prefix of any path in
+// gitPaths is staged as a symlink (mode 120000) or other non-regular git entry
+// (e.g. submodule 160000). Under core.ignorecase=true, case-colliding tainted
+// ancestors fail closed ahead of clean exact-case entries. Plain regular file
+// ancestors (100644/100755) are allowed so callers preserve ErrNotDirectory
+// skip parity when a configured parent directory does not exist.
+func (s *StagedSnapshot) CheckAncestors(ctx context.Context, gitPaths []string) error {
+	if s == nil {
+		return errors.New("StagedSnapshot must not be nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ancestors, err := collectStrictAncestorPaths(gitPaths)
+	if err != nil {
+		return err
+	}
+	if len(ancestors) == 0 {
+		return nil
+	}
+	if err := s.LoadPaths(ctx, ancestors); err != nil {
+		return err
+	}
+	for _, ancestor := range ancestors {
+		ent, ok := s.Lookup(ancestor)
+		if !ok {
+			continue
+		}
+		if ent.IsLink {
+			return fmt.Errorf("staged ancestor path %q is a symlink: %w", SanitizeGitErrText(ancestor), fsutil.ErrSymlinkOrJunction)
+		}
+		if ent.NonReg {
+			return fmt.Errorf("staged ancestor path %q is non-regular: %w", SanitizeGitErrText(ancestor), ErrStagedNonRegular)
+		}
+	}
+	return nil
+}
+
 // LoadPrefix lists and caches all staged index entries matching gitPrefix via
 // ListStagedEntries, returning them in deterministic sorted GitPath order.
 func (s *StagedSnapshot) LoadPrefix(ctx context.Context, gitPrefix string) ([]StagedIndexEntry, error) {
@@ -1013,6 +1098,9 @@ func (s *StagedSnapshot) LoadPrefix(ctx context.Context, gitPrefix string) ([]St
 	if gitPrefix == "" {
 		return nil, nil
 	}
+	if err := s.CheckAncestors(ctx, []string{gitPrefix}); err != nil {
+		return nil, err
+	}
 	entries, stderr, err := ListStagedEntries(ctx, s.gitToplevel, s.caseInsensitive, gitPrefix)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1021,6 +1109,21 @@ func (s *StagedSnapshot) LoadPrefix(ctx context.Context, gitPrefix string) ([]St
 		return nil, wrapGitErr("unable to list staged git index entries", err, stderr)
 	}
 	s.recordEntries(entries)
+	normPrefix := strings.TrimLeft(gitPrefix, "/")
+	for strings.HasPrefix(normPrefix, "./") {
+		normPrefix = strings.TrimLeft(normPrefix[2:], "/")
+	}
+	normPrefix = strings.TrimRight(normPrefix, "/")
+	if normPrefix != "" && normPrefix != "." {
+		if s.queried == nil {
+			s.queried = make(map[string]bool)
+		}
+		queryKey := normPrefix
+		if s.caseInsensitive {
+			queryKey = strings.ToLower(normPrefix)
+		}
+		s.queried[queryKey] = true
+	}
 	return entries, nil
 }
 
@@ -1117,6 +1220,9 @@ func (s *StagedSnapshot) ReadBlobs(
 	}
 	if opts.MaxBlobBytes <= 0 {
 		return nil, fmt.Errorf("MaxBlobBytes must be > 0 (got %d)", opts.MaxBlobBytes)
+	}
+	if err := s.CheckAncestors(ctx, gitPaths); err != nil {
+		return nil, err
 	}
 	if err := s.LoadPaths(ctx, gitPaths); err != nil {
 		return nil, err
@@ -1266,6 +1372,9 @@ func (s *StagedSnapshot) StreamPrefixBlobs(
 		MaxTotalBytes: opts.MaxTotalBytes,
 	})
 	if err != nil {
+		return err
+	}
+	if err := s.CheckAncestors(ctx, []string{gitPrefix}); err != nil {
 		return err
 	}
 	entries, err := s.LoadPrefix(ctx, gitPrefix)

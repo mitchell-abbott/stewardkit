@@ -376,6 +376,131 @@ func TestStagedSnapshotAndChunkingHelpers(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("PRE200_SEC3_check_ancestors_symlink_nonregular_and_ignorecase", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+
+		hashBlob := func(t *testing.T, repo, body string) string {
+			t.Helper()
+			cmd := exec.Command("git", "-C", repo, "hash-object", "-w", "--stdin")
+			cmd.Env = CleanGitEnv()
+			cmd.Stdin = strings.NewReader(body)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git hash-object failed: %v\n%s", err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		// 1. Standalone 120000 symlinks at .stewardkit, docs, docs/findings, and monorepo subpath,
+		// plus 160000 gitlink at submod/dir, plus plain 100644 file at plain_parent.
+		repo := initTestGitRepoForEngines(t)
+		writeFileForEnginesTest(t, repo, "README.md", []byte("root\n"))
+		runGitForEnginesTest(t, repo, "add", "README.md")
+		runGitForEnginesTest(t, repo, "commit", "-m", "init")
+		headOID := strings.TrimSpace(runGitForEnginesTest(t, repo, "rev-parse", "HEAD"))
+		linkOID := hashBlob(t, repo, "/etc/passwd")
+		regOID := hashBlob(t, repo, "plain file\n")
+
+		runGitForEnginesTest(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+linkOID+",.stewardkit")
+		runGitForEnginesTest(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+linkOID+",docs")
+		runGitForEnginesTest(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+linkOID+",nested/findings")
+		runGitForEnginesTest(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+linkOID+",monosub")
+		runGitForEnginesTest(t, repo, "update-index", "--add", "--cacheinfo", "160000,"+headOID+",submod/dir")
+		runGitForEnginesTest(t, repo, "update-index", "--add", "--cacheinfo", "100644,"+regOID+",plain_parent")
+
+		snap, err := NewStagedSnapshot(repo, "", false)
+		if err != nil {
+			t.Fatalf("NewStagedSnapshot: %v", err)
+		}
+
+		// Plain 100644 regular file ancestor does NOT error (preserves ErrNotDirectory skip parity).
+		if err := snap.CheckAncestors(ctx, []string{"plain_parent/nits.md"}); err != nil {
+			t.Fatalf("CheckAncestors(plain_parent/nits.md) = %v, want nil", err)
+		}
+
+		for _, target := range []string{
+			".stewardkit/specialists",
+			".stewardkit/specialists/backend/SKILL.md",
+			"docs/findings.md",
+			"docs/nits",
+			"nested/findings/archive",
+			"monosub/docs/findings.md",
+		} {
+			if err := snap.CheckAncestors(ctx, []string{target}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("CheckAncestors(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+			if _, err := snap.LoadPrefix(ctx, target); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("LoadPrefix(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+			if _, err := snap.ReadBlobs(ctx, []string{target}, StagedBlobValidation{MaxBlobBytes: 1024}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("ReadBlobs(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+			if err := snap.StreamPrefixBlobs(ctx, target, StagedBlobValidation{MaxBlobBytes: 1024}, nil, func(StagedPrefixBlob) (bool, error) {
+				return true, nil
+			}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("StreamPrefixBlobs(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+		}
+
+		// Non-regular 160000 ancestor fails closed with ErrStagedNonRegular.
+		for _, target := range []string{"submod/dir/archive", "submod/dir/a.md"} {
+			if err := snap.CheckAncestors(ctx, []string{target}); !errors.Is(err, ErrStagedNonRegular) {
+				t.Errorf("CheckAncestors(%q) = %v, want ErrStagedNonRegular", target, err)
+			}
+			if _, err := snap.LoadPrefix(ctx, target); !errors.Is(err, ErrStagedNonRegular) {
+				t.Errorf("LoadPrefix(%q) = %v, want ErrStagedNonRegular", target, err)
+			}
+			if _, err := snap.ReadBlobs(ctx, []string{target}, StagedBlobValidation{MaxBlobBytes: 1024}); !errors.Is(err, ErrStagedNonRegular) {
+				t.Errorf("ReadBlobs(%q) = %v, want ErrStagedNonRegular", target, err)
+			}
+		}
+
+		// 2. core.ignorecase=true colliding 120000 ancestors (.STEWARDKIT, Docs, docs/Findings)
+		// alongside clean exact-case regular files.
+		icRepo := initTestGitRepoForEngines(t)
+		runGitForEnginesTest(t, icRepo, "config", "--local", "core.ignorecase", "true")
+		writeFileForEnginesTest(t, icRepo, ".stewardkit/specialists/backend/SKILL.md", []byte("# Backend\n"))
+		writeFileForEnginesTest(t, icRepo, "docs/findings.md", []byte("# Findings\n"))
+		writeFileForEnginesTest(t, icRepo, "docs/findings/archive/2026.md", []byte("# Archive\n"))
+		writeFileForEnginesTest(t, icRepo, "docs/nits/a.md", []byte("# Nits\n"))
+		runGitForEnginesTest(t, icRepo, "add", ".")
+		icLinkOID := hashBlob(t, icRepo, "/tmp/escape")
+		runGitForEnginesTest(t, icRepo, "update-index", "--add", "--cacheinfo", "120000,"+icLinkOID+",.STEWARDKIT")
+		runGitForEnginesTest(t, icRepo, "update-index", "--add", "--cacheinfo", "120000,"+icLinkOID+",Docs")
+		runGitForEnginesTest(t, icRepo, "update-index", "--add", "--cacheinfo", "120000,"+icLinkOID+",docs/Findings")
+
+		icSnap, err := OpenStagedSnapshot(ctx, icRepo)
+		if err != nil {
+			t.Fatalf("OpenStagedSnapshot(icRepo): %v", err)
+		}
+		if !icSnap.CaseInsensitive() {
+			t.Fatalf("expected CaseInsensitive()=true under core.ignorecase=true")
+		}
+		for _, target := range []string{
+			".stewardkit/specialists",
+			".stewardkit/specialists/backend/SKILL.md",
+			"docs/findings.md",
+			"docs/nits",
+			"docs/findings/archive",
+		} {
+			if err := icSnap.CheckAncestors(ctx, []string{target}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("icase CheckAncestors(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+			if _, err := icSnap.LoadPrefix(ctx, target); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("icase LoadPrefix(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+			if _, err := icSnap.ReadBlobs(ctx, []string{target}, StagedBlobValidation{MaxBlobBytes: 1024}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("icase ReadBlobs(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+			if err := icSnap.StreamPrefixBlobs(ctx, target, StagedBlobValidation{MaxBlobBytes: 1024}, nil, func(StagedPrefixBlob) (bool, error) {
+				return true, nil
+			}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("icase StreamPrefixBlobs(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+		}
+	})
 }
 
 func TestPorcelainStatusAndParsers(t *testing.T) {

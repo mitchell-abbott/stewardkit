@@ -2665,6 +2665,89 @@ func TestSanitizeSubprocessErrorText(t *testing.T) {
 		}
 	})
 
+	t.Run("PRE200_SEC_8_WithPEMState", func(t *testing.T) {
+		rsaFtr := "-----END " + "RSA PRIVATE KEY-----"
+		pgpFtr := "-----END " + "PGP PRIVATE KEY BLOCK-----"
+		bodyLine1 := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC" + "EvictedBodyOne11"
+		bodyLine2 := "lQOYBGPgpEvictedBodyTwo2234567890abcdefghijklmnopqr"
+		preFooterSecret := "PreFooterKeyTail33"
+
+		if got := RedactSecretsInTextWithPEMState("", true); got != "" {
+			t.Fatalf("RedactSecretsInTextWithPEMState(empty, true) = %q, want empty", got)
+		}
+		if got := SanitizeSubprocessErrorTextWithPEMState("", true); got != "" {
+			t.Fatalf("SanitizeSubprocessErrorTextWithPEMState(empty, true) = %q, want empty", got)
+		}
+
+		// RSA multiline PEM body with startInPEM=true redacts body + pre-footer
+		// bytes up to the closing footer while preserving benign trailing lines.
+		rsaTail := strings.Join([]string{
+			bodyLine1,
+			preFooterSecret + " " + rsaFtr,
+			"benign line after RSA footer",
+		}, "\n")
+		gotRSA := RedactSecretsInTextWithPEMState(rsaTail, true)
+		for _, secret := range []string{bodyLine1, "EvictedBodyOne11", preFooterSecret} {
+			if strings.Contains(gotRSA, secret) {
+				t.Errorf("RedactSecretsInTextWithPEMState(startInPEM=true) leaked %q in %q", secret, gotRSA)
+			}
+		}
+		if !strings.Contains(gotRSA, "***REDACTED PEM KEY MATERIAL***") ||
+			!strings.Contains(gotRSA, rsaFtr) ||
+			!strings.Contains(gotRSA, "benign line after RSA footer") {
+			t.Errorf("unexpected RSA startInPEM=true output: %q", gotRSA)
+		}
+
+		// PGP private key block tail with startInPEM=true.
+		pgpTail := bodyLine2 + "\n" + pgpFtr + "\nbenign line after PGP footer\n"
+		gotPGP := RedactSecretsInTextWithPEMState(pgpTail, true)
+		if strings.Contains(gotPGP, bodyLine2) || strings.Contains(gotPGP, "EvictedBodyTwo22") {
+			t.Errorf("PGP tail leaked body in %q", gotPGP)
+		}
+		if !strings.Contains(gotPGP, "***REDACTED PEM KEY MATERIAL***") ||
+			!strings.Contains(gotPGP, "benign line after PGP footer") {
+			t.Errorf("unexpected PGP startInPEM=true output: %q", gotPGP)
+		}
+
+		// Unterminated PEM tail (no footer in remaining text) redacts every line.
+		unterminated := bodyLine1 + "\n" + bodyLine2
+		gotUnterm := RedactSecretsInTextWithPEMState(unterminated, true)
+		if strings.Contains(gotUnterm, bodyLine1) || strings.Contains(gotUnterm, bodyLine2) {
+			t.Errorf("unterminated PEM tail leaked raw body: %q", gotUnterm)
+		}
+		if strings.Count(gotUnterm, "***REDACTED PEM KEY MATERIAL***") != 2 {
+			t.Errorf("expected 2 PEM redaction markers in unterminated tail, got %q", gotUnterm)
+		}
+
+		// SanitizeSubprocessErrorTextWithPEMState strips ANSI controls, redacts
+		// body up to ANSI-wrapped footer, preserves benign text, and redacts
+		// post-footer credentials and PATs.
+		ansiTail := "\x1b[31m" + bodyLine1 + "\x1b[0m\n" +
+			"\x1b[33m" + pemFtr + "\x1b[0m\n" +
+			"benign post-footer log\n" +
+			"remote https://alice@corp.com:" + emailPass + "@github.com/org/repo.git " + classicPAT
+		gotSanitized := SanitizeSubprocessErrorTextWithPEMState(ansiTail, true)
+		for _, secret := range []string{bodyLine1, "EvictedBodyOne11", emailPass, "alice@corp.com", classicPAT, "\x1b["} {
+			if strings.Contains(gotSanitized, secret) {
+				t.Errorf("SanitizeSubprocessErrorTextWithPEMState leaked %q in %q", secret, gotSanitized)
+			}
+		}
+		for _, want := range []string{"***REDACTED PEM KEY MATERIAL***", "benign post-footer log", "https://***REDACTED***@github.com/org/repo.git", "ghp_***REDACTED***"} {
+			if !strings.Contains(gotSanitized, want) {
+				t.Errorf("SanitizeSubprocessErrorTextWithPEMState missing %q in %q", want, gotSanitized)
+			}
+		}
+
+		// startInPEM=false leaves benign lines untouched and matches default helpers.
+		benign := "all 42 tests passed cleanly\n"
+		if got := RedactSecretsInTextWithPEMState(benign, false); got != benign {
+			t.Errorf("startInPEM=false altered benign text: %q", got)
+		}
+		if got := SanitizeSubprocessErrorTextWithPEMState(benign, false); got != benign {
+			t.Errorf("SanitizeSubprocessErrorTextWithPEMState(false) altered benign text: %q", got)
+		}
+	})
+
 	t.Run("PrescreenFinding_MarshalJSON_redacts_secrets", func(t *testing.T) {
 		f := PrescreenFinding{
 			Category: CategorySecret,

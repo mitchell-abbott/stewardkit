@@ -201,6 +201,90 @@ func TestHooksGitRunHardeningRegressions(t *testing.T) {
 		}
 	})
 
+	t.Run("PRE200_SEC4_PrePushCommittedHeadBlockedNewAndRatchet", func(t *testing.T) {
+		t.Parallel()
+		const guardrailTOML = `[stewardkit]
+profile = "strict"
+orchestration_mode = "auto"
+
+[stewardkit.git]
+default_branch = "main"
+delivery_mode = "pull-request"
+push_policy = "on-delivery"
+
+[stewardkit.docs]
+intent = "docs/intent.md"
+how_it_works = "docs/how-it-works.md"
+tests = "docs/tests.md"
+findings = ""
+nits_dir = ""
+
+[stewardkit.bar]
+protected_files = ["docs/intent.md"]
+blocked_new_globs = ["legacy/**"]
+ratchet_no_growth_globs = ["monolith/**"]
+require_tests_doc_parity = false
+no_test_figures_in_docs = false
+
+[stewardkit.tests]
+check_doc_readers = false
+`
+		repo, home, env := initTestGitRepo(t, guardrailTOML)
+		writeTestFile(t, filepath.Join(repo, "monolith", "big.go"), "line1\nline2\nline3\nline4\n", 0o644)
+		runTestGit(t, repo, "add", "monolith/big.go")
+		runTestGit(t, repo, "commit", "-m", "seed monolith file")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		zeroOID := strings.Repeat("0", 40)
+
+		// 1. Committed blocked_new_globs file masked by uncommitted working-tree rm -> pre-push MUST FAIL closed.
+		runTestGit(t, repo, "checkout", "-b", "feat/sec4-blocked-new", "main")
+		writeTestFile(t, filepath.Join(repo, "legacy", "sneaky.go"), "package legacy\n", 0o644)
+		runTestGit(t, repo, "add", "legacy/sneaky.go")
+		runTestGit(t, repo, "commit", "-m", "commit blocked new file")
+		bnSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+		stampCleanFeatureReceipt(t, ctx, repo, home, env, cfg, bnSHA)
+
+		if err := os.Remove(filepath.Join(repo, "legacy", "sneaky.go")); err != nil {
+			t.Fatal(err)
+		}
+		bnStdin := "refs/heads/feat/sec4-blocked-new " + bnSHA + " refs/heads/feat/sec4-blocked-new " + zeroOID + "\n"
+		bnRes, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(bnStdin), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !bnRes.Blocked || bnRes.OK {
+			t.Fatalf("pre-push with committed blocked_new_globs file removed in worktree expected block, got (%+v, %v)", bnRes, err)
+		}
+		if c := findHookCheck(t, bnRes.Checks, "check_bar"); c.Status != checks.StatusFail || !strings.Contains(c.Detail, "blocked_new_globs") {
+			t.Errorf("pre-push blocked_new_globs check_bar = %+v, want FAIL citing blocked_new_globs", c)
+		}
+
+		// 2. Committed ratchet_no_growth_globs line growth + binary masked by uncommitted worktree revert/rm -> pre-push MUST FAIL closed.
+		runTestGit(t, repo, "checkout", "--", ".")
+		runTestGit(t, repo, "checkout", "-b", "feat/sec4-ratchet", "main")
+		writeTestFile(t, filepath.Join(repo, "monolith", "big.go"), "line1\nline2\nline3\nline4\nline5\nline6\nline7\n", 0o644)
+		writeTestFile(t, filepath.Join(repo, "monolith", "sneaky.bin"), "bin\x00data\xff\xfe", 0o644)
+		runTestGit(t, repo, "add", "monolith/big.go", "monolith/sneaky.bin")
+		runTestGit(t, repo, "commit", "-m", "commit ratchet growth and binary")
+		rSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+		stampCleanFeatureReceipt(t, ctx, repo, home, env, cfg, rSHA)
+
+		// Revert big.go below baseline and remove sneaky.bin in uncommitted working tree.
+		writeTestFile(t, filepath.Join(repo, "monolith", "big.go"), "line1\nline2\n", 0o644)
+		if err := os.Remove(filepath.Join(repo, "monolith", "sneaky.bin")); err != nil {
+			t.Fatal(err)
+		}
+		rStdin := "refs/heads/feat/sec4-ratchet " + rSHA + " refs/heads/feat/sec4-ratchet " + zeroOID + "\n"
+		rRes, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(rStdin), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !rRes.Blocked || rRes.OK {
+			t.Fatalf("pre-push with committed ratchet growth+binary masked in worktree expected block, got (%+v, %v)", rRes, err)
+		}
+		if c := findHookCheck(t, rRes.Checks, "check_bar"); c.Status != checks.StatusFail || !strings.Contains(c.Detail, "ratchet_no_growth_globs") {
+			t.Errorf("pre-push ratchet_no_growth_globs check_bar = %+v, want FAIL citing ratchet_no_growth_globs", c)
+		}
+	})
+
 	t.Run("PreCommitSinglePassNoRenamesMoveDetection", func(t *testing.T) {
 		t.Parallel()
 		codexProjectTOML := strings.Replace(minimalProjectTOML, `harnesses = ["claude"]`, `harnesses = ["codex"]`, 1)

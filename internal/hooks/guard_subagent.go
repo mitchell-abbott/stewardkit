@@ -27,13 +27,14 @@ const (
 	maxSubagentResponseDepth       = 8
 	maxSubagentResponseBytes       = 1 << 20 // 1 MiB
 	maxDiscoveredSpecialistDomains = 64
-	maxSubagentSkillPathChecks     = 16
+	maxSubagentSkillPathChecks     = 64
 
-	maxSubagentPromptScanBytes           = 256 << 10 // 256 KiB
+	maxSubagentPromptScanBytes           = 1 << 20 // 1 MiB
 	maxSubagentDelimTokenBytes           = 512
 	maxSubagentSeenTokens                = 4096
 	maxSubagentBlockedNewCandidates      = 64
-	maxSubagentAbsCanonicalizeLookups    = 64
+	maxSubagentBlockedNewInspections     = 512
+	maxSubagentAbsCanonicalizeLookups    = 256
 	maxSubagentSkillFrontmatterReadBytes = 32 << 10 // 32 KiB
 	maxSubagentCommandTokens             = 32
 	maxSubagentMatchedMutatingCommands   = 16
@@ -57,6 +58,7 @@ var (
 	}
 
 	subagentSkillPathRE        = regexp.MustCompile("(?i)(?:^|[\\s\"'(\\[`:=,])((?:[^\\s\"'()\\[\\]`<>]*[/\\\\])?SKILL\\.md)\\b")
+	subagentSkillPathAfterRE   = regexp.MustCompile("(?i)[\\s\"'(\\[`:=,]((?:[^\\s\"'()\\[\\]`<>]*[/\\\\])?SKILL\\.md)\\b")
 	subagentBacktickSkillRE    = regexp.MustCompile("(?i)`((?:[^\\r\\n`]*[/\\\\])?SKILL\\.md)`")
 	subagentDoubleQuoteSkillRE = regexp.MustCompile(`(?i)"((?:[^\r\n"]*[/\\])?SKILL\.md)"`)
 	subagentSingleQuoteSkillRE = regexp.MustCompile(`(?i)'((?:[^\r\n']*[/\\])?SKILL\.md)'`)
@@ -193,43 +195,56 @@ func hasRawDotDotSegment(raw string) bool {
 	return false
 }
 
-func appendUniqueSkillMatches(dst []string, seen map[string]bool, matches [][]string) []string {
-	for _, m := range matches {
-		if len(dst) >= maxSubagentSkillPathChecks {
-			return dst
-		}
-		if len(m) < 2 {
-			continue
-		}
-		cand := strings.TrimSpace(m[1])
-		if cand == "" || seen[cand] {
-			continue
-		}
-		seen[cand] = true
-		dst = append(dst, cand)
-	}
-	return dst
-}
-
-func extractSubagentSkillPaths(prompt string) []string {
+func extractSubagentSkillPathsCapped(prompt string) ([]string, bool) {
 	if prompt == "" || indexFoldASCII(prompt, ".md") < 0 {
-		return nil
+		return nil, false
 	}
 	seen := make(map[string]bool)
 	out := make([]string, 0, 4)
-	for _, re := range []*regexp.Regexp{
-		subagentBacktickSkillRE,
-		subagentDoubleQuoteSkillRE,
-		subagentSingleQuoteSkillRE,
-		subagentParenSkillRE,
-		subagentSkillPathRE,
+	scanRE := func(firstRE, nextRE *regexp.Regexp) bool {
+		off := 0
+		for off < len(prompt) {
+			re := nextRE
+			if off == 0 {
+				re = firstRE
+			}
+			loc := re.FindStringSubmatchIndex(prompt[off:])
+			if len(loc) < 4 || loc[2] < 0 || loc[3] < 0 {
+				return false
+			}
+			cand := strings.TrimSpace(prompt[off+loc[2] : off+loc[3]])
+			if cand != "" && !seen[cand] {
+				if len(out) >= maxSubagentSkillPathChecks {
+					return true
+				}
+				seen[cand] = true
+				out = append(out, cand)
+			}
+			advance := loc[1]
+			if advance <= 0 {
+				advance = 1
+			}
+			off += advance
+		}
+		return false
+	}
+	for _, pair := range [5][2]*regexp.Regexp{
+		{subagentBacktickSkillRE, subagentBacktickSkillRE},
+		{subagentDoubleQuoteSkillRE, subagentDoubleQuoteSkillRE},
+		{subagentSingleQuoteSkillRE, subagentSingleQuoteSkillRE},
+		{subagentParenSkillRE, subagentParenSkillRE},
+		{subagentSkillPathRE, subagentSkillPathAfterRE},
 	} {
-		out = appendUniqueSkillMatches(out, seen, re.FindAllStringSubmatch(prompt, maxSubagentSkillPathChecks))
-		if len(out) >= maxSubagentSkillPathChecks {
-			break
+		if scanRE(pair[0], pair[1]) {
+			return out, true
 		}
 	}
-	return out
+	return out, false
+}
+
+func extractSubagentSkillPaths(prompt string) []string {
+	paths, _ := extractSubagentSkillPathsCapped(prompt)
+	return paths
 }
 
 func expandSkillTildePath(raw, homeDir string) (string, bool) {
@@ -497,7 +512,7 @@ func loadedSkillClauseEnd(after string) int {
 	return end
 }
 
-func extractLoadedSkillDomainsFromText(text string, resolveOne func(string) (string, bool), dst map[string]bool) {
+func extractLoadedSkillDomainsFromText(text string, resolveOne func(string) (string, bool), dst map[string]bool) (capExceeded bool) {
 	const needle = "loaded skill:"
 	for start := 0; start < len(text); {
 		end := len(text)
@@ -525,7 +540,11 @@ func extractLoadedSkillDomainsFromText(text string, resolveOne func(string) (str
 			clause := after[:clauseLen]
 
 			foundAfter := false
-			for _, cand := range extractSubagentSkillPaths(clause) {
+			clausePaths, truncated := extractSubagentSkillPathsCapped(clause)
+			if truncated {
+				capExceeded = true
+			}
+			for _, cand := range clausePaths {
 				if dom, ok := resolveOne(cand); ok {
 					dst[dom] = true
 					foundAfter = true
@@ -536,7 +555,11 @@ func extractLoadedSkillDomainsFromText(text string, resolveOne func(string) (str
 					if prefixDoms == nil {
 						prefixDoms = make(map[string]bool, 2)
 					}
-					for _, cand := range extractSubagentSkillPaths(line[prefixScanned:idx]) {
+					prefixPaths, prefixTruncated := extractSubagentSkillPathsCapped(line[prefixScanned:idx])
+					if prefixTruncated {
+						capExceeded = true
+					}
+					for _, cand := range prefixPaths {
 						if dom, ok := resolveOne(cand); ok {
 							prefixDoms[dom] = true
 							if len(prefixDoms) > 1 {
@@ -555,6 +578,7 @@ func extractLoadedSkillDomainsFromText(text string, resolveOne func(string) (str
 			pos = idx + clauseLen
 		}
 	}
+	return capExceeded
 }
 
 func resolveSubagentBoundDomains(
@@ -562,9 +586,9 @@ func resolveSubagentBoundDomains(
 	resolvedRoot string,
 	cfg *config.Config,
 	opts GuardOptions,
-) (loadedDomains []string, boundDomain string) {
+) (loadedDomains []string, boundDomain string, skillCapExceeded bool) {
 	if len(prompts) == 0 {
-		return nil, ""
+		return nil, "", false
 	}
 	var rootHandle *os.Root
 	if resolvedRoot != "" {
@@ -576,16 +600,25 @@ func resolveSubagentBoundDomains(
 
 	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
 	domainCache := make(map[string]string, 8)
-	resolvedCount := 0
+	loadedChecks := 0
+	passiveChecks := 0
 
-	resolveOne := func(raw string) (string, bool) {
+	resolveWithBudget := func(raw string, fromLoadedClause bool) (string, bool) {
 		if dom, cached := domainCache[raw]; cached {
 			return dom, dom != ""
 		}
-		if resolvedCount >= maxSubagentSkillPathChecks {
-			return "", false
+		if fromLoadedClause {
+			if loadedChecks >= maxSubagentSkillPathChecks {
+				skillCapExceeded = true
+				return "", false
+			}
+			loadedChecks++
+		} else {
+			if passiveChecks >= maxSubagentSkillPathChecks {
+				return "", false
+			}
+			passiveChecks++
 		}
-		resolvedCount++
 		data, repoRel, parentBase, ok := readRegularNonSymlinkSkill(
 			rootHandle, raw, resolvedRoot, opts, maxSubagentSkillFrontmatterReadBytes,
 		)
@@ -596,6 +629,12 @@ func resolveSubagentBoundDomains(
 		dom := resolveSkillDomainFromData(data, repoRel, parentBase, cfg, caseInsensitive, opts.Platform)
 		domainCache[raw] = dom
 		return dom, dom != ""
+	}
+	resolveLoaded := func(raw string) (string, bool) {
+		return resolveWithBudget(raw, true)
+	}
+	resolvePassive := func(raw string) (string, bool) {
+		return resolveWithBudget(raw, false)
 	}
 
 	loadedSet := make(map[string]bool)
@@ -616,7 +655,9 @@ func resolveSubagentBoundDomains(
 		hasNonAuthorPrompt = true
 
 		promptLoaded := make(map[string]bool)
-		extractLoadedSkillDomainsFromText(text, resolveOne, promptLoaded)
+		if extractLoadedSkillDomainsFromText(text, resolveLoaded, promptLoaded) {
+			skillCapExceeded = true
+		}
 		if len(promptLoaded) > 0 {
 			for dom := range promptLoaded {
 				loadedSet[dom] = true
@@ -624,7 +665,7 @@ func resolveSubagentBoundDomains(
 		} else {
 			promptAll := make(map[string]bool, 2)
 			for _, cand := range extractSubagentSkillPaths(text) {
-				if dom, ok := resolveOne(cand); ok {
+				if dom, ok := resolvePassive(cand); ok {
 					promptAll[dom] = true
 					if len(promptAll) > 1 {
 						break
@@ -648,7 +689,9 @@ func resolveSubagentBoundDomains(
 				text = text[:remainingBytes]
 			}
 			remainingBytes -= len(text)
-			extractLoadedSkillDomainsFromText(text, resolveOne, loadedSet)
+			if extractLoadedSkillDomainsFromText(text, resolveLoaded, loadedSet) {
+				skillCapExceeded = true
+			}
 		}
 	}
 
@@ -659,11 +702,11 @@ func resolveSubagentBoundDomains(
 		}
 		slices.Sort(loadedDomains)
 		if len(loadedDomains) == 1 {
-			return loadedDomains, loadedDomains[0]
+			return loadedDomains, loadedDomains[0], skillCapExceeded
 		}
-		return loadedDomains, ""
+		return loadedDomains, "", skillCapExceeded
 	}
-	return nil, ""
+	return nil, "", skillCapExceeded
 }
 
 func splitSubagentCommandSegments(text string) []string {
@@ -1724,10 +1767,59 @@ func cleanPromptPathToken(raw string) string {
 	return strings.TrimSpace(s)
 }
 
+func resolveAbsToRepoRelCached(
+	normCand string,
+	isDir bool,
+	resolvedRoot, platform string,
+	absLookups *int,
+	dirCache map[string]string,
+) (string, bool) {
+	if !canEvalHostSymlinksForPlatform(platform) || !filepath.IsAbs(normCand) {
+		return "", false
+	}
+	cleanCand := filepath.Clean(normCand)
+	dirKey := cleanCand
+	baseName := ""
+	if !isDir {
+		dirKey = filepath.Dir(cleanCand)
+		baseName = filepath.Base(cleanCand)
+	}
+
+	resolvedDir, cached := "", false
+	if dirCache != nil {
+		resolvedDir, cached = dirCache[dirKey]
+	}
+	if !cached {
+		if *absLookups >= maxSubagentAbsCanonicalizeLookups {
+			return "", false
+		}
+		*absLookups++
+		if lexRel, lexOK := lexicalRelWithinResolvedRoot(resolvedRoot, dirKey, platform); lexOK {
+			if lexRel == "" {
+				resolvedDir = resolvedRoot
+			} else {
+				resolvedDir = filepath.Join(resolvedRoot, filepath.FromSlash(lexRel))
+			}
+		} else {
+			resolvedDir = canonicalizeStoreDirForMatch(dirKey)
+		}
+		if dirCache != nil {
+			dirCache[dirKey] = resolvedDir
+		}
+	}
+
+	rebased := resolvedDir
+	if !isDir {
+		rebased = filepath.Join(resolvedDir, baseName)
+	}
+	return containmentRelativePath(resolvedRoot, rebased, platform)
+}
+
 func normalizeSubagentCandidatePath(
 	raw, resolvedRoot, effectiveCwd string,
 	opts GuardOptions,
 	absLookups *int,
+	dirCache map[string]string,
 ) (rel string, isDir bool, ok bool) {
 	cand := cleanPromptPathToken(raw)
 	if cand == "" || strings.HasPrefix(cand, "-") || strings.ContainsAny(cand, "*?\x00") {
@@ -1754,16 +1846,8 @@ func normalizeSubagentCandidatePath(
 			normCand = built
 		}
 		relPath, inside := containmentRelativePath(resolvedRoot, normCand, opts.Platform)
-		if !inside && canEvalHostSymlinksForPlatform(opts.Platform) && *absLookups < maxSubagentAbsCanonicalizeLookups {
-			*absLookups++
-			if lexRel, lexOK := lexicalRelWithinResolvedRoot(resolvedRoot, normCand, opts.Platform); lexOK {
-				relPath, inside = lexRel, true
-			} else {
-				canonical := canonicalizeStoreDirForMatch(normCand)
-				if canonical != normCand {
-					relPath, inside = containmentRelativePath(resolvedRoot, canonical, opts.Platform)
-				}
-			}
+		if !inside {
+			relPath, inside = resolveAbsToRepoRelCached(normCand, isDir, resolvedRoot, opts.Platform, absLookups, dirCache)
 		}
 		if !inside || relPath == "" {
 			return "", false, false
@@ -1808,9 +1892,8 @@ func normalizeSubagentCandidatePath(
 				if joined != "" {
 					lexRel, lexOK = containmentRelativePath(resolvedRoot, joined, opts.Platform)
 				}
-				if !lexOK && *absLookups < maxSubagentAbsCanonicalizeLookups {
-					*absLookups++
-					lexRel, lexOK = lexicalPreToolUseRelPath(resolvedRoot, effectiveCwd, cand, resolveFirstTildeHome(opts), opts.Platform)
+				if !lexOK && joined != "" {
+					lexRel, lexOK = resolveAbsToRepoRelCached(joined, isDir, resolvedRoot, opts.Platform, absLookups, dirCache)
 				}
 			}
 			if !lexOK || lexRel == "" {
@@ -1838,14 +1921,34 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd s
 		return nil
 	}
 	matcher := gitutil.CompileBlockedStagedGlobs(patterns)
+	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
 	seenRaw := make(map[string]bool)
 	seenNorm := make(map[string]bool)
 	seenMatched := make(map[string]bool)
-	var matched []subagentPathCandidate
+	dirCache := make(map[string]string, 16)
+	var hits []string
 	absLookups := 0
+	inspections := 0
+	inspectionCapExceeded := false
+	scanByteCapExceeded := false
+
+	var (
+		rootHandle     *os.Root
+		rootOpened     bool
+		rootOpenFailed bool
+	)
+	defer func() {
+		if rootHandle != nil {
+			_ = rootHandle.Close()
+		}
+	}()
+
+	stopped := func() bool {
+		return len(hits) >= maxSubagentBlockedNewCandidates || inspectionCapExceeded || rootOpenFailed
+	}
 
 	consider := func(raw string) bool {
-		if len(matched) >= maxSubagentBlockedNewCandidates {
+		if stopped() {
 			return false
 		}
 		if raw == "" || !strings.ContainsAny(raw, `/\.:`) {
@@ -1857,7 +1960,7 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd s
 		if len(seenRaw) < maxSubagentSeenTokens {
 			seenRaw[raw] = true
 		}
-		rel, isDir, ok := normalizeSubagentCandidatePath(raw, resolvedRoot, effectiveCwd, opts, &absLookups)
+		rel, isDir, ok := normalizeSubagentCandidatePath(raw, resolvedRoot, effectiveCwd, opts, &absLookups, dirCache)
 		if !ok {
 			return true
 		}
@@ -1867,22 +1970,52 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd s
 			display = rel + "/"
 			probe = rel + "/" + subagentBlockedNewDirProbeFile
 		}
-		if seenNorm[display] {
+		normKey := display
+		if caseInsensitive {
+			normKey = strings.ToLower(display)
+		}
+		if seenNorm[normKey] || seenMatched[normKey] {
 			return true
 		}
 		if len(seenNorm) < maxSubagentSeenTokens {
-			seenNorm[display] = true
+			seenNorm[normKey] = true
 		}
-		if seenMatched[display] || !matcher.Match(probe) {
+		if !matcher.Match(probe) {
 			return true
 		}
-		seenMatched[display] = true
-		matched = append(matched, subagentPathCandidate{
-			rel:     rel,
-			display: display,
-			isDir:   isDir,
-		})
-		return len(matched) < maxSubagentBlockedNewCandidates
+		if inspections >= maxSubagentBlockedNewInspections {
+			inspectionCapExceeded = true
+			return false
+		}
+		seenMatched[normKey] = true
+		inspections++
+
+		if !rootOpened {
+			rootOpened = true
+			rh, err := fsutil.OpenVerifiedDirRoot(resolvedRoot)
+			if err != nil {
+				rootOpenFailed = true
+			} else {
+				rootHandle = rh
+			}
+		}
+		if rootOpenFailed {
+			hits = append(hits, display)
+			return false
+		}
+
+		res, inspectErr := fsutil.InspectRelPathInOpenRoot(rootHandle, rel)
+		if inspectErr != nil {
+			hits = append(hits, display)
+			return !stopped()
+		}
+		if res.Exists {
+			_ = res.Close()
+		}
+		if !res.Exists || res.IsSymlinkOrJunction || (isDir && !res.IsDir) {
+			hits = append(hits, display)
+		}
+		return !stopped()
 	}
 
 	remainingBytes := maxSubagentPromptScanBytes
@@ -1896,12 +2029,19 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd s
 		{'(', subagentParenTokenRE},
 	}
 	for _, prompt := range prompts {
-		if remainingBytes <= 0 || len(matched) >= maxSubagentBlockedNewCandidates {
+		if stopped() {
+			break
+		}
+		if remainingBytes <= 0 {
+			if prompt != "" {
+				scanByteCapExceeded = true
+			}
 			break
 		}
 		text := prompt
 		if len(text) > remainingBytes {
 			text = text[:remainingBytes]
+			scanByteCapExceeded = true
 		}
 		remainingBytes -= len(text)
 
@@ -1909,7 +2049,7 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd s
 			if strings.IndexByte(text, ds.delim) < 0 {
 				continue
 			}
-			for _, m := range ds.re.FindAllStringSubmatch(text, maxSubagentBlockedNewCandidates*4) {
+			for _, m := range ds.re.FindAllStringSubmatch(text, -1) {
 				if len(m) < 2 || len(m[1]) > maxSubagentDelimTokenBytes {
 					continue
 				}
@@ -1917,11 +2057,11 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd s
 					break
 				}
 			}
-			if len(matched) >= maxSubagentBlockedNewCandidates {
+			if stopped() {
 				break
 			}
 		}
-		if len(matched) >= maxSubagentBlockedNewCandidates {
+		if stopped() {
 			break
 		}
 		for field := range strings.FieldsSeq(text) {
@@ -1939,7 +2079,14 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd s
 		}
 	}
 
-	return filterMissingOrUnsafeInRoot(resolvedRoot, matched)
+	if inspectionCapExceeded {
+		hits = append(hits, "<blocked_new_globs inspection budget exceeded>")
+	}
+	if scanByteCapExceeded && len(hits) == 0 {
+		hits = append(hits, "<blocked_new_globs scan byte budget exceeded>")
+	}
+	slices.Sort(hits)
+	return hits
 }
 
 func checkPreToolUseSubagentSpawn(
@@ -1957,9 +2104,41 @@ func checkPreToolUseSubagentSpawn(
 	prompts := extractAllStringFields(input.ToolInput, subagentPromptKeys)
 	taskTexts := extractSubagentTaskStrings(input.ToolInput)
 
+	enforced, repoDomains := isSubagentBindingEnforced(resolvedRoot, cfg, nonGitGlobal)
+	blockedNewActive := cfg.Mode == config.ModeProject && !nonGitGlobal && resolvedRoot != "" && len(cfg.Bar.BlockedNewGlobs) > 0
+
+	if enforced || blockedNewActive {
+		totalScanBytes := 0
+		for _, p := range prompts {
+			totalScanBytes += len(p)
+		}
+		for _, t := range taskTexts {
+			totalScanBytes += len(t)
+		}
+		if totalScanBytes > maxSubagentPromptScanBytes {
+			rule := "subagent_domain_mismatch"
+			action := sweepreceipt.AllowActionAll
+			if !enforced {
+				rule = "blocked_new_globs"
+				action = sweepreceipt.AllowActionProtectedFile
+			}
+			required := []requiredAllowOnce{{
+				action: action,
+				rule:   rule,
+				reason: fmt.Sprintf(
+					"subagent spawn blocked: combined prompt and task payload (%d bytes) exceeds the %d-byte (1 MiB) subagent scan limit; shorten the subagent prompt/tasks or grant a single-use '--action %s' exception via 'stewardkit hooks allow-once --action %s --reason \"...\"'",
+					totalScanBytes,
+					maxSubagentPromptScanBytes,
+					action,
+					action,
+				),
+			}}
+			return resolveRequiredAllowOnce(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, required, "grant")
+		}
+	}
+
 	var required []requiredAllowOnce
 
-	enforced, repoDomains := isSubagentBindingEnforced(resolvedRoot, cfg, nonGitGlobal)
 	if enforced {
 		allValid := len(prompts) > 0
 		failHasSkillRef, failHasExisting, failHasCitation := false, false, false
@@ -1984,7 +2163,7 @@ func checkPreToolUseSubagentSpawn(
 				reason: formatUnboundSubagentReason(subagentType, failHasSkillRef, failHasExisting, failHasCitation, repoDomains),
 			})
 		} else {
-			loadedDomains, boundDomain := resolveSubagentBoundDomains(prompts, taskTexts, resolvedRoot, cfg, opts)
+			loadedDomains, boundDomain, skillCapExceeded := resolveSubagentBoundDomains(prompts, taskTexts, resolvedRoot, cfg, opts)
 			if len(loadedDomains) >= 2 {
 				required = append(required, requiredAllowOnce{
 					action: sweepreceipt.AllowActionAll,
@@ -1992,6 +2171,15 @@ func checkPreToolUseSubagentSpawn(
 					reason: fmt.Sprintf(
 						"subagent domain bundling blocked: prompt binds multiple specialist domains (%s) on 'Loaded skill:' lines; bind exactly one specialist domain per subagent spawn and delegate other domains separately",
 						strings.Join(prescreens.RedactStringSlice(loadedDomains), ", "),
+					),
+				})
+			} else if skillCapExceeded {
+				required = append(required, requiredAllowOnce{
+					action: sweepreceipt.AllowActionAll,
+					rule:   "subagent_domain_mismatch",
+					reason: fmt.Sprintf(
+						"subagent specialist domain check limit exceeded: 'Loaded skill:' lines referenced more than %d unique SKILL.md paths; bind exactly one specialist domain per subagent spawn",
+						maxSubagentSkillPathChecks,
 					),
 				})
 			} else if boundDomain == "git-workflow" {
@@ -2011,7 +2199,7 @@ func checkPreToolUseSubagentSpawn(
 		}
 	}
 
-	if cfg.Mode == config.ModeProject && !nonGitGlobal && resolvedRoot != "" && len(cfg.Bar.BlockedNewGlobs) > 0 {
+	if blockedNewActive {
 		scanTexts := append(slices.Clone(prompts), taskTexts...)
 		if blockedHits := matchSubagentBlockedNewPaths(scanTexts, resolvedRoot, effectiveCwd, cfg.Bar.BlockedNewGlobs, opts); len(blockedHits) > 0 {
 			required = append(required, requiredAllowOnce{

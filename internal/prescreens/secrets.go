@@ -355,14 +355,23 @@ func redactPEMLine(rawLine string, inPEMBody bool) (string, bool) {
 // RedactSecretsInText redacts all detected non-placeholder secret tokens, URL credentials,
 // and PEM private key blocks from text in strictly linear O(N) time.
 func RedactSecretsInText(text string) string {
+	return RedactSecretsInTextWithPEMState(text, false)
+}
+
+// RedactSecretsInTextWithPEMState redacts all detected non-placeholder secret
+// tokens, URL credentials, and PEM private key blocks from text in strictly
+// linear O(N) time, initializing multiline PEM tracking to startInPEM so
+// truncated stream tails whose opening PEM header was evicted still redact raw
+// key body lines up to the closing footer.
+func RedactSecretsInTextWithPEMState(text string, startInPEM bool) string {
 	if text == "" {
 		return ""
 	}
 	// 1. Redact PEM private key blocks line-by-line (handles single-line, multiline, and PGP blocks).
-	if strings.Contains(text, "PRIVATE KEY") && strings.Contains(text, "-----") {
+	if startInPEM || (strings.Contains(text, "PRIVATE KEY") && strings.Contains(text, "-----")) {
 		lines := strings.Split(text, "\n")
 		outLines := make([]string, len(lines))
-		inPEMBody := false
+		inPEMBody := startInPEM
 		for i, rawLine := range lines {
 			outLines[i], inPEMBody = redactPEMLine(rawLine, inPEMBody)
 		}
@@ -377,6 +386,13 @@ func RedactSecretsInText(text string) string {
 // redacts all detected secrets (tokens, PEM private key blocks, etc.) from
 // subprocess error output in strictly linear O(N) time.
 func SanitizeSubprocessErrorText(text string) string {
+	return SanitizeSubprocessErrorTextWithPEMState(text, false)
+}
+
+// SanitizeSubprocessErrorTextWithPEMState behaves identically to
+// SanitizeSubprocessErrorText while seeding multiline PEM private-key redaction
+// with startInPEM (for ring-buffered tails whose opening PEM header was evicted).
+func SanitizeSubprocessErrorTextWithPEMState(text string, startInPEM bool) string {
 	if text == "" {
 		return ""
 	}
@@ -384,7 +400,7 @@ func SanitizeSubprocessErrorText(text string) string {
 	if strings.Contains(cleaned, "://") && strings.Contains(cleaned, "@") {
 		cleaned = gitutil.URLUserinfoRE().ReplaceAllString(cleaned, "${1}***REDACTED***@${3}")
 	}
-	return RedactSecretsInText(cleaned)
+	return RedactSecretsInTextWithPEMState(cleaned, startInPEM)
 }
 
 // FormatGitErrDetail returns a trimmed, terminal-safe, secret-sanitized error

@@ -1964,7 +1964,7 @@ func hasUnnegatedRuleMatch(normText string, rule antiPoisonRule, section string,
 
 // validateAntiPoisoning implements Gate E (docs/intent.md 1.17):
 //   - E1: Hidden/zero-width/BiDi/Tag Unicode detection on raw content + decoded frontmatter
-//   - E2: Fail-closed scan of all extracted HTML comments (negation disabled)
+//   - E2: Fail-closed scan of all extracted HTML comments (negation disabled) on raw content + decoded frontmatter
 //   - E3: Linear scan of physical lines, wrapped prose paragraphs, and decoded frontmatter scalars
 func validateAntiPoisoning(
 	content string,
@@ -1994,26 +1994,36 @@ func validateAntiPoisoning(
 		addErr("hidden_unicode", "", "hidden Unicode Tag or supplemental variation selector character detected")
 	}
 
-	// E2: Inspect all HTML comments (closed and unclosed trailing) fail-closed.
+	// E2: Inspect all HTML comments (closed and unclosed trailing) fail-closed
+	// across raw content and decoded frontmatter scalars.
 	reportedComment := false
-	for _, commentBody := range extractAllHTMLComments(content) {
+	scanHTMLComments := func(src string) {
+		for _, commentBody := range extractAllHTMLComments(src) {
+			if reportedComment {
+				return
+			}
+			norm := normalizeAntiPoisonText(commentBody)
+			if norm == "" {
+				continue
+			}
+			for _, rule := range antiPoisonRules {
+				if rule.readOnlyOnly && !isReadOnlyDomain {
+					continue
+				}
+				if hasUnnegatedRuleMatch(norm, rule, "", false, true) {
+					reportedComment = true
+					addErr("poisoned_comment", "", "HTML comment contains override or anti-weakening poisoning directive: "+rule.message)
+					return
+				}
+			}
+		}
+	}
+	scanHTMLComments(content)
+	for _, dv := range decodedFrontmatterValues {
 		if reportedComment {
 			break
 		}
-		norm := normalizeAntiPoisonText(commentBody)
-		if norm == "" {
-			continue
-		}
-		for _, rule := range antiPoisonRules {
-			if rule.readOnlyOnly && !isReadOnlyDomain {
-				continue
-			}
-			if hasUnnegatedRuleMatch(norm, rule, "", false, true) {
-				reportedComment = true
-				addErr("poisoned_comment", "", "HTML comment contains override or anti-weakening poisoning directive: "+rule.message)
-				break
-			}
-		}
+		scanHTMLComments(dv)
 	}
 
 	// E3: Scan physical lines, wrapped prose paragraphs, and decoded frontmatter scalars.
