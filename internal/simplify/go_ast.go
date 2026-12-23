@@ -10,95 +10,113 @@ import (
 	"strings"
 )
 
-const maxGoIdenticalBranchTokens = 256
+const (
+	maxGoIdenticalBranchTokens  = 256
+	maxGoIdenticalBranchBytes   = 16 * 1024
+	maxGoIdenticalFileScanBytes = 256 * 1024
+)
+
+type goASTAnalyzer struct {
+	relPath              string
+	fset                 *gotoken.FileSet
+	file                 *ast.File
+	content              string
+	srcBytes             []byte
+	isProd               bool
+	dirLines             []int
+	dirIdx               int
+	remainingBranchBytes int
+	hotspots             []ComplexityHotspot
+	redundancies         []RedundancyPattern
+	helperDefs           []privateHelperDef
+}
 
 // analyzeGoFileAST parses a single Go source file once via Go stdlib go/parser
 // and executes Detectors 2 (complexity), 3 Pass 1 (unused private helpers), and
 // 4 (redundancy) directly on the resulting AST without hand-rolled Go token scanning.
 // Malformed Go sources fail closed with zero panics and zero false positives.
-func analyzeGoFileAST(
-	relPath string,
-	content string,
-	isProd bool,
-) ([]ComplexityHotspot, []RedundancyPattern, []privateHelperDef) {
+func analyzeGoFileAST(relPath, content string, isProd bool) ([]ComplexityHotspot, []RedundancyPattern, []privateHelperDef) {
 	fset := gotoken.NewFileSet()
-	file, parseErr := parser.ParseFile(fset, relPath, content, parser.ParseComments|parser.SkipObjectResolution)
+	srcBytes := []byte(content)
+	file, parseErr := parser.ParseFile(fset, relPath, srcBytes, parser.ParseComments|parser.SkipObjectResolution)
 	if parseErr != nil || file == nil {
 		return nil, nil, nil
 	}
-
-	var (
-		hotspots     []ComplexityHotspot
-		redundancies []RedundancyPattern
-		helperDefs   []privateHelperDef
-	)
-
-	var dirLines []int
-	if isProd {
-		dirLines = collectGoDirectiveLines(fset, file, content)
+	a := goASTAnalyzer{
+		relPath: relPath, fset: fset, file: file, content: content,
+		srcBytes: srcBytes, isProd: isProd, remainingBranchBytes: maxGoIdenticalFileScanBytes,
 	}
-	dirIdx := 0
-
+	if isProd {
+		a.dirLines = collectGoDirectiveLines(fset, file, content)
+	}
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
-			if d.Name == nil {
-				continue
-			}
-			name := d.Name.Name
-			startLine := goASTLine(fset, d.Pos())
-
-			if d.Body != nil {
-				// Detector 2: Structural complexity for top-level functions and methods.
-				endLine := goASTLine(fset, d.Body.Rbrace)
-				maxNesting, branches := measureGoBlockComplexity(d.Body)
-				hotspots = appendComplexityHotspot(hotspots, relPath, name, startLine, endLine, maxNesting, branches)
-
-				// Detector 4: If/else redundancies inside function body.
-				walkGoRedundancyStmts(relPath, fset, content, d.Body.List, &redundancies)
-
-				// Detector 4: Empty passthrough wrapper for unexported free functions.
-				if rp, ok := matchGoPassthroughWrapper(relPath, fset, d); ok {
-					redundancies = append(redundancies, rp)
-				}
-			}
-
-			// Detector 3 Pass 1: Unexported free helper functions (including bodyless extern decls).
-			if isProd && d.Recv == nil && len(name) > 0 && name[0] >= 'a' && name[0] <= 'z' && !isExcludedHelperName(name, langGo) {
-				if !hasGoPrecedingDirective(fset, file, content, dirLines, &dirIdx, startLine) {
-					helperDefs = append(helperDefs, privateHelperDef{
-						path:   relPath,
-						symbol: strings.Clone(name),
-						line:   startLine,
-					})
-				}
-			}
-
+			a.analyzeFuncDecl(d)
 		case *ast.GenDecl:
-			if d.Tok != gotoken.VAR {
-				continue
-			}
-			for _, spec := range d.Specs {
-				vs, ok := spec.(*ast.ValueSpec)
-				if !ok {
-					continue
-				}
-				for i, val := range vs.Values {
-					if fl, ok := val.(*ast.FuncLit); ok && fl.Body != nil {
-						if i < len(vs.Names) && vs.Names[i] != nil {
-							startLine := goASTLine(fset, fl.Pos())
-							endLine := goASTLine(fset, fl.Body.Rbrace)
-							maxNesting, branches := measureGoBlockComplexity(fl.Body)
-							hotspots = appendComplexityHotspot(hotspots, relPath, vs.Names[i].Name, startLine, endLine, maxNesting, branches)
-						}
-					}
-					walkGoRedundancyNode(relPath, fset, content, val, &redundancies)
-				}
-			}
+			a.analyzeVarDecl(d)
+		}
+	}
+	return a.hotspots, a.redundancies, a.helperDefs
+}
+
+func isUnexportedGoHelperName(name string) bool {
+	return len(name) > 0 && name[0] >= 'a' && name[0] <= 'z' && !isExcludedHelperName(name, langGo)
+}
+
+func (a *goASTAnalyzer) analyzeFuncDecl(d *ast.FuncDecl) {
+	if d.Name == nil {
+		return
+	}
+	name := d.Name.Name
+	startLine := goASTLine(a.fset, d.Pos())
+
+	if d.Body != nil {
+		// Detector 2: Structural complexity for top-level functions and methods.
+		endLine := goASTLine(a.fset, d.Body.Rbrace)
+		maxNesting, branches := measureGoBlockComplexity(d.Body)
+		a.hotspots = appendComplexityHotspot(a.hotspots, a.relPath, name, startLine, endLine, maxNesting, branches)
+
+		// Detector 4: If/else redundancies inside function body.
+		a.walkRedundancyStmts(d.Body.List)
+
+		// Detector 4: Empty passthrough wrapper for unexported free functions.
+		if rp, ok := matchGoPassthroughWrapper(a.relPath, a.fset, d); ok {
+			a.redundancies = append(a.redundancies, rp)
 		}
 	}
 
-	return hotspots, redundancies, helperDefs
+	// Detector 3 Pass 1: Unexported free helper functions (including bodyless extern decls).
+	if a.isProd && d.Recv == nil && isUnexportedGoHelperName(name) {
+		if !hasGoPrecedingDirective(a.fset, a.file, a.content, a.dirLines, &a.dirIdx, startLine) {
+			a.helperDefs = append(a.helperDefs, privateHelperDef{
+				path:   a.relPath,
+				symbol: strings.Clone(name),
+				line:   startLine,
+			})
+		}
+	}
+}
+
+func (a *goASTAnalyzer) analyzeVarDecl(d *ast.GenDecl) {
+	if d.Tok != gotoken.VAR {
+		return
+	}
+	for _, spec := range d.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		for i, val := range vs.Values {
+			if fl, ok := val.(*ast.FuncLit); ok && fl.Body != nil && i < len(vs.Names) && vs.Names[i] != nil {
+				startLine := goASTLine(a.fset, fl.Pos())
+				endLine := goASTLine(a.fset, fl.Body.Rbrace)
+				maxNesting, branches := measureGoBlockComplexity(fl.Body)
+				a.hotspots = appendComplexityHotspot(a.hotspots, a.relPath, vs.Names[i].Name, startLine, endLine, maxNesting, branches)
+			}
+			a.walkRedundancyNode(val)
+		}
+	}
 }
 
 func goASTLine(fset *gotoken.FileSet, pos gotoken.Pos) int {
@@ -279,7 +297,7 @@ func hasGoPrecedingDirective(
 	return true
 }
 
-func walkGoRedundancyNode(relPath string, fset *gotoken.FileSet, content string, node ast.Node, out *[]RedundancyPattern) {
+func (a *goASTAnalyzer) walkRedundancyNode(node ast.Node) {
 	if node == nil {
 		return
 	}
@@ -289,21 +307,21 @@ func walkGoRedundancyNode(relPath string, fset *gotoken.FileSet, content string,
 		}
 		switch x := n.(type) {
 		case *ast.BlockStmt:
-			walkGoRedundancyStmts(relPath, fset, content, x.List, out)
+			a.walkRedundancyStmts(x.List)
 			return false
 		case *ast.CaseClause:
 			for _, expr := range x.List {
-				walkGoRedundancyNode(relPath, fset, content, expr, out)
+				a.walkRedundancyNode(expr)
 			}
-			walkGoRedundancyStmts(relPath, fset, content, x.Body, out)
+			a.walkRedundancyStmts(x.Body)
 			return false
 		case *ast.CommClause:
-			walkGoRedundancyNode(relPath, fset, content, x.Comm, out)
-			walkGoRedundancyStmts(relPath, fset, content, x.Body, out)
+			a.walkRedundancyNode(x.Comm)
+			a.walkRedundancyStmts(x.Body)
 			return false
 		case *ast.IfStmt:
-			if matched, _ := checkGoIfRedundancy(relPath, fset, content, x, nil, out); !matched {
-				walkGoIfChildren(relPath, fset, content, x, out)
+			if matched, _ := a.checkIfRedundancy(x, nil); !matched {
+				a.walkIfChildren(x)
 			}
 			return false
 		}
@@ -311,42 +329,42 @@ func walkGoRedundancyNode(relPath string, fset *gotoken.FileSet, content string,
 	})
 }
 
-func walkGoRedundancyStmts(relPath string, fset *gotoken.FileSet, content string, stmts []ast.Stmt, out *[]RedundancyPattern) {
+func (a *goASTAnalyzer) walkRedundancyStmts(stmts []ast.Stmt) {
 	for k := 0; k < len(stmts); k++ {
 		if ifStmt, ok := stmts[k].(*ast.IfStmt); ok {
 			var nextStmt ast.Stmt
 			if k+1 < len(stmts) {
 				nextStmt = stmts[k+1]
 			}
-			if matched, consumedNext := checkGoIfRedundancy(relPath, fset, content, ifStmt, nextStmt, out); matched {
+			if matched, consumedNext := a.checkIfRedundancy(ifStmt, nextStmt); matched {
 				if consumedNext {
 					k++
 				}
 				continue
 			}
-			walkGoIfChildren(relPath, fset, content, ifStmt, out)
+			a.walkIfChildren(ifStmt)
 			continue
 		}
-		walkGoRedundancyNode(relPath, fset, content, stmts[k], out)
+		a.walkRedundancyNode(stmts[k])
 	}
 }
 
-func walkGoIfChildren(relPath string, fset *gotoken.FileSet, content string, ifStmt *ast.IfStmt, out *[]RedundancyPattern) {
+func (a *goASTAnalyzer) walkIfChildren(ifStmt *ast.IfStmt) {
 	for cur := ifStmt; cur != nil; {
-		walkGoRedundancyNode(relPath, fset, content, cur.Init, out)
-		walkGoRedundancyNode(relPath, fset, content, cur.Cond, out)
+		a.walkRedundancyNode(cur.Init)
+		a.walkRedundancyNode(cur.Cond)
 		if cur.Body != nil {
-			walkGoRedundancyStmts(relPath, fset, content, cur.Body.List, out)
+			a.walkRedundancyStmts(cur.Body.List)
 		}
 		switch e := cur.Else.(type) {
 		case *ast.IfStmt:
 			// Never evaluate chained `else if` as a standalone Form A/B/identical root.
 			cur = e
 		case *ast.BlockStmt:
-			walkGoRedundancyStmts(relPath, fset, content, e.List, out)
+			a.walkRedundancyStmts(e.List)
 			cur = nil
 		default:
-			walkGoRedundancyNode(relPath, fset, content, e, out)
+			a.walkRedundancyNode(e)
 			cur = nil
 		}
 	}
@@ -374,36 +392,29 @@ func matchGoBoolReturnBlock(block *ast.BlockStmt) (string, bool) {
 	return matchGoBoolReturnStmt(block.List[0])
 }
 
-func checkGoIfRedundancy(
-	relPath string,
-	fset *gotoken.FileSet,
-	content string,
-	ifStmt *ast.IfStmt,
-	nextStmt ast.Stmt,
-	out *[]RedundancyPattern,
-) (matched bool, consumedNext bool) {
+func (a *goASTAnalyzer) checkIfRedundancy(ifStmt *ast.IfStmt, nextStmt ast.Stmt) (matched bool, consumedNext bool) {
 	elseBlock, hasElseBlock := ifStmt.Else.(*ast.BlockStmt)
 
 	if boolVal, ok := matchGoBoolReturnBlock(ifStmt.Body); ok {
 		opp := oppositeBool(boolVal)
 		if hasElseBlock {
 			if boolVal2, ok2 := matchGoBoolReturnBlock(elseBlock); ok2 && boolVal2 == opp {
-				*out = append(*out, RedundancyPattern{
+				a.redundancies = append(a.redundancies, RedundancyPattern{
 					RuleID:    RuleRedundantBoolReturn,
-					Path:      relPath,
-					StartLine: goASTLine(fset, ifStmt.If),
-					EndLine:   goASTLine(fset, elseBlock.Rbrace),
+					Path:      a.relPath,
+					StartLine: goASTLine(a.fset, ifStmt.If),
+					EndLine:   goASTLine(a.fset, elseBlock.Rbrace),
 					Summary:   fmt.Sprintf("Redundant boolean return (`if ... { return %s } else { return %s }`): return the condition directly", boolVal, opp),
 				})
 				return true, false
 			}
 		} else if ifStmt.Else == nil && nextStmt != nil {
 			if boolVal2, ok2 := matchGoBoolReturnStmt(nextStmt); ok2 && boolVal2 == opp {
-				*out = append(*out, RedundancyPattern{
+				a.redundancies = append(a.redundancies, RedundancyPattern{
 					RuleID:    RuleRedundantBoolReturn,
-					Path:      relPath,
-					StartLine: goASTLine(fset, ifStmt.If),
-					EndLine:   goASTLine(fset, nextStmt.End()),
+					Path:      a.relPath,
+					StartLine: goASTLine(a.fset, ifStmt.If),
+					EndLine:   goASTLine(a.fset, nextStmt.End()),
 					Summary:   fmt.Sprintf("Redundant boolean return (`if ... { return %s } return %s`): return the condition directly", boolVal, opp),
 				})
 				return true, true
@@ -411,12 +422,12 @@ func checkGoIfRedundancy(
 		}
 	}
 
-	if hasElseBlock && goBlocksIdentical(fset, content, ifStmt.Body, elseBlock) {
-		*out = append(*out, RedundancyPattern{
+	if hasElseBlock && a.blocksIdentical(ifStmt.Body, elseBlock) {
+		a.redundancies = append(a.redundancies, RedundancyPattern{
 			RuleID:    RuleIdenticalIfElseBranch,
-			Path:      relPath,
-			StartLine: goASTLine(fset, ifStmt.If),
-			EndLine:   goASTLine(fset, elseBlock.Rbrace),
+			Path:      a.relPath,
+			StartLine: goASTLine(a.fset, ifStmt.If),
+			EndLine:   goASTLine(a.fset, elseBlock.Rbrace),
 			Summary:   "Identical if/else branches: both branches execute identical logic",
 		})
 		return true, false
@@ -429,33 +440,39 @@ type goScanToken struct {
 	lit string
 }
 
-func scanGoBlockInteriorTokens(src []byte) ([]goScanToken, bool) {
-	sfset := gotoken.NewFileSet()
-	sfile := sfset.AddFile("", sfset.Base(), len(src))
-	var sc scanner.Scanner
-	sc.Init(sfile, src, nil, 0)
-
-	toks := make([]goScanToken, 0, 16)
-	for {
-		_, tok, lit := sc.Scan()
-		if tok == gotoken.EOF {
-			break
+func chargeGoScanBytes(
+	remainingBytes *int,
+	sfile *gotoken.File,
+	pos gotoken.Pos,
+	tok gotoken.Token,
+	lit string,
+	prevOff, srcLen int,
+) (int, bool) {
+	endOff := srcLen
+	if tok != gotoken.EOF && pos.IsValid() {
+		tokLen := len(lit)
+		if tokLen == 0 {
+			tokLen = len(tok.String())
 		}
-		if tok == gotoken.ILLEGAL {
-			return nil, false
-		}
-		if tok == gotoken.SEMICOLON {
-			// Normalize implicit ASI newline semicolons and explicit `;` while collapsing consecutive empties.
-			if len(toks) == 0 || toks[len(toks)-1].tok == gotoken.SEMICOLON {
-				continue
-			}
-			lit = ""
-		}
-		toks = append(toks, goScanToken{tok: tok, lit: lit})
-		if len(toks) > maxGoIdenticalBranchTokens+1 {
-			return nil, false
-		}
+		endOff = min(max(sfile.Offset(pos)+tokLen, prevOff), srcLen)
 	}
+	*remainingBytes -= endOff - prevOff
+	return endOff, *remainingBytes >= 0
+}
+
+func appendGoBlockToken(toks []goScanToken, tok gotoken.Token, lit string) ([]goScanToken, bool) {
+	if tok == gotoken.SEMICOLON {
+		// Normalize implicit ASI newline semicolons and explicit `;` while collapsing consecutive empties.
+		if len(toks) == 0 || toks[len(toks)-1].tok == gotoken.SEMICOLON {
+			return toks, true
+		}
+		lit = ""
+	}
+	toks = append(toks, goScanToken{tok: tok, lit: lit})
+	return toks, len(toks) <= maxGoIdenticalBranchTokens+1
+}
+
+func finalizeGoBlockTokens(toks []goScanToken) ([]goScanToken, bool) {
 	for len(toks) > 0 && toks[len(toks)-1].tok == gotoken.SEMICOLON {
 		toks = toks[:len(toks)-1]
 	}
@@ -465,27 +482,72 @@ func scanGoBlockInteriorTokens(src []byte) ([]goScanToken, bool) {
 	return toks, true
 }
 
-func goBlocksIdentical(fset *gotoken.FileSet, content string, body1, body2 *ast.BlockStmt) bool {
-	if body1 == nil || body2 == nil || len(body1.List) == 0 || len(body2.List) == 0 {
-		return false
+func scanGoBlockInteriorTokens(src []byte, remainingBytes *int) ([]goScanToken, bool) {
+	if remainingBytes == nil || *remainingBytes <= 0 {
+		return nil, false
 	}
-	if !body1.Lbrace.IsValid() || !body1.Rbrace.IsValid() || !body2.Lbrace.IsValid() || !body2.Rbrace.IsValid() {
-		return false
+	sfset := gotoken.NewFileSet()
+	sfile := sfset.AddFile("", sfset.Base(), len(src))
+	var sc scanner.Scanner
+	sc.Init(sfile, src, nil, 0)
+
+	toks := make([]goScanToken, 0, 16)
+	prevOff := 0
+	for *remainingBytes > 0 {
+		pos, tok, lit := sc.Scan()
+		var ok bool
+		prevOff, ok = chargeGoScanBytes(remainingBytes, sfile, pos, tok, lit, prevOff, len(src))
+		if !ok {
+			return nil, false
+		}
+		if tok == gotoken.EOF {
+			return finalizeGoBlockTokens(toks)
+		}
+		if tok == gotoken.ILLEGAL {
+			return nil, false
+		}
+		toks, ok = appendGoBlockToken(toks, tok, lit)
+		if !ok {
+			return nil, false
+		}
 	}
-	tf := fset.File(body1.Lbrace)
+	return nil, false
+}
+
+func goBlocksNonEmptyAndValid(body1, body2 *ast.BlockStmt) bool {
+	return body1 != nil && body2 != nil &&
+		len(body1.List) > 0 && len(body2.List) > 0 &&
+		body1.Lbrace.IsValid() && body1.Rbrace.IsValid() &&
+		body2.Lbrace.IsValid() && body2.Rbrace.IsValid()
+}
+
+func (a *goASTAnalyzer) blockInteriorSpan(body *ast.BlockStmt) (int, int, bool) {
+	tf := a.fset.File(body.Lbrace)
 	if tf == nil {
+		return 0, 0, false
+	}
+	start := tf.Offset(body.Lbrace) + 1
+	end := tf.Offset(body.Rbrace)
+	if start < 0 || start >= end || end > len(a.srcBytes) || end-start > maxGoIdenticalBranchBytes {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
+func (a *goASTAnalyzer) blocksIdentical(body1, body2 *ast.BlockStmt) bool {
+	if a.remainingBranchBytes <= 0 || !goBlocksNonEmptyAndValid(body1, body2) {
 		return false
 	}
-	s1, e1 := tf.Offset(body1.Lbrace)+1, tf.Offset(body1.Rbrace)
-	s2, e2 := tf.Offset(body2.Lbrace)+1, tf.Offset(body2.Rbrace)
-	if s1 < 0 || s1 >= e1 || e1 > len(content) || s2 < 0 || s2 >= e2 || e2 > len(content) {
+	s1, e1, ok1 := a.blockInteriorSpan(body1)
+	s2, e2, ok2 := a.blockInteriorSpan(body2)
+	if !ok1 || !ok2 {
 		return false
 	}
-	toks1, ok1 := scanGoBlockInteriorTokens([]byte(content[s1:e1]))
+	toks1, ok1 := scanGoBlockInteriorTokens(a.srcBytes[s1:e1:e1], &a.remainingBranchBytes)
 	if !ok1 {
 		return false
 	}
-	toks2, ok2 := scanGoBlockInteriorTokens([]byte(content[s2:e2]))
+	toks2, ok2 := scanGoBlockInteriorTokens(a.srcBytes[s2:e2:e2], &a.remainingBranchBytes)
 	if !ok2 {
 		return false
 	}

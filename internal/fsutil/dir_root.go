@@ -309,6 +309,26 @@ func validateDirSegment(seg string) error {
 	return nil
 }
 
+func isRootPathEscapeErr(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "path escapes from parent")
+}
+
+func classifyChildRootErr(op, path string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if isSymlinkOpenErr(err) || isSymlinkLoopErr(err) || isRootPathEscapeErr(err) {
+		return fmt.Errorf("%w: %s %s: %w", ErrSymlinkOrJunction, op, path, err)
+	}
+	if isNotDirErr(err) {
+		return fmt.Errorf("%w: %s %s: %w", ErrNotDirectory, op, path, err)
+	}
+	return fmt.Errorf("unable to %s %s: %w", op, path, err)
+}
+
 func openVerifiedChildFromLstat(cur *os.Root, nextPath, seg string, linfo os.FileInfo) (*os.Root, string, error) {
 	if IsInfoSymlinkOrJunction(linfo) {
 		return nil, "", fmt.Errorf("%w: refusing symlink or junction directory: %s", ErrSymlinkOrJunction, nextPath)
@@ -318,15 +338,12 @@ func openVerifiedChildFromLstat(cur *os.Root, nextPath, seg string, linfo os.Fil
 	}
 	next, oerr := cur.OpenRoot(seg)
 	if oerr != nil {
-		if errors.Is(oerr, os.ErrNotExist) {
-			return nil, "", oerr
-		}
-		return nil, "", fmt.Errorf("unable to open directory %s: %w", nextPath, oerr)
+		return nil, "", classifyChildRootErr("open directory", nextPath, oerr)
 	}
 	nstat, serr := next.Stat(".")
 	if serr != nil {
 		_ = next.Close()
-		return nil, "", fmt.Errorf("unable to stat directory %s: %w", nextPath, serr)
+		return nil, "", classifyChildRootErr("stat directory", nextPath, serr)
 	}
 	if IsInfoSymlinkOrJunction(nstat) || !nstat.IsDir() || !os.SameFile(linfo, nstat) {
 		_ = next.Close()
@@ -339,10 +356,7 @@ func stepVerifiedChildRoot(cur *os.Root, curPath, seg string) (*os.Root, string,
 	nextPath := filepath.Join(curPath, seg)
 	linfo, lerr := cur.Lstat(seg)
 	if lerr != nil {
-		if errors.Is(lerr, os.ErrNotExist) {
-			return nil, "", lerr
-		}
-		return nil, "", fmt.Errorf("unable to inspect directory %s: %w", nextPath, lerr)
+		return nil, "", classifyChildRootErr("inspect directory", nextPath, lerr)
 	}
 	return openVerifiedChildFromLstat(cur, nextPath, seg, linfo)
 }
@@ -352,14 +366,14 @@ func ensureAndStepVerifiedChildRoot(cur *os.Root, curPath, seg string, dirPerm o
 	linfo, lerr := cur.Lstat(seg)
 	if lerr != nil {
 		if !errors.Is(lerr, os.ErrNotExist) {
-			return nil, "", fmt.Errorf("unable to inspect directory %s: %w", nextPath, lerr)
+			return nil, "", classifyChildRootErr("inspect directory", nextPath, lerr)
 		}
 		if mkErr := cur.Mkdir(seg, dirPerm); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-			return nil, "", fmt.Errorf("unable to create directory %s: %w", nextPath, mkErr)
+			return nil, "", classifyChildRootErr("create directory", nextPath, mkErr)
 		}
 		linfo, lerr = cur.Lstat(seg)
 		if lerr != nil {
-			return nil, "", fmt.Errorf("unable to verify created directory %s: %w", nextPath, lerr)
+			return nil, "", classifyChildRootErr("verify created directory", nextPath, lerr)
 		}
 	}
 	return openVerifiedChildFromLstat(cur, nextPath, seg, linfo)
@@ -502,7 +516,7 @@ func OpenVerifiedChildRoot(parent *os.Root, name string) (*os.Root, error) {
 	}
 	linfo, lerr := parent.Lstat(name)
 	if lerr != nil {
-		return nil, lerr
+		return nil, classifyChildRootErr("inspect directory", name, lerr)
 	}
 	next, _, err := openVerifiedChildFromLstat(parent, name, name, linfo)
 	if err != nil {

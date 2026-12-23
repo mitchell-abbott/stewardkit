@@ -1,6 +1,7 @@
 package fsutil
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -305,6 +306,54 @@ func TestWalkRootBounded(t *testing.T) {
 		})
 		if called || !zeroState.Truncated {
 			t.Fatalf("expected zero budget to fail closed without visiting files: called=%v truncated=%v", called, zeroState.Truncated)
+		}
+	})
+
+	t.Run("classify_child_root_err_symlink_escape_loop_and_not_dir", func(t *testing.T) {
+		t.Parallel()
+		if isRootPathEscapeErr(nil) {
+			t.Fatalf("isRootPathEscapeErr(nil) = true, want false")
+		}
+		if !isRootPathEscapeErr(errors.New("open link: Path Escapes From Parent")) {
+			t.Fatalf("expected isRootPathEscapeErr to match case-insensitively")
+		}
+		if isRootPathEscapeErr(errors.New("permission denied")) {
+			t.Fatalf("unexpected isRootPathEscapeErr match on permission denied")
+		}
+
+		escapeOrig := errors.New("openat link: path escapes from parent")
+		escapeWrapped := classifyChildRootErr("open directory", "link", escapeOrig)
+		if !errors.Is(escapeWrapped, ErrSymlinkOrJunction) || !errors.Is(escapeWrapped, escapeOrig) {
+			t.Fatalf("escape error = %v, want both ErrSymlinkOrJunction and original error", escapeWrapped)
+		}
+
+		loopOrig := errors.New("lstat loop: too many links")
+		loopWrapped := classifyChildRootErr("inspect directory", "loop", loopOrig)
+		if !errors.Is(loopWrapped, ErrSymlinkOrJunction) || !errors.Is(loopWrapped, loopOrig) {
+			t.Fatalf("loop error = %v, want both ErrSymlinkOrJunction and original error", loopWrapped)
+		}
+
+		notExistWrapped := classifyChildRootErr("open directory", "missing", os.ErrNotExist)
+		if !errors.Is(notExistWrapped, os.ErrNotExist) || errors.Is(notExistWrapped, ErrSymlinkOrJunction) || errors.Is(notExistWrapped, ErrNotDirectory) {
+			t.Fatalf("not-exist error = %v, want plain os.ErrNotExist", notExistWrapped)
+		}
+
+		permWrapped := classifyChildRootErr("open directory", "locked", os.ErrPermission)
+		if !errors.Is(permWrapped, os.ErrPermission) || errors.Is(permWrapped, ErrSymlinkOrJunction) || errors.Is(permWrapped, ErrNotDirectory) {
+			t.Fatalf("permission error = %v, want wrapped os.ErrPermission only", permWrapped)
+		}
+
+		root := t.TempDir()
+		mustWriteWalkFile(t, filepath.Join(root, "plain.txt"), []byte("hi"))
+		r := openWalkTestRoot(t, root)
+		if _, err := OpenVerifiedChildRoot(r, "plain.txt"); !errors.Is(err, ErrNotDirectory) {
+			t.Fatalf("OpenVerifiedChildRoot(plain.txt) err = %v, want ErrNotDirectory", err)
+		}
+		outside := t.TempDir()
+		if err := os.Symlink(outside, filepath.Join(root, "escape_dir")); err == nil {
+			if _, err := OpenVerifiedChildRoot(r, "escape_dir"); !errors.Is(err, ErrSymlinkOrJunction) {
+				t.Fatalf("OpenVerifiedChildRoot(escape_dir) err = %v, want ErrSymlinkOrJunction", err)
+			}
 		}
 	})
 }

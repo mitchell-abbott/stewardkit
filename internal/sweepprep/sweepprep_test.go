@@ -1984,6 +1984,72 @@ func TestPrepareBaselineSweepTrackedSymlinkTrigger(t *testing.T) {
 			t.Errorf("expected empty cache after close(), got dirs=%d root=%v", len(cache.dirs), cache.root)
 		}
 	})
+
+	t.Run("inspect_file_error_classification_fail_closed_vs_benign_skip", func(t *testing.T) {
+		outside := t.TempDir()
+		writeFile(t, filepath.Join(outside, "secret.txt"), "outside")
+
+		base := t.TempDir()
+		writeFile(t, filepath.Join(base, "realdir", "ok.txt"), "hello")
+		writeFile(t, filepath.Join(base, "notadir"), "regular file")
+		writeFile(t, filepath.Join(base, "unreadable", "hidden.txt"), "secret")
+
+		if err := os.Symlink(outside, filepath.Join(base, "escape_link")); err != nil {
+			t.Fatalf("symlink escape_link: %v", err)
+		}
+		if err := os.Symlink("loop_b", filepath.Join(base, "loop_a")); err != nil {
+			t.Fatalf("symlink loop_a: %v", err)
+		}
+		if err := os.Symlink("loop_a", filepath.Join(base, "loop_b")); err != nil {
+			t.Fatalf("symlink loop_b: %v", err)
+		}
+
+		cache, cerr := newVerifiedDirRootCache(base, 8)
+		if cerr != nil {
+			t.Fatalf("newVerifiedDirRootCache: %v", cerr)
+		}
+		defer cache.close()
+
+		if sz, st := cache.inspectFile("realdir/ok.txt"); st != baselineInspectRegular || sz != len("hello") {
+			t.Fatalf("inspectFile(realdir/ok.txt) = (%d, %v), want (%d, regular)", sz, st, len("hello"))
+		}
+		if _, st := cache.inspectFile("missing/child.txt"); st != baselineInspectSkip {
+			t.Errorf("inspectFile(missing/child.txt) status = %v, want baselineInspectSkip", st)
+		}
+		if _, st := cache.inspectFile("notadir/child.txt"); st != baselineInspectSkip {
+			t.Errorf("inspectFile(notadir/child.txt) status = %v, want baselineInspectSkip", st)
+		}
+		if _, st := cache.inspectFile("escape_link/secret.txt"); st != baselineInspectIntermediateSymlink {
+			t.Errorf("inspectFile(escape_link/secret.txt) status = %v, want baselineInspectIntermediateSymlink", st)
+		}
+		if _, st := cache.inspectFile("loop_a/file.txt"); st != baselineInspectIntermediateSymlink {
+			t.Errorf("inspectFile(loop_a/file.txt) status = %v, want baselineInspectIntermediateSymlink", st)
+		}
+
+		if os.Geteuid() != 0 {
+			unreadableDir := filepath.Join(base, "unreadable")
+			if err := os.Chmod(unreadableDir, 0o000); err != nil {
+				t.Fatalf("chmod unreadable: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(unreadableDir, 0o755) })
+			if _, st := cache.inspectFile("unreadable/hidden.txt"); st != baselineInspectSkip {
+				t.Errorf("inspectFile(unreadable/hidden.txt) status = %v, want baselineInspectSkip", st)
+			}
+		}
+
+		// Unexpected non-benign errors (such as a closed *os.Root returning os.ErrClosed)
+		// must fail closed to baselineInspectIntermediateSymlink rather than silently skipping.
+		closedCache, cerr2 := newVerifiedDirRootCache(base, 8)
+		if cerr2 != nil {
+			t.Fatalf("newVerifiedDirRootCache(closed): %v", cerr2)
+		}
+		if err := closedCache.root.Close(); err != nil {
+			t.Fatalf("close root handle: %v", err)
+		}
+		if _, st := closedCache.inspectFile("realdir/ok.txt"); st != baselineInspectIntermediateSymlink {
+			t.Errorf("inspectFile on closed root status = %v, want baselineInspectIntermediateSymlink (fail closed)", st)
+		}
+	})
 }
 
 func TestWriteBundleSafelyRejectsTrailingPathSeparator(t *testing.T) {

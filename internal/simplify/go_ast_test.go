@@ -2,6 +2,7 @@ package simplify
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -383,6 +384,104 @@ func badBodyless(a int) int
 			if len(h) != 0 || len(r) != 0 || len(u) != 0 {
 				t.Errorf("%s expected fail-closed 0 findings, got hotspots=%d redundancies=%d helpers=%d", tc.name, len(h), len(r), len(u))
 			}
+		}
+	})
+
+	t.Run("deep_nested_if_else_linear_time_and_bounded_allocs", func(t *testing.T) {
+		const depth = 4000
+		var b strings.Builder
+		b.WriteString("package deepnest\n\nfunc deep(c bool, y func()) {\n")
+		for i := 0; i < depth; i++ {
+			b.WriteString("if c {\n")
+		}
+		b.WriteString("y()\n")
+		for i := 0; i < depth; i++ {
+			b.WriteString("} else { y() }\n")
+		}
+		b.WriteString("}\n")
+		src := b.String()
+
+		var mBefore, mAfter runtime.MemStats
+		runtime.ReadMemStats(&mBefore)
+		t0 := time.Now()
+		h, r, _ := analyzeGoFileAST("pkg/deep_nested.go", src, true)
+		dt := time.Since(t0)
+		runtime.ReadMemStats(&mAfter)
+
+		if dt > testutil.LinearBudget(2*time.Second) {
+			t.Fatalf("deep nested if/else (%d levels) took %v (want <= %v)", depth, dt, testutil.LinearBudget(2*time.Second))
+		}
+		allocBytes := mAfter.TotalAlloc - mBefore.TotalAlloc
+		// O(N^2) byte slicing on 4000 levels allocated >200 MiB; bounded zero-copy scan stays well under 64 MiB even under -race.
+		const maxAllocBytes = 64 << 20
+		if allocBytes > maxAllocBytes {
+			t.Fatalf("deep nested if/else allocated %d bytes (want <= %d bytes)", allocBytes, maxAllocBytes)
+		}
+		if len(h) != 1 || h[0].MaxNestingDepth < depth {
+			t.Fatalf("expected parsed deep function hotspot with depth >= %d, got %+v", depth, h)
+		}
+		if len(r) != 0 {
+			t.Fatalf("expected 0 identical-branch hits on asymmetric deep chain, got %d", len(r))
+		}
+	})
+
+	t.Run("nested_if_else_large_block_comment_and_raw_string_bounded_scan", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			payload string
+		}{
+			{
+				name:    "large_block_comment",
+				payload: "/* " + strings.Repeat("c", 12*1024) + " */\ny()\n",
+			},
+			{
+				name:    "large_raw_string_literal",
+				payload: "_ = `" + strings.Repeat("s", 12*1024) + "`\ny()\n",
+			},
+		}
+		const depth = 250
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var b strings.Builder
+				b.WriteString("package stress\n\nfunc wrapped(c bool, y func()) {\n")
+				for i := 0; i < depth; i++ {
+					b.WriteString("if c {\n")
+				}
+				b.WriteString(tc.payload)
+				for i := 0; i < depth; i++ {
+					b.WriteString("} else { y() }\n")
+				}
+				b.WriteString("}\n")
+				src := b.String()
+
+				var mBefore, mAfter runtime.MemStats
+				runtime.ReadMemStats(&mBefore)
+				t0 := time.Now()
+				h, _, _ := analyzeGoFileAST("pkg/"+tc.name+".go", src, true)
+				dt := time.Since(t0)
+				runtime.ReadMemStats(&mAfter)
+
+				if dt > testutil.LinearBudget(2*time.Second) {
+					t.Fatalf("%s took %v (want <= %v)", tc.name, dt, testutil.LinearBudget(2*time.Second))
+				}
+				allocBytes := mAfter.TotalAlloc - mBefore.TotalAlloc
+				const maxAllocBytes = 32 << 20
+				if allocBytes > maxAllocBytes {
+					t.Fatalf("%s allocated %d bytes (want <= %d bytes)", tc.name, allocBytes, maxAllocBytes)
+				}
+				if len(h) != 1 || h[0].MaxNestingDepth < depth {
+					t.Fatalf("%s expected parsed hotspot depth >= %d, got %+v", tc.name, depth, h)
+				}
+			})
+		}
+
+		// Per-branch byte cap rejects branches > maxGoIdenticalBranchBytes upfront without panicking,
+		// while still preserving semicolon normalization for normal-sized branches.
+		oversizeComment := "/* " + strings.Repeat("x", maxGoIdenticalBranchBytes+128) + " */"
+		srcCap := "package capcheck\n\nfunc f(c bool, a int) int {\n\tif c {\n\t\t" + oversizeComment + "\n\t\treturn a\n\t} else {\n\t\t" + oversizeComment + "\n\t\treturn a\n\t}\n}\n\nfunc g(c bool, a int) int {\n\tif c {\n\t\ta++; a++\n\t\treturn a\n\t} else {\n\t\ta++\n\t\ta++;\n\t\treturn a;\n\t}\n}\n"
+		_, patterns, _ := analyzeGoFileAST("pkg/capcheck.go", srcCap, true)
+		if len(patterns) != 1 || patterns[0].RuleID != RuleIdenticalIfElseBranch || patterns[0].StartLine < 12 {
+			t.Fatalf("expected only normal-sized semicolon-normalized branch in g() to match, got %+v", patterns)
 		}
 	})
 }

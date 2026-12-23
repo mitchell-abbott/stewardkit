@@ -1220,13 +1220,11 @@ func (c *verifiedDirRootCache) inspectFile(relPath string) (int, baselineInspect
 
 				nextRoot, oerr := fsutil.OpenVerifiedChildRoot(curRoot, seg)
 				if oerr != nil {
-					if errors.Is(oerr, os.ErrNotExist) || errors.Is(oerr, fsutil.ErrNotDirectory) {
+					if !errors.Is(oerr, fsutil.ErrSymlinkOrJunction) &&
+						(errors.Is(oerr, os.ErrNotExist) || errors.Is(oerr, fsutil.ErrNotDirectory) || errors.Is(oerr, os.ErrPermission)) {
 						return 0, baselineInspectSkip
 					}
-					if errors.Is(oerr, fsutil.ErrSymlinkOrJunction) || isSymlinkLoopErr(oerr) {
-						return 0, baselineInspectIntermediateSymlink
-					}
-					return 0, baselineInspectSkip
+					return 0, baselineInspectIntermediateSymlink
 				}
 
 				if c.maxCachedDirs > 0 {
