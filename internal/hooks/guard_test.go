@@ -6156,6 +6156,91 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 		if err != nil || decSame.Decision != GuardDecisionAllow {
 			t.Fatalf("duplicate same domain citation = (%+v, %v), want allow", decSame, err)
 		}
+
+		// R2-2(a): swarm(action="add") with 2-line template-placeholder git-workflow brief +
+		// explicit second Loaded skill: in tasks -> DENIED as multi-domain bundling (with or without mutating command).
+		gitTemplateBrief := "Read .stewardkit/specialists/git-workflow/SKILL.md first.\nCite Loaded skill: <name> (<path>)."
+		docExplicitTask := "Loaded skill: stewardkit-tailored-documentation (.stewardkit/specialists/documentation/SKILL.md) [tailored]"
+		for _, tc := range []struct {
+			name string
+			task string
+		}{
+			{"without_mutating_cmd", docExplicitTask + "\nUpdate docs/how-it-works.md."},
+			{"with_mutating_cmd", docExplicitTask + "\nRun stewardkit sync."},
+		} {
+			decSwarmTmpl, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName: "swarm",
+				ToolInput: map[string]any{
+					"action": "add",
+					"name":   "tmpl-bundle-" + tc.name,
+					"brief":  gitTemplateBrief,
+					"tasks":  []any{tc.task},
+				},
+			}), preOpts)
+			if err != nil || decSwarmTmpl.Decision != GuardDecisionDeny || decSwarmTmpl.Rule != "subagent_domain_mismatch" {
+				t.Fatalf("swarm template brief + explicit task (%s) = (%+v, %v), want deny/subagent_domain_mismatch", tc.name, decSwarmTmpl, err)
+			}
+			if !strings.Contains(decSwarmTmpl.Reason, "bundling") || !strings.Contains(decSwarmTmpl.Reason, "documentation") || !strings.Contains(decSwarmTmpl.Reason, "git-workflow") {
+				t.Errorf("swarm template brief + explicit task (%s) unexpected deny reason: %q", tc.name, decSwarmTmpl.Reason)
+			}
+		}
+
+		// R2-2(b): Multi-prompt-key payload (prompt 2-line template git-workflow + task explicit documentation/SKILL.md) -> DENIED as bundling.
+		decMultiMixed, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"prompt": gitTemplateBrief,
+				"task":   "Read .stewardkit/specialists/documentation/SKILL.md and cite " + docExplicitTask,
+			},
+		}), preOpts)
+		if err != nil || decMultiMixed.Decision != GuardDecisionDeny || decMultiMixed.Rule != "subagent_domain_mismatch" {
+			t.Fatalf("multi-prompt-key template+explicit = (%+v, %v), want deny/subagent_domain_mismatch", decMultiMixed, err)
+		}
+		if !strings.Contains(decMultiMixed.Reason, "bundling") || !strings.Contains(decMultiMixed.Reason, "documentation") || !strings.Contains(decMultiMixed.Reason, "git-workflow") {
+			t.Errorf("multi-prompt-key template+explicit unexpected deny reason: %q", decMultiMixed.Reason)
+		}
+
+		// R2-2(c): Multi-prompt-key payload where BOTH prompt and task use 2-line template placeholders for distinct domains -> DENIED as bundling.
+		docTemplateTask := "Read .stewardkit/specialists/documentation/SKILL.md first.\nCite Loaded skill: <name> (<path>)."
+		decMultiBothTmpl, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"prompt": gitTemplateBrief,
+				"task":   docTemplateTask,
+			},
+		}), preOpts)
+		if err != nil || decMultiBothTmpl.Decision != GuardDecisionDeny || decMultiBothTmpl.Rule != "subagent_domain_mismatch" {
+			t.Fatalf("multi-prompt-key both-template distinct domains = (%+v, %v), want deny/subagent_domain_mismatch", decMultiBothTmpl, err)
+		}
+		if !strings.Contains(decMultiBothTmpl.Reason, "bundling") || !strings.Contains(decMultiBothTmpl.Reason, "documentation") || !strings.Contains(decMultiBothTmpl.Reason, "git-workflow") {
+			t.Errorf("multi-prompt-key both-template distinct domains unexpected deny reason: %q", decMultiBothTmpl.Reason)
+		}
+
+		// R2-2(d): Two sibling prompt keys both binding the SAME domain (git-workflow) via template placeholder:
+		// allowed on read-only commands, denied as domain mismatch (not bundling) on mutating stewardkit commands.
+		decMultiSameRO, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"prompt": gitTemplateBrief,
+				"task":   gitTemplateBrief + "\nRun stewardkit check-bar --json.",
+			},
+		}), preOpts)
+		if err != nil || decMultiSameRO.Decision != GuardDecisionAllow {
+			t.Fatalf("multi-prompt-key same-domain template (read-only) = (%+v, %v), want allow", decMultiSameRO, err)
+		}
+		decMultiSameMut, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"prompt": gitTemplateBrief,
+				"task":   gitTemplateBrief + "\nRun stewardkit nits archive.",
+			},
+		}), preOpts)
+		if err != nil || decMultiSameMut.Decision != GuardDecisionDeny || decMultiSameMut.Rule != "subagent_domain_mismatch" {
+			t.Fatalf("multi-prompt-key same-domain template (mutating) = (%+v, %v), want deny/subagent_domain_mismatch", decMultiSameMut, err)
+		}
+		if strings.Contains(decMultiSameMut.Reason, "bundling") || !strings.Contains(decMultiSameMut.Reason, "git-workflow") || !strings.Contains(decMultiSameMut.Reason, "stewardkit nits archive") {
+			t.Errorf("multi-prompt-key same-domain template (mutating) unexpected deny reason: %q", decMultiSameMut.Reason)
+		}
 	})
 
 	t.Run("AllowOnceSingleAgentAndSpecialistAuthorOverrides", func(t *testing.T) {
@@ -6263,6 +6348,45 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 		}), preOpts)
 		if err != nil || decLargeMut.Decision != GuardDecisionDeny || decLargeMut.Rule != "subagent_domain_mismatch" {
 			t.Fatalf("large mutating git-workflow prompt = (%+v, %v), want deny/subagent_domain_mismatch", decLargeMut, err)
+		}
+
+		// R2-1: ~256 KiB single-line repeated "Loaded skill: " clauses must stay linear-time O(L).
+		linearBudget := testutil.LinearBudget(5 * time.Second)
+		repeatedLoaded := strings.Repeat("Loaded skill: ", (250<<10)/len("Loaded skill: "))
+
+		// (a) Real SKILL.md on line 1, ~256 KiB single line of repeated "Loaded skill: " on line 2 (no ".md" on line 2).
+		promptNoMDLine2 := "Read .stewardkit/specialists/git-workflow/SKILL.md first.\n" + repeatedLoaded + "\nRun stewardkit check-bar --json."
+		startNoMD := time.Now()
+		decNoMD, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": promptNoMDLine2},
+		}), preOpts)
+		elapsedNoMD := time.Since(startNoMD)
+		if err != nil || decNoMD.Decision != GuardDecisionAllow {
+			t.Fatalf("repeated Loaded skill line (no .md on line 2) = (%+v, %v), want allow", decNoMD, err)
+		}
+		if elapsedNoMD > linearBudget {
+			t.Errorf("repeated Loaded skill line (no .md on line 2) took %s (budget %s)", elapsedNoMD, linearBudget)
+		}
+
+		// (b) ~256 KiB single line prefixed by git-workflow SKILL.md followed by repeated "Loaded skill: "
+		// clauses AND a mutating command so .md precheck alone cannot mask quadratic prefix rescanning
+		// and git-workflow denial stays functionally pinned.
+		promptSameLineMD := ".stewardkit/specialists/git-workflow/SKILL.md " + repeatedLoaded + "\nRun stewardkit nits archive."
+		startSameLine := time.Now()
+		decSameLine, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": promptSameLineMD},
+		}), preOpts)
+		elapsedSameLine := time.Since(startSameLine)
+		if err != nil || decSameLine.Decision != GuardDecisionDeny || decSameLine.Rule != "subagent_domain_mismatch" {
+			t.Fatalf("repeated Loaded skill same-line SKILL.md prefix = (%+v, %v), want deny/subagent_domain_mismatch", decSameLine, err)
+		}
+		if strings.Contains(decSameLine.Reason, "bundling") || !strings.Contains(decSameLine.Reason, "git-workflow") || !strings.Contains(decSameLine.Reason, "stewardkit nits archive") {
+			t.Errorf("repeated Loaded skill same-line SKILL.md prefix unexpected deny reason: %q", decSameLine.Reason)
+		}
+		if elapsedSameLine > linearBudget {
+			t.Errorf("repeated Loaded skill same-line SKILL.md prefix took %s (budget %s)", elapsedSameLine, linearBudget)
 		}
 	})
 

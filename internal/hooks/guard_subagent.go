@@ -212,7 +212,7 @@ func appendUniqueSkillMatches(dst []string, seen map[string]bool, matches [][]st
 }
 
 func extractSubagentSkillPaths(prompt string) []string {
-	if prompt == "" {
+	if prompt == "" || indexFoldASCII(prompt, ".md") < 0 {
 		return nil
 	}
 	seen := make(map[string]bool)
@@ -512,6 +512,8 @@ func extractLoadedSkillDomainsFromText(text string, resolveOne func(string) (str
 		if line == "" {
 			continue
 		}
+		var prefixDoms map[string]bool
+		prefixScanned := 0
 		for pos := 0; pos < len(line); {
 			relIdx := indexFoldASCII(line[pos:], needle)
 			if relIdx < 0 {
@@ -530,14 +532,19 @@ func extractLoadedSkillDomainsFromText(text string, resolveOne func(string) (str
 				}
 			}
 			if !foundAfter && idx > 0 {
-				prefixDoms := make(map[string]bool, 2)
-				for _, cand := range extractSubagentSkillPaths(line[:idx]) {
-					if dom, ok := resolveOne(cand); ok {
-						prefixDoms[dom] = true
-						if len(prefixDoms) > 1 {
-							break
+				if len(prefixDoms) <= 1 && idx > prefixScanned {
+					if prefixDoms == nil {
+						prefixDoms = make(map[string]bool, 2)
+					}
+					for _, cand := range extractSubagentSkillPaths(line[prefixScanned:idx]) {
+						if dom, ok := resolveOne(cand); ok {
+							prefixDoms[dom] = true
+							if len(prefixDoms) > 1 {
+								break
+							}
 						}
 					}
+					prefixScanned = idx
 				}
 				if len(prefixDoms) == 1 {
 					for dom := range prefixDoms {
@@ -592,7 +599,7 @@ func resolveSubagentBoundDomains(
 	}
 
 	loadedSet := make(map[string]bool)
-	nonAuthorTexts := make([]string, 0, len(prompts))
+	hasNonAuthorPrompt := false
 	remainingBytes := maxSubagentPromptScanBytes
 	for _, prompt := range prompts {
 		if isValidSpecialistAuthorPrompt(prompt, resolvedRoot, cfg, opts) {
@@ -606,10 +613,32 @@ func resolveSubagentBoundDomains(
 			text = text[:remainingBytes]
 		}
 		remainingBytes -= len(text)
-		nonAuthorTexts = append(nonAuthorTexts, text)
-		extractLoadedSkillDomainsFromText(text, resolveOne, loadedSet)
+		hasNonAuthorPrompt = true
+
+		promptLoaded := make(map[string]bool)
+		extractLoadedSkillDomainsFromText(text, resolveOne, promptLoaded)
+		if len(promptLoaded) > 0 {
+			for dom := range promptLoaded {
+				loadedSet[dom] = true
+			}
+		} else {
+			promptAll := make(map[string]bool, 2)
+			for _, cand := range extractSubagentSkillPaths(text) {
+				if dom, ok := resolveOne(cand); ok {
+					promptAll[dom] = true
+					if len(promptAll) > 1 {
+						break
+					}
+				}
+			}
+			if len(promptAll) == 1 {
+				for dom := range promptAll {
+					loadedSet[dom] = true
+				}
+			}
+		}
 	}
-	if len(nonAuthorTexts) > 0 {
+	if hasNonAuthorPrompt {
 		for _, taskText := range taskTexts {
 			if remainingBytes <= 0 {
 				break
@@ -633,20 +662,6 @@ func resolveSubagentBoundDomains(
 			return loadedDomains, loadedDomains[0]
 		}
 		return loadedDomains, ""
-	}
-
-	allSet := make(map[string]bool)
-	for _, text := range nonAuthorTexts {
-		for _, cand := range extractSubagentSkillPaths(text) {
-			if dom, ok := resolveOne(cand); ok {
-				allSet[dom] = true
-			}
-		}
-	}
-	if len(allSet) == 1 {
-		for dom := range allSet {
-			return nil, dom
-		}
 	}
 	return nil, ""
 }

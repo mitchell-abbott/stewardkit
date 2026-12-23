@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/subagent-domain-mismatch-guard` | Dec 23, 2026, 10:00 AM CST | In Progress (Round 2 fixes) | Wave 3B (Hard-Blocker compliant): added shared bounded os.Root walker/reader in internal/fsutil/walk_root.go, migrated Go simplify analysis onto stdlib go/parser+go/ast+go/scanner in internal/simplify/go_ast.go, and consolidated non-lexer boilerplate across simplify, prescreens, sweepprep, testparity, checkbar, and testparsers. Cleared Round 3 frozen sweep (0/0/0/0/0) and 34/34 -race packages. |
+| `feat/subagent-domain-mismatch-guard` | Dec 23, 2026, 10:00 AM CST | In Progress (Round 3 fixes) | Wave 3B (Hard-Blocker compliant): added shared bounded os.Root walker/reader in internal/fsutil/walk_root.go, migrated Go simplify analysis onto stdlib go/parser+go/ast+go/scanner in internal/simplify/go_ast.go, and consolidated non-lexer boilerplate across simplify, prescreens, sweepprep, testparity, checkbar, and testparsers. Cleared Round 3 frozen sweep (0/0/0/0/0) and 34/34 -race packages. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -21,6 +21,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 22, 2026, 8:48 PM CST):** internal/hooks/git_run.go:1184, internal/findings/hygiene.go:176 — Pre-push findings_hygiene inspected checked-out HEAD/working tree instead of each pushed commit tree/ref, failed open on detached HEAD RequireCompleted, and failed open on unknown push_policy. Fix: Added CommitRef commit-tree/archive loader in findings.CheckFindingsHygiene, failed closed on detached HEAD RequireCompleted and unknown push_policy, and validated every non-delete pushed branch update in checkPrePushFindingsHygiene.
 - **Wave 3B Round 1 Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 22, 2026, 10:46 PM CST):** internal/simplify/go_ast.go:468-493 — goBlocksIdentical copied []byte(content[s1:e1]) on every nested if/else before token capping and re-scanned large comments/literals quadratically. Fix: Convert srcBytes once in analyzeGoFileAST, pass zero-copy subslices, and enforce per-branch plus per-file byte-scan budgets.
 - **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 23, 2026, 10:00 AM CST):** internal/hooks/guard_subagent.go — Unified abs-path os.Root confinement checking lexicalRelWithinResolvedRoot before ValidateDirPathNoSymlinkLeaf to block in-repo intermediate symlink bypasses and remove duplicated confinement clone
+- **Round 2 Frozen Re-Review, Independent Triage, & Round 3 Class Fixes (Dec 23, 2026, 10:28 AM CST):** internal/hooks/guard_subagent.go — Eliminated quadratic prefix re-scanning in extractLoadedSkillDomainsFromText via monotonic prefixScanned cursor and lossless .md precheck in extractSubagentSkillPaths
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -34,6 +35,8 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `R1-1` | Keep | Bar #3 (Medium) | Fixed | internal/hooks/guard_subagent.go — Unified abs-path os.Root confinement checking lexicalRelWithinResolvedRoot before ValidateDirPathNoSymlinkLeaf to block in-repo intermediate symlink bypasses and remove duplicated confinement clone |
 | `R1-2` | Keep | Bar #1 (High) | Fixed | internal/hooks/guard_subagent.go — Replaced UTF-8-unsafe strings.ToLower slicing with indexFoldASCII, validated all 3 domain tiers via skills.ValidateDomainSlug, bounded Loaded skill clause scanning, added swarm tasks parity, and decomposed resolveSubagentBoundDomains |
 | `R1-3` | Keep | Bar #1 (Medium) | Fixed | internal/hooks/guard_subagent.go — Aligned subagent_domain_mismatch CLI matrix (exempt init --detect, remove nonexistent skills --check, add uninstall-repo), fixed =-joined quoted flag values, decomposed inspectSubagentStewardkitCmd, and synced docs |
+| `R2-1` | Keep | Bar #1 (High) | Fixed | internal/hooks/guard_subagent.go — Eliminated quadratic prefix re-scanning in extractLoadedSkillDomainsFromText via monotonic prefixScanned cursor and lossless .md precheck in extractSubagentSkillPaths |
+| `R2-2` | Keep | Bar #1 (Medium) | Fixed | internal/hooks/guard_subagent.go — Resolved per-prompt explicit or unambiguous placeholder domains before merging swarm tasks and sibling prompt keys so multi-line placeholder bindings cannot be dropped |
 
 ## Completed Branches
 
