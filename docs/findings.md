@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `fix/pre-v200-release-hardening` | Dec 23, 2026, 3:09 PM CST | In Progress (Round 2) | Round 2 clean sweep (0/0/0/0) for fix/windows-allow-once-lock-retry |
+| `fix/pre-v200-release-hardening` | Dec 23, 2026, 3:09 PM CST | In Progress (Round 3) | Round 2 clean sweep (0/0/0/0) for fix/windows-allow-once-lock-retry |
 
 ## Active Branch Steps & Kept Findings
 
@@ -39,6 +39,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE200-R1-PERF-2` | Keep | Bar #1 (Performance) | Fixed | internal/hooks/guard_subagent.go:2052 — matchSubagentBlockedNewPaths used uncapped FindAllStringSubmatch(text, -1) on large prompts; fixed via streaming RE2 FindStringSubmatchIndex + strings.IndexByte skip-ahead and pinning tests in guard_test.go. |
 | `PRE200-R1-REF-1` | Keep | Simplify (Rule-of-Three) | Fixed | internal/nits/nits_test.go:2782-3086 — 3rd inline copy of runGit+hashBlob closures in TestLintNitsHygieneAndConfigMatrix; deduplicated into runNitsTestGit and hashNitsTestBlob. |
 | `PRE200-R1-REF-2` | Keep | Simplify (Rule-of-Three) | Fixed | internal/sweepprep/sweepprep_test.go:2479-2590 — 5x repeated chunked tailBuffer loops in PRE200_SEC_8_tailBuffer_evicted_PEM_state; deduplicated into local feedTailChunks closure. |
+| `PRE200-R2-LANE-B-1` | Keep | Bar #3 (Security) | Fixed | internal/skills/validate.go:2078-2085 — Gate E3 decodedFrontmatterValues loop omitted stripHTMLCommentsFromLine (plus multiline body/paragraph comment splitting and CR-only frontmatter escapes); fixed whole class using existing stripHTMLCommentsFromLine, multiline comment stitching in allLines and buildWrappedParagraphs, and pinning regression tests in validate_test.go. |
 
 ## Completed Branches
 

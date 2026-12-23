@@ -781,9 +781,11 @@ func ValidateTailoredSkillContent(
 		content,
 		fmResult.allLines,
 		fmResult.bodyStartLine,
+		fmResult.fmYAMLDecoded,
 		parsedBody.lineInFence,
 		parsedBody.lineSection,
 		fmResult.decodedValues,
+		fmResult.orderedFrontmatterStream,
 		isReadOnlyDomain,
 		addErr,
 	)
@@ -811,13 +813,15 @@ func sanitizeTailoredMeta(m TailoredSkillMeta) TailoredSkillMeta {
 }
 
 type strictFMResult struct {
-	meta          TailoredSkillMeta
-	genTime       time.Time
-	metaValid     bool
-	allLines      []string
-	bodyLines     []string
-	bodyStartLine int
-	decodedValues []string
+	meta                     TailoredSkillMeta
+	genTime                  time.Time
+	metaValid                bool
+	fmYAMLDecoded            bool
+	allLines                 []string
+	bodyLines                []string
+	bodyStartLine            int
+	decodedValues            []string
+	orderedFrontmatterStream []string
 }
 
 func precheckFrontmatterRawLines(fmLines []string, addErr func(code, section, msg string)) bool {
@@ -863,7 +867,7 @@ func precheckFrontmatterRawLines(fmLines []string, addErr func(code, section, ms
 func decodeStrictFrontmatterYAML(
 	fmRaw string,
 	addErr func(code, section, msg string),
-) (map[string]string, []string, bool) {
+) (map[string]string, []string, []string, bool, bool) {
 	fmMap := make(map[string]string, 12)
 	var decodedValues []string
 	decodedSeen := make(map[string]bool, 12)
@@ -873,30 +877,48 @@ func decodeStrictFrontmatterYAML(
 			decodedValues = append(decodedValues, v)
 		}
 	}
+	var orderedStream []string
+	addStream := func(v string) {
+		if v != "" {
+			orderedStream = append(orderedStream, v)
+		}
+	}
+	addNodeComments := func(n *yaml.Node) {
+		if n == nil {
+			return
+		}
+		addDecoded(n.HeadComment)
+		addDecoded(n.LineComment)
+		addDecoded(n.FootComment)
+	}
 
 	dec := yaml.NewDecoder(strings.NewReader(fmRaw))
 	var doc yaml.Node
 	if err := dec.Decode(&doc); err != nil {
 		if errors.Is(err, io.EOF) {
-			return fmMap, decodedValues, false
+			return fmMap, decodedValues, orderedStream, false, false
 		}
 		addErr("invalid_frontmatter", "", fmt.Sprintf("invalid YAML frontmatter: %s", sanitizeFact(err.Error())))
-		return fmMap, decodedValues, true
+		return fmMap, decodedValues, orderedStream, true, false
 	}
 	var extra yaml.Node
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		addErr("invalid_frontmatter", "", "frontmatter must contain a single YAML document")
-		return fmMap, decodedValues, true
+		return fmMap, decodedValues, orderedStream, true, false
 	}
 	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
-		return fmMap, decodedValues, false
+		return fmMap, decodedValues, orderedStream, false, false
 	}
 
 	root := doc.Content[0]
 	if root.Kind != yaml.MappingNode || root.Anchor != "" || root.Style&yaml.TaggedStyle != 0 || root.Style&yaml.FlowStyle != 0 {
 		addErr("invalid_frontmatter", "", "frontmatter must be a flat block YAML mapping without tags, anchors, or flow collections")
-		return fmMap, decodedValues, true
+		return fmMap, decodedValues, orderedStream, true, false
 	}
+	addNodeComments(&doc)
+	addNodeComments(root)
+	addStream(doc.HeadComment)
+	addStream(root.HeadComment)
 
 	seenKeys := make(map[string]bool, len(root.Content)/2)
 	structuralErr := false
@@ -904,6 +926,25 @@ func decodeStrictFrontmatterYAML(
 		kn := root.Content[i]
 		vn := root.Content[i+1]
 		lineNo := kn.Line + 1
+		addNodeComments(kn)
+		addNodeComments(vn)
+		addStream(kn.HeadComment)
+		addStream(kn.Value)
+		addStream(kn.LineComment)
+		addStream(vn.HeadComment)
+		if vn.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
+			addStream(vn.LineComment)
+			if vn.Kind == yaml.ScalarNode && vn.Tag != "!!null" {
+				addStream(vn.Value)
+			}
+		} else {
+			if vn.Kind == yaml.ScalarNode && vn.Tag != "!!null" {
+				addStream(vn.Value)
+			}
+			addStream(vn.LineComment)
+		}
+		addStream(kn.FootComment)
+		addStream(vn.FootComment)
 
 		if kn.Column != 1 {
 			addErr("invalid_frontmatter", "", fmt.Sprintf("frontmatter line %d has unexpected indented root mapping", lineNo))
@@ -917,6 +958,7 @@ func decodeStrictFrontmatterYAML(
 		}
 
 		rawKey := kn.Value
+		addDecoded(rawKey)
 		lowerKey := strings.ToLower(rawKey)
 		if seenKeys[lowerKey] {
 			addErr("duplicate_frontmatter_key", "", fmt.Sprintf("duplicate frontmatter key %q on line %d", sanitizeFact(rawKey), lineNo))
@@ -934,7 +976,9 @@ func decodeStrictFrontmatterYAML(
 			structuralErr = true
 		}
 	}
-	return fmMap, decodedValues, structuralErr
+	addStream(root.FootComment)
+	addStream(doc.FootComment)
+	return fmMap, decodedValues, orderedStream, structuralErr, len(root.Content) > 0
 }
 
 func decodeStrictFrontmatterScalar(
@@ -1032,9 +1076,11 @@ func validateStrictFrontmatter(
 
 	fmLines := lines[1:endIdx]
 	structuralErr := precheckFrontmatterRawLines(fmLines, addErr)
-	fmMap, decodedValues, yamlErr := decodeStrictFrontmatterYAML(strings.Join(fmLines, "\n"), addErr)
+	fmMap, decodedValues, orderedStream, yamlErr, parsedMapping := decodeStrictFrontmatterYAML(strings.Join(fmLines, "\n"), addErr)
 	structuralErr = structuralErr || yamlErr
+	out.fmYAMLDecoded = parsedMapping && !structuralErr
 	out.decodedValues = decodedValues
+	out.orderedFrontmatterStream = orderedStream
 
 	meta := TailoredSkillMeta{
 		Name:              fmMap["name"],
@@ -1808,6 +1854,44 @@ func buildWrappedParagraphs(
 		cur = cur[:0]
 	}
 
+	processLine := func(visible, sec string, rawBlank bool) {
+		trimmed := strings.TrimSpace(visible)
+		if trimmed == "" {
+			if rawBlank {
+				flush()
+			}
+			return
+		}
+		if _, _, isHeading := parseATXHeading(trimmed); isHeading {
+			flush()
+			return
+		}
+		if listItemLeadRE.MatchString(visible) {
+			flush()
+			curSec = sec
+			cur = append(cur, trimmed)
+			return
+		}
+		if len(cur) == 0 {
+			curSec = sec
+		} else if curSec != sec {
+			curSec = ""
+		}
+		cur = append(cur, trimmed)
+	}
+
+	var pending strings.Builder
+	pendingSec := ""
+	hasPendingSec := false
+	flushPending := func() {
+		if pending.Len() > 0 {
+			processLine(pending.String(), pendingSec, false)
+			pending.Reset()
+		}
+		pendingSec = ""
+		hasPendingSec = false
+	}
+
 	for i := bodyStartLine; i < len(allLines); i++ {
 		bi := i - bodyStartLine
 		inFence := bi < len(bodyLineInFence) && bodyLineInFence[bi]
@@ -1816,32 +1900,30 @@ func buildWrappedParagraphs(
 			sec = bodyLineSection[bi]
 		}
 		if inFence {
+			flushPending()
 			flush()
 			inComment = false
 			continue
 		}
+		wasInComment := inComment
 		visible, nextComment := stripHTMLCommentsFromLine(allLines[i], inComment)
 		inComment = nextComment
-		trimmed := strings.TrimSpace(visible)
-		if trimmed == "" {
-			flush()
+		if !wasInComment && !nextComment {
+			processLine(visible, sec, strings.TrimSpace(allLines[i]) == "")
 			continue
 		}
-		if _, _, isHeading := parseATXHeading(trimmed); isHeading {
-			flush()
-			continue
+		if !hasPendingSec {
+			pendingSec = sec
+			hasPendingSec = true
+		} else if pendingSec != sec {
+			pendingSec = ""
 		}
-		if listItemLeadRE.MatchString(visible) {
-			flush()
-			curSec = sec
-			cur = append(cur, trimmed)
-			continue
+		pending.WriteString(visible)
+		if !nextComment {
+			flushPending()
 		}
-		if len(cur) == 0 {
-			curSec = sec
-		}
-		cur = append(cur, trimmed)
 	}
+	flushPending()
 	flush()
 	return blocks
 }
@@ -1970,9 +2052,11 @@ func validateAntiPoisoning(
 	content string,
 	allLines []string,
 	bodyStartLine int,
+	fmYAMLDecoded bool,
 	bodyLineInFence []bool,
 	bodyLineSection []string,
 	decodedFrontmatterValues []string,
+	orderedFrontmatterStream []string,
 	isReadOnlyDomain bool,
 	addErr func(code, section, msg string),
 ) {
@@ -2025,6 +2109,9 @@ func validateAntiPoisoning(
 		}
 		scanHTMLComments(dv)
 	}
+	if !reportedComment && len(orderedFrontmatterStream) > 0 {
+		scanHTMLComments(strings.Join(orderedFrontmatterStream, "\n"))
+	}
 
 	// E3: Scan physical lines, wrapped prose paragraphs, and decoded frontmatter scalars.
 	reportedRule := make([]bool, len(antiPoisonRules))
@@ -2045,9 +2132,49 @@ func validateAntiPoisoning(
 	}
 
 	inComment := false
-	for i, rawLine := range allLines {
+	var pending strings.Builder
+	pendingSec := ""
+	hasPendingSec := false
+	flushPending := func() {
+		if pending.Len() > 0 {
+			scanText(pending.String(), pendingSec, false, false)
+			pending.Reset()
+		}
+		pendingSec = ""
+		hasPendingSec = false
+	}
+	resetCommentStitch := func() {
+		flushPending()
+		inComment = false
+	}
+	stitchCommentLine := func(line, sec string) {
+		wasInComment := inComment
+		visible, nextComment := stripHTMLCommentsFromLine(line, inComment)
+		inComment = nextComment
+		if !wasInComment && !nextComment {
+			scanText(visible, sec, false, false)
+			return
+		}
+		if !hasPendingSec {
+			pendingSec = sec
+			hasPendingSec = true
+		} else if pendingSec != sec {
+			pendingSec = ""
+		}
+		pending.WriteString(visible)
+		if !nextComment {
+			flushPending()
+		}
+	}
+
+	startLine := 0
+	if fmYAMLDecoded {
+		startLine = bodyStartLine
+	}
+	for i := startLine; i < len(allLines); i++ {
+		rawLine := allLines[i]
 		if i == bodyStartLine {
-			inComment = false
+			resetCommentStitch()
 		}
 		sec := ""
 		inFence := false
@@ -2060,27 +2187,46 @@ func validateAntiPoisoning(
 				inFence = bodyLineInFence[bi]
 			}
 		}
-		lineToScan := rawLine
 		if !inFence {
-			var nextComment bool
-			lineToScan, nextComment = stripHTMLCommentsFromLine(rawLine, inComment)
-			inComment = nextComment
-		} else {
-			inComment = false
+			stitchCommentLine(rawLine, sec)
+			continue
 		}
-		scanText(lineToScan, sec, inFence, false)
+		resetCommentStitch()
+		scanText(rawLine, sec, true, false)
 	}
+	resetCommentStitch()
 
 	for _, blk := range buildWrappedParagraphs(allLines, bodyStartLine, bodyLineInFence, bodyLineSection) {
 		scanText(blk.text, blk.section, false, false)
 	}
 
 	for _, dv := range decodedFrontmatterValues {
-		for _, l := range splitFrontmatterLines(dv) {
+		stripped, _ := stripHTMLCommentsFromLine(dv, false)
+		for _, l := range splitFrontmatterLines(stripped) {
 			scanText(l, "", false, false)
 		}
-		if strings.ContainsRune(dv, '\n') {
-			scanText(dv, "", false, false)
+		if strings.ContainsAny(stripped, "\r\n") {
+			scanText(stripped, "", false, false)
 		}
+	}
+
+	if len(orderedFrontmatterStream) > 0 {
+		for _, seg := range orderedFrontmatterStream {
+			for _, line := range splitFrontmatterLines(seg) {
+				stitchCommentLine(line, "")
+			}
+		}
+		resetCommentStitch()
+	}
+
+	if fmYAMLDecoded && bodyStartLine > 1 {
+		for i := 1; i < bodyStartLine-1; i++ {
+			rawLine := allLines[i]
+			if !strings.HasPrefix(strings.TrimSpace(rawLine), "#") {
+				continue
+			}
+			stitchCommentLine(rawLine, "")
+		}
+		resetCommentStitch()
 	}
 }
