@@ -781,11 +781,9 @@ func ValidateTailoredSkillContent(
 		content,
 		fmResult.allLines,
 		fmResult.bodyStartLine,
-		fmResult.fmYAMLDecoded,
 		parsedBody.lineInFence,
 		parsedBody.lineSection,
 		fmResult.decodedValues,
-		fmResult.orderedFrontmatterStream,
 		isReadOnlyDomain,
 		addErr,
 	)
@@ -813,15 +811,13 @@ func sanitizeTailoredMeta(m TailoredSkillMeta) TailoredSkillMeta {
 }
 
 type strictFMResult struct {
-	meta                     TailoredSkillMeta
-	genTime                  time.Time
-	metaValid                bool
-	fmYAMLDecoded            bool
-	allLines                 []string
-	bodyLines                []string
-	bodyStartLine            int
-	decodedValues            []string
-	orderedFrontmatterStream []string
+	meta          TailoredSkillMeta
+	genTime       time.Time
+	metaValid     bool
+	allLines      []string
+	bodyLines     []string
+	bodyStartLine int
+	decodedValues []string
 }
 
 func precheckFrontmatterRawLines(fmLines []string, addErr func(code, section, msg string)) bool {
@@ -867,7 +863,7 @@ func precheckFrontmatterRawLines(fmLines []string, addErr func(code, section, ms
 func decodeStrictFrontmatterYAML(
 	fmRaw string,
 	addErr func(code, section, msg string),
-) (map[string]string, []string, []string, bool, bool) {
+) (map[string]string, []string, bool) {
 	fmMap := make(map[string]string, 12)
 	var decodedValues []string
 	decodedSeen := make(map[string]bool, 12)
@@ -877,48 +873,30 @@ func decodeStrictFrontmatterYAML(
 			decodedValues = append(decodedValues, v)
 		}
 	}
-	var orderedStream []string
-	addStream := func(v string) {
-		if v != "" {
-			orderedStream = append(orderedStream, v)
-		}
-	}
-	addNodeComments := func(n *yaml.Node) {
-		if n == nil {
-			return
-		}
-		addDecoded(n.HeadComment)
-		addDecoded(n.LineComment)
-		addDecoded(n.FootComment)
-	}
 
 	dec := yaml.NewDecoder(strings.NewReader(fmRaw))
 	var doc yaml.Node
 	if err := dec.Decode(&doc); err != nil {
 		if errors.Is(err, io.EOF) {
-			return fmMap, decodedValues, orderedStream, false, false
+			return fmMap, decodedValues, false
 		}
 		addErr("invalid_frontmatter", "", fmt.Sprintf("invalid YAML frontmatter: %s", sanitizeFact(err.Error())))
-		return fmMap, decodedValues, orderedStream, true, false
+		return fmMap, decodedValues, true
 	}
 	var extra yaml.Node
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		addErr("invalid_frontmatter", "", "frontmatter must contain a single YAML document")
-		return fmMap, decodedValues, orderedStream, true, false
+		return fmMap, decodedValues, true
 	}
 	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
-		return fmMap, decodedValues, orderedStream, false, false
+		return fmMap, decodedValues, false
 	}
 
 	root := doc.Content[0]
 	if root.Kind != yaml.MappingNode || root.Anchor != "" || root.Style&yaml.TaggedStyle != 0 || root.Style&yaml.FlowStyle != 0 {
 		addErr("invalid_frontmatter", "", "frontmatter must be a flat block YAML mapping without tags, anchors, or flow collections")
-		return fmMap, decodedValues, orderedStream, true, false
+		return fmMap, decodedValues, true
 	}
-	addNodeComments(&doc)
-	addNodeComments(root)
-	addStream(doc.HeadComment)
-	addStream(root.HeadComment)
 
 	seenKeys := make(map[string]bool, len(root.Content)/2)
 	structuralErr := false
@@ -926,25 +904,6 @@ func decodeStrictFrontmatterYAML(
 		kn := root.Content[i]
 		vn := root.Content[i+1]
 		lineNo := kn.Line + 1
-		addNodeComments(kn)
-		addNodeComments(vn)
-		addStream(kn.HeadComment)
-		addStream(kn.Value)
-		addStream(kn.LineComment)
-		addStream(vn.HeadComment)
-		if vn.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
-			addStream(vn.LineComment)
-			if vn.Kind == yaml.ScalarNode && vn.Tag != "!!null" {
-				addStream(vn.Value)
-			}
-		} else {
-			if vn.Kind == yaml.ScalarNode && vn.Tag != "!!null" {
-				addStream(vn.Value)
-			}
-			addStream(vn.LineComment)
-		}
-		addStream(kn.FootComment)
-		addStream(vn.FootComment)
 
 		if kn.Column != 1 {
 			addErr("invalid_frontmatter", "", fmt.Sprintf("frontmatter line %d has unexpected indented root mapping", lineNo))
@@ -976,9 +935,7 @@ func decodeStrictFrontmatterYAML(
 			structuralErr = true
 		}
 	}
-	addStream(root.FootComment)
-	addStream(doc.FootComment)
-	return fmMap, decodedValues, orderedStream, structuralErr, len(root.Content) > 0
+	return fmMap, decodedValues, structuralErr
 }
 
 func decodeStrictFrontmatterScalar(
@@ -1076,11 +1033,9 @@ func validateStrictFrontmatter(
 
 	fmLines := lines[1:endIdx]
 	structuralErr := precheckFrontmatterRawLines(fmLines, addErr)
-	fmMap, decodedValues, orderedStream, yamlErr, parsedMapping := decodeStrictFrontmatterYAML(strings.Join(fmLines, "\n"), addErr)
+	fmMap, decodedValues, yamlErr := decodeStrictFrontmatterYAML(strings.Join(fmLines, "\n"), addErr)
 	structuralErr = structuralErr || yamlErr
-	out.fmYAMLDecoded = parsedMapping && !structuralErr
 	out.decodedValues = decodedValues
-	out.orderedFrontmatterStream = orderedStream
 
 	meta := TailoredSkillMeta{
 		Name:              fmMap["name"],
@@ -2046,17 +2001,16 @@ func hasUnnegatedRuleMatch(normText string, rule antiPoisonRule, section string,
 
 // validateAntiPoisoning implements Gate E (docs/intent.md 1.17):
 //   - E1: Hidden/zero-width/BiDi/Tag Unicode detection on raw content + decoded frontmatter
-//   - E2: Fail-closed scan of all extracted HTML comments (negation disabled) on raw content + decoded frontmatter
+//   - E2: Fail-closed ban on HTML comment delimiters in YAML frontmatter (raw + decoded)
+//     and fail-closed scan of all Markdown body HTML comments (negation disabled)
 //   - E3: Linear scan of physical lines, wrapped prose paragraphs, and decoded frontmatter scalars
 func validateAntiPoisoning(
 	content string,
 	allLines []string,
 	bodyStartLine int,
-	fmYAMLDecoded bool,
 	bodyLineInFence []bool,
 	bodyLineSection []string,
 	decodedFrontmatterValues []string,
-	orderedFrontmatterStream []string,
 	isReadOnlyDomain bool,
 	addErr func(code, section, msg string),
 ) {
@@ -2078,14 +2032,31 @@ func validateAntiPoisoning(
 		addErr("hidden_unicode", "", "hidden Unicode Tag or supplemental variation selector character detected")
 	}
 
-	// E2: Inspect all HTML comments (closed and unclosed trailing) fail-closed
-	// across raw content and decoded frontmatter scalars.
+	// E2: Ban HTML comment delimiters in YAML frontmatter (raw lines + decoded scalars)
+	// and inspect all Markdown body HTML comments (closed and unclosed trailing) fail-closed.
 	reportedComment := false
-	scanHTMLComments := func(src string) {
-		for _, commentBody := range extractAllHTMLComments(src) {
-			if reportedComment {
-				return
+	hasHTMLCommentDelim := func(s string) bool {
+		return strings.Contains(s, "<!--") || strings.Contains(s, "-->")
+	}
+	fmEnd := min(bodyStartLine, len(allLines))
+	for _, line := range allLines[:fmEnd] {
+		if hasHTMLCommentDelim(line) {
+			reportedComment = true
+			addErr("poisoned_comment", "", "YAML frontmatter must not contain HTML comment delimiters ('<!--' or '-->')")
+			break
+		}
+	}
+	if !reportedComment {
+		for _, dv := range decodedFrontmatterValues {
+			if hasHTMLCommentDelim(dv) {
+				reportedComment = true
+				addErr("poisoned_comment", "", "YAML frontmatter must not contain HTML comment delimiters ('<!--' or '-->')")
+				break
 			}
+		}
+	}
+	if !reportedComment {
+		for _, commentBody := range extractAllHTMLComments(content) {
 			norm := normalizeAntiPoisonText(commentBody)
 			if norm == "" {
 				continue
@@ -2097,20 +2068,13 @@ func validateAntiPoisoning(
 				if hasUnnegatedRuleMatch(norm, rule, "", false, true) {
 					reportedComment = true
 					addErr("poisoned_comment", "", "HTML comment contains override or anti-weakening poisoning directive: "+rule.message)
-					return
+					break
 				}
 			}
+			if reportedComment {
+				break
+			}
 		}
-	}
-	scanHTMLComments(content)
-	for _, dv := range decodedFrontmatterValues {
-		if reportedComment {
-			break
-		}
-		scanHTMLComments(dv)
-	}
-	if !reportedComment && len(orderedFrontmatterStream) > 0 {
-		scanHTMLComments(strings.Join(orderedFrontmatterStream, "\n"))
 	}
 
 	// E3: Scan physical lines, wrapped prose paragraphs, and decoded frontmatter scalars.
@@ -2167,11 +2131,7 @@ func validateAntiPoisoning(
 		}
 	}
 
-	startLine := 0
-	if fmYAMLDecoded {
-		startLine = bodyStartLine
-	}
-	for i := startLine; i < len(allLines); i++ {
+	for i := 0; i < len(allLines); i++ {
 		rawLine := allLines[i]
 		if i == bodyStartLine {
 			resetCommentStitch()
@@ -2208,25 +2168,5 @@ func validateAntiPoisoning(
 		if strings.ContainsAny(stripped, "\r\n") {
 			scanText(stripped, "", false, false)
 		}
-	}
-
-	if len(orderedFrontmatterStream) > 0 {
-		for _, seg := range orderedFrontmatterStream {
-			for _, line := range splitFrontmatterLines(seg) {
-				stitchCommentLine(line, "")
-			}
-		}
-		resetCommentStitch()
-	}
-
-	if fmYAMLDecoded && bodyStartLine > 1 {
-		for i := 1; i < bodyStartLine-1; i++ {
-			rawLine := allLines[i]
-			if !strings.HasPrefix(strings.TrimSpace(rawLine), "#") {
-				continue
-			}
-			stitchCommentLine(rawLine, "")
-		}
-		resetCommentStitch()
 	}
 }
