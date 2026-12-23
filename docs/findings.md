@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `fix/pre-v200-release-hardening` | Dec 23, 2026, 3:09 PM CST | In Progress (Round 4) | Round 2 clean sweep (0/0/0/0) for fix/windows-allow-once-lock-retry |
+| `fix/pre-v200-release-hardening` | Dec 23, 2026, 3:09 PM CST | Completed (Dec 23, 2026, 5:41 PM CST) | Pre-v2.0.0 security hardening, resolved-nits archive, and zero-PR-until-clean release audit rule closure — Step (3) branch-scoped sweep and Step (4) full-release-scope (main..HEAD) independent security audit cleared 0 Critical \| 0 High \| 0 Medium \| 0 Low. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -33,19 +33,12 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R7-2` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — replaced inline git -c alias.* unwrapping with strict fail-closed shell_parse_limit (before allow-once) across all inline alias channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*), eliminating custom alias splitting and chained-alias bypasses. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `W2A-R1-D1` | Dropped | — | Dropped | Security SEC-2A-2 — Dropped: Duplicate of W2A-R1-2 (PERF-R1-1). (Dec 21, 2026, 11:57 PM CST) |
 | `W2A-R1-D2` | Dropped | — | Dropped | Code Review coverage.md note — Dropped: Out-of-bar — expected consequence of owner-approved Wave 2A D-A1/D-A3 purge unifying Python onto statement-level DocReaderModeLexer. (Dec 21, 2026, 11:57 PM CST) |
-| `PRE200-R1-CR-1` | Keep | Bar #1 (Bug) | Fixed | internal/gitutil/staged.go:1104-1126 — LoadPrefix passed unnormalized gitPrefix to ListStagedEntries while caching normalized normPrefix in s.queried; fixed via shared normalizeStagedGitPath before CheckAncestors/ListStagedEntries and pinning tests in engines_test.go. |
-| `PRE200-R1-PERF-1` | Keep | Bar #1 (Performance) | Fixed | internal/gitutil/staged.go:1068 — CheckAncestors called LoadPaths with literal directory pathspecs dumping entire subtrees; fixed via separate checkedAncestors, depth-grouped atomic (literal, exclude) pairs with metacharacter sentinel, and pinning tests in engines_test.go. |
-| `PRE200-R1-SEC-1` | Keep | Bar #3 (Security) | Fixed | internal/sweepprep/sweepprep.go:2005-2008 — tailBuffer.snapshotWithPEM len(cleanSeam)-len(cleanFirst) under-counted seamSplit on cross-seam OSC/CSI/DCS escapes; fixed via exact single-pass gitutil.StripTerminalControlsMultilineWithSplit and pinning tests in engines_test.go and sweepprep_test.go. |
-| `PRE200-R1-PERF-2` | Keep | Bar #1 (Performance) | Fixed | internal/hooks/guard_subagent.go:2052 — matchSubagentBlockedNewPaths used uncapped FindAllStringSubmatch(text, -1) on large prompts; fixed via streaming RE2 FindStringSubmatchIndex + strings.IndexByte skip-ahead and pinning tests in guard_test.go. |
-| `PRE200-R1-REF-1` | Keep | Simplify (Rule-of-Three) | Fixed | internal/nits/nits_test.go:2782-3086 — 3rd inline copy of runGit+hashBlob closures in TestLintNitsHygieneAndConfigMatrix; deduplicated into runNitsTestGit and hashNitsTestBlob. |
-| `PRE200-R1-REF-2` | Keep | Simplify (Rule-of-Three) | Fixed | internal/sweepprep/sweepprep_test.go:2479-2590 — 5x repeated chunked tailBuffer loops in PRE200_SEC_8_tailBuffer_evicted_PEM_state; deduplicated into local feedTailChunks closure. |
-| `PRE200-R2-LANE-B-1` | Keep | Bar #3 (Security) | Fixed | internal/skills/validate.go:2078-2085 — Gate E3 decodedFrontmatterValues loop omitted stripHTMLCommentsFromLine (plus multiline body/paragraph comment splitting and CR-only frontmatter escapes); fixed whole class using existing stripHTMLCommentsFromLine, multiline comment stitching in allLines and buildWrappedParagraphs, and pinning regression tests in validate_test.go. |
-| `PRE200-R3-1` | Keep | Bar #3 (Security) | Fixed | internal/skills/validate.go — yaml.v4 drops middle blocks of 3+ blank-line-separated YAML # comments, breaking Round 3 orderedFrontmatterStream/raw-# split; fixed via owner-approved Option A fail-closed structural ban on <!-- and --> in YAML frontmatter (raw + decoded), restoring unconditional startLine=0 and deleting orderedFrontmatterStream/raw-# split. |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `fix/pre-v200-release-hardening` | Dec 23, 2026, 3:09 PM CST | Dec 23, 2026, 5:41 PM CST | — | Pre-v2.0.0 security hardening, resolved-nits archive, and zero-PR-until-clean release audit rule closure — Step (3) branch-scoped sweep and Step (4) full-release-scope (main..HEAD) independent security audit cleared 0 Critical \| 0 High \| 0 Medium \| 0 Low. |
 | `fix/windows-allow-once-lock-retry` | Dec 23, 2026, 1:21 PM CST | Dec 23, 2026, 1:30 PM CST | — | Round 2 clean sweep (0/0/0/0) for fix/windows-allow-once-lock-retry |
 | `feat/subagent-domain-mismatch-guard` | Dec 23, 2026, 10:00 AM CST | Dec 23, 2026, 10:48 AM CST | — | Round 4 clean sweep (0/0/0/0/0) for feat/subagent-domain-mismatch-guard |
 | `refactor/wave3b-shared-walker-go-ast-and-simplify-cleanup` | Dec 22, 2026, 10:46 PM CST | Dec 22, 2026, 11:23 PM CST | — | Wave 3B (Hard-Blocker compliant): added shared bounded os.Root walker/reader in internal/fsutil/walk_root.go, migrated Go simplify analysis onto stdlib go/parser+go/ast+go/scanner in internal/simplify/go_ast.go, and consolidated non-lexer boilerplate across simplify, prescreens, sweepprep, testparity, checkbar, and testparsers. Cleared Round 3 frozen sweep (0/0/0/0/0) and 34/34 -race packages. |
