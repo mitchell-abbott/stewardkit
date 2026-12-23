@@ -37,6 +37,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `R1-3` | Keep | Bar #1 (Medium) | Fixed | internal/hooks/guard_subagent.go — Aligned subagent_domain_mismatch CLI matrix (exempt init --detect, remove nonexistent skills --check, add uninstall-repo), fixed =-joined quoted flag values, decomposed inspectSubagentStewardkitCmd, and synced docs |
 | `R2-1` | Keep | Bar #1 (High) | Fixed | internal/hooks/guard_subagent.go — Eliminated quadratic prefix re-scanning in extractLoadedSkillDomainsFromText via monotonic prefixScanned cursor and lossless .md precheck in extractSubagentSkillPaths |
 | `R2-2` | Keep | Bar #1 (Medium) | Fixed | internal/hooks/guard_subagent.go — Resolved per-prompt explicit or unambiguous placeholder domains before merging swarm tasks and sibling prompt keys so multi-line placeholder bindings cannot be dropped |
+| `R3-1` | Keep | Bar #4 (Low) | Fixed | docs/how-it-works.md & CHANGELOG.md — Clarified that nits add and nits resolve always deny under subagent_domain_mismatch even with --dry-run, matching guard_subagent.go and docs/configuration.md |
 
 ## Completed Branches
 
