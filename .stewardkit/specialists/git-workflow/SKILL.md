@@ -6,7 +6,7 @@ domain: git-workflow
 stewardkit_version: "1.3.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "deeee62734d2a4dcc9ef69b4b908db6f2a1e1ad1d3e859b34e7d70a9b9c60353"
-generated_at: "2026-12-23T02:00:00Z"
+generated_at: "2026-12-23T16:00:00Z"
 promoted_from: "cache:6b6f47094b338803/git-workflow"
 promoted_at: "2026-12-16T01:46:39Z"
 ---
@@ -67,6 +67,7 @@ All PR target branches are enforced deterministically by `.github/workflows/pr-t
 - **Omitting `--base release/next` on `stewardkit check-bar` / `stewardkit sweep-verify`:** Defaulting `--base` to `main` on a `release/next` PR pulls unrelated queued commits from `release/next` into `protected_files`, `sweep_receipt`, and prescreen diff scans.
 - **Chaining mutating git/`gh` commands or embedding `$(...)` in PR bodies:** Masks partial failures, breaks shell escaping on Markdown fences, and violates standalone command hygiene.
 - **Mutating `.stewardkit/specialists/` or repository files during a frozen review sweep:** Editing or committing files while read-only reviewers are inspecting a frozen diff corrupts diff provenance and invalidates the sweep.
+- **Mutating repository content or running content-mutating `stewardkit` commands:** Editing repository content or executing content-mutating `stewardkit` commands (`nits add`, `nits resolve`, `nits archive`, `findings record`, `findings drop`, `findings complete`, `findings archive`, `check-tests --write` / `--prune-extra`, `sync` without `--check`/`--dry-run`, `skills sync-metadata` / `promote`, `init`, `scaffold-ci`, `uninstall-repo`) instead of refusing out-of-domain content mutations and bouncing them back to the Lead to delegate to the matched domain specialist (`documentation` for `docs/`, `docs/nits/`, `docs/findings.md`; `backend` for code; etc.).
 
 ## Security & Performance Pitfalls
 
@@ -113,6 +114,7 @@ Run every command below as a standalone invocation (no shell chaining or `$(...)
 
 ## Workflow & Bar Guardrails
 
+- **Strict Negative Scope Boundary (Git/Branch/PR Lifecycle Only):** This specialist owns git, branch, and PR lifecycle operations ONLY — NEVER edit repository content or execute content-mutating `stewardkit` commands (`nits add`, `nits resolve`, `nits archive`, `findings record`, `findings drop`, `findings complete`, `findings archive`, `check-tests --write` / `--prune-extra`, `sync` without `--check`/`--dry-run`, `skills sync-metadata` / `promote`, `init`, `scaffold-ci`, `uninstall-repo`); refuse out-of-domain content mutations and bounce them back to the Lead to delegate to the matched domain specialist (`documentation` for `docs/`, `docs/nits/`, `docs/findings.md`; `backend` for code; etc.). Enforced deterministically on subagent spawns by `stewardkit hooks guard` (`subagent_domain_mismatch`).
 - **Hard Ban #1 (Delegation Integrity):** When subagents are active (`subagents`, or `auto` with subagents), the Lead never edits repository files or runs mutating git/PR commands directly — this specialist owns all git/PR mutations. Under `single-agent` fallback, never fabricate delegation.
 - **Hard Ban #2 (No Un-Swept Post-Sweep Pushes & No Pre-CI Merges):** Never push any post-sweep code or test edit (even 1 line) without a fresh re-sweep (`stewardkit sweep-prep --prev-sha <prior-head>` + fresh read-only re-review + triage) clearing to 0 kept findings. Zero-code/test rounds touching only `bar.exempt_review_files` (`docs/findings.md`, `docs/nits/**`) do not trigger a re-sweep. Never merge PRs before required CI/status checks pass and `stewardkit check-bar` + `stewardkit sweep-verify` report `ok: true`.
 - **Hard Ban #3 (Independent Triage & Round 2+ Fix Verification):** Never commit or push Round 2+ fixes (when `profile != "light"`) before independent triage and pre-commit Fix-Verification Triage (`stewardkit sweep-prep --pre-commit`) verify full-class resolution and zero regressions.

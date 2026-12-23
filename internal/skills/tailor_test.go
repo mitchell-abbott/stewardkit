@@ -2315,8 +2315,12 @@ func TestDomainBlueprintsAllCanonicalAndCustom(t *testing.T) {
 		!strings.Contains(strings.Join(gitBP.CoreMethodology, "\n"), "on-delivery") ||
 		!strings.Contains(strings.Join(gitBP.CoreMethodology, "\n"), "every-commit") ||
 		!strings.Contains(strings.Join(gitBP.FailureModes, "\n"), "git.push_policy") ||
-		!strings.Contains(strings.Join(gitBP.WorkflowGuardrails, "\n"), "git.push_policy") {
-		t.Fatalf("git-workflow blueprint missing git.push_policy methodology/failure-modes/guardrails: %+v", gitBP)
+		!strings.Contains(strings.Join(gitBP.FailureModes, "\n"), "stewardkit nits add/resolve/archive") ||
+		!strings.Contains(strings.Join(gitBP.FailureModes, "\n"), "stewardkit uninstall-repo") ||
+		!strings.Contains(strings.Join(gitBP.WorkflowGuardrails, "\n"), "git.push_policy") ||
+		!strings.Contains(strings.Join(gitBP.WorkflowGuardrails, "\n"), "uninstall-repo") ||
+		!strings.Contains(strings.Join(gitBP.WorkflowGuardrails, "\n"), "NEVER edit repository content or run content-mutating") {
+		t.Fatalf("git-workflow blueprint missing git.push_policy or negative-scope-boundary guardrails: %+v", gitBP)
 	}
 
 	// Mutating returned blueprint must not mutate package-level state.

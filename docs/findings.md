@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `refactor/wave3b-shared-walker-go-ast-and-simplify-cleanup` | Dec 22, 2026, 10:46 PM CST | Completed (Dec 22, 2026, 11:23 PM CST) | Wave 3B (Hard-Blocker compliant): added shared bounded os.Root walker/reader in internal/fsutil/walk_root.go, migrated Go simplify analysis onto stdlib go/parser+go/ast+go/scanner in internal/simplify/go_ast.go, and consolidated non-lexer boilerplate across simplify, prescreens, sweepprep, testparity, checkbar, and testparsers. Cleared Round 3 frozen sweep (0/0/0/0/0) and 34/34 -race packages. |
+| `feat/subagent-domain-mismatch-guard` | Dec 23, 2026, 10:00 AM CST | Completed (Dec 23, 2026, 10:48 AM CST) | Round 4 clean sweep (0/0/0/0/0) for feat/subagent-domain-mismatch-guard |
 
 ## Active Branch Steps & Kept Findings
 
@@ -20,6 +20,8 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Round 2 Frozen Re-Review, Independent Triage, & Round 3 Class Fix (Dec 22, 2026, 5:45 PM CST):** R2-SEC-1: Removed hasRawDotDotSegment fail-open bailouts across lexicalRelWithinResolvedRoot, lexicalPreToolUseRelPath, and normalizeSubagentCandidatePath (switching candidate tilde expansion to expandGuardUserPath while keeping SKILL.md helpers fail-closed on '..'), extracted shared buildWinTargetCandidate from guard.go into guard_subagent.go for Windows drive/root-relative parity, passed effectiveCwd for subdir '..' subagent prompt normalization, and tightened filterMissingOrUnsafeInRoot to enforce cand.isDir on regular-file directory probes.
 - **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 22, 2026, 8:48 PM CST):** internal/hooks/git_run.go:1184, internal/findings/hygiene.go:176 — Pre-push findings_hygiene inspected checked-out HEAD/working tree instead of each pushed commit tree/ref, failed open on detached HEAD RequireCompleted, and failed open on unknown push_policy. Fix: Added CommitRef commit-tree/archive loader in findings.CheckFindingsHygiene, failed closed on detached HEAD RequireCompleted and unknown push_policy, and validated every non-delete pushed branch update in checkPrePushFindingsHygiene.
 - **Wave 3B Round 1 Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 22, 2026, 10:46 PM CST):** internal/simplify/go_ast.go:468-493 — goBlocksIdentical copied []byte(content[s1:e1]) on every nested if/else before token capping and re-scanned large comments/literals quadratically. Fix: Convert srcBytes once in analyzeGoFileAST, pass zero-copy subslices, and enforce per-branch plus per-file byte-scan budgets.
+- **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 23, 2026, 10:00 AM CST):** internal/hooks/guard_subagent.go — Unified abs-path os.Root confinement checking lexicalRelWithinResolvedRoot before ValidateDirPathNoSymlinkLeaf to block in-repo intermediate symlink bypasses and remove duplicated confinement clone
+- **Round 2 Frozen Re-Review, Independent Triage, & Round 3 Class Fixes (Dec 23, 2026, 10:28 AM CST):** internal/hooks/guard_subagent.go — Eliminated quadratic prefix re-scanning in extractLoadedSkillDomainsFromText via monotonic prefixScanned cursor and lossless .md precheck in extractSubagentSkillPaths
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -35,6 +37,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/subagent-domain-mismatch-guard` | Dec 23, 2026, 10:00 AM CST | Dec 23, 2026, 10:48 AM CST | — | Round 4 clean sweep (0/0/0/0/0) for feat/subagent-domain-mismatch-guard |
 | `refactor/wave3b-shared-walker-go-ast-and-simplify-cleanup` | Dec 22, 2026, 10:46 PM CST | Dec 22, 2026, 11:23 PM CST | — | Wave 3B (Hard-Blocker compliant): added shared bounded os.Root walker/reader in internal/fsutil/walk_root.go, migrated Go simplify analysis onto stdlib go/parser+go/ast+go/scanner in internal/simplify/go_ast.go, and consolidated non-lexer boilerplate across simplify, prescreens, sweepprep, testparity, checkbar, and testparsers. Cleared Round 3 frozen sweep (0/0/0/0/0) and 34/34 -race packages. |
 | `refactor/remove-wrapper-commands-and-harden-findings-hygiene` | Dec 22, 2026, 8:48 PM CST | Dec 22, 2026, 9:45 PM CST | — | Removed 7 redundant wrapper/sync commands (deliver, check-delivery, branch, checkpoint, cleanup, simplify-proof, nits sync-github) and scaffold-ci --with-sync-nits, hardened findings complete and pre-push/check-bar findings_hygiene, and deleted all 406 synced nit GitHub issues and 12 nit labels. Cleared Round 3 frozen sweep (0/0/0/0/0) and full -race test suite. |
 | `feat/hard-blocker-enforcement-gates` | Dec 22, 2026, 5:19 PM CST | Dec 22, 2026, 7:31 PM CST | `f284eae` | 4-layer Hard-Blocker and architectural-ratchet enforcement gates (#515) cleared Round 4 frozen sweep (0/0/0/0/0) and 7/7 CI. |
