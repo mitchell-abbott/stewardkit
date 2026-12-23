@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -710,12 +711,56 @@ func isDeleteFileTool(toolLower string) bool {
 	}
 }
 
+// buildWinTargetCandidate constructs a normalized Windows target candidate path
+// for relative, drive-relative (`C:rel`), root-relative (`\repo\rel`), and
+// anchored Windows paths. When handled is true, the caller must stop and use
+// the returned (inside, unresolvable) decision directly.
+func buildWinTargetCandidate(resolvedRoot, base, expanded string) (candidate string, inside, unresolvable, handled bool) {
+	if base == "" {
+		base = resolvedRoot
+	}
+	switch {
+	case !fsutil.IsAnchoredPath(expanded):
+		return fsutil.JoinPreservingRaw(base, expanded), false, false, false
+	case len(expanded) >= 2 && isASCIIAlphaByte(expanded[0]) && expanded[1] == ':' &&
+		(len(expanded) == 2 || (expanded[2] != '/' && expanded[2] != '\\')):
+		// Windows drive-relative path (e.g. `C:docs\intent.md`).
+		candVol := expanded[:2]
+		baseVol, _ := splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(base, `\`, "/")))
+		rootVol, _ := splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(resolvedRoot, `\`, "/")))
+		if strings.EqualFold(candVol, baseVol) {
+			return fsutil.JoinPreservingRaw(base, expanded[2:]), false, false, false
+		}
+		if runtime.GOOS == "windows" {
+			absCand, absErr := filepath.Abs(expanded)
+			if absErr != nil {
+				return "", true, true, true
+			}
+			return absCand, false, false, false
+		}
+		if strings.EqualFold(candVol, rootVol) {
+			return "", true, true, true
+		}
+		return "", false, false, true
+	case (strings.HasPrefix(expanded, "/") || strings.HasPrefix(expanded, `\`)) &&
+		!strings.HasPrefix(expanded, `\\`) && !strings.HasPrefix(expanded, "//"):
+		// Windows root-relative path (e.g. `\repo\docs\intent.md`).
+		vol, _ := splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(base, `\`, "/")))
+		if vol == "" {
+			vol, _ = splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(resolvedRoot, `\`, "/")))
+		}
+		return vol + expanded, false, false, false
+	default:
+		return expanded, false, false, false
+	}
+}
+
 // lexicalRelWithinResolvedRoot returns the lexical repository-relative POSIX path
 // for absCand when absCand resides under resolvedRoot (handling OS-level root
 // aliases such as macOS /var -> /private/var without following symlinks inside
 // the repository).
 func lexicalRelWithinResolvedRoot(resolvedRoot, absCand, platform string) (string, bool) {
-	if resolvedRoot == "" || absCand == "" || hasRawDotDotSegment(absCand) {
+	if resolvedRoot == "" || absCand == "" {
 		return "", false
 	}
 	if rel, inside := containmentRelativePath(resolvedRoot, absCand, platform); inside {
@@ -746,26 +791,25 @@ func lexicalRelWithinResolvedRoot(resolvedRoot, absCand, platform string) (strin
 
 func lexicalPreToolUseRelPath(resolvedRoot, baseDir, rawTarget, tildeHome, platform string) (string, bool) {
 	trimmed := strings.TrimSpace(rawTarget)
-	if trimmed == "" || resolvedRoot == "" || strings.ContainsRune(trimmed, 0) || hasRawDotDotSegment(trimmed) {
+	if trimmed == "" || resolvedRoot == "" || strings.ContainsRune(trimmed, 0) {
 		return "", false
 	}
 	expanded, err := expandGuardUserPath(trimmed, tildeHome)
-	if err != nil || strings.ContainsRune(expanded, 0) || hasRawDotDotSegment(expanded) {
+	if err != nil || strings.ContainsRune(expanded, 0) {
 		return "", false
 	}
 	base := baseDir
 	if base == "" {
 		base = resolvedRoot
 	}
-	var candidate string
 	if isWinPlatform(platform) {
-		if !fsutil.IsAnchoredPath(expanded) {
-			candidate = fsutil.JoinPreservingRaw(base, expanded)
-		} else {
-			candidate = expanded
+		candidate, _, _, handled := buildWinTargetCandidate(resolvedRoot, base, expanded)
+		if handled {
+			return "", false
 		}
 		return containmentRelativePath(resolvedRoot, candidate, platform)
 	}
+	var candidate string
 	if !filepath.IsAbs(expanded) {
 		candidate = fsutil.JoinPreservingRawSegments(base, fsutil.SplitRawSegmentsOS(expanded))
 	} else {
@@ -804,7 +848,7 @@ func filterMissingOrUnsafeInRoot(resolvedRoot string, candidates []subagentPathC
 		if res.Exists {
 			_ = res.Close()
 		}
-		if !res.Exists || res.IsSymlinkOrJunction {
+		if !res.Exists || res.IsSymlinkOrJunction || (cand.isDir && !res.IsDir) {
 			hits = append(hits, cand.display)
 		}
 	}
@@ -932,34 +976,42 @@ func cleanPromptPathToken(raw string) string {
 }
 
 func normalizeSubagentCandidatePath(
-	raw, resolvedRoot string,
+	raw, resolvedRoot, effectiveCwd string,
 	opts GuardOptions,
 	absLookups *int,
 ) (rel string, isDir bool, ok bool) {
 	cand := cleanPromptPathToken(raw)
-	if cand == "" || strings.HasPrefix(cand, "-") || strings.ContainsAny(cand, "*?\x00") || hasRawDotDotSegment(cand) {
+	if cand == "" || strings.HasPrefix(cand, "-") || strings.ContainsAny(cand, "*?\x00") {
 		return "", false, false
 	}
+	winPlat := isWinPlatform(opts.Platform)
+	isDir = strings.HasSuffix(cand, "/") || (winPlat && strings.HasSuffix(cand, `\`))
 	if strings.HasPrefix(cand, "~/") || strings.HasPrefix(cand, `~\`) {
-		expanded, expandedOK := expandSkillTildePath(cand, opts.HomeDir)
-		if !expandedOK {
+		expanded, err := expandGuardUserPath(cand, resolveFirstTildeHome(opts))
+		if err != nil || strings.ContainsRune(expanded, 0) {
 			return "", false, false
 		}
 		cand = expanded
 	}
-	winPlat := isWinPlatform(opts.Platform)
-	isDir = strings.HasSuffix(cand, "/") || (winPlat && strings.HasSuffix(cand, `\`))
 
 	isAbs := filepath.IsAbs(cand) || strings.HasPrefix(cand, "/") || (winPlat && fsutil.IsAnchoredPath(cand))
 	if isAbs {
-		relPath, inside := containmentRelativePath(resolvedRoot, cand, opts.Platform)
+		normCand := cand
+		if winPlat {
+			built, _, _, handled := buildWinTargetCandidate(resolvedRoot, effectiveCwd, cand)
+			if handled {
+				return "", false, false
+			}
+			normCand = built
+		}
+		relPath, inside := containmentRelativePath(resolvedRoot, normCand, opts.Platform)
 		if !inside && !winPlat && *absLookups < maxSubagentAbsCanonicalizeLookups {
 			*absLookups++
-			if lexRel, lexOK := lexicalRelWithinResolvedRoot(resolvedRoot, cand, opts.Platform); lexOK {
+			if lexRel, lexOK := lexicalRelWithinResolvedRoot(resolvedRoot, normCand, opts.Platform); lexOK {
 				relPath, inside = lexRel, true
 			} else {
-				canonical := canonicalizeStoreDirForMatch(cand)
-				if canonical != cand {
+				canonical := canonicalizeStoreDirForMatch(normCand)
+				if canonical != normCand {
 					relPath, inside = containmentRelativePath(resolvedRoot, canonical, opts.Platform)
 				}
 			}
@@ -987,10 +1039,32 @@ func normalizeSubagentCandidatePath(
 			slashed = slashed[2:]
 		}
 		clean := path.Clean(slashed)
-		if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
-			return "", false, false
+		if clean == ".." || strings.HasPrefix(clean, "../") {
+			if effectiveCwd == "" {
+				return "", false, false
+			}
+			var lexRel string
+			var lexOK bool
+			if winPlat {
+				lexRel, lexOK = lexicalPreToolUseRelPath(resolvedRoot, effectiveCwd, cand, resolveFirstTildeHome(opts), opts.Platform)
+			} else {
+				joined := fsutil.JoinPreservingRawSegments(effectiveCwd, fsutil.SplitRawSegmentsOS(cand))
+				lexRel, lexOK = containmentRelativePath(resolvedRoot, joined, opts.Platform)
+				if !lexOK && *absLookups < maxSubagentAbsCanonicalizeLookups {
+					*absLookups++
+					lexRel, lexOK = lexicalPreToolUseRelPath(resolvedRoot, effectiveCwd, cand, resolveFirstTildeHome(opts), opts.Platform)
+				}
+			}
+			if !lexOK || lexRel == "" {
+				return "", false, false
+			}
+			rel = strings.TrimSuffix(lexRel, "/")
+		} else {
+			if clean == "" || clean == "." || strings.HasPrefix(clean, "/") {
+				return "", false, false
+			}
+			rel = strings.TrimSuffix(clean, "/")
 		}
-		rel = strings.TrimSuffix(clean, "/")
 	}
 	if rel == "" || rel == "." {
 		return "", false, false
@@ -1001,7 +1075,7 @@ func normalizeSubagentCandidatePath(
 	return rel, isDir, true
 }
 
-func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot string, patterns []string, opts GuardOptions) []string {
+func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd string, patterns []string, opts GuardOptions) []string {
 	if resolvedRoot == "" || len(prompts) == 0 || len(patterns) == 0 {
 		return nil
 	}
@@ -1025,7 +1099,7 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot string, pattern
 		if len(seenRaw) < maxSubagentSeenTokens {
 			seenRaw[raw] = true
 		}
-		rel, isDir, ok := normalizeSubagentCandidatePath(raw, resolvedRoot, opts, &absLookups)
+		rel, isDir, ok := normalizeSubagentCandidatePath(raw, resolvedRoot, effectiveCwd, opts, &absLookups)
 		if !ok {
 			return true
 		}
@@ -1155,7 +1229,7 @@ func checkPreToolUseSubagentSpawn(
 
 	if cfg.Mode == config.ModeProject && !nonGitGlobal && resolvedRoot != "" && len(cfg.Bar.BlockedNewGlobs) > 0 {
 		scanTexts := append(slices.Clone(prompts), extractSubagentTaskStrings(input.ToolInput)...)
-		if blockedHits := matchSubagentBlockedNewPaths(scanTexts, resolvedRoot, cfg.Bar.BlockedNewGlobs, opts); len(blockedHits) > 0 {
+		if blockedHits := matchSubagentBlockedNewPaths(scanTexts, resolvedRoot, effectiveCwd, cfg.Bar.BlockedNewGlobs, opts); len(blockedHits) > 0 {
 			required = append(required, requiredAllowOnce{
 				action: sweepreceipt.AllowActionProtectedFile,
 				rule:   "blocked_new_globs",

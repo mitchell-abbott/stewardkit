@@ -798,38 +798,10 @@ func resolveTargetNormalizedPath(resolvedRoot, baseDir, rawTarget, tildeHome, pl
 
 	var candidate string
 	if isWinPlatform(platform) {
-		switch {
-		case !fsutil.IsAnchoredPath(expanded):
-			candidate = fsutil.JoinPreservingRaw(base, expanded)
-		case len(expanded) >= 2 && isASCIIAlphaByte(expanded[0]) && expanded[1] == ':' &&
-			(len(expanded) == 2 || (expanded[2] != '/' && expanded[2] != '\\')):
-			// Windows drive-relative path (e.g. `C:docs\intent.md`).
-			candVol := expanded[:2]
-			baseVol, _ := splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(base, `\`, "/")))
-			rootVol, _ := splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(resolvedRoot, `\`, "/")))
-			if strings.EqualFold(candVol, baseVol) {
-				candidate = fsutil.JoinPreservingRaw(base, expanded[2:])
-			} else if runtime.GOOS == "windows" {
-				absCand, absErr := filepath.Abs(expanded)
-				if absErr != nil {
-					return "", "", true, true
-				}
-				candidate = absCand
-			} else if strings.EqualFold(candVol, rootVol) {
-				return "", "", true, true
-			} else {
-				return "", "", false, false
-			}
-		case (strings.HasPrefix(expanded, "/") || strings.HasPrefix(expanded, `\`)) &&
-			!strings.HasPrefix(expanded, `\\`) && !strings.HasPrefix(expanded, "//"):
-			// Windows root-relative path (e.g. `\repo\docs\intent.md`).
-			vol, _ := splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(base, `\`, "/")))
-			if vol == "" {
-				vol, _ = splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(resolvedRoot, `\`, "/")))
-			}
-			candidate = vol + expanded
-		default:
-			candidate = expanded
+		var earlyInside, earlyUnresolvable, handled bool
+		candidate, earlyInside, earlyUnresolvable, handled = buildWinTargetCandidate(resolvedRoot, base, expanded)
+		if handled {
+			return "", "", earlyInside, earlyUnresolvable
 		}
 
 		if runtime.GOOS != "windows" {

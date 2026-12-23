@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/hard-blocker-enforcement-gates` | Dec 22, 2026, 5:19 PM CST | Round 2 Fixes Applied (Awaiting Pre-Commit Fix-Verification Triage) | Wave 3A shared engines (gitutil.StagedSnapshot, porcelain, untracked_diff, fsutil os.Root walkers, internal/mdutil via goldmark, doublestar/v4 globs), go-toml/v2/unstable config backfill, and hooks guard B1/B2/B4 cleanups cleared frozen Round 3 sweep cleanly across code-review, security-audit, performance-audit, refactoring, and independent triage |
+| `feat/hard-blocker-enforcement-gates` | Dec 22, 2026, 5:19 PM CST | Round 3 Fixes Applied (Awaiting Pre-Commit Fix-Verification Triage) | Wave 3A shared engines (gitutil.StagedSnapshot, porcelain, untracked_diff, fsutil os.Root walkers, internal/mdutil via goldmark, doublestar/v4 globs), go-toml/v2/unstable config backfill, and hooks guard B1/B2/B4 cleanups cleared frozen Round 3 sweep cleanly across code-review, security-audit, performance-audit, refactoring, and independent triage |
 
 ## Active Branch Steps & Kept Findings
 
@@ -17,6 +17,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Round 2 Frozen Re-Review & Round 3 Class Fix (Dec 18, 2026, 6:54 PM CST):** internal/detect/, internal/scaffoldci/, internal/installer/, internal/cli/ — Added non-mutating defense-in-depth secret redaction across detect, scaffoldci, installer, all registered report/payload MarshalJSON structs, and CLI human/JSON wrappers (fixing embedded MarshalJSON ok-field promotion on skills promote/cache), locked class-wide via blanket reflection secret-injection in AllJSONReportStructsEmitNonNilArraysAndNoHTMLEscape.
 - **Round 1 Frozen Quad Review & Independent Triage (Dec 22, 2026, 1:33 PM CST):** internal/checkbar/gates_wave4a.go:786,1225,1943 — Unconditional StripFrontmatter: true leaves fencedMask/headingLines unpopulated on leading lines when a document opens with a thematic break.
 - **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 22, 2026, 5:19 PM CST):** T1 (CR-1/SEC-4): Aligned bar.ratchet_no_growth_globs runtime scope across docs/intent.md (1.30), docs/configuration.md, docs/how-it-works.md, skills/steward-orchestrate/SKILL.md, rules/AGENTS.md, README.md, and CHANGELOG.md (git diff --numstat across check-bar/sweep-prep/check-delivery/Git hooks; zero-subprocess hooks guard for bar.blocked_new_globs).
+- **Round 2 Frozen Re-Review, Independent Triage, & Round 3 Class Fix (Dec 22, 2026, 5:45 PM CST):** R2-SEC-1: Removed hasRawDotDotSegment fail-open bailouts across lexicalRelWithinResolvedRoot, lexicalPreToolUseRelPath, and normalizeSubagentCandidatePath (switching candidate tilde expansion to expandGuardUserPath while keeping SKILL.md helpers fail-closed on '..'), extracted shared buildWinTargetCandidate from guard.go into guard_subagent.go for Windows drive/root-relative parity, passed effectiveCwd for subdir '..' subagent prompt normalization, and tightened filterMissingOrUnsafeInRoot to enforce cand.isDir on regular-file directory probes.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -43,6 +44,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `HBG-R1-14` | Keep | Bar #1 | Fixed | T14 (REF-1): Deduplicated validateProjectGlobBarGate, ensurePorcelainCheckBarError, and anyPathMatches in internal/checkbar/gates_wave4a.go. |
 | `HBG-R1-15` | Keep | Bar #1 | Fixed | T15 (REF-2): Extracted shared resolveRequiredAllowOnce and blocked-new helpers from guard.go into guard_subagent.go, preserving Lead vs. subagent multi-rule deny wording parity while achieving net shrinkage on guard.go. |
 | `HBG-R1-16` | Keep | Bar #1 | Fixed | T16 (REF-3): Extracted wrapDiffNumstatErr in internal/gitutil/gitutil.go and cleaned up redundant Round 2 helper code. |
+| `HBG-R2-1` | Keep | Bar #3 | Fixed | R2-SEC-1: Removed hasRawDotDotSegment fail-open bailouts across lexicalRelWithinResolvedRoot, lexicalPreToolUseRelPath, and normalizeSubagentCandidatePath (switching candidate tilde expansion to expandGuardUserPath while keeping SKILL.md helpers fail-closed on '..'), extracted shared buildWinTargetCandidate from guard.go into guard_subagent.go for Windows drive/root-relative parity, passed effectiveCwd for subdir '..' subagent prompt normalization, and tightened filterMissingOrUnsafeInRoot to enforce cand.isDir on regular-file directory probes. |
 
 ## Completed Branches
 
