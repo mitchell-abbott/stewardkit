@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/subagent-domain-mismatch-guard` | Dec 23, 2026, 10:00 AM CST | Completed (Dec 23, 2026, 10:48 AM CST) | Round 4 clean sweep (0/0/0/0/0) for feat/subagent-domain-mismatch-guard |
+| `fix/windows-allow-once-lock-retry` | Dec 23, 2026, 1:21 PM CST | In Progress (Round 2) | Round 4 clean sweep (0/0/0/0/0) for feat/subagent-domain-mismatch-guard |
 
 ## Active Branch Steps & Kept Findings
 
@@ -32,6 +32,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R7-2` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — replaced inline git -c alias.* unwrapping with strict fail-closed shell_parse_limit (before allow-once) across all inline alias channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*), eliminating custom alias splitting and chained-alias bypasses. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `W2A-R1-D1` | Dropped | — | Dropped | Security SEC-2A-2 — Dropped: Duplicate of W2A-R1-2 (PERF-R1-1). (Dec 21, 2026, 11:57 PM CST) |
 | `W2A-R1-D2` | Dropped | — | Dropped | Code Review coverage.md note — Dropped: Out-of-bar — expected consequence of owner-approved Wave 2A D-A1/D-A3 purge unifying Python onto statement-level DocReaderModeLexer. (Dec 21, 2026, 11:57 PM CST) |
+| `WIN-R1-1` | Keep | Simplification (Low) | Fixed | internal/sweepreceipt/allow_once.go — Extracted retryTransientAllowOnceLockErr, retryOrWrapAllowOnceLockErr, handleAllowOnceOpenErr, and handleContendedAllowOnceLock to eliminate 3-site transient retry duplication and flatten acquireAllowOnceLockWithOptions |
 
 ## Completed Branches
 

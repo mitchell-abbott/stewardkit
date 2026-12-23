@@ -467,6 +467,103 @@ func acquireAllowOnceLock(
 	)
 }
 
+func retryTransientAllowOnceLockErr(
+	ctx context.Context,
+	err error,
+	deadline time.Time,
+	sleep *time.Duration,
+	isTransientErr func(error) bool,
+) (bool, error) {
+	if !isTransientErr(err) {
+		return false, nil
+	}
+	return waitForAllowOnceLockRetry(ctx, deadline, sleep)
+}
+
+func retryOrWrapAllowOnceLockErr(
+	ctx context.Context,
+	lockFullPath, op string,
+	opErr error,
+	deadline time.Time,
+	sleep *time.Duration,
+	isTransientErr func(error) bool,
+) (bool, error) {
+	retry, serr := retryTransientAllowOnceLockErr(ctx, opErr, deadline, sleep, isTransientErr)
+	if serr != nil {
+		return false, serr
+	}
+	if retry {
+		return true, nil
+	}
+	return false, wrapReceiptError(
+		opErr,
+		"unable to %s allow-once lock %s: %s",
+		op,
+		prescreens.RedactSecretsInText(lockFullPath),
+		prescreens.RedactSecretsInText(opErr.Error()),
+	)
+}
+
+func handleAllowOnceOpenErr(
+	ctx context.Context,
+	sweepsRoot *os.Root,
+	lockFullPath string,
+	openErr error,
+	deadline time.Time,
+	sleep *time.Duration,
+	isTransientErr func(error) bool,
+) (bool, error) {
+	if info, lerr := sweepsRoot.Lstat(allowOnceLockFileName); lerr == nil && (fsutil.IsInfoSymlinkOrJunction(info) || !info.Mode().IsRegular()) {
+		return false, newReceiptError(
+			"refusing non-regular or symlinked allow-once lock at %s",
+			prescreens.RedactSecretsInText(lockFullPath),
+		)
+	}
+	return retryOrWrapAllowOnceLockErr(ctx, lockFullPath, "acquire", openErr, deadline, sleep, isTransientErr)
+}
+
+func handleContendedAllowOnceLock(
+	ctx context.Context,
+	sweepsRoot *os.Root,
+	lockFullPath string,
+	nowFn func() time.Time,
+	deadline time.Time,
+	sleep *time.Duration,
+	reapedStale *bool,
+	isTransientErr func(error) bool,
+) (bool, error) {
+	info, lerr := sweepsRoot.Lstat(allowOnceLockFileName)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return true, nil
+		}
+		return retryOrWrapAllowOnceLockErr(ctx, lockFullPath, "inspect", lerr, deadline, sleep, isTransientErr)
+	}
+	if fsutil.IsInfoSymlinkOrJunction(info) || !info.Mode().IsRegular() {
+		return false, newReceiptError(
+			"refusing non-regular or symlinked allow-once lock at %s",
+			prescreens.RedactSecretsInText(lockFullPath),
+		)
+	}
+	if !*reapedStale && nowFn().Sub(info.ModTime()) > allowOnceLockStaleAge {
+		*reapedStale = true
+		_, rmErr := removeRegularFileInOpenRoot(sweepsRoot, allowOnceLockFileName, lockFullPath, "stale allow-once lock")
+		if rmErr == nil {
+			return true, nil
+		}
+		retry, serr := retryTransientAllowOnceLockErr(ctx, rmErr, deadline, sleep, isTransientErr)
+		if serr != nil {
+			return false, serr
+		}
+		if retry {
+			*reapedStale = false
+			return true, nil
+		}
+		return false, rmErr
+	}
+	return waitForAllowOnceLockRetry(ctx, deadline, sleep)
+}
+
 func acquireAllowOnceLockWithOptions(
 	ctx context.Context,
 	sweepsRoot *os.Root,
@@ -497,77 +594,18 @@ func acquireAllowOnceLockWithOptions(
 				releaseAllowOnceLock(sweepsRoot, lockFullPath, isTransientErr)
 			}, nil
 		}
-		if !errors.Is(err, os.ErrExist) {
-			if info, lerr := sweepsRoot.Lstat(allowOnceLockFileName); lerr == nil && (fsutil.IsInfoSymlinkOrJunction(info) || !info.Mode().IsRegular()) {
-				return nil, newReceiptError(
-					"refusing non-regular or symlinked allow-once lock at %s",
-					prescreens.RedactSecretsInText(lockFullPath),
-				)
-			}
-			if isTransientErr(err) {
-				retry, serr := waitForAllowOnceLockRetry(ctx, deadline, &sleep)
-				if serr != nil {
-					return nil, serr
-				}
-				if retry {
-					continue
-				}
-			}
-			return nil, wrapReceiptError(
-				err,
-				"unable to acquire allow-once lock %s: %s",
-				prescreens.RedactSecretsInText(lockFullPath),
-				prescreens.RedactSecretsInText(err.Error()),
-			)
-		}
 
-		info, lerr := sweepsRoot.Lstat(allowOnceLockFileName)
-		if lerr != nil {
-			if errors.Is(lerr, os.ErrNotExist) {
-				continue
-			}
-			if isTransientErr(lerr) {
-				retry, serr := waitForAllowOnceLockRetry(ctx, deadline, &sleep)
-				if serr != nil {
-					return nil, serr
-				}
-				if retry {
-					continue
-				}
-			}
-			return nil, wrapReceiptError(
-				lerr,
-				"unable to inspect allow-once lock %s: %s",
-				prescreens.RedactSecretsInText(lockFullPath),
-				prescreens.RedactSecretsInText(lerr.Error()),
-			)
+		var (
+			retry   bool
+			stepErr error
+		)
+		if !errors.Is(err, os.ErrExist) {
+			retry, stepErr = handleAllowOnceOpenErr(ctx, sweepsRoot, lockFullPath, err, deadline, &sleep, isTransientErr)
+		} else {
+			retry, stepErr = handleContendedAllowOnceLock(ctx, sweepsRoot, lockFullPath, nowFn, deadline, &sleep, &reapedStale, isTransientErr)
 		}
-		if fsutil.IsInfoSymlinkOrJunction(info) || !info.Mode().IsRegular() {
-			return nil, newReceiptError(
-				"refusing non-regular or symlinked allow-once lock at %s",
-				prescreens.RedactSecretsInText(lockFullPath),
-			)
-		}
-		if !reapedStale && nowFn().Sub(info.ModTime()) > allowOnceLockStaleAge {
-			reapedStale = true
-			if _, rmErr := removeRegularFileInOpenRoot(sweepsRoot, allowOnceLockFileName, lockFullPath, "stale allow-once lock"); rmErr != nil {
-				if isTransientErr(rmErr) {
-					retry, serr := waitForAllowOnceLockRetry(ctx, deadline, &sleep)
-					if serr != nil {
-						return nil, serr
-					}
-					if retry {
-						reapedStale = false
-						continue
-					}
-				}
-				return nil, rmErr
-			}
-			continue
-		}
-		retry, serr := waitForAllowOnceLockRetry(ctx, deadline, &sleep)
-		if serr != nil {
-			return nil, serr
+		if stepErr != nil {
+			return nil, stepErr
 		}
 		if !retry {
 			return nil, newReceiptError(
