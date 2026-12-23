@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/subagent-domain-mismatch-guard` | Dec 23, 2026, 10:00 AM CST | Completed (Dec 23, 2026, 10:48 AM CST) | Round 4 clean sweep (0/0/0/0/0) for feat/subagent-domain-mismatch-guard |
+| `fix/windows-allow-once-lock-retry` | Dec 23, 2026, 1:21 PM CST | Completed (Dec 23, 2026, 1:30 PM CST) | Round 2 clean sweep (0/0/0/0) for fix/windows-allow-once-lock-retry |
 
 ## Active Branch Steps & Kept Findings
 
@@ -37,6 +37,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `fix/windows-allow-once-lock-retry` | Dec 23, 2026, 1:21 PM CST | Dec 23, 2026, 1:30 PM CST | — | Round 2 clean sweep (0/0/0/0) for fix/windows-allow-once-lock-retry |
 | `feat/subagent-domain-mismatch-guard` | Dec 23, 2026, 10:00 AM CST | Dec 23, 2026, 10:48 AM CST | — | Round 4 clean sweep (0/0/0/0/0) for feat/subagent-domain-mismatch-guard |
 | `refactor/wave3b-shared-walker-go-ast-and-simplify-cleanup` | Dec 22, 2026, 10:46 PM CST | Dec 22, 2026, 11:23 PM CST | — | Wave 3B (Hard-Blocker compliant): added shared bounded os.Root walker/reader in internal/fsutil/walk_root.go, migrated Go simplify analysis onto stdlib go/parser+go/ast+go/scanner in internal/simplify/go_ast.go, and consolidated non-lexer boilerplate across simplify, prescreens, sweepprep, testparity, checkbar, and testparsers. Cleared Round 3 frozen sweep (0/0/0/0/0) and 34/34 -race packages. |
 | `refactor/remove-wrapper-commands-and-harden-findings-hygiene` | Dec 22, 2026, 8:48 PM CST | Dec 22, 2026, 9:45 PM CST | — | Removed 7 redundant wrapper/sync commands (deliver, check-delivery, branch, checkpoint, cleanup, simplify-proof, nits sync-github) and scaffold-ci --with-sync-nits, hardened findings complete and pre-push/check-bar findings_hygiene, and deleted all 406 synced nit GitHub issues and 12 nit labels. Cleared Round 3 frozen sweep (0/0/0/0/0) and full -race test suite. |
