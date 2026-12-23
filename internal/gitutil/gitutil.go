@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -800,6 +801,142 @@ func DiffToWriter(ctx context.Context, dir, baseRef string, w io.Writer, exclude
 		return wrapGitErr("generate diff for "+safeDiffRange, err, stderr.String())
 	}
 	return nil
+}
+
+// DiffNumstatEntry represents one file record from `git diff --numstat -z --no-renames`.
+type DiffNumstatEntry struct {
+	Path    string
+	Added   int
+	Deleted int
+	Binary  bool
+}
+
+// ParseDiffNumstatZ parses NUL-delimited `git diff --numstat -z --no-renames`
+// output into DiffNumstatEntry records (`<added>\t<deleted>\t<path>\0`, or
+// `-\t-\t<path>\0` for binary files). Literal backslashes, spaces, tabs, and
+// newlines in file paths are preserved verbatim; empty or malformed chunks are
+// safely ignored.
+func ParseDiffNumstatZ(raw string) []DiffNumstatEntry {
+	if raw == "" {
+		return []DiffNumstatEntry{}
+	}
+	chunks := strings.Split(raw, "\x00")
+	entries := make([]DiffNumstatEntry, 0, len(chunks))
+	for _, rec := range chunks {
+		if rec == "" {
+			continue
+		}
+		addedStr, rest, ok := strings.Cut(rec, "\t")
+		if !ok {
+			continue
+		}
+		deletedStr, filePath, ok := strings.Cut(rest, "\t")
+		if !ok || filePath == "" {
+			continue
+		}
+		if addedStr == "-" && deletedStr == "-" {
+			entries = append(entries, DiffNumstatEntry{
+				Path:   filePath,
+				Binary: true,
+			})
+			continue
+		}
+		added, errA := strconv.Atoi(addedStr)
+		deleted, errD := strconv.Atoi(deletedStr)
+		if errA != nil || errD != nil || added < 0 || deleted < 0 {
+			continue
+		}
+		entries = append(entries, DiffNumstatEntry{
+			Path:    filePath,
+			Added:   added,
+			Deleted: deleted,
+		})
+	}
+	return entries
+}
+
+func wrapDiffNumstatErr(diffRange string, err error, stderr string) error {
+	label := "generate diff numstat"
+	if diffRange != "" {
+		label += " for " + SanitizeGitErrText(diffRange)
+	}
+	return wrapGitErr(label, err, stderr)
+}
+
+// DiffNumstat executes `git diff --numstat -z --no-renames` in dir and returns
+// per-file addition, deletion, and binary stats.
+//
+// When stagedOnly is true, `--cached` is passed (comparing the index against
+// HEAD, or against diffRange if non-empty). When stagedOnly is false and
+// diffRange is non-empty, diffRange (e.g. "main..HEAD", "main...HEAD", or
+// "main") is validated via ValidateGitRef and passed to git diff. When paths is
+// non-empty, paths are formatted as literal pathspecs (`:(literal)` or
+// `:(icase,literal)` when caseInsensitive is true) and chunked within
+// GitCmdBudgetBytes so pathspec magic/globs cannot expand and command-line
+// length stays bounded.
+func DiffNumstat(ctx context.Context, dir string, diffRange string, stagedOnly bool, paths []string, caseInsensitive bool) ([]DiffNumstatEntry, error) {
+	if diffRange != "" {
+		if err := ValidateGitRef(diffRange); err != nil {
+			return nil, err
+		}
+	}
+	for _, p := range paths {
+		if p == "" || strings.ContainsRune(p, 0) {
+			return nil, errors.New("DiffNumstat path must be non-empty and contain no NUL bytes")
+		}
+	}
+	baseArgs := make([]string, 0, 12)
+	baseArgs = append(baseArgs,
+		"-c", "core.quotepath=false",
+		"diff",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--no-color",
+		"--no-renames",
+		"--numstat",
+		"-z",
+	)
+	if stagedOnly {
+		baseArgs = append(baseArgs, "--cached")
+	}
+	if diffRange != "" {
+		baseArgs = append(baseArgs, diffRange)
+	}
+	baseArgs = append(baseArgs, "--")
+
+	if len(paths) == 0 {
+		res, err := RunGit(ctx, dir, baseArgs...)
+		if err != nil {
+			return nil, wrapDiffNumstatErr(diffRange, err, res.Stderr)
+		}
+		return ParseDiffNumstatZ(res.Stdout), nil
+	}
+
+	batches := ChunkLiteralPathspecs(dir, baseArgs, paths, caseInsensitive, GitCmdBudgetBytes())
+	entries := make([]DiffNumstatEntry, 0, len(paths))
+	var seen map[string]bool
+	if len(batches) > 1 {
+		seen = make(map[string]bool, len(paths))
+	}
+	for _, batch := range batches {
+		args := make([]string, 0, len(baseArgs)+len(batch))
+		args = append(args, baseArgs...)
+		args = append(args, batch...)
+		res, err := RunGit(ctx, dir, args...)
+		if err != nil {
+			return nil, wrapDiffNumstatErr(diffRange, err, res.Stderr)
+		}
+		for _, ent := range ParseDiffNumstatZ(res.Stdout) {
+			if seen != nil {
+				if seen[ent.Path] {
+					continue
+				}
+				seen[ent.Path] = true
+			}
+			entries = append(entries, ent)
+		}
+	}
+	return entries, nil
 }
 
 // IsWorkingTreeClean reports whether dir has no staged, unstaged, or untracked changes.

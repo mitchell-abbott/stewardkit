@@ -83,6 +83,8 @@ type projectConfigOpts struct {
 	defaultBranch         string
 	protectedFiles        []string
 	exemptReviewFiles     []string
+	blockedNewGlobs       []string
+	ratchetNoGrowthGlobs  []string
 	noTestFiguresInDocs   bool
 	requireTestsDocParity bool
 	realCasesOnly         bool
@@ -122,6 +124,14 @@ func writeProjectConfigTest(t *testing.T, repo string, o projectConfigOpts) {
 	cfg.Bar.ExemptReviewFiles = o.exemptReviewFiles
 	if cfg.Bar.ExemptReviewFiles == nil {
 		cfg.Bar.ExemptReviewFiles = []string{}
+	}
+	cfg.Bar.BlockedNewGlobs = o.blockedNewGlobs
+	if cfg.Bar.BlockedNewGlobs == nil {
+		cfg.Bar.BlockedNewGlobs = []string{}
+	}
+	cfg.Bar.RatchetNoGrowthGlobs = o.ratchetNoGrowthGlobs
+	if cfg.Bar.RatchetNoGrowthGlobs == nil {
+		cfg.Bar.RatchetNoGrowthGlobs = []string{}
 	}
 	cfg.Bar.NoTestFiguresInDocs = o.noTestFiguresInDocs
 	cfg.Bar.RequireTestsDocParity = o.requireTestsDocParity
@@ -1056,13 +1066,13 @@ func TestCheckBarPrescreensAndUntrackedAdversarial(t *testing.T) {
 		}
 	}
 
-	// --no-prescreens omits all prescreen checks and passes (12 base checks)
+	// --no-prescreens omits all prescreen checks and passes (14 base checks)
 	noPsRep, err := RunCheckBar(ctx, repo, Options{IncludePrescreens: Bool(false), HomeDir: home})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !noPsRep.OK || len(noPsRep.Checks) != 12 || len(noPsRep.PrescreenFindings) != 0 {
-		t.Errorf("--no-prescreens expected 12 clean checks, got ok=%v checks=%+v findings=%+v", noPsRep.OK, noPsRep.Checks, noPsRep.PrescreenFindings)
+	if !noPsRep.OK || len(noPsRep.Checks) != 14 || len(noPsRep.PrescreenFindings) != 0 {
+		t.Errorf("--no-prescreens expected 14 clean checks, got ok=%v checks=%+v findings=%+v", noPsRep.OK, noPsRep.Checks, noPsRep.PrescreenFindings)
 	}
 
 	// bar.performance_audit = false skips perf_prescreen
@@ -2179,8 +2189,8 @@ func TestCheckBarSharedGitContextEdgeCases(t *testing.T) {
 	if !nonGitRep.OK {
 		t.Fatalf("non-git repo expected ok=true, got checks=%+v", nonGitRep.Checks)
 	}
-	if len(nonGitRep.Checks) != 12 {
-		t.Errorf("non-git repo expected 12 checks (no prescreens), got %d: %+v", len(nonGitRep.Checks), nonGitRep.Checks)
+	if len(nonGitRep.Checks) != 14 {
+		t.Errorf("non-git repo expected 14 checks (no prescreens), got %d: %+v", len(nonGitRep.Checks), nonGitRep.Checks)
 	}
 	nonGitProt := findCheck(t, nonGitRep.Checks, "protected_files")
 	if nonGitProt.Status != checks.StatusWarn || !strings.Contains(nonGitProt.Detail, "not a git repository") {
@@ -4874,6 +4884,21 @@ func TestCheckBarWave4AGates(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// Intent-to-add (`git add -N`, porcelain " A") fails when !stagedOnly.
+		writeFileTest(t, repo, "docs/nits/intent.md", "# Intent-to-add nit\n")
+		runGitTest(t, repo, "add", "-N", "docs/nits/intent.md")
+		repIntent, err := RunCheckBar(ctx, repo, Options{HomeDir: home})
+		if err != nil {
+			t.Fatalf("global intent-to-add RunCheckBar failed: %v", err)
+		}
+		if zf := findCheck(t, repIntent.Checks, "global_zero_footprint"); zf.Status != checks.StatusFail || !strings.Contains(zf.Detail, "docs/nits/intent.md") {
+			t.Errorf("git add -N docs/nits/intent.md expected FAIL, got %+v", zf)
+		}
+		runGitTest(t, repo, "reset", "--", "docs/nits/intent.md")
+		if err := os.Remove(filepath.Join(repo, "docs", "nits", "intent.md")); err != nil {
+			t.Fatal(err)
+		}
+
 		// Diff-added `<!-- stewardkit:start -->` in README.md fails global_zero_footprint.
 		writeFileTest(t, repo, "README.md", "# Third-Party Repo\n\n<!-- stewardkit:start -->\nmanaged\n<!-- stewardkit:end -->\n")
 		runGitTest(t, repo, "add", "README.md")
@@ -7043,4 +7068,632 @@ exempt_review_files = ["docs/nits"]
 			t.Errorf("CheckRealCasesOnlyProvenance with indented Setext continuation: want PASS, got %+v", res)
 		}
 	})
+}
+
+func TestCheckBarBlockedNewGlobs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	cfgOpts := defaultProjectConfigOpts()
+	cfgOpts.blockedNewGlobs = []string{"legacy/**", "!legacy/allowed.go"}
+	home, repo := setupProjectFeatureRepoTest(t, tmp, "blocked_new_repo", "feat/blocked-new", map[string]string{
+		"legacy/existing.go": "package legacy\n\nfunc Old() {}\n",
+		"src/app.go":         "package app\n",
+		"docs/tests.md":      "# Tests\n",
+	}, cfgOpts)
+
+	// 1. Clean branch passes.
+	cleanRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("clean RunCheckBar: %v", err)
+	}
+	if !cleanRep.OK || findCheck(t, cleanRep.Checks, "blocked_new_globs").Status != checks.StatusPass || len(cleanRep.BlockedNewViolations) != 0 {
+		t.Fatalf("clean repo expected blocked_new_globs PASS, got ok=%v checks=%+v viols=%v", cleanRep.OK, cleanRep.Checks, cleanRep.BlockedNewViolations)
+	}
+
+	// 2. Editing an existing matching file passes in both staged and full modes.
+	writeFileTest(t, repo, "legacy/existing.go", "package legacy\n\nfunc Old() { _ = 1 }\n")
+	runGitTest(t, repo, "add", "legacy/existing.go")
+	for _, staged := range []bool{true, false} {
+		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: staged, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("existing edit staged=%v: %v", staged, err)
+		}
+		if !rep.OK || findCheck(t, rep.Checks, "blocked_new_globs").Status != checks.StatusPass || len(rep.BlockedNewViolations) != 0 {
+			t.Errorf("existing edit staged=%v expected PASS, got ok=%v check=%+v viols=%v",
+				staged, rep.OK, findCheck(t, rep.Checks, "blocked_new_globs"), rep.BlockedNewViolations)
+		}
+	}
+	runGitTest(t, repo, "commit", "-m", "edit existing legacy file")
+
+	// 3. Negated '!' glob passes in both staged and full modes.
+	writeFileTest(t, repo, "legacy/allowed.go", "package legacy\n\nfunc Allowed() {}\n")
+	runGitTest(t, repo, "add", "legacy/allowed.go")
+	for _, staged := range []bool{true, false} {
+		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: staged, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("negated glob staged=%v: %v", staged, err)
+		}
+		if !rep.OK || findCheck(t, rep.Checks, "blocked_new_globs").Status != checks.StatusPass || len(rep.BlockedNewViolations) != 0 {
+			t.Errorf("negated glob staged=%v expected PASS, got ok=%v check=%+v viols=%v",
+				staged, rep.OK, findCheck(t, rep.Checks, "blocked_new_globs"), rep.BlockedNewViolations)
+		}
+	}
+	runGitTest(t, repo, "commit", "-m", "add negated allowed file")
+
+	// 4. Untracked new matching file fails in full mode, passes in staged mode.
+	writeFileTest(t, repo, "legacy/new_untracked.go", "package legacy\n")
+	untrackedFull, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("untracked full: %v", err)
+	}
+	if untrackedFull.OK || findCheck(t, untrackedFull.Checks, "blocked_new_globs").Status != checks.StatusFail ||
+		!slices.Equal(untrackedFull.BlockedNewViolations, []string{"legacy/new_untracked.go"}) {
+		t.Errorf("untracked full expected FAIL on legacy/new_untracked.go, got ok=%v check=%+v viols=%v",
+			untrackedFull.OK, findCheck(t, untrackedFull.Checks, "blocked_new_globs"), untrackedFull.BlockedNewViolations)
+	}
+	untrackedStaged, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: true, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("untracked staged: %v", err)
+	}
+	if !untrackedStaged.OK || findCheck(t, untrackedStaged.Checks, "blocked_new_globs").Status != checks.StatusPass {
+		t.Errorf("untracked staged expected PASS, got ok=%v check=%+v",
+			untrackedStaged.OK, findCheck(t, untrackedStaged.Checks, "blocked_new_globs"))
+	}
+
+	// 5. Staged new matching file fails in staged & full modes; --allow-protected downgrades to WARN.
+	runGitTest(t, repo, "add", "legacy/new_untracked.go")
+	for _, staged := range []bool{true, false} {
+		failRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: staged, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("staged new fail staged=%v: %v", staged, err)
+		}
+		if failRep.OK || findCheck(t, failRep.Checks, "blocked_new_globs").Status != checks.StatusFail ||
+			!slices.Equal(failRep.BlockedNewViolations, []string{"legacy/new_untracked.go"}) {
+			t.Errorf("staged new staged=%v expected FAIL, got ok=%v check=%+v viols=%v",
+				staged, failRep.OK, findCheck(t, failRep.Checks, "blocked_new_globs"), failRep.BlockedNewViolations)
+		}
+		warnRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: staged, AllowProtected: true, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("staged new allow-protected staged=%v: %v", staged, err)
+		}
+		if !warnRep.OK || findCheck(t, warnRep.Checks, "blocked_new_globs").Status != checks.StatusWarn ||
+			!slices.Equal(warnRep.BlockedNewViolations, []string{"legacy/new_untracked.go"}) {
+			t.Errorf("staged new allow-protected staged=%v expected WARN ok=true, got ok=%v check=%+v viols=%v",
+				staged, warnRep.OK, findCheck(t, warnRep.Checks, "blocked_new_globs"), warnRep.BlockedNewViolations)
+		}
+	}
+
+	// 6. Committed new matching file fails in full mode, and passes if subsequently deleted in working tree.
+	runGitTest(t, repo, "commit", "-m", "commit blocked new file")
+	committedRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("committed full: %v", err)
+	}
+	if committedRep.OK || findCheck(t, committedRep.Checks, "blocked_new_globs").Status != checks.StatusFail {
+		t.Errorf("committed blocked new expected FAIL, got ok=%v check=%+v",
+			committedRep.OK, findCheck(t, committedRep.Checks, "blocked_new_globs"))
+	}
+
+	// Also verify CheckArchGuardrailBarGatesWithResolvedGit catches committed violation.
+	loadedCfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	baseSHA := strings.TrimSpace(runGitTest(t, repo, "rev-parse", "main"))
+	headSHA := strings.TrimSpace(runGitTest(t, repo, "rev-parse", "HEAD"))
+	resolvedBN, resolvedRatchet, err := CheckArchGuardrailBarGatesWithResolvedGit(ctx, repo, loadedCfg, false, ResolvedGitInput{
+		GitToplevel:           repo,
+		EffectiveBase:         "main",
+		DiffBase:              baseSHA,
+		HeadSHA:               headSHA,
+		CommittedChangedPaths: []string{"legacy/new_untracked.go"},
+		HasWorktreeChanges:    false,
+	})
+	if err != nil {
+		t.Fatalf("CheckArchGuardrailBarGatesWithResolvedGit: %v", err)
+	}
+	if resolvedBN.Status != checks.StatusFail || resolvedRatchet.Status != checks.StatusPass {
+		t.Errorf("resolved git gates = (blocked=%+v, ratchet=%+v), want (FAIL, PASS)", resolvedBN, resolvedRatchet)
+	}
+
+	// Delete the committed new file in working tree -> full mode excludes it and PASSES.
+	if err := os.Remove(filepath.Join(repo, "legacy", "new_untracked.go")); err != nil {
+		t.Fatal(err)
+	}
+	deletedRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("deleted in worktree: %v", err)
+	}
+	if !deletedRep.OK || findCheck(t, deletedRep.Checks, "blocked_new_globs").Status != checks.StatusPass {
+		t.Errorf("deleted-in-worktree expected PASS, got ok=%v check=%+v",
+			deletedRep.OK, findCheck(t, deletedRep.Checks, "blocked_new_globs"))
+	}
+
+	// 6b. Intent-to-add (`git add -N`, porcelain " A") new matching file fails in full mode, passes in staged mode.
+	writeFileTest(t, repo, "legacy/intent_add.go", "package legacy\n")
+	runGitTest(t, repo, "add", "-N", "legacy/intent_add.go")
+	intentFull, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("intent-to-add full: %v", err)
+	}
+	if intentFull.OK || findCheck(t, intentFull.Checks, "blocked_new_globs").Status != checks.StatusFail ||
+		!slices.Equal(intentFull.BlockedNewViolations, []string{"legacy/intent_add.go"}) {
+		t.Errorf("git add -N full expected FAIL on legacy/intent_add.go, got ok=%v check=%+v viols=%v",
+			intentFull.OK, findCheck(t, intentFull.Checks, "blocked_new_globs"), intentFull.BlockedNewViolations)
+	}
+	intentStaged, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: true, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("intent-to-add staged: %v", err)
+	}
+	if !intentStaged.OK || findCheck(t, intentStaged.Checks, "blocked_new_globs").Status != checks.StatusPass {
+		t.Errorf("git add -N staged expected PASS, got ok=%v check=%+v",
+			intentStaged.OK, findCheck(t, intentStaged.Checks, "blocked_new_globs"))
+	}
+	runGitTest(t, repo, "reset", "--", "legacy/intent_add.go")
+	if err := os.Remove(filepath.Join(repo, "legacy", "intent_add.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 7. Global Mode skips blocked_new_globs.
+	globalRepo := filepath.Join(tmp, "global_repo")
+	initGitRepoTest(t, globalRepo, "main")
+	writeFileTest(t, globalRepo, "app.go", "package app\n")
+	runGitTest(t, globalRepo, "add", ".")
+	runGitTest(t, globalRepo, "commit", "-m", "init")
+	globalRep, err := RunCheckBar(ctx, globalRepo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("global mode RunCheckBar: %v", err)
+	}
+	if gb := findCheck(t, globalRep.Checks, "blocked_new_globs"); gb.Status != checks.StatusPass || !strings.Contains(gb.Detail, "global mode") {
+		t.Errorf("global mode blocked_new_globs = %+v, want PASS skipped global mode", gb)
+	}
+
+	// 8. ModeExcluded fails closed across RunCheckBar and exported folded gates.
+	exclCfg := &config.Config{Mode: config.ModeExcluded}
+	if _, err := RunCheckBar(ctx, repo, Options{Config: exclCfg}); err == nil {
+		t.Error("RunCheckBar with ModeExcluded expected error")
+	}
+	if _, _, err := CheckArchGuardrailBarGates(ctx, repo, exclCfg, false, nil); err == nil {
+		t.Error("CheckArchGuardrailBarGates with ModeExcluded expected error")
+	}
+	if _, _, err := CheckArchGuardrailBarGatesWithResolvedGit(ctx, repo, exclCfg, false, ResolvedGitInput{}); err == nil {
+		t.Error("CheckArchGuardrailBarGatesWithResolvedGit with ModeExcluded expected error")
+	}
+}
+
+func TestCheckBarRatchetNoGrowthGlobs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	cfgOpts := defaultProjectConfigOpts()
+	cfgOpts.ratchetNoGrowthGlobs = []string{"monolith/**", "!monolith/exempt.go"}
+	home, repo := setupProjectFeatureRepoTest(t, tmp, "ratchet_repo", "feat/ratchet", map[string]string{
+		"monolith/big.go":    "line1\nline2\nline3\nline4\n",
+		"monolith/exempt.go": "line1\n",
+		"docs/tests.md":      "# Tests\n",
+	}, cfgOpts)
+
+	// 1. Growing file fails in both staged and full modes with exact +A/-D, net +N; --allow-protected downgrades to WARN.
+	writeFileTest(t, repo, "monolith/big.go", "line1\nline2_changed\nline3\nline4\nline5\nline6\n")
+	runGitTest(t, repo, "add", "monolith/big.go")
+	// Diff: 3 added (line2_changed, line5, line6), 1 deleted (line2), net +2.
+	for _, staged := range []bool{true, false} {
+		failRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: staged, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("growing staged=%v: %v", staged, err)
+		}
+		rc := findCheck(t, failRep.Checks, "ratchet_no_growth_globs")
+		if failRep.OK || rc.Status != checks.StatusFail || !strings.Contains(rc.Detail, "+3/-1, net +2") {
+			t.Errorf("growing staged=%v expected FAIL (+3/-1, net +2), got ok=%v check=%+v", staged, failRep.OK, rc)
+		}
+		if len(failRep.RatchetNoGrowthViolations) != 1 ||
+			failRep.RatchetNoGrowthViolations[0] != (RatchetNoGrowthViolation{
+				Path: "monolith/big.go", Added: 3, Deleted: 1, NetDelta: 2,
+			}) {
+			t.Errorf("growing staged=%v violations = %+v", staged, failRep.RatchetNoGrowthViolations)
+		}
+
+		warnRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: staged, AllowProtected: true, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("growing allow-protected staged=%v: %v", staged, err)
+		}
+		if !warnRep.OK || findCheck(t, warnRep.Checks, "ratchet_no_growth_globs").Status != checks.StatusWarn {
+			t.Errorf("growing allow-protected staged=%v expected WARN ok=true, got ok=%v check=%+v",
+				staged, warnRep.OK, findCheck(t, warnRep.Checks, "ratchet_no_growth_globs"))
+		}
+	}
+
+	// 2. Net-zero edit (1 added, 1 deleted -> net 0) passes in both modes.
+	writeFileTest(t, repo, "monolith/big.go", "line1\nline2_mod\nline3\nline4\n")
+	runGitTest(t, repo, "add", "monolith/big.go")
+	for _, staged := range []bool{true, false} {
+		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: staged, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("net-zero staged=%v: %v", staged, err)
+		}
+		if !rep.OK || findCheck(t, rep.Checks, "ratchet_no_growth_globs").Status != checks.StatusPass || len(rep.RatchetNoGrowthViolations) != 0 {
+			t.Errorf("net-zero staged=%v expected PASS, got ok=%v check=%+v viols=%+v",
+				staged, rep.OK, findCheck(t, rep.Checks, "ratchet_no_growth_globs"), rep.RatchetNoGrowthViolations)
+		}
+	}
+
+	// 3. Shrinking file (0 added, 2 deleted -> net -2) passes in both modes.
+	writeFileTest(t, repo, "monolith/big.go", "line1\nline2\n")
+	runGitTest(t, repo, "add", "monolith/big.go")
+	for _, staged := range []bool{true, false} {
+		rep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: staged, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("shrinking staged=%v: %v", staged, err)
+		}
+		if !rep.OK || findCheck(t, rep.Checks, "ratchet_no_growth_globs").Status != checks.StatusPass || len(rep.RatchetNoGrowthViolations) != 0 {
+			t.Errorf("shrinking staged=%v expected PASS, got ok=%v check=%+v viols=%+v",
+				staged, rep.OK, findCheck(t, rep.Checks, "ratchet_no_growth_globs"), rep.RatchetNoGrowthViolations)
+		}
+	}
+	runGitTest(t, repo, "commit", "-m", "shrink monolith")
+
+	// 4. Negated '!' glob growing file passes.
+	writeFileTest(t, repo, "monolith/exempt.go", "line1\nline2\nline3\n")
+	runGitTest(t, repo, "add", "monolith/exempt.go")
+	exemptRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("negated glob: %v", err)
+	}
+	if !exemptRep.OK || findCheck(t, exemptRep.Checks, "ratchet_no_growth_globs").Status != checks.StatusPass {
+		t.Errorf("negated glob expected PASS, got ok=%v check=%+v",
+			exemptRep.OK, findCheck(t, exemptRep.Checks, "ratchet_no_growth_globs"))
+	}
+	runGitTest(t, repo, "commit", "-m", "grow exempt file")
+
+	// 5. Untracked new matching file fails in full mode with exact line count (and binary untracked fails with Binary=true).
+	writeFileTest(t, repo, "monolith/untracked.go", "a\nb\nc\n")
+	writeFileTest(t, repo, "monolith/blob.bin", "abc\x00def")
+	untrackedRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("untracked ratchet: %v", err)
+	}
+	rcUntracked := findCheck(t, untrackedRep.Checks, "ratchet_no_growth_globs")
+	if untrackedRep.OK || rcUntracked.Status != checks.StatusFail || !strings.Contains(rcUntracked.Detail, "+3/-0, net +3") {
+		t.Errorf("untracked ratchet expected FAIL (+3/-0, net +3), got ok=%v check=%+v", untrackedRep.OK, rcUntracked)
+	}
+	wantUntracked := []RatchetNoGrowthViolation{
+		{Path: "monolith/blob.bin", Binary: true},
+		{Path: "monolith/untracked.go", Added: 3, Deleted: 0, NetDelta: 3},
+	}
+	if !slices.Equal(untrackedRep.RatchetNoGrowthViolations, wantUntracked) {
+		t.Errorf("untracked violations = %+v, want %+v", untrackedRep.RatchetNoGrowthViolations, wantUntracked)
+	}
+
+	// 6. Global Mode skips ratchet_no_growth_globs.
+	globalRepo := filepath.Join(tmp, "global_ratchet")
+	initGitRepoTest(t, globalRepo, "main")
+	writeFileTest(t, globalRepo, "app.go", "package app\n")
+	runGitTest(t, globalRepo, "add", ".")
+	runGitTest(t, globalRepo, "commit", "-m", "init")
+	globalRep, err := RunCheckBar(ctx, globalRepo, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("global mode ratchet: %v", err)
+	}
+	if gr := findCheck(t, globalRep.Checks, "ratchet_no_growth_globs"); gr.Status != checks.StatusPass || !strings.Contains(gr.Detail, "global mode") {
+		t.Errorf("global mode ratchet_no_growth_globs = %+v, want PASS skipped global mode", gr)
+	}
+
+	// 7. JSON redaction, non-nil slices, and no HTML escaping on RatchetNoGrowthViolation & CheckBarReport.
+	const fakeGH = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+	v := RatchetNoGrowthViolation{Path: "dir/<script>&>/" + fakeGH, Added: 2, Deleted: 1, NetDelta: 1}
+	rawV, err := v.MarshalJSON()
+	if err != nil {
+		t.Fatalf("RatchetNoGrowthViolation.MarshalJSON: %v", err)
+	}
+	sV := string(rawV)
+	if strings.Contains(sV, fakeGH) || strings.Contains(sV, `\u003c`) || !strings.Contains(sV, "<script>&>") {
+		t.Errorf("RatchetNoGrowthViolation.MarshalJSON failed redaction/no-escape check: %s", sV)
+	}
+	zeroDict := (&CheckBarReport{}).ToDict()
+	if _, ok := zeroDict["blocked_new_violations"].([]string); !ok {
+		t.Errorf("ToDict missing non-nil blocked_new_violations: %#v", zeroDict["blocked_new_violations"])
+	}
+	if _, ok := zeroDict["ratchet_no_growth_violations"].([]map[string]any); !ok {
+		t.Errorf("ToDict missing non-nil ratchet_no_growth_violations: %#v", zeroDict["ratchet_no_growth_violations"])
+	}
+
+	// 8. Staged binary `git mv` out of ratchet scope passes, while staged case-only rename
+	// of a binary file under core.ignorecase=true is NOT mistakenly dropped as deleted.
+	t.Run("staged_binary_mv_and_case_only_rename", func(t *testing.T) {
+		mvOpts := defaultProjectConfigOpts()
+		mvOpts.ratchetNoGrowthGlobs = []string{"monolith/**"}
+		mvHome, mvRepo := setupProjectFeatureRepoTest(t, tmp, "ratchet_mv_repo", "feat/ratchet-mv", map[string]string{
+			"monolith/old.bin":  "bin\x00one\xff\xfe",
+			"monolith/Blob.bin": "bin\x00two\xff\xfe",
+			"docs/tests.md":     "# Tests\n",
+		}, mvOpts)
+
+		// Direct unit assertions on collectStagedDeletedKeys.
+		delOut := collectStagedDeletedKeys("R100\x00monolith/old.bin\x00archive/moved.bin\x00", "", false)
+		if !delOut["monolith/old.bin"] {
+			t.Errorf("collectStagedDeletedKeys(R100 out of scope) = %v, want monolith/old.bin deleted", delOut)
+		}
+		delCaseOnly := collectStagedDeletedKeys("R100\x00monolith/Blob.bin\x00monolith/blob.bin\x00", "", true)
+		if delCaseOnly["monolith/blob.bin"] {
+			t.Errorf("collectStagedDeletedKeys(case-only rename icase=true) = %v, must NOT mark destination monolith/blob.bin deleted", delCaseOnly)
+		}
+
+		// End-to-end staged `git mv` of binary file out of ratchet scope PASSES.
+		if err := os.MkdirAll(filepath.Join(mvRepo, "archive"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitTest(t, mvRepo, "mv", "monolith/old.bin", "archive/moved.bin")
+		for _, staged := range []bool{true, false} {
+			mvRep, err := RunCheckBar(ctx, mvRepo, Options{HomeDir: mvHome, StagedOnly: staged, IncludePrescreens: Bool(false)})
+			if err != nil {
+				t.Fatalf("staged binary git mv out of scope (staged=%v): %v", staged, err)
+			}
+			if !mvRep.OK || findCheck(t, mvRep.Checks, "ratchet_no_growth_globs").Status != checks.StatusPass || len(mvRep.RatchetNoGrowthViolations) != 0 {
+				t.Errorf("binary git mv out of scope (staged=%v) expected PASS, got ok=%v check=%+v viols=%+v",
+					staged, mvRep.OK, findCheck(t, mvRep.Checks, "ratchet_no_growth_globs"), mvRep.RatchetNoGrowthViolations)
+			}
+		}
+		runGitTest(t, mvRepo, "commit", "-m", "move binary out of monolith")
+
+		// End-to-end staged case-only rename of binary file under core.ignorecase=true is caught (not dropped as deleted).
+		runGitTest(t, mvRepo, "config", "--local", "core.ignorecase", "true")
+		runGitTest(t, mvRepo, "mv", "monolith/Blob.bin", "monolith/blob_tmp.bin")
+		runGitTest(t, mvRepo, "mv", "monolith/blob_tmp.bin", "monolith/blob.bin")
+		writeFileTest(t, mvRepo, "monolith/blob.bin", "bin\x00two\xff\xfe\x01\x02\x03")
+		runGitTest(t, mvRepo, "add", "monolith/blob.bin")
+
+		caseRep, err := RunCheckBar(ctx, mvRepo, Options{HomeDir: mvHome, StagedOnly: true, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("staged case-only binary rename RunCheckBar: %v", err)
+		}
+		if caseRep.OK || findCheck(t, caseRep.Checks, "ratchet_no_growth_globs").Status != checks.StatusFail || len(caseRep.RatchetNoGrowthViolations) != 1 || !caseRep.RatchetNoGrowthViolations[0].Binary {
+			t.Errorf("staged case-only binary rename expected FAIL with 1 binary violation, got ok=%v check=%+v viols=%+v",
+				caseRep.OK, findCheck(t, caseRep.Checks, "ratchet_no_growth_globs"), caseRep.RatchetNoGrowthViolations)
+		}
+	})
+}
+
+func TestPathsExistingAtTreeCaseInsensitive(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRoot := filepath.Join(tmp, "monorepo")
+	initGitRepoTest(t, gitRoot, "main")
+	runGitTest(t, gitRoot, "config", "--local", "core.ignorecase", "true")
+
+	cfgOpts := defaultProjectConfigOpts()
+	cfgOpts.blockedNewGlobs = []string{"legacy/**"}
+	subDir := filepath.Join(gitRoot, "Services", "API")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectConfigTest(t, subDir, cfgOpts)
+	writeFileTest(t, gitRoot, "Services/API/docs/tests.md", "# Tests\n")
+	writeFileTest(t, gitRoot, "Services/API/RootFile.Txt", "root\n")
+	writeFileTest(t, gitRoot, "Services/API/Legacy/Nested/Deep/Existing.Go", "package deep\n")
+	writeFileTest(t, gitRoot, "Other/Unrelated/Tree/File.Txt", "unrelated\n")
+	runGitTest(t, gitRoot, "add", ".")
+	runGitTest(t, gitRoot, "commit", "-m", "seed monorepo")
+	runGitTest(t, gitRoot, "checkout", "-b", "feat/icase-tree")
+
+	baseSHA := strings.TrimSpace(runGitTest(t, gitRoot, "rev-parse", "main"))
+
+	// 1. Direct pathsExistingAtTree check with monorepo subpath (case-mismatched "services/api").
+	subCtx := &gitCheckContext{
+		gitToplevel:     gitRoot,
+		repoSubpath:     "services/api",
+		effectiveBase:   "main",
+		diffBase:        baseSHA,
+		caseInsensitive: true,
+	}
+	existed, err := pathsExistingAtTree(ctx, subCtx, baseSHA, []string{
+		"legacy/nested/deep/existing.go",
+		"LEGACY/NESTED/DEEP/BRAND_NEW.GO",
+		"rootfile.txt",
+		"legacy/nested",
+		"missing/dir/file.go",
+	})
+	if err != nil {
+		t.Fatalf("pathsExistingAtTree(subpath): %v", err)
+	}
+	if !existed["legacy/nested/deep/existing.go"] {
+		t.Errorf("expected mixed-case nested existing path to be found, got %v", existed)
+	}
+	if !existed["rootfile.txt"] {
+		t.Errorf("expected mixed-case root path to be found, got %v", existed)
+	}
+	for _, absent := range []string{"legacy/nested/deep/brand_new.go", "legacy/nested", "missing/dir/file.go"} {
+		if existed[absent] {
+			t.Errorf("path %q should NOT be marked as existing at base, got %v", absent, existed)
+		}
+	}
+
+	// 2. Missing monorepo subpath returns empty map with nil error.
+	missingSubCtx := &gitCheckContext{
+		gitToplevel:     gitRoot,
+		repoSubpath:     "services/does-not-exist",
+		effectiveBase:   "main",
+		diffBase:        baseSHA,
+		caseInsensitive: true,
+	}
+	missingExisted, err := pathsExistingAtTree(ctx, missingSubCtx, baseSHA, []string{"legacy/nested/deep/existing.go"})
+	if err != nil || len(missingExisted) != 0 {
+		t.Fatalf("pathsExistingAtTree(missing subpath) = (%v, %v), want (empty, nil)", missingExisted, err)
+	}
+
+	// 3. Repo-root scope (empty repoSubpath) resolves nested mixed-case paths accurately.
+	rootCtx := &gitCheckContext{
+		gitToplevel:     gitRoot,
+		repoSubpath:     "",
+		effectiveBase:   "main",
+		diffBase:        baseSHA,
+		caseInsensitive: true,
+	}
+	rootExisted, err := pathsExistingAtTree(ctx, rootCtx, baseSHA, []string{
+		"services/api/legacy/nested/deep/existing.go",
+		"services/api/legacy/nested/deep/brand_new.go",
+	})
+	if err != nil {
+		t.Fatalf("pathsExistingAtTree(root): %v", err)
+	}
+	if !rootExisted["services/api/legacy/nested/deep/existing.go"] || rootExisted["services/api/legacy/nested/deep/brand_new.go"] {
+		t.Errorf("pathsExistingAtTree(root) = %v, want only existing.go true", rootExisted)
+	}
+
+	// 4. End-to-end blocked_new_globs in monorepo subpath with core.ignorecase=true:
+	// modifying existing mixed-case file passes, adding a new sibling fails.
+	writeFileTest(t, gitRoot, "Services/API/Legacy/Nested/Deep/Existing.Go", "package deep\n\nfunc Updated() {}\n")
+	editRep, err := RunCheckBar(ctx, subDir, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("monorepo edit RunCheckBar: %v", err)
+	}
+	if !editRep.OK || findCheck(t, editRep.Checks, "blocked_new_globs").Status != checks.StatusPass {
+		t.Errorf("editing existing mixed-case file expected PASS, got ok=%v check=%+v",
+			editRep.OK, findCheck(t, editRep.Checks, "blocked_new_globs"))
+	}
+
+	writeFileTest(t, gitRoot, "Services/API/Legacy/Nested/Deep/BrandNew.Go", "package deep\n")
+	newRep, err := RunCheckBar(ctx, subDir, Options{HomeDir: home, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("monorepo new file RunCheckBar: %v", err)
+	}
+	if newRep.OK || findCheck(t, newRep.Checks, "blocked_new_globs").Status != checks.StatusFail {
+		t.Errorf("adding new nested file expected FAIL, got ok=%v check=%+v",
+			newRep.OK, findCheck(t, newRep.Checks, "blocked_new_globs"))
+	}
+}
+
+func TestCheckRepoSpecialistsFreshStagedAgentsMDOverride(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(tmp, "repo")
+	initGitRepoTest(t, repo, "main")
+
+	tomlCfg := "[stewardkit]\nprofile = \"strict\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n" +
+		"[stewardkit.bar]\nprotected_files = []\nrequire_tests_doc_parity = false\nno_test_figures_in_docs = false\n\n" +
+		"[stewardkit.tests]\ncheck_doc_readers = false\n\n" +
+		"[stewardkit.specialists]\nstorage = \"repo\"\nrepo_dir = \".stewardkit/specialists\"\nttl_days = 30\n"
+	writeFileTest(t, repo, ".stewardkit.toml", tomlCfg)
+	writeFileTest(t, repo, "go.mod", "module example.com/stagedagents\n\ngo 1.24.0\n")
+	initialAgents := "# Rules\n\n- Run `go test -race ./...`.\n"
+	writeFileTest(t, repo, "AGENTS.md", initialAgents)
+
+	loaded, err := config.Load(ctx, repo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	pkt, err := skills.InspectRepoContext(ctx, repo, loaded, skills.TailorContextOptions{})
+	if err != nil {
+		t.Fatalf("InspectRepoContext: %v", err)
+	}
+
+	nowGenAt := time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339)
+	renderSkill := func(rulesHash, extraRule string) string {
+		return "---\n" +
+			"name: stewardkit-tailored-backend\n" +
+			"description: \"Repo-tailored backend specialist grounded in Go 1.24 (go.mod) and StewardKit Hard Bans\"\n" +
+			"tailored: true\n" +
+			"domain: backend\n" +
+			"stewardkit_version: \"" + pkt.Fingerprint.StewardKitVersion + "\"\n" +
+			"stack_manifest_hash: \"" + pkt.Fingerprint.StackManifestHash + "\"\n" +
+			"rules_hash: \"" + rulesHash + "\"\n" +
+			"generated_at: \"" + nowGenAt + "\"\n" +
+			"---\n\n" +
+			"## Scope & Stack Context\n\n" +
+			"- Ground all backend work in Go 1.24 (`go.mod`), `AGENTS.md`, and repository intent.\n" +
+			"- Verify changes with `go test -race ./...` and `go vet ./...` while keeping `CGO_ENABLED=0` static portability.\n\n" +
+			"## Core Invariants & Architecture Rules\n\n" +
+			"- Enforce fail-closed validation, deterministic sorted outputs, and narrow package boundaries across all backend paths.\n" +
+			"- Propagate `context.Context` cancellation and explicit timeouts through every subprocess and I/O operation.\n" +
+			extraRule + "\n\n" +
+			"## Domain Failure Modes & Anti-Patterns\n\n" +
+			"- Operate strictly read-only during reviews: never edit repository files, never run git commit or push, and never read `.git/` directly.\n" +
+			"- Avoid partial fixes that leave sibling defect instances unaddressed; eliminate the full failure class in one round.\n\n" +
+			"## Security & Performance Pitfalls\n\n" +
+			"- Enforce secret redaction on logs and error text; never embed real credentials (use placeholders like `API_TOKEN=${API_TOKEN}`).\n" +
+			"- Prevent ReDoS with linear-time RE2 patterns, bound all file reads, and reject symlinks, NTFS junctions, and FIFOs.\n\n" +
+			"## Testing & Verification Idioms\n\n" +
+			"- Write hermetic table-driven regression tests covering boundary conditions, `-race`, and negative security paths.\n" +
+			"- Run `go vet ./...`, `go test -race ./...`, and `stewardkit check-tests` to confirm 1:1 `docs/tests.md` parity.\n\n" +
+			"## Workflow & Bar Guardrails\n\n" +
+			"- NEVER bypass Hard Bans, never skip independent triage, never force-push, and never weaken safety guards.\n" +
+			"- Never edit `bar.protected_files` without explicit owner approval, and never merge PRs before required CI passes.\n"
+	}
+
+	writeFileTest(t, repo, ".stewardkit/specialists/backend/SKILL.md", renderSkill(pkt.Fingerprint.RulesHash, ""))
+	runGitTest(t, repo, "add", ".")
+	runGitTest(t, repo, "commit", "-m", "initial commit")
+	runGitTest(t, repo, "checkout", "-b", "feat/staged-hard-blocker")
+
+	// 1. Baseline check-bar --staged passes.
+	baseRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: true, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("baseline staged RunCheckBar: %v", err)
+	}
+	if !baseRep.OK || findCheck(t, baseRep.Checks, "repo_specialists_fresh").Status != checks.StatusPass {
+		t.Fatalf("baseline staged expected PASS, got ok=%v check=%+v",
+			baseRep.OK, findCheck(t, baseRep.Checks, "repo_specialists_fresh"))
+	}
+
+	// 2. Stage a new (Hard Blocker) heading in AGENTS.md WITHOUT committing, and even
+	// revert the working-tree AGENTS.md back to initialAgents to prove check-bar --staged
+	// reads staged AGENTS.md via AgentsMDOverride (not working tree).
+	updatedAgents := initialAgents + "\n## Zero Hand-Rolled Parsers (Hard Blocker)\n\n- Never hand-roll custom grammar parsers.\n"
+	writeFileTest(t, repo, "AGENTS.md", updatedAgents)
+	runGitTest(t, repo, "add", "AGENTS.md")
+	writeFileTest(t, repo, "AGENTS.md", initialAgents)
+
+	failRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: true, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("staged hard blocker RunCheckBar: %v", err)
+	}
+	sf := findCheck(t, failRep.Checks, "repo_specialists_fresh")
+	if failRep.OK || sf.Status != checks.StatusFail || len(failRep.RepoSpecialistFreshnessViolations) == 0 {
+		t.Fatalf("staged new (Hard Blocker) in AGENTS.md expected repo_specialists_fresh FAIL, got ok=%v check=%+v viols=%+v",
+			failRep.OK, sf, failRep.RepoSpecialistFreshnessViolations)
+	}
+	if !strings.Contains(failRep.RepoSpecialistFreshnessViolations[0].Reason, "Zero Hand-Rolled Parsers") {
+		t.Errorf("expected violation to cite staged hard-blocker heading 'Zero Hand-Rolled Parsers', got %+v",
+			failRep.RepoSpecialistFreshnessViolations[0])
+	}
+
+	// 3. Updating and staging backend/SKILL.md to cover the staged hard blocker + new rules_hash makes check-bar --staged PASS.
+	updatedPkt, err := skills.InspectRepoContext(ctx, repo, loaded, skills.TailorContextOptions{
+		AgentsMDOverride: &updatedAgents,
+	})
+	if err != nil {
+		t.Fatalf("InspectRepoContext(updatedAgents): %v", err)
+	}
+	newGenAt := time.Now().UTC().Add(-1 * time.Hour).Format(time.RFC3339)
+	updatedSkill := strings.Replace(
+		renderSkill(updatedPkt.Fingerprint.RulesHash, "- Honor `Zero Hand-Rolled Parsers` (Hard Blocker) from `AGENTS.md`."),
+		nowGenAt,
+		newGenAt,
+		1,
+	)
+	writeFileTest(t, repo, ".stewardkit/specialists/backend/SKILL.md", updatedSkill)
+	runGitTest(t, repo, "add", ".stewardkit/specialists/backend/SKILL.md")
+
+	passRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, StagedOnly: true, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("updated staged RunCheckBar: %v", err)
+	}
+	if !passRep.OK || findCheck(t, passRep.Checks, "repo_specialists_fresh").Status != checks.StatusPass {
+		t.Fatalf("updated staged specialist expected PASS, got ok=%v check=%+v viols=%+v",
+			passRep.OK, findCheck(t, passRep.Checks, "repo_specialists_fresh"), passRep.RepoSpecialistFreshnessViolations)
+	}
 }

@@ -14,7 +14,11 @@
 //     or stale_fingerprint (stale_ttl remains non-blocking PASS).
 //  6. intent_propagation: edits to docs.intent propagate in the same diff to
 //     README.md and/or docs.how_it_works when present in the repository.
-//  7. Folded static pre-screens: secret_scan, python_compat, advisory
+//  7. blocked_new_globs: no newly added files matching bar.blocked_new_globs
+//     without explicit owner approval (--allow-protected).
+//  8. ratchet_no_growth_globs: no net line growth (or binary additions) on
+//     files matching bar.ratchet_no_growth_globs without --allow-protected.
+//  9. Folded static pre-screens: secret_scan, python_compat, advisory
 //     perf_prescreen, and advisory dedup_prescreen (when enabled).
 package checkbar
 
@@ -132,6 +136,30 @@ func (rv RepoSpecialistFreshnessViolation) MarshalJSON() ([]byte, error) {
 	return prescreens.MarshalJSONNoEscape(out)
 }
 
+// RatchetNoGrowthViolation represents a net line-count growth (or binary
+// addition/modification) detected on a path matching bar.ratchet_no_growth_globs.
+type RatchetNoGrowthViolation struct {
+	Path     string `json:"path"`
+	Added    int    `json:"added"`
+	Deleted  int    `json:"deleted"`
+	NetDelta int    `json:"net_delta"`
+	Binary   bool   `json:"binary,omitempty"`
+}
+
+// RedactedCopy returns a copy of RatchetNoGrowthViolation with defense-in-depth
+// secret redaction applied to Path.
+func (v RatchetNoGrowthViolation) RedactedCopy() RatchetNoGrowthViolation {
+	v.Path = prescreens.RedactSecretsInText(v.Path)
+	return v
+}
+
+// MarshalJSON applies mandatory defense-in-depth secret redaction to all string
+// fields with SetEscapeHTML(false) so direct json.Marshal callers cannot leak secrets.
+func (v RatchetNoGrowthViolation) MarshalJSON() ([]byte, error) {
+	type ratchetNoGrowthViolationAlias RatchetNoGrowthViolation
+	return prescreens.MarshalJSONNoEscape(ratchetNoGrowthViolationAlias(v.RedactedCopy()))
+}
+
 // CheckBarReport is the structured result returned by RunCheckBar.
 // All slice fields are guaranteed non-nil so JSON serialization emits `[]`, never `null`.
 type CheckBarReport struct {
@@ -142,6 +170,8 @@ type CheckBarReport struct {
 	AllowProtected                    bool                               `json:"allow_protected"`
 	Checks                            []checks.CheckResult               `json:"checks"`
 	ProtectedViolations               []string                           `json:"protected_violations"`
+	BlockedNewViolations              []string                           `json:"blocked_new_violations"`
+	RatchetNoGrowthViolations         []RatchetNoGrowthViolation         `json:"ratchet_no_growth_violations"`
 	DocReaders                        []testparsers.DocReaderFinding     `json:"doc_readers"`
 	FigureViolations                  []FigureViolation                  `json:"figure_violations"`
 	SpecialistGeneratedAtViolations   []SpecialistGeneratedAtViolation   `json:"specialist_generated_at_violations"`
@@ -157,6 +187,8 @@ func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 		return CheckBarReport{
 			Checks:                            []checks.CheckResult{},
 			ProtectedViolations:               []string{},
+			BlockedNewViolations:              []string{},
+			RatchetNoGrowthViolations:         []RatchetNoGrowthViolation{},
 			DocReaders:                        []testparsers.DocReaderFinding{},
 			FigureViolations:                  []FigureViolation{},
 			SpecialistGeneratedAtViolations:   []SpecialistGeneratedAtViolation{},
@@ -169,6 +201,12 @@ func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 	baseRefCopy := prescreens.RedactStringPtr(r.BaseRef)
 	checksOut := prescreens.RedactCheckResults(r.Checks)
 	protOut := prescreens.RedactStringSlice(r.ProtectedViolations)
+	blockedNewOut := prescreens.RedactStringSlice(r.BlockedNewViolations)
+
+	ratchetOut := make([]RatchetNoGrowthViolation, len(r.RatchetNoGrowthViolations))
+	for i, rv := range r.RatchetNoGrowthViolations {
+		ratchetOut[i] = rv.RedactedCopy()
+	}
 
 	docReadersOut := make([]testparsers.DocReaderFinding, len(r.DocReaders))
 	for i, dr := range r.DocReaders {
@@ -217,6 +255,8 @@ func (r *CheckBarReport) RedactedCopy() CheckBarReport {
 		AllowProtected:                    r.AllowProtected,
 		Checks:                            checksOut,
 		ProtectedViolations:               protOut,
+		BlockedNewViolations:              blockedNewOut,
+		RatchetNoGrowthViolations:         ratchetOut,
 		DocReaders:                        docReadersOut,
 		FigureViolations:                  figOut,
 		SpecialistGeneratedAtViolations:   specGenOut,
@@ -297,6 +337,20 @@ func (r *CheckBarReport) ToDict() map[string]any {
 		specFreshOut = append(specFreshOut, entry)
 	}
 
+	ratchetOut := make([]map[string]any, 0, len(redacted.RatchetNoGrowthViolations))
+	for _, rv := range redacted.RatchetNoGrowthViolations {
+		entry := map[string]any{
+			"path":      rv.Path,
+			"added":     rv.Added,
+			"deleted":   rv.Deleted,
+			"net_delta": rv.NetDelta,
+		}
+		if rv.Binary {
+			entry["binary"] = true
+		}
+		ratchetOut = append(ratchetOut, entry)
+	}
+
 	psOut := make([]map[string]any, 0, len(redacted.PrescreenFindings))
 	for _, pf := range redacted.PrescreenFindings {
 		psOut = append(psOut, pf.ToDict())
@@ -315,6 +369,8 @@ func (r *CheckBarReport) ToDict() map[string]any {
 		"allow_protected":                      redacted.AllowProtected,
 		"checks":                               checksOut,
 		"protected_violations":                 redacted.ProtectedViolations,
+		"blocked_new_violations":               redacted.BlockedNewViolations,
+		"ratchet_no_growth_violations":         ratchetOut,
 		"doc_readers":                          docReadersOut,
 		"figure_violations":                    figOut,
 		"specialist_generated_at_violations":   specGenOut,
@@ -2465,7 +2521,28 @@ func checkRepoSpecialistsFreshStaged(
 		return checks.CheckResult{}, nil, batchErr
 	}
 
-	pkt, ctxErr := skills.InspectRepoContext(ctx, root, cfg, skills.TailorContextOptions{})
+	const maxStagedAgentsMDBytes int64 = 128 * 1024
+	var tailorOpts skills.TailorContextOptions
+	agentsGitPath := joinRepoSubpathPosix(gctx.repoSubpath, "AGENTS.md")
+	agentsBlobs, agentsErr := gitCache.readStagedUTF8Blobs(gctx, []string{agentsGitPath}, maxStagedAgentsMDBytes)
+	if agentsErr != nil {
+		return checks.CheckResult{}, nil, agentsErr
+	}
+	if ab := agentsBlobs[agentsGitPath]; ab.Found {
+		if ab.Err != nil {
+			return checks.CheckResult{}, nil, &CheckBarError{
+				Msg: fmt.Sprintf(
+					"unable to read staged AGENTS.md for repo_specialists_fresh: %s",
+					prescreens.RedactSecretsInText(ab.Err.Error()),
+				),
+				Err: ab.Err,
+			}
+		}
+		stagedAgents := ab.Content
+		tailorOpts.AgentsMDOverride = &stagedAgents
+	}
+
+	pkt, ctxErr := skills.InspectRepoContext(ctx, root, cfg, tailorOpts)
 	if ctxErr != nil {
 		if ctx.Err() != nil {
 			return checks.CheckResult{}, nil, ctx.Err()
@@ -3854,6 +3931,14 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 	if err != nil {
 		return nil, err
 	}
+	blockedNewCheck, blockedNewViolations, err := checkBlockedNewGlobs(ctx, root, cfg, opts.AllowProtected, gitCache)
+	if err != nil {
+		return nil, err
+	}
+	ratchetCheck, ratchetViolations, err := checkRatchetNoGrowthGlobs(ctx, root, cfg, opts.AllowProtected, gitCache)
+	if err != nil {
+		return nil, err
+	}
 	var (
 		docCheck   checks.CheckResult
 		docReaders = []testparsers.DocReaderFinding{}
@@ -3920,8 +4005,8 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 		HomeDir:    opts.HomeDir,
 	})
 
-	checkList := make([]checks.CheckResult, 0, 16)
-	checkList = append(checkList, protCheck)
+	checkList := make([]checks.CheckResult, 0, 18)
+	checkList = append(checkList, protCheck, blockedNewCheck, ratchetCheck)
 	if !opts.SkipDocReaders {
 		checkList = append(checkList, docCheck)
 	}
@@ -3996,6 +4081,8 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 		AllowProtected:                    opts.AllowProtected,
 		Checks:                            checkList,
 		ProtectedViolations:               protectedViolations,
+		BlockedNewViolations:              blockedNewViolations,
+		RatchetNoGrowthViolations:         ratchetViolations,
 		DocReaders:                        docReaders,
 		FigureViolations:                  figureViolations,
 		SpecialistGeneratedAtViolations:   specGenViolations,

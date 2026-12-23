@@ -203,6 +203,18 @@ var (
 		"triage":            true,
 	}
 
+	// HardBlockerRequiredDomains lists the canonical engineering, review, and triage
+	// specialist domains whose Markdown bodies MUST mirror every `(Hard Blocker)`
+	// heading declared in AGENTS.md.
+	HardBlockerRequiredDomains = map[string]bool{
+		"backend":        true,
+		"code-review":    true,
+		"security-audit": true,
+		"triage":         true,
+		"refactoring":    true,
+		"testing":        true,
+	}
+
 	// Required metadata keys that must be canonical lowercase and unique in frontmatter.
 	uniqueFrontmatterKeys = map[string]bool{
 		"name":                true,
@@ -743,6 +755,25 @@ func ValidateTailoredSkillContent(
 			)
 		}
 	}
+	if pkt != nil && len(pkt.Policy.HardBlockerHeadings) > 0 && (HardBlockerRequiredDomains[expectedDomain] || HardBlockerRequiredDomains[res.Domain]) {
+		normBody := normalizeHardBlockerText(parsedBody.visibleBody)
+		for _, heading := range pkt.Policy.HardBlockerHeadings {
+			normHeading := normalizeHardBlockerText(heading)
+			if normHeading == "" {
+				continue
+			}
+			if !strings.Contains(normBody, normHeading) {
+				addErr(
+					"missing_hard_blocker",
+					"",
+					fmt.Sprintf(
+						"specialist Markdown body does not mirror AGENTS.md Hard Blocker %q; update SKILL.md Markdown body and generated_at; skills sync-metadata cannot clear body drift",
+						sanitizeFact(heading),
+					),
+				)
+			}
+		}
+	}
 
 	// Gate E: Anti-weakening & anti-poisoning security gate (scans entire document + decoded frontmatter).
 	isReadOnlyDomain := readOnlyWorkflowDomains[expectedDomain] || readOnlyWorkflowDomains[res.Meta.Domain]
@@ -1184,6 +1215,7 @@ type parsedMarkdownBody struct {
 	reqCounts      map[string]int
 	reqSections    map[string]*parsedSectionStats
 	scopeText      string
+	visibleBody    string
 	totalBodyRunes int
 }
 
@@ -1296,7 +1328,14 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 	currentReq := ""
 	currentH2 := ""
 
+	totalVisibleBytes := 0
+	for _, line := range bodyLines {
+		totalVisibleBytes += len(line) + 1
+	}
+
 	var scopeBuilder strings.Builder
+	var visibleBuilder strings.Builder
+	visibleBuilder.Grow(totalVisibleBytes)
 
 	for i, line := range bodyLines {
 		if inFence {
@@ -1308,6 +1347,8 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 				fenceLen = 0
 				continue
 			}
+			visibleBuilder.WriteString(line)
+			visibleBuilder.WriteByte('\n')
 			if strings.TrimSpace(line) != "" {
 				n := nonWhitespaceRuneCount(line)
 				res.totalBodyRunes += n
@@ -1348,6 +1389,9 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 				continue
 			}
 		}
+
+		visibleBuilder.WriteString(visible)
+		visibleBuilder.WriteByte('\n')
 
 		if lvl, title, ok := parseATXHeading(visible); ok {
 			if lvl == 2 {
@@ -1392,6 +1436,7 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 	}
 
 	res.scopeText = scopeBuilder.String()
+	res.visibleBody = visibleBuilder.String()
 	return res
 }
 
@@ -1587,6 +1632,11 @@ func containsTokenFold(lowerHaystack, needle string) bool {
 		}
 		start = abs + 1
 	}
+}
+
+func normalizeHardBlockerText(s string) string {
+	cleaned := hardBlockerInlineStripper.Replace(s)
+	return strings.ToLower(strings.Join(strings.Fields(cleaned), " "))
 }
 
 func isStackGrounded(scopeText string, pkt *RepoContextPacket) bool {

@@ -1829,3 +1829,241 @@ func TestStripTerminalControlsSingleLineAndFastPath(t *testing.T) {
 		t.Fatalf("StripTerminalControlsMultiline(clean) allocs = %v, want 0", allocs)
 	}
 }
+
+func TestParseDiffNumstatZ(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty_input", func(t *testing.T) {
+		t.Parallel()
+		got := ParseDiffNumstatZ("")
+		if len(got) != 0 {
+			t.Fatalf("ParseDiffNumstatZ(\"\") = %+v, want empty", got)
+		}
+	})
+
+	t.Run("text_binary_special_paths_and_malformed", func(t *testing.T) {
+		t.Parallel()
+		raw := strings.Join([]string{
+			"12\t3\tinternal/config/schema.go",
+			"0\t5\tdeleted_lines.txt",
+			"-\t-\tassets/icon.png",
+			"7\t1\tdir with spaces/file\twith\ttabs.txt",
+			`4	2	posix\literal\backslash.go`,
+			"3\t0\tline\nbreak.txt",
+			// Malformed/empty chunks that must be ignored safely:
+			"",
+			"no-tabs-here",
+			"10\t2\t",
+			"notanumber\t2\tbad_add.go",
+			"2\tnotanumber\tbad_del.go",
+			"-1\t2\tneg_add.go",
+			"2\t-3\tneg_del.go",
+			"-\t5\thalf_binary.bin",
+			"",
+		}, "\x00")
+
+		got := ParseDiffNumstatZ(raw)
+		want := []DiffNumstatEntry{
+			{Path: "internal/config/schema.go", Added: 12, Deleted: 3, Binary: false},
+			{Path: "deleted_lines.txt", Added: 0, Deleted: 5, Binary: false},
+			{Path: "assets/icon.png", Added: 0, Deleted: 0, Binary: true},
+			{Path: "dir with spaces/file\twith\ttabs.txt", Added: 7, Deleted: 1, Binary: false},
+			{Path: `posix\literal\backslash.go`, Added: 4, Deleted: 2, Binary: false},
+			{Path: "line\nbreak.txt", Added: 3, Deleted: 0, Binary: false},
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("ParseDiffNumstatZ() =\n%+v\nwant:\n%+v", got, want)
+		}
+	})
+}
+
+func TestDiffNumstatEndToEnd(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	dir := initTestRepo(t, "main")
+
+	// Seed baseline files on main.
+	if err := os.WriteFile(filepath.Join(dir, "shrink.txt"), []byte("a\nb\nc\nd\ne\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "grow.txt"), []byte("one\ntwo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunGit(ctx, dir, "add", "shrink.txt", "grow.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunGit(ctx, dir, "commit", "-m", "seed baseline"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Feature branch with committed net additions, net deletions, and a binary file.
+	if _, err := RunGit(ctx, dir, "checkout", "-b", "feat/numstat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "grow.txt"), []byte("one\ntwo\nthree\nfour\nfive\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "shrink.txt"), []byte("a\ne\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "blob.bin"), []byte{0x00, 0x01, 0x02, 0x03, 0xff, 0x00, 0xfe}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunGit(ctx, dir, "add", "grow.txt", "shrink.txt", "blob.bin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunGit(ctx, dir, "commit", "-m", "feature changes"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Base-ref range diff (main..HEAD).
+	rangeEntries, err := DiffNumstat(ctx, dir, "main..HEAD", false, nil, false)
+	if err != nil {
+		t.Fatalf("DiffNumstat(main..HEAD): %v", err)
+	}
+	byPath := func(entries []DiffNumstatEntry) map[string]DiffNumstatEntry {
+		m := make(map[string]DiffNumstatEntry, len(entries))
+		for _, e := range entries {
+			m[e.Path] = e
+		}
+		return m
+	}
+	rm := byPath(rangeEntries)
+	if len(rm) != 3 {
+		t.Fatalf("DiffNumstat(main..HEAD) len = %d, want 3: %+v", len(rm), rangeEntries)
+	}
+	if got := rm["grow.txt"]; got != (DiffNumstatEntry{Path: "grow.txt", Added: 3, Deleted: 0, Binary: false}) {
+		t.Errorf("grow.txt = %+v, want Added=3 Deleted=0 Binary=false", got)
+	}
+	if got := rm["shrink.txt"]; got != (DiffNumstatEntry{Path: "shrink.txt", Added: 0, Deleted: 3, Binary: false}) {
+		t.Errorf("shrink.txt = %+v, want Added=0 Deleted=3 Binary=false", got)
+	}
+	if got := rm["blob.bin"]; got != (DiffNumstatEntry{Path: "blob.bin", Added: 0, Deleted: 0, Binary: true}) {
+		t.Errorf("blob.bin = %+v, want Binary=true", got)
+	}
+
+	// 2. Path filtering with literal pathspec isolation (single-ref diff + caseInsensitive toggle).
+	filtered, err := DiffNumstat(ctx, dir, "main", false, []string{"grow.txt"}, false)
+	if err != nil {
+		t.Fatalf("DiffNumstat(main, paths): %v", err)
+	}
+	if len(filtered) != 1 || filtered[0].Path != "grow.txt" || filtered[0].Added != 3 || filtered[0].Deleted != 0 {
+		t.Fatalf("DiffNumstat(main, [grow.txt]) = %+v, want single grow.txt (+3/-0)", filtered)
+	}
+	icFiltered, err := DiffNumstat(ctx, dir, "main", false, []string{"GROW.TXT"}, true)
+	if err != nil {
+		t.Fatalf("DiffNumstat(main, icase=true): %v", err)
+	}
+	if len(icFiltered) != 1 || icFiltered[0].Path != "grow.txt" || icFiltered[0].Added != 3 {
+		t.Fatalf("DiffNumstat(main, [GROW.TXT], icase=true) = %+v, want single grow.txt (+3/-0)", icFiltered)
+	}
+	csMiss, err := DiffNumstat(ctx, dir, "main", false, []string{"GROW.TXT"}, false)
+	if err != nil {
+		t.Fatalf("DiffNumstat(main, icase=false): %v", err)
+	}
+	if len(csMiss) != 0 {
+		t.Fatalf("DiffNumstat(main, [GROW.TXT], icase=false) = %+v, want empty", csMiss)
+	}
+	// Pathspec magic strings like ":(glob)*.txt" must be treated literally (never expanding to grow.txt/shrink.txt).
+	magicMiss, err := DiffNumstat(ctx, dir, "main..HEAD", false, []string{":(glob)*.txt"}, false)
+	if err != nil {
+		t.Fatalf("DiffNumstat(main..HEAD, magic pathspec): %v", err)
+	}
+	if len(magicMiss) != 0 {
+		t.Fatalf("DiffNumstat(main..HEAD, [:(glob)*.txt]) = %+v, want empty (literal isolation)", magicMiss)
+	}
+
+	// 3. Staged vs working-tree diffs, including option-like and glob-metacharacter filenames.
+	// Stage a modification to grow.txt (+2/-0), option-like "-dash.txt", and bracketed "lit[a].txt" alongside "lita.txt".
+	if err := os.WriteFile(filepath.Join(dir, "grow.txt"), []byte("one\ntwo\nthree\nfour\nfive\nsix\nseven\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "-dash.txt"), []byte("dash1\ndash2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "lit[a].txt"), []byte("bracket1\nbracket2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "lita.txt"), []byte("plain1\nplain2\nplain3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunGit(ctx, dir, "add", "--", ":(literal)grow.txt", ":(literal)-dash.txt", ":(literal)lit[a].txt", ":(literal)lita.txt"); err != nil {
+		t.Fatal(err)
+	}
+	// Make an unstaged working-tree edit to shrink.txt (+1/-1).
+	if err := os.WriteFile(filepath.Join(dir, "shrink.txt"), []byte("a\nreplaced\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stagedEntries, err := DiffNumstat(ctx, dir, "", true, nil, false)
+	if err != nil {
+		t.Fatalf("DiffNumstat(staged): %v", err)
+	}
+	sm := byPath(stagedEntries)
+	if len(sm) != 4 {
+		t.Fatalf("DiffNumstat(staged) len = %d, want 4: %+v", len(sm), stagedEntries)
+	}
+	if got := sm["grow.txt"]; got != (DiffNumstatEntry{Path: "grow.txt", Added: 2, Deleted: 0}) {
+		t.Errorf("staged grow.txt = %+v, want Added=2 Deleted=0", got)
+	}
+	if got := sm["-dash.txt"]; got != (DiffNumstatEntry{Path: "-dash.txt", Added: 2, Deleted: 0}) {
+		t.Errorf("staged -dash.txt = %+v, want Added=2 Deleted=0", got)
+	}
+
+	// Verify option-like path "-dash.txt" works safely as a literal path filter.
+	dashOnly, err := DiffNumstat(ctx, dir, "", true, []string{"-dash.txt"}, false)
+	if err != nil {
+		t.Fatalf("DiffNumstat(staged, [-dash.txt]): %v", err)
+	}
+	if len(dashOnly) != 1 || dashOnly[0].Path != "-dash.txt" || dashOnly[0].Added != 2 {
+		t.Fatalf("DiffNumstat(staged, [-dash.txt]) = %+v, want [-dash.txt +2]", dashOnly)
+	}
+
+	// Negative security regression: bracketed "lit[a].txt" must NOT act as a git glob matching "lita.txt".
+	bracketOnly, err := DiffNumstat(ctx, dir, "", true, []string{"lit[a].txt"}, false)
+	if err != nil {
+		t.Fatalf("DiffNumstat(staged, [lit[a].txt]): %v", err)
+	}
+	if len(bracketOnly) != 1 || bracketOnly[0] != (DiffNumstatEntry{Path: "lit[a].txt", Added: 2, Deleted: 0}) {
+		t.Fatalf("DiffNumstat(staged, [lit[a].txt]) = %+v, want only [lit[a].txt +2] (no glob expansion to lita.txt)", bracketOnly)
+	}
+
+	// On POSIX, also verify a real filename starting with ":(" is isolated via :(literal).
+	if runtime.GOOS != "windows" {
+		const magicName = ":(literal_test).txt"
+		if err := os.WriteFile(filepath.Join(dir, magicName), []byte("magic1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RunGit(ctx, dir, "add", "--", ":(literal)"+magicName); err != nil {
+			t.Fatal(err)
+		}
+		magicOnly, err := DiffNumstat(ctx, dir, "", true, []string{magicName}, false)
+		if err != nil {
+			t.Fatalf("DiffNumstat(staged, [%s]): %v", magicName, err)
+		}
+		if len(magicOnly) != 1 || magicOnly[0] != (DiffNumstatEntry{Path: magicName, Added: 1, Deleted: 0}) {
+			t.Fatalf("DiffNumstat(staged, [%s]) = %+v, want [%s +1]", magicName, magicOnly, magicName)
+		}
+	}
+
+	wtEntries, err := DiffNumstat(ctx, dir, "", false, nil, false)
+	if err != nil {
+		t.Fatalf("DiffNumstat(working-tree): %v", err)
+	}
+	if len(wtEntries) != 1 || wtEntries[0] != (DiffNumstatEntry{Path: "shrink.txt", Added: 1, Deleted: 1}) {
+		t.Fatalf("DiffNumstat(working-tree) = %+v, want [shrink.txt +1/-1]", wtEntries)
+	}
+
+	// 4. Input validation: invalid diffRange and invalid paths fail closed.
+	for _, badRange := range []string{"--bad-flag", "main..HEAD --evil", "bad\nref"} {
+		if _, err := DiffNumstat(ctx, dir, badRange, false, nil, false); !errors.Is(err, ErrInvalidRef) {
+			t.Errorf("DiffNumstat(diffRange=%q) err = %v, want ErrInvalidRef", badRange, err)
+		}
+	}
+	for _, badPaths := range [][]string{{""}, {"ok.go", "bad\x00path"}} {
+		if _, err := DiffNumstat(ctx, dir, "", false, badPaths, false); err == nil {
+			t.Errorf("DiffNumstat(paths=%q) expected error", badPaths)
+		}
+	}
+}

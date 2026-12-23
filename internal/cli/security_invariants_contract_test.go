@@ -1251,6 +1251,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"checkbar.FigureViolation", checkbar.FigureViolation{}},
 			{"checkbar.SpecialistGeneratedAtViolation", checkbar.SpecialistGeneratedAtViolation{}},
 			{"checkbar.RepoSpecialistFreshnessViolation", checkbar.RepoSpecialistFreshnessViolation{}},
+			{"checkbar.RatchetNoGrowthViolation", checkbar.RatchetNoGrowthViolation{}},
 			{"checkbar.CheckBarReport", checkbar.CheckBarReport{}},
 			// checks
 			{"checks.CheckResult", checks.CheckResult{}},
@@ -2510,6 +2511,117 @@ func demo(ctx context.Context, gitBin, raw, safeVal string) {
 		sort.Strings(bogusDryRun)
 		if len(bogusDryRun) > 0 {
 			t.Errorf("hooks guard stewardkitDryRunSubcommands lists subcommand(s) that do NOT register --dry-run in Cobra: %s", strings.Join(bogusDryRun, ", "))
+		}
+	})
+
+	// AST-08: Layer 3 architectural ratchet enforcing the locked internal/ package
+	// allowlist and banning newly introduced custom lexer/tokenizer/scanner/parser
+	// types across cmd/, internal/, and tools/ (AGENTS.md & docs/intent.md 1.30).
+	t.Run("ArchitecturalRatchetInvariants", func(t *testing.T) {
+		t.Parallel()
+
+		// (a) Locked immediate internal/ package allowlist (exact 29 packages).
+		wantInternalPkgs := []string{
+			"checkbar",
+			"checks",
+			"cli",
+			"config",
+			"delivery",
+			"detect",
+			"doctor",
+			"findings",
+			"fsutil",
+			"gitutil",
+			"harnesses",
+			"hooks",
+			"installer",
+			"markers",
+			"mdutil",
+			"nits",
+			"perfspecs",
+			"prescreens",
+			"scaffoldci",
+			"simplify",
+			"skills",
+			"sweepprep",
+			"sweepreceipt",
+			"templates",
+			"testparity",
+			"testparsers",
+			"testutil",
+			"timeutil",
+			"version",
+		}
+		gotPkgSet := make(map[string]bool)
+		for _, file := range snap.filesInTopDirs("internal") {
+			relPkg := strings.TrimPrefix(file.pkgDir, "internal/")
+			if relPkg == "" || relPkg == "internal" {
+				t.Errorf("%s: unexpected non-test Go file directly under internal/ root", file.relPath)
+				continue
+			}
+			gotPkgSet[relPkg] = true
+		}
+		gotInternalPkgs := make([]string, 0, len(gotPkgSet))
+		for pkg := range gotPkgSet {
+			gotInternalPkgs = append(gotInternalPkgs, pkg)
+		}
+		sort.Strings(gotInternalPkgs)
+		if !reflect.DeepEqual(gotInternalPkgs, wantInternalPkgs) {
+			t.Errorf("internal/ non-test package set drifted from locked architectural allowlist:\n got: %v\nwant: %v", gotInternalPkgs, wantInternalPkgs)
+		}
+
+		// (b) Ban any newly introduced custom lexer/tokenizer/scanner/parser type
+		// across cmd/, internal/, and tools/ outside the exact legacy allowlist.
+		bannedSubstrings := []string{"lexer", "tokenizer", "scanner", "parser"}
+		allowedLegacyTypes := map[string]bool{
+			"internal/mdutil/mdutil.go:linearCodeSpanParser": true,
+			"internal/mdutil/mdutil.go:rawLineBlockParser":   true,
+			"internal/testparsers/cfamily.go:LexerConfig":    true,
+			"internal/testparsers/cfamily.go:cfLexerState":   true,
+			"internal/testparsers/python.go:pyParserState":   true,
+		}
+		seenAllowed := make(map[string]bool, len(allowedLegacyTypes))
+		for _, file := range snap.files {
+			ast.Inspect(file.parsed, func(n ast.Node) bool {
+				ts, ok := n.(*ast.TypeSpec)
+				if !ok || ts.Name == nil {
+					return true
+				}
+				lowerName := strings.ToLower(ts.Name.Name)
+				matched := false
+				for _, sub := range bannedSubstrings {
+					if strings.Contains(lowerName, sub) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					return true
+				}
+				key := file.relPath + ":" + ts.Name.Name
+				if allowedLegacyTypes[key] {
+					seenAllowed[key] = true
+					return true
+				}
+				pos := fset.Position(ts.Pos())
+				t.Errorf(
+					"%s:%d: newly introduced custom lexer/tokenizer/scanner/parser type %q is forbidden by the architectural ratchet (AGENTS.md / docs/intent.md 1.30); use a vetted pure-Go library or obtain explicit owner approval",
+					file.relPath,
+					pos.Line,
+					ts.Name.Name,
+				)
+				return true
+			})
+		}
+		var staleAllowlist []string
+		for key := range allowedLegacyTypes {
+			if !seenAllowed[key] {
+				staleAllowlist = append(staleAllowlist, key)
+			}
+		}
+		sort.Strings(staleAllowlist)
+		if len(staleAllowlist) > 0 {
+			t.Errorf("ArchitecturalRatchetInvariants legacy lexer/parser allowlist has stale entry/entries (remove to tighten ratchet): %s", strings.Join(staleAllowlist, ", "))
 		}
 	})
 }

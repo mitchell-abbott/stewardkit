@@ -1097,6 +1097,8 @@ func applyLocalOverrides(baseCfg *Config, localFile string) (*Config, error) {
 	merged.Git.BlockedStagedGlobs = slices.Clone(baseCfg.Git.BlockedStagedGlobs)
 	merged.Bar.ProtectedFiles = slices.Clone(baseCfg.Bar.ProtectedFiles)
 	merged.Bar.ExemptReviewFiles = slices.Clone(baseCfg.Bar.ExemptReviewFiles)
+	merged.Bar.BlockedNewGlobs = slices.Clone(baseCfg.Bar.BlockedNewGlobs)
+	merged.Bar.RatchetNoGrowthGlobs = slices.Clone(baseCfg.Bar.RatchetNoGrowthGlobs)
 	merged.Tests.Roots = slices.Clone(baseCfg.Tests.Roots)
 	merged.Tests.IgnoreGlobs = slices.Clone(baseCfg.Tests.IgnoreGlobs)
 	merged.Tests.Command = slices.Clone(baseCfg.Tests.Command)
@@ -1431,6 +1433,8 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		"bar.performance_audit_paths":          srcIf(uBar, "performance_audit_paths", "user", "default"),
 		"bar.protected_files":                  "default",
 		"bar.exempt_review_files":              "default",
+		"bar.blocked_new_globs":                "default",
+		"bar.ratchet_no_growth_globs":          "default",
 		"docs.intent":                          "default",
 		"docs.how_it_works":                    "default",
 		"docs.tests":                           "default",
@@ -1787,6 +1791,8 @@ func parseProjectDocsAndBar(
 		PerformanceAuditPaths: []string{},
 		ProtectedFiles:        []string{docsCfg.Intent},
 		ExemptReviewFiles:     defaultExempt,
+		BlockedNewGlobs:       []string{},
+		RatchetNoGrowthGlobs:  []string{},
 	}
 	if err := firstError(
 		parseOptionalField(barRaw, "real_cases_only", "bar.real_cases_only", parseBoolStrict, &barCfg.RealCasesOnly),
@@ -1800,6 +1806,8 @@ func parseProjectDocsAndBar(
 		parseOptionalField(barRaw, "performance_audit_paths", "bar.performance_audit_paths", parseStringSliceStrict, &barCfg.PerformanceAuditPaths),
 		parseOptionalField(barRaw, "protected_files", "bar.protected_files", parseStringSliceStrict, &barCfg.ProtectedFiles),
 		parseOptionalField(barRaw, "exempt_review_files", "bar.exempt_review_files", parseStringSliceStrict, &barCfg.ExemptReviewFiles),
+		parseOptionalField(barRaw, "blocked_new_globs", "bar.blocked_new_globs", parseStringSliceStrict, &barCfg.BlockedNewGlobs),
+		parseOptionalField(barRaw, "ratchet_no_growth_globs", "bar.ratchet_no_growth_globs", parseStringSliceStrict, &barCfg.RatchetNoGrowthGlobs),
 	); err != nil {
 		return DocsConfig{}, BarConfig{}, err
 	}
@@ -1903,6 +1911,8 @@ func buildProjectConfigSources(
 		"bar.performance_audit_paths":          srcIf(tables.bar, "performance_audit_paths", "shared", "default"),
 		"bar.protected_files":                  srcIf(tables.bar, "protected_files", "shared", "default"),
 		"bar.exempt_review_files":              srcIf(tables.bar, "exempt_review_files", "shared", "default"),
+		"bar.blocked_new_globs":                srcIf(tables.bar, "blocked_new_globs", "shared", "default"),
+		"bar.ratchet_no_growth_globs":          srcIf(tables.bar, "ratchet_no_growth_globs", "shared", "default"),
 		"docs.intent":                          srcIf(tables.docs, "intent", "shared", "default"),
 		"docs.how_it_works":                    srcIf(tables.docs, "how_it_works", "shared", "default"),
 		"docs.tests":                           srcIf(tables.docs, "tests", "shared", "default"),

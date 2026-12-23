@@ -4008,3 +4008,315 @@ func TestBarAuditModeAndPathsConfigValidationPrecedenceAndBackfill(t *testing.T)
 		}
 	})
 }
+
+func TestBarBlockedNewAndRatchetNoGrowthGlobs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	writeTestFile := func(t *testing.T, p, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", p, err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("WriteFile(%s): %v", p, err)
+		}
+	}
+
+	t.Run("valid_globs_and_ordered_negations", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		home := t.TempDir()
+		tomlContent := strings.Join([]string{
+			"[stewardkit]",
+			"schema_version = 1",
+			`profile = "strict"`,
+			"",
+			"[stewardkit.bar]",
+			`blocked_new_globs = [" legacy/** ", "!legacy/allowed.go", "docs/generated/", "src/[a-z]*.txt"]`,
+			`ratchet_no_growth_globs = ["internal/legacy/**/*.go", "!internal/legacy/ok_test.go", "internal/legacy/**/*.go"]`,
+			"",
+		}, "\n")
+		writeTestFile(t, filepath.Join(repo, config.ConfigFilename), tomlContent)
+
+		res, err := config.ResolveWithSources(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("ResolveWithSources failed: %v", err)
+		}
+		wantBlocked := []string{"legacy/**", "!legacy/allowed.go", "docs/generated/", "src/[a-z]*.txt"}
+		if !slices.Equal(res.Config.Bar.BlockedNewGlobs, wantBlocked) {
+			t.Errorf("BlockedNewGlobs = %q, want %q", res.Config.Bar.BlockedNewGlobs, wantBlocked)
+		}
+		// Order preserved without deduplication because ordered '!' negation depends on rule sequence.
+		wantRatchet := []string{"internal/legacy/**/*.go", "!internal/legacy/ok_test.go", "internal/legacy/**/*.go"}
+		if !slices.Equal(res.Config.Bar.RatchetNoGrowthGlobs, wantRatchet) {
+			t.Errorf("RatchetNoGrowthGlobs = %q, want %q", res.Config.Bar.RatchetNoGrowthGlobs, wantRatchet)
+		}
+		if res.Sources["bar.blocked_new_globs"] != "shared" {
+			t.Errorf("source[bar.blocked_new_globs] = %q, want shared", res.Sources["bar.blocked_new_globs"])
+		}
+		if res.Sources["bar.ratchet_no_growth_globs"] != "shared" {
+			t.Errorf("source[bar.ratchet_no_growth_globs] = %q, want shared", res.Sources["bar.ratchet_no_growth_globs"])
+		}
+	})
+
+	t.Run("invalid_globs_rejected", func(t *testing.T) {
+		t.Parallel()
+		badInputs := []struct {
+			name    string
+			val     string
+			wantSub string
+		}{
+			{name: "empty", val: "", wantSub: "non-empty"},
+			{name: "whitespace_only", val: "   ", wantSub: "non-empty"},
+			{name: "control_newline", val: "foo\nbar", wantSub: "control"},
+			{name: "control_nul", val: "foo\x00bar", wantSub: "control"},
+			{name: "control_esc", val: "foo\x1b[31mbar", wantSub: "control"},
+			{name: "traversal_dotdot", val: "../secrets/**", wantSub: ".."},
+			{name: "traversal_mid_dotdot", val: "a/../b/**", wantSub: ".."},
+			{name: "negated_traversal_dotdot", val: "!../secrets/**", wantSub: ".."},
+			{name: "anchored_slash", val: "/etc/passwd", wantSub: "relative glob"},
+			{name: "negated_anchored_slash", val: "!/etc/passwd", wantSub: "relative glob"},
+			{name: "negated_space_anchored_slash", val: "! /etc/passwd", wantSub: "relative glob"},
+			{name: "anchored_backslash", val: `\etc\passwd`, wantSub: "relative glob"},
+			{name: "windows_drive_anchored", val: `C:\foo\bar`, wantSub: "relative glob"},
+			{name: "windows_drive_relative", val: "C:foo/bar", wantSub: "relative glob"},
+			{name: "negated_windows_drive", val: "!D:/foo/**", wantSub: "relative glob"},
+			{name: "bare_bang", val: "!", wantSub: "negation pattern must not be empty"},
+			{name: "bare_bang_spaces", val: "!   ", wantSub: "negation pattern must not be empty"},
+			{name: "dot_only", val: ".", wantSub: "must not be empty"},
+			{name: "negated_dot_only", val: "!.", wantSub: "negation pattern must not be empty"},
+			{name: "invalid_glob_bracket", val: "src/[unclosed", wantSub: "invalid glob pattern"},
+			{name: "negated_invalid_glob_bracket", val: "!src/[unclosed", wantSub: "invalid glob pattern"},
+			{name: "invalid_glob_brace", val: "src/{a,b", wantSub: "invalid glob pattern"},
+		}
+		for _, field := range []string{"blocked_new_globs", "ratchet_no_growth_globs"} {
+			for _, tc := range badInputs {
+				t.Run(field+"_"+tc.name, func(t *testing.T) {
+					t.Parallel()
+					barCfg := config.DefaultBarConfig()
+					if field == "blocked_new_globs" {
+						barCfg.BlockedNewGlobs = []string{tc.val}
+					} else {
+						barCfg.RatchetNoGrowthGlobs = []string{tc.val}
+					}
+					err := barCfg.Validate()
+					if err == nil {
+						t.Fatalf("BarConfig.Validate() unexpectedly accepted %s = %q", field, tc.val)
+					}
+					var cfgErr *config.ConfigError
+					if !errors.As(err, &cfgErr) {
+						t.Fatalf("expected *ConfigError, got %T (%v)", err, err)
+					}
+					if !strings.Contains(err.Error(), "bar."+field) {
+						t.Errorf("error %q missing field name bar.%s", err.Error(), field)
+					}
+					if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantSub)) {
+						t.Errorf("error %q missing %q", err.Error(), tc.wantSub)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("local_config_lockout_and_user_config_rejection", func(t *testing.T) {
+		t.Parallel()
+		for _, line := range []string{
+			`blocked_new_globs = ["legacy/**"]`,
+			`ratchet_no_growth_globs = ["legacy/**"]`,
+		} {
+			// 1. .stewardkit.local.toml must reject [stewardkit.bar] overrides with *ConfigError.
+			repo := t.TempDir()
+			home := t.TempDir()
+			writeTestFile(t, filepath.Join(repo, config.ConfigFilename), "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\n")
+			writeTestFile(t, filepath.Join(repo, config.LocalConfigFilename), "[stewardkit.bar]\n"+line+"\n")
+			_, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+			if err == nil {
+				t.Errorf(".stewardkit.local.toml unexpectedly accepted [stewardkit.bar] %s", line)
+			} else {
+				var cfgErr *config.ConfigError
+				if !errors.As(err, &cfgErr) {
+					t.Errorf("local override expected *ConfigError, got %T (%v)", err, err)
+				}
+			}
+
+			// 2. User config (~/.config/stewardkit/config.toml) must reject them as repo-only keys.
+			uHome := t.TempDir()
+			ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: uHome})
+			if err != nil {
+				t.Fatalf("UserConfigPath: %v", err)
+			}
+			writeTestFile(t, ucPath, "[stewardkit]\nschema_version = 1\n\n[stewardkit.bar]\n"+line+"\n")
+			_, err = config.LoadUserConfig(config.ResolveOptions{HomeDir: uHome})
+			if err == nil {
+				t.Errorf("LoadUserConfig unexpectedly accepted repo-only [stewardkit.bar] %s", line)
+			} else {
+				var cfgErr *config.ConfigError
+				if !errors.As(err, &cfgErr) {
+					t.Errorf("user config expected *ConfigError, got %T (%v)", err, err)
+				}
+				if !strings.Contains(strings.ToLower(err.Error()), "repo-only") {
+					t.Errorf("user config error %q should mention repo-only", err.Error())
+				}
+			}
+		}
+	})
+
+	t.Run("global_mode_defaults_and_local_override_deep_clone", func(t *testing.T) {
+		t.Parallel()
+		globalRepo := t.TempDir()
+		home := t.TempDir()
+		gRes, err := config.ResolveWithSources(ctx, globalRepo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("Global Mode ResolveWithSources failed: %v", err)
+		}
+		if gRes.Config.Bar.BlockedNewGlobs == nil || len(gRes.Config.Bar.BlockedNewGlobs) != 0 {
+			t.Errorf("Global Mode BlockedNewGlobs = %#v, want non-nil empty []string{}", gRes.Config.Bar.BlockedNewGlobs)
+		}
+		if gRes.Config.Bar.RatchetNoGrowthGlobs == nil || len(gRes.Config.Bar.RatchetNoGrowthGlobs) != 0 {
+			t.Errorf("Global Mode RatchetNoGrowthGlobs = %#v, want non-nil empty []string{}", gRes.Config.Bar.RatchetNoGrowthGlobs)
+		}
+		if gRes.Sources["bar.blocked_new_globs"] != "default" {
+			t.Errorf("Global Mode source[bar.blocked_new_globs] = %q, want default", gRes.Sources["bar.blocked_new_globs"])
+		}
+		if gRes.Sources["bar.ratchet_no_growth_globs"] != "default" {
+			t.Errorf("Global Mode source[bar.ratchet_no_growth_globs] = %q, want default", gRes.Sources["bar.ratchet_no_growth_globs"])
+		}
+
+		// Project Mode with local override on allowed key preserves shared bar globs.
+		projRepo := t.TempDir()
+		writeTestFile(t, filepath.Join(projRepo, config.ConfigFilename), strings.Join([]string{
+			"[stewardkit]",
+			"schema_version = 1",
+			`profile = "strict"`,
+			"",
+			"[stewardkit.bar]",
+			`blocked_new_globs = ["vendor/**"]`,
+			`ratchet_no_growth_globs = ["legacy/**"]`,
+			"",
+		}, "\n"))
+		writeTestFile(t, filepath.Join(projRepo, config.LocalConfigFilename), "[stewardkit]\norchestration_mode = \"single-agent\"\n")
+		pCfg, err := config.Load(ctx, projRepo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("Project Mode with local override failed: %v", err)
+		}
+		if !slices.Equal(pCfg.Bar.BlockedNewGlobs, []string{"vendor/**"}) ||
+			!slices.Equal(pCfg.Bar.RatchetNoGrowthGlobs, []string{"legacy/**"}) {
+			t.Errorf("bar globs not preserved across local override: %+v", pCfg.Bar)
+		}
+	})
+
+	t.Run("dump_config_minimal_vs_full", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+
+		minimal, err := config.DumpConfig(cfg, false)
+		if err != nil {
+			t.Fatalf("DumpConfig(minimal, empty): %v", err)
+		}
+		if strings.Contains(minimal, "blocked_new_globs") || strings.Contains(minimal, "ratchet_no_growth_globs") {
+			t.Errorf("minimal DumpConfig should omit empty bar glob keys, got:\n%s", minimal)
+		}
+
+		fullOut, err := config.DumpConfig(cfg, true)
+		if err != nil {
+			t.Fatalf("DumpConfig(full, empty): %v", err)
+		}
+		if !strings.Contains(fullOut, "blocked_new_globs = []\n") || !strings.Contains(fullOut, "ratchet_no_growth_globs = []\n") {
+			t.Errorf("full DumpConfig should emit empty bar glob keys, got:\n%s", fullOut)
+		}
+
+		cfg.Bar.BlockedNewGlobs = []string{"legacy/**", "!legacy/ok.go"}
+		minimalWithBlocked, err := config.DumpConfig(cfg, false)
+		if err != nil {
+			t.Fatalf("DumpConfig(minimal, blocked set): %v", err)
+		}
+		if !strings.Contains(minimalWithBlocked, `blocked_new_globs = ["legacy/**", "!legacy/ok.go"]`) {
+			t.Errorf("minimal DumpConfig should emit non-empty blocked_new_globs, got:\n%s", minimalWithBlocked)
+		}
+		if strings.Contains(minimalWithBlocked, "ratchet_no_growth_globs") {
+			t.Errorf("minimal DumpConfig should omit empty ratchet_no_growth_globs, got:\n%s", minimalWithBlocked)
+		}
+
+		cfg.Bar.RatchetNoGrowthGlobs = []string{"internal/old/*.go"}
+		minimalBoth, err := config.DumpConfig(cfg, false)
+		if err != nil {
+			t.Fatalf("DumpConfig(minimal, both set): %v", err)
+		}
+		if !strings.Contains(minimalBoth, `ratchet_no_growth_globs = ["internal/old/*.go"]`) {
+			t.Errorf("minimal DumpConfig should emit non-empty ratchet_no_growth_globs, got:\n%s", minimalBoth)
+		}
+		// Round-trip parse back via ParseProjectConfigTOML.
+		parsed, err := config.ParseProjectConfigTOML(minimalBoth, config.ConfigFilename)
+		if err != nil {
+			t.Fatalf("ParseProjectConfigTOML(roundtrip): %v", err)
+		}
+		if !slices.Equal(parsed.Bar.BlockedNewGlobs, cfg.Bar.BlockedNewGlobs) ||
+			!slices.Equal(parsed.Bar.RatchetNoGrowthGlobs, cfg.Bar.RatchetNoGrowthGlobs) {
+			t.Errorf("round-trip mismatch: got (%v, %v), want (%v, %v)",
+				parsed.Bar.BlockedNewGlobs, parsed.Bar.RatchetNoGrowthGlobs,
+				cfg.Bar.BlockedNewGlobs, cfg.Bar.RatchetNoGrowthGlobs)
+		}
+	})
+
+	t.Run("to_dict_flat_items_and_redacted_copy_non_nil_slices", func(t *testing.T) {
+		t.Parallel()
+		// Nil-receiver RedactedCopy must yield non-nil empty slices.
+		var nilDict *config.ConfigDict
+		nilRedacted := nilDict.RedactedCopy()
+		if nilRedacted.Bar.BlockedNewGlobs == nil || len(nilRedacted.Bar.BlockedNewGlobs) != 0 {
+			t.Errorf("nil RedactedCopy().Bar.BlockedNewGlobs = %#v, want []string{}", nilRedacted.Bar.BlockedNewGlobs)
+		}
+		if nilRedacted.Bar.RatchetNoGrowthGlobs == nil || len(nilRedacted.Bar.RatchetNoGrowthGlobs) != 0 {
+			t.Errorf("nil RedactedCopy().Bar.RatchetNoGrowthGlobs = %#v, want []string{}", nilRedacted.Bar.RatchetNoGrowthGlobs)
+		}
+
+		// Config with nil slices -> ToDict() and RedactedCopy() produce non-nil [] in JSON.
+		cfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.Bar.BlockedNewGlobs = nil
+		cfg.Bar.RatchetNoGrowthGlobs = nil
+		dict := cfg.ToDict()
+		if dict.Bar.BlockedNewGlobs == nil || dict.Bar.RatchetNoGrowthGlobs == nil {
+			t.Fatalf("ToDict() produced nil bar glob slices: %#v", dict.Bar)
+		}
+		rawJSON, err := json.Marshal(dict)
+		if err != nil {
+			t.Fatalf("json.Marshal(dict): %v", err)
+		}
+		if !strings.Contains(string(rawJSON), `"blocked_new_globs":[]`) ||
+			!strings.Contains(string(rawJSON), `"ratchet_no_growth_globs":[]`) {
+			t.Errorf("expected non-nil JSON arrays for new bar glob keys, got: %s", string(rawJSON))
+		}
+
+		// Non-nil RedactedCopy redacts secrets without mutating receiver.
+		ghpTok := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		dictWithSecret := cfg.ToDict()
+		dictWithSecret.Bar.BlockedNewGlobs = []string{"dir/" + ghpTok + "/**"}
+		dictWithSecret.Bar.RatchetNoGrowthGlobs = []string{"other/" + ghpTok + "/*.go"}
+		redacted := dictWithSecret.RedactedCopy()
+		if strings.Contains(redacted.Bar.BlockedNewGlobs[0], ghpTok) ||
+			strings.Contains(redacted.Bar.RatchetNoGrowthGlobs[0], ghpTok) {
+			t.Errorf("RedactedCopy leaked secret in bar globs: %+v", redacted.Bar)
+		}
+		if !strings.Contains(dictWithSecret.Bar.BlockedNewGlobs[0], ghpTok) {
+			t.Errorf("RedactedCopy mutated receiver slice")
+		}
+
+		// FlatItems includes both new keys.
+		flatKeys := make(map[string]bool)
+		for _, kv := range dict.FlatItems() {
+			flatKeys[kv.Key] = true
+		}
+		for _, wantKey := range []string{"bar.blocked_new_globs", "bar.ratchet_no_growth_globs"} {
+			if !flatKeys[wantKey] {
+				t.Errorf("ConfigDict.FlatItems() missing %q", wantKey)
+			}
+		}
+	})
+}

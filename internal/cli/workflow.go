@@ -150,7 +150,7 @@ func (a *App) newCheckpointCommand() *cobra.Command {
 	cmd.Flags().StringVarP(&messageFlag, "message", "m", "", "Commit message (required).")
 	cmd.Flags().StringArrayVar(&pathsFlag, "paths", nil, "Path to stage before committing (repeatable as --paths <path>; omit to commit already-staged changes only).")
 	cmd.Flags().BoolVar(&wipFlag, "wip", false, "Push to refs/heads/wip/<branch> when git.push_policy=every-commit.")
-	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
+	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files, bar.blocked_new_globs, and bar.ratchet_no_growth_globs violations from FAIL to WARN (and set STEWARDKIT_ALLOW_PROTECTED=1 for Git hooks) after explicit owner approval.")
 	common.bind(cmd.Flags(), "Preview checkpoint safety gates without staging, committing, or pushing.", "Output checkpoint results as JSON.")
 	return cmd
 }
@@ -242,7 +242,7 @@ func (a *App) newDeliverCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&draftFlag, "draft", false, "Create pull request as a draft.")
 	cmd.Flags().StringArrayVar(&labelsFlag, "label", nil, "Label to apply when creating or updating a pull request via gh pr edit (repeatable).")
 	cmd.Flags().BoolVar(&mergeFlag, "merge", false, "Merge the existing pull request after CI checks pass (pull-request mode).")
-	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files from FAIL to WARN after explicit owner approval.")
+	cmd.Flags().BoolVar(&allowProtected, "allow-protected", false, "Downgrade modified bar.protected_files, bar.blocked_new_globs, and bar.ratchet_no_growth_globs violations from FAIL to WARN (forwarded to check-delivery and Git hooks) after explicit owner approval.")
 	cmd.Flags().BoolVar(&skipCleanup, "skip-cleanup", false, "Skip post-delivery ephemeral artifact cleanup.")
 	common.bind(cmd.Flags(), "Preview delivery gates and planned steps without mutating git or GitHub.", "Output delivery results as JSON.")
 	return cmd

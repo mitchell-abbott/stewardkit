@@ -7,14 +7,18 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
+	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
 
 const (
@@ -22,6 +26,13 @@ const (
 	maxSubagentResponseBytes       = 1 << 20 // 1 MiB
 	maxDiscoveredSpecialistDomains = 64
 	maxSubagentSkillPathChecks     = 16
+
+	maxSubagentPromptScanBytes        = 256 << 10 // 256 KiB
+	maxSubagentDelimTokenBytes        = 512
+	maxSubagentSeenTokens             = 4096
+	maxSubagentBlockedNewCandidates   = 64
+	maxSubagentAbsCanonicalizeLookups = 64
+	subagentBlockedNewDirProbeFile    = "__stewardkit_probe__.go"
 
 	missingSubagentCitationContext = "Specialist citation missing: subagent reply omitted 'Loaded skill: <name> (<path>)' (or '[tailored]'). Treat uncited replies as incomplete per steward-orchestrate and re-run bound to a matched specialist SKILL.md."
 )
@@ -47,10 +58,87 @@ var (
 	subagentParenSkillRE       = regexp.MustCompile(`(?i)\(((?:[^\r\n()]*[/\\])?SKILL\.md)\)`)
 	loadedSkillCitationRE      = regexp.MustCompile(`(?i)loaded skill:\s+\S+`)
 
+	subagentBacktickTokenRE    = regexp.MustCompile("`([^`\\r\\n]+)`")
+	subagentDoubleQuoteTokenRE = regexp.MustCompile(`"([^"\r\n]+)"`)
+	subagentSingleQuoteTokenRE = regexp.MustCompile(`'([^'\r\n]+)'`)
+	subagentParenTokenRE       = regexp.MustCompile(`\(([^()\r\n]+)\)`)
+	subagentLineSuffixRE       = regexp.MustCompile(`(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$`)
+
+	// subagentKnownSourceExts is seeded in init() from all 27 canonical languages
+	// and all 9 companion format families plus subagentSupplementConfigExts.
+	subagentKnownSourceExts map[string]bool
+
+	subagentSupplementConfigExts = []string{
+		".json", ".yaml", ".yml", ".toml", ".xml", ".md", ".markdown",
+		".proto", ".graphql", ".gql", ".prisma", ".nix", ".txt",
+		".env", ".pem", ".key", ".conf", ".cfg", ".ini", ".lock",
+	}
+
 	subagentPromptKeys = []string{"prompt", "Prompt", "task", "Task", "message", "Message", "brief", "Brief"}
 	subagentTypeKeys   = []string{"subagent_type", "SubagentType", "type_name", "TypeName", "Role", "role", "name", "Name"}
 	swarmActionKeys    = []string{"action", "Action"}
 )
+
+func init() {
+	exts := make(map[string]bool, 128)
+	addExt := func(raw string) {
+		lower := strings.ToLower(strings.TrimSpace(raw))
+		if lower == "" {
+			return
+		}
+		if !strings.HasPrefix(lower, ".") {
+			lower = "." + lower
+		}
+		exts[lower] = true
+	}
+	for _, adapter := range testparsers.AllLanguageAdapters {
+		for _, ext := range adapter.TestExtensions {
+			addExt(ext)
+		}
+	}
+	for _, spec := range perfspecs.LanguagePerfSpecList {
+		for _, ext := range spec.Extensions {
+			addExt(ext)
+		}
+	}
+	for _, spec := range perfspecs.ExtraSurfacePerfSpecs {
+		for _, ext := range spec.Extensions {
+			addExt(ext)
+		}
+		for _, ext := range spec.GlobExtensions {
+			addExt(ext)
+		}
+	}
+	for _, cap := range prescreens.CommentSyntaxLanguageRegistry {
+		for _, ext := range cap.AllExtensions() {
+			addExt(ext)
+		}
+	}
+	for _, cap := range prescreens.CommentSyntaxCompanionRegistry {
+		for _, ext := range cap.AllExtensions() {
+			addExt(ext)
+		}
+	}
+	for _, ext := range subagentSupplementConfigExts {
+		addExt(ext)
+	}
+	subagentKnownSourceExts = exts
+}
+
+// SubagentKnownSourceExt reports whether ext (case-insensitive, with or without
+// a leading '.') is recognized for bare-filename extraction in subagent
+// blocked_new_globs guards across all 27 canonical languages, all 9 companion
+// format families, and the documented non-language config/secret supplement.
+func SubagentKnownSourceExt(ext string) bool {
+	lower := strings.ToLower(strings.TrimSpace(ext))
+	if lower == "" {
+		return false
+	}
+	if !strings.HasPrefix(lower, ".") {
+		lower = "." + lower
+	}
+	return subagentKnownSourceExts[lower]
+}
 
 func extractAllStringFields(toolInput map[string]any, keys []string) []string {
 	if len(toolInput) == 0 {
@@ -578,6 +666,541 @@ func validateSingleSubagentPrompt(
 	return hasSkillRef && hasExistingSkill && hasCitationReq, hasSkillRef, hasExistingSkill, hasCitationReq
 }
 
+type subagentPathCandidate struct {
+	rel     string
+	display string
+	isDir   bool
+}
+
+func extractSubagentTaskStrings(toolInput map[string]any) []string {
+	if len(toolInput) == 0 {
+		return nil
+	}
+	var out []string
+	for _, key := range []string{"tasks", "Tasks"} {
+		raw, ok := toolInput[key]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case []string:
+			for _, s := range v {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		case []any:
+			for _, item := range v {
+				if s, ok := item.(string); ok {
+					if trimmed := strings.TrimSpace(s); trimmed != "" {
+						out = append(out, trimmed)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func isDeleteFileTool(toolLower string) bool {
+	switch toolLower {
+	case "delete_file", "remove_file", "rm_file":
+		return true
+	default:
+		return false
+	}
+}
+
+// buildWinTargetCandidate constructs a normalized Windows target candidate path
+// for relative, drive-relative (`C:rel`), root-relative (`\repo\rel`), and
+// anchored Windows paths. When handled is true, the caller must stop and use
+// the returned (inside, unresolvable) decision directly.
+func buildWinTargetCandidate(resolvedRoot, base, expanded string) (candidate string, inside, unresolvable, handled bool) {
+	if base == "" {
+		base = resolvedRoot
+	}
+	switch {
+	case !fsutil.IsAnchoredPath(expanded):
+		return fsutil.JoinPreservingRaw(base, expanded), false, false, false
+	case len(expanded) >= 2 && isASCIIAlphaByte(expanded[0]) && expanded[1] == ':' &&
+		(len(expanded) == 2 || (expanded[2] != '/' && expanded[2] != '\\')):
+		// Windows drive-relative path (e.g. `C:docs\intent.md`).
+		candVol := expanded[:2]
+		baseVol, _ := splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(base, `\`, "/")))
+		rootVol, _ := splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(resolvedRoot, `\`, "/")))
+		if strings.EqualFold(candVol, baseVol) {
+			return fsutil.JoinPreservingRaw(base, expanded[2:]), false, false, false
+		}
+		if runtime.GOOS == "windows" {
+			absCand, absErr := filepath.Abs(expanded)
+			if absErr != nil {
+				return "", true, true, true
+			}
+			return absCand, false, false, false
+		}
+		if strings.EqualFold(candVol, rootVol) {
+			return "", true, true, true
+		}
+		return "", false, false, true
+	case (strings.HasPrefix(expanded, "/") || strings.HasPrefix(expanded, `\`)) &&
+		!strings.HasPrefix(expanded, `\\`) && !strings.HasPrefix(expanded, "//"):
+		// Windows root-relative path (e.g. `\repo\docs\intent.md`).
+		vol, _ := splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(base, `\`, "/")))
+		if vol == "" {
+			vol, _ = splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(resolvedRoot, `\`, "/")))
+		}
+		return vol + expanded, false, false, false
+	default:
+		return expanded, false, false, false
+	}
+}
+
+// canEvalHostSymlinksForPlatform reports whether platform matches the host OS
+// family, allowing host filepath.EvalSymlinks lookups (e.g. macOS /var ->
+// /private/var or Windows 8.3 short paths) while keeping cross-OS simulated
+// platform checks purely lexical.
+func canEvalHostSymlinksForPlatform(platform string) bool {
+	return isWinPlatform(platform) == (runtime.GOOS == "windows")
+}
+
+// lexicalRelWithinResolvedRoot returns the lexical repository-relative POSIX path
+// for absCand when absCand resides under resolvedRoot (handling OS-level root
+// aliases such as macOS /var -> /private/var and Windows 8.3 short-path
+// ancestors without following symlinks inside the repository).
+func lexicalRelWithinResolvedRoot(resolvedRoot, absCand, platform string) (string, bool) {
+	if resolvedRoot == "" || absCand == "" {
+		return "", false
+	}
+	if rel, inside := containmentRelativePath(resolvedRoot, absCand, platform); inside {
+		return rel, true
+	}
+	if !canEvalHostSymlinksForPlatform(platform) || !filepath.IsAbs(absCand) {
+		return "", false
+	}
+	cleanRoot := filepath.Clean(resolvedRoot)
+	cur := filepath.Clean(absCand)
+	var tail []string
+	for depth := 0; depth < 64; depth++ {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolvedCur, err := filepath.EvalSymlinks(cur); err == nil {
+			if rel, inside := containmentRelativePath(cleanRoot, filepath.Clean(resolvedCur), platform); inside && rel == "" {
+				slices.Reverse(tail)
+				return strings.Join(tail, "/"), true
+			}
+		}
+	}
+	return "", false
+}
+
+func lexicalPreToolUseRelPath(resolvedRoot, baseDir, rawTarget, tildeHome, platform string) (string, bool) {
+	trimmed := strings.TrimSpace(rawTarget)
+	if trimmed == "" || resolvedRoot == "" || strings.ContainsRune(trimmed, 0) {
+		return "", false
+	}
+	expanded, err := expandGuardUserPath(trimmed, tildeHome)
+	if err != nil || strings.ContainsRune(expanded, 0) {
+		return "", false
+	}
+	base := baseDir
+	if base == "" {
+		base = resolvedRoot
+	}
+	if isWinPlatform(platform) {
+		candidate, _, _, handled := buildWinTargetCandidate(resolvedRoot, base, expanded)
+		if handled {
+			return "", false
+		}
+		return lexicalRelWithinResolvedRoot(resolvedRoot, candidate, platform)
+	}
+	var candidate string
+	if !filepath.IsAbs(expanded) {
+		candidate = fsutil.JoinPreservingRawSegments(base, fsutil.SplitRawSegmentsOS(expanded))
+	} else {
+		candidate = expanded
+	}
+	return lexicalRelWithinResolvedRoot(resolvedRoot, candidate, platform)
+}
+
+// filterMissingOrUnsafeInRoot inspects each candidate inside resolvedRoot via
+// os.Root + fsutil.InspectRelPathInOpenRoot and returns every candidate that
+// does not exist as a real non-symlink entry, failing closed on root-open
+// failures, symlink/junction ancestors or leaves, non-directory ancestors
+// (ENOTDIR), and permission/containment errors.
+func filterMissingOrUnsafeInRoot(resolvedRoot string, candidates []subagentPathCandidate) []string {
+	if len(candidates) == 0 {
+		return nil
+	}
+	rootHandle, err := fsutil.OpenVerifiedDirRoot(resolvedRoot)
+	if err != nil {
+		hits := make([]string, len(candidates))
+		for i, cand := range candidates {
+			hits[i] = cand.display
+		}
+		slices.Sort(hits)
+		return hits
+	}
+	defer rootHandle.Close()
+
+	var hits []string
+	for _, cand := range candidates {
+		res, inspectErr := fsutil.InspectRelPathInOpenRoot(rootHandle, cand.rel)
+		if inspectErr != nil {
+			hits = append(hits, cand.display)
+			continue
+		}
+		if res.Exists {
+			_ = res.Close()
+		}
+		if !res.Exists || res.IsSymlinkOrJunction || (cand.isDir && !res.IsDir) {
+			hits = append(hits, cand.display)
+		}
+	}
+	slices.Sort(hits)
+	return hits
+}
+
+func matchBlockedNewFiles(resolvedRoot string, insideRepoPaths, patterns []string) []string {
+	if resolvedRoot == "" || len(insideRepoPaths) == 0 || len(patterns) == 0 {
+		return nil
+	}
+	matcher := gitutil.CompileBlockedStagedGlobs(patterns)
+	seen := make(map[string]bool)
+	var matched []subagentPathCandidate
+	for _, rel := range insideRepoPaths {
+		trimmed := strings.TrimSuffix(strings.TrimSpace(rel), "/")
+		if trimmed == "" || trimmed == "." || seen[trimmed] {
+			continue
+		}
+		if !matcher.Match(trimmed) {
+			continue
+		}
+		seen[trimmed] = true
+		matched = append(matched, subagentPathCandidate{
+			rel:     trimmed,
+			display: trimmed,
+		})
+	}
+	return filterMissingOrUnsafeInRoot(resolvedRoot, matched)
+}
+
+func resolveRequiredAllowOnce(
+	ctx context.Context,
+	resolvedRoot, effectiveCwd string,
+	cfg *config.Config,
+	event string,
+	input GuardInput,
+	opts GuardOptions,
+	required []requiredAllowOnce,
+	multiRuleActionPhrase string,
+) (*GuardDecision, error) {
+	if len(required) == 0 {
+		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
+	}
+	if resolvedRoot != "" {
+		requestedAction := required[0].action
+		if len(required) > 1 {
+			requestedAction = sweepreceipt.AllowActionAll
+		}
+		allowOpts := sweepreceipt.AllowOnceOptions{
+			HomeDir:         opts.HomeDir,
+			CallFingerprint: computeGuardCallFingerprint(input, effectiveCwd, requestedAction),
+			Config:          cfg,
+			Env:             opts.Env,
+			Platform:        opts.Platform,
+			Now:             opts.Now,
+		}
+		res, cerr := sweepreceipt.ConsumeAllowOnce(ctx, resolvedRoot, requestedAction, allowOpts)
+		if cerr != nil {
+			return nil, wrapHooksError(cerr, "unable to inspect allow-once token: %s", prescreens.RedactSecretsInText(cerr.Error()))
+		}
+		if res != nil && res.Consumed {
+			return allowGuardDecision(cfg.Mode, event, "allowed via single-use stewardkit hooks allow-once token", "", true), nil
+		}
+	}
+	if len(required) == 1 {
+		return denyGuardDecision(cfg.Mode, event, required[0].rule, required[0].reason), nil
+	}
+	ruleNames := make([]string, len(required))
+	for i, r := range required {
+		ruleNames[i] = r.rule
+	}
+	if multiRuleActionPhrase == "" {
+		multiRuleActionPhrase = "grant"
+	}
+	return denyGuardDecision(
+		cfg.Mode,
+		event,
+		required[0].rule,
+		fmt.Sprintf(
+			"multiple guards triggered (%s): %s; %s a single-use '--action all' exception via 'stewardkit hooks allow-once --action all --reason \"...\"'",
+			strings.Join(ruleNames, ", "),
+			required[0].reason,
+			multiRuleActionPhrase,
+		),
+	), nil
+}
+
+func cleanPromptPathToken(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for {
+		prev := s
+		s = strings.TrimLeft(s, "`\"'([{<")
+		s = strings.TrimRight(s, "`\"')]}>.,;:!?")
+		if len(s) >= 2 && s[0] == '*' && s[len(s)-1] == '*' {
+			s = strings.Trim(s, "*")
+		}
+		if s == prev {
+			break
+		}
+	}
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") || (len(s) >= 7 && (s[0] == 'm' || s[0] == 'M') && strings.EqualFold(s[:7], "mailto:")) {
+		return ""
+	}
+	if eq := strings.IndexByte(s, '='); eq > 0 && eq < len(s)-1 {
+		lhs := s[:eq]
+		if !strings.ContainsAny(lhs, `/\`) {
+			s = strings.TrimLeft(s[eq+1:], "`\"'([{<")
+			s = strings.TrimRight(s, "`\"')]}>.,;:!?")
+		}
+	}
+	if s == "" || strings.Contains(s, "://") {
+		return ""
+	}
+	if strings.ContainsAny(s, ":#") {
+		s = subagentLineSuffixRE.ReplaceAllString(s, "")
+	}
+	return strings.TrimSpace(s)
+}
+
+func normalizeSubagentCandidatePath(
+	raw, resolvedRoot, effectiveCwd string,
+	opts GuardOptions,
+	absLookups *int,
+) (rel string, isDir bool, ok bool) {
+	cand := cleanPromptPathToken(raw)
+	if cand == "" || strings.HasPrefix(cand, "-") || strings.ContainsAny(cand, "*?\x00") {
+		return "", false, false
+	}
+	winPlat := isWinPlatform(opts.Platform)
+	isDir = strings.HasSuffix(cand, "/") || (winPlat && strings.HasSuffix(cand, `\`))
+	if strings.HasPrefix(cand, "~/") || strings.HasPrefix(cand, `~\`) {
+		expanded, err := expandGuardUserPath(cand, resolveFirstTildeHome(opts))
+		if err != nil || strings.ContainsRune(expanded, 0) {
+			return "", false, false
+		}
+		cand = expanded
+	}
+
+	isAbs := filepath.IsAbs(cand) || strings.HasPrefix(cand, "/") || (winPlat && fsutil.IsAnchoredPath(cand))
+	if isAbs {
+		normCand := cand
+		if winPlat {
+			built, _, _, handled := buildWinTargetCandidate(resolvedRoot, effectiveCwd, cand)
+			if handled {
+				return "", false, false
+			}
+			normCand = built
+		}
+		relPath, inside := containmentRelativePath(resolvedRoot, normCand, opts.Platform)
+		if !inside && canEvalHostSymlinksForPlatform(opts.Platform) && *absLookups < maxSubagentAbsCanonicalizeLookups {
+			*absLookups++
+			if lexRel, lexOK := lexicalRelWithinResolvedRoot(resolvedRoot, normCand, opts.Platform); lexOK {
+				relPath, inside = lexRel, true
+			} else {
+				canonical := canonicalizeStoreDirForMatch(normCand)
+				if canonical != normCand {
+					relPath, inside = containmentRelativePath(resolvedRoot, canonical, opts.Platform)
+				}
+			}
+		}
+		if !inside || relPath == "" {
+			return "", false, false
+		}
+		rel = strings.TrimSuffix(relPath, "/")
+	} else {
+		hasSep := strings.ContainsRune(cand, '/') || (winPlat && strings.ContainsRune(cand, '\\'))
+		if !hasSep {
+			if strings.IndexByte(cand, '.') < 0 {
+				return "", false, false
+			}
+			ext := strings.ToLower(path.Ext(cand))
+			if !subagentKnownSourceExts[ext] {
+				return "", false, false
+			}
+		}
+		slashed := cand
+		if winPlat {
+			slashed = strings.ReplaceAll(slashed, `\`, "/")
+		}
+		for strings.HasPrefix(slashed, "./") {
+			slashed = slashed[2:]
+		}
+		clean := path.Clean(slashed)
+		if clean == ".." || strings.HasPrefix(clean, "../") {
+			if effectiveCwd == "" {
+				return "", false, false
+			}
+			var lexRel string
+			var lexOK bool
+			if !canEvalHostSymlinksForPlatform(opts.Platform) {
+				lexRel, lexOK = lexicalPreToolUseRelPath(resolvedRoot, effectiveCwd, cand, resolveFirstTildeHome(opts), opts.Platform)
+			} else {
+				var joined string
+				if winPlat {
+					if built, _, _, handled := buildWinTargetCandidate(resolvedRoot, effectiveCwd, cand); !handled {
+						joined = built
+					}
+				} else {
+					joined = fsutil.JoinPreservingRawSegments(effectiveCwd, fsutil.SplitRawSegmentsOS(cand))
+				}
+				if joined != "" {
+					lexRel, lexOK = containmentRelativePath(resolvedRoot, joined, opts.Platform)
+				}
+				if !lexOK && *absLookups < maxSubagentAbsCanonicalizeLookups {
+					*absLookups++
+					lexRel, lexOK = lexicalPreToolUseRelPath(resolvedRoot, effectiveCwd, cand, resolveFirstTildeHome(opts), opts.Platform)
+				}
+			}
+			if !lexOK || lexRel == "" {
+				return "", false, false
+			}
+			rel = strings.TrimSuffix(lexRel, "/")
+		} else {
+			if clean == "" || clean == "." || strings.HasPrefix(clean, "/") {
+				return "", false, false
+			}
+			rel = strings.TrimSuffix(clean, "/")
+		}
+	}
+	if rel == "" || rel == "." {
+		return "", false, false
+	}
+	if strings.EqualFold(path.Base(rel), "SKILL.md") {
+		return "", false, false
+	}
+	return rel, isDir, true
+}
+
+func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd string, patterns []string, opts GuardOptions) []string {
+	if resolvedRoot == "" || len(prompts) == 0 || len(patterns) == 0 {
+		return nil
+	}
+	matcher := gitutil.CompileBlockedStagedGlobs(patterns)
+	seenRaw := make(map[string]bool)
+	seenNorm := make(map[string]bool)
+	seenMatched := make(map[string]bool)
+	var matched []subagentPathCandidate
+	absLookups := 0
+
+	consider := func(raw string) bool {
+		if len(matched) >= maxSubagentBlockedNewCandidates {
+			return false
+		}
+		if raw == "" || !strings.ContainsAny(raw, `/\.:`) {
+			return true
+		}
+		if seenRaw[raw] {
+			return true
+		}
+		if len(seenRaw) < maxSubagentSeenTokens {
+			seenRaw[raw] = true
+		}
+		rel, isDir, ok := normalizeSubagentCandidatePath(raw, resolvedRoot, effectiveCwd, opts, &absLookups)
+		if !ok {
+			return true
+		}
+		display := rel
+		probe := rel
+		if isDir {
+			display = rel + "/"
+			probe = rel + "/" + subagentBlockedNewDirProbeFile
+		}
+		if seenNorm[display] {
+			return true
+		}
+		if len(seenNorm) < maxSubagentSeenTokens {
+			seenNorm[display] = true
+		}
+		if seenMatched[display] || !matcher.Match(probe) {
+			return true
+		}
+		seenMatched[display] = true
+		matched = append(matched, subagentPathCandidate{
+			rel:     rel,
+			display: display,
+			isDir:   isDir,
+		})
+		return len(matched) < maxSubagentBlockedNewCandidates
+	}
+
+	remainingBytes := maxSubagentPromptScanBytes
+	delimSpecs := [...]struct {
+		delim byte
+		re    *regexp.Regexp
+	}{
+		{'`', subagentBacktickTokenRE},
+		{'"', subagentDoubleQuoteTokenRE},
+		{'\'', subagentSingleQuoteTokenRE},
+		{'(', subagentParenTokenRE},
+	}
+	for _, prompt := range prompts {
+		if remainingBytes <= 0 || len(matched) >= maxSubagentBlockedNewCandidates {
+			break
+		}
+		text := prompt
+		if len(text) > remainingBytes {
+			text = text[:remainingBytes]
+		}
+		remainingBytes -= len(text)
+
+		for _, ds := range delimSpecs {
+			if strings.IndexByte(text, ds.delim) < 0 {
+				continue
+			}
+			for _, m := range ds.re.FindAllStringSubmatch(text, maxSubagentBlockedNewCandidates*4) {
+				if len(m) < 2 || len(m[1]) > maxSubagentDelimTokenBytes {
+					continue
+				}
+				if !consider(m[1]) {
+					break
+				}
+			}
+			if len(matched) >= maxSubagentBlockedNewCandidates {
+				break
+			}
+		}
+		if len(matched) >= maxSubagentBlockedNewCandidates {
+			break
+		}
+		for field := range strings.FieldsSeq(text) {
+			if !strings.ContainsAny(field, `/\.:`) {
+				continue
+			}
+			if idx := strings.Index(field, "]("); idx >= 0 && idx+2 < len(field) {
+				if !consider(field[idx+2:]) {
+					break
+				}
+			}
+			if !consider(field) {
+				break
+			}
+		}
+	}
+
+	return filterMissingOrUnsafeInRoot(resolvedRoot, matched)
+}
+
 func checkPreToolUseSubagentSpawn(
 	ctx context.Context,
 	resolvedRoot, effectiveCwd string,
@@ -590,52 +1213,52 @@ func checkPreToolUseSubagentSpawn(
 	if isNonSpawnSwarmCall(input.ToolName, input.ToolInput) {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
-	enforced, repoDomains := isSubagentBindingEnforced(resolvedRoot, cfg, nonGitGlobal)
-	if !enforced {
-		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
-	}
-
 	prompts := extractAllStringFields(input.ToolInput, subagentPromptKeys)
-	allValid := len(prompts) > 0
-	failHasSkillRef, failHasExisting, failHasCitation := false, false, false
-	for _, prompt := range prompts {
-		ok, hasRef, hasEx, hasCit := validateSingleSubagentPrompt(prompt, resolvedRoot, cfg, opts)
-		if !ok {
-			allValid = false
-			failHasSkillRef = hasRef
-			failHasExisting = hasEx
-			failHasCitation = hasCit
-			break
-		}
-	}
-	if allValid {
-		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
-	}
 
-	if resolvedRoot != "" {
-		allowOpts := sweepreceipt.AllowOnceOptions{
-			HomeDir:         opts.HomeDir,
-			CallFingerprint: computeGuardCallFingerprint(input, effectiveCwd, sweepreceipt.AllowActionAll),
-			Config:          cfg,
-			Env:             opts.Env,
-			Platform:        opts.Platform,
-			Now:             opts.Now,
+	var required []requiredAllowOnce
+
+	enforced, repoDomains := isSubagentBindingEnforced(resolvedRoot, cfg, nonGitGlobal)
+	if enforced {
+		allValid := len(prompts) > 0
+		failHasSkillRef, failHasExisting, failHasCitation := false, false, false
+		for _, prompt := range prompts {
+			ok, hasRef, hasEx, hasCit := validateSingleSubagentPrompt(prompt, resolvedRoot, cfg, opts)
+			if !ok {
+				allValid = false
+				failHasSkillRef = hasRef
+				failHasExisting = hasEx
+				failHasCitation = hasCit
+				break
+			}
 		}
-		res, cerr := sweepreceipt.ConsumeAllowOnce(ctx, resolvedRoot, sweepreceipt.AllowActionAll, allowOpts)
-		if cerr != nil {
-			return nil, wrapHooksError(cerr, "unable to inspect allow-once token: %s", prescreens.RedactSecretsInText(cerr.Error()))
-		}
-		if res != nil && res.Consumed {
-			return allowGuardDecision(cfg.Mode, event, "allowed via single-use stewardkit hooks allow-once token", "", true), nil
+		if !allValid {
+			subagentType := ""
+			if types := extractAllStringFields(input.ToolInput, subagentTypeKeys); len(types) > 0 {
+				subagentType = types[0]
+			}
+			required = append(required, requiredAllowOnce{
+				action: sweepreceipt.AllowActionAll,
+				rule:   "unbound_subagent_spawn",
+				reason: formatUnboundSubagentReason(subagentType, failHasSkillRef, failHasExisting, failHasCitation, repoDomains),
+			})
 		}
 	}
 
-	subagentType := ""
-	if types := extractAllStringFields(input.ToolInput, subagentTypeKeys); len(types) > 0 {
-		subagentType = types[0]
+	if cfg.Mode == config.ModeProject && !nonGitGlobal && resolvedRoot != "" && len(cfg.Bar.BlockedNewGlobs) > 0 {
+		scanTexts := append(slices.Clone(prompts), extractSubagentTaskStrings(input.ToolInput)...)
+		if blockedHits := matchSubagentBlockedNewPaths(scanTexts, resolvedRoot, effectiveCwd, cfg.Bar.BlockedNewGlobs, opts); len(blockedHits) > 0 {
+			required = append(required, requiredAllowOnce{
+				action: sweepreceipt.AllowActionProtectedFile,
+				rule:   "blocked_new_globs",
+				reason: fmt.Sprintf(
+					"subagent spawn blocked: prompt targets new path(s) matching bar.blocked_new_globs (%s); pause for explicit owner approval before spawning the subagent, then run 'stewardkit hooks allow-once --action protected-file --reason \"...\"'",
+					strings.Join(prescreens.RedactStringSlice(blockedHits), ", "),
+				),
+			})
+		}
 	}
-	reason := formatUnboundSubagentReason(subagentType, failHasSkillRef, failHasExisting, failHasCitation, repoDomains)
-	return denyGuardDecision(cfg.Mode, event, "unbound_subagent_spawn", reason), nil
+
+	return resolveRequiredAllowOnce(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, required, "grant")
 }
 
 func appendBoundedResponseText(b *strings.Builder, v any, depth int) {

@@ -798,38 +798,10 @@ func resolveTargetNormalizedPath(resolvedRoot, baseDir, rawTarget, tildeHome, pl
 
 	var candidate string
 	if isWinPlatform(platform) {
-		switch {
-		case !fsutil.IsAnchoredPath(expanded):
-			candidate = fsutil.JoinPreservingRaw(base, expanded)
-		case len(expanded) >= 2 && isASCIIAlphaByte(expanded[0]) && expanded[1] == ':' &&
-			(len(expanded) == 2 || (expanded[2] != '/' && expanded[2] != '\\')):
-			// Windows drive-relative path (e.g. `C:docs\intent.md`).
-			candVol := expanded[:2]
-			baseVol, _ := splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(base, `\`, "/")))
-			rootVol, _ := splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(resolvedRoot, `\`, "/")))
-			if strings.EqualFold(candVol, baseVol) {
-				candidate = fsutil.JoinPreservingRaw(base, expanded[2:])
-			} else if runtime.GOOS == "windows" {
-				absCand, absErr := filepath.Abs(expanded)
-				if absErr != nil {
-					return "", "", true, true
-				}
-				candidate = absCand
-			} else if strings.EqualFold(candVol, rootVol) {
-				return "", "", true, true
-			} else {
-				return "", "", false, false
-			}
-		case (strings.HasPrefix(expanded, "/") || strings.HasPrefix(expanded, `\`)) &&
-			!strings.HasPrefix(expanded, `\\`) && !strings.HasPrefix(expanded, "//"):
-			// Windows root-relative path (e.g. `\repo\docs\intent.md`).
-			vol, _ := splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(base, `\`, "/")))
-			if vol == "" {
-				vol, _ = splitWinVolumeAndRest(stripWinExtendedPrefixNorm(strings.ReplaceAll(resolvedRoot, `\`, "/")))
-			}
-			candidate = vol + expanded
-		default:
-			candidate = expanded
+		var earlyInside, earlyUnresolvable, handled bool
+		candidate, earlyInside, earlyUnresolvable, handled = buildWinTargetCandidate(resolvedRoot, base, expanded)
+		if handled {
+			return "", "", earlyInside, earlyUnresolvable
 		}
 
 		if runtime.GOOS != "windows" {
@@ -3704,6 +3676,23 @@ func collectRequiredAllowOnceActions(
 		}
 	}
 
+	// Rule 5b (blocked_new_globs — ALL sessions, Project Mode): block unapproved creation of new files matching bar.blocked_new_globs.
+	if cfg.Mode == config.ModeProject && len(insideRepoPaths) > 0 && len(cfg.Bar.BlockedNewGlobs) > 0 {
+		toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
+		if !isDeleteFileTool(toolLower) {
+			if blockedHits := matchBlockedNewFiles(resolvedRoot, insideRepoPaths, cfg.Bar.BlockedNewGlobs); len(blockedHits) > 0 {
+				required = append(required, requiredAllowOnce{
+					action: sweepreceipt.AllowActionProtectedFile,
+					rule:   "blocked_new_globs",
+					reason: fmt.Sprintf(
+						"creating new file(s) matching bar.blocked_new_globs (%s) blocked; obtain owner approval and run 'stewardkit hooks allow-once --action protected-file --reason \"...\"'",
+						strings.Join(prescreens.RedactStringSlice(blockedHits), ", "),
+					),
+				})
+			}
+		}
+	}
+
 	// Rule 6 (Hard Ban #1): Lead never edits repo files or runs mutating git/PR
 	// commands when subagents are active. In Antigravity protojson payloads (which
 	// omit agent_type), only enforce Lead-only bans when STEWARDKIT_LEAD_CONVERSATION_ID
@@ -3763,6 +3752,9 @@ func resolvePreToolUseFileTargets(
 		}
 		if inside {
 			insideRepoPaths = append(insideRepoPaths, rel)
+		}
+		if lexRel, lexInside := lexicalPreToolUseRelPath(resolvedRoot, effectiveCwd, rawTarget, tildeHome, platform); lexInside && lexRel != "" && (!inside || lexRel != rel) {
+			insideRepoPaths = append(insideRepoPaths, lexRel)
 		}
 		if unresolvable {
 			unresolvableTargets = append(unresolvableTargets, prescreens.RedactSecretsInText(rawTarget))
@@ -4016,52 +4008,7 @@ func evaluatePreToolUse(
 		nonGitGlobal,
 	)
 
-	allowOnceConsumed := false
-	if len(required) > 0 {
-		requestedAction := required[0].action
-		if len(required) > 1 {
-			requestedAction = sweepreceipt.AllowActionAll
-		}
-		allowOpts := sweepreceipt.AllowOnceOptions{
-			HomeDir:         opts.HomeDir,
-			CallFingerprint: computeGuardCallFingerprint(input, effectiveCwd, requestedAction),
-			Config:          cfg,
-			Env:             opts.Env,
-			Platform:        opts.Platform,
-			Now:             opts.Now,
-		}
-		res, cerr := sweepreceipt.ConsumeAllowOnce(ctx, resolvedRoot, requestedAction, allowOpts)
-		if cerr != nil {
-			return nil, wrapHooksError(cerr, "unable to inspect allow-once token: %s", prescreens.RedactSecretsInText(cerr.Error()))
-		}
-		if res != nil && res.Consumed {
-			allowOnceConsumed = true
-		} else {
-			if len(required) == 1 {
-				return denyGuardDecision(cfg.Mode, event, required[0].rule, required[0].reason), nil
-			}
-			ruleNames := make([]string, len(required))
-			for i, r := range required {
-				ruleNames[i] = r.rule
-			}
-			return denyGuardDecision(
-				cfg.Mode,
-				event,
-				required[0].rule,
-				fmt.Sprintf(
-					"multiple guards triggered (%s): %s; delegate to a matched specialist or grant a single-use '--action all' exception via 'stewardkit hooks allow-once --action all --reason \"...\"'",
-					strings.Join(ruleNames, ", "),
-					required[0].reason,
-				),
-			), nil
-		}
-	}
-
-	reason := ""
-	if allowOnceConsumed {
-		reason = "allowed via single-use stewardkit hooks allow-once token"
-	}
-	return allowGuardDecision(cfg.Mode, event, reason, "", allowOnceConsumed), nil
+	return resolveRequiredAllowOnce(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, required, "delegate to a matched specialist or grant")
 }
 
 // computeGuardCallFingerprint returns a deterministic SHA-256 fingerprint for a

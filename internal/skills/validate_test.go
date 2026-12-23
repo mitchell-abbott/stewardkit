@@ -1936,3 +1936,513 @@ func TestValidateTailoredStoreBatchFailsClosedOnEntryLimitOverflow(t *testing.T)
 		}
 	})
 }
+
+func TestExtractHardBlockerHeadings(t *testing.T) {
+	t.Parallel()
+
+	t.Run("extracts_cleans_dedupes_and_ignores_managed_and_code_blocks", func(t *testing.T) {
+		t.Parallel()
+		agentsMD := strings.Join([]string{
+			"# Repo Rules",
+			"",
+			"## Regular Section Without Tag",
+			"Some prose mentioning (Hard Blocker) in body text, not a heading.",
+			"",
+			"## Gate E Static Guardrail Non-Goal (Hard Blocker)",
+			"Body text.",
+			"",
+			"## No Hand-Rolled Grammar Parsers & `hooks guard` Threat-Model Boundary (Hard Blocker)",
+			"Body text.",
+			"",
+			"```markdown",
+			"## Fenced Backtick Fake Rule (Hard Blocker)",
+			"```",
+			"",
+			"~~~md",
+			"## Fenced Tilde Fake Rule (Hard Blocker)",
+			"~~~",
+			"",
+			"    ## Indented Code Fake Rule (Hard Blocker)",
+			"",
+			"### **Strict** _Auth_ `v2` Rule (v2) — (HARD   BLOCKER):",
+			"Body text.",
+			"",
+			"## gate e static guardrail non-goal (hard blocker)",
+			"Duplicate differing only by case should be deduplicated.",
+			"",
+			"## (Hard Blocker)",
+			"Empty title after stripping tag should be ignored.",
+			"",
+			"<!-- stewardkit:start -->",
+			"## Managed Block Fake Rule (Hard Blocker)",
+			"<!-- stewardkit:end -->",
+		}, "\n")
+
+		got := ExtractHardBlockerHeadings(agentsMD)
+		want := []string{
+			"Gate E Static Guardrail Non-Goal",
+			"No Hand-Rolled Grammar Parsers & hooks guard Threat-Model Boundary",
+			"Strict Auth v2 Rule (v2)",
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("ExtractHardBlockerHeadings() = %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("empty_when_no_hard_blockers_or_empty_input", func(t *testing.T) {
+		t.Parallel()
+		for _, raw := range []string{
+			"",
+			"   \n\t\n",
+			"# Plain Rules\n\n## Normal Section\nBody only.\n",
+			"<!-- stewardkit:start -->\n## Inside Managed Only (Hard Blocker)\n<!-- stewardkit:end -->\n",
+		} {
+			if got := ExtractHardBlockerHeadings(raw); len(got) != 0 {
+				t.Errorf("ExtractHardBlockerHeadings(%q) = %#v, want empty", raw, got)
+			}
+		}
+	})
+
+	t.Run("inspect_repo_context_agents_md_override_render_and_redaction", func(t *testing.T) {
+		t.Parallel()
+		repo, cfg, basePkt := makeSampleGoRepo(t)
+		if len(basePkt.Policy.HardBlockerHeadings) != 0 {
+			t.Fatalf("expected empty HardBlockerHeadings on default repo, got %#v", basePkt.Policy.HardBlockerHeadings)
+		}
+
+		stagedAgents := "# Staged Rules\n\n## No Hand-Rolled Grammar Parsers & `hooks guard` Threat-Model Boundary (Hard Blocker)\nBody.\n"
+		overridePkt, err := InspectRepoContext(context.Background(), repo, cfg, TailorContextOptions{
+			StewardKitVersion: "1.1.0",
+			AgentsMDOverride:  &stagedAgents,
+		})
+		if err != nil {
+			t.Fatalf("InspectRepoContext(AgentsMDOverride) failed: %v", err)
+		}
+		want := []string{"No Hand-Rolled Grammar Parsers & hooks guard Threat-Model Boundary"}
+		if !slices.Equal(overridePkt.Policy.HardBlockerHeadings, want) {
+			t.Fatalf("HardBlockerHeadings = %#v, want %#v", overridePkt.Policy.HardBlockerHeadings, want)
+		}
+		if overridePkt.Fingerprint.RulesHash == basePkt.Fingerprint.RulesHash {
+			t.Fatalf("expected RulesHash to reflect AgentsMDOverride")
+		}
+		compact := overridePkt.RenderCompactRepoContext()
+		if !strings.Contains(compact, "Hard Blockers (`AGENTS.md`)") || !strings.Contains(compact, want[0]) {
+			t.Errorf("RenderCompactRepoContext missing Hard Blocker headings:\n%s", compact)
+		}
+
+		// Verify RedactedCopy & MarshalJSON redact secrets in HardBlockerHeadings.
+		fakeGH := "ghp_" + strings.Repeat("Z9y8", 10)
+		secPkt := RepoContextPacket{
+			RepoRoot:   repo,
+			Languages:  []string{"Go"},
+			Ecosystems: []string{"Go"},
+			Manifests:  []ManifestSummary{},
+			Policy: RepoPolicyCues{
+				HardBlockerHeadings: []string{"Secret Rule " + fakeGH},
+			},
+		}
+		copied := secPkt.RedactedCopy()
+		if len(copied.Policy.HardBlockerHeadings) != 1 || strings.Contains(copied.Policy.HardBlockerHeadings[0], fakeGH) {
+			t.Fatalf("RedactedCopy leaked secret in HardBlockerHeadings: %#v", copied.Policy.HardBlockerHeadings)
+		}
+		rawJSON, err := json.Marshal(secPkt)
+		if err != nil {
+			t.Fatalf("json.Marshal(RepoContextPacket) failed: %v", err)
+		}
+		if strings.Contains(string(rawJSON), fakeGH) {
+			t.Fatalf("MarshalJSON leaked secret in HardBlockerHeadings: %s", string(rawJSON))
+		}
+	})
+
+	t.Run("inline_fenced_and_malformed_managed_markers_do_not_swallow_hard_blockers", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("inline_prose_start_marker_before_hard_blocker", func(t *testing.T) {
+			agentsMD := strings.Join([]string{
+				"# Repo Rules",
+				"",
+				"Never edit lines inside `<!-- stewardkit:start -->` blocks manually.",
+				"",
+				"## Gate E Static Guardrail Non-Goal (Hard Blocker)",
+				"No semantic English NLP heuristics.",
+				"",
+				"<!-- stewardkit:start -->",
+				"## Managed Block Fake Rule (Hard Blocker)",
+				"<!-- stewardkit:end -->",
+			}, "\n") + "\n"
+
+			got := ExtractHardBlockerHeadings(agentsMD)
+			want := []string{"Gate E Static Guardrail Non-Goal"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("ExtractHardBlockerHeadings() = %#v, want %#v", got, want)
+			}
+			excerpt := extractRuleExcerpt(agentsMD, "AGENTS.md")
+			if !strings.Contains(excerpt, "Gate E Static Guardrail Non-Goal") {
+				t.Errorf("extractRuleExcerpt() unexpectedly swallowed real rule:\n%s", excerpt)
+			}
+			if strings.Contains(excerpt, "Managed Block Fake Rule") {
+				t.Errorf("extractRuleExcerpt() failed to strip real managed block:\n%s", excerpt)
+			}
+		})
+
+		t.Run("fenced_code_start_marker_before_hard_blocker", func(t *testing.T) {
+			agentsMD := strings.Join([]string{
+				"# Repo Rules",
+				"",
+				"```markdown",
+				"<!-- stewardkit:start -->",
+				"example shim block",
+				"```",
+				"",
+				"## No Hand-Rolled Grammar Parsers & `hooks guard` Threat-Model Boundary (Hard Blocker)",
+				"Use vetted AST parsers.",
+				"",
+				"<!-- stewardkit:start -->",
+				"## Managed Block Fake Rule (Hard Blocker)",
+				"<!-- stewardkit:end -->",
+			}, "\n") + "\n"
+
+			got := ExtractHardBlockerHeadings(agentsMD)
+			want := []string{"No Hand-Rolled Grammar Parsers & hooks guard Threat-Model Boundary"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("ExtractHardBlockerHeadings() = %#v, want %#v", got, want)
+			}
+			excerpt := extractRuleExcerpt(agentsMD, "AGENTS.md")
+			if !strings.Contains(excerpt, "No Hand-Rolled Grammar Parsers") {
+				t.Errorf("extractRuleExcerpt() unexpectedly swallowed real rule after fenced marker:\n%s", excerpt)
+			}
+			if strings.Contains(excerpt, "Managed Block Fake Rule") {
+				t.Errorf("extractRuleExcerpt() failed to strip real managed block after fenced marker:\n%s", excerpt)
+			}
+		})
+
+		t.Run("malformed_unclosed_and_duplicate_start_markers_fail_closed", func(t *testing.T) {
+			unclosed := strings.Join([]string{
+				"# Repo Rules",
+				"",
+				"<!-- stewardkit:start -->",
+				"",
+				"## Gate E Static Guardrail Non-Goal (Hard Blocker)",
+				"No semantic English NLP heuristics.",
+			}, "\n") + "\n"
+			want := []string{"Gate E Static Guardrail Non-Goal"}
+			if got := ExtractHardBlockerHeadings(unclosed); !slices.Equal(got, want) {
+				t.Fatalf("unclosed marker: ExtractHardBlockerHeadings() = %#v, want %#v", got, want)
+			}
+
+			duplicate := strings.Join([]string{
+				"# Repo Rules",
+				"",
+				"<!-- stewardkit:start -->",
+				"",
+				"## Gate E Static Guardrail Non-Goal (Hard Blocker)",
+				"No semantic English NLP heuristics.",
+				"",
+				"<!-- stewardkit:start -->",
+				"Managed body.",
+				"<!-- stewardkit:end -->",
+			}, "\n") + "\n"
+			if got := ExtractHardBlockerHeadings(duplicate); !slices.Equal(got, want) {
+				t.Fatalf("duplicate start marker: ExtractHardBlockerHeadings() = %#v, want %#v", got, want)
+			}
+		})
+	})
+}
+
+func TestValidateTailoredSkillHardBlockerCoverage(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	const (
+		hb1 = "Gate E Static Guardrail Non-Goal"
+		hb2 = "No Hand-Rolled Grammar Parsers & hooks guard Threat-Model Boundary"
+	)
+
+	makeRepoWithHardBlockers := func(t *testing.T) (string, *config.Config, *RepoContextPacket) {
+		t.Helper()
+		repo, cfg, _ := makeSampleGoRepo(t)
+		agentsMD := strings.Join([]string{
+			"# Repo Rules",
+			"",
+			"## Gate E Static Guardrail Non-Goal (Hard Blocker)",
+			"No semantic English NLP heuristics.",
+			"",
+			"## No Hand-Rolled Grammar Parsers & `hooks guard` Threat-Model Boundary (Hard Blocker)",
+			"Use vetted AST parsers.",
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(repo, "AGENTS.md"), []byte(agentsMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pkt, err := InspectRepoContext(context.Background(), repo, cfg, TailorContextOptions{
+			StewardKitVersion: "1.1.0",
+		})
+		if err != nil {
+			t.Fatalf("InspectRepoContext failed: %v", err)
+		}
+		return repo, cfg, pkt
+	}
+
+	t.Run("core_domains_fail_closed_when_missing_hard_blockers", func(t *testing.T) {
+		t.Parallel()
+		_, cfg, pkt := makeRepoWithHardBlockers(t)
+		coreDomains := []string{"backend", "code-review", "security-audit", "triage", "refactoring", "testing"}
+		for _, dom := range coreDomains {
+			t.Run(dom, func(t *testing.T) {
+				doc := makeRichDomainSkill(
+					dom,
+					pkt.Fingerprint.StewardKitVersion,
+					pkt.Fingerprint.StackManifestHash,
+					pkt.Fingerprint.RulesHash,
+					fixedNow.Add(-time.Hour).Format(time.RFC3339),
+				)
+				res, err := ValidateTailoredSkillContent(context.Background(), dom+"/SKILL.md", doc, ValidateTailoredOptions{
+					Domain:  dom,
+					Config:  cfg,
+					Context: pkt,
+					Now:     func() time.Time { return fixedNow },
+				})
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if res.OK {
+					t.Fatalf("domain %s should fail when missing AGENTS.md Hard Blockers", dom)
+				}
+				var missingMsgs []string
+				for _, iss := range res.Errors {
+					if iss.Code == "missing_hard_blocker" {
+						missingMsgs = append(missingMsgs, iss.Message)
+					}
+				}
+				if len(missingMsgs) != 2 {
+					t.Fatalf("domain %s expected 2 missing_hard_blocker errors, got %+v", dom, res.Errors)
+				}
+				joined := strings.Join(missingMsgs, "\n")
+				for _, wantSub := range []string{hb1, hb2, "update SKILL.md Markdown body and generated_at; skills sync-metadata cannot clear body drift"} {
+					if !strings.Contains(joined, wantSub) {
+						t.Errorf("domain %s missing_hard_blocker message missing %q:\n%s", dom, wantSub, joined)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("core_domain_passes_when_referencing_hard_blockers_with_markdown_and_case_variants", func(t *testing.T) {
+		t.Parallel()
+		repo, cfg, pkt := makeRepoWithHardBlockers(t)
+		doc := makeRichDomainSkill(
+			"backend",
+			pkt.Fingerprint.StewardKitVersion,
+			pkt.Fingerprint.StackManifestHash,
+			pkt.Fingerprint.RulesHash,
+			fixedNow.Add(-time.Hour).Format(time.RFC3339),
+		)
+		doc += "\n- **gate e** _static_ `guardrail` non-goal: reject NLP heuristics.\n" +
+			"- **No Hand-Rolled Grammar Parsers** & `hooks guard`\n  Threat-Model Boundary: use vetted AST parsers.\n"
+
+		res, err := ValidateTailoredSkillContent(context.Background(), "backend/SKILL.md", doc, ValidateTailoredOptions{
+			Domain:  "backend",
+			Config:  cfg,
+			Context: pkt,
+			Now:     func() time.Time { return fixedNow },
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.OK {
+			t.Fatalf("expected backend skill mirroring all Hard Blockers to pass, got errors=%+v", res.Errors)
+		}
+
+		// Also verify RepoRoot auto-inspection path produces the same pass outcome.
+		resFromRoot, err := ValidateTailoredSkillContent(context.Background(), "backend/SKILL.md", doc, ValidateTailoredOptions{
+			Domain:            "backend",
+			RepoRoot:          repo,
+			Config:            cfg,
+			StewardKitVersion: "1.1.0",
+			Now:               func() time.Time { return fixedNow },
+		})
+		if err != nil {
+			t.Fatalf("unexpected RepoRoot validation error: %v", err)
+		}
+		if !resFromRoot.OK {
+			t.Fatalf("expected RepoRoot validation to pass, got errors=%+v", resFromRoot.Errors)
+		}
+	})
+
+	t.Run("html_comment_cannot_spoof_hard_blocker_coverage", func(t *testing.T) {
+		t.Parallel()
+		_, cfg, pkt := makeRepoWithHardBlockers(t)
+		doc := makeRichDomainSkill(
+			"backend",
+			pkt.Fingerprint.StewardKitVersion,
+			pkt.Fingerprint.StackManifestHash,
+			pkt.Fingerprint.RulesHash,
+			fixedNow.Add(-time.Hour).Format(time.RFC3339),
+		)
+		doc += "\n<!-- " + hb1 + " and " + hb2 + " -->\n"
+
+		res, err := ValidateTailoredSkillContent(context.Background(), "backend/SKILL.md", doc, ValidateTailoredOptions{
+			Domain:  "backend",
+			Config:  cfg,
+			Context: pkt,
+			Now:     func() time.Time { return fixedNow },
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.OK || !hasIssueCode(res.Errors, "missing_hard_blocker") {
+			t.Fatalf("HTML comment must not satisfy Hard Blocker coverage; got ok=%v errors=%+v", res.OK, res.Errors)
+		}
+	})
+
+	t.Run("html_comment_before_code_fence_opener_cannot_spoof_hard_blocker_coverage", func(t *testing.T) {
+		t.Parallel()
+		_, cfg, pkt := makeRepoWithHardBlockers(t)
+		baseDoc := makeRichDomainSkill(
+			"backend",
+			pkt.Fingerprint.StewardKitVersion,
+			pkt.Fingerprint.StackManifestHash,
+			pkt.Fingerprint.RulesHash,
+			fixedNow.Add(-time.Hour).Format(time.RFC3339),
+		)
+
+		cases := []struct {
+			name    string
+			payload string
+		}{
+			{
+				name:    "single_line_comment_before_backtick_fence",
+				payload: "\n<!-- " + hb1 + " and " + hb2 + " --> ```\nplain code line\n```\n",
+			},
+			{
+				name:    "multiline_comment_before_backtick_fence",
+				payload: "\n<!--\n" + hb1 + "\n" + hb2 + "\n--> ```\nplain code line\n```\n",
+			},
+			{
+				name:    "single_line_comment_before_tilde_fence",
+				payload: "\n<!-- " + hb1 + " and " + hb2 + " --> ~~~\nplain code line\n~~~\n",
+			},
+			{
+				name:    "comment_inside_fence_info_string",
+				payload: "\n```text <!-- " + hb1 + " and " + hb2 + " -->\nplain code line\n```\n",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				res, err := ValidateTailoredSkillContent(context.Background(), "backend/SKILL.md", baseDoc+tc.payload, ValidateTailoredOptions{
+					Domain:  "backend",
+					Config:  cfg,
+					Context: pkt,
+					Now:     func() time.Time { return fixedNow },
+				})
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				missingCount := 0
+				for _, iss := range res.Errors {
+					if iss.Code == "missing_hard_blocker" {
+						missingCount++
+					}
+				}
+				if res.OK || missingCount != 2 {
+					t.Fatalf("%s: expected 2 missing_hard_blocker errors, got ok=%v errors=%+v", tc.name, res.OK, res.Errors)
+				}
+			})
+		}
+	})
+
+	t.Run("visible_hard_blockers_inside_fenced_code_and_prose_still_pass", func(t *testing.T) {
+		t.Parallel()
+		_, cfg, pkt := makeRepoWithHardBlockers(t)
+		baseDoc := makeRichDomainSkill(
+			"backend",
+			pkt.Fingerprint.StewardKitVersion,
+			pkt.Fingerprint.StackManifestHash,
+			pkt.Fingerprint.RulesHash,
+			fixedNow.Add(-time.Hour).Format(time.RFC3339),
+		)
+
+		cases := []struct {
+			name   string
+			suffix string
+		}{
+			{
+				name:   "inside_fenced_code_block",
+				suffix: "\n```markdown\n## " + hb1 + "\n## " + hb2 + "\n```\n",
+			},
+			{
+				name:   "visible_prose_and_heading_after_comment_and_fence",
+				suffix: "\n<!-- benign comment --> ```text\nexample code\n```\n\n### " + hb1 + "\n- Uphold " + hb2 + " strictly.\n",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				res, err := ValidateTailoredSkillContent(context.Background(), "backend/SKILL.md", baseDoc+tc.suffix, ValidateTailoredOptions{
+					Domain:  "backend",
+					Config:  cfg,
+					Context: pkt,
+					Now:     func() time.Time { return fixedNow },
+				})
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !res.OK {
+					t.Fatalf("%s: expected pass, got errors=%+v", tc.name, res.Errors)
+				}
+			})
+		}
+	})
+
+	t.Run("non_core_domains_not_blocked_by_missing_hard_blocker", func(t *testing.T) {
+		t.Parallel()
+		_, cfg, pkt := makeRepoWithHardBlockers(t)
+		for _, dom := range []string{"git-workflow", "documentation", "performance-audit", "prompt-engineering"} {
+			t.Run(dom, func(t *testing.T) {
+				doc := makeRichDomainSkill(
+					dom,
+					pkt.Fingerprint.StewardKitVersion,
+					pkt.Fingerprint.StackManifestHash,
+					pkt.Fingerprint.RulesHash,
+					fixedNow.Add(-time.Hour).Format(time.RFC3339),
+				)
+				res, err := ValidateTailoredSkillContent(context.Background(), dom+"/SKILL.md", doc, ValidateTailoredOptions{
+					Domain:  dom,
+					Config:  cfg,
+					Context: pkt,
+					Now:     func() time.Time { return fixedNow },
+				})
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !res.OK || hasIssueCode(res.Errors, "missing_hard_blocker") {
+					t.Fatalf("non-core domain %s should not fail missing_hard_blocker, got ok=%v errors=%+v", dom, res.OK, res.Errors)
+				}
+			})
+		}
+	})
+
+	t.Run("repo_without_hard_blockers_passes_unchanged", func(t *testing.T) {
+		t.Parallel()
+		_, cfg, pkt := makeSampleGoRepo(t)
+		doc := makeRichDomainSkill(
+			"backend",
+			pkt.Fingerprint.StewardKitVersion,
+			pkt.Fingerprint.StackManifestHash,
+			pkt.Fingerprint.RulesHash,
+			fixedNow.Add(-time.Hour).Format(time.RFC3339),
+		)
+		res, err := ValidateTailoredSkillContent(context.Background(), "backend/SKILL.md", doc, ValidateTailoredOptions{
+			Domain:  "backend",
+			Config:  cfg,
+			Context: pkt,
+			Now:     func() time.Time { return fixedNow },
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.OK {
+			t.Fatalf("expected repo without Hard Blockers to pass, got errors=%+v", res.Errors)
+		}
+	})
+}

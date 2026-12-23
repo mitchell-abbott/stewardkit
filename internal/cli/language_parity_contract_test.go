@@ -13,6 +13,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
 	"github.com/mitchell-abbott/stewardkit/internal/detect"
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
+	"github.com/mitchell-abbott/stewardkit/internal/hooks"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
@@ -360,6 +361,52 @@ func TestUniversalLanguageParityContract(t *testing.T) {
 			for _, ext := range cap.AllExtensions() {
 				if !findings.IsKnownSummaryFileExt(ext) {
 					t.Errorf("findings.IsKnownSummaryFileExt(%q) = false for prescreens.CommentSyntaxCompanionRegistry[%q]", ext, cap.Name)
+				}
+			}
+		}
+	})
+
+	// Universal Language-Registry Parity lock: hooks.SubagentKnownSourceExt must
+	// recognize every file extension across all 27 canonical languages and 9
+	// companion format families for subagent blocked_new_globs bare-filename matching.
+	t.Run("hooks_subagent_source_ext_parity", func(t *testing.T) {
+		for _, adapter := range testparsers.AllLanguageAdapters {
+			for _, ext := range adapter.TestExtensions {
+				if !hooks.SubagentKnownSourceExt(ext) {
+					t.Errorf("hooks.SubagentKnownSourceExt(%q) = false for testparsers.AllLanguageAdapters[%q]", ext, adapter.Name)
+				}
+			}
+		}
+		for _, spec := range perfspecs.LanguagePerfSpecList {
+			for _, ext := range spec.Extensions {
+				if !hooks.SubagentKnownSourceExt(ext) {
+					t.Errorf("hooks.SubagentKnownSourceExt(%q) = false for perfspecs.LanguagePerfSpecList[%q]", ext, spec.Name)
+				}
+			}
+		}
+		for _, spec := range perfspecs.ExtraSurfacePerfSpecs {
+			for _, ext := range spec.Extensions {
+				if !hooks.SubagentKnownSourceExt(ext) {
+					t.Errorf("hooks.SubagentKnownSourceExt(%q) = false for perfspecs.ExtraSurfacePerfSpecs[%q]", ext, spec.Name)
+				}
+			}
+			for _, ext := range spec.GlobExtensions {
+				if !hooks.SubagentKnownSourceExt(ext) {
+					t.Errorf("hooks.SubagentKnownSourceExt(%q) = false for perfspecs.ExtraSurfacePerfSpecs[%q].GlobExtensions", ext, spec.Name)
+				}
+			}
+		}
+		for _, cap := range prescreens.CommentSyntaxLanguageRegistry {
+			for _, ext := range cap.AllExtensions() {
+				if !hooks.SubagentKnownSourceExt(ext) {
+					t.Errorf("hooks.SubagentKnownSourceExt(%q) = false for prescreens.CommentSyntaxLanguageRegistry[%q]", ext, cap.Name)
+				}
+			}
+		}
+		for _, cap := range prescreens.CommentSyntaxCompanionRegistry {
+			for _, ext := range cap.AllExtensions() {
+				if !hooks.SubagentKnownSourceExt(ext) {
+					t.Errorf("hooks.SubagentKnownSourceExt(%q) = false for prescreens.CommentSyntaxCompanionRegistry[%q]", ext, cap.Name)
 				}
 			}
 		}
