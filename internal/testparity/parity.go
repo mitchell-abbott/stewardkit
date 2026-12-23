@@ -19,32 +19,6 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/testparsers"
 )
 
-var skipDirs = map[string]bool{
-	".git":          true,
-	".venv":         true,
-	"venv":          true,
-	"node_modules":  true,
-	"__pycache__":   true,
-	".pytest_cache": true,
-	"dist":          true,
-	"build":         true,
-	"target":        true,
-	"vendor":        true,
-	".zig-cache":    true,
-	"zig-out":       true,
-	"_build":        true,
-	".dart_tool":    true,
-	".gradle":       true,
-	"bin":           true,
-	"obj":           true,
-	"deps":          true,
-	"out":           true,
-	".next":         true,
-	".nuxt":         true,
-	".terraform":    true,
-	"coverage":      true,
-}
-
 // Heading & bullet patterns for docs/tests.md (all linear-time RE2).
 var (
 	h12RE           = regexp.MustCompile(`^#{1,2}[ \t]+`)
@@ -491,7 +465,7 @@ func walkRootPreOrder(
 		StartRelPosix: normStartRel,
 		StartAbs:      startAbs,
 		SkipDir: func(name, childRel string) bool {
-			return skipDirs[name] || (shouldPruneDir != nil && shouldPruneDir(childRel))
+			return fsutil.IsDefaultSkipDirExact(name) || (shouldPruneDir != nil && shouldPruneDir(childRel))
 		},
 		VisitFile: visitFile,
 	})
@@ -516,9 +490,7 @@ func splitLFLines(text string) []string {
 	if text == "" {
 		return nil
 	}
-	normalized := strings.ReplaceAll(text, "\r\n", "\n")
-	normalized = strings.ReplaceAll(normalized, "\r", "\n")
-	normalized = strings.TrimSuffix(normalized, "\n")
+	normalized := strings.TrimSuffix(fsutil.NormalizeLineEndings(text), "\n")
 	return strings.Split(normalized, "\n")
 }
 

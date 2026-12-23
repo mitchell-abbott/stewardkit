@@ -367,10 +367,5 @@ func findByteThenRun(s string, first, runByte byte, runCount int, last byte, has
 }
 
 func normalizeTestSource(raw string) string {
-	raw = strings.TrimPrefix(raw, "\ufeff")
-	if !strings.ContainsRune(raw, '\r') {
-		return raw
-	}
-	raw = strings.ReplaceAll(raw, "\r\n", "\n")
-	return strings.ReplaceAll(raw, "\r", "\n")
+	return fsutil.NormalizeLineEndings(strings.TrimPrefix(raw, "\ufeff"))
 }

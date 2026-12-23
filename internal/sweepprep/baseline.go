@@ -1218,34 +1218,15 @@ func (c *verifiedDirRootCache) inspectFile(relPath string) (int, baselineInspect
 					continue
 				}
 
-				dinfo, lerr := curRoot.Lstat(seg)
-				if lerr != nil {
-					if errors.Is(lerr, os.ErrNotExist) {
+				nextRoot, oerr := fsutil.OpenVerifiedChildRoot(curRoot, seg)
+				if oerr != nil {
+					if errors.Is(oerr, os.ErrNotExist) || errors.Is(oerr, fsutil.ErrNotDirectory) {
 						return 0, baselineInspectSkip
 					}
-					if isSymlinkLoopErr(lerr) {
+					if errors.Is(oerr, fsutil.ErrSymlinkOrJunction) || isSymlinkLoopErr(oerr) {
 						return 0, baselineInspectIntermediateSymlink
 					}
 					return 0, baselineInspectSkip
-				}
-				if fsutil.IsInfoSymlinkOrJunction(dinfo) {
-					return 0, baselineInspectIntermediateSymlink
-				}
-				if !dinfo.IsDir() {
-					return 0, baselineInspectSkip
-				}
-
-				nextRoot, oerr := curRoot.OpenRoot(seg)
-				if oerr != nil {
-					if errors.Is(oerr, os.ErrNotExist) {
-						return 0, baselineInspectSkip
-					}
-					return 0, baselineInspectIntermediateSymlink
-				}
-				sinfo, serr := nextRoot.Stat(".")
-				if serr != nil || !os.SameFile(dinfo, sinfo) {
-					_ = nextRoot.Close()
-					return 0, baselineInspectIntermediateSymlink
 				}
 
 				if c.maxCachedDirs > 0 {

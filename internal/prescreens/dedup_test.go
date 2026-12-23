@@ -1246,12 +1246,12 @@ func TestDedupSecurityContainmentAndAdversarialLinearTime(t *testing.T) {
 		if _, ok := loadRepoFile(rootHandle, "pkg/badutf8.go", "pkg/badutf8.go", nil, state, nil, nil, true, true, false, nil, nil, false); ok {
 			t.Fatalf("expected invalid-UTF-8 file to be rejected")
 		}
-		if state.fileCount != 2 {
-			t.Fatalf("expected rejected reads to charge fileCount=2, got %d", state.fileCount)
+		if state.FileCount != 2 {
+			t.Fatalf("expected rejected reads to charge fileCount=2, got %d", state.FileCount)
 		}
 		wantBytes := int64(len(nulContent) + len(badUTF8))
-		if state.totalBytes != wantBytes {
-			t.Fatalf("expected rejected reads to charge totalBytes=%d, got %d", wantBytes, state.totalBytes)
+		if state.TotalBytes != wantBytes {
+			t.Fatalf("expected rejected reads to charge totalBytes=%d, got %d", wantBytes, state.TotalBytes)
 		}
 	})
 
@@ -1276,8 +1276,8 @@ func TestDedupSecurityContainmentAndAdversarialLinearTime(t *testing.T) {
 		if len(loaded) != 1 || loaded[0] != "internal/prod.go" {
 			t.Fatalf("expected only internal/prod.go when needTest=false, got %v", loaded)
 		}
-		if pruneState.visitedDirs != 2 {
-			t.Fatalf("expected visitedDirs=2 (root + internal, pruning tests/ & testdata/), got %d", pruneState.visitedDirs)
+		if pruneState.VisitedDirs != 2 {
+			t.Fatalf("expected visitedDirs=2 (root + internal, pruning tests/ & testdata/), got %d", pruneState.VisitedDirs)
 		}
 
 		// 2. Bounded ReadDir stops at dedupMaxVisitedEntries on wide directories.
@@ -1292,13 +1292,13 @@ func TestDedupSecurityContainmentAndAdversarialLinearTime(t *testing.T) {
 		defer wideRoot.Close()
 
 		capState := newDedupLoadState(false)
-		capState.visitedEntries = dedupMaxVisitedEntries - 5
+		capState.VisitedEntries = dedupMaxVisitedEntries - 5
 		count := 0
 		walkRepoSourceFilesStreaming(wideRoot, capState, nil, nil, true, true, false, nil, nil, func(tf tokenizedFile) {
 			count++
 		})
-		if capState.visitedEntries != dedupMaxVisitedEntries || count > 5 {
-			t.Fatalf("expected ReadDir cap at 5 remaining entries, got visitedEntries=%d loaded=%d", capState.visitedEntries, count)
+		if capState.VisitedEntries != dedupMaxVisitedEntries || count > 5 {
+			t.Fatalf("expected ReadDir cap at 5 remaining entries, got visitedEntries=%d loaded=%d", capState.VisitedEntries, count)
 		}
 	})
 

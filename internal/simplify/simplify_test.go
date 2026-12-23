@@ -616,8 +616,8 @@ func deepGoInitHeaders(items []int, flag bool) int {
 		for i := 0; i < len(items); i++ {
 			switch v := items[i]; v {
 			default:
-				if x := cfg{ok: flag}; x.ok {
-					if y := cfg{}; y.ok {
+				if x := (cfg{ok: flag}); x.ok {
+					if y := (cfg{}); y.ok {
 						return v
 					}
 				}
