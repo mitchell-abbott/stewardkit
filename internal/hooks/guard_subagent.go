@@ -755,10 +755,18 @@ func buildWinTargetCandidate(resolvedRoot, base, expanded string) (candidate str
 	}
 }
 
+// canEvalHostSymlinksForPlatform reports whether platform matches the host OS
+// family, allowing host filepath.EvalSymlinks lookups (e.g. macOS /var ->
+// /private/var or Windows 8.3 short paths) while keeping cross-OS simulated
+// platform checks purely lexical.
+func canEvalHostSymlinksForPlatform(platform string) bool {
+	return isWinPlatform(platform) == (runtime.GOOS == "windows")
+}
+
 // lexicalRelWithinResolvedRoot returns the lexical repository-relative POSIX path
 // for absCand when absCand resides under resolvedRoot (handling OS-level root
-// aliases such as macOS /var -> /private/var without following symlinks inside
-// the repository).
+// aliases such as macOS /var -> /private/var and Windows 8.3 short-path
+// ancestors without following symlinks inside the repository).
 func lexicalRelWithinResolvedRoot(resolvedRoot, absCand, platform string) (string, bool) {
 	if resolvedRoot == "" || absCand == "" {
 		return "", false
@@ -766,7 +774,7 @@ func lexicalRelWithinResolvedRoot(resolvedRoot, absCand, platform string) (strin
 	if rel, inside := containmentRelativePath(resolvedRoot, absCand, platform); inside {
 		return rel, true
 	}
-	if isWinPlatform(platform) || !filepath.IsAbs(absCand) {
+	if !canEvalHostSymlinksForPlatform(platform) || !filepath.IsAbs(absCand) {
 		return "", false
 	}
 	cleanRoot := filepath.Clean(resolvedRoot)
@@ -807,7 +815,7 @@ func lexicalPreToolUseRelPath(resolvedRoot, baseDir, rawTarget, tildeHome, platf
 		if handled {
 			return "", false
 		}
-		return containmentRelativePath(resolvedRoot, candidate, platform)
+		return lexicalRelWithinResolvedRoot(resolvedRoot, candidate, platform)
 	}
 	var candidate string
 	if !filepath.IsAbs(expanded) {
@@ -1005,7 +1013,7 @@ func normalizeSubagentCandidatePath(
 			normCand = built
 		}
 		relPath, inside := containmentRelativePath(resolvedRoot, normCand, opts.Platform)
-		if !inside && !winPlat && *absLookups < maxSubagentAbsCanonicalizeLookups {
+		if !inside && canEvalHostSymlinksForPlatform(opts.Platform) && *absLookups < maxSubagentAbsCanonicalizeLookups {
 			*absLookups++
 			if lexRel, lexOK := lexicalRelWithinResolvedRoot(resolvedRoot, normCand, opts.Platform); lexOK {
 				relPath, inside = lexRel, true
@@ -1045,11 +1053,20 @@ func normalizeSubagentCandidatePath(
 			}
 			var lexRel string
 			var lexOK bool
-			if winPlat {
+			if !canEvalHostSymlinksForPlatform(opts.Platform) {
 				lexRel, lexOK = lexicalPreToolUseRelPath(resolvedRoot, effectiveCwd, cand, resolveFirstTildeHome(opts), opts.Platform)
 			} else {
-				joined := fsutil.JoinPreservingRawSegments(effectiveCwd, fsutil.SplitRawSegmentsOS(cand))
-				lexRel, lexOK = containmentRelativePath(resolvedRoot, joined, opts.Platform)
+				var joined string
+				if winPlat {
+					if built, _, _, handled := buildWinTargetCandidate(resolvedRoot, effectiveCwd, cand); !handled {
+						joined = built
+					}
+				} else {
+					joined = fsutil.JoinPreservingRawSegments(effectiveCwd, fsutil.SplitRawSegmentsOS(cand))
+				}
+				if joined != "" {
+					lexRel, lexOK = containmentRelativePath(resolvedRoot, joined, opts.Platform)
+				}
 				if !lexOK && *absLookups < maxSubagentAbsCanonicalizeLookups {
 					*absLookups++
 					lexRel, lexOK = lexicalPreToolUseRelPath(resolvedRoot, effectiveCwd, cand, resolveFirstTildeHome(opts), opts.Platform)

@@ -5787,6 +5787,28 @@ func TestGuardBlockedNewGlobsPreToolUse(t *testing.T) {
 		if got, _, ok := normalizeSubagentCandidatePath(`D:internal\langlex\profile.go`, winRoot, winRoot, winOpts, &winLookups); ok || got != "" {
 			t.Fatalf("normalizeSubagentCandidatePath(D: drive) = (%q, %v), want (\"\", false)", got, ok)
 		}
+		// Verify native-vs-simulated host symlink gating: matching host OS family allows
+		// root-alias EvalSymlinks (e.g. macOS /var->/private/var, Windows 8.3 RUNNER~1),
+		// while opposite-OS simulated platform stays purely lexical with zero host lookups.
+		wantWinHost := runtime.GOOS == "windows"
+		if !canEvalHostSymlinksForPlatform("") {
+			t.Fatalf("canEvalHostSymlinksForPlatform(\"\") = false, want true")
+		}
+		if canEvalHostSymlinksForPlatform("windows") != wantWinHost || canEvalHostSymlinksForPlatform("win32") != wantWinHost {
+			t.Fatalf("canEvalHostSymlinksForPlatform(windows/win32) mismatch for GOOS=%s", runtime.GOOS)
+		}
+		if canEvalHostSymlinksForPlatform("linux") == wantWinHost || canEvalHostSymlinksForPlatform("darwin") == wantWinHost {
+			t.Fatalf("canEvalHostSymlinksForPlatform(linux/darwin) mismatch for GOOS=%s", runtime.GOOS)
+		}
+		if !wantWinHost && winLookups != 0 {
+			t.Fatalf("simulated Platform=windows on %s performed %d host abs lookups, want 0", runtime.GOOS, winLookups)
+		}
+		if wantWinHost {
+			simPosixLookups := 0
+			if got, _, ok := normalizeSubagentCandidatePath("/other/internal/langlex/profile.go", "/repo", "/repo", GuardOptions{Platform: "linux"}, &simPosixLookups); ok || got != "" || simPosixLookups != 0 {
+				t.Fatalf("simulated Platform=linux on windows = (%q, %v, lookups=%d), want (\"\", false, 0)", got, ok, simPosixLookups)
+			}
+		}
 
 		if runtime.GOOS == "windows" {
 			return
