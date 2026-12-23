@@ -6097,6 +6097,159 @@ func TestGuardBlockedNewGlobsPreToolUse(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("StreamingDelimTokenScanShortCircuitTrailingAndEdgeParity", func(t *testing.T) {
+		linearBudget := testutil.LinearBudget(5 * time.Second)
+		// ~900 KiB of dense short delimited tokens (>250k tokens, safely under 1 MiB scan cap).
+		denseFiller := strings.Repeat("`a`", 300000)
+
+		// 1. Adversarial dense-delimiter ~900 KiB prompt with a leading blocked target before
+		//    ~300k short delimited tokens completes quickly within LinearBudget, and a burst of
+		//    maxSubagentBlockedNewCandidates leading targets short-circuits immediately before the tail.
+		leadingPrompt := boundPrefix + "Create `internal/testparsers/leading dense.go` then inspect " + denseFiller
+		if len(leadingPrompt) > maxSubagentPromptScanBytes {
+			t.Fatalf("leadingPrompt length %d exceeded scan cap %d", len(leadingPrompt), maxSubagentPromptScanBytes)
+		}
+		startLead := time.Now()
+		decLead, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   leadingPrompt,
+			},
+		}), preOpts)
+		if elapsed := time.Since(startLead); elapsed > linearBudget {
+			t.Errorf("leading blocked + 900 KiB dense delimiters took %s (expected <= %v)", elapsed, linearBudget)
+		}
+		if err != nil || decLead.Decision != GuardDecisionDeny || decLead.Rule != "blocked_new_globs" {
+			t.Fatalf("leading blocked + dense delimiters = (%+v, %v), want deny/blocked_new_globs", decLead, err)
+		}
+		if !strings.Contains(decLead.Reason, "internal/testparsers/leading dense.go") {
+			t.Errorf("leading blocked deny reason missing target: %q", decLead.Reason)
+		}
+
+		var capLeadBuf strings.Builder
+		capLeadBuf.WriteString(boundPrefix)
+		for i := 0; i < maxSubagentBlockedNewCandidates; i++ {
+			fmt.Fprintf(&capLeadBuf, "`internal/testparsers/lead_%02d.go` ", i)
+		}
+		capLeadBuf.WriteString(denseFiller)
+		if capLeadBuf.Len() > maxSubagentPromptScanBytes {
+			t.Fatalf("capLeadBuf length %d exceeded scan cap %d", capLeadBuf.Len(), maxSubagentPromptScanBytes)
+		}
+		startCapLead := time.Now()
+		decCapLead, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   capLeadBuf.String(),
+			},
+		}), preOpts)
+		if elapsed := time.Since(startCapLead); elapsed > linearBudget {
+			t.Errorf("cap-saturated leading blocked + 900 KiB dense delimiters took %s (expected <= %v)", elapsed, linearBudget)
+		}
+		if err != nil || decCapLead.Decision != GuardDecisionDeny || decCapLead.Rule != "blocked_new_globs" {
+			t.Fatalf("cap-saturated leading blocked + dense delimiters = (%+v, %v), want deny/blocked_new_globs", decCapLead, err)
+		}
+
+		// 2. Adversarial dense-delimiter ~900 KiB prompt with ~300k short delimited tokens followed
+		//    by a trailing spaced blocked target (only extractable via the delimited token pass, not
+		//    FieldsSeq) catches the trailing target without hitting any premature match cap.
+		trailingPrompt := boundPrefix + denseFiller + " then create `internal/testparsers/trailing dense.go`."
+		if len(trailingPrompt) > maxSubagentPromptScanBytes {
+			t.Fatalf("trailingPrompt length %d exceeded scan cap %d", len(trailingPrompt), maxSubagentPromptScanBytes)
+		}
+		startTrail := time.Now()
+		decTrail, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   trailingPrompt,
+			},
+		}), preOpts)
+		if elapsed := time.Since(startTrail); elapsed > linearBudget {
+			t.Errorf("900 KiB dense delimiters + trailing blocked took %s (expected <= %v)", elapsed, linearBudget)
+		}
+		if err != nil || decTrail.Decision != GuardDecisionDeny || decTrail.Rule != "blocked_new_globs" {
+			t.Fatalf("dense delimiters + trailing blocked = (%+v, %v), want deny/blocked_new_globs", decTrail, err)
+		}
+		if !strings.Contains(decTrail.Reason, "internal/testparsers/trailing dense.go") {
+			t.Errorf("trailing blocked deny reason missing target: %q", decTrail.Reason)
+		}
+
+		// 3. Edge-case parity: empty adjacent delimiters, nested parentheses, and newline-broken
+		//    quotes before a spaced blocked token match identically to FindAllStringSubmatch.
+		edgeCases := []struct {
+			name   string
+			suffix string
+			want   string
+		}{
+			{
+				name:   "empty_adjacent_backticks_newline",
+				suffix: "``\n`internal/testparsers/empty bt.go`",
+				want:   "internal/testparsers/empty bt.go",
+			},
+			{
+				name:   "empty_adjacent_double_quotes",
+				suffix: `"""internal/testparsers/empty dq.go"`,
+				want:   "internal/testparsers/empty dq.go",
+			},
+			{
+				name:   "empty_adjacent_parens",
+				suffix: "()(internal/testparsers/empty paren.go)",
+				want:   "internal/testparsers/empty paren.go",
+			},
+			{
+				name:   "nested_parentheses",
+				suffix: "(outer ((internal/testparsers/nested paren.go)) tail)",
+				want:   "internal/testparsers/nested paren.go",
+			},
+			{
+				name:   "newline_broken_double_quote",
+				suffix: "\"unclosed line one\n\"internal/testparsers/nl dq.go\"",
+				want:   "internal/testparsers/nl dq.go",
+			},
+			{
+				name:   "newline_broken_single_quote",
+				suffix: "'unclosed line one\n'internal/testparsers/nl sq.go'",
+				want:   "internal/testparsers/nl sq.go",
+			},
+			{
+				name:   "symmetric_backtick_odd_pairing_recovery",
+				suffix: "`a` foo.bar `internal/testparsers/odd bt.go`",
+				want:   "internal/testparsers/odd bt.go",
+			},
+			{
+				name:   "symmetric_double_quote_odd_pairing_recovery",
+				suffix: `"a" foo.bar "internal/testparsers/odd dq.go"`,
+				want:   "internal/testparsers/odd dq.go",
+			},
+			{
+				name:   "symmetric_single_quote_odd_pairing_recovery",
+				suffix: "'a' foo.bar 'internal/testparsers/odd sq.go'",
+				want:   "internal/testparsers/odd sq.go",
+			},
+		}
+		for _, tc := range edgeCases {
+			decEdge, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				HookEventName: GuardEventPreToolUse,
+				ToolName:      "invoke_subagent",
+				ToolInput: map[string]any{
+					"TypeName": "self",
+					"Prompt":   boundPrefix + tc.suffix,
+				},
+			}), preOpts)
+			if err != nil || decEdge.Decision != GuardDecisionDeny || decEdge.Rule != "blocked_new_globs" {
+				t.Fatalf("edge case %s = (%+v, %v), want deny/blocked_new_globs", tc.name, decEdge, err)
+			}
+			if !strings.Contains(decEdge.Reason, tc.want) {
+				t.Errorf("edge case %s deny reason missing %q: %q", tc.name, tc.want, decEdge.Reason)
+			}
+		}
+	})
 }
 
 func TestGuardSubagentDomainMismatch(t *testing.T) {

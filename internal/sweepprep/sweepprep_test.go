@@ -2463,8 +2463,16 @@ func TestRunOptInTestsRedactsSecretsAcross16KiBTailBoundary(t *testing.T) {
 		rsaFtrB := "PRIVATE KEY-----"
 		keyLine := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC" + "SeamSecretBody77"
 
+		feedTailChunks := func(stream string, chunkSize int) ([]byte, bool, bool, bool) {
+			tb := &tailBuffer{minKeep: maxTestOutputBytes + 4096, maxKeep: ringCap}
+			for off := 0; off < len(stream); off += chunkSize {
+				end := min(off+chunkSize, len(stream))
+				tb.writeChunk([]byte(stream[off:end]))
+			}
+			return tb.snapshotWithPEM()
+		}
+
 		// 1. PEM header split directly across the exact 24 KiB eviction seam via chunked writeChunk calls.
-		tbSeam := &tailBuffer{minKeep: maxTestOutputBytes + 4096, maxKeep: ringCap}
 		seamRest := rsaHdrB + "\n" +
 			strings.Repeat(keyLine+"\n", 10) +
 			rsaFtrA + rsaFtrB + "\n" +
@@ -2476,14 +2484,7 @@ func TestRunOptInTestsRedactsSecretsAcross16KiBTailBoundary(t *testing.T) {
 		stream := strings.Repeat("a", 100) + "\n" + rsaHdrA + seamRest + strings.Repeat("b", padLen)
 		// Feed in small chunks (512 B) so ring eviction walks across the exact seam
 		// leaving rsaHdrA in evictCarry and rsaHdrB at tail[0].
-		for off := 0; off < len(stream); off += 512 {
-			end := off + 512
-			if end > len(stream) {
-				end = len(stream)
-			}
-			tbSeam.writeChunk([]byte(stream[off:end]))
-		}
-		rawSeam, truncSeam, droppedSeam, startsInPEM := tbSeam.snapshotWithPEM()
+		rawSeam, truncSeam, droppedSeam, startsInPEM := feedTailChunks(stream, 512)
 		if !droppedSeam || !startsInPEM {
 			t.Fatalf("seam-split PEM header: got dropped=%v startsInPEM=%v, want true/true (tail prefix=%q)", droppedSeam, startsInPEM, string(rawSeam[:min(32, len(rawSeam))]))
 		}
@@ -2499,18 +2500,10 @@ func TestRunOptInTestsRedactsSecretsAcross16KiBTailBoundary(t *testing.T) {
 		}
 
 		// 2. PEM header ending right before '\n' at the exact 24 KiB seam (tail starts with '\n').
-		tbNLSeam := &tailBuffer{minKeep: maxTestOutputBytes + 4096, maxKeep: ringCap}
 		nlTail := "\n" + keyLine + "\n" + rsaFtrA + rsaFtrB + "\nBENIGN_AFTER_NL_SEAM\n"
 		nlPad := strings.Repeat("c", ringCap-len(nlTail))
 		nlStream := "log\n" + rsaHdrA + rsaHdrB + nlTail + nlPad
-		for off := 0; off < len(nlStream); off += 777 {
-			end := off + 777
-			if end > len(nlStream) {
-				end = len(nlStream)
-			}
-			tbNLSeam.writeChunk([]byte(nlStream[off:end]))
-		}
-		rawNL, truncNL, droppedNL, nlInPEM := tbNLSeam.snapshotWithPEM()
+		rawNL, truncNL, droppedNL, nlInPEM := feedTailChunks(nlStream, 777)
 		if !droppedNL || !nlInPEM || len(rawNL) == 0 || rawNL[0] != '\n' {
 			t.Fatalf("newline-seam PEM header: dropped=%v startsInPEM=%v firstByte=%q", droppedNL, nlInPEM, rawNL[:min(8, len(rawNL))])
 		}
@@ -2537,17 +2530,9 @@ func TestRunOptInTestsRedactsSecretsAcross16KiBTailBoundary(t *testing.T) {
 		}
 
 		// 4. Complete PEM block (header + footer) fully evicted before the 24 KiB window -> startsInPEM == false.
-		tbClosed := &tailBuffer{minKeep: maxTestOutputBytes + 4096, maxKeep: ringCap}
 		closedStream := rsaHdrA + rsaHdrB + "\n" + keyLine + "\n" + rsaFtrA + rsaFtrB + "\n" +
 			strings.Repeat("clean benign log line\n", 1200) + "BENIGN_TRAILING_INTACT\n"
-		for off := 0; off < len(closedStream); off += 1024 {
-			end := off + 1024
-			if end > len(closedStream) {
-				end = len(closedStream)
-			}
-			tbClosed.writeChunk([]byte(closedStream[off:end]))
-		}
-		rawClosed, truncClosed, droppedClosed, closedInPEM := tbClosed.snapshotWithPEM()
+		rawClosed, truncClosed, droppedClosed, closedInPEM := feedTailChunks(closedStream, 1024)
 		if !droppedClosed || closedInPEM {
 			t.Fatalf("fully evicted closed PEM block: got dropped=%v startsInPEM=%v, want true/false", droppedClosed, closedInPEM)
 		}
@@ -2557,17 +2542,9 @@ func TestRunOptInTestsRedactsSecretsAcross16KiBTailBoundary(t *testing.T) {
 		}
 
 		// 5. PEM footer split across exact 24 KiB seam -> startsInPEM == false and benign trailing text preserved.
-		tbFtrSeam := &tailBuffer{minKeep: maxTestOutputBytes + 4096, maxKeep: ringCap}
 		ftrRest := rsaFtrB + "\nBENIGN_AFTER_SEAM_FOOTER\n"
 		ftrStream := rsaHdrA + rsaHdrB + "\n" + keyLine + "\n" + rsaFtrA + ftrRest + strings.Repeat("d", ringCap-len(ftrRest))
-		for off := 0; off < len(ftrStream); off += 512 {
-			end := off + 512
-			if end > len(ftrStream) {
-				end = len(ftrStream)
-			}
-			tbFtrSeam.writeChunk([]byte(ftrStream[off:end]))
-		}
-		rawFtr, truncFtr, droppedFtr, ftrInPEM := tbFtrSeam.snapshotWithPEM()
+		rawFtr, truncFtr, droppedFtr, ftrInPEM := feedTailChunks(ftrStream, 512)
 		if !droppedFtr || ftrInPEM {
 			t.Fatalf("seam-split PEM footer: got dropped=%v startsInPEM=%v, want true/false", droppedFtr, ftrInPEM)
 		}
@@ -2578,17 +2555,9 @@ func TestRunOptInTestsRedactsSecretsAcross16KiBTailBoundary(t *testing.T) {
 
 		// 6. Footer wholly inside tail's first line with pre-footer secret bytes on same line:
 		// startsInPEM MUST stay true so pre-footer secret is redacted while post-footer text stays intact.
-		tbPreFtr := &tailBuffer{minKeep: maxTestOutputBytes + 4096, maxKeep: ringCap}
 		preFtrTail := "PreFooterSecret99 " + rsaFtrA + rsaFtrB + "\nBENIGN_AFTER_INTAIL_FOOTER\n"
 		preFtrStream := rsaHdrA + rsaHdrB + "\nbase64part1" + preFtrTail + strings.Repeat("e", ringCap-len(preFtrTail))
-		for off := 0; off < len(preFtrStream); off += 512 {
-			end := off + 512
-			if end > len(preFtrStream) {
-				end = len(preFtrStream)
-			}
-			tbPreFtr.writeChunk([]byte(preFtrStream[off:end]))
-		}
-		rawPreFtr, truncPreFtr, droppedPreFtr, preFtrInPEM := tbPreFtr.snapshotWithPEM()
+		rawPreFtr, truncPreFtr, droppedPreFtr, preFtrInPEM := feedTailChunks(preFtrStream, 512)
 		if !droppedPreFtr || !preFtrInPEM {
 			t.Fatalf("in-tail footer with pre-footer secret: got dropped=%v startsInPEM=%v, want true/true", droppedPreFtr, preFtrInPEM)
 		}
@@ -2614,6 +2583,141 @@ func TestRunOptInTestsRedactsSecretsAcross16KiBTailBoundary(t *testing.T) {
 		if strings.Contains(exLong, "SeamSecretBody77") || !strings.Contains(exLong, "***REDACTED PEM KEY MATERIAL***") {
 			t.Fatalf("oversized no-newline header redaction failed")
 		}
+
+		t.Run("SEC_R1_1_cross_seam_OSC_hyperlink_after_evicted_PEM_header", func(t *testing.T) {
+			oscTail := "/path/to/very/long/hyperlink/payload/exceeding/pem/header/length\x07\n"
+			tailPart := oscTail +
+				strings.Repeat(keyLine+"\n", 10) +
+				rsaFtrA + rsaFtrB + "\n" +
+				"BENIGN_AFTER_OSC_HYPERLINK\n"
+			oscPadLen := ringCap - len(tailPart)
+			if oscPadLen < 0 {
+				t.Fatalf("test setup error: tailPart exceeds ringCap")
+			}
+			oscStream := "log\n" + rsaHdrA + rsaHdrB + "\x1b]8;;https://example.com" + tailPart + strings.Repeat("p", oscPadLen)
+			rawOSC, truncOSC, droppedOSC, oscInPEM := feedTailChunks(oscStream, 512)
+			if !droppedOSC || !oscInPEM {
+				t.Fatalf("cross-seam OSC hyperlink after evicted PEM header: got dropped=%v startsInPEM=%v, want true/true", droppedOSC, oscInPEM)
+			}
+			if !strings.HasPrefix(string(rawOSC), "/path/to/very/long/") {
+				t.Fatalf("test setup expected tail to start with OSC URL suffix, got %q", string(rawOSC[:min(32, len(rawOSC))]))
+			}
+			exOSC, _ := sanitizeAndTruncateTailUTF8WithPEM(rawOSC, ringCap, truncOSC, droppedOSC, oscInPEM)
+			if strings.Contains(exOSC, "SeamSecretBody77") || strings.Contains(exOSC, "MIIEvQIBADAN") {
+				t.Fatalf("cross-seam OSC hyperlink leaked raw key material: %q", exOSC[:min(400, len(exOSC))])
+			}
+			if !strings.Contains(exOSC, "***REDACTED PEM KEY MATERIAL***") || !strings.Contains(exOSC, "BENIGN_AFTER_OSC_HYPERLINK") {
+				t.Fatalf("cross-seam OSC hyperlink missing redaction marker or benign post-footer line")
+			}
+		})
+
+		t.Run("SEC_R1_1_prefix_plus_evicted_PEM_header_plus_cross_seam_OSC_title", func(t *testing.T) {
+			// Prefix text + PEM header (len 70, header starts at offset 39) followed by a cross-seam
+			// OSC title whose suffix has 40 printable bytes, which previously made len(cleanSeam)-len(cleanFirst)=30 < 39.
+			prefixText := "2026-12-23T21:00:00Z [worker-01] dump: "
+			oscTitleTail := "segment-shifting-seam-split-below-header\x07\n"
+			tailPart := oscTitleTail +
+				strings.Repeat(keyLine+"\n", 8) +
+				rsaFtrA + rsaFtrB + "\n" +
+				"BENIGN_AFTER_OSC_TITLE\n"
+			titlePadLen := ringCap - len(tailPart)
+			if titlePadLen < 0 {
+				t.Fatalf("test setup error: tailPart exceeds ringCap")
+			}
+			titleStream := "log\n" + prefixText + rsaHdrA + rsaHdrB + "\x1b]0;build-title-" + tailPart + strings.Repeat("q", titlePadLen)
+			rawTitle, truncTitle, droppedTitle, titleInPEM := feedTailChunks(titleStream, 512)
+			if !droppedTitle || !titleInPEM {
+				t.Fatalf("prefix + evicted PEM header + cross-seam OSC title: got dropped=%v startsInPEM=%v, want true/true", droppedTitle, titleInPEM)
+			}
+			if !strings.HasPrefix(string(rawTitle), "segment-shifting-seam-split-below-header") {
+				t.Fatalf("test setup expected tail to start with OSC title suffix, got %q", string(rawTitle[:min(40, len(rawTitle))]))
+			}
+			exTitle, _ := sanitizeAndTruncateTailUTF8WithPEM(rawTitle, ringCap, truncTitle, droppedTitle, titleInPEM)
+			if strings.Contains(exTitle, "SeamSecretBody77") || strings.Contains(exTitle, "MIIEvQIBADAN") {
+				t.Fatalf("prefix + cross-seam OSC title leaked raw key material: %q", exTitle[:min(400, len(exTitle))])
+			}
+			if !strings.Contains(exTitle, "***REDACTED PEM KEY MATERIAL***") || !strings.Contains(exTitle, "BENIGN_AFTER_OSC_TITLE") {
+				t.Fatalf("prefix + cross-seam OSC title missing redaction marker or benign post-footer line")
+			}
+		})
+
+		t.Run("SEC_R1_1_cross_seam_DCS_and_CSI_after_evicted_PEM_header", func(t *testing.T) {
+			cases := []struct {
+				name        string
+				evictSuffix string
+				tailPrefix  string
+				wantPrefix  string
+			}{
+				{
+					name:        "DCS_cross_seam",
+					evictSuffix: "\x1bPdcs-payload-head-",
+					tailPrefix:  "dcs-payload-tail-longer-than-pem-header-31-bytes\x1b\\\n",
+					wantPrefix:  "dcs-payload-tail-",
+				},
+				{
+					name:        "CSI_31_1m_cross_seam",
+					evictSuffix: "\x1b[31;",
+					tailPrefix:  "1m\n",
+					wantPrefix:  "1m\n",
+				},
+				{
+					name:        "CSI_long_params_cross_seam",
+					evictSuffix: "\x1b[31;",
+					tailPrefix:  "1;31;1;31;1;31;1;31;1;31;1;31;1;31;1;31;1m\n",
+					wantPrefix:  "1;31;1;",
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					tailPart := tc.tailPrefix +
+						strings.Repeat(keyLine+"\n", 8) +
+						rsaFtrA + rsaFtrB + "\n" +
+						"BENIGN_AFTER_ESC_SEAM\n"
+					escPadLen := ringCap - len(tailPart)
+					if escPadLen < 0 {
+						t.Fatalf("test setup error: tailPart exceeds ringCap")
+					}
+					escStream := "log\n" + rsaHdrA + rsaHdrB + tc.evictSuffix + tailPart + strings.Repeat("r", escPadLen)
+					rawEsc, truncEsc, droppedEsc, escInPEM := feedTailChunks(escStream, 512)
+					if !droppedEsc || !escInPEM {
+						t.Fatalf("%s: got dropped=%v startsInPEM=%v, want true/true", tc.name, droppedEsc, escInPEM)
+					}
+					if !strings.HasPrefix(string(rawEsc), tc.wantPrefix) {
+						t.Fatalf("%s: expected tail to start with %q, got %q", tc.name, tc.wantPrefix, string(rawEsc[:min(32, len(rawEsc))]))
+					}
+					exEsc, _ := sanitizeAndTruncateTailUTF8WithPEM(rawEsc, ringCap, truncEsc, droppedEsc, escInPEM)
+					if strings.Contains(exEsc, "SeamSecretBody77") || strings.Contains(exEsc, "MIIEvQIBADAN") {
+						t.Fatalf("%s leaked raw key material: %q", tc.name, exEsc[:min(400, len(exEsc))])
+					}
+					if !strings.Contains(exEsc, "***REDACTED PEM KEY MATERIAL***") || !strings.Contains(exEsc, "BENIGN_AFTER_ESC_SEAM") {
+						t.Fatalf("%s missing redaction marker or benign post-footer line", tc.name)
+					}
+				})
+			}
+		})
+
+		t.Run("SEC_R1_1_cross_seam_OSC_preceding_intail_closing_PEM_footer", func(t *testing.T) {
+			preFtrOSCTail := "/osc-tail-before-footer\x07PreFooterOSCSecret88 " + rsaFtrA + rsaFtrB + "\nBENIGN_AFTER_OSC_INTAIL_FOOTER\n"
+			oscFtrPadLen := ringCap - len(preFtrOSCTail)
+			if oscFtrPadLen < 0 {
+				t.Fatalf("test setup error: preFtrOSCTail exceeds ringCap")
+			}
+			preFtrOSCStream := rsaHdrA + rsaHdrB + "\nevictedKeyPrefix\x1b]8;;https://example.com/seg1" + preFtrOSCTail + strings.Repeat("s", oscFtrPadLen)
+			rawPreFtrOSC, truncPreFtrOSC, droppedPreFtrOSC, preFtrOSCInPEM := feedTailChunks(preFtrOSCStream, 512)
+			if !droppedPreFtrOSC || !preFtrOSCInPEM {
+				t.Fatalf("cross-seam OSC before in-tail closing footer: got dropped=%v startsInPEM=%v, want true/true", droppedPreFtrOSC, preFtrOSCInPEM)
+			}
+			if !strings.HasPrefix(string(rawPreFtrOSC), "/osc-tail-before-footer") {
+				t.Fatalf("test setup expected tail to start with OSC suffix, got %q", string(rawPreFtrOSC[:min(32, len(rawPreFtrOSC))]))
+			}
+			exPreFtrOSC, _ := sanitizeAndTruncateTailUTF8WithPEM(rawPreFtrOSC, ringCap+64, truncPreFtrOSC, droppedPreFtrOSC, preFtrOSCInPEM)
+			if strings.Contains(exPreFtrOSC, "PreFooterOSCSecret88") {
+				t.Fatalf("cross-seam OSC before in-tail footer leaked pre-footer secret: %q", exPreFtrOSC[:min(240, len(exPreFtrOSC))])
+			}
+			if !strings.Contains(exPreFtrOSC, "***REDACTED PEM KEY MATERIAL***") || !strings.Contains(exPreFtrOSC, "BENIGN_AFTER_OSC_INTAIL_FOOTER") {
+				t.Fatalf("cross-seam OSC before in-tail footer missing redaction marker or benign post-footer line: %q", exPreFtrOSC[:min(240, len(exPreFtrOSC))])
+			}
+		})
 	})
 }
 

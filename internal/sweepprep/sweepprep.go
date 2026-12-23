@@ -2002,9 +2002,7 @@ func (tb *tailBuffer) snapshotWithPEM() ([]byte, bool, bool, bool) {
 		if len(firstLine) > maxEvictCarryBytes {
 			firstLine = firstLine[:maxEvictCarryBytes]
 		}
-		cleanSeam := gitutil.StripTerminalControlsMultiline(string(tb.evictCarry) + string(firstLine))
-		cleanFirst := gitutil.StripTerminalControlsMultiline(string(firstLine))
-		seamSplit := len(cleanSeam) - len(cleanFirst)
+		cleanSeam, seamSplit := gitutil.StripTerminalControlsMultilineWithSplit(string(tb.evictCarry), string(firstLine))
 		startsInPEM = advancePEMStateAcrossSeam(cleanSeam, seamSplit, startsInPEM)
 	}
 	return out, tb.streamTruncated, tb.headDropped, startsInPEM

@@ -65,10 +65,10 @@ var (
 	subagentParenSkillRE       = regexp.MustCompile(`(?i)\(((?:[^\r\n()]*[/\\])?SKILL\.md)\)`)
 	loadedSkillCitationRE      = regexp.MustCompile(`(?i)loaded skill:\s+\S+`)
 
-	subagentBacktickTokenRE    = regexp.MustCompile("`([^`\\r\\n]+)`")
-	subagentDoubleQuoteTokenRE = regexp.MustCompile(`"([^"\r\n]+)"`)
-	subagentSingleQuoteTokenRE = regexp.MustCompile(`'([^'\r\n]+)'`)
-	subagentParenTokenRE       = regexp.MustCompile(`\(([^()\r\n]+)\)`)
+	subagentBacktickTokenRE    = regexp.MustCompile("`([^`\\r\\n]*[/\\\\.:][^`\\r\\n]*)`")
+	subagentDoubleQuoteTokenRE = regexp.MustCompile(`"([^"\r\n]*[/\\.:][^"\r\n]*)"`)
+	subagentSingleQuoteTokenRE = regexp.MustCompile(`'([^'\r\n]*[/\\.:][^'\r\n]*)'`)
+	subagentParenTokenRE       = regexp.MustCompile(`\(([^()\r\n]*[/\\.:][^()\r\n]*)\)`)
 	subagentLineSuffixRE       = regexp.MustCompile(`(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$`)
 
 	// subagentKnownSourceExts is seeded in init() from all 27 canonical languages
@@ -195,24 +195,56 @@ func hasRawDotDotSegment(raw string) bool {
 	return false
 }
 
+// lastSkillMDSuffixEnd returns the exclusive byte offset just past the last
+// ASCII case-insensitive "ill.md" (plus 1 trailing ASCII byte when present for
+// a closing delimiter or \b boundary check) in s, or -1 if none exists. Because
+// none of 'i', 'l', '.', 'm', 'd' have non-ASCII Unicode SimpleFold equivalents,
+// every (?i)SKILL\.md match in Go RE2 must contain ASCII case-insensitive "ill.md".
+func lastSkillMDSuffixEnd(s string) int {
+	for searchEnd := len(s); searchEnd >= 6; {
+		dot := strings.LastIndexByte(s[:searchEnd], '.')
+		if dot < 3 {
+			return -1
+		}
+		if dot+3 <= len(s) {
+			a, b, c := s[dot-3]|0x20, s[dot-2]|0x20, s[dot-1]|0x20
+			m, d := s[dot+1]|0x20, s[dot+2]|0x20
+			if a == 'i' && b == 'l' && c == 'l' && m == 'm' && d == 'd' {
+				end := dot + 3
+				if end < len(s) && s[end] < 0x80 {
+					end++
+				}
+				return end
+			}
+		}
+		searchEnd = dot
+	}
+	return -1
+}
+
 func extractSubagentSkillPathsCapped(prompt string) ([]string, bool) {
-	if prompt == "" || indexFoldASCII(prompt, ".md") < 0 {
+	if prompt == "" {
 		return nil, false
 	}
+	scanEnd := lastSkillMDSuffixEnd(prompt)
+	if scanEnd < 0 {
+		return nil, false
+	}
+	scanPrompt := prompt[:scanEnd]
 	seen := make(map[string]bool)
 	out := make([]string, 0, 4)
 	scanRE := func(firstRE, nextRE *regexp.Regexp) bool {
 		off := 0
-		for off < len(prompt) {
+		for off < len(scanPrompt) {
 			re := nextRE
 			if off == 0 {
 				re = firstRE
 			}
-			loc := re.FindStringSubmatchIndex(prompt[off:])
+			loc := re.FindStringSubmatchIndex(scanPrompt[off:])
 			if len(loc) < 4 || loc[2] < 0 || loc[3] < 0 {
 				return false
 			}
-			cand := strings.TrimSpace(prompt[off+loc[2] : off+loc[3]])
+			cand := strings.TrimSpace(scanPrompt[off+loc[2] : off+loc[3]])
 			if cand != "" && !seen[cand] {
 				if len(out) >= maxSubagentSkillPathChecks {
 					return true
@@ -2046,16 +2078,33 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd s
 		remainingBytes -= len(text)
 
 		for _, ds := range delimSpecs {
-			if strings.IndexByte(text, ds.delim) < 0 {
-				continue
-			}
-			for _, m := range ds.re.FindAllStringSubmatch(text, -1) {
-				if len(m) < 2 || len(m[1]) > maxSubagentDelimTokenBytes {
-					continue
-				}
-				if !consider(m[1]) {
+			for off := 0; off < len(text) && !stopped(); {
+				rel := strings.IndexByte(text[off:], ds.delim)
+				if rel < 0 {
 					break
 				}
+				off += rel
+				loc := ds.re.FindStringSubmatchIndex(text[off:])
+				if len(loc) < 4 || loc[2] < 0 || loc[3] < 0 {
+					break
+				}
+				tokLen := loc[3] - loc[2]
+				if tokLen <= maxSubagentDelimTokenBytes {
+					if !consider(text[off+loc[2] : off+loc[3]]) {
+						break
+					}
+				}
+				advance := loc[1]
+				if ds.delim != '(' {
+					// Symmetric delimiters (`, ", '): keep the closing delimiter eligible to
+					// open the next token so prose containing path chars between tokens
+					// (e.g., "`a` foo.bar `path`") cannot swallow the next token's opener.
+					advance = loc[1] - 1
+				}
+				if advance <= 0 {
+					advance = 1
+				}
+				off += advance
 			}
 			if stopped() {
 				break

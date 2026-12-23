@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `fix/windows-allow-once-lock-retry` | Dec 23, 2026, 1:21 PM CST | Completed (Dec 23, 2026, 1:30 PM CST) | Round 2 clean sweep (0/0/0/0) for fix/windows-allow-once-lock-retry |
+| `fix/pre-v200-release-hardening` | Dec 23, 2026, 3:09 PM CST | In Progress (Round 2) | Round 2 clean sweep (0/0/0/0) for fix/windows-allow-once-lock-retry |
 
 ## Active Branch Steps & Kept Findings
 
@@ -22,6 +22,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Wave 3B Round 1 Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 22, 2026, 10:46 PM CST):** internal/simplify/go_ast.go:468-493 — goBlocksIdentical copied []byte(content[s1:e1]) on every nested if/else before token capping and re-scanned large comments/literals quadratically. Fix: Convert srcBytes once in analyzeGoFileAST, pass zero-copy subslices, and enforce per-branch plus per-file byte-scan budgets.
 - **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 23, 2026, 10:00 AM CST):** internal/hooks/guard_subagent.go — Unified abs-path os.Root confinement checking lexicalRelWithinResolvedRoot before ValidateDirPathNoSymlinkLeaf to block in-repo intermediate symlink bypasses and remove duplicated confinement clone
 - **Round 2 Frozen Re-Review, Independent Triage, & Round 3 Class Fixes (Dec 23, 2026, 10:28 AM CST):** internal/hooks/guard_subagent.go — Eliminated quadratic prefix re-scanning in extractLoadedSkillDomainsFromText via monotonic prefixScanned cursor and lossless .md precheck in extractSubagentSkillPaths
+- **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 23, 2026, 3:09 PM CST):** internal/gitutil/staged.go:1104-1126 — LoadPrefix passed unnormalized gitPrefix to ListStagedEntries while caching normalized normPrefix in s.queried; fixed via shared normalizeStagedGitPath before CheckAncestors/ListStagedEntries and pinning tests in engines_test.go.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -32,6 +33,12 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R7-2` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — replaced inline git -c alias.* unwrapping with strict fail-closed shell_parse_limit (before allow-once) across all inline alias channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*), eliminating custom alias splitting and chained-alias bypasses. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `W2A-R1-D1` | Dropped | — | Dropped | Security SEC-2A-2 — Dropped: Duplicate of W2A-R1-2 (PERF-R1-1). (Dec 21, 2026, 11:57 PM CST) |
 | `W2A-R1-D2` | Dropped | — | Dropped | Code Review coverage.md note — Dropped: Out-of-bar — expected consequence of owner-approved Wave 2A D-A1/D-A3 purge unifying Python onto statement-level DocReaderModeLexer. (Dec 21, 2026, 11:57 PM CST) |
+| `PRE200-R1-CR-1` | Keep | Bar #1 (Bug) | Fixed | internal/gitutil/staged.go:1104-1126 — LoadPrefix passed unnormalized gitPrefix to ListStagedEntries while caching normalized normPrefix in s.queried; fixed via shared normalizeStagedGitPath before CheckAncestors/ListStagedEntries and pinning tests in engines_test.go. |
+| `PRE200-R1-PERF-1` | Keep | Bar #1 (Performance) | Fixed | internal/gitutil/staged.go:1068 — CheckAncestors called LoadPaths with literal directory pathspecs dumping entire subtrees; fixed via separate checkedAncestors, depth-grouped atomic (literal, exclude) pairs with metacharacter sentinel, and pinning tests in engines_test.go. |
+| `PRE200-R1-SEC-1` | Keep | Bar #3 (Security) | Fixed | internal/sweepprep/sweepprep.go:2005-2008 — tailBuffer.snapshotWithPEM len(cleanSeam)-len(cleanFirst) under-counted seamSplit on cross-seam OSC/CSI/DCS escapes; fixed via exact single-pass gitutil.StripTerminalControlsMultilineWithSplit and pinning tests in engines_test.go and sweepprep_test.go. |
+| `PRE200-R1-PERF-2` | Keep | Bar #1 (Performance) | Fixed | internal/hooks/guard_subagent.go:2052 — matchSubagentBlockedNewPaths used uncapped FindAllStringSubmatch(text, -1) on large prompts; fixed via streaming RE2 FindStringSubmatchIndex + strings.IndexByte skip-ahead and pinning tests in guard_test.go. |
+| `PRE200-R1-REF-1` | Keep | Simplify (Rule-of-Three) | Fixed | internal/nits/nits_test.go:2782-3086 — 3rd inline copy of runGit+hashBlob closures in TestLintNitsHygieneAndConfigMatrix; deduplicated into runNitsTestGit and hashNitsTestBlob. |
+| `PRE200-R1-REF-2` | Keep | Simplify (Rule-of-Three) | Fixed | internal/sweepprep/sweepprep_test.go:2479-2590 — 5x repeated chunked tailBuffer loops in PRE200_SEC_8_tailBuffer_evicted_PEM_state; deduplicated into local feedTailChunks closure. |
 
 ## Completed Branches
 
