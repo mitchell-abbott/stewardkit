@@ -25,6 +25,8 @@ type goASTAnalyzer struct {
 	isProd               bool
 	dirLines             []int
 	dirIdx               int
+	lastDirDeclLine      int
+	lastDirResult        bool
 	remainingBranchBytes int
 	hotspots             []ComplexityHotspot
 	redundancies         []RedundancyPattern
@@ -88,7 +90,7 @@ func (a *goASTAnalyzer) analyzeFuncDecl(d *ast.FuncDecl) {
 
 	// Detector 3 Pass 1: Unexported free helper functions (including bodyless extern decls).
 	if a.isProd && d.Recv == nil && isUnexportedGoHelperName(name) {
-		if !hasGoPrecedingDirective(a.fset, a.file, a.content, a.dirLines, &a.dirIdx, startLine) {
+		if !a.hasPrecedingDirective(startLine) {
 			a.helperDefs = append(a.helperDefs, privateHelperDef{
 				path:   a.relPath,
 				symbol: strings.Clone(name),
@@ -96,6 +98,19 @@ func (a *goASTAnalyzer) analyzeFuncDecl(d *ast.FuncDecl) {
 			})
 		}
 	}
+}
+
+func (a *goASTAnalyzer) hasPrecedingDirective(declLine int) bool {
+	if len(a.dirLines) == 0 || declLine <= 1 {
+		return false
+	}
+	if declLine == a.lastDirDeclLine {
+		return a.lastDirResult
+	}
+	res := hasGoPrecedingDirective(a.fset, a.file, a.content, a.dirLines, &a.dirIdx, declLine)
+	a.lastDirDeclLine = declLine
+	a.lastDirResult = res
+	return res
 }
 
 func (a *goASTAnalyzer) analyzeVarDecl(d *ast.GenDecl) {

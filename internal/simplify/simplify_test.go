@@ -1486,6 +1486,159 @@ func ComputeScoreWindow(values []int, capVal int) int {
 			t.Errorf("expected 0 clusters for tiny seed, got %+v", tinyRep.CloneClusters)
 		}
 	})
+
+	// W3B-R2-1: Per-line directive memoization in unused.go prevents O(N^2) rescanning
+	// of a large preceding whitespace line across thousands of same-line private decls
+	// in Rust, Dart, and Elixir while invalidating cleanly across line advances.
+	t.Run("w3b_r2_1_same_line_directive_memo_rust_dart_elixir", func(t *testing.T) {
+		const wsBytes = 256 * 1024
+		wsLine := strings.Repeat(" ", wsBytes)
+
+		buildSameLine := func(count int, writeDecl func(*strings.Builder, int)) string {
+			var b strings.Builder
+			b.Grow(count * 20)
+			for i := 0; i < count; i++ {
+				if i > 0 {
+					b.WriteByte(' ')
+				}
+				writeDecl(&b, i)
+			}
+			return b.String()
+		}
+
+		cases := []struct {
+			name        string
+			ext         string
+			sameLineN   int
+			before      string
+			directive   string
+			sameLine    string
+			after       string
+			secondDir   string
+			secondSkip  string
+			afterSecond string
+			prefix      string
+			suffix      string
+			wantPresent []string
+		}{
+			{
+				name:      "rust",
+				ext:       ".rs",
+				sameLineN: 8000,
+				before:    "fn before_dir() {}",
+				directive: "#[no_mangle]",
+				sameLine: buildSameLine(8000, func(b *strings.Builder, i int) {
+					fmt.Fprintf(b, "fn rust_helper_decl_%04d(){}", i)
+				}),
+				after:       "fn after_dir() {}",
+				secondDir:   "#[test]",
+				secondSkip:  "fn skipped_second() {}",
+				afterSecond: "fn after_second() {}",
+				wantPresent: []string{"before_dir", "after_dir", "after_second"},
+			},
+			{
+				name:      "dart",
+				ext:       ".dart",
+				sameLineN: 7500,
+				before:    "void _beforeDir() {}",
+				directive: "@override",
+				sameLine: buildSameLine(7500, func(b *strings.Builder, i int) {
+					fmt.Fprintf(b, "void _dart_helper_decl_%04d(){}", i)
+				}),
+				after:       "void _afterDir() {}",
+				secondDir:   "@override",
+				secondSkip:  "void _skippedSecond() {}",
+				afterSecond: "void _afterSecond() {}",
+				wantPresent: []string{"_beforeDir", "_afterDir", "_afterSecond"},
+			},
+			{
+				name:      "elixir",
+				ext:       ".ex",
+				sameLineN: 6000,
+				prefix:    "defmodule Stress do\n",
+				before:    "defp before_dir(), do: 1",
+				directive: "@impl true",
+				sameLine: buildSameLine(6000, func(b *strings.Builder, i int) {
+					fmt.Fprintf(b, "defp elixir_helper_decl_%04d(), do: 1;", i)
+				}),
+				after:       "defp after_dir(), do: 1",
+				secondDir:   "@impl true",
+				secondSkip:  "defp skipped_second(), do: 1",
+				afterSecond: "defp after_second(), do: 1",
+				suffix:      "end\n",
+				wantPresent: []string{"before_dir", "after_dir", "after_second"},
+			},
+		}
+
+		for _, tc := range cases {
+			spec := simplifyExtSpecs[tc.ext]
+			t.Run(tc.name+"_directive_present_and_line_advance", func(t *testing.T) {
+				src := tc.prefix +
+					tc.before + "\n" +
+					tc.directive + "\n" +
+					wsLine + "\n" +
+					tc.sameLine + "\n" +
+					strings.Repeat("\n", 9) +
+					tc.after + "\n" +
+					tc.secondDir + "\n" +
+					tc.secondSkip + "\n" +
+					strings.Repeat("\n", 9) +
+					tc.afterSecond + "\n" +
+					tc.suffix
+				if len(src) < 460*1024 {
+					t.Fatalf("%s expected ~500 KiB test input, got %d bytes", tc.name, len(src))
+				}
+
+				toks := tokenizeFile(src, spec.style)
+				lines := strings.Split(src, "\n")
+
+				t0 := time.Now()
+				defs := extractPrivateHelpers("stress/"+tc.name+tc.ext, spec, toks, lines, nil)
+				if dt := time.Since(t0); dt > testutil.LinearBudget(2*time.Second) {
+					t.Fatalf("%s directive-present extractPrivateHelpers took %v (want <= %v; possible O(N^2) regression)", tc.name, dt, testutil.LinearBudget(2*time.Second))
+				}
+
+				got := make([]string, 0, len(defs))
+				for _, d := range defs {
+					got = append(got, d.symbol)
+				}
+				if len(got) != len(tc.wantPresent) || got[0] != tc.wantPresent[0] || got[1] != tc.wantPresent[1] || got[2] != tc.wantPresent[2] {
+					t.Fatalf("%s directive-present memo/invalidation mismatch: got %v, want %v", tc.name, got, tc.wantPresent)
+				}
+			})
+
+			t.Run(tc.name+"_directive_absent_and_line_advance", func(t *testing.T) {
+				src := tc.prefix +
+					wsLine + "\n" +
+					tc.sameLine + "\n" +
+					tc.secondDir + "\n" +
+					tc.secondSkip + "\n" +
+					strings.Repeat("\n", 9) +
+					tc.afterSecond + "\n" +
+					tc.suffix
+				if len(src) < 460*1024 {
+					t.Fatalf("%s directive-absent expected ~500 KiB test input, got %d bytes", tc.name, len(src))
+				}
+
+				toks := tokenizeFile(src, spec.style)
+				lines := strings.Split(src, "\n")
+
+				t0 := time.Now()
+				defs := extractPrivateHelpers("stress/"+tc.name+"_absent"+tc.ext, spec, toks, lines, nil)
+				if dt := time.Since(t0); dt > testutil.LinearBudget(2*time.Second) {
+					t.Fatalf("%s directive-absent extractPrivateHelpers took %v (want <= %v; possible O(N^2) regression)", tc.name, dt, testutil.LinearBudget(2*time.Second))
+				}
+
+				wantCount := tc.sameLineN + 1
+				if len(defs) != wantCount {
+					t.Fatalf("%s directive-absent extracted %d helpers, want %d (sameLineN=%d + afterSecond)", tc.name, len(defs), wantCount, tc.sameLineN)
+				}
+				if defs[len(defs)-1].symbol != tc.wantPresent[2] {
+					t.Fatalf("%s directive-absent last helper = %q, want %q", tc.name, defs[len(defs)-1].symbol, tc.wantPresent[2])
+				}
+			})
+		}
+	})
 }
 
 func TestSimplifyLexersAndAdversarialLinearity(t *testing.T) {

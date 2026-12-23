@@ -204,6 +204,75 @@ func ExportedFunc() { _ = bodylessUsed(1) }
 			}
 		}
 	})
+
+	t.Run("same_line_directive_memo_linear_time_and_invalidation", func(t *testing.T) {
+		const sameLineDecls = 14500
+		const wsBytes = 256 * 1024
+		wsLine := strings.Repeat(" ", wsBytes)
+
+		var declLine strings.Builder
+		declLine.Grow(sameLineDecls * 18)
+		for i := 0; i < sameLineDecls; i++ {
+			if i > 0 {
+				declLine.WriteString("; ")
+			}
+			fmt.Fprintf(&declLine, "func h%d(){}", i)
+		}
+
+		cases := []struct {
+			name   string
+			first  string
+			second string
+		}{
+			{
+				name:   "export",
+				first:  "//export h0",
+				second: "//export skippedSecond",
+			},
+			{
+				name:   "linkname",
+				first:  "//go:linkname h0 runtime.h0",
+				second: "//go:linkname skippedSecond runtime.skippedSecond",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var b strings.Builder
+				b.Grow(wsBytes + declLine.Len() + 256)
+				b.WriteString("package dirlinear\n")
+				b.WriteString("func beforeDirective() {}\n")
+				b.WriteString(tc.first + "\n")
+				b.WriteString(wsLine + "\n")
+				b.WriteString(declLine.String() + "\n")
+				b.WriteString(strings.Repeat("\n", 9))
+				b.WriteString("func afterDirective() {}\n")
+				b.WriteString(tc.second + "\n")
+				b.WriteString("func skippedSecond() {}\n")
+				b.WriteString(strings.Repeat("\n", 9))
+				b.WriteString("func afterSecond() {}\n")
+				src := b.String()
+				if len(src) < 480*1024 {
+					t.Fatalf("expected ~500 KiB test file, got %d bytes", len(src))
+				}
+
+				t0 := time.Now()
+				_, _, defs := analyzeGoFileAST("pkg/dir_linear_"+tc.name+".go", src, true)
+				if dt := time.Since(t0); dt > testutil.LinearBudget(2*time.Second) {
+					t.Fatalf("%s same-line directive scan took %v (want <= %v; possible O(N^2) regression)", tc.name, dt, testutil.LinearBudget(2*time.Second))
+				}
+
+				got := make([]string, 0, len(defs))
+				for _, d := range defs {
+					got = append(got, d.symbol)
+				}
+				want := []string{"beforeDirective", "afterDirective", "afterSecond"}
+				if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+					t.Fatalf("%s directive exclusion / memo invalidation mismatch: got %v, want %v", tc.name, got, want)
+				}
+			})
+		}
+	})
 }
 
 func TestGoASTRedundancyAndMalformedInput(t *testing.T) {

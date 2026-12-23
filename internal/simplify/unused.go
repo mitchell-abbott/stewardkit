@@ -171,6 +171,7 @@ func extractTopLevelKeywordHelpers(
 	cfg topLevelKeywordHelperSpec,
 ) []privateHelperDef {
 	var out []privateHelperDef
+	var dirMemo directiveLineMemo
 	braceDepth := 0
 	n := len(tokens)
 	for i := 0; i < n; i++ {
@@ -206,7 +207,7 @@ func extractTopLevelKeywordHelpers(
 		if isExcludedHelperName(name, cfg.lang) {
 			continue
 		}
-		if len(cfg.skipDirectives) > 0 && hasPrecedingDirective(lines, int(tok.line), cfg.skipDirectives...) {
+		if len(cfg.skipDirectives) > 0 && dirMemo.check(lines, int(tok.line), cfg.skipDirectives...) {
 			continue
 		}
 		out = append(out, privateHelperDef{
@@ -447,6 +448,7 @@ func extractCCppPrivateHelpers(relPath string, tokens []token) []privateHelperDe
 
 func extractDartPrivateHelpers(relPath string, tokens []token, lines []string) []privateHelperDef {
 	var out []privateHelperDef
+	var dirMemo directiveLineMemo
 	n := len(tokens)
 	for i := 0; i < n; i++ {
 		tok := tokens[i]
@@ -507,7 +509,7 @@ func extractDartPrivateHelpers(relPath string, tokens []token, lines []string) [
 		if isExcludedHelperName(name, langDart) {
 			continue
 		}
-		if hasPrecedingDirective(lines, int(tok.line), "@override") {
+		if dirMemo.check(lines, int(tok.line), "@override") {
 			continue
 		}
 		out = append(out, privateHelperDef{
@@ -704,6 +706,7 @@ func extractRubyPrivateHelpers(relPath string, tokens []token) []privateHelperDe
 
 func extractElixirPrivateHelpers(relPath string, tokens []token, lines []string) []privateHelperDef {
 	var out []privateHelperDef
+	var dirMemo directiveLineMemo
 	indexBySym := make(map[string]int)
 	n := len(tokens)
 	for i := 0; i < n; i++ {
@@ -724,7 +727,7 @@ func extractElixirPrivateHelpers(relPath string, tokens []token, lines []string)
 		if isExcludedHelperName(name, langElixir) {
 			continue
 		}
-		if hasPrecedingDirective(lines, int(tok.line), "@impl") {
+		if dirMemo.check(lines, int(tok.line), "@impl") {
 			continue
 		}
 		if idx, exists := indexBySym[name]; exists {
@@ -1065,6 +1068,24 @@ func isPrecededByKeywordsOnLine(tokens []token, idx int, keywords ...string) boo
 		}
 	}
 	return false
+}
+
+type directiveLineMemo struct {
+	lastLine   int
+	lastResult bool
+}
+
+func (m *directiveLineMemo) check(lines []string, declLine int, prefixes ...string) bool {
+	if len(lines) == 0 || declLine <= 1 {
+		return false
+	}
+	if declLine == m.lastLine {
+		return m.lastResult
+	}
+	res := hasPrecedingDirective(lines, declLine, prefixes...)
+	m.lastLine = declLine
+	m.lastResult = res
+	return res
 }
 
 func hasPrecedingDirective(lines []string, declLine int, prefixes ...string) bool {
