@@ -1680,24 +1680,21 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		}
 
 		// 1. Lead session (agent_type == "") MUST deny mutating stewardkit workflow commands (Hard Ban #1)
-		// including path-qualified, Windows .exe, wrapper/subshell forms, and spoofed `-m --dry-run` / `--dry-run=false`.
+		// including path-qualified, Windows .exe, wrapper/subshell forms, and spoofed `--dry-run=false` / `-- --dry-run`.
 		leadDenied := []string{
-			`stewardkit branch start feat/foo`,
-			`stewardkit checkpoint -m "wip"`,
-			`stewardkit deliver --base release/next`,
-			`/usr/local/bin/stewardkit deliver --merge`,
-			`'C:\Tools\stewardkit.exe' branch start feat/win`,
-			`C:/Tools/stewardkit.exe checkpoint -m "win"`,
-			`env FOO=1 stewardkit checkpoint -m "wrapped"`,
-			`bash -c 'stewardkit deliver --base main'`,
-			`stewardkit checkpoint -m --dry-run`,
-			`stewardkit checkpoint --paths --dry-run -m "x"`,
-			`stewardkit checkpoint --paths -h -m "x"`,
-			`stewardkit checkpoint --paths --help -m "x"`,
-			`stewardkit deliver --dry-run=false`,
-			`stewardkit deliver --dry-run --dry-run=false`,
-			`stewardkit deliver -- --dry-run`,
-			`stewardkit -- DELIVER`,
+			`stewardkit sync`,
+			`stewardkit init`,
+			`stewardkit scaffold-ci --base-branch release/next`,
+			`/usr/local/bin/stewardkit sync --force`,
+			`'C:\Tools\stewardkit.exe' sync`,
+			`C:/Tools/stewardkit.exe init`,
+			`env FOO=1 stewardkit sync`,
+			`bash -c 'stewardkit scaffold-ci --base-branch main'`,
+			`stewardkit findings record --id F1 --summary --dry-run`,
+			`stewardkit scaffold-ci --dry-run=false`,
+			`stewardkit scaffold-ci --dry-run --dry-run=false`,
+			`stewardkit sync -- --dry-run`,
+			`stewardkit -- SYNC`,
 		}
 		for _, cmd := range leadDenied {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
@@ -1707,20 +1704,19 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Lead cmd %q returned unexpected error: %v", cmd, err)
 			}
-			if dec.Decision != GuardDecisionDeny || dec.Rule != "hard_ban_1_lead_git" {
-				t.Errorf("Lead cmd %q = (%s, %s), want (deny, hard_ban_1_lead_git)", cmd, dec.Decision, dec.Rule)
+			if dec.Decision != GuardDecisionDeny || dec.Rule != "hard_ban_1_lead_edit" {
+				t.Errorf("Lead cmd %q = (%s, %s), want (deny, hard_ban_1_lead_edit)", cmd, dec.Decision, dec.Rule)
 			}
 		}
 
 		// 2. Lead session MUST allow --dry-run, --help/-h, and read-only/orchestration stewardkit commands.
 		leadAllowed := []string{
-			`stewardkit branch start feat/foo --dry-run`,
-			`stewardkit checkpoint -m "wip" --dry-run`,
-			`stewardkit deliver --dry-run`,
-			`stewardkit deliver --dry-run=true`,
-			`stewardkit deliver --help`,
-			`stewardkit branch start -h`,
-			`stewardkit check-delivery --json`,
+			`stewardkit sync --dry-run`,
+			`stewardkit init --dry-run`,
+			`stewardkit scaffold-ci --dry-run=true`,
+			`stewardkit sync --help`,
+			`stewardkit init -h`,
+			`stewardkit sweep-verify --json`,
 			`stewardkit sweep-prep --freeze`,
 			`stewardkit sweep-stamp --pass code-review --status clean`,
 			`stewardkit config --json`,
@@ -1729,7 +1725,7 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			`stewardkit scaffold-ci --check`,
 			`stewardkit scaffold-ci --dry-run`,
 			`stewardkit scaffold-ci --help`,
-			`stewardkit simplify-proof --test-cmd "go test ./..." --json`,
+			`stewardkit sweep-prep --run-tests --test-cmd "go test ./..." --json`,
 		}
 		for _, cmd := range leadAllowed {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
@@ -1771,9 +1767,8 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 
 		// 3. Unfrozen subagent MUST allow mutating and repo-writing stewardkit workflow commands.
 		subagentMutating := []string{
-			`stewardkit branch start feat/foo`,
-			`stewardkit checkpoint -m "wip"`,
-			`stewardkit deliver --base release/next`,
+			`stewardkit sync`,
+			`stewardkit findings complete --summary "done"`,
 			`stewardkit check-tests --scaffold --write`,
 			`stewardkit scaffold-ci --pin-version current`,
 		}
@@ -1802,9 +1797,9 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 		}
 		frozenDenied := append(
 			append([]string(nil), subagentMutating...),
-			`stewardkit checkpoint --paths --dry-run -m "x"`,
-			`stewardkit checkpoint --paths -h -m "x"`,
-			`stewardkit checkpoint --paths --help -m "x"`,
+			`stewardkit findings record --id F1 --summary --dry-run`,
+			`stewardkit findings record --id F1 --summary -h`,
+			`stewardkit findings record --id F1 --summary --help`,
 			`gh pr merge 42 --squash`,
 			`gh pr create --base release/next --title t --body b`,
 		)
@@ -1822,12 +1817,12 @@ func TestHooksGuardHardeningRegressions(t *testing.T) {
 			}
 		}
 		for _, cmd := range []string{
-			`stewardkit deliver --dry-run`,
+			`stewardkit sync --dry-run`,
 			`stewardkit check-tests --scaffold`,
 			`stewardkit check-tests --scaffold --write --dry-run`,
 			`stewardkit scaffold-ci --check`,
 			`stewardkit scaffold-ci --dry-run`,
-			`stewardkit simplify-proof --test-cmd "go test ./..." --json`,
+			`stewardkit sweep-prep --run-tests --test-cmd "go test ./..." --json`,
 			`gh pr view 42 --json state`,
 		} {
 			decFrozenAllow, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
@@ -1850,7 +1845,7 @@ profile = "strict"
 orchestration_mode = "subagents"
 
 [stewardkit.bar]
-protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".github/workflows/stewardkit-sync-nits.yml"]
+protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml"]
 `)
 		pkgSubdir := filepath.Join(r2Repo, "pkg")
 		if err := os.MkdirAll(pkgSubdir, 0o755); err != nil {
@@ -1889,13 +1884,6 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 				name:      "Gap #1 mixed-case --write=True targeting protected docs/intent.md",
 				agentType: "backend",
 				cmd:       `stewardkit check-tests --scaffold --write=True --tests-doc docs/intent.md`,
-				wantDec:   GuardDecisionDeny,
-				wantRule:  "protected_files",
-			},
-			{
-				name:      "Gap #1 uppercase --with-sync-nits=TRUE targeting protected sync-nits workflow",
-				agentType: "devops",
-				cmd:       `stewardkit scaffold-ci --with-sync-nits=TRUE`,
 				wantDec:   GuardDecisionDeny,
 				wantRule:  "protected_files",
 			},
@@ -1944,9 +1932,9 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 				wantRule:  "protected_files",
 			},
 			{
-				name:      "simplify-proof --test-cmd git push --force",
+				name:      "sweep-prep --test-cmd git push --force",
 				agentType: "backend",
-				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd "git push --force"`,
+				cmd:       `stewardkit sweep-prep --run-tests --test-cmd "git push --force"`,
 				wantDec:   GuardDecisionDeny,
 				wantRule:  "force_push",
 			},
@@ -1954,56 +1942,49 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 				name:      "Gap #3 Windows --test-cmd preserves backslash git.exe path",
 				agentType: "backend",
 				platform:  "windows",
-				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd 'C:\git\git.exe push --force'`,
+				cmd:       `stewardkit sweep-prep --run-tests --test-cmd 'C:\git\git.exe push --force'`,
 				wantDec:   GuardDecisionDeny,
 				wantRule:  "force_push",
 			},
 			{
-				name:      "simplify-proof --test-cmd= git commit --no-verify",
+				name:      "sweep-prep --test-cmd= git commit --no-verify",
 				agentType: "backend",
-				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd="git commit --no-verify -m x"`,
+				cmd:       `stewardkit sweep-prep --run-tests --test-cmd="git commit --no-verify -m x"`,
 				wantDec:   GuardDecisionDeny,
 				wantRule:  "git_hook_bypass",
 			},
 			{
-				name:      "simplify-proof --test-cmd git add .env",
+				name:      "sweep-prep --test-cmd git add .env",
 				agentType: "backend",
-				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd "git add .env"`,
+				cmd:       `stewardkit sweep-prep --run-tests --test-cmd "git add .env"`,
 				wantDec:   GuardDecisionDeny,
 				wantRule:  "blocked_staged_globs",
 			},
 			{
-				name:      "simplify-proof --test-cmd bash -c force push",
+				name:      "sweep-prep --test-cmd bash -c force push",
 				agentType: "backend",
-				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd "bash -c 'git push --force'"`,
+				cmd:       `stewardkit sweep-prep --run-tests --test-cmd "bash -c 'git push --force'"`,
 				wantDec:   GuardDecisionDeny,
 				wantRule:  "force_push",
 			},
 			{
-				name:      "lead simplify-proof --test-cmd stewardkit checkpoint",
+				name:      "lead sweep-prep --test-cmd git commit",
 				agentType: "",
-				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd "stewardkit checkpoint -m x"`,
+				cmd:       `stewardkit sweep-prep --run-tests --test-cmd "git commit -m x"`,
 				wantDec:   GuardDecisionDeny,
 				wantRule:  "hard_ban_1_lead_git",
 			},
 			{
-				name:      "sweep-prep --run-tests --test-cmd git push --force",
+				name:      "sweep-prep --test-cmd unclosed quote fails closed",
 				agentType: "backend",
-				cmd:       `stewardkit sweep-prep --run-tests --test-cmd "git push --force"`,
-				wantDec:   GuardDecisionDeny,
-				wantRule:  "force_push",
-			},
-			{
-				name:      "simplify-proof --test-cmd unclosed quote fails closed",
-				agentType: "backend",
-				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd "'unterminated"`,
+				cmd:       `stewardkit sweep-prep --run-tests --test-cmd "'unterminated"`,
 				wantDec:   GuardDecisionDeny,
 				wantRule:  "shell_parse_limit",
 			},
 			{
-				name:      "simplify-proof --test-cmd benign go test allowed",
+				name:      "sweep-prep --test-cmd benign go test allowed",
 				agentType: "backend",
-				cmd:       `stewardkit simplify-proof --save-baseline-tests --test-cmd "go test ./..."`,
+				cmd:       `stewardkit sweep-prep --run-tests --test-cmd "go test ./..."`,
 				wantDec:   GuardDecisionAllow,
 				wantRule:  "",
 			},
@@ -2066,14 +2047,14 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 				wantRule: "protected_files",
 			},
 			{
-				name:     "kelvin inline flag before simplify-proof --test-cmd force push",
-				cmd:      "stewardkit simplify-proof -\u212a= --test-cmd \"git push --force\"",
+				name:     "kelvin inline flag before sweep-prep --test-cmd force push",
+				cmd:      "stewardkit sweep-prep -\u212a= --test-cmd \"git push --force\"",
 				wantDec:  GuardDecisionDeny,
 				wantRule: "force_push",
 			},
 			{
-				name:     "dotted I inline flag before simplify-proof --test-cmd force push",
-				cmd:      "stewardkit simplify-proof -\u0130=1 --test-cmd \"git push --force\"",
+				name:     "dotted I inline flag before sweep-prep --test-cmd force push",
+				cmd:      "stewardkit sweep-prep -\u0130=1 --test-cmd \"git push --force\"",
 				wantDec:  GuardDecisionDeny,
 				wantRule: "force_push",
 			},
@@ -2129,29 +2110,24 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			cmd  string
 		}{
 			{
-				name: "subdir simplify-proof --test-cmd git add secrets/prod.key",
-				cwd:  pkgDir,
-				cmd:  `stewardkit simplify-proof --save-baseline-tests --test-cmd "git add secrets/prod.key"`,
-			},
-			{
 				name: "subdir sweep-prep --run-tests --test-cmd git add secrets/prod.key",
 				cwd:  pkgDir,
 				cmd:  `stewardkit sweep-prep --run-tests --test-cmd "git add secrets/prod.key"`,
 			},
 			{
-				name: "subdir simplify-proof --test-cmd bash -c git add secrets/prod.key",
+				name: "subdir sweep-prep --test-cmd bash -c git add secrets/prod.key",
 				cwd:  pkgDir,
-				cmd:  `stewardkit simplify-proof --save-baseline-tests --test-cmd "bash -c 'git add secrets/prod.key'"`,
+				cmd:  `stewardkit sweep-prep --run-tests --test-cmd "bash -c 'git add secrets/prod.key'"`,
 			},
 			{
 				name: "external cwd with explicit repo arg git add secrets/prod.key",
 				cwd:  outsideDir,
-				cmd:  `stewardkit simplify-proof ` + quotedRepo + ` --save-baseline-tests --test-cmd "git add secrets/prod.key"`,
+				cmd:  `stewardkit sweep-prep ` + quotedRepo + ` --run-tests --test-cmd "git add secrets/prod.key"`,
 			},
 			{
 				name: "external cwd with explicit repo arg and inner git -C secrets",
 				cwd:  outsideDir,
-				cmd:  `stewardkit simplify-proof ` + quotedRepo + ` --save-baseline-tests --test-cmd "git -C secrets add prod.key"`,
+				cmd:  `stewardkit sweep-prep ` + quotedRepo + ` --run-tests --test-cmd "git -C secrets add prod.key"`,
 			},
 		} {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
@@ -2189,7 +2165,7 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			Cwd:       negPkg,
 			ToolName:  "Bash",
 			AgentType: "backend",
-			ToolInput: map[string]any{"command": `stewardkit simplify-proof --save-baseline-tests --test-cmd "git add .env"`},
+			ToolInput: map[string]any{"command": `stewardkit sweep-prep --run-tests --test-cmd "git add .env"`},
 		}), opts)
 		if err != nil || decBlockEnv.Decision != GuardDecisionDeny || decBlockEnv.Rule != "blocked_staged_globs" {
 			t.Errorf("negated subdir --test-cmd git add .env = (%+v, %v), want deny/blocked_staged_globs", decBlockEnv, err)
@@ -2200,7 +2176,7 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			Cwd:       negPkg,
 			ToolName:  "Bash",
 			AgentType: "backend",
-			ToolInput: map[string]any{"command": `stewardkit simplify-proof --save-baseline-tests --test-cmd "go test ./..." && git add .env`},
+			ToolInput: map[string]any{"command": `stewardkit sweep-prep --run-tests --test-cmd "go test ./..." && git add .env`},
 		}), opts)
 		if err != nil || decSiblingOK.Decision != GuardDecisionAllow {
 			t.Errorf("trailing sibling && git add .env from pkg/ = (%+v, %v), want allow (no base leak)", decSiblingOK, err)
@@ -2249,16 +2225,16 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			cmd  string
 		}{
 			{
-				name: "nested simplify-proof . -> git -C secrets add prod.key",
-				cmd:  `stewardkit simplify-proof ` + quotedRepo + ` --save-baseline-tests --test-cmd "stewardkit simplify-proof . --save-baseline-tests --test-cmd 'git -C secrets add prod.key'"`,
+				name: "nested sweep-prep . -> git -C secrets add prod.key",
+				cmd:  `stewardkit sweep-prep ` + quotedRepo + ` --run-tests --test-cmd "stewardkit sweep-prep . --run-tests --test-cmd 'git -C secrets add prod.key'"`,
 			},
 			{
-				name: "nested simplify-proof pkg -> stewardkit scaffold-ci . --force",
-				cmd:  `stewardkit simplify-proof ` + quotedRepo + ` --save-baseline-tests --test-cmd "stewardkit simplify-proof pkg --save-baseline-tests --test-cmd 'stewardkit scaffold-ci . --force'"`,
+				name: "nested sweep-prep pkg -> stewardkit scaffold-ci . --force",
+				cmd:  `stewardkit sweep-prep ` + quotedRepo + ` --run-tests --test-cmd "stewardkit sweep-prep pkg --run-tests --test-cmd 'stewardkit scaffold-ci . --force'"`,
 			},
 			{
-				name: "nested simplify-proof . -> benign go test",
-				cmd:  `stewardkit simplify-proof ` + quotedRepo + ` --save-baseline-tests --test-cmd "stewardkit simplify-proof . --save-baseline-tests --test-cmd 'go test ./...'"`,
+				name: "nested sweep-prep . -> benign go test",
+				cmd:  `stewardkit sweep-prep ` + quotedRepo + ` --run-tests --test-cmd "stewardkit sweep-prep . --run-tests --test-cmd 'go test ./...'"`,
 			},
 		} {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
@@ -2296,8 +2272,8 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 					wantRule: "protected_files",
 				},
 				{
-					name:     "symlink link/.. simplify-proof --test-cmd git -C secrets add prod.key",
-					cmd:      `stewardkit simplify-proof link/.. --save-baseline-tests --test-cmd "git -C secrets add prod.key"`,
+					name:     "symlink link/.. sweep-prep --test-cmd git -C secrets add prod.key",
+					cmd:      `stewardkit sweep-prep link/.. --run-tests --test-cmd "git -C secrets add prod.key"`,
 					wantRule: "blocked_staged_globs",
 				},
 			} {
@@ -2324,7 +2300,7 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 					Cwd:       outsideDir,
 					ToolName:  "Bash",
 					AgentType: "backend",
-					ToolInput: map[string]any{"command": `stewardkit simplify-proof ` + tildeArg + ` --save-baseline-tests --test-cmd "git -C secrets add prod.key"`},
+					ToolInput: map[string]any{"command": `stewardkit sweep-prep ` + tildeArg + ` --run-tests --test-cmd "git -C secrets add prod.key"`},
 				}), opts)
 				if err != nil || decTildeGit.Decision != GuardDecisionDeny || decTildeGit.Rule != "blocked_staged_globs" {
 					t.Errorf("quoted tilde repo-arg git -C secrets add prod.key = (%+v, %v), want deny/blocked_staged_globs", decTildeGit, err)
@@ -2356,7 +2332,7 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 				ToolName:  "Bash",
 				AgentType: "backend",
 				ToolInput: map[string]any{
-					"command": fmt.Sprintf(`stewardkit simplify-proof %s --save-baseline-tests --test-cmd "bash -c '%s'"`, tc.repoArg, repeatGitAdds),
+					"command": fmt.Sprintf(`stewardkit sweep-prep %s --run-tests --test-cmd "bash -c '%s'"`, tc.repoArg, repeatGitAdds),
 				},
 			}), opts)
 			elapsed := time.Since(startMemo)
@@ -2654,7 +2630,6 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			{"Lead hooks harness install", "", "stewardkit hooks harness install", "hard_ban_1_lead_edit"},
 			{"Lead findings record spoofed --dry-run value", "", "stewardkit findings record --id F1 --summary --dry-run", "hard_ban_1_lead_edit"},
 			{"Lead nits add spoofed --dry-run value", "", "stewardkit nits add --category code --note --dry-run", "hard_ban_1_lead_edit"},
-			{"Lead cleanup", "", "stewardkit cleanup", "hard_ban_1_lead_edit"},
 			{"Lead git remote add", "", "git remote add evil https://example.invalid/x.git", "hard_ban_1_lead_git"},
 			{"Lead git remote set-url", "", "git remote set-url origin https://example.invalid/y.git", "hard_ban_1_lead_git"},
 		} {
@@ -2704,7 +2679,6 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			"stewardkit sync",
 			"stewardkit findings complete",
 			"stewardkit nits resolve --category code",
-			"stewardkit cleanup",
 			"git remote set-url origin https://example.invalid/y.git",
 		} {
 			if dec, err := EvaluateGuard(ctx, cleanRepo, mustJSON(t, GuardInput{
@@ -2731,7 +2705,6 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			"stewardkit hooks harness list",
 			"stewardkit hooks harness install --user",
 			"stewardkit check-bar",
-			"stewardkit check-delivery",
 			"stewardkit check-tests",
 			"stewardkit scaffold-ci --check",
 			"stewardkit sync --check",
@@ -2745,7 +2718,6 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			"stewardkit findings list",
 			"stewardkit nits list",
 			"stewardkit nits lint",
-			"stewardkit cleanup --dry-run",
 			"git remote",
 			"git remote -v",
 			"git remote --verbose",
@@ -2841,7 +2813,7 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			"stewardkit check-tests --scaffold --write --dry-run",
 			"stewardkit init --dry-run",
 			"stewardkit sync --dry-run",
-			"stewardkit nits sync-github --dry-run",
+			"stewardkit nits archive --dry-run",
 		} {
 			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 				Cwd:       repo,
@@ -2854,16 +2826,13 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			}
 		}
 
-		// PRE130-R1-2: nits sync-github + exact positional [repo] indices.
+		// PRE130-R1-2: exact positional [repo] indices for findings/nits/skills.
 		for _, tc := range []struct {
 			name      string
 			agentType string
 			cmd       string
 			wantRule  string
 		}{
-			{"Lead nits sync-github", "", "stewardkit nits sync-github", "protected_files"},
-			{"Lead nits sync-github --no-write", "", "stewardkit nits sync-github --no-write", "hard_ban_1_lead_git"},
-			{"subagent nits sync-github --repo owner/repo", "backend", "stewardkit nits sync-github --repo owner/repo", "protected_files"},
 			{"positional findings record [repo]", "backend", "stewardkit findings record --id F-1 --status Open --summary x " + quotedRepo, "protected_files"},
 			{"positional nits add [repo]", "backend", "stewardkit nits add --category code --summary x " + quotedRepo, "protected_files"},
 			{"positional nits resolve <id> [repo]", "backend", "stewardkit nits resolve N-1 " + quotedRepo, "protected_files"},
@@ -3058,9 +3027,9 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			}
 		}
 
-		// Freeze check on nits sync-github --no-write (subagent must still be blocked by active_freeze).
+		// Freeze check on nits archive (subagent must be blocked by active_freeze; --dry-run allowed).
 		if _, err := sweepreceipt.AcquireFreeze(ctx, repo, sweepreceipt.FreezeOptions{
-			Reason:            "R1-2 nits sync-github freeze check",
+			Reason:            "R1-2 nits freeze check",
 			HeadSHA:           strings.Repeat("c", 40),
 			NonExemptTreeHash: strings.Repeat("d", 64),
 			Branch:            "feat/r1-check",
@@ -3074,17 +3043,17 @@ protected_files = ["docs/intent.md", ".github/workflows/stewardkit-ci.yml", ".gi
 			Cwd:       repo,
 			ToolName:  "Bash",
 			AgentType: "backend",
-			ToolInput: map[string]any{"command": "stewardkit nits sync-github --no-write"},
+			ToolInput: map[string]any{"command": "stewardkit nits archive"},
 		}), opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "active_freeze" {
-			t.Errorf("R1-2 frozen nits sync-github --no-write = (%+v, %v), want deny/active_freeze", dec, err)
+			t.Errorf("R1-2 frozen nits archive = (%+v, %v), want deny/active_freeze", dec, err)
 		}
 		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 			Cwd:       repo,
 			ToolName:  "Bash",
 			AgentType: "",
-			ToolInput: map[string]any{"command": "stewardkit nits sync-github --dry-run"},
+			ToolInput: map[string]any{"command": "stewardkit nits archive --dry-run"},
 		}), opts); err != nil || dec.Decision != GuardDecisionAllow {
-			t.Errorf("R1-2 frozen nits sync-github --dry-run = (%+v, %v), want allow", dec, err)
+			t.Errorf("R1-2 frozen nits archive --dry-run = (%+v, %v), want allow", dec, err)
 		}
 	})
 

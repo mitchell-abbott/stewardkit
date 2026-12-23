@@ -11,7 +11,7 @@ This repository dogfoods `stewardkit` itself: a Go `>=1.26` single static binary
 
 ## Code-First Deterministic Skill Rule
 
-- Any workflow step or verification check in the `steward-*` skillset that can be executed deterministically (git/diff assembly, ledger formatting, timestamping, file chunking, static scanning, parity stubbing, repo discovery, delivery/cleanup checks) MUST be implemented in compiled `stewardkit` Go CLI code rather than LLM prose—for speed, lower token usage, and determinism. Reserve skill instructions for judgment, reasoning, and orchestration.
+- Any workflow verification, guardrail, static pre-screen, ledger mutation, diff/context assembly, specialist routing/validation, CI scaffolding, or hook enforcement step in the `steward-*` skillset that can be executed deterministically MUST be implemented in compiled `stewardkit` Go CLI code rather than LLM prose—for speed, lower token usage, and determinism—reserving skill instructions for judgment, reasoning, and orchestration. Thin wrappers over plain `git`/`gh`/shell lifecycle commands, standalone pre/post test-exit wrapper receipts, and external issue-tracker syncers are explicitly excluded (see `docs/intent.md` 1.21).
 
 ## Config-Matrix Parity Rule
 
@@ -41,7 +41,7 @@ This repository dogfoods `stewardkit` itself: a Go `>=1.26` single static binary
 
 - `generated_at` in `.stewardkit/specialists/<domain>/SKILL.md` YAML frontmatter strictly tracks **Markdown body updates**.
 - Update `generated_at` ONLY when creating a new specialist or editing its Markdown body; NEVER modify `generated_at` during version-only or frontmatter-only refreshes (such as `stewardkit_version` or `rules_hash`/`stack_manifest_hash` metadata syncs), and ALWAYS update `generated_at` whenever modifying an existing specialist's Markdown body.
-- Enforced deterministically by the `specialist_generated_at` gate in `stewardkit check-bar`, `sweep-prep`, and `check-delivery`.
+- Enforced deterministically by the `specialist_generated_at` gate in `stewardkit check-bar`, `sweep-prep`, and native `pre-commit`/`pre-push` Git hooks.
 
 <!-- stewardkit:start -->
 ## Workflow Contract (`stewardkit`)

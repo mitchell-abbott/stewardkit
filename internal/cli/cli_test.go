@@ -1345,18 +1345,6 @@ func ComputeInvoiceTotal(prices []int, discountPct int, taxRate int) int {
 				}
 			}
 		})
-
-		// 3. check-delivery table output must redact secret from check detail.
-		t.Run("check_delivery_table", func(t *testing.T) {
-			t.Parallel()
-			_, cdTable, _ := runCLI(t, nil, "check-delivery", repoDir, "--skip-ci", "--home", homeDir)
-			if strings.Contains(cdTable, tok) {
-				t.Fatalf("check-delivery table leaked secret-in-filename:\n%s", cdTable)
-			}
-			if !strings.Contains(cdTable, "dedup_prescreen") {
-				t.Fatalf("expected dedup_prescreen row in check-delivery table:\n%s", cdTable)
-			}
-		})
 	})
 }
 

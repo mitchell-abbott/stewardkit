@@ -2469,15 +2469,12 @@ func isMutatingGhPRCommand(args []string) bool {
 
 var stewardkitValueFlags = map[string]bool{
 	"-C":                               true,
-	"-m":                               true,
 	"--action":                         true,
 	"--agent-id":                       true,
 	"--antigravity-file":               true,
 	"--bar":                            true,
 	"--base":                           true,
 	"--base-branch":                    true,
-	"--body":                           true,
-	"--body-file":                      true,
 	"--branch":                         true,
 	"--branch-status":                  true,
 	"--cache-dir":                      true,
@@ -2490,17 +2487,13 @@ var stewardkitValueFlags = map[string]bool{
 	"--docs-findings":                  true,
 	"--docs-how-it-works":              true,
 	"--docs-intent":                    true,
-	"--docs-nits-dir":                  true,
 	"--docs-tests":                     true,
 	"--domain":                         true,
 	"--event":                          true,
 	"--exclude-path":                   true,
-	"--exempt-review-files":            true,
 	"--file":                           true,
 	"--findings":                       true,
-	"--findings-storage":               true,
 	"--format":                         true,
-	"--from":                           true,
 	"--grep":                           true,
 	"--harness":                        true,
 	"--harnesses":                      true,
@@ -2512,42 +2505,30 @@ var stewardkitValueFlags = map[string]bool{
 	"--issue":                          true,
 	"--keep-recent":                    true,
 	"--kit-root":                       true,
-	"--label":                          true,
 	"--limit":                          true,
 	"--loaded-skill":                   true,
 	"--location":                       true,
 	"--max-bytes":                      true,
-	"--max-followups":                  true,
-	"--max-tokens":                     true,
 	"--merge-commit":                   true,
 	"--merge-strategy":                 true,
-	"--message":                        true,
 	"--min-free-disk-gb":               true,
 	"--min-free-gb":                    true,
-	"--min-match-score":                true,
 	"--mode":                           true,
 	"--nits-dir":                       true,
 	"--note":                           true,
 	"--orchestration-mode":             true,
 	"--out":                            true,
 	"--pass":                           true,
-	"--paths":                          true,
-	"--performance-audit-mode":         true,
 	"--pin-version":                    true,
 	"--prev-sha":                       true,
 	"--profile":                        true,
-	"--protected-files":                true,
 	"--push-policy":                    true,
 	"--reason":                         true,
 	"--recommended-specialist-catalog": true,
 	"--repo":                           true,
 	"--scope":                          true,
-	"--scratch":                        true,
-	"--security-audit-mode":            true,
 	"--settings":                       true,
 	"--severity-tally":                 true,
-	"--skills-mode":                    true,
-	"--specialists-storage":            true,
 	"--state-mode":                     true,
 	"--status":                         true,
 	"--step":                           true,
@@ -2559,9 +2540,7 @@ var stewardkitValueFlags = map[string]bool{
 	"--test-roots":                     true,
 	"--test-timeout":                   true,
 	"--tests-doc":                      true,
-	"--timeout":                        true,
 	"--timezone":                       true,
-	"--title":                          true,
 	"--to":                             true,
 	"--triage":                         true,
 	"--ttl":                            true,
@@ -2587,11 +2566,7 @@ var stewardkitDryRunSubcommands = map[string]bool{
 	"uninstall-repo":       true,
 	"install-global":       true,
 	"scaffold-ci":          true,
-	"cleanup":              true,
 	"check-tests":          true,
-	"branch start":         true,
-	"checkpoint":           true,
-	"deliver":              true,
 	"findings record":      true,
 	"findings drop":        true,
 	"findings complete":    true,
@@ -2599,7 +2574,6 @@ var stewardkitDryRunSubcommands = map[string]bool{
 	"nits add":             true,
 	"nits resolve":         true,
 	"nits archive":         true,
-	"nits sync-github":     true,
 	"skills promote":       true,
 	"skills sync-metadata": true,
 	"user-config backfill": true,
@@ -2645,10 +2619,8 @@ type parsedStewardkitCmd struct {
 	dryRun       bool
 	check        bool
 	write        bool
-	withSyncNits bool
 	detect       bool
 	user         bool
-	noWrite      bool
 	uninstall    bool
 	testsDoc     string
 	repoFlag     string
@@ -2704,14 +2676,10 @@ func applyStewardkitBoolFlag(res *parsedStewardkitCmd, name string, val bool) bo
 		res.check = val
 	case "--write":
 		res.write = val
-	case "--with-sync-nits":
-		res.withSyncNits = val
 	case "--detect":
 		res.detect = val
 	case "--user":
 		res.user = val
-	case "--no-write":
-		res.noWrite = val
 	case "--uninstall":
 		res.uninstall = val
 	default:
@@ -2790,7 +2758,6 @@ func parseStewardkitCommand(args []string) parsedStewardkitCmd {
 }
 
 type stewardkitClassification struct {
-	mutatingGit        bool
 	repoWriting        bool
 	writeTargets       []string
 	conditionalTargets []string
@@ -2992,10 +2959,9 @@ var (
 		"archive":  true,
 	}
 	stewardkitMutatingNitsActions = map[string]bool{
-		"add":         true,
-		"resolve":     true,
-		"archive":     true,
-		"sync-github": true,
+		"add":     true,
+		"resolve": true,
+		"archive": true,
 	}
 )
 
@@ -3045,15 +3011,13 @@ func classifyStewardkitNits(parsed parsedStewardkitCmd, cfg *config.Config, _ Gu
 	}
 	isProject := cfg == nil || cfg.Mode == config.ModeProject
 	nitsTarget := resolveNitsTargetDir(parsed, cfg)
-	cls := stewardkitClassification{mutatingGit: action == "sync-github", repoArg: repoArg}
-	if action != "sync-github" || !parsed.noWrite {
-		if isProject || repoArg != "" {
-			cls.repoWriting = true
-			cls.writeTargets = []string{nitsTarget}
-		} else if strings.TrimSpace(parsed.nitsDir) != "" {
-			cls.conditionalTargets = []string{parsed.nitsDir}
-			cls.useCwdForCond = true
-		}
+	cls := stewardkitClassification{repoArg: repoArg}
+	if isProject || repoArg != "" {
+		cls.repoWriting = true
+		cls.writeTargets = []string{nitsTarget}
+	} else if strings.TrimSpace(parsed.nitsDir) != "" {
+		cls.conditionalTargets = []string{parsed.nitsDir}
+		cls.useCwdForCond = true
 	}
 	cls.addConditionalTarget(parsed.homeFlag)
 	return cls
@@ -3077,11 +3041,11 @@ func classifyStewardkitScaffoldCI(parsed parsedStewardkitCmd) stewardkitClassifi
 	if parsed.check {
 		return stewardkitClassification{}
 	}
-	targets := []string{".github/workflows/stewardkit-ci.yml"}
-	if parsed.withSyncNits {
-		targets = append(targets, ".github/workflows/stewardkit-sync-nits.yml")
+	return stewardkitClassification{
+		repoWriting:  true,
+		writeTargets: []string{".github/workflows/stewardkit-ci.yml"},
+		repoArg:      stewardkitPositionalRepo(parsed, 1),
 	}
-	return stewardkitClassification{repoWriting: true, writeTargets: targets, repoArg: stewardkitPositionalRepo(parsed, 1)}
 }
 
 func classifyStewardkitRepoWriteSubcmd(sub string, parsed parsedStewardkitCmd) stewardkitClassification {
@@ -3094,7 +3058,7 @@ func classifyStewardkitRepoWriteSubcmd(sub string, parsed parsedStewardkitCmd) s
 		if parsed.detect {
 			return stewardkitClassification{}
 		}
-	case "uninstall-repo", "cleanup":
+	case "uninstall-repo":
 		// Always mutates repo state when not --dry-run/--help.
 	default:
 		return stewardkitClassification{}
@@ -3105,18 +3069,6 @@ func classifyStewardkitRepoWriteSubcmd(sub string, parsed parsedStewardkitCmd) s
 type stewardkitSubcmdClassifier func(parsed parsedStewardkitCmd, cfg *config.Config, opts GuardOptions) stewardkitClassification
 
 var stewardkitSubcmdClassifiers = map[string]stewardkitSubcmdClassifier{
-	"checkpoint": func(parsedStewardkitCmd, *config.Config, GuardOptions) stewardkitClassification {
-		return stewardkitClassification{mutatingGit: true}
-	},
-	"deliver": func(parsedStewardkitCmd, *config.Config, GuardOptions) stewardkitClassification {
-		return stewardkitClassification{mutatingGit: true}
-	},
-	"branch": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
-		if len(parsed.positionals) >= 2 && strings.EqualFold(parsed.positionals[1], "start") {
-			return stewardkitClassification{mutatingGit: true}
-		}
-		return stewardkitClassification{}
-	},
 	"check-tests": classifyStewardkitCheckTests,
 	"scaffold-ci": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 		return classifyStewardkitScaffoldCI(parsed)
@@ -3128,11 +3080,6 @@ var stewardkitSubcmdClassifiers = map[string]stewardkitSubcmdClassifier{
 		return cls
 	},
 	"sweep-stamp": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
-		var cls stewardkitClassification
-		cls.addConditionalTarget(parsed.homeFlag)
-		return cls
-	},
-	"simplify-proof": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 		var cls stewardkitClassification
 		cls.addConditionalTarget(parsed.homeFlag)
 		return cls
@@ -3150,9 +3097,6 @@ var stewardkitSubcmdClassifiers = map[string]stewardkitSubcmdClassifier{
 	},
 	"uninstall-repo": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 		return classifyStewardkitRepoWriteSubcmd("uninstall-repo", parsed)
-	},
-	"cleanup": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
-		return classifyStewardkitRepoWriteSubcmd("cleanup", parsed)
 	},
 	"skills":   classifyStewardkitSkills,
 	"hooks":    classifyStewardkitHooks,
@@ -3198,7 +3142,7 @@ func unwrapStewardkitTestCmds(args []string, depth int, st *shellParseState) {
 		return
 	}
 	sub := strings.ToLower(parsed.positionals[0])
-	if sub != "simplify-proof" && sub != "sweep-prep" {
+	if sub != "sweep-prep" {
 		return
 	}
 	if st.inTestCmd {
@@ -3914,13 +3858,10 @@ func evaluatePreToolUse(
 				}
 			}
 			cls := classifyStewardkitCommand(sc, cfg, opts)
-			if cls.mutatingGit {
-				hasMutatingGit = true
-			}
 			if cls.repoWriting {
 				hasRepoWriteCmd = true
 			}
-			if cls.repoWriting || cls.mutatingGit || len(cls.writeTargets) > 0 || len(cls.conditionalTargets) > 0 {
+			if cls.repoWriting || len(cls.writeTargets) > 0 || len(cls.conditionalTargets) > 0 {
 				hasPathSensitiveCmd = true
 			}
 			if (len(cls.writeTargets) > 0 || len(cls.conditionalTargets) > 0) && !targetLimitExceeded {

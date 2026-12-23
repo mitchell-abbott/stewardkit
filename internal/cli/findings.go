@@ -72,6 +72,7 @@ func (a *App) newFindingsCommand() *cobra.Command {
 }
 
 type findingsActionParams struct {
+	cmd     *cobra.Command
 	repoArg string
 	homeDir string
 	branch  *string
@@ -91,6 +92,7 @@ func (a *App) newFindingsActionCommand(
 	resultLabel := "findings_" + useName
 	cmd := a.newRepoArgHomeCommand(useName+" [repo]", short, cmdName, &common.homeJSONFlags, func(cmd *cobra.Command, repoArg, homeDir string) error {
 		p := findingsActionParams{
+			cmd:     cmd,
 			repoArg: repoArg,
 			homeDir: homeDir,
 			dryRun:  common.dryRun,
@@ -191,6 +193,7 @@ func (a *App) newFindingsCompleteCommand() *cobra.Command {
 		summary     string
 		mergeCommit string
 		clearActive bool
+		keepActive  bool
 		force       bool
 	)
 
@@ -201,16 +204,20 @@ func (a *App) newFindingsCompleteCommand() *cobra.Command {
 		func(cmd *cobra.Command) {
 			cmd.Flags().StringVar(&summary, "summary", "", "Completion summary for the branch.")
 			cmd.Flags().StringVar(&mergeCommit, "merge-commit", "", "Optional hexadecimal merge commit SHA (7-64 hex chars).")
-			cmd.Flags().BoolVar(&clearActive, "clear-active", false, "Clear non-dropped active branch finding rows while preserving Dropped rows and reasons.")
+			cmd.Flags().BoolVar(&clearActive, "clear-active", true, "Clear non-dropped active branch finding rows while preserving Dropped rows and reasons (default: true).")
+			cmd.Flags().BoolVar(&keepActive, "keep-active", false, "Keep non-dropped active branch finding rows instead of clearing them on completion.")
 			cmd.Flags().BoolVar(&force, "force", false, "Override findings hygiene blockers (open findings, missing drop reasons, duplicate IDs, unknown statuses, malformed rows).")
 			_ = cmd.MarkFlagRequired("summary")
 		},
 		func(ctx context.Context, p findingsActionParams) (*findings.FindingsActionResult, error) {
+			if p.cmd.Flags().Changed("clear-active") && p.cmd.Flags().Changed("keep-active") {
+				return nil, fmt.Errorf("cannot combine --clear-active with --keep-active")
+			}
 			return findings.CompleteBranch(ctx, p.repoArg, findings.CompleteOptions{
 				Summary:     summary,
 				Branch:      p.branch,
 				MergeCommit: mergeCommit,
-				ClearActive: clearActive,
+				ClearActive: clearActive && !keepActive,
 				Force:       force,
 				DryRun:      p.dryRun,
 				HomeDir:     p.homeDir,

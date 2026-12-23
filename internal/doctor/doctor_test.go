@@ -284,7 +284,6 @@ func TestRunDoctorPassesHealthyRepoAndJSONPayload(t *testing.T) {
 		kitCI, homeCI, repoCI := setupHealthyRepo(t, true, true)
 		if _, err := scaffoldci.ScaffoldCI(ctx, repoCI, scaffoldci.Options{
 			WithCheckBar: true,
-			WithSyncNits: true,
 			PinVersion:   "v1.2.1",
 		}); err != nil {
 			t.Fatalf("ScaffoldCI: %v", err)
@@ -308,19 +307,12 @@ func TestRunDoctorPassesHealthyRepoAndJSONPayload(t *testing.T) {
 
 		// Windows CRLF checkout of up-to-date pinned workflows must still PASS (W5B-R3-1).
 		ciPath := filepath.Join(repoCI, filepath.FromSlash(scaffoldci.CIWorkflowRel))
-		nitsPath := filepath.Join(repoCI, filepath.FromSlash(scaffoldci.SyncNitsWorkflowRel))
 		origBytes, err := os.ReadFile(ciPath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		origNitsBytes, err := os.ReadFile(nitsPath)
-		if err != nil {
-			t.Fatal(err)
-		}
 		crlfCI := strings.ReplaceAll(string(origBytes), "\n", "\r\n")
-		crlfNits := strings.ReplaceAll(string(origNitsBytes), "\n", "\r\n")
 		mustWriteFile(t, ciPath, crlfCI)
-		mustWriteFile(t, nitsPath, crlfNits)
 
 		crlfPassRep, err := RunDoctor(ctx, repoCI, DoctorOptions{
 			HomeDir:     homeCI,
@@ -351,7 +343,7 @@ func TestRunDoctorPassesHealthyRepoAndJSONPayload(t *testing.T) {
 		if !crlfWarnRep.OK {
 			t.Errorf("scaffold_ci_drift CRLF WARN must stay non-blocking (OK=true), got %+v", crlfWarnRep.Checks)
 		}
-		wantResync := "stewardkit scaffold-ci --with-check-bar --with-sync-nits --pin-version v1.2.1 --force"
+		wantResync := "stewardkit scaffold-ci --with-check-bar --pin-version v1.2.1 --force"
 		crlfDriftChk := findCheck(t, crlfWarnRep.Checks, "scaffold_ci_drift")
 		if crlfDriftChk.Status != checks.StatusWarn || !strings.Contains(crlfDriftChk.Detail, scaffoldci.CIWorkflowRel) || !strings.Contains(crlfDriftChk.Detail, wantResync) {
 			t.Errorf("scaffold_ci_drift CRLF drifted = %+v, want WARN mentioning %s and %q", crlfDriftChk, scaffoldci.CIWorkflowRel, wantResync)
@@ -359,7 +351,6 @@ func TestRunDoctorPassesHealthyRepoAndJSONPayload(t *testing.T) {
 
 		// Mutate LF workflow -> doctor emits non-blocking WARN (OK stays true).
 		mustWriteFile(t, ciPath, string(origBytes)+"# manual drift\n")
-		mustWriteFile(t, nitsPath, string(origNitsBytes))
 
 		warnRep, err := RunDoctor(ctx, repoCI, DoctorOptions{
 			HomeDir:     homeCI,

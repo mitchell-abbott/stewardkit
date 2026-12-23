@@ -26,7 +26,6 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/cli"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
-	"github.com/mitchell-abbott/stewardkit/internal/delivery"
 	"github.com/mitchell-abbott/stewardkit/internal/detect"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
@@ -1257,15 +1256,6 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"checks.CheckResult", checks.CheckResult{}},
 			// config
 			{"config.ConfigDict", config.ConfigDict{}},
-			// delivery
-			{"delivery.BranchStartReport", delivery.BranchStartReport{}},
-			{"delivery.CheckpointReport", delivery.CheckpointReport{}},
-			{"delivery.DeliverReport", delivery.DeliverReport{}},
-			{"delivery.DeliveryCheckReport", delivery.DeliveryCheckReport{}},
-			{"delivery.DeliveryJSONPayload", delivery.DeliveryJSONPayload{}},
-			{"delivery.CleanupItem", delivery.CleanupItem{}},
-			{"delivery.CleanupReport", delivery.CleanupReport{}},
-			{"delivery.CleanupJSONPayload", delivery.CleanupJSONPayload{}},
 			// detect
 			{"detect.ExistingRuleFile", detect.ExistingRuleFile{}},
 			{"detect.Report", detect.Report{}},
@@ -1305,7 +1295,6 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"nits.NitListItem", nits.NitListItem{}},
 			{"nits.CategoryCount", nits.CategoryCount{}},
 			{"nits.NitsListResult", nits.NitsListResult{}},
-			{"nits.SyncGitHubResult", nits.SyncGitHubResult{}},
 			{"nits.NitsFile", nits.NitsFile{}},
 			{"nits.NitCounts", nits.NitCounts{}},
 			{"nits.AddNitResult", nits.AddNitResult{}},
@@ -1363,8 +1352,6 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"sweepprep.TestRunResult", sweepprep.TestRunResult{}},
 			{"sweepprep.SweepPrepJSONPayload", sweepprep.SweepPrepJSONPayload{}},
 			{"sweepprep.BaselineSweepJSONPayload", sweepprep.BaselineSweepJSONPayload{}},
-			{"sweepprep.SimplifyProofRecord", sweepprep.SimplifyProofRecord{}},
-			{"sweepprep.SimplifyProofReport", sweepprep.SimplifyProofReport{}},
 			// sweepreceipt
 			{"sweepreceipt.PassStamp", sweepreceipt.PassStamp{}},
 			{"sweepreceipt.SweepReceipt", sweepreceipt.SweepReceipt{}},
@@ -1384,13 +1371,13 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 		}
 
 		// Cross-check via AST that every exported JSON-tagged *Report/*Payload/*Result
-		// or MarshalJSON struct in the 16 internal packages is covered in cases.
+		// or MarshalJSON struct in the 15 internal packages is covered in cases.
 		covered := make(map[string]bool, len(cases))
 		for _, tc := range cases {
 			covered[tc.name] = true
 		}
 		targetPkgs := []string{
-			"checkbar", "config", "delivery", "detect", "doctor",
+			"checkbar", "config", "detect", "doctor",
 			"findings", "hooks", "installer", "nits", "prescreens", "scaffoldci",
 			"simplify", "skills", "sweepprep", "sweepreceipt", "testparity",
 		}
@@ -1631,12 +1618,11 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 	})
 
 	// AST-03b: Broadened ExportedConfigGatesEnforceModeExcluded across
-	// checkbar, delivery, sweepprep, sweepreceipt, skills, findings, nits, doctor, simplify.
+	// checkbar, sweepprep, sweepreceipt, skills, findings, nits, doctor, simplify.
 	t.Run("ExportedConfigGatesEnforceModeExcluded", func(t *testing.T) {
 		t.Parallel()
 		pkgSubtrees := []string{
 			"internal/checkbar",
-			"internal/delivery",
 			"internal/sweepprep",
 			"internal/sweepreceipt",
 			"internal/skills",
@@ -1750,8 +1736,8 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 		}
 	})
 
-	// AST-04: Broadened POSIX Backslash Preservation across checkbar, delivery,
-	// simplify, sweepprep, and skills.
+	// AST-04: Broadened POSIX Backslash Preservation across checkbar,
+	// simplify, sweepprep, sweepreceipt, and skills.
 	t.Run("NoUnconditionalBackslashReplaceInPathMatchers", func(t *testing.T) {
 		t.Parallel()
 		// Explicitly allowlisted config-normalization helpers ONLY (never git/FS path matchers).
@@ -1762,14 +1748,13 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 		}
 		files := snap.filesInSubtrees(
 			"internal/checkbar",
-			"internal/delivery",
 			"internal/simplify",
 			"internal/sweepprep",
 			"internal/sweepreceipt",
 			"internal/skills",
 		)
 		if len(files) == 0 {
-			t.Fatal("no Go source files found under checkbar/delivery/simplify/sweepprep/skills")
+			t.Fatal("no Go source files found under checkbar/simplify/sweepprep/sweepreceipt/skills")
 		}
 		for _, file := range files {
 			parsed := file.parsed
@@ -2445,6 +2430,21 @@ func demo(ctx context.Context, gitBin, raw, safeVal string) {
 			t.Errorf("hooks guard stewardkitValueFlags missing %d Cobra non-bool flag(s): %s", len(missingFlags), strings.Join(missingFlags, ", "))
 		}
 
+		allowlistedExtraValueFlags := map[string]bool{
+			"-C":            true,
+			"--min-free-gb": true,
+		}
+		var staleFlags []string
+		for tok := range guardValueFlags {
+			if _, ok := cobraValueFlags[tok]; !ok && !allowlistedExtraValueFlags[tok] {
+				staleFlags = append(staleFlags, tok)
+			}
+		}
+		sort.Strings(staleFlags)
+		if len(staleFlags) > 0 {
+			t.Errorf("hooks guard stewardkitValueFlags contains %d stale non-Cobra flag(s): %s", len(staleFlags), strings.Join(staleFlags, ", "))
+		}
+
 		// (b) Extract multiValueFlagsBySubcommand from internal/cli/root.go AST and assert 1:1 parity.
 		cliMultiFlags := make(map[string]map[string]bool)
 		for _, f := range snap.filesInTopDirs("internal") {
@@ -2520,13 +2520,12 @@ func demo(ctx context.Context, gitBin, raw, safeVal string) {
 	t.Run("ArchitecturalRatchetInvariants", func(t *testing.T) {
 		t.Parallel()
 
-		// (a) Locked immediate internal/ package allowlist (exact 29 packages).
+		// (a) Locked immediate internal/ package allowlist (exact 28 packages).
 		wantInternalPkgs := []string{
 			"checkbar",
 			"checks",
 			"cli",
 			"config",
-			"delivery",
 			"detect",
 			"doctor",
 			"findings",

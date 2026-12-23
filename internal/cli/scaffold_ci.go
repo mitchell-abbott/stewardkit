@@ -22,7 +22,6 @@ func scaffoldCIActionRowStatus(status string) string {
 func (a *App) newScaffoldCICommand() *cobra.Command {
 	var (
 		withCheckBar   bool
-		withSyncNits   bool
 		baseBranch     string
 		pinVersionFlag string
 		checkFlag      bool
@@ -38,7 +37,6 @@ func (a *App) newScaffoldCICommand() *cobra.Command {
 		func(cmd *cobra.Command, repo string) error {
 			opts := scaffoldci.Options{
 				WithCheckBar: withCheckBar,
-				WithSyncNits: withSyncNits,
 				PinVersion:   pinVersionFlag,
 				Check:        checkFlag,
 				Force:        force,
@@ -80,7 +78,6 @@ func (a *App) newScaffoldCICommand() *cobra.Command {
 	)
 
 	cmd.Flags().BoolVar(&withCheckBar, "with-check-bar", false, "Include automated `stewardkit check-bar` step (sets checkout fetch-depth: 0).")
-	cmd.Flags().BoolVar(&withSyncNits, "with-sync-nits", false, "Also generate .github/workflows/stewardkit-sync-nits.yml for one-way nits-to-Issues sync.")
 	cmd.Flags().StringVar(&baseBranch, "base-branch", "", "Base branch for workflow triggers and guards (default: configured git.default_branch).")
 	cmd.Flags().StringVar(&pinVersionFlag, "pin-version", "", "Pin scaffolded workflow downloads to an explicit release tag (vX.Y.Z) or 'current' instead of floating latest.")
 	cmd.Flags().BoolVar(&checkFlag, "check", false, "Read-only check verifying committed .github/workflows/stewardkit-*.yml match .stewardkit.toml.")

@@ -15,7 +15,6 @@ import (
 // "ok" field alongside all promoted body fields in declaration order.
 type nitsAddBody nits.AddNitResult
 type nitsArchiveBody nits.ArchiveResult
-type nitsSyncGitHubBody nits.SyncGitHubResult
 type nitsListBody nits.NitsListResult
 
 type nitsAddJSONPayload struct {
@@ -28,11 +27,6 @@ type nitsArchiveJSONPayload struct {
 	nitsArchiveBody
 }
 
-type nitsSyncGitHubJSONPayload struct {
-	OK bool `json:"ok"`
-	nitsSyncGitHubBody
-}
-
 type nitsListJSONPayload struct {
 	OK bool `json:"ok"`
 	nitsListBody
@@ -41,12 +35,11 @@ type nitsListJSONPayload struct {
 func (a *App) newNitsCommand() *cobra.Command {
 	return newParentCommand(
 		"nits",
-		"List, log, resolve, lint, archive, or one-way sync categorized nits to GitHub Issues.",
+		"List, log, resolve, lint, or archive categorized nits.",
 		a.newNitsAddCommand(),
 		a.newNitsResolveCommand(),
 		a.newNitsLintCommand(),
 		a.newNitsArchiveCommand(),
-		a.newNitsSyncGitHubCommand(),
 		a.newNitsListCommand(),
 	)
 }
@@ -385,84 +378,6 @@ func (a *App) newNitsArchiveCommand() *cobra.Command {
 							fmt.Sprintf("archive/%s.md", cat),
 							fmt.Sprintf("moved %d resolved/closed row(s)", res.ByCategory[cat]),
 						})
-					}
-					return rows
-				},
-			)
-		},
-	)
-}
-
-func (a *App) newNitsSyncGitHubCommand() *cobra.Command {
-	var (
-		githubRepo     string
-		includeArchive bool
-		backfillClosed bool
-		noWrite        bool
-	)
-
-	return a.newNitsSubcommand(
-		"sync-github",
-		"One-way sync categorized nits Markdown tables to GitHub Issues via `gh`.",
-		"Relative nits directory override in Project Mode (default: [stewardkit.docs].nits_dir).",
-		"Preview without calling mutating `gh` commands or writing files.",
-		"Output GitHub sync results as JSON.",
-		func(cmd *cobra.Command) {
-			cmd.Flags().StringVar(&githubRepo, "repo", "", "Target GitHub repository in OWNER/REPO format (default: detected from origin remote).")
-			cmd.Flags().BoolVar(&includeArchive, "include-archive", false, "Also scan <nits_dir>/archive/*.md files.")
-			cmd.Flags().BoolVar(&backfillClosed, "backfill-closed", false, "Create and immediately close GitHub issues for unlinked resolved/closed nits.")
-			cmd.Flags().BoolVar(&noWrite, "no-write", false, "Do not write `#NN` issue links back to Markdown files.")
-		},
-		func(rc nitsRunContext) error {
-			return runNitsAction(
-				a,
-				rc,
-				func() (*nits.SyncGitHubResult, error) {
-					opts := nits.SyncGitHubOptions{
-						NitsDir:        rc.nitsDir,
-						IncludeArchive: includeArchive,
-						BackfillClosed: backfillClosed,
-						NoWrite:        noWrite,
-						DryRun:         rc.dryRun,
-						HomeDir:        rc.homeDir,
-					}
-					applyChangedFlag(rc.cmd.Flags(), "repo", githubRepo, &opts.GitHubRepo)
-					return nits.SyncNitsGitHub(rc.cmd.Context(), rc.repoArg, opts)
-				},
-				func(res *nits.SyncGitHubResult) any {
-					return nitsSyncGitHubJSONPayload{
-						OK:                 true,
-						nitsSyncGitHubBody: nitsSyncGitHubBody(res.RedactedCopy()),
-					}
-				},
-				func(res *nits.SyncGitHubResult) [][3]string {
-					prefix := nitsDryRunPrefix(res.DryRun)
-					rows := make([][3]string, 0, 1+len(res.Created)+len(res.Linked)+len(res.Closed)+len(res.StateMismatches))
-					rows = append(rows, [3]string{
-						prefix,
-						"nits_sync_github",
-						fmt.Sprintf(
-							"repo=%s created=%d linked=%d closed=%d unchanged=%d skipped_unlinked_closed=%d mismatches=%d",
-							res.GitHubRepo,
-							len(res.Created),
-							len(res.Linked),
-							len(res.Closed),
-							res.Unchanged,
-							res.SkippedUnlinkedClosed,
-							len(res.StateMismatches),
-						),
-					})
-					for _, item := range res.Created {
-						rows = append(rows, [3]string{prefix, "created", item})
-					}
-					for _, item := range res.Linked {
-						rows = append(rows, [3]string{prefix, "linked", item})
-					}
-					for _, item := range res.Closed {
-						rows = append(rows, [3]string{prefix, "closed", item})
-					}
-					for _, msg := range res.StateMismatches {
-						rows = append(rows, [3]string{"WARN", "state_mismatch", msg})
 					}
 					return rows
 				},

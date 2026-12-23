@@ -930,7 +930,7 @@ func resolveNitsTargetForCommand(ctx context.Context, repoRoot string, nitsDir *
 		if cfg.Projectless.StateMode == "chat" {
 			return nil, newNitsError(
 				"Global Mode state_mode = 'chat' keeps nits in chat only (zero-footprint); " +
-					"set projectless.state_mode = 'external' or initialize .stewardkit.toml to archive/sync nits",
+					"set projectless.state_mode = 'external' or initialize .stewardkit.toml to resolve or archive nits",
 			)
 		}
 		absDir, extRoot, stateBase, err := resolveExternalNitsDir(root, config.ResolveOptions{HomeDir: homeDir})

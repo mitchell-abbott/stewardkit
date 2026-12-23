@@ -991,6 +991,32 @@ func TestCheckBarGlobalModeExcludedModeAndDisabledGates(t *testing.T) {
 	if !warnRep.OK || findCheck(t, warnRep.Checks, "no_test_figures_in_docs").Status != checks.StatusWarn {
 		t.Errorf("expected WARN when docs.tests missing and parity=true, got %+v", warnRep.Checks)
 	}
+
+	// 4. SkipFindingsHygiene=true omits findings_hygiene while SkipFindingsHygiene=false runs it.
+	writeFileTest(t, proj, "docs/findings.md",
+		"# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n"+
+			"| ID | Status | Summary |\n| --- | --- | --- |\n"+
+			"| `DUP-1` | Open | First |\n| `DUP-1` | Open | Duplicate |\n",
+	)
+	runRep, err := RunCheckBar(ctx, proj, Options{HomeDir: home, SkipFindingsHygiene: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runRep.OK || findCheck(t, runRep.Checks, "findings_hygiene").Status != checks.StatusFail {
+		t.Errorf("expected SkipFindingsHygiene=false to run and FAIL on duplicate ID, got ok=%v checks=%+v", runRep.OK, runRep.Checks)
+	}
+	skippedFHRep, err := RunCheckBar(ctx, proj, Options{HomeDir: home, SkipFindingsHygiene: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range skippedFHRep.Checks {
+		if c.Name == "findings_hygiene" || c.Name == "non_convergence" {
+			t.Errorf("expected SkipFindingsHygiene=true to omit %s, got %+v", c.Name, c)
+		}
+	}
+	if !skippedFHRep.OK {
+		t.Errorf("expected SkipFindingsHygiene=true to pass when only findings_hygiene failed, got %+v", skippedFHRep.Checks)
+	}
 }
 
 func TestCheckBarPrescreensAndUntrackedAdversarial(t *testing.T) {

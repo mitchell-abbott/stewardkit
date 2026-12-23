@@ -387,6 +387,8 @@ func (r *CheckBarReport) ToDict() map[string]any {
 // and python_compat remain active.
 // When SkipDocReaders is true, checkDocReadersGate is skipped for callers that
 // run testparity doc-reader checks directly.
+// When SkipFindingsHygiene is true, CheckFindingsHygiene is skipped for callers
+// (such as pre-push hooks) that run per-branch findings hygiene checks directly.
 // When Config is non-nil, RunCheckBar reuses it instead of calling config.Load
 // again while still enforcing config.ModeExcluded fail-closed.
 type Options struct {
@@ -396,6 +398,7 @@ type Options struct {
 	IncludePrescreens      *bool
 	SkipAdvisoryPrescreens bool
 	SkipDocReaders         bool
+	SkipFindingsHygiene    bool
 	HomeDir                string
 	Config                 *config.Config
 }
@@ -725,8 +728,8 @@ func RunPorcelainStatusZ(ctx context.Context, gitToplevel, scope, untrackedMode 
 }
 
 // RunRepoSyncAndDocChecks executes the folded repo_sync and tests_parity /
-// doc_readers checks shared by sweep-prep and check-delivery across Project
-// Mode and Global Mode, failing closed on ModeExcluded.
+// doc_readers checks shared by sweep-prep across Project Mode and Global Mode,
+// failing closed on ModeExcluded.
 func RunRepoSyncAndDocChecks(
 	ctx context.Context,
 	repoRoot string,
@@ -3713,9 +3716,8 @@ func CheckFoldedGitBarGates(
 	return protCheck, specGenCheck, intentPropCheck, nil
 }
 
-// ResolvedGitInput supplies pre-resolved git metadata so callers like
-// check-delivery can run specialist_generated_at and intent_propagation without
-// re-running rev-parse, merge-base, core.ignorecase, diff, or (on clean trees
+// ResolvedGitInput supplies pre-resolved git metadata so callers can run
+// specialist_generated_at and intent_propagation without re-running rev-parse, merge-base, core.ignorecase, diff, or (on clean trees
 // or when WorktreeChangedPaths is supplied) working-tree status.
 type ResolvedGitInput struct {
 	GitToplevel           string
@@ -3972,33 +3974,39 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 	globalZeroFootprintCheck := checkGlobalZeroFootprintWithCache(root, cfg, gitCache)
 	unconfirmedIntentCheck := checkUnconfirmedIntentWithCache(ctx, root, cfg, false, gitCache)
 	realCasesOnlyCheck := checkRealCasesOnlyWithCache(ctx, root, cfg, gitCache)
-	hygieneBaseRef := ""
-	hygieneDiffBase := ""
-	if gctx, gerr := gitCache.get(); gerr == nil && gctx != nil && gctx.inGitRepo && gctx.toplevelResolveErr == nil {
-		hygieneBaseRef = gctx.effectiveBase
-		hygieneDiffBase = gctx.diffBase
-	}
-	if hygieneBaseRef == "" && validatedBase != nil {
-		hygieneBaseRef = *validatedBase
-	}
-	var findingsHygieneCheck checks.CheckResult
-	hygieneRep, hygieneErr := findings.CheckFindingsHygiene(ctx, root, findings.HygieneOptions{
-		BaseRef:          hygieneBaseRef,
-		DiffBase:         hygieneDiffBase,
-		StagedOnly:       opts.StagedOnly,
-		RequireZeroOpen:  false,
-		RequireCompleted: false,
-		HomeDir:          opts.HomeDir,
-		Config:           cfg,
-	})
-	if hygieneErr != nil {
-		findingsHygieneCheck = checks.CheckResult{
-			Name:   "findings_hygiene",
-			Status: checks.StatusFail,
-			Detail: prescreens.RedactSecretsInText(hygieneErr.Error()),
+	var (
+		findingsHygieneCheck checks.CheckResult
+		hygieneRep           *findings.HygieneReport
+		hygieneErr           error
+	)
+	if !opts.SkipFindingsHygiene {
+		hygieneBaseRef := ""
+		hygieneDiffBase := ""
+		if gctx, gerr := gitCache.get(); gerr == nil && gctx != nil && gctx.inGitRepo && gctx.toplevelResolveErr == nil {
+			hygieneBaseRef = gctx.effectiveBase
+			hygieneDiffBase = gctx.diffBase
 		}
-	} else {
-		findingsHygieneCheck = hygieneRep.Check
+		if hygieneBaseRef == "" && validatedBase != nil {
+			hygieneBaseRef = *validatedBase
+		}
+		hygieneRep, hygieneErr = findings.CheckFindingsHygiene(ctx, root, findings.HygieneOptions{
+			BaseRef:          hygieneBaseRef,
+			DiffBase:         hygieneDiffBase,
+			StagedOnly:       opts.StagedOnly,
+			RequireZeroOpen:  false,
+			RequireCompleted: false,
+			HomeDir:          opts.HomeDir,
+			Config:           cfg,
+		})
+		if hygieneErr != nil {
+			findingsHygieneCheck = checks.CheckResult{
+				Name:   "findings_hygiene",
+				Status: checks.StatusFail,
+				Detail: prescreens.RedactSecretsInText(hygieneErr.Error()),
+			}
+		} else {
+			findingsHygieneCheck = hygieneRep.Check
+		}
 	}
 	nitsHygieneCheck := CheckNitsHygiene(ctx, root, cfg, NitsHygieneOptions{
 		StagedOnly: opts.StagedOnly,
@@ -4020,10 +4028,12 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 		globalZeroFootprintCheck,
 		unconfirmedIntentCheck,
 		realCasesOnlyCheck,
-		findingsHygieneCheck,
 	)
-	if hygieneErr == nil && hygieneRep != nil && hygieneRep.NonConvergenceCheck != nil && hygieneRep.NonConvergenceCheck.Status != checks.StatusPass {
-		checkList = append(checkList, *hygieneRep.NonConvergenceCheck)
+	if !opts.SkipFindingsHygiene {
+		checkList = append(checkList, findingsHygieneCheck)
+		if hygieneErr == nil && hygieneRep != nil && hygieneRep.NonConvergenceCheck != nil && hygieneRep.NonConvergenceCheck.Status != checks.StatusPass {
+			checkList = append(checkList, *hygieneRep.NonConvergenceCheck)
+		}
 	}
 	checkList = append(checkList, nitsHygieneCheck)
 	prescreenFindings := []prescreens.PrescreenFinding{}

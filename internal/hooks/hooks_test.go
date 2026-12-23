@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -441,6 +443,507 @@ func TestGitHooksRunPreCommitPrePushAndCommitMsg(t *testing.T) {
 		}
 	})
 
+	t.Run("PrePushFindingsHygieneGate", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		zeroOID := strings.Repeat("0", 40)
+		now := time.Date(2026, 12, 22, 18, 0, 0, 0, time.UTC)
+
+		runTestGit(t, repo, "checkout", "-b", "feat/hygiene-push", "main")
+		writeTestFile(t, filepath.Join(repo, "app.go"), "package main\nfunc app() {}\n", 0o644)
+		runTestGit(t, repo, "add", "app.go")
+		runTestGit(t, repo, "commit", "-m", "add app")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		stampCurrent := func() string {
+			t.Helper()
+			sha := runTestGit(t, repo, "rev-parse", "HEAD")
+			treeHash, zeroExit, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, repo, "main", sha, cfg)
+			if err != nil || zeroExit {
+				t.Fatalf("ComputeNonExemptTreeHash = (%q, %v, %v)", treeHash, zeroExit, err)
+			}
+			resolveOpts := config.ResolveOptions{HomeDir: home, Env: env}
+			if _, err := sweepreceipt.RecordPendingReceipt(repo, "main", sha, treeHash, false, []string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage}, cfg, resolveOpts); err != nil {
+				t.Fatalf("RecordPendingReceipt: %v", err)
+			}
+			if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+				BaseRef: "main", Pass: sweepreceipt.PassCodeReview, AgentID: "rev-1", LoadedSkill: "backend", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg, Env: env,
+			}); err != nil {
+				t.Fatalf("StampPass code-review: %v", err)
+			}
+			if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+				BaseRef: "main", Pass: sweepreceipt.PassTriage, AgentID: "tri-2", LoadedSkill: "triage", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg, Env: env,
+			}); err != nil {
+				t.Fatalf("StampPass triage: %v", err)
+			}
+			return sha
+		}
+		findHookCheck := func(list []checks.CheckResult, name string) (checks.CheckResult, bool) {
+			for _, c := range list {
+				if c.Name == name {
+					return c, true
+				}
+			}
+			return checks.CheckResult{}, false
+		}
+		commitFindings := func(doc string) string {
+			t.Helper()
+			writeTestFile(t, filepath.Join(repo, "docs", "findings.md"), doc, 0o644)
+			runTestGit(t, repo, "add", "docs/findings.md")
+			runTestGit(t, repo, "commit", "-m", "update findings")
+			return runTestGit(t, repo, "rev-parse", "HEAD")
+		}
+
+		// Stamp the non-exempt code change once (subsequent exempt docs/findings.md edits keep the same non_exempt_tree_hash!).
+		_ = stampCurrent()
+
+		// 1. on-delivery: missing completion stamp -> FAIL findings_hygiene.
+		sha1 := commitFindings("# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/hygiene-push` | In progress |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n" +
+			"| `D-1` | Dropped | — | Dropped | Intentional design |\n")
+		resMissingComp, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("refs/heads/feat/hygiene-push "+sha1+" refs/heads/feat/hygiene-push "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resMissingComp.Blocked {
+			t.Fatalf("expected missing completion stamp to block pre-push, got (%+v, %v)", resMissingComp, err)
+		}
+		fhChk, ok := findHookCheck(resMissingComp.Checks, "findings_hygiene")
+		if !ok || fhChk.Status != checks.StatusFail || !strings.Contains(fhChk.Detail, "missing completion stamp") {
+			t.Errorf("expected findings_hygiene FAIL for missing completion stamp, got (%+v, %v)", fhChk, ok)
+		}
+
+		// 2. on-delivery: open finding -> FAIL findings_hygiene.
+		sha2 := commitFindings("# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/hygiene-push` | In progress |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n" +
+			"| `F-OPEN-1` | Keep | Bug | Open | Unresolved bug |\n\n" +
+			"## Completed Branches\n\n| Branch | Completed | Summary |\n| --- | --- | --- |\n| `feat/hygiene-push` | Dec 22, 2026 | Done |\n")
+		resOpen, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("refs/heads/feat/hygiene-push "+sha2+" refs/heads/feat/hygiene-push "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resOpen.Blocked {
+			t.Fatalf("expected open finding to block pre-push, got (%+v, %v)", resOpen, err)
+		}
+		if c, ok := findHookCheck(resOpen.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusFail || !strings.Contains(c.Detail, "1 open finding(s)") {
+			t.Errorf("expected findings_hygiene FAIL for open finding, got (%+v, %v)", c, ok)
+		}
+
+		// 3. on-delivery: uncleared Fixed row -> FAIL findings_hygiene.
+		sha3 := commitFindings("# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/hygiene-push` | Completed |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n" +
+			"| `F-FIX-1` | Keep | Bug | Fixed | Fixed bug |\n" +
+			"| `D-1` | Dropped | — | Dropped | Out of bar |\n\n" +
+			"## Completed Branches\n\n| Branch | Completed | Summary |\n| --- | --- | --- |\n| `feat/hygiene-push` | Dec 22, 2026 | Done |\n")
+		resFixed, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("refs/heads/feat/hygiene-push "+sha3+" refs/heads/feat/hygiene-push "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resFixed.Blocked {
+			t.Fatalf("expected uncleared Fixed row to block pre-push, got (%+v, %v)", resFixed, err)
+		}
+		if c, ok := findHookCheck(resFixed.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusFail || !strings.Contains(c.Detail, "uncleared active finding row(s)") {
+			t.Errorf("expected findings_hygiene FAIL for uncleared Fixed row, got (%+v, %v)", c, ok)
+		}
+
+		// 4. every-commit: already-completed branch with uncleared Fixed row STILL fails via check_bar!
+		everyCfg := *cfg
+		everyCfg.Git.PushPolicy = "every-commit"
+		resEveryComp, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("refs/heads/feat/hygiene-push "+sha3+" refs/heads/feat/hygiene-push "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env, Config: &everyCfg})
+		if err != nil || !resEveryComp.Blocked {
+			t.Fatalf("expected every-commit push on already-completed branch with uncleared Fixed row to block via check_bar, got (%+v, %v)", resEveryComp, err)
+		}
+		if c, ok := findHookCheck(resEveryComp.Checks, "check_bar"); !ok || c.Status != checks.StatusFail || !strings.Contains(c.Detail, "uncleared active finding row(s)") {
+			t.Errorf("expected check_bar FAIL for already-completed uncleared Fixed row under every-commit, got (%+v, %v)", c, ok)
+		}
+
+		// 5. every-commit: in-progress Fixed row (not yet completed) -> PASS!
+		shaInProg := commitFindings("# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/hygiene-push` | In progress |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n" +
+			"| `F-FIX-1` | Keep | Bug | Fixed | Fixed bug |\n" +
+			"| `D-1` | Dropped | — | Dropped | Out of bar |\n")
+		resEveryInProg, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("refs/heads/feat/hygiene-push "+shaInProg+" refs/heads/feat/hygiene-push "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env, Config: &everyCfg})
+		if err != nil || resEveryInProg.Blocked || !resEveryInProg.OK {
+			t.Fatalf("expected every-commit in-progress Fixed row to PASS, got (%+v, %v)", resEveryInProg, err)
+		}
+
+		// 6. on-delivery: uncleared Open Follow-Up row -> FAIL findings_hygiene.
+		shaFU := commitFindings("# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/hygiene-push` | Completed |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n" +
+			"| `F-FU-1` | Keep | Bug | Open Follow-Up | Follow up later |\n" +
+			"| `D-1` | Dropped | — | Dropped | Out of bar |\n\n" +
+			"## Completed Branches\n\n| Branch | Completed | Summary |\n| --- | --- | --- |\n| `feat/hygiene-push` | Dec 22, 2026 | Done |\n")
+		resFU, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("refs/heads/feat/hygiene-push "+shaFU+" refs/heads/feat/hygiene-push "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resFU.Blocked {
+			t.Fatalf("expected uncleared Open Follow-Up row to block pre-push, got (%+v, %v)", resFU, err)
+		}
+		if c, ok := findHookCheck(resFU.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusFail || !strings.Contains(c.Detail, "followup=1") {
+			t.Errorf("expected findings_hygiene FAIL mentioning followup=1, got (%+v, %v)", c, ok)
+		}
+
+		// 7. on-delivery: cleared active rows + Dropped preserved + completion stamp -> PASS!
+		if _, err := findings.CompleteBranch(ctx, repo, findings.CompleteOptions{
+			Summary:     "Completed cleanly",
+			ClearActive: true,
+			HomeDir:     home,
+			Now:         &now,
+		}); err != nil {
+			t.Fatalf("findings.CompleteBranch: %v", err)
+		}
+		runTestGit(t, repo, "add", "docs/findings.md")
+		runTestGit(t, repo, "commit", "-m", "clear active findings and complete branch")
+		shaClean := runTestGit(t, repo, "rev-parse", "HEAD")
+		resClean, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("refs/heads/feat/hygiene-push "+shaClean+" refs/heads/feat/hygiene-push "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || resClean.Blocked || !resClean.OK {
+			t.Fatalf("expected cleared+Dropped+completed pre-push to PASS, got (%+v, %v)", resClean, err)
+		}
+		if c, ok := findHookCheck(resClean.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusPass {
+			t.Errorf("expected findings_hygiene PASS, got (%+v, %v)", c, ok)
+		}
+
+		// 8. light profile: skipped cleanly -> PASS even with open/uncleared ledger.
+		lightCfg := *cfg
+		lightCfg.Profile = "light"
+		resLight, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("refs/heads/feat/hygiene-push "+sha2+" refs/heads/feat/hygiene-push "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env, Config: &lightCfg})
+		if err != nil || resLight.Blocked || !resLight.OK {
+			t.Fatalf("expected light profile pre-push to PASS, got (%+v, %v)", resLight, err)
+		}
+		if c, ok := findHookCheck(resLight.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusPass {
+			t.Errorf("expected findings_hygiene PASS in light profile, got (%+v, %v)", c, ok)
+		}
+
+		// 9. per_branch_dir: completed branch with Fixed + Open Follow-Up rows -> PASS!
+		pbTOML := `[stewardkit]
+schema_version = 1
+profile = "strict"
+orchestration_mode = "auto"
+
+[stewardkit.git]
+default_branch = "main"
+delivery_mode = "pull-request"
+push_policy = "on-delivery"
+
+[stewardkit.docs]
+findings = "docs/findings"
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+protected_files = ["docs/intent.md"]
+exempt_review_files = ["docs/findings/**", "docs/nits/**"]
+
+[stewardkit.tests]
+roots = ["tests"]
+check_doc_readers = false
+`
+		pbRepo, pbHome, pbEnv := initTestGitRepo(t, pbTOML)
+		runTestGit(t, pbRepo, "checkout", "-b", "feat/pb-push", "main")
+		writeTestFile(t, filepath.Join(pbRepo, "pb.go"), "package main\nfunc pb() {}\n", 0o644)
+		writeTestFile(t, filepath.Join(pbRepo, "docs", "findings", "feat-pb-push.md"),
+			"# Sweep Log: `feat/pb-push`\n\n| Branch | Status |\n| --- | --- |\n| `feat/pb-push` | Completed |\n\n"+
+				"## Kept Findings\n\n| ID | Status | Summary |\n| --- | --- | --- |\n"+
+				"| `PB-1` | Fixed | Fixed bug |\n| `PB-2` | Open Follow-Up | Later |\n", 0o644)
+		runTestGit(t, pbRepo, "add", ".")
+		runTestGit(t, pbRepo, "commit", "-m", "pb commit")
+		pbSHA := runTestGit(t, pbRepo, "rev-parse", "HEAD")
+		pbCfg, err := config.Load(ctx, pbRepo, config.LoadOptions{HomeDir: pbHome, Env: pbEnv})
+		if err != nil {
+			t.Fatalf("pb config.Load: %v", err)
+		}
+		pbHash, pbZero, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, pbRepo, "main", pbSHA, pbCfg)
+		if err != nil || pbZero {
+			t.Fatalf("pb ComputeNonExemptTreeHash = (%q, %v, %v)", pbHash, pbZero, err)
+		}
+		pbResolve := config.ResolveOptions{HomeDir: pbHome, Env: pbEnv}
+		if _, err := sweepreceipt.RecordPendingReceipt(pbRepo, "main", pbSHA, pbHash, false, []string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage}, pbCfg, pbResolve); err != nil {
+			t.Fatalf("pb RecordPendingReceipt: %v", err)
+		}
+		if _, err := sweepreceipt.StampPass(ctx, pbRepo, sweepreceipt.StampOptions{
+			BaseRef: "main", Pass: sweepreceipt.PassCodeReview, AgentID: "rev-1", LoadedSkill: "backend", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: pbHome, Config: pbCfg, Env: pbEnv,
+		}); err != nil {
+			t.Fatalf("pb StampPass code-review: %v", err)
+		}
+		if _, err := sweepreceipt.StampPass(ctx, pbRepo, sweepreceipt.StampOptions{
+			BaseRef: "main", Pass: sweepreceipt.PassTriage, AgentID: "tri-2", LoadedSkill: "triage", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: pbHome, Config: pbCfg, Env: pbEnv,
+		}); err != nil {
+			t.Fatalf("pb StampPass triage: %v", err)
+		}
+		resPB, err := RunGitHook(ctx, pbRepo, "pre-push", nil, strings.NewReader("refs/heads/feat/pb-push "+pbSHA+" refs/heads/feat/pb-push "+zeroOID+"\n"), GitHookOptions{HomeDir: pbHome, Env: pbEnv})
+		if err != nil || resPB.Blocked || !resPB.OK {
+			t.Fatalf("expected per_branch_dir pre-push to PASS with Fixed/Follow-Up rows, got (%+v, %v)", resPB, err)
+		}
+		if c, ok := findHookCheck(resPB.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusPass {
+			t.Errorf("expected per_branch_dir findings_hygiene PASS, got (%+v, %v)", c, ok)
+		}
+
+		// 10. exempt-only zero_change_exit push -> PASS even with uncompleted findings file!
+		runTestGit(t, repo, "checkout", "-b", "chore/exempt-findings-only", "main")
+		writeTestFile(t, filepath.Join(repo, "docs", "findings.md"),
+			"# Findings & Sweep Log\n\n## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `chore/exempt-findings-only` | In progress |\n", 0o644)
+		runTestGit(t, repo, "add", "docs/findings.md")
+		runTestGit(t, repo, "commit", "-m", "exempt-only findings chore")
+		exemptSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+		resExempt, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("refs/heads/chore/exempt-findings-only "+exemptSHA+" refs/heads/chore/exempt-findings-only "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || resExempt.Blocked || !resExempt.OK {
+			t.Fatalf("expected exempt-only zero_change_exit push to PASS, got (%+v, %v)", resExempt, err)
+		}
+		if c, ok := findHookCheck(resExempt.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusPass {
+			t.Errorf("expected exempt-only findings_hygiene PASS, got (%+v, %v)", c, ok)
+		}
+	})
+
+	t.Run("PrePushR2HardeningDetachedMultiBranchCommitTreeAndPushPolicy", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		zeroOID := strings.Repeat("0", 40)
+
+		// Seed a committed Dropped row on main so exempt-only drop deletion can be tested.
+		writeTestFile(t, filepath.Join(repo, "docs", "findings.md"),
+			"# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n"+
+				"| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n"+
+				"| `D-MAIN-KEEP` | Dropped | — | Dropped | Intentional baseline |\n", 0o644)
+		runTestGit(t, repo, "add", "docs/findings.md")
+		runTestGit(t, repo, "commit", "-m", "seed dropped finding on main")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		stampSHA := func(targetRepo, targetHome string, targetEnv map[string]string, targetCfg *config.Config, sha string) {
+			t.Helper()
+			treeHash, zeroExit, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, targetRepo, "main", sha, targetCfg)
+			if err != nil || zeroExit {
+				t.Fatalf("ComputeNonExemptTreeHash(%s) = (%q, %v, %v)", sha, treeHash, zeroExit, err)
+			}
+			resolveOpts := config.ResolveOptions{HomeDir: targetHome, Env: targetEnv}
+			if _, err := sweepreceipt.RecordPendingReceipt(targetRepo, "main", sha, treeHash, false, []string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage}, targetCfg, resolveOpts); err != nil {
+				t.Fatalf("RecordPendingReceipt: %v", err)
+			}
+			if _, err := sweepreceipt.StampPass(ctx, targetRepo, sweepreceipt.StampOptions{
+				BaseRef: "main", Pass: sweepreceipt.PassCodeReview, AgentID: "rev-1", LoadedSkill: "backend", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: targetHome, Config: targetCfg, Env: targetEnv,
+			}); err != nil {
+				t.Fatalf("StampPass code-review: %v", err)
+			}
+			if _, err := sweepreceipt.StampPass(ctx, targetRepo, sweepreceipt.StampOptions{
+				BaseRef: "main", Pass: sweepreceipt.PassTriage, AgentID: "tri-2", LoadedSkill: "triage", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: targetHome, Config: targetCfg, Env: targetEnv,
+			}); err != nil {
+				t.Fatalf("StampPass triage: %v", err)
+			}
+		}
+		findHookCheck := func(list []checks.CheckResult, name string) (checks.CheckResult, bool) {
+			for _, c := range list {
+				if c.Name == name {
+					return c, true
+				}
+			}
+			return checks.CheckResult{}, false
+		}
+
+		// Branch A: feat/done (clean, completed, Dropped preserved, stamped).
+		runTestGit(t, repo, "checkout", "-b", "feat/done", "main")
+		writeTestFile(t, filepath.Join(repo, "done.go"), "package main\nfunc done() {}\n", 0o644)
+		writeTestFile(t, filepath.Join(repo, "docs", "findings.md"),
+			"# Findings & Sweep Log\n\n## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/done` | Completed |\n\n"+
+				"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n"+
+				"| `D-MAIN-KEEP` | Dropped | — | Dropped | Intentional baseline |\n\n"+
+				"## Completed Branches\n\n| Branch | Completed | Summary |\n| --- | --- | --- |\n| `feat/done` | Dec 22, 2026 | Clean |\n", 0o644)
+		runTestGit(t, repo, "add", ".")
+		runTestGit(t, repo, "commit", "-m", "feat done")
+		doneSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+		stampSHA(repo, home, env, cfg, doneSHA)
+
+		// Branch B: feat/uncompleted (stamped code change, but Open/uncompleted findings.md).
+		runTestGit(t, repo, "checkout", "-b", "feat/uncompleted", "main")
+		writeTestFile(t, filepath.Join(repo, "uncomp.go"), "package main\nfunc uncomp() {}\n", 0o644)
+		writeTestFile(t, filepath.Join(repo, "docs", "findings.md"),
+			"# Findings & Sweep Log\n\n## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/uncompleted` | In progress |\n\n"+
+				"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n"+
+				"| `R1-OPEN` | Keep | Bug | Open | Unresolved bug |\n"+
+				"| `D-MAIN-KEEP` | Dropped | — | Dropped | Intentional baseline |\n", 0o644)
+		runTestGit(t, repo, "add", ".")
+		runTestGit(t, repo, "commit", "-m", "feat uncompleted")
+		uncompSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+		stampSHA(repo, home, env, cfg, uncompSHA)
+
+		// Branch C: chore/exempt-clean (exempt-only change, uncompleted, preserves D-MAIN-KEEP).
+		runTestGit(t, repo, "checkout", "-b", "chore/exempt-clean", "main")
+		writeTestFile(t, filepath.Join(repo, "docs", "findings.md"),
+			"# Findings & Sweep Log\n\n## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `chore/exempt-clean` | In progress |\n\n"+
+				"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n"+
+				"| `D-MAIN-KEEP` | Dropped | — | Dropped | Intentional baseline |\n", 0o644)
+		runTestGit(t, repo, "add", "docs/findings.md")
+		runTestGit(t, repo, "commit", "-m", "exempt clean")
+		exemptCleanSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+
+		// Branch D: chore/exempt-del-drop (exempt-only change that DELETES committed D-MAIN-KEEP).
+		runTestGit(t, repo, "checkout", "-b", "chore/exempt-del-drop", "main")
+		writeTestFile(t, filepath.Join(repo, "docs", "findings.md"),
+			"# Findings & Sweep Log\n\n## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `chore/exempt-del-drop` | In progress |\n\n"+
+				"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| — | — | — | — | None |\n", 0o644)
+		runTestGit(t, repo, "add", "docs/findings.md")
+		runTestGit(t, repo, "commit", "-m", "exempt delete dropped row")
+		exemptDelDropSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+
+		// 1. Detached HEAD push (`HEAD:refs/heads/feat/uncompleted` and empty stdin detached HEAD) fails findings_hygiene.
+		runTestGit(t, repo, "checkout", "--detach", uncompSHA)
+		resDetachRef, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("HEAD "+uncompSHA+" refs/heads/feat/uncompleted "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resDetachRef.Blocked {
+			t.Fatalf("expected detached HEAD push to feat/uncompleted to block, got (%+v, %v)", resDetachRef, err)
+		}
+		if c, ok := findHookCheck(resDetachRef.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusFail || !strings.Contains(c.Detail, "missing completion stamp") {
+			t.Errorf("expected findings_hygiene FAIL on detached push to feat/uncompleted, got (%+v, %v)", c, ok)
+		}
+
+		runTestGit(t, repo, "checkout", "--detach", doneSHA)
+		resDetachEmpty, err := RunGitHook(ctx, repo, "pre-push", nil, nil, GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resDetachEmpty.Blocked {
+			t.Fatalf("expected detached HEAD empty-stdin push to block, got (%+v, %v)", resDetachEmpty, err)
+		}
+		if c, ok := findHookCheck(resDetachEmpty.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusFail || !strings.Contains(c.Detail, "detached HEAD") {
+			t.Errorf("expected findings_hygiene FAIL mentioning detached HEAD, got (%+v, %v)", c, ok)
+		}
+
+		// 2. Cross-branch & multi-branch push while checked out on feat/done:
+		//    pushing feat/done + feat/uncompleted MUST fail on feat/uncompleted!
+		runTestGit(t, repo, "checkout", "feat/done")
+		multiFailStdin := "refs/heads/feat/done " + doneSHA + " refs/heads/feat/done " + zeroOID + "\n" +
+			"refs/heads/feat/uncompleted " + uncompSHA + " refs/heads/feat/uncompleted " + zeroOID + "\n"
+		resMultiFail, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(multiFailStdin), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resMultiFail.Blocked {
+			t.Fatalf("expected multi-branch push with uncompleted branch to block, got (%+v, %v)", resMultiFail, err)
+		}
+		if c, ok := findHookCheck(resMultiFail.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusFail || !strings.Contains(c.Detail, "refs/heads/feat/uncompleted") {
+			t.Errorf("expected findings_hygiene FAIL naming refs/heads/feat/uncompleted, got (%+v, %v)", c, ok)
+		}
+
+		// 3. Mixed zero_change_exit push: chore/exempt-clean + feat/done -> PASS; chore/exempt-clean + feat/uncompleted -> FAIL.
+		mixedPassStdin := "refs/heads/chore/exempt-clean " + exemptCleanSHA + " refs/heads/chore/exempt-clean " + zeroOID + "\n" +
+			"refs/heads/feat/done " + doneSHA + " refs/heads/feat/done " + zeroOID + "\n"
+		resMixedPass, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(mixedPassStdin), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || resMixedPass.Blocked || !resMixedPass.OK {
+			t.Fatalf("expected mixed exempt-clean + feat/done push to PASS, got (%+v, %v)", resMixedPass, err)
+		}
+		mixedFailStdin := "refs/heads/chore/exempt-clean " + exemptCleanSHA + " refs/heads/chore/exempt-clean " + zeroOID + "\n" +
+			"refs/heads/feat/uncompleted " + uncompSHA + " refs/heads/feat/uncompleted " + zeroOID + "\n"
+		resMixedFail, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader(mixedFailStdin), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resMixedFail.Blocked {
+			t.Fatalf("expected mixed exempt-clean + feat/uncompleted push to block, got (%+v, %v)", resMixedFail, err)
+		}
+
+		// 4. Uncommitted clean/completed working-tree docs/findings.md CANNOT mask committed Open/uncompleted ledger at u.LocalSHA.
+		runTestGit(t, repo, "checkout", "feat/uncompleted")
+		writeTestFile(t, filepath.Join(repo, "docs", "findings.md"),
+			"# Findings & Sweep Log\n\n## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/uncompleted` | Completed |\n\n"+
+				"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n"+
+				"| `D-MAIN-KEEP` | Dropped | — | Dropped | Intentional baseline |\n\n"+
+				"## Completed Branches\n\n| Branch | Completed | Summary |\n| --- | --- | --- |\n| `feat/uncompleted` | Dec 22, 2026 | Masked in WT |\n", 0o644)
+		resMask, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("refs/heads/feat/uncompleted "+uncompSHA+" refs/heads/feat/uncompleted "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resMask.Blocked {
+			t.Fatalf("uncommitted working-tree docs/findings.md must not mask committed Open/uncompleted ledger, got (%+v, %v)", resMask, err)
+		}
+		if c, ok := findHookCheck(resMask.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusFail || !strings.Contains(c.Detail, "1 open finding(s)") {
+			t.Errorf("expected findings_hygiene FAIL from committed tree, got (%+v, %v)", c, ok)
+		}
+		runTestGit(t, repo, "checkout", "--", "docs/findings.md")
+
+		// 5. Committed 120000 symlink at docs/findings.md in u.LocalSHA fails closed.
+		runTestGit(t, repo, "checkout", "-b", "feat/sym-push", "main")
+		writeTestFile(t, filepath.Join(repo, "sym.go"), "package main\nfunc sym() {}\n", 0o644)
+		runTestGit(t, repo, "add", "sym.go")
+		symTarget := filepath.Join(t.TempDir(), "sym_target.txt")
+		writeTestFile(t, symTarget, "/etc/passwd", 0o644)
+		symOID := runTestGit(t, repo, "hash-object", "-w", symTarget)
+		runTestGit(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+symOID+",docs/findings.md")
+		runTestGit(t, repo, "commit", "-m", "commit symlink findings")
+		symPushSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+		stampSHA(repo, home, env, cfg, symPushSHA)
+		runTestGit(t, repo, "checkout", "-f", "feat/done")
+		resSym, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("refs/heads/feat/sym-push "+symPushSHA+" refs/heads/feat/sym-push "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resSym.Blocked {
+			t.Fatalf("expected committed 120000 symlink at docs/findings.md to block pre-push, got (%+v, %v)", resSym, err)
+		}
+		if c, ok := findHookCheck(resSym.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusFail || !strings.Contains(c.Detail, "symlink") {
+			t.Errorf("expected findings_hygiene FAIL mentioning symlink, got (%+v, %v)", c, ok)
+		}
+
+		// 6. Unknown/malformed push_policy fails closed (does NOT skip findings_hygiene).
+		badPolicyCfg := *cfg
+		badPolicyCfg.Git.PushPolicy = "unknown-policy"
+		resBadPol, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("refs/heads/feat/uncompleted "+uncompSHA+" refs/heads/feat/uncompleted "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env, Config: &badPolicyCfg})
+		if err != nil || !resBadPol.Blocked {
+			t.Fatalf("expected unknown push_policy to fail closed on uncompleted branch, got (%+v, %v)", resBadPol, err)
+		}
+		if c, ok := findHookCheck(resBadPol.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusFail {
+			t.Errorf("expected findings_hygiene FAIL under unknown push_policy, got (%+v, %v)", c, ok)
+		}
+
+		// 7. Exempt-only push that deleted a committed Dropped row still fails closed!
+		resExemptDel, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("refs/heads/chore/exempt-del-drop "+exemptDelDropSHA+" refs/heads/chore/exempt-del-drop "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resExemptDel.Blocked {
+			t.Fatalf("expected exempt-only push deleting committed Dropped row to block, got (%+v, %v)", resExemptDel, err)
+		}
+		if c, ok := findHookCheck(resExemptDel.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusFail || !strings.Contains(c.Detail, "D-MAIN-KEEP") {
+			t.Errorf("expected findings_hygiene FAIL for deleted committed Dropped row on exempt push, got (%+v, %v)", c, ok)
+		}
+
+		// 8. Multi-branch push in per_branch_dir mode (feat/pb-done + feat/pb-uncomp).
+		pbTOML := `[stewardkit]
+schema_version = 1
+profile = "strict"
+orchestration_mode = "auto"
+
+[stewardkit.git]
+default_branch = "main"
+delivery_mode = "pull-request"
+push_policy = "on-delivery"
+
+[stewardkit.docs]
+findings = "docs/findings"
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+protected_files = ["docs/intent.md"]
+exempt_review_files = ["docs/findings/**", "docs/nits/**"]
+
+[stewardkit.tests]
+roots = ["tests"]
+check_doc_readers = false
+`
+		pbRepo, pbHome, pbEnv := initTestGitRepo(t, pbTOML)
+		pbCfg, err := config.Load(ctx, pbRepo, config.LoadOptions{HomeDir: pbHome, Env: pbEnv})
+		if err != nil {
+			t.Fatalf("pb config.Load: %v", err)
+		}
+		runTestGit(t, pbRepo, "checkout", "-b", "feat/pb-done", "main")
+		writeTestFile(t, filepath.Join(pbRepo, "pbdone.go"), "package main\nfunc pbdone() {}\n", 0o644)
+		writeTestFile(t, filepath.Join(pbRepo, "docs", "findings", "feat-pb-done.md"),
+			"# Sweep Log: `feat/pb-done`\n\n| Branch | Status |\n| --- | --- |\n| `feat/pb-done` | Completed |\n\n"+
+				"## Kept Findings\n\n| ID | Status | Summary |\n| --- | --- | --- |\n| `PB-1` | Fixed | Fixed |\n", 0o644)
+		runTestGit(t, pbRepo, "add", ".")
+		runTestGit(t, pbRepo, "commit", "-m", "pb done")
+		pbDoneSHA := runTestGit(t, pbRepo, "rev-parse", "HEAD")
+		stampSHA(pbRepo, pbHome, pbEnv, pbCfg, pbDoneSHA)
+
+		runTestGit(t, pbRepo, "checkout", "-b", "feat/pb-uncomp", "main")
+		writeTestFile(t, filepath.Join(pbRepo, "pbuncomp.go"), "package main\nfunc pbuncomp() {}\n", 0o644)
+		writeTestFile(t, filepath.Join(pbRepo, "docs", "findings", "feat-pb-uncomp.md"),
+			"# Sweep Log: `feat/pb-uncomp`\n\n| Branch | Status |\n| --- | --- |\n| `feat/pb-uncomp` | In progress |\n\n"+
+				"## Kept Findings\n\n| ID | Status | Summary |\n| --- | --- | --- |\n| `PB-OPEN` | Open | Open |\n", 0o644)
+		runTestGit(t, pbRepo, "add", ".")
+		runTestGit(t, pbRepo, "commit", "-m", "pb uncomp")
+		pbUncompSHA := runTestGit(t, pbRepo, "rev-parse", "HEAD")
+		stampSHA(pbRepo, pbHome, pbEnv, pbCfg, pbUncompSHA)
+
+		runTestGit(t, pbRepo, "checkout", "feat/pb-done")
+		pbMultiStdin := "refs/heads/feat/pb-done " + pbDoneSHA + " refs/heads/feat/pb-done " + zeroOID + "\n" +
+			"refs/heads/feat/pb-uncomp " + pbUncompSHA + " refs/heads/feat/pb-uncomp " + zeroOID + "\n"
+		resPBMulti, err := RunGitHook(ctx, pbRepo, "pre-push", nil, strings.NewReader(pbMultiStdin), GitHookOptions{HomeDir: pbHome, Env: pbEnv})
+		if err != nil || !resPBMulti.Blocked {
+			t.Fatalf("expected per_branch_dir multi-branch push with uncompleted branch to block, got (%+v, %v)", resPBMulti, err)
+		}
+		if c, ok := findHookCheck(resPBMulti.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusFail || !strings.Contains(c.Detail, "refs/heads/feat/pb-uncomp") {
+			t.Errorf("expected per_branch_dir findings_hygiene FAIL naming refs/heads/feat/pb-uncomp, got (%+v, %v)", c, ok)
+		}
+	})
+
 	t.Run("CommitMsgChecksAndExcludedMode", func(t *testing.T) {
 		t.Parallel()
 		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
@@ -494,6 +997,172 @@ func TestGitHooksRunPreCommitPrePushAndCommitMsg(t *testing.T) {
 		resExcl, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{Config: excludedConfig(), HomeDir: home, Env: env})
 		if err != nil || !resExcl.OK || resExcl.Blocked || resExcl.Mode != config.ModeExcluded {
 			t.Fatalf("expected ModeExcluded silent pass, got (%+v, %v)", resExcl, err)
+		}
+	})
+
+	t.Run("PrePushIgnorecaseCommitTreeAndSubpath", func(t *testing.T) {
+		t.Parallel()
+		zeroOID := strings.Repeat("0", 40)
+
+		gitEnvOut := func(dir string, extraEnv []string, stdin string, args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0",
+				"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+			), extraEnv...)
+			if stdin != "" {
+				cmd.Stdin = strings.NewReader(stdin)
+			}
+			var stdout, stderr strings.Builder
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("git %v failed: %v\nstdout=%s\nstderr=%s", args, err, stdout.String(), stderr.String())
+			}
+			return strings.TrimSpace(stdout.String())
+		}
+		hashBlob := func(dir, content string) string {
+			t.Helper()
+			return gitEnvOut(dir, nil, content, "-c", "core.autocrlf=false", "hash-object", "--no-filters", "-w", "--stdin")
+		}
+		commitSyntheticTree := func(dir, parentSHA, msg string, entries [][3]string) string {
+			t.Helper()
+			idxFile := filepath.Join(t.TempDir(), "synthetic.index")
+			env := []string{"GIT_INDEX_FILE=" + idxFile}
+			for _, ent := range entries {
+				gitEnvOut(dir, env, "", "-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo", ent[0]+","+ent[1]+","+ent[2])
+			}
+			treeOID := gitEnvOut(dir, env, "", "write-tree")
+			commitArgs := []string{"commit-tree", treeOID, "-m", msg}
+			if parentSHA != "" {
+				commitArgs = append(commitArgs, "-p", parentSHA)
+			}
+			return gitEnvOut(dir, nil, "", commitArgs...)
+		}
+		stampSHA := func(gitDir, targetRepo, targetHome string, targetEnv map[string]string, targetCfg *config.Config, sha string) {
+			t.Helper()
+			gitEnvOut(gitDir, nil, "", "update-ref", "--no-deref", "HEAD", sha)
+			defer gitEnvOut(gitDir, nil, "", "symbolic-ref", "HEAD", "refs/heads/main")
+			treeHash, zeroExit, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, targetRepo, "main", sha, targetCfg)
+			if err != nil || zeroExit {
+				t.Fatalf("ComputeNonExemptTreeHash(%s) = (%q, %v, %v)", sha, treeHash, zeroExit, err)
+			}
+			resolveOpts := config.ResolveOptions{HomeDir: targetHome, Env: targetEnv}
+			if _, err := sweepreceipt.RecordPendingReceipt(targetRepo, "main", sha, treeHash, false, []string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage}, targetCfg, resolveOpts); err != nil {
+				t.Fatalf("RecordPendingReceipt: %v", err)
+			}
+			if _, err := sweepreceipt.StampPass(ctx, targetRepo, sweepreceipt.StampOptions{
+				BaseRef: "main", Pass: sweepreceipt.PassCodeReview, AgentID: "rev-1", LoadedSkill: "backend", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: targetHome, Config: targetCfg, Env: targetEnv,
+			}); err != nil {
+				t.Fatalf("StampPass code-review: %v", err)
+			}
+			if _, err := sweepreceipt.StampPass(ctx, targetRepo, sweepreceipt.StampOptions{
+				BaseRef: "main", Pass: sweepreceipt.PassTriage, AgentID: "tri-2", LoadedSkill: "triage", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: targetHome, Config: targetCfg, Env: targetEnv,
+			}); err != nil {
+				t.Fatalf("StampPass triage: %v", err)
+			}
+		}
+		findHookCheck := func(list []checks.CheckResult, name string) (checks.CheckResult, bool) {
+			for _, c := range list {
+				if c.Name == name {
+					return c, true
+				}
+			}
+			return checks.CheckResult{}, false
+		}
+
+		openDoc := "# Findings & Sweep Log\n\n## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/ic-push` | In progress |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n" +
+			"| `IC-OPEN-1` | Keep | Bug | Open | Unresolved open bug |\n"
+		cleanDoc := "# Findings & Sweep Log\n\n## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/ic-push` | Completed |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n" +
+			"| — | — | — | — | None |\n\n" +
+			"## Completed Branches\n\n| Branch | Completed | Summary |\n| --- | --- | --- |\n| `feat/ic-push` | Dec 22, 2026 | Clean |\n"
+
+		// 1. Root repo under core.ignorecase=true: Docs/findings.md, docs/Findings.md, and colliding symlink all block pre-push.
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, repo, "config", "core.ignorecase", "true")
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		mainSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+		tomlOID := hashBlob(repo, minimalProjectTOML)
+		codeOID := hashBlob(repo, "package main\nfunc ic() {}\n")
+		openOID := hashBlob(repo, openDoc)
+		cleanOID := hashBlob(repo, cleanDoc)
+		symOID := hashBlob(repo, "/etc/passwd")
+
+		for _, ledgerPath := range []string{"Docs/findings.md", "docs/Findings.md"} {
+			sha := commitSyntheticTree(repo, mainSHA, "ic open "+ledgerPath, [][3]string{
+				{"100644", tomlOID, ".stewardkit.toml"},
+				{"100644", codeOID, "ic.go"},
+				{"100644", openOID, ledgerPath},
+			})
+			stampSHA(repo, repo, home, env, cfg, sha)
+			res, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("refs/heads/feat/ic-push "+sha+" refs/heads/feat/ic-push "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env})
+			if err != nil || !res.Blocked {
+				t.Fatalf("pre-push with %s expected block, got (%+v, %v)", ledgerPath, res, err)
+			}
+			if c, ok := findHookCheck(res.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusFail || !strings.Contains(c.Detail, "1 open finding(s)") {
+				t.Errorf("pre-push with %s expected findings_hygiene FAIL with 1 open finding(s), got (%+v, %v)", ledgerPath, c, ok)
+			}
+		}
+
+		// Colliding clean docs/findings.md + 120000 docs/Findings.md symlink blocks pre-push via sticky symlink taint.
+		symCollideSHA := commitSyntheticTree(repo, mainSHA, "ic colliding symlink", [][3]string{
+			{"100644", tomlOID, ".stewardkit.toml"},
+			{"100644", codeOID, "ic.go"},
+			{"100644", cleanOID, "docs/findings.md"},
+			{"120000", symOID, "docs/Findings.md"},
+		})
+		stampSHA(repo, repo, home, env, cfg, symCollideSHA)
+		resSym, err := RunGitHook(ctx, repo, "pre-push", nil, strings.NewReader("refs/heads/feat/ic-push "+symCollideSHA+" refs/heads/feat/ic-push "+zeroOID+"\n"), GitHookOptions{HomeDir: home, Env: env})
+		if err != nil || !resSym.Blocked {
+			t.Fatalf("pre-push with colliding symlink expected block, got (%+v, %v)", resSym, err)
+		}
+		if c, ok := findHookCheck(resSym.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusFail || !strings.Contains(c.Detail, "symlink") {
+			t.Errorf("pre-push with colliding symlink expected findings_hygiene FAIL mentioning symlink, got (%+v, %v)", c, ok)
+		}
+
+		// 2. Monorepo subpath (SubDir/docs/findings.md invoked from subdir) blocks pre-push under core.ignorecase=true.
+		monoTop := t.TempDir()
+		monoHome := t.TempDir()
+		monoEnv := testEnv(monoHome)
+		monoSub := filepath.Join(monoTop, "subdir")
+		writeTestFile(t, filepath.Join(monoSub, ".stewardkit.toml"), minimalProjectTOML, 0o644)
+		writeTestFile(t, filepath.Join(monoSub, "base.go"), "package main\nfunc base() {}\n", 0o644)
+		runTestGit(t, monoTop, "init", "-b", "main")
+		runTestGit(t, monoTop, "config", "user.email", "test@example.com")
+		runTestGit(t, monoTop, "config", "user.name", "Test User")
+		runTestGit(t, monoTop, "config", "core.ignorecase", "true")
+		runTestGit(t, monoTop, "add", ".")
+		runTestGit(t, monoTop, "commit", "-m", "initial monorepo")
+		monoMainSHA := runTestGit(t, monoTop, "rev-parse", "HEAD")
+
+		monoCfg, err := config.Load(ctx, monoSub, config.LoadOptions{HomeDir: monoHome, Env: monoEnv})
+		if err != nil {
+			t.Fatalf("mono config.Load: %v", err)
+		}
+		monoTomlOID := hashBlob(monoTop, minimalProjectTOML)
+		monoBaseOID := hashBlob(monoTop, "package main\nfunc base() {}\n")
+		monoCodeOID := hashBlob(monoTop, "package main\nfunc sub() {}\n")
+		monoOpenOID := hashBlob(monoTop, openDoc)
+		monoPushSHA := commitSyntheticTree(monoTop, monoMainSHA, "monorepo mixed-case SubDir open findings", [][3]string{
+			{"100644", monoTomlOID, "SubDir/.stewardkit.toml"},
+			{"100644", monoBaseOID, "SubDir/base.go"},
+			{"100644", monoCodeOID, "SubDir/sub.go"},
+			{"100644", monoOpenOID, "SubDir/docs/findings.md"},
+		})
+		stampSHA(monoTop, monoSub, monoHome, monoEnv, monoCfg, monoPushSHA)
+		resMono, err := RunGitHook(ctx, monoSub, "pre-push", nil, strings.NewReader("refs/heads/feat/ic-push "+monoPushSHA+" refs/heads/feat/ic-push "+zeroOID+"\n"), GitHookOptions{HomeDir: monoHome, Env: monoEnv})
+		if err != nil || !resMono.Blocked {
+			t.Fatalf("monorepo pre-push with SubDir/docs/findings.md expected block, got (%+v, %v)", resMono, err)
+		}
+		if c, ok := findHookCheck(resMono.Checks, "findings_hygiene"); !ok || c.Status != checks.StatusFail || !strings.Contains(c.Detail, "1 open finding(s)") {
+			t.Errorf("monorepo pre-push expected findings_hygiene FAIL with 1 open finding(s), got (%+v, %v)", c, ok)
 		}
 	})
 }

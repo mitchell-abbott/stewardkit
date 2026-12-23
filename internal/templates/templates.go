@@ -273,8 +273,5 @@ func ScaffoldNitsReadme(cfg *config.Config) string {
 		"Allowed statuses: `Open`, `Resolved` / `Done`, `Closed (by design)` / `Wontfix`.\n\n" +
 		"## Maintenance\n\n" +
 		"- **Archive resolved/closed nits:** Run `stewardkit nits archive` to move resolved and closed rows into " +
-		"`archive/<category>.md` while keeping active files compact.\n" +
-		"- **One-way GitHub Issues sync:** Run `stewardkit nits sync-github` to mirror open nits to GitHub Issues " +
-		"(labeled `nit` and `nit:<category>`), link `#NN` back into the `Issue` column, and close issues when rows " +
-		"are marked resolved or closed.\n"
+		"`archive/<category>.md` while keeping active files compact.\n"
 }

@@ -305,10 +305,10 @@ func TestCheckDocsParity_CLICommandsDrift(t *testing.T) {
 		{
 			name: "missing_top_level_group_in_steward_init_skill",
 			mutate: func(_ *testing.T, files map[string]string) {
-				files[fileStewardInitSkill] = strings.ReplaceAll(files[fileStewardInitSkill], "`cleanup`", "`other`")
+				files[fileStewardInitSkill] = strings.ReplaceAll(files[fileStewardInitSkill], "`scaffold-ci`", "`other`")
 			},
 			wantFile:   fileStewardInitSkill,
-			wantSymbol: "cleanup",
+			wantSymbol: "scaffold-ci",
 		},
 	})
 }

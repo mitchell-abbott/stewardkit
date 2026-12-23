@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/hard-blocker-enforcement-gates` | Dec 22, 2026, 5:19 PM CST | Completed (Dec 22, 2026, 7:31 PM CST) | 4-layer Hard-Blocker and architectural-ratchet enforcement gates (#515) cleared Round 4 frozen sweep (0/0/0/0/0) and 7/7 CI. |
+| `refactor/remove-wrapper-commands-and-harden-findings-hygiene` | Dec 22, 2026, 8:48 PM CST | Completed (Dec 22, 2026, 9:45 PM CST) | Removed 7 redundant wrapper/sync commands (deliver, check-delivery, branch, checkpoint, cleanup, simplify-proof, nits sync-github) and scaffold-ci --with-sync-nits, hardened findings complete and pre-push/check-bar findings_hygiene, and deleted all 406 synced nit GitHub issues and 12 nit labels. Cleared Round 3 frozen sweep (0/0/0/0/0) and full -race test suite. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -18,6 +18,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Round 1 Frozen Quad Review & Independent Triage (Dec 22, 2026, 1:33 PM CST):** internal/checkbar/gates_wave4a.go:786,1225,1943 — Unconditional StripFrontmatter: true leaves fencedMask/headingLines unpopulated on leading lines when a document opens with a thematic break.
 - **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 22, 2026, 5:19 PM CST):** T1 (CR-1/SEC-4): Aligned bar.ratchet_no_growth_globs runtime scope across docs/intent.md (1.30), docs/configuration.md, docs/how-it-works.md, skills/steward-orchestrate/SKILL.md, rules/AGENTS.md, README.md, and CHANGELOG.md (git diff --numstat across check-bar/sweep-prep/check-delivery/Git hooks; zero-subprocess hooks guard for bar.blocked_new_globs).
 - **Round 2 Frozen Re-Review, Independent Triage, & Round 3 Class Fix (Dec 22, 2026, 5:45 PM CST):** R2-SEC-1: Removed hasRawDotDotSegment fail-open bailouts across lexicalRelWithinResolvedRoot, lexicalPreToolUseRelPath, and normalizeSubagentCandidatePath (switching candidate tilde expansion to expandGuardUserPath while keeping SKILL.md helpers fail-closed on '..'), extracted shared buildWinTargetCandidate from guard.go into guard_subagent.go for Windows drive/root-relative parity, passed effectiveCwd for subdir '..' subagent prompt normalization, and tightened filterMissingOrUnsafeInRoot to enforce cand.isDir on regular-file directory probes.
+- **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 22, 2026, 8:48 PM CST):** internal/hooks/git_run.go:1184, internal/findings/hygiene.go:176 — Pre-push findings_hygiene inspected checked-out HEAD/working tree instead of each pushed commit tree/ref, failed open on detached HEAD RequireCompleted, and failed open on unknown push_policy. Fix: Added CommitRef commit-tree/archive loader in findings.CheckFindingsHygiene, failed closed on detached HEAD RequireCompleted and unknown push_policy, and validated every non-delete pushed branch update in checkPrePushFindingsHygiene.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -33,6 +34,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `refactor/remove-wrapper-commands-and-harden-findings-hygiene` | Dec 22, 2026, 8:48 PM CST | Dec 22, 2026, 9:45 PM CST | — | Removed 7 redundant wrapper/sync commands (deliver, check-delivery, branch, checkpoint, cleanup, simplify-proof, nits sync-github) and scaffold-ci --with-sync-nits, hardened findings complete and pre-push/check-bar findings_hygiene, and deleted all 406 synced nit GitHub issues and 12 nit labels. Cleared Round 3 frozen sweep (0/0/0/0/0) and full -race test suite. |
 | `feat/hard-blocker-enforcement-gates` | Dec 22, 2026, 5:19 PM CST | Dec 22, 2026, 7:31 PM CST | `f284eae` | 4-layer Hard-Blocker and architectural-ratchet enforcement gates (#515) cleared Round 4 frozen sweep (0/0/0/0/0) and 7/7 CI. |
 | `refactor/wave3a-shared-engines-deps-borderline` | Dec 22, 2026, 1:33 PM CST | Dec 22, 2026, 4:52 PM CST | `92bf401` | Wave 3A shared engines (gitutil.StagedSnapshot, porcelain, untracked_diff, fsutil os.Root walkers, internal/mdutil via goldmark, doublestar/v4 globs), go-toml/v2/unstable config backfill, and hooks guard B1/B2/B4 cleanups cleared frozen Round 3 sweep cleanly across code-review, security-audit, performance-audit, refactoring, and independent triage |
 | `refactor/wave2b-checkbar-findings-nits-purge` | Dec 22, 2026, 10:13 AM CST | Dec 22, 2026, 11:25 AM CST | — | Wave 2B (Lane C purge + Wasm parser roadmap) cleared Round 3 frozen quad re-review (0 Code, 0/0/0/0 Security, 0/0/0/0 Performance, 0 Refactoring) and distinct final independent triage (0 kept findings). |

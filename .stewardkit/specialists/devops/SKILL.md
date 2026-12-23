@@ -5,8 +5,8 @@ tailored: true
 domain: devops
 stewardkit_version: "1.3.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "beae71ccf85112ed13dcc9437a715e3a7d77e3ee875ceb19b882884fb3a7756a"
-generated_at: "2026-12-18T04:24:00Z"
+rules_hash: "deeee62734d2a4dcc9ef69b4b908db6f2a1e1ad1d3e859b34e7d70a9b9c60353"
+generated_at: "2026-12-23T02:00:00Z"
 ---
 
 # StewardKit DevOps, CI/CD & Release Engineering Specialist (`devops`)
@@ -25,7 +25,6 @@ This specialist owns StewardKit's CI/CD pipelines, release automation, supply-ch
     - `release.yml` — exclusive `workflow_dispatch`-only rolling release pipeline on `release/next` with 7 isolated jobs (`validate-dispatch`, `check-release-env`, `check-homebrew-env`, `prepare-and-build`, `commit-bump`, `publish-github-release`, `update-homebrew`), supporting `dry_run` mode.
     - `pr-target-branch.yml` — rolling release target-branch enforcement invoking `go run ./tools/check-pr-target` from the trusted PR base SHA.
     - `sync-release.yml` — automated rebase of `release/next` onto `main` after pushes to `main`, with automatic `release-sync-conflict` issue creation/closure on conflicts.
-    - `sync-nits.yml` — one-way sync of `docs/nits/**` to GitHub Issues via `go run ./cmd/stewardkit nits sync-github --repo "$GITHUB_REPOSITORY" --include-archive --no-write`.
     - `codeql.yml` — weekly and push/PR static analysis for both `actions` (`build-mode: none`) and `go` (`build-mode: autobuild`).
   - **Release & Policy Go Tooling** (`tools/`):
     - `tools/bump-version/` (`bump.go`, `main.go`) — strict SemVer bumping, `--check` consistency validation, and `--extract-notes` across the 7 core managed release files (`internal/version/version.go`, `plugin.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `README.md`, `SECURITY.md`, `CHANGELOG.md`) plus repo-stored specialist skills under `.stewardkit/specialists/<domain>/SKILL.md` (`stewardkit_version` YAML frontmatter).
@@ -34,7 +33,7 @@ This specialist owns StewardKit's CI/CD pipelines, release automation, supply-ch
   - **Distribution & Consumer CI Surface**:
     - `install.sh` — POSIX `/bin/sh` zero-tap installer for macOS (`arm64`/`amd64`) and Linux (`amd64`/`arm64`) with fail-closed SHA-256 verification and atomic staging.
     - `install.ps1` — PowerShell zero-tap installer for Windows (`amd64`/`arm64`) enforcing TLS 1.2+, HTTPS-only redirect validation, bounded text downloads, fail-closed SHA-256 verification, and atomic install.
-    - `internal/scaffoldci/` (`scaffoldci.go`) — `stewardkit scaffold-ci` generator producing SHA-pinned, least-privilege `.github/workflows/stewardkit-ci.yml` and `.github/workflows/stewardkit-sync-nits.yml` for downstream repos.
+    - `internal/scaffoldci/` (`scaffoldci.go`) — `stewardkit scaffold-ci` generator producing SHA-pinned, least-privilege `.github/workflows/stewardkit-ci.yml` for downstream repos.
     - `.pre-commit-hooks.yaml` — local system hooks for `stewardkit sync --check`, `stewardkit check-tests`, and `stewardkit doctor`.
 
 ## Core Invariants & Architecture Rules
@@ -70,14 +69,13 @@ This specialist owns StewardKit's CI/CD pipelines, release automation, supply-ch
 - **Mutable Action Tags & Over-Privileged Tokens**: Using `@v4` / `@main` tags instead of 40-char commit SHAs, omitting `persist-credentials: false`, using `write-all` permissions, or omitting `environment:` isolation on App-minting jobs opens supply-chain and lateral-movement vulnerabilities.
 - **Artifact Tampering or Partial Release Drift**: Uploading unverified artifacts across jobs without carrying `checksums_sha256` and `bump_manifest_sha256` digests, or skipping symlink/regular-file/exact-count checks on downloaded `release-dist` files in `publish-github-release` and `update-homebrew`, breaks end-to-end release integrity.
 - **Unsolicited Rebase Loops & Concurrent Push Races**: Rebasing `release/next` on every push to `release/next` (instead of only on pushes to `main` or `workflow_dispatch`), omitting `--force-with-lease="refs/heads/release/next:${OLD_LEASE}"`, or omitting the shared `release-next-mutation` concurrency group risks overwriting commits or looping workflows.
-- **Merged Fork PR Token Failures**: `sync-nits.yml` guards against read-only `GITHUB_TOKEN` failures on merged fork PRs by requiring `github.event.pull_request.head.repo.full_name == github.repository` on `pull_request` events and supporting manual `workflow_dispatch` on `main` or `release/next`.
 - **Insecure Installer Fallbacks**: Allowing `install.sh` or `install.ps1` to proceed when `sha256sum`/`shasum` is missing, accepting HTTP downgrades on redirects, OR'ing legacy TLS protocols in PowerShell 5.1 (`Tls` / `Tls11`), or extracting tar/zip members without rejecting symlinks or path traversal breaks StewardKit's zero-tap trust model.
 - **Unbounded Timeouts & Dirty Working Trees**: Leaving jobs without `timeout-minutes`, running `gh api` without `timeout` wrappers, or allowing untracked/unmanaged files into `commit-bump` (which enforces an exact managed diff covering the 7 core managed release files plus `.stewardkit/specialists/<domain>/SKILL.md` via `git status --porcelain -z`) causes hung runners or polluted release commits.
 
 ## Security & Performance Pitfalls
 
 - **Cache-Poisoning Boundaries in Privileged Jobs**:
-  - In `ci.yml`, `codeql.yml`, `pr-target-branch.yml`, and `sync-nits.yml`, Go module caching (`cache: true` on `actions/setup-go`) is acceptable on read-only or PR validation jobs.
+  - In `ci.yml`, `codeql.yml`, and `pr-target-branch.yml`, Go module caching (`cache: true` on `actions/setup-go`) is acceptable on read-only or PR validation jobs.
   - In privileged release jobs (`publish-github-release` and `update-homebrew` in `release.yml`), keep `cache: false` on `actions/setup-go` to prevent poisoned cache artifacts from influencing tagged release notes extraction, manifest verification, or Homebrew formula rendering.
 - **Secret Masking & Credential Hygiene**:
   - Never echo raw tokens or base64-encoded `x-access-token:<token>` headers; always run `echo "::add-mask::${AUTH_B64}"` before use, pass credentials via transient `GIT_CONFIG_*` environment variables (never writing them to `.git/config` or remote URLs), and `unset AUTH_B64` immediately after `git push`.
@@ -87,7 +85,7 @@ This specialist owns StewardKit's CI/CD pipelines, release automation, supply-ch
 - **CI Performance & Runner Hygiene**:
   - Reuse the pre-built host static binary in `${RUNNER_TEMP}` between the 6-target cross-build step and the Unix dogfood/smoke-check step in both `ci.yml` and `release.yml` instead of compiling the host binary twice.
   - Always place temporary smoke-test directories, staged archives, and binaries under `${RUNNER_TEMP}` (or `$env:RUNNER_TEMP` on Windows) and clean them up in `trap ... EXIT` / PowerShell `try ... finally` blocks.
-  - Use `concurrency.cancel-in-progress: true` on PR runs (`github.ref != 'refs/heads/main' && github.ref != 'refs/heads/release/next'`) while keeping `cancel-in-progress: false` on `main`, `release/next`, `sync-nits`, and `release-next-mutation` so mainline verification and state mutations never cancel mid-flight.
+  - Use `concurrency.cancel-in-progress: true` on PR runs (`github.ref != 'refs/heads/main' && github.ref != 'refs/heads/release/next'`) while keeping `cancel-in-progress: false` on `main`, `release/next`, and `release-next-mutation` so mainline verification and state mutations never cancel mid-flight.
 - **Installer DoS & Protocol Hardening**:
   - Bound text/API responses in `install.ps1` (`$MaxTextResponseBytes = 1048576`) and curl/wget timeouts in `install.sh` (`120`s archive, `30`s checksums) so stalled upstream connections fail deterministically.
   - Enforce `Set-StrictMode -Version Latest`, `$ErrorActionPreference = 'Stop'`, and TLS 1.2/1.3 only in `install.ps1`; enforce `set -eu` and `HUP`/`INT`/`TERM`/`EXIT` cleanup traps in `install.sh`.
@@ -155,4 +153,4 @@ Run local verification commands before committing DevOps, CI, release-tool, or i
   - `bar.require_tests_doc_parity = true`: every added/removed `*_test.go` file (including under `tools/` and `internal/scaffoldci/`) requires a matching `### <file>` section in `docs/tests.md` verified by `stewardkit check-tests`.
   - Keep managed workflow markers like `` `<!-- stewardkit:start -->` `` and `` `<!-- stewardkit:end -->` `` intact and verified by `stewardkit sync --check`.
   - Respect the **Gate E Static Guardrail Non-Goal** (`AGENTS.md`, `docs/intent.md` 1.17): reject semantic English NLP heuristic requests in `internal/skills/validate.go` in favor of fail-closed structural invariants and human/PR review.
-- **Specialist `generated_at` Hard Rule (`AGENTS.md`)**: `generated_at` in `.stewardkit/specialists/<domain>/SKILL.md` strictly tracks Markdown body updates — update `generated_at` ONLY when creating a new specialist or editing its Markdown body; never modify `generated_at` on version-only or frontmatter-only refreshes (enforced deterministically by the `specialist_generated_at` gate in `check-bar`, `sweep-prep`, and `check-delivery`).
+- **Specialist `generated_at` Hard Rule (`AGENTS.md`)**: `generated_at` in `.stewardkit/specialists/<domain>/SKILL.md` strictly tracks Markdown body updates — update `generated_at` ONLY when creating a new specialist or editing its Markdown body; never modify `generated_at` on version-only or frontmatter-only refreshes (enforced deterministically by the `specialist_generated_at` gate in `check-bar`, `sweep-prep`, and native `pre-commit`/`pre-push` Git hooks).

@@ -95,8 +95,7 @@ func TestStage5All16SubcommandsRegistered(t *testing.T) {
 		"sweep-stamp",
 		"sweep-verify",
 		"skills",
-		"check-delivery",
-		"cleanup",
+		"hooks",
 	}
 	registered := make(map[string]bool)
 	for _, cmd := range root.Commands() {
@@ -105,6 +104,11 @@ func TestStage5All16SubcommandsRegistered(t *testing.T) {
 	for _, name := range want {
 		if !registered[name] {
 			t.Errorf("missing subcommand %q in NewRootCommand()", name)
+		}
+	}
+	for _, removed := range []string{"deliver", "check-delivery", "branch", "checkpoint", "cleanup", "simplify-proof"} {
+		if registered[removed] {
+			t.Errorf("removed subcommand %q must not be registered in NewRootCommand()", removed)
 		}
 	}
 
@@ -125,7 +129,6 @@ func TestStage5All16SubcommandsRegistered(t *testing.T) {
 		{"nits", "resolve", "--help"},
 		{"nits", "lint", "--help"},
 		{"nits", "archive", "--help"},
-		{"nits", "sync-github", "--help"},
 		{"findings", "record", "--help"},
 		{"findings", "drop", "--help"},
 		{"findings", "complete", "--help"},
@@ -134,8 +137,6 @@ func TestStage5All16SubcommandsRegistered(t *testing.T) {
 		{"sweep-prep", "--help"},
 		{"sweep-stamp", "--help"},
 		{"sweep-verify", "--help"},
-		{"check-delivery", "--help"},
-		{"cleanup", "--help"},
 	}
 	for _, args := range helpCases {
 		code, out, errOut := runCLI(t, nil, args...)
@@ -380,12 +381,6 @@ func TestStage5NitsAndFindingsCLI(t *testing.T) {
 	code, archHuman, errOut := runCLI(t, nil, "nits", "archive", repo, "--home", home)
 	if code != 0 || !strings.Contains(archHuman, "PASS") || !strings.Contains(archHuman, "archive/style.md") {
 		t.Errorf("unexpected nits archive human: code=%d out=%q err=%q", code, archHuman, errOut)
-	}
-
-	// nits sync-github fails cleanly without remote
-	code, ghErr, _ := runCLI(t, nil, "nits", "sync-github", repo, "--dry-run", "--home", home, "--json")
-	if code != 1 || !strings.Contains(ghErr, `"ok": false`) {
-		t.Errorf("nits sync-github without remote expected exit 1 JSON error, got code=%d out=%q", code, ghErr)
 	}
 
 	// findings record -> drop -> complete -> archive
@@ -731,6 +726,107 @@ func TestStage5NitsAndFindingsCLI(t *testing.T) {
 			t.Errorf("nits archive --category style must not archive dx.md")
 		}
 	})
+
+	t.Run("findings_complete_clear_active_defaults_and_flags", func(t *testing.T) {
+		seedCompleteRepo := func(t *testing.T, name string) string {
+			t.Helper()
+			r := filepath.Join(makeTempDirResolved(t), name)
+			setupProjectGitRepo(t, r)
+			for _, args := range [][]string{
+				{"findings", "record", r, "--id", "FC-1", "--status", "Fixed", "--summary", "Fixed null check", "--triage", "Keep", "--bar", "Bug", "--home", home, "--json"},
+				{"findings", "record", r, "--id", "FC-2", "--status", "Open Follow-Up", "--summary", "Follow-up test cleanup", "--triage", "Keep", "--bar", "Bug", "--home", home, "--json"},
+				{"findings", "drop", r, "--id", "FC-3", "--reason", "Out of Bar preference", "--summary", "Style nit", "--home", home, "--json"},
+			} {
+				c, o, e := runCLI(t, nil, args...)
+				if c != 0 {
+					t.Fatalf("seed %v failed (%d): out=%s err=%s", args, c, o, e)
+				}
+			}
+			return r
+		}
+
+		// 1. Default findings complete clears Fixed + Open Follow-Up and preserves Dropped.
+		rDefault := seedCompleteRepo(t, "fc_default")
+		c, o, e := runCLI(t, nil, "findings", "complete", rDefault, "--summary", "Default clear", "--home", home, "--json")
+		if c != 0 {
+			t.Fatalf("findings complete default failed (%d): out=%s err=%s", c, o, e)
+		}
+		if !strings.Contains(o, "cleared 2 active row(s)") {
+			t.Errorf("findings complete default expected cleared 2 active row(s), got %s", o)
+		}
+		c, listOut, e := runCLI(t, nil, "findings", "list", rDefault, "--home", home, "--json")
+		if c != 0 {
+			t.Fatalf("findings list default failed (%d): out=%s err=%s", c, listOut, e)
+		}
+		var listPayload struct {
+			ClosedCount       int `json:"closed_count"`
+			OpenFollowupCount int `json:"open_followup_count"`
+			DroppedCount      int `json:"dropped_count"`
+		}
+		if err := json.Unmarshal([]byte(listOut), &listPayload); err != nil {
+			t.Fatalf("unmarshal findings list: %v", err)
+		}
+		if listPayload.ClosedCount != 0 || listPayload.OpenFollowupCount != 0 || listPayload.DroppedCount != 1 {
+			t.Errorf("default findings complete active counts = %+v, want closed=0 followup=0 dropped=1", listPayload)
+		}
+
+		// 2. --keep-active preserves Fixed + Open Follow-Up + Dropped.
+		rKeep := seedCompleteRepo(t, "fc_keep")
+		c, o, e = runCLI(t, nil, "findings", "complete", rKeep, "--summary", "Keep active", "--keep-active", "--home", home, "--json")
+		if c != 0 {
+			t.Fatalf("findings complete --keep-active failed (%d): out=%s err=%s", c, o, e)
+		}
+		c, listOut, _ = runCLI(t, nil, "findings", "list", rKeep, "--home", home, "--json")
+		if err := json.Unmarshal([]byte(listOut), &listPayload); err != nil {
+			t.Fatalf("unmarshal findings list (--keep-active): %v", err)
+		}
+		if listPayload.ClosedCount != 1 || listPayload.OpenFollowupCount != 1 || listPayload.DroppedCount != 1 {
+			t.Errorf("--keep-active counts = %+v, want closed=1 followup=1 dropped=1", listPayload)
+		}
+
+		// 3. --clear-active=false preserves Fixed + Open Follow-Up + Dropped.
+		rFalse := seedCompleteRepo(t, "fc_clear_false")
+		c, o, e = runCLI(t, nil, "findings", "complete", rFalse, "--summary", "Clear false", "--clear-active=false", "--home", home, "--json")
+		if c != 0 {
+			t.Fatalf("findings complete --clear-active=false failed (%d): out=%s err=%s", c, o, e)
+		}
+		c, listOut, _ = runCLI(t, nil, "findings", "list", rFalse, "--home", home, "--json")
+		if err := json.Unmarshal([]byte(listOut), &listPayload); err != nil {
+			t.Fatalf("unmarshal findings list (--clear-active=false): %v", err)
+		}
+		if listPayload.ClosedCount != 1 || listPayload.OpenFollowupCount != 1 || listPayload.DroppedCount != 1 {
+			t.Errorf("--clear-active=false counts = %+v, want closed=1 followup=1 dropped=1", listPayload)
+		}
+
+		// 4. --clear-active=true clears Fixed + Open Follow-Up and preserves Dropped.
+		rTrue := seedCompleteRepo(t, "fc_clear_true")
+		c, o, e = runCLI(t, nil, "findings", "complete", rTrue, "--summary", "Clear true", "--clear-active=true", "--home", home, "--json")
+		if c != 0 || !strings.Contains(o, "cleared 2 active row(s)") {
+			t.Fatalf("findings complete --clear-active=true failed (%d): out=%s err=%s", c, o, e)
+		}
+		c, listOut, _ = runCLI(t, nil, "findings", "list", rTrue, "--home", home, "--json")
+		if err := json.Unmarshal([]byte(listOut), &listPayload); err != nil {
+			t.Fatalf("unmarshal findings list (--clear-active=true): %v", err)
+		}
+		if listPayload.ClosedCount != 0 || listPayload.OpenFollowupCount != 0 || listPayload.DroppedCount != 1 {
+			t.Errorf("--clear-active=true counts = %+v, want closed=0 followup=0 dropped=1", listPayload)
+		}
+
+		// 5. Combining --clear-active with --keep-active fails closed (exit 1).
+		for _, conflictArgs := range [][]string{
+			{"findings", "complete", rKeep, "--summary", "Conflict", "--clear-active", "--keep-active", "--home", home, "--json"},
+			{"findings", "complete", rKeep, "--summary", "Conflict", "--clear-active=false", "--keep-active", "--home", home, "--json"},
+		} {
+			c, o, _ := runCLI(t, nil, conflictArgs...)
+			if c != 1 || !strings.Contains(o, `"ok": false`) || !strings.Contains(o, "cannot combine --clear-active with --keep-active") {
+				t.Errorf("%v expected exit 1 conflict JSON error, got code=%d out=%q", conflictArgs, c, o)
+			}
+		}
+		c, _, errOut := runCLI(t, nil, "findings", "complete", rKeep, "--summary", "Conflict human", "--clear-active", "--keep-active", "--home", home)
+		if c != 1 || !strings.Contains(errOut, "cannot combine --clear-active with --keep-active") {
+			t.Errorf("human conflict expected exit 1, got code=%d stderr=%q", c, errOut)
+		}
+	})
 }
 
 func TestStage5DoctorSweepPrepDeliveryCleanupCLI(t *testing.T) {
@@ -816,63 +912,6 @@ func TestStage5DoctorSweepPrepDeliveryCleanupCLI(t *testing.T) {
 		if code != 1 || !strings.Contains(errJSON, `"ok": false`) {
 			t.Errorf("%v expected exit 1 JSON error, got code=%d out=%q", args, code, errJSON)
 		}
-	}
-
-	// 4. check-delivery clean (PASS) vs dirty working tree (FAIL) + unknown --no-prescreens rejected
-	code, compStage5Out, compStage5Err := runCLI(t, nil,
-		"findings", "complete", repo,
-		"--summary", "Completed feat/stage5-parity",
-		"--home", home,
-		"--json",
-	)
-	if code != 0 {
-		t.Fatalf("findings complete failed: code=%d out=%s err=%s", code, compStage5Out, compStage5Err)
-	}
-	runGitFixture(t, repo, "add", "docs/findings.md")
-	runGitFixture(t, repo, "commit", "-m", "stamp findings completion")
-
-	code, cdJSON, errOut := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--skip-sweep-verify", "--home", home, "--json")
-	if code != 0 || !strings.Contains(cdJSON, `"ok": true`) {
-		t.Fatalf("check-delivery clean failed: code=%d out=%s err=%s", code, cdJSON, errOut)
-	}
-	code, cdHuman, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--skip-sweep-verify", "--home", home)
-	if code != 0 || !strings.Contains(cdHuman, "delivery") {
-		t.Errorf("unexpected check-delivery human: code=%d out=%q", code, cdHuman)
-	}
-	code, _, noPreErr := runCLI(t, nil, "check-delivery", repo, "--no-prescreens")
-	if code != 2 || !strings.Contains(noPreErr, "unknown flag: --no-prescreens") {
-		t.Errorf("check-delivery --no-prescreens expected exit 2 unknown flag, got code=%d stderr=%q", code, noPreErr)
-	}
-
-	// 5. cleanup dry-run and real removal + scratch dir + symlink skipped
-	writeFixtureFile(t, repo, ".pytest_cache/README.md", "cache\n")
-	scratch := makeTempDirResolved(t)
-	writeFixtureFile(t, scratch, "pytest-of-test/tmp.txt", "temp\n")
-	if runtime.GOOS != "windows" {
-		targetDir := makeTempDirResolved(t)
-		if err := os.Symlink(targetDir, filepath.Join(repo, ".ruff_cache")); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	code, clDryJSON, errOut := runCLI(t, nil, "cleanup", repo, "--scratch", scratch, "--dry-run", "--home", home, "--json")
-	if code != 0 || !strings.Contains(clDryJSON, `"dry_run": true`) {
-		t.Fatalf("cleanup --dry-run --json failed: code=%d out=%s err=%s", code, clDryJSON, errOut)
-	}
-	code, clHuman, errOut := runCLI(t, nil, "cleanup", repo, "--scratch", scratch, "--home", home)
-	if code != 0 || !strings.Contains(clHuman, "summary") {
-		t.Fatalf("cleanup human failed: code=%d out=%q err=%q", code, clHuman, errOut)
-	}
-	if _, err := os.Stat(filepath.Join(repo, ".pytest_cache")); !os.IsNotExist(err) {
-		t.Errorf("expected .pytest_cache removed, err=%v", err)
-	}
-	if _, err := os.Stat(filepath.Join(scratch, "pytest-of-test")); !os.IsNotExist(err) {
-		t.Errorf("expected scratch pytest-of-test removed, err=%v", err)
-	}
-	// Clean second run reports no matching ephemeral artifacts.
-	code, clEmpty, _ := runCLI(t, nil, "cleanup", repo, "--home", home)
-	if code != 0 || !strings.Contains(clEmpty, "no matching ephemeral artifacts found") {
-		t.Errorf("unexpected clean cleanup human: code=%d out=%q", code, clEmpty)
 	}
 }
 
@@ -1544,7 +1583,7 @@ func TestSweepStampAndVerifyCLI(t *testing.T) {
 		t.Fatalf("sweep-verify pre-stamp expected exit 1 missing refactoring, got code=%d out=%s", code, svPreOut)
 	}
 
-	// 3. Stamp code-review + triage (omitting refactoring) -> sweep-verify and check-delivery both FAIL naming refactoring.
+	// 3. Stamp code-review + triage (omitting refactoring) -> sweep-verify FAILS naming refactoring.
 	code, st1Out, st1Err := runCLI(t, nil,
 		"sweep-stamp", "--repo", repo, "--home", home,
 		"--pass", "code-review", "--agent-id", "rev-cli-1", "--loaded-skill", "code-reviewer", "--findings", "0", "--json",
@@ -1564,12 +1603,8 @@ func TestSweepStampAndVerifyCLI(t *testing.T) {
 	if code != 1 || !strings.Contains(svMissRefOut, `"missing_passes": [`) || !strings.Contains(svMissRefOut, `"refactoring"`) {
 		t.Fatalf("sweep-verify missing refactoring expected exit 1, got code=%d out=%s", code, svMissRefOut)
 	}
-	code, cdMissRefOut, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
-	if code != 1 || !strings.Contains(cdMissRefOut, `"sweep_receipt"`) || !strings.Contains(cdMissRefOut, "refactoring") {
-		t.Fatalf("check-delivery missing refactoring expected exit 1 naming refactoring, got code=%d out=%s", code, cdMissRefOut)
-	}
 
-	// 4. Stamp refactoring cleanly -> sweep-verify (JSON + human) and check-delivery both PASS!
+	// 4. Stamp refactoring cleanly -> sweep-verify (JSON + human) PASSES!
 	code, st3Out, st3Err := runCLI(t, nil,
 		"sweep-stamp", "--repo", repo, "--home", home,
 		"--pass", "refactoring", "--agent-id", "ref-cli-1", "--loaded-skill", "refactoring-specialist", "--findings", "0", "--json",
@@ -1585,24 +1620,8 @@ func TestSweepStampAndVerifyCLI(t *testing.T) {
 	if code != 0 || !strings.Contains(svPassHuman, "PASS") {
 		t.Fatalf("sweep-verify PASS human failed: code=%d out=%s", code, svPassHuman)
 	}
-	code, compStampOut, compStampErr := runCLI(t, nil,
-		"findings", "complete", repo,
-		"--summary", "All sweep passes clean",
-		"--home", home,
-		"--json",
-	)
-	if code != 0 {
-		t.Fatalf("findings complete before check-delivery failed: code=%d out=%s err=%s", code, compStampOut, compStampErr)
-	}
-	runGitFixture(t, repo, "add", "docs/findings.md")
-	runGitFixture(t, repo, "commit", "-m", "stamp findings completion")
 
-	code, cdPassOut, cdPassErr := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
-	if code != 0 || !strings.Contains(cdPassOut, `"ok": true`) {
-		t.Fatalf("check-delivery after stamping all passes failed: code=%d out=%s err=%s", code, cdPassOut, cdPassErr)
-	}
-
-	// 5. Exempt-only docs/findings.md commit -> sweep-verify and check-delivery STILL PASS!
+	// 5. Exempt-only docs/findings.md commit -> sweep-verify STILL PASSES!
 	code, compExemptOut, compExemptErr := runCLI(t, nil,
 		"findings", "complete", repo,
 		"--summary", "All passes clean (exempt ledger update)",
@@ -1618,22 +1637,14 @@ func TestSweepStampAndVerifyCLI(t *testing.T) {
 	if code != 0 || !strings.Contains(svExemptOut, `"ok": true`) {
 		t.Fatalf("sweep-verify after exempt commit expected PASS, got code=%d out=%s", code, svExemptOut)
 	}
-	code, cdExemptOut, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
-	if code != 0 || !strings.Contains(cdExemptOut, `"ok": true`) {
-		t.Fatalf("check-delivery after exempt commit expected PASS, got code=%d out=%s", code, cdExemptOut)
-	}
 
-	// 6. 1-line post-sweep non-exempt code edit -> sweep-verify and check-delivery FAIL immediately!
+	// 6. 1-line post-sweep non-exempt code edit -> sweep-verify FAILS immediately!
 	writeFixtureFile(t, repo, "src/app.py", "def add(a: int, b: int) -> int:\n    return a + b + 1\n")
 	runGitFixture(t, repo, "add", "src/app.py")
 	runGitFixture(t, repo, "commit", "-m", "1-line post-sweep code edit")
 	code, svStaleOut, _ := runCLI(t, nil, "sweep-verify", "--repo", repo, "--home", home, "--json")
 	if code != 1 || !strings.Contains(svStaleOut, "no sweep receipt found") {
 		t.Fatalf("sweep-verify after 1-line edit expected FAIL, got code=%d out=%s", code, svStaleOut)
-	}
-	code, cdStaleOut, _ := runCLI(t, nil, "check-delivery", repo, "--skip-ci", "--home", home, "--json")
-	if code != 1 || !strings.Contains(cdStaleOut, `"sweep_receipt"`) || !strings.Contains(cdStaleOut, "no sweep receipt found") {
-		t.Fatalf("check-delivery after 1-line edit expected FAIL, got code=%d out=%s", code, cdStaleOut)
 	}
 
 	// 7. Usage and operational error exit codes.

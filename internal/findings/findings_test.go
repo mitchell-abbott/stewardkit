@@ -3813,4 +3813,1069 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("RequireClearedActiveAndPostMergeRollover", func(t *testing.T) {
+		// 0. Zero-value and nil HygieneReport marshal non-nil UnclearedActiveIDs and redact secrets.
+		rawZero, err := json.Marshal(HygieneReport{})
+		if err != nil {
+			t.Fatalf("json.Marshal(HygieneReport{}): %v", err)
+		}
+		if !strings.Contains(string(rawZero), `"uncleared_active_ids":[]`) || strings.Contains(string(rawZero), `"uncleared_active_ids":null`) {
+			t.Fatalf("HygieneReport{} must serialize non-nil uncleared_active_ids: %s", string(rawZero))
+		}
+		var nilRep *HygieneReport
+		nilCopy := nilRep.RedactedCopy()
+		if nilCopy.UnclearedActiveIDs == nil || nilCopy.DeletedDroppedIDs == nil {
+			t.Fatalf("(*HygieneReport)(nil).RedactedCopy() returned nil slices: %+v", nilCopy)
+		}
+		tok := "ghp_" + strings.Repeat("A1b2C3d4", 4) + "WXYZ"
+		secRep := HygieneReport{
+			UnclearedActiveCount: 1,
+			UnclearedActiveIDs:   []string{"F-" + tok + "<tag>"},
+		}
+		rawSec, err := secRep.MarshalJSON()
+		if err != nil {
+			t.Fatalf("secRep.MarshalJSON(): %v", err)
+		}
+		if strings.Contains(string(rawSec), tok) || strings.Contains(string(rawSec), `\u003c`) {
+			t.Fatalf("HygieneReport.MarshalJSON leaked secret or HTML-escaped: %s", string(rawSec))
+		}
+
+		// 1. single_file: completed branch with Fixed row fails even when RequireClearedActive=false;
+		//    RequireClearedActive=true fails on Fixed and Open Follow-Up rows; Dropped-only passes;
+		//    post-ClearActive passes both on branch and post-merge rollover on release/next.
+		sfRepo := newFindingsTestRepo(t, ctx, tmp, "hygiene_single_file_clear", installer.InitOptions{
+			Profile:       strPtr("strict"),
+			DefaultBranch: strPtr("release/next"),
+			ScaffoldDocs:  true,
+		})
+		initGitRepo(t, sfRepo, "release/next")
+		runGitCmdForFindingsTest(t, sfRepo, "checkout", "-b", "feat/hardening")
+
+		sfPath := filepath.Join(sfRepo, "docs", "findings.md")
+		writeSingleFile := func(doc string) {
+			t.Helper()
+			if err := os.WriteFile(sfPath, []byte(doc), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// 1a. Completed branch with uncleared Fixed row -> FAIL even with RequireClearedActive=false.
+		writeSingleFile("# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n" +
+			"| Branch | Started | Status | Next Gate |\n" +
+			"| --- | --- | --- | --- |\n" +
+			"| `feat/hardening` | — | Completed | Done |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n" +
+			"| ID | Triage | Bar | Status | Summary |\n" +
+			"| --- | --- | --- | --- | --- |\n" +
+			"| `F-FIX-1` | Keep | Bug | Fixed | Fixed bug |\n" +
+			"| `F-DROP-1` | Dropped | — | Dropped | Intentional design choice |\n\n" +
+			"## Completed Branches\n\n" +
+			"| Branch | Started | Completed | Merge Commit | Summary |\n" +
+			"| --- | --- | --- | --- | --- |\n" +
+			"| `feat/hardening` | — | Dec 22, 2026 | — | Completed |\n")
+
+		repCompFixed, err := CheckFindingsHygiene(ctx, sfRepo, HygieneOptions{
+			BaseRef:              "release/next",
+			RequireClearedActive: false,
+			HomeDir:              home,
+		})
+		if err != nil {
+			t.Fatalf("CheckFindingsHygiene(completed+fixed): %v", err)
+		}
+		if repCompFixed.OK || repCompFixed.Check.Status != checks.StatusFail ||
+			repCompFixed.UnclearedActiveCount != 1 || !reflect.DeepEqual(repCompFixed.UnclearedActiveIDs, []string{"F-FIX-1"}) ||
+			!strings.Contains(repCompFixed.Check.Detail, "1 uncleared active finding row(s) in completed single-file ledger (open=0, closed=1, followup=0)") {
+			t.Fatalf("expected FAIL for completed branch with uncleared Fixed row, got rep=%+v list=%+v", repCompFixed, repCompFixed.List)
+		}
+
+		// 1b. In-progress branch with Fixed + Open Follow-Up rows:
+		//     - RequireClearedActive=false -> PASS (still in progress)
+		//     - RequireClearedActive=true + RequireZeroOpen=true -> FAIL listing closed=1, followup=1
+		//     - RequireClearedActive=true + RequireZeroOpen=false -> FAIL listing open=0, closed=1, followup=1
+		writeSingleFile("# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n" +
+			"| Branch | Started | Status | Next Gate |\n" +
+			"| --- | --- | --- | --- |\n" +
+			"| `feat/hardening` | — | In progress | Sweep |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n" +
+			"| ID | Triage | Bar | Status | Summary |\n" +
+			"| --- | --- | --- | --- | --- |\n" +
+			"| `F-FIX-1` | Keep | Bug | Fixed | Fixed bug |\n" +
+			"| `F-FU-1` | Keep | Bug | Open Follow-Up | Follow up later |\n" +
+			"| `F-DROP-1` | Dropped | — | Dropped | Intentional design choice |\n")
+
+		repInProg, err := CheckFindingsHygiene(ctx, sfRepo, HygieneOptions{
+			BaseRef:              "release/next",
+			RequireClearedActive: false,
+			HomeDir:              home,
+		})
+		if err != nil || !repInProg.OK || repInProg.UnclearedActiveCount != 2 {
+			t.Fatalf("expected in-progress single_file without RequireClearedActive to PASS with UnclearedActiveCount=2, got err=%v rep=%+v", err, repInProg)
+		}
+
+		repReqClearZeroOpen, err := CheckFindingsHygiene(ctx, sfRepo, HygieneOptions{
+			BaseRef:              "release/next",
+			RequireZeroOpen:      true,
+			RequireClearedActive: true,
+			HomeDir:              home,
+		})
+		if err != nil || repReqClearZeroOpen.OK ||
+			!strings.Contains(repReqClearZeroOpen.Check.Detail, "2 uncleared active finding row(s) in single-file ledger (closed=1, followup=1)") {
+			t.Fatalf("expected FAIL for RequireClearedActive+RequireZeroOpen, got err=%v rep=%+v", err, repReqClearZeroOpen)
+		}
+
+		repReqClearNoZeroOpen, err := CheckFindingsHygiene(ctx, sfRepo, HygieneOptions{
+			BaseRef:              "release/next",
+			RequireZeroOpen:      false,
+			RequireClearedActive: true,
+			HomeDir:              home,
+		})
+		if err != nil || repReqClearNoZeroOpen.OK ||
+			!strings.Contains(repReqClearNoZeroOpen.Check.Detail, "2 uncleared active finding row(s) in completed single-file ledger (open=0, closed=1, followup=1)") {
+			t.Fatalf("expected FAIL for RequireClearedActive without RequireZeroOpen, got err=%v rep=%+v", err, repReqClearNoZeroOpen)
+		}
+
+		// 1c. Dropped-only + ClearActive: true passes on branch AND post-merge rollover on release/next.
+		if _, err := CompleteBranch(ctx, sfRepo, CompleteOptions{
+			Summary:     "Completed feat/hardening cleanly",
+			ClearActive: true,
+			HomeDir:     home,
+			Now:         &now,
+		}); err != nil {
+			t.Fatalf("CompleteBranch(ClearActive:true): %v", err)
+		}
+		repBranchClean, err := CheckFindingsHygiene(ctx, sfRepo, HygieneOptions{
+			BaseRef:              "release/next",
+			RequireZeroOpen:      true,
+			RequireCompleted:     true,
+			RequireClearedActive: true,
+			HomeDir:              home,
+		})
+		if err != nil || !repBranchClean.OK || repBranchClean.UnclearedActiveCount != 0 || len(repBranchClean.UnclearedActiveIDs) != 0 || repBranchClean.List.DroppedCount != 1 {
+			t.Fatalf("expected PASS after ClearActive=true preserving Dropped row, got err=%v rep=%+v", err, repBranchClean)
+		}
+
+		// Commit completed cleared ledger, merge to release/next, start a fresh branch -> zero mixed-branch errors!
+		runGitCmdForFindingsTest(t, sfRepo, "add", "docs/findings.md")
+		runGitCmdForFindingsTest(t, sfRepo, "commit", "-m", "complete feat/hardening")
+		runGitCmdForFindingsTest(t, sfRepo, "checkout", "release/next")
+		runGitCmdForFindingsTest(t, sfRepo, "merge", "--no-ff", "feat/hardening", "-m", "merge feat/hardening")
+		repRolloverBase, err := CheckFindingsHygiene(ctx, sfRepo, HygieneOptions{
+			BaseRef: "release/next",
+			HomeDir: home,
+		})
+		if err != nil || !repRolloverBase.OK || repRolloverBase.UnclearedActiveCount != 0 {
+			t.Fatalf("expected post-merge release/next rollover PASS, got err=%v rep=%+v", err, repRolloverBase)
+		}
+		runGitCmdForFindingsTest(t, sfRepo, "checkout", "-b", "feat/next-pr")
+		repNextBranch, err := CheckFindingsHygiene(ctx, sfRepo, HygieneOptions{
+			BaseRef: "release/next",
+			HomeDir: home,
+		})
+		if err != nil || !repNextBranch.OK || len(repNextBranch.List.MixedActiveBranches) != 0 {
+			t.Fatalf("expected next branch after ClearActive merge to have zero mixed-branch failures, got err=%v rep=%+v", err, repNextBranch)
+		}
+
+		// 2. per_branch_dir: passes with Fixed / Open Follow-Up rows even when RequireClearedActive=true.
+		pbRepo := newFindingsTestRepo(t, ctx, tmp, "hygiene_per_branch_dir", installer.InitOptions{
+			Profile:      strPtr("strict"),
+			DocsFindings: strPtr("docs/findings"),
+			ScaffoldDocs: true,
+		})
+		initGitRepo(t, pbRepo, "main")
+		runGitCmdForFindingsTest(t, pbRepo, "checkout", "-b", "feat/pb-keep")
+		pbFile := filepath.Join(pbRepo, "docs", "findings", "feat-pb-keep.md")
+		pbDoc := "# Sweep Log: `feat/pb-keep`\n\n" +
+			"| Branch | Status | Notes |\n" +
+			"| --- | --- | --- |\n" +
+			"| `feat/pb-keep` | Completed | Done |\n\n" +
+			"## Kept Findings\n\n" +
+			"| ID | Status | Summary |\n" +
+			"| --- | --- | --- |\n" +
+			"| `PB-1` | Fixed | Fixed in branch |\n" +
+			"| `PB-2` | Open Follow-Up | Follow up |\n" +
+			"| `PB-3` | Dropped | Out of bar nit |\n"
+		if err := os.WriteFile(pbFile, []byte(pbDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repPB, err := CheckFindingsHygiene(ctx, pbRepo, HygieneOptions{
+			BaseRef:              "main",
+			RequireZeroOpen:      true,
+			RequireCompleted:     true,
+			RequireClearedActive: true,
+			HomeDir:              home,
+		})
+		if err != nil || !repPB.OK || repPB.UnclearedActiveCount != 0 || len(repPB.UnclearedActiveIDs) != 0 {
+			t.Fatalf("per_branch_dir should PASS with Fixed/Follow-Up rows even under RequireClearedActive=true, got err=%v rep=%+v", err, repPB)
+		}
+
+		// 3. Global external mode: fails when uncleared active rows exist, passes after ClearActive=true.
+		extHome := filepath.Join(tmp, "hygiene_ext_clear_home")
+		if err := os.MkdirAll(extHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: extHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ucOpts := config.DefaultUserConfigInitOptions()
+		ucOpts.StateMode = "external"
+		ucOpts.Force = true
+		if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+			t.Fatal(err)
+		}
+		extRepo := filepath.Join(tmp, "hygiene_ext_clear_repo")
+		if err := os.MkdirAll(extRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		initGitRepo(t, extRepo, "feat/ext-branch")
+		if _, err := RecordFinding(ctx, extRepo, RecordOptions{
+			FindingID: "EXT-1",
+			Status:    "Fixed",
+			Summary:   "Fixed external finding",
+			HomeDir:   extHome,
+			Now:       &now,
+		}); err != nil {
+			t.Fatalf("RecordFinding external: %v", err)
+		}
+		repExtFail, err := CheckFindingsHygiene(ctx, extRepo, HygieneOptions{
+			RequireZeroOpen:      true,
+			RequireClearedActive: true,
+			HomeDir:              extHome,
+		})
+		if err != nil || repExtFail.OK || repExtFail.UnclearedActiveCount != 1 {
+			t.Fatalf("expected Global external uncleared active row FAIL, got err=%v rep=%+v", err, repExtFail)
+		}
+		if _, err := CompleteBranch(ctx, extRepo, CompleteOptions{
+			Summary:     "Completed external branch",
+			ClearActive: true,
+			HomeDir:     extHome,
+			Now:         &now,
+		}); err != nil {
+			t.Fatalf("CompleteBranch external: %v", err)
+		}
+		repExtPass, err := CheckFindingsHygiene(ctx, extRepo, HygieneOptions{
+			RequireZeroOpen:      true,
+			RequireCompleted:     true,
+			RequireClearedActive: true,
+			HomeDir:              extHome,
+		})
+		if err != nil || !repExtPass.OK || repExtPass.UnclearedActiveCount != 0 {
+			t.Fatalf("expected Global external PASS after ClearActive=true, got err=%v rep=%+v", err, repExtPass)
+		}
+
+		// 4. light, disabled (docs.findings = ""), Global chat, and excluded skip cleanly with non-nil UnclearedActiveIDs.
+		lightRepo := newFindingsTestRepo(t, ctx, tmp, "hygiene_clear_light", installer.InitOptions{
+			Profile: strPtr("light"),
+		})
+		disRepo := newFindingsTestRepo(t, ctx, tmp, "hygiene_clear_disabled", installer.InitOptions{
+			Profile:      strPtr("standard"),
+			DocsFindings: strPtr(""),
+		})
+		chatRepo := filepath.Join(tmp, "hygiene_clear_chat")
+		if err := os.MkdirAll(chatRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		exclHome := filepath.Join(tmp, "hygiene_clear_excl_home")
+		if err := os.MkdirAll(exclHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		exclUCPath, _ := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+		exclOpts := config.DefaultUserConfigInitOptions()
+		exclOpts.ExcludePaths = []string{chatRepo}
+		exclOpts.Force = true
+		if _, err := config.WriteUserConfig(exclUCPath, exclOpts); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name string
+			repo string
+			home string
+		}{
+			{"light", lightRepo, home},
+			{"disabled", disRepo, home},
+			{"global_chat", chatRepo, home},
+			{"excluded", chatRepo, exclHome},
+		} {
+			r, err := CheckFindingsHygiene(ctx, tc.repo, HygieneOptions{
+				RequireZeroOpen:      true,
+				RequireCompleted:     true,
+				RequireClearedActive: true,
+				HomeDir:              tc.home,
+			})
+			if err != nil || !r.OK || r.UnclearedActiveIDs == nil || len(r.UnclearedActiveIDs) != 0 {
+				t.Errorf("%s: expected clean skip with non-nil empty UnclearedActiveIDs, got err=%v rep=%+v", tc.name, err, r)
+			}
+		}
+	})
+
+	t.Run("DetachedHeadRequireCompletedFailClosed", func(t *testing.T) {
+		repo := newFindingsTestRepo(t, ctx, tmp, "hygiene_detached_head", installer.InitOptions{
+			Profile:      strPtr("strict"),
+			ScaffoldDocs: true,
+		})
+		initGitRepo(t, repo, "main")
+		runGitCmdForFindingsTest(t, repo, "checkout", "-b", "feat/detach")
+		findingsPath := filepath.Join(repo, "docs", "findings.md")
+		doc := "# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/detach` | Completed |\n\n" +
+			"## Completed Branches\n\n| Branch | Completed | Summary |\n| --- | --- |\n| `feat/detach` | Dec 22, 2026 | Done |\n"
+		if err := os.WriteFile(findingsPath, []byte(doc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmdForFindingsTest(t, repo, "add", "docs/findings.md")
+		runGitCmdForFindingsTest(t, repo, "commit", "-m", "commit completed ledger")
+		headRes, err := gitutil.RunGit(ctx, repo, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatalf("rev-parse HEAD: %v", err)
+		}
+		headSHA := strings.TrimSpace(headRes.Stdout)
+		runGitCmdForFindingsTest(t, repo, "checkout", "--detach", headSHA)
+
+		repDetached, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:          "main",
+			RequireCompleted: true,
+			HomeDir:          home,
+		})
+		if err != nil {
+			t.Fatalf("CheckFindingsHygiene(detached HEAD): %v", err)
+		}
+		if repDetached.OK || !repDetached.MissingCompletionStamp || repDetached.Check.Status != checks.StatusFail ||
+			!strings.Contains(repDetached.Check.Detail, "detached HEAD") {
+			t.Fatalf("expected detached HEAD under RequireCompleted to fail closed, got %+v", repDetached)
+		}
+
+		// Explicit Branch: "HEAD" also fails closed even when attached to a named branch.
+		runGitCmdForFindingsTest(t, repo, "checkout", "feat/detach")
+		repHeadLit, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:          "main",
+			Branch:           "HEAD",
+			RequireCompleted: true,
+			HomeDir:          home,
+		})
+		if err != nil {
+			t.Fatalf("CheckFindingsHygiene(Branch=HEAD): %v", err)
+		}
+		if repHeadLit.OK || !repHeadLit.MissingCompletionStamp || repHeadLit.Check.Status != checks.StatusFail ||
+			!strings.Contains(repHeadLit.Check.Detail, "detached HEAD") {
+			t.Fatalf("expected explicit Branch=HEAD under RequireCompleted to fail closed, got %+v", repHeadLit)
+		}
+	})
+
+	t.Run("CommitRefInspectionArchivesSymlinksAndPerBranch", func(t *testing.T) {
+		repo := newFindingsTestRepo(t, ctx, tmp, "hygiene_commit_ref", installer.InitOptions{
+			Profile:      strPtr("strict"),
+			ScaffoldDocs: true,
+		})
+		initGitRepo(t, repo, "main")
+		findingsPath := filepath.Join(repo, "docs", "findings.md")
+		baseDoc := "# Findings & Sweep Log\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n" +
+			"| `D-BASE-1` | Dropped | — | Dropped | Retained base drop |\n"
+		if err := os.WriteFile(findingsPath, []byte(baseDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmdForFindingsTest(t, repo, "add", ".")
+		runGitCmdForFindingsTest(t, repo, "commit", "-m", "base dropped")
+
+		// Reject conflicting StagedOnly + CommitRef and invalid CommitRef syntax.
+		if _, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			StagedOnly: true,
+			CommitRef:  "HEAD",
+			HomeDir:    home,
+		}); err == nil {
+			t.Fatal("expected StagedOnly + CommitRef to fail closed")
+		}
+		if _, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			CommitRef: "HEAD:evil",
+			HomeDir:   home,
+		}); err == nil {
+			t.Fatal("expected CommitRef containing ':' to fail closed")
+		}
+
+		// Commit an Open, uncompleted findings.md on feat/commit-check, then overwrite working tree with a clean completed ledger.
+		runGitCmdForFindingsTest(t, repo, "checkout", "-b", "feat/commit-check")
+		dirtyCommitted := "# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/commit-check` | In progress |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n" +
+			"| `R1-1` | Keep | Bug | Open | Unresolved committed bug |\n" +
+			"| `D-BASE-1` | Dropped | — | Dropped | Retained base drop |\n"
+		if err := os.WriteFile(findingsPath, []byte(dirtyCommitted), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmdForFindingsTest(t, repo, "add", "docs/findings.md")
+		runGitCmdForFindingsTest(t, repo, "commit", "-m", "commit open findings")
+		openRes, err := gitutil.RunGit(ctx, repo, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatalf("rev-parse HEAD: %v", err)
+		}
+		openSHA := strings.TrimSpace(openRes.Stdout)
+
+		cleanCompleted := "# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/commit-check` | Completed |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n" +
+			"| `D-BASE-1` | Dropped | — | Dropped | Retained base drop |\n\n" +
+			"## Completed Branches\n\n| Branch | Completed | Summary |\n| --- | --- | --- |\n| `feat/commit-check` | Dec 22, 2026 | Clean |\n"
+		if err := os.WriteFile(findingsPath, []byte(cleanCompleted), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// CommitRef must inspect openSHA and ignore clean working-tree docs/findings.md.
+		repOpen, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:              "main",
+			CommitRef:            openSHA,
+			Branch:               "feat/commit-check",
+			RequireZeroOpen:      true,
+			RequireCompleted:     true,
+			RequireClearedActive: true,
+			HomeDir:              home,
+		})
+		if err != nil {
+			t.Fatalf("CheckFindingsHygiene(CommitRef=openSHA): %v", err)
+		}
+		if repOpen.OK || !strings.Contains(repOpen.Check.Detail, "1 open finding(s)") || !repOpen.MissingCompletionStamp {
+			t.Fatalf("expected CommitRef to see committed open/uncompleted ledger, got %+v", repOpen)
+		}
+
+		// Committed archive retention: remove D-BASE-1 from active ledger in a commit.
+		// Uncommitted working-tree archive must NOT satisfy CommitRef, whereas committed archive MUST.
+		noDropDoc := "# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/commit-check` | Completed |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n" +
+			"| — | — | — | — | None |\n\n" +
+			"## Completed Branches\n\n| Branch | Completed | Summary |\n| --- | --- | --- |\n| `feat/commit-check` | Dec 22, 2026 | Clean |\n"
+		if err := os.WriteFile(findingsPath, []byte(noDropDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmdForFindingsTest(t, repo, "add", "docs/findings.md")
+		runGitCmdForFindingsTest(t, repo, "commit", "-m", "drop removed without committed archive")
+		missingArchRes, err := gitutil.RunGit(ctx, repo, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatalf("rev-parse HEAD: %v", err)
+		}
+		missingArchSHA := strings.TrimSpace(missingArchRes.Stdout)
+
+		archiveFile := filepath.Join(repo, "docs", "findings", "archive", "2026-12.md")
+		if err := os.MkdirAll(filepath.Dir(archiveFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(archiveFile, []byte("## Dropped Findings\n\n| ID | Status | Reason |\n| --- | --- | --- |\n| `D-BASE-1` | Dropped | Archived |\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		repMissingArch, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:   "main",
+			CommitRef: missingArchSHA,
+			Branch:    "feat/commit-check",
+			HomeDir:   home,
+		})
+		if err != nil {
+			t.Fatalf("CheckFindingsHygiene(missingArchSHA): %v", err)
+		}
+		if repMissingArch.OK || !reflect.DeepEqual(repMissingArch.DeletedDroppedIDs, []string{"D-BASE-1"}) {
+			t.Fatalf("uncommitted working-tree archive must not satisfy CommitRef, got %+v", repMissingArch)
+		}
+
+		runGitCmdForFindingsTest(t, repo, "add", "docs/findings/archive/2026-12.md")
+		runGitCmdForFindingsTest(t, repo, "commit", "-m", "commit archive")
+		withArchRes, err := gitutil.RunGit(ctx, repo, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatalf("rev-parse HEAD: %v", err)
+		}
+		withArchSHA := strings.TrimSpace(withArchRes.Stdout)
+		// Delete working-tree archive to prove CommitRef reads committed archive tree, not disk.
+		if err := os.Remove(archiveFile); err != nil {
+			t.Fatal(err)
+		}
+		repWithArch, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:              "main",
+			CommitRef:            withArchSHA,
+			Branch:               "feat/commit-check",
+			RequireZeroOpen:      true,
+			RequireCompleted:     true,
+			RequireClearedActive: true,
+			HomeDir:              home,
+		})
+		if err != nil || !repWithArch.OK || len(repWithArch.DeletedDroppedIDs) != 0 {
+			t.Fatalf("committed archive should satisfy CommitRef even after working-tree removal, got err=%v rep=%+v", err, repWithArch)
+		}
+
+		// Committed 120000 symlink at docs/findings.md fails closed with fsutil.ErrSymlinkOrJunction.
+		runGitCmdForFindingsTest(t, repo, "checkout", "-b", "feat/symlink-commit", "main")
+		symTargetFile := filepath.Join(tmp, "sym_target.txt")
+		if err := os.WriteFile(symTargetFile, []byte("/etc/passwd"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		symBlobRes, err := gitutil.RunGit(ctx, repo, "hash-object", "-w", symTargetFile)
+		if err != nil {
+			t.Fatalf("hash-object symlink target: %v", err)
+		}
+		symBlobOID := strings.TrimSpace(symBlobRes.Stdout)
+		runGitCmdForFindingsTest(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+symBlobOID+",docs/findings.md")
+		runGitCmdForFindingsTest(t, repo, "commit", "-m", "commit symlink findings")
+		symRes, err := gitutil.RunGit(ctx, repo, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatalf("rev-parse HEAD: %v", err)
+		}
+		symSHA := strings.TrimSpace(symRes.Stdout)
+		if _, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:   "main",
+			CommitRef: symSHA,
+			Branch:    "feat/symlink-commit",
+			HomeDir:   home,
+		}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("expected fsutil.ErrSymlinkOrJunction for committed 120000 symlink, got: %v", err)
+		}
+
+		// Per-branch directory mode in CommitRef (ignoring working-tree edits).
+		pbRepo := newFindingsTestRepo(t, ctx, tmp, "hygiene_commit_ref_pb", installer.InitOptions{
+			Profile:      strPtr("strict"),
+			DocsFindings: strPtr("docs/findings"),
+			ScaffoldDocs: true,
+		})
+		initGitRepo(t, pbRepo, "main")
+		runGitCmdForFindingsTest(t, pbRepo, "checkout", "-b", "feat/pb-commit")
+		pbFile := filepath.Join(pbRepo, "docs", "findings", "feat-pb-commit.md")
+		pbCompleted := "# Sweep Log: `feat/pb-commit`\n\n| Branch | Status |\n| --- | --- |\n| `feat/pb-commit` | Completed |\n\n" +
+			"## Kept Findings\n\n| ID | Status | Summary |\n| --- | --- |\n| `PB-1` | Fixed | Fixed in commit |\n"
+		if err := os.WriteFile(pbFile, []byte(pbCompleted), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmdForFindingsTest(t, pbRepo, "add", ".")
+		runGitCmdForFindingsTest(t, pbRepo, "commit", "-m", "commit completed per-branch ledger")
+		pbCommitRes, err := gitutil.RunGit(ctx, pbRepo, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatalf("rev-parse HEAD: %v", err)
+		}
+		pbCommitSHA := strings.TrimSpace(pbCommitRes.Stdout)
+		// Corrupt working tree with an Open row to prove CommitRef reads committed tree.
+		if err := os.WriteFile(pbFile, []byte("# Sweep Log\n\n| ID | Status | Summary |\n| --- | --- | --- |\n| `PB-OPEN` | Open | Working tree noise |\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repPBCommit, err := CheckFindingsHygiene(ctx, pbRepo, HygieneOptions{
+			BaseRef:              "main",
+			CommitRef:            pbCommitSHA,
+			Branch:               "feat/pb-commit",
+			RequireZeroOpen:      true,
+			RequireCompleted:     true,
+			RequireClearedActive: true,
+			HomeDir:              home,
+		})
+		if err != nil || !repPBCommit.OK || repPBCommit.List == nil || repPBCommit.List.StorageMode != "per_branch_dir" {
+			t.Fatalf("expected CommitRef per_branch_dir PASS ignoring working-tree edits, got err=%v rep=%+v", err, repPBCommit)
+		}
+	})
+
+	t.Run("InjectedEnvAndPlatformGlobalExternal", func(t *testing.T) {
+		extRepo := filepath.Join(tmp, "hygiene_injected_env_repo")
+		if err := os.MkdirAll(extRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		initGitRepo(t, extRepo, "feat/env-ext")
+
+		envHome := filepath.Join(tmp, "hygiene_injected_home")
+		xdgCfg := filepath.Join(tmp, "hygiene_xdg_config")
+		xdgState := filepath.Join(tmp, "hygiene_xdg_state")
+		for _, d := range []string{envHome, xdgCfg, xdgState} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		injEnv := map[string]string{
+			"HOME":            envHome,
+			"XDG_CONFIG_HOME": xdgCfg,
+			"XDG_STATE_HOME":  xdgState,
+		}
+		resolveOpts := config.ResolveOptions{HomeDir: envHome, Env: injEnv, Platform: "linux"}
+		ucPath, err := config.UserConfigPath(resolveOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ucOpts := config.DefaultUserConfigInitOptions()
+		ucOpts.StateMode = "external"
+		ucOpts.Force = true
+		if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+			t.Fatal(err)
+		}
+		extDir, err := config.ExternalStateDir(extRepo, resolveOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(extDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		extLedger := filepath.Join(extDir, "findings.md")
+		if err := os.WriteFile(extLedger, []byte(
+			"# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n| ID | Status | Summary |\n| --- | --- | --- |\n| `ENV-1` | Open | Open in injected XDG_STATE_HOME |\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		resolvedXDGState, err := filepath.EvalSymlinks(xdgState)
+		if err != nil {
+			resolvedXDGState = xdgState
+		}
+
+		// ListFindings with injected Env/Platform must resolve ledger under xdgState.
+		listRes, err := ListFindings(ctx, extRepo, ListOptions{
+			HomeDir:  envHome,
+			Env:      injEnv,
+			Platform: "linux",
+		})
+		if err != nil || !listRes.Exists || listRes.OpenCount != 1 || !strings.HasPrefix(listRes.File, resolvedXDGState) {
+			t.Fatalf("ListFindings did not honor injected Env/Platform: err=%v res=%+v", err, listRes)
+		}
+
+		// CheckFindingsHygiene with injected Env/Platform must detect the open finding in xdgState.
+		hygRes, err := CheckFindingsHygiene(ctx, extRepo, HygieneOptions{
+			RequireZeroOpen: true,
+			HomeDir:         envHome,
+			Env:             injEnv,
+			Platform:        "linux",
+		})
+		if err != nil || hygRes.OK || hygRes.List == nil || !strings.HasPrefix(hygRes.List.File, resolvedXDGState) {
+			t.Fatalf("CheckFindingsHygiene did not honor injected Env/Platform: err=%v res=%+v", err, hygRes)
+		}
+	})
+
+	t.Run("SingleParseCompletionStampLFAndCRLF", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			eol  string
+		}{
+			{"LF", "\n"},
+			{"CRLF", "\r\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sfRepo := newFindingsTestRepo(t, ctx, tmp, "hygiene_eol_sf_"+tc.name, installer.InitOptions{
+					Profile:      strPtr("strict"),
+					ScaffoldDocs: true,
+				})
+				sfDoc := strings.Join([]string{
+					"# Findings & Sweep Log",
+					"",
+					"## Current Branch Overview",
+					"",
+					"| Branch | Status |",
+					"| --- | --- |",
+					"| `feat/eol` | Completed |",
+					"",
+					"## Active Branch Steps & Kept Findings",
+					"",
+					"| ID | Triage | Bar | Status | Summary |",
+					"| --- | --- | --- | --- | --- |",
+					"| `D-EOL-1` | Dropped | — | Dropped | Intentional |",
+					"",
+					"## Completed Branches",
+					"",
+					"| Branch | Completed | Summary |",
+					"| --- | --- | --- |",
+					"| `feat/eol` | Dec 22, 2026 | Done |",
+					"",
+				}, tc.eol)
+				if err := os.WriteFile(filepath.Join(sfRepo, "docs", "findings.md"), []byte(sfDoc), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				sfRep, err := CheckFindingsHygiene(ctx, sfRepo, HygieneOptions{
+					Branch:               "feat/eol",
+					RequireZeroOpen:      true,
+					RequireCompleted:     true,
+					RequireClearedActive: true,
+					HomeDir:              home,
+				})
+				if err != nil || !sfRep.OK || sfRep.MissingCompletionStamp {
+					t.Fatalf("single_file %s completion check failed: err=%v rep=%+v", tc.name, err, sfRep)
+				}
+
+				pbRepo := newFindingsTestRepo(t, ctx, tmp, "hygiene_eol_pb_"+tc.name, installer.InitOptions{
+					Profile:      strPtr("strict"),
+					DocsFindings: strPtr("docs/findings"),
+					ScaffoldDocs: true,
+				})
+				pbDoc := strings.Join([]string{
+					"# Sweep Log: `feat/eol`",
+					"",
+					"| Branch | Status |",
+					"| --- | --- |",
+					"| `feat/eol` | Completed |",
+					"",
+					"## Kept Findings",
+					"",
+					"| ID | Status | Summary |",
+					"| --- | --- | --- |",
+					"| `PB-EOL-1` | Fixed | Done |",
+					"",
+				}, tc.eol)
+				if err := os.WriteFile(filepath.Join(pbRepo, "docs", "findings", "feat-eol.md"), []byte(pbDoc), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				pbRep, err := CheckFindingsHygiene(ctx, pbRepo, HygieneOptions{
+					Branch:               "feat/eol",
+					RequireZeroOpen:      true,
+					RequireCompleted:     true,
+					RequireClearedActive: true,
+					HomeDir:              home,
+				})
+				if err != nil || !pbRep.OK || pbRep.MissingCompletionStamp {
+					t.Fatalf("per_branch_dir %s completion check failed: err=%v rep=%+v", tc.name, err, pbRep)
+				}
+			})
+		}
+	})
+
+	t.Run("R2_1_CommitTreeIgnorecaseStickySymlinkAndArchives", func(t *testing.T) {
+		t.Parallel()
+		icTmp := t.TempDir()
+		icHome := filepath.Join(icTmp, "home")
+		if err := os.MkdirAll(icHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		gitEnvOut := func(dir string, extraEnv []string, stdin string, args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0",
+				"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+			), extraEnv...)
+			if stdin != "" {
+				cmd.Stdin = strings.NewReader(stdin)
+			}
+			var stdout, stderr strings.Builder
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("git %v failed: %v\nstdout=%s\nstderr=%s", args, err, stdout.String(), stderr.String())
+			}
+			return strings.TrimSpace(stdout.String())
+		}
+		hashBlob := func(dir, content string) string {
+			t.Helper()
+			return gitEnvOut(dir, nil, content, "-c", "core.autocrlf=false", "hash-object", "--no-filters", "-w", "--stdin")
+		}
+		// commitSyntheticTree creates a commit directly in the object DB using an isolated
+		// GIT_INDEX_FILE with core.ignorecase=false so colliding/mixed-case tree entries
+		// work identically across Linux, macOS, and Windows.
+		commitSyntheticTree := func(dir, parentSHA, msg string, entries [][3]string) string {
+			t.Helper()
+			idxFile := filepath.Join(t.TempDir(), "synthetic.index")
+			env := []string{"GIT_INDEX_FILE=" + idxFile}
+			for _, ent := range entries {
+				gitEnvOut(dir, env, "", "-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo", ent[0]+","+ent[1]+","+ent[2])
+			}
+			treeOID := gitEnvOut(dir, env, "", "write-tree")
+			commitArgs := []string{"commit-tree", treeOID, "-m", msg}
+			if parentSHA != "" {
+				commitArgs = append(commitArgs, "-p", parentSHA)
+			}
+			return gitEnvOut(dir, nil, "", commitArgs...)
+		}
+
+		openDoc := "# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/ic` | In progress |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n" +
+			"| `IC-OPEN-1` | Keep | Bug | Open | Unresolved case-mismatched bug |\n" +
+			"| `D-IC-1` | Dropped | — | Dropped | Intentional baseline drop |\n"
+		cleanCompletedDoc := "# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/ic` | Completed |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n" +
+			"| `D-IC-1` | Dropped | — | Dropped | Intentional baseline drop |\n\n" +
+			"## Completed Branches\n\n| Branch | Completed | Summary |\n| --- | --- | --- |\n| `feat/ic` | Dec 22, 2026 | Clean |\n"
+		deletedDropDoc := "# Findings & Sweep Log\n\n" +
+			"## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/ic` | Completed |\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n" +
+			"| — | — | — | — | None |\n\n" +
+			"## Completed Branches\n\n| Branch | Completed | Summary |\n| --- | --- | --- |\n| `feat/ic` | Dec 22, 2026 | Clean |\n"
+		archiveWithDrop := "## Dropped Findings\n\n| ID | Status | Reason |\n| --- | --- | --- |\n| `D-IC-1` | Dropped | Archived drop |\n"
+		baseDroppedDoc := "# Findings & Sweep Log\n\n" +
+			"## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n" +
+			"| `D-IC-1` | Dropped | — | Dropped | Intentional baseline drop |\n"
+
+		repo := newFindingsTestRepo(t, ctx, icTmp, "r2_1_ignorecase", installer.InitOptions{
+			Profile:      strPtr("strict"),
+			ScaffoldDocs: false,
+		})
+		initGitRepo(t, repo, "main")
+		runGitCmdForFindingsTest(t, repo, "config", "core.ignorecase", "true")
+
+		tomlBytes, err := os.ReadFile(filepath.Join(repo, ".stewardkit.toml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tomlOID := hashBlob(repo, string(tomlBytes))
+		baseDropOID := hashBlob(repo, baseDroppedDoc)
+		openOID := hashBlob(repo, openDoc)
+		cleanOID := hashBlob(repo, cleanCompletedDoc)
+		delDropOID := hashBlob(repo, deletedDropDoc)
+		archOID := hashBlob(repo, archiveWithDrop)
+		symOID := hashBlob(repo, "/etc/passwd")
+
+		// Seed main with a case-mismatched base ledger at Docs/Findings.md containing D-IC-1.
+		mainParent := gitEnvOut(repo, nil, "", "rev-parse", "HEAD")
+		baseCommitSHA := commitSyntheticTree(repo, mainParent, "base case-mismatched dropped ledger", [][3]string{
+			{"100644", tomlOID, ".stewardkit.toml"},
+			{"100644", baseDropOID, "Docs/Findings.md"},
+		})
+		gitEnvOut(repo, nil, "", "update-ref", "refs/heads/main", baseCommitSHA)
+
+		// 1. Case-mismatched committed ledgers (Docs/findings.md and docs/Findings.md) fail hygiene on Open/uncompleted findings.
+		for _, ledgerPath := range []string{"Docs/findings.md", "docs/Findings.md"} {
+			sha := commitSyntheticTree(repo, baseCommitSHA, "open "+ledgerPath, [][3]string{
+				{"100644", tomlOID, ".stewardkit.toml"},
+				{"100644", openOID, ledgerPath},
+			})
+			rep, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+				BaseRef:              "main",
+				CommitRef:            sha,
+				Branch:               "feat/ic",
+				RequireZeroOpen:      true,
+				RequireCompleted:     true,
+				RequireClearedActive: true,
+				HomeDir:              icHome,
+			})
+			if err != nil {
+				t.Fatalf("CheckFindingsHygiene(%s): unexpected err=%v", ledgerPath, err)
+			}
+			if rep.OK || !strings.Contains(rep.Check.Detail, "1 open finding(s)") || !rep.MissingCompletionStamp {
+				t.Fatalf("expected FAIL with 1 open finding & missing completion stamp for %s, got %+v", ledgerPath, rep)
+			}
+		}
+
+		// 2. Case-mismatched base-commit ledger (Docs/Findings.md on main) catches deleted committed Dropped row D-IC-1.
+		delDropSHA := commitSyntheticTree(repo, baseCommitSHA, "delete dropped without archive", [][3]string{
+			{"100644", tomlOID, ".stewardkit.toml"},
+			{"100644", delDropOID, "Docs/findings.md"},
+		})
+		repDelDrop, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:              "main",
+			CommitRef:            delDropSHA,
+			Branch:               "feat/ic",
+			RequireZeroOpen:      true,
+			RequireCompleted:     true,
+			RequireClearedActive: true,
+			HomeDir:              icHome,
+		})
+		if err != nil {
+			t.Fatalf("CheckFindingsHygiene(deleted drop): unexpected err=%v", err)
+		}
+		if repDelDrop.OK || !reflect.DeepEqual(repDelDrop.DeletedDroppedIDs, []string{"D-IC-1"}) {
+			t.Fatalf("expected DeletedDroppedIDs=[D-IC-1] against case-mismatched base ledger, got %+v", repDelDrop)
+		}
+
+		// Nonexistent BaseRef still degrades gracefully when CommitRef ledger is clean.
+		cleanSHA := commitSyntheticTree(repo, baseCommitSHA, "clean completed", [][3]string{
+			{"100644", tomlOID, ".stewardkit.toml"},
+			{"100644", cleanOID, "Docs/findings.md"},
+		})
+		repMissingBase, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:              "nonexistent-base-ref",
+			CommitRef:            cleanSHA,
+			Branch:               "feat/ic",
+			RequireZeroOpen:      true,
+			RequireCompleted:     true,
+			RequireClearedActive: true,
+			HomeDir:              icHome,
+		})
+		if err != nil || !repMissingBase.OK {
+			t.Fatalf("nonexistent BaseRef should degrade gracefully, got err=%v rep=%+v", err, repMissingBase)
+		}
+
+		// 3. Committed 120000 symlinks (standalone AND colliding with clean exact-case docs/findings.md) fail closed with ErrSymlinkOrJunction.
+		symlinkCases := []struct {
+			name    string
+			entries [][3]string
+		}{
+			{
+				name: "standalone_Docs_symlink",
+				entries: [][3]string{
+					{"100644", tomlOID, ".stewardkit.toml"},
+					{"120000", symOID, "Docs"},
+				},
+			},
+			{
+				name: "standalone_docs_Findings_symlink",
+				entries: [][3]string{
+					{"100644", tomlOID, ".stewardkit.toml"},
+					{"120000", symOID, "docs/Findings.md"},
+				},
+			},
+			{
+				name: "colliding_Docs_symlink_and_clean_exact_case",
+				entries: [][3]string{
+					{"100644", tomlOID, ".stewardkit.toml"},
+					{"120000", symOID, "Docs"},
+					{"100644", cleanOID, "docs/findings.md"},
+				},
+			},
+			{
+				name: "colliding_docs_Findings_symlink_and_clean_exact_case",
+				entries: [][3]string{
+					{"100644", tomlOID, ".stewardkit.toml"},
+					{"100644", cleanOID, "docs/findings.md"},
+					{"120000", symOID, "docs/Findings.md"},
+				},
+			},
+		}
+		for _, tc := range symlinkCases {
+			sha := commitSyntheticTree(repo, baseCommitSHA, tc.name, tc.entries)
+			_, symErr := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+				BaseRef:   "main",
+				CommitRef: sha,
+				Branch:    "feat/ic",
+				HomeDir:   icHome,
+			})
+			var fe *FindingsError
+			if !errors.As(symErr, &fe) || !errors.Is(symErr, fsutil.ErrSymlinkOrJunction) {
+				t.Fatalf("%s: expected *FindingsError wrapping ErrSymlinkOrJunction, got %v", tc.name, symErr)
+			}
+		}
+
+		// Base commit with colliding 120000 symlink also fails closed in resolveBaseBlobOID.
+		badBaseSymSHA := commitSyntheticTree(repo, mainParent, "base colliding symlink", [][3]string{
+			{"100644", tomlOID, ".stewardkit.toml"},
+			{"100644", baseDropOID, "docs/findings.md"},
+			{"120000", symOID, "docs/Findings.md"},
+		})
+		if _, baseSymErr := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			DiffBase:  badBaseSymSHA,
+			CommitRef: cleanSHA,
+			Branch:    "feat/ic",
+			HomeDir:   icHome,
+		}); !errors.Is(baseSymErr, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("colliding base-commit symlink err = %v, want ErrSymlinkOrJunction", baseSymErr)
+		}
+
+		// Ambiguous non-symlink case collision fails closed with FindingsError.
+		ambigSHA := commitSyntheticTree(repo, baseCommitSHA, "ambiguous non-symlink", [][3]string{
+			{"100644", tomlOID, ".stewardkit.toml"},
+			{"100644", cleanOID, "docs/findings.md"},
+			{"100644", openOID, "docs/Findings.md"},
+		})
+		_, ambigErr := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:   "main",
+			CommitRef: ambigSHA,
+			Branch:    "feat/ic",
+			HomeDir:   icHome,
+		})
+		var ambigFE *FindingsError
+		if !errors.As(ambigErr, &ambigFE) || !strings.Contains(ambigErr.Error(), "ambiguous case-colliding") {
+			t.Fatalf("ambiguous case-colliding entries err = %v, want *FindingsError mentioning ambiguous case-colliding", ambigErr)
+		}
+
+		// 4. Case-mismatched committed archives preserve Dropped IDs, skip 040000 decoy dir at single-file archive path, and reject symlinked archive dirs.
+		singleArchSHA := commitSyntheticTree(repo, baseCommitSHA, "case-mismatched single archive", [][3]string{
+			{"100644", tomlOID, ".stewardkit.toml"},
+			{"100644", delDropOID, "Docs/findings.md"},
+			{"100644", archOID, "Docs/findings-archive.md"},
+		})
+		repSingleArch, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:              "main",
+			CommitRef:            singleArchSHA,
+			Branch:               "feat/ic",
+			RequireZeroOpen:      true,
+			RequireCompleted:     true,
+			RequireClearedActive: true,
+			HomeDir:              icHome,
+		})
+		if err != nil || !repSingleArch.OK || len(repSingleArch.DeletedDroppedIDs) != 0 {
+			t.Fatalf("case-mismatched Docs/findings-archive.md should preserve D-IC-1, got err=%v rep=%+v", err, repSingleArch)
+		}
+
+		dirArchSHA := commitSyntheticTree(repo, baseCommitSHA, "case-mismatched dir archive", [][3]string{
+			{"100644", tomlOID, ".stewardkit.toml"},
+			{"100644", delDropOID, "Docs/findings.md"},
+			{"100644", archOID, "Docs/findings/archive/2026-12.md"},
+		})
+		repDirArch, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:              "main",
+			CommitRef:            dirArchSHA,
+			Branch:               "feat/ic",
+			RequireZeroOpen:      true,
+			RequireCompleted:     true,
+			RequireClearedActive: true,
+			HomeDir:              icHome,
+		})
+		if err != nil || !repDirArch.OK || len(repDirArch.DeletedDroppedIDs) != 0 {
+			t.Fatalf("case-mismatched Docs/findings/archive/2026-12.md should preserve D-IC-1, got err=%v rep=%+v", err, repDirArch)
+		}
+
+		// 040000 directory at Docs/findings-archive.md is skipped gracefully (does not error, does not clear D-IC-1).
+		decoyDirArchSHA := commitSyntheticTree(repo, baseCommitSHA, "decoy dir at single archive path", [][3]string{
+			{"100644", tomlOID, ".stewardkit.toml"},
+			{"100644", delDropOID, "Docs/findings.md"},
+			{"100644", archOID, "Docs/findings-archive.md/decoy.md"},
+		})
+		repDecoyDir, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:   "main",
+			CommitRef: decoyDirArchSHA,
+			Branch:    "feat/ic",
+			HomeDir:   icHome,
+		})
+		if err != nil {
+			t.Fatalf("040000 directory at Docs/findings-archive.md should skip gracefully without error, got err=%v", err)
+		}
+		if repDecoyDir.OK || !reflect.DeepEqual(repDecoyDir.DeletedDroppedIDs, []string{"D-IC-1"}) {
+			t.Fatalf("decoy dir at Docs/findings-archive.md must not clear D-IC-1, got %+v", repDecoyDir)
+		}
+
+		// Symlinked archive directory (Docs/findings/Archive 120000) fails closed with ErrSymlinkOrJunction.
+		symArchDirSHA := commitSyntheticTree(repo, baseCommitSHA, "symlinked archive dir", [][3]string{
+			{"100644", tomlOID, ".stewardkit.toml"},
+			{"100644", delDropOID, "Docs/findings.md"},
+			{"120000", symOID, "Docs/findings/Archive"},
+		})
+		if _, symArchDirErr := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:   "main",
+			CommitRef: symArchDirSHA,
+			Branch:    "feat/ic",
+			HomeDir:   icHome,
+		}); !errors.Is(symArchDirErr, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("symlinked archive dir Docs/findings/Archive err = %v, want ErrSymlinkOrJunction", symArchDirErr)
+		}
+
+		// 5. Monorepo subpath (SubDir/docs/findings.md invoked from subdir) under core.ignorecase=true.
+		monoTop := filepath.Join(icTmp, "r2_1_monorepo")
+		monoSub := filepath.Join(monoTop, "subdir")
+		if err := os.MkdirAll(monoSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installer.InitRepo(ctx, monoSub, installer.InitOptions{
+			Profile:      strPtr("strict"),
+			ScaffoldDocs: false,
+		}); err != nil {
+			t.Fatalf("InitRepo monorepo subdir: %v", err)
+		}
+		initGitRepo(t, monoTop, "main")
+		runGitCmdForFindingsTest(t, monoTop, "config", "core.ignorecase", "true")
+		monoMainParent := gitEnvOut(monoTop, nil, "", "rev-parse", "HEAD")
+		monoTomlBytes, err := os.ReadFile(filepath.Join(monoSub, ".stewardkit.toml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		monoTomlOID := hashBlob(monoTop, string(monoTomlBytes))
+		monoOpenOID := hashBlob(monoTop, openDoc)
+		monoCommitSHA := commitSyntheticTree(monoTop, monoMainParent, "monorepo mixed-case subdir open findings", [][3]string{
+			{"100644", monoTomlOID, "SubDir/.stewardkit.toml"},
+			{"100644", monoOpenOID, "SubDir/docs/findings.md"},
+		})
+		repMono, err := CheckFindingsHygiene(ctx, monoSub, HygieneOptions{
+			BaseRef:              "main",
+			CommitRef:            monoCommitSHA,
+			Branch:               "feat/ic",
+			RequireZeroOpen:      true,
+			RequireCompleted:     true,
+			RequireClearedActive: true,
+			HomeDir:              icHome,
+		})
+		if err != nil {
+			t.Fatalf("monorepo CheckFindingsHygiene(SubDir/docs/findings.md): unexpected err=%v", err)
+		}
+		if repMono.OK || !strings.Contains(repMono.Check.Detail, "1 open finding(s)") || !repMono.MissingCompletionStamp {
+			t.Fatalf("monorepo SubDir/docs/findings.md expected FAIL with open finding + missing completion, got %+v", repMono)
+		}
+	})
 }

@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
@@ -34,8 +33,6 @@ const (
 
 	// CIWorkflowRel is the repo-relative path of the StewardKit CI checks workflow.
 	CIWorkflowRel = ".github/workflows/stewardkit-ci.yml"
-	// SyncNitsWorkflowRel is the repo-relative path of the one-way nits-to-Issues sync workflow.
-	SyncNitsWorkflowRel = ".github/workflows/stewardkit-sync-nits.yml"
 
 	// MaxWorkflowReadBytes bounds reads of existing workflow files (1 MiB).
 	MaxWorkflowReadBytes int64 = 1024 * 1024
@@ -45,7 +42,6 @@ var (
 	workflowBranchRE    = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
 	pinVersionRE        = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 	extractPinnedTagRE  = regexp.MustCompile(`(?m)^[ \t]*TAG="\$\{STEWARDKIT_VERSION:-(v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\}"[ \t]*\r?$`)
-	nitsDirForbiddenSet = "*?+![]${}\"'"
 	isSymlinkOrJunction = fsutil.IsSymlinkOrJunction
 )
 
@@ -145,7 +141,6 @@ func (r Report) MarshalJSON() ([]byte, error) {
 // Options configures ScaffoldCI behavior.
 type Options struct {
 	WithCheckBar bool
-	WithSyncNits bool
 	// BaseBranch overrides cfg.Git.DefaultBranch when non-nil.
 	// Passing a pointer to "" fails validation rather than falling back.
 	BaseBranch *string
@@ -196,13 +191,10 @@ func ExtractPinnedVersionFromWorkflow(content string) string {
 
 // FormatResyncCommand builds the exact `stewardkit scaffold-ci ... --force`
 // command preserving the active scaffold-ci flags for drift remediation messages.
-func FormatResyncCommand(withCheckBar, withSyncNits bool, baseBranch, defaultBranch, pinVersion string) string {
+func FormatResyncCommand(withCheckBar bool, baseBranch, defaultBranch, pinVersion string) string {
 	parts := []string{"stewardkit scaffold-ci"}
 	if withCheckBar {
 		parts = append(parts, "--with-check-bar")
-	}
-	if withSyncNits {
-		parts = append(parts, "--with-sync-nits")
 	}
 	if baseBranch != "" && baseBranch != defaultBranch {
 		parts = append(parts, "--base-branch "+baseBranch)
@@ -259,51 +251,6 @@ func ValidateWorkflowBranch(branch string) (string, error) {
 		}
 	}
 	return branch, nil
-}
-
-// ValidateNitsDirForWorkflow strictly validates cfg.Docs.NitsDir before embedding it
-// in a GitHub Actions `paths:` filter, rejecting empty/disabled values, control chars,
-// Unicode line separators, anchored paths, traversal segments, colons, glob/expression
-// wildcards, and quotes.
-func ValidateNitsDirForWorkflow(cfg *config.Config) (string, error) {
-	if cfg == nil {
-		return "", newScaffoldError(`cannot scaffold sync-nits workflow when docs.nits_dir is disabled ("")`)
-	}
-	raw := cfg.Docs.NitsDir
-	if strings.TrimSpace(raw) == "" {
-		return "", newScaffoldError(`cannot scaffold sync-nits workflow when docs.nits_dir is disabled ("")`)
-	}
-	safeRaw := prescreens.RedactSecretsInText(raw)
-	if !utf8.ValidString(raw) {
-		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
-	}
-	for _, r := range raw {
-		if r < 0x20 || (r >= 0x7F && r <= 0x9F) || r == '\u2028' || r == '\u2029' {
-			return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
-		}
-	}
-	stripped := strings.TrimSpace(raw)
-	if fsutil.IsAnchoredPath(stripped) {
-		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
-	}
-	normalized := strings.ReplaceAll(stripped, `\`, "/")
-	if strings.Contains(normalized, "//") {
-		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
-	}
-	normalized = strings.TrimRight(normalized, "/")
-	if normalized == "" {
-		return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
-	}
-	for _, seg := range strings.Split(normalized, "/") {
-		if seg == "" ||
-			seg == "." ||
-			seg == ".." ||
-			strings.ContainsRune(seg, ':') ||
-			strings.ContainsAny(seg, nitsDirForbiddenSet) {
-			return "", newScaffoldError("invalid docs.nits_dir value for workflow: %q", safeRaw)
-		}
-	}
-	return normalized, nil
 }
 
 // ValidateScaffoldCIPaths pre-validates `.github`, `.github/workflows`, and every
@@ -559,102 +506,6 @@ func RenderCIWorkflowWithPin(cfg *config.Config, baseBranch string, withCheckBar
 	return strings.Join(lines, "\n") + "\n", nil
 }
 
-// RenderSyncNitsWorkflow renders `.github/workflows/stewardkit-sync-nits.yml`
-// using the SHA-256-verified static StewardKit Go binary.
-func RenderSyncNitsWorkflow(cfg *config.Config, baseBranch string) (string, error) {
-	return RenderSyncNitsWorkflowWithPin(cfg, baseBranch, "")
-}
-
-// RenderSyncNitsWorkflowWithPin renders `.github/workflows/stewardkit-sync-nits.yml`
-// with an optional pinned StewardKit release version (`""`, `"vX.Y.Z"`, or `"current"`).
-func RenderSyncNitsWorkflowWithPin(cfg *config.Config, baseBranch string, pinVersion string) (string, error) {
-	if cfg == nil {
-		return "", newScaffoldError("config must not be nil")
-	}
-	branch, err := ValidateWorkflowBranch(baseBranch)
-	if err != nil {
-		return "", err
-	}
-	normPin, err := ValidatePinVersion(pinVersion)
-	if err != nil {
-		return "", err
-	}
-	nitsDir, err := ValidateNitsDirForWorkflow(cfg)
-	if err != nil {
-		return "", err
-	}
-	branchJSON := jsonString(branch)
-	nitsGlobJSON := jsonString(nitsDir + "/**")
-
-	lines := []string{
-		"name: Sync Nits to Issues",
-		"",
-		"on:",
-		"  pull_request:",
-		"    types: [closed]",
-		"    branches: [" + branchJSON + "]",
-		"    paths: [" + nitsGlobJSON + "]",
-		"  workflow_dispatch:",
-		"    inputs:",
-		"      backfill_closed:",
-		`        description: "Backfill GitHub issues for archived/closed nits"`,
-		"        required: false",
-		"        type: boolean",
-		"        default: false",
-		"      dry_run:",
-		`        description: "Preview sync actions without creating or updating GitHub issues"`,
-		"        required: false",
-		"        type: boolean",
-		"        default: false",
-		"",
-		"permissions:",
-		"  contents: read",
-		"  issues: write",
-		"",
-		"concurrency:",
-		"  group: stewardkit-sync-nits",
-		"  cancel-in-progress: false",
-		"",
-		"jobs:",
-		"  sync-nits:",
-		"    # Merged fork PRs receive a read-only GITHUB_TOKEN on pull_request; sync them via workflow_dispatch.",
-		"    if: >-",
-		fmt.Sprintf("      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/%s') ||", branch),
-		"      (github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository)",
-		"    runs-on: ubuntu-latest",
-		"    timeout-minutes: 10",
-		"    steps:",
-		"      - name: Checkout repository",
-		"        uses: " + PinnedCheckoutAction,
-		"        with:",
-		"          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}",
-		"          persist-credentials: false",
-		"",
-	}
-	lines = append(lines, renderInstallStewardKitStep(normPin)...)
-	lines = append(lines,
-		"",
-		"      - name: Sync nits to GitHub Issues",
-		"        shell: bash",
-		"        env:",
-		"          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
-		"          INPUT_BACKFILL_CLOSED: ${{ inputs.backfill_closed }}",
-		"          INPUT_DRY_RUN: ${{ inputs.dry_run }}",
-		"        run: |",
-		"          set -euo pipefail",
-		`          args=(nits sync-github --repo "$GITHUB_REPOSITORY" --include-archive --no-write)`,
-		`          if [ "${INPUT_BACKFILL_CLOSED:-false}" = "true" ]; then`,
-		"            args+=(--backfill-closed)",
-		"          fi",
-		`          if [ "${INPUT_DRY_RUN:-false}" = "true" ]; then`,
-		"            args+=(--dry-run)",
-		"          fi",
-		`          `+StewardKitRunnerBin+` "${args[@]}"`,
-	)
-
-	return strings.Join(lines, "\n") + "\n", nil
-}
-
 // readRegularBytesInRoot opens relPath strictly inside root without following
 // symlinks/junctions or blocking on FIFOs, reading at most maxBytes.
 // Returns (nil, false, nil) if the file or its parent directory does not exist.
@@ -742,23 +593,6 @@ func resolveScaffoldRootAndConfig(ctx context.Context, repoRoot string, opts Opt
 		)
 	}
 	return root, rootExists, cfg, nil
-}
-
-func workflowEntryExistsInRoot(root, relPath string) (bool, error) {
-	rootHandle, err := os.OpenRoot(root)
-	if err != nil {
-		return false, wrapScaffoldError(err, "unable to open repository root %s: %v", root, err)
-	}
-	defer rootHandle.Close()
-
-	_, err = rootHandle.Lstat(relPath)
-	if err == nil {
-		return true, nil
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	return false, wrapScaffoldError(err, "unable to inspect workflow %s: %v", relPath, err)
 }
 
 func runScaffoldCheck(root, effectiveBranch, pinVer, resyncCmd string, planned []plannedWorkflow) (*Report, error) {
@@ -901,22 +735,6 @@ func ScaffoldCI(ctx context.Context, repoRoot string, opts Options) (*Report, er
 	}
 	planned := []plannedWorkflow{{relPath: CIWorkflowRel, content: ciContent}}
 
-	includeSyncNits := opts.WithSyncNits
-	if !includeSyncNits && opts.Check && rootExists {
-		exists, eerr := workflowEntryExistsInRoot(root, SyncNitsWorkflowRel)
-		if eerr != nil {
-			return nil, eerr
-		}
-		includeSyncNits = exists
-	}
-	if includeSyncNits {
-		nitsContent, err := RenderSyncNitsWorkflowWithPin(cfg, effectiveBranch, pinVer)
-		if err != nil {
-			return nil, err
-		}
-		planned = append(planned, plannedWorkflow{relPath: SyncNitsWorkflowRel, content: nitsContent})
-	}
-
 	if rootExists {
 		relPaths := make([]string, len(planned))
 		for i, item := range planned {
@@ -928,7 +746,7 @@ func ScaffoldCI(ctx context.Context, repoRoot string, opts Options) (*Report, er
 	}
 
 	if opts.Check {
-		resyncCmd := FormatResyncCommand(opts.WithCheckBar, includeSyncNits, effectiveBranch, cfg.Git.DefaultBranch, pinVer)
+		resyncCmd := FormatResyncCommand(opts.WithCheckBar, effectiveBranch, cfg.Git.DefaultBranch, pinVer)
 		return runScaffoldCheck(root, effectiveBranch, pinVer, resyncCmd, planned)
 	}
 	return applyScaffoldWorkflows(root, rootExists, effectiveBranch, pinVer, opts, planned)

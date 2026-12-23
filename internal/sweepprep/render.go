@@ -752,7 +752,7 @@ func renderRequiredReviewPassesLines(in HandoffRenderInput) []string {
 
 	lines = append(lines,
 		"",
-		"All required passes below carry equal standing and MUST complete cleanly (0 findings, `0/0/0/0` tally for audits) and be stamped before `stewardkit check-delivery`:",
+		"All required passes below carry equal standing and MUST complete cleanly (0 findings, `0/0/0/0` tally for audits) and be stamped before `stewardkit sweep-verify` / `git push`:",
 		"",
 		"| Order | Pass | Stamp Command |",
 		"| --- | --- | --- |",

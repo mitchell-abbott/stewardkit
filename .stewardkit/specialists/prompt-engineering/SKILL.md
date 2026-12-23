@@ -5,8 +5,8 @@ tailored: true
 domain: prompt-engineering
 stewardkit_version: "1.3.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "beae71ccf85112ed13dcc9437a715e3a7d77e3ee875ceb19b882884fb3a7756a"
-generated_at: "2026-12-18T05:34:00Z"
+rules_hash: "deeee62734d2a4dcc9ef69b4b908db6f2a1e1ad1d3e859b34e7d70a9b9c60353"
+generated_at: "2026-12-23T02:00:00Z"
 ---
 
 # Prompt & Agent Skill Engineering Specialist (`stewardkit`)
@@ -28,8 +28,8 @@ This specialist governs authoring, refactoring, and reviewing all agent-facing i
 ## Core Invariants & Architecture Rules
 
 1. **Code-First Deterministic Skill Rule (`docs/intent.md` 1.21, `AGENTS.md`):**
-   - Implement every deterministic workflow mechanic—git/diff assembly, exempt-path filtering, static pre-screens, ledger formatting, timestamping, file chunking, parity stubbing, repo stack discovery, specialist matching/validation, and delivery/cleanup verification—in compiled Go CLI code under `cmd/stewardkit` and `internal/`.
-   - Reserve `SKILL.md` and rule prose strictly for judgment, reasoning, precedence decisions, and orchestration. When a workflow skill invokes a CLI command (`stewardkit sweep-prep`, `stewardkit check-bar`, `stewardkit check-tests`, `stewardkit findings`, `stewardkit nits`, `stewardkit check-delivery`, `stewardkit cleanup`), keep any manual fallback brief and explicitly parenthetical for CLI-unavailable environments only.
+   - Implement every deterministic workflow verification, guardrail, pre-screen, ledger mutation, diff/context assembly, specialist routing/validation, CI scaffolding, and hook enforcement step in compiled Go CLI code under `cmd/stewardkit` and `internal/` (explicitly excluding thin `git`/`gh`/shell wrappers, test-exit wrapper receipts, and external issue-tracker syncers per `docs/intent.md` 1.21).
+   - Reserve `SKILL.md` and rule prose strictly for judgment, reasoning, precedence decisions, and orchestration. When a workflow skill invokes a CLI command (`stewardkit sweep-prep`, `stewardkit sweep-stamp`, `stewardkit sweep-verify`, `stewardkit check-bar`, `stewardkit check-tests`, `stewardkit findings`, `stewardkit nits`, `stewardkit hooks`), keep any manual fallback brief and explicitly parenthetical for CLI-unavailable environments only.
 
 2. **Bundled Skill Structure (`skills/steward-*/SKILL.md`):**
    - Preserve **Odysseus 4-heading import compatibility** (`docs/intent.md` 1.2): every bundled workflow skill MUST contain the four canonical H2 headings `## When to use`, `## Procedure`, `## Pitfalls`, and `## Verification`.
@@ -121,4 +121,4 @@ Verify every edit to bundled skills, standing rules, managed templates, blueprin
 - **Read-Only Sweep & Repo-Skill Freeze Discipline:** Never edit `.stewardkit/specialists/*/SKILL.md` or any tracked file during a frozen read-only review sweep. Under `storage = "repo"`, refresh or add team specialists intentionally on a feature branch before freezing. In Global Mode, never create `.stewardkit/specialists/` or any kit file inside the repository.
 - **Rolling Release Branch Targeting (`AGENTS.md`):** Releasable changes to `skills/`, `rules/AGENTS.md`, `internal/templates/`, `internal/skills/`, `embed.go`, `embed_test.go`, manifests, synced shims, and user/technical docs MUST target **`release/next`** (not `main`, which is reserved for non-releasable maintenance PRs).
 - **Gate E Non-Goal Blocker (`docs/intent.md` 1.17):** Immediately reject or drop requests and review findings proposing semantic English NLP parsing or double-negation inversion heuristics in `internal/skills/validate.go` as out-of-bar unless the owner explicitly approves a design change.
-- **Specialist `generated_at` Hard Rule & Deterministic Metadata Sync (`AGENTS.md`, `internal/skills/sync_metadata.go`):** `generated_at` in `.stewardkit/specialists/<domain>/SKILL.md` strictly tracks Markdown body updates — update `generated_at` ONLY when creating a new specialist or editing its Markdown body; never modify `generated_at` on version-only or frontmatter-only refreshes (enforced deterministically by the `specialist_generated_at` gate in `check-bar`, `sweep-prep`, and `check-delivery`). Use `stewardkit skills sync-metadata` for deterministic metadata-only specialist refreshes across `.stewardkit/specialists/*/SKILL.md`: it updates `stewardkit_version`, `stack_manifest_hash`, and `rules_hash` against the live repository fingerprint while preserving `generated_at` and Markdown bodies verbatim.
+- **Specialist `generated_at` Hard Rule & Deterministic Metadata Sync (`AGENTS.md`, `internal/skills/sync_metadata.go`):** `generated_at` in `.stewardkit/specialists/<domain>/SKILL.md` strictly tracks Markdown body updates — update `generated_at` ONLY when creating a new specialist or editing its Markdown body; never modify `generated_at` on version-only or frontmatter-only refreshes (enforced deterministically by the `specialist_generated_at` gate in `check-bar`, `sweep-prep`, and native `pre-commit`/`pre-push` Git hooks). Use `stewardkit skills sync-metadata` for deterministic metadata-only specialist refreshes across `.stewardkit/specialists/*/SKILL.md`: it updates `stewardkit_version`, `stack_manifest_hash`, and `rules_hash` against the live repository fingerprint while preserving `generated_at` and Markdown bodies verbatim.
