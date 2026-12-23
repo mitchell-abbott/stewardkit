@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/hard-blocker-enforcement-gates` | Dec 22, 2026, 5:19 PM CST | Round 3 Fixes Applied (Awaiting Pre-Commit Fix-Verification Triage) | Wave 3A shared engines (gitutil.StagedSnapshot, porcelain, untracked_diff, fsutil os.Root walkers, internal/mdutil via goldmark, doublestar/v4 globs), go-toml/v2/unstable config backfill, and hooks guard B1/B2/B4 cleanups cleared frozen Round 3 sweep cleanly across code-review, security-audit, performance-audit, refactoring, and independent triage |
+| `feat/hard-blocker-enforcement-gates` | Dec 22, 2026, 5:19 PM CST | Completed (Dec 22, 2026, 6:21 PM CST) | Clean Round 3 frozen sweep (0/0/0/0/0 across code-review, security-audit, performance-audit, refactoring, triage; 17 prior findings fixed) |
 
 ## Active Branch Steps & Kept Findings
 
@@ -50,6 +50,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/hard-blocker-enforcement-gates` | Dec 22, 2026, 5:19 PM CST | Dec 22, 2026, 6:21 PM CST | — | Clean Round 3 frozen sweep (0/0/0/0/0 across code-review, security-audit, performance-audit, refactoring, triage; 17 prior findings fixed) |
 | `refactor/wave3a-shared-engines-deps-borderline` | Dec 22, 2026, 1:33 PM CST | Dec 22, 2026, 4:52 PM CST | `92bf401` | Wave 3A shared engines (gitutil.StagedSnapshot, porcelain, untracked_diff, fsutil os.Root walkers, internal/mdutil via goldmark, doublestar/v4 globs), go-toml/v2/unstable config backfill, and hooks guard B1/B2/B4 cleanups cleared frozen Round 3 sweep cleanly across code-review, security-audit, performance-audit, refactoring, and independent triage |
 | `refactor/wave2b-checkbar-findings-nits-purge` | Dec 22, 2026, 10:13 AM CST | Dec 22, 2026, 11:25 AM CST | — | Wave 2B (Lane C purge + Wasm parser roadmap) cleared Round 3 frozen quad re-review (0 Code, 0/0/0/0 Security, 0/0/0/0 Performance, 0 Refactoring) and distinct final independent triage (0 kept findings). |
 | `refactor/wave2a-python-prescreens-purge` | Dec 21, 2026, 11:57 PM CST | Dec 22, 2026, 12:38 AM CST | — | Wave 2A complete (net -6,075 lines): purged D-A1..D-A5 false-path bloat across internal/testparsers and internal/prescreens with zero new dependencies, unified Python doc-reader scanning under DocReaderModeLexer, and verified O(N) bounds across all scanners. Round 3 frozen quad review clean (0/0/0/0). |
