@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2154,6 +2156,196 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 		assertLockRejected("symlink")
 		if raw, rErr := os.ReadFile(decoy); rErr != nil || string(raw) != "keep\n" {
 			t.Errorf("decoy symlink target unexpectedly altered: raw=%q err=%v", string(raw), rErr)
+		}
+	})
+
+	t.Run("IsTransientWindowsLockErrClassification", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			goos string
+			err  error
+			want bool
+		}{
+			{name: "windows_err_permission", goos: "windows", err: os.ErrPermission, want: true},
+			{name: "windows_wrapped_err_permission", goos: "windows", err: fmt.Errorf("openat allow_once.lock: %w", os.ErrPermission), want: true},
+			{name: "windows_receipt_wrapped_permission", goos: "windows", err: wrapReceiptError(os.ErrPermission, "wrapped permission"), want: true},
+			{name: "windows_errno_5_access_denied", goos: "windows", err: syscall.Errno(5), want: true},
+			{name: "windows_wrapped_errno_5", goos: "windows", err: &os.PathError{Op: "openat", Path: allowOnceLockFileName, Err: syscall.Errno(5)}, want: true},
+			{name: "windows_errno_32_sharing_violation", goos: "windows", err: syscall.Errno(32), want: true},
+			{name: "windows_errno_33_lock_violation", goos: "windows", err: syscall.Errno(33), want: true},
+			{name: "windows_err_exist", goos: "windows", err: os.ErrExist, want: false},
+			{name: "windows_err_not_exist", goos: "windows", err: os.ErrNotExist, want: false},
+			{name: "windows_errno_2_file_not_found", goos: "windows", err: syscall.Errno(2), want: false},
+			{name: "windows_generic_error", goos: "windows", err: errors.New("unexpected io error"), want: false},
+			{name: "windows_nil", goos: "windows", err: nil, want: false},
+			{name: "linux_err_permission", goos: "linux", err: os.ErrPermission, want: false},
+			{name: "linux_wrapped_err_permission", goos: "linux", err: fmt.Errorf("wrap: %w", os.ErrPermission), want: false},
+			{name: "linux_errno_5", goos: "linux", err: syscall.Errno(5), want: false},
+			{name: "linux_errno_32", goos: "linux", err: syscall.Errno(32), want: false},
+			{name: "linux_errno_33", goos: "linux", err: syscall.Errno(33), want: false},
+			{name: "darwin_err_permission", goos: "darwin", err: os.ErrPermission, want: false},
+			{name: "darwin_errno_5", goos: "darwin", err: syscall.Errno(5), want: false},
+			{name: "darwin_errno_32", goos: "darwin", err: syscall.Errno(32), want: false},
+			{name: "darwin_errno_33", goos: "darwin", err: syscall.Errno(33), want: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := isTransientWindowsLockErr(tc.goos, tc.err); got != tc.want {
+					t.Errorf("isTransientWindowsLockErr(%q, %v) = %v, want %v", tc.goos, tc.err, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("AllowOnceLockTransientRetrySemantics", func(t *testing.T) {
+		t.Parallel()
+		const shortTimeout = 80 * time.Millisecond
+		sweepsDir := filepath.Join(t.TempDir(), "sweeps")
+		if err := os.MkdirAll(sweepsDir, 0o700); err != nil {
+			t.Fatalf("mkdir sweeps: %v", err)
+		}
+		sweepsRoot, err := os.OpenRoot(sweepsDir)
+		if err != nil {
+			t.Fatalf("os.OpenRoot: %v", err)
+		}
+		defer sweepsRoot.Close()
+		lockPath := filepath.Join(sweepsDir, allowOnceLockFileName)
+
+		// 1. Directory and symlink at allow_once.lock STILL fail closed immediately
+		// even when isTransientErr returns true.
+		if err := os.Mkdir(lockPath, 0o700); err != nil {
+			t.Fatalf("mkdir lock dir: %v", err)
+		}
+		var dirTransientCalls atomic.Int32
+		if _, err := acquireAllowOnceLockWithOptions(ctx, sweepsRoot, sweepsDir, time.Now, shortTimeout, func(error) bool {
+			dirTransientCalls.Add(1)
+			return true
+		}); err == nil || !strings.Contains(err.Error(), "refusing non-regular or symlinked allow-once lock") {
+			t.Errorf("directory lock err = %v, want non-regular or symlinked allow-once lock refusal", err)
+		}
+		if dirTransientCalls.Load() != 0 {
+			t.Errorf("directory lock unexpectedly consulted isTransientErr %d time(s)", dirTransientCalls.Load())
+		}
+		if err := os.Remove(lockPath); err != nil {
+			t.Fatalf("remove lock dir: %v", err)
+		}
+
+		if runtime.GOOS != "windows" {
+			decoy := filepath.Join(t.TempDir(), "decoy.txt")
+			if err := os.WriteFile(decoy, []byte("intact\n"), 0o600); err != nil {
+				t.Fatalf("write decoy: %v", err)
+			}
+			if err := os.Symlink(decoy, lockPath); err != nil {
+				t.Fatalf("os.Symlink lock: %v", err)
+			}
+			var symTransientCalls atomic.Int32
+			if _, err := acquireAllowOnceLockWithOptions(ctx, sweepsRoot, sweepsDir, time.Now, shortTimeout, func(error) bool {
+				symTransientCalls.Add(1)
+				return true
+			}); err == nil || !strings.Contains(err.Error(), "refusing non-regular or symlinked allow-once lock") {
+				t.Errorf("symlink lock err = %v, want non-regular or symlinked allow-once lock refusal", err)
+			}
+			if symTransientCalls.Load() != 0 {
+				t.Errorf("symlink lock unexpectedly consulted isTransientErr %d time(s)", symTransientCalls.Load())
+			}
+			if raw, rErr := os.ReadFile(decoy); rErr != nil || string(raw) != "intact\n" {
+				t.Errorf("decoy symlink target altered: raw=%q err=%v", string(raw), rErr)
+			}
+			if err := os.Remove(lockPath); err != nil {
+				t.Fatalf("remove lock symlink: %v", err)
+			}
+		}
+
+		// 2 & 3. Real permission errors on a read-only sweeps dir (non-root POSIX).
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			defer func() { _ = os.Chmod(sweepsDir, 0o700) }()
+
+			// 2a. Persistent permission error with isTransientErr=true retries until
+			// deadline expires and fails closed wrapping the original os.ErrPermission.
+			if err := os.Chmod(sweepsDir, 0o500); err != nil {
+				t.Fatalf("chmod 0500: %v", err)
+			}
+			var persistCalls atomic.Int32
+			startPersist := time.Now()
+			_, persistErr := acquireAllowOnceLockWithOptions(ctx, sweepsRoot, sweepsDir, time.Now, shortTimeout, func(e error) bool {
+				persistCalls.Add(1)
+				return errors.Is(e, os.ErrPermission)
+			})
+			persistElapsed := time.Since(startPersist)
+			if persistErr == nil || !strings.Contains(persistErr.Error(), "unable to acquire allow-once lock") || !errors.Is(persistErr, os.ErrPermission) {
+				t.Errorf("persistent permission err = %v, want wrapped os.ErrPermission with 'unable to acquire allow-once lock'", persistErr)
+			}
+			if persistCalls.Load() < 2 {
+				t.Errorf("persistent permission retry calls = %d, want >= 2", persistCalls.Load())
+			}
+			if persistElapsed < shortTimeout/2 {
+				t.Errorf("persistent permission elapsed = %s, want >= %s", persistElapsed, shortTimeout/2)
+			}
+
+			// 2b. Transient permission error that clears before deadline succeeds cleanly.
+			var recoverCalls atomic.Int32
+			unlock, recoverErr := acquireAllowOnceLockWithOptions(ctx, sweepsRoot, sweepsDir, time.Now, 250*time.Millisecond, func(e error) bool {
+				if recoverCalls.Add(1) == 2 {
+					_ = os.Chmod(sweepsDir, 0o700)
+				}
+				return errors.Is(e, os.ErrPermission)
+			})
+			if recoverErr != nil {
+				t.Fatalf("transient permission recovery err = %v, want nil", recoverErr)
+			}
+			if recoverCalls.Load() != 2 {
+				t.Errorf("transient permission recovery calls = %d, want 2", recoverCalls.Load())
+			}
+			unlock()
+			if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
+				t.Fatalf("lock file should be removed after unlock, statErr=%v", statErr)
+			}
+
+			// 2c. Unlock retry helper retries transient permission errors and removes lock once cleared.
+			if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+				t.Fatalf("seed lock for unlock retry: %v", err)
+			}
+			if err := os.Chmod(sweepsDir, 0o500); err != nil {
+				t.Fatalf("chmod 0500 for unlock retry: %v", err)
+			}
+			var unlockCalls atomic.Int32
+			releaseAllowOnceLock(sweepsRoot, lockPath, func(e error) bool {
+				if unlockCalls.Add(1) == 2 {
+					_ = os.Chmod(sweepsDir, 0o700)
+				}
+				return errors.Is(e, os.ErrPermission)
+			})
+			if unlockCalls.Load() != 2 {
+				t.Errorf("releaseAllowOnceLock transient calls = %d, want 2", unlockCalls.Load())
+			}
+			if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
+				t.Fatalf("releaseAllowOnceLock did not remove lock after transient recovery, statErr=%v", statErr)
+			}
+
+			// 3. When isTransientErr returns false, fails immediately without waiting for timeout.
+			if err := os.Chmod(sweepsDir, 0o500); err != nil {
+				t.Fatalf("chmod 0500 for non-transient check: %v", err)
+			}
+			var noRetryCalls atomic.Int32
+			startFast := time.Now()
+			_, fastErr := acquireAllowOnceLockWithOptions(ctx, sweepsRoot, sweepsDir, time.Now, 2*time.Second, func(error) bool {
+				noRetryCalls.Add(1)
+				return false
+			})
+			fastElapsed := time.Since(startFast)
+			if fastErr == nil || !strings.Contains(fastErr.Error(), "unable to acquire allow-once lock") || !errors.Is(fastErr, os.ErrPermission) {
+				t.Errorf("non-transient permission err = %v, want wrapped os.ErrPermission with 'unable to acquire allow-once lock'", fastErr)
+			}
+			if noRetryCalls.Load() != 1 {
+				t.Errorf("non-transient calls = %d, want 1", noRetryCalls.Load())
+			}
+			if fastElapsed >= 500*time.Millisecond {
+				t.Errorf("non-transient failure took %s, expected immediate fail without sleeping until timeout", fastElapsed)
+			}
+			if err := os.Chmod(sweepsDir, 0o700); err != nil {
+				t.Fatalf("restore chmod 0700: %v", err)
+			}
 		}
 	})
 }

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
@@ -21,6 +23,13 @@ const (
 	allowOnceLockStaleAge  = 15 * time.Second
 	allowOnceLockSleepBase = 2 * time.Millisecond
 	allowOnceLockSleepMax  = 25 * time.Millisecond
+	allowOnceUnlockRetries = 5
+
+	// Windows Win32 error codes observed during NTFS STATUS_DELETE_PENDING and
+	// transient lock-file handle teardown races.
+	winErrAccessDenied     syscall.Errno = 5  // ERROR_ACCESS_DENIED
+	winErrSharingViolation syscall.Errno = 32 // ERROR_SHARING_VIOLATION
+	winErrLockViolation    syscall.Errno = 33 // ERROR_LOCK_VIOLATION
 
 	// Valid single-use escape-hatch action identifiers.
 	AllowActionLeadEdit      = "lead-edit"
@@ -393,14 +402,84 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
+func isTransientWindowsLockErr(goos string, err error) bool {
+	if err == nil || goos != "windows" {
+		return false
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno == winErrAccessDenied || errno == winErrSharingViolation || errno == winErrLockViolation
+	}
+	return false
+}
+
+func waitForAllowOnceLockRetry(ctx context.Context, deadline time.Time, sleep *time.Duration) (retry bool, err error) {
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return false, nil
+	}
+	d := *sleep
+	if d > remaining {
+		d = remaining
+	}
+	if serr := sleepWithContext(ctx, d); serr != nil {
+		return false, serr
+	}
+	next := *sleep + allowOnceLockSleepBase
+	if next > allowOnceLockSleepMax {
+		next = allowOnceLockSleepMax
+	}
+	*sleep = next
+	return true, nil
+}
+
+func releaseAllowOnceLock(sweepsRoot *os.Root, lockFullPath string, isTransientErr func(error) bool) {
+	sleep := allowOnceLockSleepBase
+	for attempt := 0; ; attempt++ {
+		_, rmErr := removeRegularFileInOpenRoot(sweepsRoot, allowOnceLockFileName, lockFullPath, "allow-once lock")
+		if rmErr == nil || attempt >= allowOnceUnlockRetries || isTransientErr == nil || !isTransientErr(rmErr) {
+			return
+		}
+		_ = sleepWithContext(context.Background(), sleep)
+		sleep += allowOnceLockSleepBase
+		if sleep > allowOnceLockSleepMax {
+			sleep = allowOnceLockSleepMax
+		}
+	}
+}
+
 func acquireAllowOnceLock(
 	ctx context.Context,
 	sweepsRoot *os.Root,
 	sweepsAbs string,
 	nowFn func() time.Time,
 ) (func(), error) {
+	return acquireAllowOnceLockWithOptions(
+		ctx,
+		sweepsRoot,
+		sweepsAbs,
+		nowFn,
+		allowOnceLockTimeout,
+		func(err error) bool { return isTransientWindowsLockErr(runtime.GOOS, err) },
+	)
+}
+
+func acquireAllowOnceLockWithOptions(
+	ctx context.Context,
+	sweepsRoot *os.Root,
+	sweepsAbs string,
+	nowFn func() time.Time,
+	timeout time.Duration,
+	isTransientErr func(error) bool,
+) (func(), error) {
+	if isTransientErr == nil {
+		isTransientErr = func(error) bool { return false }
+	}
 	lockFullPath := filepath.Join(sweepsAbs, allowOnceLockFileName)
-	deadline := time.Now().Add(allowOnceLockTimeout)
+	deadline := time.Now().Add(timeout)
 	sleep := allowOnceLockSleepBase
 	reapedStale := false
 
@@ -415,7 +494,7 @@ func acquireAllowOnceLock(
 			// Close handle immediately so Windows never hits ERROR_SHARING_VIOLATION on unlock.
 			_ = f.Close()
 			return func() {
-				_, _ = removeRegularFileInOpenRoot(sweepsRoot, allowOnceLockFileName, lockFullPath, "allow-once lock")
+				releaseAllowOnceLock(sweepsRoot, lockFullPath, isTransientErr)
 			}, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
@@ -424,6 +503,15 @@ func acquireAllowOnceLock(
 					"refusing non-regular or symlinked allow-once lock at %s",
 					prescreens.RedactSecretsInText(lockFullPath),
 				)
+			}
+			if isTransientErr(err) {
+				retry, serr := waitForAllowOnceLockRetry(ctx, deadline, &sleep)
+				if serr != nil {
+					return nil, serr
+				}
+				if retry {
+					continue
+				}
 			}
 			return nil, wrapReceiptError(
 				err,
@@ -437,6 +525,15 @@ func acquireAllowOnceLock(
 		if lerr != nil {
 			if errors.Is(lerr, os.ErrNotExist) {
 				continue
+			}
+			if isTransientErr(lerr) {
+				retry, serr := waitForAllowOnceLockRetry(ctx, deadline, &sleep)
+				if serr != nil {
+					return nil, serr
+				}
+				if retry {
+					continue
+				}
 			}
 			return nil, wrapReceiptError(
 				lerr,
@@ -454,22 +551,29 @@ func acquireAllowOnceLock(
 		if !reapedStale && nowFn().Sub(info.ModTime()) > allowOnceLockStaleAge {
 			reapedStale = true
 			if _, rmErr := removeRegularFileInOpenRoot(sweepsRoot, allowOnceLockFileName, lockFullPath, "stale allow-once lock"); rmErr != nil {
+				if isTransientErr(rmErr) {
+					retry, serr := waitForAllowOnceLockRetry(ctx, deadline, &sleep)
+					if serr != nil {
+						return nil, serr
+					}
+					if retry {
+						reapedStale = false
+						continue
+					}
+				}
 				return nil, rmErr
 			}
 			continue
 		}
-		if !time.Now().Before(deadline) {
+		retry, serr := waitForAllowOnceLockRetry(ctx, deadline, &sleep)
+		if serr != nil {
+			return nil, serr
+		}
+		if !retry {
 			return nil, newReceiptError(
 				"timed out waiting for allow-once lock %s",
 				prescreens.RedactSecretsInText(lockFullPath),
 			)
-		}
-		if serr := sleepWithContext(ctx, sleep); serr != nil {
-			return nil, serr
-		}
-		sleep += allowOnceLockSleepBase
-		if sleep > allowOnceLockSleepMax {
-			sleep = allowOnceLockSleepMax
 		}
 	}
 }
