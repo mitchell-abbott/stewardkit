@@ -7191,11 +7191,27 @@ code-review = "custom-review-lite"
 		}
 	}
 
+	// 4b. Dual-key bypass attempts (`model` + `Model`) must evaluate ALL model values monotonically
+	//     and fail closed with model_below_floor whenever ANY value violates the domain floor.
+	for _, tc := range []struct {
+		name  string
+		input map[string]any
+	}{
+		{"inherit_plus_below_floor", map[string]any{"prompt": secPrompt, "model": "inherit", "Model": "haiku"}},
+		{"flagship_plus_below_floor", map[string]any{"prompt": secPrompt, "model": "opus", "Model": "haiku"}},
+		{"unmapped_plus_below_floor", map[string]any{"prompt": secPrompt, "model": "unmapped-local", "Model": "haiku"}},
+	} {
+		decDual, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: tc.input,
+		}), preOpts)
+		if err != nil || decDual.Decision != GuardDecisionDeny || decDual.Rule != "model_below_floor" {
+			t.Fatalf("dual-key %s = (%+v, %v), want deny/model_below_floor", tc.name, decDual, err)
+		}
+	}
+
 	// 5. Specialist Author bootstrap (before specialist-author/SKILL.md exists on disk) enforces floor (standard/high).
 	//    Spawning with lightweight `haiku` is denied with model_below_floor; spawning with `sonnet` is allowed!
-	authorPrompt := "Act as Specialist Author: run stewardkit skills tailor-brief --domain backend and write " +
-		filepath.Join(home, ".cache", "stewardkit", "tailored") + " — wait, use repo storage target"
-	_ = authorPrompt
 	repoStorageTOML := strictTOML + "\n[stewardkit.specialists]\ntailor_missing = \"auto\"\nstorage = \"repo\"\n"
 	writeTestFile(t, filepath.Join(repo, ".stewardkit.toml"), repoStorageTOML, 0o644)
 	validAuthorPrompt := "Act as Specialist Author: run stewardkit skills tailor-brief --domain backend --storage repo and validate .stewardkit/specialists/backend/SKILL.md with stewardkit skills validate."

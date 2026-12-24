@@ -536,7 +536,7 @@ func (a *App) newSkillsPromoteCommand() *cobra.Command {
 			var selectedHarnesses []string
 			if cmd.Flags().Changed("harness") || cmd.Flags().Changed("harnesses") {
 				combined := append(slices.Clone(harnessFlags), harnessesFlags...)
-				selectedHarnesses, err = parseStrictHarnessFlags(combined)
+				selectedHarnesses, err = skills.ParseStrictHarnessFilter(combined)
 				if err != nil {
 					return a.emitError("skills promote", err, common.asJSON)
 				}

@@ -636,15 +636,11 @@ func resolveOptionalHarnesses(flags *pflag.FlagSet, rawValues []string) ([]strin
 	if !flags.Changed("harness") {
 		return nil, nil
 	}
-	return parseStrictHarnessFlags(rawValues)
+	return skills.ParseStrictHarnessFilter(rawValues)
 }
 
 func resolveOptionalHarnessesWithEnv(flags *pflag.FlagSet, rawValues []string) ([]string, error) {
 	return skills.ResolveHarnessFilter(rawValues, flags.Changed("harness"), nil)
-}
-
-func parseStrictHarnessFlags(rawValues []string) ([]string, error) {
-	return skills.ParseStrictHarnessFilter(rawValues)
 }
 
 func parseStrictDomainFlags(rawValues []string) ([]string, error) {

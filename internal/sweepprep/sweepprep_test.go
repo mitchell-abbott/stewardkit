@@ -8336,3 +8336,61 @@ flagship = "opus"
 			zRep.ZeroChangeExit, zRep.VerifierAuditRequired, zRep.ReleaseAuditRequired, zRep.RequiredReviewPasses, zRep.SpecialistRouting)
 	}
 }
+
+func TestRenderCoordinatorCitationDynamicBacktickFence(t *testing.T) {
+	t.Parallel()
+
+	// Tailored coordinator binding whose name/path contain backticks must use
+	// dynamic multi-backtick fences (CommonMark §6.1) instead of breaking out of
+	// a fixed single-backtick span.
+	srTailored := &skills.DiffSkillRouting{
+		CoordinatorRecommendation: &skills.CoordinatorRecommendation{
+			Phase:  "routine",
+			Tier:   "standard",
+			Effort: "medium",
+			Reason: "routine orchestration",
+			Binding: &skills.DomainSkillMatchJSON{
+				Domain:  "coordinator",
+				Matched: true,
+				Source:  "repo",
+				TailoredSkill: &skills.TailoredSkillBinding{
+					Name:    "coord`injected`skill",
+					Domain:  "coordinator",
+					Path:    ".stewardkit/specialists/coord``dir/SKILL.md",
+					Storage: "repo",
+				},
+			},
+		},
+	}
+	tailoredOut := strings.Join(renderCoordinatorRecommendationLines(srTailored), "\n")
+	wantTailoredCite := "```Loaded skill: coord`injected`skill (.stewardkit/specialists/coord``dir/SKILL.md) [tailored]```"
+	if !strings.Contains(tailoredOut, wantTailoredCite) {
+		t.Errorf("tailored coordinator citation broke CommonMark inline-code fence:\ngot:\n%s\nwant substring:\n%s", tailoredOut, wantTailoredCite)
+	}
+
+	// Installed coordinator binding with backticks in name/path also uses dynamic fence.
+	srInstalled := &skills.DiffSkillRouting{
+		CoordinatorRecommendation: &skills.CoordinatorRecommendation{
+			Phase:  "routine",
+			Tier:   "standard",
+			Effort: "medium",
+			Reason: "routine orchestration",
+			Binding: &skills.DomainSkillMatchJSON{
+				Domain:  "coordinator",
+				Matched: true,
+				Source:  "installed",
+				Matches: []skills.SkillMatchJSON{
+					{
+						Name: "inst`coord",
+						Path: "/skills/inst`coord/SKILL.md",
+					},
+				},
+			},
+		},
+	}
+	installedOut := strings.Join(renderCoordinatorRecommendationLines(srInstalled), "\n")
+	wantInstalledCite := "``Loaded skill: inst`coord (/skills/inst`coord/SKILL.md)``"
+	if !strings.Contains(installedOut, wantInstalledCite) {
+		t.Errorf("installed coordinator citation broke CommonMark inline-code fence:\ngot:\n%s\nwant substring:\n%s", installedOut, wantInstalledCite)
+	}
+}

@@ -8,7 +8,7 @@ recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "b034f42a873297ad9a284a72659e93b7255c6e22f14d8188665dfcd6a351bc05"
-generated_at: "2026-12-23T02:00:00Z"
+generated_at: "2026-12-24T02:30:00Z"
 ---
 
 # Prompt & Agent Skill Engineering Specialist (`stewardkit`)
@@ -41,7 +41,7 @@ This specialist governs authoring, refactoring, and reviewing all agent-facing i
 3. **Standing Global Rules (`rules/AGENTS.md`):**
    - Never add YAML frontmatter to `rules/AGENTS.md`; harnesses load it directly as always-on standing Markdown instructions.
    - Keep the **4 Always-Active Hard Bans** prominent near the top so they survive context compaction: (1) lead never edits repo files or mutates git/PRs when subagents are active, (2) zero un-swept post-sweep pushes, (3) mandatory independent triage plus Round 2+ pre-commit fix-verification triage, and (4) mandatory post-compaction and new-branch re-read of `steward-orchestrate` and `steward-sweep`.
-   - Explicitly distinguish Project Mode (`.stewardkit.toml` present, 8-key personal/machine user/local override allowlist: `orchestration_mode`, `recommended_specialist_catalog`, `git.push_policy`, `docs.timezone`, `docs.clock_format`, `hygiene.min_free_disk_gb`, `hygiene.disk_check_path`, `hygiene.allow_overnight_loops`, while `git.default_branch`, `git.delivery_mode`, `git.merge_strategy`, and `git.blocked_staged_globs` remain strictly locked out of `.stewardkit.local.toml` and ignored from user `config.toml` in Project Mode) from Global Mode (zero repo footprint, never creating kit files in-repo, silent when `mode = "excluded"`).
+   - Explicitly distinguish Project Mode (`.stewardkit.toml` present, 11-key personal/machine user/local override allowlist: `orchestration_mode`, `recommended_specialist_catalog`, `git.push_policy`, `docs.timezone`, `docs.clock_format`, `hygiene.min_free_disk_gb`, `hygiene.disk_check_path`, `hygiene.allow_overnight_loops`, `specialists.model_routing`, `specialists.coordinator_model_routing`, `specialists.tier_map`, while `git.default_branch`, `git.delivery_mode`, `git.merge_strategy`, `git.blocked_staged_globs`, and the 6 locked `specialists.*` keys remain strictly locked out of `.stewardkit.local.toml` and ignored from user `config.toml` in Project Mode, and personal/local-only `specialists.tier_map` is rejected with `ConfigError` in shared `.stewardkit.toml`) from Global Mode (zero repo footprint, never creating kit files in-repo, silent when `mode = "excluded"`).
 
 4. **Managed Rules Block & Multi-Harness Sync (`internal/templates/templates.go`, `internal/harnesses/harnesses.go`):**
    - Keep `rulesBlockTemplate` strictly **under the 3.5 KB cap** (and well under Antigravity's 24 KB limit, `harnesses.AntigravityMaxRuleBytes`) so every synced harness file stays compact and scannable in system prompts.

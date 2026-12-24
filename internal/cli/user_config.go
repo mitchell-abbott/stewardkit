@@ -313,9 +313,9 @@ func (a *App) newUserConfigBackfillCommand() *cobra.Command {
 			if res.DryRun {
 				prefix = "[dry-run] "
 			}
-			detail := fmt.Sprintf("%s%s %s", prefix, res.Action, sanitizeTerminalPath(res.Path))
+			detail := fmt.Sprintf("%s%s %s", prefix, res.Action, sanitizeTerminalPath(prescreens.RedactSecretsInText(res.Path)))
 			if res.Detail != "" {
-				detail = fmt.Sprintf("%s (%s)", detail, res.Detail)
+				detail = fmt.Sprintf("%s (%s)", detail, sanitizeTerminalText(prescreens.RedactSecretsInText(res.Detail)))
 			}
 			printTable(a.Stdout, [][3]string{
 				{"PASS", "user-config", detail},
@@ -374,9 +374,9 @@ func (a *App) newUserConfigSetTierCommand() *cobra.Command {
 			if res.DryRun {
 				prefix = "[dry-run] "
 			}
-			detail := fmt.Sprintf("%s%s %s", prefix, res.Action, sanitizeTerminalPath(res.Path))
+			detail := fmt.Sprintf("%s%s %s", prefix, res.Action, sanitizeTerminalPath(prescreens.RedactSecretsInText(res.Path)))
 			if res.Detail != "" {
-				detail = fmt.Sprintf("%s (%s)", detail, res.Detail)
+				detail = fmt.Sprintf("%s (%s)", detail, sanitizeTerminalText(prescreens.RedactSecretsInText(res.Detail)))
 			}
 			printTable(a.Stdout, [][3]string{
 				{"PASS", "user-config", detail},

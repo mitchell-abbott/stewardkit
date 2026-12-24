@@ -695,6 +695,22 @@ func dedupeNonEmptyStrings(items []string) []string {
 	return out
 }
 
+func uniqueTriggerPaths[T any](triggers []T, getPath func(T) string, skipSynthetic bool) []string {
+	out := make([]string, 0, len(triggers))
+	seen := make(map[string]bool, len(triggers))
+	for _, t := range triggers {
+		p := getPath(t)
+		if skipSynthetic && (p == "" || strings.HasPrefix(p, "(")) {
+			continue
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // InferDomainsFromPaths deterministically maps changed file paths to inferred
 // specialist domains, routing queries, and scoped file lists. All 8
 // DomainKindSDLC domains are NEVER auto-routed from code diffs.
@@ -2082,38 +2098,10 @@ func MatchSkillsFromDiff(
 	secTriggers := auditEval.SecurityTriggers
 	perfTriggers := auditEval.PerformanceTriggers
 
-	secFiles := make([]string, 0, len(secTriggers))
-	seenSec := make(map[string]bool, len(secTriggers))
-	for _, t := range secTriggers {
-		if !seenSec[t.Path] {
-			seenSec[t.Path] = true
-			secFiles = append(secFiles, t.Path)
-		}
-	}
-	perfFiles := make([]string, 0, len(perfTriggers))
-	seenPerf := make(map[string]bool, len(perfTriggers))
-	for _, t := range perfTriggers {
-		if !seenPerf[t.Path] {
-			seenPerf[t.Path] = true
-			perfFiles = append(perfFiles, t.Path)
-		}
-	}
-	verFiles := make([]string, 0, len(auditEval.VerifierTriggers))
-	seenVer := make(map[string]bool, len(auditEval.VerifierTriggers))
-	for _, t := range auditEval.VerifierTriggers {
-		if t.Path != "" && !strings.HasPrefix(t.Path, "(") && !seenVer[t.Path] {
-			seenVer[t.Path] = true
-			verFiles = append(verFiles, t.Path)
-		}
-	}
-	relFiles := make([]string, 0, len(auditEval.ReleaseTriggers))
-	seenRel := make(map[string]bool, len(auditEval.ReleaseTriggers))
-	for _, t := range auditEval.ReleaseTriggers {
-		if t.Path != "" && !strings.HasPrefix(t.Path, "(") && !seenRel[t.Path] {
-			seenRel[t.Path] = true
-			relFiles = append(relFiles, t.Path)
-		}
-	}
+	secFiles := uniqueTriggerPaths(secTriggers, func(t SecurityTrigger) string { return t.Path }, false)
+	perfFiles := uniqueTriggerPaths(perfTriggers, func(t PerformanceTrigger) string { return t.Path }, false)
+	verFiles := uniqueTriggerPaths(auditEval.VerifierTriggers, func(t VerifierTrigger) string { return t.Path }, true)
+	relFiles := uniqueTriggerPaths(auditEval.ReleaseTriggers, func(t ReleaseTrigger) string { return t.Path }, true)
 
 	inventory, err := discoverSkillsWithConfig(ctx, DiscoverOptions{
 		RepoRoot:       root,

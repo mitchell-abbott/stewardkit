@@ -419,3 +419,76 @@ func TestSkillsBlueprintsPresetMatchSweepStampAndCompactReminderCLI(t *testing.T
 		t.Errorf("single-agent arena mismatch:\n%s", saArenaJSON)
 	}
 }
+
+func TestSweepPrepBaselineRejectsForceVerifierAndForceReleaseAudit(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+
+	cases := []struct {
+		flag    string
+		wantErr string
+	}{
+		{"--force-verifier-audit", "cannot combine --baseline with --force-verifier-audit"},
+		{"--force-release-audit", "cannot combine --baseline with --force-release-audit"},
+	}
+	for _, tc := range cases {
+		code, out, errOut := runCLI(t, nil, "sweep-prep", "--baseline", tc.flag, "--json", repo)
+		if code != 1 || !strings.Contains(out, `"ok": false`) || !strings.Contains(out, tc.wantErr) {
+			t.Errorf("sweep-prep --baseline %s --json: code=%d out=%s err=%s, want exit 1 with %q", tc.flag, code, out, errOut, tc.wantErr)
+		}
+		codeH, outH, errH := runCLI(t, nil, "sweep-prep", "--baseline", tc.flag, repo)
+		combined := outH + errH
+		if codeH != 1 || !strings.Contains(combined, tc.wantErr) {
+			t.Errorf("sweep-prep --baseline %s human: code=%d out=%s err=%s, want exit 1 with %q", tc.flag, codeH, outH, errH, tc.wantErr)
+		}
+	}
+}
+
+func TestUserConfigSetTierRedactsSecretsInHumanAndJSONOutput(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+
+	code, _, errOut := runCLI(t, nil, "user-config", "init", "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("user-config init: %s", errOut)
+	}
+
+	syntheticSecret := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+
+	// Human output must redact the secret completely.
+	codeH, outH, errH := runCLI(t, nil,
+		"user-config", "set-tier",
+		"--harness", "claude",
+		"--tier", "flagship",
+		"--model", "model-"+syntheticSecret,
+		"--home", home,
+	)
+	if codeH != 0 {
+		t.Fatalf("user-config set-tier human failed (%d): out=%s err=%s", codeH, outH, errH)
+	}
+	if strings.Contains(outH, syntheticSecret) || strings.Contains(outH, "AbCdEfGhIj") || strings.Contains(errH, syntheticSecret) {
+		t.Errorf("user-config set-tier human output leaked secret:\nout=%s\nerr=%s", outH, errH)
+	}
+	if !strings.Contains(outH, "REDACTED") {
+		t.Errorf("user-config set-tier human output missing REDACTED marker:\n%s", outH)
+	}
+
+	// JSON output must also redact the secret completely.
+	codeJ, outJ, errJ := runCLI(t, nil,
+		"user-config", "set-tier",
+		"--harness", "claude",
+		"--tier", "standard",
+		"--model", "model-"+syntheticSecret,
+		"--home", home,
+		"--json",
+	)
+	if codeJ != 0 {
+		t.Fatalf("user-config set-tier json failed (%d): out=%s err=%s", codeJ, outJ, errJ)
+	}
+	if strings.Contains(outJ, syntheticSecret) || strings.Contains(outJ, "AbCdEfGhIj") || strings.Contains(errJ, syntheticSecret) {
+		t.Errorf("user-config set-tier json output leaked secret:\nout=%s\nerr=%s", outJ, errJ)
+	}
+	if !strings.Contains(outJ, "REDACTED") {
+		t.Errorf("user-config set-tier json output missing REDACTED marker:\n%s", outJ)
+	}
+}

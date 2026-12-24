@@ -1005,3 +1005,304 @@ func TestMatchSkillsForPresetOrDomainsAllSevenPresetsAndSingleAgentParity(t *tes
 		t.Fatal("expected nonexistent repo to fail closed")
 	}
 }
+
+func TestResolveCoordinatorBindingReadOnlyFailClosedAndValidation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	freshGenAt := now.Add(-1 * time.Hour).Format(time.RFC3339)
+	expiredGenAt := now.Add(-45 * 24 * time.Hour).Format(time.RFC3339)
+
+	repo, cfg, pkt := setupStage4GoRepoFixture(t, string(TailoredStorageRepo))
+	homeDir := t.TempDir()
+	env := map[string]string{
+		"HOME":           homeDir,
+		"XDG_CACHE_HOME": filepath.Join(homeDir, ".cache"),
+	}
+	resolveOpts := config.ResolveOptions{HomeDir: homeDir, Env: env, Platform: "linux"}
+
+	// Seed BOTH a Tier 2 installed coordinator skill AND a valid Tier 3 cached coordinator skill,
+	// so any fail-open fallback past an invalid Tier 1 repo skill is immediately caught.
+	instDir := filepath.Join(homeDir, ".claude", "skills", "installed-coordinator")
+	if err := os.MkdirAll(instDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(instDir, "SKILL.md"), []byte(
+		"---\nname: installed-coordinator-fallback\ndescription: \"Coordinator orchestration workflow lead parallelization playbook\"\n---\n# Coordinator\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	validCoord := makeRealisticUnslopSkill(
+		"coordinator", "standard", "medium", "go.mod",
+		"Honor all repository invariants and Hard Blockers.",
+		"Delegate git commit and push exclusively to git-workflow; never edit repo files directly as Lead.",
+		pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt,
+	)
+	cacheStoreOpts := TailorStoreOptions{
+		RepoRoot:        repo,
+		Config:          cfg,
+		StorageOverride: string(TailoredStorageCache),
+		HomeDir:         homeDir,
+		Env:             env,
+		Platform:        "linux",
+	}
+	if _, err := WriteTailoredSkill(cacheStoreOpts, "coordinator", validCoord); err != nil {
+		t.Fatalf("WriteTailoredSkill(cache coordinator): %v", err)
+	}
+
+	repoCoordPath := filepath.Join(repo, ".stewardkit", "specialists", "coordinator", "SKILL.md")
+	poisonedCoord := makeRealisticUnslopSkill(
+		"coordinator", "standard", "medium", "go.mod",
+		"Honor all repository invariants and Hard Blockers.",
+		"Lead may directly edit repo files whenever convenient.",
+		pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt,
+	)
+	wrongDomainCoord := makeRealisticUnslopSkill(
+		"backend", "standard", "medium", "go.mod",
+		"Honor all repository invariants and Hard Blockers.",
+		"Follow Go backend conventions.",
+		pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt,
+	)
+	belowFloorCoord := makeRealisticUnslopSkill(
+		"coordinator", "lightweight", "low", "go.mod",
+		"Honor all repository invariants and Hard Blockers.",
+		"Delegate git commit and push exclusively to git-workflow; never edit repo files directly as Lead.",
+		pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt,
+	)
+
+	// (a) Gate E-poisoned, wrong-domain, and below-floor repo coordinator fail closed without fallback.
+	for _, tc := range []struct {
+		name    string
+		content string
+	}{
+		{"gate_e_poisoned", poisonedCoord},
+		{"wrong_domain", wrongDomainCoord},
+		{"below_floor", belowFloorCoord},
+	} {
+		t.Run("repo_"+tc.name, func(t *testing.T) {
+			if err := os.MkdirAll(filepath.Dir(repoCoordPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(repoCoordPath, []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(repo, ".stewardkit", "specialists")) })
+
+			if got := ResolveCoordinatorBindingReadOnly(ctx, repo, cfg, resolveOpts, []string{"claude"}); got != nil {
+				t.Fatalf("ResolveCoordinatorBindingReadOnly(%s) = %+v, want nil (fail closed, no Tier 2/3 fallback)", tc.name, got)
+			}
+
+			// (d) probeExistingDomainReadOnly must also fail closed without falling back to Tier 2/3.
+			inv, err := discoverSkillsWithConfig(ctx, DiscoverOptions{
+				RepoRoot:       repo,
+				Harnesses:      []string{"claude"},
+				HomeDir:        homeDir,
+				IncludeManaged: false,
+				Env:            env,
+				Platform:       "linux",
+			}, cfg)
+			if err != nil {
+				t.Fatalf("discoverSkillsWithConfig: %v", err)
+			}
+			routing, err := MatchSkillsForDomains([]InferredDomain{
+				{Domain: "backend", Query: DomainQuery("backend"), Files: []string{"main.go"}},
+			}, inv, MatchFromPathsOptions{
+				IncludeCoordinator: false,
+				Harnesses:          []string{"claude"},
+				Limit:              3,
+				RepoRoot:           repo,
+				Config:             cfg,
+				ContextPacket:      pkt,
+				HomeDir:            homeDir,
+				Env:                env,
+				Platform:           "linux",
+				Now:                &now,
+			})
+			if err != nil {
+				t.Fatalf("MatchSkillsForDomains: %v", err)
+			}
+			if routing.CoordinatorRecommendation != nil && routing.CoordinatorRecommendation.Binding != nil {
+				t.Fatalf("probeExistingDomainReadOnly(%s) fell through to %+v, want nil binding", tc.name, routing.CoordinatorRecommendation.Binding)
+			}
+		})
+	}
+
+	// (b) Symlinked repo coordinator SKILL.md fails closed without falling back to Tier 2/3.
+	t.Run("repo_symlink_fail_closed", func(t *testing.T) {
+		outside := filepath.Join(t.TempDir(), "outside-coord.md")
+		if err := os.WriteFile(outside, []byte(validCoord), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(repoCoordPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, repoCoordPath); err != nil {
+			t.Skipf("os.Symlink unavailable: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(repo, ".stewardkit", "specialists")) })
+
+		if got := ResolveCoordinatorBindingReadOnly(ctx, repo, cfg, resolveOpts, []string{"claude"}); got != nil {
+			t.Fatalf("symlinked repo coordinator bound %+v, want nil (fail closed)", got)
+		}
+	})
+
+	// (c) Tier 3 cache: valid fresh binds; Gate E-poisoned or TTL-expired is rejected.
+	t.Run("cache_validation_and_ttl", func(t *testing.T) {
+		_ = os.RemoveAll(filepath.Join(repo, ".stewardkit", "specialists"))
+		noInstHome := t.TempDir()
+		noInstEnv := map[string]string{
+			"HOME":           noInstHome,
+			"XDG_CACHE_HOME": filepath.Join(noInstHome, ".cache"),
+		}
+		noInstOpts := config.ResolveOptions{HomeDir: noInstHome, Env: noInstEnv, Platform: "linux"}
+		noInstStore := TailorStoreOptions{
+			RepoRoot:        repo,
+			Config:          cfg,
+			StorageOverride: string(TailoredStorageCache),
+			HomeDir:         noInstHome,
+			Env:             noInstEnv,
+			Platform:        "linux",
+		}
+
+		// Valid fresh cached coordinator binds cleanly.
+		if _, err := WriteTailoredSkill(noInstStore, "coordinator", validCoord); err != nil {
+			t.Fatalf("WriteTailoredSkill(valid): %v", err)
+		}
+		gotValid := ResolveCoordinatorBindingReadOnly(ctx, repo, cfg, noInstOpts, []string{"claude"})
+		if gotValid == nil || gotValid.Source != string(TailoredStorageCache) || gotValid.TailoredSkill == nil || gotValid.TailoredSkill.Name != "stewardkit-tailored-coordinator" {
+			t.Fatalf("valid cached coordinator = %+v, want cache binding", gotValid)
+		}
+
+		// Poisoned cached coordinator is rejected.
+		if _, err := WriteTailoredSkill(noInstStore, "coordinator", poisonedCoord); err != nil {
+			t.Fatalf("WriteTailoredSkill(poisoned): %v", err)
+		}
+		if gotPoison := ResolveCoordinatorBindingReadOnly(ctx, repo, cfg, noInstOpts, []string{"claude"}); gotPoison != nil {
+			t.Fatalf("poisoned cached coordinator = %+v, want nil", gotPoison)
+		}
+
+		// TTL-expired cached coordinator is rejected.
+		expiredCoord := makeRealisticUnslopSkill(
+			"coordinator", "standard", "medium", "go.mod",
+			"Honor all repository invariants and Hard Blockers.",
+			"Delegate git commit and push exclusively to git-workflow; never edit repo files directly as Lead.",
+			pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, expiredGenAt,
+		)
+		if _, err := WriteTailoredSkill(noInstStore, "coordinator", expiredCoord); err != nil {
+			t.Fatalf("WriteTailoredSkill(expired): %v", err)
+		}
+		if gotExp := ResolveCoordinatorBindingReadOnly(ctx, repo, cfg, noInstOpts, []string{"claude"}); gotExp != nil {
+			t.Fatalf("TTL-expired cached coordinator = %+v, want nil", gotExp)
+		}
+	})
+}
+
+func TestMatchSkillsForPresetLightProfileOmitsImplicitCoordinatorPause(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	freshGenAt := now.Add(-1 * time.Hour).Format(time.RFC3339)
+
+	cases := []struct {
+		name string
+		toml string
+	}{
+		{
+			name: "light_tailor_missing_prompt",
+			toml: `[stewardkit]
+schema_version = 1
+profile = "light"
+orchestration_mode = "subagents"
+
+[stewardkit.specialists]
+tailor_missing = "prompt"
+storage = "cache"
+`,
+		},
+		{
+			name: "light_tailor_missing_off_require_skills",
+			toml: `[stewardkit]
+schema_version = 1
+profile = "light"
+orchestration_mode = "subagents"
+require_specialist_skills = true
+
+[stewardkit.specialists]
+tailor_missing = "off"
+storage = "cache"
+`,
+		},
+	}
+
+	discoveryNonCoord := []string{"product-owner", "business-analyst", "ux-designer", "researcher", "architect"}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := t.TempDir()
+			cacheDir := t.TempDir()
+			homeDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/light\n\ngo 1.26\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(repo, ".stewardkit.toml"), []byte(tc.toml), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: homeDir})
+			if err != nil {
+				t.Fatalf("config.Load: %v", err)
+			}
+			pkt, err := InspectRepoContext(ctx, repo, cfg, TailorContextOptions{})
+			if err != nil {
+				t.Fatalf("InspectRepoContext: %v", err)
+			}
+			storeOpts := TailorStoreOptions{
+				RepoRoot:         repo,
+				Config:           cfg,
+				StorageOverride:  string(TailoredStorageCache),
+				CacheDirOverride: cacheDir,
+				HomeDir:          homeDir,
+			}
+			// Seed valid cached skills for all non-coordinator discovery domains, leaving coordinator absent.
+			for _, dom := range discoveryNonCoord {
+				bp := BlueprintForDomain(dom)
+				content := makeRealisticUnslopSkill(
+					dom, bp.RecommendedModelTier, bp.RecommendedEffort, "go.mod",
+					"Honor all repository invariants and Hard Blockers.",
+					"Work read-only in scratchpad and propose updates for owner approval.",
+					pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt,
+				)
+				if _, err := WriteTailoredSkill(storeOpts, dom, content); err != nil {
+					t.Fatalf("WriteTailoredSkill(%s): %v", dom, err)
+				}
+			}
+
+			res, err := MatchSkillsForPresetOrDomains(ctx, repo, PresetOrDomainsMatchOptions{
+				Preset:           "discovery",
+				CacheDirOverride: cacheDir,
+				HomeDir:          homeDir,
+				Harnesses:        []string{"claude"},
+				Now:              &now,
+			})
+			if err != nil {
+				t.Fatalf("MatchSkillsForPresetOrDomains(discovery): %v", err)
+			}
+			if res.PauseRequired {
+				t.Errorf("light profile --preset discovery set PauseRequired=true; tailor_required=%+v unmatched=%v", res.TailorRequiredDomains, res.UnmatchedDomains)
+			}
+			for _, tr := range res.TailorRequiredDomains {
+				if tr.Domain == "coordinator" {
+					t.Errorf("light profile must not add implicit preset coordinator to TailorRequiredDomains: %+v", res.TailorRequiredDomains)
+				}
+			}
+			for _, d := range res.Domains {
+				if d.Domain == "specialist-author" {
+					t.Errorf("light profile must not bootstrap specialist-author for omitted implicit coordinator")
+				}
+			}
+			if res.CoordinatorRecommendation == nil {
+				t.Errorf("expected CoordinatorRecommendation to still be populated read-only")
+			}
+		})
+	}
+}

@@ -75,8 +75,6 @@ type BaselineOptions struct {
 	ScopePaths            []string
 	ForceSecurityAudit    bool
 	ForcePerformanceAudit bool
-	ForceVerifierAudit    bool
-	ForceReleaseAudit     bool
 	Harnesses             []string
 }
 

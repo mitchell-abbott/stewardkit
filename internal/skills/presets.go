@@ -120,10 +120,44 @@ func ResolveHarnessFilter(explicit []string, explicitSet bool, env map[string]st
 	return ParseStrictHarnessFilter([]string{envVal})
 }
 
+func buildValidatedCoordinatorMatch(
+	meta TailoredSkillMeta,
+	displayPath string,
+	storage TailoredStorageKind,
+	tierMap map[string]config.HarnessTierMap,
+	filterHarnesses []string,
+) *DomainSkillMatch {
+	cleanMeta := sanitizeTailoredMeta(meta)
+	name := strings.TrimSpace(cleanMeta.Name)
+	if name == "" {
+		name = "stewardkit-tailored-coordinator"
+	}
+	dm := DomainSkillMatch{
+		Domain:  "coordinator",
+		Query:   DomainQuery("coordinator"),
+		Files:   []string{},
+		Matched: true,
+		Matches: []SkillMatch{},
+		Source:  string(storage),
+		TailoredSkill: &TailoredSkillBinding{
+			Name:                 name,
+			Domain:               "coordinator",
+			Path:                 displayPath,
+			Storage:              string(storage),
+			Freshness:            string(FreshnessFresh),
+			RecommendedModelTier: strings.ToLower(strings.TrimSpace(cleanMeta.RecommendedModelTier)),
+			RecommendedEffort:    strings.ToLower(strings.TrimSpace(cleanMeta.RecommendedEffort)),
+		},
+	}
+	enrichDomainMatchMetadata(&dm, tierMap, filterHarnesses)
+	return &dm
+}
+
 // ResolveCoordinatorBindingReadOnly resolves an existing `coordinator` skill
 // binding via read-only 4-tier lookup (repo in Project Mode > installed > cache)
 // without mutating files or running git commands. Returns nil if no existing
-// coordinator skill is bound.
+// coordinator skill is bound or if a Project Mode repo coordinator fails
+// validation/security confinement (failing closed without fallback to Tier 2/3).
 func ResolveCoordinatorBindingReadOnly(
 	ctx context.Context,
 	repoRoot string,
@@ -137,50 +171,38 @@ func ResolveCoordinatorBindingReadOnly(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var tierMap map[string]config.HarnessTierMap
-	if cfg != nil {
-		tierMap = cfg.Specialists.TierMap
-	}
+	tierMap := cfg.Specialists.TierMap
 
 	// Tier 1: Project Mode repo specialist (never reads repo storage in Global Mode).
 	if cfg.Mode == config.ModeProject && strings.TrimSpace(repoRoot) != "" {
-		repoDir := cfg.Specialists.RepoDir
-		if strings.TrimSpace(repoDir) == "" {
-			repoDir = config.DefaultSpecialistsRepoDir
+		relDir, rerr := validateRepoSpecialistsRelDir(cfg.Specialists.RepoDir)
+		if rerr != nil {
+			// Invalid specialists.repo_dir in Project Mode: fail closed immediately.
+			return nil
 		}
-		if relDir, err := config.ValidateRelPath(repoDir, "specialists.repo_dir", false); err == nil {
-			relPath := relDir + "/coordinator/SKILL.md"
-			if content, rerr := fsutil.ReadRegularUTF8InRoot(repoRoot, relPath, MaxSkillReadBytes); rerr == nil {
-				fm := ParseFrontmatter(content)
-				name := "stewardkit-tailored-coordinator"
-				tier := ""
-				effort := ""
-				if fm != nil {
-					if v := strings.TrimSpace(fm["name"]); v != "" {
-						name = v
-					}
-					tier = strings.ToLower(strings.TrimSpace(fm["recommended_model_tier"]))
-					effort = strings.ToLower(strings.TrimSpace(fm["recommended_effort"]))
+		repoOpts := TailorStoreOptions{
+			RepoRoot:        repoRoot,
+			Config:          cfg,
+			StorageOverride: string(TailoredStorageRepo),
+			HomeDir:         resolveOpts.HomeDir,
+			Env:             resolveOpts.Env,
+			Platform:        resolveOpts.Platform,
+		}
+		rootHandle, storeDir, _, oerr := openVerifiedActiveStoreRoot(repoOpts)
+		if oerr != nil {
+			if !errors.Is(oerr, os.ErrNotExist) {
+				// Fail closed on symlink/junction/containment/store error: never fall through to Tier 2/3.
+				return nil
+			}
+		} else {
+			rec, exists := validateTailoredSkillInOpenRoot(ctx, rootHandle, storeDir, "coordinator", TailoredStorageRepo, repoOpts, nil)
+			_ = rootHandle.Close()
+			if exists {
+				if rec == nil || !rec.Valid {
+					// Fail closed on any Gate A-E failure or non-ErrNotExist error: never fall through to Tier 2/3.
+					return nil
 				}
-				dm := DomainSkillMatch{
-					Domain:  "coordinator",
-					Query:   DomainQuery("coordinator"),
-					Files:   []string{},
-					Matched: true,
-					Matches: []SkillMatch{},
-					Source:  string(TailoredStorageRepo),
-					TailoredSkill: &TailoredSkillBinding{
-						Name:                 name,
-						Domain:               "coordinator",
-						Path:                 relPath,
-						Storage:              string(TailoredStorageRepo),
-						Freshness:            string(FreshnessFresh),
-						RecommendedModelTier: tier,
-						RecommendedEffort:    effort,
-					},
-				}
-				enrichDomainMatchMetadata(&dm, tierMap, filterHarnesses)
-				return &dm
+				return buildValidatedCoordinatorMatch(rec.Meta, relDir+"/coordinator/SKILL.md", TailoredStorageRepo, tierMap, filterHarnesses)
 			}
 		}
 	}
@@ -209,7 +231,7 @@ func ResolveCoordinatorBindingReadOnly(
 		}
 	}
 
-	// Tier 3: External per-repo cache specialist.
+	// Tier 3: External per-repo cache specialist (validated Gates A-E + not TTL-expired).
 	if strings.TrimSpace(repoRoot) != "" {
 		cacheOpts := TailorStoreOptions{
 			RepoRoot:        repoRoot,
@@ -219,40 +241,18 @@ func ResolveCoordinatorBindingReadOnly(
 			Env:             resolveOpts.Env,
 			Platform:        resolveOpts.Platform,
 		}
-		if skillPath, kind, err := TailoredSkillPath(cacheOpts, "coordinator"); err == nil && kind == TailoredStorageCache {
-			if cacheDir, _, derr := ResolveTailoredStoreDir(cacheOpts); derr == nil {
-				if content, rerr := fsutil.ReadRegularUTF8InRoot(cacheDir, "coordinator/SKILL.md", MaxSkillReadBytes); rerr == nil {
-					fm := ParseFrontmatter(content)
-					name := "stewardkit-tailored-coordinator"
-					tier := ""
-					effort := ""
-					if fm != nil {
-						if v := strings.TrimSpace(fm["name"]); v != "" {
-							name = v
-						}
-						tier = strings.ToLower(strings.TrimSpace(fm["recommended_model_tier"]))
-						effort = strings.ToLower(strings.TrimSpace(fm["recommended_effort"]))
+		if rootHandle, storeDir, _, oerr := openVerifiedActiveStoreRoot(cacheOpts); oerr == nil {
+			rec, exists := validateTailoredSkillInOpenRoot(ctx, rootHandle, storeDir, "coordinator", TailoredStorageCache, cacheOpts, nil)
+			_ = rootHandle.Close()
+			if exists && rec != nil && rec.Valid {
+				ttlDays := effectiveTTLDays(cfg)
+				if ttlDays > 0 {
+					genTime, perr := time.Parse(time.RFC3339Nano, rec.Meta.GeneratedAt)
+					if perr != nil || ExceedsAgeDays(resolveClock(cacheOpts.Now), genTime, ttlDays) {
+						return nil
 					}
-					dm := DomainSkillMatch{
-						Domain:  "coordinator",
-						Query:   DomainQuery("coordinator"),
-						Files:   []string{},
-						Matched: true,
-						Matches: []SkillMatch{},
-						Source:  string(TailoredStorageCache),
-						TailoredSkill: &TailoredSkillBinding{
-							Name:                 name,
-							Domain:               "coordinator",
-							Path:                 skillPath,
-							Storage:              string(TailoredStorageCache),
-							Freshness:            string(FreshnessFresh),
-							RecommendedModelTier: tier,
-							RecommendedEffort:    effort,
-						},
-					}
-					enrichDomainMatchMetadata(&dm, tierMap, filterHarnesses)
-					return &dm
 				}
+				return buildValidatedCoordinatorMatch(rec.Meta, rec.Path, TailoredStorageCache, tierMap, filterHarnesses)
 			}
 		}
 	}
@@ -502,7 +502,9 @@ func (s *domainRoutingSession) resolveSpecialistAuthorBootstrap() (DomainSkillMa
 }
 
 // probeExistingDomainReadOnly checks Tiers 1-3 for an existing valid/fresh
-// skill binding without creating tailor_required entries or pausing.
+// skill binding without creating tailor_required entries or pausing. Fails
+// closed if a Tier 1 repo skill exists and is invalid or triggers a store
+// security error, never falling through to Tier 2/3.
 func (s *domainRoutingSession) probeExistingDomainReadOnly(domain string) (DomainSkillMatch, bool) {
 	dom := InferredDomain{
 		Domain: domain,
@@ -510,8 +512,18 @@ func (s *domainRoutingSession) probeExistingDomainReadOnly(domain string) (Domai
 		Files:  []string{},
 	}
 	if s.checkRepoTier {
-		if rec, exists, err := s.lookupStoreDomain(s.repoStoreOpts, string(TailoredStorageRepo), domain); err == nil && exists && rec != nil && rec.Valid && rec.Freshness == FreshnessFresh {
-			return matchedTailoredDomain(dom, TailoredStorageRepo, rec), true
+		rec, exists, err := s.lookupStoreDomain(s.repoStoreOpts, string(TailoredStorageRepo), domain)
+		if err != nil {
+			return DomainSkillMatch{}, false
+		}
+		if exists {
+			if rec != nil && rec.Valid && rec.Freshness == FreshnessFresh {
+				return matchedTailoredDomain(dom, TailoredStorageRepo, rec), true
+			}
+			if rec == nil || !rec.Valid {
+				// Fail closed: never fall through past an invalid/poisoned repo skill.
+				return DomainSkillMatch{}, false
+			}
 		}
 	}
 	if ranked, err := s.lookupQuery(dom.Query); err == nil && len(ranked) > 0 && (s.policy.tailorMissing == "off" || ranked[0].Score >= s.policy.minMatchScore) {
@@ -1451,10 +1463,16 @@ func MatchSkillsForPresetOrDomains(
 		}
 	}
 
-	// Ensure coordinator is never treated as a pause blocker under single-agent/light
-	// while still resolving its crew entry & recommendation cleanly.
+	// Ensure implicit preset coordinator is omitted under light/single-agent
+	// (unless explicitly requested via --domain coordinator) so it never enters
+	// tailor_required_domains, bootstraps specialist-author, or triggers a pause,
+	// while MatchSkillsForDomains still resolves CoordinatorRecommendation read-only.
+	omitImplicitCoordinator := (cfg.Profile == "light" || cfg.OrchestrationMode == "single-agent") && !slices.Contains(explicitDomains, "coordinator")
 	inferred := make([]InferredDomain, 0, len(crewDomains))
 	for _, dom := range crewDomains {
+		if dom == "coordinator" && omitImplicitCoordinator {
+			continue
+		}
 		inferred = append(inferred, InferredDomain{
 			Domain: dom,
 			Query:  DomainQuery(dom),

@@ -8,7 +8,7 @@ recommended_effort: low
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "b034f42a873297ad9a284a72659e93b7255c6e22f14d8188665dfcd6a351bc05"
-generated_at: "2026-12-23T20:40:00Z"
+generated_at: "2026-12-24T02:30:00Z"
 promoted_from: "cache:6b6f47094b338803/git-workflow"
 promoted_at: "2026-12-16T01:46:39Z"
 ---
@@ -21,7 +21,7 @@ This specialist executes all git branching, staging, committing, pushing, pull r
 
 - **Repository Stack & Packaging:** Go `>= 1.24` (`go.mod`, dependencies `github.com/spf13/cobra` and `github.com/pelletier/go-toml/v2`) built as a single static binary (`CGO_ENABLED=0`, `embed.go`, `cmd/stewardkit/`, `internal/`, `tools/`) alongside a dual-native Antigravity (`plugin.json`) and Claude Code (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`) plugin root and synced multi-harness instruction shims (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.github/copilot-instructions.md`).
 - **Active StewardKit Policy (`.stewardkit.toml`):** Project Mode with `profile = "strict"`, `orchestration_mode = "auto"`, `require_specialist_skills = true`, and `skills_mode = "global"`.
-  - `[stewardkit.git]`: `default_branch = "main"`, `delivery_mode = "pull-request"`, `merge_strategy = "squash"`, `push_policy = "on-delivery"` (default; overridable personally via the 8-key `.stewardkit.local.toml` allowlist or user `config.toml`, whereas `default_branch`, `delivery_mode`, `merge_strategy`, and `blocked_staged_globs` remain strictly locked out of `.stewardkit.local.toml` and ignored from user `config.toml` in Project Mode), `blocked_staged_globs = [".env", ".env.*", "!.env.example", ".stewardkit.local.toml", "*.db", "*.sqlite", "*.sqlite3", "*.pem", "*.key"]`.
+  - `[stewardkit.git]`: `default_branch = "main"`, `delivery_mode = "pull-request"`, `merge_strategy = "squash"`, `push_policy = "on-delivery"` (default; overridable personally via the 11-key `.stewardkit.local.toml` allowlist or user `config.toml`, whereas `default_branch`, `delivery_mode`, `merge_strategy`, and `blocked_staged_globs` remain strictly locked out of `.stewardkit.local.toml` and ignored from user `config.toml` in Project Mode, and personal/local-only `specialists.tier_map` is forbidden in shared `.stewardkit.toml`), `blocked_staged_globs = [".env", ".env.*", "!.env.example", ".stewardkit.local.toml", "*.db", "*.sqlite", "*.sqlite3", "*.pem", "*.key"]`.
   - `[stewardkit.bar]`: `protected_files = ["docs/intent.md"]`, `exempt_review_files = ["docs/findings.md", "docs/nits"]`, `no_test_figures_in_docs = true`, `require_tests_doc_parity = true`.
   - `[stewardkit.hygiene]`: `min_free_disk_gb = 5.0`, `max_followups_before_checkin = 2`, `allow_overnight_loops = false`.
   - `[stewardkit.specialists]`: supports both external cache (`storage = "cache"`) and version-controlled team specialists (`storage = "repo"`, `repo_dir = ".stewardkit/specialists"`). Changes to `.stewardkit.toml` and `.stewardkit/specialists/` are releasable product/workflow configuration changes and target `release/next`.

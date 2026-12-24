@@ -292,20 +292,24 @@ func renderCoordinatorRecommendationLines(sr *skills.DiffSkillRouting) []string 
 		b := rec.Binding
 		switch {
 		case b.Matched && b.TailoredSkill != nil:
+			safeName := prescreens.SanitizeSubprocessErrorText(b.TailoredSkill.Name)
+			safePath := prescreens.SanitizeSubprocessErrorText(b.TailoredSkill.Path)
+			citeSpan := fmt.Sprintf("Loaded skill: %s (%s) [tailored]", safeName, safePath)
 			out = append(out, fmt.Sprintf(
-				"- **Coordinator Skill:** %s (%s [tailored]) — cite `Loaded skill: %s (%s) [tailored]`",
-				renderInlineCode(prescreens.SanitizeSubprocessErrorText(b.TailoredSkill.Name)),
+				"- **Coordinator Skill:** %s (%s [tailored]) — cite %s",
+				renderInlineCode(safeName),
 				renderInlineCode(b.TailoredSkill.Storage),
-				mdutil.SanitizeInlineControlChars(prescreens.SanitizeSubprocessErrorText(b.TailoredSkill.Name)),
-				mdutil.SanitizeInlineControlChars(prescreens.SanitizeSubprocessErrorText(b.TailoredSkill.Path)),
+				renderInlineCode(citeSpan),
 			))
 		case b.Matched && len(b.Matches) > 0:
 			top := b.Matches[0]
+			safeName := prescreens.SanitizeSubprocessErrorText(top.Name)
+			safePath := prescreens.SanitizeSubprocessErrorText(top.Path)
+			citeSpan := fmt.Sprintf("Loaded skill: %s (%s)", safeName, safePath)
 			out = append(out, fmt.Sprintf(
-				"- **Coordinator Skill:** %s (`installed`) — cite `Loaded skill: %s (%s)`",
-				renderInlineCode(prescreens.SanitizeSubprocessErrorText(top.Name)),
-				mdutil.SanitizeInlineControlChars(prescreens.SanitizeSubprocessErrorText(top.Name)),
-				mdutil.SanitizeInlineControlChars(prescreens.SanitizeSubprocessErrorText(top.Path)),
+				"- **Coordinator Skill:** %s (`installed`) — cite %s",
+				renderInlineCode(safeName),
+				renderInlineCode(citeSpan),
 			))
 		case b.Source == "tailor_required":
 			out = append(out, fmt.Sprintf("- **Coordinator Skill:** _tailor required_ (%s)", renderInlineCode(b.TailorReason)))

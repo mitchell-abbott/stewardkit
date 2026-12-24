@@ -92,14 +92,14 @@ func simplifySummaryRow(scope string, ownerCheckin bool, sr *simplify.SimplifyRe
 	}
 }
 
-func auditStatusRow(name, modeKey, boolKey string, enabled, required bool, requiredDetail func() string) [3]string {
+func auditStatusRow(name, disabledDetail, cleanDetail string, enabled, required bool, requiredDetail func() string) [3]string {
 	if !enabled {
-		return [3]string{"INFO", name, fmt.Sprintf(`disabled (%s = "off" / %s = false)`, modeKey, boolKey)}
+		return [3]string{"INFO", name, disabledDetail}
 	}
 	if required {
 		return [3]string{"WARN", name, requiredDetail()}
 	}
-	return [3]string{"INFO", name, fmt.Sprintf("no %s-sensitive surfaces detected", name)}
+	return [3]string{"INFO", name, cleanDetail}
 }
 
 func auditStatusPairRows(
@@ -109,8 +109,8 @@ func auditStatusPairRows(
 	perfDetail func() string,
 ) [][3]string {
 	return [][3]string{
-		auditStatusRow("security", "bar.security_audit_mode", "bar.security_audit", secEnabled, secRequired, secDetail),
-		auditStatusRow("performance", "bar.performance_audit_mode", "bar.performance_audit", perfEnabled, perfRequired, perfDetail),
+		auditStatusRow("security", `disabled (bar.security_audit_mode = "off" / bar.security_audit = false)`, "no security-sensitive surfaces detected", secEnabled, secRequired, secDetail),
+		auditStatusRow("performance", `disabled (bar.performance_audit_mode = "off" / bar.performance_audit = false)`, "no performance-sensitive surfaces detected", perfEnabled, perfRequired, perfDetail),
 	}
 }
 
@@ -154,38 +154,37 @@ func triggerAuditDetail[T any](triggers []T, category func(T) string) func() str
 }
 
 func sweepAuditStatusRows(report *sweepprep.SweepPrepReport) [][3]string {
-	rows := auditStatusPairRows(
-		report.SecurityAuditEnabled,
-		report.SecurityAuditRequired,
-		triggerAuditDetail(report.SecurityTriggers, func(t skills.SecurityTrigger) string { return t.Category }),
-		report.PerformanceAuditEnabled,
-		report.PerformanceAuditRequired,
-		triggerAuditDetail(report.PerformanceTriggers, func(t skills.PerformanceTrigger) string { return t.Category }),
+	return append(
+		auditStatusPairRows(
+			report.SecurityAuditEnabled,
+			report.SecurityAuditRequired,
+			triggerAuditDetail(report.SecurityTriggers, func(t skills.SecurityTrigger) string { return t.Category }),
+			report.PerformanceAuditEnabled,
+			report.PerformanceAuditRequired,
+			triggerAuditDetail(report.PerformanceTriggers, func(t skills.PerformanceTrigger) string { return t.Category }),
+		),
+		auditStatusRow(
+			"verifier",
+			`disabled (bar.verifier_audit_mode = "off")`,
+			"no CLI/UI/E2E verification surfaces detected",
+			report.VerifierAuditEnabled,
+			report.VerifierAuditRequired,
+			triggerAuditDetail(report.VerifierTriggers, func(t skills.VerifierTrigger) string { return t.Category }),
+		),
+		auditStatusRow(
+			"release",
+			`disabled (bar.release_audit_mode = "off")`,
+			"no release/packaging surfaces detected",
+			report.ReleaseAuditEnabled,
+			report.ReleaseAuditRequired,
+			triggerAuditDetail(report.ReleaseTriggers, func(t skills.ReleaseTrigger) string { return t.Category }),
+		),
 	)
-	verifierRow := func() [3]string {
-		if !report.VerifierAuditEnabled {
-			return [3]string{"INFO", "verifier", `disabled (bar.verifier_audit_mode = "off")`}
-		}
-		if report.VerifierAuditRequired {
-			return [3]string{"WARN", "verifier", triggerAuditDetail(report.VerifierTriggers, func(t skills.VerifierTrigger) string { return t.Category })()}
-		}
-		return [3]string{"INFO", "verifier", "no CLI/UI/E2E verification surfaces detected"}
-	}()
-	releaseRow := func() [3]string {
-		if !report.ReleaseAuditEnabled {
-			return [3]string{"INFO", "release", `disabled (bar.release_audit_mode = "off")`}
-		}
-		if report.ReleaseAuditRequired {
-			return [3]string{"WARN", "release", triggerAuditDetail(report.ReleaseTriggers, func(t skills.ReleaseTrigger) string { return t.Category })()}
-		}
-		return [3]string{"INFO", "release", "no release/packaging surfaces detected"}
-	}()
-	return append(rows, verifierRow, releaseRow)
 }
 
 func validateSweepPrepFlagConflicts(
 	flags *pflag.FlagSet,
-	freezeFlag, unfreezeFlag, preCommit, baseline, simplifyMode, noAutoRefs, noPrescreens bool,
+	freezeFlag, unfreezeFlag, preCommit, baseline, simplifyMode, noAutoRefs, noPrescreens, forceVerifierAudit, forceReleaseAudit bool,
 	scopePaths, grepPatterns []string,
 ) error {
 	hasScope := len(scopePaths) > 0
@@ -215,6 +214,8 @@ func validateSweepPrepFlagConflicts(
 		{baseline && len(grepPatterns) > 0, "cannot combine --baseline with --grep"},
 		{baseline && noAutoRefs, "cannot combine --baseline with --no-auto-refs"},
 		{baseline && noPrescreens, "cannot combine --baseline with --no-prescreens"},
+		{baseline && forceVerifierAudit, "cannot combine --baseline with --force-verifier-audit"},
+		{baseline && forceReleaseAudit, "cannot combine --baseline with --force-release-audit"},
 	}
 	for _, r := range rules {
 		if r.conflict {
@@ -264,7 +265,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 			flags := cmd.Flags()
 			if err := validateSweepPrepFlagConflicts(
 				flags,
-				freezeFlag, unfreezeFlag, preCommit, baseline, simplifyMode, noAutoRefs, noPrescreens,
+				freezeFlag, unfreezeFlag, preCommit, baseline, simplifyMode, noAutoRefs, noPrescreens, forceVerifierAudit, forceReleaseAudit,
 				scopePaths, grepPatterns,
 			); err != nil {
 				return a.emitError("sweep-prep", err, common.asJSON)
@@ -335,8 +336,6 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 					ScopePaths:            scopePaths,
 					ForceSecurityAudit:    forceSecurityAudit,
 					ForcePerformanceAudit: forcePerformanceAudit,
-					ForceVerifierAudit:    forceVerifierAudit,
-					ForceReleaseAudit:     forceReleaseAudit,
 					Harnesses:             selectedHarnesses,
 				})
 				if err != nil {

@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `fix/pre-v200-release-hardening` | Dec 23, 2026, 3:09 PM CST | Completed (Dec 23, 2026, 5:41 PM CST) | Pre-v2.0.0 security hardening, resolved-nits archive, and zero-PR-until-clean release audit rule closure — Step (3) branch-scoped sweep and Step (4) full-release-scope (main..HEAD) independent security audit cleared 0 Critical \| 0 High \| 0 Medium \| 0 Low. |
+| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | In Progress (Round 2) | Pre-v2.0.0 security hardening, resolved-nits archive, and zero-PR-until-clean release audit rule closure — Step (3) branch-scoped sweep and Step (4) full-release-scope (main..HEAD) independent security audit cleared 0 Critical \| 0 High \| 0 Medium \| 0 Low. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -23,6 +23,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 23, 2026, 10:00 AM CST):** internal/hooks/guard_subagent.go — Unified abs-path os.Root confinement checking lexicalRelWithinResolvedRoot before ValidateDirPathNoSymlinkLeaf to block in-repo intermediate symlink bypasses and remove duplicated confinement clone
 - **Round 2 Frozen Re-Review, Independent Triage, & Round 3 Class Fixes (Dec 23, 2026, 10:28 AM CST):** internal/hooks/guard_subagent.go — Eliminated quadratic prefix re-scanning in extractLoadedSkillDomainsFromText via monotonic prefixScanned cursor and lossless .md precheck in extractSubagentSkillPaths
 - **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 23, 2026, 3:09 PM CST):** internal/gitutil/staged.go:1104-1126 — LoadPrefix passed unnormalized gitPrefix to ListStagedEntries while caching normalized normPrefix in s.queried; fixed via shared normalizeStagedGitPath before CheckAncestors/ListStagedEntries and pinning tests in engines_test.go.
+- **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 23, 2026, 8:33 PM CST):** internal/skills/presets.go — Fail-closed Tier 1 repo coordinator validation and security confinement in ResolveCoordinatorBindingReadOnly and probeExistingDomainReadOnly (never falling through to Tier 2/3), plus compact-reminder fail-closed parity.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -33,6 +34,17 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R7-2` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — replaced inline git -c alias.* unwrapping with strict fail-closed shell_parse_limit (before allow-once) across all inline alias channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*), eliminating custom alias splitting and chained-alias bypasses. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `W2A-R1-D1` | Dropped | — | Dropped | Security SEC-2A-2 — Dropped: Duplicate of W2A-R1-2 (PERF-R1-1). (Dec 21, 2026, 11:57 PM CST) |
 | `W2A-R1-D2` | Dropped | — | Dropped | Code Review coverage.md note — Dropped: Out-of-bar — expected consequence of owner-approved Wave 2A D-A1/D-A3 purge unifying Python onto statement-level DocReaderModeLexer. (Dec 21, 2026, 11:57 PM CST) |
+| `F1` | Keep | Bar #3 (Safety/Security) | Fixed | internal/skills/presets.go — Fail-closed Tier 1 repo coordinator validation and security confinement in ResolveCoordinatorBindingReadOnly and probeExistingDomainReadOnly (never falling through to Tier 2/3), plus compact-reminder fail-closed parity. |
+| `F2` | Keep | Bar #1 (Bug) | Fixed | internal/skills/presets.go — Omit implicit coordinator auto-append/pause under light profile in MatchSkillsForPresetOrDomains. |
+| `F3` | Keep | Bar #1 (Bug) | Fixed | internal/cli/sweep_prep.go, internal/sweepprep/baseline.go — Reject --force-verifier-audit and --force-release-audit when combined with --baseline fail-closed. |
+| `F4` | Keep | Bar #3 (Safety/Security) | Fixed | internal/cli/user_config.go, internal/config/set_tier.go — Defense-in-depth secret redaction across user-config set-tier human/JSON output and TOML error diagnostics. |
+| `F5` | Keep | Bar #1 (Bug) | Fixed | internal/hooks/guard_subagent.go — Harden subagent model_below_floor evaluation and bound-domain floor resolution. |
+| `F6` | Keep | Bar #3 (Safety/Security) | Fixed | internal/sweepprep/render.go — Use dynamic inline-code backtick fencing on rendered coordinator citation lines. |
+| `F7` | Keep | Bar #4 (Incorrect docs) | Fixed | skills/steward-init/SKILL.md, docs/configuration.md, README.md — Align minimal vs --full .stewardkit.toml serialization documentation 1:1 with config.DumpConfig. |
+| `F8` | Keep | Bar #4 (Incorrect docs) | Fixed | SECURITY.md — Update 4-layer config boundary to document all 11 personal/machine keys, the 6 locked [stewardkit.specialists] keys, and fail-closed ConfigError rejection of specialists.tier_map in shared .stewardkit.toml. |
+| `F9` | Keep | Bar #4 (Incorrect docs) | Fixed | .stewardkit/specialists/*/SKILL.md — Sync coordinator DomainMinFloor list, add check-docs-parity to coordinator/systems-cli tools lists, update stale 8-key local-allowlist text to 11-key allowlist + shared tier_map ban across all affected repo specialists, and bump generated_at on edited bodies. |
+| `F10` | Keep | Bar #4 (Incorrect docs) | Fixed | docs/configuration.md, README.md, docs/how-it-works.md — Restore CLI, pass, and JSON schema docs parity (12 profile defaults, sweep-prep/sweep-stamp/sweep-verify/hooks compact-reminder verifier, release-manager, coordinator, tier_map, and model/effort floor fields). |
+| `S1-S6` | Keep | Bar #1 (Simplification) | Fixed | internal/cli/{skills,skills_tailor,sweep_prep}.go, internal/skills/{presets,routing}.go, internal/hooks/guard_subagent.go — Apply Round 1 lossless simplifications S1-S6 (shared uniqueTriggerPaths, unified auditStatusRow, buildValidatedCoordinatorMatch, and redundant-helper cleanup). |
 
 ## Completed Branches
 

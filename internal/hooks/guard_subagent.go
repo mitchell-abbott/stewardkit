@@ -865,16 +865,6 @@ func resolveSubagentBoundInfo(
 	return subagentBoundResolution{skillCapExceeded: skillCapExceeded}
 }
 
-func resolveSubagentBoundDomains(
-	prompts, taskTexts []string,
-	resolvedRoot string,
-	cfg *config.Config,
-	opts GuardOptions,
-) (loadedDomains []string, boundDomain string, skillCapExceeded bool) {
-	res := resolveSubagentBoundInfo(prompts, taskTexts, resolvedRoot, cfg, opts)
-	return res.loadedDomains, res.boundDomain, res.skillCapExceeded
-}
-
 func modelListContains(models []string, target string) bool {
 	trimmed := strings.TrimSpace(target)
 	if trimmed == "" {
@@ -962,40 +952,50 @@ func evaluateSubagentModelFloor(
 	if len(modelVals) == 0 {
 		return nil, advisory
 	}
-	reqModel := strings.TrimSpace(modelVals[0])
-	if reqModel == "" || strings.EqualFold(reqModel, "inherit") {
-		return nil, advisory
-	}
 
-	domainOverride, inAnyTierMap, maxTier := resolveTierMapModelMaxTier(reqModel, bound.boundDomain, cfg.Specialists.TierMap)
-	if domainOverride {
+	hasNonInheritModel := false
+	allSatisfied := true
+	for _, rawModel := range modelVals {
+		reqModel := strings.TrimSpace(rawModel)
+		if reqModel == "" || strings.EqualFold(reqModel, "inherit") {
+			continue
+		}
+		hasNonInheritModel = true
+
+		domainOverride, inAnyTierMap, maxTier := resolveTierMapModelMaxTier(reqModel, bound.boundDomain, cfg.Specialists.TierMap)
+		if domainOverride {
+			continue
+		}
+		if !inAnyTierMap || maxTier == "" {
+			allSatisfied = false
+			continue
+		}
+		if !config.ModelTierMeetsFloor(maxTier, minTier) {
+			safeModel := prescreens.RedactSecretsInText(reqModel)
+			safeMaxTier := prescreens.RedactSecretsInText(maxTier)
+			safeMinTier := prescreens.RedactSecretsInText(minTier)
+			safeDom := prescreens.RedactSecretsInText(bound.boundDomain)
+			return &requiredAllowOnce{
+				action: sweepreceipt.AllowActionAll,
+				rule:   "model_below_floor",
+				reason: fmt.Sprintf(
+					"subagent spawn blocked: model %q resolves to max tier %q in specialists.tier_map, below minimum floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s model, add a personal tier_map.<harness>.domains.%s override, or grant a single-use exception via 'stewardkit hooks allow-once --action all --reason \"...\"'",
+					safeModel,
+					safeMaxTier,
+					safeMinTier,
+					safeDom,
+					recTier,
+					recEffort,
+					safeMinTier,
+					safeDom,
+				),
+			}, ""
+		}
+	}
+	if hasNonInheritModel && allSatisfied {
 		return nil, ""
 	}
-	if !inAnyTierMap || maxTier == "" {
-		return nil, advisory
-	}
-	if !config.ModelTierMeetsFloor(maxTier, minTier) {
-		safeModel := prescreens.RedactSecretsInText(reqModel)
-		safeMaxTier := prescreens.RedactSecretsInText(maxTier)
-		safeMinTier := prescreens.RedactSecretsInText(minTier)
-		safeDom := prescreens.RedactSecretsInText(bound.boundDomain)
-		return &requiredAllowOnce{
-			action: sweepreceipt.AllowActionAll,
-			rule:   "model_below_floor",
-			reason: fmt.Sprintf(
-				"subagent spawn blocked: model %q resolves to max tier %q in specialists.tier_map, below minimum floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s model, add a personal tier_map.<harness>.domains.%s override, or grant a single-use exception via 'stewardkit hooks allow-once --action all --reason \"...\"'",
-				safeModel,
-				safeMaxTier,
-				safeMinTier,
-				safeDom,
-				recTier,
-				recEffort,
-				safeMinTier,
-				safeDom,
-			),
-		}, ""
-	}
-	return nil, ""
+	return nil, advisory
 }
 
 func loadedSkillClauseEnd(after string) int {

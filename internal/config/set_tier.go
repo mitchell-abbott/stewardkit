@@ -517,7 +517,7 @@ func SetUserConfigTierMapTOML(text, label string, opts SetTierMapOptions) (*SetT
 			return nil, err
 		}
 		action = "removed"
-		detail = fmt.Sprintf("removed %s", target.targetName)
+		detail = fmt.Sprintf("removed %s", prescreens.RedactSecretsInText(target.targetName))
 	} else {
 		formattedVal := formatTierMapTOMLValue(target.models)
 		switch {
@@ -560,7 +560,7 @@ func SetUserConfigTierMapTOML(text, label string, opts SetTierMapOptions) (*SetT
 			updated = text + block.String()
 		}
 		action = "updated"
-		detail = fmt.Sprintf("set %s = %s", target.targetName, formattedVal)
+		detail = fmt.Sprintf("set %s = %s", prescreens.RedactSecretsInText(target.targetName), prescreens.RedactSecretsInText(formattedVal))
 	}
 
 	newParsed, err := decodeTOMLMap(updated, label)
