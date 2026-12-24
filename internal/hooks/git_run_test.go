@@ -1213,11 +1213,21 @@ func TestPreCommitAutoFixVerifyReceiptProfiles(t *testing.T) {
 			runTestGit(t, repo, "add", "app.go")
 			runTestGit(t, repo, "commit", "-m", "initial feature commit")
 			headSHA := runTestGit(t, repo, "rev-parse", "HEAD")
-			seedFindingsReceipt(t, repo, home, env, cfg, headSHA)
 
-			// Stage a non-exempt fix on top of HEAD.
+			// R4-F9: before any receipt exists for HEAD, pre-commit skips fix_verify_receipt cleanly.
 			writeTestFile(t, filepath.Join(repo, "app.go"), "package main\nfunc f() int { return 2 }\n", 0o644)
 			runTestGit(t, repo, "add", "app.go")
+			resNoRec, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: env})
+			if err != nil {
+				t.Fatalf("RunGitHook(pre-commit without receipt): %v", err)
+			}
+			for _, c := range resNoRec.Checks {
+				if c.Name == "fix_verify_receipt" {
+					t.Errorf("expected no fix_verify_receipt when HEAD has no receipt, got %+v", c)
+				}
+			}
+
+			seedFindingsReceipt(t, repo, home, env, cfg, headSHA)
 
 			res, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: env})
 			if err != nil {

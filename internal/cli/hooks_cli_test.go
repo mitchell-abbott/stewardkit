@@ -479,6 +479,54 @@ func TestHooksGuardCompactReminderHarnessAndAllowOnceCLI(t *testing.T) {
 			t.Fatalf("human compact-reminder failed: code=%d out=%s err=%s", code, crHuman, crHumanErr)
 		}
 
+		// R4-F4: explicit --format claude --harness claude (without --json) emits valid Claude JSON with hookSpecificOutput.additionalContext.
+		for _, ev := range []string{"PreCompact", "SessionStart"} {
+			t.Run("format_claude_json_"+ev, func(t *testing.T) {
+				code, out, errOut := runCLI(t, nil, "hooks", "compact-reminder", repo, "--event", ev, "--format", "claude", "--harness", "claude", "--home", home)
+				if code != 0 {
+					t.Fatalf("compact-reminder --event %s --format claude failed (%d): out=%s err=%s", ev, code, out, errOut)
+				}
+				var wire map[string]any
+				if err := json.Unmarshal([]byte(out), &wire); err != nil {
+					t.Fatalf("compact-reminder --event %s --format claude emitted non-JSON: %v\n%s", ev, err, out)
+				}
+				hso, ok := wire["hookSpecificOutput"].(map[string]any)
+				if !ok {
+					t.Fatalf("compact-reminder --event %s --format claude missing hookSpecificOutput: %+v", ev, wire)
+				}
+				ac, _ := hso["additionalContext"].(string)
+				if !strings.Contains(ac, "StewardKit Workflow Reminder ("+ev+")") {
+					t.Fatalf("compact-reminder --event %s --format claude unexpected additionalContext: %q", ev, ac)
+				}
+			})
+		}
+
+		// UX: hooks allow-once --help includes model-inherit, human output shows INFO repo, and non-git target shows WARN repo_target.
+		t.Run("allow_once_help_repo_info_and_non_git_warn", func(t *testing.T) {
+			code, helpOut, helpErr := runCLI(t, nil, "hooks", "allow-once", "--help")
+			if code != 0 || !strings.Contains(helpOut, "model-inherit") {
+				t.Fatalf("hooks allow-once --help missing model-inherit (code=%d): out=%s err=%s", code, helpOut, helpErr)
+			}
+			code, repoOut, repoErr := runCLI(t, nil, "hooks", "allow-once", "--repo", repo, "--action", "model-inherit", "--reason", "owner approved", "--home", home)
+			if code != 0 {
+				t.Fatalf("hooks allow-once on git repo failed (code=%d): out=%s err=%s", code, repoOut, repoErr)
+			}
+			if !strings.Contains(repoOut, "INFO") || !strings.Contains(repoOut, "repo") || !strings.Contains(repoOut, repo) {
+				t.Errorf("expected INFO repo line with target path in human output:\n%s", repoOut)
+			}
+			if strings.Contains(repoOut, "repo_target") {
+				t.Errorf("did not expect WARN repo_target on git/project repo:\n%s", repoOut)
+			}
+			nonGitDir := t.TempDir()
+			code, ngOut, ngErr := runCLI(t, nil, "hooks", "allow-once", "--repo", nonGitDir, "--action", "all", "--reason", "non-git check", "--home", home)
+			if code != 0 {
+				t.Fatalf("hooks allow-once on non-git dir failed (code=%d): out=%s err=%s", code, ngOut, ngErr)
+			}
+			if !strings.Contains(ngOut, "WARN") || !strings.Contains(ngOut, "repo_target") || !strings.Contains(ngOut, "--repo <path>") {
+				t.Errorf("expected WARN repo_target on non-git dir:\n%s", ngOut)
+			}
+		})
+
 		// 6. sweep-prep --unfreeze releases freeze so subagent edits are allowed again.
 		code, ufOut, ufErr := runCLI(t, nil, "sweep-prep", repo, "--unfreeze", "--home", home, "--json")
 		if code != 0 || !strings.Contains(ufOut, `"active": false`) {

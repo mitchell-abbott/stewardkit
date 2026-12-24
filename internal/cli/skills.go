@@ -132,7 +132,7 @@ func appendCoordinatorGuidanceRows(
 		rows = append(rows, [3]string{
 			"INFO",
 			"tier_map",
-			"optional: configure personal model mappings anytime via `stewardkit user-config set-tier <harness> <tier> <model>`",
+			"optional: configure personal model mappings anytime via `stewardkit user-config set-tier --harness <id> --tier <tier> --model <model>`",
 		})
 	}
 	if redRec.Binding == nil || (!redRec.Binding.Matched && redRec.Binding.Source != "tailor_required") {
@@ -235,13 +235,31 @@ func augmentDiffRoutingWithSimplify(
 	if merr != nil || len(refRouting.Domains) == 0 {
 		return
 	}
-	routing.Domains = append(routing.Domains, refRouting.Domains...)
+	existingDomains := make(map[string]bool, len(routing.Domains))
+	for _, d := range routing.Domains {
+		existingDomains[d.Domain] = true
+	}
+	for _, d := range refRouting.Domains {
+		if !existingDomains[d.Domain] {
+			existingDomains[d.Domain] = true
+			routing.Domains = append(routing.Domains, d)
+		}
+	}
 	for _, u := range refRouting.UnmatchedDomains {
 		if !slices.Contains(routing.UnmatchedDomains, u) {
 			routing.UnmatchedDomains = append(routing.UnmatchedDomains, u)
 		}
 	}
-	routing.TailorRequiredDomains = append(routing.TailorRequiredDomains, refRouting.TailorRequiredDomains...)
+	existingTailor := make(map[string]bool, len(routing.TailorRequiredDomains))
+	for _, td := range routing.TailorRequiredDomains {
+		existingTailor[td.Domain] = true
+	}
+	for _, td := range refRouting.TailorRequiredDomains {
+		if !existingTailor[td.Domain] {
+			existingTailor[td.Domain] = true
+			routing.TailorRequiredDomains = append(routing.TailorRequiredDomains, td)
+		}
+	}
 	if refRouting.PauseRequired {
 		routing.PauseRequired = true
 	}

@@ -31,6 +31,7 @@ const (
 	maxSubagentResponseBytes       = 1 << 20 // 1 MiB
 	maxDiscoveredSpecialistDomains = 64
 	maxSubagentSkillPathChecks     = 64
+	maxSubagentSwarmWorkers        = 64
 
 	maxSubagentPromptScanBytes           = 1 << 20 // 1 MiB
 	maxSubagentDelimTokenBytes           = 512
@@ -852,69 +853,132 @@ type subagentBoundResolution struct {
 	invalidSkillReason string
 }
 
-func resolveSubagentBoundInfo(
+type subagentSkillResolver struct {
+	resolvedRoot      string
+	rootHandle        *os.Root
+	cfg               *config.Config
+	opts              GuardOptions
+	caseInsensitive   bool
+	metaCache         map[string]boundSkillMeta
+	existsCache       map[string]bool
+	hardBlockerCache  []string
+	hardBlockerLoaded bool
+	loadedChecks      int
+	passiveChecks     int
+}
+
+func newSubagentSkillResolver(resolvedRoot string, cfg *config.Config, opts GuardOptions) *subagentSkillResolver {
+	r := &subagentSkillResolver{
+		resolvedRoot:    resolvedRoot,
+		cfg:             cfg,
+		opts:            opts,
+		caseInsensitive: isCaseInsensitivePlatform(opts.Platform),
+		metaCache:       make(map[string]boundSkillMeta, 8),
+		existsCache:     make(map[string]bool, 8),
+	}
+	if resolvedRoot != "" {
+		if rh, err := fsutil.OpenVerifiedDirRoot(resolvedRoot); err == nil {
+			r.rootHandle = rh
+		}
+	}
+	return r
+}
+
+func (r *subagentSkillResolver) close() {
+	if r != nil && r.rootHandle != nil {
+		_ = r.rootHandle.Close()
+		r.rootHandle = nil
+	}
+}
+
+func (r *subagentSkillResolver) hasExistingRegularSkillFile(candidates []string) bool {
+	if len(candidates) == 0 {
+		return false
+	}
+	for _, raw := range candidates {
+		if exists, cached := r.existsCache[raw]; cached {
+			if exists {
+				return true
+			}
+			continue
+		}
+		expanded, ok := expandSkillTildePath(raw, r.opts.HomeDir)
+		if !ok {
+			r.existsCache[raw] = false
+			continue
+		}
+		var exists bool
+		if filepath.IsAbs(expanded) {
+			exists = isRegularNonSymlinkAbsSkill(expanded, r.resolvedRoot, r.opts.Platform, r.rootHandle)
+		} else {
+			exists = isRegularNonSymlinkRelSkill(r.rootHandle, expanded)
+		}
+		r.existsCache[raw] = exists
+		if exists {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *subagentSkillResolver) resolveBoundInfo(
 	ctx context.Context,
 	prompts, taskTexts []string,
-	resolvedRoot string,
-	cfg *config.Config,
-	opts GuardOptions,
 ) subagentBoundResolution {
 	if len(prompts) == 0 {
 		return subagentBoundResolution{}
 	}
-	var rootHandle *os.Root
-	if resolvedRoot != "" {
-		if rh, err := fsutil.OpenVerifiedDirRoot(resolvedRoot); err == nil {
-			rootHandle = rh
-			defer rootHandle.Close()
-		}
-	}
 
-	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
-	metaCache := make(map[string]boundSkillMeta, 8)
 	domainMeta := make(map[string]boundSkillMeta, 4)
-	var hardBlockerCache []string
-	hardBlockerLoaded := false
-	loadedChecks := 0
-	passiveChecks := 0
 	skillCapExceeded := false
 	reservedStewardRef := false
 	invalidSkillReason := ""
 
+	recordDomainMeta := func(meta boundSkillMeta) {
+		if meta.domain != "" {
+			if prev, exists := domainMeta[meta.domain]; !exists || (prev.tier == "" && meta.tier != "") || (prev.effort == "" && meta.effort != "") {
+				domainMeta[meta.domain] = meta
+			}
+		}
+	}
+
 	resolveWithBudget := func(raw string, fromLoadedClause bool) (string, bool) {
-		if meta, cached := metaCache[raw]; cached {
+		if meta, cached := r.metaCache[raw]; cached {
 			if meta.reservedSteward {
 				reservedStewardRef = true
+				return "", false
 			}
 			if meta.invalidReason != "" && invalidSkillReason == "" {
 				invalidSkillReason = meta.invalidReason
 			}
+			recordDomainMeta(meta)
 			return meta.domain, meta.domain != ""
 		}
 		if fromLoadedClause {
-			if loadedChecks >= maxSubagentSkillPathChecks {
+			if r.loadedChecks >= maxSubagentSkillPathChecks {
 				skillCapExceeded = true
 				return "", false
 			}
-			loadedChecks++
+			r.loadedChecks++
 		} else {
-			if passiveChecks >= maxSubagentSkillPathChecks {
+			if r.passiveChecks >= maxSubagentSkillPathChecks {
 				return "", false
 			}
-			passiveChecks++
+			r.passiveChecks++
 		}
 		data, repoRel, parentBase, oversize, ok := readRegularNonSymlinkSkill(
-			rootHandle, raw, resolvedRoot, opts, skills.MaxSkillReadBytes,
+			r.rootHandle, raw, r.resolvedRoot, r.opts, skills.MaxSkillReadBytes,
 		)
+		r.existsCache[raw] = ok
 		if !ok {
-			metaCache[raw] = boundSkillMeta{}
+			r.metaCache[raw] = boundSkillMeta{}
 			return "", false
 		}
 		meta := resolveSkillMetaFromData(
-			ctx, raw, data, oversize, repoRel, parentBase, resolvedRoot, rootHandle, cfg, opts, caseInsensitive,
-			&hardBlockerCache, &hardBlockerLoaded,
+			ctx, raw, data, oversize, repoRel, parentBase, r.resolvedRoot, r.rootHandle, r.cfg, r.opts, r.caseInsensitive,
+			&r.hardBlockerCache, &r.hardBlockerLoaded,
 		)
-		metaCache[raw] = meta
+		r.metaCache[raw] = meta
 		if meta.reservedSteward {
 			reservedStewardRef = true
 			return "", false
@@ -922,11 +986,7 @@ func resolveSubagentBoundInfo(
 		if meta.invalidReason != "" && invalidSkillReason == "" {
 			invalidSkillReason = meta.invalidReason
 		}
-		if meta.domain != "" {
-			if prev, exists := domainMeta[meta.domain]; !exists || (prev.tier == "" && meta.tier != "") || (prev.effort == "" && meta.effort != "") {
-				domainMeta[meta.domain] = meta
-			}
-		}
+		recordDomainMeta(meta)
 		return meta.domain, meta.domain != ""
 	}
 	resolveLoaded := func(raw string) (string, bool) {
@@ -941,7 +1001,7 @@ func resolveSubagentBoundInfo(
 	hasAuthorPrompt := false
 	remainingBytes := maxSubagentPromptScanBytes
 	for _, prompt := range prompts {
-		if isValidSpecialistAuthorPrompt(prompt, resolvedRoot, cfg, opts) {
+		if isValidSpecialistAuthorPrompt(prompt, r.resolvedRoot, r.cfg, r.opts) {
 			hasAuthorPrompt = true
 			// If a specialist-author SKILL.md already exists on disk and is referenced,
 			// inspect its frontmatter best-effort without failing bootstrap or letting
@@ -1072,9 +1132,9 @@ type swarmWorkerSpec struct {
 	types   []string
 }
 
-func extractNestedSwarmWorkers(toolInput map[string]any) []swarmWorkerSpec {
+func extractNestedSwarmWorkers(toolInput map[string]any) (workers []swarmWorkerSpec, workerCapExceeded bool, promptCapExceeded bool, rawPromptBytes int) {
 	if len(toolInput) == 0 {
-		return nil
+		return nil, false, false, 0
 	}
 	var out []swarmWorkerSpec
 	remainingBytes := maxSubagentPromptScanBytes
@@ -1092,23 +1152,30 @@ func extractNestedSwarmWorkers(toolInput map[string]any) []swarmWorkerSpec {
 			if !ok {
 				continue
 			}
+			if len(out) >= maxSubagentSwarmWorkers {
+				return out, true, promptCapExceeded, rawPromptBytes
+			}
 			var w swarmWorkerSpec
 			for _, p := range extractAllStringFields(m, subagentPromptKeys) {
-				if remainingBytes <= 0 {
-					break
+				rawPromptBytes += len(p)
+				if rawPromptBytes > maxSubagentPromptScanBytes {
+					promptCapExceeded = true
 				}
-				if len(p) > remainingBytes {
-					p = p[:remainingBytes]
+				if remainingBytes > 0 {
+					kept := p
+					if len(kept) > remainingBytes {
+						kept = kept[:remainingBytes]
+					}
+					remainingBytes -= len(kept)
+					w.prompts = append(w.prompts, kept)
 				}
-				remainingBytes -= len(p)
-				w.prompts = append(w.prompts, p)
 			}
 			w.models = extractAllStringFields(m, subagentModelKeys)
 			w.types = extractAllStringFields(m, subagentTypeKeys)
 			out = append(out, w)
 		}
 	}
-	return out
+	return out, false, promptCapExceeded, rawPromptBytes
 }
 
 func resolveActiveHarnessTierMap(
@@ -1203,9 +1270,42 @@ func formatAllowedTierMapModels(boundDomain, minTier string, hm config.HarnessTi
 	return strings.Join(allowed, ", ")
 }
 
+func quoteShellPathArg(raw string) string {
+	s := prescreens.RedactSecretsInText(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	needsQuote := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '/' || c == '\\' || c == '.' || c == '_' || c == '-' || c == ':' || c == '+' || c == '@' {
+			continue
+		}
+		needsQuote = true
+		break
+	}
+	if !needsQuote {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func formatAllowOnceCmd(resolvedRoot, action string) string {
+	safeAction := prescreens.RedactSecretsInText(strings.TrimSpace(action))
+	if safeAction == "" {
+		safeAction = sweepreceipt.AllowActionAll
+	}
+	repoArg := ""
+	if q := quoteShellPathArg(resolvedRoot); q != "" {
+		repoArg = " --repo " + q
+	}
+	return fmt.Sprintf("stewardkit hooks allow-once --action %s%s --reason \"...\"", safeAction, repoArg)
+}
+
 func evaluateSingleWorkerModels(
 	modelVals []string,
-	toolLower, effectiveFormat string,
+	resolvedRoot, toolLower, effectiveFormat string,
 	bound subagentBoundResolution,
 	cfg *config.Config,
 ) (reqAllow *requiredAllowOnce, advisoryContext string) {
@@ -1253,13 +1353,14 @@ func evaluateSingleWorkerModels(
 					action: sweepreceipt.AllowActionModelInherit,
 					rule:   "model_below_floor",
 					reason: fmt.Sprintf(
-						"subagent spawn blocked: literal model tier %q is below minimum floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s tier/model or grant a single-use exception via 'stewardkit hooks allow-once --action model-inherit --reason \"...\"'",
+						"subagent spawn blocked: literal model tier %q is below minimum floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s tier/model or grant a single-use exception via '%s'",
 						prescreens.RedactSecretsInText(reqModel),
 						prescreens.RedactSecretsInText(minTier),
 						safeDom,
 						recTier,
 						recEffort,
 						prescreens.RedactSecretsInText(minTier),
+						formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionModelInherit),
 					),
 				}, ""
 			}
@@ -1282,7 +1383,7 @@ func evaluateSingleWorkerModels(
 					action: sweepreceipt.AllowActionModelInherit,
 					rule:   "model_below_floor",
 					reason: fmt.Sprintf(
-						"subagent spawn blocked: model %q is not mapped in specialists.tier_map for active harness %q and cannot satisfy minimum floor %q for bound specialist domain %q (allowed: %s); use a mapped >= %s model, add a personal tier_map.<harness>.domains.%s override, or grant a single-use exception via 'stewardkit hooks allow-once --action model-inherit --reason \"...\"'",
+						"subagent spawn blocked: model %q is not mapped in specialists.tier_map for active harness %q and cannot satisfy minimum floor %q for bound specialist domain %q (allowed: %s); use a mapped >= %s model, add a personal tier_map.<harness>.domains.%s override, or grant a single-use exception via '%s'",
 						prescreens.RedactSecretsInText(reqModel),
 						prescreens.RedactSecretsInText(effectiveFormat),
 						prescreens.RedactSecretsInText(minTier),
@@ -1290,6 +1391,7 @@ func evaluateSingleWorkerModels(
 						allowed,
 						prescreens.RedactSecretsInText(minTier),
 						safeDom,
+						formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionModelInherit),
 					),
 				}, ""
 			}
@@ -1301,7 +1403,7 @@ func evaluateSingleWorkerModels(
 				action: sweepreceipt.AllowActionModelInherit,
 				rule:   "model_below_floor",
 				reason: fmt.Sprintf(
-					"subagent spawn blocked: model %q resolves to max tier %q in specialists.tier_map, below minimum floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s model, add a personal tier_map.<harness>.domains.%s override, or grant a single-use exception via 'stewardkit hooks allow-once --action model-inherit --reason \"...\"'",
+					"subagent spawn blocked: model %q resolves to max tier %q in specialists.tier_map, below minimum floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s model, add a personal tier_map.<harness>.domains.%s override, or grant a single-use exception via '%s'",
 					prescreens.RedactSecretsInText(reqModel),
 					prescreens.RedactSecretsInText(maxTier),
 					prescreens.RedactSecretsInText(minTier),
@@ -1310,6 +1412,7 @@ func evaluateSingleWorkerModels(
 					recEffort,
 					prescreens.RedactSecretsInText(minTier),
 					safeDom,
+					formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionModelInherit),
 				),
 			}, ""
 		}
@@ -1327,10 +1430,11 @@ func evaluateSingleWorkerModels(
 				action: sweepreceipt.AllowActionModelInherit,
 				rule:   "model_inherit_blocked",
 				reason: fmt.Sprintf(
-					"subagent spawn blocked: explicit model is required for bound specialist domain %q under profile=%s with specialists.model_routing=\"recommended\" (%s); pass an explicit model, set personal/local specialists.model_routing=\"inherit\", or grant a single-use exception via 'stewardkit hooks allow-once --action model-inherit --reason \"...\"'",
+					"subagent spawn blocked: explicit model is required for bound specialist domain %q under profile=%s with specialists.model_routing=\"recommended\" (%s); pass an explicit model, set personal/local specialists.model_routing=\"inherit\", or grant a single-use exception via '%s'",
 					safeDom,
 					prescreens.RedactSecretsInText(profile),
 					hint,
+					formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionModelInherit),
 				),
 			}, ""
 		}
@@ -1347,6 +1451,7 @@ func evaluateSingleWorkerModels(
 
 func evaluateSubagentModelFloor(
 	input GuardInput,
+	resolvedRoot string,
 	bound subagentBoundResolution,
 	models []string,
 	effectiveFormat string,
@@ -1363,7 +1468,7 @@ func evaluateSubagentModelFloor(
 		return nil, ""
 	}
 	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
-	return evaluateSingleWorkerModels(models, toolLower, effectiveFormat, bound, cfg)
+	return evaluateSingleWorkerModels(models, resolvedRoot, toolLower, effectiveFormat, bound, cfg)
 }
 
 func loadedSkillClauseEnd(after string) int {
@@ -1858,36 +1963,6 @@ func isRegularNonSymlinkAbsSkill(rawAbs, resolvedRoot, platform string, rootHand
 	return true
 }
 
-func hasExistingRegularSkillFile(candidates []string, resolvedRoot string, opts GuardOptions) bool {
-	if len(candidates) == 0 {
-		return false
-	}
-	var rootHandle *os.Root
-	if resolvedRoot != "" {
-		if rh, err := fsutil.OpenVerifiedDirRoot(resolvedRoot); err == nil {
-			rootHandle = rh
-			defer rootHandle.Close()
-		}
-	}
-
-	for _, raw := range candidates {
-		expanded, ok := expandSkillTildePath(raw, opts.HomeDir)
-		if !ok {
-			continue
-		}
-		if filepath.IsAbs(expanded) {
-			if isRegularNonSymlinkAbsSkill(expanded, resolvedRoot, opts.Platform, rootHandle) {
-				return true
-			}
-			continue
-		}
-		if isRegularNonSymlinkRelSkill(rootHandle, expanded) {
-			return true
-		}
-	}
-	return false
-}
-
 func verifyNoSymlinkAncestorsInRoot(resolvedRoot, relPosix string) bool {
 	if resolvedRoot == "" || relPosix == "" || hasRawDotDotSegment(relPosix) {
 		return false
@@ -2201,11 +2276,10 @@ func formatUnboundSubagentReason(subagentType string, hasSkillRef, hasExistingSk
 }
 
 func validateSingleSubagentPrompt(
-	prompt, resolvedRoot string,
-	cfg *config.Config,
-	opts GuardOptions,
+	prompt string,
+	resolver *subagentSkillResolver,
 ) (ok, hasSkillRef, hasExistingSkill, hasCitationReq bool) {
-	if isValidSpecialistAuthorPrompt(prompt, resolvedRoot, cfg, opts) {
+	if isValidSpecialistAuthorPrompt(prompt, resolver.resolvedRoot, resolver.cfg, resolver.opts) {
 		return true, true, true, true
 	}
 	skillPaths := extractSubagentSkillPaths(prompt)
@@ -2220,7 +2294,7 @@ func validateSingleSubagentPrompt(
 	}
 	hasSkillRef = len(filteredPaths) > 0
 	hasCitationReq = indexFoldASCII(prompt, "loaded skill:") >= 0
-	hasExistingSkill = hasSkillRef && hasExistingRegularSkillFile(filteredPaths, resolvedRoot, opts)
+	hasExistingSkill = hasSkillRef && resolver.hasExistingRegularSkillFile(filteredPaths)
 	return hasSkillRef && hasExistingSkill && hasCitationReq, hasSkillRef, hasExistingSkill, hasCitationReq
 }
 
@@ -2495,10 +2569,11 @@ func resolveRequiredAllowOnce(
 		event,
 		required[0].rule,
 		fmt.Sprintf(
-			"multiple guards triggered (%s): %s; %s a single-use '--action all' exception via 'stewardkit hooks allow-once --action all --reason \"...\"'",
+			"multiple guards triggered (%s): %s; %s a single-use '--action all' exception via '%s'",
 			strings.Join(ruleNames, ", "),
 			required[0].reason,
 			multiRuleActionPhrase,
+			formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionAll),
 		),
 	), nil
 }
@@ -2908,18 +2983,18 @@ func checkSubagentTypeCompatibility(subagentTypes []string, boundDomain string, 
 			}
 		case "research", "explore":
 			switch boundDomain {
-			case "git-workflow", "documentation", "refactoring", "specialist-author", "debugger":
+			case "git-workflow", "documentation", "specialist-author", "debugger":
 				return &requiredAllowOnce{
 					action: sweepreceipt.AllowActionAll,
 					rule:   "subagent_domain_mismatch",
 					reason: fmt.Sprintf(
-						"subagent type %q cannot bind mutating workflow role %q; bind researcher, architect, a read-only domain, or the matching subsystem stack specialist",
+						"subagent type %q cannot bind mutating workflow role %q; bind researcher, architect, refactoring, a read-only domain, or the matching subsystem stack specialist",
 						prescreens.RedactSecretsInText(rawType),
 						prescreens.RedactSecretsInText(boundDomain),
 					),
 				}
 			default:
-				if boundDomain != "researcher" && boundDomain != "architect" &&
+				if boundDomain != "researcher" && boundDomain != "architect" && boundDomain != "refactoring" &&
 					bp.WriteAuthority != skills.WriteAuthorityScratchpadPropose &&
 					bp.Kind != skills.DomainKindStack &&
 					bp.Kind != skills.DomainKindCustom {
@@ -2927,7 +3002,7 @@ func checkSubagentTypeCompatibility(subagentTypes []string, boundDomain string, 
 						action: sweepreceipt.AllowActionAll,
 						rule:   "subagent_domain_mismatch",
 						reason: fmt.Sprintf(
-							"subagent type %q is incompatible with bound specialist domain %q; bind researcher, architect, a read-only domain, or a stack/custom specialist",
+							"subagent type %q is incompatible with bound specialist domain %q; bind researcher, architect, refactoring, a read-only domain, or a stack/custom specialist",
 							prescreens.RedactSecretsInText(rawType),
 							prescreens.RedactSecretsInText(boundDomain),
 						),
@@ -2956,25 +3031,13 @@ func checkPreToolUseSubagentSpawn(
 	}
 	prompts := extractAllStringFields(input.ToolInput, subagentPromptKeys)
 	taskTexts := extractSubagentTaskStrings(input.ToolInput)
-	workers := extractNestedSwarmWorkers(input.ToolInput)
+	workers, workerCapExceeded, promptCapExceeded, rawWorkerPromptBytes := extractNestedSwarmWorkers(input.ToolInput)
 
 	enforced, repoDomains := isSubagentBindingEnforced(resolvedRoot, cfg, nonGitGlobal)
 	blockedNewActive := cfg.Mode == config.ModeProject && !nonGitGlobal && resolvedRoot != "" && len(cfg.Bar.BlockedNewGlobs) > 0
 
 	if enforced || blockedNewActive {
-		totalScanBytes := 0
-		for _, p := range prompts {
-			totalScanBytes += len(p)
-		}
-		for _, t := range taskTexts {
-			totalScanBytes += len(t)
-		}
-		for _, w := range workers {
-			for _, wp := range w.prompts {
-				totalScanBytes += len(wp)
-			}
-		}
-		if totalScanBytes > maxSubagentPromptScanBytes {
+		if workerCapExceeded {
 			rule := "subagent_domain_mismatch"
 			action := sweepreceipt.AllowActionAll
 			if !enforced {
@@ -2985,11 +3048,37 @@ func checkPreToolUseSubagentSpawn(
 				action: action,
 				rule:   rule,
 				reason: fmt.Sprintf(
-					"subagent spawn blocked: combined prompt and task payload (%d bytes) exceeds the %d-byte (1 MiB) subagent scan limit; shorten the subagent prompt/tasks or grant a single-use '--action %s' exception via 'stewardkit hooks allow-once --action %s --reason \"...\"'",
+					"subagent spawn blocked: nested swarm worker count exceeds the %d-worker safety limit; split swarm launches into smaller batches or grant a single-use '--action %s' exception via '%s'",
+					maxSubagentSwarmWorkers,
+					action,
+					formatAllowOnceCmd(resolvedRoot, action),
+				),
+			}}
+			return resolveRequiredAllowOnce(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, required, "grant")
+		}
+		totalScanBytes := rawWorkerPromptBytes
+		for _, p := range prompts {
+			totalScanBytes += len(p)
+		}
+		for _, t := range taskTexts {
+			totalScanBytes += len(t)
+		}
+		if promptCapExceeded || totalScanBytes > maxSubagentPromptScanBytes {
+			rule := "subagent_domain_mismatch"
+			action := sweepreceipt.AllowActionAll
+			if !enforced {
+				rule = "blocked_new_globs"
+				action = sweepreceipt.AllowActionProtectedFile
+			}
+			required := []requiredAllowOnce{{
+				action: action,
+				rule:   rule,
+				reason: fmt.Sprintf(
+					"subagent spawn blocked: combined prompt and task payload (%d bytes) exceeds the %d-byte (1 MiB) subagent scan limit; shorten the subagent prompt/tasks or grant a single-use '--action %s' exception via '%s'",
 					totalScanBytes,
 					maxSubagentPromptScanBytes,
 					action,
-					action,
+					formatAllowOnceCmd(resolvedRoot, action),
 				),
 			}}
 			return resolveRequiredAllowOnce(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, required, "grant")
@@ -3002,142 +3091,144 @@ func checkPreToolUseSubagentSpawn(
 	)
 
 	// Always resolve bound skill metadata when prompts or nested worker prompts exist
-	// (except under orchestration_mode = "single-agent", which disables subagent-spawn guards)
+	// (except under orchestration_mode = "single-agent", which disables specialist
+	// binding/domain/model-floor guards while still enforcing locked bar.blocked_new_globs)
 	// so Gate A-E invalid_specialist_skill runs across ALL profiles and model_routing
 	// evaluates in BOTH Project Mode AND Global Mode whenever a single domain is bound.
-	if strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
-		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
-	}
-
-	type subagentEvalUnit struct {
-		prompts   []string
-		taskTexts []string
-		types     []string
-		models    []string
-	}
-	topTypes := extractAllStringFields(input.ToolInput, subagentTypeKeys)
-	topModels := extractAllStringFields(input.ToolInput, subagentModelKeys)
-	var units []subagentEvalUnit
-	if len(workers) == 0 {
-		units = []subagentEvalUnit{{
-			prompts:   prompts,
-			taskTexts: taskTexts,
-			types:     topTypes,
-			models:    topModels,
-		}}
-	} else {
-		if len(prompts) > 0 || len(taskTexts) > 0 {
-			units = append(units, subagentEvalUnit{
+	if !strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
+		type subagentEvalUnit struct {
+			prompts   []string
+			taskTexts []string
+			types     []string
+			models    []string
+		}
+		topTypes := extractAllStringFields(input.ToolInput, subagentTypeKeys)
+		topModels := extractAllStringFields(input.ToolInput, subagentModelKeys)
+		var units []subagentEvalUnit
+		if len(workers) == 0 {
+			units = []subagentEvalUnit{{
 				prompts:   prompts,
 				taskTexts: taskTexts,
 				types:     topTypes,
 				models:    topModels,
-			})
-		}
-		for _, w := range workers {
-			wTypes := w.types
-			if len(wTypes) == 0 {
-				wTypes = topTypes
+			}}
+		} else {
+			if len(prompts) > 0 || len(taskTexts) > 0 {
+				units = append(units, subagentEvalUnit{
+					prompts:   prompts,
+					taskTexts: taskTexts,
+					types:     topTypes,
+					models:    topModels,
+				})
 			}
-			wModels := w.models
-			if len(wModels) == 0 {
-				wModels = topModels
+			for _, w := range workers {
+				wTypes := w.types
+				if len(wTypes) == 0 {
+					wTypes = topTypes
+				}
+				wModels := w.models
+				if len(wModels) == 0 {
+					wModels = topModels
+				}
+				units = append(units, subagentEvalUnit{
+					prompts: w.prompts,
+					types:   wTypes,
+					models:  wModels,
+				})
 			}
-			units = append(units, subagentEvalUnit{
-				prompts: w.prompts,
-				types:   wTypes,
-				models:  wModels,
-			})
 		}
-	}
 
-	for _, u := range units {
-		bound := resolveSubagentBoundInfo(ctx, u.prompts, u.taskTexts, resolvedRoot, cfg, opts)
-		if bound.invalidSkillReason != "" {
-			return denyGuardDecision(cfg.Mode, event, "invalid_specialist_skill", bound.invalidSkillReason), nil
-		}
+		resolver := newSubagentSkillResolver(resolvedRoot, cfg, opts)
+		defer resolver.close()
 
-		if enforced {
-			allValid := len(u.prompts) > 0
-			failHasSkillRef, failHasExisting, failHasCitation := false, false, false
-			for _, prompt := range u.prompts {
-				ok, hasRef, hasEx, hasCit := validateSingleSubagentPrompt(prompt, resolvedRoot, cfg, opts)
-				if !ok {
-					allValid = false
-					failHasSkillRef = hasRef
-					failHasExisting = hasEx
-					failHasCitation = hasCit
-					break
-				}
+		for _, u := range units {
+			bound := resolver.resolveBoundInfo(ctx, u.prompts, u.taskTexts)
+			if bound.invalidSkillReason != "" {
+				return denyGuardDecision(cfg.Mode, event, "invalid_specialist_skill", bound.invalidSkillReason), nil
 			}
-			if !allValid {
-				subagentType := ""
-				if len(u.types) > 0 {
-					subagentType = u.types[0]
-				}
-				reason := formatUnboundSubagentReason(subagentType, failHasSkillRef, failHasExisting, failHasCitation, repoDomains)
-				if bound.reservedStewardRef {
-					reason = "unbound delegated subagent spawn: bundled workflow skills (skills/steward-*/SKILL.md) cannot be used as specialist bindings; bind a matched specialist SKILL.md via 'stewardkit skills match'"
-				}
-				required = append(required, requiredAllowOnce{
-					action: sweepreceipt.AllowActionAll,
-					rule:   "unbound_subagent_spawn",
-					reason: reason,
-				})
-			} else if len(bound.loadedDomains) >= 2 {
-				required = append(required, requiredAllowOnce{
-					action: sweepreceipt.AllowActionAll,
-					rule:   "subagent_domain_mismatch",
-					reason: fmt.Sprintf(
-						"subagent domain bundling blocked: prompt binds multiple specialist domains (%s); bind exactly one specialist domain per subagent spawn and delegate other domains separately",
-						strings.Join(prescreens.RedactStringSlice(bound.loadedDomains), ", "),
-					),
-				})
-			} else if bound.skillCapExceeded {
-				required = append(required, requiredAllowOnce{
-					action: sweepreceipt.AllowActionAll,
-					rule:   "subagent_domain_mismatch",
-					reason: fmt.Sprintf(
-						"subagent specialist domain check limit exceeded: 'Loaded skill:' lines referenced more than %d unique SKILL.md paths; bind exactly one specialist domain per subagent spawn",
-						maxSubagentSkillPathChecks,
-					),
-				})
-			} else if bound.boundDomain == "" {
-				required = append(required, requiredAllowOnce{
-					action: sweepreceipt.AllowActionAll,
-					rule:   "subagent_domain_mismatch",
-					reason: "subagent specialist binding resolved 0 valid specialist domains (reserved steward-* workflow skills or unresolved paths cannot satisfy specialist binding); bind a matched specialist SKILL.md",
-				})
-			} else {
-				if bound.boundDomain == "git-workflow" {
-					scanTexts := append(slices.Clone(u.prompts), u.taskTexts...)
-					if mutatingCmds := findSubagentMutatingStewardkitCommands(scanTexts); len(mutatingCmds) > 0 {
-						required = append(required, requiredAllowOnce{
-							action: sweepreceipt.AllowActionAll,
-							rule:   "subagent_domain_mismatch",
-							reason: fmt.Sprintf(
-								"subagent domain mismatch blocked: specialist domain %q cannot run content-mutating stewardkit command(s) (%s); delegate repository content, doc, or ledger mutations to the matched domain specialist (e.g. documentation or backend) before delegating git/PR lifecycle work to git-workflow",
-								prescreens.RedactSecretsInText(bound.boundDomain),
-								strings.Join(prescreens.RedactStringSlice(mutatingCmds), ", "),
-							),
-						})
+
+			if enforced {
+				allValid := len(u.prompts) > 0
+				failHasSkillRef, failHasExisting, failHasCitation := false, false, false
+				for _, prompt := range u.prompts {
+					ok, hasRef, hasEx, hasCit := validateSingleSubagentPrompt(prompt, resolver)
+					if !ok {
+						allValid = false
+						failHasSkillRef = hasRef
+						failHasExisting = hasEx
+						failHasCitation = hasCit
+						break
 					}
 				}
-				if typeMismatch := checkSubagentTypeCompatibility(u.types, bound.boundDomain, cfg); typeMismatch != nil {
-					required = append(required, *typeMismatch)
+				if !allValid {
+					subagentType := ""
+					if len(u.types) > 0 {
+						subagentType = u.types[0]
+					}
+					reason := formatUnboundSubagentReason(subagentType, failHasSkillRef, failHasExisting, failHasCitation, repoDomains)
+					if bound.reservedStewardRef {
+						reason = "unbound delegated subagent spawn: bundled workflow skills (skills/steward-*/SKILL.md) cannot be used as specialist bindings; bind a matched specialist SKILL.md via 'stewardkit skills match'"
+					}
+					required = append(required, requiredAllowOnce{
+						action: sweepreceipt.AllowActionAll,
+						rule:   "unbound_subagent_spawn",
+						reason: reason,
+					})
+				} else if len(bound.loadedDomains) >= 2 {
+					required = append(required, requiredAllowOnce{
+						action: sweepreceipt.AllowActionAll,
+						rule:   "subagent_domain_mismatch",
+						reason: fmt.Sprintf(
+							"subagent domain bundling blocked: prompt binds multiple specialist domains (%s); bind exactly one specialist domain per subagent spawn and delegate other domains separately",
+							strings.Join(prescreens.RedactStringSlice(bound.loadedDomains), ", "),
+						),
+					})
+				} else if bound.skillCapExceeded {
+					required = append(required, requiredAllowOnce{
+						action: sweepreceipt.AllowActionAll,
+						rule:   "subagent_domain_mismatch",
+						reason: fmt.Sprintf(
+							"subagent specialist domain check limit exceeded: 'Loaded skill:' lines referenced more than %d unique SKILL.md paths; bind exactly one specialist domain per subagent spawn",
+							maxSubagentSkillPathChecks,
+						),
+					})
+				} else if bound.boundDomain == "" {
+					required = append(required, requiredAllowOnce{
+						action: sweepreceipt.AllowActionAll,
+						rule:   "subagent_domain_mismatch",
+						reason: "subagent specialist binding resolved 0 valid specialist domains (reserved steward-* workflow skills or unresolved paths cannot satisfy specialist binding); bind a matched specialist SKILL.md",
+					})
+				} else {
+					if bound.boundDomain == "git-workflow" {
+						scanTexts := append(slices.Clone(u.prompts), u.taskTexts...)
+						if mutatingCmds := findSubagentMutatingStewardkitCommands(scanTexts); len(mutatingCmds) > 0 {
+							required = append(required, requiredAllowOnce{
+								action: sweepreceipt.AllowActionAll,
+								rule:   "subagent_domain_mismatch",
+								reason: fmt.Sprintf(
+									"subagent domain mismatch blocked: specialist domain %q cannot run content-mutating stewardkit command(s) (%s); delegate repository content, doc, or ledger mutations to the matched domain specialist (e.g. documentation or backend) before delegating git/PR lifecycle work to git-workflow",
+									prescreens.RedactSecretsInText(bound.boundDomain),
+									strings.Join(prescreens.RedactStringSlice(mutatingCmds), ", "),
+								),
+							})
+						}
+					}
+					if typeMismatch := checkSubagentTypeCompatibility(u.types, bound.boundDomain, cfg); typeMismatch != nil {
+						required = append(required, *typeMismatch)
+					}
+					if floorAllow, floorAdvisory := evaluateSubagentModelFloor(input, resolvedRoot, bound, u.models, effectiveFormat, cfg); floorAllow != nil {
+						required = append(required, *floorAllow)
+					} else if floorAdvisory != "" {
+						advisoryContext = floorAdvisory
+					}
 				}
-				if floorAllow, floorAdvisory := evaluateSubagentModelFloor(input, bound, u.models, effectiveFormat, cfg); floorAllow != nil {
+			} else {
+				// Global Mode or light profile: still evaluate model floor/advisory when a single specialist domain is bound.
+				if floorAllow, floorAdvisory := evaluateSubagentModelFloor(input, resolvedRoot, bound, u.models, effectiveFormat, cfg); floorAllow != nil {
 					required = append(required, *floorAllow)
 				} else if floorAdvisory != "" {
 					advisoryContext = floorAdvisory
 				}
-			}
-		} else {
-			// Global Mode or light profile: still evaluate model floor/advisory when a single specialist domain is bound.
-			if floorAllow, floorAdvisory := evaluateSubagentModelFloor(input, bound, u.models, effectiveFormat, cfg); floorAllow != nil {
-				required = append(required, *floorAllow)
-			} else if floorAdvisory != "" {
-				advisoryContext = floorAdvisory
 			}
 		}
 	}
@@ -3154,8 +3245,9 @@ func checkPreToolUseSubagentSpawn(
 				action: sweepreceipt.AllowActionProtectedFile,
 				rule:   "blocked_new_globs",
 				reason: fmt.Sprintf(
-					"subagent spawn blocked: prompt targets new path(s) matching bar.blocked_new_globs (%s); pause for explicit owner approval before spawning the subagent, then run 'stewardkit hooks allow-once --action protected-file --reason \"...\"'",
+					"subagent spawn blocked: prompt targets new path(s) matching bar.blocked_new_globs (%s); pause for explicit owner approval before spawning the subagent, then run '%s'",
 					strings.Join(prescreens.RedactStringSlice(blockedHits), ", "),
+					formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionProtectedFile),
 				),
 			})
 		}
@@ -3275,6 +3367,7 @@ func collectShellRedirectTarget(n *syntax.Redirect, st *shellParseState) {
 		return
 	}
 	if len(st.configTamperTargets) >= maxGuardResolvedPaths {
+		st.markTruncated("shell config tamper target limit exceeded")
 		return
 	}
 	if !chargeWordNodes(n.Word, st) {
@@ -3294,6 +3387,7 @@ func collectShellConfigWriteCmdTargets(bin string, args []string, st *shellParse
 	}
 	for _, arg := range args {
 		if len(st.configTamperTargets) >= maxGuardResolvedPaths {
+			st.markTruncated("shell config tamper target limit exceeded")
 			return
 		}
 		if arg == "" || strings.HasPrefix(arg, "-") {
@@ -3306,7 +3400,7 @@ func collectShellConfigWriteCmdTargets(bin string, args []string, st *shellParse
 	}
 }
 
-func checkStewardkitAgentAllowOnce(args []string, cfg *config.Config, event string) *GuardDecision {
+func checkStewardkitAgentAllowOnce(args []string, resolvedRoot string, cfg *config.Config, event string) *GuardDecision {
 	parsed := parseStewardkitCommand(args)
 	if parsed.help || len(parsed.positionals) < 2 {
 		return nil
@@ -3325,7 +3419,10 @@ func checkStewardkitAgentAllowOnce(args []string, cfg *config.Config, event stri
 		mode,
 		event,
 		"agent_allow_once_blocked",
-		"running 'stewardkit hooks allow-once' inside an agent tool call is blocked by policy (hygiene.allow_agent_allow_once = false); run 'stewardkit hooks allow-once' directly in the owner's terminal, or opt in via personal/local [stewardkit.hygiene].allow_agent_allow_once = true in ~/.config/stewardkit/config.toml or .stewardkit.local.toml",
+		fmt.Sprintf(
+			"running 'stewardkit hooks allow-once' inside an agent tool call is blocked by policy (hygiene.allow_agent_allow_once = false); run '%s' directly in the owner's terminal, or opt in via personal/local [stewardkit.hygiene].allow_agent_allow_once = true in ~/.config/stewardkit/config.toml or .stewardkit.local.toml",
+			formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionAll),
+		),
 	)
 }
 
@@ -3554,8 +3651,9 @@ func checkEveryCommitPRReceipt(
 		action: sweepreceipt.AllowActionGitMutate,
 		rule:   "sweep_receipt_unverified",
 		reason: fmt.Sprintf(
-			"PR delivery blocked under git.push_policy=\"every-commit\": %s; complete a clean review sweep ('stewardkit sweep-prep' + 'stewardkit sweep-stamp') or grant a single-use exception via 'stewardkit hooks allow-once --action git-mutate --reason \"...\"'",
+			"PR delivery blocked under git.push_policy=\"every-commit\": %s; complete a clean review sweep ('stewardkit sweep-prep' + 'stewardkit sweep-stamp') or grant a single-use exception via '%s'",
 			detail,
+			formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionGitMutate),
 		),
 	}}
 }

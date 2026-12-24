@@ -166,7 +166,7 @@ func formatCompactReminderMarkdown(res *CompactReminderResult) string {
 			}
 		}
 		if len(res.TierMap) == 0 {
-			b.WriteString("- **Optional Tier Map Hint:** No personal `specialists.tier_map` configured; run `stewardkit user-config set-tier` to map concrete harness models (or rely on blueprint default tiers).\n")
+			b.WriteString("- **Optional Tier Map Hint:** No personal `specialists.tier_map` configured; run `stewardkit user-config set-tier --harness <id> --tier <tier> --model <model>` to map concrete harness models (or rely on blueprint default tiers).\n")
 		}
 		if res.CoordinatorSkillPath == "" &&
 			!strings.EqualFold(strings.TrimSpace(res.Profile), "light") &&

@@ -769,20 +769,57 @@ func hasNonExemptStagedFiles(stagedAll []string, repoSubpath string, caseInsensi
 	return false
 }
 
+func buildPreCommitPreResolvedGit(
+	ctx context.Context,
+	gitTop, repoSubpath, diffBase, headSHA string,
+	caseInsensitive bool,
+) *sweepreceipt.PreResolvedGit {
+	trimmedHead := strings.TrimSpace(headSHA)
+	if gitTop == "" || diffBase == "" || !oidHexRE.MatchString(trimmedHead) {
+		return nil
+	}
+	baseSHA, err := gitutil.ResolveCommitRef(ctx, gitTop, diffBase)
+	if err != nil {
+		return nil
+	}
+	effectiveDiffBase := baseSHA
+	if mbRes, mbErr := gitutil.RunGit(ctx, gitTop, "merge-base", baseSHA, trimmedHead); mbErr == nil {
+		if mbSHA := strings.TrimSpace(mbRes.Stdout); oidHexRE.MatchString(mbSHA) {
+			effectiveDiffBase = mbSHA
+		}
+	} else if ctx.Err() != nil {
+		return nil
+	}
+	return &sweepreceipt.PreResolvedGit{
+		GitToplevel:     gitTop,
+		RepoSubpath:     repoSubpath,
+		BaseRef:         diffBase,
+		DiffBase:        effectiveDiffBase,
+		HeadSHA:         trimmedHead,
+		CaseInsensitive: caseInsensitive,
+	}
+}
+
 func headReceiptHasFindingsOrTally(
 	ctx context.Context,
 	resolvedRepo, diffBase string,
+	preGit *sweepreceipt.PreResolvedGit,
 	cfg *config.Config,
 	opts GitHookOptions,
 ) bool {
 	vRes, err := sweepreceipt.VerifyReceipt(ctx, resolvedRepo, sweepreceipt.VerifyOptions{
-		BaseRef:  diffBase,
-		HomeDir:  opts.HomeDir,
-		Config:   cfg,
-		Env:      opts.Env,
-		Platform: opts.Platform,
+		BaseRef:        diffBase,
+		HomeDir:        opts.HomeDir,
+		Config:         cfg,
+		Env:            opts.Env,
+		Platform:       opts.Platform,
+		PreResolvedGit: preGit,
 	})
 	if err != nil || vRes == nil || vRes.ZeroChangeExit || strings.TrimSpace(vRes.ReceiptPath) == "" {
+		return false
+	}
+	if !vRes.OK && len(vRes.RequiredReviewPasses) == 0 && len(vRes.FailedPasses) == 0 &&
+		len(vRes.Issues) == 1 && strings.HasPrefix(vRes.Issues[0], "no sweep receipt found") {
 		return false
 	}
 	raw, rerr := fsutil.ReadRegularUTF8Bounded(vRes.ReceiptPath, 1<<20)
@@ -803,7 +840,7 @@ func headReceiptHasFindingsOrTally(
 
 func checkPreCommitFixVerifyReceipt(
 	ctx context.Context,
-	resolvedRepo, repoSubpath, diffBase string,
+	resolvedRepo, gitTop, repoSubpath, diffBase, headSHA string,
 	stagedAll []string,
 	stagedErr error,
 	caseInsensitive, hasHead, isInitialRepoCommit bool,
@@ -820,7 +857,8 @@ func checkPreCommitFixVerifyReceipt(
 	if !hasNonExemptStagedFiles(stagedAll, repoSubpath, caseInsensitive, cfg) {
 		return nil
 	}
-	if !headReceiptHasFindingsOrTally(ctx, resolvedRepo, diffBase, cfg, opts) {
+	preGit := buildPreCommitPreResolvedGit(ctx, gitTop, repoSubpath, diffBase, headSHA, caseInsensitive)
+	if !headReceiptHasFindingsOrTally(ctx, resolvedRepo, diffBase, preGit, cfg, opts) {
 		return nil
 	}
 	if profile == "strict" && lookupEnv(opts.Env, "STEWARDKIT_SKIP_FIX_VERIFY") == "1" {
@@ -831,11 +869,12 @@ func checkPreCommitFixVerifyReceipt(
 		}
 	}
 	verified, detail, err := sweepreceipt.VerifyPreCommitFixVerify(ctx, resolvedRepo, sweepreceipt.VerifyOptions{
-		BaseRef:  diffBase,
-		HomeDir:  opts.HomeDir,
-		Config:   cfg,
-		Env:      opts.Env,
-		Platform: opts.Platform,
+		BaseRef:        diffBase,
+		HomeDir:        opts.HomeDir,
+		Config:         cfg,
+		Env:            opts.Env,
+		Platform:       opts.Platform,
+		PreResolvedGit: preGit,
 	})
 	if err != nil {
 		detail = fmt.Sprintf("unable to verify pre-commit fix-verify receipt: %s", prescreens.RedactSecretsInText(err.Error()))
@@ -867,6 +906,7 @@ func runPreCommitHook(
 	cfg *config.Config,
 	defaultBranch, diffBase string,
 	explicitBaseSet, caseInsensitive, hasHead, isInitialRepoCommit bool,
+	headSHA string,
 	opts GitHookOptions,
 ) []checks.CheckResult {
 	allowDefaultBranch := lookupEnv(opts.Env, "STEWARDKIT_ALLOW_DEFAULT_BRANCH") == "1"
@@ -890,7 +930,7 @@ func runPreCommitHook(
 	results = append(results, checkPreCommitRepoSync(ctx, resolvedRepo, stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, opts.Platform, cfg))
 	results = append(results, runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, diffBase, explicitBaseSet, hasHead, isInitialRepoCommit, allowProtected, true, false, opts.HomeDir))
 	results = append(results, runTestsParityHookCheck(resolvedRepo, cfg))
-	if fv := checkPreCommitFixVerifyReceipt(ctx, resolvedRepo, repoSubpath, diffBase, stagedAll, stagedErr, caseInsensitive, hasHead, isInitialRepoCommit, cfg, opts); fv != nil {
+	if fv := checkPreCommitFixVerifyReceipt(ctx, resolvedRepo, gitTop, repoSubpath, diffBase, headSHA, stagedAll, stagedErr, caseInsensitive, hasHead, isInitialRepoCommit, cfg, opts); fv != nil {
 		results = append(results, *fv)
 	}
 	return results
@@ -1832,7 +1872,7 @@ func RunGitHook(
 
 		switch cleanHook {
 		case "pre-commit":
-			checkResults = runPreCommitHook(ctx, resolvedRepo, resolvedTop, repoSubpath, cfg, defaultBranch, diffBase, explicitBase != "", caseInsensitive, hasHead, isInitialRepoCommit, opts)
+			checkResults = runPreCommitHook(ctx, resolvedRepo, resolvedTop, repoSubpath, cfg, defaultBranch, diffBase, explicitBase != "", caseInsensitive, hasHead, isInitialRepoCommit, headSHA, opts)
 		case "pre-push":
 			checkResults, err = runPrePushHook(ctx, resolvedRepo, resolvedTop, repoSubpath, cfg, defaultBranch, diffBase, normalizedBase, explicitBase != "", caseInsensitive, hasHead, isInitialRepoCommit, headSHA, stdin, opts)
 			if err != nil {

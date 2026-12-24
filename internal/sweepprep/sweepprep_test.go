@@ -8490,8 +8490,8 @@ func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t
 	if !strings.Contains(strictText, "pause and verify with the user") || !strings.Contains(strictText, "Turn 0 and phase escalation") {
 		t.Errorf("strict Coordinator Action mismatch:\n%s", strictText)
 	}
-	if !strings.Contains(strictText, "stewardkit user-config set-tier") || !strings.Contains(strictText, "stewardkit skills tailor-brief --domain coordinator") {
-		t.Errorf("expected optional tier_map and coordinator tailor hints when absent:\n%s", strictText)
+	if !strings.Contains(strictText, "stewardkit user-config set-tier --harness <id> --tier <tier> --model <model>") || !strings.Contains(strictText, "stewardkit skills tailor-brief --domain coordinator") {
+		t.Errorf("expected optional tier_map (with valid flag syntax) and coordinator tailor hints when absent:\n%s", strictText)
 	}
 	stdRoutineText := strings.Join(renderCoordinatorRecommendationLines(bareSR, "standard"), "\n")
 	if !strings.Contains(stdRoutineText, "1-line self-recommendation") || !strings.Contains(stdRoutineText, "pause and verify with the user on phase escalation") {

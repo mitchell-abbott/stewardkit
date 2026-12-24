@@ -7532,6 +7532,125 @@ func TestBatch2AConfigAntiTamperAndEveryCommitPRReceipt(t *testing.T) {
 			t.Errorf("every-commit gh pr ready with STEWARDKIT_BASE_REF=release/next = (%+v, %v), want allow", dec, err)
 		}
 	})
+
+	// 4. R4-F7: user-config set-tier anti-tamper (non-bypassable git_hook_bypass across all profiles, --dry-run allowed).
+	t.Run("user_config_set_tier_anti_tamper", func(t *testing.T) {
+		stTOML := strings.Replace(lightTOML, "[stewardkit.hygiene]\n", "[stewardkit.hygiene]\nallow_agent_allow_once = true\n", 1)
+		stRepo, stHome, stEnv := initTestGitRepo(t, stTOML)
+		if _, err := sweepreceipt.GrantAllowOnce(ctx, stRepo, sweepreceipt.AllowOnceOptions{
+			Action: sweepreceipt.AllowActionAll, Reason: "test non-bypassable", HomeDir: stHome, Env: stEnv,
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce: %v", err)
+		}
+		stOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: stHome, Env: stEnv}
+
+		for _, tc := range []struct {
+			name     string
+			cmd      string
+			wantDeny bool
+		}{
+			{"set_tier_basic", "stewardkit user-config set-tier --harness claude --tier flagship --model m", true},
+			{"set_tier_remove", "stewardkit user-config set-tier --harness claude --tier flagship --remove", true},
+			{"set_tier_dry_run_false", "stewardkit user-config set-tier --harness claude --tier flagship --model m --dry-run=false", true},
+			{"set_tier_home_in_repo", "stewardkit user-config set-tier --home ./in-repo --harness claude --tier flagship --model m", true},
+			{"set_tier_model_spoof_space", "stewardkit user-config set-tier --harness claude --tier flagship --model --dry-run", true},
+			{"set_tier_model_spoof_eq", "stewardkit user-config set-tier --harness claude --tier flagship --model=--dry-run", true},
+			{"set_tier_dry_run_allowed", "stewardkit user-config set-tier --harness claude --tier flagship --model m --dry-run", false},
+		} {
+			dec, err := EvaluateGuard(ctx, stRepo, mustJSON(t, GuardInput{
+				Cwd:       stRepo,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": tc.cmd},
+			}), stOpts)
+			if tc.wantDeny {
+				if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "git_hook_bypass" {
+					t.Errorf("%s (%q) = (%+v, %v), want deny/git_hook_bypass", tc.name, tc.cmd, dec, err)
+				}
+			} else {
+				if err != nil || dec.Decision != GuardDecisionAllow {
+					t.Errorf("%s (%q) = (%+v, %v), want allow", tc.name, tc.cmd, dec, err)
+				}
+			}
+		}
+	})
+
+	// 5. R4-F8: configTamperTargets overflow fails closed with shell_parse_limit (non-bypassable by allow-once --action all).
+	t.Run("shell_config_tamper_target_limit_fail_closed", func(t *testing.T) {
+		if _, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+			Action: sweepreceipt.AllowActionAll, Reason: "test non-bypassable", HomeDir: home, Env: env,
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce: %v", err)
+		}
+		var redirBuf strings.Builder
+		redirBuf.WriteString("echo x")
+		for i := 0; i < maxGuardResolvedPaths+2; i++ {
+			redirBuf.WriteString(" >/dev/null")
+		}
+		redirBuf.WriteString(" > .stewardkit.local.toml")
+
+		decRedir, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			Cwd:       repo,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": redirBuf.String()},
+		}), opts)
+		if err != nil || decRedir.Decision != GuardDecisionDeny || decRedir.Rule != "shell_parse_limit" {
+			t.Errorf("512+ redirect padding = (%+v, %v), want deny/shell_parse_limit", decRedir, err)
+		}
+
+		for _, bin := range []string{"tee", "touch"} {
+			var cmdBuf strings.Builder
+			cmdBuf.WriteString(bin)
+			for i := 0; i < maxGuardResolvedPaths+2; i++ {
+				cmdBuf.WriteString(" dummy_config.toml")
+			}
+			cmdBuf.WriteString(" .stewardkit.local.toml")
+
+			decCmd, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				ToolName:  "Bash",
+				AgentType: "backend",
+				ToolInput: map[string]any{"command": cmdBuf.String()},
+			}), opts)
+			if err != nil || decCmd.Decision != GuardDecisionDeny || decCmd.Rule != "shell_parse_limit" {
+				t.Errorf("512+ %s arg padding = (%+v, %v), want deny/shell_parse_limit", bin, decCmd, err)
+			}
+		}
+	})
+
+	// 6. UX: allow-once deny reasons include --repo <path> (single-quoted when path has spaces).
+	t.Run("allow_once_deny_reason_includes_quoted_repo_flag", func(t *testing.T) {
+		spacedParent := filepath.Join(t.TempDir(), "My Repos", "steward kit")
+		if err := os.MkdirAll(spacedParent, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		writeTestFile(t, filepath.Join(spacedParent, ".stewardkit.toml"), minimalProjectTOML, 0o644)
+		writeTestFile(t, filepath.Join(spacedParent, "docs", "intent.md"), "# Intent\n", 0o644)
+		runTestGit(t, spacedParent, "init", "-b", "main")
+		runTestGit(t, spacedParent, "config", "user.name", "Test")
+		runTestGit(t, spacedParent, "config", "user.email", "test@example.com")
+		runTestGit(t, spacedParent, "add", ".")
+		runTestGit(t, spacedParent, "commit", "-m", "init")
+
+		spHome := t.TempDir()
+		spEnv := map[string]string{"HOME": spHome, "XDG_CONFIG_HOME": filepath.Join(spHome, ".config")}
+		spOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: spHome, Env: spEnv}
+
+		dec, err := EvaluateGuard(ctx, spacedParent, mustJSON(t, GuardInput{
+			Cwd:       spacedParent,
+			ToolName:  "Write",
+			AgentType: "backend",
+			ToolInput: map[string]any{"file_path": filepath.Join(spacedParent, "docs", "intent.md")},
+		}), spOpts)
+		if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "protected_files" {
+			t.Fatalf("protected_files in spaced repo = (%+v, %v), want deny/protected_files", dec, err)
+		}
+		wantRepoFrag := "--action protected-file --repo '"
+		if !strings.Contains(dec.Reason, wantRepoFrag) || !strings.Contains(dec.Reason, "steward kit'") {
+			t.Errorf("expected single-quoted --repo path in allow-once deny reason, got: %s", dec.Reason)
+		}
+	})
 }
 
 func TestBatch2AModelInheritBlockedOptionalTierMapAndSwarmWorkers(t *testing.T) {
@@ -7736,6 +7855,66 @@ flagship = "my-flagship"
 		}), swOpts); err != nil || dec.Decision != GuardDecisionAllow {
 			t.Errorf("legitimate 2-domain swarm workers = (%+v, %v), want allow", dec, err)
 		}
+
+		// R4-F2: multi-worker shared-specialist allow (exercises hoisted resolver metaCache + existsCache).
+		if dec, err := EvaluateGuard(ctx, swRepo, mustJSON(t, GuardInput{
+			ToolName: "swarm",
+			ToolInput: map[string]any{
+				"action": "add",
+				"workers": []any{
+					map[string]any{"prompt": bePrompt + " Worker 1.", "model": "standard"},
+					map[string]any{"prompt": bePrompt + " Worker 2.", "model": "standard"},
+				},
+			},
+		}), swOpts); err != nil || dec.Decision != GuardDecisionAllow {
+			t.Errorf("multi-worker shared-specialist swarm = (%+v, %v), want allow", dec, err)
+		}
+
+		// R4-F2: >64 worker flood (including empty {} worker objects) fails closed.
+		emptyFlood := make([]any, maxSubagentSwarmWorkers+1)
+		for i := range emptyFlood {
+			emptyFlood[i] = map[string]any{}
+		}
+		if dec, err := EvaluateGuard(ctx, swRepo, mustJSON(t, GuardInput{
+			ToolName: "swarm",
+			ToolInput: map[string]any{
+				"action":  "add",
+				"workers": emptyFlood,
+			},
+		}), swOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
+			t.Errorf("65 empty swarm workers flood = (%+v, %v), want deny/subagent_domain_mismatch", dec, err)
+		}
+
+		// R4-F2: >1 MiB nested swarm prompt with empty top-level prompt fails closed.
+		oversizePrompt := bePrompt + " " + strings.Repeat("a", maxSubagentPromptScanBytes+128)
+		if dec, err := EvaluateGuard(ctx, swRepo, mustJSON(t, GuardInput{
+			ToolName: "swarm",
+			ToolInput: map[string]any{
+				"action": "add",
+				"workers": []any{
+					map[string]any{"prompt": oversizePrompt, "model": "standard"},
+				},
+			},
+		}), swOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
+			t.Errorf(">1 MiB nested swarm prompt = (%+v, %v), want deny/subagent_domain_mismatch", dec, err)
+		}
+
+		// R4-F3: orchestration_mode = "single-agent" still enforces bar.blocked_new_globs on <=1 MiB subagent spawns.
+		saCfg, err := config.Load(ctx, swRepo, config.LoadOptions{HomeDir: swHome, Env: swEnv})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		saCfg.OrchestrationMode = "single-agent"
+		saOpts := swOpts
+		saOpts.Config = saCfg
+		if dec, err := EvaluateGuard(ctx, swRepo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"prompt": "Create internal/hooks/custom_lexer.go for parsing.",
+			},
+		}), saOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "blocked_new_globs" {
+			t.Errorf("single-agent blocked_new_globs subagent spawn = (%+v, %v), want deny/blocked_new_globs", dec, err)
+		}
 	})
 
 	// 6. nonGitGlobal silent pass-through even with strict profile, configured tier_map, and existing SKILL.md ref.
@@ -7872,6 +8051,43 @@ func TestBatch2ASpecialistIntegritySubagentTypeAndWriteAuthority(t *testing.T) {
 	}), opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
 		t.Errorf("research+git-workflow = (%+v, %v), want deny/subagent_domain_mismatch", dec, err)
 	}
+
+	// R4-F1: research/Explore + refactoring is ALLOWED (read-only frozen review pass),
+	// while git-workflow, documentation, specialist-author, debugger remain DENIED.
+	t.Run("research_explore_refactoring_allowed_mutating_roles_denied", func(t *testing.T) {
+		for _, dom := range []string{"refactoring", "documentation", "specialist-author", "debugger"} {
+			writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", dom, "SKILL.md"),
+				makeValidGuardSpecialistSkill(dom, "", "standard", "high"), 0o644)
+		}
+		refPrompt := "Read .stewardkit/specialists/refactoring/SKILL.md and cite Loaded skill: stewardkit-tailored-refactoring (.stewardkit/specialists/refactoring/SKILL.md) [tailored]."
+		for _, st := range []string{"research", "Explore"} {
+			if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"subagent_type": st,
+					"model":         "standard",
+					"prompt":        refPrompt,
+				},
+			}), opts); err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("%s+refactoring = (%+v, %v), want allow", st, dec, err)
+			}
+		}
+		for _, dom := range []string{"git-workflow", "documentation", "specialist-author", "debugger"} {
+			p := fmt.Sprintf("Read .stewardkit/specialists/%s/SKILL.md and cite Loaded skill: stewardkit-tailored-%s (.stewardkit/specialists/%s/SKILL.md) [tailored].", dom, dom, dom)
+			for _, st := range []string{"research", "Explore"} {
+				if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+					ToolName: "Agent",
+					ToolInput: map[string]any{
+						"subagent_type": st,
+						"model":         "standard",
+						"prompt":        p,
+					},
+				}), opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
+					t.Errorf("%s+%s = (%+v, %v), want deny/subagent_domain_mismatch", st, dom, dec, err)
+				}
+			}
+		}
+	})
 
 	// 5. Execution-time WriteAuthority (subagent_write_authority) under strict profile.
 	for _, tc := range []struct {

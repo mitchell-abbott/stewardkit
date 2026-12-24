@@ -2655,12 +2655,12 @@ func isStewardkitUserConfigTamper(parsed parsedStewardkitCmd) (bool, string) {
 	if len(parsed.positionals) < 2 {
 		return false, ""
 	}
-	switch strings.ToLower(parsed.positionals[1]) {
+	switch sub := strings.ToLower(parsed.positionals[1]); sub {
 	case "init":
 		return true, "modifying user-level StewardKit policy via 'stewardkit user-config init' is forbidden for agent sessions (never weaken global workflow guardrails)"
-	case "backfill":
+	case "backfill", "set-tier":
 		if !parsed.dryRun {
-			return true, "modifying user-level StewardKit policy via 'stewardkit user-config backfill' is forbidden for agent sessions (never weaken global workflow guardrails)"
+			return true, fmt.Sprintf("modifying user-level StewardKit policy via 'stewardkit user-config %s' is forbidden for agent sessions (never weaken global workflow guardrails)", sub)
 		}
 	}
 	return false, ""
@@ -3416,7 +3416,7 @@ func checkPreToolUseShellHardBans(
 			if tamper, reason := isStewardkitGuardrailTamper(sc.rawArgs); tamper {
 				return denyGuardDecision(cfg.Mode, event, "git_hook_bypass", reason)
 			}
-			if dec := checkStewardkitAgentAllowOnce(sc.rawArgs, cfg, event); dec != nil {
+			if dec := checkStewardkitAgentAllowOnce(sc.rawArgs, resolvedRoot, cfg, event); dec != nil {
 				return dec
 			}
 		}
@@ -3476,8 +3476,8 @@ func collectRequiredAllowOnceActions(
 				action: sweepreceipt.AllowActionProtectedFile,
 				rule:   "protected_files",
 				reason: fmt.Sprintf(
-					"unapproved edit to bar.protected_files (%s) blocked; obtain owner approval and run 'stewardkit hooks allow-once --action protected-file --reason \"...\"'",
-					strings.Join(prescreens.RedactStringSlice(protectedHits), ", "),
+					"unapproved edit to bar.protected_files (%s) blocked; obtain owner approval and run '%s'",
+					strings.Join(prescreens.RedactStringSlice(protectedHits), ", "), formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionProtectedFile),
 				),
 			})
 		}
@@ -3492,8 +3492,8 @@ func collectRequiredAllowOnceActions(
 					action: sweepreceipt.AllowActionProtectedFile,
 					rule:   "blocked_new_globs",
 					reason: fmt.Sprintf(
-						"creating new file(s) matching bar.blocked_new_globs (%s) blocked; obtain owner approval and run 'stewardkit hooks allow-once --action protected-file --reason \"...\"'",
-						strings.Join(prescreens.RedactStringSlice(blockedHits), ", "),
+						"creating new file(s) matching bar.blocked_new_globs (%s) blocked; obtain owner approval and run '%s'",
+						strings.Join(prescreens.RedactStringSlice(blockedHits), ", "), formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionProtectedFile),
 					),
 				})
 			}
@@ -3515,14 +3515,14 @@ func collectRequiredAllowOnceActions(
 			required = append(required, requiredAllowOnce{
 				action: sweepreceipt.AllowActionLeadEdit,
 				rule:   "hard_ban_1_lead_edit",
-				reason: "Hard Ban #1: Lead session cannot edit repository files while subagents are active; delegate to a matched specialist or grant a single-use exception via 'stewardkit hooks allow-once --action lead-edit --reason \"...\"'",
+				reason: fmt.Sprintf("Hard Ban #1: Lead session cannot edit repository files while subagents are active; delegate to a matched specialist or grant a single-use exception via '%s'", formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionLeadEdit)),
 			})
 		}
 		if hasMutatingGit || hasMutatingGhPR {
 			required = append(required, requiredAllowOnce{
 				action: sweepreceipt.AllowActionGitMutate,
 				rule:   "hard_ban_1_lead_git",
-				reason: "Hard Ban #1: Lead session cannot run mutating git/PR commands while subagents are active; delegate to a git-workflow specialist or grant a single-use exception via 'stewardkit hooks allow-once --action git-mutate --reason \"...\"'",
+				reason: fmt.Sprintf("Hard Ban #1: Lead session cannot run mutating git/PR commands while subagents are active; delegate to a git-workflow specialist or grant a single-use exception via '%s'", formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionGitMutate)),
 			})
 		}
 	}

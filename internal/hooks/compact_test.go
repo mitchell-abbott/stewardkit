@@ -905,8 +905,8 @@ func TestBatch2ACompactReminderProfileActionsAndHints(t *testing.T) {
 			if !strings.Contains(res.ReminderMarkdown, "**Coordinator Action:**") || !strings.Contains(res.ReminderMarkdown, tc.wantAction) {
 				t.Errorf("%s: missing expected Coordinator Action %q:\n%s", tc.profile, tc.wantAction, res.ReminderMarkdown)
 			}
-			if !strings.Contains(res.ReminderMarkdown, "stewardkit user-config set-tier") {
-				t.Errorf("%s: expected optional tier_map hint when unconfigured:\n%s", tc.profile, res.ReminderMarkdown)
+			if !strings.Contains(res.ReminderMarkdown, "stewardkit user-config set-tier --harness <id> --tier <tier> --model <model>") {
+				t.Errorf("%s: expected optional tier_map hint with valid flag syntax when unconfigured:\n%s", tc.profile, res.ReminderMarkdown)
 			}
 			hasCoordHint := strings.Contains(res.ReminderMarkdown, "Optional Coordinator Skill Hint")
 			if hasCoordHint != tc.wantCoordHint {

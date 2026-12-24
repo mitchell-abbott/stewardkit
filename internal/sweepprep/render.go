@@ -357,7 +357,7 @@ func renderCoordinatorRecommendationLines(sr *skills.DiffSkillRouting, profile s
 	}
 	out = append(out, fmt.Sprintf("- **Coordinator Action:** %s", coordinatorActionGuidanceMD(profile, rec.Phase)))
 	if len(rec.TierMapModels) == 0 && len(sr.TierMap) == 0 {
-		out = append(out, "- **Optional Model Mapping:** `specialists.tier_map` is not configured (optional); map abstract tiers to your preferred harness models anytime via `stewardkit user-config set-tier <harness> <tier> <model>`.")
+		out = append(out, "- **Optional Model Mapping:** `specialists.tier_map` is not configured (optional); map abstract tiers to your preferred harness models anytime via `stewardkit user-config set-tier --harness <id> --tier <tier> --model <model>`.")
 	}
 	if rec.Binding == nil || (!rec.Binding.Matched && rec.Binding.Source != "tailor_required") {
 		out = append(out, "- **Optional Coordinator Skill:** No repo/cache `coordinator` skill bound yet; tailor one anytime via `stewardkit skills tailor-brief --domain coordinator`.")

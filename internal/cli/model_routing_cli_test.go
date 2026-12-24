@@ -588,6 +588,42 @@ func TestCompactReminderFormatFallbackInlineTierMapSimplifyAndFallbackReasonCLI(
 	if !strings.Contains(diffJSON, `"domain": "refactoring"`) {
 		t.Errorf("expected skills match --from-diff to wire SimplifySensitive and include refactoring domain:\n%s", diffJSON)
 	}
+	// R4-F5: augmentDiffRoutingWithSimplify must not emit duplicate domains (e.g. duplicate specialist-author).
+	var diffPayload struct {
+		Domains []struct {
+			Domain string `json:"domain"`
+		} `json:"domains"`
+		TailorRequiredDomains []struct {
+			Domain string `json:"domain"`
+		} `json:"tailor_required_domains"`
+	}
+	if err := json.Unmarshal([]byte(diffJSON), &diffPayload); err != nil {
+		t.Fatalf("unmarshal skills match --from-diff json: %v\n%s", err, diffJSON)
+	}
+	seenDiffDom := make(map[string]bool, len(diffPayload.Domains))
+	for _, d := range diffPayload.Domains {
+		if seenDiffDom[d.Domain] {
+			t.Errorf("R4-F5: duplicate domain %q in skills match --from-diff output:\n%s", d.Domain, diffJSON)
+		}
+		seenDiffDom[d.Domain] = true
+	}
+	seenTailorDom := make(map[string]bool, len(diffPayload.TailorRequiredDomains))
+	for _, td := range diffPayload.TailorRequiredDomains {
+		if seenTailorDom[td.Domain] {
+			t.Errorf("R4-F5: duplicate tailor_required_domain %q in skills match --from-diff output:\n%s", td.Domain, diffJSON)
+		}
+		seenTailorDom[td.Domain] = true
+	}
+
+	// R4-F11: optional tier_map hint in skills match human output uses valid flag syntax when tier_map is absent.
+	emptyHome := t.TempDir()
+	code, hintOut, hintErr := runCLI(t, nil, "skills", "match", "--preset", "arena", "--harness", "claude", "--repo", repo, "--cache-dir", cacheDir, "--home", emptyHome)
+	if code != 0 && code != cli.ExitCodePauseRequired {
+		t.Fatalf("skills match --preset arena without tier_map failed (%d): out=%s err=%s", code, hintOut, hintErr)
+	}
+	if !strings.Contains(hintOut, "stewardkit user-config set-tier --harness <id> --tier <tier> --model <model>") {
+		t.Errorf("R4-F11: expected valid set-tier flag syntax in skills match hint:\n%s", hintOut)
+	}
 
 	// 4. sweep-stamp --fallback-reason under strict profile with configured tier_map.
 	code, spOut, spErr := runCLI(t, nil, "sweep-prep", repo, "--home", home, "--no-skills", "--json")

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/hooks"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
@@ -533,7 +535,7 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 				return a.emitError("hooks compact-reminder", err, common.asJSON)
 			}
 
-			if effectiveFormat != hooks.HookFormatClaude {
+			if normFormat != "" || effectiveFormat != hooks.HookFormatClaude {
 				wire, ferr := hooks.FormatCompactReminderOutput(*res, effectiveFormat)
 				if ferr != nil {
 					return a.emitError("hooks compact-reminder", ferr, common.asJSON)
@@ -811,8 +813,22 @@ func (a *App) newHooksAllowOnceCommand() *cobra.Command {
 				actionLabel = redacted.Token.Action
 				expiresAt = redacted.Token.ExpiresAt
 			}
-			rows := make([][3]string, 0, 3)
+			rows := make([][3]string, 0, 5)
 			rows = append(rows, [3]string{"PASS", "hooks_allow_once", fmt.Sprintf("granted single-use token for action=%s", actionLabel)})
+			displayRepo := repo
+			if absRepo, aerr := filepath.Abs(repo); aerr == nil && absRepo != "" {
+				displayRepo = absRepo
+			}
+			rows = append(rows, [3]string{"INFO", "repo", sanitizeTerminalPath(prescreens.RedactSecretsInText(displayRepo))})
+			hasProjectConfig := false
+			if projectRoot, rerr := config.FindRepoRoot(displayRepo); rerr == nil && projectRoot != "" {
+				if _, serr := os.Stat(filepath.Join(projectRoot, config.ConfigFilename)); serr == nil {
+					hasProjectConfig = true
+				}
+			}
+			if !hasProjectConfig && gitutil.FindGitRootPureFS(displayRepo) == "" {
+				rows = append(rows, [3]string{"WARN", "repo_target", "target directory is not a git repo or StewardKit project; pass --repo <path> if you meant a specific repository"})
+			}
 			if redacted.TokenPath != "" {
 				rows = append(rows, [3]string{"INFO", "token_path", sanitizeTerminalPath(redacted.TokenPath)})
 			}
@@ -825,7 +841,7 @@ func (a *App) newHooksAllowOnceCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
-	cmd.Flags().StringVar(&actionFlag, "action", sweepreceipt.AllowActionAll, "Single-use exception action (lead-edit, git-mutate, protected-file, all).")
+	cmd.Flags().StringVar(&actionFlag, "action", sweepreceipt.AllowActionAll, "Single-use exception action (lead-edit, git-mutate, protected-file, model-inherit, all).")
 	cmd.Flags().StringVar(&reasonFlag, "reason", "", "Required human-readable reason for the owner-approved exception.")
 	cmd.Flags().DurationVar(&ttlFlag, "ttl", sweepreceipt.DefaultAllowOnceTTL, "Token time-to-live (default: 10m, max: 60m).")
 	common.bind(cmd.Flags(), "Output hooks allow-once results as JSON.")
