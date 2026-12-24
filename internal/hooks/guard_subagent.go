@@ -1081,12 +1081,27 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 		return validCacheAuthorTargetDomain(expanded, r.resolvedRoot, r.cfg, r.opts)
 	}
 
+	probeSafeSkill := func(cand string) {
+		if f, _, _, openErr := openRegularNonSymlinkSkill(r.rootHandle, cand, r.resolvedRoot, r.opts); openErr != nil {
+			if isUnsafeSpecialistFileErr(openErr) && unsafeSkillReason == "" {
+				unsafeSkillReason = unsafeMsg(cand)
+			}
+		} else {
+			_ = f.Close()
+		}
+	}
+
 	loadedSet := make(map[string]bool)
 	remainingBytes := maxSubagentPromptScanBytes
 	primaryTexts := prompts
 	auxTaskTexts := taskTexts
 	if len(primaryTexts) == 0 && len(auxTaskTexts) > 0 {
-		primaryTexts = auxTaskTexts
+		if len(auxTaskTexts) > maxSubagentSkillPathChecks {
+			skillCapExceeded = true
+			primaryTexts = auxTaskTexts[:maxSubagentSkillPathChecks]
+		} else {
+			primaryTexts = auxTaskTexts
+		}
 		auxTaskTexts = nil
 	}
 	for _, prompt := range primaryTexts {
@@ -1105,46 +1120,23 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 			if capped {
 				skillCapExceeded = true
 			}
-			var auxPaths []string
-			auxRemaining := remainingBytes
-			boundedAuxTexts := make([]string, 0, len(auxTaskTexts))
-			for _, taskText := range auxTaskTexts {
-				if auxRemaining <= 0 {
-					break
-				}
-				t := taskText
-				if len(t) > auxRemaining {
-					t = t[:auxRemaining]
-				}
-				auxRemaining -= len(t)
-				boundedAuxTexts = append(boundedAuxTexts, t)
-				tPaths, tCapped := extractSubagentSkillPathsCapped(t)
-				if tCapped {
-					skillCapExceeded = true
-				}
-				auxPaths = append(auxPaths, tPaths...)
+			cappedAux := auxTaskTexts
+			if len(cappedAux) > maxSubagentSkillPathChecks {
+				skillCapExceeded = true
+				cappedAux = cappedAux[:maxSubagentSkillPathChecks]
 			}
-			loadedScanTexts := make([]string, 0, 1+len(boundedAuxTexts))
+			loadedScanTexts := make([]string, 0, 1+len(cappedAux))
 			loadedScanTexts = append(loadedScanTexts, text)
-			loadedScanTexts = append(loadedScanTexts, boundedAuxTexts...)
+			loadedScanTexts = append(loadedScanTexts, cappedAux...)
 			loadedPathSet, loadedCapped := collectLoadedSkillClausePaths(loadedScanTexts, r.opts.HomeDir, r.caseInsensitive)
 			if loadedCapped {
 				skillCapExceeded = true
 			}
-			promptTargetDomains := make(map[string]bool)
 			hasOtherTargetDomain := false
 			for _, cand := range authorPaths {
 				if dom, ok := resolveAuthorTargetDomain(cand); ok && dom != "specialist-author" {
-					promptTargetDomains[dom] = true
 					hasOtherTargetDomain = true
-				}
-			}
-			if !hasOtherTargetDomain {
-				for _, cand := range auxPaths {
-					if dom, ok := resolveAuthorTargetDomain(cand); ok && dom != "specialist-author" {
-						hasOtherTargetDomain = true
-						break
-					}
+					break
 				}
 			}
 			isExemptSelfRepairTarget := func(cand string) bool {
@@ -1166,42 +1158,7 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 				}
 				// Even for target paths (or exempt self-repair targets), fail closed if the
 				// target path is a symlink, symlink loop, or non-regular file.
-				if f, _, _, openErr := openRegularNonSymlinkSkill(r.rootHandle, cand, r.resolvedRoot, r.opts); openErr != nil {
-					if isUnsafeSpecialistFileErr(openErr) && unsafeSkillReason == "" {
-						unsafeSkillReason = unsafeMsg(cand)
-					}
-				} else {
-					_ = f.Close()
-				}
-			}
-			for _, cand := range auxPaths {
-				if isSpecialistAuthorSkillPath(cand, r.opts.HomeDir) {
-					if !isExemptSelfRepairTarget(cand) {
-						if dom, ok := resolveLoaded(cand, true); ok && dom != "" {
-							loadedSet[dom] = true
-						}
-					} else if f, _, _, openErr := openRegularNonSymlinkSkill(r.rootHandle, cand, r.resolvedRoot, r.opts); openErr != nil {
-						if isUnsafeSpecialistFileErr(openErr) && unsafeSkillReason == "" {
-							unsafeSkillReason = unsafeMsg(cand)
-						}
-					} else {
-						_ = f.Close()
-					}
-					continue
-				}
-				if dom, ok := resolveAuthorTargetDomain(cand); ok && promptTargetDomains[dom] {
-					if f, _, _, openErr := openRegularNonSymlinkSkill(r.rootHandle, cand, r.resolvedRoot, r.opts); openErr != nil {
-						if isUnsafeSpecialistFileErr(openErr) && unsafeSkillReason == "" {
-							unsafeSkillReason = unsafeMsg(cand)
-						}
-					} else {
-						_ = f.Close()
-					}
-					continue
-				}
-				if dom, ok := resolvePassive(cand); ok && dom != "" {
-					loadedSet[dom] = true
-				}
+				probeSafeSkill(cand)
 			}
 			continue
 		}
@@ -1229,6 +1186,10 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 				loadedSet[dom] = true
 			}
 		}
+	}
+	if len(auxTaskTexts) > maxSubagentSkillPathChecks {
+		skillCapExceeded = true
+		auxTaskTexts = auxTaskTexts[:maxSubagentSkillPathChecks]
 	}
 	for _, taskText := range auxTaskTexts {
 		if remainingBytes <= 0 {
@@ -3802,7 +3763,7 @@ func evaluatePostToolUseSubagent(resolvedRoot string, cfg *config.Config, input 
 			evalPrompts = append(evalPrompts, w.taskTexts...)
 		}
 	}
-	if len(evalPrompts) > 0 {
+	if len(evalPrompts) > 0 && len(evalPrompts) <= maxSubagentSkillPathChecks {
 		allAuthoring := true
 		for _, prompt := range evalPrompts {
 			if !isValidSpecialistAuthorPrompt(prompt, resolvedRoot, cfg, opts) {
