@@ -691,7 +691,6 @@ type boundSkillMeta struct {
 	reservedSteward bool
 	invalidReason   string
 	unsafeReason    string
-	unsafeFile      bool
 }
 
 func isReservedStewardSkill(parentBase string, fm map[string]string) bool {
@@ -943,7 +942,7 @@ func (r *subagentSkillResolver) hasExistingRegularSkillFile(candidates []string)
 }
 
 func (r *subagentSkillResolver) isSpecialistStoreOrCachePath(raw string) bool {
-	if isCacheTailoredSkillPath(raw, r.resolvedRoot, r.cfg, r.opts) {
+	if isSpecialistAuthorSkillPath(raw, r.opts.HomeDir) || isCacheTailoredSkillPath(raw, r.resolvedRoot, r.cfg, r.opts) {
 		return true
 	}
 	expanded, ok := expandSkillTildePath(raw, r.opts.HomeDir)
@@ -973,7 +972,7 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 	ctx context.Context,
 	prompts, taskTexts []string,
 ) subagentBoundResolution {
-	if len(prompts) == 0 {
+	if len(prompts) == 0 && len(taskTexts) == 0 {
 		return subagentBoundResolution{}
 	}
 
@@ -996,7 +995,7 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 		return fmt.Sprintf("referenced specialist skill %q is a symlink or non-regular file and cannot be bound", prescreens.RedactSecretsInText(raw))
 	}
 
-	resolveWithBudget := func(raw string, fromLoadedClause, explicitBinding, isAuthorTarget bool) (string, bool) {
+	resolveWithBudget := func(raw string, fromLoadedClause, explicitBinding bool) (string, bool) {
 		if meta, cached := r.metaCache[raw]; cached {
 			if meta.reservedSteward {
 				reservedStewardRef = true
@@ -1006,14 +1005,6 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 				return "", false
 			}
 			if meta.unsafeReason != "" {
-				if unsafeSkillReason == "" {
-					unsafeSkillReason = meta.unsafeReason
-				}
-				return "", false
-			}
-			if meta.unsafeFile && isAuthorTarget {
-				meta.unsafeReason = unsafeMsg(raw)
-				r.metaCache[raw] = meta
 				if unsafeSkillReason == "" {
 					unsafeSkillReason = meta.unsafeReason
 				}
@@ -1044,13 +1035,10 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 		r.existsCache[raw] = readErr == nil
 		if readErr != nil {
 			var emptyMeta boundSkillMeta
-			if isUnsafeSpecialistFileErr(readErr) {
-				emptyMeta.unsafeFile = true
-				if isAuthorTarget || r.isSpecialistStoreOrCachePath(raw) {
-					emptyMeta.unsafeReason = unsafeMsg(raw)
-					if unsafeSkillReason == "" {
-						unsafeSkillReason = emptyMeta.unsafeReason
-					}
+			if isUnsafeSpecialistFileErr(readErr) && r.isSpecialistStoreOrCachePath(raw) {
+				emptyMeta.unsafeReason = unsafeMsg(raw)
+				if unsafeSkillReason == "" {
+					unsafeSkillReason = emptyMeta.unsafeReason
 				}
 			}
 			r.metaCache[raw] = emptyMeta
@@ -1075,13 +1063,10 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 		return meta.domain, meta.domain != ""
 	}
 	resolveLoaded := func(raw string, explicit bool) (string, bool) {
-		return resolveWithBudget(raw, true, explicit, false)
-	}
-	resolveAuthor := func(raw string) (string, bool) {
-		return resolveWithBudget(raw, true, true, true)
+		return resolveWithBudget(raw, true, explicit)
 	}
 	resolvePassive := func(raw string) (string, bool) {
-		return resolveWithBudget(raw, false, false, false)
+		return resolveWithBudget(raw, false, false)
 	}
 
 	isRepoStorage := r.cfg != nil && r.cfg.Mode == config.ModeProject && strings.EqualFold(strings.TrimSpace(r.cfg.Specialists.Storage), "repo")
@@ -1131,7 +1116,7 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 			}
 			for _, cand := range authorPaths {
 				if isSpecialistAuthorSkillPath(cand, r.opts.HomeDir) && !isExemptSelfRepairTarget(cand) {
-					if dom, ok := resolveAuthor(cand); ok && dom != "" {
+					if dom, ok := resolveLoaded(cand, true); ok && dom != "" {
 						loadedSet[dom] = true
 					}
 					continue
@@ -3507,6 +3492,9 @@ func checkPreToolUseSubagentSpawn(
 			if bound.invalidSkillReason != "" {
 				return denyGuardDecision(cfg.Mode, event, "invalid_specialist_skill", bound.invalidSkillReason), nil
 			}
+			if bound.unsafeSkillReason != "" {
+				return denyGuardDecision(cfg.Mode, event, "invalid_specialist_skill", bound.unsafeSkillReason), nil
+			}
 
 			if enforced {
 				allValid := len(u.prompts) > 0
@@ -3535,8 +3523,6 @@ func checkPreToolUseSubagentSpawn(
 						rule:   "unbound_subagent_spawn",
 						reason: reason,
 					})
-				} else if bound.unsafeSkillReason != "" {
-					return denyGuardDecision(cfg.Mode, event, "invalid_specialist_skill", bound.unsafeSkillReason), nil
 				} else if bound.explicitReservedStewardRef {
 					required = append(required, requiredAllowOnce{
 						action: sweepreceipt.AllowActionAll,
@@ -3592,12 +3578,9 @@ func checkPreToolUseSubagentSpawn(
 					}
 				}
 			} else {
-				// Global Mode or light profile: fail closed on unsafe specialist-surface files or
-				// exceeded skill path inspection budget, otherwise evaluate model floor/advisory
-				// when a single specialist domain is bound.
-				if bound.unsafeSkillReason != "" {
-					return denyGuardDecision(cfg.Mode, event, "invalid_specialist_skill", bound.unsafeSkillReason), nil
-				}
+				// Global Mode or light profile: fail closed on exceeded skill path inspection
+				// budget, otherwise evaluate model floor/advisory when a single specialist domain
+				// is bound.
 				if bound.skillCapExceeded {
 					required = append(required, requiredAllowOnce{
 						action: sweepreceipt.AllowActionAll,

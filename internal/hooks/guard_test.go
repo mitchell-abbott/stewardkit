@@ -3895,8 +3895,8 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 				"prompt": "Read .stewardkit/specialists/dirskill/SKILL.md and cite Loaded skill: dirskill.",
 			},
 		}), preOpts)
-		if err != nil || decDirSkill.Decision != GuardDecisionDeny || decDirSkill.Rule != "unbound_subagent_spawn" {
-			t.Fatalf("directory SKILL.md = (%+v, %v), want deny/unbound_subagent_spawn", decDirSkill, err)
+		if err != nil || decDirSkill.Decision != GuardDecisionDeny || decDirSkill.Rule != "invalid_specialist_skill" {
+			t.Fatalf("directory SKILL.md = (%+v, %v), want deny/invalid_specialist_skill", decDirSkill, err)
 		}
 
 		// Symlinked SKILL.md -> denied (non-Windows or when symlinks allowed).
@@ -3918,8 +3918,8 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 						"prompt": fmt.Sprintf("Read %s and cite Loaded skill: symlinks.", ref),
 					},
 				}), preOpts)
-				if serr != nil || decSym.Decision != GuardDecisionDeny || decSym.Rule != "unbound_subagent_spawn" {
-					t.Fatalf("symlink SKILL.md (%q) = (%+v, %v), want deny/unbound_subagent_spawn", ref, decSym, serr)
+				if serr != nil || decSym.Decision != GuardDecisionDeny || decSym.Rule != "invalid_specialist_skill" {
+					t.Fatalf("symlink SKILL.md (%q) = (%+v, %v), want deny/invalid_specialist_skill", ref, decSym, serr)
 				}
 			}
 		}
@@ -9430,8 +9430,242 @@ state_mode = "external"
 			if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 				ToolName:  "Agent",
 				ToolInput: map[string]any{"model": "standard", "prompt": authorSymTargetPrompt},
-			}), authorOpts); err != nil || dec.Decision != GuardDecisionDeny {
-				t.Errorf("R9-SEC-1 [strict] Specialist Author targeting symlink repo specialist = (%+v, %v), want deny", dec, err)
+			}), authorOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+				t.Errorf("R9-SEC-1 [strict] Specialist Author targeting symlink repo specialist = (%+v, %v), want deny/invalid_specialist_skill", dec, err)
+			}
+		}
+	})
+
+	// 13. R10-F1: Non-bypassable unsafeSkillReason hoisted before `if enforced` (strict + allow-once --action all).
+	t.Run("r10_f1_hoisted_unsafe_skill_non_bypassable_with_allow_once", func(t *testing.T) {
+		r10Repo, r10Home, r10Env := initTestGitRepo(t, strictTOML)
+		r10Opts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: r10Home, Env: r10Env}
+		if _, err := sweepreceipt.GrantAllowOnce(ctx, r10Repo, sweepreceipt.AllowOnceOptions{
+			Action: sweepreceipt.AllowActionAll, Reason: "test r10-f1 non-bypassable", HomeDir: r10Home, Env: r10Env,
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce: %v", err)
+		}
+
+		// Non-regular directory sole repo specialist -> deny/invalid_specialist_skill even with allow-once --action all.
+		dirSpec := filepath.Join(r10Repo, ".stewardkit", "specialists", "nonreg-sole", "SKILL.md")
+		if err := os.MkdirAll(dirSpec, 0o755); err != nil {
+			t.Fatalf("mkdir nonreg-sole/SKILL.md: %v", err)
+		}
+		if dec, err := EvaluateGuard(ctx, r10Repo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"model":  "standard",
+				"prompt": "Read .stewardkit/specialists/nonreg-sole/SKILL.md and cite Loaded skill: nonreg-sole.",
+			},
+		}), r10Opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+			t.Errorf("R10-F1 [strict+allow-once] sole non-regular repo specialist = (%+v, %v), want deny/invalid_specialist_skill", dec, err)
+		}
+
+		if runtime.GOOS != "windows" {
+			outsideTarget := filepath.Join(r10Home, "r10-f1-outside.md")
+			writeTestFile(t, outsideTarget, makeValidGuardSpecialistSkill("sym-sole", "", "standard", "medium"), 0o644)
+
+			symRepoDir := filepath.Join(r10Repo, ".stewardkit", "specialists", "sym-sole")
+			if err := os.MkdirAll(symRepoDir, 0o755); err != nil {
+				t.Fatalf("mkdir sym-sole: %v", err)
+			}
+			if err := os.Symlink(outsideTarget, filepath.Join(symRepoDir, "SKILL.md")); err != nil {
+				t.Fatalf("symlink sym-sole/SKILL.md: %v", err)
+			}
+			if dec, err := EvaluateGuard(ctx, r10Repo, mustJSON(t, GuardInput{
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"model":  "standard",
+					"prompt": "Read .stewardkit/specialists/sym-sole/SKILL.md and cite Loaded skill: sym-sole.",
+				},
+			}), r10Opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+				t.Errorf("R10-F1 [strict+allow-once] sole symlink repo specialist = (%+v, %v), want deny/invalid_specialist_skill", dec, err)
+			}
+
+			cacheSymDir := filepath.Join(r10Home, ".cache", "stewardkit", "tailored", "r10-hash", "sym-cache-sole")
+			if err := os.MkdirAll(cacheSymDir, 0o755); err != nil {
+				t.Fatalf("mkdir sym-cache-sole: %v", err)
+			}
+			cacheSymSkill := filepath.Join(cacheSymDir, "SKILL.md")
+			if err := os.Symlink(outsideTarget, cacheSymSkill); err != nil {
+				t.Fatalf("symlink sym-cache-sole/SKILL.md: %v", err)
+			}
+			if dec, err := EvaluateGuard(ctx, r10Repo, mustJSON(t, GuardInput{
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"model":  "standard",
+					"prompt": fmt.Sprintf("Read %s and cite Loaded skill: sym-cache-sole.", cacheSymSkill),
+				},
+			}), r10Opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+				t.Errorf("R10-F1 [strict+allow-once] sole symlink cache specialist = (%+v, %v), want deny/invalid_specialist_skill", dec, err)
+			}
+
+			authorCfg, err := config.Load(ctx, r10Repo, config.LoadOptions{HomeDir: r10Home, Env: r10Env})
+			if err != nil {
+				t.Fatalf("config.Load: %v", err)
+			}
+			authorCfg.Specialists.Storage = "repo"
+			authorCfg.Specialists.TailorMissing = "auto"
+			authorOpts := r10Opts
+			authorOpts.Config = authorCfg
+			authorSymTargetPrompt := "Act as Specialist Author: run stewardkit skills tailor-brief and stewardkit skills validate to update .stewardkit/specialists/sym-sole/SKILL.md."
+			if dec, err := EvaluateGuard(ctx, r10Repo, mustJSON(t, GuardInput{
+				ToolName:  "Agent",
+				ToolInput: map[string]any{"model": "standard", "prompt": authorSymTargetPrompt},
+			}), authorOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+				t.Errorf("R10-F1 [strict+allow-once] authorSymTargetPrompt = (%+v, %v), want deny/invalid_specialist_skill", dec, err)
+			}
+		}
+	})
+
+	// 14. R10-F2: Prompt-less swarm tasks still inspect taskTexts for invalid/unsafe skills and model floor.
+	t.Run("r10_f2_promptless_swarm_tasks_inspected", func(t *testing.T) {
+		profiles := []struct {
+			name string
+			opts GuardOptions
+		}{
+			{name: "strict", opts: opts},
+			{name: "light", opts: lightOpts},
+		}
+
+		// (a) Prompt-less swarm tasks referencing a Gate-E-invalid repo specialist -> deny/invalid_specialist_skill across strict & light.
+		for _, prof := range profiles {
+			if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName: "swarm",
+				ToolInput: map[string]any{
+					"action": "add",
+					"model":  "standard",
+					"tasks": []any{
+						"Loaded skill: broken-stub (.stewardkit/specialists/broken-stub/SKILL.md)\nFix bug.",
+					},
+				},
+			}), prof.opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+				t.Errorf("R10-F2 [%s] prompt-less swarm tasks with invalid repo specialist = (%+v, %v), want deny/invalid_specialist_skill", prof.name, dec, err)
+			}
+		}
+
+		// (b) Prompt-less swarm tasks referencing a symlinked repo specialist -> deny/invalid_specialist_skill across strict & light.
+		if runtime.GOOS != "windows" {
+			outsideTarget := filepath.Join(home, "r10-f2-outside.md")
+			writeTestFile(t, outsideTarget, makeValidGuardSpecialistSkill("sym-task", "", "standard", "medium"), 0o644)
+			symTaskDir := filepath.Join(repo, ".stewardkit", "specialists", "sym-task")
+			if err := os.MkdirAll(symTaskDir, 0o755); err != nil {
+				t.Fatalf("mkdir sym-task: %v", err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(symTaskDir) })
+			if err := os.Symlink(outsideTarget, filepath.Join(symTaskDir, "SKILL.md")); err != nil {
+				t.Fatalf("symlink sym-task/SKILL.md: %v", err)
+			}
+			for _, prof := range profiles {
+				if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+					ToolName: "swarm",
+					ToolInput: map[string]any{
+						"action": "add",
+						"model":  "standard",
+						"tasks": []any{
+							"Loaded skill: sym-task (.stewardkit/specialists/sym-task/SKILL.md)\nInspect module.",
+						},
+					},
+				}), prof.opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+					t.Errorf("R10-F2 [%s] prompt-less swarm tasks with symlink repo specialist = (%+v, %v), want deny/invalid_specialist_skill", prof.name, dec, err)
+				}
+			}
+		}
+
+		// (c) Prompt-less swarm tasks citing security-audit with under-floor model (Global Mode standard profile) -> deny/model_below_floor.
+		secDir := filepath.Join(repo, ".stewardkit", "specialists", "security-audit")
+		writeTestFile(t, filepath.Join(secDir, "SKILL.md"), makeValidGuardSpecialistSkill("security-audit", "", "flagship", "high"), 0o644)
+		t.Cleanup(func() { _ = os.RemoveAll(secDir) })
+		globalStdCfg := *lightCfg
+		globalStdCfg.Mode = config.ModeGlobal
+		globalStdCfg.Profile = "standard"
+		globalStdCfg.RequireSpecialistSkills = false
+		globalStdOpts := opts
+		globalStdOpts.Config = &globalStdCfg
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "swarm",
+			ToolInput: map[string]any{
+				"action": "add",
+				"model":  "lightweight",
+				"tasks": []any{
+					"Loaded skill: stewardkit-tailored-security-audit (.stewardkit/specialists/security-audit/SKILL.md) [tailored]\nAudit auth.",
+				},
+			},
+		}), globalStdOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "model_below_floor" {
+			t.Errorf("R10-F2 [global/standard] prompt-less swarm tasks citing security-audit with under-floor model = (%+v, %v), want deny/model_below_floor", dec, err)
+		}
+	})
+
+	// 15. R10-F3: Symlinked external specialist-author skill rejected across swarm tasks and paired Agent prompts.
+	t.Run("r10_f3_symlink_external_specialist_author_in_tasks_and_paired_agent", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks require elevated privileges on Windows")
+		}
+		outsideTarget := filepath.Join(home, "r10-f3-outside.md")
+		writeTestFile(t, outsideTarget, makeValidGuardSpecialistSkill("specialist-author", "", "standard", "medium"), 0o644)
+
+		symAuthorDir := filepath.Join(home, ".claude", "skills", "specialist-author")
+		if err := os.MkdirAll(symAuthorDir, 0o755); err != nil {
+			t.Fatalf("mkdir sym specialist-author: %v", err)
+		}
+		symAuthorSkill := filepath.Join(symAuthorDir, "SKILL.md")
+		_ = os.Remove(symAuthorSkill)
+		if err := os.Symlink(outsideTarget, symAuthorSkill); err != nil {
+			t.Fatalf("symlink specialist-author/SKILL.md: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Remove(symAuthorSkill) })
+
+		authorCfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		authorCfg.Specialists.Storage = "repo"
+		authorCfg.Specialists.TailorMissing = "auto"
+		authorOpts := opts
+		authorOpts.Config = authorCfg
+		authorLightCfg := *authorCfg
+		authorLightCfg.Profile = "light"
+		authorLightCfg.RequireSpecialistSkills = false
+		authorLightOpts := opts
+		authorLightOpts.Config = &authorLightCfg
+
+		profiles := []struct {
+			name string
+			opts GuardOptions
+		}{
+			{name: "strict", opts: authorOpts},
+			{name: "light", opts: authorLightOpts},
+		}
+
+		// (a) Symlinked external specialist-author cited in swarm tasks alongside a valid Specialist Author brief.
+		validAuthorBrief := "Act as Specialist Author: run stewardkit skills tailor-brief and stewardkit skills validate to update .stewardkit/specialists/backend/SKILL.md."
+		for _, prof := range profiles {
+			if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName: "swarm",
+				ToolInput: map[string]any{
+					"action": "add",
+					"model":  "standard",
+					"brief":  validAuthorBrief,
+					"tasks": []any{
+						fmt.Sprintf("Loaded skill: specialist-author (%s)\nTailor backend.", symAuthorSkill),
+					},
+				},
+			}), prof.opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+				t.Errorf("R10-F3 [%s] symlink external specialist-author in swarm tasks = (%+v, %v), want deny/invalid_specialist_skill", prof.name, dec, err)
+			}
+		}
+
+		// (b) Symlinked external specialist-author paired on a second Loaded skill: line with a valid repo specialist in a normal Agent prompt.
+		pairedPrompt := fmt.Sprintf(
+			"Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md)\nLoaded skill: specialist-author (%s)\nCheck backend service.",
+			symAuthorSkill,
+		)
+		for _, prof := range profiles {
+			if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName:  "Agent",
+				ToolInput: map[string]any{"model": "standard", "prompt": pairedPrompt},
+			}), prof.opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+				t.Errorf("R10-F3 [%s] symlink external specialist-author paired in Agent prompt = (%+v, %v), want deny/invalid_specialist_skill", prof.name, dec, err)
 			}
 		}
 	})
