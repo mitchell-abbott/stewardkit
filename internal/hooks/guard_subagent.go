@@ -3889,10 +3889,25 @@ func isSimpleRelativeLeaf(raw string) bool {
 	if raw == "" || raw == "." || raw == ".." {
 		return false
 	}
-	if strings.HasPrefix(raw, "~") || strings.HasSuffix(raw, ".") || strings.HasSuffix(raw, " ") {
+	if strings.HasSuffix(raw, ".") || strings.HasSuffix(raw, " ") {
 		return false
 	}
 	return !strings.ContainsAny(raw, "/\\:\x00~")
+}
+
+func normalizeWinNTFSPathForMatch(p string) string {
+	s := stripWinExtendedPrefixNorm(strings.ReplaceAll(p, `\`, "/"))
+	vol, rest := splitWinVolumeAndRest(s)
+	segs := strings.Split(rest, "/")
+	for i, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		seg, _, _ = strings.Cut(seg, ":")
+		seg = strings.TrimRight(seg, ". ")
+		segs[i] = seg
+	}
+	return vol + strings.Join(segs, "/")
 }
 
 func checkConfigAntiTamperTargets(
@@ -3910,6 +3925,7 @@ func checkConfigAntiTamperTargets(
 		mode = cfg.Mode
 	}
 	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
+	winPlat := isWinPlatform(opts.Platform)
 
 	userCfgRaw, _ := config.UserConfigPath(config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
@@ -3922,6 +3938,9 @@ func checkConfigAntiTamperTargets(
 			normUserCfg = canonicalizeStoreDirForMatch(userCfgRaw)
 		} else {
 			normUserCfg = filepath.Clean(userCfgRaw)
+		}
+		if winPlat {
+			normUserCfg = normalizeWinNTFSPathForMatch(normUserCfg)
 		}
 	}
 
@@ -3959,7 +3978,8 @@ func checkConfigAntiTamperTargets(
 			if !unres && resolvedTarget != "" {
 				normTarget = filepath.Clean(resolvedTarget)
 			}
-			if insideRoot && !unres && pathMatchesProtectedEntry(rel, config.LocalConfigFilename, caseInsensitive, opts.Platform) {
+			if insideRoot && !unres && (pathMatchesProtectedEntry(rel, config.LocalConfigFilename, caseInsensitive, opts.Platform) ||
+				(winPlat && pathMatchesProtectedEntry(normalizeWinNTFSPathForMatch(rel), config.LocalConfigFilename, caseInsensitive, opts.Platform))) {
 				return denyGuardDecision(
 					mode,
 					event,
@@ -3968,7 +3988,8 @@ func checkConfigAntiTamperTargets(
 				)
 			}
 			if lexRel, lexInside := lexicalPreToolUseRelPath(resolvedRoot, effectiveCwd, rawTarget, tildeHome, opts.Platform); lexInside &&
-				pathMatchesProtectedEntry(lexRel, config.LocalConfigFilename, caseInsensitive, opts.Platform) {
+				(pathMatchesProtectedEntry(lexRel, config.LocalConfigFilename, caseInsensitive, opts.Platform) ||
+					(winPlat && pathMatchesProtectedEntry(normalizeWinNTFSPathForMatch(lexRel), config.LocalConfigFilename, caseInsensitive, opts.Platform))) {
 				return denyGuardDecision(
 					mode,
 					event,
@@ -3986,6 +4007,9 @@ func checkConfigAntiTamperTargets(
 				normCand = normalizeTargetForExactMatch(rawTarget, resolvedRoot, effectiveCwd, tildeHome, opts.Platform)
 			}
 			if normCand != "" {
+				if winPlat {
+					normCand = normalizeWinNTFSPathForMatch(normCand)
+				}
 				if rel, inside := containmentRelativePath(normUserCfg, normCand, opts.Platform); inside && rel == "" {
 					return denyGuardDecision(
 						mode,

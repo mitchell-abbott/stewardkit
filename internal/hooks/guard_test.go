@@ -10163,4 +10163,120 @@ state_mode = "external"
 			t.Errorf("R11 PostToolUse worker-only Specialist Author swarm = (%+v, %v), want allow with empty AdditionalContext", dec, err)
 		}
 	})
+
+	// 19. CIFIX-SEC-1: Windows NTFS ADS (:$DATA / ::$DATA) & trailing dots/spaces in config anti-tamper.
+	t.Run("cifix_sec_1_windows_ntfs_config_anti_tamper", func(t *testing.T) {
+		winCfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		winRepo := `C:\repo`
+		winAppData := `C:\Users\u\AppData\Roaming`
+		winOpts := GuardOptions{
+			Event:    GuardEventPreToolUse,
+			HomeDir:  `C:\Users\u`,
+			Env:      map[string]string{"APPDATA": winAppData},
+			Platform: "windows",
+			Config:   winCfg,
+		}
+
+		winTamperTargets := []string{
+			`.stewardkit.local.toml:$DATA`,
+			`.stewardkit.local.toml::$DATA`,
+			`.stewardkit.local.toml.`,
+			`.stewardkit.local.toml .`,
+			`.stewardkit.local.toml.:$DATA`,
+			`\\?\` + winRepo + `\.stewardkit.local.toml:$DATA`,
+			winAppData + `\stewardkit\config.toml:$DATA`,
+			winAppData + `\stewardkit\config.toml::$DATA`,
+			winAppData + `\stewardkit\config.toml.`,
+			winAppData + `\stewardkit\config.toml .`,
+			winAppData + `\stewardkit.\config.toml`,
+			`\\?\` + winAppData + `\stewardkit\config.toml:$DATA`,
+		}
+
+		for _, target := range winTamperTargets {
+			patch := "*** Begin Patch\n*** Update File: " + target + "\n@@\n-a\n+b\n*** End Patch\n"
+			for _, tc := range []struct {
+				tool  string
+				input GuardInput
+			}{
+				{
+					tool: "Write",
+					input: GuardInput{
+						Cwd:       winRepo,
+						AgentType: "backend",
+						ToolName:  "Write",
+						ToolInput: map[string]any{"file_path": target},
+					},
+				},
+				{
+					tool: "apply_patch",
+					input: GuardInput{
+						Cwd:       winRepo,
+						AgentType: "backend",
+						ToolName:  "apply_patch",
+						ToolInput: map[string]any{"input": patch},
+					},
+				},
+				{
+					tool: "Bash_redir",
+					input: GuardInput{
+						Cwd:       winRepo,
+						AgentType: "backend",
+						ToolName:  "Bash",
+						ToolInput: map[string]any{"command": "echo x > '" + target + "'"},
+					},
+				},
+				{
+					tool: "Bash_tee",
+					input: GuardInput{
+						Cwd:       winRepo,
+						AgentType: "backend",
+						ToolName:  "Bash",
+						ToolInput: map[string]any{"command": "echo x | tee '" + target + "'"},
+					},
+				},
+			} {
+				dec, err := EvaluateGuard(ctx, winRepo, mustJSON(t, tc.input), winOpts)
+				if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "git_hook_bypass" {
+					t.Errorf("CIFIX-SEC-1 windows %s %q = (%+v, %v), want deny/git_hook_bypass", tc.tool, target, dec, err)
+				}
+			}
+		}
+
+		// Negative controls (no false positives):
+		// Windows: .stewardkit.local.toml.bak and sub/.stewardkit.local.toml:$DATA must NOT be denied as git_hook_bypass.
+		for _, safeTarget := range []string{`.stewardkit.local.toml.bak`, `sub/.stewardkit.local.toml:$DATA`} {
+			dec, err := EvaluateGuard(ctx, winRepo, mustJSON(t, GuardInput{
+				Cwd:       winRepo,
+				AgentType: "backend",
+				ToolName:  "Write",
+				ToolInput: map[string]any{"file_path": safeTarget},
+			}), winOpts)
+			if err != nil || (dec.Decision == GuardDecisionDeny && dec.Rule == "git_hook_bypass") {
+				t.Errorf("CIFIX-SEC-1 windows negative control %q = (%+v, %v), must not deny/git_hook_bypass", safeTarget, dec, err)
+			}
+		}
+
+		// POSIX (Platform: "linux"): .stewardkit.local.toml. and .stewardkit.local.toml:$DATA must NOT be denied as git_hook_bypass.
+		linuxOpts := GuardOptions{
+			Event:    GuardEventPreToolUse,
+			HomeDir:  home,
+			Env:      env,
+			Platform: "linux",
+			Config:   winCfg,
+		}
+		for _, posixTarget := range []string{`.stewardkit.local.toml.`, `.stewardkit.local.toml:$DATA`} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				AgentType: "backend",
+				ToolName:  "Write",
+				ToolInput: map[string]any{"file_path": posixTarget},
+			}), linuxOpts)
+			if err != nil || (dec.Decision == GuardDecisionDeny && dec.Rule == "git_hook_bypass") {
+				t.Errorf("CIFIX-SEC-1 linux negative control %q = (%+v, %v), must not deny/git_hook_bypass", posixTarget, dec, err)
+			}
+		}
+	})
 }
