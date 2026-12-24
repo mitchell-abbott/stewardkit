@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-24
+
 ### Added
 
 - **Subagent Domain-Mismatch Guard & `git-workflow` Negative Scope Boundary (`internal/hooks`, `internal/skills`, `.stewardkit/specialists/git-workflow/SKILL.md`, `skills/steward-orchestrate/SKILL.md`, `docs/configuration.md`, `docs/how-it-works.md`, `docs/tests.md`):** Added deterministic `subagent_domain_mismatch` enforcement to `stewardkit hooks guard` `PreToolUse` subagent-spawn checks (`internal/hooks/guard_subagent.go`), denying multi-domain `Loaded skill:` bundling across a spawn prompt or `swarm` `tasks` and blocking `git-workflow`-bound subagents from running content-mutating `stewardkit` commands (`nits add`/`resolve`/`archive`, `findings record`/`drop`/`complete`/`archive`, `check-tests --write`/`--prune-extra`, `sync`, `skills sync-metadata`/`promote`, `init`, `scaffold-ci`, `uninstall-repo`) while preserving read-only, `init --detect`, `--dry-run` (except `nits add`/`resolve`, which always deny), `--check` (on `sync`/`scaffold-ci`), help/version, Specialist Author, `single-agent`, Global Mode, and single-use `allow-once --action all` semantics; and added the explicit negative-scope boundary to the embedded `git-workflow` domain blueprint (`internal/skills/blueprints.go`) and repo-stored `.stewardkit/specialists/git-workflow/SKILL.md`.

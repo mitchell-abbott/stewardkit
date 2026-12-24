@@ -3,7 +3,7 @@ name: stewardkit-tailored-refactoring
 description: "Repo-tailored Refactoring & Lossless Simplification Specialist for Go (strict profile)"
 tailored: true
 domain: refactoring
-stewardkit_version: "1.3.0"
+stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "ac19f70f01a37e650dd5ba08d122031ed017ab8b9a63e616b76c1cfe55b12708"
 generated_at: "2026-12-22T22:35:00Z"
