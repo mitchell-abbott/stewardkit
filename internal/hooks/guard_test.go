@@ -10287,7 +10287,7 @@ state_mode = "external"
 			t.Fatalf("config.Load: %v", err)
 		}
 		testCfg := *baseCfg
-		testCfg.Bar.ProtectedFiles = []string{"docs/intent.md"}
+		testCfg.Bar.ProtectedFiles = []string{"docs/intent.md", "docs/spec.md"}
 		testCfg.Bar.BlockedNewGlobs = []string{"**/*_secret.go", "restricted/**"}
 		testCfg.Git.BlockedStagedGlobs = []string{"**/.env", "**/*.pem", "**/secret.key"}
 
@@ -10367,7 +10367,7 @@ state_mode = "external"
 		}
 
 		// WIN-NTFS-2: bar.protected_files (Write + apply_patch).
-		for _, target := range []string{`docs/intent.md:$DATA`, `docs/intent.md.`, `docs./intent.md`} {
+		for _, target := range []string{`docs/intent.md:$DATA`, `docs/intent.md.`, `docs./intent.md`, `docs/spec.md.`} {
 			wd, pd := evalWriteAndPatch(t, winRepo, "backend", target, winOpts)
 			if wd.Decision != GuardDecisionDeny || wd.Rule != "protected_files" {
 				t.Errorf("WIN-NTFS-2 windows Write %q = %+v, want deny/protected_files", target, wd)
@@ -10379,7 +10379,14 @@ state_mode = "external"
 		if wd, _ := evalWriteAndPatch(t, winRepo, "backend", `docs/intent.md.bak`, winOpts); wd.Decision == GuardDecisionDeny && wd.Rule == "protected_files" {
 			t.Errorf("WIN-NTFS-2 windows .bak negative control = %+v, must not deny/protected_files", wd)
 		}
-		for _, target := range []string{`docs/intent.md:$DATA`, `docs/intent.md.`} {
+		linuxProtectedNegatives := []string{`docs/intent.md:$DATA`, `docs/spec.md.`}
+		if runtime.GOOS != "windows" {
+			// On Windows hosts, Win32 FindFirstFileW inside fsutil.ResolvePathStrictCycles
+			// strips trailing dots from existing files (docs/intent.md) before Platform:"linux"
+			// string matching runs.
+			linuxProtectedNegatives = append(linuxProtectedNegatives, `docs/intent.md.`)
+		}
+		for _, target := range linuxProtectedNegatives {
 			if wd, _ := evalWriteAndPatch(t, repo, "backend", target, linuxOpts); wd.Decision == GuardDecisionDeny && wd.Rule == "protected_files" {
 				t.Errorf("WIN-NTFS-2 linux negative control %q = %+v, must not deny/protected_files", target, wd)
 			}
