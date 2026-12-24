@@ -27,9 +27,16 @@ type domainQuerySpec struct {
 }
 
 var domainQueries = []domainQuerySpec{
-	{"devops", "devops ci cd github actions automation"},
+	{"devops", "devops ci cd github actions automation terraform helm"},
 	{"documentation", "technical writer documentation readme"},
 	{"testing", "test automation qa testing"},
+	{"systems-cli", "systems cli go rust zig c cpp shell powershell"},
+	{"ai-ml", "ai ml machine learning llm notebooks data science"},
+	{"api-design", "api design openapi protobuf graphql schema contract sdk"},
+	{"desktop", "desktop app tauri electron qml xaml ipc native"},
+	{"data-engineering", "data engineering etl pipeline dbt airflow kafka warehouse"},
+	{"accessibility", "accessibility wcag a11y aria keyboard screen reader"},
+	{"observability", "observability telemetry opentelemetry metrics logging tracing slo"},
 	{"frontend", "frontend ui web react css"},
 	{"database", "database sql schema optimization"},
 	{"mobile", "mobile ios android app"},
@@ -39,6 +46,7 @@ var domainQueries = []domainQuerySpec{
 }
 
 var roleDomainQueries = map[string]string{
+	"coordinator":       "coordinator orchestration workflow lead parallelization playbook",
 	"code-review":       "code reviewer review correctness",
 	"security-audit":    "application security audit appsec",
 	"performance-audit": "performance benchmarker optimization latency complexity",
@@ -46,12 +54,32 @@ var roleDomainQueries = map[string]string{
 	"git-workflow":      "git workflow branching commits",
 	"documentation":     "technical writer documentation readme",
 	"refactoring":       "refactoring simplification deduplication complexity reduction",
+	"verifier":          "verifier runtime smoke acceptance e2e cli ui testing",
+	"release-manager":   "release manager semver changelog packaging deployment rollback",
+	"architect":         "software architect system design statechart interface boundaries",
+	"specialist-author": "specialist author skill authoring validation frontmatter",
+	"debugger":          "debugger root cause diagnostics race condition flaky incident",
+	"researcher":        "researcher codebase exploration architecture dependency vetting",
+}
+
+var sdlcDomainQueries = map[string]string{
+	"product-owner":      "product owner prd user stories scope acceptance criteria",
+	"business-analyst":   "business analyst domain modeling invariants statechart functional spec",
+	"compliance-privacy": "compliance privacy gdpr soc2 pii license audit governance",
+	"ux-designer":        "ux designer user journey wireframe interaction design ergonomics",
+	"project-manager":    "project manager milestones roadmap dependencies risk rollout",
+	"data-analyst":       "data analyst kpi funnel analytics experimentation metrics",
+	"devrel-gtm":         "devrel gtm positioning quickstart tutorial migration release notes",
+	"support-ops":        "support ops runbooks troubleshooting incident postmortem rollback",
 }
 
 // DomainQuery returns the canonical specialist matching query string for domain.
 func DomainQuery(domain string) string {
 	norm := strings.ToLower(strings.TrimSpace(domain))
 	if q, ok := roleDomainQueries[norm]; ok {
+		return q
+	}
+	if q, ok := sdlcDomainQueries[norm]; ok {
 		return q
 	}
 	for _, spec := range domainQueries {
@@ -83,137 +111,16 @@ func BuildSimplifyDomains(paths []string, includeTriage bool) []InferredDomain {
 	return domains
 }
 
+// Registry-derived extension-to-domain lookup tables built once from
+// perfspecs.LanguagePerfSpecList and perfspecs.ExtraSurfacePerfSpecs (zero unlinked maps).
 var (
-	frontendExts = map[string]bool{
-		".tsx":    true,
-		".jsx":    true,
-		".vue":    true,
-		".svelte": true,
-		".css":    true,
-		".scss":   true,
-		".sass":   true,
-		".less":   true,
-		".html":   true,
-		".htm":    true,
-		".astro":  true,
-		".mdx":    true,
-		".qml":    true,
-		".xaml":   true,
-		".ui":     true,
-	}
-
-	bundlerConfigExts = map[string]bool{
-		".js":   true,
-		".cjs":  true,
-		".mjs":  true,
-		".ts":   true,
-		".cts":  true,
-		".mts":  true,
-		".json": true,
-		".yaml": true,
-		".yml":  true,
-		".toml": true,
-	}
-
-	mobileExts = map[string]bool{
-		".swift":      true,
-		".kt":         true,
-		".kts":        true,
-		".dart":       true,
-		".m":          true,
-		".mm":         true,
-		".storyboard": true,
-		".xib":        true,
-	}
-
-	gamedevExts = map[string]bool{
-		".gd":       true,
-		".tscn":     true,
-		".tres":     true,
-		".shader":   true,
-		".gdshader": true,
-		".compute":  true,
-		".cginc":    true,
-		".hlsl":     true,
-		".glsl":     true,
-		".wgsl":     true,
-		".vert":     true,
-		".frag":     true,
-		".comp":     true,
-		".usf":      true,
-		".ush":      true,
-		".metal":    true,
-		".unity":    true,
-		".uproject": true,
-		".uplugin":  true,
-		".uasset":   true,
-	}
+	companionExtDomain map[string]string
+	languageExtDomain  map[string]string
 
 	docExts = map[string]bool{
 		".md":   true,
 		".rst":  true,
 		".adoc": true,
-	}
-
-	backendExts = map[string]bool{
-		".py":      true,
-		".pyi":     true,
-		".ipynb":   true,
-		".go":      true,
-		".rs":      true,
-		".java":    true,
-		".rb":      true,
-		".rake":    true,
-		".gemspec": true,
-		".php":     true,
-		".phtml":   true,
-		".cs":      true,
-		".vb":      true,
-		".c":       true,
-		".cc":      true,
-		".cpp":     true,
-		".cxx":     true,
-		".h":       true,
-		".hh":      true,
-		".hpp":     true,
-		".hxx":     true,
-		".zig":     true,
-		".ex":      true,
-		".exs":     true,
-		".gleam":   true,
-		".scala":   true,
-		".sc":      true,
-		".ts":      true,
-		".mts":     true,
-		".cts":     true,
-		".js":      true,
-		".mjs":     true,
-		".cjs":     true,
-		".sh":      true,
-		".bash":    true,
-		".zsh":     true,
-		".bats":    true,
-		".ps1":     true,
-		".psm1":    true,
-		".psd1":    true,
-		".pl":      true,
-		".pm":      true,
-		".t":       true,
-		".lua":     true,
-		".r":       true,
-		".rmd":     true,
-		".cbl":     true,
-		".cob":     true,
-		".cpy":     true,
-	}
-
-	devopsExts = map[string]bool{
-		".tf":     true,
-		".tfvars": true,
-		".tofu":   true,
-		".hcl":    true,
-		".rego":   true,
-		".tpl":    true,
 	}
 
 	devopsExactNames = map[string]bool{
@@ -224,7 +131,98 @@ var (
 		"serverless.yml":  true,
 		"serverless.yaml": true,
 	}
+
+	gamedevExtraExts = map[string]bool{
+		".unity":  true,
+		".uasset": true,
+	}
+
+	aiMLDirSegments = map[string]bool{
+		"ml":        true,
+		"ai":        true,
+		"models":    true,
+		"evals":     true,
+		"training":  true,
+		"inference": true,
+		"rag":       true,
+		"llm":       true,
+	}
+
+	apiDesignExts = map[string]bool{
+		".proto":   true,
+		".graphql": true,
+		".gql":     true,
+	}
+
+	apiDesignDirSegments = map[string]bool{
+		"api":       true,
+		"contracts": true,
+		"schemas":   true,
+		"proto":     true,
+		"graphql":   true,
+	}
+
+	dataEngExts = map[string]bool{
+		".parquet": true,
+		".avro":    true,
+		".orc":     true,
+	}
+
+	dataEngDirSegments = map[string]bool{
+		"dags":      true,
+		"pipelines": true,
+		"etl":       true,
+		"warehouse": true,
+		"dbt":       true,
+		"lakehouse": true,
+	}
+
+	a11yDirSegments = map[string]bool{
+		"a11y":          true,
+		"accessibility": true,
+	}
+
+	observabilityDirSegments = map[string]bool{
+		"telemetry":     true,
+		"metrics":       true,
+		"monitoring":    true,
+		"alerts":        true,
+		"observability": true,
+		"logging":       true,
+		"tracing":       true,
+	}
+
+	architectHubNames = map[string]bool{
+		"schema.go":        true,
+		"types.go":         true,
+		"config.go":        true,
+		"interfaces.go":    true,
+		"embed.go":         true,
+		".stewardkit.toml": true,
+		"schema.prisma":    true,
+	}
 )
+
+func init() {
+	companionExtDomain = make(map[string]string, 48)
+	for _, spec := range perfspecs.ExtraSurfacePerfSpecs {
+		for _, ext := range spec.Extensions {
+			low := strings.ToLower(ext)
+			if _, exists := companionExtDomain[low]; !exists {
+				companionExtDomain[low] = spec.SkillsDomain
+			}
+		}
+	}
+	languageExtDomain = make(map[string]string, 80)
+	for _, spec := range perfspecs.LanguagePerfSpecList {
+		for _, ext := range spec.Extensions {
+			low := strings.ToLower(ext)
+			if _, exists := languageExtDomain[low]; !exists {
+				languageExtDomain[low] = spec.SkillsDomain
+			}
+		}
+	}
+}
 
 // RoutingLanguageSpec declares canonical production and test sample paths and
 // expected specialist domains for one language or companion format.
@@ -244,15 +242,15 @@ type RoutingLanguageSpec struct {
 var RoutingLanguageRegistry = []RoutingLanguageSpec{
 	{Name: "Python", ProdPaths: []string{"src/app.py", "src/types.pyi"}, ProdDomain: "backend", TestPaths: []string{"tests/test_app.py", "src/app_test.py"}, TestDomain: "testing"},
 	{Name: "JS/TS/TSX", ProdPaths: []string{"src/api.ts", "src/worker.mts"}, ProdDomain: "backend", TestPaths: []string{"src/api.test.ts", "src/app.spec.tsx"}, TestDomain: "testing"},
-	{Name: "Go", ProdPaths: []string{"cmd/server.go"}, ProdDomain: "backend", TestPaths: []string{"cmd/server_test.go"}, TestDomain: "testing"},
-	{Name: "Rust", ProdPaths: []string{"src/lib.rs"}, ProdDomain: "backend", TestPaths: []string{"tests/integration.rs", "src/math_test.rs"}, TestDomain: "testing"},
+	{Name: "Go", ProdPaths: []string{"cmd/server.go"}, ProdDomain: "systems-cli", TestPaths: []string{"cmd/server_test.go"}, TestDomain: "testing"},
+	{Name: "Rust", ProdPaths: []string{"src/lib.rs"}, ProdDomain: "systems-cli", TestPaths: []string{"tests/integration.rs", "src/math_test.rs"}, TestDomain: "testing"},
 	{Name: "Java", ProdPaths: []string{"src/Service.java"}, ProdDomain: "backend", TestPaths: []string{"src/ServiceTest.java"}, TestDomain: "testing"},
 	{Name: "Kotlin", ProdPaths: []string{"src/Screen.kt", "build.kts"}, ProdDomain: "mobile", TestPaths: []string{"src/ScreenTest.kt"}, TestDomain: "testing"},
 	{Name: "C#", ProdPaths: []string{"src/Service.cs"}, ProdDomain: "backend", TestPaths: []string{"src/ServiceTests.cs"}, TestDomain: "testing"},
 	{Name: "Swift", ProdPaths: []string{"Sources/App.swift"}, ProdDomain: "mobile", TestPaths: []string{"Sources/AppTests.swift"}, TestDomain: "testing"},
 	{Name: "PHP", ProdPaths: []string{"src/Controller.php", "views/home.phtml"}, ProdDomain: "backend", TestPaths: []string{"src/ControllerTest.php"}, TestDomain: "testing"},
-	{Name: "Zig", ProdPaths: []string{"src/main.zig"}, ProdDomain: "backend", TestPaths: []string{"src/math_test.zig", "tests/unit.zig"}, TestDomain: "testing"},
-	{Name: "C/C++", ProdPaths: []string{"src/engine.cpp", "include/engine.hpp"}, ProdDomain: "backend", TestPaths: []string{"src/engine_test.cpp"}, TestDomain: "testing"},
+	{Name: "Zig", ProdPaths: []string{"src/main.zig"}, ProdDomain: "systems-cli", TestPaths: []string{"src/math_test.zig", "tests/unit.zig"}, TestDomain: "testing"},
+	{Name: "C/C++", ProdPaths: []string{"src/engine.cpp", "include/engine.hpp"}, ProdDomain: "systems-cli", TestPaths: []string{"src/engine_test.cpp"}, TestDomain: "testing"},
 	{Name: "Dart", ProdPaths: []string{"lib/main.dart"}, ProdDomain: "mobile", TestPaths: []string{"lib/main_test.dart"}, TestDomain: "testing"},
 	{Name: "Gleam", ProdPaths: []string{"src/app.gleam"}, ProdDomain: "backend", TestPaths: []string{"src/app_test.gleam"}, TestDomain: "testing"},
 	{Name: "Elixir", ProdPaths: []string{"lib/app.ex"}, ProdDomain: "backend", TestPaths: []string{"lib/app_test.exs"}, TestDomain: "testing"},
@@ -260,9 +258,9 @@ var RoutingLanguageRegistry = []RoutingLanguageSpec{
 	{Name: "Ruby", ProdPaths: []string{"lib/app.rb", "pkg.gemspec"}, ProdDomain: "backend", TestPaths: []string{"lib/app_spec.rb"}, TestDomain: "testing"},
 	{Name: "Lua", ProdPaths: []string{"src/mod.lua"}, ProdDomain: "backend", TestPaths: []string{"src/mod_spec.lua"}, TestDomain: "testing"},
 	{Name: "Perl", ProdPaths: []string{"lib/App.pm", "bin/run.pl"}, ProdDomain: "backend", TestPaths: []string{"t/basic.t"}, TestDomain: "testing"},
-	{Name: "Bats", ProdPaths: []string{"lib/helper.sh", "lib/env.zsh"}, ProdDomain: "backend", TestPaths: []string{"cli/smoke.bats"}, TestDomain: "testing"},
-	{Name: "PowerShell", ProdPaths: []string{"src/Deploy.ps1", "src/Mod.psm1"}, ProdDomain: "backend", TestPaths: []string{"src/Deploy.Tests.ps1"}, TestDomain: "testing"},
-	{Name: "R", ProdPaths: []string{"R/model.R", "reports/eda.Rmd"}, ProdDomain: "backend", TestPaths: []string{"R/test-model.R"}, TestDomain: "testing"},
+	{Name: "Bats", ProdPaths: []string{"lib/helper.sh", "lib/env.zsh"}, ProdDomain: "systems-cli", TestPaths: []string{"cli/smoke.bats"}, TestDomain: "testing"},
+	{Name: "PowerShell", ProdPaths: []string{"src/Deploy.ps1", "src/Mod.psm1"}, ProdDomain: "systems-cli", TestPaths: []string{"src/Deploy.Tests.ps1"}, TestDomain: "testing"},
+	{Name: "R", ProdPaths: []string{"R/model.R", "reports/eda.Rmd"}, ProdDomain: "ai-ml", TestPaths: []string{"R/test-model.R"}, TestDomain: "testing"},
 	{Name: "VB.NET", ProdPaths: []string{"src/Ledger.vb"}, ProdDomain: "backend", TestPaths: []string{"src/LedgerTests.vb"}, TestDomain: "testing"},
 	{Name: "SQL", ProdPaths: []string{"db/queries.sql"}, ProdDomain: "database", TestPaths: []string{"db/test_queries.sql"}, TestDomain: "testing"},
 	{Name: "COBOL", ProdPaths: []string{"src/PAYROLL.cbl", "copy/REC.cpy"}, ProdDomain: "backend", TestPaths: []string{"src/PAYROLL.cut", "src/test_payroll.cbl"}, TestDomain: "testing"},
@@ -275,8 +273,8 @@ var RoutingLanguageRegistry = []RoutingLanguageSpec{
 	{Name: "GDScript", IsCompanion: true, ProdPaths: []string{"scenes/player.gd"}, ProdDomain: "game-dev", TestPaths: []string{"scenes/player_test.gd"}, TestDomain: "testing"},
 	{Name: "Game Engine & Shaders", IsCompanion: true, ProdPaths: []string{"shaders/water.gdshader", "shaders/lit.glsl", "project.godot"}, ProdDomain: "game-dev", Rationale: "Shaders and engine project descriptors have no standalone unit test filename convention"},
 	{Name: "Mobile Layout & Apple UI", IsCompanion: true, ProdPaths: []string{"ios/ViewController.m", "app/src/main/res/layout/main.xml", "ios/Main.storyboard"}, ProdDomain: "mobile", Rationale: "Layout XML and Interface Builder files are declarative UI resources"},
-	{Name: "Desktop UI", IsCompanion: true, ProdPaths: []string{"ui/Main.qml", "ui/Window.xaml", "src-tauri/tauri.conf.json"}, ProdDomain: "frontend", Rationale: "Desktop UI descriptors have no standalone unit test filename convention"},
-	{Name: "Notebooks", IsCompanion: true, ProdPaths: []string{"notebooks/train.ipynb"}, ProdDomain: "backend", Rationale: "Jupyter notebooks are exploratory documents without a standalone unit test filename convention"},
+	{Name: "Desktop UI", IsCompanion: true, ProdPaths: []string{"ui/Main.qml", "ui/Window.xaml", "src-tauri/tauri.conf.json"}, ProdDomain: "desktop", Rationale: "Desktop UI descriptors have no standalone unit test filename convention"},
+	{Name: "Notebooks", IsCompanion: true, ProdPaths: []string{"notebooks/train.ipynb"}, ProdDomain: "ai-ml", Rationale: "Jupyter notebooks are exploratory documents without a standalone unit test filename convention"},
 	{Name: "Web & App Bundlers", IsCompanion: true, ProdPaths: []string{"vite.config.ts", "webpack.config.js", "tsconfig.json"}, ProdDomain: "frontend", Rationale: "Bundler configuration files are declarative build configs"},
 	{Name: "Containers & Serverless", IsCompanion: true, ProdPaths: []string{"Dockerfile", "docker-compose.yml", "wrangler.toml", "serverless.yml"}, ProdDomain: "devops", Rationale: "Container and serverless manifests are declarative infrastructure descriptors"},
 }
@@ -307,9 +305,23 @@ type InferDomainsOptions struct {
 	PerformanceFiles     []string
 	SimplifySensitive    bool
 	SimplifyFiles        []string
+	VerifierSensitive    bool
+	VerifierFiles        []string
+	ReleaseSensitive     bool
+	ReleaseFiles         []string
 	IncludeCodeReview    *bool
 	IncludeGitWorkflow   bool
 	IncludeTriage        bool
+	IncludeCoordinator   bool
+	IncludeArchitect     bool
+	ArchitectFiles       []string
+	IncludeResearcher    bool
+	ResearcherFiles      []string
+	IncludeDebugger      bool
+	DebuggerFiles        []string
+	// AutoDetectSupporting enables deterministic multi-subsystem (architect+researcher)
+	// and dependency-manifest (researcher) supporting-role detection.
+	AutoDetectSupporting bool
 }
 
 // RoutingCache caches per-query MatchSkills rankings, resolved store directory
@@ -366,9 +378,8 @@ func (c *RoutingCache) ensureInit() {
 }
 
 // MatchFromPathsOptions configures MatchSkillsFromPaths.
-// A nil IncludeCodeReview defaults to true; Limit <= 0 when unset? Callers
-// should pass explicit Limit (or DefaultDiffMatchLimit = 3); passing Limit <= 0
-// returns SkillsError("limit must be >= 1") matching Python validation semantics.
+// A nil IncludeCodeReview defaults to true; passing Limit <= 0 returns
+// SkillsError("limit must be >= 1") matching validation semantics.
 type MatchFromPathsOptions struct {
 	SecuritySensitive    bool
 	SecurityFiles        []string
@@ -376,11 +387,26 @@ type MatchFromPathsOptions struct {
 	PerformanceFiles     []string
 	SimplifySensitive    bool
 	SimplifyFiles        []string
+	VerifierSensitive    bool
+	VerifierFiles        []string
+	ReleaseSensitive     bool
+	ReleaseFiles         []string
 	IncludeCodeReview    *bool
 	IncludeGitWorkflow   bool
 	IncludeTriage        bool
-	Limit                int
-	BaseRef              *string
+	IncludeCoordinator   bool
+	IncludeArchitect     bool
+	ArchitectFiles       []string
+	IncludeResearcher    bool
+	ResearcherFiles      []string
+	IncludeDebugger      bool
+	DebuggerFiles        []string
+	AutoDetectSupporting bool
+	// Coordinator escalation & harness-filtering inputs.
+	CoordinatorSignals CoordinatorEscalationSignals
+	Harnesses          []string
+	Limit              int
+	BaseRef            *string
 	// Optional v1.1.0 tailored-specialist routing inputs.
 	RepoRoot         string
 	Config           *config.Config
@@ -407,6 +433,14 @@ type MatchFromDiffOptions struct {
 	Platform           string
 	CacheDirOverride   string
 	Now                *time.Time
+	PrevSHA            string
+	OpenFindings       int
+	Round              int
+	SameSpotConflict   bool
+	IsPlanning         bool
+	IsBaseline         bool
+	ForceVerifierAudit bool
+	ForceReleaseAudit  bool
 }
 
 // Int returns a pointer to v for optional integer options fields.
@@ -414,25 +448,7 @@ func Int(v int) *int {
 	return &v
 }
 
-func classifyPathDomain(relPath string) string {
-	norm := normalizeMatchPath(relPath)
-	if norm == "" {
-		return ""
-	}
-	parts := posixParts(norm)
-	if len(parts) == 0 {
-		return ""
-	}
-	partsLower := make([]string, len(parts))
-	for i, p := range parts {
-		partsLower[i] = strings.ToLower(p)
-	}
-	dirPartsLower := partsLower[:len(partsLower)-1]
-	name := parts[len(parts)-1]
-	lowerName := partsLower[len(partsLower)-1]
-	lowerNorm := strings.ToLower(norm)
-	suffix := strings.ToLower(perfspecs.PosixSuffix(name))
-
+func primaryDomainForPath(norm, lowerNorm string, dirPartsLower []string, name, lowerName, suffix string) string {
 	// 1. Tests (canonical 27-language path-only check + companion test patterns + generic heuristics)
 	if testparsers.MatchesTestPath(norm) ||
 		testparsers.UnsupportedTestFileRe.MatchString(name) ||
@@ -451,7 +467,7 @@ func classifyPathDomain(relPath string) string {
 		strings.HasPrefix(lowerNorm, "scripts/") ||
 		strings.HasPrefix(lowerName, "dockerfile") ||
 		strings.HasPrefix(lowerName, "docker-compose") ||
-		devopsExts[suffix] ||
+		languageExtDomain[suffix] == "devops" ||
 		devopsExactNames[lowerName] ||
 		strings.HasPrefix(lowerName, "makefile.") ||
 		((strings.HasPrefix(lowerNorm, "charts/") ||
@@ -468,7 +484,7 @@ func classifyPathDomain(relPath string) string {
 	}
 
 	// 4. Database / SQL
-	if suffix == ".sql" ||
+	if languageExtDomain[suffix] == "database" ||
 		strings.HasPrefix(lowerNorm, "migrations/") ||
 		slices.Contains(dirPartsLower, "migrations") ||
 		lowerName == "schema.prisma" {
@@ -485,7 +501,8 @@ func classifyPathDomain(relPath string) string {
 			}
 		}
 	}
-	if mobileExts[suffix] ||
+	if languageExtDomain[suffix] == "mobile" ||
+		companionExtDomain[suffix] == "mobile" ||
 		strings.HasPrefix(lowerNorm, "ios/") ||
 		strings.HasPrefix(lowerNorm, "android/") ||
 		isAndroidLayoutXML {
@@ -493,28 +510,177 @@ func classifyPathDomain(relPath string) string {
 	}
 
 	// 6. Game Dev
-	if gamedevExts[suffix] || lowerName == "project.godot" {
+	if companionExtDomain[suffix] == "game-dev" || gamedevExtraExts[suffix] || lowerName == "project.godot" {
 		return "game-dev"
 	}
 
-	// 7. Frontend / UI / Desktop UI
-	if frontendExts[suffix] ||
-		lowerName == "tauri.conf.json" ||
-		(bundlerConfigExts[suffix] && slices.Contains(perfspecs.CompanionFormatNamesForPath(norm), "Web & App Bundlers")) {
+	// 7. Desktop UI (from perfspecs Companion: Desktop UI)
+	if companionExtDomain[suffix] == "desktop" || lowerName == "tauri.conf.json" {
+		return "desktop"
+	}
+
+	// 8. Frontend / UI / Web Bundlers (from perfspecs Companions)
+	if companionExtDomain[suffix] == "frontend" ||
+		slices.Contains(perfspecs.CompanionFormatNamesForPath(norm), "Web & App Bundlers") {
 		return "frontend"
 	}
 
-	// 8. Documentation / Markdown
+	// 9. Documentation / Markdown
 	if strings.HasPrefix(lowerNorm, "docs/") || docExts[suffix] {
 		return "documentation"
 	}
 
-	// 9. Backend / Core code
-	if backendExts[suffix] {
-		return "backend"
+	// 10. Companion Notebooks -> ai-ml
+	if dom, ok := companionExtDomain[suffix]; ok && dom != "" {
+		return dom
+	}
+
+	// 11. Primary Language Registry (systems-cli, ai-ml, backend, etc.)
+	if dom, ok := languageExtDomain[suffix]; ok && dom != "" {
+		return dom
 	}
 
 	return ""
+}
+
+func hasAnyDirSegment(dirPartsLower []string, target map[string]bool) bool {
+	for _, seg := range dirPartsLower {
+		if target[seg] {
+			return true
+		}
+	}
+	return false
+}
+
+// classifyPathDomains maps relPath to one or more canonical stack/craft domains:
+// a primary domain derived directly from perfspecs' canonical 36-entry registry
+// plus additive cross-cutting signals (`ai-ml`, `api-design`, `data-engineering`,
+// `accessibility`, `observability`, `desktop`). Never emits any DomainKindSDLC domain.
+func classifyPathDomains(relPath string) []string {
+	norm := normalizeMatchPath(relPath)
+	if norm == "" {
+		return nil
+	}
+	parts := posixParts(norm)
+	if len(parts) == 0 {
+		return nil
+	}
+	partsLower := make([]string, len(parts))
+	for i, p := range parts {
+		partsLower[i] = strings.ToLower(p)
+	}
+	dirPartsLower := partsLower[:len(partsLower)-1]
+	name := parts[len(parts)-1]
+	lowerName := partsLower[len(partsLower)-1]
+	lowerNorm := strings.ToLower(norm)
+	suffix := strings.ToLower(perfspecs.PosixSuffix(name))
+
+	primary := primaryDomainForPath(norm, lowerNorm, dirPartsLower, name, lowerName, suffix)
+	if primary == "testing" {
+		return []string{"testing"}
+	}
+
+	var domains []string
+	addDom := func(d string) {
+		if d != "" && !slices.Contains(domains, d) {
+			domains = append(domains, d)
+		}
+	}
+	addDom(primary)
+
+	isPureDoc := primary == "documentation"
+
+	// Additive cross-cutting stack signals (strictly technical stack domains; never SDLC).
+	// 1. ai-ml
+	if !isPureDoc && (hasAnyDirSegment(dirPartsLower, aiMLDirSegments) ||
+		strings.HasPrefix(lowerName, "train_") || strings.Contains(lowerName, "_train.") ||
+		strings.HasPrefix(lowerName, "eval_") || strings.Contains(lowerName, "_eval.") ||
+		strings.HasPrefix(lowerName, "inference.") || strings.HasPrefix(lowerName, "embeddings.")) {
+		addDom("ai-ml")
+	}
+
+	// 2. api-design
+	isOpenAPISwagger := (strings.HasPrefix(lowerName, "openapi") || strings.HasPrefix(lowerName, "swagger")) &&
+		(suffix == ".yml" || suffix == ".yaml" || suffix == ".json")
+	isMCPSchema := suffix == ".json" && (slices.Contains(dirPartsLower, "mcp") || slices.Contains(dirPartsLower, "schemas")) && strings.Contains(lowerName, "schema")
+	if apiDesignExts[suffix] || isOpenAPISwagger || isMCPSchema || (!isPureDoc && hasAnyDirSegment(dirPartsLower, apiDesignDirSegments)) {
+		addDom("api-design")
+	}
+
+	// 3. data-engineering
+	if dataEngExts[suffix] ||
+		lowerName == "dbt_project.yml" ||
+		lowerName == "airflow.cfg" ||
+		lowerName == "flink-conf.yaml" ||
+		(strings.HasPrefix(lowerName, "kafka") && (suffix == ".yml" || suffix == ".yaml" || suffix == ".properties")) ||
+		(!isPureDoc && hasAnyDirSegment(dirPartsLower, dataEngDirSegments)) {
+		addDom("data-engineering")
+	}
+
+	// 4. accessibility
+	if lowerName == "accessibility.md" ||
+		strings.HasPrefix(lowerName, "a11y.") ||
+		strings.Contains(lowerName, "a11y") ||
+		strings.Contains(lowerName, "accessibility") ||
+		(!isPureDoc && strings.Contains(lowerName, "aria") && (primary == "frontend" || primary == "desktop" || primary == "mobile")) ||
+		hasAnyDirSegment(dirPartsLower, a11yDirSegments) {
+		addDom("accessibility")
+	}
+
+	// 5. observability
+	if strings.HasPrefix(lowerName, "otel") ||
+		((strings.HasPrefix(lowerName, "prometheus") || strings.HasPrefix(lowerName, "grafana") || strings.HasPrefix(lowerName, "alertmanager") || strings.HasPrefix(lowerName, "datadog")) &&
+			(suffix == ".yml" || suffix == ".yaml" || suffix == ".json")) ||
+		(!isPureDoc && hasAnyDirSegment(dirPartsLower, observabilityDirSegments)) {
+		addDom("observability")
+	}
+
+	// 6. desktop (Electron main/preload alongside JS/TS)
+	if !isPureDoc && (slices.Contains(dirPartsLower, "electron") ||
+		lowerName == "preload.js" || lowerName == "preload.ts" || lowerName == "preload.mjs" || lowerName == "preload.cjs" ||
+		strings.HasPrefix(lowerName, "electron-main.") || strings.HasPrefix(lowerName, "electron-builder.")) {
+		addDom("desktop")
+	}
+
+	return domains
+}
+
+func isDependencyManifestPath(relPath string) bool {
+	norm := normalizeMatchPath(relPath)
+	if norm == "" {
+		return false
+	}
+	parts := posixParts(strings.ToLower(norm))
+	if len(parts) == 0 {
+		return false
+	}
+	lowerName := parts[len(parts)-1]
+	if dependencyFilenames[lowerName] {
+		return true
+	}
+	suffix := strings.ToLower(perfspecs.PosixSuffix(lowerName))
+	return suffix == ".csproj" || suffix == ".vbproj" || suffix == ".rockspec" || suffix == ".psd1"
+}
+
+func isArchitectHubPath(relPath string) bool {
+	norm := normalizeMatchPath(relPath)
+	if norm == "" {
+		return false
+	}
+	parts := posixParts(strings.ToLower(norm))
+	if len(parts) == 0 {
+		return false
+	}
+	lowerName := parts[len(parts)-1]
+	if architectHubNames[lowerName] {
+		return true
+	}
+	suffix := strings.ToLower(perfspecs.PosixSuffix(lowerName))
+	if apiDesignExts[suffix] {
+		return true
+	}
+	return strings.HasPrefix(lowerName, "router.") || strings.HasPrefix(lowerName, "routes.") ||
+		strings.HasPrefix(lowerName, "openapi") || strings.HasPrefix(lowerName, "swagger")
 }
 
 func dedupeNonEmptyStrings(items []string) []string {
@@ -530,35 +696,62 @@ func dedupeNonEmptyStrings(items []string) []string {
 }
 
 // InferDomainsFromPaths deterministically maps changed file paths to inferred
-// specialist domains, routing queries, and scoped file lists.
+// specialist domains, routing queries, and scoped file lists. All 8
+// DomainKindSDLC domains are NEVER auto-routed from code diffs.
 func InferDomainsFromPaths(paths []string, opts InferDomainsOptions) []InferredDomain {
 	uniquePaths := dedupeNonEmptyStrings(paths)
 
 	buckets := make(map[string][]string)
+	distinctStackDomains := make(map[string]bool)
+	var hubFiles []string
+	var depFiles []string
+
 	for _, relPath := range uniquePaths {
-		if dom := classifyPathDomain(relPath); dom != "" {
+		for _, dom := range classifyPathDomains(relPath) {
+			if IsSDLCOnlyDomain(dom) {
+				continue
+			}
 			buckets[dom] = append(buckets[dom], relPath)
+			bp := BlueprintForDomain(dom)
+			if bp.Kind == DomainKindStack && dom != "testing" {
+				distinctStackDomains[dom] = true
+			}
+		}
+		if isArchitectHubPath(relPath) {
+			hubFiles = append(hubFiles, relPath)
+		}
+		if isDependencyManifestPath(relPath) {
+			depFiles = append(depFiles, relPath)
 		}
 	}
 
-	inferred := make([]InferredDomain, 0, len(buckets)+4)
+	inferred := make([]InferredDomain, 0, len(buckets)+10)
+	seenDomain := make(map[string]bool, len(buckets)+10)
+	addInferred := func(domain string, files []string) {
+		if domain == "" || seenDomain[domain] || IsSDLCOnlyDomain(domain) {
+			return
+		}
+		seenDomain[domain] = true
+		inferred = append(inferred, InferredDomain{
+			Domain: domain,
+			Query:  DomainQuery(domain),
+			Files:  files,
+		})
+	}
+
+	if opts.IncludeCoordinator && len(uniquePaths) > 0 {
+		addInferred("coordinator", slices.Clone(uniquePaths))
+	}
+
 	for _, spec := range domainQueries {
 		if matchedFiles := buckets[spec.domain]; len(matchedFiles) > 0 {
-			inferred = append(inferred, InferredDomain{
-				Domain: spec.domain,
-				Query:  spec.query,
-				Files:  matchedFiles,
-			})
+			addInferred(spec.domain, matchedFiles)
 		}
 	}
 
 	includeCodeReview := opts.IncludeCodeReview == nil || *opts.IncludeCodeReview
 	if includeCodeReview && len(uniquePaths) > 0 {
-		inferred = append(inferred, InferredDomain{
-			Domain: "code-review",
-			Query:  DomainQuery("code-review"),
-			Files:  slices.Clone(uniquePaths),
-		})
+		addInferred("code-review", slices.Clone(uniquePaths))
 	}
 
 	if opts.SecuritySensitive {
@@ -566,11 +759,7 @@ func InferDomainsFromPaths(paths []string, opts InferDomainsOptions) []InferredD
 		if len(secScope) == 0 {
 			secScope = slices.Clone(uniquePaths)
 		}
-		inferred = append(inferred, InferredDomain{
-			Domain: "security-audit",
-			Query:  DomainQuery("security-audit"),
-			Files:  secScope,
-		})
+		addInferred("security-audit", secScope)
 	}
 
 	if opts.PerformanceSensitive {
@@ -578,48 +767,79 @@ func InferDomainsFromPaths(paths []string, opts InferDomainsOptions) []InferredD
 		if len(perfScope) == 0 {
 			perfScope = slices.Clone(uniquePaths)
 		}
-		inferred = append(inferred, InferredDomain{
-			Domain: "performance-audit",
-			Query:  DomainQuery("performance-audit"),
-			Files:  perfScope,
-		})
+		addInferred("performance-audit", perfScope)
 	}
 
 	if opts.SimplifySensitive {
-		hasRefactoring := false
-		for _, d := range inferred {
-			if d.Domain == "refactoring" {
-				hasRefactoring = true
-				break
+		simplifyScope := dedupeNonEmptyStrings(opts.SimplifyFiles)
+		if len(simplifyScope) == 0 {
+			simplifyScope = slices.Clone(uniquePaths)
+		}
+		addInferred("refactoring", simplifyScope)
+	}
+
+	if opts.VerifierSensitive {
+		verScope := dedupeNonEmptyStrings(opts.VerifierFiles)
+		if len(verScope) == 0 {
+			verScope = slices.Clone(uniquePaths)
+		}
+		addInferred("verifier", verScope)
+	}
+
+	if opts.ReleaseSensitive {
+		relScope := dedupeNonEmptyStrings(opts.ReleaseFiles)
+		if len(relScope) == 0 {
+			relScope = slices.Clone(uniquePaths)
+		}
+		addInferred("release-manager", relScope)
+	}
+
+	autoMultiSubsystem := opts.AutoDetectSupporting && (len(distinctStackDomains) >= 2 || len(hubFiles) > 0)
+	if opts.IncludeArchitect || autoMultiSubsystem {
+		archScope := dedupeNonEmptyStrings(opts.ArchitectFiles)
+		if len(archScope) == 0 {
+			if len(hubFiles) > 0 {
+				archScope = slices.Clone(hubFiles)
+			} else {
+				archScope = slices.Clone(uniquePaths)
 			}
 		}
-		if !hasRefactoring {
-			simplifyScope := dedupeNonEmptyStrings(opts.SimplifyFiles)
-			if len(simplifyScope) == 0 {
-				simplifyScope = slices.Clone(uniquePaths)
+		if len(archScope) > 0 {
+			addInferred("architect", archScope)
+		}
+	}
+
+	autoResearcher := opts.AutoDetectSupporting && (autoMultiSubsystem || len(depFiles) > 0)
+	if opts.IncludeResearcher || autoResearcher {
+		resScope := dedupeNonEmptyStrings(opts.ResearcherFiles)
+		if len(resScope) == 0 {
+			if len(depFiles) > 0 && !autoMultiSubsystem {
+				resScope = slices.Clone(depFiles)
+			} else {
+				resScope = slices.Clone(uniquePaths)
 			}
-			inferred = append(inferred, InferredDomain{
-				Domain: "refactoring",
-				Query:  DomainQuery("refactoring"),
-				Files:  simplifyScope,
-			})
+		}
+		if len(resScope) > 0 {
+			addInferred("researcher", resScope)
+		}
+	}
+
+	if opts.IncludeDebugger {
+		dbgScope := dedupeNonEmptyStrings(opts.DebuggerFiles)
+		if len(dbgScope) == 0 {
+			dbgScope = slices.Clone(uniquePaths)
+		}
+		if len(dbgScope) > 0 {
+			addInferred("debugger", dbgScope)
 		}
 	}
 
 	if opts.IncludeGitWorkflow && len(uniquePaths) > 0 {
-		inferred = append(inferred, InferredDomain{
-			Domain: "git-workflow",
-			Query:  DomainQuery("git-workflow"),
-			Files:  slices.Clone(uniquePaths),
-		})
+		addInferred("git-workflow", slices.Clone(uniquePaths))
 	}
 
 	if opts.IncludeTriage && len(uniquePaths) > 0 {
-		inferred = append(inferred, InferredDomain{
-			Domain: "triage",
-			Query:  DomainQuery("triage"),
-			Files:  slices.Clone(uniquePaths),
-		})
+		addInferred("triage", slices.Clone(uniquePaths))
 	}
 
 	return inferred
@@ -634,15 +854,17 @@ func bindingFromValidationRecord(rec *TailoredSkillValidationRecord) *TailoredSk
 		name = "stewardkit-tailored-" + rec.Domain
 	}
 	return &TailoredSkillBinding{
-		Name:              name,
-		Domain:            rec.Domain,
-		Path:              rec.Path,
-		Storage:           string(rec.Storage),
-		Freshness:         string(rec.Freshness),
-		StewardKitVersion: rec.Meta.StewardKitVersion,
-		StackManifestHash: rec.Meta.StackManifestHash,
-		RulesHash:         rec.Meta.RulesHash,
-		GeneratedAt:       rec.Meta.GeneratedAt,
+		Name:                 name,
+		Domain:               rec.Domain,
+		Path:                 rec.Path,
+		Storage:              string(rec.Storage),
+		Freshness:            string(rec.Freshness),
+		RecommendedModelTier: rec.Meta.RecommendedModelTier,
+		RecommendedEffort:    rec.Meta.RecommendedEffort,
+		StewardKitVersion:    rec.Meta.StewardKitVersion,
+		StackManifestHash:    rec.Meta.StackManifestHash,
+		RulesHash:            rec.Meta.RulesHash,
+		GeneratedAt:          rec.Meta.GeneratedAt,
 	}
 }
 
@@ -722,9 +944,21 @@ func MatchSkillsFromPaths(
 		PerformanceFiles:     opts.PerformanceFiles,
 		SimplifySensitive:    opts.SimplifySensitive,
 		SimplifyFiles:        opts.SimplifyFiles,
+		VerifierSensitive:    opts.VerifierSensitive,
+		VerifierFiles:        opts.VerifierFiles,
+		ReleaseSensitive:     opts.ReleaseSensitive,
+		ReleaseFiles:         opts.ReleaseFiles,
 		IncludeCodeReview:    opts.IncludeCodeReview,
 		IncludeGitWorkflow:   opts.IncludeGitWorkflow,
 		IncludeTriage:        opts.IncludeTriage,
+		IncludeCoordinator:   opts.IncludeCoordinator,
+		IncludeArchitect:     opts.IncludeArchitect,
+		ArchitectFiles:       opts.ArchitectFiles,
+		IncludeResearcher:    opts.IncludeResearcher,
+		ResearcherFiles:      opts.ResearcherFiles,
+		IncludeDebugger:      opts.IncludeDebugger,
+		DebuggerFiles:        opts.DebuggerFiles,
+		AutoDetectSupporting: opts.AutoDetectSupporting,
 	})
 	return MatchSkillsForDomains(inferred, inventory, opts)
 }
@@ -1317,17 +1551,31 @@ func MatchSkillsForDomains(
 	session := newDomainRoutingSession(inventory, opts, policy, pkt, len(inferred))
 	defer session.close()
 
-	domainMatches := make([]DomainSkillMatch, 0, len(inferred))
+	domainMatches := make([]DomainSkillMatch, 0, len(inferred)+1)
 	unmatched := make([]string, 0)
 	tailorRequired := make([]TailorRequiredDomain, 0)
 	hasInvalidRepoSkill := false
+
+	var filteredTierMap map[string]config.HarnessTierMap
+	if policy.effectiveCfg != nil && len(policy.effectiveCfg.Specialists.TierMap) > 0 {
+		filteredTierMap = FilterTierMapForHarnesses(policy.effectiveCfg.Specialists.TierMap, opts.Harnesses)
+	}
+
+	hasDomain := make(map[string]bool, len(inferred)+1)
+	var coordBinding *DomainSkillMatch
 
 	for _, dom := range inferred {
 		outcome, err := session.routeDomain(dom)
 		if err != nil {
 			return DiffSkillRouting{}, err
 		}
+		enrichDomainMatchMetadata(&outcome.match, filteredTierMap, opts.Harnesses)
 		domainMatches = append(domainMatches, outcome.match)
+		hasDomain[dom.Domain] = true
+		if dom.Domain == "coordinator" {
+			cp := outcome.match
+			coordBinding = &cp
+		}
 		if outcome.unmatched {
 			unmatched = append(unmatched, dom.Domain)
 		}
@@ -1337,6 +1585,45 @@ func MatchSkillsForDomains(
 		if outcome.invalidRepoSkill {
 			hasInvalidRepoSkill = true
 		}
+	}
+
+	// Bootstrap termination invariant: when tailor_required_domains is non-empty,
+	// route `specialist-author` via Tiers 1-3 if present, and when absent bootstrap
+	// directly from the embedded `specialist-author` blueprint (`flagship / high`)
+	// WITHOUT adding `specialist-author` to `tailor_required_domains` (zero recursion).
+	if len(tailorRequired) > 0 && !hasDomain["specialist-author"] {
+		saMatch, saInvalidRepo, saErr := session.resolveSpecialistAuthorBootstrap()
+		if saErr != nil {
+			return DiffSkillRouting{}, saErr
+		}
+		enrichDomainMatchMetadata(&saMatch, filteredTierMap, opts.Harnesses)
+		domainMatches = append(domainMatches, saMatch)
+		if saInvalidRepo {
+			hasInvalidRepoSkill = true
+		}
+	}
+
+	// Compute deterministic coordinator recommendation whenever coordinator was
+	// routed or config/signals are available. When not already routed (e.g.,
+	// single-agent or light profile), probe existing coordinator skill read-only
+	// without adding to tailor_required_domains or triggering a pause.
+	var coordRec *CoordinatorRecommendation
+	if coordBinding != nil || opts.IncludeCoordinator || opts.Config != nil {
+		if coordBinding == nil && session.hasRepoRoot {
+			if probed, ok := session.probeExistingDomainReadOnly("coordinator"); ok {
+				enrichDomainMatchMetadata(&probed, filteredTierMap, opts.Harnesses)
+				coordBinding = &probed
+			}
+		}
+		signals := opts.CoordinatorSignals
+		if opts.SecuritySensitive {
+			signals.SecurityAuditRequired = true
+		}
+		if policy.effectiveCfg != nil && policy.effectiveCfg.Profile == "strict" {
+			signals.StrictProfile = true
+		}
+		rec := ComputeCoordinatorRecommendation(coordBinding, signals, filteredTierMap, opts.Harnesses)
+		coordRec = &rec
 	}
 
 	pauseRequired := computeRoutingPauseRequired(
@@ -1360,6 +1647,8 @@ func MatchSkillsForDomains(
 		Storage:                      policy.effectiveStorage,
 		MinMatchScore:                policy.minMatchScore,
 		TailorRequiredDomains:        tailorRequired,
+		CoordinatorRecommendation:    coordRec,
+		TierMap:                      filteredTierMap,
 	}, nil
 }
 
@@ -1713,6 +2002,8 @@ func MatchSkillsFromDiff(
 
 	secAuditEnabled := cfg.Bar.EffectiveSecurityAuditEnabled()
 	perfAuditEnabled := cfg.Bar.EffectivePerformanceAuditEnabled()
+	verAuditEnabled := cfg.Bar.EffectiveVerifierAuditEnabled()
+	relAuditEnabled := cfg.Bar.EffectiveReleaseAuditEnabled()
 	diffText := ""
 	if len(changedPaths) > 0 && (secAuditEnabled || perfAuditEnabled) {
 		var diffParts []string
@@ -1768,16 +2059,24 @@ func MatchSkillsFromDiff(
 	}
 
 	var auditEval AuditSurfaceEvaluation
-	if len(changedPaths) > 0 && (secAuditEnabled || perfAuditEnabled) {
+	if len(changedPaths) > 0 && (secAuditEnabled || perfAuditEnabled || verAuditEnabled || relAuditEnabled || opts.ForceVerifierAudit || opts.ForceReleaseAudit) {
 		auditEval = EvaluateAuditSurfaces(changedPaths, diffText, AuditSurfaceOptions{
 			RepoSubpath:           repoSubpath,
 			IncludeSecurity:       secAuditEnabled,
 			IncludePerformance:    perfAuditEnabled,
+			IncludeVerifier:       verAuditEnabled,
+			IncludeRelease:        relAuditEnabled,
 			CaseInsensitivePaths:  caseInsensitive,
 			SecurityAuditMode:     cfg.Bar.EffectiveSecurityAuditMode(),
 			PerformanceAuditMode:  cfg.Bar.EffectivePerformanceAuditMode(),
+			VerifierAuditMode:     cfg.Bar.EffectiveVerifierAuditMode(),
+			ReleaseAuditMode:      cfg.Bar.EffectiveReleaseAuditMode(),
 			SecurityAuditPaths:    cfg.Bar.SecurityAuditPaths,
 			PerformanceAuditPaths: cfg.Bar.PerformanceAuditPaths,
+			VerifierAuditPaths:    cfg.Bar.VerifierAuditPaths,
+			ReleaseAuditPaths:     cfg.Bar.ReleaseAuditPaths,
+			ForceVerifierAudit:    opts.ForceVerifierAudit,
+			ForceReleaseAudit:     opts.ForceReleaseAudit,
 		})
 	}
 	secTriggers := auditEval.SecurityTriggers
@@ -1797,6 +2096,22 @@ func MatchSkillsFromDiff(
 		if !seenPerf[t.Path] {
 			seenPerf[t.Path] = true
 			perfFiles = append(perfFiles, t.Path)
+		}
+	}
+	verFiles := make([]string, 0, len(auditEval.VerifierTriggers))
+	seenVer := make(map[string]bool, len(auditEval.VerifierTriggers))
+	for _, t := range auditEval.VerifierTriggers {
+		if t.Path != "" && !strings.HasPrefix(t.Path, "(") && !seenVer[t.Path] {
+			seenVer[t.Path] = true
+			verFiles = append(verFiles, t.Path)
+		}
+	}
+	relFiles := make([]string, 0, len(auditEval.ReleaseTriggers))
+	seenRel := make(map[string]bool, len(auditEval.ReleaseTriggers))
+	for _, t := range auditEval.ReleaseTriggers {
+		if t.Path != "" && !strings.HasPrefix(t.Path, "(") && !seenRel[t.Path] {
+			seenRel[t.Path] = true
+			relFiles = append(relFiles, t.Path)
 		}
 	}
 
@@ -1821,24 +2136,43 @@ func MatchSkillsFromDiff(
 		ctxPkt = pkt
 	}
 
+	includeDebugger := len(changedPaths) > 0 && (strings.TrimSpace(opts.PrevSHA) != "" || opts.OpenFindings > 0 || opts.Round >= 2)
 	routing, err := MatchSkillsFromPaths(changedPaths, inventory, MatchFromPathsOptions{
 		SecuritySensitive:    auditEval.SecurityAuditRequired,
 		SecurityFiles:        secFiles,
 		PerformanceSensitive: auditEval.PerformanceAuditRequired,
 		PerformanceFiles:     perfFiles,
+		VerifierSensitive:    auditEval.VerifierAuditRequired,
+		VerifierFiles:        verFiles,
+		ReleaseSensitive:     auditEval.ReleaseAuditRequired,
+		ReleaseFiles:         relFiles,
 		IncludeCodeReview:    Bool(true),
 		IncludeGitWorkflow:   cfg.OrchestrationMode != "single-agent",
 		IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
-		Limit:                limit,
-		BaseRef:              String(effectiveBase),
-		RepoRoot:             root,
-		Config:               cfg,
-		ContextPacket:        ctxPkt,
-		CacheDirOverride:     opts.CacheDirOverride,
-		Now:                  opts.Now,
-		HomeDir:              resolvedHome,
-		Env:                  opts.Env,
-		Platform:             opts.Platform,
+		IncludeCoordinator:   cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
+		IncludeDebugger:      includeDebugger,
+		AutoDetectSupporting: true,
+		CoordinatorSignals: CoordinatorEscalationSignals{
+			IsPlanning:            opts.IsPlanning,
+			SameSpotConflict:      opts.SameSpotConflict,
+			Round:                 opts.Round,
+			PrevSHA:               strings.TrimSpace(opts.PrevSHA),
+			OpenFindings:          opts.OpenFindings,
+			SecurityAuditRequired: auditEval.SecurityAuditRequired,
+			StrictProfile:         cfg.Profile == "strict",
+			IsBaseline:            opts.IsBaseline,
+		},
+		Harnesses:        opts.Harnesses,
+		Limit:            limit,
+		BaseRef:          String(effectiveBase),
+		RepoRoot:         root,
+		Config:           cfg,
+		ContextPacket:    ctxPkt,
+		CacheDirOverride: opts.CacheDirOverride,
+		Now:              opts.Now,
+		HomeDir:          resolvedHome,
+		Env:              opts.Env,
+		Platform:         opts.Platform,
 	})
 	if err != nil {
 		return nil, DiffSkillRouting{}, nil, err

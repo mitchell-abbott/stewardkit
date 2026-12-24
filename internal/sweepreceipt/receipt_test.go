@@ -135,7 +135,7 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 			t.Fatalf("unexpected hash1=%q zero=%v", hash1, zero1)
 		}
 
-		required := ComputeRequiredReviewPasses(false, false, false, false, cfg.Profile)
+		required := ComputeRequiredReviewPasses(false, false, false, false, false, false, cfg.Profile)
 		if _, err := RecordPendingReceipt(repo, "main", head1, hash1, false, required, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
 			t.Fatalf("RecordPendingReceipt: %v", err)
 		}
@@ -253,7 +253,7 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 		if err != nil || zero1 {
 			t.Fatalf("ComputeNonExemptTreeHash before chmod: hash=%q zero=%v err=%v", hash1, zero1, err)
 		}
-		required := ComputeRequiredReviewPasses(false, false, false, false, cfg.Profile)
+		required := ComputeRequiredReviewPasses(false, false, false, false, false, false, cfg.Profile)
 		if _, err := RecordPendingReceipt(repo, "main", head1, hash1, false, required, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
 			t.Fatalf("RecordPendingReceipt: %v", err)
 		}
@@ -510,7 +510,7 @@ func TestSweepReceiptHashExemptVsCodeChange(t *testing.T) {
 		}
 
 		// Record and stamp required passes, then compare full vs pre-resolved VerifyReceipt.
-		required := ComputeRequiredReviewPasses(false, false, false, false, cfg.Profile)
+		required := ComputeRequiredReviewPasses(false, false, false, false, false, false, cfg.Profile)
 		if _, err := RecordPendingReceipt(repo, "main", headSHA, fullHash, false, required, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
 			t.Fatalf("RecordPendingReceipt: %v", err)
 		}
@@ -695,15 +695,15 @@ func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *test
 	ctx := context.Background()
 
 	// Verify ComputeRequiredReviewPasses matrix first.
-	if got := ComputeRequiredReviewPasses(true, true, true, true, "strict"); len(got) != 0 || got == nil {
+	if got := ComputeRequiredReviewPasses(true, true, true, true, true, true, "strict"); len(got) != 0 || got == nil {
 		t.Errorf("zeroChangeExit should return non-nil empty slice, got %#v", got)
 	}
-	wantFull := []string{PassCodeReview, PassSecurityAudit, PassPerformanceAudit, PassRefactoring, PassTriage}
-	if got := ComputeRequiredReviewPasses(false, true, true, true, "strict"); !slices.Equal(got, wantFull) {
+	wantFull := []string{PassCodeReview, PassSecurityAudit, PassPerformanceAudit, PassRefactoring, PassVerifier, PassReleaseManager, PassTriage}
+	if got := ComputeRequiredReviewPasses(false, true, true, true, true, true, "strict"); !slices.Equal(got, wantFull) {
 		t.Errorf("strict full passes = %v, want %v", got, wantFull)
 	}
 	wantLight := []string{PassCodeReview, PassSecurityAudit}
-	if got := ComputeRequiredReviewPasses(false, true, false, false, "light"); !slices.Equal(got, wantLight) {
+	if got := ComputeRequiredReviewPasses(false, true, false, false, false, false, "light"); !slices.Equal(got, wantLight) {
 		t.Errorf("light passes = %v, want %v", got, wantLight)
 	}
 
@@ -718,7 +718,7 @@ func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *test
 		t.Fatalf("ComputeNonExemptTreeHash: hash=%q zero=%v err=%v", treeHash, zero, err)
 	}
 
-	required := ComputeRequiredReviewPasses(false, true, true, true, cfg.Profile)
+	required := ComputeRequiredReviewPasses(false, true, true, true, false, false, cfg.Profile)
 	if _, err := RecordPendingReceipt(repo, "main", head, treeHash, false, required, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
 		t.Fatalf("RecordPendingReceipt: %v", err)
 	}
@@ -968,7 +968,7 @@ func TestSweepReceiptVerifyEnforcesHardBan3DistinctTriager(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ComputeNonExemptTreeHash: %v", err)
 			}
-			required := ComputeRequiredReviewPasses(false, false, false, true, cfg.Profile)
+			required := ComputeRequiredReviewPasses(false, false, false, true, false, false, cfg.Profile)
 			if _, err := RecordPendingReceipt(repo, "main", head, treeHash, false, required, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
 				t.Fatalf("RecordPendingReceipt: %v", err)
 			}
@@ -2357,4 +2357,143 @@ func jsonStringLiteral(t *testing.T, s string) string {
 		t.Fatalf("json.Marshal(%q): %v", s, err)
 	}
 	return string(b)
+}
+
+func TestSweepReceiptVerifierReleaseAndModelFloorEnforcement(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. ComputeRequiredReviewPasses includes verifier and release-manager conditionally,
+	//    returns [] on zeroChangeExit, omits triage in light, and never includes coordinator/SDLC.
+	if got := ComputeRequiredReviewPasses(true, true, true, true, true, true, "strict"); len(got) != 0 {
+		t.Fatalf("zeroChangeExit = %v, want []", got)
+	}
+	wantAll := []string{PassCodeReview, PassSecurityAudit, PassPerformanceAudit, PassRefactoring, PassVerifier, PassReleaseManager, PassTriage}
+	if got := ComputeRequiredReviewPasses(false, true, true, true, true, true, "strict"); !slices.Equal(got, wantAll) {
+		t.Fatalf("strict all = %v, want %v", got, wantAll)
+	}
+	wantLight := []string{PassCodeReview, PassVerifier, PassReleaseManager}
+	if got := ComputeRequiredReviewPasses(false, false, false, false, true, true, "light"); !slices.Equal(got, wantLight) {
+		t.Fatalf("light verifier+release = %v, want %v", got, wantLight)
+	}
+
+	repo, home, cfg := initTestRepo(t, "strict", "subagents")
+	writeTestFile(t, filepath.Join(repo, "cmd", "app", "main.go"), "package main\nfunc main() {}\n")
+	writeTestFile(t, filepath.Join(repo, "CHANGELOG.md"), "## Unreleased\n- feat\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "add cli and changelog")
+
+	head := runGit(t, repo, "rev-parse", "HEAD")
+	treeHash, zero, err := ComputeNonExemptTreeHash(ctx, repo, "main", head, cfg)
+	if err != nil || zero {
+		t.Fatalf("ComputeNonExemptTreeHash: hash=%q zero=%v err=%v", treeHash, zero, err)
+	}
+
+	required := ComputeRequiredReviewPasses(false, true, false, false, true, true, cfg.Profile)
+	if _, err := RecordPendingReceipt(repo, "main", head, treeHash, false, required, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
+		t.Fatalf("RecordPendingReceipt: %v", err)
+	}
+
+	// Reject invalid model_tier / effort in StampPass.
+	if _, err := StampPass(ctx, repo, StampOptions{
+		BaseRef: "main", Pass: PassVerifier, AgentID: "ver-1", ModelTier: "bogus", HomeDir: home, Config: cfg,
+	}); err == nil {
+		t.Error("expected error for invalid model_tier")
+	}
+	if _, err := StampPass(ctx, repo, StampOptions{
+		BaseRef: "main", Pass: PassVerifier, AgentID: "ver-1", Effort: "bogus", HomeDir: home, Config: cfg,
+	}); err == nil {
+		t.Error("expected error for invalid effort")
+	}
+
+	// Stamp code-review, security-audit (below floor -> must fail VerifyReceipt), verifier (fallback -> advisory),
+	// release-manager (omitted -> advisory), and triage (reusing verifier agent_id -> Hard Ban #3 violation).
+	for _, st := range []StampOptions{
+		{BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-1", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg},
+		{BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-1", ModelTier: config.ModelTierLightweight, Effort: config.EffortLow, SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg},
+		{BaseRef: "main", Pass: PassVerifier, AgentID: "ver-1", ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, HomeDir: home, Config: cfg},
+		{BaseRef: "main", Pass: PassReleaseManager, AgentID: "rel-1", HomeDir: home, Config: cfg},
+		{BaseRef: "main", Pass: PassTriage, AgentID: "ver-1", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg},
+	} {
+		if _, err := StampPass(ctx, repo, st); err != nil {
+			t.Fatalf("StampPass(%s): %v", st.Pass, err)
+		}
+	}
+
+	vFail, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+	if err != nil {
+		t.Fatalf("VerifyReceipt(fail): %v", err)
+	}
+	if vFail.OK {
+		t.Fatalf("expected VerifyReceipt to fail closed on below-floor security-audit and Hard Ban #3 verifier collision")
+	}
+	joinedIssues := strings.Join(vFail.Issues, "\n")
+	if !strings.Contains(joinedIssues, "security-audit stamped model_tier") ||
+		!strings.Contains(joinedIssues, "security-audit stamped effort") ||
+		!strings.Contains(joinedIssues, "must differ from verifier reviewer agent_id") {
+		t.Errorf("unexpected issues: %v", vFail.Issues)
+	}
+	joinedWarnings := strings.Join(vFail.Warnings, "\n")
+	if !strings.Contains(joinedWarnings, "verifier") || !strings.Contains(joinedWarnings, "release-manager") {
+		t.Errorf("expected advisory warnings for fallback/omitted verifier & release-manager, got %v", vFail.Warnings)
+	}
+
+	// Fix security-audit floor and give triage a distinct agent_id -> VerifyReceipt passes with advisory warnings for fallback/omitted passes.
+	if _, err := StampPass(ctx, repo, StampOptions{
+		BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-1", ModelTier: config.ModelTierFrontier, Effort: config.EffortHigh, SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg,
+	}); err != nil {
+		t.Fatalf("StampPass(sec-fixed): %v", err)
+	}
+	if _, err := StampPass(ctx, repo, StampOptions{
+		BaseRef: "main", Pass: PassTriage, AgentID: "tri-distinct", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
+	}); err != nil {
+		t.Fatalf("StampPass(triage-distinct): %v", err)
+	}
+	vPass, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+	if err != nil || !vPass.OK || len(vPass.Warnings) < 2 {
+		t.Fatalf("VerifyReceipt(fixed) = (%+v, %v), want OK=true with advisory warnings", vPass, err)
+	}
+
+	// Hard Ban #3 also rejects triage reusing release-manager's agent_id.
+	if _, err := StampPass(ctx, repo, StampOptions{
+		BaseRef: "main", Pass: PassTriage, AgentID: "rel-1", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
+	}); err != nil {
+		t.Fatalf("StampPass(triage-rel-collide): %v", err)
+	}
+	vRelCollide, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+	if err != nil || vRelCollide.OK || !strings.Contains(strings.Join(vRelCollide.Issues, "\n"), "release-manager") {
+		t.Fatalf("expected Hard Ban #3 failure against release-manager, got (%+v, %v)", vRelCollide, err)
+	}
+
+	// VerifyPreCommitFixVerify enforces triage floor (standard / high) on fix-verify, fails closed below floor,
+	// allows fallback/omitted with advisory, and passes cleanly at flagship/high.
+	writeTestFile(t, filepath.Join(repo, "cmd", "app", "main.go"), "package main\nfunc main() { println(1) }\n")
+	runGit(t, repo, "add", "cmd/app/main.go")
+
+	if _, err := StampPass(ctx, repo, StampOptions{
+		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", ModelTier: config.ModelTierLightweight, Effort: config.EffortLow, HomeDir: home, Config: cfg,
+	}); err != nil {
+		t.Fatalf("StampPass(fix-verify below floor): %v", err)
+	}
+	if ok, detail, err := VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg}); err != nil || ok || !strings.Contains(detail, "below minimum floor") {
+		t.Fatalf("VerifyPreCommitFixVerify(below floor) = (%v, %q, %v), want false + below minimum floor", ok, detail, err)
+	}
+
+	if _, err := StampPass(ctx, repo, StampOptions{
+		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, HomeDir: home, Config: cfg,
+	}); err != nil {
+		t.Fatalf("StampPass(fix-verify fallback): %v", err)
+	}
+	if ok, detail, err := VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg}); err != nil || !ok || !strings.Contains(detail, "advisory") {
+		t.Fatalf("VerifyPreCommitFixVerify(fallback) = (%v, %q, %v), want true + advisory", ok, detail, err)
+	}
+
+	if _, err := StampPass(ctx, repo, StampOptions{
+		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
+	}); err != nil {
+		t.Fatalf("StampPass(fix-verify clean): %v", err)
+	}
+	if ok, detail, err := VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg}); err != nil || !ok || strings.Contains(detail, "advisory") {
+		t.Fatalf("VerifyPreCommitFixVerify(clean) = (%v, %q, %v), want true without advisory", ok, detail, err)
+	}
 }

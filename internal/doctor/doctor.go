@@ -2136,12 +2136,13 @@ func formatTierCounts(label string, total, fresh, stale, invalid int) string {
 }
 
 type tailoredStoreSummary struct {
-	total          int
-	fresh          int
-	stale          int
-	invalid        int
-	staleDomains   []string
-	invalidDetails []string
+	total                   int
+	fresh                   int
+	stale                   int
+	invalid                 int
+	staleDomains            []string
+	invalidDetails          []string
+	missingModelMetaDomains []string
 }
 
 func inspectTailoredStore(
@@ -2182,7 +2183,11 @@ func inspectTailoredStore(
 		default:
 			sum.fresh++
 		}
+		if rec.Valid && (strings.TrimSpace(rec.Meta.RecommendedModelTier) == "" || strings.TrimSpace(rec.Meta.RecommendedEffort) == "") {
+			sum.missingModelMetaDomains = append(sum.missingModelMetaDomains, rec.Domain)
+		}
 	}
+	sort.Strings(sum.missingModelMetaDomains)
 	for _, w := range warnings {
 		sum.invalid++
 		sum.invalidDetails = append(sum.invalidDetails, skills.SanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(w)))
@@ -2207,10 +2212,14 @@ func checkSpecialists(
 		}
 	}
 	if cfg.OrchestrationMode == "single-agent" {
+		detail := "skipped (orchestration_mode = single-agent)"
+		if routingSummary := formatDoctorModelRoutingSummary(cfg); routingSummary != "" {
+			detail += "; " + routingSummary
+		}
 		return checks.CheckResult{
 			Name:   "specialists",
 			Status: checks.StatusPass,
-			Detail: "skipped (orchestration_mode = single-agent)",
+			Detail: skills.SanitizeTerminalText(detail),
 		}
 	}
 
@@ -2360,6 +2369,9 @@ func checkSpecialists(
 	if repoSummary.stale > 0 {
 		problems = append(problems, fmt.Sprintf("stale repo specialist(s): %s (refresh via `stewardkit skills tailor-brief` and commit via PR)", strings.Join(repoSummary.staleDomains, ", ")))
 	}
+	if len(repoSummary.missingModelMetaDomains) > 0 {
+		problems = append(problems, fmt.Sprintf("repo specialist(s) missing recommended_model_tier/recommended_effort (%s) — backfill via `stewardkit skills sync-metadata`", strings.Join(repoSummary.missingModelMetaDomains, ", ")))
+	}
 	if cacheSummary.invalid > 0 {
 		problems = append(problems, fmt.Sprintf("invalid cached specialist(s): %s (run `stewardkit skills cache clear`)", strings.Join(cacheSummary.invalidDetails, "; ")))
 	}
@@ -2382,6 +2394,9 @@ func checkSpecialists(
 		}
 		parts = append(parts, formatTierCounts("cache", cacheSummary.total, cacheSummary.fresh, cacheSummary.stale, cacheSummary.invalid))
 		parts = append(parts, fmt.Sprintf("tailor_missing=%s, storage=%s", tailorMissing, effectiveStorage))
+		if routingSummary := formatDoctorModelRoutingSummary(cfg); routingSummary != "" {
+			parts = append(parts, routingSummary)
+		}
 		if len(problems) > 0 {
 			parts = append(parts, strings.Join(problems, "; "))
 		}
@@ -2465,6 +2480,31 @@ func checkSpecialists(
 		Status: checks.StatusPass,
 		Detail: "no user-level specialist skills found (specialist catalog recommendation disabled; tailor_missing = off)",
 	}
+}
+
+func formatDoctorModelRoutingSummary(cfg *config.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	modelRouting := strings.TrimSpace(cfg.Specialists.ModelRouting)
+	if modelRouting == "" {
+		modelRouting = config.DefaultSpecialistsModelRouting
+	}
+	coordRouting := strings.TrimSpace(cfg.Specialists.CoordinatorModelRouting)
+	if coordRouting == "" {
+		coordRouting = config.DefaultSpecialistsCoordinatorModelRouting
+	}
+	var tierMapHarnesses []string
+	for _, h := range harnesses.CanonicalIDs() {
+		if hm, ok := cfg.Specialists.TierMap[h]; ok && !hm.IsEmpty() {
+			tierMapHarnesses = append(tierMapHarnesses, h)
+		}
+	}
+	summary := fmt.Sprintf("model_routing=%s, coordinator_model_routing=%s", modelRouting, coordRouting)
+	if len(tierMapHarnesses) > 0 {
+		summary += fmt.Sprintf(", tier_map=[%s]", strings.Join(tierMapHarnesses, ", "))
+	}
+	return summary
 }
 
 func formatOxfordList(items []string) string {

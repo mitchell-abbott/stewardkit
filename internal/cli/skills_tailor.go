@@ -18,6 +18,120 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
 
+type blueprintsPresetsJSONPayload struct {
+	OK      bool                 `json:"ok"`
+	Mode    string               `json:"mode"`
+	Count   int                  `json:"count"`
+	Presets []skills.SwarmPreset `json:"presets"`
+}
+
+func (a *App) newSkillsBlueprintsCommand() *cobra.Command {
+	var (
+		repoFlag     string
+		cacheDirFlag string
+		kindFlag     string
+		presetsFlag  bool
+		common       homeJSONFlags
+	)
+
+	cmd := &cobra.Command{
+		Use:   "blueprints",
+		Short: "List all 37 canonical SDLC specialist blueprints (with live repo status) or all 7 /swarm playbook presets.",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if presetsFlag && (cmd.Flags().Changed("kind") || strings.TrimSpace(kindFlag) != "") {
+				return a.emitError("skills blueprints", &skills.SkillsError{Msg: "cannot combine --kind with --presets"}, common.asJSON)
+			}
+
+			if presetsFlag {
+				_, _, cfg, err := loadTailorRepoConfig(cmd.Context(), repoFlag, common.home)
+				if err != nil {
+					return a.emitError("skills blueprints", err, common.asJSON)
+				}
+				presets := skills.CanonicalSwarmPresets()
+				if common.asJSON {
+					return a.emitCommandJSON("skills blueprints", blueprintsPresetsJSONPayload{
+						OK:      true,
+						Mode:    cfg.Mode,
+						Count:   len(presets),
+						Presets: presets,
+					})
+				}
+				rows := make([][3]string, 0, len(presets)+1)
+				for _, p := range presets {
+					detail := fmt.Sprintf("%s | domains: %s", sanitizeTerminalText(p.Description), strings.Join(p.Domains, ", "))
+					rows = append(rows, [3]string{"PRESET", p.Name, detail})
+				}
+				rows = append(rows, [3]string{"INFO", "summary", fmt.Sprintf("%d /swarm preset(s)", len(presets))})
+				printTable(a.Stdout, rows)
+				return nil
+			}
+
+			homeDir, err := resolveHomeFlag(common.home)
+			if err != nil {
+				return a.emitError("skills blueprints", err, common.asJSON)
+			}
+			repo, err := config.FindRepoRoot(repoFlag)
+			if err != nil {
+				return a.emitError("skills blueprints", err, common.asJSON)
+			}
+			if err := verifyCLIRepoDir(repo, repoFlag); err != nil {
+				return a.emitError("skills blueprints", err, common.asJSON)
+			}
+
+			res, err := skills.ListBlueprints(cmd.Context(), skills.ListBlueprintsOptions{
+				RepoRoot:         repo,
+				Kind:             kindFlag,
+				CacheDirOverride: strings.TrimSpace(cacheDirFlag),
+				HomeDir:          homeDir,
+			})
+			if err != nil {
+				return a.emitError("skills blueprints", err, common.asJSON)
+			}
+
+			if common.asJSON {
+				return a.emitCommandJSON("skills blueprints", res)
+			}
+
+			red := res.RedactedCopy()
+			rows := make([][3]string, 0, len(red.Blueprints)+len(red.Warnings)+1)
+			for _, entry := range red.Blueprints {
+				statusLabel := strings.ToUpper(entry.Status)
+				if entry.Status == "blueprint_only" {
+					statusLabel = "BLUEPRINT"
+				}
+				detail := fmt.Sprintf(
+					"%s | %s | %s/%s (floor %s/%s) | %s",
+					entry.Kind,
+					entry.WriteAuthority,
+					entry.RecommendedModelTier,
+					entry.RecommendedEffort,
+					entry.MinModelTier,
+					entry.MinEffort,
+					skills.SingleLineTruncate(entry.Mission, 72),
+				)
+				if entry.BoundPath != "" {
+					detail += " — " + sanitizeTerminalPath(entry.BoundPath)
+				}
+				rows = append(rows, [3]string{statusLabel, entry.Domain, sanitizeTerminalText(detail)})
+			}
+			rows = append(rows, [3]string{"INFO", "summary", fmt.Sprintf("%d blueprint(s) (%s mode)", red.Count, red.Mode)})
+			for _, w := range red.Warnings {
+				rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(w)})
+			}
+			printTable(a.Stdout, rows)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
+	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override external tailored specialist cache base directory.")
+	cmd.Flags().StringVar(&kindFlag, "kind", "", "Filter blueprints by kind (role, stack, sdlc; cannot combine with --presets).")
+	cmd.Flags().BoolVar(&presetsFlag, "presets", false, "List all 7 named /swarm SDLC playbook presets instead of individual blueprints.")
+	common.bind(cmd.Flags(), "Output blueprints or presets as JSON.")
+	return cmd
+}
+
 type tailorBriefJSONPayload struct {
 	OK            bool                       `json:"ok"`
 	Domain        string                     `json:"domain"`
@@ -566,6 +680,7 @@ func (a *App) newSkillsCacheCommand() *cobra.Command {
 				if rec.Reason != "" {
 					detail = fmt.Sprintf("%s (%s)", sanitizeTerminalText(rec.Reason), detail)
 				}
+				detail += formatTierEffortTag(rec.Meta.RecommendedModelTier, rec.Meta.RecommendedEffort)
 				rows = append(rows, [3]string{
 					strings.ToUpper(string(rec.Freshness)),
 					rec.Domain,

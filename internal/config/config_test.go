@@ -2138,7 +2138,7 @@ func TestSpecialistsConfigValidationPrecedenceAndUserConfig(t *testing.T) {
 			t.Errorf("profile %q RecommendedSpecialistCatalog = %q, want empty string", prof, cfg.RecommendedSpecialistCatalog)
 		}
 		wantSpec := config.DefaultSpecialistsConfig()
-		if cfg.Specialists != wantSpec {
+		if !cfg.Specialists.Equal(wantSpec) {
 			t.Errorf("profile %q Specialists = %+v, want %+v", prof, cfg.Specialists, wantSpec)
 		}
 		dumped, err := config.DumpConfig(cfg, false)
@@ -2353,7 +2353,7 @@ installed_stale_days = 0
 	if err != nil {
 		t.Fatalf("ResolveWithSources(project): %v", err)
 	}
-	if pRes.Config.Specialists != config.DefaultSpecialistsConfig() {
+	if !pRes.Config.Specialists.Equal(config.DefaultSpecialistsConfig()) {
 		t.Errorf("user config leaked into Project Mode Specialists: got %+v, want defaults", pRes.Config.Specialists)
 	}
 	if pRes.Sources["specialists.tailor_missing"] != "default" ||
@@ -2475,7 +2475,7 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 		!strings.Contains(res.Content, "\r\n[stewardkit.simplify]\r\nauto_sweep = true\r\ndedup_prescreen = true\r\nmin_lines = 8\r\ntest_min_lines = 15\r\nmin_tokens = 50\r\nignore_globs = []\r\n") {
 		t.Errorf("CRLF/comments/bar/specialists/simplify backfill output unexpected:\n%q", res.Content)
 	}
-	if res.Config == nil || res.Config.RecommendedSpecialistCatalog != "" || res.Config.Specialists != config.DefaultSpecialistsConfig() || !res.Config.Simplify.AutoSweep || !res.Config.Simplify.DedupPrescreen || res.Config.Simplify.MinLines != config.DefaultSimplifyMinLines {
+	if res.Config == nil || res.Config.RecommendedSpecialistCatalog != "" || !res.Config.Specialists.Equal(config.DefaultSpecialistsConfig()) || !res.Config.Simplify.AutoSweep || !res.Config.Simplify.DedupPrescreen || res.Config.Simplify.MinLines != config.DefaultSimplifyMinLines {
 		t.Errorf("validated Config mismatch: %+v", res.Config)
 	}
 
@@ -2811,8 +2811,8 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 	t.Run("user_git_push_policy_backfill_and_project_omission", func(t *testing.T) {
 		// 1. User config missing [stewardkit.git] appends [stewardkit.git] with push_policy = "on-delivery".
 		noGitUser := "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n\n" +
-			"[stewardkit.bar]\nsecurity_audit_mode = \"auto\"\nsecurity_audit_paths = []\nperformance_audit_mode = \"auto\"\nperformance_audit_paths = []\n\n" +
-			"[stewardkit.specialists]\ntailor_missing = \"auto\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\n\n" +
+			"[stewardkit.bar]\nsecurity_audit_mode = \"auto\"\nsecurity_audit_paths = []\nperformance_audit_mode = \"auto\"\nperformance_audit_paths = []\nverifier_audit_mode = \"auto\"\nverifier_audit_paths = []\nrelease_audit_mode = \"auto\"\nrelease_audit_paths = []\n\n" +
+			"[stewardkit.specialists]\ntailor_missing = \"auto\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\nmodel_routing = \"recommended\"\ncoordinator_model_routing = \"advisory\"\n\n" +
 			"[stewardkit.simplify]\nauto_sweep = true\ndedup_prescreen = true\nmin_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n"
 		resMissing, err := config.BackfillUserConfigTOML(noGitUser, config.UserConfigFilename)
 		if err != nil {
@@ -2836,8 +2836,8 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 			"# Keep delivery preference\r\n" +
 			"delivery_mode = \"direct-merge\" # personal default\r\n" +
 			"blocked_staged_globs = [\".env\", \"*.key\"]\r\n\r\n" +
-			"[stewardkit.specialists]\r\ntailor_missing = \"auto\"\r\nmin_match_score = 5.0\r\nttl_days = 30\r\ninstalled_stale_days = 90\r\n\r\n" +
-			"[stewardkit.bar]\r\nsecurity_audit_mode = \"auto\"\r\nsecurity_audit_paths = []\r\nperformance_audit_mode = \"auto\"\r\nperformance_audit_paths = []\r\n\r\n" +
+			"[stewardkit.specialists]\r\ntailor_missing = \"auto\"\r\nmin_match_score = 5.0\r\nttl_days = 30\r\ninstalled_stale_days = 90\r\nmodel_routing = \"recommended\"\r\ncoordinator_model_routing = \"advisory\"\r\n\r\n" +
+			"[stewardkit.bar]\r\nsecurity_audit_mode = \"auto\"\r\nsecurity_audit_paths = []\r\nperformance_audit_mode = \"auto\"\r\nperformance_audit_paths = []\r\nverifier_audit_mode = \"auto\"\r\nverifier_audit_paths = []\r\nrelease_audit_mode = \"auto\"\r\nrelease_audit_paths = []\r\n\r\n" +
 			"[stewardkit.simplify]\r\nauto_sweep = true\r\ndedup_prescreen = true\r\nmin_lines = 8\r\ntest_min_lines = 15\r\nmin_tokens = 50\r\nignore_globs = []\r\n"
 		resExisting, err := config.BackfillUserConfigTOML(existingGitUser, config.UserConfigFilename)
 		if err != nil {
@@ -2871,8 +2871,8 @@ func TestBackfillProjectAndUserConfigTOML(t *testing.T) {
 
 		// 4. Dotted key git.delivery_mode inside [stewardkit] inserts dotted git.push_policy; inline git table fails closed.
 		dottedGitUser := "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\ngit.delivery_mode = \"direct-merge\"\n\n" +
-			"[stewardkit.bar]\nsecurity_audit_mode = \"auto\"\nsecurity_audit_paths = []\nperformance_audit_mode = \"auto\"\nperformance_audit_paths = []\n\n" +
-			"[stewardkit.specialists]\ntailor_missing = \"auto\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\n\n" +
+			"[stewardkit.bar]\nsecurity_audit_mode = \"auto\"\nsecurity_audit_paths = []\nperformance_audit_mode = \"auto\"\nperformance_audit_paths = []\nverifier_audit_mode = \"auto\"\nverifier_audit_paths = []\nrelease_audit_mode = \"auto\"\nrelease_audit_paths = []\n\n" +
+			"[stewardkit.specialists]\ntailor_missing = \"auto\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\nmodel_routing = \"recommended\"\ncoordinator_model_routing = \"advisory\"\n\n" +
 			"[stewardkit.simplify]\nauto_sweep = true\ndedup_prescreen = true\nmin_lines = 8\ntest_min_lines = 15\nmin_tokens = 50\nignore_globs = []\n"
 		resDotted, err := config.BackfillUserConfigTOML(dottedGitUser, config.UserConfigFilename)
 		if err != nil {
@@ -3386,7 +3386,7 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 	for _, tc := range profileCases {
 		t.Run("project_"+tc.name, func(t *testing.T) {
 			in := "[stewardkit]\nschema_version = 1\n" + tc.profileLn +
-				"\n[stewardkit.bar]\nsecurity_audit_mode = \"auto\"\nsecurity_audit_paths = []\nperformance_audit_mode = \"auto\"\nperformance_audit_paths = []\n" +
+				"\n[stewardkit.bar]\nsecurity_audit_mode = \"auto\"\nsecurity_audit_paths = []\nperformance_audit_mode = \"auto\"\nperformance_audit_paths = []\nverifier_audit_mode = \"auto\"\nverifier_audit_paths = []\nrelease_audit_mode = \"auto\"\nrelease_audit_paths = []\n" +
 				"\n[stewardkit.specialists]\ntailor_missing = \"auto\"\nstorage = \"cache\"\nrepo_dir = \".stewardkit/specialists\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\n"
 			res, err := config.BackfillProjectConfigTOML(in, config.ConfigFilename)
 			if err != nil {
@@ -3412,8 +3412,8 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 		t.Run("user_"+tc.name, func(t *testing.T) {
 			in := "[stewardkit]\nschema_version = 1\n" + tc.profileLn +
 				"\n[stewardkit.git]\npush_policy = \"on-delivery\"\n" +
-				"\n[stewardkit.bar]\nsecurity_audit_mode = \"auto\"\nsecurity_audit_paths = []\nperformance_audit_mode = \"auto\"\nperformance_audit_paths = []\n" +
-				"\n[stewardkit.specialists]\ntailor_missing = \"auto\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\n"
+				"\n[stewardkit.bar]\nsecurity_audit_mode = \"auto\"\nsecurity_audit_paths = []\nperformance_audit_mode = \"auto\"\nperformance_audit_paths = []\nverifier_audit_mode = \"auto\"\nverifier_audit_paths = []\nrelease_audit_mode = \"auto\"\nrelease_audit_paths = []\n" +
+				"\n[stewardkit.specialists]\ntailor_missing = \"auto\"\nmin_match_score = 5.0\nttl_days = 30\ninstalled_stale_days = 90\nmodel_routing = \"recommended\"\ncoordinator_model_routing = \"advisory\"\n"
 			res, err := config.BackfillUserConfigTOML(in, config.UserConfigFilename)
 			if err != nil {
 				t.Fatalf("BackfillUserConfigTOML(%s): %v", tc.name, err)
@@ -3447,6 +3447,10 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 			"security_audit_paths = []\r\n" +
 			"performance_audit_mode = \"auto\"\r\n" +
 			"performance_audit_paths = []\r\n" +
+			"verifier_audit_mode = \"off\"\r\n" +
+			"verifier_audit_paths = []\r\n" +
+			"release_audit_mode = \"off\"\r\n" +
+			"release_audit_paths = []\r\n" +
 			"\r\n" +
 			"[stewardkit.simplify]\r\n" +
 			"# Keep custom thresholds\r\n" +
@@ -3531,6 +3535,10 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 					`security_audit_paths = []`,
 					`performance_audit_mode = "auto"`,
 					`performance_audit_paths = []`,
+					`verifier_audit_mode = "auto"`,
+					`verifier_audit_paths = []`,
+					`release_audit_mode = "auto"`,
+					`release_audit_paths = []`,
 					"",
 					"[stewardkit.specialists]",
 					`tailor_missing = "auto"`,
@@ -3589,12 +3597,18 @@ func TestBackfillSimplifyProjectAndUserConfigTOML(t *testing.T) {
 					`security_audit_paths = []`,
 					`performance_audit_mode = "auto"`,
 					`performance_audit_paths = []`,
+					`verifier_audit_mode = "auto"`,
+					`verifier_audit_paths = []`,
+					`release_audit_mode = "auto"`,
+					`release_audit_paths = []`,
 					"",
 					"[stewardkit.specialists]",
 					`tailor_missing = "auto"`,
 					"min_match_score = 5.0",
 					"ttl_days = 30",
 					"installed_stale_days = 90",
+					`model_routing = "recommended"`,
+					`coordinator_model_routing = "advisory"`,
 					"",
 					"[stewardkit.simplify]",
 					"# Existing user simplify comment",

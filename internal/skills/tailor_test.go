@@ -2255,14 +2255,14 @@ func TestPromoteTailoredSkillGlobalRepoDryRunForceAndSafety(t *testing.T) {
 }
 
 func TestDomainBlueprintsAllCanonicalAndCustom(t *testing.T) {
-	if len(CanonicalDomains) != 15 {
-		t.Fatalf("expected 15 canonical domains, got %d", len(CanonicalDomains))
+	if len(CanonicalDomains) != 37 {
+		t.Fatalf("expected 37 canonical domains, got %d", len(CanonicalDomains))
 	}
 	if len(RequiredTailoredSections) != 6 {
 		t.Fatalf("expected 6 required tailored sections, got %d", len(RequiredTailoredSections))
 	}
 
-	roleCount, stackCount := 0, 0
+	roleCount, stackCount, sdlcCount := 0, 0, 0
 	for _, dom := range CanonicalDomains {
 		bp := BlueprintForDomain(dom)
 		if bp.Domain != dom {
@@ -2271,20 +2271,46 @@ func TestDomainBlueprintsAllCanonicalAndCustom(t *testing.T) {
 		if bp.Title == "" || bp.Mission == "" {
 			t.Errorf("domain %q missing Title or Mission", dom)
 		}
+		if !config.IsValidModelTier(bp.RecommendedModelTier) || !config.IsValidEffortLevel(bp.RecommendedEffort) {
+			t.Errorf("domain %q has invalid default tier/effort: %q / %q", dom, bp.RecommendedModelTier, bp.RecommendedEffort)
+		}
+		if !config.IsValidModelTier(bp.MinModelTier) || !config.IsValidEffortLevel(bp.MinEffort) {
+			t.Errorf("domain %q has invalid min floor tier/effort: %q / %q", dom, bp.MinModelTier, bp.MinEffort)
+		}
+		if !config.ModelTierMeetsFloor(bp.RecommendedModelTier, bp.MinModelTier) || !config.EffortMeetsFloor(bp.RecommendedEffort, bp.MinEffort) {
+			t.Errorf("domain %q default (%s/%s) below floor (%s/%s)", dom, bp.RecommendedModelTier, bp.RecommendedEffort, bp.MinModelTier, bp.MinEffort)
+		}
+		wantRole := RoleDelegate
+		if dom == "coordinator" {
+			wantRole = RoleLead
+		}
+		if bp.Role != wantRole {
+			t.Errorf("domain %q Role = %q, want %q", dom, bp.Role, wantRole)
+		}
+		if bp.WriteAuthority != WriteAuthorityScratchpadPropose && bp.WriteAuthority != WriteAuthorityDocsOnly && bp.WriteAuthority != WriteAuthorityRepo {
+			t.Errorf("domain %q invalid WriteAuthority %q", dom, bp.WriteAuthority)
+		}
 		if len(bp.CoreMethodology) == 0 || len(bp.FailureModes) == 0 || len(bp.SecurityPerfChecks) == 0 || len(bp.VerificationIdioms) == 0 || len(bp.WorkflowGuardrails) == 0 {
 			t.Errorf("domain %q has empty blueprint rubric slice", dom)
+		}
+		// Attribution boundary: never embed third-party branding inside blueprint prompt bodies.
+		allText := strings.ToLower(bp.Mission + "\n" + strings.Join(bp.CoreMethodology, "\n") + "\n" + strings.Join(bp.FailureModes, "\n") + "\n" + strings.Join(bp.SecurityPerfChecks, "\n") + "\n" + strings.Join(bp.VerificationIdioms, "\n") + "\n" + strings.Join(bp.WorkflowGuardrails, "\n") + "\n" + strings.Join(bp.OutputContract, "\n"))
+		if strings.Contains(allText, "pstack") {
+			t.Errorf("domain %q blueprint contains forbidden third-party branding", dom)
 		}
 		switch bp.Kind {
 		case DomainKindRole:
 			roleCount++
 		case DomainKindStack:
 			stackCount++
+		case DomainKindSDLC:
+			sdlcCount++
 		default:
 			t.Errorf("canonical domain %q has unexpected kind %q", dom, bp.Kind)
 		}
 	}
-	if roleCount != 7 || stackCount != 8 {
-		t.Fatalf("expected 7 roles and 8 stack domains, got roles=%d stack=%d", roleCount, stackCount)
+	if roleCount != 14 || stackCount != 15 || sdlcCount != 8 {
+		t.Fatalf("expected 14 roles, 15 stack, and 8 SDLC domains, got roles=%d stack=%d sdlc=%d", roleCount, stackCount, sdlcCount)
 	}
 
 	// Verify key embedded craft contracts on workflow roles.

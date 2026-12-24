@@ -2208,7 +2208,7 @@ func TestConfigMatrixSpecialistsPrecedenceAndBackfillContract(t *testing.T) {
 		if payload.Mode != config.ModeProject {
 			t.Errorf("[%s] Mode = %q, want project", prof, payload.Mode)
 		}
-		if payload.Config.Specialists != config.DefaultSpecialistsConfig() {
+		if !payload.Config.Specialists.Equal(config.DefaultSpecialistsConfig()) {
 			t.Errorf("[%s] Project Mode Specialists = %+v, want defaults", prof, payload.Config.Specialists)
 		}
 		if payload.Sources["specialists.tailor_missing"] != "shared" {

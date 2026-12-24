@@ -1787,7 +1787,7 @@ func TestSyncBackfillConfigAndUserConfigBackfillCLI(t *testing.T) {
 	if err := json.Unmarshal([]byte(cfgOut), &cfgResp); err != nil {
 		t.Fatal(err)
 	}
-	if cfgResp.Config.Specialists != config.DefaultSpecialistsConfig() {
+	if !cfgResp.Config.Specialists.Equal(config.DefaultSpecialistsConfig()) {
 		t.Errorf("config --json Specialists = %+v, want defaults", cfgResp.Config.Specialists)
 	}
 	if cfgResp.Config.Git.PushPolicy != config.DefaultGitPushPolicy || cfgResp.Sources["git.push_policy"] != "user" {

@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
@@ -153,7 +154,7 @@ func triggerAuditDetail[T any](triggers []T, category func(T) string) func() str
 }
 
 func sweepAuditStatusRows(report *sweepprep.SweepPrepReport) [][3]string {
-	return auditStatusPairRows(
+	rows := auditStatusPairRows(
 		report.SecurityAuditEnabled,
 		report.SecurityAuditRequired,
 		triggerAuditDetail(report.SecurityTriggers, func(t skills.SecurityTrigger) string { return t.Category }),
@@ -161,6 +162,25 @@ func sweepAuditStatusRows(report *sweepprep.SweepPrepReport) [][3]string {
 		report.PerformanceAuditRequired,
 		triggerAuditDetail(report.PerformanceTriggers, func(t skills.PerformanceTrigger) string { return t.Category }),
 	)
+	verifierRow := func() [3]string {
+		if !report.VerifierAuditEnabled {
+			return [3]string{"INFO", "verifier", `disabled (bar.verifier_audit_mode = "off")`}
+		}
+		if report.VerifierAuditRequired {
+			return [3]string{"WARN", "verifier", triggerAuditDetail(report.VerifierTriggers, func(t skills.VerifierTrigger) string { return t.Category })()}
+		}
+		return [3]string{"INFO", "verifier", "no CLI/UI/E2E verification surfaces detected"}
+	}()
+	releaseRow := func() [3]string {
+		if !report.ReleaseAuditEnabled {
+			return [3]string{"INFO", "release", `disabled (bar.release_audit_mode = "off")`}
+		}
+		if report.ReleaseAuditRequired {
+			return [3]string{"WARN", "release", triggerAuditDetail(report.ReleaseTriggers, func(t skills.ReleaseTrigger) string { return t.Category })()}
+		}
+		return [3]string{"INFO", "release", "no release/packaging surfaces detected"}
+	}()
+	return append(rows, verifierRow, releaseRow)
 }
 
 func validateSweepPrepFlagConflicts(
@@ -229,6 +249,9 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 		unfreezeFlag          bool
 		forceSecurityAudit    bool
 		forcePerformanceAudit bool
+		forceVerifierAudit    bool
+		forceReleaseAudit     bool
+		harnessFlags          []string
 		cacheDirFlag          string
 		common                homeJSONFlags
 	)
@@ -285,6 +308,11 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 			applyChangedFlag(flags, "base", baseFlag, &basePtr)
 			applyChangedFlag(flags, "test-cmd", testCmdFlag, &testCmdPtr)
 
+			selectedHarnesses, err := resolveOptionalHarnessesWithEnv(flags, harnessFlags)
+			if err != nil {
+				return a.emitError("sweep-prep", err, common.asJSON)
+			}
+
 			if baseline {
 				effectiveMaxBytes := 100_000
 				if flags.Changed("max-bytes") {
@@ -307,6 +335,9 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 					ScopePaths:            scopePaths,
 					ForceSecurityAudit:    forceSecurityAudit,
 					ForcePerformanceAudit: forcePerformanceAudit,
+					ForceVerifierAudit:    forceVerifierAudit,
+					ForceReleaseAudit:     forceReleaseAudit,
+					Harnesses:             selectedHarnesses,
 				})
 				if err != nil {
 					return a.emitError("sweep-prep", err, common.asJSON)
@@ -395,6 +426,9 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				Freeze:                freezeFlag,
 				ForceSecurityAudit:    forceSecurityAudit,
 				ForcePerformanceAudit: forcePerformanceAudit,
+				ForceVerifierAudit:    forceVerifierAudit,
+				ForceReleaseAudit:     forceReleaseAudit,
+				Harnesses:             selectedHarnesses,
 				CacheDirOverride:      strings.TrimSpace(cacheDirFlag),
 			})
 			if err != nil {
@@ -620,6 +654,9 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&unfreezeFlag, "unfreeze", false, "Release the external sweep freeze lockfile for the repository.")
 	cmd.Flags().BoolVar(&forceSecurityAudit, "force-security-audit", false, "Force the security audit pass regardless of detected surfaces or bar.security_audit_mode.")
 	cmd.Flags().BoolVar(&forcePerformanceAudit, "force-performance-audit", false, "Force the performance audit pass regardless of detected surfaces or bar.performance_audit_mode.")
+	cmd.Flags().BoolVar(&forceVerifierAudit, "force-verifier-audit", false, "Force the verifier pass regardless of detected surfaces or bar.verifier_audit_mode.")
+	cmd.Flags().BoolVar(&forceReleaseAudit, "force-release-audit", false, "Force the release-manager pass regardless of detected surfaces or bar.release_audit_mode.")
+	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, fmt.Sprintf("Filter rendered tier_map and installed-skill discovery to specific harness ID(s) (%s; repeatable or comma-separated; falls back to STEWARDKIT_HARNESS).", strings.Join(config.ValidHarnesses, ", ")))
 	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override tailored-specialist cache root directory.")
 	common.bind(cmd.Flags(), "Output sweep-prep summary as JSON.")
 	return cmd

@@ -459,11 +459,12 @@ func (a *App) newHooksGuardCommand() *cobra.Command {
 
 func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 	var (
-		repoFlag   string
-		eventFlag  string
-		baseFlag   string
-		formatFlag string
-		common     homeJSONFlags
+		repoFlag     string
+		eventFlag    string
+		baseFlag     string
+		formatFlag   string
+		harnessFlags []string
+		common       homeJSONFlags
 	)
 
 	cmd := &cobra.Command{
@@ -472,6 +473,11 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			normFormat, err := hooks.NormalizeHookFormat(formatFlag)
+			if err != nil {
+				return a.emitError("hooks compact-reminder", err, common.asJSON)
+			}
+
+			selectedHarnesses, err := resolveOptionalHarnessesWithEnv(cmd.Flags(), harnessFlags)
 			if err != nil {
 				return a.emitError("hooks compact-reminder", err, common.asJSON)
 			}
@@ -514,9 +520,10 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 			}
 
 			res, err := hooks.BuildCompactReminder(cmd.Context(), repo, hooks.CompactReminderOptions{
-				Event:   cleanEvent,
-				BaseRef: baseFlag,
-				HomeDir: homeDir,
+				Event:     cleanEvent,
+				BaseRef:   baseFlag,
+				HomeDir:   homeDir,
+				Harnesses: selectedHarnesses,
 			})
 			if err != nil {
 				return a.emitError("hooks compact-reminder", err, common.asJSON)
@@ -549,6 +556,7 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 	cmd.Flags().StringVar(&eventFlag, "event", "", "Hook event name (PreCompact or SessionStart).")
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to check sweep receipt against (default: configured git.default_branch).")
 	cmd.Flags().StringVar(&formatFlag, "format", "", fmt.Sprintf("Hook wire format (%s; default: auto-detect from stdin).", supportedFormats))
+	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, fmt.Sprintf("Filter rendered tier_map entries to specific harness ID(s) (%s; repeatable or comma-separated; falls back to STEWARDKIT_HARNESS).", strings.Join(config.ValidHarnesses, ", ")))
 	common.bind(cmd.Flags(), "Output compact-reminder payload as JSON (including hookSpecificOutput, additionalContext, and reminder_markdown).")
 	return cmd
 }

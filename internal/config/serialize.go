@@ -170,6 +170,10 @@ func DumpConfig(cfg *Config, full bool) (string, error) {
 	lines = append(lines,
 		fmt.Sprintf("performance_audit_mode = %s", tomlStr(cfg.Bar.PerformanceAuditMode)),
 		fmt.Sprintf("performance_audit_paths = %s", tomlStrList(cfg.Bar.PerformanceAuditPaths)),
+		fmt.Sprintf("verifier_audit_mode = %s", tomlStr(cfg.Bar.VerifierAuditMode)),
+		fmt.Sprintf("verifier_audit_paths = %s", tomlStrList(cfg.Bar.VerifierAuditPaths)),
+		fmt.Sprintf("release_audit_mode = %s", tomlStr(cfg.Bar.ReleaseAuditMode)),
+		fmt.Sprintf("release_audit_paths = %s", tomlStrList(cfg.Bar.ReleaseAuditPaths)),
 	)
 	lines = append(lines,
 		fmt.Sprintf("protected_files = %s", tomlStrList(cfg.Bar.ProtectedFiles)),
@@ -209,6 +213,17 @@ func DumpConfig(cfg *Config, full bool) (string, error) {
 		fmt.Sprintf("min_match_score = %s", FormatFloat(cfg.Specialists.MinMatchScore)),
 		fmt.Sprintf("ttl_days = %d", cfg.Specialists.TTLDays),
 		fmt.Sprintf("installed_stale_days = %d", cfg.Specialists.InstalledStaleDays),
+	)
+	// Emit model_routing / coordinator_model_routing only when full or explicitly
+	// non-default (mirroring git.push_policy so shared defaults never shadow user
+	// preferences). Personal/local tier_map is NEVER emitted in shared .stewardkit.toml.
+	if full || cfg.Specialists.ModelRouting != DefaultSpecialistsModelRouting {
+		lines = append(lines, fmt.Sprintf("model_routing = %s", tomlStr(cfg.Specialists.ModelRouting)))
+	}
+	if full || cfg.Specialists.CoordinatorModelRouting != DefaultSpecialistsCoordinatorModelRouting {
+		lines = append(lines, fmt.Sprintf("coordinator_model_routing = %s", tomlStr(cfg.Specialists.CoordinatorModelRouting)))
+	}
+	lines = append(lines,
 		"",
 		"[stewardkit.simplify]",
 		fmt.Sprintf("auto_sweep = %s", tomlBool(cfg.Simplify.AutoSweep)),
@@ -259,46 +274,55 @@ func WriteConfig(repoRoot string, cfg *Config, full bool) (string, error) {
 
 // UserConfigInitOptions defines inputs for DumpUserConfig and WriteUserConfig.
 type UserConfigInitOptions struct {
-	Profile                       string
-	OrchestrationMode             *string
-	RequireSpecialistSkills       *bool
-	RecommendedSpecialistCatalog  *string
-	DeliveryMode                  *string
-	PushPolicy                    *string
-	BlockedStagedGlobs            []string
-	HasBlockedStagedGlobs         bool
-	MinFreeDiskGB                 float64
-	HasMinFreeDiskGB              bool
-	DiskCheckPath                 string
-	MaxFollowupsBeforeCheckin     *int
-	AllowOvernightLoops           *bool
-	SecurityAudit                 *bool
-	SecurityAuditMode             *string
-	SecurityAuditPaths            []string
-	HasSecurityAuditPaths         bool
-	PerformanceAudit              *bool
-	PerformanceAuditMode          *string
-	PerformanceAuditPaths         []string
-	HasPerformanceAuditPaths      bool
-	HasBarAuditDefaults           bool
-	Timezone                      string
-	ClockFormat                   string
-	SpecialistsTailorMissing      *string
-	SpecialistsMinMatchScore      *float64
-	SpecialistsTTLDays            *int
-	SpecialistsInstalledStaleDays *int
-	SimplifyAutoSweep             *bool
-	SimplifyDedupPrescreen        *bool
-	SimplifyMinLines              *int
-	SimplifyTestMinLines          *int
-	SimplifyMinTokens             *int
-	SimplifyIgnoreGlobs           []string
-	HasSimplifyIgnoreGlobs        bool
-	HasSimplifyDefaults           bool
-	StateMode                     string
-	ExcludePaths                  []string
-	SchemaVersion                 int
-	Force                         bool
+	Profile                            string
+	OrchestrationMode                  *string
+	RequireSpecialistSkills            *bool
+	RecommendedSpecialistCatalog       *string
+	DeliveryMode                       *string
+	PushPolicy                         *string
+	BlockedStagedGlobs                 []string
+	HasBlockedStagedGlobs              bool
+	MinFreeDiskGB                      float64
+	HasMinFreeDiskGB                   bool
+	DiskCheckPath                      string
+	MaxFollowupsBeforeCheckin          *int
+	AllowOvernightLoops                *bool
+	SecurityAudit                      *bool
+	SecurityAuditMode                  *string
+	SecurityAuditPaths                 []string
+	HasSecurityAuditPaths              bool
+	PerformanceAudit                   *bool
+	PerformanceAuditMode               *string
+	PerformanceAuditPaths              []string
+	HasPerformanceAuditPaths           bool
+	VerifierAuditMode                  *string
+	VerifierAuditPaths                 []string
+	HasVerifierAuditPaths              bool
+	ReleaseAuditMode                   *string
+	ReleaseAuditPaths                  []string
+	HasReleaseAuditPaths               bool
+	HasBarAuditDefaults                bool
+	Timezone                           string
+	ClockFormat                        string
+	SpecialistsTailorMissing           *string
+	SpecialistsMinMatchScore           *float64
+	SpecialistsTTLDays                 *int
+	SpecialistsInstalledStaleDays      *int
+	SpecialistsModelRouting            *string
+	SpecialistsCoordinatorModelRouting *string
+	SpecialistsTierMap                 map[string]HarnessTierMap
+	SimplifyAutoSweep                  *bool
+	SimplifyDedupPrescreen             *bool
+	SimplifyMinLines                   *int
+	SimplifyTestMinLines               *int
+	SimplifyMinTokens                  *int
+	SimplifyIgnoreGlobs                []string
+	HasSimplifyIgnoreGlobs             bool
+	HasSimplifyDefaults                bool
+	StateMode                          string
+	ExcludePaths                       []string
+	SchemaVersion                      int
+	Force                              bool
 }
 
 // DefaultUserConfigInitOptions returns UserConfigInitOptions with StewardKit's standard defaults.
@@ -313,35 +337,43 @@ func DefaultUserConfigInitOptions() UserConfigInitOptions {
 	defaultSimplifyTestMinLines := DefaultSimplifyTestMinLines
 	defaultSimplifyMinTokens := DefaultSimplifyMinTokens
 	defaultAuditMode := DefaultAuditMode
+	defaultModelRouting := DefaultSpecialistsModelRouting
+	defaultCoordinatorRouting := DefaultSpecialistsCoordinatorModelRouting
 	return UserConfigInitOptions{
-		Profile:                       "standard",
-		RecommendedSpecialistCatalog:  &defaultCatalog,
-		PushPolicy:                    &defaultPushPolicy,
-		MinFreeDiskGB:                 5.0,
-		HasMinFreeDiskGB:              true,
-		DiskCheckPath:                 "",
-		SecurityAuditMode:             &defaultAuditMode,
-		SecurityAuditPaths:            []string{},
-		HasSecurityAuditPaths:         true,
-		PerformanceAuditMode:          &defaultAuditMode,
-		PerformanceAuditPaths:         []string{},
-		HasPerformanceAuditPaths:      true,
-		HasBarAuditDefaults:           true,
-		Timezone:                      "local",
-		ClockFormat:                   "12h",
-		SpecialistsTailorMissing:      &defaultTailorMissing,
-		SpecialistsMinMatchScore:      &defaultMinMatchScore,
-		SpecialistsTTLDays:            &defaultTTLDays,
-		SpecialistsInstalledStaleDays: &defaultInstalledStaleDays,
-		SimplifyMinLines:              &defaultSimplifyMinLines,
-		SimplifyTestMinLines:          &defaultSimplifyTestMinLines,
-		SimplifyMinTokens:             &defaultSimplifyMinTokens,
-		SimplifyIgnoreGlobs:           []string{},
-		HasSimplifyIgnoreGlobs:        true,
-		HasSimplifyDefaults:           true,
-		StateMode:                     "chat",
-		ExcludePaths:                  []string{},
-		SchemaVersion:                 CurrentSchemaVersion,
+		Profile:                            "standard",
+		RecommendedSpecialistCatalog:       &defaultCatalog,
+		PushPolicy:                         &defaultPushPolicy,
+		MinFreeDiskGB:                      5.0,
+		HasMinFreeDiskGB:                   true,
+		DiskCheckPath:                      "",
+		SecurityAuditMode:                  &defaultAuditMode,
+		SecurityAuditPaths:                 []string{},
+		HasSecurityAuditPaths:              true,
+		PerformanceAuditMode:               &defaultAuditMode,
+		PerformanceAuditPaths:              []string{},
+		HasPerformanceAuditPaths:           true,
+		VerifierAuditPaths:                 []string{},
+		HasVerifierAuditPaths:              true,
+		ReleaseAuditPaths:                  []string{},
+		HasReleaseAuditPaths:               true,
+		HasBarAuditDefaults:                true,
+		Timezone:                           "local",
+		ClockFormat:                        "12h",
+		SpecialistsTailorMissing:           &defaultTailorMissing,
+		SpecialistsMinMatchScore:           &defaultMinMatchScore,
+		SpecialistsTTLDays:                 &defaultTTLDays,
+		SpecialistsInstalledStaleDays:      &defaultInstalledStaleDays,
+		SpecialistsModelRouting:            &defaultModelRouting,
+		SpecialistsCoordinatorModelRouting: &defaultCoordinatorRouting,
+		SimplifyMinLines:                   &defaultSimplifyMinLines,
+		SimplifyTestMinLines:               &defaultSimplifyTestMinLines,
+		SimplifyMinTokens:                  &defaultSimplifyMinTokens,
+		SimplifyIgnoreGlobs:                []string{},
+		HasSimplifyIgnoreGlobs:             true,
+		HasSimplifyDefaults:                true,
+		StateMode:                          "chat",
+		ExcludePaths:                       []string{},
+		SchemaVersion:                      CurrentSchemaVersion,
 	}
 }
 
@@ -400,7 +432,10 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		return "", err
 	}
 
+	pdef := ProfileDefaults[profile]
 	barChecked := DefaultBarConfig()
+	barChecked.VerifierAuditMode = pdef.BarVerifierAuditMode
+	barChecked.ReleaseAuditMode = pdef.BarReleaseAuditMode
 	if opts.SecurityAudit != nil {
 		barChecked.SecurityAudit = *opts.SecurityAudit
 	}
@@ -433,6 +468,32 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 	if opts.HasPerformanceAuditPaths {
 		barChecked.PerformanceAuditPaths = nonNilStrings(opts.PerformanceAuditPaths)
 	}
+	if opts.VerifierAuditMode != nil {
+		if !slices.Contains(ValidAuditModes, *opts.VerifierAuditMode) {
+			return "", newConfigError(
+				"bar.verifier_audit_mode must be one of %s (got %q)",
+				strings.Join(ValidAuditModes, ", "),
+				prescreens.RedactSecretsInText(*opts.VerifierAuditMode),
+			)
+		}
+		barChecked.VerifierAuditMode = *opts.VerifierAuditMode
+	}
+	if opts.HasVerifierAuditPaths {
+		barChecked.VerifierAuditPaths = nonNilStrings(opts.VerifierAuditPaths)
+	}
+	if opts.ReleaseAuditMode != nil {
+		if !slices.Contains(ValidAuditModes, *opts.ReleaseAuditMode) {
+			return "", newConfigError(
+				"bar.release_audit_mode must be one of %s (got %q)",
+				strings.Join(ValidAuditModes, ", "),
+				prescreens.RedactSecretsInText(*opts.ReleaseAuditMode),
+			)
+		}
+		barChecked.ReleaseAuditMode = *opts.ReleaseAuditMode
+	}
+	if opts.HasReleaseAuditPaths {
+		barChecked.ReleaseAuditPaths = nonNilStrings(opts.ReleaseAuditPaths)
+	}
 	if err := barChecked.Validate(); err != nil {
 		return "", err
 	}
@@ -456,6 +517,29 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 	}
 	if opts.SpecialistsInstalledStaleDays != nil {
 		specChecked.InstalledStaleDays = *opts.SpecialistsInstalledStaleDays
+	}
+	if opts.SpecialistsModelRouting != nil {
+		if !slices.Contains(ValidModelRoutingModes, *opts.SpecialistsModelRouting) {
+			return "", newConfigError(
+				"specialists.model_routing must be one of %s (got %q)",
+				strings.Join(ValidModelRoutingModes, ", "),
+				prescreens.RedactSecretsInText(*opts.SpecialistsModelRouting),
+			)
+		}
+		specChecked.ModelRouting = *opts.SpecialistsModelRouting
+	}
+	if opts.SpecialistsCoordinatorModelRouting != nil {
+		if !slices.Contains(ValidCoordinatorModelRoutingModes, *opts.SpecialistsCoordinatorModelRouting) {
+			return "", newConfigError(
+				"specialists.coordinator_model_routing must be one of %s (got %q)",
+				strings.Join(ValidCoordinatorModelRoutingModes, ", "),
+				prescreens.RedactSecretsInText(*opts.SpecialistsCoordinatorModelRouting),
+			)
+		}
+		specChecked.CoordinatorModelRouting = *opts.SpecialistsCoordinatorModelRouting
+	}
+	if opts.SpecialistsTierMap != nil {
+		specChecked.TierMap = CloneTierMap(opts.SpecialistsTierMap)
 	}
 	if err := specChecked.Validate(); err != nil {
 		return "", err
@@ -537,12 +621,18 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 
 	emitSecAuditMode := opts.SecurityAuditMode != nil || opts.HasBarAuditDefaults
 	emitPerfAuditMode := opts.PerformanceAuditMode != nil || opts.HasBarAuditDefaults
+	emitVerAuditMode := opts.VerifierAuditMode != nil || opts.HasBarAuditDefaults
+	emitRelAuditMode := opts.ReleaseAuditMode != nil || opts.HasBarAuditDefaults
 	if opts.SecurityAudit != nil ||
 		emitSecAuditMode ||
 		opts.HasSecurityAuditPaths ||
 		opts.PerformanceAudit != nil ||
 		emitPerfAuditMode ||
-		opts.HasPerformanceAuditPaths {
+		opts.HasPerformanceAuditPaths ||
+		emitVerAuditMode ||
+		opts.HasVerifierAuditPaths ||
+		emitRelAuditMode ||
+		opts.HasReleaseAuditPaths {
 		lines = append(lines, "", "[stewardkit.bar]")
 		if opts.SecurityAudit != nil {
 			lines = append(lines, fmt.Sprintf("security_audit = %s", tomlBool(barChecked.SecurityAudit)))
@@ -562,6 +652,18 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		if opts.HasPerformanceAuditPaths {
 			lines = append(lines, fmt.Sprintf("performance_audit_paths = %s", tomlStrList(barChecked.PerformanceAuditPaths)))
 		}
+		if emitVerAuditMode {
+			lines = append(lines, fmt.Sprintf("verifier_audit_mode = %s", tomlStr(barChecked.VerifierAuditMode)))
+		}
+		if opts.HasVerifierAuditPaths {
+			lines = append(lines, fmt.Sprintf("verifier_audit_paths = %s", tomlStrList(barChecked.VerifierAuditPaths)))
+		}
+		if emitRelAuditMode {
+			lines = append(lines, fmt.Sprintf("release_audit_mode = %s", tomlStr(barChecked.ReleaseAuditMode)))
+		}
+		if opts.HasReleaseAuditPaths {
+			lines = append(lines, fmt.Sprintf("release_audit_paths = %s", tomlStrList(barChecked.ReleaseAuditPaths)))
+		}
 	}
 
 	lines = append(lines,
@@ -574,7 +676,9 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 	if opts.SpecialistsTailorMissing != nil ||
 		opts.SpecialistsMinMatchScore != nil ||
 		opts.SpecialistsTTLDays != nil ||
-		opts.SpecialistsInstalledStaleDays != nil {
+		opts.SpecialistsInstalledStaleDays != nil ||
+		opts.SpecialistsModelRouting != nil ||
+		opts.SpecialistsCoordinatorModelRouting != nil {
 		lines = append(lines, "", "[stewardkit.specialists]")
 		if opts.SpecialistsTailorMissing != nil {
 			lines = append(lines, fmt.Sprintf("tailor_missing = %s", tomlStr(specChecked.TailorMissing)))
@@ -587,6 +691,46 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		}
 		if opts.SpecialistsInstalledStaleDays != nil {
 			lines = append(lines, fmt.Sprintf("installed_stale_days = %d", specChecked.InstalledStaleDays))
+		}
+		if opts.SpecialistsModelRouting != nil {
+			lines = append(lines, fmt.Sprintf("model_routing = %s", tomlStr(specChecked.ModelRouting)))
+		}
+		if opts.SpecialistsCoordinatorModelRouting != nil {
+			lines = append(lines, fmt.Sprintf("coordinator_model_routing = %s", tomlStr(specChecked.CoordinatorModelRouting)))
+		}
+	}
+
+	if len(specChecked.TierMap) > 0 {
+		harnesses := make([]string, 0, len(specChecked.TierMap))
+		for h := range specChecked.TierMap {
+			harnesses = append(harnesses, h)
+		}
+		slices.Sort(harnesses)
+		for _, h := range harnesses {
+			hm := specChecked.TierMap[h]
+			if hm.IsEmpty() {
+				continue
+			}
+			hasTierKeys := len(hm.Lightweight) > 0 || len(hm.Standard) > 0 || len(hm.Flagship) > 0 || len(hm.Frontier) > 0
+			if hasTierKeys {
+				lines = append(lines, "", fmt.Sprintf("[stewardkit.specialists.tier_map.%s]", h))
+				for _, tier := range ValidModelTiers {
+					if models := hm.TierModels(tier); len(models) > 0 {
+						lines = append(lines, fmt.Sprintf("%s = %s", tier, formatTierMapTOMLValue(models)))
+					}
+				}
+			}
+			if len(hm.Domains) > 0 {
+				domKeys := make([]string, 0, len(hm.Domains))
+				for dk := range hm.Domains {
+					domKeys = append(domKeys, dk)
+				}
+				slices.Sort(domKeys)
+				lines = append(lines, "", fmt.Sprintf("[stewardkit.specialists.tier_map.%s.domains]", h))
+				for _, dk := range domKeys {
+					lines = append(lines, fmt.Sprintf("%s = %s", dk, formatTierMapTOMLValue(hm.Domains[dk])))
+				}
+			}
 		}
 	}
 

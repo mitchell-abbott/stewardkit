@@ -178,6 +178,10 @@ var (
 		"performance_audit",
 		"performance_audit_mode",
 		"performance_audit_paths",
+		"verifier_audit_mode",
+		"verifier_audit_paths",
+		"release_audit_mode",
+		"release_audit_paths",
 		"protected_files",
 		"exempt_review_files",
 		"blocked_new_globs",
@@ -205,6 +209,8 @@ var (
 		"min_match_score",
 		"ttl_days",
 		"installed_stale_days",
+		"model_routing",
+		"coordinator_model_routing",
 	)
 	simplifyKeys = toSet(
 		"auto_sweep",
@@ -215,7 +221,7 @@ var (
 		"ignore_globs",
 	)
 
-	// Exact 8-key allowlist for .stewardkit.local.toml and Project Mode user fallbacks:
+	// Exact 11-key allowlist for .stewardkit.local.toml and Project Mode user fallbacks:
 	//   1. orchestration_mode
 	//   2. recommended_specialist_catalog
 	//   3. git.push_policy
@@ -224,16 +230,22 @@ var (
 	//   6. hygiene.min_free_disk_gb
 	//   7. hygiene.disk_check_path
 	//   8. hygiene.allow_overnight_loops
-	LocalAllowedStewardkitKeys = toSet("orchestration_mode", "recommended_specialist_catalog")
-	LocalAllowedTables         = toSet("git", "docs", "hygiene")
-	LocalAllowedGitKeys        = toSet("push_policy")
-	LocalAllowedDocsKeys       = toSet("timezone", "clock_format")
-	LocalAllowedHygieneKeys    = toSet("min_free_disk_gb", "disk_check_path", "allow_overnight_loops")
-	localLockedTables          = toSet("bar", "tests", "specialists", "simplify")
-	localLockedStewardkitKeys  = setDiff(stewardkitKeys, LocalAllowedStewardkitKeys, LocalAllowedTables, localLockedTables)
-	localLockedGitKeys         = setDiff(gitKeys, LocalAllowedGitKeys)
-	localLockedDocsKeys        = setDiff(docsKeys, LocalAllowedDocsKeys)
-	localLockedHygieneKeys     = setDiff(hygieneKeys, LocalAllowedHygieneKeys)
+	//   9. specialists.model_routing
+	//  10. specialists.coordinator_model_routing
+	//  11. specialists.tier_map
+	LocalAllowedStewardkitKeys  = toSet("orchestration_mode", "recommended_specialist_catalog")
+	LocalAllowedTables          = toSet("git", "docs", "hygiene", "specialists")
+	LocalAllowedGitKeys         = toSet("push_policy")
+	LocalAllowedDocsKeys        = toSet("timezone", "clock_format")
+	LocalAllowedHygieneKeys     = toSet("min_free_disk_gb", "disk_check_path", "allow_overnight_loops")
+	LocalAllowedSpecialistsKeys = toSet("model_routing", "coordinator_model_routing", "tier_map")
+	localLockedTables           = toSet("bar", "tests", "simplify")
+	localLockedStewardkitKeys   = setDiff(stewardkitKeys, LocalAllowedStewardkitKeys, LocalAllowedTables, localLockedTables)
+	localLockedGitKeys          = setDiff(gitKeys, LocalAllowedGitKeys)
+	localLockedDocsKeys         = setDiff(docsKeys, LocalAllowedDocsKeys)
+	localLockedHygieneKeys      = setDiff(hygieneKeys, LocalAllowedHygieneKeys)
+	localLockedSpecialistsKeys  = setDiff(specialistsKeys, LocalAllowedSpecialistsKeys)
+	localSpecialistsAllKeys     = setUnion(specialistsKeys, LocalAllowedSpecialistsKeys)
 
 	// User config (~/.config/stewardkit/config.toml) allowed keys.
 	UserAllowedStewardkitKeys = toSet(
@@ -259,9 +271,21 @@ var (
 		"performance_audit",
 		"performance_audit_mode",
 		"performance_audit_paths",
+		"verifier_audit_mode",
+		"verifier_audit_paths",
+		"release_audit_mode",
+		"release_audit_paths",
 	)
 	UserAllowedDocsKeys        = toSet("timezone", "clock_format")
-	UserAllowedSpecialistsKeys = toSet("tailor_missing", "min_match_score", "ttl_days", "installed_stale_days")
+	UserAllowedSpecialistsKeys = toSet(
+		"tailor_missing",
+		"min_match_score",
+		"ttl_days",
+		"installed_stale_days",
+		"model_routing",
+		"coordinator_model_routing",
+		"tier_map",
+	)
 	UserAllowedSimplifyKeys    = toSet("auto_sweep", "dedup_prescreen", "min_lines", "test_min_lines", "min_tokens", "ignore_globs")
 	UserAllowedProjectlessKeys = toSet("state_mode", "exclude_paths")
 
@@ -283,6 +307,8 @@ type ProfilePreset struct {
 	BarRequireTestsDocParity   bool
 	BarNoTestFiguresInDocs     bool
 	BarRealCasesOnly           bool
+	BarVerifierAuditMode       string
+	BarReleaseAuditMode        string
 	HygieneMaxFollowupsCheckin int
 	HygieneAllowOvernightLoops bool
 	SimplifyAutoSweep          bool
@@ -298,6 +324,8 @@ var ProfileDefaults = map[string]ProfilePreset{
 		BarRequireTestsDocParity:   false,
 		BarNoTestFiguresInDocs:     false,
 		BarRealCasesOnly:           false,
+		BarVerifierAuditMode:       "off",
+		BarReleaseAuditMode:        "off",
 		HygieneMaxFollowupsCheckin: 0,
 		HygieneAllowOvernightLoops: false,
 		SimplifyAutoSweep:          false,
@@ -310,6 +338,8 @@ var ProfileDefaults = map[string]ProfilePreset{
 		BarRequireTestsDocParity:   false,
 		BarNoTestFiguresInDocs:     true,
 		BarRealCasesOnly:           false,
+		BarVerifierAuditMode:       DefaultAuditMode,
+		BarReleaseAuditMode:        DefaultAuditMode,
 		HygieneMaxFollowupsCheckin: 2,
 		HygieneAllowOvernightLoops: false,
 		SimplifyAutoSweep:          true,
@@ -322,6 +352,8 @@ var ProfileDefaults = map[string]ProfilePreset{
 		BarRequireTestsDocParity:   true,
 		BarNoTestFiguresInDocs:     true,
 		BarRealCasesOnly:           false,
+		BarVerifierAuditMode:       DefaultAuditMode,
+		BarReleaseAuditMode:        DefaultAuditMode,
 		HygieneMaxFollowupsCheckin: 2,
 		HygieneAllowOvernightLoops: false,
 		SimplifyAutoSweep:          true,
@@ -467,6 +499,10 @@ type BarConfig struct {
 	PerformanceAudit      bool     `json:"performance_audit"`
 	PerformanceAuditMode  string   `json:"performance_audit_mode"`
 	PerformanceAuditPaths []string `json:"performance_audit_paths"`
+	VerifierAuditMode     string   `json:"verifier_audit_mode"`
+	VerifierAuditPaths    []string `json:"verifier_audit_paths"`
+	ReleaseAuditMode      string   `json:"release_audit_mode"`
+	ReleaseAuditPaths     []string `json:"release_audit_paths"`
 	ProtectedFiles        []string `json:"protected_files"`
 	ExemptReviewFiles     []string `json:"exempt_review_files"`
 	BlockedNewGlobs       []string `json:"blocked_new_globs"`
@@ -485,6 +521,10 @@ func DefaultBarConfig() BarConfig {
 		PerformanceAudit:      true,
 		PerformanceAuditMode:  DefaultAuditMode,
 		PerformanceAuditPaths: []string{},
+		VerifierAuditMode:     DefaultAuditMode,
+		VerifierAuditPaths:    []string{},
+		ReleaseAuditMode:      DefaultAuditMode,
+		ReleaseAuditPaths:     []string{},
 		ProtectedFiles:        []string{"docs/intent.md"},
 		ExemptReviewFiles:     []string{"docs/findings.md", "docs/nits"},
 		BlockedNewGlobs:       []string{},
@@ -505,11 +545,45 @@ func DefaultGlobalBarConfig() BarConfig {
 		PerformanceAudit:      true,
 		PerformanceAuditMode:  DefaultAuditMode,
 		PerformanceAuditPaths: []string{},
+		VerifierAuditMode:     DefaultAuditMode,
+		VerifierAuditPaths:    []string{},
+		ReleaseAuditMode:      DefaultAuditMode,
+		ReleaseAuditPaths:     []string{},
 		ProtectedFiles:        []string{},
 		ExemptReviewFiles:     []string{},
 		BlockedNewGlobs:       []string{},
 		RatchetNoGrowthGlobs:  []string{},
 	}
+}
+
+// EffectiveVerifierAuditMode returns the normalized tri-state verifier audit
+// mode ("auto", "always", or "off").
+func (b BarConfig) EffectiveVerifierAuditMode() string {
+	mode := strings.ToLower(strings.TrimSpace(b.VerifierAuditMode))
+	if mode == "" {
+		return DefaultAuditMode
+	}
+	return mode
+}
+
+// EffectiveVerifierAuditEnabled reports whether verifier audit evaluation is enabled.
+func (b BarConfig) EffectiveVerifierAuditEnabled() bool {
+	return b.EffectiveVerifierAuditMode() != "off"
+}
+
+// EffectiveReleaseAuditMode returns the normalized tri-state release-manager
+// audit mode ("auto", "always", or "off").
+func (b BarConfig) EffectiveReleaseAuditMode() string {
+	mode := strings.ToLower(strings.TrimSpace(b.ReleaseAuditMode))
+	if mode == "" {
+		return DefaultAuditMode
+	}
+	return mode
+}
+
+// EffectiveReleaseAuditEnabled reports whether release-manager audit evaluation is enabled.
+func (b BarConfig) EffectiveReleaseAuditEnabled() bool {
+	return b.EffectiveReleaseAuditMode() != "off"
 }
 
 // EffectiveSecurityAuditMode returns the harmonized tri-state security audit
@@ -707,6 +781,22 @@ func (b *BarConfig) Validate() error {
 	if err != nil {
 		return err
 	}
+	verMode, err := validateAuditModeField(b.VerifierAuditMode, "bar.verifier_audit_mode")
+	if err != nil {
+		return err
+	}
+	verPaths, err := validateAuditPathGlobs(b.VerifierAuditPaths, "bar.verifier_audit_paths")
+	if err != nil {
+		return err
+	}
+	relMode, err := validateAuditModeField(b.ReleaseAuditMode, "bar.release_audit_mode")
+	if err != nil {
+		return err
+	}
+	relPaths, err := validateAuditPathGlobs(b.ReleaseAuditPaths, "bar.release_audit_paths")
+	if err != nil {
+		return err
+	}
 	protected, err := validateStringSlice(b.ProtectedFiles, "bar.protected_files", true, true, false, true)
 	if err != nil {
 		return err
@@ -739,6 +829,10 @@ func (b *BarConfig) Validate() error {
 	b.PerformanceAuditMode = perfMode
 	b.SecurityAuditPaths = secPaths
 	b.PerformanceAuditPaths = perfPaths
+	b.VerifierAuditMode = verMode
+	b.VerifierAuditPaths = verPaths
+	b.ReleaseAuditMode = relMode
+	b.ReleaseAuditPaths = relPaths
 	b.ProtectedFiles = protected
 	b.ExemptReviewFiles = exempt
 	b.BlockedNewGlobs = blockedNew
@@ -857,24 +951,49 @@ func (t *TestsConfig) Validate() error {
 
 // SpecialistsConfig represents [stewardkit.specialists].
 type SpecialistsConfig struct {
-	TailorMissing      string  `json:"tailor_missing"`
-	Storage            string  `json:"storage"`
-	RepoDir            string  `json:"repo_dir"`
-	MinMatchScore      float64 `json:"min_match_score"`
-	TTLDays            int     `json:"ttl_days"`
-	InstalledStaleDays int     `json:"installed_stale_days"`
+	TailorMissing           string                    `json:"tailor_missing"`
+	Storage                 string                    `json:"storage"`
+	RepoDir                 string                    `json:"repo_dir"`
+	MinMatchScore           float64                   `json:"min_match_score"`
+	TTLDays                 int                       `json:"ttl_days"`
+	InstalledStaleDays      int                       `json:"installed_stale_days"`
+	ModelRouting            string                    `json:"model_routing"`
+	CoordinatorModelRouting string                    `json:"coordinator_model_routing"`
+	TierMap                 map[string]HarnessTierMap `json:"tier_map,omitempty"`
 }
 
 // DefaultSpecialistsConfig returns a SpecialistsConfig with standard defaults.
 func DefaultSpecialistsConfig() SpecialistsConfig {
 	return SpecialistsConfig{
-		TailorMissing:      DefaultSpecialistsTailorMissing,
-		Storage:            DefaultSpecialistsStorage,
-		RepoDir:            DefaultSpecialistsRepoDir,
-		MinMatchScore:      DefaultSpecialistsMinMatchScore,
-		TTLDays:            DefaultSpecialistsTTLDays,
-		InstalledStaleDays: DefaultSpecialistsInstalledStaleDays,
+		TailorMissing:           DefaultSpecialistsTailorMissing,
+		Storage:                 DefaultSpecialistsStorage,
+		RepoDir:                 DefaultSpecialistsRepoDir,
+		MinMatchScore:           DefaultSpecialistsMinMatchScore,
+		TTLDays:                 DefaultSpecialistsTTLDays,
+		InstalledStaleDays:      DefaultSpecialistsInstalledStaleDays,
+		ModelRouting:            DefaultSpecialistsModelRouting,
+		CoordinatorModelRouting: DefaultSpecialistsCoordinatorModelRouting,
 	}
+}
+
+// Clone returns a deep copy of SpecialistsConfig.
+func (s SpecialistsConfig) Clone() SpecialistsConfig {
+	out := s
+	out.TierMap = CloneTierMap(s.TierMap)
+	return out
+}
+
+// Equal reports deep semantic equality between two SpecialistsConfig values.
+func (s SpecialistsConfig) Equal(other SpecialistsConfig) bool {
+	return s.TailorMissing == other.TailorMissing &&
+		s.Storage == other.Storage &&
+		s.RepoDir == other.RepoDir &&
+		s.MinMatchScore == other.MinMatchScore &&
+		s.TTLDays == other.TTLDays &&
+		s.InstalledStaleDays == other.InstalledStaleDays &&
+		s.ModelRouting == other.ModelRouting &&
+		s.CoordinatorModelRouting == other.CoordinatorModelRouting &&
+		EqualTierMaps(s.TierMap, other.TierMap)
 }
 
 // Validate normalizes and validates SpecialistsConfig in place.
@@ -908,6 +1027,31 @@ func (s *SpecialistsConfig) Validate() error {
 	if s.InstalledStaleDays < 0 {
 		return newConfigError("specialists.installed_stale_days must be >= 0 (got %d)", s.InstalledStaleDays)
 	}
+	if s.ModelRouting == "" {
+		s.ModelRouting = DefaultSpecialistsModelRouting
+	}
+	if !slices.Contains(ValidModelRoutingModes, s.ModelRouting) {
+		return newConfigError(
+			"specialists.model_routing must be one of %s (got %q)",
+			strings.Join(ValidModelRoutingModes, ", "),
+			prescreens.RedactSecretsInText(s.ModelRouting),
+		)
+	}
+	if s.CoordinatorModelRouting == "" {
+		s.CoordinatorModelRouting = DefaultSpecialistsCoordinatorModelRouting
+	}
+	if !slices.Contains(ValidCoordinatorModelRoutingModes, s.CoordinatorModelRouting) {
+		return newConfigError(
+			"specialists.coordinator_model_routing must be one of %s (got %q)",
+			strings.Join(ValidCoordinatorModelRoutingModes, ", "),
+			prescreens.RedactSecretsInText(s.CoordinatorModelRouting),
+		)
+	}
+	cleanedTierMap, err := ValidateTierMap(s.TierMap)
+	if err != nil {
+		return err
+	}
+	s.TierMap = cleanedTierMap
 	return nil
 }
 
@@ -1193,6 +1337,8 @@ func (d *ConfigDict) RedactedCopy() ConfigDict {
 			Bar: BarConfig{
 				SecurityAuditPaths:    []string{},
 				PerformanceAuditPaths: []string{},
+				VerifierAuditPaths:    []string{},
+				ReleaseAuditPaths:     []string{},
 				ProtectedFiles:        []string{},
 				ExemptReviewFiles:     []string{},
 				BlockedNewGlobs:       []string{},
@@ -1242,6 +1388,10 @@ func (d *ConfigDict) RedactedCopy() ConfigDict {
 			PerformanceAudit:      d.Bar.PerformanceAudit,
 			PerformanceAuditMode:  prescreens.RedactSecretsInText(d.Bar.PerformanceAuditMode),
 			PerformanceAuditPaths: prescreens.RedactStringSlice(d.Bar.PerformanceAuditPaths),
+			VerifierAuditMode:     prescreens.RedactSecretsInText(d.Bar.VerifierAuditMode),
+			VerifierAuditPaths:    prescreens.RedactStringSlice(d.Bar.VerifierAuditPaths),
+			ReleaseAuditMode:      prescreens.RedactSecretsInText(d.Bar.ReleaseAuditMode),
+			ReleaseAuditPaths:     prescreens.RedactStringSlice(d.Bar.ReleaseAuditPaths),
 			ProtectedFiles:        prescreens.RedactStringSlice(d.Bar.ProtectedFiles),
 			ExemptReviewFiles:     prescreens.RedactStringSlice(d.Bar.ExemptReviewFiles),
 			BlockedNewGlobs:       prescreens.RedactStringSlice(d.Bar.BlockedNewGlobs),
@@ -1263,12 +1413,15 @@ func (d *ConfigDict) RedactedCopy() ConfigDict {
 			Command:         prescreens.RedactStringSlice(d.Tests.Command),
 		},
 		Specialists: SpecialistsConfig{
-			TailorMissing:      prescreens.RedactSecretsInText(d.Specialists.TailorMissing),
-			Storage:            prescreens.RedactSecretsInText(d.Specialists.Storage),
-			RepoDir:            prescreens.RedactSecretsInText(d.Specialists.RepoDir),
-			MinMatchScore:      d.Specialists.MinMatchScore,
-			TTLDays:            d.Specialists.TTLDays,
-			InstalledStaleDays: d.Specialists.InstalledStaleDays,
+			TailorMissing:           prescreens.RedactSecretsInText(d.Specialists.TailorMissing),
+			Storage:                 prescreens.RedactSecretsInText(d.Specialists.Storage),
+			RepoDir:                 prescreens.RedactSecretsInText(d.Specialists.RepoDir),
+			MinMatchScore:           d.Specialists.MinMatchScore,
+			TTLDays:                 d.Specialists.TTLDays,
+			InstalledStaleDays:      d.Specialists.InstalledStaleDays,
+			ModelRouting:            prescreens.RedactSecretsInText(d.Specialists.ModelRouting),
+			CoordinatorModelRouting: prescreens.RedactSecretsInText(d.Specialists.CoordinatorModelRouting),
+			TierMap:                 RedactedTierMap(d.Specialists.TierMap),
 		},
 		Simplify: SimplifyConfig{
 			AutoSweep:      d.Simplify.AutoSweep,
@@ -1320,6 +1473,10 @@ func (c *Config) ToDict() ConfigDict {
 			PerformanceAudit:      c.Bar.PerformanceAudit,
 			PerformanceAuditMode:  c.Bar.PerformanceAuditMode,
 			PerformanceAuditPaths: nonNilStrings(c.Bar.PerformanceAuditPaths),
+			VerifierAuditMode:     c.Bar.VerifierAuditMode,
+			VerifierAuditPaths:    nonNilStrings(c.Bar.VerifierAuditPaths),
+			ReleaseAuditMode:      c.Bar.ReleaseAuditMode,
+			ReleaseAuditPaths:     nonNilStrings(c.Bar.ReleaseAuditPaths),
 			ProtectedFiles:        nonNilStrings(c.Bar.ProtectedFiles),
 			ExemptReviewFiles:     nonNilStrings(c.Bar.ExemptReviewFiles),
 			BlockedNewGlobs:       nonNilStrings(c.Bar.BlockedNewGlobs),
@@ -1332,7 +1489,7 @@ func (c *Config) ToDict() ConfigDict {
 			IgnoreGlobs:     nonNilStrings(c.Tests.IgnoreGlobs),
 			Command:         nonNilStrings(c.Tests.Command),
 		},
-		Specialists: c.Specialists,
+		Specialists: c.Specialists.Clone(),
 		Simplify: SimplifyConfig{
 			AutoSweep:      c.Simplify.AutoSweep,
 			DedupPrescreen: c.Simplify.DedupPrescreen,
@@ -1381,6 +1538,10 @@ func (d ConfigDict) FlatItems() []KeyValue {
 		{"bar.performance_audit", d.Bar.PerformanceAudit},
 		{"bar.performance_audit_mode", d.Bar.PerformanceAuditMode},
 		{"bar.performance_audit_paths", d.Bar.PerformanceAuditPaths},
+		{"bar.verifier_audit_mode", d.Bar.VerifierAuditMode},
+		{"bar.verifier_audit_paths", d.Bar.VerifierAuditPaths},
+		{"bar.release_audit_mode", d.Bar.ReleaseAuditMode},
+		{"bar.release_audit_paths", d.Bar.ReleaseAuditPaths},
 		{"bar.protected_files", d.Bar.ProtectedFiles},
 		{"bar.exempt_review_files", d.Bar.ExemptReviewFiles},
 		{"bar.blocked_new_globs", d.Bar.BlockedNewGlobs},
@@ -1402,6 +1563,9 @@ func (d ConfigDict) FlatItems() []KeyValue {
 		{"specialists.min_match_score", d.Specialists.MinMatchScore},
 		{"specialists.ttl_days", d.Specialists.TTLDays},
 		{"specialists.installed_stale_days", d.Specialists.InstalledStaleDays},
+		{"specialists.model_routing", d.Specialists.ModelRouting},
+		{"specialists.coordinator_model_routing", d.Specialists.CoordinatorModelRouting},
+		{"specialists.tier_map", d.Specialists.TierMap},
 		{"simplify.auto_sweep", d.Simplify.AutoSweep},
 		{"simplify.dedup_prescreen", d.Simplify.DedupPrescreen},
 		{"simplify.min_lines", d.Simplify.MinLines},
@@ -1428,6 +1592,8 @@ func DefaultConfigForProfile(profile string) (*Config, error) {
 	barCfg.RealCasesOnly = pdef.BarRealCasesOnly
 	barCfg.NoTestFiguresInDocs = pdef.BarNoTestFiguresInDocs
 	barCfg.RequireTestsDocParity = pdef.BarRequireTestsDocParity
+	barCfg.VerifierAuditMode = pdef.BarVerifierAuditMode
+	barCfg.ReleaseAuditMode = pdef.BarReleaseAuditMode
 
 	cfg := &Config{
 		SchemaVersion:                CurrentSchemaVersion,
@@ -1603,7 +1769,11 @@ func (u *UserConfig) ToMap() map[string]any {
 	if len(u.Specialists) > 0 {
 		m := make(map[string]any, len(u.Specialists))
 		for k, v := range u.Specialists {
-			m[k] = v
+			if tm, ok := v.(map[string]HarnessTierMap); ok {
+				m[k] = CloneTierMap(tm)
+			} else {
+				m[k] = v
+			}
 		}
 		out["specialists"] = m
 	}
@@ -1658,6 +1828,10 @@ func redactAnyValue(v any) any {
 			out[prescreens.RedactSecretsInText(k)] = prescreens.RedactSecretsInText(item)
 		}
 		return out
+	case map[string]HarnessTierMap:
+		return RedactedTierMap(val)
+	case HarnessTierMap:
+		return val.RedactedCopy()
 	default:
 		return v
 	}
@@ -1713,6 +1887,10 @@ func (u *UserConfig) FlatItems() []KeyValue {
 		"performance_audit",
 		"performance_audit_mode",
 		"performance_audit_paths",
+		"verifier_audit_mode",
+		"verifier_audit_paths",
+		"release_audit_mode",
+		"release_audit_paths",
 	} {
 		if v, ok := u.Bar[key]; ok {
 			items = append(items, KeyValue{Key: "bar." + key, Value: v})
@@ -1723,7 +1901,15 @@ func (u *UserConfig) FlatItems() []KeyValue {
 			items = append(items, KeyValue{Key: "docs." + key, Value: v})
 		}
 	}
-	for _, key := range []string{"tailor_missing", "min_match_score", "ttl_days", "installed_stale_days"} {
+	for _, key := range []string{
+		"tailor_missing",
+		"min_match_score",
+		"ttl_days",
+		"installed_stale_days",
+		"model_routing",
+		"coordinator_model_routing",
+		"tier_map",
+	} {
 		if v, ok := u.Specialists[key]; ok {
 			items = append(items, KeyValue{Key: "specialists." + key, Value: v})
 		}
@@ -1974,6 +2160,18 @@ func setDiff(base map[string]bool, subtract ...map[string]bool) map[string]bool 
 		}
 		if !excluded {
 			out[k] = true
+		}
+	}
+	return out
+}
+
+func setUnion(sets ...map[string]bool) map[string]bool {
+	out := make(map[string]bool)
+	for _, s := range sets {
+		for k, v := range s {
+			if v {
+				out[k] = true
+			}
 		}
 	}
 	return out

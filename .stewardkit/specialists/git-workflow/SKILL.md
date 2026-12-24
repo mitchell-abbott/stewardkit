@@ -3,9 +3,11 @@ name: stewardkit-tailored-git-workflow
 description: "Repo-tailored Git Workflow & Delivery Specialist for Go (strict profile)"
 tailored: true
 domain: git-workflow
+recommended_model_tier: lightweight
+recommended_effort: low
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "ac19f70f01a37e650dd5ba08d122031ed017ab8b9a63e616b76c1cfe55b12708"
+rules_hash: "b034f42a873297ad9a284a72659e93b7255c6e22f14d8188665dfcd6a351bc05"
 generated_at: "2026-12-23T20:40:00Z"
 promoted_from: "cache:6b6f47094b338803/git-workflow"
 promoted_at: "2026-12-16T01:46:39Z"

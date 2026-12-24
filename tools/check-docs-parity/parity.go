@@ -57,8 +57,10 @@ var (
 	stewardkitCmdPlainRE       = regexp.MustCompile(`\bstewardkit[ \t]+([a-z][a-z0-9-]*(?:[ \t]+[a-z][a-z0-9-]*){0,3})`)
 	headingStewardkitSectionRE = regexp.MustCompile(`\[stewardkit(?:\.([a-z][a-z0-9_]*))?\]`)
 	tomlSectionHeaderRE        = regexp.MustCompile(`^\s*\[stewardkit(?:\.([a-z][a-z0-9_]*))?\]\s*(?:#.*)?$`)
+	tomlSubtableHeaderRE       = regexp.MustCompile(`^\s*\[stewardkit\.([a-z][a-z0-9_]*)\.([a-z][a-z0-9_]*)(?:\.[^\]]*)?\]\s*(?:#.*)?$`)
 	tomlKeyAssignRE            = regexp.MustCompile(`^\s*#?\s*([a-z][a-z0-9_]*)\s*=`)
 	sectionBraceKeysRE         = regexp.MustCompile(`\b([a-z][a-z0-9_]*)\.\{([^}\r\n]+)\}`)
+	stewardkitDottedKeyRE      = regexp.MustCompile(`\bstewardkit\.([a-z][a-z0-9_]*)\.([a-z][a-z0-9_]*)\b`)
 	dottedKeyRE                = regexp.MustCompile(`\b([a-z][a-z0-9_]*)\.([a-z][a-z0-9_]*)\b`)
 	cmdTokenRE                 = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
 	identTokenRE               = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
@@ -375,7 +377,7 @@ func runCLICommandsCheck(reader *repoReader) CheckSummary {
 }
 
 // ============================================================================
-// Check 2 — Config Schema Keys & 8-Key Personal/Machine Allowlist
+// Check 2 — Config Schema Keys & 11-Key Personal/Machine Allowlist
 // ============================================================================
 
 func collectStructSchemaKeys(t reflect.Type, prefix string) []string {
@@ -436,9 +438,10 @@ func collectLocalAllowlistKeys() ([]string, error) {
 		keySet[k] = true
 	}
 	tableMap := map[string]map[string]bool{
-		"git":     config.LocalAllowedGitKeys,
-		"docs":    config.LocalAllowedDocsKeys,
-		"hygiene": config.LocalAllowedHygieneKeys,
+		"git":         config.LocalAllowedGitKeys,
+		"docs":        config.LocalAllowedDocsKeys,
+		"hygiene":     config.LocalAllowedHygieneKeys,
+		"specialists": config.LocalAllowedSpecialistsKeys,
 	}
 	for tbl := range config.LocalAllowedTables {
 		allowed, ok := tableMap[tbl]
@@ -507,6 +510,12 @@ func extractDocumentedConfigKeys(docText string) (sectionedKeys map[string]bool,
 				tomlSection = sm[1]
 				continue
 			}
+			if sub := tomlSubtableHeaderRE.FindStringSubmatch(line); len(sub) == 3 {
+				addKey(sub[1], sub[2])
+				inStewardkitTOML = false
+				tomlSection = ""
+				continue
+			}
 			if strings.HasPrefix(trimmed, "[") {
 				inStewardkitTOML = false
 				tomlSection = ""
@@ -535,7 +544,10 @@ func extractDocumentedConfigKeys(docText string) (sectionedKeys map[string]bool,
 			}
 		}
 
-		// Record explicit dotted keys (`section.key`) anywhere outside fenced blocks.
+		// Record explicit dotted keys (`section.key` and `stewardkit.section.key`) anywhere outside fenced blocks.
+		for _, sm := range stewardkitDottedKeyRE.FindAllStringSubmatch(line, -1) {
+			addKey(sm[1], sm[2])
+		}
 		for _, dm := range dottedKeyRE.FindAllStringSubmatch(line, -1) {
 			addKey(dm[1], dm[2])
 		}
@@ -611,7 +623,7 @@ func runConfigSchemaCheck(reader *repoReader) CheckSummary {
 			}
 		}
 
-		// Scope the 8-key local-override check to the Allowlisted Local Keys (or
+		// Scope the 11-key local-override check to the Allowlisted Local Keys (or
 		// enclosing Local Repo Overrides) section when present, excluding individual
 		// `[stewardkit.*]` table reference headings.
 		localScope := cfgDoc

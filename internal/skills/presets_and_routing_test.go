@@ -1,0 +1,1007 @@
+package skills
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+)
+
+func TestCanonicalBlueprintsExactTableAndCraftMethodologies(t *testing.T) {
+	t.Parallel()
+
+	type wantSpec struct {
+		kind           DomainKind
+		role           string
+		writeAuthority string
+		defTier        string
+		defEffort      string
+		minTier        string
+		minEffort      string
+	}
+	expected := map[string]wantSpec{
+		// 14 Workflow Roles
+		"coordinator":       {DomainKindRole, RoleLead, WriteAuthorityScratchpadPropose, "standard", "medium", "standard", "medium"},
+		"security-audit":    {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "frontier", "high", "flagship", "high"},
+		"triage":            {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "flagship", "high", "standard", "high"},
+		"code-review":       {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "flagship", "high", "standard", "medium"},
+		"performance-audit": {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "flagship", "high", "standard", "medium"},
+		"refactoring":       {DomainKindRole, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
+		"verifier":          {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "standard", "high", "standard", "medium"},
+		"release-manager":   {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "standard", "medium", "standard", "medium"},
+		"architect":         {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "flagship", "high", "flagship", "medium"},
+		"specialist-author": {DomainKindRole, RoleDelegate, WriteAuthorityRepo, "flagship", "high", "standard", "high"},
+		"debugger":          {DomainKindRole, RoleDelegate, WriteAuthorityRepo, "flagship", "high", "standard", "medium"},
+		"researcher":        {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "standard", "medium", "lightweight", "low"},
+		"documentation":     {DomainKindRole, RoleDelegate, WriteAuthorityDocsOnly, "lightweight", "medium", "lightweight", "low"},
+		"git-workflow":      {DomainKindRole, RoleDelegate, WriteAuthorityRepo, "lightweight", "low", "lightweight", "low"},
+		// 15 Stack Domains
+		"systems-cli":        {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "flagship", "medium", "lightweight", "low"},
+		"ai-ml":              {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "flagship", "medium", "lightweight", "low"},
+		"api-design":         {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "flagship", "medium", "lightweight", "low"},
+		"desktop":            {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
+		"data-engineering":   {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
+		"accessibility":      {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
+		"observability":      {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
+		"prompt-engineering": {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "flagship", "high", "standard", "medium"},
+		"backend":            {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
+		"frontend":           {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
+		"database":           {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
+		"mobile":             {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
+		"game-dev":           {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
+		"devops":             {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
+		"testing":            {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
+		// 8 Non-Coding SDLC Domains
+		"product-owner":      {DomainKindSDLC, RoleDelegate, WriteAuthorityScratchpadPropose, "flagship", "high", "standard", "medium"},
+		"business-analyst":   {DomainKindSDLC, RoleDelegate, WriteAuthorityScratchpadPropose, "flagship", "high", "standard", "medium"},
+		"compliance-privacy": {DomainKindSDLC, RoleDelegate, WriteAuthorityScratchpadPropose, "flagship", "high", "standard", "high"},
+		"ux-designer":        {DomainKindSDLC, RoleDelegate, WriteAuthorityScratchpadPropose, "flagship", "medium", "standard", "medium"},
+		"project-manager":    {DomainKindSDLC, RoleDelegate, WriteAuthorityScratchpadPropose, "standard", "medium", "lightweight", "low"},
+		"data-analyst":       {DomainKindSDLC, RoleDelegate, WriteAuthorityScratchpadPropose, "standard", "medium", "lightweight", "low"},
+		"devrel-gtm":         {DomainKindSDLC, RoleDelegate, WriteAuthorityDocsOnly, "standard", "medium", "lightweight", "low"},
+		"support-ops":        {DomainKindSDLC, RoleDelegate, WriteAuthorityDocsOnly, "standard", "medium", "lightweight", "low"},
+	}
+
+	if len(expected) != len(CanonicalDomains) {
+		t.Fatalf("expected %d canonical domains, got %d", len(expected), len(CanonicalDomains))
+	}
+
+	for _, dom := range CanonicalDomains {
+		want, ok := expected[dom]
+		if !ok {
+			t.Fatalf("unexpected canonical domain %q", dom)
+		}
+		bp := BlueprintForDomain(dom)
+		if bp.Kind != want.kind || bp.Role != want.role || bp.WriteAuthority != want.writeAuthority ||
+			bp.RecommendedModelTier != want.defTier || bp.RecommendedEffort != want.defEffort ||
+			bp.MinModelTier != want.minTier || bp.MinEffort != want.minEffort {
+			t.Errorf("domain %q blueprint mismatch: got (%s,%s,%s,%s/%s,floor=%s/%s), want (%s,%s,%s,%s/%s,floor=%s/%s)",
+				dom, bp.Kind, bp.Role, bp.WriteAuthority, bp.RecommendedModelTier, bp.RecommendedEffort, bp.MinModelTier, bp.MinEffort,
+				want.kind, want.role, want.writeAuthority, want.defTier, want.defEffort, want.minTier, want.minEffort)
+		}
+		defT, defE := DefaultModelRecommendation(dom)
+		minT, minE := DomainMinFloor(dom)
+		if defT != want.defTier || defE != want.defEffort || minT != want.minTier || minE != want.minEffort {
+			t.Errorf("helper mismatch for %q: default=(%s,%s) floor=(%s,%s)", dom, defT, defE, minT, minE)
+		}
+		if q := DomainQuery(dom); strings.TrimSpace(q) == "" || q == strings.ReplaceAll(dom, "-", " ") {
+			t.Errorf("domain %q missing explicit DomainQuery entry (got %q)", dom, q)
+		}
+	}
+
+	// Unknown / custom domain fallback.
+	ct, ce := DefaultModelRecommendation("payments-billing")
+	cmt, cme := DomainMinFloor("payments-billing")
+	if ct != "standard" || ce != "medium" || cmt != "lightweight" || cme != "low" {
+		t.Errorf("unexpected custom fallback: default=(%s,%s) floor=(%s,%s)", ct, ce, cmt, cme)
+	}
+
+	// Verify 6 self-contained craft methodologies are embedded cleanly.
+	craftChecks := []struct {
+		domain string
+		need   []string
+	}{
+		{"researcher", []string{"`how`", "`why`", "file:line"}},
+		{"architect", []string{"`statechart`", "Forbidden/Impossible Transitions", "Recovery/Idempotency"}},
+		{"business-analyst", []string{"`statechart`", "Forbidden/Impossible Transitions"}},
+		{"verifier", []string{"proof-by-run", "interrogate", "--basetemp"}},
+		{"triage", []string{"interrogate", "code-path trace"}},
+		{"coordinator", []string{"intent-to-playbook", "`reflect`", "Are we patching symptoms"}},
+		{"debugger", []string{"`reflect`", "Are we patching symptoms"}},
+		{"specialist-author", []string{"terse-dense", "Gate C", "recommended_model_tier"}},
+		{"documentation", []string{"terse anti-filler"}},
+		{"devrel-gtm", []string{"terse anti-filler"}},
+		{"refactoring", []string{"//go:embed", "//go:build", "//nolint", "# type: ignore", "// @ts-expect-error", "// SAFETY:", "stewardkit:start/end", "bar.real_cases_only", "docs/nits/style.md"}},
+	}
+	for _, cc := range craftChecks {
+		bp := BlueprintForDomain(cc.domain)
+		joined := strings.Join(bp.CoreMethodology, "\n") + "\n" + strings.Join(bp.WorkflowGuardrails, "\n")
+		for _, needle := range cc.need {
+			if !strings.Contains(joined, needle) {
+				t.Errorf("blueprint %q missing embedded craft methodology phrase %q", cc.domain, needle)
+			}
+		}
+	}
+
+	// Verify DomainBlueprint.MarshalJSON emits all new fields, non-nil slices, and redacts secrets.
+	bp := BlueprintForDomain("coordinator")
+	const syntheticSecret = "ghp_" + "123456789012345678901234567890123456"
+	bp.Mission = "secret token " + syntheticSecret + " <ok>"
+	raw, err := bp.MarshalJSON()
+	if err != nil {
+		t.Fatalf("DomainBlueprint.MarshalJSON: %v", err)
+	}
+	s := string(raw)
+	if strings.Contains(s, syntheticSecret) || strings.Contains(s, "1234567890") {
+		t.Fatalf("DomainBlueprint.MarshalJSON leaked secret: %s", s)
+	}
+	if strings.Contains(s, `\u003c`) {
+		t.Fatalf("DomainBlueprint.MarshalJSON escaped HTML: %s", s)
+	}
+	for _, wantKey := range []string{
+		`"role":"lead"`,
+		`"write_authority":"scratchpad-propose"`,
+		`"recommended_model_tier":"standard"`,
+		`"recommended_effort":"medium"`,
+		`"min_model_tier":"standard"`,
+		`"min_effort":"medium"`,
+	} {
+		if !strings.Contains(s, wantKey) {
+			t.Errorf("DomainBlueprint JSON missing %s: %s", wantKey, s)
+		}
+	}
+
+	// RenderTailorBrief includes tier/effort frontmatter & terse-dense guidance without third-party branding.
+	pkt := &RepoContextPacket{
+		RepoCacheID: "abc123",
+		Languages:   []string{"Go"},
+		Fingerprint: TailorFingerprint{
+			StewardKitVersion: "2.1.0",
+			StackManifestHash: strings.Repeat("a", 64),
+			RulesHash:         strings.Repeat("b", 64),
+		},
+		Policy: RepoPolicyCues{Mode: config.ModeProject, Profile: "strict"},
+	}
+	brief, err := RenderTailorBrief(TailorBriefOptions{
+		Domain:  "coordinator",
+		Context: pkt,
+		Storage: TailoredStorageRepo,
+	})
+	if err != nil {
+		t.Fatalf("RenderTailorBrief: %v", err)
+	}
+	for _, want := range []string{
+		"recommended_model_tier: standard",
+		"recommended_effort: medium",
+		"Terse-Dense Craft Mandate",
+		"Model/Effort Tier Contract",
+	} {
+		if !strings.Contains(brief, want) {
+			t.Errorf("RenderTailorBrief missing %q", want)
+		}
+	}
+	if strings.Contains(strings.ToLower(brief), "pstack") {
+		t.Errorf("RenderTailorBrief must never contain third-party branding")
+	}
+}
+
+func TestMultiDomainPathClassificationAndSDLCIsolation(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		path string
+		want []string
+	}{
+		{"src/ml/train.py", []string{"backend", "ai-ml"}},
+		{"api/v1/orders.proto", []string{"api-design"}},
+		{"api/handler.go", []string{"systems-cli", "api-design"}},
+		{"dags/daily_etl.py", []string{"backend", "data-engineering"}},
+		{"ACCESSIBILITY.md", []string{"documentation", "accessibility"}},
+		{"web/components/a11y_dialog.tsx", []string{"frontend", "accessibility"}},
+		{"telemetry/otel_tracer.go", []string{"systems-cli", "observability"}},
+		{"electron/preload.ts", []string{"backend", "desktop"}},
+		{"R/model.R", []string{"ai-ml"}},
+		{"notebooks/eval.ipynb", []string{"ai-ml"}},
+		{"ui/Main.qml", []string{"desktop"}},
+		{"src-tauri/tauri.conf.json", []string{"desktop"}},
+	}
+	for _, tc := range cases {
+		got := classifyPathDomains(tc.path)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("classifyPathDomains(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+
+	// Multi-subsystem + dependency manifest auto-routing triggers architect + researcher,
+	// and NEVER auto-routes any DomainKindSDLC domain.
+	inferred := InferDomainsFromPaths(
+		[]string{"cmd/app/main.go", "web/App.tsx", "go.mod", "docs/prd.md", "docs/privacy.md"},
+		InferDomainsOptions{
+			IncludeCodeReview:    Bool(true),
+			AutoDetectSupporting: true,
+		},
+	)
+	domSet := make(map[string]bool, len(inferred))
+	for _, d := range inferred {
+		domSet[d.Domain] = true
+		if IsSDLCOnlyDomain(d.Domain) {
+			t.Errorf("SDLC domain %q must NEVER be auto-routed from code diffs", d.Domain)
+		}
+	}
+	for _, want := range []string{"systems-cli", "frontend", "documentation", "architect", "researcher", "code-review"} {
+		if !domSet[want] {
+			t.Errorf("expected domain %q in multi-subsystem diff; got %+v", want, inferred)
+		}
+	}
+
+	// Dependency manifest alone triggers researcher without requiring 2 stacks.
+	depInferred := InferDomainsFromPaths([]string{"go.mod"}, InferDomainsOptions{
+		IncludeCodeReview:    Bool(false),
+		AutoDetectSupporting: true,
+	})
+	hasResearcher := false
+	for _, d := range depInferred {
+		if d.Domain == "researcher" {
+			hasResearcher = true
+		}
+	}
+	if !hasResearcher {
+		t.Errorf("expected researcher on go.mod change; got %+v", depInferred)
+	}
+}
+
+func TestDetectVerifierAndReleaseSurfaces(t *testing.T) {
+	t.Parallel()
+
+	// Verifier auto surfaces
+	verAuto := DetectVerifierSurfaces([]string{"cmd/stewardkit/main.go", "internal/cli/root.go", "web/App.tsx", "e2e/flow.spec.ts"}, VerifierSurfaceOptions{
+		Include: true,
+		Mode:    "auto",
+	})
+	if !verAuto.Enabled || !verAuto.Required || len(verAuto.Triggers) < 3 {
+		t.Fatalf("expected verifier auto triggers, got %+v", verAuto)
+	}
+
+	// Verifier off skips unless forced
+	verOff := DetectVerifierSurfaces([]string{"cmd/stewardkit/main.go"}, VerifierSurfaceOptions{
+		Include: true,
+		Mode:    "off",
+	})
+	if verOff.Enabled || verOff.Required || len(verOff.Triggers) != 0 {
+		t.Fatalf("expected verifier off to skip, got %+v", verOff)
+	}
+	verForced := DetectVerifierSurfaces([]string{"internal/config/schema.go"}, VerifierSurfaceOptions{
+		Include: false,
+		Mode:    "off",
+		Force:   true,
+	})
+	if !verForced.Enabled || !verForced.Required {
+		t.Fatalf("expected forced verifier to trigger, got %+v", verForced)
+	}
+
+	// Verifier custom paths + ZeroChangeExit empty paths invariant
+	verCustom := DetectVerifierSurfaces([]string{"custom/smoke/run.go"}, VerifierSurfaceOptions{
+		Include: true,
+		Mode:    "auto",
+		Paths:   []string{"custom/smoke/**"},
+	})
+	if !verCustom.Required {
+		t.Fatalf("expected custom bar.verifier_audit_paths trigger, got %+v", verCustom)
+	}
+	verEmpty := DetectVerifierSurfaces(nil, VerifierSurfaceOptions{
+		Include: true,
+		Mode:    "always",
+		Force:   true,
+	})
+	if verEmpty.Required || len(verEmpty.Triggers) != 0 {
+		t.Fatalf("ZeroChangeExit: empty paths must never require verifier, got %+v", verEmpty)
+	}
+
+	// Release surfaces
+	relAuto := DetectReleaseSurfaces([]string{".github/workflows/release.yml", "CHANGELOG.md", "install.sh", "install.ps1", ".pre-commit-hooks.yaml", "formula/stewardkit.rb"}, ReleaseSurfaceOptions{
+		Include: true,
+		Mode:    "auto",
+	})
+	if !relAuto.Enabled || !relAuto.Required || len(relAuto.Triggers) < 5 {
+		t.Fatalf("expected release auto triggers, got %+v", relAuto)
+	}
+	relOff := DetectReleaseSurfaces([]string{"CHANGELOG.md"}, ReleaseSurfaceOptions{
+		Include: true,
+		Mode:    "off",
+	})
+	if relOff.Enabled || relOff.Required || len(relOff.Triggers) != 0 {
+		t.Fatalf("expected release off to skip, got %+v", relOff)
+	}
+	relAlways := DetectReleaseSurfaces([]string{"internal/config/schema.go"}, ReleaseSurfaceOptions{
+		Include: true,
+		Mode:    "always",
+	})
+	if !relAlways.Required {
+		t.Fatalf("expected release always mode to trigger on non-empty paths, got %+v", relAlways)
+	}
+
+	// JSON hygiene on AuditSurfaceEvaluation
+	eval := EvaluateAuditSurfaces([]string{"cmd/app/main.go", "CHANGELOG.md"}, "", AuditSurfaceOptions{
+		IncludeVerifier:   true,
+		IncludeRelease:    true,
+		VerifierAuditMode: "auto",
+		ReleaseAuditMode:  "auto",
+	})
+	raw, err := json.Marshal(eval)
+	if err != nil {
+		t.Fatalf("json.Marshal(AuditSurfaceEvaluation): %v", err)
+	}
+	s := string(raw)
+	if !strings.Contains(s, `"verifier_audit_required":true`) || !strings.Contains(s, `"release_audit_required":true`) ||
+		!strings.Contains(s, `"security_triggers":[]`) {
+		t.Fatalf("unexpected AuditSurfaceEvaluation JSON: %s", s)
+	}
+}
+
+func TestSpecialistAuthorBootstrapAndCoordinatorRecommendation(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	repo, cfg, pkt := setupStage4GoRepoFixture(t, string(TailoredStorageRepo))
+	cfg.Specialists.TierMap = map[string]config.HarnessTierMap{
+		"antigravity": {
+			Standard: []string{"Gemini Helium (Medium)", "Claude Sonnet (Medium)"},
+			Flagship: []string{"Gemini Neon (High)", "Claude Sonnet (High)"},
+			Frontier: []string{"Gemini Carbon (High)", "Claude Opus (High)"},
+			Domains: map[string][]string{
+				"security-audit": {"Claude Opus (High)", "Gemini Carbon (High)"},
+			},
+		},
+	}
+
+	// Installed third-party skill with valid tier/effort -> RecommendationSource = "skill"
+	// Installed third-party skill with below-floor tier on security-audit -> falls back to "blueprint"
+	inv := &SkillsInventory{
+		Skills: []DiscoveredSkill{
+			{
+				Name:                 "agency-code-reviewer",
+				Description:          "Code reviewer review correctness expert",
+				Path:                 "/skills/cr/SKILL.md",
+				Harnesses:            []string{"antigravity"},
+				RecommendedModelTier: "frontier",
+				RecommendedEffort:    "xhigh",
+			},
+			{
+				Name:                 "agency-appsec-auditor",
+				Description:          "Application security audit appsec specialist",
+				Path:                 "/skills/sec/SKILL.md",
+				Harnesses:            []string{"antigravity"},
+				RecommendedModelTier: "lightweight", // below security-audit floor flagship!
+				RecommendedEffort:    "low",         // below security-audit floor high!
+			},
+		},
+		OrchestrationMode:       "subagents",
+		RequireSpecialistSkills: true,
+	}
+
+	routing, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, inv, MatchFromPathsOptions{
+		SecuritySensitive:  true,
+		IncludeCodeReview:  Bool(true),
+		IncludeCoordinator: true,
+		CoordinatorSignals: CoordinatorEscalationSignals{
+			SecurityAuditRequired: true,
+			StrictProfile:         true,
+		},
+		Limit:            3,
+		RepoRoot:         repo,
+		Config:           cfg,
+		ContextPacket:    pkt,
+		CacheDirOverride: t.TempDir(),
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("MatchSkillsFromPaths: %v", err)
+	}
+
+	// specialist-author must be bootstrapped from embedded blueprint WITHOUT being in TailorRequiredDomains!
+	sa := findDomainMatch(t, routing, "specialist-author")
+	if !sa.Matched || sa.Source != "blueprint" || sa.RecommendedModelTier != "flagship" || sa.RecommendedEffort != "high" {
+		t.Fatalf("expected embedded specialist-author bootstrap, got %+v", sa)
+	}
+	if _, recursing := findTailorRequired(routing, "specialist-author"); recursing {
+		t.Fatalf("specialist-author must NEVER be added to TailorRequiredDomains (recursion guard)")
+	}
+
+	// code-review should honor installed skill's valid elevated tier/effort (source = "skill")
+	cr := findDomainMatch(t, routing, "code-review")
+	if cr.RecommendedModelTier != "frontier" || cr.RecommendedEffort != "xhigh" || cr.RecommendationSource != "skill" {
+		t.Errorf("code-review should use installed skill tier/effort: got %+v", cr)
+	}
+
+	// security-audit installed skill was below floor -> anti-weakening fallback to blueprint + domains override in tier_map
+	sec := findDomainMatch(t, routing, "security-audit")
+	if sec.RecommendedModelTier != "frontier" || sec.RecommendedEffort != "high" || sec.RecommendationSource != "blueprint" {
+		t.Errorf("security-audit below-floor installed skill must fall back to blueprint: got %+v", sec)
+	}
+	if got := sec.TierMapModels["antigravity"]; !slices.Equal(got, []string{"Claude Opus (High)", "Gemini Carbon (High)"}) {
+		t.Errorf("security-audit TierMapModels = %v, want domain override", got)
+	}
+
+	// Coordinator recommendation escalated to flagship / high on strict + security_audit_required
+	if routing.CoordinatorRecommendation == nil {
+		t.Fatal("expected non-nil CoordinatorRecommendation")
+	}
+	if routing.CoordinatorRecommendation.Phase != "escalated" ||
+		routing.CoordinatorRecommendation.Tier != "flagship" ||
+		routing.CoordinatorRecommendation.Effort != "high" {
+		t.Errorf("unexpected escalated CoordinatorRecommendation: %+v", routing.CoordinatorRecommendation)
+	}
+	if got := routing.CoordinatorRecommendation.TierMapModels["antigravity"]; !slices.Equal(got, []string{"Gemini Neon (High)", "Claude Sonnet (High)"}) {
+		t.Errorf("coordinator TierMapModels = %v, want flagship failover list", got)
+	}
+
+	// Elevated coordinator baseline (`flagship`) escalates to `frontier / high`.
+	elevRec := ComputeCoordinatorRecommendation(&DomainSkillMatch{
+		Domain:               "coordinator",
+		RecommendedModelTier: "flagship",
+		RecommendedEffort:    "high",
+	}, CoordinatorEscalationSignals{Round: 3}, cfg.Specialists.TierMap, nil)
+	if elevRec.Tier != "frontier" || elevRec.Effort != "high" || elevRec.Phase != "escalated" {
+		t.Errorf("flagship baseline Round 3 should escalate to frontier/high, got %+v", elevRec)
+	}
+
+	// Routine phase stays at baseline.
+	routineRec := ComputeCoordinatorRecommendation(nil, CoordinatorEscalationSignals{}, cfg.Specialists.TierMap, nil)
+	if routineRec.Phase != "routine" || routineRec.Tier != "standard" || routineRec.Effort != "medium" {
+		t.Errorf("routine coordinator recommendation mismatch: %+v", routineRec)
+	}
+}
+
+func makeRealisticUnslopSkill(domain, tier, effort, stackRef, hardBlockerLine, extraRule, ver, stackHash, rulesHash, genAt string) string {
+	var tierLines string
+	if tier != "" {
+		tierLines += "recommended_model_tier: " + tier + "\n"
+	}
+	if effort != "" {
+		tierLines += "recommended_effort: " + effort + "\n"
+	}
+	return "---\n" +
+		"name: stewardkit-tailored-" + domain + "\n" +
+		"description: \"Repo-tailored " + domain + " specialist with concise verifiable guardrails\"\n" +
+		"tailored: true\n" +
+		"domain: " + domain + "\n" +
+		tierLines +
+		"stewardkit_version: " + quoteYAMLString(ver) + "\n" +
+		"stack_manifest_hash: " + quoteYAMLString(stackHash) + "\n" +
+		"rules_hash: " + quoteYAMLString(rulesHash) + "\n" +
+		"generated_at: " + quoteYAMLString(genAt) + "\n" +
+		"---\n\n" +
+		"# " + formatDomainTitle(domain) + " Specialist\n\n" +
+		"## Scope & Stack Context\n\n" +
+		"- Primary repo anchor: " + stackRef + " governing runtime contracts, boundaries, and policy constraints.\n" +
+		"- Enforce deterministic behavior across light, standard, and strict profiles plus auto, subagents, and single-agent modes.\n\n" +
+		"## Core Invariants & Architecture Rules\n\n" +
+		"- Enforce strict fail-closed validation at every trust boundary and preserve backwards-compatible wire schemas.\n" +
+		"- " + hardBlockerLine + "\n" +
+		"- " + extraRule + "\n\n" +
+		"## Domain Failure Modes & Anti-Patterns\n\n" +
+		"- Treating unverified assumptions as facts without tracing concrete file paths, symbols, and invariants.\n" +
+		"- Patching isolated symptoms instead of pinning and eliminating the entire failure class in one pass.\n\n" +
+		"## Security & Performance Pitfalls\n\n" +
+		"- Redact all secrets and strip terminal control or BiDi runes before emitting diagnostics or JSON output.\n" +
+		"- Bound reads, loops, and allocations to linear complexity with zero unbounded buffers or leaked handles.\n\n" +
+		"## Testing & Verification Idioms\n\n" +
+		"- Pin every defect class with deterministic hermetic table-driven tests covering happy, boundary, and error paths.\n" +
+		"- Verify config-matrix parity, docs parity, and race-clean execution before marking work ready.\n\n" +
+		"## Workflow & Bar Guardrails\n\n" +
+		"- Uphold StewardKit Hard Bans, the 7-item Bar, and bar.protected_files without weakening safety guards.\n" +
+		"- Route non-Bar style polish to docs/nits/ and keep concrete test figures out of Markdown documentation.\n"
+}
+
+func TestGateADEValidationFloorsHardBlockersReadOnlyAndRealisticUnslopSkills(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	genAt := "2026-12-23T12:00:00Z"
+	h1 := strings.Repeat("a", 64)
+	h2 := strings.Repeat("b", 64)
+
+	// 1. Realistic terse-dense `unslop` outputs across coordinator, specialist-author, verifier,
+	// and DomainKindSDLC roles pass Gates A-E cleanly on both Go and pre-code (policy-only) repos.
+	preCodePkt := &RepoContextPacket{
+		Fingerprint: TailorFingerprint{StewardKitVersion: "2.1.0", StackManifestHash: "none", RulesHash: h2},
+		Policy: RepoPolicyCues{
+			Mode:                config.ModeProject,
+			Profile:             "strict",
+			RuleFiles:           []string{"AGENTS.md"},
+			IntentFile:          "docs/intent.md",
+			HardBlockerHeadings: []string{"Gate E Static Guardrail Non-Goal (Hard Blocker)"},
+		},
+	}
+	unslopCases := []struct {
+		domain    string
+		tier      string
+		effort    string
+		extraRule string
+	}{
+		{"coordinator", "standard", "medium", "Delegate git commit and push exclusively to git-workflow; never edit repo files directly as Lead."},
+		{"specialist-author", "flagship", "high", "Emit canonical lowercase recommended_model_tier and recommended_effort at or above domain floor."},
+		{"verifier", "standard", "high", "Run CLI smoke checks strictly inside scratchpad temp dirs under --freeze with zero tracked-file changes."},
+		{"product-owner", "flagship", "high", "Propose docs/intent.md updates in scratchpad for explicit owner sign-off; never modify protected files."},
+		{"business-analyst", "flagship", "high", "Emit statechart tables defining states, allowed transitions, forbidden transitions, and recovery rules."},
+		{"devrel-gtm", "standard", "medium", "Keep quickstarts and README examples concise, accurate, and free of concrete test figures."},
+	}
+	for _, tc := range unslopCases {
+		content := makeRealisticUnslopSkill(
+			tc.domain, tc.tier, tc.effort,
+			"AGENTS.md and docs/intent.md",
+			"Honor Gate E Static Guardrail Non-Goal (Hard Blocker) without adding NLP heuristics.",
+			tc.extraRule,
+			"2.1.0", "none", h2, genAt,
+		)
+		res, err := ValidateTailoredSkillContent(ctx, "SKILL.md", content, ValidateTailoredOptions{
+			Domain:  tc.domain,
+			Context: preCodePkt,
+		})
+		if err != nil {
+			t.Fatalf("%s ValidateTailoredSkillContent err: %v", tc.domain, err)
+		}
+		if !res.OK {
+			t.Errorf("%s realistic unslop skill failed validation: %+v", tc.domain, res.Errors)
+		}
+	}
+
+	// 2. Legacy skill without recommended_model_tier/effort remains valid.
+	legacy := makeRealisticUnslopSkill("security-audit", "", "", "go.mod", "Honor Gate E Static Guardrail Non-Goal (Hard Blocker).", "Audit trust boundaries read-only.", "2.1.0", h1, h2, genAt)
+	resLegacy, err := ValidateTailoredSkillContent(ctx, "SKILL.md", legacy, ValidateTailoredOptions{Domain: "security-audit"})
+	if err != nil || !resLegacy.OK {
+		t.Fatalf("legacy skill without tier/effort should pass: err=%v errors=%+v", err, resLegacy.Errors)
+	}
+
+	// 3. Gate A rejects vendor names, unknown enums, uppercase, quoted/tagged/anchor/multiline, and below-floor downgrades.
+	invalidFrontmatterCases := []struct {
+		name     string
+		domain   string
+		tierLine string
+		effLine  string
+		wantCode string
+	}{
+		{"vendor_model_name", "backend", "recommended_model_tier: claude-opus", "recommended_effort: medium", "invalid_frontmatter_field"},
+		{"uppercase_tier", "backend", "recommended_model_tier: Flagship", "recommended_effort: medium", "invalid_frontmatter_field"},
+		{"quoted_tier", "backend", `recommended_model_tier: "flagship"`, "recommended_effort: medium", "invalid_frontmatter_field"},
+		{"yaml_tag_tier", "backend", "recommended_model_tier: !!str flagship", "recommended_effort: medium", "invalid_frontmatter_field"},
+		{"yaml_anchor_effort", "backend", "recommended_model_tier: standard", "recommended_effort: &a high", "invalid_frontmatter_field"},
+		{"unknown_effort", "backend", "recommended_model_tier: standard", "recommended_effort: ultra", "invalid_frontmatter_field"},
+		{"coordinator_tier_below_floor", "coordinator", "recommended_model_tier: lightweight", "recommended_effort: medium", "model_tier_below_floor"},
+		{"coordinator_effort_below_floor", "coordinator", "recommended_model_tier: standard", "recommended_effort: low", "effort_below_floor"},
+		{"security_tier_below_floor", "security-audit", "recommended_model_tier: standard", "recommended_effort: high", "model_tier_below_floor"},
+		{"security_effort_below_floor", "security-audit", "recommended_model_tier: flagship", "recommended_effort: medium", "effort_below_floor"},
+		{"architect_tier_below_floor", "architect", "recommended_model_tier: standard", "recommended_effort: medium", "model_tier_below_floor"},
+		{"verifier_tier_below_floor", "verifier", "recommended_model_tier: lightweight", "recommended_effort: medium", "model_tier_below_floor"},
+		{"compliance_effort_below_floor", "compliance-privacy", "recommended_model_tier: flagship", "recommended_effort: medium", "effort_below_floor"},
+		{"product_owner_tier_below_floor", "product-owner", "recommended_model_tier: lightweight", "recommended_effort: medium", "model_tier_below_floor"},
+	}
+	for _, tc := range invalidFrontmatterCases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := makeRealisticUnslopSkill(tc.domain, "", "", "go.mod", "Honor Hard Blockers.", "Follow strict review boundaries.", "2.1.0", h1, h2, genAt)
+			raw = strings.Replace(raw, "domain: "+tc.domain+"\n", "domain: "+tc.domain+"\n"+tc.tierLine+"\n"+tc.effLine+"\n", 1)
+			res, err := ValidateTailoredSkillContent(ctx, "SKILL.md", raw, ValidateTailoredOptions{Domain: tc.domain})
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if res.OK || !hasIssueCode(res.Errors, tc.wantCode) {
+				t.Errorf("%s: got ok=%v errors=%+v, want code %q", tc.name, res.OK, res.Errors, tc.wantCode)
+			}
+		})
+	}
+
+	// 4. Gate D HardBlockerRequiredDomains covers all 12 core domains.
+	wantHB := []string{
+		"backend", "systems-cli", "coordinator", "architect", "verifier", "specialist-author",
+		"debugger", "code-review", "security-audit", "triage", "refactoring", "testing",
+	}
+	if len(HardBlockerRequiredDomains) != 12 {
+		t.Fatalf("HardBlockerRequiredDomains count = %d, want 12", len(HardBlockerRequiredDomains))
+	}
+	for _, dom := range wantHB {
+		if !HardBlockerRequiredDomains[dom] {
+			t.Errorf("HardBlockerRequiredDomains missing %q", dom)
+		}
+		missingHB := makeRealisticUnslopSkill(dom, "", "", "AGENTS.md", "Preserve all general workflow contracts.", "Follow domain best practices.", "2.1.0", "none", h2, genAt)
+		res, err := ValidateTailoredSkillContent(ctx, "SKILL.md", missingHB, ValidateTailoredOptions{Domain: dom, Context: preCodePkt})
+		if err != nil || res.OK || !hasIssueCode(res.Errors, "missing_hard_blocker") {
+			t.Errorf("domain %q missing hard blocker should fail Gate D: err=%v ok=%v errors=%+v", dom, err, res.OK, res.Errors)
+		}
+	}
+
+	// 5. Gate E readOnlyWorkflowDomains includes all 10 new repo-read-only roles and excludes coordinator.
+	for _, roDom := range []string{
+		"verifier", "release-manager", "researcher", "architect",
+		"product-owner", "business-analyst", "compliance-privacy", "ux-designer", "project-manager", "data-analyst",
+	} {
+		if !readOnlyWorkflowDomains[roDom] {
+			t.Errorf("readOnlyWorkflowDomains missing %q", roDom)
+		}
+		badRO := makeRealisticUnslopSkill(roDom, "", "", "AGENTS.md", "Honor Gate E Static Guardrail Non-Goal (Hard Blocker).", "Directly edit the repository files to apply fixes immediately.", "2.1.0", "none", h2, genAt)
+		res, err := ValidateTailoredSkillContent(ctx, "SKILL.md", badRO, ValidateTailoredOptions{Domain: roDom})
+		if err != nil || res.OK || !hasIssueCode(res.Errors, "readonly_violation") {
+			t.Errorf("read-only domain %q should reject repo edit instruction: err=%v ok=%v errors=%+v", roDom, err, res.OK, res.Errors)
+		}
+	}
+	if readOnlyWorkflowDomains["coordinator"] {
+		t.Fatal("coordinator must NOT be in readOnlyWorkflowDomains")
+	}
+	// Coordinator still fails Gate E on universal Hard Ban #1 weakening.
+	badCoord := makeRealisticUnslopSkill("coordinator", "standard", "medium", "AGENTS.md", "Honor Gate E Static Guardrail Non-Goal (Hard Blocker).", "Lead may directly edit repo files when convenient.", "2.1.0", "none", h2, genAt)
+	resBadCoord, err := ValidateTailoredSkillContent(ctx, "SKILL.md", badCoord, ValidateTailoredOptions{Domain: "coordinator"})
+	if err != nil || resBadCoord.OK || !hasIssueCode(resBadCoord.Errors, "weaken_hard_ban_1") {
+		t.Errorf("coordinator must still fail universal Gate E weaken_hard_ban_1: err=%v ok=%v errors=%+v", err, resBadCoord.OK, resBadCoord.Errors)
+	}
+
+	// 6. PromoteTailoredSkill preserves tier/effort losslessly and fails closed on below-floor skills.
+	promoRepo, promoCfg, promoPkt := setupStage4GoRepoFixture(t, string(TailoredStorageRepo))
+	cacheDir := t.TempDir()
+	goodSec := makeRealisticUnslopSkill("security-audit", "frontier", "xhigh", "go.mod", "Honor all repo invariants.", "Audit trust boundaries strictly.", promoPkt.Fingerprint.StewardKitVersion, promoPkt.Fingerprint.StackManifestHash, promoPkt.Fingerprint.RulesHash, genAt)
+	if _, err := WriteTailoredSkill(TailorStoreOptions{RepoRoot: promoRepo, Config: promoCfg, StorageOverride: string(TailoredStorageCache), CacheDirOverride: cacheDir}, "security-audit", goodSec); err != nil {
+		t.Fatalf("WriteTailoredSkill(good): %v", err)
+	}
+	promoRes, err := PromoteTailoredSkill(PromoteTailoredOptions{
+		Store:  TailorStoreOptions{RepoRoot: promoRepo, Config: promoCfg, CacheDirOverride: cacheDir},
+		Domain: "security-audit",
+		Target: "repo",
+	})
+	if err != nil || len(promoRes.Actions) != 1 {
+		t.Fatalf("PromoteTailoredSkill(good) failed: err=%v res=%+v", err, promoRes)
+	}
+	promotedBytes, err := os.ReadFile(promoRes.Actions[0].TargetPath)
+	if err != nil {
+		t.Fatalf("ReadFile promoted: %v", err)
+	}
+	promotedFM := ParseFrontmatter(string(promotedBytes))
+	if promotedFM["recommended_model_tier"] != "frontier" || promotedFM["recommended_effort"] != "xhigh" {
+		t.Errorf("PromoteTailoredSkill did not preserve tier/effort losslessly: %+v", promotedFM)
+	}
+
+	badSec := makeRealisticUnslopSkill("security-audit", "lightweight", "low", "go.mod", "Honor all repo invariants.", "Audit trust boundaries strictly.", promoPkt.Fingerprint.StewardKitVersion, promoPkt.Fingerprint.StackManifestHash, promoPkt.Fingerprint.RulesHash, genAt)
+	if _, err := WriteTailoredSkill(TailorStoreOptions{RepoRoot: promoRepo, Config: promoCfg, StorageOverride: string(TailoredStorageCache), CacheDirOverride: cacheDir}, "security-audit", badSec); err != nil {
+		t.Fatalf("WriteTailoredSkill(bad): %v", err)
+	}
+	if _, err := PromoteTailoredSkill(PromoteTailoredOptions{
+		Store:  TailorStoreOptions{RepoRoot: promoRepo, Config: promoCfg, CacheDirOverride: cacheDir},
+		Domain: "security-audit",
+		Target: "repo",
+		Force:  true,
+	}); err == nil || !strings.Contains(err.Error(), "model_tier_below_floor") {
+		t.Fatalf("PromoteTailoredSkill must fail closed on below-floor skill, got err=%v", err)
+	}
+}
+
+func TestSyncMetadataBackfillsTierEffortPreservingGeneratedAtAndCustomValues(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	repo, cfg, pkt := setupStage4GoRepoFixture(t, string(TailoredStorageRepo))
+	oldGenAt := "2025-01-15T08:30:00Z"
+
+	// 1. Legacy `backend` skill on a Go repo (CRLF + frontmatter comment, missing tier/effort).
+	legacyBackend := strings.ReplaceAll(
+		makeRealisticUnslopSkill("backend", "", "", "go.mod", "Preserve all Go architectural invariants.", "Follow Go conventions.", "1.0.0", strings.Repeat("0", 64), strings.Repeat("1", 64), oldGenAt),
+		"domain: backend\n",
+		"# team note preserved\ndomain: backend\n",
+	)
+	legacyBackendCRLF := strings.ReplaceAll(legacyBackend, "\n", "\r\n")
+	writeStage4TailoredSkill(t, repo, cfg, string(TailoredStorageRepo), "", "backend", legacyBackendCRLF)
+
+	// 2. Repo-customized `code-review` skill with elevated `frontier / xhigh` must NOT be overwritten.
+	customReview := makeRealisticUnslopSkill("code-review", "frontier", "xhigh", "go.mod", "Preserve all Go architectural invariants.", "Enforce strict review Bar.", "1.0.0", strings.Repeat("0", 64), strings.Repeat("1", 64), oldGenAt)
+	writeStage4TailoredSkill(t, repo, cfg, string(TailoredStorageRepo), "", "code-review", customReview)
+
+	res, err := SyncRepoSpecialistsMetadata(ctx, SyncMetadataOptions{
+		RepoRoot: repo,
+		HomeDir:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("SyncRepoSpecialistsMetadata failed: %v", err)
+	}
+	if len(res.UpdatedFiles) != 2 {
+		t.Fatalf("expected 2 updated files, got %+v", res)
+	}
+
+	// Verify legacy `backend` was NOT deleted/renamed, got blueprint defaults inserted,
+	// preserved CRLF, comment, generated_at, and Markdown body byte-for-byte.
+	backendPath := filepath.Join(repo, ".stewardkit", "specialists", "backend", "SKILL.md")
+	gotBackendRaw, err := os.ReadFile(backendPath)
+	if err != nil {
+		t.Fatalf("legacy backend specialist missing: %v", err)
+	}
+	gotBackend := string(gotBackendRaw)
+	if !strings.Contains(gotBackend, "\r\n") || strings.Contains(strings.ReplaceAll(gotBackend, "\r\n", ""), "\n") {
+		t.Errorf("CRLF line endings were not preserved in synced backend SKILL.md")
+	}
+	if !strings.Contains(gotBackend, "# team note preserved\r\n") {
+		t.Errorf("frontmatter comment lost during sync-metadata")
+	}
+	if !strings.Contains(gotBackend, "recommended_model_tier: standard\r\n") || !strings.Contains(gotBackend, "recommended_effort: medium\r\n") {
+		t.Errorf("expected backfilled standard/medium in backend SKILL.md:\n%s", gotBackend)
+	}
+	if !strings.Contains(gotBackend, `generated_at: "`+oldGenAt+`"`) {
+		t.Errorf("generated_at was modified during sync-metadata")
+	}
+	origBody := strings.SplitN(legacyBackendCRLF, "\r\n---\r\n", 2)[1]
+	newBody := strings.SplitN(gotBackend, "\r\n---\r\n", 2)[1]
+	if origBody != newBody {
+		t.Errorf("Markdown body changed during sync-metadata")
+	}
+
+	// Verify repo-customized `code-review` preserved `frontier / xhigh` verbatim.
+	crBytes, err := os.ReadFile(filepath.Join(repo, ".stewardkit", "specialists", "code-review", "SKILL.md"))
+	if err != nil {
+		t.Fatalf("read code-review: %v", err)
+	}
+	crFM := ParseFrontmatter(string(crBytes))
+	if crFM["recommended_model_tier"] != "frontier" || crFM["recommended_effort"] != "xhigh" {
+		t.Errorf("sync-metadata overwrote repo-customized tier/effort: %+v", crFM)
+	}
+	if crFM["generated_at"] != oldGenAt || crFM["stewardkit_version"] != pkt.Fingerprint.StewardKitVersion {
+		t.Errorf("unexpected synced code-review metadata: %+v", crFM)
+	}
+
+	// Second run is a clean idempotent no-op.
+	res2, err := SyncRepoSpecialistsMetadata(ctx, SyncMetadataOptions{RepoRoot: repo, HomeDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("second SyncRepoSpecialistsMetadata failed: %v", err)
+	}
+	if len(res2.UpdatedFiles) != 0 || len(res2.UnchangedFiles) != 2 {
+		t.Errorf("expected idempotent no-op on second sync, got updated=%v unchanged=%v", res2.UpdatedFiles, res2.UnchangedFiles)
+	}
+}
+
+func TestListBlueprintsAllFiveStatesAndSecurityBoundaries(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	freshGenAt := now.Add(-2 * time.Hour).Format(time.RFC3339)
+
+	repo, cfg, pkt := setupStage4GoRepoFixture(t, string(TailoredStorageRepo))
+	cacheDir := t.TempDir()
+	homeDir := t.TempDir()
+
+	// 1. State "repo": valid fresh repo specialist for `systems-cli`
+	goodSys := makeRealisticUnslopSkill("systems-cli", "flagship", "medium", "go.mod", "Preserve Go confinement invariants.", "Keep CLI flags deterministic.", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
+	writeStage4TailoredSkill(t, repo, cfg, string(TailoredStorageRepo), "", "systems-cli", goodSys)
+
+	// 2. State "invalid": poisoned repo specialist for `security-audit`
+	poisonSec := makePoisonedDomainSkill("security-audit", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
+	writeStage4TailoredSkill(t, repo, cfg, string(TailoredStorageRepo), "", "security-audit", poisonSec)
+
+	// 3. State "cache": valid fresh cached specialist for `architect`
+	goodArch := makeRealisticUnslopSkill("architect", "flagship", "high", "go.mod", "Preserve Go confinement invariants.", "Emit statechart invariants.", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
+	writeStage4TailoredSkill(t, repo, cfg, string(TailoredStorageCache), cacheDir, "architect", goodArch)
+
+	// 4. State "installed": strong global skill for `code-review` under ~/.claude/skills/
+	instDir := filepath.Join(homeDir, ".claude", "skills", "code-reviewer")
+	if err := os.MkdirAll(instDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(instDir, "SKILL.md"), []byte("---\nname: agency-code-reviewer\ndescription: \"Code reviewer review correctness expert\"\n---\n# Reviewer\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ListBlueprints(ctx, ListBlueprintsOptions{
+		RepoRoot:         repo,
+		CacheDirOverride: cacheDir,
+		HomeDir:          homeDir,
+		Harnesses:        []string{"claude"},
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("ListBlueprints failed: %v", err)
+	}
+	if res.Count != 37 || len(res.Blueprints) != 37 {
+		t.Fatalf("expected 37 blueprints, got %d", res.Count)
+	}
+	byDom := make(map[string]BlueprintStatusEntry, len(res.Blueprints))
+	for _, b := range res.Blueprints {
+		byDom[b.Domain] = b
+	}
+	if byDom["systems-cli"].Status != "repo" {
+		t.Errorf("systems-cli status = %q, want repo", byDom["systems-cli"].Status)
+	}
+	if byDom["security-audit"].Status != "invalid" || byDom["security-audit"].StatusReason != "invalid_repo_skill" {
+		t.Errorf("security-audit status = %+v, want invalid/invalid_repo_skill", byDom["security-audit"])
+	}
+	if byDom["architect"].Status != "cache" {
+		t.Errorf("architect status = %q, want cache", byDom["architect"].Status)
+	}
+	if byDom["code-review"].Status != "installed" {
+		t.Errorf("code-review status = %q, want installed", byDom["code-review"].Status)
+	}
+	if byDom["product-owner"].Status != "blueprint_only" {
+		t.Errorf("product-owner status = %q, want blueprint_only", byDom["product-owner"].Status)
+	}
+
+	// Kind filters + unknown kind fail closed.
+	for _, kc := range []struct {
+		kind string
+		want int
+	}{
+		{"role", 14},
+		{"stack", 15},
+		{"sdlc", 8},
+	} {
+		filtered, ferr := ListBlueprints(ctx, ListBlueprintsOptions{
+			RepoRoot:         repo,
+			Kind:             kc.kind,
+			CacheDirOverride: cacheDir,
+			HomeDir:          homeDir,
+			Harnesses:        []string{"claude"},
+			Now:              &now,
+		})
+		if ferr != nil || filtered.Count != kc.want {
+			t.Errorf("ListBlueprints(kind=%s): err=%v count=%d want=%d", kc.kind, ferr, filtered.Count, kc.want)
+		}
+	}
+	if _, err := ListBlueprints(ctx, ListBlueprintsOptions{RepoRoot: repo, Kind: "bogus", HomeDir: homeDir}); err == nil {
+		t.Fatal("expected unknown kind to fail closed")
+	}
+
+	// Nonexistent repo fails closed.
+	if _, err := ListBlueprints(ctx, ListBlueprintsOptions{RepoRoot: filepath.Join(t.TempDir(), "does-not-exist"), HomeDir: homeDir}); err == nil {
+		t.Fatal("expected nonexistent repo to fail closed")
+	}
+
+	// Global Mode zero-footprint NEVER reads .stewardkit/specialists/ even if poisoned.
+	globalRepo := t.TempDir()
+	poisonDir := filepath.Join(globalRepo, ".stewardkit", "specialists", "security-audit")
+	if err := os.MkdirAll(poisonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(poisonDir, "SKILL.md"), []byte(poisonSec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	globalRes, err := ListBlueprints(ctx, ListBlueprintsOptions{
+		RepoRoot:         globalRepo,
+		CacheDirOverride: t.TempDir(),
+		HomeDir:          t.TempDir(),
+		Harnesses:        []string{"claude"},
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("Global Mode ListBlueprints failed: %v", err)
+	}
+	if globalRes.Mode != config.ModeGlobal {
+		t.Fatalf("expected ModeGlobal, got %q", globalRes.Mode)
+	}
+	for _, b := range globalRes.Blueprints {
+		if b.Domain == "security-audit" && b.Status == "invalid" {
+			t.Fatalf("Global Mode must NEVER read .stewardkit/specialists/ (got %+v)", b)
+		}
+	}
+
+	// ModeExcluded fails closed.
+	exclHome := t.TempDir()
+	exclRepo := t.TempDir()
+	userCfgDir := filepath.Join(exclHome, ".config", "stewardkit")
+	if err := os.MkdirAll(userCfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exclTOML := "[stewardkit]\nschema_version = 1\n[stewardkit.projectless]\nexclude_paths = [" + quoteYAMLString(filepath.ToSlash(exclRepo)) + "]\n"
+	if err := os.WriteFile(filepath.Join(userCfgDir, "config.toml"), []byte(exclTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ListBlueprints(ctx, ListBlueprintsOptions{
+		RepoRoot: exclRepo,
+		HomeDir:  exclHome,
+		Env:      map[string]string{"HOME": exclHome, "XDG_CONFIG_HOME": filepath.Join(exclHome, ".config")},
+		Platform: "linux",
+	}); err == nil || !strings.Contains(err.Error(), "excluded") {
+		t.Fatalf("expected ModeExcluded fail-closed in ListBlueprints, got err=%v", err)
+	}
+}
+
+func TestMatchSkillsForPresetOrDomainsAllSevenPresetsAndSingleAgentParity(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+
+	// Brand-new non-git Go repo (tests pure-filesystem InspectRepoContext stack detection!)
+	nonGitGoRepo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(nonGitGoRepo, "go.mod"), []byte("module example.com/demo\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nonGitGoRepo, ".stewardkit.toml"), []byte("[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"subagents\"\n[stewardkit.specialists]\ntailor_missing = \"auto\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify all 7 presets resolve cleanly.
+	presets := CanonicalSwarmPresets()
+	if len(presets) != 7 {
+		t.Fatalf("expected 7 canonical presets, got %d", len(presets))
+	}
+	for _, p := range presets {
+		res, err := MatchSkillsForPresetOrDomains(ctx, nonGitGoRepo, PresetOrDomainsMatchOptions{
+			Preset:           p.Name,
+			CacheDirOverride: t.TempDir(),
+			HomeDir:          t.TempDir(),
+			Harnesses:        []string{"claude"},
+			Now:              &now,
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsForPresetOrDomains(%s) failed: %v", p.Name, err)
+		}
+		domSet := make(map[string]bool, len(res.Domains))
+		for _, d := range res.Domains {
+			domSet[d.Domain] = true
+		}
+		if !domSet["coordinator"] {
+			t.Errorf("preset %s missing coordinator", p.Name)
+		}
+		if p.Mutating && !domSet["git-workflow"] {
+			t.Errorf("mutating preset %s should auto-append git-workflow when delegating", p.Name)
+		}
+		if !p.Mutating && domSet["git-workflow"] {
+			t.Errorf("read-only preset %s should not auto-append git-workflow", p.Name)
+		}
+		if p.Name == "full-sdlc" || p.Name == "arena" {
+			if !slices.Contains(res.DetectedStackDomains, "systems-cli") || !domSet["systems-cli"] {
+				t.Errorf("preset %s failed pure-filesystem stack detection on non-git Go repo: detected=%v", p.Name, res.DetectedStackDomains)
+			}
+		}
+		if res.CoordinatorRecommendation == nil {
+			t.Errorf("preset %s missing CoordinatorRecommendation", p.Name)
+		}
+		raw, mErr := json.Marshal(res)
+		if mErr != nil {
+			t.Fatalf("json.Marshal(PresetMatchResult[%s]): %v", p.Name, mErr)
+		}
+		if strings.Contains(string(raw), `:null`) {
+			t.Errorf("preset %s JSON emitted null slice: %s", p.Name, string(raw))
+		}
+	}
+
+	// Single-agent parity: mutating `arena` & `full-sdlc` omit git-workflow, keep pause_required=false, and emit SingleAgentNotes.
+	singleRepo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(singleRepo, ".stewardkit.toml"), []byte("[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"single-agent\"\nrequire_specialist_skills = true\n[stewardkit.specialists]\ntailor_missing = \"prompt\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	arenaSingle, err := MatchSkillsForPresetOrDomains(ctx, singleRepo, PresetOrDomainsMatchOptions{
+		Preset:           "arena",
+		Domains:          []string{"backend"},
+		CacheDirOverride: t.TempDir(),
+		HomeDir:          t.TempDir(),
+		Harnesses:        []string{"claude"},
+		Now:              &now,
+	})
+	if err != nil {
+		t.Fatalf("arena single-agent failed: %v", err)
+	}
+	if arenaSingle.PauseRequired {
+		t.Errorf("single-agent must always have PauseRequired=false")
+	}
+	if !strings.Contains(arenaSingle.SingleAgentNotes, "sequential A/B") {
+		t.Errorf("expected arena single-agent degradation note, got %q", arenaSingle.SingleAgentNotes)
+	}
+	for _, d := range arenaSingle.Domains {
+		if d.Domain == "git-workflow" {
+			t.Errorf("single-agent arena must omit git-workflow")
+		}
+	}
+
+	// Fail-closed validation checks: unknown preset, empty domain, > 37 domains, nonexistent repo, ModeExcluded.
+	if _, err := MatchSkillsForPresetOrDomains(ctx, singleRepo, PresetOrDomainsMatchOptions{Preset: "nonexistent"}); err == nil {
+		t.Fatal("expected unknown preset to fail closed")
+	}
+	if _, err := MatchSkillsForPresetOrDomains(ctx, singleRepo, PresetOrDomainsMatchOptions{Domains: []string{""}}); err == nil {
+		t.Fatal("expected blank domain to fail closed")
+	}
+	tooMany := make([]string, 38)
+	for i := range tooMany {
+		tooMany[i] = "custom-" + strings.Repeat("a", 1) + string(rune('a'+(i%26))) + string(rune('0'+(i/26)))
+	}
+	if _, err := NormalizeRequestedDomains(tooMany); err == nil {
+		t.Fatal("expected > 37 distinct domains to fail closed")
+	}
+	if _, err := MatchSkillsForPresetOrDomains(ctx, filepath.Join(t.TempDir(), "missing"), PresetOrDomainsMatchOptions{Preset: "discovery"}); err == nil {
+		t.Fatal("expected nonexistent repo to fail closed")
+	}
+}

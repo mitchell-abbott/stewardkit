@@ -83,32 +83,36 @@ const (
 
 // TailoredSkillMeta captures the structured YAML frontmatter metadata of a tailored SKILL.md.
 type TailoredSkillMeta struct {
-	Name              string `json:"name"`
-	Description       string `json:"description"`
-	Tailored          bool   `json:"tailored"`
-	Domain            string `json:"domain"`
-	StewardKitVersion string `json:"stewardkit_version"`
-	StackManifestHash string `json:"stack_manifest_hash"`
-	RulesHash         string `json:"rules_hash"`
-	GeneratedAt       string `json:"generated_at"`
-	PromotedFrom      string `json:"promoted_from,omitempty"`
-	PromotedAt        string `json:"promoted_at,omitempty"`
+	Name                 string `json:"name"`
+	Description          string `json:"description"`
+	Tailored             bool   `json:"tailored"`
+	Domain               string `json:"domain"`
+	RecommendedModelTier string `json:"recommended_model_tier,omitempty"`
+	RecommendedEffort    string `json:"recommended_effort,omitempty"`
+	StewardKitVersion    string `json:"stewardkit_version"`
+	StackManifestHash    string `json:"stack_manifest_hash"`
+	RulesHash            string `json:"rules_hash"`
+	GeneratedAt          string `json:"generated_at"`
+	PromotedFrom         string `json:"promoted_from,omitempty"`
+	PromotedAt           string `json:"promoted_at,omitempty"`
 }
 
 // RedactedCopy returns a copy of TailoredSkillMeta with defense-in-depth secret
 // redaction applied to all string metadata fields.
 func (m TailoredSkillMeta) RedactedCopy() TailoredSkillMeta {
 	return TailoredSkillMeta{
-		Name:              prescreens.RedactSecretsInText(m.Name),
-		Description:       prescreens.RedactSecretsInText(m.Description),
-		Tailored:          m.Tailored,
-		Domain:            prescreens.RedactSecretsInText(m.Domain),
-		StewardKitVersion: prescreens.RedactSecretsInText(m.StewardKitVersion),
-		StackManifestHash: prescreens.RedactSecretsInText(m.StackManifestHash),
-		RulesHash:         prescreens.RedactSecretsInText(m.RulesHash),
-		GeneratedAt:       prescreens.RedactSecretsInText(m.GeneratedAt),
-		PromotedFrom:      prescreens.RedactSecretsInText(m.PromotedFrom),
-		PromotedAt:        prescreens.RedactSecretsInText(m.PromotedAt),
+		Name:                 prescreens.RedactSecretsInText(m.Name),
+		Description:          prescreens.RedactSecretsInText(m.Description),
+		Tailored:             m.Tailored,
+		Domain:               prescreens.RedactSecretsInText(m.Domain),
+		RecommendedModelTier: prescreens.RedactSecretsInText(m.RecommendedModelTier),
+		RecommendedEffort:    prescreens.RedactSecretsInText(m.RecommendedEffort),
+		StewardKitVersion:    prescreens.RedactSecretsInText(m.StewardKitVersion),
+		StackManifestHash:    prescreens.RedactSecretsInText(m.StackManifestHash),
+		RulesHash:            prescreens.RedactSecretsInText(m.RulesHash),
+		GeneratedAt:          prescreens.RedactSecretsInText(m.GeneratedAt),
+		PromotedFrom:         prescreens.RedactSecretsInText(m.PromotedFrom),
+		PromotedAt:           prescreens.RedactSecretsInText(m.PromotedAt),
 	}
 }
 
@@ -893,6 +897,8 @@ func evaluateTailoredContent(
 	desc := strings.TrimSpace(fm["description"])
 	tailoredRaw := strings.ToLower(strings.TrimSpace(fm["tailored"]))
 	domainRaw := strings.TrimSpace(fm["domain"])
+	modelTierRaw := fm["recommended_model_tier"]
+	effortRaw := fm["recommended_effort"]
 	ver := strings.TrimSpace(fm["stewardkit_version"])
 	stackHash := strings.TrimSpace(fm["stack_manifest_hash"])
 	rulesHash := strings.TrimSpace(fm["rules_hash"])
@@ -901,16 +907,18 @@ func evaluateTailoredContent(
 	promotedAt := strings.TrimSpace(fm["promoted_at"])
 
 	meta := TailoredSkillMeta{
-		Name:              name,
-		Description:       desc,
-		Tailored:          tailoredRaw == "true",
-		Domain:            domainRaw,
-		StewardKitVersion: ver,
-		StackManifestHash: stackHash,
-		RulesHash:         rulesHash,
-		GeneratedAt:       genRaw,
-		PromotedFrom:      promotedFrom,
-		PromotedAt:        promotedAt,
+		Name:                 name,
+		Description:          desc,
+		Tailored:             tailoredRaw == "true",
+		Domain:               domainRaw,
+		RecommendedModelTier: modelTierRaw,
+		RecommendedEffort:    effortRaw,
+		StewardKitVersion:    ver,
+		StackManifestHash:    stackHash,
+		RulesHash:            rulesHash,
+		GeneratedAt:          genRaw,
+		PromotedFrom:         promotedFrom,
+		PromotedAt:           promotedAt,
 	}
 
 	if name == "" {
@@ -926,6 +934,23 @@ func evaluateTailoredContent(
 	meta.Domain = slug
 	if expectedDomain != "" && slug != expectedDomain {
 		return finish(meta, FreshnessInvalid, fmt.Sprintf("frontmatter domain %q does not match expected domain %q", prescreens.RedactSecretsInText(slug), prescreens.RedactSecretsInText(expectedDomain)))
+	}
+	minTier, minEffort := DomainMinFloor(slug)
+	if modelTierRaw != "" {
+		if !config.IsValidModelTier(modelTierRaw) {
+			return finish(meta, FreshnessInvalid, fmt.Sprintf("invalid frontmatter 'recommended_model_tier' %q", prescreens.RedactSecretsInText(modelTierRaw)))
+		}
+		if !config.ModelTierMeetsFloor(modelTierRaw, minTier) {
+			return finish(meta, FreshnessInvalid, fmt.Sprintf("frontmatter 'recommended_model_tier' %q is below domain %q minimum floor %q", prescreens.RedactSecretsInText(modelTierRaw), prescreens.RedactSecretsInText(slug), prescreens.RedactSecretsInText(minTier)))
+		}
+	}
+	if effortRaw != "" {
+		if !config.IsValidEffortLevel(effortRaw) {
+			return finish(meta, FreshnessInvalid, fmt.Sprintf("invalid frontmatter 'recommended_effort' %q", prescreens.RedactSecretsInText(effortRaw)))
+		}
+		if !config.EffortMeetsFloor(effortRaw, minEffort) {
+			return finish(meta, FreshnessInvalid, fmt.Sprintf("frontmatter 'recommended_effort' %q is below domain %q minimum floor %q", prescreens.RedactSecretsInText(effortRaw), prescreens.RedactSecretsInText(slug), prescreens.RedactSecretsInText(minEffort)))
+		}
 	}
 	if ver == "" {
 		return finish(meta, FreshnessInvalid, "missing required frontmatter field 'stewardkit_version'")

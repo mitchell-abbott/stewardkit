@@ -7108,3 +7108,150 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 		}
 	})
 }
+
+func TestPreToolUseSubagentModelFloorGuard(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	mustJSON := func(t *testing.T, v any) []byte {
+		t.Helper()
+		b, err := prescreens.MarshalJSONNoEscape(v)
+		if err != nil {
+			t.Fatalf("MarshalJSONNoEscape: %v", err)
+		}
+		return b
+	}
+
+	strictTOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1)
+	repo, home, env := initTestGitRepo(t, strictTOML)
+	writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", "security-audit", "SKILL.md"),
+		"---\nname: stewardkit-tailored-security-audit\ndomain: security-audit\nrecommended_model_tier: frontier\nrecommended_effort: high\n---\n# Security Audit\n", 0o644)
+	writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", "code-review", "SKILL.md"),
+		"---\nname: stewardkit-tailored-code-review\ndomain: code-review\nrecommended_model_tier: flagship\nrecommended_effort: high\n---\n# Code Review\n", 0o644)
+
+	// Personal tier_map where:
+	// - haiku is lightweight-only
+	// - opus is shared across flagship + frontier (max tier = frontier)
+	// - code-review has an explicit domain override allowing "custom-review-lite" (which is also in lightweight)
+	writeTestFile(t, filepath.Join(repo, ".stewardkit.local.toml"), `[stewardkit.specialists]
+model_routing = "recommended"
+
+[stewardkit.specialists.tier_map.claude]
+lightweight = ["haiku", "custom-review-lite"]
+standard = "sonnet"
+flagship = "opus"
+frontier = ["fable", "opus"]
+
+[stewardkit.specialists.tier_map.claude.domains]
+code-review = "custom-review-lite"
+`, 0o644)
+
+	preOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: home, Env: env}
+	secPrompt := "Read .stewardkit/specialists/security-audit/SKILL.md and cite Loaded skill: stewardkit-tailored-security-audit (.stewardkit/specialists/security-audit/SKILL.md) [tailored]."
+	crPrompt := "Read .stewardkit/specialists/code-review/SKILL.md and cite Loaded skill: stewardkit-tailored-code-review (.stewardkit/specialists/code-review/SKILL.md) [tailored]."
+
+	// 1. Below-floor model (`haiku`, max tier lightweight < security-audit floor flagship) -> DENY model_below_floor.
+	decDeny, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+		ToolName:  "Agent",
+		ToolInput: map[string]any{"prompt": secPrompt, "model": "haiku"},
+	}), preOpts)
+	if err != nil || decDeny.Decision != GuardDecisionDeny || decDeny.Rule != "model_below_floor" {
+		t.Fatalf("below-floor haiku on security-audit = (%+v, %v), want deny/model_below_floor", decDeny, err)
+	}
+
+	// 2. Shared model (`opus` in both flagship & frontier -> max tier frontier >= flagship) -> ALLOW without false positive.
+	decShared, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+		ToolName:  "Agent",
+		ToolInput: map[string]any{"prompt": secPrompt, "model": "opus"},
+	}), preOpts)
+	if err != nil || decShared.Decision != GuardDecisionAllow {
+		t.Fatalf("shared opus on security-audit = (%+v, %v), want allow", decShared, err)
+	}
+
+	// 3. Explicit personal domains.<bound_domain> override -> ALLOW even though model is also in lightweight.
+	decOverride, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+		ToolName:  "Agent",
+		ToolInput: map[string]any{"prompt": crPrompt, "model": "custom-review-lite"},
+	}), preOpts)
+	if err != nil || decOverride.Decision != GuardDecisionAllow {
+		t.Fatalf("domain override on code-review = (%+v, %v), want allow", decOverride, err)
+	}
+
+	// 4. Omitted, "inherit", or unmapped model -> ALLOW with concise non-blocking additionalContext advisory.
+	for _, m := range []string{"", "inherit", "local-ollama-70b"} {
+		ti := map[string]any{"prompt": secPrompt}
+		if m != "" {
+			ti["model"] = m
+		}
+		decAdv, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: ti,
+		}), preOpts)
+		if err != nil || decAdv.Decision != GuardDecisionAllow || !strings.Contains(decAdv.AdditionalContext, "Model routing advisory (security-audit): recommended frontier / high") {
+			t.Fatalf("model=%q expected allow + advisory, got (%+v, %v)", m, decAdv, err)
+		}
+	}
+
+	// 5. Specialist Author bootstrap (before specialist-author/SKILL.md exists on disk) enforces floor (standard/high).
+	//    Spawning with lightweight `haiku` is denied with model_below_floor; spawning with `sonnet` is allowed!
+	authorPrompt := "Act as Specialist Author: run stewardkit skills tailor-brief --domain backend and write " +
+		filepath.Join(home, ".cache", "stewardkit", "tailored") + " — wait, use repo storage target"
+	_ = authorPrompt
+	repoStorageTOML := strictTOML + "\n[stewardkit.specialists]\ntailor_missing = \"auto\"\nstorage = \"repo\"\n"
+	writeTestFile(t, filepath.Join(repo, ".stewardkit.toml"), repoStorageTOML, 0o644)
+	validAuthorPrompt := "Act as Specialist Author: run stewardkit skills tailor-brief --domain backend --storage repo and validate .stewardkit/specialists/backend/SKILL.md with stewardkit skills validate."
+	decAuthorDeny, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+		ToolName:  "Agent",
+		ToolInput: map[string]any{"prompt": validAuthorPrompt, "model": "haiku"},
+	}), preOpts)
+	if err != nil || decAuthorDeny.Decision != GuardDecisionDeny || decAuthorDeny.Rule != "model_below_floor" {
+		t.Fatalf("specialist-author bootstrap with haiku = (%+v, %v), want deny/model_below_floor", decAuthorDeny, err)
+	}
+	decAuthorAllow, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+		ToolName:  "Agent",
+		ToolInput: map[string]any{"prompt": validAuthorPrompt, "model": "sonnet"},
+	}), preOpts)
+	if err != nil || decAuthorAllow.Decision != GuardDecisionAllow {
+		t.Fatalf("specialist-author bootstrap with sonnet = (%+v, %v), want allow", decAuthorAllow, err)
+	}
+
+	// 6. allow-once --action all overrides model_below_floor cleanly.
+	if _, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+		Action:  sweepreceipt.AllowActionAll,
+		Reason:  "owner approved haiku test",
+		HomeDir: home,
+		Env:     env,
+	}); err != nil {
+		t.Fatalf("GrantAllowOnce: %v", err)
+	}
+	decOnce, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+		ToolName:  "Agent",
+		ToolInput: map[string]any{"prompt": secPrompt, "model": "haiku"},
+	}), preOpts)
+	if err != nil || decOnce.Decision != GuardDecisionAllow || !decOnce.AllowOnceConsumed {
+		t.Fatalf("allow-once override = (%+v, %v), want allow with AllowOnceConsumed=true", decOnce, err)
+	}
+
+	// 7. Unbound research/Explore/Plan guidance references researcher / architect / subsystem skills.
+	decUnbound, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+		ToolName:  "Agent",
+		ToolInput: map[string]any{"subagent_type": "Explore", "prompt": "Explore the repo"},
+	}), preOpts)
+	if err != nil || decUnbound.Decision != GuardDecisionDeny || !strings.Contains(decUnbound.Reason, "researcher, architect") {
+		t.Fatalf("unbound Explore reason = (%+v, %v), want researcher, architect guidance", decUnbound, err)
+	}
+
+	// 8. model_routing = "inherit" disables below-floor blocking.
+	writeTestFile(t, filepath.Join(repo, ".stewardkit.local.toml"), `[stewardkit.specialists]
+model_routing = "inherit"
+
+[stewardkit.specialists.tier_map.claude]
+lightweight = "haiku"
+`, 0o644)
+	decInherit, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+		ToolName:  "Agent",
+		ToolInput: map[string]any{"prompt": secPrompt, "model": "haiku"},
+	}), preOpts)
+	if err != nil || decInherit.Decision != GuardDecisionAllow {
+		t.Fatalf("model_routing=inherit should allow haiku, got (%+v, %v)", decInherit, err)
+	}
+}

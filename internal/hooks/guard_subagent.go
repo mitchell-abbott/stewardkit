@@ -83,8 +83,164 @@ var (
 
 	subagentPromptKeys = []string{"prompt", "Prompt", "task", "Task", "message", "Message", "brief", "Brief"}
 	subagentTypeKeys   = []string{"subagent_type", "SubagentType", "type_name", "TypeName", "Role", "role", "name", "Name"}
+	subagentModelKeys  = []string{"model", "Model"}
 	swarmActionKeys    = []string{"action", "Action"}
+
+	stewardkitValueFlags = map[string]bool{
+		"-C":                               true,
+		"--action":                         true,
+		"--agent-id":                       true,
+		"--antigravity-file":               true,
+		"--bar":                            true,
+		"--base":                           true,
+		"--base-branch":                    true,
+		"--branch":                         true,
+		"--branch-status":                  true,
+		"--cache-dir":                      true,
+		"--category":                       true,
+		"--clock-format":                   true,
+		"--coordinator-model-routing":      true,
+		"--copilot-apply-to":               true,
+		"--default-branch":                 true,
+		"--delivery-mode":                  true,
+		"--disk-check-path":                true,
+		"--docs-findings":                  true,
+		"--docs-how-it-works":              true,
+		"--docs-intent":                    true,
+		"--docs-tests":                     true,
+		"--domain":                         true,
+		"--effort":                         true,
+		"--event":                          true,
+		"--exclude-path":                   true,
+		"--file":                           true,
+		"--findings":                       true,
+		"--format":                         true,
+		"--grep":                           true,
+		"--harness":                        true,
+		"--harnesses":                      true,
+		"--head":                           true,
+		"--home":                           true,
+		"--hooks":                          true,
+		"--id":                             true,
+		"--ignore-globs":                   true,
+		"--issue":                          true,
+		"--keep-recent":                    true,
+		"--kind":                           true,
+		"--kit-root":                       true,
+		"--limit":                          true,
+		"--loaded-skill":                   true,
+		"--location":                       true,
+		"--max-bytes":                      true,
+		"--merge-commit":                   true,
+		"--merge-strategy":                 true,
+		"--min-free-disk-gb":               true,
+		"--min-free-gb":                    true,
+		"--mode":                           true,
+		"--model":                          true,
+		"--model-routing":                  true,
+		"--model-tier":                     true,
+		"--nits-dir":                       true,
+		"--note":                           true,
+		"--orchestration-mode":             true,
+		"--out":                            true,
+		"--pass":                           true,
+		"--pin-version":                    true,
+		"--preset":                         true,
+		"--prev-sha":                       true,
+		"--profile":                        true,
+		"--push-policy":                    true,
+		"--reason":                         true,
+		"--recommended-specialist-catalog": true,
+		"--repo":                           true,
+		"--scope":                          true,
+		"--settings":                       true,
+		"--severity-tally":                 true,
+		"--state-mode":                     true,
+		"--status":                         true,
+		"--step":                           true,
+		"--storage":                        true,
+		"--summary":                        true,
+		"--tailor-missing":                 true,
+		"--task":                           true,
+		"--test-cmd":                       true,
+		"--test-roots":                     true,
+		"--test-timeout":                   true,
+		"--tests-doc":                      true,
+		"--tier":                           true,
+		"--timezone":                       true,
+		"--to":                             true,
+		"--triage":                         true,
+		"--ttl":                            true,
+	}
+
+	stewardkitMultiValueFlags = map[string]map[string]bool{
+		"init": {
+			"--harnesses":  true,
+			"--test-roots": true,
+		},
+		"install-global": {
+			"--harnesses": true,
+		},
+		"check-tests": {
+			"--test-roots":   true,
+			"--ignore-globs": true,
+		},
+	}
+
+	stewardkitDryRunSubcommands = map[string]bool{
+		"init":                 true,
+		"sync":                 true,
+		"uninstall-repo":       true,
+		"install-global":       true,
+		"scaffold-ci":          true,
+		"check-tests":          true,
+		"findings record":      true,
+		"findings drop":        true,
+		"findings complete":    true,
+		"findings archive":     true,
+		"nits add":             true,
+		"nits resolve":         true,
+		"nits archive":         true,
+		"skills promote":       true,
+		"skills sync-metadata": true,
+		"user-config backfill": true,
+		"user-config set-tier": true,
+	}
 )
+
+// GuardStewardkitValueFlagsForTest returns a copy of the non-bool CLI flag set
+// tracked by hooks guard for contract parity tests against Cobra.
+func GuardStewardkitValueFlagsForTest() map[string]bool {
+	out := make(map[string]bool, len(stewardkitValueFlags))
+	for k, v := range stewardkitValueFlags {
+		out[k] = v
+	}
+	return out
+}
+
+// GuardStewardkitMultiValueFlagsForTest returns a deep copy of the nargs="+"
+// multi-value CLI flag map tracked by hooks guard for contract parity tests.
+func GuardStewardkitMultiValueFlagsForTest() map[string]map[string]bool {
+	out := make(map[string]map[string]bool, len(stewardkitMultiValueFlags))
+	for sub, flags := range stewardkitMultiValueFlags {
+		inner := make(map[string]bool, len(flags))
+		for k, v := range flags {
+			inner[k] = v
+		}
+		out[sub] = inner
+	}
+	return out
+}
+
+// GuardStewardkitDryRunSubcommandsForTest returns a copy of the subcommand set
+// for which hooks guard honors `--dry-run` exemptions, locked against Cobra.
+func GuardStewardkitDryRunSubcommandsForTest() map[string]bool {
+	out := make(map[string]bool, len(stewardkitDryRunSubcommands))
+	for k, v := range stewardkitDryRunSubcommands {
+		out[k] = v
+	}
+	return out
+}
 
 func init() {
 	exts := make(map[string]bool, 128)
@@ -494,31 +650,352 @@ func indexFoldASCII(s, lowerNeedle string) int {
 	return -1
 }
 
-func resolveSkillDomainFromData(
+type boundSkillMeta struct {
+	domain string
+	tier   string
+	effort string
+}
+
+func resolveSkillMetaFromData(
 	data []byte,
 	repoRel, parentBase string,
 	cfg *config.Config,
 	caseInsensitive bool,
 	platform string,
-) string {
+) boundSkillMeta {
+	var meta boundSkillMeta
 	if fm := skills.ParseFrontmatter(string(data)); fm != nil {
 		if slug, err := skills.ValidateDomainSlug(strings.ToLower(strings.TrimSpace(fm["domain"]))); err == nil {
-			return slug
+			meta.domain = slug
+		}
+		if t := strings.ToLower(strings.TrimSpace(fm["recommended_model_tier"])); config.IsValidModelTier(t) {
+			meta.tier = t
+		}
+		if e := strings.ToLower(strings.TrimSpace(fm["recommended_effort"])); config.IsValidEffortLevel(e) {
+			meta.effort = e
 		}
 	}
-	if repoRel != "" {
+	if meta.domain == "" && repoRel != "" {
 		if extracted, ok := extractRepoSpecialistDomain(repoRel, cfg, caseInsensitive, platform); ok {
 			if slug, err := skills.ValidateDomainSlug(strings.ToLower(strings.TrimSpace(extracted))); err == nil {
-				return slug
+				meta.domain = slug
 			}
 		}
 	}
-	if parentBase != "" {
+	if meta.domain == "" && parentBase != "" {
 		if slug, err := skills.ValidateDomainSlug(strings.ToLower(strings.TrimSpace(parentBase))); err == nil {
-			return slug
+			meta.domain = slug
 		}
 	}
-	return ""
+	return meta
+}
+
+type subagentBoundResolution struct {
+	loadedDomains    []string
+	boundDomain      string
+	boundTier        string
+	boundEffort      string
+	skillCapExceeded bool
+}
+
+func resolveSubagentBoundInfo(
+	prompts, taskTexts []string,
+	resolvedRoot string,
+	cfg *config.Config,
+	opts GuardOptions,
+) subagentBoundResolution {
+	if len(prompts) == 0 {
+		return subagentBoundResolution{}
+	}
+	var rootHandle *os.Root
+	if resolvedRoot != "" {
+		if rh, err := fsutil.OpenVerifiedDirRoot(resolvedRoot); err == nil {
+			rootHandle = rh
+			defer rootHandle.Close()
+		}
+	}
+
+	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
+	metaCache := make(map[string]boundSkillMeta, 8)
+	domainMeta := make(map[string]boundSkillMeta, 4)
+	loadedChecks := 0
+	passiveChecks := 0
+	skillCapExceeded := false
+
+	resolveWithBudget := func(raw string, fromLoadedClause bool) (string, bool) {
+		if meta, cached := metaCache[raw]; cached {
+			return meta.domain, meta.domain != ""
+		}
+		if fromLoadedClause {
+			if loadedChecks >= maxSubagentSkillPathChecks {
+				skillCapExceeded = true
+				return "", false
+			}
+			loadedChecks++
+		} else {
+			if passiveChecks >= maxSubagentSkillPathChecks {
+				return "", false
+			}
+			passiveChecks++
+		}
+		data, repoRel, parentBase, ok := readRegularNonSymlinkSkill(
+			rootHandle, raw, resolvedRoot, opts, maxSubagentSkillFrontmatterReadBytes,
+		)
+		if !ok {
+			metaCache[raw] = boundSkillMeta{}
+			return "", false
+		}
+		meta := resolveSkillMetaFromData(data, repoRel, parentBase, cfg, caseInsensitive, opts.Platform)
+		metaCache[raw] = meta
+		if meta.domain != "" {
+			if prev, exists := domainMeta[meta.domain]; !exists || (prev.tier == "" && meta.tier != "") || (prev.effort == "" && meta.effort != "") {
+				domainMeta[meta.domain] = meta
+			}
+		}
+		return meta.domain, meta.domain != ""
+	}
+	resolveLoaded := func(raw string) (string, bool) {
+		return resolveWithBudget(raw, true)
+	}
+	resolvePassive := func(raw string) (string, bool) {
+		return resolveWithBudget(raw, false)
+	}
+
+	loadedSet := make(map[string]bool)
+	hasNonAuthorPrompt := false
+	hasAuthorPrompt := false
+	remainingBytes := maxSubagentPromptScanBytes
+	for _, prompt := range prompts {
+		if isValidSpecialistAuthorPrompt(prompt, resolvedRoot, cfg, opts) {
+			hasAuthorPrompt = true
+			// If a specialist-author SKILL.md already exists on disk and is referenced,
+			// inspect its frontmatter best-effort without failing bootstrap.
+			for _, cand := range extractSubagentSkillPaths(prompt) {
+				if dom, ok := resolvePassive(cand); ok && dom == "specialist-author" {
+					break
+				}
+			}
+			continue
+		}
+		if remainingBytes <= 0 {
+			break
+		}
+		text := prompt
+		if len(text) > remainingBytes {
+			text = text[:remainingBytes]
+		}
+		remainingBytes -= len(text)
+		hasNonAuthorPrompt = true
+
+		promptLoaded := make(map[string]bool)
+		if extractLoadedSkillDomainsFromText(text, resolveLoaded, promptLoaded) {
+			skillCapExceeded = true
+		}
+		if len(promptLoaded) > 0 {
+			for dom := range promptLoaded {
+				loadedSet[dom] = true
+			}
+		} else {
+			promptAll := make(map[string]bool, 2)
+			for _, cand := range extractSubagentSkillPaths(text) {
+				if dom, ok := resolvePassive(cand); ok {
+					promptAll[dom] = true
+					if len(promptAll) > 1 {
+						break
+					}
+				}
+			}
+			if len(promptAll) == 1 {
+				for dom := range promptAll {
+					loadedSet[dom] = true
+				}
+			}
+		}
+	}
+	if hasNonAuthorPrompt {
+		for _, taskText := range taskTexts {
+			if remainingBytes <= 0 {
+				break
+			}
+			text := taskText
+			if len(text) > remainingBytes {
+				text = text[:remainingBytes]
+			}
+			remainingBytes -= len(text)
+			if extractLoadedSkillDomainsFromText(text, resolveLoaded, loadedSet) {
+				skillCapExceeded = true
+			}
+		}
+	}
+
+	// Specialist Author bootstrap spawns map directly to boundDomain = "specialist-author"
+	// so their minimum floor (standard / high) is enforced even before specialist-author/SKILL.md exists.
+	if hasAuthorPrompt && !hasNonAuthorPrompt && len(loadedSet) == 0 {
+		m := domainMeta["specialist-author"]
+		return subagentBoundResolution{
+			loadedDomains:    []string{"specialist-author"},
+			boundDomain:      "specialist-author",
+			boundTier:        m.tier,
+			boundEffort:      m.effort,
+			skillCapExceeded: skillCapExceeded,
+		}
+	}
+
+	if len(loadedSet) > 0 {
+		loadedDomains := make([]string, 0, len(loadedSet))
+		for dom := range loadedSet {
+			loadedDomains = append(loadedDomains, dom)
+		}
+		slices.Sort(loadedDomains)
+		if len(loadedDomains) == 1 {
+			m := domainMeta[loadedDomains[0]]
+			return subagentBoundResolution{
+				loadedDomains:    loadedDomains,
+				boundDomain:      loadedDomains[0],
+				boundTier:        m.tier,
+				boundEffort:      m.effort,
+				skillCapExceeded: skillCapExceeded,
+			}
+		}
+		return subagentBoundResolution{
+			loadedDomains:    loadedDomains,
+			skillCapExceeded: skillCapExceeded,
+		}
+	}
+	return subagentBoundResolution{skillCapExceeded: skillCapExceeded}
+}
+
+func resolveSubagentBoundDomains(
+	prompts, taskTexts []string,
+	resolvedRoot string,
+	cfg *config.Config,
+	opts GuardOptions,
+) (loadedDomains []string, boundDomain string, skillCapExceeded bool) {
+	res := resolveSubagentBoundInfo(prompts, taskTexts, resolvedRoot, cfg, opts)
+	return res.loadedDomains, res.boundDomain, res.skillCapExceeded
+}
+
+func modelListContains(models []string, target string) bool {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return false
+	}
+	for _, m := range models {
+		if strings.EqualFold(strings.TrimSpace(m), trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveTierMapModelMaxTier looks up reqModel across all configured harnesses
+// in tierMap:
+//   - domainOverride = true if reqModel matches any harness's domains.<boundDomain>
+//   - inAnyTierMap = true if reqModel appears in any tier or domain entry in tierMap
+//   - maxTier = the highest canonical tier in which reqModel appears across tierMap
+//     (preventing false positives for models shared across adjacent tiers).
+func resolveTierMapModelMaxTier(
+	reqModel, boundDomain string,
+	tierMap map[string]config.HarnessTierMap,
+) (domainOverride, inAnyTierMap bool, maxTier string) {
+	if len(tierMap) == 0 || strings.TrimSpace(reqModel) == "" {
+		return false, false, ""
+	}
+	maxRank := 0
+	for _, hm := range tierMap {
+		if boundDomain != "" && len(hm.Domains) > 0 {
+			if modelListContains(hm.Domains[boundDomain], reqModel) {
+				domainOverride = true
+				inAnyTierMap = true
+			}
+		}
+		for _, domModels := range hm.Domains {
+			if modelListContains(domModels, reqModel) {
+				inAnyTierMap = true
+			}
+		}
+		for _, tier := range config.ValidModelTiers {
+			if modelListContains(hm.TierModels(tier), reqModel) {
+				inAnyTierMap = true
+				if rank := config.ModelTierRank(tier); rank > maxRank {
+					maxRank = rank
+					maxTier = tier
+				}
+			}
+		}
+	}
+	return domainOverride, inAnyTierMap, maxTier
+}
+
+func evaluateSubagentModelFloor(
+	input GuardInput,
+	bound subagentBoundResolution,
+	cfg *config.Config,
+) (reqAllow *requiredAllowOnce, advisoryContext string) {
+	if cfg == nil || bound.boundDomain == "" {
+		return nil, ""
+	}
+	modelRouting := strings.TrimSpace(cfg.Specialists.ModelRouting)
+	if modelRouting != "" && !strings.EqualFold(modelRouting, config.DefaultSpecialistsModelRouting) {
+		return nil, ""
+	}
+
+	minTier, minEffort := skills.DomainMinFloor(bound.boundDomain)
+	recTier, recEffort := skills.DefaultModelRecommendation(bound.boundDomain)
+	if config.ModelTierMeetsFloor(bound.boundTier, minTier) {
+		recTier = bound.boundTier
+	}
+	if config.EffortMeetsFloor(bound.boundEffort, minEffort) {
+		recEffort = bound.boundEffort
+	}
+
+	advisory := fmt.Sprintf(
+		"Model routing advisory (%s): recommended %s / %s (minimum floor: %s / %s).",
+		prescreens.RedactSecretsInText(bound.boundDomain),
+		recTier,
+		recEffort,
+		minTier,
+		minEffort,
+	)
+
+	modelVals := extractAllStringFields(input.ToolInput, subagentModelKeys)
+	if len(modelVals) == 0 {
+		return nil, advisory
+	}
+	reqModel := strings.TrimSpace(modelVals[0])
+	if reqModel == "" || strings.EqualFold(reqModel, "inherit") {
+		return nil, advisory
+	}
+
+	domainOverride, inAnyTierMap, maxTier := resolveTierMapModelMaxTier(reqModel, bound.boundDomain, cfg.Specialists.TierMap)
+	if domainOverride {
+		return nil, ""
+	}
+	if !inAnyTierMap || maxTier == "" {
+		return nil, advisory
+	}
+	if !config.ModelTierMeetsFloor(maxTier, minTier) {
+		safeModel := prescreens.RedactSecretsInText(reqModel)
+		safeMaxTier := prescreens.RedactSecretsInText(maxTier)
+		safeMinTier := prescreens.RedactSecretsInText(minTier)
+		safeDom := prescreens.RedactSecretsInText(bound.boundDomain)
+		return &requiredAllowOnce{
+			action: sweepreceipt.AllowActionAll,
+			rule:   "model_below_floor",
+			reason: fmt.Sprintf(
+				"subagent spawn blocked: model %q resolves to max tier %q in specialists.tier_map, below minimum floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s model, add a personal tier_map.<harness>.domains.%s override, or grant a single-use exception via 'stewardkit hooks allow-once --action all --reason \"...\"'",
+				safeModel,
+				safeMaxTier,
+				safeMinTier,
+				safeDom,
+				recTier,
+				recEffort,
+				safeMinTier,
+				safeDom,
+			),
+		}, ""
+	}
+	return nil, ""
 }
 
 func loadedSkillClauseEnd(after string) int {
@@ -611,134 +1088,6 @@ func extractLoadedSkillDomainsFromText(text string, resolveOne func(string) (str
 		}
 	}
 	return capExceeded
-}
-
-func resolveSubagentBoundDomains(
-	prompts, taskTexts []string,
-	resolvedRoot string,
-	cfg *config.Config,
-	opts GuardOptions,
-) (loadedDomains []string, boundDomain string, skillCapExceeded bool) {
-	if len(prompts) == 0 {
-		return nil, "", false
-	}
-	var rootHandle *os.Root
-	if resolvedRoot != "" {
-		if rh, err := fsutil.OpenVerifiedDirRoot(resolvedRoot); err == nil {
-			rootHandle = rh
-			defer rootHandle.Close()
-		}
-	}
-
-	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
-	domainCache := make(map[string]string, 8)
-	loadedChecks := 0
-	passiveChecks := 0
-
-	resolveWithBudget := func(raw string, fromLoadedClause bool) (string, bool) {
-		if dom, cached := domainCache[raw]; cached {
-			return dom, dom != ""
-		}
-		if fromLoadedClause {
-			if loadedChecks >= maxSubagentSkillPathChecks {
-				skillCapExceeded = true
-				return "", false
-			}
-			loadedChecks++
-		} else {
-			if passiveChecks >= maxSubagentSkillPathChecks {
-				return "", false
-			}
-			passiveChecks++
-		}
-		data, repoRel, parentBase, ok := readRegularNonSymlinkSkill(
-			rootHandle, raw, resolvedRoot, opts, maxSubagentSkillFrontmatterReadBytes,
-		)
-		if !ok {
-			domainCache[raw] = ""
-			return "", false
-		}
-		dom := resolveSkillDomainFromData(data, repoRel, parentBase, cfg, caseInsensitive, opts.Platform)
-		domainCache[raw] = dom
-		return dom, dom != ""
-	}
-	resolveLoaded := func(raw string) (string, bool) {
-		return resolveWithBudget(raw, true)
-	}
-	resolvePassive := func(raw string) (string, bool) {
-		return resolveWithBudget(raw, false)
-	}
-
-	loadedSet := make(map[string]bool)
-	hasNonAuthorPrompt := false
-	remainingBytes := maxSubagentPromptScanBytes
-	for _, prompt := range prompts {
-		if isValidSpecialistAuthorPrompt(prompt, resolvedRoot, cfg, opts) {
-			continue
-		}
-		if remainingBytes <= 0 {
-			break
-		}
-		text := prompt
-		if len(text) > remainingBytes {
-			text = text[:remainingBytes]
-		}
-		remainingBytes -= len(text)
-		hasNonAuthorPrompt = true
-
-		promptLoaded := make(map[string]bool)
-		if extractLoadedSkillDomainsFromText(text, resolveLoaded, promptLoaded) {
-			skillCapExceeded = true
-		}
-		if len(promptLoaded) > 0 {
-			for dom := range promptLoaded {
-				loadedSet[dom] = true
-			}
-		} else {
-			promptAll := make(map[string]bool, 2)
-			for _, cand := range extractSubagentSkillPaths(text) {
-				if dom, ok := resolvePassive(cand); ok {
-					promptAll[dom] = true
-					if len(promptAll) > 1 {
-						break
-					}
-				}
-			}
-			if len(promptAll) == 1 {
-				for dom := range promptAll {
-					loadedSet[dom] = true
-				}
-			}
-		}
-	}
-	if hasNonAuthorPrompt {
-		for _, taskText := range taskTexts {
-			if remainingBytes <= 0 {
-				break
-			}
-			text := taskText
-			if len(text) > remainingBytes {
-				text = text[:remainingBytes]
-			}
-			remainingBytes -= len(text)
-			if extractLoadedSkillDomainsFromText(text, resolveLoaded, loadedSet) {
-				skillCapExceeded = true
-			}
-		}
-	}
-
-	if len(loadedSet) > 0 {
-		loadedDomains = make([]string, 0, len(loadedSet))
-		for dom := range loadedSet {
-			loadedDomains = append(loadedDomains, dom)
-		}
-		slices.Sort(loadedDomains)
-		if len(loadedDomains) == 1 {
-			return loadedDomains, loadedDomains[0], skillCapExceeded
-		}
-		return loadedDomains, "", skillCapExceeded
-	}
-	return nil, "", skillCapExceeded
 }
 
 func splitSubagentCommandSegments(text string) []string {
@@ -1460,7 +1809,7 @@ func formatUnboundSubagentReason(subagentType string, hasSkillRef, hasExistingSk
 	}
 
 	return fmt.Sprintf(
-		"unbound %s missing %s: ALL delegated subagents — including built-in read-only research/Explore/Plan subagents — must bind a matched specialist SKILL.md and require 'Loaded skill: <name> (<path>)'. %s",
+		"unbound %s missing %s: ALL delegated subagents — including built-in read-only research/Explore/Plan subagents (bind researcher, architect, or the matching subsystem stack skill) — must bind a matched specialist SKILL.md and require 'Loaded skill: <name> (<path>)'. %s",
 		subject,
 		strings.Join(missing, " and "),
 		guidance,
@@ -2186,7 +2535,10 @@ func checkPreToolUseSubagentSpawn(
 		}
 	}
 
-	var required []requiredAllowOnce
+	var (
+		required        []requiredAllowOnce
+		advisoryContext string
+	)
 
 	if enforced {
 		allValid := len(prompts) > 0
@@ -2212,17 +2564,17 @@ func checkPreToolUseSubagentSpawn(
 				reason: formatUnboundSubagentReason(subagentType, failHasSkillRef, failHasExisting, failHasCitation, repoDomains),
 			})
 		} else {
-			loadedDomains, boundDomain, skillCapExceeded := resolveSubagentBoundDomains(prompts, taskTexts, resolvedRoot, cfg, opts)
-			if len(loadedDomains) >= 2 {
+			bound := resolveSubagentBoundInfo(prompts, taskTexts, resolvedRoot, cfg, opts)
+			if len(bound.loadedDomains) >= 2 {
 				required = append(required, requiredAllowOnce{
 					action: sweepreceipt.AllowActionAll,
 					rule:   "subagent_domain_mismatch",
 					reason: fmt.Sprintf(
 						"subagent domain bundling blocked: prompt binds multiple specialist domains (%s) on 'Loaded skill:' lines; bind exactly one specialist domain per subagent spawn and delegate other domains separately",
-						strings.Join(prescreens.RedactStringSlice(loadedDomains), ", "),
+						strings.Join(prescreens.RedactStringSlice(bound.loadedDomains), ", "),
 					),
 				})
-			} else if skillCapExceeded {
+			} else if bound.skillCapExceeded {
 				required = append(required, requiredAllowOnce{
 					action: sweepreceipt.AllowActionAll,
 					rule:   "subagent_domain_mismatch",
@@ -2231,18 +2583,25 @@ func checkPreToolUseSubagentSpawn(
 						maxSubagentSkillPathChecks,
 					),
 				})
-			} else if boundDomain == "git-workflow" {
-				scanTexts := append(slices.Clone(prompts), taskTexts...)
-				if mutatingCmds := findSubagentMutatingStewardkitCommands(scanTexts); len(mutatingCmds) > 0 {
-					required = append(required, requiredAllowOnce{
-						action: sweepreceipt.AllowActionAll,
-						rule:   "subagent_domain_mismatch",
-						reason: fmt.Sprintf(
-							"subagent domain mismatch blocked: specialist domain %q cannot run content-mutating stewardkit command(s) (%s); delegate repository content, doc, or ledger mutations to the matched domain specialist (e.g. documentation or backend) before delegating git/PR lifecycle work to git-workflow",
-							prescreens.RedactSecretsInText(boundDomain),
-							strings.Join(prescreens.RedactStringSlice(mutatingCmds), ", "),
-						),
-					})
+			} else {
+				if bound.boundDomain == "git-workflow" {
+					scanTexts := append(slices.Clone(prompts), taskTexts...)
+					if mutatingCmds := findSubagentMutatingStewardkitCommands(scanTexts); len(mutatingCmds) > 0 {
+						required = append(required, requiredAllowOnce{
+							action: sweepreceipt.AllowActionAll,
+							rule:   "subagent_domain_mismatch",
+							reason: fmt.Sprintf(
+								"subagent domain mismatch blocked: specialist domain %q cannot run content-mutating stewardkit command(s) (%s); delegate repository content, doc, or ledger mutations to the matched domain specialist (e.g. documentation or backend) before delegating git/PR lifecycle work to git-workflow",
+								prescreens.RedactSecretsInText(bound.boundDomain),
+								strings.Join(prescreens.RedactStringSlice(mutatingCmds), ", "),
+							),
+						})
+					}
+				}
+				if floorAllow, floorAdvisory := evaluateSubagentModelFloor(input, bound, cfg); floorAllow != nil {
+					required = append(required, *floorAllow)
+				} else if floorAdvisory != "" {
+					advisoryContext = floorAdvisory
 				}
 			}
 		}
@@ -2262,6 +2621,9 @@ func checkPreToolUseSubagentSpawn(
 		}
 	}
 
+	if len(required) == 0 && advisoryContext != "" {
+		return allowGuardDecision(cfg.Mode, event, "", advisoryContext, false), nil
+	}
 	return resolveRequiredAllowOnce(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, required, "grant")
 }
 

@@ -3,6 +3,8 @@ package hooks
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
@@ -10,6 +12,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
@@ -90,8 +93,89 @@ func formatCompactReminderMarkdown(res *CompactReminderResult) string {
 	b.WriteString("1. **Lead never edits or mutates git when subagents are active** (`subagents`, or `auto` with subagents): delegate repo edits and git/PR commands to matched specialists.\n")
 	b.WriteString("2. **No un-swept post-sweep pushes:** NEVER push any post-sweep code or test edit without a fresh re-sweep (`stewardkit sweep-prep` + clean review passes + `stewardkit sweep-stamp`).\n")
 	b.WriteString("3. **Mandatory independent triage & fix verification:** ALWAYS run independent triage (distinct triager agent/hat; skipped in `light`) and Round 2+ pre-commit fix-verification triage.\n")
-	b.WriteString("4. **Post-compaction re-read:** Re-read `steward-orchestrate` and `steward-sweep` before continuing work or starting a new branch.\n")
+	b.WriteString("4. **Post-compaction re-read:** Re-read `steward-orchestrate`, `steward-sweep`, and the repo's `coordinator` `SKILL.md` (re-citing `Loaded skill: ...`) before continuing work or starting a new branch.\n")
 	b.WriteString("5. **Mandatory specialist binding on ALL delegated subagents:** Every delegated subagent — including built-in read-only `research`/`Explore`/`Plan` subagents — MUST bind a matched specialist `SKILL.md` (via `stewardkit skills match` pre-diff) and cite `Loaded skill: <name> (<path>) [tailored]`.\n\n")
+
+	if res.ModelRouting != "" || res.CoordinatorModelRouting != "" || res.CoordinatorRecommendation != nil || len(res.TierMap) > 0 {
+		b.WriteString("### Model Routing & Coordinator State\n")
+		safeMR := skills.SanitizeTerminalText(res.ModelRouting)
+		if safeMR == "" {
+			safeMR = config.DefaultSpecialistsModelRouting
+		}
+		safeCMR := skills.SanitizeTerminalText(res.CoordinatorModelRouting)
+		if safeCMR == "" {
+			safeCMR = config.DefaultSpecialistsCoordinatorModelRouting
+		}
+		fmt.Fprintf(&b, "- **Routing Policy:** model_routing=%s | coordinator_model_routing=%s\n", mdutil.FormatInlineCode(safeMR), mdutil.FormatInlineCode(safeCMR))
+		if res.CoordinatorSkillPath != "" {
+			safePath := skills.SanitizeTerminalText(prescreens.RedactSecretsInText(res.CoordinatorSkillPath))
+			citeHint := fmt.Sprintf("Loaded skill: coordinator (%s)", safePath)
+			if res.CoordinatorRecommendation != nil && res.CoordinatorRecommendation.Binding != nil {
+				bind := res.CoordinatorRecommendation.Binding
+				if bind.TailoredSkill != nil {
+					safeName := skills.SanitizeTerminalText(prescreens.RedactSecretsInText(bind.TailoredSkill.Name))
+					citeHint = fmt.Sprintf("Loaded skill: %s (%s) [tailored]", safeName, safePath)
+				} else if len(bind.Matches) > 0 {
+					safeName := skills.SanitizeTerminalText(prescreens.RedactSecretsInText(bind.Matches[0].Name))
+					citeHint = fmt.Sprintf("Loaded skill: %s (%s)", safeName, safePath)
+				}
+			}
+			fmt.Fprintf(&b, "- **Coordinator Skill:** %s — re-cite %s\n", mdutil.FormatInlineCode(safePath), mdutil.FormatInlineCode(citeHint))
+		}
+		if res.CoordinatorRecommendation != nil {
+			rec := res.CoordinatorRecommendation.RedactedCopy()
+			fmt.Fprintf(
+				&b,
+				"- **Coordinator Recommendation:** phase=%s | tier=%s | effort=%s | reason=%s\n",
+				mdutil.FormatInlineCode(skills.SanitizeTerminalText(rec.Phase)),
+				mdutil.FormatInlineCode(skills.SanitizeTerminalText(rec.Tier)),
+				mdutil.FormatInlineCode(skills.SanitizeTerminalText(rec.Effort)),
+				skills.SanitizeTerminalText(rec.Reason),
+			)
+		}
+		if len(res.TierMap) > 0 {
+			for _, h := range harnesses.CanonicalIDs() {
+				hm, ok := res.TierMap[h]
+				if !ok || hm.IsEmpty() {
+					continue
+				}
+				var segs []string
+				for _, t := range config.ValidModelTiers {
+					models := hm.TierModels(t)
+					if len(models) == 0 {
+						continue
+					}
+					mParts := make([]string, len(models))
+					for i, m := range models {
+						mParts[i] = mdutil.FormatInlineCode(skills.SanitizeTerminalText(prescreens.RedactSecretsInText(m)))
+					}
+					segs = append(segs, fmt.Sprintf("%s=%s", t, strings.Join(mParts, "->")))
+				}
+				if len(hm.Domains) > 0 {
+					domKeys := make([]string, 0, len(hm.Domains))
+					for k := range hm.Domains {
+						domKeys = append(domKeys, k)
+					}
+					sort.Strings(domKeys)
+					for _, dk := range domKeys {
+						models := hm.Domains[dk]
+						if len(models) == 0 {
+							continue
+						}
+						mParts := make([]string, len(models))
+						for i, m := range models {
+							mParts[i] = mdutil.FormatInlineCode(skills.SanitizeTerminalText(prescreens.RedactSecretsInText(m)))
+						}
+						segs = append(segs, fmt.Sprintf("domain:%s=%s", skills.SanitizeTerminalText(prescreens.RedactSecretsInText(dk)), strings.Join(mParts, "->")))
+					}
+				}
+				if len(segs) > 0 {
+					fmt.Fprintf(&b, "- **Tier Map (%s):** %s\n", mdutil.FormatInlineCode(h), strings.Join(segs, "; "))
+				}
+			}
+		}
+		b.WriteString("- **Zero-Memory Delegation:** Always read worker `Model Tier`, `Effort`, and `SKILL.md` paths from the latest `sweep-prep` or `skills match` output rather than memory.\n\n")
+	}
 
 	if len(res.RequiredReads) > 0 {
 		b.WriteString("### Mandatory Re-Reads\n")
@@ -166,6 +250,11 @@ func BuildCompactReminder(
 		event = GuardEventPreCompact
 	}
 
+	filterHarnesses, herr := skills.ResolveHarnessFilter(opts.Harnesses, len(opts.Harnesses) > 0, opts.Env)
+	if herr != nil {
+		return nil, wrapHooksError(herr, "invalid harness filter: %s", prescreens.RedactSecretsInText(herr.Error()))
+	}
+
 	effectiveRepoRoot := repoRoot
 	if opts.Config == nil && strings.TrimSpace(repoRoot) != "" {
 		if found, ferr := config.FindRepoRoot(repoRoot); ferr == nil && found != "" {
@@ -238,6 +327,7 @@ func BuildCompactReminder(
 	}
 
 	receiptStatus := ReceiptStatusMissing
+	securitySensitive := cfg.Bar.EffectiveSecurityAuditMode() == "always"
 	if preGit := buildCompactPreResolvedGit(ctx, storeRepo, gitTop, fullSHA, opts.BaseRef, cfg); preGit != nil {
 		if vRes, verr := sweepreceipt.VerifyReceipt(ctx, storeRepo, sweepreceipt.VerifyOptions{
 			BaseRef:        preGit.BaseRef,
@@ -247,6 +337,9 @@ func BuildCompactReminder(
 			Platform:       opts.Platform,
 			PreResolvedGit: preGit,
 		}); verr == nil && vRes != nil {
+			if slices.Contains(vRes.RequiredReviewPasses, sweepreceipt.PassSecurityAudit) {
+				securitySensitive = true
+			}
 			switch {
 			case vRes.ZeroChangeExit:
 				receiptStatus = ReceiptStatusZeroChange
@@ -280,20 +373,54 @@ func BuildCompactReminder(
 
 	requiredReads := resolveRequiredSkillReads(resolvedRepo)
 
+	modelRouting := cfg.Specialists.ModelRouting
+	if strings.TrimSpace(modelRouting) == "" {
+		modelRouting = config.DefaultSpecialistsModelRouting
+	}
+	coordRouting := cfg.Specialists.CoordinatorModelRouting
+	if strings.TrimSpace(coordRouting) == "" {
+		coordRouting = config.DefaultSpecialistsCoordinatorModelRouting
+	}
+	filteredTierMap := skills.FilterTierMapForHarnesses(cfg.Specialists.TierMap, filterHarnesses)
+
+	coordBinding := skills.ResolveCoordinatorBindingReadOnly(ctx, resolvedRepo, cfg, resolveOpts, filterHarnesses)
+	coordSkillPath := ""
+	if coordBinding != nil {
+		if coordBinding.TailoredSkill != nil {
+			coordSkillPath = coordBinding.TailoredSkill.Path
+		} else if len(coordBinding.Matches) > 0 {
+			coordSkillPath = coordBinding.Matches[0].Skill.Path
+		}
+		if coordSkillPath != "" && !slices.Contains(requiredReads, coordSkillPath) {
+			requiredReads = append(requiredReads, coordSkillPath)
+		}
+	}
+	coordRec := skills.ComputeCoordinatorRecommendation(coordBinding, skills.CoordinatorEscalationSignals{
+		FreezeActive:          freezeActive,
+		OpenFindings:          openFindingsCount,
+		SecurityAuditRequired: securitySensitive,
+		StrictProfile:         strings.EqualFold(strings.TrimSpace(cfg.Profile), "strict"),
+	}, filteredTierMap, filterHarnesses)
+
 	res := &CompactReminderResult{
-		OK:                true,
-		Mode:              cfg.Mode,
-		Event:             event,
-		Profile:           cfg.Profile,
-		OrchestrationMode: cfg.OrchestrationMode,
-		PushPolicy:        cfg.Git.PushPolicy,
-		DeliveryMode:      cfg.Git.DeliveryMode,
-		Branch:            branch,
-		HeadSHA:           headSHA,
-		FreezeActive:      freezeActive,
-		ReceiptStatus:     receiptStatus,
-		OpenFindingsCount: openFindingsCount,
-		RequiredReads:     requiredReads,
+		OK:                        true,
+		Mode:                      cfg.Mode,
+		Event:                     event,
+		Profile:                   cfg.Profile,
+		OrchestrationMode:         cfg.OrchestrationMode,
+		PushPolicy:                cfg.Git.PushPolicy,
+		DeliveryMode:              cfg.Git.DeliveryMode,
+		ModelRouting:              modelRouting,
+		CoordinatorModelRouting:   coordRouting,
+		CoordinatorSkillPath:      coordSkillPath,
+		CoordinatorRecommendation: &coordRec,
+		TierMap:                   filteredTierMap,
+		Branch:                    branch,
+		HeadSHA:                   headSHA,
+		FreezeActive:              freezeActive,
+		ReceiptStatus:             receiptStatus,
+		OpenFindingsCount:         openFindingsCount,
+		RequiredReads:             requiredReads,
 	}
 	md := formatCompactReminderMarkdown(res)
 	res.ReminderMarkdown = md

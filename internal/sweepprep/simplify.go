@@ -120,22 +120,25 @@ func routeSimplifySpecialists(
 	cacheDirOverride string,
 	now *time.Time,
 	cache *skills.RoutingCache,
+	filterHarnesses []string,
 ) (*skills.DiffSkillRouting, error) {
 	if inventory == nil {
 		return nil, nil
 	}
 	includeTriage := cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light"
 	routing, err := skills.MatchSimplifySkills(prescreens.RedactStringSlice(paths), inventory, skills.MatchFromPathsOptions{
-		IncludeTriage:    includeTriage,
-		Limit:            3,
-		BaseRef:          baseRef,
-		RepoRoot:         root,
-		Config:           cfg,
-		ContextPacket:    liveCtx,
-		CacheDirOverride: cacheDirOverride,
-		Now:              now,
-		HomeDir:          skillsHome,
-		Cache:            cache,
+		IncludeTriage:      includeTriage,
+		IncludeCoordinator: cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
+		Harnesses:          filterHarnesses,
+		Limit:              3,
+		BaseRef:            baseRef,
+		RepoRoot:           root,
+		Config:             cfg,
+		ContextPacket:      liveCtx,
+		CacheDirOverride:   cacheDirOverride,
+		Now:                now,
+		HomeDir:            skillsHome,
+		Cache:              cache,
 	})
 	if err != nil {
 		return nil, err
@@ -173,6 +176,11 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 	cfg, err := loadSweepConfig(ctx, rootPre, resolvedHome)
 	if err != nil {
 		return nil, err
+	}
+
+	filterHarnesses, err := skills.ResolveHarnessFilter(opts.Harnesses, len(opts.Harnesses) > 0, nil)
+	if err != nil {
+		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
 	}
 
 	var validatedBaseRef *string
@@ -293,6 +301,7 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 		}
 		inventory, serr := skills.DiscoverSkills(ctx, skills.DiscoverOptions{
 			RepoRoot:       root,
+			Harnesses:      filterHarnesses,
 			HomeDir:        skillsHome,
 			IncludeManaged: false,
 		})
@@ -318,6 +327,7 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 			opts.CacheDirOverride,
 			opts.Now,
 			nil,
+			filterHarnesses,
 		)
 		if err != nil {
 			return nil, err
@@ -374,6 +384,10 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 		PerformanceAuditEnabled: cfg.Bar.EffectivePerformanceAuditEnabled() || opts.ForcePerformanceAudit,
 		PerformanceTriggers:     []skills.PerformanceTrigger{},
 		PerformanceDomains:      []string{},
+		VerifierAuditEnabled:    cfg.Bar.EffectiveVerifierAuditEnabled() || opts.ForceVerifierAudit,
+		VerifierTriggers:        []skills.VerifierTrigger{},
+		ReleaseAuditEnabled:     cfg.Bar.EffectiveReleaseAuditEnabled() || opts.ForceReleaseAudit,
+		ReleaseTriggers:         []skills.ReleaseTrigger{},
 		InteractionRefs:         []InteractionRef{},
 		SpecialistRouting:       specialistRouting,
 		LiveRepoContext:         liveCtx,

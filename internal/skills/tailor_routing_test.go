@@ -90,7 +90,7 @@ func writeStage4TailoredSkill(t *testing.T, repo string, cfg *config.Config, sto
 
 func matchStage4CmdApp(t *testing.T, repo string, cfg *config.Config, pkt *RepoContextPacket, cacheDir string, now *time.Time, inv *SkillsInventory) DiffSkillRouting {
 	t.Helper()
-	routing, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, inv, MatchFromPathsOptions{
+	routing, err := MatchSkillsFromPaths([]string{"src/app/service.py"}, inv, MatchFromPathsOptions{
 		Limit:            3,
 		RepoRoot:         repo,
 		Config:           cfg,
@@ -211,7 +211,7 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 			RequireSpecialistSkills: true,
 			OrchestrationMode:       "subagents",
 		}
-		routing, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, inv, MatchFromPathsOptions{
+		routing, err := MatchSkillsFromPaths([]string{"src/app/service.py"}, inv, MatchFromPathsOptions{
 			Limit:            3,
 			RepoRoot:         repo,
 			Config:           &cfgZero,
@@ -276,7 +276,7 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 				}, "backend", tc.content); err != nil {
 					t.Fatalf("WriteTailoredSkill: %v", err)
 				}
-				routing, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, inv, MatchFromPathsOptions{
+				routing, err := MatchSkillsFromPaths([]string{"src/app/service.py"}, inv, MatchFromPathsOptions{
 					Limit:            3,
 					RepoRoot:         repo,
 					Config:           cfg,
@@ -333,7 +333,7 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 				RequireSpecialistSkills: true,
 				OrchestrationMode:       mode,
 			}
-			routing, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, inv, MatchFromPathsOptions{
+			routing, err := MatchSkillsFromPaths([]string{"src/app/service.py"}, inv, MatchFromPathsOptions{
 				Limit:            3,
 				RepoRoot:         repo,
 				Config:           &c,
@@ -377,7 +377,7 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 				RequireSpecialistSkills: true,
 				OrchestrationMode:       "subagents",
 			}
-			routing, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, inv, MatchFromPathsOptions{
+			routing, err := MatchSkillsFromPaths([]string{"src/app/service.py"}, inv, MatchFromPathsOptions{
 				Limit:            3,
 				RepoRoot:         symRepo,
 				Config:           symCfg,
@@ -412,7 +412,7 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 			RequireSpecialistSkills: true,
 			OrchestrationMode:       "subagents",
 		}
-		routingRepo, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, inv, MatchFromPathsOptions{
+		routingRepo, err := MatchSkillsFromPaths([]string{"src/app/service.py"}, inv, MatchFromPathsOptions{
 			Limit:            3,
 			RepoRoot:         repo,
 			Config:           cfgRepo,
@@ -441,7 +441,7 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 		cfgCache := *cfgRepo
 		cfgCache.Specialists.Storage = string(TailoredStorageCache)
 		emptyInv := &SkillsInventory{RequireSpecialistSkills: true, OrchestrationMode: "subagents"}
-		routingCache, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, emptyInv, MatchFromPathsOptions{
+		routingCache, err := MatchSkillsFromPaths([]string{"src/app/service.py"}, emptyInv, MatchFromPathsOptions{
 			Limit:            3,
 			RepoRoot:         repo,
 			Config:           &cfgCache,
@@ -488,7 +488,7 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 			OrchestrationMode:       "subagents",
 			RepoMode:                config.ModeGlobal,
 		}
-		routing, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, inv, MatchFromPathsOptions{
+		routing, err := MatchSkillsFromPaths([]string{"src/app/service.py"}, inv, MatchFromPathsOptions{
 			Limit:            3,
 			RepoRoot:         repo,
 			Config:           globalCfg,
@@ -549,7 +549,7 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 					OrchestrationMode:       tc.orchMode,
 					RequireSpecialistSkills: tc.requireSkills,
 				}
-				routing, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, invCase, MatchFromPathsOptions{
+				routing, err := MatchSkillsFromPaths([]string{"src/app/service.py"}, invCase, MatchFromPathsOptions{
 					Limit:            3,
 					RepoRoot:         repo,
 					Config:           &c,
@@ -568,7 +568,7 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 					t.Errorf("(%s/%s/req=%v) TailorRequiredDomains=%d, want %d", tc.tailorMissing, tc.orchMode, tc.requireSkills, len(routing.TailorRequiredDomains), tc.wantTailorLen)
 				}
 				// Also exercise concurrent read-only access against sharedInv and pkt under -race.
-				if _, rerr := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, sharedInv, MatchFromPathsOptions{
+				if _, rerr := MatchSkillsFromPaths([]string{"src/app/service.py"}, sharedInv, MatchFromPathsOptions{
 					Limit:            3,
 					RepoRoot:         repo,
 					Config:           &c,
@@ -608,7 +608,7 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 		for _, tm := range []string{"auto", "prompt", "off"} {
 			c := cfgStd
 			c.Specialists.TailorMissing = tm
-			routing, err := MatchSkillsFromPaths([]string{"cmd/app/main.go"}, inv, MatchFromPathsOptions{
+			routing, err := MatchSkillsFromPaths([]string{"src/app/service.py"}, inv, MatchFromPathsOptions{
 				Limit:            3,
 				RepoRoot:         repo,
 				Config:           &c,
@@ -738,7 +738,7 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 		}
 		// Zero-value &RoutingCache{} must NOT panic and must match uncached results identically.
 		var zeroCache RoutingCache
-		r1, err := MatchSkillsFromPaths([]string{"cmd/a/main.go"}, inv, MatchFromPathsOptions{
+		r1, err := MatchSkillsFromPaths([]string{"src/a/service.py"}, inv, MatchFromPathsOptions{
 			Limit:            3,
 			RepoRoot:         repo,
 			Config:           cfg,
@@ -750,7 +750,7 @@ func TestMatchSkillsFromPathsFourTierPrecedenceAndReasons(t *testing.T) {
 		if err != nil {
 			t.Fatalf("zero-value RoutingCache first call failed: %v", err)
 		}
-		r2, err := MatchSkillsFromPaths([]string{"cmd/b/main.go"}, inv, MatchFromPathsOptions{
+		r2, err := MatchSkillsFromPaths([]string{"src/b/service.py"}, inv, MatchFromPathsOptions{
 			Limit:            3,
 			RepoRoot:         repo,
 			Config:           cfg,

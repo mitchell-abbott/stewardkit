@@ -1709,7 +1709,13 @@ func TestHooksJSONMarshalingRedactionAndNoEscape(t *testing.T) {
 		case reflect.Map:
 			if v.Type().Key().Kind() == reflect.String {
 				m := reflect.MakeMap(v.Type())
-				m.SetMapIndex(reflect.ValueOf("k_"+payload), reflect.ValueOf(payload))
+				elem := reflect.New(v.Type().Elem()).Elem()
+				if elem.Kind() == reflect.Interface {
+					m.SetMapIndex(reflect.ValueOf("k_"+payload), reflect.ValueOf(payload))
+				} else {
+					populate(elem, payload, depth+1)
+					m.SetMapIndex(reflect.ValueOf("k_"+payload), elem)
+				}
 				v.Set(m)
 			}
 		}

@@ -2218,6 +2218,10 @@ security_audit_mode = "auto"
 security_audit_paths = []
 performance_audit_mode = "auto"
 performance_audit_paths = []
+verifier_audit_mode = "auto"
+verifier_audit_paths = []
+release_audit_mode = "auto"
+release_audit_paths = []
 
 [stewardkit.hygiene]
 min_free_disk_gb = 0
@@ -2257,6 +2261,10 @@ security_audit_mode = "auto"
 security_audit_paths = []
 performance_audit_mode = "auto"
 performance_audit_paths = []
+verifier_audit_mode = "auto"
+verifier_audit_paths = []
+release_audit_mode = "auto"
+release_audit_paths = []
 
 [stewardkit.hygiene]
 min_free_disk_gb = 0
@@ -2338,6 +2346,10 @@ security_audit_mode = "auto"
 security_audit_paths = []
 performance_audit_mode = "auto"
 performance_audit_paths = []
+verifier_audit_mode = "auto"
+verifier_audit_paths = []
+release_audit_mode = "auto"
+release_audit_paths = []
 
 [stewardkit.hygiene]
 min_free_disk_gb = 0
@@ -2356,9 +2368,15 @@ security_audit_mode = "auto"
 security_audit_paths = []
 performance_audit_mode = "auto"
 performance_audit_paths = []
+verifier_audit_mode = "auto"
+verifier_audit_paths = []
+release_audit_mode = "auto"
+release_audit_paths = []
 
 [stewardkit.specialists]
 tailor_missing = "auto"
+model_routing = "recommended"
+coordinator_model_routing = "advisory"
 min_match_score = 5.0
 ttl_days = 30
 installed_stale_days = 90
@@ -2399,12 +2417,18 @@ security_audit_mode = "auto"
 security_audit_paths = []
 performance_audit_mode = "auto"
 performance_audit_paths = []
+verifier_audit_mode = "auto"
+verifier_audit_paths = []
+release_audit_mode = "auto"
+release_audit_paths = []
 
 [stewardkit.git]
 delivery_mode = "direct-merge"
 
 [stewardkit.specialists]
 tailor_missing = "auto"
+model_routing = "recommended"
+coordinator_model_routing = "advisory"
 min_match_score = 5.0
 ttl_days = 30
 installed_stale_days = 90
@@ -2479,6 +2503,10 @@ security_audit_mode = "auto"
 security_audit_paths = []
 performance_audit_mode = "auto"
 performance_audit_paths = []
+verifier_audit_mode = "auto"
+verifier_audit_paths = []
+release_audit_mode = "auto"
+release_audit_paths = []
 
 [stewardkit.hygiene]
 min_free_disk_gb = 0
@@ -2508,12 +2536,18 @@ security_audit_mode = "auto"
 security_audit_paths = []
 performance_audit_mode = "auto"
 performance_audit_paths = []
+verifier_audit_mode = "auto"
+verifier_audit_paths = []
+release_audit_mode = "auto"
+release_audit_paths = []
 
 [stewardkit.git]
 push_policy = "on-delivery"
 
 [stewardkit.specialists]
 tailor_missing = "auto"
+model_routing = "recommended"
+coordinator_model_routing = "advisory"
 min_match_score = 5.0
 ttl_days = 30
 installed_stale_days = 90
@@ -3822,4 +3856,105 @@ func TestCheckGlobalInstallDetectsStaleContentDrift(t *testing.T) {
 			t.Errorf("expected %q in global_install detail, got %q", want, staleRes.Detail)
 		}
 	})
+}
+
+func TestDoctorModelRoutingAndLegacySpecialistAdvisory(t *testing.T) {
+	t.Parallel()
+	tmp, kit, home, env := setupDoctorClaudeHomeWithXDG(t)
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(repo, "go.mod"), "module example.com/docdemo\n\ngo 1.24.0\n")
+	mustWriteFile(t, filepath.Join(repo, "AGENTS.md"), "# Rules\n")
+	mustWriteFile(t, filepath.Join(repo, ".stewardkit.toml"), `[stewardkit]
+schema_version = 1
+profile = "standard"
+harnesses = ["claude"]
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0
+
+[stewardkit.specialists]
+tailor_missing = "auto"
+storage = "repo"
+`)
+	if _, err := installer.SyncRepo(context.Background(), repo, installer.SyncOptions{}); err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	initGitRepo(t, repo, "feat/doctor-routing", "main")
+	mustWriteFile(t, filepath.Join(repo, ".stewardkit.local.toml"), `[stewardkit.specialists]
+model_routing = "recommended"
+coordinator_model_routing = "auto"
+
+[stewardkit.specialists.tier_map.claude]
+flagship = "opus"
+`)
+
+	cfg, err := config.Load(context.Background(), repo, config.LoadOptions{HomeDir: home, Env: env})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	pkt, err := skills.InspectRepoContext(context.Background(), repo, cfg, skills.TailorContextOptions{})
+	if err != nil {
+		t.Fatalf("InspectRepoContext: %v", err)
+	}
+	// Write a valid legacy repo specialist WITHOUT recommended_model_tier / recommended_effort.
+	now := time.Now().UTC().Truncate(time.Second)
+	legacySkill := makeDoctorTailoredSkill("backend", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, now.Format(time.RFC3339))
+	mustWriteFile(t, filepath.Join(repo, ".stewardkit", "specialists", "backend", "SKILL.md"), legacySkill)
+
+	rep, err := RunDoctor(context.Background(), repo, DoctorOptions{
+		HomeDir:          home,
+		KitRoot:          kit,
+		DiskUsageFn:      ampleDisk,
+		CacheDirOverride: filepath.Join(tmp, "cache"),
+		Now:              &now,
+		Env:              env,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor: %v", err)
+	}
+	spec := findCheck(t, rep.Checks, "specialists")
+	if !rep.OK || spec.Status != checks.StatusWarn {
+		t.Fatalf("expected non-blocking OK=true + WARN advisory, got OK=%v spec=%+v", rep.OK, spec)
+	}
+	for _, want := range []string{
+		"model_routing=recommended",
+		"coordinator_model_routing=auto",
+		"tier_map=[claude]",
+		"missing recommended_model_tier/recommended_effort (backend)",
+		"stewardkit skills sync-metadata",
+	} {
+		if !strings.Contains(spec.Detail, want) {
+			t.Errorf("specialists detail missing %q: %q", want, spec.Detail)
+		}
+	}
+
+	// Running skills sync-metadata backfills the fields and clears the advisory!
+	if _, err := skills.SyncRepoSpecialistsMetadata(context.Background(), skills.SyncMetadataOptions{
+		RepoRoot: repo,
+		HomeDir:  home,
+		Env:      env,
+	}); err != nil {
+		t.Fatalf("SyncRepoSpecialistsMetadata: %v", err)
+	}
+	repAfter, err := RunDoctor(context.Background(), repo, DoctorOptions{
+		HomeDir:          home,
+		KitRoot:          kit,
+		DiskUsageFn:      ampleDisk,
+		CacheDirOverride: filepath.Join(tmp, "cache"),
+		Now:              &now,
+		Env:              env,
+	})
+	if err != nil {
+		t.Fatalf("RunDoctor(after sync-metadata): %v", err)
+	}
+	specAfter := findCheck(t, repAfter.Checks, "specialists")
+	if !repAfter.OK || specAfter.Status != checks.StatusPass || strings.Contains(specAfter.Detail, "missing recommended_model_tier") {
+		t.Errorf("expected PASS without missing model meta advisory after sync-metadata, got OK=%v spec=%+v", repAfter.OK, specAfter)
+	}
 }

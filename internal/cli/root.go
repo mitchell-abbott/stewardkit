@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -485,9 +486,57 @@ func formatConfigValue(v any) string {
 			return `""`
 		}
 		return val
+	case map[string]config.HarnessTierMap:
+		return formatTierMapValue(val)
+	case config.HarnessTierMap:
+		return formatHarnessTierMapValue(val)
 	default:
 		return fmt.Sprintf("%v", val)
 	}
+}
+
+func formatHarnessTierMapValue(hm config.HarnessTierMap) string {
+	var parts []string
+	for _, tier := range config.ValidModelTiers {
+		if models := hm.TierModels(tier); len(models) > 0 {
+			parts = append(parts, fmt.Sprintf("%s=%s", tier, formatJSONStringList(models)))
+		}
+	}
+	if len(hm.Domains) > 0 {
+		doms := make([]string, 0, len(hm.Domains))
+		for d := range hm.Domains {
+			doms = append(doms, d)
+		}
+		slices.Sort(doms)
+		for _, d := range doms {
+			parts = append(parts, fmt.Sprintf("domains.%s=%s", d, formatJSONStringList(hm.Domains[d])))
+		}
+	}
+	if len(parts) == 0 {
+		return "{}"
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+func formatTierMapValue(tm map[string]config.HarnessTierMap) string {
+	if len(tm) == 0 {
+		return "{}"
+	}
+	harnesses := make([]string, 0, len(tm))
+	for h := range tm {
+		if !tm[h].IsEmpty() {
+			harnesses = append(harnesses, h)
+		}
+	}
+	if len(harnesses) == 0 {
+		return "{}"
+	}
+	slices.Sort(harnesses)
+	parts := make([]string, 0, len(harnesses))
+	for _, h := range harnesses {
+		parts = append(parts, fmt.Sprintf("%s=%s", h, formatHarnessTierMapValue(tm[h])))
+	}
+	return "{" + strings.Join(parts, "; ") + "}"
 }
 
 func resolveRepoArg(args []string) string {

@@ -50,6 +50,8 @@ func findDetectConflicts(flags *pflag.FlagSet) []string {
 		{"--real-cases-only", []string{"real-cases-only"}},
 		{"--no-security-audit", []string{"no-security-audit"}},
 		{"--no-performance-audit", []string{"no-performance-audit"}},
+		{"--no-verifier-audit", []string{"no-verifier-audit"}},
+		{"--no-release-audit", []string{"no-release-audit"}},
 		{"--default-branch", []string{"default-branch"}},
 		{"--merge-strategy", []string{"merge-strategy"}},
 		{"--push-policy", []string{"push-policy"}},
@@ -109,6 +111,8 @@ func (a *App) newInitCommand() *cobra.Command {
 		realCasesOnly         bool
 		noSecurityAudit       bool
 		noPerformanceAudit    bool
+		noVerifierAudit       bool
+		noReleaseAudit        bool
 		defaultBranch         string
 		mergeStrategy         string
 		pushPolicy            string
@@ -306,6 +310,8 @@ func (a *App) newInitCommand() *cobra.Command {
 			applyChangedFlag(flags, "real-cases-only", realCasesOnly, &opts.RealCasesOnly)
 			applyChangedInvertedBool(flags, "no-security-audit", noSecurityAudit, &opts.SecurityAudit)
 			applyChangedInvertedBool(flags, "no-performance-audit", noPerformanceAudit, &opts.PerformanceAudit)
+			applyChangedInvertedBool(flags, "no-verifier-audit", noVerifierAudit, &opts.VerifierAudit)
+			applyChangedInvertedBool(flags, "no-release-audit", noReleaseAudit, &opts.ReleaseAudit)
 			applyChangedFlag(flags, "default-branch", defaultBranch, &opts.DefaultBranch)
 			applyChangedFlag(flags, "merge-strategy", mergeStrategy, &opts.MergeStrategy)
 			applyChangedFlag(flags, "push-policy", pushPolicy, &opts.PushPolicy)
@@ -434,6 +440,8 @@ func (a *App) newInitCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&realCasesOnly, "real-cases-only", false, "Enable the Real Cases Only gate in .stewardkit.toml (bar.real_cases_only).")
 	cmd.Flags().BoolVar(&noSecurityAudit, "no-security-audit", false, "Disable automatic security audit triggers in .stewardkit.toml (bar.security_audit = false).")
 	cmd.Flags().BoolVar(&noPerformanceAudit, "no-performance-audit", false, "Disable automatic performance audit triggers and perf_prescreen in .stewardkit.toml (bar.performance_audit = false).")
+	cmd.Flags().BoolVar(&noVerifierAudit, "no-verifier-audit", false, "Disable automatic verifier audit triggers in .stewardkit.toml (bar.verifier_audit_mode = \"off\").")
+	cmd.Flags().BoolVar(&noReleaseAudit, "no-release-audit", false, "Disable automatic release-manager audit triggers in .stewardkit.toml (bar.release_audit_mode = \"off\").")
 	cmd.Flags().StringVar(&defaultBranch, "default-branch", "main", "Default repository branch name (default: main).")
 	cmd.Flags().StringVar(&mergeStrategy, "merge-strategy", "no-ff", "Preferred merge strategy after a clean sweep (default: no-ff).")
 	cmd.Flags().StringVar(&pushPolicy, "push-policy", config.DefaultGitPushPolicy, "Git push timing policy (on-delivery, every-commit; default: on-delivery).")

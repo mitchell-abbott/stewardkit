@@ -4446,31 +4446,33 @@ func TestPrepareSweepTailoredSpecialistsLiveContextAndOverlay(t *testing.T) {
 		t.Fatalf("InspectRepoContext: %v", err)
 	}
 
-	// Tier 1: valid fresh repo-stored specialist for backend (committed on main so diff stays focused on cmd/app/main.go).
-	backendSkill := makeValidSweepTailoredSkill("backend", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
+	// Tier 1: valid fresh repo-stored specialist for systems-cli (committed on main so diff stays focused on cmd/app/main.go).
+	systemsSkill := makeValidSweepTailoredSkill("systems-cli", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
 	if _, err := skills.WriteTailoredSkill(skills.TailorStoreOptions{
 		RepoRoot:        repo,
 		Config:          cfg,
 		StorageOverride: string(skills.TailoredStorageRepo),
-	}, "backend", backendSkill); err != nil {
-		t.Fatalf("WriteTailoredSkill(repo backend): %v", err)
+	}, "systems-cli", systemsSkill); err != nil {
+		t.Fatalf("WriteTailoredSkill(repo systems-cli): %v", err)
 	}
 	runGitTest(t, repo, "add", "-A")
-	runGitTest(t, repo, "commit", "-m", "add repo backend specialist")
+	runGitTest(t, repo, "commit", "-m", "add repo systems-cli specialist")
 	runGitTest(t, repo, "checkout", "-B", "feat/work", "main")
 
 	// Tier 2: strong installed global specialist for code-review.
 	writeFile(t, filepath.Join(home, ".claude", "skills", "code-reviewer", "SKILL.md"),
 		"---\nname: agency-code-reviewer\ndescription: Code reviewer review correctness expert\n---\n# Code Reviewer\n")
-	// Tier 3: valid fresh cached specialist for git-workflow.
-	gitSkill := makeValidSweepTailoredSkill("git-workflow", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
-	if _, err := skills.WriteTailoredSkill(skills.TailorStoreOptions{
-		RepoRoot:         repo,
-		Config:           cfg,
-		StorageOverride:  string(skills.TailoredStorageCache),
-		CacheDirOverride: cacheDir,
-	}, "git-workflow", gitSkill); err != nil {
-		t.Fatalf("WriteTailoredSkill(cache git-workflow): %v", err)
+	// Tier 3: valid fresh cached specialists for git-workflow, coordinator, and verifier.
+	for _, cachedDomain := range []string{"git-workflow", "coordinator", "verifier"} {
+		cachedSkill := makeValidSweepTailoredSkill(cachedDomain, pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
+		if _, err := skills.WriteTailoredSkill(skills.TailorStoreOptions{
+			RepoRoot:         repo,
+			Config:           cfg,
+			StorageOverride:  string(skills.TailoredStorageCache),
+			CacheDirOverride: cacheDir,
+		}, cachedDomain, cachedSkill); err != nil {
+			t.Fatalf("WriteTailoredSkill(cache %s): %v", cachedDomain, err)
+		}
 	}
 	// Tier 4: triage remains unmatched -> tailor_required.
 
@@ -4497,9 +4499,10 @@ func TestPrepareSweepTailoredSpecialistsLiveContextAndOverlay(t *testing.T) {
 	for _, want := range []string{
 		"## Live Repo-Context Packet",
 		"## Per-Task Focus Overlay",
+		"## Coordinator Binding & Self-Recommendation",
 		"## Recommended Specialist Bindings",
 		"## Tailored Specialist Actions",
-		"| `backend` | `stewardkit-tailored-backend` | `repo` [tailored] |",
+		"| `systems-cli` | `stewardkit-tailored-systems-cli` | `repo` [tailored] |",
 		"| `code-review` | `agency-code-reviewer` | `installed` |",
 		"| `git-workflow` | `stewardkit-tailored-git-workflow` | `cache` [tailored] |",
 		"| `triage` | _tailor required_ | `tailor_required` (`unmatched`) |",
@@ -8206,4 +8209,130 @@ func TestPrepareSweepWave4AGates(t *testing.T) {
 			t.Errorf("simplify --scope Dirty=%v DirtyFiles=%v, want true containing main.go", repSimp.Dirty, repSimp.DirtyFiles)
 		}
 	})
+}
+
+func TestPrepareSweepVerifierReleaseTierMapAndHarnessFilter(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo := t.TempDir()
+	home := t.TempDir()
+	cacheDir := t.TempDir()
+
+	runGitTest(t, repo, "init", "-b", "main")
+	runGitTest(t, repo, "config", "user.email", "test@example.com")
+	runGitTest(t, repo, "config", "user.name", "Test User")
+	writeFile(t, filepath.Join(repo, "go.mod"), "module example.com/demo\n\ngo 1.24.0\n")
+	writeFile(t, filepath.Join(repo, "docs", "intent.md"), "# Intent\n")
+	writeFile(t, filepath.Join(repo, ".stewardkit.toml"), `[stewardkit]
+schema_version = 1
+profile = "strict"
+orchestration_mode = "subagents"
+harnesses = ["claude", "antigravity"]
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+verifier_audit_mode = "auto"
+release_audit_mode = "auto"
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0
+
+[stewardkit.specialists]
+tailor_missing = "auto"
+storage = "cache"
+`)
+	// Personal tier_map in local config with two harnesses.
+	writeFile(t, filepath.Join(repo, ".stewardkit.local.toml"), `[stewardkit.specialists]
+model_routing = "recommended"
+coordinator_model_routing = "advisory"
+
+[stewardkit.specialists.tier_map.antigravity]
+lightweight = "Gemini Hydrogen (Low)"
+standard = ["Gemini Helium (Medium)", "Claude Sonnet (Medium)"]
+flagship = "Gemini Neon (High)"
+frontier = "Gemini Carbon (High)"
+
+[stewardkit.specialists.tier_map.claude]
+lightweight = "haiku"
+standard = "sonnet"
+flagship = "opus"
+`)
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "init")
+	runGitTest(t, repo, "checkout", "-b", "feat/release-cli")
+
+	// Touch CLI + release surface so both verifier and release-manager trigger.
+	writeFile(t, filepath.Join(repo, "cmd", "demo", "main.go"), "package main\nfunc main() {}\n")
+	writeFile(t, filepath.Join(repo, "CHANGELOG.md"), "## v1.0.0\n- release\n")
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "cli and changelog")
+
+	rep, err := PrepareSweep(ctx, repo, SweepOptions{
+		HomeDir:          home,
+		DiskUsageFn:      ampleDisk,
+		SkipChecks:       true,
+		CacheDirOverride: cacheDir,
+		Harnesses:        []string{"claude"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep: %v", err)
+	}
+	if !rep.VerifierAuditEnabled || !rep.VerifierAuditRequired || len(rep.VerifierTriggers) == 0 {
+		t.Errorf("expected verifier audit triggered, got enabled=%v req=%v trigs=%+v", rep.VerifierAuditEnabled, rep.VerifierAuditRequired, rep.VerifierTriggers)
+	}
+	if !rep.ReleaseAuditEnabled || !rep.ReleaseAuditRequired || len(rep.ReleaseTriggers) == 0 {
+		t.Errorf("expected release audit triggered, got enabled=%v req=%v trigs=%+v", rep.ReleaseAuditEnabled, rep.ReleaseAuditRequired, rep.ReleaseTriggers)
+	}
+	if !containsString(rep.RequiredReviewPasses, "verifier") || !containsString(rep.RequiredReviewPasses, "release-manager") {
+		t.Errorf("RequiredReviewPasses missing verifier/release-manager: %v", rep.RequiredReviewPasses)
+	}
+	for _, want := range []string{
+		"## Verifier Audit Trigger",
+		"## Release Audit Trigger",
+		"## Coordinator Binding & Self-Recommendation",
+		"### Configured Harness Model Tier Map",
+		"| Domain | Matched Specialist | Source | Path | Score / Freshness | Model Tier | Effort |",
+		"--pass verifier",
+		"--pass release-manager",
+		"--model-tier ",
+		"--effort ",
+		"| `claude` |",
+	} {
+		if !strings.Contains(rep.BundleMarkdown, want) {
+			t.Errorf("bundle missing %q\n---\n%s", want, rep.BundleMarkdown)
+		}
+	}
+	// --harness claude filtered out antigravity from rendered tier_map.
+	if strings.Contains(rep.BundleMarkdown, "| `antigravity` |") {
+		t.Errorf("expected --harness claude to filter antigravity out of tier_map:\n%s", rep.BundleMarkdown)
+	}
+
+	// Invalid harness fails closed.
+	if _, err := PrepareSweep(ctx, repo, SweepOptions{
+		HomeDir:          home,
+		DiskUsageFn:      ampleDisk,
+		SkipChecks:       true,
+		CacheDirOverride: cacheDir,
+		Harnesses:        []string{"not-a-harness"},
+	}); err == nil {
+		t.Errorf("expected fail-closed error on unknown harness")
+	}
+
+	// Zero-change exit has zero verifier/release triggers and empty required_review_passes.
+	runGitTest(t, repo, "checkout", "-b", "feat/zero-change", "main")
+	zRep, err := PrepareSweep(ctx, repo, SweepOptions{
+		HomeDir:            home,
+		DiskUsageFn:        ampleDisk,
+		SkipChecks:         true,
+		ForceVerifierAudit: true,
+		ForceReleaseAudit:  true,
+		CacheDirOverride:   cacheDir,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(zero-change): %v", err)
+	}
+	if !zRep.ZeroChangeExit || zRep.VerifierAuditRequired || zRep.ReleaseAuditRequired || len(zRep.RequiredReviewPasses) != 0 || zRep.SpecialistRouting != nil {
+		t.Errorf("zero-change exit should have zero triggers, [] passes, and nil routing, got z=%v ver=%v rel=%v passes=%v sr=%v",
+			zRep.ZeroChangeExit, zRep.VerifierAuditRequired, zRep.ReleaseAuditRequired, zRep.RequiredReviewPasses, zRep.SpecialistRouting)
+	}
 }

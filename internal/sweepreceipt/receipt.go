@@ -12,6 +12,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
 
 func normalizeRequiredPasses(passes []string, zeroChangeExit bool) ([]string, error) {
@@ -68,12 +69,119 @@ func hasNonZeroSeverityTally(raw string) (badFormat bool, nonZero bool) {
 	return false, (c != 0 || h != 0 || m != 0 || l != 0)
 }
 
+func passFloorDomain(pass string) string {
+	if pass == PassFixVerify {
+		return PassTriage
+	}
+	return pass
+}
+
+func validateStampModelTier(raw string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" || norm == config.ModelTierFallback || config.IsValidModelTier(norm) {
+		return norm, nil
+	}
+	return "", newReceiptError(
+		"invalid model_tier %q (expected one of %s, %s)",
+		prescreens.RedactSecretsInText(raw),
+		strings.Join(config.ValidModelTiers, ", "),
+		config.ModelTierFallback,
+	)
+}
+
+func validateStampEffort(raw string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" || norm == config.EffortFallback || config.IsValidEffortLevel(norm) {
+		return norm, nil
+	}
+	return "", newReceiptError(
+		"invalid effort %q (expected one of %s, %s)",
+		prescreens.RedactSecretsInText(raw),
+		strings.Join(config.ValidEffortLevels, ", "),
+		config.EffortFallback,
+	)
+}
+
+func evaluateStampModelFloor(pass string, st PassStamp) (issues []string, warnings []string) {
+	minTier, minEffort := skills.DomainMinFloor(passFloorDomain(pass))
+	tier := strings.ToLower(strings.TrimSpace(st.ModelTier))
+	effort := strings.ToLower(strings.TrimSpace(st.Effort))
+
+	var tierAdvisory, effortAdvisory string
+	switch {
+	case tier == "":
+		tierAdvisory = "omitted model_tier"
+	case tier == config.ModelTierFallback:
+		tierAdvisory = "model_tier=fallback"
+	case !config.IsValidModelTier(tier):
+		issues = append(issues, fmt.Sprintf(
+			"pass %s has invalid model_tier %q (expected one of %s, %s)",
+			pass,
+			prescreens.RedactSecretsInText(st.ModelTier),
+			strings.Join(config.ValidModelTiers, ", "),
+			config.ModelTierFallback,
+		))
+	case !config.ModelTierMeetsFloor(tier, minTier):
+		safeTier := prescreens.RedactSecretsInText(tier)
+		safeMinTier := prescreens.RedactSecretsInText(minTier)
+		issues = append(issues, fmt.Sprintf(
+			"pass %s stamped model_tier %q below minimum floor %q; re-run pass at >= %s/%s and re-stamp",
+			pass,
+			safeTier,
+			safeMinTier,
+			minTier,
+			minEffort,
+		))
+	}
+
+	switch {
+	case effort == "":
+		effortAdvisory = "omitted effort"
+	case effort == config.EffortFallback:
+		effortAdvisory = "effort=fallback"
+	case !config.IsValidEffortLevel(effort):
+		issues = append(issues, fmt.Sprintf(
+			"pass %s has invalid effort %q (expected one of %s, %s)",
+			pass,
+			prescreens.RedactSecretsInText(st.Effort),
+			strings.Join(config.ValidEffortLevels, ", "),
+			config.EffortFallback,
+		))
+	case !config.EffortMeetsFloor(effort, minEffort):
+		safeEffort := prescreens.RedactSecretsInText(effort)
+		safeMinEffort := prescreens.RedactSecretsInText(minEffort)
+		issues = append(issues, fmt.Sprintf(
+			"pass %s stamped effort %q below minimum floor %q; re-run pass at >= %s/%s and re-stamp",
+			pass,
+			safeEffort,
+			safeMinEffort,
+			minTier,
+			minEffort,
+		))
+	}
+
+	switch {
+	case tierAdvisory != "" && effortAdvisory != "":
+		warnings = append(warnings, fmt.Sprintf("pass %s %s and %s (minimum floor: %s/%s)", pass, tierAdvisory, effortAdvisory, minTier, minEffort))
+	case tierAdvisory != "":
+		warnings = append(warnings, fmt.Sprintf("pass %s %s (minimum floor: %s)", pass, tierAdvisory, minTier))
+	case effortAdvisory != "":
+		warnings = append(warnings, fmt.Sprintf("pass %s %s (minimum floor: %s)", pass, effortAdvisory, minEffort))
+	}
+
+	return issues, warnings
+}
+
 func stampIsClean(s PassStamp) bool {
 	if s.Findings != 0 {
 		return false
 	}
 	badFmt, nonZero := hasNonZeroSeverityTally(s.SeverityTally)
-	return !badFmt && !nonZero
+	if badFmt || nonZero {
+		return false
+	}
+	floorIssues, _ := evaluateStampModelFloor(s.Pass, s)
+	return len(floorIssues) == 0
 }
 
 func loadEffectiveConfig(
@@ -268,6 +376,14 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 			)
 		}
 	}
+	modelTier, err := validateStampModelTier(opts.ModelTier)
+	if err != nil {
+		return nil, err
+	}
+	effort, err := validateStampEffort(opts.Effort)
+	if err != nil {
+		return nil, err
+	}
 
 	loc, storeRepo, err := resolveStoreLocationForMode(repoRoot, cfg.Mode, resolveOpts)
 	if err != nil {
@@ -319,6 +435,8 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 		Pass:           pass,
 		AgentID:        strings.TrimSpace(opts.AgentID),
 		LoadedSkill:    strings.TrimSpace(opts.LoadedSkill),
+		ModelTier:      modelTier,
+		Effort:         effort,
 		Findings:       opts.Findings,
 		SeverityTally:  tally,
 		PreCommit:      opts.PreCommit,
@@ -403,6 +521,7 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 			MissingPasses:        []string{},
 			FailedPasses:         []string{},
 			Issues:               []string{},
+			Warnings:             []string{},
 		}, nil
 	}
 
@@ -433,6 +552,7 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 				MissingPasses:        []string{},
 				FailedPasses:         []string{},
 				Issues:               []string{},
+				Warnings:             []string{},
 			}, nil
 		}
 		return nil, err
@@ -451,6 +571,7 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 			MissingPasses:        []string{},
 			FailedPasses:         []string{},
 			Issues:               []string{},
+			Warnings:             []string{},
 		}, nil
 	}
 
@@ -477,10 +598,12 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 					treeHash[:12],
 				),
 			},
+			Warnings: []string{},
 		}, nil
 	}
 
 	issues := []string{}
+	warnings := []string{}
 	required := slices.Clone(rec.RequiredReviewPasses)
 	if len(required) == 0 {
 		issues = append(issues, "sweep receipt has no required review passes; run 'stewardkit sweep-prep' and stamp all required passes via 'stewardkit sweep-stamp'")
@@ -496,6 +619,12 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 		}
 		if cfg.Bar.EffectivePerformanceAuditMode() == "always" && !slices.Contains(required, PassPerformanceAudit) {
 			issues = append(issues, "sweep receipt is missing required 'performance-audit' pass for bar.performance_audit_mode=always; re-run 'stewardkit sweep-prep'")
+		}
+		if cfg.Bar.EffectiveVerifierAuditMode() == "always" && !slices.Contains(required, PassVerifier) {
+			issues = append(issues, "sweep receipt is missing required 'verifier' pass for bar.verifier_audit_mode=always; re-run 'stewardkit sweep-prep'")
+		}
+		if cfg.Bar.EffectiveReleaseAuditMode() == "always" && !slices.Contains(required, PassReleaseManager) {
+			issues = append(issues, "sweep receipt is missing required 'release-manager' pass for bar.release_audit_mode=always; re-run 'stewardkit sweep-prep'")
 		}
 	}
 
@@ -534,6 +663,35 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 		} else if nonZero {
 			failedSet[reqPass] = true
 			issues = append(issues, fmt.Sprintf("required pass %s has non-zero severity_tally %q (must be 0/0/0/0)", reqPass, prescreens.RedactSecretsInText(st.SeverityTally)))
+		}
+		floorIssues, floorWarnings := evaluateStampModelFloor(reqPass, st)
+		if len(floorIssues) > 0 {
+			failedSet[reqPass] = true
+			issues = append(issues, floorIssues...)
+		}
+		if len(floorWarnings) > 0 {
+			warnings = append(warnings, floorWarnings...)
+		}
+	}
+
+	// Also enforce model/effort minimum floor on any non-required stamped pass
+	// (such as fix-verify mapped to triage's standard/high floor) so explicit
+	// post-compaction downgrades fail closed consistently.
+	for _, passName := range canonicalPassOrder {
+		if slices.Contains(required, passName) {
+			continue
+		}
+		st, ok := stampsByPass[passName]
+		if !ok {
+			continue
+		}
+		floorIssues, floorWarnings := evaluateStampModelFloor(passName, st)
+		if len(floorIssues) > 0 {
+			failedSet[passName] = true
+			issues = append(issues, floorIssues...)
+		}
+		if len(floorWarnings) > 0 {
+			warnings = append(warnings, floorWarnings...)
 		}
 	}
 
@@ -593,6 +751,12 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 		}
 	}
 
+	for _, passName := range canonicalPassOrder {
+		if failedSet[passName] && !slices.Contains(required, passName) {
+			failed = append(failed, passName)
+		}
+	}
+
 	return &VerifyResult{
 		OK:                   len(issues) == 0 && len(missing) == 0 && len(failed) == 0,
 		Mode:                 cfg.Mode,
@@ -606,6 +770,7 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 		MissingPasses:        missing,
 		FailedPasses:         failed,
 		Issues:               issues,
+		Warnings:             warnings,
 	}, nil
 }
 
@@ -680,18 +845,26 @@ func VerifyPreCommitFixVerify(ctx context.Context, repoRoot string, opts VerifyO
 				latestStamp.Findings,
 			), nil
 		}
-		badFmt, _ := hasNonZeroSeverityTally(latestStamp.SeverityTally)
+		badFmt, nonZero := hasNonZeroSeverityTally(latestStamp.SeverityTally)
 		if badFmt {
 			return false, fmt.Sprintf(
 				"pre-commit fix-verify stamp has invalid severity_tally %q (expected 0/0/0/0)",
 				prescreens.RedactSecretsInText(latestStamp.SeverityTally),
 			), nil
 		}
-		return false, fmt.Sprintf(
-			"pre-commit fix-verify stamp recorded non-zero severity_tally %q (must be 0/0/0/0)",
-			prescreens.RedactSecretsInText(latestStamp.SeverityTally),
-		), nil
+		if nonZero {
+			return false, fmt.Sprintf(
+				"pre-commit fix-verify stamp recorded non-zero severity_tally %q (must be 0/0/0/0)",
+				prescreens.RedactSecretsInText(latestStamp.SeverityTally),
+			), nil
+		}
+		floorIssues, _ := evaluateStampModelFloor(PassFixVerify, latestStamp)
+		if len(floorIssues) > 0 {
+			return false, strings.Join(floorIssues, "; "), nil
+		}
 	}
+
+	_, floorWarnings := evaluateStampModelFloor(PassFixVerify, latestStamp)
 
 	if strings.ToLower(strings.TrimSpace(cfg.OrchestrationMode)) != "single-agent" &&
 		strings.TrimSpace(latestStamp.AgentID) == "" {
@@ -732,6 +905,9 @@ func VerifyPreCommitFixVerify(ctx context.Context, repoRoot string, opts VerifyO
 		), nil
 	}
 
+	if len(floorWarnings) > 0 {
+		return true, fmt.Sprintf("verified pre-commit fix-verify stamp (%s); advisory: %s", treeHash[:12], strings.Join(floorWarnings, "; ")), nil
+	}
 	return true, fmt.Sprintf("verified pre-commit fix-verify stamp (%s)", treeHash[:12]), nil
 }
 

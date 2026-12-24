@@ -641,6 +641,8 @@ func TestInferDomainsAndOrchestrationModeMatrix(t *testing.T) {
 		"devops",
 		"documentation",
 		"testing",
+		"systems-cli",
+		"desktop",
 		"frontend",
 		"database",
 		"mobile",
@@ -657,9 +659,15 @@ func TestInferDomainsAndOrchestrationModeMatrix(t *testing.T) {
 		t.Fatalf("domain order = %v, want %v", gotOrder, wantOrder)
 	}
 
-	// Companion format check: vite.config.ts -> frontend; charts/app/values.yaml -> devops; layout-land XML -> mobile
-	if !contains(byDom["frontend"].Files, "vite.config.ts") || !contains(byDom["frontend"].Files, "tauri.conf.json") {
-		t.Fatalf("expected vite.config.ts and tauri.conf.json in frontend: %v", byDom["frontend"].Files)
+	// Companion & language parity checks: vite.config.ts -> frontend; tauri.conf.json -> desktop; cmd/worker.go -> systems-cli; charts/app/values.yaml -> devops; layout-land XML -> mobile
+	if !contains(byDom["frontend"].Files, "vite.config.ts") {
+		t.Fatalf("expected vite.config.ts in frontend: %v", byDom["frontend"].Files)
+	}
+	if !contains(byDom["desktop"].Files, "tauri.conf.json") {
+		t.Fatalf("expected tauri.conf.json in desktop: %v", byDom["desktop"].Files)
+	}
+	if !contains(byDom["systems-cli"].Files, "cmd/worker.go") {
+		t.Fatalf("expected cmd/worker.go in systems-cli: %v", byDom["systems-cli"].Files)
 	}
 	if !contains(byDom["devops"].Files, "charts/app/values.yaml") {
 		t.Fatalf("expected Helm values.yaml in devops: %v", byDom["devops"].Files)

@@ -52,6 +52,8 @@ func (a *App) newSweepStampCommand() *cobra.Command {
 		passFlag          string
 		agentIDFlag       string
 		loadedSkillFlag   string
+		modelTierFlag     string
+		effortFlag        string
 		findingsFlag      int
 		severityTallyFlag string
 		preCommitFlag     bool
@@ -73,6 +75,8 @@ func (a *App) newSweepStampCommand() *cobra.Command {
 				Pass:          passFlag,
 				AgentID:       agentIDFlag,
 				LoadedSkill:   loadedSkillFlag,
+				ModelTier:     modelTierFlag,
+				Effort:        effortFlag,
 				Findings:      findingsFlag,
 				SeverityTally: severityTallyFlag,
 				PreCommit:     preCommitFlag,
@@ -104,9 +108,11 @@ func (a *App) newSweepStampCommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against (default: configured git.default_branch).")
-	cmd.Flags().StringVar(&passFlag, "pass", "", "Review or verification pass to stamp (required: code-review, security-audit, performance-audit, refactoring, triage, fix-verify).")
+	cmd.Flags().StringVar(&passFlag, "pass", "", "Review or verification pass to stamp (required: code-review, security-audit, performance-audit, refactoring, verifier, release-manager, triage, fix-verify).")
 	cmd.Flags().StringVar(&agentIDFlag, "agent-id", "", "Identifier of the agent or hat that executed this pass.")
 	cmd.Flags().StringVar(&loadedSkillFlag, "loaded-skill", "", "Specialist skill cited during this pass.")
+	cmd.Flags().StringVar(&modelTierFlag, "model-tier", "", "Optional model capability tier used for this pass (lightweight, standard, flagship, frontier, fallback).")
+	cmd.Flags().StringVar(&effortFlag, "effort", "", "Optional reasoning effort level used for this pass (low, medium, high, xhigh, fallback).")
 	cmd.Flags().IntVar(&findingsFlag, "findings", 0, "Number of kept findings recorded by this pass (must be 0 to clear delivery).")
 	cmd.Flags().StringVar(&severityTallyFlag, "severity-tally", "", "Optional C/H/M/L severity tally (e.g. 0/0/0/0 for security-audit or performance-audit).")
 	cmd.Flags().BoolVar(&preCommitFlag, "pre-commit", false, "Mark this pass as a Round 2+ pre-commit fix-verification stamp.")
@@ -190,6 +196,9 @@ func (a *App) newSweepVerifyCommand() *cobra.Command {
 			}
 			for _, issue := range redacted.Issues {
 				rows = append(rows, [3]string{"FAIL", "issue", issue})
+			}
+			for _, warning := range redacted.Warnings {
+				rows = append(rows, [3]string{"WARN", "warning", warning})
 			}
 			printTable(a.Stdout, rows)
 			return statusExitError(redacted.OK)

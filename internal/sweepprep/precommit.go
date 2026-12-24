@@ -445,6 +445,12 @@ type preCommitAuditResult struct {
 	performanceTriggers      []skills.PerformanceTrigger
 	performanceAuditRequired bool
 	performanceDomains       []string
+	verifierAuditEnabled     bool
+	verifierAuditRequired    bool
+	verifierTriggers         []skills.VerifierTrigger
+	releaseAuditEnabled      bool
+	releaseAuditRequired     bool
+	releaseTriggers          []skills.ReleaseTrigger
 	prescreenFindings        []prescreens.PrescreenFinding
 	checkList                []checks.CheckResult
 	ok                       bool
@@ -1000,13 +1006,21 @@ func runPreCommitPrescreensAndRedaction(
 			RepoSubpath:           repoSubpath,
 			IncludeSecurity:       cfg.Bar.EffectiveSecurityAuditEnabled(),
 			IncludePerformance:    cfg.Bar.EffectivePerformanceAuditEnabled(),
+			IncludeVerifier:       cfg.Bar.EffectiveVerifierAuditEnabled(),
+			IncludeRelease:        cfg.Bar.EffectiveReleaseAuditEnabled(),
 			CaseInsensitivePaths:  caseInsensitive,
 			SecurityAuditMode:     cfg.Bar.EffectiveSecurityAuditMode(),
 			PerformanceAuditMode:  cfg.Bar.EffectivePerformanceAuditMode(),
+			VerifierAuditMode:     cfg.Bar.EffectiveVerifierAuditMode(),
+			ReleaseAuditMode:      cfg.Bar.EffectiveReleaseAuditMode(),
 			SecurityAuditPaths:    cfg.Bar.SecurityAuditPaths,
 			PerformanceAuditPaths: cfg.Bar.PerformanceAuditPaths,
+			VerifierAuditPaths:    cfg.Bar.VerifierAuditPaths,
+			ReleaseAuditPaths:     cfg.Bar.ReleaseAuditPaths,
 			ForceSecurityAudit:    opts.ForceSecurityAudit && hasReviewable,
 			ForcePerformanceAudit: opts.ForcePerformanceAudit && hasReviewable,
+			ForceVerifierAudit:    opts.ForceVerifierAudit && hasReviewable,
+			ForceReleaseAudit:     opts.ForceReleaseAudit && hasReviewable,
 		},
 	)
 	securityAuditEnabled := auditEval.SecurityAuditEnabled
@@ -1014,6 +1028,12 @@ func runPreCommitPrescreensAndRedaction(
 	securityTriggers := auditEval.SecurityTriggers
 	surfacePerfTriggers := auditEval.PerformanceTriggers
 	securityAuditRequired := auditEval.SecurityAuditRequired
+	verifierAuditEnabled := auditEval.VerifierAuditEnabled
+	verifierAuditRequired := auditEval.VerifierAuditRequired
+	verifierTriggers := auditEval.VerifierTriggers
+	releaseAuditEnabled := auditEval.ReleaseAuditEnabled
+	releaseAuditRequired := auditEval.ReleaseAuditRequired
+	releaseTriggers := auditEval.ReleaseTriggers
 
 	// Run static pre-screens on the unredacted diff so secret_scan catches secrets.
 	prescreenFindings := []prescreens.PrescreenFinding{}
@@ -1046,6 +1066,12 @@ func runPreCommitPrescreensAndRedaction(
 		performanceTriggers:      performanceTriggers,
 		performanceAuditRequired: performanceAuditRequired,
 		performanceDomains:       performanceDomains,
+		verifierAuditEnabled:     verifierAuditEnabled,
+		verifierAuditRequired:    verifierAuditRequired,
+		verifierTriggers:         verifierTriggers,
+		releaseAuditEnabled:      releaseAuditEnabled,
+		releaseAuditRequired:     releaseAuditRequired,
+		releaseTriggers:          releaseTriggers,
 		prescreenFindings:        prescreenFindings,
 		checkList:                checkList,
 		ok:                       ok,
@@ -1061,6 +1087,8 @@ func routePreCommitSpecialists(
 	cfg *config.Config,
 	skillsHome string,
 	effectiveBase string,
+	filterHarnesses []string,
+	priorFindings *PreCommitPriorFindings,
 	audit preCommitAuditResult,
 	opts SweepOptions,
 ) (*skills.DiffSkillRouting, *skills.RepoContextPacket, error) {
@@ -1070,6 +1098,7 @@ func routePreCommitSpecialists(
 	}
 	inventory, serr := skills.DiscoverSkills(ctx, skills.DiscoverOptions{
 		RepoRoot:       root,
+		Harnesses:      filterHarnesses,
 		HomeDir:        skillsHome,
 		IncludeManaged: false,
 	})
@@ -1078,22 +1107,41 @@ func routePreCommitSpecialists(
 	}
 	secFiles := uniqueSecurityTriggerPaths(audit.securityTriggers)
 	perfFiles := sortedUniquePerfTriggerPaths(audit.performanceTriggers)
+	verFiles := uniqueVerifierTriggerPaths(audit.verifierTriggers)
+	relFiles := uniqueReleaseTriggerPaths(audit.releaseTriggers)
+	openFindings := 0
+	if priorFindings != nil {
+		openFindings = priorFindings.OpenCount
+	}
 	routing, merr := skills.MatchSkillsFromPaths(audit.reviewablePaths, inventory, skills.MatchFromPathsOptions{
 		SecuritySensitive:    audit.securityAuditRequired,
 		SecurityFiles:        secFiles,
 		PerformanceSensitive: audit.performanceAuditRequired,
 		PerformanceFiles:     perfFiles,
+		VerifierSensitive:    audit.verifierAuditRequired,
+		VerifierFiles:        verFiles,
+		ReleaseSensitive:     audit.releaseAuditRequired,
+		ReleaseFiles:         relFiles,
 		IncludeCodeReview:    skills.Bool(true),
 		IncludeGitWorkflow:   cfg.OrchestrationMode != "single-agent",
 		IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
-		Limit:                3,
-		BaseRef:              skills.String(effectiveBase),
-		RepoRoot:             root,
-		Config:               cfg,
-		ContextPacket:        liveCtx,
-		CacheDirOverride:     opts.CacheDirOverride,
-		Now:                  opts.Now,
-		HomeDir:              skillsHome,
+		IncludeCoordinator:   cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
+		IncludeDebugger:      openFindings > 0,
+		AutoDetectSupporting: true,
+		CoordinatorSignals: skills.CoordinatorEscalationSignals{
+			OpenFindings:          openFindings,
+			SecurityAuditRequired: audit.securityAuditRequired,
+			StrictProfile:         cfg.Profile == "strict",
+		},
+		Harnesses:        filterHarnesses,
+		Limit:            3,
+		BaseRef:          skills.String(effectiveBase),
+		RepoRoot:         root,
+		Config:           cfg,
+		ContextPacket:    liveCtx,
+		CacheDirOverride: opts.CacheDirOverride,
+		Now:              opts.Now,
+		HomeDir:          skillsHome,
 	})
 	if merr != nil {
 		return nil, nil, merr
@@ -1134,6 +1182,11 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 	cfg, err := loadSweepConfig(ctx, rootPre, resolvedHome)
 	if err != nil {
 		return nil, err
+	}
+
+	filterHarnesses, err := skills.ResolveHarnessFilter(opts.Harnesses, len(opts.Harnesses) > 0, nil)
+	if err != nil {
+		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
 	}
 
 	root, gitToplevel, repoSubpath, scope, caseInsensitive, err := resolveRepoAndGitRoot(ctx, rootPre)
@@ -1218,7 +1271,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		liveCtx           *skills.RepoContextPacket
 	)
 	if includeSkills && !diffBundle.zeroChangeExit {
-		specialistRouting, liveCtx, err = routePreCommitSpecialists(ctx, root, cfg, skillsHome, effectiveBase, audit, opts)
+		specialistRouting, liveCtx, err = routePreCommitSpecialists(ctx, root, cfg, skillsHome, effectiveBase, filterHarnesses, priorFindings, audit, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -1248,6 +1301,12 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		PerformanceAuditEnabled:  audit.performanceAuditEnabled,
 		PerformanceAuditRequired: audit.performanceAuditRequired,
 		PerformanceTriggers:      audit.performanceTriggers,
+		VerifierAuditEnabled:     audit.verifierAuditEnabled,
+		VerifierAuditRequired:    audit.verifierAuditRequired,
+		VerifierTriggers:         audit.verifierTriggers,
+		ReleaseAuditEnabled:      audit.releaseAuditEnabled,
+		ReleaseAuditRequired:     audit.releaseAuditRequired,
+		ReleaseTriggers:          audit.releaseTriggers,
 		InteractionRefs:          interactionRefs,
 		SpecialistRouting:        specialistRouting,
 		LiveRepoContext:          liveCtx,
@@ -1300,6 +1359,12 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		PerformanceAuditRequired: audit.performanceAuditRequired,
 		PerformanceTriggers:      audit.performanceTriggers,
 		PerformanceDomains:       audit.performanceDomains,
+		VerifierAuditEnabled:     audit.verifierAuditEnabled,
+		VerifierAuditRequired:    audit.verifierAuditRequired,
+		VerifierTriggers:         audit.verifierTriggers,
+		ReleaseAuditEnabled:      audit.releaseAuditEnabled,
+		ReleaseAuditRequired:     audit.releaseAuditRequired,
+		ReleaseTriggers:          audit.releaseTriggers,
 		InteractionRefs:          interactionRefs,
 		SpecialistRouting:        specialistRouting,
 		LiveRepoContext:          liveCtx,

@@ -9,6 +9,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
@@ -16,8 +17,9 @@ import (
 func (a *App) newSkillsCommand() *cobra.Command {
 	return newParentCommand(
 		"skills",
-		"Discover, match, tailor, validate, promote, and manage specialist skills.",
+		"Discover, match, list blueprints, tailor, validate, promote, and manage specialist skills.",
 		a.newSkillsListCommand(),
+		a.newSkillsBlueprintsCommand(),
 		a.newSkillsMatchCommand(),
 		a.newSkillsTailorBriefCommand(),
 		a.newSkillsValidateCommand(),
@@ -25,6 +27,21 @@ func (a *App) newSkillsCommand() *cobra.Command {
 		a.newSkillsCacheCommand(),
 		a.newSkillsSyncMetadataCommand(),
 	)
+}
+
+func formatTierEffortTag(tier, effort string) string {
+	t := strings.TrimSpace(tier)
+	e := strings.TrimSpace(effort)
+	switch {
+	case t != "" && e != "":
+		return fmt.Sprintf(" [%s/%s]", sanitizeTerminalText(t), sanitizeTerminalText(e))
+	case t != "":
+		return fmt.Sprintf(" [%s]", sanitizeTerminalText(t))
+	case e != "":
+		return fmt.Sprintf(" [effort=%s]", sanitizeTerminalText(e))
+	default:
+		return ""
+	}
 }
 
 func (a *App) newSkillsListCommand() *cobra.Command {
@@ -69,6 +86,7 @@ func (a *App) newSkillsListCommand() *cobra.Command {
 					if desc != "" {
 						detail = fmt.Sprintf("%s (%s)", desc, pathText)
 					}
+					detail += formatTierEffortTag(skill.RecommendedModelTier, skill.RecommendedEffort)
 					rows = append(rows, [3]string{name, strings.Join(skill.Harnesses, ","), detail})
 				}
 				rows = append(rows, [3]string{
@@ -100,34 +118,54 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 		repoFlag     string
 		limitFlag    int
 		harnessFlags []string
+		domainFlags  []string
+		presetFlag   string
 		cacheDirFlag string
 		common       homeJSONFlags
 	)
 
 	cmd := &cobra.Command{
 		Use:   "match [query...]",
-		Short: "Deterministically match a task/domain query or git diff against installed specialist skills.",
+		Short: "Deterministically match a task/domain query, git diff, or /swarm preset/domain crew against specialist skills.",
 		Args:  cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			query := strings.Join(args, " ")
 			hasQueryArgs := len(args) > 0
 			hasQuery := strings.TrimSpace(query) != ""
+			hasPreset := cmd.Flags().Changed("preset")
+			hasDomains := cmd.Flags().Changed("domain")
+			crewMode := hasPreset || hasDomains
 
-			if fromDiff && hasQueryArgs {
-				return a.emitError("skills match", &skills.SkillsError{Msg: "cannot combine positional query with --from-diff"}, common.asJSON)
-			}
-			if !fromDiff && !hasQuery {
+			if crewMode {
 				if hasQueryArgs {
-					return a.emitError("skills match", &skills.SkillsError{Msg: "query must be non-empty"}, common.asJSON)
+					return a.emitError("skills match", &skills.SkillsError{Msg: "cannot combine positional query with --preset or --domain"}, common.asJSON)
 				}
-				return a.emitError("skills match", &skills.SkillsError{Msg: "provide a non-empty query or pass --from-diff"}, common.asJSON)
-			}
-			if cmd.Flags().Changed("base") && !fromDiff {
-				return a.emitError("skills match", &skills.SkillsError{Msg: "--base requires --from-diff"}, common.asJSON)
+				if fromDiff {
+					return a.emitError("skills match", &skills.SkillsError{Msg: "cannot combine --from-diff with --preset or --domain"}, common.asJSON)
+				}
+				if cmd.Flags().Changed("base") {
+					return a.emitError("skills match", &skills.SkillsError{Msg: "cannot combine --base with --preset or --domain"}, common.asJSON)
+				}
+				if hasPreset && strings.TrimSpace(presetFlag) == "" {
+					return a.emitError("skills match", &skills.SkillsError{Msg: "--preset must be non-empty"}, common.asJSON)
+				}
+			} else {
+				if fromDiff && hasQueryArgs {
+					return a.emitError("skills match", &skills.SkillsError{Msg: "cannot combine positional query with --from-diff"}, common.asJSON)
+				}
+				if !fromDiff && !hasQuery {
+					if hasQueryArgs {
+						return a.emitError("skills match", &skills.SkillsError{Msg: "query must be non-empty"}, common.asJSON)
+					}
+					return a.emitError("skills match", &skills.SkillsError{Msg: "provide a non-empty query, pass --from-diff, or specify --preset / --domain"}, common.asJSON)
+				}
+				if cmd.Flags().Changed("base") && !fromDiff {
+					return a.emitError("skills match", &skills.SkillsError{Msg: "--base requires --from-diff"}, common.asJSON)
+				}
 			}
 
 			effectiveLimit := skills.DefaultMatchLimit
-			if fromDiff {
+			if fromDiff || crewMode {
 				effectiveLimit = skills.DefaultDiffMatchLimit
 			}
 			if cmd.Flags().Changed("limit") {
@@ -142,14 +180,47 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 				return a.emitError("skills match", err, common.asJSON)
 			}
 
-			harnesses, err := resolveOptionalHarnesses(cmd.Flags(), harnessFlags)
+			selectedHarnesses, err := resolveOptionalHarnessesWithEnv(cmd.Flags(), harnessFlags)
 			if err != nil {
 				return a.emitError("skills match", err, common.asJSON)
 			}
 
+			if crewMode {
+				var requestedDomains []string
+				if hasDomains {
+					requestedDomains, err = parseStrictDomainFlags(domainFlags)
+					if err != nil {
+						return a.emitError("skills match", err, common.asJSON)
+					}
+				}
+				res, err := skills.MatchSkillsForPresetOrDomains(cmd.Context(), repo, skills.PresetOrDomainsMatchOptions{
+					Preset:           presetFlag,
+					Domains:          requestedDomains,
+					Harnesses:        selectedHarnesses,
+					HomeDir:          homeDir,
+					Limit:            skills.Int(effectiveLimit),
+					CacheDirOverride: strings.TrimSpace(cacheDirFlag),
+				})
+				if err != nil {
+					return a.emitError("skills match", err, common.asJSON)
+				}
+				var pauseExitErr error
+				if res.PauseRequired && strings.ToLower(strings.TrimSpace(res.OrchestrationMode)) != "single-agent" {
+					pauseExitErr = &exitError{code: ExitCodePauseRequired, reported: true}
+				}
+				if common.asJSON {
+					if err := a.emitCommandJSON("skills match", res); err != nil {
+						return err
+					}
+					return pauseExitErr
+				}
+				a.renderPresetMatchTable(res)
+				return pauseExitErr
+			}
+
 			if fromDiff {
 				opts := skills.MatchFromDiffOptions{
-					Harnesses:        harnesses,
+					Harnesses:        selectedHarnesses,
 					HomeDir:          homeDir,
 					Limit:            skills.Int(effectiveLimit),
 					CacheDirOverride: strings.TrimSpace(cacheDirFlag),
@@ -176,7 +247,15 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 					tailorByDomain[tr.Domain] = tr
 				}
 
-				rows := make([][3]string, 0, len(routing.Domains)+len(inventory.Warnings)+4)
+				rows := make([][3]string, 0, len(routing.Domains)+len(inventory.Warnings)+6)
+				if routing.CoordinatorRecommendation != nil {
+					rec := routing.CoordinatorRecommendation.RedactedCopy()
+					rows = append(rows, [3]string{
+						"COORD",
+						rec.Phase,
+						fmt.Sprintf("%s/%s (%s)", sanitizeTerminalText(rec.Tier), sanitizeTerminalText(rec.Effort), sanitizeTerminalText(rec.Reason)),
+					})
+				}
 				if len(routing.Domains) == 0 {
 					rows = append(rows, [3]string{"INFO", "from-diff", "no reviewable changed files found"})
 				} else {
@@ -189,15 +268,17 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 						})
 					}
 					for _, dom := range routing.Domains {
+						tierTag := formatTierEffortTag(dom.RecommendedModelTier, dom.RecommendedEffort)
 						switch {
 						case dom.Matched && dom.TailoredSkill != nil:
 							ts := dom.TailoredSkill
 							rows = append(rows, [3]string{
 								"MATCH",
 								dom.Domain,
-								fmt.Sprintf("%s [%s] \u2014 %s",
+								fmt.Sprintf("%s [%s]%s \u2014 %s",
 									sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(ts.Name)),
 									sanitizeTerminalText(ts.Storage),
+									tierTag,
 									sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(ts.Path)),
 								),
 							})
@@ -206,11 +287,18 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 							rows = append(rows, [3]string{
 								"MATCH",
 								dom.Domain,
-								fmt.Sprintf("%s (%.2f) \u2014 %s",
+								fmt.Sprintf("%s (%.2f)%s \u2014 %s",
 									sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(top.Skill.Name)),
 									top.Score,
+									tierTag,
 									sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(top.Skill.Path)),
 								),
+							})
+						case dom.Source == "blueprint":
+							rows = append(rows, [3]string{
+								"MATCH",
+								dom.Domain,
+								fmt.Sprintf("embedded blueprint%s", tierTag),
 							})
 						case dom.Source == "tailor_required":
 							status := "TAILOR"
@@ -218,9 +306,10 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 								status = "INFO"
 							}
 							tr := tailorByDomain[dom.Domain]
-							detail := fmt.Sprintf("%s (storage=%s) \u2014 run: %s",
+							detail := fmt.Sprintf("%s (storage=%s)%s \u2014 run: %s",
 								sanitizeTerminalText(dom.TailorReason),
 								sanitizeTerminalText(tr.Storage),
+								tierTag,
 								sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(tr.BriefCommand)),
 							)
 							if len(tr.ValidationErrors) > 0 {
@@ -232,9 +321,9 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 							if isSingleAgent {
 								status = "INFO"
 							}
-							detail := fmt.Sprintf("unmatched (query: %s)", sanitizeTerminalText(dom.Query))
+							detail := fmt.Sprintf("unmatched%s (query: %s)", tierTag, sanitizeTerminalText(dom.Query))
 							if dom.TailorReason != "" {
-								detail = fmt.Sprintf("%s (query: %s)", sanitizeTerminalText(dom.TailorReason), sanitizeTerminalText(dom.Query))
+								detail = fmt.Sprintf("%s%s (query: %s)", sanitizeTerminalText(dom.TailorReason), tierTag, sanitizeTerminalText(dom.Query))
 							}
 							rows = append(rows, [3]string{status, dom.Domain, detail})
 						}
@@ -287,7 +376,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 
 			inventory, err := skills.DiscoverSkills(cmd.Context(), skills.DiscoverOptions{
 				RepoRoot:       repo,
-				Harnesses:      harnesses,
+				Harnesses:      selectedHarnesses,
 				HomeDir:        homeDir,
 				IncludeManaged: false,
 			})
@@ -312,6 +401,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 					if desc != "" {
 						detail = fmt.Sprintf("%s \u2014 %s", pathText, desc)
 					}
+					detail += formatTierEffortTag(m.Skill.RecommendedModelTier, m.Skill.RecommendedEffort)
 					rows = append(rows, [3]string{fmt.Sprintf("#%d (%.2f)", i+1, m.Score), sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(m.Skill.Name)), detail})
 				}
 			} else {
@@ -329,11 +419,129 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&fromDiff, "from-diff", false, "Infer domains from non-exempt changed files in the current git diff and working tree.")
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref for --from-diff (default: configured git.default_branch).")
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
-	cmd.Flags().IntVar(&limitFlag, "limit", 0, "Maximum number of ranked matches to return per query/domain (default: 5, or 3 with --from-diff).")
-	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, fmt.Sprintf("Filter to specific harness ID(s) (%s; repeatable or comma-separated).", strings.Join(config.ValidHarnesses, ", ")))
+	cmd.Flags().IntVar(&limitFlag, "limit", 0, "Maximum number of ranked matches to return per query/domain (default: 5, or 3 with --from-diff/--preset/--domain).")
+	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, fmt.Sprintf("Filter to specific harness ID(s) (%s; repeatable or comma-separated; falls back to STEWARDKIT_HARNESS).", strings.Join(config.ValidHarnesses, ", ")))
+	cmd.Flags().StringArrayVar(&domainFlags, "domain", nil, "Explicit specialist domain slug(s) to resolve into a crew (repeatable or comma-separated; composable with --preset).")
+	cmd.Flags().StringVar(&presetFlag, "preset", "", fmt.Sprintf("Named /swarm SDLC playbook preset (%s; composable with --domain).", strings.Join(skills.CanonicalSwarmPresetNames(), ", ")))
 	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override external tailored specialist cache directory.")
 	common.bind(cmd.Flags(), "Output ranked matches as JSON.")
 	return cmd
+}
+
+func (a *App) renderPresetMatchTable(res skills.PresetMatchResult) {
+	red := res.RedactedCopy()
+	rows := make([][3]string, 0, len(red.Domains)+len(red.Phases)+len(red.Warnings)+6)
+	if red.Preset != "" {
+		rows = append(rows, [3]string{
+			"PRESET",
+			red.Preset,
+			sanitizeTerminalText(red.PresetDescription),
+		})
+	}
+	if red.CoordinatorRecommendation != nil {
+		rec := red.CoordinatorRecommendation
+		rows = append(rows, [3]string{
+			"COORD",
+			rec.Phase,
+			fmt.Sprintf("%s/%s (%s)", sanitizeTerminalText(rec.Tier), sanitizeTerminalText(rec.Effort), sanitizeTerminalText(rec.Reason)),
+		})
+	}
+	for _, ph := range red.Phases {
+		rows = append(rows, [3]string{
+			"PHASE",
+			sanitizeTerminalText(ph.Name),
+			strings.Join(ph.Domains, ", "),
+		})
+	}
+	if len(red.TierMap) > 0 {
+		var hList []string
+		for _, h := range harnesses.CanonicalIDs() {
+			if hm, ok := red.TierMap[h]; ok && !hm.IsEmpty() {
+				hList = append(hList, h)
+			}
+		}
+		if len(hList) > 0 {
+			rows = append(rows, [3]string{"INFO", "tier_map", strings.Join(hList, ", ")})
+		}
+	}
+	tailorByDomain := make(map[string]skills.TailorRequiredDomain, len(red.TailorRequiredDomains))
+	for _, tr := range red.TailorRequiredDomains {
+		tailorByDomain[tr.Domain] = tr
+	}
+	isSingleAgent := red.OrchestrationMode == "single-agent"
+	for _, dom := range red.Domains {
+		tierTag := formatTierEffortTag(dom.RecommendedModelTier, dom.RecommendedEffort)
+		authTag := ""
+		if dom.WriteAuthority != "" {
+			authTag = fmt.Sprintf(" (%s)", sanitizeTerminalText(dom.WriteAuthority))
+		}
+		switch {
+		case dom.Matched && dom.TailoredSkill != nil:
+			ts := dom.TailoredSkill
+			rows = append(rows, [3]string{
+				"MATCH",
+				dom.Domain,
+				fmt.Sprintf("%s [%s]%s%s \u2014 %s",
+					sanitizeTerminalText(ts.Name),
+					sanitizeTerminalText(ts.Storage),
+					tierTag,
+					authTag,
+					sanitizeTerminalText(ts.Path),
+				),
+			})
+		case dom.Matched && len(dom.Matches) > 0:
+			top := dom.Matches[0]
+			rows = append(rows, [3]string{
+				"MATCH",
+				dom.Domain,
+				fmt.Sprintf("%s (%.2f)%s%s \u2014 %s",
+					sanitizeTerminalText(top.Name),
+					top.Score,
+					tierTag,
+					authTag,
+					sanitizeTerminalText(top.Path),
+				),
+			})
+		case dom.Source == "blueprint":
+			rows = append(rows, [3]string{
+				"MATCH",
+				dom.Domain,
+				fmt.Sprintf("embedded blueprint%s%s", tierTag, authTag),
+			})
+		case dom.Source == "tailor_required":
+			st := "TAILOR"
+			if isSingleAgent {
+				st = "INFO"
+			}
+			tr := tailorByDomain[dom.Domain]
+			rows = append(rows, [3]string{
+				st,
+				dom.Domain,
+				fmt.Sprintf("%s (storage=%s)%s%s \u2014 run: %s",
+					sanitizeTerminalText(dom.TailorReason),
+					sanitizeTerminalText(tr.Storage),
+					tierTag,
+					authTag,
+					sanitizeTerminalText(tr.BriefCommand),
+				),
+			})
+		default:
+			st := "WARN"
+			if isSingleAgent {
+				st = "INFO"
+			}
+			rows = append(rows, [3]string{
+				st,
+				dom.Domain,
+				fmt.Sprintf("unmatched%s%s (query: %s)", tierTag, authTag, sanitizeTerminalText(dom.Query)),
+			})
+		}
+	}
+	if red.SingleAgentNotes != "" {
+		rows = append(rows, [3]string{"INFO", "single_agent", sanitizeTerminalText(red.SingleAgentNotes)})
+	}
+	rows = appendSkillWarningRows(rows, red.Warnings)
+	printTable(a.Stdout, rows)
 }
 
 func (a *App) newSkillsSyncMetadataCommand() *cobra.Command {
@@ -431,19 +639,27 @@ func resolveOptionalHarnesses(flags *pflag.FlagSet, rawValues []string) ([]strin
 	return parseStrictHarnessFlags(rawValues)
 }
 
+func resolveOptionalHarnessesWithEnv(flags *pflag.FlagSet, rawValues []string) ([]string, error) {
+	return skills.ResolveHarnessFilter(rawValues, flags.Changed("harness"), nil)
+}
+
 func parseStrictHarnessFlags(rawValues []string) ([]string, error) {
+	return skills.ParseStrictHarnessFilter(rawValues)
+}
+
+func parseStrictDomainFlags(rawValues []string) ([]string, error) {
 	out := make([]string, 0, len(rawValues))
 	for _, item := range rawValues {
 		for _, part := range strings.Split(item, ",") {
 			cleaned := strings.TrimSpace(part)
 			if cleaned == "" {
-				return nil, &skills.SkillsError{Msg: "harness ID must be non-empty"}
+				return nil, &skills.SkillsError{Msg: "domain slug must be non-empty"}
 			}
 			out = append(out, cleaned)
 		}
 	}
 	if len(out) == 0 {
-		return nil, &skills.SkillsError{Msg: "at least one harness must be specified"}
+		return nil, &skills.SkillsError{Msg: "at least one domain must be specified"}
 	}
-	return out, nil
+	return skills.NormalizeRequestedDomains(out)
 }

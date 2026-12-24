@@ -321,6 +321,24 @@ func parseEnumStringStrict(fieldName string, validValues []string) func(any) (st
 	}
 }
 
+func parseStrictEnumString(fieldName string, validValues []string) func(any) (string, error) {
+	return func(raw any) (string, error) {
+		s, err := parseStringStrict(raw, fieldName)
+		if err != nil {
+			return "", newConfigError("%s must be one of %s (got %v)", fieldName, strings.Join(validValues, ", "), raw)
+		}
+		if !slices.Contains(validValues, s) {
+			return "", newConfigError(
+				"%s must be one of %s (got %q)",
+				fieldName,
+				strings.Join(validValues, ", "),
+				prescreens.RedactSecretsInText(s),
+			)
+		}
+		return s, nil
+	}
+}
+
 func parseStringStrictWithErr(fieldName, errMsg string) func(any) (string, error) {
 	return func(raw any) (string, error) {
 		s, err := parseStringStrict(raw, fieldName)
@@ -381,6 +399,10 @@ func derefValidatedValue(v any) any {
 		return slices.Clone(*p)
 	case []string:
 		return slices.Clone(p)
+	case *map[string]HarnessTierMap:
+		return CloneTierMap(*p)
+	case map[string]HarnessTierMap:
+		return CloneTierMap(p)
 	default:
 		return v
 	}
@@ -791,6 +813,10 @@ func parseUserBarAndDocs(barRaw, docsRaw map[string]any) (map[string]any, map[st
 		parseOptionalField(barRaw, "performance_audit", "bar.performance_audit", parseBoolStrict, &barChecked.PerformanceAudit),
 		parseOptionalStrictEnumField(barRaw, "performance_audit_mode", "bar.performance_audit_mode", ValidAuditModes, &barChecked.PerformanceAuditMode),
 		parseOptionalField(barRaw, "performance_audit_paths", "bar.performance_audit_paths", parseStringSliceStrict, &barChecked.PerformanceAuditPaths),
+		parseOptionalStrictEnumField(barRaw, "verifier_audit_mode", "bar.verifier_audit_mode", ValidAuditModes, &barChecked.VerifierAuditMode),
+		parseOptionalField(barRaw, "verifier_audit_paths", "bar.verifier_audit_paths", parseStringSliceStrict, &barChecked.VerifierAuditPaths),
+		parseOptionalStrictEnumField(barRaw, "release_audit_mode", "bar.release_audit_mode", ValidAuditModes, &barChecked.ReleaseAuditMode),
+		parseOptionalField(barRaw, "release_audit_paths", "bar.release_audit_paths", parseStringSliceStrict, &barChecked.ReleaseAuditPaths),
 	), barChecked.Validate,
 		validatedField{"security_audit", &barChecked.SecurityAudit},
 		validatedField{"security_audit_mode", &barChecked.SecurityAuditMode},
@@ -798,6 +824,10 @@ func parseUserBarAndDocs(barRaw, docsRaw map[string]any) (map[string]any, map[st
 		validatedField{"performance_audit", &barChecked.PerformanceAudit},
 		validatedField{"performance_audit_mode", &barChecked.PerformanceAuditMode},
 		validatedField{"performance_audit_paths", &barChecked.PerformanceAuditPaths},
+		validatedField{"verifier_audit_mode", &barChecked.VerifierAuditMode},
+		validatedField{"verifier_audit_paths", &barChecked.VerifierAuditPaths},
+		validatedField{"release_audit_mode", &barChecked.ReleaseAuditMode},
+		validatedField{"release_audit_paths", &barChecked.ReleaseAuditPaths},
 	)
 	if err != nil {
 		return nil, nil, err
@@ -819,17 +849,37 @@ func parseUserBarAndDocs(barRaw, docsRaw map[string]any) (map[string]any, map[st
 
 func parseUserSpecialistsAndSimplify(specialistsRaw, simplifyRaw map[string]any) (map[string]any, map[string]any, error) {
 	specChecked := DefaultSpecialistsConfig()
+	var tierMapErr error
+	if rawTM, ok := specialistsRaw["tier_map"]; ok {
+		parsedTM, err := ParseTierMapRaw(rawTM)
+		if err != nil {
+			tierMapErr = err
+		} else {
+			specChecked.TierMap = parsedTM
+		}
+	}
 	specValid, err := validateAndCollectUserSection(
 		specialistsRaw,
-		parseSharedSpecialistsFields(specialistsRaw, &specChecked),
+		firstError(
+			parseSharedSpecialistsFields(specialistsRaw, &specChecked),
+			parseOptionalStrictEnumField(specialistsRaw, "model_routing", "specialists.model_routing", ValidModelRoutingModes, &specChecked.ModelRouting),
+			parseOptionalStrictEnumField(specialistsRaw, "coordinator_model_routing", "specialists.coordinator_model_routing", ValidCoordinatorModelRoutingModes, &specChecked.CoordinatorModelRouting),
+			tierMapErr,
+		),
 		specChecked.Validate,
 		validatedField{"tailor_missing", &specChecked.TailorMissing},
 		validatedField{"min_match_score", &specChecked.MinMatchScore},
 		validatedField{"ttl_days", &specChecked.TTLDays},
 		validatedField{"installed_stale_days", &specChecked.InstalledStaleDays},
+		validatedField{"model_routing", &specChecked.ModelRouting},
+		validatedField{"coordinator_model_routing", &specChecked.CoordinatorModelRouting},
+		validatedField{"tier_map", &specChecked.TierMap},
 	)
 	if err != nil {
 		return nil, nil, err
+	}
+	if tm, ok := specValid["tier_map"].(map[string]HarnessTierMap); ok && len(tm) == 0 {
+		delete(specValid, "tier_map")
 	}
 
 	simpChecked := DefaultSimplifyConfig("standard")
@@ -948,65 +998,66 @@ func loadLocalOverrideTables(localFile string) (
 	gitOv map[string]any,
 	docsOv map[string]any,
 	hygieneOv map[string]any,
+	specialistsOv map[string]any,
 	applied []string,
 	err error,
 ) {
 	rawLocal, err := ExpandUser(localFile)
 	if err != nil {
-		return nil, nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config path %s: %v", localFile, err)
+		return nil, nil, nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config path %s: %v", localFile, err)
 	}
 	rawParent := fsutil.RawParentDir(rawLocal)
 	parentResolved, err := fsutil.ResolveDirStrictCycles(rawParent)
 	if err != nil {
-		return nil, nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config directory %s: %v", rawLocal, err)
+		return nil, nil, nil, nil, nil, nil, wrapConfigError(err, "unable to resolve local config directory %s: %v", rawLocal, err)
 	}
 	parentInfo, statErr := os.Stat(parentResolved)
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
 			if _, lerr := os.Lstat(rawParent); lerr == nil {
-				return nil, nil, nil, nil, nil, wrapConfigError(statErr, "unable to resolve local config directory %s: %v", rawParent, statErr)
+				return nil, nil, nil, nil, nil, nil, wrapConfigError(statErr, "unable to resolve local config directory %s: %v", rawParent, statErr)
 			}
-			return map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
+			return map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
 		}
-		return nil, nil, nil, nil, nil, wrapConfigError(statErr, "unable to resolve local config directory %s: %v", rawParent, statErr)
+		return nil, nil, nil, nil, nil, nil, wrapConfigError(statErr, "unable to resolve local config directory %s: %v", rawParent, statErr)
 	}
 	if !parentInfo.IsDir() {
-		return nil, nil, nil, nil, nil, newConfigError("local config directory is not a directory: %s", rawParent)
+		return nil, nil, nil, nil, nil, nil, newConfigError("local config directory is not a directory: %s", rawParent)
 	}
 
 	rawText, err := fsutil.ReadRegularUTF8InRoot(parentResolved, filepath.Base(rawLocal), MaxConfigBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
+			return map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
 		}
 		if errors.Is(err, fsutil.ErrNotRegularFile) {
-			return nil, nil, nil, nil, nil, newConfigError("local config path must be a regular file: %s", localFile)
+			return nil, nil, nil, nil, nil, nil, newConfigError("local config path must be a regular file: %s", localFile)
 		}
 		if errors.Is(err, fsutil.ErrSymlinkOrJunction) || errors.Is(err, fsutil.ErrPathEscapesRoot) {
-			return nil, nil, nil, nil, nil, wrapConfigError(err, "%v", err)
+			return nil, nil, nil, nil, nil, nil, wrapConfigError(err, "%v", err)
 		}
-		return nil, nil, nil, nil, nil, wrapConfigError(err, "unable to read %s: %v", localFile, err)
+		return nil, nil, nil, nil, nil, nil, wrapConfigError(err, "unable to read %s: %v", localFile, err)
 	}
 
 	data, err := decodeTOMLMap(rawText, localFile)
 	if err != nil {
-		return nil, nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, nil, err
 	}
 
 	unknownRoot := sortedUnknownKeys(data, rootKeys)
 	if len(unknownRoot) > 0 {
-		return nil, nil, nil, nil, nil, newConfigError(
+		return nil, nil, nil, nil, nil, nil, newConfigError(
 			"unknown top-level key(s) in %s: %s (all settings live under [stewardkit])",
 			localFile, strings.Join(unknownRoot, ", "),
 		)
 	}
 	rawWK, hasWK := data["stewardkit"]
 	if !hasWK {
-		return map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
+		return map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}, []string{}, nil
 	}
 	wk, ok := rawWK.(map[string]any)
 	if !ok {
-		return nil, nil, nil, nil, nil, newConfigError("[stewardkit] in %s must be a table", localFile)
+		return nil, nil, nil, nil, nil, nil, newConfigError("[stewardkit] in %s must be a table", localFile)
 	}
 
 	lockedTables := sortedMatchingKeys(wk, localLockedTables)
@@ -1015,7 +1066,7 @@ func loadLocalOverrideTables(localFile string) (
 		for i, t := range lockedTables {
 			labels[i] = fmt.Sprintf("[stewardkit.%s]", t)
 		}
-		return nil, nil, nil, nil, nil, newConfigError(
+		return nil, nil, nil, nil, nil, nil, newConfigError(
 			"%s in %s is locked to shared %s and cannot be overridden locally",
 			strings.Join(labels, ", "), localFile, ConfigFilename,
 		)
@@ -1023,7 +1074,7 @@ func loadLocalOverrideTables(localFile string) (
 
 	lockedWK := sortedMatchingKeys(wk, localLockedStewardkitKeys)
 	if len(lockedWK) > 0 {
-		return nil, nil, nil, nil, nil, newConfigError(
+		return nil, nil, nil, nil, nil, nil, newConfigError(
 			"[stewardkit] key(s) %s in %s are locked to shared %s and cannot be overridden locally",
 			strings.Join(lockedWK, ", "), localFile, ConfigFilename,
 		)
@@ -1031,7 +1082,7 @@ func loadLocalOverrideTables(localFile string) (
 
 	unknownWK := sortedUnknownKeys(wk, stewardkitKeys)
 	if len(unknownWK) > 0 {
-		return nil, nil, nil, nil, nil, newConfigError(
+		return nil, nil, nil, nil, nil, nil, newConfigError(
 			"unknown [stewardkit] key(s) in %s: %s",
 			localFile, strings.Join(unknownWK, ", "),
 		)
@@ -1039,15 +1090,19 @@ func loadLocalOverrideTables(localFile string) (
 
 	gitOv, err = extractLocalTableOverrides(wk, "git", localLockedGitKeys, gitKeys, localFile)
 	if err != nil {
-		return nil, nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, nil, err
 	}
 	docsOv, err = extractLocalTableOverrides(wk, "docs", localLockedDocsKeys, docsKeys, localFile)
 	if err != nil {
-		return nil, nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, nil, err
 	}
 	hygieneOv, err = extractLocalTableOverrides(wk, "hygiene", localLockedHygieneKeys, hygieneKeys, localFile)
 	if err != nil {
-		return nil, nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, nil, err
+	}
+	specialistsOv, err = extractLocalTableOverrides(wk, "specialists", localLockedSpecialistsKeys, localSpecialistsAllKeys, localFile)
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, err
 	}
 
 	wkOv = map[string]any{}
@@ -1078,12 +1133,17 @@ func loadLocalOverrideTables(localFile string) (
 			applied = append(applied, "hygiene."+key)
 		}
 	}
+	for _, key := range []string{"model_routing", "coordinator_model_routing", "tier_map"} {
+		if _, ok := specialistsOv[key]; ok {
+			applied = append(applied, "specialists."+key)
+		}
+	}
 
-	return wkOv, gitOv, docsOv, hygieneOv, applied, nil
+	return wkOv, gitOv, docsOv, hygieneOv, specialistsOv, applied, nil
 }
 
 func applyLocalOverrides(baseCfg *Config, localFile string) (*Config, error) {
-	wkOv, gitOv, docsOv, hygOv, applied, err := loadLocalOverrideTables(localFile)
+	wkOv, gitOv, docsOv, hygOv, specOv, applied, err := loadLocalOverrideTables(localFile)
 	if err != nil {
 		return nil, err
 	}
@@ -1095,6 +1155,10 @@ func applyLocalOverrides(baseCfg *Config, localFile string) (*Config, error) {
 	merged.Harnesses = slices.Clone(baseCfg.Harnesses)
 	merged.ConfigWarnings = slices.Clone(baseCfg.ConfigWarnings)
 	merged.Git.BlockedStagedGlobs = slices.Clone(baseCfg.Git.BlockedStagedGlobs)
+	merged.Bar.SecurityAuditPaths = slices.Clone(baseCfg.Bar.SecurityAuditPaths)
+	merged.Bar.PerformanceAuditPaths = slices.Clone(baseCfg.Bar.PerformanceAuditPaths)
+	merged.Bar.VerifierAuditPaths = slices.Clone(baseCfg.Bar.VerifierAuditPaths)
+	merged.Bar.ReleaseAuditPaths = slices.Clone(baseCfg.Bar.ReleaseAuditPaths)
 	merged.Bar.ProtectedFiles = slices.Clone(baseCfg.Bar.ProtectedFiles)
 	merged.Bar.ExemptReviewFiles = slices.Clone(baseCfg.Bar.ExemptReviewFiles)
 	merged.Bar.BlockedNewGlobs = slices.Clone(baseCfg.Bar.BlockedNewGlobs)
@@ -1102,6 +1166,7 @@ func applyLocalOverrides(baseCfg *Config, localFile string) (*Config, error) {
 	merged.Tests.Roots = slices.Clone(baseCfg.Tests.Roots)
 	merged.Tests.IgnoreGlobs = slices.Clone(baseCfg.Tests.IgnoreGlobs)
 	merged.Tests.Command = slices.Clone(baseCfg.Tests.Command)
+	merged.Specialists = baseCfg.Specialists.Clone()
 	merged.Simplify.IgnoreGlobs = slices.Clone(baseCfg.Simplify.IgnoreGlobs)
 	merged.Projectless.ExcludePaths = slices.Clone(baseCfg.Projectless.ExcludePaths)
 
@@ -1128,6 +1193,29 @@ func applyLocalOverrides(baseCfg *Config, localFile string) (*Config, error) {
 	}
 	if err := parseOptionalField(hygOv, "allow_overnight_loops", "hygiene.allow_overnight_loops", parseBoolStrict, &merged.Hygiene.AllowOvernightLoops); err != nil {
 		return nil, err
+	}
+	if err := parseOptionalStrictEnumField(specOv, "model_routing", "specialists.model_routing", ValidModelRoutingModes, &merged.Specialists.ModelRouting); err != nil {
+		return nil, err
+	}
+	if err := parseOptionalStrictEnumField(specOv, "coordinator_model_routing", "specialists.coordinator_model_routing", ValidCoordinatorModelRoutingModes, &merged.Specialists.CoordinatorModelRouting); err != nil {
+		return nil, err
+	}
+	if rawTM, ok := specOv["tier_map"]; ok {
+		localTM, err := ParseTierMapRaw(rawTM)
+		if err != nil {
+			return nil, err
+		}
+		if len(localTM) > 0 {
+			merged.Specialists.TierMap = MergeTierMaps(merged.Specialists.TierMap, localTM)
+		} else {
+			filtered := make([]string, 0, len(applied))
+			for _, k := range applied {
+				if k != "specialists.tier_map" {
+					filtered = append(filtered, k)
+				}
+			}
+			applied = filtered
+		}
 	}
 
 	appliedSet := toSet(applied...)
@@ -1257,6 +1345,8 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	barCfg.RealCasesOnly = pdef.BarRealCasesOnly
 	barCfg.NoTestFiguresInDocs = pdef.BarNoTestFiguresInDocs
 	barCfg.RequireTestsDocParity = pdef.BarRequireTestsDocParity
+	barCfg.VerifierAuditMode = pdef.BarVerifierAuditMode
+	barCfg.ReleaseAuditMode = pdef.BarReleaseAuditMode
 	if v, ok := uBar["security_audit"].(bool); ok {
 		barCfg.SecurityAudit = v
 	}
@@ -1275,6 +1365,18 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	if v, ok := uBar["performance_audit_paths"].([]string); ok {
 		barCfg.PerformanceAuditPaths = slices.Clone(v)
 	}
+	if v, ok := uBar["verifier_audit_mode"].(string); ok {
+		barCfg.VerifierAuditMode = v
+	}
+	if v, ok := uBar["verifier_audit_paths"].([]string); ok {
+		barCfg.VerifierAuditPaths = slices.Clone(v)
+	}
+	if v, ok := uBar["release_audit_mode"].(string); ok {
+		barCfg.ReleaseAuditMode = v
+	}
+	if v, ok := uBar["release_audit_paths"].([]string); ok {
+		barCfg.ReleaseAuditPaths = slices.Clone(v)
+	}
 
 	// Global Mode ALWAYS forces storage = "cache" and repo_dir = DefaultSpecialistsRepoDir.
 	specCfg := DefaultSpecialistsConfig()
@@ -1289,6 +1391,15 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	}
 	if v, ok := uSpec["installed_stale_days"].(int); ok {
 		specCfg.InstalledStaleDays = v
+	}
+	if v, ok := uSpec["model_routing"].(string); ok {
+		specCfg.ModelRouting = v
+	}
+	if v, ok := uSpec["coordinator_model_routing"].(string); ok {
+		specCfg.CoordinatorModelRouting = v
+	}
+	if v, ok := uSpec["tier_map"].(map[string]HarnessTierMap); ok && len(v) > 0 {
+		specCfg.TierMap = CloneTierMap(v)
 	}
 
 	simpCfg := DefaultSimplifyConfig(profile)
@@ -1334,6 +1445,10 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		"performance_audit",
 		"performance_audit_mode",
 		"performance_audit_paths",
+		"verifier_audit_mode",
+		"verifier_audit_paths",
+		"release_audit_mode",
+		"release_audit_paths",
 	} {
 		if _, ok := uBar[key]; ok {
 			userOverrides = append(userOverrides, "bar."+key)
@@ -1344,7 +1459,15 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 			userOverrides = append(userOverrides, "docs."+key)
 		}
 	}
-	for _, key := range []string{"tailor_missing", "min_match_score", "ttl_days", "installed_stale_days"} {
+	for _, key := range []string{
+		"tailor_missing",
+		"min_match_score",
+		"ttl_days",
+		"installed_stale_days",
+		"model_routing",
+		"coordinator_model_routing",
+		"tier_map",
+	} {
 		if _, ok := uSpec[key]; ok {
 			userOverrides = append(userOverrides, "specialists."+key)
 		}
@@ -1403,63 +1526,70 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	}
 
 	sources := map[string]string{
-		"schema_version":                       srcIf(uWK, "schema_version", "user", "default"),
-		"profile":                              srcIf(uWK, "profile", "user", "default"),
-		"orchestration_mode":                   srcIf(uWK, "orchestration_mode", "user", "profile"),
-		"require_specialist_skills":            srcIf(uWK, "require_specialist_skills", "user", "profile"),
-		"harnesses":                            "default",
-		"antigravity_file":                     "default",
-		"junie_legacy_guidelines":              "default",
-		"copilot_apply_to":                     "default",
-		"skills_mode":                          "default",
-		"recommended_specialist_catalog":       srcIf(uWK, "recommended_specialist_catalog", "user", "default"),
-		"git.default_branch":                   "default",
-		"git.delivery_mode":                    srcIf(uGit, "delivery_mode", "user", "profile"),
-		"git.merge_strategy":                   "default",
-		"git.push_policy":                      srcIf(uGit, "push_policy", "user", "default"),
-		"git.blocked_staged_globs":             srcIf(uGit, "blocked_staged_globs", "user", "default"),
-		"hygiene.min_free_disk_gb":             srcIf(uHyg, "min_free_disk_gb", "user", "default"),
-		"hygiene.disk_check_path":              srcIf(uHyg, "disk_check_path", "user", "default"),
-		"hygiene.max_followups_before_checkin": srcIf(uHyg, "max_followups_before_checkin", "user", "profile"),
-		"hygiene.allow_overnight_loops":        srcIf(uHyg, "allow_overnight_loops", "user", "profile"),
-		"bar.real_cases_only":                  "profile",
-		"bar.no_test_figures_in_docs":          "profile",
-		"bar.require_tests_doc_parity":         "profile",
-		"bar.security_audit":                   srcIf(uBar, "security_audit", "user", "default"),
-		"bar.security_audit_mode":              srcIf(uBar, "security_audit_mode", "user", "default"),
-		"bar.security_audit_paths":             srcIf(uBar, "security_audit_paths", "user", "default"),
-		"bar.performance_audit":                srcIf(uBar, "performance_audit", "user", "default"),
-		"bar.performance_audit_mode":           srcIf(uBar, "performance_audit_mode", "user", "default"),
-		"bar.performance_audit_paths":          srcIf(uBar, "performance_audit_paths", "user", "default"),
-		"bar.protected_files":                  "default",
-		"bar.exempt_review_files":              "default",
-		"bar.blocked_new_globs":                "default",
-		"bar.ratchet_no_growth_globs":          "default",
-		"docs.intent":                          "default",
-		"docs.how_it_works":                    "default",
-		"docs.tests":                           "default",
-		"docs.findings":                        "default",
-		"docs.nits_dir":                        "default",
-		"docs.timezone":                        srcIf(uDocs, "timezone", "user", "default"),
-		"docs.clock_format":                    srcIf(uDocs, "clock_format", "user", "default"),
-		"tests.roots":                          "default",
-		"tests.check_doc_readers":              "default",
-		"tests.ignore_globs":                   "default",
-		"tests.command":                        "default",
-		"specialists.tailor_missing":           srcIf(uSpec, "tailor_missing", "user", "default"),
-		"specialists.storage":                  "default",
-		"specialists.repo_dir":                 "default",
-		"specialists.min_match_score":          srcIf(uSpec, "min_match_score", "user", "default"),
-		"specialists.ttl_days":                 srcIf(uSpec, "ttl_days", "user", "default"),
-		"specialists.installed_stale_days":     srcIf(uSpec, "installed_stale_days", "user", "default"),
-		"simplify.auto_sweep":                  srcIf(uSimp, "auto_sweep", "user", "profile"),
-		"simplify.dedup_prescreen":             srcIf(uSimp, "dedup_prescreen", "user", "profile"),
-		"simplify.min_lines":                   srcIf(uSimp, "min_lines", "user", "default"),
-		"simplify.test_min_lines":              srcIf(uSimp, "test_min_lines", "user", "default"),
-		"simplify.min_tokens":                  srcIf(uSimp, "min_tokens", "user", "default"),
-		"simplify.ignore_globs":                srcIf(uSimp, "ignore_globs", "user", "default"),
-		"projectless.state_mode":               srcIf(uProjRaw, "state_mode", "user", "default"),
-		"projectless.exclude_paths":            srcIf(uProjRaw, "exclude_paths", "user", "default"),
+		"schema_version":                        srcIf(uWK, "schema_version", "user", "default"),
+		"profile":                               srcIf(uWK, "profile", "user", "default"),
+		"orchestration_mode":                    srcIf(uWK, "orchestration_mode", "user", "profile"),
+		"require_specialist_skills":             srcIf(uWK, "require_specialist_skills", "user", "profile"),
+		"harnesses":                             "default",
+		"antigravity_file":                      "default",
+		"junie_legacy_guidelines":               "default",
+		"copilot_apply_to":                      "default",
+		"skills_mode":                           "default",
+		"recommended_specialist_catalog":        srcIf(uWK, "recommended_specialist_catalog", "user", "default"),
+		"git.default_branch":                    "default",
+		"git.delivery_mode":                     srcIf(uGit, "delivery_mode", "user", "profile"),
+		"git.merge_strategy":                    "default",
+		"git.push_policy":                       srcIf(uGit, "push_policy", "user", "default"),
+		"git.blocked_staged_globs":              srcIf(uGit, "blocked_staged_globs", "user", "default"),
+		"hygiene.min_free_disk_gb":              srcIf(uHyg, "min_free_disk_gb", "user", "default"),
+		"hygiene.disk_check_path":               srcIf(uHyg, "disk_check_path", "user", "default"),
+		"hygiene.max_followups_before_checkin":  srcIf(uHyg, "max_followups_before_checkin", "user", "profile"),
+		"hygiene.allow_overnight_loops":         srcIf(uHyg, "allow_overnight_loops", "user", "profile"),
+		"bar.real_cases_only":                   "profile",
+		"bar.no_test_figures_in_docs":           "profile",
+		"bar.require_tests_doc_parity":          "profile",
+		"bar.security_audit":                    srcIf(uBar, "security_audit", "user", "default"),
+		"bar.security_audit_mode":               srcIf(uBar, "security_audit_mode", "user", "default"),
+		"bar.security_audit_paths":              srcIf(uBar, "security_audit_paths", "user", "default"),
+		"bar.performance_audit":                 srcIf(uBar, "performance_audit", "user", "default"),
+		"bar.performance_audit_mode":            srcIf(uBar, "performance_audit_mode", "user", "default"),
+		"bar.performance_audit_paths":           srcIf(uBar, "performance_audit_paths", "user", "default"),
+		"bar.verifier_audit_mode":               srcIf(uBar, "verifier_audit_mode", "user", "profile"),
+		"bar.verifier_audit_paths":              srcIf(uBar, "verifier_audit_paths", "user", "default"),
+		"bar.release_audit_mode":                srcIf(uBar, "release_audit_mode", "user", "profile"),
+		"bar.release_audit_paths":               srcIf(uBar, "release_audit_paths", "user", "default"),
+		"bar.protected_files":                   "default",
+		"bar.exempt_review_files":               "default",
+		"bar.blocked_new_globs":                 "default",
+		"bar.ratchet_no_growth_globs":           "default",
+		"docs.intent":                           "default",
+		"docs.how_it_works":                     "default",
+		"docs.tests":                            "default",
+		"docs.findings":                         "default",
+		"docs.nits_dir":                         "default",
+		"docs.timezone":                         srcIf(uDocs, "timezone", "user", "default"),
+		"docs.clock_format":                     srcIf(uDocs, "clock_format", "user", "default"),
+		"tests.roots":                           "default",
+		"tests.check_doc_readers":               "default",
+		"tests.ignore_globs":                    "default",
+		"tests.command":                         "default",
+		"specialists.tailor_missing":            srcIf(uSpec, "tailor_missing", "user", "default"),
+		"specialists.storage":                   "default",
+		"specialists.repo_dir":                  "default",
+		"specialists.min_match_score":           srcIf(uSpec, "min_match_score", "user", "default"),
+		"specialists.ttl_days":                  srcIf(uSpec, "ttl_days", "user", "default"),
+		"specialists.installed_stale_days":      srcIf(uSpec, "installed_stale_days", "user", "default"),
+		"specialists.model_routing":             srcIf(uSpec, "model_routing", "user", "default"),
+		"specialists.coordinator_model_routing": srcIf(uSpec, "coordinator_model_routing", "user", "default"),
+		"specialists.tier_map":                  srcIf(uSpec, "tier_map", "user", "default"),
+		"simplify.auto_sweep":                   srcIf(uSimp, "auto_sweep", "user", "profile"),
+		"simplify.dedup_prescreen":              srcIf(uSimp, "dedup_prescreen", "user", "profile"),
+		"simplify.min_lines":                    srcIf(uSimp, "min_lines", "user", "default"),
+		"simplify.test_min_lines":               srcIf(uSimp, "test_min_lines", "user", "default"),
+		"simplify.min_tokens":                   srcIf(uSimp, "min_tokens", "user", "default"),
+		"simplify.ignore_globs":                 srcIf(uSimp, "ignore_globs", "user", "default"),
+		"projectless.state_mode":                srcIf(uProjRaw, "state_mode", "user", "default"),
+		"projectless.exclude_paths":             srcIf(uProjRaw, "exclude_paths", "user", "default"),
 	}
 
 	if opts.DisableLocal || mode == ModeExcluded {
@@ -1546,7 +1676,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 			return nil, wrapConfigError(err, "unable to read %s: %v", cfgFile, err)
 		}
 	}
-	// Layer 2 (Project Mode): optional user-level fallbacks for ONLY the 8 personal/machine keys.
+	// Layer 2 (Project Mode): optional user-level fallbacks for ONLY the 11 personal/machine keys.
 	var userData *UserConfig
 	if !opts.DisableUser {
 		userData, err = LoadUserConfig(opts.resolveOpts())
@@ -1607,23 +1737,29 @@ type projectRawTables struct {
 }
 
 type projectLayeredValues struct {
-	orchMode     string
-	srcOrch      string
-	catalog      string
-	srcCat       string
-	pushPolicy   string
-	srcPush      string
-	timezone     string
-	srcTZ        string
-	clockFormat  string
-	srcClock     string
-	diskGB       float64
-	srcDiskGB    string
-	diskPath     string
-	srcDiskPath  string
-	overnight    bool
-	srcOvernight string
-	overrides    []string
+	orchMode                string
+	srcOrch                 string
+	catalog                 string
+	srcCat                  string
+	pushPolicy              string
+	srcPush                 string
+	timezone                string
+	srcTZ                   string
+	clockFormat             string
+	srcClock                string
+	diskGB                  float64
+	srcDiskGB               string
+	diskPath                string
+	srcDiskPath             string
+	overnight               bool
+	srcOvernight            string
+	modelRouting            string
+	srcModelRouting         string
+	coordinatorModelRouting string
+	srcCoordinatorRouting   string
+	tierMap                 map[string]HarnessTierMap
+	srcTierMap              string
+	overrides               []string
 }
 
 type projectCoreFields struct {
@@ -1674,6 +1810,18 @@ func extractProjectRawTables(
 		}
 	}
 
+	// Fail closed unconditionally if personal/local-only tier_map is placed in shared .stewardkit.toml.
+	if rawSpec, hasSpec := wk["specialists"]; hasSpec {
+		if specTbl, ok := rawSpec.(map[string]any); ok {
+			if _, hasTierMap := specTbl["tier_map"]; hasTierMap {
+				return projectRawTables{}, "", newConfigError(
+					"specialists.tier_map in %s is personal/local-only and cannot be set in shared %s (configure it in ~/.config/stewardkit/config.toml or gitignored %s)",
+					cfgFile, ConfigFilename, LocalConfigFilename,
+				)
+			}
+		}
+	}
+
 	tables := projectRawTables{wk: wk}
 	specs := []struct {
 		key     string
@@ -1703,9 +1851,9 @@ func resolveProjectLayeredFields(
 	pdef ProfilePreset,
 	userData *UserConfig,
 ) (projectLayeredValues, error) {
-	uWK, uGit, uHyg, uDocs := map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}
+	uWK, uGit, uHyg, uDocs, uSpec := map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}
 	if userData != nil {
-		uWK, uGit, uHyg, uDocs = userData.WK, userData.Git, userData.Hygiene, userData.Docs
+		uWK, uGit, uHyg, uDocs, uSpec = userData.WK, userData.Git, userData.Hygiene, userData.Docs, userData.Specialists
 	}
 
 	vals := projectLayeredValues{overrides: []string{}}
@@ -1718,8 +1866,16 @@ func resolveProjectLayeredFields(
 	resolveLayeredInto(&err, tables.hygiene, uHyg, "min_free_disk_gb", "hygiene.min_free_disk_gb", bindFieldParser("hygiene.min_free_disk_gb", parseFloatStrict), 5.0, "default", &vals.overrides, &vals.diskGB, &vals.srcDiskGB)
 	resolveLayeredInto(&err, tables.hygiene, uHyg, "disk_check_path", "hygiene.disk_check_path", bindFieldParser("hygiene.disk_check_path", parseStringStrict), "", "default", &vals.overrides, &vals.diskPath, &vals.srcDiskPath)
 	resolveLayeredInto(&err, tables.hygiene, uHyg, "allow_overnight_loops", "hygiene.allow_overnight_loops", bindFieldParser("hygiene.allow_overnight_loops", parseBoolStrict), pdef.HygieneAllowOvernightLoops, "profile", &vals.overrides, &vals.overnight, &vals.srcOvernight)
+	resolveLayeredInto(&err, tables.specialists, uSpec, "model_routing", "specialists.model_routing", parseStrictEnumString("specialists.model_routing", ValidModelRoutingModes), DefaultSpecialistsModelRouting, "default", &vals.overrides, &vals.modelRouting, &vals.srcModelRouting)
+	resolveLayeredInto(&err, tables.specialists, uSpec, "coordinator_model_routing", "specialists.coordinator_model_routing", parseStrictEnumString("specialists.coordinator_model_routing", ValidCoordinatorModelRoutingModes), DefaultSpecialistsCoordinatorModelRouting, "default", &vals.overrides, &vals.coordinatorModelRouting, &vals.srcCoordinatorRouting)
 	if err != nil {
 		return projectLayeredValues{}, err
+	}
+	vals.srcTierMap = "default"
+	if uTM, ok := uSpec["tier_map"].(map[string]HarnessTierMap); ok && len(uTM) > 0 {
+		vals.tierMap = CloneTierMap(uTM)
+		vals.srcTierMap = "user"
+		vals.overrides = append(vals.overrides, "specialists.tier_map")
 	}
 	return vals, nil
 }
@@ -1789,6 +1945,10 @@ func parseProjectDocsAndBar(
 		PerformanceAudit:      true,
 		PerformanceAuditMode:  DefaultAuditMode,
 		PerformanceAuditPaths: []string{},
+		VerifierAuditMode:     pdef.BarVerifierAuditMode,
+		VerifierAuditPaths:    []string{},
+		ReleaseAuditMode:      pdef.BarReleaseAuditMode,
+		ReleaseAuditPaths:     []string{},
 		ProtectedFiles:        []string{docsCfg.Intent},
 		ExemptReviewFiles:     defaultExempt,
 		BlockedNewGlobs:       []string{},
@@ -1804,6 +1964,10 @@ func parseProjectDocsAndBar(
 		parseOptionalField(barRaw, "performance_audit", "bar.performance_audit", parseBoolStrict, &barCfg.PerformanceAudit),
 		parseOptionalStrictEnumField(barRaw, "performance_audit_mode", "bar.performance_audit_mode", ValidAuditModes, &barCfg.PerformanceAuditMode),
 		parseOptionalField(barRaw, "performance_audit_paths", "bar.performance_audit_paths", parseStringSliceStrict, &barCfg.PerformanceAuditPaths),
+		parseOptionalStrictEnumField(barRaw, "verifier_audit_mode", "bar.verifier_audit_mode", ValidAuditModes, &barCfg.VerifierAuditMode),
+		parseOptionalField(barRaw, "verifier_audit_paths", "bar.verifier_audit_paths", parseStringSliceStrict, &barCfg.VerifierAuditPaths),
+		parseOptionalStrictEnumField(barRaw, "release_audit_mode", "bar.release_audit_mode", ValidAuditModes, &barCfg.ReleaseAuditMode),
+		parseOptionalField(barRaw, "release_audit_paths", "bar.release_audit_paths", parseStringSliceStrict, &barCfg.ReleaseAuditPaths),
 		parseOptionalField(barRaw, "protected_files", "bar.protected_files", parseStringSliceStrict, &barCfg.ProtectedFiles),
 		parseOptionalField(barRaw, "exempt_review_files", "bar.exempt_review_files", parseStringSliceStrict, &barCfg.ExemptReviewFiles),
 		parseOptionalField(barRaw, "blocked_new_globs", "bar.blocked_new_globs", parseStringSliceStrict, &barCfg.BlockedNewGlobs),
@@ -1817,10 +1981,15 @@ func parseProjectDocsAndBar(
 func parseProjectTestsAndSpecialists(
 	testsRaw, specialistsRaw, simplifyRaw map[string]any,
 	profile string,
+	layered projectLayeredValues,
 ) (TestsConfig, SpecialistsConfig, SimplifyConfig, error) {
 	testsCfg := DefaultTestsConfig()
-	// Project Mode owns [stewardkit.specialists] and [stewardkit.simplify] policy; user config never overrides them.
+	// Project Mode owns core [stewardkit.specialists] and [stewardkit.simplify] policy;
+	// only model_routing, coordinator_model_routing, and tier_map flow from user/local layers.
 	specCfg := DefaultSpecialistsConfig()
+	specCfg.ModelRouting = layered.modelRouting
+	specCfg.CoordinatorModelRouting = layered.coordinatorModelRouting
+	specCfg.TierMap = CloneTierMap(layered.tierMap)
 	simpCfg := DefaultSimplifyConfig(profile)
 	if err := firstError(
 		parseOptionalField(testsRaw, "roots", "tests.roots", parseStringSliceStrict, &testsCfg.Roots),
@@ -1881,63 +2050,70 @@ func buildProjectConfigSources(
 	uProjRaw map[string]any,
 ) map[string]string {
 	return map[string]string{
-		"schema_version":                       srcIf(tables.wk, "schema_version", "shared", "default"),
-		"profile":                              srcIf(tables.wk, "profile", "shared", "default"),
-		"orchestration_mode":                   layered.srcOrch,
-		"require_specialist_skills":            srcIf(tables.wk, "require_specialist_skills", "shared", "profile"),
-		"harnesses":                            srcIf(tables.wk, "harnesses", "shared", "default"),
-		"antigravity_file":                     srcIf(tables.wk, "antigravity_file", "shared", "default"),
-		"junie_legacy_guidelines":              srcIf(tables.wk, "junie_legacy_guidelines", "shared", "default"),
-		"copilot_apply_to":                     srcIf(tables.wk, "copilot_apply_to", "shared", "default"),
-		"skills_mode":                          srcIf(tables.wk, "skills_mode", "shared", "default"),
-		"recommended_specialist_catalog":       layered.srcCat,
-		"git.default_branch":                   srcIf(tables.git, "default_branch", "shared", "default"),
-		"git.delivery_mode":                    srcIf(tables.git, "delivery_mode", "shared", "profile"),
-		"git.merge_strategy":                   srcIf(tables.git, "merge_strategy", "shared", "default"),
-		"git.push_policy":                      layered.srcPush,
-		"git.blocked_staged_globs":             srcIf(tables.git, "blocked_staged_globs", "shared", "default"),
-		"hygiene.min_free_disk_gb":             layered.srcDiskGB,
-		"hygiene.disk_check_path":              layered.srcDiskPath,
-		"hygiene.max_followups_before_checkin": srcIf(tables.hygiene, "max_followups_before_checkin", "shared", "profile"),
-		"hygiene.allow_overnight_loops":        layered.srcOvernight,
-		"bar.real_cases_only":                  srcIf(tables.bar, "real_cases_only", "shared", "profile"),
-		"bar.no_test_figures_in_docs":          srcIf(tables.bar, "no_test_figures_in_docs", "shared", "profile"),
-		"bar.require_tests_doc_parity":         srcIf(tables.bar, "require_tests_doc_parity", "shared", "profile"),
-		"bar.security_audit":                   srcIf(tables.bar, "security_audit", "shared", "default"),
-		"bar.security_audit_mode":              srcIf(tables.bar, "security_audit_mode", "shared", "default"),
-		"bar.security_audit_paths":             srcIf(tables.bar, "security_audit_paths", "shared", "default"),
-		"bar.performance_audit":                srcIf(tables.bar, "performance_audit", "shared", "default"),
-		"bar.performance_audit_mode":           srcIf(tables.bar, "performance_audit_mode", "shared", "default"),
-		"bar.performance_audit_paths":          srcIf(tables.bar, "performance_audit_paths", "shared", "default"),
-		"bar.protected_files":                  srcIf(tables.bar, "protected_files", "shared", "default"),
-		"bar.exempt_review_files":              srcIf(tables.bar, "exempt_review_files", "shared", "default"),
-		"bar.blocked_new_globs":                srcIf(tables.bar, "blocked_new_globs", "shared", "default"),
-		"bar.ratchet_no_growth_globs":          srcIf(tables.bar, "ratchet_no_growth_globs", "shared", "default"),
-		"docs.intent":                          srcIf(tables.docs, "intent", "shared", "default"),
-		"docs.how_it_works":                    srcIf(tables.docs, "how_it_works", "shared", "default"),
-		"docs.tests":                           srcIf(tables.docs, "tests", "shared", "default"),
-		"docs.findings":                        srcIf(tables.docs, "findings", "shared", "default"),
-		"docs.nits_dir":                        srcIf(tables.docs, "nits_dir", "shared", "default"),
-		"docs.timezone":                        layered.srcTZ,
-		"docs.clock_format":                    layered.srcClock,
-		"tests.roots":                          srcIf(tables.tests, "roots", "shared", "default"),
-		"tests.check_doc_readers":              srcIf(tables.tests, "check_doc_readers", "shared", "default"),
-		"tests.ignore_globs":                   srcIf(tables.tests, "ignore_globs", "shared", "default"),
-		"tests.command":                        srcIf(tables.tests, "command", "shared", "default"),
-		"specialists.tailor_missing":           srcIf(tables.specialists, "tailor_missing", "shared", "default"),
-		"specialists.storage":                  srcIf(tables.specialists, "storage", "shared", "default"),
-		"specialists.repo_dir":                 srcIf(tables.specialists, "repo_dir", "shared", "default"),
-		"specialists.min_match_score":          srcIf(tables.specialists, "min_match_score", "shared", "default"),
-		"specialists.ttl_days":                 srcIf(tables.specialists, "ttl_days", "shared", "default"),
-		"specialists.installed_stale_days":     srcIf(tables.specialists, "installed_stale_days", "shared", "default"),
-		"simplify.auto_sweep":                  srcIf(tables.simplify, "auto_sweep", "shared", "profile"),
-		"simplify.dedup_prescreen":             srcIf(tables.simplify, "dedup_prescreen", "shared", "profile"),
-		"simplify.min_lines":                   srcIf(tables.simplify, "min_lines", "shared", "default"),
-		"simplify.test_min_lines":              srcIf(tables.simplify, "test_min_lines", "shared", "default"),
-		"simplify.min_tokens":                  srcIf(tables.simplify, "min_tokens", "shared", "default"),
-		"simplify.ignore_globs":                srcIf(tables.simplify, "ignore_globs", "shared", "default"),
-		"projectless.state_mode":               srcIf(uProjRaw, "state_mode", "user", "default"),
-		"projectless.exclude_paths":            srcIf(uProjRaw, "exclude_paths", "user", "default"),
+		"schema_version":                        srcIf(tables.wk, "schema_version", "shared", "default"),
+		"profile":                               srcIf(tables.wk, "profile", "shared", "default"),
+		"orchestration_mode":                    layered.srcOrch,
+		"require_specialist_skills":             srcIf(tables.wk, "require_specialist_skills", "shared", "profile"),
+		"harnesses":                             srcIf(tables.wk, "harnesses", "shared", "default"),
+		"antigravity_file":                      srcIf(tables.wk, "antigravity_file", "shared", "default"),
+		"junie_legacy_guidelines":               srcIf(tables.wk, "junie_legacy_guidelines", "shared", "default"),
+		"copilot_apply_to":                      srcIf(tables.wk, "copilot_apply_to", "shared", "default"),
+		"skills_mode":                           srcIf(tables.wk, "skills_mode", "shared", "default"),
+		"recommended_specialist_catalog":        layered.srcCat,
+		"git.default_branch":                    srcIf(tables.git, "default_branch", "shared", "default"),
+		"git.delivery_mode":                     srcIf(tables.git, "delivery_mode", "shared", "profile"),
+		"git.merge_strategy":                    srcIf(tables.git, "merge_strategy", "shared", "default"),
+		"git.push_policy":                       layered.srcPush,
+		"git.blocked_staged_globs":              srcIf(tables.git, "blocked_staged_globs", "shared", "default"),
+		"hygiene.min_free_disk_gb":              layered.srcDiskGB,
+		"hygiene.disk_check_path":               layered.srcDiskPath,
+		"hygiene.max_followups_before_checkin":  srcIf(tables.hygiene, "max_followups_before_checkin", "shared", "profile"),
+		"hygiene.allow_overnight_loops":         layered.srcOvernight,
+		"bar.real_cases_only":                   srcIf(tables.bar, "real_cases_only", "shared", "profile"),
+		"bar.no_test_figures_in_docs":           srcIf(tables.bar, "no_test_figures_in_docs", "shared", "profile"),
+		"bar.require_tests_doc_parity":          srcIf(tables.bar, "require_tests_doc_parity", "shared", "profile"),
+		"bar.security_audit":                    srcIf(tables.bar, "security_audit", "shared", "default"),
+		"bar.security_audit_mode":               srcIf(tables.bar, "security_audit_mode", "shared", "default"),
+		"bar.security_audit_paths":              srcIf(tables.bar, "security_audit_paths", "shared", "default"),
+		"bar.performance_audit":                 srcIf(tables.bar, "performance_audit", "shared", "default"),
+		"bar.performance_audit_mode":            srcIf(tables.bar, "performance_audit_mode", "shared", "default"),
+		"bar.performance_audit_paths":           srcIf(tables.bar, "performance_audit_paths", "shared", "default"),
+		"bar.verifier_audit_mode":               srcIf(tables.bar, "verifier_audit_mode", "shared", "profile"),
+		"bar.verifier_audit_paths":              srcIf(tables.bar, "verifier_audit_paths", "shared", "default"),
+		"bar.release_audit_mode":                srcIf(tables.bar, "release_audit_mode", "shared", "profile"),
+		"bar.release_audit_paths":               srcIf(tables.bar, "release_audit_paths", "shared", "default"),
+		"bar.protected_files":                   srcIf(tables.bar, "protected_files", "shared", "default"),
+		"bar.exempt_review_files":               srcIf(tables.bar, "exempt_review_files", "shared", "default"),
+		"bar.blocked_new_globs":                 srcIf(tables.bar, "blocked_new_globs", "shared", "default"),
+		"bar.ratchet_no_growth_globs":           srcIf(tables.bar, "ratchet_no_growth_globs", "shared", "default"),
+		"docs.intent":                           srcIf(tables.docs, "intent", "shared", "default"),
+		"docs.how_it_works":                     srcIf(tables.docs, "how_it_works", "shared", "default"),
+		"docs.tests":                            srcIf(tables.docs, "tests", "shared", "default"),
+		"docs.findings":                         srcIf(tables.docs, "findings", "shared", "default"),
+		"docs.nits_dir":                         srcIf(tables.docs, "nits_dir", "shared", "default"),
+		"docs.timezone":                         layered.srcTZ,
+		"docs.clock_format":                     layered.srcClock,
+		"tests.roots":                           srcIf(tables.tests, "roots", "shared", "default"),
+		"tests.check_doc_readers":               srcIf(tables.tests, "check_doc_readers", "shared", "default"),
+		"tests.ignore_globs":                    srcIf(tables.tests, "ignore_globs", "shared", "default"),
+		"tests.command":                         srcIf(tables.tests, "command", "shared", "default"),
+		"specialists.tailor_missing":            srcIf(tables.specialists, "tailor_missing", "shared", "default"),
+		"specialists.storage":                   srcIf(tables.specialists, "storage", "shared", "default"),
+		"specialists.repo_dir":                  srcIf(tables.specialists, "repo_dir", "shared", "default"),
+		"specialists.min_match_score":           srcIf(tables.specialists, "min_match_score", "shared", "default"),
+		"specialists.ttl_days":                  srcIf(tables.specialists, "ttl_days", "shared", "default"),
+		"specialists.installed_stale_days":      srcIf(tables.specialists, "installed_stale_days", "shared", "default"),
+		"specialists.model_routing":             layered.srcModelRouting,
+		"specialists.coordinator_model_routing": layered.srcCoordinatorRouting,
+		"specialists.tier_map":                  layered.srcTierMap,
+		"simplify.auto_sweep":                   srcIf(tables.simplify, "auto_sweep", "shared", "profile"),
+		"simplify.dedup_prescreen":              srcIf(tables.simplify, "dedup_prescreen", "shared", "profile"),
+		"simplify.min_lines":                    srcIf(tables.simplify, "min_lines", "shared", "default"),
+		"simplify.test_min_lines":               srcIf(tables.simplify, "test_min_lines", "shared", "default"),
+		"simplify.min_tokens":                   srcIf(tables.simplify, "min_tokens", "shared", "default"),
+		"simplify.ignore_globs":                 srcIf(tables.simplify, "ignore_globs", "shared", "default"),
+		"projectless.state_mode":                srcIf(uProjRaw, "state_mode", "user", "default"),
+		"projectless.exclude_paths":             srcIf(uProjRaw, "exclude_paths", "user", "default"),
 	}
 }
 
@@ -1977,7 +2153,7 @@ func parseProjectConfigTOMLMap(data map[string]any, cfgFile string, userData *Us
 	if err != nil {
 		return nil, nil, err
 	}
-	testsCfg, specCfg, simpCfg, err := parseProjectTestsAndSpecialists(tables.tests, tables.specialists, tables.simplify, profile)
+	testsCfg, specCfg, simpCfg, err := parseProjectTestsAndSpecialists(tables.tests, tables.specialists, tables.simplify, profile, layered)
 	if err != nil {
 		return nil, nil, err
 	}

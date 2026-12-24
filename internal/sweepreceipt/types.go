@@ -22,6 +22,8 @@ const (
 	PassSecurityAudit    = "security-audit"
 	PassPerformanceAudit = "performance-audit"
 	PassRefactoring      = "refactoring"
+	PassVerifier         = "verifier"
+	PassReleaseManager   = "release-manager"
 	PassTriage           = "triage"
 	PassFixVerify        = "fix-verify"
 
@@ -43,6 +45,8 @@ var (
 		PassSecurityAudit:    true,
 		PassPerformanceAudit: true,
 		PassRefactoring:      true,
+		PassVerifier:         true,
+		PassReleaseManager:   true,
 		PassTriage:           true,
 		PassFixVerify:        true,
 	}
@@ -52,6 +56,8 @@ var (
 		PassSecurityAudit,
 		PassPerformanceAudit,
 		PassRefactoring,
+		PassVerifier,
+		PassReleaseManager,
 		PassTriage,
 		PassFixVerify,
 	}
@@ -61,6 +67,8 @@ var (
 		PassSecurityAudit,
 		PassPerformanceAudit,
 		PassRefactoring,
+		PassVerifier,
+		PassReleaseManager,
 	}
 )
 
@@ -91,6 +99,8 @@ type PassStamp struct {
 	Pass           string `json:"pass"`
 	AgentID        string `json:"agent_id"`
 	LoadedSkill    string `json:"loaded_skill"`
+	ModelTier      string `json:"model_tier,omitempty"`
+	Effort         string `json:"effort,omitempty"`
 	Findings       int    `json:"findings"`
 	SeverityTally  string `json:"severity_tally,omitempty"`
 	PreCommit      bool   `json:"pre_commit,omitempty"`
@@ -108,6 +118,8 @@ func (s *PassStamp) RedactedCopy() PassStamp {
 		Pass:           prescreens.RedactSecretsInText(s.Pass),
 		AgentID:        prescreens.RedactSecretsInText(s.AgentID),
 		LoadedSkill:    prescreens.RedactSecretsInText(s.LoadedSkill),
+		ModelTier:      prescreens.RedactSecretsInText(s.ModelTier),
+		Effort:         prescreens.RedactSecretsInText(s.Effort),
 		Findings:       s.Findings,
 		SeverityTally:  prescreens.RedactSecretsInText(s.SeverityTally),
 		PreCommit:      s.PreCommit,
@@ -182,6 +194,8 @@ type StampOptions struct {
 	Pass          string            `json:"pass"`
 	AgentID       string            `json:"agent_id"`
 	LoadedSkill   string            `json:"loaded_skill"`
+	ModelTier     string            `json:"model_tier,omitempty"`
+	Effort        string            `json:"effort,omitempty"`
 	Findings      int               `json:"findings"`
 	SeverityTally string            `json:"severity_tally,omitempty"`
 	PreCommit     bool              `json:"pre_commit,omitempty"`
@@ -202,6 +216,8 @@ func (o *StampOptions) RedactedCopy() StampOptions {
 		Pass:          prescreens.RedactSecretsInText(o.Pass),
 		AgentID:       prescreens.RedactSecretsInText(o.AgentID),
 		LoadedSkill:   prescreens.RedactSecretsInText(o.LoadedSkill),
+		ModelTier:     prescreens.RedactSecretsInText(o.ModelTier),
+		Effort:        prescreens.RedactSecretsInText(o.Effort),
 		Findings:      o.Findings,
 		SeverityTally: prescreens.RedactSecretsInText(o.SeverityTally),
 		PreCommit:     o.PreCommit,
@@ -323,6 +339,7 @@ type VerifyResult struct {
 	MissingPasses        []string `json:"missing_passes"`
 	FailedPasses         []string `json:"failed_passes"`
 	Issues               []string `json:"issues"`
+	Warnings             []string `json:"warnings"`
 }
 
 // RedactedCopy returns a deep, non-mutating copy of VerifyResult with guaranteed
@@ -335,6 +352,7 @@ func (r *VerifyResult) RedactedCopy() VerifyResult {
 			MissingPasses:        []string{},
 			FailedPasses:         []string{},
 			Issues:               []string{},
+			Warnings:             []string{},
 		}
 	}
 	return VerifyResult{
@@ -350,6 +368,7 @@ func (r *VerifyResult) RedactedCopy() VerifyResult {
 		MissingPasses:        prescreens.RedactStringSlice(r.MissingPasses),
 		FailedPasses:         prescreens.RedactStringSlice(r.FailedPasses),
 		Issues:               prescreens.RedactStringSlice(r.Issues),
+		Warnings:             prescreens.RedactStringSlice(r.Warnings),
 	}
 }
 
@@ -362,8 +381,9 @@ func (r VerifyResult) MarshalJSON() ([]byte, error) {
 
 // ComputeRequiredReviewPasses returns the deterministic ordered slice of review
 // and triage passes required for a sweep bundle. Returns a non-nil empty slice
-// when zeroChangeExit is true.
-func ComputeRequiredReviewPasses(zeroChangeExit, securityReq, perfReq, simplifyReq bool, profile string) []string {
+// when zeroChangeExit is true. Never includes coordinator, supporting roles, or
+// DomainKindSDLC domains.
+func ComputeRequiredReviewPasses(zeroChangeExit, securityReq, perfReq, simplifyReq, verifierReq, releaseReq bool, profile string) []string {
 	if zeroChangeExit {
 		return []string{}
 	}
@@ -376,6 +396,12 @@ func ComputeRequiredReviewPasses(zeroChangeExit, securityReq, perfReq, simplifyR
 	}
 	if simplifyReq {
 		passes = append(passes, PassRefactoring)
+	}
+	if verifierReq {
+		passes = append(passes, PassVerifier)
+	}
+	if releaseReq {
+		passes = append(passes, PassReleaseManager)
 	}
 	if strings.ToLower(strings.TrimSpace(profile)) != "light" {
 		passes = append(passes, PassTriage)

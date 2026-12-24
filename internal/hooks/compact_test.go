@@ -525,3 +525,120 @@ func TestHooksCompactReminderHardeningRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestCompactReminderModelRoutingCoordinatorAndHarnessFilter(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+	writeTestFile(t, filepath.Join(repo, ".stewardkit.local.toml"), `[stewardkit.specialists]
+model_routing = "recommended"
+coordinator_model_routing = "auto"
+
+[stewardkit.specialists.tier_map.antigravity]
+standard = "Gemini Helium (Medium)"
+flagship = "Gemini Neon (High)"
+
+[stewardkit.specialists.tier_map.claude]
+standard = "sonnet"
+flagship = "opus"
+`, 0o644)
+	writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", "coordinator", "SKILL.md"),
+		"---\nname: stewardkit-tailored-coordinator\ndomain: coordinator\nrecommended_model_tier: standard\nrecommended_effort: medium\n---\n# Coordinator\n",
+		0o644,
+	)
+
+	// 1. Routine reminder includes coordinator skill path, routing policy, and filtered tier_map.
+	rem, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+		Event:     GuardEventPreCompact,
+		BaseRef:   "main",
+		HomeDir:   home,
+		Harnesses: []string{"claude"},
+		Env:       env,
+	})
+	if err != nil {
+		t.Fatalf("BuildCompactReminder: %v", err)
+	}
+	if !rem.OK || rem.ModelRouting != "recommended" || rem.CoordinatorModelRouting != "auto" {
+		t.Fatalf("unexpected routing fields: %+v", rem)
+	}
+	if rem.CoordinatorSkillPath != ".stewardkit/specialists/coordinator/SKILL.md" {
+		t.Errorf("CoordinatorSkillPath = %q, want .stewardkit/specialists/coordinator/SKILL.md", rem.CoordinatorSkillPath)
+	}
+	if rem.CoordinatorRecommendation == nil || rem.CoordinatorRecommendation.Phase != "routine" || rem.CoordinatorRecommendation.Tier != "standard" {
+		t.Errorf("expected routine/standard coordinator recommendation, got %+v", rem.CoordinatorRecommendation)
+	}
+	if _, hasClaude := rem.TierMap["claude"]; !hasClaude {
+		t.Errorf("expected claude in filtered TierMap, got %+v", rem.TierMap)
+	}
+	if _, hasAG := rem.TierMap["antigravity"]; hasAG {
+		t.Errorf("expected antigravity filtered out by --harness claude, got %+v", rem.TierMap)
+	}
+	for _, want := range []string{
+		"### Model Routing & Coordinator State",
+		"model_routing=`recommended`",
+		"coordinator_model_routing=`auto`",
+		".stewardkit/specialists/coordinator/SKILL.md",
+		"Zero-Memory Delegation",
+		"Tier Map (`claude`)",
+	} {
+		if !strings.Contains(rem.ReminderMarkdown, want) {
+			t.Errorf("ReminderMarkdown missing %q:\n%s", want, rem.ReminderMarkdown)
+		}
+	}
+
+	// 2. FreezeActive triggers automatic escalation to flagship/high!
+	if _, err := sweepreceipt.AcquireFreeze(ctx, repo, sweepreceipt.FreezeOptions{
+		BaseRef: "main",
+		Reason:  "compact escalation test",
+		HomeDir: home,
+		Env:     env,
+	}); err != nil {
+		t.Fatalf("AcquireFreeze: %v", err)
+	}
+	escRem, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+		Event:   GuardEventPreCompact,
+		BaseRef: "main",
+		HomeDir: home,
+		Env:     env,
+	})
+	if err != nil {
+		t.Fatalf("BuildCompactReminder(frozen): %v", err)
+	}
+	if escRem.CoordinatorRecommendation == nil || escRem.CoordinatorRecommendation.Phase != "escalated" ||
+		escRem.CoordinatorRecommendation.Tier != "flagship" || escRem.CoordinatorRecommendation.Effort != "high" {
+		t.Errorf("expected escalated flagship/high on FreezeActive, got %+v", escRem.CoordinatorRecommendation)
+	}
+
+	// 3. Invalid STEWARDKIT_HARNESS fails closed.
+	badEnv := testEnv(home)
+	badEnv["STEWARDKIT_HARNESS"] = ",,,"
+	if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+		Event:   GuardEventPreCompact,
+		HomeDir: home,
+		Env:     badEnv,
+	}); err == nil {
+		t.Errorf("expected fail-closed error on blank STEWARDKIT_HARNESS")
+	}
+
+	// 4. ModeExcluded remains silent without loading tier_map or coordinator skill.
+	exclRepo := t.TempDir()
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home, Env: env})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.ExcludePaths = []string{exclRepo}
+	ucOpts.Force = true
+	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+		t.Fatal(err)
+	}
+	exclRem, err := BuildCompactReminder(ctx, exclRepo, CompactReminderOptions{
+		Event:   GuardEventPreCompact,
+		HomeDir: home,
+		Env:     env,
+	})
+	if err != nil || exclRem.Mode != config.ModeExcluded || exclRem.ReminderMarkdown != "" || len(exclRem.TierMap) != 0 || exclRem.CoordinatorRecommendation != nil {
+		t.Fatalf("ModeExcluded expected silent empty result, got (%+v, %v)", exclRem, err)
+	}
+}

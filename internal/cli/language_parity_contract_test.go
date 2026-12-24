@@ -596,13 +596,14 @@ func TestUniversalLanguageParityContract(t *testing.T) {
 		// Live MatchSkillsFromPaths smoke check across representative prod + test paths.
 		inv := &skills.SkillsInventory{
 			Skills: []skills.DiscoveredSkill{
+				{Name: "systems-cli-arch", DirName: "systems-cli-arch", Description: "systems cli go rust zig c cpp shell powershell", Path: "/s/SKILL.md"},
 				{Name: "backend-arch", DirName: "backend-arch", Description: "backend software architecture engineering", Path: "/b/SKILL.md"},
 				{Name: "qa-tester", DirName: "qa-tester", Description: "test automation qa testing", Path: "/t/SKILL.md"},
 				{Name: "devops-eng", DirName: "devops-eng", Description: "devops ci cd github actions automation", Path: "/d/SKILL.md"},
 			},
 		}
 		routing, err := skills.MatchSkillsFromPaths(
-			[]string{"lib/env.zsh", "infra/terragrunt.hcl", "infra/stack.tofutest.hcl"},
+			[]string{"lib/env.zsh", "src/app.py", "infra/terragrunt.hcl", "infra/stack.tofutest.hcl"},
 			inv,
 			skills.MatchFromPathsOptions{Limit: 2, IncludeCodeReview: noReview},
 		)
@@ -613,7 +614,7 @@ func TestUniversalLanguageParityContract(t *testing.T) {
 		for i, d := range routing.Domains {
 			gotDomains[i] = d.Domain
 		}
-		for _, wantDom := range []string{"devops", "testing", "backend"} {
+		for _, wantDom := range []string{"devops", "testing", "systems-cli", "backend"} {
 			if !slices.Contains(gotDomains, wantDom) {
 				t.Errorf("MatchSkillsFromPaths missing domain %q in %v", wantDom, gotDomains)
 			}
