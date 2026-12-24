@@ -269,7 +269,14 @@ func pathMatchesProtectedEntry(relPath, protectedEntry string, caseInsensitive b
 		pat = strings.ToLower(pat)
 	}
 	cand := normalizeCandidateRelPath(relPath, caseInsensitive)
-	return cand == pat || strings.HasPrefix(cand, pat+"/")
+	if cand == pat || strings.HasPrefix(cand, pat+"/") {
+		return true
+	}
+	if isWinPlatform(platform) {
+		normCand := normalizeCandidateRelPath(normalizeWinNTFSRelSegments(relPath), caseInsensitive)
+		return normCand == pat || strings.HasPrefix(normCand, pat+"/")
+	}
+	return false
 }
 
 func matchProtectedFiles(paths []string, protected []string, caseInsensitive bool, platform string) []string {
@@ -301,6 +308,7 @@ func matchProtectedFiles(paths []string, protected []string, caseInsensitive boo
 	}
 
 	var hits []string
+	winPlat := isWinPlatform(platform)
 	seenPath := make(map[string]bool, len(paths))
 	for _, p := range paths {
 		if seenPath[p] {
@@ -308,8 +316,13 @@ func matchProtectedFiles(paths []string, protected []string, caseInsensitive boo
 		}
 		seenPath[p] = true
 		cand := normalizeCandidateRelPath(p, caseInsensitive)
+		normCand := ""
+		if winPlat {
+			normCand = normalizeCandidateRelPath(normalizeWinNTFSRelSegments(p), caseInsensitive)
+		}
 		for _, np := range normProt {
-			if cand == np.exact || strings.HasPrefix(cand, np.prefix) {
+			if cand == np.exact || strings.HasPrefix(cand, np.prefix) ||
+				(winPlat && (normCand == np.exact || strings.HasPrefix(normCand, np.prefix))) {
 				hits = append(hits, p)
 				break
 			}

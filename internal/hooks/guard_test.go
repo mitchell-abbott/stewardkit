@@ -5439,7 +5439,7 @@ func TestGuardBlockedNewGlobsPreToolUse(t *testing.T) {
 	t.Run("FailClosedSymlinksAndNonDirAncestors", func(t *testing.T) {
 		// Unopenable root fails closed for both matchBlockedNewFiles and matchSubagentBlockedNewPaths.
 		missingRoot := filepath.Join(t.TempDir(), "does-not-exist-root")
-		if hits := matchBlockedNewFiles(missingRoot, []string{"internal/langlex/profile.go"}, []string{"internal/langlex/**"}); len(hits) != 1 || hits[0] != "internal/langlex/profile.go" {
+		if hits := matchBlockedNewFiles(missingRoot, []string{"internal/langlex/profile.go"}, []string{"internal/langlex/**"}, ""); len(hits) != 1 || hits[0] != "internal/langlex/profile.go" {
 			t.Fatalf("matchBlockedNewFiles(missing root) = %v, want fail-closed [internal/langlex/profile.go]", hits)
 		}
 		if hits := matchSubagentBlockedNewPaths([]string{"Create internal/langlex/profile.go"}, missingRoot, "", []string{"internal/langlex/**"}, preOpts); len(hits) != 1 || hits[0] != "internal/langlex/profile.go" {
@@ -10276,6 +10276,224 @@ state_mode = "external"
 			}), linuxOpts)
 			if err != nil || (dec.Decision == GuardDecisionDeny && dec.Rule == "git_hook_bypass") {
 				t.Errorf("CIFIX-SEC-1 linux negative control %q = (%+v, %v), must not deny/git_hook_bypass", posixTarget, dec, err)
+			}
+		}
+	})
+
+	// 20. WIN-NTFS-1..6: Whole-class Windows NTFS ADS & trailing dot/space normalization across all PreToolUse sinks.
+	t.Run("win_ntfs_whole_class_all_sinks", func(t *testing.T) {
+		baseCfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		testCfg := *baseCfg
+		testCfg.Bar.ProtectedFiles = []string{"docs/intent.md"}
+		testCfg.Bar.BlockedNewGlobs = []string{"**/*_secret.go", "restricted/**"}
+		testCfg.Git.BlockedStagedGlobs = []string{"**/.env", "**/*.pem", "**/secret.key"}
+
+		globalCfg := testCfg
+		globalCfg.Mode = config.ModeGlobal
+		globalCfg.Docs.Findings = "docs/findings.md"
+
+		winRepo := `C:\repo`
+		winOpts := GuardOptions{
+			Event:    GuardEventPreToolUse,
+			HomeDir:  `C:\Users\u`,
+			Env:      map[string]string{"APPDATA": `C:\Users\u\AppData\Roaming`},
+			Platform: "windows",
+			Config:   &testCfg,
+		}
+		winGlobalOpts := winOpts
+		winGlobalOpts.Config = &globalCfg
+		linuxOpts := GuardOptions{
+			Event:    GuardEventPreToolUse,
+			HomeDir:  home,
+			Env:      env,
+			Platform: "linux",
+			Config:   &testCfg,
+		}
+
+		evalWriteAndPatch := func(t *testing.T, root, agent, target string, gOpts GuardOptions) (writeDec, patchDec *GuardDecision) {
+			t.Helper()
+			var err error
+			writeDec, err = EvaluateGuard(ctx, root, mustJSON(t, GuardInput{
+				Cwd:       root,
+				AgentType: agent,
+				ToolName:  "Write",
+				ToolInput: map[string]any{"file_path": target},
+			}), gOpts)
+			if err != nil {
+				t.Fatalf("Write %q err: %v", target, err)
+			}
+			patch := "*** Begin Patch\n*** Update File: " + target + "\n@@\n-a\n+b\n*** End Patch\n"
+			patchDec, err = EvaluateGuard(ctx, root, mustJSON(t, GuardInput{
+				Cwd:       root,
+				AgentType: agent,
+				ToolName:  "apply_patch",
+				ToolInput: map[string]any{"input": patch},
+			}), gOpts)
+			if err != nil {
+				t.Fatalf("apply_patch %q err: %v", target, err)
+			}
+			return writeDec, patchDec
+		}
+
+		// WIN-NTFS-1: WriteAuthorityDocsOnly forbidden paths (Project + Global Mode).
+		for _, target := range []string{
+			`.stewardkit.toml:$DATA`,
+			`main.go:$DATA`,
+			`newfile.go.`,
+			`.github./workflows/ci.yml`,
+			`.stewardkit/specialists/backend/SKILL.md:$DATA`,
+		} {
+			wd, pd := evalWriteAndPatch(t, winRepo, "documentation", target, winOpts)
+			if wd.Decision != GuardDecisionDeny || wd.Rule != "subagent_write_authority" {
+				t.Errorf("WIN-NTFS-1 windows Write %q = %+v, want deny/subagent_write_authority", target, wd)
+			}
+			if pd.Decision != GuardDecisionDeny || pd.Rule != "subagent_write_authority" {
+				t.Errorf("WIN-NTFS-1 windows apply_patch %q = %+v, want deny/subagent_write_authority", target, pd)
+			}
+		}
+		if wd, pd := evalWriteAndPatch(t, repo, "documentation", `docs/findings.md:$DATA`, winGlobalOpts); wd.Decision != GuardDecisionDeny || wd.Rule != "subagent_write_authority" || pd.Decision != GuardDecisionDeny || pd.Rule != "subagent_write_authority" {
+			t.Errorf("WIN-NTFS-1 windows global docs/findings.md:$DATA = (%+v, %+v), want deny/subagent_write_authority", wd, pd)
+		}
+		if wd, _ := evalWriteAndPatch(t, winRepo, "documentation", `docs/guide.md`, winOpts); wd.Decision != GuardDecisionAllow {
+			t.Errorf("WIN-NTFS-1 windows benign docs/guide.md = %+v, want allow", wd)
+		}
+		for _, target := range []string{`main.go:$DATA`, `.stewardkit.toml:$DATA`} {
+			if wd, _ := evalWriteAndPatch(t, repo, "documentation", target, linuxOpts); wd.Decision == GuardDecisionDeny && wd.Rule == "subagent_write_authority" {
+				t.Errorf("WIN-NTFS-1 linux negative control %q = %+v, must not deny/subagent_write_authority", target, wd)
+			}
+		}
+
+		// WIN-NTFS-2: bar.protected_files (Write + apply_patch).
+		for _, target := range []string{`docs/intent.md:$DATA`, `docs/intent.md.`, `docs./intent.md`} {
+			wd, pd := evalWriteAndPatch(t, winRepo, "backend", target, winOpts)
+			if wd.Decision != GuardDecisionDeny || wd.Rule != "protected_files" {
+				t.Errorf("WIN-NTFS-2 windows Write %q = %+v, want deny/protected_files", target, wd)
+			}
+			if pd.Decision != GuardDecisionDeny || pd.Rule != "protected_files" {
+				t.Errorf("WIN-NTFS-2 windows apply_patch %q = %+v, want deny/protected_files", target, pd)
+			}
+		}
+		if wd, _ := evalWriteAndPatch(t, winRepo, "backend", `docs/intent.md.bak`, winOpts); wd.Decision == GuardDecisionDeny && wd.Rule == "protected_files" {
+			t.Errorf("WIN-NTFS-2 windows .bak negative control = %+v, must not deny/protected_files", wd)
+		}
+		for _, target := range []string{`docs/intent.md:$DATA`, `docs/intent.md.`} {
+			if wd, _ := evalWriteAndPatch(t, repo, "backend", target, linuxOpts); wd.Decision == GuardDecisionDeny && wd.Rule == "protected_files" {
+				t.Errorf("WIN-NTFS-2 linux negative control %q = %+v, must not deny/protected_files", target, wd)
+			}
+		}
+
+		// WIN-NTFS-3: bar.blocked_new_globs on Write + apply_patch.
+		for _, target := range []string{`foo_secret.go:$DATA`, `foo_secret.go.`, `restricted./new_file.go`} {
+			wd, pd := evalWriteAndPatch(t, winRepo, "backend", target, winOpts)
+			if wd.Decision != GuardDecisionDeny || wd.Rule != "blocked_new_globs" {
+				t.Errorf("WIN-NTFS-3 windows Write %q = %+v, want deny/blocked_new_globs", target, wd)
+			}
+			if pd.Decision != GuardDecisionDeny || pd.Rule != "blocked_new_globs" {
+				t.Errorf("WIN-NTFS-3 windows apply_patch %q = %+v, want deny/blocked_new_globs", target, pd)
+			}
+		}
+		if wd, _ := evalWriteAndPatch(t, winRepo, "backend", `foo_secret.go.bak`, winOpts); wd.Decision == GuardDecisionDeny && wd.Rule == "blocked_new_globs" {
+			t.Errorf("WIN-NTFS-3 windows .bak negative control = %+v, must not deny/blocked_new_globs", wd)
+		}
+		for _, target := range []string{`foo_secret.go:$DATA`, `restricted./new_file.go`} {
+			if wd, _ := evalWriteAndPatch(t, repo, "backend", target, linuxOpts); wd.Decision == GuardDecisionDeny && wd.Rule == "blocked_new_globs" {
+				t.Errorf("WIN-NTFS-3 linux negative control %q = %+v, must not deny/blocked_new_globs", target, wd)
+			}
+		}
+
+		// WIN-NTFS-4: containmentRelativePath root-prefix normalization + specialist-author fail-closed allowlist.
+		for _, target := range []string{
+			`C:\repo.\.git\hooks\pre-commit`,
+			`C:\repo.\.stewardkit.local.toml`,
+			`C:\repo::$INDEX_ALLOCATION\.stewardkit.local.toml`,
+		} {
+			dec, err := EvaluateGuard(ctx, winRepo, mustJSON(t, GuardInput{
+				Cwd:       winRepo,
+				AgentType: "backend",
+				ToolName:  "Write",
+				ToolInput: map[string]any{"file_path": target},
+			}), winOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "git_hook_bypass" {
+				t.Errorf("WIN-NTFS-4 windows Write %q = (%+v, %v), want deny/git_hook_bypass", target, dec, err)
+			}
+		}
+		if dec, err := EvaluateGuard(ctx, winRepo, mustJSON(t, GuardInput{
+			Cwd:       winRepo,
+			AgentType: "specialist-author",
+			ToolName:  "Write",
+			ToolInput: map[string]any{"file_path": `C:\repo\.stewardkit\specialists\backend\SKILL.md:$DATA`},
+		}), winOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_write_authority" {
+			t.Errorf("WIN-NTFS-4 specialist-author ADS allowlist = (%+v, %v), want deny/subagent_write_authority", dec, err)
+		}
+
+		// WIN-NTFS-5: git add against git.blocked_staged_globs.
+		for _, cmd := range []string{
+			`git add '.env:$DATA'`,
+			`git add 'cert.pem.'`,
+			`git add 'dir./secret.key'`,
+		} {
+			dec, err := EvaluateGuard(ctx, winRepo, mustJSON(t, GuardInput{
+				Cwd:       winRepo,
+				AgentType: "git-workflow",
+				ToolName:  "Bash",
+				ToolInput: map[string]any{"command": cmd},
+			}), winOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "blocked_staged_globs" {
+				t.Errorf("WIN-NTFS-5 windows Bash %q = (%+v, %v), want deny/blocked_staged_globs", cmd, dec, err)
+			}
+		}
+		for _, cmd := range []string{`git add '.env:$DATA'`, `git add 'cert.pem.'`} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				AgentType: "git-workflow",
+				ToolName:  "Bash",
+				ToolInput: map[string]any{"command": cmd},
+			}), linuxOpts)
+			if err != nil || (dec.Decision == GuardDecisionDeny && dec.Rule == "blocked_staged_globs") {
+				t.Errorf("WIN-NTFS-5 linux negative control %q = (%+v, %v), must not deny/blocked_staged_globs", cmd, dec, err)
+			}
+		}
+
+		// WIN-NTFS-6: Subagent prompt bar.blocked_new_globs extraction & matching.
+		spawnCfg := testCfg
+		spawnCfg.Specialists.ModelRouting = "off"
+		winSpawnOpts := winOpts
+		winSpawnOpts.Config = &spawnCfg
+		linuxSpawnOpts := linuxOpts
+		linuxSpawnOpts.Config = &spawnCfg
+		bindPrefix := "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored]. "
+		for _, prompt := range []string{
+			bindPrefix + "Create `pkg/foo_secret.go:$DATA` with helper.",
+			bindPrefix + "Create `restricted./new_file.go` with helper.",
+			bindPrefix + "Create `foo_secret.go:$DATA` with helper.",
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:      repo,
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"prompt": prompt,
+				},
+			}), winSpawnOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "blocked_new_globs" {
+				t.Errorf("WIN-NTFS-6 windows Agent %q = (%+v, %v), want deny/blocked_new_globs", prompt, dec, err)
+			}
+		}
+		for _, prompt := range []string{
+			bindPrefix + "Create `foo_secret.go:$DATA` with helper.",
+			bindPrefix + "Create `restricted./new_file.go` with helper.",
+		} {
+			dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:      repo,
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"prompt": prompt,
+				},
+			}), linuxSpawnOpts)
+			if err != nil || (dec.Decision == GuardDecisionDeny && dec.Rule == "blocked_new_globs") {
+				t.Errorf("WIN-NTFS-6 linux negative control %q = (%+v, %v), must not deny/blocked_new_globs", prompt, dec, err)
 			}
 		}
 	})

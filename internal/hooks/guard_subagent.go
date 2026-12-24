@@ -2887,28 +2887,44 @@ func filterMissingOrUnsafeInRoot(resolvedRoot string, candidates []subagentPathC
 	return hits
 }
 
-func matchBlockedNewFiles(resolvedRoot string, insideRepoPaths, patterns []string) []string {
+func matchBlockedNewFiles(resolvedRoot string, insideRepoPaths, patterns []string, platform string) []string {
 	if resolvedRoot == "" || len(insideRepoPaths) == 0 || len(patterns) == 0 {
 		return nil
 	}
 	matcher := gitutil.CompileBlockedStagedGlobs(patterns)
+	winPlat := isWinPlatform(platform)
 	seen := make(map[string]bool)
 	var matched []subagentPathCandidate
-	for _, rel := range insideRepoPaths {
-		trimmed := strings.TrimSuffix(strings.TrimSpace(rel), "/")
-		if trimmed == "" || trimmed == "." || seen[trimmed] {
-			continue
+	addCand := func(rel, display string) {
+		if rel == "" || rel == "." || seen[rel] {
+			return
 		}
-		if !matcher.Match(trimmed) {
-			continue
+		if !matcher.Match(rel) {
+			return
 		}
-		seen[trimmed] = true
+		seen[rel] = true
 		matched = append(matched, subagentPathCandidate{
-			rel:     trimmed,
-			display: trimmed,
+			rel:     rel,
+			display: display,
 		})
 	}
-	return filterMissingOrUnsafeInRoot(resolvedRoot, matched)
+	for _, rel := range insideRepoPaths {
+		trimmed := strings.TrimSuffix(strings.TrimSpace(rel), "/")
+		if trimmed == "" || trimmed == "." {
+			continue
+		}
+		addCand(trimmed, trimmed)
+		if winPlat {
+			if norm := strings.TrimSuffix(normalizeWinNTFSRelSegments(trimmed), "/"); norm != "" && norm != "." && norm != trimmed {
+				addCand(norm, trimmed)
+			}
+		}
+	}
+	hits := filterMissingOrUnsafeInRoot(resolvedRoot, matched)
+	if len(hits) <= 1 {
+		return hits
+	}
+	return slices.Compact(hits)
 }
 
 func resolveRequiredAllowOnce(
@@ -3096,10 +3112,14 @@ func normalizeSubagentCandidatePath(
 	} else {
 		hasSep := strings.ContainsRune(cand, '/') || (winPlat && strings.ContainsRune(cand, '\\'))
 		if !hasSep {
-			if strings.IndexByte(cand, '.') < 0 {
+			extCand := cand
+			if winPlat {
+				extCand = normalizeWinNTFSRelSegments(cand)
+			}
+			if strings.IndexByte(extCand, '.') < 0 {
 				return "", false, false
 			}
-			ext := strings.ToLower(path.Ext(cand))
+			ext := strings.ToLower(path.Ext(extCand))
 			if !subagentKnownSourceExts[ext] {
 				return "", false, false
 			}
@@ -3220,7 +3240,7 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd s
 		if len(seenNorm) < maxSubagentSeenTokens {
 			seenNorm[normKey] = true
 		}
-		if !matcher.Match(probe) {
+		if !matchesBlockedGlobForPlatform(matcher, probe, opts.Platform) {
 			return true
 		}
 		if inspections >= maxSubagentBlockedNewInspections {
@@ -3897,19 +3917,35 @@ func isSimpleRelativeLeaf(raw string) bool {
 	return !strings.ContainsAny(raw, "/\\:\x00~")
 }
 
+func normalizeWinNTFSSegment(seg string) string {
+	if seg == "" || seg == "." || seg == ".." {
+		return seg
+	}
+	seg, _, _ = strings.Cut(seg, ":")
+	return strings.TrimRight(seg, ". ")
+}
+
+func normalizeWinNTFSRelSegments(p string) string {
+	segs := strings.Split(strings.ReplaceAll(p, `\`, "/"), "/")
+	for i, seg := range segs {
+		segs[i] = normalizeWinNTFSSegment(seg)
+	}
+	return strings.Join(segs, "/")
+}
+
 func normalizeWinNTFSPathForMatch(p string) string {
 	s := stripWinExtendedPrefixNorm(strings.ReplaceAll(p, `\`, "/"))
 	vol, rest := splitWinVolumeAndRest(s)
-	segs := strings.Split(rest, "/")
-	for i, seg := range segs {
-		if seg == "" || seg == "." || seg == ".." {
-			continue
-		}
-		seg, _, _ = strings.Cut(seg, ":")
-		seg = strings.TrimRight(seg, ". ")
-		segs[i] = seg
-	}
-	return vol + strings.Join(segs, "/")
+	return vol + normalizeWinNTFSRelSegments(rest)
+}
+
+func winNTFSSegmentsEqual(a, b string) bool {
+	na, nb := normalizeWinNTFSSegment(a), normalizeWinNTFSSegment(b)
+	return na != "" && strings.EqualFold(na, nb)
+}
+
+func matchesBlockedGlobForPlatform(matcher *gitutil.BlockedGlobMatcher, cand, platform string) bool {
+	return matcher.Match(cand) || (isWinPlatform(platform) && matcher.Match(normalizeWinNTFSRelSegments(cand)))
 }
 
 func checkConfigAntiTamperTargets(
@@ -3980,8 +4016,7 @@ func checkConfigAntiTamperTargets(
 			if !unres && resolvedTarget != "" {
 				normTarget = filepath.Clean(resolvedTarget)
 			}
-			if insideRoot && !unres && (pathMatchesProtectedEntry(rel, config.LocalConfigFilename, caseInsensitive, opts.Platform) ||
-				(winPlat && pathMatchesProtectedEntry(normalizeWinNTFSPathForMatch(rel), config.LocalConfigFilename, caseInsensitive, opts.Platform))) {
+			if insideRoot && !unres && pathMatchesProtectedEntry(rel, config.LocalConfigFilename, caseInsensitive, opts.Platform) {
 				return denyGuardDecision(
 					mode,
 					event,
@@ -3990,8 +4025,7 @@ func checkConfigAntiTamperTargets(
 				)
 			}
 			if lexRel, lexInside := lexicalPreToolUseRelPath(resolvedRoot, effectiveCwd, rawTarget, tildeHome, opts.Platform); lexInside &&
-				(pathMatchesProtectedEntry(lexRel, config.LocalConfigFilename, caseInsensitive, opts.Platform) ||
-					(winPlat && pathMatchesProtectedEntry(normalizeWinNTFSPathForMatch(lexRel), config.LocalConfigFilename, caseInsensitive, opts.Platform))) {
+				pathMatchesProtectedEntry(lexRel, config.LocalConfigFilename, caseInsensitive, opts.Platform) {
 				return denyGuardDecision(
 					mode,
 					event,
@@ -4175,7 +4209,7 @@ func relMatchesPathOrSubtree(rel, target string, caseInsensitive bool) bool {
 	return rel == target || strings.HasPrefix(rel, target+"/")
 }
 
-func isDocsOnlyForbiddenPath(rel string, cfg *config.Config, caseInsensitive bool, platform string) bool {
+func isDocsOnlyForbiddenSingle(rel string, cfg *config.Config, caseInsensitive bool, platform string) bool {
 	if isCanonicalCodeFile(rel) {
 		return true
 	}
@@ -4206,6 +4240,18 @@ func isDocsOnlyForbiddenPath(rel string, cfg *config.Config, caseInsensitive boo
 			if relMatchesPathOrSubtree(norm, nitsDir, caseInsensitive) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func isDocsOnlyForbiddenPath(rel string, cfg *config.Config, caseInsensitive bool, platform string) bool {
+	if isDocsOnlyForbiddenSingle(rel, cfg, caseInsensitive, platform) {
+		return true
+	}
+	if isWinPlatform(platform) {
+		if norm := normalizeWinNTFSRelSegments(rel); norm != rel {
+			return isDocsOnlyForbiddenSingle(norm, cfg, caseInsensitive, platform)
 		}
 	}
 	return false

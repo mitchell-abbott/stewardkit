@@ -706,7 +706,7 @@ func containmentRelativePath(root, target, platform string) (string, bool) {
 			return "", false
 		}
 		for i := range rSegs {
-			if !strings.EqualFold(rSegs[i], tSegs[i]) {
+			if !winNTFSSegmentsEqual(rSegs[i], tSegs[i]) {
 				return "", false
 			}
 		}
@@ -3304,7 +3304,7 @@ func checkSingleGitAddPath(
 	if inside && rel != "" {
 		cand = rel
 	}
-	if matcher.Match(cand) {
+	if matchesBlockedGlobForPlatform(matcher, cand, platform) {
 		return prescreens.RedactSecretsInText(rawPath), false
 	}
 	return "", false
@@ -3487,7 +3487,7 @@ func collectRequiredAllowOnceActions(
 	if cfg.Mode == config.ModeProject && len(insideRepoPaths) > 0 && len(cfg.Bar.BlockedNewGlobs) > 0 {
 		toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
 		if !isDeleteFileTool(toolLower) {
-			if blockedHits := matchBlockedNewFiles(resolvedRoot, insideRepoPaths, cfg.Bar.BlockedNewGlobs); len(blockedHits) > 0 {
+			if blockedHits := matchBlockedNewFiles(resolvedRoot, insideRepoPaths, cfg.Bar.BlockedNewGlobs, opts.Platform); len(blockedHits) > 0 {
 				required = append(required, requiredAllowOnce{
 					action: sweepreceipt.AllowActionProtectedFile,
 					rule:   "blocked_new_globs",
