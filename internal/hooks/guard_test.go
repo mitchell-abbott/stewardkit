@@ -8859,6 +8859,159 @@ model_routing = "recommended"
 				t.Errorf("(h) %s = (%+v, %v), want deny/invalid_specialist_skill", tc.name, dec, err)
 			}
 		}
+
+		// (i) R8-F1: single clean invariant for specialist-author paths & reservedStewardRef.
+		t.Run("r8_f1_specialist_author_single_invariant", func(t *testing.T) {
+			repoAuthorSkill := filepath.Join(repo, ".stewardkit", "specialists", "specialist-author", "SKILL.md")
+			writeTestFile(t, repoAuthorSkill, "---\nname: stewardkit-tailored-specialist-author\ntailored: true\n---\n# Broken repo author\n", 0o644)
+			t.Cleanup(func() { _ = os.Remove(repoAuthorSkill) })
+
+			lightCfg := *authorCfg
+			lightCfg.Profile = "light"
+			lightCfg.RequireSpecialistSkills = false
+			lightOpts := authorOpts
+			lightOpts.Config = &lightCfg
+
+			profiles := []struct {
+				name string
+				opts GuardOptions
+			}{
+				{name: "strict", opts: authorOpts},
+				{name: "light", opts: lightOpts},
+			}
+
+			// 1. Authoring backend/SKILL.md while referencing broken repo or ~/.claude specialist-author/SKILL.md
+			// WITHOUT "Loaded skill:" (and with "Loaded skill:" in tasks) -> deny/invalid_specialist_skill across light and strict.
+			for _, prof := range profiles {
+				for _, tc := range []struct {
+					name  string
+					tool  string
+					input map[string]any
+				}{
+					{
+						name: "no_loaded_broken_repo_author",
+						tool: "Agent",
+						input: map[string]any{
+							"model":  "standard",
+							"prompt": validAuthorPrompt + " Follow .stewardkit/specialists/specialist-author/SKILL.md.",
+						},
+					},
+					{
+						name: "no_loaded_broken_home_author",
+						tool: "Agent",
+						input: map[string]any{
+							"model":  "standard",
+							"prompt": fmt.Sprintf("%s Follow %s.", validAuthorPrompt, brokenAuthorSkill),
+						},
+					},
+					{
+						name: "tasks_loaded_broken_repo_author",
+						tool: "swarm",
+						input: map[string]any{
+							"action": "add",
+							"name":   "author-tasks-broken-repo",
+							"model":  "standard",
+							"brief":  validAuthorPrompt,
+							"tasks": []any{
+								"Cite Loaded skill: specialist-author (.stewardkit/specialists/specialist-author/SKILL.md).",
+							},
+						},
+					},
+					{
+						name: "tasks_loaded_broken_home_author",
+						tool: "swarm",
+						input: map[string]any{
+							"action": "add",
+							"name":   "author-tasks-broken-home",
+							"model":  "standard",
+							"brief":  validAuthorPrompt,
+							"tasks": []any{
+								fmt.Sprintf("Cite Loaded skill: specialist-author (%s).", brokenAuthorSkill),
+							},
+						},
+					},
+				} {
+					if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+						ToolName:  tc.tool,
+						ToolInput: tc.input,
+					}), prof.opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+						t.Errorf("R8-F1 [%s/%s] = (%+v, %v), want deny/invalid_specialist_skill", prof.name, tc.name, dec, err)
+					}
+				}
+			}
+
+			// 2. Pure self-repair of broken .stewardkit/specialists/specialist-author/SKILL.md (sole target,
+			// with NO "Loaded skill:" AND with "Loaded skill: specialist-author (embedded)") -> allow;
+			// pairing self-repair with broken ~/.claude/skills/specialist-author/SKILL.md -> deny/invalid_specialist_skill.
+			selfRepairBase := "Act as Specialist Author: run stewardkit skills tailor-brief and stewardkit skills validate to repair .stewardkit/specialists/specialist-author/SKILL.md."
+			for _, tc := range []struct {
+				name   string
+				prompt string
+			}{
+				{
+					name:   "self_repair_no_loaded",
+					prompt: selfRepairBase,
+				},
+				{
+					name:   "self_repair_embedded_loaded",
+					prompt: selfRepairBase + " Cite Loaded skill: specialist-author (embedded).",
+				},
+			} {
+				if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+					ToolName: "Agent",
+					ToolInput: map[string]any{
+						"model":  "standard",
+						"prompt": tc.prompt,
+					},
+				}), authorOpts); err != nil || dec.Decision != GuardDecisionAllow {
+					t.Errorf("R8-F1 [%s] = (%+v, %v), want allow", tc.name, dec, err)
+				}
+			}
+			if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"model":  "standard",
+					"prompt": fmt.Sprintf("%s Also read %s.", selfRepairBase, brokenAuthorSkill),
+				},
+			}), authorOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+				t.Errorf("R8-F1 [self_repair_plus_broken_home] = (%+v, %v), want deny/invalid_specialist_skill", dec, err)
+			}
+
+			// 3. ~/.claude/skills/specialist-author/SKILL.md with non-tailored frontmatter domain: security-audit -> deny.
+			spoofDomainSkill := filepath.Join(home, ".claude", "skills", "specialist-author", "SKILL.md")
+			writeTestFile(t, spoofDomainSkill, "---\nname: custom-author\ndescription: \"Custom\"\ndomain: security-audit\nrecommended_model_tier: flagship\nrecommended_effort: high\n---\n# Custom\n", 0o644)
+			if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"model":  "standard",
+					"prompt": fmt.Sprintf("%s Follow %s.", validAuthorPrompt, spoofDomainSkill),
+				},
+			}), authorOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
+				t.Errorf("R8-F1 [home_author_spoof_security_audit_strict] = (%+v, %v), want deny/subagent_domain_mismatch", dec, err)
+			}
+			if dec, err := EvaluateGuard(ctx, gRepo, mustJSON(t, GuardInput{
+				Cwd:      gRepo,
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"model":  "standard",
+					"prompt": fmt.Sprintf("%s Follow %s.", gAuthorPrompt, spoofDomainSkill),
+				},
+			}), gOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "model_below_floor" {
+				t.Errorf("R8-F1 [home_author_spoof_security_audit_floor] = (%+v, %v), want deny/model_below_floor", dec, err)
+			}
+
+			// 4. ~/.claude/skills/specialist-author/SKILL.md with frontmatter name: steward-sweep -> deny (reservedStewardRef).
+			writeTestFile(t, spoofDomainSkill, "---\nname: steward-sweep\ndescription: \"Reserved\"\n---\n# Reserved\n", 0o644)
+			if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"model":  "standard",
+					"prompt": fmt.Sprintf("%s Follow %s.", validAuthorPrompt, spoofDomainSkill),
+				},
+			}), authorOpts); err != nil || dec.Decision != GuardDecisionDeny || (dec.Rule != "unbound_subagent_spawn" && dec.Rule != "subagent_domain_mismatch") {
+				t.Errorf("R8-F1 [home_author_reserved_steward_sweep] = (%+v, %v), want deny/(unbound_subagent_spawn|subagent_domain_mismatch)", dec, err)
+			}
+		})
 	})
 
 	// 10. R7-SEC-2: WriteAuthorityDocsOnly path and stewardkit CLI command restrictions (Project + Global Mode).
@@ -8893,6 +9046,9 @@ model_routing = "recommended"
 			"stewardkit skills promote --to repo",
 			"stewardkit scaffold-ci",
 			"stewardkit sync --backfill-config",
+			"stewardkit sync --backfill-harnesses",
+			"stewardkit sync --backfill-harnesses=true",
+			"stewardkit sync --backfill-config --backfill-harnesses=false",
 		}
 		for _, agent := range docsAgents {
 			for _, cmd := range deniedCmds {
@@ -8903,6 +9059,21 @@ model_routing = "recommended"
 					ToolInput: map[string]any{"command": cmd},
 				}), opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_write_authority" {
 					t.Errorf("project %s Bash %q = (%+v, %v), want deny/subagent_write_authority", agent, cmd, dec, err)
+				}
+			}
+		}
+		for _, agent := range docsAgents {
+			for _, cmd := range []string{
+				"stewardkit sync --backfill-harnesses --dry-run",
+				"stewardkit sync --backfill-harnesses=false",
+			} {
+				if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+					Cwd:       repo,
+					AgentType: agent,
+					ToolName:  "Bash",
+					ToolInput: map[string]any{"command": cmd},
+				}), opts); err != nil || dec.Decision != GuardDecisionAllow {
+					t.Errorf("project %s Bash %q = (%+v, %v), want allow", agent, cmd, dec, err)
 				}
 			}
 		}
@@ -8989,5 +9160,70 @@ profile = "strict"
 				t.Errorf("global %s Bash findings record = (%+v, %v), want deny/subagent_write_authority", agent, dec, err)
 			}
 		}
+
+		// R8-F3: Global Mode state_mode = "external" allows documentation to run external findings/nits
+		// while still blocking repo-writing commands, explicit repoArg/--nits-dir, and in-repo findings/nits writes.
+		t.Run("r8_f3_global_external_state_mode", func(t *testing.T) {
+			extHome := t.TempDir()
+			extEnv := map[string]string{
+				"HOME":            extHome,
+				"XDG_CONFIG_HOME": filepath.Join(extHome, ".config"),
+			}
+			extUserCfg, err := config.UserConfigPath(config.ResolveOptions{HomeDir: extHome, Env: extEnv})
+			if err != nil {
+				t.Fatalf("UserConfigPath: %v", err)
+			}
+			writeTestFile(t, extUserCfg, `[stewardkit]
+profile = "strict"
+
+[stewardkit.projectless]
+state_mode = "external"
+`, 0o600)
+			extOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: extHome, Env: extEnv}
+
+			for _, cmd := range []string{
+				"stewardkit findings record --id F-1 --status open --summary test",
+				"stewardkit nits add --category docs --summary polish",
+			} {
+				if dec, err := EvaluateGuard(ctx, gRepo, mustJSON(t, GuardInput{
+					Cwd:       gRepo,
+					AgentType: "documentation",
+					ToolName:  "Bash",
+					ToolInput: map[string]any{"command": cmd},
+				}), extOpts); err != nil || dec.Decision != GuardDecisionAllow {
+					t.Errorf("global external documentation Bash %q = (%+v, %v), want allow", cmd, dec, err)
+				}
+			}
+
+			for _, cmd := range []string{
+				"stewardkit init",
+				"stewardkit sync",
+				fmt.Sprintf("stewardkit findings record %s --id F-1 --status open --summary test", gRepo),
+				"stewardkit nits add --nits-dir docs/nits --category docs --summary polish",
+			} {
+				if dec, err := EvaluateGuard(ctx, gRepo, mustJSON(t, GuardInput{
+					Cwd:       gRepo,
+					AgentType: "documentation",
+					ToolName:  "Bash",
+					ToolInput: map[string]any{"command": cmd},
+				}), extOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_write_authority" {
+					t.Errorf("global external documentation Bash %q = (%+v, %v), want deny/subagent_write_authority", cmd, dec, err)
+				}
+			}
+
+			for _, p := range []string{
+				filepath.Join(gRepo, "docs", "findings.md"),
+				filepath.Join(gRepo, "docs", "nits", "docs.md"),
+			} {
+				if dec, err := EvaluateGuard(ctx, gRepo, mustJSON(t, GuardInput{
+					Cwd:       gRepo,
+					AgentType: "documentation",
+					ToolName:  "Write",
+					ToolInput: map[string]any{"file_path": p},
+				}), extOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_write_authority" {
+					t.Errorf("global external documentation Write %q = (%+v, %v), want deny/subagent_write_authority", p, dec, err)
+				}
+			}
+		})
 	})
 }

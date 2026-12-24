@@ -999,38 +999,60 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 		return resolveWithBudget(raw, false)
 	}
 
+	isRepoStorage := r.cfg != nil && r.cfg.Mode == config.ModeProject && strings.EqualFold(strings.TrimSpace(r.cfg.Specialists.Storage), "repo")
+	resolveAuthorTargetDomain := func(raw string) (string, bool) {
+		expanded, ok := expandSkillTildePath(raw, r.opts.HomeDir)
+		if !ok {
+			return "", false
+		}
+		if isRepoStorage {
+			return validRepoAuthorTargetDomain(expanded, r.resolvedRoot, r.cfg, r.opts)
+		}
+		return validCacheAuthorTargetDomain(expanded, r.resolvedRoot, r.cfg, r.opts)
+	}
+
 	loadedSet := make(map[string]bool)
 	remainingBytes := maxSubagentPromptScanBytes
 	for _, prompt := range prompts {
 		if isValidSpecialistAuthorPrompt(prompt, r.resolvedRoot, r.cfg, r.opts) {
 			loadedSet["specialist-author"] = true
-			hasLoadedClause := indexFoldASCII(prompt, "loaded skill:") >= 0
 			authorPaths, capped := extractSubagentSkillPathsCapped(prompt)
 			if capped {
 				skillCapExceeded = true
 			}
-			// If a specialist-author SKILL.md already exists on disk and is referenced,
-			// inspect its frontmatter best-effort without failing bootstrap or letting
-			// the target SKILL.md being authored/repaired populate invalidSkillReason.
-			// When Loaded skill: explicitly binds a broken specialist-author/SKILL.md,
-			// preserve invalidSkillReason so broken author bindings fail closed.
+			loadedScanTexts := make([]string, 0, 1+len(taskTexts))
+			loadedScanTexts = append(loadedScanTexts, prompt)
+			loadedScanTexts = append(loadedScanTexts, taskTexts...)
+			loadedPathSet, loadedCapped := collectLoadedSkillClausePaths(loadedScanTexts, r.opts.HomeDir, r.caseInsensitive)
+			if loadedCapped {
+				skillCapExceeded = true
+			}
+			hasOtherTargetDomain := false
+			for _, cand := range authorPaths {
+				if dom, ok := resolveAuthorTargetDomain(cand); ok && dom != "specialist-author" {
+					hasOtherTargetDomain = true
+					break
+				}
+			}
+			isExemptSelfRepairTarget := func(cand string) bool {
+				if hasOtherTargetDomain {
+					return false
+				}
+				dom, ok := resolveAuthorTargetDomain(cand)
+				if !ok || dom != "specialist-author" {
+					return false
+				}
+				return !loadedPathSet[normalizeSubagentSkillPathKey(cand, r.opts.HomeDir, r.caseInsensitive)]
+			}
 			for _, cand := range authorPaths {
 				if !isSpecialistAuthorSkillPath(cand, r.opts.HomeDir) {
 					continue
 				}
-				var (
-					dom string
-					ok  bool
-				)
-				if hasLoadedClause {
-					dom, ok = resolveLoaded(cand)
-				} else {
-					prevInvalid := invalidSkillReason
-					dom, ok = resolvePassive(cand)
-					invalidSkillReason = prevInvalid
+				if isExemptSelfRepairTarget(cand) {
+					continue
 				}
-				if !hasLoadedClause && ok && dom == "specialist-author" {
-					break
+				if dom, ok := resolveLoaded(cand); ok && dom != "" {
+					loadedSet[dom] = true
 				}
 			}
 			continue
@@ -1555,6 +1577,60 @@ func evaluateSubagentModelFloor(
 		return bestDeny, ""
 	}
 	return nil, bestAdv
+}
+
+func normalizeSubagentSkillPathKey(raw, homeDir string, caseInsensitive bool) string {
+	key := strings.TrimSpace(raw)
+	if expanded, ok := expandSkillTildePath(key, homeDir); ok {
+		key = expanded
+	}
+	key = strings.ReplaceAll(key, "\\", "/")
+	key = path.Clean(key)
+	if caseInsensitive {
+		key = strings.ToLower(key)
+	}
+	return key
+}
+
+func collectLoadedSkillClausePaths(texts []string, homeDir string, caseInsensitive bool) (map[string]bool, bool) {
+	const needle = "loaded skill:"
+	paths := make(map[string]bool)
+	capExceeded := false
+	for _, text := range texts {
+		for start := 0; start < len(text); {
+			end := len(text)
+			for i := start; i < len(text); i++ {
+				if text[i] == '\n' || text[i] == '\r' {
+					end = i
+					break
+				}
+			}
+			line := text[start:end]
+			start = end + 1
+			if line == "" {
+				continue
+			}
+			for pos := 0; pos < len(line); {
+				relIdx := indexFoldASCII(line[pos:], needle)
+				if relIdx < 0 {
+					break
+				}
+				idx := pos + relIdx
+				after := line[idx:]
+				clauseLen := loadedSkillClauseEnd(after)
+				clause := after[:clauseLen]
+				clausePaths, truncated := extractSubagentSkillPathsCapped(clause)
+				if truncated {
+					capExceeded = true
+				}
+				for _, cand := range clausePaths {
+					paths[normalizeSubagentSkillPathKey(cand, homeDir, caseInsensitive)] = true
+				}
+				pos = idx + clauseLen
+			}
+		}
+	}
+	return paths, capExceeded
 }
 
 func loadedSkillClauseEnd(after string) int {
@@ -3362,6 +3438,12 @@ func checkPreToolUseSubagentSpawn(
 						rule:   "unbound_subagent_spawn",
 						reason: reason,
 					})
+				} else if bound.reservedStewardRef {
+					required = append(required, requiredAllowOnce{
+						action: sweepreceipt.AllowActionAll,
+						rule:   "unbound_subagent_spawn",
+						reason: "unbound delegated subagent spawn: bundled workflow skills (skills/steward-*/SKILL.md) cannot be used as specialist bindings; bind a matched specialist SKILL.md via 'stewardkit skills match'",
+					})
 				} else if len(bound.loadedDomains) >= 2 {
 					required = append(required, requiredAllowOnce{
 						action: sweepreceipt.AllowActionAll,
@@ -3911,21 +3993,32 @@ func isDocsOnlyForbiddenPath(rel string, cfg *config.Config, caseInsensitive boo
 	return false
 }
 
-func hasStewardkitBackfillConfigFlag(rawArgs []string) bool {
-	backfill := false
+func stewardkitSyncBackfillFlag(rawArgs []string) (bool, string) {
+	backfillConfig := false
+	backfillHarnesses := false
 	for i := 0; i < len(rawArgs); i++ {
 		tok := rawArgs[i]
 		if tok == "--" {
 			break
 		}
 		lower := strings.ToLower(tok)
-		if lower == "--backfill-config" {
-			backfill = true
+		switch lower {
+		case "--backfill-config":
+			backfillConfig = true
+			continue
+		case "--backfill-harnesses":
+			backfillHarnesses = true
 			continue
 		}
-		if rawName, val, hasEq := strings.Cut(tok, "="); hasEq && strings.EqualFold(rawName, "--backfill-config") {
-			backfill = parseStewardkitBoolFlagVal(val)
-			continue
+		if rawName, val, hasEq := strings.Cut(tok, "="); hasEq {
+			if strings.EqualFold(rawName, "--backfill-config") {
+				backfillConfig = parseStewardkitBoolFlagVal(val)
+				continue
+			}
+			if strings.EqualFold(rawName, "--backfill-harnesses") {
+				backfillHarnesses = parseStewardkitBoolFlagVal(val)
+				continue
+			}
 		}
 		if stewardkitValueFlags[tok] || (strings.HasPrefix(tok, "--") && stewardkitValueFlags[lower]) {
 			if i+1 < len(rawArgs) {
@@ -3933,7 +4026,13 @@ func hasStewardkitBackfillConfigFlag(rawArgs []string) bool {
 			}
 		}
 	}
-	return backfill
+	if backfillHarnesses {
+		return true, "stewardkit sync --backfill-harnesses"
+	}
+	if backfillConfig {
+		return true, "stewardkit sync --backfill-config"
+	}
+	return false, ""
 }
 
 func isDocsOnlyBlockedStewardkitCmd(sc parsedShellCmd, cfg *config.Config, opts GuardOptions) (bool, string) {
@@ -3954,14 +4053,20 @@ func isDocsOnlyBlockedStewardkitCmd(sc parsedShellCmd, cfg *config.Config, opts 
 		cmdLabel = "stewardkit " + sub + " " + strings.ToLower(parsed.positionals[1])
 	}
 	if cfg != nil && cfg.Mode != config.ModeProject {
+		if (sub == "findings" || sub == "nits") &&
+			!cls.repoWriting &&
+			strings.EqualFold(strings.TrimSpace(cfg.Projectless.StateMode), "external") &&
+			strings.TrimSpace(parsed.nitsDir) == "" {
+			return false, ""
+		}
 		return true, cmdLabel
 	}
 	switch sub {
 	case "findings", "nits", "check-tests":
 		return false, ""
 	case "sync":
-		if hasStewardkitBackfillConfigFlag(sc.rawArgs) {
-			return true, "stewardkit sync --backfill-config"
+		if blocked, label := stewardkitSyncBackfillFlag(sc.rawArgs); blocked {
+			return true, label
 		}
 		return false, ""
 	case "skills":
