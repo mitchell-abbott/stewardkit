@@ -15,7 +15,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "stewardkit hooks compact-reminder --event SessionStart --format antigravity",
+        "command": "stewardkit hooks compact-reminder --event SessionStart --format antigravity --harness antigravity",
         "timeout": 10
       }
     ],

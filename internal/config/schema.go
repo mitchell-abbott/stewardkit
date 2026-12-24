@@ -221,7 +221,7 @@ var (
 		"ignore_globs",
 	)
 
-	// Exact 11-key allowlist for .stewardkit.local.toml and Project Mode user fallbacks:
+	// Exact 12-key allowlist for .stewardkit.local.toml and Project Mode user fallbacks:
 	//   1. orchestration_mode
 	//   2. recommended_specialist_catalog
 	//   3. git.push_policy
@@ -230,20 +230,22 @@ var (
 	//   6. hygiene.min_free_disk_gb
 	//   7. hygiene.disk_check_path
 	//   8. hygiene.allow_overnight_loops
-	//   9. specialists.model_routing
-	//  10. specialists.coordinator_model_routing
-	//  11. specialists.tier_map
+	//   9. hygiene.allow_agent_allow_once
+	//  10. specialists.model_routing
+	//  11. specialists.coordinator_model_routing
+	//  12. specialists.tier_map
 	LocalAllowedStewardkitKeys  = toSet("orchestration_mode", "recommended_specialist_catalog")
 	LocalAllowedTables          = toSet("git", "docs", "hygiene", "specialists")
 	LocalAllowedGitKeys         = toSet("push_policy")
 	LocalAllowedDocsKeys        = toSet("timezone", "clock_format")
-	LocalAllowedHygieneKeys     = toSet("min_free_disk_gb", "disk_check_path", "allow_overnight_loops")
+	LocalAllowedHygieneKeys     = toSet("min_free_disk_gb", "disk_check_path", "allow_overnight_loops", "allow_agent_allow_once")
 	LocalAllowedSpecialistsKeys = toSet("model_routing", "coordinator_model_routing", "tier_map")
 	localLockedTables           = toSet("bar", "tests", "simplify")
 	localLockedStewardkitKeys   = setDiff(stewardkitKeys, LocalAllowedStewardkitKeys, LocalAllowedTables, localLockedTables)
 	localLockedGitKeys          = setDiff(gitKeys, LocalAllowedGitKeys)
 	localLockedDocsKeys         = setDiff(docsKeys, LocalAllowedDocsKeys)
 	localLockedHygieneKeys      = setDiff(hygieneKeys, LocalAllowedHygieneKeys)
+	localHygieneAllKeys         = setUnion(hygieneKeys, LocalAllowedHygieneKeys)
 	localLockedSpecialistsKeys  = setDiff(specialistsKeys, LocalAllowedSpecialistsKeys)
 	localSpecialistsAllKeys     = setUnion(specialistsKeys, LocalAllowedSpecialistsKeys)
 
@@ -263,7 +265,7 @@ var (
 		"projectless",
 	)
 	UserAllowedGitKeys     = toSet("delivery_mode", "push_policy", "blocked_staged_globs")
-	UserAllowedHygieneKeys = toSet("min_free_disk_gb", "disk_check_path", "max_followups_before_checkin", "allow_overnight_loops")
+	UserAllowedHygieneKeys = toSet("min_free_disk_gb", "disk_check_path", "max_followups_before_checkin", "allow_overnight_loops", "allow_agent_allow_once")
 	UserAllowedBarKeys     = toSet(
 		"security_audit",
 		"security_audit_mode",
@@ -311,6 +313,7 @@ type ProfilePreset struct {
 	BarReleaseAuditMode        string
 	HygieneMaxFollowupsCheckin int
 	HygieneAllowOvernightLoops bool
+	HygieneAllowAgentAllowOnce bool
 	SimplifyAutoSweep          bool
 	SimplifyDedupPrescreen     bool
 }
@@ -328,6 +331,7 @@ var ProfileDefaults = map[string]ProfilePreset{
 		BarReleaseAuditMode:        "off",
 		HygieneMaxFollowupsCheckin: 0,
 		HygieneAllowOvernightLoops: false,
+		HygieneAllowAgentAllowOnce: true,
 		SimplifyAutoSweep:          false,
 		SimplifyDedupPrescreen:     false,
 	},
@@ -342,6 +346,7 @@ var ProfileDefaults = map[string]ProfilePreset{
 		BarReleaseAuditMode:        DefaultAuditMode,
 		HygieneMaxFollowupsCheckin: 2,
 		HygieneAllowOvernightLoops: false,
+		HygieneAllowAgentAllowOnce: false,
 		SimplifyAutoSweep:          true,
 		SimplifyDedupPrescreen:     true,
 	},
@@ -356,6 +361,7 @@ var ProfileDefaults = map[string]ProfilePreset{
 		BarReleaseAuditMode:        DefaultAuditMode,
 		HygieneMaxFollowupsCheckin: 2,
 		HygieneAllowOvernightLoops: false,
+		HygieneAllowAgentAllowOnce: false,
 		SimplifyAutoSweep:          true,
 		SimplifyDedupPrescreen:     true,
 	},
@@ -464,6 +470,7 @@ type HygieneConfig struct {
 	DiskCheckPath             string  `json:"disk_check_path"`
 	MaxFollowupsBeforeCheckin int     `json:"max_followups_before_checkin"`
 	AllowOvernightLoops       bool    `json:"allow_overnight_loops"`
+	AllowAgentAllowOnce       bool    `toml:"allow_agent_allow_once" json:"allow_agent_allow_once"`
 }
 
 // DefaultHygieneConfig returns a HygieneConfig with standard defaults.
@@ -473,6 +480,7 @@ func DefaultHygieneConfig() HygieneConfig {
 		DiskCheckPath:             "",
 		MaxFollowupsBeforeCheckin: 2,
 		AllowOvernightLoops:       false,
+		AllowAgentAllowOnce:       false,
 	}
 }
 
@@ -1377,6 +1385,7 @@ func (d *ConfigDict) RedactedCopy() ConfigDict {
 			DiskCheckPath:             prescreens.RedactSecretsInText(d.Hygiene.DiskCheckPath),
 			MaxFollowupsBeforeCheckin: d.Hygiene.MaxFollowupsBeforeCheckin,
 			AllowOvernightLoops:       d.Hygiene.AllowOvernightLoops,
+			AllowAgentAllowOnce:       d.Hygiene.AllowAgentAllowOnce,
 		},
 		Bar: BarConfig{
 			RealCasesOnly:         d.Bar.RealCasesOnly,
@@ -1529,6 +1538,7 @@ func (d ConfigDict) FlatItems() []KeyValue {
 		{"hygiene.disk_check_path", d.Hygiene.DiskCheckPath},
 		{"hygiene.max_followups_before_checkin", d.Hygiene.MaxFollowupsBeforeCheckin},
 		{"hygiene.allow_overnight_loops", d.Hygiene.AllowOvernightLoops},
+		{"hygiene.allow_agent_allow_once", d.Hygiene.AllowAgentAllowOnce},
 		{"bar.real_cases_only", d.Bar.RealCasesOnly},
 		{"bar.no_test_figures_in_docs", d.Bar.NoTestFiguresInDocs},
 		{"bar.require_tests_doc_parity", d.Bar.RequireTestsDocParity},
@@ -1587,6 +1597,7 @@ func DefaultConfigForProfile(profile string) (*Config, error) {
 	hygCfg := DefaultHygieneConfig()
 	hygCfg.MaxFollowupsBeforeCheckin = pdef.HygieneMaxFollowupsCheckin
 	hygCfg.AllowOvernightLoops = pdef.HygieneAllowOvernightLoops
+	hygCfg.AllowAgentAllowOnce = pdef.HygieneAllowAgentAllowOnce
 
 	barCfg := DefaultBarConfig()
 	barCfg.RealCasesOnly = pdef.BarRealCasesOnly
@@ -1875,6 +1886,7 @@ func (u *UserConfig) FlatItems() []KeyValue {
 		"disk_check_path",
 		"max_followups_before_checkin",
 		"allow_overnight_loops",
+		"allow_agent_allow_once",
 	} {
 		if v, ok := u.Hygiene[key]; ok {
 			items = append(items, KeyValue{Key: "hygiene." + key, Value: v})

@@ -1306,3 +1306,160 @@ storage = "cache"
 		})
 	}
 }
+
+func TestItem5CoordinatorEscalationSurfacesSubtreesAndStackDeps(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	// 1. Coordinator escalation on compliance-review, incident-response, --domain architect, --domain security-audit.
+	repo := t.TempDir()
+	homeDir := t.TempDir()
+	cacheDir := t.TempDir()
+	for _, tc := range []struct {
+		name    string
+		preset  string
+		domains []string
+	}{
+		{name: "compliance-review", preset: "compliance-review"},
+		{name: "incident-response", preset: "incident-response"},
+		{name: "explicit_architect", domains: []string{"architect"}},
+		{name: "explicit_security_audit", domains: []string{"security-audit"}},
+	} {
+		t.Run("escalate_"+tc.name, func(t *testing.T) {
+			res, err := MatchSkillsForPresetOrDomains(ctx, repo, PresetOrDomainsMatchOptions{
+				Preset:           tc.preset,
+				Domains:          tc.domains,
+				CacheDirOverride: cacheDir,
+				HomeDir:          homeDir,
+				Harnesses:        []string{"claude"},
+				Now:              &now,
+			})
+			if err != nil {
+				t.Fatalf("MatchSkillsForPresetOrDomains(%s): %v", tc.name, err)
+			}
+			if res.CoordinatorRecommendation == nil {
+				t.Fatalf("%s: expected CoordinatorRecommendation", tc.name)
+			}
+			if res.CoordinatorRecommendation.Phase != "escalated" ||
+				res.CoordinatorRecommendation.Tier != config.ModelTierFlagship ||
+				res.CoordinatorRecommendation.Effort != config.EffortHigh {
+				t.Errorf("%s: CoordinatorRecommendation = %+v, want escalated flagship/high", tc.name, res.CoordinatorRecommendation)
+			}
+		})
+	}
+
+	// 2. Release surface categories: tools/render-manifests/, *release*.yml/yaml, *publish*.yml/yaml, releasing.md, changelog.*.
+	for _, p := range []string{
+		"tools/render-manifests/main.go",
+		".github/workflows/cut-release.yml",
+		"ci/nightly-release.yaml",
+		".github/workflows/npm-publish.yml",
+		"scripts/publish-crate.yaml",
+		"RELEASING.md",
+		"CHANGELOG.rst",
+		"changelog.txt",
+	} {
+		ev := DetectReleaseSurfaces([]string{p}, ReleaseSurfaceOptions{Include: true, Mode: "auto"})
+		if !ev.Required || len(ev.Triggers) == 0 {
+			t.Errorf("DetectReleaseSurfaces(%q) = %+v, want Required=true", p, ev)
+		}
+	}
+
+	// 3. Verifier surfaces: mobile layout files + root CLI entrypoints.
+	for _, p := range []string{
+		"android/app/src/main/res/layout/activity_main.xml",
+		"ios/App/Main.storyboard",
+		"ios/App/Launch.xib",
+		"AndroidManifest.xml",
+		"Info.plist",
+		"pubspec.yaml",
+		"main.go",
+		"main.rs",
+		"main.zig",
+		"cli.py",
+		"cli.ts",
+	} {
+		ev := DetectVerifierSurfaces([]string{p}, VerifierSurfaceOptions{Include: true, Mode: "auto"})
+		if !ev.Required || len(ev.Triggers) == 0 {
+			t.Errorf("DetectVerifierSurfaces(%q) = %+v, want Required=true", p, ev)
+		}
+	}
+
+	// 4. InferDomainsFromPaths: >= 3 distinct internal/<pkg> or src/<pkg> subtrees routes architect in a single-language repo.
+	twoSubtrees := InferDomainsFromPaths(
+		[]string{"internal/alpha/a.go", "internal/beta/b.go"},
+		InferDomainsOptions{AutoDetectSupporting: true},
+	)
+	for _, d := range twoSubtrees {
+		if d.Domain == "architect" {
+			t.Errorf("2 distinct internal/<pkg> subtrees should not auto-route architect: %+v", twoSubtrees)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		paths []string
+	}{
+		{"three_internal_pkgs", []string{"internal/alpha/a.go", "internal/beta/b.go", "internal/gamma/c.go"}},
+		{"three_src_pkgs", []string{"src/auth/a.py", "src/billing/b.py", "src/notify/c.py"}},
+	} {
+		inferred := InferDomainsFromPaths(tc.paths, InferDomainsOptions{AutoDetectSupporting: true})
+		foundArch := false
+		for _, d := range inferred {
+			if d.Domain == "architect" {
+				foundArch = true
+				break
+			}
+		}
+		if !foundArch {
+			t.Errorf("%s: expected architect domain for >= 3 distinct subtrees, got %+v", tc.name, inferred)
+		}
+	}
+
+	// 5. InferStackDomainsFromRepoContext: monorepo package.json + Python AI/ML & data-engineering KeyDeps.
+	pkt := &RepoContextPacket{
+		Languages: []string{"Python", "JS/TS/TSX"},
+		Manifests: []ManifestSummary{
+			{
+				Path:      "packages/web/package.json",
+				Ecosystem: "node",
+				Languages: []string{"JS/TS/TSX"},
+				KeyDeps:   []string{"react", "vite"},
+			},
+			{
+				Path:      "apps/desktop/package.json",
+				Ecosystem: "node",
+				Languages: []string{"JS/TS/TSX"},
+				KeyDeps:   []string{"electron"},
+			},
+			{
+				Path:      "ml/pyproject.toml",
+				Ecosystem: "python",
+				Languages: []string{"Python"},
+				KeyDeps:   []string{"torch>=2.3", "transformers", "pandas>=2.0", "dbt-core"},
+			},
+		},
+	}
+	stacks := InferStackDomainsFromRepoContext(pkt)
+	for _, want := range []string{"frontend", "desktop", "ai-ml", "data-engineering"} {
+		if !slices.Contains(stacks, want) {
+			t.Errorf("InferStackDomainsFromRepoContext missing %q in %v", want, stacks)
+		}
+	}
+
+	// 6. Coordinator blueprint carries profile-calibrated Pause-and-Verify wording.
+	coordBP := BlueprintForDomain("coordinator")
+	joinedCoord := strings.Join(append(slices.Clone(coordBP.CoreMethodology), coordBP.OutputContract...), "\n")
+	for _, phrase := range []string{
+		"pause and verify",
+		"Turn 0",
+		"phase escalation",
+		"strict",
+		"standard",
+		"light",
+	} {
+		if !strings.Contains(joinedCoord, phrase) {
+			t.Errorf("coordinator blueprint missing pause-and-verify phrase %q", phrase)
+		}
+	}
+}

@@ -4849,10 +4849,17 @@ func redundantFlag(x int) bool {
 			len(rep.SimplifyReport.RedundancyPatterns) == 0 {
 			t.Fatalf("expected findings across all 4 detectors, got %+v", rep.SimplifyReport)
 		}
-		if rep.SpecialistRouting == nil || len(rep.SpecialistRouting.Domains) != 2 ||
-			rep.SpecialistRouting.Domains[0].Domain != "refactoring" ||
-			rep.SpecialistRouting.Domains[1].Domain != "triage" {
-			t.Errorf("expected [refactoring, triage] routing, got %+v", rep.SpecialistRouting)
+		if rep.SpecialistRouting == nil {
+			t.Fatalf("expected non-nil SpecialistRouting for diff-scoped --simplify")
+		}
+		gotDomains := make(map[string]bool, len(rep.SpecialistRouting.Domains))
+		for _, d := range rep.SpecialistRouting.Domains {
+			gotDomains[d.Domain] = true
+		}
+		for _, wantDom := range []string{"refactoring", "triage", "code-review", "systems-cli", "git-workflow"} {
+			if !gotDomains[wantDom] {
+				t.Errorf("diff-scoped --simplify missing required domain %q; got %+v", wantDom, rep.SpecialistRouting.Domains)
+			}
 		}
 		for _, want := range []string{
 			"## Simplification & Deduplication Candidates",
@@ -6945,12 +6952,19 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 			if pass == sweepreceipt.PassTriage {
 				agentID = "triager-2"
 			}
-			stRes, err := sweepreceipt.StampPass(ctx, subDir, sweepreceipt.StampOptions{
-				BaseRef: "main",
-				Pass:    pass,
-				AgentID: agentID,
-				HomeDir: gHome,
-			})
+			stOpts := sweepreceipt.StampOptions{
+				BaseRef:     "main",
+				Pass:        pass,
+				AgentID:     agentID,
+				LoadedSkill: "tailored-" + pass,
+				ModelTier:   "flagship",
+				Effort:      "high",
+				HomeDir:     gHome,
+			}
+			if pass == sweepreceipt.PassSecurityAudit || pass == sweepreceipt.PassPerformanceAudit {
+				stOpts.SeverityTally = "0/0/0/0"
+			}
+			stRes, err := sweepreceipt.StampPass(ctx, subDir, stOpts)
 			if err != nil {
 				t.Fatalf("StampPass(%s from subDir): %v", pass, err)
 			}
@@ -8362,7 +8376,7 @@ func TestRenderCoordinatorCitationDynamicBacktickFence(t *testing.T) {
 			},
 		},
 	}
-	tailoredOut := strings.Join(renderCoordinatorRecommendationLines(srTailored), "\n")
+	tailoredOut := strings.Join(renderCoordinatorRecommendationLines(srTailored, "standard"), "\n")
 	wantTailoredCite := "```Loaded skill: coord`injected`skill (.stewardkit/specialists/coord``dir/SKILL.md) [tailored]```"
 	if !strings.Contains(tailoredOut, wantTailoredCite) {
 		t.Errorf("tailored coordinator citation broke CommonMark inline-code fence:\ngot:\n%s\nwant substring:\n%s", tailoredOut, wantTailoredCite)
@@ -8388,9 +8402,129 @@ func TestRenderCoordinatorCitationDynamicBacktickFence(t *testing.T) {
 			},
 		},
 	}
-	installedOut := strings.Join(renderCoordinatorRecommendationLines(srInstalled), "\n")
+	installedOut := strings.Join(renderCoordinatorRecommendationLines(srInstalled, "strict"), "\n")
 	wantInstalledCite := "``Loaded skill: inst`coord (/skills/inst`coord/SKILL.md)``"
 	if !strings.Contains(installedOut, wantInstalledCite) {
 		t.Errorf("installed coordinator citation broke CommonMark inline-code fence:\ngot:\n%s\nwant substring:\n%s", installedOut, wantInstalledCite)
+	}
+}
+
+func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	home := t.TempDir()
+	repo := t.TempDir()
+	cacheDir := t.TempDir()
+
+	runGitTest(t, repo, "init", "-b", "main")
+	runGitTest(t, repo, "config", "user.email", "test@example.com")
+	runGitTest(t, repo, "config", "user.name", "Test User")
+	// Write a standard-profile project repo so routine Turn 0 wouldn't escalate without open findings or freeze.
+	writeFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"auto\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+	writeFile(t, filepath.Join(repo, ".stewardkit.local.toml"), "[stewardkit.specialists.tier_map.claude]\nlightweight = [\"c-lite\"]\nstandard = [\"c-std\"]\nflagship = [\"c-flag\"]\nfrontier = [\"c-front\"]\n")
+	writeFile(t, filepath.Join(repo, "src", "app.go"), "package app\n\nfunc Run() int { return 1 }\n")
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "init")
+
+	runGitTest(t, repo, "checkout", "-b", "feat/round1-signals")
+	writeFile(t, filepath.Join(repo, "src", "app.go"), "package app\n\nfunc Run() int { return 2 }\n")
+	if _, err := findings.RecordFinding(ctx, repo, findings.RecordOptions{
+		FindingID: "F-1",
+		Status:    "Open",
+		Summary:   "Open Round-1 finding",
+		Triage:    "Keep",
+		Bar:       "Bug",
+		HomeDir:   home,
+	}); err != nil {
+		t.Fatalf("RecordFinding: %v", err)
+	}
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "feat: touch app with open finding")
+
+	// 1. Round 1 (PrevSHA == nil) with open finding + Freeze: true escalates coordinator and renders inline tier_map models & Min Floor.
+	rep, err := PrepareSweep(ctx, repo, SweepOptions{
+		HomeDir:          home,
+		DiskUsageFn:      ampleDisk,
+		SkipChecks:       true,
+		Freeze:           true,
+		CacheDirOverride: cacheDir,
+		Harnesses:        []string{"claude"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(round1+freeze): %v", err)
+	}
+	if rep.SpecialistRouting == nil || rep.SpecialistRouting.CoordinatorRecommendation == nil {
+		t.Fatalf("expected non-nil CoordinatorRecommendation")
+	}
+	rec := rep.SpecialistRouting.CoordinatorRecommendation
+	if rec.Phase != "escalated" {
+		t.Errorf("CoordinatorRecommendation.Phase = %q, want escalated", rec.Phase)
+	}
+	if !strings.Contains(rec.Reason, "open findings active") {
+		t.Errorf("CoordinatorRecommendation.Reason = %q, want mention of open findings active", rec.Reason)
+	}
+	if !strings.Contains(rec.Reason, "active sweep freeze") {
+		t.Errorf("CoordinatorRecommendation.Reason = %q, want mention of active sweep freeze", rec.Reason)
+	}
+	for _, want := range []string{
+		"- **Configured Coordinator Models (`tier_map`):** `claude`: `c-flag`",
+		"- **Coordinator Action:** Phase escalated",
+		"| Domain | Matched Specialist | Source | Path | Score / Freshness | Model Tier | Effort | Min Floor | Resolved Models |",
+		"`claude`: `c-flag`",
+	} {
+		if !strings.Contains(rep.BundleMarkdown, want) {
+			t.Errorf("handoff bundle missing %q\n---\n%s", want, rep.BundleMarkdown)
+		}
+	}
+
+	// 2. Profile-calibrated Coordinator Action + optional tier_map / coordinator tailor hints when absent.
+	bareSR := &skills.DiffSkillRouting{
+		CoordinatorRecommendation: &skills.CoordinatorRecommendation{
+			Phase:  "routine",
+			Tier:   "standard",
+			Effort: "medium",
+			Reason: "routine orchestration",
+		},
+	}
+	strictText := strings.Join(renderCoordinatorRecommendationLines(bareSR, "strict"), "\n")
+	if !strings.Contains(strictText, "pause and verify with the user") || !strings.Contains(strictText, "Turn 0 and phase escalation") {
+		t.Errorf("strict Coordinator Action mismatch:\n%s", strictText)
+	}
+	if !strings.Contains(strictText, "stewardkit user-config set-tier") || !strings.Contains(strictText, "stewardkit skills tailor-brief --domain coordinator") {
+		t.Errorf("expected optional tier_map and coordinator tailor hints when absent:\n%s", strictText)
+	}
+	stdRoutineText := strings.Join(renderCoordinatorRecommendationLines(bareSR, "standard"), "\n")
+	if !strings.Contains(stdRoutineText, "1-line self-recommendation") || !strings.Contains(stdRoutineText, "pause and verify with the user on phase escalation") {
+		t.Errorf("standard routine Coordinator Action mismatch:\n%s", stdRoutineText)
+	}
+	lightText := strings.Join(renderCoordinatorRecommendationLines(bareSR, "light"), "\n")
+	if !strings.Contains(lightText, "never pause under `light` profile") {
+		t.Errorf("light Coordinator Action mismatch:\n%s", lightText)
+	}
+
+	// 3. RenderBaselineBundle renders Coordinator Binding & Tier Map ONCE at top rather than inside every chunk.
+	chunkRouting := rep.SpecialistRouting
+	baselineMD := RenderBaselineBundle(BaselineRenderInput{
+		Mode:              "project",
+		Profile:           "strict",
+		Branch:            "feat/round1-signals",
+		HeadSHA:           rep.HeadSHA,
+		TotalTrackedFiles: 2,
+		TotalBytes:        200,
+		MaxBytes:          100000,
+		OrchestrationMode: "auto",
+		Chunks: []BaselineChunk{
+			{Index: 1, Subsystem: "pkg/a", Files: []string{"pkg/a/a.go"}, TotalBytes: 100, SpecialistRouting: chunkRouting},
+			{Index: 2, Subsystem: "pkg/b", Files: []string{"pkg/b/b.go"}, TotalBytes: 100, SpecialistRouting: chunkRouting},
+		},
+	})
+	if count := strings.Count(baselineMD, "Coordinator Binding & Self-Recommendation"); count != 1 {
+		t.Errorf("baseline bundle rendered Coordinator Binding %d times, want exactly 1", count)
+	}
+	if count := strings.Count(baselineMD, "Configured Harness Model Tier Map"); count != 1 {
+		t.Errorf("baseline bundle rendered Tier Map %d times, want exactly 1", count)
+	}
+	if strings.Contains(baselineMD, "#### Coordinator Binding & Self-Recommendation") {
+		t.Errorf("baseline bundle must not repeat Coordinator Binding inside subsystem chunks")
 	}
 }

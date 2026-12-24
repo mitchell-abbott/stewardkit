@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -20,6 +22,7 @@ import (
 // trigger coordinator +1 tier escalation (min flagship / high, cap frontier / high).
 type CoordinatorEscalationSignals struct {
 	IsPlanning            bool
+	HighStakesWorkflow    bool
 	SameSpotConflict      bool
 	Round                 int
 	PrevSHA               string
@@ -387,6 +390,9 @@ func ComputeCoordinatorRecommendation(
 	var reasons []string
 	if signals.IsPlanning {
 		reasons = append(reasons, "initial architecture/plan design")
+	}
+	if signals.HighStakesWorkflow {
+		reasons = append(reasons, "high-stakes compliance/incident/security workflow")
 	}
 	if signals.SameSpotConflict {
 		reasons = append(reasons, "same-spot conflict resolution")
@@ -819,8 +825,10 @@ func InferStackDomainsFromRepoContext(pkt *RepoContextPacket) []string {
 		for _, dom := range classifyPathDomains(m.Path) {
 			add(dom)
 		}
-		// Inspect JS/TS manifest key deps for frontend/desktop/ai-ml signals.
-		if strings.EqualFold(m.Path, "package.json") {
+		normManifestPath := filepath.ToSlash(strings.TrimSpace(m.Path))
+		baseName := strings.ToLower(path.Base(normManifestPath))
+		// Inspect JS/TS manifest key deps (root or monorepo) for frontend/desktop signals.
+		if baseName == "package.json" {
 			for _, dep := range m.KeyDeps {
 				low := strings.ToLower(dep)
 				switch {
@@ -834,11 +842,89 @@ func InferStackDomainsFromRepoContext(pkt *RepoContextPacket) []string {
 				}
 			}
 		}
+		// Inspect Python manifest key deps for ai-ml and data-engineering signals.
+		if baseName == "pyproject.toml" || baseName == "requirements.txt" ||
+			strings.EqualFold(m.Ecosystem, "python") || slices.Contains(m.Languages, "Python") {
+			for _, dep := range m.KeyDeps {
+				pkg := normalizePythonDepName(dep)
+				if pythonAIMLDeps[pkg] {
+					add("ai-ml")
+				}
+				if pythonDataEngDeps[pkg] || strings.HasPrefix(pkg, "dbt-") || strings.HasPrefix(pkg, "apache-airflow") {
+					add("data-engineering")
+				}
+			}
+		}
 	}
 	if len(out) == 0 {
 		return []string{}
 	}
 	return out
+}
+
+var (
+	pythonAIMLDeps = map[string]bool{
+		"torch":                 true,
+		"pytorch":               true,
+		"tensorflow":            true,
+		"keras":                 true,
+		"jax":                   true,
+		"flax":                  true,
+		"transformers":          true,
+		"diffusers":             true,
+		"accelerate":            true,
+		"peft":                  true,
+		"vllm":                  true,
+		"langchain":             true,
+		"llamaindex":            true,
+		"llama-index":           true,
+		"openai":                true,
+		"anthropic":             true,
+		"scikit-learn":          true,
+		"sklearn":               true,
+		"xgboost":               true,
+		"lightgbm":              true,
+		"catboost":              true,
+		"scipy":                 true,
+		"numpy":                 true,
+		"onnx":                  true,
+		"onnxruntime":           true,
+		"mlflow":                true,
+		"wandb":                 true,
+		"optuna":                true,
+		"spacy":                 true,
+		"nltk":                  true,
+		"sentence-transformers": true,
+	}
+	pythonDataEngDeps = map[string]bool{
+		"pandas":             true,
+		"polars":             true,
+		"pyarrow":            true,
+		"duckdb":             true,
+		"dbt":                true,
+		"dbt-core":           true,
+		"airflow":            true,
+		"apache-airflow":     true,
+		"dagster":            true,
+		"prefect":            true,
+		"pyspark":            true,
+		"dask":               true,
+		"ray":                true,
+		"great-expectations": true,
+		"sqlmesh":            true,
+		"kafka-python":       true,
+		"confluent-kafka":    true,
+		"flink":              true,
+		"pyflink":            true,
+	}
+)
+
+func normalizePythonDepName(raw string) string {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if idx := strings.IndexAny(low, " \t>=<!~[;(@"); idx >= 0 {
+		low = low[:idx]
+	}
+	return strings.ReplaceAll(strings.TrimSpace(low), "_", "-")
 }
 
 // BlueprintStatusEntry reports one canonical blueprint along with its live
@@ -1481,11 +1567,15 @@ func MatchSkillsForPresetOrDomains(
 	}
 
 	isPlanningPreset := hasPreset && (preset.Name == "discovery" || preset.Name == "design-to-build" || preset.Name == "full-sdlc" || preset.Name == "arena")
+	isHighStakesPreset := hasPreset && (preset.Name == "compliance-review" || preset.Name == "incident-response")
+	hasExplicitArchitect := slices.Contains(explicitDomains, "architect")
+	hasExplicitSecurity := slices.Contains(explicitDomains, "security-audit")
 	routing, err := MatchSkillsForDomains(inferred, inventory, MatchFromPathsOptions{
 		IncludeCoordinator: cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
 		CoordinatorSignals: CoordinatorEscalationSignals{
-			IsPlanning:    isPlanningPreset,
-			StrictProfile: cfg.Profile == "strict",
+			IsPlanning:         isPlanningPreset || hasExplicitArchitect,
+			HighStakesWorkflow: isHighStakesPreset || hasExplicitSecurity,
+			StrictProfile:      cfg.Profile == "strict",
 		},
 		Harnesses:        opts.Harnesses,
 		Limit:            limit,

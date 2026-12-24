@@ -2915,25 +2915,6 @@ func routeSweepSpecialistsPhase(
 	if serr != nil {
 		return nil, nil, serr
 	}
-	if opts.Simplify {
-		routing, err := routeSimplifySpecialists(
-			audit.reviewablePaths,
-			inventory,
-			root,
-			cfg,
-			liveCtx,
-			skills.String(effectiveBase),
-			skillsHome,
-			opts.CacheDirOverride,
-			opts.Now,
-			nil,
-			filterHarnesses,
-		)
-		if err != nil {
-			return nil, nil, err
-		}
-		return routing, liveCtx, nil
-	}
 
 	secFiles := uniqueSecurityTriggerPaths(audit.securityTriggers)
 	perfFiles := sortedUniquePerfTriggerPaths(audit.performanceTriggers)
@@ -2942,6 +2923,9 @@ func routeSweepSpecialistsPhase(
 	var simpFiles []string
 	if simp.required {
 		simpFiles = prescreens.RedactStringSlice(simp.triggerFiles)
+		if len(simpFiles) == 0 && opts.Simplify {
+			simpFiles = prescreens.RedactStringSlice(audit.reviewablePaths)
+		}
 	}
 
 	prevSHAStr := ""
@@ -2949,7 +2933,7 @@ func routeSweepSpecialistsPhase(
 		prevSHAStr = strings.TrimSpace(*prevSHA)
 	}
 	openFindingsCount := 0
-	if prevSHAStr != "" && strings.ToLower(strings.TrimSpace(cfg.Profile)) != "light" {
+	if strings.ToLower(strings.TrimSpace(cfg.Profile)) != "light" {
 		listOpts := findings.ListOptions{
 			StatusFilter: "open",
 			HomeDir:      resolvedHome,
@@ -2960,6 +2944,16 @@ func routeSweepSpecialistsPhase(
 		}
 		if listRes, lerr := findings.ListFindings(ctx, root, listOpts); lerr == nil && listRes != nil {
 			openFindingsCount = listRes.OpenCount
+		}
+	}
+
+	freezeActiveSignal := opts.Freeze
+	if !freezeActiveSignal {
+		if fRes, ferr := sweepreceipt.ReadFreezeState(ctx, root, sweepreceipt.FreezeOptions{
+			HomeDir: resolvedHome,
+			Config:  cfg,
+		}); ferr == nil && fRes != nil && fRes.Active {
+			freezeActiveSignal = true
 		}
 	}
 
@@ -2985,6 +2979,7 @@ func routeSweepSpecialistsPhase(
 		CoordinatorSignals: skills.CoordinatorEscalationSignals{
 			PrevSHA:               prevSHAStr,
 			OpenFindings:          openFindingsCount,
+			FreezeActive:          freezeActiveSignal,
 			SecurityAuditRequired: audit.securityAuditRequired,
 			StrictProfile:         cfg.Profile == "strict",
 		},

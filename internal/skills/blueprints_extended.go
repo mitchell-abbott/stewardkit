@@ -30,7 +30,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 			"Apply deterministic phase-aware escalation (`+1` model tier above baseline, minimum `flagship / high`, capped at `frontier / high`) on initial architecture planning, same-spot conflicts, Round 3+ or open findings, strict-profile security-sensitive diffs, or multi-chunk baseline sweeps.",
 			"Enforce a mandatory pre-Round-3 `reflect` root-cause checkpoint (pairing with `debugger`) before launching another fix cycle: explicitly answer (1) Are we patching symptoms instead of the root class? (2) Which Round 1 assumption or invariant proved false? (3) What single class-level fix eliminates all sibling instances at once?",
 			"Pull every worker's `SKILL.md` path, `Model Tier`, `Effort`, and configured `tier_map` entry directly from fresh CLI outputs (`sweep-prep`, `skills match`, `hooks compact-reminder`) rather than conversational memory.",
-			"When `specialists.coordinator_model_routing != \"off\"`, state a concise 1-line coordinator model/effort self-recommendation before starting tasks/branches and on phase escalation whenever mismatched or escalated (or switch losslessly under `auto` where natively supported).",
+			"When `specialists.coordinator_model_routing == \"advisory\"` (default) and the coordinator's active model/effort does not already match the recommended tier/effort, state a coordinator model/effort self-recommendation and pause and verify with the user—stating current vs. suggested tier/effort (plus configured `tier_map` models if set) and why—before proceeding on both Turn 0 and phase escalation in `strict` profile, on phase escalation only in `standard` profile (1-line note on routine Turn 0), and as a non-blocking 1-line note in `light` profile (or switch losslessly under `auto` where natively supported).",
 			"Whenever invoking any subagent or `/swarm` worker, explicitly report the launched worker's specialist domain/role and selected model/effort/tier (or `inherit`/`fallback`) in the chat update to the user.",
 		},
 		FailureModes: []string{
@@ -54,7 +54,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 			"Pause for an owner Pre-Write Gate check-in before spawning write workers that create new packages/subsystems or touch Hard-Blocker territory.",
 		},
 		OutputContract: []string{
-			"On task/branch start, phase escalation, and post-compaction, cite `Loaded skill:`, state the chosen playbook, parallelization plan, and (when `coordinator_model_routing != \"off\"`) a concise 1-line coordinator model/effort self-recommendation.",
+			"On task/branch start (Turn 0), phase escalation, and post-compaction, cite `Loaded skill:`, state the chosen playbook and parallelization plan, and apply the profile-calibrated coordinator pause-and-verify rule under `coordinator_model_routing == \"advisory\"` (`strict`: pause & verify on Turn 0 mismatch and phase escalation; `standard`: pause & verify on phase escalation, 1-line note on routine Turn 0; `light`: non-blocking 1-line note).",
 			"In every chat update announcing a launched subagent or `/swarm` worker, explicitly report its specialist domain/role and model/effort/tier (or `inherit`/`fallback`).",
 			"Before Round 3+ fixes, record the 3-question `reflect` root-cause checkpoint in the sweep scratchpad/brief before delegating fixes.",
 		},

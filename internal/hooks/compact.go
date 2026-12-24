@@ -93,7 +93,7 @@ func formatCompactReminderMarkdown(res *CompactReminderResult) string {
 	b.WriteString("1. **Lead never edits or mutates git when subagents are active** (`subagents`, or `auto` with subagents): delegate repo edits and git/PR commands to matched specialists.\n")
 	b.WriteString("2. **No un-swept post-sweep pushes:** NEVER push any post-sweep code or test edit without a fresh re-sweep (`stewardkit sweep-prep` + clean review passes + `stewardkit sweep-stamp`).\n")
 	b.WriteString("3. **Mandatory independent triage & fix verification:** ALWAYS run independent triage (distinct triager agent/hat; skipped in `light`) and Round 2+ pre-commit fix-verification triage.\n")
-	b.WriteString("4. **Post-compaction re-read:** Re-read `steward-orchestrate`, `steward-sweep`, and the repo's `coordinator` `SKILL.md` (re-citing `Loaded skill: ...`) before continuing work or starting a new branch.\n")
+	b.WriteString("4. **Turn-0, new-branch, & post-compaction re-read:** Re-read `steward-orchestrate`, `steward-sweep`, and the active `coordinator` `SKILL.md` (repo or external cache, re-citing `Loaded skill: ...`) on session start (Turn 0, including existing branches), before starting a new branch, and after context compaction.\n")
 	b.WriteString("5. **Mandatory specialist binding on ALL delegated subagents:** Every delegated subagent — including built-in read-only `research`/`Explore`/`Plan` subagents — MUST bind a matched specialist `SKILL.md` (via `stewardkit skills match` pre-diff) and cite `Loaded skill: <name> (<path>) [tailored]`.\n\n")
 
 	if res.ModelRouting != "" || res.CoordinatorModelRouting != "" || res.CoordinatorRecommendation != nil || len(res.TierMap) > 0 {
@@ -132,6 +132,46 @@ func formatCompactReminderMarkdown(res *CompactReminderResult) string {
 				mdutil.FormatInlineCode(skills.SanitizeTerminalText(rec.Effort)),
 				skills.SanitizeTerminalText(rec.Reason),
 			)
+			if len(rec.TierMapModels) > 0 {
+				hKeys := make([]string, 0, len(rec.TierMapModels))
+				for k := range rec.TierMapModels {
+					hKeys = append(hKeys, k)
+				}
+				sort.Strings(hKeys)
+				var modelSegs []string
+				for _, hk := range hKeys {
+					models := rec.TierMapModels[hk]
+					if len(models) == 0 {
+						continue
+					}
+					mParts := make([]string, len(models))
+					for i, m := range models {
+						mParts[i] = mdutil.FormatInlineCode(skills.SanitizeTerminalText(m))
+					}
+					modelSegs = append(modelSegs, fmt.Sprintf("%s=%s", mdutil.FormatInlineCode(skills.SanitizeTerminalText(hk)), strings.Join(mParts, "->")))
+				}
+				if len(modelSegs) > 0 {
+					fmt.Fprintf(&b, "- **Coordinator Tier Map Models:** %s\n", strings.Join(modelSegs, "; "))
+				}
+			}
+		}
+		if !strings.EqualFold(safeCMR, "off") {
+			switch strings.ToLower(strings.TrimSpace(res.Profile)) {
+			case "light":
+				b.WriteString("- **Coordinator Action:** State a concise 1-line model/effort note only (never pause).\n")
+			case "standard":
+				b.WriteString("- **Coordinator Action:** Pause and verify with the user (stating current vs. suggested tier/effort, configured `tier_map` models if set, and why) on phase escalation; state a concise 1-line model/effort note on routine Turn 0.\n")
+			default:
+				b.WriteString("- **Coordinator Action:** Pause and verify with the user (stating current vs. suggested tier/effort, configured `tier_map` models if set, and why) before proceeding whenever your active model/effort does not match on Turn 0 or phase escalation.\n")
+			}
+		}
+		if len(res.TierMap) == 0 {
+			b.WriteString("- **Optional Tier Map Hint:** No personal `specialists.tier_map` configured; run `stewardkit user-config set-tier` to map concrete harness models (or rely on blueprint default tiers).\n")
+		}
+		if res.CoordinatorSkillPath == "" &&
+			!strings.EqualFold(strings.TrimSpace(res.Profile), "light") &&
+			!strings.EqualFold(strings.TrimSpace(res.OrchestrationMode), "single-agent") {
+			b.WriteString("- **Optional Coordinator Skill Hint:** No active `coordinator` `SKILL.md` found; run `stewardkit skills tailor-brief --domain coordinator` to tailor one.\n")
 		}
 		if len(res.TierMap) > 0 {
 			for _, h := range harnesses.CanonicalIDs() {

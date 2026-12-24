@@ -100,7 +100,7 @@ func buildSyntheticRepoFiles(t *testing.T) map[string]string {
 	}
 	initSkill.WriteString("\n\nLocal allowlist: ")
 	initSkill.WriteString("`orchestration_mode`, `recommended_specialist_catalog`, `git.push_policy`, ")
-	initSkill.WriteString("`docs.{timezone,clock_format}`, `hygiene.{min_free_disk_gb,disk_check_path,allow_overnight_loops}`, ")
+	initSkill.WriteString("`docs.{timezone,clock_format}`, `hygiene.{min_free_disk_gb,disk_check_path,allow_overnight_loops,allow_agent_allow_once}`, ")
 	initSkill.WriteString("`specialists.{model_routing,coordinator_model_routing,tier_map}`.\n")
 
 	// 3. README.md
@@ -441,10 +441,11 @@ func TestCheckDocsParity_Item5InventoryCounts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collectLocalAllowlistKeys: %v", err)
 	}
-	if len(localKeys) != 11 {
-		t.Errorf("collectLocalAllowlistKeys() len = %d, want 11: %v", len(localKeys), localKeys)
+	if len(localKeys) != 12 {
+		t.Errorf("collectLocalAllowlistKeys() len = %d, want 12: %v", len(localKeys), localKeys)
 	}
 	for _, want := range []string{
+		"hygiene.allow_agent_allow_once",
 		"specialists.model_routing",
 		"specialists.coordinator_model_routing",
 		"specialists.tier_map",

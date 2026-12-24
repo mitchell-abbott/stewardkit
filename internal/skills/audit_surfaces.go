@@ -2107,9 +2107,10 @@ func detectPathVerifierCategories(relPath string) [][2]string {
 		}
 	}
 
-	// 2. CLI-facing surfaces (cmd/, internal/cli/, cli/, bin/)
+	// 2. CLI-facing surfaces (cmd/, internal/cli/, cli/, bin/, root main.{go,rs,zig}, cli.*)
 	isCLIPath := false
-	if strings.HasPrefix(lowerNorm, "cmd/") || strings.HasPrefix(lowerNorm, "internal/cli/") || strings.HasPrefix(lowerNorm, "cli/") || strings.HasPrefix(lowerNorm, "bin/") {
+	if strings.HasPrefix(lowerNorm, "cmd/") || strings.HasPrefix(lowerNorm, "internal/cli/") || strings.HasPrefix(lowerNorm, "cli/") || strings.HasPrefix(lowerNorm, "bin/") ||
+		name == "main.go" || name == "main.rs" || name == "main.zig" || strings.HasPrefix(name, "cli.") {
 		isCLIPath = true
 	} else {
 		for _, seg := range dirParts {
@@ -2123,7 +2124,7 @@ func detectPathVerifierCategories(relPath string) [][2]string {
 		hits = append(hits, [2]string{"cli_surface", "CLI command/flag/entrypoint surface"})
 	}
 
-	// 3. UI component / route surfaces
+	// 3. UI component / route / mobile layout surfaces
 	isUIPath := false
 	for _, seg := range dirParts {
 		if verifierUIDirSegments[seg] {
@@ -2131,8 +2132,31 @@ func detectPathVerifierCategories(relPath string) [][2]string {
 			break
 		}
 	}
-	if !testparsers.MatchesTestPath(norm) && (verifierUIExts[suffix] || (isUIPath && suffix != ".json" && suffix != ".yaml" && suffix != ".yml" && suffix != ".toml")) {
-		hits = append(hits, [2]string{"ui_surface", "UI component or route surface"})
+	isAndroidLayoutXML := false
+	if suffix == ".xml" && slices.Contains(dirParts, "res") {
+		for _, seg := range dirParts {
+			if seg == "layout" || strings.HasPrefix(seg, "layout-") {
+				isAndroidLayoutXML = true
+				break
+			}
+		}
+	}
+	isMobileUIPath := suffix == ".storyboard" ||
+		suffix == ".xib" ||
+		name == "androidmanifest.xml" ||
+		name == "info.plist" ||
+		name == "pubspec.yaml" ||
+		isAndroidLayoutXML ||
+		strings.HasPrefix(lowerNorm, "android/") ||
+		strings.HasPrefix(lowerNorm, "ios/") ||
+		slices.Contains(dirParts, "android") ||
+		slices.Contains(dirParts, "ios")
+	if !testparsers.MatchesTestPath(norm) {
+		if verifierUIExts[suffix] || (isUIPath && suffix != ".json" && suffix != ".yaml" && suffix != ".yml" && suffix != ".toml") {
+			hits = append(hits, [2]string{"ui_surface", "UI component or route surface"})
+		} else if isMobileUIPath {
+			hits = append(hits, [2]string{"ui_surface", "mobile UI or layout surface"})
+		}
 	}
 	return hits
 }
@@ -2210,19 +2234,20 @@ func detectPathReleaseCategories(relPath string) [][2]string {
 	suffix := strings.ToLower(perfspecs.PosixSuffix(name))
 
 	var hits [][2]string
-	// 1. Release / publish CI workflows
-	if strings.HasPrefix(lowerNorm, ".github/workflows/") &&
-		(strings.HasPrefix(name, "release") || strings.HasPrefix(name, "publish")) &&
+	// 1. Release / publish CI workflows and YAML definitions (*release*.yml/yaml, *publish*.yml/yaml)
+	if (strings.Contains(name, "release") || strings.Contains(name, "publish")) &&
 		(suffix == ".yml" || suffix == ".yaml") {
 		hits = append(hits, [2]string{"release_workflow", "release/publish workflow definition"})
 	}
-	// 2. Changelog, version files, and plugin/release manifests
-	if name == "changelog.md" ||
+	// 2. Changelog, version files, releasing docs, and plugin/release manifests
+	if strings.HasPrefix(name, "changelog.") ||
+		name == "releasing.md" ||
 		name == "version" ||
 		name == "version.txt" ||
 		name == "version.go" ||
 		strings.HasPrefix(lowerNorm, "internal/version/") ||
 		strings.HasPrefix(lowerNorm, "tools/bump-version/") ||
+		strings.HasPrefix(lowerNorm, "tools/render-manifests/") ||
 		lowerNorm == "plugin.json" ||
 		lowerNorm == ".claude-plugin/plugin.json" ||
 		lowerNorm == ".claude-plugin/marketplace.json" {

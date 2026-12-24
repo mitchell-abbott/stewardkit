@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mitchell-abbott/stewardkit/internal/cli"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 )
 
@@ -490,5 +491,149 @@ func TestUserConfigSetTierRedactsSecretsInHumanAndJSONOutput(t *testing.T) {
 	}
 	if !strings.Contains(outJ, "REDACTED") {
 		t.Errorf("user-config set-tier json output missing REDACTED marker:\n%s", outJ)
+	}
+}
+
+func TestCompactReminderFormatFallbackInlineTierMapSimplifyAndFallbackReasonCLI(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	home := t.TempDir()
+	cacheDir := t.TempDir()
+
+	// Initialize a strict-profile git repo with two harnesses in user tier_map.
+	writeFixtureFile(t, repo, "go.mod", "module example.com/cli-hardening\n\ngo 1.24.0\n")
+	writeFixtureFile(t, repo, "docs/intent.md", "# Intent\n")
+	writeFixtureFile(t, repo, ".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"subagents\"\nharnesses = [\"claude\", \"antigravity\"]\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+	if c, o, e := runCLI(t, nil, "sync", repo, "--json"); c != 0 {
+		t.Fatalf("sync fixture repo failed (%d): %s %s", c, o, e)
+	}
+	writeFixtureFile(t, repo, "pkg/calc/base.go", "package calc\n\nfunc Base(x int) int { return x + 1 }\n")
+	initGitFixture(t, repo, "main")
+	runGitFixture(t, repo, "add", "-A")
+	runGitFixture(t, repo, "commit", "-m", "init")
+
+	// Configure user tier_map with both claude and antigravity.
+	code, _, errOut := runCLI(t, nil, "user-config", "init", "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("user-config init: %s", errOut)
+	}
+	for _, args := range [][]string{
+		{"user-config", "set-tier", "--harness", "claude", "--tier", "flagship", "--model", "c-flagship", "--home", home, "--json"},
+		{"user-config", "set-tier", "--harness", "claude", "--tier", "standard", "--model", "c-standard", "--home", home, "--json"},
+		{"user-config", "set-tier", "--harness", "antigravity", "--tier", "flagship", "--model", "ag-flagship", "--home", home, "--json"},
+	} {
+		if c, o, e := runCLI(t, nil, args...); c != 0 {
+			t.Fatalf("set-tier %v failed (%d): %s %s", args, c, o, e)
+		}
+	}
+
+	// 1. compact-reminder --format claude (without --harness) filters tier_map to claude only.
+	code, crOut, crErr := runCLI(t, nil,
+		"hooks", "compact-reminder",
+		"--repo", repo,
+		"--format", "claude",
+		"--home", home,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("compact-reminder --format claude failed (%d): out=%s err=%s", code, crOut, crErr)
+	}
+	if !strings.Contains(crOut, "c-flagship") || strings.Contains(crOut, "ag-flagship") {
+		t.Errorf("expected --format claude to filter tier_map to claude only:\n%s", crOut)
+	}
+
+	// 2. skills match --preset arena human stdout surfaces inline tier_map models, min floor, and Coordinator Action.
+	code, humanPreset, errOut := runCLI(t, nil,
+		"skills", "match",
+		"--preset", "arena",
+		"--harness", "claude",
+		"--repo", repo,
+		"--cache-dir", cacheDir,
+		"--home", home,
+	)
+	if code != 0 && code != cli.ExitCodePauseRequired {
+		t.Fatalf("skills match --preset arena human failed (%d): out=%s err=%s", code, humanPreset, errOut)
+	}
+	for _, want := range []string{
+		"Coordinator Action:",
+		"pause and verify",
+		"models: claude=c-flagship",
+		"min ",
+	} {
+		if !strings.Contains(humanPreset, want) {
+			t.Errorf("skills match human stdout missing %q:\n%s", want, humanPreset)
+		}
+	}
+
+	// 3. skills match --from-diff wires SimplifySensitive when diff introduces a simplification candidate.
+	runGitFixture(t, repo, "checkout", "-b", "feat/simplify-diff")
+	// Add a trivially redundant / unused private helper so simplify.Analyze detects candidates.
+	writeFixtureFile(t, repo, "pkg/calc/extra.go", "package calc\n\nfunc unusedHelper(a int) int {\n\tif a > 0 {\n\t\treturn trueVal(a)\n\t}\n\treturn 0\n}\n\nfunc trueVal(a int) int {\n\treturn a + 1\n}\n")
+	runGitFixture(t, repo, "add", "pkg/calc/extra.go")
+	runGitFixture(t, repo, "commit", "-m", "feat: add extra helper")
+
+	code, diffJSON, diffErr := runCLI(t, nil,
+		"skills", "match",
+		"--from-diff",
+		"--base", "main",
+		"--harness", "claude",
+		"--repo", repo,
+		"--cache-dir", cacheDir,
+		"--home", home,
+		"--json",
+	)
+	if code != 0 && code != cli.ExitCodePauseRequired {
+		t.Fatalf("skills match --from-diff failed (%d): out=%s err=%s", code, diffJSON, diffErr)
+	}
+	if !strings.Contains(diffJSON, `"domain": "refactoring"`) {
+		t.Errorf("expected skills match --from-diff to wire SimplifySensitive and include refactoring domain:\n%s", diffJSON)
+	}
+
+	// 4. sweep-stamp --fallback-reason under strict profile with configured tier_map.
+	code, spOut, spErr := runCLI(t, nil, "sweep-prep", repo, "--home", home, "--no-skills", "--json")
+	if code != 0 {
+		t.Fatalf("sweep-prep failed (%d): out=%s err=%s", code, spOut, spErr)
+	}
+	// Without --fallback-reason -> fails closed under strict + tier_map.
+	code, badStampOut, _ := runCLI(t, nil,
+		"sweep-stamp", "--repo", repo, "--home", home,
+		"--pass", "code-review",
+		"--agent-id", "reviewer-1",
+		"--loaded-skill", "tailored-code-review",
+		"--model-tier", "fallback",
+		"--effort", "high",
+		"--findings", "0",
+		"--json",
+	)
+	if code != 1 || !strings.Contains(badStampOut, "--fallback-reason") {
+		t.Errorf("expected --model-tier fallback without --fallback-reason to fail closed, got code=%d out=%s", code, badStampOut)
+	}
+	// With --fallback-reason -> succeeds and persists fallback_reason in the receipt file.
+	code, okStampOut, okStampErr := runCLI(t, nil,
+		"sweep-stamp", "--repo", repo, "--home", home,
+		"--pass", "code-review",
+		"--agent-id", "reviewer-1",
+		"--loaded-skill", "tailored-code-review",
+		"--model-tier", "fallback",
+		"--effort", "high",
+		"--fallback-reason", "flagship quota exhausted",
+		"--findings", "0",
+		"--json",
+	)
+	if code != 0 || !strings.Contains(okStampOut, `"ok": true`) {
+		t.Fatalf("expected --model-tier fallback with --fallback-reason to pass, got code=%d out=%s err=%s", code, okStampOut, okStampErr)
+	}
+	var stampPayload struct {
+		ReceiptPath string `json:"receipt_path"`
+	}
+	if err := json.Unmarshal([]byte(okStampOut), &stampPayload); err != nil {
+		t.Fatalf("unmarshal sweep-stamp JSON: %v", err)
+	}
+	receiptBytes, err := os.ReadFile(stampPayload.ReceiptPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", stampPayload.ReceiptPath, err)
+	}
+	if !strings.Contains(string(receiptBytes), `"fallback_reason":"flagship quota exhausted"`) {
+		t.Errorf("expected receipt JSON to persist fallback_reason, got:\n%s", string(receiptBytes))
 	}
 }

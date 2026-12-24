@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -749,6 +750,117 @@ func checkPreCommitRepoSync(
 	}
 }
 
+func hasNonZeroSeverityTallyForHook(raw string) bool {
+	s := strings.TrimSpace(raw)
+	return s != "" && s != "0/0/0/0"
+}
+
+func hasNonExemptStagedFiles(stagedAll []string, repoSubpath string, caseInsensitive bool, cfg *config.Config) bool {
+	if len(stagedAll) == 0 || cfg == nil {
+		return false
+	}
+	relStaged := toRepoRelativePaths(stagedAll, repoSubpath, caseInsensitive)
+	normExempt := prescreens.NormalizeExemptPatterns(cfg.Bar.ExemptReviewFiles)
+	for _, p := range relStaged {
+		if !prescreens.IsPathExempt(p, normExempt) {
+			return true
+		}
+	}
+	return false
+}
+
+func headReceiptHasFindingsOrTally(
+	ctx context.Context,
+	resolvedRepo, diffBase string,
+	cfg *config.Config,
+	opts GitHookOptions,
+) bool {
+	vRes, err := sweepreceipt.VerifyReceipt(ctx, resolvedRepo, sweepreceipt.VerifyOptions{
+		BaseRef:  diffBase,
+		HomeDir:  opts.HomeDir,
+		Config:   cfg,
+		Env:      opts.Env,
+		Platform: opts.Platform,
+	})
+	if err != nil || vRes == nil || vRes.ZeroChangeExit || strings.TrimSpace(vRes.ReceiptPath) == "" {
+		return false
+	}
+	raw, rerr := fsutil.ReadRegularUTF8Bounded(vRes.ReceiptPath, 1<<20)
+	if rerr != nil {
+		return false
+	}
+	var rec sweepreceipt.SweepReceipt
+	if jerr := json.Unmarshal([]byte(raw), &rec); jerr != nil {
+		return false
+	}
+	for _, st := range rec.Stamps {
+		if st.Findings > 0 || hasNonZeroSeverityTallyForHook(st.SeverityTally) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkPreCommitFixVerifyReceipt(
+	ctx context.Context,
+	resolvedRepo, repoSubpath, diffBase string,
+	stagedAll []string,
+	stagedErr error,
+	caseInsensitive, hasHead, isInitialRepoCommit bool,
+	cfg *config.Config,
+	opts GitHookOptions,
+) *checks.CheckResult {
+	if !hasHead || isInitialRepoCommit || stagedErr != nil || cfg == nil {
+		return nil
+	}
+	profile := strings.ToLower(strings.TrimSpace(cfg.Profile))
+	if profile == "light" {
+		return nil
+	}
+	if !hasNonExemptStagedFiles(stagedAll, repoSubpath, caseInsensitive, cfg) {
+		return nil
+	}
+	if !headReceiptHasFindingsOrTally(ctx, resolvedRepo, diffBase, cfg, opts) {
+		return nil
+	}
+	if profile == "strict" && lookupEnv(opts.Env, "STEWARDKIT_SKIP_FIX_VERIFY") == "1" {
+		return &checks.CheckResult{
+			Name:   "fix_verify_receipt",
+			Status: checks.StatusPass,
+			Detail: "Round 2+ pre-commit fix-verify skipped via STEWARDKIT_SKIP_FIX_VERIFY=1",
+		}
+	}
+	verified, detail, err := sweepreceipt.VerifyPreCommitFixVerify(ctx, resolvedRepo, sweepreceipt.VerifyOptions{
+		BaseRef:  diffBase,
+		HomeDir:  opts.HomeDir,
+		Config:   cfg,
+		Env:      opts.Env,
+		Platform: opts.Platform,
+	})
+	if err != nil {
+		detail = fmt.Sprintf("unable to verify pre-commit fix-verify receipt: %s", prescreens.RedactSecretsInText(err.Error()))
+	}
+	if err == nil && verified {
+		return &checks.CheckResult{
+			Name:   "fix_verify_receipt",
+			Status: checks.StatusPass,
+			Detail: detail,
+		}
+	}
+	if profile == "strict" || lookupEnv(opts.Env, "STEWARDKIT_REQUIRE_FIX_VERIFY") == "1" {
+		return &checks.CheckResult{
+			Name:   "fix_verify_receipt",
+			Status: checks.StatusFail,
+			Detail: detail,
+		}
+	}
+	return &checks.CheckResult{
+		Name:   "fix_verify_receipt",
+		Status: checks.StatusWarn,
+		Detail: detail + " (advisory in standard profile; set STEWARDKIT_REQUIRE_FIX_VERIFY=1 to fail closed)",
+	}
+}
+
 func runPreCommitHook(
 	ctx context.Context,
 	resolvedRepo, gitTop, repoSubpath string,
@@ -770,7 +882,7 @@ func runPreCommitHook(
 	)
 	stagedACMR, stagedAll := parseStagedNameStatusZ(stagedRes.Stdout)
 
-	results := make([]checks.CheckResult, 0, 7)
+	results := make([]checks.CheckResult, 0, 8)
 	results = append(results, checkPreCommitDefaultBranch(ctx, gitTop, defaultBranch, caseInsensitive, allowDefaultBranch, isInitialRepoCommit))
 	results = append(results, checkPreCommitBlockedGlobs(stagedACMR, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, cfg))
 	results = append(results, checkPreCommitProtectedFiles(stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, allowProtected, isInitialRepoCommit, opts.Platform, cfg))
@@ -778,6 +890,9 @@ func runPreCommitHook(
 	results = append(results, checkPreCommitRepoSync(ctx, resolvedRepo, stagedAll, stagedErr, stagedRes.Stderr, repoSubpath, caseInsensitive, opts.Platform, cfg))
 	results = append(results, runCheckBarHookCheck(ctx, resolvedRepo, gitTop, cfg, diffBase, explicitBaseSet, hasHead, isInitialRepoCommit, allowProtected, true, false, opts.HomeDir))
 	results = append(results, runTestsParityHookCheck(resolvedRepo, cfg))
+	if fv := checkPreCommitFixVerifyReceipt(ctx, resolvedRepo, repoSubpath, diffBase, stagedAll, stagedErr, caseInsensitive, hasHead, isInitialRepoCommit, cfg, opts); fv != nil {
+		results = append(results, *fv)
+	}
 	return results
 }
 

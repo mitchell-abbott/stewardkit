@@ -47,17 +47,18 @@ func formatReceiptPassList(passes []string) string {
 
 func (a *App) newSweepStampCommand() *cobra.Command {
 	var (
-		repoFlag          string
-		baseFlag          string
-		passFlag          string
-		agentIDFlag       string
-		loadedSkillFlag   string
-		modelTierFlag     string
-		effortFlag        string
-		findingsFlag      int
-		severityTallyFlag string
-		preCommitFlag     bool
-		common            homeJSONFlags
+		repoFlag           string
+		baseFlag           string
+		passFlag           string
+		agentIDFlag        string
+		loadedSkillFlag    string
+		modelTierFlag      string
+		effortFlag         string
+		fallbackReasonFlag string
+		findingsFlag       int
+		severityTallyFlag  string
+		preCommitFlag      bool
+		common             homeJSONFlags
 	)
 
 	cmd := &cobra.Command{
@@ -71,16 +72,17 @@ func (a *App) newSweepStampCommand() *cobra.Command {
 			}
 
 			res, err := sweepreceipt.StampPass(cmd.Context(), repo, sweepreceipt.StampOptions{
-				BaseRef:       baseFlag,
-				Pass:          passFlag,
-				AgentID:       agentIDFlag,
-				LoadedSkill:   loadedSkillFlag,
-				ModelTier:     modelTierFlag,
-				Effort:        effortFlag,
-				Findings:      findingsFlag,
-				SeverityTally: severityTallyFlag,
-				PreCommit:     preCommitFlag,
-				HomeDir:       homeDir,
+				BaseRef:        baseFlag,
+				Pass:           passFlag,
+				AgentID:        agentIDFlag,
+				LoadedSkill:    loadedSkillFlag,
+				ModelTier:      modelTierFlag,
+				Effort:         effortFlag,
+				FallbackReason: fallbackReasonFlag,
+				Findings:       findingsFlag,
+				SeverityTally:  severityTallyFlag,
+				PreCommit:      preCommitFlag,
+				HomeDir:        homeDir,
 			})
 			if err != nil {
 				return a.emitError("sweep-stamp", err, common.asJSON)
@@ -110,11 +112,12 @@ func (a *App) newSweepStampCommand() *cobra.Command {
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to diff against (default: configured git.default_branch).")
 	cmd.Flags().StringVar(&passFlag, "pass", "", "Review or verification pass to stamp (required: code-review, security-audit, performance-audit, refactoring, verifier, release-manager, triage, fix-verify).")
 	cmd.Flags().StringVar(&agentIDFlag, "agent-id", "", "Identifier of the agent or hat that executed this pass.")
-	cmd.Flags().StringVar(&loadedSkillFlag, "loaded-skill", "", "Specialist skill cited during this pass.")
-	cmd.Flags().StringVar(&modelTierFlag, "model-tier", "", "Optional model capability tier used for this pass (lightweight, standard, flagship, frontier, fallback).")
-	cmd.Flags().StringVar(&effortFlag, "effort", "", "Optional reasoning effort level used for this pass (low, medium, high, xhigh, fallback).")
+	cmd.Flags().StringVar(&loadedSkillFlag, "loaded-skill", "", "Specialist skill cited during this pass (required non-steward-* under strict delegation or require_specialist_skills = true).")
+	cmd.Flags().StringVar(&modelTierFlag, "model-tier", "", "Model capability tier used for this pass (lightweight, standard, flagship, frontier, fallback; required in strict or standard with tier_map).")
+	cmd.Flags().StringVar(&effortFlag, "effort", "", "Reasoning effort level used for this pass (low, medium, high, xhigh, fallback; required in strict or standard with tier_map).")
+	cmd.Flags().StringVar(&fallbackReasonFlag, "fallback-reason", "", "Reason for using --model-tier fallback (required under strict profile with configured tier_map when min floor > lightweight).")
 	cmd.Flags().IntVar(&findingsFlag, "findings", 0, "Number of kept findings recorded by this pass (must be 0 to clear delivery).")
-	cmd.Flags().StringVar(&severityTallyFlag, "severity-tally", "", "Optional C/H/M/L severity tally (e.g. 0/0/0/0 for security-audit or performance-audit).")
+	cmd.Flags().StringVar(&severityTallyFlag, "severity-tally", "", "C/H/M/L severity tally (e.g. 0/0/0/0; required for security-audit and performance-audit in standard/strict).")
 	cmd.Flags().BoolVar(&preCommitFlag, "pre-commit", false, "Mark this pass as a Round 2+ pre-commit fix-verification stamp.")
 	common.bind(cmd.Flags(), "Output sweep-stamp results as JSON.")
 	_ = cmd.MarkFlagRequired("pass")
@@ -131,7 +134,7 @@ func (a *App) newSweepVerifyCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "sweep-verify [repo]",
-		Short: "Verify that the external sweep receipt satisfies all required review passes and Hard Ban #3.",
+		Short: "Verify that the external sweep receipt satisfies all required review passes, profile-scaled model/skill/tally gates, and Hard Ban #3.",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			homeDir, repo, err := a.resolveOptionalRepoAndHome(cmd, args, repoFlag, common, "sweep-verify")

@@ -16,10 +16,10 @@ import (
 const (
 	// Exact byte counts and SHA-256 digests of synced CLAUDE.md/GEMINI.md
 	// and .github/instructions/stewardkit.instructions.md.
-	expectedRulesFileBytes   = 3457
-	expectedRulesFileSHA256  = "61bb53fff354423497db6f5236d3243b23009b51183aff1f43788d16f9230e64"
-	expectedCopilotFileBytes = 3604
-	expectedCopilotSHA256    = "aed88239c2880666a1b3da43eb2c00c27aeda4a96a57b1d51113a8f33070af6f"
+	expectedRulesFileBytes   = 3468
+	expectedRulesFileSHA256  = "3a47fa587ae52ea736ff5cbeb0f8942f29c05e998199be42bd28cb0c4bfdf11e"
+	expectedCopilotFileBytes = 3615
+	expectedCopilotSHA256    = "058d45cf9097536700926e8a7c2f6caf488be9fdd9092504275ac556b533a188"
 )
 
 func sha256Hex(s string) string {
@@ -72,12 +72,12 @@ func TestRenderedRulesBlockByteExactParityAndConfigPointers(t *testing.T) {
 
 	// Required hard-ban and generic config key pointers.
 	for _, needle := range []string{
-		"**Hard Bans (all turns, incl. post-compaction):**",
+		"**Hard Bans (all turns, Turn 0 & post-compaction):**",
 		"lead NEVER edits repo files",
 		"NEVER push any post-sweep code/test edit without a fresh re-sweep",
 		"ALWAYS run independent triage",
 		"pre-commit fix-verification triage",
-		"Re-read `steward-orchestrate` + `steward-sweep` + repo `coordinator` `SKILL.md` (re-cite `Loaded skill:`) + `model_routing`/`tier_map` after compaction",
+		"Re-read `steward-orchestrate` + `steward-sweep` + active `coordinator` `SKILL.md` (repo/cache; re-cite `Loaded skill:`) + fresh `model_routing`/`tier_map` on Turn 0 (incl. existing branches), new branch, & compaction.",
 		"profile",
 		"orchestration_mode",
 		"require_specialist_skills",
@@ -89,7 +89,7 @@ func TestRenderedRulesBlockByteExactParityAndConfigPointers(t *testing.T) {
 		"specialists.model_routing",
 		"coordinator_model_routing",
 		"tier_map",
-		"pre-task coordinator self-rec",
+		"coordinator pause-and-verify (Strict: Turn 0+escalation, Standard: escalation, Light: 1-line note)",
 		"report launched worker model/effort in chat",
 		"skills tailor-brief",
 		"skills validate",

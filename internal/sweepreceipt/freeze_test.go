@@ -611,6 +611,8 @@ func TestSweepReceiptFreezeAndAllowOnceLifecycle(t *testing.T) {
 			Pass:          PassFixVerify,
 			AgentID:       "triager-1",
 			LoadedSkill:   "triage",
+			ModelTier:     config.ModelTierFlagship,
+			Effort:        config.EffortHigh,
 			Findings:      0,
 			SeverityTally: "0/0/0/0",
 			PreCommit:     true,
@@ -758,7 +760,7 @@ func TestSweepReceiptFreezeAndAllowOnceLifecycle(t *testing.T) {
 			NonExemptTreeHash: treeHash,
 			Stamps: []PassStamp{
 				{Pass: PassFixVerify, AgentID: "triager-1", Findings: 3, PreCommit: true, StagedTreeHash: emptySHA256Hex},
-				{Pass: PassFixVerify, AgentID: "triager-2", Findings: 0, SeverityTally: "0/0/0/0", PreCommit: true, StagedTreeHash: emptySHA256Hex},
+				{Pass: PassFixVerify, AgentID: "triager-2", LoadedSkill: "triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, Findings: 0, SeverityTally: "0/0/0/0", PreCommit: true, StagedTreeHash: emptySHA256Hex},
 			},
 		})
 		verified, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
@@ -773,7 +775,7 @@ func TestSweepReceiptFreezeAndAllowOnceLifecycle(t *testing.T) {
 			HeadSHA:           headSHA,
 			NonExemptTreeHash: treeHash,
 			Stamps: []PassStamp{
-				{Pass: PassFixVerify, AgentID: "   ", Findings: 0, PreCommit: true, StagedTreeHash: emptySHA256Hex},
+				{Pass: PassFixVerify, AgentID: "   ", LoadedSkill: "triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, Findings: 0, PreCommit: true, StagedTreeHash: emptySHA256Hex},
 			},
 		})
 		verified, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})

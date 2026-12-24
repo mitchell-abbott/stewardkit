@@ -711,6 +711,21 @@ func uniqueTriggerPaths[T any](triggers []T, getPath func(T) string, skipSynthet
 	return out
 }
 
+func topLevelPackageSubtree(relPath string) string {
+	norm := normalizeMatchPath(relPath)
+	if norm == "" {
+		return ""
+	}
+	parts := posixParts(strings.ToLower(norm))
+	if len(parts) < 3 {
+		return ""
+	}
+	if parts[0] == "internal" || parts[0] == "src" {
+		return parts[0] + "/" + parts[1]
+	}
+	return ""
+}
+
 // InferDomainsFromPaths deterministically maps changed file paths to inferred
 // specialist domains, routing queries, and scoped file lists. All 8
 // DomainKindSDLC domains are NEVER auto-routed from code diffs.
@@ -719,6 +734,7 @@ func InferDomainsFromPaths(paths []string, opts InferDomainsOptions) []InferredD
 
 	buckets := make(map[string][]string)
 	distinctStackDomains := make(map[string]bool)
+	distinctSubtrees := make(map[string]bool)
 	var hubFiles []string
 	var depFiles []string
 
@@ -732,6 +748,9 @@ func InferDomainsFromPaths(paths []string, opts InferDomainsOptions) []InferredD
 			if bp.Kind == DomainKindStack && dom != "testing" {
 				distinctStackDomains[dom] = true
 			}
+		}
+		if subtree := topLevelPackageSubtree(relPath); subtree != "" {
+			distinctSubtrees[subtree] = true
 		}
 		if isArchitectHubPath(relPath) {
 			hubFiles = append(hubFiles, relPath)
@@ -810,7 +829,7 @@ func InferDomainsFromPaths(paths []string, opts InferDomainsOptions) []InferredD
 		addInferred("release-manager", relScope)
 	}
 
-	autoMultiSubsystem := opts.AutoDetectSupporting && (len(distinctStackDomains) >= 2 || len(hubFiles) > 0)
+	autoMultiSubsystem := opts.AutoDetectSupporting && (len(distinctStackDomains) >= 2 || len(hubFiles) > 0 || len(distinctSubtrees) >= 3)
 	if opts.IncludeArchitect || autoMultiSubsystem {
 		archScope := dedupeNonEmptyStrings(opts.ArchitectFiles)
 		if len(archScope) == 0 {

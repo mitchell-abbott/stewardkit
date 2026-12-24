@@ -806,3 +806,134 @@ func TestCompactReminderCoordinatorFailClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestBatch2AHarnessSessionStartAndMatchers(t *testing.T) {
+	t.Parallel()
+
+	// 1. claude and factory SessionStart matchers must be "" (Turn-0) with --harness <id>.
+	for _, hID := range []string{"claude", "factory"} {
+		specs := groupedJSONHarnessSpecs[hID]
+		foundSS := false
+		foundPC := false
+		for _, sp := range specs {
+			if sp.event == GuardEventSessionStart {
+				foundSS = true
+				if sp.matcher != "" {
+					t.Errorf("%s SessionStart matcher = %q, want empty string", hID, sp.matcher)
+				}
+				if !strings.Contains(sp.command, "--harness "+hID) {
+					t.Errorf("%s SessionStart command %q missing --harness %s", hID, sp.command, hID)
+				}
+			}
+			if sp.event == GuardEventPreCompact {
+				foundPC = true
+				if !strings.Contains(sp.command, "--harness "+hID) {
+					t.Errorf("%s PreCompact command %q missing --harness %s", hID, sp.command, hID)
+				}
+			}
+		}
+		if !foundSS || !foundPC {
+			t.Errorf("%s missing SessionStart (%v) or PreCompact (%v)", hID, foundSS, foundPC)
+		}
+	}
+
+	// 2. All other SessionStart / PreCompact / PreCompress specs carry --harness <id>.
+	if !strings.Contains(antigravitySessionStartCmd, "--harness antigravity") {
+		t.Errorf("antigravitySessionStartCmd %q missing --harness antigravity", antigravitySessionStartCmd)
+	}
+	for _, hID := range []string{"codex", "qwen", "gemini"} {
+		for _, sp := range groupedJSONHarnessSpecs[hID] {
+			if sp.event == GuardEventSessionStart || sp.event == GuardEventPreCompact || sp.event == "PreCompress" {
+				if !strings.Contains(sp.command, "--harness "+hID) {
+					t.Errorf("%s %s command %q missing --harness %s", hID, sp.event, sp.command, hID)
+				}
+			}
+		}
+	}
+	for _, sp := range flatJSONHarnessProfiles["copilot"].events {
+		if sp.event == "sessionStart" && !strings.Contains(sp.command, "--harness copilot") {
+			t.Errorf("copilot sessionStart command %q missing --harness copilot", sp.command)
+		}
+	}
+	for _, sp := range canonicalHermesEvents {
+		if sp.event == "on_session_start" && !strings.Contains(sp.command, "--harness hermes") {
+			t.Errorf("hermes on_session_start command %q missing --harness hermes", sp.command)
+		}
+	}
+
+	// 3. gemini and kiro matchers include subagent spawn tool names.
+	for _, hID := range []string{"gemini", "kiro"} {
+		for _, sp := range groupedJSONHarnessSpecs[hID] {
+			if sp.event == "BeforeTool" || sp.event == "AfterTool" || sp.event == GuardEventPreToolUse || sp.event == GuardEventPostToolUse {
+				for _, tool := range []string{"Agent", "Task", "invoke_subagent", "use_subagent", "delegate_task", "run_subagent", "call_subagent", "create_subagent"} {
+					if !strings.Contains(sp.matcher, tool) {
+						t.Errorf("%s %s matcher %q missing %q", hID, sp.event, sp.matcher, tool)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestBatch2ACompactReminderProfileActionsAndHints(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		profile       string
+		wantAction    string
+		wantCoordHint bool
+	}{
+		{"strict", "on Turn 0 or phase escalation", true},
+		{"standard", "on phase escalation; state a concise 1-line model/effort note on routine Turn 0", true},
+		{"light", "State a concise 1-line model/effort note only (never pause)", false},
+	} {
+		t.Run(tc.profile, func(t *testing.T) {
+			toml := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "`+tc.profile+`"`, 1)
+			repo, home, env := initTestGitRepo(t, toml)
+			res, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+				Event:   GuardEventSessionStart,
+				HomeDir: home,
+				Env:     env,
+			})
+			if err != nil {
+				t.Fatalf("BuildCompactReminder(%s): %v", tc.profile, err)
+			}
+			if !strings.Contains(res.ReminderMarkdown, "Turn 0, including existing branches") {
+				t.Errorf("%s: missing Turn-0 Hard Ban #4 text:\n%s", tc.profile, res.ReminderMarkdown)
+			}
+			if !strings.Contains(res.ReminderMarkdown, "**Coordinator Action:**") || !strings.Contains(res.ReminderMarkdown, tc.wantAction) {
+				t.Errorf("%s: missing expected Coordinator Action %q:\n%s", tc.profile, tc.wantAction, res.ReminderMarkdown)
+			}
+			if !strings.Contains(res.ReminderMarkdown, "stewardkit user-config set-tier") {
+				t.Errorf("%s: expected optional tier_map hint when unconfigured:\n%s", tc.profile, res.ReminderMarkdown)
+			}
+			hasCoordHint := strings.Contains(res.ReminderMarkdown, "Optional Coordinator Skill Hint")
+			if hasCoordHint != tc.wantCoordHint {
+				t.Errorf("%s: Optional Coordinator Skill Hint present=%v, want %v", tc.profile, hasCoordHint, tc.wantCoordHint)
+			}
+		})
+	}
+
+	// Configured tier_map emits Coordinator Tier Map Models and omits the tier_map onboarding hint.
+	repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+	writeTestFile(t, filepath.Join(repo, ".stewardkit.local.toml"), `[stewardkit.specialists.tier_map.claude]
+standard = "sonnet"
+flagship = "opus"
+`, 0o644)
+	resTM, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+		Event:     GuardEventSessionStart,
+		Harnesses: []string{"claude"},
+		HomeDir:   home,
+		Env:       env,
+	})
+	if err != nil {
+		t.Fatalf("BuildCompactReminder(tier_map): %v", err)
+	}
+	if !strings.Contains(resTM.ReminderMarkdown, "**Coordinator Tier Map Models:**") || !strings.Contains(resTM.ReminderMarkdown, "sonnet") {
+		t.Errorf("expected Coordinator Tier Map Models with sonnet:\n%s", resTM.ReminderMarkdown)
+	}
+	if strings.Contains(resTM.ReminderMarkdown, "Optional Tier Map Hint") {
+		t.Errorf("did not expect Optional Tier Map Hint when tier_map is configured:\n%s", resTM.ReminderMarkdown)
+	}
+}

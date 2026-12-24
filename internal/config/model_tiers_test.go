@@ -147,37 +147,41 @@ func TestConfigSchemaKeyCountsAndAllowlists(t *testing.T) {
 
 	dictKeys := countStructKeys(reflect.TypeOf(config.ConfigDict{}), "")
 	projKeys := countStructKeys(reflect.TypeOf(config.ProjectlessConfig{}), "projectless")
-	// ConfigDict has 61 shared keys + 1 personal/local-only specialists.tier_map = 62 keys.
-	if len(dictKeys) != 62 {
-		t.Errorf("ConfigDict key count = %d, want 62 (61 shared + specialists.tier_map): %v", len(dictKeys), dictKeys)
+	// ConfigDict has 61 shared keys + 2 personal/local-only keys (specialists.tier_map, hygiene.allow_agent_allow_once) = 63 keys.
+	if len(dictKeys) != 63 {
+		t.Errorf("ConfigDict key count = %d, want 63 (61 shared + specialists.tier_map + hygiene.allow_agent_allow_once): %v", len(dictKeys), dictKeys)
 	}
 	if !slices.Contains(dictKeys, "specialists.tier_map") ||
+		!slices.Contains(dictKeys, "hygiene.allow_agent_allow_once") ||
 		!slices.Contains(dictKeys, "specialists.model_routing") ||
 		!slices.Contains(dictKeys, "specialists.coordinator_model_routing") ||
 		!slices.Contains(dictKeys, "bar.verifier_audit_mode") ||
 		!slices.Contains(dictKeys, "bar.verifier_audit_paths") ||
 		!slices.Contains(dictKeys, "bar.release_audit_mode") ||
 		!slices.Contains(dictKeys, "bar.release_audit_paths") {
-		t.Errorf("ConfigDict missing new Phase 1 keys: %v", dictKeys)
+		t.Errorf("ConfigDict missing expected keys: %v", dictKeys)
 	}
 	if len(projKeys) != 2 {
 		t.Errorf("ProjectlessConfig key count = %d, want 2", len(projKeys))
 	}
 
-	// Verify 11 local allowlisted keys.
+	// Verify 12 local allowlisted keys.
 	localKeys := len(config.LocalAllowedStewardkitKeys) +
 		len(config.LocalAllowedGitKeys) +
 		len(config.LocalAllowedDocsKeys) +
 		len(config.LocalAllowedHygieneKeys) +
 		len(config.LocalAllowedSpecialistsKeys)
-	if localKeys != 11 {
-		t.Errorf("Local allowlist key count = %d, want 11", localKeys)
+	if localKeys != 12 {
+		t.Errorf("Local allowlist key count = %d, want 12", localKeys)
 	}
 	if !config.LocalAllowedTables["specialists"] {
 		t.Errorf("LocalAllowedTables missing specialists")
 	}
+	if !config.LocalAllowedHygieneKeys["allow_agent_allow_once"] {
+		t.Errorf("LocalAllowedHygieneKeys missing allow_agent_allow_once")
+	}
 
-	// Verify 39 user-level leaf keys.
+	// Verify 40 user-level leaf keys.
 	userTableNames := map[string]bool{
 		"git": true, "hygiene": true, "bar": true, "docs": true,
 		"specialists": true, "simplify": true, "projectless": true,
@@ -196,8 +200,8 @@ func TestConfigSchemaKeyCountsAndAllowlists(t *testing.T) {
 		len(config.UserAllowedSpecialistsKeys) +
 		len(config.UserAllowedSimplifyKeys) +
 		len(config.UserAllowedProjectlessKeys)
-	if userLeafCount != 39 {
-		t.Errorf("User allowed leaf key count = %d, want 39", userLeafCount)
+	if userLeafCount != 40 {
+		t.Errorf("User allowed leaf key count = %d, want 40", userLeafCount)
 	}
 }
 
@@ -907,5 +911,108 @@ func TestSetUserConfigTierMapTOMLAndDiskEdgeCases(t *testing.T) {
 		}); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Errorf("symlinked user config expected fail-closed error, got: %v", err)
 		}
+	}
+}
+
+func TestHygieneAllowAgentAllowOncePolicyAndPrecedence(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Profile defaults: light=true, standard=false, strict=false.
+	for _, tc := range []struct {
+		profile string
+		want    bool
+	}{
+		{"light", true},
+		{"standard", false},
+		{"strict", false},
+	} {
+		cfg, err := config.DefaultConfigForProfile(tc.profile)
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile(%s): %v", tc.profile, err)
+		}
+		if cfg.Hygiene.AllowAgentAllowOnce != tc.want {
+			t.Errorf("profile=%s Hygiene.AllowAgentAllowOnce = %v, want %v", tc.profile, cfg.Hygiene.AllowAgentAllowOnce, tc.want)
+		}
+		// Never serialized in shared .stewardkit.toml even when full=true.
+		dumped, err := config.DumpConfig(cfg, true)
+		if err != nil {
+			t.Fatalf("DumpConfig(%s): %v", tc.profile, err)
+		}
+		if strings.Contains(dumped, "allow_agent_allow_once") {
+			t.Errorf("DumpConfig(%s, full=true) must never serialize personal/local-only allow_agent_allow_once", tc.profile)
+		}
+	}
+
+	// 2. Shared .stewardkit.toml rejects hygiene.allow_agent_allow_once fail-closed (both schema_version 1 and 99).
+	for _, sv := range []int{1, 99} {
+		repo := t.TempDir()
+		tomlBody := fmt.Sprintf("[stewardkit]\nschema_version = %d\nprofile = \"strict\"\n\n[stewardkit.hygiene]\nallow_agent_allow_once = true\n", sv)
+		if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte(tomlBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := config.Load(ctx, repo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+		var cfgErr *config.ConfigError
+		if !errors.As(err, &cfgErr) || !strings.Contains(err.Error(), "allow_agent_allow_once") || !strings.Contains(err.Error(), "personal/local-only") {
+			t.Errorf("schema_version=%d shared allow_agent_allow_once expected personal/local-only *ConfigError, got: %v", sv, err)
+		}
+	}
+
+	// 3. Precedence in Project Mode: profile default (strict=false) -> user config (true) -> local config (false).
+	home := t.TempDir()
+	env := map[string]string{"HOME": home, "XDG_CONFIG_HOME": filepath.Join(home, ".config")}
+	ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home, Env: env, Platform: "linux"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowTrue := true
+	ucOpts := config.DefaultUserConfigInitOptions()
+	ucOpts.AllowAgentAllowOnce = &allowTrue
+	if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+		t.Fatalf("WriteUserConfig: %v", err)
+	}
+
+	projRepo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(projRepo, config.ConfigFilename), []byte("[stewardkit]\nschema_version = 1\nprofile = \"strict\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resProjUser, err := config.ResolveWithSources(ctx, projRepo, config.LoadOptions{HomeDir: home, Env: env, Platform: "linux"})
+	if err != nil {
+		t.Fatalf("ResolveWithSources(proj+user): %v", err)
+	}
+	if !resProjUser.Config.Hygiene.AllowAgentAllowOnce || resProjUser.Sources["hygiene.allow_agent_allow_once"] != "user" {
+		t.Errorf("Project Mode + user config: got (%v, src=%q), want (true, user)", resProjUser.Config.Hygiene.AllowAgentAllowOnce, resProjUser.Sources["hygiene.allow_agent_allow_once"])
+	}
+
+	// Local override beats user config.
+	if err := os.WriteFile(filepath.Join(projRepo, config.LocalConfigFilename), []byte("[stewardkit.hygiene]\nallow_agent_allow_once = false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resProjLocal, err := config.ResolveWithSources(ctx, projRepo, config.LoadOptions{HomeDir: home, Env: env, Platform: "linux"})
+	if err != nil {
+		t.Fatalf("ResolveWithSources(proj+local): %v", err)
+	}
+	if resProjLocal.Config.Hygiene.AllowAgentAllowOnce || resProjLocal.Sources["hygiene.allow_agent_allow_once"] != "local" {
+		t.Errorf("Project Mode + local config: got (%v, src=%q), want (false, local)", resProjLocal.Config.Hygiene.AllowAgentAllowOnce, resProjLocal.Sources["hygiene.allow_agent_allow_once"])
+	}
+
+	// 4. Precedence in Global Mode: user config (true) -> local config (false).
+	globalRepo := t.TempDir()
+	resGlobUser, err := config.ResolveWithSources(ctx, globalRepo, config.LoadOptions{HomeDir: home, Env: env, Platform: "linux", SkipGitContext: true})
+	if err != nil {
+		t.Fatalf("ResolveWithSources(global+user): %v", err)
+	}
+	if !resGlobUser.Config.Hygiene.AllowAgentAllowOnce || resGlobUser.Sources["hygiene.allow_agent_allow_once"] != "user" {
+		t.Errorf("Global Mode + user config: got (%v, src=%q), want (true, user)", resGlobUser.Config.Hygiene.AllowAgentAllowOnce, resGlobUser.Sources["hygiene.allow_agent_allow_once"])
+	}
+	if err := os.WriteFile(filepath.Join(globalRepo, config.LocalConfigFilename), []byte("[stewardkit.hygiene]\nallow_agent_allow_once = false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resGlobLocal, err := config.ResolveWithSources(ctx, globalRepo, config.LoadOptions{HomeDir: home, Env: env, Platform: "linux", SkipGitContext: true})
+	if err != nil {
+		t.Fatalf("ResolveWithSources(global+local): %v", err)
+	}
+	if resGlobLocal.Config.Hygiene.AllowAgentAllowOnce || resGlobLocal.Sources["hygiene.allow_agent_allow_once"] != "local" {
+		t.Errorf("Global Mode + local config: got (%v, src=%q), want (false, local)", resGlobLocal.Config.Hygiene.AllowAgentAllowOnce, resGlobLocal.Sources["hygiene.allow_agent_allow_once"])
 	}
 }

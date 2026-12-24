@@ -491,13 +491,20 @@ func TestHooksGuardCompactReminderHarnessAndAllowOnceCLI(t *testing.T) {
 
 		// 7. Stamp required passes and verify via sweep-verify --head <sha>.
 		for i, passName := range spPayload.RequiredReviewPasses {
-			code, stOut, stErr := runCLI(t, nil,
+			args := []string{
 				"sweep-stamp", "--repo", repo, "--home", home,
 				"--pass", passName,
 				"--agent-id", fmt.Sprintf("agent-%d-%s", i, passName),
+				"--loaded-skill", "tailored-" + passName,
+				"--model-tier", "flagship",
+				"--effort", "high",
 				"--findings", "0",
 				"--json",
-			)
+			}
+			if passName == "security-audit" || passName == "performance-audit" {
+				args = append(args, "--severity-tally", "0/0/0/0")
+			}
+			code, stOut, stErr := runCLI(t, nil, args...)
 			if code != 0 {
 				t.Fatalf("sweep-stamp %s failed (code=%d): out=%s err=%s", passName, code, stOut, stErr)
 			}
@@ -1122,7 +1129,7 @@ func TestHooksConfigMatrixAndOrchestrationModeContract(t *testing.T) {
 	t.Run("AntigravityProtojsonWireFormatAndExitZero", func(t *testing.T) {
 		t.Parallel()
 		repo, home := initHooksCLIRepo(t, makeHooksProjectTOML("strict", "subagents", "on-delivery"))
-		writeFixtureFile(t, repo, ".stewardkit/specialists/backend/SKILL.md", "---\nname: backend\n---\n# Backend\n")
+		writeFixtureFile(t, repo, ".stewardkit/specialists/backend/SKILL.md", makeCLITailoredSkillDoc("backend", "1.0.0", strings.Repeat("a", 64), strings.Repeat("b", 64), "2026-01-01T00:00:00Z"))
 
 		// 1. PreToolUse deny in Antigravity format MUST exit 0 with strict {"decision":"deny","reason":"..."} and empty stderr.
 		unboundJSON := fmt.Sprintf(
@@ -1143,7 +1150,7 @@ func TestHooksConfigMatrixAndOrchestrationModeContract(t *testing.T) {
 
 		// 2. PreToolUse allow in Antigravity format exits 0 with {}.
 		boundJSON := fmt.Sprintf(
-			`{"hookEventName":"PreToolUse","workspacePaths":[%q],"toolCall":{"name":"invoke_subagent","args":{"TypeName":"research","Prompt":"Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: backend."}}}`,
+			`{"hookEventName":"PreToolUse","workspacePaths":[%q],"toolCall":{"name":"invoke_subagent","args":{"TypeName":"research","Model":"pro","Prompt":"Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: backend."}}}`,
 			repo,
 		)
 		code, out, errOut = runCLIWithStdin(t, boundJSON, "hooks", "guard", "--event", "PreToolUse", "--format", "antigravity", "--home", home)

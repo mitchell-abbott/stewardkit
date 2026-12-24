@@ -26,7 +26,7 @@ const (
 	antigravityStewardkitHookName = "stewardkit-guard"
 	antigravityPreToolUseMatcher  = "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command|invoke_subagent|swarm"
 	antigravityPreToolUseCommand  = "stewardkit hooks guard --event PreToolUse --format antigravity"
-	antigravitySessionStartCmd    = "stewardkit hooks compact-reminder --event SessionStart --format antigravity"
+	antigravitySessionStartCmd    = "stewardkit hooks compact-reminder --event SessionStart --format antigravity --harness antigravity"
 	antigravityStopCommand        = "stewardkit hooks guard --event Stop --format antigravity"
 	maxHermesYAMLNodeDepth        = 64
 )
@@ -85,13 +85,13 @@ var canonicalClaudeEvents = []claudeCanonicalEventSpec{
 	{
 		event:   GuardEventPreCompact,
 		matcher: "",
-		command: "stewardkit hooks compact-reminder --event PreCompact --json",
+		command: "stewardkit hooks compact-reminder --event PreCompact --format claude --harness claude",
 		timeout: 10,
 	},
 	{
 		event:   GuardEventSessionStart,
-		matcher: "compact",
-		command: "stewardkit hooks compact-reminder --event SessionStart --json",
+		matcher: "",
+		command: "stewardkit hooks compact-reminder --event SessionStart --format claude --harness claude",
 		timeout: 10,
 	},
 }
@@ -114,7 +114,7 @@ var groupedJSONHarnessSpecs = map[string][]claudeCanonicalEventSpec{
 		{
 			event:   GuardEventSessionStart,
 			matcher: "",
-			command: "stewardkit hooks compact-reminder --event SessionStart --format codex",
+			command: "stewardkit hooks compact-reminder --event SessionStart --format codex --harness codex",
 			timeout: 10,
 		},
 		{
@@ -160,13 +160,13 @@ var groupedJSONHarnessSpecs = map[string][]claudeCanonicalEventSpec{
 		{
 			event:   GuardEventPreCompact,
 			matcher: "",
-			command: "stewardkit hooks compact-reminder --event PreCompact --format qwen",
+			command: "stewardkit hooks compact-reminder --event PreCompact --format qwen --harness qwen",
 			timeout: 10,
 		},
 		{
 			event:   GuardEventSessionStart,
 			matcher: "",
-			command: "stewardkit hooks compact-reminder --event SessionStart --format qwen",
+			command: "stewardkit hooks compact-reminder --event SessionStart --format qwen --harness qwen",
 			timeout: 10,
 		},
 		{
@@ -179,39 +179,39 @@ var groupedJSONHarnessSpecs = map[string][]claudeCanonicalEventSpec{
 	"gemini": {
 		{
 			event:   "BeforeTool",
-			matcher: "write_file|replace|run_shell_command|edit_file",
+			matcher: "write_file|replace|run_shell_command|edit_file|Agent|Task|invoke_subagent|use_subagent|delegate_task|run_subagent|call_subagent|create_subagent",
 			command: "stewardkit hooks guard --event PreToolUse --format gemini",
 			timeout: 10000,
 		},
 		{
 			event:   "AfterTool",
-			matcher: "write_file|replace|edit_file",
+			matcher: "write_file|replace|edit_file|Agent|Task|invoke_subagent|use_subagent|delegate_task|run_subagent|call_subagent|create_subagent",
 			command: "stewardkit hooks guard --event PostToolUse --format gemini",
 			timeout: 15000,
 		},
 		{
 			event:   "PreCompress",
 			matcher: "",
-			command: "stewardkit hooks compact-reminder --event PreCompact --format gemini",
+			command: "stewardkit hooks compact-reminder --event PreCompact --format gemini --harness gemini",
 			timeout: 10000,
 		},
 		{
 			event:   GuardEventSessionStart,
 			matcher: "",
-			command: "stewardkit hooks compact-reminder --event SessionStart --format gemini",
+			command: "stewardkit hooks compact-reminder --event SessionStart --format gemini --harness gemini",
 			timeout: 10000,
 		},
 	},
 	"kiro": {
 		{
 			event:   GuardEventPreToolUse,
-			matcher: "fs_write|execute_bash|Write|Edit|Bash|subagent",
+			matcher: "fs_write|execute_bash|Write|Edit|Bash|subagent|Agent|Task|invoke_subagent|use_subagent|delegate_task|run_subagent|call_subagent|create_subagent",
 			command: "stewardkit hooks guard --event PreToolUse --format kiro",
 			timeout: 10,
 		},
 		{
 			event:   GuardEventPostToolUse,
-			matcher: "fs_write|Write|Edit|subagent",
+			matcher: "fs_write|Write|Edit|subagent|Agent|Task|invoke_subagent|use_subagent|delegate_task|run_subagent|call_subagent|create_subagent",
 			command: "stewardkit hooks guard --event PostToolUse --format kiro",
 			timeout: 15,
 		},
@@ -232,13 +232,13 @@ var groupedJSONHarnessSpecs = map[string][]claudeCanonicalEventSpec{
 		{
 			event:   GuardEventPreCompact,
 			matcher: "",
-			command: "stewardkit hooks compact-reminder --event PreCompact --format factory",
+			command: "stewardkit hooks compact-reminder --event PreCompact --format factory --harness factory",
 			timeout: 10,
 		},
 		{
 			event:   GuardEventSessionStart,
-			matcher: "compact",
-			command: "stewardkit hooks compact-reminder --event SessionStart --format factory",
+			matcher: "",
+			command: "stewardkit hooks compact-reminder --event SessionStart --format factory --harness factory",
 			timeout: 10,
 		},
 		{
@@ -274,7 +274,7 @@ var flatJSONHarnessProfiles = map[string]flatHarnessProfile{
 		events: []flatCanonicalEventSpec{
 			{event: "preToolUse", command: "stewardkit hooks guard --event PreToolUse --format copilot", cmdField: "bash", hookType: "command", powershell: true, timeout: 10, timeoutKey: "timeoutSec"},
 			{event: "postToolUse", command: "stewardkit hooks guard --event PostToolUse --format copilot", cmdField: "bash", hookType: "command", powershell: true, timeout: 15, timeoutKey: "timeoutSec"},
-			{event: "sessionStart", command: "stewardkit hooks compact-reminder --event SessionStart --format copilot", cmdField: "bash", hookType: "command", powershell: true, timeout: 10, timeoutKey: "timeoutSec"},
+			{event: "sessionStart", command: "stewardkit hooks compact-reminder --event SessionStart --format copilot --harness copilot", cmdField: "bash", hookType: "command", powershell: true, timeout: 10, timeoutKey: "timeoutSec"},
 			{event: "agentStop", command: "stewardkit hooks guard --event Stop --format copilot", cmdField: "bash", hookType: "command", powershell: true, timeout: 10, timeoutKey: "timeoutSec"},
 			{event: "subagentStop", command: "stewardkit hooks guard --event Stop --format copilot", cmdField: "bash", hookType: "command", powershell: true, timeout: 10, timeoutKey: "timeoutSec"},
 		},
@@ -296,7 +296,7 @@ var canonicalHermesEvents = []hermesCanonicalEventSpec{
 	},
 	{
 		event:      "on_session_start",
-		command:    "stewardkit hooks compact-reminder --event SessionStart --format hermes",
+		command:    "stewardkit hooks compact-reminder --event SessionStart --format hermes --harness hermes",
 		failClosed: false,
 		timeout:    10,
 	},

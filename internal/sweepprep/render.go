@@ -279,7 +279,44 @@ func renderCompactTierMapLines(tierMap map[string]config.HarnessTierMap) []strin
 	return out
 }
 
-func renderCoordinatorRecommendationLines(sr *skills.DiffSkillRouting) []string {
+func formatInlineTierMapModelsMD(tierMapModels map[string][]string) string {
+	if len(tierMapModels) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(tierMapModels))
+	for _, h := range harnesses.CanonicalIDs() {
+		models, ok := tierMapModels[h]
+		if !ok || len(models) == 0 {
+			continue
+		}
+		mParts := make([]string, len(models))
+		for i, m := range models {
+			mParts[i] = renderInlineCode(prescreens.RedactSecretsInText(m))
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s", renderInlineCode(h), strings.Join(mParts, " -> ")))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func coordinatorActionGuidanceMD(profile, phase string) string {
+	normProfile := strings.ToLower(strings.TrimSpace(profile))
+	if normProfile == "" {
+		normProfile = "standard"
+	}
+	switch normProfile {
+	case "strict":
+		return "If your active model/effort does not match the recommended tier/effort above, **pause and verify with the user** (stating current vs. recommended tier/effort and reason) before proceeding on both Turn 0 and phase escalation."
+	case "light":
+		return "State a concise 1-line self-recommendation noting current vs. recommended tier/effort (advisory only; never pause under `light` profile)."
+	default:
+		if strings.EqualFold(strings.TrimSpace(phase), "escalated") {
+			return "Phase escalated — if your active model/effort does not match the recommended tier/effort above, **pause and verify with the user** (stating current vs. recommended tier/effort and reason) before proceeding."
+		}
+		return "State a concise 1-line self-recommendation noting current vs. recommended tier/effort on routine Turn 0 (pause and verify with the user on phase escalation)."
+	}
+}
+
+func renderCoordinatorRecommendationLines(sr *skills.DiffSkillRouting, profile string) []string {
 	if sr == nil || sr.CoordinatorRecommendation == nil {
 		return nil
 	}
@@ -315,22 +352,15 @@ func renderCoordinatorRecommendationLines(sr *skills.DiffSkillRouting) []string 
 			out = append(out, fmt.Sprintf("- **Coordinator Skill:** _tailor required_ (%s)", renderInlineCode(b.TailorReason)))
 		}
 	}
-	if len(rec.TierMapModels) > 0 {
-		parts := make([]string, 0, len(rec.TierMapModels))
-		for _, h := range harnesses.CanonicalIDs() {
-			models, ok := rec.TierMapModels[h]
-			if !ok || len(models) == 0 {
-				continue
-			}
-			mParts := make([]string, len(models))
-			for i, m := range models {
-				mParts[i] = renderInlineCode(prescreens.RedactSecretsInText(m))
-			}
-			parts = append(parts, fmt.Sprintf("%s: %s", renderInlineCode(h), strings.Join(mParts, " -> ")))
-		}
-		if len(parts) > 0 {
-			out = append(out, fmt.Sprintf("- **Configured Coordinator Models (`tier_map`):** %s", strings.Join(parts, "; ")))
-		}
+	if modelsText := formatInlineTierMapModelsMD(rec.TierMapModels); modelsText != "" {
+		out = append(out, fmt.Sprintf("- **Configured Coordinator Models (`tier_map`):** %s", modelsText))
+	}
+	out = append(out, fmt.Sprintf("- **Coordinator Action:** %s", coordinatorActionGuidanceMD(profile, rec.Phase)))
+	if len(rec.TierMapModels) == 0 && len(sr.TierMap) == 0 {
+		out = append(out, "- **Optional Model Mapping:** `specialists.tier_map` is not configured (optional); map abstract tiers to your preferred harness models anytime via `stewardkit user-config set-tier <harness> <tier> <model>`.")
+	}
+	if rec.Binding == nil || (!rec.Binding.Matched && rec.Binding.Source != "tailor_required") {
+		out = append(out, "- **Optional Coordinator Skill:** No repo/cache `coordinator` skill bound yet; tailor one anytime via `stewardkit skills tailor-brief --domain coordinator`.")
 	}
 	return out
 }
@@ -346,8 +376,8 @@ func renderSpecialistBindingsLines(sr *skills.DiffSkillRouting) []string {
 	}
 	if len(sr.Domains) > 0 {
 		out = append(out,
-			"| Domain | Matched Specialist | Source | Path | Score / Freshness | Model Tier | Effort |",
-			"| --- | --- | --- | --- | --- | --- | --- |",
+			"| Domain | Matched Specialist | Source | Path | Score / Freshness | Model Tier | Effort | Min Floor | Resolved Models |",
+			"| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
 		)
 		for _, dom := range sr.Domains {
 			var specCell, sourceCell, pathCell, scoreCell string
@@ -400,8 +430,14 @@ func renderSpecialistBindingsLines(sr *skills.DiffSkillRouting) []string {
 			}
 			tierCell := mdutil.EscapeTableCell(renderInlineCode(prescreens.RedactSecretsInText(tierVal)))
 			effortCell := mdutil.EscapeTableCell(renderInlineCode(prescreens.RedactSecretsInText(effortVal)))
+			minTier, minEffort := skills.DomainMinFloor(dom.Domain)
+			minFloorCell := mdutil.EscapeTableCell(renderInlineCode(minTier + "/" + minEffort))
+			resolvedModelsCell := "-"
+			if modelsText := formatInlineTierMapModelsMD(dom.TierMapModels); modelsText != "" {
+				resolvedModelsCell = mdutil.EscapeTableCell(modelsText)
+			}
 			out = append(out, fmt.Sprintf(
-				"| %s | %s | %s | %s | %s | %s | %s |",
+				"| %s | %s | %s | %s | %s | %s | %s | %s | %s |",
 				mdutil.EscapeTableCell(renderInlineCode(dom.Domain)),
 				specCell,
 				sourceCell,
@@ -409,6 +445,8 @@ func renderSpecialistBindingsLines(sr *skills.DiffSkillRouting) []string {
 				scoreCell,
 				tierCell,
 				effortCell,
+				minFloorCell,
+				resolvedModelsCell,
 			))
 		}
 		if len(sr.UnmatchedDomains) > 0 {
@@ -845,22 +883,39 @@ func renderInteractionRefsSection(refs []InteractionRef) []string {
 	return out
 }
 
-func appendSpecialistBindingsBlock(
+func appendCoordinatorAndTierMapBlock(
 	lines []string,
-	headingPrefix, title string,
+	headingPrefix string,
 	routing *skills.DiffSkillRouting,
-	advisoryLines []string,
+	profile string,
 ) []string {
 	if routing == nil {
 		return lines
 	}
-	if coordLines := renderCoordinatorRecommendationLines(routing); len(coordLines) > 0 {
+	if coordLines := renderCoordinatorRecommendationLines(routing, profile); len(coordLines) > 0 {
 		lines = append(lines, "", headingPrefix+" Coordinator Binding & Self-Recommendation", "")
 		lines = append(lines, coordLines...)
 	}
 	if tierMapLines := renderCompactTierMapLines(routing.TierMap); len(tierMapLines) > 0 {
 		lines = append(lines, "", headingPrefix+"# Configured Harness Model Tier Map", "")
 		lines = append(lines, tierMapLines...)
+	}
+	return lines
+}
+
+func appendSpecialistBindingsBlock(
+	lines []string,
+	headingPrefix, title string,
+	routing *skills.DiffSkillRouting,
+	advisoryLines []string,
+	profile string,
+	includeCoordinatorAndTierMap bool,
+) []string {
+	if routing == nil {
+		return lines
+	}
+	if includeCoordinatorAndTierMap {
+		lines = appendCoordinatorAndTierMapBlock(lines, headingPrefix, routing, profile)
 	}
 	lines = append(lines, "", headingPrefix+" "+title, "")
 	lines = append(lines, advisoryLines...)
@@ -1165,7 +1220,7 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 		if (in.SimplifyMode || in.SimplifyRequired) && in.Profile == "light" {
 			advisory = []string{renderLightProfileSimplifyAdvisory(orchMode), ""}
 		}
-		lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory)
+		lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory, in.Profile, true)
 	}
 	if in.TestResult != nil {
 		lines = append(lines, "", "## Verification & Test Run", "")
@@ -1294,7 +1349,7 @@ func renderBaselineChunkPlan(in BaselineRenderInput) []string {
 			lines = append(lines, "", "#### Performance Triggers", "")
 			lines = append(lines, renderAuditTriggerTable(toPerfTriggerInputs(chunk.PerformanceTriggers))...)
 		}
-		lines = appendSpecialistBindingsBlock(lines, "####", "Recommended Specialist Bindings", chunk.SpecialistRouting, nil)
+		lines = appendSpecialistBindingsBlock(lines, "####", "Recommended Specialist Bindings", chunk.SpecialistRouting, nil, in.Profile, false)
 		lines = append(lines, "", "#### Assigned Files", "")
 		for _, relPath := range chunk.Files {
 			lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(prescreens.RedactSecretsInText(relPath))))
@@ -1341,6 +1396,28 @@ func renderBaselineAuditSummary(in BaselineRenderInput) []string {
 	return lines
 }
 
+func selectBaselineTopCoordinatorRouting(in BaselineRenderInput) *skills.DiffSkillRouting {
+	if in.SecurityAuditRequired {
+		for _, ch := range in.Chunks {
+			if ch.SecurityAuditRequired && ch.SpecialistRouting != nil &&
+				(ch.SpecialistRouting.CoordinatorRecommendation != nil || len(ch.SpecialistRouting.TierMap) > 0) {
+				return ch.SpecialistRouting
+			}
+		}
+	}
+	for _, ch := range in.Chunks {
+		if ch.SpecialistRouting != nil &&
+			(ch.SpecialistRouting.CoordinatorRecommendation != nil || len(ch.SpecialistRouting.TierMap) > 0) {
+			return ch.SpecialistRouting
+		}
+	}
+	if in.SpecialistRouting != nil &&
+		(in.SpecialistRouting.CoordinatorRecommendation != nil || len(in.SpecialistRouting.TierMap) > 0) {
+		return in.SpecialistRouting
+	}
+	return nil
+}
+
 // RenderBaselineBundle renders the self-contained Baseline Whole-Repo Sweep Bundle Markdown document.
 func RenderBaselineBundle(in BaselineRenderInput) string {
 	orchMode := defaultOrchMode(in.OrchestrationMode)
@@ -1381,6 +1458,10 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 	lines = append(lines, renderChecksSection(in.Checks, in.SkipChecks)...)
 	lines = append(lines, renderBaselineAuditSummary(in)...)
 
+	if topRouting := selectBaselineTopCoordinatorRouting(in); topRouting != nil {
+		lines = appendCoordinatorAndTierMapBlock(lines, "##", topRouting, in.Profile)
+	}
+
 	if in.SimplifyMode {
 		lines = append(lines, "", "## Simplification & Deduplication Candidates", "")
 		lines = append(lines, renderSimplifyCandidatesSection(in.SimplifyReport)...)
@@ -1388,7 +1469,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 		if in.Profile == "light" {
 			advisory = []string{renderLightProfileSimplifyAdvisory(orchMode), ""}
 		}
-		lines = appendSpecialistBindingsBlock(lines, "##", "Simplification Specialist Bindings", in.SpecialistRouting, advisory)
+		lines = appendSpecialistBindingsBlock(lines, "##", "Simplification Specialist Bindings", in.SpecialistRouting, advisory, in.Profile, false)
 		lines = append(lines, "", "## Lossless Simplification Guardrails", "")
 		lines = append(lines, renderLosslessGuardrailsSection(in.OwnerCheckinRequired)...)
 	}
@@ -1625,7 +1706,7 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 		} else if orchMode == "single-agent" {
 			advisory = []string{"- **Single-Agent Triage Hat:** `orchestration_mode = single-agent` — perform pre-commit fix-verification triage sequentially against the Prior Findings Regression Checklist without subagent delegation.", ""}
 		}
-		lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory)
+		lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory, in.Profile, true)
 	}
 	if in.TestResult != nil {
 		lines = append(lines, "", "## Verification & Test Run", "")

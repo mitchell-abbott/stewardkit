@@ -4494,3 +4494,62 @@ func TestConfigMatrixFindingsHygieneClearedActiveAndPrePush(t *testing.T) {
 		}
 	})
 }
+
+// TestConfigMatrixHygieneAllowAgentAllowOnce verifies the 12-key local / 40-key
+// user / 63-key ConfigDict / 65-key total schema contract, profile-aware defaults
+// (light=true, standard=false, strict=false), local/user overrides, and fail-closed
+// rejection of hygiene.allow_agent_allow_once in shared .stewardkit.toml.
+func TestConfigMatrixHygieneAllowAgentAllowOnce(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := makeTempDirResolved(t)
+	home := filepath.Join(tmpDir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Verify exact local allowlist count (12) and inclusion of hygiene.allow_agent_allow_once.
+	localCount := len(config.LocalAllowedStewardkitKeys) +
+		len(config.LocalAllowedGitKeys) +
+		len(config.LocalAllowedDocsKeys) +
+		len(config.LocalAllowedHygieneKeys) +
+		len(config.LocalAllowedSpecialistsKeys)
+	if localCount != 12 {
+		t.Errorf("local allowlist key count = %d, want 12", localCount)
+	}
+	if !config.LocalAllowedHygieneKeys["allow_agent_allow_once"] {
+		t.Errorf("LocalAllowedHygieneKeys missing allow_agent_allow_once")
+	}
+
+	// 2. Verify profile-aware defaults via CLI config --json: light=true, standard=false, strict=false.
+	for _, tc := range []struct {
+		profile string
+		want    bool
+	}{
+		{"light", true},
+		{"standard", false},
+		{"strict", false},
+	} {
+		repo := filepath.Join(tmpDir, "prof_"+tc.profile)
+		payload := cmInitProfileRepoAndConfigJSON(t, ctx, repo, tc.profile, home)
+		if payload.Config.Hygiene.AllowAgentAllowOnce != tc.want {
+			t.Errorf("[%s] hygiene.allow_agent_allow_once = %v, want %v", tc.profile, payload.Config.Hygiene.AllowAgentAllowOnce, tc.want)
+		}
+	}
+
+	// 3. Local override in .stewardkit.local.toml flips strict false -> true with source="local".
+	strictRepo := filepath.Join(tmpDir, "prof_strict")
+	writeFixtureFile(t, strictRepo, config.LocalConfigFilename, "[stewardkit.hygiene]\nallow_agent_allow_once = true\n")
+	overridden := cmRunConfigJSON(t, "strict_local_override", strictRepo, home)
+	if !overridden.Config.Hygiene.AllowAgentAllowOnce || overridden.Sources["hygiene.allow_agent_allow_once"] != "local" {
+		t.Errorf("local override failed: val=%v source=%q", overridden.Config.Hygiene.AllowAgentAllowOnce, overridden.Sources["hygiene.allow_agent_allow_once"])
+	}
+
+	// 4. Shared .stewardkit.toml rejects hygiene.allow_agent_allow_once fail-closed.
+	sharedBadRepo := filepath.Join(tmpDir, "shared_bad")
+	writeFixtureFile(t, sharedBadRepo, config.ConfigFilename, "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\n\n[stewardkit.hygiene]\nallow_agent_allow_once = true\n")
+	code, out, _ := runCLI(t, nil, "config", sharedBadRepo, "--home", home, "--json")
+	if code != 1 || !strings.Contains(out, "allow_agent_allow_once") {
+		t.Errorf("shared .stewardkit.toml allow_agent_allow_once expected exit 1 ConfigError, got code=%d out=%s", code, out)
+	}
+}

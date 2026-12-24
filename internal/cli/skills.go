@@ -2,6 +2,8 @@ package cli
 
 import (
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -11,6 +13,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
 
@@ -41,6 +44,206 @@ func formatTierEffortTag(tier, effort string) string {
 		return fmt.Sprintf(" [effort=%s]", sanitizeTerminalText(e))
 	default:
 		return ""
+	}
+}
+
+func formatInlineTierMapModelsCLI(tierMapModels map[string][]string) string {
+	if len(tierMapModels) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(tierMapModels))
+	for _, h := range harnesses.CanonicalIDs() {
+		models, ok := tierMapModels[h]
+		if !ok || len(models) == 0 {
+			continue
+		}
+		mParts := make([]string, len(models))
+		for i, m := range models {
+			mParts[i] = sanitizeTerminalText(prescreens.RedactSecretsInText(m))
+		}
+		parts = append(parts, fmt.Sprintf("%s=%s", h, strings.Join(mParts, "->")))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func formatDomainTierFloorModelsTag(domain, tier, effort string, tierMapModels map[string][]string) string {
+	t := strings.TrimSpace(tier)
+	e := strings.TrimSpace(effort)
+	if t == "" || e == "" {
+		defTier, defEffort := skills.DefaultModelRecommendation(domain)
+		if t == "" {
+			t = defTier
+		}
+		if e == "" {
+			e = defEffort
+		}
+	}
+	minTier, minEffort := skills.DomainMinFloor(domain)
+	var inner strings.Builder
+	fmt.Fprintf(&inner, "%s/%s; min %s/%s",
+		sanitizeTerminalText(t),
+		sanitizeTerminalText(e),
+		sanitizeTerminalText(minTier),
+		sanitizeTerminalText(minEffort),
+	)
+	if models := formatInlineTierMapModelsCLI(tierMapModels); models != "" {
+		fmt.Fprintf(&inner, "; models: %s", models)
+	}
+	return " [" + inner.String() + "]"
+}
+
+func coordinatorActionGuidanceCLI(profile, phase string) string {
+	normProfile := strings.ToLower(strings.TrimSpace(profile))
+	if normProfile == "" {
+		normProfile = "standard"
+	}
+	switch normProfile {
+	case "strict":
+		return "Coordinator Action: pause and verify with user on Turn 0 mismatch and phase escalation before proceeding"
+	case "light":
+		return "Coordinator Action: state a concise 1-line self-recommendation (advisory only; never pause in light profile)"
+	default:
+		if strings.EqualFold(strings.TrimSpace(phase), "escalated") {
+			return "Coordinator Action: phase escalated — pause and verify with user before proceeding if active model/effort does not match"
+		}
+		return "Coordinator Action: state a concise 1-line self-recommendation on routine Turn 0 (pause and verify on phase escalation)"
+	}
+}
+
+func appendCoordinatorGuidanceRows(
+	rows [][3]string,
+	rec *skills.CoordinatorRecommendation,
+	profile string,
+	hasTierMap bool,
+) [][3]string {
+	if rec == nil {
+		return rows
+	}
+	redRec := rec.RedactedCopy()
+	coordDetail := fmt.Sprintf("%s/%s (%s)", sanitizeTerminalText(redRec.Tier), sanitizeTerminalText(redRec.Effort), sanitizeTerminalText(redRec.Reason))
+	if models := formatInlineTierMapModelsCLI(redRec.TierMapModels); models != "" {
+		coordDetail += "; models: " + models
+	}
+	rows = append(rows,
+		[3]string{"COORD", redRec.Phase, coordDetail},
+		[3]string{"ACTION", "coordinator", coordinatorActionGuidanceCLI(profile, redRec.Phase)},
+	)
+	if !hasTierMap && len(redRec.TierMapModels) == 0 {
+		rows = append(rows, [3]string{
+			"INFO",
+			"tier_map",
+			"optional: configure personal model mappings anytime via `stewardkit user-config set-tier <harness> <tier> <model>`",
+		})
+	}
+	if redRec.Binding == nil || (!redRec.Binding.Matched && redRec.Binding.Source != "tailor_required") {
+		rows = append(rows, [3]string{
+			"INFO",
+			"coordinator",
+			"optional: tailor a repo/cache coordinator skill anytime via `stewardkit skills tailor-brief --domain coordinator`",
+		})
+	}
+	return rows
+}
+
+func collectSimplifyCandidateFiles(rep *simplify.SimplifyReport) []string {
+	if rep == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	add := func(p string) {
+		if p != "" {
+			seen[p] = true
+		}
+	}
+	for _, cl := range rep.CloneClusters {
+		for _, occ := range cl.Occurrences {
+			add(occ.Path)
+		}
+	}
+	for _, h := range rep.ComplexityHotspots {
+		add(h.Path)
+	}
+	for _, u := range rep.UnusedHelperCandidates {
+		add(u.Path)
+	}
+	for _, p := range rep.RedundancyPatterns {
+		add(p.Path)
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func augmentDiffRoutingWithSimplify(
+	repo string,
+	cfg *config.Config,
+	changedPaths []string,
+	routing *skills.DiffSkillRouting,
+	inventory *skills.SkillsInventory,
+	selectedHarnesses []string,
+	limit int,
+	cacheDir string,
+	homeDir string,
+) {
+	if cfg == nil || !cfg.Simplify.AutoSweep || len(changedPaths) == 0 || routing == nil || inventory == nil {
+		return
+	}
+	for _, d := range routing.Domains {
+		if d.Domain == "refactoring" {
+			return
+		}
+	}
+	rep, err := simplify.Analyze(repo, simplify.Options{
+		ScopeKind:      simplify.ScopeDiff,
+		ScopePaths:     changedPaths,
+		MinLines:       cfg.Simplify.MinLines,
+		TestMinLines:   cfg.Simplify.TestMinLines,
+		MinTokens:      cfg.Simplify.MinTokens,
+		IgnoreGlobs:    cfg.Simplify.IgnoreGlobs,
+		ExemptPatterns: cfg.Bar.ExemptReviewFiles,
+	})
+	if err != nil || rep == nil {
+		return
+	}
+	trigFiles := collectSimplifyCandidateFiles(rep)
+	if len(trigFiles) == 0 {
+		return
+	}
+	refRouting, merr := skills.MatchSkillsForDomains(
+		[]skills.InferredDomain{{
+			Domain: "refactoring",
+			Query:  skills.DomainQuery("refactoring"),
+			Files:  trigFiles,
+		}},
+		inventory,
+		skills.MatchFromPathsOptions{
+			Harnesses:        selectedHarnesses,
+			Limit:            limit,
+			BaseRef:          routing.BaseRef,
+			RepoRoot:         repo,
+			Config:           cfg,
+			CacheDirOverride: cacheDir,
+			HomeDir:          homeDir,
+		},
+	)
+	if merr != nil || len(refRouting.Domains) == 0 {
+		return
+	}
+	routing.Domains = append(routing.Domains, refRouting.Domains...)
+	for _, u := range refRouting.UnmatchedDomains {
+		if !slices.Contains(routing.UnmatchedDomains, u) {
+			routing.UnmatchedDomains = append(routing.UnmatchedDomains, u)
+		}
+	}
+	routing.TailorRequiredDomains = append(routing.TailorRequiredDomains, refRouting.TailorRequiredDomains...)
+	if refRouting.PauseRequired {
+		routing.PauseRequired = true
 	}
 }
 
@@ -214,7 +417,11 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 					}
 					return pauseExitErr
 				}
-				a.renderPresetMatchTable(res)
+				profile := "standard"
+				if resolvedCfg, cerr := config.ResolveWithSources(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir}); cerr == nil && resolvedCfg != nil && resolvedCfg.Config != nil {
+					profile = resolvedCfg.Config.Profile
+				}
+				a.renderPresetMatchTable(res, profile)
 				return pauseExitErr
 			}
 
@@ -229,6 +436,22 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 				changedPaths, routing, inventory, err := skills.MatchSkillsFromDiff(cmd.Context(), repo, opts)
 				if err != nil {
 					return a.emitError("skills match", err, common.asJSON)
+				}
+
+				profile := "standard"
+				if resolvedCfg, cerr := config.ResolveWithSources(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir}); cerr == nil && resolvedCfg != nil && resolvedCfg.Config != nil {
+					profile = resolvedCfg.Config.Profile
+					augmentDiffRoutingWithSimplify(
+						repo,
+						resolvedCfg.Config,
+						changedPaths,
+						&routing,
+						inventory,
+						selectedHarnesses,
+						effectiveLimit,
+						strings.TrimSpace(cacheDirFlag),
+						homeDir,
+					)
 				}
 
 				var pauseExitErr error
@@ -247,15 +470,8 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 					tailorByDomain[tr.Domain] = tr
 				}
 
-				rows := make([][3]string, 0, len(routing.Domains)+len(inventory.Warnings)+6)
-				if routing.CoordinatorRecommendation != nil {
-					rec := routing.CoordinatorRecommendation.RedactedCopy()
-					rows = append(rows, [3]string{
-						"COORD",
-						rec.Phase,
-						fmt.Sprintf("%s/%s (%s)", sanitizeTerminalText(rec.Tier), sanitizeTerminalText(rec.Effort), sanitizeTerminalText(rec.Reason)),
-					})
-				}
+				rows := make([][3]string, 0, len(routing.Domains)+len(inventory.Warnings)+8)
+				rows = appendCoordinatorGuidanceRows(rows, routing.CoordinatorRecommendation, profile, len(routing.TierMap) > 0)
 				if len(routing.Domains) == 0 {
 					rows = append(rows, [3]string{"INFO", "from-diff", "no reviewable changed files found"})
 				} else {
@@ -268,7 +484,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 						})
 					}
 					for _, dom := range routing.Domains {
-						tierTag := formatTierEffortTag(dom.RecommendedModelTier, dom.RecommendedEffort)
+						tierTag := formatDomainTierFloorModelsTag(dom.Domain, dom.RecommendedModelTier, dom.RecommendedEffort, dom.TierMapModels)
 						switch {
 						case dom.Matched && dom.TailoredSkill != nil:
 							ts := dom.TailoredSkill
@@ -428,9 +644,9 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 	return cmd
 }
 
-func (a *App) renderPresetMatchTable(res skills.PresetMatchResult) {
+func (a *App) renderPresetMatchTable(res skills.PresetMatchResult, profile string) {
 	red := res.RedactedCopy()
-	rows := make([][3]string, 0, len(red.Domains)+len(red.Phases)+len(red.Warnings)+6)
+	rows := make([][3]string, 0, len(red.Domains)+len(red.Phases)+len(red.Warnings)+8)
 	if red.Preset != "" {
 		rows = append(rows, [3]string{
 			"PRESET",
@@ -438,14 +654,7 @@ func (a *App) renderPresetMatchTable(res skills.PresetMatchResult) {
 			sanitizeTerminalText(red.PresetDescription),
 		})
 	}
-	if red.CoordinatorRecommendation != nil {
-		rec := red.CoordinatorRecommendation
-		rows = append(rows, [3]string{
-			"COORD",
-			rec.Phase,
-			fmt.Sprintf("%s/%s (%s)", sanitizeTerminalText(rec.Tier), sanitizeTerminalText(rec.Effort), sanitizeTerminalText(rec.Reason)),
-		})
-	}
+	rows = appendCoordinatorGuidanceRows(rows, red.CoordinatorRecommendation, profile, len(red.TierMap) > 0)
 	for _, ph := range red.Phases {
 		rows = append(rows, [3]string{
 			"PHASE",
@@ -470,7 +679,7 @@ func (a *App) renderPresetMatchTable(res skills.PresetMatchResult) {
 	}
 	isSingleAgent := red.OrchestrationMode == "single-agent"
 	for _, dom := range red.Domains {
-		tierTag := formatTierEffortTag(dom.RecommendedModelTier, dom.RecommendedEffort)
+		tierTag := formatDomainTierFloorModelsTag(dom.Domain, dom.RecommendedModelTier, dom.RecommendedEffort, dom.TierMapModels)
 		authTag := ""
 		if dom.WriteAuthority != "" {
 			authTag = fmt.Sprintf(" (%s)", sanitizeTerminalText(dom.WriteAuthority))

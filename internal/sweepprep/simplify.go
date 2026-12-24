@@ -482,7 +482,7 @@ func renderSimplifyScopeBundle(in simplifyScopeRenderInput) string {
 	if in.Profile == "light" {
 		advisory = []string{renderLightProfileSimplifyAdvisory(orchMode), ""}
 	}
-	lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory)
+	lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory, in.Profile, true)
 
 	if in.TestResult != nil {
 		lines = append(lines, "", "## Verification & Test Run", "")

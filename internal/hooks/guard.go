@@ -1153,17 +1153,18 @@ func mergeStringSlices(a, b []string) []string {
 }
 
 type shellParseState struct {
-	out                []parsedShellCmd
-	recursions         int
-	astNodes           int
-	evalNodes          int
-	nestedPayloadBytes int
-	posixTestCmd       bool
-	hasChdir           bool
-	inTestCmd          bool
-	testCmdRepoArg     string
-	truncated          bool
-	truncateReason     string
+	out                 []parsedShellCmd
+	configTamperTargets []string
+	recursions          int
+	astNodes            int
+	evalNodes           int
+	nestedPayloadBytes  int
+	posixTestCmd        bool
+	hasChdir            bool
+	inTestCmd           bool
+	testCmdRepoArg      string
+	truncated           bool
+	truncateReason      string
 }
 
 func (st *shellParseState) markTruncated(reason string) {
@@ -1299,6 +1300,7 @@ func emitCallTokens(vals, prefixEnv []string, depth int, st *shellParseState) {
 	if bin == "stewardkit" {
 		unwrapStewardkitTestCmds(args, depth, st)
 	}
+	collectShellConfigWriteCmdTargets(bin, args, st)
 	if st.truncated || !isGuardRelevantCmd(bin, envVars, args) {
 		return
 	}
@@ -1358,6 +1360,8 @@ func walkShellAST(file *syntax.File, depth int, st *shellParseState) {
 			walkCallExpr(n, depth, st)
 		case *syntax.DeclClause:
 			walkDeclClause(n, st)
+		case *syntax.Redirect:
+			collectShellRedirectTarget(n, st)
 		}
 		return !st.truncated
 	})
@@ -1407,20 +1411,22 @@ func extractShellCommands(cmd string, depth int, st *shellParseState) {
 }
 
 type parsedGuardShell struct {
-	cmds           []parsedShellCmd
-	hasChdir       bool
-	truncated      bool
-	truncateReason string
+	cmds                []parsedShellCmd
+	configTamperTargets []string
+	hasChdir            bool
+	truncated           bool
+	truncateReason      string
 }
 
 func parseGuardShellCommandsWithPlatform(cmdStr, platform string) parsedGuardShell {
 	st := shellParseState{posixTestCmd: !isWinPlatform(platform)}
 	extractShellCommands(cmdStr, 0, &st)
 	return parsedGuardShell{
-		cmds:           st.out,
-		hasChdir:       st.hasChdir,
-		truncated:      st.truncated,
-		truncateReason: st.truncateReason,
+		cmds:                st.out,
+		configTamperTargets: st.configTamperTargets,
+		hasChdir:            st.hasChdir,
+		truncated:           st.truncated,
+		truncateReason:      st.truncateReason,
 	}
 }
 
@@ -3410,6 +3416,9 @@ func checkPreToolUseShellHardBans(
 			if tamper, reason := isStewardkitGuardrailTamper(sc.rawArgs); tamper {
 				return denyGuardDecision(cfg.Mode, event, "git_hook_bypass", reason)
 			}
+			if dec := checkStewardkitAgentAllowOnce(sc.rawArgs, cfg, event); dec != nil {
+				return dec
+			}
 		}
 	}
 
@@ -3609,21 +3618,18 @@ func evaluatePreToolUse(
 	resolvedRoot, effectiveCwd string,
 	gitRoots guardGitControlRoots,
 	cfg *config.Config,
-	event string,
+	event, effectiveFormat string,
 	input GuardInput,
 	opts GuardOptions,
 	caseInsensitive, nonGitGlobal bool,
 ) (*GuardDecision, error) {
 	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
 	if subagentSpawnTools[toolLower] {
-		return checkPreToolUseSubagentSpawn(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, nonGitGlobal)
+		return checkPreToolUseSubagentSpawn(ctx, resolvedRoot, effectiveCwd, cfg, event, effectiveFormat, input, opts, nonGitGlobal)
 	}
 	isFileWrite := fileWriteTools[toolLower]
 	isShell := shellExecTools[toolLower]
 	if !isFileWrite && !isShell {
-		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
-	}
-	if nonGitGlobal && !isShell {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
 
@@ -3634,6 +3640,12 @@ func evaluatePreToolUse(
 	var targetLimitExceeded bool
 	if isFileWrite {
 		writeTargets, patchLim, patchInvalid := extractFileWriteTargetsForTool(toolLower, input.ToolInput)
+		if dec := checkConfigAntiTamperTargets(writeTargets, resolvedRoot, effectiveCwd, tildeHome, cfg, event, opts); dec != nil {
+			return dec, nil
+		}
+		if nonGitGlobal {
+			return allowGuardDecision(cfg.Mode, event, "", "", false), nil
+		}
 		if patchInvalid != "" && !nonGitGlobal && resolvedRoot != "" {
 			return denyGuardDecision(
 				cfg.Mode,
@@ -3682,6 +3694,9 @@ func evaluatePreToolUse(
 		}
 	}
 
+	if dec := checkConfigAntiTamperTargets(parsedShell.configTamperTargets, resolvedRoot, effectiveCwd, tildeHome, cfg, event, opts); dec != nil {
+		return dec, nil
+	}
 	if dec := checkPreToolUseShellHardBans(parsedShell.cmds, resolvedRoot, effectiveCwd, tildeHome, cfg, event, opts, &resolvedCount, &resolvedBytes); dec != nil {
 		return dec, nil
 	}
@@ -3802,6 +3817,8 @@ func evaluatePreToolUse(
 		caseInsensitive,
 		nonGitGlobal,
 	)
+	required = append(required, checkSubagentExecutionWriteAuthority(insideRepoPaths, isFileWrite, hasRepoWriteCmd, hasMutatingGit, hasMutatingGhPR, resolvedRoot, cfg, input, opts, caseInsensitive, nonGitGlobal)...)
+	required = append(required, checkEveryCommitPRReceipt(ctx, parsedShell.cmds, resolvedRoot, cfg, opts, nonGitGlobal)...)
 
 	return resolveRequiredAllowOnce(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, required, "delegate to a matched specialist or grant")
 }
@@ -4172,7 +4189,7 @@ func EvaluateGuard(
 		return dec, nil
 	}
 
-	dec, err := evaluatePreToolUse(ctx, resolvedRoot, effectiveCwd, gitRoots, cfg, event, input, opts, caseInsensitive, nonGitGlobal)
+	dec, err := evaluatePreToolUse(ctx, resolvedRoot, effectiveCwd, gitRoots, cfg, event, effectiveFormat, input, opts, caseInsensitive, nonGitGlobal)
 	if dec != nil {
 		dec.EffectiveFormat = effectiveFormat
 	}

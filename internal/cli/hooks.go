@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -480,6 +481,9 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 			selectedHarnesses, err := resolveOptionalHarnessesWithEnv(cmd.Flags(), harnessFlags)
 			if err != nil {
 				return a.emitError("hooks compact-reminder", err, common.asJSON)
+			}
+			if len(selectedHarnesses) == 0 && normFormat != "" && slices.Contains(config.ValidHarnesses, normFormat) {
+				selectedHarnesses = []string{normFormat}
 			}
 
 			effectiveRepo := repoFlag

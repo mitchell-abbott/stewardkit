@@ -102,17 +102,124 @@ func validateStampEffort(raw string) (string, error) {
 	)
 }
 
-func evaluateStampModelFloor(pass string, st PassStamp) (issues []string, warnings []string) {
+func effectiveStampProfile(cfg *config.Config) string {
+	if cfg != nil {
+		if p := strings.ToLower(strings.TrimSpace(cfg.Profile)); p != "" {
+			return p
+		}
+	}
+	return "standard"
+}
+
+func requiresSeverityTallyForPass(pass string, cfg *config.Config) bool {
+	if pass != PassSecurityAudit && pass != PassPerformanceAudit {
+		return false
+	}
+	return effectiveStampProfile(cfg) != "light"
+}
+
+func requiresModelFlags(cfg *config.Config) (require bool, hasTierMap bool, profile string) {
+	profile = effectiveStampProfile(cfg)
+	modelRouting := config.DefaultSpecialistsModelRouting
+	if cfg != nil {
+		if mr := strings.ToLower(strings.TrimSpace(cfg.Specialists.ModelRouting)); mr != "" {
+			modelRouting = mr
+		}
+		hasTierMap = len(cfg.Specialists.TierMap) > 0
+	}
+	if modelRouting == "inherit" {
+		return false, hasTierMap, profile
+	}
+	require = profile == "strict" || (profile == "standard" && hasTierMap)
+	return require, hasTierMap, profile
+}
+
+func requiresLoadedSkill(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if strings.ToLower(strings.TrimSpace(cfg.OrchestrationMode)) == "single-agent" {
+		return false
+	}
+	switch effectiveStampProfile(cfg) {
+	case "strict":
+		return cfg.Mode == config.ModeProject || cfg.RequireSpecialistSkills
+	case "standard":
+		return cfg.RequireSpecialistSkills
+	default:
+		return false
+	}
+}
+
+func isBundledStewardSkillRef(raw string) bool {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" {
+		return false
+	}
+	if strings.HasPrefix(norm, "steward-") {
+		return true
+	}
+	for _, seg := range strings.FieldsFunc(norm, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if strings.HasPrefix(seg, "steward-") {
+			return true
+		}
+	}
+	return false
+}
+
+func evaluateStampLoadedSkill(pass string, st PassStamp, cfg *config.Config) string {
+	if !requiresLoadedSkill(cfg) {
+		return ""
+	}
+	loaded := strings.TrimSpace(st.LoadedSkill)
+	if loaded == "" {
+		return fmt.Sprintf(
+			"pass %s requires a non-empty --loaded-skill specialist reference under profile=%s (orchestration_mode=%s)",
+			pass,
+			effectiveStampProfile(cfg),
+			cfg.OrchestrationMode,
+		)
+	}
+	if isBundledStewardSkillRef(loaded) {
+		return fmt.Sprintf(
+			"pass %s cannot cite bundled workflow skill %q as --loaded-skill; bind a matched specialist SKILL.md instead",
+			pass,
+			prescreens.RedactSecretsInText(loaded),
+		)
+	}
+	return ""
+}
+
+func evaluateStampModelFloor(pass string, st PassStamp, cfg *config.Config) (issues []string, warnings []string) {
 	minTier, minEffort := skills.DomainMinFloor(passFloorDomain(pass))
 	tier := strings.ToLower(strings.TrimSpace(st.ModelTier))
 	effort := strings.ToLower(strings.TrimSpace(st.Effort))
+	fallbackReason := strings.TrimSpace(st.FallbackReason)
+	requireFlags, hasTierMap, profile := requiresModelFlags(cfg)
 
 	var tierAdvisory, effortAdvisory string
 	switch {
 	case tier == "":
-		tierAdvisory = "omitted model_tier"
+		if requireFlags {
+			issues = append(issues, fmt.Sprintf(
+				"pass %s is missing required --model-tier (minimum floor: %s) under profile=%s",
+				pass,
+				minTier,
+				profile,
+			))
+		} else {
+			tierAdvisory = "omitted model_tier"
+		}
 	case tier == config.ModelTierFallback:
-		tierAdvisory = "model_tier=fallback"
+		if requireFlags && profile == "strict" && hasTierMap && minTier != config.ModelTierLightweight && fallbackReason == "" {
+			issues = append(issues, fmt.Sprintf(
+				"pass %s stamped model_tier=fallback without --fallback-reason while tier_map is configured (minimum floor: %s)",
+				pass,
+				minTier,
+			))
+		} else {
+			tierAdvisory = "model_tier=fallback"
+		}
 	case !config.IsValidModelTier(tier):
 		issues = append(issues, fmt.Sprintf(
 			"pass %s has invalid model_tier %q (expected one of %s, %s)",
@@ -136,7 +243,16 @@ func evaluateStampModelFloor(pass string, st PassStamp) (issues []string, warnin
 
 	switch {
 	case effort == "":
-		effortAdvisory = "omitted effort"
+		if requireFlags {
+			issues = append(issues, fmt.Sprintf(
+				"pass %s is missing required --effort (minimum floor: %s) under profile=%s",
+				pass,
+				minEffort,
+				profile,
+			))
+		} else {
+			effortAdvisory = "omitted effort"
+		}
 	case effort == config.EffortFallback:
 		effortAdvisory = "effort=fallback"
 	case !config.IsValidEffortLevel(effort):
@@ -172,15 +288,21 @@ func evaluateStampModelFloor(pass string, st PassStamp) (issues []string, warnin
 	return issues, warnings
 }
 
-func stampIsClean(s PassStamp) bool {
+func stampIsClean(s PassStamp, cfg *config.Config) bool {
 	if s.Findings != 0 {
+		return false
+	}
+	if requiresSeverityTallyForPass(s.Pass, cfg) && strings.TrimSpace(s.SeverityTally) == "" {
 		return false
 	}
 	badFmt, nonZero := hasNonZeroSeverityTally(s.SeverityTally)
 	if badFmt || nonZero {
 		return false
 	}
-	floorIssues, _ := evaluateStampModelFloor(s.Pass, s)
+	if evaluateStampLoadedSkill(s.Pass, s, cfg) != "" {
+		return false
+	}
+	floorIssues, _ := evaluateStampModelFloor(s.Pass, s, cfg)
 	return len(floorIssues) == 0
 }
 
@@ -375,6 +497,12 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 				prescreens.RedactSecretsInText(tally),
 			)
 		}
+	} else if requiresSeverityTallyForPass(pass, cfg) {
+		return nil, newReceiptError(
+			"pass %s requires a non-empty --severity-tally (e.g., 0/0/0/0) under profile=%s",
+			pass,
+			effectiveStampProfile(cfg),
+		)
 	}
 	modelTier, err := validateStampModelTier(opts.ModelTier)
 	if err != nil {
@@ -383,6 +511,37 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 	effort, err := validateStampEffort(opts.Effort)
 	if err != nil {
 		return nil, err
+	}
+	fallbackReason := strings.TrimSpace(opts.FallbackReason)
+	if requireFlags, hasTierMap, profile := requiresModelFlags(cfg); requireFlags {
+		minTier, minEffort := skills.DomainMinFloor(passFloorDomain(pass))
+		if modelTier == "" {
+			return nil, newReceiptError(
+				"pass %s requires --model-tier (minimum floor: %s) under profile=%s",
+				pass,
+				minTier,
+				profile,
+			)
+		}
+		if effort == "" {
+			return nil, newReceiptError(
+				"pass %s requires --effort (minimum floor: %s) under profile=%s",
+				pass,
+				minEffort,
+				profile,
+			)
+		}
+		if modelTier == config.ModelTierFallback && profile == "strict" && hasTierMap && minTier != config.ModelTierLightweight && fallbackReason == "" {
+			return nil, newReceiptError(
+				"pass %s stamped model_tier=fallback without --fallback-reason while tier_map is configured (minimum floor: %s)",
+				pass,
+				minTier,
+			)
+		}
+	}
+	loadedSkill := strings.TrimSpace(opts.LoadedSkill)
+	if skillErr := evaluateStampLoadedSkill(pass, PassStamp{Pass: pass, LoadedSkill: loadedSkill}, cfg); skillErr != "" {
+		return nil, newReceiptError("%s", skillErr)
 	}
 
 	loc, storeRepo, err := resolveStoreLocationForMode(repoRoot, cfg.Mode, resolveOpts)
@@ -434,9 +593,10 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 	newStamp := PassStamp{
 		Pass:           pass,
 		AgentID:        strings.TrimSpace(opts.AgentID),
-		LoadedSkill:    strings.TrimSpace(opts.LoadedSkill),
+		LoadedSkill:    loadedSkill,
 		ModelTier:      modelTier,
 		Effort:         effort,
+		FallbackReason: fallbackReason,
 		Findings:       opts.Findings,
 		SeverityTally:  tally,
 		PreCommit:      opts.PreCommit,
@@ -476,13 +636,13 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 	reqSet := make(map[string]bool, len(rec.RequiredReviewPasses))
 	for _, reqPass := range rec.RequiredReviewPasses {
 		reqSet[reqPass] = true
-		if st, ok := stampsByPass[reqPass]; ok && stampIsClean(st) {
+		if st, ok := stampsByPass[reqPass]; ok && stampIsClean(st, cfg) {
 			completed = append(completed, reqPass)
 		} else {
 			missing = append(missing, reqPass)
 		}
 	}
-	if !reqSet[pass] && stampIsClean(newStamp) {
+	if !reqSet[pass] && stampIsClean(newStamp, cfg) {
 		completed = append(completed, pass)
 	}
 
@@ -656,6 +816,10 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 			failedSet[reqPass] = true
 			issues = append(issues, fmt.Sprintf("required pass %s recorded %d finding(s); fix findings and re-stamp cleanly", reqPass, st.Findings))
 		}
+		if requiresSeverityTallyForPass(reqPass, cfg) && strings.TrimSpace(st.SeverityTally) == "" {
+			failedSet[reqPass] = true
+			issues = append(issues, fmt.Sprintf("required pass %s is missing required severity_tally (expected 0/0/0/0) under profile=%s", reqPass, effectiveStampProfile(cfg)))
+		}
 		badFmt, nonZero := hasNonZeroSeverityTally(st.SeverityTally)
 		if badFmt {
 			failedSet[reqPass] = true
@@ -664,7 +828,11 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 			failedSet[reqPass] = true
 			issues = append(issues, fmt.Sprintf("required pass %s has non-zero severity_tally %q (must be 0/0/0/0)", reqPass, prescreens.RedactSecretsInText(st.SeverityTally)))
 		}
-		floorIssues, floorWarnings := evaluateStampModelFloor(reqPass, st)
+		if skillIssue := evaluateStampLoadedSkill(reqPass, st, cfg); skillIssue != "" {
+			failedSet[reqPass] = true
+			issues = append(issues, skillIssue)
+		}
+		floorIssues, floorWarnings := evaluateStampModelFloor(reqPass, st, cfg)
 		if len(floorIssues) > 0 {
 			failedSet[reqPass] = true
 			issues = append(issues, floorIssues...)
@@ -685,7 +853,7 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 		if !ok {
 			continue
 		}
-		floorIssues, floorWarnings := evaluateStampModelFloor(passName, st)
+		floorIssues, floorWarnings := evaluateStampModelFloor(passName, st, cfg)
 		if len(floorIssues) > 0 {
 			failedSet[passName] = true
 			issues = append(issues, floorIssues...)
@@ -838,7 +1006,7 @@ func VerifyPreCommitFixVerify(ctx context.Context, repoRoot string, opts VerifyO
 		), nil
 	}
 
-	if !stampIsClean(latestStamp) {
+	if !stampIsClean(latestStamp, cfg) {
 		if latestStamp.Findings != 0 {
 			return false, fmt.Sprintf(
 				"pre-commit fix-verify stamp recorded %d finding(s); resolve before committing",
@@ -858,20 +1026,40 @@ func VerifyPreCommitFixVerify(ctx context.Context, repoRoot string, opts VerifyO
 				prescreens.RedactSecretsInText(latestStamp.SeverityTally),
 			), nil
 		}
-		floorIssues, _ := evaluateStampModelFloor(PassFixVerify, latestStamp)
+		if skillIssue := evaluateStampLoadedSkill(PassFixVerify, latestStamp, cfg); skillIssue != "" {
+			return false, skillIssue, nil
+		}
+		floorIssues, _ := evaluateStampModelFloor(PassFixVerify, latestStamp, cfg)
 		if len(floorIssues) > 0 {
 			return false, strings.Join(floorIssues, "; "), nil
 		}
 	}
 
-	_, floorWarnings := evaluateStampModelFloor(PassFixVerify, latestStamp)
+	_, floorWarnings := evaluateStampModelFloor(PassFixVerify, latestStamp, cfg)
 
-	if strings.ToLower(strings.TrimSpace(cfg.OrchestrationMode)) != "single-agent" &&
-		strings.TrimSpace(latestStamp.AgentID) == "" {
-		return false, fmt.Sprintf(
-			"Hard Ban #3 violation: pre-commit fix-verify pass requires a non-empty agent_id under orchestration_mode=%s",
-			cfg.OrchestrationMode,
-		), nil
+	if strings.ToLower(strings.TrimSpace(cfg.OrchestrationMode)) != "single-agent" {
+		fixAgent := strings.TrimSpace(latestStamp.AgentID)
+		if fixAgent == "" {
+			return false, fmt.Sprintf(
+				"Hard Ban #3 violation: pre-commit fix-verify pass requires a non-empty agent_id under orchestration_mode=%s",
+				cfg.OrchestrationMode,
+			), nil
+		}
+		if effectiveStampProfile(cfg) != "light" {
+			for _, st := range rec.Stamps {
+				if !slices.Contains(reviewerPasses, st.Pass) {
+					continue
+				}
+				if strings.TrimSpace(st.AgentID) == fixAgent {
+					return false, fmt.Sprintf(
+						"Hard Ban #3 violation: pre-commit fix-verify agent_id %q must differ from %s reviewer agent_id under orchestration_mode=%s",
+						prescreens.RedactSecretsInText(fixAgent),
+						st.Pass,
+						cfg.OrchestrationMode,
+					), nil
+				}
+			}
+		}
 	}
 
 	var liveStagedHash string

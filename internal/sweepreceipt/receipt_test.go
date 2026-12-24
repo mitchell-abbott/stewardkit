@@ -743,6 +743,8 @@ func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *test
 			Pass:          pass,
 			AgentID:       agent,
 			LoadedSkill:   "skill-" + pass,
+			ModelTier:     config.ModelTierFlagship,
+			Effort:        config.EffortHigh,
 			Findings:      findings,
 			SeverityTally: tally,
 			HomeDir:       home,
@@ -819,13 +821,16 @@ func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *test
 	runGit(t, repoPre, "commit", "-m", "precommit change")
 
 	preRes, err := StampPass(ctx, repoPre, StampOptions{
-		BaseRef:   "main",
-		Pass:      PassFixVerify,
-		AgentID:   "agent-fix-verify",
-		Findings:  0,
-		PreCommit: true,
-		HomeDir:   homePre,
-		Config:    cfgPre,
+		BaseRef:     "main",
+		Pass:        PassFixVerify,
+		AgentID:     "agent-fix-verify",
+		LoadedSkill: "skill-triage",
+		ModelTier:   config.ModelTierFlagship,
+		Effort:      config.EffortHigh,
+		Findings:    0,
+		PreCommit:   true,
+		HomeDir:     homePre,
+		Config:      cfgPre,
 	})
 	if err != nil {
 		t.Fatalf("StampPass(--pre-commit fix-verify): %v", err)
@@ -974,19 +979,19 @@ func TestSweepReceiptVerifyEnforcesHardBan3DistinctTriager(t *testing.T) {
 			}
 
 			if _, err := StampPass(ctx, repo, StampOptions{
-				BaseRef: "main", Pass: PassCodeReview, AgentID: tc.codeReviewAgent, Findings: 0, HomeDir: home, Config: cfg,
+				BaseRef: "main", Pass: PassCodeReview, AgentID: tc.codeReviewAgent, LoadedSkill: "skill-cr", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, Findings: 0, HomeDir: home, Config: cfg,
 			}); err != nil {
 				t.Fatalf("StampPass(code-review): %v", err)
 			}
 			// Put tc.refactorAgent on refactoring pass to prove Hard Ban #3 checks ALL reviewer passes!
 			if _, err := StampPass(ctx, repo, StampOptions{
-				BaseRef: "main", Pass: PassRefactoring, AgentID: tc.refactorAgent, Findings: 0, HomeDir: home, Config: cfg,
+				BaseRef: "main", Pass: PassRefactoring, AgentID: tc.refactorAgent, LoadedSkill: "skill-ref", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, Findings: 0, HomeDir: home, Config: cfg,
 			}); err != nil {
 				t.Fatalf("StampPass(refactoring): %v", err)
 			}
 			if slices.Contains(required, PassTriage) && !tc.skipTriageStamp {
 				if _, err := StampPass(ctx, repo, StampOptions{
-					BaseRef: "main", Pass: PassTriage, AgentID: tc.triageAgent, Findings: 0, HomeDir: home, Config: cfg,
+					BaseRef: "main", Pass: PassTriage, AgentID: tc.triageAgent, LoadedSkill: "skill-triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, Findings: 0, HomeDir: home, Config: cfg,
 				}); err != nil {
 					t.Fatalf("StampPass(triage): %v", err)
 				}
@@ -1025,7 +1030,7 @@ func TestSweepReceiptVerifyEnforcesHardBan3DistinctTriager(t *testing.T) {
 			t.Fatalf("RecordPendingReceipt: %v", err)
 		}
 		if _, err := StampPass(ctx, repo, StampOptions{
-			BaseRef: "main", Pass: PassCodeReview, AgentID: "agent-cr", Findings: 0, HomeDir: home, Config: cfg,
+			BaseRef: "main", Pass: PassCodeReview, AgentID: "agent-cr", LoadedSkill: "skill-cr", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, Findings: 0, HomeDir: home, Config: cfg,
 		}); err != nil {
 			t.Fatalf("StampPass(code-review): %v", err)
 		}
@@ -1481,7 +1486,7 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 		}
 
 		stCode, err := StampPass(ctx, gRepo, StampOptions{
-			BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-1", HomeDir: home,
+			BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-1", LoadedSkill: "skill-cr", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home,
 		})
 		if err != nil {
 			t.Fatalf("StampPass(code-review from root): %v", err)
@@ -1490,7 +1495,7 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 			t.Fatalf("StampPass(root) receipt path = %s, want %s", stCode.ReceiptPath, recPathFromSub)
 		}
 		stTri, err := StampPass(ctx, subDir, StampOptions{
-			BaseRef: "main", Pass: PassTriage, AgentID: "tri-1", HomeDir: home,
+			BaseRef: "main", Pass: PassTriage, AgentID: "tri-1", LoadedSkill: "skill-triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home,
 		})
 		if err != nil {
 			t.Fatalf("StampPass(triage from subDir): %v", err)
@@ -1499,7 +1504,7 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 			t.Fatalf("StampPass(subDir) receipt path = %s, want %s", stTri.ReceiptPath, recPathFromSub)
 		}
 		if _, err := StampPass(ctx, subDir, StampOptions{
-			BaseRef: "main", Pass: PassFixVerify, AgentID: "fix-1", PreCommit: true, HomeDir: home,
+			BaseRef: "main", Pass: PassFixVerify, AgentID: "fix-1", LoadedSkill: "skill-triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, PreCommit: true, HomeDir: home,
 		}); err != nil {
 			t.Fatalf("StampPass(fix-verify from subDir): %v", err)
 		}
@@ -1610,7 +1615,7 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 			t.Fatalf("Project Mode sub-project store escaped isolation: recDir=%s svcStore=%s monoStore=%s", filepath.Dir(svcRecPath), svcStoreDir, monoStoreDir)
 		}
 		for _, pass := range []string{PassCodeReview, PassTriage} {
-			if _, err := StampPass(ctx, svcA, StampOptions{BaseRef: "main", Pass: pass, HomeDir: home}); err != nil {
+			if _, err := StampPass(ctx, svcA, StampOptions{BaseRef: "main", Pass: pass, ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home}); err != nil {
 				t.Fatalf("StampPass(svcA, %s): %v", pass, err)
 			}
 		}
@@ -1671,7 +1676,7 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 			t.Fatalf("RecordPendingReceipt(always): %v", err)
 		}
 		for _, p := range []string{PassCodeReview, PassTriage} {
-			if _, err := StampPass(ctx, repoAlways, StampOptions{BaseRef: "main", Pass: p, HomeDir: homeAlways, Config: cfgAlways}); err != nil {
+			if _, err := StampPass(ctx, repoAlways, StampOptions{BaseRef: "main", Pass: p, ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: homeAlways, Config: cfgAlways}); err != nil {
 				t.Fatalf("StampPass(%s): %v", p, err)
 			}
 		}
@@ -1698,13 +1703,16 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 
 		// Stamp fix-verify --pre-commit against the staged diff.
 		stampRes, err := StampPass(ctx, repo, StampOptions{
-			BaseRef:   "main",
-			Pass:      PassFixVerify,
-			AgentID:   "triager-1",
-			Findings:  0,
-			PreCommit: true,
-			HomeDir:   home,
-			Config:    cfg,
+			BaseRef:     "main",
+			Pass:        PassFixVerify,
+			AgentID:     "triager-1",
+			LoadedSkill: "skill-triage",
+			ModelTier:   config.ModelTierFlagship,
+			Effort:      config.EffortHigh,
+			Findings:    0,
+			PreCommit:   true,
+			HomeDir:     home,
+			Config:      cfg,
 		})
 		if err != nil {
 			t.Fatalf("StampPass(pre-commit fix-verify): %v", err)
@@ -2407,13 +2415,13 @@ func TestSweepReceiptVerifierReleaseAndModelFloorEnforcement(t *testing.T) {
 	}
 
 	// Stamp code-review, security-audit (below floor -> must fail VerifyReceipt), verifier (fallback -> advisory),
-	// release-manager (omitted -> advisory), and triage (reusing verifier agent_id -> Hard Ban #3 violation).
+	// release-manager (fallback -> advisory when tier_map is unconfigured), and triage (reusing verifier agent_id -> Hard Ban #3 violation).
 	for _, st := range []StampOptions{
-		{BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-1", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg},
-		{BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-1", ModelTier: config.ModelTierLightweight, Effort: config.EffortLow, SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg},
-		{BaseRef: "main", Pass: PassVerifier, AgentID: "ver-1", ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, HomeDir: home, Config: cfg},
-		{BaseRef: "main", Pass: PassReleaseManager, AgentID: "rel-1", HomeDir: home, Config: cfg},
-		{BaseRef: "main", Pass: PassTriage, AgentID: "ver-1", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg},
+		{BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-1", LoadedSkill: "skill-cr", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg},
+		{BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-1", LoadedSkill: "skill-sec", ModelTier: config.ModelTierLightweight, Effort: config.EffortLow, SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg},
+		{BaseRef: "main", Pass: PassVerifier, AgentID: "ver-1", LoadedSkill: "skill-ver", ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, HomeDir: home, Config: cfg},
+		{BaseRef: "main", Pass: PassReleaseManager, AgentID: "rel-1", LoadedSkill: "skill-rel", ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, HomeDir: home, Config: cfg},
+		{BaseRef: "main", Pass: PassTriage, AgentID: "ver-1", LoadedSkill: "skill-triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg},
 	} {
 		if _, err := StampPass(ctx, repo, st); err != nil {
 			t.Fatalf("StampPass(%s): %v", st.Pass, err)
@@ -2435,17 +2443,17 @@ func TestSweepReceiptVerifierReleaseAndModelFloorEnforcement(t *testing.T) {
 	}
 	joinedWarnings := strings.Join(vFail.Warnings, "\n")
 	if !strings.Contains(joinedWarnings, "verifier") || !strings.Contains(joinedWarnings, "release-manager") {
-		t.Errorf("expected advisory warnings for fallback/omitted verifier & release-manager, got %v", vFail.Warnings)
+		t.Errorf("expected advisory warnings for fallback verifier & release-manager, got %v", vFail.Warnings)
 	}
 
-	// Fix security-audit floor and give triage a distinct agent_id -> VerifyReceipt passes with advisory warnings for fallback/omitted passes.
+	// Fix security-audit floor and give triage a distinct agent_id -> VerifyReceipt passes with advisory warnings for fallback passes.
 	if _, err := StampPass(ctx, repo, StampOptions{
-		BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-1", ModelTier: config.ModelTierFrontier, Effort: config.EffortHigh, SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg,
+		BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-1", LoadedSkill: "skill-sec", ModelTier: config.ModelTierFrontier, Effort: config.EffortHigh, SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg,
 	}); err != nil {
 		t.Fatalf("StampPass(sec-fixed): %v", err)
 	}
 	if _, err := StampPass(ctx, repo, StampOptions{
-		BaseRef: "main", Pass: PassTriage, AgentID: "tri-distinct", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
+		BaseRef: "main", Pass: PassTriage, AgentID: "tri-distinct", LoadedSkill: "skill-triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
 	}); err != nil {
 		t.Fatalf("StampPass(triage-distinct): %v", err)
 	}
@@ -2456,7 +2464,7 @@ func TestSweepReceiptVerifierReleaseAndModelFloorEnforcement(t *testing.T) {
 
 	// Hard Ban #3 also rejects triage reusing release-manager's agent_id.
 	if _, err := StampPass(ctx, repo, StampOptions{
-		BaseRef: "main", Pass: PassTriage, AgentID: "rel-1", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
+		BaseRef: "main", Pass: PassTriage, AgentID: "rel-1", LoadedSkill: "skill-triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
 	}); err != nil {
 		t.Fatalf("StampPass(triage-rel-collide): %v", err)
 	}
@@ -2466,12 +2474,12 @@ func TestSweepReceiptVerifierReleaseAndModelFloorEnforcement(t *testing.T) {
 	}
 
 	// VerifyPreCommitFixVerify enforces triage floor (standard / high) on fix-verify, fails closed below floor,
-	// allows fallback/omitted with advisory, and passes cleanly at flagship/high.
+	// allows fallback when tier_map is unconfigured with advisory, and passes cleanly at flagship/high.
 	writeTestFile(t, filepath.Join(repo, "cmd", "app", "main.go"), "package main\nfunc main() { println(1) }\n")
 	runGit(t, repo, "add", "cmd/app/main.go")
 
 	if _, err := StampPass(ctx, repo, StampOptions{
-		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", ModelTier: config.ModelTierLightweight, Effort: config.EffortLow, HomeDir: home, Config: cfg,
+		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", LoadedSkill: "skill-triage", ModelTier: config.ModelTierLightweight, Effort: config.EffortLow, HomeDir: home, Config: cfg,
 	}); err != nil {
 		t.Fatalf("StampPass(fix-verify below floor): %v", err)
 	}
@@ -2480,7 +2488,7 @@ func TestSweepReceiptVerifierReleaseAndModelFloorEnforcement(t *testing.T) {
 	}
 
 	if _, err := StampPass(ctx, repo, StampOptions{
-		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, HomeDir: home, Config: cfg,
+		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", LoadedSkill: "skill-triage", ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, HomeDir: home, Config: cfg,
 	}); err != nil {
 		t.Fatalf("StampPass(fix-verify fallback): %v", err)
 	}
@@ -2489,11 +2497,246 @@ func TestSweepReceiptVerifierReleaseAndModelFloorEnforcement(t *testing.T) {
 	}
 
 	if _, err := StampPass(ctx, repo, StampOptions{
-		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
+		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", LoadedSkill: "skill-triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
 	}); err != nil {
 		t.Fatalf("StampPass(fix-verify clean): %v", err)
 	}
 	if ok, detail, err := VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg}); err != nil || !ok || strings.Contains(detail, "advisory") {
 		t.Fatalf("VerifyPreCommitFixVerify(clean) = (%v, %q, %v), want true without advisory", ok, detail, err)
 	}
+}
+
+func TestAllowActionModelInheritAndFallbackReasonRedaction(t *testing.T) {
+	ctx := context.Background()
+	repo, home, cfg := initTestRepo(t, "strict", "subagents")
+
+	if !slices.Contains(ValidAllowActions, AllowActionModelInherit) {
+		t.Fatalf("ValidAllowActions missing %q: %v", AllowActionModelInherit, ValidAllowActions)
+	}
+	grantRes, err := GrantAllowOnce(ctx, repo, AllowOnceOptions{
+		Action:  AllowActionModelInherit,
+		Reason:  "owner approved temporary single-model run",
+		HomeDir: home,
+		Config:  cfg,
+	})
+	if err != nil || !grantRes.Granted || grantRes.Token == nil || grantRes.Token.Action != AllowActionModelInherit {
+		t.Fatalf("GrantAllowOnce(model-inherit) = (%+v, %v), want Granted=true", grantRes, err)
+	}
+	// Non-matching action does NOT consume model-inherit token.
+	otherRes, err := ConsumeAllowOnce(ctx, repo, AllowActionLeadEdit, AllowOnceOptions{HomeDir: home, Config: cfg})
+	if err != nil || otherRes.Consumed {
+		t.Fatalf("ConsumeAllowOnce(lead-edit) = (%+v, %v), want Consumed=false", otherRes, err)
+	}
+	// Matching action consumes model-inherit token once.
+	consRes, err := ConsumeAllowOnce(ctx, repo, AllowActionModelInherit, AllowOnceOptions{HomeDir: home, Config: cfg})
+	if err != nil || !consRes.Consumed {
+		t.Fatalf("ConsumeAllowOnce(model-inherit) = (%+v, %v), want Consumed=true", consRes, err)
+	}
+
+	// FallbackReason redacts secret-like strings on RedactedCopy and MarshalJSON.
+	secretToken := "ghp_" + "1234567890abcdef1234567890abcdef1234"
+	st := PassStamp{
+		Pass:           PassCodeReview,
+		FallbackReason: "quota exhausted for token " + secretToken,
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatalf("json.Marshal(PassStamp): %v", err)
+	}
+	if strings.Contains(string(raw), "ghp_"+"1234567890abcdef") {
+		t.Errorf("PassStamp.MarshalJSON leaked secret in fallback_reason: %s", string(raw))
+	}
+}
+
+func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) {
+	ctx := context.Background()
+
+	configuredTierMap := map[string]config.HarnessTierMap{
+		"antigravity": {
+			Standard: []string{"Model-Standard"},
+			Flagship: []string{"Model-Flagship"},
+		},
+	}
+
+	// 1. light profile: omitted model_tier/effort/loaded_skill/severity_tally & fallback are advisory only,
+	// while explicit below-floor concrete tier still fails closed in VerifyReceipt.
+	t.Run("light_profile_advisory_except_explicit_below_floor", func(t *testing.T) {
+		repo, home, cfg := initTestRepo(t, "light", "auto")
+		cfg.Specialists.TierMap = configuredTierMap
+		writeTestFile(t, filepath.Join(repo, "src", "app.go"), "package app\nfunc L() int { return 1 }\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "light change")
+		head := runGit(t, repo, "rev-parse", "HEAD")
+		treeHash, _, err := ComputeNonExemptTreeHash(ctx, repo, "main", head, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RecordPendingReceipt(repo, "main", head, treeHash, false, []string{PassCodeReview, PassSecurityAudit}, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
+			t.Fatal(err)
+		}
+		// Omitted flags and fallback without reason are permitted in light.
+		if _, err := StampPass(ctx, repo, StampOptions{BaseRef: "main", Pass: PassCodeReview, HomeDir: home, Config: cfg}); err != nil {
+			t.Fatalf("light StampPass(code-review omitted): %v", err)
+		}
+		if _, err := StampPass(ctx, repo, StampOptions{BaseRef: "main", Pass: PassSecurityAudit, ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, HomeDir: home, Config: cfg}); err != nil {
+			t.Fatalf("light StampPass(security-audit fallback+omitted tally): %v", err)
+		}
+		ver, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil || !ver.OK {
+			t.Fatalf("light VerifyReceipt = (%+v, %v), want OK=true", ver, err)
+		}
+		// Explicit below-floor tier still fails closed in light.
+		if _, err := StampPass(ctx, repo, StampOptions{BaseRef: "main", Pass: PassSecurityAudit, ModelTier: config.ModelTierLightweight, Effort: config.EffortLow, HomeDir: home, Config: cfg}); err != nil {
+			t.Fatalf("light StampPass(below floor): %v", err)
+		}
+		verFail, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil || verFail.OK {
+			t.Fatalf("light VerifyReceipt(explicit below floor) = (%+v, %v), want OK=false", verFail, err)
+		}
+	})
+
+	// 2. standard profile: severity_tally required on security/perf; model_tier/effort required ONLY when tier_map is configured;
+	// loaded_skill required ONLY when require_specialist_skills=true and delegating.
+	t.Run("standard_profile_tier_map_and_loaded_skill_scaling", func(t *testing.T) {
+		repo, home, cfg := initTestRepo(t, "standard", "auto")
+		writeTestFile(t, filepath.Join(repo, "src", "app.go"), "package app\nfunc S() int { return 1 }\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "standard change")
+		head := runGit(t, repo, "rev-parse", "HEAD")
+		treeHash, _, err := ComputeNonExemptTreeHash(ctx, repo, "main", head, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RecordPendingReceipt(repo, "main", head, treeHash, false, []string{PassCodeReview, PassSecurityAudit, PassPerformanceAudit, PassTriage}, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
+			t.Fatal(err)
+		}
+		// Missing severity_tally on security-audit / performance-audit fails closed in StampPass.
+		if _, err := StampPass(ctx, repo, StampOptions{BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-1", HomeDir: home, Config: cfg}); err == nil {
+			t.Error("standard StampPass(security-audit without severity_tally) expected error")
+		}
+		if _, err := StampPass(ctx, repo, StampOptions{BaseRef: "main", Pass: PassPerformanceAudit, AgentID: "perf-1", HomeDir: home, Config: cfg}); err == nil {
+			t.Error("standard StampPass(performance-audit without severity_tally) expected error")
+		}
+		// Without tier_map, omitted model_tier/effort and loaded_skill (require_specialist_skills=false) succeed.
+		for _, st := range []StampOptions{
+			{BaseRef: "main", Pass: PassCodeReview, AgentID: "cr-1", HomeDir: home, Config: cfg},
+			{BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-1", SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg},
+			{BaseRef: "main", Pass: PassPerformanceAudit, AgentID: "perf-1", SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg},
+			{BaseRef: "main", Pass: PassTriage, AgentID: "tri-1", HomeDir: home, Config: cfg},
+		} {
+			if _, err := StampPass(ctx, repo, st); err != nil {
+				t.Fatalf("standard(no tier_map) StampPass(%s): %v", st.Pass, err)
+			}
+		}
+		if ver, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg}); err != nil || !ver.OK {
+			t.Fatalf("standard(no tier_map) VerifyReceipt = (%+v, %v), want OK=true", ver, err)
+		}
+
+		// With tier_map configured, omitted model_tier/effort fails closed while fallback stays advisory in standard.
+		cfgTM := *cfg
+		cfgTM.Specialists.TierMap = configuredTierMap
+		if _, err := StampPass(ctx, repo, StampOptions{BaseRef: "main", Pass: PassCodeReview, AgentID: "cr-1", HomeDir: home, Config: &cfgTM}); err == nil {
+			t.Error("standard(with tier_map) expected error when model_tier/effort omitted")
+		}
+		if _, err := StampPass(ctx, repo, StampOptions{BaseRef: "main", Pass: PassCodeReview, AgentID: "cr-1", ModelTier: config.ModelTierFallback, Effort: config.EffortMedium, HomeDir: home, Config: &cfgTM}); err != nil {
+			t.Fatalf("standard(with tier_map) fallback without fallback_reason should be advisory, got err: %v", err)
+		}
+		for _, st := range []StampOptions{
+			{BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-1", SeverityTally: "0/0/0/0", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: &cfgTM},
+			{BaseRef: "main", Pass: PassPerformanceAudit, AgentID: "perf-1", SeverityTally: "0/0/0/0", ModelTier: config.ModelTierFlagship, Effort: config.EffortMedium, HomeDir: home, Config: &cfgTM},
+			{BaseRef: "main", Pass: PassTriage, AgentID: "tri-1", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: &cfgTM},
+		} {
+			if _, err := StampPass(ctx, repo, st); err != nil {
+				t.Fatalf("standard(with tier_map) StampPass(%s): %v", st.Pass, err)
+			}
+		}
+		if ver, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: &cfgTM}); err != nil || !ver.OK || len(ver.Warnings) == 0 {
+			t.Fatalf("standard(with tier_map) fallback VerifyReceipt = (%+v, %v), want OK=true with advisory warning", ver, err)
+		}
+
+		// With require_specialist_skills=true, empty or bundled steward-* loaded_skill fails closed.
+		cfgReq := *cfg
+		cfgReq.RequireSpecialistSkills = true
+		if _, err := StampPass(ctx, repo, StampOptions{BaseRef: "main", Pass: PassCodeReview, AgentID: "cr-1", HomeDir: home, Config: &cfgReq}); err == nil {
+			t.Error("standard(require_specialist_skills=true) expected error for empty loaded_skill")
+		}
+		if _, err := StampPass(ctx, repo, StampOptions{BaseRef: "main", Pass: PassCodeReview, AgentID: "cr-1", LoadedSkill: "steward-sweep", HomeDir: home, Config: &cfgReq}); err == nil {
+			t.Error("standard(require_specialist_skills=true) expected error for bundled steward-sweep loaded_skill")
+		}
+		if _, err := StampPass(ctx, repo, StampOptions{BaseRef: "main", Pass: PassCodeReview, AgentID: "cr-1", LoadedSkill: "stewardkit-tailored-code-review", HomeDir: home, Config: &cfgReq}); err != nil {
+			t.Fatalf("standard(require_specialist_skills=true) tailored loaded_skill should pass: %v", err)
+		}
+	})
+
+	// 3. strict profile: model_tier/effort required even without tier_map; fallback requires fallback_reason when tier_map set;
+	// bundled steward-* loaded_skill rejected; VerifyPreCommitFixVerify enforces Hard Ban #3 distinct triager across reviewerPasses.
+	t.Run("strict_profile_and_fix_verify_hard_ban_3_distinct_triager", func(t *testing.T) {
+		repo, home, cfg := initTestRepo(t, "strict", "subagents")
+		cfg.Specialists.TierMap = configuredTierMap
+		writeTestFile(t, filepath.Join(repo, "src", "app.go"), "package app\nfunc X() int { return 1 }\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "strict change")
+		head := runGit(t, repo, "rev-parse", "HEAD")
+		treeHash, _, err := ComputeNonExemptTreeHash(ctx, repo, "main", head, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RecordPendingReceipt(repo, "main", head, treeHash, false, []string{PassCodeReview, PassSecurityAudit, PassTriage}, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reject bundled steward-* loaded_skill in strict.
+		if _, err := StampPass(ctx, repo, StampOptions{
+			BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-cr", LoadedSkill: "skills/steward-sweep/SKILL.md",
+			ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
+		}); err == nil {
+			t.Error("strict StampPass expected rejection of bundled skills/steward-sweep/SKILL.md")
+		}
+		// Reject fallback without fallback_reason when tier_map is configured.
+		if _, err := StampPass(ctx, repo, StampOptions{
+			BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-cr", LoadedSkill: "stewardkit-tailored-code-review",
+			ModelTier: config.ModelTierFallback, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
+		}); err == nil {
+			t.Error("strict(with tier_map) expected rejection of model_tier=fallback without fallback_reason")
+		}
+		// Stamp two reviewer passes: code-review (rev-cr) and security-audit (rev-sec).
+		if _, err := StampPass(ctx, repo, StampOptions{
+			BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-cr", LoadedSkill: "stewardkit-tailored-code-review",
+			ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
+		}); err != nil {
+			t.Fatalf("StampPass(code-review): %v", err)
+		}
+		if _, err := StampPass(ctx, repo, StampOptions{
+			BaseRef: "main", Pass: PassSecurityAudit, AgentID: "rev-sec", LoadedSkill: "stewardkit-tailored-security-audit",
+			ModelTier: config.ModelTierFrontier, Effort: config.EffortHigh, SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg,
+		}); err != nil {
+			t.Fatalf("StampPass(security-audit): %v", err)
+		}
+
+		// Stage a fix and stamp pre-commit fix-verify with rev-sec (collides with security-audit reviewer) -> FAIL closed!
+		writeTestFile(t, filepath.Join(repo, "src", "app.go"), "package app\nfunc X() int { return 2 }\n")
+		runGit(t, repo, "add", "src/app.go")
+		if _, err := StampPass(ctx, repo, StampOptions{
+			BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "rev-sec", LoadedSkill: "stewardkit-tailored-triage",
+			ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
+		}); err != nil {
+			t.Fatalf("StampPass(fix-verify colliding): %v", err)
+		}
+		ok, detail, err := VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil || ok || !strings.Contains(detail, "Hard Ban #3") || !strings.Contains(detail, PassSecurityAudit) {
+			t.Fatalf("VerifyPreCommitFixVerify(colliding with security-audit) = (%v, %q, %v), want false + Hard Ban #3 security-audit", ok, detail, err)
+		}
+
+		// Re-stamp with distinct triager agent_id -> PASS!
+		if _, err := StampPass(ctx, repo, StampOptions{
+			BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-distinct", LoadedSkill: "stewardkit-tailored-triage",
+			ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
+		}); err != nil {
+			t.Fatalf("StampPass(fix-verify distinct): %v", err)
+		}
+		ok, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil || !ok {
+			t.Fatalf("VerifyPreCommitFixVerify(distinct) = (%v, %q, %v), want true", ok, detail, err)
+		}
+	})
 }

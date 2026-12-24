@@ -248,6 +248,7 @@ Choose a preset with `stewardkit init --profile <light|standard|strict>` (defaul
 | `bar.release_audit_mode` | `"off"` | `"auto"` | `"auto"` |
 | `hygiene.max_followups_before_checkin` | `0` | `2` | `2` |
 | `hygiene.allow_overnight_loops` | `false` | `false` | `false` |
+| `hygiene.allow_agent_allow_once` | `true` | `false` | `false` |
 | `simplify.auto_sweep` | `false` | `true` | `true` |
 | `simplify.dedup_prescreen` | `false` | `true` | `true` |
 | **Relative usage & latency** | Lowest (single-pass) | Moderate (frozen sweep) | Highest (subagents + strict parity) |
@@ -271,8 +272,8 @@ StewardKit's `standard` and `strict` profiles intentionally spend **more tokens 
 | File | Scope | Committed? | Purpose |
 | --- | --- | --- | --- |
 | **`.stewardkit.toml`** | Team / CI | **Yes** | Shared policy (`profile`, harnesses, `git`, `bar`, `hygiene`, `docs`, `tests`, `specialists`, `simplify`). |
-| **`.stewardkit.local.toml`** | Per-repo personal | **No** (gitignored) | 11 personal/machine overrides only (`orchestration_mode`, `recommended_specialist_catalog`, `git.push_policy`, `docs.{timezone,clock_format}`, `hygiene.{min_free_disk_gb,disk_check_path,allow_overnight_loops}`, `specialists.{model_routing,coordinator_model_routing,tier_map}`). |
-| **`~/.config/stewardkit/config.toml`** | Per-machine user | **No** (user home) | Personal Project Mode fallbacks (same 11 keys, incl. multi-vendor `tier_map` via `stewardkit user-config set-tier`) + full Global Mode defaults (39 user-level keys) & `[stewardkit.projectless]`. |
+| **`.stewardkit.local.toml`** | Per-repo personal | **No** (gitignored) | 12 personal/machine overrides only (`orchestration_mode`, `recommended_specialist_catalog`, `git.push_policy`, `docs.{timezone,clock_format}`, `hygiene.{min_free_disk_gb,disk_check_path,allow_overnight_loops,allow_agent_allow_once}`, `specialists.{model_routing,coordinator_model_routing,tier_map}`). |
+| **`~/.config/stewardkit/config.toml`** | Per-machine user | **No** (user home) | Personal Project Mode fallbacks (same 12 keys, incl. multi-vendor `tier_map` via `stewardkit user-config set-tier` & `hygiene.allow_agent_allow_once`) + full Global Mode defaults (40 user-level keys) & `[stewardkit.projectless]`. |
 
 **4-Layer Precedence:** `1. Profile defaults` → `2. User config` → `3. Shared .stewardkit.toml` → `4. Local .stewardkit.local.toml` *(inspect effective values and provenance anytime with `stewardkit config [--json]`)*.
 
@@ -294,7 +295,7 @@ nits_dir = "docs/nits"   # Set "" to disable categorized nits
 ```
 
 ```toml
-# .stewardkit.local.toml (gitignored personal override — 11 allowlisted keys only)
+# .stewardkit.local.toml (gitignored personal override — 12 allowlisted keys only)
 [stewardkit]
 orchestration_mode = "single-agent"
 
@@ -325,7 +326,7 @@ exclude_paths = ["~/scratch"]     # Silence Global Mode in throwaway folders
 
 > **Tip — Disk Guard Threshold (`hygiene.min_free_disk_gb`):** The committed shared default stays at **`5.0 GB`** so hosted CI runners (such as GitHub Actions, which often have only ~14–25 GB free) never fail `stewardkit doctor`. Because `stewardkit init` writes `min_free_disk_gb = 5.0` explicitly into `.stewardkit.toml` (Layer 3), set a higher personal floor (e.g., `20–50 GB`) per-repo in gitignored `.stewardkit.local.toml` (`min_free_disk_gb = 50.0`, Layer 4)—**or** omit `min_free_disk_gb` from `.stewardkit.toml` so CI falls back to `5.0 GB` while your workstation inherits `stewardkit user-config init --min-free-disk-gb 50` (Layer 2, which also applies automatically in Global Mode).
 
-> **See [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md)** for all 61 shared keys (62 `ConfigDict` JSON fields including personal/local-only `specialists.tier_map`; 64 total schema keys including `projectless.*`), all 39 user-level keys, all 11 local allowlisted keys, validation rules, opt-in/opt-out gates (`git.push_policy`, `specialists.*`, `simplify.*`, `real_cases_only`, `security_audit*`, `performance_audit*`, `verifier_audit_*`, `release_audit_*`, `blocked_new_globs`, `ratchet_no_growth_globs`, `nits_dir`, directory docs), all 37 canonical blueprints & 7 `/swarm` presets, the 19-harness lifecycle hook matrix, and the complete CLI & `doctor` reference.
+> **See [`docs/configuration.md`](https://github.com/mitchell-abbott/stewardkit/blob/main/docs/configuration.md)** for all 61 shared keys (63 `ConfigDict` JSON fields including personal/local-only `specialists.tier_map` and `hygiene.allow_agent_allow_once`; 65 total schema keys including `projectless.*`), all 40 user-level keys, all 12 local allowlisted keys, validation rules, opt-in/opt-out gates (`git.push_policy`, `hygiene.allow_agent_allow_once`, `specialists.*`, `simplify.*`, `real_cases_only`, `security_audit*`, `performance_audit*`, `verifier_audit_*`, `release_audit_*`, `blocked_new_globs`, `ratchet_no_growth_globs`, `nits_dir`, directory docs), all 37 canonical blueprints & 7 `/swarm` presets, the 19-harness lifecycle hook matrix, and the complete CLI & `doctor` reference.
 
 ## Three Operating Modes
 

@@ -792,11 +792,13 @@ func parseUserGitAndHygiene(gitRaw, hygieneRaw map[string]any) (map[string]any, 
 		parseOptionalField(hygieneRaw, "disk_check_path", "hygiene.disk_check_path", parseStringStrict, &hygChecked.DiskCheckPath),
 		parseOptionalFieldWithErr(hygieneRaw, "max_followups_before_checkin", "hygiene.max_followups_before_checkin", parseIntStrict, "hygiene.max_followups_before_checkin must be an integer >= 0", &hygChecked.MaxFollowupsBeforeCheckin),
 		parseOptionalField(hygieneRaw, "allow_overnight_loops", "hygiene.allow_overnight_loops", parseBoolStrict, &hygChecked.AllowOvernightLoops),
+		parseOptionalField(hygieneRaw, "allow_agent_allow_once", "hygiene.allow_agent_allow_once", parseBoolStrict, &hygChecked.AllowAgentAllowOnce),
 	), hygChecked.Validate,
 		validatedField{"min_free_disk_gb", &hygChecked.MinFreeDiskGB},
 		validatedField{"disk_check_path", &hygChecked.DiskCheckPath},
 		validatedField{"max_followups_before_checkin", &hygChecked.MaxFollowupsBeforeCheckin},
 		validatedField{"allow_overnight_loops", &hygChecked.AllowOvernightLoops},
+		validatedField{"allow_agent_allow_once", &hygChecked.AllowAgentAllowOnce},
 	)
 	if err != nil {
 		return nil, nil, err
@@ -1096,7 +1098,7 @@ func loadLocalOverrideTables(localFile string) (
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, err
 	}
-	hygieneOv, err = extractLocalTableOverrides(wk, "hygiene", localLockedHygieneKeys, hygieneKeys, localFile)
+	hygieneOv, err = extractLocalTableOverrides(wk, "hygiene", localLockedHygieneKeys, localHygieneAllKeys, localFile)
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, err
 	}
@@ -1128,7 +1130,7 @@ func loadLocalOverrideTables(localFile string) (
 			applied = append(applied, "docs."+key)
 		}
 	}
-	for _, key := range []string{"min_free_disk_gb", "disk_check_path", "allow_overnight_loops"} {
+	for _, key := range []string{"min_free_disk_gb", "disk_check_path", "allow_overnight_loops", "allow_agent_allow_once"} {
 		if _, ok := hygieneOv[key]; ok {
 			applied = append(applied, "hygiene."+key)
 		}
@@ -1192,6 +1194,9 @@ func applyLocalOverrides(baseCfg *Config, localFile string) (*Config, error) {
 		return nil, err
 	}
 	if err := parseOptionalField(hygOv, "allow_overnight_loops", "hygiene.allow_overnight_loops", parseBoolStrict, &merged.Hygiene.AllowOvernightLoops); err != nil {
+		return nil, err
+	}
+	if err := parseOptionalField(hygOv, "allow_agent_allow_once", "hygiene.allow_agent_allow_once", parseBoolStrict, &merged.Hygiene.AllowAgentAllowOnce); err != nil {
 		return nil, err
 	}
 	if err := parseOptionalStrictEnumField(specOv, "model_routing", "specialists.model_routing", ValidModelRoutingModes, &merged.Specialists.ModelRouting); err != nil {
@@ -1320,6 +1325,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	hygCfg := DefaultHygieneConfig()
 	hygCfg.MaxFollowupsBeforeCheckin = pdef.HygieneMaxFollowupsCheckin
 	hygCfg.AllowOvernightLoops = pdef.HygieneAllowOvernightLoops
+	hygCfg.AllowAgentAllowOnce = pdef.HygieneAllowAgentAllowOnce
 	if v, ok := uHyg["min_free_disk_gb"].(float64); ok {
 		hygCfg.MinFreeDiskGB = v
 	}
@@ -1331,6 +1337,9 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	}
 	if v, ok := uHyg["allow_overnight_loops"].(bool); ok {
 		hygCfg.AllowOvernightLoops = v
+	}
+	if v, ok := uHyg["allow_agent_allow_once"].(bool); ok {
+		hygCfg.AllowAgentAllowOnce = v
 	}
 
 	docsCfg := DefaultDocsConfig()
@@ -1433,7 +1442,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 			userOverrides = append(userOverrides, "git."+key)
 		}
 	}
-	for _, key := range []string{"min_free_disk_gb", "disk_check_path", "max_followups_before_checkin", "allow_overnight_loops"} {
+	for _, key := range []string{"min_free_disk_gb", "disk_check_path", "max_followups_before_checkin", "allow_overnight_loops", "allow_agent_allow_once"} {
 		if _, ok := uHyg[key]; ok {
 			userOverrides = append(userOverrides, "hygiene."+key)
 		}
@@ -1545,6 +1554,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		"hygiene.disk_check_path":               srcIf(uHyg, "disk_check_path", "user", "default"),
 		"hygiene.max_followups_before_checkin":  srcIf(uHyg, "max_followups_before_checkin", "user", "profile"),
 		"hygiene.allow_overnight_loops":         srcIf(uHyg, "allow_overnight_loops", "user", "profile"),
+		"hygiene.allow_agent_allow_once":        srcIf(uHyg, "allow_agent_allow_once", "user", "profile"),
 		"bar.real_cases_only":                   "profile",
 		"bar.no_test_figures_in_docs":           "profile",
 		"bar.require_tests_doc_parity":          "profile",
@@ -1676,7 +1686,7 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 			return nil, wrapConfigError(err, "unable to read %s: %v", cfgFile, err)
 		}
 	}
-	// Layer 2 (Project Mode): optional user-level fallbacks for ONLY the 11 personal/machine keys.
+	// Layer 2 (Project Mode): optional user-level fallbacks for ONLY the 12 personal/machine keys.
 	var userData *UserConfig
 	if !opts.DisableUser {
 		userData, err = LoadUserConfig(opts.resolveOpts())
@@ -1753,6 +1763,8 @@ type projectLayeredValues struct {
 	srcDiskPath             string
 	overnight               bool
 	srcOvernight            string
+	allowAgentAllowOnce     bool
+	srcAllowAgentAllowOnce  string
 	modelRouting            string
 	srcModelRouting         string
 	coordinatorModelRouting string
@@ -1810,12 +1822,22 @@ func extractProjectRawTables(
 		}
 	}
 
-	// Fail closed unconditionally if personal/local-only tier_map is placed in shared .stewardkit.toml.
+	// Fail closed unconditionally if personal/local-only tier_map or allow_agent_allow_once is placed in shared .stewardkit.toml.
 	if rawSpec, hasSpec := wk["specialists"]; hasSpec {
 		if specTbl, ok := rawSpec.(map[string]any); ok {
 			if _, hasTierMap := specTbl["tier_map"]; hasTierMap {
 				return projectRawTables{}, "", newConfigError(
 					"specialists.tier_map in %s is personal/local-only and cannot be set in shared %s (configure it in ~/.config/stewardkit/config.toml or gitignored %s)",
+					cfgFile, ConfigFilename, LocalConfigFilename,
+				)
+			}
+		}
+	}
+	if rawHyg, hasHyg := wk["hygiene"]; hasHyg {
+		if hygTbl, ok := rawHyg.(map[string]any); ok {
+			if _, hasAllowOnce := hygTbl["allow_agent_allow_once"]; hasAllowOnce {
+				return projectRawTables{}, "", newConfigError(
+					"hygiene.allow_agent_allow_once in %s is personal/local-only and cannot be set in shared %s (configure it in ~/.config/stewardkit/config.toml or gitignored %s)",
 					cfgFile, ConfigFilename, LocalConfigFilename,
 				)
 			}
@@ -1871,6 +1893,13 @@ func resolveProjectLayeredFields(
 	if err != nil {
 		return projectLayeredValues{}, err
 	}
+	vals.allowAgentAllowOnce = pdef.HygieneAllowAgentAllowOnce
+	vals.srcAllowAgentAllowOnce = "profile"
+	if uVal, ok := uHyg["allow_agent_allow_once"].(bool); ok {
+		vals.allowAgentAllowOnce = uVal
+		vals.srcAllowAgentAllowOnce = "user"
+		vals.overrides = append(vals.overrides, "hygiene.allow_agent_allow_once")
+	}
 	vals.srcTierMap = "default"
 	if uTM, ok := uSpec["tier_map"].(map[string]HarnessTierMap); ok && len(uTM) > 0 {
 		vals.tierMap = CloneTierMap(uTM)
@@ -1893,6 +1922,7 @@ func parseProjectGitAndHygiene(
 		DiskCheckPath:             layered.diskPath,
 		MaxFollowupsBeforeCheckin: pdef.HygieneMaxFollowupsCheckin,
 		AllowOvernightLoops:       layered.overnight,
+		AllowAgentAllowOnce:       layered.allowAgentAllowOnce,
 	}
 	if err := firstError(
 		parseOptionalStringFieldWithErr(gitRaw, "default_branch", "git.default_branch", "git.default_branch must be a non-empty string", &gitCfg.DefaultBranch),
@@ -2069,6 +2099,7 @@ func buildProjectConfigSources(
 		"hygiene.disk_check_path":               layered.srcDiskPath,
 		"hygiene.max_followups_before_checkin":  srcIf(tables.hygiene, "max_followups_before_checkin", "shared", "profile"),
 		"hygiene.allow_overnight_loops":         layered.srcOvernight,
+		"hygiene.allow_agent_allow_once":        layered.srcAllowAgentAllowOnce,
 		"bar.real_cases_only":                   srcIf(tables.bar, "real_cases_only", "shared", "profile"),
 		"bar.no_test_figures_in_docs":           srcIf(tables.bar, "no_test_figures_in_docs", "shared", "profile"),
 		"bar.require_tests_doc_parity":          srcIf(tables.bar, "require_tests_doc_parity", "shared", "profile"),

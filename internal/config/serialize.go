@@ -287,6 +287,7 @@ type UserConfigInitOptions struct {
 	DiskCheckPath                      string
 	MaxFollowupsBeforeCheckin          *int
 	AllowOvernightLoops                *bool
+	AllowAgentAllowOnce                *bool
 	SecurityAudit                      *bool
 	SecurityAuditMode                  *string
 	SecurityAuditPaths                 []string
@@ -427,6 +428,9 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 	}
 	if opts.AllowOvernightLoops != nil {
 		hygChecked.AllowOvernightLoops = *opts.AllowOvernightLoops
+	}
+	if opts.AllowAgentAllowOnce != nil {
+		hygChecked.AllowAgentAllowOnce = *opts.AllowAgentAllowOnce
 	}
 	if err := hygChecked.Validate(); err != nil {
 		return "", err
@@ -617,6 +621,9 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 	}
 	if opts.AllowOvernightLoops != nil {
 		lines = append(lines, fmt.Sprintf("allow_overnight_loops = %s", tomlBool(hygChecked.AllowOvernightLoops)))
+	}
+	if opts.AllowAgentAllowOnce != nil {
+		lines = append(lines, fmt.Sprintf("allow_agent_allow_once = %s", tomlBool(hygChecked.AllowAgentAllowOnce)))
 	}
 
 	emitSecAuditMode := opts.SecurityAuditMode != nil || opts.HasBarAuditDefaults

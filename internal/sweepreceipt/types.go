@@ -101,6 +101,7 @@ type PassStamp struct {
 	LoadedSkill    string `json:"loaded_skill"`
 	ModelTier      string `json:"model_tier,omitempty"`
 	Effort         string `json:"effort,omitempty"`
+	FallbackReason string `json:"fallback_reason,omitempty"`
 	Findings       int    `json:"findings"`
 	SeverityTally  string `json:"severity_tally,omitempty"`
 	PreCommit      bool   `json:"pre_commit,omitempty"`
@@ -120,6 +121,7 @@ func (s *PassStamp) RedactedCopy() PassStamp {
 		LoadedSkill:    prescreens.RedactSecretsInText(s.LoadedSkill),
 		ModelTier:      prescreens.RedactSecretsInText(s.ModelTier),
 		Effort:         prescreens.RedactSecretsInText(s.Effort),
+		FallbackReason: prescreens.RedactSecretsInText(s.FallbackReason),
 		Findings:       s.Findings,
 		SeverityTally:  prescreens.RedactSecretsInText(s.SeverityTally),
 		PreCommit:      s.PreCommit,
@@ -190,19 +192,20 @@ func (r SweepReceipt) MarshalJSON() ([]byte, error) {
 
 // StampOptions configures StampPass.
 type StampOptions struct {
-	BaseRef       string            `json:"base_ref"`
-	Pass          string            `json:"pass"`
-	AgentID       string            `json:"agent_id"`
-	LoadedSkill   string            `json:"loaded_skill"`
-	ModelTier     string            `json:"model_tier,omitempty"`
-	Effort        string            `json:"effort,omitempty"`
-	Findings      int               `json:"findings"`
-	SeverityTally string            `json:"severity_tally,omitempty"`
-	PreCommit     bool              `json:"pre_commit,omitempty"`
-	HomeDir       string            `json:"home_dir,omitempty"`
-	Config        *config.Config    `json:"-"`
-	Env           map[string]string `json:"-"`
-	Platform      string            `json:"-"`
+	BaseRef        string            `json:"base_ref"`
+	Pass           string            `json:"pass"`
+	AgentID        string            `json:"agent_id"`
+	LoadedSkill    string            `json:"loaded_skill"`
+	ModelTier      string            `json:"model_tier,omitempty"`
+	Effort         string            `json:"effort,omitempty"`
+	FallbackReason string            `json:"fallback_reason,omitempty"`
+	Findings       int               `json:"findings"`
+	SeverityTally  string            `json:"severity_tally,omitempty"`
+	PreCommit      bool              `json:"pre_commit,omitempty"`
+	HomeDir        string            `json:"home_dir,omitempty"`
+	Config         *config.Config    `json:"-"`
+	Env            map[string]string `json:"-"`
+	Platform       string            `json:"-"`
 }
 
 // RedactedCopy returns a non-mutating copy of StampOptions with defense-in-depth
@@ -212,19 +215,20 @@ func (o *StampOptions) RedactedCopy() StampOptions {
 		return StampOptions{}
 	}
 	return StampOptions{
-		BaseRef:       prescreens.RedactSecretsInText(o.BaseRef),
-		Pass:          prescreens.RedactSecretsInText(o.Pass),
-		AgentID:       prescreens.RedactSecretsInText(o.AgentID),
-		LoadedSkill:   prescreens.RedactSecretsInText(o.LoadedSkill),
-		ModelTier:     prescreens.RedactSecretsInText(o.ModelTier),
-		Effort:        prescreens.RedactSecretsInText(o.Effort),
-		Findings:      o.Findings,
-		SeverityTally: prescreens.RedactSecretsInText(o.SeverityTally),
-		PreCommit:     o.PreCommit,
-		HomeDir:       prescreens.RedactSecretsInText(o.HomeDir),
-		Config:        o.Config,
-		Env:           o.Env,
-		Platform:      o.Platform,
+		BaseRef:        prescreens.RedactSecretsInText(o.BaseRef),
+		Pass:           prescreens.RedactSecretsInText(o.Pass),
+		AgentID:        prescreens.RedactSecretsInText(o.AgentID),
+		LoadedSkill:    prescreens.RedactSecretsInText(o.LoadedSkill),
+		ModelTier:      prescreens.RedactSecretsInText(o.ModelTier),
+		Effort:         prescreens.RedactSecretsInText(o.Effort),
+		FallbackReason: prescreens.RedactSecretsInText(o.FallbackReason),
+		Findings:       o.Findings,
+		SeverityTally:  prescreens.RedactSecretsInText(o.SeverityTally),
+		PreCommit:      o.PreCommit,
+		HomeDir:        prescreens.RedactSecretsInText(o.HomeDir),
+		Config:         o.Config,
+		Env:            o.Env,
+		Platform:       o.Platform,
 	}
 }
 

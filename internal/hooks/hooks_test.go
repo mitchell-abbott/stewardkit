@@ -657,12 +657,12 @@ check_doc_readers = false
 			t.Fatalf("pb RecordPendingReceipt: %v", err)
 		}
 		if _, err := sweepreceipt.StampPass(ctx, pbRepo, sweepreceipt.StampOptions{
-			BaseRef: "main", Pass: sweepreceipt.PassCodeReview, AgentID: "rev-1", LoadedSkill: "backend", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: pbHome, Config: pbCfg, Env: pbEnv,
+			BaseRef: "main", Pass: sweepreceipt.PassCodeReview, AgentID: "rev-1", LoadedSkill: "backend", ModelTier: "flagship", Effort: "high", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: pbHome, Config: pbCfg, Env: pbEnv,
 		}); err != nil {
 			t.Fatalf("pb StampPass code-review: %v", err)
 		}
 		if _, err := sweepreceipt.StampPass(ctx, pbRepo, sweepreceipt.StampOptions{
-			BaseRef: "main", Pass: sweepreceipt.PassTriage, AgentID: "tri-2", LoadedSkill: "triage", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: pbHome, Config: pbCfg, Env: pbEnv,
+			BaseRef: "main", Pass: sweepreceipt.PassTriage, AgentID: "tri-2", LoadedSkill: "triage", ModelTier: "flagship", Effort: "high", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: pbHome, Config: pbCfg, Env: pbEnv,
 		}); err != nil {
 			t.Fatalf("pb StampPass triage: %v", err)
 		}
@@ -718,12 +718,12 @@ check_doc_readers = false
 				t.Fatalf("RecordPendingReceipt: %v", err)
 			}
 			if _, err := sweepreceipt.StampPass(ctx, targetRepo, sweepreceipt.StampOptions{
-				BaseRef: "main", Pass: sweepreceipt.PassCodeReview, AgentID: "rev-1", LoadedSkill: "backend", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: targetHome, Config: targetCfg, Env: targetEnv,
+				BaseRef: "main", Pass: sweepreceipt.PassCodeReview, AgentID: "rev-1", LoadedSkill: "backend", ModelTier: "flagship", Effort: "high", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: targetHome, Config: targetCfg, Env: targetEnv,
 			}); err != nil {
 				t.Fatalf("StampPass code-review: %v", err)
 			}
 			if _, err := sweepreceipt.StampPass(ctx, targetRepo, sweepreceipt.StampOptions{
-				BaseRef: "main", Pass: sweepreceipt.PassTriage, AgentID: "tri-2", LoadedSkill: "triage", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: targetHome, Config: targetCfg, Env: targetEnv,
+				BaseRef: "main", Pass: sweepreceipt.PassTriage, AgentID: "tri-2", LoadedSkill: "triage", ModelTier: "flagship", Effort: "high", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: targetHome, Config: targetCfg, Env: targetEnv,
 			}); err != nil {
 				t.Fatalf("StampPass triage: %v", err)
 			}
@@ -1054,12 +1054,12 @@ check_doc_readers = false
 				t.Fatalf("RecordPendingReceipt: %v", err)
 			}
 			if _, err := sweepreceipt.StampPass(ctx, targetRepo, sweepreceipt.StampOptions{
-				BaseRef: "main", Pass: sweepreceipt.PassCodeReview, AgentID: "rev-1", LoadedSkill: "backend", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: targetHome, Config: targetCfg, Env: targetEnv,
+				BaseRef: "main", Pass: sweepreceipt.PassCodeReview, AgentID: "rev-1", LoadedSkill: "backend", ModelTier: "flagship", Effort: "high", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: targetHome, Config: targetCfg, Env: targetEnv,
 			}); err != nil {
 				t.Fatalf("StampPass code-review: %v", err)
 			}
 			if _, err := sweepreceipt.StampPass(ctx, targetRepo, sweepreceipt.StampOptions{
-				BaseRef: "main", Pass: sweepreceipt.PassTriage, AgentID: "tri-2", LoadedSkill: "triage", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: targetHome, Config: targetCfg, Env: targetEnv,
+				BaseRef: "main", Pass: sweepreceipt.PassTriage, AgentID: "tri-2", LoadedSkill: "triage", ModelTier: "flagship", Effort: "high", Findings: 0, SeverityTally: "0/0/0/0", HomeDir: targetHome, Config: targetCfg, Env: targetEnv,
 			}); err != nil {
 				t.Fatalf("StampPass triage: %v", err)
 			}
