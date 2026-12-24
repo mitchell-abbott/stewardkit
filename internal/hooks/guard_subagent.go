@@ -1083,25 +1083,68 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 
 	loadedSet := make(map[string]bool)
 	remainingBytes := maxSubagentPromptScanBytes
-	for _, prompt := range prompts {
-		if isValidSpecialistAuthorPrompt(prompt, r.resolvedRoot, r.cfg, r.opts) {
+	primaryTexts := prompts
+	auxTaskTexts := taskTexts
+	if len(primaryTexts) == 0 && len(auxTaskTexts) > 0 {
+		primaryTexts = auxTaskTexts
+		auxTaskTexts = nil
+	}
+	for _, prompt := range primaryTexts {
+		if remainingBytes <= 0 {
+			break
+		}
+		text := prompt
+		if len(text) > remainingBytes {
+			text = text[:remainingBytes]
+		}
+		remainingBytes -= len(text)
+
+		if isValidSpecialistAuthorPrompt(text, r.resolvedRoot, r.cfg, r.opts) {
 			loadedSet["specialist-author"] = true
-			authorPaths, capped := extractSubagentSkillPathsCapped(prompt)
+			authorPaths, capped := extractSubagentSkillPathsCapped(text)
 			if capped {
 				skillCapExceeded = true
 			}
-			loadedScanTexts := make([]string, 0, 1+len(taskTexts))
-			loadedScanTexts = append(loadedScanTexts, prompt)
-			loadedScanTexts = append(loadedScanTexts, taskTexts...)
+			var auxPaths []string
+			auxRemaining := remainingBytes
+			boundedAuxTexts := make([]string, 0, len(auxTaskTexts))
+			for _, taskText := range auxTaskTexts {
+				if auxRemaining <= 0 {
+					break
+				}
+				t := taskText
+				if len(t) > auxRemaining {
+					t = t[:auxRemaining]
+				}
+				auxRemaining -= len(t)
+				boundedAuxTexts = append(boundedAuxTexts, t)
+				tPaths, tCapped := extractSubagentSkillPathsCapped(t)
+				if tCapped {
+					skillCapExceeded = true
+				}
+				auxPaths = append(auxPaths, tPaths...)
+			}
+			loadedScanTexts := make([]string, 0, 1+len(boundedAuxTexts))
+			loadedScanTexts = append(loadedScanTexts, text)
+			loadedScanTexts = append(loadedScanTexts, boundedAuxTexts...)
 			loadedPathSet, loadedCapped := collectLoadedSkillClausePaths(loadedScanTexts, r.opts.HomeDir, r.caseInsensitive)
 			if loadedCapped {
 				skillCapExceeded = true
 			}
+			promptTargetDomains := make(map[string]bool)
 			hasOtherTargetDomain := false
 			for _, cand := range authorPaths {
 				if dom, ok := resolveAuthorTargetDomain(cand); ok && dom != "specialist-author" {
+					promptTargetDomains[dom] = true
 					hasOtherTargetDomain = true
-					break
+				}
+			}
+			if !hasOtherTargetDomain {
+				for _, cand := range auxPaths {
+					if dom, ok := resolveAuthorTargetDomain(cand); ok && dom != "specialist-author" {
+						hasOtherTargetDomain = true
+						break
+					}
 				}
 			}
 			isExemptSelfRepairTarget := func(cand string) bool {
@@ -1131,16 +1174,37 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 					_ = f.Close()
 				}
 			}
+			for _, cand := range auxPaths {
+				if isSpecialistAuthorSkillPath(cand, r.opts.HomeDir) {
+					if !isExemptSelfRepairTarget(cand) {
+						if dom, ok := resolveLoaded(cand, true); ok && dom != "" {
+							loadedSet[dom] = true
+						}
+					} else if f, _, _, openErr := openRegularNonSymlinkSkill(r.rootHandle, cand, r.resolvedRoot, r.opts); openErr != nil {
+						if isUnsafeSpecialistFileErr(openErr) && unsafeSkillReason == "" {
+							unsafeSkillReason = unsafeMsg(cand)
+						}
+					} else {
+						_ = f.Close()
+					}
+					continue
+				}
+				if dom, ok := resolveAuthorTargetDomain(cand); ok && promptTargetDomains[dom] {
+					if f, _, _, openErr := openRegularNonSymlinkSkill(r.rootHandle, cand, r.resolvedRoot, r.opts); openErr != nil {
+						if isUnsafeSpecialistFileErr(openErr) && unsafeSkillReason == "" {
+							unsafeSkillReason = unsafeMsg(cand)
+						}
+					} else {
+						_ = f.Close()
+					}
+					continue
+				}
+				if dom, ok := resolvePassive(cand); ok && dom != "" {
+					loadedSet[dom] = true
+				}
+			}
 			continue
 		}
-		if remainingBytes <= 0 {
-			break
-		}
-		text := prompt
-		if len(text) > remainingBytes {
-			text = text[:remainingBytes]
-		}
-		remainingBytes -= len(text)
 
 		promptLoaded := make(map[string]bool)
 		if extractLoadedSkillDomainsFromText(text, resolveLoaded, promptLoaded) {
@@ -1166,7 +1230,7 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 			}
 		}
 	}
-	for _, taskText := range taskTexts {
+	for _, taskText := range auxTaskTexts {
 		if remainingBytes <= 0 {
 			break
 		}
@@ -1234,9 +1298,10 @@ func modelListContains(models []string, target string) bool {
 }
 
 type swarmWorkerSpec struct {
-	prompts []string
-	models  []string
-	types   []string
+	prompts   []string
+	taskTexts []string
+	models    []string
+	types     []string
 }
 
 func extractNestedSwarmWorkers(toolInput map[string]any) (workers []swarmWorkerSpec, workerCapExceeded bool, promptCapExceeded bool, rawPromptBytes int) {
@@ -1275,6 +1340,20 @@ func extractNestedSwarmWorkers(toolInput map[string]any) (workers []swarmWorkerS
 					}
 					remainingBytes -= len(kept)
 					w.prompts = append(w.prompts, kept)
+				}
+			}
+			for _, t := range extractSubagentTaskStrings(m) {
+				rawPromptBytes += len(t)
+				if rawPromptBytes > maxSubagentPromptScanBytes {
+					promptCapExceeded = true
+				}
+				if remainingBytes > 0 {
+					kept := t
+					if len(kept) > remainingBytes {
+						kept = kept[:remainingBytes]
+					}
+					remainingBytes -= len(kept)
+					w.taskTexts = append(w.taskTexts, kept)
 				}
 			}
 			w.models = extractAllStringFields(m, subagentModelKeys)
@@ -2660,6 +2739,10 @@ func extractSubagentTaskStrings(toolInput map[string]any) []string {
 			continue
 		}
 		switch v := raw.(type) {
+		case string:
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				out = append(out, trimmed)
+			}
 		case []string:
 			for _, s := range v {
 				if trimmed := strings.TrimSpace(s); trimmed != "" {
@@ -3477,9 +3560,10 @@ func checkPreToolUseSubagentSpawn(
 					wModels = topModels
 				}
 				units = append(units, subagentEvalUnit{
-					prompts: w.prompts,
-					types:   wTypes,
-					models:  wModels,
+					prompts:   w.prompts,
+					taskTexts: w.taskTexts,
+					types:     wTypes,
+					models:    wModels,
 				})
 			}
 		}
@@ -3605,6 +3689,7 @@ func checkPreToolUseSubagentSpawn(
 		scanTexts = append(scanTexts, taskTexts...)
 		for _, w := range workers {
 			scanTexts = append(scanTexts, w.prompts...)
+			scanTexts = append(scanTexts, w.taskTexts...)
 		}
 		if blockedHits := matchSubagentBlockedNewPaths(scanTexts, resolvedRoot, effectiveCwd, cfg.Bar.BlockedNewGlobs, opts); len(blockedHits) > 0 {
 			required = append(required, requiredAllowOnce{
@@ -3704,9 +3789,22 @@ func evaluatePostToolUseSubagent(resolvedRoot string, cfg *config.Config, input 
 		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
 	}
 	prompts := extractAllStringFields(input.ToolInput, subagentPromptKeys)
-	if len(prompts) > 0 {
+	workers, _, _, _ := extractNestedSwarmWorkers(input.ToolInput)
+	var evalPrompts []string
+	evalPrompts = append(evalPrompts, prompts...)
+	if len(prompts) == 0 {
+		evalPrompts = append(evalPrompts, extractSubagentTaskStrings(input.ToolInput)...)
+	}
+	for _, w := range workers {
+		if len(w.prompts) > 0 {
+			evalPrompts = append(evalPrompts, w.prompts...)
+		} else if len(w.taskTexts) > 0 {
+			evalPrompts = append(evalPrompts, w.taskTexts...)
+		}
+	}
+	if len(evalPrompts) > 0 {
 		allAuthoring := true
-		for _, prompt := range prompts {
+		for _, prompt := range evalPrompts {
 			if !isValidSpecialistAuthorPrompt(prompt, resolvedRoot, cfg, opts) {
 				allAuthoring = false
 				break
