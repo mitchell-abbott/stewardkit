@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Completed (Dec 24, 2026, 3:10 PM CST) | Completed 37-domain SDLC specialist roster, 7 /swarm playbooks, 4-tier x 4-level model/effort routing with personal/local multi-vendor tier_map and user-config set-tier, verifier/release-manager sweep passes, 19-harness Turn-0 hardening, profile-calibrated guards, allow-once --repo hints, Option 1 swarm-smuggling boundary + upfront non_convergence early-exit guidance, 7-layer whole-class sibling verification gate (--siblings-checked), and complete 13/13 Windows NTFS config/guard normalization; cleared unified 7-pass frozen sweep (0 Bar findings, 0/0/0/0 security & performance, 612/612 tests parity, 15/15 fresh repo specialists). |
+| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Completed (Dec 24, 2026, 3:34 PM CST) | Fresh frozen re-sweep on 1540708 (WIN-NTFS-2 Windows CI test fix, tree_hash c97a65d9a6a8): 7/7 passes clean (code-review, security-audit 0/0/0/0, performance-audit 0/0/0/0, refactoring, verifier, release-manager, distinct triage); 0 kept findings, 1 coverage nit logged. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -39,7 +39,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
-| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Dec 24, 2026, 3:10 PM CST | — | Completed 37-domain SDLC specialist roster, 7 /swarm playbooks, 4-tier x 4-level model/effort routing with personal/local multi-vendor tier_map and user-config set-tier, verifier/release-manager sweep passes, 19-harness Turn-0 hardening, profile-calibrated guards, allow-once --repo hints, Option 1 swarm-smuggling boundary + upfront non_convergence early-exit guidance, 7-layer whole-class sibling verification gate (--siblings-checked), and complete 13/13 Windows NTFS config/guard normalization; cleared unified 7-pass frozen sweep (0 Bar findings, 0/0/0/0 security & performance, 612/612 tests parity, 15/15 fresh repo specialists). |
+| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Dec 24, 2026, 3:34 PM CST | — | Fresh frozen re-sweep on 1540708 (WIN-NTFS-2 Windows CI test fix, tree_hash c97a65d9a6a8): 7/7 passes clean (code-review, security-audit 0/0/0/0, performance-audit 0/0/0/0, refactoring, verifier, release-manager, distinct triage); 0 kept findings, 1 coverage nit logged. |
 | `fix/pre-v200-release-hardening` | Dec 23, 2026, 3:09 PM CST | Dec 23, 2026, 5:41 PM CST | — | Pre-v2.0.0 security hardening, resolved-nits archive, and zero-PR-until-clean release audit rule closure — Step (3) branch-scoped sweep and Step (4) full-release-scope (main..HEAD) independent security audit cleared 0 Critical \| 0 High \| 0 Medium \| 0 Low. |
 | `fix/windows-allow-once-lock-retry` | Dec 23, 2026, 1:21 PM CST | Dec 23, 2026, 1:30 PM CST | — | Round 2 clean sweep (0/0/0/0) for fix/windows-allow-once-lock-retry |
 | `feat/subagent-domain-mismatch-guard` | Dec 23, 2026, 10:00 AM CST | Dec 23, 2026, 10:48 AM CST | — | Round 4 clean sweep (0/0/0/0/0) for feat/subagent-domain-mismatch-guard |
