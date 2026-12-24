@@ -389,12 +389,17 @@ func (r *CheckBarReport) ToDict() map[string]any {
 // run testparity doc-reader checks directly.
 // When SkipFindingsHygiene is true, CheckFindingsHygiene is skipped for callers
 // (such as pre-push hooks) that run per-branch findings hygiene checks directly.
+// When CheckCommittedHead is true (and StagedOnly is false), blocked_new_globs
+// and ratchet_no_growth_globs also enforce committed diffBase..HEAD additions
+// and growth so uncommitted working-tree deletions or reverts cannot mask
+// violations about to be pushed.
 // When Config is non-nil, RunCheckBar reuses it instead of calling config.Load
 // again while still enforcing config.ModeExcluded fail-closed.
 type Options struct {
 	BaseRef                *string
 	AllowProtected         bool
 	StagedOnly             bool
+	CheckCommittedHead     bool
 	IncludePrescreens      *bool
 	SkipAdvisoryPrescreens bool
 	SkipDocReaders         bool
@@ -810,6 +815,7 @@ type gitContextCache struct {
 	cfg                    *config.Config
 	explicitBaseRef        *string
 	stagedOnly             bool
+	checkCommittedHead     bool
 	resolved               bool
 	gctx                   *gitCheckContext
 	err                    error
@@ -3896,11 +3902,12 @@ func RunCheckBar(ctx context.Context, repoRoot string, opts Options) (*CheckBarR
 
 	parseErrors := []string{}
 	gitCache := &gitContextCache{
-		ctx:             ctx,
-		root:            root,
-		cfg:             cfg,
-		explicitBaseRef: validatedBase,
-		stagedOnly:      opts.StagedOnly,
+		ctx:                ctx,
+		root:               root,
+		cfg:                cfg,
+		explicitBaseRef:    validatedBase,
+		stagedOnly:         opts.StagedOnly,
+		checkCommittedHead: opts.CheckCommittedHead,
 	}
 
 	protCheck, protectedViolations, err := checkProtectedFiles(ctx, root, cfg, opts.AllowProtected, gitCache)

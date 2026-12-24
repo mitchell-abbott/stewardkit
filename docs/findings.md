@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `fix/windows-allow-once-lock-retry` | Dec 23, 2026, 1:21 PM CST | Completed (Dec 23, 2026, 1:30 PM CST) | Round 2 clean sweep (0/0/0/0) for fix/windows-allow-once-lock-retry |
+| `fix/pre-v200-release-hardening` | Dec 23, 2026, 3:09 PM CST | Completed (Dec 23, 2026, 5:41 PM CST) | Pre-v2.0.0 security hardening, resolved-nits archive, and zero-PR-until-clean release audit rule closure — Step (3) branch-scoped sweep and Step (4) full-release-scope (main..HEAD) independent security audit cleared 0 Critical \| 0 High \| 0 Medium \| 0 Low. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -22,6 +22,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 - **Wave 3B Round 1 Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 22, 2026, 10:46 PM CST):** internal/simplify/go_ast.go:468-493 — goBlocksIdentical copied []byte(content[s1:e1]) on every nested if/else before token capping and re-scanned large comments/literals quadratically. Fix: Convert srcBytes once in analyzeGoFileAST, pass zero-copy subslices, and enforce per-branch plus per-file byte-scan budgets.
 - **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 23, 2026, 10:00 AM CST):** internal/hooks/guard_subagent.go — Unified abs-path os.Root confinement checking lexicalRelWithinResolvedRoot before ValidateDirPathNoSymlinkLeaf to block in-repo intermediate symlink bypasses and remove duplicated confinement clone
 - **Round 2 Frozen Re-Review, Independent Triage, & Round 3 Class Fixes (Dec 23, 2026, 10:28 AM CST):** internal/hooks/guard_subagent.go — Eliminated quadratic prefix re-scanning in extractLoadedSkillDomainsFromText via monotonic prefixScanned cursor and lossless .md precheck in extractSubagentSkillPaths
+- **Round 1 Frozen Quad Review, Independent Triage, & Round 2 Class Fixes (Dec 23, 2026, 3:09 PM CST):** internal/gitutil/staged.go:1104-1126 — LoadPrefix passed unnormalized gitPrefix to ListStagedEntries while caching normalized normPrefix in s.queried; fixed via shared normalizeStagedGitPath before CheckAncestors/ListStagedEntries and pinning tests in engines_test.go.
 
 | ID | Triage | Bar | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -37,6 +38,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `fix/pre-v200-release-hardening` | Dec 23, 2026, 3:09 PM CST | Dec 23, 2026, 5:41 PM CST | — | Pre-v2.0.0 security hardening, resolved-nits archive, and zero-PR-until-clean release audit rule closure — Step (3) branch-scoped sweep and Step (4) full-release-scope (main..HEAD) independent security audit cleared 0 Critical \| 0 High \| 0 Medium \| 0 Low. |
 | `fix/windows-allow-once-lock-retry` | Dec 23, 2026, 1:21 PM CST | Dec 23, 2026, 1:30 PM CST | — | Round 2 clean sweep (0/0/0/0) for fix/windows-allow-once-lock-retry |
 | `feat/subagent-domain-mismatch-guard` | Dec 23, 2026, 10:00 AM CST | Dec 23, 2026, 10:48 AM CST | — | Round 4 clean sweep (0/0/0/0/0) for feat/subagent-domain-mismatch-guard |
 | `refactor/wave3b-shared-walker-go-ast-and-simplify-cleanup` | Dec 22, 2026, 10:46 PM CST | Dec 22, 2026, 11:23 PM CST | — | Wave 3B (Hard-Blocker compliant): added shared bounded os.Root walker/reader in internal/fsutil/walk_root.go, migrated Go simplify analysis onto stdlib go/parser+go/ast+go/scanner in internal/simplify/go_ast.go, and consolidated non-lexer boilerplate across simplify, prescreens, sweepprep, testparity, checkbar, and testparsers. Cleared Round 3 frozen sweep (0/0/0/0/0) and 34/34 -race packages. |

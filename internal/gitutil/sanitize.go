@@ -320,7 +320,24 @@ func isDisallowedCtrlRune(r rune) bool {
 // are replaced with ASCII space to neutralize line-overwrite spoofing while
 // preserving legitimate multiline text and PEM key blocks.
 func StripTerminalControlsMultiline(s string) string {
-	return stripTerminalControls(s, true)
+	clean, _ := stripTerminalControlsWithSplit(s, len(s), true)
+	return clean
+}
+
+// StripTerminalControlsMultilineWithSplit strips ANSI/C1 escape sequences,
+// disallowed C0/C1 controls, and Unicode BiDi override characters across
+// prefix+suffix in a single O(N) pass so split escape sequences spanning the
+// prefix/suffix boundary cannot survive sanitization. Returns the sanitized
+// combined string and the byte offset in clean corresponding to the seam.
+func StripTerminalControlsMultilineWithSplit(prefix, suffix string) (clean string, splitOffset int) {
+	if prefix == "" {
+		clean, _ = stripTerminalControlsWithSplit(suffix, 0, true)
+		return clean, 0
+	}
+	if suffix == "" {
+		return stripTerminalControlsWithSplit(prefix, len(prefix), true)
+	}
+	return stripTerminalControlsWithSplit(prefix+suffix, len(prefix), true)
 }
 
 // StripTerminalControlsSingleLine strips ANSI/C1 escape sequences (CSI, OSC,
@@ -329,7 +346,8 @@ func StripTerminalControlsMultiline(s string) string {
 // drops disallowed C0/C1/BiDi controls, and replaces invalid UTF-8 bytes with
 // U+FFFD in strictly O(N) single-pass time.
 func StripTerminalControlsSingleLine(s string) string {
-	return stripTerminalControls(s, false)
+	clean, _ := stripTerminalControlsWithSplit(s, len(s), false)
+	return clean
 }
 
 func isCleanASCIIByte(b byte, multiline bool) bool {
@@ -339,10 +357,15 @@ func isCleanASCIIByte(b byte, multiline bool) bool {
 	return multiline && (b == '\n' || b == '\t')
 }
 
-func stripTerminalControls(s string, multiline bool) string {
+func stripTerminalControlsWithSplit(s string, splitAt int, multiline bool) (string, int) {
 	n := len(s)
 	if n == 0 {
-		return ""
+		return "", 0
+	}
+	if splitAt < 0 {
+		splitAt = 0
+	} else if splitAt > n {
+		splitAt = n
 	}
 
 	// Clean-ASCII zero-allocation fast path.
@@ -351,14 +374,26 @@ func stripTerminalControls(s string, multiline bool) string {
 		i++
 	}
 	if i == n {
-		return s
+		return s, splitAt
 	}
 
 	var out strings.Builder
 	out.Grow(n)
 	out.WriteString(s[:i])
 
+	splitOffset := 0
+	splitRecorded := false
+	if i >= splitAt {
+		splitOffset = splitAt
+		splitRecorded = true
+	}
+
 	for i < n {
+		if !splitRecorded && i >= splitAt {
+			splitOffset = out.Len()
+			splitRecorded = true
+		}
+
 		b := s[i]
 		// Fast path for printable ASCII (and LF/TAB in multiline mode).
 		if isCleanASCIIByte(b, multiline) {
@@ -455,7 +490,10 @@ func stripTerminalControls(s string, multiline bool) string {
 		i += size
 	}
 
-	return out.String()
+	if !splitRecorded {
+		splitOffset = out.Len()
+	}
+	return out.String(), splitOffset
 }
 
 func redactGitPEMBlocks(text string) string {

@@ -955,6 +955,49 @@ func TestFindingsGlobalModesLightProfileDisabledAndSecurityGuards(t *testing.T) 
 	if _, err := os.Stat(filepath.Join(extDir, "findings-archive.md")); err != nil {
 		t.Fatalf("expected external findings-archive.md to exist: %v", err)
 	}
+	if _, err := DropFinding(ctx, chatRepo, DropOptions{
+		FindingID: "E-DROP",
+		Reason:    "Out of bar external",
+		Branch:    strPtr("feat/ext"),
+		HomeDir:   extHome,
+		Now:       &fixedNow,
+	}); err != nil {
+		t.Fatalf("external DropFinding: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		stateBase, err := config.ExternalStateBase(config.ResolveOptions{HomeDir: extHome})
+		if err != nil {
+			t.Fatalf("ExternalStateBase: %v", err)
+		}
+		for _, dirPath := range []string{
+			stateBase,
+			filepath.Join(stateBase, "stewardkit"),
+			filepath.Join(stateBase, "stewardkit", "repos"),
+			extDir,
+		} {
+			info, statErr := os.Stat(dirPath)
+			if statErr != nil {
+				t.Fatalf("stat external findings dir %s: %v", dirPath, statErr)
+			}
+			perm := info.Mode().Perm()
+			if perm&0o077 != 0 || perm != 0o700 {
+				t.Errorf("external findings dir %s perm = %04o, want 0700 (owner-only)", dirPath, perm)
+			}
+		}
+		for _, filePath := range []string{
+			expectedExtFile,
+			filepath.Join(extDir, "findings-archive.md"),
+		} {
+			info, statErr := os.Stat(filePath)
+			if statErr != nil {
+				t.Fatalf("stat external findings file %s: %v", filePath, statErr)
+			}
+			perm := info.Mode().Perm()
+			if perm&0o077 != 0 || perm != 0o600 {
+				t.Errorf("external findings file %s perm = %04o, want 0600 (owner-only)", filePath, perm)
+			}
+		}
+	}
 	entries, _ = os.ReadDir(chatRepo)
 	if len(entries) != 0 {
 		t.Fatalf("external mode touched repo dir: %v", entries)
@@ -1000,6 +1043,15 @@ func TestFindingsGlobalModesLightProfileDisabledAndSecurityGuards(t *testing.T) 
 	})
 	if err != nil || !lightRec.Written {
 		t.Fatalf("light profile record failed: err=%v res=%+v", err, lightRec)
+	}
+	if runtime.GOOS != "windows" {
+		projInfo, statErr := os.Stat(filepath.Join(lightRepo, "docs", "findings.md"))
+		if statErr != nil {
+			t.Fatalf("stat project findings.md: %v", statErr)
+		}
+		if got := projInfo.Mode().Perm(); got != 0o644 {
+			t.Errorf("project findings.md perm = %04o, want 0644", got)
+		}
 	}
 
 	disabledRepo := filepath.Join(tmp, "disabled_repo")
@@ -4876,6 +4928,81 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 		}
 		if repMono.OK || !strings.Contains(repMono.Check.Detail, "1 open finding(s)") || !repMono.MissingCompletionStamp {
 			t.Fatalf("monorepo SubDir/docs/findings.md expected FAIL with open finding + missing completion, got %+v", repMono)
+		}
+	})
+
+	t.Run("PRE200_SEC_3_5_StagedMissingBlobAndAncestorSymlinks", func(t *testing.T) {
+		secTmp, secHome := newTempHome(t)
+		repo := newFindingsTestRepo(t, ctx, secTmp, "sec_staged", installer.InitOptions{
+			Profile:      strPtr("standard"),
+			ScaffoldDocs: false,
+		})
+		initGitRepo(t, repo, "main")
+
+		gitOut := func(stdin string, args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = repo
+			cmd.Env = append(os.Environ(),
+				"GIT_TERMINAL_PROMPT=0",
+				"GIT_AUTHOR_NAME=Test",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if stdin != "" {
+				cmd.Stdin = strings.NewReader(stdin)
+			}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+		hashBlob := func(content string) string {
+			t.Helper()
+			return gitOut(content, "-c", "core.autocrlf=false", "hash-object", "--no-filters", "-w", "--stdin")
+		}
+
+		// 1. PRE200-SEC-5: Staged docs/findings.md referencing a missing blob OID fails closed with ErrStagedBlobMissing.
+		missingOID := "1111111111111111111111111111111111111111"
+		gitOut("", "update-index", "--add", "--cacheinfo", "100644,"+missingOID+",docs/findings.md")
+		if _, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:    "main",
+			StagedOnly: true,
+			HomeDir:    secHome,
+		}); !errors.Is(err, gitutil.ErrStagedBlobMissing) {
+			t.Fatalf("PRE200-SEC-5 missing staged blob OID err = %v, want ErrStagedBlobMissing", err)
+		}
+		gitOut("", "rm", "--cached", "docs/findings.md")
+
+		// 2. PRE200-SEC-3: Staged 120000 ancestor symlink at `docs` fails closed with ErrSymlinkOrJunction.
+		symOID := hashBlob("../../etc")
+		cleanDoc := "# Findings & Sweep Log\n\n## Current Branch Overview\n\n| Branch | Status |\n| --- | --- |\n| `feat/sec` | Completed |\n\n## Completed Branches\n\n| Branch | Completed | Summary |\n| --- | --- | --- |\n| `feat/sec` | Dec 22, 2026 | Clean |\n"
+		cleanOID := hashBlob(cleanDoc)
+
+		gitOut("", "config", "core.ignorecase", "false")
+		gitOut("", "update-index", "--add", "--cacheinfo", "120000,"+symOID+",docs")
+		if _, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:    "main",
+			StagedOnly: true,
+			HomeDir:    secHome,
+		}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("PRE200-SEC-3 staged 120000 ancestor `docs` err = %v, want ErrSymlinkOrJunction", err)
+		}
+		gitOut("", "rm", "--cached", "docs")
+
+		// 3. PRE200-SEC-3: Under core.ignorecase=true, colliding 120000 `Docs` alongside clean `docs/findings.md`
+		// fails closed with ErrSymlinkOrJunction.
+		gitOut("", "config", "core.ignorecase", "true")
+		gitOut("", "-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo", "100644,"+cleanOID+",docs/findings.md")
+		gitOut("", "-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo", "120000,"+symOID+",Docs")
+		if _, err := CheckFindingsHygiene(ctx, repo, HygieneOptions{
+			BaseRef:    "main",
+			StagedOnly: true,
+			HomeDir:    secHome,
+		}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("PRE200-SEC-3 core.ignorecase=true colliding `Docs` 120000 + clean `docs/findings.md` err = %v, want ErrSymlinkOrJunction", err)
 		}
 	})
 }

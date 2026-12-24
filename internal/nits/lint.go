@@ -525,6 +525,33 @@ func checkStagedMonolithicNitsFiles(
 	for i, relPosix := range sortedCands {
 		gitCands[i] = snap.ToGitPath(relPosix)
 	}
+	if err := snap.CheckAncestors(ctx, gitCands); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			return nil, wrapConfigError(
+				err,
+				"refusing to traverse staged symlink while checking %s: %s",
+				prescreens.RedactSecretsInText(strings.Join(sortedCands, ", ")),
+				prescreens.RedactSecretsInText(err.Error()),
+			)
+		}
+		if errors.Is(err, gitutil.ErrStagedNonRegular) {
+			return nil, wrapConfigError(
+				err,
+				"refusing staged non-regular ancestor while checking %s: %s",
+				prescreens.RedactSecretsInText(strings.Join(sortedCands, ", ")),
+				prescreens.RedactSecretsInText(err.Error()),
+			)
+		}
+		return nil, wrapConfigError(
+			err,
+			"unable to inspect staged git index for %s: %s",
+			prescreens.RedactSecretsInText(strings.Join(sortedCands, ", ")),
+			prescreens.RedactSecretsInText(err.Error()),
+		)
+	}
 	if err := snap.LoadPaths(ctx, gitCands); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr

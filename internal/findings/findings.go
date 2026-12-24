@@ -747,7 +747,21 @@ func wrapWriteErr(err error, useFindingsErr bool) error {
 }
 
 func writeContainedFile(targetPath, containmentRoot, text string, useFindingsErr bool) error {
-	if err := nits.WriteContainedMarkdownFile(targetPath, containmentRoot, text, true, isSymlinkOrJunction); err != nil {
+	dirPerm := os.FileMode(0o755)
+	filePerm := os.FileMode(0o644)
+	if useFindingsErr {
+		dirPerm = 0o700
+		filePerm = 0o600
+	}
+	if err := nits.WriteContainedMarkdownFileWithPerm(
+		targetPath,
+		containmentRoot,
+		text,
+		true,
+		dirPerm,
+		filePerm,
+		isSymlinkOrJunction,
+	); err != nil {
 		return wrapWriteErr(err, useFindingsErr)
 	}
 	return nil

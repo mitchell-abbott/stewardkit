@@ -5,8 +5,8 @@ tailored: true
 domain: security-audit
 stewardkit_version: "1.3.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "deeee62734d2a4dcc9ef69b4b908db6f2a1e1ad1d3e859b34e7d70a9b9c60353"
-generated_at: "2026-12-23T02:00:00Z"
+rules_hash: "ac19f70f01a37e650dd5ba08d122031ed017ab8b9a63e616b76c1cfe55b12708"
+generated_at: "2026-12-23T20:40:00Z"
 ---
 
 # Application Security Audit Specialist (`security-audit`) — StewardKit
@@ -149,4 +149,4 @@ When auditing diffs or specifying remediations, require concrete negative securi
     4. **Exploit Path** (concrete attacker input → source-to-sink trace → bypass mechanism)
     5. **Impact & Blast Radius** (what data, host boundary, or policy guarantee is compromised across POSIX/Windows and Project/Global/Excluded modes)
     6. **Concrete Remediation** (minimal defense-in-depth fix using StewardKit's existing `fsutil`/`gitutil`/`prescreens`/`config` primitives + required negative security regression tests)
-  - **Pre-Release Security Gate**: Before cutting any release via `.github/workflows/release.yml` (`workflow_dispatch` on `release/next`), a fresh independent security audit after the final fix MUST return **all 0s** (`0 Critical | 0 High | 0 Medium | 0 Low`). Any security fix invalidates prior clean audits and requires a fresh re-audit to all 0s before release.
+  - **Pre-Release Security Gate (Zero PRs Until Clean):** Before starting any pre-release security audit, confirm **0 open unmerged PRs targeting `release/next`**. Before cutting any release via `.github/workflows/release.yml` (`workflow_dispatch` on `release/next`), a fresh full-release-scope (`main..HEAD`) independent security audit after the final fix MUST return **all 0s** (`0 Critical | 0 High | 0 Medium | 0 Low`). If Step (1) finds issues, remediate all findings **locally** on one single hardening branch — **NEVER push or open ANY PR until BOTH Step (3) (`release/next..HEAD` regular branch-scoped PR sweep) AND Step (4) (fresh full-release-scope `main..HEAD` independent security re-audit) return `0 Critical | 0 High | 0 Medium | 0 Low`**. Keep regular PR sweeps and Step (3) intermediate rounds strictly branch-scoped (`release/next..HEAD`) ONLY — **NEVER** run full `main..HEAD` pre-release re-audits during regular PR sweeps or Step (3) intermediate rounds; run Step (4) **only once** after Step (3) clears (carrying forward untouched `0/0/0/0` lanes). Any security fix invalidates prior clean audits and loops back locally through Step (3) -> Step (4) until Step (4) returns all 0s before pushing or opening the single PR.

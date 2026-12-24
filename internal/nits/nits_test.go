@@ -78,6 +78,37 @@ func createSymlinkOrSkip(t *testing.T, target, link string) {
 	}
 }
 
+func runNitsTestGit(t *testing.T, repo, stdin string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("git %v failed: %v\nstdout: %s\nstderr: %s", args, err, stdout.String(), stderr.String())
+	}
+	return strings.TrimSpace(stdout.String())
+}
+
+func hashNitsTestBlob(t *testing.T, repo, tmpDir, name, content string) string {
+	t.Helper()
+	f := filepath.Join(tmpDir, name)
+	if err := os.WriteFile(f, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return runNitsTestGit(t, repo, "", "-c", "core.autocrlf=false", "hash-object", "-w", "--no-filters", f)
+}
+
 func TestMarkdownTableParsingStatusesFingerprintsAndLinearPerformance(t *testing.T) {
 	tmp := t.TempDir()
 
@@ -961,6 +992,32 @@ func TestContainmentHelpersAssertAndMkdirMaybeUncreated(t *testing.T) {
 	if err != nil || existingAgain != createdDir {
 		t.Fatalf("expected idempotent MkdirContainedNoSymlinks = %q, got %q (err=%v)", createdDir, existingAgain, err)
 	}
+	// MkdirContainedNoSymlinksWithPerm creates uncreated anchor and nested dirs with 0o700 owner-only perms.
+	privAnchor := filepath.Join(tmp, "priv_anchor")
+	privContainer := filepath.Join(privAnchor, "stewardkit", "repos", "demo-priv")
+	privDir, err := MkdirContainedNoSymlinksWithPerm(filepath.Join(privContainer, "nits"), privAnchor, 0o700)
+	if err != nil {
+		t.Fatalf("MkdirContainedNoSymlinksWithPerm: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		for _, d := range []string{
+			privAnchor,
+			filepath.Join(privAnchor, "stewardkit"),
+			filepath.Join(privAnchor, "stewardkit", "repos"),
+			privContainer,
+			privDir,
+		} {
+			info, statErr := os.Stat(d)
+			if statErr != nil {
+				t.Fatalf("stat %s: %v", d, statErr)
+			}
+			perm := info.Mode().Perm()
+			if perm&0o077 != 0 || perm != 0o700 {
+				t.Errorf("MkdirContainedNoSymlinksWithPerm(%s) perm = %04o, want 0700 (no group/other bits)", d, perm)
+			}
+		}
+	}
+
 	// Regular file in an intermediate or leaf segment is rejected.
 	blockerFile := filepath.Join(anchor2, "notadir")
 	if err := os.WriteFile(blockerFile, []byte("file"), 0o644); err != nil {
@@ -1018,10 +1075,93 @@ func TestGlobalModesArchiveSyncParseFileAndTitleTruncation(t *testing.T) {
 		t.Fatalf("external archive must never touch globalRepo")
 	}
 
+	// PRE200-SEC-7: Global Mode external state dirs/files MUST be owner-only (0o700 / 0o600)
+	// across AddNit, ArchiveNits, and ResolveNit on non-Windows.
+	if _, err := AddNit(ctx, globalRepo, AddNitOptions{
+		Category: "style",
+		Location: "main.go:2",
+		Note:     "Open item to resolve",
+		HomeDir:  extHome,
+		Now:      &fixedNow,
+	}); err != nil {
+		t.Fatalf("AddNit external open: %v", err)
+	}
+	extList, err := ListNits(ctx, globalRepo, ListNitsOptions{HomeDir: extHome})
+	if err != nil || len(extList.Items) == 0 {
+		t.Fatalf("ListNits external: err=%v items=%+v", err, extList)
+	}
+	if _, err := ResolveNit(ctx, globalRepo, ResolveOptions{
+		ID:       extList.Items[0].ID,
+		Category: "style",
+		HomeDir:  extHome,
+	}); err != nil {
+		t.Fatalf("ResolveNit external: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		extResolveOpts := config.ResolveOptions{HomeDir: extHome}
+		stateBase, err := config.ExternalStateBase(extResolveOpts)
+		if err != nil {
+			t.Fatalf("ExternalStateBase: %v", err)
+		}
+		extDir, err := config.ExternalStateDir(globalRepo, extResolveOpts)
+		if err != nil {
+			t.Fatalf("ExternalStateDir: %v", err)
+		}
+		for _, dirPath := range []string{
+			stateBase,
+			filepath.Join(stateBase, "stewardkit"),
+			filepath.Join(stateBase, "stewardkit", "repos"),
+			extDir,
+			filepath.Join(extDir, "nits"),
+			filepath.Join(extDir, "nits", "archive"),
+		} {
+			info, statErr := os.Stat(dirPath)
+			if statErr != nil {
+				t.Fatalf("stat external nits dir %s: %v", dirPath, statErr)
+			}
+			perm := info.Mode().Perm()
+			if perm&0o077 != 0 || perm != 0o700 {
+				t.Errorf("external nits dir %s perm = %04o, want 0700 (owner-only)", dirPath, perm)
+			}
+		}
+		for _, filePath := range []string{
+			filepath.Join(extDir, "nits", "style.md"),
+			filepath.Join(extDir, "nits", "archive", "style.md"),
+		} {
+			info, statErr := os.Stat(filePath)
+			if statErr != nil {
+				t.Fatalf("stat external nits file %s: %v", filePath, statErr)
+			}
+			perm := info.Mode().Perm()
+			if perm&0o077 != 0 || perm != 0o600 {
+				t.Errorf("external nits file %s perm = %04o, want 0600 (owner-only)", filePath, perm)
+			}
+		}
+	}
+
 	// 4. ParseNitsFile reads contained file and rejects symlinked file.
 	projRepo := filepath.Join(tmp, "proj_repo")
 	_ = os.MkdirAll(filepath.Join(projRepo, "docs", "nits"), 0o755)
 	writeProjectConfig(t, projRepo, "UTC", "24h", "docs/nits")
+	// Project Mode repo writes continue using 0o644 permissions.
+	if _, err := AddNit(ctx, projRepo, AddNitOptions{
+		Category: "perf",
+		Location: "perf.go:10",
+		Note:     "Project mode perm check",
+		HomeDir:  extHome,
+		Now:      &fixedNow,
+	}); err != nil {
+		t.Fatalf("AddNit project mode: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		projInfo, statErr := os.Stat(filepath.Join(projRepo, "docs", "nits", "perf.md"))
+		if statErr != nil {
+			t.Fatalf("stat project nits file: %v", statErr)
+		}
+		if got := projInfo.Mode().Perm(); got != 0o644 {
+			t.Errorf("project nits file perm = %04o, want 0644", got)
+		}
+	}
 	nitFile := filepath.Join(projRepo, "docs", "nits", "style.md")
 	_ = os.WriteFile(nitFile, []byte("# Style Nits\n\n| Status | Location | Note |\n| --- | --- | --- |\n| `Open` | `a.go` | Clean. |\n"), 0o644)
 	parsed, err := ParseNitsFile(nitFile, projRepo)
@@ -2670,42 +2810,15 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		runGit := func(args ...string) string {
-			t.Helper()
-			cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-			cmd.Env = append(os.Environ(),
-				"GIT_TERMINAL_PROMPT=0",
-				"GIT_AUTHOR_NAME=Test",
-				"GIT_AUTHOR_EMAIL=test@example.com",
-				"GIT_COMMITTER_NAME=Test",
-				"GIT_COMMITTER_EMAIL=test@example.com",
-			)
-			var stdout, stderr bytes.Buffer
-			cmd.Stdout = &stdout
-			cmd.Stderr = &stderr
-			if err := cmd.Run(); err != nil {
-				t.Fatalf("git %v failed: %v\nstdout: %s\nstderr: %s", args, err, stdout.String(), stderr.String())
-			}
-			return strings.TrimSpace(stdout.String())
-		}
-		hashBlob := func(content string) string {
-			t.Helper()
-			f := filepath.Join(tmp, "nit_blob")
-			if err := os.WriteFile(f, []byte(content), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			return runGit("-c", "core.autocrlf=false", "hash-object", "-w", "--no-filters", f)
-		}
-
-		runGit("init", "-b", "main")
+		runNitsTestGit(t, repo, "", "init", "-b", "main")
 		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
 		cleanNit := "# Code Nits\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| N1 | Open | `a.go:1` | Clean note |\n"
 		badNit := "# Code Nits\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| N1 | UnknownBogus | `a.go:1` | Bad status |\n"
 		if err := os.WriteFile(filepath.Join(repo, "docs", "nits", "code.md"), []byte(cleanNit), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		runGit("add", ".")
-		runGit("commit", "-m", "init")
+		runNitsTestGit(t, repo, "", "add", ".")
+		runNitsTestGit(t, repo, "", "commit", "-m", "init")
 
 		// 4. Unstaged broken working-tree nit does NOT fail StagedOnly when staged copy is valid.
 		if err := os.WriteFile(filepath.Join(repo, "docs", "nits", "code.md"), []byte(badNit), 0o644); err != nil {
@@ -2717,7 +2830,7 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 		}
 
 		// 3. Staged malformed/unknown-status docs/nits/code.md fails even when working tree is clean.
-		runGit("add", "docs/nits/code.md")
+		runNitsTestGit(t, repo, "", "add", "docs/nits/code.md")
 		if err := os.WriteFile(filepath.Join(repo, "docs", "nits", "code.md"), []byte(cleanNit), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -2727,11 +2840,11 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 		}
 
 		// Reset code.md back to clean in index.
-		runGit("add", "docs/nits/code.md")
+		runNitsTestGit(t, repo, "", "add", "docs/nits/code.md")
 
 		// 2. Staged monolithic docs/nits.md fails even when removed from working tree.
-		monoOID := hashBlob("# Monolithic\n")
-		runGit("update-index", "--add", "--cacheinfo", "100644,"+monoOID+",docs/nits.md")
+		monoOID := hashNitsTestBlob(t, repo, tmp, "nit_blob", "# Monolithic\n")
+		runNitsTestGit(t, repo, "", "update-index", "--add", "--cacheinfo", "100644,"+monoOID+",docs/nits.md")
 		repMono, err := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home})
 		if err != nil || repMono.OK {
 			t.Fatalf("StagedOnly with staged monolithic docs/nits.md = (%+v, %v), want OK=false", repMono, err)
@@ -2745,21 +2858,21 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 		if !foundMono {
 			t.Errorf("expected monolithic_nits_file issue, got %+v", repMono.Issues)
 		}
-		runGit("rm", "--cached", "docs/nits.md")
+		runNitsTestGit(t, repo, "", "rm", "--cached", "docs/nits.md")
 
 		// 1. Staged 120000 symlink under docs/nits/ fails closed even when absent from working tree.
-		symOID := hashBlob("../../etc/passwd")
-		runGit("update-index", "--add", "--cacheinfo", "120000,"+symOID+",docs/nits/sym.md")
+		symOID := hashNitsTestBlob(t, repo, tmp, "nit_blob", "../../etc/passwd")
+		runNitsTestGit(t, repo, "", "update-index", "--add", "--cacheinfo", "120000,"+symOID+",docs/nits/sym.md")
 		if _, symErr := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home}); !errors.Is(symErr, fsutil.ErrSymlinkOrJunction) {
 			t.Fatalf("StagedOnly with staged 120000 docs/nits/sym.md err = %v, want ErrSymlinkOrJunction", symErr)
 		}
-		runGit("rm", "--cached", "docs/nits/sym.md")
+		runNitsTestGit(t, repo, "", "rm", "--cached", "docs/nits/sym.md")
 
 		// 5. core.ignorecase=true with case-mismatched staged DOCS/nits/code.md catches unknown_status.
-		runGit("config", "core.ignorecase", "true")
-		runGit("rm", "--cached", "docs/nits/code.md")
-		badOID := hashBlob(badNit)
-		runGit("update-index", "--add", "--cacheinfo", "100644,"+badOID+",DOCS/nits/code.md")
+		runNitsTestGit(t, repo, "", "config", "core.ignorecase", "true")
+		runNitsTestGit(t, repo, "", "rm", "--cached", "docs/nits/code.md")
+		badOID := hashNitsTestBlob(t, repo, tmp, "nit_blob", badNit)
+		runNitsTestGit(t, repo, "", "update-index", "--add", "--cacheinfo", "100644,"+badOID+",DOCS/nits/code.md")
 		repIcase, err := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home})
 		if err != nil || repIcase.OK {
 			t.Fatalf("StagedOnly core.ignorecase=true DOCS/nits/code.md = (%+v, %v), want OK=false", repIcase, err)
@@ -2787,49 +2900,19 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		runGit := func(stdin string, args ...string) string {
-			t.Helper()
-			cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-			cmd.Env = append(os.Environ(),
-				"GIT_TERMINAL_PROMPT=0",
-				"GIT_AUTHOR_NAME=Test",
-				"GIT_AUTHOR_EMAIL=test@example.com",
-				"GIT_COMMITTER_NAME=Test",
-				"GIT_COMMITTER_EMAIL=test@example.com",
-			)
-			if stdin != "" {
-				cmd.Stdin = strings.NewReader(stdin)
-			}
-			var stdout, stderr bytes.Buffer
-			cmd.Stdout = &stdout
-			cmd.Stderr = &stderr
-			if err := cmd.Run(); err != nil {
-				t.Fatalf("git %v failed: %v\nstdout: %s\nstderr: %s", args, err, stdout.String(), stderr.String())
-			}
-			return strings.TrimSpace(stdout.String())
-		}
-		hashBlob := func(name, content string) string {
-			t.Helper()
-			f := filepath.Join(tmp, name)
-			if err := os.WriteFile(f, []byte(content), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			return runGit("", "-c", "core.autocrlf=false", "hash-object", "-w", "--no-filters", f)
-		}
-
-		runGit("", "init", "-b", "main")
+		runNitsTestGit(t, repo, "", "init", "-b", "main")
 		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
-		runGit("", "add", ".stewardkit.toml")
-		runGit("", "commit", "-m", "init")
+		runNitsTestGit(t, repo, "", "add", ".stewardkit.toml")
+		runNitsTestGit(t, repo, "", "commit", "-m", "init")
 
 		// 1. PRE130B-R1-5 & PRE130B-R2-2: 64 staged docs/nits/cat_XXXX.md files pointing to ONE shared blob OID.
 		sharedNit := "# Shared Nits\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| N1 | Open | `a.go:1` | Shared nit note |\n"
-		sharedOID := hashBlob("shared_nit.md", sharedNit)
+		sharedOID := hashNitsTestBlob(t, repo, tmp, "shared_nit.md", sharedNit)
 		var idxBuf strings.Builder
 		for i := 0; i < 64; i++ {
 			fmt.Fprintf(&idxBuf, "100644 %s\tdocs/nits/cat_%04d.md\n", sharedOID, i)
 		}
-		runGit(idxBuf.String(), "update-index", "--index-info")
+		runNitsTestGit(t, repo, idxBuf.String(), "update-index", "--index-info")
 
 		repDedup, err := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home})
 		if err != nil {
@@ -2859,7 +2942,7 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 
 		// PRE130B-R2-2: parse-once parity across multiple categories sharing 1 OID with malformed row,
 		// unknown status, and duplicate open fingerprints preserves per-target file/category accurately.
-		runGit("", "rm", "--cached", "-r", "docs/nits")
+		runNitsTestGit(t, repo, "", "rm", "--cached", "-r", "docs/nits")
 		richShared := strings.Join([]string{
 			"# Shared Rich Nits",
 			"",
@@ -2871,8 +2954,9 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 			"| broken-malformed-row",
 			"",
 		}, "\n")
-		richOID := hashBlob("rich_shared.md", richShared)
-		runGit(
+		richOID := hashNitsTestBlob(t, repo, tmp, "rich_shared.md", richShared)
+		runNitsTestGit(
+			t, repo,
 			fmt.Sprintf("100644 %s\tdocs/nits/alpha.md\n100644 %s\tdocs/nits/beta.md\n", richOID, richOID),
 			"update-index", "--index-info",
 		)
@@ -2899,15 +2983,15 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 		}
 
 		// 2. PRE130B-R1-5: aggregate byte cap exceeded across distinct staged blobs fails closed with ErrBatchTotalBytesExceeded.
-		runGit("", "rm", "--cached", "-r", "docs/nits")
+		runNitsTestGit(t, repo, "", "rm", "--cached", "-r", "docs/nits")
 		pad := strings.Repeat("x", 180)
 		var capBuf strings.Builder
 		for i := 0; i < 3; i++ {
 			body := fmt.Sprintf("# Cat %d\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| N%d | Open | `f%d.go:1` | %s |\n", i, i, i, pad)
-			oid := hashBlob(fmt.Sprintf("cap_%d.md", i), body)
+			oid := hashNitsTestBlob(t, repo, tmp, fmt.Sprintf("cap_%d.md", i), body)
 			fmt.Fprintf(&capBuf, "100644 %s\tdocs/nits/cap_%d.md\n", oid, i)
 		}
-		runGit(capBuf.String(), "update-index", "--index-info")
+		runNitsTestGit(t, repo, capBuf.String(), "update-index", "--index-info")
 
 		capSnap, _ := gitutil.NewStagedSnapshot(resolvedTop, "", false)
 		_, capErr := scanStagedNitsDirWithLimits(ctx, capSnap, "docs/nits", 512, 512)
@@ -2928,12 +3012,51 @@ func TestLintNitsHygieneAndConfigMatrix(t *testing.T) {
 		if _, okI := gitutil.ToRepoRel("docs/\u0130/perf.md", "docs/i", true); okI {
 			t.Errorf("gitutil.ToRepoRel(dotted İ U+0130) = true, want false")
 		}
-		runGit("", "rm", "--cached", "-r", "docs/nits")
-		headOID := strings.TrimSpace(runGit("", "rev-parse", "HEAD"))
-		runGit(fmt.Sprintf("160000 %s\tdocs/nits/sub/mod\n", headOID), "update-index", "--index-info")
+		runNitsTestGit(t, repo, "", "rm", "--cached", "-r", "docs/nits")
+		headOID := strings.TrimSpace(runNitsTestGit(t, repo, "", "rev-parse", "HEAD"))
+		runNitsTestGit(t, repo, fmt.Sprintf("160000 %s\tdocs/nits/sub/mod\n", headOID), "update-index", "--index-info")
 		gitlinkSnap, _ := gitutil.NewStagedSnapshot(resolvedTop, "", false)
 		if _, glErr := scanStagedNitsDirWithLimits(ctx, gitlinkSnap, "docs/nits", 4096, 16384); !errors.Is(glErr, gitutil.ErrStagedNonRegular) {
 			t.Errorf("scanStagedNitsDirWithLimits(nested 160000 gitlink) err = %v, want ErrStagedNonRegular", glErr)
+		}
+	})
+
+	t.Run("PRE200_SEC_3_StagedAncestorSymlinkAndIgnoreCaseCollision", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		repo := filepath.Join(tmp, "repo")
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		runNitsTestGit(t, repo, "", "init", "-b", "main")
+		writeProjectConfig(t, repo, "UTC", "24h", "docs/nits")
+		runNitsTestGit(t, repo, "", "add", ".stewardkit.toml")
+		runNitsTestGit(t, repo, "", "commit", "-m", "init")
+
+		symOID := hashNitsTestBlob(t, repo, tmp, "sym_target", "../../etc")
+		cleanNit := "# Style Nits\n\n| ID | Status | Location | Note |\n| --- | --- | --- | --- |\n| N1 | Open | `a.go:1` | Clean note |\n"
+		cleanOID := hashNitsTestBlob(t, repo, tmp, "clean_style.md", cleanNit)
+
+		// 1. Exact-case staged 120000 ancestor symlink at `docs` fails closed with ErrSymlinkOrJunction.
+		runNitsTestGit(t, repo, "", "config", "core.ignorecase", "false")
+		runNitsTestGit(t, repo, "", "update-index", "--add", "--cacheinfo", "120000,"+symOID+",docs")
+		if _, symErr := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home}); !errors.Is(symErr, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("StagedOnly with staged 120000 ancestor `docs` err = %v, want ErrSymlinkOrJunction", symErr)
+		}
+		runNitsTestGit(t, repo, "", "rm", "--cached", "docs")
+
+		// 2. Under core.ignorecase=true, staged colliding 120000 `Docs` alongside clean `docs/nits/style.md`
+		// fails closed with ErrSymlinkOrJunction.
+		runNitsTestGit(t, repo, "", "config", "core.ignorecase", "true")
+		runNitsTestGit(t, repo, "", "-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo", "100644,"+cleanOID+",docs/nits/style.md")
+		runNitsTestGit(t, repo, "", "-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo", "120000,"+symOID+",Docs")
+		if _, symErr := LintNits(ctx, repo, LintOptions{StagedOnly: true, HomeDir: home}); !errors.Is(symErr, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("StagedOnly core.ignorecase=true colliding `Docs` 120000 + clean `docs/nits/style.md` err = %v, want ErrSymlinkOrJunction", symErr)
 		}
 	})
 }

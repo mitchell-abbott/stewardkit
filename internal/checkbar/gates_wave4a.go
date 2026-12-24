@@ -3148,6 +3148,7 @@ func collectBlockedNewFullCandidates(
 	matcher *gitutil.BlockedGlobMatcher,
 ) (map[string]bool, error) {
 	candidateSet := make(map[string]bool)
+	committedCandidateKeys := make(map[string]bool)
 
 	if gctx.headSHA != "" && gctx.diffBase != "" {
 		needCommittedNS := !gitCache.fromResolvedGit || anyPathMatches(gitCache.resolvedCommittedPaths, matcher)
@@ -3159,6 +3160,9 @@ func collectBlockedNewFullCandidates(
 			for _, rel := range collectAddedPathsFromNameStatusZ(committedNS, gctx.repoSubpath, gctx.caseInsensitive) {
 				if matcher.Match(rel) {
 					candidateSet[rel] = true
+					if gitCache.checkCommittedHead {
+						committedCandidateKeys[normBarPathKey(rel, gctx.caseInsensitive)] = true
+					}
 				}
 			}
 		}
@@ -3196,6 +3200,10 @@ func collectBlockedNewFullCandidates(
 	existingCandidates := make([]string, 0, len(candidateSet))
 	for rel := range candidateSet {
 		if !workingTreePathExists(rootHandle, rel) {
+			if gitCache.checkCommittedHead && committedCandidateKeys[normBarPathKey(rel, gctx.caseInsensitive)] {
+				existingCandidates = append(existingCandidates, rel)
+				continue
+			}
 			delete(candidateSet, rel)
 			continue
 		}
@@ -3487,6 +3495,29 @@ func checkRatchetNoGrowthGlobs(
 			return checks.CheckResult{}, nil, openErr
 		}
 		defer rootHandle.Close()
+
+		if gitCache.checkCommittedHead && gctx.diffBase != "" && gctx.headSHA != "" && gctx.diffBase != gctx.headSHA {
+			committedNS, committedErr := gitCache.committedDiffNameStatusZ(gctx)
+			if committedErr != nil {
+				return checks.CheckResult{}, nil, committedErr
+			}
+			committedDeleted := collectStagedDeletedKeys(committedNS, gctx.repoSubpath, gctx.caseInsensitive)
+			committedSeen := make(map[string]bool, len(matchedRels))
+			violations, err = appendNumstatRatchetViolations(
+				ctx, gctx, matcher, gctx.diffBase+".."+gctx.headSHA, false, matchedGitPaths, "committed numstat",
+				func(_, key string) bool { return committedDeleted[key] },
+				committedSeen, violations,
+			)
+			if err != nil {
+				return checks.CheckResult{}, nil, err
+			}
+			// Seed seenRel only with paths that already violated in committed HEAD
+			// so violations are deduplicated per path without masking working-tree
+			// growth on paths that did not grow in HEAD.
+			for _, v := range violations {
+				seenRel[normBarPathKey(v.Path, gctx.caseInsensitive)] = true
+			}
+		}
 
 		diffRange := gctx.diffBase
 		if diffRange == "" {

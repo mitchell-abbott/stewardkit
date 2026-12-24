@@ -5536,13 +5536,13 @@ func TestGuardBlockedNewGlobsPreToolUse(t *testing.T) {
 		b.WriteString(strings.Repeat("b", 700))
 		b.WriteString("\" ")
 
-		// Fill close to 256 KiB with plain prose and repeated non-matching paths.
+		// Fill close to 1 MiB with plain prose and repeated non-matching paths.
 		chunk := "Investigate module behavior and review docs/guide.md plus internal/other/safe.go carefully. "
 		targetSize := maxSubagentPromptScanBytes - 128
 		for b.Len()+len(chunk) < targetSize {
 			b.WriteString(chunk)
 		}
-		// Place a blocked new path right before the 256 KiB scan boundary.
+		// Place a blocked new path right before the 1 MiB scan boundary.
 		b.WriteString(" Finally create internal/langlex/near_boundary.go now.")
 		largePrompt := b.String()
 		if len(largePrompt) > maxSubagentPromptScanBytes {
@@ -5558,10 +5558,10 @@ func TestGuardBlockedNewGlobsPreToolUse(t *testing.T) {
 			},
 		}), preOpts)
 		if err != nil || decLarge.Decision != GuardDecisionDeny || decLarge.Rule != "blocked_new_globs" {
-			t.Fatalf("256 KiB prompt with near-boundary blocked path = (%+v, %v), want deny/blocked_new_globs", decLarge, err)
+			t.Fatalf("1 MiB prompt with near-boundary blocked path = (%+v, %v), want deny/blocked_new_globs", decLarge, err)
 		}
 		if !strings.Contains(decLarge.Reason, "internal/langlex/near_boundary.go") {
-			t.Fatalf("256 KiB prompt deny reason missing near_boundary.go: %q", decLarge.Reason)
+			t.Fatalf("1 MiB prompt deny reason missing near_boundary.go: %q", decLarge.Reason)
 		}
 
 		// Oversized (>512 bytes) delimited token containing a blocked path with spaces:
@@ -5744,7 +5744,7 @@ func TestGuardBlockedNewGlobsPreToolUse(t *testing.T) {
 				t.Fatalf("lexicalPreToolUseRelPath(%s: %q) = (%q, %v), want (%q, true)", wc.name, wc.raw, got, ok, wc.want)
 			}
 			lookups := 0
-			if got, isDir, ok := normalizeSubagentCandidatePath(wc.raw, winRoot, wc.base, winOpts, &lookups); !ok || isDir || got != wc.want {
+			if got, isDir, ok := normalizeSubagentCandidatePath(wc.raw, winRoot, wc.base, winOpts, &lookups, nil); !ok || isDir || got != wc.want {
 				t.Fatalf("normalizeSubagentCandidatePath(%s: %q) = (%q, %v, %v), want (%q, false, true)", wc.name, wc.raw, got, isDir, ok, wc.want)
 			}
 		}
@@ -5753,7 +5753,7 @@ func TestGuardBlockedNewGlobsPreToolUse(t *testing.T) {
 			t.Fatalf("lexicalPreToolUseRelPath(D: drive) = (%q, %v), want (\"\", false)", got, ok)
 		}
 		winLookups := 0
-		if got, _, ok := normalizeSubagentCandidatePath(`D:internal\langlex\profile.go`, winRoot, winRoot, winOpts, &winLookups); ok || got != "" {
+		if got, _, ok := normalizeSubagentCandidatePath(`D:internal\langlex\profile.go`, winRoot, winRoot, winOpts, &winLookups, nil); ok || got != "" {
 			t.Fatalf("normalizeSubagentCandidatePath(D: drive) = (%q, %v), want (\"\", false)", got, ok)
 		}
 		// Verify native-vs-simulated host symlink gating: matching host OS family allows
@@ -5774,7 +5774,7 @@ func TestGuardBlockedNewGlobsPreToolUse(t *testing.T) {
 		}
 		if wantWinHost {
 			simPosixLookups := 0
-			if got, _, ok := normalizeSubagentCandidatePath("/other/internal/langlex/profile.go", "/repo", "/repo", GuardOptions{Platform: "linux"}, &simPosixLookups); ok || got != "" || simPosixLookups != 0 {
+			if got, _, ok := normalizeSubagentCandidatePath("/other/internal/langlex/profile.go", "/repo", "/repo", GuardOptions{Platform: "linux"}, &simPosixLookups, nil); ok || got != "" || simPosixLookups != 0 {
 				t.Fatalf("simulated Platform=linux on windows = (%q, %v, lookups=%d), want (\"\", false, 0)", got, ok, simPosixLookups)
 			}
 		}
@@ -5869,6 +5869,385 @@ func TestGuardBlockedNewGlobsPreToolUse(t *testing.T) {
 		}), dOpts)
 		if err != nil || decDangSub.Decision != GuardDecisionDeny || decDangSub.Rule != "blocked_new_globs" {
 			t.Fatalf("write_file dangling leaf symlink subdir dotdot = (%+v, %v), want deny/blocked_new_globs", decDangSub, err)
+		}
+	})
+
+	t.Run("InlineExistenceDedupAndAbsCanonicalizeMemoization", func(t *testing.T) {
+		secRepo, secHome, secEnv := initTestGitRepo(t, blockedTOML)
+		writeTestFile(t, filepath.Join(secRepo, ".stewardkit", "specialists", "backend", "SKILL.md"), "---\nname: backend\n---\n# Backend\n", 0o644)
+		secOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: secHome, Env: secEnv, Now: preOpts.Now}
+
+		// PRE200-SEC-1(a): 65 distinct existing matched files do NOT exhaust the 64 blocked-hit cap.
+		var existing65 strings.Builder
+		existing65.WriteString(boundPrefix)
+		existing65.WriteString("Review existing matched files:\n")
+		for i := 0; i < 65; i++ {
+			rel := fmt.Sprintf("internal/langlex/existing_%02d.go", i)
+			writeTestFile(t, filepath.Join(secRepo, filepath.FromSlash(rel)), "package langlex\n", 0o644)
+			existing65.WriteString("- `")
+			existing65.WriteString(rel)
+			existing65.WriteString("`\n")
+		}
+		decExistOnly, err := EvaluateGuard(ctx, secRepo, mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   existing65.String(),
+			},
+		}), secOpts)
+		if err != nil || decExistOnly.Decision != GuardDecisionAllow {
+			t.Fatalf("65 distinct existing matched files only = (%+v, %v), want allow", decExistOnly, err)
+		}
+		decExistPlusNew, err := EvaluateGuard(ctx, secRepo, mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   existing65.String() + "Then create `internal/langlex/new_after_65.go`.\n",
+			},
+		}), secOpts)
+		if err != nil || decExistPlusNew.Decision != GuardDecisionDeny || decExistPlusNew.Rule != "blocked_new_globs" {
+			t.Fatalf("65 distinct existing matched files + 1 new blocked = (%+v, %v), want deny/blocked_new_globs", decExistPlusNew, err)
+		}
+		if !strings.Contains(decExistPlusNew.Reason, "internal/langlex/new_after_65.go") {
+			t.Errorf("65 distinct existing + 1 new deny reason missing new_after_65.go: %q", decExistPlusNew.Reason)
+		}
+
+		// PRE200-SEC-1(b): 65 ASCII case variants of 1 existing matched file on simulated darwin/windows
+		// and native host followed by 1 genuinely new blocked file -> deny (blocked_new_globs).
+		writeTestFile(t, filepath.Join(secRepo, "internal", "langlex", "existing_case.go"), "package langlex\n", 0o644)
+		var caseVariants strings.Builder
+		caseVariants.WriteString(boundPrefix)
+		caseVariants.WriteString("Compare variants:\n")
+		baseStem := []byte("existing_case")
+		for mask := 0; mask < 65; mask++ {
+			stem := append([]byte(nil), baseStem...)
+			for bit := 0; bit < 7; bit++ {
+				if mask&(1<<bit) != 0 {
+					stem[bit] -= 'a' - 'A'
+				}
+			}
+			caseVariants.WriteString("internal/langlex/")
+			caseVariants.Write(stem)
+			caseVariants.WriteString(".go ")
+		}
+		for _, plat := range []string{"darwin", "windows", ""} {
+			platOpts := secOpts
+			platOpts.Platform = plat
+			if plat == "darwin" || plat == "windows" {
+				decCaseOnly, cerr := EvaluateGuard(ctx, secRepo, mustJSON(t, GuardInput{
+					HookEventName: GuardEventPreToolUse,
+					ToolName:      "invoke_subagent",
+					ToolInput: map[string]any{
+						"TypeName": "self",
+						"Prompt":   caseVariants.String(),
+					},
+				}), platOpts)
+				if cerr != nil || decCaseOnly.Decision != GuardDecisionAllow {
+					t.Fatalf("65 case variants only (platform=%q) = (%+v, %v), want allow", plat, decCaseOnly, cerr)
+				}
+			}
+			decCasePlusNew, cerr := EvaluateGuard(ctx, secRepo, mustJSON(t, GuardInput{
+				HookEventName: GuardEventPreToolUse,
+				ToolName:      "invoke_subagent",
+				ToolInput: map[string]any{
+					"TypeName": "self",
+					"Prompt":   caseVariants.String() + "\nCreate internal/langlex/new_after_case.go now.",
+				},
+			}), platOpts)
+			if cerr != nil || decCasePlusNew.Decision != GuardDecisionDeny || decCasePlusNew.Rule != "blocked_new_globs" {
+				t.Fatalf("65 case variants + 1 new blocked (platform=%q) = (%+v, %v), want deny/blocked_new_globs", plat, decCasePlusNew, cerr)
+			}
+			if plat == "darwin" || plat == "windows" {
+				if !strings.Contains(decCasePlusNew.Reason, "internal/langlex/new_after_case.go") {
+					t.Errorf("65 case variants + 1 new (platform=%q) missing new_after_case.go: %q", plat, decCasePlusNew.Reason)
+				}
+			}
+		}
+
+		// >256 backticked tokens must NOT skip a later quoted blocked path containing spaces.
+		var manyBackticks strings.Builder
+		manyBackticks.WriteString(boundPrefix)
+		for i := 0; i < 270; i++ {
+			fmt.Fprintf(&manyBackticks, "`code_token_%d` ", i)
+		}
+		manyBackticks.WriteString(`Then create "internal/langlex/spaced new.go" in this change.`)
+		decSpacedAfterBackticks, err := EvaluateGuard(ctx, secRepo, mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   manyBackticks.String(),
+			},
+		}), secOpts)
+		if err != nil || decSpacedAfterBackticks.Decision != GuardDecisionDeny || decSpacedAfterBackticks.Rule != "blocked_new_globs" {
+			t.Fatalf(">256 backticks + quoted spaced blocked path = (%+v, %v), want deny/blocked_new_globs", decSpacedAfterBackticks, err)
+		}
+		if !strings.Contains(decSpacedAfterBackticks.Reason, "internal/langlex/spaced new.go") {
+			t.Errorf(">256 backticks + quoted spaced blocked path reason missing target: %q", decSpacedAfterBackticks.Reason)
+		}
+
+		// >512 unique existing matched paths fail closed via the bounded inspection budget.
+		var overInspections strings.Builder
+		overInspections.WriteString(boundPrefix)
+		for i := 0; i < maxSubagentBlockedNewInspections+1; i++ {
+			rel := fmt.Sprintf("internal/langlex/insp_%03d.go", i)
+			writeTestFile(t, filepath.Join(secRepo, filepath.FromSlash(rel)), "package langlex\n", 0o644)
+			overInspections.WriteString(rel)
+			overInspections.WriteByte(' ')
+		}
+		decOverInsp, err := EvaluateGuard(ctx, secRepo, mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   overInspections.String(),
+			},
+		}), secOpts)
+		if err != nil || decOverInsp.Decision != GuardDecisionDeny || decOverInsp.Rule != "blocked_new_globs" {
+			t.Fatalf(">512 unique matched paths = (%+v, %v), want fail-closed deny/blocked_new_globs", decOverInsp, err)
+		}
+
+		// PRE200-SEC-2: 100 unrelated Go stack-trace external abs paths sharing parent dirs
+		// memoize parent canonicalization, never cause false-positive denies (even when >256
+		// distinct external dirs exhaust absLookups), and still catch a trailing symlink-aliased
+		// repo blocked new path.
+		extBase := t.TempDir()
+		sharedDirs := []string{"runtime", "net/http", "crypto/tls", "encoding/json", "sync"}
+		var stack100 strings.Builder
+		stack100.WriteString(boundPrefix)
+		stack100.WriteString("Goroutine panic stack trace:\n")
+		stackPaths := make([]string, 0, 100)
+		for dIdx, sd := range sharedDirs {
+			dirPath := filepath.Join(extBase, filepath.FromSlash(sd))
+			if err := os.MkdirAll(dirPath, 0o755); err != nil {
+				t.Fatalf("mkdir external stack dir: %v", err)
+			}
+			for fIdx := 0; fIdx < 20; fIdx++ {
+				p := filepath.Join(dirPath, fmt.Sprintf("frame_%02d_%02d.go", dIdx, fIdx))
+				stackPaths = append(stackPaths, p)
+				fmt.Fprintf(&stack100, "\t%s:%d +0x1a\n", p, 10+fIdx)
+			}
+		}
+
+		// Verify parent-dir memoization keeps absLookups <= number of distinct shared parent dirs (5).
+		memoLookups := 0
+		memoCache := make(map[string]string, 16)
+		for _, sp := range stackPaths {
+			if _, _, ok := normalizeSubagentCandidatePath(sp, secRepo, secRepo, secOpts, &memoLookups, memoCache); ok {
+				t.Fatalf("external stack path %q unexpectedly normalized inside repo", sp)
+			}
+		}
+		if memoLookups > len(sharedDirs) {
+			t.Fatalf("parent-dir memoization consumed %d abs lookups for %d shared dirs, want <= %d", memoLookups, len(sharedDirs), len(sharedDirs))
+		}
+
+		// 100 unrelated external stack paths with NO blocked path -> ALLOW (zero false positive).
+		decStackClean, err := EvaluateGuard(ctx, secRepo, mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   stack100.String() + "Analyze the panic and suggest a fix in README.md.",
+			},
+		}), secOpts)
+		if err != nil || decStackClean.Decision != GuardDecisionAllow {
+			t.Fatalf("100 external stack paths with no blocked path = (%+v, %v), want allow", decStackClean, err)
+		}
+
+		// >256 distinct external parent dirs (exhausting absLookups) with NO blocked path -> ALLOW (fail-open on absLookups).
+		var overAbsDirs strings.Builder
+		overAbsDirs.WriteString(boundPrefix)
+		for i := 0; i < maxSubagentAbsCanonicalizeLookups+16; i++ {
+			fmt.Fprintf(&overAbsDirs, "%s:%d\n", filepath.Join(extBase, fmt.Sprintf("pkg_%03d", i), "file.go"), i+1)
+		}
+		decOverAbsClean, err := EvaluateGuard(ctx, secRepo, mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   overAbsDirs.String() + "Summarize stack trace.",
+			},
+		}), secOpts)
+		if err != nil || decOverAbsClean.Decision != GuardDecisionAllow {
+			t.Fatalf(">256 distinct external abs paths with no blocked path = (%+v, %v), want allow", decOverAbsClean, err)
+		}
+
+		if runtime.GOOS != "windows" {
+			aliasParent := t.TempDir()
+			aliasRepo := filepath.Join(aliasParent, "repo_alias")
+			if err := os.Symlink(secRepo, aliasRepo); err != nil {
+				t.Fatalf("symlink aliasRepo -> secRepo: %v", err)
+			}
+			aliasedBlocked := filepath.Join(aliasRepo, "internal", "langlex", "aliased_after_stack.go")
+			decStackPlusBlocked, err := EvaluateGuard(ctx, secRepo, mustJSON(t, GuardInput{
+				HookEventName: GuardEventPreToolUse,
+				ToolName:      "invoke_subagent",
+				ToolInput: map[string]any{
+					"TypeName": "self",
+					"Prompt":   stack100.String() + "Then create `" + aliasedBlocked + "`.\n",
+				},
+			}), secOpts)
+			if err != nil || decStackPlusBlocked.Decision != GuardDecisionDeny || decStackPlusBlocked.Rule != "blocked_new_globs" {
+				t.Fatalf("100 external stack paths + symlink-aliased blocked new path = (%+v, %v), want deny/blocked_new_globs", decStackPlusBlocked, err)
+			}
+			if !strings.Contains(decStackPlusBlocked.Reason, "internal/langlex/aliased_after_stack.go") {
+				t.Errorf("stack + symlink-aliased blocked deny reason missing target: %q", decStackPlusBlocked.Reason)
+			}
+		}
+	})
+
+	t.Run("StreamingDelimTokenScanShortCircuitTrailingAndEdgeParity", func(t *testing.T) {
+		linearBudget := testutil.LinearBudget(5 * time.Second)
+		// ~900 KiB of dense short delimited tokens (>250k tokens, safely under 1 MiB scan cap).
+		denseFiller := strings.Repeat("`a`", 300000)
+
+		// 1. Adversarial dense-delimiter ~900 KiB prompt with a leading blocked target before
+		//    ~300k short delimited tokens completes quickly within LinearBudget, and a burst of
+		//    maxSubagentBlockedNewCandidates leading targets short-circuits immediately before the tail.
+		leadingPrompt := boundPrefix + "Create `internal/testparsers/leading dense.go` then inspect " + denseFiller
+		if len(leadingPrompt) > maxSubagentPromptScanBytes {
+			t.Fatalf("leadingPrompt length %d exceeded scan cap %d", len(leadingPrompt), maxSubagentPromptScanBytes)
+		}
+		startLead := time.Now()
+		decLead, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   leadingPrompt,
+			},
+		}), preOpts)
+		if elapsed := time.Since(startLead); elapsed > linearBudget {
+			t.Errorf("leading blocked + 900 KiB dense delimiters took %s (expected <= %v)", elapsed, linearBudget)
+		}
+		if err != nil || decLead.Decision != GuardDecisionDeny || decLead.Rule != "blocked_new_globs" {
+			t.Fatalf("leading blocked + dense delimiters = (%+v, %v), want deny/blocked_new_globs", decLead, err)
+		}
+		if !strings.Contains(decLead.Reason, "internal/testparsers/leading dense.go") {
+			t.Errorf("leading blocked deny reason missing target: %q", decLead.Reason)
+		}
+
+		var capLeadBuf strings.Builder
+		capLeadBuf.WriteString(boundPrefix)
+		for i := 0; i < maxSubagentBlockedNewCandidates; i++ {
+			fmt.Fprintf(&capLeadBuf, "`internal/testparsers/lead_%02d.go` ", i)
+		}
+		capLeadBuf.WriteString(denseFiller)
+		if capLeadBuf.Len() > maxSubagentPromptScanBytes {
+			t.Fatalf("capLeadBuf length %d exceeded scan cap %d", capLeadBuf.Len(), maxSubagentPromptScanBytes)
+		}
+		startCapLead := time.Now()
+		decCapLead, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   capLeadBuf.String(),
+			},
+		}), preOpts)
+		if elapsed := time.Since(startCapLead); elapsed > linearBudget {
+			t.Errorf("cap-saturated leading blocked + 900 KiB dense delimiters took %s (expected <= %v)", elapsed, linearBudget)
+		}
+		if err != nil || decCapLead.Decision != GuardDecisionDeny || decCapLead.Rule != "blocked_new_globs" {
+			t.Fatalf("cap-saturated leading blocked + dense delimiters = (%+v, %v), want deny/blocked_new_globs", decCapLead, err)
+		}
+
+		// 2. Adversarial dense-delimiter ~900 KiB prompt with ~300k short delimited tokens followed
+		//    by a trailing spaced blocked target (only extractable via the delimited token pass, not
+		//    FieldsSeq) catches the trailing target without hitting any premature match cap.
+		trailingPrompt := boundPrefix + denseFiller + " then create `internal/testparsers/trailing dense.go`."
+		if len(trailingPrompt) > maxSubagentPromptScanBytes {
+			t.Fatalf("trailingPrompt length %d exceeded scan cap %d", len(trailingPrompt), maxSubagentPromptScanBytes)
+		}
+		startTrail := time.Now()
+		decTrail, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "invoke_subagent",
+			ToolInput: map[string]any{
+				"TypeName": "self",
+				"Prompt":   trailingPrompt,
+			},
+		}), preOpts)
+		if elapsed := time.Since(startTrail); elapsed > linearBudget {
+			t.Errorf("900 KiB dense delimiters + trailing blocked took %s (expected <= %v)", elapsed, linearBudget)
+		}
+		if err != nil || decTrail.Decision != GuardDecisionDeny || decTrail.Rule != "blocked_new_globs" {
+			t.Fatalf("dense delimiters + trailing blocked = (%+v, %v), want deny/blocked_new_globs", decTrail, err)
+		}
+		if !strings.Contains(decTrail.Reason, "internal/testparsers/trailing dense.go") {
+			t.Errorf("trailing blocked deny reason missing target: %q", decTrail.Reason)
+		}
+
+		// 3. Edge-case parity: empty adjacent delimiters, nested parentheses, and newline-broken
+		//    quotes before a spaced blocked token match identically to FindAllStringSubmatch.
+		edgeCases := []struct {
+			name   string
+			suffix string
+			want   string
+		}{
+			{
+				name:   "empty_adjacent_backticks_newline",
+				suffix: "``\n`internal/testparsers/empty bt.go`",
+				want:   "internal/testparsers/empty bt.go",
+			},
+			{
+				name:   "empty_adjacent_double_quotes",
+				suffix: `"""internal/testparsers/empty dq.go"`,
+				want:   "internal/testparsers/empty dq.go",
+			},
+			{
+				name:   "empty_adjacent_parens",
+				suffix: "()(internal/testparsers/empty paren.go)",
+				want:   "internal/testparsers/empty paren.go",
+			},
+			{
+				name:   "nested_parentheses",
+				suffix: "(outer ((internal/testparsers/nested paren.go)) tail)",
+				want:   "internal/testparsers/nested paren.go",
+			},
+			{
+				name:   "newline_broken_double_quote",
+				suffix: "\"unclosed line one\n\"internal/testparsers/nl dq.go\"",
+				want:   "internal/testparsers/nl dq.go",
+			},
+			{
+				name:   "newline_broken_single_quote",
+				suffix: "'unclosed line one\n'internal/testparsers/nl sq.go'",
+				want:   "internal/testparsers/nl sq.go",
+			},
+			{
+				name:   "symmetric_backtick_odd_pairing_recovery",
+				suffix: "`a` foo.bar `internal/testparsers/odd bt.go`",
+				want:   "internal/testparsers/odd bt.go",
+			},
+			{
+				name:   "symmetric_double_quote_odd_pairing_recovery",
+				suffix: `"a" foo.bar "internal/testparsers/odd dq.go"`,
+				want:   "internal/testparsers/odd dq.go",
+			},
+			{
+				name:   "symmetric_single_quote_odd_pairing_recovery",
+				suffix: "'a' foo.bar 'internal/testparsers/odd sq.go'",
+				want:   "internal/testparsers/odd sq.go",
+			},
+		}
+		for _, tc := range edgeCases {
+			decEdge, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				HookEventName: GuardEventPreToolUse,
+				ToolName:      "invoke_subagent",
+				ToolInput: map[string]any{
+					"TypeName": "self",
+					"Prompt":   boundPrefix + tc.suffix,
+				},
+			}), preOpts)
+			if err != nil || decEdge.Decision != GuardDecisionDeny || decEdge.Rule != "blocked_new_globs" {
+				t.Fatalf("edge case %s = (%+v, %v), want deny/blocked_new_globs", tc.name, decEdge, err)
+			}
+			if !strings.Contains(decEdge.Reason, tc.want) {
+				t.Errorf("edge case %s deny reason missing %q: %q", tc.name, tc.want, decEdge.Reason)
+			}
 		}
 	})
 }
@@ -6333,25 +6712,128 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 			}
 		}
 
-		// Oversized prompt (> maxSubagentPromptScanBytes) stays bounded and linear-time without hanging.
-		largePad := strings.Repeat("word ", (maxSubagentPromptScanBytes/5)+1024)
+		// PRE200-SEC-2: ~300 KiB prompts (<= 1 MiB) and 260 KiB brief + tasks are fully scanned
+		// past byte 262,144 within LinearBudget, while > 1 MiB direct Go payloads fail closed.
+		linearBudget := testutil.LinearBudget(5 * time.Second)
+		pad300K := strings.Repeat("word ", (300<<10)/5)
+
+		// 1. Clean ~300 KiB prompt with read-only command past 256 KiB -> ALLOWED cleanly.
+		startClean300K := time.Now()
 		decLargeClean, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 			ToolName:  "Agent",
-			ToolInput: map[string]any{"prompt": gitHeader + largePad + "\nstewardkit check-bar --json"},
+			ToolInput: map[string]any{"prompt": gitHeader + pad300K + "\nstewardkit check-bar --json"},
 		}), preOpts)
 		if err != nil || decLargeClean.Decision != GuardDecisionAllow {
-			t.Fatalf("large clean git-workflow prompt = (%+v, %v), want allow", decLargeClean, err)
+			t.Fatalf("300 KiB clean git-workflow prompt = (%+v, %v), want allow", decLargeClean, err)
 		}
+		if elapsed := time.Since(startClean300K); elapsed > linearBudget {
+			t.Errorf("300 KiB clean prompt took %s (budget %s)", elapsed, linearBudget)
+		}
+
+		// 2. ~300 KiB prompt carrying mutating command past byte 262,144 -> DENIED.
+		startMut300K := time.Now()
 		decLargeMut, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 			ToolName:  "Agent",
-			ToolInput: map[string]any{"prompt": gitHeader + "Run stewardkit nits archive.\n" + largePad},
+			ToolInput: map[string]any{"prompt": gitHeader + pad300K + "\nRun stewardkit nits archive."},
 		}), preOpts)
-		if err != nil || decLargeMut.Decision != GuardDecisionDeny || decLargeMut.Rule != "subagent_domain_mismatch" {
-			t.Fatalf("large mutating git-workflow prompt = (%+v, %v), want deny/subagent_domain_mismatch", decLargeMut, err)
+		if err != nil || decLargeMut.Decision != GuardDecisionDeny || decLargeMut.Rule != "subagent_domain_mismatch" || !strings.Contains(decLargeMut.Reason, "stewardkit nits archive") {
+			t.Fatalf("300 KiB prompt with mutating cmd past 256 KiB = (%+v, %v), want deny/subagent_domain_mismatch", decLargeMut, err)
+		}
+		if elapsed := time.Since(startMut300K); elapsed > linearBudget {
+			t.Errorf("300 KiB mutating prompt took %s (budget %s)", elapsed, linearBudget)
+		}
+
+		// 3. ~300 KiB prompt carrying second Loaded skill: domain past byte 262,144 -> DENIED.
+		startBundle300K := time.Now()
+		decLargeBundle, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"prompt": gitHeader + pad300K + "\nLoaded skill: stewardkit-tailored-documentation (.stewardkit/specialists/documentation/SKILL.md) [tailored]",
+			},
+		}), preOpts)
+		if err != nil || decLargeBundle.Decision != GuardDecisionDeny || decLargeBundle.Rule != "subagent_domain_mismatch" || !strings.Contains(decLargeBundle.Reason, "documentation") {
+			t.Fatalf("300 KiB prompt with second domain past 256 KiB = (%+v, %v), want deny/subagent_domain_mismatch", decLargeBundle, err)
+		}
+		if elapsed := time.Since(startBundle300K); elapsed > linearBudget {
+			t.Errorf("300 KiB multi-domain prompt took %s (budget %s)", elapsed, linearBudget)
+		}
+
+		// 4. ~300 KiB prompt and 260 KiB swarm brief + tasks carrying mutating cmd, second domain,
+		//    and blocked_new_globs path past byte 262,144 -> all DENIED.
+		blockedSpecTOML := strings.Replace(
+			repoSpecTOML,
+			`protected_files = ["docs/intent.md"]`,
+			`protected_files = ["docs/intent.md"]`+"\n"+`blocked_new_globs = ["internal/langlex/**"]`,
+			1,
+		)
+		bRepo, bHome, bEnv := initTestGitRepo(t, blockedSpecTOML)
+		writeTestFile(t, filepath.Join(bRepo, ".stewardkit", "specialists", "git-workflow", "SKILL.md"), "---\nname: stewardkit-tailored-git-workflow\ndomain: git-workflow\n---\n# Git Workflow\n", 0o644)
+		writeTestFile(t, filepath.Join(bRepo, ".stewardkit", "specialists", "documentation", "SKILL.md"), "---\nname: stewardkit-tailored-documentation\ndomain: documentation\n---\n# Documentation\n", 0o644)
+		bOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: bHome, Env: bEnv}
+
+		startBlocked300K := time.Now()
+		decBlocked300K, err := EvaluateGuard(ctx, bRepo, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": gitHeader + pad300K + "\nCreate internal/langlex/past_256k.go now."},
+		}), bOpts)
+		if err != nil || decBlocked300K.Decision != GuardDecisionDeny || decBlocked300K.Rule != "blocked_new_globs" || !strings.Contains(decBlocked300K.Reason, "internal/langlex/past_256k.go") {
+			t.Fatalf("300 KiB prompt with blocked_new_globs past 256 KiB = (%+v, %v), want deny/blocked_new_globs", decBlocked300K, err)
+		}
+		if elapsed := time.Since(startBlocked300K); elapsed > linearBudget {
+			t.Errorf("300 KiB blocked_new_globs prompt took %s (budget %s)", elapsed, linearBudget)
+		}
+
+		pad260K := strings.Repeat("word ", (260<<10)/5)
+		swarmTailCases := []struct {
+			name     string
+			task     string
+			wantRule string
+			wantSub  string
+		}{
+			{"mutating_cmd", "Run stewardkit nits archive.", "subagent_domain_mismatch", "stewardkit nits archive"},
+			{"second_domain", "Loaded skill: stewardkit-tailored-documentation (.stewardkit/specialists/documentation/SKILL.md)", "subagent_domain_mismatch", "documentation"},
+			{"blocked_new_glob", "Create internal/langlex/swarm_past_256k.go now.", "blocked_new_globs", "internal/langlex/swarm_past_256k.go"},
+		}
+		for _, tc := range swarmTailCases {
+			startSwarm := time.Now()
+			decSwarmTail, serr := EvaluateGuard(ctx, bRepo, mustJSON(t, GuardInput{
+				ToolName: "swarm",
+				ToolInput: map[string]any{
+					"action": "add",
+					"name":   "tail-" + tc.name,
+					"brief":  gitHeader + pad260K,
+					"tasks":  []any{tc.task},
+				},
+			}), bOpts)
+			if serr != nil || decSwarmTail.Decision != GuardDecisionDeny || decSwarmTail.Rule != tc.wantRule || !strings.Contains(decSwarmTail.Reason, tc.wantSub) {
+				t.Fatalf("260 KiB swarm brief + task (%s) = (%+v, %v), want deny/%s containing %q", tc.name, decSwarmTail, serr, tc.wantRule, tc.wantSub)
+			}
+			if elapsed := time.Since(startSwarm); elapsed > linearBudget {
+				t.Errorf("260 KiB swarm brief + task (%s) took %s (budget %s)", tc.name, elapsed, linearBudget)
+			}
+		}
+
+		// 5. > 1 MiB prompt passed directly to EvaluateGuard FAILS CLOSED (DENY).
+		over1MiB := strings.Repeat("word ", (maxSubagentPromptScanBytes/5)+1024)
+		decOver1MiB, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": gitHeader + over1MiB + "\nstewardkit check-bar --json"},
+		}), preOpts)
+		if err != nil || decOver1MiB.Decision != GuardDecisionDeny || decOver1MiB.Rule != "subagent_domain_mismatch" {
+			t.Fatalf("> 1 MiB direct Go prompt = (%+v, %v), want fail-closed deny/subagent_domain_mismatch", decOver1MiB, err)
+		}
+		// > 1 MiB prompt in single-agent mode with blocked_new_globs active also FAILS CLOSED (blocked_new_globs).
+		singleBlockedTOML := strings.Replace(blockedSpecTOML, `orchestration_mode = "subagents"`, `orchestration_mode = "single-agent"`, 1)
+		sbRepo, sbHome, sbEnv := initTestGitRepo(t, singleBlockedTOML)
+		decOver1MiBBlocked, err := EvaluateGuard(ctx, sbRepo, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": over1MiB + "\nInspect README.md"},
+		}), GuardOptions{Event: GuardEventPreToolUse, HomeDir: sbHome, Env: sbEnv})
+		if err != nil || decOver1MiBBlocked.Decision != GuardDecisionDeny || decOver1MiBBlocked.Rule != "blocked_new_globs" {
+			t.Fatalf("> 1 MiB single-agent blocked_new_globs prompt = (%+v, %v), want fail-closed deny/blocked_new_globs", decOver1MiBBlocked, err)
 		}
 
 		// R2-1: ~256 KiB single-line repeated "Loaded skill: " clauses must stay linear-time O(L).
-		linearBudget := testutil.LinearBudget(5 * time.Second)
 		repeatedLoaded := strings.Repeat("Loaded skill: ", (250<<10)/len("Loaded skill: "))
 
 		// (a) Real SKILL.md on line 1, ~256 KiB single line of repeated "Loaded skill: " on line 2 (no ".md" on line 2).
@@ -6567,6 +7049,62 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 			if strings.Contains(decPairMut.Reason, tc.canary) || strings.Contains(decPairMut.Reason, "bundling") || !strings.Contains(decPairMut.Reason, "stewardkit nits archive") {
 				t.Errorf("%s intermediate symlink was followed or misclassified: %q", tc.name, decPairMut.Reason)
 			}
+		}
+	})
+
+	t.Run("LoadedSkillCapFailClosedAndPassiveProseAllowed", func(t *testing.T) {
+		// 65 bogus/nonexistent SKILL.md paths across Loaded skill: lines -> fails closed (subagent_domain_mismatch).
+		var multiLineBogus strings.Builder
+		multiLineBogus.WriteString(gitHeader)
+		for i := 0; i < maxSubagentSkillPathChecks+1; i++ {
+			fmt.Fprintf(&multiLineBogus, "Loaded skill: bogus-%02d (nonexistent/domain-%02d/SKILL.md)\n", i, i)
+		}
+		multiLineBogus.WriteString("Run stewardkit check-bar --json.")
+		decMultiBogus, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": multiLineBogus.String()},
+		}), preOpts)
+		if err != nil || decMultiBogus.Decision != GuardDecisionDeny || decMultiBogus.Rule != "subagent_domain_mismatch" {
+			t.Fatalf("65 bogus Loaded skill: lines = (%+v, %v), want fail-closed deny/subagent_domain_mismatch", decMultiBogus, err)
+		}
+
+		// 65 bogus/nonexistent SKILL.md paths inside a single Loaded skill: clause -> fails closed (subagent_domain_mismatch).
+		var singleClauseBogus strings.Builder
+		singleClauseBogus.WriteString(gitHeader)
+		singleClauseBogus.WriteString("Loaded skill: many")
+		for i := 0; i < maxSubagentSkillPathChecks+1; i++ {
+			fmt.Fprintf(&singleClauseBogus, " (nonexistent/single-%02d/SKILL.md)", i)
+		}
+		singleClauseBogus.WriteString("\nRun stewardkit check-bar --json.")
+		decSingleBogus, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": singleClauseBogus.String()},
+		}), preOpts)
+		if err != nil || decSingleBogus.Decision != GuardDecisionDeny || decSingleBogus.Rule != "subagent_domain_mismatch" {
+			t.Fatalf("65 bogus paths in single Loaded skill: clause = (%+v, %v), want fail-closed deny/subagent_domain_mismatch", decSingleBogus, err)
+		}
+
+		// Passive prose outside Loaded skill: lines mentioning 70 SKILL.md paths must NOT falsely fail closed.
+		var passiveProse strings.Builder
+		for i := 0; i < maxSubagentSkillPathChecks+6; i++ {
+			fmt.Fprintf(&passiveProse, "Compare against nonexistent/passive-%02d/SKILL.md in docs.\n", i)
+		}
+		decPassiveExplicit, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": gitHeader + passiveProse.String() + "Run stewardkit check-bar --json."},
+		}), preOpts)
+		if err != nil || decPassiveExplicit.Decision != GuardDecisionAllow {
+			t.Fatalf("70 passive SKILL.md mentions with explicit Loaded skill: = (%+v, %v), want allow", decPassiveExplicit, err)
+		}
+		decPassiveTemplate, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"prompt": "Read .stewardkit/specialists/git-workflow/SKILL.md first.\nCite Loaded skill: <name> (<path>).\n" +
+					passiveProse.String() + "Run stewardkit check-bar --json.",
+			},
+		}), preOpts)
+		if err != nil || decPassiveTemplate.Decision != GuardDecisionAllow {
+			t.Fatalf("70 passive SKILL.md mentions with template Loaded skill: = (%+v, %v), want allow", decPassiveTemplate, err)
 		}
 	})
 }

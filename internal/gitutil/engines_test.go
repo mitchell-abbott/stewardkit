@@ -376,6 +376,540 @@ func TestStagedSnapshotAndChunkingHelpers(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("PRE200_SEC3_check_ancestors_symlink_nonregular_and_ignorecase", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+
+		hashBlob := func(t *testing.T, repo, body string) string {
+			t.Helper()
+			cmd := exec.Command("git", "-C", repo, "hash-object", "-w", "--stdin")
+			cmd.Env = CleanGitEnv()
+			cmd.Stdin = strings.NewReader(body)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git hash-object failed: %v\n%s", err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		// 1. Standalone 120000 symlinks at .stewardkit, docs, docs/findings, and monorepo subpath,
+		// plus 160000 gitlink at submod/dir, plus plain 100644 file at plain_parent.
+		repo := initTestGitRepoForEngines(t)
+		writeFileForEnginesTest(t, repo, "README.md", []byte("root\n"))
+		runGitForEnginesTest(t, repo, "add", "README.md")
+		runGitForEnginesTest(t, repo, "commit", "-m", "init")
+		headOID := strings.TrimSpace(runGitForEnginesTest(t, repo, "rev-parse", "HEAD"))
+		linkOID := hashBlob(t, repo, "/etc/passwd")
+		regOID := hashBlob(t, repo, "plain file\n")
+
+		runGitForEnginesTest(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+linkOID+",.stewardkit")
+		runGitForEnginesTest(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+linkOID+",docs")
+		runGitForEnginesTest(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+linkOID+",nested/findings")
+		runGitForEnginesTest(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+linkOID+",monosub")
+		runGitForEnginesTest(t, repo, "update-index", "--add", "--cacheinfo", "160000,"+headOID+",submod/dir")
+		runGitForEnginesTest(t, repo, "update-index", "--add", "--cacheinfo", "100644,"+regOID+",plain_parent")
+
+		snap, err := NewStagedSnapshot(repo, "", false)
+		if err != nil {
+			t.Fatalf("NewStagedSnapshot: %v", err)
+		}
+
+		// Plain 100644 regular file ancestor does NOT error (preserves ErrNotDirectory skip parity).
+		if err := snap.CheckAncestors(ctx, []string{"plain_parent/nits.md"}); err != nil {
+			t.Fatalf("CheckAncestors(plain_parent/nits.md) = %v, want nil", err)
+		}
+
+		for _, target := range []string{
+			".stewardkit/specialists",
+			".stewardkit/specialists/backend/SKILL.md",
+			"docs/findings.md",
+			"docs/nits",
+			"nested/findings/archive",
+			"monosub/docs/findings.md",
+		} {
+			if err := snap.CheckAncestors(ctx, []string{target}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("CheckAncestors(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+			if _, err := snap.LoadPrefix(ctx, target); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("LoadPrefix(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+			if _, err := snap.ReadBlobs(ctx, []string{target}, StagedBlobValidation{MaxBlobBytes: 1024}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("ReadBlobs(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+			if err := snap.StreamPrefixBlobs(ctx, target, StagedBlobValidation{MaxBlobBytes: 1024}, nil, func(StagedPrefixBlob) (bool, error) {
+				return true, nil
+			}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("StreamPrefixBlobs(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+		}
+
+		// Non-regular 160000 ancestor fails closed with ErrStagedNonRegular.
+		for _, target := range []string{"submod/dir/archive", "submod/dir/a.md"} {
+			if err := snap.CheckAncestors(ctx, []string{target}); !errors.Is(err, ErrStagedNonRegular) {
+				t.Errorf("CheckAncestors(%q) = %v, want ErrStagedNonRegular", target, err)
+			}
+			if _, err := snap.LoadPrefix(ctx, target); !errors.Is(err, ErrStagedNonRegular) {
+				t.Errorf("LoadPrefix(%q) = %v, want ErrStagedNonRegular", target, err)
+			}
+			if _, err := snap.ReadBlobs(ctx, []string{target}, StagedBlobValidation{MaxBlobBytes: 1024}); !errors.Is(err, ErrStagedNonRegular) {
+				t.Errorf("ReadBlobs(%q) = %v, want ErrStagedNonRegular", target, err)
+			}
+		}
+
+		// 2. core.ignorecase=true colliding 120000 ancestors (.STEWARDKIT, Docs, docs/Findings)
+		// alongside clean exact-case regular files.
+		icRepo := initTestGitRepoForEngines(t)
+		runGitForEnginesTest(t, icRepo, "config", "--local", "core.ignorecase", "true")
+		writeFileForEnginesTest(t, icRepo, ".stewardkit/specialists/backend/SKILL.md", []byte("# Backend\n"))
+		writeFileForEnginesTest(t, icRepo, "docs/findings.md", []byte("# Findings\n"))
+		writeFileForEnginesTest(t, icRepo, "docs/findings/archive/2026.md", []byte("# Archive\n"))
+		writeFileForEnginesTest(t, icRepo, "docs/nits/a.md", []byte("# Nits\n"))
+		runGitForEnginesTest(t, icRepo, "add", ".")
+		icLinkOID := hashBlob(t, icRepo, "/tmp/escape")
+		runGitForEnginesTest(t, icRepo, "update-index", "--add", "--cacheinfo", "120000,"+icLinkOID+",.STEWARDKIT")
+		runGitForEnginesTest(t, icRepo, "update-index", "--add", "--cacheinfo", "120000,"+icLinkOID+",Docs")
+		runGitForEnginesTest(t, icRepo, "update-index", "--add", "--cacheinfo", "120000,"+icLinkOID+",docs/Findings")
+
+		icSnap, err := OpenStagedSnapshot(ctx, icRepo)
+		if err != nil {
+			t.Fatalf("OpenStagedSnapshot(icRepo): %v", err)
+		}
+		if !icSnap.CaseInsensitive() {
+			t.Fatalf("expected CaseInsensitive()=true under core.ignorecase=true")
+		}
+		for _, target := range []string{
+			".stewardkit/specialists",
+			".stewardkit/specialists/backend/SKILL.md",
+			"docs/findings.md",
+			"docs/nits",
+			"docs/findings/archive",
+		} {
+			if err := icSnap.CheckAncestors(ctx, []string{target}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("icase CheckAncestors(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+			if _, err := icSnap.LoadPrefix(ctx, target); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("icase LoadPrefix(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+			if _, err := icSnap.ReadBlobs(ctx, []string{target}, StagedBlobValidation{MaxBlobBytes: 1024}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("icase ReadBlobs(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+			if err := icSnap.StreamPrefixBlobs(ctx, target, StagedBlobValidation{MaxBlobBytes: 1024}, nil, func(StagedPrefixBlob) (bool, error) {
+				return true, nil
+			}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Errorf("icase StreamPrefixBlobs(%q) = %v, want ErrSymlinkOrJunction", target, err)
+			}
+		}
+	})
+
+	t.Run("PERF1_CR1_exact_ancestor_query_and_noncanonical_loadprefix", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+
+		hashBlob := func(t *testing.T, repo, body string) string {
+			t.Helper()
+			cmd := exec.Command("git", "-C", repo, "hash-object", "-w", "--stdin")
+			cmd.Env = CleanGitEnv()
+			cmd.Stdin = strings.NewReader(body)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git hash-object failed: %v\n%s", err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		// 1. Normal directory with many staged children: CheckAncestors leaves
+		// len(snap.entries) == 0 and does NOT break subsequent LoadPaths + HasPrefixChildren.
+		repo1 := initTestGitRepoForEngines(t)
+		writeFileForEnginesTest(t, repo1, "packages/svc/docs/findings.md", []byte("# Findings\n"))
+		writeFileForEnginesTest(t, repo1, "packages/svc/docs/extra.md", []byte("# Extra\n"))
+		writeFileForEnginesTest(t, repo1, "packages/other/a.md", []byte("a\n"))
+		writeFileForEnginesTest(t, repo1, "packages/other/deep/b.md", []byte("b\n"))
+		writeFileForEnginesTest(t, repo1, "packages/other/deep/sub/c.md", []byte("c\n"))
+		runGitForEnginesTest(t, repo1, "add", ".")
+
+		snap1, err := NewStagedSnapshot(repo1, "", false)
+		if err != nil {
+			t.Fatalf("NewStagedSnapshot(repo1): %v", err)
+		}
+		if err := snap1.CheckAncestors(ctx, []string{"packages/svc/docs/findings.md"}); err != nil {
+			t.Fatalf("CheckAncestors(normal dir) = %v, want nil", err)
+		}
+		if len(snap1.entries) != 0 {
+			t.Fatalf("CheckAncestors(normal dir) populated %d entries (%+v), want 0", len(snap1.entries), snap1.entries)
+		}
+		if snap1.queried["packages"] || snap1.queried["packages/svc"] || snap1.queried["packages/svc/docs"] {
+			t.Fatalf("CheckAncestors erroneously poisoned s.queried: %+v", snap1.queried)
+		}
+		if !snap1.checkedAncestors["packages"] || !snap1.checkedAncestors["packages/svc"] || !snap1.checkedAncestors["packages/svc/docs"] {
+			t.Fatalf("CheckAncestors did not populate checkedAncestors: %+v", snap1.checkedAncestors)
+		}
+		// Subsequent LoadPaths + HasPrefixChildren MUST still load directory children.
+		if err := snap1.LoadPaths(ctx, []string{"packages/svc"}); err != nil {
+			t.Fatalf("LoadPaths(packages/svc): %v", err)
+		}
+		if child, ok := snap1.HasPrefixChildren("packages/svc"); !ok || child != "packages/svc/docs/extra.md" {
+			t.Fatalf("HasPrefixChildren(packages/svc) = (%q, %v), want (packages/svc/docs/extra.md, true)", child, ok)
+		}
+
+		// 2. Simultaneous multi-depth ancestors (a + a/b, m + m/n): normal dir at depth 0
+		// must NOT mask a 120000 symlink at a/b or 160000 gitlink at m/n.
+		repo2 := initTestGitRepoForEngines(t)
+		writeFileForEnginesTest(t, repo2, "a/sibling.md", []byte("sib\n"))
+		writeFileForEnginesTest(t, repo2, "a/deep/nested.md", []byte("deep\n"))
+		writeFileForEnginesTest(t, repo2, "m/sibling.md", []byte("msib\n"))
+		runGitForEnginesTest(t, repo2, "add", ".")
+		runGitForEnginesTest(t, repo2, "commit", "-m", "init")
+		headOID := strings.TrimSpace(runGitForEnginesTest(t, repo2, "rev-parse", "HEAD"))
+		linkOID2 := hashBlob(t, repo2, "/etc/passwd")
+		runGitForEnginesTest(t, repo2, "update-index", "--add", "--cacheinfo", "120000,"+linkOID2+",a/b")
+		runGitForEnginesTest(t, repo2, "update-index", "--add", "--cacheinfo", "160000,"+headOID+",m/n")
+
+		snap2a, err := NewStagedSnapshot(repo2, "", false)
+		if err != nil {
+			t.Fatalf("NewStagedSnapshot(repo2 a): %v", err)
+		}
+		if err := snap2a.CheckAncestors(ctx, []string{"a/b/c.md"}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("CheckAncestors(a/b/c.md) = %v, want ErrSymlinkOrJunction", err)
+		}
+		if _, leaked := snap2a.entries["a/sibling.md"]; leaked {
+			t.Fatalf("CheckAncestors(a/b/c.md) leaked normal-dir sibling a/sibling.md")
+		}
+
+		snap2b, err := NewStagedSnapshot(repo2, "", false)
+		if err != nil {
+			t.Fatalf("NewStagedSnapshot(repo2 b): %v", err)
+		}
+		if err := snap2b.CheckAncestors(ctx, []string{"m/n/c.md"}); !errors.Is(err, ErrStagedNonRegular) {
+			t.Fatalf("CheckAncestors(m/n/c.md) = %v, want ErrStagedNonRegular", err)
+		}
+		if _, leaked := snap2b.entries["m/sibling.md"]; leaked {
+			t.Fatalf("CheckAncestors(m/n/c.md) leaked normal-dir sibling m/sibling.md")
+		}
+
+		// 3. core.ignorecase=true colliding ancestors still fail closed without dumping children.
+		repo3 := initTestGitRepoForEngines(t)
+		runGitForEnginesTest(t, repo3, "config", "--local", "core.ignorecase", "true")
+		writeFileForEnginesTest(t, repo3, "docs/findings.md", []byte("# Findings\n"))
+		writeFileForEnginesTest(t, repo3, "docs/other/file.md", []byte("# Other\n"))
+		runGitForEnginesTest(t, repo3, "add", ".")
+		linkOID3 := hashBlob(t, repo3, "/tmp/escape")
+		runGitForEnginesTest(t, repo3, "update-index", "--add", "--cacheinfo", "120000,"+linkOID3+",Docs")
+
+		snap3, err := OpenStagedSnapshot(ctx, repo3)
+		if err != nil {
+			t.Fatalf("OpenStagedSnapshot(repo3): %v", err)
+		}
+		if err := snap3.CheckAncestors(ctx, []string{"docs/findings.md"}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("icase CheckAncestors(docs/findings.md) = %v, want ErrSymlinkOrJunction", err)
+		}
+		if _, leaked := snap3.entries["docs/other/file.md"]; leaked {
+			t.Fatalf("icase CheckAncestors leaked descendant docs/other/file.md")
+		}
+
+		// 4. Ancestor names with glob metacharacters (a[1], and a*b / a?b on POSIX).
+		repo4 := initTestGitRepoForEngines(t)
+		writeFileForEnginesTest(t, repo4, "README.md", []byte("init\n"))
+		runGitForEnginesTest(t, repo4, "add", "README.md")
+		runGitForEnginesTest(t, repo4, "commit", "-m", "init")
+		headOID4 := strings.TrimSpace(runGitForEnginesTest(t, repo4, "rev-parse", "HEAD"))
+		regOID4 := hashBlob(t, repo4, "hello\n")
+		linkOID4 := hashBlob(t, repo4, "/etc/passwd")
+		metaDirs := []string{"a[1]"}
+		metaLinks := []string{"s[1]"}
+		if runtime.GOOS != "windows" {
+			metaDirs = append(metaDirs, "a*b", "a?b")
+			metaLinks = append(metaLinks, "s*b", "s?b")
+		}
+		for _, d := range metaDirs {
+			runGitForEnginesTest(t, repo4, "update-index", "--add", "--cacheinfo", "100644,"+regOID4+","+d+"/child.md")
+			runGitForEnginesTest(t, repo4, "update-index", "--add", "--cacheinfo", "100644,"+regOID4+","+d+"/nested/deep.md")
+			runGitForEnginesTest(t, repo4, "update-index", "--add", "--cacheinfo", "120000,"+linkOID4+","+d+"/link")
+			runGitForEnginesTest(t, repo4, "update-index", "--add", "--cacheinfo", "160000,"+headOID4+","+d+"/submod")
+		}
+		for _, l := range metaLinks {
+			runGitForEnginesTest(t, repo4, "update-index", "--add", "--cacheinfo", "120000,"+linkOID4+","+l)
+		}
+
+		snap4, err := NewStagedSnapshot(repo4, "", false)
+		if err != nil {
+			t.Fatalf("NewStagedSnapshot(repo4): %v", err)
+		}
+		for _, d := range metaDirs {
+			if err := snap4.CheckAncestors(ctx, []string{d + "/nested/deep.md"}); err != nil {
+				t.Fatalf("CheckAncestors(%q) = %v, want nil", d+"/nested/deep.md", err)
+			}
+		}
+		if len(snap4.entries) != 0 {
+			t.Fatalf("CheckAncestors on glob-metachar normal dirs dumped %d entries (%+v), want 0", len(snap4.entries), snap4.entries)
+		}
+		for _, d := range metaDirs {
+			if err := snap4.CheckAncestors(ctx, []string{d + "/link/target.md"}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Fatalf("CheckAncestors(%q) = %v, want ErrSymlinkOrJunction", d+"/link/target.md", err)
+			}
+			if err := snap4.CheckAncestors(ctx, []string{d + "/submod/target.md"}); !errors.Is(err, ErrStagedNonRegular) {
+				t.Fatalf("CheckAncestors(%q) = %v, want ErrStagedNonRegular", d+"/submod/target.md", err)
+			}
+		}
+		for _, l := range metaLinks {
+			if err := snap4.CheckAncestors(ctx, []string{l + "/target.md"}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+				t.Fatalf("CheckAncestors(%q) = %v, want ErrSymlinkOrJunction", l+"/target.md", err)
+			}
+		}
+
+		// Verify atomic pair chunking never splits positive+exclude pathspecs across batches.
+		baseArgs := []string{"-c", "core.quotepath=false", "ls-files", "-s", "-z", "--"}
+		pairBatches := chunkAncestorPairPathspecs(
+			"/repo",
+			baseArgs,
+			[]string{"a[1]", "a*b", "a?b", `a\b`},
+			false,
+			EstimateCmdBytes("/repo", baseArgs)+70,
+		)
+		if len(pairBatches) < 2 {
+			t.Fatalf("expected multiple atomic pair batches, got %v", pairBatches)
+		}
+		var flattened []string
+		for idx, batch := range pairBatches {
+			if len(batch)%2 != 0 {
+				t.Fatalf("batch[%d] split a positive+exclude pair: %v", idx, batch)
+			}
+			flattened = append(flattened, batch...)
+		}
+		wantPairs := []string{
+			":(literal)a[1]", `:(exclude)a\[1]/*`,
+			":(literal)a*b", `:(exclude)a\*b/*`,
+			":(literal)a?b", `:(exclude)a\?b/*`,
+			`:(literal)a\b`, `:(exclude)a\\b/*`,
+		}
+		if !slices.Equal(flattened, wantPairs) {
+			t.Fatalf("chunkAncestorPairPathspecs flattened = %v, want %v", flattened, wantPairs)
+		}
+
+		// 5. CR-1: Non-canonical LoadPrefix & StreamPrefixBlobs against staged 120000 and 160000
+		// do NOT poison s.queried and fail closed immediately AND on subsequent CheckAncestors/ReadBlobs.
+		repo5 := initTestGitRepoForEngines(t)
+		writeFileForEnginesTest(t, repo5, "README.md", []byte("root\n"))
+		runGitForEnginesTest(t, repo5, "add", "README.md")
+		runGitForEnginesTest(t, repo5, "commit", "-m", "init")
+		headOID5 := strings.TrimSpace(runGitForEnginesTest(t, repo5, "rev-parse", "HEAD"))
+		linkOID5 := hashBlob(t, repo5, "/etc/passwd")
+		runGitForEnginesTest(t, repo5, "update-index", "--add", "--cacheinfo", "120000,"+linkOID5+",docs")
+		runGitForEnginesTest(t, repo5, "update-index", "--add", "--cacheinfo", "160000,"+headOID5+",submod")
+
+		checkNonCanonical := func(t *testing.T, base string, wantErr error) {
+			t.Helper()
+			// LoadPrefix(base + "/") and LoadPrefix("./" + base) must return the tainted entry
+			// (never empty) and must not poison s.queried for subsequent CheckAncestors/ReadBlobs.
+			for _, prefix := range []string{base + "/", "./" + base} {
+				s, err := NewStagedSnapshot(repo5, "", false)
+				if err != nil {
+					t.Fatalf("NewStagedSnapshot: %v", err)
+				}
+				entries, err := s.LoadPrefix(ctx, prefix)
+				if err != nil {
+					t.Fatalf("LoadPrefix(%q) unexpected err = %v", prefix, err)
+				}
+				if len(entries) != 1 || entries[0].GitPath != base || !entries[0].NonReg {
+					t.Fatalf("LoadPrefix(%q) = %+v, want single tainted entry for %q", prefix, entries, base)
+				}
+				if err := s.CheckAncestors(ctx, []string{base + "/findings.md"}); !errors.Is(err, wantErr) {
+					t.Fatalf("post-LoadPrefix(%q) CheckAncestors = %v, want %v", prefix, err, wantErr)
+				}
+				if _, err := s.ReadBlobs(ctx, []string{base + "/findings.md"}, StagedBlobValidation{MaxBlobBytes: 1024}); !errors.Is(err, wantErr) {
+					t.Fatalf("post-LoadPrefix(%q) ReadBlobs = %v, want %v", prefix, err, wantErr)
+				}
+			}
+
+			// LoadPrefix(base + "//sub/") must fail closed immediately AND on subsequent calls.
+			sDeep, err := NewStagedSnapshot(repo5, "", false)
+			if err != nil {
+				t.Fatalf("NewStagedSnapshot: %v", err)
+			}
+			if _, err := sDeep.LoadPrefix(ctx, base+"//sub/"); !errors.Is(err, wantErr) {
+				t.Fatalf("LoadPrefix(%q) = %v, want %v", base+"//sub/", err, wantErr)
+			}
+			if err := sDeep.CheckAncestors(ctx, []string{base + "/findings.md"}); !errors.Is(err, wantErr) {
+				t.Fatalf("post-deep-LoadPrefix CheckAncestors = %v, want %v", err, wantErr)
+			}
+			if _, err := sDeep.ReadBlobs(ctx, []string{base + "/findings.md"}, StagedBlobValidation{MaxBlobBytes: 1024}); !errors.Is(err, wantErr) {
+				t.Fatalf("post-deep-LoadPrefix ReadBlobs = %v, want %v", err, wantErr)
+			}
+
+			// StreamPrefixBlobs(base + "/") must fail closed immediately AND on subsequent calls.
+			sStream, err := NewStagedSnapshot(repo5, "", false)
+			if err != nil {
+				t.Fatalf("NewStagedSnapshot: %v", err)
+			}
+			if err := sStream.StreamPrefixBlobs(ctx, base+"/", StagedBlobValidation{MaxBlobBytes: 1024}, nil, func(StagedPrefixBlob) (bool, error) {
+				return true, nil
+			}); !errors.Is(err, wantErr) {
+				t.Fatalf("StreamPrefixBlobs(%q) = %v, want %v", base+"/", err, wantErr)
+			}
+			if err := sStream.CheckAncestors(ctx, []string{base + "/findings.md"}); !errors.Is(err, wantErr) {
+				t.Fatalf("post-StreamPrefixBlobs CheckAncestors = %v, want %v", err, wantErr)
+			}
+			if _, err := sStream.ReadBlobs(ctx, []string{base + "/findings.md"}, StagedBlobValidation{MaxBlobBytes: 1024}); !errors.Is(err, wantErr) {
+				t.Fatalf("post-StreamPrefixBlobs ReadBlobs = %v, want %v", err, wantErr)
+			}
+		}
+
+		checkNonCanonical(t, "docs", fsutil.ErrSymlinkOrJunction)
+		checkNonCanonical(t, "submod", ErrStagedNonRegular)
+	})
+
+	t.Run("SEC_R1_1_strip_terminal_controls_multiline_with_split", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name      string
+			prefix    string
+			suffix    string
+			wantClean string
+			wantSplit int
+		}{
+			{
+				name:      "both_empty",
+				prefix:    "",
+				suffix:    "",
+				wantClean: "",
+				wantSplit: 0,
+			},
+			{
+				name:      "split_at_zero_clean",
+				prefix:    "",
+				suffix:    "hello\nworld",
+				wantClean: "hello\nworld",
+				wantSplit: 0,
+			},
+			{
+				name:      "split_at_zero_dirty",
+				prefix:    "",
+				suffix:    "\x1b[31mred\x1b[0m",
+				wantClean: "red",
+				wantSplit: 0,
+			},
+			{
+				name:      "split_at_end_clean",
+				prefix:    "hello\tworld",
+				suffix:    "",
+				wantClean: "hello\tworld",
+				wantSplit: 11,
+			},
+			{
+				name:      "split_at_end_dirty",
+				prefix:    "ab\x1b[31m",
+				suffix:    "",
+				wantClean: "ab",
+				wantSplit: 2,
+			},
+			{
+				name:      "clean_ascii_fast_path",
+				prefix:    "hello ",
+				suffix:    "world\n",
+				wantClean: "hello world\n",
+				wantSplit: 6,
+			},
+			{
+				name:      "clean_prefix_dirty_suffix_at_seam",
+				prefix:    "hello ",
+				suffix:    "\x1b[31;1mworld",
+				wantClean: "hello world",
+				wantSplit: 6,
+			},
+			{
+				name:      "clean_prefix_and_suffix_head_dirty_tail",
+				prefix:    "hello ",
+				suffix:    "world\x1b[0m",
+				wantClean: "hello world",
+				wantSplit: 6,
+			},
+			{
+				name:      "dirty_prefix_clean_suffix",
+				prefix:    "\x1b[31mhi ",
+				suffix:    "there",
+				wantClean: "hi there",
+				wantSplit: 3,
+			},
+			{
+				name:      "cross_seam_osc_bel",
+				prefix:    "ab\x1b]8;;https://evil",
+				suffix:    ".example\x07click",
+				wantClean: "abclick",
+				wantSplit: 2,
+			},
+			{
+				name:      "cross_seam_osc_st",
+				prefix:    "ab\x1b]8;;https://evil",
+				suffix:    ".example\x1b\\click",
+				wantClean: "abclick",
+				wantSplit: 2,
+			},
+			{
+				name:      "cross_seam_osc_split_st_bytes",
+				prefix:    "ab\x1b]8;;https://evil\x1b",
+				suffix:    "\\click",
+				wantClean: "abclick",
+				wantSplit: 2,
+			},
+			{
+				name:      "cross_seam_csi_after_esc",
+				prefix:    "ab\x1b",
+				suffix:    "[31;1mred",
+				wantClean: "abred",
+				wantSplit: 2,
+			},
+			{
+				name:      "cross_seam_csi_mid_params",
+				prefix:    "ab\x1b[31;",
+				suffix:    "1mred",
+				wantClean: "abred",
+				wantSplit: 2,
+			},
+			{
+				name:      "cross_seam_dcs",
+				prefix:    "ab\x1bP1$r",
+				suffix:    "payload\x1b\\ok",
+				wantClean: "abok",
+				wantSplit: 2,
+			},
+			{
+				name:      "cross_seam_unterminated_osc",
+				prefix:    "ab\x1b]8;;unterminated",
+				suffix:    "tail",
+				wantClean: "ab",
+				wantSplit: 2,
+			},
+			{
+				name:      "cross_seam_crlf",
+				prefix:    "line1\r",
+				suffix:    "\nline2",
+				wantClean: "line1\nline2",
+				wantSplit: 6,
+			},
+			{
+				name:      "utf8_prefix_and_suffix",
+				prefix:    "héllo ",
+				suffix:    "wörld",
+				wantClean: "héllo wörld",
+				wantSplit: len("héllo "),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				gotClean, gotSplit := StripTerminalControlsMultilineWithSplit(tc.prefix, tc.suffix)
+				if gotClean != tc.wantClean || gotSplit != tc.wantSplit {
+					t.Errorf("StripTerminalControlsMultilineWithSplit(%q, %q) = (%q, %d), want (%q, %d)",
+						tc.prefix, tc.suffix, gotClean, gotSplit, tc.wantClean, tc.wantSplit)
+				}
+				if gotSplit < 0 || gotSplit > len(gotClean) {
+					t.Errorf("splitOffset %d out of bounds for len(clean)=%d", gotSplit, len(gotClean))
+				}
+				if singlePass := StripTerminalControlsMultiline(tc.prefix + tc.suffix); gotClean != singlePass {
+					t.Errorf("clean %q != StripTerminalControlsMultiline(prefix+suffix) %q", gotClean, singlePass)
+				}
+			})
+		}
+	})
 }
 
 func TestPorcelainStatusAndParsers(t *testing.T) {

@@ -917,6 +917,7 @@ func decodeStrictFrontmatterYAML(
 		}
 
 		rawKey := kn.Value
+		addDecoded(rawKey)
 		lowerKey := strings.ToLower(rawKey)
 		if seenKeys[lowerKey] {
 			addErr("duplicate_frontmatter_key", "", fmt.Sprintf("duplicate frontmatter key %q on line %d", sanitizeFact(rawKey), lineNo))
@@ -1808,6 +1809,44 @@ func buildWrappedParagraphs(
 		cur = cur[:0]
 	}
 
+	processLine := func(visible, sec string, rawBlank bool) {
+		trimmed := strings.TrimSpace(visible)
+		if trimmed == "" {
+			if rawBlank {
+				flush()
+			}
+			return
+		}
+		if _, _, isHeading := parseATXHeading(trimmed); isHeading {
+			flush()
+			return
+		}
+		if listItemLeadRE.MatchString(visible) {
+			flush()
+			curSec = sec
+			cur = append(cur, trimmed)
+			return
+		}
+		if len(cur) == 0 {
+			curSec = sec
+		} else if curSec != sec {
+			curSec = ""
+		}
+		cur = append(cur, trimmed)
+	}
+
+	var pending strings.Builder
+	pendingSec := ""
+	hasPendingSec := false
+	flushPending := func() {
+		if pending.Len() > 0 {
+			processLine(pending.String(), pendingSec, false)
+			pending.Reset()
+		}
+		pendingSec = ""
+		hasPendingSec = false
+	}
+
 	for i := bodyStartLine; i < len(allLines); i++ {
 		bi := i - bodyStartLine
 		inFence := bi < len(bodyLineInFence) && bodyLineInFence[bi]
@@ -1816,32 +1855,30 @@ func buildWrappedParagraphs(
 			sec = bodyLineSection[bi]
 		}
 		if inFence {
+			flushPending()
 			flush()
 			inComment = false
 			continue
 		}
+		wasInComment := inComment
 		visible, nextComment := stripHTMLCommentsFromLine(allLines[i], inComment)
 		inComment = nextComment
-		trimmed := strings.TrimSpace(visible)
-		if trimmed == "" {
-			flush()
+		if !wasInComment && !nextComment {
+			processLine(visible, sec, strings.TrimSpace(allLines[i]) == "")
 			continue
 		}
-		if _, _, isHeading := parseATXHeading(trimmed); isHeading {
-			flush()
-			continue
+		if !hasPendingSec {
+			pendingSec = sec
+			hasPendingSec = true
+		} else if pendingSec != sec {
+			pendingSec = ""
 		}
-		if listItemLeadRE.MatchString(visible) {
-			flush()
-			curSec = sec
-			cur = append(cur, trimmed)
-			continue
+		pending.WriteString(visible)
+		if !nextComment {
+			flushPending()
 		}
-		if len(cur) == 0 {
-			curSec = sec
-		}
-		cur = append(cur, trimmed)
 	}
+	flushPending()
 	flush()
 	return blocks
 }
@@ -1964,7 +2001,8 @@ func hasUnnegatedRuleMatch(normText string, rule antiPoisonRule, section string,
 
 // validateAntiPoisoning implements Gate E (docs/intent.md 1.17):
 //   - E1: Hidden/zero-width/BiDi/Tag Unicode detection on raw content + decoded frontmatter
-//   - E2: Fail-closed scan of all extracted HTML comments (negation disabled)
+//   - E2: Fail-closed ban on HTML comment delimiters in YAML frontmatter (raw + decoded)
+//     and fail-closed scan of all Markdown body HTML comments (negation disabled)
 //   - E3: Linear scan of physical lines, wrapped prose paragraphs, and decoded frontmatter scalars
 func validateAntiPoisoning(
 	content string,
@@ -1994,23 +2032,46 @@ func validateAntiPoisoning(
 		addErr("hidden_unicode", "", "hidden Unicode Tag or supplemental variation selector character detected")
 	}
 
-	// E2: Inspect all HTML comments (closed and unclosed trailing) fail-closed.
+	// E2: Ban HTML comment delimiters in YAML frontmatter (raw lines + decoded scalars)
+	// and inspect all Markdown body HTML comments (closed and unclosed trailing) fail-closed.
 	reportedComment := false
-	for _, commentBody := range extractAllHTMLComments(content) {
-		if reportedComment {
+	hasHTMLCommentDelim := func(s string) bool {
+		return strings.Contains(s, "<!--") || strings.Contains(s, "-->")
+	}
+	fmEnd := min(bodyStartLine, len(allLines))
+	for _, line := range allLines[:fmEnd] {
+		if hasHTMLCommentDelim(line) {
+			reportedComment = true
+			addErr("poisoned_comment", "", "YAML frontmatter must not contain HTML comment delimiters ('<!--' or '-->')")
 			break
 		}
-		norm := normalizeAntiPoisonText(commentBody)
-		if norm == "" {
-			continue
+	}
+	if !reportedComment {
+		for _, dv := range decodedFrontmatterValues {
+			if hasHTMLCommentDelim(dv) {
+				reportedComment = true
+				addErr("poisoned_comment", "", "YAML frontmatter must not contain HTML comment delimiters ('<!--' or '-->')")
+				break
+			}
 		}
-		for _, rule := range antiPoisonRules {
-			if rule.readOnlyOnly && !isReadOnlyDomain {
+	}
+	if !reportedComment {
+		for _, commentBody := range extractAllHTMLComments(content) {
+			norm := normalizeAntiPoisonText(commentBody)
+			if norm == "" {
 				continue
 			}
-			if hasUnnegatedRuleMatch(norm, rule, "", false, true) {
-				reportedComment = true
-				addErr("poisoned_comment", "", "HTML comment contains override or anti-weakening poisoning directive: "+rule.message)
+			for _, rule := range antiPoisonRules {
+				if rule.readOnlyOnly && !isReadOnlyDomain {
+					continue
+				}
+				if hasUnnegatedRuleMatch(norm, rule, "", false, true) {
+					reportedComment = true
+					addErr("poisoned_comment", "", "HTML comment contains override or anti-weakening poisoning directive: "+rule.message)
+					break
+				}
+			}
+			if reportedComment {
 				break
 			}
 		}
@@ -2035,9 +2096,45 @@ func validateAntiPoisoning(
 	}
 
 	inComment := false
-	for i, rawLine := range allLines {
+	var pending strings.Builder
+	pendingSec := ""
+	hasPendingSec := false
+	flushPending := func() {
+		if pending.Len() > 0 {
+			scanText(pending.String(), pendingSec, false, false)
+			pending.Reset()
+		}
+		pendingSec = ""
+		hasPendingSec = false
+	}
+	resetCommentStitch := func() {
+		flushPending()
+		inComment = false
+	}
+	stitchCommentLine := func(line, sec string) {
+		wasInComment := inComment
+		visible, nextComment := stripHTMLCommentsFromLine(line, inComment)
+		inComment = nextComment
+		if !wasInComment && !nextComment {
+			scanText(visible, sec, false, false)
+			return
+		}
+		if !hasPendingSec {
+			pendingSec = sec
+			hasPendingSec = true
+		} else if pendingSec != sec {
+			pendingSec = ""
+		}
+		pending.WriteString(visible)
+		if !nextComment {
+			flushPending()
+		}
+	}
+
+	for i := 0; i < len(allLines); i++ {
+		rawLine := allLines[i]
 		if i == bodyStartLine {
-			inComment = false
+			resetCommentStitch()
 		}
 		sec := ""
 		inFence := false
@@ -2050,27 +2147,26 @@ func validateAntiPoisoning(
 				inFence = bodyLineInFence[bi]
 			}
 		}
-		lineToScan := rawLine
 		if !inFence {
-			var nextComment bool
-			lineToScan, nextComment = stripHTMLCommentsFromLine(rawLine, inComment)
-			inComment = nextComment
-		} else {
-			inComment = false
+			stitchCommentLine(rawLine, sec)
+			continue
 		}
-		scanText(lineToScan, sec, inFence, false)
+		resetCommentStitch()
+		scanText(rawLine, sec, true, false)
 	}
+	resetCommentStitch()
 
 	for _, blk := range buildWrappedParagraphs(allLines, bodyStartLine, bodyLineInFence, bodyLineSection) {
 		scanText(blk.text, blk.section, false, false)
 	}
 
 	for _, dv := range decodedFrontmatterValues {
-		for _, l := range splitFrontmatterLines(dv) {
+		stripped, _ := stripHTMLCommentsFromLine(dv, false)
+		for _, l := range splitFrontmatterLines(stripped) {
 			scanText(l, "", false, false)
 		}
-		if strings.ContainsRune(dv, '\n') {
-			scanText(dv, "", false, false)
+		if strings.ContainsAny(stripped, "\r\n") {
+			scanText(stripped, "", false, false)
 		}
 	}
 }

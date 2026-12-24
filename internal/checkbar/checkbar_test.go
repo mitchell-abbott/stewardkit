@@ -7224,7 +7224,8 @@ func TestCheckBarBlockedNewGlobs(t *testing.T) {
 		t.Errorf("resolved git gates = (blocked=%+v, ratchet=%+v), want (FAIL, PASS)", resolvedBN, resolvedRatchet)
 	}
 
-	// Delete the committed new file in working tree -> full mode excludes it and PASSES.
+	// Delete the committed new file in working tree -> full mode (CheckCommittedHead: false) excludes it and PASSES,
+	// while CheckCommittedHead: true (used by pre-push) FAILS closed because HEAD still introduces the blocked file.
 	if err := os.Remove(filepath.Join(repo, "legacy", "new_untracked.go")); err != nil {
 		t.Fatal(err)
 	}
@@ -7233,8 +7234,25 @@ func TestCheckBarBlockedNewGlobs(t *testing.T) {
 		t.Fatalf("deleted in worktree: %v", err)
 	}
 	if !deletedRep.OK || findCheck(t, deletedRep.Checks, "blocked_new_globs").Status != checks.StatusPass {
-		t.Errorf("deleted-in-worktree expected PASS, got ok=%v check=%+v",
+		t.Errorf("deleted-in-worktree (CheckCommittedHead=false) expected PASS, got ok=%v check=%+v",
 			deletedRep.OK, findCheck(t, deletedRep.Checks, "blocked_new_globs"))
+	}
+	committedHeadRep, err := RunCheckBar(ctx, repo, Options{HomeDir: home, CheckCommittedHead: true, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("deleted in worktree CheckCommittedHead=true: %v", err)
+	}
+	if committedHeadRep.OK || findCheck(t, committedHeadRep.Checks, "blocked_new_globs").Status != checks.StatusFail ||
+		!slices.Equal(committedHeadRep.BlockedNewViolations, []string{"legacy/new_untracked.go"}) {
+		t.Errorf("deleted-in-worktree (CheckCommittedHead=true) expected FAIL on legacy/new_untracked.go, got ok=%v check=%+v viols=%v",
+			committedHeadRep.OK, findCheck(t, committedHeadRep.Checks, "blocked_new_globs"), committedHeadRep.BlockedNewViolations)
+	}
+	committedHeadWarn, err := RunCheckBar(ctx, repo, Options{HomeDir: home, CheckCommittedHead: true, AllowProtected: true, IncludePrescreens: Bool(false)})
+	if err != nil {
+		t.Fatalf("deleted in worktree CheckCommittedHead=true AllowProtected=true: %v", err)
+	}
+	if !committedHeadWarn.OK || findCheck(t, committedHeadWarn.Checks, "blocked_new_globs").Status != checks.StatusWarn {
+		t.Errorf("deleted-in-worktree (CheckCommittedHead=true, AllowProtected=true) expected WARN ok=true, got ok=%v check=%+v",
+			committedHeadWarn.OK, findCheck(t, committedHeadWarn.Checks, "blocked_new_globs"))
 	}
 
 	// 6b. Intent-to-add (`git add -N`, porcelain " A") new matching file fails in full mode, passes in staged mode.
@@ -7480,6 +7498,69 @@ func TestCheckBarRatchetNoGrowthGlobs(t *testing.T) {
 				caseRep.OK, findCheck(t, caseRep.Checks, "ratchet_no_growth_globs"), caseRep.RatchetNoGrowthViolations)
 		}
 	})
+
+	// 9. PRE200-SEC-4: CheckCommittedHead=true catches committed +N growth and committed binary files
+	// even when reverted/deleted in uncommitted working tree, without false-positiving on deleted binaries
+	// or duplicating violations when both HEAD and working tree grow.
+	t.Run("PRE200_SEC4_committed_head_growth_and_binary_masked_by_worktree", func(t *testing.T) {
+		chOpts := defaultProjectConfigOpts()
+		chOpts.ratchetNoGrowthGlobs = []string{"monolith/**"}
+		chHome, chRepo := setupProjectFeatureRepoTest(t, tmp, "ratchet_head_repo", "feat/ratchet-head", map[string]string{
+			"monolith/big.go":  "line1\nline2\nline3\nline4\n",
+			"monolith/old.bin": "bin\x00old\xff\xfe",
+			"docs/tests.md":    "# Tests\n",
+		}, chOpts)
+
+		// Commit +3 net growth on monolith/big.go, add monolith/added.bin, and delete monolith/old.bin.
+		writeFileTest(t, chRepo, "monolith/big.go", "line1\nline2\nline3\nline4\nline5\nline6\nline7\n")
+		writeFileTest(t, chRepo, "monolith/added.bin", "bin\x00new\xff\xfe")
+		runGitTest(t, chRepo, "rm", "monolith/old.bin")
+		runGitTest(t, chRepo, "add", "monolith/big.go", "monolith/added.bin")
+		runGitTest(t, chRepo, "commit", "-m", "commit ratchet growth and binary")
+
+		// Mask both committed violations in uncommitted working tree: shrink big.go and rm added.bin.
+		writeFileTest(t, chRepo, "monolith/big.go", "line1\nline2\n")
+		if err := os.Remove(filepath.Join(chRepo, "monolith", "added.bin")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Local interactive mode (CheckCommittedHead=false) sees clean working tree and PASSES.
+		localRep, err := RunCheckBar(ctx, chRepo, Options{HomeDir: chHome, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("local ratchet RunCheckBar: %v", err)
+		}
+		if !localRep.OK || findCheck(t, localRep.Checks, "ratchet_no_growth_globs").Status != checks.StatusPass {
+			t.Errorf("local CheckCommittedHead=false expected PASS, got ok=%v check=%+v viols=%+v",
+				localRep.OK, findCheck(t, localRep.Checks, "ratchet_no_growth_globs"), localRep.RatchetNoGrowthViolations)
+		}
+
+		// Committed-HEAD enforcement (CheckCommittedHead=true) FAILS closed on both big.go (+3) and added.bin (binary),
+		// while NOT false-positiving on committed-deleted monolith/old.bin.
+		headRep, err := RunCheckBar(ctx, chRepo, Options{HomeDir: chHome, CheckCommittedHead: true, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("CheckCommittedHead=true ratchet RunCheckBar: %v", err)
+		}
+		rcHead := findCheck(t, headRep.Checks, "ratchet_no_growth_globs")
+		wantHeadViols := []RatchetNoGrowthViolation{
+			{Path: "monolith/added.bin", Binary: true},
+			{Path: "monolith/big.go", Added: 3, Deleted: 0, NetDelta: 3},
+		}
+		if headRep.OK || rcHead.Status != checks.StatusFail || !slices.Equal(headRep.RatchetNoGrowthViolations, wantHeadViols) {
+			t.Errorf("CheckCommittedHead=true expected FAIL with %+v, got ok=%v check=%+v viols=%+v",
+				wantHeadViols, headRep.OK, rcHead, headRep.RatchetNoGrowthViolations)
+		}
+
+		// When working tree ALSO has growth on the same file, violation is deduplicated per path.
+		runGitTest(t, chRepo, "checkout", "HEAD", "--", "monolith/big.go", "monolith/added.bin")
+		dedupRep, err := RunCheckBar(ctx, chRepo, Options{HomeDir: chHome, CheckCommittedHead: true, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("CheckCommittedHead=true dedup RunCheckBar: %v", err)
+		}
+		if dedupRep.OK || !slices.Equal(dedupRep.RatchetNoGrowthViolations, wantHeadViols) {
+			t.Errorf("CheckCommittedHead=true dedup expected exact %+v, got ok=%v viols=%+v",
+				wantHeadViols, dedupRep.OK, dedupRep.RatchetNoGrowthViolations)
+		}
+	})
 }
 
 func TestPathsExistingAtTreeCaseInsensitive(t *testing.T) {
@@ -7722,4 +7803,121 @@ func TestCheckRepoSpecialistsFreshStagedAgentsMDOverride(t *testing.T) {
 		t.Fatalf("updated staged specialist expected PASS, got ok=%v check=%+v viols=%+v",
 			passRep.OK, findCheck(t, passRep.Checks, "repo_specialists_fresh"), passRep.RepoSpecialistFreshnessViolations)
 	}
+
+	// 4. PRE200-SEC-3: standalone and core.ignorecase=true colliding staged ancestor symlinks
+	// (120000 at .stewardkit / .STEWARDKIT, docs / Docs, docs/findings) fail closed across staged gates.
+	t.Run("PRE200_SEC3_staged_ancestor_symlinks", func(t *testing.T) {
+		hashBlob := func(t *testing.T, dir, body string) string {
+			t.Helper()
+			cmd := exec.Command("git", "-C", dir, "hash-object", "-w", "--stdin")
+			cmd.Env = gitutil.CleanGitEnv()
+			cmd.Stdin = strings.NewReader(body)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git hash-object failed: %v\n%s", err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		// (a) Standalone 120000 symlink at .stewardkit fails closed in check-bar --staged.
+		secRepo := filepath.Join(tmp, "sec3_standalone")
+		initGitRepoTest(t, secRepo, "main")
+		secTOML := "[stewardkit]\nprofile = \"strict\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n" +
+			"[stewardkit.docs]\nintent = \"docs/intent.md\"\ntests = \"docs/tests.md\"\nfindings = \"docs/findings.md\"\nnits_dir = \"docs/nits\"\n\n" +
+			"[stewardkit.bar]\nprotected_files = []\nrequire_tests_doc_parity = false\nno_test_figures_in_docs = true\n\n" +
+			"[stewardkit.tests]\ncheck_doc_readers = false\n\n" +
+			"[stewardkit.specialists]\nstorage = \"repo\"\nrepo_dir = \".stewardkit/specialists\"\nttl_days = 30\n"
+		writeFileTest(t, secRepo, ".stewardkit.toml", secTOML)
+		writeFileTest(t, secRepo, "go.mod", "module example.com/sec3\n\ngo 1.24.0\n")
+		writeFileTest(t, secRepo, "AGENTS.md", initialAgents)
+		writeFileTest(t, secRepo, "docs/intent.md", "# Intent\n\nClean intent.\n")
+		writeFileTest(t, secRepo, "docs/tests.md", "# Tests\n")
+		writeFileTest(t, secRepo, "docs/findings.md", "# Findings\n\n## Active Branch\n\n| ID | Branch | Round | Severity | File | Summary | Status |\n|---|---|---|---|---|---|---|\n| F-1 | `feat/sec3` | 1 | Low | `a.go` | note | Dropped: out of bar |\n")
+		writeFileTest(t, secRepo, "docs/nits/a.md", "# Nits\n\n| ID | Location | Note | Status |\n|---|---|---|---|\n| N-1 | `a.go` | polish | Open |\n")
+		runGitTest(t, secRepo, "add", ".")
+		runGitTest(t, secRepo, "commit", "-m", "seed sec3 repo")
+		runGitTest(t, secRepo, "checkout", "-b", "feat/sec3")
+
+		linkOID := hashBlob(t, secRepo, "/etc/passwd")
+		runGitTest(t, secRepo, "update-index", "--add", "--cacheinfo", "120000,"+linkOID+",.stewardkit")
+		if _, err := RunCheckBar(ctx, secRepo, Options{HomeDir: home, StagedOnly: true, IncludePrescreens: Bool(false)}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Errorf("standalone 120000 at .stewardkit: RunCheckBar(--staged) err = %v, want ErrSymlinkOrJunction", err)
+		}
+		runGitTest(t, secRepo, "rm", "--cached", ".stewardkit")
+
+		// (b) Standalone 120000 symlink at docs fails closed across docs.tests, docs.intent, docs.findings, and docs.nits.
+		runGitTest(t, secRepo, "rm", "-r", "--cached", "docs")
+		runGitTest(t, secRepo, "update-index", "--add", "--cacheinfo", "120000,"+linkOID+",docs")
+		docsRep, err := RunCheckBar(ctx, secRepo, Options{HomeDir: home, StagedOnly: true, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("standalone 120000 at docs: unexpected RunCheckBar error: %v", err)
+		}
+		if docsRep.OK {
+			t.Fatalf("standalone 120000 at docs expected report OK=false, got checks=%+v", docsRep.Checks)
+		}
+		for _, gate := range []string{"no_test_figures_in_docs", "unconfirmed_intent", "findings_hygiene", "nits_hygiene"} {
+			if c := findCheck(t, docsRep.Checks, gate); c.Status != checks.StatusFail {
+				t.Errorf("standalone 120000 at docs: gate %s = %+v, want FAIL", gate, c)
+			}
+		}
+
+		// (c) Standalone 120000 symlink at docs/findings blocks staged archive fallback when F-1 is removed from docs/findings.md.
+		runGitTest(t, secRepo, "reset", "--hard", "HEAD")
+		writeFileTest(t, secRepo, "docs/findings.md", "# Findings\n\n## Active Branch\n\n| ID | Branch | Round | Severity | File | Summary | Status |\n|---|---|---|---|---|---|---|\n")
+		runGitTest(t, secRepo, "add", "docs/findings.md")
+		runGitTest(t, secRepo, "update-index", "--add", "--cacheinfo", "120000,"+linkOID+",docs/findings")
+		arcRep, err := RunCheckBar(ctx, secRepo, Options{HomeDir: home, StagedOnly: true, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("standalone 120000 at docs/findings: unexpected RunCheckBar error: %v", err)
+		}
+		if c := findCheck(t, arcRep.Checks, "findings_hygiene"); arcRep.OK || c.Status != checks.StatusFail || !strings.Contains(c.Detail, "symlink") {
+			t.Errorf("standalone 120000 at docs/findings: findings_hygiene = %+v (ok=%v), want FAIL citing symlink", c, arcRep.OK)
+		}
+
+		// (d) core.ignorecase=true colliding 120000 at .STEWARDKIT and Docs alongside clean exact-case regular files.
+		icRepo := filepath.Join(tmp, "sec3_icase")
+		initGitRepoTest(t, icRepo, "main")
+		runGitTest(t, icRepo, "config", "--local", "core.ignorecase", "true")
+		writeFileTest(t, icRepo, ".stewardkit.toml", secTOML)
+		writeFileTest(t, icRepo, "go.mod", "module example.com/sec3ic\n\ngo 1.24.0\n")
+		writeFileTest(t, icRepo, "AGENTS.md", initialAgents)
+		writeFileTest(t, icRepo, "docs/intent.md", "# Intent\n\nClean intent.\n")
+		writeFileTest(t, icRepo, "docs/tests.md", "# Tests\n")
+		writeFileTest(t, icRepo, "docs/findings.md", "# Findings\n\n## Active Branch\n\n| ID | Branch | Round | Severity | File | Summary | Status |\n|---|---|---|---|---|---|---|\n")
+		writeFileTest(t, icRepo, "docs/nits/a.md", "# Nits\n\n| ID | Location | Note | Status |\n|---|---|---|---|\n| N-1 | `a.go` | polish | Open |\n")
+		icLoaded, err := config.Load(ctx, icRepo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+		if err != nil {
+			t.Fatalf("config.Load(icRepo): %v", err)
+		}
+		icPkt, err := skills.InspectRepoContext(ctx, icRepo, icLoaded, skills.TailorContextOptions{})
+		if err != nil {
+			t.Fatalf("InspectRepoContext(icRepo): %v", err)
+		}
+		icSkill := strings.Replace(renderSkill(icPkt.Fingerprint.RulesHash, ""), pkt.Fingerprint.StackManifestHash, icPkt.Fingerprint.StackManifestHash, 1)
+		writeFileTest(t, icRepo, ".stewardkit/specialists/backend/SKILL.md", icSkill)
+		runGitTest(t, icRepo, "add", ".")
+		runGitTest(t, icRepo, "commit", "-m", "seed icase sec3 repo")
+		runGitTest(t, icRepo, "checkout", "-b", "feat/sec3-ic")
+
+		icLinkOID := hashBlob(t, icRepo, "/tmp/ic-escape")
+		runGitTest(t, icRepo, "update-index", "--add", "--cacheinfo", "120000,"+icLinkOID+",.STEWARDKIT")
+		if _, err := RunCheckBar(ctx, icRepo, Options{HomeDir: home, StagedOnly: true, IncludePrescreens: Bool(false)}); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Errorf("icase colliding 120000 at .STEWARDKIT: RunCheckBar(--staged) err = %v, want ErrSymlinkOrJunction", err)
+		}
+		runGitTest(t, icRepo, "rm", "--cached", ".STEWARDKIT")
+
+		runGitTest(t, icRepo, "update-index", "--add", "--cacheinfo", "120000,"+icLinkOID+",Docs")
+		icDocsRep, err := RunCheckBar(ctx, icRepo, Options{HomeDir: home, StagedOnly: true, IncludePrescreens: Bool(false)})
+		if err != nil {
+			t.Fatalf("icase colliding 120000 at Docs: unexpected RunCheckBar error: %v", err)
+		}
+		if icDocsRep.OK {
+			t.Fatalf("icase colliding 120000 at Docs expected report OK=false, got checks=%+v", icDocsRep.Checks)
+		}
+		for _, gate := range []string{"no_test_figures_in_docs", "unconfirmed_intent", "findings_hygiene", "nits_hygiene"} {
+			if c := findCheck(t, icDocsRep.Checks, gate); c.Status != checks.StatusFail {
+				t.Errorf("icase colliding 120000 at Docs: gate %s = %+v, want FAIL", gate, c)
+			}
+		}
+	})
 }

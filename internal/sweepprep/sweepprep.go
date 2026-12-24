@@ -1716,6 +1716,10 @@ func collectInteractionRefsWithFilter(
 }
 
 func sanitizeAndTruncateTailUTF8(data []byte, maxBytes int, alreadyTruncated bool, headDropped bool) (string, bool) {
+	return sanitizeAndTruncateTailUTF8WithPEM(data, maxBytes, alreadyTruncated, headDropped, false)
+}
+
+func sanitizeAndTruncateTailUTF8WithPEM(data []byte, maxBytes int, alreadyTruncated bool, headDropped bool, startsInPEM bool) (string, bool) {
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
@@ -1729,7 +1733,7 @@ func sanitizeAndTruncateTailUTF8(data []byte, maxBytes int, alreadyTruncated boo
 			data = data[skip:]
 		}
 	}
-	redacted := prescreens.SanitizeSubprocessErrorText(decodeUTF8Replace(data))
+	redacted := prescreens.SanitizeSubprocessErrorTextWithPEMState(decodeUTF8Replace(data), startsInPEM)
 	if len(redacted) > maxBytes {
 		tail := redacted[len(redacted)-maxBytes:]
 		skip := 0
@@ -1755,6 +1759,13 @@ func splitTestCmd(cmd string, posix bool) ([]string, error) {
 	return argv, nil
 }
 
+const (
+	maxEvictCarryBytes = 512
+	evictCarryOverlap  = 128
+)
+
+var privateKeyNeedleBytes = []byte("PRIVATE KEY")
+
 type tailBuffer struct {
 	mu              sync.Mutex
 	buf             []byte
@@ -1765,6 +1776,8 @@ type tailBuffer struct {
 	headDropped     bool
 	minKeep         int
 	maxKeep         int
+	evictedInPEM    bool
+	evictCarry      []byte
 }
 
 func (tb *tailBuffer) effectiveCapLocked() int {
@@ -1782,6 +1795,123 @@ func (tb *tailBuffer) effectiveCapLocked() int {
 	tb.minKeep = minKeep
 	tb.maxKeep = maxKeep
 	return maxKeep
+}
+
+func isCleanPrintableASCII(b []byte) bool {
+	for _, c := range b {
+		if c < 0x20 || c > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func (tb *tailBuffer) feedEvictedLineLocked(line []byte) {
+	if len(line) == 0 {
+		return
+	}
+	if isCleanPrintableASCII(line) && !bytes.Contains(line, privateKeyNeedleBytes) {
+		return
+	}
+	clean := gitutil.StripTerminalControlsMultiline(string(line))
+	tb.evictedInPEM = prescreens.AdvancePEMState(clean, tb.evictedInPEM)
+}
+
+func (tb *tailBuffer) flushEvictCarryLocked() {
+	if len(tb.evictCarry) == 0 {
+		return
+	}
+	tb.feedEvictedLineLocked(tb.evictCarry)
+	if len(tb.evictCarry) > evictCarryOverlap {
+		n := copy(tb.evictCarry, tb.evictCarry[len(tb.evictCarry)-evictCarryOverlap:])
+		tb.evictCarry = tb.evictCarry[:n]
+	}
+}
+
+func (tb *tailBuffer) appendEvictCarryLocked(chunk []byte) {
+	for len(chunk) > 0 {
+		avail := maxEvictCarryBytes - len(tb.evictCarry)
+		if avail <= 0 {
+			tb.flushEvictCarryLocked()
+			avail = maxEvictCarryBytes - len(tb.evictCarry)
+		}
+		take := len(chunk)
+		if take > avail {
+			take = avail
+		}
+		tb.evictCarry = append(tb.evictCarry, chunk[:take]...)
+		chunk = chunk[take:]
+		if len(tb.evictCarry) >= maxEvictCarryBytes {
+			tb.flushEvictCarryLocked()
+		}
+	}
+}
+
+// feedEvictedPEMLocked streams bytes evicted past the ring boundary through
+// newline-delimited PEM/PGP header/footer state tracking (stripping ANSI/C1/C0
+// terminal controls first and capping partial-line carry at maxEvictCarryBytes).
+func (tb *tailBuffer) feedEvictedPEMLocked(evicted []byte) {
+	for len(evicted) > 0 {
+		nl := bytes.IndexByte(evicted, '\n')
+		if nl < 0 {
+			tb.appendEvictCarryLocked(evicted)
+			return
+		}
+		seg := evicted[:nl]
+		evicted = evicted[nl+1:]
+		if len(tb.evictCarry) > 0 {
+			tb.appendEvictCarryLocked(seg)
+			tb.feedEvictedLineLocked(tb.evictCarry)
+			tb.evictCarry = tb.evictCarry[:0]
+		} else {
+			tb.feedEvictedLineLocked(seg)
+		}
+	}
+}
+
+func (tb *tailBuffer) snapshotRawLocked() []byte {
+	out := make([]byte, tb.length)
+	if tb.length > 0 {
+		first := len(tb.buf) - tb.head
+		if first > tb.length {
+			first = tb.length
+		}
+		copy(out[:first], tb.buf[tb.head:tb.head+first])
+		if rem := tb.length - first; rem > 0 {
+			copy(out[first:], tb.buf[:rem])
+		}
+	}
+	return out
+}
+
+// advancePEMStateAcrossSeam advances multiline PEM state across cleanSeam
+// (evictCarry + first line of retained tail) ONLY for headers/footers starting
+// before seamSplit, so headers/footers split across the eviction seam update
+// startsInPEM while footers wholly inside the retained tail still allow
+// pre-footer key bytes on the first line to be redacted.
+func advancePEMStateAcrossSeam(cleanSeam string, seamSplit int, inPEM bool) bool {
+	if seamSplit <= 0 || !strings.Contains(cleanSeam, "PRIVATE KEY") {
+		return inPEM
+	}
+	pos := 0
+	for pos < seamSplit {
+		if inPEM {
+			fm := gitutil.PrivateKeyFooterRE().FindStringIndex(cleanSeam[pos:])
+			if fm == nil || pos+fm[0] >= seamSplit {
+				return true
+			}
+			inPEM = false
+			pos += fm[1]
+			continue
+		}
+		hm := gitutil.PrivateKeyHeaderRE().FindStringIndex(cleanSeam[pos:])
+		if hm == nil || pos+hm[0] >= seamSplit {
+			return false
+		}
+		inPEM = true
+		pos += hm[1]
+	}
+	return inPEM
 }
 
 func (tb *tailBuffer) writeChunk(p []byte) {
@@ -1803,6 +1933,7 @@ func (tb *tailBuffer) writeChunk(p []byte) {
 	capBytes := tb.effectiveCapLocked()
 	if capBytes == 0 {
 		tb.headDropped = true
+		tb.feedEvictedPEMLocked(p)
 		return
 	}
 	if len(tb.buf) != capBytes {
@@ -1815,6 +1946,12 @@ func (tb *tailBuffer) writeChunk(p []byte) {
 		if tb.length > 0 || len(p) > capBytes {
 			tb.headDropped = true
 		}
+		if tb.length > 0 {
+			tb.feedEvictedPEMLocked(tb.snapshotRawLocked())
+		}
+		if drop := len(p) - capBytes; drop > 0 {
+			tb.feedEvictedPEMLocked(p[:drop])
+		}
 		copy(tb.buf, p[len(p)-capBytes:])
 		tb.head = 0
 		tb.length = capBytes
@@ -1822,6 +1959,14 @@ func (tb *tailBuffer) writeChunk(p []byte) {
 	}
 
 	if overflow := tb.length + len(p) - capBytes; overflow > 0 {
+		first := capBytes - tb.head
+		if first > overflow {
+			first = overflow
+		}
+		tb.feedEvictedPEMLocked(tb.buf[tb.head : tb.head+first])
+		if rem := overflow - first; rem > 0 {
+			tb.feedEvictedPEMLocked(tb.buf[:rem])
+		}
 		tb.head = (tb.head + overflow) % capBytes
 		tb.length -= overflow
 		tb.headDropped = true
@@ -1839,21 +1984,28 @@ func (tb *tailBuffer) writeChunk(p []byte) {
 }
 
 func (tb *tailBuffer) snapshot() ([]byte, bool, bool) {
+	out, streamTrunc, headDropped, _ := tb.snapshotWithPEM()
+	return out, streamTrunc, headDropped
+}
+
+func (tb *tailBuffer) snapshotWithPEM() ([]byte, bool, bool, bool) {
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
 
-	out := make([]byte, tb.length)
-	if tb.length > 0 {
-		first := len(tb.buf) - tb.head
-		if first > tb.length {
-			first = tb.length
+	out := tb.snapshotRawLocked()
+	startsInPEM := tb.evictedInPEM
+	if len(tb.evictCarry) > 0 && len(out) > 0 {
+		firstLine := out
+		if nl := bytes.IndexByte(out, '\n'); nl >= 0 {
+			firstLine = out[:nl]
 		}
-		copy(out[:first], tb.buf[tb.head:tb.head+first])
-		if rem := tb.length - first; rem > 0 {
-			copy(out[first:], tb.buf[:rem])
+		if len(firstLine) > maxEvictCarryBytes {
+			firstLine = firstLine[:maxEvictCarryBytes]
 		}
+		cleanSeam, seamSplit := gitutil.StripTerminalControlsMultilineWithSplit(string(tb.evictCarry), string(firstLine))
+		startsInPEM = advancePEMStateAcrossSeam(cleanSeam, seamSplit, startsInPEM)
 	}
-	return out, tb.streamTruncated, tb.headDropped
+	return out, tb.streamTruncated, tb.headDropped, startsInPEM
 }
 
 func runOptInTests(
@@ -1988,9 +2140,9 @@ func runOptInTests(
 		_ = pr.Close()
 	}
 
-	combined, wasStreamTrunc, headDropped := tb.snapshot()
+	combined, wasStreamTrunc, headDropped, startsInPEM := tb.snapshotWithPEM()
 	durationSec := math.Round(time.Since(t0).Seconds()*1000) / 1000
-	excerpt, truncated := sanitizeAndTruncateTailUTF8(combined, maxTestOutputBytes, wasStreamTrunc, headDropped)
+	excerpt, truncated := sanitizeAndTruncateTailUTF8WithPEM(combined, maxTestOutputBytes, wasStreamTrunc, headDropped, startsInPEM)
 
 	sanitizedCmd := make([]string, len(argv))
 	for i, arg := range argv {

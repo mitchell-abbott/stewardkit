@@ -991,7 +991,21 @@ func wrapWriteErr(err error, useNitsErr bool) error {
 }
 
 func writeContainedNitsFile(targetPath, containmentRoot, text string, createParents, useNitsErr bool) error {
-	if err := WriteContainedMarkdownFile(targetPath, containmentRoot, text, createParents, isSymlinkOrJunction); err != nil {
+	dirPerm := os.FileMode(0o755)
+	filePerm := os.FileMode(0o644)
+	if useNitsErr {
+		dirPerm = 0o700
+		filePerm = 0o600
+	}
+	if err := WriteContainedMarkdownFileWithPerm(
+		targetPath,
+		containmentRoot,
+		text,
+		createParents,
+		dirPerm,
+		filePerm,
+		isSymlinkOrJunction,
+	); err != nil {
 		return wrapWriteErr(err, useNitsErr)
 	}
 	return nil
