@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -502,27 +503,33 @@ func relSkillParentBase(cleanRel string) string {
 	return ""
 }
 
-func openRegularNonSymlinkRelSkill(rootHandle *os.Root, rawRel string) (*os.File, string, bool) {
+func isUnsafeSpecialistFileErr(err error) bool {
+	return errors.Is(err, fsutil.ErrSymlinkOrJunction) ||
+		errors.Is(err, fsutil.ErrSymlinkLoop) ||
+		errors.Is(err, fsutil.ErrNotRegularFile)
+}
+
+func openRegularNonSymlinkRelSkill(rootHandle *os.Root, rawRel string) (*os.File, string, error) {
 	if rootHandle == nil {
-		return nil, "", false
+		return nil, "", fsutil.ErrInvalidPath
 	}
 	cleanRel, ok := normalizeSafeRelSkillPath(rawRel)
 	if !ok {
-		return nil, "", false
+		return nil, "", fsutil.ErrInvalidPath
 	}
 	f, _, err := fsutil.OpenRegularInOpenRoot(rootHandle, cleanRel)
 	if err != nil {
-		return nil, "", false
+		return nil, "", err
 	}
-	return f, cleanRel, true
+	return f, cleanRel, nil
 }
 
 func openRegularNonSymlinkAbsSkill(
 	rootHandle *os.Root,
 	rawAbs, resolvedRoot, platform string,
-) (f *os.File, repoRel, parentBase string, ok bool) {
+) (f *os.File, repoRel, parentBase string, err error) {
 	if rawAbs == "" || strings.IndexByte(rawAbs, 0) >= 0 || hasRawDotDotSegment(rawAbs) || !filepath.IsAbs(rawAbs) {
-		return nil, "", "", false
+		return nil, "", "", fsutil.ErrInvalidPath
 	}
 	// Check lexical containment within resolvedRoot BEFORE ValidateDirPathNoSymlinkLeaf
 	// so in-repo absolute paths traversing an intermediate symlink are opened strictly
@@ -530,75 +537,75 @@ func openRegularNonSymlinkAbsSkill(
 	if resolvedRoot != "" {
 		if lexRel, inside := lexicalRelWithinResolvedRoot(resolvedRoot, rawAbs, platform); inside {
 			if rootHandle == nil {
-				return nil, "", "", false
+				return nil, "", "", fsutil.ErrInvalidPath
 			}
-			rf, cleanRel, openOK := openRegularNonSymlinkRelSkill(rootHandle, lexRel)
-			if !openOK {
-				return nil, "", "", false
+			rf, cleanRel, openErr := openRegularNonSymlinkRelSkill(rootHandle, lexRel)
+			if openErr != nil {
+				return nil, "", "", openErr
 			}
-			return rf, cleanRel, relSkillParentBase(cleanRel), true
+			return rf, cleanRel, relSkillParentBase(cleanRel), nil
 		}
 	}
 	if err := fsutil.CheckSymlinksBeforeDotDot(rawAbs); err != nil {
-		return nil, "", "", false
+		return nil, "", "", err
 	}
 	parentDir := fsutil.RawParentDirOS(rawAbs)
 	baseName := filepath.Base(rawAbs)
 	if parentDir == "" || baseName == "" || baseName == "." || baseName == ".." {
-		return nil, "", "", false
+		return nil, "", "", fsutil.ErrInvalidPath
 	}
 	validatedParent, err := fsutil.ValidateDirPathNoSymlinkLeaf(parentDir)
 	if err != nil {
-		return nil, "", "", false
+		return nil, "", "", err
 	}
 	if resolvedRoot != "" {
 		joined := fsutil.JoinPreservingRaw(validatedParent, baseName)
 		if rel, inside := containmentRelativePath(resolvedRoot, joined, platform); inside {
 			if rootHandle == nil {
-				return nil, "", "", false
+				return nil, "", "", fsutil.ErrInvalidPath
 			}
-			rf, cleanRel, openOK := openRegularNonSymlinkRelSkill(rootHandle, rel)
-			if !openOK {
-				return nil, "", "", false
+			rf, cleanRel, openErr := openRegularNonSymlinkRelSkill(rootHandle, rel)
+			if openErr != nil {
+				return nil, "", "", openErr
 			}
-			return rf, cleanRel, relSkillParentBase(cleanRel), true
+			return rf, cleanRel, relSkillParentBase(cleanRel), nil
 		}
 	}
 	parentRoot, err := fsutil.OpenVerifiedDirRoot(validatedParent)
 	if err != nil {
-		return nil, "", "", false
+		return nil, "", "", err
 	}
 	defer parentRoot.Close()
 
 	rf, _, err := fsutil.OpenRegularInOpenRoot(parentRoot, baseName)
 	if err != nil {
-		return nil, "", "", false
+		return nil, "", "", err
 	}
-	return rf, "", filepath.Base(validatedParent), true
+	return rf, "", filepath.Base(validatedParent), nil
 }
 
 func openRegularNonSymlinkSkill(
 	rootHandle *os.Root,
 	raw, resolvedRoot string,
 	opts GuardOptions,
-) (f *os.File, repoRel, parentBase string, ok bool) {
+) (f *os.File, repoRel, parentBase string, err error) {
 	expanded, expOK := expandSkillTildePath(raw, opts.HomeDir)
 	if !expOK {
-		return nil, "", "", false
+		return nil, "", "", fsutil.ErrInvalidPath
 	}
 	if filepath.IsAbs(expanded) {
 		return openRegularNonSymlinkAbsSkill(rootHandle, expanded, resolvedRoot, opts.Platform)
 	}
-	rf, cleanRel, openOK := openRegularNonSymlinkRelSkill(rootHandle, expanded)
-	if !openOK {
-		return nil, "", "", false
+	rf, cleanRel, openErr := openRegularNonSymlinkRelSkill(rootHandle, expanded)
+	if openErr != nil {
+		return nil, "", "", openErr
 	}
-	return rf, cleanRel, relSkillParentBase(cleanRel), true
+	return rf, cleanRel, relSkillParentBase(cleanRel), nil
 }
 
 func isRegularNonSymlinkRelSkill(rootHandle *os.Root, rawRel string) bool {
-	f, _, ok := openRegularNonSymlinkRelSkill(rootHandle, rawRel)
-	if !ok {
+	f, _, err := openRegularNonSymlinkRelSkill(rootHandle, rawRel)
+	if err != nil {
 		return false
 	}
 	_ = f.Close()
@@ -622,17 +629,17 @@ func readRegularNonSymlinkSkill(
 	raw, resolvedRoot string,
 	opts GuardOptions,
 	maxBytes int64,
-) (data []byte, repoRel, parentBase string, oversize, ok bool) {
-	f, repoRel, parentBase, openOK := openRegularNonSymlinkSkill(rootHandle, raw, resolvedRoot, opts)
-	if !openOK {
-		return nil, "", "", false, false
+) (data []byte, repoRel, parentBase string, oversize bool, err error) {
+	f, repoRel, parentBase, openErr := openRegularNonSymlinkSkill(rootHandle, raw, resolvedRoot, opts)
+	if openErr != nil {
+		return nil, "", "", false, openErr
 	}
 	defer f.Close()
-	b, over, err := readSkillPrefixBounded(f, maxBytes)
-	if err != nil {
-		return nil, "", "", false, false
+	b, over, readErr := readSkillPrefixBounded(f, maxBytes)
+	if readErr != nil {
+		return nil, "", "", false, readErr
 	}
-	return b, repoRel, parentBase, over, true
+	return b, repoRel, parentBase, over, nil
 }
 
 // indexFoldASCII finds the first ASCII case-insensitive occurrence of
@@ -683,6 +690,8 @@ type boundSkillMeta struct {
 	effort          string
 	reservedSteward bool
 	invalidReason   string
+	unsafeReason    string
+	unsafeFile      bool
 }
 
 func isReservedStewardSkill(parentBase string, fm map[string]string) bool {
@@ -702,6 +711,10 @@ func isCacheTailoredSkillPath(raw, resolvedRoot string, cfg *config.Config, opts
 	if !ok || !filepath.IsAbs(expanded) {
 		return false
 	}
+	rawSlashed := strings.ToLower(filepath.ToSlash(filepath.Clean(expanded)))
+	if strings.Contains(rawSlashed, "/stewardkit/tailored/") {
+		return true
+	}
 	slashed := strings.ToLower(filepath.ToSlash(canonicalizeStoreDirForMatch(expanded)))
 	if strings.Contains(slashed, "/stewardkit/tailored/") {
 		return true
@@ -714,7 +727,11 @@ func isCacheTailoredSkillPath(raw, resolvedRoot string, cfg *config.Config, opts
 			Env:      opts.Env,
 			Platform: opts.Platform,
 		}); err == nil && kind == skills.TailoredStorageCache && expectedDir != "" {
-			if _, inside := containmentRelativePath(canonicalizeStoreDirForMatch(expectedDir), canonicalizeStoreDirForMatch(expanded), opts.Platform); inside {
+			canonExpected := canonicalizeStoreDirForMatch(expectedDir)
+			if _, inside := containmentRelativePath(canonExpected, canonicalizeStoreDirForMatch(expanded), opts.Platform); inside {
+				return true
+			}
+			if _, inside := lexicalRelWithinResolvedRoot(canonExpected, expanded, opts.Platform); inside {
 				return true
 			}
 		}
@@ -845,14 +862,16 @@ func resolveSkillMetaFromData(
 }
 
 type subagentBoundResolution struct {
-	loadedDomains      []string
-	domainMeta         map[string]boundSkillMeta
-	boundDomain        string
-	boundTier          string
-	boundEffort        string
-	skillCapExceeded   bool
-	reservedStewardRef bool
-	invalidSkillReason string
+	loadedDomains              []string
+	domainMeta                 map[string]boundSkillMeta
+	boundDomain                string
+	boundTier                  string
+	boundEffort                string
+	skillCapExceeded           bool
+	reservedStewardRef         bool
+	explicitReservedStewardRef bool
+	invalidSkillReason         string
+	unsafeSkillReason          string
 }
 
 type subagentSkillResolver struct {
@@ -923,6 +942,33 @@ func (r *subagentSkillResolver) hasExistingRegularSkillFile(candidates []string)
 	return false
 }
 
+func (r *subagentSkillResolver) isSpecialistStoreOrCachePath(raw string) bool {
+	if isCacheTailoredSkillPath(raw, r.resolvedRoot, r.cfg, r.opts) {
+		return true
+	}
+	expanded, ok := expandSkillTildePath(raw, r.opts.HomeDir)
+	if !ok {
+		return false
+	}
+	if filepath.IsAbs(expanded) {
+		if r.resolvedRoot == "" {
+			return false
+		}
+		lexRel, inside := lexicalRelWithinResolvedRoot(r.resolvedRoot, expanded, r.opts.Platform)
+		if !inside {
+			return false
+		}
+		_, isRepoSpec := extractRepoSpecialistDomain(lexRel, r.cfg, r.caseInsensitive, r.opts.Platform)
+		return isRepoSpec
+	}
+	cleanRel, ok := normalizeSafeRelSkillPath(expanded)
+	if !ok {
+		return false
+	}
+	_, isRepoSpec := extractRepoSpecialistDomain(cleanRel, r.cfg, r.caseInsensitive, r.opts.Platform)
+	return isRepoSpec
+}
+
 func (r *subagentSkillResolver) resolveBoundInfo(
 	ctx context.Context,
 	prompts, taskTexts []string,
@@ -934,7 +980,9 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 	domainMeta := make(map[string]boundSkillMeta, 4)
 	skillCapExceeded := false
 	reservedStewardRef := false
+	explicitReservedStewardRef := false
 	invalidSkillReason := ""
+	unsafeSkillReason := ""
 
 	recordDomainMeta := func(meta boundSkillMeta) {
 		if meta.domain != "" {
@@ -944,10 +992,31 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 		}
 	}
 
-	resolveWithBudget := func(raw string, fromLoadedClause bool) (string, bool) {
+	unsafeMsg := func(raw string) string {
+		return fmt.Sprintf("referenced specialist skill %q is a symlink or non-regular file and cannot be bound", prescreens.RedactSecretsInText(raw))
+	}
+
+	resolveWithBudget := func(raw string, fromLoadedClause, explicitBinding, isAuthorTarget bool) (string, bool) {
 		if meta, cached := r.metaCache[raw]; cached {
 			if meta.reservedSteward {
 				reservedStewardRef = true
+				if explicitBinding {
+					explicitReservedStewardRef = true
+				}
+				return "", false
+			}
+			if meta.unsafeReason != "" {
+				if unsafeSkillReason == "" {
+					unsafeSkillReason = meta.unsafeReason
+				}
+				return "", false
+			}
+			if meta.unsafeFile && isAuthorTarget {
+				meta.unsafeReason = unsafeMsg(raw)
+				r.metaCache[raw] = meta
+				if unsafeSkillReason == "" {
+					unsafeSkillReason = meta.unsafeReason
+				}
 				return "", false
 			}
 			if meta.invalidReason != "" && invalidSkillReason == "" {
@@ -969,12 +1038,22 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 			}
 			r.passiveChecks++
 		}
-		data, repoRel, parentBase, oversize, ok := readRegularNonSymlinkSkill(
+		data, repoRel, parentBase, oversize, readErr := readRegularNonSymlinkSkill(
 			r.rootHandle, raw, r.resolvedRoot, r.opts, skills.MaxSkillReadBytes,
 		)
-		r.existsCache[raw] = ok
-		if !ok {
-			r.metaCache[raw] = boundSkillMeta{}
+		r.existsCache[raw] = readErr == nil
+		if readErr != nil {
+			var emptyMeta boundSkillMeta
+			if isUnsafeSpecialistFileErr(readErr) {
+				emptyMeta.unsafeFile = true
+				if isAuthorTarget || r.isSpecialistStoreOrCachePath(raw) {
+					emptyMeta.unsafeReason = unsafeMsg(raw)
+					if unsafeSkillReason == "" {
+						unsafeSkillReason = emptyMeta.unsafeReason
+					}
+				}
+			}
+			r.metaCache[raw] = emptyMeta
 			return "", false
 		}
 		meta := resolveSkillMetaFromData(
@@ -984,6 +1063,9 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 		r.metaCache[raw] = meta
 		if meta.reservedSteward {
 			reservedStewardRef = true
+			if explicitBinding {
+				explicitReservedStewardRef = true
+			}
 			return "", false
 		}
 		if meta.invalidReason != "" && invalidSkillReason == "" {
@@ -992,11 +1074,14 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 		recordDomainMeta(meta)
 		return meta.domain, meta.domain != ""
 	}
-	resolveLoaded := func(raw string) (string, bool) {
-		return resolveWithBudget(raw, true)
+	resolveLoaded := func(raw string, explicit bool) (string, bool) {
+		return resolveWithBudget(raw, true, explicit, false)
+	}
+	resolveAuthor := func(raw string) (string, bool) {
+		return resolveWithBudget(raw, true, true, true)
 	}
 	resolvePassive := func(raw string) (string, bool) {
-		return resolveWithBudget(raw, false)
+		return resolveWithBudget(raw, false, false, false)
 	}
 
 	isRepoStorage := r.cfg != nil && r.cfg.Mode == config.ModeProject && strings.EqualFold(strings.TrimSpace(r.cfg.Specialists.Storage), "repo")
@@ -1045,14 +1130,20 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 				return !loadedPathSet[normalizeSubagentSkillPathKey(cand, r.opts.HomeDir, r.caseInsensitive)]
 			}
 			for _, cand := range authorPaths {
-				if !isSpecialistAuthorSkillPath(cand, r.opts.HomeDir) {
+				if isSpecialistAuthorSkillPath(cand, r.opts.HomeDir) && !isExemptSelfRepairTarget(cand) {
+					if dom, ok := resolveAuthor(cand); ok && dom != "" {
+						loadedSet[dom] = true
+					}
 					continue
 				}
-				if isExemptSelfRepairTarget(cand) {
-					continue
-				}
-				if dom, ok := resolveLoaded(cand); ok && dom != "" {
-					loadedSet[dom] = true
+				// Even for target paths (or exempt self-repair targets), fail closed if the
+				// target path is a symlink, symlink loop, or non-regular file.
+				if f, _, _, openErr := openRegularNonSymlinkSkill(r.rootHandle, cand, r.resolvedRoot, r.opts); openErr != nil {
+					if isUnsafeSpecialistFileErr(openErr) && unsafeSkillReason == "" {
+						unsafeSkillReason = unsafeMsg(cand)
+					}
+				} else {
+					_ = f.Close()
 				}
 			}
 			continue
@@ -1113,28 +1204,34 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 		if len(loadedDomains) == 1 {
 			m := domainMeta[loadedDomains[0]]
 			return subagentBoundResolution{
-				loadedDomains:      loadedDomains,
-				domainMeta:         domainMeta,
-				boundDomain:        loadedDomains[0],
-				boundTier:          m.tier,
-				boundEffort:        m.effort,
-				skillCapExceeded:   skillCapExceeded,
-				reservedStewardRef: reservedStewardRef,
-				invalidSkillReason: invalidSkillReason,
+				loadedDomains:              loadedDomains,
+				domainMeta:                 domainMeta,
+				boundDomain:                loadedDomains[0],
+				boundTier:                  m.tier,
+				boundEffort:                m.effort,
+				skillCapExceeded:           skillCapExceeded,
+				reservedStewardRef:         reservedStewardRef,
+				explicitReservedStewardRef: explicitReservedStewardRef,
+				invalidSkillReason:         invalidSkillReason,
+				unsafeSkillReason:          unsafeSkillReason,
 			}
 		}
 		return subagentBoundResolution{
-			loadedDomains:      loadedDomains,
-			domainMeta:         domainMeta,
-			skillCapExceeded:   skillCapExceeded,
-			reservedStewardRef: reservedStewardRef,
-			invalidSkillReason: invalidSkillReason,
+			loadedDomains:              loadedDomains,
+			domainMeta:                 domainMeta,
+			skillCapExceeded:           skillCapExceeded,
+			reservedStewardRef:         reservedStewardRef,
+			explicitReservedStewardRef: explicitReservedStewardRef,
+			invalidSkillReason:         invalidSkillReason,
+			unsafeSkillReason:          unsafeSkillReason,
 		}
 	}
 	return subagentBoundResolution{
-		skillCapExceeded:   skillCapExceeded,
-		reservedStewardRef: reservedStewardRef,
-		invalidSkillReason: invalidSkillReason,
+		skillCapExceeded:           skillCapExceeded,
+		reservedStewardRef:         reservedStewardRef,
+		explicitReservedStewardRef: explicitReservedStewardRef,
+		invalidSkillReason:         invalidSkillReason,
+		unsafeSkillReason:          unsafeSkillReason,
 	}
 }
 
@@ -1656,7 +1753,7 @@ func loadedSkillClauseEnd(after string) int {
 	return end
 }
 
-func extractLoadedSkillDomainsFromText(text string, resolveOne func(string) (string, bool), dst map[string]bool) (capExceeded bool) {
+func extractLoadedSkillDomainsFromText(text string, resolveOne func(string, bool) (string, bool), dst map[string]bool) (capExceeded bool) {
 	const needle = "loaded skill:"
 	for start := 0; start < len(text); {
 		end := len(text)
@@ -1689,7 +1786,7 @@ func extractLoadedSkillDomainsFromText(text string, resolveOne func(string) (str
 				capExceeded = true
 			}
 			for _, cand := range clausePaths {
-				if dom, ok := resolveOne(cand); ok {
+				if dom, ok := resolveOne(cand, true); ok {
 					dst[dom] = true
 					foundAfter = true
 				}
@@ -1704,7 +1801,7 @@ func extractLoadedSkillDomainsFromText(text string, resolveOne func(string) (str
 						capExceeded = true
 					}
 					for _, cand := range prefixPaths {
-						if dom, ok := resolveOne(cand); ok {
+						if dom, ok := resolveOne(cand, false); ok {
 							prefixDoms[dom] = true
 							if len(prefixDoms) > 1 {
 								break
@@ -2117,8 +2214,8 @@ func findSubagentMutatingStewardkitCommands(texts []string) []string {
 }
 
 func isRegularNonSymlinkAbsSkill(rawAbs, resolvedRoot, platform string, rootHandle *os.Root) bool {
-	f, _, _, ok := openRegularNonSymlinkAbsSkill(rootHandle, rawAbs, resolvedRoot, platform)
-	if !ok {
+	f, _, _, err := openRegularNonSymlinkAbsSkill(rootHandle, rawAbs, resolvedRoot, platform)
+	if err != nil {
 		return false
 	}
 	_ = f.Close()
@@ -3438,7 +3535,9 @@ func checkPreToolUseSubagentSpawn(
 						rule:   "unbound_subagent_spawn",
 						reason: reason,
 					})
-				} else if bound.reservedStewardRef {
+				} else if bound.unsafeSkillReason != "" {
+					return denyGuardDecision(cfg.Mode, event, "invalid_specialist_skill", bound.unsafeSkillReason), nil
+				} else if bound.explicitReservedStewardRef {
 					required = append(required, requiredAllowOnce{
 						action: sweepreceipt.AllowActionAll,
 						rule:   "unbound_subagent_spawn",
@@ -3493,8 +3592,12 @@ func checkPreToolUseSubagentSpawn(
 					}
 				}
 			} else {
-				// Global Mode or light profile: fail closed if skill path inspection budget was exceeded,
-				// otherwise evaluate model floor/advisory when a single specialist domain is bound.
+				// Global Mode or light profile: fail closed on unsafe specialist-surface files or
+				// exceeded skill path inspection budget, otherwise evaluate model floor/advisory
+				// when a single specialist domain is bound.
+				if bound.unsafeSkillReason != "" {
+					return denyGuardDecision(cfg.Mode, event, "invalid_specialist_skill", bound.unsafeSkillReason), nil
+				}
 				if bound.skillCapExceeded {
 					required = append(required, requiredAllowOnce{
 						action: sweepreceipt.AllowActionAll,
