@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | In Progress (Round 2) | Pre-v2.0.0 security hardening, resolved-nits archive, and zero-PR-until-clean release audit rule closure — Step (3) branch-scoped sweep and Step (4) full-release-scope (main..HEAD) independent security audit cleared 0 Critical \| 0 High \| 0 Medium \| 0 Low. |
+| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Completed (Dec 23, 2026, 9:11 PM CST) | Added 37-domain SDLC specialist roster, 7 /swarm playbooks, 4-tier x 4-level model/effort routing with personal/local multi-vendor tier_map and user-config set-tier, verifier/release-manager sweep passes, 6-layer anti-compaction hardening, and coordinator/worker chat reporting; cleared Round 3 6-pass frozen sweep + independent triage (0 Bar findings, 0/0/0/0 security & performance, 599/599 tests parity, 15/15 fresh repo specialists). |
 
 ## Active Branch Steps & Kept Findings
 
@@ -34,26 +34,12 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R7-2` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — replaced inline git -c alias.* unwrapping with strict fail-closed shell_parse_limit (before allow-once) across all inline alias channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*), eliminating custom alias splitting and chained-alias bypasses. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `W2A-R1-D1` | Dropped | — | Dropped | Security SEC-2A-2 — Dropped: Duplicate of W2A-R1-2 (PERF-R1-1). (Dec 21, 2026, 11:57 PM CST) |
 | `W2A-R1-D2` | Dropped | — | Dropped | Code Review coverage.md note — Dropped: Out-of-bar — expected consequence of owner-approved Wave 2A D-A1/D-A3 purge unifying Python onto statement-level DocReaderModeLexer. (Dec 21, 2026, 11:57 PM CST) |
-| `F1` | Keep | Bar #3 (Safety/Security) | Fixed | internal/skills/presets.go — Fail-closed Tier 1 repo coordinator validation and security confinement in ResolveCoordinatorBindingReadOnly and probeExistingDomainReadOnly (never falling through to Tier 2/3), plus compact-reminder fail-closed parity. |
-| `F2` | Keep | Bar #1 (Bug) | Fixed | internal/skills/presets.go — Omit implicit coordinator auto-append/pause under light profile in MatchSkillsForPresetOrDomains. |
-| `F3` | Keep | Bar #1 (Bug) | Fixed | internal/cli/sweep_prep.go, internal/sweepprep/baseline.go — Reject --force-verifier-audit and --force-release-audit when combined with --baseline fail-closed. |
-| `F4` | Keep | Bar #3 (Safety/Security) | Fixed | internal/cli/user_config.go, internal/config/set_tier.go — Defense-in-depth secret redaction across user-config set-tier human/JSON output and TOML error diagnostics. |
-| `F5` | Keep | Bar #1 (Bug) | Fixed | internal/hooks/guard_subagent.go — Harden subagent model_below_floor evaluation and bound-domain floor resolution. |
-| `F6` | Keep | Bar #3 (Safety/Security) | Fixed | internal/sweepprep/render.go — Use dynamic inline-code backtick fencing on rendered coordinator citation lines. |
-| `F7` | Keep | Bar #4 (Incorrect docs) | Fixed | skills/steward-init/SKILL.md, docs/configuration.md, README.md — Align minimal vs --full .stewardkit.toml serialization documentation 1:1 with config.DumpConfig. |
-| `F8` | Keep | Bar #4 (Incorrect docs) | Fixed | SECURITY.md — Update 4-layer config boundary to document all 11 personal/machine keys, the 6 locked [stewardkit.specialists] keys, and fail-closed ConfigError rejection of specialists.tier_map in shared .stewardkit.toml. |
-| `F9` | Keep | Bar #4 (Incorrect docs) | Fixed | .stewardkit/specialists/*/SKILL.md — Sync coordinator DomainMinFloor list, add check-docs-parity to coordinator/systems-cli tools lists, update stale 8-key local-allowlist text to 11-key allowlist + shared tier_map ban across all affected repo specialists, and bump generated_at on edited bodies. |
-| `F10` | Keep | Bar #4 (Incorrect docs) | Fixed | docs/configuration.md, README.md, docs/how-it-works.md — Restore CLI, pass, and JSON schema docs parity (12 profile defaults, sweep-prep/sweep-stamp/sweep-verify/hooks compact-reminder verifier, release-manager, coordinator, tier_map, and model/effort floor fields). |
-| `S1-S6` | Keep | Bar #1 (Simplification) | Fixed | internal/cli/{skills,skills_tailor,sweep_prep}.go, internal/skills/{presets,routing}.go, internal/hooks/guard_subagent.go — Apply Round 1 lossless simplifications S1-S6 (shared uniqueTriggerPaths, unified auditStatusRow, buildValidatedCoordinatorMatch, and redundant-helper cleanup). |
-| `R2-RM-1` | Keep | Bar #4: Incorrect docs | Fixed | docs/how-it-works.md minimal/--full DumpConfig description and Workflow Profiles table missed bar.verifier_audit_mode and bar.release_audit_mode |
-| `R2-RM-2` | Keep | Bar #4: Incorrect docs | Fixed | docs/configuration.md and docs/how-it-works.md config_backfill and doctor row 5 specialists missed verifier/release audit controls, model_routing/coordinator_model_routing backfill/reporting, and missing-tier advisories |
-| `R2-RM-3` | Keep | Bar #4: Incorrect docs | Fixed | docs/configuration.md skills sync-metadata, Exit Codes, and §11 JSON Output Fields missed blueprints, --preset/--domain, and model/effort/tier_map schema fields |
-| `R2-RM-4` | Keep | Bar #4: Incorrect docs | Fixed | docs/how-it-works.md and docs/configuration.md had stale embed.go, init/sweep-prep flags, check-bar JSON fields, 37-domain routing, 9 PreToolUse rules, and 5 Hard Bans counts |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Dec 23, 2026, 9:11 PM CST | — | Added 37-domain SDLC specialist roster, 7 /swarm playbooks, 4-tier x 4-level model/effort routing with personal/local multi-vendor tier_map and user-config set-tier, verifier/release-manager sweep passes, 6-layer anti-compaction hardening, and coordinator/worker chat reporting; cleared Round 3 6-pass frozen sweep + independent triage (0 Bar findings, 0/0/0/0 security & performance, 599/599 tests parity, 15/15 fresh repo specialists). |
 | `fix/pre-v200-release-hardening` | Dec 23, 2026, 3:09 PM CST | Dec 23, 2026, 5:41 PM CST | — | Pre-v2.0.0 security hardening, resolved-nits archive, and zero-PR-until-clean release audit rule closure — Step (3) branch-scoped sweep and Step (4) full-release-scope (main..HEAD) independent security audit cleared 0 Critical \| 0 High \| 0 Medium \| 0 Low. |
 | `fix/windows-allow-once-lock-retry` | Dec 23, 2026, 1:21 PM CST | Dec 23, 2026, 1:30 PM CST | — | Round 2 clean sweep (0/0/0/0) for fix/windows-allow-once-lock-retry |
 | `feat/subagent-domain-mismatch-guard` | Dec 23, 2026, 10:00 AM CST | Dec 23, 2026, 10:48 AM CST | — | Round 4 clean sweep (0/0/0/0/0) for feat/subagent-domain-mismatch-guard |
