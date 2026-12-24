@@ -1000,26 +1000,36 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 	}
 
 	loadedSet := make(map[string]bool)
-	hasNonAuthorPrompt := false
-	hasAuthorPrompt := false
 	remainingBytes := maxSubagentPromptScanBytes
 	for _, prompt := range prompts {
 		if isValidSpecialistAuthorPrompt(prompt, r.resolvedRoot, r.cfg, r.opts) {
-			hasAuthorPrompt = true
+			loadedSet["specialist-author"] = true
+			hasLoadedClause := indexFoldASCII(prompt, "loaded skill:") >= 0
+			authorPaths, capped := extractSubagentSkillPathsCapped(prompt)
+			if capped {
+				skillCapExceeded = true
+			}
 			// If a specialist-author SKILL.md already exists on disk and is referenced,
 			// inspect its frontmatter best-effort without failing bootstrap or letting
 			// the target SKILL.md being authored/repaired populate invalidSkillReason.
-			for _, cand := range extractSubagentSkillPaths(prompt) {
-				normCand := strings.ReplaceAll(strings.TrimSpace(cand), "\\", "/")
-				if !strings.EqualFold(path.Base(path.Dir(normCand)), "specialist-author") {
+			// When Loaded skill: explicitly binds a broken specialist-author/SKILL.md,
+			// preserve invalidSkillReason so broken author bindings fail closed.
+			for _, cand := range authorPaths {
+				if !isSpecialistAuthorSkillPath(cand, r.opts.HomeDir) {
 					continue
 				}
-				prevInvalid := invalidSkillReason
-				prevSkillCap := skillCapExceeded
-				dom, ok := resolvePassive(cand)
-				invalidSkillReason = prevInvalid
-				skillCapExceeded = prevSkillCap
-				if ok && dom == "specialist-author" {
+				var (
+					dom string
+					ok  bool
+				)
+				if hasLoadedClause {
+					dom, ok = resolveLoaded(cand)
+				} else {
+					prevInvalid := invalidSkillReason
+					dom, ok = resolvePassive(cand)
+					invalidSkillReason = prevInvalid
+				}
+				if !hasLoadedClause && ok && dom == "specialist-author" {
 					break
 				}
 			}
@@ -1033,7 +1043,6 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 			text = text[:remainingBytes]
 		}
 		remainingBytes -= len(text)
-		hasNonAuthorPrompt = true
 
 		promptLoaded := make(map[string]bool)
 		if extractLoadedSkillDomainsFromText(text, resolveLoaded, promptLoaded) {
@@ -1059,35 +1068,17 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 			}
 		}
 	}
-	if hasNonAuthorPrompt {
-		for _, taskText := range taskTexts {
-			if remainingBytes <= 0 {
-				break
-			}
-			text := taskText
-			if len(text) > remainingBytes {
-				text = text[:remainingBytes]
-			}
-			remainingBytes -= len(text)
-			if extractLoadedSkillDomainsFromText(text, resolveLoaded, loadedSet) {
-				skillCapExceeded = true
-			}
+	for _, taskText := range taskTexts {
+		if remainingBytes <= 0 {
+			break
 		}
-	}
-
-	// Specialist Author bootstrap spawns map directly to boundDomain = "specialist-author"
-	// so their minimum floor (standard / high) is enforced even before specialist-author/SKILL.md exists.
-	if hasAuthorPrompt && !hasNonAuthorPrompt && len(loadedSet) == 0 {
-		m := domainMeta["specialist-author"]
-		return subagentBoundResolution{
-			loadedDomains:      []string{"specialist-author"},
-			domainMeta:         domainMeta,
-			boundDomain:        "specialist-author",
-			boundTier:          m.tier,
-			boundEffort:        m.effort,
-			skillCapExceeded:   skillCapExceeded,
-			reservedStewardRef: reservedStewardRef,
-			invalidSkillReason: invalidSkillReason,
+		text := taskText
+		if len(text) > remainingBytes {
+			text = text[:remainingBytes]
+		}
+		remainingBytes -= len(text)
+		if extractLoadedSkillDomainsFromText(text, resolveLoaded, loadedSet) {
+			skillCapExceeded = true
 		}
 	}
 
@@ -2120,36 +2111,40 @@ func verifyNoExistingSymlinkChainAbs(rawAbs string) bool {
 	return false
 }
 
-func isValidRepoAuthorTarget(expanded, resolvedRoot string, cfg *config.Config, opts GuardOptions) bool {
+func validRepoAuthorTargetDomain(expanded, resolvedRoot string, cfg *config.Config, opts GuardOptions) (string, bool) {
 	if resolvedRoot == "" {
-		return false
+		return "", false
 	}
 	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
 	relPosix := ""
 	if filepath.IsAbs(expanded) {
 		if !verifyNoExistingSymlinkChainAbs(expanded) {
-			return false
+			return "", false
 		}
 		rel, inside := containmentRelativePath(resolvedRoot, expanded, opts.Platform)
 		if !inside {
-			return false
+			return "", false
 		}
 		relPosix = rel
 	} else {
 		clean, ok := normalizeSafeRelSkillPath(expanded)
 		if !ok {
-			return false
+			return "", false
 		}
 		relPosix = clean
 	}
 	domain, ok := extractRepoSpecialistDomain(relPosix, cfg, caseInsensitive, opts.Platform)
 	if !ok {
-		return false
+		return "", false
 	}
-	if _, err := skills.ValidateDomainSlug(domain); err != nil {
-		return false
+	canon, err := skills.ValidateDomainSlug(domain)
+	if err != nil {
+		return "", false
 	}
-	return verifyNoSymlinkAncestorsInRoot(resolvedRoot, relPosix)
+	if !verifyNoSymlinkAncestorsInRoot(resolvedRoot, relPosix) {
+		return "", false
+	}
+	return canon, true
 }
 
 func canonicalizeStoreDirForMatch(rawDir string) string {
@@ -2187,30 +2182,31 @@ func storeDirsEqual(a, b, platform string) bool {
 	return ca == cb
 }
 
-func isValidCacheAuthorTarget(expanded, resolvedRoot string, cfg *config.Config, opts GuardOptions) bool {
+func validCacheAuthorTargetDomain(expanded, resolvedRoot string, cfg *config.Config, opts GuardOptions) (string, bool) {
 	if resolvedRoot == "" || !filepath.IsAbs(expanded) {
-		return false
+		return "", false
 	}
 	if _, inside := containmentRelativePath(resolvedRoot, expanded, opts.Platform); inside {
-		return false
+		return "", false
 	}
 	if !verifyNoExistingSymlinkChainAbs(expanded) {
-		return false
+		return "", false
 	}
 	if !strings.EqualFold(filepath.Base(expanded), "SKILL.md") {
-		return false
+		return "", false
 	}
 	domainDir := fsutil.RawParentDirOS(expanded)
 	if domainDir == "" {
-		return false
+		return "", false
 	}
 	slug := filepath.Base(domainDir)
-	if _, err := skills.ValidateDomainSlug(slug); err != nil {
-		return false
+	canon, err := skills.ValidateDomainSlug(slug)
+	if err != nil {
+		return "", false
 	}
 	storeDir := fsutil.RawParentDirOS(domainDir)
 	if storeDir == "" {
-		return false
+		return "", false
 	}
 	if expectedDir, kind, err := skills.ResolveTailoredStoreDir(skills.TailorStoreOptions{
 		RepoRoot: resolvedRoot,
@@ -2220,15 +2216,92 @@ func isValidCacheAuthorTarget(expanded, resolvedRoot string, cfg *config.Config,
 		Platform: opts.Platform,
 	}); err == nil && kind == skills.TailoredStorageCache {
 		if storeDirsEqual(storeDir, expectedDir, opts.Platform) {
-			return true
+			return canon, true
 		}
 	}
 	repoCacheID, err := skills.RepoCacheID(resolvedRoot)
 	if err != nil || strings.TrimSpace(repoCacheID) == "" {
-		return false
+		return "", false
 	}
 	storeSlash := strings.ToLower(strings.TrimRight(filepath.ToSlash(canonicalizeStoreDirForMatch(storeDir)), "/"))
-	return strings.HasSuffix(storeSlash, "/stewardkit/tailored/"+strings.ToLower(repoCacheID))
+	if strings.HasSuffix(storeSlash, "/stewardkit/tailored/"+strings.ToLower(repoCacheID)) {
+		return canon, true
+	}
+	return "", false
+}
+
+func isSpecialistAuthorSkillPath(raw, homeDir string) bool {
+	expanded, ok := expandSkillTildePath(raw, homeDir)
+	if !ok {
+		return false
+	}
+	norm := strings.ReplaceAll(strings.TrimSpace(expanded), "\\", "/")
+	return strings.EqualFold(path.Base(norm), "SKILL.md") &&
+		strings.EqualFold(path.Base(path.Dir(norm)), "specialist-author")
+}
+
+func loadedSkillClausesAllBindSpecialistAuthor(prompt, homeDir string) bool {
+	const needle = "loaded skill:"
+	foundAny := false
+	for start := 0; start < len(prompt); {
+		end := len(prompt)
+		for i := start; i < len(prompt); i++ {
+			if prompt[i] == '\n' || prompt[i] == '\r' {
+				end = i
+				break
+			}
+		}
+		line := prompt[start:end]
+		start = end + 1
+		if line == "" {
+			continue
+		}
+		for pos := 0; pos < len(line); {
+			relIdx := indexFoldASCII(line[pos:], needle)
+			if relIdx < 0 {
+				break
+			}
+			foundAny = true
+			idx := pos + relIdx
+			after := line[idx:]
+			clauseLen := loadedSkillClauseEnd(after)
+			clause := after[:clauseLen]
+			clausePaths, truncated := extractSubagentSkillPathsCapped(clause)
+			if truncated {
+				return false
+			}
+			if len(clausePaths) > 0 {
+				for _, cand := range clausePaths {
+					if !isSpecialistAuthorSkillPath(cand, homeDir) {
+						return false
+					}
+				}
+			} else {
+				rest := strings.TrimSpace(clause[len(needle):])
+				rest = strings.TrimLeft(rest, "`'\"(")
+				lowerRest := strings.ToLower(rest)
+				matchesAuthor := false
+				for _, prefix := range []string{"specialist-author", "stewardkit-tailored-specialist-author"} {
+					if strings.HasPrefix(lowerRest, prefix) {
+						if len(lowerRest) == len(prefix) {
+							matchesAuthor = true
+							break
+						}
+						next := lowerRest[len(prefix)]
+						if next == ' ' || next == '\t' || next == '(' || next == ')' || next == '[' || next == '`' || next == '\'' || next == '"' || next == '.' || next == ',' || next == ';' || next == ':' {
+							matchesAuthor = true
+							break
+						}
+					}
+				}
+				if !matchesAuthor {
+					return false
+				}
+			}
+			pos = idx + clauseLen
+		}
+	}
+	return foundAny
 }
 
 func isValidSpecialistAuthorPrompt(prompt, resolvedRoot string, cfg *config.Config, opts GuardOptions) bool {
@@ -2242,27 +2315,46 @@ func isValidSpecialistAuthorPrompt(prompt, resolvedRoot string, cfg *config.Conf
 	if !strings.Contains(lowerPrompt, "skills tailor-brief") && !strings.Contains(lowerPrompt, "skills validate") {
 		return false
 	}
-	skillPaths := extractSubagentSkillPaths(prompt)
-	if len(skillPaths) == 0 {
+	if indexFoldASCII(prompt, "loaded skill:") >= 0 && !loadedSkillClausesAllBindSpecialistAuthor(prompt, opts.HomeDir) {
+		return false
+	}
+	skillPaths, capped := extractSubagentSkillPathsCapped(prompt)
+	if capped || len(skillPaths) == 0 {
 		return false
 	}
 	isRepoStorage := cfg.Mode == config.ModeProject && strings.EqualFold(strings.TrimSpace(cfg.Specialists.Storage), "repo")
+	hasValidTarget := false
+	targetDomain := ""
 	for _, raw := range skillPaths {
 		expanded, ok := expandSkillTildePath(raw, opts.HomeDir)
 		if !ok {
-			continue
+			return false
 		}
+		var (
+			dom      string
+			isTarget bool
+		)
 		if isRepoStorage {
-			if isValidRepoAuthorTarget(expanded, resolvedRoot, cfg, opts) {
-				return true
-			}
-			continue
+			dom, isTarget = validRepoAuthorTargetDomain(expanded, resolvedRoot, cfg, opts)
+		} else {
+			dom, isTarget = validCacheAuthorTargetDomain(expanded, resolvedRoot, cfg, opts)
 		}
-		if isValidCacheAuthorTarget(expanded, resolvedRoot, cfg, opts) {
-			return true
+		isAuthorSkill := isSpecialistAuthorSkillPath(raw, opts.HomeDir)
+		if !isTarget && !isAuthorSkill {
+			return false
+		}
+		if isTarget {
+			hasValidTarget = true
+			if dom != "specialist-author" {
+				if targetDomain == "" {
+					targetDomain = dom
+				} else if targetDomain != dom {
+					return false
+				}
+			}
 		}
 	}
-	return false
+	return hasValidTarget
 }
 
 func discoverRepoSpecialistDomains(resolvedRoot string, cfg *config.Config) []string {
@@ -3772,9 +3864,120 @@ func isCanonicalCodeFile(rel string) bool {
 	return ext != "" && canonicalCodeSourceExts[ext]
 }
 
+func relMatchesPathOrSubtree(rel, target string, caseInsensitive bool) bool {
+	if target == "" {
+		return false
+	}
+	if caseInsensitive {
+		return strings.EqualFold(rel, target) ||
+			(len(rel) > len(target) && strings.EqualFold(rel[:len(target)], target) && rel[len(target)] == '/')
+	}
+	return rel == target || strings.HasPrefix(rel, target+"/")
+}
+
+func isDocsOnlyForbiddenPath(rel string, cfg *config.Config, caseInsensitive bool, platform string) bool {
+	if isCanonicalCodeFile(rel) {
+		return true
+	}
+	norm := normalizeConfigRelPath(strings.ReplaceAll(strings.TrimSpace(rel), `\`, "/"), platform)
+	if norm == "" {
+		return false
+	}
+	lowerNorm := strings.ToLower(norm)
+	if strings.EqualFold(path.Base(norm), ".stewardkit.toml") {
+		return true
+	}
+	if lowerNorm == ".github/workflows" || strings.HasPrefix(lowerNorm, ".github/workflows/") {
+		return true
+	}
+	if _, ok := extractRepoSpecialistDomain(norm, cfg, caseInsensitive, platform); ok {
+		return true
+	}
+	if cfg != nil && cfg.Mode != config.ModeProject {
+		if lowerNorm == ".stewardkit" || strings.HasPrefix(lowerNorm, ".stewardkit/") {
+			return true
+		}
+		if findings := normalizeConfigRelPath(cfg.Docs.Findings, platform); findings != "" {
+			if relMatchesPathOrSubtree(norm, findings, caseInsensitive) {
+				return true
+			}
+		}
+		if nitsDir := normalizeConfigRelPath(cfg.Docs.NitsDir, platform); nitsDir != "" {
+			if relMatchesPathOrSubtree(norm, nitsDir, caseInsensitive) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasStewardkitBackfillConfigFlag(rawArgs []string) bool {
+	backfill := false
+	for i := 0; i < len(rawArgs); i++ {
+		tok := rawArgs[i]
+		if tok == "--" {
+			break
+		}
+		lower := strings.ToLower(tok)
+		if lower == "--backfill-config" {
+			backfill = true
+			continue
+		}
+		if rawName, val, hasEq := strings.Cut(tok, "="); hasEq && strings.EqualFold(rawName, "--backfill-config") {
+			backfill = parseStewardkitBoolFlagVal(val)
+			continue
+		}
+		if stewardkitValueFlags[tok] || (strings.HasPrefix(tok, "--") && stewardkitValueFlags[lower]) {
+			if i+1 < len(rawArgs) {
+				i++
+			}
+		}
+	}
+	return backfill
+}
+
+func isDocsOnlyBlockedStewardkitCmd(sc parsedShellCmd, cfg *config.Config, opts GuardOptions) (bool, string) {
+	if sc.bin != "stewardkit" {
+		return false, ""
+	}
+	cls := classifyStewardkitCommand(sc, cfg, opts)
+	if !cls.repoWriting && (cfg == nil || cfg.Mode == config.ModeProject || !classifyStewardkitCommand(sc, nil, opts).repoWriting) {
+		return false, ""
+	}
+	parsed := parseStewardkitCommand(sc.rawArgs)
+	if len(parsed.positionals) == 0 {
+		return true, "stewardkit"
+	}
+	sub := strings.ToLower(parsed.positionals[0])
+	cmdLabel := "stewardkit " + sub
+	if len(parsed.positionals) >= 2 {
+		cmdLabel = "stewardkit " + sub + " " + strings.ToLower(parsed.positionals[1])
+	}
+	if cfg != nil && cfg.Mode != config.ModeProject {
+		return true, cmdLabel
+	}
+	switch sub {
+	case "findings", "nits", "check-tests":
+		return false, ""
+	case "sync":
+		if hasStewardkitBackfillConfigFlag(sc.rawArgs) {
+			return true, "stewardkit sync --backfill-config"
+		}
+		return false, ""
+	case "skills":
+		if len(parsed.positionals) >= 2 && strings.EqualFold(parsed.positionals[1], "sync-metadata") {
+			return false, ""
+		}
+		return true, cmdLabel
+	default:
+		return true, cmdLabel
+	}
+}
+
 func checkSubagentExecutionWriteAuthority(
 	insideRepoPaths []string,
-	_, hasRepoWriteCmd, hasMutatingGit, hasMutatingGhPR bool,
+	shellCmds []parsedShellCmd,
+	hasRepoWriteCmd, hasMutatingGit, hasMutatingGhPR bool,
 	resolvedRoot string,
 	cfg *config.Config,
 	input GuardInput,
@@ -3822,7 +4025,9 @@ func checkSubagentExecutionWriteAuthority(
 		return nil
 	}
 
-	// 3. WriteAuthorityDocsOnly canonical domains: no git/PR mutations, no canonical code/test file writes.
+	// 3. WriteAuthorityDocsOnly canonical domains: no git/PR mutations, no canonical code/test,
+	// config/workflow/specialist, or Global Mode kit/ledger writes, and no disallowed repo-writing
+	// stewardkit CLI commands.
 	if isCanonical && bp.WriteAuthority == skills.WriteAuthorityDocsOnly {
 		if hasMutatingGit || hasMutatingGhPR {
 			return []requiredAllowOnce{{
@@ -3835,21 +4040,46 @@ func checkSubagentExecutionWriteAuthority(
 			}}
 		}
 		if len(insideRepoPaths) > 0 {
-			var codeHits []string
+			var blockedHits []string
 			for _, rel := range insideRepoPaths {
-				if isCanonicalCodeFile(rel) {
-					codeHits = append(codeHits, prescreens.RedactSecretsInText(rel))
+				if isDocsOnlyForbiddenPath(rel, cfg, caseInsensitive, opts.Platform) {
+					blockedHits = append(blockedHits, prescreens.RedactSecretsInText(rel))
 				}
 			}
-			if len(codeHits) > 0 {
-				slices.Sort(codeHits)
+			if len(blockedHits) > 0 {
+				slices.Sort(blockedHits)
 				return []requiredAllowOnce{{
 					action: sweepreceipt.AllowActionAll,
 					rule:   "subagent_write_authority",
 					reason: fmt.Sprintf(
-						"subagent write authority violation: docs-only agent %q cannot edit source/test file(s) (%s); delegate code changes to a matched stack specialist",
+						"subagent write authority violation: docs-only agent %q cannot edit restricted file(s) (%s); delegate code, config, workflow, or specialist changes to the matched specialist",
 						safeAgent,
-						strings.Join(codeHits, ", "),
+						strings.Join(blockedHits, ", "),
+					),
+				}}
+			}
+		}
+		if len(shellCmds) > 0 {
+			var blockedCmds []string
+			seenCmds := make(map[string]bool)
+			for _, sc := range shellCmds {
+				if blocked, label := isDocsOnlyBlockedStewardkitCmd(sc, cfg, opts); blocked {
+					safeLabel := prescreens.RedactSecretsInText(label)
+					if !seenCmds[safeLabel] {
+						seenCmds[safeLabel] = true
+						blockedCmds = append(blockedCmds, safeLabel)
+					}
+				}
+			}
+			if len(blockedCmds) > 0 {
+				slices.Sort(blockedCmds)
+				return []requiredAllowOnce{{
+					action: sweepreceipt.AllowActionAll,
+					rule:   "subagent_write_authority",
+					reason: fmt.Sprintf(
+						"subagent write authority violation: docs-only agent %q cannot run repo-writing command(s) (%s); delegate setup, hook, workflow, or specialist lifecycle commands to the matched specialist",
+						safeAgent,
+						strings.Join(blockedCmds, ", "),
 					),
 				}}
 			}

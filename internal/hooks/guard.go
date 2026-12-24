@@ -3817,7 +3817,7 @@ func evaluatePreToolUse(
 		caseInsensitive,
 		nonGitGlobal,
 	)
-	required = append(required, checkSubagentExecutionWriteAuthority(insideRepoPaths, isFileWrite, hasRepoWriteCmd, hasMutatingGit, hasMutatingGhPR, resolvedRoot, cfg, input, opts, caseInsensitive, nonGitGlobal)...)
+	required = append(required, checkSubagentExecutionWriteAuthority(insideRepoPaths, parsedShell.cmds, hasRepoWriteCmd, hasMutatingGit, hasMutatingGhPR, resolvedRoot, cfg, input, opts, caseInsensitive, nonGitGlobal)...)
 	required = append(required, checkEveryCommitPRReceipt(ctx, parsedShell.cmds, resolvedRoot, cfg, opts, nonGitGlobal)...)
 
 	return resolveRequiredAllowOnce(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, required, "delegate to a matched specialist or grant")

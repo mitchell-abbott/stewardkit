@@ -8634,4 +8634,360 @@ profile = "strict"
 			t.Errorf("documentation Bash sweep-prep --out docs/notes.md = (%+v, %v), want allow", dec, err)
 		}
 	})
+
+	// 9. R7-SEC-1: Specialist Author prompt scoping, multi-key/tasks scanning, Loaded skill disambiguation, and cap enforcement.
+	t.Run("r7_sec_1_specialist_author_prompt_hardening", func(t *testing.T) {
+		writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", "researcher", "SKILL.md"),
+			makeValidGuardSpecialistSkill("researcher", "", "standard", "medium"), 0o644)
+		writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", "triage", "SKILL.md"),
+			makeValidGuardSpecialistSkill("triage", "", "standard", "high"), 0o644)
+		writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", "security-audit", "SKILL.md"),
+			makeValidGuardSpecialistSkill("security-audit", "", "flagship", "high"), 0o644)
+		writeTestFile(t, filepath.Join(repo, "skills", "steward-sweep", "SKILL.md"),
+			"---\nname: steward-sweep\n---\n# Sweep\n", 0o644)
+
+		authorCfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		authorCfg.Specialists.Storage = "repo"
+		authorOpts := opts
+		authorOpts.Config = authorCfg
+
+		validAuthorPrompt := "Act as Specialist Author: run stewardkit skills tailor-brief and stewardkit skills validate to draft .stewardkit/specialists/backend/SKILL.md."
+
+		// (a) multi-key prompt (author) + task (researcher) denied as subagent_domain_mismatch.
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"model":  "standard",
+				"prompt": validAuthorPrompt,
+				"task":   "Read .stewardkit/specialists/researcher/SKILL.md and cite Loaded skill: stewardkit-tailored-researcher (.stewardkit/specialists/researcher/SKILL.md) [tailored].",
+			},
+		}), authorOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
+			t.Errorf("(a) multi-key author+researcher = (%+v, %v), want deny/subagent_domain_mismatch", dec, err)
+		}
+
+		// (b) Global Mode multi-key prompt (author) + plain task with omitted/lightweight model enforces standard/high floor.
+		gRepo := t.TempDir()
+		runTestGit(t, gRepo, "init", "-b", "main")
+		runTestGit(t, gRepo, "config", "user.name", "Test")
+		runTestGit(t, gRepo, "config", "user.email", "test@example.com")
+		writeTestFile(t, filepath.Join(gRepo, "README.md"), "# Global\n", 0o644)
+		runTestGit(t, gRepo, "add", ".")
+		runTestGit(t, gRepo, "commit", "-m", "init")
+
+		gHome := t.TempDir()
+		gEnv := map[string]string{
+			"HOME":            gHome,
+			"XDG_CONFIG_HOME": filepath.Join(gHome, ".config"),
+		}
+		gUserCfg, err := config.UserConfigPath(config.ResolveOptions{HomeDir: gHome, Env: gEnv})
+		if err != nil {
+			t.Fatalf("UserConfigPath: %v", err)
+		}
+		writeTestFile(t, gUserCfg, `[stewardkit]
+profile = "strict"
+require_specialist_skills = false
+
+[stewardkit.specialists]
+model_routing = "recommended"
+`, 0o600)
+		gCfg, err := config.Load(ctx, gRepo, config.LoadOptions{HomeDir: gHome, Env: gEnv})
+		if err != nil {
+			t.Fatalf("config.Load(gRepo): %v", err)
+		}
+		gStoreDir, _, err := skills.ResolveTailoredStoreDir(skills.TailorStoreOptions{
+			RepoRoot: gRepo,
+			Config:   gCfg,
+			HomeDir:  gHome,
+			Env:      gEnv,
+		})
+		if err != nil {
+			t.Fatalf("ResolveTailoredStoreDir: %v", err)
+		}
+		gCacheTarget := filepath.Join(gStoreDir, "backend", "SKILL.md")
+		gAuthorPrompt := fmt.Sprintf("Act as Specialist Author: run stewardkit skills tailor-brief and stewardkit skills validate to draft %q.", gCacheTarget)
+		gOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: gHome, Env: gEnv}
+		for _, tc := range []struct {
+			name     string
+			input    map[string]any
+			wantRule string
+		}{
+			{
+				name: "omitted_model",
+				input: map[string]any{
+					"prompt": gAuthorPrompt,
+					"task":   "Also summarize repository conventions.",
+				},
+				wantRule: "model_inherit_blocked",
+			},
+			{
+				name: "lightweight_model",
+				input: map[string]any{
+					"model":  "lightweight",
+					"prompt": gAuthorPrompt,
+					"task":   "Also summarize repository conventions.",
+				},
+				wantRule: "model_below_floor",
+			},
+		} {
+			if dec, err := EvaluateGuard(ctx, gRepo, mustJSON(t, GuardInput{
+				Cwd:       gRepo,
+				ToolName:  "Agent",
+				ToolInput: tc.input,
+			}), gOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+				t.Errorf("(b) Global Mode author+plain task (%s) = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
+			}
+		}
+
+		// (c) author prompt + tasks containing broken/other skill denied.
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "swarm",
+			ToolInput: map[string]any{
+				"action": "add",
+				"name":   "author-smuggle-broken",
+				"model":  "standard",
+				"brief":  validAuthorPrompt,
+				"tasks": []any{
+					"Read .stewardkit/specialists/broken-stub/SKILL.md and cite Loaded skill: broken-stub (.stewardkit/specialists/broken-stub/SKILL.md).",
+				},
+			},
+		}), authorOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+			t.Errorf("(c) author prompt + tasks broken skill = (%+v, %v), want deny/invalid_specialist_skill", dec, err)
+		}
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "swarm",
+			ToolInput: map[string]any{
+				"action": "add",
+				"name":   "author-smuggle-other",
+				"model":  "standard",
+				"brief":  validAuthorPrompt,
+				"tasks": []any{
+					"Read .stewardkit/specialists/researcher/SKILL.md and cite Loaded skill: stewardkit-tailored-researcher (.stewardkit/specialists/researcher/SKILL.md).",
+				},
+			},
+		}), authorOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
+			t.Errorf("(c) author prompt + tasks other skill = (%+v, %v), want deny/subagent_domain_mismatch", dec, err)
+		}
+
+		// (d) legitimate read-only triage prompt on subagent_type: "research" with Loaded skill: ...triage/SKILL.md
+		// quoting authoring phrases ALLOWED as triage.
+		triagePrompt := "Read .stewardkit/specialists/triage/SKILL.md and cite Loaded skill: stewardkit-tailored-triage (.stewardkit/specialists/triage/SKILL.md) [tailored]. Triage finding about Specialist Author running stewardkit skills tailor-brief and stewardkit skills validate."
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"subagent_type": "research",
+				"model":         "standard",
+				"prompt":        triagePrompt,
+			},
+		}), authorOpts); err != nil || dec.Decision != GuardDecisionAllow {
+			t.Errorf("(d) research+triage quoting authoring phrases = (%+v, %v), want allow", dec, err)
+		}
+
+		// (e) single prompt smuggling a broken SKILL.md or security-audit/SKILL.md alongside an author target denied.
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"model":  "standard",
+				"prompt": validAuthorPrompt + " Also inspect .stewardkit/specialists/broken-stub/SKILL.md.",
+			},
+		}), authorOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+			t.Errorf("(e) author prompt smuggling broken-stub/SKILL.md = (%+v, %v), want deny/invalid_specialist_skill", dec, err)
+		}
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"model":  "standard",
+				"prompt": validAuthorPrompt + " Cite Loaded skill: stewardkit-tailored-security-audit (.stewardkit/specialists/security-audit/SKILL.md) [tailored].",
+			},
+		}), authorOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "model_below_floor" {
+			t.Errorf("(e) author prompt smuggling security-audit/SKILL.md = (%+v, %v), want deny/model_below_floor", dec, err)
+		}
+
+		// (f) author prompt smuggling reserved skills/steward-sweep/SKILL.md denied.
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"model":  "standard",
+				"prompt": validAuthorPrompt + " Also follow skills/steward-sweep/SKILL.md.",
+			},
+		}), authorOpts); err != nil || dec.Decision != GuardDecisionDeny {
+			t.Errorf("(f) author prompt smuggling skills/steward-sweep/SKILL.md = (%+v, %v), want deny", dec, err)
+		}
+
+		// (g) >64 skill paths fails closed.
+		var b strings.Builder
+		b.WriteString(validAuthorPrompt)
+		for i := 0; i <= maxSubagentSkillPathChecks; i++ {
+			fmt.Fprintf(&b, " .stewardkit/specialists/extra-%02d/SKILL.md", i)
+		}
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"model":  "standard",
+				"prompt": b.String(),
+			},
+		}), authorOpts); err != nil || dec.Decision != GuardDecisionDeny {
+			t.Errorf("(g) author prompt with >64 skill paths = (%+v, %v), want deny", dec, err)
+		}
+
+		// (h) Loaded skill: explicitly binding a broken specialist-author/SKILL.md (single path or
+		// dual-path with a valid backticked specialist-author/SKILL.md) must fail closed as invalid_specialist_skill.
+		brokenAuthorSkill := filepath.Join(home, ".claude", "skills", "specialist-author", "SKILL.md")
+		writeTestFile(t, brokenAuthorSkill, "---\nname: stewardkit-tailored-specialist-author\ntailored: true\n---\n# Broken\n", 0o644)
+		for _, tc := range []struct {
+			name   string
+			prompt string
+		}{
+			{
+				name:   "single_broken_loaded_author",
+				prompt: fmt.Sprintf("%s Cite Loaded skill: specialist-author (%s).", validAuthorPrompt, brokenAuthorSkill),
+			},
+			{
+				name:   "dual_valid_backtick_and_broken_paren_loaded_author",
+				prompt: fmt.Sprintf("Read `.stewardkit/specialists/specialist-author/SKILL.md`. %s Cite Loaded skill: specialist-author (%s).", validAuthorPrompt, brokenAuthorSkill),
+			},
+		} {
+			if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"model":  "standard",
+					"prompt": tc.prompt,
+				},
+			}), authorOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+				t.Errorf("(h) %s = (%+v, %v), want deny/invalid_specialist_skill", tc.name, dec, err)
+			}
+		}
+	})
+
+	// 10. R7-SEC-2: WriteAuthorityDocsOnly path and stewardkit CLI command restrictions (Project + Global Mode).
+	t.Run("r7_sec_2_docs_only_write_authority_hardening", func(t *testing.T) {
+		docsAgents := []string{"documentation", "devrel-gtm", "support-ops"}
+
+		// Project Mode denied paths for all WriteAuthorityDocsOnly domains.
+		deniedPaths := []string{
+			filepath.Join(repo, ".stewardkit.toml"),
+			filepath.Join(repo, ".github", "workflows", "ci.yml"),
+			filepath.Join(repo, ".stewardkit", "specialists", "backend", "SKILL.md"),
+		}
+		for _, agent := range docsAgents {
+			for _, p := range deniedPaths {
+				if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+					Cwd:       repo,
+					AgentType: agent,
+					ToolName:  "Write",
+					ToolInput: map[string]any{"file_path": p},
+				}), opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_write_authority" {
+					t.Errorf("project %s Write %q = (%+v, %v), want deny/subagent_write_authority", agent, p, dec, err)
+				}
+			}
+		}
+
+		// Project Mode denied stewardkit commands for all WriteAuthorityDocsOnly domains.
+		deniedCmds := []string{
+			"stewardkit init",
+			"stewardkit uninstall-repo",
+			"stewardkit hooks install",
+			"stewardkit hooks harness install --harness claude",
+			"stewardkit skills promote --to repo",
+			"stewardkit scaffold-ci",
+			"stewardkit sync --backfill-config",
+		}
+		for _, agent := range docsAgents {
+			for _, cmd := range deniedCmds {
+				if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+					Cwd:       repo,
+					AgentType: agent,
+					ToolName:  "Bash",
+					ToolInput: map[string]any{"command": cmd},
+				}), opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_write_authority" {
+					t.Errorf("project %s Bash %q = (%+v, %v), want deny/subagent_write_authority", agent, cmd, dec, err)
+				}
+			}
+		}
+
+		// Project Mode explicitly ALLOWED paths and stewardkit commands for documentation.
+		allowedPaths := []string{
+			filepath.Join(repo, "README.md"),
+			filepath.Join(repo, "docs", "guide.md"),
+			filepath.Join(repo, "skills", "steward-orchestrate", "SKILL.md"),
+		}
+		for _, p := range allowedPaths {
+			if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				AgentType: "documentation",
+				ToolName:  "Write",
+				ToolInput: map[string]any{"file_path": p},
+			}), opts); err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("project documentation Write %q = (%+v, %v), want allow", p, dec, err)
+			}
+		}
+		allowedCmds := []string{
+			"stewardkit skills sync-metadata",
+			"stewardkit sync",
+			"stewardkit findings record --id F-1 --severity medium --status open --summary test",
+			"stewardkit nits add --category docs --summary polish",
+			"stewardkit check-tests --write",
+		}
+		for _, cmd := range allowedCmds {
+			if dec, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
+				Cwd:       repo,
+				AgentType: "documentation",
+				ToolName:  "Bash",
+				ToolInput: map[string]any{"command": cmd},
+			}), opts); err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("project documentation Bash %q = (%+v, %v), want allow", cmd, dec, err)
+			}
+		}
+
+		// Global Mode zero-footprint denials for documentation, devrel-gtm, support-ops.
+		gRepo := t.TempDir()
+		runTestGit(t, gRepo, "init", "-b", "main")
+		runTestGit(t, gRepo, "config", "user.name", "Test")
+		runTestGit(t, gRepo, "config", "user.email", "test@example.com")
+		writeTestFile(t, filepath.Join(gRepo, "README.md"), "# Global\n", 0o644)
+		runTestGit(t, gRepo, "add", ".")
+		runTestGit(t, gRepo, "commit", "-m", "init")
+
+		gHome := t.TempDir()
+		gEnv := map[string]string{
+			"HOME":            gHome,
+			"XDG_CONFIG_HOME": filepath.Join(gHome, ".config"),
+		}
+		gUserCfg, err := config.UserConfigPath(config.ResolveOptions{HomeDir: gHome, Env: gEnv})
+		if err != nil {
+			t.Fatalf("UserConfigPath: %v", err)
+		}
+		writeTestFile(t, gUserCfg, `[stewardkit]
+profile = "strict"
+`, 0o600)
+		gOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: gHome, Env: gEnv}
+
+		globalDeniedPaths := []string{
+			filepath.Join(gRepo, "docs", "findings.md"),
+			filepath.Join(gRepo, "docs", "nits", "docs.md"),
+			filepath.Join(gRepo, ".stewardkit.toml"),
+		}
+		for _, agent := range docsAgents {
+			for _, p := range globalDeniedPaths {
+				if dec, err := EvaluateGuard(ctx, gRepo, mustJSON(t, GuardInput{
+					Cwd:       gRepo,
+					AgentType: agent,
+					ToolName:  "Write",
+					ToolInput: map[string]any{"file_path": p},
+				}), gOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_write_authority" {
+					t.Errorf("global %s Write %q = (%+v, %v), want deny/subagent_write_authority", agent, p, dec, err)
+				}
+			}
+			if dec, err := EvaluateGuard(ctx, gRepo, mustJSON(t, GuardInput{
+				Cwd:       gRepo,
+				AgentType: agent,
+				ToolName:  "Bash",
+				ToolInput: map[string]any{"command": "stewardkit findings record --id F-1 --severity medium --status open --summary test"},
+			}), gOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_write_authority" {
+				t.Errorf("global %s Bash findings record = (%+v, %v), want deny/subagent_write_authority", agent, dec, err)
+			}
+		}
+	})
 }
