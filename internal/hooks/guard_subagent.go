@@ -846,6 +846,7 @@ func resolveSkillMetaFromData(
 
 type subagentBoundResolution struct {
 	loadedDomains      []string
+	domainMeta         map[string]boundSkillMeta
 	boundDomain        string
 	boundTier          string
 	boundEffort        string
@@ -1080,6 +1081,7 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 		m := domainMeta["specialist-author"]
 		return subagentBoundResolution{
 			loadedDomains:      []string{"specialist-author"},
+			domainMeta:         domainMeta,
 			boundDomain:        "specialist-author",
 			boundTier:          m.tier,
 			boundEffort:        m.effort,
@@ -1099,6 +1101,7 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 			m := domainMeta[loadedDomains[0]]
 			return subagentBoundResolution{
 				loadedDomains:      loadedDomains,
+				domainMeta:         domainMeta,
 				boundDomain:        loadedDomains[0],
 				boundTier:          m.tier,
 				boundEffort:        m.effort,
@@ -1109,6 +1112,7 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 		}
 		return subagentBoundResolution{
 			loadedDomains:      loadedDomains,
+			domainMeta:         domainMeta,
 			skillCapExceeded:   skillCapExceeded,
 			reservedStewardRef: reservedStewardRef,
 			invalidSkillReason: invalidSkillReason,
@@ -1481,11 +1485,85 @@ func evaluateSubagentModelFloor(
 	if modelRouting != "" && !strings.EqualFold(modelRouting, config.DefaultSpecialistsModelRouting) {
 		return nil, ""
 	}
-	if bound.boundDomain == "" {
+	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
+	if bound.boundDomain != "" {
+		return evaluateSingleWorkerModels(models, resolvedRoot, toolLower, effectiveFormat, bound, cfg)
+	}
+	if len(bound.loadedDomains) == 0 {
 		return nil, ""
 	}
-	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
-	return evaluateSingleWorkerModels(models, resolvedRoot, toolLower, effectiveFormat, bound, cfg)
+
+	// Multiple bound domains (e.g., Global Mode or non-enforced multi-reference spawn):
+	// evaluate every loaded domain monotonically fail-closed so a sibling .domains.<d>
+	// override on one domain never suppresses another domain's floor.
+	domains := make([]string, len(bound.loadedDomains))
+	copy(domains, bound.loadedDomains)
+	slices.Sort(domains)
+
+	var (
+		bestDeny        *requiredAllowOnce
+		bestDenyRulePri int
+		bestDenyTier    int
+		bestDenyEffort  int
+		bestDenyDom     string
+
+		bestAdv       string
+		bestAdvTier   int
+		bestAdvEffort int
+		bestAdvDom    string
+	)
+	rulePriority := func(rule string) int {
+		if rule == "model_below_floor" {
+			return 2
+		}
+		return 1
+	}
+	for _, dom := range domains {
+		if dom == "" {
+			continue
+		}
+		m := bound.domainMeta[dom]
+		singleBound := subagentBoundResolution{
+			loadedDomains: []string{dom},
+			boundDomain:   dom,
+			boundTier:     m.tier,
+			boundEffort:   m.effort,
+		}
+		req, adv := evaluateSingleWorkerModels(models, resolvedRoot, toolLower, effectiveFormat, singleBound, cfg)
+		minTier, minEffort := skills.DomainMinFloor(dom)
+		tRank := config.ModelTierRank(minTier)
+		eRank := config.EffortLevelRank(minEffort)
+		if req != nil {
+			pri := rulePriority(req.rule)
+			if bestDeny == nil ||
+				pri > bestDenyRulePri ||
+				(pri == bestDenyRulePri && tRank > bestDenyTier) ||
+				(pri == bestDenyRulePri && tRank == bestDenyTier && eRank > bestDenyEffort) ||
+				(pri == bestDenyRulePri && tRank == bestDenyTier && eRank == bestDenyEffort && dom < bestDenyDom) {
+				bestDeny = req
+				bestDenyRulePri = pri
+				bestDenyTier = tRank
+				bestDenyEffort = eRank
+				bestDenyDom = dom
+			}
+			continue
+		}
+		if adv != "" {
+			if bestAdv == "" ||
+				tRank > bestAdvTier ||
+				(tRank == bestAdvTier && eRank > bestAdvEffort) ||
+				(tRank == bestAdvTier && eRank == bestAdvEffort && dom < bestAdvDom) {
+				bestAdv = adv
+				bestAdvTier = tRank
+				bestAdvEffort = eRank
+				bestAdvDom = dom
+			}
+		}
+	}
+	if bestDeny != nil {
+		return bestDeny, ""
+	}
+	return nil, bestAdv
 }
 
 func loadedSkillClauseEnd(after string) int {
@@ -3058,7 +3136,7 @@ func checkPreToolUseSubagentSpawn(
 		if workerCapExceeded {
 			rule := "subagent_domain_mismatch"
 			action := sweepreceipt.AllowActionAll
-			if !enforced && blockedNewActive {
+			if !activeSubagentEval && blockedNewActive {
 				rule = "blocked_new_globs"
 				action = sweepreceipt.AllowActionProtectedFile
 			}
@@ -3084,7 +3162,7 @@ func checkPreToolUseSubagentSpawn(
 		if promptCapExceeded || totalScanBytes > maxSubagentPromptScanBytes {
 			rule := "subagent_domain_mismatch"
 			action := sweepreceipt.AllowActionAll
-			if !enforced && blockedNewActive {
+			if !activeSubagentEval && blockedNewActive {
 				rule = "blocked_new_globs"
 				action = sweepreceipt.AllowActionProtectedFile
 			}
@@ -3696,7 +3774,7 @@ func isCanonicalCodeFile(rel string) bool {
 
 func checkSubagentExecutionWriteAuthority(
 	insideRepoPaths []string,
-	isFileWrite, hasRepoWriteCmd, hasMutatingGit, hasMutatingGhPR bool,
+	_, hasRepoWriteCmd, hasMutatingGit, hasMutatingGhPR bool,
 	resolvedRoot string,
 	cfg *config.Config,
 	input GuardInput,
@@ -3756,7 +3834,7 @@ func checkSubagentExecutionWriteAuthority(
 				),
 			}}
 		}
-		if isFileWrite {
+		if len(insideRepoPaths) > 0 {
 			var codeHits []string
 			for _, rel := range insideRepoPaths {
 				if isCanonicalCodeFile(rel) {
@@ -3779,7 +3857,8 @@ func checkSubagentExecutionWriteAuthority(
 		return nil
 	}
 
-	// 4. specialist-author: no git/PR mutations, in-repo writes restricted to repo specialist SKILL.md paths.
+	// 4. specialist-author: no git/PR mutations, no repo-writing commands, zero-footprint in Global Mode,
+	// and in Project Mode in-repo writes restricted strictly to valid non-reserved repo specialist SKILL.md paths.
 	if agentLower == "specialist-author" {
 		if hasMutatingGit || hasMutatingGhPR {
 			return []requiredAllowOnce{{
@@ -3788,10 +3867,32 @@ func checkSubagentExecutionWriteAuthority(
 				reason: "subagent write authority violation: specialist-author agent cannot run mutating git/PR commands",
 			}}
 		}
-		if isFileWrite && len(insideRepoPaths) > 0 {
+		if cfg.Mode != config.ModeProject {
+			if len(insideRepoPaths) > 0 || hasRepoWriteCmd {
+				return []requiredAllowOnce{{
+					action: sweepreceipt.AllowActionAll,
+					rule:   "subagent_write_authority",
+					reason: "subagent write authority violation: specialist-author agent cannot write inside the repository or run repo-writing commands in Global Mode (zero-footprint; write tailored skills to external cache only)",
+				}}
+			}
+			return nil
+		}
+		if hasRepoWriteCmd {
+			return []requiredAllowOnce{{
+				action: sweepreceipt.AllowActionAll,
+				rule:   "subagent_write_authority",
+				reason: "subagent write authority violation: specialist-author agent cannot run repo-writing commands; restrict writes to validated specialist SKILL.md files under specialists.repo_dir",
+			}}
+		}
+		if len(insideRepoPaths) > 0 {
 			var outsideHits []string
 			for _, rel := range insideRepoPaths {
-				if _, ok := extractRepoSpecialistDomain(rel, cfg, caseInsensitive, opts.Platform); !ok {
+				dom, ok := extractRepoSpecialistDomain(rel, cfg, caseInsensitive, opts.Platform)
+				if !ok {
+					outsideHits = append(outsideHits, prescreens.RedactSecretsInText(rel))
+					continue
+				}
+				if _, err := skills.ValidateDomainSlug(strings.ToLower(dom)); err != nil {
 					outsideHits = append(outsideHits, prescreens.RedactSecretsInText(rel))
 				}
 			}
@@ -3801,7 +3902,7 @@ func checkSubagentExecutionWriteAuthority(
 					action: sweepreceipt.AllowActionAll,
 					rule:   "subagent_write_authority",
 					reason: fmt.Sprintf(
-						"subagent write authority violation: specialist-author agent can only write specialist SKILL.md files under specialists.repo_dir, not %s",
+						"subagent write authority violation: specialist-author agent can only write valid specialist SKILL.md files under specialists.repo_dir, not %s",
 						strings.Join(outsideHits, ", "),
 					),
 				}}
