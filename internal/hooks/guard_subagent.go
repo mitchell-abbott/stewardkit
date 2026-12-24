@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -962,6 +963,7 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 			r.loadedChecks++
 		} else {
 			if r.passiveChecks >= maxSubagentSkillPathChecks {
+				skillCapExceeded = true
 				return "", false
 			}
 			r.passiveChecks++
@@ -1012,8 +1014,10 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 					continue
 				}
 				prevInvalid := invalidSkillReason
+				prevSkillCap := skillCapExceeded
 				dom, ok := resolvePassive(cand)
 				invalidSkillReason = prevInvalid
+				skillCapExceeded = prevSkillCap
 				if ok && dom == "specialist-author" {
 					break
 				}
@@ -1040,7 +1044,11 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 			}
 		} else {
 			promptAll := make(map[string]bool, 2)
-			for _, cand := range extractSubagentSkillPaths(text) {
+			passivePaths, capped := extractSubagentSkillPathsCapped(text)
+			if capped {
+				skillCapExceeded = true
+			}
+			for _, cand := range passivePaths {
 				if dom, ok := resolvePassive(cand); ok {
 					promptAll[dom] = true
 				}
@@ -1272,23 +1280,32 @@ func formatAllowedTierMapModels(boundDomain, minTier string, hm config.HarnessTi
 
 func quoteShellPathArg(raw string) string {
 	s := prescreens.RedactSecretsInText(strings.TrimSpace(raw))
-	if s == "" {
+	if s == "" || !utf8.ValidString(s) || strings.HasPrefix(s, "-") {
 		return ""
 	}
 	needsQuote := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '/' || c == '\\' || c == '.' || c == '_' || c == '-' || c == ':' || c == '+' || c == '@' {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f ||
+			unicode.IsControl(r) ||
+			unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Zl, r) ||
+			unicode.Is(unicode.Zp, r) {
+			return ""
+		}
+		switch r {
+		case '\'', '"', '`', '$', '&', '|', ';', '<', '>', '(', ')', '!', '^', '%':
+			return ""
+		}
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '/' || r == '.' || r == '_' || r == '-' || r == ':' || r == '+' || r == '@' {
 			continue
 		}
 		needsQuote = true
-		break
 	}
 	if !needsQuote {
 		return s
 	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	return "'" + s + "'"
 }
 
 func formatAllowOnceCmd(resolvedRoot, action string) string {
@@ -3034,13 +3051,14 @@ func checkPreToolUseSubagentSpawn(
 	workers, workerCapExceeded, promptCapExceeded, rawWorkerPromptBytes := extractNestedSwarmWorkers(input.ToolInput)
 
 	enforced, repoDomains := isSubagentBindingEnforced(resolvedRoot, cfg, nonGitGlobal)
+	activeSubagentEval := !strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent")
 	blockedNewActive := cfg.Mode == config.ModeProject && !nonGitGlobal && resolvedRoot != "" && len(cfg.Bar.BlockedNewGlobs) > 0
 
-	if enforced || blockedNewActive {
+	if activeSubagentEval || blockedNewActive {
 		if workerCapExceeded {
 			rule := "subagent_domain_mismatch"
 			action := sweepreceipt.AllowActionAll
-			if !enforced {
+			if !enforced && blockedNewActive {
 				rule = "blocked_new_globs"
 				action = sweepreceipt.AllowActionProtectedFile
 			}
@@ -3066,7 +3084,7 @@ func checkPreToolUseSubagentSpawn(
 		if promptCapExceeded || totalScanBytes > maxSubagentPromptScanBytes {
 			rule := "subagent_domain_mismatch"
 			action := sweepreceipt.AllowActionAll
-			if !enforced {
+			if !enforced && blockedNewActive {
 				rule = "blocked_new_globs"
 				action = sweepreceipt.AllowActionProtectedFile
 			}
@@ -3095,7 +3113,7 @@ func checkPreToolUseSubagentSpawn(
 	// binding/domain/model-floor guards while still enforcing locked bar.blocked_new_globs)
 	// so Gate A-E invalid_specialist_skill runs across ALL profiles and model_routing
 	// evaluates in BOTH Project Mode AND Global Mode whenever a single domain is bound.
-	if !strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
+	if activeSubagentEval {
 		type subagentEvalUnit struct {
 			prompts   []string
 			taskTexts []string
@@ -3188,7 +3206,7 @@ func checkPreToolUseSubagentSpawn(
 						action: sweepreceipt.AllowActionAll,
 						rule:   "subagent_domain_mismatch",
 						reason: fmt.Sprintf(
-							"subagent specialist domain check limit exceeded: 'Loaded skill:' lines referenced more than %d unique SKILL.md paths; bind exactly one specialist domain per subagent spawn",
+							"subagent specialist domain check limit exceeded: prompt referenced more than %d unique SKILL.md paths; bind exactly one specialist domain per subagent spawn",
 							maxSubagentSkillPathChecks,
 						),
 					})
@@ -3223,8 +3241,18 @@ func checkPreToolUseSubagentSpawn(
 					}
 				}
 			} else {
-				// Global Mode or light profile: still evaluate model floor/advisory when a single specialist domain is bound.
-				if floorAllow, floorAdvisory := evaluateSubagentModelFloor(input, resolvedRoot, bound, u.models, effectiveFormat, cfg); floorAllow != nil {
+				// Global Mode or light profile: fail closed if skill path inspection budget was exceeded,
+				// otherwise evaluate model floor/advisory when a single specialist domain is bound.
+				if bound.skillCapExceeded {
+					required = append(required, requiredAllowOnce{
+						action: sweepreceipt.AllowActionAll,
+						rule:   "subagent_domain_mismatch",
+						reason: fmt.Sprintf(
+							"subagent specialist domain check limit exceeded: prompt referenced more than %d unique SKILL.md paths; bind exactly one specialist domain per subagent spawn",
+							maxSubagentSkillPathChecks,
+						),
+					})
+				} else if floorAllow, floorAdvisory := evaluateSubagentModelFloor(input, resolvedRoot, bound, u.models, effectiveFormat, cfg); floorAllow != nil {
 					required = append(required, *floorAllow)
 				} else if floorAdvisory != "" {
 					advisoryContext = floorAdvisory

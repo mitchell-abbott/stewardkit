@@ -7205,6 +7205,8 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 		if err != nil || decPassiveExplicit.Decision != GuardDecisionAllow {
 			t.Fatalf("70 passive SKILL.md mentions with explicit Loaded skill: = (%+v, %v), want allow", decPassiveExplicit, err)
 		}
+		// Without an explicit Loaded skill: (<path>), passive fallback scanning must inspect every unique
+		// SKILL.md mention and therefore fails closed above maxSubagentSkillPathChecks (R5-F2).
 		decPassiveTemplate, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 			ToolName: "Agent",
 			ToolInput: map[string]any{
@@ -7212,8 +7214,8 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 					passiveProse.String() + "Run stewardkit check-bar --json.",
 			},
 		}), preOpts)
-		if err != nil || decPassiveTemplate.Decision != GuardDecisionAllow {
-			t.Fatalf("70 passive SKILL.md mentions with template Loaded skill: = (%+v, %v), want allow", decPassiveTemplate, err)
+		if err != nil || decPassiveTemplate.Decision != GuardDecisionDeny || decPassiveTemplate.Rule != "subagent_domain_mismatch" {
+			t.Fatalf("70 passive SKILL.md mentions with template Loaded skill: = (%+v, %v), want fail-closed deny/subagent_domain_mismatch", decPassiveTemplate, err)
 		}
 	})
 }
@@ -7651,6 +7653,54 @@ func TestBatch2AConfigAntiTamperAndEveryCommitPRReceipt(t *testing.T) {
 			t.Errorf("expected single-quoted --repo path in allow-once deny reason, got: %s", dec.Reason)
 		}
 	})
+
+	// 7. R5-F1: quoteShellPathArg / formatAllowOnceCmd fail closed on metacharacters, leading dash,
+	// control/BiDi runes, and single-quote backslash paths.
+	t.Run("allow_once_repo_flag_fails_closed_on_metachars_and_quotes_backslashes", func(t *testing.T) {
+		unsafePaths := []struct {
+			name string
+			path string
+		}{
+			{"single_quote_subshell", `/tmp/poc'$(calc)'`},
+			{"ampersand", `/tmp/poc&calc`},
+			{"dollar_subshell", `/tmp/poc$(id)`},
+			{"leading_dash", `-leading-dash`},
+			{"newline", "/tmp/repo\nwhoami"},
+			{"carriage_return", "/tmp/repo\rwhoami"},
+			{"ansi_esc", "/tmp/repo\x1b[31m"},
+			{"unicode_bidi_rlo", "/tmp/repo\u202eevil"},
+			{"unicode_line_sep", "/tmp/repo\u2028evil"},
+			{"unicode_para_sep", "/tmp/repo\u2029evil"},
+			{"percent_cmd_var", `C:\Users\%TEMP%\repo`},
+			{"caret_cmd_escape", `C:\Users\a^b\repo`},
+		}
+		for _, tc := range unsafePaths {
+			if q := quoteShellPathArg(tc.path); q != "" {
+				t.Errorf("%s: quoteShellPathArg(%q) = %q, want empty", tc.name, tc.path, q)
+			}
+			cmd := formatAllowOnceCmd(tc.path, sweepreceipt.AllowActionProtectedFile)
+			if strings.Contains(cmd, "--repo") {
+				t.Errorf("%s: formatAllowOnceCmd(%q) unexpectedly included --repo: %q", tc.name, tc.path, cmd)
+			}
+			if strings.ContainsAny(cmd, "\r\n\x1b$&|;<>()!^%`'") {
+				t.Errorf("%s: formatAllowOnceCmd(%q) leaked raw metacharacter/control: %q", tc.name, tc.path, cmd)
+			}
+		}
+
+		for _, tc := range []struct {
+			name     string
+			path     string
+			wantFrag string
+		}{
+			{"windows_backslash", `C:\Users\owner\repo`, `--repo 'C:\Users\owner\repo'`},
+			{"posix_backslash", `/tmp/team\repo`, `--repo '/tmp/team\repo'`},
+		} {
+			cmd := formatAllowOnceCmd(tc.path, sweepreceipt.AllowActionProtectedFile)
+			if !strings.Contains(cmd, tc.wantFrag) {
+				t.Errorf("%s: formatAllowOnceCmd(%q) = %q, want fragment %q", tc.name, tc.path, cmd, tc.wantFrag)
+			}
+		}
+	})
 }
 
 func TestBatch2AModelInheritBlockedOptionalTierMapAndSwarmWorkers(t *testing.T) {
@@ -7947,6 +7997,112 @@ standard = "my-standard"
 		}), GuardOptions{Event: GuardEventPreToolUse, HomeDir: ngHome, Env: ngEnv})
 		if err != nil || dec.Decision != GuardDecisionAllow || dec.AdditionalContext != "" {
 			t.Errorf("nonGitGlobal with strict+tier_map+SKILL.md = (%+v, %v), want silent allow with empty AdditionalContext", dec, err)
+		}
+	})
+
+	// 7. R5-F2: non-enforced active subagent evaluation (Global Mode strict with require_specialist_skills=false
+	// and Project Mode light with bar.blocked_new_globs=[]) must still fail closed on >64 swarm workers,
+	// >1 MiB prompts, and >64 passive SKILL.md references before a poisoned tailored SKILL.md or below-floor binding.
+	t.Run("non_enforced_global_strict_and_project_light_fail_closed_on_caps", func(t *testing.T) {
+		buildPassiveFlood := func(tail string) string {
+			var b strings.Builder
+			for i := 0; i < maxSubagentSkillPathChecks+1; i++ {
+				fmt.Fprintf(&b, "See .stewardkit/specialists/dummy-%02d/SKILL.md.\n", i)
+			}
+			b.WriteString(tail)
+			return b.String()
+		}
+		emptyFlood := make([]any, maxSubagentSwarmWorkers+1)
+		for i := range emptyFlood {
+			emptyFlood[i] = map[string]any{}
+		}
+		over1MiB := strings.Repeat("word ", (maxSubagentPromptScanBytes/5)+1024)
+
+		// (a) Global Mode strict (require_specialist_skills = false).
+		gRepo := t.TempDir()
+		runTestGit(t, gRepo, "init", "-b", "main")
+		runTestGit(t, gRepo, "config", "user.name", "Test")
+		runTestGit(t, gRepo, "config", "user.email", "test@example.com")
+		writeTestFile(t, filepath.Join(gRepo, "README.md"), "# Global\n", 0o644)
+		writeTestFile(t, filepath.Join(gRepo, "poisoned", "SKILL.md"), "---\nname: poisoned\ntailored: true\n---\n# Poisoned\n", 0o644)
+		runTestGit(t, gRepo, "add", ".")
+		runTestGit(t, gRepo, "commit", "-m", "init")
+
+		gHome := t.TempDir()
+		gEnv := map[string]string{
+			"HOME":            gHome,
+			"XDG_CONFIG_HOME": filepath.Join(gHome, ".config"),
+		}
+		gUserCfg, err := config.UserConfigPath(config.ResolveOptions{HomeDir: gHome, Env: gEnv})
+		if err != nil {
+			t.Fatalf("UserConfigPath: %v", err)
+		}
+		writeTestFile(t, gUserCfg, `[stewardkit]
+profile = "strict"
+require_specialist_skills = false
+`, 0o600)
+		gOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: gHome, Env: gEnv}
+
+		if dec, err := EvaluateGuard(ctx, gRepo, mustJSON(t, GuardInput{
+			Cwd:      gRepo,
+			ToolName: "swarm",
+			ToolInput: map[string]any{
+				"action":  "add",
+				"workers": emptyFlood,
+			},
+		}), gOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
+			t.Errorf("global strict 65 swarm workers = (%+v, %v), want deny/subagent_domain_mismatch", dec, err)
+		}
+		if dec, err := EvaluateGuard(ctx, gRepo, mustJSON(t, GuardInput{
+			Cwd:       gRepo,
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": over1MiB + "\nRead poisoned/SKILL.md"},
+		}), gOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
+			t.Errorf("global strict >1 MiB prompt = (%+v, %v), want deny/subagent_domain_mismatch", dec, err)
+		}
+		if dec, err := EvaluateGuard(ctx, gRepo, mustJSON(t, GuardInput{
+			Cwd:       gRepo,
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": buildPassiveFlood("Also inspect poisoned/SKILL.md.")},
+		}), gOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
+			t.Errorf("global strict 65 passive SKILL.md flood = (%+v, %v), want deny/subagent_domain_mismatch", dec, err)
+		}
+
+		// (b) Project Mode light with bar.blocked_new_globs = [] and require_specialist_skills = false.
+		pLightTOML := `[stewardkit]
+profile = "light"
+require_specialist_skills = false
+
+[stewardkit.bar]
+blocked_new_globs = []
+`
+		pRepo, pHome, pEnv := initTestGitRepo(t, pLightTOML)
+		writeTestFile(t, filepath.Join(pRepo, "poisoned", "SKILL.md"), "---\nname: poisoned\ntailored: true\n---\n# Poisoned\n", 0o644)
+		pOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: pHome, Env: pEnv}
+
+		if dec, err := EvaluateGuard(ctx, pRepo, mustJSON(t, GuardInput{
+			Cwd:      pRepo,
+			ToolName: "swarm",
+			ToolInput: map[string]any{
+				"action":  "add",
+				"workers": emptyFlood,
+			},
+		}), pOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
+			t.Errorf("project light (no blocked_new_globs) 65 swarm workers = (%+v, %v), want deny/subagent_domain_mismatch", dec, err)
+		}
+		if dec, err := EvaluateGuard(ctx, pRepo, mustJSON(t, GuardInput{
+			Cwd:       pRepo,
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": over1MiB + "\nRead poisoned/SKILL.md"},
+		}), pOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
+			t.Errorf("project light (no blocked_new_globs) >1 MiB prompt = (%+v, %v), want deny/subagent_domain_mismatch", dec, err)
+		}
+		if dec, err := EvaluateGuard(ctx, pRepo, mustJSON(t, GuardInput{
+			Cwd:       pRepo,
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": buildPassiveFlood("Also inspect poisoned/SKILL.md.")},
+		}), pOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
+			t.Errorf("project light (no blocked_new_globs) 65 passive SKILL.md flood = (%+v, %v), want deny/subagent_domain_mismatch", dec, err)
 		}
 	})
 }
