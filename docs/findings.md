@@ -45,6 +45,10 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `F9` | Keep | Bar #4 (Incorrect docs) | Fixed | .stewardkit/specialists/*/SKILL.md — Sync coordinator DomainMinFloor list, add check-docs-parity to coordinator/systems-cli tools lists, update stale 8-key local-allowlist text to 11-key allowlist + shared tier_map ban across all affected repo specialists, and bump generated_at on edited bodies. |
 | `F10` | Keep | Bar #4 (Incorrect docs) | Fixed | docs/configuration.md, README.md, docs/how-it-works.md — Restore CLI, pass, and JSON schema docs parity (12 profile defaults, sweep-prep/sweep-stamp/sweep-verify/hooks compact-reminder verifier, release-manager, coordinator, tier_map, and model/effort floor fields). |
 | `S1-S6` | Keep | Bar #1 (Simplification) | Fixed | internal/cli/{skills,skills_tailor,sweep_prep}.go, internal/skills/{presets,routing}.go, internal/hooks/guard_subagent.go — Apply Round 1 lossless simplifications S1-S6 (shared uniqueTriggerPaths, unified auditStatusRow, buildValidatedCoordinatorMatch, and redundant-helper cleanup). |
+| `R2-RM-1` | Keep | Bar #4: Incorrect docs | Fixed | docs/how-it-works.md minimal/--full DumpConfig description and Workflow Profiles table missed bar.verifier_audit_mode and bar.release_audit_mode |
+| `R2-RM-2` | Keep | Bar #4: Incorrect docs | Fixed | docs/configuration.md and docs/how-it-works.md config_backfill and doctor row 5 specialists missed verifier/release audit controls, model_routing/coordinator_model_routing backfill/reporting, and missing-tier advisories |
+| `R2-RM-3` | Keep | Bar #4: Incorrect docs | Fixed | docs/configuration.md skills sync-metadata, Exit Codes, and §11 JSON Output Fields missed blueprints, --preset/--domain, and model/effort/tier_map schema fields |
+| `R2-RM-4` | Keep | Bar #4: Incorrect docs | Fixed | docs/how-it-works.md and docs/configuration.md had stale embed.go, init/sweep-prep flags, check-bar JSON fields, 37-domain routing, 9 PreToolUse rules, and 5 Hard Bans counts |
 
 ## Completed Branches
 

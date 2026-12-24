@@ -112,7 +112,7 @@ func TestCanonicalBlueprintsExactTableAndCraftMethodologies(t *testing.T) {
 		{"business-analyst", []string{"`statechart`", "Forbidden/Impossible Transitions"}},
 		{"verifier", []string{"proof-by-run", "interrogate", "--basetemp"}},
 		{"triage", []string{"interrogate", "code-path trace"}},
-		{"coordinator", []string{"intent-to-playbook", "`reflect`", "Are we patching symptoms"}},
+		{"coordinator", []string{"intent-to-playbook", "`reflect`", "Are we patching symptoms", "coordinator model/effort self-recommendation", "report the launched worker's specialist domain/role"}},
 		{"debugger", []string{"`reflect`", "Are we patching symptoms"}},
 		{"specialist-author", []string{"terse-dense", "Gate C", "recommended_model_tier"}},
 		{"documentation", []string{"terse anti-filler"}},
@@ -121,7 +121,7 @@ func TestCanonicalBlueprintsExactTableAndCraftMethodologies(t *testing.T) {
 	}
 	for _, cc := range craftChecks {
 		bp := BlueprintForDomain(cc.domain)
-		joined := strings.Join(bp.CoreMethodology, "\n") + "\n" + strings.Join(bp.WorkflowGuardrails, "\n")
+		joined := strings.Join(bp.CoreMethodology, "\n") + "\n" + strings.Join(bp.WorkflowGuardrails, "\n") + "\n" + strings.Join(bp.OutputContract, "\n")
 		for _, needle := range cc.need {
 			if !strings.Contains(joined, needle) {
 				t.Errorf("blueprint %q missing embedded craft methodology phrase %q", cc.domain, needle)

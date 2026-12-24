@@ -622,6 +622,8 @@ generated_at: "2026-12-23T12:00:00Z"
 		"coordinator_model_routing=`auto`",
 		".stewardkit/specialists/coordinator/SKILL.md",
 		"Zero-Memory Delegation",
+		"coordinator model/effort self-recommendation before starting tasks/phase shifts",
+		"report each launched subagent/`/swarm` worker's domain and model/effort/tier",
 		"Tier Map (`claude`)",
 	} {
 		if !strings.Contains(rem.ReminderMarkdown, want) {

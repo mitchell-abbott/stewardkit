@@ -174,7 +174,7 @@ func formatCompactReminderMarkdown(res *CompactReminderResult) string {
 				}
 			}
 		}
-		b.WriteString("- **Zero-Memory Delegation:** Always read worker `Model Tier`, `Effort`, and `SKILL.md` paths from the latest `sweep-prep` or `skills match` output rather than memory.\n\n")
+		b.WriteString("- **Zero-Memory Delegation & Chat Reporting:** Always read worker `Model Tier`, `Effort`, and `SKILL.md` paths from the latest `sweep-prep` or `skills match` output rather than memory; when `coordinator_model_routing != \"off\"`, state a concise 1-line coordinator model/effort self-recommendation before starting tasks/phase shifts, and report each launched subagent/`/swarm` worker's domain and model/effort/tier (or `inherit`/`fallback`) in chat.\n\n")
 	}
 
 	if len(res.RequiredReads) > 0 {

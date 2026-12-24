@@ -16,10 +16,10 @@ import (
 const (
 	// Exact byte counts and SHA-256 digests of synced CLAUDE.md/GEMINI.md
 	// and .github/instructions/stewardkit.instructions.md.
-	expectedRulesFileBytes   = 3467
-	expectedRulesFileSHA256  = "2d67598c520ab34efc01d13526cd1dc3c48763d46ec513ac5877798cd2fe99b3"
-	expectedCopilotFileBytes = 3614
-	expectedCopilotSHA256    = "a45d06964ef613a6f6d971d8ae90b75de080a02883cf7fd38b4076e316b4b535"
+	expectedRulesFileBytes   = 3457
+	expectedRulesFileSHA256  = "61bb53fff354423497db6f5236d3243b23009b51183aff1f43788d16f9230e64"
+	expectedCopilotFileBytes = 3604
+	expectedCopilotSHA256    = "aed88239c2880666a1b3da43eb2c00c27aeda4a96a57b1d51113a8f33070af6f"
 )
 
 func sha256Hex(s string) string {
@@ -89,6 +89,8 @@ func TestRenderedRulesBlockByteExactParityAndConfigPointers(t *testing.T) {
 		"specialists.model_routing",
 		"coordinator_model_routing",
 		"tier_map",
+		"pre-task coordinator self-rec",
+		"report launched worker model/effort in chat",
 		"skills tailor-brief",
 		"skills validate",
 		"invalid_repo_skill",
