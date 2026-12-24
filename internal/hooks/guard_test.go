@@ -8683,6 +8683,9 @@ profile = "strict"
 		gEnv := map[string]string{
 			"HOME":            gHome,
 			"XDG_CONFIG_HOME": filepath.Join(gHome, ".config"),
+			"XDG_CACHE_HOME":  filepath.Join(gHome, ".cache"),
+			"LOCALAPPDATA":    filepath.Join(gHome, "AppData", "Local"),
+			"APPDATA":         filepath.Join(gHome, "AppData", "Roaming"),
 		}
 		gUserCfg, err := config.UserConfigPath(config.ResolveOptions{HomeDir: gHome, Env: gEnv})
 		if err != nil {
@@ -8709,7 +8712,7 @@ model_routing = "recommended"
 			t.Fatalf("ResolveTailoredStoreDir: %v", err)
 		}
 		gCacheTarget := filepath.Join(gStoreDir, "backend", "SKILL.md")
-		gAuthorPrompt := fmt.Sprintf("Act as Specialist Author: run stewardkit skills tailor-brief and stewardkit skills validate to draft %q.", gCacheTarget)
+		gAuthorPrompt := fmt.Sprintf("Act as Specialist Author: run stewardkit skills tailor-brief and stewardkit skills validate to draft \"%s\".", gCacheTarget)
 		gOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: gHome, Env: gEnv}
 		for _, tc := range []struct {
 			name     string

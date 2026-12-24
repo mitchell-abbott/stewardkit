@@ -3885,6 +3885,16 @@ func normalizeTargetForExactMatch(rawTarget, resolvedRoot, effectiveCwd, tildeHo
 	return filepath.Clean(candidate)
 }
 
+func isSimpleRelativeLeaf(raw string) bool {
+	if raw == "" || raw == "." || raw == ".." {
+		return false
+	}
+	if strings.HasPrefix(raw, "~") || strings.HasSuffix(raw, ".") || strings.HasSuffix(raw, " ") {
+		return false
+	}
+	return !strings.ContainsAny(raw, "/\\:\x00~")
+}
+
 func checkConfigAntiTamperTargets(
 	targets []string,
 	resolvedRoot, effectiveCwd, tildeHome string,
@@ -3915,10 +3925,41 @@ func checkConfigAntiTamperTargets(
 		}
 	}
 
+	userCfgInsideRoot := false
+	if resolvedRoot != "" && normUserCfg != "" {
+		_, userCfgInsideRoot = containmentRelativePath(resolvedRoot, normUserCfg, opts.Platform)
+	}
+	canFastLeafLstat := resolvedRoot != "" &&
+		(effectiveCwd == "" || effectiveCwd == resolvedRoot) &&
+		canEvalHostSymlinksForPlatform(opts.Platform)
+
+	checkedCount, checkedBytes := 0, 0
 	for _, rawTarget := range targets {
+		if !chargeResolvedPath(&checkedCount, &checkedBytes, len(effectiveCwd)+1+len(rawTarget)) {
+			return denyGuardDecision(mode, event, "invalid_target_path", "target path resolution limit exceeded")
+		}
+		var normTarget string
+		var insideRoot, unres bool
 		if resolvedRoot != "" {
-			_, rel, inside, unres := resolveTargetNormalizedPath(resolvedRoot, effectiveCwd, rawTarget, tildeHome, opts.Platform)
-			if inside && !unres && pathMatchesProtectedEntry(rel, config.LocalConfigFilename, caseInsensitive, opts.Platform) {
+			var resolvedTarget, rel string
+			trimmed := strings.TrimSpace(rawTarget)
+			fastResolved := false
+			if canFastLeafLstat && isSimpleRelativeLeaf(trimmed) {
+				cand := filepath.Join(resolvedRoot, trimmed)
+				if _, err := os.Lstat(cand); os.IsNotExist(err) {
+					resolvedTarget = cand
+					rel = trimmed
+					insideRoot = true
+					fastResolved = true
+				}
+			}
+			if !fastResolved {
+				resolvedTarget, rel, insideRoot, unres = resolveTargetNormalizedPath(resolvedRoot, effectiveCwd, rawTarget, tildeHome, opts.Platform)
+			}
+			if !unres && resolvedTarget != "" {
+				normTarget = filepath.Clean(resolvedTarget)
+			}
+			if insideRoot && !unres && pathMatchesProtectedEntry(rel, config.LocalConfigFilename, caseInsensitive, opts.Platform) {
 				return denyGuardDecision(
 					mode,
 					event,
@@ -3937,7 +3978,13 @@ func checkConfigAntiTamperTargets(
 			}
 		}
 		if normUserCfg != "" {
-			normCand := normalizeTargetForExactMatch(rawTarget, resolvedRoot, effectiveCwd, tildeHome, opts.Platform)
+			if insideRoot && !unres && !userCfgInsideRoot {
+				continue
+			}
+			normCand := normTarget
+			if normCand == "" {
+				normCand = normalizeTargetForExactMatch(rawTarget, resolvedRoot, effectiveCwd, tildeHome, opts.Platform)
+			}
 			if normCand != "" {
 				if rel, inside := containmentRelativePath(normUserCfg, normCand, opts.Platform); inside && rel == "" {
 					return denyGuardDecision(
