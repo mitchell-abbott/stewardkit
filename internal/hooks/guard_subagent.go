@@ -179,6 +179,8 @@ var (
 		"--scope":                          true,
 		"--settings":                       true,
 		"--severity-tally":                 true,
+		"--sibling-scope-note":             true,
+		"--siblings-checked":               true,
 		"--state-mode":                     true,
 		"--status":                         true,
 		"--step":                           true,

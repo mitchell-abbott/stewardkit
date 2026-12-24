@@ -606,18 +606,20 @@ func TestSweepReceiptFreezeAndAllowOnceLifecycle(t *testing.T) {
 		}
 
 		// 2. Valid --pre-commit fix-verify stamp -> (true, detail, nil).
+		validSibs := 1
 		if _, err := StampPass(ctx, repo, StampOptions{
-			BaseRef:       "main",
-			Pass:          PassFixVerify,
-			AgentID:       "triager-1",
-			LoadedSkill:   "triage",
-			ModelTier:     config.ModelTierFlagship,
-			Effort:        config.EffortHigh,
-			Findings:      0,
-			SeverityTally: "0/0/0/0",
-			PreCommit:     true,
-			HomeDir:       home,
-			Config:        cfg,
+			BaseRef:         "main",
+			Pass:            PassFixVerify,
+			AgentID:         "triager-1",
+			LoadedSkill:     "triage",
+			ModelTier:       config.ModelTierFlagship,
+			Effort:          config.EffortHigh,
+			Findings:        0,
+			SeverityTally:   "0/0/0/0",
+			PreCommit:       true,
+			SiblingsChecked: &validSibs,
+			HomeDir:         home,
+			Config:          cfg,
 		}); err != nil {
 			t.Fatalf("StampPass(valid pre-commit fix-verify): %v", err)
 		}
@@ -760,7 +762,7 @@ func TestSweepReceiptFreezeAndAllowOnceLifecycle(t *testing.T) {
 			NonExemptTreeHash: treeHash,
 			Stamps: []PassStamp{
 				{Pass: PassFixVerify, AgentID: "triager-1", Findings: 3, PreCommit: true, StagedTreeHash: emptySHA256Hex},
-				{Pass: PassFixVerify, AgentID: "triager-2", LoadedSkill: "triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, Findings: 0, SeverityTally: "0/0/0/0", PreCommit: true, StagedTreeHash: emptySHA256Hex},
+				{Pass: PassFixVerify, AgentID: "triager-2", LoadedSkill: "triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, Findings: 0, SeverityTally: "0/0/0/0", PreCommit: true, StagedTreeHash: emptySHA256Hex, SiblingsChecked: &validSibs},
 			},
 		})
 		verified, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
@@ -775,7 +777,7 @@ func TestSweepReceiptFreezeAndAllowOnceLifecycle(t *testing.T) {
 			HeadSHA:           headSHA,
 			NonExemptTreeHash: treeHash,
 			Stamps: []PassStamp{
-				{Pass: PassFixVerify, AgentID: "   ", LoadedSkill: "triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, Findings: 0, PreCommit: true, StagedTreeHash: emptySHA256Hex},
+				{Pass: PassFixVerify, AgentID: "   ", LoadedSkill: "triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, Findings: 0, PreCommit: true, StagedTreeHash: emptySHA256Hex, SiblingsChecked: &validSibs},
 			},
 		})
 		verified, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})

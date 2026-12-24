@@ -7,8 +7,8 @@ recommended_model_tier: standard
 recommended_effort: medium
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "6477a96825498886a4051bf70f6a2542aea7b75e4656b8c69026264458e6dae8"
-generated_at: "2026-12-23T02:00:00Z"
+rules_hash: "3de261402b630604fb53218676cc8a5bacf49bec88d1bbb0e06b2671408453ee"
+generated_at: "2026-12-24T20:32:38Z"
 ---
 
 # StewardKit DevOps, CI/CD & Release Engineering Specialist (`devops`)
@@ -63,6 +63,8 @@ This specialist owns StewardKit's CI/CD pipelines, release automation, supply-ch
 5. **Fail-Closed Distribution Installers & Deterministic Scaffolding**:
    - Both `install.sh` and `install.ps1` MUST validate `--repo` (`owner/name`, rejecting `.`/`..`), strict SemVer tags, HTTPS-only URLs and redirects, unique 64-hex SHA-256 digest verification before extraction, single top-level regular non-symlink binary extraction, and atomic staging into the target directory.
    - Any deterministic workflow check or scaffolder logic belongs in compiled Go (`tools/*`, `internal/scaffoldci/`, `cmd/stewardkit`), honoring the **Code-First Deterministic Skill Rule** and **Config-Matrix Parity Rule**.
+6. **Whole-Class Sibling-Sink Sweep & `Sibling-Class Coverage Table` (Mandatory on Fix Rounds)**:
+   - Never narrow a CI, workflow, release-tool, installer, or scaffolder defect fix (action SHA pinning, permissions, secret masking, expression escaping, SHA-256 verification, release-gate checks, cross-OS targets) to a single reported file or job. Audit **EVERY** sibling workflow, job, script (`install.sh`/`install.ps1`), and `tools/`/`internal/scaffoldci/` sink **FIRST** before editing, fix the entire class in one round, and return a **`Sibling-Class Coverage Table`** (`Sink / File:Line | Status: Fixed / Already Covered / N/A + proof`) verified fail-closed by Pre-Commit Fix-Verification Triage (`## Mandatory Sibling-Class Verification Gate`, `--siblings-checked <N>` or `--sibling-scope-note "<reason>"`).
 
 ## Domain Failure Modes & Anti-Patterns
 

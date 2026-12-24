@@ -94,7 +94,8 @@ func formatCompactReminderMarkdown(res *CompactReminderResult) string {
 	b.WriteString("2. **No un-swept post-sweep pushes:** NEVER push any post-sweep code or test edit without a fresh re-sweep (`stewardkit sweep-prep` + clean review passes + `stewardkit sweep-stamp`).\n")
 	b.WriteString("3. **Mandatory independent triage & fix verification:** ALWAYS run independent triage (distinct triager agent/hat; skipped in `light`) and Round 2+ pre-commit fix-verification triage.\n")
 	b.WriteString("4. **Turn-0, new-branch, & post-compaction re-read:** Re-read `steward-orchestrate`, `steward-sweep`, and the active `coordinator` `SKILL.md` (repo or external cache, re-citing `Loaded skill: ...`) on session start (Turn 0, including existing branches), before starting a new branch, and after context compaction.\n")
-	b.WriteString("5. **Mandatory specialist binding on ALL delegated subagents:** Every delegated subagent — including built-in read-only `research`/`Explore`/`Plan` subagents — MUST bind a matched specialist `SKILL.md` (via `stewardkit skills match` pre-diff) and cite `Loaded skill: <name> (<path>) [tailored]`.\n\n")
+	b.WriteString("5. **Mandatory specialist binding on ALL delegated subagents:** Every delegated subagent — including built-in read-only `research`/`Explore`/`Plan` subagents — MUST bind a matched specialist `SKILL.md` (via `stewardkit skills match` pre-diff) and cite `Loaded skill: <name> (<path>) [tailored]`.\n")
+	b.WriteString("6. **Whole-class sibling sweep:** Never patch or report a single hunk site of a multi-site failure class; require a package/surface-wide Sibling-Class Coverage Table in fix briefs and fail closed in pre-commit fix-verify (`--siblings-checked <N>`).\n\n")
 
 	if res.ModelRouting != "" || res.CoordinatorModelRouting != "" || res.CoordinatorRecommendation != nil || len(res.TierMap) > 0 {
 		b.WriteString("### Model Routing & Coordinator State\n")

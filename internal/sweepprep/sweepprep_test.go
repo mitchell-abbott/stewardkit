@@ -8527,4 +8527,67 @@ func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t
 	if strings.Contains(baselineMD, "#### Coordinator Binding & Self-Recommendation") {
 		t.Errorf("baseline bundle must not repeat Coordinator Binding inside subsystem chunks")
 	}
+
+	// 4. Frozen bundle includes Whole-Class Sibling Enumeration Mandate in Per-Task Focus Overlay
+	//    AND in Required Review Passes even when --no-skills omits Per-Task Focus Overlay.
+	if !strings.Contains(rep.BundleMarkdown, "**Whole-Class Sibling Enumeration Mandate:**") {
+		t.Errorf("frozen handoff bundle missing Whole-Class Sibling Enumeration Mandate:\n%s", rep.BundleMarkdown)
+	}
+	noSkillsMD := RenderHandoffBundle(HandoffRenderInput{
+		Mode:                 "project",
+		Profile:              "strict",
+		Branch:               "feat/no-skills-mandate",
+		BaseRef:              "main",
+		BaseSHA:              rep.BaseSHA,
+		HeadSHA:              rep.HeadSHA,
+		RequiredReviewPasses: []string{"code-review", "triage"},
+		SpecialistRouting:    nil,
+	})
+	if !strings.Contains(noSkillsMD, "## Required Review Passes") || !strings.Contains(noSkillsMD, "**Whole-Class Sibling Enumeration Mandate:**") {
+		t.Errorf("--no-skills frozen handoff bundle missing Whole-Class Sibling Enumeration Mandate in Required Review Passes:\n%s", noSkillsMD)
+	}
+
+	// 5. Pre-commit bundle computes bounded SiblingSurface and renders Mandatory Sibling-Class Verification Gate.
+	t.Run("pre_commit_sibling_class_verification_gate", func(t *testing.T) {
+		preHome, preRepo := initProjectRepo(t, t.TempDir(), nil)
+		writeFile(t, filepath.Join(preRepo, "pkg", "a.go"), "package pkg\nfunc A() int { return 1 }\n")
+		writeFile(t, filepath.Join(preRepo, "pkg", "sibling.go"), "package pkg\nfunc Sib() int { return 2 }\n")
+		writeFile(t, filepath.Join(preRepo, "pkg", "asset.png"), "not-a-text-file")
+		runGitTest(t, preRepo, "add", "pkg")
+		runGitTest(t, preRepo, "commit", "-m", "add pkg files")
+		runGitTest(t, preRepo, "checkout", "-b", "feat/sibling-gate")
+		writeFile(t, filepath.Join(preRepo, "pkg", "a.go"), "package pkg\nfunc A() int { return 42 }\n")
+
+		preRep, err := PrepareSweep(context.Background(), preRepo, SweepOptions{
+			PreCommit:     true,
+			IncludeSkills: Bool(false),
+			SkipChecks:    true,
+			HomeDir:       preHome,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--pre-commit): %v", err)
+		}
+		for _, want := range []string{
+			"## Mandatory Sibling-Class Verification Gate",
+			"Sibling-Class Coverage Table",
+			"--siblings-checked <N>",
+			"`pkg`",
+			"`pkg/sibling.go`",
+		} {
+			if !strings.Contains(preRep.BundleMarkdown, want) {
+				t.Errorf("pre-commit bundle missing %q:\n%s", want, preRep.BundleMarkdown)
+			}
+		}
+		if strings.Contains(preRep.BundleMarkdown, "`pkg/asset.png`") {
+			t.Errorf("pre-commit sibling surface should exclude binary asset.png:\n%s", preRep.BundleMarkdown)
+		}
+		if len(preRep.SiblingSurface) != 1 || preRep.SiblingSurface[0].Directory != "pkg" || len(preRep.SiblingSurface[0].SiblingFiles) != 1 || preRep.SiblingSurface[0].SiblingFiles[0] != "pkg/sibling.go" {
+			t.Errorf("unexpected SiblingSurface: %+v", preRep.SiblingSurface)
+		}
+		payload := preRep.ToJSONPayload()
+		if len(payload.SiblingSurface) != 1 {
+			t.Errorf("expected JSON payload SiblingSurface len=1, got %+v", payload.SiblingSurface)
+		}
+	})
 }

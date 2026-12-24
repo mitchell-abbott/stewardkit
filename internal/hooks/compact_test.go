@@ -936,4 +936,7 @@ flagship = "opus"
 	if strings.Contains(resTM.ReminderMarkdown, "Optional Tier Map Hint") {
 		t.Errorf("did not expect Optional Tier Map Hint when tier_map is configured:\n%s", resTM.ReminderMarkdown)
 	}
+	if !strings.Contains(resTM.ReminderMarkdown, "**Whole-class sibling sweep:**") || !strings.Contains(resTM.ReminderMarkdown, "--siblings-checked <N>") {
+		t.Errorf("expected Whole-class sibling sweep hard ban in compact reminder:\n%s", resTM.ReminderMarkdown)
+	}
 }

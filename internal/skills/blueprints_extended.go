@@ -29,6 +29,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 			"Partition work along verified parallelization boundaries: assign disjoint subsystems to concurrent workers (`workspace: \"share\"` or parallel subagents) while serializing edits to shared hub files (`schema.go`, migrations, `embed.go`, central routers).",
 			"Apply deterministic phase-aware escalation (`+1` model tier above baseline, minimum `flagship / high`, capped at `frontier / high`) on initial architecture planning, same-spot conflicts, Round 3+ or open findings, strict-profile security-sensitive diffs, or multi-chunk baseline sweeps.",
 			"Enforce a mandatory pre-Round-3 `reflect` root-cause checkpoint (pairing with `debugger`) before launching another fix cycle: explicitly answer (1) Are we patching symptoms instead of the root class? (2) Which Round 1 assumption or invariant proved false? (3) What single class-level fix eliminates all sibling instances at once?",
+			"Never narrow fix briefs to a single reported function when a failure class has sibling sinks: require implementers to enumerate every sibling sink/caller in the touched package/surface FIRST and return a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`), and enforce fail-closed Round 2+ pre-commit fix-verification (`--siblings-checked`).",
 			"Pull every worker's `SKILL.md` path, `Model Tier`, `Effort`, and configured `tier_map` entry directly from fresh CLI outputs (`sweep-prep`, `skills match`, `hooks compact-reminder`) rather than conversational memory.",
 			"When `specialists.coordinator_model_routing == \"advisory\"` (default) and the coordinator's active model/effort does not already match the recommended tier/effort, state a coordinator model/effort self-recommendation and pause and verify with the user—stating current vs. suggested tier/effort (plus configured `tier_map` models if set) and why—before proceeding on both Turn 0 and phase escalation in `strict` profile, on phase escalation only in `standard` profile (1-line note on routine Turn 0), and as a non-blocking 1-line note in `light` profile (or switch losslessly under `auto` where natively supported).",
 			"Whenever invoking any subagent or `/swarm` worker, explicitly report the launched worker's specialist domain/role and selected model/effort/tier (or `inherit`/`fallback`) in the chat update to the user.",
@@ -36,6 +37,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		FailureModes: []string{
 			"Spawning concurrent write workers that collide on shared schema, manifest, or central registration files.",
 			"Repeating symptom-level Round 2/3 fix cycles without pausing for a `reflect` root-cause checkpoint or escalating to `debugger`.",
+			"Narrowing fix briefs to a single reported hunk/function and leaving sibling sinks/callers unenumerated across the touched package/surface.",
 			"Selecting worker models from stale conversational recall after context compaction or downgrading safety-critical domains below their minimum floor.",
 			"Starting implementation without checking repo-specific Hard Blockers, `bar.protected_files`, or target-branch rules (`release/next` vs. `main`).",
 		},
@@ -50,7 +52,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		},
 		WorkflowGuardrails: []string{
 			"Strictly honor Hard Ban #1 when subagents are active: delegate all repo edits and mutating git/PR commands to matched specialists (`git-workflow`, `documentation`, stack domains) instead of editing directly.",
-			"Never push any post-sweep code or test edit without a fresh re-sweep (Hard Ban #2) and never skip independent triage or Round 2+ pre-commit fix verification (Hard Ban #3).",
+			"Never push any post-sweep code or test edit without a fresh re-sweep (Hard Ban #2) and never skip independent triage or Round 2+ pre-commit fix verification (`--siblings-checked`, failing closed on partial single-site fixes) (Hard Ban #3).",
 			"Pause for an owner Pre-Write Gate check-in before spawning write workers that create new packages/subsystems or touch Hard-Blocker territory.",
 		},
 		OutputContract: []string{
@@ -75,6 +77,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 			"Back every behavioral claim and pass/fail verdict with concrete command invocations, exact arguments, observed exit codes, and verbatim relevant output snippets.",
 			"Execute all runtime smoke checks, temp repos, and test runners strictly inside scratchpad temporary directories (`--basetemp` / `t.TempDir()`) under `--freeze`, leaving `git status` clean with zero tracked-file mutations.",
 			"Cross-check actual observed CLI flags, JSON payloads, exit codes, and UI states directly against `docs/intent.md` and documented user workflows.",
+			"Whenever reporting a class-level behavioral/contract finding (path normalization, containment, validation, redaction, parsing, auth/guard/error checks), inspect sibling sinks/commands in the same package/surface and enumerate EVERY affected sibling site in the initial report — never stop at 1 failing site and leave identical siblings for the next round.",
 		},
 		FailureModes: []string{
 			"Declaring behavior verified based solely on reading code without actually running the built binary, UI flow, or E2E smoke command.",
@@ -96,7 +99,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 			"Route genuine behavioral defects to Blocking Bar Findings and non-Bar polish to categorized nits (`docs.nits_dir`).",
 		},
 		OutputContract: []string{
-			"Report each verification scenario with: Scenario, Exact Command Run, Observed Exit Code / Output Proof, `docs/intent.md` Expectation, and PASS/FAIL Verdict.",
+			"Report each verification scenario with: Scenario, Exact Command Run, Observed Exit Code / Output Proof, Sibling Sinks Enumerated (when reporting a class-level finding), `docs/intent.md` Expectation, and PASS/FAIL Verdict.",
 			"Explicitly confirm `0 Bar findings` and clean workspace state when all runtime checks pass.",
 		},
 	},
@@ -234,6 +237,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 			"Execute a mandatory `reflect` root-cause checkpoint before Round 3+ fixes or repeated failures: explicitly answer (1) Are we patching symptoms instead of the root class? (2) Which Round 1 assumption or invariant proved false? (3) What single architectural or class-level fix eliminates all sibling instances at once?",
 			"Form falsifiable hypotheses grounded in concrete evidence (stack traces, `-race` reports, failing inputs, state transitions) and narrow the minimal deterministic reproducer before editing code.",
 			"Audit all sibling call sites, OS-specific implementations, and boundary conditions sharing the same defect class so one fix closes the entire class permanently.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 			"Pin every root cause with a deterministic failing regression test first, verify it fails for the exact defect, then confirm it passes cleanly under `-race` and repeated runs.",
 		},
 		FailureModes: []string{
@@ -255,7 +259,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 			"Trigger a design check-in with the owner on non-convergence instead of cycling blindly across identical files.",
 		},
 		OutputContract: []string{
-			"Report: Root Cause, Failed Prior Assumption (`reflect`), Minimal Reproducer Test, Class-Wide Fix Summary (including sibling sites checked), and Verified Race-Clean Test Evidence.",
+			"Report: Root Cause, Failed Prior Assumption (`reflect`), Minimal Reproducer Test, `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`), Class-Wide Fix Summary, and Verified Race-Clean Test Evidence.",
 		},
 	},
 	"researcher": {
@@ -332,7 +336,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		},
 		WorkflowGuardrails: []string{
 			"Uphold repository architectural constraints (zero unauthorized new packages/dependencies, zero hand-rolled grammar parsers, universal language/harness parity, config-matrix parity).",
-			"Pin every bug class with a failing regression test and fix all sibling call sites in one round.",
+			"Pin every bug class with a failing regression test; before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"ai-ml": {
@@ -369,6 +373,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Never commit credentials, model API keys, or sensitive training data; honor `git.blocked_staged_globs`.",
 			"Keep concrete benchmark/test figures out of `.md` docs when `bar.no_test_figures_in_docs` is enabled.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"api-design": {
@@ -405,6 +410,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Propagate confirmed API/schema contract changes across `docs.how_it_works`, API specs, and `README.md` in the same change set.",
 			"Never silently break external callers or CLI/JSON/MCP contracts without explicit owner intent approval.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"desktop": {
@@ -441,6 +447,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Never commit code-signing certificates, `.pem`/`.key` files, or notarization credentials.",
 			"Keep desktop IPC contracts and platform support requirements synchronized in `docs.how_it_works` and `README.md`.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"data-engineering": {
@@ -477,6 +484,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Never commit local `.db`/`.sqlite`/`.parquet` data dumps or credentials (`git.blocked_staged_globs`).",
 			"Document breaking schema changes, lineage updates, and backfill steps in `docs.how_it_works`.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"accessibility": {
@@ -513,6 +521,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Treat broken keyboard navigation, unreachable controls, and missing form labels as genuine functional bugs under StewardKit's Bar.",
 			"Distinguish engineering implementation from pre-code `ux-designer` journey/wireframe specs.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"observability": {
@@ -549,6 +558,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Treat noisy/misleading alerts and missing critical failure diagnostics as Bar Category 2 findings.",
 			"Never emit real credentials or machine-local sensitive paths in telemetry examples or dashboard definitions.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 

@@ -47,18 +47,20 @@ func formatReceiptPassList(passes []string) string {
 
 func (a *App) newSweepStampCommand() *cobra.Command {
 	var (
-		repoFlag           string
-		baseFlag           string
-		passFlag           string
-		agentIDFlag        string
-		loadedSkillFlag    string
-		modelTierFlag      string
-		effortFlag         string
-		fallbackReasonFlag string
-		findingsFlag       int
-		severityTallyFlag  string
-		preCommitFlag      bool
-		common             homeJSONFlags
+		repoFlag             string
+		baseFlag             string
+		passFlag             string
+		agentIDFlag          string
+		loadedSkillFlag      string
+		modelTierFlag        string
+		effortFlag           string
+		fallbackReasonFlag   string
+		findingsFlag         int
+		severityTallyFlag    string
+		preCommitFlag        bool
+		siblingsCheckedFlag  int
+		siblingScopeNoteFlag string
+		common               homeJSONFlags
 	)
 
 	cmd := &cobra.Command{
@@ -71,18 +73,26 @@ func (a *App) newSweepStampCommand() *cobra.Command {
 				return err
 			}
 
+			var siblingsChecked *int
+			if cmd.Flags().Changed("siblings-checked") || siblingsCheckedFlag >= 0 {
+				v := siblingsCheckedFlag
+				siblingsChecked = &v
+			}
+
 			res, err := sweepreceipt.StampPass(cmd.Context(), repo, sweepreceipt.StampOptions{
-				BaseRef:        baseFlag,
-				Pass:           passFlag,
-				AgentID:        agentIDFlag,
-				LoadedSkill:    loadedSkillFlag,
-				ModelTier:      modelTierFlag,
-				Effort:         effortFlag,
-				FallbackReason: fallbackReasonFlag,
-				Findings:       findingsFlag,
-				SeverityTally:  severityTallyFlag,
-				PreCommit:      preCommitFlag,
-				HomeDir:        homeDir,
+				BaseRef:          baseFlag,
+				Pass:             passFlag,
+				AgentID:          agentIDFlag,
+				LoadedSkill:      loadedSkillFlag,
+				ModelTier:        modelTierFlag,
+				Effort:           effortFlag,
+				FallbackReason:   fallbackReasonFlag,
+				Findings:         findingsFlag,
+				SeverityTally:    severityTallyFlag,
+				PreCommit:        preCommitFlag,
+				SiblingsChecked:  siblingsChecked,
+				SiblingScopeNote: siblingScopeNoteFlag,
+				HomeDir:          homeDir,
 			})
 			if err != nil {
 				return a.emitError("sweep-stamp", err, common.asJSON)
@@ -119,6 +129,8 @@ func (a *App) newSweepStampCommand() *cobra.Command {
 	cmd.Flags().IntVar(&findingsFlag, "findings", 0, "Number of kept findings recorded by this pass (must be 0 to clear delivery).")
 	cmd.Flags().StringVar(&severityTallyFlag, "severity-tally", "", "C/H/M/L severity tally (e.g. 0/0/0/0; required for security-audit and performance-audit in standard/strict).")
 	cmd.Flags().BoolVar(&preCommitFlag, "pre-commit", false, "Mark this pass as a Round 2+ pre-commit fix-verification stamp.")
+	cmd.Flags().IntVar(&siblingsCheckedFlag, "siblings-checked", -1, "Number of sibling sinks/callers verified across the touched package/surface during fix-verify (required >= 1 in strict profile, or 0 with --sibling-scope-note).")
+	cmd.Flags().StringVar(&siblingScopeNoteFlag, "sibling-scope-note", "", "Concise justification required in strict profile when --siblings-checked 0 confirms no sibling sites exist.")
 	common.bind(cmd.Flags(), "Output sweep-stamp results as JSON.")
 	_ = cmd.MarkFlagRequired("pass")
 	return cmd

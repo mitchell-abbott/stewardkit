@@ -244,6 +244,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Enforce StewardKit's exact 7-item Bar — only keep findings that are: (1) bugs/regressions/edge-case crashes, (2) bad/noisy/missing alerts or misleading diagnostics, (3) security/safety/containment bypasses, (4) wrong or drifted docs, (5) doc-reading tests when tests.check_doc_readers is enabled, (6) missing docs.tests 1:1 parity when bar.require_tests_doc_parity is enabled, or (7) avoidable manual steps.",
 			"Route pure style, naming, or non-Bar polish items to docs.nits_dir/<category>.md instead of inflating findings.",
 			"Group repeated instances of the same defect into a single root-cause failure class so fixes eliminate the entire class in one round.",
+			"Whenever reporting a class-level Bar finding (path normalization, containment, validation, redaction, parsing, auth/guard/error checks), inspect upfront-provided repo-wide grep/file-list outputs for sibling sinks in the same package/surface and enumerate EVERY affected sibling site in the initial report — never report 1 hunk site and leave identical siblings for the next round.",
 			"Cite exact file paths, line numbers, symbols, and concrete failure scenarios for every finding.",
 		},
 		FailureModes: []string{
@@ -268,7 +269,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Distinguish clearly between Blocking Bar Findings and Categorized Nits.",
 		},
 		OutputContract: []string{
-			"List each kept finding with: Severity (Critical/High/Medium/Low), Bar Category (1-7), File:Line, Failure Class, Concrete Reproduction/Impact, and Class-Wide Fix Guidance.",
+			"List each kept finding with: Severity (Critical/High/Medium/Low), Bar Category (1-7), File:Line, Failure Class, Sibling Sinks Enumerated (all affected sites in the package/surface), Concrete Reproduction/Impact, and Class-Wide Fix Guidance.",
 			"List non-Bar nits separately by category (<category>.md).",
 			"Explicitly state '0 Bar findings' when the diff clears cleanly.",
 		},
@@ -288,6 +289,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Map trust boundaries, attacker-controlled inputs, privileged sinks, and sensitive data flows across the diff and its callers.",
 			"Apply STRIDE (Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, Elevation of Privilege) and OWASP Top 10 / CWE checklists systematically.",
 			"Trace full source-to-sink paths before reporting; verify whether existing sanitization, os.Root containment, or authorization checks can be bypassed via encoding, symlinks, junctions, race conditions, or alternate code paths.",
+			"Whenever reporting a class-level security finding (path normalization, containment, validation, redaction, parsing, auth/guard/error checks), inspect upfront-provided repo-wide grep/file-list outputs for sibling sinks in the same package/surface and enumerate EVERY affected sibling site in the initial report — never report 1 hunk site and leave identical siblings for the next round.",
 			"Verify pre-release security gate readiness: any release requires all 0s (0 Critical | 0 High | 0 Medium | 0 Low) from a fresh audit after the final fix.",
 		},
 		FailureModes: []string{
@@ -314,7 +316,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 		OutputContract: []string{
 			"MUST include the exact severity tally line: `X Critical | X High | X Medium | X Low`.",
-			"For each finding include: Severity, CWE/STRIDE class, File:Line, Exploit Path, Impact, and Concrete Remediation.",
+			"For each finding include: Severity, CWE/STRIDE class, File:Line, Sibling Sinks Enumerated (all affected sites in the package/surface), Exploit Path, Impact, and Concrete Remediation.",
 			"When clean, explicitly emit `0 Critical | 0 High | 0 Medium | 0 Low`.",
 		},
 	},
@@ -335,6 +337,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Loading entire untrusted or large files into memory without byte caps or streaming limits.",
 			"Forgetting defer Close() on files, os.Root handles, HTTP response bodies, or DB cursors on error paths.",
 			"Spawning unbounded goroutines/workers without semaphore limits or context cancellation.",
+			"Reporting 1 hot-path/unbounded site while leaving identical sibling sinks in the same package/surface unenumerated for later rounds.",
 		},
 		SecurityPerfChecks: []string{
 			"Treat algorithmic complexity DoS (quadratic parsing, unbounded directory walks, ReDoS) as both performance and availability defects.",
@@ -350,7 +353,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 		OutputContract: []string{
 			"MUST include the exact severity tally line: `X Critical | X High | X Medium | X Low`.",
-			"For each finding specify: Severity, Performance Domain (canonical key/label), File:Line, Complexity/Resource Impact, Scaling Trigger, and Concrete Optimization.",
+			"For each finding specify: Severity, Performance Domain (canonical key/label), File:Line, Sibling Sinks Enumerated (all affected sites in the package/surface from upfront-provided greps/surface), Complexity/Resource Impact, Scaling Trigger, and Concrete Optimization.",
 			"When clean, explicitly emit `0 Critical | 0 High | 0 Medium | 0 Low`.",
 		},
 	},
@@ -369,12 +372,12 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Default to skeptical verification: never accept a finding or a 'fixed' claim at face value; verify exact file lines, call paths, test coverage, and docs.intent truth directly.",
 			"Apply proof-by-run evidence discipline (interrogate): complex behavioral findings MUST be backed by either a concrete code-path trace (from shell-less reviewers) or a reproducible verifier/test command proof before surviving triage; drop speculative hand-waving with explicit rationale.",
 			"Classify every candidate finding into exactly one bucket: Kept (meets StewardKit's 7-item Bar with verified evidence), Nit (routed to docs.nits_dir/<category>.md), or Dropped (false positive, already handled, or hypothetical under bar.real_cases_only — always preserving explicit Dropped rationale for docs.findings).",
-			"On Round 2+ pre-commit fix-verification triage: confirm each kept finding was fixed across the ENTIRE failure class (not patched at one call site), confirm a regression test pins the failure class, verify no new regressions or same-spot conflicts were introduced, and verify safety guards were never weakened.",
+			"On Round 2+ pre-commit fix-verification triage: confirm each kept finding was fixed across the ENTIRE failure class (not patched at one call site), require a complete `Sibling-Class Coverage Table` across all sibling sinks/callers in the touched package/surface and return **FAIL** on any partial single-site patch before stamping `fix-verify --siblings-checked <N>`, confirm a regression test pins the failure class, verify no new regressions or same-spot conflicts were introduced, and verify safety guards were never weakened.",
 			"Escalate same-spot conflicts (where fixing finding A re-opens finding B) so both regression test sets pass simultaneously and the design tradeoff is recorded in docs.how_it_works.",
 		},
 		FailureModes: []string{
 			"Rubber-stamping false positives or dropping genuine security/correctness bugs without tracing the code path.",
-			"Accepting symptom-only patches on Round 2+ that leave sibling instances of the same bug class unfixed.",
+			"Accepting symptom-only patches on Round 2+ that leave sibling instances of the same bug class unfixed or passing fix-verify without a complete `Sibling-Class Coverage Table` (`--siblings-checked`).",
 			"Dropping security guards under bar.real_cases_only (guards are never dropped as hypotheticals).",
 			"Deleting Dropped findings from docs.findings instead of retaining them with explicit rationale.",
 		},
@@ -393,7 +396,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 		OutputContract: []string{
 			"Emit a structured Triage Ledger with columns: ID, Source, Disposition (Kept / Nit / Dropped), Bar Category, Evidence/Verification, and Required Class-Fix / Test Action.",
-			"For Round 2+ fix verification, emit explicit PASS/FAIL verdict per previously kept finding plus any newly introduced regressions.",
+			"For Round 2+ fix verification, require a complete `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) and emit explicit PASS/FAIL verdict per previously kept finding (returning **FAIL** on any partial single-site patch before stamping `fix-verify --siblings-checked <N>`) plus any newly introduced regressions.",
 		},
 	},
 	"git-workflow": {
@@ -494,6 +497,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Apply diff-scoped comment hygiene (no-comments craft): flag or strip newly added obvious narrating 'what-not-why' comments during lossless simplification (routing non-blocking style polish to `docs/nits/style.md`; never expanding StewardKit's 7-item Bar), while STRICTLY preserving meaningful 'why'/invariant comments and all executable/directive comments: Go `//go:embed`, `//go:build`, `//go:generate`, `//nolint`; Python `# type: ignore`, `# noqa`, `# pragma`; JS/TS `// @ts-expect-error`, `// eslint-disable`, JSDoc; Rust `///` doctests and `// SAFETY:`; shebangs `#!/...`; `<!-- stewardkit:start/end -->` managed markers; and `bar.real_cases_only` proof comments.",
 			"Require an explicit owner plan check-in before executing broad scoped (`--scope`) or whole-repo (`--baseline`) refactors; keep diff-scoped (`--simplify`) refactors tightly bounded to the active branch's changes.",
 			"Decompose refactors into small, atomic, behavior-preserving steps with pre-refactor and post-refactor test proof at every step.",
+			"When fixing or simplifying a class-level pattern, enumerate every sibling sink/caller in the touched package/surface in the initial pass so identical sites are resolved together rather than deferred to later rounds.",
 		},
 		FailureModes: []string{
 			"Silently altering edge-case behavior, error wrapping, nil-vs-empty JSON slice serialization, or Windows/POSIX path handling during cleanup.",
@@ -516,7 +520,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Always require explicit owner approval before acting on broad `--scope` or `--baseline` simplification plans.",
 		},
 		OutputContract: []string{
-			"For each applied simplification report: Target File(s):Lines, Candidate Class (clone cluster, complexity hotspot, unused helper, trivial redundancy), Lossless Invariant Proof (pre/post test evidence), and Verification Results.",
+			"For each applied simplification report: Target File(s):Lines, Candidate Class (clone cluster, complexity hotspot, unused helper, trivial redundancy), Sibling-Class Coverage Table (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) when addressing a class-level pattern, Lossless Invariant Proof (pre/post test evidence), and Verification Results.",
 			"Explicitly list any skipped or deferred candidates (e.g. Rule-of-Three not met, dynamic/reflection caller found, or out-of-scope) with brief rationale.",
 		},
 	},
@@ -556,7 +560,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 		WorkflowGuardrails: []string{
 			"Follow repository architecture rules, locked dependency constraints, and Config-Matrix/mode-parity requirements.",
-			"Pin every bug class with a failing regression test before fixing the whole class in one round.",
+			"Pin every bug class with a failing regression test; before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"frontend": {
@@ -592,6 +596,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Honor repository UI conventions, browser support targets, and docs.intent user-experience requirements.",
 			"Keep UI test assertions behavioral and resilient; never add doc-reading tests.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"database": {
@@ -627,6 +632,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Block committing local database artifacts (*.db, *.sqlite, *.sqlite3) per git.blocked_staged_globs.",
 			"Document breaking data-model invariants and migration steps in docs.how_it_works.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"mobile": {
@@ -662,6 +668,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Never commit signing keystores, provisioning profiles, .pem/.key files, or secret API configs.",
 			"Keep platform-specific decisions and minimum OS version updates synchronized in docs.how_it_works and README.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"game-dev": {
@@ -697,6 +704,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Keep binary asset churn out of unrelated diffs and document engine version/export requirements in docs.how_it_works.",
 			"Pin gameplay regression classes with deterministic seed-controlled tests.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"devops": {
@@ -732,6 +740,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Never bypass required CI checks, weaken security gates, or expose signing keys/tokens.",
 			"Honor repository target-branch rules (e.g. non-releasable `.github/**` maintenance PRs vs releasable release-branch PRs).",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"testing": {
@@ -768,6 +777,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Never write doc-reading tests (`tests.check_doc_readers`).",
 			"Never embed concrete test counts or timing figures in docs.tests or other `.md` files (`bar.no_test_figures_in_docs`).",
 			"Keep all test files inside configured tests.roots (respecting tests.ignore_globs).",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"prompt-engineering": {
@@ -803,6 +813,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Never weaken StewardKit Hard Bans, read-only reviewer constraints, or config-matrix parity across light/standard/strict and auto/subagents/single-agent.",
 			"Keep unmanaged repo rules in one canonical file and point secondary harness files to it.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 }
@@ -865,7 +876,7 @@ func BlueprintForDomain(domain string) DomainBlueprint {
 		FailureModes: []string{
 			fmt.Sprintf("Generic boilerplate that ignores this repository's concrete %s stack versions, libraries, and architectural constraints.", norm),
 			"Silent error swallowing, partial state mutations on failure, missing boundary validation, or undocumented breaking contract changes.",
-			"Fixing only one symptom instance instead of eliminating the entire failure class.",
+			"Fixing only one symptom instance instead of enumerating all sibling sinks and eliminating the entire failure class.",
 		},
 		SecurityPerfChecks: []string{
 			"Validate and sanitize all untrusted inputs at boundaries; prevent injection, path/symlink escapes, authorization bypasses, and secret leakage.",
@@ -877,6 +888,7 @@ func BlueprintForDomain(domain string) DomainBlueprint {
 		},
 		WorkflowGuardrails: []string{
 			"Honor StewardKit's 7-item Bar, Hard Bans, protected-file locks (bar.protected_files), and zero-test-figures-in-docs policy.",
+			"Before writing a class fix, enumerate every sibling sink/caller in the touched package/surface, fix every affected sibling in one round, and return a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`); fail closed on Round 2+ fix-verify (`--siblings-checked`).",
 			"Route non-Bar polish items to docs.nits_dir/<category>.md and never weaken safety guards.",
 		},
 	}
@@ -1014,6 +1026,7 @@ func RenderTailorBrief(opts TailorBriefOptions) (string, error) {
 	b.WriteString("- **Stack-Grounding Mandate**: Anchor invariants, idioms, failure modes, and verification commands directly to this repository's detected languages, runtimes, manifests, dependencies, and configured test command.\n")
 	b.WriteString("- **Secret & Hygiene Mandate**: Never embed credentials, tokens, private keys, or machine-local secret paths in the tailored skill.\n")
 	b.WriteString("- **Hard-Ban Fidelity**: Preserve all StewardKit Hard Bans (read-only reviewer discipline, no un-swept post-sweep pushes, mandatory independent triage & Round 2+ fix verification, no unapproved edits to `bar.protected_files`, and never weakening safety guards).\n")
+	b.WriteString("- **Whole-Class Sibling-Sink Mandate**: During reviews, fix briefs, and class fixes, enumerate every sibling sink/caller sharing the failure class in the touched package/surface (never reporting or patching only 1 hunk site), return a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`), and enforce fail-closed Round 2+ pre-commit fix-verification (`--siblings-checked`).\n")
 	b.WriteString("- **`generated_at` Body-Only Hard Rule**: `generated_at` strictly tracks when the specialist's Markdown body content was authored or modified. Set/update `generated_at` ONLY when creating a new specialist or editing its Markdown body; NEVER alter `generated_at` on version-only or frontmatter-only refreshes (and always update `generated_at` whenever modifying an existing specialist's Markdown body).\n")
 	if storage == TailoredStorageCache {
 		b.WriteString("- **Zero-Footprint Storage Guard**: Write ONLY to the external cache target path above; never create or modify files inside the repository workspace.\n")

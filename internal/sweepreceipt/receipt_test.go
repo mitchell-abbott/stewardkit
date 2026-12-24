@@ -820,17 +820,19 @@ func TestSweepReceiptVerifyEnforcesAllRequiredPassesIncludingRefactoring(t *test
 	runGit(t, repoPre, "add", ".")
 	runGit(t, repoPre, "commit", "-m", "precommit change")
 
+	preSibs := 1
 	preRes, err := StampPass(ctx, repoPre, StampOptions{
-		BaseRef:     "main",
-		Pass:        PassFixVerify,
-		AgentID:     "agent-fix-verify",
-		LoadedSkill: "skill-triage",
-		ModelTier:   config.ModelTierFlagship,
-		Effort:      config.EffortHigh,
-		Findings:    0,
-		PreCommit:   true,
-		HomeDir:     homePre,
-		Config:      cfgPre,
+		BaseRef:         "main",
+		Pass:            PassFixVerify,
+		AgentID:         "agent-fix-verify",
+		LoadedSkill:     "skill-triage",
+		ModelTier:       config.ModelTierFlagship,
+		Effort:          config.EffortHigh,
+		Findings:        0,
+		PreCommit:       true,
+		SiblingsChecked: &preSibs,
+		HomeDir:         homePre,
+		Config:          cfgPre,
 	})
 	if err != nil {
 		t.Fatalf("StampPass(--pre-commit fix-verify): %v", err)
@@ -1503,8 +1505,9 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 		if stTri.ReceiptPath != recPathFromSub {
 			t.Fatalf("StampPass(subDir) receipt path = %s, want %s", stTri.ReceiptPath, recPathFromSub)
 		}
+		fixSibs := 2
 		if _, err := StampPass(ctx, subDir, StampOptions{
-			BaseRef: "main", Pass: PassFixVerify, AgentID: "fix-1", LoadedSkill: "skill-triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, PreCommit: true, HomeDir: home,
+			BaseRef: "main", Pass: PassFixVerify, AgentID: "fix-1", LoadedSkill: "skill-triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, PreCommit: true, SiblingsChecked: &fixSibs, HomeDir: home,
 		}); err != nil {
 			t.Fatalf("StampPass(fix-verify from subDir): %v", err)
 		}
@@ -1702,17 +1705,19 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 		runGit(t, repo, "add", "src/fix.go")
 
 		// Stamp fix-verify --pre-commit against the staged diff.
+		stagedSibs := 1
 		stampRes, err := StampPass(ctx, repo, StampOptions{
-			BaseRef:     "main",
-			Pass:        PassFixVerify,
-			AgentID:     "triager-1",
-			LoadedSkill: "skill-triage",
-			ModelTier:   config.ModelTierFlagship,
-			Effort:      config.EffortHigh,
-			Findings:    0,
-			PreCommit:   true,
-			HomeDir:     home,
-			Config:      cfg,
+			BaseRef:         "main",
+			Pass:            PassFixVerify,
+			AgentID:         "triager-1",
+			LoadedSkill:     "skill-triage",
+			ModelTier:       config.ModelTierFlagship,
+			Effort:          config.EffortHigh,
+			Findings:        0,
+			PreCommit:       true,
+			SiblingsChecked: &stagedSibs,
+			HomeDir:         home,
+			Config:          cfg,
 		})
 		if err != nil {
 			t.Fatalf("StampPass(pre-commit fix-verify): %v", err)
@@ -2478,8 +2483,9 @@ func TestSweepReceiptVerifierReleaseAndModelFloorEnforcement(t *testing.T) {
 	writeTestFile(t, filepath.Join(repo, "cmd", "app", "main.go"), "package main\nfunc main() { println(1) }\n")
 	runGit(t, repo, "add", "cmd/app/main.go")
 
+	floorSibs := 1
 	if _, err := StampPass(ctx, repo, StampOptions{
-		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", LoadedSkill: "skill-triage", ModelTier: config.ModelTierLightweight, Effort: config.EffortLow, HomeDir: home, Config: cfg,
+		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", LoadedSkill: "skill-triage", ModelTier: config.ModelTierLightweight, Effort: config.EffortLow, SiblingsChecked: &floorSibs, HomeDir: home, Config: cfg,
 	}); err != nil {
 		t.Fatalf("StampPass(fix-verify below floor): %v", err)
 	}
@@ -2488,7 +2494,7 @@ func TestSweepReceiptVerifierReleaseAndModelFloorEnforcement(t *testing.T) {
 	}
 
 	if _, err := StampPass(ctx, repo, StampOptions{
-		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", LoadedSkill: "skill-triage", ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, HomeDir: home, Config: cfg,
+		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", LoadedSkill: "skill-triage", ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, SiblingsChecked: &floorSibs, HomeDir: home, Config: cfg,
 	}); err != nil {
 		t.Fatalf("StampPass(fix-verify fallback): %v", err)
 	}
@@ -2497,7 +2503,7 @@ func TestSweepReceiptVerifierReleaseAndModelFloorEnforcement(t *testing.T) {
 	}
 
 	if _, err := StampPass(ctx, repo, StampOptions{
-		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", LoadedSkill: "skill-triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
+		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", LoadedSkill: "skill-triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, SiblingsChecked: &floorSibs, HomeDir: home, Config: cfg,
 	}); err != nil {
 		t.Fatalf("StampPass(fix-verify clean): %v", err)
 	}
@@ -2716,9 +2722,10 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 		// Stage a fix and stamp pre-commit fix-verify with rev-sec (collides with security-audit reviewer) -> FAIL closed!
 		writeTestFile(t, filepath.Join(repo, "src", "app.go"), "package app\nfunc X() int { return 2 }\n")
 		runGit(t, repo, "add", "src/app.go")
+		hb3Sibs := 1
 		if _, err := StampPass(ctx, repo, StampOptions{
 			BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "rev-sec", LoadedSkill: "stewardkit-tailored-triage",
-			ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
+			ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, SiblingsChecked: &hb3Sibs, HomeDir: home, Config: cfg,
 		}); err != nil {
 			t.Fatalf("StampPass(fix-verify colliding): %v", err)
 		}
@@ -2730,13 +2737,161 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 		// Re-stamp with distinct triager agent_id -> PASS!
 		if _, err := StampPass(ctx, repo, StampOptions{
 			BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-distinct", LoadedSkill: "stewardkit-tailored-triage",
-			ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg,
+			ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, SiblingsChecked: &hb3Sibs, HomeDir: home, Config: cfg,
 		}); err != nil {
 			t.Fatalf("StampPass(fix-verify distinct): %v", err)
 		}
 		ok, detail, err = VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
 		if err != nil || !ok {
 			t.Fatalf("VerifyPreCommitFixVerify(distinct) = (%v, %q, %v), want true", ok, detail, err)
+		}
+	})
+
+	t.Run("sibling_attestation_and_redaction", func(t *testing.T) {
+		intPtr := func(v int) *int { return &v }
+
+		// Validation errors on StampPass: negative value, non-fix-verify pass, multiline/oversized/control note.
+		repoErr, homeErr, cfgErr := initTestRepo(t, "strict", "subagents")
+		writeTestFile(t, filepath.Join(repoErr, "src", "a.go"), "package src\nfunc A() int { return 1 }\n")
+		runGit(t, repoErr, "add", "src/a.go")
+		runGit(t, repoErr, "commit", "-m", "add a")
+		if _, err := StampPass(ctx, repoErr, StampOptions{
+			BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-1", LoadedSkill: "triage",
+			ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, SiblingsChecked: intPtr(-1), HomeDir: homeErr, Config: cfgErr,
+		}); err == nil || !strings.Contains(err.Error(), "--siblings-checked must be >= 0") {
+			t.Fatalf("expected negative siblings-checked error, got %v", err)
+		}
+		if _, err := StampPass(ctx, repoErr, StampOptions{
+			BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-1", LoadedSkill: "code-review",
+			ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, SiblingsChecked: intPtr(1), HomeDir: homeErr, Config: cfgErr,
+		}); err == nil || !strings.Contains(err.Error(), "only valid for --pass fix-verify") {
+			t.Fatalf("expected non-fix-verify siblings-checked error, got %v", err)
+		}
+		if _, err := StampPass(ctx, repoErr, StampOptions{
+			BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-1", LoadedSkill: "triage",
+			ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, SiblingsChecked: intPtr(0), SiblingScopeNote: "line1\nline2", HomeDir: homeErr, Config: cfgErr,
+		}); err == nil || !strings.Contains(err.Error(), "single line") {
+			t.Fatalf("expected multiline sibling-scope-note error, got %v", err)
+		}
+		if _, err := StampPass(ctx, repoErr, StampOptions{
+			BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-1", LoadedSkill: "triage",
+			ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, SiblingsChecked: intPtr(0), SiblingScopeNote: strings.Repeat("x", maxSiblingScopeNoteRunes+1), HomeDir: homeErr, Config: cfgErr,
+		}); err == nil || !strings.Contains(err.Error(), "maximum length") {
+			t.Fatalf("expected max length sibling-scope-note error, got %v", err)
+		}
+
+		// RedactedCopy deep-copies SiblingsChecked and redacts secrets in SiblingScopeNote.
+		origCount := 2
+		fakeTok := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		origStamp := PassStamp{
+			Pass:             PassFixVerify,
+			SiblingsChecked:  &origCount,
+			SiblingScopeNote: "checked token " + fakeTok + " in note",
+		}
+		red := origStamp.RedactedCopy()
+		if red.SiblingsChecked == nil || *red.SiblingsChecked != 2 || red.SiblingsChecked == origStamp.SiblingsChecked {
+			t.Fatalf("RedactedCopy did not deep-copy SiblingsChecked: orig=%p copy=%p", origStamp.SiblingsChecked, red.SiblingsChecked)
+		}
+		if strings.Contains(red.SiblingScopeNote, fakeTok) {
+			t.Fatalf("RedactedCopy failed to redact secret in SiblingScopeNote: %q", red.SiblingScopeNote)
+		}
+
+		// Profile-scaled enforcement across strict, standard, light.
+		for _, prof := range []string{"strict", "standard", "light"} {
+			t.Run(prof, func(t *testing.T) {
+				repoP, homeP, cfgP := initTestRepo(t, prof, "subagents")
+				writeTestFile(t, filepath.Join(repoP, "src", "p.go"), "package src\nfunc P() int { return 1 }\n")
+				runGit(t, repoP, "add", "src/p.go")
+				runGit(t, repoP, "commit", "-m", "initial change")
+				writeTestFile(t, filepath.Join(repoP, "src", "p.go"), "package src\nfunc P() int { return 2 }\n")
+				runGit(t, repoP, "add", "src/p.go")
+
+				// 1. Omitted SiblingsChecked
+				if _, err := StampPass(ctx, repoP, StampOptions{
+					BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-p", LoadedSkill: "triage",
+					ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: homeP, Config: cfgP,
+				}); err != nil {
+					t.Fatalf("[%s] StampPass(omitted): %v", prof, err)
+				}
+				ok, detail, err := VerifyPreCommitFixVerify(ctx, repoP, VerifyOptions{BaseRef: "main", HomeDir: homeP, Config: cfgP})
+				if err != nil {
+					t.Fatalf("[%s] VerifyPreCommitFixVerify(omitted): %v", prof, err)
+				}
+				switch prof {
+				case "strict":
+					if ok || !strings.Contains(detail, "--siblings-checked") {
+						t.Errorf("[strict] omitted = (%v, %q), want false + --siblings-checked", ok, detail)
+					}
+				case "standard":
+					if !ok || !strings.Contains(detail, "advisory") || !strings.Contains(detail, "--siblings-checked") {
+						t.Errorf("[standard] omitted = (%v, %q), want true + advisory", ok, detail)
+					}
+				case "light":
+					if !ok || strings.Contains(detail, "--siblings-checked") {
+						t.Errorf("[light] omitted = (%v, %q), want clean true", ok, detail)
+					}
+				}
+
+				// 2. SiblingsChecked = 0 without note
+				if _, err := StampPass(ctx, repoP, StampOptions{
+					BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-p", LoadedSkill: "triage",
+					ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, SiblingsChecked: intPtr(0), HomeDir: homeP, Config: cfgP,
+				}); err != nil {
+					t.Fatalf("[%s] StampPass(zero no note): %v", prof, err)
+				}
+				ok, detail, err = VerifyPreCommitFixVerify(ctx, repoP, VerifyOptions{BaseRef: "main", HomeDir: homeP, Config: cfgP})
+				if err != nil {
+					t.Fatalf("[%s] VerifyPreCommitFixVerify(zero no note): %v", prof, err)
+				}
+				switch prof {
+				case "strict":
+					if ok || !strings.Contains(detail, "--sibling-scope-note") {
+						t.Errorf("[strict] zero no note = (%v, %q), want false + --sibling-scope-note", ok, detail)
+					}
+				case "standard":
+					if !ok || !strings.Contains(detail, "advisory") || !strings.Contains(detail, "--sibling-scope-note") {
+						t.Errorf("[standard] zero no note = (%v, %q), want true + advisory", ok, detail)
+					}
+				case "light":
+					if !ok || strings.Contains(detail, "--sibling-scope-note") {
+						t.Errorf("[light] zero no note = (%v, %q), want clean true", ok, detail)
+					}
+				}
+
+				// 3. SiblingsChecked = 0 with note -> PASS cleanly across all profiles
+				if _, err := StampPass(ctx, repoP, StampOptions{
+					BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-p", LoadedSkill: "triage",
+					ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, SiblingsChecked: intPtr(0), SiblingScopeNote: "single-site leaf package with no sibling sinks", HomeDir: homeP, Config: cfgP,
+				}); err != nil {
+					t.Fatalf("[%s] StampPass(zero with note): %v", prof, err)
+				}
+				ok, detail, err = VerifyPreCommitFixVerify(ctx, repoP, VerifyOptions{BaseRef: "main", HomeDir: homeP, Config: cfgP})
+				if err != nil || !ok || strings.Contains(detail, "advisory") {
+					t.Errorf("[%s] zero with note = (%v, %q, %v), want clean true", prof, ok, detail, err)
+				}
+
+				// 4. SiblingsChecked >= 1 -> PASS cleanly across all profiles
+				if _, err := StampPass(ctx, repoP, StampOptions{
+					BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-p", LoadedSkill: "triage",
+					ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, SiblingsChecked: intPtr(3), HomeDir: homeP, Config: cfgP,
+				}); err != nil {
+					t.Fatalf("[%s] StampPass(3): %v", prof, err)
+				}
+				ok, detail, err = VerifyPreCommitFixVerify(ctx, repoP, VerifyOptions{BaseRef: "main", HomeDir: homeP, Config: cfgP})
+				if err != nil || !ok || strings.Contains(detail, "advisory") {
+					t.Errorf("[%s] siblings=3 = (%v, %q, %v), want clean true", prof, ok, detail, err)
+				}
+
+				// 5. Negative SiblingsChecked fails closed across ALL profiles (including light/standard/strict).
+				negIssue, negWarn := evaluateStampSiblingAttestation(PassStamp{
+					Pass:            PassFixVerify,
+					PreCommit:       true,
+					SiblingsChecked: intPtr(-1),
+				}, cfgP)
+				if negIssue == "" || !strings.Contains(negIssue, "invalid siblings_checked -1") || negWarn != "" {
+					t.Errorf("[%s] negative siblings_checked = (issue=%q, warn=%q), want fail-closed issue and empty warn", prof, negIssue, negWarn)
+				}
+			})
 		}
 	})
 }

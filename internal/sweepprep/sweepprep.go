@@ -267,6 +267,15 @@ func (r TestRunResult) MarshalJSON() ([]byte, error) {
 	return prescreens.MarshalJSONNoEscape(testRunResultAlias(r.redactedCopy()))
 }
 
+// SiblingSurfaceDir lists bounded tracked/regular sibling files within a
+// directory/package touched by a pre-commit diff for whole-class verification.
+type SiblingSurfaceDir struct {
+	Directory    string   `json:"directory"`
+	TouchedFiles []string `json:"touched_files"`
+	SiblingFiles []string `json:"sibling_files"`
+	Truncated    bool     `json:"truncated,omitempty"`
+}
+
 // PreCommitPriorFindings summarizes the active findings ledger for pre-commit
 // fix-verification triage (`stewardkit sweep-prep --pre-commit`).
 type PreCommitPriorFindings struct {
@@ -369,6 +378,7 @@ type SweepPrepReport struct {
 	OrchestrationMode        string
 	PreCommit                bool
 	PriorFindings            *PreCommitPriorFindings
+	SiblingSurface           []SiblingSurfaceDir
 	SimplifyEnabled          bool
 	SimplifyRequired         bool
 	SimplifyTriggers         []string
@@ -428,6 +438,7 @@ type SweepPrepJSONPayload struct {
 	BundlePath               *string                       `json:"bundle_path"`
 	PreCommit                bool                          `json:"pre_commit,omitempty"`
 	PriorFindings            *PreCommitPriorFindings       `json:"prior_findings,omitempty"`
+	SiblingSurface           []SiblingSurfaceDir           `json:"sibling_surface"`
 	SimplifyEnabled          bool                          `json:"simplify_enabled"`
 	SimplifyRequired         bool                          `json:"simplify_required"`
 	SimplifyTriggers         []string                      `json:"simplify_triggers"`
@@ -543,6 +554,7 @@ func (p SweepPrepJSONPayload) redactedCopy() SweepPrepJSONPayload {
 		BundlePath:               prescreens.RedactStringPtr(p.BundlePath),
 		PreCommit:                p.PreCommit,
 		PriorFindings:            cloneAndRedactPriorFindings(p.PriorFindings),
+		SiblingSurface:           cloneAndRedactSiblingSurface(p.SiblingSurface),
 		SimplifyEnabled:          p.SimplifyEnabled,
 		SimplifyRequired:         p.SimplifyRequired,
 		SimplifyTriggers:         prescreens.RedactStringSlice(p.SimplifyTriggers),
@@ -647,6 +659,7 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		BundlePath:               r.BundlePath,
 		PreCommit:                r.PreCommit,
 		PriorFindings:            r.PriorFindings,
+		SiblingSurface:           r.SiblingSurface,
 		SimplifyEnabled:          r.SimplifyEnabled,
 		SimplifyRequired:         r.SimplifyRequired,
 		SimplifyTriggers:         r.SimplifyTriggers,
@@ -666,6 +679,19 @@ func redactFindingItem(item findings.FindingItem) findings.FindingItem {
 	item.Summary = prescreens.RedactSecretsInText(item.Summary)
 	item.Category = prescreens.RedactSecretsInText(item.Category)
 	return item
+}
+
+func cloneAndRedactSiblingSurface(src []SiblingSurfaceDir) []SiblingSurfaceDir {
+	out := make([]SiblingSurfaceDir, len(src))
+	for i, d := range src {
+		out[i] = SiblingSurfaceDir{
+			Directory:    prescreens.RedactSecretsInText(d.Directory),
+			TouchedFiles: prescreens.RedactStringSlice(d.TouchedFiles),
+			SiblingFiles: prescreens.RedactStringSlice(d.SiblingFiles),
+			Truncated:    d.Truncated,
+		}
+	}
+	return out
 }
 
 func cloneAndRedactPriorFindings(src *PreCommitPriorFindings) *PreCommitPriorFindings {

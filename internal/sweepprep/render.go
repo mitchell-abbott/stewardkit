@@ -22,6 +22,8 @@ const (
 	disabledPerformanceAuditMD = "disabled (`bar.performance_audit_mode = \"off\"` / `bar.performance_audit = false`)"
 	disabledVerifierAuditMD    = "disabled (`bar.verifier_audit_mode = \"off\"`)"
 	disabledReleaseAuditMD     = "disabled (`bar.release_audit_mode = \"off\"`)"
+
+	wholeClassSiblingEnumerationMandateLine = "- **Whole-Class Sibling Enumeration Mandate:** For any class-level finding, every reviewer (`code-review`, `security-audit`, `performance-audit`, `refactoring`, `verifier`) MUST inspect and list all affected sibling sinks/callers in the same package/surface rather than reporting a single hunk instance."
 )
 
 // renderInlineCode renders value as a safe CommonMark §6.1 inline code span.
@@ -175,6 +177,7 @@ func renderPerTaskOverlayLines(mode, profile, orchMode, branch, baseRef, headSHA
 	if simplifyRequired {
 		out = append(out, renderSimplifyFocusLine(profile, orchMode))
 	}
+	out = append(out, wholeClassSiblingEnumerationMandateLine)
 	out = append(out, "- **Binding Citation Format:** Cite installed specialists as `Loaded skill: <name> (<path>)` and repo/cache tailored specialists as `Loaded skill: <name> (<path>) [tailored]`.")
 	if len(sr.Domains) > 0 {
 		domParts := make([]string, 0, len(sr.Domains))
@@ -1077,6 +1080,7 @@ func renderRequiredReviewPassesLines(in HandoffRenderInput) []string {
 	}
 	lines = append(lines,
 		"",
+		wholeClassSiblingEnumerationMandateLine,
 		fmt.Sprintf("- **Verify All Required Passes:** %s", renderInlineCode(verifyCmd)),
 	)
 	return lines
@@ -1526,6 +1530,7 @@ type PreCommitRenderInput struct {
 	OrchestrationMode        string
 	PriorFindings            *PreCommitPriorFindings
 	PriorFindingsError       string
+	SiblingSurface           []SiblingSurfaceDir
 }
 
 func renderPriorFindingsSection(pf *PreCommitPriorFindings, errNote string, alreadyRedacted bool) []string {
@@ -1659,6 +1664,54 @@ func renderPreCommitHeader(in PreCommitRenderInput, orchMode string) []string {
 	)
 }
 
+func renderPreCommitSiblingGateSection(in PreCommitRenderInput) []string {
+	baseArg := ""
+	if strings.TrimSpace(in.BaseRef) != "" {
+		baseArg = " --base " + skills.ShellQuotePOSIXArg(prescreens.RedactSecretsInText(in.BaseRef))
+	}
+	fixTier, fixEffort := resolvePassStampTierEffort(sweepreceipt.PassFixVerify, in.SpecialistRouting)
+	fixStampCmd := fmt.Sprintf(
+		"stewardkit sweep-stamp --pre-commit --pass fix-verify%s --agent-id <distinct-triager-id> --loaded-skill <skill> --model-tier %s --effort %s --siblings-checked <N> --findings 0",
+		baseArg,
+		fixTier,
+		fixEffort,
+	)
+
+	lines := []string{
+		"",
+		"## Mandatory Sibling-Class Verification Gate",
+		"",
+		"- **Fail-Closed Pre-Commit Rejection Rule:** Pre-Commit Fix-Verification Triage MUST verify a `Sibling-Class Coverage Table` covering every sibling sink/caller in the touched package/surface and return **`FAIL`** if the fix patched only 1 site of a multi-site class.",
+		fmt.Sprintf("- **Required Stamp Command:** %s (if `--siblings-checked 0`, also pass `--sibling-scope-note \"<reason>\"`).", renderInlineCode(fixStampCmd)),
+	}
+
+	if len(in.SiblingSurface) > 0 {
+		lines = append(lines, "", "### Touched Directories & Sibling Files", "")
+		for _, entry := range in.SiblingSurface {
+			safeDir := prescreens.RedactSecretsInText(entry.Directory)
+			lines = append(lines, fmt.Sprintf("- **Directory %s** (touched: %s):", renderInlineCode(safeDir), renderInlineCodeList(entry.TouchedFiles)))
+			if len(entry.SiblingFiles) == 0 {
+				lines = append(lines, "  - _No other tracked regular sibling files in this directory._")
+				continue
+			}
+			for _, sib := range entry.SiblingFiles {
+				lines = append(lines, fmt.Sprintf("  - %s", renderInlineCode(prescreens.RedactSecretsInText(sib))))
+			}
+			if entry.Truncated {
+				lines = append(lines, "  - _(sibling list truncated to bounded cap)_")
+			}
+		}
+	}
+
+	lines = append(lines,
+		"",
+		"## Pre-Commit Fix-Verification Stamp",
+		"",
+		fmt.Sprintf("- **Stamp Command:** %s", renderInlineCode(fixStampCmd)),
+	)
+	return lines
+}
+
 func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string {
 	orchMode := defaultOrchMode(in.OrchestrationMode)
 	safeDiffStat, safeDiffText := in.DiffStat, in.DiffText
@@ -1679,18 +1732,7 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 	lines = append(lines, renderPrescreensSection(in.Checks, in.PrescreenFindings)...)
 
 	if !in.ZeroChangeExit {
-		baseArg := ""
-		if strings.TrimSpace(in.BaseRef) != "" {
-			baseArg = " --base " + skills.ShellQuotePOSIXArg(prescreens.RedactSecretsInText(in.BaseRef))
-		}
-		fixTier, fixEffort := resolvePassStampTierEffort(sweepreceipt.PassFixVerify, in.SpecialistRouting)
-		fixStampCmd := fmt.Sprintf("stewardkit sweep-stamp --pass fix-verify --pre-commit%s --agent-id <distinct-triager-id> --loaded-skill <skill> --model-tier %s --effort %s --findings 0", baseArg, fixTier, fixEffort)
-		lines = append(lines,
-			"",
-			"## Pre-Commit Fix-Verification Stamp",
-			"",
-			fmt.Sprintf("- **Stamp Command:** %s", renderInlineCode(fixStampCmd)),
-		)
+		lines = append(lines, renderPreCommitSiblingGateSection(in)...)
 	}
 
 	if in.LiveRepoContext != nil {

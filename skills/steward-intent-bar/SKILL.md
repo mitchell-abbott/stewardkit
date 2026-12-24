@@ -35,6 +35,7 @@ An issue is a finding **only** if it matches one of these 7 items:
 6. **Tests-doc parity gap** *(when `bar.require_tests_doc_parity = true`)* — test missing from `docs.tests`, stale after removal, under the wrong heading, duplicated, or misdescribed.
 7. **Avoidable manual owner step** — asking the owner to run commands, edit files/env vars, log into dashboards, or copy values when automation or an agent can handle it.
 
+- **Whole-class finding scope & Fix-by-Class:** A valid class-level finding (path normalization, containment, validation, redaction, parsing, auth/guard/error checks) spans **every** affected sibling sink/caller in the touched package/subsystem — never 1 hunk in isolation. Reviewers MUST enumerate all affected sibling sites upfront, triagers verify the sibling inventory before Step 4, and fix rounds MUST run a package/surface-wide sibling-sink audit FIRST and return a **`Sibling-Class Coverage Table`** (`Sink / File:Line | Status: Fixed / Already Covered / N/A + proof`) verified fail-closed by Pre-Commit Fix-Verification Triage (`--siblings-checked <N>` or `--sibling-scope-note "<reason>"`).
 - **Declared guardrail boundaries (out-of-bar):** Static defense-in-depth guardrails must declare their static-vs-runtime threat-model boundary in `docs.intent`; out-of-boundary adversarial runtime-indirection or heuristic-obfuscation claims are **out-of-bar** (drop before starting work) unless the owner explicitly expands scope.
 
 ### 3. Categorized Out-of-Bar Nits (`docs.nits_dir`)
@@ -66,11 +67,12 @@ When `bar.real_cases_only = true`:
 - **Fixing nits unasked or creating one `nits.md`:** split non-bar notes into `<nits_dir>/<category>.md` for owner-scheduled cleanup.
 - **Leaking test figures into `.md` or writing doc-reading tests:** assert behavior and figures in unit tests only.
 - **Misapplying `real_cases_only` or bypassing owner locks:** drop hypotheticals, keep safety/intent guards, and get approval before editing `bar.protected_files`.
+- **Single-hunk class findings or partial fixes:** never report or patch only 1 hunk of a class-level defect while leaving identical sibling sinks/callers in the package/subsystem for the next round; enumerate all affected sibling sites and return a `Sibling-Class Coverage Table` on fix rounds.
 - **Erasing `Dropped` history or editing during review freeze:** keep dropped reasons and wait until reviews end before updating `docs.findings`/`docs.nits_dir`.
 
 ## Verification
 
-1. Every kept finding maps to one of the 7 Bar items (with entity/dates/source in `docs.tests` or test docstring/comment when `bar.real_cases_only = true`).
+1. Every kept finding maps to one of the 7 Bar items (with entity/dates/source in `docs.tests` or test docstring/comment when `bar.real_cases_only = true`), spans every affected sibling sink/caller in the touched package/subsystem, and is backed by a `Sibling-Class Coverage Table` on fix rounds.
 2. `docs.intent` changes are propagated to `README.md`, `docs.how_it_works`, and comments in the same turn.
 3. `stewardkit check-bar` passes (`protected_files`, universal 27-language `doc_readers`, `no_test_figures_in_docs`, `specialist_generated_at`, `repo_specialists_fresh`, `intent_propagation`, `findings_hygiene`, `nits_hygiene`); when `bar.require_tests_doc_parity = true`, `stewardkit check-tests` also reports `0` parity/doc-reader gaps.
 4. `docs.findings` uses configured timezone/clock format, keeps `Dropped` items with reasons, and nits live under `<nits_dir>/[archive/]<category>.md`.

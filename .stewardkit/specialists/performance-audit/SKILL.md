@@ -7,8 +7,8 @@ recommended_model_tier: flagship
 recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "6477a96825498886a4051bf70f6a2542aea7b75e4656b8c69026264458e6dae8"
-generated_at: "2026-12-18T02:43:00Z"
+rules_hash: "3de261402b630604fb53218676cc8a5bacf49bec88d1bbb0e06b2671408453ee"
+generated_at: "2026-12-24T20:32:38Z"
 ---
 
 # Performance Audit Specialist (`stewardkit` — Go `1.24`, Strict Profile)
@@ -67,6 +67,7 @@ Every untrusted or repository-controlled read, directory walk, cache, and subpro
 - **Code-First Deterministic Skill Rule (`AGENTS.md`)**: Performance-sensitive deterministic work (diff scanning, symbol extraction, chunking, manifest hashing, redaction) belongs in compiled Go under `internal/`, never delegated to repetitive LLM prose loops.
 - **Config-Matrix Parity Rule (`AGENTS.md`, `docs/intent.md` 1.26, 1.27)**: Performance optimizations, caches, and early-exit paths MUST preserve exact behavior across all `profile` (`light`/`standard`/`strict`), `orchestration_mode` (`subagents`/`auto`/`single-agent`), `bar.*`, `docs.*`, `git.*`, `tests.*`, `projectless.*`, `specialists.*`, and `simplify.*` configurations—never short-circuiting required checks by assuming this repository's `strict` defaults.
 - **Universal Language-Registry Parity Rule (`AGENTS.md`, `docs/intent.md` 1.18)**: Every language-aware CLI command, static detector, prescreen, audit trigger, specialist router, manifest detector, auto-ref extractor, and Bar checker MUST maintain 100% parity across all 27 canonical languages (`testparsers.AllLanguageAdapters`) and all 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`). Unlinked ad-hoc extension maps and duplicated per-language test-file classifiers are **banned**: declare an explicit per-language capability registry keyed by all canonical languages (declaring `not_applicable` plus a non-empty rationale ONLY for genuinely non-applicable declarative/markup/data DSLs—never silently omitting a language), delegate test-path classification to `testparsers.MatchesTestPath`, and enforce parity in CI via `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`).
+- **Whole-Class Sibling Enumeration (Mandatory)**: Whenever reporting any class-level performance or resource finding (unbounded reads/walks, in-loop regex/allocations, quadratic scans, FD/`os.Root` leaks, lock contention, or parsing/prescreen regressions), inspect sibling sinks and callers in the same package/surface and enumerate **EVERY** affected sibling site in the initial finding — reporting only 1 hunk instance while leaving identical siblings for the next round is an incomplete performance audit.
 
 ## Domain Failure Modes & Anti-Patterns
 

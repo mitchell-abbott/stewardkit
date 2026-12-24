@@ -1277,10 +1277,11 @@ func TestPreCommitAutoFixVerifyReceiptProfiles(t *testing.T) {
 					t.Fatalf("strict + STEWARDKIT_SKIP_FIX_VERIFY=1 = (%+v, %v), want unblocked", resSkip, err)
 				}
 				// Stamping clean --pre-commit --pass fix-verify with distinct triager passes.
+				fvSibs := 1
 				if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
 					BaseRef: "main", Pass: sweepreceipt.PassFixVerify, PreCommit: true,
 					AgentID: "triager-2", LoadedSkill: "triage", ModelTier: "flagship", Effort: "high",
-					Findings: 0, SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg, Env: env,
+					Findings: 0, SeverityTally: "0/0/0/0", SiblingsChecked: &fvSibs, HomeDir: home, Config: cfg, Env: env,
 				}); err != nil {
 					t.Fatalf("StampPass fix-verify: %v", err)
 				}

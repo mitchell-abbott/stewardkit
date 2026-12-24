@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
@@ -288,6 +290,55 @@ func evaluateStampModelFloor(pass string, st PassStamp, cfg *config.Config) (iss
 	return issues, warnings
 }
 
+func isBiDiControlRune(r rune) bool {
+	return (r >= 0x202A && r <= 0x202E) ||
+		(r >= 0x2066 && r <= 0x2069) ||
+		r == 0x200E || r == 0x200F || r == 0x061C
+}
+
+func validateSiblingScopeNote(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(trimmed, "\r\n") {
+		return "", newReceiptError("--sibling-scope-note must be a single line")
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) || isBiDiControlRune(r) {
+			return "", newReceiptError("--sibling-scope-note must not contain control or BiDi characters")
+		}
+	}
+	if utf8.RuneCountInString(trimmed) > maxSiblingScopeNoteRunes {
+		return "", newReceiptError("--sibling-scope-note exceeds maximum length of %d characters", maxSiblingScopeNoteRunes)
+	}
+	return trimmed, nil
+}
+
+func evaluateStampSiblingAttestation(st PassStamp, cfg *config.Config) (issue string, warning string) {
+	if st.SiblingsChecked != nil && *st.SiblingsChecked < 0 {
+		return fmt.Sprintf("pre-commit fix-verify has invalid siblings_checked %d (must be >= 0)", *st.SiblingsChecked), ""
+	}
+	profile := effectiveStampProfile(cfg)
+	if profile == "light" {
+		return "", ""
+	}
+	var msg string
+	switch {
+	case st.SiblingsChecked == nil:
+		msg = "pre-commit fix-verify requires --siblings-checked <N> proving whole-class sibling coverage across the touched package/surface"
+	case *st.SiblingsChecked == 0 && strings.TrimSpace(st.SiblingScopeNote) == "":
+		msg = "pre-commit fix-verify with --siblings-checked 0 requires --sibling-scope-note \"<reason>\" confirming no sibling sites exist"
+	}
+	if msg == "" {
+		return "", ""
+	}
+	if profile == "strict" {
+		return msg, ""
+	}
+	return "", msg
+}
+
 func stampIsClean(s PassStamp, cfg *config.Config) bool {
 	if s.Findings != 0 {
 		return false
@@ -303,7 +354,15 @@ func stampIsClean(s PassStamp, cfg *config.Config) bool {
 		return false
 	}
 	floorIssues, _ := evaluateStampModelFloor(s.Pass, s, cfg)
-	return len(floorIssues) == 0
+	if len(floorIssues) != 0 {
+		return false
+	}
+	if s.Pass == PassFixVerify && s.PreCommit {
+		if siblingIssue, _ := evaluateStampSiblingAttestation(s, cfg); siblingIssue != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func loadEffectiveConfig(
@@ -489,6 +548,23 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 	if opts.Findings < 0 {
 		return nil, newReceiptError("findings count must be >= 0 (got %d)", opts.Findings)
 	}
+	if opts.SiblingsChecked != nil || strings.TrimSpace(opts.SiblingScopeNote) != "" {
+		if pass != PassFixVerify {
+			return nil, newReceiptError("--siblings-checked and --sibling-scope-note are only valid for --pass fix-verify (got --pass %s)", pass)
+		}
+	}
+	if opts.SiblingsChecked != nil && *opts.SiblingsChecked < 0 {
+		return nil, newReceiptError("--siblings-checked must be >= 0 (got %d)", *opts.SiblingsChecked)
+	}
+	siblingScopeNote, err := validateSiblingScopeNote(opts.SiblingScopeNote)
+	if err != nil {
+		return nil, err
+	}
+	var siblingsChecked *int
+	if pass == PassFixVerify && opts.SiblingsChecked != nil {
+		v := *opts.SiblingsChecked
+		siblingsChecked = &v
+	}
 	tally := strings.TrimSpace(opts.SeverityTally)
 	if tally != "" {
 		if _, _, _, _, ok := parseSeverityTally(tally); !ok {
@@ -591,17 +667,19 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 	}
 
 	newStamp := PassStamp{
-		Pass:           pass,
-		AgentID:        strings.TrimSpace(opts.AgentID),
-		LoadedSkill:    loadedSkill,
-		ModelTier:      modelTier,
-		Effort:         effort,
-		FallbackReason: fallbackReason,
-		Findings:       opts.Findings,
-		SeverityTally:  tally,
-		PreCommit:      opts.PreCommit,
-		StagedTreeHash: stagedTreeHash,
-		StampedAt:      nowStr,
+		Pass:             pass,
+		AgentID:          strings.TrimSpace(opts.AgentID),
+		LoadedSkill:      loadedSkill,
+		ModelTier:        modelTier,
+		Effort:           effort,
+		FallbackReason:   fallbackReason,
+		Findings:         opts.Findings,
+		SeverityTally:    tally,
+		PreCommit:        opts.PreCommit,
+		StagedTreeHash:   stagedTreeHash,
+		SiblingsChecked:  siblingsChecked,
+		SiblingScopeNote: siblingScopeNote,
+		StampedAt:        nowStr,
 	}
 
 	replaced := false
@@ -1033,9 +1111,20 @@ func VerifyPreCommitFixVerify(ctx context.Context, repoRoot string, opts VerifyO
 		if len(floorIssues) > 0 {
 			return false, strings.Join(floorIssues, "; "), nil
 		}
+		if siblingIssue, _ := evaluateStampSiblingAttestation(latestStamp, cfg); siblingIssue != "" {
+			return false, siblingIssue, nil
+		}
 	}
 
 	_, floorWarnings := evaluateStampModelFloor(PassFixVerify, latestStamp, cfg)
+	siblingIssue, siblingWarning := evaluateStampSiblingAttestation(latestStamp, cfg)
+	if siblingIssue != "" {
+		return false, siblingIssue, nil
+	}
+	advisories := append([]string(nil), floorWarnings...)
+	if siblingWarning != "" {
+		advisories = append(advisories, siblingWarning)
+	}
 
 	if strings.ToLower(strings.TrimSpace(cfg.OrchestrationMode)) != "single-agent" {
 		fixAgent := strings.TrimSpace(latestStamp.AgentID)
@@ -1093,8 +1182,8 @@ func VerifyPreCommitFixVerify(ctx context.Context, repoRoot string, opts VerifyO
 		), nil
 	}
 
-	if len(floorWarnings) > 0 {
-		return true, fmt.Sprintf("verified pre-commit fix-verify stamp (%s); advisory: %s", treeHash[:12], strings.Join(floorWarnings, "; ")), nil
+	if len(advisories) > 0 {
+		return true, fmt.Sprintf("verified pre-commit fix-verify stamp (%s); advisory: %s", treeHash[:12], strings.Join(advisories, "; ")), nil
 	}
 	return true, fmt.Sprintf("verified pre-commit fix-verify stamp (%s)", treeHash[:12]), nil
 }

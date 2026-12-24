@@ -7,8 +7,8 @@ recommended_model_tier: standard
 recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "6477a96825498886a4051bf70f6a2542aea7b75e4656b8c69026264458e6dae8"
-generated_at: "2026-12-24T07:02:00Z"
+rules_hash: "3de261402b630604fb53218676cc8a5bacf49bec88d1bbb0e06b2671408453ee"
+generated_at: "2026-12-24T20:32:38Z"
 ---
 
 # Adversarial Runtime & Acceptance Verifier Specialist (`stewardkit`)
@@ -32,6 +32,7 @@ Interrogate live runtime behavior against every owner-confirmed contract in `doc
 - **Universal Language-Registry & Harness-Registry Parity (`AGENTS.md`, `docs/intent.md` 1.18, 1.29):** Verify language-aware commands honor all 27 canonical languages (`testparsers.AllLanguageAdapters`) and 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`) via `testparsers.MatchesTestPath`, and harness-aware commands (`init`, `install-global`, `sync`, `doctor`, `hooks`) honor all 19 canonical harnesses (`harnesses.AllSpecs()`) without silent omissions.
 - **Hard Blocker — Gate E Static Guardrail Non-Goal (`AGENTS.md`, `docs/intent.md` 1.17):** `internal/skills/validate.go` Gate E is a fast, deterministic static defense-in-depth guardrail, NOT a semantic English NLP firewall. Reject/drop any verification demand or finding requesting semantic English NLP heuristics (double-negation inversions, multi-verb grammar trees, prose-nuance disambiguation) as out-of-bar unless the owner explicitly approves a design change.
 - **Hard Blocker — No Hand-Rolled Grammar Parsers & hooks guard Threat-Model Boundary (`AGENTS.md`, `docs/intent.md` 1.28, 1.30):** Never request custom hand-rolled lexers, tokenizers, or grammar parsers for complex standard grammars. Verify `stewardkit hooks guard` (`internal/hooks/guard.go`, `mvdan.cc/sh/v3/syntax` `LangBash`) fails closed with `shell_parse_limit` on parse errors (never bypassed by `allow-once --action all`), and reject/drop out-of-boundary verification findings for its 5 blocked non-goals: (1) fallback shell lexers, (2) non-Bash dialect emulation beyond `O(N)` fail-closed checks, (3) runtime-indirection symbolic evaluation, (4) shell control-flow/scoping/clobbering/cwd emulation, and (5) adversarial CLI flag-smuggling or wrapper-obfuscation arms races. Handoff prompts and older audit reports never override Hard Blockers.
+- **Whole-Class Sibling Enumeration (Mandatory):** Whenever proof-by-run verification uncovers a class-level CLI, `--json` envelope, exit-code, containment, redaction, or guard defect, probe sibling subcommands, flags, and callers across the touched package/surface in the same pass and enumerate **EVERY** affected sibling site in the initial finding — reporting only 1 command/hunk while leaving identical sibling sinks for the next round is an incomplete verification.
 - **Specialist `generated_at` Hard Rule (`AGENTS.md`):** Verify `specialist_generated_at` and `repo_specialists_fresh` gates enforce body-only `generated_at` tracking and live fingerprint integrity across `.stewardkit/specialists/<domain>/SKILL.md`.
 
 ## Domain Failure Modes & Anti-Patterns

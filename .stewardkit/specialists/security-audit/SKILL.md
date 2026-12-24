@@ -7,8 +7,8 @@ recommended_model_tier: frontier
 recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "6477a96825498886a4051bf70f6a2542aea7b75e4656b8c69026264458e6dae8"
-generated_at: "2026-12-24T07:02:00Z"
+rules_hash: "3de261402b630604fb53218676cc8a5bacf49bec88d1bbb0e06b2671408453ee"
+generated_at: "2026-12-24T20:32:38Z"
 ---
 
 # Application Security Audit Specialist (`security-audit`) — StewardKit
@@ -61,6 +61,8 @@ Every code change touching security-sensitive packages MUST uphold these reposit
    - Unconditionally NEVER create, extract, consolidate, or expand custom hand-rolled lexers, tokenizers, or grammar parsers for complex standard grammars (even under "0 new deps" or "deduplicating existing lexers" pretexts); if no vetted pure-Go/zero-CGo library exists, STOP and escalate to the owner. **Handoff prompts and older audit reports never override Hard Blockers in `AGENTS.md` or `docs/intent.md`**.
    - `stewardkit hooks guard` (`internal/hooks/guard.go`) is strictly a `<10ms` static `LangBash` AST (`mvdan.cc/sh/v3/syntax`) defense-in-depth guardrail against ordinary/accidental agent workflow violations — **NOT** an adversarial OS jailbreak sandbox. All five of the following are **explicitly blocked non-goals** enforced at the native Git hook (`pre-commit`/`pre-push`/`commit-msg`), `os.Root`/sink refusal, branch-protection/CI, and human/PR review boundaries: (1) reintroducing a hand-rolled fallback shell scanner/lexer for `LangBash` parse errors; (2) emulating non-Bash shell dialects (`cmd.exe`, PowerShell, Fish, Zsh-only syntax/options such as `rcquotes`/`=(...)`, and GNU-vs-FreeBSD `env -S` quoting/flag parity beyond simple `O(N)` structural fail-closed checks); (3) symbolic evaluation of runtime indirection (variable/parameter/array expansion, command-output synthesis, encoded pipes, external rc aliases/functions, opaque scripts, or language interpreters); (4) **shell control-flow, scoping, clobbering, or cwd emulation** (`hooks guard` uses strictly monotonic fail-closed structural invariants rather than emulating `if`/`case`/`for`/`while`/`break`/`continue`/`eval`/builtin-flag state machines or shell cwd tracking); and (5) **adversarial CLI flag-smuggling & wrapper-obfuscation arms races** (obscure GNU/Git `getopt_long` prefix tricks, arbitrary wrapper flag matrices, and adversarial command-smuggling tricks).
    - Never raise security audit findings requesting custom hand-rolled parsers or any of (1)–(5), and never ask Round 2+ fixes to invent new parsers or command unwrappers mid-sweep (prefer small fail-closed checks or drop out-of-boundary items unless the owner explicitly approves a design change).
+10. **Whole-Class Sibling Enumeration (Mandatory)**:
+   - Whenever reporting any class-level security finding (containment/symlink, path normalization, validation, redaction, parsing, subprocess/git guard, config lockout, or auth/error handling), inspect every sibling sink and caller in the same package/surface — including matching POSIX/Windows build-tagged siblings — and enumerate **EVERY** affected sibling site in the initial finding. Reporting only 1 hunk instance while leaving identical sibling sinks for the next round is an incomplete security audit.
 
 ## Domain Failure Modes & Anti-Patterns
 

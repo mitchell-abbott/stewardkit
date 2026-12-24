@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"sort"
 	"strings"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
@@ -21,7 +23,147 @@ const (
 	preCommitMaxUntrackedFiles      = 100
 	preCommitMaxUntrackedFileBytes  = 256 * 1024
 	preCommitMaxUntrackedTotalBytes = 1024 * 1024
+	maxSiblingFilesPerDir           = 32
+	maxSiblingFilesTotal            = 128
 )
+
+var binarySiblingExts = map[string]bool{
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".ico": true,
+	".pdf": true, ".zip": true, ".tar": true, ".gz": true, ".bz2": true, ".xz": true, ".7z": true,
+	".wasm": true, ".exe": true, ".dll": true, ".so": true, ".dylib": true, ".bin": true,
+	".o": true, ".a": true, ".class": true, ".jar": true, ".pyc": true, ".pyo": true,
+	".ttf": true, ".otf": true, ".woff": true, ".woff2": true,
+	".mp3": true, ".mp4": true, ".mov": true, ".avi": true, ".sqlite": true, ".db": true,
+}
+
+func isBinarySiblingExt(relPath string) bool {
+	return binarySiblingExts[strings.ToLower(path.Ext(relPath))]
+}
+
+func collectPreCommitSiblingSurface(
+	ctx context.Context,
+	repoRoot, gitToplevel, scope, repoSubpath string,
+	reviewableFiles []ChangedFile,
+	exemptPatterns []string,
+	blockedMatcher *gitutil.BlockedGlobMatcher,
+	caseInsensitive bool,
+) []SiblingSurfaceDir {
+	if len(reviewableFiles) == 0 {
+		return []SiblingSurfaceDir{}
+	}
+
+	touchedByDir := make(map[string][]string)
+	touchedSet := make(map[string]bool, len(reviewableFiles))
+	for _, cf := range reviewableFiles {
+		p := strings.TrimPrefix(path.Clean(cf.Path), "./")
+		if p == "" || p == "." {
+			continue
+		}
+		dir := path.Dir(p)
+		if dir == "" {
+			dir = "."
+		}
+		if !touchedSet[p] {
+			touchedSet[p] = true
+			touchedByDir[dir] = append(touchedByDir[dir], p)
+		}
+	}
+	if len(touchedByDir) == 0 {
+		return []SiblingSurfaceDir{}
+	}
+
+	dirs := make([]string, 0, len(touchedByDir))
+	for dir := range touchedByDir {
+		sort.Strings(touchedByDir[dir])
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+
+	siblingsByDir := make(map[string][]string, len(dirs))
+	lsRes, lsErr := gitutil.RunGit(
+		ctx,
+		gitToplevel,
+		"-c", "core.quotepath=false",
+		"ls-files",
+		"--stage",
+		"-z",
+		"--",
+		scope,
+	)
+	if lsErr == nil && lsRes.Stdout != "" {
+		tracked := parseLsFilesStageZ(lsRes.Stdout, repoSubpath, caseInsensitive)
+		if rootHandle, openErr := fsutil.OpenVerifiedDirRoot(repoRoot); openErr == nil {
+			defer rootHandle.Close()
+			for _, item := range tracked {
+				if item.gitMode == "160000" || item.gitMode == "120000" {
+					continue
+				}
+				relPath := strings.TrimPrefix(path.Clean(item.relPath), "./")
+				if relPath == "" || relPath == "." || touchedSet[relPath] {
+					continue
+				}
+				if relPath == ".git" || strings.HasPrefix(relPath, ".git/") || strings.Contains(relPath, "/.git/") {
+					continue
+				}
+				dir := path.Dir(relPath)
+				if dir == "" {
+					dir = "."
+				}
+				if _, ok := touchedByDir[dir]; !ok {
+					continue
+				}
+				if prescreens.IsPathExempt(relPath, exemptPatterns) {
+					continue
+				}
+				gitPath := relPath
+				if repoSubpath != "" {
+					gitPath = path.Join(repoSubpath, relPath)
+				}
+				if isPathBlocked(relPath, gitPath, blockedMatcher) {
+					continue
+				}
+				if isBinarySiblingExt(relPath) {
+					continue
+				}
+				info, lerr := rootHandle.Lstat(relPath)
+				if lerr != nil || fsutil.IsInfoSymlinkOrJunction(info) || !info.Mode().IsRegular() {
+					continue
+				}
+				siblingsByDir[dir] = append(siblingsByDir[dir], relPath)
+			}
+		}
+	}
+
+	out := make([]SiblingSurfaceDir, 0, len(dirs))
+	totalCount := 0
+	for _, dir := range dirs {
+		sibs := siblingsByDir[dir]
+		sort.Strings(sibs)
+		truncated := false
+		limit := maxSiblingFilesPerDir
+		if rem := maxSiblingFilesTotal - totalCount; rem < limit {
+			limit = rem
+		}
+		if limit < 0 {
+			limit = 0
+		}
+		if len(sibs) > limit {
+			sibs = sibs[:limit]
+			truncated = true
+		}
+		totalCount += len(sibs)
+		if sibs == nil {
+			sibs = []string{}
+		}
+		out = append(out, SiblingSurfaceDir{
+			Directory:    dir,
+			TouchedFiles: touchedByDir[dir],
+			SiblingFiles: sibs,
+			Truncated:    truncated,
+		})
+	}
+	return out
+}
 
 func isPathBlocked(rel, gitPath string, matcher *gitutil.BlockedGlobMatcher) bool {
 	if matcher == nil {
@@ -1277,6 +1419,18 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		}
 	}
 
+	siblingSurface := collectPreCommitSiblingSurface(
+		ctx,
+		root,
+		gitToplevel,
+		scope,
+		repoSubpath,
+		files.reviewableFiles,
+		exemptPatterns,
+		blockedMatcher,
+		caseInsensitive,
+	)
+
 	bundleMarkdown := renderPreCommitBundle(PreCommitRenderInput{
 		Mode:                     cfg.Mode,
 		Profile:                  cfg.Profile,
@@ -1315,6 +1469,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		OrchestrationMode:        cfg.OrchestrationMode,
 		PriorFindings:            priorFindings,
 		PriorFindingsError:       priorFindingsErrNote,
+		SiblingSurface:           siblingSurface,
 	}, true)
 
 	var bundlePath *string
@@ -1373,6 +1528,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		OrchestrationMode:        cfg.OrchestrationMode,
 		PreCommit:                true,
 		PriorFindings:            priorFindings,
+		SiblingSurface:           siblingSurface,
 		SimplifyTriggers:         []string{},
 		SimplifyScopePaths:       []string{},
 	}, nil
