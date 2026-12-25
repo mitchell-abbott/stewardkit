@@ -886,22 +886,74 @@ func renderInteractionRefsSection(refs []InteractionRef) []string {
 	return out
 }
 
+func filterUserConfigWarnings(warnings []string) []string {
+	if len(warnings) == 0 {
+		return nil
+	}
+	var out []string
+	for _, w := range warnings {
+		low := strings.ToLower(w)
+		if strings.Contains(low, "user_config_masked") || strings.Contains(low, "user_config_inaccessible") {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func renderUserConfigWarningsLines(warnings []string) []string {
+	matched := filterUserConfigWarnings(warnings)
+	if len(matched) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(matched))
+	for _, w := range matched {
+		out = append(out, fmt.Sprintf(
+			"> **Warning (User Config):** %s",
+			mdutil.SanitizeInlineControlChars(prescreens.RedactSecretsInText(w)),
+		))
+	}
+	return out
+}
+
 func appendCoordinatorAndTierMapBlock(
 	lines []string,
 	headingPrefix string,
 	routing *skills.DiffSkillRouting,
 	profile string,
+	configWarnings ...[]string,
 ) []string {
+	var allWarnings []string
+	for _, ws := range configWarnings {
+		allWarnings = append(allWarnings, ws...)
+	}
+	userCfgWarningLines := renderUserConfigWarningsLines(allWarnings)
 	if routing == nil {
+		if len(userCfgWarningLines) > 0 {
+			lines = append(lines, "", headingPrefix+" User Config Warnings", "")
+			lines = append(lines, userCfgWarningLines...)
+		}
 		return lines
 	}
 	if coordLines := renderCoordinatorRecommendationLines(routing, profile); len(coordLines) > 0 {
 		lines = append(lines, "", headingPrefix+" Coordinator Binding & Self-Recommendation", "")
+		if len(userCfgWarningLines) > 0 {
+			lines = append(lines, userCfgWarningLines...)
+			lines = append(lines, "")
+			userCfgWarningLines = nil
+		}
 		lines = append(lines, coordLines...)
 	}
 	if tierMapLines := renderCompactTierMapLines(routing.TierMap); len(tierMapLines) > 0 {
 		lines = append(lines, "", headingPrefix+"# Configured Harness Model Tier Map", "")
+		if len(userCfgWarningLines) > 0 {
+			lines = append(lines, userCfgWarningLines...)
+			lines = append(lines, "")
+			userCfgWarningLines = nil
+		}
 		lines = append(lines, tierMapLines...)
+	} else if len(userCfgWarningLines) > 0 {
+		lines = append(lines, "", headingPrefix+"# Configured Harness Model Tier Map", "")
+		lines = append(lines, userCfgWarningLines...)
 	}
 	return lines
 }
@@ -913,12 +965,16 @@ func appendSpecialistBindingsBlock(
 	advisoryLines []string,
 	profile string,
 	includeCoordinatorAndTierMap bool,
+	configWarnings ...[]string,
 ) []string {
 	if routing == nil {
+		if includeCoordinatorAndTierMap {
+			lines = appendCoordinatorAndTierMapBlock(lines, headingPrefix, nil, profile, configWarnings...)
+		}
 		return lines
 	}
 	if includeCoordinatorAndTierMap {
-		lines = appendCoordinatorAndTierMapBlock(lines, headingPrefix, routing, profile)
+		lines = appendCoordinatorAndTierMapBlock(lines, headingPrefix, routing, profile, configWarnings...)
 	}
 	lines = append(lines, "", headingPrefix+" "+title, "")
 	lines = append(lines, advisoryLines...)
@@ -983,6 +1039,7 @@ type HandoffRenderInput struct {
 	SimplifyScope            string
 	OwnerCheckinRequired     bool
 	SimplifyReport           *simplify.SimplifyReport
+	ConfigWarnings           []string
 }
 
 func renderRequiredReviewPassesLines(in HandoffRenderInput) []string {
@@ -1224,7 +1281,9 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 		if (in.SimplifyMode || in.SimplifyRequired) && in.Profile == "light" {
 			advisory = []string{renderLightProfileSimplifyAdvisory(orchMode), ""}
 		}
-		lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory, in.Profile, true)
+		lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory, in.Profile, true, in.ConfigWarnings)
+	} else if len(filterUserConfigWarnings(in.ConfigWarnings)) > 0 {
+		lines = appendCoordinatorAndTierMapBlock(lines, "##", nil, in.Profile, in.ConfigWarnings)
 	}
 	if in.TestResult != nil {
 		lines = append(lines, "", "## Verification & Test Run", "")
@@ -1308,6 +1367,7 @@ type BaselineRenderInput struct {
 	OwnerCheckinRequired     bool
 	SimplifyReport           *simplify.SimplifyReport
 	SpecialistRouting        *skills.DiffSkillRouting
+	ConfigWarnings           []string
 }
 
 func renderBaselineChunkPlan(in BaselineRenderInput) []string {
@@ -1463,7 +1523,9 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 	lines = append(lines, renderBaselineAuditSummary(in)...)
 
 	if topRouting := selectBaselineTopCoordinatorRouting(in); topRouting != nil {
-		lines = appendCoordinatorAndTierMapBlock(lines, "##", topRouting, in.Profile)
+		lines = appendCoordinatorAndTierMapBlock(lines, "##", topRouting, in.Profile, in.ConfigWarnings)
+	} else if len(filterUserConfigWarnings(in.ConfigWarnings)) > 0 {
+		lines = appendCoordinatorAndTierMapBlock(lines, "##", nil, in.Profile, in.ConfigWarnings)
 	}
 
 	if in.SimplifyMode {
@@ -1531,6 +1593,7 @@ type PreCommitRenderInput struct {
 	PriorFindings            *PreCommitPriorFindings
 	PriorFindingsError       string
 	SiblingSurface           []SiblingSurfaceDir
+	ConfigWarnings           []string
 }
 
 func renderPriorFindingsSection(pf *PreCommitPriorFindings, errNote string, alreadyRedacted bool) []string {
@@ -1712,6 +1775,20 @@ func renderPreCommitSiblingGateSection(in PreCommitRenderInput) []string {
 	return lines
 }
 
+func renderPreCommitSpecContractDriftSection(reviewable []ChangedFile) []string {
+	driftPaths := collectSpecContractDriftPaths(reviewable)
+	if len(driftPaths) == 0 {
+		return nil
+	}
+	return []string{
+		"",
+		"## Spec & Skill-Contract Drift Alert",
+		"",
+		fmt.Sprintf("- **Contract-Sensitive Files Touched:** %s", renderInlineCodeList(driftPaths)),
+		"- **Fail-Closed Pre-Commit Rejection Rule:** Pre-Commit Fix-Verification Triage MUST return **`FAIL`** if any documented CLI command, hook guardrail contract, or skill workflow was restricted, blocked, or downgraded without explicit owner approval. Never resolve a sweep finding by disabling or downgrading a documented user flow without owner sign-off.",
+	}
+}
+
 func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string {
 	orchMode := defaultOrchMode(in.OrchestrationMode)
 	safeDiffStat, safeDiffText := in.DiffStat, in.DiffText
@@ -1733,6 +1810,7 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 
 	if !in.ZeroChangeExit {
 		lines = append(lines, renderPreCommitSiblingGateSection(in)...)
+		lines = append(lines, renderPreCommitSpecContractDriftSection(in.ReviewableFiles)...)
 	}
 
 	if in.LiveRepoContext != nil {
@@ -1748,7 +1826,9 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 		} else if orchMode == "single-agent" {
 			advisory = []string{"- **Single-Agent Triage Hat:** `orchestration_mode = single-agent` — perform pre-commit fix-verification triage sequentially against the Prior Findings Regression Checklist without subagent delegation.", ""}
 		}
-		lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory, in.Profile, true)
+		lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory, in.Profile, true, in.ConfigWarnings)
+	} else if len(filterUserConfigWarnings(in.ConfigWarnings)) > 0 {
+		lines = appendCoordinatorAndTierMapBlock(lines, "##", nil, in.Profile, in.ConfigWarnings)
 	}
 	if in.TestResult != nil {
 		lines = append(lines, "", "## Verification & Test Run", "")

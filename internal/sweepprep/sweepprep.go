@@ -320,6 +320,7 @@ type SweepOptions struct {
 	ForcePerformanceAudit bool
 	ForceVerifierAudit    bool
 	ForceReleaseAudit     bool
+	SameSpotConflict      bool
 	Harnesses             []string
 	CacheDirOverride      string
 	Now                   *time.Time
@@ -2914,6 +2915,57 @@ func runSweepSimplifyPhase(
 	return res, nil
 }
 
+func hasOpenSecurityFinding(items []findings.FindingItem) bool {
+	for _, item := range items {
+		st := strings.ToLower(strings.TrimSpace(item.Status))
+		if st == "closed" || st == "dropped" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(strings.TrimSpace(item.Category)), "security") {
+			return true
+		}
+	}
+	return false
+}
+
+func receiptHasKeptSecurityFindings(rec *sweepreceipt.SweepReceipt) bool {
+	if rec == nil {
+		return false
+	}
+	for _, st := range rec.Stamps {
+		if st.Pass != sweepreceipt.PassSecurityAudit {
+			continue
+		}
+		if st.Findings > 0 {
+			return true
+		}
+		tally := strings.TrimSpace(st.SeverityTally)
+		if tally != "" && tally != "0/0/0/0" {
+			return true
+		}
+	}
+	return false
+}
+
+func inferSweepRound(prevSHA string, listRes *findings.FindingsListResult) int {
+	round := 0
+	if prevSHA != "" {
+		round = 2
+	}
+	if listRes != nil {
+		for _, w := range listRes.NonConvergenceWarnings {
+			for _, r := range w.Rounds {
+				if prevSHA != "" && r+1 > round {
+					round = r + 1
+				} else if r > round {
+					round = r
+				}
+			}
+		}
+	}
+	return round
+}
+
 func routeSweepSpecialistsPhase(
 	ctx context.Context,
 	root string,
@@ -2923,6 +2975,7 @@ func routeSweepSpecialistsPhase(
 	branch string,
 	effectiveBase string,
 	prevSHA *string,
+	nonExemptTreeHash string,
 	filterHarnesses []string,
 	audit sweepAuditResult,
 	simp sweepSimplifyResult,
@@ -2959,9 +3012,11 @@ func routeSweepSpecialistsPhase(
 		prevSHAStr = strings.TrimSpace(*prevSHA)
 	}
 	openFindingsCount := 0
+	keptSecurityFindings := false
+	var findingsRes *findings.FindingsListResult
 	if strings.ToLower(strings.TrimSpace(cfg.Profile)) != "light" {
 		listOpts := findings.ListOptions{
-			StatusFilter: "open",
+			StatusFilter: "all",
 			HomeDir:      resolvedHome,
 		}
 		if branch != "" && branch != "HEAD" {
@@ -2969,9 +3024,17 @@ func routeSweepSpecialistsPhase(
 			listOpts.Branch = &b
 		}
 		if listRes, lerr := findings.ListFindings(ctx, root, listOpts); lerr == nil && listRes != nil {
+			findingsRes = listRes
 			openFindingsCount = listRes.OpenCount
+			keptSecurityFindings = hasOpenSecurityFinding(listRes.Items)
 		}
 	}
+	if !keptSecurityFindings && nonExemptTreeHash != "" {
+		if existingRec, found, rerr := sweepreceipt.ReadReceipt(root, cfg.Mode, nonExemptTreeHash, config.ResolveOptions{HomeDir: resolvedHome}); rerr == nil && found {
+			keptSecurityFindings = receiptHasKeptSecurityFindings(existingRec)
+		}
+	}
+	round := inferSweepRound(prevSHAStr, findingsRes)
 
 	freezeActiveSignal := opts.Freeze
 	if !freezeActiveSignal {
@@ -3003,11 +3066,14 @@ func routeSweepSpecialistsPhase(
 		IncludeDebugger:      includeDebugger,
 		AutoDetectSupporting: true,
 		CoordinatorSignals: skills.CoordinatorEscalationSignals{
+			SameSpotConflict:      opts.SameSpotConflict,
+			Round:                 round,
 			PrevSHA:               prevSHAStr,
 			OpenFindings:          openFindingsCount,
 			FreezeActive:          freezeActiveSignal,
 			SecurityAuditRequired: audit.securityAuditRequired,
 			StrictProfile:         cfg.Profile == "strict",
+			KeptSecurityFindings:  keptSecurityFindings,
 		},
 		Harnesses:        filterHarnesses,
 		Limit:            3,
@@ -3295,7 +3361,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		liveCtx           *skills.RepoContextPacket
 	)
 	if includeSkills && !effectiveZeroChange {
-		specialistRouting, liveCtx, err = routeSweepSpecialistsPhase(ctx, root, cfg, skillsHome, resolvedHome, gitState.branch, effectiveBase, gitState.resolvedPrevSHA, filterHarnesses, audit, simp, opts)
+		specialistRouting, liveCtx, err = routeSweepSpecialistsPhase(ctx, root, cfg, skillsHome, resolvedHome, gitState.branch, effectiveBase, gitState.resolvedPrevSHA, nonExemptTreeHash, filterHarnesses, audit, simp, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -3391,6 +3457,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		SimplifyScope:            simp.scope,
 		OwnerCheckinRequired:     false,
 		SimplifyReport:           simp.report,
+		ConfigWarnings:           cfg.ConfigWarnings,
 	}, true)
 
 	var bundlePath *string

@@ -91,6 +91,7 @@ func (a *App) newConfigCommand() *cobra.Command {
 			warnings = append(warnings, backfillWarnings...)
 
 			cfgDict := cfg.ToDict()
+			cfgDict = cfgDict.RedactedCopy()
 
 			if common.asJSON {
 				var userCfgPtr *string

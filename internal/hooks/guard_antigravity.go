@@ -846,6 +846,14 @@ func evaluateStopHook(
 		return allow, nil
 	}
 
+	// Yielding the coordinator turn to the user automatically clears any pending
+	// coordinator pause-and-verify latch so the next turn is never deadlocked.
+	_ = sweepreceipt.ClearCoordinatorAckPending(resolvedRoot, config.ResolveOptions{
+		HomeDir:  opts.HomeDir,
+		Env:      opts.Env,
+		Platform: opts.Platform,
+	})
+
 	freezeRes, freezeErr := sweepreceipt.ReadFreezeState(ctx, resolvedRoot, sweepreceipt.FreezeOptions{
 		HomeDir:  opts.HomeDir,
 		Config:   cfg,

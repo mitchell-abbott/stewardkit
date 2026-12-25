@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -176,6 +177,7 @@ var (
 		"--reason":                         true,
 		"--recommended-specialist-catalog": true,
 		"--repo":                           true,
+		"--round":                          true,
 		"--scope":                          true,
 		"--settings":                       true,
 		"--severity-tally":                 true,
@@ -688,11 +690,23 @@ func indexFoldASCII(s, lowerNeedle string) int {
 
 type boundSkillMeta struct {
 	domain          string
+	loadedSkill     string
 	tier            string
 	effort          string
 	reservedSteward bool
 	invalidReason   string
 	unsafeReason    string
+}
+
+func isSwarmMonitorSkill(parentBase string, fm map[string]string) bool {
+	if !strings.EqualFold(strings.TrimSpace(parentBase), "swarm_monitor") {
+		return false
+	}
+	if fm == nil {
+		return true
+	}
+	name := strings.TrimSpace(fm["name"])
+	return name == "" || strings.EqualFold(name, "swarm_monitor")
 }
 
 func isReservedStewardSkill(parentBase string, fm map[string]string) bool {
@@ -765,6 +779,11 @@ func resolveSkillMetaFromData(
 	hardBlockerLoaded *bool,
 ) boundSkillMeta {
 	var meta boundSkillMeta
+	if repoRel != "" {
+		meta.loadedSkill = repoRel
+	} else {
+		meta.loadedSkill = strings.TrimSpace(rawPath)
+	}
 	var fm map[string]string
 	if utf8.Valid(data) {
 		fm = skills.ParseFrontmatter(string(data))
@@ -803,6 +822,14 @@ func resolveSkillMetaFromData(
 	if meta.domain == "" && parentBase != "" {
 		if slug, err := skills.ValidateDomainSlug(strings.ToLower(strings.TrimSpace(parentBase))); err == nil {
 			meta.domain = slug
+		} else if !isRepoSpec && !isCacheSpec && !isTailoredFM && isSwarmMonitorSkill(parentBase, fm) {
+			meta.domain = "swarm-monitor"
+			if meta.tier == "" {
+				meta.tier = config.ModelTierLightweight
+			}
+			if meta.effort == "" {
+				meta.effort = config.EffortLow
+			}
 		}
 	}
 
@@ -866,6 +893,7 @@ type subagentBoundResolution struct {
 	loadedDomains              []string
 	domainMeta                 map[string]boundSkillMeta
 	boundDomain                string
+	boundSkill                 string
 	boundTier                  string
 	boundEffort                string
 	skillCapExceeded           bool
@@ -1219,6 +1247,7 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 				loadedDomains:              loadedDomains,
 				domainMeta:                 domainMeta,
 				boundDomain:                loadedDomains[0],
+				boundSkill:                 m.loadedSkill,
 				boundTier:                  m.tier,
 				boundEffort:                m.effort,
 				skillCapExceeded:           skillCapExceeded,
@@ -1461,12 +1490,181 @@ func formatAllowOnceCmd(resolvedRoot, action string) string {
 	return fmt.Sprintf("stewardkit hooks allow-once --action %s%s --reason \"...\"", safeAction, repoArg)
 }
 
+type resolvedWorkerModelTelemetry struct {
+	domain         string
+	loadedSkill    string
+	recTier        string
+	recEffort      string
+	minTier        string
+	minEffort      string
+	model          string
+	resolvedTier   string
+	resolvedEffort string
+	source         string
+}
+
+var sweepReviewSpawnDomains = map[string]bool{
+	"code-review":       true,
+	"security-audit":    true,
+	"performance-audit": true,
+	"refactoring":       true,
+	"verifier":          true,
+	"release-manager":   true,
+	"triage":            true,
+}
+
+func formatVerifiedSpawnBinding(t resolvedWorkerModelTelemetry) string {
+	safeDom := prescreens.RedactSecretsInText(t.domain)
+	safeModel := prescreens.RedactSecretsInText(strings.TrimSpace(t.model))
+	if safeModel == "" {
+		safeModel = "inherit"
+	}
+	resTier := t.resolvedTier
+	if resTier == "" {
+		resTier = "unmapped"
+	}
+	resEffort := t.resolvedEffort
+	if resEffort == "" {
+		resEffort = "unspecified"
+	}
+	src := t.source
+	if src == "" {
+		src = "explicit"
+	}
+	return fmt.Sprintf(
+		"Verified spawn binding: domain=%s | baseline=%s/%s (floor=%s/%s) | model=%s (tier=%s, effort=%s, source=%s) — report this exact baseline and launched model in chat.",
+		safeDom,
+		t.recTier,
+		t.recEffort,
+		t.minTier,
+		t.minEffort,
+		safeModel,
+		resTier,
+		resEffort,
+		src,
+	)
+}
+
+// checkCoordinatorAckPending enforces the external coordinator pause-and-verify
+// latch (sweepreceipt.ReadCoordinatorAckPending) before allowing subagent/swarm
+// spawns when coordinator pause-and-verify is active.
+func checkCoordinatorAckPending(
+	_ context.Context,
+	resolvedRoot string,
+	cfg *config.Config,
+	opts GuardOptions,
+) *requiredAllowOnce {
+	if cfg == nil || strings.TrimSpace(resolvedRoot) == "" || cfg.Mode == config.ModeExcluded {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.Profile), "light") {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.Specialists.CoordinatorModelRouting), "off") {
+		return nil
+	}
+	now := time.Now().UTC()
+	if opts.Now != nil {
+		now = opts.Now().UTC()
+	}
+	pending, active, err := sweepreceipt.ReadCoordinatorAckPending(
+		resolvedRoot,
+		now,
+		config.ResolveOptions{
+			HomeDir:  opts.HomeDir,
+			Env:      opts.Env,
+			Platform: opts.Platform,
+		},
+	)
+	if err != nil {
+		return &requiredAllowOnce{
+			action: sweepreceipt.AllowActionAll,
+			rule:   "coordinator_pause_required",
+			reason: fmt.Sprintf(
+				"subagent spawn blocked: unable to verify coordinator pause-and-verify latch (%s); stop and verify your coordinator model/effort with the user first (ending your turn clears the latch), or grant a single-use exception via '%s'",
+				prescreens.RedactSecretsInText(err.Error()),
+				formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionAll),
+			),
+		}
+	}
+	if !active || pending == nil {
+		return nil
+	}
+	eventLabel := prescreens.RedactSecretsInText(strings.TrimSpace(pending.Event))
+	if eventLabel == "" {
+		eventLabel = GuardEventSessionStart
+	}
+	phaseLabel := prescreens.RedactSecretsInText(strings.TrimSpace(pending.Phase))
+	if phaseLabel == "" {
+		phaseLabel = "routine"
+	}
+	tierLabel := prescreens.RedactSecretsInText(strings.TrimSpace(pending.Tier))
+	effortLabel := prescreens.RedactSecretsInText(strings.TrimSpace(pending.Effort))
+	reasonLabel := prescreens.RedactSecretsInText(strings.TrimSpace(pending.Reason))
+	return &requiredAllowOnce{
+		action: sweepreceipt.AllowActionAll,
+		rule:   "coordinator_pause_required",
+		reason: fmt.Sprintf(
+			"subagent spawn blocked: coordinator pause-and-verify is required (%s, phase=%s, suggested=%s/%s: %s); stop and pause-and-verify your active model/effort with the user before spawning workers (ending your turn clears this latch automatically), or grant a single-use exception via '%s'",
+			eventLabel,
+			phaseLabel,
+			tierLabel,
+			effortLabel,
+			reasonLabel,
+			formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionAll),
+		),
+	}
+}
+
+// recordObservedSubagentSpawn persists permitted subagent/swarm spawns for
+// sweep-review domains via sweepreceipt.RecordObservedSpawn so sweep-stamp can
+// cross-verify stamped tier/effort against the actual launched model.
+func recordObservedSubagentSpawn(
+	_ context.Context,
+	resolvedRoot string,
+	cfg *config.Config,
+	opts GuardOptions,
+	tel resolvedWorkerModelTelemetry,
+) {
+	if cfg == nil || cfg.Mode == config.ModeExcluded || strings.TrimSpace(resolvedRoot) == "" {
+		return
+	}
+	dom := strings.ToLower(strings.TrimSpace(tel.domain))
+	if !sweepReviewSpawnDomains[dom] {
+		return
+	}
+	ts := ""
+	if opts.Now != nil {
+		ts = opts.Now().UTC().Format(time.RFC3339)
+	}
+	_ = sweepreceipt.RecordObservedSpawn(
+		resolvedRoot,
+		sweepreceipt.ObservedSpawnEntry{
+			Timestamp:      ts,
+			TreeHash:       "",
+			Domain:         dom,
+			LoadedSkill:    tel.loadedSkill,
+			Model:          tel.model,
+			ResolvedTier:   tel.resolvedTier,
+			ResolvedEffort: tel.resolvedEffort,
+		},
+		config.ResolveOptions{
+			HomeDir:  opts.HomeDir,
+			Env:      opts.Env,
+			Platform: opts.Platform,
+		},
+	)
+}
+
 func evaluateSingleWorkerModels(
 	modelVals []string,
 	resolvedRoot, toolLower, effectiveFormat string,
 	bound subagentBoundResolution,
 	cfg *config.Config,
-) (reqAllow *requiredAllowOnce, advisoryContext string) {
+) (reqAllow *requiredAllowOnce, advisoryContext string, telemetry *resolvedWorkerModelTelemetry) {
 	minTier, minEffort := skills.DomainMinFloor(bound.boundDomain)
 	recTier, recEffort := skills.DefaultModelRecommendation(bound.boundDomain)
 	if config.ModelTierMeetsFloor(bound.boundTier, minTier) {
@@ -1487,26 +1685,52 @@ func evaluateSingleWorkerModels(
 	)
 
 	profile := strings.ToLower(strings.TrimSpace(cfg.Profile))
-	if profile == "light" {
-		return nil, advisory
-	}
-
 	activeHM, hasActiveTM := resolveActiveHarnessTierMap(effectiveFormat, cfg.Specialists.TierMap)
 	modelCapable := modelCapableSpawnTools[toolLower]
+	routingRecommended := strings.TrimSpace(cfg.Specialists.ModelRouting) == "" ||
+		strings.EqualFold(strings.TrimSpace(cfg.Specialists.ModelRouting), config.DefaultSpecialistsModelRouting)
+	enforceFloors := profile != "light" && routingRecommended
 
 	hasExplicitNonInherit := false
 	hasInheritOrEmpty := len(modelVals) == 0
-	allSatisfied := true
+	var extraAdvisories []string
+	addAdvisory := func(msg string) {
+		if routingRecommended && msg != "" && !slices.Contains(extraAdvisories, msg) {
+			extraAdvisories = append(extraAdvisories, msg)
+		}
+	}
+
+	tel := resolvedWorkerModelTelemetry{
+		domain:      bound.boundDomain,
+		loadedSkill: bound.boundSkill,
+		recTier:     recTier,
+		recEffort:   recEffort,
+		minTier:     minTier,
+		minEffort:   minEffort,
+		source:      "explicit",
+	}
+
 	for _, rawModel := range modelVals {
 		reqModel := strings.TrimSpace(rawModel)
 		if reqModel == "" || strings.EqualFold(reqModel, "inherit") {
 			hasInheritOrEmpty = true
+			if tel.model == "" {
+				tel.model = "inherit"
+			}
 			continue
 		}
 		hasExplicitNonInherit = true
+		modelEffort := config.ExtractModelEffort(reqModel)
 		lowerModel := strings.ToLower(reqModel)
+
 		if config.IsValidModelTier(lowerModel) {
-			if !config.ModelTierMeetsFloor(lowerModel, minTier) {
+			if tel.model == "" || tel.model == "inherit" {
+				tel.model = reqModel
+				tel.resolvedTier = lowerModel
+				tel.resolvedEffort = modelEffort
+				tel.source = "explicit"
+			}
+			if enforceFloors && !config.ModelTierMeetsFloor(lowerModel, minTier) {
 				return &requiredAllowOnce{
 					action: sweepreceipt.AllowActionModelInherit,
 					rule:   "model_below_floor",
@@ -1520,48 +1744,89 @@ func evaluateSingleWorkerModels(
 						prescreens.RedactSecretsInText(minTier),
 						formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionModelInherit),
 					),
-				}, ""
+				}, "", nil
+			}
+			if !config.ModelTierMeetsFloor(lowerModel, recTier) {
+				addAdvisory(fmt.Sprintf(
+					"Model routing advisory (%s): literal tier %q meets minimum floor (%s/%s) but is below recommended %s/%s.",
+					safeDom,
+					prescreens.RedactSecretsInText(reqModel),
+					minTier,
+					minEffort,
+					recTier,
+					recEffort,
+				))
 			}
 			continue
 		}
 
 		if !hasActiveTM {
-			// Optional tier_map: allow explicit concrete model strings without blocking when unconfigured.
-			continue
-		}
-
-		domainOverride, inTierMap, maxTier := resolveTierMapModelMaxTier(reqModel, bound.boundDomain, effectiveFormat, cfg.Specialists.TierMap)
-		if domainOverride {
-			continue
-		}
-		if !inTierMap || maxTier == "" {
-			if config.ModelTierRank(minTier) > config.ModelTierRank("lightweight") {
-				allowed := formatAllowedTierMapModels(bound.boundDomain, minTier, activeHM)
+			// Optional tier_map: allow explicit concrete model strings without tier blocking
+			// when unconfigured, while still enforcing explicit effort tokens against minEffort.
+			if tel.model == "" || tel.model == "inherit" {
+				tel.model = reqModel
+				tel.resolvedTier = ""
+				tel.resolvedEffort = modelEffort
+				tel.source = "explicit"
+			}
+			if enforceFloors && modelEffort != "" && !config.EffortMeetsFloor(modelEffort, minEffort) {
 				return &requiredAllowOnce{
 					action: sweepreceipt.AllowActionModelInherit,
 					rule:   "model_below_floor",
 					reason: fmt.Sprintf(
-						"subagent spawn blocked: model %q is not mapped in specialists.tier_map for active harness %q and cannot satisfy minimum floor %q for bound specialist domain %q (allowed: %s); use a mapped >= %s model, add a personal tier_map.<harness>.domains.%s override, or grant a single-use exception via '%s'",
+						"subagent spawn blocked: model %q specifies effort %q, below minimum effort floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s effort model or grant a single-use exception via '%s'",
 						prescreens.RedactSecretsInText(reqModel),
-						prescreens.RedactSecretsInText(effectiveFormat),
-						prescreens.RedactSecretsInText(minTier),
+						prescreens.RedactSecretsInText(modelEffort),
+						prescreens.RedactSecretsInText(minEffort),
 						safeDom,
-						allowed,
-						prescreens.RedactSecretsInText(minTier),
-						safeDom,
+						recTier,
+						recEffort,
+						prescreens.RedactSecretsInText(minEffort),
 						formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionModelInherit),
 					),
-				}, ""
+				}, "", nil
 			}
-			allSatisfied = false
+			if modelEffort != "" && !config.EffortMeetsFloor(modelEffort, recEffort) {
+				addAdvisory(fmt.Sprintf(
+					"Model routing advisory (%s): model %q effort %q meets minimum floor (%s/%s) but is below recommended %s/%s.",
+					safeDom,
+					prescreens.RedactSecretsInText(reqModel),
+					prescreens.RedactSecretsInText(modelEffort),
+					minTier,
+					minEffort,
+					recTier,
+					recEffort,
+				))
+			}
 			continue
 		}
-		if !config.ModelTierMeetsFloor(maxTier, minTier) {
+
+		domainOverride, inTierMap, maxTier := resolveTierMapModelMaxTier(reqModel, bound.boundDomain, effectiveFormat, cfg.Specialists.TierMap)
+		src := "explicit"
+		if domainOverride {
+			src = "domain_override"
+		} else if inTierMap && maxTier != "" {
+			src = "tier_map"
+		}
+		resolvedTier := maxTier
+		if domainOverride && resolvedTier == "" {
+			resolvedTier = recTier
+		}
+		if tel.model == "" || tel.model == "inherit" {
+			tel.model = reqModel
+			tel.resolvedTier = resolvedTier
+			tel.resolvedEffort = modelEffort
+			tel.source = src
+		}
+
+		// Enforce minimum tier floor even when domainOverride == true (a .domains.<domain>
+		// override must never silently bypass a domain's minimum floor).
+		if enforceFloors && maxTier != "" && !config.ModelTierMeetsFloor(maxTier, minTier) {
 			return &requiredAllowOnce{
 				action: sweepreceipt.AllowActionModelInherit,
 				rule:   "model_below_floor",
 				reason: fmt.Sprintf(
-					"subagent spawn blocked: model %q resolves to max tier %q in specialists.tier_map, below minimum floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s model, add a personal tier_map.<harness>.domains.%s override, or grant a single-use exception via '%s'",
+					"subagent spawn blocked: model %q resolves to max tier %q in specialists.tier_map, below minimum floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s model or grant a single-use exception via '%s'",
 					prescreens.RedactSecretsInText(reqModel),
 					prescreens.RedactSecretsInText(maxTier),
 					prescreens.RedactSecretsInText(minTier),
@@ -1569,15 +1834,71 @@ func evaluateSingleWorkerModels(
 					recTier,
 					recEffort,
 					prescreens.RedactSecretsInText(minTier),
-					safeDom,
 					formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionModelInherit),
 				),
-			}, ""
+			}, "", nil
+		}
+
+		// Enforce minimum effort floor whenever the concrete model carries an explicit
+		// effort token (including .domains.<domain> overrides and unmapped models).
+		if enforceFloors && modelEffort != "" && !config.EffortMeetsFloor(modelEffort, minEffort) {
+			return &requiredAllowOnce{
+				action: sweepreceipt.AllowActionModelInherit,
+				rule:   "model_below_floor",
+				reason: fmt.Sprintf(
+					"subagent spawn blocked: model %q specifies effort %q, below minimum effort floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s effort model or grant a single-use exception via '%s'",
+					prescreens.RedactSecretsInText(reqModel),
+					prescreens.RedactSecretsInText(modelEffort),
+					prescreens.RedactSecretsInText(minEffort),
+					safeDom,
+					recTier,
+					recEffort,
+					prescreens.RedactSecretsInText(minEffort),
+					formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionModelInherit),
+				),
+			}, "", nil
+		}
+
+		// Option B (A1): Unmapped concrete models when tier_map IS configured are allowed
+		// with a non-blocking advisory so newly released/local models never break spawns.
+		if !inTierMap || maxTier == "" {
+			if !domainOverride {
+				addAdvisory(fmt.Sprintf(
+					"Model routing advisory (%s): model %q is not mapped in specialists.tier_map for harness %q (recommended: %s/%s, minimum floor: %s/%s); verify it meets the domain floor or map it via 'stewardkit user-config set-tier'.",
+					safeDom,
+					prescreens.RedactSecretsInText(reqModel),
+					prescreens.RedactSecretsInText(effectiveFormat),
+					recTier,
+					recEffort,
+					minTier,
+					minEffort,
+				))
+			}
+		} else {
+			belowRecTier := !config.ModelTierMeetsFloor(maxTier, recTier)
+			belowRecEffort := modelEffort != "" && !config.EffortMeetsFloor(modelEffort, recEffort)
+			if belowRecTier || belowRecEffort {
+				effDesc := modelEffort
+				if effDesc == "" {
+					effDesc = "unspecified"
+				}
+				addAdvisory(fmt.Sprintf(
+					"Model routing advisory (%s): model %q (%s/%s) meets minimum floor (%s/%s) but is below recommended %s/%s.",
+					safeDom,
+					prescreens.RedactSecretsInText(reqModel),
+					maxTier,
+					effDesc,
+					minTier,
+					minEffort,
+					recTier,
+					recEffort,
+				))
+			}
 		}
 	}
 
 	if hasInheritOrEmpty {
-		if modelCapable && (profile == "strict" || (profile == "standard" && hasActiveTM)) {
+		if enforceFloors && modelCapable && (profile == "strict" || (profile == "standard" && hasActiveTM)) {
 			hint := fmt.Sprintf("blueprint default %s/%s (minimum floor: %s/%s)", recTier, recEffort, minTier, minEffort)
 			if hasActiveTM {
 				if allowed := formatAllowedTierMapModels(bound.boundDomain, minTier, activeHM); allowed != "" {
@@ -1594,17 +1915,21 @@ func evaluateSingleWorkerModels(
 					hint,
 					formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionModelInherit),
 				),
-			}, ""
+			}, "", nil
 		}
 		if !hasExplicitNonInherit {
-			return nil, advisory
+			addAdvisory(advisory)
 		}
 	}
 
-	if hasExplicitNonInherit && allSatisfied && !hasInheritOrEmpty {
-		return nil, ""
+	if profile == "light" {
+		addAdvisory(advisory)
 	}
-	return nil, advisory
+
+	var ctxParts []string
+	ctxParts = append(ctxParts, formatVerifiedSpawnBinding(tel))
+	ctxParts = append(ctxParts, extraAdvisories...)
+	return nil, strings.Join(ctxParts, "\n"), &tel
 }
 
 func evaluateSubagentModelFloor(
@@ -1614,20 +1939,20 @@ func evaluateSubagentModelFloor(
 	models []string,
 	effectiveFormat string,
 	cfg *config.Config,
-) (reqAllow *requiredAllowOnce, advisoryContext string) {
+) (reqAllow *requiredAllowOnce, advisoryContext string, telemetry *resolvedWorkerModelTelemetry) {
 	if cfg == nil || strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
-		return nil, ""
-	}
-	modelRouting := strings.TrimSpace(cfg.Specialists.ModelRouting)
-	if modelRouting != "" && !strings.EqualFold(modelRouting, config.DefaultSpecialistsModelRouting) {
-		return nil, ""
+		return nil, "", nil
 	}
 	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
 	if bound.boundDomain != "" {
 		return evaluateSingleWorkerModels(models, resolvedRoot, toolLower, effectiveFormat, bound, cfg)
 	}
+	modelRouting := strings.TrimSpace(cfg.Specialists.ModelRouting)
+	if modelRouting != "" && !strings.EqualFold(modelRouting, config.DefaultSpecialistsModelRouting) {
+		return nil, "", nil
+	}
 	if len(bound.loadedDomains) == 0 {
-		return nil, ""
+		return nil, "", nil
 	}
 
 	// Multiple bound domains (e.g., Global Mode or non-enforced multi-reference spawn):
@@ -1648,6 +1973,7 @@ func evaluateSubagentModelFloor(
 		bestAdvTier   int
 		bestAdvEffort int
 		bestAdvDom    string
+		bestTel       *resolvedWorkerModelTelemetry
 	)
 	rulePriority := func(rule string) int {
 		if rule == "model_below_floor" {
@@ -1663,10 +1989,11 @@ func evaluateSubagentModelFloor(
 		singleBound := subagentBoundResolution{
 			loadedDomains: []string{dom},
 			boundDomain:   dom,
+			boundSkill:    m.loadedSkill,
 			boundTier:     m.tier,
 			boundEffort:   m.effort,
 		}
-		req, adv := evaluateSingleWorkerModels(models, resolvedRoot, toolLower, effectiveFormat, singleBound, cfg)
+		req, adv, tel := evaluateSingleWorkerModels(models, resolvedRoot, toolLower, effectiveFormat, singleBound, cfg)
 		minTier, minEffort := skills.DomainMinFloor(dom)
 		tRank := config.ModelTierRank(minTier)
 		eRank := config.EffortLevelRank(minEffort)
@@ -1694,13 +2021,14 @@ func evaluateSubagentModelFloor(
 				bestAdvTier = tRank
 				bestAdvEffort = eRank
 				bestAdvDom = dom
+				bestTel = tel
 			}
 		}
 	}
 	if bestDeny != nil {
-		return bestDeny, ""
+		return bestDeny, "", nil
 	}
-	return nil, bestAdv
+	return nil, bestAdv, bestTel
 }
 
 func normalizeSubagentSkillPathKey(raw, homeDir string, caseInsensitive bool) string {
@@ -3498,9 +3826,21 @@ func checkPreToolUseSubagentSpawn(
 	}
 
 	var (
-		required        []requiredAllowOnce
-		advisoryContext string
+		required       []requiredAllowOnce
+		advisoryLines  []string
+		observedSpawns []resolvedWorkerModelTelemetry
 	)
+	appendAdvisory := func(msg string) {
+		if msg != "" && !slices.Contains(advisoryLines, msg) {
+			advisoryLines = append(advisoryLines, msg)
+		}
+	}
+
+	if activeSubagentEval {
+		if coordAck := checkCoordinatorAckPending(ctx, resolvedRoot, cfg, opts); coordAck != nil {
+			required = append(required, *coordAck)
+		}
+	}
 
 	// Always resolve bound skill metadata when prompts or nested worker prompts exist
 	// (except under orchestration_mode = "single-agent", which disables specialist
@@ -3638,10 +3978,13 @@ func checkPreToolUseSubagentSpawn(
 					if typeMismatch := checkSubagentTypeCompatibility(u.types, bound.boundDomain, cfg); typeMismatch != nil {
 						required = append(required, *typeMismatch)
 					}
-					if floorAllow, floorAdvisory := evaluateSubagentModelFloor(input, resolvedRoot, bound, u.models, effectiveFormat, cfg); floorAllow != nil {
+					if floorAllow, floorAdvisory, tel := evaluateSubagentModelFloor(input, resolvedRoot, bound, u.models, effectiveFormat, cfg); floorAllow != nil {
 						required = append(required, *floorAllow)
-					} else if floorAdvisory != "" {
-						advisoryContext = floorAdvisory
+					} else {
+						appendAdvisory(floorAdvisory)
+						if tel != nil {
+							observedSpawns = append(observedSpawns, *tel)
+						}
 					}
 				}
 			} else {
@@ -3657,10 +4000,13 @@ func checkPreToolUseSubagentSpawn(
 							maxSubagentSkillPathChecks,
 						),
 					})
-				} else if floorAllow, floorAdvisory := evaluateSubagentModelFloor(input, resolvedRoot, bound, u.models, effectiveFormat, cfg); floorAllow != nil {
+				} else if floorAllow, floorAdvisory, tel := evaluateSubagentModelFloor(input, resolvedRoot, bound, u.models, effectiveFormat, cfg); floorAllow != nil {
 					required = append(required, *floorAllow)
-				} else if floorAdvisory != "" {
-					advisoryContext = floorAdvisory
+				} else {
+					appendAdvisory(floorAdvisory)
+					if tel != nil {
+						observedSpawns = append(observedSpawns, *tel)
+					}
 				}
 			}
 		}
@@ -3687,10 +4033,22 @@ func checkPreToolUseSubagentSpawn(
 		}
 	}
 
-	if len(required) == 0 && advisoryContext != "" {
-		return allowGuardDecision(cfg.Mode, event, "", advisoryContext, false), nil
+	if len(required) == 0 {
+		for _, tel := range observedSpawns {
+			recordObservedSubagentSpawn(ctx, resolvedRoot, cfg, opts, tel)
+		}
+		if len(advisoryLines) > 0 {
+			return allowGuardDecision(cfg.Mode, event, "", strings.Join(advisoryLines, "\n"), false), nil
+		}
+		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
-	return resolveRequiredAllowOnce(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, required, "grant")
+	dec, err := resolveRequiredAllowOnce(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, required, "grant")
+	if err == nil && dec != nil && dec.Decision == GuardDecisionAllow {
+		for _, tel := range observedSpawns {
+			recordObservedSubagentSpawn(ctx, resolvedRoot, cfg, opts, tel)
+		}
+	}
+	return dec, err
 }
 
 func appendBoundedResponseText(b *strings.Builder, v any, depth int) {

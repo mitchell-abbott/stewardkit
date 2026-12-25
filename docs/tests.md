@@ -363,6 +363,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestCompactReminderCoordinatorFailClosed`: Verifies `BuildCompactReminder` fails closed without falling back to an installed coordinator skill when a Project Mode repo coordinator fails Gate E anti-poisoning validation, declares a mismatched domain, falls below its minimum tier/effort floor, or targets an external symlink.
 - `TestBatch2AHarnessSessionStartAndMatchers`: Verifies Turn-zero `SessionStart` empty matchers and `--harness` flags across `claude`, `factory`, and other harness lifecycle hook specs, plus subagent spawn tool coverage in `gemini` and `kiro` tool hook matchers.
 - `TestBatch2ACompactReminderProfileActionsAndHints`: Verifies profile-calibrated `Coordinator Action` guidance, Turn-zero Hard Ban reminder wording, conditional `tier_map` and coordinator skill onboarding hints, and `Coordinator Tier Map Models` rendering when `tier_map` is configured.
+- `TestBuildCompactReminder_CoordinatorAckLatchC2`: Verifies `BuildCompactReminder` writes the external coordinator acknowledgment latch whenever pause-and-verify is required under the active profile (`strict` always, `standard` on escalated phases only) and skips latch creation under `light`, `off`, `single-agent`, excluded, or non-git modes.
 
 ### internal/hooks/git_run_test.go
 
@@ -381,6 +382,8 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestBatch2AConfigAntiTamperAndEveryCommitPRReceipt`: Verifies unconditional `hooks guard` anti-tamper blocking on `.stewardkit.local.toml` and user `config.toml` writes or shell redirects across all profiles without false positives on unrelated temp configs, plus `every-commit` PR creation/readiness/merge `sweep_receipt_unverified` blocking and `allow-once --action git-mutate` consumption.
 - `TestBatch2AModelInheritBlockedOptionalTierMapAndSwarmWorkers`: Verifies profile-scaled `hooks guard` model routing enforcement across `light`, `standard`, and `strict` profiles with optional or partial `tier_map`, schema-less tool exemption, nested `swarm` worker validation, `model_inherit_blocked` and `model_below_floor` denials, and `allow-once --action model-inherit` consumption.
 - `TestBatch2ASpecialistIntegritySubagentTypeAndWriteAuthority`: Verifies `hooks guard` specialist integrity checks including Gate A–E validation on `invalid_specialist_skill`, rejection of bundled `steward-*` skills as specialist bindings, `git-workflow` hook-installation authority boundaries, and `subagent_type` domain compatibility under `strict` profile.
+- `TestEvaluateGuard_CoordinatorAckLatchLifecycleC2`: Verifies the coordinator acknowledgment latch lifecycle across `hooks guard`: active latches block subagent and `swarm` spawns with `coordinator_pause_required`, `Stop` events clear the latch cleanly without deadlocking, and `light`, `off`, or expired-TTL states allow spawns.
+- `TestEvaluateGuard_ObservedSpawnTelemetryEndToEndC5`: Verifies end-to-end observed spawn telemetry from `hooks guard` recording into `spawn_log.json` through `sweepreceipt.StampPass` cross-verification, rejecting mismatched stamped effort while accepting matching effort.
 
 ### internal/hooks/harness_parity_test.go
 

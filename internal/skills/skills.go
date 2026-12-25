@@ -1337,10 +1337,20 @@ func discoverSkillsWithConfig(
 				name = dirName
 			}
 			description = strings.TrimSpace(fm["description"])
-			if rawTier := fm["recommended_model_tier"]; config.IsValidModelTier(rawTier) {
+			floorDomain := strings.TrimSpace(fm["domain"])
+			if floorDomain == "" {
+				cand := strings.TrimPrefix(strings.ToLower(name), "stewardkit-tailored-")
+				if IsCanonicalDomain(cand) {
+					floorDomain = cand
+				} else if dirCand := strings.ToLower(strings.TrimSpace(dirName)); IsCanonicalDomain(dirCand) {
+					floorDomain = dirCand
+				}
+			}
+			minTier, minEffort := DomainMinFloor(floorDomain)
+			if rawTier := fm["recommended_model_tier"]; config.IsValidModelTier(rawTier) && config.ModelTierMeetsFloor(rawTier, minTier) {
 				recTier = rawTier
 			}
-			if rawEffort := fm["recommended_effort"]; config.IsValidEffortLevel(rawEffort) {
+			if rawEffort := fm["recommended_effort"]; config.IsValidEffortLevel(rawEffort) && config.EffortMeetsFloor(rawEffort, minEffort) {
 				recEffort = rawEffort
 			}
 		}

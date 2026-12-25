@@ -125,7 +125,7 @@ func (a *App) newSweepStampCommand() *cobra.Command {
 	cmd.Flags().StringVar(&loadedSkillFlag, "loaded-skill", "", "Specialist skill cited during this pass (required non-steward-* under strict delegation or require_specialist_skills = true).")
 	cmd.Flags().StringVar(&modelTierFlag, "model-tier", "", "Model capability tier used for this pass (lightweight, standard, flagship, frontier, fallback; required in strict or standard with tier_map).")
 	cmd.Flags().StringVar(&effortFlag, "effort", "", "Reasoning effort level used for this pass (low, medium, high, xhigh, fallback; required in strict or standard with tier_map).")
-	cmd.Flags().StringVar(&fallbackReasonFlag, "fallback-reason", "", "Reason for using --model-tier fallback (required under strict profile with configured tier_map when min floor > lightweight).")
+	cmd.Flags().StringVar(&fallbackReasonFlag, "fallback-reason", "", "Reason for using --model-tier fallback or --effort fallback (required under strict profile with configured tier_map when min floor > lightweight/low).")
 	cmd.Flags().IntVar(&findingsFlag, "findings", 0, "Number of kept findings recorded by this pass (must be 0 to clear delivery).")
 	cmd.Flags().StringVar(&severityTallyFlag, "severity-tally", "", "C/H/M/L severity tally (e.g. 0/0/0/0; required for security-audit and performance-audit in standard/strict).")
 	cmd.Flags().BoolVar(&preCommitFlag, "pre-commit", false, "Mark this pass as a Round 2+ pre-commit fix-verification stamp.")

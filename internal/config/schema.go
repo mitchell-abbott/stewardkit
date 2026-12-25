@@ -991,6 +991,22 @@ func (s SpecialistsConfig) Clone() SpecialistsConfig {
 	return out
 }
 
+// RedactedCopy returns a deep copy of SpecialistsConfig with defense-in-depth
+// secret redaction applied to all string fields and TierMap entries.
+func (s SpecialistsConfig) RedactedCopy() SpecialistsConfig {
+	return SpecialistsConfig{
+		TailorMissing:           prescreens.RedactSecretsInText(s.TailorMissing),
+		Storage:                 prescreens.RedactSecretsInText(s.Storage),
+		RepoDir:                 prescreens.RedactSecretsInText(s.RepoDir),
+		MinMatchScore:           s.MinMatchScore,
+		TTLDays:                 s.TTLDays,
+		InstalledStaleDays:      s.InstalledStaleDays,
+		ModelRouting:            prescreens.RedactSecretsInText(s.ModelRouting),
+		CoordinatorModelRouting: prescreens.RedactSecretsInText(s.CoordinatorModelRouting),
+		TierMap:                 RedactedTierMap(s.TierMap),
+	}
+}
+
 // Equal reports deep semantic equality between two SpecialistsConfig values.
 func (s SpecialistsConfig) Equal(other SpecialistsConfig) bool {
 	return s.TailorMissing == other.TailorMissing &&
@@ -1498,7 +1514,7 @@ func (c *Config) ToDict() ConfigDict {
 			IgnoreGlobs:     nonNilStrings(c.Tests.IgnoreGlobs),
 			Command:         nonNilStrings(c.Tests.Command),
 		},
-		Specialists: c.Specialists.Clone(),
+		Specialists: c.Specialists.RedactedCopy(),
 		Simplify: SimplifyConfig{
 			AutoSweep:      c.Simplify.AutoSweep,
 			DedupPrescreen: c.Simplify.DedupPrescreen,

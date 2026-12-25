@@ -138,6 +138,39 @@ func EffortMeetsFloor(effort, floor string) bool {
 	return er > 0 && fr > 0 && er >= fr
 }
 
+// ExtractModelEffort deterministically parses canonical trailing parenthesized
+// or delimited effort tokens from a concrete model identifier:
+// "(Low)" / "-low" -> "low", "(Medium)" / "-medium" -> "medium",
+// "(High)" / "-high" -> "high", "(XHigh)" / "-xhigh" -> "xhigh"
+// (case-insensitive exact token match, returning "" otherwise).
+func ExtractModelEffort(model string) string {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	for _, spec := range []struct {
+		token  string
+		effort string
+	}{
+		{"xhigh", EffortXHigh},
+		{"high", EffortHigh},
+		{"medium", EffortMedium},
+		{"low", EffortLow},
+	} {
+		if strings.HasSuffix(lower, "("+spec.token+")") {
+			return spec.effort
+		}
+		if len(lower) > len(spec.token)+1 && strings.HasSuffix(lower, spec.token) {
+			delim := lower[len(lower)-len(spec.token)-1]
+			if delim == '-' || delim == '_' || delim == ' ' || delim == ':' {
+				return spec.effort
+			}
+		}
+	}
+	return ""
+}
+
 // EscalateModelTier computes the deterministic escalated model tier: +1 tier above
 // baseline, with a minimum of flagship and capped at frontier.
 func EscalateModelTier(baseline string) string {
@@ -330,6 +363,34 @@ func (h HarnessTierMap) ResolveModels(domain, tier string) ([]string, string) {
 		return models, "tier"
 	}
 	return nil, ""
+}
+
+// ResolveModelsForEffort resolves the ordered model failover list for a domain,
+// tier, and target effort level using deterministic precedence
+// (Domains[domain] > TierModels(tier)). When effort is a valid canonical effort
+// level and one or more entries encode that effort via ExtractModelEffort,
+// matching entries are stably prioritized to the front of the returned failover
+// list while preserving the relative order of all remaining failover entries.
+func (h HarnessTierMap) ResolveModelsForEffort(domain, tier, effort string) ([]string, string) {
+	models, src := h.ResolveModels(domain, tier)
+	if len(models) <= 1 || !IsValidEffortLevel(effort) {
+		return models, src
+	}
+	var matching, rest []string
+	for _, m := range models {
+		if ExtractModelEffort(m) == effort {
+			matching = append(matching, m)
+		} else {
+			rest = append(rest, m)
+		}
+	}
+	if len(matching) == 0 {
+		return models, src
+	}
+	out := make([]string, 0, len(models))
+	out = append(out, matching...)
+	out = append(out, rest...)
+	return out, src
 }
 
 // Validate normalizes and validates HarnessTierMap in place.

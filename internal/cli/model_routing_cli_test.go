@@ -3,6 +3,7 @@ package cli_test
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -672,4 +673,112 @@ func TestCompactReminderFormatFallbackInlineTierMapSimplifyAndFallbackReasonCLI(
 	if !strings.Contains(string(receiptBytes), `"fallback_reason":"flagship quota exhausted"`) {
 		t.Errorf("expected receipt JSON to persist fallback_reason, got:\n%s", string(receiptBytes))
 	}
+
+	t.Run("config_redacts_tier_map_and_skills_match_escalation_flags", func(t *testing.T) {
+		home := t.TempDir()
+		repo := t.TempDir()
+
+		// Seed a git repo with a changed Go file.
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+		}
+		runGit("init", "-b", "main")
+		runGit("config", "user.email", "test@example.com")
+		runGit("config", "user.name", "Test User")
+		if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte("[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", ".")
+		runGit("commit", "-m", "initial")
+
+		// B8: Put a secret-shaped token in local .stewardkit.local.toml specialists.tier_map and verify both text and JSON `stewardkit config` redact it.
+		secretToken := "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"
+		localTOML := "[stewardkit.specialists.tier_map.claude]\nflagship = [\"" + secretToken + "\"]\n"
+		if err := os.WriteFile(filepath.Join(repo, config.LocalConfigFilename), []byte(localTOML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, cfgText, cfgErr := runCLI(t, nil, "config", repo, "--home", home)
+		if code != 0 {
+			t.Fatalf("config text failed (%d): out=%s err=%s", code, cfgText, cfgErr)
+		}
+		if strings.Contains(cfgText, secretToken) {
+			t.Errorf("B8: stewardkit config text leaked unredacted secret in specialists.tier_map:\n%s", cfgText)
+		}
+		code, cfgJSON, cfgErr := runCLI(t, nil, "config", repo, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("config --json failed (%d): out=%s err=%s", code, cfgJSON, cfgErr)
+		}
+		if strings.Contains(cfgJSON, secretToken) {
+			t.Errorf("B8: stewardkit config --json leaked unredacted secret in specialists.tier_map:\n%s", cfgJSON)
+		}
+
+		// B9: Mutate app.go and run `skills match --from-diff` with escalation flags.
+		if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc Hello() string { return \"hi\" }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cacheDir := t.TempDir()
+		code, matchJSON, matchErr := runCLI(t, nil,
+			"skills", "match", "--from-diff",
+			"--repo", repo,
+			"--home", home,
+			"--cache-dir", cacheDir,
+			"--prev-sha", "abc1234",
+			"--round", "3",
+			"--same-spot-conflict",
+			"--kept-security-findings",
+			"--json",
+		)
+		if code != 0 && code != cli.ExitCodePauseRequired {
+			t.Fatalf("skills match --from-diff failed (%d): out=%s err=%s", code, matchJSON, matchErr)
+		}
+		var payload struct {
+			CoordinatorRecommendation *struct {
+				Phase  string `json:"phase"`
+				Tier   string `json:"tier"`
+				Effort string `json:"effort"`
+				Reason string `json:"reason"`
+			} `json:"coordinator_recommendation"`
+			Domains []struct {
+				Domain string `json:"domain"`
+			} `json:"domains"`
+		}
+		if err := json.Unmarshal([]byte(matchJSON), &payload); err != nil {
+			t.Fatalf("unmarshal skills match json: %v\n%s", err, matchJSON)
+		}
+		if payload.CoordinatorRecommendation == nil || payload.CoordinatorRecommendation.Phase != "escalated" {
+			t.Fatalf("B9: expected escalated coordinator_recommendation, got %+v", payload.CoordinatorRecommendation)
+		}
+		for _, wantSub := range []string{"same-spot conflict", "Round 3+", "security"} {
+			if !strings.Contains(payload.CoordinatorRecommendation.Reason, wantSub) {
+				t.Errorf("B9: coordinator reason %q missing %q", payload.CoordinatorRecommendation.Reason, wantSub)
+			}
+		}
+		hasDebugger := false
+		for _, d := range payload.Domains {
+			if d.Domain == "debugger" {
+				hasDebugger = true
+				break
+			}
+		}
+		if !hasDebugger {
+			t.Errorf("B9: expected debugger domain auto-routed with --prev-sha/--round 3, got %+v", payload.Domains)
+		}
+
+		// Escalation flags without --from-diff or with negative --round must fail closed.
+		code, _, _ = runCLI(t, nil, "skills", "match", "backend", "--repo", repo, "--home", home, "--round", "2", "--json")
+		if code == 0 {
+			t.Errorf("B9: expected --round without --from-diff to fail closed")
+		}
+		code, _, _ = runCLI(t, nil, "skills", "match", "--from-diff", "--repo", repo, "--home", home, "--round", "-1", "--json")
+		if code == 0 {
+			t.Errorf("B9: expected --round -1 to fail closed")
+		}
+	})
 }

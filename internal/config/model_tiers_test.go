@@ -1015,4 +1015,120 @@ func TestHygieneAllowAgentAllowOncePolicyAndPrecedence(t *testing.T) {
 	if resGlobLocal.Config.Hygiene.AllowAgentAllowOnce || resGlobLocal.Sources["hygiene.allow_agent_allow_once"] != "local" {
 		t.Errorf("Global Mode + local config: got (%v, src=%q), want (false, local)", resGlobLocal.Config.Hygiene.AllowAgentAllowOnce, resGlobLocal.Sources["hygiene.allow_agent_allow_once"])
 	}
+
+	t.Run("extract_model_effort_and_resolve_models_for_effort", func(t *testing.T) {
+		cases := []struct {
+			model string
+			want  string
+		}{
+			{"Gemini Helium (Low)", config.EffortLow},
+			{"Gemini Helium (Medium)", config.EffortMedium},
+			{"Gemini Neon (High)", config.EffortHigh},
+			{"Gemini Neon (XHigh)", config.EffortXHigh},
+			{"gemini neon (xhigh)", config.EffortXHigh},
+			{"gpt-5.4-high", config.EffortHigh},
+			{"gpt-5.4-xhigh", config.EffortXHigh},
+			{"claude-sonnet_medium", config.EffortMedium},
+			{"model:low", config.EffortLow},
+			{"model high", config.EffortHigh},
+			{"Claude Opus", ""},
+			{"high", ""},
+			{"", ""},
+			{"Gemini Neon (Ultra)", ""},
+		}
+		for _, tc := range cases {
+			if got := config.ExtractModelEffort(tc.model); got != tc.want {
+				t.Errorf("ExtractModelEffort(%q) = %q, want %q", tc.model, got, tc.want)
+			}
+		}
+
+		hm := config.HarnessTierMap{
+			Standard: []string{"Gemini Helium (Medium)", "Gemini Helium (High)", "Claude Sonnet"},
+			Domains: map[string][]string{
+				"security-audit": {"Gemini Neon (High)", "Gemini Neon (XHigh)"},
+			},
+		}
+
+		gotHigh, src := hm.ResolveModelsForEffort("backend", config.ModelTierStandard, config.EffortHigh)
+		if src != "tier" || !slices.Equal(gotHigh, []string{"Gemini Helium (High)", "Gemini Helium (Medium)", "Claude Sonnet"}) {
+			t.Errorf("ResolveModelsForEffort(backend, standard, high) = (%v, %q)", gotHigh, src)
+		}
+		gotMed, src := hm.ResolveModelsForEffort("backend", config.ModelTierStandard, config.EffortMedium)
+		if src != "tier" || !slices.Equal(gotMed, []string{"Gemini Helium (Medium)", "Gemini Helium (High)", "Claude Sonnet"}) {
+			t.Errorf("ResolveModelsForEffort(backend, standard, medium) = (%v, %q)", gotMed, src)
+		}
+		gotNone, src := hm.ResolveModelsForEffort("backend", config.ModelTierStandard, config.EffortXHigh)
+		if src != "tier" || !slices.Equal(gotNone, []string{"Gemini Helium (Medium)", "Gemini Helium (High)", "Claude Sonnet"}) {
+			t.Errorf("ResolveModelsForEffort(backend, standard, xhigh) = (%v, %q)", gotNone, src)
+		}
+		gotDom, src := hm.ResolveModelsForEffort("security-audit", config.ModelTierFlagship, config.EffortXHigh)
+		if src != "domain" || !slices.Equal(gotDom, []string{"Gemini Neon (XHigh)", "Gemini Neon (High)"}) {
+			t.Errorf("ResolveModelsForEffort(security-audit, flagship, xhigh) = (%v, %q)", gotDom, src)
+		}
+	})
+
+	t.Run("config_to_dict_redacts_tier_map_and_warns_on_masked_user_config", func(t *testing.T) {
+		// B8: Config.ToDict() redacts secret-like strings in specialists.tier_map without mutating receiver.
+		cfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		secretModel := "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"
+		cfg.Specialists.TierMap = map[string]config.HarnessTierMap{
+			"claude": {
+				Flagship: []string{secretModel},
+			},
+		}
+		dict := cfg.ToDict()
+		if got := dict.Specialists.TierMap["claude"].Flagship[0]; strings.Contains(got, secretModel) {
+			t.Errorf("Config.ToDict() leaked unredacted secret in specialists.tier_map: %q", got)
+		}
+		if cfg.Specialists.TierMap["claude"].Flagship[0] != secretModel {
+			t.Errorf("Config.ToDict() must not mutate receiver TierMap")
+		}
+
+		// C3: XDG_CONFIG_HOME pointing to a temp dir outside HomeDir with no config.toml emits user_config_masked warning.
+		home := t.TempDir()
+		maskedXDG := filepath.Join(t.TempDir(), "masked-xdg")
+		if err := os.MkdirAll(maskedXDG, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte("[stewardkit]\nschema_version = 1\nprofile = \"strict\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resProj, err := config.ResolveWithSources(ctx, repo, config.LoadOptions{
+			HomeDir:  home,
+			Env:      map[string]string{"HOME": home, "XDG_CONFIG_HOME": maskedXDG},
+			Platform: "linux",
+		})
+		if err != nil {
+			t.Fatalf("ResolveWithSources(masked): %v", err)
+		}
+		foundMasked := false
+		for _, w := range resProj.Config.ConfigWarnings {
+			if strings.Contains(w, "user_config_masked:") {
+				foundMasked = true
+				break
+			}
+		}
+		if !foundMasked {
+			t.Errorf("expected user_config_masked warning in Project Mode, got warnings=%v", resProj.Config.ConfigWarnings)
+		}
+
+		// Hermetic setup where XDG_CONFIG_HOME is inside HomeDir must NOT warn.
+		resClean, err := config.ResolveWithSources(ctx, repo, config.LoadOptions{
+			HomeDir:  home,
+			Env:      map[string]string{"HOME": home, "XDG_CONFIG_HOME": filepath.Join(home, ".config")},
+			Platform: "linux",
+		})
+		if err != nil {
+			t.Fatalf("ResolveWithSources(clean): %v", err)
+		}
+		for _, w := range resClean.Config.ConfigWarnings {
+			if strings.Contains(w, "user_config_masked:") {
+				t.Errorf("unexpected user_config_masked warning when XDG_CONFIG_HOME is inside HomeDir: %q", w)
+			}
+		}
+	})
 }

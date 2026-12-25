@@ -304,6 +304,21 @@ func ResolveDomainTierMapModels(
 	tierMap map[string]config.HarnessTierMap,
 	filterHarnesses []string,
 ) map[string][]string {
+	return ResolveDomainTierMapModelsForEffort(domain, tier, "", tierMap, filterHarnesses)
+}
+
+// ResolveDomainTierMapModelsForEffort resolves configured per-harness model
+// failover lists for (domain, tier, effort) across all configured harnesses
+// (optionally filtered by filterHarnesses), prioritizing entries matching
+// effort via HarnessTierMap.ResolveModelsForEffort while preserving remaining
+// failover order.
+func ResolveDomainTierMapModelsForEffort(
+	domain string,
+	tier string,
+	effort string,
+	tierMap map[string]config.HarnessTierMap,
+	filterHarnesses []string,
+) map[string][]string {
 	filtered := FilterTierMapForHarnesses(tierMap, filterHarnesses)
 	if len(filtered) == 0 {
 		return nil
@@ -314,7 +329,7 @@ func ResolveDomainTierMapModels(
 		if !ok {
 			continue
 		}
-		if models, _ := hm.ResolveModels(domain, tier); len(models) > 0 {
+		if models, _ := hm.ResolveModelsForEffort(domain, tier, effort); len(models) > 0 {
 			out[h] = models
 		}
 	}
@@ -364,7 +379,7 @@ func enrichDomainMatchMetadata(
 	dm.RecommendedModelTier = tier
 	dm.RecommendedEffort = effort
 	dm.RecommendationSource = src
-	dm.TierMapModels = ResolveDomainTierMapModels(dm.Domain, tier, tierMap, filterHarnesses)
+	dm.TierMapModels = ResolveDomainTierMapModelsForEffort(dm.Domain, tier, effort, tierMap, filterHarnesses)
 }
 
 // ComputeCoordinatorRecommendation deterministically computes the coordinator's
@@ -435,7 +450,7 @@ func ComputeCoordinatorRecommendation(
 		Phase:         phase,
 		Reason:        reason,
 		Binding:       bindingJSON,
-		TierMapModels: ResolveDomainTierMapModels("coordinator", tier, tierMap, filterHarnesses),
+		TierMapModels: ResolveDomainTierMapModelsForEffort("coordinator", tier, effort, tierMap, filterHarnesses),
 	}
 }
 
@@ -938,6 +953,7 @@ type BlueprintStatusEntry struct {
 	Mission              string     `json:"mission"`
 	RecommendedModelTier string     `json:"recommended_model_tier"`
 	RecommendedEffort    string     `json:"recommended_effort"`
+	RecommendationSource string     `json:"recommendation_source,omitempty"`
 	MinModelTier         string     `json:"min_model_tier"`
 	MinEffort            string     `json:"min_effort"`
 	Status               string     `json:"status"` // "repo" | "installed" | "cache" | "invalid" | "blueprint_only"
@@ -956,6 +972,7 @@ func (e BlueprintStatusEntry) RedactedCopy() BlueprintStatusEntry {
 		Mission:              prescreens.RedactSecretsInText(e.Mission),
 		RecommendedModelTier: prescreens.RedactSecretsInText(e.RecommendedModelTier),
 		RecommendedEffort:    prescreens.RedactSecretsInText(e.RecommendedEffort),
+		RecommendationSource: prescreens.RedactSecretsInText(e.RecommendationSource),
 		MinModelTier:         prescreens.RedactSecretsInText(e.MinModelTier),
 		MinEffort:            prescreens.RedactSecretsInText(e.MinEffort),
 		Status:               prescreens.RedactSecretsInText(e.Status),
@@ -1121,9 +1138,22 @@ func ListBlueprints(ctx context.Context, opts ListBlueprintsOptions) (Blueprints
 		if kindFilter != "" && string(bp.Kind) != kindFilter {
 			continue
 		}
-		status, boundPath, statusReason, sErr := session.inspectBlueprintStatus(dom)
+		info, sErr := session.inspectBlueprintStatus(dom)
 		if sErr != nil {
 			return BlueprintsListResult{}, sErr
+		}
+		recTier := bp.RecommendedModelTier
+		recEffort := bp.RecommendedEffort
+		recSrc := "blueprint"
+		if info.status == "repo" || info.status == "installed" || info.status == "cache" {
+			if config.ModelTierMeetsFloor(info.boundTier, bp.MinModelTier) {
+				recTier = info.boundTier
+				recSrc = "skill"
+			}
+			if config.EffortMeetsFloor(info.boundEffort, bp.MinEffort) {
+				recEffort = info.boundEffort
+				recSrc = "skill"
+			}
 		}
 		entries = append(entries, BlueprintStatusEntry{
 			Domain:               bp.Domain,
@@ -1132,13 +1162,14 @@ func ListBlueprints(ctx context.Context, opts ListBlueprintsOptions) (Blueprints
 			Role:                 bp.Role,
 			WriteAuthority:       bp.WriteAuthority,
 			Mission:              bp.Mission,
-			RecommendedModelTier: bp.RecommendedModelTier,
-			RecommendedEffort:    bp.RecommendedEffort,
+			RecommendedModelTier: recTier,
+			RecommendedEffort:    recEffort,
+			RecommendationSource: recSrc,
 			MinModelTier:         bp.MinModelTier,
 			MinEffort:            bp.MinEffort,
-			Status:               status,
-			BoundPath:            boundPath,
-			StatusReason:         statusReason,
+			Status:               info.status,
+			BoundPath:            info.boundPath,
+			StatusReason:         info.reason,
 		})
 	}
 
@@ -1156,7 +1187,15 @@ func ListBlueprints(ctx context.Context, opts ListBlueprintsOptions) (Blueprints
 	}, nil
 }
 
-func (s *domainRoutingSession) inspectBlueprintStatus(domain string) (status, boundPath, reason string, err error) {
+type blueprintStatusInfo struct {
+	status      string
+	boundPath   string
+	reason      string
+	boundTier   string
+	boundEffort string
+}
+
+func (s *domainRoutingSession) inspectBlueprintStatus(domain string) (blueprintStatusInfo, error) {
 	staleReason := ""
 	stalePath := ""
 
@@ -1164,19 +1203,24 @@ func (s *domainRoutingSession) inspectBlueprintStatus(domain string) (status, bo
 	if s.checkRepoTier {
 		rec, exists, verr := s.lookupStoreDomain(s.repoStoreOpts, string(TailoredStorageRepo), domain)
 		if verr != nil {
-			return "", "", "", verr
+			return blueprintStatusInfo{}, verr
 		}
 		if exists && rec != nil {
 			if !rec.Valid {
-				return "invalid", rec.Path, "invalid_repo_skill", nil
+				return blueprintStatusInfo{status: "invalid", boundPath: rec.Path, reason: "invalid_repo_skill"}, nil
 			}
 			if rec.Freshness == FreshnessFresh {
-				return "repo", rec.Path, "", nil
+				return blueprintStatusInfo{
+					status:      "repo",
+					boundPath:   rec.Path,
+					boundTier:   rec.Meta.RecommendedModelTier,
+					boundEffort: rec.Meta.RecommendedEffort,
+				}, nil
 			}
 			staleReason = string(rec.Freshness)
 			stalePath = rec.Path
 			if s.policy.effectiveStorage == string(TailoredStorageRepo) {
-				return "blueprint_only", stalePath, staleReason, nil
+				return blueprintStatusInfo{status: "blueprint_only", boundPath: stalePath, reason: staleReason}, nil
 			}
 		}
 	}
@@ -1184,24 +1228,34 @@ func (s *domainRoutingSession) inspectBlueprintStatus(domain string) (status, bo
 	// Tier 2: Strong installed global specialist.
 	ranked, qErr := s.lookupQuery(DomainQuery(domain))
 	if qErr != nil {
-		return "", "", "", qErr
+		return blueprintStatusInfo{}, qErr
 	}
 	if len(ranked) > 0 && (s.policy.tailorMissing == "off" || ranked[0].Score >= s.policy.minMatchScore) {
-		return "installed", ranked[0].Skill.Path, "", nil
+		return blueprintStatusInfo{
+			status:      "installed",
+			boundPath:   ranked[0].Skill.Path,
+			boundTier:   ranked[0].Skill.RecommendedModelTier,
+			boundEffort: ranked[0].Skill.RecommendedEffort,
+		}, nil
 	}
 
 	// Tier 3: External per-repo cache specialist.
 	if s.checkCacheTier {
 		rec, exists, cerr := s.lookupStoreDomain(s.cacheStoreOpts, string(TailoredStorageCache), domain)
 		if cerr != nil {
-			return "", "", "", cerr
+			return blueprintStatusInfo{}, cerr
 		}
 		if exists && rec != nil {
 			if !rec.Valid {
-				return "invalid", rec.Path, "invalid_cache", nil
+				return blueprintStatusInfo{status: "invalid", boundPath: rec.Path, reason: "invalid_cache"}, nil
 			}
 			if rec.Freshness == FreshnessFresh {
-				return "cache", rec.Path, "", nil
+				return blueprintStatusInfo{
+					status:      "cache",
+					boundPath:   rec.Path,
+					boundTier:   rec.Meta.RecommendedModelTier,
+					boundEffort: rec.Meta.RecommendedEffort,
+				}, nil
 			}
 			if staleReason == "" {
 				staleReason = string(rec.Freshness)
@@ -1210,7 +1264,7 @@ func (s *domainRoutingSession) inspectBlueprintStatus(domain string) (status, bo
 		}
 	}
 
-	return "blueprint_only", stalePath, staleReason, nil
+	return blueprintStatusInfo{status: "blueprint_only", boundPath: stalePath, reason: staleReason}, nil
 }
 
 // PresetOrDomainsMatchOptions configures MatchSkillsForPresetOrDomains.

@@ -1374,6 +1374,8 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			{"sweepreceipt.AllowOnceToken", sweepreceipt.AllowOnceToken{}},
 			{"sweepreceipt.AllowOnceOptions", sweepreceipt.AllowOnceOptions{}},
 			{"sweepreceipt.AllowOnceResult", sweepreceipt.AllowOnceResult{}},
+			{"sweepreceipt.ObservedSpawnEntry", sweepreceipt.ObservedSpawnEntry{}},
+			{"sweepreceipt.CoordinatorAckPending", sweepreceipt.CoordinatorAckPending{}},
 			// testparity
 			{"testparity.TestParityReport", testparity.TestParityReport{}},
 			{"testparity.ScaffoldWriteResult", testparity.ScaffoldWriteResult{}},

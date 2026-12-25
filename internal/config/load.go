@@ -583,6 +583,11 @@ func parseHarnessesRaw(raw any) ([]string, error) {
 }
 
 func inspectUserConfigPath(ucFile string) (bool, string, error) {
+	exists, resolvedFile, _, err := inspectUserConfigPathWithDiagnostic(ucFile)
+	return exists, resolvedFile, err
+}
+
+func inspectUserConfigPathWithDiagnostic(ucFile string) (bool, string, string, error) {
 	rawParent := fsutil.RawParentDir(ucFile)
 	resolvedParent, resolveErr := fsutil.ResolveDirStrictCycles(rawParent)
 	if resolveErr != nil {
@@ -593,18 +598,23 @@ func inspectUserConfigPath(ucFile string) (bool, string, error) {
 		if errors.Is(resolveErr, os.ErrPermission) && !errors.Is(resolveErr, fsutil.ErrSymlinkLoop) {
 			if _, lerr := os.Lstat(ucFile); errors.Is(lerr, os.ErrNotExist) {
 				if _, perr := os.Lstat(rawParent); errors.Is(perr, os.ErrNotExist) {
-					return false, "", nil
+					warn := fmt.Sprintf(
+						"user_config_inaccessible: unable to inspect %s (%v); personal settings such as specialists.tier_map may be hidden by sandbox permissions",
+						prescreens.RedactSecretsInText(ucFile),
+						resolveErr,
+					)
+					return false, "", warn, nil
 				}
 			}
 		}
-		return false, "", wrapConfigError(resolveErr, "unable to inspect user config parent directory %s: %v", rawParent, resolveErr)
+		return false, "", "", wrapConfigError(resolveErr, "unable to inspect user config parent directory %s: %v", rawParent, resolveErr)
 	}
 
 	resolvedFile := filepath.Join(resolvedParent, filepath.Base(ucFile))
 	if _, err := os.Lstat(resolvedFile); err == nil {
-		return true, resolvedFile, nil
+		return true, resolvedFile, "", nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, "", wrapConfigError(err, "unable to inspect user config path %s: %v", ucFile, err)
+		return false, "", "", wrapConfigError(err, "unable to inspect user config path %s: %v", ucFile, err)
 	}
 
 	immediateParent := resolvedParent
@@ -615,7 +625,7 @@ func inspectUserConfigPath(ucFile string) (bool, string, error) {
 			if errors.Is(lerr, os.ErrNotExist) {
 				parent := filepath.Dir(cur)
 				if parent == cur {
-					return false, "", nil
+					return false, "", "", nil
 				}
 				cur = parent
 				continue
@@ -623,9 +633,15 @@ func inspectUserConfigPath(ucFile string) (bool, string, error) {
 			// Sandboxed macOS environments (Seatbelt) can return EPERM when walking
 			// above an absent stewardkit/ dir onto a protected ancestor like ~/.config.
 			if cur != immediateParent && errors.Is(lerr, os.ErrPermission) {
-				return false, "", nil
+				warn := fmt.Sprintf(
+					"user_config_inaccessible: unable to inspect ancestor %s for %s (%v); personal settings such as specialists.tier_map may be hidden by sandbox permissions",
+					prescreens.RedactSecretsInText(cur),
+					prescreens.RedactSecretsInText(ucFile),
+					lerr,
+				)
+				return false, "", warn, nil
 			}
-			return false, "", wrapConfigError(lerr, "unable to inspect user config parent directory %s: %v", cur, lerr)
+			return false, "", "", wrapConfigError(lerr, "unable to inspect user config parent directory %s: %v", cur, lerr)
 		}
 
 		sinfo, serr := os.Stat(cur)
@@ -634,52 +650,124 @@ func inspectUserConfigPath(ucFile string) (bool, string, error) {
 			if linfo.Mode()&os.ModeSymlink != 0 {
 				kind = "broken symlink"
 			}
-			return false, "", wrapConfigError(serr, "user config parent directory %s is a %s: %v", cur, kind, serr)
+			return false, "", "", wrapConfigError(serr, "user config parent directory %s is a %s: %v", cur, kind, serr)
 		}
 		if !sinfo.IsDir() {
-			return false, "", newConfigError("user config parent directory %s is not a directory", cur)
+			return false, "", "", newConfigError("user config parent directory %s is not a directory", cur)
 		}
-		return false, "", nil
+		return false, "", "", nil
 	}
+}
+
+func isTempDirPath(p string) bool {
+	cleaned := filepath.Clean(strings.TrimSpace(p))
+	if cleaned == "" {
+		return false
+	}
+	candidates := []string{filepath.Clean(os.TempDir()), "/tmp", "/private/tmp"}
+	pathsToCheck := []string{cleaned}
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && resolved != "" {
+		pathsToCheck = append(pathsToCheck, filepath.Clean(resolved))
+	}
+	for _, cand := range candidates {
+		if cand == "" || cand == "." || cand == string(os.PathSeparator) {
+			continue
+		}
+		candClean := filepath.Clean(cand)
+		candPaths := []string{candClean}
+		if resolved, err := filepath.EvalSymlinks(candClean); err == nil && resolved != "" {
+			candPaths = append(candPaths, filepath.Clean(resolved))
+		}
+		for _, cp := range candPaths {
+			for _, tp := range pathsToCheck {
+				if tp == cp || strings.HasPrefix(tp, cp+string(os.PathSeparator)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func detectMaskedUserConfigWarning(opts ResolveOptions) string {
+	plat, homePath, _, _, err := resolveHomeEnv(opts)
+	if err != nil || isWindowsPlatform(plat) || strings.TrimSpace(homePath) == "" {
+		return ""
+	}
+	base, fromEnv, err := resolvePlatformBaseDir(
+		opts,
+		"APPDATA", []string{"AppData", "Roaming"},
+		"XDG_CONFIG_HOME", []string{".config"},
+	)
+	if err != nil || !fromEnv || strings.TrimSpace(base) == "" {
+		return ""
+	}
+	if !isTempDirPath(base) {
+		return ""
+	}
+	if isContainedInHome(base, homePath) {
+		return ""
+	}
+	return fmt.Sprintf(
+		"user_config_masked: XDG_CONFIG_HOME (%s) points to a temporary directory containing no stewardkit/%s while home directory (%s) is set; personal settings such as specialists.tier_map may be hidden",
+		prescreens.RedactSecretsInText(base),
+		UserConfigFilename,
+		prescreens.RedactSecretsInText(homePath),
+	)
+}
+
+func loadUserConfigWithDiagnostics(opts ResolveOptions) (*UserConfig, []string, error) {
+	ucFile, err := UserConfigPath(opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	exists, resolvedFile, diagWarn, err := inspectUserConfigPathWithDiagnostic(ucFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !exists {
+		if diagWarn != "" {
+			return nil, []string{diagWarn}, nil
+		}
+		if maskedWarn := detectMaskedUserConfigWarning(opts); maskedWarn != "" {
+			return nil, []string{maskedWarn}, nil
+		}
+		return nil, nil, nil
+	}
+
+	if _, err := fsutil.ResolvePathStrictCycles(resolvedFile); err != nil {
+		return nil, nil, wrapConfigError(err, "unable to resolve user config %s: %v", ucFile, err)
+	}
+	resolved, err := filepath.EvalSymlinks(resolvedFile)
+	if err != nil {
+		return nil, nil, wrapConfigError(err, "unable to resolve user config %s: %v", ucFile, err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return nil, nil, wrapConfigError(err, "unable to resolve user config %s: %v", ucFile, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, newConfigError("user config path must be a regular file: %s", ucFile)
+	}
+
+	rawText, err := fsutil.ReadRegularUTF8Bounded(resolved, MaxConfigBytes)
+	if err != nil {
+		return nil, nil, wrapConfigError(err, "unable to read %s: %v", ucFile, err)
+	}
+
+	uc, err := parseUserConfigTOML(rawText, ucFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	return uc, nil, nil
 }
 
 // LoadUserConfig loads and validates user-level config.toml if present, returning (nil, nil) when absent.
 // Symlinks are allowed for dotfiles users, while broken/cyclic symlinks, directories,
 // invalid TOML, and unknown/repo-only keys fail closed with ConfigError.
 func LoadUserConfig(opts ResolveOptions) (*UserConfig, error) {
-	ucFile, err := UserConfigPath(opts)
-	if err != nil {
-		return nil, err
-	}
-	exists, resolvedFile, err := inspectUserConfigPath(ucFile)
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		return nil, nil
-	}
-
-	if _, err := fsutil.ResolvePathStrictCycles(resolvedFile); err != nil {
-		return nil, wrapConfigError(err, "unable to resolve user config %s: %v", ucFile, err)
-	}
-	resolved, err := filepath.EvalSymlinks(resolvedFile)
-	if err != nil {
-		return nil, wrapConfigError(err, "unable to resolve user config %s: %v", ucFile, err)
-	}
-	info, err := os.Stat(resolved)
-	if err != nil {
-		return nil, wrapConfigError(err, "unable to resolve user config %s: %v", ucFile, err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, newConfigError("user config path must be a regular file: %s", ucFile)
-	}
-
-	rawText, err := fsutil.ReadRegularUTF8Bounded(resolved, MaxConfigBytes)
-	if err != nil {
-		return nil, wrapConfigError(err, "unable to read %s: %v", ucFile, err)
-	}
-
-	return parseUserConfigTOML(rawText, ucFile)
+	uc, _, err := loadUserConfigWithDiagnostics(opts)
+	return uc, err
 }
 
 func parseUserConfigTOML(rawText, ucFile string) (*UserConfig, error) {
@@ -1254,9 +1342,10 @@ func ValidateLocalConfig(pathOrRepo string) ([]string, error) {
 
 func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) (*ResolvedConfig, error) {
 	var userData *UserConfig
+	var userDiagWarnings []string
 	var err error
 	if !opts.DisableUser {
-		userData, err = LoadUserConfig(opts.resolveOpts())
+		userData, userDiagWarnings, err = loadUserConfigWithDiagnostics(opts.resolveOpts())
 		if err != nil {
 			return nil, err
 		}
@@ -1271,7 +1360,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	uSimp := map[string]any{}
 	uProjRaw := map[string]any{}
 	uProj := DefaultProjectlessConfig()
-	warnings := []string{}
+	warnings := slices.Clone(userDiagWarnings)
 	ucPathStr := ""
 	schemaVersion := CurrentSchemaVersion
 
@@ -1285,7 +1374,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		uSimp = userData.Simplify
 		uProjRaw = userData.ProjectlessRaw
 		uProj = userData.Projectless
-		warnings = slices.Clone(userData.Warnings)
+		warnings = append(warnings, userData.Warnings...)
 		ucPathStr = userData.Path
 		schemaVersion = userData.SchemaVersion
 	}
@@ -1688,8 +1777,9 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	}
 	// Layer 2 (Project Mode): optional user-level fallbacks for ONLY the 12 personal/machine keys.
 	var userData *UserConfig
+	var userDiagWarnings []string
 	if !opts.DisableUser {
-		userData, err = LoadUserConfig(opts.resolveOpts())
+		userData, userDiagWarnings, err = loadUserConfigWithDiagnostics(opts.resolveOpts())
 		if err != nil {
 			return nil, err
 		}
@@ -1698,6 +1788,9 @@ func ResolveWithSources(ctx context.Context, pathOrRepo string, opts LoadOptions
 	sharedCfg, sources, err := parseProjectConfigTOML(rawText, cfgFile, userData)
 	if err != nil {
 		return nil, err
+	}
+	if len(userDiagWarnings) > 0 {
+		sharedCfg.ConfigWarnings = append(sharedCfg.ConfigWarnings, userDiagWarnings...)
 	}
 
 	if opts.DisableLocal {

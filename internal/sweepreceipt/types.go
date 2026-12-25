@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -35,6 +36,16 @@ const (
 
 	// emptySHA256Hex is the canonical SHA-256 hex digest of an empty byte slice.
 	emptySHA256Hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+	// spawnLogFileName is the external, zero-footprint observed spawn telemetry log
+	// stored inside the sweeps state directory (`<= maxObservedSpawns` entries).
+	spawnLogFileName  = "spawn_log.json"
+	maxObservedSpawns = 64
+
+	// coordinatorAckFileName is the external, zero-footprint pause-and-verify latch
+	// written by `hooks compact-reminder` and cleared on `Stop` or after TTL expiry.
+	coordinatorAckFileName   = "coordinator_ack_pending.json"
+	DefaultCoordinatorAckTTL = 2 * time.Minute
 )
 
 var (
@@ -432,4 +443,105 @@ func ComputeRequiredReviewPasses(zeroChangeExit, securityReq, perfReq, simplifyR
 		passes = append(passes, PassTriage)
 	}
 	return passes
+}
+
+// ObservedSpawnEntry records a single permitted subagent or swarm worker spawn
+// observed by `stewardkit hooks guard`, persisted in external `spawn_log.json`
+// for cross-verification inside StampPass and VerifyReceipt.
+type ObservedSpawnEntry struct {
+	Timestamp      string `json:"timestamp"`
+	TreeHash       string `json:"tree_hash,omitempty"`
+	Domain         string `json:"domain"`
+	LoadedSkill    string `json:"loaded_skill,omitempty"`
+	Model          string `json:"model,omitempty"`
+	ResolvedTier   string `json:"resolved_tier,omitempty"`
+	ResolvedEffort string `json:"resolved_effort,omitempty"`
+}
+
+// RedactedCopy returns a non-mutating copy of ObservedSpawnEntry with
+// defense-in-depth secret redaction applied to every string field.
+func (e *ObservedSpawnEntry) RedactedCopy() ObservedSpawnEntry {
+	if e == nil {
+		return ObservedSpawnEntry{}
+	}
+	return ObservedSpawnEntry{
+		Timestamp:      prescreens.RedactSecretsInText(e.Timestamp),
+		TreeHash:       prescreens.RedactSecretsInText(e.TreeHash),
+		Domain:         prescreens.RedactSecretsInText(e.Domain),
+		LoadedSkill:    prescreens.RedactSecretsInText(e.LoadedSkill),
+		Model:          prescreens.RedactSecretsInText(e.Model),
+		ResolvedTier:   prescreens.RedactSecretsInText(e.ResolvedTier),
+		ResolvedEffort: prescreens.RedactSecretsInText(e.ResolvedEffort),
+	}
+}
+
+// MarshalJSON serializes ObservedSpawnEntry using SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (e ObservedSpawnEntry) MarshalJSON() ([]byte, error) {
+	type observedSpawnEntryAlias ObservedSpawnEntry
+	return prescreens.MarshalJSONNoEscape(observedSpawnEntryAlias(e.RedactedCopy()))
+}
+
+type observedSpawnLog struct {
+	SchemaVersion int                  `json:"schema_version"`
+	Entries       []ObservedSpawnEntry `json:"entries"`
+}
+
+func (l *observedSpawnLog) RedactedCopy() observedSpawnLog {
+	if l == nil {
+		return observedSpawnLog{
+			SchemaVersion: CurrentSchemaVersion,
+			Entries:       []ObservedSpawnEntry{},
+		}
+	}
+	entries := make([]ObservedSpawnEntry, len(l.Entries))
+	for i := range l.Entries {
+		entries[i] = l.Entries[i].RedactedCopy()
+	}
+	return observedSpawnLog{
+		SchemaVersion: l.SchemaVersion,
+		Entries:       entries,
+	}
+}
+
+func (l observedSpawnLog) MarshalJSON() ([]byte, error) {
+	type observedSpawnLogAlias observedSpawnLog
+	return prescreens.MarshalJSONNoEscape(observedSpawnLogAlias(l.RedactedCopy()))
+}
+
+// CoordinatorAckPending is the persisted external pause-and-verify latch stored
+// at `<storeDir>/coordinator_ack_pending.json` while awaiting user verification
+// after Turn 0, compaction, or coordinator phase escalation.
+type CoordinatorAckPending struct {
+	SchemaVersion int    `json:"schema_version"`
+	Event         string `json:"event"`
+	Phase         string `json:"phase"`
+	Tier          string `json:"tier"`
+	Effort        string `json:"effort"`
+	Reason        string `json:"reason"`
+	CreatedAt     string `json:"created_at"`
+}
+
+// RedactedCopy returns a non-mutating copy of CoordinatorAckPending with
+// defense-in-depth secret redaction applied to every string field.
+func (p *CoordinatorAckPending) RedactedCopy() CoordinatorAckPending {
+	if p == nil {
+		return CoordinatorAckPending{}
+	}
+	return CoordinatorAckPending{
+		SchemaVersion: p.SchemaVersion,
+		Event:         prescreens.RedactSecretsInText(p.Event),
+		Phase:         prescreens.RedactSecretsInText(p.Phase),
+		Tier:          prescreens.RedactSecretsInText(p.Tier),
+		Effort:        prescreens.RedactSecretsInText(p.Effort),
+		Reason:        prescreens.RedactSecretsInText(p.Reason),
+		CreatedAt:     prescreens.RedactSecretsInText(p.CreatedAt),
+	}
+}
+
+// MarshalJSON serializes CoordinatorAckPending using SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (p CoordinatorAckPending) MarshalJSON() ([]byte, error) {
+	type coordinatorAckPendingAlias CoordinatorAckPending
+	return prescreens.MarshalJSONNoEscape(coordinatorAckPendingAlias(p.RedactedCopy()))
 }

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
@@ -939,4 +940,198 @@ flagship = "opus"
 	if !strings.Contains(resTM.ReminderMarkdown, "**Whole-class sibling sweep:**") || !strings.Contains(resTM.ReminderMarkdown, "--siblings-checked <N>") {
 		t.Errorf("expected Whole-class sibling sweep hard ban in compact reminder:\n%s", resTM.ReminderMarkdown)
 	}
+
+	// C3: user_config_masked and user_config_inaccessible warnings surface prominently.
+	t.Run("user_config_warnings", func(t *testing.T) {
+		// 1. XDG_CONFIG_HOME pointing to a temp dir outside HOME without stewardkit/config.toml
+		//    surfaces a prominent user_config_masked warning in ReminderMarkdown and AdditionalContext.
+		mRepo, mHome, _ := initTestGitRepo(t, minimalProjectTOML)
+		maskedXDG := t.TempDir()
+		resMasked, err := BuildCompactReminder(ctx, mRepo, CompactReminderOptions{
+			Event:    GuardEventSessionStart,
+			HomeDir:  mHome,
+			Env:      map[string]string{"HOME": mHome, "XDG_CONFIG_HOME": maskedXDG},
+			Platform: "linux",
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(masked): %v", err)
+		}
+		if !strings.Contains(resMasked.ReminderMarkdown, "**WARNING (User Config):**") ||
+			!strings.Contains(resMasked.ReminderMarkdown, "user_config_masked") {
+			t.Errorf("expected user_config_masked warning in ReminderMarkdown:\n%s", resMasked.ReminderMarkdown)
+		}
+		if !strings.Contains(resMasked.AdditionalContext, "user_config_masked") {
+			t.Errorf("expected user_config_masked warning in AdditionalContext:\n%s", resMasked.AdditionalContext)
+		}
+		if strings.Contains(resMasked.ReminderMarkdown, "Optional Tier Map Hint") {
+			t.Errorf("expected Optional Tier Map Hint suppressed when user config is masked:\n%s", resMasked.ReminderMarkdown)
+		}
+
+		// 1b. Canonicalized macOS /private/tmp/... XDG_CONFIG_HOME also triggers user_config_masked.
+		resPrivTmp, err := BuildCompactReminder(ctx, mRepo, CompactReminderOptions{
+			Event:    GuardEventSessionStart,
+			HomeDir:  mHome,
+			Env:      map[string]string{"HOME": mHome, "XDG_CONFIG_HOME": "/private/tmp/stewardkit-nonexistent-xdg"},
+			Platform: "darwin",
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(private/tmp): %v", err)
+		}
+		if !strings.Contains(resPrivTmp.ReminderMarkdown, "user_config_masked") {
+			t.Errorf("expected user_config_masked for /private/tmp XDG_CONFIG_HOME:\n%s", resPrivTmp.ReminderMarkdown)
+		}
+
+		// 2. Explicit user_config_inaccessible warning on cfg.ConfigWarnings is surfaced prominently.
+		cfg, err := config.Load(ctx, mRepo, config.LoadOptions{HomeDir: mHome, Env: map[string]string{"HOME": mHome}})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		cfg.ConfigWarnings = append(cfg.ConfigWarnings, "user_config_inaccessible: permission denied reading ~/.config/stewardkit/config.toml")
+		resInacc, err := BuildCompactReminder(ctx, mRepo, CompactReminderOptions{
+			Event:   GuardEventPreCompact,
+			HomeDir: mHome,
+			Env:     map[string]string{"HOME": mHome},
+			Config:  cfg,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(inaccessible): %v", err)
+		}
+		if !strings.Contains(resInacc.ReminderMarkdown, "**WARNING (User Config):**") ||
+			!strings.Contains(resInacc.ReminderMarkdown, "user_config_inaccessible") {
+			t.Errorf("expected user_config_inaccessible warning in ReminderMarkdown:\n%s", resInacc.ReminderMarkdown)
+		}
+		if !strings.Contains(resInacc.AdditionalContext, "user_config_inaccessible") {
+			t.Errorf("expected user_config_inaccessible warning in AdditionalContext:\n%s", resInacc.AdditionalContext)
+		}
+	})
+}
+
+func TestBuildCompactReminder_CoordinatorAckLatchC2(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	strictTOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1)
+
+	t.Run("strict_writes_latch", func(t *testing.T) {
+		repo, home, env := initTestGitRepo(t, strictTOML)
+		if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventSessionStart,
+			HomeDir: home,
+			Env:     env,
+		}); err != nil {
+			t.Fatalf("BuildCompactReminder(strict): %v", err)
+		}
+		pending, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, now, config.ResolveOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("ReadCoordinatorAckPending: %v", err)
+		}
+		if !active || pending == nil {
+			t.Fatalf("expected active coordinator ack latch under strict profile, got active=%v pending=%+v", active, pending)
+		}
+		if pending.Event != GuardEventSessionStart || pending.Phase != "routine" {
+			t.Errorf("unexpected latch payload: %+v", pending)
+		}
+	})
+
+	t.Run("standard_routine_no_latch", func(t *testing.T) {
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventSessionStart,
+			HomeDir: home,
+			Env:     env,
+		}); err != nil {
+			t.Fatalf("BuildCompactReminder(standard routine): %v", err)
+		}
+		_, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, now, config.ResolveOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("ReadCoordinatorAckPending: %v", err)
+		}
+		if active {
+			t.Errorf("expected no latch for standard profile in routine phase")
+		}
+	})
+
+	t.Run("standard_escalated_writes_latch", func(t *testing.T) {
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		if _, err := sweepreceipt.AcquireFreeze(ctx, repo, sweepreceipt.FreezeOptions{HomeDir: home, Env: env}); err != nil {
+			t.Fatalf("AcquireFreeze: %v", err)
+		}
+		if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventPreCompact,
+			HomeDir: home,
+			Env:     env,
+		}); err != nil {
+			t.Fatalf("BuildCompactReminder(standard escalated): %v", err)
+		}
+		pending, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, now, config.ResolveOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("ReadCoordinatorAckPending: %v", err)
+		}
+		if !active || pending == nil {
+			t.Fatalf("expected active latch for standard profile in escalated phase")
+		}
+		if pending.Phase != "escalated" || pending.Event != GuardEventPreCompact {
+			t.Errorf("unexpected escalated latch payload: %+v", pending)
+		}
+	})
+
+	t.Run("light_off_single_agent_no_latch", func(t *testing.T) {
+		cases := []struct {
+			name string
+			toml string
+		}{
+			{
+				name: "light",
+				toml: strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "light"`, 1),
+			},
+			{
+				name: "routing_off",
+				toml: strictTOML + "\n[stewardkit.specialists]\ncoordinator_model_routing = \"off\"\n",
+			},
+			{
+				name: "single_agent",
+				toml: strings.Replace(strictTOML, `orchestration_mode = "subagents"`, `orchestration_mode = "single-agent"`, 1),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				repo, home, env := initTestGitRepo(t, tc.toml)
+				if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+					Event:   GuardEventSessionStart,
+					HomeDir: home,
+					Env:     env,
+				}); err != nil {
+					t.Fatalf("BuildCompactReminder(%s): %v", tc.name, err)
+				}
+				_, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, now, config.ResolveOptions{HomeDir: home, Env: env})
+				if err != nil {
+					t.Fatalf("ReadCoordinatorAckPending(%s): %v", tc.name, err)
+				}
+				if active {
+					t.Errorf("%s: expected no coordinator ack latch", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("non_git_dir_no_latch", func(t *testing.T) {
+		dir := t.TempDir()
+		home := t.TempDir()
+		env := map[string]string{"HOME": home}
+		writeTestFile(t, filepath.Join(dir, ".stewardkit.toml"), minimalProjectTOML, 0o644)
+		writeTestFile(t, filepath.Join(dir, "docs", "intent.md"), "# Intent\n", 0o644)
+		if _, err := BuildCompactReminder(ctx, dir, CompactReminderOptions{
+			Event:   GuardEventSessionStart,
+			HomeDir: home,
+			Env:     env,
+		}); err != nil {
+			t.Fatalf("BuildCompactReminder(non-git): %v", err)
+		}
+		_, active, err := sweepreceipt.ReadCoordinatorAckPending(dir, now, config.ResolveOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("ReadCoordinatorAckPending(non-git): %v", err)
+		}
+		if active {
+			t.Errorf("expected no coordinator ack latch for non-git directory")
+		}
+	})
 }

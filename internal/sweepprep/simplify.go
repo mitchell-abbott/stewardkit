@@ -350,6 +350,7 @@ func prepareSimplifyScopeSweep(ctx context.Context, repoRoot string, opts SweepO
 		SpecialistRouting: specialistRouting,
 		TestResult:        testResult,
 		SimplifyReport:    simplifyReport,
+		ConfigWarnings:    cfg.ConfigWarnings,
 	})
 
 	var bundlePath *string
@@ -421,6 +422,7 @@ type simplifyScopeRenderInput struct {
 	SpecialistRouting *skills.DiffSkillRouting
 	TestResult        *TestRunResult
 	SimplifyReport    *simplify.SimplifyReport
+	ConfigWarnings    []string
 }
 
 func renderSimplifyScopeBundle(in simplifyScopeRenderInput) string {
@@ -482,7 +484,7 @@ func renderSimplifyScopeBundle(in simplifyScopeRenderInput) string {
 	if in.Profile == "light" {
 		advisory = []string{renderLightProfileSimplifyAdvisory(orchMode), ""}
 	}
-	lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory, in.Profile, true)
+	lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory, in.Profile, true, in.ConfigWarnings)
 
 	if in.TestResult != nil {
 		lines = append(lines, "", "## Verification & Test Run", "")

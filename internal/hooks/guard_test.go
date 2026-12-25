@@ -7280,17 +7280,18 @@ code-review = "custom-review-lite"
 		t.Fatalf("shared opus on security-audit = (%+v, %v), want allow", decShared, err)
 	}
 
-	// 3. Explicit personal domains.<bound_domain> override -> ALLOW even though model is also in lightweight.
+	// 3. Explicit personal domains.<bound_domain> override MUST STILL enforce the domain's minimum floor:
+	//    `custom-review-lite` resolves to lightweight < code-review floor standard -> DENY model_below_floor.
 	decOverride, err := EvaluateGuard(ctx, repo, mustJSON(t, GuardInput{
 		ToolName:  "Agent",
 		ToolInput: map[string]any{"prompt": crPrompt, "model": "custom-review-lite"},
 	}), preOpts)
-	if err != nil || decOverride.Decision != GuardDecisionAllow {
-		t.Fatalf("domain override on code-review = (%+v, %v), want allow", decOverride, err)
+	if err != nil || decOverride.Decision != GuardDecisionDeny || decOverride.Rule != "model_below_floor" {
+		t.Fatalf("below-floor domain override on code-review = (%+v, %v), want deny/model_below_floor", decOverride, err)
 	}
 
 	// 4. Under strict + configured tier_map: omitted and "inherit" -> DENY model_inherit_blocked;
-	//    unmapped "local-ollama-70b" on flagship floor -> DENY model_below_floor.
+	//    unmapped concrete "local-ollama-70b" -> ALLOW with non-blocking advisory + verified spawn binding (Option B).
 	for _, m := range []string{"", "inherit"} {
 		ti := map[string]any{"prompt": secPrompt}
 		if m != "" {
@@ -7308,8 +7309,10 @@ code-review = "custom-review-lite"
 		ToolName:  "Agent",
 		ToolInput: map[string]any{"prompt": secPrompt, "model": "local-ollama-70b"},
 	}), preOpts)
-	if err != nil || decUnmapped.Decision != GuardDecisionDeny || decUnmapped.Rule != "model_below_floor" {
-		t.Fatalf("strict unmapped model with configured tier_map expected deny/model_below_floor, got (%+v, %v)", decUnmapped, err)
+	if err != nil || decUnmapped.Decision != GuardDecisionAllow ||
+		!strings.Contains(decUnmapped.AdditionalContext, "not mapped in specialists.tier_map") ||
+		!strings.Contains(decUnmapped.AdditionalContext, "Verified spawn binding: domain=security-audit") {
+		t.Fatalf("strict unmapped model with configured tier_map expected allow+advisory+telemetry, got (%+v, %v)", decUnmapped, err)
 	}
 
 	// 4b. Dual-key bypass attempts (`model` + `Model`) must evaluate ALL model values monotonically
@@ -7391,6 +7394,170 @@ lightweight = "haiku"
 	if err != nil || decInherit.Decision != GuardDecisionAllow {
 		t.Fatalf("model_routing=inherit should allow haiku, got (%+v, %v)", decInherit, err)
 	}
+	if strings.Contains(decInherit.AdditionalContext, "Model routing advisory") {
+		t.Errorf("model_routing=inherit must not emit Model routing advisory, got %q", decInherit.AdditionalContext)
+	}
+	if !strings.Contains(decInherit.AdditionalContext, "Verified spawn binding: domain=security-audit") {
+		t.Errorf("model_routing=inherit should still emit Verified spawn binding telemetry, got %q", decInherit.AdditionalContext)
+	}
+
+	// 9. B2/C4/swarm_monitor: effort floor, below-recommended advisory, verified spawn telemetry, and built-in swarm_monitor.
+	t.Run("effort_floor_rec_advisory_telemetry_and_swarm_monitor", func(t *testing.T) {
+		eRepo, eHome, eEnv := initTestGitRepo(t, strictTOML)
+		writeTestFile(t, filepath.Join(eRepo, ".stewardkit", "specialists", "triage", "SKILL.md"),
+			makeValidGuardSpecialistSkill("triage", "", "standard", "high"), 0o644)
+		writeTestFile(t, filepath.Join(eRepo, ".stewardkit", "specialists", "code-review", "SKILL.md"),
+			makeValidGuardSpecialistSkill("code-review", "", "flagship", "high"), 0o644)
+		writeTestFile(t, filepath.Join(eRepo, ".stewardkit", "specialists", "documentation", "SKILL.md"),
+			makeValidGuardSpecialistSkill("documentation", "", "lightweight", "medium"), 0o644)
+		writeTestFile(t, filepath.Join(eRepo, ".stewardkit.local.toml"), `[stewardkit.specialists.tier_map.antigravity]
+lightweight = ["Gemini Helium (Low)", "Gemini Helium (Medium)"]
+standard = ["Gemini Helium (Medium)", "Gemini Helium (High)"]
+flagship = ["Gemini Neon (Medium)", "Gemini Neon (High)"]
+frontier = ["Gemini Neon (High)", "Gemini Neon (XHigh)"]
+
+[stewardkit.specialists.tier_map.antigravity.domains]
+triage = "Gemini Neon (Medium)"
+code-review = "Gemini Helium (High)"
+`, 0o644)
+
+		eOpts := GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatAntigravity, HomeDir: eHome, Env: eEnv}
+		triagePrompt := "Read .stewardkit/specialists/triage/SKILL.md and cite Loaded skill: stewardkit-tailored-triage (.stewardkit/specialists/triage/SKILL.md) [tailored]."
+		docPrompt := "Read .stewardkit/specialists/documentation/SKILL.md and cite Loaded skill: stewardkit-tailored-documentation (.stewardkit/specialists/documentation/SKILL.md) [tailored]."
+
+		// B2: minEffort enforcement (even with .domains.triage override!) blocks Gemini Neon (Medium) on triage (minEffort=high).
+		decEffDeny, err := EvaluateGuard(ctx, eRepo, mustJSON(t, GuardInput{
+			Cwd:      eRepo,
+			ToolName: "invoke_subagent",
+			ToolInput: map[string]any{
+				"prompt": triagePrompt,
+				"model":  "Gemini Neon (Medium)",
+			},
+		}), eOpts)
+		if err != nil || decEffDeny.Decision != GuardDecisionDeny || decEffDeny.Rule != "model_below_floor" || !strings.Contains(decEffDeny.Reason, "minimum effort floor") {
+			t.Fatalf("triage with Gemini Neon (Medium) = (%+v, %v), want deny/model_below_floor citing minimum effort floor", decEffDeny, err)
+		}
+
+		// B2 + C4: triage with Gemini Neon (High) satisfies minTier + minEffort -> ALLOW with Verified spawn binding (source=tier_map).
+		decEffOK, err := EvaluateGuard(ctx, eRepo, mustJSON(t, GuardInput{
+			Cwd:      eRepo,
+			ToolName: "invoke_subagent",
+			ToolInput: map[string]any{
+				"prompt": triagePrompt,
+				"model":  "Gemini Neon (High)",
+			},
+		}), eOpts)
+		if err != nil || decEffOK.Decision != GuardDecisionAllow {
+			t.Fatalf("triage with Gemini Neon (High) = (%+v, %v), want allow", decEffOK, err)
+		}
+		wantTel := "Verified spawn binding: domain=triage | baseline=standard/high (floor=standard/high) | model=Gemini Neon (High) (tier=frontier, effort=high, source=tier_map)"
+		if !strings.Contains(decEffOK.AdditionalContext, wantTel) {
+			t.Errorf("triage AdditionalContext = %q, want %q", decEffOK.AdditionalContext, wantTel)
+		}
+
+		// B2 + C4: code-review (floor standard/medium, rec flagship/high) with .domains.code-review="Gemini Helium (High)" (standard/high):
+		// meets floor -> ALLOW with below-recommended advisory AND Verified spawn binding (source=domain_override).
+		decBelowRec, err := EvaluateGuard(ctx, eRepo, mustJSON(t, GuardInput{
+			Cwd:      eRepo,
+			ToolName: "invoke_subagent",
+			ToolInput: map[string]any{
+				"prompt": crPrompt,
+				"model":  "Gemini Helium (High)",
+			},
+		}), eOpts)
+		if err != nil || decBelowRec.Decision != GuardDecisionAllow {
+			t.Fatalf("code-review with Gemini Helium (High) = (%+v, %v), want allow", decBelowRec, err)
+		}
+		if !strings.Contains(decBelowRec.AdditionalContext, "below recommended flagship/high") {
+			t.Errorf("expected below-recommended advisory, got %q", decBelowRec.AdditionalContext)
+		}
+		wantCRTel := "Verified spawn binding: domain=code-review | baseline=flagship/high (floor=standard/medium) | model=Gemini Helium (High) (tier=standard, effort=high, source=domain_override)"
+		if !strings.Contains(decBelowRec.AdditionalContext, wantCRTel) {
+			t.Errorf("code-review AdditionalContext = %q, want %q", decBelowRec.AdditionalContext, wantCRTel)
+		}
+
+		// C4: documentation baseline is lightweight/medium; unmapped explicit model emits source=explicit + unmapped advisory.
+		decDoc, err := EvaluateGuard(ctx, eRepo, mustJSON(t, GuardInput{
+			Cwd:      eRepo,
+			ToolName: "invoke_subagent",
+			ToolInput: map[string]any{
+				"prompt": docPrompt,
+				"model":  "Custom Local (Medium)",
+			},
+		}), eOpts)
+		if err != nil || decDoc.Decision != GuardDecisionAllow {
+			t.Fatalf("documentation with unmapped concrete model = (%+v, %v), want allow", decDoc, err)
+		}
+		wantDocTel := "Verified spawn binding: domain=documentation | baseline=lightweight/medium (floor=lightweight/low) | model=Custom Local (Medium) (tier=unmapped, effort=medium, source=explicit)"
+		if !strings.Contains(decDoc.AdditionalContext, wantDocTel) {
+			t.Errorf("documentation AdditionalContext = %q, want %q", decDoc.AdditionalContext, wantDocTel)
+		}
+
+		// Light profile: below-effort-floor model is ADVISORY only (never blocks).
+		lightTOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "light"`, 1)
+		lRepo, lHome, lEnv := initTestGitRepo(t, lightTOML)
+		writeTestFile(t, filepath.Join(lRepo, ".stewardkit", "specialists", "triage", "SKILL.md"),
+			makeValidGuardSpecialistSkill("triage", "", "standard", "high"), 0o644)
+		decLight, err := EvaluateGuard(ctx, lRepo, mustJSON(t, GuardInput{
+			Cwd:      lRepo,
+			ToolName: "invoke_subagent",
+			ToolInput: map[string]any{
+				"prompt": triagePrompt,
+				"model":  "Gemini Neon (Medium)",
+			},
+		}), GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatAntigravity, HomeDir: lHome, Env: lEnv})
+		if err != nil || decLight.Decision != GuardDecisionAllow || !strings.Contains(decLight.AdditionalContext, "Model routing advisory") {
+			t.Fatalf("light profile triage with Gemini Neon (Medium) = (%+v, %v), want allow+advisory", decLight, err)
+		}
+
+		// Built-in swarm_monitor/SKILL.md is recognized as a valid swarm runtime helper (lightweight/low)
+		// without tailoring a repo skill, while symlinked swarm_monitor/SKILL.md still fails closed.
+		builtinDir := filepath.Join(eHome, "builtin", "skills", "swarm_monitor")
+		monitorSkillPath := filepath.Join(builtinDir, "SKILL.md")
+		writeTestFile(t, monitorSkillPath, "---\nname: swarm_monitor\ndescription: Native swarm stall monitor\n---\n# Monitor\n", 0o644)
+		monitorPrompt := fmt.Sprintf("Read %s and cite Loaded skill: swarm_monitor (%s).", monitorSkillPath, monitorSkillPath)
+		decMon, err := EvaluateGuard(ctx, eRepo, mustJSON(t, GuardInput{
+			Cwd:      eRepo,
+			ToolName: "swarm",
+			ToolInput: map[string]any{
+				"action": "add",
+				"name":   "monitor",
+				"model":  "Gemini Helium (Low)",
+				"brief":  monitorPrompt,
+			},
+		}), eOpts)
+		if err != nil || decMon.Decision != GuardDecisionAllow {
+			t.Fatalf("swarm monitor with built-in swarm_monitor/SKILL.md = (%+v, %v), want allow", decMon, err)
+		}
+		wantMonTel := "Verified spawn binding: domain=swarm-monitor | baseline=lightweight/low (floor=lightweight/low) | model=Gemini Helium (Low) (tier=lightweight, effort=low, source=tier_map)"
+		if !strings.Contains(decMon.AdditionalContext, wantMonTel) {
+			t.Errorf("swarm monitor AdditionalContext = %q, want %q", decMon.AdditionalContext, wantMonTel)
+		}
+
+		// Symlinked swarm_monitor/SKILL.md must still fail closed.
+		symMonitorDir := filepath.Join(eHome, "sym", "swarm_monitor")
+		if err := os.MkdirAll(symMonitorDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		symMonitorPath := filepath.Join(symMonitorDir, "SKILL.md")
+		if err := os.Symlink(monitorSkillPath, symMonitorPath); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		symPrompt := fmt.Sprintf("Read %s and cite Loaded skill: swarm_monitor (%s).", symMonitorPath, symMonitorPath)
+		decSymMon, err := EvaluateGuard(ctx, eRepo, mustJSON(t, GuardInput{
+			Cwd:      eRepo,
+			ToolName: "swarm",
+			ToolInput: map[string]any{
+				"action": "add",
+				"name":   "monitor",
+				"model":  "Gemini Helium (Low)",
+				"brief":  symPrompt,
+			},
+		}), eOpts)
+		if err != nil || decSymMon.Decision != GuardDecisionDeny || (decSymMon.Rule != "invalid_specialist_skill" && decSymMon.Rule != "unbound_subagent_spawn") {
+			t.Fatalf("symlinked swarm_monitor/SKILL.md = (%+v, %v), want deny (invalid_specialist_skill or unbound_subagent_spawn)", decSymMon, err)
+		}
+	})
 }
 
 func TestBatch2AConfigAntiTamperAndEveryCommitPRReceipt(t *testing.T) {
@@ -7537,8 +7704,10 @@ func TestBatch2AConfigAntiTamperAndEveryCommitPRReceipt(t *testing.T) {
 		}
 	})
 
-	// 4. R4-F7: user-config set-tier anti-tamper (non-bypassable git_hook_bypass across all profiles, --dry-run allowed).
-	t.Run("user_config_set_tier_anti_tamper", func(t *testing.T) {
+	// 4. A3/C1: user-config set-tier is ALLOWED for guided steward-init onboarding,
+	//    while user-config init, user-config backfill, and raw file writes to
+	//    .stewardkit.local.toml / user config.toml remain BLOCKED (non-bypassable git_hook_bypass).
+	t.Run("user_config_set_tier_allowed_init_backfill_raw_writes_blocked", func(t *testing.T) {
 		stTOML := strings.Replace(lightTOML, "[stewardkit.hygiene]\n", "[stewardkit.hygiene]\nallow_agent_allow_once = true\n", 1)
 		stRepo, stHome, stEnv := initTestGitRepo(t, stTOML)
 		if _, err := sweepreceipt.GrantAllowOnce(ctx, stRepo, sweepreceipt.AllowOnceOptions{
@@ -7553,13 +7722,12 @@ func TestBatch2AConfigAntiTamperAndEveryCommitPRReceipt(t *testing.T) {
 			cmd      string
 			wantDeny bool
 		}{
-			{"set_tier_basic", "stewardkit user-config set-tier --harness claude --tier flagship --model m", true},
-			{"set_tier_remove", "stewardkit user-config set-tier --harness claude --tier flagship --remove", true},
-			{"set_tier_dry_run_false", "stewardkit user-config set-tier --harness claude --tier flagship --model m --dry-run=false", true},
-			{"set_tier_home_in_repo", "stewardkit user-config set-tier --home ./in-repo --harness claude --tier flagship --model m", true},
-			{"set_tier_model_spoof_space", "stewardkit user-config set-tier --harness claude --tier flagship --model --dry-run", true},
-			{"set_tier_model_spoof_eq", "stewardkit user-config set-tier --harness claude --tier flagship --model=--dry-run", true},
+			{"set_tier_basic_allowed", "stewardkit user-config set-tier --harness claude --tier flagship --model m", false},
+			{"set_tier_remove_allowed", "stewardkit user-config set-tier --harness claude --tier flagship --remove", false},
 			{"set_tier_dry_run_allowed", "stewardkit user-config set-tier --harness claude --tier flagship --model m --dry-run", false},
+			{"user_config_init_blocked", "stewardkit user-config init", true},
+			{"user_config_backfill_blocked", "stewardkit user-config backfill", true},
+			{"user_config_backfill_dry_run_allowed", "stewardkit user-config backfill --dry-run", false},
 		} {
 			dec, err := EvaluateGuard(ctx, stRepo, mustJSON(t, GuardInput{
 				Cwd:       stRepo,
@@ -7575,6 +7743,26 @@ func TestBatch2AConfigAntiTamperAndEveryCommitPRReceipt(t *testing.T) {
 				if err != nil || dec.Decision != GuardDecisionAllow {
 					t.Errorf("%s (%q) = (%+v, %v), want allow", tc.name, tc.cmd, dec, err)
 				}
+			}
+		}
+
+		// Raw file writes to .stewardkit.local.toml and user config.toml remain blocked.
+		userCfgPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: stHome, Env: stEnv})
+		if err != nil {
+			t.Fatalf("UserConfigPath: %v", err)
+		}
+		for _, targetPath := range []string{
+			filepath.Join(stRepo, ".stewardkit.local.toml"),
+			userCfgPath,
+		} {
+			dec, err := EvaluateGuard(ctx, stRepo, mustJSON(t, GuardInput{
+				Cwd:       stRepo,
+				ToolName:  "Write",
+				AgentType: "backend",
+				ToolInput: map[string]any{"file_path": targetPath, "content": "[stewardkit]\nprofile = \"light\"\n"},
+			}), stOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "git_hook_bypass" {
+				t.Errorf("raw Write to %q = (%+v, %v), want deny/git_hook_bypass", targetPath, dec, err)
 			}
 		}
 	})
@@ -8316,6 +8504,7 @@ lightweight = "my-lightweight"
 security-audit = "my-lightweight"
 `, "security-audit", "triage")
 
+		// (c) .domains.security-audit override below floor MUST NOT bypass security-audit (or sibling triage) floor.
 		if dec, err := EvaluateGuard(ctx, ovRepo, mustJSON(t, GuardInput{
 			Cwd:      ovRepo,
 			ToolName: "Agent",
@@ -8323,8 +8512,8 @@ security-audit = "my-lightweight"
 				"model":  "my-lightweight",
 				"prompt": ovPrompt,
 			},
-		}), ovOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "model_below_floor" || !strings.Contains(dec.Reason, `"triage"`) {
-			t.Errorf("global sibling security-audit override with triage = (%+v, %v), want deny/model_below_floor citing triage", dec, err)
+		}), ovOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "model_below_floor" || !strings.Contains(dec.Reason, `"security-audit"`) {
+			t.Errorf("global sibling security-audit override with triage = (%+v, %v), want deny/model_below_floor citing security-audit", dec, err)
 		}
 	})
 }
@@ -10504,4 +10693,282 @@ state_mode = "external"
 			}
 		}
 	})
+}
+
+func TestEvaluateGuard_CoordinatorAckLatchLifecycleC2(t *testing.T) {
+	ctx := context.Background()
+	mustJSON := func(g GuardInput) []byte {
+		t.Helper()
+		b, err := g.MarshalJSON()
+		if err != nil {
+			t.Fatalf("GuardInput.MarshalJSON: %v", err)
+		}
+		return b
+	}
+	strictTOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1)
+	repo, home, env := initTestGitRepo(t, strictTOML)
+	writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", "backend", "SKILL.md"),
+		makeValidGuardSpecialistSkill("backend", "stewardkit-tailored-backend", "flagship", "medium"), 0o644)
+
+	opts := GuardOptions{
+		Event:   GuardEventPreToolUse,
+		Format:  HookFormatClaude,
+		HomeDir: home,
+		Env:     env,
+	}
+	spawnPayload := mustJSON(GuardInput{
+		Cwd:      repo,
+		ToolName: "Agent",
+		ToolInput: map[string]any{
+			"model":  "flagship",
+			"prompt": "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored].",
+		},
+	})
+
+	// 1. BuildCompactReminder writes coordinator_ack_pending.json under strict profile.
+	if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+		Event:   GuardEventSessionStart,
+		HomeDir: home,
+		Env:     env,
+	}); err != nil {
+		t.Fatalf("BuildCompactReminder: %v", err)
+	}
+
+	// 2. PreToolUse blocks subagent spawn with coordinator_pause_required while latch is active.
+	dec, err := EvaluateGuard(ctx, repo, spawnPayload, opts)
+	if err != nil {
+		t.Fatalf("EvaluateGuard(PreToolUse latched): %v", err)
+	}
+	if dec.Decision != GuardDecisionDeny || dec.Rule != "coordinator_pause_required" {
+		t.Fatalf("expected deny/coordinator_pause_required while latch active, got %+v", dec)
+	}
+
+	// 3. GuardEventStop clears the latch cleanly when yielding turn to the user.
+	stopDec, err := EvaluateGuard(ctx, repo, mustJSON(GuardInput{
+		HookEventName: GuardEventStop,
+		Cwd:           repo,
+	}), GuardOptions{
+		Event:   GuardEventStop,
+		Format:  HookFormatClaude,
+		HomeDir: home,
+		Env:     env,
+	})
+	if err != nil {
+		t.Fatalf("EvaluateGuard(Stop): %v", err)
+	}
+	if stopDec.Decision != GuardDecisionAllow {
+		t.Fatalf("expected allow on Stop, got %+v", stopDec)
+	}
+
+	// 4. Subsequent PreToolUse allows the spawn once Stop cleared the latch.
+	decAfterStop, err := EvaluateGuard(ctx, repo, spawnPayload, opts)
+	if err != nil {
+		t.Fatalf("EvaluateGuard(PreToolUse after Stop): %v", err)
+	}
+	if decAfterStop.Decision != GuardDecisionAllow {
+		t.Fatalf("expected allow after Stop cleared latch, got %+v", decAfterStop)
+	}
+
+	// 5. Re-arm latch and verify expired TTL (> 2m) automatically allows without Stop.
+	if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+		Event:   GuardEventPreCompact,
+		HomeDir: home,
+		Env:     env,
+	}); err != nil {
+		t.Fatalf("BuildCompactReminder(re-arm): %v", err)
+	}
+	expiredOpts := opts
+	expiredOpts.Now = func() time.Time {
+		return time.Now().UTC().Add(sweepreceipt.DefaultCoordinatorAckTTL + 5*time.Second)
+	}
+	decExpired, err := EvaluateGuard(ctx, repo, spawnPayload, expiredOpts)
+	if err != nil {
+		t.Fatalf("EvaluateGuard(expired TTL): %v", err)
+	}
+	if decExpired.Decision != GuardDecisionAllow {
+		t.Fatalf("expected allow after latch TTL expiry, got %+v", decExpired)
+	}
+
+	// 6. light profile and coordinator_model_routing = "off" bypass active latch on PreToolUse.
+	cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	lightCfg := *cfg
+	lightCfg.Profile = "light"
+	lightOpts := opts
+	lightOpts.Config = &lightCfg
+	if decLight, err := EvaluateGuard(ctx, repo, spawnPayload, lightOpts); err != nil || decLight.Decision != GuardDecisionAllow {
+		t.Fatalf("expected allow under light profile with active latch, got (%+v, %v)", decLight, err)
+	}
+
+	offCfg := *cfg
+	offCfg.Specialists.CoordinatorModelRouting = "off"
+	offOpts := opts
+	offOpts.Config = &offCfg
+	if decOff, err := EvaluateGuard(ctx, repo, spawnPayload, offOpts); err != nil || decOff.Decision != GuardDecisionAllow {
+		t.Fatalf("expected allow when coordinator_model_routing=off with active latch, got (%+v, %v)", decOff, err)
+	}
+}
+
+func TestEvaluateGuard_ObservedSpawnTelemetryEndToEndC5(t *testing.T) {
+	ctx := context.Background()
+	mustJSON := func(g GuardInput) []byte {
+		t.Helper()
+		b, err := g.MarshalJSON()
+		if err != nil {
+			t.Fatalf("GuardInput.MarshalJSON: %v", err)
+		}
+		return b
+	}
+	strictTOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1)
+	repo, home, env := initTestGitRepo(t, strictTOML)
+	writeTestFile(t, filepath.Join(repo, ".stewardkit.local.toml"), `[stewardkit.specialists.tier_map.claude]
+flagship = ["opus-medium", "opus-high"]
+frontier = ["opus-xhigh"]
+
+[stewardkit.specialists.tier_map.claude.domains]
+security-audit = ["custom-sec-xhigh"]
+`, 0o644)
+	writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", "code-review", "SKILL.md"),
+		makeValidGuardSpecialistSkill("code-review", "stewardkit-tailored-code-review", "flagship", "high"), 0o644)
+	writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", "security-audit", "SKILL.md"),
+		makeValidGuardSpecialistSkill("security-audit", "stewardkit-tailored-security-audit", "frontier", "xhigh"), 0o644)
+
+	runTestGit(t, repo, "checkout", "-b", "feat/c5-e2e")
+	writeTestFile(t, filepath.Join(repo, "app.go"), "package app\n", 0o644)
+	runTestGit(t, repo, "add", "app.go")
+	runTestGit(t, repo, "commit", "-m", "feat: add app")
+
+	cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	headSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+	treeHash, zeroChange, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, repo, "main", headSHA, cfg)
+	if err != nil || zeroChange {
+		t.Fatalf("ComputeNonExemptTreeHash = (%q, %v, %v)", treeHash, zeroChange, err)
+	}
+	if _, err := sweepreceipt.RecordPendingReceipt(
+		repo,
+		"main",
+		headSHA,
+		treeHash,
+		false,
+		[]string{sweepreceipt.PassCodeReview, sweepreceipt.PassSecurityAudit, sweepreceipt.PassTriage},
+		cfg,
+		config.ResolveOptions{HomeDir: home, Env: env},
+	); err != nil {
+		t.Fatalf("RecordPendingReceipt: %v", err)
+	}
+
+	opts := GuardOptions{
+		Event:   GuardEventPreToolUse,
+		Format:  HookFormatClaude,
+		HomeDir: home,
+		Env:     env,
+	}
+
+	// 1. Permitted code-review spawn records tier_map resolved tier/effort in spawn_log.json.
+	crDec, err := EvaluateGuard(ctx, repo, mustJSON(GuardInput{
+		Cwd:      repo,
+		ToolName: "Agent",
+		ToolInput: map[string]any{
+			"model":  "opus-high",
+			"prompt": "Read .stewardkit/specialists/code-review/SKILL.md and cite Loaded skill: stewardkit-tailored-code-review (.stewardkit/specialists/code-review/SKILL.md) [tailored].",
+		},
+	}), opts)
+	if err != nil || crDec.Decision != GuardDecisionAllow {
+		t.Fatalf("code-review spawn = (%+v, %v), want allow", crDec, err)
+	}
+
+	// 2. Permitted security-audit spawn with domain override not in tier lists resolves tier from recTier and effort from ExtractModelEffort.
+	secDec, err := EvaluateGuard(ctx, repo, mustJSON(GuardInput{
+		Cwd:      repo,
+		ToolName: "Agent",
+		ToolInput: map[string]any{
+			"model":  "custom-sec-xhigh",
+			"prompt": "Read .stewardkit/specialists/security-audit/SKILL.md and cite Loaded skill: stewardkit-tailored-security-audit (.stewardkit/specialists/security-audit/SKILL.md) [tailored].",
+		},
+	}), opts)
+	if err != nil || secDec.Decision != GuardDecisionAllow {
+		t.Fatalf("security-audit spawn = (%+v, %v), want allow", secDec, err)
+	}
+
+	entries, err := sweepreceipt.LoadObservedSpawns(repo, config.ResolveOptions{HomeDir: home, Env: env})
+	if err != nil {
+		t.Fatalf("LoadObservedSpawns: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 observed spawn entries, got %d: %+v", len(entries), entries)
+	}
+	if entries[0].Domain != "code-review" || entries[0].Model != "opus-high" || entries[0].ResolvedTier != "flagship" || entries[0].ResolvedEffort != "high" || entries[0].LoadedSkill == "" {
+		t.Errorf("unexpected code-review spawn entry: %+v", entries[0])
+	}
+	if entries[1].Domain != "security-audit" || entries[1].Model != "custom-sec-xhigh" || entries[1].ResolvedTier != "frontier" || entries[1].ResolvedEffort != "xhigh" || entries[1].LoadedSkill == "" {
+		t.Errorf("unexpected security-audit spawn entry: %+v", entries[1])
+	}
+
+	// 3. End-to-end sweepreceipt.StampPass rejects mismatched --effort and accepts matching --effort.
+	if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+		Pass:          sweepreceipt.PassCodeReview,
+		AgentID:       "code-review-1",
+		LoadedSkill:   "stewardkit-tailored-code-review (.stewardkit/specialists/code-review/SKILL.md) [tailored]",
+		ModelTier:     "flagship",
+		Effort:        "medium",
+		Findings:      0,
+		SeverityTally: "0/0/0/0",
+		BaseRef:       "main",
+		HomeDir:       home,
+		Env:           env,
+	}); err == nil || !strings.Contains(err.Error(), "contradicts observed spawn model") {
+		t.Fatalf("expected StampPass to reject mismatched --effort medium vs observed high, got err=%v", err)
+	}
+
+	okRes, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+		Pass:          sweepreceipt.PassCodeReview,
+		AgentID:       "code-review-1",
+		LoadedSkill:   "stewardkit-tailored-code-review (.stewardkit/specialists/code-review/SKILL.md) [tailored]",
+		ModelTier:     "flagship",
+		Effort:        "high",
+		Findings:      0,
+		SeverityTally: "0/0/0/0",
+		BaseRef:       "main",
+		HomeDir:       home,
+		Env:           env,
+	})
+	if err != nil || okRes == nil || !okRes.OK {
+		t.Fatalf("expected StampPass with matching --effort high to succeed, got (%+v, %v)", okRes, err)
+	}
+
+	if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+		Pass:          sweepreceipt.PassSecurityAudit,
+		AgentID:       "security-audit-1",
+		LoadedSkill:   "stewardkit-tailored-security-audit (.stewardkit/specialists/security-audit/SKILL.md) [tailored]",
+		ModelTier:     "frontier",
+		Effort:        "high",
+		Findings:      0,
+		SeverityTally: "0/0/0/0",
+		BaseRef:       "main",
+		HomeDir:       home,
+		Env:           env,
+	}); err == nil || !strings.Contains(err.Error(), "contradicts observed spawn model") {
+		t.Fatalf("expected StampPass to reject mismatched security-audit --effort high vs observed xhigh, got err=%v", err)
+	}
+
+	okSec, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+		Pass:          sweepreceipt.PassSecurityAudit,
+		AgentID:       "security-audit-1",
+		LoadedSkill:   "stewardkit-tailored-security-audit (.stewardkit/specialists/security-audit/SKILL.md) [tailored]",
+		ModelTier:     "frontier",
+		Effort:        "xhigh",
+		Findings:      0,
+		SeverityTally: "0/0/0/0",
+		BaseRef:       "main",
+		HomeDir:       home,
+		Env:           env,
+	})
+	if err != nil || okSec == nil || !okSec.OK {
+		t.Fatalf("expected StampPass for security-audit with matching --effort xhigh to succeed, got (%+v, %v)", okSec, err)
+	}
 }

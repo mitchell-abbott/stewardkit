@@ -2419,11 +2419,17 @@ func TestSweepReceiptVerifierReleaseAndModelFloorEnforcement(t *testing.T) {
 		t.Error("expected error for invalid effort")
 	}
 
-	// Stamp code-review, security-audit (below floor -> must fail VerifyReceipt), verifier (fallback -> advisory),
+	// StampPass rejects explicit below-floor security-audit immediately (B1).
+	if _, err := StampPass(ctx, repo, StampOptions{
+		BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-1", LoadedSkill: "skill-sec", ModelTier: config.ModelTierLightweight, Effort: config.EffortLow, SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg,
+	}); err == nil || !strings.Contains(err.Error(), "security-audit stamped model_tier") || !strings.Contains(err.Error(), "security-audit stamped effort") {
+		t.Fatalf("StampPass(security-audit below floor) err = %v, want immediate below-floor rejection", err)
+	}
+
+	// Stamp code-review, verifier (fallback -> advisory),
 	// release-manager (fallback -> advisory when tier_map is unconfigured), and triage (reusing verifier agent_id -> Hard Ban #3 violation).
 	for _, st := range []StampOptions{
 		{BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-1", LoadedSkill: "skill-cr", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg},
-		{BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-1", LoadedSkill: "skill-sec", ModelTier: config.ModelTierLightweight, Effort: config.EffortLow, SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg},
 		{BaseRef: "main", Pass: PassVerifier, AgentID: "ver-1", LoadedSkill: "skill-ver", ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, HomeDir: home, Config: cfg},
 		{BaseRef: "main", Pass: PassReleaseManager, AgentID: "rel-1", LoadedSkill: "skill-rel", ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, HomeDir: home, Config: cfg},
 		{BaseRef: "main", Pass: PassTriage, AgentID: "ver-1", LoadedSkill: "skill-triage", ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, HomeDir: home, Config: cfg},
@@ -2431,6 +2437,24 @@ func TestSweepReceiptVerifierReleaseAndModelFloorEnforcement(t *testing.T) {
 		if _, err := StampPass(ctx, repo, st); err != nil {
 			t.Fatalf("StampPass(%s): %v", st.Pass, err)
 		}
+	}
+
+	// Inject a tampered below-floor security-audit stamp directly on disk to verify VerifyReceipt defense-in-depth.
+	loc, _, err := resolveStoreLocationForMode(repo, cfg.Mode, config.ResolveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("resolveStoreLocationForMode: %v", err)
+	}
+	diskRec, _, found, err := readReceiptFromStore(loc, treeHash)
+	if err != nil || !found {
+		t.Fatalf("readReceiptFromStore: found=%v err=%v", found, err)
+	}
+	diskRec.Stamps = append(diskRec.Stamps, PassStamp{
+		Pass: PassSecurityAudit, AgentID: "sec-1", LoadedSkill: "skill-sec",
+		ModelTier: config.ModelTierLightweight, Effort: config.EffortLow,
+		SeverityTally: "0/0/0/0", StampedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if _, err := writeReceiptToStore(loc, treeHash, diskRec); err != nil {
+		t.Fatalf("writeReceiptToStore(tampered): %v", err)
 	}
 
 	vFail, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
@@ -2484,13 +2508,11 @@ func TestSweepReceiptVerifierReleaseAndModelFloorEnforcement(t *testing.T) {
 	runGit(t, repo, "add", "cmd/app/main.go")
 
 	floorSibs := 1
+	// B1: StampPass rejects explicit below-floor fix-verify immediately.
 	if _, err := StampPass(ctx, repo, StampOptions{
 		BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-fix", LoadedSkill: "skill-triage", ModelTier: config.ModelTierLightweight, Effort: config.EffortLow, SiblingsChecked: &floorSibs, HomeDir: home, Config: cfg,
-	}); err != nil {
-		t.Fatalf("StampPass(fix-verify below floor): %v", err)
-	}
-	if ok, detail, err := VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg}); err != nil || ok || !strings.Contains(detail, "below minimum floor") {
-		t.Fatalf("VerifyPreCommitFixVerify(below floor) = (%v, %q, %v), want false + below minimum floor", ok, detail, err)
+	}); err == nil || !strings.Contains(err.Error(), "below minimum floor") {
+		t.Fatalf("StampPass(fix-verify below floor) err = %v, want below minimum floor", err)
 	}
 
 	if _, err := StampPass(ctx, repo, StampOptions{
@@ -2500,6 +2522,28 @@ func TestSweepReceiptVerifierReleaseAndModelFloorEnforcement(t *testing.T) {
 	}
 	if ok, detail, err := VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg}); err != nil || !ok || !strings.Contains(detail, "advisory") {
 		t.Fatalf("VerifyPreCommitFixVerify(fallback) = (%v, %q, %v), want true + advisory", ok, detail, err)
+	}
+
+	// Tamper disk stamp to below-floor to verify VerifyPreCommitFixVerify defense-in-depth.
+	_, _, fixTreeHash, _, err := computeLiveGitHash(ctx, repo, "main", "", cfg)
+	if err != nil {
+		t.Fatalf("computeLiveGitHash(fix-verify): %v", err)
+	}
+	fixRec, _, foundFix, err := readReceiptFromStore(loc, fixTreeHash)
+	if err != nil || !foundFix {
+		t.Fatalf("readReceiptFromStore(fix-verify): found=%v err=%v", foundFix, err)
+	}
+	for i := range fixRec.Stamps {
+		if fixRec.Stamps[i].Pass == PassFixVerify {
+			fixRec.Stamps[i].ModelTier = config.ModelTierLightweight
+			fixRec.Stamps[i].Effort = config.EffortLow
+		}
+	}
+	if _, err := writeReceiptToStore(loc, fixTreeHash, fixRec); err != nil {
+		t.Fatalf("writeReceiptToStore(tampered fix-verify): %v", err)
+	}
+	if ok, detail, err := VerifyPreCommitFixVerify(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg}); err != nil || ok || !strings.Contains(detail, "below minimum floor") {
+		t.Fatalf("VerifyPreCommitFixVerify(below floor) = (%v, %q, %v), want false + below minimum floor", ok, detail, err)
 	}
 
 	if _, err := StampPass(ctx, repo, StampOptions{
@@ -2591,13 +2635,9 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 		if err != nil || !ver.OK {
 			t.Fatalf("light VerifyReceipt = (%+v, %v), want OK=true", ver, err)
 		}
-		// Explicit below-floor tier still fails closed in light.
-		if _, err := StampPass(ctx, repo, StampOptions{BaseRef: "main", Pass: PassSecurityAudit, ModelTier: config.ModelTierLightweight, Effort: config.EffortLow, HomeDir: home, Config: cfg}); err != nil {
-			t.Fatalf("light StampPass(below floor): %v", err)
-		}
-		verFail, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
-		if err != nil || verFail.OK {
-			t.Fatalf("light VerifyReceipt(explicit below floor) = (%+v, %v), want OK=false", verFail, err)
+		// Explicit below-floor tier fails closed immediately at StampPass even in light.
+		if _, err := StampPass(ctx, repo, StampOptions{BaseRef: "main", Pass: PassSecurityAudit, ModelTier: config.ModelTierLightweight, Effort: config.EffortLow, HomeDir: home, Config: cfg}); err == nil || !strings.Contains(err.Error(), "below minimum floor") {
+			t.Fatalf("light StampPass(below floor) err = %v, want below minimum floor", err)
 		}
 	})
 
@@ -2892,6 +2932,385 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 					t.Errorf("[%s] negative siblings_checked = (issue=%q, warn=%q), want fail-closed issue and empty warn", prof, negIssue, negWarn)
 				}
 			})
+		}
+	})
+
+	t.Run("B1_immediate_floor_and_B6_effort_fallback", func(t *testing.T) {
+		ctx := context.Background()
+
+		// B1: StampPass rejects explicit below-floor --model-tier and --effort across ALL profiles,
+		// including mapping PassFixVerify to triage's standard/high floor.
+		for _, prof := range []string{"strict", "standard", "light"} {
+			t.Run("B1_immediate_floor_"+prof, func(t *testing.T) {
+				repo, home, cfg := initTestRepo(t, prof, "subagents")
+				writeTestFile(t, filepath.Join(repo, "src", "sec.go"), "package src\nfunc Sec() int { return 1 }\n")
+				runGit(t, repo, "add", "src/sec.go")
+				runGit(t, repo, "commit", "-m", "add sec")
+
+				_, headSHA, treeHash, _, err := computeLiveGitHash(ctx, repo, "main", "", cfg)
+				if err != nil {
+					t.Fatalf("computeLiveGitHash: %v", err)
+				}
+				if _, err := RecordPendingReceipt(repo, "main", headSHA, treeHash, false, []string{PassCodeReview, PassSecurityAudit, PassTriage}, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
+					t.Fatalf("RecordPendingReceipt: %v", err)
+				}
+
+				// security-audit floor is flagship/high -> lightweight tier fails closed immediately at StampPass.
+				if _, err := StampPass(ctx, repo, StampOptions{
+					BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-1", LoadedSkill: "sec-skill",
+					ModelTier: config.ModelTierLightweight, Effort: config.EffortHigh,
+					SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg,
+				}); err == nil || !strings.Contains(err.Error(), "below minimum floor") {
+					t.Errorf("[%s] StampPass(security-audit lightweight) err = %v, want below minimum floor", prof, err)
+				}
+
+				// fix-verify maps to triage floor (standard/high) -> medium effort fails closed immediately at StampPass.
+				writeTestFile(t, filepath.Join(repo, "src", "sec.go"), "package src\nfunc Sec() int { return 2 }\n")
+				runGit(t, repo, "add", "src/sec.go")
+				oneSibling := 1
+				if _, err := StampPass(ctx, repo, StampOptions{
+					BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-1", LoadedSkill: "triage-skill",
+					ModelTier: config.ModelTierStandard, Effort: config.EffortMedium,
+					SiblingsChecked: &oneSibling, HomeDir: home, Config: cfg,
+				}); err == nil || !strings.Contains(err.Error(), "below minimum floor") {
+					t.Errorf("[%s] StampPass(fix-verify medium effort) err = %v, want below minimum floor", prof, err)
+				}
+			})
+		}
+
+		// B6: --effort fallback requires --fallback-reason under strict + configured tier_map when minEffort != low.
+		t.Run("B6_effort_fallback_symmetry", func(t *testing.T) {
+			repo, home, cfg := initTestRepo(t, "strict", "subagents")
+			cfg.Specialists.TierMap = map[string]config.HarnessTierMap{
+				"antigravity": {Flagship: []string{"Gemini Neon (High)"}},
+			}
+			writeTestFile(t, filepath.Join(repo, "src", "app.go"), "package src\nfunc App() int { return 1 }\n")
+			runGit(t, repo, "add", "src/app.go")
+			runGit(t, repo, "commit", "-m", "add app")
+
+			_, headSHA, treeHash, _, err := computeLiveGitHash(ctx, repo, "main", "", cfg)
+			if err != nil {
+				t.Fatalf("computeLiveGitHash: %v", err)
+			}
+			if _, err := RecordPendingReceipt(repo, "main", headSHA, treeHash, false, []string{PassCodeReview, PassTriage}, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
+				t.Fatalf("RecordPendingReceipt: %v", err)
+			}
+
+			// Without --fallback-reason: StampPass fails closed on effort=fallback.
+			if _, err := StampPass(ctx, repo, StampOptions{
+				BaseRef: "main", Pass: PassTriage, AgentID: "tri-1", LoadedSkill: "triage-skill",
+				ModelTier: config.ModelTierFlagship, Effort: config.EffortFallback,
+				HomeDir: home, Config: cfg,
+			}); err == nil || !strings.Contains(err.Error(), "effort=fallback without --fallback-reason") {
+				t.Errorf("StampPass(effort=fallback no reason) err = %v, want effort=fallback without --fallback-reason", err)
+			}
+
+			// With --fallback-reason: StampPass and VerifyReceipt pass cleanly with advisory warning.
+			if _, err := StampPass(ctx, repo, StampOptions{
+				BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-1", LoadedSkill: "code-review-skill",
+				ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh,
+				HomeDir: home, Config: cfg,
+			}); err != nil {
+				t.Fatalf("StampPass(code-review): %v", err)
+			}
+			if _, err := StampPass(ctx, repo, StampOptions{
+				BaseRef: "main", Pass: PassTriage, AgentID: "tri-1", LoadedSkill: "triage-skill",
+				ModelTier: config.ModelTierFlagship, Effort: config.EffortFallback,
+				FallbackReason: "quota ceiling reached",
+				HomeDir:        home, Config: cfg,
+			}); err != nil {
+				t.Fatalf("StampPass(triage effort=fallback with reason): %v", err)
+			}
+			vres, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+			if err != nil || !vres.OK {
+				t.Fatalf("VerifyReceipt(effort=fallback with reason) = (%+v, %v), want OK", vres, err)
+			}
+			if !slices.ContainsFunc(vres.Warnings, func(w string) bool { return strings.Contains(w, "effort=fallback") }) {
+				t.Errorf("expected effort=fallback advisory warning, got %v", vres.Warnings)
+			}
+
+			// Direct tamper check: evaluateStampModelFloor rejects effort=fallback without reason.
+			issues, _ := evaluateStampModelFloor(PassFixVerify, PassStamp{
+				Pass:      PassFixVerify,
+				ModelTier: config.ModelTierFlagship,
+				Effort:    config.EffortFallback,
+			}, cfg)
+			if len(issues) == 0 || !strings.Contains(issues[0], "effort=fallback without --fallback-reason") {
+				t.Errorf("evaluateStampModelFloor(fix-verify effort=fallback) = %v, want fail-closed issue", issues)
+			}
+		})
+	})
+
+	t.Run("C5_observed_spawn_log_and_cross_verification", func(t *testing.T) {
+		ctx := context.Background()
+		repo, home, cfg := initTestRepo(t, "strict", "subagents")
+		resolveOpts := config.ResolveOptions{HomeDir: home}
+
+		writeTestFile(t, filepath.Join(repo, "src", "auth.go"), "package src\nfunc Auth() bool { return true }\n")
+		runGit(t, repo, "add", "src/auth.go")
+		runGit(t, repo, "commit", "-m", "add auth")
+
+		_, headSHA, treeHash, _, err := computeLiveGitHash(ctx, repo, "main", "", cfg)
+		if err != nil {
+			t.Fatalf("computeLiveGitHash: %v", err)
+		}
+		if _, err := RecordPendingReceipt(repo, "main", headSHA, treeHash, false, []string{PassCodeReview, PassSecurityAudit, PassTriage}, cfg, resolveOpts); err != nil {
+			t.Fatalf("RecordPendingReceipt: %v", err)
+		}
+
+		// 1. Bounded ring buffer <= 64 entries.
+		for i := 0; i < 70; i++ {
+			if err := RecordObservedSpawn(repo, ObservedSpawnEntry{
+				TreeHash:       "0000000000000000000000000000000000000000000000000000000000000001",
+				Domain:         "backend",
+				Model:          fmt.Sprintf("Gemini Helium (%d)", i),
+				ResolvedTier:   config.ModelTierStandard,
+				ResolvedEffort: config.EffortMedium,
+			}, resolveOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(%d): %v", i, err)
+			}
+		}
+		entries, err := LoadObservedSpawns(repo, resolveOpts)
+		if err != nil {
+			t.Fatalf("LoadObservedSpawns: %v", err)
+		}
+		if len(entries) != maxObservedSpawns {
+			t.Fatalf("LoadObservedSpawns len = %d, want %d", len(entries), maxObservedSpawns)
+		}
+		if entries[len(entries)-1].Model != "Gemini Helium (69)" {
+			t.Errorf("newest entry model = %q, want Gemini Helium (69)", entries[len(entries)-1].Model)
+		}
+
+		// 2. Record observed spawn for security-audit on current treeHash: Gemini Neon (XHigh) -> frontier/xhigh.
+		if err := RecordObservedSpawn(repo, ObservedSpawnEntry{
+			TreeHash:       treeHash,
+			Domain:         PassSecurityAudit,
+			LoadedSkill:    "stewardkit-tailored-security-audit",
+			Model:          "Gemini Neon (XHigh)",
+			ResolvedTier:   config.ModelTierFrontier,
+			ResolvedEffort: config.EffortXHigh,
+		}, resolveOpts); err != nil {
+			t.Fatalf("RecordObservedSpawn(security-audit): %v", err)
+		}
+
+		// Stamping --effort high when observed spawn was xhigh MUST fail closed in StampPass.
+		if _, err := StampPass(ctx, repo, StampOptions{
+			BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-1", LoadedSkill: "security-audit",
+			ModelTier: config.ModelTierFrontier, Effort: config.EffortHigh,
+			SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg,
+		}); err == nil || !strings.Contains(err.Error(), "contradicts observed spawn model") || !strings.Contains(err.Error(), "Gemini Neon (XHigh)") {
+			t.Errorf("StampPass(contradicting effort) err = %v, want contradiction diagnostic naming Gemini Neon (XHigh)", err)
+		}
+
+		// Stamping matching frontier/xhigh succeeds!
+		if _, err := StampPass(ctx, repo, StampOptions{
+			BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-1", LoadedSkill: "security-audit",
+			ModelTier: config.ModelTierFrontier, Effort: config.EffortXHigh,
+			SeverityTally: "0/0/0/0", HomeDir: home, Config: cfg,
+		}); err != nil {
+			t.Fatalf("StampPass(matching security-audit): %v", err)
+		}
+
+		// Other passes with no observed spawn entry continue working with normal floor validation.
+		if _, err := StampPass(ctx, repo, StampOptions{
+			BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-1", LoadedSkill: "code-review",
+			ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh,
+			HomeDir: home, Config: cfg,
+		}); err != nil {
+			t.Fatalf("StampPass(code-review): %v", err)
+		}
+		if _, err := StampPass(ctx, repo, StampOptions{
+			BaseRef: "main", Pass: PassTriage, AgentID: "tri-1", LoadedSkill: "triage",
+			ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh,
+			HomeDir: home, Config: cfg,
+		}); err != nil {
+			t.Fatalf("StampPass(triage): %v", err)
+		}
+
+		vres, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil || !vres.OK {
+			t.Fatalf("VerifyReceipt(matching spawns) = (%+v, %v), want OK", vres, err)
+		}
+
+		// If a later contradicting spawn is recorded for code-review (lightweight/low), VerifyReceipt fails closed!
+		if err := RecordObservedSpawn(repo, ObservedSpawnEntry{
+			TreeHash:       treeHash,
+			Domain:         PassCodeReview,
+			Model:          "Gemini Helium (Low)",
+			ResolvedTier:   config.ModelTierLightweight,
+			ResolvedEffort: config.EffortLow,
+		}, resolveOpts); err != nil {
+			t.Fatalf("RecordObservedSpawn(code-review contradiction): %v", err)
+		}
+		vres, err = VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil {
+			t.Fatalf("VerifyReceipt(contradiction): %v", err)
+		}
+		if vres.OK || !slices.Contains(vres.FailedPasses, PassCodeReview) {
+			t.Fatalf("VerifyReceipt(contradiction) = %+v, want OK=false and code-review in FailedPasses", vres)
+		}
+
+		t.Run("shared_model_across_adjacent_tiers_accepts_either_configured_tier", func(t *testing.T) {
+			sRepo, sHome, sCfg := initTestRepo(t, "strict", "subagents")
+			sCfg.Specialists.TierMap = map[string]config.HarnessTierMap{
+				"antigravity": {
+					Lightweight: []string{"Gemini Helium (Low)", "Gemini Helium (Medium)"},
+					Standard:    []string{"Gemini Helium (Medium)", "Gemini Helium (High)"},
+					Flagship:    []string{"Gemini Neon (Medium)", "Gemini Neon (High)"},
+					Frontier:    []string{"Gemini Neon (High)", "Gemini Neon (XHigh)"},
+				},
+			}
+			sResolveOpts := config.ResolveOptions{HomeDir: sHome}
+
+			writeTestFile(t, filepath.Join(sRepo, "src", "shared.go"), "package src\nfunc Shared() int { return 1 }\n")
+			runGit(t, sRepo, "add", "src/shared.go")
+			runGit(t, sRepo, "commit", "-m", "add shared")
+
+			_, sHeadSHA, sTreeHash, _, err := computeLiveGitHash(ctx, sRepo, "main", "", sCfg)
+			if err != nil {
+				t.Fatalf("computeLiveGitHash: %v", err)
+			}
+			if _, err := RecordPendingReceipt(sRepo, "main", sHeadSHA, sTreeHash, false, []string{PassCodeReview, PassTriage}, sCfg, sResolveOpts); err != nil {
+				t.Fatalf("RecordPendingReceipt: %v", err)
+			}
+
+			// Observe "Gemini Neon (High)" resolved to max tier "frontier" / effort "high" for triage/fix-verify.
+			if err := RecordObservedSpawn(sRepo, ObservedSpawnEntry{
+				TreeHash:       sTreeHash,
+				Domain:         PassTriage,
+				LoadedSkill:    "stewardkit-tailored-triage",
+				Model:          "Gemini Neon (High)",
+				ResolvedTier:   config.ModelTierFrontier,
+				ResolvedEffort: config.EffortHigh,
+			}, sResolveOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(shared model): %v", err)
+			}
+
+			// 1. Stamping --model-tier flagship --effort high PASSES (model is explicitly configured in flagship).
+			if _, err := StampPass(ctx, sRepo, StampOptions{
+				BaseRef: "main", Pass: PassTriage, AgentID: "tri-shared", LoadedSkill: "triage",
+				ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh,
+				HomeDir: sHome, Config: sCfg,
+			}); err != nil {
+				t.Fatalf("StampPass(triage flagship/high with shared model): %v", err)
+			}
+			if _, err := StampPass(ctx, sRepo, StampOptions{
+				BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-shared", LoadedSkill: "code-review",
+				ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh,
+				HomeDir: sHome, Config: sCfg,
+			}); err != nil {
+				t.Fatalf("StampPass(code-review): %v", err)
+			}
+			if vres, err := VerifyReceipt(ctx, sRepo, VerifyOptions{BaseRef: "main", HomeDir: sHome, Config: sCfg}); err != nil || !vres.OK {
+				t.Fatalf("VerifyReceipt(triage flagship/high with shared model) = (%+v, %v), want OK", vres, err)
+			}
+
+			// 2. Stamping --model-tier frontier --effort high PASSES (matches ResolvedTier directly).
+			if _, err := StampPass(ctx, sRepo, StampOptions{
+				BaseRef: "main", Pass: PassTriage, AgentID: "tri-shared", LoadedSkill: "triage",
+				ModelTier: config.ModelTierFrontier, Effort: config.EffortHigh,
+				HomeDir: sHome, Config: sCfg,
+			}); err != nil {
+				t.Fatalf("StampPass(triage frontier/high with shared model): %v", err)
+			}
+
+			// 3. Stamping --model-tier standard --effort high FAILS CLOSED ("Gemini Neon (High)" is NOT in standard).
+			if _, err := StampPass(ctx, sRepo, StampOptions{
+				BaseRef: "main", Pass: PassTriage, AgentID: "tri-shared", LoadedSkill: "triage",
+				ModelTier: config.ModelTierStandard, Effort: config.EffortHigh,
+				HomeDir: sHome, Config: sCfg,
+			}); err == nil || !strings.Contains(err.Error(), "contradicts observed spawn model") || !strings.Contains(err.Error(), "Gemini Neon (High)") {
+				t.Errorf("StampPass(triage standard/high with shared model) err = %v, want contradiction diagnostic", err)
+			}
+
+			// 4. Stamping --model-tier flagship --effort xhigh FAILS CLOSED (effort cross-check stays strictly exact).
+			if _, err := StampPass(ctx, sRepo, StampOptions{
+				BaseRef: "main", Pass: PassTriage, AgentID: "tri-shared", LoadedSkill: "triage",
+				ModelTier: config.ModelTierFlagship, Effort: config.EffortXHigh,
+				HomeDir: sHome, Config: sCfg,
+			}); err == nil || !strings.Contains(err.Error(), "contradicts observed spawn model") || !strings.Contains(err.Error(), "resolved effort") {
+				t.Errorf("StampPass(triage flagship/xhigh with shared model) err = %v, want effort contradiction diagnostic", err)
+			}
+
+			// 5. Also verify pre-commit fix-verify stamps & verifies cleanly with flagship/high on the same shared model.
+			writeTestFile(t, filepath.Join(sRepo, "src", "shared.go"), "package src\nfunc Shared() int { return 2 }\n")
+			runGit(t, sRepo, "add", "src/shared.go")
+			_, _, sPreTreeHash, _, err := computeLiveGitHash(ctx, sRepo, "main", "", sCfg)
+			if err != nil {
+				t.Fatalf("computeLiveGitHash(pre-commit): %v", err)
+			}
+			if err := RecordObservedSpawn(sRepo, ObservedSpawnEntry{
+				TreeHash:       sPreTreeHash,
+				Domain:         PassTriage,
+				LoadedSkill:    "stewardkit-tailored-triage",
+				Model:          "Gemini Neon (High)",
+				ResolvedTier:   config.ModelTierFrontier,
+				ResolvedEffort: config.EffortHigh,
+			}, sResolveOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(fix-verify shared model): %v", err)
+			}
+			oneSib := 1
+			if _, err := StampPass(ctx, sRepo, StampOptions{
+				BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-shared", LoadedSkill: "triage",
+				ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, SiblingsChecked: &oneSib,
+				HomeDir: sHome, Config: sCfg,
+			}); err != nil {
+				t.Fatalf("StampPass(fix-verify flagship/high with shared model): %v", err)
+			}
+			if ok, detail, err := VerifyPreCommitFixVerify(ctx, sRepo, VerifyOptions{BaseRef: "main", HomeDir: sHome, Config: sCfg}); err != nil || !ok {
+				t.Fatalf("VerifyPreCommitFixVerify(flagship/high with shared model) = (%v, %q, %v), want true", ok, detail, err)
+			}
+		})
+	})
+
+	t.Run("C2_coordinator_ack_pending_lifecycle", func(t *testing.T) {
+		repo, home, _ := initTestRepo(t, "strict", "subagents")
+		resolveOpts := config.ResolveOptions{HomeDir: home}
+		baseTime := time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
+
+		// Absent initially.
+		got, active, err := ReadCoordinatorAckPending(repo, baseTime, resolveOpts)
+		if err != nil || active || got != nil {
+			t.Fatalf("ReadCoordinatorAckPending(initial) = (%+v, %v, %v), want (nil, false, nil)", got, active, err)
+		}
+
+		// Write latch.
+		if err := WriteCoordinatorAckPending(repo, CoordinatorAckPending{
+			Event:     "PreCompact",
+			Phase:     "escalated",
+			Tier:      config.ModelTierFlagship,
+			Effort:    config.EffortHigh,
+			Reason:    "Round 2+ escalation",
+			CreatedAt: baseTime.Format(time.RFC3339),
+		}, resolveOpts); err != nil {
+			t.Fatalf("WriteCoordinatorAckPending: %v", err)
+		}
+
+		// Active within 2-minute TTL.
+		got, active, err = ReadCoordinatorAckPending(repo, baseTime.Add(90*time.Second), resolveOpts)
+		if err != nil || !active || got == nil {
+			t.Fatalf("ReadCoordinatorAckPending(within TTL) = (%+v, %v, %v), want active", got, active, err)
+		}
+		if got.Event != "PreCompact" || got.Phase != "escalated" || got.Tier != config.ModelTierFlagship || got.Effort != config.EffortHigh {
+			t.Errorf("unexpected CoordinatorAckPending: %+v", got)
+		}
+
+		// Auto-ignored after 2-minute TTL.
+		got, active, err = ReadCoordinatorAckPending(repo, baseTime.Add(DefaultCoordinatorAckTTL+time.Second), resolveOpts)
+		if err != nil || active || got != nil {
+			t.Fatalf("ReadCoordinatorAckPending(expired) = (%+v, %v, %v), want (nil, false, nil)", got, active, err)
+		}
+
+		// Clear removes cleanly and is idempotent.
+		if err := ClearCoordinatorAckPending(repo, resolveOpts); err != nil {
+			t.Fatalf("ClearCoordinatorAckPending(first): %v", err)
+		}
+		if err := ClearCoordinatorAckPending(repo, resolveOpts); err != nil {
+			t.Fatalf("ClearCoordinatorAckPending(idempotent): %v", err)
+		}
+		got, active, err = ReadCoordinatorAckPending(repo, baseTime.Add(10*time.Second), resolveOpts)
+		if err != nil || active || got != nil {
+			t.Fatalf("ReadCoordinatorAckPending(after clear) = (%+v, %v, %v), want (nil, false, nil)", got, active, err)
 		}
 	})
 }

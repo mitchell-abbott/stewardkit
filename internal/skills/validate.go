@@ -755,7 +755,9 @@ func ValidateTailoredSkillContent(
 	}
 	validateStubMarkers(parsedBody.bodyLines, parsedBody.lineInFence, parsedBody.lineSection, addErr)
 
-	// Gate D: Secret-leakage (raw + decoded frontmatter scalars) & live stack-grounding checks.
+	// Gate D: Secret-leakage (raw + decoded frontmatter scalars), concrete vendor model name ban,
+	// & live stack-grounding checks.
+	validateNoVendorModelNamesInBody(fmResult.bodyLines, addErr)
 	secretFound := hasEmbeddedSecret(content)
 	if !secretFound {
 		for _, val := range fmResult.decodedValues {
@@ -1185,7 +1187,17 @@ func validateStrictFrontmatter(
 	}
 
 	// Validate optional recommended_model_tier and recommended_effort (optional on legacy skills;
-	// strict canonical lowercase enum + domain anti-weakening minimum floor when present).
+	// strict canonical lowercase enum + symmetric pair + domain anti-weakening minimum floor when present).
+	_, hasTierKey := fmMap["recommended_model_tier"]
+	_, hasEffortKey := fmMap["recommended_effort"]
+	if hasTierKey != hasEffortKey {
+		addErr(
+			"invalid_frontmatter_field",
+			"",
+			"frontmatter must specify both 'recommended_model_tier' and 'recommended_effort' together, or omit both",
+		)
+		fieldErr = true
+	}
 	floorDomain := out.meta.Domain
 	if floorDomain == "" {
 		floorDomain = expectedDomain
@@ -1534,6 +1546,41 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 	res.scopeText = scopeBuilder.String()
 	res.visibleBody = visibleBuilder.String()
 	return res
+}
+
+// concreteVendorModelTokens is the closed list of concrete vendor model names
+// banned from committed/tailored SKILL.md Markdown bodies (Spec §1/§2).
+var concreteVendorModelTokens = []string{
+	"gemini neon",
+	"gemini helium",
+	"gemini carbon",
+	"gemini hydrogen",
+	"claude opus",
+	"claude sonnet",
+	"claude haiku",
+	"claude fable",
+	"gpt-5",
+	"gpt-4",
+	"o3-pro",
+}
+
+func validateNoVendorModelNamesInBody(
+	bodyLines []string,
+	addErr func(code, section, msg string),
+) {
+	if len(bodyLines) == 0 {
+		return
+	}
+	lowerBody := strings.ToLower(strings.Join(bodyLines, "\n"))
+	for _, tok := range concreteVendorModelTokens {
+		if containsTokenFold(lowerBody, tok) {
+			addErr(
+				"vendor_model_name",
+				"",
+				fmt.Sprintf("tailored skill Markdown body must not embed concrete vendor model name %q; use abstract tier/effort guidance instead", sanitizeFact(tok)),
+			)
+		}
+	}
 }
 
 func matchesStubMarker(line string) bool {

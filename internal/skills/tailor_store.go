@@ -875,6 +875,62 @@ func ExceedsAgeDays(now, gen time.Time, maxDays int) bool {
 	return days == int64(maxDays) && (remSec > 0 || dNsec > 0)
 }
 
+// inspectStrictTierEffortFrontmatter parses the YAML frontmatter block with
+// yaml.v4 to enforce Gate A's strict plain-scalar and symmetric pair rules for
+// recommended_model_tier / recommended_effort so store loading and skills validate
+// never disagree.
+func inspectStrictTierEffortFrontmatter(text string) (hasTier, hasEffort bool, errMsg string) {
+	cleaned := strings.TrimPrefix(text, "\ufeff")
+	lines := splitFrontmatterLines(cleaned)
+	if len(lines) == 0 || strings.TrimRight(lines[0], " \t") != "---" {
+		return false, false, ""
+	}
+	endIdx := -1
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimRight(lines[i], " \t") == "---" {
+			endIdx = i
+			break
+		}
+	}
+	if endIdx < 0 {
+		return false, false, ""
+	}
+	dec := yaml.NewDecoder(strings.NewReader(strings.Join(lines[1:endIdx], "\n")))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil || doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return false, false, ""
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return false, false, ""
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		kn := root.Content[i]
+		vn := root.Content[i+1]
+		lowerKey := strings.ToLower(kn.Value)
+		if lowerKey != "recommended_model_tier" && lowerKey != "recommended_effort" {
+			continue
+		}
+		if lowerKey == "recommended_model_tier" {
+			hasTier = true
+		} else {
+			hasEffort = true
+		}
+		if kn.Value != lowerKey {
+			return hasTier, hasEffort, fmt.Sprintf("frontmatter key %q must use canonical lowercase %q", sanitizeFact(kn.Value), sanitizeFact(lowerKey))
+		}
+		if vn.Kind != yaml.ScalarNode || vn.Anchor != "" || vn.Style&yaml.TaggedStyle != 0 ||
+			vn.Line > kn.Line || vn.LineComment != "" ||
+			vn.Tag != "!!str" || vn.Style != 0 || vn.Value == "" || strings.ContainsAny(vn.Value, "\r\n") {
+			return hasTier, hasEffort, fmt.Sprintf("frontmatter %q must be a canonical lowercase single-line plain scalar (got %q)", sanitizeFact(lowerKey), sanitizeFact(vn.Value))
+		}
+	}
+	if hasTier != hasEffort {
+		return hasTier, hasEffort, "frontmatter must specify both 'recommended_model_tier' and 'recommended_effort' together, or omit both"
+	}
+	return hasTier, hasEffort, ""
+}
+
 // evaluateTailoredContent parses tailored YAML frontmatter and evaluates freshness
 // against live fingerprint and ttlDays.
 func evaluateTailoredContent(
@@ -934,6 +990,9 @@ func evaluateTailoredContent(
 	meta.Domain = slug
 	if expectedDomain != "" && slug != expectedDomain {
 		return finish(meta, FreshnessInvalid, fmt.Sprintf("frontmatter domain %q does not match expected domain %q", prescreens.RedactSecretsInText(slug), prescreens.RedactSecretsInText(expectedDomain)))
+	}
+	if _, _, strictErr := inspectStrictTierEffortFrontmatter(text); strictErr != "" {
+		return finish(meta, FreshnessInvalid, strictErr)
 	}
 	minTier, minEffort := DomainMinFloor(slug)
 	if modelTierRaw != "" {

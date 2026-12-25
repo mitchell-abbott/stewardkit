@@ -334,15 +334,19 @@ func (a *App) newSkillsListCommand() *cobra.Command {
 
 func (a *App) newSkillsMatchCommand() *cobra.Command {
 	var (
-		fromDiff     bool
-		baseFlag     string
-		repoFlag     string
-		limitFlag    int
-		harnessFlags []string
-		domainFlags  []string
-		presetFlag   string
-		cacheDirFlag string
-		common       homeJSONFlags
+		fromDiff                 bool
+		baseFlag                 string
+		prevSHAFlag              string
+		roundFlag                int
+		sameSpotConflictFlag     bool
+		keptSecurityFindingsFlag bool
+		repoFlag                 string
+		limitFlag                int
+		harnessFlags             []string
+		domainFlags              []string
+		presetFlag               string
+		cacheDirFlag             string
+		common                   homeJSONFlags
 	)
 
 	cmd := &cobra.Command{
@@ -357,6 +361,12 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 			hasDomains := cmd.Flags().Changed("domain")
 			crewMode := hasPreset || hasDomains
 
+			hasDiffOnlyFlags := cmd.Flags().Changed("base") ||
+				cmd.Flags().Changed("prev-sha") ||
+				cmd.Flags().Changed("round") ||
+				cmd.Flags().Changed("same-spot-conflict") ||
+				cmd.Flags().Changed("kept-security-findings")
+
 			if crewMode {
 				if hasQueryArgs {
 					return a.emitError("skills match", &skills.SkillsError{Msg: "cannot combine positional query with --preset or --domain"}, common.asJSON)
@@ -364,8 +374,8 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 				if fromDiff {
 					return a.emitError("skills match", &skills.SkillsError{Msg: "cannot combine --from-diff with --preset or --domain"}, common.asJSON)
 				}
-				if cmd.Flags().Changed("base") {
-					return a.emitError("skills match", &skills.SkillsError{Msg: "cannot combine --base with --preset or --domain"}, common.asJSON)
+				if hasDiffOnlyFlags {
+					return a.emitError("skills match", &skills.SkillsError{Msg: "cannot combine --from-diff escalation/base flags with --preset or --domain"}, common.asJSON)
 				}
 				if hasPreset && strings.TrimSpace(presetFlag) == "" {
 					return a.emitError("skills match", &skills.SkillsError{Msg: "--preset must be non-empty"}, common.asJSON)
@@ -383,6 +393,12 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 				if cmd.Flags().Changed("base") && !fromDiff {
 					return a.emitError("skills match", &skills.SkillsError{Msg: "--base requires --from-diff"}, common.asJSON)
 				}
+				if hasDiffOnlyFlags && !fromDiff {
+					return a.emitError("skills match", &skills.SkillsError{Msg: "--prev-sha, --round, --same-spot-conflict, and --kept-security-findings require --from-diff"}, common.asJSON)
+				}
+			}
+			if cmd.Flags().Changed("round") && roundFlag < 0 {
+				return a.emitError("skills match", &skills.SkillsError{Msg: "--round must be >= 0"}, common.asJSON)
 			}
 
 			effectiveLimit := skills.DefaultMatchLimit
@@ -445,10 +461,14 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 
 			if fromDiff {
 				opts := skills.MatchFromDiffOptions{
-					Harnesses:        selectedHarnesses,
-					HomeDir:          homeDir,
-					Limit:            skills.Int(effectiveLimit),
-					CacheDirOverride: strings.TrimSpace(cacheDirFlag),
+					Harnesses:            selectedHarnesses,
+					HomeDir:              homeDir,
+					Limit:                skills.Int(effectiveLimit),
+					CacheDirOverride:     strings.TrimSpace(cacheDirFlag),
+					PrevSHA:              strings.TrimSpace(prevSHAFlag),
+					Round:                roundFlag,
+					SameSpotConflict:     sameSpotConflictFlag,
+					KeptSecurityFindings: keptSecurityFindingsFlag,
 				}
 				applyChangedFlag(cmd.Flags(), "base", baseFlag, &opts.BaseRef)
 				changedPaths, routing, inventory, err := skills.MatchSkillsFromDiff(cmd.Context(), repo, opts)
@@ -652,6 +672,10 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 
 	cmd.Flags().BoolVar(&fromDiff, "from-diff", false, "Infer domains from non-exempt changed files in the current git diff and working tree.")
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref for --from-diff (default: configured git.default_branch).")
+	cmd.Flags().StringVar(&prevSHAFlag, "prev-sha", "", "Previous sweep commit SHA for --from-diff (enables debugger auto-routing and Round 2+/3+ escalation).")
+	cmd.Flags().IntVar(&roundFlag, "round", 0, "Current sweep round number for --from-diff (Round >= 2 routes debugger; Round >= 3 escalates coordinator).")
+	cmd.Flags().BoolVar(&sameSpotConflictFlag, "same-spot-conflict", false, "Signal a same-spot conflict resolution for --from-diff coordinator escalation.")
+	cmd.Flags().BoolVar(&keptSecurityFindingsFlag, "kept-security-findings", false, "Signal kept security findings for --from-diff coordinator escalation.")
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
 	cmd.Flags().IntVar(&limitFlag, "limit", 0, "Maximum number of ranked matches to return per query/domain (default: 5, or 3 with --from-diff/--preset/--domain).")
 	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, fmt.Sprintf("Filter to specific harness ID(s) (%s; repeatable or comma-separated; falls back to STEWARDKIT_HARNESS).", strings.Join(config.ValidHarnesses, ", ")))

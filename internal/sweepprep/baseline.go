@@ -1066,6 +1066,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		OwnerCheckinRequired:     simp.ownerCheckin,
 		SimplifyReport:           simp.report,
 		SpecialistRouting:        simp.routing,
+		ConfigWarnings:           cfg.ConfigWarnings,
 	})
 
 	var bundlePath *string

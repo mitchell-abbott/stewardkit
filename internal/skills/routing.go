@@ -424,23 +424,24 @@ type MatchFromPathsOptions struct {
 // Limit defaults to DefaultDiffMatchLimit (3) if Limit == nil; if non-nil and
 // *Limit < 1 it returns SkillsError("limit must be >= 1").
 type MatchFromDiffOptions struct {
-	BaseRef            *string
-	Harnesses          []string
-	HomeDir            string
-	Limit              *int
-	IncludeWorkingTree *bool
-	Env                map[string]string
-	Platform           string
-	CacheDirOverride   string
-	Now                *time.Time
-	PrevSHA            string
-	OpenFindings       int
-	Round              int
-	SameSpotConflict   bool
-	IsPlanning         bool
-	IsBaseline         bool
-	ForceVerifierAudit bool
-	ForceReleaseAudit  bool
+	BaseRef              *string
+	Harnesses            []string
+	HomeDir              string
+	Limit                *int
+	IncludeWorkingTree   *bool
+	Env                  map[string]string
+	Platform             string
+	CacheDirOverride     string
+	Now                  *time.Time
+	PrevSHA              string
+	OpenFindings         int
+	Round                int
+	SameSpotConflict     bool
+	KeptSecurityFindings bool
+	IsPlanning           bool
+	IsBaseline           bool
+	ForceVerifierAudit   bool
+	ForceReleaseAudit    bool
 }
 
 // Int returns a pointer to v for optional integer options fields.
@@ -2166,6 +2167,7 @@ func MatchSkillsFromDiff(
 			PrevSHA:               strings.TrimSpace(opts.PrevSHA),
 			OpenFindings:          opts.OpenFindings,
 			SecurityAuditRequired: auditEval.SecurityAuditRequired,
+			KeptSecurityFindings:  opts.KeptSecurityFindings,
 			StrictProfile:         cfg.Profile == "strict",
 			IsBaseline:            opts.IsBaseline,
 		},

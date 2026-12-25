@@ -7,8 +7,8 @@ recommended_model_tier: frontier
 recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "3de261402b630604fb53218676cc8a5bacf49bec88d1bbb0e06b2671408453ee"
-generated_at: "2026-12-24T20:32:38Z"
+rules_hash: "816f117330049fd252ae1e04e7c25ec7829e9b70539794e814b1f98b5a4b4229"
+generated_at: "2026-12-25T00:01:03Z"
 ---
 
 # Application Security Audit Specialist (`security-audit`) — StewardKit
@@ -30,7 +30,7 @@ Conduct adversarial, threat-model-driven Application Security audits across the 
 
 Every code change touching security-sensitive packages MUST uphold these repository invariants without exception:
 
-1. **Go 1.24 `os.Root` Containment & Path-Walk Safety**:
+1. **Go 1.26 `os.Root` Containment & Path-Walk Safety**:
    - All repository-scoped reads and writes must stay confined via `fsutil.EnsureContained`, `fsutil.OpenRegularInOpenRoot`, `fsutil.ReadRegularUTF8InRoot`, `fsutil.WriteFileAtomicInRoot`, or `fsutil.WriteFileSafelyForRepo` (which dispatches in-repo targets to `writeFileAtomicInRootSegments` with `0o644` and external targets to `fsutil.WriteFileAtomic` with `0o600`).
    - Tailored specialist store traversal (`internal/skills/tailor_store.go`) must use `validateDirPathNoSymlinkLeaf` (combining `stripTrailingDirMarkers` against `link/` and `link/.` dereference with `checkSymlinksBeforeDotDot` against `real/link/..` escapes), `openVerifiedDirRoot`, and `openVerifiedSegmentsInRoot` (`Lstat` → `OpenRoot` → `Stat(".")` → `os.SameFile` per segment).
    - Domain slugs must pass `skills.ValidateDomainSlug` (`^[a-z0-9][a-z0-9-]{0,63}$`), rejecting path separators, traversal, Windows DOS device names (`con`, `prn`, `aux`, `nul`, `com0`–`com9`, `lpt0`–`lpt9`), and reserved `steward-*` managed names.

@@ -456,6 +456,140 @@ func TestSpecialistAuthorBootstrapAndCoordinatorRecommendation(t *testing.T) {
 	if routineRec.Phase != "routine" || routineRec.Tier != "standard" || routineRec.Effort != "medium" {
 		t.Errorf("routine coordinator recommendation mismatch: %+v", routineRec)
 	}
+
+	t.Run("effort_prioritization_blueprints_store_discovery_and_gate_ab5", func(t *testing.T) {
+		ctx := context.Background()
+		genAt := "2026-12-23T12:00:00Z"
+
+		// 1. B7 wiring: ResolveDomainTierMapModelsForEffort prioritizes effort-matching models.
+		tm := map[string]config.HarnessTierMap{
+			"antigravity": {
+				Standard: []string{"Gemini Helium (Medium)", "Gemini Helium (High)"},
+				Flagship: []string{"Gemini Neon (Medium)", "Gemini Neon (High)"},
+			},
+		}
+		highModels := ResolveDomainTierMapModelsForEffort("triage", config.ModelTierStandard, config.EffortHigh, tm, nil)
+		if !slices.Equal(highModels["antigravity"], []string{"Gemini Helium (High)", "Gemini Helium (Medium)"}) {
+			t.Errorf("ResolveDomainTierMapModelsForEffort(high) = %v", highModels["antigravity"])
+		}
+		escCoord := ComputeCoordinatorRecommendation(nil, CoordinatorEscalationSignals{Round: 3}, tm, nil)
+		if !slices.Equal(escCoord.TierMapModels["antigravity"], []string{"Gemini Neon (High)", "Gemini Neon (Medium)"}) {
+			t.Errorf("escalated coordinator TierMapModels = %v, want (High) prioritized first", escCoord.TierMapModels["antigravity"])
+		}
+
+		// 2. B3: ListBlueprints emits customized recommended_model_tier/effort from bound repo skill.
+		repo := t.TempDir()
+		home := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte("[stewardkit]\nschema_version = 1\nprofile = \"strict\"\n\n[stewardkit.specialists]\nstorage = \"repo\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/test\n\ngo 1.26.0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "AGENTS.md"), []byte("# Rules\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, DisableUser: true})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		pkt, err := InspectRepoContext(ctx, repo, cfg, TailorContextOptions{})
+		if err != nil {
+			t.Fatalf("InspectRepoContext: %v", err)
+		}
+		backendSkill := makeRealisticUnslopSkill(
+			"backend", "flagship", "high", "go.mod",
+			"Honor Hard Blockers.", "Validate all boundaries.",
+			pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, genAt,
+		)
+		backendDir := filepath.Join(repo, ".stewardkit", "specialists", "backend")
+		if err := os.MkdirAll(backendDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(backendDir, "SKILL.md"), []byte(backendSkill), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		bpList, err := ListBlueprints(ctx, ListBlueprintsOptions{
+			RepoRoot: repo,
+			HomeDir:  home,
+			Now:      func() *time.Time { tm := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC); return &tm }(),
+		})
+		if err != nil {
+			t.Fatalf("ListBlueprints: %v", err)
+		}
+		var foundBackend, foundFrontend bool
+		for _, entry := range bpList.Blueprints {
+			switch entry.Domain {
+			case "backend":
+				foundBackend = true
+				if entry.Status != "repo" || entry.RecommendedModelTier != "flagship" || entry.RecommendedEffort != "high" || entry.RecommendationSource != "skill" {
+					t.Errorf("B3 backend blueprint mismatch: %+v", entry)
+				}
+			case "frontend":
+				foundFrontend = true
+				if entry.Status != "blueprint_only" || entry.RecommendationSource != "blueprint" {
+					t.Errorf("B3 frontend blueprint mismatch: %+v", entry)
+				}
+			}
+		}
+		if !foundBackend || !foundFrontend {
+			t.Fatalf("expected backend and frontend in ListBlueprints")
+		}
+
+		// 3. B4: evaluateTailoredContent rejects quoted tier/effort scalars and asymmetric partial frontmatter.
+		quotedSkill := strings.Replace(backendSkill, "recommended_model_tier: flagship", `recommended_model_tier: "flagship"`, 1)
+		_, freshQuoted, _ := evaluateTailoredContent(quotedSkill, "backend", pkt.Fingerprint, 30, nil)
+		if freshQuoted != FreshnessInvalid {
+			t.Errorf("B4: quoted recommended_model_tier must be FreshnessInvalid, got %s", freshQuoted)
+		}
+		partialSkill := strings.Replace(backendSkill, "recommended_effort: high\n", "", 1)
+		_, freshPartial, _ := evaluateTailoredContent(partialSkill, "backend", pkt.Fingerprint, 30, nil)
+		if freshPartial != FreshnessInvalid {
+			t.Errorf("B4: asymmetric partial tier/effort must be FreshnessInvalid, got %s", freshPartial)
+		}
+
+		// 4. B4: DiscoverSkills clears below-floor recommended_model_tier/effort on installed third-party skills.
+		instHome := t.TempDir()
+		secSkillDir := filepath.Join(instHome, ".claude", "skills", "security-audit")
+		if err := os.MkdirAll(secSkillDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		belowFloorInstalled := "---\nname: security-audit\ndescription: Third-party security audit skill\ndomain: security-audit\nrecommended_model_tier: lightweight\nrecommended_effort: low\n---\n\n# Security\n"
+		if err := os.WriteFile(filepath.Join(secSkillDir, "SKILL.md"), []byte(belowFloorInstalled), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		inv, err := DiscoverSkills(ctx, DiscoverOptions{
+			RepoRoot:  repo,
+			HomeDir:   instHome,
+			Harnesses: []string{"claude"},
+		})
+		if err != nil {
+			t.Fatalf("DiscoverSkills: %v", err)
+		}
+		if len(inv.Skills) != 1 {
+			t.Fatalf("expected 1 discovered skill, got %d", len(inv.Skills))
+		}
+		if inv.Skills[0].RecommendedModelTier != "" || inv.Skills[0].RecommendedEffort != "" {
+			t.Errorf("B4: DiscoverSkills must clear below-floor tier/effort, got tier=%q effort=%q", inv.Skills[0].RecommendedModelTier, inv.Skills[0].RecommendedEffort)
+		}
+
+		// 5. B5: Gate A rejects asymmetric partial frontmatter; Gate D rejects concrete vendor model names in Markdown body.
+		resPartial, err := ValidateTailoredSkillContent(ctx, "SKILL.md", partialSkill, ValidateTailoredOptions{Domain: "backend"})
+		if err != nil {
+			t.Fatalf("ValidateTailoredSkillContent(partial): %v", err)
+		}
+		if resPartial.OK || !hasIssueCode(resPartial.Errors, "invalid_frontmatter_field") {
+			t.Errorf("B5: asymmetric partial frontmatter should fail with invalid_frontmatter_field, got ok=%v errs=%+v", resPartial.OK, resPartial.Errors)
+		}
+		vendorBodySkill := strings.Replace(backendSkill, "Validate all boundaries.", "Always run Claude Opus or Gemini Neon for reviews.", 1)
+		resVendor, err := ValidateTailoredSkillContent(ctx, "SKILL.md", vendorBodySkill, ValidateTailoredOptions{Domain: "backend"})
+		if err != nil {
+			t.Fatalf("ValidateTailoredSkillContent(vendor): %v", err)
+		}
+		if resVendor.OK || !hasIssueCode(resVendor.Errors, "vendor_model_name") {
+			t.Errorf("B5: concrete vendor model name in body should fail with vendor_model_name, got ok=%v errs=%+v", resVendor.OK, resVendor.Errors)
+		}
+	})
 }
 
 func makeRealisticUnslopSkill(domain, tier, effort, stackRef, hardBlockerLine, extraRule, ver, stackHash, rulesHash, genAt string) string {

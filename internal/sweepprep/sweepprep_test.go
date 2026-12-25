@@ -8410,7 +8410,6 @@ func TestRenderCoordinatorCitationDynamicBacktickFence(t *testing.T) {
 }
 
 func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t *testing.T) {
-	t.Parallel()
 	ctx := context.Background()
 	home := t.TempDir()
 	repo := t.TempDir()
@@ -8589,5 +8588,282 @@ func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t
 		if len(payload.SiblingSurface) != 1 {
 			t.Errorf("expected JSON payload SiblingSurface len=1, got %+v", payload.SiblingSurface)
 		}
+	})
+
+	t.Run("C1_pre_commit_spec_and_skill_contract_drift_alert", func(t *testing.T) {
+		md := RenderPreCommitBundle(PreCommitRenderInput{
+			Mode:    "project",
+			Profile: "strict",
+			Branch:  "feat/contract-check",
+			BaseRef: "main",
+			ReviewableFiles: []ChangedFile{
+				{Status: "M", Path: "internal/hooks/guard.go"},
+				{Status: "M", Path: "skills/steward-init/SKILL.md"},
+				{Status: "M", Path: "rules/AGENTS.md"},
+				{Status: "M", Path: "pkg/normal.go"},
+			},
+			DiffStat: " 4 files changed",
+			DiffText: "diff --git a/rules/AGENTS.md b/rules/AGENTS.md\n",
+		})
+		for _, want := range []string{
+			"## Spec & Skill-Contract Drift Alert",
+			"`internal/hooks/guard.go`",
+			"`skills/steward-init/SKILL.md`",
+			"`rules/AGENTS.md`",
+			"MUST return **`FAIL`**",
+			"explicit owner approval",
+		} {
+			if !strings.Contains(md, want) {
+				t.Errorf("pre-commit bundle missing %q:\n%s", want, md)
+			}
+		}
+
+		nonContractMD := RenderPreCommitBundle(PreCommitRenderInput{
+			Mode:    "project",
+			Profile: "strict",
+			Branch:  "feat/normal-code",
+			BaseRef: "main",
+			ReviewableFiles: []ChangedFile{
+				{Status: "M", Path: "internal/sweepprep/render.go"},
+				{Status: "M", Path: "pkg/normal.go"},
+			},
+			DiffStat: " 2 files changed",
+			DiffText: "diff --git a/pkg/normal.go b/pkg/normal.go\n",
+		})
+		if strings.Contains(nonContractMD, "## Spec & Skill-Contract Drift Alert") {
+			t.Errorf("unexpected Spec & Skill-Contract Drift Alert for non-contract paths:\n%s", nonContractMD)
+		}
+	})
+
+	t.Run("B9_same_spot_conflict_and_kept_security_findings_helpers", func(t *testing.T) {
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		runGitTest(t, repo, "checkout", "-b", "feat/b9-signals")
+		writeFile(t, filepath.Join(repo, "pkg", "worker.go"), "package pkg\nfunc Work() int { return 1 }\n")
+		runGitTest(t, repo, "add", "pkg/worker.go")
+		runGitTest(t, repo, "commit", "-m", "add worker")
+
+		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			SkipChecks:       true,
+			SameSpotConflict: true,
+			HomeDir:          home,
+			DiskUsageFn:      ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(SameSpotConflict): %v", err)
+		}
+		if rep.SpecialistRouting == nil || rep.SpecialistRouting.CoordinatorRecommendation == nil {
+			t.Fatalf("expected SpecialistRouting.CoordinatorRecommendation, got %+v", rep.SpecialistRouting)
+		}
+		if rep.SpecialistRouting.CoordinatorRecommendation.Phase != "escalated" {
+			t.Errorf("CoordinatorRecommendation.Phase = %q, want escalated for SameSpotConflict", rep.SpecialistRouting.CoordinatorRecommendation.Phase)
+		}
+
+		// Unit-test helper invariants directly for KeptSecurityFindings and Round inference.
+		if !hasOpenSecurityFinding([]findings.FindingItem{{ID: "F1", Category: "security-audit", Status: "open"}}) {
+			t.Errorf("hasOpenSecurityFinding should return true for open security-audit finding")
+		}
+		if hasOpenSecurityFinding([]findings.FindingItem{{ID: "F2", Category: "security-audit", Status: "closed"}}) {
+			t.Errorf("hasOpenSecurityFinding should return false for closed security finding")
+		}
+		if !receiptHasKeptSecurityFindings(&sweepreceipt.SweepReceipt{
+			Stamps: []sweepreceipt.PassStamp{{Pass: sweepreceipt.PassSecurityAudit, Findings: 1, SeverityTally: "0/1/0/0"}},
+		}) {
+			t.Errorf("receiptHasKeptSecurityFindings should return true when security-audit stamp has findings > 0")
+		}
+		if receiptHasKeptSecurityFindings(&sweepreceipt.SweepReceipt{
+			Stamps: []sweepreceipt.PassStamp{{Pass: sweepreceipt.PassSecurityAudit, Findings: 0, SeverityTally: "0/0/0/0"}},
+		}) {
+			t.Errorf("receiptHasKeptSecurityFindings should return false for clean 0/0/0/0 security-audit stamp")
+		}
+		if got := inferSweepRound("abc1234", &findings.FindingsListResult{
+			NonConvergenceWarnings: []findings.NonConvergenceWarning{{Rounds: []int{1, 2}}},
+		}); got != 3 {
+			t.Errorf("inferSweepRound(prevSHA, R1-R2) = %d, want 3", got)
+		}
+		if got := inferSweepRound("abc1234", nil); got != 2 {
+			t.Errorf("inferSweepRound(prevSHA, nil) = %d, want 2", got)
+		}
+	})
+
+	t.Run("C3_user_config_warnings_surfaced_near_tier_map", func(t *testing.T) {
+		warnings := []string{
+			"user_config_masked: XDG_CONFIG_HOME points to temp dir /tmp/.config with no stewardkit/config.toml",
+			"user_config_inaccessible: permission denied reading ~/.config/stewardkit/config.toml",
+		}
+		sr := &skills.DiffSkillRouting{
+			CoordinatorRecommendation: &skills.CoordinatorRecommendation{
+				Phase:  "routine",
+				Tier:   "standard",
+				Effort: "medium",
+				Reason: "routine orchestration",
+			},
+		}
+
+		handoffMD := RenderHandoffBundle(HandoffRenderInput{
+			Mode:              "project",
+			Profile:           "strict",
+			Branch:            "feat/c3",
+			BaseRef:           "main",
+			SpecialistRouting: sr,
+			ConfigWarnings:    warnings,
+		})
+		for _, want := range []string{
+			"> **Warning (User Config):** user_config_masked:",
+			"> **Warning (User Config):** user_config_inaccessible:",
+		} {
+			if !strings.Contains(handoffMD, want) {
+				t.Errorf("RenderHandoffBundle missing %q:\n%s", want, handoffMD)
+			}
+		}
+
+		preCommitMD := RenderPreCommitBundle(PreCommitRenderInput{
+			Mode:              "project",
+			Profile:           "strict",
+			Branch:            "feat/c3",
+			BaseRef:           "main",
+			SpecialistRouting: nil,
+			ConfigWarnings:    warnings,
+		})
+		if !strings.Contains(preCommitMD, "## User Config Warnings") || !strings.Contains(preCommitMD, "user_config_masked:") {
+			t.Errorf("RenderPreCommitBundle(--no-skills) missing User Config Warnings:\n%s", preCommitMD)
+		}
+
+		t.Run("baseline_and_simplify_scope_render_warnings", func(t *testing.T) {
+			wantWarnings := []string{
+				"> **Warning (User Config):** user_config_masked:",
+				"> **Warning (User Config):** user_config_inaccessible:",
+			}
+
+			baselineWithSkillsMD := RenderBaselineBundle(BaselineRenderInput{
+				Mode:              "project",
+				Profile:           "strict",
+				Branch:            "feat/c3",
+				HeadSHA:           "deadbeef",
+				Chunks:            []BaselineChunk{{Index: 1, Subsystem: "pkg", Files: []string{"pkg/a.go"}, SpecialistRouting: sr}},
+				SpecialistRouting: sr,
+				ConfigWarnings:    warnings,
+			})
+			for _, want := range wantWarnings {
+				if !strings.Contains(baselineWithSkillsMD, want) {
+					t.Errorf("RenderBaselineBundle(with skills) missing %q:\n%s", want, baselineWithSkillsMD)
+				}
+			}
+
+			baselineNoSkillsMD := RenderBaselineBundle(BaselineRenderInput{
+				Mode:           "project",
+				Profile:        "strict",
+				Branch:         "feat/c3",
+				HeadSHA:        "deadbeef",
+				ConfigWarnings: warnings,
+			})
+			if !strings.Contains(baselineNoSkillsMD, "## User Config Warnings") {
+				t.Errorf("RenderBaselineBundle(--no-skills) missing ## User Config Warnings:\n%s", baselineNoSkillsMD)
+			}
+			for _, want := range wantWarnings {
+				if !strings.Contains(baselineNoSkillsMD, want) {
+					t.Errorf("RenderBaselineBundle(--no-skills) missing %q:\n%s", want, baselineNoSkillsMD)
+				}
+			}
+
+			simplifyWithSkillsMD := renderSimplifyScopeBundle(simplifyScopeRenderInput{
+				Mode:              "project",
+				Profile:           "strict",
+				Branch:            "feat/c3",
+				HeadSHA:           "deadbeef",
+				SpecialistRouting: sr,
+				ConfigWarnings:    warnings,
+			})
+			for _, want := range wantWarnings {
+				if !strings.Contains(simplifyWithSkillsMD, want) {
+					t.Errorf("renderSimplifyScopeBundle(with skills) missing %q:\n%s", want, simplifyWithSkillsMD)
+				}
+			}
+
+			simplifyNoSkillsMD := renderSimplifyScopeBundle(simplifyScopeRenderInput{
+				Mode:           "project",
+				Profile:        "strict",
+				Branch:         "feat/c3",
+				HeadSHA:        "deadbeef",
+				ConfigWarnings: warnings,
+			})
+			if !strings.Contains(simplifyNoSkillsMD, "## User Config Warnings") {
+				t.Errorf("renderSimplifyScopeBundle(--no-skills) missing ## User Config Warnings:\n%s", simplifyNoSkillsMD)
+			}
+			for _, want := range wantWarnings {
+				if !strings.Contains(simplifyNoSkillsMD, want) {
+					t.Errorf("renderSimplifyScopeBundle(--no-skills) missing %q:\n%s", want, simplifyNoSkillsMD)
+				}
+			}
+		})
+
+		t.Run("PrepareBaselineSweep_and_prepareSimplifyScopeSweep_user_config_masked", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("XDG_CONFIG_HOME masking check is POSIX-only")
+			}
+			home, repo := initProjectRepo(t, t.TempDir(), nil)
+			writeFile(t, filepath.Join(repo, "pkg", "worker.go"), "package pkg\nfunc Work() int { return 1 }\n")
+			runGitTest(t, repo, "add", "pkg/worker.go")
+			runGitTest(t, repo, "commit", "-m", "add worker")
+
+			maskedXDG := filepath.Join(t.TempDir(), "masked-xdg")
+			if err := os.MkdirAll(maskedXDG, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", home)
+			t.Setenv("XDG_CONFIG_HOME", maskedXDG)
+
+			noSkills := false
+			baseRep, err := PrepareBaselineSweep(context.Background(), repo, BaselineOptions{
+				SkipChecks:  true,
+				DiskUsageFn: ampleDisk,
+			})
+			if err != nil {
+				t.Fatalf("PrepareBaselineSweep(with skills): %v", err)
+			}
+			if !strings.Contains(baseRep.BundleMarkdown, "> **Warning (User Config):** user_config_masked:") {
+				t.Errorf("PrepareBaselineSweep(with skills) missing user_config_masked warning:\n%s", baseRep.BundleMarkdown)
+			}
+
+			baseNoSkillsRep, err := PrepareBaselineSweep(context.Background(), repo, BaselineOptions{
+				SkipChecks:    true,
+				IncludeSkills: &noSkills,
+				DiskUsageFn:   ampleDisk,
+			})
+			if err != nil {
+				t.Fatalf("PrepareBaselineSweep(--no-skills): %v", err)
+			}
+			if !strings.Contains(baseNoSkillsRep.BundleMarkdown, "## User Config Warnings") ||
+				!strings.Contains(baseNoSkillsRep.BundleMarkdown, "> **Warning (User Config):** user_config_masked:") {
+				t.Errorf("PrepareBaselineSweep(--no-skills) missing user_config_masked warning:\n%s", baseNoSkillsRep.BundleMarkdown)
+			}
+
+			simpRep, err := prepareSimplifyScopeSweep(context.Background(), repo, SweepOptions{
+				SkipChecks:  true,
+				Simplify:    true,
+				ScopePaths:  []string{"pkg/worker.go"},
+				DiskUsageFn: ampleDisk,
+			})
+			if err != nil {
+				t.Fatalf("prepareSimplifyScopeSweep(with skills): %v", err)
+			}
+			if !strings.Contains(simpRep.BundleMarkdown, "> **Warning (User Config):** user_config_masked:") {
+				t.Errorf("prepareSimplifyScopeSweep(with skills) missing user_config_masked warning:\n%s", simpRep.BundleMarkdown)
+			}
+
+			simpNoSkillsRep, err := prepareSimplifyScopeSweep(context.Background(), repo, SweepOptions{
+				SkipChecks:    true,
+				Simplify:      true,
+				ScopePaths:    []string{"pkg/worker.go"},
+				IncludeSkills: &noSkills,
+				DiskUsageFn:   ampleDisk,
+			})
+			if err != nil {
+				t.Fatalf("prepareSimplifyScopeSweep(--no-skills): %v", err)
+			}
+			if !strings.Contains(simpNoSkillsRep.BundleMarkdown, "## User Config Warnings") ||
+				!strings.Contains(simpNoSkillsRep.BundleMarkdown, "> **Warning (User Config):** user_config_masked:") {
+				t.Errorf("prepareSimplifyScopeSweep(--no-skills) missing user_config_masked warning:\n%s", simpNoSkillsRep.BundleMarkdown)
+			}
+		})
 	})
 }

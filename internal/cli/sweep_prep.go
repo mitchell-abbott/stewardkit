@@ -252,6 +252,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 		forcePerformanceAudit bool
 		forceVerifierAudit    bool
 		forceReleaseAudit     bool
+		sameSpotConflict      bool
 		harnessFlags          []string
 		cacheDirFlag          string
 		common                homeJSONFlags
@@ -427,6 +428,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				ForcePerformanceAudit: forcePerformanceAudit,
 				ForceVerifierAudit:    forceVerifierAudit,
 				ForceReleaseAudit:     forceReleaseAudit,
+				SameSpotConflict:      sameSpotConflict,
 				Harnesses:             selectedHarnesses,
 				CacheDirOverride:      strings.TrimSpace(cacheDirFlag),
 			})
@@ -655,6 +657,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&forcePerformanceAudit, "force-performance-audit", false, "Force the performance audit pass regardless of detected surfaces or bar.performance_audit_mode.")
 	cmd.Flags().BoolVar(&forceVerifierAudit, "force-verifier-audit", false, "Force the verifier pass regardless of detected surfaces or bar.verifier_audit_mode.")
 	cmd.Flags().BoolVar(&forceReleaseAudit, "force-release-audit", false, "Force the release-manager pass regardless of detected surfaces or bar.release_audit_mode.")
+	cmd.Flags().BoolVar(&sameSpotConflict, "same-spot-conflict", false, "Signal that multiple review passes or findings conflict on the same code spot, escalating coordinator model tier.")
 	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, fmt.Sprintf("Filter rendered tier_map and installed-skill discovery to specific harness ID(s) (%s; repeatable or comma-separated; falls back to STEWARDKIT_HARNESS).", strings.Join(config.ValidHarnesses, ", ")))
 	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override tailored-specialist cache root directory.")
 	common.bind(cmd.Flags(), "Output sweep-prep summary as JSON.")

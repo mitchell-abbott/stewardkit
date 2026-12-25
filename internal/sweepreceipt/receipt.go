@@ -2,6 +2,7 @@ package sweepreceipt
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -256,7 +257,15 @@ func evaluateStampModelFloor(pass string, st PassStamp, cfg *config.Config) (iss
 			effortAdvisory = "omitted effort"
 		}
 	case effort == config.EffortFallback:
-		effortAdvisory = "effort=fallback"
+		if requireFlags && profile == "strict" && hasTierMap && minEffort != config.EffortLow && fallbackReason == "" {
+			issues = append(issues, fmt.Sprintf(
+				"pass %s stamped effort=fallback without --fallback-reason while tier_map is configured (minimum floor: %s)",
+				pass,
+				minEffort,
+			))
+		} else {
+			effortAdvisory = "effort=fallback"
+		}
 	case !config.IsValidEffortLevel(effort):
 		issues = append(issues, fmt.Sprintf(
 			"pass %s has invalid effort %q (expected one of %s, %s)",
@@ -589,31 +598,14 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 		return nil, err
 	}
 	fallbackReason := strings.TrimSpace(opts.FallbackReason)
-	if requireFlags, hasTierMap, profile := requiresModelFlags(cfg); requireFlags {
-		minTier, minEffort := skills.DomainMinFloor(passFloorDomain(pass))
-		if modelTier == "" {
-			return nil, newReceiptError(
-				"pass %s requires --model-tier (minimum floor: %s) under profile=%s",
-				pass,
-				minTier,
-				profile,
-			)
-		}
-		if effort == "" {
-			return nil, newReceiptError(
-				"pass %s requires --effort (minimum floor: %s) under profile=%s",
-				pass,
-				minEffort,
-				profile,
-			)
-		}
-		if modelTier == config.ModelTierFallback && profile == "strict" && hasTierMap && minTier != config.ModelTierLightweight && fallbackReason == "" {
-			return nil, newReceiptError(
-				"pass %s stamped model_tier=fallback without --fallback-reason while tier_map is configured (minimum floor: %s)",
-				pass,
-				minTier,
-			)
-		}
+	floorIssues, _ := evaluateStampModelFloor(pass, PassStamp{
+		Pass:           pass,
+		ModelTier:      modelTier,
+		Effort:         effort,
+		FallbackReason: fallbackReason,
+	}, cfg)
+	if len(floorIssues) > 0 {
+		return nil, newReceiptError("%s", strings.Join(floorIssues, "; "))
 	}
 	loadedSkill := strings.TrimSpace(opts.LoadedSkill)
 	if skillErr := evaluateStampLoadedSkill(pass, PassStamp{Pass: pass, LoadedSkill: loadedSkill}, cfg); skillErr != "" {
@@ -628,6 +620,18 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 	resolvedBase, resolvedHead, treeHash, _, err := computeLiveGitHash(ctx, storeRepo, opts.BaseRef, "", cfg)
 	if err != nil {
 		return nil, err
+	}
+
+	observedSpawns, err := loadObservedSpawnsFromStore(loc)
+	if err != nil {
+		return nil, err
+	}
+	if spawnIssues := evaluateObservedSpawnMatch(pass, PassStamp{
+		Pass:      pass,
+		ModelTier: modelTier,
+		Effort:    effort,
+	}, treeHash, observedSpawns, cfg); len(spawnIssues) > 0 {
+		return nil, newReceiptError("%s", strings.Join(spawnIssues, "; "))
 	}
 
 	rec, _, found, err := readReceiptFromStore(loc, treeHash)
@@ -817,6 +821,10 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 	if err != nil {
 		return nil, err
 	}
+	observedSpawns, err := loadObservedSpawnsFromStore(loc)
+	if err != nil {
+		return nil, err
+	}
 	if !found {
 		return &VerifyResult{
 			OK:                   false,
@@ -918,11 +926,16 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 		if len(floorWarnings) > 0 {
 			warnings = append(warnings, floorWarnings...)
 		}
+		if spawnIssues := evaluateObservedSpawnMatch(reqPass, st, treeHash, observedSpawns, cfg); len(spawnIssues) > 0 {
+			failedSet[reqPass] = true
+			issues = append(issues, spawnIssues...)
+		}
 	}
 
-	// Also enforce model/effort minimum floor on any non-required stamped pass
-	// (such as fix-verify mapped to triage's standard/high floor) so explicit
-	// post-compaction downgrades fail closed consistently.
+	// Also enforce model/effort minimum floor and observed spawn parity on any
+	// non-required stamped pass (such as fix-verify mapped to triage's
+	// standard/high floor) so explicit post-compaction downgrades fail closed
+	// consistently.
 	for _, passName := range canonicalPassOrder {
 		if slices.Contains(required, passName) {
 			continue
@@ -938,6 +951,10 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 		}
 		if len(floorWarnings) > 0 {
 			warnings = append(warnings, floorWarnings...)
+		}
+		if spawnIssues := evaluateObservedSpawnMatch(passName, st, treeHash, observedSpawns, cfg); len(spawnIssues) > 0 {
+			failedSet[passName] = true
+			issues = append(issues, spawnIssues...)
 		}
 	}
 
@@ -1084,6 +1101,14 @@ func VerifyPreCommitFixVerify(ctx context.Context, repoRoot string, opts VerifyO
 		), nil
 	}
 
+	observedSpawns, err := loadObservedSpawnsFromStore(loc)
+	if err != nil {
+		return false, "", err
+	}
+	if spawnIssues := evaluateObservedSpawnMatch(PassFixVerify, latestStamp, treeHash, observedSpawns, cfg); len(spawnIssues) > 0 {
+		return false, strings.Join(spawnIssues, "; "), nil
+	}
+
 	if !stampIsClean(latestStamp, cfg) {
 		if latestStamp.Findings != 0 {
 			return false, fmt.Sprintf(
@@ -1207,4 +1232,266 @@ func unionRequiredPasses(existing, incoming []string) []string {
 		}
 	}
 	return out
+}
+
+func firstResolveOpts(opts []config.ResolveOptions) config.ResolveOptions {
+	if len(opts) > 0 {
+		return opts[0]
+	}
+	return config.ResolveOptions{}
+}
+
+// ReadReceipt loads an existing sweep receipt for treeHash from the external
+// sweeps state directory without mutating disk. Returns (nil, false, nil) when
+// no receipt exists for treeHash.
+func ReadReceipt(repoRoot, mode, treeHash string, opts ...config.ResolveOptions) (*SweepReceipt, bool, error) {
+	if mode == config.ModeExcluded {
+		return nil, false, nil
+	}
+	loc, _, err := resolveStoreLocationForMode(repoRoot, mode, firstResolveOpts(opts))
+	if err != nil {
+		return nil, false, err
+	}
+	rec, _, found, err := readReceiptFromStore(loc, treeHash)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	return rec, true, nil
+}
+
+func loadObservedSpawnsFromStore(loc storeLocation) ([]ObservedSpawnEntry, error) {
+	rawText, fullPath, found, err := readFileFromStore(loc, spawnLogFileName, "observed spawn log")
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return []ObservedSpawnEntry{}, nil
+	}
+	var doc observedSpawnLog
+	if jerr := json.Unmarshal([]byte(rawText), &doc); jerr != nil {
+		return nil, wrapReceiptError(
+			jerr,
+			"corrupt observed spawn log JSON at %s: %s",
+			prescreens.RedactSecretsInText(fullPath),
+			prescreens.RedactSecretsInText(jerr.Error()),
+		)
+	}
+	if doc.SchemaVersion != CurrentSchemaVersion {
+		return nil, newReceiptError(
+			"unsupported observed spawn log schema_version %d at %s",
+			doc.SchemaVersion,
+			prescreens.RedactSecretsInText(fullPath),
+		)
+	}
+	if doc.Entries == nil {
+		return []ObservedSpawnEntry{}, nil
+	}
+	return doc.Entries, nil
+}
+
+// RecordObservedSpawn appends a permitted subagent/swarm spawn entry to the
+// bounded (<= 64 entries), os.Root-contained external `spawn_log.json` under
+// the repository's sweeps state directory.
+func RecordObservedSpawn(repoRoot string, entry ObservedSpawnEntry, opts ...config.ResolveOptions) error {
+	loc, _, err := resolveStoreLocationForMode(repoRoot, "", firstResolveOpts(opts))
+	if err != nil {
+		return err
+	}
+	entries, err := loadObservedSpawnsFromStore(loc)
+	if err != nil {
+		return err
+	}
+	norm := ObservedSpawnEntry{
+		Timestamp:      strings.TrimSpace(entry.Timestamp),
+		TreeHash:       strings.TrimSpace(entry.TreeHash),
+		Domain:         strings.ToLower(strings.TrimSpace(entry.Domain)),
+		LoadedSkill:    strings.TrimSpace(entry.LoadedSkill),
+		Model:          strings.TrimSpace(entry.Model),
+		ResolvedTier:   strings.ToLower(strings.TrimSpace(entry.ResolvedTier)),
+		ResolvedEffort: strings.ToLower(strings.TrimSpace(entry.ResolvedEffort)),
+	}
+	if norm.Timestamp == "" {
+		norm.Timestamp = time.Now().UTC().Format(time.RFC3339)
+	}
+	entries = append(entries, norm.RedactedCopy())
+	if len(entries) > maxObservedSpawns {
+		entries = entries[len(entries)-maxObservedSpawns:]
+	}
+	doc := observedSpawnLog{
+		SchemaVersion: CurrentSchemaVersion,
+		Entries:       entries,
+	}
+	_, err = writeJSONToStore(loc, spawnLogFileName, "observed spawn log", doc)
+	return err
+}
+
+// LoadObservedSpawns reads all recorded observed spawn entries from the
+// external `spawn_log.json` under the repository's sweeps state directory.
+// Returns an empty slice when no log file exists yet.
+func LoadObservedSpawns(repoRoot string, opts ...config.ResolveOptions) ([]ObservedSpawnEntry, error) {
+	loc, _, err := resolveStoreLocationForMode(repoRoot, "", firstResolveOpts(opts))
+	if err != nil {
+		return nil, err
+	}
+	return loadObservedSpawnsFromStore(loc)
+}
+
+func observedSpawnMatchesPass(entry ObservedSpawnEntry, pass string) bool {
+	dom := strings.ToLower(strings.TrimSpace(entry.Domain))
+	if dom == "" {
+		return false
+	}
+	return dom == pass || dom == passFloorDomain(pass)
+}
+
+func findMatchingObservedSpawn(pass, treeHash string, entries []ObservedSpawnEntry) (ObservedSpawnEntry, bool) {
+	if len(entries) == 0 {
+		return ObservedSpawnEntry{}, false
+	}
+	// Prefer newest entry matching exact NonExemptTreeHash.
+	if treeHash != "" {
+		for i := len(entries) - 1; i >= 0; i-- {
+			if strings.TrimSpace(entries[i].TreeHash) == treeHash && observedSpawnMatchesPass(entries[i], pass) {
+				return entries[i], true
+			}
+		}
+	}
+	// Fallback: newest active-sweep entry with empty TreeHash (never cross-match a different treeHash).
+	for i := len(entries) - 1; i >= 0; i-- {
+		if strings.TrimSpace(entries[i].TreeHash) == "" && observedSpawnMatchesPass(entries[i], pass) {
+			return entries[i], true
+		}
+	}
+	return ObservedSpawnEntry{}, false
+}
+
+func observedModelMatchesConfiguredTier(model, tier string, cfg *config.Config) bool {
+	if cfg == nil || len(cfg.Specialists.TierMap) == 0 {
+		return false
+	}
+	want := strings.TrimSpace(model)
+	if want == "" || !config.IsValidModelTier(tier) {
+		return false
+	}
+	for _, hm := range cfg.Specialists.TierMap {
+		for _, candidate := range hm.TierModels(tier) {
+			if strings.EqualFold(strings.TrimSpace(candidate), want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func evaluateObservedSpawnMatch(pass string, st PassStamp, treeHash string, entries []ObservedSpawnEntry, cfg *config.Config) []string {
+	obs, ok := findMatchingObservedSpawn(pass, treeHash, entries)
+	if !ok {
+		return nil
+	}
+	safeObsModel := prescreens.RedactSecretsInText(strings.TrimSpace(obs.Model))
+	if safeObsModel == "" {
+		safeObsModel = "(unknown)"
+	}
+	obsTier := strings.ToLower(strings.TrimSpace(obs.ResolvedTier))
+	obsEffort := strings.ToLower(strings.TrimSpace(obs.ResolvedEffort))
+	stampTier := strings.ToLower(strings.TrimSpace(st.ModelTier))
+	stampEffort := strings.ToLower(strings.TrimSpace(st.Effort))
+
+	var issues []string
+	if obsTier != "" && config.IsValidModelTier(obsTier) && stampTier != "" && stampTier != obsTier &&
+		!observedModelMatchesConfiguredTier(obs.Model, stampTier, cfg) {
+		issues = append(issues, fmt.Sprintf(
+			"pass %s stamped --model-tier %q contradicts observed spawn model %q (resolved tier %q); re-stamp with --model-tier %s",
+			pass,
+			prescreens.RedactSecretsInText(stampTier),
+			safeObsModel,
+			prescreens.RedactSecretsInText(obsTier),
+			obsTier,
+		))
+	}
+	if obsEffort != "" && config.IsValidEffortLevel(obsEffort) && stampEffort != "" && stampEffort != obsEffort {
+		issues = append(issues, fmt.Sprintf(
+			"pass %s stamped --effort %q contradicts observed spawn model %q (resolved effort %q); re-stamp with --effort %s",
+			pass,
+			prescreens.RedactSecretsInText(stampEffort),
+			safeObsModel,
+			prescreens.RedactSecretsInText(obsEffort),
+			obsEffort,
+		))
+	}
+	return issues
+}
+
+// WriteCoordinatorAckPending atomically persists the external
+// `coordinator_ack_pending.json` pause-and-verify latch inside the sweeps
+// state directory with zero repo footprint.
+func WriteCoordinatorAckPending(repoRoot string, pending CoordinatorAckPending, opts ...config.ResolveOptions) error {
+	loc, _, err := resolveStoreLocationForMode(repoRoot, "", firstResolveOpts(opts))
+	if err != nil {
+		return err
+	}
+	pending.SchemaVersion = CurrentSchemaVersion
+	if strings.TrimSpace(pending.CreatedAt) == "" {
+		pending.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	_, err = writeJSONToStore(loc, coordinatorAckFileName, "coordinator ack pending latch", pending)
+	return err
+}
+
+// ReadCoordinatorAckPending reads the external `coordinator_ack_pending.json`
+// pause-and-verify latch. Returns (nil, false, nil) when absent or expired
+// beyond DefaultCoordinatorAckTTL (2 minutes).
+func ReadCoordinatorAckPending(repoRoot string, now time.Time, opts ...config.ResolveOptions) (*CoordinatorAckPending, bool, error) {
+	loc, _, err := resolveStoreLocationForMode(repoRoot, "", firstResolveOpts(opts))
+	if err != nil {
+		return nil, false, err
+	}
+	rawText, fullPath, found, err := readFileFromStore(loc, coordinatorAckFileName, "coordinator ack pending latch")
+	if err != nil || !found {
+		return nil, false, err
+	}
+	var pending CoordinatorAckPending
+	if jerr := json.Unmarshal([]byte(rawText), &pending); jerr != nil {
+		return nil, false, wrapReceiptError(
+			jerr,
+			"corrupt coordinator ack pending latch JSON at %s: %s",
+			prescreens.RedactSecretsInText(fullPath),
+			prescreens.RedactSecretsInText(jerr.Error()),
+		)
+	}
+	if pending.SchemaVersion != CurrentSchemaVersion {
+		return nil, false, newReceiptError(
+			"unsupported coordinator ack pending latch schema_version %d at %s",
+			pending.SchemaVersion,
+			prescreens.RedactSecretsInText(fullPath),
+		)
+	}
+	createdAt, perr := time.Parse(time.RFC3339, strings.TrimSpace(pending.CreatedAt))
+	if perr != nil {
+		return nil, false, wrapReceiptError(
+			perr,
+			"invalid created_at timestamp in coordinator ack pending latch at %s: %s",
+			prescreens.RedactSecretsInText(fullPath),
+			prescreens.RedactSecretsInText(perr.Error()),
+		)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if now.Sub(createdAt) > DefaultCoordinatorAckTTL {
+		return nil, false, nil
+	}
+	cp := pending.RedactedCopy()
+	return &cp, true, nil
+}
+
+// ClearCoordinatorAckPending removes the external `coordinator_ack_pending.json`
+// latch from the verified os.Root sweeps state directory (idempotent when absent).
+func ClearCoordinatorAckPending(repoRoot string, opts ...config.ResolveOptions) error {
+	loc, _, err := resolveStoreLocationForMode(repoRoot, "", firstResolveOpts(opts))
+	if err != nil {
+		return err
+	}
+	_, _, err = removeRegularFileFromStore(loc, coordinatorAckFileName, "coordinator ack pending latch")
+	return err
 }

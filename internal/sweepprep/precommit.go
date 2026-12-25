@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -38,6 +39,39 @@ var binarySiblingExts = map[string]bool{
 
 func isBinarySiblingExt(relPath string) bool {
 	return binarySiblingExts[strings.ToLower(path.Ext(relPath))]
+}
+
+func isSpecOrSkillContractPath(relPath string) bool {
+	p := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(relPath))), "./")
+	if p == "rules/AGENTS.md" {
+		return true
+	}
+	if strings.HasPrefix(p, "internal/hooks/guard") && strings.HasSuffix(p, ".go") {
+		rest := strings.TrimPrefix(p, "internal/hooks/")
+		return !strings.Contains(rest, "/")
+	}
+	if strings.HasPrefix(p, "skills/steward-") && strings.HasSuffix(p, "/SKILL.md") {
+		mid := strings.TrimSuffix(strings.TrimPrefix(p, "skills/"), "/SKILL.md")
+		return mid != "" && !strings.Contains(mid, "/")
+	}
+	return false
+}
+
+func collectSpecContractDriftPaths(files []ChangedFile) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0)
+	for _, cf := range files {
+		if isSpecOrSkillContractPath(cf.Path) && !seen[cf.Path] {
+			seen[cf.Path] = true
+			out = append(out, cf.Path)
+		}
+		if cf.OldPath != nil && isSpecOrSkillContractPath(*cf.OldPath) && !seen[*cf.OldPath] {
+			seen[*cf.OldPath] = true
+			out = append(out, *cf.OldPath)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func collectPreCommitSiblingSurface(
@@ -1252,8 +1286,14 @@ func routePreCommitSpecialists(
 	verFiles := uniqueVerifierTriggerPaths(audit.verifierTriggers)
 	relFiles := uniqueReleaseTriggerPaths(audit.releaseTriggers)
 	openFindings := 0
+	keptSecurityFindings := false
+	round := 0
 	if priorFindings != nil {
 		openFindings = priorFindings.OpenCount
+		keptSecurityFindings = hasOpenSecurityFinding(priorFindings.Items)
+		if openFindings > 0 {
+			round = 2
+		}
 	}
 	routing, merr := skills.MatchSkillsFromPaths(audit.reviewablePaths, inventory, skills.MatchFromPathsOptions{
 		SecuritySensitive:    audit.securityAuditRequired,
@@ -1271,9 +1311,12 @@ func routePreCommitSpecialists(
 		IncludeDebugger:      openFindings > 0,
 		AutoDetectSupporting: true,
 		CoordinatorSignals: skills.CoordinatorEscalationSignals{
+			SameSpotConflict:      opts.SameSpotConflict,
+			Round:                 round,
 			OpenFindings:          openFindings,
 			SecurityAuditRequired: audit.securityAuditRequired,
 			StrictProfile:         cfg.Profile == "strict",
+			KeptSecurityFindings:  keptSecurityFindings,
 		},
 		Harnesses:        filterHarnesses,
 		Limit:            3,
@@ -1470,6 +1513,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		PriorFindings:            priorFindings,
 		PriorFindingsError:       priorFindingsErrNote,
 		SiblingSurface:           siblingSurface,
+		ConfigWarnings:           cfg.ConfigWarnings,
 	}, true)
 
 	var bundlePath *string

@@ -2658,7 +2658,7 @@ func isStewardkitUserConfigTamper(parsed parsedStewardkitCmd) (bool, string) {
 	switch sub := strings.ToLower(parsed.positionals[1]); sub {
 	case "init":
 		return true, "modifying user-level StewardKit policy via 'stewardkit user-config init' is forbidden for agent sessions (never weaken global workflow guardrails)"
-	case "backfill", "set-tier":
+	case "backfill":
 		if !parsed.dryRun {
 			return true, fmt.Sprintf("modifying user-level StewardKit policy via 'stewardkit user-config %s' is forbidden for agent sessions (never weaken global workflow guardrails)", sub)
 		}
