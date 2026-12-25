@@ -100,10 +100,11 @@ func (t *AllowOnceToken) RedactedCopy() AllowOnceToken {
 	}
 }
 
+type allowOnceTokenAlias AllowOnceToken
+
 // MarshalJSON serializes AllowOnceToken using SetEscapeHTML(false) and
 // defense-in-depth secret redaction.
 func (t AllowOnceToken) MarshalJSON() ([]byte, error) {
-	type allowOnceTokenAlias AllowOnceToken
 	return prescreens.MarshalJSONNoEscape(allowOnceTokenAlias(t.RedactedCopy()))
 }
 
@@ -179,10 +180,30 @@ func (r *AllowOnceResult) RedactedCopy() AllowOnceResult {
 }
 
 // MarshalJSON serializes AllowOnceResult using SetEscapeHTML(false) and
-// defense-in-depth secret redaction.
+// single-pass defense-in-depth secret redaction.
 func (r AllowOnceResult) MarshalJSON() ([]byte, error) {
-	type allowOnceResultAlias AllowOnceResult
-	return prescreens.MarshalJSONNoEscape(allowOnceResultAlias(r.RedactedCopy()))
+	rc := r.RedactedCopy()
+	var token *allowOnceTokenAlias
+	if rc.Token != nil {
+		tk := allowOnceTokenAlias(*rc.Token)
+		token = &tk
+	}
+	wire := struct {
+		OK        bool                 `json:"ok"`
+		Mode      string               `json:"mode"`
+		Granted   bool                 `json:"granted"`
+		Consumed  bool                 `json:"consumed"`
+		TokenPath string               `json:"token_path,omitempty"`
+		Token     *allowOnceTokenAlias `json:"token,omitempty"`
+	}{
+		OK:        rc.OK,
+		Mode:      rc.Mode,
+		Granted:   rc.Granted,
+		Consumed:  rc.Consumed,
+		TokenPath: rc.TokenPath,
+		Token:     token,
+	}
+	return prescreens.MarshalJSONNoEscape(wire)
 }
 
 // GrantAllowOnce creates and atomically persists a single-use, time-bounded

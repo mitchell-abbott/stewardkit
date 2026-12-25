@@ -166,10 +166,11 @@ func (s *PassStamp) RedactedCopy() PassStamp {
 	}
 }
 
+type passStampAlias PassStamp
+
 // MarshalJSON serializes PassStamp using SetEscapeHTML(false) and defense-in-depth
 // secret redaction.
 func (s PassStamp) MarshalJSON() ([]byte, error) {
-	type passStampAlias PassStamp
 	return prescreens.MarshalJSONNoEscape(passStampAlias(s.RedactedCopy()))
 }
 
@@ -222,10 +223,39 @@ func (r *SweepReceipt) RedactedCopy() SweepReceipt {
 }
 
 // MarshalJSON serializes SweepReceipt using SetEscapeHTML(false), guaranteed
-// non-nil slices (`[]`, never `null`), and defense-in-depth secret redaction.
+// non-nil slices (`[]`, never `null`), and single-pass defense-in-depth secret redaction.
 func (r SweepReceipt) MarshalJSON() ([]byte, error) {
-	type sweepReceiptAlias SweepReceipt
-	return prescreens.MarshalJSONNoEscape(sweepReceiptAlias(r.RedactedCopy()))
+	rc := r.RedactedCopy()
+	stamps := make([]passStampAlias, len(rc.Stamps))
+	for i := range rc.Stamps {
+		stamps[i] = passStampAlias(rc.Stamps[i])
+	}
+	wire := struct {
+		SchemaVersion        int              `json:"schema_version"`
+		RepoID               string           `json:"repo_id"`
+		BaseRef              string           `json:"base_ref"`
+		HeadSHA              string           `json:"head_sha"`
+		NonExemptTreeHash    string           `json:"non_exempt_tree_hash"`
+		Profile              string           `json:"profile"`
+		OrchestrationMode    string           `json:"orchestration_mode"`
+		RequiredReviewPasses []string         `json:"required_review_passes"`
+		Stamps               []passStampAlias `json:"stamps"`
+		CreatedAt            string           `json:"created_at,omitempty"`
+		UpdatedAt            string           `json:"updated_at"`
+	}{
+		SchemaVersion:        rc.SchemaVersion,
+		RepoID:               rc.RepoID,
+		BaseRef:              rc.BaseRef,
+		HeadSHA:              rc.HeadSHA,
+		NonExemptTreeHash:    rc.NonExemptTreeHash,
+		Profile:              rc.Profile,
+		OrchestrationMode:    rc.OrchestrationMode,
+		RequiredReviewPasses: rc.RequiredReviewPasses,
+		Stamps:               stamps,
+		CreatedAt:            rc.CreatedAt,
+		UpdatedAt:            rc.UpdatedAt,
+	}
+	return prescreens.MarshalJSONNoEscape(wire)
 }
 
 // StampOptions configures StampPass.
@@ -490,10 +520,11 @@ func (e *ObservedSpawnEntry) RedactedCopy() ObservedSpawnEntry {
 	}
 }
 
+type observedSpawnEntryAlias ObservedSpawnEntry
+
 // MarshalJSON serializes ObservedSpawnEntry using SetEscapeHTML(false) and
 // defense-in-depth secret redaction.
 func (e ObservedSpawnEntry) MarshalJSON() ([]byte, error) {
-	type observedSpawnEntryAlias ObservedSpawnEntry
 	return prescreens.MarshalJSONNoEscape(observedSpawnEntryAlias(e.RedactedCopy()))
 }
 
@@ -520,8 +551,19 @@ func (l *observedSpawnLog) RedactedCopy() observedSpawnLog {
 }
 
 func (l observedSpawnLog) MarshalJSON() ([]byte, error) {
-	type observedSpawnLogAlias observedSpawnLog
-	return prescreens.MarshalJSONNoEscape(observedSpawnLogAlias(l.RedactedCopy()))
+	rc := l.RedactedCopy()
+	entries := make([]observedSpawnEntryAlias, len(rc.Entries))
+	for i := range rc.Entries {
+		entries[i] = observedSpawnEntryAlias(rc.Entries[i])
+	}
+	wire := struct {
+		SchemaVersion int                       `json:"schema_version"`
+		Entries       []observedSpawnEntryAlias `json:"entries"`
+	}{
+		SchemaVersion: rc.SchemaVersion,
+		Entries:       entries,
+	}
+	return prescreens.MarshalJSONNoEscape(wire)
 }
 
 // CoordinatorAckPending is the persisted external pause-and-verify latch stored

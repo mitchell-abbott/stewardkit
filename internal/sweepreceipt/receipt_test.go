@@ -1,6 +1,7 @@
 package sweepreceipt
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -4005,6 +4006,158 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 		if _, statErr := os.Stat(filepath.Join(loc.storeDir, oversizeFile)); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("writeJSONToStore(>maxReceiptBytes) unexpectedly wrote file on disk: statErr=%v", statErr)
 		}
+
+		// 1b. Root-sink invariant: writeRawJSONToStore rejects > maxReceiptBytes fail-closed without writing to disk.
+		oversizeRawFile := "oversize_raw_test.json"
+		oversizeRaw := bytes.Repeat([]byte("a"), int(maxReceiptBytes)+1)
+		if _, err := writeRawJSONToStore(loc, oversizeRawFile, "oversize raw payload", oversizeRaw); !errors.As(err, &recErr) ||
+			!strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("writeRawJSONToStore(>maxReceiptBytes) err = %v, want *ReceiptError exceeding max size", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(loc.storeDir, oversizeRawFile)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("writeRawJSONToStore(>maxReceiptBytes) unexpectedly wrote file on disk: statErr=%v", statErr)
+		}
+
+		// 1c. PERF-1 O(N) single-pass front-trimming & byte-identical wire parity:
+		// Seed 50 front-small + 13 rear-large entries in spawn_log.json (<= maxReceiptBytes),
+		// then append 1 large incoming entry with HTML chars and a secret token.
+		t.Run("PERF1_single_pass_spawn_log_trimming_and_wire_parity", func(t *testing.T) {
+			perfRepo, perfHome, _ := initTestRepo(t, "strict", "subagents")
+			perfResolve := config.ResolveOptions{HomeDir: perfHome}
+			perfLoc, _, err := resolveStoreLocationForMode(perfRepo, config.ModeProject, perfResolve)
+			if err != nil {
+				t.Fatalf("resolveStoreLocationForMode: %v", err)
+			}
+
+			// Verify empty-entries [] fallback on observedSpawnLog.MarshalJSON.
+			emptyRaw, err := (observedSpawnLog{SchemaVersion: CurrentSchemaVersion, Entries: nil}).MarshalJSON()
+			if err != nil {
+				t.Fatalf("observedSpawnLog(nil).MarshalJSON: %v", err)
+			}
+			wantEmpty := fmt.Sprintf(`{"schema_version":%d,"entries":[]}`, CurrentSchemaVersion)
+			if string(emptyRaw) != wantEmpty {
+				t.Fatalf("observedSpawnLog(nil).MarshalJSON() = %s, want %s", string(emptyRaw), wantEmpty)
+			}
+
+			// 6 fields * 512 * \u0001 + 60 * \u0001 in Timestamp ~= 19.0 KiB per large entry:
+			// 50 small (~8.5 KiB) + 13 rear-large (~246.6 KiB) = ~255.1 KiB <= 256 KiB.
+			// Appending 1 more ~19.0 KiB entry pushes total to ~274.1 KiB > 256 KiB,
+			// forcing front-trimming across all 50 small entries and into the rear-large entries.
+			secretTok := "ghp_" + "1234567890abcdef1234567890abcdef1234"
+			largeField := strings.Repeat("\x01", maxTelemetryFieldRunes)
+			tsPad := strings.Repeat("\x01", 60)
+			seedEntries := make([]ObservedSpawnEntry, 0, maxObservedSpawns-1)
+			for i := range 50 {
+				seedEntries = append(seedEntries, ObservedSpawnEntry{
+					Timestamp:      fmt.Sprintf("2026-12-25T00:00:%02dZ", i),
+					Domain:         PassCodeReview,
+					LoadedSkill:    fmt.Sprintf("small-%02d", i),
+					Model:          "Gemini Helium (Medium)",
+					ResolvedTier:   config.ModelTierStandard,
+					ResolvedEffort: config.EffortMedium,
+				})
+			}
+			for i := range 13 {
+				modelVal := largeField
+				if i == 12 {
+					// Include an unredacted secret and HTML chars in an existing on-disk entry
+					// to verify single-pass redaction + SetEscapeHTML(false) on loaded entries.
+					modelVal = "existing <tag>&" + secretTok + strings.Repeat("\x01", maxTelemetryFieldRunes-60)
+				}
+				seedEntries = append(seedEntries, ObservedSpawnEntry{
+					Timestamp:      fmt.Sprintf("2026-12-25T01:00:%02dZ", i) + tsPad,
+					TreeHash:       largeField,
+					Domain:         largeField,
+					LoadedSkill:    largeField,
+					Model:          modelVal,
+					ResolvedTier:   largeField,
+					ResolvedEffort: largeField,
+				})
+			}
+			// Persist seed directly using writeRawJSONToStore with raw JSON so the existing
+			// entry's unredacted secret is actually on disk before RecordObservedSpawn runs.
+			seedJSON, err := prescreens.MarshalJSONNoEscape(struct {
+				SchemaVersion int                       `json:"schema_version"`
+				Entries       []observedSpawnEntryAlias `json:"entries"`
+			}{
+				SchemaVersion: CurrentSchemaVersion,
+				Entries: func() []observedSpawnEntryAlias {
+					out := make([]observedSpawnEntryAlias, len(seedEntries))
+					for i := range seedEntries {
+						out[i] = observedSpawnEntryAlias(seedEntries[i])
+					}
+					return out
+				}(),
+			})
+			if err != nil {
+				t.Fatalf("marshal seed spawn_log: %v", err)
+			}
+			if int64(len(seedJSON)+1) > maxReceiptBytes {
+				t.Fatalf("seed spawn_log size %d exceeds maxReceiptBytes %d", len(seedJSON)+1, maxReceiptBytes)
+			}
+			if _, err := writeRawJSONToStore(perfLoc, spawnLogFileName, "seed observed spawn log", seedJSON); err != nil {
+				t.Fatalf("writeRawJSONToStore(seed): %v", err)
+			}
+
+			incoming := ObservedSpawnEntry{
+				Timestamp:      "2026-12-25T02:00:00Z" + tsPad,
+				TreeHash:       largeField,
+				Domain:         largeField,
+				LoadedSkill:    "newest<skill>&" + secretTok + strings.Repeat("\x01", maxTelemetryFieldRunes-60),
+				Model:          "newest<model>&ok" + strings.Repeat("\x01", maxTelemetryFieldRunes-20),
+				ResolvedTier:   largeField,
+				ResolvedEffort: largeField,
+			}
+			if err := RecordObservedSpawn(perfRepo, config.ModeProject, incoming, perfResolve); err != nil {
+				t.Fatalf("RecordObservedSpawn(mixed 50+13+1): %v", err)
+			}
+
+			diskPath := filepath.Join(perfLoc.storeDir, spawnLogFileName)
+			diskBytes, err := os.ReadFile(diskPath)
+			if err != nil {
+				t.Fatalf("ReadFile(spawn_log.json): %v", err)
+			}
+			if int64(len(diskBytes)) > maxReceiptBytes {
+				t.Fatalf("spawn_log.json size = %d, want <= %d", len(diskBytes), maxReceiptBytes)
+			}
+			if !utf8.Valid(diskBytes) {
+				t.Fatalf("spawn_log.json is not valid UTF-8")
+			}
+			if bytes.Contains(diskBytes, []byte(secretTok)) {
+				t.Fatalf("spawn_log.json leaked raw secret token")
+			}
+			if bytes.Contains(diskBytes, []byte(`\u003c`)) || bytes.Contains(diskBytes, []byte(`\u003e`)) || bytes.Contains(diskBytes, []byte(`\u0026`)) {
+				t.Fatalf("spawn_log.json HTML-escaped <, >, or &")
+			}
+			if !bytes.Contains(diskBytes, []byte("newest<model>&ok")) || !bytes.Contains(diskBytes, []byte("existing <tag>&")) {
+				t.Fatalf("spawn_log.json did not preserve unescaped HTML characters on existing/newest entries")
+			}
+
+			loaded, err := LoadObservedSpawns(perfRepo, config.ModeProject, perfResolve)
+			if err != nil {
+				t.Fatalf("LoadObservedSpawns: %v", err)
+			}
+			if len(loaded) == 0 || len(loaded) >= 14 {
+				t.Fatalf("expected all 50 small + >=1 rear-large entries trimmed (0 < len < 14), got %d", len(loaded))
+			}
+			newest := loaded[len(loaded)-1]
+			if !strings.HasPrefix(newest.Timestamp, "2026-12-25T02:00:00Z") || !strings.HasPrefix(newest.Model, "newest<model>&ok") {
+				t.Fatalf("newest entry not preserved: %+v", newest)
+			}
+
+			// Byte-identical parity with observedSpawnLog.MarshalJSON() + '\n'.
+			wantBytes, err := (observedSpawnLog{
+				SchemaVersion: CurrentSchemaVersion,
+				Entries:       loaded,
+			}).MarshalJSON()
+			if err != nil {
+				t.Fatalf("observedSpawnLog.MarshalJSON: %v", err)
+			}
+			wantBytes = append(wantBytes, '\n')
+			if !bytes.Equal(diskBytes, wantBytes) {
+				t.Fatalf("spawn_log.json bytes differ from observedSpawnLog.MarshalJSON() + '\\n' (got %d bytes, want %d bytes)", len(diskBytes), len(wantBytes))
+			}
+		})
 
 		// 2. RecordObservedSpawn: >256 KiB Model + 64 large multi-byte UTF-8 entries keep
 		// spawn_log.json <= maxReceiptBytes and readable by LoadObservedSpawns/StampPass/VerifyReceipt.

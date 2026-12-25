@@ -1,6 +1,7 @@
 package sweepreceipt
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1363,21 +1364,43 @@ func RecordObservedSpawn(repoRoot, mode string, entry ObservedSpawnEntry, opts .
 	if len(entries) > maxObservedSpawns {
 		entries = entries[len(entries)-maxObservedSpawns:]
 	}
-	doc := observedSpawnLog{
-		SchemaVersion: CurrentSchemaVersion,
-		Entries:       entries,
-	}
-	for len(doc.Entries) > 0 {
-		payload, merr := prescreens.MarshalJSONNoEscape(doc)
+
+	prefix := fmt.Sprintf(`{"schema_version":%d,"entries":[`, CurrentSchemaVersion)
+	const suffix = "]}\n"
+	encoded := make([][]byte, len(entries))
+	totalBytes := len(prefix) + len(suffix)
+	for i := range entries {
+		raw, merr := prescreens.MarshalJSONNoEscape(observedSpawnEntryAlias(entries[i].RedactedCopy()))
 		if merr != nil {
 			return wrapReceiptError(merr, "unable to encode observed spawn log JSON: %s", prescreens.RedactSecretsInText(merr.Error()))
 		}
-		if int64(len(payload)+1) <= maxReceiptBytes {
-			break
+		encoded[i] = raw
+		totalBytes += len(raw)
+		if i > 0 {
+			totalBytes++ // comma separator
 		}
-		doc.Entries = doc.Entries[1:]
 	}
-	_, err = writeJSONToStore(loc, spawnLogFileName, "observed spawn log", doc)
+
+	start := 0
+	for start < len(encoded) && int64(totalBytes) > maxReceiptBytes {
+		totalBytes -= len(encoded[start])
+		if start+1 < len(encoded) {
+			totalBytes-- // comma separating encoded[start] from encoded[start+1]
+		}
+		start++
+	}
+
+	var buf bytes.Buffer
+	buf.Grow(totalBytes)
+	buf.WriteString(prefix)
+	for i := start; i < len(encoded); i++ {
+		if i > start {
+			buf.WriteByte(',')
+		}
+		buf.Write(encoded[i])
+	}
+	buf.WriteString(suffix)
+	_, err = writeRawJSONToStore(loc, spawnLogFileName, "observed spawn log", buf.Bytes())
 	return err
 }
 
