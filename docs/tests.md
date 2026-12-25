@@ -115,6 +115,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestOrchestrationModeLocalAndUserOverridesOnStrictRepo`: Verifies that local and user `orchestration_mode` overrides apply cleanly on top of a strict shared repository configuration without weakening team policies.
 - `TestOrchestrationModeSweepPrepPreCommitContract`: Verifies `sweep-prep --pre-commit` routing, pause enforcement, triage specialist prioritization, and bundle rendering across `subagents`, `auto`, and `single-agent` modes both with and without installed specialist skills.
 - `TestOrchestrationModeMatrixSweepPrepSimplify`: Verifies `sweep-prep --simplify` across diff, scoped, and baseline modes for every `orchestration_mode` (`subagents`, `auto`, `single-agent`), confirming `single-agent` omits `triage` and never pauses while `subagents` and `auto` route `refactoring` and `triage` and enforce pause semantics when `tailor_missing` is disabled with unmatched required specialists.
+- `TestOrchestrationModeMatrixArchitectSpecAndHooksGuard`: Verifies Architect Spec CLI access and non-blocking `hooks guard` missing-spec advisory behavior across all orchestration modes (`subagents`, `auto`, and `single-agent`).
 
 ### internal/cli/pr2_cli_test.go
 
@@ -136,6 +137,12 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestSkillsCacheCLI`: Verifies `skills cache` default listing in JSON and human table modes (including flags before subcommand), `skills cache prune` removing stale and invalid entries while retaining fresh entries, `skills cache clear` removing cached skills without mutating repository files, subsequent empty-cache listing, and Excluded Mode fail-closed errors.
 - `TestSkillsTailorRound2CLIRegressions`: Verifies CLI regressions covering hermetic `--home` isolation, pre-expansion trailing-separator rejection on `tailor-brief --out` and `validate`, fail-closed empty `--harness` and `--harnesses` handling across `promote`, `list`, and `match`, nonexistent `--repo` failure in `cache clear` and `promote`, CWD file-shadowing immunity for domain promotion, invalid or reserved domain slug error routing, and `skills sync-metadata` CLI behavior (`--dry-run`, live JSON and table output, idempotency, secret redaction, and `storage = "cache"` fail-closed handling).
 - `TestSkillsValidateBatchCLI`: Verifies `stewardkit skills validate --all-repo` and `--all-cache` (with `--cache-dir` and `--strict-fingerprint`) across human and JSON outputs, empty stores, failing entries, Global Mode `--all-repo` refusal, Excluded Mode fail-closed errors, and usage-error rejection of incompatible flag combinations.
+
+### internal/cli/spec_cli_test.go
+
+- `TestSpecCLILifecycleProjectAndGlobalZeroFootprint`: Verifies the full `stewardkit spec {save,validate,show,clear}` lifecycle in both Project Mode and Global Mode while keeping repository working trees untouched and free of kit artifacts.
+- `TestSpecCLIEdgeCasesAndExitCodes`: Verifies fail-closed error envelopes and CLI exit statuses for detached `HEAD`, non-git directories without explicit `--branch`, excluded mode, invalid specs, and mutually exclusive `clear` flags.
+- `TestSpecRelatedCLIFlagsWiring`: Verifies CLI flag wiring for `init --no-architect-handoff`, `user-config init --architect-handoff`, `sweep-prep --arch-spec` / `--no-arch-spec` mutual exclusion, and `config` layer-attribution display.
 
 ### internal/cli/stage3_cli_test.go
 
@@ -217,6 +224,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestBackfillUserConfigNestedTierMapSubtableLayouts`: Verifies idempotent `BackfillUserConfigTOML` insertion of missing specialist routing and profile-aware verifier/release keys across nested `[stewardkit.specialists.tier_map.<harness>]` layouts (both with and without a preceding `[stewardkit.specialists]` header) while preserving `CRLF` line endings, comments, and `tier_map` subtables, and confirms `BackfillProjectConfigTOML` backfills verifier/release keys while omitting personal routing and `tier_map` settings.
 - `TestSetUserConfigTierMapTOMLAndDiskEdgeCases`: Verifies surgical `SetUserConfigTierMapTOML` appending, idempotent updates, in-place single-to-list and multiline-array replacements preserving inline comments and `CRLF` endings, domain override addition and idempotent empty-subtable pruning on removal, fail-closed rejection of inline TOML tables, and disk-level `SetUserConfigTierMap` missing-config guidance, non-mutating `--dry-run`, and symlink rejection.
 - `TestHygieneAllowAgentAllowOncePolicyAndPrecedence`: Verifies `hygiene.allow_agent_allow_once` profile defaults, omission from shared `DumpConfig` serialization, fail-closed `ConfigError` rejection in shared `.stewardkit.toml` across schema versions, and user-to-local override precedence across Project Mode and Global Mode.
+- `TestSpecialistsArchitectHandoffDefaultsPrecedenceSerializationAndBackfill`: Verifies profile-aware defaults, shared/user/local precedence locks, minimal and full TOML serialization, and profile-aware surgical backfill for `[stewardkit.specialists].architect_handoff` while preserving comments and nested `tier_map` subtables.
 
 ### internal/detect/detect_test.go
 
@@ -252,6 +260,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestCheckGlobalInstallDetectsStaleContentDrift`: Verifies that `checkGlobalInstall` passes on fresh copied or symlinked global harness installations, falls back to embedded `KitAssets` when checking consumer repositories without a local kit root, scans all complete dual-root harness directories, and emits an advisory warning listing sorted drifted files (`plugin.json`, `rules/AGENTS.md`, and managed skill files) with refresh guidance when copied global assets diverge.
 - `TestDoctorModelRoutingAndLegacySpecialistAdvisory`: Verifies `doctor`'s `specialists` check surfaces configured routing policy and harness tier-map summaries alongside a non-blocking advisory warning when legacy tailored specialists omit `recommended_model_tier` or `recommended_effort`, and confirms running `SyncRepoSpecialistsMetadata` backfills those fields and clears the warning.
 - `TestDoctorSpecialistsTailorMissingOffIncludesModelRoutingSummary`: Verifies `doctor`'s `specialists` check preserves configured `model_routing`, `coordinator_model_routing`, and `tier_map` summary tokens in its detail output when `tailor_missing = "off"` across fail, warn, and pass branches.
+- `TestDoctorArchitectHandoffVisibilityAndBackfill`: Verifies `stewardkit doctor` surfaces `architect_handoff` in Check `specialists` and emits/clears `config_backfill` advisories when project or user config omits it.
 
 ### internal/findings/findings_test.go
 
@@ -369,6 +378,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestBuildCompactReminder_CoordinatorAckLatchC2`: Verifies `BuildCompactReminder` writes the external coordinator acknowledgment latch whenever pause-and-verify is required under the active profile (`strict` always, `standard` on escalated phases only) and skips latch creation under `light`, `off`, `single-agent`, excluded, or non-git modes.
 - `TestCompactReminder_CoordinatorModelRoutingActionMatrix`: Verifies `BuildCompactReminder` renders profile-calibrated `Coordinator Action` guidance for `coordinator_model_routing` across `off`, `auto`, and `advisory` under `light`, `standard`, and `strict` profiles, omitting the action line when `off`.
 - `TestBuildCompactReminder_KeptSecurityFindingsEscalation`: Verifies `BuildCompactReminder` escalates `coordinator_recommendation` under `standard` profile when a pending sweep receipt has a failed `security-audit` pass or when `docs/findings.md` holds a kept security finding even without open non-security count.
+- `TestBuildCompactReminder_ArchitectSpecReinjection`: Verifies `hooks compact-reminder` re-injects active branch Architect Spec metadata and `architect_handoff` mode with secret redaction, clean absent-spec hints, excluded-mode suppression, and non-git pass-through.
 
 ### internal/hooks/git_run_test.go
 
@@ -390,6 +400,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestBatch2ASpecialistIntegritySubagentTypeAndWriteAuthority`: Verifies `hooks guard` specialist integrity checks including Gate A–E validation on `invalid_specialist_skill`, rejection of bundled `steward-*` skills as specialist bindings, `git-workflow` hook-installation authority boundaries, and `subagent_type` domain compatibility under `strict` profile.
 - `TestEvaluateGuard_CoordinatorAckLatchLifecycleC2`: Verifies the coordinator acknowledgment latch lifecycle across `hooks guard`: active latches block subagent and `swarm` spawns with `coordinator_pause_required`, `Stop` events clear the latch cleanly without deadlocking, and `light`, `off`, or expired-TTL states allow spawns.
 - `TestEvaluateGuard_ObservedSpawnTelemetryEndToEndC5`: Verifies end-to-end observed spawn telemetry from `hooks guard` recording into `spawn_log.json` through `sweepreceipt.StampPass` cross-verification, rejecting mismatched stamped effort while accepting matching effort.
+- `TestEvaluateGuard_ArchitectSpecAdvisoryAndLeadSafeSpecCLI`: Verifies `hooks guard` permits external-state `stewardkit spec` commands for Lead and `architect` sessions under Hard Ban #1 and active freezes, rejects in-repo `--home` tampering, and emits only a non-blocking advisory when coding stack workers spawn without a spec.
 
 ### internal/hooks/harness_parity_test.go
 
@@ -403,6 +414,10 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestHooksGuardPreAndPostToolUse`: Verifies `EvaluateGuard` for `PreToolUse` (Lead-session repo file edit and mutating `git`/`gh pr` command denials with `hookSpecificOutput`, outside-repo and read-only allows, subagent and `single-agent` allows, single-use consumption and expiry of `allow-once` tokens, cross-session force-push, `blocked_staged_globs`, `protected_files`, and active-freeze enforcement, and silent Excluded Mode) and `PostToolUse` instant advisory `additionalContext` feedback for `docs.tests` figure leaks, invalid repo specialists, and `.stewardkit.toml` sync drift.
 - `TestHooksCompactReminderAndHarnessInstall`: Verifies `BuildCompactReminder` live workflow state assembly (branch, freeze status, receipt status, open findings, Hard Bans, and mandatory skill re-read paths) across Project, Global, and Excluded modes, alongside `InstallHarnessHooks` and `CheckHarnessHooks` non-clobbering `.claude/settings.json` merging, idempotent `up_to_date` checks, isolated user-level installation, unsupported-harness rejection, Excluded Mode handling, and fail-closed symlinked `.claude` directory rejection.
 - `TestHooksJSONMarshalingRedactionAndNoEscape`: Verifies that every exported `internal/hooks` JSON marshaler emits non-null slice fields on zero values, disables HTML escaping for angle brackets and ampersands, and unconditionally redacts embedded secret tokens.
+
+### internal/installer/init_test.go
+
+- `TestInitRepoArchitectHandoffProfilesAndNoArchitectHandoff`: Verifies `init` sets profile-aware `architect_handoff` defaults across `light`, `standard`, and `strict` and honors `--no-architect-handoff`.
 
 ### internal/installer/install_global_internal_test.go
 
@@ -654,6 +669,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader`: Verifies initial-round `PrepareSweep` coordinator escalation on open findings and active sweep freeze, inline `tier_map` and `Min Floor` table rendering, profile-calibrated `Coordinator Action` output with optional onboarding hints, and single top-level Coordinator Binding and Tier Map headers in `RenderBaselineBundle`.
 - `TestRenderCoordinatorModelRoutingActionMatrix`: Verifies `RenderHandoffBundle`, `RenderBaselineBundle`, `RenderPreCommitBundle`, and `renderSimplifyScopeBundle` render consistent profile- and phase-calibrated `Coordinator Action` wording across `off`, `auto`, `advisory`, and default empty `coordinator_model_routing` settings.
 - `TestPrepareBaselineSweepSingleVsMultiChunkEscalation`: Verifies `PrepareBaselineSweep` keeps single-chunk baselines without security triggers in `routine` coordinator phase while escalating multi-chunk baselines with a multi-chunk reason under `standard` profile.
+- `TestSweepPrepArchitectSpecAttachment`: Verifies diff-scoped and `--pre-commit` `sweep-prep` attach redacted, dynamically fenced `## Architect Spec Contract` sections with bounded inline truncation, honor `--arch-spec` and `--no-arch-spec` mutual exclusion, reject unsafe paths, and skip attachment on zero-change and baseline sweeps.
 
 ### internal/sweepreceipt/freeze_test.go
 
@@ -668,6 +684,13 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestSweepReceiptVerifierReleaseAndModelFloorEnforcement`: Verifies `ComputeRequiredReviewPasses` conditional inclusion of `verifier` and `release-manager` across profiles and zero-change exits, `StampPass` rejection of invalid model tiers or efforts, `VerifyReceipt` fail-closed enforcement of pass model/effort floors and distinct-triager isolation against `verifier` and `release-manager` alongside advisory warnings for fallback or omitted model metadata, and `VerifyPreCommitFixVerify` triage floor enforcement with fallback advisories.
 - `TestAllowActionModelInheritAndFallbackReasonRedaction`: Verifies `AllowActionModelInherit` registration, single-use `GrantAllowOnce` and action-scoped `ConsumeAllowOnce` behavior, and secret redaction on `PassStamp.FallbackReason` during JSON marshaling.
 - `TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3`: Verifies profile-scaled `StampPass` and `VerifyReceipt` enforcement across `light`, `standard`, and `strict` profiles (including `severity_tally`, `tier_map`-scoped `model_tier`/`effort`, `--fallback-reason`, `loaded_skill`, and bundled `steward-*` rejection) plus `VerifyPreCommitFixVerify` distinct-triager enforcement against all stamped reviewer passes.
+
+### internal/sweepreceipt/spec_test.go
+
+- `TestReadSpecFileBoundedSecurity`: Verifies bounded regular-file spec reads reject symlinks, directories, oversized payloads, NUL bytes, and invalid UTF-8.
+- `TestValidateArchitectSpec`: Verifies deterministic Goldmark-based validation of the ordered canonical sections, non-empty content outside HTML comments, secret scanning, normalized proposed-path checks against protected/blocked/ratchet globs and new `internal/` packages, open-decisions detection, and model/effort floor validation.
+- `TestSpecBranchKey`: Verifies deterministic branch-key derivation rejects invalid ref names and prevents path-separator, traversal, Unicode, and case-collision conflicts.
+- `TestSpecStoreSaveLoadHasClearAndConcurrency`: Verifies zero-footprint external spec store persistence, monotonic revisions with bounded history retention, excluded-mode fail-closed writes and zero-I/O reads, idempotent clearing, and concurrent lock safety.
 
 ### internal/templates/templates_test.go
 

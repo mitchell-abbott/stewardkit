@@ -38,17 +38,19 @@ type SyncMetadataResult struct {
 	Fingerprint    TailorFingerprint `json:"fingerprint"`
 	UpdatedFiles   []string          `json:"updated_files"`
 	UnchangedFiles []string          `json:"unchanged_files"`
+	FloorBumps     []string          `json:"floor_bumps"`
 	Warnings       []string          `json:"warnings"`
 }
 
 // RedactedCopy returns a deep-copied SyncMetadataResult with guaranteed non-nil
 // slices and mandatory defense-in-depth secret redaction applied to RepoRoot,
-// UpdatedFiles, UnchangedFiles, Warnings, and Fingerprint.
+// UpdatedFiles, UnchangedFiles, FloorBumps, Warnings, and Fingerprint.
 func (r *SyncMetadataResult) RedactedCopy() SyncMetadataResult {
 	if r == nil {
 		return SyncMetadataResult{
 			UpdatedFiles:   []string{},
 			UnchangedFiles: []string{},
+			FloorBumps:     []string{},
 			Warnings:       []string{},
 		}
 	}
@@ -60,6 +62,7 @@ func (r *SyncMetadataResult) RedactedCopy() SyncMetadataResult {
 		Fingerprint:    r.Fingerprint.RedactedCopy(),
 		UpdatedFiles:   prescreens.RedactStringSlice(r.UpdatedFiles),
 		UnchangedFiles: prescreens.RedactStringSlice(r.UnchangedFiles),
+		FloorBumps:     prescreens.RedactStringSlice(r.FloorBumps),
 		Warnings:       prescreens.RedactStringSlice(r.Warnings),
 	}
 }
@@ -76,11 +79,12 @@ func (r SyncMetadataResult) MarshalJSON() ([]byte, error) {
 var syncWriteFileAtomicInRoot = fsutil.WriteFileAtomicInRoot
 
 type syncPlanItem struct {
-	domain   string
-	relPath  string
-	oldBytes []byte
-	newBytes []byte
-	changed  bool
+	domain     string
+	relPath    string
+	oldBytes   []byte
+	newBytes   []byte
+	changed    bool
+	floorBumps []string
 }
 
 type rawTextLine struct {
@@ -162,17 +166,29 @@ func splitRawFrontmatterStrict(relPath, content string) (*splitFrontmatterRaw, e
 }
 
 // planFrontmatterMetadataSync surgically updates stewardkit_version,
-// stack_manifest_hash, and rules_hash AND inserts missing recommended_model_tier
-// and recommended_effort lines from the domain's canonical blueprint inside YAML
-// frontmatter, while strictly preserving existing repo-customized tier/effort
-// values, generated_at, all other frontmatter keys/comments, original line
-// endings (LF/CRLF), and the Markdown body verbatim.
-func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerprint) (string, bool, error) {
+// stack_manifest_hash, and rules_hash, inserts missing recommended_model_tier
+// and recommended_effort lines from the domain's canonical blueprint, and safely
+// auto-bumps any valid existing tier/effort value that is strictly below the
+// domain's minimum floor up to DomainMinFloor(domain) (still failing closed on
+// malformed, multiline, empty, or unknown/vendor values), while strictly
+// preserving valid repo-customized values meeting or exceeding the floor,
+// generated_at, all other frontmatter keys/comments, original line endings
+// (LF/CRLF), and the Markdown body verbatim.
+func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerprint) (string, bool, []string, error) {
 	safeRel := prescreens.RedactSecretsInText(relPath)
 	split, err := splitRawFrontmatterStrict(relPath, rawContent)
 	if err != nil {
-		return "", false, err
+		return "", false, nil, err
 	}
+
+	// Resolve domain upfront before scanning lines so files with BOTH
+	// recommended_model_tier and recommended_effort already present are checked
+	// uniformly against DomainMinFloor(domainVal).
+	var domainVal string
+	if parsedOld := ParseFrontmatter(rawContent); parsedOld != nil {
+		domainVal = strings.TrimSpace(parsedOld["domain"])
+	}
+	minTier, minEffort := DomainMinFloor(domainVal)
 
 	targets := map[string]string{
 		"stewardkit_version":  live.StewardKitVersion,
@@ -194,15 +210,15 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 		genAtCount   int
 		domainIdx    = -1
 		tierIdx      = -1
-		domainVal    string
 		changed      bool
+		floorBumps   []string
 	)
 
 	for idx, ln := range split.fmLines {
 		lineNo := idx + 2
 		raw := ln.text
 		if strings.ContainsAny(raw, "\u0085\u2028\u2029") {
-			return "", false, newSkillsError("specialist %q frontmatter line %d contains forbidden Unicode line-break character", safeRel, lineNo)
+			return "", false, nil, newSkillsError("specialist %q frontmatter line %d contains forbidden Unicode line-break character", safeRel, lineNo)
 		}
 		isIndented := strings.HasPrefix(raw, " ") || strings.HasPrefix(raw, "\t")
 		trimmed := strings.TrimSpace(raw)
@@ -212,7 +228,7 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 		}
 		if isIndented {
 			if _, isTarget := targets[prevKey]; isTarget || prevKey == "generated_at" || prevKey == "recommended_model_tier" || prevKey == "recommended_effort" {
-				return "", false, newSkillsError(
+				return "", false, nil, newSkillsError(
 					"specialist %q frontmatter key %q must not use multiline continuation (line %d)",
 					safeRel,
 					prescreens.RedactSecretsInText(sanitizeFact(prevKey)),
@@ -223,15 +239,15 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 			continue
 		}
 		if strings.TrimRight(raw, " \t") == "..." {
-			return "", false, newSkillsError("specialist %q frontmatter line %d contains forbidden YAML document-end marker '...'", safeRel, lineNo)
+			return "", false, nil, newSkillsError("specialist %q frontmatter line %d contains forbidden YAML document-end marker '...'", safeRel, lineNo)
 		}
 
 		colonIdx := strings.IndexByte(raw, ':')
 		if colonIdx <= 0 {
-			return "", false, newSkillsError("specialist %q has malformed frontmatter mapping on line %d", safeRel, lineNo)
+			return "", false, nil, newSkillsError("specialist %q has malformed frontmatter mapping on line %d", safeRel, lineNo)
 		}
 		if colonIdx+1 < len(raw) && raw[colonIdx+1] != ' ' && raw[colonIdx+1] != '\t' {
-			return "", false, newSkillsError("specialist %q frontmatter line %d must have space or EOL after ':'", safeRel, lineNo)
+			return "", false, nil, newSkillsError("specialist %q frontmatter line %d must have space or EOL after ':'", safeRel, lineNo)
 		}
 
 		rawKey := strings.TrimRight(raw[:colonIdx], " \t")
@@ -241,7 +257,7 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 		if lowerKey == "generated_at" {
 			genAtCount++
 			if genAtCount > 1 {
-				return "", false, newSkillsError("specialist %q has duplicate frontmatter key %q (line %d)", safeRel, "generated_at", lineNo)
+				return "", false, nil, newSkillsError("specialist %q has duplicate frontmatter key %q (line %d)", safeRel, "generated_at", lineNo)
 			}
 			oldGenAtLine = raw
 			rebuiltFM[idx] = ln
@@ -256,7 +272,7 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 
 		if lowerKey == "recommended_model_tier" || lowerKey == "recommended_effort" {
 			if rawKey != lowerKey {
-				return "", false, newSkillsError(
+				return "", false, nil, newSkillsError(
 					"specialist %q frontmatter key %q must use canonical lowercase %q (line %d)",
 					safeRel,
 					prescreens.RedactSecretsInText(sanitizeFact(rawKey)),
@@ -266,12 +282,70 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 			}
 			counts[lowerKey]++
 			if counts[lowerKey] > 1 {
-				return "", false, newSkillsError("specialist %q has duplicate frontmatter key %q (line %d)", safeRel, prescreens.RedactSecretsInText(lowerKey), lineNo)
+				return "", false, nil, newSkillsError("specialist %q has duplicate frontmatter key %q (line %d)", safeRel, prescreens.RedactSecretsInText(lowerKey), lineNo)
 			}
 			if lowerKey == "recommended_model_tier" {
 				tierIdx = idx
 			}
-			// Preserve existing repo-customized tier/effort values untouched.
+
+			rawVal := strings.TrimSpace(raw[colonIdx+1:])
+			if lowerKey == "recommended_model_tier" {
+				if !config.IsValidModelTier(rawVal) {
+					return "", false, nil, newSkillsError(
+						"specialist %q frontmatter %q must be a canonical lowercase single-line enum (%s), got %q (line %d)",
+						safeRel,
+						prescreens.RedactSecretsInText(lowerKey),
+						strings.Join(config.ValidModelTiers, ", "),
+						prescreens.RedactSecretsInText(sanitizeFact(rawVal)),
+						lineNo,
+					)
+				}
+				if !config.ModelTierMeetsFloor(rawVal, minTier) {
+					rebuiltFM[idx] = rawTextLine{
+						text: lowerKey + ": " + minTier,
+						eol:  ln.eol,
+					}
+					changed = true
+					floorBumps = append(floorBumps, fmt.Sprintf(
+						"%s: %s auto-bumped from %s to domain %q minimum floor %s",
+						safeRel,
+						lowerKey,
+						rawVal,
+						prescreens.RedactSecretsInText(sanitizeFact(domainVal)),
+						minTier,
+					))
+					continue
+				}
+			} else {
+				if !config.IsValidEffortLevel(rawVal) {
+					return "", false, nil, newSkillsError(
+						"specialist %q frontmatter %q must be a canonical lowercase single-line enum (%s), got %q (line %d)",
+						safeRel,
+						prescreens.RedactSecretsInText(lowerKey),
+						strings.Join(config.ValidEffortLevels, ", "),
+						prescreens.RedactSecretsInText(sanitizeFact(rawVal)),
+						lineNo,
+					)
+				}
+				if !config.EffortMeetsFloor(rawVal, minEffort) {
+					rebuiltFM[idx] = rawTextLine{
+						text: lowerKey + ": " + minEffort,
+						eol:  ln.eol,
+					}
+					changed = true
+					floorBumps = append(floorBumps, fmt.Sprintf(
+						"%s: %s auto-bumped from %s to domain %q minimum floor %s",
+						safeRel,
+						lowerKey,
+						rawVal,
+						prescreens.RedactSecretsInText(sanitizeFact(domainVal)),
+						minEffort,
+					))
+					continue
+				}
+			}
+
+			// Preserve existing valid repo-customized tier/effort values meeting or exceeding the floor.
 			rebuiltFM[idx] = ln
 			continue
 		}
@@ -282,7 +356,7 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 			continue
 		}
 		if rawKey != lowerKey {
-			return "", false, newSkillsError(
+			return "", false, nil, newSkillsError(
 				"specialist %q frontmatter key %q must use canonical lowercase %q (line %d)",
 				safeRel,
 				prescreens.RedactSecretsInText(sanitizeFact(rawKey)),
@@ -293,7 +367,7 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 
 		counts[lowerKey]++
 		if counts[lowerKey] > 1 {
-			return "", false, newSkillsError("specialist %q has duplicate frontmatter key %q (line %d)", safeRel, prescreens.RedactSecretsInText(lowerKey), lineNo)
+			return "", false, nil, newSkillsError("specialist %q has duplicate frontmatter key %q (line %d)", safeRel, prescreens.RedactSecretsInText(lowerKey), lineNo)
 		}
 
 		newLineText := lowerKey + ": " + quoteYAMLString(targetVal)
@@ -309,20 +383,17 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 	for _, reqKey := range []string{"stewardkit_version", "stack_manifest_hash", "rules_hash"} {
 		switch counts[reqKey] {
 		case 0:
-			return "", false, newSkillsError("specialist %q is missing required frontmatter key %q", safeRel, prescreens.RedactSecretsInText(reqKey))
+			return "", false, nil, newSkillsError("specialist %q is missing required frontmatter key %q", safeRel, prescreens.RedactSecretsInText(reqKey))
 		case 1:
 			// ok
 		default:
-			return "", false, newSkillsError("specialist %q has duplicate frontmatter key %q (%d occurrences)", safeRel, prescreens.RedactSecretsInText(reqKey), counts[reqKey])
+			return "", false, nil, newSkillsError("specialist %q has duplicate frontmatter key %q (%d occurrences)", safeRel, prescreens.RedactSecretsInText(reqKey), counts[reqKey])
 		}
 	}
 
 	// Backfill missing recommended_model_tier / recommended_effort from canonical
 	// blueprint defaults without overwriting existing valid repo-customized values.
 	if counts["recommended_model_tier"] == 0 || counts["recommended_effort"] == 0 {
-		if parsedOld := ParseFrontmatter(rawContent); parsedOld != nil {
-			domainVal = strings.TrimSpace(parsedOld["domain"])
-		}
 		defTier, defEffort := DefaultModelRecommendation(domainVal)
 		eol := split.openLine.eol
 		if eol == "" {
@@ -375,10 +446,10 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 	// Hard internal assertions: Markdown body and generated_at MUST remain identical byte-for-byte.
 	newSplit, reErr := splitRawFrontmatterStrict(relPath, newContent)
 	if reErr != nil {
-		return "", false, wrapSkillsError(reErr, "internal invariant failure re-splitting synced frontmatter for %q: %v", safeRel, prescreens.RedactSecretsInText(reErr.Error()))
+		return "", false, nil, wrapSkillsError(reErr, "internal invariant failure re-splitting synced frontmatter for %q: %v", safeRel, prescreens.RedactSecretsInText(reErr.Error()))
 	}
 	if newSplit.body != split.body {
-		return "", false, newSkillsError("internal invariant failure: Markdown body changed while syncing frontmatter for %q", safeRel)
+		return "", false, nil, newSkillsError("internal invariant failure: Markdown body changed while syncing frontmatter for %q", safeRel)
 	}
 	newGenAtLine := ""
 	for _, ln := range newSplit.fmLines {
@@ -393,18 +464,18 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 		}
 	}
 	if newGenAtLine != oldGenAtLine {
-		return "", false, newSkillsError("internal invariant failure: frontmatter 'generated_at' changed while syncing %q", safeRel)
+		return "", false, nil, newSkillsError("internal invariant failure: frontmatter 'generated_at' changed while syncing %q", safeRel)
 	}
 	oldFM := ParseFrontmatter(rawContent)
 	newFM := ParseFrontmatter(newContent)
 	if oldFM != nil && newFM != nil && oldFM["generated_at"] != newFM["generated_at"] {
-		return "", false, newSkillsError("internal invariant failure: parsed 'generated_at' value changed while syncing %q", safeRel)
+		return "", false, nil, newSkillsError("internal invariant failure: parsed 'generated_at' value changed while syncing %q", safeRel)
 	}
 	if changed != (newContent != rawContent) {
-		return "", false, newSkillsError("internal invariant failure: change detection mismatch for %q", safeRel)
+		return "", false, nil, newSkillsError("internal invariant failure: change detection mismatch for %q", safeRel)
 	}
 
-	return newContent, changed, nil
+	return newContent, changed, floorBumps, nil
 }
 
 // SyncRepoSpecialistsMetadata deterministically updates stewardkit_version,
@@ -491,6 +562,7 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 		Fingerprint:    pkt.Fingerprint,
 		UpdatedFiles:   []string{},
 		UnchangedFiles: []string{},
+		FloorBumps:     []string{},
 		Warnings:       warnings,
 	}
 
@@ -626,17 +698,18 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 			return syncPlanItem{}, wrapSkillsError(readSkillErr, "unable to read specialist file %q: %s", prescreens.RedactSecretsInText(relSkill), prescreens.RedactSecretsInText(readSkillErr.Error()))
 		}
 
-		updatedText, changed, planErr := planFrontmatterMetadataSync(relSkill, rawText, pkt.Fingerprint)
+		updatedText, changed, floorBumps, planErr := planFrontmatterMetadataSync(relSkill, rawText, pkt.Fingerprint)
 		if planErr != nil {
 			return syncPlanItem{}, planErr
 		}
 
 		return syncPlanItem{
-			domain:   slug,
-			relPath:  relSkill,
-			oldBytes: []byte(rawText),
-			newBytes: []byte(updatedText),
-			changed:  changed,
+			domain:     slug,
+			relPath:    relSkill,
+			oldBytes:   []byte(rawText),
+			newBytes:   []byte(updatedText),
+			changed:    changed,
+			floorBumps: floorBumps,
 		}, nil
 	}
 
@@ -649,6 +722,10 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 			return nil, pErr
 		}
 		allPlanned = append(allPlanned, item)
+		if len(item.floorBumps) > 0 {
+			res.FloorBumps = append(res.FloorBumps, item.floorBumps...)
+			res.Warnings = append(res.Warnings, item.floorBumps...)
+		}
 		if item.changed {
 			res.UpdatedFiles = append(res.UpdatedFiles, item.relPath)
 			toWrite = append(toWrite, item)

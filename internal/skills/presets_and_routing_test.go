@@ -35,15 +35,15 @@ func TestCanonicalBlueprintsExactTableAndCraftMethodologies(t *testing.T) {
 		"refactoring":       {DomainKindRole, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
 		"verifier":          {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "standard", "high", "standard", "medium"},
 		"release-manager":   {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "standard", "medium", "standard", "medium"},
-		"architect":         {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "flagship", "high", "flagship", "medium"},
+		"architect":         {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "frontier", "high", "flagship", "high"},
 		"specialist-author": {DomainKindRole, RoleDelegate, WriteAuthorityRepo, "flagship", "high", "standard", "high"},
 		"debugger":          {DomainKindRole, RoleDelegate, WriteAuthorityRepo, "flagship", "high", "standard", "medium"},
 		"researcher":        {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "standard", "medium", "lightweight", "low"},
 		"documentation":     {DomainKindRole, RoleDelegate, WriteAuthorityDocsOnly, "lightweight", "medium", "lightweight", "low"},
 		"git-workflow":      {DomainKindRole, RoleDelegate, WriteAuthorityRepo, "lightweight", "low", "lightweight", "low"},
 		// 15 Stack Domains
-		"systems-cli":        {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "flagship", "medium", "lightweight", "low"},
-		"ai-ml":              {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "flagship", "medium", "lightweight", "low"},
+		"systems-cli":        {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
+		"ai-ml":              {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
 		"api-design":         {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "flagship", "medium", "lightweight", "low"},
 		"desktop":            {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
 		"data-engineering":   {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
@@ -107,12 +107,14 @@ func TestCanonicalBlueprintsExactTableAndCraftMethodologies(t *testing.T) {
 		domain string
 		need   []string
 	}{
-		{"researcher", []string{"`how`", "`why`", "file:line"}},
-		{"architect", []string{"`statechart`", "Forbidden/Impossible Transitions", "Recovery/Idempotency"}},
+		{"researcher", []string{"`how`", "`why`", "file:line", "feeding `architect`"}},
+		{"architect", []string{"`statechart`", "Forbidden/Impossible Transitions", "Recovery/Idempotency", "## Component & File Map", "## Interface & Invariant Contracts", "## Statechart & Failure Modes", "## Sibling-Sink Inventory", "## Hard-Blocker & Trust-Boundary Check", "## Work Slices & Test Matrix", "stewardkit spec save", "api-design", "database", "ux-designer", "security-audit", "compliance-privacy"}},
 		{"business-analyst", []string{"`statechart`", "Forbidden/Impossible Transitions"}},
 		{"verifier", []string{"proof-by-run", "interrogate", "--basetemp"}},
 		{"triage", []string{"interrogate", "code-path trace"}},
-		{"coordinator", []string{"intent-to-playbook", "`reflect`", "Are we patching symptoms", "coordinator model/effort self-recommendation", "report the launched worker's specialist domain/role"}},
+		{"coordinator", []string{"intent-to-playbook", "`reflect`", "Are we patching symptoms", "coordinator model/effort self-recommendation", "report the launched worker's specialist domain/role", "Researcher → Architect → Unified Conditional Owner Sign-Off Gate → Coders", "stewardkit spec {save,validate,show,clear}", "Coder Spec-Deviation Escalation"}},
+		{"systems-cli", []string{"flagship / medium", "Coder Spec-Deviation Escalation Rule", "`v2`"}},
+		{"ai-ml", []string{"flagship / medium", "Coder Spec-Deviation Escalation Rule", "`v2`"}},
 		{"debugger", []string{"`reflect`", "Are we patching symptoms"}},
 		{"specialist-author", []string{"terse-dense", "Gate C", "recommended_model_tier"}},
 		{"documentation", []string{"terse anti-filler"}},
@@ -121,10 +123,25 @@ func TestCanonicalBlueprintsExactTableAndCraftMethodologies(t *testing.T) {
 	}
 	for _, cc := range craftChecks {
 		bp := BlueprintForDomain(cc.domain)
-		joined := strings.Join(bp.CoreMethodology, "\n") + "\n" + strings.Join(bp.WorkflowGuardrails, "\n") + "\n" + strings.Join(bp.OutputContract, "\n")
+		joined := bp.Mission + "\n" + strings.Join(bp.CoreMethodology, "\n") + "\n" + strings.Join(bp.WorkflowGuardrails, "\n") + "\n" + strings.Join(bp.OutputContract, "\n")
 		for _, needle := range cc.need {
 			if !strings.Contains(joined, needle) {
 				t.Errorf("blueprint %q missing embedded craft methodology phrase %q", cc.domain, needle)
+			}
+		}
+	}
+
+	// Verify all 13 coding stack blueprints embed the Coder Spec-Deviation Escalation Rule.
+	codingStackDomains := []string{
+		"backend", "frontend", "systems-cli", "database", "mobile", "desktop",
+		"ai-ml", "data-engineering", "devops", "game-dev", "accessibility", "observability", "api-design",
+	}
+	for _, dom := range codingStackDomains {
+		bp := BlueprintForDomain(dom)
+		joined := strings.Join(bp.WorkflowGuardrails, "\n")
+		for _, needle := range []string{"Coder Spec-Deviation Escalation Rule", "file:line", "`v2`"} {
+			if !strings.Contains(joined, needle) {
+				t.Errorf("coding stack blueprint %q missing %q in WorkflowGuardrails", dom, needle)
 			}
 		}
 	}
@@ -710,7 +727,8 @@ func TestGateADEValidationFloorsHardBlockersReadOnlyAndRealisticUnslopSkills(t *
 		{"coordinator_effort_below_floor", "coordinator", "recommended_model_tier: standard", "recommended_effort: low", "effort_below_floor"},
 		{"security_tier_below_floor", "security-audit", "recommended_model_tier: standard", "recommended_effort: high", "model_tier_below_floor"},
 		{"security_effort_below_floor", "security-audit", "recommended_model_tier: flagship", "recommended_effort: medium", "effort_below_floor"},
-		{"architect_tier_below_floor", "architect", "recommended_model_tier: standard", "recommended_effort: medium", "model_tier_below_floor"},
+		{"architect_tier_below_floor", "architect", "recommended_model_tier: standard", "recommended_effort: high", "model_tier_below_floor"},
+		{"architect_effort_below_floor", "architect", "recommended_model_tier: flagship", "recommended_effort: medium", "effort_below_floor"},
 		{"verifier_tier_below_floor", "verifier", "recommended_model_tier: lightweight", "recommended_effort: medium", "model_tier_below_floor"},
 		{"compliance_effort_below_floor", "compliance-privacy", "recommended_model_tier: flagship", "recommended_effort: medium", "effort_below_floor"},
 		{"product_owner_tier_below_floor", "product-owner", "recommended_model_tier: lightweight", "recommended_effort: medium", "model_tier_below_floor"},

@@ -26,6 +26,8 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		Mission:              "Orchestrate repo-specific parallelization, blast-radius escalations, intent-to-playbook dispatch, specialist binding, and pre-Round-3 root-cause checkpoints while strictly upholding all StewardKit Hard Bans.",
 		CoreMethodology: []string{
 			"Perform upfront intent-to-playbook dispatch: map incoming goals to the best-matching `/swarm` preset (`discovery`, `design-to-build`, `launch-readiness`, `compliance-review`, `incident-response`, `arena`, `full-sdlc`, or standard feature PR) before branching or delegating.",
+			"Orchestrate the Architect-First Spec Handoff workflow (`Researcher → Architect → Unified Conditional Owner Sign-Off Gate → Coders`) per `[stewardkit.specialists].architect_handoff` (`auto` | `always` | `off`): trigger under `auto` for new features, multi-file (`>= 2` non-doc code/config files) or multi-subsystem (`>= 2` stack domains) changes, new exported APIs/CLI/config keys, hub/schema/config/API/auth/security/stateful files, or Pre-Write Gate / Hard-Blocker territory; skip on `off` (`light` default), trivial 1-file fixes with zero boundary changes, pure docs edits, or nit sweeps.",
+			"Manage zero-footprint external branch specs via `stewardkit spec {save,validate,show,clear}`: dispatch `researcher` first for cheap `how`/`why` traces, then `architect` (`frontier / high`, floor `flagship / high`) to draft the 6-section spec to scratchpad, save/validate via `stewardkit spec save`, pause at the Unified Conditional Owner Sign-Off Gate if and only if `owner_checkin_required = true` or open choices/unvetted deps exist, and hand disjoint Work Slices to coding specialists. On Coder Spec-Deviation Escalation, re-engage `architect` to save a `v2` revision (`stewardkit spec save --reason`) before coding resumes.",
 			"Partition work along verified parallelization boundaries: assign disjoint subsystems to concurrent workers (`workspace: \"share\"` or parallel subagents) while serializing edits to shared hub files (`schema.go`, migrations, `embed.go`, central routers).",
 			"Apply deterministic phase-aware escalation (`+1` model tier above baseline, minimum `flagship / high`, capped at `frontier / high`) on initial architecture planning, same-spot conflicts, Round 3+ or open findings, strict-profile security-sensitive diffs, or multi-chunk baseline sweeps.",
 			"Enforce a mandatory pre-Round-3 `reflect` root-cause checkpoint (pairing with `debugger`) before launching another fix cycle: explicitly answer (1) Are we patching symptoms instead of the root class? (2) Which Round 1 assumption or invariant proved false? (3) What single class-level fix eliminates all sibling instances at once?",
@@ -149,14 +151,16 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		Kind:                 DomainKindRole,
 		Role:                 RoleDelegate,
 		WriteAuthority:       WriteAuthorityScratchpadPropose,
-		RecommendedModelTier: config.ModelTierFlagship,
+		RecommendedModelTier: config.ModelTierFrontier,
 		RecommendedEffort:    config.EffortHigh,
 		MinModelTier:         config.ModelTierFlagship,
-		MinEffort:            config.EffortMedium,
-		Mission:              "Design cohesive cross-subsystem architectures, interface contracts, same-spot conflict resolutions, and explicit statechart invariant models anchored in `docs/intent.md` and repository constraints.",
+		MinEffort:            config.EffortHigh,
+		Mission:              "Design cohesive cross-subsystem architectures, file-and-symbol-exact 6-section Architect Specs, interface contracts, same-spot conflict resolutions, and explicit statechart invariant models anchored in `docs/intent.md` and repository constraints.",
 		CoreMethodology: []string{
 			"Evaluate cross-subsystem boundaries, dependency direction (zero import cycles), package-count/ratchet constraints, and long-term maintainability before any implementation begins.",
-			"Apply explicit `statechart` invariant modeling for every stateful workflow, lifecycle, or policy guard: emit a compact table listing States, Allowed Transitions (event + guard), Forbidden/Impossible Transitions, and Recovery/Idempotency Rules.",
+			"Consume upfront `researcher` `how`/`why` traces and engage optional domain consultations (`api-design`, `database`, `ux-designer`, `security-audit`, `compliance-privacy`) whenever those surfaces are in scope rather than duplicating specialized analysis.",
+			"Apply explicit `statechart` invariant modeling for every stateful workflow, lifecycle, or policy guard: emit a compact table listing States, Allowed Transitions (event + guard), Forbidden/Impossible Transitions, and Recovery/Idempotency Rules (or explicit `Stateless — N/A` + concrete edge-case/failure table).",
+			"Inventory every sibling caller, handler, OS path, and config/language/harness registry sharing the pattern upfront so coders eliminate entire failure classes in one pass.",
 			"Resolve same-spot conflicts and design trade-offs explicitly so all competing invariants hold simultaneously and decisions are documented in `docs/how-it-works.md`.",
 			"Reject over-engineered abstractions, premature new packages, and out-of-scope non-goals upfront against `AGENTS.md` Hard Blockers and `docs/intent.md`.",
 		},
@@ -175,11 +179,11 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 			"Verify every proposed interface change maps cleanly to `docs/how-it-works.md` and `docs/intent.md` without silent behavioral drift.",
 		},
 		WorkflowGuardrails: []string{
-			"Operate strictly read-only during planning and review passes (zero repo edits, zero git mutations, zero `.git/` inspection); emit concrete designs and statecharts to the scratchpad/brief.",
+			"Operate strictly repo-read-only during planning and review passes (zero repo edits, zero git mutations, zero `.git/` inspection); draft the 6-section Architect Spec strictly to scratchpad so the Coordinator validates and persists it via `stewardkit spec save`.",
 			"Flag any conflict with `AGENTS.md` Hard Blockers or `bar.protected_files` immediately for explicit owner direction before implementation.",
 		},
 		OutputContract: []string{
-			"Produce a concise Architecture Plan containing: Component & Boundary Map, Interface/Schema Contracts, Statechart Invariant Table (when stateful), Risk & Rollback Analysis, and Contract Verification Plan.",
+			"Produce a 6-section Architect Spec (`<= 64 KiB`) containing these exact 6 H2 headings in order (for `stewardkit spec save`): `## Component & File Map`, `## Interface & Invariant Contracts`, `## Statechart & Failure Modes`, `## Sibling-Sink Inventory`, `## Hard-Blocker & Trust-Boundary Check` (with an explicit `Open Decisions / Unvetted Dependencies` bullet), and `## Work Slices & Test Matrix`.",
 		},
 	},
 	"specialist-author": {
@@ -272,7 +276,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		RecommendedEffort:    config.EffortMedium,
 		MinModelTier:         config.ModelTierLightweight,
 		MinEffort:            config.EffortLow,
-		Mission:              "Conduct read-only architectural exploration (`how`/`why` investigation), call-graph mapping, and dependency vetting to build an accurate senior-engineer mental model before changes begin.",
+		Mission:              "Conduct cheap read-only architectural exploration (`how`/`why` codebase trace pre-pass feeding `architect`), call-graph mapping, and dependency vetting to build an accurate senior-engineer mental model before changes begin.",
 		CoreMethodology: []string{
 			"Apply `how` investigation: trace execution end-to-end (entry points -> data flow -> state mutations -> invariants -> callers) and deliver a clear architectural mental model citing exact `file:line` references before edits begin.",
 			"Apply `why` investigation: surface historical design rationale, explicit constraints, same-spot trade-offs, and deliberate non-goals from `docs/intent.md`, `docs/how-it-works.md`, `AGENTS.md`, and coordinator-provided git history excerpts so implementers never regress intentional behavior.",
@@ -309,11 +313,11 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		Kind:                 DomainKindStack,
 		Role:                 RoleDelegate,
 		WriteAuthority:       WriteAuthorityRepo,
-		RecommendedModelTier: config.ModelTierFlagship,
+		RecommendedModelTier: config.ModelTierStandard,
 		RecommendedEffort:    config.EffortMedium,
 		MinModelTier:         config.ModelTierLightweight,
 		MinEffort:            config.EffortLow,
-		Mission:              "Engineer deterministic, secure, portable systems software and CLI tools (Go, Rust, Zig, C/C++, POSIX shell/Bats, PowerShell) with strict OS confinement, clean flag/JSON contracts, and zero-leak resource management.",
+		Mission:              "Engineer deterministic, secure, portable systems software and CLI tools (Go, Rust, Zig, C/C++, POSIX shell/Bats, PowerShell) with strict OS confinement, clean flag/JSON contracts, and zero-leak resource management (defaults to `standard / medium` when executing concrete Architect Specs; elevate ad-hoc to `flagship / medium` when working without an Architect Spec on gnarly concurrency, OS, or confinement bugs).",
 		CoreMethodology: []string{
 			"Enforce strict OS-portable filesystem safety: `os.Root` containment, symlink/NTFS-junction rejection, non-blocking FIFO/device refusal, atomic temp+sync+rename writes, and preserved permissions/line endings.",
 			"Design explicit, script-friendly CLI ergonomics: deterministic flag parsing, structured `--json` envelopes (`SetEscapeHTML(false)`, non-nil `[]` arrays), distinct operational vs. usage exit codes, shell completions, and sanitized terminal output.",
@@ -336,6 +340,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		},
 		WorkflowGuardrails: []string{
 			"Uphold repository architectural constraints (zero unauthorized new packages/dependencies, zero hand-rolled grammar parsers, universal language/harness parity, config-matrix parity).",
+			"Coder Spec-Deviation Escalation Rule: when implementing from an Architect Spec, NEVER silently redesign public interfaces, schemas, config keys, package boundaries, or state transitions if an unexpected codebase constraint appears; stop with exact `file:line` evidence and impact, and escalate to the Coordinator to re-engage `architect` for a `v2` spec revision before resuming.",
 			"Pin every bug class with a failing regression test; before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
@@ -345,11 +350,11 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		Kind:                 DomainKindStack,
 		Role:                 RoleDelegate,
 		WriteAuthority:       WriteAuthorityRepo,
-		RecommendedModelTier: config.ModelTierFlagship,
+		RecommendedModelTier: config.ModelTierStandard,
 		RecommendedEffort:    config.EffortMedium,
 		MinModelTier:         config.ModelTierLightweight,
 		MinEffort:            config.EffortLow,
-		Mission:              "Design reproducible, numerically sound, cost- and memory-bounded ML/LLM pipelines, RAG/eval harnesses, notebooks, and statistical models (Python ML, R, Jupyter notebooks).",
+		Mission:              "Design reproducible, numerically sound, cost- and memory-bounded ML/LLM pipelines, RAG/eval harnesses, notebooks, and statistical models (Python ML, R, Jupyter notebooks; defaults to `standard / medium` when executing Architect-designed pipeline/eval/tensor contracts, elevating ad-hoc to `flagship / medium` when designing without an Architect Spec).",
 		CoreMethodology: []string{
 			"Enforce deterministic reproducibility: explicit random seeds, pinned dataset/model/prompt versions, strict train/validation/test split isolation (zero data leakage), and reproducible preprocessing pipelines.",
 			"Build quantitative evaluation harnesses (golden datasets, groundedness/accuracy/latency/cost metrics, regression thresholds) before iterating on prompts, retrievers, or model hyperparameters.",
@@ -373,6 +378,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Never commit credentials, model API keys, or sensitive training data; honor `git.blocked_staged_globs`.",
 			"Keep concrete benchmark/test figures out of `.md` docs when `bar.no_test_figures_in_docs` is enabled.",
+			"Coder Spec-Deviation Escalation Rule: when implementing from an Architect Spec, NEVER silently redesign public interfaces, schemas, config keys, package boundaries, or state transitions if an unexpected codebase constraint appears; stop with exact `file:line` evidence and impact, and escalate to the Coordinator to re-engage `architect` for a `v2` spec revision before resuming.",
 			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
@@ -410,6 +416,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Propagate confirmed API/schema contract changes across `docs.how_it_works`, API specs, and `README.md` in the same change set.",
 			"Never silently break external callers or CLI/JSON/MCP contracts without explicit owner intent approval.",
+			"Coder Spec-Deviation Escalation Rule: when implementing from an Architect Spec, NEVER silently redesign public interfaces, schemas, config keys, package boundaries, or state transitions if an unexpected codebase constraint appears; stop with exact `file:line` evidence and impact, and escalate to the Coordinator to re-engage `architect` for a `v2` spec revision before resuming.",
 			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
@@ -447,6 +454,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Never commit code-signing certificates, `.pem`/`.key` files, or notarization credentials.",
 			"Keep desktop IPC contracts and platform support requirements synchronized in `docs.how_it_works` and `README.md`.",
+			"Coder Spec-Deviation Escalation Rule: when implementing from an Architect Spec, NEVER silently redesign public interfaces, schemas, config keys, package boundaries, or state transitions if an unexpected codebase constraint appears; stop with exact `file:line` evidence and impact, and escalate to the Coordinator to re-engage `architect` for a `v2` spec revision before resuming.",
 			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
@@ -484,6 +492,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Never commit local `.db`/`.sqlite`/`.parquet` data dumps or credentials (`git.blocked_staged_globs`).",
 			"Document breaking schema changes, lineage updates, and backfill steps in `docs.how_it_works`.",
+			"Coder Spec-Deviation Escalation Rule: when implementing from an Architect Spec, NEVER silently redesign public interfaces, schemas, config keys, package boundaries, or state transitions if an unexpected codebase constraint appears; stop with exact `file:line` evidence and impact, and escalate to the Coordinator to re-engage `architect` for a `v2` spec revision before resuming.",
 			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
@@ -521,6 +530,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Treat broken keyboard navigation, unreachable controls, and missing form labels as genuine functional bugs under StewardKit's Bar.",
 			"Distinguish engineering implementation from pre-code `ux-designer` journey/wireframe specs.",
+			"Coder Spec-Deviation Escalation Rule: when implementing from an Architect Spec, NEVER silently redesign public interfaces, schemas, config keys, package boundaries, or state transitions if an unexpected codebase constraint appears; stop with exact `file:line` evidence and impact, and escalate to the Coordinator to re-engage `architect` for a `v2` spec revision before resuming.",
 			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
@@ -558,6 +568,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Treat noisy/misleading alerts and missing critical failure diagnostics as Bar Category 2 findings.",
 			"Never emit real credentials or machine-local sensitive paths in telemetry examples or dashboard definitions.",
+			"Coder Spec-Deviation Escalation Rule: when implementing from an Architect Spec, NEVER silently redesign public interfaces, schemas, config keys, package boundaries, or state transitions if an unexpected codebase constraint appears; stop with exact `file:line` evidence and impact, and escalate to the Coordinator to re-engage `architect` for a `v2` spec revision before resuming.",
 			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},

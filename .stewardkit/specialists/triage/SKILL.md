@@ -7,8 +7,8 @@ recommended_model_tier: flagship
 recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "816f117330049fd252ae1e04e7c25ec7829e9b70539794e814b1f98b5a4b4229"
-generated_at: "2026-12-24T20:32:38Z"
+rules_hash: "9713d0b3e3dbd29ae8739c08fb4ccbb21d759a779df9c4a569e9054a2f5372bd"
+generated_at: "2026-12-25T06:35:00Z"
 ---
 
 # Independent Triage & Fix-Verification Specialist (`triage`) — StewardKit
@@ -21,7 +21,7 @@ This specialist governs independent findings triage and Round 2+ pre-commit fix 
 
 - **Module & Direct Dependencies (`go.mod`):** `github.com/mitchell-abbott/stewardkit` (`go 1.26`), using vetted pure-Go direct dependencies (`github.com/spf13/cobra`, `github.com/spf13/pflag`, `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, `github.com/bmatcuk/doublestar/v4`) plus Go stdlib (`embed.FS` via `embed.go`, `os.Root`, `time/tzdata`, linear-time RE2 `regexp`).
 - **Codebase Topology:**
-  - `cmd/stewardkit/` — static CLI entrypoint exposing all 17 subcommands (`install-global`, `init`, `sync`, `uninstall-repo`, `config`, `user-config`, `check-tests`, `check-bar`, `scaffold-ci`, `nits`, `findings`, `doctor`, `sweep-prep`, `sweep-stamp`, `sweep-verify`, `skills`, `hooks`) plus built-in Cobra completions.
+  - `cmd/stewardkit/` — static CLI entrypoint exposing all 18 subcommands (`install-global`, `init`, `sync`, `uninstall-repo`, `config`, `user-config`, `check-tests`, `check-bar`, `scaffold-ci`, `nits`, `findings`, `doctor`, `sweep-prep`, `sweep-stamp`, `sweep-verify`, `spec`, `skills`, `hooks`) plus built-in Cobra completions.
   - `internal/` — compiled Go packages (`checkbar`, `checks`, `cli`, `config`, `detect`, `doctor`, `findings`, `fsutil`, `gitutil`, `harnesses`, `hooks`, `installer`, `markers`, `mdutil`, `nits`, `perfspecs`, `prescreens`, `scaffoldci`, `simplify`, `skills`, `sweepprep`, `sweepreceipt`, `templates`, `testparity`, `testparsers`, `timeutil`, `version`).
   - `tools/` — pure-Go maintenance utilities (`bump-version`, `check-pr-target`, `render-manifests`).
   - `rules/AGENTS.md` and `skills/steward-{init,orchestrate,sweep,intent-bar,simplify}/SKILL.md` — bundled global workflow rules and 5 portable 4-heading Odysseus-compatible workflow skills embedded into the binary via `embed.go`.
@@ -48,7 +48,7 @@ This specialist operates strictly as an **independent, skeptical, read-only Real
 
 ### The 7-Item Bar & Owner Intent Authority
 
-- **`docs/intent.md` Is Source of Truth:** Any divergence between implementation, CLI flags, tests, bundled skills, or technical docs and `docs/intent.md` is a valid `Keep` finding. Never invent undocumented requirements that contradict `docs/intent.md`, and never narrow, rewrite, or drop a `docs/intent.md` requirement without explicit owner approval (`bar.protected_files`).
+- **`docs/intent.md` & `## Architect Spec Contract` Are Sources of Truth:** Any divergence between implementation, CLI flags, tests, bundled skills, or technical docs and `docs/intent.md` is a valid `Keep` finding. Whenever `stewardkit sweep-prep` attaches **`## Architect Spec Contract`**, keep verified findings reporting silent implementation-vs-`## Architect Spec Contract` drift (altered interfaces, CLI flags, JSON/TOML schemas, config keys, package boundaries, or state transitions) as **`Keep`** in Bar unless resolved by an explicit `v2` spec revision (`stewardkit spec save --reason`) or an owner-approved `docs/intent.md` update. Never invent undocumented requirements that contradict `docs/intent.md`, and never narrow, rewrite, or drop a `docs/intent.md` requirement without explicit owner approval (`bar.protected_files`).
 - **Strict 7-Item Bar Filter (`skills/steward-intent-bar/SKILL.md`):** Keep a candidate finding **only** if verified evidence maps it to at least one Bar category:
   1. **Bug** — wrong logic, broken state, wrong CLI/JSON output, data corruption, or broken invariant.
   2. **Bad alert** — false-positive failure, misleading diagnostic, noisy or suppressed warning.
@@ -140,7 +140,7 @@ For every kept finding from Round N before Round N+1 commit, confirm all five ch
    - Immediately `Drop` any Gate E semantic English-NLP / double-negation finding (`AGENTS.md`, `docs/intent.md` 1.17) before work starts, recording the exact policy citation.
    - Immediately `Drop` findings targeting `bar.exempt_review_files` (`docs/findings.md`, `docs/nits/*`) unless a cross-boundary rename into reviewable paths occurred.
    - Verify whether any finding touching `bar.protected_files` (`docs/intent.md`) has explicit owner approval.
-3. **Verify Every Remaining Claim Line-by-Line:** Open the referenced Go files and tests directly; trace callers, config precedence, and error handling; confirm whether the defect actually exists, whether it maps cleanly to one of the 7 Bar items, and whether it belongs to the current diff (`Keep`) or is genuinely out of scope (`Open Follow-Up`).
+3. **Verify Every Remaining Claim Line-by-Line:** Open the referenced Go files and tests directly; trace callers, config precedence, and error handling; confirm whether the defect actually exists, whether it maps cleanly to one of the 7 Bar items (including silent implementation-vs-`## Architect Spec Contract` drift when no explicit `v2` spec revision justifies the deviation), and whether it belongs to the current diff (`Keep`) or is genuinely out of scope (`Open Follow-Up`).
 4. **Consolidate Into Failure Classes:** Merge duplicate or related findings across Code, Security, and Performance reports into a single named failure class with an explicit list of all affected sibling locations so the implementer fixes the entire class in one round.
 5. **Check Follow-Up & Hygiene Thresholds:** Inspect open follow-up counts (`stewardkit findings list --json`) against `hygiene.max_followups_before_checkin` (`2`) and check for non-convergence or repeated failure classes (`hygiene.allow_overnight_loops = false`). Flag owner check-in whenever the threshold is exceeded.
 6. **Emit the Structured Triage Ledger:** Do not edit `docs/findings.md` or `docs/nits/` directly during the freeze. Hand back the ledger below so the coordinator/writer records kept and follow-up items (`stewardkit findings record`), preserves every dropped item with reason (`stewardkit findings drop --id <id> --reason "<reason>"`), and routes nits (`stewardkit nits add --category <cat> --location <loc> --note "<note>"`):

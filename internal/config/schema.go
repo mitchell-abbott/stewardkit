@@ -51,6 +51,7 @@ const (
 	DefaultSpecialistsMinMatchScore      = 5.0
 	DefaultSpecialistsTTLDays            = 30
 	DefaultSpecialistsInstalledStaleDays = 90
+	DefaultSpecialistsArchitectHandoff   = "auto"
 
 	// Default [stewardkit.simplify] settings and validation bounds.
 	DefaultSimplifyMinLines     = 8
@@ -84,6 +85,7 @@ var (
 	ValidSpecialistsTailorMissing = []string{"auto", "prompt", "off"}
 	ValidSpecialistsStorages      = []string{"cache", "repo"}
 	ValidAuditModes               = []string{"auto", "always", "off"}
+	ValidArchitectHandoffModes    = []string{"auto", "always", "off"}
 
 	ValidHarnesses = []string{
 		"antigravity",
@@ -211,6 +213,7 @@ var (
 		"installed_stale_days",
 		"model_routing",
 		"coordinator_model_routing",
+		"architect_handoff",
 	)
 	simplifyKeys = toSet(
 		"auto_sweep",
@@ -287,6 +290,7 @@ var (
 		"model_routing",
 		"coordinator_model_routing",
 		"tier_map",
+		"architect_handoff",
 	)
 	UserAllowedSimplifyKeys    = toSet("auto_sweep", "dedup_prescreen", "min_lines", "test_min_lines", "min_tokens", "ignore_globs")
 	UserAllowedProjectlessKeys = toSet("state_mode", "exclude_paths")
@@ -313,58 +317,71 @@ type ProfilePreset struct {
 	BarReleaseAuditMode        string
 	HygieneMaxFollowupsCheckin int
 	HygieneAllowOvernightLoops bool
-	HygieneAllowAgentAllowOnce bool
-	SimplifyAutoSweep          bool
-	SimplifyDedupPrescreen     bool
+	HygieneAllowAgentAllowOnce  bool
+	SpecialistsArchitectHandoff string
+	SimplifyAutoSweep           bool
+	SimplifyDedupPrescreen      bool
 }
 
 // ProfileDefaults maps each profile name to its canonical defaults.
 var ProfileDefaults = map[string]ProfilePreset{
 	"light": {
-		OrchestrationMode:          "auto",
-		RequireSpecialistSkills:    false,
-		GitDeliveryMode:            "direct-merge",
-		BarRequireTestsDocParity:   false,
-		BarNoTestFiguresInDocs:     false,
-		BarRealCasesOnly:           false,
-		BarVerifierAuditMode:       "off",
-		BarReleaseAuditMode:        "off",
-		HygieneMaxFollowupsCheckin: 0,
-		HygieneAllowOvernightLoops: false,
-		HygieneAllowAgentAllowOnce: true,
-		SimplifyAutoSweep:          false,
-		SimplifyDedupPrescreen:     false,
+		OrchestrationMode:           "auto",
+		RequireSpecialistSkills:     false,
+		GitDeliveryMode:             "direct-merge",
+		BarRequireTestsDocParity:    false,
+		BarNoTestFiguresInDocs:      false,
+		BarRealCasesOnly:            false,
+		BarVerifierAuditMode:        "off",
+		BarReleaseAuditMode:         "off",
+		HygieneMaxFollowupsCheckin:  0,
+		HygieneAllowOvernightLoops:  false,
+		HygieneAllowAgentAllowOnce:  true,
+		SpecialistsArchitectHandoff: "off",
+		SimplifyAutoSweep:           false,
+		SimplifyDedupPrescreen:      false,
 	},
 	"standard": {
-		OrchestrationMode:          "auto",
-		RequireSpecialistSkills:    false,
-		GitDeliveryMode:            "pull-request",
-		BarRequireTestsDocParity:   false,
-		BarNoTestFiguresInDocs:     true,
-		BarRealCasesOnly:           false,
-		BarVerifierAuditMode:       DefaultAuditMode,
-		BarReleaseAuditMode:        DefaultAuditMode,
-		HygieneMaxFollowupsCheckin: 2,
-		HygieneAllowOvernightLoops: false,
-		HygieneAllowAgentAllowOnce: false,
-		SimplifyAutoSweep:          true,
-		SimplifyDedupPrescreen:     true,
+		OrchestrationMode:           "auto",
+		RequireSpecialistSkills:     false,
+		GitDeliveryMode:             "pull-request",
+		BarRequireTestsDocParity:    false,
+		BarNoTestFiguresInDocs:      true,
+		BarRealCasesOnly:            false,
+		BarVerifierAuditMode:        DefaultAuditMode,
+		BarReleaseAuditMode:         DefaultAuditMode,
+		HygieneMaxFollowupsCheckin:  2,
+		HygieneAllowOvernightLoops:  false,
+		HygieneAllowAgentAllowOnce:  false,
+		SpecialistsArchitectHandoff: DefaultSpecialistsArchitectHandoff,
+		SimplifyAutoSweep:           true,
+		SimplifyDedupPrescreen:      true,
 	},
 	"strict": {
-		OrchestrationMode:          "subagents",
-		RequireSpecialistSkills:    true,
-		GitDeliveryMode:            "pull-request",
-		BarRequireTestsDocParity:   true,
-		BarNoTestFiguresInDocs:     true,
-		BarRealCasesOnly:           false,
-		BarVerifierAuditMode:       DefaultAuditMode,
-		BarReleaseAuditMode:        DefaultAuditMode,
-		HygieneMaxFollowupsCheckin: 2,
-		HygieneAllowOvernightLoops: false,
-		HygieneAllowAgentAllowOnce: false,
-		SimplifyAutoSweep:          true,
-		SimplifyDedupPrescreen:     true,
+		OrchestrationMode:           "subagents",
+		RequireSpecialistSkills:     true,
+		GitDeliveryMode:             "pull-request",
+		BarRequireTestsDocParity:    true,
+		BarNoTestFiguresInDocs:      true,
+		BarRealCasesOnly:            false,
+		BarVerifierAuditMode:        DefaultAuditMode,
+		BarReleaseAuditMode:         DefaultAuditMode,
+		HygieneMaxFollowupsCheckin:  2,
+		HygieneAllowOvernightLoops:  false,
+		HygieneAllowAgentAllowOnce:  false,
+		SpecialistsArchitectHandoff: DefaultSpecialistsArchitectHandoff,
+		SimplifyAutoSweep:           true,
+		SimplifyDedupPrescreen:      true,
 	},
+}
+
+// ProfileDefaultsFor returns the canonical ProfilePreset for profile,
+// falling back to "standard" when profile is unknown.
+func ProfileDefaultsFor(profile string) ProfilePreset {
+	if pdef, ok := ProfileDefaults[profile]; ok {
+		return pdef
+	}
+	return ProfileDefaults["standard"]
 }
 
 // ConfigError represents a configuration loading, validation, or serialization failure.
@@ -968,10 +985,13 @@ type SpecialistsConfig struct {
 	ModelRouting            string                    `json:"model_routing"`
 	CoordinatorModelRouting string                    `json:"coordinator_model_routing"`
 	TierMap                 map[string]HarnessTierMap `json:"tier_map,omitempty"`
+	ArchitectHandoff        string                    `json:"architect_handoff"`
 }
 
-// DefaultSpecialistsConfig returns a SpecialistsConfig with standard defaults.
-func DefaultSpecialistsConfig() SpecialistsConfig {
+// DefaultSpecialistsConfigForProfile returns a SpecialistsConfig with
+// profile-appropriate defaults (architect_handoff derives from ProfileDefaultsFor(profile)).
+func DefaultSpecialistsConfigForProfile(profile string) SpecialistsConfig {
+	pdef := ProfileDefaultsFor(profile)
 	return SpecialistsConfig{
 		TailorMissing:           DefaultSpecialistsTailorMissing,
 		Storage:                 DefaultSpecialistsStorage,
@@ -981,7 +1001,13 @@ func DefaultSpecialistsConfig() SpecialistsConfig {
 		InstalledStaleDays:      DefaultSpecialistsInstalledStaleDays,
 		ModelRouting:            DefaultSpecialistsModelRouting,
 		CoordinatorModelRouting: DefaultSpecialistsCoordinatorModelRouting,
+		ArchitectHandoff:        pdef.SpecialistsArchitectHandoff,
 	}
+}
+
+// DefaultSpecialistsConfig returns a SpecialistsConfig with standard defaults.
+func DefaultSpecialistsConfig() SpecialistsConfig {
+	return DefaultSpecialistsConfigForProfile("standard")
 }
 
 // Clone returns a deep copy of SpecialistsConfig.
@@ -1004,6 +1030,7 @@ func (s SpecialistsConfig) RedactedCopy() SpecialistsConfig {
 		ModelRouting:            prescreens.RedactSecretsInText(s.ModelRouting),
 		CoordinatorModelRouting: prescreens.RedactSecretsInText(s.CoordinatorModelRouting),
 		TierMap:                 RedactedTierMap(s.TierMap),
+		ArchitectHandoff:        prescreens.RedactSecretsInText(s.ArchitectHandoff),
 	}
 }
 
@@ -1017,6 +1044,7 @@ func (s SpecialistsConfig) Equal(other SpecialistsConfig) bool {
 		s.InstalledStaleDays == other.InstalledStaleDays &&
 		s.ModelRouting == other.ModelRouting &&
 		s.CoordinatorModelRouting == other.CoordinatorModelRouting &&
+		s.ArchitectHandoff == other.ArchitectHandoff &&
 		EqualTierMaps(s.TierMap, other.TierMap)
 }
 
@@ -1069,6 +1097,16 @@ func (s *SpecialistsConfig) Validate() error {
 			"specialists.coordinator_model_routing must be one of %s (got %q)",
 			strings.Join(ValidCoordinatorModelRoutingModes, ", "),
 			prescreens.RedactSecretsInText(s.CoordinatorModelRouting),
+		)
+	}
+	if s.ArchitectHandoff == "" {
+		s.ArchitectHandoff = DefaultSpecialistsArchitectHandoff
+	}
+	if !slices.Contains(ValidArchitectHandoffModes, s.ArchitectHandoff) {
+		return newConfigError(
+			"specialists.architect_handoff must be one of %s (got %q)",
+			strings.Join(ValidArchitectHandoffModes, ", "),
+			prescreens.RedactSecretsInText(s.ArchitectHandoff),
 		)
 	}
 	cleanedTierMap, err := ValidateTierMap(s.TierMap)
@@ -1437,17 +1475,7 @@ func (d *ConfigDict) RedactedCopy() ConfigDict {
 			IgnoreGlobs:     prescreens.RedactStringSlice(d.Tests.IgnoreGlobs),
 			Command:         prescreens.RedactStringSlice(d.Tests.Command),
 		},
-		Specialists: SpecialistsConfig{
-			TailorMissing:           prescreens.RedactSecretsInText(d.Specialists.TailorMissing),
-			Storage:                 prescreens.RedactSecretsInText(d.Specialists.Storage),
-			RepoDir:                 prescreens.RedactSecretsInText(d.Specialists.RepoDir),
-			MinMatchScore:           d.Specialists.MinMatchScore,
-			TTLDays:                 d.Specialists.TTLDays,
-			InstalledStaleDays:      d.Specialists.InstalledStaleDays,
-			ModelRouting:            prescreens.RedactSecretsInText(d.Specialists.ModelRouting),
-			CoordinatorModelRouting: prescreens.RedactSecretsInText(d.Specialists.CoordinatorModelRouting),
-			TierMap:                 RedactedTierMap(d.Specialists.TierMap),
-		},
+		Specialists: d.Specialists.RedactedCopy(),
 		Simplify: SimplifyConfig{
 			AutoSweep:      d.Simplify.AutoSweep,
 			DedupPrescreen: d.Simplify.DedupPrescreen,
@@ -1592,6 +1620,7 @@ func (d ConfigDict) FlatItems() []KeyValue {
 		{"specialists.model_routing", d.Specialists.ModelRouting},
 		{"specialists.coordinator_model_routing", d.Specialists.CoordinatorModelRouting},
 		{"specialists.tier_map", d.Specialists.TierMap},
+		{"specialists.architect_handoff", d.Specialists.ArchitectHandoff},
 		{"simplify.auto_sweep", d.Simplify.AutoSweep},
 		{"simplify.dedup_prescreen", d.Simplify.DedupPrescreen},
 		{"simplify.min_lines", d.Simplify.MinLines},
@@ -1638,7 +1667,7 @@ func DefaultConfigForProfile(profile string) (*Config, error) {
 		Bar:                          barCfg,
 		Docs:                         DefaultDocsConfig(),
 		Tests:                        DefaultTestsConfig(),
-		Specialists:                  DefaultSpecialistsConfig(),
+		Specialists:                  DefaultSpecialistsConfigForProfile(profile),
 		Simplify:                     DefaultSimplifyConfig(profile),
 		LocalOverrides:               []string{},
 		ConfigWarnings:               []string{},

@@ -114,6 +114,7 @@ func (a *App) NewRootCommand() *cobra.Command {
 		a.newSweepVerifyCommand(),
 		a.newSkillsCommand(),
 		a.newHooksCommand(),
+		a.newSpecCommand(),
 	)
 	return root
 }
@@ -364,6 +365,19 @@ func (a *App) emitError(command string, err error, asJSON bool) error {
 		fmt.Fprintf(a.Stderr, "FAIL  %s  %s\n", command, sanitizeTerminalText(safeMsg))
 	}
 	return &exitError{code: 1, reported: true, err: err}
+}
+
+func (a *App) emitUsageError(command string, err error, asJSON bool) error {
+	safeMsg := prescreens.SanitizeSubprocessErrorText(err.Error())
+	if asJSON {
+		_ = emitJSON(a.Stdout, map[string]any{
+			"ok":    false,
+			"error": safeMsg,
+		})
+	} else {
+		fmt.Fprintf(a.Stderr, "Error: %s\n", sanitizeTerminalText(safeMsg))
+	}
+	return &exitError{code: 2, reported: true, err: err}
 }
 
 func statusExitError(ok bool) error {

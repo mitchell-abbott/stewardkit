@@ -1474,6 +1474,11 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		caseInsensitive,
 	)
 
+	archSpec, err := resolveArchitectSpecForSweep(root, cfg.Mode, gitState.branch, resolvedHome, diffBundle.zeroChangeExit, opts)
+	if err != nil {
+		return nil, err
+	}
+
 	bundleMarkdown := renderPreCommitBundle(PreCommitRenderInput{
 		Mode:                     cfg.Mode,
 		Profile:                  cfg.Profile,
@@ -1513,6 +1518,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		PriorFindings:            priorFindings,
 		PriorFindingsError:       priorFindingsErrNote,
 		SiblingSurface:           siblingSurface,
+		ArchitectSpec:            archSpec,
 		ConfigWarnings:           cfg.ConfigWarnings,
 	}, true)
 
@@ -1575,5 +1581,6 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		SiblingSurface:           siblingSurface,
 		SimplifyTriggers:         []string{},
 		SimplifyScopePaths:       []string{},
+		ArchitectSpec:            archSpec,
 	}, nil
 }

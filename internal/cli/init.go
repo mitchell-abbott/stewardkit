@@ -52,6 +52,7 @@ func findDetectConflicts(flags *pflag.FlagSet) []string {
 		{"--no-performance-audit", []string{"no-performance-audit"}},
 		{"--no-verifier-audit", []string{"no-verifier-audit"}},
 		{"--no-release-audit", []string{"no-release-audit"}},
+		{"--no-architect-handoff", []string{"no-architect-handoff"}},
 		{"--default-branch", []string{"default-branch"}},
 		{"--merge-strategy", []string{"merge-strategy"}},
 		{"--push-policy", []string{"push-policy"}},
@@ -113,6 +114,7 @@ func (a *App) newInitCommand() *cobra.Command {
 		noPerformanceAudit    bool
 		noVerifierAudit       bool
 		noReleaseAudit        bool
+		noArchitectHandoff    bool
 		defaultBranch         string
 		mergeStrategy         string
 		pushPolicy            string
@@ -155,6 +157,13 @@ func (a *App) newInitCommand() *cobra.Command {
 			}
 
 			if detectOnly {
+				if flags.Changed("no-architect-handoff") {
+					return a.emitUsageError(
+						"init",
+						fmt.Errorf("cannot combine --detect with --no-architect-handoff"),
+						asJSON,
+					)
+				}
 				if conflicts := findDetectConflicts(flags); len(conflicts) > 0 {
 					return a.emitError(
 						"init",
@@ -281,6 +290,7 @@ func (a *App) newInitCommand() *cobra.Command {
 
 			opts := installer.InitOptions{
 				JunieLegacyGuidelines: junieLegacyGuidelines,
+				NoArchitectHandoff:    noArchitectHandoff,
 				ScaffoldDocs:          scaffoldDocs,
 				DryRun:                dryRun,
 				Force:                 force,
@@ -442,6 +452,7 @@ func (a *App) newInitCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&noPerformanceAudit, "no-performance-audit", false, "Disable automatic performance audit triggers and perf_prescreen in .stewardkit.toml (bar.performance_audit = false).")
 	cmd.Flags().BoolVar(&noVerifierAudit, "no-verifier-audit", false, "Disable automatic verifier audit triggers in .stewardkit.toml (bar.verifier_audit_mode = \"off\").")
 	cmd.Flags().BoolVar(&noReleaseAudit, "no-release-audit", false, "Disable automatic release-manager audit triggers in .stewardkit.toml (bar.release_audit_mode = \"off\").")
+	cmd.Flags().BoolVar(&noArchitectHandoff, "no-architect-handoff", false, "Disable Architect-First Spec Handoff in .stewardkit.toml (specialists.architect_handoff = \"off\").")
 	cmd.Flags().StringVar(&defaultBranch, "default-branch", "main", "Default repository branch name (default: main).")
 	cmd.Flags().StringVar(&mergeStrategy, "merge-strategy", "no-ff", "Preferred merge strategy after a clean sweep (default: no-ff).")
 	cmd.Flags().StringVar(&pushPolicy, "push-policy", config.DefaultGitPushPolicy, "Git push timing policy (on-delivery, every-commit; default: on-delivery).")

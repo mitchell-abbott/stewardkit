@@ -1,0 +1,798 @@
+package sweepreceipt
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
+)
+
+func validArchitectSpecMarkdown(componentBody, hardBlockerBody string) string {
+	if componentBody == "" {
+		componentBody = "- Edit `internal/mdutil/mdutil.go` and `./internal/sweepreceipt/spec.go:42`\n- `New internal/ packages:` None\n"
+	}
+	if hardBlockerBody == "" {
+		hardBlockerBody = "- Gate E: PASS\n- No hand-rolled grammar parsers: PASS\n- **Open Decisions / Unvetted Dependencies:** None\n"
+	}
+	return strings.Join([]string{
+		"# Architect Spec: Feature X",
+		"",
+		"## Component & File Map",
+		componentBody,
+		"## Interface & Invariant Contracts",
+		"- Export `ValidateArchitectSpec` with deterministic validation.",
+		"",
+		"## Statechart & Failure Modes",
+		"- Stateless — N/A; fail closed on invalid UTF-8 or oversize input.",
+		"",
+		"## Sibling-Sink Inventory",
+		"- `internal/sweepreceipt/spec.go`, `internal/sweepreceipt/spec_store.go`.",
+		"",
+		"## Hard-Blocker & Trust-Boundary Check",
+		hardBlockerBody,
+		"## Work Slices & Test Matrix",
+		"- Slice 1B: `go test -race -count=1 ./internal/mdutil ./internal/sweepreceipt`.",
+		"",
+	}, "\n")
+}
+
+func makeSpecTestRepo(t *testing.T) (repoRoot string, homeDir string, resolveOpts config.ResolveOptions) {
+	t.Helper()
+	repoRoot = t.TempDir()
+	homeDir = t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoRoot, "internal", "mdutil"), 0o755); err != nil {
+		t.Fatalf("mkdir internal/mdutil: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoRoot, "internal", "sweepreceipt"), 0o755); err != nil {
+		t.Fatalf("mkdir internal/sweepreceipt: %v", err)
+	}
+	resolveOpts = config.ResolveOptions{
+		HomeDir: homeDir,
+		Env: map[string]string{
+			"XDG_STATE_HOME": filepath.Join(homeDir, ".local", "state"),
+			"LOCALAPPDATA":   filepath.Join(homeDir, "AppData", "Local"),
+		},
+	}
+	return repoRoot, homeDir, resolveOpts
+}
+
+func TestReadSpecFileBoundedSecurity(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	t.Run("valid_file", func(t *testing.T) {
+		t.Parallel()
+		p := filepath.Join(dir, "valid.md")
+		want := validArchitectSpecMarkdown("", "")
+		if err := os.WriteFile(p, []byte(want), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		got, err := ReadSpecFileBounded(p)
+		if err != nil {
+			t.Fatalf("ReadSpecFileBounded: %v", err)
+		}
+		if got != want {
+			t.Fatalf("content mismatch")
+		}
+	})
+
+	t.Run("rejects_oversize_over_64kib", func(t *testing.T) {
+		t.Parallel()
+		p := filepath.Join(dir, "oversize.md")
+		if err := os.WriteFile(p, []byte(strings.Repeat("a", int(MaxArchitectSpecBytes)+1)), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if _, err := ReadSpecFileBounded(p); err == nil {
+			t.Fatalf("expected error for >64 KiB file")
+		}
+	})
+
+	t.Run("rejects_nul_byte", func(t *testing.T) {
+		t.Parallel()
+		p := filepath.Join(dir, "nul.md")
+		if err := os.WriteFile(p, []byte("hello\x00world"), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if _, err := ReadSpecFileBounded(p); err == nil || !strings.Contains(err.Error(), "NUL") {
+			t.Fatalf("expected NUL error, got %v", err)
+		}
+	})
+
+	t.Run("rejects_invalid_utf8", func(t *testing.T) {
+		t.Parallel()
+		p := filepath.Join(dir, "badutf8.md")
+		if err := os.WriteFile(p, []byte{0xff, 0xfe, 0xfd}, 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if _, err := ReadSpecFileBounded(p); err == nil {
+			t.Fatalf("expected error for invalid UTF-8")
+		}
+	})
+
+	t.Run("rejects_directory", func(t *testing.T) {
+		t.Parallel()
+		sub := filepath.Join(dir, "subdir")
+		if err := os.Mkdir(sub, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if _, err := ReadSpecFileBounded(sub); err == nil {
+			t.Fatalf("expected error for directory")
+		}
+	})
+
+	t.Run("rejects_symlink", func(t *testing.T) {
+		t.Parallel()
+		target := filepath.Join(dir, "target.md")
+		if err := os.WriteFile(target, []byte("ok"), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		link := filepath.Join(dir, "link.md")
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+		if _, err := ReadSpecFileBounded(link); err == nil {
+			t.Fatalf("expected error for symlink")
+		}
+	})
+
+	t.Run("rejects_fifo_nonblocking", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("FIFO test is POSIX-only")
+		}
+		t.Parallel()
+		fifo := filepath.Join(dir, "spec.fifo")
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		if _, err := ReadSpecFileBounded(fifo); err == nil {
+			t.Fatalf("expected error for FIFO")
+		}
+	})
+
+	t.Run("redacts_secrets_in_error_messages", func(t *testing.T) {
+		t.Parallel()
+		secretToken := "ghp_" + strings.Repeat("A1b2C3d4", 5)
+		badPath := filepath.Join(dir, "missing-"+secretToken+".md")
+		_, err := ReadSpecFileBounded(badPath)
+		if err == nil {
+			t.Fatalf("expected error for missing file")
+		}
+		if strings.Contains(err.Error(), secretToken) {
+			t.Fatalf("error leaked secret token: %s", err.Error())
+		}
+	})
+}
+
+func TestValidateArchitectSpec(t *testing.T) {
+	t.Parallel()
+
+	repoRoot, _, _ := makeSpecTestRepo(t)
+	cfg, err := config.DefaultConfigForProfile("strict")
+	if err != nil {
+		t.Fatalf("DefaultConfigForProfile: %v", err)
+	}
+	cfg.Bar.ProtectedFiles = []string{"docs/intent.md"}
+	cfg.Bar.BlockedNewGlobs = []string{"internal/*lex*/**", "!**/*_test.go"}
+	cfg.Bar.RatchetNoGrowthGlobs = []string{"internal/hooks/guard.go"}
+
+	minTier, minEffort := skills.DomainMinFloor("architect")
+
+	t.Run("valid_spec_passes_with_normalized_paths", func(t *testing.T) {
+		t.Parallel()
+		md := validArchitectSpecMarkdown(
+			strings.Join([]string{
+				"- Edit `./internal/mdutil/mdutil.go:10-20` and `internal/sweepreceipt/spec.go#L42`",
+				"- Update `README.md` and `Makefile`, ignore `ValidateArchitectSpec` and `config.Config` and `go test ./...`",
+				"```go",
+				"// Fenced code span `docs/intent.md` must be ignored!",
+				"```",
+				"- **New internal/ packages:** None",
+			}, "\n"),
+			"",
+		)
+		res, err := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{
+			ModelTier: minTier,
+			Effort:    minEffort,
+		})
+		if err != nil {
+			t.Fatalf("ValidateArchitectSpec error: %v", err)
+		}
+		if !res.OK {
+			t.Fatalf("expected OK=true, got errors=%v", res.Errors)
+		}
+		if res.OwnerCheckinRequired {
+			t.Fatalf("expected OwnerCheckinRequired=false, got reasons=%v", res.OwnerCheckinReasons)
+		}
+		wantPaths := []string{"Makefile", "README.md", "internal/mdutil/mdutil.go", "internal/sweepreceipt/spec.go"}
+		if !reflect.DeepEqual(res.ProposedPaths, wantPaths) {
+			t.Errorf("ProposedPaths = %#v, want %#v", res.ProposedPaths, wantPaths)
+		}
+		if len(res.Warnings) != 0 {
+			t.Errorf("expected 0 warnings when floor met, got %v", res.Warnings)
+		}
+	})
+
+	t.Run("rejects_empty_oversize_nul_invalid_utf8", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			raw  string
+		}{
+			{name: "empty", raw: "   \n\t  "},
+			{name: "oversize", raw: strings.Repeat("x", int(MaxArchitectSpecBytes)+1)},
+			{name: "nul", raw: validArchitectSpecMarkdown("", "") + "\x00"},
+			{name: "invalid_utf8", raw: validArchitectSpecMarkdown("", "") + string([]byte{0xff, 0xfe})},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				res, err := ValidateArchitectSpec(repoRoot, cfg, tc.raw, ValidateSpecOptions{})
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if res.OK || len(res.Errors) == 0 {
+					t.Fatalf("expected validation failure for %s", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_missing_out_of_order_duplicate_and_comment_only_sections", func(t *testing.T) {
+		t.Parallel()
+
+		// Missing section
+		missing := strings.Replace(validArchitectSpecMarkdown("", ""), "## Sibling-Sink Inventory\n", "", 1)
+		res, err := ValidateArchitectSpec(repoRoot, cfg, missing, ValidateSpecOptions{})
+		if err != nil || res.OK {
+			t.Fatalf("expected missing section failure, got ok=%v err=%v", res.OK, err)
+		}
+
+		// Out of order
+		outOfOrder := strings.Join([]string{
+			"## Interface & Invariant Contracts", "ok",
+			"## Component & File Map", "ok",
+			"## Statechart & Failure Modes", "ok",
+			"## Sibling-Sink Inventory", "ok",
+			"## Hard-Blocker & Trust-Boundary Check", "ok",
+			"## Work Slices & Test Matrix", "ok",
+		}, "\n")
+		res, err = ValidateArchitectSpec(repoRoot, cfg, outOfOrder, ValidateSpecOptions{})
+		if err != nil || res.OK {
+			t.Fatalf("expected out-of-order failure, got ok=%v err=%v", res.OK, err)
+		}
+
+		// Duplicate canonical section
+		dup := validArchitectSpecMarkdown("", "") + "\n## Work Slices & Test Matrix\nDuplicate\n"
+		res, err = ValidateArchitectSpec(repoRoot, cfg, dup, ValidateSpecOptions{})
+		if err != nil || res.OK {
+			t.Fatalf("expected duplicate section failure, got ok=%v err=%v", res.OK, err)
+		}
+
+		// Comment-only body
+		commentOnly := strings.Join([]string{
+			"## Component & File Map", "<!-- placeholder comment -->",
+			"## Interface & Invariant Contracts", "ok",
+			"## Statechart & Failure Modes", "ok",
+			"## Sibling-Sink Inventory", "ok",
+			"## Hard-Blocker & Trust-Boundary Check", "ok",
+			"## Work Slices & Test Matrix", "ok",
+		}, "\n")
+		res, err = ValidateArchitectSpec(repoRoot, cfg, commentOnly, ValidateSpecOptions{})
+		if err != nil || res.OK {
+			t.Fatalf("expected empty/comment-only section failure, got ok=%v err=%v", res.OK, err)
+		}
+	})
+
+	t.Run("rejects_embedded_secrets_and_redacts_errors", func(t *testing.T) {
+		t.Parallel()
+		secret := "ghp_" + strings.Repeat("Z9y8X7w6", 5)
+		md := validArchitectSpecMarkdown("- Token: "+secret+"\n", "")
+		res, err := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.OK {
+			t.Fatalf("expected failure on embedded secret")
+		}
+		for _, e := range res.Errors {
+			if strings.Contains(e, secret) {
+				t.Fatalf("validation error leaked secret: %s", e)
+			}
+		}
+	})
+
+	t.Run("rejects_traversal_and_absolute_paths", func(t *testing.T) {
+		t.Parallel()
+		md := validArchitectSpecMarkdown(
+			"- Bad `../escape.go`, `internal/../secret.go`, `/etc/passwd`, `C:\\Windows\\win.ini`\n",
+			"",
+		)
+		res, err := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.OK || len(res.Errors) < 4 {
+			t.Fatalf("expected 4 path errors, got ok=%v errors=%v", res.OK, res.Errors)
+		}
+	})
+
+	t.Run("triggers_owner_checkin_on_protected_blocked_ratchet_newpkg_and_open_decisions", func(t *testing.T) {
+		t.Parallel()
+		md := validArchitectSpecMarkdown(
+			strings.Join([]string{
+				"- `docs/intent.md`",
+				"- `internal/mylexer/lex.go`",
+				"- `internal/mylexer/lex_test.go`",
+				"- `internal/hooks/guard.go`",
+				"- `internal/brandnewpkg/engine.go`",
+				"- **New internal/ packages:** `internal/brandnewpkg`",
+			}, "\n"),
+			"- **Open Decisions / Unvetted Dependencies:** Consider adding github.com/example/dep\n",
+		)
+		res, err := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{
+			ModelTier: minTier,
+			Effort:    minEffort,
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !res.OK {
+			t.Fatalf("expected OK=true, got errors=%v", res.Errors)
+		}
+		if !res.OwnerCheckinRequired || !res.HasOpenDecisions {
+			t.Fatalf("expected owner checkin & open decisions, got req=%v open=%v reasons=%v",
+				res.OwnerCheckinRequired, res.HasOpenDecisions, res.OwnerCheckinReasons)
+		}
+		joined := strings.Join(res.OwnerCheckinReasons, "\n")
+		for _, wantSubstr := range []string{
+			"bar.protected_files",
+			"bar.blocked_new_globs",
+			"bar.ratchet_no_growth_globs",
+			`proposed new internal/ package "internal/brandnewpkg"`,
+			"spec declares new internal/ packages",
+			"open decisions or unvetted dependencies",
+		} {
+			if !strings.Contains(joined, wantSubstr) {
+				t.Errorf("missing expected owner_checkin_reason %q in:\n%s", wantSubstr, joined)
+			}
+		}
+		// Negated blocked_new_globs (`!**/*_test.go`) must NOT match lex_test.go.
+		if strings.Contains(joined, "lex_test.go") {
+			t.Errorf("negated blocked_new_globs should not match lex_test.go: %s", joined)
+		}
+	})
+
+	t.Run("model_tier_and_effort_floor_validation", func(t *testing.T) {
+		t.Parallel()
+		md := validArchitectSpecMarkdown("", "")
+
+		// Omitted & fallback emit advisory warnings, still OK=true.
+		res, err := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{ModelTier: "", Effort: "fallback"})
+		if err != nil || !res.OK || len(res.Warnings) != 2 {
+			t.Fatalf("expected OK=true with 2 warnings, got ok=%v warns=%v err=%v", res.OK, res.Warnings, err)
+		}
+
+		// Invalid enums fail closed.
+		res, err = ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{ModelTier: "gpt-99", Effort: "turbo"})
+		if err != nil || res.OK || len(res.Errors) != 2 {
+			t.Fatalf("expected 2 invalid enum errors, got ok=%v errs=%v err=%v", res.OK, res.Errors, err)
+		}
+
+		// Concrete below-floor values fail closed dynamically against DomainMinFloor("architect").
+		res, err = ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{ModelTier: config.ModelTierLightweight, Effort: config.EffortLow})
+		if err != nil || res.OK || len(res.Errors) != 2 {
+			t.Fatalf("expected 2 below-floor errors, got ok=%v errs=%v err=%v", res.OK, res.Errors, err)
+		}
+	})
+
+	t.Run("rejects_mode_excluded_fail_closed", func(t *testing.T) {
+		t.Parallel()
+		exclCfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		exclCfg.Mode = config.ModeExcluded
+		if _, err := ValidateArchitectSpec(repoRoot, exclCfg, validArchitectSpecMarkdown("", ""), ValidateSpecOptions{}); err == nil {
+			t.Fatalf("expected ValidateArchitectSpec to fail closed on ModeExcluded")
+		}
+	})
+
+	t.Run("redacts_secrets_in_diagnostic_reasons_and_errors", func(t *testing.T) {
+		t.Parallel()
+		secret := "ghp_" + strings.Repeat("K1m2N3p4", 5)
+		md := validArchitectSpecMarkdown(
+			"- Proposed `internal/brandnew_"+secret+"/pkg.go`\n",
+			"",
+		)
+		res, err := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{
+			ModelTier: "bad-" + secret,
+			Effort:    "bad-" + secret,
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.OK {
+			t.Fatalf("expected validation failure")
+		}
+		for _, msg := range append(append([]string{}, res.Errors...), res.OwnerCheckinReasons...) {
+			if strings.Contains(msg, secret) {
+				t.Fatalf("diagnostic leaked secret: %s", msg)
+			}
+		}
+	})
+}
+
+func TestSpecBranchKey(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects_invalid_branches", func(t *testing.T) {
+		t.Parallel()
+		bad := []string{
+			"",
+			"-leading-dash",
+			"has\x00nul",
+			"has\nnewline",
+			"feat/../escape",
+			"feat..bar",
+			strings.Repeat("a", 256),
+		}
+		for _, b := range bad {
+			if k, err := SpecBranchKey(b); err == nil {
+				t.Errorf("SpecBranchKey(%q) unexpectedly succeeded: %q", b, k)
+			}
+		}
+	})
+
+	t.Run("deterministic_collision_resistant_and_bounded", func(t *testing.T) {
+		t.Parallel()
+		k1, err := SpecBranchKey("feat/Architect-Spec")
+		if err != nil {
+			t.Fatalf("SpecBranchKey: %v", err)
+		}
+		k2, err := SpecBranchKey("feat/architect-spec")
+		if err != nil {
+			t.Fatalf("SpecBranchKey: %v", err)
+		}
+		if k1 == k2 {
+			t.Fatalf("case-different branches collided: %q == %q", k1, k2)
+		}
+		if len(k1) > 32+1+12 {
+			t.Errorf("key too long: %q", k1)
+		}
+
+		longBranch := "feat/" + strings.Repeat("very-long-segment-", 10)
+		kl, err := SpecBranchKey(longBranch)
+		if err != nil {
+			t.Fatalf("long branch: %v", err)
+		}
+		if len(kl) > 32+1+12 {
+			t.Errorf("long key exceeded bound: %q (len=%d)", kl, len(kl))
+		}
+
+		// Non-ASCII branch falls back to "branch-<hash>"
+		ku, err := SpecBranchKey("日本語")
+		if err != nil {
+			t.Fatalf("unicode branch: %v", err)
+		}
+		if !strings.HasPrefix(ku, "branch-") {
+			t.Errorf("expected 'branch-' fallback prefix, got %q", ku)
+		}
+	})
+}
+
+func TestSpecStoreSaveLoadHasClearAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	t.Run("save_revisions_cap_at_32_load_has_clear_and_zero_repo_footprint", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, resolveOpts := makeSpecTestRepo(t)
+		cfg, err := config.DefaultConfigForProfile("strict")
+	if err != nil {
+		t.Fatalf("DefaultConfigForProfile: %v", err)
+	}
+		cfg.Mode = config.ModeProject
+		branch := "feat/architect-first-spec-handoff"
+		ctx := context.Background()
+
+		// Absent initially
+		has, err := HasBranchSpec(repoRoot, cfg.Mode, branch, resolveOpts)
+		if err != nil || has {
+			t.Fatalf("expected absent initially, got has=%v err=%v", has, err)
+		}
+		loaded, err := LoadBranchSpec(repoRoot, cfg.Mode, branch, resolveOpts)
+		if err != nil || loaded.Exists {
+			t.Fatalf("expected Exists=false, got exists=%v err=%v", loaded.Exists, err)
+		}
+
+		// Dry-run does not persist
+		md := validArchitectSpecMarkdown("", "")
+		minTier, minEffort := skills.DomainMinFloor("architect")
+		dryRes, err := SaveBranchSpec(ctx, repoRoot, cfg, branch, md, SaveSpecOptions{
+			Reason:      "preview",
+			ModelTier:   minTier,
+			Effort:      minEffort,
+			DryRun:      true,
+			ResolveOpts: resolveOpts,
+		})
+		if err != nil || !dryRes.DryRun || dryRes.Revision != 1 {
+			t.Fatalf("dry-run save failed: res=%+v err=%v", dryRes, err)
+		}
+		has, err = HasBranchSpec(repoRoot, cfg.Mode, branch, resolveOpts)
+		if err != nil || has {
+			t.Fatalf("dry-run unexpectedly persisted spec")
+		}
+
+		// Save 35 revisions to verify monotonic revision counter + 32-entry cap.
+		baseTime := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+		var lastSave *SaveSpecResult
+		for i := 1; i <= 35; i++ {
+			revMD := validArchitectSpecMarkdown(
+				fmt.Sprintf("- Edit `internal/mdutil/mdutil.go` (rev %d)\n- New internal/ packages: None\n", i),
+				"",
+			)
+			revTime := baseTime.Add(time.Duration(i) * time.Minute)
+			lastSave, err = SaveBranchSpec(ctx, repoRoot, cfg, branch, revMD, SaveSpecOptions{
+				Reason:      fmt.Sprintf("revision %d", i),
+				ModelTier:   minTier,
+				Effort:      minEffort,
+				ResolveOpts: resolveOpts,
+				Now:         func() time.Time { return revTime },
+			})
+			if err != nil {
+				t.Fatalf("save rev %d failed: %v", i, err)
+			}
+			if lastSave.Revision != i {
+				t.Fatalf("rev %d got Revision=%d", i, lastSave.Revision)
+			}
+		}
+
+		// Verify HasBranchSpec and LoadBranchSpec
+		has, err = HasBranchSpec(repoRoot, cfg.Mode, branch, resolveOpts)
+		if err != nil || !has {
+			t.Fatalf("expected HasBranchSpec=true, got %v err=%v", has, err)
+		}
+		loaded, err = LoadBranchSpec(repoRoot, cfg.Mode, branch, resolveOpts)
+		if err != nil || !loaded.Exists || loaded.Metadata == nil {
+			t.Fatalf("LoadBranchSpec failed: %+v err=%v", loaded, err)
+		}
+		if loaded.Metadata.Revision != 35 {
+			t.Errorf("Revision = %d, want 35", loaded.Metadata.Revision)
+		}
+		if len(loaded.Metadata.Revisions) != MaxSpecRevisionEntries {
+			t.Fatalf("len(Revisions) = %d, want %d", len(loaded.Metadata.Revisions), MaxSpecRevisionEntries)
+		}
+		if loaded.Metadata.Revisions[0].Revision != 4 || loaded.Metadata.Revisions[MaxSpecRevisionEntries-1].Revision != 35 {
+			t.Errorf("revision window = [%d..%d], want [4..35]",
+				loaded.Metadata.Revisions[0].Revision, loaded.Metadata.Revisions[MaxSpecRevisionEntries-1].Revision)
+		}
+
+		// Verify zero repo footprint (only the 2 internal/ dirs we created exist in repoRoot).
+		entries, err := os.ReadDir(repoRoot)
+		if err != nil {
+			t.Fatalf("ReadDir repoRoot: %v", err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "internal" {
+			t.Errorf("unexpected files created in repoRoot: %v", entries)
+		}
+
+		// Verify permissions on POSIX (0700 dir, 0600 files).
+		if runtime.GOOS != "windows" {
+			storeDir, err := ResolveSpecStoreDir(repoRoot, resolveOpts)
+			if err != nil {
+				t.Fatalf("ResolveSpecStoreDir: %v", err)
+			}
+			if info, err := os.Stat(storeDir); err != nil || info.Mode().Perm() != 0o700 {
+				t.Errorf("store dir perm = %v (err=%v), want 0700", info.Mode().Perm(), err)
+			}
+			if info, err := os.Stat(lastSave.SpecPath); err != nil || info.Mode().Perm() != 0o600 {
+				t.Errorf("spec file perm = %v (err=%v), want 0600", info.Mode().Perm(), err)
+			}
+		}
+
+		// Save second branch, test single clear, idempotent clear, and --all clear.
+		branch2 := "feat/second-branch"
+		if _, err := SaveBranchSpec(ctx, repoRoot, cfg, branch2, md, SaveSpecOptions{
+			ModelTier:   minTier,
+			Effort:      minEffort,
+			ResolveOpts: resolveOpts,
+		}); err != nil {
+			t.Fatalf("save branch2: %v", err)
+		}
+
+		// Dry-run clear does not remove files.
+		dryClear, err := ClearBranchSpec(ctx, repoRoot, cfg.Mode, branch, false, true, resolveOpts)
+		if err != nil || dryClear.RemovedCount != 2 {
+			t.Fatalf("dry-run clear = %+v err=%v", dryClear, err)
+		}
+		if has, _ := HasBranchSpec(repoRoot, cfg.Mode, branch, resolveOpts); !has {
+			t.Fatalf("dry-run clear removed files")
+		}
+
+		// Real clear removes branch1 only.
+		cleared, err := ClearBranchSpec(ctx, repoRoot, cfg.Mode, branch, false, false, resolveOpts)
+		if err != nil || cleared.RemovedCount != 2 {
+			t.Fatalf("clear branch1 = %+v err=%v", cleared, err)
+		}
+		// Idempotent re-clear
+		clearedAgain, err := ClearBranchSpec(ctx, repoRoot, cfg.Mode, branch, false, false, resolveOpts)
+		if err != nil || clearedAgain.RemovedCount != 0 {
+			t.Fatalf("idempotent clear = %+v err=%v", clearedAgain, err)
+		}
+		if has, _ := HasBranchSpec(repoRoot, cfg.Mode, branch2, resolveOpts); !has {
+			t.Fatalf("branch2 should still exist after clearing branch1")
+		}
+
+		// Clear --all removes remaining branch2.
+		clearedAll, err := ClearBranchSpec(ctx, repoRoot, cfg.Mode, "", true, false, resolveOpts)
+		if err != nil || clearedAll.RemovedCount != 2 {
+			t.Fatalf("clear --all = %+v err=%v", clearedAll, err)
+		}
+		if has, _ := HasBranchSpec(repoRoot, cfg.Mode, branch2, resolveOpts); has {
+			t.Fatalf("branch2 should be gone after clear --all")
+		}
+	})
+
+	t.Run("mode_excluded_fails_closed_on_writes_and_zero_io_on_reads", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, resolveOpts := makeSpecTestRepo(t)
+		cfg, err := config.DefaultConfigForProfile("strict")
+	if err != nil {
+		t.Fatalf("DefaultConfigForProfile: %v", err)
+	}
+		cfg.Mode = config.ModeExcluded
+		ctx := context.Background()
+
+		if _, err := SaveBranchSpec(ctx, repoRoot, cfg, "feat/x", validArchitectSpecMarkdown("", ""), SaveSpecOptions{
+			ResolveOpts: resolveOpts,
+		}); err == nil {
+			t.Fatalf("expected SaveBranchSpec to fail closed on ModeExcluded")
+		}
+		if _, err := ClearBranchSpec(ctx, repoRoot, config.ModeExcluded, "feat/x", false, false, resolveOpts); err == nil {
+			t.Fatalf("expected ClearBranchSpec to fail closed on ModeExcluded")
+		}
+
+		// Pass a nonexistent repoRoot to prove zero disk I/O on read-only ops.
+		missingRepo := filepath.Join(t.TempDir(), "does-not-exist")
+		has, err := HasBranchSpec(missingRepo, config.ModeExcluded, "feat/x", resolveOpts)
+		if err != nil || has {
+			t.Fatalf("HasBranchSpec on ModeExcluded = (%v, %v), want (false, nil)", has, err)
+		}
+		loaded, err := LoadBranchSpec(missingRepo, config.ModeExcluded, "feat/x", resolveOpts)
+		if err != nil || loaded.Exists {
+			t.Fatalf("LoadBranchSpec on ModeExcluded = (%+v, %v), want Exists=false", loaded, err)
+		}
+	})
+
+	t.Run("global_mode_chat_and_external_zero_repo_footprint", func(t *testing.T) {
+		t.Parallel()
+		for _, stateMode := range []string{"chat", "external"} {
+			t.Run(stateMode, func(t *testing.T) {
+				t.Parallel()
+				repoRoot, _, resolveOpts := makeSpecTestRepo(t)
+				cfg, err := config.DefaultConfigForProfile("standard")
+				if err != nil {
+					t.Fatalf("DefaultConfigForProfile: %v", err)
+				}
+				cfg.Mode = config.ModeGlobal
+				cfg.Projectless.StateMode = stateMode
+				minTier, minEffort := skills.DomainMinFloor("architect")
+
+				res, err := SaveBranchSpec(context.Background(), repoRoot, cfg, "feat/global-"+stateMode, validArchitectSpecMarkdown("", ""), SaveSpecOptions{
+					ModelTier:   minTier,
+					Effort:      minEffort,
+					ResolveOpts: resolveOpts,
+				})
+				if err != nil || !res.OK {
+					t.Fatalf("Global Mode (%s) SaveBranchSpec failed: %+v err=%v", stateMode, res, err)
+				}
+				entries, err := os.ReadDir(repoRoot)
+				if err != nil {
+					t.Fatalf("ReadDir: %v", err)
+				}
+				if len(entries) != 1 || entries[0].Name() != "internal" {
+					t.Errorf("Global Mode (%s) wrote files into repoRoot: %v", stateMode, entries)
+				}
+			})
+		}
+	})
+
+	t.Run("concurrent_saves_preserve_monotonic_revisions", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, resolveOpts := makeSpecTestRepo(t)
+		cfg, err := config.DefaultConfigForProfile("strict")
+	if err != nil {
+		t.Fatalf("DefaultConfigForProfile: %v", err)
+	}
+		cfg.Mode = config.ModeProject
+		branch := "feat/concurrent"
+		md := validArchitectSpecMarkdown("", "")
+		minTier, minEffort := skills.DomainMinFloor("architect")
+
+		const workers = 6
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+		for i := range workers {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				_, err := SaveBranchSpec(context.Background(), repoRoot, cfg, branch, md, SaveSpecOptions{
+					Reason:      fmt.Sprintf("worker-%d", id),
+					ModelTier:   minTier,
+					Effort:      minEffort,
+					ResolveOpts: resolveOpts,
+				})
+				if err != nil {
+					errs <- err
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent save failed: %v", err)
+		}
+
+		loaded, err := LoadBranchSpec(repoRoot, cfg.Mode, branch, resolveOpts)
+		if err != nil || !loaded.Exists || loaded.Metadata == nil {
+			t.Fatalf("LoadBranchSpec after concurrent saves: %+v err=%v", loaded, err)
+		}
+		if loaded.Metadata.Revision != workers {
+			t.Errorf("Revision = %d, want %d", loaded.Metadata.Revision, workers)
+		}
+	})
+
+	t.Run("json_marshaling_non_nil_slices_and_redaction", func(t *testing.T) {
+		t.Parallel()
+		secret := "ghp_" + strings.Repeat("Q1w2E3r4", 5)
+
+		valRes := SpecValidationResult{
+			OK:       false,
+			Errors:   []string{"bad <tag> " + secret},
+			Warnings: nil,
+		}
+		rawVal, err := prescreens.MarshalJSONNoEscape(valRes)
+		if err != nil {
+			t.Fatalf("marshal SpecValidationResult: %v", err)
+		}
+		s := string(rawVal)
+		if strings.Contains(s, secret) {
+			t.Errorf("SpecValidationResult JSON leaked secret: %s", s)
+		}
+		if strings.Contains(s, `\u003c`) {
+			t.Errorf("SpecValidationResult JSON HTML-escaped '<': %s", s)
+		}
+		if strings.Contains(s, ":null") {
+			t.Errorf("SpecValidationResult JSON emitted null slice: %s", s)
+		}
+
+		// Also verify standard json.Marshal invokes MarshalJSON (redaction + non-nil slices).
+		stdRaw, err := json.Marshal(valRes)
+		if err != nil {
+			t.Fatalf("json.Marshal SpecValidationResult: %v", err)
+		}
+		if strings.Contains(string(stdRaw), secret) || strings.Contains(string(stdRaw), ":null") {
+			t.Errorf("json.Marshal(SpecValidationResult) leaked secret or null: %s", string(stdRaw))
+		}
+
+		clearRes := ClearSpecResult{OK: true, Mode: config.ModeProject}
+		rawClear, err := json.Marshal(clearRes)
+		if err != nil {
+			t.Fatalf("marshal ClearSpecResult: %v", err)
+		}
+		if strings.Contains(string(rawClear), ":null") {
+			t.Errorf("ClearSpecResult JSON emitted null slice: %s", string(rawClear))
+		}
+	})
+}

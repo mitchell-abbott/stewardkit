@@ -45,8 +45,9 @@ const (
 	maxGrepRawLineBytes    = 4096
 	grepQueryTimeout       = 15 * time.Second
 	maxInteractionRefBytes = 32_768
-	maxTestOutputBytes     = 16_384
-	maxSymbolLineLen       = 512
+	maxTestOutputBytes          = 16_384
+	maxArchitectSpecInlineBytes = 16 << 10
+	maxSymbolLineLen            = 512
 	defaultTestTimeoutSec  = 300
 	defaultBaselineMaxByte = 100_000
 )
@@ -291,6 +292,61 @@ type PreCommitPriorFindings struct {
 	Items                   []findings.FindingItem `json:"items"`
 }
 
+// ArchitectSpecSummary holds resolved Architect Spec metadata and bounded
+// render-only content attached to a diff or pre-commit sweep handoff bundle.
+type ArchitectSpecSummary struct {
+	Present              bool                             `json:"present"`
+	Source               string                           `json:"source,omitempty"`
+	Path                 string                           `json:"path,omitempty"`
+	Branch               string                           `json:"branch,omitempty"`
+	Revision             int                              `json:"revision,omitempty"`
+	UpdatedAt            string                           `json:"updated_at,omitempty"`
+	SpecSHA256           string                           `json:"spec_sha256,omitempty"`
+	OwnerCheckinRequired bool                             `json:"owner_checkin_required"`
+	OwnerCheckinReasons  []string                         `json:"owner_checkin_reasons"`
+	Revisions            []sweepreceipt.SpecRevisionEntry `json:"revisions"`
+	Truncated            bool                             `json:"truncated"`
+	Content              string                           `json:"-"`
+}
+
+// RedactedCopy returns a deep, non-mutating copy of ArchitectSpecSummary with
+// guaranteed non-nil slices and defense-in-depth secret redaction.
+func (s *ArchitectSpecSummary) RedactedCopy() ArchitectSpecSummary {
+	if s == nil {
+		return ArchitectSpecSummary{
+			OwnerCheckinReasons: []string{},
+			Revisions:           []sweepreceipt.SpecRevisionEntry{},
+		}
+	}
+	revs := make([]sweepreceipt.SpecRevisionEntry, len(s.Revisions))
+	for i := range s.Revisions {
+		revs[i] = s.Revisions[i].RedactedCopy()
+	}
+	return ArchitectSpecSummary{
+		Present:              s.Present,
+		Source:               prescreens.RedactSecretsInText(s.Source),
+		Path:                 prescreens.RedactSecretsInText(s.Path),
+		Branch:               prescreens.RedactSecretsInText(s.Branch),
+		Revision:             s.Revision,
+		UpdatedAt:            prescreens.RedactSecretsInText(s.UpdatedAt),
+		SpecSHA256:           prescreens.RedactSecretsInText(s.SpecSHA256),
+		OwnerCheckinRequired: s.OwnerCheckinRequired,
+		OwnerCheckinReasons:  prescreens.RedactStringSlice(s.OwnerCheckinReasons),
+		Revisions:            revs,
+		Truncated:            s.Truncated,
+		Content:              prescreens.RedactSecretsInText(s.Content),
+	}
+}
+
+type architectSpecSummaryAlias ArchitectSpecSummary
+
+// MarshalJSON serializes ArchitectSpecSummary with SetEscapeHTML(false),
+// guaranteed non-nil slices (`[]`, never `null`), and defense-in-depth secret
+// redaction.
+func (s ArchitectSpecSummary) MarshalJSON() ([]byte, error) {
+	return prescreens.MarshalJSONNoEscape(architectSpecSummaryAlias(s.RedactedCopy()))
+}
+
 // SweepOptions configures PrepareSweep.
 // Nil AutoRefs, IncludeSkills, and IncludePrescreens default to true.
 // Nil TestTimeout defaults to 300 seconds.
@@ -321,6 +377,8 @@ type SweepOptions struct {
 	ForceVerifierAudit    bool
 	ForceReleaseAudit     bool
 	SameSpotConflict      bool
+	ArchSpecPath          string
+	NoArchSpec            bool
 	Harnesses             []string
 	CacheDirOverride      string
 	Now                   *time.Time
@@ -388,6 +446,7 @@ type SweepPrepReport struct {
 	SimplifyScopePaths       []string
 	OwnerCheckinRequired     bool
 	SimplifyReport           *simplify.SimplifyReport
+	ArchitectSpec            *ArchitectSpecSummary
 }
 
 // SweepPrepJSONPayload is the exact snake_case JSON schema emitted by `stewardkit sweep-prep --json`.
@@ -448,6 +507,7 @@ type SweepPrepJSONPayload struct {
 	SimplifyScopePaths       *[]string                     `json:"simplify_scope_paths,omitempty"`
 	OwnerCheckinRequired     *bool                         `json:"owner_checkin_required,omitempty"`
 	SimplifyReport           *simplify.SimplifyReport      `json:"simplify_report,omitempty"`
+	ArchitectSpec            *ArchitectSpecSummary         `json:"architect_spec,omitempty"`
 }
 
 type sweepPrepJSONPayloadAlias SweepPrepJSONPayload
@@ -505,6 +565,11 @@ func (p SweepPrepJSONPayload) redactedCopy() SweepPrepJSONPayload {
 	if p.SimplifyReport != nil {
 		rc := p.SimplifyReport.RedactedCopy()
 		simplifyReportOut = &rc
+	}
+	var archSpecOut *ArchitectSpecSummary
+	if p.ArchitectSpec != nil {
+		ac := p.ArchitectSpec.RedactedCopy()
+		archSpecOut = &ac
 	}
 
 	return SweepPrepJSONPayload{
@@ -564,6 +629,7 @@ func (p SweepPrepJSONPayload) redactedCopy() SweepPrepJSONPayload {
 		SimplifyScopePaths:       simplifyScopePathsOut,
 		OwnerCheckinRequired:     ownerCheckinOut,
 		SimplifyReport:           simplifyReportOut,
+		ArchitectSpec:            archSpecOut,
 	}
 }
 
@@ -669,6 +735,7 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		SimplifyScopePaths:       simplifyScopePathsOut,
 		OwnerCheckinRequired:     ownerCheckinOut,
 		SimplifyReport:           simplifyReportOut,
+		ArchitectSpec:            r.ArchitectSpec,
 	}.redactedCopy()
 }
 
@@ -3083,6 +3150,88 @@ func sha256HexString(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func truncateUTF8Bytes(s string, maxBytes int) (string, bool) {
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	if maxBytes <= 0 {
+		return "", true
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut], true
+}
+
+func resolveArchitectSpecForSweep(
+	repoRoot string,
+	mode string,
+	branch string,
+	resolvedHome string,
+	zeroChangeExit bool,
+	opts SweepOptions,
+) (*ArchitectSpecSummary, error) {
+	if zeroChangeExit || opts.NoArchSpec {
+		return nil, nil
+	}
+	if specPath := strings.TrimSpace(opts.ArchSpecPath); specPath != "" {
+		expanded, err := config.ExpandUser(specPath)
+		if err != nil {
+			return nil, &SweepPrepError{
+				Msg: fmt.Sprintf("unable to resolve --arch-spec path %s: %s", prescreens.RedactSecretsInText(specPath), prescreens.RedactSecretsInText(err.Error())),
+				Err: err,
+			}
+		}
+		rawContent, err := sweepreceipt.ReadSpecFileBounded(expanded)
+		if err != nil {
+			return nil, &SweepPrepError{
+				Msg: prescreens.RedactSecretsInText(err.Error()),
+				Err: err,
+			}
+		}
+		redacted := prescreens.RedactSecretsInText(rawContent)
+		specSHA := sha256HexString(redacted)
+		bounded, truncated := truncateUTF8Bytes(redacted, maxArchitectSpecInlineBytes)
+		return &ArchitectSpecSummary{
+			Present:              true,
+			Source:               "flag",
+			Path:                 prescreens.RedactSecretsInText(expanded),
+			Branch:               branch,
+			SpecSHA256:           specSHA,
+			OwnerCheckinRequired: false,
+			OwnerCheckinReasons:  []string{},
+			Revisions:            []sweepreceipt.SpecRevisionEntry{},
+			Truncated:            truncated,
+			Content:              bounded,
+		}, nil
+	}
+	if mode == config.ModeExcluded || branch == "" || branch == "HEAD" {
+		return nil, nil
+	}
+	showRes, err := sweepreceipt.LoadBranchSpec(repoRoot, mode, branch, config.ResolveOptions{HomeDir: resolvedHome})
+	if err != nil || showRes == nil || !showRes.Exists || showRes.Metadata == nil {
+		return nil, nil
+	}
+	meta := showRes.Metadata.RedactedCopy()
+	redacted := prescreens.RedactSecretsInText(showRes.Content)
+	bounded, truncated := truncateUTF8Bytes(redacted, maxArchitectSpecInlineBytes)
+	return &ArchitectSpecSummary{
+		Present:              true,
+		Source:               "branch-store",
+		Path:                 prescreens.RedactSecretsInText(showRes.SpecPath),
+		Branch:               meta.Branch,
+		Revision:             meta.Revision,
+		UpdatedAt:            meta.UpdatedAt,
+		SpecSHA256:           meta.SpecSHA256,
+		OwnerCheckinRequired: meta.OwnerCheckinRequired,
+		OwnerCheckinReasons:  meta.OwnerCheckinReasons,
+		Revisions:            meta.Revisions,
+		Truncated:            truncated,
+		Content:              bounded,
+	}, nil
+}
+
 // PrepareSweep runs folded pre-sweep checks, diff-scoped static pre-screens,
 // security/performance audit surface detection, bounded interaction-surface grep,
 // specialist skill routing, optional test execution, and renders (and optionally
@@ -3090,6 +3239,9 @@ func sha256HexString(s string) string {
 func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*SweepPrepReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if strings.TrimSpace(opts.ArchSpecPath) != "" && opts.NoArchSpec {
+		return nil, &SweepPrepError{Msg: "cannot combine --arch-spec with --no-arch-spec"}
 	}
 	if len(opts.ScopePaths) > 0 && !opts.Simplify {
 		return nil, &SweepPrepError{Msg: "--scope requires --simplify"}
@@ -3392,6 +3544,11 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		freezePath = freezeRes.FreezePath
 	}
 
+	archSpec, err := resolveArchitectSpecForSweep(root, cfg.Mode, gitState.branch, resolvedHome, effectiveZeroChange, opts)
+	if err != nil {
+		return nil, err
+	}
+
 	bundleMarkdown := renderHandoffBundle(HandoffRenderInput{
 		Mode:                     cfg.Mode,
 		Profile:                  cfg.Profile,
@@ -3444,6 +3601,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		SimplifyScope:            simp.scope,
 		OwnerCheckinRequired:     false,
 		SimplifyReport:           simp.report,
+		ArchitectSpec:            archSpec,
 		ConfigWarnings:           cfg.ConfigWarnings,
 	}, true)
 
@@ -3516,6 +3674,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		SimplifyScopePaths:       []string{},
 		OwnerCheckinRequired:     false,
 		SimplifyReport:           simp.report,
+		ArchitectSpec:            archSpec,
 	}, nil
 }
 

@@ -856,7 +856,7 @@ func (a *App) newSkillsSyncMetadataCommand() *cobra.Command {
 				return a.emitCommandJSON("skills sync-metadata", res.RedactedCopy())
 			}
 
-			rows := make([][3]string, 0, len(res.UpdatedFiles)+len(res.UnchangedFiles)+len(res.Warnings)+2)
+			rows := make([][3]string, 0, len(res.UpdatedFiles)+len(res.UnchangedFiles)+len(res.FloorBumps)+len(res.Warnings)+2)
 			updateStatus := "UPDATED"
 			if res.DryRun {
 				updateStatus = "WOULD_UPDATE"
@@ -866,6 +866,9 @@ func (a *App) newSkillsSyncMetadataCommand() *cobra.Command {
 			}
 			for _, rel := range res.UnchangedFiles {
 				rows = append(rows, [3]string{"UNCHANGED", "specialist", sanitizeTerminalPath(prescreens.RedactSecretsInText(rel))})
+			}
+			for _, bump := range res.FloorBumps {
+				rows = append(rows, [3]string{"FLOOR_BUMP", "specialist", sanitizeTerminalText(prescreens.RedactSecretsInText(bump))})
 			}
 			rows = append(rows, [3]string{
 				"INFO",
@@ -878,6 +881,9 @@ func (a *App) newSkillsSyncMetadataCommand() *cobra.Command {
 				),
 			})
 			summary := fmt.Sprintf("updated=%d unchanged=%d", len(res.UpdatedFiles), len(res.UnchangedFiles))
+			if len(res.FloorBumps) > 0 {
+				summary += fmt.Sprintf(" floor_bumps=%d", len(res.FloorBumps))
+			}
 			if res.DryRun {
 				summary += " (dry-run)"
 			}

@@ -35,25 +35,33 @@ var (
 	userGitBackfillSpecs = []backfillKeySpec{
 		{key: "push_policy", tomlVal: tomlStr(DefaultGitPushPolicy), expected: DefaultGitPushPolicy},
 	}
-
-	projectSpecialistsBackfillSpecs = []backfillKeySpec{
-		{key: "tailor_missing", tomlVal: tomlStr(DefaultSpecialistsTailorMissing), expected: DefaultSpecialistsTailorMissing},
-		{key: "storage", tomlVal: tomlStr(DefaultSpecialistsStorage), expected: DefaultSpecialistsStorage},
-		{key: "repo_dir", tomlVal: tomlStr(DefaultSpecialistsRepoDir), expected: DefaultSpecialistsRepoDir},
-		{key: "min_match_score", tomlVal: FormatFloat(DefaultSpecialistsMinMatchScore), expected: DefaultSpecialistsMinMatchScore},
-		{key: "ttl_days", tomlVal: fmt.Sprintf("%d", DefaultSpecialistsTTLDays), expected: int64(DefaultSpecialistsTTLDays)},
-		{key: "installed_stale_days", tomlVal: fmt.Sprintf("%d", DefaultSpecialistsInstalledStaleDays), expected: int64(DefaultSpecialistsInstalledStaleDays)},
-	}
-
-	userSpecialistsBackfillSpecs = []backfillKeySpec{
-		{key: "tailor_missing", tomlVal: tomlStr(DefaultSpecialistsTailorMissing), expected: DefaultSpecialistsTailorMissing},
-		{key: "min_match_score", tomlVal: FormatFloat(DefaultSpecialistsMinMatchScore), expected: DefaultSpecialistsMinMatchScore},
-		{key: "ttl_days", tomlVal: fmt.Sprintf("%d", DefaultSpecialistsTTLDays), expected: int64(DefaultSpecialistsTTLDays)},
-		{key: "installed_stale_days", tomlVal: fmt.Sprintf("%d", DefaultSpecialistsInstalledStaleDays), expected: int64(DefaultSpecialistsInstalledStaleDays)},
-		{key: "model_routing", tomlVal: tomlStr(DefaultSpecialistsModelRouting), expected: DefaultSpecialistsModelRouting},
-		{key: "coordinator_model_routing", tomlVal: tomlStr(DefaultSpecialistsCoordinatorModelRouting), expected: DefaultSpecialistsCoordinatorModelRouting},
-	}
 )
+
+func projectSpecialistsBackfillSpecs(profile string) []backfillKeySpec {
+	def := DefaultSpecialistsConfigForProfile(profile)
+	return []backfillKeySpec{
+		{key: "tailor_missing", tomlVal: tomlStr(def.TailorMissing), expected: def.TailorMissing},
+		{key: "storage", tomlVal: tomlStr(def.Storage), expected: def.Storage},
+		{key: "repo_dir", tomlVal: tomlStr(def.RepoDir), expected: def.RepoDir},
+		{key: "min_match_score", tomlVal: FormatFloat(def.MinMatchScore), expected: def.MinMatchScore},
+		{key: "ttl_days", tomlVal: fmt.Sprintf("%d", def.TTLDays), expected: int64(def.TTLDays)},
+		{key: "installed_stale_days", tomlVal: fmt.Sprintf("%d", def.InstalledStaleDays), expected: int64(def.InstalledStaleDays)},
+		{key: "architect_handoff", tomlVal: tomlStr(def.ArchitectHandoff), expected: def.ArchitectHandoff},
+	}
+}
+
+func userSpecialistsBackfillSpecs(profile string) []backfillKeySpec {
+	def := DefaultSpecialistsConfigForProfile(profile)
+	return []backfillKeySpec{
+		{key: "tailor_missing", tomlVal: tomlStr(def.TailorMissing), expected: def.TailorMissing},
+		{key: "min_match_score", tomlVal: FormatFloat(def.MinMatchScore), expected: def.MinMatchScore},
+		{key: "ttl_days", tomlVal: fmt.Sprintf("%d", def.TTLDays), expected: int64(def.TTLDays)},
+		{key: "installed_stale_days", tomlVal: fmt.Sprintf("%d", def.InstalledStaleDays), expected: int64(def.InstalledStaleDays)},
+		{key: "model_routing", tomlVal: tomlStr(def.ModelRouting), expected: def.ModelRouting},
+		{key: "coordinator_model_routing", tomlVal: tomlStr(def.CoordinatorModelRouting), expected: def.CoordinatorModelRouting},
+		{key: "architect_handoff", tomlVal: tomlStr(def.ArchitectHandoff), expected: def.ArchitectHandoff},
+	}
+}
 
 type tableBackfillTarget struct {
 	tableName string
@@ -616,10 +624,11 @@ func BackfillProjectConfigTOML(text, label string) (*BackfillResult, error) {
 		return nil, err
 	}
 
+	backfillProfile := resolveBackfillProfile(origParsed)
 	targets := []tableBackfillTarget{
 		{tableName: "bar", specs: barAuditBackfillSpecs(origParsed)},
-		{tableName: "specialists", specs: projectSpecialistsBackfillSpecs},
-		{tableName: "simplify", specs: simplifyBackfillSpecs(resolveBackfillProfile(origParsed))},
+		{tableName: "specialists", specs: projectSpecialistsBackfillSpecs(backfillProfile)},
+		{tableName: "simplify", specs: simplifyBackfillSpecs(backfillProfile)},
 	}
 	updated, newParsed, changes, changed, err := backfillTOML(text, origParsed, label, targets)
 	if err != nil {
@@ -664,11 +673,12 @@ func BackfillUserConfigTOML(text, label string) (*BackfillResult, error) {
 		return nil, err
 	}
 
+	backfillProfile := resolveBackfillProfile(origParsed)
 	targets := []tableBackfillTarget{
 		{tableName: "git", specs: userGitBackfillSpecs},
 		{tableName: "bar", specs: barAuditBackfillSpecs(origParsed)},
-		{tableName: "specialists", specs: userSpecialistsBackfillSpecs},
-		{tableName: "simplify", specs: simplifyBackfillSpecs(resolveBackfillProfile(origParsed))},
+		{tableName: "specialists", specs: userSpecialistsBackfillSpecs(backfillProfile)},
+		{tableName: "simplify", specs: simplifyBackfillSpecs(backfillProfile)},
 	}
 	updated, newParsed, changes, changed, err := backfillTOML(text, origParsed, label, targets)
 	if err != nil {

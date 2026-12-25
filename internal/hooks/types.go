@@ -11,6 +11,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
@@ -513,6 +514,38 @@ func (o CompactReminderOptions) MarshalJSON() ([]byte, error) {
 	return prescreens.MarshalJSONNoEscape(compactReminderOptionsAlias(o.RedactedCopy()))
 }
 
+// CompactArchitectSpec summarizes the active branch's external Architect Spec
+// for post-compaction / session-start re-injection.
+type CompactArchitectSpec struct {
+	Present              bool   `json:"present"`
+	Path                 string `json:"path,omitempty"`
+	Revision             int    `json:"revision,omitempty"`
+	UpdatedAt            string `json:"updated_at,omitempty"`
+	OwnerCheckinRequired bool   `json:"owner_checkin_required,omitempty"`
+}
+
+// RedactedCopy returns a non-mutating copy of CompactArchitectSpec with
+// defense-in-depth secret redaction and inline control-char sanitization.
+func (s *CompactArchitectSpec) RedactedCopy() CompactArchitectSpec {
+	if s == nil {
+		return CompactArchitectSpec{}
+	}
+	return CompactArchitectSpec{
+		Present:              s.Present,
+		Path:                 mdutil.SanitizeInlineControlChars(prescreens.RedactSecretsInText(s.Path)),
+		Revision:             s.Revision,
+		UpdatedAt:            mdutil.SanitizeInlineControlChars(prescreens.RedactSecretsInText(s.UpdatedAt)),
+		OwnerCheckinRequired: s.OwnerCheckinRequired,
+	}
+}
+
+// MarshalJSON serializes CompactArchitectSpec with SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (s CompactArchitectSpec) MarshalJSON() ([]byte, error) {
+	type compactArchitectSpecAlias CompactArchitectSpec
+	return prescreens.MarshalJSONNoEscape(compactArchitectSpecAlias(s.RedactedCopy()))
+}
+
 // CompactReminderResult is returned by BuildCompactReminder.
 type CompactReminderResult struct {
 	OK                        bool                              `json:"ok"`
@@ -527,6 +560,8 @@ type CompactReminderResult struct {
 	CoordinatorSkillPath      string                            `json:"coordinator_skill_path,omitempty"`
 	CoordinatorRecommendation *skills.CoordinatorRecommendation `json:"coordinator_recommendation,omitempty"`
 	TierMap                   map[string]config.HarnessTierMap  `json:"tier_map,omitempty"`
+	ArchitectHandoff          string                            `json:"architect_handoff,omitempty"`
+	ArchitectSpec             *CompactArchitectSpec             `json:"architect_spec,omitempty"`
 	Branch                    string                            `json:"branch"`
 	HeadSHA                   string                            `json:"head_sha"`
 	FreezeActive              bool                              `json:"freeze_active"`
@@ -556,6 +591,11 @@ func (r *CompactReminderResult) RedactedCopy() CompactReminderResult {
 		cp := r.CoordinatorRecommendation.RedactedCopy()
 		coordRecOut = &cp
 	}
+	var archSpecOut *CompactArchitectSpec
+	if r.ArchitectSpec != nil {
+		cp := r.ArchitectSpec.RedactedCopy()
+		archSpecOut = &cp
+	}
 	return CompactReminderResult{
 		OK:                        r.OK,
 		Mode:                      prescreens.RedactSecretsInText(r.Mode),
@@ -569,6 +609,8 @@ func (r *CompactReminderResult) RedactedCopy() CompactReminderResult {
 		CoordinatorSkillPath:      prescreens.RedactSecretsInText(r.CoordinatorSkillPath),
 		CoordinatorRecommendation: coordRecOut,
 		TierMap:                   config.RedactedTierMap(r.TierMap),
+		ArchitectHandoff:          mdutil.SanitizeInlineControlChars(prescreens.RedactSecretsInText(r.ArchitectHandoff)),
+		ArchitectSpec:             archSpecOut,
 		Branch:                    prescreens.RedactSecretsInText(r.Branch),
 		HeadSHA:                   prescreens.RedactSecretsInText(r.HeadSHA),
 		FreezeActive:              r.FreezeActive,

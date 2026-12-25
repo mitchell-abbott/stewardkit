@@ -522,6 +522,66 @@ func UnwrapSingleInlineCode(raw string) string {
 	return b.String()
 }
 
+// ExtractInlineCodeSpans extracts the unwrapped contents of all CommonMark §6.1
+// inline code spans (*ast.CodeSpan) in markdown in document order, skipping all
+// fenced (``` / ~~~) and 4-space indented code blocks via ParseGFM and
+// Document.AllCodeLineMask(). Runs in strictly O(len(markdown)) time using
+// goldmark's inlineCodeParser. Always returns a non-nil slice.
+func ExtractInlineCodeSpans(markdown string) []string {
+	out := []string{}
+	if strings.IndexByte(markdown, '`') < 0 {
+		return out
+	}
+
+	doc := ParseGFM(markdown, ParseOptions{})
+	codeMask := doc.AllCodeLineMask()
+
+	flushChunk := func(chunkLines []string) {
+		if len(chunkLines) == 0 {
+			return
+		}
+		chunk := strings.Join(chunkLines, "\n")
+		if strings.IndexByte(chunk, '`') < 0 {
+			return
+		}
+		src := []byte(chunk)
+		root := inlineCodeParser.Parse(text.NewReader(src))
+		_ = ast.Walk(root, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+			if !entering {
+				return ast.WalkContinue, nil
+			}
+			cs, ok := node.(*ast.CodeSpan)
+			if !ok {
+				return ast.WalkContinue, nil
+			}
+			var b strings.Builder
+			for child := cs.FirstChild(); child != nil; child = child.NextSibling() {
+				if t, ok := child.(*ast.Text); ok {
+					b.Write(t.Segment.Value(src))
+				}
+			}
+			val := b.String()
+			if strings.IndexByte(val, '\n') >= 0 {
+				val = strings.ReplaceAll(val, "\n", " ")
+			}
+			out = append(out, val)
+			return ast.WalkSkipChildren, nil
+		})
+	}
+
+	var chunk []string
+	for i, line := range doc.Lines {
+		if (i < len(codeMask) && codeMask[i]) || strings.TrimSpace(line) == "" {
+			flushChunk(chunk)
+			chunk = chunk[:0]
+			continue
+		}
+		chunk = append(chunk, line)
+	}
+	flushChunk(chunk)
+	return out
+}
+
 // --- Internal AST, fence, and linear-time goldmark inline parser helpers ---
 
 func buildLineStarts(body string) []int {

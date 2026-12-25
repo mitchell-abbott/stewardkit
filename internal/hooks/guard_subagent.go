@@ -115,6 +115,8 @@ var (
 		"--action":                         true,
 		"--agent-id":                       true,
 		"--antigravity-file":               true,
+		"--arch-spec":                      true,
+		"--architect-handoff":              true,
 		"--bar":                            true,
 		"--base":                           true,
 		"--base-branch":                    true,
@@ -231,6 +233,8 @@ var (
 		"nits archive":         true,
 		"skills promote":       true,
 		"skills sync-metadata": true,
+		"spec save":            true,
+		"spec clear":           true,
 		"user-config backfill": true,
 		"user-config set-tier": true,
 	}
@@ -318,6 +322,7 @@ func init() {
 	}
 	subagentKnownSourceExts = exts
 	canonicalCodeSourceExts = codeExts
+	stewardkitSubcmdClassifiers["spec"] = classifyStewardkitSpec
 }
 
 // SubagentKnownSourceExt reports whether ext (case-insensitive, with or without
@@ -3936,6 +3941,34 @@ func checkPreToolUseSubagentSpawn(
 			advisoryLines = append(advisoryLines, msg)
 		}
 	}
+	var (
+		archSpecChecked  bool
+		archSpecAdvisory string
+	)
+	maybeAppendMissingArchitectSpecAdvisory := func(boundDomain string) {
+		if cfg == nil || cfg.Mode == config.ModeExcluded || nonGitGlobal || resolvedRoot == "" {
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(cfg.Profile), "light") ||
+			strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
+			return
+		}
+		archHandoff := strings.TrimSpace(cfg.Specialists.ArchitectHandoff)
+		if archHandoff == "" {
+			archHandoff = config.ProfileDefaultsFor(cfg.Profile).SpecialistsArchitectHandoff
+		}
+		if strings.EqualFold(archHandoff, "off") {
+			return
+		}
+		if !isArchitectSpecCodingDomain(boundDomain) {
+			return
+		}
+		if !archSpecChecked {
+			archSpecChecked = true
+			archSpecAdvisory = computeMissingArchitectSpecAdvisory(ctx, resolvedRoot, cfg, opts)
+		}
+		appendAdvisory(archSpecAdvisory)
+	}
 
 	if activeSubagentEval {
 		if coordAck := checkCoordinatorAckPending(ctx, resolvedRoot, cfg, input, opts); coordAck != nil {
@@ -4088,6 +4121,7 @@ func checkPreToolUseSubagentSpawn(
 					} else {
 						appendAdvisory(floorAdvisory)
 					}
+					maybeAppendMissingArchitectSpecAdvisory(bound.boundDomain)
 				}
 			} else {
 				// Global Mode or light profile: fail closed on exceeded skill path inspection
@@ -4111,6 +4145,9 @@ func checkPreToolUseSubagentSpawn(
 						required = append(required, *floorAllow)
 					} else {
 						appendAdvisory(floorAdvisory)
+					}
+					if bound.boundDomain != "" && len(bound.loadedDomains) <= 1 {
+						maybeAppendMissingArchitectSpecAdvisory(bound.boundDomain)
 					}
 				}
 			}
@@ -4820,6 +4857,58 @@ func isDocsOnlyBlockedStewardkitCmd(sc parsedShellCmd, cfg *config.Config, opts 
 	default:
 		return true, cmdLabel
 	}
+}
+
+func classifyStewardkitSpec(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
+	var cls stewardkitClassification
+	cls.addConditionalTarget(parsed.homeFlag)
+	return cls
+}
+
+func isArchitectSpecCodingDomain(domain string) bool {
+	dom := strings.ToLower(strings.TrimSpace(domain))
+	if dom == "" || dom == "testing" || dom == "prompt-engineering" {
+		return false
+	}
+	if !skills.IsCanonicalDomain(dom) {
+		return false
+	}
+	return skills.BlueprintForDomain(dom).Kind == skills.DomainKindStack
+}
+
+func computeMissingArchitectSpecAdvisory(
+	ctx context.Context,
+	resolvedRoot string,
+	cfg *config.Config,
+	opts GuardOptions,
+) string {
+	gitTop, err := gitutil.RepoRoot(ctx, resolvedRoot)
+	if err != nil || strings.TrimSpace(gitTop) == "" {
+		return ""
+	}
+	branch := currentBranchOrUnborn(ctx, gitTop)
+	if strings.TrimSpace(branch) == "" {
+		return ""
+	}
+	storeRepo := resolvedRoot
+	if cfg.Mode == config.ModeGlobal {
+		if resolvedTop, _ := gitutil.ResolveRepoSubpath(gitTop, resolvedRoot); resolvedTop != "" {
+			storeRepo = resolvedTop
+		}
+	}
+	hasSpec, herr := sweepreceipt.HasBranchSpec(storeRepo, cfg.Mode, branch, config.ResolveOptions{
+		HomeDir:  opts.HomeDir,
+		Env:      opts.Env,
+		Platform: opts.Platform,
+	})
+	if herr != nil || hasSpec {
+		return ""
+	}
+	safeBranch := skills.SanitizeTerminalText(prescreens.RedactSecretsInText(branch))
+	return fmt.Sprintf(
+		"Architect Spec advisory: no Architect Spec is registered on branch %q; for multi-file/feature work, run 'stewardkit spec save --file <scratchpad>' first (ignore for trivial 1-file fixes).",
+		safeBranch,
+	)
 }
 
 func classifyStewardkitUserConfig(parsed parsedStewardkitCmd, _ *config.Config, opts GuardOptions) stewardkitClassification {

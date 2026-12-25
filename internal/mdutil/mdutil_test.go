@@ -585,6 +585,87 @@ func TestInlineCodeHelpers(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("extract_inline_code_spans", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			in   string
+			want []string
+		}{
+			{
+				name: "empty_and_no_backticks",
+				in:   "plain prose with no code spans\n",
+				want: []string{},
+			},
+			{
+				name: "single_and_multi_backtick_and_adjacent",
+				in:   "Edit `internal/mdutil/mdutil.go` and ``foo `bar` baz`` plus `a.go`/`b.go` and `x.go``y.go` and `` `wrapped` ``.",
+				want: []string{"internal/mdutil/mdutil.go", "foo `bar` baz", "a.go", "b.go", "x.go``y.go", "`wrapped`"},
+			},
+			{
+				name: "skips_backtick_and_tilde_fenced_blocks",
+				in: strings.Join([]string{
+					"Before `keep/one.go`.",
+					"```go",
+					"// `ignore/in_backtick_fence.go`",
+					"```",
+					"Middle `keep/two.go`.",
+					"~~~markdown",
+					"Use `ignore/in_tilde_fence.go`",
+					"~~~",
+					"After `keep/three.go`.",
+				}, "\n"),
+				want: []string{"keep/one.go", "keep/two.go", "keep/three.go"},
+			},
+			{
+				name: "skips_indented_code_blocks_and_preserves_list_items",
+				in: strings.Join([]string{
+					"- Item `keep/list.go`",
+					"    continuation `keep/list_cont.go`",
+					"",
+					"Paragraph ending the list `keep/para.go`.",
+					"",
+					"    `ignore/indented_block.go`",
+					"    ``ignore/indented_double.go``",
+					"",
+					"Final `keep/end.go`.",
+				}, "\n"),
+				want: []string{"keep/list.go", "keep/list_cont.go", "keep/para.go", "keep/end.go"},
+			},
+			{
+				name: "unmatched_backticks_do_not_pair_across_blank_lines_or_fences",
+				in: strings.Join([]string{
+					"Unmatched ` opener",
+					"",
+					"Next paragraph `keep/valid.go` and trailing `",
+					"```",
+					"fenced",
+					"```",
+					"After fence `keep/after.go`",
+				}, "\n"),
+				want: []string{"keep/valid.go", "keep/after.go"},
+			},
+			{
+				name: "multiline_inline_span_normalizes_newline_to_space",
+				in:   "Span `line1\nline2` end.",
+				want: []string{"line1 line2"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				got := ExtractInlineCodeSpans(tc.in)
+				if got == nil {
+					t.Fatalf("ExtractInlineCodeSpans returned nil, want non-nil slice")
+				}
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Errorf("ExtractInlineCodeSpans() = %#v, want %#v", got, tc.want)
+				}
+			})
+		}
+	})
 }
 
 func TestTableAndMarkdownFormatting(t *testing.T) {

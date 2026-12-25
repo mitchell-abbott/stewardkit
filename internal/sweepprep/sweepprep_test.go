@@ -9179,3 +9179,290 @@ func TestPrepareBaselineSweepSingleVsMultiChunkEscalation(t *testing.T) {
 		}
 	})
 }
+
+func makeValidArchitectSpecMarkdown(extraBody string) string {
+	return `# Architect Spec
+
+## Component & File Map
+- ` + "`pkg/feature.go`" + ` — core implementation
+- New internal/ packages: None
+
+## Interface & Invariant Contracts
+- ` + "`Compute()`" + ` is deterministic and side-effect free.
+
+## Statechart & Failure Modes
+- Invalid input fails closed with typed error.
+
+## Sibling-Sink Inventory
+- Checked all sibling callers in ` + "`pkg/`" + `.
+
+## Hard-Blocker & Trust-Boundary Check
+- Gate E Static Guardrail Non-Goal: PASS
+- Open Decisions / Unvetted Dependencies: None
+
+## Work Slices & Test Matrix
+- Slice 1: ` + "`pkg/feature.go`" + ` + unit tests.
+` + extraBody
+}
+
+func TestSweepPrepArchitectSpecAttachment(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("diff_and_precommit_auto_attach_and_json_payload", func(t *testing.T) {
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		runGitTest(t, repo, "checkout", "-b", "feat/arch-spec-attach")
+		writeFile(t, filepath.Join(repo, "pkg", "feature.go"), "package pkg\nfunc Compute() int { return 1 }\n")
+		runGitTest(t, repo, "add", "pkg/feature.go")
+		runGitTest(t, repo, "commit", "-m", "add feature")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		specV1 := makeValidArchitectSpecMarkdown("")
+		if _, err := sweepreceipt.SaveBranchSpec(ctx, repo, cfg, "feat/arch-spec-attach", specV1, sweepreceipt.SaveSpecOptions{
+			Reason:      "initial architecture",
+			ResolveOpts: config.ResolveOptions{HomeDir: home},
+		}); err != nil {
+			t.Fatalf("SaveBranchSpec(v1): %v", err)
+		}
+		specV2 := makeValidArchitectSpecMarkdown("\n```go\nfunc Compute() int { return 2 }\n```\n")
+		saveRes, err := sweepreceipt.SaveBranchSpec(ctx, repo, cfg, "feat/arch-spec-attach", specV2, sweepreceipt.SaveSpecOptions{
+			Reason:      "tighten return contract",
+			ResolveOpts: config.ResolveOptions{HomeDir: home},
+		})
+		if err != nil {
+			t.Fatalf("SaveBranchSpec(v2): %v", err)
+		}
+
+		rep, err := PrepareSweep(ctx, repo, SweepOptions{
+			SkipChecks:    true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep: %v", err)
+		}
+		if rep.ArchitectSpec == nil || !rep.ArchitectSpec.Present {
+			t.Fatalf("expected ArchitectSpec present, got %+v", rep.ArchitectSpec)
+		}
+		if rep.ArchitectSpec.Source != "branch-store" || rep.ArchitectSpec.Revision != 2 || len(rep.ArchitectSpec.Revisions) != 2 {
+			t.Errorf("unexpected ArchitectSpec metadata: %+v", rep.ArchitectSpec)
+		}
+		for _, want := range []string{
+			"## Architect Spec Contract",
+			"`branch-store`",
+			"`v2`",
+			saveRes.Metadata.SpecSHA256,
+			"tighten return contract",
+			"verify implementation against BOTH `docs.intent` and this `## Architect Spec Contract`",
+			"````markdown",
+			"func Compute() int { return 2 }",
+		} {
+			if !strings.Contains(rep.BundleMarkdown, want) {
+				t.Errorf("diff bundle missing %q:\n%s", want, rep.BundleMarkdown)
+			}
+		}
+
+		// Verify --json payload exposes architect_spec metadata with non-nil slices and omits raw Content.
+		payload := rep.ToJSONPayload()
+		rawJSON, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("json.Marshal(payload): %v", err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+			t.Fatalf("json.Unmarshal(payload): %v", err)
+		}
+		archObj, ok := decoded["architect_spec"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected architect_spec object in JSON payload, got %#v", decoded["architect_spec"])
+		}
+		if archObj["present"] != true || archObj["source"] != "branch-store" || int(archObj["revision"].(float64)) != 2 {
+			t.Errorf("unexpected JSON architect_spec: %#v", archObj)
+		}
+		if _, hasContent := archObj["content"]; hasContent {
+			t.Errorf("architect_spec JSON should not embed raw content field: %#v", archObj)
+		}
+		if _, ok := archObj["owner_checkin_reasons"].([]any); !ok {
+			t.Errorf("owner_checkin_reasons should be non-nil JSON array, got %#v", archObj["owner_checkin_reasons"])
+		}
+		if revs, ok := archObj["revisions"].([]any); !ok || len(revs) != 2 {
+			t.Errorf("revisions should be 2-element JSON array, got %#v", archObj["revisions"])
+		}
+
+		// Pre-commit mode also auto-attaches ## Architect Spec Contract cleanly distinct from ## Spec & Skill-Contract Drift Alert.
+		writeFile(t, filepath.Join(repo, "pkg", "feature.go"), "package pkg\nfunc Compute() int { return 2 }\n")
+		writeFile(t, filepath.Join(repo, "rules", "AGENTS.md"), "# Updated Rules\n")
+		preRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			PreCommit:     true,
+			SkipChecks:    true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--pre-commit): %v", err)
+		}
+		if preRep.ArchitectSpec == nil || !preRep.ArchitectSpec.Present || preRep.ArchitectSpec.Revision != 2 {
+			t.Fatalf("expected pre-commit ArchitectSpec v2, got %+v", preRep.ArchitectSpec)
+		}
+		for _, want := range []string{
+			"## Architect Spec Contract",
+			"## Spec & Skill-Contract Drift Alert",
+			"`v2`",
+		} {
+			if !strings.Contains(preRep.BundleMarkdown, want) {
+				t.Errorf("pre-commit bundle missing %q", want)
+			}
+		}
+
+		// --no-arch-spec opts out completely on both diff and pre-commit.
+		noSpecRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			PreCommit:     true,
+			NoArchSpec:    true,
+			SkipChecks:    true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--no-arch-spec): %v", err)
+		}
+		if noSpecRep.ArchitectSpec != nil || strings.Contains(noSpecRep.BundleMarkdown, "## Architect Spec Contract") {
+			t.Errorf("--no-arch-spec should omit Architect Spec, got spec=%+v", noSpecRep.ArchitectSpec)
+		}
+	})
+
+	t.Run("arch_spec_flag_override_truncation_redaction_and_errors", func(t *testing.T) {
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		runGitTest(t, repo, "checkout", "-b", "feat/arch-spec-flag")
+		writeFile(t, filepath.Join(repo, "pkg", "a.go"), "package pkg\nfunc A() int { return 1 }\n")
+		runGitTest(t, repo, "add", "pkg/a.go")
+		runGitTest(t, repo, "commit", "-m", "add a")
+
+		// Mutual exclusion fails closed.
+		if _, err := PrepareSweep(ctx, repo, SweepOptions{
+			ArchSpecPath:  "/tmp/some-spec.md",
+			NoArchSpec:    true,
+			SkipChecks:    true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		}); err == nil || !strings.Contains(err.Error(), "cannot combine --arch-spec with --no-arch-spec") {
+			t.Errorf("expected mutual exclusion error, got %v", err)
+		}
+
+		// Oversized (>64 KiB) --arch-spec fails closed.
+		tmpDir := t.TempDir()
+		oversizePath := filepath.Join(tmpDir, "oversize.md")
+		writeFile(t, oversizePath, strings.Repeat("a", int(sweepreceipt.MaxArchitectSpecBytes)+10))
+		if _, err := PrepareSweep(ctx, repo, SweepOptions{
+			ArchSpecPath:  oversizePath,
+			SkipChecks:    true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		}); err == nil {
+			t.Errorf("expected >64 KiB --arch-spec to fail closed")
+		}
+
+		// Symlinked --arch-spec fails closed.
+		realTarget := filepath.Join(tmpDir, "real.md")
+		writeFile(t, realTarget, makeValidArchitectSpecMarkdown(""))
+		linkPath := filepath.Join(tmpDir, "link.md")
+		if err := os.Symlink(realTarget, linkPath); err == nil {
+			if _, err := PrepareSweep(ctx, repo, SweepOptions{
+				ArchSpecPath:  linkPath,
+				SkipChecks:    true,
+				IncludeSkills: Bool(false),
+				HomeDir:       home,
+				DiskUsageFn:   ampleDisk,
+			}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
+				t.Errorf("expected symlink --arch-spec refusal, got %v", err)
+			}
+		}
+
+		// >16 KiB UTF-8 rune-safe truncation + secret redaction + dynamic fencing.
+		// Place a 3-byte UTF-8 rune ('€' = 0xE2 0x82 0xAC) straddling byte 16384.
+		secretToken := "ghp_" + strings.Repeat("A1b2", 9)
+		prefix := "# Spec\nSecret: " + secretToken + "\n```bash\necho hi\n```\n"
+		padLen := maxArchitectSpecInlineBytes - len(prefix) - 1
+		longSpec := prefix + strings.Repeat("x", padLen) + "€" + strings.Repeat("y", 200)
+		longPath := filepath.Join(tmpDir, "long-spec.md")
+		writeFile(t, longPath, longSpec)
+
+		rep, err := PrepareSweep(ctx, repo, SweepOptions{
+			ArchSpecPath:  longPath,
+			SkipChecks:    true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--arch-spec long): %v", err)
+		}
+		if rep.ArchitectSpec == nil || !rep.ArchitectSpec.Present || rep.ArchitectSpec.Source != "flag" || !rep.ArchitectSpec.Truncated {
+			t.Fatalf("expected truncated flag ArchitectSpec, got %+v", rep.ArchitectSpec)
+		}
+		if len(rep.ArchitectSpec.Content) > maxArchitectSpecInlineBytes {
+			t.Errorf("inline Content len=%d exceeds %d", len(rep.ArchitectSpec.Content), maxArchitectSpecInlineBytes)
+		}
+		if !utf8.ValidString(rep.ArchitectSpec.Content) || !utf8.ValidString(rep.BundleMarkdown) {
+			t.Errorf("truncated Architect Spec broke UTF-8 validity")
+		}
+		if strings.Contains(rep.BundleMarkdown, secretToken) || strings.Contains(rep.ArchitectSpec.Content, secretToken) {
+			t.Errorf("secret token leaked into Architect Spec bundle")
+		}
+		if !strings.Contains(rep.BundleMarkdown, "truncated to 16 KiB") || !strings.Contains(rep.BundleMarkdown, "````markdown") {
+			t.Errorf("expected truncation notice and dynamic fence in bundle:\n%s", rep.BundleMarkdown)
+		}
+	})
+
+	t.Run("skipped_on_zero_change_exit_and_baseline", func(t *testing.T) {
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		runGitTest(t, repo, "checkout", "-b", "feat/zero-change-spec")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		if _, err := sweepreceipt.SaveBranchSpec(ctx, repo, cfg, "feat/zero-change-spec", makeValidArchitectSpecMarkdown(""), sweepreceipt.SaveSpecOptions{
+			ResolveOpts: config.ResolveOptions{HomeDir: home},
+		}); err != nil {
+			t.Fatalf("SaveBranchSpec: %v", err)
+		}
+
+		// Zero-change diff skips Architect Spec completely.
+		zeroRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			SkipChecks:    true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(zero-change): %v", err)
+		}
+		if !zeroRep.ZeroChangeExit {
+			t.Fatalf("expected ZeroChangeExit=true")
+		}
+		if zeroRep.ArchitectSpec != nil || strings.Contains(zeroRep.BundleMarkdown, "## Architect Spec Contract") {
+			t.Errorf("expected Architect Spec skipped on ZeroChangeExit, got %+v", zeroRep.ArchitectSpec)
+		}
+
+		// Baseline sweep skips Architect Spec completely.
+		baseRep, err := PrepareBaselineSweep(ctx, repo, BaselineOptions{
+			SkipChecks:    true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep: %v", err)
+		}
+		if strings.Contains(baseRep.BundleMarkdown, "## Architect Spec Contract") {
+			t.Errorf("expected Architect Spec skipped on --baseline")
+		}
+	})
+}

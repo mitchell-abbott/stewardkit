@@ -253,6 +253,8 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 		forceVerifierAudit    bool
 		forceReleaseAudit     bool
 		sameSpotConflict      bool
+		archSpecFlag          string
+		noArchSpec            bool
 		harnessFlags          []string
 		cacheDirFlag          string
 		common                homeJSONFlags
@@ -264,6 +266,12 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			flags := cmd.Flags()
+			if flags.Changed("arch-spec") && noArchSpec {
+				return a.emitUsageError("sweep-prep", fmt.Errorf("cannot combine --arch-spec with --no-arch-spec"), common.asJSON)
+			}
+			if flags.Changed("arch-spec") && strings.TrimSpace(archSpecFlag) == "" {
+				return a.emitUsageError("sweep-prep", fmt.Errorf("--arch-spec must be non-empty"), common.asJSON)
+			}
 			if err := validateSweepPrepFlagConflicts(
 				flags,
 				freezeFlag, unfreezeFlag, preCommit, baseline, simplifyMode, noAutoRefs, noPrescreens, forceVerifierAudit, forceReleaseAudit,
@@ -429,6 +437,8 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				ForceVerifierAudit:    forceVerifierAudit,
 				ForceReleaseAudit:     forceReleaseAudit,
 				SameSpotConflict:      sameSpotConflict,
+				ArchSpecPath:          strings.TrimSpace(archSpecFlag),
+				NoArchSpec:            noArchSpec,
 				Harnesses:             selectedHarnesses,
 				CacheDirOverride:      strings.TrimSpace(cacheDirFlag),
 			})
@@ -561,6 +571,21 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				})
 			}
 
+			if report.ArchitectSpec != nil && report.ArchitectSpec.Present {
+				as := report.ArchitectSpec.RedactedCopy()
+				asDetail := fmt.Sprintf("source=%s", as.Source)
+				if as.Revision > 0 {
+					asDetail += fmt.Sprintf(", v%d", as.Revision)
+				}
+				if as.SpecSHA256 != "" {
+					asDetail += fmt.Sprintf(" (%s)", shortSHA(as.SpecSHA256))
+				}
+				if as.Truncated {
+					asDetail += " [truncated]"
+				}
+				rows = append(rows, [3]string{"INFO", "architect_spec", asDetail})
+			}
+
 			if report.SpecialistRouting != nil {
 				sr := report.SpecialistRouting
 				totalDomains := len(sr.Domains)
@@ -658,6 +683,8 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&forceVerifierAudit, "force-verifier-audit", false, "Force the verifier pass regardless of detected surfaces or bar.verifier_audit_mode.")
 	cmd.Flags().BoolVar(&forceReleaseAudit, "force-release-audit", false, "Force the release-manager pass regardless of detected surfaces or bar.release_audit_mode.")
 	cmd.Flags().BoolVar(&sameSpotConflict, "same-spot-conflict", false, "Signal that multiple review passes or findings conflict on the same code spot, escalating coordinator model tier.")
+	cmd.Flags().StringVar(&archSpecFlag, "arch-spec", "", "Explicit Architect Spec Markdown path to attach to the review bundle (mutually exclusive with --no-arch-spec).")
+	cmd.Flags().BoolVar(&noArchSpec, "no-arch-spec", false, "Skip attaching the active branch's Architect Spec to the review bundle (mutually exclusive with --arch-spec).")
 	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, fmt.Sprintf("Filter rendered tier_map and installed-skill discovery to specific harness ID(s) (%s; repeatable or comma-separated; falls back to STEWARDKIT_HARNESS).", strings.Join(config.ValidHarnesses, ", ")))
 	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override tailored-specialist cache root directory.")
 	common.bind(cmd.Flags(), "Output sweep-prep summary as JSON.")

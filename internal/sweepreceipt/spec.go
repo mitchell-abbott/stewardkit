@@ -1,0 +1,1085 @@
+package sweepreceipt
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"regexp"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
+	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
+)
+
+const (
+	// MaxArchitectSpecBytes caps Architect Spec Markdown files at 64 KiB.
+	MaxArchitectSpecBytes int64 = 64 << 10
+
+	// MaxSpecRevisionEntries bounds persisted revision history entries while
+	// preserving monotonic Revision counters.
+	MaxSpecRevisionEntries = 32
+
+	// ArchitectSpecSchemaVersion is the current on-disk ArchitectSpecMetadata JSON schema version.
+	ArchitectSpecSchemaVersion = 1
+
+	// maxSpecReasonRunes bounds --reason strings persisted in SpecRevisionEntry.
+	maxSpecReasonRunes = 512
+)
+
+// CanonicalArchitectSpecSections defines the exact 6 required top-level H2
+// headings in canonical order for every Architect Spec.
+var CanonicalArchitectSpecSections = []string{
+	"Component & File Map",
+	"Interface & Invariant Contracts",
+	"Statechart & Failure Modes",
+	"Sibling-Sink Inventory",
+	"Hard-Blocker & Trust-Boundary Check",
+	"Work Slices & Test Matrix",
+}
+
+var (
+	// Compiled once at package init (linear-time RE2).
+	specPathLineSuffixRE = regexp.MustCompile(`(?::[0-9]+(?:-[0-9]+)?|#L[0-9]+(?:-L?[0-9]+)?)$`)
+	specFileExtRE        = regexp.MustCompile(`^[a-z0-9]{1,12}$`)
+
+	knownRootFilenames = map[string]bool{
+		"Makefile":    true,
+		"Dockerfile":  true,
+		"LICENSE":     true,
+		"NOTICE":      true,
+		"Procfile":    true,
+		"Jenkinsfile": true,
+		"Justfile":    true,
+		"Taskfile":    true,
+		"Brewfile":    true,
+		"Gemfile":     true,
+		"Rakefile":    true,
+		"Vagrantfile": true,
+		"BUILD":       true,
+		"WORKSPACE":   true,
+	}
+)
+
+// SpecRevisionEntry records a single saved Architect Spec revision.
+type SpecRevisionEntry struct {
+	Revision   int    `json:"revision"`
+	UpdatedAt  string `json:"updated_at"`
+	Reason     string `json:"reason,omitempty"`
+	SpecSHA256 string `json:"spec_sha256"`
+}
+
+// RedactedCopy returns a non-mutating copy of SpecRevisionEntry with
+// defense-in-depth secret redaction and inline control-char sanitization.
+func (e *SpecRevisionEntry) RedactedCopy() SpecRevisionEntry {
+	if e == nil {
+		return SpecRevisionEntry{}
+	}
+	return SpecRevisionEntry{
+		Revision:   e.Revision,
+		UpdatedAt:  sanitizeSpecInline(e.UpdatedAt),
+		Reason:     sanitizeSpecInline(e.Reason),
+		SpecSHA256: sanitizeSpecInline(e.SpecSHA256),
+	}
+}
+
+type specRevisionEntryAlias SpecRevisionEntry
+
+// MarshalJSON serializes SpecRevisionEntry using SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (e SpecRevisionEntry) MarshalJSON() ([]byte, error) {
+	return prescreens.MarshalJSONNoEscape(specRevisionEntryAlias(e.RedactedCopy()))
+}
+
+func redactSpecRevisions(src []SpecRevisionEntry) []SpecRevisionEntry {
+	out := make([]SpecRevisionEntry, len(src))
+	for i := range src {
+		out[i] = src[i].RedactedCopy()
+	}
+	return out
+}
+
+// ArchitectSpecMetadata is the persisted JSON sidecar metadata for a branch's
+// external Architect Spec (`<branch-key>.json`).
+type ArchitectSpecMetadata struct {
+	SchemaVersion        int                 `json:"schema_version"`
+	Branch               string              `json:"branch"`
+	Revision             int                 `json:"revision"`
+	CreatedAt            string              `json:"created_at"`
+	UpdatedAt            string              `json:"updated_at"`
+	SpecSHA256           string              `json:"spec_sha256"`
+	AuthorModelTier      string              `json:"author_model_tier,omitempty"`
+	AuthorEffort         string              `json:"author_effort,omitempty"`
+	OwnerCheckinRequired bool                `json:"owner_checkin_required"`
+	OwnerCheckinReasons  []string            `json:"owner_checkin_reasons"`
+	ProposedPaths        []string            `json:"proposed_paths"`
+	HasOpenDecisions     bool                `json:"has_open_decisions"`
+	Revisions            []SpecRevisionEntry `json:"revisions"`
+}
+
+// RedactedCopy returns a deep, non-mutating copy of ArchitectSpecMetadata with
+// guaranteed non-nil slices, secret redaction, and inline control sanitization.
+func (m *ArchitectSpecMetadata) RedactedCopy() ArchitectSpecMetadata {
+	if m == nil {
+		return ArchitectSpecMetadata{
+			OwnerCheckinReasons: []string{},
+			ProposedPaths:       []string{},
+			Revisions:           []SpecRevisionEntry{},
+		}
+	}
+	return ArchitectSpecMetadata{
+		SchemaVersion:        m.SchemaVersion,
+		Branch:               sanitizeSpecInline(m.Branch),
+		Revision:             m.Revision,
+		CreatedAt:            sanitizeSpecInline(m.CreatedAt),
+		UpdatedAt:            sanitizeSpecInline(m.UpdatedAt),
+		SpecSHA256:           sanitizeSpecInline(m.SpecSHA256),
+		AuthorModelTier:      sanitizeSpecInline(m.AuthorModelTier),
+		AuthorEffort:         sanitizeSpecInline(m.AuthorEffort),
+		OwnerCheckinRequired: m.OwnerCheckinRequired,
+		OwnerCheckinReasons:  sanitizeSpecInlineSlice(m.OwnerCheckinReasons),
+		ProposedPaths:        sanitizeSpecInlineSlice(m.ProposedPaths),
+		HasOpenDecisions:     m.HasOpenDecisions,
+		Revisions:            redactSpecRevisions(m.Revisions),
+	}
+}
+
+type architectSpecMetadataWire struct {
+	SchemaVersion        int                      `json:"schema_version"`
+	Branch               string                   `json:"branch"`
+	Revision             int                      `json:"revision"`
+	CreatedAt            string                   `json:"created_at"`
+	UpdatedAt            string                   `json:"updated_at"`
+	SpecSHA256           string                   `json:"spec_sha256"`
+	AuthorModelTier      string                   `json:"author_model_tier,omitempty"`
+	AuthorEffort         string                   `json:"author_effort,omitempty"`
+	OwnerCheckinRequired bool                     `json:"owner_checkin_required"`
+	OwnerCheckinReasons  []string                 `json:"owner_checkin_reasons"`
+	ProposedPaths        []string                 `json:"proposed_paths"`
+	HasOpenDecisions     bool                     `json:"has_open_decisions"`
+	Revisions            []specRevisionEntryAlias `json:"revisions"`
+}
+
+func toArchitectSpecMetadataWire(m ArchitectSpecMetadata) architectSpecMetadataWire {
+	revs := make([]specRevisionEntryAlias, len(m.Revisions))
+	for i := range m.Revisions {
+		revs[i] = specRevisionEntryAlias(m.Revisions[i])
+	}
+	return architectSpecMetadataWire{
+		SchemaVersion:        m.SchemaVersion,
+		Branch:               m.Branch,
+		Revision:             m.Revision,
+		CreatedAt:            m.CreatedAt,
+		UpdatedAt:            m.UpdatedAt,
+		SpecSHA256:           m.SpecSHA256,
+		AuthorModelTier:      m.AuthorModelTier,
+		AuthorEffort:         m.AuthorEffort,
+		OwnerCheckinRequired: m.OwnerCheckinRequired,
+		OwnerCheckinReasons:  m.OwnerCheckinReasons,
+		ProposedPaths:        m.ProposedPaths,
+		HasOpenDecisions:     m.HasOpenDecisions,
+		Revisions:            revs,
+	}
+}
+
+// MarshalJSON serializes ArchitectSpecMetadata using SetEscapeHTML(false),
+// guaranteed non-nil slices, and single-pass secret redaction.
+func (m ArchitectSpecMetadata) MarshalJSON() ([]byte, error) {
+	return prescreens.MarshalJSONNoEscape(toArchitectSpecMetadataWire(m.RedactedCopy()))
+}
+
+// ValidateSpecOptions configures optional fields checked by ValidateArchitectSpec.
+type ValidateSpecOptions struct {
+	ModelTier string
+	Effort    string
+}
+
+// SpecValidationResult is the structured result of ValidateArchitectSpec.
+type SpecValidationResult struct {
+	OK                   bool     `json:"ok"`
+	SpecSHA256           string   `json:"spec_sha256"`
+	OwnerCheckinRequired bool     `json:"owner_checkin_required"`
+	OwnerCheckinReasons  []string `json:"owner_checkin_reasons"`
+	ProposedPaths        []string `json:"proposed_paths"`
+	HasOpenDecisions     bool     `json:"has_open_decisions"`
+	Errors               []string `json:"errors"`
+	Warnings             []string `json:"warnings"`
+}
+
+// RedactedCopy returns a deep, non-mutating copy of SpecValidationResult with
+// guaranteed non-nil slices and secret redaction.
+func (r *SpecValidationResult) RedactedCopy() SpecValidationResult {
+	if r == nil {
+		return SpecValidationResult{
+			OwnerCheckinReasons: []string{},
+			ProposedPaths:       []string{},
+			Errors:              []string{},
+			Warnings:            []string{},
+		}
+	}
+	return SpecValidationResult{
+		OK:                   r.OK,
+		SpecSHA256:           sanitizeSpecInline(r.SpecSHA256),
+		OwnerCheckinRequired: r.OwnerCheckinRequired,
+		OwnerCheckinReasons:  sanitizeSpecInlineSlice(r.OwnerCheckinReasons),
+		ProposedPaths:        sanitizeSpecInlineSlice(r.ProposedPaths),
+		HasOpenDecisions:     r.HasOpenDecisions,
+		Errors:               sanitizeSpecInlineSlice(r.Errors),
+		Warnings:             sanitizeSpecInlineSlice(r.Warnings),
+	}
+}
+
+type specValidationResultAlias SpecValidationResult
+
+// MarshalJSON serializes SpecValidationResult using SetEscapeHTML(false),
+// guaranteed non-nil slices, and defense-in-depth secret redaction.
+func (r SpecValidationResult) MarshalJSON() ([]byte, error) {
+	return prescreens.MarshalJSONNoEscape(specValidationResultAlias(r.RedactedCopy()))
+}
+
+// SaveSpecOptions configures SaveBranchSpec.
+type SaveSpecOptions struct {
+	Reason      string                `json:"reason,omitempty"`
+	ModelTier   string                `json:"model_tier,omitempty"`
+	Effort      string                `json:"effort,omitempty"`
+	DryRun      bool                  `json:"dry_run,omitempty"`
+	ResolveOpts config.ResolveOptions `json:"-"`
+	Now         func() time.Time      `json:"-"`
+}
+
+// RedactedCopy returns a non-mutating copy of SaveSpecOptions with secret
+// redaction and inline control-char sanitization.
+func (o *SaveSpecOptions) RedactedCopy() SaveSpecOptions {
+	if o == nil {
+		return SaveSpecOptions{}
+	}
+	return SaveSpecOptions{
+		Reason:      sanitizeSpecInline(o.Reason),
+		ModelTier:   sanitizeSpecInline(o.ModelTier),
+		Effort:      sanitizeSpecInline(o.Effort),
+		DryRun:      o.DryRun,
+		ResolveOpts: o.ResolveOpts,
+		Now:         o.Now,
+	}
+}
+
+// MarshalJSON serializes SaveSpecOptions using SetEscapeHTML(false) and
+// defense-in-depth secret redaction.
+func (o SaveSpecOptions) MarshalJSON() ([]byte, error) {
+	type saveSpecOptionsAlias SaveSpecOptions
+	return prescreens.MarshalJSONNoEscape(saveSpecOptionsAlias(o.RedactedCopy()))
+}
+
+// SaveSpecResult is the structured result returned by SaveBranchSpec.
+type SaveSpecResult struct {
+	OK                   bool                   `json:"ok"`
+	Mode                 string                 `json:"mode"`
+	DryRun               bool                   `json:"dry_run,omitempty"`
+	Branch               string                 `json:"branch"`
+	BranchKey            string                 `json:"branch_key"`
+	SpecPath             string                 `json:"spec_path"`
+	MetaPath             string                 `json:"meta_path"`
+	Revision             int                    `json:"revision"`
+	OwnerCheckinRequired bool                   `json:"owner_checkin_required"`
+	OwnerCheckinReasons  []string               `json:"owner_checkin_reasons"`
+	ProposedPaths        []string               `json:"proposed_paths"`
+	HasOpenDecisions     bool                   `json:"has_open_decisions"`
+	Warnings             []string               `json:"warnings"`
+	Metadata             *ArchitectSpecMetadata `json:"metadata,omitempty"`
+}
+
+// RedactedCopy returns a deep, non-mutating copy of SaveSpecResult with
+// guaranteed non-nil slices and secret redaction.
+func (r *SaveSpecResult) RedactedCopy() SaveSpecResult {
+	if r == nil {
+		return SaveSpecResult{
+			OwnerCheckinReasons: []string{},
+			ProposedPaths:       []string{},
+			Warnings:            []string{},
+		}
+	}
+	var metaOut *ArchitectSpecMetadata
+	if r.Metadata != nil {
+		mc := r.Metadata.RedactedCopy()
+		metaOut = &mc
+	}
+	return SaveSpecResult{
+		OK:                   r.OK,
+		Mode:                 sanitizeSpecInline(r.Mode),
+		DryRun:               r.DryRun,
+		Branch:               sanitizeSpecInline(r.Branch),
+		BranchKey:            sanitizeSpecInline(r.BranchKey),
+		SpecPath:             sanitizeSpecInline(r.SpecPath),
+		MetaPath:             sanitizeSpecInline(r.MetaPath),
+		Revision:             r.Revision,
+		OwnerCheckinRequired: r.OwnerCheckinRequired,
+		OwnerCheckinReasons:  sanitizeSpecInlineSlice(r.OwnerCheckinReasons),
+		ProposedPaths:        sanitizeSpecInlineSlice(r.ProposedPaths),
+		HasOpenDecisions:     r.HasOpenDecisions,
+		Warnings:             sanitizeSpecInlineSlice(r.Warnings),
+		Metadata:             metaOut,
+	}
+}
+
+// MarshalJSON serializes SaveSpecResult using SetEscapeHTML(false), guaranteed
+// non-nil slices, and single-pass secret redaction.
+func (r SaveSpecResult) MarshalJSON() ([]byte, error) {
+	rc := r.RedactedCopy()
+	var metaWire *architectSpecMetadataWire
+	if rc.Metadata != nil {
+		mw := toArchitectSpecMetadataWire(*rc.Metadata)
+		metaWire = &mw
+	}
+	wire := struct {
+		OK                   bool                       `json:"ok"`
+		Mode                 string                     `json:"mode"`
+		DryRun               bool                       `json:"dry_run,omitempty"`
+		Branch               string                     `json:"branch"`
+		BranchKey            string                     `json:"branch_key"`
+		SpecPath             string                     `json:"spec_path"`
+		MetaPath             string                     `json:"meta_path"`
+		Revision             int                        `json:"revision"`
+		OwnerCheckinRequired bool                       `json:"owner_checkin_required"`
+		OwnerCheckinReasons  []string                   `json:"owner_checkin_reasons"`
+		ProposedPaths        []string                   `json:"proposed_paths"`
+		HasOpenDecisions     bool                       `json:"has_open_decisions"`
+		Warnings             []string                   `json:"warnings"`
+		Metadata             *architectSpecMetadataWire `json:"metadata,omitempty"`
+	}{
+		OK:                   rc.OK,
+		Mode:                 rc.Mode,
+		DryRun:               rc.DryRun,
+		Branch:               rc.Branch,
+		BranchKey:            rc.BranchKey,
+		SpecPath:             rc.SpecPath,
+		MetaPath:             rc.MetaPath,
+		Revision:             rc.Revision,
+		OwnerCheckinRequired: rc.OwnerCheckinRequired,
+		OwnerCheckinReasons:  rc.OwnerCheckinReasons,
+		ProposedPaths:        rc.ProposedPaths,
+		HasOpenDecisions:     rc.HasOpenDecisions,
+		Warnings:             rc.Warnings,
+		Metadata:             metaWire,
+	}
+	return prescreens.MarshalJSONNoEscape(wire)
+}
+
+// ShowSpecResult is the structured result returned by LoadBranchSpec.
+type ShowSpecResult struct {
+	OK        bool                   `json:"ok"`
+	Mode      string                 `json:"mode"`
+	Exists    bool                   `json:"exists"`
+	Branch    string                 `json:"branch"`
+	BranchKey string                 `json:"branch_key,omitempty"`
+	SpecPath  string                 `json:"spec_path,omitempty"`
+	MetaPath  string                 `json:"meta_path,omitempty"`
+	Metadata  *ArchitectSpecMetadata `json:"metadata,omitempty"`
+	Content   string                 `json:"content,omitempty"`
+}
+
+// RedactedCopy returns a deep, non-mutating copy of ShowSpecResult with
+// defense-in-depth secret redaction.
+func (r *ShowSpecResult) RedactedCopy() ShowSpecResult {
+	if r == nil {
+		return ShowSpecResult{}
+	}
+	var metaOut *ArchitectSpecMetadata
+	if r.Metadata != nil {
+		mc := r.Metadata.RedactedCopy()
+		metaOut = &mc
+	}
+	return ShowSpecResult{
+		OK:        r.OK,
+		Mode:      sanitizeSpecInline(r.Mode),
+		Exists:    r.Exists,
+		Branch:    sanitizeSpecInline(r.Branch),
+		BranchKey: sanitizeSpecInline(r.BranchKey),
+		SpecPath:  sanitizeSpecInline(r.SpecPath),
+		MetaPath:  sanitizeSpecInline(r.MetaPath),
+		Metadata:  metaOut,
+		Content:   prescreens.RedactSecretsInText(r.Content),
+	}
+}
+
+// MarshalJSON serializes ShowSpecResult using SetEscapeHTML(false) and
+// single-pass secret redaction.
+func (r ShowSpecResult) MarshalJSON() ([]byte, error) {
+	rc := r.RedactedCopy()
+	var metaWire *architectSpecMetadataWire
+	if rc.Metadata != nil {
+		mw := toArchitectSpecMetadataWire(*rc.Metadata)
+		metaWire = &mw
+	}
+	wire := struct {
+		OK        bool                       `json:"ok"`
+		Mode      string                     `json:"mode"`
+		Exists    bool                       `json:"exists"`
+		Branch    string                     `json:"branch"`
+		BranchKey string                     `json:"branch_key,omitempty"`
+		SpecPath  string                     `json:"spec_path,omitempty"`
+		MetaPath  string                     `json:"meta_path,omitempty"`
+		Metadata  *architectSpecMetadataWire `json:"metadata,omitempty"`
+		Content   string                     `json:"content,omitempty"`
+	}{
+		OK:        rc.OK,
+		Mode:      rc.Mode,
+		Exists:    rc.Exists,
+		Branch:    rc.Branch,
+		BranchKey: rc.BranchKey,
+		SpecPath:  rc.SpecPath,
+		MetaPath:  rc.MetaPath,
+		Metadata:  metaWire,
+		Content:   rc.Content,
+	}
+	return prescreens.MarshalJSONNoEscape(wire)
+}
+
+// ClearSpecResult is the structured result returned by ClearBranchSpec.
+type ClearSpecResult struct {
+	OK           bool     `json:"ok"`
+	Mode         string   `json:"mode"`
+	DryRun       bool     `json:"dry_run,omitempty"`
+	ClearAll     bool     `json:"clear_all,omitempty"`
+	Branch       string   `json:"branch,omitempty"`
+	RemovedCount int      `json:"removed_count"`
+	RemovedPaths []string `json:"removed_paths"`
+}
+
+// RedactedCopy returns a deep, non-mutating copy of ClearSpecResult with
+// guaranteed non-nil slices and secret redaction.
+func (r *ClearSpecResult) RedactedCopy() ClearSpecResult {
+	if r == nil {
+		return ClearSpecResult{
+			RemovedPaths: []string{},
+		}
+	}
+	return ClearSpecResult{
+		OK:           r.OK,
+		Mode:         sanitizeSpecInline(r.Mode),
+		DryRun:       r.DryRun,
+		ClearAll:     r.ClearAll,
+		Branch:       sanitizeSpecInline(r.Branch),
+		RemovedCount: r.RemovedCount,
+		RemovedPaths: sanitizeSpecInlineSlice(r.RemovedPaths),
+	}
+}
+
+type clearSpecResultAlias ClearSpecResult
+
+// MarshalJSON serializes ClearSpecResult using SetEscapeHTML(false),
+// guaranteed non-nil slices, and defense-in-depth secret redaction.
+func (r ClearSpecResult) MarshalJSON() ([]byte, error) {
+	return prescreens.MarshalJSONNoEscape(clearSpecResultAlias(r.RedactedCopy()))
+}
+
+func sanitizeSpecInline(s string) string {
+	return mdutil.SanitizeInlineControlChars(prescreens.RedactSecretsInText(s))
+}
+
+func sanitizeSpecInlineSlice(src []string) []string {
+	out := make([]string, len(src))
+	for i, s := range src {
+		out[i] = sanitizeSpecInline(s)
+	}
+	return out
+}
+
+// ReadSpecFileBounded safely reads a regular Architect Spec Markdown file at
+// filePath, rejecting symlinks/NTFS junctions, FIFOs, directories, files larger
+// than MaxArchitectSpecBytes (64 KiB), NUL bytes, and invalid UTF-8. All error
+// messages are secret-redacted.
+func ReadSpecFileBounded(filePath string) (string, error) {
+	if strings.TrimSpace(filePath) == "" {
+		return "", newReceiptError("architect spec file path must not be empty")
+	}
+	safePath := prescreens.RedactSecretsInText(filePath)
+	linfo, lerr := os.Lstat(filePath)
+	if lerr != nil {
+		return "", wrapReceiptError(
+			lerr,
+			"unable to inspect architect spec file %s: %s",
+			safePath,
+			prescreens.RedactSecretsInText(lerr.Error()),
+		)
+	}
+	if fsutil.IsInfoSymlinkOrJunction(linfo) {
+		return "", newReceiptError("refusing to read symlinked or junction architect spec file %s", safePath)
+	}
+	if !linfo.Mode().IsRegular() {
+		return "", newReceiptError("refusing to read non-regular architect spec file %s", safePath)
+	}
+
+	raw, err := fsutil.ReadRegularUTF8Bounded(filePath, MaxArchitectSpecBytes)
+	if err != nil {
+		return "", wrapReceiptError(
+			err,
+			"unable to read architect spec file %s: %s",
+			safePath,
+			prescreens.RedactSecretsInText(err.Error()),
+		)
+	}
+	if strings.IndexByte(raw, 0) >= 0 {
+		return "", newReceiptError("architect spec file %s contains NUL byte", safePath)
+	}
+	return raw, nil
+}
+
+// ValidateArchitectSpec deterministically validates rawMarkdown against the
+// 6-section Architect Spec contract, secret scanner, repo policy globs,
+// new internal/ package detection, open decisions, and architect model floor.
+func ValidateArchitectSpec(
+	repoRoot string,
+	cfg *config.Config,
+	rawMarkdown string,
+	opts ValidateSpecOptions,
+) (*SpecValidationResult, error) {
+	if cfg != nil && cfg.Mode == config.ModeExcluded {
+		return nil, newReceiptError("cannot validate architect spec in excluded repository")
+	}
+
+	res := &SpecValidationResult{
+		OwnerCheckinReasons: []string{},
+		ProposedPaths:       []string{},
+		Errors:              []string{},
+		Warnings:            []string{},
+	}
+
+	if int64(len(rawMarkdown)) > MaxArchitectSpecBytes {
+		res.Errors = append(res.Errors, fmt.Sprintf(
+			"architect spec exceeds maximum size of %d bytes (got %d bytes)",
+			MaxArchitectSpecBytes,
+			len(rawMarkdown),
+		))
+		return res, nil
+	}
+	if strings.IndexByte(rawMarkdown, 0) >= 0 {
+		res.Errors = append(res.Errors, "architect spec contains NUL byte")
+		return res, nil
+	}
+	if !utf8.ValidString(rawMarkdown) {
+		res.Errors = append(res.Errors, "architect spec is not valid UTF-8")
+		return res, nil
+	}
+	if strings.TrimSpace(rawMarkdown) == "" {
+		res.Errors = append(res.Errors, "architect spec is empty")
+		return res, nil
+	}
+
+	sum := sha256.Sum256([]byte(rawMarkdown))
+	res.SpecSHA256 = hex.EncodeToString(sum[:])
+
+	// 1. Secret scan via prescreens (zero-trust, redacting matches in errors).
+	for _, f := range prescreens.ScanDiffSecrets(buildSyntheticSpecDiff(rawMarkdown), "", nil) {
+		lineNo := 0
+		if f.Line != nil {
+			lineNo = *f.Line
+		}
+		res.Errors = append(res.Errors, fmt.Sprintf(
+			"embedded secret detected on line %d (%s: %s)",
+			lineNo,
+			f.RuleID,
+			prescreens.RedactSecretsInText(f.Snippet),
+		))
+	}
+
+	// 2. Parse Markdown via goldmark GFM AST and validate the 6 canonical H2s.
+	doc := mdutil.ParseGFM(rawMarkdown, mdutil.ParseOptions{StripFrontmatter: true})
+	sectionBodies, headingErrors := extractCanonicalSpecSections(doc)
+	res.Errors = append(res.Errors, headingErrors...)
+
+	// 3. Extract & validate candidate repo-relative paths from Component & File Map.
+	if compBody, ok := sectionBodies[CanonicalArchitectSpecSections[0]]; ok {
+		paths, pathErrs := extractAndValidateSpecPaths(compBody)
+		res.ProposedPaths = paths
+		res.Errors = append(res.Errors, pathErrs...)
+
+		// Check explicit "New internal/ packages:" declaration.
+		if decl, hasDecl := extractLabeledSectionValue(compBody, "new internal/ packages"); hasDecl && !isNoneValue(decl) {
+			res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, fmt.Sprintf(
+				"spec declares new internal/ packages: %s",
+				sanitizeSpecInline(decl),
+			))
+		}
+	}
+
+	// 4. Policy glob checks (protected_files, blocked_new_globs, ratchet_no_growth_globs).
+	if cfg != nil && len(res.ProposedPaths) > 0 {
+		protMatcher := gitutil.CompileBlockedStagedGlobs(cfg.Bar.ProtectedFiles)
+		blockedNewMatcher := gitutil.CompileBlockedStagedGlobs(cfg.Bar.BlockedNewGlobs)
+		ratchetMatcher := gitutil.CompileBlockedStagedGlobs(cfg.Bar.RatchetNoGrowthGlobs)
+
+		for _, p := range res.ProposedPaths {
+			safePath := prescreens.RedactSecretsInText(p)
+			if protMatcher != nil && protMatcher.Match(p) {
+				res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, fmt.Sprintf(
+					"proposed path %q matches bar.protected_files",
+					safePath,
+				))
+			}
+			if blockedNewMatcher != nil && blockedNewMatcher.Match(p) {
+				res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, fmt.Sprintf(
+					"proposed path %q matches bar.blocked_new_globs",
+					safePath,
+				))
+			}
+			if ratchetMatcher != nil && ratchetMatcher.Match(p) {
+				res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, fmt.Sprintf(
+					"proposed path %q matches bar.ratchet_no_growth_globs",
+					safePath,
+				))
+			}
+		}
+	}
+
+	// 5. New internal/<pkg>/ package detection via os.Root (gracefully skipped if repoRoot == "").
+	if strings.TrimSpace(repoRoot) != "" && len(res.ProposedPaths) > 0 {
+		newPkgs := detectNewInternalPackages(repoRoot, res.ProposedPaths)
+		for _, pkg := range newPkgs {
+			res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, fmt.Sprintf(
+				"proposed new internal/ package %q",
+				prescreens.RedactSecretsInText(pkg),
+			))
+		}
+	}
+
+	// 6. Open Decisions / Unvetted Dependencies detection under Hard-Blocker & Trust-Boundary Check.
+	if hbBody, ok := sectionBodies[CanonicalArchitectSpecSections[4]]; ok {
+		if val, found := extractLabeledSectionValue(hbBody, "open decisions / unvetted dependencies"); found && !isNoneValue(val) {
+			res.HasOpenDecisions = true
+			res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, "spec contains open decisions or unvetted dependencies")
+		}
+	}
+
+	res.OwnerCheckinReasons = dedupeStringsInOrder(res.OwnerCheckinReasons)
+	res.OwnerCheckinRequired = len(res.OwnerCheckinReasons) > 0
+
+	// 7. Optional model_tier / effort validation against dynamic skills.DomainMinFloor("architect").
+	floorErrs, floorWarns := validateArchitectModelFloor(opts.ModelTier, opts.Effort)
+	res.Errors = append(res.Errors, floorErrs...)
+	res.Warnings = append(res.Warnings, floorWarns...)
+
+	res.OK = len(res.Errors) == 0
+	return res, nil
+}
+
+func buildSyntheticSpecDiff(rawMarkdown string) string {
+	lines := mdutil.SplitLFLines(rawMarkdown)
+	var b strings.Builder
+	b.Grow(len(rawMarkdown) + len(lines) + 80)
+	b.WriteString("diff --git a/architect-spec.md b/architect-spec.md\n")
+	b.WriteString("--- /dev/null\n")
+	b.WriteString("+++ b/architect-spec.md\n")
+	fmt.Fprintf(&b, "@@ -0,0 +1,%d @@\n", len(lines))
+	for _, line := range lines {
+		b.WriteByte('+')
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func extractCanonicalSpecSections(doc *mdutil.Document) (map[string]string, []string) {
+	canonicalIdx := make(map[string]int, len(CanonicalArchitectSpecSections))
+	for i, name := range CanonicalArchitectSpecSections {
+		canonicalIdx[name] = i
+	}
+
+	type topHeading struct {
+		level int
+		text  string
+		line  int
+	}
+	var topHeadings []topHeading
+	for _, h := range doc.Headings() {
+		if h.TopLevel && (h.Level == 1 || h.Level == 2) {
+			topHeadings = append(topHeadings, topHeading{
+				level: h.Level,
+				text:  strings.TrimSpace(h.Text),
+				line:  h.Line,
+			})
+		}
+	}
+
+	seen := make(map[string]int, len(CanonicalArchitectSpecSections))
+	orderSeen := make([]int, 0, len(CanonicalArchitectSpecSections))
+	bodies := make(map[string]string, len(CanonicalArchitectSpecSections))
+	var errs []string
+
+	for i, h := range topHeadings {
+		if h.level != 2 {
+			continue
+		}
+		cIdx, isCanonical := canonicalIdx[h.text]
+		if !isCanonical {
+			continue
+		}
+		if prevLine, dup := seen[h.text]; dup {
+			errs = append(errs, fmt.Sprintf(
+				"duplicate canonical section %q at line %d (first seen at line %d)",
+				prescreens.RedactSecretsInText(h.text),
+				h.line,
+				prevLine,
+			))
+			continue
+		}
+		seen[h.text] = h.line
+		orderSeen = append(orderSeen, cIdx)
+
+		startLine := h.line + 1 // 1-based inclusive
+		endLine := len(doc.Lines)
+		if i+1 < len(topHeadings) {
+			endLine = topHeadings[i+1].line - 1
+		}
+		var body string
+		if startLine >= 1 && startLine <= endLine && endLine <= len(doc.Lines) {
+			body = strings.Join(doc.Lines[startLine-1:endLine], "\n")
+		}
+		bodies[h.text] = body
+	}
+
+	for _, name := range CanonicalArchitectSpecSections {
+		safeName := prescreens.RedactSecretsInText(name)
+		if _, ok := seen[name]; !ok {
+			errs = append(errs, fmt.Sprintf("missing required section %q", safeName))
+			continue
+		}
+		if strings.TrimSpace(stripHTMLComments(bodies[name])) == "" {
+			errs = append(errs, fmt.Sprintf("section %q has empty body", safeName))
+		}
+	}
+
+	for i := 1; i < len(orderSeen); i++ {
+		if orderSeen[i] < orderSeen[i-1] {
+			errs = append(errs, fmt.Sprintf(
+				"canonical section %q appears out of order after %q",
+				prescreens.RedactSecretsInText(CanonicalArchitectSpecSections[orderSeen[i]]),
+				prescreens.RedactSecretsInText(CanonicalArchitectSpecSections[orderSeen[i-1]]),
+			))
+		}
+	}
+
+	return bodies, errs
+}
+
+func stripHTMLComments(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	pos := 0
+	for pos < len(s) {
+		openIdx := strings.Index(s[pos:], "<!--")
+		if openIdx < 0 {
+			b.WriteString(s[pos:])
+			break
+		}
+		b.WriteString(s[pos : pos+openIdx])
+		afterOpen := pos + openIdx + 4
+		closeIdx := strings.Index(s[afterOpen:], "-->")
+		if closeIdx < 0 {
+			break
+		}
+		pos = afterOpen + closeIdx + 3
+	}
+	return b.String()
+}
+
+func extractAndValidateSpecPaths(sectionBody string) ([]string, []string) {
+	spans := mdutil.ExtractInlineCodeSpans(sectionBody)
+	seen := make(map[string]bool)
+	paths := make([]string, 0, len(spans))
+	var errs []string
+
+	for _, rawSpan := range spans {
+		tok := strings.TrimSpace(rawSpan)
+		if tok == "" {
+			continue
+		}
+		// Skip multi-word commands/prose, URLs, flags, and code expressions.
+		if strings.ContainsAny(tok, " \t\r\n(){}[]=<>,;\"'|") || strings.Contains(tok, "://") || strings.HasPrefix(tok, "-") {
+			continue
+		}
+		// Reject explicit absolute paths (POSIX /foo, Windows \foo, \\server\share, C:\foo, C:/foo, C:foo).
+		if isAbsoluteOrDrivePathToken(tok) {
+			errs = append(errs, fmt.Sprintf(
+				"Component & File Map contains absolute path %q (must be repo-relative)",
+				sanitizeSpecInline(tok),
+			))
+			continue
+		}
+
+		// Strip optional line/range suffix (`:42`, `:10-20`, `#L10`, `#L10-L20`).
+		cleaned := specPathLineSuffixRE.ReplaceAllString(tok, "")
+		// Reject explicit traversal segments (`..`) across both POSIX and Windows separators before lexical cleaning.
+		if fsutil.PathHasDotDotSegmentForOS(cleaned, "windows") {
+			errs = append(errs, fmt.Sprintf(
+				"Component & File Map contains path traversal %q",
+				sanitizeSpecInline(tok),
+			))
+			continue
+		}
+
+		// Normalize Windows separators only on Windows so POSIX literal-backslash filenames are preserved.
+		norm := cleaned
+		if runtime.GOOS == "windows" {
+			norm = strings.ReplaceAll(norm, `\`, "/")
+		}
+
+		for strings.HasPrefix(norm, "./") {
+			norm = norm[2:]
+		}
+		norm = strings.TrimSuffix(norm, "/")
+		if norm == "" || norm == "." {
+			continue
+		}
+
+		// Skip obvious non-path code tokens (e.g. bare function/type names with no `/`
+		// and not a known root filename or lowercase file extension).
+		if !looksLikeRepoRelativePath(norm) {
+			continue
+		}
+
+		norm = path.Clean(norm)
+		if norm == "." || norm == ".." || strings.HasPrefix(norm, "../") {
+			errs = append(errs, fmt.Sprintf(
+				"Component & File Map contains path traversal %q",
+				sanitizeSpecInline(tok),
+			))
+			continue
+		}
+		if !seen[norm] {
+			seen[norm] = true
+			paths = append(paths, norm)
+		}
+	}
+
+	sort.Strings(paths)
+	return paths, errs
+}
+
+func isAbsoluteOrDrivePathToken(tok string) bool {
+	if strings.HasPrefix(tok, "/") || strings.HasPrefix(tok, `\`) {
+		return true
+	}
+	if len(tok) >= 2 && isASCIIAlphaByte(tok[0]) && tok[1] == ':' {
+		return true
+	}
+	return false
+}
+
+func isASCIIAlphaByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func looksLikeRepoRelativePath(norm string) bool {
+	if strings.Contains(norm, "/") {
+		return true
+	}
+	if knownRootFilenames[norm] {
+		return true
+	}
+	// Dotfiles at repo root (e.g. `.stewardkit.toml`, `.gitignore`).
+	if strings.HasPrefix(norm, ".") && len(norm) > 1 && !strings.HasPrefix(norm, "..") {
+		return true
+	}
+	// Bare filename with a lowercase file extension (e.g. `go.mod`, `embed.go`, `README.md`),
+	// avoiding Go package-qualified symbols like `config.Config` or `os.Root`.
+	dotIdx := strings.LastIndexByte(norm, '.')
+	if dotIdx > 0 && dotIdx < len(norm)-1 {
+		ext := norm[dotIdx+1:]
+		if specFileExtRE.MatchString(ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func detectNewInternalPackages(repoRoot string, proposedPaths []string) []string {
+	pkgSet := make(map[string]bool)
+	for _, p := range proposedPaths {
+		if !strings.HasPrefix(p, "internal/") {
+			continue
+		}
+		rest := strings.TrimPrefix(p, "internal/")
+		slashIdx := strings.IndexByte(rest, '/')
+		if slashIdx <= 0 {
+			continue
+		}
+		pkgName := rest[:slashIdx]
+		if pkgName == "" || pkgName == "." || pkgName == ".." {
+			continue
+		}
+		pkgSet[pkgName] = true
+	}
+	if len(pkgSet) == 0 {
+		return nil
+	}
+
+	root, err := fsutil.OpenVerifiedDirRoot(repoRoot)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+
+	pkgs := make([]string, 0, len(pkgSet))
+	for pkg := range pkgSet {
+		pkgs = append(pkgs, pkg)
+	}
+	sort.Strings(pkgs)
+
+	var newPkgs []string
+	for _, pkg := range pkgs {
+		rel := "internal/" + pkg
+		_, statErr := root.Lstat(rel)
+		if errors.Is(statErr, os.ErrNotExist) {
+			newPkgs = append(newPkgs, rel)
+		}
+	}
+	return newPkgs
+}
+
+// extractLabeledSectionValue searches sectionBody for a line containing label
+// (case-insensitive, stripping leading bullet/emphasis markers) followed by `:`
+// and returns the remaining text on that line (or following indented sub-bullets
+// when the value starts on subsequent lines).
+func extractLabeledSectionValue(sectionBody, labelLower string) (string, bool) {
+	lines := mdutil.SplitLFLines(sectionBody)
+	for i, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
+			continue
+		}
+		// Strip leading Markdown list bullet (`- `, `* `, `+ `).
+		stripped := trimmed
+		if len(stripped) >= 2 && (stripped[0] == '-' || stripped[0] == '*' || stripped[0] == '+') && (stripped[1] == ' ' || stripped[1] == '\t') {
+			stripped = strings.TrimSpace(stripped[2:])
+		}
+		// Remove emphasis markers (`**`, `__`, `` ` ``) for label matching.
+		plain := strings.ReplaceAll(stripped, "**", "")
+		plain = strings.ReplaceAll(plain, "__", "")
+		plain = strings.ReplaceAll(plain, "`", "")
+		lower := strings.ToLower(plain)
+
+		if !strings.HasPrefix(lower, labelLower) {
+			continue
+		}
+		rest := strings.TrimSpace(plain[len(labelLower):])
+		if strings.HasPrefix(rest, ":") {
+			rest = strings.TrimSpace(rest[1:])
+		} else if strings.HasPrefix(rest, "—") || strings.HasPrefix(rest, "-") {
+			// Handle "Open Decisions / Unvetted Dependencies — None"
+			rest = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(rest, "—"), "-"))
+		} else if rest != "" {
+			continue
+		}
+
+		if rest != "" {
+			return rest, true
+		}
+		// Collect indented sub-bullets if the value is listed below the header line.
+		var sub []string
+		for j := i + 1; j < len(lines); j++ {
+			subLine := lines[j]
+			if strings.TrimSpace(subLine) == "" {
+				break
+			}
+			if !strings.HasPrefix(subLine, " ") && !strings.HasPrefix(subLine, "\t") {
+				break
+			}
+			subTrim := strings.TrimSpace(subLine)
+			if len(subTrim) >= 2 && (subTrim[0] == '-' || subTrim[0] == '*' || subTrim[0] == '+') && (subTrim[1] == ' ' || subTrim[1] == '\t') {
+				subTrim = strings.TrimSpace(subTrim[2:])
+			}
+			if subTrim != "" {
+				sub = append(sub, subTrim)
+			}
+		}
+		return strings.Join(sub, "; "), true
+	}
+	return "", false
+}
+
+func isNoneValue(val string) bool {
+	s := strings.TrimSpace(val)
+	s = strings.Trim(s, "`*_.")
+	s = strings.TrimSpace(s)
+	lower := strings.ToLower(s)
+	if lower == "" || lower == "none" || lower == "n/a" || lower == "na" {
+		return true
+	}
+	if strings.HasPrefix(lower, "none ") || strings.HasPrefix(lower, "none(") || strings.HasPrefix(lower, "none—") || strings.HasPrefix(lower, "none-") || strings.HasPrefix(lower, "none.") {
+		return true
+	}
+	return false
+}
+
+func validateArchitectModelFloor(rawTier, rawEffort string) (errs []string, warns []string) {
+	minTier, minEffort := skills.DomainMinFloor("architect")
+	tier := strings.ToLower(strings.TrimSpace(rawTier))
+	effort := strings.ToLower(strings.TrimSpace(rawEffort))
+
+	switch {
+	case tier == "":
+		warns = append(warns, fmt.Sprintf("model_tier omitted (architect minimum floor: %s/%s)", minTier, minEffort))
+	case tier == config.ModelTierFallback:
+		warns = append(warns, fmt.Sprintf("model_tier=fallback used (architect minimum floor: %s/%s)", minTier, minEffort))
+	case !config.IsValidModelTier(tier):
+		errs = append(errs, fmt.Sprintf(
+			"invalid model_tier %q (expected one of %s, %s)",
+			prescreens.RedactSecretsInText(rawTier),
+			strings.Join(config.ValidModelTiers, ", "),
+			config.ModelTierFallback,
+		))
+	case !config.ModelTierMeetsFloor(tier, minTier):
+		errs = append(errs, fmt.Sprintf(
+			"model_tier %q is below architect minimum floor %q",
+			prescreens.RedactSecretsInText(tier),
+			prescreens.RedactSecretsInText(minTier),
+		))
+	}
+
+	switch {
+	case effort == "":
+		warns = append(warns, fmt.Sprintf("effort omitted (architect minimum floor: %s/%s)", minTier, minEffort))
+	case effort == config.EffortFallback:
+		warns = append(warns, fmt.Sprintf("effort=fallback used (architect minimum floor: %s/%s)", minTier, minEffort))
+	case !config.IsValidEffortLevel(effort):
+		errs = append(errs, fmt.Sprintf(
+			"invalid effort %q (expected one of %s, %s)",
+			prescreens.RedactSecretsInText(rawEffort),
+			strings.Join(config.ValidEffortLevels, ", "),
+			config.EffortFallback,
+		))
+	case !config.EffortMeetsFloor(effort, minEffort):
+		errs = append(errs, fmt.Sprintf(
+			"effort %q is below architect minimum floor %q",
+			prescreens.RedactSecretsInText(effort),
+			prescreens.RedactSecretsInText(minEffort),
+		))
+	}
+
+	return errs, warns
+}
+
+func dedupeStringsInOrder(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}

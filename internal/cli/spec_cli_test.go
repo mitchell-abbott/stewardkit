@@ -1,0 +1,482 @@
+package cli_test
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+)
+
+func runGitOutput(t *testing.T, cwd string, args ...string) string {
+	t.Helper()
+	res, err := gitutil.RunGit(context.Background(), cwd, args...)
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v (stderr=%s)", args, cwd, err, res.Stderr)
+	}
+	return res.Stdout
+}
+
+const testValidArchitectSpec = `## Component & File Map
+- Edit ` + "`src/app.go`" + `
+- New internal/ packages: None
+
+## Interface & Invariant Contracts
+- ` + "`Run()`" + ` returns nil on clean execution.
+
+## Statechart & Failure Modes
+- Stateless — N/A; invalid input returns an error.
+
+## Sibling-Sink Inventory
+- ` + "`src/app.go`" + ` is the sole entrypoint.
+
+## Hard-Blocker & Trust-Boundary Check
+- All Hard Blockers pass.
+- Open Decisions / Unvetted Dependencies: None
+
+## Work Slices & Test Matrix
+- Slice 1: update ` + "`src/app.go`" + ` and run ` + "`go test ./...`" + `.
+`
+
+const testCheckinArchitectSpec = `## Component & File Map
+- Edit ` + "`docs/intent.md`" + `
+- New internal/ packages: None
+
+## Interface & Invariant Contracts
+- Update intent document.
+
+## Statechart & Failure Modes
+- Stateless — N/A.
+
+## Sibling-Sink Inventory
+- ` + "`docs/intent.md`" + ` only.
+
+## Hard-Blocker & Trust-Boundary Check
+- Protected file requires owner approval.
+- Open Decisions / Unvetted Dependencies: Confirm wording with owner.
+
+## Work Slices & Test Matrix
+- Slice 1: update ` + "`docs/intent.md`" + `.
+`
+
+func setupSpecGitRepo(t *testing.T, dir, branch string, initProject bool) {
+	t.Helper()
+	writeFixtureFile(t, dir, "src/app.go", "package main\nfunc main() {}\n")
+	if initProject {
+		code, out, errOut := runCLI(t, nil, "init", dir, "--profile", "strict", "--harnesses", "claude", "--no-hooks", "--no-require-tests-doc-parity", "--min-free-disk-gb", "0")
+		if code != 0 {
+			t.Fatalf("init failed (%d): out=%s err=%s", code, out, errOut)
+		}
+	}
+	initGitFixture(t, dir, "main")
+	runGitFixture(t, dir, "add", "-A")
+	runGitFixture(t, dir, "commit", "-m", "initial")
+	if branch != "" && branch != "main" {
+		runGitFixture(t, dir, "checkout", "-b", branch)
+		writeFixtureFile(t, dir, "src/app.go", "package main\nfunc main() { println(\"ok\") }\n")
+		runGitFixture(t, dir, "add", "-A")
+		runGitFixture(t, dir, "commit", "-m", "feature change")
+	}
+}
+
+func TestSpecCLILifecycleProjectAndGlobalZeroFootprint(t *testing.T) {
+	t.Parallel()
+	tmp := makeTempDirResolved(t)
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	specPath := filepath.Join(tmp, "spec_v1.md")
+	if err := os.WriteFile(specPath, []byte(testValidArchitectSpec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	specV2Path := filepath.Join(tmp, "spec_v2.md")
+	if err := os.WriteFile(specV2Path, []byte(testCheckinArchitectSpec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		initProject bool
+		wantMode    string
+	}{
+		{"project_mode", true, config.ModeProject},
+		{"global_mode", false, config.ModeGlobal},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := filepath.Join(tmp, tc.name)
+			setupSpecGitRepo(t, repo, "feat/spec-lifecycle", tc.initProject)
+
+			// 1. show when absent -> exit 0, exists=false
+			code, out, errOut := runCLI(t, nil, "spec", "show", repo, "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("spec show (absent) exit=%d: out=%s err=%s", code, out, errOut)
+			}
+			var showAbsent map[string]any
+			if err := json.Unmarshal([]byte(out), &showAbsent); err != nil {
+				t.Fatalf("invalid JSON: %v", err)
+			}
+			if showAbsent["ok"] != true || showAbsent["exists"] != false {
+				t.Errorf("expected ok=true exists=false, got %v", showAbsent)
+			}
+
+			// Human show when absent -> exit 0
+			code, out, errOut = runCLI(t, nil, "spec", "show", repo, "--home", home)
+			if code != 0 || !strings.Contains(out, "no saved architect spec") {
+				t.Errorf("human spec show (absent) exit=%d out=%q err=%q", code, out, errOut)
+			}
+
+			// 2. save --dry-run -> exit 0, does not write
+			code, out, errOut = runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--dry-run", "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("spec save --dry-run exit=%d: out=%s err=%s", code, out, errOut)
+			}
+			var drySave map[string]any
+			if err := json.Unmarshal([]byte(out), &drySave); err != nil {
+				t.Fatalf("invalid dry-run JSON: %v", err)
+			}
+			if drySave["dry_run"] != true || drySave["revision"] != float64(1) {
+				t.Errorf("unexpected dry-run save payload: %v", drySave)
+			}
+
+			// Confirm still absent after dry-run
+			code, out, _ = runCLI(t, nil, "spec", "show", repo, "--home", home, "--json")
+			if code != 0 || !strings.Contains(out, `"exists": false`) {
+				t.Errorf("expected spec absent after dry-run: code=%d out=%s", code, out)
+			}
+
+			// 3. save v1 -> exit 0, zero repo footprint
+			code, out, errOut = runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--model-tier", "flagship", "--effort", "high", "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("spec save v1 exit=%d: out=%s err=%s", code, out, errOut)
+			}
+			var saveV1 map[string]any
+			if err := json.Unmarshal([]byte(out), &saveV1); err != nil {
+				t.Fatalf("invalid save v1 JSON: %v", err)
+			}
+			if saveV1["ok"] != true || saveV1["mode"] != tc.wantMode || saveV1["revision"] != float64(1) || saveV1["owner_checkin_required"] != false {
+				t.Errorf("unexpected save v1 payload: %v", saveV1)
+			}
+			if st := strings.TrimSpace(runGitOutput(t, repo, "status", "--porcelain")); st != "" {
+				t.Errorf("spec save must have zero repo footprint, git status=%q", st)
+			}
+
+			// 4. save v2 with --reason and protected file / open decision -> owner_checkin_required=true
+			code, out, errOut = runCLI(t, nil, "spec", "save", repo, "--file", specV2Path, "--reason", "added intent update", "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("spec save v2 exit=%d: out=%s err=%s", code, out, errOut)
+			}
+			var saveV2 map[string]any
+			if err := json.Unmarshal([]byte(out), &saveV2); err != nil {
+				t.Fatalf("invalid save v2 JSON: %v", err)
+			}
+			if saveV2["revision"] != float64(2) || saveV2["owner_checkin_required"] != true {
+				t.Errorf("expected revision=2 owner_checkin_required=true, got %v", saveV2)
+			}
+
+			// 5. validate active saved spec -> exit 0
+			code, out, errOut = runCLI(t, nil, "spec", "validate", repo, "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("spec validate active exit=%d: out=%s err=%s", code, out, errOut)
+			}
+			var valSaved map[string]any
+			if err := json.Unmarshal([]byte(out), &valSaved); err != nil {
+				t.Fatalf("invalid validate JSON: %v", err)
+			}
+			if valSaved["ok"] != true || valSaved["owner_checkin_required"] != true {
+				t.Errorf("unexpected validate payload: %v", valSaved)
+			}
+
+			// 6. show --meta-only -> omits content
+			code, out, errOut = runCLI(t, nil, "spec", "show", repo, "--meta-only", "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("spec show --meta-only exit=%d: out=%s err=%s", code, out, errOut)
+			}
+			var showMeta map[string]any
+			if err := json.Unmarshal([]byte(out), &showMeta); err != nil {
+				t.Fatalf("invalid show --meta-only JSON: %v", err)
+			}
+			if showMeta["exists"] != true {
+				t.Errorf("expected exists=true: %v", showMeta)
+			}
+			if _, hasContent := showMeta["content"]; hasContent {
+				t.Errorf("expected --meta-only to omit content, got %v", showMeta["content"])
+			}
+
+			// Human show -> displays revision history & body
+			code, out, errOut = runCLI(t, nil, "spec", "show", repo, "--home", home)
+			if code != 0 || !strings.Contains(out, "v2") || !strings.Contains(out, "added intent update") || !strings.Contains(out, "## Component & File Map") {
+				t.Errorf("human spec show missing expected details: code=%d out=%q err=%q", code, out, errOut)
+			}
+
+			// 7. clear --dry-run then clear -> idempotent
+			code, out, errOut = runCLI(t, nil, "spec", "clear", repo, "--dry-run", "--home", home, "--json")
+			if code != 0 || !strings.Contains(out, `"removed_count": 2`) {
+				t.Errorf("spec clear --dry-run unexpected: code=%d out=%s err=%s", code, out, errOut)
+			}
+			code, out, errOut = runCLI(t, nil, "spec", "clear", repo, "--home", home, "--json")
+			if code != 0 || !strings.Contains(out, `"removed_count": 2`) {
+				t.Errorf("spec clear unexpected: code=%d out=%s err=%s", code, out, errOut)
+			}
+			// Idempotent second clear
+			code, out, errOut = runCLI(t, nil, "spec", "clear", repo, "--home", home, "--json")
+			if code != 0 || !strings.Contains(out, `"removed_count": 0`) {
+				t.Errorf("spec clear (idempotent) unexpected: code=%d out=%s err=%s", code, out, errOut)
+			}
+		})
+	}
+}
+
+func TestSpecCLIEdgeCasesAndExitCodes(t *testing.T) {
+	t.Parallel()
+	tmp := makeTempDirResolved(t)
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	specPath := filepath.Join(tmp, "valid.md")
+	if err := os.WriteFile(specPath, []byte(testValidArchitectSpec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	invalidSpecPath := filepath.Join(tmp, "invalid.md")
+	if err := os.WriteFile(invalidSpecPath, []byte("## Component & File Map\n- Only one section\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("usage_errors_exit_2", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(tmp, "usage_repo")
+		setupSpecGitRepo(t, repo, "feat/usage", true)
+
+		// Missing --file on save -> exit 2
+		code, _, errOut := runCLI(t, nil, "spec", "save", repo, "--home", home)
+		if code != 2 || !strings.Contains(errOut, "--file") {
+			t.Errorf("spec save missing --file: code=%d err=%q", code, errOut)
+		}
+		// Empty --file on save with --json -> exit 2 + JSON envelope
+		code, out, _ := runCLI(t, nil, "spec", "save", repo, "--file", "   ", "--home", home, "--json")
+		if code != 2 || !strings.Contains(out, `"ok": false`) {
+			t.Errorf("spec save empty --file --json: code=%d out=%q", code, out)
+		}
+		// clear --branch + --all -> exit 2
+		code, out, _ = runCLI(t, nil, "spec", "clear", repo, "--branch", "feat/usage", "--all", "--home", home, "--json")
+		if code != 2 || !strings.Contains(out, `"ok": false`) {
+			t.Errorf("spec clear --branch --all: code=%d out=%q", code, out)
+		}
+	})
+
+	t.Run("validate_invalid_file_exit_1", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(tmp, "val_invalid_repo")
+		setupSpecGitRepo(t, repo, "feat/val", true)
+
+		code, out, _ := runCLI(t, nil, "spec", "validate", repo, "--file", invalidSpecPath, "--home", home, "--json")
+		if code != 1 {
+			t.Fatalf("spec validate invalid file exit=%d, want 1 (out=%s)", code, out)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		if payload["ok"] != false {
+			t.Errorf("expected ok=false, got %v", payload)
+		}
+		errs, _ := payload["errors"].([]any)
+		if len(errs) == 0 {
+			t.Errorf("expected non-empty errors, got %v", payload)
+		}
+	})
+
+	t.Run("detached_head_requires_branch_flag", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(tmp, "detached_repo")
+		setupSpecGitRepo(t, repo, "feat/det", true)
+		headSHA := strings.TrimSpace(runGitOutput(t, repo, "rev-parse", "HEAD"))
+		runGitFixture(t, repo, "checkout", "--detach", headSHA)
+
+		// Without --branch -> fails closed with actionable error
+		code, out, _ := runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--home", home, "--json")
+		if code != 1 || !strings.Contains(out, "--branch") {
+			t.Errorf("detached HEAD save without --branch: code=%d out=%s", code, out)
+		}
+		code, out, _ = runCLI(t, nil, "spec", "show", repo, "--home", home, "--json")
+		if code != 1 || !strings.Contains(out, "--branch") {
+			t.Errorf("detached HEAD show without --branch: code=%d out=%s", code, out)
+		}
+		// With explicit --branch -> succeeds
+		code, out, errOut := runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--branch", "feat/detached-explicit", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("detached HEAD save with --branch failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		code, out, errOut = runCLI(t, nil, "spec", "show", repo, "--branch", "feat/detached-explicit", "--home", home, "--json")
+		if code != 0 || !strings.Contains(out, `"exists": true`) {
+			t.Errorf("detached HEAD show with --branch failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		// clear --all works even on detached HEAD without --branch
+		code, out, errOut = runCLI(t, nil, "spec", "clear", repo, "--all", "--home", home, "--json")
+		if code != 0 || !strings.Contains(out, `"removed_count": 2`) {
+			t.Errorf("detached HEAD clear --all failed (%d): out=%s err=%s", code, out, errOut)
+		}
+	})
+
+	t.Run("non_git_requires_branch_flag", func(t *testing.T) {
+		t.Parallel()
+		nonGit := filepath.Join(tmp, "non_git_dir")
+		if err := os.MkdirAll(nonGit, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Without --branch -> fails closed with actionable error
+		code, out, _ := runCLI(t, nil, "spec", "save", nonGit, "--file", specPath, "--home", home, "--json")
+		if code != 1 || !strings.Contains(out, "--branch") {
+			t.Errorf("non-git save without --branch: code=%d out=%s", code, out)
+		}
+		// validate --file works without --branch even in non-git dir
+		code, out, errOut := runCLI(t, nil, "spec", "validate", nonGit, "--file", specPath, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("non-git validate --file failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		// save + show + clear with --branch succeed in non-git dir
+		code, out, errOut = runCLI(t, nil, "spec", "save", nonGit, "--file", specPath, "--branch", "scratch/non-git", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("non-git save with --branch failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		code, out, errOut = runCLI(t, nil, "spec", "clear", nonGit, "--branch", "scratch/non-git", "--home", home, "--json")
+		if code != 0 || !strings.Contains(out, `"removed_count": 2`) {
+			t.Errorf("non-git clear with --branch failed (%d): out=%s err=%s", code, out, errOut)
+		}
+	})
+
+	t.Run("mode_excluded_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		exclHome := filepath.Join(tmp, "excl_home")
+		exclRepo := filepath.Join(tmp, "excl_repo")
+		if err := os.MkdirAll(exclRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, out, errOut := runCLI(t, nil, "user-config", "init", "--home", exclHome, "--exclude-path", exclRepo)
+		if code != 0 {
+			t.Fatalf("user-config init failed (%d): out=%s err=%s", code, out, errOut)
+		}
+
+		for _, args := range [][]string{
+			{"spec", "save", exclRepo, "--file", specPath, "--branch", "main", "--home", exclHome, "--json"},
+			{"spec", "validate", exclRepo, "--file", specPath, "--home", exclHome, "--json"},
+			{"spec", "show", exclRepo, "--branch", "main", "--home", exclHome, "--json"},
+			{"spec", "clear", exclRepo, "--branch", "main", "--home", exclHome, "--json"},
+		} {
+			code, out, _ := runCLI(t, nil, args...)
+			if code != 1 || !strings.Contains(strings.ToLower(out), "excluded") {
+				t.Errorf("ModeExcluded %v: expected exit 1 + excluded, got code=%d out=%s", args, code, out)
+			}
+		}
+	})
+}
+
+func TestSpecRelatedCLIFlagsWiring(t *testing.T) {
+	t.Parallel()
+	tmp := makeTempDirResolved(t)
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("init_no_architect_handoff_and_detect_mutex", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(tmp, "init_arch_repo")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Mutex with --detect -> exit 2
+		code, out, _ := runCLI(t, nil, "init", repo, "--detect", "--no-architect-handoff", "--json")
+		if code != 2 || !strings.Contains(out, "--no-architect-handoff") {
+			t.Errorf("init --detect --no-architect-handoff: code=%d out=%s", code, out)
+		}
+		// Actual init sets architect_handoff = "off"
+		code, out, errOut := runCLI(t, nil, "init", repo, "--profile", "strict", "--harnesses", "claude", "--no-hooks", "--no-architect-handoff")
+		if code != 0 {
+			t.Fatalf("init --no-architect-handoff failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		code, cfgOut, cfgErr := runCLI(t, nil, "config", repo, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("config --json failed (%d): out=%s err=%s", code, cfgOut, cfgErr)
+		}
+		if !strings.Contains(cfgOut, `"architect_handoff": "off"`) {
+			t.Errorf("expected architect_handoff=off in config --json, got:\n%s", cfgOut)
+		}
+	})
+
+	t.Run("user_config_init_architect_handoff", func(t *testing.T) {
+		t.Parallel()
+		ucHome := filepath.Join(tmp, "uc_arch_home")
+		gRepo := filepath.Join(tmp, "uc_global_repo")
+		if err := os.MkdirAll(gRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, out, errOut := runCLI(t, nil, "user-config", "init", "--home", ucHome, "--architect-handoff", "always", "--json")
+		if code != 0 {
+			t.Fatalf("user-config init --architect-handoff always failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		code, cfgOut, cfgErr := runCLI(t, nil, "config", gRepo, "--home", ucHome, "--json")
+		if code != 0 {
+			t.Fatalf("config --json failed (%d): out=%s err=%s", code, cfgOut, cfgErr)
+		}
+		if !strings.Contains(cfgOut, `"architect_handoff": "always"`) || !strings.Contains(cfgOut, `"specialists.architect_handoff": "user"`) {
+			t.Errorf("expected architect_handoff=always from user layer, got:\n%s", cfgOut)
+		}
+	})
+
+	t.Run("sweep_prep_arch_spec_flags_and_mutex", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(tmp, "sp_arch_repo")
+		setupSpecGitRepo(t, repo, "feat/sp-arch", true)
+		specPath := filepath.Join(tmp, "sp_spec.md")
+		if err := os.WriteFile(specPath, []byte(testValidArchitectSpec), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Mutex --arch-spec + --no-arch-spec -> exit 2
+		code, out, _ := runCLI(t, nil, "sweep-prep", repo, "--arch-spec", specPath, "--no-arch-spec", "--skip-checks", "--home", home, "--json")
+		if code != 2 || !strings.Contains(out, "--arch-spec") {
+			t.Errorf("sweep-prep --arch-spec --no-arch-spec: code=%d out=%s", code, out)
+		}
+
+		// --arch-spec attaches explicit spec
+		bundlePath := filepath.Join(tmp, "sp_bundle.md")
+		code, out, errOut := runCLI(t, nil, "sweep-prep", repo, "--arch-spec", specPath, "--skip-checks", "--no-skills", "--out", bundlePath, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("sweep-prep --arch-spec failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		if !strings.Contains(out, `"source": "flag"`) {
+			t.Errorf("expected architect_spec source=flag in sweep-prep --json, got:\n%s", out)
+		}
+		bundleBytes, err := os.ReadFile(bundlePath)
+		if err != nil {
+			t.Fatalf("read bundle: %v", err)
+		}
+		if !strings.Contains(string(bundleBytes), "## Architect Spec Contract") {
+			t.Errorf("expected ## Architect Spec Contract in bundle")
+		}
+
+		// Save branch spec, then verify --no-arch-spec omits it
+		code, out, errOut = runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("spec save failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		code, out, errOut = runCLI(t, nil, "sweep-prep", repo, "--no-arch-spec", "--skip-checks", "--no-skills", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("sweep-prep --no-arch-spec failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		if strings.Contains(out, `"architect_spec"`) {
+			t.Errorf("expected --no-arch-spec to omit architect_spec, got:\n%s", out)
+		}
+	})
+}

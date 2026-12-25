@@ -62,6 +62,7 @@ repo_dir = ".stewardkit/specialists"
 min_match_score = 5.0
 ttl_days = 30
 installed_stale_days = 90
+architect_handoff = "auto"
 
 [stewardkit.simplify]
 dedup_prescreen = true

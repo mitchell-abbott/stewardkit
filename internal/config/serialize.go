@@ -213,6 +213,7 @@ func DumpConfig(cfg *Config, full bool) (string, error) {
 		fmt.Sprintf("min_match_score = %s", FormatFloat(cfg.Specialists.MinMatchScore)),
 		fmt.Sprintf("ttl_days = %d", cfg.Specialists.TTLDays),
 		fmt.Sprintf("installed_stale_days = %d", cfg.Specialists.InstalledStaleDays),
+		fmt.Sprintf("architect_handoff = %s", tomlStr(cfg.Specialists.ArchitectHandoff)),
 	)
 	// Emit model_routing / coordinator_model_routing only when full or explicitly
 	// non-default (mirroring git.push_policy so shared defaults never shadow user
@@ -311,7 +312,9 @@ type UserConfigInitOptions struct {
 	SpecialistsInstalledStaleDays      *int
 	SpecialistsModelRouting            *string
 	SpecialistsCoordinatorModelRouting *string
+	SpecialistsArchitectHandoff        *string
 	SpecialistsTierMap                 map[string]HarnessTierMap
+	HasSpecialistsDefaults             bool
 	SimplifyAutoSweep                  *bool
 	SimplifyDedupPrescreen             *bool
 	SimplifyMinLines                   *int
@@ -366,6 +369,7 @@ func DefaultUserConfigInitOptions() UserConfigInitOptions {
 		SpecialistsInstalledStaleDays:      &defaultInstalledStaleDays,
 		SpecialistsModelRouting:            &defaultModelRouting,
 		SpecialistsCoordinatorModelRouting: &defaultCoordinatorRouting,
+		HasSpecialistsDefaults:             true,
 		SimplifyMinLines:                   &defaultSimplifyMinLines,
 		SimplifyTestMinLines:               &defaultSimplifyTestMinLines,
 		SimplifyMinTokens:                  &defaultSimplifyMinTokens,
@@ -509,7 +513,7 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		return "", err
 	}
 
-	specChecked := DefaultSpecialistsConfig()
+	specChecked := DefaultSpecialistsConfigForProfile(profile)
 	if opts.SpecialistsTailorMissing != nil {
 		specChecked.TailorMissing = *opts.SpecialistsTailorMissing
 	}
@@ -541,6 +545,16 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 			)
 		}
 		specChecked.CoordinatorModelRouting = *opts.SpecialistsCoordinatorModelRouting
+	}
+	if opts.SpecialistsArchitectHandoff != nil {
+		if !slices.Contains(ValidArchitectHandoffModes, *opts.SpecialistsArchitectHandoff) {
+			return "", newConfigError(
+				"specialists.architect_handoff must be one of %s (got %q)",
+				strings.Join(ValidArchitectHandoffModes, ", "),
+				prescreens.RedactSecretsInText(*opts.SpecialistsArchitectHandoff),
+			)
+		}
+		specChecked.ArchitectHandoff = *opts.SpecialistsArchitectHandoff
 	}
 	if opts.SpecialistsTierMap != nil {
 		specChecked.TierMap = CloneTierMap(opts.SpecialistsTierMap)
@@ -680,12 +694,14 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		fmt.Sprintf("clock_format = %s", tomlStr(docsChecked.ClockFormat)),
 	)
 
+	emitArchitectHandoff := opts.SpecialistsArchitectHandoff != nil || opts.HasSpecialistsDefaults
 	if opts.SpecialistsTailorMissing != nil ||
 		opts.SpecialistsMinMatchScore != nil ||
 		opts.SpecialistsTTLDays != nil ||
 		opts.SpecialistsInstalledStaleDays != nil ||
 		opts.SpecialistsModelRouting != nil ||
-		opts.SpecialistsCoordinatorModelRouting != nil {
+		opts.SpecialistsCoordinatorModelRouting != nil ||
+		emitArchitectHandoff {
 		lines = append(lines, "", "[stewardkit.specialists]")
 		if opts.SpecialistsTailorMissing != nil {
 			lines = append(lines, fmt.Sprintf("tailor_missing = %s", tomlStr(specChecked.TailorMissing)))
@@ -704,6 +720,9 @@ func DumpUserConfig(opts UserConfigInitOptions) (string, error) {
 		}
 		if opts.SpecialistsCoordinatorModelRouting != nil {
 			lines = append(lines, fmt.Sprintf("coordinator_model_routing = %s", tomlStr(specChecked.CoordinatorModelRouting)))
+		}
+		if emitArchitectHandoff {
+			lines = append(lines, fmt.Sprintf("architect_handoff = %s", tomlStr(specChecked.ArchitectHandoff)))
 		}
 	}
 
