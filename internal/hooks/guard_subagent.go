@@ -3380,6 +3380,23 @@ func resolveRequiredAllowOnce(
 	if len(required) == 0 {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
+	if len(required) > 1 {
+		type allowOnceRuleKey struct {
+			action string
+			rule   string
+		}
+		deduped := make([]requiredAllowOnce, 0, len(required))
+		seen := make(map[allowOnceRuleKey]bool, len(required))
+		for _, r := range required {
+			k := allowOnceRuleKey{action: r.action, rule: r.rule}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			deduped = append(deduped, r)
+		}
+		required = deduped
+	}
 	if resolvedRoot != "" {
 		requestedAction := required[0].action
 		if len(required) > 1 {
@@ -3701,17 +3718,22 @@ func iterSubagentPromptTokens(prompts []string, fn func(raw string) bool) (scanB
 	return scanByteCapExceeded
 }
 
-func extractSubagentPromptRepoPaths(prompts []string, resolvedRoot, effectiveCwd string, opts GuardOptions) ([]string, bool) {
+type subagentExtractedRepoPath struct {
+	rel   string
+	isDir bool
+}
+
+func extractSubagentPromptRepoPaths(prompts []string, resolvedRoot, effectiveCwd string, opts GuardOptions) ([]subagentExtractedRepoPath, bool) {
 	if resolvedRoot == "" || len(prompts) == 0 {
 		return nil, false
 	}
 	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
 	seenRaw := make(map[string]bool)
-	seenNorm := make(map[string]bool)
+	seenIdx := make(map[string]int)
 	dirCache := make(map[string]string, 16)
 	absLookups := 0
 	seenCapExceeded := false
-	var paths []string
+	var paths []subagentExtractedRepoPath
 	capped := iterSubagentPromptTokens(prompts, func(raw string) bool {
 		if raw == "" || !strings.ContainsAny(raw, `/\.:`) {
 			return true
@@ -3722,7 +3744,7 @@ func extractSubagentPromptRepoPaths(prompts []string, resolvedRoot, effectiveCwd
 		if len(seenRaw) < maxSubagentSeenTokens {
 			seenRaw[raw] = true
 		}
-		rel, _, ok := normalizeSubagentCandidatePath(raw, resolvedRoot, effectiveCwd, opts, &absLookups, dirCache)
+		rel, isDir, ok := normalizeSubagentCandidatePath(raw, resolvedRoot, effectiveCwd, opts, &absLookups, dirCache)
 		if !ok {
 			return true
 		}
@@ -3730,18 +3752,23 @@ func extractSubagentPromptRepoPaths(prompts []string, resolvedRoot, effectiveCwd
 		if caseInsensitive {
 			normKey = strings.ToLower(rel)
 		}
-		if seenNorm[normKey] {
+		if idx, exists := seenIdx[normKey]; exists {
+			if isDir {
+				paths[idx].isDir = true
+			}
 			return true
 		}
-		if len(seenNorm) >= maxSubagentSeenTokens {
+		if len(seenIdx) >= maxSubagentSeenTokens {
 			seenCapExceeded = true
 			return false
 		}
-		seenNorm[normKey] = true
-		paths = append(paths, rel)
+		seenIdx[normKey] = len(paths)
+		paths = append(paths, subagentExtractedRepoPath{rel: rel, isDir: isDir})
 		return true
 	})
-	slices.Sort(paths)
+	slices.SortFunc(paths, func(a, b subagentExtractedRepoPath) int {
+		return strings.Compare(a.rel, b.rel)
+	})
 	return paths, capped || seenCapExceeded
 }
 
@@ -5059,37 +5086,54 @@ func evaluateArchitectSpecScope(
 	hasBoundary := false
 	codeOrConfigCount := 0
 	for _, p := range paths {
-		if isNonDocCodeOrConfigPath(p) {
+		display := p.rel
+		if p.isDir {
+			display = p.rel + "/"
+		}
+		matchesGlob := func(m *gitutil.BlockedGlobMatcher) bool {
+			if m == nil {
+				return false
+			}
+			if matchesBlockedGlobForPlatform(m, p.rel, opts.Platform) {
+				return true
+			}
+			return p.isDir && matchesBlockedGlobForPlatform(m, p.rel+"/"+subagentBlockedNewDirProbeFile, opts.Platform)
+		}
+		if !p.isDir && isNonDocCodeOrConfigPath(p.rel) {
 			codeOrConfigCount++
 		}
 		if cfg != nil {
 			for _, pf := range cfg.Bar.ProtectedFiles {
-				if pathMatchesProtectedEntry(p, pf, caseInsensitive, opts.Platform) {
+				if pathMatchesProtectedEntry(p.rel, pf, caseInsensitive, opts.Platform) {
 					hasBoundary = true
-					addTrigger("protected_file:" + sanitizeGuardAdvisoryInline(p))
+					addTrigger("protected_file:" + sanitizeGuardAdvisoryInline(display))
 					break
 				}
 			}
-			if blockedMatcher != nil && matchesBlockedGlobForPlatform(blockedMatcher, p, opts.Platform) {
+			if matchesGlob(blockedMatcher) {
 				hasBoundary = true
-				addTrigger("blocked_new_glob:" + sanitizeGuardAdvisoryInline(p))
+				addTrigger("blocked_new_glob:" + sanitizeGuardAdvisoryInline(display))
 			}
-			if ratchetMatcher != nil && matchesBlockedGlobForPlatform(ratchetMatcher, p, opts.Platform) {
+			if matchesGlob(ratchetMatcher) {
 				hasBoundary = true
-				addTrigger("ratchet_no_growth:" + sanitizeGuardAdvisoryInline(p))
+				addTrigger("ratchet_no_growth:" + sanitizeGuardAdvisoryInline(display))
 			}
-			if secMatcher != nil && matchesBlockedGlobForPlatform(secMatcher, p, opts.Platform) {
+			if matchesGlob(secMatcher) {
 				hasBoundary = true
-				addTrigger("security_audit_path:" + sanitizeGuardAdvisoryInline(p))
+				addTrigger("security_audit_path:" + sanitizeGuardAdvisoryInline(display))
 			}
 		}
-		if skills.IsArchitectHubPath(p) {
+		if skills.IsArchitectHubPath(p.rel) {
 			hasBoundary = true
-			addTrigger("hub_path:" + sanitizeGuardAdvisoryInline(p))
+			addTrigger("hub_path:" + sanitizeGuardAdvisoryInline(display))
 		}
-		if len(skills.DetectSecuritySurfaces([]string{p}, "", "")) > 0 {
+		secPath := p.rel
+		if p.isDir {
+			secPath = p.rel + "/" + subagentBlockedNewDirProbeFile
+		}
+		if len(skills.DetectSecuritySurfaces([]string{secPath}, "", "")) > 0 {
 			hasBoundary = true
-			addTrigger("security_surface:" + sanitizeGuardAdvisoryInline(p))
+			addTrigger("security_surface:" + sanitizeGuardAdvisoryInline(display))
 		}
 	}
 	if codeOrConfigCount >= 2 {

@@ -12532,4 +12532,299 @@ blocked_new_globs = ["internal/blocked/**"]
 			})
 		}
 	})
+
+	t.Run("r8_1_dir_trailing_slash_and_r8_2_swarm_dedup", func(t *testing.T) {
+		autoTOML := `[stewardkit]
+schema_version = 1
+profile = "strict"
+orchestration_mode = "subagents"
+
+[stewardkit.specialists]
+architect_handoff = "auto"
+model_routing = "recommended"
+
+[stewardkit.bar]
+protected_files = ["docs/intent.md"]
+blocked_new_globs = ["internal/blocked/**"]
+ratchet_no_growth_globs = ["internal/ratchet/**"]
+security_audit_paths = ["internal/crypto/**"]
+`
+		nowFn := func() time.Time { return time.Date(2026, 12, 25, 20, 30, 0, 123456789, time.UTC) }
+		setupR8 := func(t *testing.T) (string, string, map[string]string, GuardOptions) {
+			t.Helper()
+			r, h, e := initTestGitRepo(t, autoTOML)
+			writeTestFile(t, filepath.Join(r, ".stewardkit", "specialists", "backend", "SKILL.md"),
+				makeValidGuardSpecialistSkill("backend", "stewardkit-tailored-backend", "standard", "medium"), 0o644)
+			writeTestFile(t, filepath.Join(r, ".stewardkit", "specialists", "architect", "SKILL.md"),
+				makeValidGuardSpecialistSkill("architect", "stewardkit-tailored-architect", "flagship", "high"), 0o644)
+			runTestGit(t, r, "checkout", "-b", "feat/r8-fixes")
+			return r, h, e, GuardOptions{
+				Event:   GuardEventPreToolUse,
+				Format:  HookFormatClaude,
+				HomeDir: h,
+				Env:     e,
+				Now:     nowFn,
+			}
+		}
+
+		// R8-1a: Trailing-slash "internal/blocked/" (even when bare "internal/blocked" appears earlier!)
+		// on BOTH coding invoke_subagent AND Lead send_message must require --action all.
+		for _, tc := range []struct {
+			name string
+			call func(r string) []byte
+		}{
+			{
+				name: "invoke_subagent_blocked_dir_shadowed",
+				call: func(r string) []byte {
+					return mustJSON(GuardInput{
+						Cwd:      r,
+						ToolName: "invoke_subagent",
+						ToolInput: map[string]any{
+							"Model":  "sonnet-medium",
+							"Prompt": "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored]. Check internal/blocked then create internal/blocked/.",
+						},
+					})
+				},
+			},
+			{
+				name: "send_message_blocked_dir_shadowed",
+				call: func(r string) []byte {
+					return mustJSON(GuardInput{
+						Cwd:      r,
+						ToolName: "send_message",
+						ToolInput: map[string]any{
+							"Message": "Check internal/blocked then create internal/blocked/.",
+						},
+					})
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r, h, e, gOpts := setupR8(t)
+				payload := tc.call(r)
+				decBase, err := EvaluateGuard(ctx, r, payload, gOpts)
+				if err != nil || decBase.Decision != GuardDecisionDeny || decBase.Rule != "blocked_new_globs" {
+					t.Fatalf("baseline = (%+v, %v), want deny/blocked_new_globs", decBase, err)
+				}
+				if !strings.Contains(decBase.Reason, "architect_spec_missing") || !strings.Contains(decBase.Reason, "--action all") {
+					t.Errorf("baseline reason missing architect_spec_missing/--action all: %q", decBase.Reason)
+				}
+				if _, err := sweepreceipt.GrantAllowOnce(ctx, r, sweepreceipt.AllowOnceOptions{
+					Action: sweepreceipt.AllowActionProtectedFile, Reason: "only pf", HomeDir: h, Env: e, Now: nowFn,
+				}); err != nil {
+					t.Fatalf("GrantAllowOnce(protected-file): %v", err)
+				}
+				if decPF, err := EvaluateGuard(ctx, r, payload, gOpts); err != nil || decPF.Decision != GuardDecisionDeny {
+					t.Fatalf("protected-file alone = (%+v, %v), want deny", decPF, err)
+				}
+				if _, err := sweepreceipt.GrantAllowOnce(ctx, r, sweepreceipt.AllowOnceOptions{
+					Action: sweepreceipt.AllowActionArchitectSpec, Reason: "only as", HomeDir: h, Env: e, Now: nowFn,
+				}); err != nil {
+					t.Fatalf("GrantAllowOnce(architect-spec): %v", err)
+				}
+				if decAS, err := EvaluateGuard(ctx, r, payload, gOpts); err != nil || decAS.Decision != GuardDecisionDeny {
+					t.Fatalf("architect-spec alone = (%+v, %v), want deny", decAS, err)
+				}
+				if _, err := sweepreceipt.GrantAllowOnce(ctx, r, sweepreceipt.AllowOnceOptions{
+					Action: sweepreceipt.AllowActionAll, Reason: "both", HomeDir: h, Env: e, Now: nowFn,
+				}); err != nil {
+					t.Fatalf("GrantAllowOnce(all): %v", err)
+				}
+				if decAll, err := EvaluateGuard(ctx, r, payload, gOpts); err != nil || decAll.Decision != GuardDecisionAllow || !decAll.AllowOnceConsumed {
+					t.Fatalf("action=all = (%+v, %v), want allow+consumed", decAll, err)
+				}
+			})
+		}
+
+		// R8-1b: Boundary directories hard-block with architect_spec_missing; non-code dirs stay non-blocking.
+		t.Run("boundary_dirs_and_non_code_dirs", func(t *testing.T) {
+			r, _, _, gOpts := setupR8(t)
+			for _, dir := range []string{"internal/ratchet/", "internal/crypto/", ".github/workflows/", "scripts/"} {
+				decSpawn, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+					Cwd:      r,
+					ToolName: "invoke_subagent",
+					ToolInput: map[string]any{
+						"Model":  "sonnet-medium",
+						"Prompt": "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored]. Update " + dir,
+					},
+				}), gOpts)
+				if err != nil || decSpawn.Decision != GuardDecisionDeny || decSpawn.Rule != "architect_spec_missing" {
+					t.Errorf("spawn dir %q = (%+v, %v), want deny/architect_spec_missing", dir, decSpawn, err)
+				}
+				decMsg, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+					Cwd:      r,
+					ToolName: "send_message",
+					ToolInput: map[string]any{
+						"Message": "Update " + dir,
+					},
+				}), gOpts)
+				if err != nil || decMsg.Decision != GuardDecisionDeny || decMsg.Rule != "architect_spec_missing" {
+					t.Errorf("send_message dir %q = (%+v, %v), want deny/architect_spec_missing", dir, decMsg, err)
+				}
+			}
+			for _, dir := range []string{"assets/", "images/"} {
+				decSpawn, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+					Cwd:      r,
+					ToolName: "invoke_subagent",
+					ToolInput: map[string]any{
+						"Model":  "sonnet-medium",
+						"Prompt": "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored]. Update " + dir,
+					},
+				}), gOpts)
+				if err != nil || decSpawn.Decision != GuardDecisionAllow {
+					t.Errorf("non-code spawn dir %q = (%+v, %v), want allow", dir, decSpawn, err)
+				}
+				decMsg, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+					Cwd:      r,
+					ToolName: "send_message",
+					ToolInput: map[string]any{
+						"Message": "Update " + dir,
+					},
+				}), gOpts)
+				if err != nil || decMsg.Decision != GuardDecisionAllow {
+					t.Errorf("non-code send_message dir %q = (%+v, %v), want allow", dir, decMsg, err)
+				}
+			}
+		})
+
+		// R8-2a: 2-worker coding swarm without spec -> single architect_spec_missing, unlocked by --action architect-spec.
+		t.Run("swarm_dedup_architect_spec_missing", func(t *testing.T) {
+			r, h, e, gOpts := setupR8(t)
+			swarmPayload := mustJSON(GuardInput{
+				Cwd:      r,
+				ToolName: "swarm",
+				ToolInput: map[string]any{
+					"action": "add",
+					"workers": []any{
+						map[string]any{
+							"model":  "sonnet-medium",
+							"prompt": "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored]. Edit internal/a/one.go and internal/a/two.go.",
+						},
+						map[string]any{
+							"model":  "sonnet-medium",
+							"prompt": "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored]. Edit internal/b/one.go and internal/b/two.go.",
+						},
+					},
+				},
+			})
+			dec, err := EvaluateGuard(ctx, r, swarmPayload, gOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "architect_spec_missing" {
+				t.Fatalf("2-worker swarm without spec = (%+v, %v), want deny/architect_spec_missing", dec, err)
+			}
+			if strings.Contains(dec.Reason, "multiple guards triggered") {
+				t.Errorf("expected deduplicated single-rule deny, got: %q", dec.Reason)
+			}
+			if _, err := sweepreceipt.GrantAllowOnce(ctx, r, sweepreceipt.AllowOnceOptions{
+				Action: sweepreceipt.AllowActionArchitectSpec, Reason: "approved", HomeDir: h, Env: e, Now: nowFn,
+			}); err != nil {
+				t.Fatalf("GrantAllowOnce(architect-spec): %v", err)
+			}
+			if decAllow, err := EvaluateGuard(ctx, r, swarmPayload, gOpts); err != nil || decAllow.Decision != GuardDecisionAllow || !decAllow.AllowOnceConsumed {
+				t.Fatalf("2-worker swarm with architect-spec = (%+v, %v), want allow+consumed", decAllow, err)
+			}
+		})
+
+		// R8-2b: 2-worker swarm omitting model (with spec saved) -> single model_inherit_blocked, unlocked by --action model-inherit.
+		t.Run("swarm_dedup_model_inherit_blocked", func(t *testing.T) {
+			r, h, e, gOpts := setupR8(t)
+			cfg, err := config.Load(ctx, r, config.LoadOptions{HomeDir: h, Env: e})
+			if err != nil {
+				t.Fatalf("config.Load: %v", err)
+			}
+			if err := sweepreceipt.RecordObservedSpawn(r, cfg.Mode, sweepreceipt.ObservedSpawnEntry{
+				Timestamp: nowFn().UTC().Format(time.RFC3339Nano), Domain: "architect",
+				Model: "opus-high", ResolvedTier: config.ModelTierFlagship, ResolvedEffort: config.EffortHigh,
+			}, config.ResolveOptions{HomeDir: h, Env: e}); err != nil {
+				t.Fatalf("RecordObservedSpawn: %v", err)
+			}
+			if _, err := sweepreceipt.SaveBranchSpec(ctx, r, cfg, "feat/r8-fixes", sampleValidCompactArchitectSpec, sweepreceipt.SaveSpecOptions{
+				ResolveOpts: config.ResolveOptions{HomeDir: h, Env: e}, Now: nowFn,
+			}); err != nil {
+				t.Fatalf("SaveBranchSpec: %v", err)
+			}
+			swarmPayload := mustJSON(GuardInput{
+				Cwd:      r,
+				ToolName: "swarm",
+				ToolInput: map[string]any{
+					"action": "add",
+					"workers": []any{
+						map[string]any{
+							"prompt": "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored]. Edit internal/a/one.go.",
+						},
+						map[string]any{
+							"prompt": "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored]. Edit internal/b/one.go.",
+						},
+					},
+				},
+			})
+			dec, err := EvaluateGuard(ctx, r, swarmPayload, gOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "model_inherit_blocked" {
+				t.Fatalf("2-worker swarm without model = (%+v, %v), want deny/model_inherit_blocked", dec, err)
+			}
+			if strings.Contains(dec.Reason, "multiple guards triggered") {
+				t.Errorf("expected deduplicated single-rule deny, got: %q", dec.Reason)
+			}
+			if _, err := sweepreceipt.GrantAllowOnce(ctx, r, sweepreceipt.AllowOnceOptions{
+				Action: sweepreceipt.AllowActionModelInherit, Reason: "approved", HomeDir: h, Env: e, Now: nowFn,
+			}); err != nil {
+				t.Fatalf("GrantAllowOnce(model-inherit): %v", err)
+			}
+			if decAllow, err := EvaluateGuard(ctx, r, swarmPayload, gOpts); err != nil || decAllow.Decision != GuardDecisionAllow || !decAllow.AllowOnceConsumed {
+				t.Fatalf("2-worker swarm with model-inherit = (%+v, %v), want allow+consumed", decAllow, err)
+			}
+		})
+
+		// R8-2c: 2-worker swarm hitting BOTH blocked_new_globs AND architect_spec_missing -> still requires --action all.
+		t.Run("swarm_distinct_rules_still_require_all", func(t *testing.T) {
+			r, h, e, gOpts := setupR8(t)
+			swarmPayload := mustJSON(GuardInput{
+				Cwd:      r,
+				ToolName: "swarm",
+				ToolInput: map[string]any{
+					"action": "add",
+					"workers": []any{
+						map[string]any{
+							"model":  "sonnet-medium",
+							"prompt": "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored]. Create internal/blocked/new_a.go.",
+						},
+						map[string]any{
+							"model":  "sonnet-medium",
+							"prompt": "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored]. Create internal/blocked/new_b.go.",
+						},
+					},
+				},
+			})
+			dec, err := EvaluateGuard(ctx, r, swarmPayload, gOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "blocked_new_globs" {
+				t.Fatalf("baseline = (%+v, %v), want deny/blocked_new_globs", dec, err)
+			}
+			if !strings.Contains(dec.Reason, "multiple guards triggered (blocked_new_globs, architect_spec_missing)") {
+				t.Errorf("expected deduplicated distinct pair in reason, got: %q", dec.Reason)
+			}
+			if _, err := sweepreceipt.GrantAllowOnce(ctx, r, sweepreceipt.AllowOnceOptions{
+				Action: sweepreceipt.AllowActionArchitectSpec, Reason: "only as", HomeDir: h, Env: e, Now: nowFn,
+			}); err != nil {
+				t.Fatalf("GrantAllowOnce(architect-spec): %v", err)
+			}
+			if decAS, err := EvaluateGuard(ctx, r, swarmPayload, gOpts); err != nil || decAS.Decision != GuardDecisionDeny {
+				t.Fatalf("architect-spec alone = (%+v, %v), want deny", decAS, err)
+			}
+			if _, err := sweepreceipt.GrantAllowOnce(ctx, r, sweepreceipt.AllowOnceOptions{
+				Action: sweepreceipt.AllowActionProtectedFile, Reason: "only pf", HomeDir: h, Env: e, Now: nowFn,
+			}); err != nil {
+				t.Fatalf("GrantAllowOnce(protected-file): %v", err)
+			}
+			if decPF, err := EvaluateGuard(ctx, r, swarmPayload, gOpts); err != nil || decPF.Decision != GuardDecisionDeny {
+				t.Fatalf("protected-file alone = (%+v, %v), want deny", decPF, err)
+			}
+			if _, err := sweepreceipt.GrantAllowOnce(ctx, r, sweepreceipt.AllowOnceOptions{
+				Action: sweepreceipt.AllowActionAll, Reason: "both", HomeDir: h, Env: e, Now: nowFn,
+			}); err != nil {
+				t.Fatalf("GrantAllowOnce(all): %v", err)
+			}
+			if decAll, err := EvaluateGuard(ctx, r, swarmPayload, gOpts); err != nil || decAll.Decision != GuardDecisionAllow || !decAll.AllowOnceConsumed {
+				t.Fatalf("action=all = (%+v, %v), want allow+consumed", decAll, err)
+			}
+		})
+	})
 }
