@@ -7558,6 +7558,151 @@ code-review = "Gemini Helium (High)"
 			t.Fatalf("symlinked swarm_monitor/SKILL.md = (%+v, %v), want deny (invalid_specialist_skill or unbound_subagent_spawn)", decSymMon, err)
 		}
 	})
+
+	t.Run("R3_VER_1_light_profile_advisory_distinguishes_below_floor_from_meets_floor", func(t *testing.T) {
+		lightTOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "light"`, 1)
+
+		// Branches 1 & 2: light profile WITHOUT configured tier_map (literal tier + unconfigured tier_map effort).
+		noTMRepo, noTMHome, noTMEnv := initTestGitRepo(t, lightTOML)
+		writeTestFile(t, filepath.Join(noTMRepo, ".stewardkit", "specialists", "code-review", "SKILL.md"),
+			makeValidGuardSpecialistSkill("code-review", "", "flagship", "high"), 0o644)
+		crPrompt := "Read .stewardkit/specialists/code-review/SKILL.md and cite Loaded skill: stewardkit-tailored-code-review (.stewardkit/specialists/code-review/SKILL.md) [tailored]."
+		noTMOpts := GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatAntigravity, HomeDir: noTMHome, Env: noTMEnv}
+
+		for _, tc := range []struct {
+			name         string
+			model        string
+			wantSubstr   string
+			forbidSubstr string
+		}{
+			{
+				name:         "branch1_literal_tier_below_floor",
+				model:        "lightweight",
+				wantSubstr:   "is below minimum floor (standard/medium) and recommended flagship/high",
+				forbidSubstr: "meets minimum floor",
+			},
+			{
+				name:         "branch1_literal_tier_meets_floor_below_rec",
+				model:        "standard",
+				wantSubstr:   "meets minimum floor (standard/medium) but is below recommended flagship/high",
+				forbidSubstr: "below minimum floor",
+			},
+			{
+				name:         "branch2_unconfigured_tier_map_effort_below_floor",
+				model:        "Custom Unmapped (Low)",
+				wantSubstr:   "is below minimum floor (standard/medium) and recommended flagship/high",
+				forbidSubstr: "meets minimum floor",
+			},
+			{
+				name:         "branch2_unconfigured_tier_map_effort_meets_floor_below_rec",
+				model:        "Custom Unmapped (Medium)",
+				wantSubstr:   "meets minimum floor (standard/medium) but is below recommended flagship/high",
+				forbidSubstr: "below minimum floor",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dec, err := EvaluateGuard(ctx, noTMRepo, mustJSON(t, GuardInput{
+					Cwd:      noTMRepo,
+					ToolName: "invoke_subagent",
+					ToolInput: map[string]any{
+						"prompt": crPrompt,
+						"model":  tc.model,
+					},
+				}), noTMOpts)
+				if err != nil || dec.Decision != GuardDecisionAllow {
+					t.Fatalf("EvaluateGuard(%s) = (%+v, %v), want allow", tc.name, dec, err)
+				}
+				if !strings.Contains(dec.AdditionalContext, tc.wantSubstr) {
+					t.Errorf("%s AdditionalContext = %q, want %q", tc.name, dec.AdditionalContext, tc.wantSubstr)
+				}
+				if strings.Contains(dec.AdditionalContext, tc.forbidSubstr) {
+					t.Errorf("%s AdditionalContext = %q, must NOT contain %q", tc.name, dec.AdditionalContext, tc.forbidSubstr)
+				}
+			})
+		}
+
+		// Branches 3 & 4: light profile WITH configured tier_map (.domains-only maxTier=="" + mapped tier_map model).
+		tmRepo, tmHome, tmEnv := initTestGitRepo(t, lightTOML)
+		writeTestFile(t, filepath.Join(tmRepo, ".stewardkit", "specialists", "code-review", "SKILL.md"),
+			makeValidGuardSpecialistSkill("code-review", "", "flagship", "high"), 0o644)
+		writeTestFile(t, filepath.Join(tmRepo, ".stewardkit", "specialists", "triage", "SKILL.md"),
+			makeValidGuardSpecialistSkill("triage", "", "standard", "high"), 0o644)
+		writeTestFile(t, filepath.Join(tmRepo, ".stewardkit.local.toml"), `
+[stewardkit.specialists.tier_map.antigravity]
+lightweight = ["Gemini Helium (Low)"]
+standard = ["Gemini Helium (Medium)", "Gemini Helium (High)"]
+flagship = ["Gemini Neon (High)"]
+
+[stewardkit.specialists.tier_map.antigravity.domains]
+code-review = ["Domain-Only (Low)", "Domain-Only (Medium)"]
+`, 0o644)
+		triagePrompt := "Read .stewardkit/specialists/triage/SKILL.md and cite Loaded skill: stewardkit-tailored-triage (.stewardkit/specialists/triage/SKILL.md) [tailored]."
+		tmOpts := GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatAntigravity, HomeDir: tmHome, Env: tmEnv}
+
+		for _, tc := range []struct {
+			name         string
+			prompt       string
+			model        string
+			wantSubstr   string
+			forbidSubstr string
+		}{
+			{
+				name:         "branch3_domains_only_effort_below_floor",
+				prompt:       crPrompt,
+				model:        "Domain-Only (Low)",
+				wantSubstr:   "is below minimum floor (standard/medium) and recommended flagship/high",
+				forbidSubstr: "meets minimum floor",
+			},
+			{
+				name:         "branch3_domains_only_effort_meets_floor_below_rec",
+				prompt:       crPrompt,
+				model:        "Domain-Only (Medium)",
+				wantSubstr:   "meets minimum floor (standard/medium) but is below recommended flagship/high",
+				forbidSubstr: "below minimum floor",
+			},
+			{
+				name:         "branch4_mapped_tier_below_floor",
+				prompt:       crPrompt,
+				model:        "Gemini Helium (Low)",
+				wantSubstr:   "is below minimum floor (standard/medium) and recommended flagship/high",
+				forbidSubstr: "meets minimum floor",
+			},
+			{
+				name:         "branch4_mapped_effort_below_floor",
+				prompt:       triagePrompt,
+				model:        "Gemini Helium (Medium)",
+				wantSubstr:   "is below minimum floor (standard/high) and recommended standard/high",
+				forbidSubstr: "meets minimum floor",
+			},
+			{
+				name:         "branch4_mapped_meets_floor_below_rec",
+				prompt:       crPrompt,
+				model:        "Gemini Helium (High)",
+				wantSubstr:   "meets minimum floor (standard/medium) but is below recommended flagship/high",
+				forbidSubstr: "below minimum floor",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dec, err := EvaluateGuard(ctx, tmRepo, mustJSON(t, GuardInput{
+					Cwd:      tmRepo,
+					ToolName: "invoke_subagent",
+					ToolInput: map[string]any{
+						"prompt": tc.prompt,
+						"model":  tc.model,
+					},
+				}), tmOpts)
+				if err != nil || dec.Decision != GuardDecisionAllow {
+					t.Fatalf("EvaluateGuard(%s) = (%+v, %v), want allow", tc.name, dec, err)
+				}
+				if !strings.Contains(dec.AdditionalContext, tc.wantSubstr) {
+					t.Errorf("%s AdditionalContext = %q, want %q", tc.name, dec.AdditionalContext, tc.wantSubstr)
+				}
+				if strings.Contains(dec.AdditionalContext, tc.forbidSubstr) {
+					t.Errorf("%s AdditionalContext = %q, must NOT contain %q", tc.name, dec.AdditionalContext, tc.forbidSubstr)
+				}
+			})
+		}
+	})
 }
 
 func TestBatch2AConfigAntiTamperAndEveryCommitPRReceipt(t *testing.T) {

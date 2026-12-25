@@ -3691,6 +3691,241 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 				t.Fatalf("VerifyReceipt(light fallback without reason) = (%+v, %v), want OK", vres, err)
 			}
 		})
+
+		t.Run("R3_SEC_1_below_floor_and_upward_tier_spoof_fail_closed", func(t *testing.T) {
+			// 1. Below-floor .domains.security-audit & .domains.code-review (obsTier < minTier):
+			// concrete spoof (flagship/frontier) and mixed spoof (flagship + fallback effort)
+			// fail closed in StampPass, VerifyReceipt, and VerifyPreCommitFixVerify with the
+			// non-impossible remediation hint, while fallback/fallback + --fallback-reason succeeds.
+			bfRepo, bfHome, bfCfg := initTestRepo(t, "strict", "subagents")
+			bfCfg.Specialists.TierMap = map[string]config.HarnessTierMap{
+				"antigravity": {
+					Lightweight: []string{"Low-Domain-Model"},
+					Standard:    []string{"Std-Domain-Model"},
+					Flagship:    []string{"Gemini Neon (High)"},
+					Frontier:    []string{"Gemini Neon (XHigh)"},
+					Domains: map[string][]string{
+						PassSecurityAudit: {"Std-Domain-Model"},
+						PassCodeReview:    {"Low-Domain-Model"},
+						PassTriage:        {"Low-Domain-Model"},
+					},
+				},
+			}
+			bfOpts := config.ResolveOptions{HomeDir: bfHome}
+			writeTestFile(t, filepath.Join(bfRepo, "src", "secspoof.go"), "package src\nfunc SecSpoof() int { return 1 }\n")
+			runGit(t, bfRepo, "add", "src/secspoof.go")
+			runGit(t, bfRepo, "commit", "-m", "add secspoof")
+
+			_, bfHeadSHA, bfTreeHash, _, err := computeLiveGitHash(ctx, bfRepo, "main", "", bfCfg)
+			if err != nil {
+				t.Fatalf("computeLiveGitHash: %v", err)
+			}
+			if _, err := RecordPendingReceipt(bfRepo, "main", bfHeadSHA, bfTreeHash, false, []string{PassCodeReview, PassSecurityAudit, PassTriage}, bfCfg, bfOpts); err != nil {
+				t.Fatalf("RecordPendingReceipt: %v", err)
+			}
+			// Record below-floor .domains.security-audit (standard < flagship) and .domains.code-review (lightweight < standard).
+			if err := RecordObservedSpawn(bfRepo, config.ModeProject, ObservedSpawnEntry{
+				TreeHash:       bfTreeHash,
+				Domain:         PassSecurityAudit,
+				Model:          "Std-Domain-Model",
+				ResolvedTier:   config.ModelTierStandard,
+				ResolvedEffort: config.EffortHigh,
+			}, bfOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(below-floor .domains.security-audit): %v", err)
+			}
+			if err := RecordObservedSpawn(bfRepo, config.ModeProject, ObservedSpawnEntry{
+				TreeHash:       bfTreeHash,
+				Domain:         PassCodeReview,
+				Model:          "Low-Domain-Model",
+				ResolvedTier:   config.ModelTierLightweight,
+				ResolvedEffort: config.EffortLow,
+			}, bfOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(below-floor .domains.code-review): %v", err)
+			}
+
+			// Concrete spoof (flagship & frontier) on below-floor .domains.security-audit fails closed in StampPass.
+			for _, spoofTier := range []string{config.ModelTierFlagship, config.ModelTierFrontier} {
+				if _, err := StampPass(ctx, bfRepo, StampOptions{
+					BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-sp", LoadedSkill: "security-audit",
+					ModelTier: spoofTier, Effort: config.EffortHigh, SeverityTally: "0/0/0/0",
+					HomeDir: bfHome, Config: bfCfg,
+				}); err == nil ||
+					!strings.Contains(err.Error(), "contradicts observed spawn model") ||
+					!strings.Contains(err.Error(), "re-run pass at >= flagship/high or stamp --model-tier fallback --effort fallback --fallback-reason") {
+					t.Errorf("StampPass(security-audit concrete spoof %s over below-floor .domains) err = %v, want fail-closed with non-impossible hint", spoofTier, err)
+				}
+			}
+
+			// Mixed spoof (flagship tier + fallback effort) on below-floor .domains.code-review fails closed in StampPass.
+			if _, err := StampPass(ctx, bfRepo, StampOptions{
+				BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-sp", LoadedSkill: "code-review",
+				ModelTier: config.ModelTierFlagship, Effort: config.EffortFallback, FallbackReason: "quota",
+				HomeDir: bfHome, Config: bfCfg,
+			}); err == nil ||
+				!strings.Contains(err.Error(), "contradicts observed spawn model") ||
+				!strings.Contains(err.Error(), "re-run pass at >= standard/medium or stamp --model-tier fallback --effort fallback --fallback-reason") {
+				t.Errorf("StampPass(code-review mixed spoof over below-floor .domains) err = %v, want fail-closed with non-impossible hint", err)
+			}
+
+			// VerifyReceipt fails closed if a below-floor .domains spawn arrives after concrete stamps were already recorded.
+			if _, err := StampPass(ctx, bfRepo, StampOptions{
+				BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-sp", LoadedSkill: "security-audit",
+				ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, FallbackReason: "quota", SeverityTally: "0/0/0/0",
+				HomeDir: bfHome, Config: bfCfg,
+			}); err != nil {
+				t.Fatalf("StampPass(security-audit fallback+reason): %v", err)
+			}
+			if _, err := StampPass(ctx, bfRepo, StampOptions{
+				BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-sp", LoadedSkill: "code-review",
+				ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, FallbackReason: "quota",
+				HomeDir: bfHome, Config: bfCfg,
+			}); err != nil {
+				t.Fatalf("StampPass(code-review fallback+reason): %v", err)
+			}
+			if _, err := StampPass(ctx, bfRepo, StampOptions{
+				BaseRef: "main", Pass: PassTriage, AgentID: "tri-sp", LoadedSkill: "triage",
+				ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh,
+				HomeDir: bfHome, Config: bfCfg,
+			}); err != nil {
+				t.Fatalf("StampPass(triage concrete before spawn): %v", err)
+			}
+			// Sanity: fallback/fallback + --fallback-reason passes VerifyReceipt cleanly.
+			if vres, err := VerifyReceipt(ctx, bfRepo, VerifyOptions{BaseRef: "main", HomeDir: bfHome, Config: bfCfg}); err != nil || !vres.OK {
+				t.Fatalf("VerifyReceipt(fallback+reason on below-floor .domains) = (%+v, %v), want OK", vres, err)
+			}
+			// Now record a below-floor .domains.triage spawn contradicting the concrete flagship triage stamp -> VerifyReceipt fails closed.
+			if err := RecordObservedSpawn(bfRepo, config.ModeProject, ObservedSpawnEntry{
+				TreeHash:       bfTreeHash,
+				Domain:         PassTriage,
+				Model:          "Low-Domain-Model",
+				ResolvedTier:   config.ModelTierLightweight,
+				ResolvedEffort: config.EffortHigh,
+			}, bfOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(below-floor .domains.triage): %v", err)
+			}
+			if vres, err := VerifyReceipt(ctx, bfRepo, VerifyOptions{BaseRef: "main", HomeDir: bfHome, Config: bfCfg}); err != nil || vres.OK || !slices.Contains(vres.FailedPasses, PassTriage) {
+				t.Fatalf("VerifyReceipt(concrete triage vs below-floor .domains.triage) = (%+v, %v), want OK=false with triage in FailedPasses", vres, err)
+			}
+
+			// VerifyPreCommitFixVerify also fails closed on below-floor .domains.triage concrete spoof,
+			// and succeeds with fallback/fallback + --fallback-reason.
+			writeTestFile(t, filepath.Join(bfRepo, "src", "secspoof.go"), "package src\nfunc SecSpoof() int { return 2 }\n")
+			runGit(t, bfRepo, "add", "src/secspoof.go")
+			oneSib := 1
+			if _, err := StampPass(ctx, bfRepo, StampOptions{
+				BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-sp", LoadedSkill: "triage",
+				ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, SiblingsChecked: &oneSib,
+				HomeDir: bfHome, Config: bfCfg,
+			}); err != nil {
+				t.Fatalf("StampPass(fix-verify before below-floor spawn): %v", err)
+			}
+			if err := RecordObservedSpawn(bfRepo, config.ModeProject, ObservedSpawnEntry{
+				TreeHash:       "",
+				Domain:         PassTriage,
+				Model:          "Low-Domain-Model",
+				ResolvedTier:   config.ModelTierLightweight,
+				ResolvedEffort: config.EffortHigh,
+			}, bfOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(below-floor .domains fix-verify): %v", err)
+			}
+			if ok, detail, err := VerifyPreCommitFixVerify(ctx, bfRepo, VerifyOptions{BaseRef: "main", HomeDir: bfHome, Config: bfCfg}); err != nil || ok ||
+				!strings.Contains(detail, "re-run pass at >= standard/high or stamp --model-tier fallback --effort fallback --fallback-reason") {
+				t.Errorf("VerifyPreCommitFixVerify(concrete spoof vs below-floor .domains) = (%v, %q, %v), want false + non-impossible hint", ok, detail, err)
+			}
+			if _, err := StampPass(ctx, bfRepo, StampOptions{
+				BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-sp", LoadedSkill: "triage",
+				ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, FallbackReason: "quota", SiblingsChecked: &oneSib,
+				HomeDir: bfHome, Config: bfCfg,
+			}); err != nil {
+				t.Fatalf("StampPass(fix-verify fallback+reason): %v", err)
+			}
+			if ok, detail, err := VerifyPreCommitFixVerify(ctx, bfRepo, VerifyOptions{BaseRef: "main", HomeDir: bfHome, Config: bfCfg}); err != nil || !ok {
+				t.Fatalf("VerifyPreCommitFixVerify(fallback+reason on below-floor .domains) = (%v, %q, %v), want true", ok, detail, err)
+			}
+
+			// 2. At-floor .domains.code-review (obsTier = standard) upward concrete spoof (--model-tier frontier)
+			// fails closed with "re-stamp with --model-tier standard".
+			upRepo, upHome, upCfg := initTestRepo(t, "strict", "subagents")
+			upCfg.Specialists.TierMap = map[string]config.HarnessTierMap{
+				"antigravity": {
+					Standard: []string{"Std-CR-Model"},
+					Frontier: []string{"Gemini Neon (XHigh)"},
+					Domains: map[string][]string{
+						PassCodeReview: {"Std-CR-Model"},
+					},
+				},
+			}
+			upOpts := config.ResolveOptions{HomeDir: upHome}
+			writeTestFile(t, filepath.Join(upRepo, "src", "upward.go"), "package src\nfunc Upward() int { return 1 }\n")
+			runGit(t, upRepo, "add", "src/upward.go")
+			runGit(t, upRepo, "commit", "-m", "add upward")
+			_, upHeadSHA, upTreeHash, _, err := computeLiveGitHash(ctx, upRepo, "main", "", upCfg)
+			if err != nil {
+				t.Fatalf("computeLiveGitHash(upward): %v", err)
+			}
+			if _, err := RecordPendingReceipt(upRepo, "main", upHeadSHA, upTreeHash, false, []string{PassCodeReview}, upCfg, upOpts); err != nil {
+				t.Fatalf("RecordPendingReceipt(upward): %v", err)
+			}
+			if err := RecordObservedSpawn(upRepo, config.ModeProject, ObservedSpawnEntry{
+				TreeHash:       upTreeHash,
+				Domain:         PassCodeReview,
+				Model:          "Std-CR-Model",
+				ResolvedTier:   config.ModelTierStandard,
+				ResolvedEffort: config.EffortHigh,
+			}, upOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(at-floor .domains.code-review): %v", err)
+			}
+			if _, err := StampPass(ctx, upRepo, StampOptions{
+				BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-up", LoadedSkill: "code-review",
+				ModelTier: config.ModelTierFrontier, Effort: config.EffortHigh,
+				HomeDir: upHome, Config: upCfg,
+			}); err == nil ||
+				!strings.Contains(err.Error(), "contradicts observed spawn model") ||
+				!strings.Contains(err.Error(), "re-stamp with --model-tier standard") {
+				t.Errorf("StampPass(at-floor .domains.code-review upward spoof frontier) err = %v, want contradiction with re-stamp with --model-tier standard", err)
+			}
+
+			// 3. Multi-harness shared model (antigravity.lightweight, claude.flagship, obsTier = lightweight)
+			// concrete spoof (flagship) fails closed.
+			mhRepo, mhHome, mhCfg := initTestRepo(t, "strict", "subagents")
+			mhCfg.Specialists.TierMap = map[string]config.HarnessTierMap{
+				"antigravity": {
+					Lightweight: []string{"Shared-Cross-Harness"},
+				},
+				"claude": {
+					Flagship: []string{"Shared-Cross-Harness"},
+				},
+			}
+			mhOpts := config.ResolveOptions{HomeDir: mhHome}
+			writeTestFile(t, filepath.Join(mhRepo, "src", "mh.go"), "package src\nfunc MH() int { return 1 }\n")
+			runGit(t, mhRepo, "add", "src/mh.go")
+			runGit(t, mhRepo, "commit", "-m", "add mh")
+			_, mhHeadSHA, mhTreeHash, _, err := computeLiveGitHash(ctx, mhRepo, "main", "", mhCfg)
+			if err != nil {
+				t.Fatalf("computeLiveGitHash(multi-harness): %v", err)
+			}
+			if _, err := RecordPendingReceipt(mhRepo, "main", mhHeadSHA, mhTreeHash, false, []string{PassCodeReview}, mhCfg, mhOpts); err != nil {
+				t.Fatalf("RecordPendingReceipt(multi-harness): %v", err)
+			}
+			if err := RecordObservedSpawn(mhRepo, config.ModeProject, ObservedSpawnEntry{
+				TreeHash:       mhTreeHash,
+				Domain:         PassCodeReview,
+				Model:          "Shared-Cross-Harness",
+				ResolvedTier:   config.ModelTierLightweight,
+				ResolvedEffort: config.EffortHigh,
+			}, mhOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(multi-harness shared): %v", err)
+			}
+			if _, err := StampPass(ctx, mhRepo, StampOptions{
+				BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-mh", LoadedSkill: "code-review",
+				ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh,
+				HomeDir: mhHome, Config: mhCfg,
+			}); err == nil ||
+				!strings.Contains(err.Error(), "contradicts observed spawn model") ||
+				!strings.Contains(err.Error(), "re-run pass at >= standard/medium or stamp --model-tier fallback --effort fallback --fallback-reason") {
+				t.Errorf("StampPass(multi-harness shared model flagship spoof) err = %v, want fail-closed contradiction", err)
+			}
+		})
 	})
 
 	t.Run("C2_coordinator_ack_pending_lifecycle", func(t *testing.T) {

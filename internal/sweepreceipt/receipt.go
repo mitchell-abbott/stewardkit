@@ -1437,19 +1437,25 @@ func findMatchingObservedSpawn(pass, treeHash string, recCreatedAt time.Time, en
 	return ObservedSpawnEntry{}, false
 }
 
-func observedModelMatchesConfiguredTier(model, tier, pass string, cfg *config.Config) bool {
+func observedModelMatchesConfiguredTier(model, obsTier, stampTier, pass string, cfg *config.Config) bool {
 	if cfg == nil || len(cfg.Specialists.TierMap) == 0 {
 		return false
 	}
 	want := strings.TrimSpace(model)
-	if want == "" || !config.IsValidModelTier(tier) {
+	if want == "" || !config.IsValidModelTier(obsTier) || !config.IsValidModelTier(stampTier) {
 		return false
 	}
 	floorDomain := passFloorDomain(pass)
 	minTier, _ := skills.DomainMinFloor(floorDomain)
-	tierMeetsFloor := config.ModelTierMeetsFloor(tier, minTier)
+	// Never allow a below-floor observed spawn or an upward concrete tier spoof
+	// (stampTier > obsTier) to bypass cross-verification via shared tier_map or
+	// .domains.<pass> entries.
+	if !config.ModelTierMeetsFloor(obsTier, minTier) || config.ModelTierRank(stampTier) > config.ModelTierRank(obsTier) {
+		return false
+	}
+	tierMeetsFloor := config.ModelTierMeetsFloor(stampTier, minTier)
 	for _, hm := range cfg.Specialists.TierMap {
-		for _, candidate := range hm.TierModels(tier) {
+		for _, candidate := range hm.TierModels(stampTier) {
 			if strings.EqualFold(strings.TrimSpace(candidate), want) {
 				return true
 			}
@@ -1491,17 +1497,18 @@ func evaluateObservedSpawnMatch(pass string, st PassStamp, treeHash string, recC
 	stampEffort := strings.ToLower(strings.TrimSpace(st.Effort))
 
 	minTier, minEffort := skills.DomainMinFloor(passFloorDomain(pass))
+	belowFloorHint := fmt.Sprintf(
+		`re-run pass at >= %s/%s or stamp --model-tier fallback --effort fallback --fallback-reason "<reason>"`,
+		minTier,
+		minEffort,
+	)
 
 	var issues []string
 	if obsTier != "" && config.IsValidModelTier(obsTier) && config.IsValidModelTier(stampTier) && stampTier != obsTier &&
-		!observedModelMatchesConfiguredTier(obs.Model, stampTier, pass, cfg) {
+		!observedModelMatchesConfiguredTier(obs.Model, obsTier, stampTier, pass, cfg) {
 		tierHint := fmt.Sprintf("re-stamp with --model-tier %s", obsTier)
 		if !config.ModelTierMeetsFloor(obsTier, minTier) {
-			tierHint = fmt.Sprintf(
-				`re-run pass at >= %s/%s or stamp --model-tier fallback --effort fallback --fallback-reason "<reason>"`,
-				minTier,
-				minEffort,
-			)
+			tierHint = belowFloorHint
 		}
 		issues = append(issues, fmt.Sprintf(
 			"pass %s stamped --model-tier %q contradicts observed spawn model %q (resolved tier %q); %s",
@@ -1515,11 +1522,7 @@ func evaluateObservedSpawnMatch(pass string, st PassStamp, treeHash string, recC
 	if obsEffort != "" && config.IsValidEffortLevel(obsEffort) && config.IsValidEffortLevel(stampEffort) && stampEffort != obsEffort {
 		effortHint := fmt.Sprintf("re-stamp with --effort %s", obsEffort)
 		if !config.EffortMeetsFloor(obsEffort, minEffort) {
-			effortHint = fmt.Sprintf(
-				`re-run pass at >= %s/%s or stamp --model-tier fallback --effort fallback --fallback-reason "<reason>"`,
-				minTier,
-				minEffort,
-			)
+			effortHint = belowFloorHint
 		}
 		issues = append(issues, fmt.Sprintf(
 			"pass %s stamped --effort %q contradicts observed spawn model %q (resolved effort %q); %s",

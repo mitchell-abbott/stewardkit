@@ -1772,7 +1772,17 @@ func evaluateSingleWorkerModels(
 					),
 				}, "", &tel
 			}
-			if !config.ModelTierMeetsFloor(lowerModel, recTier) {
+			if !config.ModelTierMeetsFloor(lowerModel, minTier) {
+				addAdvisory(fmt.Sprintf(
+					"Model routing advisory (%s): literal tier %q is below minimum floor (%s/%s) and recommended %s/%s.",
+					safeDom,
+					prescreens.RedactSecretsInText(reqModel),
+					minTier,
+					minEffort,
+					recTier,
+					recEffort,
+				))
+			} else if !config.ModelTierMeetsFloor(lowerModel, recTier) {
 				addAdvisory(fmt.Sprintf(
 					"Model routing advisory (%s): literal tier %q meets minimum floor (%s/%s) but is below recommended %s/%s.",
 					safeDom,
@@ -1812,17 +1822,30 @@ func evaluateSingleWorkerModels(
 					),
 				}, "", &tel
 			}
-			if modelEffort != "" && !config.EffortMeetsFloor(modelEffort, recEffort) {
-				addAdvisory(fmt.Sprintf(
-					"Model routing advisory (%s): model %q effort %q meets minimum floor (%s/%s) but is below recommended %s/%s.",
-					safeDom,
-					prescreens.RedactSecretsInText(reqModel),
-					prescreens.RedactSecretsInText(modelEffort),
-					minTier,
-					minEffort,
-					recTier,
-					recEffort,
-				))
+			if modelEffort != "" {
+				if !config.EffortMeetsFloor(modelEffort, minEffort) {
+					addAdvisory(fmt.Sprintf(
+						"Model routing advisory (%s): model %q effort %q is below minimum floor (%s/%s) and recommended %s/%s.",
+						safeDom,
+						prescreens.RedactSecretsInText(reqModel),
+						prescreens.RedactSecretsInText(modelEffort),
+						minTier,
+						minEffort,
+						recTier,
+						recEffort,
+					))
+				} else if !config.EffortMeetsFloor(modelEffort, recEffort) {
+					addAdvisory(fmt.Sprintf(
+						"Model routing advisory (%s): model %q effort %q meets minimum floor (%s/%s) but is below recommended %s/%s.",
+						safeDom,
+						prescreens.RedactSecretsInText(reqModel),
+						prescreens.RedactSecretsInText(modelEffort),
+						minTier,
+						minEffort,
+						recTier,
+						recEffort,
+					))
+				}
 			}
 			continue
 		}
@@ -1899,26 +1922,66 @@ func evaluateSingleWorkerModels(
 					minTier,
 					minEffort,
 				))
+			} else if modelEffort != "" {
+				if !config.EffortMeetsFloor(modelEffort, minEffort) {
+					addAdvisory(fmt.Sprintf(
+						"Model routing advisory (%s): model %q effort %q is below minimum floor (%s/%s) and recommended %s/%s.",
+						safeDom,
+						prescreens.RedactSecretsInText(reqModel),
+						prescreens.RedactSecretsInText(modelEffort),
+						minTier,
+						minEffort,
+						recTier,
+						recEffort,
+					))
+				} else if !config.EffortMeetsFloor(modelEffort, recEffort) {
+					addAdvisory(fmt.Sprintf(
+						"Model routing advisory (%s): model %q effort %q meets minimum floor (%s/%s) but is below recommended %s/%s.",
+						safeDom,
+						prescreens.RedactSecretsInText(reqModel),
+						prescreens.RedactSecretsInText(modelEffort),
+						minTier,
+						minEffort,
+						recTier,
+						recEffort,
+					))
+				}
 			}
 		} else {
+			belowFloorTier := !config.ModelTierMeetsFloor(maxTier, minTier)
+			belowFloorEffort := modelEffort != "" && !config.EffortMeetsFloor(modelEffort, minEffort)
 			belowRecTier := !config.ModelTierMeetsFloor(maxTier, recTier)
 			belowRecEffort := modelEffort != "" && !config.EffortMeetsFloor(modelEffort, recEffort)
-			if belowRecTier || belowRecEffort {
+			if belowFloorTier || belowFloorEffort || belowRecTier || belowRecEffort {
 				effDesc := modelEffort
 				if effDesc == "" {
 					effDesc = "unspecified"
 				}
-				addAdvisory(fmt.Sprintf(
-					"Model routing advisory (%s): model %q (%s/%s) meets minimum floor (%s/%s) but is below recommended %s/%s.",
-					safeDom,
-					prescreens.RedactSecretsInText(reqModel),
-					maxTier,
-					effDesc,
-					minTier,
-					minEffort,
-					recTier,
-					recEffort,
-				))
+				if belowFloorTier || belowFloorEffort {
+					addAdvisory(fmt.Sprintf(
+						"Model routing advisory (%s): model %q (%s/%s) is below minimum floor (%s/%s) and recommended %s/%s.",
+						safeDom,
+						prescreens.RedactSecretsInText(reqModel),
+						maxTier,
+						effDesc,
+						minTier,
+						minEffort,
+						recTier,
+						recEffort,
+					))
+				} else {
+					addAdvisory(fmt.Sprintf(
+						"Model routing advisory (%s): model %q (%s/%s) meets minimum floor (%s/%s) but is below recommended %s/%s.",
+						safeDom,
+						prescreens.RedactSecretsInText(reqModel),
+						maxTier,
+						effDesc,
+						minTier,
+						minEffort,
+						recTier,
+						recEffort,
+					))
+				}
 			}
 		}
 	}
