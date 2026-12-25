@@ -629,6 +629,46 @@ func TestValidationErrors(t *testing.T) {
 		if !strings.Contains(noTarget, wantPlaceholder) {
 			t.Errorf("RenderTailorBrief(no target) missing placeholder command %q", wantPlaceholder)
 		}
+
+		// T2: filter SKILL.md entries (including Windows-separator paths) from ChangedFiles;
+		// omit Section 3 and keep sequential headings when TaskDesc == "" and only SKILL.md changed.
+		mixedBrief, err := RenderTailorBrief(TailorBriefOptions{
+			Domain:  "backend",
+			Context: pkt,
+			Storage: TailoredStorageCache,
+			ChangedFiles: []string{
+				"internal/app/run.go",
+				".stewardkit/specialists/backend/SKILL.md",
+				`skills\steward-orchestrate\skill.md`,
+			},
+		})
+		if err != nil {
+			t.Fatalf("RenderTailorBrief(mixed ChangedFiles): %v", err)
+		}
+		if !strings.Contains(mixedBrief, "internal/app/run.go") {
+			t.Errorf("mixed brief dropped non-SKILL.md file:\n%s", mixedBrief)
+		}
+		if strings.Contains(mixedBrief, ".stewardkit/specialists/backend/SKILL.md") || strings.Contains(mixedBrief, `skills\steward-orchestrate\skill.md`) {
+			t.Errorf("mixed brief leaked SKILL.md entry into ChangedFiles:\n%s", mixedBrief)
+		}
+		onlySkillBrief, err := RenderTailorBrief(TailorBriefOptions{
+			Domain:  "backend",
+			Context: pkt,
+			Storage: TailoredStorageCache,
+			ChangedFiles: []string{
+				".stewardkit/specialists/backend/SKILL.md",
+				`C:\repo\skills\steward-sweep\SKILL.MD`,
+			},
+		})
+		if err != nil {
+			t.Fatalf("RenderTailorBrief(only SKILL.md ChangedFiles): %v", err)
+		}
+		if strings.Contains(onlySkillBrief, "Active Task & Branch Focus Overlay") {
+			t.Errorf("expected Active Task & Branch Focus Overlay omitted when only SKILL.md changed:\n%s", onlySkillBrief)
+		}
+		if !strings.Contains(onlySkillBrief, "## 3. Embedded Domain Blueprint Rubric") {
+			t.Errorf("expected sequential heading '## 3. Embedded Domain Blueprint Rubric' when overlay omitted:\n%s", onlySkillBrief)
+		}
 	})
 }
 

@@ -210,26 +210,25 @@ func modelMaxTierForEntry(model, harness string, tierMap map[string]config.Harne
 	if want == "" || len(tierMap) == 0 {
 		return false, ""
 	}
+	var (
+		inTier            bool
+		tierMaxTier       string
+		inArchitectDomain bool
+	)
 	checkHarnessMap := func(hm config.HarnessTierMap) {
 		for _, tier := range config.ValidModelTiers {
 			for _, candidate := range hm.TierModels(tier) {
 				if strings.EqualFold(strings.TrimSpace(candidate), want) {
-					mapped = true
-					if maxTier == "" || config.ModelTierRank(tier) > config.ModelTierRank(maxTier) {
-						maxTier = tier
+					inTier = true
+					if tierMaxTier == "" || config.ModelTierRank(tier) > config.ModelTierRank(tierMaxTier) {
+						tierMaxTier = tier
 					}
 				}
 			}
 		}
-		if !mapped {
-			archMinTier, _ := skills.DomainMinFloor("architect")
-			for _, candidate := range hm.Domains["architect"] {
-				if strings.EqualFold(strings.TrimSpace(candidate), want) {
-					mapped = true
-					if maxTier == "" || config.ModelTierRank(archMinTier) > config.ModelTierRank(maxTier) {
-						maxTier = archMinTier
-					}
-				}
+		for _, candidate := range hm.Domains["architect"] {
+			if strings.EqualFold(strings.TrimSpace(candidate), want) {
+				inArchitectDomain = true
 			}
 		}
 	}
@@ -240,15 +239,22 @@ func modelMaxTierForEntry(model, harness string, tierMap map[string]config.Harne
 			return false, ""
 		}
 		checkHarnessMap(hm)
-		return mapped, maxTier
-	}
-	for _, hm := range tierMap {
-		if hm.IsEmpty() {
-			continue
+	} else {
+		for _, hm := range tierMap {
+			if hm.IsEmpty() {
+				continue
+			}
+			checkHarnessMap(hm)
 		}
-		checkHarnessMap(hm)
 	}
-	return mapped, maxTier
+	if inTier {
+		return true, tierMaxTier
+	}
+	if inArchitectDomain {
+		archMinTier, _ := skills.DomainMinFloor("architect")
+		return true, archMinTier
+	}
+	return false, ""
 }
 
 func verifyArchitectSpawnProvenance(

@@ -998,10 +998,11 @@ func RenderTailorBrief(opts TailorBriefOptions) (string, error) {
 	b.WriteString(opts.Context.RenderCompactRepoContext())
 	b.WriteString("\n")
 
-	if strings.TrimSpace(opts.TaskDesc) != "" || len(opts.ChangedFiles) > 0 {
+	filteredChanged := filterNonSkillMDChangedFiles(opts.ChangedFiles)
+	if strings.TrimSpace(opts.TaskDesc) != "" || len(filteredChanged) > 0 {
 		fmt.Fprintf(&b, "## %d. Active Task & Branch Focus Overlay\n\n", sec)
 		sec++
-		b.WriteString(opts.Context.RenderPerTaskOverlay(slug, opts.TaskDesc, opts.ChangedFiles))
+		b.WriteString(opts.Context.RenderPerTaskOverlay(slug, opts.TaskDesc, filteredChanged))
 		b.WriteString("\n")
 	}
 
@@ -1076,6 +1077,30 @@ func buildTailoredSkillDescription(bp DomainBlueprint, pkt *RepoContextPacket) s
 		desc = fmt.Sprintf("Repo-tailored %s (%s profile)", bp.Title, pkt.Policy.Profile)
 	}
 	return SingleLineTruncate(sanitizeFact(desc), 160)
+}
+
+func filterNonSkillMDChangedFiles(files []string) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(files))
+	for _, f := range files {
+		trimmed := strings.TrimSpace(f)
+		if trimmed == "" {
+			continue
+		}
+		clean := strings.TrimRight(trimmed, "/\\")
+		if clean == "" {
+			continue
+		}
+		idx := strings.LastIndexAny(clean, "/\\")
+		base := clean[idx+1:]
+		if strings.EqualFold(base, "SKILL.md") {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 func writeBulletSection(b *strings.Builder, heading string, items []string) {

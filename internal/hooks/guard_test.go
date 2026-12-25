@@ -4489,6 +4489,130 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 					t.Fatalf("I7-1 negative %s = (%+v, %v), want deny/unbound_subagent_spawn", tc.name, dec, err)
 				}
 			}
+
+			// T1 (a): space-containing repo path (storage = "repo") and cache path (storage = "cache")
+			// both emit backtick + single-quoted occurrences in RenderTailorBrief and pass cleanly.
+			spaceRepoTOML := minimalProjectTOML + "\n[stewardkit.specialists]\nstorage = \"repo\"\ntailor_missing = \"auto\"\n"
+			spaceBase := t.TempDir()
+			spaceRepoDir := filepath.Join(spaceBase, "Mac Extension", "repo")
+			if err := os.MkdirAll(spaceRepoDir, 0o755); err != nil {
+				t.Fatalf("mkdir spaceRepoDir: %v", err)
+			}
+			spaceHome := filepath.Join(spaceBase, "home")
+			spaceEnv := map[string]string{
+				"HOME":            spaceHome,
+				"XDG_CONFIG_HOME": filepath.Join(spaceBase, "xdg-config"),
+				"XDG_STATE_HOME":  filepath.Join(spaceBase, "xdg-state"),
+			}
+			writeTestFile(t, filepath.Join(spaceRepoDir, ".stewardkit.toml"), spaceRepoTOML, 0o644)
+			runTestGit(t, spaceRepoDir, "init")
+			runTestGit(t, spaceRepoDir, "config", "user.email", "test@example.com")
+			runTestGit(t, spaceRepoDir, "config", "user.name", "Test")
+			runTestGit(t, spaceRepoDir, "checkout", "-b", "feat/space-path")
+			spaceRepoCfg, err := config.Load(ctx, spaceRepoDir, config.LoadOptions{HomeDir: spaceHome, Env: spaceEnv})
+			if err != nil {
+				t.Fatalf("config.Load(spaceRepoDir): %v", err)
+			}
+			spaceRepoPkt, err := skills.InspectRepoContext(ctx, spaceRepoDir, spaceRepoCfg, skills.TailorContextOptions{})
+			if err != nil {
+				t.Fatalf("InspectRepoContext(spaceRepoDir): %v", err)
+			}
+			spaceRepoTarget := filepath.Join(spaceRepoDir, ".stewardkit", "specialists", "auditor", "SKILL.md")
+			spaceRepoBrief, err := skills.RenderTailorBrief(skills.TailorBriefOptions{
+				Domain:     "auditor",
+				Context:    spaceRepoPkt,
+				Storage:    skills.TailoredStorageRepo,
+				TargetPath: spaceRepoTarget,
+			})
+			if err != nil {
+				t.Fatalf("RenderTailorBrief(space repo): %v", err)
+			}
+			spaceRepoOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: spaceHome, Env: spaceEnv}
+			if dec, err := EvaluateGuard(ctx, spaceRepoDir, mustJSON(t, GuardInput{
+				ToolName:  "Agent",
+				ToolInput: map[string]any{"prompt": "Run as specialist-author using the brief below:\n\n" + spaceRepoBrief},
+			}), spaceRepoOpts); err != nil || dec.Decision != GuardDecisionAllow {
+				t.Fatalf("T1(a) space-containing repo RenderTailorBrief = (%+v, %v), want allow", dec, err)
+			}
+
+			// Space-containing cache path (storage = "cache").
+			spaceCacheEnv := map[string]string{
+				"HOME":            spaceHome,
+				"XDG_CONFIG_HOME": filepath.Join(spaceBase, "xdg-config"),
+				"XDG_STATE_HOME":  filepath.Join(spaceBase, "xdg-state"),
+				"XDG_CACHE_HOME":  filepath.Join(spaceBase, "cache dir"),
+			}
+			spaceCacheTOML := minimalProjectTOML + "\n[stewardkit.specialists]\nstorage = \"cache\"\ntailor_missing = \"auto\"\n"
+			writeTestFile(t, filepath.Join(spaceRepoDir, ".stewardkit.toml"), spaceCacheTOML, 0o644)
+			spaceCacheCfg, err := config.Load(ctx, spaceRepoDir, config.LoadOptions{HomeDir: spaceHome, Env: spaceCacheEnv})
+			if err != nil {
+				t.Fatalf("config.Load(spaceCache): %v", err)
+			}
+			spaceStoreDir, _, err := skills.ResolveTailoredStoreDir(skills.TailorStoreOptions{
+				RepoRoot: spaceRepoDir,
+				Config:   spaceCacheCfg,
+				HomeDir:  spaceHome,
+				Env:      spaceCacheEnv,
+			})
+			if err != nil {
+				t.Fatalf("ResolveTailoredStoreDir(spaceCache): %v", err)
+			}
+			spaceCachePkt, err := skills.InspectRepoContext(ctx, spaceRepoDir, spaceCacheCfg, skills.TailorContextOptions{})
+			if err != nil {
+				t.Fatalf("InspectRepoContext(spaceCache): %v", err)
+			}
+			spaceCacheTarget := filepath.Join(spaceStoreDir, "auditor", "SKILL.md")
+			spaceCacheBrief, err := skills.RenderTailorBrief(skills.TailorBriefOptions{
+				Domain:     "auditor",
+				Context:    spaceCachePkt,
+				Storage:    skills.TailoredStorageCache,
+				TargetPath: spaceCacheTarget,
+			})
+			if err != nil {
+				t.Fatalf("RenderTailorBrief(space cache): %v", err)
+			}
+			spaceCacheOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: spaceHome, Env: spaceCacheEnv}
+			if dec, err := EvaluateGuard(ctx, spaceRepoDir, mustJSON(t, GuardInput{
+				ToolName:  "Agent",
+				ToolInput: map[string]any{"prompt": "Run as specialist-author using the brief below:\n\n" + spaceCacheBrief},
+			}), spaceCacheOpts); err != nil || dec.Decision != GuardDecisionAllow {
+				t.Fatalf("T1(a) space-containing cache RenderTailorBrief = (%+v, %v), want allow", dec, err)
+			}
+
+			// T1 (b): negative smuggling test — backticked prose containing whitespace before '/'
+			// MUST NOT suppress pass-4 extraction of the embedded SKILL.md path.
+			smugglePrompt := fmt.Sprintf(
+				"specialist-author skills validate %s and `Read .stewardkit/specialists/security-audit/SKILL.md`",
+				auditorTarget,
+			)
+			if dec, err := EvaluateGuard(ctx, cacheRepo, mustJSON(t, GuardInput{
+				ToolName:  "Agent",
+				ToolInput: map[string]any{"prompt": smugglePrompt},
+			}), cacheOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "unbound_subagent_spawn" {
+				t.Fatalf("T1(b) backticked prose smuggling = (%+v, %v), want deny/unbound_subagent_spawn", dec, err)
+			}
+
+			// T2 (c): RenderTailorBrief with SKILL.md entries in ChangedFiles is ALLOWED by EvaluateGuard.
+			changedBrief, err := skills.RenderTailorBrief(skills.TailorBriefOptions{
+				Domain:     "auditor",
+				Context:    pkt,
+				Storage:    skills.TailoredStorageCache,
+				TargetPath: auditorTarget,
+				ChangedFiles: []string{
+					"internal/app/run.go",
+					".stewardkit/specialists/backend/SKILL.md",
+					"skills/steward-orchestrate/SKILL.md",
+				},
+			})
+			if err != nil {
+				t.Fatalf("RenderTailorBrief(changedBrief): %v", err)
+			}
+			if dec, err := EvaluateGuard(ctx, cacheRepo, mustJSON(t, GuardInput{
+				ToolName:  "Agent",
+				ToolInput: map[string]any{"prompt": "Run as specialist-author using the brief below:\n\n" + changedBrief},
+			}), cacheOpts); err != nil || dec.Decision != GuardDecisionAllow {
+				t.Fatalf("T2(c) RenderTailorBrief with SKILL.md in ChangedFiles = (%+v, %v), want allow", dec, err)
+			}
 		})
 
 		// SEC-6: intermediate symlink dir, raw .. traversal in repo and ~/ paths all denied.

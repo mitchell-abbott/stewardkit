@@ -1722,4 +1722,144 @@ func TestArchitectSpecRound2Regressions(t *testing.T) {
 			t.Fatalf("hookless v2 with --agent-id and --reason should pass with warning, got res=%+v err=%v", hlV2, err)
 		}
 	})
+
+	t.Run("T3_modelMaxTierForEntry_deterministic_tier_precedence", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.Mode = config.ModeProject
+		md := validArchitectSpecMarkdown("", "")
+		t0 := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+
+		// (a) Single-harness model in BOTH Standard and Domains["architect"] -> rejected (standard < flagship).
+		singleBoth := *cfg
+		singleBoth.Specialists.TierMap = map[string]config.HarnessTierMap{
+			"antigravity": {
+				Standard: []string{"DualModel"},
+				Domains:  map[string][]string{"architect": {"DualModel"}},
+			},
+		}
+		repoA, _, optsA := makeSpecTestRepo(t)
+		if err := RecordObservedSpawn(repoA, cfg.Mode, ObservedSpawnEntry{
+			Timestamp:      t0.Format(time.RFC3339Nano),
+			Domain:         "architect",
+			LoadedSkill:    "architect",
+			Model:          "DualModel",
+			ResolvedEffort: config.EffortHigh,
+			Harness:        "antigravity",
+		}, optsA); err != nil {
+			t.Fatalf("seed singleBoth spawn: %v", err)
+		}
+		if _, err := SaveBranchSpec(ctx, repoA, &singleBoth, "feat/t3-a", md, SaveSpecOptions{
+			ModelTier:   config.ModelTierFlagship,
+			Effort:      config.EffortHigh,
+			DryRun:      true,
+			ResolveOpts: optsA,
+			Now:         func() time.Time { return t0.Add(time.Second) },
+		}); err == nil {
+			t.Fatalf("case (a): expected DualModel in Standard + Domains[architect] to be rejected")
+		}
+
+		// (b) Single-harness model ONLY in Domains["architect"] -> accepted.
+		singleDomainOnly := *cfg
+		singleDomainOnly.Specialists.TierMap = map[string]config.HarnessTierMap{
+			"antigravity": {
+				Domains: map[string][]string{"architect": {"DomainOnlyArch"}},
+			},
+		}
+		repoB, _, optsB := makeSpecTestRepo(t)
+		if err := RecordObservedSpawn(repoB, cfg.Mode, ObservedSpawnEntry{
+			Timestamp:      t0.Format(time.RFC3339Nano),
+			Domain:         "architect",
+			LoadedSkill:    "architect",
+			Model:          "DomainOnlyArch",
+			ResolvedEffort: config.EffortHigh,
+			Harness:        "antigravity",
+		}, optsB); err != nil {
+			t.Fatalf("seed singleDomainOnly spawn: %v", err)
+		}
+		if _, err := SaveBranchSpec(ctx, repoB, &singleDomainOnly, "feat/t3-b", md, SaveSpecOptions{
+			ModelTier:   config.ModelTierFlagship,
+			Effort:      config.EffortHigh,
+			DryRun:      true,
+			ResolveOpts: optsB,
+			Now:         func() time.Time { return t0.Add(time.Second) },
+		}); err != nil {
+			t.Fatalf("case (b): expected DomainOnlyArch to be accepted, got %v", err)
+		}
+
+		// (c) Legacy Harness == "" multi-harness: claude.Standard + antigravity.Domains["architect"]
+		// executed 32 times -> deterministically rejected every single iteration.
+		legacyMixed := *cfg
+		legacyMixed.Specialists.TierMap = map[string]config.HarnessTierMap{
+			"claude": {
+				Standard: []string{"SharedModel"},
+			},
+			"antigravity": {
+				Domains: map[string][]string{"architect": {"SharedModel"}},
+			},
+		}
+		repoC, _, optsC := makeSpecTestRepo(t)
+		if err := RecordObservedSpawn(repoC, cfg.Mode, ObservedSpawnEntry{
+			Timestamp:      t0.Format(time.RFC3339Nano),
+			Domain:         "architect",
+			LoadedSkill:    "architect",
+			Model:          "SharedModel",
+			ResolvedEffort: config.EffortHigh,
+			Harness:        "",
+		}, optsC); err != nil {
+			t.Fatalf("seed legacyMixed spawn: %v", err)
+		}
+		for i := range 32 {
+			if mapped, maxTier := modelMaxTierForEntry("SharedModel", "", legacyMixed.Specialists.TierMap); !mapped || maxTier != config.ModelTierStandard {
+				t.Fatalf("case (c) iter %d: modelMaxTierForEntry = (%v, %q), want (true, %q)", i, mapped, maxTier, config.ModelTierStandard)
+			}
+			if _, err := SaveBranchSpec(ctx, repoC, &legacyMixed, "feat/t3-c", md, SaveSpecOptions{
+				ModelTier:   config.ModelTierFlagship,
+				Effort:      config.EffortHigh,
+				DryRun:      true,
+				ResolveOpts: optsC,
+				Now:         func() time.Time { return t0.Add(time.Second) },
+			}); err == nil {
+				t.Fatalf("case (c) iter %d: expected legacy SharedModel to be rejected deterministically", i)
+			}
+		}
+
+		// (d) Legacy Harness == "" multi-harness: claude.Standard + antigravity.Flagship -> maxTier == "flagship" -> accepted.
+		legacyFlagship := *cfg
+		legacyFlagship.Specialists.TierMap = map[string]config.HarnessTierMap{
+			"claude": {
+				Standard: []string{"SharedModel"},
+			},
+			"antigravity": {
+				Flagship: []string{"SharedModel"},
+			},
+		}
+		if mapped, maxTier := modelMaxTierForEntry("SharedModel", "", legacyFlagship.Specialists.TierMap); !mapped || maxTier != config.ModelTierFlagship {
+			t.Fatalf("case (d): modelMaxTierForEntry = (%v, %q), want (true, %q)", mapped, maxTier, config.ModelTierFlagship)
+		}
+		repoD, _, optsD := makeSpecTestRepo(t)
+		if err := RecordObservedSpawn(repoD, cfg.Mode, ObservedSpawnEntry{
+			Timestamp:      t0.Format(time.RFC3339Nano),
+			Domain:         "architect",
+			LoadedSkill:    "architect",
+			Model:          "SharedModel",
+			ResolvedEffort: config.EffortHigh,
+			Harness:        "",
+		}, optsD); err != nil {
+			t.Fatalf("seed legacyFlagship spawn: %v", err)
+		}
+		if _, err := SaveBranchSpec(ctx, repoD, &legacyFlagship, "feat/t3-d", md, SaveSpecOptions{
+			ModelTier:   config.ModelTierFlagship,
+			Effort:      config.EffortHigh,
+			DryRun:      true,
+			ResolveOpts: optsD,
+			Now:         func() time.Time { return t0.Add(time.Second) },
+		}); err != nil {
+			t.Fatalf("case (d): expected legacyFlagship SharedModel to be accepted, got %v", err)
+		}
+	})
 }

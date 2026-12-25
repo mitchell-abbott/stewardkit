@@ -448,6 +448,14 @@ func lastSkillMDSuffixEnd(s string) int {
 	return -1
 }
 
+func startsAsSkillPath(cand string) bool {
+	slashIdx := strings.IndexAny(cand, "/\\")
+	if slashIdx < 0 {
+		return false
+	}
+	return strings.IndexFunc(cand[:slashIdx], unicode.IsSpace) < 0
+}
+
 func extractSubagentSkillPathsCapped(prompt string) ([]string, bool) {
 	if prompt == "" {
 		return nil, false
@@ -458,8 +466,9 @@ func extractSubagentSkillPathsCapped(prompt string) ([]string, bool) {
 	}
 	scanPrompt := prompt[:scanEnd]
 	seen := make(map[string]bool)
+	delimitedEndToMinStart := make(map[int]int)
 	out := make([]string, 0, 4)
-	scanRE := func(firstRE, nextRE *regexp.Regexp) bool {
+	scanRE := func(firstRE, nextRE *regexp.Regexp, passIdx int) bool {
 		off := 0
 		for off < len(scanPrompt) {
 			re := nextRE
@@ -470,7 +479,31 @@ func extractSubagentSkillPathsCapped(prompt string) ([]string, bool) {
 			if len(loc) < 4 || loc[2] < 0 || loc[3] < 0 {
 				return false
 			}
-			cand := strings.TrimSpace(scanPrompt[off+loc[2] : off+loc[3]])
+			dStart := off + loc[2]
+			dEnd := off + loc[3]
+			rawCand := scanPrompt[dStart:dEnd]
+			leadTrim := len(rawCand) - len(strings.TrimLeftFunc(rawCand, unicode.IsSpace))
+			trailTrim := len(rawCand) - len(strings.TrimRightFunc(rawCand, unicode.IsSpace))
+			tStart := dStart + leadTrim
+			tEnd := dEnd - trailTrim
+			cand := scanPrompt[tStart:tEnd]
+			if passIdx < 4 {
+				// Record span bounds BEFORE !seen[cand] so duplicate delimited occurrences
+				// (e.g. backticked Target SKILL.md Path + single-quoted validation command)
+				// both suppress pass-4 suffix splitting.
+				if cand != "" && startsAsSkillPath(cand) {
+					if prev, exists := delimitedEndToMinStart[tEnd]; !exists || tStart < prev {
+						delimitedEndToMinStart[tEnd] = tStart
+					}
+				}
+			} else if minStart, ok := delimitedEndToMinStart[tEnd]; ok && minStart < tStart {
+				advance := loc[1]
+				if advance <= 0 {
+					advance = 1
+				}
+				off += advance
+				continue
+			}
 			if cand != "" && !seen[cand] {
 				if len(out) >= maxSubagentSkillPathChecks {
 					return true
@@ -486,14 +519,14 @@ func extractSubagentSkillPathsCapped(prompt string) ([]string, bool) {
 		}
 		return false
 	}
-	for _, pair := range [5][2]*regexp.Regexp{
+	for passIdx, pair := range [5][2]*regexp.Regexp{
 		{subagentBacktickSkillRE, subagentBacktickSkillRE},
 		{subagentDoubleQuoteSkillRE, subagentDoubleQuoteSkillRE},
 		{subagentSingleQuoteSkillRE, subagentSingleQuoteSkillRE},
 		{subagentParenSkillRE, subagentParenSkillRE},
 		{subagentSkillPathRE, subagentSkillPathAfterRE},
 	} {
-		if scanRE(pair[0], pair[1]) {
+		if scanRE(pair[0], pair[1], passIdx) {
 			return out, true
 		}
 	}
@@ -2807,6 +2840,9 @@ func validRepoAuthorTargetDomain(expanded, resolvedRoot string, cfg *config.Conf
 			return "", false
 		}
 		rel, inside := containmentRelativePath(resolvedRoot, expanded, opts.Platform)
+		if !inside {
+			rel, inside = containmentRelativePath(resolvedRoot, canonicalizeStoreDirForMatch(expanded), opts.Platform)
+		}
 		if !inside {
 			return "", false
 		}

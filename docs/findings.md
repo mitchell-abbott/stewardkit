@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/auditor-specialist` | — | Completed (Dec 25, 2026, 4:13 PM CST) | Add canonical auditor specialist role blueprint (38 domains, 15 roles) and repo specialist verified cleanly on Round 1 |
+| `fix/item7-spec-audit-closures` | — | Completed (Dec 25, 2026, 5:32 PM CST) | Item 7 spec audit closures (I7-1..I7-7 + R1 fixes T1..T3) verified cleanly |
 
 ## Active Branch Steps & Kept Findings
 
@@ -46,6 +46,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `fix/item7-spec-audit-closures` | — | Dec 25, 2026, 5:32 PM CST | — | Item 7 spec audit closures (I7-1..I7-7 + R1 fixes T1..T3) verified cleanly |
 | `feat/auditor-specialist` | — | Dec 25, 2026, 4:13 PM CST | — | Add canonical auditor specialist role blueprint (38 domains, 15 roles) and repo specialist verified cleanly on Round 1 |
 | `feat/architect-first-spec-handoff` | Dec 25, 2026 | Dec 25, 2026, 2:27 PM CST | — | Item 6 Architect-First Spec Handoff + Gaps 1A-4 + Leak Classes 1-6 + R7/R8 fixes verified cleanly |
 | `docs/roadmap-and-local-ignore` | — | Dec 24, 2026, 11:14 PM CST | — | Added public ROADMAP.md and gitignored ROADMAP.local.md; frozen sweep clean (0 findings) at b498076. |
