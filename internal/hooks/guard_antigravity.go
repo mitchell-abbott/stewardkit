@@ -867,7 +867,7 @@ func evaluateStopHook(
 	// coordinator pause-and-verify latch so the next turn is never deadlocked.
 	// Only lead Stop events (never subagentStop/subagent_stop, non-empty AgentType,
 	// non-lead Antigravity conversationId, or mismatched SessionID) may clear it.
-	canClearLatch := !input.isSubagentStop && strings.TrimSpace(input.AgentType) == ""
+	canClearLatch := !input.isSubagentStop && !isSubagentStopEvent(opts.Event) && strings.TrimSpace(input.AgentType) == ""
 	if canClearLatch && effectiveFormat == HookFormatAntigravity {
 		leadConvID := strings.TrimSpace(lookupEnv(opts.Env, "STEWARDKIT_LEAD_CONVERSATION_ID"))
 		if leadConvID != "" && strings.TrimSpace(input.ConversationID) != leadConvID {

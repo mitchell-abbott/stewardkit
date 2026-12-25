@@ -967,4 +967,83 @@ func TestSweepReceiptFreezeAndAllowOnceLifecycle(t *testing.T) {
 			t.Errorf("ComputeNonExemptTreeHash leaked raw secret token in error: %q", hashErr.Error())
 		}
 	})
+
+	t.Run("SEC2_freeze_and_allow_once_reason_bounds", func(t *testing.T) {
+		t.Parallel()
+		repo, home, cfg := initTestRepo(t, "strict", "subagents")
+		fixedNow := time.Date(2026, 12, 24, 19, 0, 0, 0, time.UTC)
+		nowFn := func() time.Time { return fixedNow }
+
+		tooLongReason := strings.Repeat("r", maxReasonRunes+1)
+		var recErr *ReceiptError
+
+		// Oversized AcquireFreeze Reason (>2048 runes) fails closed cleanly.
+		if _, err := AcquireFreeze(ctx, repo, FreezeOptions{
+			BaseRef: "main",
+			Reason:  tooLongReason,
+			HomeDir: home,
+			Config:  cfg,
+			Now:     nowFn,
+		}); !errors.As(err, &recErr) || !strings.Contains(err.Error(), "freeze reason exceeds maximum length") {
+			t.Fatalf("AcquireFreeze(>maxReasonRunes) err = %v, want *ReceiptError exceeding max length", err)
+		}
+		rdFreeze, err := ReadFreezeState(ctx, repo, FreezeOptions{HomeDir: home, Config: cfg})
+		if err != nil || rdFreeze.Active {
+			t.Fatalf("ReadFreezeState after rejected AcquireFreeze = (%+v, %v), want inactive", rdFreeze, err)
+		}
+
+		// Oversized GrantAllowOnce Reason (>2048 runes) fails closed cleanly.
+		if _, err := GrantAllowOnce(ctx, repo, AllowOnceOptions{
+			Action:  AllowActionLeadEdit,
+			Reason:  tooLongReason,
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Config:  cfg,
+			Now:     nowFn,
+		}); !errors.As(err, &recErr) || !strings.Contains(err.Error(), "allow-once reason exceeds maximum length") {
+			t.Fatalf("GrantAllowOnce(>maxReasonRunes) err = %v, want *ReceiptError exceeding max length", err)
+		}
+
+		// Max-allowed GrantAllowOnce (2048-rune multi-byte UTF-8 Reason) succeeds and
+		// remains consumable via ConsumeAllowOnce with CallFingerprint persistence.
+		maxAllowedReason := strings.Repeat("🔑", maxReasonRunes)
+		granted, err := GrantAllowOnce(ctx, repo, AllowOnceOptions{
+			Action:  AllowActionLeadEdit,
+			Reason:  maxAllowedReason,
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Config:  cfg,
+			Now:     nowFn,
+		})
+		if err != nil || !granted.OK || !granted.Granted {
+			t.Fatalf("GrantAllowOnce(maxReasonRunes) = (%+v, %v), want OK+Granted", granted, err)
+		}
+		fp := "call-fp-sec2-max-reason"
+		consumed, err := ConsumeAllowOnce(ctx, repo, AllowActionLeadEdit, AllowOnceOptions{
+			CallFingerprint: fp,
+			HomeDir:         home,
+			Config:          cfg,
+			Now:             func() time.Time { return fixedNow.Add(time.Second) },
+		})
+		if err != nil || !consumed.OK || !consumed.Consumed {
+			t.Fatalf("ConsumeAllowOnce(maxReasonRunes) = (%+v, %v), want OK+Consumed", consumed, err)
+		}
+		fi, err := os.Stat(consumed.TokenPath)
+		if err != nil {
+			t.Fatalf("Stat(allow_once.json): %v", err)
+		}
+		if fi.Size() > maxReceiptBytes {
+			t.Fatalf("consumed allow_once.json size = %d, want <= %d", fi.Size(), maxReceiptBytes)
+		}
+		// Duplicate-hook grace re-consume also reads cleanly.
+		consumedDup, err := ConsumeAllowOnce(ctx, repo, AllowActionLeadEdit, AllowOnceOptions{
+			CallFingerprint: fp,
+			HomeDir:         home,
+			Config:          cfg,
+			Now:             func() time.Time { return fixedNow.Add(2 * time.Second) },
+		})
+		if err != nil || !consumedDup.OK || !consumedDup.Consumed {
+			t.Fatalf("ConsumeAllowOnce(duplicate grace) = (%+v, %v), want OK+Consumed", consumedDup, err)
+		}
+	})
 }

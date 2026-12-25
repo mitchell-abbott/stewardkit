@@ -945,4 +945,149 @@ func TestSkillsMatchCoordinatorModelRoutingModesAndFindingsEscalationCLI(t *test
 			t.Fatalf("F5: expected security-escalated coordinator_recommendation from open security finding, got %+v", secPayload.CoordinatorRecommendation)
 		}
 	})
+
+	// CR-2: skills match --from-diff skips findings lookup when ModeExcluded, docs.findings = "", or Global state_mode = "chat".
+	t.Run("cr2_from_diff_skips_findings_on_excluded_and_disabled_ledger", func(t *testing.T) {
+		t.Run("mode_excluded_fails_closed_without_probing_findings", func(t *testing.T) {
+			repo := t.TempDir()
+			home := t.TempDir()
+			cacheDir := t.TempDir()
+
+			// Intentionally NOT a git repo and has a symlink/corrupt docs/findings.md;
+			// ModeExcluded must fail closed cleanly before spawning git or reading findings.
+			writeFixtureFile(t, repo, "docs/findings.md", "# Findings\n| `SEC-1` | Keep | Bar #3 | Open | Secret |\n")
+			cfgDir := filepath.Join(home, ".config", "stewardkit")
+			if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			userTOML := "[stewardkit.projectless]\nexclude_paths = [" + mustJSONString(t, repo) + "]\n"
+			if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(userTOML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			code, out, _ := runCLI(t, nil,
+				"skills", "match",
+				"--from-diff",
+				"--base", "main",
+				"--repo", repo,
+				"--cache-dir", cacheDir,
+				"--home", home,
+				"--json",
+			)
+			if code != 1 || !strings.Contains(out, `"ok": false`) || !strings.Contains(strings.ToLower(out), "excluded") {
+				t.Fatalf("expected fail-closed excluded error, got code=%d out=%s", code, out)
+			}
+		})
+
+		t.Run("project_empty_docs_findings_skips_ledger", func(t *testing.T) {
+			repo := t.TempDir()
+			home := t.TempDir()
+			cacheDir := t.TempDir()
+
+			writeFixtureFile(t, repo, "go.mod", "module example.com/cr2proj\n\ngo 1.24.0\n")
+			writeFixtureFile(t, repo, "docs/intent.md", "# Intent\n")
+			writeFixtureFile(t, repo, ".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"subagents\"\nharnesses = [\"claude\"]\n\n[stewardkit.docs]\nfindings = \"\"\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+			writeFixtureFile(t, repo, "app.go", "package app\n")
+			initGitFixture(t, repo, "main")
+			runGitFixture(t, repo, "add", "-A")
+			runGitFixture(t, repo, "commit", "-m", "init")
+
+			runGitFixture(t, repo, "checkout", "-b", "feat/cr2-empty-findings")
+			writeFixtureFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+			runGitFixture(t, repo, "add", "app.go")
+			runGitFixture(t, repo, "commit", "-m", "feat: run")
+
+			// Seed docs/findings.md with an open security finding; because docs.findings = "", it must be ignored.
+			secFindingsMD := "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n" +
+				"| ID | Triage | Bar | Status | Summary |\n" +
+				"| --- | --- | --- | --- | --- |\n" +
+				"| `SEC-1` | Keep | Bar #3 (High) | Open | Missing root confinement |\n"
+			writeFixtureFile(t, repo, "docs/findings.md", secFindingsMD)
+
+			code, matchJSON, matchErr := runCLI(t, nil,
+				"skills", "match",
+				"--from-diff",
+				"--base", "main",
+				"--prev-sha", "abc1234",
+				"--repo", repo,
+				"--cache-dir", cacheDir,
+				"--home", home,
+				"--json",
+			)
+			if code != 0 && code != cli.ExitCodePauseRequired {
+				t.Fatalf("CR-2 empty docs.findings skills match failed (%d): out=%s err=%s", code, matchJSON, matchErr)
+			}
+			var payload struct {
+				CoordinatorRecommendation *struct {
+					Phase  string `json:"phase"`
+					Reason string `json:"reason"`
+				} `json:"coordinator_recommendation"`
+			}
+			if err := json.Unmarshal([]byte(matchJSON), &payload); err != nil {
+				t.Fatalf("CR-2 unmarshal JSON: %v\n%s", err, matchJSON)
+			}
+			if payload.CoordinatorRecommendation == nil || payload.CoordinatorRecommendation.Phase == "escalated" {
+				t.Fatalf("CR-2: expected non-escalated coordinator_recommendation when docs.findings=\"\", got %+v", payload.CoordinatorRecommendation)
+			}
+		})
+
+		t.Run("global_chat_state_mode_skips_ledger", func(t *testing.T) {
+			repo := t.TempDir()
+			home := t.TempDir()
+			cacheDir := t.TempDir()
+
+			writeFixtureFile(t, repo, "go.mod", "module example.com/cr2global\n\ngo 1.24.0\n")
+			writeFixtureFile(t, repo, "app.go", "package app\n")
+			initGitFixture(t, repo, "main")
+			runGitFixture(t, repo, "add", "-A")
+			runGitFixture(t, repo, "commit", "-m", "init")
+
+			runGitFixture(t, repo, "checkout", "-b", "feat/cr2-global-chat")
+			writeFixtureFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+			runGitFixture(t, repo, "add", "app.go")
+			runGitFixture(t, repo, "commit", "-m", "feat: run")
+
+			// Seed a repo-local docs/findings.md; Global Mode with state_mode = "chat" must not read it.
+			secFindingsMD := "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n" +
+				"| ID | Triage | Bar | Status | Summary |\n" +
+				"| --- | --- | --- | --- | --- |\n" +
+				"| `SEC-1` | Keep | Bar #3 (High) | Open | Missing root confinement |\n"
+			writeFixtureFile(t, repo, "docs/findings.md", secFindingsMD)
+
+			code, matchJSON, matchErr := runCLI(t, nil,
+				"skills", "match",
+				"--from-diff",
+				"--base", "main",
+				"--prev-sha", "abc1234",
+				"--repo", repo,
+				"--cache-dir", cacheDir,
+				"--home", home,
+				"--json",
+			)
+			if code != 0 && code != cli.ExitCodePauseRequired {
+				t.Fatalf("CR-2 global chat skills match failed (%d): out=%s err=%s", code, matchJSON, matchErr)
+			}
+			var payload struct {
+				CoordinatorRecommendation *struct {
+					Phase  string `json:"phase"`
+					Reason string `json:"reason"`
+				} `json:"coordinator_recommendation"`
+			}
+			if err := json.Unmarshal([]byte(matchJSON), &payload); err != nil {
+				t.Fatalf("CR-2 global unmarshal JSON: %v\n%s", err, matchJSON)
+			}
+			if payload.CoordinatorRecommendation == nil || payload.CoordinatorRecommendation.Phase == "escalated" {
+				t.Fatalf("CR-2: expected non-escalated coordinator_recommendation in Global state_mode=chat, got %+v", payload.CoordinatorRecommendation)
+			}
+		})
+	})
+}
+
+func mustJSONString(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatalf("json.Marshal(%q): %v", s, err)
+	}
+	return string(b)
 }

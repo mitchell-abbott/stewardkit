@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
@@ -3981,6 +3982,199 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 		got, active, err = ReadCoordinatorAckPending(repo, config.ModeProject, baseTime.Add(10*time.Second), resolveOpts)
 		if err != nil || active || got != nil {
 			t.Fatalf("ReadCoordinatorAckPending(after clear) = (%+v, %v, %v), want (nil, false, nil)", got, active, err)
+		}
+	})
+
+	t.Run("SEC2_store_write_size_cap_and_sibling_bounds", func(t *testing.T) {
+		// 1. Root-sink invariant: writeJSONToStore rejects > maxReceiptBytes without writing to disk.
+		repo, home, cfg := initTestRepo(t, "strict", "subagents")
+		resolveOpts := config.ResolveOptions{HomeDir: home}
+		loc, _, err := resolveStoreLocationForMode(repo, config.ModeProject, resolveOpts)
+		if err != nil {
+			t.Fatalf("resolveStoreLocationForMode: %v", err)
+		}
+		oversizeFile := "oversize_test.json"
+		oversizePayload := map[string]string{
+			"blob": strings.Repeat("a", int(maxReceiptBytes)+1024),
+		}
+		var recErr *ReceiptError
+		if _, err := writeJSONToStore(loc, oversizeFile, "oversize test payload", oversizePayload); !errors.As(err, &recErr) ||
+			!strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("writeJSONToStore(>maxReceiptBytes) err = %v, want *ReceiptError exceeding max size", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(loc.storeDir, oversizeFile)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("writeJSONToStore(>maxReceiptBytes) unexpectedly wrote file on disk: statErr=%v", statErr)
+		}
+
+		// 2. RecordObservedSpawn: >256 KiB Model + 64 large multi-byte UTF-8 entries keep
+		// spawn_log.json <= maxReceiptBytes and readable by LoadObservedSpawns/StampPass/VerifyReceipt.
+		writeTestFile(t, filepath.Join(repo, "src", "sec2.go"), "package src\nfunc Sec2() int { return 1 }\n")
+		runGit(t, repo, "add", "src/sec2.go")
+		runGit(t, repo, "commit", "-m", "add sec2")
+		_, headSHA, treeHash, _, err := computeLiveGitHash(ctx, repo, "main", "", cfg)
+		if err != nil {
+			t.Fatalf("computeLiveGitHash(sec2): %v", err)
+		}
+		if _, err := RecordPendingReceipt(repo, "main", headSHA, treeHash, false, []string{PassCodeReview, PassTriage}, cfg, resolveOpts); err != nil {
+			t.Fatalf("RecordPendingReceipt(sec2): %v", err)
+		}
+
+		hugeModel := strings.Repeat("🚀", int(maxReceiptBytes)/2)
+		if err := RecordObservedSpawn(repo, config.ModeProject, ObservedSpawnEntry{
+			TreeHash:       treeHash,
+			Domain:         PassCodeReview,
+			LoadedSkill:    strings.Repeat("é", 1000),
+			Model:          hugeModel,
+			ResolvedTier:   config.ModelTierStandard,
+			ResolvedEffort: config.EffortMedium,
+		}, resolveOpts); err != nil {
+			t.Fatalf("RecordObservedSpawn(hugeModel): %v", err)
+		}
+
+		// Write 64 large entries with JSON-escaped control chars (\u0001 -> 6 bytes per rune,
+		// 512 runes * 6 bytes * 4 fields > 12 KiB/entry, so 64 entries > 768 KiB > 256 KiB)
+		// to verify front-trimming keeps spawn_log.json <= maxReceiptBytes.
+		denseChunk := strings.Repeat("\x01", 600)
+		for i := range maxObservedSpawns {
+			entry := ObservedSpawnEntry{
+				TreeHash:       treeHash,
+				Domain:         PassCodeReview,
+				LoadedSkill:    denseChunk,
+				Model:          denseChunk,
+				ResolvedTier:   config.ModelTierStandard,
+				ResolvedEffort: config.EffortMedium,
+			}
+			if i == maxObservedSpawns-1 {
+				entry = ObservedSpawnEntry{
+					TreeHash:       treeHash,
+					Domain:         PassCodeReview,
+					LoadedSkill:    "code-review",
+					Model:          "Gemini Helium (Medium)",
+					ResolvedTier:   config.ModelTierStandard,
+					ResolvedEffort: config.EffortMedium,
+				}
+			}
+			if err := RecordObservedSpawn(repo, config.ModeProject, entry, resolveOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(large #%d): %v", i, err)
+			}
+		}
+
+		spawnLogPath := filepath.Join(loc.storeDir, spawnLogFileName)
+		fi, err := os.Stat(spawnLogPath)
+		if err != nil {
+			t.Fatalf("Stat(spawn_log.json): %v", err)
+		}
+		if fi.Size() > maxReceiptBytes {
+			t.Fatalf("spawn_log.json size = %d, want <= %d", fi.Size(), maxReceiptBytes)
+		}
+		loadedSpawns, err := LoadObservedSpawns(repo, config.ModeProject, resolveOpts)
+		if err != nil {
+			t.Fatalf("LoadObservedSpawns: %v", err)
+		}
+		if len(loadedSpawns) == 0 || len(loadedSpawns) >= maxObservedSpawns {
+			t.Fatalf("expected front-trimmed spawn_log.json with 0 < len < %d, got %d", maxObservedSpawns, len(loadedSpawns))
+		}
+		lastSpawn := loadedSpawns[len(loadedSpawns)-1]
+		if lastSpawn.Model != "Gemini Helium (Medium)" || !utf8.ValidString(loadedSpawns[0].Model) {
+			t.Fatalf("unexpected spawn entries after trimming: first=%+v last=%+v", loadedSpawns[0], lastSpawn)
+		}
+
+		// StampPass + VerifyReceipt succeed cleanly against the bounded spawn_log.json.
+		if _, err := StampPass(ctx, repo, StampOptions{
+			BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-sec2", LoadedSkill: "code-review",
+			ModelTier: config.ModelTierStandard, Effort: config.EffortMedium,
+			HomeDir: home, Config: cfg,
+		}); err != nil {
+			t.Fatalf("StampPass(code-review after oversized spawn log): %v", err)
+		}
+		if _, err := StampPass(ctx, repo, StampOptions{
+			BaseRef: "main", Pass: PassTriage, AgentID: "triage-sec2", LoadedSkill: "triage",
+			ModelTier: config.ModelTierStandard, Effort: config.EffortHigh,
+			HomeDir: home, Config: cfg,
+		}); err != nil {
+			t.Fatalf("StampPass(triage after oversized spawn log): %v", err)
+		}
+		vres, err := VerifyReceipt(ctx, repo, VerifyOptions{BaseRef: "main", HomeDir: home, Config: cfg})
+		if err != nil || !vres.OK {
+			t.Fatalf("VerifyReceipt(after oversized spawn log) = (%+v, %v), want OK", vres, err)
+		}
+
+		// 3. WriteCoordinatorAckPending: >256 KiB SessionID & Reason stay <= maxReceiptBytes,
+		// readable by ReadCoordinatorAckPending, and clearable by ClearCoordinatorAckPending.
+		baseTime := time.Date(2026, 12, 24, 18, 30, 0, 0, time.UTC)
+		hugeUTF8 := strings.Repeat("🔒", int(maxReceiptBytes)/2)
+		if err := WriteCoordinatorAckPending(repo, config.ModeProject, CoordinatorAckPending{
+			SessionID: hugeUTF8,
+			Event:     "PreCompact",
+			Phase:     "escalated",
+			Tier:      config.ModelTierFlagship,
+			Effort:    config.EffortHigh,
+			Reason:    hugeUTF8,
+			CreatedAt: baseTime.Format(time.RFC3339),
+		}, resolveOpts); err != nil {
+			t.Fatalf("WriteCoordinatorAckPending(>256 KiB): %v", err)
+		}
+		ackPath := filepath.Join(loc.storeDir, coordinatorAckFileName)
+		ackInfo, err := os.Stat(ackPath)
+		if err != nil {
+			t.Fatalf("Stat(coordinator_ack_pending.json): %v", err)
+		}
+		if ackInfo.Size() > maxReceiptBytes {
+			t.Fatalf("coordinator_ack_pending.json size = %d, want <= %d", ackInfo.Size(), maxReceiptBytes)
+		}
+		ackGot, active, err := ReadCoordinatorAckPending(repo, config.ModeProject, baseTime.Add(10*time.Second), resolveOpts)
+		if err != nil || !active || ackGot == nil {
+			t.Fatalf("ReadCoordinatorAckPending(>256 KiB) = (%+v, %v, %v), want active", ackGot, active, err)
+		}
+		if utf8.RuneCountInString(ackGot.SessionID) != maxTelemetryFieldRunes || !utf8.ValidString(ackGot.SessionID) {
+			t.Errorf("SessionID rune count = %d (valid=%v), want %d", utf8.RuneCountInString(ackGot.SessionID), utf8.ValidString(ackGot.SessionID), maxTelemetryFieldRunes)
+		}
+		if utf8.RuneCountInString(ackGot.Reason) != maxTelemetryFieldRunes || !utf8.ValidString(ackGot.Reason) {
+			t.Errorf("Reason rune count = %d (valid=%v), want %d", utf8.RuneCountInString(ackGot.Reason), utf8.ValidString(ackGot.Reason), maxTelemetryFieldRunes)
+		}
+		if err := ClearCoordinatorAckPending(repo, config.ModeProject, resolveOpts); err != nil {
+			t.Fatalf("ClearCoordinatorAckPending: %v", err)
+		}
+
+		// 4. StampPass: oversized AgentID, LoadedSkill, and FallbackReason (>512 runes) fail closed.
+		tooLongStampField := strings.Repeat("x", maxStampFieldRunes+1)
+		for _, tc := range []struct {
+			name string
+			opts StampOptions
+			want string
+		}{
+			{
+				name: "oversized_agent_id",
+				opts: StampOptions{
+					BaseRef: "main", Pass: PassCodeReview, AgentID: tooLongStampField, LoadedSkill: "code-review",
+					ModelTier: config.ModelTierStandard, Effort: config.EffortMedium, HomeDir: home, Config: cfg,
+				},
+				want: "--agent-id exceeds maximum length",
+			},
+			{
+				name: "oversized_loaded_skill",
+				opts: StampOptions{
+					BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-1", LoadedSkill: tooLongStampField,
+					ModelTier: config.ModelTierStandard, Effort: config.EffortMedium, HomeDir: home, Config: cfg,
+				},
+				want: "--loaded-skill exceeds maximum length",
+			},
+			{
+				name: "oversized_fallback_reason",
+				opts: StampOptions{
+					BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-1", LoadedSkill: "code-review",
+					ModelTier: config.ModelTierFallback, Effort: config.EffortFallback, FallbackReason: tooLongStampField,
+					HomeDir: home, Config: cfg,
+				},
+				want: "--fallback-reason exceeds maximum length",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var rerr *ReceiptError
+				if _, err := StampPass(ctx, repo, tc.opts); !errors.As(err, &rerr) || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("StampPass(%s) err = %v, want *ReceiptError containing %q", tc.name, err, tc.want)
+				}
+			})
 		}
 	})
 }

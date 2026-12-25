@@ -2,7 +2,6 @@ package hooks
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -819,7 +818,7 @@ func headReceiptHasFindingsOrTally(
 	preGit *sweepreceipt.PreResolvedGit,
 	cfg *config.Config,
 	opts GitHookOptions,
-) bool {
+) (bool, error) {
 	vRes, err := sweepreceipt.VerifyReceipt(ctx, resolvedRepo, sweepreceipt.VerifyOptions{
 		BaseRef:        diffBase,
 		HomeDir:        opts.HomeDir,
@@ -828,27 +827,30 @@ func headReceiptHasFindingsOrTally(
 		Platform:       opts.Platform,
 		PreResolvedGit: preGit,
 	})
-	if err != nil || vRes == nil || vRes.ZeroChangeExit || strings.TrimSpace(vRes.ReceiptPath) == "" {
-		return false
+	if err != nil {
+		return false, err
 	}
-	if !vRes.OK && len(vRes.RequiredReviewPasses) == 0 && len(vRes.FailedPasses) == 0 &&
-		len(vRes.Issues) == 1 && strings.HasPrefix(vRes.Issues[0], "no sweep receipt found") {
-		return false
+	if vRes == nil || vRes.ZeroChangeExit || strings.TrimSpace(vRes.NonExemptTreeHash) == "" {
+		return false, nil
 	}
-	raw, rerr := fsutil.ReadRegularUTF8Bounded(vRes.ReceiptPath, 1<<20)
+	resolveOpts := config.ResolveOptions{
+		HomeDir:  opts.HomeDir,
+		Env:      opts.Env,
+		Platform: opts.Platform,
+	}
+	rec, found, rerr := sweepreceipt.ReadReceipt(resolvedRepo, cfg.Mode, vRes.NonExemptTreeHash, resolveOpts)
 	if rerr != nil {
-		return false
+		return false, rerr
 	}
-	var rec sweepreceipt.SweepReceipt
-	if jerr := json.Unmarshal([]byte(raw), &rec); jerr != nil {
-		return false
+	if !found || rec == nil {
+		return false, nil
 	}
 	for _, st := range rec.Stamps {
-		if st.Findings > 0 || hasNonZeroSeverityTallyForHook(st.SeverityTally) {
-			return true
+		if st.Findings != 0 || hasNonZeroSeverityTallyForHook(st.SeverityTally) {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func checkPreCommitFixVerifyReceipt(
@@ -871,7 +873,8 @@ func checkPreCommitFixVerifyReceipt(
 		return nil
 	}
 	preGit := buildPreCommitPreResolvedGit(ctx, gitTop, repoSubpath, diffBase, headSHA, caseInsensitive)
-	if !headReceiptHasFindingsOrTally(ctx, resolvedRepo, diffBase, preGit, cfg, opts) {
+	hasFindings, headErr := headReceiptHasFindingsOrTally(ctx, resolvedRepo, diffBase, preGit, cfg, opts)
+	if headErr == nil && !hasFindings {
 		return nil
 	}
 	if profile == "strict" && lookupEnv(opts.Env, "STEWARDKIT_SKIP_FIX_VERIFY") == "1" {
@@ -879,6 +882,21 @@ func checkPreCommitFixVerifyReceipt(
 			Name:   "fix_verify_receipt",
 			Status: checks.StatusPass,
 			Detail: "Round 2+ pre-commit fix-verify skipped via STEWARDKIT_SKIP_FIX_VERIFY=1",
+		}
+	}
+	if headErr != nil {
+		detail := fmt.Sprintf("unable to inspect HEAD sweep receipt for pre-commit fix-verify: %s", prescreens.RedactSecretsInText(headErr.Error()))
+		if profile == "strict" || lookupEnv(opts.Env, "STEWARDKIT_REQUIRE_FIX_VERIFY") == "1" {
+			return &checks.CheckResult{
+				Name:   "fix_verify_receipt",
+				Status: checks.StatusFail,
+				Detail: detail,
+			}
+		}
+		return &checks.CheckResult{
+			Name:   "fix_verify_receipt",
+			Status: checks.StatusWarn,
+			Detail: detail + " (advisory in standard profile; set STEWARDKIT_REQUIRE_FIX_VERIFY=1 to fail closed)",
 		}
 	}
 	verified, detail, err := sweepreceipt.VerifyPreCommitFixVerify(ctx, resolvedRepo, sweepreceipt.VerifyOptions{

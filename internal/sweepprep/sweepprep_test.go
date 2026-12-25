@@ -8710,8 +8710,8 @@ func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t
 					if len(listRes.Items) == 0 {
 						t.Fatalf("findings.ListFindings(%s) parsed 0 items", tc.name)
 					}
-					if got := hasOpenSecurityFinding(listRes.Items); got != tc.want {
-						t.Errorf("hasOpenSecurityFinding(%s, items=%+v) = %v, want %v", tc.name, listRes.Items, got, tc.want)
+					if got := findings.HasOpenSecurityFinding(listRes.Items); got != tc.want {
+						t.Errorf("findings.HasOpenSecurityFinding(%s, items=%+v) = %v, want %v", tc.name, listRes.Items, got, tc.want)
 					}
 				})
 			}
@@ -8720,6 +8720,11 @@ func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t
 			Stamps: []sweepreceipt.PassStamp{{Pass: sweepreceipt.PassSecurityAudit, Findings: 1, SeverityTally: "0/1/0/0"}},
 		}) {
 			t.Errorf("receiptHasKeptSecurityFindings should return true when security-audit stamp has findings > 0")
+		}
+		if !receiptHasKeptSecurityFindings(&sweepreceipt.SweepReceipt{
+			Stamps: []sweepreceipt.PassStamp{{Pass: sweepreceipt.PassSecurityAudit, Findings: -1, SeverityTally: "0/0/0/0"}},
+		}) {
+			t.Errorf("receiptHasKeptSecurityFindings should return true when security-audit stamp has negative findings")
 		}
 		if receiptHasKeptSecurityFindings(&sweepreceipt.SweepReceipt{
 			Stamps: []sweepreceipt.PassStamp{{Pass: sweepreceipt.PassSecurityAudit, Findings: 0, SeverityTally: "0/0/0/0"}},

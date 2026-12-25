@@ -28,11 +28,23 @@ const (
 	PassTriage           = "triage"
 	PassFixVerify        = "fix-verify"
 
-	// maxReceiptBytes caps receipt JSON reads (256 KiB).
+	// maxReceiptBytes caps receipt JSON reads and writes (256 KiB).
 	maxReceiptBytes int64 = 256 << 10
 
 	// maxSiblingScopeNoteRunes bounds --sibling-scope-note length.
 	maxSiblingScopeNoteRunes = 512
+
+	// maxStampFieldRunes bounds free-form stamp metadata fields (AgentID,
+	// LoadedSkill, FallbackReason), matching maxSiblingScopeNoteRunes.
+	maxStampFieldRunes = 512
+
+	// maxTelemetryFieldRunes bounds telemetry/latch string fields persisted in
+	// spawn_log.json and coordinator_ack_pending.json on UTF-8 rune boundaries.
+	maxTelemetryFieldRunes = 512
+
+	// maxReasonRunes bounds free-form CLI reason fields persisted in
+	// active_freeze.json and allow_once.json.
+	maxReasonRunes = 2048
 
 	// emptySHA256Hex is the canonical SHA-256 hex digest of an empty byte slice.
 	emptySHA256Hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"

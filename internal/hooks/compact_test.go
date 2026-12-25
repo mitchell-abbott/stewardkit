@@ -1430,4 +1430,72 @@ func TestBuildCompactReminder_KeptSecurityFindingsEscalation(t *testing.T) {
 			t.Fatalf("expected escalated coordinator recommendation on followup security finding in ledger, got %+v", res.CoordinatorRecommendation)
 		}
 	})
+
+	t.Run("standard_profile_tampered_negative_security_audit_receipt_escalates", func(t *testing.T) {
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, repo, "checkout", "-b", "feat/sec1-neg-security-receipt")
+		writeTestFile(t, filepath.Join(repo, "app.go"), "package app\n", 0o644)
+		runTestGit(t, repo, "add", "app.go")
+		runTestGit(t, repo, "commit", "-m", "feat: add app")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		headSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+		treeHash, zeroChange, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, repo, "main", headSHA, cfg)
+		if err != nil || zeroChange {
+			t.Fatalf("ComputeNonExemptTreeHash = (%q, %v, %v)", treeHash, zeroChange, err)
+		}
+		receiptPath, err := sweepreceipt.RecordPendingReceipt(
+			repo,
+			"main",
+			headSHA,
+			treeHash,
+			false,
+			[]string{sweepreceipt.PassCodeReview, sweepreceipt.PassSecurityAudit},
+			cfg,
+			config.ResolveOptions{HomeDir: home, Env: env},
+		)
+		if err != nil {
+			t.Fatalf("RecordPendingReceipt: %v", err)
+		}
+		tampered := &sweepreceipt.SweepReceipt{
+			SchemaVersion:        sweepreceipt.CurrentSchemaVersion,
+			NonExemptTreeHash:    treeHash,
+			RequiredReviewPasses: []string{sweepreceipt.PassCodeReview, sweepreceipt.PassSecurityAudit},
+			Stamps: []sweepreceipt.PassStamp{
+				{
+					Pass:          sweepreceipt.PassSecurityAudit,
+					AgentID:       "security-audit-1",
+					LoadedSkill:   "security-audit",
+					ModelTier:     "frontier",
+					Effort:        "xhigh",
+					Findings:      -1,
+					SeverityTally: "0/0/0/0",
+				},
+			},
+		}
+		raw, err := json.Marshal(tampered)
+		if err != nil {
+			t.Fatalf("json.Marshal(tampered): %v", err)
+		}
+		writeTestFile(t, receiptPath, string(raw), 0o600)
+
+		res, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventPreCompact,
+			BaseRef: "main",
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder: %v", err)
+		}
+		if res.OpenFindingsCount != 0 {
+			t.Fatalf("expected OpenFindingsCount == 0, got %d", res.OpenFindingsCount)
+		}
+		if res.CoordinatorRecommendation == nil || res.CoordinatorRecommendation.Phase != "escalated" {
+			t.Fatalf("expected escalated coordinator recommendation on tampered negative findings security-audit receipt, got %+v", res.CoordinatorRecommendation)
+		}
+	})
 }

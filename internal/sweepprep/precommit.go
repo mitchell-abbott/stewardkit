@@ -1290,7 +1290,7 @@ func routePreCommitSpecialists(
 	round := 0
 	if priorFindings != nil {
 		openFindings = priorFindings.OpenCount
-		keptSecurityFindings = hasOpenSecurityFinding(priorFindings.Items)
+		keptSecurityFindings = findings.HasOpenSecurityFinding(priorFindings.Items)
 		if openFindings > 0 {
 			round = 2
 		}

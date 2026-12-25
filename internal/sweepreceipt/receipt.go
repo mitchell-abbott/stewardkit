@@ -305,6 +305,23 @@ func isBiDiControlRune(r rune) bool {
 		r == 0x200E || r == 0x200F || r == 0x061C
 }
 
+func truncateUTF8Runes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if len(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
 func validateSiblingScopeNote(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -602,6 +619,17 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 		return nil, err
 	}
 	fallbackReason := strings.TrimSpace(opts.FallbackReason)
+	if utf8.RuneCountInString(fallbackReason) > maxStampFieldRunes {
+		return nil, newReceiptError("--fallback-reason exceeds maximum length of %d characters", maxStampFieldRunes)
+	}
+	agentID := strings.TrimSpace(opts.AgentID)
+	if utf8.RuneCountInString(agentID) > maxStampFieldRunes {
+		return nil, newReceiptError("--agent-id exceeds maximum length of %d characters", maxStampFieldRunes)
+	}
+	loadedSkill := strings.TrimSpace(opts.LoadedSkill)
+	if utf8.RuneCountInString(loadedSkill) > maxStampFieldRunes {
+		return nil, newReceiptError("--loaded-skill exceeds maximum length of %d characters", maxStampFieldRunes)
+	}
 	floorIssues, _ := evaluateStampModelFloor(pass, PassStamp{
 		Pass:           pass,
 		ModelTier:      modelTier,
@@ -611,7 +639,6 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 	if len(floorIssues) > 0 {
 		return nil, newReceiptError("%s", strings.Join(floorIssues, "; "))
 	}
-	loadedSkill := strings.TrimSpace(opts.LoadedSkill)
 	if skillErr := evaluateStampLoadedSkill(pass, PassStamp{Pass: pass, LoadedSkill: loadedSkill}, cfg); skillErr != "" {
 		return nil, newReceiptError("%s", skillErr)
 	}
@@ -680,7 +707,7 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 
 	newStamp := PassStamp{
 		Pass:             pass,
-		AgentID:          strings.TrimSpace(opts.AgentID),
+		AgentID:          agentID,
 		LoadedSkill:      loadedSkill,
 		ModelTier:        modelTier,
 		Effort:           effort,
@@ -1319,25 +1346,36 @@ func RecordObservedSpawn(repoRoot, mode string, entry ObservedSpawnEntry, opts .
 	if err != nil {
 		return err
 	}
+	redacted := entry.RedactedCopy()
 	norm := ObservedSpawnEntry{
-		Timestamp:      strings.TrimSpace(entry.Timestamp),
-		TreeHash:       strings.TrimSpace(entry.TreeHash),
-		Domain:         strings.ToLower(strings.TrimSpace(entry.Domain)),
-		LoadedSkill:    strings.TrimSpace(entry.LoadedSkill),
-		Model:          strings.TrimSpace(entry.Model),
-		ResolvedTier:   strings.ToLower(strings.TrimSpace(entry.ResolvedTier)),
-		ResolvedEffort: strings.ToLower(strings.TrimSpace(entry.ResolvedEffort)),
+		Timestamp:      truncateUTF8Runes(strings.TrimSpace(redacted.Timestamp), maxTelemetryFieldRunes),
+		TreeHash:       truncateUTF8Runes(strings.TrimSpace(redacted.TreeHash), maxTelemetryFieldRunes),
+		Domain:         truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.Domain)), maxTelemetryFieldRunes),
+		LoadedSkill:    truncateUTF8Runes(strings.TrimSpace(redacted.LoadedSkill), maxTelemetryFieldRunes),
+		Model:          truncateUTF8Runes(strings.TrimSpace(redacted.Model), maxTelemetryFieldRunes),
+		ResolvedTier:   truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.ResolvedTier)), maxTelemetryFieldRunes),
+		ResolvedEffort: truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.ResolvedEffort)), maxTelemetryFieldRunes),
 	}
 	if norm.Timestamp == "" {
 		norm.Timestamp = time.Now().UTC().Format(time.RFC3339)
 	}
-	entries = append(entries, norm.RedactedCopy())
+	entries = append(entries, norm)
 	if len(entries) > maxObservedSpawns {
 		entries = entries[len(entries)-maxObservedSpawns:]
 	}
 	doc := observedSpawnLog{
 		SchemaVersion: CurrentSchemaVersion,
 		Entries:       entries,
+	}
+	for len(doc.Entries) > 0 {
+		payload, merr := prescreens.MarshalJSONNoEscape(doc)
+		if merr != nil {
+			return wrapReceiptError(merr, "unable to encode observed spawn log JSON: %s", prescreens.RedactSecretsInText(merr.Error()))
+		}
+		if int64(len(payload)+1) <= maxReceiptBytes {
+			break
+		}
+		doc.Entries = doc.Entries[1:]
 	}
 	_, err = writeJSONToStore(loc, spawnLogFileName, "observed spawn log", doc)
 	return err
@@ -1547,8 +1585,16 @@ func WriteCoordinatorAckPending(repoRoot, mode string, pending CoordinatorAckPen
 	if err != nil {
 		return err
 	}
+	pending = pending.RedactedCopy()
 	pending.SchemaVersion = CurrentSchemaVersion
-	if strings.TrimSpace(pending.CreatedAt) == "" {
+	pending.SessionID = truncateUTF8Runes(strings.TrimSpace(pending.SessionID), maxTelemetryFieldRunes)
+	pending.Event = truncateUTF8Runes(strings.TrimSpace(pending.Event), maxTelemetryFieldRunes)
+	pending.Phase = truncateUTF8Runes(strings.TrimSpace(pending.Phase), maxTelemetryFieldRunes)
+	pending.Tier = truncateUTF8Runes(strings.TrimSpace(pending.Tier), maxTelemetryFieldRunes)
+	pending.Effort = truncateUTF8Runes(strings.TrimSpace(pending.Effort), maxTelemetryFieldRunes)
+	pending.Reason = truncateUTF8Runes(strings.TrimSpace(pending.Reason), maxTelemetryFieldRunes)
+	pending.CreatedAt = truncateUTF8Runes(strings.TrimSpace(pending.CreatedAt), maxTelemetryFieldRunes)
+	if pending.CreatedAt == "" {
 		pending.CreatedAt = time.Now().UTC().Format(time.RFC3339)
 	}
 	_, err = writeJSONToStore(loc, coordinatorAckFileName, "coordinator ack pending latch", pending)

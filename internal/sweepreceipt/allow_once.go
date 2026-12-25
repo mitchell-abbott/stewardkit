@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
@@ -202,6 +203,9 @@ func GrantAllowOnce(ctx context.Context, repoRoot string, opts AllowOnceOptions)
 	reason := strings.TrimSpace(opts.Reason)
 	if reason == "" {
 		return nil, newReceiptError("allow-once reason must be non-empty")
+	}
+	if utf8.RuneCountInString(reason) > maxReasonRunes {
+		return nil, newReceiptError("allow-once reason exceeds maximum length of %d characters", maxReasonRunes)
 	}
 
 	action := strings.TrimSpace(opts.Action)

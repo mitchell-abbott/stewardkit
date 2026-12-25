@@ -432,61 +432,6 @@ func buildCompactPreResolvedGit(
 	}
 }
 
-func compactIsSecurityBarField(raw string) bool {
-	low := strings.ToLower(strings.TrimSpace(raw))
-	if low == "" {
-		return false
-	}
-	if strings.Contains(low, "safety") || strings.Contains(low, "security") {
-		return true
-	}
-	for _, prefix := range []string{"3", "#3", "bar 3", "bar #3", "bar3"} {
-		if low == prefix {
-			return true
-		}
-		if strings.HasPrefix(low, prefix) && len(low) > len(prefix) {
-			next := low[len(prefix)]
-			if next == ' ' || next == ':' || next == '-' || next == '(' || next == '/' {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func compactIsSecurityFindingID(raw string) bool {
-	up := strings.ToUpper(strings.TrimSpace(raw))
-	if up == "" {
-		return false
-	}
-	if strings.Contains(up, "SECURITY") {
-		return true
-	}
-	if up == "SEC" || strings.HasPrefix(up, "SEC-") || strings.HasPrefix(up, "SEC_") {
-		return true
-	}
-	if strings.HasPrefix(up, "SEC") && len(up) > 3 && up[3] >= '0' && up[3] <= '9' {
-		return true
-	}
-	return strings.Contains(up, "-SEC-") || strings.Contains(up, "_SEC_") ||
-		strings.HasSuffix(up, "-SEC") || strings.HasSuffix(up, "_SEC")
-}
-
-func compactHasOpenSecurityFinding(items []findings.FindingItem) bool {
-	for _, item := range items {
-		cat := strings.ToLower(strings.TrimSpace(item.Category))
-		if cat != "open" && cat != "followup" {
-			continue
-		}
-		if compactIsSecurityBarField(item.Bar) ||
-			compactIsSecurityFindingID(item.ID) ||
-			strings.Contains(strings.ToLower(strings.TrimSpace(item.Summary)), "security") {
-			return true
-		}
-	}
-	return false
-}
-
 func compactReceiptHasKeptSecurityFindings(rec *sweepreceipt.SweepReceipt) bool {
 	if rec == nil {
 		return false
@@ -495,7 +440,7 @@ func compactReceiptHasKeptSecurityFindings(rec *sweepreceipt.SweepReceipt) bool 
 		if st.Pass != sweepreceipt.PassSecurityAudit {
 			continue
 		}
-		if st.Findings > 0 {
+		if st.Findings != 0 {
 			return true
 		}
 		tally := strings.TrimSpace(st.SeverityTally)
@@ -633,22 +578,19 @@ func BuildCompactReminder(
 	}
 
 	openFindingsCount := 0
-	if strings.ToLower(strings.TrimSpace(cfg.Profile)) != "light" {
-		if (cfg.Mode == config.ModeProject && cfg.Docs.Findings != "") ||
-			(cfg.Mode == config.ModeGlobal && cfg.Projectless.StateMode == "external") {
-			listOpts := findings.ListOptions{
-				StatusFilter: "all",
-				HomeDir:      opts.HomeDir,
-			}
-			if branch != "" {
-				b := branch
-				listOpts.Branch = &b
-			}
-			if listRes, lerr := findings.ListFindings(ctx, storeRepo, listOpts); lerr == nil && listRes != nil {
-				openFindingsCount = listRes.OpenCount
-				if !keptSecurityFindings && compactHasOpenSecurityFinding(listRes.Items) {
-					keptSecurityFindings = true
-				}
+	if strings.ToLower(strings.TrimSpace(cfg.Profile)) != "light" && findings.HasActiveLedger(cfg) {
+		listOpts := findings.ListOptions{
+			StatusFilter: "all",
+			HomeDir:      opts.HomeDir,
+		}
+		if branch != "" {
+			b := branch
+			listOpts.Branch = &b
+		}
+		if listRes, lerr := findings.ListFindings(ctx, storeRepo, listOpts); lerr == nil && listRes != nil {
+			openFindingsCount = listRes.OpenCount
+			if !keptSecurityFindings && findings.HasOpenSecurityFinding(listRes.Items) {
+				keptSecurityFindings = true
 			}
 		}
 	}

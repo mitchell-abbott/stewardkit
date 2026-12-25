@@ -166,6 +166,14 @@ func writeJSONToStore(loc storeLocation, fileName, label string, value any) (str
 		return "", wrapReceiptError(merr, "unable to encode %s JSON: %s", label, prescreens.RedactSecretsInText(merr.Error()))
 	}
 	payload = append(payload, '\n')
+	if int64(len(payload)) > maxReceiptBytes {
+		return "", newReceiptError(
+			"%s JSON exceeds maximum size of %d bytes (got %d bytes)",
+			label,
+			maxReceiptBytes,
+			len(payload),
+		)
+	}
 
 	relPath := path.Join("stewardkit", "repos", loc.repoID, "sweeps", fileName)
 	if werr := fsutil.WriteFileAtomicInRoot(resolvedBase, relPath, payload, receiptStoreFilePerm); werr != nil {

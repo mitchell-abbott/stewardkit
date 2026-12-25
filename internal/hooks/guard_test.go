@@ -11092,6 +11092,23 @@ func TestEvaluateGuard_CoordinatorAckLatchLifecycleC2(t *testing.T) {
 		}
 	}
 
+	// CR-3: SubagentStop / subagent_stop passed via opts.Event (with stdin omitting hook_event_name)
+	// MUST preserve coordinator_ack_pending.json.
+	for _, ev := range []string{"SubagentStop", "subagent_stop"} {
+		payloadNoEvent := []byte(fmt.Sprintf(`{"session_id":"lead-sess-1","cwd":%q}`, repo))
+		if sDec, sErr := EvaluateGuard(ctx, repo, payloadNoEvent, GuardOptions{
+			Event:   ev,
+			Format:  HookFormatCursor,
+			HomeDir: home,
+			Env:     env,
+		}); sErr != nil || sDec.Decision != GuardDecisionAllow {
+			t.Fatalf("opts.Event=%s: unexpected Stop result (%+v, %v)", ev, sDec, sErr)
+		}
+		if stillBlocked, bErr := EvaluateGuard(ctx, repo, spawnPayload, opts); bErr != nil || stillBlocked.Decision != GuardDecisionDeny || stillBlocked.Rule != "coordinator_pause_required" {
+			t.Fatalf("opts.Event=%s: subagent stop via opts.Event prematurely cleared lead latch, got (%+v, %v)", ev, stillBlocked, bErr)
+		}
+	}
+
 	// 2b. F2 Vector B: Antigravity PreToolUse spawn with empty conversationId when STEWARDKIT_LEAD_CONVERSATION_ID is set is non-lead (must not hit coordinator_pause_required).
 	agyNonLeadSpawnPayload := []byte(fmt.Sprintf(
 		`{"hookEventName":"PreToolUse","toolName":"invoke_subagent","toolInput":{"model":"opus","prompt":"Read .stewardkit/specialists/code-review/SKILL.md and cite Loaded skill: stewardkit-tailored-code-review (.stewardkit/specialists/code-review/SKILL.md) [tailored]."},"cwd":%q}`,

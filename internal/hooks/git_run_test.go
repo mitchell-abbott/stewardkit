@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1292,6 +1293,201 @@ func TestPreCommitAutoFixVerifyReceiptProfiles(t *testing.T) {
 				if fvPass := findHookCheck(t, resClean.Checks, "fix_verify_receipt"); fvPass.Status != checks.StatusPass {
 					t.Errorf("strict after fix-verify stamp = %+v, want PASS", fvPass)
 				}
+			}
+		})
+	}
+}
+
+func TestRunGitHook_PreCommitFixVerifyFailClosedSEC1(t *testing.T) {
+	ctx := context.Background()
+
+	setupRepo := func(t *testing.T, profile string) (repo, home string, env map[string]string, cfg *config.Config, headSHA, treeHash, receiptPath string) {
+		t.Helper()
+		toml := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "`+profile+`"`, 1)
+		repo, home, env = initTestGitRepo(t, toml)
+		var err error
+		cfg, err = config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		runTestGit(t, repo, "checkout", "-b", "feat/sec1-"+profile, "main")
+		writeTestFile(t, filepath.Join(repo, "app.go"), "package main\nfunc f() int { return 1 }\n", 0o644)
+		runTestGit(t, repo, "add", "app.go")
+		runTestGit(t, repo, "commit", "-m", "initial feature commit")
+		headSHA = runTestGit(t, repo, "rev-parse", "HEAD")
+
+		var zeroExit bool
+		treeHash, zeroExit, err = sweepreceipt.ComputeNonExemptTreeHash(ctx, repo, "main", headSHA, cfg)
+		if err != nil || zeroExit {
+			t.Fatalf("ComputeNonExemptTreeHash = (%q, %v, %v)", treeHash, zeroExit, err)
+		}
+		receiptPath, err = sweepreceipt.RecordPendingReceipt(
+			repo, "main", headSHA, treeHash, false,
+			[]string{sweepreceipt.PassCodeReview, sweepreceipt.PassTriage},
+			cfg, config.ResolveOptions{HomeDir: home, Env: env},
+		)
+		if err != nil {
+			t.Fatalf("RecordPendingReceipt: %v", err)
+		}
+
+		// Stage a Round 2 edit so pre-commit evaluates fix_verify_receipt.
+		writeTestFile(t, filepath.Join(repo, "app.go"), "package main\nfunc f() int { return 2 }\n", 0o644)
+		runTestGit(t, repo, "add", "app.go")
+		return repo, home, env, cfg, headSHA, treeHash, receiptPath
+	}
+
+	// Negative control: benign absent Round 1 receipt continues to skip fix_verify_receipt cleanly.
+	t.Run("benign_absent_round1_receipt_skips_cleanly", func(t *testing.T) {
+		repo, home, env, _, _, _, receiptPath := setupRepo(t, "strict")
+		if err := os.Remove(receiptPath); err != nil {
+			t.Fatalf("remove receipt: %v", err)
+		}
+		res, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("RunGitHook: %v", err)
+		}
+		for _, c := range res.Checks {
+			if c.Name == "fix_verify_receipt" {
+				t.Fatalf("expected no fix_verify_receipt when Round 1 receipt is absent, got %+v", c)
+			}
+		}
+	})
+
+	cases := []struct {
+		name       string
+		wantDetail string
+		tamper     func(t *testing.T, receiptPath, treeHash string)
+	}{
+		{
+			name:       "corrupt_json_receipt",
+			wantDetail: "corrupt sweep receipt json",
+			tamper: func(t *testing.T, receiptPath, _ string) {
+				t.Helper()
+				writeTestFile(t, receiptPath, "{corrupt json", 0o600)
+			},
+		},
+		{
+			name:       "wrong_schema_version",
+			wantDetail: "schema_version 999",
+			tamper: func(t *testing.T, receiptPath, treeHash string) {
+				t.Helper()
+				writeTestFile(t, receiptPath, `{"schema_version":999,"non_exempt_tree_hash":"`+treeHash+`","stamps":[]}`, 0o600)
+			},
+		},
+		{
+			name:       "mismatched_non_exempt_tree_hash",
+			wantDetail: "tree hash mismatch",
+			tamper: func(t *testing.T, receiptPath, _ string) {
+				t.Helper()
+				writeTestFile(t, receiptPath, `{"schema_version":`+strconv.Itoa(sweepreceipt.CurrentSchemaVersion)+`,"non_exempt_tree_hash":"0000000000000000000000000000000000000000000000000000000000000000","stamps":[]}`, 0o600)
+			},
+		},
+		{
+			name:       "oversize_receipt_over_256kib",
+			wantDetail: "exceeds maximum allowed size",
+			tamper: func(t *testing.T, receiptPath, treeHash string) {
+				t.Helper()
+				pad := strings.Repeat("a", 260*1024)
+				writeTestFile(t, receiptPath, `{"schema_version":`+strconv.Itoa(sweepreceipt.CurrentSchemaVersion)+`,"non_exempt_tree_hash":"`+treeHash+`","base_ref":"`+pad+`","stamps":[]}`, 0o600)
+			},
+		},
+		{
+			name:       "symlinked_receipt_file",
+			wantDetail: "symlink",
+			tamper: func(t *testing.T, receiptPath, _ string) {
+				t.Helper()
+				target := filepath.Join(t.TempDir(), "outside.json")
+				writeTestFile(t, target, `{"schema_version":`+strconv.Itoa(sweepreceipt.CurrentSchemaVersion)+`,"stamps":[]}`, 0o600)
+				if err := os.Remove(receiptPath); err != nil {
+					t.Fatalf("remove receipt: %v", err)
+				}
+				if err := os.Symlink(target, receiptPath); err != nil {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+			},
+		},
+		{
+			name:       "corrupt_spawn_log_json",
+			wantDetail: "corrupt observed spawn log json",
+			tamper: func(t *testing.T, receiptPath, _ string) {
+				t.Helper()
+				spawnLogPath := filepath.Join(filepath.Dir(receiptPath), "spawn_log.json")
+				writeTestFile(t, spawnLogPath, "{not valid json", 0o600)
+			},
+		},
+		{
+			name:       "tampered_negative_findings",
+			wantDetail: "missing a --pre-commit fix-verify stamp",
+			tamper: func(t *testing.T, receiptPath, treeHash string) {
+				t.Helper()
+				raw := `{"schema_version":` + strconv.Itoa(sweepreceipt.CurrentSchemaVersion) + `,"non_exempt_tree_hash":"` + treeHash + `","required_review_passes":["code-review"],"stamps":[{"pass":"code-review","agent_id":"rev-1","loaded_skill":"backend","findings":-1,"severity_tally":"0/0/0/0"}]}`
+				writeTestFile(t, receiptPath, raw, 0o600)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. strict -> StatusFail + Blocked (and STEWARDKIT_SKIP_FIX_VERIFY=1 still honors owner skip).
+			repo, home, env, _, _, treeHash, receiptPath := setupRepo(t, "strict")
+			tc.tamper(t, receiptPath, treeHash)
+
+			resStrict, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: env})
+			if err != nil {
+				t.Fatalf("strict RunGitHook: %v", err)
+			}
+			fvStrict := findHookCheck(t, resStrict.Checks, "fix_verify_receipt")
+			if fvStrict.Status != checks.StatusFail || !resStrict.Blocked {
+				t.Fatalf("strict %s: fix_verify_receipt = (%+v, blocked=%v), want FAIL+blocked", tc.name, fvStrict, resStrict.Blocked)
+			}
+			if !strings.Contains(strings.ToLower(fvStrict.Detail), tc.wantDetail) {
+				t.Fatalf("strict %s: detail = %q, want substring %q", tc.name, fvStrict.Detail, tc.wantDetail)
+			}
+
+			skipEnv := make(map[string]string, len(env)+1)
+			for k, v := range env {
+				skipEnv[k] = v
+			}
+			skipEnv["STEWARDKIT_SKIP_FIX_VERIFY"] = "1"
+			resSkip, err := RunGitHook(ctx, repo, "pre-commit", nil, nil, GitHookOptions{HomeDir: home, Env: skipEnv})
+			if err != nil {
+				t.Fatalf("strict skip RunGitHook: %v", err)
+			}
+			if fvSkip := findHookCheck(t, resSkip.Checks, "fix_verify_receipt"); fvSkip.Status != checks.StatusPass {
+				t.Fatalf("strict %s + STEWARDKIT_SKIP_FIX_VERIFY=1: fix_verify_receipt = %+v, want PASS", tc.name, fvSkip)
+			}
+
+			// 2. standard -> StatusWarn + !Blocked; standard + STEWARDKIT_REQUIRE_FIX_VERIFY=1 -> StatusFail + Blocked.
+			repoStd, homeStd, envStd, _, _, treeHashStd, receiptPathStd := setupRepo(t, "standard")
+			tc.tamper(t, receiptPathStd, treeHashStd)
+
+			resStd, err := RunGitHook(ctx, repoStd, "pre-commit", nil, nil, GitHookOptions{HomeDir: homeStd, Env: envStd})
+			if err != nil {
+				t.Fatalf("standard RunGitHook: %v", err)
+			}
+			fvStd := findHookCheck(t, resStd.Checks, "fix_verify_receipt")
+			if fvStd.Status != checks.StatusWarn || resStd.Blocked {
+				t.Fatalf("standard %s: fix_verify_receipt = (%+v, blocked=%v), want WARN+!blocked", tc.name, fvStd, resStd.Blocked)
+			}
+			if !strings.Contains(strings.ToLower(fvStd.Detail), tc.wantDetail) {
+				t.Fatalf("standard %s: detail = %q, want substring %q", tc.name, fvStd.Detail, tc.wantDetail)
+			}
+
+			reqEnv := make(map[string]string, len(envStd)+1)
+			for k, v := range envStd {
+				reqEnv[k] = v
+			}
+			reqEnv["STEWARDKIT_REQUIRE_FIX_VERIFY"] = "1"
+			resReq, err := RunGitHook(ctx, repoStd, "pre-commit", nil, nil, GitHookOptions{HomeDir: homeStd, Env: reqEnv})
+			if err != nil {
+				t.Fatalf("standard require RunGitHook: %v", err)
+			}
+			fvReq := findHookCheck(t, resReq.Checks, "fix_verify_receipt")
+			if fvReq.Status != checks.StatusFail || !resReq.Blocked {
+				t.Fatalf("standard+require %s: fix_verify_receipt = (%+v, blocked=%v), want FAIL+blocked", tc.name, fvReq, resReq.Blocked)
+			}
+			if !strings.Contains(strings.ToLower(fvReq.Detail), tc.wantDetail) {
+				t.Fatalf("standard+require %s: detail = %q, want substring %q", tc.name, fvReq.Detail, tc.wantDetail)
 			}
 		})
 	}

@@ -5006,3 +5006,172 @@ func TestFindingsHygieneIntegrityAndNonConvergence(t *testing.T) {
 		}
 	})
 }
+
+func TestHasOpenSecurityFindingAndActiveLedger(t *testing.T) {
+	t.Parallel()
+
+	t.Run("HasOpenSecurityFinding", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name  string
+			items []FindingItem
+			want  bool
+		}{
+			{
+				name:  "empty",
+				items: nil,
+				want:  false,
+			},
+			{
+				name: "closed_and_dropped_security_ignored",
+				items: []FindingItem{
+					{ID: "SEC-1", Bar: "#3", Summary: "security issue", Category: "closed"},
+					{ID: "SEC-2", Bar: "safety", Summary: "security bypass", Category: "dropped"},
+				},
+				want: false,
+			},
+			{
+				name: "open_bar_hash3",
+				items: []FindingItem{
+					{ID: "R1-1", Bar: "#3", Summary: "path check", Category: "open"},
+				},
+				want: true,
+			},
+			{
+				name: "open_bar_3_with_delim",
+				items: []FindingItem{
+					{ID: "R1-1", Bar: "Bar #3: bypass", Summary: "check", Category: "open"},
+				},
+				want: true,
+			},
+			{
+				name: "open_bar_safety_and_security",
+				items: []FindingItem{
+					{ID: "R1-1", Bar: "Safety bypass", Summary: "check", Category: "open"},
+				},
+				want: true,
+			},
+			{
+				name: "followup_bar_security",
+				items: []FindingItem{
+					{ID: "R1-1", Bar: "Security gate", Summary: "follow up", Category: "followup"},
+				},
+				want: true,
+			},
+			{
+				name: "open_bar_non_matching_prefix_30",
+				items: []FindingItem{
+					{ID: "R1-1", Bar: "30", Summary: "unrelated", Category: "open"},
+				},
+				want: false,
+			},
+			{
+				name: "open_id_sec_dash",
+				items: []FindingItem{
+					{ID: "SEC-12", Bar: "#1", Summary: "bug", Category: "open"},
+				},
+				want: true,
+			},
+			{
+				name: "open_id_sec_digit",
+				items: []FindingItem{
+					{ID: "SEC1", Bar: "#1", Summary: "bug", Category: "open"},
+				},
+				want: true,
+			},
+			{
+				name: "followup_id_suffix_sec",
+				items: []FindingItem{
+					{ID: "R2-SEC", Bar: "#1", Summary: "bug", Category: "followup"},
+				},
+				want: true,
+			},
+			{
+				name: "open_id_non_matching_section",
+				items: []FindingItem{
+					{ID: "SECTION-1", Bar: "#1", Summary: "bug", Category: "open"},
+				},
+				want: false,
+			},
+			{
+				name: "open_summary_security",
+				items: []FindingItem{
+					{ID: "R1-4", Bar: "#1", Summary: "Hardening security boundary", Category: "open"},
+				},
+				want: true,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				if got := HasOpenSecurityFinding(tc.items); got != tc.want {
+					t.Errorf("HasOpenSecurityFinding(%+v) = %v, want %v", tc.items, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("HasActiveLedger", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			cfg  *config.Config
+			want bool
+		}{
+			{
+				name: "nil_config",
+				cfg:  nil,
+				want: false,
+			},
+			{
+				name: "project_with_findings",
+				cfg: &config.Config{
+					Mode: config.ModeProject,
+					Docs: config.DocsConfig{Findings: "docs/findings.md"},
+				},
+				want: true,
+			},
+			{
+				name: "project_empty_findings",
+				cfg: &config.Config{
+					Mode: config.ModeProject,
+					Docs: config.DocsConfig{Findings: "   "},
+				},
+				want: false,
+			},
+			{
+				name: "global_external",
+				cfg: &config.Config{
+					Mode:        config.ModeGlobal,
+					Projectless: config.ProjectlessConfig{StateMode: "external"},
+				},
+				want: true,
+			},
+			{
+				name: "global_chat",
+				cfg: &config.Config{
+					Mode:        config.ModeGlobal,
+					Projectless: config.ProjectlessConfig{StateMode: "chat"},
+				},
+				want: false,
+			},
+			{
+				name: "excluded",
+				cfg: &config.Config{
+					Mode:        config.ModeExcluded,
+					Docs:        config.DocsConfig{Findings: "docs/findings.md"},
+					Projectless: config.ProjectlessConfig{StateMode: "external"},
+				},
+				want: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				if got := HasActiveLedger(tc.cfg); got != tc.want {
+					t.Errorf("HasActiveLedger(%+v) = %v, want %v", tc.cfg, got, tc.want)
+				}
+			})
+		}
+	})
+}

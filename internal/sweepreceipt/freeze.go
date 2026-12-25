@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
@@ -154,6 +155,11 @@ func AcquireFreeze(ctx context.Context, repoRoot string, opts FreezeOptions) (*F
 		return nil, err
 	}
 
+	reason := strings.TrimSpace(opts.Reason)
+	if utf8.RuneCountInString(reason) > maxReasonRunes {
+		return nil, newReceiptError("freeze reason exceeds maximum length of %d characters", maxReasonRunes)
+	}
+
 	loc, storeRepo, err := resolveStoreLocationForMode(repoRoot, cfg.Mode, resolveOpts)
 	if err != nil {
 		return nil, err
@@ -201,7 +207,7 @@ func AcquireFreeze(ctx context.Context, repoRoot string, opts FreezeOptions) (*F
 		HeadSHA:           resolvedHead,
 		NonExemptTreeHash: treeHash,
 		FrozenAt:          nowFn().UTC().Format(time.RFC3339),
-		Reason:            strings.TrimSpace(opts.Reason),
+		Reason:            reason,
 	}
 
 	freezePath, err := writeJSONToStore(loc, freezeFileName, "sweep freeze lockfile", state)
