@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -223,6 +224,15 @@ func NormalizeHookFormat(raw string) (string, error) {
 		prescreens.RedactSecretsInText(raw),
 		strings.Join(SupportedHookFormats(), ", "),
 	)
+}
+
+func isSubagentStopEvent(raw string) bool {
+	switch strings.TrimSpace(raw) {
+	case "subagentStop", "subagent_stop":
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizeGuardEventName(raw string) string {
@@ -488,6 +498,7 @@ func parseCursorStdinPayload(trimmed []byte) (GuardInput, error) {
 		ConversationID:     firstNonEmptyString(cur.ConversationID, cur.SessionID),
 		ContinuationActive: cur.ContinuationActive || cur.StopHookActive,
 		Cwd:                cwd,
+		isSubagentStop:     isSubagentStopEvent(rawEvent),
 	}, nil
 }
 
@@ -556,6 +567,7 @@ func parseWindsurfStdinPayload(trimmed []byte) (GuardInput, error) {
 		ConversationID:     firstNonEmptyString(ws.TrajectoryID, ws.ExecutionID),
 		ContinuationActive: ws.ContinuationActive || ws.StopHookActive,
 		Cwd:                cwd,
+		isSubagentStop:     isSubagentStopEvent(action),
 	}, nil
 }
 
@@ -587,6 +599,7 @@ func parseCopilotStdinPayload(trimmed []byte) (GuardInput, error) {
 		ConversationID:     firstNonEmptyString(cp.SessionID, cp.SnakeSessionID),
 		ContinuationActive: cp.ContinuationActive || cp.StopHookActive,
 		Cwd:                strings.TrimSpace(cp.Cwd),
+		isSubagentStop:     isSubagentStopEvent(rawEvent),
 	}, nil
 }
 
@@ -653,6 +666,7 @@ func parseClineStdinPayload(trimmed []byte) (GuardInput, error) {
 		ConversationID:     strings.TrimSpace(cl.TaskID),
 		ContinuationActive: cl.ContinuationActive,
 		Cwd:                cwd,
+		isSubagentStop:     isSubagentStopEvent(rawEvent),
 	}, nil
 }
 
@@ -691,6 +705,7 @@ func parseHermesStdinPayload(trimmed []byte) (GuardInput, error) {
 		ConversationID:     strings.TrimSpace(hm.SessionID),
 		ContinuationActive: hm.ContinuationActive || hm.StopHookActive,
 		Cwd:                strings.TrimSpace(hm.Cwd),
+		isSubagentStop:     isSubagentStopEvent(rawEvent),
 	}, nil
 }
 
@@ -740,8 +755,9 @@ func parseGuardStdinPayload(rawStdin []byte, explicitFormat string) (GuardInput,
 				toolInput = agy.ToolCall.Args
 			}
 		}
+		rawEvent := firstNonEmptyString(agy.HookEventName, agy.SnakeEvent)
 		return GuardInput{
-			HookEventName:      normalizeGuardEventName(firstNonEmptyString(agy.HookEventName, agy.SnakeEvent)),
+			HookEventName:      normalizeGuardEventName(rawEvent),
 			ToolName:           toolName,
 			ToolInput:          toolInput,
 			ToolResponse:       agy.ToolResponse,
@@ -753,6 +769,7 @@ func parseGuardStdinPayload(rawStdin []byte, explicitFormat string) (GuardInput,
 			FullyIdle:          agy.FullyIdle,
 			Cwd:                cwd,
 			antigravityFormat:  true,
+			isSubagentStop:     isSubagentStopEvent(rawEvent),
 		}, HookFormatAntigravity, nil
 
 	case HookFormatCursor:
@@ -788,6 +805,7 @@ func parseGuardStdinPayload(rawStdin []byte, explicitFormat string) (GuardInput,
 			return GuardInput{}, "", wrapHooksError(jerr, "invalid guard hook stdin JSON: %s", prescreens.RedactSecretsInText(jerr.Error()))
 		}
 		input := compat.GuardInput
+		input.isSubagentStop = isSubagentStopEvent(input.HookEventName)
 		input.HookEventName = normalizeGuardEventName(input.HookEventName)
 		if strings.TrimSpace(input.ToolName) == "" && strings.TrimSpace(compat.CamelToolName) != "" {
 			input.ToolName = strings.TrimSpace(compat.CamelToolName)
@@ -848,11 +866,37 @@ func evaluateStopHook(
 
 	// Yielding the coordinator turn to the user automatically clears any pending
 	// coordinator pause-and-verify latch so the next turn is never deadlocked.
-	_ = sweepreceipt.ClearCoordinatorAckPending(resolvedRoot, config.ResolveOptions{
-		HomeDir:  opts.HomeDir,
-		Env:      opts.Env,
-		Platform: opts.Platform,
-	})
+	// Only lead Stop events (never subagentStop/subagent_stop, non-empty AgentType,
+	// non-lead Antigravity conversationId, or mismatched SessionID) may clear it.
+	canClearLatch := !input.isSubagentStop && strings.TrimSpace(input.AgentType) == ""
+	if canClearLatch && effectiveFormat == HookFormatAntigravity {
+		leadConvID := strings.TrimSpace(lookupEnv(opts.Env, "STEWARDKIT_LEAD_CONVERSATION_ID"))
+		if leadConvID != "" && strings.TrimSpace(input.ConversationID) != leadConvID {
+			canClearLatch = false
+		}
+	}
+	if canClearLatch {
+		resolveOpts := config.ResolveOptions{
+			HomeDir:  opts.HomeDir,
+			Env:      opts.Env,
+			Platform: opts.Platform,
+		}
+		inputSessionID := firstNonEmptyString(input.SessionID, input.ConversationID)
+		if inputSessionID != "" {
+			now := time.Now().UTC()
+			if opts.Now != nil {
+				now = opts.Now().UTC()
+			}
+			if pending, active, rerr := sweepreceipt.ReadCoordinatorAckPending(resolvedRoot, cfg.Mode, now, resolveOpts); rerr == nil && active && pending != nil {
+				if pendingSID := strings.TrimSpace(pending.SessionID); pendingSID != "" && pendingSID != inputSessionID {
+					canClearLatch = false
+				}
+			}
+		}
+		if canClearLatch {
+			_ = sweepreceipt.ClearCoordinatorAckPending(resolvedRoot, cfg.Mode, resolveOpts)
+		}
+	}
 
 	freezeRes, freezeErr := sweepreceipt.ReadFreezeState(ctx, resolvedRoot, sweepreceipt.FreezeOptions{
 		HomeDir:  opts.HomeDir,

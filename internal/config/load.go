@@ -599,22 +599,32 @@ func inspectUserConfigPathWithDiagnostic(ucFile string) (bool, string, string, e
 			if _, lerr := os.Lstat(ucFile); errors.Is(lerr, os.ErrNotExist) {
 				if _, perr := os.Lstat(rawParent); errors.Is(perr, os.ErrNotExist) {
 					warn := fmt.Sprintf(
-						"user_config_inaccessible: unable to inspect %s (%v); personal settings such as specialists.tier_map may be hidden by sandbox permissions",
+						"user_config_inaccessible: unable to inspect %s (%s); personal settings such as specialists.tier_map may be hidden by sandbox permissions",
 						prescreens.RedactSecretsInText(ucFile),
-						resolveErr,
+						prescreens.RedactSecretsInText(resolveErr.Error()),
 					)
 					return false, "", warn, nil
 				}
 			}
 		}
-		return false, "", "", wrapConfigError(resolveErr, "unable to inspect user config parent directory %s: %v", rawParent, resolveErr)
+		return false, "", "", wrapConfigError(
+			resolveErr,
+			"unable to inspect user config parent directory %s: %s",
+			prescreens.RedactSecretsInText(rawParent),
+			prescreens.RedactSecretsInText(resolveErr.Error()),
+		)
 	}
 
 	resolvedFile := filepath.Join(resolvedParent, filepath.Base(ucFile))
 	if _, err := os.Lstat(resolvedFile); err == nil {
 		return true, resolvedFile, "", nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, "", "", wrapConfigError(err, "unable to inspect user config path %s: %v", ucFile, err)
+		return false, "", "", wrapConfigError(
+			err,
+			"unable to inspect user config path %s: %s",
+			prescreens.RedactSecretsInText(ucFile),
+			prescreens.RedactSecretsInText(err.Error()),
+		)
 	}
 
 	immediateParent := resolvedParent
@@ -634,14 +644,19 @@ func inspectUserConfigPathWithDiagnostic(ucFile string) (bool, string, string, e
 			// above an absent stewardkit/ dir onto a protected ancestor like ~/.config.
 			if cur != immediateParent && errors.Is(lerr, os.ErrPermission) {
 				warn := fmt.Sprintf(
-					"user_config_inaccessible: unable to inspect ancestor %s for %s (%v); personal settings such as specialists.tier_map may be hidden by sandbox permissions",
+					"user_config_inaccessible: unable to inspect ancestor %s for %s (%s); personal settings such as specialists.tier_map may be hidden by sandbox permissions",
 					prescreens.RedactSecretsInText(cur),
 					prescreens.RedactSecretsInText(ucFile),
-					lerr,
+					prescreens.RedactSecretsInText(lerr.Error()),
 				)
 				return false, "", warn, nil
 			}
-			return false, "", "", wrapConfigError(lerr, "unable to inspect user config parent directory %s: %v", cur, lerr)
+			return false, "", "", wrapConfigError(
+				lerr,
+				"unable to inspect user config parent directory %s: %s",
+				prescreens.RedactSecretsInText(cur),
+				prescreens.RedactSecretsInText(lerr.Error()),
+			)
 		}
 
 		sinfo, serr := os.Stat(cur)
@@ -650,10 +665,16 @@ func inspectUserConfigPathWithDiagnostic(ucFile string) (bool, string, string, e
 			if linfo.Mode()&os.ModeSymlink != 0 {
 				kind = "broken symlink"
 			}
-			return false, "", "", wrapConfigError(serr, "user config parent directory %s is a %s: %v", cur, kind, serr)
+			return false, "", "", wrapConfigError(
+				serr,
+				"user config parent directory %s is a %s: %s",
+				prescreens.RedactSecretsInText(cur),
+				kind,
+				prescreens.RedactSecretsInText(serr.Error()),
+			)
 		}
 		if !sinfo.IsDir() {
-			return false, "", "", newConfigError("user config parent directory %s is not a directory", cur)
+			return false, "", "", newConfigError("user config parent directory %s is not a directory", prescreens.RedactSecretsInText(cur))
 		}
 		return false, "", "", nil
 	}

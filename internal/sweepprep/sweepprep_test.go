@@ -8658,13 +8658,64 @@ func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t
 			t.Errorf("CoordinatorRecommendation.Phase = %q, want escalated for SameSpotConflict", rep.SpecialistRouting.CoordinatorRecommendation.Phase)
 		}
 
-		// Unit-test helper invariants directly for KeptSecurityFindings and Round inference.
-		if !hasOpenSecurityFinding([]findings.FindingItem{{ID: "F1", Category: "security-audit", Status: "open"}}) {
-			t.Errorf("hasOpenSecurityFinding should return true for open security-audit finding")
-		}
-		if hasOpenSecurityFinding([]findings.FindingItem{{ID: "F2", Category: "security-audit", Status: "closed"}}) {
-			t.Errorf("hasOpenSecurityFinding should return false for closed security finding")
-		}
+		// End-to-end findings.ListFindings test for hasOpenSecurityFinding against real docs/findings.md ledgers.
+		t.Run("hasOpenSecurityFinding_end_to_end_ledger", func(t *testing.T) {
+			cases := []struct {
+				name   string
+				ledger string
+				want   bool
+			}{
+				{
+					name:   "open_security_finding_bar_3",
+					ledger: "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `SEC-1` | Keep | Bar #3 (High) | Open | Missing root confinement |\n",
+					want:   true,
+				},
+				{
+					name:   "followup_security_finding",
+					ledger: "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `F-2` | Keep | Bar #1 | Follow-up | Harden security header validation |\n",
+					want:   true,
+				},
+				{
+					name:   "closed_fixed_security_finding",
+					ledger: "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `SEC-3` | Keep | Bar #3 (High) | Fixed | Resolved security token leak |\n",
+					want:   false,
+				},
+				{
+					name:   "dropped_security_finding",
+					ledger: "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `SEC-4` | Dropped | Bar #3 (High) | Dropped | Hypothetical threat — Dropped: out of trust boundary |\n",
+					want:   false,
+				},
+				{
+					name:   "open_non_security_finding",
+					ledger: "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `F-5` | Keep | Bar #1 | Open | Off-by-one in pagination cursor |\n",
+					want:   false,
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					fRepo := t.TempDir()
+					if err := os.WriteFile(filepath.Join(fRepo, config.ConfigFilename), []byte("[stewardkit]\nschema_version = 1\nprofile = \"strict\"\n"), 0o644); err != nil {
+						t.Fatalf("write config: %v", err)
+					}
+					if err := os.MkdirAll(filepath.Join(fRepo, "docs"), 0o755); err != nil {
+						t.Fatalf("mkdir docs: %v", err)
+					}
+					if err := os.WriteFile(filepath.Join(fRepo, "docs", "findings.md"), []byte(tc.ledger), 0o644); err != nil {
+						t.Fatalf("write findings.md: %v", err)
+					}
+					listRes, err := findings.ListFindings(context.Background(), fRepo, findings.ListOptions{HomeDir: t.TempDir()})
+					if err != nil {
+						t.Fatalf("findings.ListFindings(%s): %v", tc.name, err)
+					}
+					if len(listRes.Items) == 0 {
+						t.Fatalf("findings.ListFindings(%s) parsed 0 items", tc.name)
+					}
+					if got := hasOpenSecurityFinding(listRes.Items); got != tc.want {
+						t.Errorf("hasOpenSecurityFinding(%s, items=%+v) = %v, want %v", tc.name, listRes.Items, got, tc.want)
+					}
+				})
+			}
+		})
 		if !receiptHasKeptSecurityFindings(&sweepreceipt.SweepReceipt{
 			Stamps: []sweepreceipt.PassStamp{{Pass: sweepreceipt.PassSecurityAudit, Findings: 1, SeverityTally: "0/1/0/0"}},
 		}) {

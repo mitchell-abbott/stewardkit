@@ -2915,13 +2915,55 @@ func runSweepSimplifyPhase(
 	return res, nil
 }
 
+func isSecurityBarField(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" {
+		return false
+	}
+	if strings.Contains(low, "safety") || strings.Contains(low, "security") {
+		return true
+	}
+	for _, prefix := range []string{"3", "#3", "bar 3", "bar #3", "bar3"} {
+		if low == prefix {
+			return true
+		}
+		if strings.HasPrefix(low, prefix) && len(low) > len(prefix) {
+			next := low[len(prefix)]
+			if next == ' ' || next == ':' || next == '-' || next == '(' || next == '/' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSecurityFindingID(raw string) bool {
+	up := strings.ToUpper(strings.TrimSpace(raw))
+	if up == "" {
+		return false
+	}
+	if strings.Contains(up, "SECURITY") {
+		return true
+	}
+	if up == "SEC" || strings.HasPrefix(up, "SEC-") || strings.HasPrefix(up, "SEC_") {
+		return true
+	}
+	if strings.HasPrefix(up, "SEC") && len(up) > 3 && up[3] >= '0' && up[3] <= '9' {
+		return true
+	}
+	return strings.Contains(up, "-SEC-") || strings.Contains(up, "_SEC_") ||
+		strings.HasSuffix(up, "-SEC") || strings.HasSuffix(up, "_SEC")
+}
+
 func hasOpenSecurityFinding(items []findings.FindingItem) bool {
 	for _, item := range items {
-		st := strings.ToLower(strings.TrimSpace(item.Status))
-		if st == "closed" || st == "dropped" {
+		cat := strings.ToLower(strings.TrimSpace(item.Category))
+		if cat != "open" && cat != "followup" {
 			continue
 		}
-		if strings.Contains(strings.ToLower(strings.TrimSpace(item.Category)), "security") {
+		if isSecurityBarField(item.Bar) ||
+			isSecurityFindingID(item.ID) ||
+			strings.Contains(strings.ToLower(strings.TrimSpace(item.Summary)), "security") {
 			return true
 		}
 	}

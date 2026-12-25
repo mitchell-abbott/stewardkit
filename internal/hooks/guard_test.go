@@ -7746,6 +7746,93 @@ func TestBatch2AConfigAntiTamperAndEveryCommitPRReceipt(t *testing.T) {
 			}
 		}
 
+		// F1 regression: set-tier --home .git, --home ., mid-freeze set-tier, and restricted subagents are blocked,
+		// while normal Lead set-tier outside freeze with external home is allowed.
+		f1TOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1)
+		f1TOML = strings.Replace(f1TOML, "[stewardkit.bar]\n", "[stewardkit.bar]\nblocked_new_globs = [\".config/**\"]\n", 1)
+		f1Repo, f1Home, f1Env := initTestGitRepo(t, f1TOML)
+		writeTestFile(t, filepath.Join(f1Repo, ".stewardkit", "specialists", "git-workflow", "SKILL.md"),
+			makeValidGuardSpecialistSkill("git-workflow", "stewardkit-tailored-git-workflow", "standard", "medium"), 0o644)
+		f1Opts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: f1Home, Env: f1Env}
+
+		// Normal Lead set-tier outside freeze with external home SUCCEEDS.
+		if dec, err := EvaluateGuard(ctx, f1Repo, mustJSON(t, GuardInput{
+			Cwd:       f1Repo,
+			ToolName:  "Bash",
+			ToolInput: map[string]any{"command": "stewardkit user-config set-tier --harness claude --tier flagship --model m"},
+		}), f1Opts); err != nil || dec.Decision != GuardDecisionAllow {
+			t.Errorf("normal Lead set-tier outside freeze = (%+v, %v), want allow", dec, err)
+		}
+
+		// --home .git -> deny/git_hook_bypass.
+		if dec, err := EvaluateGuard(ctx, f1Repo, mustJSON(t, GuardInput{
+			Cwd:       f1Repo,
+			ToolName:  "Bash",
+			ToolInput: map[string]any{"command": "stewardkit user-config set-tier --home .git --harness claude --tier flagship --model m"},
+		}), f1Opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "git_hook_bypass" {
+			t.Errorf("set-tier --home .git = (%+v, %v), want deny/git_hook_bypass", dec, err)
+		}
+
+		// --home . as Lead -> deny (blocked_new_globs / hard_ban_1_lead_edit).
+		if dec, err := EvaluateGuard(ctx, f1Repo, mustJSON(t, GuardInput{
+			Cwd:       f1Repo,
+			ToolName:  "Bash",
+			ToolInput: map[string]any{"command": "stewardkit user-config set-tier --home . --harness claude --tier flagship --model m"},
+		}), f1Opts); err != nil || dec.Decision != GuardDecisionDeny || (dec.Rule != "blocked_new_globs" && dec.Rule != "hard_ban_1_lead_edit") {
+			t.Errorf("set-tier --home . as Lead = (%+v, %v), want deny/(blocked_new_globs|hard_ban_1_lead_edit)", dec, err)
+		}
+
+		// --home . as backend subagent -> deny/blocked_new_globs.
+		if dec, err := EvaluateGuard(ctx, f1Repo, mustJSON(t, GuardInput{
+			Cwd:       f1Repo,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": "stewardkit user-config set-tier --home . --harness claude --tier flagship --model m"},
+		}), f1Opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "blocked_new_globs" {
+			t.Errorf("set-tier --home . as backend = (%+v, %v), want deny/blocked_new_globs", dec, err)
+		}
+
+		// Restricted subagents (read-only, git-workflow, docs-only, specialist-author) running set-tier without --home -> deny/subagent_write_authority.
+		for _, agentType := range []string{"explore", "code-review", "git-workflow", "documentation", "specialist-author"} {
+			if dec, err := EvaluateGuard(ctx, f1Repo, mustJSON(t, GuardInput{
+				Cwd:       f1Repo,
+				ToolName:  "Bash",
+				AgentType: agentType,
+				ToolInput: map[string]any{"command": "stewardkit user-config set-tier --harness claude --tier flagship --model m"},
+			}), f1Opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_write_authority" {
+				t.Errorf("subagent %q set-tier = (%+v, %v), want deny/subagent_write_authority", agentType, dec, err)
+			}
+		}
+
+		// git-workflow subagent spawn prompt invoking set-tier -> deny/subagent_domain_mismatch.
+		if dec, err := EvaluateGuard(ctx, f1Repo, mustJSON(t, GuardInput{
+			Cwd:      f1Repo,
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"model":  "standard",
+				"prompt": "Read .stewardkit/specialists/git-workflow/SKILL.md and cite Loaded skill: stewardkit-tailored-git-workflow (.stewardkit/specialists/git-workflow/SKILL.md) [tailored]. Run `stewardkit user-config set-tier --harness claude --tier flagship --model m`.",
+			},
+		}), f1Opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
+			t.Errorf("git-workflow spawn prompt with set-tier = (%+v, %v), want deny/subagent_domain_mismatch", dec, err)
+		}
+
+		// Active freeze blocks set-tier (both with --home . and without --home).
+		if _, err := sweepreceipt.AcquireFreeze(ctx, f1Repo, sweepreceipt.FreezeOptions{HomeDir: f1Home, Env: f1Env}); err != nil {
+			t.Fatalf("AcquireFreeze: %v", err)
+		}
+		for _, cmd := range []string{
+			"stewardkit user-config set-tier --harness claude --tier flagship --model m",
+			"stewardkit user-config set-tier --home . --harness claude --tier flagship --model m",
+		} {
+			if dec, err := EvaluateGuard(ctx, f1Repo, mustJSON(t, GuardInput{
+				Cwd:       f1Repo,
+				ToolName:  "Bash",
+				ToolInput: map[string]any{"command": cmd},
+			}), f1Opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "active_freeze" {
+				t.Errorf("frozen %q = (%+v, %v), want deny/active_freeze", cmd, dec, err)
+			}
+		}
+
 		// Raw file writes to .stewardkit.local.toml and user config.toml remain blocked.
 		userCfgPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: stHome, Env: stEnv})
 		if err != nil {
@@ -10712,29 +10799,32 @@ func TestEvaluateGuard_CoordinatorAckLatchLifecycleC2(t *testing.T) {
 
 	opts := GuardOptions{
 		Event:   GuardEventPreToolUse,
-		Format:  HookFormatClaude,
+		Format:  HookFormatCursor,
 		HomeDir: home,
 		Env:     env,
 	}
 	spawnPayload := mustJSON(GuardInput{
-		Cwd:      repo,
-		ToolName: "Agent",
+		Cwd:       repo,
+		SessionID: "lead-sess-1",
+		ToolName:  "Agent",
 		ToolInput: map[string]any{
 			"model":  "flagship",
 			"prompt": "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored].",
 		},
 	})
 
-	// 1. BuildCompactReminder writes coordinator_ack_pending.json under strict profile.
+	// 1. BuildCompactReminder writes coordinator_ack_pending.json under strict advisory profile on Stop-capable harness.
 	if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
-		Event:   GuardEventSessionStart,
-		HomeDir: home,
-		Env:     env,
+		Event:     GuardEventSessionStart,
+		Format:    HookFormatCursor,
+		SessionID: "lead-sess-1",
+		HomeDir:   home,
+		Env:       env,
 	}); err != nil {
 		t.Fatalf("BuildCompactReminder: %v", err)
 	}
 
-	// 2. PreToolUse blocks subagent spawn with coordinator_pause_required while latch is active.
+	// 2. PreToolUse blocks lead subagent spawn with coordinator_pause_required while latch is active.
 	dec, err := EvaluateGuard(ctx, repo, spawnPayload, opts)
 	if err != nil {
 		t.Fatalf("EvaluateGuard(PreToolUse latched): %v", err)
@@ -10743,13 +10833,92 @@ func TestEvaluateGuard_CoordinatorAckLatchLifecycleC2(t *testing.T) {
 		t.Fatalf("expected deny/coordinator_pause_required while latch active, got %+v", dec)
 	}
 
-	// 3. GuardEventStop clears the latch cleanly when yielding turn to the user.
+	// 2b. Mismatched SessionID and subagent sessions (AgentType != "") are NOT blocked by lead latch.
+	if decOther, err := EvaluateGuard(ctx, repo, mustJSON(GuardInput{
+		Cwd:       repo,
+		SessionID: "other-sess-2",
+		ToolName:  "Agent",
+		ToolInput: map[string]any{
+			"model":  "flagship",
+			"prompt": "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored].",
+		},
+	}), opts); err != nil || decOther.Decision != GuardDecisionAllow {
+		t.Fatalf("expected allow for mismatched SessionID, got (%+v, %v)", decOther, err)
+	}
+	if decWorker, err := EvaluateGuard(ctx, repo, mustJSON(GuardInput{
+		Cwd:       repo,
+		SessionID: "lead-sess-1",
+		AgentType: "backend",
+		ToolName:  "Agent",
+		ToolInput: map[string]any{
+			"model":  "flagship",
+			"prompt": "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored].",
+		},
+	}), opts); err != nil || decWorker.Decision != GuardDecisionAllow {
+		t.Fatalf("expected allow for subagent helper with active lead latch, got (%+v, %v)", decWorker, err)
+	}
+
+	// 2c. Non-lead Stop events (Copilot subagentStop, Hermes subagent_stop, non-empty AgentType Stop,
+	// non-lead Antigravity conversationId Stop, mismatched SessionID Stop) MUST NOT clear lead latch.
+	nonLeadStops := []struct {
+		name    string
+		format  string
+		payload []byte
+		env     map[string]string
+	}{
+		{
+			name:    "copilot_subagentStop",
+			format:  HookFormatCopilot,
+			payload: []byte(fmt.Sprintf(`{"hookEventName":"subagentStop","sessionId":"lead-sess-1","cwd":%q}`, repo)),
+			env:     env,
+		},
+		{
+			name:    "hermes_subagent_stop",
+			format:  HookFormatHermes,
+			payload: []byte(fmt.Sprintf(`{"event":"subagent_stop","session_id":"lead-sess-1","cwd":%q}`, repo)),
+			env:     env,
+		},
+		{
+			name:    "agent_type_stop",
+			format:  HookFormatCursor,
+			payload: mustJSON(GuardInput{HookEventName: GuardEventStop, SessionID: "lead-sess-1", AgentType: "code-review", Cwd: repo}),
+			env:     env,
+		},
+		{
+			name:    "mismatched_session_stop",
+			format:  HookFormatCursor,
+			payload: mustJSON(GuardInput{HookEventName: GuardEventStop, SessionID: "other-sess-2", Cwd: repo}),
+			env:     env,
+		},
+		{
+			name:    "antigravity_non_lead_conv_stop",
+			format:  HookFormatAntigravity,
+			payload: []byte(fmt.Sprintf(`{"hookEventName":"Stop","conversationId":"conv-worker-2","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, repo)),
+			env:     map[string]string{"HOME": home, "STEWARDKIT_LEAD_CONVERSATION_ID": "lead-sess-1"},
+		},
+	}
+	for _, tc := range nonLeadStops {
+		if sDec, sErr := EvaluateGuard(ctx, repo, tc.payload, GuardOptions{
+			Event:   GuardEventStop,
+			Format:  tc.format,
+			HomeDir: home,
+			Env:     tc.env,
+		}); sErr != nil || sDec.Decision != GuardDecisionAllow {
+			t.Fatalf("%s: unexpected Stop result (%+v, %v)", tc.name, sDec, sErr)
+		}
+		if stillBlocked, bErr := EvaluateGuard(ctx, repo, spawnPayload, opts); bErr != nil || stillBlocked.Decision != GuardDecisionDeny || stillBlocked.Rule != "coordinator_pause_required" {
+			t.Fatalf("%s: non-lead Stop prematurely cleared lead latch, got (%+v, %v)", tc.name, stillBlocked, bErr)
+		}
+	}
+
+	// 3. Lead GuardEventStop clears the latch cleanly when yielding turn to the user.
 	stopDec, err := EvaluateGuard(ctx, repo, mustJSON(GuardInput{
 		HookEventName: GuardEventStop,
+		SessionID:     "lead-sess-1",
 		Cwd:           repo,
 	}), GuardOptions{
 		Event:   GuardEventStop,
-		Format:  HookFormatClaude,
+		Format:  HookFormatCursor,
 		HomeDir: home,
 		Env:     env,
 	})
@@ -10760,7 +10929,7 @@ func TestEvaluateGuard_CoordinatorAckLatchLifecycleC2(t *testing.T) {
 		t.Fatalf("expected allow on Stop, got %+v", stopDec)
 	}
 
-	// 4. Subsequent PreToolUse allows the spawn once Stop cleared the latch.
+	// 4. Subsequent PreToolUse allows the spawn once lead Stop cleared the latch.
 	decAfterStop, err := EvaluateGuard(ctx, repo, spawnPayload, opts)
 	if err != nil {
 		t.Fatalf("EvaluateGuard(PreToolUse after Stop): %v", err)
@@ -10771,9 +10940,11 @@ func TestEvaluateGuard_CoordinatorAckLatchLifecycleC2(t *testing.T) {
 
 	// 5. Re-arm latch and verify expired TTL (> 2m) automatically allows without Stop.
 	if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
-		Event:   GuardEventPreCompact,
-		HomeDir: home,
-		Env:     env,
+		Event:     GuardEventPreCompact,
+		Format:    HookFormatCursor,
+		SessionID: "lead-sess-1",
+		HomeDir:   home,
+		Env:       env,
 	}); err != nil {
 		t.Fatalf("BuildCompactReminder(re-arm): %v", err)
 	}
@@ -10789,7 +10960,7 @@ func TestEvaluateGuard_CoordinatorAckLatchLifecycleC2(t *testing.T) {
 		t.Fatalf("expected allow after latch TTL expiry, got %+v", decExpired)
 	}
 
-	// 6. light profile and coordinator_model_routing = "off" bypass active latch on PreToolUse.
+	// 6. light profile, coordinator_model_routing = "off", and coordinator_model_routing = "auto" bypass active latch on PreToolUse.
 	cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
 	if err != nil {
 		t.Fatalf("config.Load: %v", err)
@@ -10802,12 +10973,14 @@ func TestEvaluateGuard_CoordinatorAckLatchLifecycleC2(t *testing.T) {
 		t.Fatalf("expected allow under light profile with active latch, got (%+v, %v)", decLight, err)
 	}
 
-	offCfg := *cfg
-	offCfg.Specialists.CoordinatorModelRouting = "off"
-	offOpts := opts
-	offOpts.Config = &offCfg
-	if decOff, err := EvaluateGuard(ctx, repo, spawnPayload, offOpts); err != nil || decOff.Decision != GuardDecisionAllow {
-		t.Fatalf("expected allow when coordinator_model_routing=off with active latch, got (%+v, %v)", decOff, err)
+	for _, routing := range []string{"off", "auto"} {
+		rCfg := *cfg
+		rCfg.Specialists.CoordinatorModelRouting = routing
+		rOpts := opts
+		rOpts.Config = &rCfg
+		if decR, err := EvaluateGuard(ctx, repo, spawnPayload, rOpts); err != nil || decR.Decision != GuardDecisionAllow {
+			t.Fatalf("expected allow when coordinator_model_routing=%s with active latch, got (%+v, %v)", routing, decR, err)
+		}
 	}
 }
 
@@ -10895,7 +11068,7 @@ security-audit = ["custom-sec-xhigh"]
 		t.Fatalf("security-audit spawn = (%+v, %v), want allow", secDec, err)
 	}
 
-	entries, err := sweepreceipt.LoadObservedSpawns(repo, config.ResolveOptions{HomeDir: home, Env: env})
+	entries, err := sweepreceipt.LoadObservedSpawns(repo, config.ModeProject, config.ResolveOptions{HomeDir: home, Env: env})
 	if err != nil {
 		t.Fatalf("LoadObservedSpawns: %v", err)
 	}
@@ -10971,4 +11144,52 @@ security-audit = ["custom-sec-xhigh"]
 	if err != nil || okSec == nil || !okSec.OK {
 		t.Fatalf("expected StampPass for security-audit with matching --effort xhigh to succeed, got (%+v, %v)", okSec, err)
 	}
+
+	// 4. F4 regression: active freeze captures NonExemptTreeHash in spawn_log.json, and allow-once-approved
+	// below-floor spawns are recorded in spawn_log.json.
+	t.Run("allow_once_below_floor_and_active_freeze_tree_hash", func(t *testing.T) {
+		if _, err := sweepreceipt.AcquireFreeze(ctx, repo, sweepreceipt.FreezeOptions{
+			BaseRef: "main",
+			HomeDir: home,
+			Env:     env,
+		}); err != nil {
+			t.Fatalf("AcquireFreeze: %v", err)
+		}
+		defer func() {
+			_, _ = sweepreceipt.ReleaseFreeze(ctx, repo, sweepreceipt.FreezeOptions{HomeDir: home, Env: env})
+		}()
+		if _, err := sweepreceipt.GrantAllowOnce(ctx, repo, sweepreceipt.AllowOnceOptions{
+			Action:  sweepreceipt.AllowActionModelInherit,
+			Reason:  "owner-approved below-floor test",
+			HomeDir: home,
+			Env:     env,
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce: %v", err)
+		}
+		bfDec, err := EvaluateGuard(ctx, repo, mustJSON(GuardInput{
+			Cwd:      repo,
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"model":  "lightweight",
+				"prompt": "Read .stewardkit/specialists/code-review/SKILL.md and cite Loaded skill: stewardkit-tailored-code-review (.stewardkit/specialists/code-review/SKILL.md) [tailored].",
+			},
+		}), opts)
+		if err != nil || bfDec.Decision != GuardDecisionAllow || !bfDec.AllowOnceConsumed {
+			t.Fatalf("below-floor spawn with allow-once = (%+v, %v), want allow with AllowOnceConsumed=true", bfDec, err)
+		}
+		afterEntries, err := sweepreceipt.LoadObservedSpawns(repo, config.ModeProject, config.ResolveOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("LoadObservedSpawns(after allow-once): %v", err)
+		}
+		if len(afterEntries) != 3 {
+			t.Fatalf("expected 3 observed spawn entries after allow-once below-floor spawn, got %d: %+v", len(afterEntries), afterEntries)
+		}
+		last := afterEntries[len(afterEntries)-1]
+		if last.Domain != "code-review" || last.Model != "lightweight" || last.ResolvedTier != "lightweight" {
+			t.Errorf("unexpected allow-once below-floor spawn entry: %+v", last)
+		}
+		if last.TreeHash != treeHash {
+			t.Errorf("expected TreeHash %q from active_freeze.json, got %q", treeHash, last.TreeHash)
+		}
+	})
 }

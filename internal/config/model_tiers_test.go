@@ -1130,5 +1130,52 @@ func TestHygieneAllowAgentAllowOncePolicyAndPrecedence(t *testing.T) {
 				t.Errorf("unexpected user_config_masked warning when XDG_CONFIG_HOME is inside HomeDir: %q", w)
 			}
 		}
+
+		// F6: Secret token in masked or permission-denied user config paths never leaks raw into ConfigWarnings or errors.
+		secretInPath := "ghp_" + "9876543210abcdefghijklmnopqrstuvwxyz"
+		secretMaskedXDG := filepath.Join(t.TempDir(), secretInPath, "xdg")
+		if err := os.MkdirAll(secretMaskedXDG, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		resSecretMasked, err := config.ResolveWithSources(ctx, repo, config.LoadOptions{
+			HomeDir:  home,
+			Env:      map[string]string{"HOME": home, "XDG_CONFIG_HOME": secretMaskedXDG},
+			Platform: "linux",
+		})
+		if err != nil {
+			t.Fatalf("ResolveWithSources(secretMaskedXDG): %v", err)
+		}
+		for _, w := range resSecretMasked.Config.ConfigWarnings {
+			if strings.Contains(w, secretInPath) {
+				t.Errorf("ConfigWarnings leaked raw secret token from masked path: %q", w)
+			}
+		}
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			lockedParent := filepath.Join(t.TempDir(), secretInPath)
+			lockedXDG := filepath.Join(lockedParent, "xdg")
+			if err := os.MkdirAll(lockedXDG, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(lockedParent, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(lockedParent, 0o700) })
+
+			resLocked, lerr := config.ResolveWithSources(ctx, repo, config.LoadOptions{
+				HomeDir:  home,
+				Env:      map[string]string{"HOME": home, "XDG_CONFIG_HOME": lockedXDG},
+				Platform: "linux",
+			})
+			if lerr != nil && strings.Contains(lerr.Error(), secretInPath) {
+				t.Errorf("ResolveWithSources(permission-denied) error leaked raw secret token: %q", lerr.Error())
+			}
+			if resLocked != nil && resLocked.Config != nil {
+				for _, w := range resLocked.Config.ConfigWarnings {
+					if strings.Contains(w, secretInPath) {
+						t.Errorf("ResolveWithSources(permission-denied) ConfigWarnings leaked raw secret token: %q", w)
+					}
+				}
+			}
+		}
 	})
 }

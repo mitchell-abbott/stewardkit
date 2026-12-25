@@ -39,8 +39,9 @@ const (
 
 	// spawnLogFileName is the external, zero-footprint observed spawn telemetry log
 	// stored inside the sweeps state directory (`<= maxObservedSpawns` entries).
-	spawnLogFileName  = "spawn_log.json"
-	maxObservedSpawns = 64
+	spawnLogFileName     = "spawn_log.json"
+	spawnLogLockFileName = "spawn_log.lock"
+	maxObservedSpawns    = 64
 
 	// coordinatorAckFileName is the external, zero-footprint pause-and-verify latch
 	// written by `hooks compact-reminder` and cleared on `Stop` or after TTL expiry.
@@ -180,6 +181,7 @@ type SweepReceipt struct {
 	OrchestrationMode    string      `json:"orchestration_mode"`
 	RequiredReviewPasses []string    `json:"required_review_passes"`
 	Stamps               []PassStamp `json:"stamps"`
+	CreatedAt            string      `json:"created_at,omitempty"`
 	UpdatedAt            string      `json:"updated_at"`
 }
 
@@ -202,6 +204,7 @@ func (r *SweepReceipt) RedactedCopy() SweepReceipt {
 		OrchestrationMode:    prescreens.RedactSecretsInText(r.OrchestrationMode),
 		RequiredReviewPasses: prescreens.RedactStringSlice(r.RequiredReviewPasses),
 		Stamps:               redactPassStamps(r.Stamps),
+		CreatedAt:            prescreens.RedactSecretsInText(r.CreatedAt),
 		UpdatedAt:            prescreens.RedactSecretsInText(r.UpdatedAt),
 	}
 }
@@ -514,6 +517,7 @@ func (l observedSpawnLog) MarshalJSON() ([]byte, error) {
 // after Turn 0, compaction, or coordinator phase escalation.
 type CoordinatorAckPending struct {
 	SchemaVersion int    `json:"schema_version"`
+	SessionID     string `json:"session_id,omitempty"`
 	Event         string `json:"event"`
 	Phase         string `json:"phase"`
 	Tier          string `json:"tier"`
@@ -530,6 +534,7 @@ func (p *CoordinatorAckPending) RedactedCopy() CoordinatorAckPending {
 	}
 	return CoordinatorAckPending{
 		SchemaVersion: p.SchemaVersion,
+		SessionID:     prescreens.RedactSecretsInText(p.SessionID),
 		Event:         prescreens.RedactSecretsInText(p.Event),
 		Phase:         prescreens.RedactSecretsInText(p.Phase),
 		Tier:          prescreens.RedactSecretsInText(p.Tier),

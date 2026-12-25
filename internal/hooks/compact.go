@@ -102,9 +102,24 @@ func collectCompactUserConfigWarnings(cfg *config.Config, opts CompactReminderOp
 	return out
 }
 
+// coordinatorAckStopCapableFormats lists the harness wire formats that have a
+// lead Stop hook wired to clear coordinator_ack_pending.json automatically when
+// the coordinator yields its turn to the user. Harnesses without a lead Stop
+// hook (e.g., claude, gemini, hermes, or plain CLI runs) never arm the latch.
+var coordinatorAckStopCapableFormats = map[string]bool{
+	HookFormatAntigravity: true,
+	HookFormatCodex:       true,
+	HookFormatCursor:      true,
+	HookFormatQwen:        true,
+	HookFormatFactory:     true,
+	HookFormatCopilot:     true,
+	HookFormatWindsurf:    true,
+}
+
 // syncCoordinatorAckLatch persists the external coordinator pause-and-verify
 // latch (sweepreceipt.WriteCoordinatorAckPending) whenever pause-and-verify is
-// required under the active profile on SessionStart or PreCompact.
+// required under the active profile on SessionStart or PreCompact for a lead
+// session on a Stop-capable harness under coordinator_model_routing = "advisory".
 func syncCoordinatorAckLatch(
 	_ context.Context,
 	storeRepo string,
@@ -120,8 +135,21 @@ func syncCoordinatorAckLatch(
 	if strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
 		return
 	}
-	if strings.EqualFold(strings.TrimSpace(cfg.Specialists.CoordinatorModelRouting), "off") {
+	if !strings.EqualFold(strings.TrimSpace(cfg.Specialists.CoordinatorModelRouting), "advisory") {
 		return
+	}
+	format := strings.ToLower(strings.TrimSpace(opts.Format))
+	if !coordinatorAckStopCapableFormats[format] {
+		return
+	}
+	if strings.TrimSpace(opts.AgentType) != "" {
+		return
+	}
+	if format == HookFormatAntigravity {
+		leadConvID := strings.TrimSpace(lookupEnv(opts.Env, "STEWARDKIT_LEAD_CONVERSATION_ID"))
+		if leadConvID != "" && strings.TrimSpace(opts.ConversationID) != "" && strings.TrimSpace(opts.ConversationID) != leadConvID {
+			return
+		}
 	}
 	profile := strings.ToLower(strings.TrimSpace(cfg.Profile))
 	switch profile {
@@ -134,14 +162,20 @@ func syncCoordinatorAckLatch(
 	default:
 		// strict (and any non-light/non-standard profile): always require pause-and-verify on Turn 0 / compaction / escalation.
 	}
+	sessionID := strings.TrimSpace(opts.SessionID)
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(opts.ConversationID)
+	}
 	_ = sweepreceipt.WriteCoordinatorAckPending(
 		storeRepo,
+		cfg.Mode,
 		sweepreceipt.CoordinatorAckPending{
-			Event:  event,
-			Phase:  coordRec.Phase,
-			Tier:   coordRec.Tier,
-			Effort: coordRec.Effort,
-			Reason: coordRec.Reason,
+			SessionID: sessionID,
+			Event:     event,
+			Phase:     coordRec.Phase,
+			Tier:      coordRec.Tier,
+			Effort:    coordRec.Effort,
+			Reason:    coordRec.Reason,
 		},
 		config.ResolveOptions{
 			HomeDir:  opts.HomeDir,

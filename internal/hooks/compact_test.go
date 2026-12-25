@@ -1011,23 +1011,25 @@ func TestBuildCompactReminder_CoordinatorAckLatchC2(t *testing.T) {
 	now := time.Now().UTC()
 	strictTOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1)
 
-	t.Run("strict_writes_latch", func(t *testing.T) {
+	t.Run("strict_advisory_stop_capable_writes_latch_with_session_id", func(t *testing.T) {
 		repo, home, env := initTestGitRepo(t, strictTOML)
 		if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
-			Event:   GuardEventSessionStart,
-			HomeDir: home,
-			Env:     env,
+			Event:     GuardEventSessionStart,
+			Format:    HookFormatCursor,
+			SessionID: "lead-sess-1",
+			HomeDir:   home,
+			Env:       env,
 		}); err != nil {
 			t.Fatalf("BuildCompactReminder(strict): %v", err)
 		}
-		pending, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, now, config.ResolveOptions{HomeDir: home, Env: env})
+		pending, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, config.ModeProject, now, config.ResolveOptions{HomeDir: home, Env: env})
 		if err != nil {
 			t.Fatalf("ReadCoordinatorAckPending: %v", err)
 		}
 		if !active || pending == nil {
-			t.Fatalf("expected active coordinator ack latch under strict profile, got active=%v pending=%+v", active, pending)
+			t.Fatalf("expected active coordinator ack latch under strict advisory profile, got active=%v pending=%+v", active, pending)
 		}
-		if pending.Event != GuardEventSessionStart || pending.Phase != "routine" {
+		if pending.Event != GuardEventSessionStart || pending.Phase != "routine" || pending.SessionID != "lead-sess-1" {
 			t.Errorf("unexpected latch payload: %+v", pending)
 		}
 	})
@@ -1036,12 +1038,13 @@ func TestBuildCompactReminder_CoordinatorAckLatchC2(t *testing.T) {
 		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
 		if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
 			Event:   GuardEventSessionStart,
+			Format:  HookFormatCursor,
 			HomeDir: home,
 			Env:     env,
 		}); err != nil {
 			t.Fatalf("BuildCompactReminder(standard routine): %v", err)
 		}
-		_, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, now, config.ResolveOptions{HomeDir: home, Env: env})
+		_, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, config.ModeProject, now, config.ResolveOptions{HomeDir: home, Env: env})
 		if err != nil {
 			t.Fatalf("ReadCoordinatorAckPending: %v", err)
 		}
@@ -1057,12 +1060,13 @@ func TestBuildCompactReminder_CoordinatorAckLatchC2(t *testing.T) {
 		}
 		if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
 			Event:   GuardEventPreCompact,
+			Format:  HookFormatCursor,
 			HomeDir: home,
 			Env:     env,
 		}); err != nil {
 			t.Fatalf("BuildCompactReminder(standard escalated): %v", err)
 		}
-		pending, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, now, config.ResolveOptions{HomeDir: home, Env: env})
+		pending, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, config.ModeProject, now, config.ResolveOptions{HomeDir: home, Env: env})
 		if err != nil {
 			t.Fatalf("ReadCoordinatorAckPending: %v", err)
 		}
@@ -1074,7 +1078,7 @@ func TestBuildCompactReminder_CoordinatorAckLatchC2(t *testing.T) {
 		}
 	})
 
-	t.Run("light_off_single_agent_no_latch", func(t *testing.T) {
+	t.Run("light_off_auto_single_agent_no_latch", func(t *testing.T) {
 		cases := []struct {
 			name string
 			toml string
@@ -1088,6 +1092,10 @@ func TestBuildCompactReminder_CoordinatorAckLatchC2(t *testing.T) {
 				toml: strictTOML + "\n[stewardkit.specialists]\ncoordinator_model_routing = \"off\"\n",
 			},
 			{
+				name: "routing_auto",
+				toml: strictTOML + "\n[stewardkit.specialists]\ncoordinator_model_routing = \"auto\"\n",
+			},
+			{
 				name: "single_agent",
 				toml: strings.Replace(strictTOML, `orchestration_mode = "subagents"`, `orchestration_mode = "single-agent"`, 1),
 			},
@@ -1097,12 +1105,13 @@ func TestBuildCompactReminder_CoordinatorAckLatchC2(t *testing.T) {
 				repo, home, env := initTestGitRepo(t, tc.toml)
 				if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
 					Event:   GuardEventSessionStart,
+					Format:  HookFormatCursor,
 					HomeDir: home,
 					Env:     env,
 				}); err != nil {
 					t.Fatalf("BuildCompactReminder(%s): %v", tc.name, err)
 				}
-				_, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, now, config.ResolveOptions{HomeDir: home, Env: env})
+				_, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, config.ModeProject, now, config.ResolveOptions{HomeDir: home, Env: env})
 				if err != nil {
 					t.Fatalf("ReadCoordinatorAckPending(%s): %v", tc.name, err)
 				}
@@ -1110,6 +1119,57 @@ func TestBuildCompactReminder_CoordinatorAckLatchC2(t *testing.T) {
 					t.Errorf("%s: expected no coordinator ack latch", tc.name)
 				}
 			})
+		}
+	})
+
+	t.Run("non_stop_harnesses_and_subagent_sessions_no_latch", func(t *testing.T) {
+		for _, fmtID := range []string{"", HookFormatClaude, HookFormatGemini, HookFormatHermes} {
+			repo, home, env := initTestGitRepo(t, strictTOML)
+			if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+				Event:   GuardEventSessionStart,
+				Format:  fmtID,
+				HomeDir: home,
+				Env:     env,
+			}); err != nil {
+				t.Fatalf("BuildCompactReminder(format=%q): %v", fmtID, err)
+			}
+			_, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, config.ModeProject, now, config.ResolveOptions{HomeDir: home, Env: env})
+			if err != nil {
+				t.Fatalf("ReadCoordinatorAckPending(format=%q): %v", fmtID, err)
+			}
+			if active {
+				t.Errorf("format=%q: non-Stop harness must not arm coordinator ack latch", fmtID)
+			}
+		}
+
+		// Subagent SessionStart (agent_type != "") must not arm latch.
+		repo, home, env := initTestGitRepo(t, strictTOML)
+		if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:     GuardEventSessionStart,
+			Format:    HookFormatCursor,
+			AgentType: "code-review",
+			HomeDir:   home,
+			Env:       env,
+		}); err != nil {
+			t.Fatalf("BuildCompactReminder(subagent): %v", err)
+		}
+		if _, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, config.ModeProject, now, config.ResolveOptions{HomeDir: home, Env: env}); err != nil || active {
+			t.Fatalf("subagent SessionStart must not arm latch, got active=%v err=%v", active, err)
+		}
+
+		// Antigravity non-lead conversationId must not arm latch when STEWARDKIT_LEAD_CONVERSATION_ID is set.
+		agyEnv := map[string]string{"HOME": home, "STEWARDKIT_LEAD_CONVERSATION_ID": "conv-lead-1"}
+		if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:          GuardEventSessionStart,
+			Format:         HookFormatAntigravity,
+			ConversationID: "conv-worker-2",
+			HomeDir:        home,
+			Env:            agyEnv,
+		}); err != nil {
+			t.Fatalf("BuildCompactReminder(antigravity worker): %v", err)
+		}
+		if _, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, config.ModeProject, now, config.ResolveOptions{HomeDir: home, Env: agyEnv}); err != nil || active {
+			t.Fatalf("Antigravity non-lead SessionStart must not arm latch, got active=%v err=%v", active, err)
 		}
 	})
 
@@ -1121,12 +1181,13 @@ func TestBuildCompactReminder_CoordinatorAckLatchC2(t *testing.T) {
 		writeTestFile(t, filepath.Join(dir, "docs", "intent.md"), "# Intent\n", 0o644)
 		if _, err := BuildCompactReminder(ctx, dir, CompactReminderOptions{
 			Event:   GuardEventSessionStart,
+			Format:  HookFormatCursor,
 			HomeDir: home,
 			Env:     env,
 		}); err != nil {
 			t.Fatalf("BuildCompactReminder(non-git): %v", err)
 		}
-		_, active, err := sweepreceipt.ReadCoordinatorAckPending(dir, now, config.ResolveOptions{HomeDir: home, Env: env})
+		_, active, err := sweepreceipt.ReadCoordinatorAckPending(dir, config.ModeProject, now, config.ResolveOptions{HomeDir: home, Env: env})
 		if err != nil {
 			t.Fatalf("ReadCoordinatorAckPending(non-git): %v", err)
 		}

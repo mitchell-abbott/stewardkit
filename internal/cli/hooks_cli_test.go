@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/cli"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/hooks"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
 func runCLIWithStdin(t *testing.T, stdin string, args ...string) (int, string, string) {
@@ -1235,5 +1237,26 @@ func TestHooksConfigMatrixAndOrchestrationModeContract(t *testing.T) {
 		if code != 0 || !strings.Contains(chkOut, `"action": "up_to_date"`) {
 			t.Fatalf("hooks harness check --harness antigravity failed: code=%d out=%s err=%s", code, chkOut, chkErr)
 		}
+		// 6. compact-reminder forwards stdin session_id/agent_type & format to C2 latch (Stop-capable lead only).
+		t.Run("compact_reminder_stdin_session_and_agent_type_forwarding", func(t *testing.T) {
+			c2Repo, c2Home := initHooksCLIRepo(t, makeHooksProjectTOML("strict", "subagents", "on-delivery"))
+			// Subagent SessionStart on Stop-capable harness must NOT arm latch.
+			subStdin := fmt.Sprintf(`{"hook_event_name":"SessionStart","session_id":"cli-sess-1","agent_type":"code-review","cwd":%q}`, c2Repo)
+			if c, o, e := runCLIWithStdin(t, subStdin, "hooks", "compact-reminder", "--format", "cursor", "--home", c2Home); c != 0 {
+				t.Fatalf("cursor subagent compact-reminder failed (%d): out=%s err=%s", c, o, e)
+			}
+			if _, active, err := sweepreceipt.ReadCoordinatorAckPending(c2Repo, config.ModeProject, time.Now().UTC(), config.ResolveOptions{HomeDir: c2Home}); err != nil || active {
+				t.Fatalf("subagent CLI compact-reminder must not arm latch, got active=%v err=%v", active, err)
+			}
+			// Lead SessionStart on Stop-capable harness arms latch with forwarded session_id.
+			leadStdin := fmt.Sprintf(`{"hook_event_name":"SessionStart","session_id":"cli-sess-1","cwd":%q}`, c2Repo)
+			if c, o, e := runCLIWithStdin(t, leadStdin, "hooks", "compact-reminder", "--format", "cursor", "--home", c2Home); c != 0 {
+				t.Fatalf("cursor lead compact-reminder failed (%d): out=%s err=%s", c, o, e)
+			}
+			pending, active, err := sweepreceipt.ReadCoordinatorAckPending(c2Repo, config.ModeProject, time.Now().UTC(), config.ResolveOptions{HomeDir: c2Home})
+			if err != nil || !active || pending == nil || pending.SessionID != "cli-sess-1" {
+				t.Fatalf("expected active latch with SessionID=cli-sess-1, got pending=%+v active=%v err=%v", pending, active, err)
+			}
+		})
 	})
 }

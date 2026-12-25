@@ -3060,7 +3060,7 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 
 		// 1. Bounded ring buffer <= 64 entries.
 		for i := 0; i < 70; i++ {
-			if err := RecordObservedSpawn(repo, ObservedSpawnEntry{
+			if err := RecordObservedSpawn(repo, config.ModeProject, ObservedSpawnEntry{
 				TreeHash:       "0000000000000000000000000000000000000000000000000000000000000001",
 				Domain:         "backend",
 				Model:          fmt.Sprintf("Gemini Helium (%d)", i),
@@ -3070,7 +3070,7 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 				t.Fatalf("RecordObservedSpawn(%d): %v", i, err)
 			}
 		}
-		entries, err := LoadObservedSpawns(repo, resolveOpts)
+		entries, err := LoadObservedSpawns(repo, config.ModeProject, resolveOpts)
 		if err != nil {
 			t.Fatalf("LoadObservedSpawns: %v", err)
 		}
@@ -3082,7 +3082,7 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 		}
 
 		// 2. Record observed spawn for security-audit on current treeHash: Gemini Neon (XHigh) -> frontier/xhigh.
-		if err := RecordObservedSpawn(repo, ObservedSpawnEntry{
+		if err := RecordObservedSpawn(repo, config.ModeProject, ObservedSpawnEntry{
 			TreeHash:       treeHash,
 			Domain:         PassSecurityAudit,
 			LoadedSkill:    "stewardkit-tailored-security-audit",
@@ -3133,7 +3133,7 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 		}
 
 		// If a later contradicting spawn is recorded for code-review (lightweight/low), VerifyReceipt fails closed!
-		if err := RecordObservedSpawn(repo, ObservedSpawnEntry{
+		if err := RecordObservedSpawn(repo, config.ModeProject, ObservedSpawnEntry{
 			TreeHash:       treeHash,
 			Domain:         PassCodeReview,
 			Model:          "Gemini Helium (Low)",
@@ -3175,7 +3175,7 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 			}
 
 			// Observe "Gemini Neon (High)" resolved to max tier "frontier" / effort "high" for triage/fix-verify.
-			if err := RecordObservedSpawn(sRepo, ObservedSpawnEntry{
+			if err := RecordObservedSpawn(sRepo, config.ModeProject, ObservedSpawnEntry{
 				TreeHash:       sTreeHash,
 				Domain:         PassTriage,
 				LoadedSkill:    "stewardkit-tailored-triage",
@@ -3235,12 +3235,8 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 			// 5. Also verify pre-commit fix-verify stamps & verifies cleanly with flagship/high on the same shared model.
 			writeTestFile(t, filepath.Join(sRepo, "src", "shared.go"), "package src\nfunc Shared() int { return 2 }\n")
 			runGit(t, sRepo, "add", "src/shared.go")
-			_, _, sPreTreeHash, _, err := computeLiveGitHash(ctx, sRepo, "main", "", sCfg)
-			if err != nil {
-				t.Fatalf("computeLiveGitHash(pre-commit): %v", err)
-			}
-			if err := RecordObservedSpawn(sRepo, ObservedSpawnEntry{
-				TreeHash:       sPreTreeHash,
+			if err := RecordObservedSpawn(sRepo, config.ModeProject, ObservedSpawnEntry{
+				TreeHash:       "",
 				Domain:         PassTriage,
 				LoadedSkill:    "stewardkit-tailored-triage",
 				Model:          "Gemini Neon (High)",
@@ -3261,6 +3257,271 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 				t.Fatalf("VerifyPreCommitFixVerify(flagship/high with shared model) = (%v, %q, %v), want true", ok, detail, err)
 			}
 		})
+
+		t.Run("concurrent_record_observed_spawn_lock_zero_lost_entries", func(t *testing.T) {
+			cRepo, cHome, _ := initTestRepo(t, "strict", "subagents")
+			cResolveOpts := config.ResolveOptions{HomeDir: cHome}
+			const workers = 16
+			var wg sync.WaitGroup
+			errs := make(chan error, workers)
+			for i := 0; i < workers; i++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					errs <- RecordObservedSpawn(cRepo, config.ModeProject, ObservedSpawnEntry{
+						Domain:         "code-review",
+						Model:          fmt.Sprintf("Concurrent-Model-%02d", idx),
+						ResolvedTier:   config.ModelTierFlagship,
+						ResolvedEffort: config.EffortHigh,
+					}, cResolveOpts)
+				}(i)
+			}
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				if err != nil {
+					t.Fatalf("concurrent RecordObservedSpawn failed: %v", err)
+				}
+			}
+			gotEntries, err := LoadObservedSpawns(cRepo, config.ModeProject, cResolveOpts)
+			if err != nil {
+				t.Fatalf("LoadObservedSpawns: %v", err)
+			}
+			if len(gotEntries) != workers {
+				t.Fatalf("concurrent LoadObservedSpawns len = %d, want %d (lost entries)", len(gotEntries), workers)
+			}
+			seen := make(map[string]bool, workers)
+			for _, e := range gotEntries {
+				seen[e.Model] = true
+			}
+			for i := 0; i < workers; i++ {
+				want := fmt.Sprintf("Concurrent-Model-%02d", i)
+				if !seen[want] {
+					t.Errorf("missing concurrent spawn entry %q", want)
+				}
+			}
+		})
+
+		t.Run("mode_excluded_and_global_subdir_normalization", func(t *testing.T) {
+			exRepo, exHome, _ := initTestRepo(t, "strict", "subagents")
+			exOpts := config.ResolveOptions{HomeDir: exHome}
+			now := time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
+
+			// ModeExcluded: mutating APIs fail closed, read APIs return empty/inactive with zero disk I/O.
+			if err := RecordObservedSpawn(exRepo, config.ModeExcluded, ObservedSpawnEntry{Domain: PassCodeReview}, exOpts); err == nil {
+				t.Errorf("RecordObservedSpawn(ModeExcluded) = nil, want fail-closed error")
+			}
+			if entries, err := LoadObservedSpawns(exRepo, config.ModeExcluded, exOpts); err != nil || entries == nil || len(entries) != 0 {
+				t.Errorf("LoadObservedSpawns(ModeExcluded) = (%#v, %v), want ([]ObservedSpawnEntry{}, nil)", entries, err)
+			}
+			if err := WriteCoordinatorAckPending(exRepo, config.ModeExcluded, CoordinatorAckPending{Event: "SessionStart"}, exOpts); err == nil {
+				t.Errorf("WriteCoordinatorAckPending(ModeExcluded) = nil, want fail-closed error")
+			}
+			if got, active, err := ReadCoordinatorAckPending(exRepo, config.ModeExcluded, now, exOpts); err != nil || active || got != nil {
+				t.Errorf("ReadCoordinatorAckPending(ModeExcluded) = (%+v, %v, %v), want (nil, false, nil)", got, active, err)
+			}
+			if err := ClearCoordinatorAckPending(exRepo, config.ModeExcluded, exOpts); err == nil {
+				t.Errorf("ClearCoordinatorAckPending(ModeExcluded) = nil, want fail-closed error")
+			}
+			storeDir, err := ResolveReceiptStoreDir(exRepo, exOpts)
+			if err != nil {
+				t.Fatalf("ResolveReceiptStoreDir: %v", err)
+			}
+			if _, statErr := os.Stat(storeDir); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("ModeExcluded unexpectedly created store dir %s (statErr=%v)", storeDir, statErr)
+			}
+
+			// Global Mode from nested subdir normalizes cleanly to .git root.
+			subDir := filepath.Join(exRepo, "nested", "pkg")
+			if err := os.MkdirAll(subDir, 0o755); err != nil {
+				t.Fatalf("MkdirAll: %v", err)
+			}
+			if err := RecordObservedSpawn(subDir, config.ModeGlobal, ObservedSpawnEntry{
+				Domain:         PassCodeReview,
+				Model:          "Gemini Neon (High)",
+				ResolvedTier:   config.ModelTierFlagship,
+				ResolvedEffort: config.EffortHigh,
+			}, exOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(ModeGlobal subdir): %v", err)
+			}
+			rootEntries, err := LoadObservedSpawns(exRepo, config.ModeGlobal, exOpts)
+			if err != nil || len(rootEntries) != 1 || rootEntries[0].Model != "Gemini Neon (High)" {
+				t.Fatalf("LoadObservedSpawns(ModeGlobal root) = (%+v, %v), want 1 entry written from subdir", rootEntries, err)
+			}
+			if err := WriteCoordinatorAckPending(subDir, config.ModeGlobal, CoordinatorAckPending{
+				SessionID: "sess-global-1",
+				Event:     "PreCompact",
+				Phase:     "escalated",
+				Tier:      config.ModelTierFlagship,
+				Effort:    config.EffortHigh,
+				Reason:    "Global subdir test",
+				CreatedAt: now.Format(time.RFC3339),
+			}, exOpts); err != nil {
+				t.Fatalf("WriteCoordinatorAckPending(ModeGlobal subdir): %v", err)
+			}
+			ackGot, ackActive, err := ReadCoordinatorAckPending(exRepo, config.ModeGlobal, now.Add(30*time.Second), exOpts)
+			if err != nil || !ackActive || ackGot == nil || ackGot.SessionID != "sess-global-1" {
+				t.Fatalf("ReadCoordinatorAckPending(ModeGlobal root) = (%+v, %v, %v), want active sess-global-1", ackGot, ackActive, err)
+			}
+			if err := ClearCoordinatorAckPending(subDir, config.ModeGlobal, exOpts); err != nil {
+				t.Fatalf("ClearCoordinatorAckPending(ModeGlobal subdir): %v", err)
+			}
+			ackGot, ackActive, err = ReadCoordinatorAckPending(exRepo, config.ModeGlobal, now.Add(30*time.Second), exOpts)
+			if err != nil || ackActive || ackGot != nil {
+				t.Fatalf("ReadCoordinatorAckPending(ModeGlobal after clear) = (%+v, %v, %v), want cleared", ackGot, ackActive, err)
+			}
+		})
+
+		t.Run("spawn_log_scoping_config_matrix_and_domains_override", func(t *testing.T) {
+			// 1. single-agent and model_routing="inherit" skip observed-spawn cross-verification.
+			for _, tc := range []struct {
+				name         string
+				orchMode     string
+				modelRouting string
+			}{
+				{"single_agent", "single-agent", "recommended"},
+				{"model_routing_inherit", "subagents", "inherit"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					mRepo, mHome, mCfg := initTestRepo(t, "strict", tc.orchMode)
+					mCfg.Specialists.ModelRouting = tc.modelRouting
+					mOpts := config.ResolveOptions{HomeDir: mHome}
+
+					writeTestFile(t, filepath.Join(mRepo, "src", "mode.go"), "package src\nfunc Mode() int { return 1 }\n")
+					runGit(t, mRepo, "add", "src/mode.go")
+					runGit(t, mRepo, "commit", "-m", "add mode")
+
+					_, mHeadSHA, mTreeHash, _, err := computeLiveGitHash(ctx, mRepo, "main", "", mCfg)
+					if err != nil {
+						t.Fatalf("computeLiveGitHash: %v", err)
+					}
+					if _, err := RecordPendingReceipt(mRepo, "main", mHeadSHA, mTreeHash, false, []string{PassCodeReview, PassTriage}, mCfg, mOpts); err != nil {
+						t.Fatalf("RecordPendingReceipt: %v", err)
+					}
+					// Record contradicting lightweight/low observed spawn.
+					if err := RecordObservedSpawn(mRepo, config.ModeProject, ObservedSpawnEntry{
+						TreeHash:       mTreeHash,
+						Domain:         PassCodeReview,
+						Model:          "Gemini Helium (Low)",
+						ResolvedTier:   config.ModelTierLightweight,
+						ResolvedEffort: config.EffortLow,
+					}, mOpts); err != nil {
+						t.Fatalf("RecordObservedSpawn: %v", err)
+					}
+					if _, err := StampPass(ctx, mRepo, StampOptions{
+						BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-m", LoadedSkill: "code-review",
+						ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh,
+						HomeDir: mHome, Config: mCfg,
+					}); err != nil {
+						t.Fatalf("StampPass(code-review) under %s failed unexpectedly: %v", tc.name, err)
+					}
+					if _, err := StampPass(ctx, mRepo, StampOptions{
+						BaseRef: "main", Pass: PassTriage, AgentID: "tri-m", LoadedSkill: "triage",
+						ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh,
+						HomeDir: mHome, Config: mCfg,
+					}); err != nil {
+						t.Fatalf("StampPass(triage) under %s failed unexpectedly: %v", tc.name, err)
+					}
+					if vres, err := VerifyReceipt(ctx, mRepo, VerifyOptions{BaseRef: "main", HomeDir: mHome, Config: mCfg}); err != nil || !vres.OK {
+						t.Fatalf("VerifyReceipt under %s = (%+v, %v), want OK", tc.name, vres, err)
+					}
+				})
+			}
+
+			// 2. .domains.<pass> override accepts adjacent tier >= floor without false contradiction.
+			dRepo, dHome, dCfg := initTestRepo(t, "strict", "subagents")
+			dCfg.Specialists.TierMap = map[string]config.HarnessTierMap{
+				"antigravity": {
+					Frontier: []string{"Custom-Domain-Model"},
+					Domains: map[string][]string{
+						PassSecurityAudit: {"Custom-Domain-Model"},
+						PassTriage:        {"Custom-Triage-Model"},
+					},
+				},
+			}
+			dOpts := config.ResolveOptions{HomeDir: dHome}
+			writeTestFile(t, filepath.Join(dRepo, "src", "dom.go"), "package src\nfunc Dom() int { return 1 }\n")
+			runGit(t, dRepo, "add", "src/dom.go")
+			runGit(t, dRepo, "commit", "-m", "add dom")
+			_, dHeadSHA, dTreeHash, _, err := computeLiveGitHash(ctx, dRepo, "main", "", dCfg)
+			if err != nil {
+				t.Fatalf("computeLiveGitHash: %v", err)
+			}
+			if _, err := RecordPendingReceipt(dRepo, "main", dHeadSHA, dTreeHash, false, []string{PassCodeReview, PassSecurityAudit, PassTriage}, dCfg, dOpts); err != nil {
+				t.Fatalf("RecordPendingReceipt: %v", err)
+			}
+			if err := RecordObservedSpawn(dRepo, config.ModeProject, ObservedSpawnEntry{
+				TreeHash:       dTreeHash,
+				Domain:         PassSecurityAudit,
+				Model:          "Custom-Domain-Model",
+				ResolvedTier:   config.ModelTierFrontier,
+				ResolvedEffort: config.EffortXHigh,
+			}, dOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(domain override): %v", err)
+			}
+			// Stamping flagship/xhigh meets security-audit's flagship floor and matches Domains["security-audit"].
+			if _, err := StampPass(ctx, dRepo, StampOptions{
+				BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-d", LoadedSkill: "security-audit",
+				ModelTier: config.ModelTierFlagship, Effort: config.EffortXHigh, SeverityTally: "0/0/0/0",
+				HomeDir: dHome, Config: dCfg,
+			}); err != nil {
+				t.Fatalf("StampPass(security-audit with .domains override): %v", err)
+			}
+
+			// 3. Stale cross-branch TreeHash="" entry (older than rec.CreatedAt) must NOT shadow current receipt.
+			staleTS := time.Now().UTC().Add(-20 * time.Minute).Format(time.RFC3339)
+			if err := RecordObservedSpawn(dRepo, config.ModeProject, ObservedSpawnEntry{
+				Timestamp:      staleTS,
+				TreeHash:       "",
+				Domain:         PassCodeReview,
+				Model:          "Gemini Helium (Low)",
+				ResolvedTier:   config.ModelTierLightweight,
+				ResolvedEffort: config.EffortLow,
+			}, dOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(stale cross-branch): %v", err)
+			}
+			if _, err := StampPass(ctx, dRepo, StampOptions{
+				BaseRef: "main", Pass: PassCodeReview, AgentID: "rev-d", LoadedSkill: "code-review",
+				ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh,
+				HomeDir: dHome, Config: dCfg,
+			}); err != nil {
+				t.Fatalf("StampPass(code-review) was shadowed by stale TreeHash='' entry: %v", err)
+			}
+
+			// 4. triage / fix-verify isolation: Round 1 frozen triage (TreeHash == dTreeHash) must NOT
+			// cross-contaminate Round 2 pre-commit fix-verify, and Round 2 frozen triage prefers exact TreeHash.
+			if err := RecordObservedSpawn(dRepo, config.ModeProject, ObservedSpawnEntry{
+				TreeHash:       dTreeHash,
+				Domain:         PassTriage,
+				Model:          "Gemini Helium (Low)",
+				ResolvedTier:   config.ModelTierLightweight,
+				ResolvedEffort: config.EffortLow,
+			}, dOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(frozen triage): %v", err)
+			}
+			writeTestFile(t, filepath.Join(dRepo, "src", "dom.go"), "package src\nfunc Dom() int { return 2 }\n")
+			runGit(t, dRepo, "add", "src/dom.go")
+			if err := RecordObservedSpawn(dRepo, config.ModeProject, ObservedSpawnEntry{
+				TreeHash:       "",
+				Domain:         PassTriage,
+				Model:          "Custom-Triage-Model",
+				ResolvedTier:   config.ModelTierFrontier,
+				ResolvedEffort: config.EffortHigh,
+			}, dOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(pre-commit fix-verify): %v", err)
+			}
+			oneSib := 1
+			if _, err := StampPass(ctx, dRepo, StampOptions{
+				BaseRef: "main", Pass: PassFixVerify, PreCommit: true, AgentID: "tri-d", LoadedSkill: "triage",
+				ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh, SiblingsChecked: &oneSib,
+				HomeDir: dHome, Config: dCfg,
+			}); err != nil {
+				t.Fatalf("StampPass(fix-verify) was contaminated by frozen triage entry: %v", err)
+			}
+			if ok, detail, err := VerifyPreCommitFixVerify(ctx, dRepo, VerifyOptions{BaseRef: "main", HomeDir: dHome, Config: dCfg}); err != nil || !ok {
+				t.Fatalf("VerifyPreCommitFixVerify(isolated) = (%v, %q, %v), want true", ok, detail, err)
+			}
+		})
 	})
 
 	t.Run("C2_coordinator_ack_pending_lifecycle", func(t *testing.T) {
@@ -3269,13 +3530,15 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 		baseTime := time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
 
 		// Absent initially.
-		got, active, err := ReadCoordinatorAckPending(repo, baseTime, resolveOpts)
+		got, active, err := ReadCoordinatorAckPending(repo, config.ModeProject, baseTime, resolveOpts)
 		if err != nil || active || got != nil {
 			t.Fatalf("ReadCoordinatorAckPending(initial) = (%+v, %v, %v), want (nil, false, nil)", got, active, err)
 		}
 
-		// Write latch.
-		if err := WriteCoordinatorAckPending(repo, CoordinatorAckPending{
+		// Write latch with SessionID (including secret redaction check).
+		secretTok := "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"
+		if err := WriteCoordinatorAckPending(repo, config.ModeProject, CoordinatorAckPending{
+			SessionID: "sess-" + secretTok,
 			Event:     "PreCompact",
 			Phase:     "escalated",
 			Tier:      config.ModelTierFlagship,
@@ -3286,29 +3549,32 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 			t.Fatalf("WriteCoordinatorAckPending: %v", err)
 		}
 
-		// Active within 2-minute TTL.
-		got, active, err = ReadCoordinatorAckPending(repo, baseTime.Add(90*time.Second), resolveOpts)
+		// Active within 2-minute TTL and secret in SessionID is redacted.
+		got, active, err = ReadCoordinatorAckPending(repo, config.ModeProject, baseTime.Add(90*time.Second), resolveOpts)
 		if err != nil || !active || got == nil {
 			t.Fatalf("ReadCoordinatorAckPending(within TTL) = (%+v, %v, %v), want active", got, active, err)
 		}
 		if got.Event != "PreCompact" || got.Phase != "escalated" || got.Tier != config.ModelTierFlagship || got.Effort != config.EffortHigh {
 			t.Errorf("unexpected CoordinatorAckPending: %+v", got)
 		}
+		if strings.Contains(got.SessionID, secretTok) {
+			t.Errorf("CoordinatorAckPending.SessionID leaked raw secret: %q", got.SessionID)
+		}
 
 		// Auto-ignored after 2-minute TTL.
-		got, active, err = ReadCoordinatorAckPending(repo, baseTime.Add(DefaultCoordinatorAckTTL+time.Second), resolveOpts)
+		got, active, err = ReadCoordinatorAckPending(repo, config.ModeProject, baseTime.Add(DefaultCoordinatorAckTTL+time.Second), resolveOpts)
 		if err != nil || active || got != nil {
 			t.Fatalf("ReadCoordinatorAckPending(expired) = (%+v, %v, %v), want (nil, false, nil)", got, active, err)
 		}
 
 		// Clear removes cleanly and is idempotent.
-		if err := ClearCoordinatorAckPending(repo, resolveOpts); err != nil {
+		if err := ClearCoordinatorAckPending(repo, config.ModeProject, resolveOpts); err != nil {
 			t.Fatalf("ClearCoordinatorAckPending(first): %v", err)
 		}
-		if err := ClearCoordinatorAckPending(repo, resolveOpts); err != nil {
+		if err := ClearCoordinatorAckPending(repo, config.ModeProject, resolveOpts); err != nil {
 			t.Fatalf("ClearCoordinatorAckPending(idempotent): %v", err)
 		}
-		got, active, err = ReadCoordinatorAckPending(repo, baseTime.Add(10*time.Second), resolveOpts)
+		got, active, err = ReadCoordinatorAckPending(repo, config.ModeProject, baseTime.Add(10*time.Second), resolveOpts)
 		if err != nil || active || got != nil {
 			t.Fatalf("ReadCoordinatorAckPending(after clear) = (%+v, %v, %v), want (nil, false, nil)", got, active, err)
 		}

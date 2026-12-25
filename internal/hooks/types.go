@@ -357,6 +357,7 @@ type GuardInput struct {
 	FullyIdle          *bool          `json:"fully_idle,omitempty"`
 	Cwd                string         `json:"cwd,omitempty"`
 	antigravityFormat  bool
+	isSubagentStop     bool
 }
 
 // RedactedCopy returns a deep, non-mutating copy of GuardInput with defense-in-depth
@@ -389,6 +390,7 @@ func (g *GuardInput) RedactedCopy() GuardInput {
 		FullyIdle:          fullyIdleCopy,
 		Cwd:                prescreens.RedactSecretsInText(g.Cwd),
 		antigravityFormat:  g.antigravityFormat,
+		isSubagentStop:     g.isSubagentStop,
 	}
 }
 
@@ -472,13 +474,17 @@ func (d GuardDecision) MarshalJSON() ([]byte, error) {
 
 // CompactReminderOptions configures BuildCompactReminder.
 type CompactReminderOptions struct {
-	Event     string            `json:"event,omitempty"`
-	BaseRef   string            `json:"base_ref,omitempty"`
-	HomeDir   string            `json:"home_dir,omitempty"`
-	Harnesses []string          `json:"harnesses,omitempty"`
-	Config    *config.Config    `json:"-"`
-	Env       map[string]string `json:"-"`
-	Platform  string            `json:"-"`
+	Event          string            `json:"event,omitempty"`
+	BaseRef        string            `json:"base_ref,omitempty"`
+	HomeDir        string            `json:"home_dir,omitempty"`
+	Harnesses      []string          `json:"harnesses,omitempty"`
+	Format         string            `json:"format,omitempty"`
+	SessionID      string            `json:"session_id,omitempty"`
+	ConversationID string            `json:"conversation_id,omitempty"`
+	AgentType      string            `json:"agent_type,omitempty"`
+	Config         *config.Config    `json:"-"`
+	Env            map[string]string `json:"-"`
+	Platform       string            `json:"-"`
 }
 
 // RedactedCopy returns a copy of CompactReminderOptions with defense-in-depth secret redaction.
@@ -487,13 +493,17 @@ func (o *CompactReminderOptions) RedactedCopy() CompactReminderOptions {
 		return CompactReminderOptions{Harnesses: []string{}}
 	}
 	return CompactReminderOptions{
-		Event:     prescreens.RedactSecretsInText(o.Event),
-		BaseRef:   prescreens.RedactSecretsInText(o.BaseRef),
-		HomeDir:   prescreens.RedactSecretsInText(o.HomeDir),
-		Harnesses: prescreens.RedactStringSlice(o.Harnesses),
-		Config:    o.Config,
-		Env:       o.Env,
-		Platform:  o.Platform,
+		Event:          prescreens.RedactSecretsInText(o.Event),
+		BaseRef:        prescreens.RedactSecretsInText(o.BaseRef),
+		HomeDir:        prescreens.RedactSecretsInText(o.HomeDir),
+		Harnesses:      prescreens.RedactStringSlice(o.Harnesses),
+		Format:         prescreens.RedactSecretsInText(o.Format),
+		SessionID:      prescreens.RedactSecretsInText(o.SessionID),
+		ConversationID: prescreens.RedactSecretsInText(o.ConversationID),
+		AgentType:      prescreens.RedactSecretsInText(o.AgentType),
+		Config:         o.Config,
+		Env:            o.Env,
+		Platform:       o.Platform,
 	}
 }
 

@@ -2958,10 +2958,11 @@ var stewardkitSubcmdClassifiers = map[string]stewardkitSubcmdClassifier{
 	"uninstall-repo": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 		return classifyStewardkitRepoWriteSubcmd("uninstall-repo", parsed)
 	},
-	"skills":   classifyStewardkitSkills,
-	"hooks":    classifyStewardkitHooks,
-	"findings": classifyStewardkitFindings,
-	"nits":     classifyStewardkitNits,
+	"skills":      classifyStewardkitSkills,
+	"hooks":       classifyStewardkitHooks,
+	"findings":    classifyStewardkitFindings,
+	"nits":        classifyStewardkitNits,
+	"user-config": classifyStewardkitUserConfig,
 }
 
 func stewardkitSupportsDryRun(positionals []string) bool {
@@ -3752,8 +3753,8 @@ func evaluatePreToolUse(
 		}
 	}
 
-	// Active sweep freeze (ALL sessions): block repo writes, mutating git/stewardkit, and mutating gh pr while frozen.
-	if !nonGitGlobal && resolvedRoot != "" && (len(insideRepoPaths) > 0 || hasRepoWriteCmd || hasMutatingGit || hasMutatingGhPR) {
+	// Active sweep freeze (ALL sessions): block repo writes, mutating git/stewardkit, user-config set-tier, and mutating gh pr while frozen.
+	if !nonGitGlobal && resolvedRoot != "" && (len(insideRepoPaths) > 0 || hasRepoWriteCmd || hasMutatingGit || hasMutatingGhPR || hasMutatingUserConfigSetTier(parsedShell.cmds)) {
 		if dec, err := checkPreToolUseFreeze(ctx, resolvedRoot, cfg, event, opts); err != nil || dec != nil {
 			return dec, err
 		}

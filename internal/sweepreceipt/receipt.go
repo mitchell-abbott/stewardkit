@@ -514,6 +514,9 @@ func RecordPendingReceipt(
 		if rec.Stamps == nil {
 			rec.Stamps = []PassStamp{}
 		}
+		if strings.TrimSpace(rec.CreatedAt) == "" {
+			rec.CreatedAt = nowStr
+		}
 		rec.UpdatedAt = nowStr
 	} else {
 		rec = &SweepReceipt{
@@ -526,6 +529,7 @@ func RecordPendingReceipt(
 			OrchestrationMode:    orchMode,
 			RequiredReviewPasses: cleanRequired,
 			Stamps:               []PassStamp{},
+			CreatedAt:            nowStr,
 			UpdatedAt:            nowStr,
 		}
 	}
@@ -622,6 +626,12 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 		return nil, err
 	}
 
+	rec, _, found, err := readReceiptFromStore(loc, treeHash)
+	if err != nil {
+		return nil, err
+	}
+	recCreatedAt := receiptCreatedAt(rec)
+
 	observedSpawns, err := loadObservedSpawnsFromStore(loc)
 	if err != nil {
 		return nil, err
@@ -630,14 +640,10 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 		Pass:      pass,
 		ModelTier: modelTier,
 		Effort:    effort,
-	}, treeHash, observedSpawns, cfg); len(spawnIssues) > 0 {
+	}, treeHash, recCreatedAt, observedSpawns, cfg); len(spawnIssues) > 0 {
 		return nil, newReceiptError("%s", strings.Join(spawnIssues, "; "))
 	}
 
-	rec, _, found, err := readReceiptFromStore(loc, treeHash)
-	if err != nil {
-		return nil, err
-	}
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	if !found {
 		if opts.PreCommit && pass == PassFixVerify {
@@ -651,6 +657,7 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 				OrchestrationMode:    cfg.OrchestrationMode,
 				RequiredReviewPasses: []string{},
 				Stamps:               []PassStamp{},
+				CreatedAt:            nowStr,
 				UpdatedAt:            nowStr,
 			}
 		} else {
@@ -926,7 +933,7 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 		if len(floorWarnings) > 0 {
 			warnings = append(warnings, floorWarnings...)
 		}
-		if spawnIssues := evaluateObservedSpawnMatch(reqPass, st, treeHash, observedSpawns, cfg); len(spawnIssues) > 0 {
+		if spawnIssues := evaluateObservedSpawnMatch(reqPass, st, treeHash, receiptCreatedAt(rec), observedSpawns, cfg); len(spawnIssues) > 0 {
 			failedSet[reqPass] = true
 			issues = append(issues, spawnIssues...)
 		}
@@ -952,7 +959,7 @@ func VerifyReceipt(ctx context.Context, repoRoot string, opts VerifyOptions) (*V
 		if len(floorWarnings) > 0 {
 			warnings = append(warnings, floorWarnings...)
 		}
-		if spawnIssues := evaluateObservedSpawnMatch(passName, st, treeHash, observedSpawns, cfg); len(spawnIssues) > 0 {
+		if spawnIssues := evaluateObservedSpawnMatch(passName, st, treeHash, receiptCreatedAt(rec), observedSpawns, cfg); len(spawnIssues) > 0 {
 			failedSet[passName] = true
 			issues = append(issues, spawnIssues...)
 		}
@@ -1105,7 +1112,7 @@ func VerifyPreCommitFixVerify(ctx context.Context, repoRoot string, opts VerifyO
 	if err != nil {
 		return false, "", err
 	}
-	if spawnIssues := evaluateObservedSpawnMatch(PassFixVerify, latestStamp, treeHash, observedSpawns, cfg); len(spawnIssues) > 0 {
+	if spawnIssues := evaluateObservedSpawnMatch(PassFixVerify, latestStamp, treeHash, receiptCreatedAt(rec), observedSpawns, cfg); len(spawnIssues) > 0 {
 		return false, strings.Join(spawnIssues, "; "), nil
 	}
 
@@ -1291,12 +1298,22 @@ func loadObservedSpawnsFromStore(loc storeLocation) ([]ObservedSpawnEntry, error
 
 // RecordObservedSpawn appends a permitted subagent/swarm spawn entry to the
 // bounded (<= 64 entries), os.Root-contained external `spawn_log.json` under
-// the repository's sweeps state directory.
-func RecordObservedSpawn(repoRoot string, entry ObservedSpawnEntry, opts ...config.ResolveOptions) error {
-	loc, _, err := resolveStoreLocationForMode(repoRoot, "", firstResolveOpts(opts))
+// the repository's sweeps state directory, serialized via `spawn_log.lock`.
+// Fails closed on config.ModeExcluded.
+func RecordObservedSpawn(repoRoot, mode string, entry ObservedSpawnEntry, opts ...config.ResolveOptions) error {
+	if mode == config.ModeExcluded {
+		return newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	loc, _, err := resolveStoreLocationForMode(repoRoot, mode, firstResolveOpts(opts))
 	if err != nil {
 		return err
 	}
+	unlock, err := acquireStoreLock(context.Background(), loc, spawnLogLockFileName, "observed spawn log lock", time.Now)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	entries, err := loadObservedSpawnsFromStore(loc)
 	if err != nil {
 		return err
@@ -1327,13 +1344,62 @@ func RecordObservedSpawn(repoRoot string, entry ObservedSpawnEntry, opts ...conf
 
 // LoadObservedSpawns reads all recorded observed spawn entries from the
 // external `spawn_log.json` under the repository's sweeps state directory.
-// Returns an empty slice when no log file exists yet.
-func LoadObservedSpawns(repoRoot string, opts ...config.ResolveOptions) ([]ObservedSpawnEntry, error) {
-	loc, _, err := resolveStoreLocationForMode(repoRoot, "", firstResolveOpts(opts))
+// Returns an empty slice with zero disk I/O when mode == config.ModeExcluded
+// or when no log file exists yet.
+func LoadObservedSpawns(repoRoot, mode string, opts ...config.ResolveOptions) ([]ObservedSpawnEntry, error) {
+	if mode == config.ModeExcluded {
+		return []ObservedSpawnEntry{}, nil
+	}
+	loc, _, err := resolveStoreLocationForMode(repoRoot, mode, firstResolveOpts(opts))
 	if err != nil {
 		return nil, err
 	}
 	return loadObservedSpawnsFromStore(loc)
+}
+
+const observedSpawnFallbackWindow = 15 * time.Minute
+
+func parseObservedSpawnTimestamp(raw string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, false
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return ts, true
+	}
+	if ts, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return ts, true
+	}
+	return time.Time{}, false
+}
+
+func receiptCreatedAt(rec *SweepReceipt) time.Time {
+	if rec == nil {
+		return time.Time{}
+	}
+	if ts, ok := parseObservedSpawnTimestamp(rec.CreatedAt); ok {
+		return ts
+	}
+	if len(rec.Stamps) == 0 {
+		if ts, ok := parseObservedSpawnTimestamp(rec.UpdatedAt); ok {
+			return ts
+		}
+	}
+	return time.Time{}
+}
+
+func observedSpawnFallbackEligible(entry ObservedSpawnEntry, recCreatedAt, now time.Time) bool {
+	ts, ok := parseObservedSpawnTimestamp(entry.Timestamp)
+	if !ok {
+		return false
+	}
+	if !recCreatedAt.IsZero() {
+		return !ts.Before(recCreatedAt)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return now.Sub(ts) <= observedSpawnFallbackWindow
 }
 
 func observedSpawnMatchesPass(entry ObservedSpawnEntry, pass string) bool {
@@ -1344,28 +1410,33 @@ func observedSpawnMatchesPass(entry ObservedSpawnEntry, pass string) bool {
 	return dom == pass || dom == passFloorDomain(pass)
 }
 
-func findMatchingObservedSpawn(pass, treeHash string, entries []ObservedSpawnEntry) (ObservedSpawnEntry, bool) {
+func findMatchingObservedSpawn(pass, treeHash string, recCreatedAt time.Time, entries []ObservedSpawnEntry) (ObservedSpawnEntry, bool) {
 	if len(entries) == 0 {
 		return ObservedSpawnEntry{}, false
 	}
-	// Prefer newest entry matching exact NonExemptTreeHash.
-	if treeHash != "" {
+	// Pre-commit fix-verify has no frozen tree hash; require TreeHash == "" so
+	// Round 1 frozen triage entries never cross-contaminate Round 2 fix-verify.
+	if pass != PassFixVerify && treeHash != "" {
 		for i := len(entries) - 1; i >= 0; i-- {
 			if strings.TrimSpace(entries[i].TreeHash) == treeHash && observedSpawnMatchesPass(entries[i], pass) {
 				return entries[i], true
 			}
 		}
 	}
-	// Fallback: newest active-sweep entry with empty TreeHash (never cross-match a different treeHash).
+	// Fallback: newest active-sweep entry with empty TreeHash within the receipt
+	// lifetime (not older than recCreatedAt, or within 15m when recCreatedAt is zero).
+	now := time.Now().UTC()
 	for i := len(entries) - 1; i >= 0; i-- {
-		if strings.TrimSpace(entries[i].TreeHash) == "" && observedSpawnMatchesPass(entries[i], pass) {
+		if strings.TrimSpace(entries[i].TreeHash) == "" &&
+			observedSpawnMatchesPass(entries[i], pass) &&
+			observedSpawnFallbackEligible(entries[i], recCreatedAt, now) {
 			return entries[i], true
 		}
 	}
 	return ObservedSpawnEntry{}, false
 }
 
-func observedModelMatchesConfiguredTier(model, tier string, cfg *config.Config) bool {
+func observedModelMatchesConfiguredTier(model, tier, pass string, cfg *config.Config) bool {
 	if cfg == nil || len(cfg.Specialists.TierMap) == 0 {
 		return false
 	}
@@ -1373,18 +1444,39 @@ func observedModelMatchesConfiguredTier(model, tier string, cfg *config.Config) 
 	if want == "" || !config.IsValidModelTier(tier) {
 		return false
 	}
+	floorDomain := passFloorDomain(pass)
+	minTier, _ := skills.DomainMinFloor(floorDomain)
+	tierMeetsFloor := config.ModelTierMeetsFloor(tier, minTier)
 	for _, hm := range cfg.Specialists.TierMap {
 		for _, candidate := range hm.TierModels(tier) {
 			if strings.EqualFold(strings.TrimSpace(candidate), want) {
 				return true
 			}
 		}
+		if tierMeetsFloor {
+			for _, candidate := range hm.Domains[pass] {
+				if strings.EqualFold(strings.TrimSpace(candidate), want) {
+					return true
+				}
+			}
+			if floorDomain != pass {
+				for _, candidate := range hm.Domains[floorDomain] {
+					if strings.EqualFold(strings.TrimSpace(candidate), want) {
+						return true
+					}
+				}
+			}
+		}
 	}
 	return false
 }
 
-func evaluateObservedSpawnMatch(pass string, st PassStamp, treeHash string, entries []ObservedSpawnEntry, cfg *config.Config) []string {
-	obs, ok := findMatchingObservedSpawn(pass, treeHash, entries)
+func evaluateObservedSpawnMatch(pass string, st PassStamp, treeHash string, recCreatedAt time.Time, entries []ObservedSpawnEntry, cfg *config.Config) []string {
+	if cfg != nil && (strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") ||
+		strings.EqualFold(strings.TrimSpace(cfg.Specialists.ModelRouting), "inherit")) {
+		return nil
+	}
+	obs, ok := findMatchingObservedSpawn(pass, treeHash, recCreatedAt, entries)
 	if !ok {
 		return nil
 	}
@@ -1399,7 +1491,7 @@ func evaluateObservedSpawnMatch(pass string, st PassStamp, treeHash string, entr
 
 	var issues []string
 	if obsTier != "" && config.IsValidModelTier(obsTier) && stampTier != "" && stampTier != obsTier &&
-		!observedModelMatchesConfiguredTier(obs.Model, stampTier, cfg) {
+		!observedModelMatchesConfiguredTier(obs.Model, stampTier, pass, cfg) {
 		issues = append(issues, fmt.Sprintf(
 			"pass %s stamped --model-tier %q contradicts observed spawn model %q (resolved tier %q); re-stamp with --model-tier %s",
 			pass,
@@ -1424,9 +1516,12 @@ func evaluateObservedSpawnMatch(pass string, st PassStamp, treeHash string, entr
 
 // WriteCoordinatorAckPending atomically persists the external
 // `coordinator_ack_pending.json` pause-and-verify latch inside the sweeps
-// state directory with zero repo footprint.
-func WriteCoordinatorAckPending(repoRoot string, pending CoordinatorAckPending, opts ...config.ResolveOptions) error {
-	loc, _, err := resolveStoreLocationForMode(repoRoot, "", firstResolveOpts(opts))
+// state directory with zero repo footprint. Fails closed on config.ModeExcluded.
+func WriteCoordinatorAckPending(repoRoot, mode string, pending CoordinatorAckPending, opts ...config.ResolveOptions) error {
+	if mode == config.ModeExcluded {
+		return newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	loc, _, err := resolveStoreLocationForMode(repoRoot, mode, firstResolveOpts(opts))
 	if err != nil {
 		return err
 	}
@@ -1439,10 +1534,14 @@ func WriteCoordinatorAckPending(repoRoot string, pending CoordinatorAckPending, 
 }
 
 // ReadCoordinatorAckPending reads the external `coordinator_ack_pending.json`
-// pause-and-verify latch. Returns (nil, false, nil) when absent or expired
-// beyond DefaultCoordinatorAckTTL (2 minutes).
-func ReadCoordinatorAckPending(repoRoot string, now time.Time, opts ...config.ResolveOptions) (*CoordinatorAckPending, bool, error) {
-	loc, _, err := resolveStoreLocationForMode(repoRoot, "", firstResolveOpts(opts))
+// pause-and-verify latch. Returns (nil, false, nil) with zero disk I/O when
+// mode == config.ModeExcluded, or when absent or expired beyond
+// DefaultCoordinatorAckTTL (2 minutes).
+func ReadCoordinatorAckPending(repoRoot, mode string, now time.Time, opts ...config.ResolveOptions) (*CoordinatorAckPending, bool, error) {
+	if mode == config.ModeExcluded {
+		return nil, false, nil
+	}
+	loc, _, err := resolveStoreLocationForMode(repoRoot, mode, firstResolveOpts(opts))
 	if err != nil {
 		return nil, false, err
 	}
@@ -1487,8 +1586,12 @@ func ReadCoordinatorAckPending(repoRoot string, now time.Time, opts ...config.Re
 
 // ClearCoordinatorAckPending removes the external `coordinator_ack_pending.json`
 // latch from the verified os.Root sweeps state directory (idempotent when absent).
-func ClearCoordinatorAckPending(repoRoot string, opts ...config.ResolveOptions) error {
-	loc, _, err := resolveStoreLocationForMode(repoRoot, "", firstResolveOpts(opts))
+// Fails closed on config.ModeExcluded.
+func ClearCoordinatorAckPending(repoRoot, mode string, opts ...config.ResolveOptions) error {
+	if mode == config.ModeExcluded {
+		return newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	loc, _, err := resolveStoreLocationForMode(repoRoot, mode, firstResolveOpts(opts))
 	if err != nil {
 		return err
 	}

@@ -274,6 +274,14 @@ type hookStdinMeta struct {
 	Event               string         `json:"event"`
 	HookName            string         `json:"hookName"`
 	AgentActionName     string         `json:"agent_action_name"`
+	SessionID           string         `json:"session_id"`
+	CamelSessionID      string         `json:"sessionId"`
+	ConversationID      string         `json:"conversation_id"`
+	CamelConversationID string         `json:"conversationId"`
+	TrajectoryID        string         `json:"trajectory_id"`
+	CamelTrajectoryID   string         `json:"trajectoryId"`
+	AgentType           string         `json:"agent_type"`
+	CamelAgentType      string         `json:"agentType"`
 	WorkspacePaths      []string       `json:"workspacePaths"`
 	SnakeWorkspacePaths []string       `json:"workspace_paths"`
 	WorkspaceRoots      []string       `json:"workspace_roots"`
@@ -333,6 +341,36 @@ func extractHookStdinMeta(raw []byte) hookStdinMeta {
 	} {
 		if trimmed := strings.TrimSpace(cand); trimmed != "" {
 			probe.HookEventName = normalizeCompactStdinEvent(trimmed)
+			break
+		}
+	}
+	for _, cand := range []string{
+		probe.SessionID,
+		probe.CamelSessionID,
+		probe.TrajectoryID,
+		probe.CamelTrajectoryID,
+	} {
+		if trimmed := strings.TrimSpace(cand); trimmed != "" {
+			probe.SessionID = trimmed
+			break
+		}
+	}
+	for _, cand := range []string{
+		probe.ConversationID,
+		probe.CamelConversationID,
+		probe.SessionID,
+	} {
+		if trimmed := strings.TrimSpace(cand); trimmed != "" {
+			probe.ConversationID = trimmed
+			break
+		}
+	}
+	for _, cand := range []string{
+		probe.AgentType,
+		probe.CamelAgentType,
+	} {
+		if trimmed := strings.TrimSpace(cand); trimmed != "" {
+			probe.AgentType = trimmed
 			break
 		}
 	}
@@ -491,6 +529,7 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 			effectiveRepo := repoFlag
 			cleanEvent := strings.TrimSpace(eventFlag)
 			var rawStdin []byte
+			var meta hookStdinMeta
 			if r := a.stdinReader(); !isTerminalReader(r) {
 				var readErr error
 				rawStdin, readErr = io.ReadAll(io.LimitReader(r, maxGuardStdinBytes+1))
@@ -500,7 +539,7 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 				if int64(len(rawStdin)) > maxGuardStdinBytes {
 					return a.emitError("hooks compact-reminder", fmt.Errorf("compact-reminder stdin exceeds %d byte limit", maxGuardStdinBytes), common.asJSON)
 				}
-				meta := extractHookStdinMeta(rawStdin)
+				meta = extractHookStdinMeta(rawStdin)
 				if len(args) == 0 && !cmd.Flags().Changed("repo") && meta.Cwd != "" {
 					effectiveRepo = meta.Cwd
 				}
@@ -511,6 +550,10 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 			effectiveFormat, err := hooks.DetectHookPayloadFormat(rawStdin, normFormat)
 			if err != nil {
 				return a.emitError("hooks compact-reminder", err, common.asJSON)
+			}
+			compactFormat := normFormat
+			if compactFormat == "" && len(bytes.TrimSpace(rawStdin)) > 0 {
+				compactFormat = effectiveFormat
 			}
 
 			homeDir, repo, err := a.resolveOptionalRepoAndHome(cmd, args, effectiveRepo, common, "hooks compact-reminder")
@@ -526,10 +569,14 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 			}
 
 			res, err := hooks.BuildCompactReminder(cmd.Context(), repo, hooks.CompactReminderOptions{
-				Event:     cleanEvent,
-				BaseRef:   baseFlag,
-				HomeDir:   homeDir,
-				Harnesses: selectedHarnesses,
+				Event:          cleanEvent,
+				BaseRef:        baseFlag,
+				HomeDir:        homeDir,
+				Harnesses:      selectedHarnesses,
+				Format:         compactFormat,
+				SessionID:      meta.SessionID,
+				ConversationID: meta.ConversationID,
+				AgentType:      meta.AgentType,
 			})
 			if err != nil {
 				return a.emitError("hooks compact-reminder", err, common.asJSON)
