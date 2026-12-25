@@ -663,6 +663,12 @@ func isDependencyManifestPath(relPath string) bool {
 	return suffix == ".csproj" || suffix == ".vbproj" || suffix == ".rockspec" || suffix == ".psd1"
 }
 
+// IsArchitectHubPath reports whether relPath matches an architectural hub file
+// (core schemas, types, config, interfaces, API specs, or routers).
+func IsArchitectHubPath(relPath string) bool {
+	return isArchitectHubPath(relPath)
+}
+
 func isArchitectHubPath(relPath string) bool {
 	norm := normalizeMatchPath(relPath)
 	if norm == "" {

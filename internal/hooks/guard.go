@@ -3625,7 +3625,7 @@ func evaluatePreToolUse(
 	caseInsensitive, nonGitGlobal bool,
 ) (*GuardDecision, error) {
 	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
-	if subagentSpawnTools[toolLower] {
+	if subagentSpawnTools[toolLower] || subagentMessageTools[toolLower] {
 		return checkPreToolUseSubagentSpawn(ctx, resolvedRoot, effectiveCwd, cfg, event, effectiveFormat, input, opts, nonGitGlobal)
 	}
 	isFileWrite := fileWriteTools[toolLower]

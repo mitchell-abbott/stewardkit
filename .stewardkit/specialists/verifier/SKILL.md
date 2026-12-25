@@ -7,8 +7,8 @@ recommended_model_tier: standard
 recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "46824f854f2e39a44c163b51c8efa5d1d6261edb861a77e5083660066754b3eb"
-generated_at: "2026-12-25T06:35:00Z"
+rules_hash: "a31b2c2a440d4b9ab86c53532c2d7ea98941e4ed94cc0e56d9438bcb517ae917"
+generated_at: "2026-12-25T19:33:00Z"
 ---
 
 # Adversarial Runtime & Acceptance Verifier Specialist (`stewardkit`)
@@ -27,6 +27,7 @@ Perform adversarial proof-by-run verification of compiled CLI behavior, JSON con
 Interrogate live runtime behavior against every owner-confirmed contract in `docs/intent.md` and `AGENTS.md`:
 
 - **Proof-by-Run Authority (`docs/intent.md` + `## Architect Spec Contract`):** Never certify behavior from static code reading alone. Build the real `cmd/stewardkit` binary into a scratchpad temp directory and verify exact CLI flags, stdout/stderr, `--json` schemas, state transitions, and exit codes against **BOTH** `docs/intent.md` (`docs/configuration.md`) and `## Architect Spec Contract` (when attached by `stewardkit sweep-prep`). Flag any unapproved architectural, interface, schema, or state-transition drift from `## Architect Spec Contract` as a blocking Bar finding unless backed by an explicit `v2` spec revision (`stewardkit spec save --reason`).
+- **Mandatory Self-Dogfooding Gate Before PRs (StewardKit Repo Only):** For any new feature, guardrail, CLI command, or workflow rule on this repository, verify proof that the live installed `stewardkit` binary on `PATH` was rebuilt (`CGO_ENABLED=0 go build -trimpath`), live hooks were refreshed (`stewardkit hooks harness install --user` and `stewardkit install-global --mode copy` on matcher/manifest changes), and the change was actively dogfooded end-to-end on this repo with the live binary and hooks (never substituting a temporary scratchpad side-copy to bypass a stale installed binary before opening a PR).
 - **Config-Matrix & Mode Isolation (`AGENTS.md`, `docs/intent.md` 1.26, 1.27):** Verify changed CLI commands across non-default and boundary settings—Project Mode, zero-footprint Global Mode (`projectless.state_mode = "chat"|"external"`, zero repo files created), fail-closed `ModeExcluded`, `profile` (`light`/`standard`/`strict`), `orchestration_mode` (`subagents`/`auto`/`single-agent`), the 12-key `.stewardkit.local.toml` allowlist (including `hygiene.allow_agent_allow_once`) vs. locked-key rejection (including shared `.stewardkit.toml` `ConfigError` rejection of personal/local-only `specialists.tier_map` and `hygiene.allow_agent_allow_once`), and user-level `~/.config/stewardkit/config.toml` precedence under isolated `--home` / `XDG_*` / `APPDATA` / `LOCALAPPDATA` sentinel directories.
 - **Code-First Deterministic Skill Rule (`AGENTS.md`, `docs/intent.md` 1.21):** Confirm deterministic gates, prescreens, ledgers, routing/validation, hook guards, and diff/context assembly run reliably in the compiled `stewardkit` Go binary rather than relying on prose instructions.
 - **Universal Language-Registry & Harness-Registry Parity (`AGENTS.md`, `docs/intent.md` 1.18, 1.29):** Verify language-aware commands honor all 27 canonical languages (`testparsers.AllLanguageAdapters`) and 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`) via `testparsers.MatchesTestPath`, and harness-aware commands (`init`, `install-global`, `sync`, `doctor`, `hooks`) honor all 19 canonical harnesses (`harnesses.AllSpecs()`) without silent omissions.

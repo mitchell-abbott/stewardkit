@@ -349,6 +349,31 @@ func TestSweepReceiptFreezeAndAllowOnceLifecycle(t *testing.T) {
 		if _, statErr := os.Stat(expGranted.TokenPath); !os.IsNotExist(statErr) {
 			t.Fatalf("expected expired allow_once.json deleted, statErr=%v", statErr)
 		}
+
+		// AllowActionArchitectSpec is a valid single-use action distinct from lead-edit.
+		archGranted, err := GrantAllowOnce(ctx, repo, AllowOnceOptions{
+			Action:  AllowActionArchitectSpec,
+			Reason:  "owner approved spec bypass",
+			TTL:     5 * time.Minute,
+			HomeDir: home,
+			Config:  cfg,
+			Now:     nowFn,
+		})
+		if err != nil || !archGranted.OK || archGranted.Token.Action != AllowActionArchitectSpec {
+			t.Fatalf("GrantAllowOnce(architect-spec) = %+v, err=%v", archGranted, err)
+		}
+		archMismatch, err := ConsumeAllowOnce(ctx, repo, AllowActionLeadEdit, AllowOnceOptions{HomeDir: home, Config: cfg, Now: nowFn})
+		if err != nil || !archMismatch.OK || archMismatch.Consumed {
+			t.Fatalf("ConsumeAllowOnce(lead-edit against architect-spec) = %+v, err=%v", archMismatch, err)
+		}
+		archConsumed, err := ConsumeAllowOnce(ctx, repo, AllowActionArchitectSpec, AllowOnceOptions{HomeDir: home, Config: cfg, Now: nowFn})
+		if err != nil || !archConsumed.OK || !archConsumed.Consumed {
+			t.Fatalf("ConsumeAllowOnce(architect-spec) = %+v, err=%v", archConsumed, err)
+		}
+		archSecond, err := ConsumeAllowOnce(ctx, repo, AllowActionArchitectSpec, AllowOnceOptions{HomeDir: home, Config: cfg, Now: nowFn})
+		if err != nil || !archSecond.OK || archSecond.Consumed {
+			t.Fatalf("ConsumeAllowOnce(architect-spec second) = %+v, err=%v", archSecond, err)
+		}
 	})
 
 	t.Run("verify_receipt_with_head_ref", func(t *testing.T) {

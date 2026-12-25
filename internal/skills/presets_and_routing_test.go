@@ -206,6 +206,36 @@ func TestCanonicalBlueprintsExactTableAndCraftMethodologies(t *testing.T) {
 	if strings.Contains(strings.ToLower(brief), "pstack") {
 		t.Errorf("RenderTailorBrief must never contain third-party branding")
 	}
+
+	t.Run("all_37_blueprints_free_of_stewardkit_and_go_leaks", func(t *testing.T) {
+		forbidden := []string{
+			"os.Root",
+			"CGO_ENABLED=0",
+			"release/next",
+			"bump-version",
+			"Code-First Deterministic Skill Rule",
+			"defer Close()",
+			"SetEscapeHTML",
+			"-trimpath",
+		}
+		for _, dom := range CanonicalDomains {
+			bp := BlueprintForDomain(dom)
+			var parts []string
+			parts = append(parts, bp.Title, bp.Mission)
+			parts = append(parts, bp.CoreMethodology...)
+			parts = append(parts, bp.FailureModes...)
+			parts = append(parts, bp.SecurityPerfChecks...)
+			parts = append(parts, bp.VerificationIdioms...)
+			parts = append(parts, bp.WorkflowGuardrails...)
+			parts = append(parts, bp.OutputContract...)
+			joined := strings.Join(parts, "\n")
+			for _, needle := range forbidden {
+				if strings.Contains(joined, needle) {
+					t.Errorf("blueprint %q leaked %q", dom, needle)
+				}
+			}
+		}
+	})
 }
 
 func TestMultiDomainPathClassificationAndSDLCIsolation(t *testing.T) {
@@ -1501,9 +1531,8 @@ func TestItem5CoordinatorEscalationSurfacesSubtreesAndStackDeps(t *testing.T) {
 		})
 	}
 
-	// 2. Release surface categories: tools/render-manifests/, *release*.yml/yaml, *publish*.yml/yaml, releasing.md, changelog.*.
+	// 2. Release surface categories: *release*.yml/yaml, *publish*.yml/yaml, releasing.md, changelog.*.
 	for _, p := range []string{
-		"tools/render-manifests/main.go",
 		".github/workflows/cut-release.yml",
 		"ci/nightly-release.yaml",
 		".github/workflows/npm-publish.yml",
@@ -1515,6 +1544,21 @@ func TestItem5CoordinatorEscalationSurfacesSubtreesAndStackDeps(t *testing.T) {
 		ev := DetectReleaseSurfaces([]string{p}, ReleaseSurfaceOptions{Include: true, Mode: "auto"})
 		if !ev.Required || len(ev.Triggers) == 0 {
 			t.Errorf("DetectReleaseSurfaces(%q) = %+v, want Required=true", p, ev)
+		}
+	}
+	// StewardKit-specific tools/ paths must NOT hardcode-trigger without bar.release_audit_paths.
+	for _, p := range []string{"tools/bump-version/main.go", "tools/render-manifests/main.go"} {
+		ev := DetectReleaseSurfaces([]string{p}, ReleaseSurfaceOptions{Include: true, Mode: "auto"})
+		if ev.Required {
+			t.Errorf("DetectReleaseSurfaces(%q) unexpectedly triggered without ReleaseAuditPaths: %+v", p, ev)
+		}
+		evCfg := DetectReleaseSurfaces([]string{p}, ReleaseSurfaceOptions{
+			Include: true,
+			Mode:    "auto",
+			Paths:   []string{"tools/bump-version/**", "tools/render-manifests/**"},
+		})
+		if !evCfg.Required || len(evCfg.Triggers) == 0 {
+			t.Errorf("DetectReleaseSurfaces(%q) with ReleaseAuditPaths = %+v, want Required=true", p, evCfg)
 		}
 	}
 

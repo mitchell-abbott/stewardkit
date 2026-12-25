@@ -18,6 +18,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepprep"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
 func omcAmpleDisk(_ string) (float64, error) {
@@ -1357,6 +1358,17 @@ func TestOrchestrationModeMatrixArchitectSpecAndHooksGuard(t *testing.T) {
 			}
 
 			// 2. Save spec via CLI and verify zero repo footprint + sweep-prep attachment.
+			if mode != "single-agent" {
+				if err := sweepreceipt.RecordObservedSpawn(repo, config.ModeProject, sweepreceipt.ObservedSpawnEntry{
+					Domain:         "architect",
+					LoadedSkill:    "architect",
+					Model:          "opus",
+					ResolvedTier:   "flagship",
+					ResolvedEffort: "high",
+				}, config.ResolveOptions{HomeDir: home}); err != nil {
+					t.Fatalf("[%s] RecordObservedSpawn(architect): %v", mode, err)
+				}
+			}
 			code, out, errOut := runCLI(t, nil, "spec", "save", repo, "--file", specFile, "--home", home, "--json")
 			if code != 0 {
 				t.Fatalf("[%s] spec save failed (%d): out=%s err=%s", mode, code, out, errOut)

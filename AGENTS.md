@@ -43,6 +43,12 @@ This repository dogfoods `stewardkit` itself: a Go `>=1.26` single static binary
 - Update `generated_at` ONLY when creating a new specialist or editing its Markdown body; NEVER modify `generated_at` during version-only or frontmatter-only refreshes (such as `stewardkit_version` or `rules_hash`/`stack_manifest_hash` metadata syncs), and ALWAYS update `generated_at` whenever modifying an existing specialist's Markdown body.
 - Enforced deterministically by the `specialist_generated_at` gate in `stewardkit check-bar`, `sweep-prep`, and native `pre-commit`/`pre-push` Git hooks.
 
+## Mandatory Self-Dogfooding Rule
+
+- **Rebuild live installed binary & refresh hooks immediately after Go/CLI/hook edits:** After modifying Go CLI or hook code in this repository, rebuild the live installed `stewardkit` binary on `PATH` (`CGO_ENABLED=0 go build -trimpath`) and refresh live hooks (`stewardkit hooks harness install --user` and `stewardkit install-global --mode copy` whenever hook matchers or manifests change). **NEVER** bypass a stale installed binary with a temporary scratchpad side-copy.
+- **No PR before live end-to-end dogfooding:** **NEVER** open a PR for any new feature, guardrail, CLI command, or workflow rule until it has been actively dogfooded end-to-end on this repository using the rebuilt live binary and refreshed live hooks (verified by `verifier` and checked by `release-manager`).
+- **Zero Coordinator workflow shortcuts:** Follow the full Architect-First sequence (`Researcher -> Architect -> Spec Save -> Conditional Owner Sign-Off -> Coders -> Sweep`). **NEVER** spawn coders in parallel with `architect` before the branch spec is saved, and **NEVER** self-edit `v1 -> v2` spec revisions as Lead.
+
 <!-- stewardkit:start -->
 ## Workflow Contract (`stewardkit`)
 

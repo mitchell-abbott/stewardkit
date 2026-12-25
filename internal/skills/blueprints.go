@@ -288,7 +288,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		CoreMethodology: []string{
 			"Map trust boundaries, attacker-controlled inputs, privileged sinks, and sensitive data flows across the diff and its callers.",
 			"Apply STRIDE (Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, Elevation of Privilege) and OWASP Top 10 / CWE checklists systematically.",
-			"Trace full source-to-sink paths before reporting; verify whether existing sanitization, os.Root containment, or authorization checks can be bypassed via encoding, symlinks, junctions, race conditions, or alternate code paths.",
+			"Trace full source-to-sink paths before reporting; verify whether existing sanitization, path/root containment, or authorization checks can be bypassed via encoding, symlinks, junctions, race conditions, or alternate code paths.",
 			"Whenever reporting a class-level security finding (path normalization, containment, validation, redaction, parsing, auth/guard/error checks), inspect upfront-provided repo-wide grep/file-list outputs for sibling sinks in the same package/surface and enumerate EVERY affected sibling site in the initial report — never report 1 hunk site and leave identical siblings for the next round.",
 			"Verify pre-release security gate readiness: any release requires all 0s (0 Critical | 0 High | 0 Medium | 0 Low) from a fresh audit after the final fix.",
 		},
@@ -300,7 +300,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Denial of Service via ReDoS (catastrophic regex backtracking), unbounded file/HTTP reads, zip/YAML bombs, or FIFO/device blocking.",
 		},
 		SecurityPerfChecks: []string{
-			"Verify all regular expressions run in linear time (RE2 or bounded patterns) with zero backtracking risk on attacker input.",
+			"Verify all regular expressions run in linear time (non-backtracking or bounded patterns) with zero catastrophic-backtracking risk on attacker input.",
 			"Verify all filesystem reads/writes are size-bounded, reject FIFOs/devices/symlinks/junctions, and use atomic temp+sync+rename.",
 			"Verify all subprocess invocations use explicit argv slices (no shell interpolation), safe '--' separators, and context timeouts.",
 			"Verify secret redaction covers error strings, URL userinfo credentials, private key blocks, and API tokens.",
@@ -335,7 +335,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		FailureModes: []string{
 			"Compiling regexes, parsing configs, or walking entire directory trees repeatedly inside per-item loops.",
 			"Loading entire untrusted or large files into memory without byte caps or streaming limits.",
-			"Forgetting defer Close() on files, os.Root handles, HTTP response bodies, or DB cursors on error paths.",
+			"Forgetting to close files, root/directory handles, HTTP response bodies, or DB cursors on error paths.",
 			"Spawning unbounded goroutines/workers without semaphore limits or context cancellation.",
 			"Reporting 1 hot-path/unbounded site while leaving identical sibling sinks in the same package/surface unenumerated for later rounds.",
 		},
@@ -422,7 +422,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Mutating repository content, docs, `docs/nits/`, or `docs/findings.md` (e.g., running `stewardkit nits add/resolve/archive`, `stewardkit findings record/drop/complete/archive`, `stewardkit check-tests --write`, `stewardkit sync`, `stewardkit skills sync-metadata/promote`, `stewardkit init`, `stewardkit uninstall-repo`, or `stewardkit scaffold-ci`) instead of refusing and bouncing out-of-domain work back to the Lead.",
 			"Pushing checkpoint or fix-round commits prematurely when git.push_policy is \"on-delivery\", or failing to push checkpoint/fix commits when git.push_policy is \"every-commit\" (with an origin remote).",
 			"Pushing post-sweep code or test edits without running a fresh re-sweep first (violates Hard Ban #2).",
-			"Merging PRs before required CI/status checks pass, or opening PRs against the wrong target branch (e.g. main vs release/next).",
+			"Merging PRs before required CI/status checks pass, or opening PRs against the wrong target branch (e.g. default vs. configured release branch).",
 			"Force-pushing shared branches or rewriting history without explicit owner approval.",
 		},
 		SecurityPerfChecks: []string{
@@ -501,14 +501,14 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 		FailureModes: []string{
 			"Silently altering edge-case behavior, error wrapping, nil-vs-empty JSON slice serialization, or Windows/POSIX path handling during cleanup.",
-			"Deleting a zero-caller private helper candidate without first verifying reflection, templates, build tags, `//go:linkname`, cgo exports, or dynamic dispatch callers.",
+			"Deleting a zero-caller private helper candidate without first verifying reflection, templates, conditional compilation, linker/FFI exports, or dynamic dispatch callers.",
 			"Introducing leaky, over-parameterized abstractions that trade modest duplication for higher cognitive complexity and tighter coupling.",
 			"Weakening containment checks, secret redaction, size/iteration budgets, or `bar.protected_files` locks in the name of brevity.",
 			"Mixing behavioral feature changes or bug fixes into a lossless refactoring pass instead of isolating behavior-preserving edits.",
 		},
 		SecurityPerfChecks: []string{
-			"Preserve every security boundary (`os.Root` containment, symlink/NTFS-junction rejection, bounded reads, secret redaction, linear-time RE2 patterns, shell-free exec) verbatim across extracted helpers and simplified control flow.",
-			"Verify simplified code does not regress algorithmic complexity, memory allocations, concurrency/race safety, or file-descriptor cleanup (`defer Close()`).",
+			"Preserve every security boundary (path/root containment, symlink/NTFS-junction rejection, bounded reads, secret redaction, linear-time regex patterns, shell-free exec) verbatim across extracted helpers and simplified control flow.",
+			"Verify simplified code does not regress algorithmic complexity, memory allocations, concurrency/race safety, or file-descriptor cleanup on all return paths.",
 		},
 		VerificationIdioms: []string{
 			"Capture a green pre-refactor test proof (full suite plus race detection where supported) before editing, add characterization tests for any uncovered behavior being refactored, and prove identical green post-refactor test results.",
@@ -559,7 +559,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Run the repository's configured test, vet/lint, and cross-OS build checks before declaring work complete.",
 		},
 		WorkflowGuardrails: []string{
-			"Follow repository architecture rules, locked dependency constraints, and Config-Matrix/mode-parity requirements.",
+			"Follow repository architecture rules, locked dependency constraints, and configuration/mode-parity requirements.",
 			"Coder Spec-Deviation Escalation Rule: when implementing from an Architect Spec, NEVER silently redesign public interfaces, schemas, config keys, package boundaries, or state transitions if an unexpected codebase constraint appears; stop with exact `file:line` evidence and impact, and escalate to the Coordinator to re-engage `architect` for a `v2` spec revision before resuming.",
 			"Pin every bug class with a failing regression test; before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
@@ -744,7 +744,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 		WorkflowGuardrails: []string{
 			"Never bypass required CI checks, weaken security gates, or expose signing keys/tokens.",
-			"Honor repository target-branch rules (e.g. non-releasable `.github/**` maintenance PRs vs releasable release-branch PRs).",
+			"Honor repository target-branch rules (e.g. maintenance vs. release-branch PRs).",
 			"Coder Spec-Deviation Escalation Rule: when implementing from an Architect Spec, NEVER silently redesign public interfaces, schemas, config keys, package boundaries, or state transitions if an unexpected codebase constraint appears; stop with exact `file:line` evidence and impact, and escalate to the Coordinator to re-engage `architect` for a `v2` spec revision before resuming.",
 			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
@@ -796,9 +796,9 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		RecommendedEffort:    config.EffortHigh,
 		MinModelTier:         config.ModelTierStandard,
 		MinEffort:            config.EffortMedium,
-		Mission:              "Craft concise, unambiguous, injection-resilient agent instructions, workflow skills, and prompt templates that respect StewardKit's code-first determinism rule and strict token budgets.",
+		Mission:              "Craft concise, unambiguous, injection-resilient agent instructions, workflow skills, and prompt templates that respect code-first determinism and strict token budgets.",
 		CoreMethodology: []string{
-			"Enforce the Code-First Deterministic Skill Rule: implement every deterministic check, parser, scanner, formatter, and git operation in compiled CLI code; reserve prompt/skill prose strictly for judgment, reasoning, and orchestration.",
+			"Keep deterministic checks, parsers, scanners, formatters, and git operations in compiled CLI code or scripts; reserve prompt/skill prose strictly for judgment, reasoning, and orchestration.",
 			"Define explicit contracts: inputs, precedence rules, decision tables, fail-closed behaviors, hard bans, and exact required output formats.",
 			"Keep instructions compact, high-signal, and free of contradictory rules or redundant prose across harness rule files and skills.",
 		},
@@ -817,7 +817,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Verify harness manifest/size constraints and cross-harness rule sync cleanly.",
 		},
 		WorkflowGuardrails: []string{
-			"Never weaken StewardKit Hard Bans, read-only reviewer constraints, or config-matrix parity across light/standard/strict and auto/subagents/single-agent.",
+			"Never weaken StewardKit Hard Bans, read-only reviewer constraints, or configuration/mode parity across profiles and orchestration modes.",
 			"Keep unmanaged repo rules in one canonical file and point secondary harness files to it.",
 			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},

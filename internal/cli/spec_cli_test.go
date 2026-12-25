@@ -12,7 +12,22 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
+
+func seedArchitectSpawn(t *testing.T, repo, mode, home string) {
+	t.Helper()
+	err := sweepreceipt.RecordObservedSpawn(repo, mode, sweepreceipt.ObservedSpawnEntry{
+		Domain:         "architect",
+		LoadedSkill:    "architect",
+		Model:          "opus",
+		ResolvedTier:   "flagship",
+		ResolvedEffort: "high",
+	}, config.ResolveOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("RecordObservedSpawn(architect): %v", err)
+	}
+}
 
 func runGitOutput(t *testing.T, cwd string, args ...string) string {
 	t.Helper()
@@ -136,6 +151,9 @@ func TestSpecCLILifecycleProjectAndGlobalZeroFootprint(t *testing.T) {
 			}
 
 			// 2. save --dry-run -> exit 0, does not write
+			if tc.initProject {
+				seedArchitectSpawn(t, repo, tc.wantMode, home)
+			}
 			code, out, errOut = runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--dry-run", "--home", home, "--json")
 			if code != 0 {
 				t.Fatalf("spec save --dry-run exit=%d: out=%s err=%s", code, out, errOut)
@@ -171,6 +189,9 @@ func TestSpecCLILifecycleProjectAndGlobalZeroFootprint(t *testing.T) {
 			}
 
 			// 4. save v2 with --reason and protected file / open decision -> owner_checkin_required=true
+			if tc.initProject {
+				seedArchitectSpawn(t, repo, tc.wantMode, home)
+			}
 			code, out, errOut = runCLI(t, nil, "spec", "save", repo, "--file", specV2Path, "--reason", "added intent update", "--home", home, "--json")
 			if code != 0 {
 				t.Fatalf("spec save v2 exit=%d: out=%s err=%s", code, out, errOut)
@@ -314,6 +335,7 @@ func TestSpecCLIEdgeCasesAndExitCodes(t *testing.T) {
 			t.Errorf("detached HEAD show without --branch: code=%d out=%s", code, out)
 		}
 		// With explicit --branch -> succeeds
+		seedArchitectSpawn(t, repo, config.ModeProject, home)
 		code, out, errOut := runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--branch", "feat/detached-explicit", "--home", home, "--json")
 		if code != 0 {
 			t.Fatalf("detached HEAD save with --branch failed (%d): out=%s err=%s", code, out, errOut)
@@ -474,6 +496,7 @@ func TestSpecRelatedCLIFlagsWiring(t *testing.T) {
 		}
 
 		// Save branch spec, then verify --no-arch-spec omits it
+		seedArchitectSpawn(t, repo, config.ModeProject, home)
 		code, out, errOut = runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--home", home, "--json")
 		if code != 0 {
 			t.Fatalf("spec save failed (%d): out=%s err=%s", code, out, errOut)
@@ -505,6 +528,7 @@ func TestSpecCLIRound2Regressions(t *testing.T) {
 		t.Parallel()
 		repo := filepath.Join(tmp, "t5_repo")
 		setupSpecGitRepo(t, repo, "feat/t5-redact", true)
+		seedArchitectSpawn(t, repo, config.ModeProject, home)
 
 		code, out, errOut := runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--model-tier", "flagship", "--effort", "high", "--home", home, "--json")
 		if code != 0 {
@@ -563,6 +587,7 @@ func TestSpecCLIRound2Regressions(t *testing.T) {
 		t.Parallel()
 		repo := filepath.Join(tmp, "t6_repo")
 		setupSpecGitRepo(t, repo, "feat/t6-tier", true)
+		seedArchitectSpawn(t, repo, config.ModeProject, home)
 
 		// Save with valid architect floor tier/effort -> spec validate emits 0 warnings.
 		code, out, errOut := runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--model-tier", "flagship", "--effort", "high", "--home", home, "--json")
@@ -620,6 +645,122 @@ func TestSpecCLIRound2Regressions(t *testing.T) {
 		}
 		if valRes.OK || len(valRes.Errors) == 0 {
 			t.Errorf("expected ok=false with floor errors on tampered sidecar, got %+v", valRes)
+		}
+	})
+
+	t.Run("v3_spec_save_agent_id_and_show_redaction", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(tmp, "v3_agent_id_repo")
+		setupSpecGitRepo(t, repo, "feat/v3-agent-id", true)
+		seedArchitectSpawn(t, repo, config.ModeProject, home)
+
+		code, out, errOut := runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--agent-id", "arch-123", "--model-tier", "flagship", "--effort", "high", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("spec save --agent-id failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		// JSON show exposes author_agent_id.
+		code, showJSON, showErr := runCLI(t, nil, "spec", "show", repo, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("spec show --json failed (%d): out=%s err=%s", code, showJSON, showErr)
+		}
+		var showObj struct {
+			Metadata struct {
+				AuthorAgentID string `json:"author_agent_id"`
+				Revisions     []struct {
+					AuthorAgentID string `json:"author_agent_id"`
+				} `json:"revisions"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal([]byte(showJSON), &showObj); err != nil {
+			t.Fatalf("unmarshal spec show JSON: %v", err)
+		}
+		if showObj.Metadata.AuthorAgentID != "arch-123" || len(showObj.Metadata.Revisions) != 1 || showObj.Metadata.Revisions[0].AuthorAgentID != "arch-123" {
+			t.Errorf("expected author_agent_id=arch-123 in metadata and revisions, got %+v", showObj.Metadata)
+		}
+		// Human show renders author_agent_id row and revision annotation.
+		code, showHuman, showHumanErr := runCLI(t, nil, "spec", "show", repo, "--home", home)
+		if code != 0 {
+			t.Fatalf("spec show human failed (%d): out=%s err=%s", code, showHuman, showHumanErr)
+		}
+		if !strings.Contains(showHuman, "author_agent_id") || !strings.Contains(showHuman, "arch-123") {
+			t.Errorf("expected human spec show to render author_agent_id=arch-123:\n%s", showHuman)
+		}
+
+		// Secret passed via --agent-id is redacted before persistence and display.
+		secretTok := "gh" + "p_" + "9xK2mP7qR4vT8wZ1cB5nL3fH6jD0sY2eU9aW"
+		seedArchitectSpawn(t, repo, config.ModeProject, home)
+		code, out, errOut = runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--agent-id", "arch-"+secretTok, "--reason", "redact test", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("spec save secret --agent-id failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		code, showSecret, showSecretErr := runCLI(t, nil, "spec", "show", repo, "--home", home)
+		if code != 0 {
+			t.Fatalf("spec show after secret agent-id failed (%d): out=%s err=%s", code, showSecret, showSecretErr)
+		}
+		if strings.Contains(showSecret, secretTok) {
+			t.Errorf("spec show leaked raw secret from --agent-id:\n%s", showSecret)
+		}
+		if !strings.Contains(showSecret, "REDACTED") {
+			t.Errorf("expected REDACTED marker for secret --agent-id:\n%s", showSecret)
+		}
+	})
+
+	t.Run("v3_strict_provenance_v1_and_fresh_v2", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(tmp, "v3_provenance_repo")
+		setupSpecGitRepo(t, repo, "feat/v3-prov", true)
+
+		// 1. v1 fails closed without observed architect spawn in spawn_log.json.
+		code, out, _ := runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--home", home, "--json")
+		if code != 1 || !strings.Contains(strings.ToLower(out), "spawn_log") {
+			t.Errorf("expected v1 without architect spawn to fail closed, got code=%d out=%s", code, out)
+		}
+
+		// 2. Seed qualifying architect spawn -> v1 succeeds.
+		seedArchitectSpawn(t, repo, config.ModeProject, home)
+		code, out, errOut := runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("expected v1 with architect spawn to succeed (%d): out=%s err=%s", code, out, errOut)
+		}
+
+		// 3. v2 fails closed when reusing stale v1 architect spawn.
+		code, out, _ = runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--reason", "stale spawn", "--home", home, "--json")
+		if code != 1 || !strings.Contains(strings.ToLower(out), "fresh observed architect spawn") {
+			t.Errorf("expected v2 with stale architect spawn to fail closed, got code=%d out=%s", code, out)
+		}
+
+		// 4. Fresh architect spawn -> v2 succeeds.
+		seedArchitectSpawn(t, repo, config.ModeProject, home)
+		code, out, errOut = runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--reason", "fresh spawn", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("expected v2 with fresh architect spawn to succeed (%d): out=%s err=%s", code, out, errOut)
+		}
+		if !strings.Contains(out, `"revision": 2`) {
+			t.Errorf("expected revision 2 in output:\n%s", out)
+		}
+	})
+
+	t.Run("v3_hooks_allow_once_architect_spec_round_trip", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(tmp, "v3_allow_once_repo")
+		setupSpecGitRepo(t, repo, "feat/v3-allow", true)
+
+		code, out, errOut := runCLI(t, nil, "hooks", "allow-once", "--repo", repo, "--action", "architect-spec", "--reason", "owner approved trivial patch", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("hooks allow-once --action architect-spec failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		var res struct {
+			OK    bool `json:"ok"`
+			Token struct {
+				Action string `json:"action"`
+				Reason string `json:"reason"`
+			} `json:"token"`
+		}
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("unmarshal allow-once JSON: %v", err)
+		}
+		if !res.OK || res.Token.Action != sweepreceipt.AllowActionArchitectSpec || res.Token.Reason != "owner approved trivial patch" {
+			t.Errorf("unexpected allow-once payload: %+v", res)
 		}
 	})
 }

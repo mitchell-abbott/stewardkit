@@ -37,6 +37,7 @@ const (
 	AllowActionGitMutate     = "git-mutate"
 	AllowActionProtectedFile = "protected-file"
 	AllowActionModelInherit  = "model-inherit"
+	AllowActionArchitectSpec = "architect-spec"
 	AllowActionAll           = "all"
 
 	// Default and maximum TTL bounds for single-use escape-hatch tokens.
@@ -57,6 +58,7 @@ var (
 		AllowActionGitMutate,
 		AllowActionProtectedFile,
 		AllowActionModelInherit,
+		AllowActionArchitectSpec,
 		AllowActionAll,
 	}
 
@@ -65,6 +67,7 @@ var (
 		AllowActionGitMutate:     true,
 		AllowActionProtectedFile: true,
 		AllowActionModelInherit:  true,
+		AllowActionArchitectSpec: true,
 		AllowActionAll:           true,
 	}
 )

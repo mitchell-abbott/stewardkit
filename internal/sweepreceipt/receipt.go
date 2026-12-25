@@ -1358,7 +1358,7 @@ func RecordObservedSpawn(repoRoot, mode string, entry ObservedSpawnEntry, opts .
 		ResolvedEffort: truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.ResolvedEffort)), maxTelemetryFieldRunes),
 	}
 	if norm.Timestamp == "" {
-		norm.Timestamp = time.Now().UTC().Format(time.RFC3339)
+		norm.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 	entries = append(entries, norm)
 	if len(entries) > maxObservedSpawns {

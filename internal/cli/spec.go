@@ -91,6 +91,7 @@ func (a *App) newSpecSaveCommand() *cobra.Command {
 		reasonFlag    string
 		modelTierFlag string
 		effortFlag    string
+		agentIDFlag   string
 		common        dryRunHomeJSONFlags
 	)
 
@@ -125,6 +126,7 @@ func (a *App) newSpecSaveCommand() *cobra.Command {
 				Reason:      reasonFlag,
 				ModelTier:   modelTierFlag,
 				Effort:      effortFlag,
+				AgentID:     agentIDFlag,
 				DryRun:      common.dryRun,
 				ResolveOpts: config.ResolveOptions{HomeDir: homeDir},
 			})
@@ -164,6 +166,7 @@ func (a *App) newSpecSaveCommand() *cobra.Command {
 	cmd.Flags().StringVar(&reasonFlag, "reason", "", "Concise reason for this spec revision (recommended on v2+).")
 	cmd.Flags().StringVar(&modelTierFlag, "model-tier", "", "Optional architect model tier used to author this spec (lightweight, standard, flagship, frontier, fallback).")
 	cmd.Flags().StringVar(&effortFlag, "effort", "", "Optional architect reasoning effort used to author this spec (low, medium, high, xhigh, fallback).")
+	cmd.Flags().StringVar(&agentIDFlag, "agent-id", "", "Optional authoring architect agent ID recorded in spec metadata (redacted).")
 	common.bind(cmd.Flags(), "Validate and preview spec save without writing files.", "Output spec save results as JSON.")
 	return cmd
 }
@@ -308,10 +311,16 @@ func (a *App) newSpecShowCommand() *cobra.Command {
 				rows = append(rows,
 					[3]string{"INFO", "revision", fmt.Sprintf("v%d (updated %s)", m.Revision, m.UpdatedAt)},
 					[3]string{"INFO", "spec_sha256", shortSHA(m.SpecSHA256)},
-					ownerCheckinRow(m.OwnerCheckinRequired, m.OwnerCheckinReasons),
 				)
+				if m.AuthorAgentID != "" {
+					rows = append(rows, [3]string{"INFO", "author_agent_id", m.AuthorAgentID})
+				}
+				rows = append(rows, ownerCheckinRow(m.OwnerCheckinRequired, m.OwnerCheckinReasons))
 				for _, rev := range m.Revisions {
 					revDetail := fmt.Sprintf("v%d @ %s (%s)", rev.Revision, rev.UpdatedAt, shortSHA(rev.SpecSHA256))
+					if rev.AuthorAgentID != "" {
+						revDetail += " [author_agent_id=" + rev.AuthorAgentID + "]"
+					}
 					if rev.Reason != "" {
 						revDetail += " — " + rev.Reason
 					}

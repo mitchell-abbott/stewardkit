@@ -69,6 +69,11 @@ var (
 		"create_subagent": true,
 	}
 
+	subagentMessageTools = map[string]bool{
+		"send_message": true,
+		"sendmessage":  true,
+	}
+
 	modelCapableSpawnTools = map[string]bool{
 		"invoke_subagent": true,
 		"swarm":           true,
@@ -1509,6 +1514,7 @@ type resolvedWorkerModelTelemetry struct {
 }
 
 var sweepReviewSpawnDomains = map[string]bool{
+	"architect":         true,
 	"code-review":       true,
 	"security-audit":    true,
 	"performance-audit": true,
@@ -1658,7 +1664,7 @@ func recordObservedSubagentSpawn(
 	}
 	ts := ""
 	if opts.Now != nil {
-		ts = opts.Now().UTC().Format(time.RFC3339)
+		ts = opts.Now().UTC().Format(time.RFC3339Nano)
 	}
 	treeHash := ""
 	if freezeRes, ferr := sweepreceipt.ReadFreezeState(ctx, resolvedRoot, sweepreceipt.FreezeOptions{
@@ -3610,6 +3616,135 @@ func normalizeSubagentCandidatePath(
 	return rel, isDir, true
 }
 
+func iterSubagentPromptTokens(prompts []string, fn func(raw string) bool) (scanByteCapExceeded bool) {
+	remainingBytes := maxSubagentPromptScanBytes
+	delimSpecs := [...]struct {
+		delim byte
+		re    *regexp.Regexp
+	}{
+		{'`', subagentBacktickTokenRE},
+		{'"', subagentDoubleQuoteTokenRE},
+		{'\'', subagentSingleQuoteTokenRE},
+		{'(', subagentParenTokenRE},
+	}
+	stopped := false
+	for _, prompt := range prompts {
+		if stopped {
+			break
+		}
+		if remainingBytes <= 0 {
+			if prompt != "" {
+				scanByteCapExceeded = true
+			}
+			break
+		}
+		text := prompt
+		if len(text) > remainingBytes {
+			text = text[:remainingBytes]
+			scanByteCapExceeded = true
+		}
+		remainingBytes -= len(text)
+
+		for _, ds := range delimSpecs {
+			for off := 0; off < len(text) && !stopped; {
+				rel := strings.IndexByte(text[off:], ds.delim)
+				if rel < 0 {
+					break
+				}
+				off += rel
+				loc := ds.re.FindStringSubmatchIndex(text[off:])
+				if len(loc) < 4 || loc[2] < 0 || loc[3] < 0 {
+					break
+				}
+				tokLen := loc[3] - loc[2]
+				if tokLen <= maxSubagentDelimTokenBytes {
+					if !fn(text[off+loc[2] : off+loc[3]]) {
+						stopped = true
+						break
+					}
+				}
+				advance := loc[1]
+				if ds.delim != '(' {
+					// Symmetric delimiters (`, ", '): keep the closing delimiter eligible to
+					// open the next token so prose containing path chars between tokens
+					// (e.g., "`a` foo.bar `path`") cannot swallow the next token's opener.
+					advance = loc[1] - 1
+				}
+				if advance <= 0 {
+					advance = 1
+				}
+				off += advance
+			}
+			if stopped {
+				break
+			}
+		}
+		if stopped {
+			break
+		}
+		for field := range strings.FieldsSeq(text) {
+			if !strings.ContainsAny(field, `/\.:`) {
+				continue
+			}
+			if idx := strings.Index(field, "]("); idx >= 0 && idx+2 < len(field) {
+				if !fn(field[idx+2:]) {
+					stopped = true
+					break
+				}
+			}
+			if !fn(field) {
+				stopped = true
+				break
+			}
+		}
+	}
+	return scanByteCapExceeded
+}
+
+func extractSubagentPromptRepoPaths(prompts []string, resolvedRoot, effectiveCwd string, opts GuardOptions) ([]string, bool) {
+	if resolvedRoot == "" || len(prompts) == 0 {
+		return nil, false
+	}
+	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
+	seenRaw := make(map[string]bool)
+	seenNorm := make(map[string]bool)
+	dirCache := make(map[string]string, 16)
+	absLookups := 0
+	seenCapExceeded := false
+	var paths []string
+	capped := iterSubagentPromptTokens(prompts, func(raw string) bool {
+		if raw == "" || !strings.ContainsAny(raw, `/\.:`) {
+			return true
+		}
+		if seenRaw[raw] {
+			return true
+		}
+		if len(seenRaw) < maxSubagentSeenTokens {
+			seenRaw[raw] = true
+		}
+		rel, _, ok := normalizeSubagentCandidatePath(raw, resolvedRoot, effectiveCwd, opts, &absLookups, dirCache)
+		if !ok {
+			return true
+		}
+		normKey := rel
+		if caseInsensitive {
+			normKey = strings.ToLower(rel)
+		}
+		if seenNorm[normKey] {
+			return true
+		}
+		if len(seenNorm) >= maxSubagentSeenTokens {
+			seenCapExceeded = true
+			return false
+		}
+		seenNorm[normKey] = true
+		paths = append(paths, rel)
+		return true
+	})
+	slices.Sort(paths)
+	return paths, capped || seenCapExceeded
+}
+
 func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd string, patterns []string, opts GuardOptions) []string {
 	if resolvedRoot == "" || len(prompts) == 0 || len(patterns) == 0 {
 		return nil
@@ -3624,7 +3759,6 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd s
 	absLookups := 0
 	inspections := 0
 	inspectionCapExceeded := false
-	scanByteCapExceeded := false
 
 	var (
 		rootHandle     *os.Root
@@ -3641,7 +3775,7 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd s
 		return len(hits) >= maxSubagentBlockedNewCandidates || inspectionCapExceeded || rootOpenFailed
 	}
 
-	consider := func(raw string) bool {
+	scanByteCapExceeded := iterSubagentPromptTokens(prompts, func(raw string) bool {
 		if stopped() {
 			return false
 		}
@@ -3710,85 +3844,7 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd s
 			hits = append(hits, display)
 		}
 		return !stopped()
-	}
-
-	remainingBytes := maxSubagentPromptScanBytes
-	delimSpecs := [...]struct {
-		delim byte
-		re    *regexp.Regexp
-	}{
-		{'`', subagentBacktickTokenRE},
-		{'"', subagentDoubleQuoteTokenRE},
-		{'\'', subagentSingleQuoteTokenRE},
-		{'(', subagentParenTokenRE},
-	}
-	for _, prompt := range prompts {
-		if stopped() {
-			break
-		}
-		if remainingBytes <= 0 {
-			if prompt != "" {
-				scanByteCapExceeded = true
-			}
-			break
-		}
-		text := prompt
-		if len(text) > remainingBytes {
-			text = text[:remainingBytes]
-			scanByteCapExceeded = true
-		}
-		remainingBytes -= len(text)
-
-		for _, ds := range delimSpecs {
-			for off := 0; off < len(text) && !stopped(); {
-				rel := strings.IndexByte(text[off:], ds.delim)
-				if rel < 0 {
-					break
-				}
-				off += rel
-				loc := ds.re.FindStringSubmatchIndex(text[off:])
-				if len(loc) < 4 || loc[2] < 0 || loc[3] < 0 {
-					break
-				}
-				tokLen := loc[3] - loc[2]
-				if tokLen <= maxSubagentDelimTokenBytes {
-					if !consider(text[off+loc[2] : off+loc[3]]) {
-						break
-					}
-				}
-				advance := loc[1]
-				if ds.delim != '(' {
-					// Symmetric delimiters (`, ", '): keep the closing delimiter eligible to
-					// open the next token so prose containing path chars between tokens
-					// (e.g., "`a` foo.bar `path`") cannot swallow the next token's opener.
-					advance = loc[1] - 1
-				}
-				if advance <= 0 {
-					advance = 1
-				}
-				off += advance
-			}
-			if stopped() {
-				break
-			}
-		}
-		if stopped() {
-			break
-		}
-		for field := range strings.FieldsSeq(text) {
-			if !strings.ContainsAny(field, `/\.:`) {
-				continue
-			}
-			if idx := strings.Index(field, "]("); idx >= 0 && idx+2 < len(field) {
-				if !consider(field[idx+2:]) {
-					break
-				}
-			}
-			if !consider(field) {
-				break
-			}
-		}
-	}
+	})
 
 	if inspectionCapExceeded {
 		hits = append(hits, "<blocked_new_globs inspection budget exceeded>")
@@ -3868,6 +3924,9 @@ func checkPreToolUseSubagentSpawn(
 	opts GuardOptions,
 	nonGitGlobal bool,
 ) (*GuardDecision, error) {
+	if subagentMessageTools[strings.ToLower(strings.TrimSpace(input.ToolName))] {
+		return checkPreToolUseSubagentMessage(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, nonGitGlobal)
+	}
 	if isNonSpawnSwarmCall(input.ToolName, input.ToolInput) {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
@@ -3932,42 +3991,68 @@ func checkPreToolUseSubagentSpawn(
 	}
 
 	var (
-		required       []requiredAllowOnce
-		advisoryLines  []string
-		observedSpawns []resolvedWorkerModelTelemetry
+		required        []requiredAllowOnce
+		advisoryLines   []string
+		observedSpawns  []resolvedWorkerModelTelemetry
+		blockedNewFired bool
+		blockedNewReq   *requiredAllowOnce
 	)
+	if blockedNewActive {
+		var scanTexts []string
+		scanTexts = append(scanTexts, prompts...)
+		scanTexts = append(scanTexts, taskTexts...)
+		for _, w := range workers {
+			scanTexts = append(scanTexts, w.prompts...)
+			scanTexts = append(scanTexts, w.taskTexts...)
+		}
+		if blockedHits := matchSubagentBlockedNewPaths(scanTexts, resolvedRoot, effectiveCwd, cfg.Bar.BlockedNewGlobs, opts); len(blockedHits) > 0 {
+			blockedNewFired = true
+			blockedNewReq = &requiredAllowOnce{
+				action: sweepreceipt.AllowActionProtectedFile,
+				rule:   "blocked_new_globs",
+				reason: fmt.Sprintf(
+					"subagent spawn blocked: prompt targets new path(s) matching bar.blocked_new_globs (%s); pause for explicit owner approval before spawning the subagent, then run '%s'",
+					strings.Join(prescreens.RedactStringSlice(blockedHits), ", "),
+					formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionProtectedFile),
+				),
+			}
+		}
+	}
 	appendAdvisory := func(msg string) {
 		if msg != "" && !slices.Contains(advisoryLines, msg) {
 			advisoryLines = append(advisoryLines, msg)
 		}
 	}
 	var (
-		archSpecChecked  bool
-		archSpecAdvisory string
+		archSpecChecked bool
+		archSpecBranch  string
+		archSpecPresent bool
+		archSpecErr     error
 	)
-	maybeAppendMissingArchitectSpecAdvisory := func(boundDomain string) {
-		if cfg == nil || cfg.Mode == config.ModeExcluded || nonGitGlobal || resolvedRoot == "" {
+	maybeCheckArchitectSpec := func(boundDomain string, unitTexts []string) {
+		if blockedNewFired {
 			return
 		}
-		if strings.EqualFold(strings.TrimSpace(cfg.Profile), "light") ||
-			strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
-			return
-		}
-		archHandoff := strings.TrimSpace(cfg.Specialists.ArchitectHandoff)
-		if archHandoff == "" {
-			archHandoff = config.ProfileDefaultsFor(cfg.Profile).SpecialistsArchitectHandoff
-		}
-		if strings.EqualFold(archHandoff, "off") {
-			return
-		}
-		if !isArchitectSpecCodingDomain(boundDomain) {
+		active, archHandoff := isArchitectSpecGateActive(resolvedRoot, cfg, nonGitGlobal)
+		if !active || !isArchitectSpecCodingDomain(boundDomain) {
 			return
 		}
 		if !archSpecChecked {
 			archSpecChecked = true
-			archSpecAdvisory = computeMissingArchitectSpecAdvisory(resolvedRoot, cfg, opts)
+			archSpecBranch, archSpecPresent, archSpecErr = checkArchitectSpecState(resolvedRoot, cfg, opts)
 		}
-		appendAdvisory(archSpecAdvisory)
+		if archSpecPresent && archSpecErr == nil {
+			return
+		}
+		reqAllow, adv := evaluateArchitectSpecBlockOrAdvisory(
+			archSpecBranch, archSpecErr, archHandoff, false,
+			unitTexts, resolvedRoot, effectiveCwd, cfg, opts,
+		)
+		if reqAllow != nil {
+			required = append(required, *reqAllow)
+		} else {
+			appendAdvisory(adv)
+		}
 	}
 
 	if activeSubagentEval {
@@ -4121,7 +4206,8 @@ func checkPreToolUseSubagentSpawn(
 					} else {
 						appendAdvisory(floorAdvisory)
 					}
-					maybeAppendMissingArchitectSpecAdvisory(bound.boundDomain)
+					unitTexts := append(slices.Clone(u.prompts), u.taskTexts...)
+					maybeCheckArchitectSpec(bound.boundDomain, unitTexts)
 				}
 			} else {
 				// Global Mode or light profile: fail closed on exceeded skill path inspection
@@ -4147,32 +4233,16 @@ func checkPreToolUseSubagentSpawn(
 						appendAdvisory(floorAdvisory)
 					}
 					if bound.boundDomain != "" && len(bound.loadedDomains) <= 1 {
-						maybeAppendMissingArchitectSpecAdvisory(bound.boundDomain)
+						unitTexts := append(slices.Clone(u.prompts), u.taskTexts...)
+						maybeCheckArchitectSpec(bound.boundDomain, unitTexts)
 					}
 				}
 			}
 		}
 	}
 
-	if blockedNewActive {
-		var scanTexts []string
-		scanTexts = append(scanTexts, prompts...)
-		scanTexts = append(scanTexts, taskTexts...)
-		for _, w := range workers {
-			scanTexts = append(scanTexts, w.prompts...)
-			scanTexts = append(scanTexts, w.taskTexts...)
-		}
-		if blockedHits := matchSubagentBlockedNewPaths(scanTexts, resolvedRoot, effectiveCwd, cfg.Bar.BlockedNewGlobs, opts); len(blockedHits) > 0 {
-			required = append(required, requiredAllowOnce{
-				action: sweepreceipt.AllowActionProtectedFile,
-				rule:   "blocked_new_globs",
-				reason: fmt.Sprintf(
-					"subagent spawn blocked: prompt targets new path(s) matching bar.blocked_new_globs (%s); pause for explicit owner approval before spawning the subagent, then run '%s'",
-					strings.Join(prescreens.RedactStringSlice(blockedHits), ", "),
-					formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionProtectedFile),
-				),
-			})
-		}
+	if blockedNewReq != nil {
+		required = append(required, *blockedNewReq)
 	}
 
 	if len(required) == 0 {
@@ -4923,14 +4993,153 @@ func resolveBranchPureFS(resolvedRoot string) (gitRoot, branch string) {
 	return gitRoots.gitRoot, branchName
 }
 
-func computeMissingArchitectSpecAdvisory(
+func isNonDocCodeOrConfigPath(rel string) bool {
+	norm := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(strings.ReplaceAll(rel, `\`, "/")), "/"))
+	if norm == "" {
+		return false
+	}
+	if norm == "docs" || strings.HasPrefix(norm, "docs/") {
+		return false
+	}
+	ext := path.Ext(norm)
+	switch ext {
+	case ".md", ".markdown", ".txt", ".rst":
+		return false
+	}
+	if isCanonicalCodeFile(norm) {
+		return true
+	}
+	if ext != "" && subagentKnownSourceExts[ext] {
+		return true
+	}
+	if strings.HasPrefix(norm, ".github/workflows/") {
+		return true
+	}
+	switch path.Base(norm) {
+	case "go.mod", "go.sum", "package.json", "cargo.toml", "pyproject.toml", "makefile", "dockerfile", ".stewardkit.toml":
+		return true
+	}
+	switch ext {
+	case ".toml", ".yaml", ".yml", ".json", ".proto", ".graphql", ".gql", ".sql", ".prisma":
+		return true
+	}
+	return false
+}
+
+func evaluateArchitectSpecScope(
+	prompts []string,
+	resolvedRoot, effectiveCwd string,
+	cfg *config.Config,
+	opts GuardOptions,
+) (multiOrBoundary, anyCodeOrConfig bool, triggers []string) {
+	paths, capped := extractSubagentPromptRepoPaths(prompts, resolvedRoot, effectiveCwd, opts)
+	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
+	var (
+		blockedMatcher *gitutil.BlockedGlobMatcher
+		ratchetMatcher *gitutil.BlockedGlobMatcher
+		secMatcher     *gitutil.BlockedGlobMatcher
+	)
+	if cfg != nil {
+		if len(cfg.Bar.BlockedNewGlobs) > 0 {
+			blockedMatcher = gitutil.CompileBlockedStagedGlobs(cfg.Bar.BlockedNewGlobs)
+		}
+		if len(cfg.Bar.RatchetNoGrowthGlobs) > 0 {
+			ratchetMatcher = gitutil.CompileBlockedStagedGlobs(cfg.Bar.RatchetNoGrowthGlobs)
+		}
+		if len(cfg.Bar.SecurityAuditPaths) > 0 {
+			secMatcher = gitutil.CompileBlockedStagedGlobs(cfg.Bar.SecurityAuditPaths)
+		}
+	}
+	seenTriggers := make(map[string]bool)
+	addTrigger := func(t string) {
+		if t != "" && !seenTriggers[t] {
+			seenTriggers[t] = true
+			triggers = append(triggers, t)
+		}
+	}
+	hasBoundary := false
+	codeOrConfigCount := 0
+	for _, p := range paths {
+		if isNonDocCodeOrConfigPath(p) {
+			codeOrConfigCount++
+		}
+		if cfg != nil {
+			for _, pf := range cfg.Bar.ProtectedFiles {
+				if pathMatchesProtectedEntry(p, pf, caseInsensitive, opts.Platform) {
+					hasBoundary = true
+					addTrigger("protected_file:" + sanitizeGuardAdvisoryInline(p))
+					break
+				}
+			}
+			if blockedMatcher != nil && matchesBlockedGlobForPlatform(blockedMatcher, p, opts.Platform) {
+				hasBoundary = true
+				addTrigger("blocked_new_glob:" + sanitizeGuardAdvisoryInline(p))
+			}
+			if ratchetMatcher != nil && matchesBlockedGlobForPlatform(ratchetMatcher, p, opts.Platform) {
+				hasBoundary = true
+				addTrigger("ratchet_no_growth:" + sanitizeGuardAdvisoryInline(p))
+			}
+			if secMatcher != nil && matchesBlockedGlobForPlatform(secMatcher, p, opts.Platform) {
+				hasBoundary = true
+				addTrigger("security_audit_path:" + sanitizeGuardAdvisoryInline(p))
+			}
+		}
+		if skills.IsArchitectHubPath(p) {
+			hasBoundary = true
+			addTrigger("hub_path:" + sanitizeGuardAdvisoryInline(p))
+		}
+		if len(skills.DetectSecuritySurfaces([]string{p}, "", "")) > 0 {
+			hasBoundary = true
+			addTrigger("security_surface:" + sanitizeGuardAdvisoryInline(p))
+		}
+	}
+	if codeOrConfigCount >= 2 {
+		addTrigger("multi_file_change")
+	}
+	if capped {
+		hasBoundary = true
+		addTrigger("scan_cap_exceeded")
+	}
+	slices.Sort(triggers)
+	multiOrBoundary = hasBoundary || codeOrConfigCount >= 2
+	anyCodeOrConfig = codeOrConfigCount >= 1 || multiOrBoundary
+	return multiOrBoundary, anyCodeOrConfig, triggers
+}
+
+func resolveEffectiveArchitectHandoff(cfg *config.Config) string {
+	if cfg == nil {
+		return "off"
+	}
+	archHandoff := strings.ToLower(strings.TrimSpace(cfg.Specialists.ArchitectHandoff))
+	if archHandoff == "" {
+		archHandoff = strings.ToLower(strings.TrimSpace(config.ProfileDefaultsFor(cfg.Profile).SpecialistsArchitectHandoff))
+	}
+	return archHandoff
+}
+
+func isArchitectSpecGateActive(resolvedRoot string, cfg *config.Config, nonGitGlobal bool) (bool, string) {
+	if cfg == nil || cfg.Mode == config.ModeExcluded || nonGitGlobal || resolvedRoot == "" {
+		return false, "off"
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.Profile), "light") ||
+		strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
+		return false, "off"
+	}
+	archHandoff := resolveEffectiveArchitectHandoff(cfg)
+	if archHandoff == "off" {
+		return false, "off"
+	}
+	return true, archHandoff
+}
+
+func checkArchitectSpecState(
 	resolvedRoot string,
 	cfg *config.Config,
 	opts GuardOptions,
-) string {
+) (branch string, hasSpec bool, specErr error) {
 	gitRoot, branch := resolveBranchPureFS(resolvedRoot)
 	if branch == "" {
-		return ""
+		return "", false, nil
 	}
 	storeRepo := resolvedRoot
 	if cfg.Mode == config.ModeGlobal && gitRoot != "" {
@@ -4941,21 +5150,177 @@ func computeMissingArchitectSpecAdvisory(
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	})
-	if herr != nil {
-		safeErr := sanitizeGuardAdvisoryInline(herr.Error())
-		return fmt.Sprintf(
+	return branch, hasSpec, herr
+}
+
+func evaluateArchitectSpecBlockOrAdvisory(
+	branch string,
+	specErr error,
+	archHandoff string,
+	isMessage bool,
+	prompts []string,
+	resolvedRoot, effectiveCwd string,
+	cfg *config.Config,
+	opts GuardOptions,
+) (reqAllow *requiredAllowOnce, advisory string) {
+	if branch == "" {
+		return nil, ""
+	}
+	safeBranch := sanitizeGuardAdvisoryInline(branch)
+	multiOrBoundary, anyCodeOrConfig, triggers := evaluateArchitectSpecScope(prompts, resolvedRoot, effectiveCwd, cfg, opts)
+	isAlways := archHandoff == "always"
+	var shouldBlock bool
+	if isMessage {
+		shouldBlock = (isAlways && anyCodeOrConfig) || (!isAlways && multiOrBoundary)
+	} else {
+		shouldBlock = isAlways || multiOrBoundary
+	}
+	if specErr != nil {
+		safeErr := sanitizeGuardAdvisoryInline(specErr.Error())
+		if shouldBlock {
+			return &requiredAllowOnce{
+				action: sweepreceipt.AllowActionArchitectSpec,
+				rule:   "architect_spec_missing",
+				reason: fmt.Sprintf(
+					"Architect Spec gate blocked on branch %q: unable to inspect external Architect Spec store (%s); repair the store, run 'stewardkit spec save --file <scratchpad>', or grant a single-use exception via '%s'",
+					safeBranch,
+					safeErr,
+					formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionArchitectSpec),
+				),
+			}, ""
+		}
+		if isMessage {
+			return nil, ""
+		}
+		return nil, fmt.Sprintf(
 			"Architect Spec warning: unable to inspect external Architect Spec store (%s); continuing without blocking.",
 			safeErr,
 		)
 	}
-	if hasSpec {
-		return ""
+	if shouldBlock {
+		triggerDetail := ""
+		if len(triggers) > 0 {
+			triggerDetail = fmt.Sprintf(" (triggers: %s)", strings.Join(triggers, ", "))
+		}
+		return &requiredAllowOnce{
+			action: sweepreceipt.AllowActionArchitectSpec,
+			rule:   "architect_spec_missing",
+			reason: fmt.Sprintf(
+				"Architect Spec required on branch %q before delegating this change%s; engage architect and run 'stewardkit spec save --file <scratchpad>' first, or grant a single-use exception via '%s'",
+				safeBranch,
+				triggerDetail,
+				formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionArchitectSpec),
+			),
+		}, ""
 	}
-	safeBranch := sanitizeGuardAdvisoryInline(branch)
-	return fmt.Sprintf(
+	if isMessage {
+		return nil, ""
+	}
+	return nil, fmt.Sprintf(
 		"Architect Spec advisory: no Architect Spec is registered on branch %q; for multi-file/feature work, run 'stewardkit spec save --file <scratchpad>' first (ignore for trivial 1-file fixes).",
 		safeBranch,
 	)
+}
+
+func checkPreToolUseSubagentMessage(
+	ctx context.Context,
+	resolvedRoot, effectiveCwd string,
+	cfg *config.Config,
+	event string,
+	input GuardInput,
+	opts GuardOptions,
+	nonGitGlobal bool,
+) (*GuardDecision, error) {
+	if nonGitGlobal {
+		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
+	}
+	prompts := extractAllStringFields(input.ToolInput, subagentPromptKeys)
+	taskTexts := extractSubagentTaskStrings(input.ToolInput)
+	scanTexts := make([]string, 0, len(prompts)+len(taskTexts))
+	scanTexts = append(scanTexts, prompts...)
+	scanTexts = append(scanTexts, taskTexts...)
+
+	blockedNewActive := cfg.Mode == config.ModeProject && !nonGitGlobal && resolvedRoot != "" && len(cfg.Bar.BlockedNewGlobs) > 0
+	archActive, archHandoff := isArchitectSpecGateActive(resolvedRoot, cfg, nonGitGlobal)
+
+	var (
+		required        []requiredAllowOnce
+		blockedNewFired bool
+	)
+	if blockedNewActive {
+		if blockedHits := matchSubagentBlockedNewPaths(scanTexts, resolvedRoot, effectiveCwd, cfg.Bar.BlockedNewGlobs, opts); len(blockedHits) > 0 {
+			blockedNewFired = true
+			required = append(required, requiredAllowOnce{
+				action: sweepreceipt.AllowActionProtectedFile,
+				rule:   "blocked_new_globs",
+				reason: fmt.Sprintf(
+					"subagent message blocked: message targets new path(s) matching bar.blocked_new_globs (%s); pause for explicit owner approval before delegating, then run '%s'",
+					strings.Join(prescreens.RedactStringSlice(blockedHits), ", "),
+					formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionProtectedFile),
+				),
+			})
+		}
+	}
+
+	if archActive && !blockedNewFired && len(scanTexts) > 0 {
+		skipSpecGate := strings.TrimSpace(input.AgentType) != ""
+		if !skipSpecGate && input.antigravityFormat {
+			leadConvID := strings.TrimSpace(lookupEnv(opts.Env, "STEWARDKIT_LEAD_CONVERSATION_ID"))
+			if leadConvID != "" && strings.TrimSpace(input.ConversationID) != leadConvID {
+				skipSpecGate = true
+			}
+		}
+		if !skipSpecGate {
+			for _, t := range scanTexts {
+				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(t)), "loaded skill:") {
+					skipSpecGate = true
+					break
+				}
+			}
+		}
+		if !skipSpecGate {
+			hasSkillCandidate := false
+			for _, t := range scanTexts {
+				if lastSkillMDSuffixEnd(t) >= 0 {
+					hasSkillCandidate = true
+					break
+				}
+			}
+			if hasSkillCandidate {
+				resolver := newSubagentSkillResolver(resolvedRoot, cfg, opts)
+				bound := resolver.resolveBoundInfo(ctx, prompts, taskTexts)
+				resolver.close()
+				if len(bound.loadedDomains) > 0 {
+					hasCodingDomain := false
+					for _, dom := range bound.loadedDomains {
+						if isArchitectSpecCodingDomain(dom) {
+							hasCodingDomain = true
+							break
+						}
+					}
+					if !hasCodingDomain {
+						skipSpecGate = true
+					}
+				}
+			}
+		}
+		if !skipSpecGate {
+			branch, hasSpec, specErr := checkArchitectSpecState(resolvedRoot, cfg, opts)
+			if !hasSpec || specErr != nil {
+				if reqAllow, _ := evaluateArchitectSpecBlockOrAdvisory(
+					branch, specErr, archHandoff, true,
+					scanTexts, resolvedRoot, effectiveCwd, cfg, opts,
+				); reqAllow != nil {
+					required = append(required, *reqAllow)
+				}
+			}
+		}
+	}
+
+	if len(required) == 0 {
+		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
+	}
+	return resolveRequiredAllowOnce(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, required, "grant")
 }
 
 func classifyStewardkitUserConfig(parsed parsedStewardkitCmd, _ *config.Config, opts GuardOptions) stewardkitClassification {

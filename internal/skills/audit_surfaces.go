@@ -2246,8 +2246,6 @@ func detectPathReleaseCategories(relPath string) [][2]string {
 		name == "version.txt" ||
 		name == "version.go" ||
 		strings.HasPrefix(lowerNorm, "internal/version/") ||
-		strings.HasPrefix(lowerNorm, "tools/bump-version/") ||
-		strings.HasPrefix(lowerNorm, "tools/render-manifests/") ||
 		lowerNorm == "plugin.json" ||
 		lowerNorm == ".claude-plugin/plugin.json" ||
 		lowerNorm == ".claude-plugin/marketplace.json" {

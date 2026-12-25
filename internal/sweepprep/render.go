@@ -1685,6 +1685,7 @@ type PreCommitRenderInput struct {
 	PriorFindings            *PreCommitPriorFindings
 	PriorFindingsError       string
 	SiblingSurface           []SiblingSurfaceDir
+	ContractDriftPaths       []string
 	ArchitectSpec            *ArchitectSpecSummary
 	ConfigWarnings           []string
 }
@@ -1868,8 +1869,11 @@ func renderPreCommitSiblingGateSection(in PreCommitRenderInput) []string {
 	return lines
 }
 
-func renderPreCommitSpecContractDriftSection(reviewable []ChangedFile) []string {
-	driftPaths := collectSpecContractDriftPaths(reviewable)
+func renderPreCommitSpecContractDriftSection(in PreCommitRenderInput) []string {
+	driftPaths := in.ContractDriftPaths
+	if driftPaths == nil {
+		driftPaths = collectSpecContractDriftPaths(in.ReviewableFiles, nil)
+	}
 	if len(driftPaths) == 0 {
 		return nil
 	}
@@ -1878,7 +1882,7 @@ func renderPreCommitSpecContractDriftSection(reviewable []ChangedFile) []string 
 		"## Spec & Skill-Contract Drift Alert",
 		"",
 		fmt.Sprintf("- **Contract-Sensitive Files Touched:** %s", renderInlineCodeList(driftPaths)),
-		"- **Fail-Closed Pre-Commit Rejection Rule:** Pre-Commit Fix-Verification Triage MUST return **`FAIL`** if any documented CLI command, hook guardrail contract, or skill workflow was restricted, blocked, or downgraded without explicit owner approval. Never resolve a sweep finding by disabling or downgrading a documented user flow without owner sign-off.",
+		"- **Fail-Closed Pre-Commit Rejection Rule:** Pre-Commit Fix-Verification Triage MUST return **`FAIL`** if any documented CLI/API contract, guardrail, or workflow rule was restricted, blocked, or downgraded without explicit owner approval. Never resolve a sweep finding by disabling or downgrading a documented user flow without owner sign-off.",
 	}
 }
 
@@ -1903,7 +1907,7 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 
 	if !in.ZeroChangeExit {
 		lines = append(lines, renderPreCommitSiblingGateSection(in)...)
-		lines = append(lines, renderPreCommitSpecContractDriftSection(in.ReviewableFiles)...)
+		lines = append(lines, renderPreCommitSpecContractDriftSection(in)...)
 	}
 
 	if in.LiveRepoContext != nil {

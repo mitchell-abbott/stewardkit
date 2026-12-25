@@ -4976,6 +4976,10 @@ func redundantFlag(x int) bool {
 			!strings.Contains(string(payloadBytes), `"owner_checkin_required":true`) {
 			t.Errorf("baseline simplify JSON missing expected fields: %s", string(payloadBytes))
 		}
+		guardrails := strings.Join(renderLosslessGuardrailsSection(true), "\n")
+		if !strings.Contains(guardrails, "path/root containment") || strings.Contains(guardrails, "os.Root") {
+			t.Errorf("renderLosslessGuardrailsSection must use language-agnostic path/root containment without os.Root: %s", guardrails)
+		}
 	})
 
 	// 4. Fail-closed mutual-exclusion & scope validation errors.
@@ -8591,31 +8595,73 @@ func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t
 	})
 
 	t.Run("C1_pre_commit_spec_and_skill_contract_drift_alert", func(t *testing.T) {
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.Mode = config.ModeProject
+		cfg.Docs.Intent = "docs/intent.md"
+		cfg.Bar.ProtectedFiles = []string{"policies/security.md"}
+
+		reviewable := []ChangedFile{
+			{Status: "M", Path: ".stewardkit.toml"},
+			{Status: "M", Path: "docs/intent.md"},
+			{Status: "M", Path: "policies/security.md"},
+			{Status: "M", Path: "AGENTS.md"},
+			{Status: "M", Path: "skills/custom-domain/SKILL.md"},
+			{Status: "M", Path: "internal/hooks/guard.go"},
+			{Status: "M", Path: "pkg/normal.go"},
+		}
 		md := RenderPreCommitBundle(PreCommitRenderInput{
-			Mode:    "project",
-			Profile: "strict",
-			Branch:  "feat/contract-check",
-			BaseRef: "main",
-			ReviewableFiles: []ChangedFile{
-				{Status: "M", Path: "internal/hooks/guard.go"},
-				{Status: "M", Path: "skills/steward-init/SKILL.md"},
-				{Status: "M", Path: "rules/AGENTS.md"},
-				{Status: "M", Path: "pkg/normal.go"},
-			},
-			DiffStat: " 4 files changed",
-			DiffText: "diff --git a/rules/AGENTS.md b/rules/AGENTS.md\n",
+			Mode:               "project",
+			Profile:            "strict",
+			Branch:             "feat/contract-check",
+			BaseRef:            "main",
+			ReviewableFiles:    reviewable,
+			ContractDriftPaths: collectSpecContractDriftPaths(reviewable, cfg),
+			DiffStat:           " 7 files changed",
+			DiffText:           "diff --git a/AGENTS.md b/AGENTS.md\n",
 		})
 		for _, want := range []string{
 			"## Spec & Skill-Contract Drift Alert",
-			"`internal/hooks/guard.go`",
-			"`skills/steward-init/SKILL.md`",
-			"`rules/AGENTS.md`",
+			"`.stewardkit.toml`",
+			"`docs/intent.md`",
+			"`policies/security.md`",
+			"`AGENTS.md`",
+			"`skills/custom-domain/SKILL.md`",
+			"documented CLI/API contract, guardrail, or workflow rule",
 			"MUST return **`FAIL`**",
 			"explicit owner approval",
 		} {
 			if !strings.Contains(md, want) {
 				t.Errorf("pre-commit bundle missing %q:\n%s", want, md)
 			}
+		}
+		if alertStart := strings.Index(md, "## Spec & Skill-Contract Drift Alert"); alertStart >= 0 {
+			alertSection := md[alertStart:]
+			if nextHdr := strings.Index(alertSection[3:], "\n## "); nextHdr >= 0 {
+				alertSection = alertSection[:nextHdr+3]
+			}
+			if strings.Contains(alertSection, "`internal/hooks/guard.go`") {
+				t.Errorf("did not expect StewardKit-internal Go path in Spec & Skill-Contract Drift Alert:\n%s", alertSection)
+			}
+		}
+
+		// Direct unit-test fallback (ContractDriftPaths == nil) still detects .stewardkit.toml, SKILL.md, and harness rule files.
+		fallbackMD := RenderPreCommitBundle(PreCommitRenderInput{
+			Mode:    "project",
+			Profile: "strict",
+			Branch:  "feat/contract-fallback",
+			BaseRef: "main",
+			ReviewableFiles: []ChangedFile{
+				{Status: "M", Path: "CLAUDE.md"},
+				{Status: "M", Path: "pkg/normal.go"},
+			},
+			DiffStat: " 2 files changed",
+			DiffText: "diff --git a/CLAUDE.md b/CLAUDE.md\n",
+		})
+		if !strings.Contains(fallbackMD, "## Spec & Skill-Contract Drift Alert") || !strings.Contains(fallbackMD, "`CLAUDE.md`") {
+			t.Errorf("expected fallback contract drift alert for CLAUDE.md:\n%s", fallbackMD)
 		}
 
 		nonContractMD := RenderPreCommitBundle(PreCommitRenderInput{
@@ -8624,10 +8670,11 @@ func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t
 			Branch:  "feat/normal-code",
 			BaseRef: "main",
 			ReviewableFiles: []ChangedFile{
+				{Status: "M", Path: "internal/hooks/guard.go"},
 				{Status: "M", Path: "internal/sweepprep/render.go"},
 				{Status: "M", Path: "pkg/normal.go"},
 			},
-			DiffStat: " 2 files changed",
+			DiffStat: " 3 files changed",
 			DiffText: "diff --git a/pkg/normal.go b/pkg/normal.go\n",
 		})
 		if strings.Contains(nonContractMD, "## Spec & Skill-Contract Drift Alert") {
@@ -9294,7 +9341,7 @@ func TestSweepPrepArchitectSpecAttachment(t *testing.T) {
 
 		// Pre-commit mode also auto-attaches ## Architect Spec Contract cleanly distinct from ## Spec & Skill-Contract Drift Alert.
 		writeFile(t, filepath.Join(repo, "pkg", "feature.go"), "package pkg\nfunc Compute() int { return 2 }\n")
-		writeFile(t, filepath.Join(repo, "rules", "AGENTS.md"), "# Updated Rules\n")
+		writeFile(t, filepath.Join(repo, "AGENTS.md"), "# Updated Rules\n")
 		preRep, err := PrepareSweep(ctx, repo, SweepOptions{
 			PreCommit:     true,
 			SkipChecks:    true,

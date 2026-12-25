@@ -67,6 +67,23 @@ func makeSpecTestRepo(t *testing.T) (repoRoot string, homeDir string, resolveOpt
 	return repoRoot, homeDir, resolveOpts
 }
 
+func seedArchitectSpawn(t *testing.T, repoRoot, mode string, resolveOpts config.ResolveOptions, ts time.Time, model, tier, effort string) {
+	t.Helper()
+	if model == "" {
+		model = "test-architect-model"
+	}
+	if err := RecordObservedSpawn(repoRoot, mode, ObservedSpawnEntry{
+		Timestamp:      ts.UTC().Format(time.RFC3339Nano),
+		Domain:         "architect",
+		LoadedSkill:    ".stewardkit/specialists/architect/SKILL.md",
+		Model:          model,
+		ResolvedTier:   tier,
+		ResolvedEffort: effort,
+	}, resolveOpts); err != nil {
+		t.Fatalf("RecordObservedSpawn(architect): %v", err)
+	}
+}
+
 func TestReadSpecFileBoundedSecurity(t *testing.T) {
 	t.Parallel()
 
@@ -356,8 +373,8 @@ func TestValidateArchitectSpec(t *testing.T) {
 			"bar.protected_files",
 			"bar.blocked_new_globs",
 			"bar.ratchet_no_growth_globs",
-			`proposed new internal/ package "internal/brandnewpkg"`,
-			"spec declares new internal/ packages",
+			`proposed new package/subsystem directory "internal/brandnewpkg"`,
+			"spec declares new packages/subsystems",
 			"open decisions or unvetted dependencies",
 		} {
 			if !strings.Contains(joined, wantSubstr) {
@@ -425,6 +442,29 @@ func TestValidateArchitectSpec(t *testing.T) {
 		for _, msg := range append(append([]string{}, res.Errors...), res.OwnerCheckinReasons...) {
 			if strings.Contains(msg, secret) {
 				t.Fatalf("diagnostic leaked secret: %s", msg)
+			}
+		}
+	})
+
+	t.Run("looks_like_repo_relative_path_filters_false_positives", func(t *testing.T) {
+		t.Parallel()
+		falsePositives := []string{
+			"1.4", "1.6", "1.32", "2.1.0", ".123",
+			"frontier/high", "flagship/high", "standard/medium", "lightweight/low",
+			"spec.lock", "spawn_log.lock", "allow_once.lock",
+		}
+		for _, tok := range falsePositives {
+			if looksLikeRepoRelativePath(tok) {
+				t.Errorf("looksLikeRepoRelativePath(%q) = true, want false", tok)
+			}
+		}
+		genuinePaths := []string{
+			"docs/intent.md", "go.mod", ".stewardkit.toml",
+			"internal/foo/bar.go", "Makefile", "hooks.json",
+		}
+		for _, tok := range genuinePaths {
+			if !looksLikeRepoRelativePath(tok) {
+				t.Errorf("looksLikeRepoRelativePath(%q) = false, want true", tok)
 			}
 		}
 	})
@@ -515,6 +555,8 @@ func TestSpecStoreSaveLoadHasClearAndConcurrency(t *testing.T) {
 		// Dry-run does not persist
 		md := validArchitectSpecMarkdown("", "")
 		minTier, minEffort := skills.DomainMinFloor("architect")
+		baseTime := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+		seedArchitectSpawn(t, repoRoot, cfg.Mode, resolveOpts, baseTime, "architect-model", minTier, minEffort)
 		dryRes, err := SaveBranchSpec(ctx, repoRoot, cfg, branch, md, SaveSpecOptions{
 			Reason:      "preview",
 			ModelTier:   minTier,
@@ -531,7 +573,6 @@ func TestSpecStoreSaveLoadHasClearAndConcurrency(t *testing.T) {
 		}
 
 		// Save 35 revisions to verify monotonic revision counter + 32-entry cap.
-		baseTime := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
 		var lastSave *SaveSpecResult
 		for i := 1; i <= 35; i++ {
 			revMD := validArchitectSpecMarkdown(
@@ -539,6 +580,9 @@ func TestSpecStoreSaveLoadHasClearAndConcurrency(t *testing.T) {
 				"",
 			)
 			revTime := baseTime.Add(time.Duration(i) * time.Minute)
+			if i > 1 {
+				seedArchitectSpawn(t, repoRoot, cfg.Mode, resolveOpts, revTime.Add(-time.Second), "architect-model", minTier, minEffort)
+			}
 			lastSave, err = SaveBranchSpec(ctx, repoRoot, cfg, branch, revMD, SaveSpecOptions{
 				Reason:      fmt.Sprintf("revision %d", i),
 				ModelTier:   minTier,
@@ -715,6 +759,7 @@ func TestSpecStoreSaveLoadHasClearAndConcurrency(t *testing.T) {
 		branch := "feat/concurrent"
 		md := validArchitectSpecMarkdown("", "")
 		minTier, minEffort := skills.DomainMinFloor("architect")
+		seedArchitectSpawn(t, repoRoot, cfg.Mode, resolveOpts, time.Now().UTC().Add(time.Hour), "architect-model", minTier, minEffort)
 
 		const workers = 6
 		var wg sync.WaitGroup
@@ -791,6 +836,145 @@ func TestSpecStoreSaveLoadHasClearAndConcurrency(t *testing.T) {
 			t.Errorf("ClearSpecResult JSON emitted null slice: %s", string(rawClear))
 		}
 	})
+
+	t.Run("verify_architect_spawn_provenance_and_agent_id", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, resolveOpts := makeSpecTestRepo(t)
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.Mode = config.ModeProject
+		branch := "feat/provenance"
+		md := validArchitectSpecMarkdown("", "")
+		ctx := context.Background()
+		t0 := time.Date(2026, 12, 25, 12, 0, 0, 100_000_000, time.UTC)
+
+		// 1. strict fails v1 (and --dry-run) without observed architect spawn.
+		if _, err := SaveBranchSpec(ctx, repoRoot, cfg, branch, md, SaveSpecOptions{
+			ModelTier:   config.ModelTierFlagship,
+			Effort:      config.EffortHigh,
+			DryRun:      true,
+			ResolveOpts: resolveOpts,
+			Now:         func() time.Time { return t0 },
+		}); err == nil || !strings.Contains(err.Error(), "spawn_log.json") {
+			t.Fatalf("expected v1 dry-run failure without architect spawn, got %v", err)
+		}
+		if _, err := SaveBranchSpec(ctx, repoRoot, cfg, branch, md, SaveSpecOptions{
+			ModelTier:   config.ModelTierFlagship,
+			Effort:      config.EffortHigh,
+			ResolveOpts: resolveOpts,
+			Now:         func() time.Time { return t0 },
+		}); err == nil || !strings.Contains(err.Error(), "spawn_log.json") {
+			t.Fatalf("expected v1 save failure without architect spawn, got %v", err)
+		}
+
+		// 2. Below-floor or inherit spawn does not qualify.
+		seedArchitectSpawn(t, repoRoot, cfg.Mode, resolveOpts, t0, "inherit", "", "")
+		seedArchitectSpawn(t, repoRoot, cfg.Mode, resolveOpts, t0.Add(time.Millisecond), "fast-model", config.ModelTierStandard, config.EffortMedium)
+		seedArchitectSpawn(t, repoRoot, cfg.Mode, resolveOpts, t0.Add(2*time.Millisecond), "flagship-model", config.ModelTierFlagship, config.EffortMedium)
+		if _, err := SaveBranchSpec(ctx, repoRoot, cfg, branch, md, SaveSpecOptions{
+			ModelTier:   config.ModelTierFlagship,
+			Effort:      config.EffortHigh,
+			ResolveOpts: resolveOpts,
+			Now:         func() time.Time { return t0.Add(3 * time.Millisecond) },
+		}); err == nil {
+			t.Fatalf("expected failure with only inherit / below-floor architect spawns")
+		}
+
+		// 3. tier_map configured rejects empty ResolvedTier even with explicit model.
+		cfgWithTierMap := *cfg
+		cfgWithTierMap.Specialists.TierMap = map[string]config.HarnessTierMap{
+			"antigravity": {Flagship: []string{"Neon"}},
+		}
+		seedArchitectSpawn(t, repoRoot, cfg.Mode, resolveOpts, t0.Add(4*time.Millisecond), "Neon", "", config.EffortHigh)
+		if _, err := SaveBranchSpec(ctx, repoRoot, &cfgWithTierMap, branch, md, SaveSpecOptions{
+			ModelTier:   config.ModelTierFlagship,
+			Effort:      config.EffortHigh,
+			ResolveOpts: resolveOpts,
+			Now:         func() time.Time { return t0.Add(5 * time.Millisecond) },
+		}); err == nil {
+			t.Fatalf("expected failure when tier_map is set and ResolvedTier is empty")
+		}
+
+		// 4. Qualifying flagship/high spawn allows v1 save and persists redacted AuthorAgentID.
+		secret := "ghp_" + strings.Repeat("S3cr3t99", 5)
+		seedArchitectSpawn(t, repoRoot, cfg.Mode, resolveOpts, t0.Add(10*time.Millisecond), "Neon-High", config.ModelTierFlagship, config.EffortHigh)
+		v1Time := t0.Add(20 * time.Millisecond)
+		v1, err := SaveBranchSpec(ctx, repoRoot, cfg, branch, md, SaveSpecOptions{
+			Reason:      "initial v1",
+			ModelTier:   config.ModelTierFlagship,
+			Effort:      config.EffortHigh,
+			AgentID:     "arch-" + secret,
+			ResolveOpts: resolveOpts,
+			Now:         func() time.Time { return v1Time },
+		})
+		if err != nil {
+			t.Fatalf("expected v1 save to pass with flagship/high spawn, got %v", err)
+		}
+		if v1.Metadata == nil || v1.Metadata.AuthorAgentID == "" || strings.Contains(v1.Metadata.AuthorAgentID, secret) {
+			t.Fatalf("expected redacted AuthorAgentID, got %+v", v1.Metadata)
+		}
+		if len(v1.Metadata.Revisions) != 1 || v1.Metadata.Revisions[0].AuthorAgentID != v1.Metadata.AuthorAgentID {
+			t.Fatalf("expected revision AuthorAgentID to match metadata, got %+v", v1.Metadata.Revisions)
+		}
+		if _, err := time.Parse(time.RFC3339Nano, v1.Metadata.UpdatedAt); err != nil {
+			t.Fatalf("expected RFC3339Nano UpdatedAt, got %q: %v", v1.Metadata.UpdatedAt, err)
+		}
+
+		// 5. v2 fails when reusing stale v1 spawn (same-second sub-second ordering!).
+		v2FailTime := t0.Add(30 * time.Millisecond)
+		if _, err := SaveBranchSpec(ctx, repoRoot, cfg, branch, md, SaveSpecOptions{
+			Reason:      "stale v2",
+			ModelTier:   config.ModelTierFrontier,
+			Effort:      config.EffortHigh,
+			ResolveOpts: resolveOpts,
+			Now:         func() time.Time { return v2FailTime },
+		}); err == nil || !strings.Contains(err.Error(), "v2 requires a fresh observed architect spawn") {
+			t.Fatalf("expected stale v2 failure, got %v", err)
+		}
+
+		// 6. v2 passes after fresh frontier/high spawn with sub-second Timestamp > existing.UpdatedAt.
+		seedArchitectSpawn(t, repoRoot, cfg.Mode, resolveOpts, v1Time.Add(5*time.Millisecond), "Neon-Frontier", config.ModelTierFrontier, config.EffortHigh)
+		v2, err := SaveBranchSpec(ctx, repoRoot, cfg, branch, md, SaveSpecOptions{
+			Reason:      "fresh v2",
+			ModelTier:   config.ModelTierFrontier,
+			Effort:      config.EffortHigh,
+			AgentID:     "arch-v2-id",
+			ResolveOpts: resolveOpts,
+			Now:         func() time.Time { return v1Time.Add(10 * time.Millisecond) },
+		})
+		if err != nil || v2.Revision != 2 || v2.Metadata.AuthorAgentID != "arch-v2-id" {
+			t.Fatalf("expected fresh v2 save to succeed, got res=%+v err=%v", v2, err)
+		}
+
+		// 7. Skips cleanly on light, standard, single-agent, inherit, and off.
+		skipCases := []struct {
+			name   string
+			mutate func(*config.Config)
+		}{
+			{"light", func(c *config.Config) { c.Profile = "light" }},
+			{"standard", func(c *config.Config) { c.Profile = "standard" }},
+			{"single-agent", func(c *config.Config) { c.OrchestrationMode = "single-agent" }},
+			{"inherit", func(c *config.Config) { c.Specialists.ModelRouting = "inherit" }},
+			{"off", func(c *config.Config) { c.Specialists.ArchitectHandoff = "off" }},
+		}
+		for _, tc := range skipCases {
+			t.Run(tc.name, func(t *testing.T) {
+				scfg, _ := config.DefaultConfigForProfile("strict")
+				scfg.Mode = config.ModeProject
+				tc.mutate(scfg)
+				rRoot, _, rOpts := makeSpecTestRepo(t)
+				if _, err := SaveBranchSpec(ctx, rRoot, scfg, "feat/skip-"+tc.name, md, SaveSpecOptions{
+					ModelTier:   config.ModelTierFlagship,
+					Effort:      config.EffortHigh,
+					ResolveOpts: rOpts,
+				}); err != nil {
+					t.Fatalf("expected skip for %s without spawn, got %v", tc.name, err)
+				}
+			})
+		}
+	})
 }
 
 func TestArchitectSpecRound2Regressions(t *testing.T) {
@@ -824,6 +1008,10 @@ func TestArchitectSpecRound2Regressions(t *testing.T) {
 		}
 
 		// Project Mode: NEVER walks above subDir, so internal/mdutil is not under subDir.
+		// Create an empty internal/ container in subDir so container-existence gating allows flagging internal/mdutil.
+		if err := os.MkdirAll(filepath.Join(subDir, "internal"), 0o755); err != nil {
+			t.Fatalf("mkdir subDir/internal: %v", err)
+		}
 		projCfg, err := config.DefaultConfigForProfile("strict")
 		if err != nil {
 			t.Fatalf("DefaultConfigForProfile: %v", err)
@@ -848,6 +1036,7 @@ func TestArchitectSpecRound2Regressions(t *testing.T) {
 		cfg.Mode = config.ModeProject
 		branch := "feat/integrity-check"
 		minTier, minEffort := skills.DomainMinFloor("architect")
+		seedArchitectSpawn(t, repoRoot, cfg.Mode, resolveOpts, time.Now().UTC().Add(-time.Second), "architect-model", minTier, minEffort)
 
 		saved, err := SaveBranchSpec(context.Background(), repoRoot, cfg, branch, validArchitectSpecMarkdown("", ""), SaveSpecOptions{
 			ModelTier:   minTier,
@@ -867,6 +1056,7 @@ func TestArchitectSpecRound2Regressions(t *testing.T) {
 		}
 
 		// Re-save clean, then tamper metadata branch field -> branch mismatch must fail closed.
+		seedArchitectSpawn(t, repoRoot, cfg.Mode, resolveOpts, time.Now().UTC().Add(time.Minute), "architect-model", minTier, minEffort)
 		saved, err = SaveBranchSpec(context.Background(), repoRoot, cfg, branch, validArchitectSpecMarkdown("", ""), SaveSpecOptions{
 			ModelTier:   minTier,
 			Effort:      minEffort,
@@ -941,14 +1131,14 @@ func TestArchitectSpecRound2Regressions(t *testing.T) {
 			`proposed path "docs/decisions/adr-001.md" matches bar.protected_files`,
 			`proposed path "secretdir" matches bar.protected_files`,
 			`proposed path "internal/mylexer" matches bar.blocked_new_globs`,
-			`proposed new internal/ package "internal/newpkg"`,
-			`proposed internal/ package path "internal/filepkg" is a symlink or non-directory`,
+			`proposed new package/subsystem directory "internal/newpkg"`,
+			`proposed package/subsystem path "internal/filepkg" is a symlink or non-directory`,
 		} {
 			if !strings.Contains(joined, want) {
 				t.Errorf("missing expected reason %q in:\n%s", want, joined)
 			}
 		}
-		if runtime.GOOS != "windows" && !strings.Contains(joined, `proposed internal/ package path "internal/linkpkg" is a symlink or non-directory`) {
+		if runtime.GOOS != "windows" && !strings.Contains(joined, `proposed package/subsystem path "internal/linkpkg" is a symlink or non-directory`) {
 			t.Errorf("missing symlink fail-closed reason in:\n%s", joined)
 		}
 
@@ -1198,6 +1388,7 @@ func TestArchitectSpecRound2Regressions(t *testing.T) {
 		cfg.Mode = config.ModeProject
 		branch := "feat/fail-closed-missing-md"
 		minTier, minEffort := skills.DomainMinFloor("architect")
+		seedArchitectSpawn(t, repoRoot, cfg.Mode, resolveOpts, time.Now().UTC(), "architect-model", minTier, minEffort)
 
 		saved, err := SaveBranchSpec(context.Background(), repoRoot, cfg, branch, validArchitectSpecMarkdown("", ""), SaveSpecOptions{
 			ModelTier:   minTier,
@@ -1247,15 +1438,56 @@ func TestArchitectSpecRound2Regressions(t *testing.T) {
 		}
 
 		// Case-insensitive (macOS/Windows): matches both and deduplicates to 1 reason.
-		ciReasons := detectNewInternalPackagesForOS(repoRoot, cfg, entries, true)
+		ciReasons := detectNewPackagesOrSubsystemsForOS(repoRoot, cfg, entries, true)
 		if len(ciReasons) != 1 || !strings.Contains(strings.ToLower(ciReasons[0]), "internal/brandnew") {
-			t.Fatalf("case-insensitive detectNewInternalPackagesForOS = %v, want 1 deduplicated reason", ciReasons)
+			t.Fatalf("case-insensitive detectNewPackagesOrSubsystemsForOS = %v, want 1 deduplicated reason", ciReasons)
 		}
 
 		// Case-sensitive (Linux): only matches exact `internal/brandnew/b.go`.
-		csReasons := detectNewInternalPackagesForOS(repoRoot, cfg, entries, false)
+		csReasons := detectNewPackagesOrSubsystemsForOS(repoRoot, cfg, entries, false)
 		if len(csReasons) != 1 || !strings.Contains(csReasons[0], `"internal/brandnew"`) {
-			t.Fatalf("case-sensitive detectNewInternalPackagesForOS = %v, want 1 exact-case reason", csReasons)
+			t.Fatalf("case-sensitive detectNewPackagesOrSubsystemsForOS = %v, want 1 exact-case reason", csReasons)
+		}
+
+		// Non-Go container roots: trigger only when container dir exists in repo.
+		if err := os.MkdirAll(filepath.Join(repoRoot, "src", "existingmod"), 0o755); err != nil {
+			t.Fatalf("mkdir src/existingmod: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(repoRoot, "packages"), 0o755); err != nil {
+			t.Fatalf("mkdir packages: %v", err)
+		}
+		nonGoEntries := []proposedPathEntry{
+			{path: "src/existingmod/index.ts", isDir: false}, // existing subdir -> no trigger
+			{path: "src/newmod/index.ts", isDir: false},      // existing container, new subdir -> trigger
+			{path: "packages/newpkg/mod.js", isDir: false},   // existing container, new subdir -> trigger
+			{path: "crates/absent/lib.rs", isDir: false},     // absent container -> no trigger
+		}
+		nonGoReasons := detectNewPackagesOrSubsystemsForOS(repoRoot, cfg, nonGoEntries, false)
+		if len(nonGoReasons) != 2 {
+			t.Fatalf("non-Go container reasons = %v, want 2 (src/newmod, packages/newpkg)", nonGoReasons)
+		}
+		nonGoJoined := strings.Join(nonGoReasons, "\n")
+		for _, want := range []string{`"packages/newpkg"`, `"src/newmod"`} {
+			if !strings.Contains(nonGoJoined, want) {
+				t.Errorf("missing %s in nonGoReasons: %s", want, nonGoJoined)
+			}
+		}
+		for _, forbid := range []string{"existingmod", "crates/absent"} {
+			if strings.Contains(nonGoJoined, forbid) {
+				t.Errorf("unexpected %s in nonGoReasons: %s", forbid, nonGoJoined)
+			}
+		}
+
+		// Generic label aliases in ValidateArchitectSpec.
+		for _, alias := range []string{"New packages / subsystems", "New packages"} {
+			aliasMD := validArchitectSpecMarkdown("- **"+alias+":** `src/newmod`\n", "")
+			aliasRes, err := ValidateArchitectSpec(repoRoot, cfg, aliasMD, ValidateSpecOptions{})
+			if err != nil || !aliasRes.OK {
+				t.Fatalf("alias %q validation failed: ok=%v errs=%v err=%v", alias, aliasRes.OK, aliasRes.Errors, err)
+			}
+			if !aliasRes.OwnerCheckinRequired || !strings.Contains(strings.Join(aliasRes.OwnerCheckinReasons, "\n"), "spec declares new packages/subsystems") {
+				t.Errorf("alias %q did not trigger owner check-in: %+v", alias, aliasRes.OwnerCheckinReasons)
+			}
 		}
 	})
 

@@ -20,6 +20,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
 
 const (
@@ -184,6 +185,103 @@ func readSpecMetadataInOpenRoot(specsRoot *os.Root, fileName, fullPath string) (
 	return &meta, true, nil
 }
 
+func shouldEnforceArchitectProvenance(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(cfg.Profile), "strict") {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.Specialists.ModelRouting), "inherit") {
+		return false
+	}
+	archHandoff := strings.ToLower(strings.TrimSpace(cfg.Specialists.ArchitectHandoff))
+	if archHandoff == "" {
+		archHandoff = config.DefaultSpecialistsArchitectHandoff
+	}
+	return archHandoff != "off"
+}
+
+func verifyArchitectSpawnProvenance(loc storeLocation, cfg *config.Config, existing *ArchitectSpecMetadata) error {
+	if !shouldEnforceArchitectProvenance(cfg) {
+		return nil
+	}
+	entries, err := loadObservedSpawnsFromStore(loc)
+	if err != nil {
+		return err
+	}
+	minTier, minEffort := skills.DomainMinFloor("architect")
+	hasTierMap := len(cfg.Specialists.TierMap) > 0
+
+	var existingUpdatedAt time.Time
+	if existing != nil {
+		ts, ok := parseObservedSpawnTimestamp(existing.UpdatedAt)
+		if !ok {
+			return newReceiptError(
+				"architect spec provenance check failed: existing updated_at %q is not a valid RFC3339 timestamp; re-run architect (>= %s/%s) and verify spec metadata",
+				sanitizeSpecInline(existing.UpdatedAt),
+				minTier,
+				minEffort,
+			)
+		}
+		existingUpdatedAt = ts
+	}
+
+	for i := len(entries) - 1; i >= 0; i-- {
+		entry := entries[i]
+		if strings.ToLower(strings.TrimSpace(entry.Domain)) != "architect" {
+			continue
+		}
+		entryTS, ok := parseObservedSpawnTimestamp(entry.Timestamp)
+		if !ok {
+			continue
+		}
+		if existing != nil && !entryTS.After(existingUpdatedAt) {
+			continue
+		}
+		model := strings.ToLower(strings.TrimSpace(entry.Model))
+		resolvedTier := strings.ToLower(strings.TrimSpace(entry.ResolvedTier))
+		resolvedEffort := strings.ToLower(strings.TrimSpace(entry.ResolvedEffort))
+
+		// Reject empty or "inherit" model unless ResolvedTier explicitly meets floor.
+		if model == "" || model == "inherit" {
+			if resolvedTier == "" || !config.ModelTierMeetsFloor(resolvedTier, minTier) {
+				continue
+			}
+		}
+		if resolvedTier != "" {
+			if !config.ModelTierMeetsFloor(resolvedTier, minTier) {
+				continue
+			}
+		} else if hasTierMap {
+			// When tier_map is configured, require a resolved tier to verify floor.
+			continue
+		}
+		if resolvedEffort != "" && !config.EffortMeetsFloor(resolvedEffort, minEffort) {
+			continue
+		}
+		return nil
+	}
+
+	if existing != nil {
+		return newReceiptError(
+			"architect spec v%d requires a fresh observed architect spawn (>= %s/%s) newer than %s before running 'stewardkit spec save'; invoke the architect specialist and retry",
+			existing.Revision+1,
+			minTier,
+			minEffort,
+			sanitizeSpecInline(existing.UpdatedAt),
+		)
+	}
+	return newReceiptError(
+		"architect spec v1 requires a qualifying observed architect spawn (>= %s/%s) in spawn_log.json before running 'stewardkit spec save'; invoke the architect specialist and retry",
+		minTier,
+		minEffort,
+	)
+}
+
 // SaveBranchSpec validates rawMarkdown and atomically persists `<key>.md` and
 // `<key>.json` (0600) in the external zero-footprint per-branch spec store
 // under `spec.lock`, incrementing monotonic revisions and capping revision
@@ -245,8 +343,10 @@ func SaveBranchSpec(
 	mdSum := sha256.Sum256([]byte(redactedMarkdown))
 	specSHA := hex.EncodeToString(mdSum[:])
 
+	agentID := truncateUTF8Runes(sanitizeSpecInline(strings.TrimSpace(opts.AgentID)), maxStampFieldRunes)
+
 	buildMetadata := func(existing *ArchitectSpecMetadata, now time.Time) *ArchitectSpecMetadata {
-		nowStr := now.UTC().Format(time.RFC3339)
+		nowStr := now.UTC().Format(time.RFC3339Nano)
 		revision := 1
 		createdAt := nowStr
 		var revisions []SpecRevisionEntry
@@ -260,10 +360,11 @@ func SaveBranchSpec(
 			revisions = append(revisions, existing.Revisions...)
 		}
 		revisions = append(revisions, SpecRevisionEntry{
-			Revision:   revision,
-			UpdatedAt:  nowStr,
-			Reason:     sanitizeSpecInline(reason),
-			SpecSHA256: specSHA,
+			Revision:      revision,
+			UpdatedAt:     nowStr,
+			Reason:        sanitizeSpecInline(reason),
+			SpecSHA256:    specSHA,
+			AuthorAgentID: agentID,
 		})
 		if len(revisions) > MaxSpecRevisionEntries {
 			revisions = revisions[len(revisions)-MaxSpecRevisionEntries:]
@@ -277,6 +378,7 @@ func SaveBranchSpec(
 			SpecSHA256:           specSHA,
 			AuthorModelTier:      strings.ToLower(strings.TrimSpace(opts.ModelTier)),
 			AuthorEffort:         strings.ToLower(strings.TrimSpace(opts.Effort)),
+			AuthorAgentID:        agentID,
 			OwnerCheckinRequired: valRes.OwnerCheckinRequired,
 			OwnerCheckinReasons:  valRes.OwnerCheckinReasons,
 			ProposedPaths:        valRes.ProposedPaths,
@@ -300,6 +402,9 @@ func SaveBranchSpec(
 			if found {
 				existing = ex
 			}
+		}
+		if provErr := verifyArchitectSpawnProvenance(loc, cfg, existing); provErr != nil {
+			return nil, provErr
 		}
 		meta := buildMetadata(existing, nowFn())
 		return &SaveSpecResult{
@@ -348,6 +453,9 @@ func SaveBranchSpec(
 	}
 	if found {
 		existing = ex
+	}
+	if provErr := verifyArchitectSpawnProvenance(loc, cfg, existing); provErr != nil {
+		return nil, provErr
 	}
 
 	meta := buildMetadata(existing, nowFn())

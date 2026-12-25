@@ -39,7 +39,7 @@ performance_audit_paths = []
 verifier_audit_mode = "auto"
 verifier_audit_paths = []
 release_audit_mode = "auto"
-release_audit_paths = []
+release_audit_paths = ["tools/bump-version/**", "tools/render-manifests/**"]
 
 [stewardkit.docs]
 intent = "docs/intent.md"

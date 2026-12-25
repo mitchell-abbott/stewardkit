@@ -51,7 +51,7 @@ var CanonicalArchitectSpecSections = []string{
 var (
 	// Compiled once at package init (linear-time RE2).
 	specPathLineSuffixRE = regexp.MustCompile(`(?::[0-9]+(?:-[0-9]+)?|#L[0-9]+(?:-L?[0-9]+)?)$`)
-	specFileExtRE        = regexp.MustCompile(`^[a-z0-9]{1,12}$`)
+	specFileExtRE        = regexp.MustCompile(`^[a-z0-9]*[a-z][a-z0-9]*$`)
 
 	knownRootFilenames = map[string]bool{
 		"Makefile":    true,
@@ -73,10 +73,11 @@ var (
 
 // SpecRevisionEntry records a single saved Architect Spec revision.
 type SpecRevisionEntry struct {
-	Revision   int    `json:"revision"`
-	UpdatedAt  string `json:"updated_at"`
-	Reason     string `json:"reason,omitempty"`
-	SpecSHA256 string `json:"spec_sha256"`
+	Revision      int    `json:"revision"`
+	UpdatedAt     string `json:"updated_at"`
+	Reason        string `json:"reason,omitempty"`
+	SpecSHA256    string `json:"spec_sha256"`
+	AuthorAgentID string `json:"author_agent_id,omitempty"`
 }
 
 // RedactedCopy returns a non-mutating copy of SpecRevisionEntry with
@@ -86,10 +87,11 @@ func (e *SpecRevisionEntry) RedactedCopy() SpecRevisionEntry {
 		return SpecRevisionEntry{}
 	}
 	return SpecRevisionEntry{
-		Revision:   e.Revision,
-		UpdatedAt:  sanitizeSpecInline(e.UpdatedAt),
-		Reason:     sanitizeSpecInline(e.Reason),
-		SpecSHA256: sanitizeSpecInline(e.SpecSHA256),
+		Revision:      e.Revision,
+		UpdatedAt:     sanitizeSpecInline(e.UpdatedAt),
+		Reason:        sanitizeSpecInline(e.Reason),
+		SpecSHA256:    sanitizeSpecInline(e.SpecSHA256),
+		AuthorAgentID: truncateUTF8Runes(sanitizeSpecInline(e.AuthorAgentID), maxStampFieldRunes),
 	}
 }
 
@@ -120,6 +122,7 @@ type ArchitectSpecMetadata struct {
 	SpecSHA256           string              `json:"spec_sha256"`
 	AuthorModelTier      string              `json:"author_model_tier,omitempty"`
 	AuthorEffort         string              `json:"author_effort,omitempty"`
+	AuthorAgentID        string              `json:"author_agent_id,omitempty"`
 	OwnerCheckinRequired bool                `json:"owner_checkin_required"`
 	OwnerCheckinReasons  []string            `json:"owner_checkin_reasons"`
 	ProposedPaths        []string            `json:"proposed_paths"`
@@ -146,6 +149,7 @@ func (m *ArchitectSpecMetadata) RedactedCopy() ArchitectSpecMetadata {
 		SpecSHA256:           sanitizeSpecInline(m.SpecSHA256),
 		AuthorModelTier:      sanitizeSpecInline(m.AuthorModelTier),
 		AuthorEffort:         sanitizeSpecInline(m.AuthorEffort),
+		AuthorAgentID:        truncateUTF8Runes(sanitizeSpecInline(m.AuthorAgentID), maxStampFieldRunes),
 		OwnerCheckinRequired: m.OwnerCheckinRequired,
 		OwnerCheckinReasons:  sanitizeSpecInlineSlice(m.OwnerCheckinReasons),
 		ProposedPaths:        sanitizeSpecInlineSlice(m.ProposedPaths),
@@ -163,6 +167,7 @@ type architectSpecMetadataWire struct {
 	SpecSHA256           string                   `json:"spec_sha256"`
 	AuthorModelTier      string                   `json:"author_model_tier,omitempty"`
 	AuthorEffort         string                   `json:"author_effort,omitempty"`
+	AuthorAgentID        string                   `json:"author_agent_id,omitempty"`
 	OwnerCheckinRequired bool                     `json:"owner_checkin_required"`
 	OwnerCheckinReasons  []string                 `json:"owner_checkin_reasons"`
 	ProposedPaths        []string                 `json:"proposed_paths"`
@@ -184,6 +189,7 @@ func toArchitectSpecMetadataWire(m ArchitectSpecMetadata) architectSpecMetadataW
 		SpecSHA256:           m.SpecSHA256,
 		AuthorModelTier:      m.AuthorModelTier,
 		AuthorEffort:         m.AuthorEffort,
+		AuthorAgentID:        m.AuthorAgentID,
 		OwnerCheckinRequired: m.OwnerCheckinRequired,
 		OwnerCheckinReasons:  m.OwnerCheckinReasons,
 		ProposedPaths:        m.ProposedPaths,
@@ -252,6 +258,7 @@ type SaveSpecOptions struct {
 	Reason      string                `json:"reason,omitempty"`
 	ModelTier   string                `json:"model_tier,omitempty"`
 	Effort      string                `json:"effort,omitempty"`
+	AgentID     string                `json:"agent_id,omitempty"`
 	DryRun      bool                  `json:"dry_run,omitempty"`
 	ResolveOpts config.ResolveOptions `json:"-"`
 	Now         func() time.Time      `json:"-"`
@@ -267,6 +274,7 @@ func (o *SaveSpecOptions) RedactedCopy() SaveSpecOptions {
 		Reason:      sanitizeSpecInline(o.Reason),
 		ModelTier:   sanitizeSpecInline(o.ModelTier),
 		Effort:      sanitizeSpecInline(o.Effort),
+		AgentID:     truncateUTF8Runes(sanitizeSpecInline(o.AgentID), maxStampFieldRunes),
 		DryRun:      o.DryRun,
 		ResolveOpts: o.ResolveOpts,
 		Now:         o.Now,
@@ -608,10 +616,21 @@ func ValidateArchitectSpec(
 		}
 		res.Errors = append(res.Errors, pathErrs...)
 
-		// Check explicit "New internal/ packages:" declaration.
-		if decl, hasDecl := extractLabeledSectionValue(compBody, "new internal/ packages"); hasDecl && !isNoneValue(decl) {
+		// Check explicit "New packages / subsystems:", "New packages:", or "New internal/ packages:" declaration.
+		var decl string
+		var hasDecl bool
+		for _, alias := range []string{"new packages / subsystems", "new packages", "new internal/ packages"} {
+			if d, ok := extractLabeledSectionValue(compBody, alias); ok {
+				decl = d
+				hasDecl = true
+				if !isNoneValue(d) {
+					break
+				}
+			}
+		}
+		if hasDecl && !isNoneValue(decl) {
 			res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, fmt.Sprintf(
-				"spec declares new internal/ packages: %s",
+				"spec declares new packages/subsystems: %s",
 				sanitizeSpecInline(decl),
 			))
 		}
@@ -648,9 +667,9 @@ func ValidateArchitectSpec(
 		}
 	}
 
-	// 5. New internal/<pkg>/ package detection via os.Root (gracefully skipped if repoRoot == "").
+	// 5. New package/subsystem directory detection via os.Root (gracefully skipped if repoRoot == "").
 	if strings.TrimSpace(repoRoot) != "" && len(proposedEntries) > 0 {
-		res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, detectNewInternalPackages(repoRoot, cfg, proposedEntries)...)
+		res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, detectNewPackagesOrSubsystems(repoRoot, cfg, proposedEntries)...)
 	}
 
 	// 6. Open Decisions / Unvetted Dependencies detection under Hard-Blocker & Trust-Boundary Check.
@@ -989,23 +1008,46 @@ func isASCIIAlphaByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+func hasASCIIAlpha(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if isASCIIAlphaByte(s[i]) {
+			return true
+		}
+	}
+	return false
+}
+
 func looksLikeRepoRelativePath(norm string) bool {
 	if strings.Contains(norm, "/") {
+		// Reject canonical `<tier>/<effort>` pairs such as `frontier/high` or `standard/medium`.
+		if strings.Count(norm, "/") == 1 {
+			if a, b, ok := strings.Cut(norm, "/"); ok {
+				if config.IsValidModelTier(strings.ToLower(a)) && config.IsValidEffortLevel(strings.ToLower(b)) {
+					return false
+				}
+			}
+		}
 		return true
+	}
+	// Reject bare internal lockfile names.
+	switch norm {
+	case specLockFileName, spawnLogLockFileName, allowOnceLockFileName:
+		return false
 	}
 	if knownRootFilenames[norm] {
 		return true
 	}
-	// Dotfiles at repo root (e.g. `.stewardkit.toml`, `.gitignore`).
+	// Dotfiles at repo root (e.g. `.stewardkit.toml`, `.gitignore`), requiring at least one ASCII letter.
 	if strings.HasPrefix(norm, ".") && len(norm) > 1 && !strings.HasPrefix(norm, "..") {
-		return true
+		return hasASCIIAlpha(norm[1:])
 	}
-	// Bare filename with a lowercase file extension (e.g. `go.mod`, `embed.go`, `README.md`),
-	// avoiding Go package-qualified symbols like `config.Config` or `os.Root`.
+	// Bare filename with a lowercase file extension containing at least one ASCII letter
+	// (e.g. `go.mod`, `embed.go`, `README.md`, `hooks.json`), avoiding pure-numeric dotted
+	// tokens like `1.4`/`2.1.0` and Go package-qualified symbols like `config.Config`.
 	dotIdx := strings.LastIndexByte(norm, '.')
 	if dotIdx > 0 && dotIdx < len(norm)-1 {
 		ext := norm[dotIdx+1:]
-		if specFileExtRE.MatchString(ext) {
+		if len(ext) <= 12 && specFileExtRE.MatchString(ext) {
 			return true
 		}
 	}
@@ -1029,49 +1071,61 @@ func resolveEffectiveSpecRepoRoot(repoRoot string, cfg *config.Config) (string, 
 	return resolvedRepo, nil
 }
 
-func detectNewInternalPackages(repoRoot string, cfg *config.Config, proposedEntries []proposedPathEntry) []string {
-	return detectNewInternalPackagesForOS(repoRoot, cfg, proposedEntries, runtime.GOOS == "darwin" || runtime.GOOS == "windows")
+var canonicalPackageContainerRoots = []string{
+	"internal", "pkg", "cmd", "src", "lib",
+	"packages", "crates", "apps", "services", "modules",
 }
 
-func detectNewInternalPackagesForOS(
+func detectNewPackagesOrSubsystems(repoRoot string, cfg *config.Config, proposedEntries []proposedPathEntry) []string {
+	return detectNewPackagesOrSubsystemsForOS(repoRoot, cfg, proposedEntries, runtime.GOOS == "darwin" || runtime.GOOS == "windows")
+}
+
+func detectNewPackagesOrSubsystemsForOS(
 	repoRoot string,
 	cfg *config.Config,
 	proposedEntries []proposedPathEntry,
 	caseInsensitive bool,
 ) []string {
-	const internalPrefix = "internal/"
-	pkgMap := make(map[string]string) // dedupKey -> canonical pkgName
+	type pkgCandidate struct {
+		container string
+		pkgName   string
+	}
+	pkgMap := make(map[string]pkgCandidate) // dedupKey -> canonical container/pkg
 	for _, entry := range proposedEntries {
 		p := entry.path
-		var rest string
-		if caseInsensitive {
-			if len(p) <= len(internalPrefix) || !strings.EqualFold(p[:len(internalPrefix)], internalPrefix) {
-				continue
+		for _, container := range canonicalPackageContainerRoots {
+			prefix := container + "/"
+			var rest string
+			if caseInsensitive {
+				if len(p) <= len(prefix) || !strings.EqualFold(p[:len(prefix)], prefix) {
+					continue
+				}
+				rest = p[len(prefix):]
+			} else {
+				if !strings.HasPrefix(p, prefix) {
+					continue
+				}
+				rest = strings.TrimPrefix(p, prefix)
 			}
-			rest = p[len(internalPrefix):]
-		} else {
-			if !strings.HasPrefix(p, internalPrefix) {
-				continue
+			var pkgName string
+			if slashIdx := strings.IndexByte(rest, '/'); slashIdx > 0 {
+				pkgName = rest[:slashIdx]
+			} else if entry.isDir && rest != "" && rest != "." && rest != ".." {
+				pkgName = rest
+			} else {
+				break
 			}
-			rest = strings.TrimPrefix(p, internalPrefix)
-		}
-		var pkgName string
-		if slashIdx := strings.IndexByte(rest, '/'); slashIdx > 0 {
-			pkgName = rest[:slashIdx]
-		} else if entry.isDir && rest != "" && rest != "." && rest != ".." {
-			pkgName = rest
-		} else {
-			continue
-		}
-		if pkgName == "" || pkgName == "." || pkgName == ".." {
-			continue
-		}
-		dedupKey := pkgName
-		if caseInsensitive {
-			dedupKey = strings.ToLower(pkgName)
-		}
-		if _, exists := pkgMap[dedupKey]; !exists {
-			pkgMap[dedupKey] = pkgName
+			if pkgName == "" || pkgName == "." || pkgName == ".." {
+				break
+			}
+			dedupKey := container + "/" + pkgName
+			if caseInsensitive {
+				dedupKey = strings.ToLower(dedupKey)
+			}
+			if _, exists := pkgMap[dedupKey]; !exists {
+				pkgMap[dedupKey] = pkgCandidate{container: container, pkgName: pkgName}
+			}
+			break
 		}
 	}
 	if len(pkgMap) == 0 {
@@ -1081,7 +1135,7 @@ func detectNewInternalPackagesForOS(
 	effectiveRoot, err := resolveEffectiveSpecRepoRoot(repoRoot, cfg)
 	if err != nil {
 		return []string{fmt.Sprintf(
-			"unable to inspect repository root for proposed internal/ packages (%s)",
+			"unable to inspect repository root for proposed packages/subsystems (%s)",
 			prescreens.RedactSecretsInText(err.Error()),
 		)}
 	}
@@ -1089,35 +1143,49 @@ func detectNewInternalPackagesForOS(
 	root, err := fsutil.OpenVerifiedDirRoot(effectiveRoot)
 	if err != nil {
 		return []string{fmt.Sprintf(
-			"unable to open repository root for proposed internal/ packages (%s)",
+			"unable to open repository root for proposed packages/subsystems (%s)",
 			prescreens.RedactSecretsInText(err.Error()),
 		)}
 	}
 	defer root.Close()
 
-	pkgs := make([]string, 0, len(pkgMap))
-	for _, pkg := range pkgMap {
-		pkgs = append(pkgs, pkg)
+	keys := make([]string, 0, len(pkgMap))
+	for k := range pkgMap {
+		keys = append(keys, k)
 	}
-	sort.Strings(pkgs)
+	sort.Strings(keys)
 
+	containerExists := make(map[string]bool, len(canonicalPackageContainerRoots))
 	var reasons []string
-	for _, pkg := range pkgs {
-		rel := internalPrefix + pkg
+	for _, k := range keys {
+		cand := pkgMap[k]
+		exists, checked := containerExists[cand.container]
+		if !checked {
+			cInfo, cErr := root.Lstat(cand.container)
+			if cErr == nil && !fsutil.IsInfoSymlinkOrJunction(cInfo) && cInfo.IsDir() {
+				exists = true
+			}
+			containerExists[cand.container] = exists
+		}
+		// Only flag <container>/<pkg> when <container> already exists as a directory in the repo.
+		if !exists {
+			continue
+		}
+		rel := cand.container + "/" + cand.pkgName
 		safeRel := prescreens.RedactSecretsInText(rel)
 		info, statErr := root.Lstat(rel)
 		switch {
 		case errors.Is(statErr, os.ErrNotExist):
-			reasons = append(reasons, fmt.Sprintf("proposed new internal/ package %q", safeRel))
+			reasons = append(reasons, fmt.Sprintf("proposed new package/subsystem directory %q", safeRel))
 		case statErr != nil:
 			reasons = append(reasons, fmt.Sprintf(
-				"unable to verify existing internal/ package %q (%s)",
+				"unable to verify existing package/subsystem directory %q (%s)",
 				safeRel,
 				prescreens.RedactSecretsInText(statErr.Error()),
 			))
 		case fsutil.IsInfoSymlinkOrJunction(info) || !info.IsDir():
 			reasons = append(reasons, fmt.Sprintf(
-				"proposed internal/ package path %q is a symlink or non-directory",
+				"proposed package/subsystem path %q is a symlink or non-directory",
 				safeRel,
 			))
 		}

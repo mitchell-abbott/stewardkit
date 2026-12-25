@@ -24,7 +24,7 @@ const (
 	stewardkitHookCmdPrefix       = "stewardkit hooks "
 	clineManagedHookSentinel      = "# stewardkit:managed-hook"
 	antigravityStewardkitHookName = "stewardkit-guard"
-	antigravityPreToolUseMatcher  = "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command|invoke_subagent|swarm"
+	antigravityPreToolUseMatcher  = "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command|invoke_subagent|swarm|send_message"
 	antigravityPreToolUseCommand  = "stewardkit hooks guard --event PreToolUse --format antigravity"
 	antigravitySessionStartCmd    = "stewardkit hooks compact-reminder --event SessionStart --format antigravity --harness antigravity"
 	antigravityStopCommand        = "stewardkit hooks guard --event Stop --format antigravity"
@@ -72,7 +72,7 @@ type jsonMapEventSpec struct {
 var canonicalClaudeEvents = []claudeCanonicalEventSpec{
 	{
 		event:   GuardEventPreToolUse,
-		matcher: "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|invoke_subagent",
+		matcher: "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|invoke_subagent|SendMessage|send_message",
 		command: "stewardkit hooks guard --event PreToolUse --format claude",
 		timeout: 10,
 	},
@@ -101,7 +101,7 @@ var groupedJSONHarnessSpecs = map[string][]claudeCanonicalEventSpec{
 	"codex": {
 		{
 			event:   GuardEventPreToolUse,
-			matcher: "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|invoke_subagent|shell|apply_patch|spawn_agent",
+			matcher: "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|invoke_subagent|shell|apply_patch|spawn_agent|SendMessage|send_message",
 			command: "stewardkit hooks guard --event PreToolUse --format codex",
 			timeout: 10,
 		},
@@ -127,7 +127,7 @@ var groupedJSONHarnessSpecs = map[string][]claudeCanonicalEventSpec{
 	"junie": {
 		{
 			event:   GuardEventPreToolUse,
-			matcher: "Write|Edit|Bash|execute|create_file|update_file|edit_file|Agent|Task",
+			matcher: "Write|Edit|Bash|execute|create_file|update_file|edit_file|Agent|Task|SendMessage|send_message",
 			command: "stewardkit hooks guard --event PreToolUse --format junie",
 			timeout: 10,
 		},
@@ -147,7 +147,7 @@ var groupedJSONHarnessSpecs = map[string][]claudeCanonicalEventSpec{
 	"qwen": {
 		{
 			event:   GuardEventPreToolUse,
-			matcher: "write_file|edit_file|replace|run_shell_command|Bash|Agent|Task",
+			matcher: "write_file|edit_file|replace|run_shell_command|Bash|Agent|Task|SendMessage|send_message",
 			command: "stewardkit hooks guard --event PreToolUse --format qwen",
 			timeout: 10,
 		},
@@ -179,7 +179,7 @@ var groupedJSONHarnessSpecs = map[string][]claudeCanonicalEventSpec{
 	"gemini": {
 		{
 			event:   "BeforeTool",
-			matcher: "write_file|replace|run_shell_command|edit_file|Agent|Task|invoke_subagent|use_subagent|delegate_task|run_subagent|call_subagent|create_subagent",
+			matcher: "write_file|replace|run_shell_command|edit_file|Agent|Task|invoke_subagent|use_subagent|delegate_task|run_subagent|call_subagent|create_subagent|SendMessage|send_message",
 			command: "stewardkit hooks guard --event PreToolUse --format gemini",
 			timeout: 10000,
 		},
@@ -205,7 +205,7 @@ var groupedJSONHarnessSpecs = map[string][]claudeCanonicalEventSpec{
 	"kiro": {
 		{
 			event:   GuardEventPreToolUse,
-			matcher: "fs_write|execute_bash|Write|Edit|Bash|subagent|Agent|Task|invoke_subagent|use_subagent|delegate_task|run_subagent|call_subagent|create_subagent",
+			matcher: "fs_write|execute_bash|Write|Edit|Bash|subagent|Agent|Task|invoke_subagent|use_subagent|delegate_task|run_subagent|call_subagent|create_subagent|SendMessage|send_message",
 			command: "stewardkit hooks guard --event PreToolUse --format kiro",
 			timeout: 10,
 		},
@@ -219,7 +219,7 @@ var groupedJSONHarnessSpecs = map[string][]claudeCanonicalEventSpec{
 	"factory": {
 		{
 			event:   GuardEventPreToolUse,
-			matcher: "Write|Edit|MultiEdit|Create|Execute|Bash|Task|Agent",
+			matcher: "Write|Edit|MultiEdit|Create|Execute|Bash|Task|Agent|SendMessage|send_message",
 			command: "stewardkit hooks guard --event PreToolUse --format factory",
 			timeout: 10,
 		},

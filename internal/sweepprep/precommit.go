@@ -16,6 +16,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
@@ -41,31 +42,53 @@ func isBinarySiblingExt(relPath string) bool {
 	return binarySiblingExts[strings.ToLower(path.Ext(relPath))]
 }
 
-func isSpecOrSkillContractPath(relPath string) bool {
+func isSpecOrSkillContractPath(relPath string, cfg *config.Config) bool {
 	p := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(relPath))), "./")
-	if p == "rules/AGENTS.md" {
+	if p == "" || p == "." {
+		return false
+	}
+	if p == ".stewardkit.toml" {
 		return true
 	}
-	if strings.HasPrefix(p, "internal/hooks/guard") && strings.HasSuffix(p, ".go") {
-		rest := strings.TrimPrefix(p, "internal/hooks/")
-		return !strings.Contains(rest, "/")
+	// Any SKILL.md file (covering cfg.Specialists.RepoDir, skills/*/SKILL.md, .stewardkit/specialists/*/SKILL.md).
+	if strings.EqualFold(path.Base(p), "SKILL.md") {
+		return true
 	}
-	if strings.HasPrefix(p, "skills/steward-") && strings.HasSuffix(p, "/SKILL.md") {
-		mid := strings.TrimSuffix(strings.TrimPrefix(p, "skills/"), "/SKILL.md")
-		return mid != "" && !strings.Contains(mid, "/")
+	// All canonical harness rule files (19-harness parity, zero ad-hoc arrays).
+	for _, cand := range harnesses.AllRepoRuleCandidates() {
+		normCand := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(cand))), "./")
+		if normCand != "" && normCand != "." && p == normCand {
+			return true
+		}
+	}
+	if cfg != nil {
+		// Configured docs.intent (file or dir prefix, Project Mode when non-empty).
+		if cfg.Mode != config.ModeGlobal {
+			if intent := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(cfg.Docs.Intent))), "./"); intent != "" && intent != "." {
+				if p == intent || strings.HasPrefix(p, intent+"/") {
+					return true
+				}
+			}
+		}
+		// Any path matching cfg.Bar.ProtectedFiles.
+		for _, prot := range prescreens.NormalizeExemptPatterns(cfg.Bar.ProtectedFiles) {
+			if p == prot || strings.HasPrefix(p, prot+"/") {
+				return true
+			}
+		}
 	}
 	return false
 }
 
-func collectSpecContractDriftPaths(files []ChangedFile) []string {
+func collectSpecContractDriftPaths(files []ChangedFile, cfg *config.Config) []string {
 	seen := make(map[string]bool)
 	out := make([]string, 0)
 	for _, cf := range files {
-		if isSpecOrSkillContractPath(cf.Path) && !seen[cf.Path] {
+		if isSpecOrSkillContractPath(cf.Path, cfg) && !seen[cf.Path] {
 			seen[cf.Path] = true
 			out = append(out, cf.Path)
 		}
-		if cf.OldPath != nil && isSpecOrSkillContractPath(*cf.OldPath) && !seen[*cf.OldPath] {
+		if cf.OldPath != nil && isSpecOrSkillContractPath(*cf.OldPath, cfg) && !seen[*cf.OldPath] {
 			seen[*cf.OldPath] = true
 			out = append(out, *cf.OldPath)
 		}
@@ -1518,6 +1541,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		PriorFindings:            priorFindings,
 		PriorFindingsError:       priorFindingsErrNote,
 		SiblingSurface:           siblingSurface,
+		ContractDriftPaths:       collectSpecContractDriftPaths(files.reviewableFiles, cfg),
 		ArchitectSpec:            archSpec,
 		ConfigWarnings:           cfg.ConfigWarnings,
 	}, true)
