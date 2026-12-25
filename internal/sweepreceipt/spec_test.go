@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -149,13 +148,10 @@ func TestReadSpecFileBoundedSecurity(t *testing.T) {
 	})
 
 	t.Run("rejects_fifo_nonblocking", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("FIFO test is POSIX-only")
-		}
 		t.Parallel()
 		fifo := filepath.Join(dir, "spec.fifo")
-		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-			t.Fatalf("mkfifo: %v", err)
+		if !makeSpecTestFIFO(t, fifo) {
+			t.Skip("FIFO test is POSIX-only")
 		}
 		if _, err := ReadSpecFileBounded(fifo); err == nil {
 			t.Fatalf("expected error for FIFO")
