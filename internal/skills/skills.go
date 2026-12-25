@@ -96,26 +96,30 @@ func wrapSkillsError(err error, format string, args ...any) error {
 
 // DiscoveredSkill represents a single specialist (or managed) skill discovered on disk.
 type DiscoveredSkill struct {
-	Name        string   `json:"name"`
-	DirName     string   `json:"dir_name"`
-	Category    *string  `json:"category"`
-	Description string   `json:"description"`
-	Path        string   `json:"path"`
-	Harnesses   []string `json:"harnesses"`
-	Managed     bool     `json:"managed"`
+	Name                 string   `json:"name"`
+	DirName              string   `json:"dir_name"`
+	Category             *string  `json:"category"`
+	Description          string   `json:"description"`
+	Path                 string   `json:"path"`
+	Harnesses            []string `json:"harnesses"`
+	Managed              bool     `json:"managed"`
+	RecommendedModelTier string   `json:"recommended_model_tier,omitempty"`
+	RecommendedEffort    string   `json:"recommended_effort,omitempty"`
 }
 
 // RedactedCopy returns a deep copy of DiscoveredSkill with guaranteed non-nil
 // Harnesses slice and defense-in-depth secret redaction.
 func (s DiscoveredSkill) RedactedCopy() DiscoveredSkill {
 	return DiscoveredSkill{
-		Name:        prescreens.RedactSecretsInText(s.Name),
-		DirName:     prescreens.RedactSecretsInText(s.DirName),
-		Category:    prescreens.RedactStringPtr(s.Category),
-		Description: prescreens.RedactSecretsInText(s.Description),
-		Path:        prescreens.RedactSecretsInText(s.Path),
-		Harnesses:   prescreens.RedactStringSlice(s.Harnesses),
-		Managed:     s.Managed,
+		Name:                 prescreens.RedactSecretsInText(s.Name),
+		DirName:              prescreens.RedactSecretsInText(s.DirName),
+		Category:             prescreens.RedactStringPtr(s.Category),
+		Description:          prescreens.RedactSecretsInText(s.Description),
+		Path:                 prescreens.RedactSecretsInText(s.Path),
+		Harnesses:            prescreens.RedactStringSlice(s.Harnesses),
+		Managed:              s.Managed,
+		RecommendedModelTier: prescreens.RedactSecretsInText(s.RecommendedModelTier),
+		RecommendedEffort:    prescreens.RedactSecretsInText(s.RecommendedEffort),
 	}
 }
 
@@ -226,30 +230,34 @@ func (inv *SkillsInventory) ensureIndex() []indexedSkill {
 // TailoredSkillBinding describes a validated, fresh repo-stored or cached
 // tailored specialist bound to an inferred domain.
 type TailoredSkillBinding struct {
-	Name              string `json:"name"`
-	Domain            string `json:"domain"`
-	Path              string `json:"path"`
-	Storage           string `json:"storage"`
-	Freshness         string `json:"freshness"`
-	StewardKitVersion string `json:"stewardkit_version,omitempty"`
-	StackManifestHash string `json:"stack_manifest_hash,omitempty"`
-	RulesHash         string `json:"rules_hash,omitempty"`
-	GeneratedAt       string `json:"generated_at,omitempty"`
+	Name                 string `json:"name"`
+	Domain               string `json:"domain"`
+	Path                 string `json:"path"`
+	Storage              string `json:"storage"`
+	Freshness            string `json:"freshness"`
+	RecommendedModelTier string `json:"recommended_model_tier,omitempty"`
+	RecommendedEffort    string `json:"recommended_effort,omitempty"`
+	StewardKitVersion    string `json:"stewardkit_version,omitempty"`
+	StackManifestHash    string `json:"stack_manifest_hash,omitempty"`
+	RulesHash            string `json:"rules_hash,omitempty"`
+	GeneratedAt          string `json:"generated_at,omitempty"`
 }
 
 // RedactedCopy returns a copy of TailoredSkillBinding with defense-in-depth
 // secret redaction applied.
 func (b TailoredSkillBinding) RedactedCopy() TailoredSkillBinding {
 	return TailoredSkillBinding{
-		Name:              prescreens.RedactSecretsInText(b.Name),
-		Domain:            prescreens.RedactSecretsInText(b.Domain),
-		Path:              prescreens.RedactSecretsInText(b.Path),
-		Storage:           prescreens.RedactSecretsInText(b.Storage),
-		Freshness:         prescreens.RedactSecretsInText(b.Freshness),
-		StewardKitVersion: prescreens.RedactSecretsInText(b.StewardKitVersion),
-		StackManifestHash: prescreens.RedactSecretsInText(b.StackManifestHash),
-		RulesHash:         prescreens.RedactSecretsInText(b.RulesHash),
-		GeneratedAt:       prescreens.RedactSecretsInText(b.GeneratedAt),
+		Name:                 prescreens.RedactSecretsInText(b.Name),
+		Domain:               prescreens.RedactSecretsInText(b.Domain),
+		Path:                 prescreens.RedactSecretsInText(b.Path),
+		Storage:              prescreens.RedactSecretsInText(b.Storage),
+		Freshness:            prescreens.RedactSecretsInText(b.Freshness),
+		RecommendedModelTier: prescreens.RedactSecretsInText(b.RecommendedModelTier),
+		RecommendedEffort:    prescreens.RedactSecretsInText(b.RecommendedEffort),
+		StewardKitVersion:    prescreens.RedactSecretsInText(b.StewardKitVersion),
+		StackManifestHash:    prescreens.RedactSecretsInText(b.StackManifestHash),
+		RulesHash:            prescreens.RedactSecretsInText(b.RulesHash),
+		GeneratedAt:          prescreens.RedactSecretsInText(b.GeneratedAt),
 	}
 }
 
@@ -299,14 +307,20 @@ func (d TailorRequiredDomain) MarshalJSON() ([]byte, error) {
 
 // DomainSkillMatch represents matched specialist skills for a single inferred domain.
 type DomainSkillMatch struct {
-	Domain        string
-	Query         string
-	Files         []string
-	Matched       bool
-	Matches       []SkillMatch
-	Source        string // "repo" | "installed" | "cache" | "tailor_required" | "unmatched"
-	TailoredSkill *TailoredSkillBinding
-	TailorReason  string
+	Domain               string
+	Query                string
+	Files                []string
+	Matched              bool
+	Matches              []SkillMatch
+	Source               string // "repo" | "installed" | "cache" | "blueprint" | "tailor_required" | "unmatched"
+	TailoredSkill        *TailoredSkillBinding
+	TailorReason         string
+	Role                 string // "lead" | "delegate"
+	WriteAuthority       string // "scratchpad-propose" | "docs-only" | "repo"
+	RecommendedModelTier string
+	RecommendedEffort    string
+	RecommendationSource string // "skill" | "blueprint"
+	TierMapModels        map[string][]string
 }
 
 // DiffSkillRouting is the aggregated diff-scoped specialist routing result.
@@ -322,35 +336,42 @@ type DiffSkillRouting struct {
 	Storage                      string
 	MinMatchScore                float64
 	TailorRequiredDomains        []TailorRequiredDomain
+	CoordinatorRecommendation    *CoordinatorRecommendation
+	CoordinatorModelRouting      string `json:"coordinator_model_routing,omitempty"`
+	TierMap                      map[string]config.HarnessTierMap
 }
 
 // SkillMatchJSON is the exact JSON schema for each match entry in `skills match --json`
 // and `skills match --from-diff --json`.
 type SkillMatchJSON struct {
-	Rank          int      `json:"rank"`
-	Score         float64  `json:"score"`
-	MatchedTokens []string `json:"matched_tokens"`
-	Name          string   `json:"name"`
-	DirName       string   `json:"dir_name"`
-	Category      *string  `json:"category"`
-	Description   string   `json:"description"`
-	Path          string   `json:"path"`
-	Harnesses     []string `json:"harnesses"`
+	Rank                 int      `json:"rank"`
+	Score                float64  `json:"score"`
+	MatchedTokens        []string `json:"matched_tokens"`
+	Name                 string   `json:"name"`
+	DirName              string   `json:"dir_name"`
+	Category             *string  `json:"category"`
+	Description          string   `json:"description"`
+	Path                 string   `json:"path"`
+	Harnesses            []string `json:"harnesses"`
+	RecommendedModelTier string   `json:"recommended_model_tier,omitempty"`
+	RecommendedEffort    string   `json:"recommended_effort,omitempty"`
 }
 
 // RedactedCopy returns a deep copy of SkillMatchJSON with guaranteed non-nil
 // slices and defense-in-depth secret redaction.
 func (m SkillMatchJSON) RedactedCopy() SkillMatchJSON {
 	return SkillMatchJSON{
-		Rank:          m.Rank,
-		Score:         m.Score,
-		MatchedTokens: prescreens.RedactStringSlice(m.MatchedTokens),
-		Name:          prescreens.RedactSecretsInText(m.Name),
-		DirName:       prescreens.RedactSecretsInText(m.DirName),
-		Category:      prescreens.RedactStringPtr(m.Category),
-		Description:   prescreens.RedactSecretsInText(m.Description),
-		Path:          prescreens.RedactSecretsInText(m.Path),
-		Harnesses:     prescreens.RedactStringSlice(m.Harnesses),
+		Rank:                 m.Rank,
+		Score:                m.Score,
+		MatchedTokens:        prescreens.RedactStringSlice(m.MatchedTokens),
+		Name:                 prescreens.RedactSecretsInText(m.Name),
+		DirName:              prescreens.RedactSecretsInText(m.DirName),
+		Category:             prescreens.RedactStringPtr(m.Category),
+		Description:          prescreens.RedactSecretsInText(m.Description),
+		Path:                 prescreens.RedactSecretsInText(m.Path),
+		Harnesses:            prescreens.RedactStringSlice(m.Harnesses),
+		RecommendedModelTier: prescreens.RedactSecretsInText(m.RecommendedModelTier),
+		RecommendedEffort:    prescreens.RedactSecretsInText(m.RecommendedEffort),
 	}
 }
 
@@ -363,14 +384,20 @@ func (m SkillMatchJSON) MarshalJSON() ([]byte, error) {
 
 // DomainSkillMatchJSON is the exact JSON schema for each domain entry in diff routing.
 type DomainSkillMatchJSON struct {
-	Domain        string                `json:"domain"`
-	Query         string                `json:"query"`
-	Files         []string              `json:"files"`
-	Matched       bool                  `json:"matched"`
-	Matches       []SkillMatchJSON      `json:"matches"`
-	Source        string                `json:"source,omitempty"`
-	TailoredSkill *TailoredSkillBinding `json:"tailored_skill,omitempty"`
-	TailorReason  string                `json:"tailor_reason,omitempty"`
+	Domain               string                `json:"domain"`
+	Query                string                `json:"query"`
+	Files                []string              `json:"files"`
+	Matched              bool                  `json:"matched"`
+	Matches              []SkillMatchJSON      `json:"matches"`
+	Source               string                `json:"source,omitempty"`
+	TailoredSkill        *TailoredSkillBinding `json:"tailored_skill,omitempty"`
+	TailorReason         string                `json:"tailor_reason,omitempty"`
+	Role                 string                `json:"role,omitempty"`
+	WriteAuthority       string                `json:"write_authority,omitempty"`
+	RecommendedModelTier string                `json:"recommended_model_tier,omitempty"`
+	RecommendedEffort    string                `json:"recommended_effort,omitempty"`
+	RecommendationSource string                `json:"recommendation_source,omitempty"`
+	TierMapModels        map[string][]string   `json:"tier_map_models,omitempty"`
 }
 
 // RedactedCopy returns a deep copy of DomainSkillMatchJSON with guaranteed
@@ -386,14 +413,20 @@ func (d DomainSkillMatchJSON) RedactedCopy() DomainSkillMatchJSON {
 		tailored = &cp
 	}
 	return DomainSkillMatchJSON{
-		Domain:        prescreens.RedactSecretsInText(d.Domain),
-		Query:         prescreens.RedactSecretsInText(d.Query),
-		Files:         prescreens.RedactStringSlice(d.Files),
-		Matched:       d.Matched,
-		Matches:       matches,
-		Source:        prescreens.RedactSecretsInText(d.Source),
-		TailoredSkill: tailored,
-		TailorReason:  prescreens.RedactSecretsInText(d.TailorReason),
+		Domain:               prescreens.RedactSecretsInText(d.Domain),
+		Query:                prescreens.RedactSecretsInText(d.Query),
+		Files:                prescreens.RedactStringSlice(d.Files),
+		Matched:              d.Matched,
+		Matches:              matches,
+		Source:               prescreens.RedactSecretsInText(d.Source),
+		TailoredSkill:        tailored,
+		TailorReason:         prescreens.RedactSecretsInText(d.TailorReason),
+		Role:                 prescreens.RedactSecretsInText(d.Role),
+		WriteAuthority:       prescreens.RedactSecretsInText(d.WriteAuthority),
+		RecommendedModelTier: prescreens.RedactSecretsInText(d.RecommendedModelTier),
+		RecommendedEffort:    prescreens.RedactSecretsInText(d.RecommendedEffort),
+		RecommendationSource: prescreens.RedactSecretsInText(d.RecommendationSource),
+		TierMapModels:        redactTierMapModels(d.TierMapModels),
 	}
 }
 
@@ -407,16 +440,19 @@ func (d DomainSkillMatchJSON) MarshalJSON() ([]byte, error) {
 
 // DiffSkillRoutingJSON is the exact JSON schema emitted by `_serialize_skill_routing`.
 type DiffSkillRoutingJSON struct {
-	Domains                      []DomainSkillMatchJSON `json:"domains"`
-	UnmatchedDomains             []string               `json:"unmatched_domains"`
-	RequireSpecialistSkills      bool                   `json:"require_specialist_skills"`
-	RecommendedSpecialistCatalog string                 `json:"recommended_specialist_catalog"`
-	PauseRequired                bool                   `json:"pause_required"`
-	OrchestrationMode            string                 `json:"orchestration_mode"`
-	TailorMissing                string                 `json:"tailor_missing"`
-	Storage                      string                 `json:"storage"`
-	MinMatchScore                float64                `json:"min_match_score"`
-	TailorRequiredDomains        []TailorRequiredDomain `json:"tailor_required_domains"`
+	Domains                      []DomainSkillMatchJSON           `json:"domains"`
+	UnmatchedDomains             []string                         `json:"unmatched_domains"`
+	RequireSpecialistSkills      bool                             `json:"require_specialist_skills"`
+	RecommendedSpecialistCatalog string                           `json:"recommended_specialist_catalog"`
+	PauseRequired                bool                             `json:"pause_required"`
+	OrchestrationMode            string                           `json:"orchestration_mode"`
+	TailorMissing                string                           `json:"tailor_missing"`
+	Storage                      string                           `json:"storage"`
+	MinMatchScore                float64                          `json:"min_match_score"`
+	TailorRequiredDomains        []TailorRequiredDomain           `json:"tailor_required_domains"`
+	CoordinatorRecommendation    *CoordinatorRecommendation       `json:"coordinator_recommendation,omitempty"`
+	CoordinatorModelRouting      string                           `json:"coordinator_model_routing,omitempty"`
+	TierMap                      map[string]config.HarnessTierMap `json:"tier_map,omitempty"`
 }
 
 // RedactedCopy returns a deep copy of DiffSkillRoutingJSON with guaranteed
@@ -430,6 +466,11 @@ func (r DiffSkillRoutingJSON) RedactedCopy() DiffSkillRoutingJSON {
 	for i, tr := range r.TailorRequiredDomains {
 		tailorReq[i] = tr.RedactedCopy()
 	}
+	var coord *CoordinatorRecommendation
+	if r.CoordinatorRecommendation != nil {
+		cp := r.CoordinatorRecommendation.RedactedCopy()
+		coord = &cp
+	}
 	return DiffSkillRoutingJSON{
 		Domains:                      domains,
 		UnmatchedDomains:             prescreens.RedactStringSlice(r.UnmatchedDomains),
@@ -441,6 +482,9 @@ func (r DiffSkillRoutingJSON) RedactedCopy() DiffSkillRoutingJSON {
 		Storage:                      prescreens.RedactSecretsInText(r.Storage),
 		MinMatchScore:                r.MinMatchScore,
 		TailorRequiredDomains:        tailorReq,
+		CoordinatorRecommendation:    coord,
+		CoordinatorModelRouting:      prescreens.RedactSecretsInText(r.CoordinatorModelRouting),
+		TierMap:                      config.RedactedTierMap(r.TierMap),
 	}
 }
 
@@ -524,23 +568,26 @@ func (p MatchJSONPayload) MarshalJSON() ([]byte, error) {
 
 // DiffMatchJSONPayload is the exact JSON payload for `stewardkit skills match --from-diff --json`.
 type DiffMatchJSONPayload struct {
-	OK                           bool                   `json:"ok"`
-	Mode                         string                 `json:"mode"`
-	BaseRef                      *string                `json:"base_ref"`
-	Limit                        int                    `json:"limit"`
-	Files                        []string               `json:"files"`
-	HarnessesScanned             []string               `json:"harnesses_scanned"`
-	Warnings                     []string               `json:"warnings"`
-	Domains                      []DomainSkillMatchJSON `json:"domains"`
-	UnmatchedDomains             []string               `json:"unmatched_domains"`
-	RequireSpecialistSkills      bool                   `json:"require_specialist_skills"`
-	RecommendedSpecialistCatalog string                 `json:"recommended_specialist_catalog"`
-	PauseRequired                bool                   `json:"pause_required"`
-	OrchestrationMode            string                 `json:"orchestration_mode"`
-	TailorMissing                string                 `json:"tailor_missing"`
-	Storage                      string                 `json:"storage"`
-	MinMatchScore                float64                `json:"min_match_score"`
-	TailorRequiredDomains        []TailorRequiredDomain `json:"tailor_required_domains"`
+	OK                           bool                             `json:"ok"`
+	Mode                         string                           `json:"mode"`
+	BaseRef                      *string                          `json:"base_ref"`
+	Limit                        int                              `json:"limit"`
+	Files                        []string                         `json:"files"`
+	HarnessesScanned             []string                         `json:"harnesses_scanned"`
+	Warnings                     []string                         `json:"warnings"`
+	Domains                      []DomainSkillMatchJSON           `json:"domains"`
+	UnmatchedDomains             []string                         `json:"unmatched_domains"`
+	RequireSpecialistSkills      bool                             `json:"require_specialist_skills"`
+	RecommendedSpecialistCatalog string                           `json:"recommended_specialist_catalog"`
+	PauseRequired                bool                             `json:"pause_required"`
+	OrchestrationMode            string                           `json:"orchestration_mode"`
+	TailorMissing                string                           `json:"tailor_missing"`
+	Storage                      string                           `json:"storage"`
+	MinMatchScore                float64                          `json:"min_match_score"`
+	TailorRequiredDomains        []TailorRequiredDomain           `json:"tailor_required_domains"`
+	CoordinatorRecommendation    *CoordinatorRecommendation       `json:"coordinator_recommendation,omitempty"`
+	CoordinatorModelRouting      string                           `json:"coordinator_model_routing,omitempty"`
+	TierMap                      map[string]config.HarnessTierMap `json:"tier_map,omitempty"`
 }
 
 // MarshalJSON serializes DiffMatchJSONPayload with SetEscapeHTML(false),
@@ -555,6 +602,11 @@ func (p DiffMatchJSONPayload) MarshalJSON() ([]byte, error) {
 	tailorReq := make([]TailorRequiredDomain, len(p.TailorRequiredDomains))
 	for i, tr := range p.TailorRequiredDomains {
 		tailorReq[i] = tr.RedactedCopy()
+	}
+	var coord *CoordinatorRecommendation
+	if p.CoordinatorRecommendation != nil {
+		cp := p.CoordinatorRecommendation.RedactedCopy()
+		coord = &cp
 	}
 	return prescreens.MarshalJSONNoEscape(diffMatchJSONPayloadAlias{
 		OK:                           p.OK,
@@ -574,6 +626,9 @@ func (p DiffMatchJSONPayload) MarshalJSON() ([]byte, error) {
 		Storage:                      prescreens.RedactSecretsInText(p.Storage),
 		MinMatchScore:                p.MinMatchScore,
 		TailorRequiredDomains:        tailorReq,
+		CoordinatorRecommendation:    coord,
+		CoordinatorModelRouting:      prescreens.RedactSecretsInText(p.CoordinatorModelRouting),
+		TierMap:                      config.RedactedTierMap(p.TierMap),
 	})
 }
 
@@ -606,15 +661,17 @@ func serializeMatches(matches []SkillMatch) []SkillMatchJSON {
 	out := make([]SkillMatchJSON, 0, len(matches))
 	for i, m := range matches {
 		out = append(out, SkillMatchJSON{
-			Rank:          i + 1,
-			Score:         m.Score,
-			MatchedTokens: nonNilStrings(m.MatchedTokens),
-			Name:          redactRoutingText(m.Skill.Name),
-			DirName:       redactRoutingText(m.Skill.DirName),
-			Category:      cloneStringPtr(m.Skill.Category),
-			Description:   redactRoutingText(m.Skill.Description),
-			Path:          redactRoutingText(m.Skill.Path),
-			Harnesses:     nonNilStrings(m.Skill.Harnesses),
+			Rank:                 i + 1,
+			Score:                m.Score,
+			MatchedTokens:        nonNilStrings(m.MatchedTokens),
+			Name:                 redactRoutingText(m.Skill.Name),
+			DirName:              redactRoutingText(m.Skill.DirName),
+			Category:             cloneStringPtr(m.Skill.Category),
+			Description:          redactRoutingText(m.Skill.Description),
+			Path:                 redactRoutingText(m.Skill.Path),
+			Harnesses:            nonNilStrings(m.Skill.Harnesses),
+			RecommendedModelTier: redactRoutingText(m.Skill.RecommendedModelTier),
+			RecommendedEffort:    redactRoutingText(m.Skill.RecommendedEffort),
 		})
 	}
 	return out
@@ -633,13 +690,15 @@ func (inv *SkillsInventory) ToListJSONPayload() ListJSONPayload {
 	skillsOut := make([]DiscoveredSkill, 0, len(inv.Skills))
 	for _, s := range inv.Skills {
 		skillsOut = append(skillsOut, DiscoveredSkill{
-			Name:        redactRoutingText(s.Name),
-			DirName:     redactRoutingText(s.DirName),
-			Category:    cloneStringPtr(s.Category),
-			Description: redactRoutingText(s.Description),
-			Path:        redactRoutingText(s.Path),
-			Harnesses:   nonNilStrings(s.Harnesses),
-			Managed:     s.Managed,
+			Name:                 redactRoutingText(s.Name),
+			DirName:              redactRoutingText(s.DirName),
+			Category:             cloneStringPtr(s.Category),
+			Description:          redactRoutingText(s.Description),
+			Path:                 redactRoutingText(s.Path),
+			Harnesses:            nonNilStrings(s.Harnesses),
+			Managed:              s.Managed,
+			RecommendedModelTier: redactRoutingText(s.RecommendedModelTier),
+			RecommendedEffort:    redactRoutingText(s.RecommendedEffort),
 		})
 	}
 	mode := inv.OrchestrationMode
@@ -719,16 +778,7 @@ func cloneTailorRequiredDomains(items []TailorRequiredDomain) []TailorRequiredDo
 func (r DiffSkillRouting) ToRoutingJSON() DiffSkillRoutingJSON {
 	domainsOut := make([]DomainSkillMatchJSON, 0, len(r.Domains))
 	for _, d := range r.Domains {
-		domainsOut = append(domainsOut, DomainSkillMatchJSON{
-			Domain:        d.Domain,
-			Query:         d.Query,
-			Files:         redactRoutingStrings(d.Files),
-			Matched:       d.Matched,
-			Matches:       serializeMatches(d.Matches),
-			Source:        d.Source,
-			TailoredSkill: cloneTailoredBinding(d.TailoredSkill),
-			TailorReason:  d.TailorReason,
-		})
+		domainsOut = append(domainsOut, domainSkillMatchToJSON(d))
 	}
 	mode := r.OrchestrationMode
 	if mode == "" {
@@ -742,6 +792,11 @@ func (r DiffSkillRouting) ToRoutingJSON() DiffSkillRoutingJSON {
 	if storage == "" {
 		storage = config.DefaultSpecialistsStorage
 	}
+	var coord *CoordinatorRecommendation
+	if r.CoordinatorRecommendation != nil {
+		cp := r.CoordinatorRecommendation.RedactedCopy()
+		coord = &cp
+	}
 	return DiffSkillRoutingJSON{
 		Domains:                      domainsOut,
 		UnmatchedDomains:             nonNilStrings(r.UnmatchedDomains),
@@ -753,6 +808,28 @@ func (r DiffSkillRouting) ToRoutingJSON() DiffSkillRoutingJSON {
 		Storage:                      storage,
 		MinMatchScore:                r.MinMatchScore,
 		TailorRequiredDomains:        cloneTailorRequiredDomains(r.TailorRequiredDomains),
+		CoordinatorRecommendation:    coord,
+		CoordinatorModelRouting:      redactRoutingText(r.CoordinatorModelRouting),
+		TierMap:                      config.RedactedTierMap(r.TierMap),
+	}
+}
+
+func domainSkillMatchToJSON(d DomainSkillMatch) DomainSkillMatchJSON {
+	return DomainSkillMatchJSON{
+		Domain:               d.Domain,
+		Query:                d.Query,
+		Files:                redactRoutingStrings(d.Files),
+		Matched:              d.Matched,
+		Matches:              serializeMatches(d.Matches),
+		Source:               d.Source,
+		TailoredSkill:        cloneTailoredBinding(d.TailoredSkill),
+		TailorReason:         d.TailorReason,
+		Role:                 d.Role,
+		WriteAuthority:       d.WriteAuthority,
+		RecommendedModelTier: d.RecommendedModelTier,
+		RecommendedEffort:    d.RecommendedEffort,
+		RecommendationSource: d.RecommendationSource,
+		TierMapModels:        redactTierMapModels(d.TierMapModels),
 	}
 }
 
@@ -790,6 +867,9 @@ func ToDiffMatchJSONPayload(
 		Storage:                      rj.Storage,
 		MinMatchScore:                rj.MinMatchScore,
 		TailorRequiredDomains:        rj.TailorRequiredDomains,
+		CoordinatorRecommendation:    rj.CoordinatorRecommendation,
+		CoordinatorModelRouting:      rj.CoordinatorModelRouting,
+		TierMap:                      rj.TierMap,
 	}
 }
 
@@ -1042,13 +1122,15 @@ type DiscoverOptions struct {
 }
 
 type skillAccumulator struct {
-	name        string
-	description string
-	dirName     string
-	category    *string
-	path        string
-	harnesses   map[string]bool
-	managed     bool
+	name                 string
+	description          string
+	dirName              string
+	category             *string
+	path                 string
+	harnesses            map[string]bool
+	managed              bool
+	recommendedModelTier string
+	recommendedEffort    string
 }
 
 // DiscoverSkills discovers installed specialist skills across configured coding harnesses.
@@ -1245,7 +1327,7 @@ func discoverSkillsWithConfig(
 		}
 
 		fm := ParseFrontmatter(text)
-		var name, description string
+		var name, description, recTier, recEffort string
 		if fm == nil {
 			warn(fmt.Sprintf(
 				"%s: missing or malformed YAML frontmatter; falling back to directory name %s",
@@ -1262,6 +1344,22 @@ func discoverSkillsWithConfig(
 				name = dirName
 			}
 			description = strings.TrimSpace(fm["description"])
+			floorDomain := strings.TrimSpace(fm["domain"])
+			if floorDomain == "" {
+				cand := strings.TrimPrefix(strings.ToLower(name), "stewardkit-tailored-")
+				if IsCanonicalDomain(cand) {
+					floorDomain = cand
+				} else if dirCand := strings.ToLower(strings.TrimSpace(dirName)); IsCanonicalDomain(dirCand) {
+					floorDomain = dirCand
+				}
+			}
+			minTier, minEffort := DomainMinFloor(floorDomain)
+			if rawTier := fm["recommended_model_tier"]; config.IsValidModelTier(rawTier) && config.ModelTierMeetsFloor(rawTier, minTier) {
+				recTier = rawTier
+			}
+			if rawEffort := fm["recommended_effort"]; config.IsValidEffortLevel(rawEffort) && config.EffortMeetsFloor(rawEffort, minEffort) {
+				recEffort = rawEffort
+			}
 		}
 
 		isManaged := managedSet[dirName] || managedSet[name]
@@ -1270,13 +1368,15 @@ func discoverSkillsWithConfig(
 		}
 
 		byCanonical[key] = &skillAccumulator{
-			name:        name,
-			description: description,
-			dirName:     dirName,
-			category:    cloneStringPtr(category),
-			path:        canonical,
-			harnesses:   map[string]bool{harnessID: true},
-			managed:     isManaged,
+			name:                 name,
+			description:          description,
+			dirName:              dirName,
+			category:             cloneStringPtr(category),
+			path:                 canonical,
+			harnesses:            map[string]bool{harnessID: true},
+			managed:              isManaged,
+			recommendedModelTier: recTier,
+			recommendedEffort:    recEffort,
 		}
 	}
 
@@ -1385,13 +1485,15 @@ func discoverSkillsWithConfig(
 			}
 		}
 		discovered = append(discovered, DiscoveredSkill{
-			Name:        acc.name,
-			DirName:     acc.dirName,
-			Category:    acc.category,
-			Description: acc.description,
-			Path:        acc.path,
-			Harnesses:   hList,
-			Managed:     acc.managed,
+			Name:                 acc.name,
+			DirName:              acc.dirName,
+			Category:             acc.category,
+			Description:          acc.description,
+			Path:                 acc.path,
+			Harnesses:            hList,
+			Managed:              acc.managed,
+			RecommendedModelTier: acc.recommendedModelTier,
+			RecommendedEffort:    acc.recommendedEffort,
 		})
 	}
 

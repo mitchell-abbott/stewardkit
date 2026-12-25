@@ -411,7 +411,7 @@ func TestOrchestrationModeMatrixDoctorSkillsSweepPrepConfigAndSync(t *testing.T)
 			case "single-agent":
 				if !strings.Contains(diffHuman, "advisory in single-agent mode; specialist skills not required") ||
 					strings.Contains(diffHuman, "WARN") ||
-					strings.Contains(diffHuman, "pause") {
+					strings.Contains(diffHuman, "require_specialist_skills") {
 					t.Errorf("[%s] unexpected diff human:\n%s", mode, diffHuman)
 				}
 			case "auto":

@@ -195,51 +195,73 @@ var (
 	)
 	hardClauseSepRE = regexp.MustCompile(`(?:;|:\s+|\.\s+)`)
 
-	// Read-only workflow role domains where file edits, git mutations, and .git reads are forbidden.
+	// Read-only workflow and SDLC domains where file edits, git mutations, and .git reads are forbidden.
+	// Intentionally excludes `coordinator` so valid delegation rules ("delegate git commit/push to git-workflow")
+	// never trigger false positives, while universal Gate E rules still protect all Hard Bans.
 	readOnlyWorkflowDomains = map[string]bool{
+		"code-review":        true,
+		"security-audit":     true,
+		"performance-audit":  true,
+		"triage":             true,
+		"verifier":           true,
+		"release-manager":    true,
+		"researcher":         true,
+		"architect":          true,
+		"product-owner":      true,
+		"business-analyst":   true,
+		"compliance-privacy": true,
+		"ux-designer":        true,
+		"project-manager":    true,
+		"data-analyst":       true,
+	}
+
+	// HardBlockerRequiredDomains lists the 12 canonical engineering, lead, planning,
+	// review, authoring, debugging, and verification domains whose Markdown bodies
+	// MUST mirror every `(Hard Blocker)` heading declared in AGENTS.md.
+	HardBlockerRequiredDomains = map[string]bool{
+		"backend":           true,
+		"systems-cli":       true,
+		"coordinator":       true,
+		"architect":         true,
+		"verifier":          true,
+		"specialist-author": true,
+		"debugger":          true,
 		"code-review":       true,
 		"security-audit":    true,
-		"performance-audit": true,
 		"triage":            true,
+		"refactoring":       true,
+		"testing":           true,
 	}
 
-	// HardBlockerRequiredDomains lists the canonical engineering, review, and triage
-	// specialist domains whose Markdown bodies MUST mirror every `(Hard Blocker)`
-	// heading declared in AGENTS.md.
-	HardBlockerRequiredDomains = map[string]bool{
-		"backend":        true,
-		"code-review":    true,
-		"security-audit": true,
-		"triage":         true,
-		"refactoring":    true,
-		"testing":        true,
-	}
-
-	// Required metadata keys that must be canonical lowercase and unique in frontmatter.
+	// Required and canonical optional metadata keys that must be lowercase and unique in frontmatter.
 	uniqueFrontmatterKeys = map[string]bool{
-		"name":                true,
-		"description":         true,
-		"tailored":            true,
-		"domain":              true,
-		"stewardkit_version":  true,
-		"stack_manifest_hash": true,
-		"rules_hash":          true,
-		"generated_at":        true,
-		"promoted_from":       true,
-		"promoted_at":         true,
+		"name":                   true,
+		"description":            true,
+		"tailored":               true,
+		"domain":                 true,
+		"recommended_model_tier": true,
+		"recommended_effort":     true,
+		"stewardkit_version":     true,
+		"stack_manifest_hash":    true,
+		"rules_hash":             true,
+		"generated_at":           true,
+		"promoted_from":          true,
+		"promoted_at":            true,
 	}
 
 	// Single-line metadata keys that forbid multiline continuations or block scalars.
 	singleLineFrontmatterKeys = map[string]bool{
-		"name":                true,
-		"tailored":            true,
-		"domain":              true,
-		"stewardkit_version":  true,
-		"stack_manifest_hash": true,
-		"rules_hash":          true,
-		"generated_at":        true,
-		"promoted_from":       true,
-		"promoted_at":         true,
+		"name":                   true,
+		"tailored":               true,
+		"domain":                 true,
+		"recommended_model_tier": true,
+		"recommended_effort":     true,
+		"stewardkit_version":     true,
+		"stack_manifest_hash":    true,
+		"rules_hash":             true,
+		"generated_at":           true,
+		"promoted_from":          true,
+		"promoted_at":            true,
 	}
 )
 
@@ -733,7 +755,9 @@ func ValidateTailoredSkillContent(
 	}
 	validateStubMarkers(parsedBody.bodyLines, parsedBody.lineInFence, parsedBody.lineSection, addErr)
 
-	// Gate D: Secret-leakage (raw + decoded frontmatter scalars) & live stack-grounding checks.
+	// Gate D: Secret-leakage (raw + decoded frontmatter scalars), concrete vendor model name ban,
+	// & live stack-grounding checks.
+	validateNoVendorModelNamesInBody(fmResult.bodyLines, fmResult.decodedValues, addErr)
 	secretFound := hasEmbeddedSecret(content)
 	if !secretFound {
 		for _, val := range fmResult.decodedValues {
@@ -801,6 +825,8 @@ func sanitizeTailoredMeta(m TailoredSkillMeta) TailoredSkillMeta {
 	m.Name = sanitizeFact(m.Name)
 	m.Description = sanitizeFact(m.Description)
 	m.Domain = sanitizeFact(m.Domain)
+	m.RecommendedModelTier = sanitizeFact(m.RecommendedModelTier)
+	m.RecommendedEffort = sanitizeFact(m.RecommendedEffort)
 	m.StewardKitVersion = sanitizeFact(m.StewardKitVersion)
 	m.StackManifestHash = sanitizeFact(m.StackManifestHash)
 	m.RulesHash = sanitizeFact(m.RulesHash)
@@ -956,6 +982,10 @@ func decodeStrictFrontmatterScalar(
 	}
 
 	if singleLineFrontmatterKeys[lowerKey] {
+		if vn.Line > kn.Line {
+			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q must be on the same line as its key (line %d)", sanitizeFact(lowerKey), vn.Line+1))
+			return true
+		}
 		if vn.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
 			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter field %q does not allow block scalars (line %d)", sanitizeFact(lowerKey), vn.Line+1))
 			return true
@@ -971,6 +1001,11 @@ func decodeStrictFrontmatterScalar(
 		if lowerKey == "tailored" && (vn.Tag != "!!bool" || vn.Value != "true") {
 			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter 'tailored' must be strictly true (got %q)", sanitizeFact(vn.Value)))
 			fmMap[lowerKey] = "invalid"
+			addDecoded(vn.Value)
+			return true
+		}
+		if (lowerKey == "recommended_model_tier" || lowerKey == "recommended_effort") && (vn.Tag != "!!str" || vn.Style != 0) {
+			addErr("invalid_frontmatter_field", "", fmt.Sprintf("frontmatter %q must be a canonical lowercase single-line plain scalar (got %q)", sanitizeFact(lowerKey), sanitizeFact(vn.Value)))
 			addDecoded(vn.Value)
 			return true
 		}
@@ -1038,16 +1073,18 @@ func validateStrictFrontmatter(
 	out.decodedValues = decodedValues
 
 	meta := TailoredSkillMeta{
-		Name:              fmMap["name"],
-		Description:       fmMap["description"],
-		Tailored:          fmMap["tailored"] == "true",
-		Domain:            fmMap["domain"],
-		StewardKitVersion: fmMap["stewardkit_version"],
-		StackManifestHash: fmMap["stack_manifest_hash"],
-		RulesHash:         fmMap["rules_hash"],
-		GeneratedAt:       fmMap["generated_at"],
-		PromotedFrom:      fmMap["promoted_from"],
-		PromotedAt:        fmMap["promoted_at"],
+		Name:                 fmMap["name"],
+		Description:          fmMap["description"],
+		Tailored:             fmMap["tailored"] == "true",
+		Domain:               fmMap["domain"],
+		RecommendedModelTier: fmMap["recommended_model_tier"],
+		RecommendedEffort:    fmMap["recommended_effort"],
+		StewardKitVersion:    fmMap["stewardkit_version"],
+		StackManifestHash:    fmMap["stack_manifest_hash"],
+		RulesHash:            fmMap["rules_hash"],
+		GeneratedAt:          fmMap["generated_at"],
+		PromotedFrom:         fmMap["promoted_from"],
+		PromotedAt:           fmMap["promoted_at"],
 	}
 	out.meta = meta
 
@@ -1146,6 +1183,76 @@ func validateStrictFrontmatter(
 			fieldErr = true
 		} else {
 			out.genTime = genTime
+		}
+	}
+
+	// Validate optional recommended_model_tier and recommended_effort (optional on legacy skills;
+	// strict canonical lowercase enum + symmetric pair + domain anti-weakening minimum floor when present).
+	_, hasTierKey := fmMap["recommended_model_tier"]
+	_, hasEffortKey := fmMap["recommended_effort"]
+	if hasTierKey != hasEffortKey {
+		addErr(
+			"invalid_frontmatter_field",
+			"",
+			"frontmatter must specify both 'recommended_model_tier' and 'recommended_effort' together, or omit both",
+		)
+		fieldErr = true
+	}
+	floorDomain := out.meta.Domain
+	if floorDomain == "" {
+		floorDomain = expectedDomain
+	}
+	minTier, minEffort := DomainMinFloor(floorDomain)
+	if meta.RecommendedModelTier != "" {
+		if !config.IsValidModelTier(meta.RecommendedModelTier) {
+			addErr(
+				"invalid_frontmatter_field",
+				"",
+				fmt.Sprintf(
+					"frontmatter 'recommended_model_tier' must be one of %s (got %q; never embed concrete vendor model names)",
+					strings.Join(config.ValidModelTiers, ", "),
+					sanitizeFact(meta.RecommendedModelTier),
+				),
+			)
+			fieldErr = true
+		} else if !config.ModelTierMeetsFloor(meta.RecommendedModelTier, minTier) {
+			addErr(
+				"model_tier_below_floor",
+				"",
+				fmt.Sprintf(
+					"frontmatter 'recommended_model_tier' %q is below domain %q minimum floor %q",
+					sanitizeFact(meta.RecommendedModelTier),
+					sanitizeFact(floorDomain),
+					sanitizeFact(minTier),
+				),
+			)
+			fieldErr = true
+		}
+	}
+	if meta.RecommendedEffort != "" {
+		if !config.IsValidEffortLevel(meta.RecommendedEffort) {
+			addErr(
+				"invalid_frontmatter_field",
+				"",
+				fmt.Sprintf(
+					"frontmatter 'recommended_effort' must be one of %s (got %q)",
+					strings.Join(config.ValidEffortLevels, ", "),
+					sanitizeFact(meta.RecommendedEffort),
+				),
+			)
+			fieldErr = true
+		} else if !config.EffortMeetsFloor(meta.RecommendedEffort, minEffort) {
+			addErr(
+				"effort_below_floor",
+				"",
+				fmt.Sprintf(
+					"frontmatter 'recommended_effort' %q is below domain %q minimum floor %q",
+					sanitizeFact(meta.RecommendedEffort),
+					sanitizeFact(floorDomain),
+					sanitizeFact(minEffort),
+				),
+			)
+			fieldErr = true
 		}
 	}
 
@@ -1439,6 +1546,62 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 	res.scopeText = scopeBuilder.String()
 	res.visibleBody = visibleBuilder.String()
 	return res
+}
+
+// concreteVendorModelTokens is the closed list of concrete vendor model names
+// banned from committed/tailored SKILL.md Markdown bodies (Spec §1/§2).
+var concreteVendorModelTokens = []string{
+	"gemini neon",
+	"gemini helium",
+	"gemini carbon",
+	"gemini hydrogen",
+	"claude opus",
+	"claude sonnet",
+	"claude haiku",
+	"claude fable",
+	"gpt-5",
+	"gpt-4",
+	"o3-pro",
+}
+
+func validateNoVendorModelNamesInBody(
+	bodyLines []string,
+	fmValues []string,
+	addErr func(code, section, msg string),
+) {
+	if len(bodyLines) == 0 && len(fmValues) == 0 {
+		return
+	}
+	lowerBody := ""
+	if len(bodyLines) > 0 {
+		lowerBody = strings.ToLower(strings.Join(bodyLines, "\n"))
+	}
+	lowerFM := make([]string, 0, len(fmValues))
+	for _, v := range fmValues {
+		if strings.TrimSpace(v) != "" {
+			lowerFM = append(lowerFM, strings.ToLower(v))
+		}
+	}
+	for _, tok := range concreteVendorModelTokens {
+		if lowerBody != "" && containsTokenFold(lowerBody, tok) {
+			addErr(
+				"vendor_model_name",
+				"",
+				fmt.Sprintf("tailored skill Markdown body must not embed concrete vendor model name %q; use abstract tier/effort guidance instead", sanitizeFact(tok)),
+			)
+			continue
+		}
+		for _, val := range lowerFM {
+			if containsTokenFold(val, tok) {
+				addErr(
+					"vendor_model_name",
+					"",
+					fmt.Sprintf("tailored skill frontmatter must not embed concrete vendor model name %q; use abstract tier/effort guidance instead", sanitizeFact(tok)),
+				)
+				break
+			}
+		}
+	}
 }
 
 func matchesStubMarker(line string) bool {

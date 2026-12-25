@@ -25,6 +25,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/nits"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepprep"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
 func cmAmpleDisk(_ string) (float64, error) {
@@ -2208,7 +2209,7 @@ func TestConfigMatrixSpecialistsPrecedenceAndBackfillContract(t *testing.T) {
 		if payload.Mode != config.ModeProject {
 			t.Errorf("[%s] Mode = %q, want project", prof, payload.Mode)
 		}
-		if payload.Config.Specialists != config.DefaultSpecialistsConfig() {
+		if !payload.Config.Specialists.Equal(config.DefaultSpecialistsConfig()) {
 			t.Errorf("[%s] Project Mode Specialists = %+v, want defaults", prof, payload.Config.Specialists)
 		}
 		if payload.Sources["specialists.tailor_missing"] != "shared" {
@@ -4491,6 +4492,146 @@ func TestConfigMatrixFindingsHygieneClearedActiveAndPrePush(t *testing.T) {
 		}
 		if ppExtPass := runPrePushFindingsCheck(t, extRepo, extHome, branch); ppExtPass.Status != checks.StatusPass {
 			t.Errorf("global external pre-push after default complete expected PASS, got %+v", ppExtPass)
+		}
+	})
+}
+
+// TestConfigMatrixHygieneAllowAgentAllowOnce verifies the 12-key local / 40-key
+// user / 63-key ConfigDict / 65-key total schema contract, profile-aware defaults
+// (light=true, standard=false, strict=false), local/user overrides, and fail-closed
+// rejection of hygiene.allow_agent_allow_once in shared .stewardkit.toml.
+func TestConfigMatrixHygieneAllowAgentAllowOnce(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmpDir := makeTempDirResolved(t)
+	home := filepath.Join(tmpDir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Verify exact local allowlist count (12) and inclusion of hygiene.allow_agent_allow_once.
+	localCount := len(config.LocalAllowedStewardkitKeys) +
+		len(config.LocalAllowedGitKeys) +
+		len(config.LocalAllowedDocsKeys) +
+		len(config.LocalAllowedHygieneKeys) +
+		len(config.LocalAllowedSpecialistsKeys)
+	if localCount != 12 {
+		t.Errorf("local allowlist key count = %d, want 12", localCount)
+	}
+	if !config.LocalAllowedHygieneKeys["allow_agent_allow_once"] {
+		t.Errorf("LocalAllowedHygieneKeys missing allow_agent_allow_once")
+	}
+
+	// 2. Verify profile-aware defaults via CLI config --json: light=true, standard=false, strict=false.
+	for _, tc := range []struct {
+		profile string
+		want    bool
+	}{
+		{"light", true},
+		{"standard", false},
+		{"strict", false},
+	} {
+		repo := filepath.Join(tmpDir, "prof_"+tc.profile)
+		payload := cmInitProfileRepoAndConfigJSON(t, ctx, repo, tc.profile, home)
+		if payload.Config.Hygiene.AllowAgentAllowOnce != tc.want {
+			t.Errorf("[%s] hygiene.allow_agent_allow_once = %v, want %v", tc.profile, payload.Config.Hygiene.AllowAgentAllowOnce, tc.want)
+		}
+	}
+
+	// 3. Local override in .stewardkit.local.toml flips strict false -> true with source="local".
+	strictRepo := filepath.Join(tmpDir, "prof_strict")
+	writeFixtureFile(t, strictRepo, config.LocalConfigFilename, "[stewardkit.hygiene]\nallow_agent_allow_once = true\n")
+	overridden := cmRunConfigJSON(t, "strict_local_override", strictRepo, home)
+	if !overridden.Config.Hygiene.AllowAgentAllowOnce || overridden.Sources["hygiene.allow_agent_allow_once"] != "local" {
+		t.Errorf("local override failed: val=%v source=%q", overridden.Config.Hygiene.AllowAgentAllowOnce, overridden.Sources["hygiene.allow_agent_allow_once"])
+	}
+
+	// 4. Shared .stewardkit.toml rejects hygiene.allow_agent_allow_once fail-closed.
+	sharedBadRepo := filepath.Join(tmpDir, "shared_bad")
+	writeFixtureFile(t, sharedBadRepo, config.ConfigFilename, "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\n\n[stewardkit.hygiene]\nallow_agent_allow_once = true\n")
+	code, out, _ := runCLI(t, nil, "config", sharedBadRepo, "--home", home, "--json")
+	if code != 1 || !strings.Contains(out, "allow_agent_allow_once") {
+		t.Errorf("shared .stewardkit.toml allow_agent_allow_once expected exit 1 ConfigError, got code=%d out=%s", code, out)
+	}
+
+	// 5. CLI sweep-stamp --siblings-checked / --sibling-scope-note across light/standard/strict.
+	t.Run("sweep_stamp_sibling_attestation_matrix", func(t *testing.T) {
+		for _, prof := range []string{"light", "standard", "strict"} {
+			t.Run(prof, func(t *testing.T) {
+				sHome := filepath.Join(tmpDir, "sib_home_"+prof)
+				if err := os.MkdirAll(sHome, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				sRepo := filepath.Join(tmpDir, "sib_repo_"+prof)
+				writeFixtureFile(t, sRepo, config.ConfigFilename, fmt.Sprintf("[stewardkit]\nprofile = %q\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n", prof))
+				writeFixtureFile(t, sRepo, "pkg/a.go", "package pkg\nfunc A() int { return 1 }\n")
+				cmInitGitRepo(t, sRepo, "main", true)
+				runGitFixture(t, sRepo, "checkout", "-b", "feat/sib-"+prof)
+				writeFixtureFile(t, sRepo, "pkg/a.go", "package pkg\nfunc A() int { return 2 }\n")
+				runGitFixture(t, sRepo, "add", "pkg/a.go")
+				runGitFixture(t, sRepo, "commit", "-m", "change a")
+				writeFixtureFile(t, sRepo, "pkg/a.go", "package pkg\nfunc A() int { return 3 }\n")
+				runGitFixture(t, sRepo, "add", "pkg/a.go")
+
+				// Negative --siblings-checked fails cleanly via CLI.
+				codeNeg, outNeg, _ := runCLI(t, nil, "sweep-stamp", sRepo, "--pre-commit", "--pass", "fix-verify", "--base", "main",
+					"--agent-id", "tri-1", "--loaded-skill", "triage", "--model-tier", "flagship", "--effort", "high",
+					"--siblings-checked", "-2", "--findings", "0", "--home", sHome, "--json")
+				if codeNeg != 1 || !strings.Contains(outNeg, "--siblings-checked must be >= 0") {
+					t.Errorf("[%s] negative --siblings-checked got code=%d out=%s", prof, codeNeg, outNeg)
+				}
+
+				// Omitted --siblings-checked stamps OK, then VerifyPreCommitFixVerify enforces profile policy.
+				codeOmit, outOmit, _ := runCLI(t, nil, "sweep-stamp", sRepo, "--pre-commit", "--pass", "fix-verify", "--base", "main",
+					"--agent-id", "tri-1", "--loaded-skill", "triage", "--model-tier", "flagship", "--effort", "high",
+					"--findings", "0", "--home", sHome, "--json")
+				if codeOmit != 0 {
+					t.Fatalf("[%s] sweep-stamp omitted failed: code=%d out=%s", prof, codeOmit, outOmit)
+				}
+				ok, detail, err := sweepreceipt.VerifyPreCommitFixVerify(ctx, sRepo, sweepreceipt.VerifyOptions{BaseRef: "main", HomeDir: sHome})
+				if err != nil {
+					t.Fatalf("[%s] VerifyPreCommitFixVerify(omitted): %v", prof, err)
+				}
+				switch prof {
+				case "strict":
+					if ok || !strings.Contains(detail, "--siblings-checked") {
+						t.Errorf("[strict] omitted = (%v, %q), want fail closed", ok, detail)
+					}
+				case "standard":
+					if !ok || !strings.Contains(detail, "advisory") {
+						t.Errorf("[standard] omitted = (%v, %q), want advisory pass", ok, detail)
+					}
+				case "light":
+					if !ok || strings.Contains(detail, "--siblings-checked") {
+						t.Errorf("[light] omitted = (%v, %q), want clean pass", ok, detail)
+					}
+				}
+
+				// --siblings-checked 0 --sibling-scope-note passes cleanly in all profiles.
+				codeZero, outZero, _ := runCLI(t, nil, "sweep-stamp", sRepo, "--pre-commit", "--pass", "fix-verify", "--base", "main",
+					"--agent-id", "tri-1", "--loaded-skill", "triage", "--model-tier", "flagship", "--effort", "high",
+					"--siblings-checked", "0", "--sibling-scope-note", "no sibling sinks in package",
+					"--findings", "0", "--home", sHome, "--json")
+				if codeZero != 0 {
+					t.Fatalf("[%s] sweep-stamp zero+note failed: code=%d out=%s", prof, codeZero, outZero)
+				}
+				ok, detail, err = sweepreceipt.VerifyPreCommitFixVerify(ctx, sRepo, sweepreceipt.VerifyOptions{BaseRef: "main", HomeDir: sHome})
+				if err != nil || !ok || strings.Contains(detail, "advisory") {
+					t.Errorf("[%s] zero+note = (%v, %q, %v), want clean pass", prof, ok, detail, err)
+				}
+
+				// --siblings-checked 2 passes cleanly in all profiles.
+				codePos, outPos, _ := runCLI(t, nil, "sweep-stamp", sRepo, "--pre-commit", "--pass", "fix-verify", "--base", "main",
+					"--agent-id", "tri-1", "--loaded-skill", "triage", "--model-tier", "flagship", "--effort", "high",
+					"--siblings-checked", "2", "--findings", "0", "--home", sHome, "--json")
+				if codePos != 0 {
+					t.Fatalf("[%s] sweep-stamp 2 failed: code=%d out=%s", prof, codePos, outPos)
+				}
+				ok, detail, err = sweepreceipt.VerifyPreCommitFixVerify(ctx, sRepo, sweepreceipt.VerifyOptions{BaseRef: "main", HomeDir: sHome})
+				if err != nil || !ok || strings.Contains(detail, "advisory") {
+					t.Errorf("[%s] siblings=2 = (%v, %q, %v), want clean pass", prof, ok, detail, err)
+				}
+			})
 		}
 	})
 }

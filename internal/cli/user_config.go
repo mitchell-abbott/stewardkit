@@ -16,11 +16,12 @@ import (
 func (a *App) newUserConfigCommand() *cobra.Command {
 	return newParentCommand(
 		"user-config",
-		"Initialize, locate, inspect, or backfill user-level stewardkit defaults.",
+		"Initialize, locate, inspect, configure tier maps, or backfill user-level stewardkit defaults.",
 		a.newUserConfigInitCommand(),
 		a.newUserConfigPathCommand(),
 		a.newUserConfigShowCommand(),
 		a.newUserConfigBackfillCommand(),
+		a.newUserConfigSetTierCommand(),
 	)
 }
 
@@ -84,21 +85,23 @@ func (a *App) newUserConfigSubcommand(
 
 func (a *App) newUserConfigInitCommand() *cobra.Command {
 	var (
-		profile              string
-		orchestrationMode    string
-		requireSpecialists   bool
-		noRequireSpecialists bool
-		recommendedCatalog   string
-		deliveryMode         string
-		pushPolicy           string
-		timezone             string
-		clockFormat          string
-		minFreeDiskGB        float64
-		tailorMissing        string
-		stateMode            string
-		excludePaths         []string
-		force                bool
-		common               homeJSONFlags
+		profile                 string
+		orchestrationMode       string
+		requireSpecialists      bool
+		noRequireSpecialists    bool
+		recommendedCatalog      string
+		deliveryMode            string
+		pushPolicy              string
+		timezone                string
+		clockFormat             string
+		minFreeDiskGB           float64
+		tailorMissing           string
+		modelRouting            string
+		coordinatorModelRouting string
+		stateMode               string
+		excludePaths            []string
+		force                   bool
+		common                  homeJSONFlags
 	)
 
 	cmd := a.newUserConfigSubcommand(
@@ -142,6 +145,8 @@ func (a *App) newUserConfigInitCommand() *cobra.Command {
 			applyChangedFlag(flags, "push-policy", pushPolicy, &opts.PushPolicy)
 			applyChangedFlag(flags, "recommended-specialist-catalog", recommendedCatalog, &opts.RecommendedSpecialistCatalog)
 			applyChangedFlag(flags, "tailor-missing", tailorMissing, &opts.SpecialistsTailorMissing)
+			applyChangedFlag(flags, "model-routing", modelRouting, &opts.SpecialistsModelRouting)
+			applyChangedFlag(flags, "coordinator-model-routing", coordinatorModelRouting, &opts.SpecialistsCoordinatorModelRouting)
 
 			written, err := config.WriteUserConfig(target, opts)
 			if err != nil {
@@ -177,6 +182,8 @@ func (a *App) newUserConfigInitCommand() *cobra.Command {
 	cmd.Flags().StringVar(&clockFormat, "clock-format", "12h", "Preferred clock format (default: 12h).")
 	cmd.Flags().Float64Var(&minFreeDiskGB, "min-free-disk-gb", 5.0, "Minimum free disk space in GB (0 disables check; default: 5.0).")
 	cmd.Flags().StringVar(&tailorMissing, "tailor-missing", config.DefaultSpecialistsTailorMissing, "Default Global Mode behavior when a domain specialist is missing (auto, prompt, off; default: auto).")
+	cmd.Flags().StringVar(&modelRouting, "model-routing", config.DefaultSpecialistsModelRouting, "Preferred specialist model routing mode (recommended, inherit; default: recommended).")
+	cmd.Flags().StringVar(&coordinatorModelRouting, "coordinator-model-routing", config.DefaultSpecialistsCoordinatorModelRouting, "Preferred coordinator self-routing mode (advisory, auto, off; default: advisory).")
 	cmd.Flags().StringVar(&stateMode, "state-mode", "chat", "Global Mode state storage mode (chat or external; default: chat).")
 	cmd.Flags().StringArrayVar(&excludePaths, "exclude-path", nil, "Directory path to exclude from Global Mode (repeatable).")
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite an existing user config file instead of failing closed.")
@@ -306,9 +313,9 @@ func (a *App) newUserConfigBackfillCommand() *cobra.Command {
 			if res.DryRun {
 				prefix = "[dry-run] "
 			}
-			detail := fmt.Sprintf("%s%s %s", prefix, res.Action, sanitizeTerminalPath(res.Path))
+			detail := fmt.Sprintf("%s%s %s", prefix, res.Action, sanitizeTerminalPath(prescreens.RedactSecretsInText(res.Path)))
 			if res.Detail != "" {
-				detail = fmt.Sprintf("%s (%s)", detail, res.Detail)
+				detail = fmt.Sprintf("%s (%s)", detail, sanitizeTerminalText(prescreens.RedactSecretsInText(res.Detail)))
 			}
 			printTable(a.Stdout, [][3]string{
 				{"PASS", "user-config", detail},
@@ -316,6 +323,72 @@ func (a *App) newUserConfigBackfillCommand() *cobra.Command {
 			return nil
 		},
 	)
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview planned changes without writing.")
+	return cmd
+}
+
+func (a *App) newUserConfigSetTierCommand() *cobra.Command {
+	var (
+		harness string
+		tier    string
+		domain  string
+		models  []string
+		remove  bool
+		dryRun  bool
+		common  homeJSONFlags
+	)
+	cmd := a.newUserConfigSubcommand(
+		"set-tier",
+		"Surgically set or remove a personal [stewardkit.specialists.tier_map.<harness>] tier or domain override in user config.toml.",
+		"Output result as JSON.",
+		&common,
+		func(_ *cobra.Command, homeDir string) error {
+			res, err := config.SetUserConfigTierMap(
+				config.ResolveOptions{HomeDir: homeDir},
+				config.SetTierMapOptions{
+					Harness: harness,
+					Tier:    tier,
+					Domain:  domain,
+					Models:  models,
+					Remove:  remove,
+					DryRun:  dryRun,
+				},
+			)
+			if err != nil {
+				return a.emitError("user-config", err, common.asJSON)
+			}
+
+			if common.asJSON {
+				return a.emitCommandJSON("user-config", map[string]any{
+					"ok":      true,
+					"action":  res.Action,
+					"path":    prescreens.RedactSecretsInText(res.Path),
+					"harness": prescreens.RedactSecretsInText(res.Harness),
+					"target":  prescreens.RedactSecretsInText(res.Target),
+					"models":  prescreens.RedactStringSlice(nonNilStrings(res.Models)),
+					"dry_run": res.DryRun,
+				})
+			}
+
+			prefix := ""
+			if res.DryRun {
+				prefix = "[dry-run] "
+			}
+			detail := fmt.Sprintf("%s%s %s", prefix, res.Action, sanitizeTerminalPath(prescreens.RedactSecretsInText(res.Path)))
+			if res.Detail != "" {
+				detail = fmt.Sprintf("%s (%s)", detail, sanitizeTerminalText(prescreens.RedactSecretsInText(res.Detail)))
+			}
+			printTable(a.Stdout, [][3]string{
+				{"PASS", "user-config", detail},
+			})
+			return nil
+		},
+	)
+	cmd.Flags().StringVar(&harness, "harness", "", fmt.Sprintf("Canonical harness ID (%s).", strings.Join(config.ValidHarnesses, ", ")))
+	cmd.Flags().StringVar(&tier, "tier", "", fmt.Sprintf("Canonical model tier (%s); mutually exclusive with --domain.", strings.Join(config.ValidModelTiers, ", ")))
+	cmd.Flags().StringVar(&domain, "domain", "", "Specialist domain slug for per-domain override; mutually exclusive with --tier.")
+	cmd.Flags().StringArrayVar(&models, "model", nil, "Ordered model identifier(s) for failover (repeatable; mutually exclusive with --remove).")
+	cmd.Flags().BoolVar(&remove, "remove", false, "Remove the target tier or domain entry idempotently (mutually exclusive with --model).")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview planned changes without writing.")
 	return cmd
 }

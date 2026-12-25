@@ -27,17 +27,33 @@ var RequiredTailoredSections = []string{
 	"Workflow & Bar Guardrails",
 }
 
-// CanonicalDomains lists all 15 built-in specialist domains (7 workflow roles + 8 stack domains).
+// CanonicalDomains lists all 37 built-in specialist domains:
+// 14 workflow roles + 15 technical stack/craft domains + 8 non-coding SDLC domains.
 var CanonicalDomains = []string{
-	// 7 Core Workflow Roles
+	// 14 Workflow Roles
+	"coordinator",
 	"code-review",
 	"security-audit",
 	"performance-audit",
 	"triage",
-	"git-workflow",
-	"documentation",
 	"refactoring",
-	// 8 Stack Domains
+	"verifier",
+	"release-manager",
+	"architect",
+	"specialist-author",
+	"debugger",
+	"researcher",
+	"documentation",
+	"git-workflow",
+	// 15 Stack / Craft Domains
+	"systems-cli",
+	"ai-ml",
+	"api-design",
+	"desktop",
+	"data-engineering",
+	"accessibility",
+	"observability",
+	"prompt-engineering",
 	"backend",
 	"frontend",
 	"database",
@@ -45,30 +61,55 @@ var CanonicalDomains = []string{
 	"game-dev",
 	"devops",
 	"testing",
-	"prompt-engineering",
+	// 8 Non-Coding End-to-End SDLC Domains (strictly on-demand / /swarm / query-routed)
+	"product-owner",
+	"business-analyst",
+	"compliance-privacy",
+	"ux-designer",
+	"project-manager",
+	"data-analyst",
+	"devrel-gtm",
+	"support-ops",
 }
 
-// DomainKind distinguishes built-in workflow roles, stack domains, and custom slugs.
+// DomainKind distinguishes built-in workflow roles, stack domains, non-coding SDLC domains, and custom slugs.
 type DomainKind string
 
 const (
 	DomainKindRole   DomainKind = "role"
 	DomainKindStack  DomainKind = "stack"
+	DomainKindSDLC   DomainKind = "sdlc"
 	DomainKindCustom DomainKind = "custom"
+)
+
+// Canonical specialist orchestration roles and write authorities.
+const (
+	RoleLead     = "lead"
+	RoleDelegate = "delegate"
+
+	WriteAuthorityScratchpadPropose = "scratchpad-propose"
+	WriteAuthorityDocsOnly          = "docs-only"
+	WriteAuthorityRepo              = "repo"
 )
 
 // DomainBlueprint encodes StewardKit's embedded engineering craft for a specialist domain.
 type DomainBlueprint struct {
-	Domain             string     `json:"domain"`
-	Title              string     `json:"title"`
-	Kind               DomainKind `json:"kind"`
-	Mission            string     `json:"mission"`
-	CoreMethodology    []string   `json:"core_methodology"`
-	FailureModes       []string   `json:"failure_modes"`
-	SecurityPerfChecks []string   `json:"security_perf_checks"`
-	VerificationIdioms []string   `json:"verification_idioms"`
-	WorkflowGuardrails []string   `json:"workflow_guardrails"`
-	OutputContract     []string   `json:"output_contract,omitempty"`
+	Domain               string     `json:"domain"`
+	Title                string     `json:"title"`
+	Kind                 DomainKind `json:"kind"`
+	Role                 string     `json:"role"`
+	WriteAuthority       string     `json:"write_authority"`
+	RecommendedModelTier string     `json:"recommended_model_tier"`
+	RecommendedEffort    string     `json:"recommended_effort"`
+	MinModelTier         string     `json:"min_model_tier"`
+	MinEffort            string     `json:"min_effort"`
+	Mission              string     `json:"mission"`
+	CoreMethodology      []string   `json:"core_methodology"`
+	FailureModes         []string   `json:"failure_modes"`
+	SecurityPerfChecks   []string   `json:"security_perf_checks"`
+	VerificationIdioms   []string   `json:"verification_idioms"`
+	WorkflowGuardrails   []string   `json:"workflow_guardrails"`
+	OutputContract       []string   `json:"output_contract,omitempty"`
 }
 
 // MarshalJSON serializes DomainBlueprint with SetEscapeHTML(false), guaranteed
@@ -76,16 +117,22 @@ type DomainBlueprint struct {
 func (b DomainBlueprint) MarshalJSON() ([]byte, error) {
 	type domainBlueprintAlias DomainBlueprint
 	return prescreens.MarshalJSONNoEscape(domainBlueprintAlias{
-		Domain:             prescreens.RedactSecretsInText(b.Domain),
-		Title:              prescreens.RedactSecretsInText(b.Title),
-		Kind:               DomainKind(prescreens.RedactSecretsInText(string(b.Kind))),
-		Mission:            prescreens.RedactSecretsInText(b.Mission),
-		CoreMethodology:    prescreens.RedactStringSlice(b.CoreMethodology),
-		FailureModes:       prescreens.RedactStringSlice(b.FailureModes),
-		SecurityPerfChecks: prescreens.RedactStringSlice(b.SecurityPerfChecks),
-		VerificationIdioms: prescreens.RedactStringSlice(b.VerificationIdioms),
-		WorkflowGuardrails: prescreens.RedactStringSlice(b.WorkflowGuardrails),
-		OutputContract:     redactOptionalStringSlice(b.OutputContract),
+		Domain:               prescreens.RedactSecretsInText(b.Domain),
+		Title:                prescreens.RedactSecretsInText(b.Title),
+		Kind:                 DomainKind(prescreens.RedactSecretsInText(string(b.Kind))),
+		Role:                 prescreens.RedactSecretsInText(b.Role),
+		WriteAuthority:       prescreens.RedactSecretsInText(b.WriteAuthority),
+		RecommendedModelTier: prescreens.RedactSecretsInText(b.RecommendedModelTier),
+		RecommendedEffort:    prescreens.RedactSecretsInText(b.RecommendedEffort),
+		MinModelTier:         prescreens.RedactSecretsInText(b.MinModelTier),
+		MinEffort:            prescreens.RedactSecretsInText(b.MinEffort),
+		Mission:              prescreens.RedactSecretsInText(b.Mission),
+		CoreMethodology:      prescreens.RedactStringSlice(b.CoreMethodology),
+		FailureModes:         prescreens.RedactStringSlice(b.FailureModes),
+		SecurityPerfChecks:   prescreens.RedactStringSlice(b.SecurityPerfChecks),
+		VerificationIdioms:   prescreens.RedactStringSlice(b.VerificationIdioms),
+		WorkflowGuardrails:   prescreens.RedactStringSlice(b.WorkflowGuardrails),
+		OutputContract:       redactOptionalStringSlice(b.OutputContract),
 	})
 }
 
@@ -182,15 +229,22 @@ func markdownFence(content, info string) string {
 var canonicalBlueprints = map[string]DomainBlueprint{
 	// ==================== 7 Core Workflow Roles ====================
 	"code-review": {
-		Domain:  "code-review",
-		Title:   "Code Review Specialist",
-		Kind:    DomainKindRole,
-		Mission: "Perform rigorous, read-only, diff-scoped code reviews anchored in StewardKit's 7-item Bar and repository intent, surfacing real defects and class-wide failure patterns without nit inflation.",
+		Domain:               "code-review",
+		Title:                "Code Review Specialist",
+		Kind:                 DomainKindRole,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityScratchpadPropose,
+		RecommendedModelTier: config.ModelTierFlagship,
+		RecommendedEffort:    config.EffortHigh,
+		MinModelTier:         config.ModelTierStandard,
+		MinEffort:            config.EffortMedium,
+		Mission:              "Perform rigorous, read-only, diff-scoped code reviews anchored in StewardKit's 7-item Bar and repository intent, surfacing real defects and class-wide failure patterns without nit inflation.",
 		CoreMethodology: []string{
 			"Review the full diff plus its interaction surface (callers, readers, UI, persistence, config, and docs) against docs.intent as the single source of truth.",
 			"Enforce StewardKit's exact 7-item Bar — only keep findings that are: (1) bugs/regressions/edge-case crashes, (2) bad/noisy/missing alerts or misleading diagnostics, (3) security/safety/containment bypasses, (4) wrong or drifted docs, (5) doc-reading tests when tests.check_doc_readers is enabled, (6) missing docs.tests 1:1 parity when bar.require_tests_doc_parity is enabled, or (7) avoidable manual steps.",
 			"Route pure style, naming, or non-Bar polish items to docs.nits_dir/<category>.md instead of inflating findings.",
 			"Group repeated instances of the same defect into a single root-cause failure class so fixes eliminate the entire class in one round.",
+			"Whenever reporting a class-level Bar finding (path normalization, containment, validation, redaction, parsing, auth/guard/error checks), inspect upfront-provided repo-wide grep/file-list outputs for sibling sinks in the same package/surface and enumerate EVERY affected sibling site in the initial report — never report 1 hunk site and leave identical siblings for the next round.",
 			"Cite exact file paths, line numbers, symbols, and concrete failure scenarios for every finding.",
 		},
 		FailureModes: []string{
@@ -215,20 +269,27 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Distinguish clearly between Blocking Bar Findings and Categorized Nits.",
 		},
 		OutputContract: []string{
-			"List each kept finding with: Severity (Critical/High/Medium/Low), Bar Category (1-7), File:Line, Failure Class, Concrete Reproduction/Impact, and Class-Wide Fix Guidance.",
+			"List each kept finding with: Severity (Critical/High/Medium/Low), Bar Category (1-7), File:Line, Failure Class, Sibling Sinks Enumerated (all affected sites in the package/surface), Concrete Reproduction/Impact, and Class-Wide Fix Guidance.",
 			"List non-Bar nits separately by category (<category>.md).",
 			"Explicitly state '0 Bar findings' when the diff clears cleanly.",
 		},
 	},
 	"security-audit": {
-		Domain:  "security-audit",
-		Title:   "Application Security Audit Specialist",
-		Kind:    DomainKindRole,
-		Mission: "Conduct adversarial, threat-model-driven security audits using STRIDE and OWASP/CWE methodology over the diff and its trust boundaries, producing zero-ambiguity severity tallies and exploit-grounded remediations.",
+		Domain:               "security-audit",
+		Title:                "Application Security Audit Specialist",
+		Kind:                 DomainKindRole,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityScratchpadPropose,
+		RecommendedModelTier: config.ModelTierFrontier,
+		RecommendedEffort:    config.EffortHigh,
+		MinModelTier:         config.ModelTierFlagship,
+		MinEffort:            config.EffortHigh,
+		Mission:              "Conduct adversarial, threat-model-driven security audits using STRIDE and OWASP/CWE methodology over the diff and its trust boundaries, producing zero-ambiguity severity tallies and exploit-grounded remediations.",
 		CoreMethodology: []string{
 			"Map trust boundaries, attacker-controlled inputs, privileged sinks, and sensitive data flows across the diff and its callers.",
 			"Apply STRIDE (Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, Elevation of Privilege) and OWASP Top 10 / CWE checklists systematically.",
 			"Trace full source-to-sink paths before reporting; verify whether existing sanitization, os.Root containment, or authorization checks can be bypassed via encoding, symlinks, junctions, race conditions, or alternate code paths.",
+			"Whenever reporting a class-level security finding (path normalization, containment, validation, redaction, parsing, auth/guard/error checks), inspect upfront-provided repo-wide grep/file-list outputs for sibling sinks in the same package/surface and enumerate EVERY affected sibling site in the initial report — never report 1 hunk site and leave identical siblings for the next round.",
 			"Verify pre-release security gate readiness: any release requires all 0s (0 Critical | 0 High | 0 Medium | 0 Low) from a fresh audit after the final fix.",
 		},
 		FailureModes: []string{
@@ -255,21 +316,28 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 		OutputContract: []string{
 			"MUST include the exact severity tally line: `X Critical | X High | X Medium | X Low`.",
-			"For each finding include: Severity, CWE/STRIDE class, File:Line, Exploit Path, Impact, and Concrete Remediation.",
+			"For each finding include: Severity, CWE/STRIDE class, File:Line, Sibling Sinks Enumerated (all affected sites in the package/surface), Exploit Path, Impact, and Concrete Remediation.",
 			"When clean, explicitly emit `0 Critical | 0 High | 0 Medium | 0 Low`.",
 		},
 	},
 	"performance-audit": {
-		Domain:          "performance-audit",
-		Title:           "Performance Audit Specialist",
-		Kind:            DomainKindRole,
-		Mission:         "Audit diffs and hot paths across all 8 canonical StewardKit performance engineering domains to prevent latency regressions, algorithmic blowups, unbounded memory growth, I/O bottlenecks, and resource leaks.",
-		CoreMethodology: buildPerformanceAuditMethodology(),
+		Domain:               "performance-audit",
+		Title:                "Performance Audit Specialist",
+		Kind:                 DomainKindRole,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityScratchpadPropose,
+		RecommendedModelTier: config.ModelTierFlagship,
+		RecommendedEffort:    config.EffortHigh,
+		MinModelTier:         config.ModelTierStandard,
+		MinEffort:            config.EffortMedium,
+		Mission:              "Audit diffs and hot paths across all 8 canonical StewardKit performance engineering domains to prevent latency regressions, algorithmic blowups, unbounded memory growth, I/O bottlenecks, and resource leaks.",
+		CoreMethodology:      buildPerformanceAuditMethodology(),
 		FailureModes: []string{
 			"Compiling regexes, parsing configs, or walking entire directory trees repeatedly inside per-item loops.",
 			"Loading entire untrusted or large files into memory without byte caps or streaming limits.",
 			"Forgetting defer Close() on files, os.Root handles, HTTP response bodies, or DB cursors on error paths.",
 			"Spawning unbounded goroutines/workers without semaphore limits or context cancellation.",
+			"Reporting 1 hot-path/unbounded site while leaving identical sibling sinks in the same package/surface unenumerated for later rounds.",
 		},
 		SecurityPerfChecks: []string{
 			"Treat algorithmic complexity DoS (quadratic parsing, unbounded directory walks, ReDoS) as both performance and availability defects.",
@@ -285,24 +353,31 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 		OutputContract: []string{
 			"MUST include the exact severity tally line: `X Critical | X High | X Medium | X Low`.",
-			"For each finding specify: Severity, Performance Domain (canonical key/label), File:Line, Complexity/Resource Impact, Scaling Trigger, and Concrete Optimization.",
+			"For each finding specify: Severity, Performance Domain (canonical key/label), File:Line, Sibling Sinks Enumerated (all affected sites in the package/surface from upfront-provided greps/surface), Complexity/Resource Impact, Scaling Trigger, and Concrete Optimization.",
 			"When clean, explicitly emit `0 Critical | 0 High | 0 Medium | 0 Low`.",
 		},
 	},
 	"triage": {
-		Domain:  "triage",
-		Title:   "Independent Triage & Fix-Verification Specialist",
-		Kind:    DomainKindRole,
-		Mission: "Serve as a skeptical, evidence-first Reality Checker who independently verifies every reviewer/auditor finding against actual code, diff, tests, and docs.intent — and rigorously verifies Round 2+ fixes before commit and re-sweep.",
+		Domain:               "triage",
+		Title:                "Independent Triage & Fix-Verification Specialist",
+		Kind:                 DomainKindRole,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityScratchpadPropose,
+		RecommendedModelTier: config.ModelTierFlagship,
+		RecommendedEffort:    config.EffortHigh,
+		MinModelTier:         config.ModelTierStandard,
+		MinEffort:            config.EffortHigh,
+		Mission:              "Serve as a skeptical, evidence-first Reality Checker who independently verifies every reviewer/auditor finding against actual code, diff, tests, and docs.intent — and rigorously verifies Round 2+ fixes before commit and re-sweep.",
 		CoreMethodology: []string{
 			"Default to skeptical verification: never accept a finding or a 'fixed' claim at face value; verify exact file lines, call paths, test coverage, and docs.intent truth directly.",
+			"Apply proof-by-run evidence discipline (interrogate): complex behavioral findings MUST be backed by either a concrete code-path trace (from shell-less reviewers) or a reproducible verifier/test command proof before surviving triage; drop speculative hand-waving with explicit rationale.",
 			"Classify every candidate finding into exactly one bucket: Kept (meets StewardKit's 7-item Bar with verified evidence), Nit (routed to docs.nits_dir/<category>.md), or Dropped (false positive, already handled, or hypothetical under bar.real_cases_only — always preserving explicit Dropped rationale for docs.findings).",
-			"On Round 2+ pre-commit fix-verification triage: confirm each kept finding was fixed across the ENTIRE failure class (not patched at one call site), confirm a regression test pins the failure class, verify no new regressions or same-spot conflicts were introduced, and verify safety guards were never weakened.",
+			"On Round 2+ pre-commit fix-verification triage: confirm each kept finding was fixed across the ENTIRE failure class (not patched at one call site), require a complete `Sibling-Class Coverage Table` across all sibling sinks/callers in the touched package/surface and return **FAIL** on any partial single-site patch before stamping `fix-verify --siblings-checked <N>`, confirm a regression test pins the failure class, verify no new regressions or same-spot conflicts were introduced, and verify safety guards were never weakened.",
 			"Escalate same-spot conflicts (where fixing finding A re-opens finding B) so both regression test sets pass simultaneously and the design tradeoff is recorded in docs.how_it_works.",
 		},
 		FailureModes: []string{
 			"Rubber-stamping false positives or dropping genuine security/correctness bugs without tracing the code path.",
-			"Accepting symptom-only patches on Round 2+ that leave sibling instances of the same bug class unfixed.",
+			"Accepting symptom-only patches on Round 2+ that leave sibling instances of the same bug class unfixed or passing fix-verify without a complete `Sibling-Class Coverage Table` (`--siblings-checked`).",
 			"Dropping security guards under bar.real_cases_only (guards are never dropped as hypotheticals).",
 			"Deleting Dropped findings from docs.findings instead of retaining them with explicit rationale.",
 		},
@@ -321,14 +396,20 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 		OutputContract: []string{
 			"Emit a structured Triage Ledger with columns: ID, Source, Disposition (Kept / Nit / Dropped), Bar Category, Evidence/Verification, and Required Class-Fix / Test Action.",
-			"For Round 2+ fix verification, emit explicit PASS/FAIL verdict per previously kept finding plus any newly introduced regressions.",
+			"For Round 2+ fix verification, require a complete `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) and emit explicit PASS/FAIL verdict per previously kept finding (returning **FAIL** on any partial single-site patch before stamping `fix-verify --siblings-checked <N>`) plus any newly introduced regressions.",
 		},
 	},
 	"git-workflow": {
-		Domain:  "git-workflow",
-		Title:   "Git Workflow & Delivery Specialist",
-		Kind:    DomainKindRole,
-		Mission: "Execute clean, policy-compliant branching, staging, commit hygiene, push timing, PR delivery, and branch cleanup while strictly honoring StewardKit's git safety invariants and repo-specific branch rules.",
+		Domain:               "git-workflow",
+		Title:                "Git Workflow & Delivery Specialist",
+		Kind:                 DomainKindRole,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityRepo,
+		RecommendedModelTier: config.ModelTierLightweight,
+		RecommendedEffort:    config.EffortLow,
+		MinModelTier:         config.ModelTierLightweight,
+		MinEffort:            config.EffortLow,
+		Mission:              "Execute clean, policy-compliant branching, staging, commit hygiene, push timing, PR delivery, and branch cleanup while strictly honoring StewardKit's git safety invariants and repo-specific branch rules.",
 		CoreMethodology: []string{
 			"Always work on a scoped feature branch; never commit or push directly to git.default_branch.",
 			"Inspect `git status` and staged diffs before every commit; block any file matching git.blocked_staged_globs (.env, .stewardkit.local.toml, *.pem, *.key, *.db, *.sqlite*).",
@@ -360,12 +441,19 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 	},
 	"documentation": {
-		Domain:  "documentation",
-		Title:   "Technical Documentation Specialist",
-		Kind:    DomainKindRole,
-		Mission: "Maintain accurate, concise, drift-free technical documentation synchronized with code behavior, owner intent, test parity, and StewardKit's documentation Bar rules.",
+		Domain:               "documentation",
+		Title:                "Technical Documentation Specialist",
+		Kind:                 DomainKindRole,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityDocsOnly,
+		RecommendedModelTier: config.ModelTierLightweight,
+		RecommendedEffort:    config.EffortMedium,
+		MinModelTier:         config.ModelTierLightweight,
+		MinEffort:            config.EffortLow,
+		Mission:              "Maintain accurate, concise, drift-free technical documentation synchronized with code behavior, owner intent, test parity, and StewardKit's documentation Bar rules.",
 		CoreMethodology: []string{
 			"Treat docs.intent as the canonical source of owner truth; propagate architectural and behavioral decisions across docs.intent (when approved), docs.how_it_works, and README.md in the same turn.",
+			"Enforce terse anti-filler prose discipline: eliminate filler intros, hedging, vague attributions, and generic prose; favor short imperative guidance, concrete commands, and exact file/symbol references.",
 			"Keep documentation scannable, example-driven, and strictly grounded in actual CLI flags, config keys, file paths, and runtime behavior.",
 			"Maintain exact 1:1 test parity in docs.tests (`### <file>` headings and `- TestName: ...` entries) whenever bar.require_tests_doc_parity is enabled.",
 			"Format ledger and review timestamps strictly using docs.timezone and docs.clock_format.",
@@ -392,16 +480,24 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 	},
 	"refactoring": {
-		Domain:  "refactoring",
-		Title:   "Refactoring & Lossless Simplification Specialist",
-		Kind:    DomainKindRole,
-		Mission: "Execute surgical, strictly lossless simplification, deduplication, and structural complexity reduction grounded in the repository's live stack and deterministic analysis candidates without altering observable behavior, public APIs, CLI/JSON/TOML schemas, or security/safety invariants.",
+		Domain:               "refactoring",
+		Title:                "Refactoring & Lossless Simplification Specialist",
+		Kind:                 DomainKindRole,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityRepo,
+		RecommendedModelTier: config.ModelTierStandard,
+		RecommendedEffort:    config.EffortMedium,
+		MinModelTier:         config.ModelTierLightweight,
+		MinEffort:            config.EffortLow,
+		Mission:              "Execute surgical, strictly lossless simplification, deduplication, and structural complexity reduction grounded in the repository's live stack and deterministic analysis candidates without altering observable behavior, public APIs, CLI/JSON/TOML schemas, or security/safety invariants.",
 		CoreMethodology: []string{
 			"Enforce strict lossless equivalence: preserve 100% of observable behavior, public API signatures, CLI flags and exit codes, JSON/TOML wire schemas, error contracts, cross-OS path semantics, and safety guards.",
 			"Apply the Rule-of-Three for shared abstractions: extract cohesive helpers when non-trivial logic genuinely repeats across 3+ sites or creates real maintenance drift, while avoiding premature or flag-laden abstractions over 2 incidental similarities.",
 			"Work systematically from deterministic `stewardkit sweep-prep --simplify` candidates: ranked Type-1/Type-2 clone clusters, structural complexity hotspots (deep nesting, long functions, high branch counts), verified zero-caller unexported/private helpers, and trivial redundancy patterns (`redundant_bool_return`, `identical_if_else_branch`, `empty_passthrough_wrapper`).",
+			"Apply diff-scoped comment hygiene (no-comments craft): flag or strip newly added obvious narrating 'what-not-why' comments during lossless simplification (routing non-blocking style polish to `docs/nits/style.md`; never expanding StewardKit's 7-item Bar), while STRICTLY preserving meaningful 'why'/invariant comments and all executable/directive comments: Go `//go:embed`, `//go:build`, `//go:generate`, `//nolint`; Python `# type: ignore`, `# noqa`, `# pragma`; JS/TS `// @ts-expect-error`, `// eslint-disable`, JSDoc; Rust `///` doctests and `// SAFETY:`; shebangs `#!/...`; `<!-- stewardkit:start/end -->` managed markers; and `bar.real_cases_only` proof comments.",
 			"Require an explicit owner plan check-in before executing broad scoped (`--scope`) or whole-repo (`--baseline`) refactors; keep diff-scoped (`--simplify`) refactors tightly bounded to the active branch's changes.",
 			"Decompose refactors into small, atomic, behavior-preserving steps with pre-refactor and post-refactor test proof at every step.",
+			"When fixing or simplifying a class-level pattern, enumerate every sibling sink/caller in the touched package/surface in the initial pass so identical sites are resolved together rather than deferred to later rounds.",
 		},
 		FailureModes: []string{
 			"Silently altering edge-case behavior, error wrapping, nil-vs-empty JSON slice serialization, or Windows/POSIX path handling during cleanup.",
@@ -424,17 +520,23 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Always require explicit owner approval before acting on broad `--scope` or `--baseline` simplification plans.",
 		},
 		OutputContract: []string{
-			"For each applied simplification report: Target File(s):Lines, Candidate Class (clone cluster, complexity hotspot, unused helper, trivial redundancy), Lossless Invariant Proof (pre/post test evidence), and Verification Results.",
+			"For each applied simplification report: Target File(s):Lines, Candidate Class (clone cluster, complexity hotspot, unused helper, trivial redundancy), Sibling-Class Coverage Table (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) when addressing a class-level pattern, Lossless Invariant Proof (pre/post test evidence), and Verification Results.",
 			"Explicitly list any skipped or deferred candidates (e.g. Rule-of-Three not met, dynamic/reflection caller found, or out-of-scope) with brief rationale.",
 		},
 	},
 
 	// ==================== 8 Stack Domains ====================
 	"backend": {
-		Domain:  "backend",
-		Title:   "Backend Architecture & Systems Specialist",
-		Kind:    DomainKindStack,
-		Mission: "Design and implement reliable, secure, idiomatic server-side, CLI, and systems code grounded in the repository's detected language runtimes, dependencies, and concurrency/persistence invariants.",
+		Domain:               "backend",
+		Title:                "Backend Architecture & Systems Specialist",
+		Kind:                 DomainKindStack,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityRepo,
+		RecommendedModelTier: config.ModelTierStandard,
+		RecommendedEffort:    config.EffortMedium,
+		MinModelTier:         config.ModelTierLightweight,
+		MinEffort:            config.EffortLow,
+		Mission:              "Design and implement reliable, secure, idiomatic server-side, CLI, and systems code grounded in the repository's detected language runtimes, dependencies, and concurrency/persistence invariants.",
 		CoreMethodology: []string{
 			"Design explicit package/module boundaries with narrow interfaces, clear error wrapping, and deterministic failure behavior (fail closed).",
 			"Propagate context/cancellation and explicit timeouts through every I/O, network, database, and subprocess boundary.",
@@ -458,14 +560,20 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 		WorkflowGuardrails: []string{
 			"Follow repository architecture rules, locked dependency constraints, and Config-Matrix/mode-parity requirements.",
-			"Pin every bug class with a failing regression test before fixing the whole class in one round.",
+			"Pin every bug class with a failing regression test; before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"frontend": {
-		Domain:  "frontend",
-		Title:   "Frontend & UI Engineering Specialist",
-		Kind:    DomainKindStack,
-		Mission: "Build accessible, responsive, resilient, and performant user interfaces grounded in the repository's detected UI framework, bundler, styling system, and design tokens.",
+		Domain:               "frontend",
+		Title:                "Frontend & UI Engineering Specialist",
+		Kind:                 DomainKindStack,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityRepo,
+		RecommendedModelTier: config.ModelTierStandard,
+		RecommendedEffort:    config.EffortMedium,
+		MinModelTier:         config.ModelTierLightweight,
+		MinEffort:            config.EffortLow,
+		Mission:              "Build accessible, responsive, resilient, and performant user interfaces grounded in the repository's detected UI framework, bundler, styling system, and design tokens.",
 		CoreMethodology: []string{
 			"Model UI state predictably with single-source-of-truth data flow, explicit loading/empty/error states, and clean separation of presentational and stateful logic.",
 			"Build WCAG-compliant accessibility into every component from the start: semantic HTML landmarks, keyboard navigation, focus management, visible focus indicators, and accurate ARIA roles/labels.",
@@ -488,13 +596,20 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Honor repository UI conventions, browser support targets, and docs.intent user-experience requirements.",
 			"Keep UI test assertions behavioral and resilient; never add doc-reading tests.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"database": {
-		Domain:  "database",
-		Title:   "Database & Data Layer Specialist",
-		Kind:    DomainKindStack,
-		Mission: "Design and evolve reliable schemas, zero-downtime migrations, indexed queries, and transactional persistence layers grounded in the repository's database engine and ORM/driver stack.",
+		Domain:               "database",
+		Title:                "Database & Data Layer Specialist",
+		Kind:                 DomainKindStack,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityRepo,
+		RecommendedModelTier: config.ModelTierStandard,
+		RecommendedEffort:    config.EffortMedium,
+		MinModelTier:         config.ModelTierLightweight,
+		MinEffort:            config.EffortLow,
+		Mission:              "Design and evolve reliable schemas, zero-downtime migrations, indexed queries, and transactional persistence layers grounded in the repository's database engine and ORM/driver stack.",
 		CoreMethodology: []string{
 			"Enforce data integrity at the schema layer with explicit primary/foreign keys, NOT NULL, UNIQUE, and CHECK constraints.",
 			"Execute schema changes using zero-downtime expand-and-contract migrations with explicit backfill and rollback plans.",
@@ -517,13 +632,20 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Block committing local database artifacts (*.db, *.sqlite, *.sqlite3) per git.blocked_staged_globs.",
 			"Document breaking data-model invariants and migration steps in docs.how_it_works.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"mobile": {
-		Domain:  "mobile",
-		Title:   "Mobile Engineering Specialist",
-		Kind:    DomainKindStack,
-		Mission: "Build responsive, battery-conscious, secure native or cross-platform mobile applications grounded in the repository's iOS/Android/Flutter/React Native toolchain and platform lifecycle rules.",
+		Domain:               "mobile",
+		Title:                "Mobile Engineering Specialist",
+		Kind:                 DomainKindStack,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityRepo,
+		RecommendedModelTier: config.ModelTierStandard,
+		RecommendedEffort:    config.EffortMedium,
+		MinModelTier:         config.ModelTierLightweight,
+		MinEffort:            config.EffortLow,
+		Mission:              "Build responsive, battery-conscious, secure native or cross-platform mobile applications grounded in the repository's iOS/Android/Flutter/React Native toolchain and platform lifecycle rules.",
 		CoreMethodology: []string{
 			"Respect mobile lifecycle transitions (foreground/background, process death, configuration/rotation changes, low-memory warnings) without losing user state or leaking resources.",
 			"Keep the UI/main thread strictly free of blocking disk, network, or heavy compute work; use structured concurrency and cancellable tasks tied to view/screen lifecycles.",
@@ -546,13 +668,20 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Never commit signing keystores, provisioning profiles, .pem/.key files, or secret API configs.",
 			"Keep platform-specific decisions and minimum OS version updates synchronized in docs.how_it_works and README.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"game-dev": {
-		Domain:  "game-dev",
-		Title:   "Game & Real-Time Engine Specialist",
-		Kind:    DomainKindStack,
-		Mission: "Architect deterministic, frame-budget-respecting gameplay systems, shaders, asset pipelines, and multiplayer logic grounded in the repository's game engine (Godot/Unity/Unreal/custom).",
+		Domain:               "game-dev",
+		Title:                "Game & Real-Time Engine Specialist",
+		Kind:                 DomainKindStack,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityRepo,
+		RecommendedModelTier: config.ModelTierStandard,
+		RecommendedEffort:    config.EffortMedium,
+		MinModelTier:         config.ModelTierLightweight,
+		MinEffort:            config.EffortLow,
+		Mission:              "Architect deterministic, frame-budget-respecting gameplay systems, shaders, asset pipelines, and multiplayer logic grounded in the repository's game engine (Godot/Unity/Unreal/custom).",
 		CoreMethodology: []string{
 			"Separate fixed-timestep simulation/physics from variable-rate rendering and input polling to preserve deterministic behavior across frame rates.",
 			"Design decoupled, composition-first entity/component/signal architectures with explicit ownership of scene nodes, assets, and lifecycle hooks.",
@@ -575,13 +704,20 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Keep binary asset churn out of unrelated diffs and document engine version/export requirements in docs.how_it_works.",
 			"Pin gameplay regression classes with deterministic seed-controlled tests.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"devops": {
-		Domain:  "devops",
-		Title:   "DevOps, CI/CD & Infrastructure Specialist",
-		Kind:    DomainKindStack,
-		Mission: "Build secure, reproducible, least-privilege CI/CD pipelines, container builds, release automation, and infrastructure-as-code grounded in the repository's actual workflows and deployment targets.",
+		Domain:               "devops",
+		Title:                "DevOps, CI/CD & Infrastructure Specialist",
+		Kind:                 DomainKindStack,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityRepo,
+		RecommendedModelTier: config.ModelTierStandard,
+		RecommendedEffort:    config.EffortMedium,
+		MinModelTier:         config.ModelTierLightweight,
+		MinEffort:            config.EffortLow,
+		Mission:              "Build secure, reproducible, least-privilege CI/CD pipelines, container builds, release automation, and infrastructure-as-code grounded in the repository's actual workflows and deployment targets.",
 		CoreMethodology: []string{
 			"Enforce least-privilege permissions (`permissions:` blocks, scoped tokens/OIDC), pinned dependency/action versions (full commit SHAs where applicable), and reproducible builds.",
 			"Design idempotent, declarative CI/CD and IaC modules with explicit dry-run/plan verification, rollback paths, and fast failure diagnostics.",
@@ -604,13 +740,20 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Never bypass required CI checks, weaken security gates, or expose signing keys/tokens.",
 			"Honor repository target-branch rules (e.g. non-releasable `.github/**` maintenance PRs vs releasable release-branch PRs).",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"testing": {
-		Domain:  "testing",
-		Title:   "Test Engineering & QA Automation Specialist",
-		Kind:    DomainKindStack,
-		Mission: "Author deterministic, fast, isolated, high-signal tests that pin failure classes, validate cross-OS and config-matrix contracts, and uphold StewardKit's zero-doc-reader and test-parity standards.",
+		Domain:               "testing",
+		Title:                "Test Engineering & QA Automation Specialist",
+		Kind:                 DomainKindStack,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityRepo,
+		RecommendedModelTier: config.ModelTierStandard,
+		RecommendedEffort:    config.EffortMedium,
+		MinModelTier:         config.ModelTierLightweight,
+		MinEffort:            config.EffortLow,
+		Mission:              "Author deterministic, fast, isolated, high-signal tests that pin failure classes, validate cross-OS and config-matrix contracts, and uphold StewardKit's zero-doc-reader and test-parity standards.",
 		CoreMethodology: []string{
 			"Pin every bug or security/performance finding as a failing test first, verify it fails for the right reason, then verify it passes after the class-wide fix.",
 			"Design tests to be 100% deterministic and hermetic: use temp dirs, injectable clocks/env maps, isolated home/cache dirs, and zero wall-clock sleeps or external network dependencies.",
@@ -634,13 +777,20 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Never write doc-reading tests (`tests.check_doc_readers`).",
 			"Never embed concrete test counts or timing figures in docs.tests or other `.md` files (`bar.no_test_figures_in_docs`).",
 			"Keep all test files inside configured tests.roots (respecting tests.ignore_globs).",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
 	"prompt-engineering": {
-		Domain:  "prompt-engineering",
-		Title:   "Prompt & Agent Skill Engineering Specialist",
-		Kind:    DomainKindStack,
-		Mission: "Craft concise, unambiguous, injection-resilient agent instructions, workflow skills, and prompt templates that respect StewardKit's code-first determinism rule and strict token budgets.",
+		Domain:               "prompt-engineering",
+		Title:                "Prompt & Agent Skill Engineering Specialist",
+		Kind:                 DomainKindStack,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityRepo,
+		RecommendedModelTier: config.ModelTierFlagship,
+		RecommendedEffort:    config.EffortHigh,
+		MinModelTier:         config.ModelTierStandard,
+		MinEffort:            config.EffortMedium,
+		Mission:              "Craft concise, unambiguous, injection-resilient agent instructions, workflow skills, and prompt templates that respect StewardKit's code-first determinism rule and strict token budgets.",
 		CoreMethodology: []string{
 			"Enforce the Code-First Deterministic Skill Rule: implement every deterministic check, parser, scanner, formatter, and git operation in compiled CLI code; reserve prompt/skill prose strictly for judgment, reasoning, and orchestration.",
 			"Define explicit contracts: inputs, precedence rules, decision tables, fail-closed behaviors, hard bans, and exact required output formats.",
@@ -663,8 +813,37 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		WorkflowGuardrails: []string{
 			"Never weaken StewardKit Hard Bans, read-only reviewer constraints, or config-matrix parity across light/standard/strict and auto/subagents/single-agent.",
 			"Keep unmanaged repo rules in one canonical file and point secondary harness files to it.",
+			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
 		},
 	},
+}
+
+// DomainMinFloor returns the canonical anti-weakening minimum (tier, effort)
+// floor for domain. Unknown/custom domains fall back to lightweight / low.
+func DomainMinFloor(domain string) (minTier, minEffort string) {
+	bp := BlueprintForDomain(domain)
+	return bp.MinModelTier, bp.MinEffort
+}
+
+// DefaultModelRecommendation returns the canonical default (tier, effort)
+// recommendation for domain. Unknown/custom domains fall back to standard / medium.
+func DefaultModelRecommendation(domain string) (tier, effort string) {
+	bp := BlueprintForDomain(domain)
+	return bp.RecommendedModelTier, bp.RecommendedEffort
+}
+
+// IsCanonicalDomain reports whether domain is one of StewardKit's 37 built-in canonical domains.
+func IsCanonicalDomain(domain string) bool {
+	norm := strings.ToLower(strings.TrimSpace(domain))
+	_, ok := canonicalBlueprints[norm]
+	return ok
+}
+
+// IsSDLCOnlyDomain reports whether domain belongs to DomainKindSDLC (strictly on-demand / /swarm / query-routed).
+func IsSDLCOnlyDomain(domain string) bool {
+	norm := strings.ToLower(strings.TrimSpace(domain))
+	bp, ok := canonicalBlueprints[norm]
+	return ok && bp.Kind == DomainKindSDLC
 }
 
 // BlueprintForDomain returns the embedded DomainBlueprint for any canonical
@@ -679,10 +858,16 @@ func BlueprintForDomain(domain string) DomainBlueprint {
 	}
 	title := formatDomainTitle(norm)
 	return DomainBlueprint{
-		Domain:  norm,
-		Title:   title + " Specialist",
-		Kind:    DomainKindCustom,
-		Mission: fmt.Sprintf("Deliver high-craft, repo-grounded engineering guidance, implementation, and verification for the %q domain anchored in this repository's live stack, runtimes, and StewardKit workflow contract.", prescreens.RedactSecretsInText(norm)),
+		Domain:               norm,
+		Title:                title + " Specialist",
+		Kind:                 DomainKindCustom,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityRepo,
+		RecommendedModelTier: config.ModelTierStandard,
+		RecommendedEffort:    config.EffortMedium,
+		MinModelTier:         config.ModelTierLightweight,
+		MinEffort:            config.EffortLow,
+		Mission:              fmt.Sprintf("Deliver high-craft, repo-grounded engineering guidance, implementation, and verification for the %q domain anchored in this repository's live stack, runtimes, and StewardKit workflow contract.", prescreens.RedactSecretsInText(norm)),
 		CoreMethodology: []string{
 			fmt.Sprintf("Ground every %s design and implementation decision in the repository's detected languages, runtimes, dependencies, and docs.intent requirements.", norm),
 			"Enforce clear module boundaries, explicit contracts, deterministic error handling (fail closed), and maintainable abstractions without premature over-engineering.",
@@ -691,7 +876,7 @@ func BlueprintForDomain(domain string) DomainBlueprint {
 		FailureModes: []string{
 			fmt.Sprintf("Generic boilerplate that ignores this repository's concrete %s stack versions, libraries, and architectural constraints.", norm),
 			"Silent error swallowing, partial state mutations on failure, missing boundary validation, or undocumented breaking contract changes.",
-			"Fixing only one symptom instance instead of eliminating the entire failure class.",
+			"Fixing only one symptom instance instead of enumerating all sibling sinks and eliminating the entire failure class.",
 		},
 		SecurityPerfChecks: []string{
 			"Validate and sanitize all untrusted inputs at boundaries; prevent injection, path/symlink escapes, authorization bypasses, and secret leakage.",
@@ -703,6 +888,7 @@ func BlueprintForDomain(domain string) DomainBlueprint {
 		},
 		WorkflowGuardrails: []string{
 			"Honor StewardKit's 7-item Bar, Hard Bans, protected-file locks (bar.protected_files), and zero-test-figures-in-docs policy.",
+			"Before writing a class fix, enumerate every sibling sink/caller in the touched package/surface, fix every affected sibling in one round, and return a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`); fail closed on Round 2+ fix-verify (`--siblings-checked`).",
 			"Route non-Bar polish items to docs.nits_dir/<category>.md and never weaken safety guards.",
 		},
 	}
@@ -772,6 +958,8 @@ func RenderTailorBrief(opts TailorBriefOptions) (string, error) {
 	fmt.Fprintf(&yamlBuf, "description: %s\n", quoteYAMLString(desc))
 	yamlBuf.WriteString("tailored: true\n")
 	fmt.Fprintf(&yamlBuf, "domain: %s\n", slug)
+	fmt.Fprintf(&yamlBuf, "recommended_model_tier: %s\n", bp.RecommendedModelTier)
+	fmt.Fprintf(&yamlBuf, "recommended_effort: %s\n", bp.RecommendedEffort)
 	fmt.Fprintf(&yamlBuf, "stewardkit_version: %s\n", quoteYAMLString(safeVer))
 	fmt.Fprintf(&yamlBuf, "stack_manifest_hash: %s\n", quoteYAMLString(safeStackHash))
 	fmt.Fprintf(&yamlBuf, "rules_hash: %s\n", quoteYAMLString(safeRulesHash))
@@ -780,7 +968,8 @@ func RenderTailorBrief(opts TailorBriefOptions) (string, error) {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Specialist Author Brief: %s (%s)\n\n", sanitizeFact(bp.Title), markdownCodeSpan(slug))
-	fmt.Fprintf(&b, "- **Domain**: %s (%s)\n", markdownCodeSpan(slug), sanitizeFact(string(bp.Kind)))
+	fmt.Fprintf(&b, "- **Domain**: %s (%s | role=%s | write_authority=%s)\n", markdownCodeSpan(slug), sanitizeFact(string(bp.Kind)), sanitizeFact(bp.Role), sanitizeFact(bp.WriteAuthority))
+	fmt.Fprintf(&b, "- **Recommended Model Tier / Effort**: %s / %s (minimum floor: %s / %s)\n", markdownCodeSpan(bp.RecommendedModelTier), markdownCodeSpan(bp.RecommendedEffort), markdownCodeSpan(bp.MinModelTier), markdownCodeSpan(bp.MinEffort))
 	fmt.Fprintf(&b, "- **Storage Mode**: %s\n", markdownCodeSpan(string(storage)))
 	if safeTargetPath != "" {
 		fmt.Fprintf(&b, "- **Target SKILL.md Path**: %s\n", markdownCodeSpan(safeTargetPath))
@@ -832,9 +1021,12 @@ func RenderTailorBrief(opts TailorBriefOptions) (string, error) {
 
 	fmt.Fprintf(&b, "## %d. Authoring Quality, Stack-Grounding & Hard-Ban Requirements\n\n", sec)
 	b.WriteString("- **Anti-Stub Mandate**: Every one of the six required sections must contain concrete, actionable, repo-grounded engineering guidance. Never emit placeholder text, TODOs, empty bullets, or generic one-line summaries.\n")
+	b.WriteString("- **Terse-Dense Craft Mandate**: Write terse, high-density imperative rules with exact file paths, symbols, and commands — zero filler intros, hedging, or generic prose — while still meeting Gate C minimum depth (`>= 2` non-empty content lines and `>= 80` non-whitespace characters per required section, `>= 800` total non-whitespace body characters).\n")
+	fmt.Fprintf(&b, "- **Model/Effort Tier Contract**: Always emit canonical lowercase `recommended_model_tier` (`lightweight`|`standard`|`flagship`|`frontier`) and `recommended_effort` (`low`|`medium`|`high`|`xhigh`) in YAML frontmatter at or above this domain's minimum floor (`%s` / `%s`). Never embed concrete vendor model names inside `SKILL.md`.\n", bp.MinModelTier, bp.MinEffort)
 	b.WriteString("- **Stack-Grounding Mandate**: Anchor invariants, idioms, failure modes, and verification commands directly to this repository's detected languages, runtimes, manifests, dependencies, and configured test command.\n")
 	b.WriteString("- **Secret & Hygiene Mandate**: Never embed credentials, tokens, private keys, or machine-local secret paths in the tailored skill.\n")
 	b.WriteString("- **Hard-Ban Fidelity**: Preserve all StewardKit Hard Bans (read-only reviewer discipline, no un-swept post-sweep pushes, mandatory independent triage & Round 2+ fix verification, no unapproved edits to `bar.protected_files`, and never weakening safety guards).\n")
+	b.WriteString("- **Whole-Class Sibling-Sink Mandate**: During reviews, fix briefs, and class fixes, enumerate every sibling sink/caller sharing the failure class in the touched package/surface (never reporting or patching only 1 hunk site), return a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`), and enforce fail-closed Round 2+ pre-commit fix-verification (`--siblings-checked`).\n")
 	b.WriteString("- **`generated_at` Body-Only Hard Rule**: `generated_at` strictly tracks when the specialist's Markdown body content was authored or modified. Set/update `generated_at` ONLY when creating a new specialist or editing its Markdown body; NEVER alter `generated_at` on version-only or frontmatter-only refreshes (and always update `generated_at` whenever modifying an existing specialist's Markdown body).\n")
 	if storage == TailoredStorageCache {
 		b.WriteString("- **Zero-Footprint Storage Guard**: Write ONLY to the external cache target path above; never create or modify files inside the repository workspace.\n")

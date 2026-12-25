@@ -267,6 +267,15 @@ func (r TestRunResult) MarshalJSON() ([]byte, error) {
 	return prescreens.MarshalJSONNoEscape(testRunResultAlias(r.redactedCopy()))
 }
 
+// SiblingSurfaceDir lists bounded tracked/regular sibling files within a
+// directory/package touched by a pre-commit diff for whole-class verification.
+type SiblingSurfaceDir struct {
+	Directory    string   `json:"directory"`
+	TouchedFiles []string `json:"touched_files"`
+	SiblingFiles []string `json:"sibling_files"`
+	Truncated    bool     `json:"truncated,omitempty"`
+}
+
 // PreCommitPriorFindings summarizes the active findings ledger for pre-commit
 // fix-verification triage (`stewardkit sweep-prep --pre-commit`).
 type PreCommitPriorFindings struct {
@@ -309,6 +318,10 @@ type SweepOptions struct {
 	Freeze                bool
 	ForceSecurityAudit    bool
 	ForcePerformanceAudit bool
+	ForceVerifierAudit    bool
+	ForceReleaseAudit     bool
+	SameSpotConflict      bool
+	Harnesses             []string
 	CacheDirOverride      string
 	Now                   *time.Time
 }
@@ -352,6 +365,12 @@ type SweepPrepReport struct {
 	PerformanceAuditRequired bool
 	PerformanceTriggers      []skills.PerformanceTrigger
 	PerformanceDomains       []string
+	VerifierAuditEnabled     bool
+	VerifierAuditRequired    bool
+	VerifierTriggers         []skills.VerifierTrigger
+	ReleaseAuditEnabled      bool
+	ReleaseAuditRequired     bool
+	ReleaseTriggers          []skills.ReleaseTrigger
 	InteractionRefs          []InteractionRef
 	SpecialistRouting        *skills.DiffSkillRouting
 	LiveRepoContext          *skills.RepoContextPacket
@@ -360,6 +379,7 @@ type SweepPrepReport struct {
 	OrchestrationMode        string
 	PreCommit                bool
 	PriorFindings            *PreCommitPriorFindings
+	SiblingSurface           []SiblingSurfaceDir
 	SimplifyEnabled          bool
 	SimplifyRequired         bool
 	SimplifyTriggers         []string
@@ -404,6 +424,12 @@ type SweepPrepJSONPayload struct {
 	PerformanceAuditRequired bool                          `json:"performance_audit_required"`
 	PerformanceDomains       []string                      `json:"performance_domains"`
 	PerformanceTriggers      []skills.PerformanceTrigger   `json:"performance_triggers"`
+	VerifierAuditEnabled     bool                          `json:"verifier_audit_enabled"`
+	VerifierAuditRequired    bool                          `json:"verifier_audit_required"`
+	VerifierTriggers         []skills.VerifierTrigger      `json:"verifier_triggers"`
+	ReleaseAuditEnabled      bool                          `json:"release_audit_enabled"`
+	ReleaseAuditRequired     bool                          `json:"release_audit_required"`
+	ReleaseTriggers          []skills.ReleaseTrigger       `json:"release_triggers"`
 	InteractionRefs          []InteractionRef              `json:"interaction_refs"`
 	SpecialistRouting        *skills.DiffSkillRoutingJSON  `json:"specialist_routing"`
 	LiveRepoContext          *skills.RepoContextPacket     `json:"live_repo_context,omitempty"`
@@ -413,6 +439,7 @@ type SweepPrepJSONPayload struct {
 	BundlePath               *string                       `json:"bundle_path"`
 	PreCommit                bool                          `json:"pre_commit,omitempty"`
 	PriorFindings            *PreCommitPriorFindings       `json:"prior_findings,omitempty"`
+	SiblingSurface           []SiblingSurfaceDir           `json:"sibling_surface"`
 	SimplifyEnabled          bool                          `json:"simplify_enabled"`
 	SimplifyRequired         bool                          `json:"simplify_required"`
 	SimplifyTriggers         []string                      `json:"simplify_triggers"`
@@ -513,6 +540,12 @@ func (p SweepPrepJSONPayload) redactedCopy() SweepPrepJSONPayload {
 		PerformanceAuditRequired: p.PerformanceAuditRequired,
 		PerformanceDomains:       prescreens.RedactStringSlice(p.PerformanceDomains),
 		PerformanceTriggers:      clonePerformanceTriggers(p.PerformanceTriggers),
+		VerifierAuditEnabled:     p.VerifierAuditEnabled,
+		VerifierAuditRequired:    p.VerifierAuditRequired,
+		VerifierTriggers:         cloneVerifierTriggers(p.VerifierTriggers),
+		ReleaseAuditEnabled:      p.ReleaseAuditEnabled,
+		ReleaseAuditRequired:     p.ReleaseAuditRequired,
+		ReleaseTriggers:          cloneReleaseTriggers(p.ReleaseTriggers),
 		InteractionRefs:          refsOut,
 		SpecialistRouting:        routingOut,
 		LiveRepoContext:          liveCtxOut,
@@ -522,6 +555,7 @@ func (p SweepPrepJSONPayload) redactedCopy() SweepPrepJSONPayload {
 		BundlePath:               prescreens.RedactStringPtr(p.BundlePath),
 		PreCommit:                p.PreCommit,
 		PriorFindings:            cloneAndRedactPriorFindings(p.PriorFindings),
+		SiblingSurface:           cloneAndRedactSiblingSurface(p.SiblingSurface),
 		SimplifyEnabled:          p.SimplifyEnabled,
 		SimplifyRequired:         p.SimplifyRequired,
 		SimplifyTriggers:         prescreens.RedactStringSlice(p.SimplifyTriggers),
@@ -611,6 +645,12 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		PerformanceAuditRequired: r.PerformanceAuditRequired,
 		PerformanceDomains:       r.PerformanceDomains,
 		PerformanceTriggers:      r.PerformanceTriggers,
+		VerifierAuditEnabled:     r.VerifierAuditEnabled,
+		VerifierAuditRequired:    r.VerifierAuditRequired,
+		VerifierTriggers:         r.VerifierTriggers,
+		ReleaseAuditEnabled:      r.ReleaseAuditEnabled,
+		ReleaseAuditRequired:     r.ReleaseAuditRequired,
+		ReleaseTriggers:          r.ReleaseTriggers,
 		InteractionRefs:          r.InteractionRefs,
 		SpecialistRouting:        srOut,
 		LiveRepoContext:          r.LiveRepoContext,
@@ -620,6 +660,7 @@ func (r *SweepPrepReport) ToJSONPayload() SweepPrepJSONPayload {
 		BundlePath:               r.BundlePath,
 		PreCommit:                r.PreCommit,
 		PriorFindings:            r.PriorFindings,
+		SiblingSurface:           r.SiblingSurface,
 		SimplifyEnabled:          r.SimplifyEnabled,
 		SimplifyRequired:         r.SimplifyRequired,
 		SimplifyTriggers:         r.SimplifyTriggers,
@@ -639,6 +680,19 @@ func redactFindingItem(item findings.FindingItem) findings.FindingItem {
 	item.Summary = prescreens.RedactSecretsInText(item.Summary)
 	item.Category = prescreens.RedactSecretsInText(item.Category)
 	return item
+}
+
+func cloneAndRedactSiblingSurface(src []SiblingSurfaceDir) []SiblingSurfaceDir {
+	out := make([]SiblingSurfaceDir, len(src))
+	for i, d := range src {
+		out[i] = SiblingSurfaceDir{
+			Directory:    prescreens.RedactSecretsInText(d.Directory),
+			TouchedFiles: prescreens.RedactStringSlice(d.TouchedFiles),
+			SiblingFiles: prescreens.RedactStringSlice(d.SiblingFiles),
+			Truncated:    d.Truncated,
+		}
+	}
+	return out
 }
 
 func cloneAndRedactPriorFindings(src *PreCommitPriorFindings) *PreCommitPriorFindings {
@@ -693,6 +747,30 @@ func clonePerformanceTriggers(src []skills.PerformanceTrigger) []skills.Performa
 	out := make([]skills.PerformanceTrigger, len(src))
 	for i, t := range src {
 		out[i] = skills.PerformanceTrigger{
+			Category: prescreens.RedactSecretsInText(t.Category),
+			Path:     prescreens.RedactSecretsInText(t.Path),
+			Reasons:  prescreens.RedactStringSlice(t.Reasons),
+		}
+	}
+	return out
+}
+
+func cloneVerifierTriggers(src []skills.VerifierTrigger) []skills.VerifierTrigger {
+	out := make([]skills.VerifierTrigger, len(src))
+	for i, t := range src {
+		out[i] = skills.VerifierTrigger{
+			Category: prescreens.RedactSecretsInText(t.Category),
+			Path:     prescreens.RedactSecretsInText(t.Path),
+			Reasons:  prescreens.RedactStringSlice(t.Reasons),
+		}
+	}
+	return out
+}
+
+func cloneReleaseTriggers(src []skills.ReleaseTrigger) []skills.ReleaseTrigger {
+	out := make([]skills.ReleaseTrigger, len(src))
+	for i, t := range src {
+		out[i] = skills.ReleaseTrigger{
 			Category: prescreens.RedactSecretsInText(t.Category),
 			Path:     prescreens.RedactSecretsInText(t.Path),
 			Reasons:  prescreens.RedactStringSlice(t.Reasons),
@@ -2247,6 +2325,12 @@ type sweepAuditResult struct {
 	performanceTriggers      []skills.PerformanceTrigger
 	performanceAuditRequired bool
 	performanceDomains       []string
+	verifierAuditEnabled     bool
+	verifierAuditRequired    bool
+	verifierTriggers         []skills.VerifierTrigger
+	releaseAuditEnabled      bool
+	releaseAuditRequired     bool
+	releaseTriggers          []skills.ReleaseTrigger
 	prescreenFindings        []prescreens.PrescreenFinding
 	checkList                []checks.CheckResult
 	ok                       bool
@@ -2663,13 +2747,21 @@ func runSweepPrescreensAndAudits(
 			RepoSubpath:           repoSubpath,
 			IncludeSecurity:       cfg.Bar.EffectiveSecurityAuditEnabled(),
 			IncludePerformance:    cfg.Bar.EffectivePerformanceAuditEnabled(),
+			IncludeVerifier:       cfg.Bar.EffectiveVerifierAuditEnabled(),
+			IncludeRelease:        cfg.Bar.EffectiveReleaseAuditEnabled(),
 			CaseInsensitivePaths:  caseInsensitive,
 			SecurityAuditMode:     cfg.Bar.EffectiveSecurityAuditMode(),
 			PerformanceAuditMode:  cfg.Bar.EffectivePerformanceAuditMode(),
+			VerifierAuditMode:     cfg.Bar.EffectiveVerifierAuditMode(),
+			ReleaseAuditMode:      cfg.Bar.EffectiveReleaseAuditMode(),
 			SecurityAuditPaths:    cfg.Bar.SecurityAuditPaths,
 			PerformanceAuditPaths: cfg.Bar.PerformanceAuditPaths,
+			VerifierAuditPaths:    cfg.Bar.VerifierAuditPaths,
+			ReleaseAuditPaths:     cfg.Bar.ReleaseAuditPaths,
 			ForceSecurityAudit:    opts.ForceSecurityAudit && hasReviewable,
 			ForcePerformanceAudit: opts.ForcePerformanceAudit && hasReviewable,
+			ForceVerifierAudit:    opts.ForceVerifierAudit && hasReviewable,
+			ForceReleaseAudit:     opts.ForceReleaseAudit && hasReviewable,
 		},
 	)
 	securityAuditEnabled := auditEval.SecurityAuditEnabled
@@ -2677,6 +2769,12 @@ func runSweepPrescreensAndAudits(
 	securityTriggers := auditEval.SecurityTriggers
 	surfacePerfTriggers := auditEval.PerformanceTriggers
 	securityAuditRequired := auditEval.SecurityAuditRequired
+	verifierAuditEnabled := auditEval.VerifierAuditEnabled
+	verifierAuditRequired := auditEval.VerifierAuditRequired
+	verifierTriggers := auditEval.VerifierTriggers
+	releaseAuditEnabled := auditEval.ReleaseAuditEnabled
+	releaseAuditRequired := auditEval.ReleaseAuditRequired
+	releaseTriggers := auditEval.ReleaseTriggers
 
 	prescreenFindings := []prescreens.PrescreenFinding{}
 	perfPrescreenFindings := []prescreens.PrescreenFinding{}
@@ -2751,6 +2849,12 @@ func runSweepPrescreensAndAudits(
 		performanceTriggers:      performanceTriggers,
 		performanceAuditRequired: performanceAuditRequired,
 		performanceDomains:       performanceDomains,
+		verifierAuditEnabled:     verifierAuditEnabled,
+		verifierAuditRequired:    verifierAuditRequired,
+		verifierTriggers:         verifierTriggers,
+		releaseAuditEnabled:      releaseAuditEnabled,
+		releaseAuditRequired:     releaseAuditRequired,
+		releaseTriggers:          releaseTriggers,
 		prescreenFindings:        prescreenFindings,
 		checkList:                checkList,
 		ok:                       ok,
@@ -2811,12 +2915,55 @@ func runSweepSimplifyPhase(
 	return res, nil
 }
 
+func receiptHasKeptSecurityFindings(rec *sweepreceipt.SweepReceipt) bool {
+	if rec == nil {
+		return false
+	}
+	for _, st := range rec.Stamps {
+		if st.Pass != sweepreceipt.PassSecurityAudit {
+			continue
+		}
+		if st.Findings != 0 {
+			return true
+		}
+		tally := strings.TrimSpace(st.SeverityTally)
+		if tally != "" && tally != "0/0/0/0" {
+			return true
+		}
+	}
+	return false
+}
+
+func inferSweepRound(prevSHA string, listRes *findings.FindingsListResult) int {
+	round := 0
+	if prevSHA != "" {
+		round = 2
+	}
+	if listRes != nil {
+		for _, w := range listRes.NonConvergenceWarnings {
+			for _, r := range w.Rounds {
+				if prevSHA != "" && r+1 > round {
+					round = r + 1
+				} else if r > round {
+					round = r
+				}
+			}
+		}
+	}
+	return round
+}
+
 func routeSweepSpecialistsPhase(
 	ctx context.Context,
 	root string,
 	cfg *config.Config,
 	skillsHome string,
+	resolvedHome string,
+	branch string,
 	effectiveBase string,
+	prevSHA *string,
+	nonExemptTreeHash string,
+	filterHarnesses []string,
 	audit sweepAuditResult,
 	simp sweepSimplifyResult,
 	opts SweepOptions,
@@ -2827,37 +2974,67 @@ func routeSweepSpecialistsPhase(
 	}
 	inventory, serr := skills.DiscoverSkills(ctx, skills.DiscoverOptions{
 		RepoRoot:       root,
+		Harnesses:      filterHarnesses,
 		HomeDir:        skillsHome,
 		IncludeManaged: false,
 	})
 	if serr != nil {
 		return nil, nil, serr
 	}
-	if opts.Simplify {
-		routing, err := routeSimplifySpecialists(
-			audit.reviewablePaths,
-			inventory,
-			root,
-			cfg,
-			liveCtx,
-			skills.String(effectiveBase),
-			skillsHome,
-			opts.CacheDirOverride,
-			opts.Now,
-			nil,
-		)
-		if err != nil {
-			return nil, nil, err
-		}
-		return routing, liveCtx, nil
-	}
 
 	secFiles := uniqueSecurityTriggerPaths(audit.securityTriggers)
 	perfFiles := sortedUniquePerfTriggerPaths(audit.performanceTriggers)
+	verFiles := uniqueVerifierTriggerPaths(audit.verifierTriggers)
+	relFiles := uniqueReleaseTriggerPaths(audit.releaseTriggers)
 	var simpFiles []string
 	if simp.required {
 		simpFiles = prescreens.RedactStringSlice(simp.triggerFiles)
+		if len(simpFiles) == 0 && opts.Simplify {
+			simpFiles = prescreens.RedactStringSlice(audit.reviewablePaths)
+		}
 	}
+
+	prevSHAStr := ""
+	if prevSHA != nil {
+		prevSHAStr = strings.TrimSpace(*prevSHA)
+	}
+	openFindingsCount := 0
+	keptSecurityFindings := false
+	var findingsRes *findings.FindingsListResult
+	if strings.ToLower(strings.TrimSpace(cfg.Profile)) != "light" && findings.HasActiveLedger(cfg) {
+		listOpts := findings.ListOptions{
+			StatusFilter: "all",
+			HomeDir:      resolvedHome,
+		}
+		if branch != "" && branch != "HEAD" {
+			b := branch
+			listOpts.Branch = &b
+		}
+		if listRes, lerr := findings.ListFindings(ctx, root, listOpts); lerr == nil && listRes != nil {
+			findingsRes = listRes
+			openFindingsCount = listRes.OpenCount
+			keptSecurityFindings = findings.HasOpenSecurityFinding(listRes.Items)
+		}
+	}
+	if !keptSecurityFindings && nonExemptTreeHash != "" {
+		if existingRec, found, rerr := sweepreceipt.ReadReceipt(root, cfg.Mode, nonExemptTreeHash, config.ResolveOptions{HomeDir: resolvedHome}); rerr == nil && found {
+			keptSecurityFindings = receiptHasKeptSecurityFindings(existingRec)
+		}
+	}
+	round := inferSweepRound(prevSHAStr, findingsRes)
+
+	freezeActiveSignal := opts.Freeze
+	if !freezeActiveSignal {
+		if fRes, ferr := sweepreceipt.ReadFreezeState(ctx, root, sweepreceipt.FreezeOptions{
+			HomeDir: resolvedHome,
+			Config:  cfg,
+		}); ferr == nil && fRes != nil && fRes.Active {
+			freezeActiveSignal = true
+		}
+	}
+
+	includeCoordinator := cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light"
+	includeDebugger := prevSHAStr != "" && openFindingsCount > 0
 	routing, merr := skills.MatchSkillsFromPaths(audit.reviewablePaths, inventory, skills.MatchFromPathsOptions{
 		SecuritySensitive:    audit.securityAuditRequired,
 		SecurityFiles:        secFiles,
@@ -2865,17 +3042,35 @@ func routeSweepSpecialistsPhase(
 		PerformanceFiles:     perfFiles,
 		SimplifySensitive:    simp.required,
 		SimplifyFiles:        simpFiles,
+		VerifierSensitive:    audit.verifierAuditRequired,
+		VerifierFiles:        verFiles,
+		ReleaseSensitive:     audit.releaseAuditRequired,
+		ReleaseFiles:         relFiles,
 		IncludeCodeReview:    skills.Bool(true),
 		IncludeGitWorkflow:   cfg.OrchestrationMode != "single-agent",
 		IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
-		Limit:                3,
-		BaseRef:              skills.String(effectiveBase),
-		RepoRoot:             root,
-		Config:               cfg,
-		ContextPacket:        liveCtx,
-		CacheDirOverride:     opts.CacheDirOverride,
-		Now:                  opts.Now,
-		HomeDir:              skillsHome,
+		IncludeCoordinator:   includeCoordinator,
+		IncludeDebugger:      includeDebugger,
+		AutoDetectSupporting: true,
+		CoordinatorSignals: skills.CoordinatorEscalationSignals{
+			SameSpotConflict:      opts.SameSpotConflict,
+			Round:                 round,
+			PrevSHA:               prevSHAStr,
+			OpenFindings:          openFindingsCount,
+			FreezeActive:          freezeActiveSignal,
+			SecurityAuditRequired: audit.securityAuditRequired,
+			StrictProfile:         cfg.Profile == "strict",
+			KeptSecurityFindings:  keptSecurityFindings,
+		},
+		Harnesses:        filterHarnesses,
+		Limit:            3,
+		BaseRef:          skills.String(effectiveBase),
+		RepoRoot:         root,
+		Config:           cfg,
+		ContextPacket:    liveCtx,
+		CacheDirOverride: opts.CacheDirOverride,
+		Now:              opts.Now,
+		HomeDir:          skillsHome,
 	})
 	if merr != nil {
 		return nil, nil, merr
@@ -2947,6 +3142,11 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	cfg, err := loadSweepConfig(ctx, rootPre, resolvedHome)
 	if err != nil {
 		return nil, err
+	}
+
+	filterHarnesses, err := skills.ResolveHarnessFilter(opts.Harnesses, len(opts.Harnesses) > 0, nil)
+	if err != nil {
+		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
 	}
 
 	root, gitToplevel, repoSubpath, scope, caseInsensitive, err := resolveRepoAndGitRoot(ctx, rootPre)
@@ -3096,6 +3296,10 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		audit.performanceAuditRequired = false
 		audit.performanceTriggers = []skills.PerformanceTrigger{}
 		audit.performanceDomains = []string{}
+		audit.verifierAuditRequired = false
+		audit.verifierTriggers = []skills.VerifierTrigger{}
+		audit.releaseAuditRequired = false
+		audit.releaseTriggers = []skills.ReleaseTrigger{}
 	}
 
 	requiredReviewPasses := sweepreceipt.ComputeRequiredReviewPasses(
@@ -3103,6 +3307,8 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		audit.securityAuditRequired,
 		audit.performanceAuditRequired,
 		simp.required,
+		audit.verifierAuditRequired,
+		audit.releaseAuditRequired,
 		cfg.Profile,
 	)
 
@@ -3142,7 +3348,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		liveCtx           *skills.RepoContextPacket
 	)
 	if includeSkills && !effectiveZeroChange {
-		specialistRouting, liveCtx, err = routeSweepSpecialistsPhase(ctx, root, cfg, skillsHome, effectiveBase, audit, simp, opts)
+		specialistRouting, liveCtx, err = routeSweepSpecialistsPhase(ctx, root, cfg, skillsHome, resolvedHome, gitState.branch, effectiveBase, gitState.resolvedPrevSHA, nonExemptTreeHash, filterHarnesses, audit, simp, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -3219,6 +3425,12 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		PerformanceAuditEnabled:  audit.performanceAuditEnabled,
 		PerformanceAuditRequired: audit.performanceAuditRequired,
 		PerformanceTriggers:      audit.performanceTriggers,
+		VerifierAuditEnabled:     audit.verifierAuditEnabled,
+		VerifierAuditRequired:    audit.verifierAuditRequired,
+		VerifierTriggers:         audit.verifierTriggers,
+		ReleaseAuditEnabled:      audit.releaseAuditEnabled,
+		ReleaseAuditRequired:     audit.releaseAuditRequired,
+		ReleaseTriggers:          audit.releaseTriggers,
 		InteractionRefs:          interactionRefs,
 		SpecialistRouting:        specialistRouting,
 		LiveRepoContext:          liveCtx,
@@ -3232,6 +3444,7 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		SimplifyScope:            simp.scope,
 		OwnerCheckinRequired:     false,
 		SimplifyReport:           simp.report,
+		ConfigWarnings:           cfg.ConfigWarnings,
 	}, true)
 
 	var bundlePath *string
@@ -3283,6 +3496,12 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		PerformanceAuditRequired: audit.performanceAuditRequired,
 		PerformanceTriggers:      audit.performanceTriggers,
 		PerformanceDomains:       audit.performanceDomains,
+		VerifierAuditEnabled:     audit.verifierAuditEnabled,
+		VerifierAuditRequired:    audit.verifierAuditRequired,
+		VerifierTriggers:         audit.verifierTriggers,
+		ReleaseAuditEnabled:      audit.releaseAuditEnabled,
+		ReleaseAuditRequired:     audit.releaseAuditRequired,
+		ReleaseTriggers:          audit.releaseTriggers,
 		InteractionRefs:          interactionRefs,
 		SpecialistRouting:        specialistRouting,
 		LiveRepoContext:          liveCtx,
@@ -3376,5 +3595,29 @@ func sortedUniquePerfTriggerPaths(triggers []skills.PerformanceTrigger) []string
 		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+func uniqueVerifierTriggerPaths(triggers []skills.VerifierTrigger) []string {
+	out := make([]string, 0, len(triggers))
+	seen := make(map[string]bool)
+	for _, t := range triggers {
+		if t.Path != "" && !strings.HasPrefix(t.Path, "(") && !seen[t.Path] {
+			seen[t.Path] = true
+			out = append(out, t.Path)
+		}
+	}
+	return out
+}
+
+func uniqueReleaseTriggerPaths(triggers []skills.ReleaseTrigger) []string {
+	out := make([]string, 0, len(triggers))
+	seen := make(map[string]bool)
+	for _, t := range triggers {
+		if t.Path != "" && !strings.HasPrefix(t.Path, "(") && !seen[t.Path] {
+			seen[t.Path] = true
+			out = append(out, t.Path)
+		}
+	}
 	return out
 }

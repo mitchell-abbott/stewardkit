@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
@@ -51,10 +52,11 @@ func (s *FreezeState) RedactedCopy() FreezeState {
 	}
 }
 
+type freezeStateAlias FreezeState
+
 // MarshalJSON serializes FreezeState using SetEscapeHTML(false) and
 // defense-in-depth secret redaction.
 func (s FreezeState) MarshalJSON() ([]byte, error) {
-	type freezeStateAlias FreezeState
 	return prescreens.MarshalJSONNoEscape(freezeStateAlias(s.RedactedCopy()))
 }
 
@@ -132,10 +134,30 @@ func (r *FreezeResult) RedactedCopy() FreezeResult {
 }
 
 // MarshalJSON serializes FreezeResult using SetEscapeHTML(false) and
-// defense-in-depth secret redaction.
+// single-pass defense-in-depth secret redaction.
 func (r FreezeResult) MarshalJSON() ([]byte, error) {
-	type freezeResultAlias FreezeResult
-	return prescreens.MarshalJSONNoEscape(freezeResultAlias(r.RedactedCopy()))
+	rc := r.RedactedCopy()
+	var state *freezeStateAlias
+	if rc.State != nil {
+		st := freezeStateAlias(*rc.State)
+		state = &st
+	}
+	wire := struct {
+		OK         bool              `json:"ok"`
+		Mode       string            `json:"mode"`
+		Active     bool              `json:"active"`
+		Action     string            `json:"action"`
+		FreezePath string            `json:"freeze_path,omitempty"`
+		State      *freezeStateAlias `json:"state,omitempty"`
+	}{
+		OK:         rc.OK,
+		Mode:       rc.Mode,
+		Active:     rc.Active,
+		Action:     rc.Action,
+		FreezePath: rc.FreezePath,
+		State:      state,
+	}
+	return prescreens.MarshalJSONNoEscape(wire)
 }
 
 // AcquireFreeze computes live branch/HEAD/non_exempt_tree_hash state (or uses
@@ -152,6 +174,11 @@ func AcquireFreeze(ctx context.Context, repoRoot string, opts FreezeOptions) (*F
 	ctx, cfg, err := prepareMutatingReceiptConfig(ctx, repoRoot, opts.Config, resolveOpts, opts.HeadSHA != "" || opts.NonExemptTreeHash != "")
 	if err != nil {
 		return nil, err
+	}
+
+	reason := strings.TrimSpace(opts.Reason)
+	if utf8.RuneCountInString(reason) > maxReasonRunes {
+		return nil, newReceiptError("freeze reason exceeds maximum length of %d characters", maxReasonRunes)
 	}
 
 	loc, storeRepo, err := resolveStoreLocationForMode(repoRoot, cfg.Mode, resolveOpts)
@@ -201,7 +228,7 @@ func AcquireFreeze(ctx context.Context, repoRoot string, opts FreezeOptions) (*F
 		HeadSHA:           resolvedHead,
 		NonExemptTreeHash: treeHash,
 		FrozenAt:          nowFn().UTC().Format(time.RFC3339),
-		Reason:            strings.TrimSpace(opts.Reason),
+		Reason:            reason,
 	}
 
 	freezePath, err := writeJSONToStore(loc, freezeFileName, "sweep freeze lockfile", state)

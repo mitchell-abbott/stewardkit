@@ -4446,31 +4446,33 @@ func TestPrepareSweepTailoredSpecialistsLiveContextAndOverlay(t *testing.T) {
 		t.Fatalf("InspectRepoContext: %v", err)
 	}
 
-	// Tier 1: valid fresh repo-stored specialist for backend (committed on main so diff stays focused on cmd/app/main.go).
-	backendSkill := makeValidSweepTailoredSkill("backend", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
+	// Tier 1: valid fresh repo-stored specialist for systems-cli (committed on main so diff stays focused on cmd/app/main.go).
+	systemsSkill := makeValidSweepTailoredSkill("systems-cli", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
 	if _, err := skills.WriteTailoredSkill(skills.TailorStoreOptions{
 		RepoRoot:        repo,
 		Config:          cfg,
 		StorageOverride: string(skills.TailoredStorageRepo),
-	}, "backend", backendSkill); err != nil {
-		t.Fatalf("WriteTailoredSkill(repo backend): %v", err)
+	}, "systems-cli", systemsSkill); err != nil {
+		t.Fatalf("WriteTailoredSkill(repo systems-cli): %v", err)
 	}
 	runGitTest(t, repo, "add", "-A")
-	runGitTest(t, repo, "commit", "-m", "add repo backend specialist")
+	runGitTest(t, repo, "commit", "-m", "add repo systems-cli specialist")
 	runGitTest(t, repo, "checkout", "-B", "feat/work", "main")
 
 	// Tier 2: strong installed global specialist for code-review.
 	writeFile(t, filepath.Join(home, ".claude", "skills", "code-reviewer", "SKILL.md"),
 		"---\nname: agency-code-reviewer\ndescription: Code reviewer review correctness expert\n---\n# Code Reviewer\n")
-	// Tier 3: valid fresh cached specialist for git-workflow.
-	gitSkill := makeValidSweepTailoredSkill("git-workflow", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
-	if _, err := skills.WriteTailoredSkill(skills.TailorStoreOptions{
-		RepoRoot:         repo,
-		Config:           cfg,
-		StorageOverride:  string(skills.TailoredStorageCache),
-		CacheDirOverride: cacheDir,
-	}, "git-workflow", gitSkill); err != nil {
-		t.Fatalf("WriteTailoredSkill(cache git-workflow): %v", err)
+	// Tier 3: valid fresh cached specialists for git-workflow, coordinator, and verifier.
+	for _, cachedDomain := range []string{"git-workflow", "coordinator", "verifier"} {
+		cachedSkill := makeValidSweepTailoredSkill(cachedDomain, pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, freshGenAt)
+		if _, err := skills.WriteTailoredSkill(skills.TailorStoreOptions{
+			RepoRoot:         repo,
+			Config:           cfg,
+			StorageOverride:  string(skills.TailoredStorageCache),
+			CacheDirOverride: cacheDir,
+		}, cachedDomain, cachedSkill); err != nil {
+			t.Fatalf("WriteTailoredSkill(cache %s): %v", cachedDomain, err)
+		}
 	}
 	// Tier 4: triage remains unmatched -> tailor_required.
 
@@ -4497,9 +4499,10 @@ func TestPrepareSweepTailoredSpecialistsLiveContextAndOverlay(t *testing.T) {
 	for _, want := range []string{
 		"## Live Repo-Context Packet",
 		"## Per-Task Focus Overlay",
+		"## Coordinator Binding & Self-Recommendation",
 		"## Recommended Specialist Bindings",
 		"## Tailored Specialist Actions",
-		"| `backend` | `stewardkit-tailored-backend` | `repo` [tailored] |",
+		"| `systems-cli` | `stewardkit-tailored-systems-cli` | `repo` [tailored] |",
 		"| `code-review` | `agency-code-reviewer` | `installed` |",
 		"| `git-workflow` | `stewardkit-tailored-git-workflow` | `cache` [tailored] |",
 		"| `triage` | _tailor required_ | `tailor_required` (`unmatched`) |",
@@ -4846,10 +4849,17 @@ func redundantFlag(x int) bool {
 			len(rep.SimplifyReport.RedundancyPatterns) == 0 {
 			t.Fatalf("expected findings across all 4 detectors, got %+v", rep.SimplifyReport)
 		}
-		if rep.SpecialistRouting == nil || len(rep.SpecialistRouting.Domains) != 2 ||
-			rep.SpecialistRouting.Domains[0].Domain != "refactoring" ||
-			rep.SpecialistRouting.Domains[1].Domain != "triage" {
-			t.Errorf("expected [refactoring, triage] routing, got %+v", rep.SpecialistRouting)
+		if rep.SpecialistRouting == nil {
+			t.Fatalf("expected non-nil SpecialistRouting for diff-scoped --simplify")
+		}
+		gotDomains := make(map[string]bool, len(rep.SpecialistRouting.Domains))
+		for _, d := range rep.SpecialistRouting.Domains {
+			gotDomains[d.Domain] = true
+		}
+		for _, wantDom := range []string{"refactoring", "triage", "code-review", "systems-cli", "git-workflow"} {
+			if !gotDomains[wantDom] {
+				t.Errorf("diff-scoped --simplify missing required domain %q; got %+v", wantDom, rep.SpecialistRouting.Domains)
+			}
 		}
 		for _, want := range []string{
 			"## Simplification & Deduplication Candidates",
@@ -6942,12 +6952,19 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 			if pass == sweepreceipt.PassTriage {
 				agentID = "triager-2"
 			}
-			stRes, err := sweepreceipt.StampPass(ctx, subDir, sweepreceipt.StampOptions{
-				BaseRef: "main",
-				Pass:    pass,
-				AgentID: agentID,
-				HomeDir: gHome,
-			})
+			stOpts := sweepreceipt.StampOptions{
+				BaseRef:     "main",
+				Pass:        pass,
+				AgentID:     agentID,
+				LoadedSkill: "tailored-" + pass,
+				ModelTier:   "flagship",
+				Effort:      "high",
+				HomeDir:     gHome,
+			}
+			if pass == sweepreceipt.PassSecurityAudit || pass == sweepreceipt.PassPerformanceAudit {
+				stOpts.SeverityTally = "0/0/0/0"
+			}
+			stRes, err := sweepreceipt.StampPass(ctx, subDir, stOpts)
 			if err != nil {
 				t.Fatalf("StampPass(%s from subDir): %v", pass, err)
 			}
@@ -8204,6 +8221,961 @@ func TestPrepareSweepWave4AGates(t *testing.T) {
 		}
 		if !repSimp.Dirty || !containsString(repSimp.DirtyFiles, "main.go") {
 			t.Errorf("simplify --scope Dirty=%v DirtyFiles=%v, want true containing main.go", repSimp.Dirty, repSimp.DirtyFiles)
+		}
+	})
+}
+
+func TestPrepareSweepVerifierReleaseTierMapAndHarnessFilter(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo := t.TempDir()
+	home := t.TempDir()
+	cacheDir := t.TempDir()
+
+	runGitTest(t, repo, "init", "-b", "main")
+	runGitTest(t, repo, "config", "user.email", "test@example.com")
+	runGitTest(t, repo, "config", "user.name", "Test User")
+	writeFile(t, filepath.Join(repo, "go.mod"), "module example.com/demo\n\ngo 1.24.0\n")
+	writeFile(t, filepath.Join(repo, "docs", "intent.md"), "# Intent\n")
+	writeFile(t, filepath.Join(repo, ".stewardkit.toml"), `[stewardkit]
+schema_version = 1
+profile = "strict"
+orchestration_mode = "subagents"
+harnesses = ["claude", "antigravity"]
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+verifier_audit_mode = "auto"
+release_audit_mode = "auto"
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0
+
+[stewardkit.specialists]
+tailor_missing = "auto"
+storage = "cache"
+`)
+	// Personal tier_map in local config with two harnesses.
+	writeFile(t, filepath.Join(repo, ".stewardkit.local.toml"), `[stewardkit.specialists]
+model_routing = "recommended"
+coordinator_model_routing = "advisory"
+
+[stewardkit.specialists.tier_map.antigravity]
+lightweight = "Gemini Hydrogen (Low)"
+standard = ["Gemini Helium (Medium)", "Claude Sonnet (Medium)"]
+flagship = "Gemini Neon (High)"
+frontier = "Gemini Carbon (High)"
+
+[stewardkit.specialists.tier_map.claude]
+lightweight = "haiku"
+standard = "sonnet"
+flagship = "opus"
+`)
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "init")
+	runGitTest(t, repo, "checkout", "-b", "feat/release-cli")
+
+	// Touch CLI + release surface so both verifier and release-manager trigger.
+	writeFile(t, filepath.Join(repo, "cmd", "demo", "main.go"), "package main\nfunc main() {}\n")
+	writeFile(t, filepath.Join(repo, "CHANGELOG.md"), "## v1.0.0\n- release\n")
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "cli and changelog")
+
+	rep, err := PrepareSweep(ctx, repo, SweepOptions{
+		HomeDir:          home,
+		DiskUsageFn:      ampleDisk,
+		SkipChecks:       true,
+		CacheDirOverride: cacheDir,
+		Harnesses:        []string{"claude"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep: %v", err)
+	}
+	if !rep.VerifierAuditEnabled || !rep.VerifierAuditRequired || len(rep.VerifierTriggers) == 0 {
+		t.Errorf("expected verifier audit triggered, got enabled=%v req=%v trigs=%+v", rep.VerifierAuditEnabled, rep.VerifierAuditRequired, rep.VerifierTriggers)
+	}
+	if !rep.ReleaseAuditEnabled || !rep.ReleaseAuditRequired || len(rep.ReleaseTriggers) == 0 {
+		t.Errorf("expected release audit triggered, got enabled=%v req=%v trigs=%+v", rep.ReleaseAuditEnabled, rep.ReleaseAuditRequired, rep.ReleaseTriggers)
+	}
+	if !containsString(rep.RequiredReviewPasses, "verifier") || !containsString(rep.RequiredReviewPasses, "release-manager") {
+		t.Errorf("RequiredReviewPasses missing verifier/release-manager: %v", rep.RequiredReviewPasses)
+	}
+	for _, want := range []string{
+		"## Verifier Audit Trigger",
+		"## Release Audit Trigger",
+		"## Coordinator Binding & Self-Recommendation",
+		"### Configured Harness Model Tier Map",
+		"| Domain | Matched Specialist | Source | Path | Score / Freshness | Model Tier | Effort |",
+		"--pass verifier",
+		"--pass release-manager",
+		"--model-tier ",
+		"--effort ",
+		"| `claude` |",
+	} {
+		if !strings.Contains(rep.BundleMarkdown, want) {
+			t.Errorf("bundle missing %q\n---\n%s", want, rep.BundleMarkdown)
+		}
+	}
+	// --harness claude filtered out antigravity from rendered tier_map.
+	if strings.Contains(rep.BundleMarkdown, "| `antigravity` |") {
+		t.Errorf("expected --harness claude to filter antigravity out of tier_map:\n%s", rep.BundleMarkdown)
+	}
+
+	// Invalid harness fails closed.
+	if _, err := PrepareSweep(ctx, repo, SweepOptions{
+		HomeDir:          home,
+		DiskUsageFn:      ampleDisk,
+		SkipChecks:       true,
+		CacheDirOverride: cacheDir,
+		Harnesses:        []string{"not-a-harness"},
+	}); err == nil {
+		t.Errorf("expected fail-closed error on unknown harness")
+	}
+
+	// Zero-change exit has zero verifier/release triggers and empty required_review_passes.
+	runGitTest(t, repo, "checkout", "-b", "feat/zero-change", "main")
+	zRep, err := PrepareSweep(ctx, repo, SweepOptions{
+		HomeDir:            home,
+		DiskUsageFn:        ampleDisk,
+		SkipChecks:         true,
+		ForceVerifierAudit: true,
+		ForceReleaseAudit:  true,
+		CacheDirOverride:   cacheDir,
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(zero-change): %v", err)
+	}
+	if !zRep.ZeroChangeExit || zRep.VerifierAuditRequired || zRep.ReleaseAuditRequired || len(zRep.RequiredReviewPasses) != 0 || zRep.SpecialistRouting != nil {
+		t.Errorf("zero-change exit should have zero triggers, [] passes, and nil routing, got z=%v ver=%v rel=%v passes=%v sr=%v",
+			zRep.ZeroChangeExit, zRep.VerifierAuditRequired, zRep.ReleaseAuditRequired, zRep.RequiredReviewPasses, zRep.SpecialistRouting)
+	}
+}
+
+func TestRenderCoordinatorCitationDynamicBacktickFence(t *testing.T) {
+	t.Parallel()
+
+	// Tailored coordinator binding whose name/path contain backticks must use
+	// dynamic multi-backtick fences (CommonMark §6.1) instead of breaking out of
+	// a fixed single-backtick span.
+	srTailored := &skills.DiffSkillRouting{
+		CoordinatorRecommendation: &skills.CoordinatorRecommendation{
+			Phase:  "routine",
+			Tier:   "standard",
+			Effort: "medium",
+			Reason: "routine orchestration",
+			Binding: &skills.DomainSkillMatchJSON{
+				Domain:  "coordinator",
+				Matched: true,
+				Source:  "repo",
+				TailoredSkill: &skills.TailoredSkillBinding{
+					Name:    "coord`injected`skill",
+					Domain:  "coordinator",
+					Path:    ".stewardkit/specialists/coord``dir/SKILL.md",
+					Storage: "repo",
+				},
+			},
+		},
+	}
+	tailoredOut := strings.Join(renderCoordinatorRecommendationLines(srTailored, "standard"), "\n")
+	wantTailoredCite := "```Loaded skill: coord`injected`skill (.stewardkit/specialists/coord``dir/SKILL.md) [tailored]```"
+	if !strings.Contains(tailoredOut, wantTailoredCite) {
+		t.Errorf("tailored coordinator citation broke CommonMark inline-code fence:\ngot:\n%s\nwant substring:\n%s", tailoredOut, wantTailoredCite)
+	}
+
+	// Installed coordinator binding with backticks in name/path also uses dynamic fence.
+	srInstalled := &skills.DiffSkillRouting{
+		CoordinatorRecommendation: &skills.CoordinatorRecommendation{
+			Phase:  "routine",
+			Tier:   "standard",
+			Effort: "medium",
+			Reason: "routine orchestration",
+			Binding: &skills.DomainSkillMatchJSON{
+				Domain:  "coordinator",
+				Matched: true,
+				Source:  "installed",
+				Matches: []skills.SkillMatchJSON{
+					{
+						Name: "inst`coord",
+						Path: "/skills/inst`coord/SKILL.md",
+					},
+				},
+			},
+		},
+	}
+	installedOut := strings.Join(renderCoordinatorRecommendationLines(srInstalled, "strict"), "\n")
+	wantInstalledCite := "``Loaded skill: inst`coord (/skills/inst`coord/SKILL.md)``"
+	if !strings.Contains(installedOut, wantInstalledCite) {
+		t.Errorf("installed coordinator citation broke CommonMark inline-code fence:\ngot:\n%s\nwant substring:\n%s", installedOut, wantInstalledCite)
+	}
+}
+
+func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	repo := t.TempDir()
+	cacheDir := t.TempDir()
+
+	runGitTest(t, repo, "init", "-b", "main")
+	runGitTest(t, repo, "config", "user.email", "test@example.com")
+	runGitTest(t, repo, "config", "user.name", "Test User")
+	// Write a standard-profile project repo so routine Turn 0 wouldn't escalate without open findings or freeze.
+	writeFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"auto\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+	writeFile(t, filepath.Join(repo, ".stewardkit.local.toml"), "[stewardkit.specialists.tier_map.claude]\nlightweight = [\"c-lite\"]\nstandard = [\"c-std\"]\nflagship = [\"c-flag\"]\nfrontier = [\"c-front\"]\n")
+	writeFile(t, filepath.Join(repo, "src", "app.go"), "package app\n\nfunc Run() int { return 1 }\n")
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "init")
+
+	runGitTest(t, repo, "checkout", "-b", "feat/round1-signals")
+	writeFile(t, filepath.Join(repo, "src", "app.go"), "package app\n\nfunc Run() int { return 2 }\n")
+	if _, err := findings.RecordFinding(ctx, repo, findings.RecordOptions{
+		FindingID: "F-1",
+		Status:    "Open",
+		Summary:   "Open Round-1 finding",
+		Triage:    "Keep",
+		Bar:       "Bug",
+		HomeDir:   home,
+	}); err != nil {
+		t.Fatalf("RecordFinding: %v", err)
+	}
+	runGitTest(t, repo, "add", "-A")
+	runGitTest(t, repo, "commit", "-m", "feat: touch app with open finding")
+
+	// 1. Round 1 (PrevSHA == nil) with open finding + Freeze: true escalates coordinator and renders inline tier_map models & Min Floor.
+	rep, err := PrepareSweep(ctx, repo, SweepOptions{
+		HomeDir:          home,
+		DiskUsageFn:      ampleDisk,
+		SkipChecks:       true,
+		Freeze:           true,
+		CacheDirOverride: cacheDir,
+		Harnesses:        []string{"claude"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(round1+freeze): %v", err)
+	}
+	if rep.SpecialistRouting == nil || rep.SpecialistRouting.CoordinatorRecommendation == nil {
+		t.Fatalf("expected non-nil CoordinatorRecommendation")
+	}
+	rec := rep.SpecialistRouting.CoordinatorRecommendation
+	if rec.Phase != "escalated" {
+		t.Errorf("CoordinatorRecommendation.Phase = %q, want escalated", rec.Phase)
+	}
+	if !strings.Contains(rec.Reason, "open findings active") {
+		t.Errorf("CoordinatorRecommendation.Reason = %q, want mention of open findings active", rec.Reason)
+	}
+	if !strings.Contains(rec.Reason, "active sweep freeze") {
+		t.Errorf("CoordinatorRecommendation.Reason = %q, want mention of active sweep freeze", rec.Reason)
+	}
+	for _, want := range []string{
+		"- **Configured Coordinator Models (`tier_map`):** `claude`: `c-flag`",
+		"- **Coordinator Action:** Phase escalated",
+		"| Domain | Matched Specialist | Source | Path | Score / Freshness | Model Tier | Effort | Min Floor | Resolved Models |",
+		"`claude`: `c-flag`",
+	} {
+		if !strings.Contains(rep.BundleMarkdown, want) {
+			t.Errorf("handoff bundle missing %q\n---\n%s", want, rep.BundleMarkdown)
+		}
+	}
+
+	// 2. Profile-calibrated Coordinator Action + optional tier_map / coordinator tailor hints when absent.
+	bareSR := &skills.DiffSkillRouting{
+		CoordinatorRecommendation: &skills.CoordinatorRecommendation{
+			Phase:  "routine",
+			Tier:   "standard",
+			Effort: "medium",
+			Reason: "routine orchestration",
+		},
+	}
+	strictText := strings.Join(renderCoordinatorRecommendationLines(bareSR, "strict"), "\n")
+	if !strings.Contains(strictText, "pause and verify with the user") || !strings.Contains(strictText, "Turn 0 and phase escalation") {
+		t.Errorf("strict Coordinator Action mismatch:\n%s", strictText)
+	}
+	if !strings.Contains(strictText, "stewardkit user-config set-tier --harness <id> --tier <tier> --model <model>") || !strings.Contains(strictText, "stewardkit skills tailor-brief --domain coordinator") {
+		t.Errorf("expected optional tier_map (with valid flag syntax) and coordinator tailor hints when absent:\n%s", strictText)
+	}
+	stdRoutineText := strings.Join(renderCoordinatorRecommendationLines(bareSR, "standard"), "\n")
+	if !strings.Contains(stdRoutineText, "1-line self-recommendation") || !strings.Contains(stdRoutineText, "pause and verify with the user on phase escalation") {
+		t.Errorf("standard routine Coordinator Action mismatch:\n%s", stdRoutineText)
+	}
+	lightText := strings.Join(renderCoordinatorRecommendationLines(bareSR, "light"), "\n")
+	if !strings.Contains(lightText, "never pause under `light` profile") {
+		t.Errorf("light Coordinator Action mismatch:\n%s", lightText)
+	}
+
+	// 3. RenderBaselineBundle renders Coordinator Binding & Tier Map ONCE at top rather than inside every chunk.
+	chunkRouting := rep.SpecialistRouting
+	baselineMD := RenderBaselineBundle(BaselineRenderInput{
+		Mode:              "project",
+		Profile:           "strict",
+		Branch:            "feat/round1-signals",
+		HeadSHA:           rep.HeadSHA,
+		TotalTrackedFiles: 2,
+		TotalBytes:        200,
+		MaxBytes:          100000,
+		OrchestrationMode: "auto",
+		Chunks: []BaselineChunk{
+			{Index: 1, Subsystem: "pkg/a", Files: []string{"pkg/a/a.go"}, TotalBytes: 100, SpecialistRouting: chunkRouting},
+			{Index: 2, Subsystem: "pkg/b", Files: []string{"pkg/b/b.go"}, TotalBytes: 100, SpecialistRouting: chunkRouting},
+		},
+	})
+	if count := strings.Count(baselineMD, "Coordinator Binding & Self-Recommendation"); count != 1 {
+		t.Errorf("baseline bundle rendered Coordinator Binding %d times, want exactly 1", count)
+	}
+	if count := strings.Count(baselineMD, "Configured Harness Model Tier Map"); count != 1 {
+		t.Errorf("baseline bundle rendered Tier Map %d times, want exactly 1", count)
+	}
+	if strings.Contains(baselineMD, "#### Coordinator Binding & Self-Recommendation") {
+		t.Errorf("baseline bundle must not repeat Coordinator Binding inside subsystem chunks")
+	}
+
+	// 4. Frozen bundle includes Whole-Class Sibling Enumeration Mandate in Per-Task Focus Overlay
+	//    AND in Required Review Passes even when --no-skills omits Per-Task Focus Overlay.
+	if !strings.Contains(rep.BundleMarkdown, "**Whole-Class Sibling Enumeration Mandate:**") {
+		t.Errorf("frozen handoff bundle missing Whole-Class Sibling Enumeration Mandate:\n%s", rep.BundleMarkdown)
+	}
+	noSkillsMD := RenderHandoffBundle(HandoffRenderInput{
+		Mode:                 "project",
+		Profile:              "strict",
+		Branch:               "feat/no-skills-mandate",
+		BaseRef:              "main",
+		BaseSHA:              rep.BaseSHA,
+		HeadSHA:              rep.HeadSHA,
+		RequiredReviewPasses: []string{"code-review", "triage"},
+		SpecialistRouting:    nil,
+	})
+	if !strings.Contains(noSkillsMD, "## Required Review Passes") || !strings.Contains(noSkillsMD, "**Whole-Class Sibling Enumeration Mandate:**") {
+		t.Errorf("--no-skills frozen handoff bundle missing Whole-Class Sibling Enumeration Mandate in Required Review Passes:\n%s", noSkillsMD)
+	}
+
+	// 5. Pre-commit bundle computes bounded SiblingSurface and renders Mandatory Sibling-Class Verification Gate.
+	t.Run("pre_commit_sibling_class_verification_gate", func(t *testing.T) {
+		preHome, preRepo := initProjectRepo(t, t.TempDir(), nil)
+		writeFile(t, filepath.Join(preRepo, "pkg", "a.go"), "package pkg\nfunc A() int { return 1 }\n")
+		writeFile(t, filepath.Join(preRepo, "pkg", "sibling.go"), "package pkg\nfunc Sib() int { return 2 }\n")
+		writeFile(t, filepath.Join(preRepo, "pkg", "asset.png"), "not-a-text-file")
+		runGitTest(t, preRepo, "add", "pkg")
+		runGitTest(t, preRepo, "commit", "-m", "add pkg files")
+		runGitTest(t, preRepo, "checkout", "-b", "feat/sibling-gate")
+		writeFile(t, filepath.Join(preRepo, "pkg", "a.go"), "package pkg\nfunc A() int { return 42 }\n")
+
+		preRep, err := PrepareSweep(context.Background(), preRepo, SweepOptions{
+			PreCommit:     true,
+			IncludeSkills: Bool(false),
+			SkipChecks:    true,
+			HomeDir:       preHome,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--pre-commit): %v", err)
+		}
+		for _, want := range []string{
+			"## Mandatory Sibling-Class Verification Gate",
+			"Sibling-Class Coverage Table",
+			"--siblings-checked <N>",
+			"`pkg`",
+			"`pkg/sibling.go`",
+		} {
+			if !strings.Contains(preRep.BundleMarkdown, want) {
+				t.Errorf("pre-commit bundle missing %q:\n%s", want, preRep.BundleMarkdown)
+			}
+		}
+		if strings.Contains(preRep.BundleMarkdown, "`pkg/asset.png`") {
+			t.Errorf("pre-commit sibling surface should exclude binary asset.png:\n%s", preRep.BundleMarkdown)
+		}
+		if len(preRep.SiblingSurface) != 1 || preRep.SiblingSurface[0].Directory != "pkg" || len(preRep.SiblingSurface[0].SiblingFiles) != 1 || preRep.SiblingSurface[0].SiblingFiles[0] != "pkg/sibling.go" {
+			t.Errorf("unexpected SiblingSurface: %+v", preRep.SiblingSurface)
+		}
+		payload := preRep.ToJSONPayload()
+		if len(payload.SiblingSurface) != 1 {
+			t.Errorf("expected JSON payload SiblingSurface len=1, got %+v", payload.SiblingSurface)
+		}
+	})
+
+	t.Run("C1_pre_commit_spec_and_skill_contract_drift_alert", func(t *testing.T) {
+		md := RenderPreCommitBundle(PreCommitRenderInput{
+			Mode:    "project",
+			Profile: "strict",
+			Branch:  "feat/contract-check",
+			BaseRef: "main",
+			ReviewableFiles: []ChangedFile{
+				{Status: "M", Path: "internal/hooks/guard.go"},
+				{Status: "M", Path: "skills/steward-init/SKILL.md"},
+				{Status: "M", Path: "rules/AGENTS.md"},
+				{Status: "M", Path: "pkg/normal.go"},
+			},
+			DiffStat: " 4 files changed",
+			DiffText: "diff --git a/rules/AGENTS.md b/rules/AGENTS.md\n",
+		})
+		for _, want := range []string{
+			"## Spec & Skill-Contract Drift Alert",
+			"`internal/hooks/guard.go`",
+			"`skills/steward-init/SKILL.md`",
+			"`rules/AGENTS.md`",
+			"MUST return **`FAIL`**",
+			"explicit owner approval",
+		} {
+			if !strings.Contains(md, want) {
+				t.Errorf("pre-commit bundle missing %q:\n%s", want, md)
+			}
+		}
+
+		nonContractMD := RenderPreCommitBundle(PreCommitRenderInput{
+			Mode:    "project",
+			Profile: "strict",
+			Branch:  "feat/normal-code",
+			BaseRef: "main",
+			ReviewableFiles: []ChangedFile{
+				{Status: "M", Path: "internal/sweepprep/render.go"},
+				{Status: "M", Path: "pkg/normal.go"},
+			},
+			DiffStat: " 2 files changed",
+			DiffText: "diff --git a/pkg/normal.go b/pkg/normal.go\n",
+		})
+		if strings.Contains(nonContractMD, "## Spec & Skill-Contract Drift Alert") {
+			t.Errorf("unexpected Spec & Skill-Contract Drift Alert for non-contract paths:\n%s", nonContractMD)
+		}
+	})
+
+	t.Run("B9_same_spot_conflict_and_kept_security_findings_helpers", func(t *testing.T) {
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		runGitTest(t, repo, "checkout", "-b", "feat/b9-signals")
+		writeFile(t, filepath.Join(repo, "pkg", "worker.go"), "package pkg\nfunc Work() int { return 1 }\n")
+		runGitTest(t, repo, "add", "pkg/worker.go")
+		runGitTest(t, repo, "commit", "-m", "add worker")
+
+		rep, err := PrepareSweep(context.Background(), repo, SweepOptions{
+			SkipChecks:       true,
+			SameSpotConflict: true,
+			HomeDir:          home,
+			DiskUsageFn:      ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(SameSpotConflict): %v", err)
+		}
+		if rep.SpecialistRouting == nil || rep.SpecialistRouting.CoordinatorRecommendation == nil {
+			t.Fatalf("expected SpecialistRouting.CoordinatorRecommendation, got %+v", rep.SpecialistRouting)
+		}
+		if rep.SpecialistRouting.CoordinatorRecommendation.Phase != "escalated" {
+			t.Errorf("CoordinatorRecommendation.Phase = %q, want escalated for SameSpotConflict", rep.SpecialistRouting.CoordinatorRecommendation.Phase)
+		}
+
+		// End-to-end findings.ListFindings test for hasOpenSecurityFinding against real docs/findings.md ledgers.
+		t.Run("hasOpenSecurityFinding_end_to_end_ledger", func(t *testing.T) {
+			cases := []struct {
+				name   string
+				ledger string
+				want   bool
+			}{
+				{
+					name:   "open_security_finding_bar_3",
+					ledger: "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `SEC-1` | Keep | Bar #3 (High) | Open | Missing root confinement |\n",
+					want:   true,
+				},
+				{
+					name:   "followup_security_finding",
+					ledger: "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `F-2` | Keep | Bar #1 | Follow-up | Harden security header validation |\n",
+					want:   true,
+				},
+				{
+					name:   "closed_fixed_security_finding",
+					ledger: "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `SEC-3` | Keep | Bar #3 (High) | Fixed | Resolved security token leak |\n",
+					want:   false,
+				},
+				{
+					name:   "dropped_security_finding",
+					ledger: "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `SEC-4` | Dropped | Bar #3 (High) | Dropped | Hypothetical threat — Dropped: out of trust boundary |\n",
+					want:   false,
+				},
+				{
+					name:   "open_non_security_finding",
+					ledger: "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `F-5` | Keep | Bar #1 | Open | Off-by-one in pagination cursor |\n",
+					want:   false,
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					fRepo := t.TempDir()
+					if err := os.WriteFile(filepath.Join(fRepo, config.ConfigFilename), []byte("[stewardkit]\nschema_version = 1\nprofile = \"strict\"\n"), 0o644); err != nil {
+						t.Fatalf("write config: %v", err)
+					}
+					if err := os.MkdirAll(filepath.Join(fRepo, "docs"), 0o755); err != nil {
+						t.Fatalf("mkdir docs: %v", err)
+					}
+					if err := os.WriteFile(filepath.Join(fRepo, "docs", "findings.md"), []byte(tc.ledger), 0o644); err != nil {
+						t.Fatalf("write findings.md: %v", err)
+					}
+					listRes, err := findings.ListFindings(context.Background(), fRepo, findings.ListOptions{HomeDir: t.TempDir()})
+					if err != nil {
+						t.Fatalf("findings.ListFindings(%s): %v", tc.name, err)
+					}
+					if len(listRes.Items) == 0 {
+						t.Fatalf("findings.ListFindings(%s) parsed 0 items", tc.name)
+					}
+					if got := findings.HasOpenSecurityFinding(listRes.Items); got != tc.want {
+						t.Errorf("findings.HasOpenSecurityFinding(%s, items=%+v) = %v, want %v", tc.name, listRes.Items, got, tc.want)
+					}
+				})
+			}
+		})
+		if !receiptHasKeptSecurityFindings(&sweepreceipt.SweepReceipt{
+			Stamps: []sweepreceipt.PassStamp{{Pass: sweepreceipt.PassSecurityAudit, Findings: 1, SeverityTally: "0/1/0/0"}},
+		}) {
+			t.Errorf("receiptHasKeptSecurityFindings should return true when security-audit stamp has findings > 0")
+		}
+		if !receiptHasKeptSecurityFindings(&sweepreceipt.SweepReceipt{
+			Stamps: []sweepreceipt.PassStamp{{Pass: sweepreceipt.PassSecurityAudit, Findings: -1, SeverityTally: "0/0/0/0"}},
+		}) {
+			t.Errorf("receiptHasKeptSecurityFindings should return true when security-audit stamp has negative findings")
+		}
+		if receiptHasKeptSecurityFindings(&sweepreceipt.SweepReceipt{
+			Stamps: []sweepreceipt.PassStamp{{Pass: sweepreceipt.PassSecurityAudit, Findings: 0, SeverityTally: "0/0/0/0"}},
+		}) {
+			t.Errorf("receiptHasKeptSecurityFindings should return false for clean 0/0/0/0 security-audit stamp")
+		}
+		if got := inferSweepRound("abc1234", &findings.FindingsListResult{
+			NonConvergenceWarnings: []findings.NonConvergenceWarning{{Rounds: []int{1, 2}}},
+		}); got != 3 {
+			t.Errorf("inferSweepRound(prevSHA, R1-R2) = %d, want 3", got)
+		}
+		if got := inferSweepRound("abc1234", nil); got != 2 {
+			t.Errorf("inferSweepRound(prevSHA, nil) = %d, want 2", got)
+		}
+	})
+
+	t.Run("C3_user_config_warnings_surfaced_near_tier_map", func(t *testing.T) {
+		warnings := []string{
+			"user_config_masked: XDG_CONFIG_HOME points to temp dir /tmp/.config with no stewardkit/config.toml",
+			"user_config_inaccessible: permission denied reading ~/.config/stewardkit/config.toml",
+		}
+		sr := &skills.DiffSkillRouting{
+			CoordinatorRecommendation: &skills.CoordinatorRecommendation{
+				Phase:  "routine",
+				Tier:   "standard",
+				Effort: "medium",
+				Reason: "routine orchestration",
+			},
+		}
+
+		handoffMD := RenderHandoffBundle(HandoffRenderInput{
+			Mode:              "project",
+			Profile:           "strict",
+			Branch:            "feat/c3",
+			BaseRef:           "main",
+			SpecialistRouting: sr,
+			ConfigWarnings:    warnings,
+		})
+		for _, want := range []string{
+			"> **Warning (User Config):** user_config_masked:",
+			"> **Warning (User Config):** user_config_inaccessible:",
+		} {
+			if !strings.Contains(handoffMD, want) {
+				t.Errorf("RenderHandoffBundle missing %q:\n%s", want, handoffMD)
+			}
+		}
+
+		preCommitMD := RenderPreCommitBundle(PreCommitRenderInput{
+			Mode:              "project",
+			Profile:           "strict",
+			Branch:            "feat/c3",
+			BaseRef:           "main",
+			SpecialistRouting: nil,
+			ConfigWarnings:    warnings,
+		})
+		if !strings.Contains(preCommitMD, "## User Config Warnings") || !strings.Contains(preCommitMD, "user_config_masked:") {
+			t.Errorf("RenderPreCommitBundle(--no-skills) missing User Config Warnings:\n%s", preCommitMD)
+		}
+
+		t.Run("baseline_and_simplify_scope_render_warnings", func(t *testing.T) {
+			wantWarnings := []string{
+				"> **Warning (User Config):** user_config_masked:",
+				"> **Warning (User Config):** user_config_inaccessible:",
+			}
+
+			baselineWithSkillsMD := RenderBaselineBundle(BaselineRenderInput{
+				Mode:              "project",
+				Profile:           "strict",
+				Branch:            "feat/c3",
+				HeadSHA:           "deadbeef",
+				Chunks:            []BaselineChunk{{Index: 1, Subsystem: "pkg", Files: []string{"pkg/a.go"}, SpecialistRouting: sr}},
+				SpecialistRouting: sr,
+				ConfigWarnings:    warnings,
+			})
+			for _, want := range wantWarnings {
+				if !strings.Contains(baselineWithSkillsMD, want) {
+					t.Errorf("RenderBaselineBundle(with skills) missing %q:\n%s", want, baselineWithSkillsMD)
+				}
+			}
+
+			baselineNoSkillsMD := RenderBaselineBundle(BaselineRenderInput{
+				Mode:           "project",
+				Profile:        "strict",
+				Branch:         "feat/c3",
+				HeadSHA:        "deadbeef",
+				ConfigWarnings: warnings,
+			})
+			if !strings.Contains(baselineNoSkillsMD, "## User Config Warnings") {
+				t.Errorf("RenderBaselineBundle(--no-skills) missing ## User Config Warnings:\n%s", baselineNoSkillsMD)
+			}
+			for _, want := range wantWarnings {
+				if !strings.Contains(baselineNoSkillsMD, want) {
+					t.Errorf("RenderBaselineBundle(--no-skills) missing %q:\n%s", want, baselineNoSkillsMD)
+				}
+			}
+
+			simplifyWithSkillsMD := renderSimplifyScopeBundle(simplifyScopeRenderInput{
+				Mode:              "project",
+				Profile:           "strict",
+				Branch:            "feat/c3",
+				HeadSHA:           "deadbeef",
+				SpecialistRouting: sr,
+				ConfigWarnings:    warnings,
+			})
+			for _, want := range wantWarnings {
+				if !strings.Contains(simplifyWithSkillsMD, want) {
+					t.Errorf("renderSimplifyScopeBundle(with skills) missing %q:\n%s", want, simplifyWithSkillsMD)
+				}
+			}
+
+			simplifyNoSkillsMD := renderSimplifyScopeBundle(simplifyScopeRenderInput{
+				Mode:           "project",
+				Profile:        "strict",
+				Branch:         "feat/c3",
+				HeadSHA:        "deadbeef",
+				ConfigWarnings: warnings,
+			})
+			if !strings.Contains(simplifyNoSkillsMD, "## User Config Warnings") {
+				t.Errorf("renderSimplifyScopeBundle(--no-skills) missing ## User Config Warnings:\n%s", simplifyNoSkillsMD)
+			}
+			for _, want := range wantWarnings {
+				if !strings.Contains(simplifyNoSkillsMD, want) {
+					t.Errorf("renderSimplifyScopeBundle(--no-skills) missing %q:\n%s", want, simplifyNoSkillsMD)
+				}
+			}
+		})
+
+		t.Run("PrepareBaselineSweep_and_prepareSimplifyScopeSweep_user_config_masked", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("XDG_CONFIG_HOME masking check is POSIX-only")
+			}
+			home, repo := initProjectRepo(t, t.TempDir(), nil)
+			writeFile(t, filepath.Join(repo, "pkg", "worker.go"), "package pkg\nfunc Work() int { return 1 }\n")
+			runGitTest(t, repo, "add", "pkg/worker.go")
+			runGitTest(t, repo, "commit", "-m", "add worker")
+
+			maskedXDG := filepath.Join(t.TempDir(), "masked-xdg")
+			if err := os.MkdirAll(maskedXDG, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", home)
+			t.Setenv("XDG_CONFIG_HOME", maskedXDG)
+
+			noSkills := false
+			baseRep, err := PrepareBaselineSweep(context.Background(), repo, BaselineOptions{
+				SkipChecks:  true,
+				DiskUsageFn: ampleDisk,
+			})
+			if err != nil {
+				t.Fatalf("PrepareBaselineSweep(with skills): %v", err)
+			}
+			if !strings.Contains(baseRep.BundleMarkdown, "> **Warning (User Config):** user_config_masked:") {
+				t.Errorf("PrepareBaselineSweep(with skills) missing user_config_masked warning:\n%s", baseRep.BundleMarkdown)
+			}
+
+			baseNoSkillsRep, err := PrepareBaselineSweep(context.Background(), repo, BaselineOptions{
+				SkipChecks:    true,
+				IncludeSkills: &noSkills,
+				DiskUsageFn:   ampleDisk,
+			})
+			if err != nil {
+				t.Fatalf("PrepareBaselineSweep(--no-skills): %v", err)
+			}
+			if !strings.Contains(baseNoSkillsRep.BundleMarkdown, "## User Config Warnings") ||
+				!strings.Contains(baseNoSkillsRep.BundleMarkdown, "> **Warning (User Config):** user_config_masked:") {
+				t.Errorf("PrepareBaselineSweep(--no-skills) missing user_config_masked warning:\n%s", baseNoSkillsRep.BundleMarkdown)
+			}
+
+			simpRep, err := prepareSimplifyScopeSweep(context.Background(), repo, SweepOptions{
+				SkipChecks:  true,
+				Simplify:    true,
+				ScopePaths:  []string{"pkg/worker.go"},
+				DiskUsageFn: ampleDisk,
+			})
+			if err != nil {
+				t.Fatalf("prepareSimplifyScopeSweep(with skills): %v", err)
+			}
+			if !strings.Contains(simpRep.BundleMarkdown, "> **Warning (User Config):** user_config_masked:") {
+				t.Errorf("prepareSimplifyScopeSweep(with skills) missing user_config_masked warning:\n%s", simpRep.BundleMarkdown)
+			}
+
+			simpNoSkillsRep, err := prepareSimplifyScopeSweep(context.Background(), repo, SweepOptions{
+				SkipChecks:    true,
+				Simplify:      true,
+				ScopePaths:    []string{"pkg/worker.go"},
+				IncludeSkills: &noSkills,
+				DiskUsageFn:   ampleDisk,
+			})
+			if err != nil {
+				t.Fatalf("prepareSimplifyScopeSweep(--no-skills): %v", err)
+			}
+			if !strings.Contains(simpNoSkillsRep.BundleMarkdown, "## User Config Warnings") ||
+				!strings.Contains(simpNoSkillsRep.BundleMarkdown, "> **Warning (User Config):** user_config_masked:") {
+				t.Errorf("prepareSimplifyScopeSweep(--no-skills) missing user_config_masked warning:\n%s", simpNoSkillsRep.BundleMarkdown)
+			}
+		})
+	})
+}
+
+func TestRenderCoordinatorModelRoutingActionMatrix(t *testing.T) {
+	t.Parallel()
+
+	type tc struct {
+		name           string
+		routing        string
+		profile        string
+		phase          string
+		wantSubstrings []string
+		forbid         []string
+	}
+	cases := []tc{
+		{
+			name:    "off_light",
+			routing: "off",
+			profile: "light",
+			phase:   "routine",
+			forbid:  []string{"- **Coordinator Action:**", "pause and verify"},
+		},
+		{
+			name:    "off_standard_escalated",
+			routing: "off",
+			profile: "standard",
+			phase:   "escalated",
+			forbid:  []string{"- **Coordinator Action:**", "pause and verify"},
+		},
+		{
+			name:    "off_strict_escalated",
+			routing: "off",
+			profile: "strict",
+			phase:   "escalated",
+			forbid:  []string{"- **Coordinator Action:**", "pause and verify"},
+		},
+		{
+			name:           "auto_light",
+			routing:        "auto",
+			profile:        "light",
+			phase:          "routine",
+			wantSubstrings: []string{"- **Coordinator Action:**", "1-line model/effort note only", "never pause under `light` profile"},
+			forbid:         []string{"Switch your active model/effort losslessly", "pausing and verifying"},
+		},
+		{
+			name:           "auto_standard_routine",
+			routing:        "auto",
+			profile:        "standard",
+			phase:          "routine",
+			wantSubstrings: []string{"- **Coordinator Action:**", "Switch your active model/effort losslessly where natively supported", "1-line self-recommendation on routine Turn 0"},
+		},
+		{
+			name:           "auto_standard_escalated",
+			routing:        "auto",
+			profile:        "standard",
+			phase:          "escalated",
+			wantSubstrings: []string{"- **Coordinator Action:** Phase escalated", "switch your active model/effort losslessly where natively supported", "degrade to **pausing and verifying with the user**"},
+		},
+		{
+			name:           "auto_strict_routine",
+			routing:        "auto",
+			profile:        "strict",
+			phase:          "routine",
+			wantSubstrings: []string{"- **Coordinator Action:**", "Switch your active model/effort losslessly where natively supported", "Turn 0 or phase escalation", "degrade to **pausing and verifying with the user**"},
+		},
+		{
+			name:           "advisory_light",
+			routing:        "advisory",
+			profile:        "light",
+			phase:          "routine",
+			wantSubstrings: []string{"- **Coordinator Action:**", "1-line self-recommendation", "never pause under `light` profile"},
+			forbid:         []string{"Switch your active model/effort losslessly"},
+		},
+		{
+			name:           "advisory_standard_routine",
+			routing:        "advisory",
+			profile:        "standard",
+			phase:          "routine",
+			wantSubstrings: []string{"- **Coordinator Action:**", "1-line self-recommendation", "pause and verify with the user on phase escalation"},
+			forbid:         []string{"Switch your active model/effort losslessly"},
+		},
+		{
+			name:           "advisory_standard_escalated",
+			routing:        "advisory",
+			profile:        "standard",
+			phase:          "escalated",
+			wantSubstrings: []string{"- **Coordinator Action:** Phase escalated", "**pause and verify with the user**"},
+			forbid:         []string{"switch your active model/effort losslessly"},
+		},
+		{
+			name:           "advisory_strict_routine",
+			routing:        "advisory",
+			profile:        "strict",
+			phase:          "routine",
+			wantSubstrings: []string{"- **Coordinator Action:**", "**pause and verify with the user**", "Turn 0 and phase escalation"},
+			forbid:         []string{"Switch your active model/effort losslessly"},
+		},
+		{
+			name:           "empty_default_strict",
+			routing:        "",
+			profile:        "strict",
+			phase:          "routine",
+			wantSubstrings: []string{"- **Coordinator Action:**", "**pause and verify with the user**", "Turn 0 and phase escalation"},
+			forbid:         []string{"Switch your active model/effort losslessly"},
+		},
+	}
+
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			sr := &skills.DiffSkillRouting{
+				CoordinatorModelRouting: c.routing,
+				CoordinatorRecommendation: &skills.CoordinatorRecommendation{
+					Phase:  c.phase,
+					Tier:   "flagship",
+					Effort: "high",
+					Reason: "test reason",
+				},
+			}
+
+			bundles := map[string]string{
+				"RenderHandoffBundle": RenderHandoffBundle(HandoffRenderInput{
+					Mode:              "project",
+					Profile:           c.profile,
+					OrchestrationMode: "auto",
+					Branch:            "feat/test",
+					BaseRef:           "main",
+					BaseSHA:           "aaaa1111",
+					HeadSHA:           "bbbb2222",
+					SpecialistRouting: sr,
+				}),
+				"RenderBaselineBundle": RenderBaselineBundle(BaselineRenderInput{
+					Mode:              "project",
+					Profile:           c.profile,
+					OrchestrationMode: "auto",
+					Branch:            "feat/test",
+					HeadSHA:           "bbbb2222",
+					Chunks: []BaselineChunk{
+						{Index: 1, Subsystem: "pkg/a", Files: []string{"pkg/a/a.go"}, TotalBytes: 10, SpecialistRouting: sr},
+					},
+				}),
+				"RenderPreCommitBundle": RenderPreCommitBundle(PreCommitRenderInput{
+					Mode:              "project",
+					Profile:           c.profile,
+					OrchestrationMode: "auto",
+					Branch:            "feat/test",
+					BaseRef:           "main",
+					BaseSHA:           "aaaa1111",
+					HeadSHA:           "bbbb2222",
+					SpecialistRouting: sr,
+				}),
+				"renderSimplifyScopeBundle": renderSimplifyScopeBundle(simplifyScopeRenderInput{
+					Mode:              "project",
+					Profile:           c.profile,
+					OrchestrationMode: "auto",
+					Branch:            "feat/test",
+					HeadSHA:           "bbbb2222",
+					SpecialistRouting: sr,
+				}),
+			}
+
+			for rendererName, md := range bundles {
+				for _, want := range c.wantSubstrings {
+					if !strings.Contains(md, want) {
+						t.Errorf("%s (%s): missing %q", rendererName, c.name, want)
+					}
+				}
+				for _, bad := range c.forbid {
+					if strings.Contains(md, bad) {
+						t.Errorf("%s (%s): unexpectedly contained %q", rendererName, c.name, bad)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestPrepareBaselineSweepSingleVsMultiChunkEscalation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("single_chunk_without_security_trigger_stays_routine", func(t *testing.T) {
+		home := t.TempDir()
+		repo := t.TempDir()
+		cacheDir := t.TempDir()
+
+		runGitTest(t, repo, "init", "-b", "main")
+		runGitTest(t, repo, "config", "user.email", "test@example.com")
+		runGitTest(t, repo, "config", "user.name", "Test User")
+		writeFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"auto\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+		writeFile(t, filepath.Join(repo, "worker.go"), "package main\n\nfunc Work() int { return 1 }\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "init single chunk")
+
+		rep, err := PrepareBaselineSweep(ctx, repo, BaselineOptions{
+			HomeDir:          home,
+			CacheDirOverride: cacheDir,
+			SkipChecks:       true,
+			DiskUsageFn:      ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep(single chunk): %v", err)
+		}
+		if len(rep.Chunks) != 1 {
+			t.Fatalf("len(Chunks) = %d, want 1", len(rep.Chunks))
+		}
+		sr := rep.Chunks[0].SpecialistRouting
+		if sr == nil || sr.CoordinatorRecommendation == nil {
+			t.Fatalf("expected non-nil CoordinatorRecommendation on single baseline chunk")
+		}
+		rec := sr.CoordinatorRecommendation
+		if rec.Phase != "routine" {
+			t.Errorf("single-chunk baseline Phase = %q, want routine (reason: %q)", rec.Phase, rec.Reason)
+		}
+		if strings.Contains(rec.Reason, "multi-chunk --baseline sweep") {
+			t.Errorf("single-chunk baseline Reason = %q, should not mention multi-chunk --baseline sweep", rec.Reason)
+		}
+	})
+
+	t.Run("multi_chunk_escalates_with_multi_chunk_reason", func(t *testing.T) {
+		home := t.TempDir()
+		repo := t.TempDir()
+		cacheDir := t.TempDir()
+
+		runGitTest(t, repo, "init", "-b", "main")
+		runGitTest(t, repo, "config", "user.email", "test@example.com")
+		runGitTest(t, repo, "config", "user.name", "Test User")
+		writeFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"auto\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+		writeFile(t, filepath.Join(repo, "pkg", "alpha", "worker.go"), "package alpha\n\nfunc WorkA() int { return 1 }\n")
+		writeFile(t, filepath.Join(repo, "pkg", "beta", "worker.go"), "package beta\n\nfunc WorkB() int { return 2 }\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "init multi chunk")
+
+		rep, err := PrepareBaselineSweep(ctx, repo, BaselineOptions{
+			HomeDir:          home,
+			CacheDirOverride: cacheDir,
+			SkipChecks:       true,
+			DiskUsageFn:      ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep(multi chunk): %v", err)
+		}
+		if len(rep.Chunks) < 2 {
+			t.Fatalf("len(Chunks) = %d, want >= 2", len(rep.Chunks))
+		}
+		sr := rep.Chunks[0].SpecialistRouting
+		if sr == nil || sr.CoordinatorRecommendation == nil {
+			t.Fatalf("expected non-nil CoordinatorRecommendation on multi-chunk baseline")
+		}
+		rec := sr.CoordinatorRecommendation
+		if rec.Phase != "escalated" {
+			t.Errorf("multi-chunk baseline Phase = %q, want escalated (reason: %q)", rec.Phase, rec.Reason)
+		}
+		if !strings.Contains(rec.Reason, "multi-chunk --baseline sweep") {
+			t.Errorf("multi-chunk baseline Reason = %q, want mention of multi-chunk --baseline sweep", rec.Reason)
 		}
 	})
 }

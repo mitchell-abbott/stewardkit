@@ -55,22 +55,68 @@ func (t PerformanceTrigger) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// VerifierTrigger represents a deterministic CLI/UI/E2E runtime-verification
+// surface trigger detected from changed file paths.
+type VerifierTrigger struct {
+	Category string   `json:"category"`
+	Path     string   `json:"path"`
+	Reasons  []string `json:"reasons"`
+}
+
+// MarshalJSON serializes VerifierTrigger with SetEscapeHTML(false), guaranteed
+// non-nil Reasons (`[]`, never `null`), and defense-in-depth secret redaction.
+func (t VerifierTrigger) MarshalJSON() ([]byte, error) {
+	type verifierTriggerAlias VerifierTrigger
+	return prescreens.MarshalJSONNoEscape(verifierTriggerAlias{
+		Category: prescreens.RedactSecretsInText(t.Category),
+		Path:     prescreens.RedactSecretsInText(t.Path),
+		Reasons:  prescreens.RedactStringSlice(t.Reasons),
+	})
+}
+
+// ReleaseTrigger represents a deterministic release/packaging audit surface
+// trigger detected from changed file paths.
+type ReleaseTrigger struct {
+	Category string   `json:"category"`
+	Path     string   `json:"path"`
+	Reasons  []string `json:"reasons"`
+}
+
+// MarshalJSON serializes ReleaseTrigger with SetEscapeHTML(false), guaranteed
+// non-nil Reasons (`[]`, never `null`), and defense-in-depth secret redaction.
+func (t ReleaseTrigger) MarshalJSON() ([]byte, error) {
+	type releaseTriggerAlias ReleaseTrigger
+	return prescreens.MarshalJSONNoEscape(releaseTriggerAlias{
+		Category: prescreens.RedactSecretsInText(t.Category),
+		Path:     prescreens.RedactSecretsInText(t.Path),
+		Reasons:  prescreens.RedactStringSlice(t.Reasons),
+	})
+}
+
 // AuditSurfaceOptions configures DetectAuditSurfaces and EvaluateAuditSurfaces.
 type AuditSurfaceOptions struct {
 	RepoSubpath           string
 	IncludeSecurity       bool
 	IncludePerformance    bool
+	IncludeVerifier       bool
+	IncludeRelease        bool
 	CaseInsensitivePaths  bool
 	SecurityAuditMode     string   // "", "auto", "always", "off"
 	PerformanceAuditMode  string   // "", "auto", "always", "off"
+	VerifierAuditMode     string   // "", "auto", "always", "off"
+	ReleaseAuditMode      string   // "", "auto", "always", "off"
 	SecurityAuditPaths    []string // optional repo-relative path/glob patterns
 	PerformanceAuditPaths []string // optional repo-relative path/glob patterns
+	VerifierAuditPaths    []string // optional repo-relative path/glob patterns
+	ReleaseAuditPaths     []string // optional repo-relative path/glob patterns
 	ForceSecurityAudit    bool     // --force-security-audit CLI force override
 	ForcePerformanceAudit bool     // --force-performance-audit CLI force override
+	ForceVerifierAudit    bool     // --force-verifier-audit CLI force override
+	ForceReleaseAudit     bool     // --force-release-audit CLI force override
 }
 
 // AuditSurfaceEvaluation summarizes effective audit enablement, requirement,
-// and deterministic triggers for security and performance review passes.
+// and deterministic triggers for security, performance, verifier, and release review passes.
 type AuditSurfaceEvaluation struct {
 	SecurityAuditEnabled     bool                 `json:"security_audit_enabled"`
 	SecurityAuditRequired    bool                 `json:"security_audit_required"`
@@ -78,6 +124,12 @@ type AuditSurfaceEvaluation struct {
 	PerformanceAuditEnabled  bool                 `json:"performance_audit_enabled"`
 	PerformanceAuditRequired bool                 `json:"performance_audit_required"`
 	PerformanceTriggers      []PerformanceTrigger `json:"performance_triggers"`
+	VerifierAuditEnabled     bool                 `json:"verifier_audit_enabled"`
+	VerifierAuditRequired    bool                 `json:"verifier_audit_required"`
+	VerifierTriggers         []VerifierTrigger    `json:"verifier_triggers"`
+	ReleaseAuditEnabled      bool                 `json:"release_audit_enabled"`
+	ReleaseAuditRequired     bool                 `json:"release_audit_required"`
+	ReleaseTriggers          []ReleaseTrigger     `json:"release_triggers"`
 }
 
 // MarshalJSON serializes AuditSurfaceEvaluation with SetEscapeHTML(false) and
@@ -91,6 +143,14 @@ func (e AuditSurfaceEvaluation) MarshalJSON() ([]byte, error) {
 	if perf == nil {
 		perf = []PerformanceTrigger{}
 	}
+	ver := e.VerifierTriggers
+	if ver == nil {
+		ver = []VerifierTrigger{}
+	}
+	rel := e.ReleaseTriggers
+	if rel == nil {
+		rel = []ReleaseTrigger{}
+	}
 	type auditSurfaceEvaluationAlias AuditSurfaceEvaluation
 	return prescreens.MarshalJSONNoEscape(auditSurfaceEvaluationAlias{
 		SecurityAuditEnabled:     e.SecurityAuditEnabled,
@@ -99,6 +159,12 @@ func (e AuditSurfaceEvaluation) MarshalJSON() ([]byte, error) {
 		PerformanceAuditEnabled:  e.PerformanceAuditEnabled,
 		PerformanceAuditRequired: e.PerformanceAuditRequired,
 		PerformanceTriggers:      perf,
+		VerifierAuditEnabled:     e.VerifierAuditEnabled,
+		VerifierAuditRequired:    e.VerifierAuditRequired,
+		VerifierTriggers:         ver,
+		ReleaseAuditEnabled:      e.ReleaseAuditEnabled,
+		ReleaseAuditRequired:     e.ReleaseAuditRequired,
+		ReleaseTriggers:          rel,
 	})
 }
 
@@ -1808,10 +1874,31 @@ func EvaluateAuditSurfaces(
 	secActive := opts.ForceSecurityAudit || (opts.IncludeSecurity && secMode != "off")
 	perfActive := opts.ForcePerformanceAudit || (opts.IncludePerformance && perfMode != "off")
 
+	verEval := DetectVerifierSurfaces(paths, VerifierSurfaceOptions{
+		Include:              opts.IncludeVerifier,
+		Mode:                 opts.VerifierAuditMode,
+		Paths:                opts.VerifierAuditPaths,
+		Force:                opts.ForceVerifierAudit,
+		CaseInsensitivePaths: opts.CaseInsensitivePaths,
+	})
+	relEval := DetectReleaseSurfaces(paths, ReleaseSurfaceOptions{
+		Include:              opts.IncludeRelease,
+		Mode:                 opts.ReleaseAuditMode,
+		Paths:                opts.ReleaseAuditPaths,
+		Force:                opts.ForceReleaseAudit,
+		CaseInsensitivePaths: opts.CaseInsensitivePaths,
+	})
+
 	if !secActive && !perfActive {
 		return AuditSurfaceEvaluation{
-			SecurityTriggers:    []SecurityTrigger{},
-			PerformanceTriggers: []PerformanceTrigger{},
+			SecurityTriggers:      []SecurityTrigger{},
+			PerformanceTriggers:   []PerformanceTrigger{},
+			VerifierAuditEnabled:  verEval.Enabled,
+			VerifierAuditRequired: verEval.Required,
+			VerifierTriggers:      verEval.Triggers,
+			ReleaseAuditEnabled:   relEval.Enabled,
+			ReleaseAuditRequired:  relEval.Required,
+			ReleaseTriggers:       relEval.Triggers,
 		}
 	}
 
@@ -1873,6 +1960,377 @@ func EvaluateAuditSurfaces(
 		PerformanceAuditEnabled:  perfActive,
 		PerformanceAuditRequired: perfActive && len(perfTriggers) > 0,
 		PerformanceTriggers:      perfTriggers,
+		VerifierAuditEnabled:     verEval.Enabled,
+		VerifierAuditRequired:    verEval.Required,
+		VerifierTriggers:         verEval.Triggers,
+		ReleaseAuditEnabled:      relEval.Enabled,
+		ReleaseAuditRequired:     relEval.Required,
+		ReleaseTriggers:          relEval.Triggers,
+	}
+}
+
+// VerifierSurfaceOptions configures DetectVerifierSurfaces.
+type VerifierSurfaceOptions struct {
+	Include              bool
+	Mode                 string   // "", "auto", "always", "off"
+	Paths                []string // optional bar.verifier_audit_paths globs
+	Force                bool     // --force-verifier-audit
+	CaseInsensitivePaths bool
+}
+
+// VerifierSurfaceEvaluation reports whether the verifier sweep gate is enabled,
+// required, and which deterministic triggers fired.
+type VerifierSurfaceEvaluation struct {
+	Enabled  bool              `json:"verifier_audit_enabled"`
+	Required bool              `json:"verifier_audit_required"`
+	Triggers []VerifierTrigger `json:"verifier_triggers"`
+}
+
+// MarshalJSON serializes VerifierSurfaceEvaluation with SetEscapeHTML(false)
+// and guaranteed non-nil Triggers (`[]`, never `null`).
+func (e VerifierSurfaceEvaluation) MarshalJSON() ([]byte, error) {
+	tr := e.Triggers
+	if tr == nil {
+		tr = []VerifierTrigger{}
+	}
+	type verifierSurfaceEvalAlias VerifierSurfaceEvaluation
+	return prescreens.MarshalJSONNoEscape(verifierSurfaceEvalAlias{
+		Enabled:  e.Enabled,
+		Required: e.Required,
+		Triggers: tr,
+	})
+}
+
+// ReleaseSurfaceOptions configures DetectReleaseSurfaces.
+type ReleaseSurfaceOptions struct {
+	Include              bool
+	Mode                 string   // "", "auto", "always", "off"
+	Paths                []string // optional bar.release_audit_paths globs
+	Force                bool     // --force-release-audit
+	CaseInsensitivePaths bool
+}
+
+// ReleaseSurfaceEvaluation reports whether the release-manager sweep gate is
+// enabled, required, and which deterministic triggers fired.
+type ReleaseSurfaceEvaluation struct {
+	Enabled  bool             `json:"release_audit_enabled"`
+	Required bool             `json:"release_audit_required"`
+	Triggers []ReleaseTrigger `json:"release_triggers"`
+}
+
+// MarshalJSON serializes ReleaseSurfaceEvaluation with SetEscapeHTML(false)
+// and guaranteed non-nil Triggers (`[]`, never `null`).
+func (e ReleaseSurfaceEvaluation) MarshalJSON() ([]byte, error) {
+	tr := e.Triggers
+	if tr == nil {
+		tr = []ReleaseTrigger{}
+	}
+	type releaseSurfaceEvalAlias ReleaseSurfaceEvaluation
+	return prescreens.MarshalJSONNoEscape(releaseSurfaceEvalAlias{
+		Enabled:  e.Enabled,
+		Required: e.Required,
+		Triggers: tr,
+	})
+}
+
+var (
+	verifierUIExts = func() map[string]bool {
+		m := make(map[string]bool)
+		for _, spec := range perfspecs.ExtraSurfacePerfSpecs {
+			if spec.SkillsDomain == "frontend" || spec.SkillsDomain == "desktop" {
+				for _, ext := range spec.Extensions {
+					m[strings.ToLower(ext)] = true
+				}
+			}
+		}
+		return m
+	}()
+
+	verifierCLIDirSegments = map[string]bool{
+		"cmd": true,
+		"cli": true,
+		"bin": true,
+	}
+
+	verifierUIDirSegments = map[string]bool{
+		"components": true,
+		"routes":     true,
+		"pages":      true,
+		"views":      true,
+		"screens":    true,
+		"frontend":   true,
+		"web":        true,
+		"ui":         true,
+	}
+
+	verifierE2EDirSegments = map[string]bool{
+		"e2e":         true,
+		"smoke":       true,
+		"playwright":  true,
+		"cypress":     true,
+		"integration": true,
+	}
+)
+
+func detectPathVerifierCategories(relPath string) [][2]string {
+	norm := normalizeMatchPath(relPath)
+	if norm == "" {
+		return nil
+	}
+	lowerNorm := strings.ToLower(norm)
+	if isRemovedGuardSkippedDocPath(lowerNorm) {
+		return nil
+	}
+	parts := posixParts(lowerNorm)
+	if len(parts) == 0 {
+		return nil
+	}
+	dirParts := parts[:len(parts)-1]
+	name := parts[len(parts)-1]
+	suffix := strings.ToLower(perfspecs.PosixSuffix(name))
+
+	var hits [][2]string
+	// 1. E2E / smoke test surfaces
+	if strings.HasPrefix(name, "playwright") ||
+		strings.HasPrefix(name, "cypress") ||
+		strings.Contains(name, ".e2e.") ||
+		strings.Contains(name, "_e2e.") ||
+		strings.Contains(name, ".smoke.") ||
+		strings.Contains(name, "_smoke.") {
+		hits = append(hits, [2]string{"e2e_smoke_surface", "E2E or smoke test surface file"})
+	} else {
+		for _, seg := range dirParts {
+			if verifierE2EDirSegments[seg] {
+				hits = append(hits, [2]string{"e2e_smoke_surface", "file under E2E/smoke directory " + seg + "/"})
+				break
+			}
+		}
+	}
+
+	// 2. CLI-facing surfaces (cmd/, internal/cli/, cli/, bin/, root main.{go,rs,zig}, cli.*)
+	isCLIPath := false
+	if strings.HasPrefix(lowerNorm, "cmd/") || strings.HasPrefix(lowerNorm, "internal/cli/") || strings.HasPrefix(lowerNorm, "cli/") || strings.HasPrefix(lowerNorm, "bin/") ||
+		name == "main.go" || name == "main.rs" || name == "main.zig" || strings.HasPrefix(name, "cli.") {
+		isCLIPath = true
+	} else {
+		for _, seg := range dirParts {
+			if verifierCLIDirSegments[seg] {
+				isCLIPath = true
+				break
+			}
+		}
+	}
+	if isCLIPath && !testparsers.MatchesTestPath(norm) {
+		hits = append(hits, [2]string{"cli_surface", "CLI command/flag/entrypoint surface"})
+	}
+
+	// 3. UI component / route / mobile layout surfaces
+	isUIPath := false
+	for _, seg := range dirParts {
+		if verifierUIDirSegments[seg] {
+			isUIPath = true
+			break
+		}
+	}
+	isAndroidLayoutXML := false
+	if suffix == ".xml" && slices.Contains(dirParts, "res") {
+		for _, seg := range dirParts {
+			if seg == "layout" || strings.HasPrefix(seg, "layout-") {
+				isAndroidLayoutXML = true
+				break
+			}
+		}
+	}
+	isMobileUIPath := suffix == ".storyboard" ||
+		suffix == ".xib" ||
+		name == "androidmanifest.xml" ||
+		name == "info.plist" ||
+		name == "pubspec.yaml" ||
+		isAndroidLayoutXML ||
+		strings.HasPrefix(lowerNorm, "android/") ||
+		strings.HasPrefix(lowerNorm, "ios/") ||
+		slices.Contains(dirParts, "android") ||
+		slices.Contains(dirParts, "ios")
+	if !testparsers.MatchesTestPath(norm) {
+		if verifierUIExts[suffix] || (isUIPath && suffix != ".json" && suffix != ".yaml" && suffix != ".yml" && suffix != ".toml") {
+			hits = append(hits, [2]string{"ui_surface", "UI component or route surface"})
+		} else if isMobileUIPath {
+			hits = append(hits, [2]string{"ui_surface", "mobile UI or layout surface"})
+		}
+	}
+	return hits
+}
+
+// DetectVerifierSurfaces deterministically evaluates whether changed paths require
+// a runtime `verifier` pass (CLI/UI/E2E surfaces, configured bar.verifier_audit_paths,
+// bar.verifier_audit_mode = "always", or --force-verifier-audit). Returns empty when
+// disabled ("off" and not forced) or when paths is empty (ZeroChangeExit invariant).
+func DetectVerifierSurfaces(paths []string, opts VerifierSurfaceOptions) VerifierSurfaceEvaluation {
+	mode := normalizeAuditMode(opts.Mode)
+	active := opts.Force || (opts.Include && mode != "off")
+	if !active {
+		return VerifierSurfaceEvaluation{
+			Enabled:  false,
+			Required: false,
+			Triggers: []VerifierTrigger{},
+		}
+	}
+	caseInsensitive := opts.CaseInsensitivePaths || runtime.GOOS == "windows"
+	grouped := make(map[auditTriggerKey][]string)
+	add := func(cat, p, reason string) {
+		k := auditTriggerKey{category: cat, path: p}
+		if !slices.Contains(grouped[k], reason) {
+			grouped[k] = append(grouped[k], reason)
+		}
+	}
+	if len(paths) > 0 {
+		if opts.Force {
+			add("forced_by_cli", "(cli)", "forced via --force-verifier-audit flag")
+		}
+		if mode == "always" {
+			add("configured_always_mode", "(config)", `bar.verifier_audit_mode = "always"`)
+		}
+		for _, relPath := range paths {
+			if relPath == "" {
+				continue
+			}
+			for _, pat := range opts.Paths {
+				if gitutil.MatchAuditPathPattern(relPath, pat, caseInsensitive) {
+					add("configured_audit_path", relPath, "path matches configured bar.verifier_audit_paths pattern: "+pat)
+				}
+			}
+			for _, hit := range detectPathVerifierCategories(relPath) {
+				add(hit[0], relPath, hit[1])
+			}
+		}
+	}
+	triggers := make([]VerifierTrigger, 0, len(grouped))
+	for _, k := range sortedAuditTriggerKeys(grouped) {
+		triggers = append(triggers, VerifierTrigger{
+			Category: k.category,
+			Path:     k.path,
+			Reasons:  grouped[k],
+		})
+	}
+	return VerifierSurfaceEvaluation{
+		Enabled:  true,
+		Required: len(triggers) > 0,
+		Triggers: triggers,
+	}
+}
+
+func detectPathReleaseCategories(relPath string) [][2]string {
+	norm := normalizeMatchPath(relPath)
+	if norm == "" {
+		return nil
+	}
+	lowerNorm := strings.ToLower(norm)
+	parts := posixParts(lowerNorm)
+	if len(parts) == 0 {
+		return nil
+	}
+	dirParts := parts[:len(parts)-1]
+	name := parts[len(parts)-1]
+	suffix := strings.ToLower(perfspecs.PosixSuffix(name))
+
+	var hits [][2]string
+	// 1. Release / publish CI workflows and YAML definitions (*release*.yml/yaml, *publish*.yml/yaml)
+	if (strings.Contains(name, "release") || strings.Contains(name, "publish")) &&
+		(suffix == ".yml" || suffix == ".yaml") {
+		hits = append(hits, [2]string{"release_workflow", "release/publish workflow definition"})
+	}
+	// 2. Changelog, version files, releasing docs, and plugin/release manifests
+	if strings.HasPrefix(name, "changelog.") ||
+		name == "releasing.md" ||
+		name == "version" ||
+		name == "version.txt" ||
+		name == "version.go" ||
+		strings.HasPrefix(lowerNorm, "internal/version/") ||
+		strings.HasPrefix(lowerNorm, "tools/bump-version/") ||
+		strings.HasPrefix(lowerNorm, "tools/render-manifests/") ||
+		lowerNorm == "plugin.json" ||
+		lowerNorm == ".claude-plugin/plugin.json" ||
+		lowerNorm == ".claude-plugin/marketplace.json" {
+		hits = append(hits, [2]string{"changelog_version", "changelog, version, or plugin release manifest"})
+	}
+	// 3. Installers & pre-commit hook distribution manifests
+	if name == "install.sh" || name == "install.ps1" || name == ".pre-commit-hooks.yaml" {
+		hits = append(hits, [2]string{"installer_packaging", "installer or pre-commit distribution manifest"})
+	}
+	// 4. Packaging / Homebrew / GoReleaser / OS distro specs
+	if strings.HasPrefix(name, ".goreleaser") ||
+		strings.HasPrefix(name, "goreleaser") ||
+		name == "snapcraft.yaml" ||
+		name == "pkgbuild" ||
+		name == "flake.nix" ||
+		suffix == ".podspec" ||
+		suffix == ".nuspec" ||
+		suffix == ".spec" ||
+		(strings.HasPrefix(lowerNorm, "formula/") && suffix == ".rb") ||
+		slices.Contains(dirParts, "homebrew") ||
+		slices.Contains(dirParts, "packaging") ||
+		slices.Contains(dirParts, "debian") {
+		hits = append(hits, [2]string{"packaging_manifest", "packaging or distribution manifest"})
+	}
+	return hits
+}
+
+// DetectReleaseSurfaces deterministically evaluates whether changed paths require
+// a `release-manager` pass (release workflows, CHANGELOG, version files, installers,
+// packaging manifests, configured bar.release_audit_paths, bar.release_audit_mode = "always",
+// or --force-release-audit). Returns empty when disabled ("off" and not forced) or
+// when paths is empty (ZeroChangeExit invariant).
+func DetectReleaseSurfaces(paths []string, opts ReleaseSurfaceOptions) ReleaseSurfaceEvaluation {
+	mode := normalizeAuditMode(opts.Mode)
+	active := opts.Force || (opts.Include && mode != "off")
+	if !active {
+		return ReleaseSurfaceEvaluation{
+			Enabled:  false,
+			Required: false,
+			Triggers: []ReleaseTrigger{},
+		}
+	}
+	caseInsensitive := opts.CaseInsensitivePaths || runtime.GOOS == "windows"
+	grouped := make(map[auditTriggerKey][]string)
+	add := func(cat, p, reason string) {
+		k := auditTriggerKey{category: cat, path: p}
+		if !slices.Contains(grouped[k], reason) {
+			grouped[k] = append(grouped[k], reason)
+		}
+	}
+	if len(paths) > 0 {
+		if opts.Force {
+			add("forced_by_cli", "(cli)", "forced via --force-release-audit flag")
+		}
+		if mode == "always" {
+			add("configured_always_mode", "(config)", `bar.release_audit_mode = "always"`)
+		}
+		for _, relPath := range paths {
+			if relPath == "" {
+				continue
+			}
+			for _, pat := range opts.Paths {
+				if gitutil.MatchAuditPathPattern(relPath, pat, caseInsensitive) {
+					add("configured_audit_path", relPath, "path matches configured bar.release_audit_paths pattern: "+pat)
+				}
+			}
+			for _, hit := range detectPathReleaseCategories(relPath) {
+				add(hit[0], relPath, hit[1])
+			}
+		}
+	}
+	triggers := make([]ReleaseTrigger, 0, len(grouped))
+	for _, k := range sortedAuditTriggerKeys(grouped) {
+		triggers = append(triggers, ReleaseTrigger{
+			Category: k.category,
+			Path:     k.path,
+			Reasons:  grouped[k],
+		})
+	}
+	return ReleaseSurfaceEvaluation{
+		Enabled:  true,
+		Required: len(triggers) > 0,
+		Triggers: triggers,
 	}
 }
 

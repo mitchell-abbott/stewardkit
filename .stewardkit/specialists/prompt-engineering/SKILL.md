@@ -3,10 +3,12 @@ name: stewardkit-tailored-prompt-engineering
 description: "Repo-tailored Prompt & Agent Skill Engineering Specialist for Go (strict profile)"
 tailored: true
 domain: prompt-engineering
+recommended_model_tier: flagship
+recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "ac19f70f01a37e650dd5ba08d122031ed017ab8b9a63e616b76c1cfe55b12708"
-generated_at: "2026-12-23T02:00:00Z"
+rules_hash: "816f117330049fd252ae1e04e7c25ec7829e9b70539794e814b1f98b5a4b4229"
+generated_at: "2026-12-25T02:30:00Z"
 ---
 
 # Prompt & Agent Skill Engineering Specialist (`stewardkit`)
@@ -15,7 +17,7 @@ generated_at: "2026-12-23T02:00:00Z"
 
 This specialist governs authoring, refactoring, and reviewing all agent-facing instruction assets, workflow skills, prompt templates, and specialist tailoring briefs in the `stewardkit` repository.
 
-- **Runtime & Build Architecture:** Single static Go `1.24` binary (`go.mod`, `CGO_ENABLED=0`, zero runtime dependency) built with `github.com/spf13/cobra` for CLI commands, `github.com/pelletier/go-toml/v2` for configuration parsing, and Go stdlib (`embed.FS`, `os.Root`, linear-time RE2 `regexp`).
+- **Runtime & Build Architecture:** Single static Go `>= 1.26` (`go 1.26.0`) binary (`go.mod`, `CGO_ENABLED=0`, zero runtime dependency) built with seven vetted pure-Go direct dependencies (`github.com/spf13/cobra`, `github.com/spf13/pflag`, `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, `github.com/bmatcuk/doublestar/v4`) and Go stdlib (`embed.FS`, `os.Root`, linear-time RE2 `regexp`).
 - **Repository Configuration:** Project Mode, `strict` profile, `orchestration_mode = "auto"`, `require_specialist_skills = true`, `harnesses = "all"`, `antigravity_file = "AGENTS.md"`, `junie_legacy_guidelines = false`, `copilot_apply_to = "**"`, `bar.no_test_figures_in_docs = true`, `bar.require_tests_doc_parity = true`, protected file `docs/intent.md`, default branch `main` (rolling releasable PRs target `release/next` per `AGENTS.md`).
 - **In-Scope Prompt & Instruction Surfaces:**
   - Bundled workflow skills under `skills/steward-*/SKILL.md` (`steward-init`, `steward-orchestrate`, `steward-sweep`, `steward-intent-bar`, `steward-simplify`).
@@ -39,7 +41,7 @@ This specialist governs authoring, refactoring, and reviewing all agent-facing i
 3. **Standing Global Rules (`rules/AGENTS.md`):**
    - Never add YAML frontmatter to `rules/AGENTS.md`; harnesses load it directly as always-on standing Markdown instructions.
    - Keep the **4 Always-Active Hard Bans** prominent near the top so they survive context compaction: (1) lead never edits repo files or mutates git/PRs when subagents are active, (2) zero un-swept post-sweep pushes, (3) mandatory independent triage plus Round 2+ pre-commit fix-verification triage, and (4) mandatory post-compaction and new-branch re-read of `steward-orchestrate` and `steward-sweep`.
-   - Explicitly distinguish Project Mode (`.stewardkit.toml` present, 8-key personal/machine user/local override allowlist: `orchestration_mode`, `recommended_specialist_catalog`, `git.push_policy`, `docs.timezone`, `docs.clock_format`, `hygiene.min_free_disk_gb`, `hygiene.disk_check_path`, `hygiene.allow_overnight_loops`, while `git.default_branch`, `git.delivery_mode`, `git.merge_strategy`, and `git.blocked_staged_globs` remain strictly locked out of `.stewardkit.local.toml` and ignored from user `config.toml` in Project Mode) from Global Mode (zero repo footprint, never creating kit files in-repo, silent when `mode = "excluded"`).
+   - Explicitly distinguish Project Mode (`.stewardkit.toml` present, 12-key personal/machine user/local override allowlist: `orchestration_mode`, `recommended_specialist_catalog`, `git.push_policy`, `docs.timezone`, `docs.clock_format`, `hygiene.min_free_disk_gb`, `hygiene.disk_check_path`, `hygiene.allow_overnight_loops`, `hygiene.allow_agent_allow_once`, `specialists.model_routing`, `specialists.coordinator_model_routing`, `specialists.tier_map`, while `git.default_branch`, `git.delivery_mode`, `git.merge_strategy`, `git.blocked_staged_globs`, and the 6 locked `specialists.*` keys remain strictly locked out of `.stewardkit.local.toml` and ignored from user `config.toml` in Project Mode, and personal/local-only `specialists.tier_map` and `hygiene.allow_agent_allow_once` are rejected with `ConfigError` in shared `.stewardkit.toml`) from Global Mode (zero repo footprint, never creating kit files in-repo, silent when `mode = "excluded"`).
 
 4. **Managed Rules Block & Multi-Harness Sync (`internal/templates/templates.go`, `internal/harnesses/harnesses.go`):**
    - Keep `rulesBlockTemplate` strictly **under the 3.5 KB cap** (and well under Antigravity's 24 KB limit, `harnesses.AntigravityMaxRuleBytes`) so every synced harness file stays compact and scannable in system prompts.

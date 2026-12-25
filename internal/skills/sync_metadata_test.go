@@ -339,8 +339,8 @@ func TestSyncRepoSpecialistsMetadata(t *testing.T) {
 			StewardKitVersion: "1.2.3",
 			Now:               fixedNow,
 		})
-		if err == nil || !strings.Contains(err.Error(), "post-write validation failed") {
-			t.Fatalf("expected post-write validation failure with rollback, got %v", err)
+		if err == nil || !strings.Contains(err.Error(), "validation failed") {
+			t.Fatalf("expected validation failure with rollback, got %v", err)
 		}
 		gotA, _ := os.ReadFile(pathA)
 		gotB, _ := os.ReadFile(pathB)
@@ -714,7 +714,7 @@ func TestSyncRepoSpecialistsMetadata(t *testing.T) {
 			t.Fatalf("expected SyncRepoSpecialistsMetadata to fail when core specialist omits AGENTS.md Hard Blocker")
 		}
 		for _, wantSub := range []string{
-			"post-write validation failed",
+			"validation failed",
 			"missing_hard_blocker",
 			"No Hand-Rolled Grammar Parsers & hooks guard Threat-Model Boundary",
 			"skills sync-metadata cannot clear body drift",
@@ -763,6 +763,67 @@ func TestSyncRepoSpecialistsMetadata(t *testing.T) {
 		}
 		if !res.OK || len(res.UpdatedFiles) != 2 {
 			t.Fatalf("unexpected sync result after mirroring Hard Blocker: %+v", res)
+		}
+	})
+
+	t.Run("dry_run_and_unchanged_specialist_fail_closed_on_missing_hard_blocker", func(t *testing.T) {
+		fixedGenAt := "2026-01-15T12:34:56Z"
+		fixedNow := func() time.Time { return time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC) }
+		repo, home, backendPath, origBackend := setupSyncTestRepoWithSkill(
+			t, "backend", "0.9.0", strings.Repeat("1", 64), strings.Repeat("2", 64), fixedGenAt, "\n", "",
+		)
+
+		// Add a (Hard Blocker) heading to AGENTS.md that backend's body omits.
+		newAgentsMD := "# Repo Rules\n\n## No Hand-Rolled Grammar Parsers & `hooks guard` Threat-Model Boundary (Hard Blocker)\nUse vetted AST parsers.\n"
+		if err := os.WriteFile(filepath.Join(repo, "AGENTS.md"), []byte(newAgentsMD), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// (a) --dry-run MUST fail closed on missing_hard_blocker without modifying files.
+		_, dryErr := SyncRepoSpecialistsMetadata(context.Background(), SyncMetadataOptions{
+			RepoRoot:          repo,
+			HomeDir:           home,
+			DryRun:            true,
+			StewardKitVersion: "1.2.3",
+			Now:               fixedNow,
+		})
+		if dryErr == nil || !strings.Contains(dryErr.Error(), "missing_hard_blocker") {
+			t.Fatalf("expected --dry-run to fail closed with missing_hard_blocker, got %v", dryErr)
+		}
+		gotDry, readErr := os.ReadFile(backendPath)
+		if readErr != nil || string(gotDry) != origBackend {
+			t.Fatalf("--dry-run unexpectedly modified backend SKILL.md (readErr=%v)", readErr)
+		}
+
+		// (b) An UNCHANGED specialist (all frontmatter hashes already match live pkt) with body drift
+		// MUST still fail closed rather than returning early with len(toWrite) == 0.
+		cfg, err := config.Load(context.Background(), repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		pkt, err := InspectRepoContext(context.Background(), repo, cfg, TailorContextOptions{StewardKitVersion: "1.2.3"})
+		if err != nil {
+			t.Fatalf("InspectRepoContext: %v", err)
+		}
+		unchangedDrifted := makeSyncTestSkillDoc(
+			"backend",
+			pkt.Fingerprint.StewardKitVersion,
+			pkt.Fingerprint.StackManifestHash,
+			pkt.Fingerprint.RulesHash,
+			fixedGenAt,
+			"\n",
+			"",
+		)
+		writeSyncTestSkill(t, repo, "backend", unchangedDrifted)
+
+		_, unchangedErr := SyncRepoSpecialistsMetadata(context.Background(), SyncMetadataOptions{
+			RepoRoot:          repo,
+			HomeDir:           home,
+			StewardKitVersion: "1.2.3",
+			Now:               fixedNow,
+		})
+		if unchangedErr == nil || !strings.Contains(unchangedErr.Error(), "missing_hard_blocker") {
+			t.Fatalf("expected unchanged specialist with body drift to fail closed with missing_hard_blocker, got %v", unchangedErr)
 		}
 	})
 }

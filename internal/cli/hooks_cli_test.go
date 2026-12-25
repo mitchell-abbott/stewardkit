@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/cli"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/hooks"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
 func runCLIWithStdin(t *testing.T, stdin string, args ...string) (int, string, string) {
@@ -479,6 +481,54 @@ func TestHooksGuardCompactReminderHarnessAndAllowOnceCLI(t *testing.T) {
 			t.Fatalf("human compact-reminder failed: code=%d out=%s err=%s", code, crHuman, crHumanErr)
 		}
 
+		// R4-F4: explicit --format claude --harness claude (without --json) emits valid Claude JSON with hookSpecificOutput.additionalContext.
+		for _, ev := range []string{"PreCompact", "SessionStart"} {
+			t.Run("format_claude_json_"+ev, func(t *testing.T) {
+				code, out, errOut := runCLI(t, nil, "hooks", "compact-reminder", repo, "--event", ev, "--format", "claude", "--harness", "claude", "--home", home)
+				if code != 0 {
+					t.Fatalf("compact-reminder --event %s --format claude failed (%d): out=%s err=%s", ev, code, out, errOut)
+				}
+				var wire map[string]any
+				if err := json.Unmarshal([]byte(out), &wire); err != nil {
+					t.Fatalf("compact-reminder --event %s --format claude emitted non-JSON: %v\n%s", ev, err, out)
+				}
+				hso, ok := wire["hookSpecificOutput"].(map[string]any)
+				if !ok {
+					t.Fatalf("compact-reminder --event %s --format claude missing hookSpecificOutput: %+v", ev, wire)
+				}
+				ac, _ := hso["additionalContext"].(string)
+				if !strings.Contains(ac, "StewardKit Workflow Reminder ("+ev+")") {
+					t.Fatalf("compact-reminder --event %s --format claude unexpected additionalContext: %q", ev, ac)
+				}
+			})
+		}
+
+		// UX: hooks allow-once --help includes model-inherit, human output shows INFO repo, and non-git target shows WARN repo_target.
+		t.Run("allow_once_help_repo_info_and_non_git_warn", func(t *testing.T) {
+			code, helpOut, helpErr := runCLI(t, nil, "hooks", "allow-once", "--help")
+			if code != 0 || !strings.Contains(helpOut, "model-inherit") {
+				t.Fatalf("hooks allow-once --help missing model-inherit (code=%d): out=%s err=%s", code, helpOut, helpErr)
+			}
+			code, repoOut, repoErr := runCLI(t, nil, "hooks", "allow-once", "--repo", repo, "--action", "model-inherit", "--reason", "owner approved", "--home", home)
+			if code != 0 {
+				t.Fatalf("hooks allow-once on git repo failed (code=%d): out=%s err=%s", code, repoOut, repoErr)
+			}
+			if !strings.Contains(repoOut, "INFO") || !strings.Contains(repoOut, "repo") || !strings.Contains(repoOut, repo) {
+				t.Errorf("expected INFO repo line with target path in human output:\n%s", repoOut)
+			}
+			if strings.Contains(repoOut, "repo_target") {
+				t.Errorf("did not expect WARN repo_target on git/project repo:\n%s", repoOut)
+			}
+			nonGitDir := t.TempDir()
+			code, ngOut, ngErr := runCLI(t, nil, "hooks", "allow-once", "--repo", nonGitDir, "--action", "all", "--reason", "non-git check", "--home", home)
+			if code != 0 {
+				t.Fatalf("hooks allow-once on non-git dir failed (code=%d): out=%s err=%s", code, ngOut, ngErr)
+			}
+			if !strings.Contains(ngOut, "WARN") || !strings.Contains(ngOut, "repo_target") || !strings.Contains(ngOut, "--repo <path>") {
+				t.Errorf("expected WARN repo_target on non-git dir:\n%s", ngOut)
+			}
+		})
+
 		// 6. sweep-prep --unfreeze releases freeze so subagent edits are allowed again.
 		code, ufOut, ufErr := runCLI(t, nil, "sweep-prep", repo, "--unfreeze", "--home", home, "--json")
 		if code != 0 || !strings.Contains(ufOut, `"active": false`) {
@@ -491,13 +541,20 @@ func TestHooksGuardCompactReminderHarnessAndAllowOnceCLI(t *testing.T) {
 
 		// 7. Stamp required passes and verify via sweep-verify --head <sha>.
 		for i, passName := range spPayload.RequiredReviewPasses {
-			code, stOut, stErr := runCLI(t, nil,
+			args := []string{
 				"sweep-stamp", "--repo", repo, "--home", home,
 				"--pass", passName,
 				"--agent-id", fmt.Sprintf("agent-%d-%s", i, passName),
+				"--loaded-skill", "tailored-" + passName,
+				"--model-tier", "flagship",
+				"--effort", "high",
 				"--findings", "0",
 				"--json",
-			)
+			}
+			if passName == "security-audit" || passName == "performance-audit" {
+				args = append(args, "--severity-tally", "0/0/0/0")
+			}
+			code, stOut, stErr := runCLI(t, nil, args...)
 			if code != 0 {
 				t.Fatalf("sweep-stamp %s failed (code=%d): out=%s err=%s", passName, code, stOut, stErr)
 			}
@@ -1122,7 +1179,7 @@ func TestHooksConfigMatrixAndOrchestrationModeContract(t *testing.T) {
 	t.Run("AntigravityProtojsonWireFormatAndExitZero", func(t *testing.T) {
 		t.Parallel()
 		repo, home := initHooksCLIRepo(t, makeHooksProjectTOML("strict", "subagents", "on-delivery"))
-		writeFixtureFile(t, repo, ".stewardkit/specialists/backend/SKILL.md", "---\nname: backend\n---\n# Backend\n")
+		writeFixtureFile(t, repo, ".stewardkit/specialists/backend/SKILL.md", makeCLITailoredSkillDoc("backend", "1.0.0", strings.Repeat("a", 64), strings.Repeat("b", 64), "2026-01-01T00:00:00Z"))
 
 		// 1. PreToolUse deny in Antigravity format MUST exit 0 with strict {"decision":"deny","reason":"..."} and empty stderr.
 		unboundJSON := fmt.Sprintf(
@@ -1143,7 +1200,7 @@ func TestHooksConfigMatrixAndOrchestrationModeContract(t *testing.T) {
 
 		// 2. PreToolUse allow in Antigravity format exits 0 with {}.
 		boundJSON := fmt.Sprintf(
-			`{"hookEventName":"PreToolUse","workspacePaths":[%q],"toolCall":{"name":"invoke_subagent","args":{"TypeName":"research","Prompt":"Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: backend."}}}`,
+			`{"hookEventName":"PreToolUse","workspacePaths":[%q],"toolCall":{"name":"invoke_subagent","args":{"TypeName":"research","Model":"pro","Prompt":"Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: backend."}}}`,
 			repo,
 		)
 		code, out, errOut = runCLIWithStdin(t, boundJSON, "hooks", "guard", "--event", "PreToolUse", "--format", "antigravity", "--home", home)
@@ -1180,5 +1237,26 @@ func TestHooksConfigMatrixAndOrchestrationModeContract(t *testing.T) {
 		if code != 0 || !strings.Contains(chkOut, `"action": "up_to_date"`) {
 			t.Fatalf("hooks harness check --harness antigravity failed: code=%d out=%s err=%s", code, chkOut, chkErr)
 		}
+		// 6. compact-reminder forwards stdin session_id/agent_type & format to C2 latch (Stop-capable lead only).
+		t.Run("compact_reminder_stdin_session_and_agent_type_forwarding", func(t *testing.T) {
+			c2Repo, c2Home := initHooksCLIRepo(t, makeHooksProjectTOML("strict", "subagents", "on-delivery"))
+			// Subagent SessionStart on Stop-capable harness must NOT arm latch.
+			subStdin := fmt.Sprintf(`{"hook_event_name":"SessionStart","session_id":"cli-sess-1","agent_type":"code-review","cwd":%q}`, c2Repo)
+			if c, o, e := runCLIWithStdin(t, subStdin, "hooks", "compact-reminder", "--format", "cursor", "--home", c2Home); c != 0 {
+				t.Fatalf("cursor subagent compact-reminder failed (%d): out=%s err=%s", c, o, e)
+			}
+			if _, active, err := sweepreceipt.ReadCoordinatorAckPending(c2Repo, config.ModeProject, time.Now().UTC(), config.ResolveOptions{HomeDir: c2Home}); err != nil || active {
+				t.Fatalf("subagent CLI compact-reminder must not arm latch, got active=%v err=%v", active, err)
+			}
+			// Lead SessionStart on Stop-capable harness arms latch with forwarded session_id.
+			leadStdin := fmt.Sprintf(`{"hook_event_name":"SessionStart","session_id":"cli-sess-1","cwd":%q}`, c2Repo)
+			if c, o, e := runCLIWithStdin(t, leadStdin, "hooks", "compact-reminder", "--format", "cursor", "--home", c2Home); c != 0 {
+				t.Fatalf("cursor lead compact-reminder failed (%d): out=%s err=%s", c, o, e)
+			}
+			pending, active, err := sweepreceipt.ReadCoordinatorAckPending(c2Repo, config.ModeProject, time.Now().UTC(), config.ResolveOptions{HomeDir: c2Home})
+			if err != nil || !active || pending == nil || pending.SessionID != "cli-sess-1" {
+				t.Fatalf("expected active latch with SessionID=cli-sess-1, got pending=%+v active=%v err=%v", pending, active, err)
+			}
+		})
 	})
 }

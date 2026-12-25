@@ -138,12 +138,13 @@ func TestSkillsMissingSubcommandListsAllSix(t *testing.T) {
 	if code == 0 {
 		t.Fatalf("expected non-zero exit for bare `skills`, got 0")
 	}
-	want := "missing subcommand for skills (available: list, match, tailor-brief, validate, promote, cache, sync-metadata)"
+	want := "missing subcommand for skills (available: list, blueprints, match, tailor-brief, validate, promote, cache, sync-metadata)"
 	if !strings.Contains(errOut, want) {
 		t.Fatalf("stderr = %q, want substring %q", errOut, want)
 	}
 
 	helpCases := [][]string{
+		{"skills", "blueprints", "--help"},
 		{"skills", "tailor-brief", "--help"},
 		{"skills", "validate", "--help"},
 		{"skills", "promote", "--help"},

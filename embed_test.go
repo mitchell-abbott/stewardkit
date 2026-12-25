@@ -140,7 +140,7 @@ func TestBundledKitAssetsAndOdysseusContract(t *testing.T) {
 		"1. **Lead never edits or mutates git",
 		"2. **No un-swept post-sweep pushes:",
 		"3. **Mandatory independent triage & fix verification:",
-		"4. **Post-compaction re-read:",
+		"4. **Turn-0, branch, & post-compaction re-read:",
 	}
 	for _, want := range requiredHardBans {
 		if !strings.Contains(rulesText, want) {

@@ -120,7 +120,7 @@ var ExtraSurfacePerfSpecs = []LanguagePerfSpec{
 		Name:         "Desktop UI",
 		Extensions:   []string{".qml", ".xaml", ".ui"},
 		PathGlobs:    []string{"tauri.conf.json"},
-		SkillsDomain: "frontend",
+		SkillsDomain: "desktop",
 		PerfDomains:  []string{"desktop_ipc_runtime"},
 		PathCategory: "desktop_ipc_runtime",
 		HunkRules: []PerfHunkRule{
@@ -132,7 +132,7 @@ var ExtraSurfacePerfSpecs = []LanguagePerfSpec{
 	{
 		Name:         "Notebooks",
 		Extensions:   []string{".ipynb"},
-		SkillsDomain: "backend",
+		SkillsDomain: "ai-ml",
 		PerfDomains:  []string{"ai_ml_data_pipeline"},
 		PathCategory: "ai_ml_data_pipeline",
 		HunkRules: []PerfHunkRule{

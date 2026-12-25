@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
+	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
@@ -21,7 +24,180 @@ const (
 	preCommitMaxUntrackedFiles      = 100
 	preCommitMaxUntrackedFileBytes  = 256 * 1024
 	preCommitMaxUntrackedTotalBytes = 1024 * 1024
+	maxSiblingFilesPerDir           = 32
+	maxSiblingFilesTotal            = 128
 )
+
+var binarySiblingExts = map[string]bool{
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".ico": true,
+	".pdf": true, ".zip": true, ".tar": true, ".gz": true, ".bz2": true, ".xz": true, ".7z": true,
+	".wasm": true, ".exe": true, ".dll": true, ".so": true, ".dylib": true, ".bin": true,
+	".o": true, ".a": true, ".class": true, ".jar": true, ".pyc": true, ".pyo": true,
+	".ttf": true, ".otf": true, ".woff": true, ".woff2": true,
+	".mp3": true, ".mp4": true, ".mov": true, ".avi": true, ".sqlite": true, ".db": true,
+}
+
+func isBinarySiblingExt(relPath string) bool {
+	return binarySiblingExts[strings.ToLower(path.Ext(relPath))]
+}
+
+func isSpecOrSkillContractPath(relPath string) bool {
+	p := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(relPath))), "./")
+	if p == "rules/AGENTS.md" {
+		return true
+	}
+	if strings.HasPrefix(p, "internal/hooks/guard") && strings.HasSuffix(p, ".go") {
+		rest := strings.TrimPrefix(p, "internal/hooks/")
+		return !strings.Contains(rest, "/")
+	}
+	if strings.HasPrefix(p, "skills/steward-") && strings.HasSuffix(p, "/SKILL.md") {
+		mid := strings.TrimSuffix(strings.TrimPrefix(p, "skills/"), "/SKILL.md")
+		return mid != "" && !strings.Contains(mid, "/")
+	}
+	return false
+}
+
+func collectSpecContractDriftPaths(files []ChangedFile) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0)
+	for _, cf := range files {
+		if isSpecOrSkillContractPath(cf.Path) && !seen[cf.Path] {
+			seen[cf.Path] = true
+			out = append(out, cf.Path)
+		}
+		if cf.OldPath != nil && isSpecOrSkillContractPath(*cf.OldPath) && !seen[*cf.OldPath] {
+			seen[*cf.OldPath] = true
+			out = append(out, *cf.OldPath)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func collectPreCommitSiblingSurface(
+	ctx context.Context,
+	repoRoot, gitToplevel, scope, repoSubpath string,
+	reviewableFiles []ChangedFile,
+	exemptPatterns []string,
+	blockedMatcher *gitutil.BlockedGlobMatcher,
+	caseInsensitive bool,
+) []SiblingSurfaceDir {
+	if len(reviewableFiles) == 0 {
+		return []SiblingSurfaceDir{}
+	}
+
+	touchedByDir := make(map[string][]string)
+	touchedSet := make(map[string]bool, len(reviewableFiles))
+	for _, cf := range reviewableFiles {
+		p := strings.TrimPrefix(path.Clean(cf.Path), "./")
+		if p == "" || p == "." {
+			continue
+		}
+		dir := path.Dir(p)
+		if dir == "" {
+			dir = "."
+		}
+		if !touchedSet[p] {
+			touchedSet[p] = true
+			touchedByDir[dir] = append(touchedByDir[dir], p)
+		}
+	}
+	if len(touchedByDir) == 0 {
+		return []SiblingSurfaceDir{}
+	}
+
+	dirs := make([]string, 0, len(touchedByDir))
+	for dir := range touchedByDir {
+		sort.Strings(touchedByDir[dir])
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+
+	siblingsByDir := make(map[string][]string, len(dirs))
+	lsRes, lsErr := gitutil.RunGit(
+		ctx,
+		gitToplevel,
+		"-c", "core.quotepath=false",
+		"ls-files",
+		"--stage",
+		"-z",
+		"--",
+		scope,
+	)
+	if lsErr == nil && lsRes.Stdout != "" {
+		tracked := parseLsFilesStageZ(lsRes.Stdout, repoSubpath, caseInsensitive)
+		if rootHandle, openErr := fsutil.OpenVerifiedDirRoot(repoRoot); openErr == nil {
+			defer rootHandle.Close()
+			for _, item := range tracked {
+				if item.gitMode == "160000" || item.gitMode == "120000" {
+					continue
+				}
+				relPath := strings.TrimPrefix(path.Clean(item.relPath), "./")
+				if relPath == "" || relPath == "." || touchedSet[relPath] {
+					continue
+				}
+				if relPath == ".git" || strings.HasPrefix(relPath, ".git/") || strings.Contains(relPath, "/.git/") {
+					continue
+				}
+				dir := path.Dir(relPath)
+				if dir == "" {
+					dir = "."
+				}
+				if _, ok := touchedByDir[dir]; !ok {
+					continue
+				}
+				if prescreens.IsPathExempt(relPath, exemptPatterns) {
+					continue
+				}
+				gitPath := relPath
+				if repoSubpath != "" {
+					gitPath = path.Join(repoSubpath, relPath)
+				}
+				if isPathBlocked(relPath, gitPath, blockedMatcher) {
+					continue
+				}
+				if isBinarySiblingExt(relPath) {
+					continue
+				}
+				info, lerr := rootHandle.Lstat(relPath)
+				if lerr != nil || fsutil.IsInfoSymlinkOrJunction(info) || !info.Mode().IsRegular() {
+					continue
+				}
+				siblingsByDir[dir] = append(siblingsByDir[dir], relPath)
+			}
+		}
+	}
+
+	out := make([]SiblingSurfaceDir, 0, len(dirs))
+	totalCount := 0
+	for _, dir := range dirs {
+		sibs := siblingsByDir[dir]
+		sort.Strings(sibs)
+		truncated := false
+		limit := maxSiblingFilesPerDir
+		if rem := maxSiblingFilesTotal - totalCount; rem < limit {
+			limit = rem
+		}
+		if limit < 0 {
+			limit = 0
+		}
+		if len(sibs) > limit {
+			sibs = sibs[:limit]
+			truncated = true
+		}
+		totalCount += len(sibs)
+		if sibs == nil {
+			sibs = []string{}
+		}
+		out = append(out, SiblingSurfaceDir{
+			Directory:    dir,
+			TouchedFiles: touchedByDir[dir],
+			SiblingFiles: sibs,
+			Truncated:    truncated,
+		})
+	}
+	return out
+}
 
 func isPathBlocked(rel, gitPath string, matcher *gitutil.BlockedGlobMatcher) bool {
 	if matcher == nil {
@@ -445,6 +621,12 @@ type preCommitAuditResult struct {
 	performanceTriggers      []skills.PerformanceTrigger
 	performanceAuditRequired bool
 	performanceDomains       []string
+	verifierAuditEnabled     bool
+	verifierAuditRequired    bool
+	verifierTriggers         []skills.VerifierTrigger
+	releaseAuditEnabled      bool
+	releaseAuditRequired     bool
+	releaseTriggers          []skills.ReleaseTrigger
 	prescreenFindings        []prescreens.PrescreenFinding
 	checkList                []checks.CheckResult
 	ok                       bool
@@ -1000,13 +1182,21 @@ func runPreCommitPrescreensAndRedaction(
 			RepoSubpath:           repoSubpath,
 			IncludeSecurity:       cfg.Bar.EffectiveSecurityAuditEnabled(),
 			IncludePerformance:    cfg.Bar.EffectivePerformanceAuditEnabled(),
+			IncludeVerifier:       cfg.Bar.EffectiveVerifierAuditEnabled(),
+			IncludeRelease:        cfg.Bar.EffectiveReleaseAuditEnabled(),
 			CaseInsensitivePaths:  caseInsensitive,
 			SecurityAuditMode:     cfg.Bar.EffectiveSecurityAuditMode(),
 			PerformanceAuditMode:  cfg.Bar.EffectivePerformanceAuditMode(),
+			VerifierAuditMode:     cfg.Bar.EffectiveVerifierAuditMode(),
+			ReleaseAuditMode:      cfg.Bar.EffectiveReleaseAuditMode(),
 			SecurityAuditPaths:    cfg.Bar.SecurityAuditPaths,
 			PerformanceAuditPaths: cfg.Bar.PerformanceAuditPaths,
+			VerifierAuditPaths:    cfg.Bar.VerifierAuditPaths,
+			ReleaseAuditPaths:     cfg.Bar.ReleaseAuditPaths,
 			ForceSecurityAudit:    opts.ForceSecurityAudit && hasReviewable,
 			ForcePerformanceAudit: opts.ForcePerformanceAudit && hasReviewable,
+			ForceVerifierAudit:    opts.ForceVerifierAudit && hasReviewable,
+			ForceReleaseAudit:     opts.ForceReleaseAudit && hasReviewable,
 		},
 	)
 	securityAuditEnabled := auditEval.SecurityAuditEnabled
@@ -1014,6 +1204,12 @@ func runPreCommitPrescreensAndRedaction(
 	securityTriggers := auditEval.SecurityTriggers
 	surfacePerfTriggers := auditEval.PerformanceTriggers
 	securityAuditRequired := auditEval.SecurityAuditRequired
+	verifierAuditEnabled := auditEval.VerifierAuditEnabled
+	verifierAuditRequired := auditEval.VerifierAuditRequired
+	verifierTriggers := auditEval.VerifierTriggers
+	releaseAuditEnabled := auditEval.ReleaseAuditEnabled
+	releaseAuditRequired := auditEval.ReleaseAuditRequired
+	releaseTriggers := auditEval.ReleaseTriggers
 
 	// Run static pre-screens on the unredacted diff so secret_scan catches secrets.
 	prescreenFindings := []prescreens.PrescreenFinding{}
@@ -1046,6 +1242,12 @@ func runPreCommitPrescreensAndRedaction(
 		performanceTriggers:      performanceTriggers,
 		performanceAuditRequired: performanceAuditRequired,
 		performanceDomains:       performanceDomains,
+		verifierAuditEnabled:     verifierAuditEnabled,
+		verifierAuditRequired:    verifierAuditRequired,
+		verifierTriggers:         verifierTriggers,
+		releaseAuditEnabled:      releaseAuditEnabled,
+		releaseAuditRequired:     releaseAuditRequired,
+		releaseTriggers:          releaseTriggers,
 		prescreenFindings:        prescreenFindings,
 		checkList:                checkList,
 		ok:                       ok,
@@ -1061,6 +1263,8 @@ func routePreCommitSpecialists(
 	cfg *config.Config,
 	skillsHome string,
 	effectiveBase string,
+	filterHarnesses []string,
+	priorFindings *PreCommitPriorFindings,
 	audit preCommitAuditResult,
 	opts SweepOptions,
 ) (*skills.DiffSkillRouting, *skills.RepoContextPacket, error) {
@@ -1070,6 +1274,7 @@ func routePreCommitSpecialists(
 	}
 	inventory, serr := skills.DiscoverSkills(ctx, skills.DiscoverOptions{
 		RepoRoot:       root,
+		Harnesses:      filterHarnesses,
 		HomeDir:        skillsHome,
 		IncludeManaged: false,
 	})
@@ -1078,22 +1283,50 @@ func routePreCommitSpecialists(
 	}
 	secFiles := uniqueSecurityTriggerPaths(audit.securityTriggers)
 	perfFiles := sortedUniquePerfTriggerPaths(audit.performanceTriggers)
+	verFiles := uniqueVerifierTriggerPaths(audit.verifierTriggers)
+	relFiles := uniqueReleaseTriggerPaths(audit.releaseTriggers)
+	openFindings := 0
+	keptSecurityFindings := false
+	round := 0
+	if priorFindings != nil {
+		openFindings = priorFindings.OpenCount
+		keptSecurityFindings = findings.HasOpenSecurityFinding(priorFindings.Items)
+		if openFindings > 0 {
+			round = 2
+		}
+	}
 	routing, merr := skills.MatchSkillsFromPaths(audit.reviewablePaths, inventory, skills.MatchFromPathsOptions{
 		SecuritySensitive:    audit.securityAuditRequired,
 		SecurityFiles:        secFiles,
 		PerformanceSensitive: audit.performanceAuditRequired,
 		PerformanceFiles:     perfFiles,
+		VerifierSensitive:    audit.verifierAuditRequired,
+		VerifierFiles:        verFiles,
+		ReleaseSensitive:     audit.releaseAuditRequired,
+		ReleaseFiles:         relFiles,
 		IncludeCodeReview:    skills.Bool(true),
 		IncludeGitWorkflow:   cfg.OrchestrationMode != "single-agent",
 		IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
-		Limit:                3,
-		BaseRef:              skills.String(effectiveBase),
-		RepoRoot:             root,
-		Config:               cfg,
-		ContextPacket:        liveCtx,
-		CacheDirOverride:     opts.CacheDirOverride,
-		Now:                  opts.Now,
-		HomeDir:              skillsHome,
+		IncludeCoordinator:   cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
+		IncludeDebugger:      openFindings > 0,
+		AutoDetectSupporting: true,
+		CoordinatorSignals: skills.CoordinatorEscalationSignals{
+			SameSpotConflict:      opts.SameSpotConflict,
+			Round:                 round,
+			OpenFindings:          openFindings,
+			SecurityAuditRequired: audit.securityAuditRequired,
+			StrictProfile:         cfg.Profile == "strict",
+			KeptSecurityFindings:  keptSecurityFindings,
+		},
+		Harnesses:        filterHarnesses,
+		Limit:            3,
+		BaseRef:          skills.String(effectiveBase),
+		RepoRoot:         root,
+		Config:           cfg,
+		ContextPacket:    liveCtx,
+		CacheDirOverride: opts.CacheDirOverride,
+		Now:              opts.Now,
+		HomeDir:          skillsHome,
 	})
 	if merr != nil {
 		return nil, nil, merr
@@ -1134,6 +1367,11 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 	cfg, err := loadSweepConfig(ctx, rootPre, resolvedHome)
 	if err != nil {
 		return nil, err
+	}
+
+	filterHarnesses, err := skills.ResolveHarnessFilter(opts.Harnesses, len(opts.Harnesses) > 0, nil)
+	if err != nil {
+		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
 	}
 
 	root, gitToplevel, repoSubpath, scope, caseInsensitive, err := resolveRepoAndGitRoot(ctx, rootPre)
@@ -1218,11 +1456,23 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		liveCtx           *skills.RepoContextPacket
 	)
 	if includeSkills && !diffBundle.zeroChangeExit {
-		specialistRouting, liveCtx, err = routePreCommitSpecialists(ctx, root, cfg, skillsHome, effectiveBase, audit, opts)
+		specialistRouting, liveCtx, err = routePreCommitSpecialists(ctx, root, cfg, skillsHome, effectiveBase, filterHarnesses, priorFindings, audit, opts)
 		if err != nil {
 			return nil, err
 		}
 	}
+
+	siblingSurface := collectPreCommitSiblingSurface(
+		ctx,
+		root,
+		gitToplevel,
+		scope,
+		repoSubpath,
+		files.reviewableFiles,
+		exemptPatterns,
+		blockedMatcher,
+		caseInsensitive,
+	)
 
 	bundleMarkdown := renderPreCommitBundle(PreCommitRenderInput{
 		Mode:                     cfg.Mode,
@@ -1248,6 +1498,12 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		PerformanceAuditEnabled:  audit.performanceAuditEnabled,
 		PerformanceAuditRequired: audit.performanceAuditRequired,
 		PerformanceTriggers:      audit.performanceTriggers,
+		VerifierAuditEnabled:     audit.verifierAuditEnabled,
+		VerifierAuditRequired:    audit.verifierAuditRequired,
+		VerifierTriggers:         audit.verifierTriggers,
+		ReleaseAuditEnabled:      audit.releaseAuditEnabled,
+		ReleaseAuditRequired:     audit.releaseAuditRequired,
+		ReleaseTriggers:          audit.releaseTriggers,
 		InteractionRefs:          interactionRefs,
 		SpecialistRouting:        specialistRouting,
 		LiveRepoContext:          liveCtx,
@@ -1256,6 +1512,8 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		OrchestrationMode:        cfg.OrchestrationMode,
 		PriorFindings:            priorFindings,
 		PriorFindingsError:       priorFindingsErrNote,
+		SiblingSurface:           siblingSurface,
+		ConfigWarnings:           cfg.ConfigWarnings,
 	}, true)
 
 	var bundlePath *string
@@ -1300,6 +1558,12 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		PerformanceAuditRequired: audit.performanceAuditRequired,
 		PerformanceTriggers:      audit.performanceTriggers,
 		PerformanceDomains:       audit.performanceDomains,
+		VerifierAuditEnabled:     audit.verifierAuditEnabled,
+		VerifierAuditRequired:    audit.verifierAuditRequired,
+		VerifierTriggers:         audit.verifierTriggers,
+		ReleaseAuditEnabled:      audit.releaseAuditEnabled,
+		ReleaseAuditRequired:     audit.releaseAuditRequired,
+		ReleaseTriggers:          audit.releaseTriggers,
 		InteractionRefs:          interactionRefs,
 		SpecialistRouting:        specialistRouting,
 		LiveRepoContext:          liveCtx,
@@ -1308,6 +1572,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		OrchestrationMode:        cfg.OrchestrationMode,
 		PreCommit:                true,
 		PriorFindings:            priorFindings,
+		SiblingSurface:           siblingSurface,
 		SimplifyTriggers:         []string{},
 		SimplifyScopePaths:       []string{},
 	}, nil

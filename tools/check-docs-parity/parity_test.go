@@ -100,7 +100,8 @@ func buildSyntheticRepoFiles(t *testing.T) map[string]string {
 	}
 	initSkill.WriteString("\n\nLocal allowlist: ")
 	initSkill.WriteString("`orchestration_mode`, `recommended_specialist_catalog`, `git.push_policy`, ")
-	initSkill.WriteString("`docs.{timezone,clock_format}`, `hygiene.{min_free_disk_gb,disk_check_path,allow_overnight_loops}`.\n")
+	initSkill.WriteString("`docs.{timezone,clock_format}`, `hygiene.{min_free_disk_gb,disk_check_path,allow_overnight_loops,allow_agent_allow_once}`, ")
+	initSkill.WriteString("`specialists.{model_routing,coordinator_model_routing,tier_map}`.\n")
 
 	// 3. README.md
 	var readme strings.Builder
@@ -310,6 +311,22 @@ func TestCheckDocsParity_CLICommandsDrift(t *testing.T) {
 			wantFile:   fileStewardInitSkill,
 			wantSymbol: "scaffold-ci",
 		},
+		{
+			name: "missing_skills_blueprints_in_configuration_md",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileConfigDoc] = strings.ReplaceAll(files[fileConfigDoc], "stewardkit skills blueprints", "stewardkit skills omitted")
+			},
+			wantFile:   fileConfigDoc,
+			wantSymbol: "skills blueprints",
+		},
+		{
+			name: "missing_user_config_set_tier_in_configuration_md",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileConfigDoc] = strings.ReplaceAll(files[fileConfigDoc], "stewardkit user-config set-tier", "stewardkit user-config omitted")
+			},
+			wantFile:   fileConfigDoc,
+			wantSymbol: "user-config set-tier",
+		},
 	})
 }
 
@@ -347,7 +364,122 @@ func TestCheckDocsParity_ConfigSchemaAndAllowlistDrift(t *testing.T) {
 			wantFile:   fileStewardInitSkill,
 			wantSymbol: "docs.clock_format",
 		},
+		{
+			name: "missing_specialists_tier_map_in_configuration_local_section",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileConfigDoc] = strings.Replace(files[fileConfigDoc], "| `[stewardkit.specialists]` | `tier_map` |\n", "", 1)
+			},
+			wantFile:   fileConfigDoc,
+			wantSymbol: "specialists.tier_map",
+		},
+		{
+			name: "missing_specialists_model_routing_in_steward_init_skill",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileStewardInitSkill] = strings.ReplaceAll(
+					files[fileStewardInitSkill],
+					"specialists.{model_routing,coordinator_model_routing,tier_map}",
+					"specialists.{coordinator_model_routing,tier_map}",
+				)
+			},
+			wantFile:   fileStewardInitSkill,
+			wantSymbol: "specialists.model_routing",
+		},
+		{
+			name: "missing_bar_verifier_audit_mode_in_configuration_md",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileConfigDoc] = strings.Replace(files[fileConfigDoc], "| `verifier_audit_mode` | `val` |\n", "", 1)
+			},
+			wantFile:   fileConfigDoc,
+			wantSymbol: "bar.verifier_audit_mode",
+		},
+		{
+			name: "missing_bar_release_audit_paths_in_configuration_md",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileConfigDoc] = strings.Replace(files[fileConfigDoc], "| `release_audit_paths` | `val` |\n", "", 1)
+			},
+			wantFile:   fileConfigDoc,
+			wantSymbol: "bar.release_audit_paths",
+		},
 	})
+}
+
+func TestExtractDocumentedConfigKeys_NestedTierMapSubtables(t *testing.T) {
+	t.Parallel()
+
+	doc := "# Config\n\n" +
+		"Configure `[stewardkit.specialists.tier_map.<harness>]` in user or local config.\n\n" +
+		"```toml\n" +
+		"[stewardkit.specialists.tier_map.antigravity]\n" +
+		"lightweight = \"fast\"\n" +
+		"[stewardkit.specialists.tier_map.antigravity.domains]\n" +
+		"security-audit = \"frontier\"\n" +
+		"```\n"
+
+	secKeys, _ := extractDocumentedConfigKeys(doc)
+	if !secKeys["specialists.tier_map"] {
+		t.Fatalf("expected specialists.tier_map to be extracted, got %v", secKeys)
+	}
+	if secKeys["specialists.lightweight"] {
+		t.Fatalf("nested tier_map value key must not pollute specialists.* namespace: %v", secKeys)
+	}
+
+	// Verify TOML-only documentation also registers specialists.tier_map.
+	tomlOnly := "```toml\n[stewardkit.specialists.tier_map.claude]\nflagship = \"opus\"\n```\n"
+	tomlSecKeys, _ := extractDocumentedConfigKeys(tomlOnly)
+	if !tomlSecKeys["specialists.tier_map"] {
+		t.Fatalf("expected specialists.tier_map from fenced TOML subtable, got %v", tomlSecKeys)
+	}
+	if tomlSecKeys["specialists.flagship"] {
+		t.Fatalf("nested tier_map key must not pollute specialists.* namespace: %v", tomlSecKeys)
+	}
+}
+
+func TestCheckDocsParity_Item5InventoryCounts(t *testing.T) {
+	t.Parallel()
+
+	localKeys, err := collectLocalAllowlistKeys()
+	if err != nil {
+		t.Fatalf("collectLocalAllowlistKeys: %v", err)
+	}
+	if len(localKeys) != 12 {
+		t.Errorf("collectLocalAllowlistKeys() len = %d, want 12: %v", len(localKeys), localKeys)
+	}
+	for _, want := range []string{
+		"hygiene.allow_agent_allow_once",
+		"specialists.model_routing",
+		"specialists.coordinator_model_routing",
+		"specialists.tier_map",
+	} {
+		if !slices.Contains(localKeys, want) {
+			t.Errorf("collectLocalAllowlistKeys() missing %q", want)
+		}
+	}
+
+	schemaKeys := collectAllConfigSchemaKeys()
+	for _, want := range []string{
+		"specialists.model_routing",
+		"specialists.coordinator_model_routing",
+		"specialists.tier_map",
+		"bar.verifier_audit_mode",
+		"bar.verifier_audit_paths",
+		"bar.release_audit_mode",
+		"bar.release_audit_paths",
+	} {
+		if !slices.Contains(schemaKeys, want) {
+			t.Errorf("collectAllConfigSchemaKeys() missing %q", want)
+		}
+	}
+
+	if len(skills.CanonicalDomains) != 37 {
+		t.Errorf("skills.CanonicalDomains len = %d, want 37", len(skills.CanonicalDomains))
+	}
+
+	_, allPaths := collectCLICommands()
+	for _, want := range []string{"skills blueprints", "user-config set-tier"} {
+		if !slices.Contains(allPaths, want) {
+			t.Errorf("collectCLICommands() missing %q", want)
+		}
+	}
 }
 
 func TestCheckDocsParity_HarnessesAndBlueprintsDrift(t *testing.T) {
@@ -392,6 +524,22 @@ func TestCheckDocsParity_HarnessesAndBlueprintsDrift(t *testing.T) {
 			},
 			wantFile:   fileConfigDoc,
 			wantSymbol: "game-dev",
+		},
+		{
+			name: "missing_coordinator_blueprint_in_how_it_works",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileHowItWorksDoc] = strings.ReplaceAll(files[fileHowItWorksDoc], "- `coordinator`\n", "")
+			},
+			wantFile:   fileHowItWorksDoc,
+			wantSymbol: "coordinator",
+		},
+		{
+			name: "missing_verifier_blueprint_in_configuration_md",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileConfigDoc] = strings.ReplaceAll(files[fileConfigDoc], "- `verifier`\n", "")
+			},
+			wantFile:   fileConfigDoc,
+			wantSymbol: "verifier",
 		},
 	})
 }

@@ -706,7 +706,7 @@ func containmentRelativePath(root, target, platform string) (string, bool) {
 			return "", false
 		}
 		for i := range rSegs {
-			if !strings.EqualFold(rSegs[i], tSegs[i]) {
+			if !winNTFSSegmentsEqual(rSegs[i], tSegs[i]) {
 				return "", false
 			}
 		}
@@ -1153,17 +1153,18 @@ func mergeStringSlices(a, b []string) []string {
 }
 
 type shellParseState struct {
-	out                []parsedShellCmd
-	recursions         int
-	astNodes           int
-	evalNodes          int
-	nestedPayloadBytes int
-	posixTestCmd       bool
-	hasChdir           bool
-	inTestCmd          bool
-	testCmdRepoArg     string
-	truncated          bool
-	truncateReason     string
+	out                 []parsedShellCmd
+	configTamperTargets []string
+	recursions          int
+	astNodes            int
+	evalNodes           int
+	nestedPayloadBytes  int
+	posixTestCmd        bool
+	hasChdir            bool
+	inTestCmd           bool
+	testCmdRepoArg      string
+	truncated           bool
+	truncateReason      string
 }
 
 func (st *shellParseState) markTruncated(reason string) {
@@ -1299,6 +1300,7 @@ func emitCallTokens(vals, prefixEnv []string, depth int, st *shellParseState) {
 	if bin == "stewardkit" {
 		unwrapStewardkitTestCmds(args, depth, st)
 	}
+	collectShellConfigWriteCmdTargets(bin, args, st)
 	if st.truncated || !isGuardRelevantCmd(bin, envVars, args) {
 		return
 	}
@@ -1358,6 +1360,8 @@ func walkShellAST(file *syntax.File, depth int, st *shellParseState) {
 			walkCallExpr(n, depth, st)
 		case *syntax.DeclClause:
 			walkDeclClause(n, st)
+		case *syntax.Redirect:
+			collectShellRedirectTarget(n, st)
 		}
 		return !st.truncated
 	})
@@ -1407,20 +1411,22 @@ func extractShellCommands(cmd string, depth int, st *shellParseState) {
 }
 
 type parsedGuardShell struct {
-	cmds           []parsedShellCmd
-	hasChdir       bool
-	truncated      bool
-	truncateReason string
+	cmds                []parsedShellCmd
+	configTamperTargets []string
+	hasChdir            bool
+	truncated           bool
+	truncateReason      string
 }
 
 func parseGuardShellCommandsWithPlatform(cmdStr, platform string) parsedGuardShell {
 	st := shellParseState{posixTestCmd: !isWinPlatform(platform)}
 	extractShellCommands(cmdStr, 0, &st)
 	return parsedGuardShell{
-		cmds:           st.out,
-		hasChdir:       st.hasChdir,
-		truncated:      st.truncated,
-		truncateReason: st.truncateReason,
+		cmds:                st.out,
+		configTamperTargets: st.configTamperTargets,
+		hasChdir:            st.hasChdir,
+		truncated:           st.truncated,
+		truncateReason:      st.truncateReason,
 	}
 }
 
@@ -2467,152 +2473,6 @@ func isMutatingGhPRCommand(args []string) bool {
 	return ghPRMutatingSubcommands[strings.ToLower(args[i])]
 }
 
-var stewardkitValueFlags = map[string]bool{
-	"-C":                               true,
-	"--action":                         true,
-	"--agent-id":                       true,
-	"--antigravity-file":               true,
-	"--bar":                            true,
-	"--base":                           true,
-	"--base-branch":                    true,
-	"--branch":                         true,
-	"--branch-status":                  true,
-	"--cache-dir":                      true,
-	"--category":                       true,
-	"--clock-format":                   true,
-	"--copilot-apply-to":               true,
-	"--default-branch":                 true,
-	"--delivery-mode":                  true,
-	"--disk-check-path":                true,
-	"--docs-findings":                  true,
-	"--docs-how-it-works":              true,
-	"--docs-intent":                    true,
-	"--docs-tests":                     true,
-	"--domain":                         true,
-	"--event":                          true,
-	"--exclude-path":                   true,
-	"--file":                           true,
-	"--findings":                       true,
-	"--format":                         true,
-	"--grep":                           true,
-	"--harness":                        true,
-	"--harnesses":                      true,
-	"--head":                           true,
-	"--home":                           true,
-	"--hooks":                          true,
-	"--id":                             true,
-	"--ignore-globs":                   true,
-	"--issue":                          true,
-	"--keep-recent":                    true,
-	"--kit-root":                       true,
-	"--limit":                          true,
-	"--loaded-skill":                   true,
-	"--location":                       true,
-	"--max-bytes":                      true,
-	"--merge-commit":                   true,
-	"--merge-strategy":                 true,
-	"--min-free-disk-gb":               true,
-	"--min-free-gb":                    true,
-	"--mode":                           true,
-	"--nits-dir":                       true,
-	"--note":                           true,
-	"--orchestration-mode":             true,
-	"--out":                            true,
-	"--pass":                           true,
-	"--pin-version":                    true,
-	"--prev-sha":                       true,
-	"--profile":                        true,
-	"--push-policy":                    true,
-	"--reason":                         true,
-	"--recommended-specialist-catalog": true,
-	"--repo":                           true,
-	"--scope":                          true,
-	"--settings":                       true,
-	"--severity-tally":                 true,
-	"--state-mode":                     true,
-	"--status":                         true,
-	"--step":                           true,
-	"--storage":                        true,
-	"--summary":                        true,
-	"--tailor-missing":                 true,
-	"--task":                           true,
-	"--test-cmd":                       true,
-	"--test-roots":                     true,
-	"--test-timeout":                   true,
-	"--tests-doc":                      true,
-	"--timezone":                       true,
-	"--to":                             true,
-	"--triage":                         true,
-	"--ttl":                            true,
-}
-
-var stewardkitMultiValueFlags = map[string]map[string]bool{
-	"init": {
-		"--harnesses":  true,
-		"--test-roots": true,
-	},
-	"install-global": {
-		"--harnesses": true,
-	},
-	"check-tests": {
-		"--test-roots":   true,
-		"--ignore-globs": true,
-	},
-}
-
-var stewardkitDryRunSubcommands = map[string]bool{
-	"init":                 true,
-	"sync":                 true,
-	"uninstall-repo":       true,
-	"install-global":       true,
-	"scaffold-ci":          true,
-	"check-tests":          true,
-	"findings record":      true,
-	"findings drop":        true,
-	"findings complete":    true,
-	"findings archive":     true,
-	"nits add":             true,
-	"nits resolve":         true,
-	"nits archive":         true,
-	"skills promote":       true,
-	"skills sync-metadata": true,
-	"user-config backfill": true,
-}
-
-// GuardStewardkitValueFlagsForTest returns a copy of the non-bool CLI flag set
-// tracked by hooks guard for contract parity tests against Cobra.
-func GuardStewardkitValueFlagsForTest() map[string]bool {
-	out := make(map[string]bool, len(stewardkitValueFlags))
-	for k, v := range stewardkitValueFlags {
-		out[k] = v
-	}
-	return out
-}
-
-// GuardStewardkitMultiValueFlagsForTest returns a deep copy of the nargs="+"
-// multi-value CLI flag map tracked by hooks guard for contract parity tests.
-func GuardStewardkitMultiValueFlagsForTest() map[string]map[string]bool {
-	out := make(map[string]map[string]bool, len(stewardkitMultiValueFlags))
-	for sub, flags := range stewardkitMultiValueFlags {
-		inner := make(map[string]bool, len(flags))
-		for k, v := range flags {
-			inner[k] = v
-		}
-		out[sub] = inner
-	}
-	return out
-}
-
-// GuardStewardkitDryRunSubcommandsForTest returns a copy of the subcommand set
-// for which hooks guard honors `--dry-run` exemptions, locked against Cobra.
-func GuardStewardkitDryRunSubcommandsForTest() map[string]bool {
-	out := make(map[string]bool, len(stewardkitDryRunSubcommands))
-	for k, v := range stewardkitDryRunSubcommands {
-		out[k] = v
-	}
-	return out
-}
-
 type parsedStewardkitCmd struct {
 	positionals  []string
 	help         bool
@@ -2795,12 +2655,12 @@ func isStewardkitUserConfigTamper(parsed parsedStewardkitCmd) (bool, string) {
 	if len(parsed.positionals) < 2 {
 		return false, ""
 	}
-	switch strings.ToLower(parsed.positionals[1]) {
+	switch sub := strings.ToLower(parsed.positionals[1]); sub {
 	case "init":
 		return true, "modifying user-level StewardKit policy via 'stewardkit user-config init' is forbidden for agent sessions (never weaken global workflow guardrails)"
 	case "backfill":
 		if !parsed.dryRun {
-			return true, "modifying user-level StewardKit policy via 'stewardkit user-config backfill' is forbidden for agent sessions (never weaken global workflow guardrails)"
+			return true, fmt.Sprintf("modifying user-level StewardKit policy via 'stewardkit user-config %s' is forbidden for agent sessions (never weaken global workflow guardrails)", sub)
 		}
 	}
 	return false, ""
@@ -3098,10 +2958,11 @@ var stewardkitSubcmdClassifiers = map[string]stewardkitSubcmdClassifier{
 	"uninstall-repo": func(parsed parsedStewardkitCmd, _ *config.Config, _ GuardOptions) stewardkitClassification {
 		return classifyStewardkitRepoWriteSubcmd("uninstall-repo", parsed)
 	},
-	"skills":   classifyStewardkitSkills,
-	"hooks":    classifyStewardkitHooks,
-	"findings": classifyStewardkitFindings,
-	"nits":     classifyStewardkitNits,
+	"skills":      classifyStewardkitSkills,
+	"hooks":       classifyStewardkitHooks,
+	"findings":    classifyStewardkitFindings,
+	"nits":        classifyStewardkitNits,
+	"user-config": classifyStewardkitUserConfig,
 }
 
 func stewardkitSupportsDryRun(positionals []string) bool {
@@ -3444,7 +3305,7 @@ func checkSingleGitAddPath(
 	if inside && rel != "" {
 		cand = rel
 	}
-	if matcher.Match(cand) {
+	if matchesBlockedGlobForPlatform(matcher, cand, platform) {
 		return prescreens.RedactSecretsInText(rawPath), false
 	}
 	return "", false
@@ -3556,6 +3417,9 @@ func checkPreToolUseShellHardBans(
 			if tamper, reason := isStewardkitGuardrailTamper(sc.rawArgs); tamper {
 				return denyGuardDecision(cfg.Mode, event, "git_hook_bypass", reason)
 			}
+			if dec := checkStewardkitAgentAllowOnce(sc.rawArgs, resolvedRoot, cfg, event); dec != nil {
+				return dec
+			}
 		}
 	}
 
@@ -3613,8 +3477,8 @@ func collectRequiredAllowOnceActions(
 				action: sweepreceipt.AllowActionProtectedFile,
 				rule:   "protected_files",
 				reason: fmt.Sprintf(
-					"unapproved edit to bar.protected_files (%s) blocked; obtain owner approval and run 'stewardkit hooks allow-once --action protected-file --reason \"...\"'",
-					strings.Join(prescreens.RedactStringSlice(protectedHits), ", "),
+					"unapproved edit to bar.protected_files (%s) blocked; obtain owner approval and run '%s'",
+					strings.Join(prescreens.RedactStringSlice(protectedHits), ", "), formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionProtectedFile),
 				),
 			})
 		}
@@ -3624,13 +3488,13 @@ func collectRequiredAllowOnceActions(
 	if cfg.Mode == config.ModeProject && len(insideRepoPaths) > 0 && len(cfg.Bar.BlockedNewGlobs) > 0 {
 		toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
 		if !isDeleteFileTool(toolLower) {
-			if blockedHits := matchBlockedNewFiles(resolvedRoot, insideRepoPaths, cfg.Bar.BlockedNewGlobs); len(blockedHits) > 0 {
+			if blockedHits := matchBlockedNewFiles(resolvedRoot, insideRepoPaths, cfg.Bar.BlockedNewGlobs, opts.Platform); len(blockedHits) > 0 {
 				required = append(required, requiredAllowOnce{
 					action: sweepreceipt.AllowActionProtectedFile,
 					rule:   "blocked_new_globs",
 					reason: fmt.Sprintf(
-						"creating new file(s) matching bar.blocked_new_globs (%s) blocked; obtain owner approval and run 'stewardkit hooks allow-once --action protected-file --reason \"...\"'",
-						strings.Join(prescreens.RedactStringSlice(blockedHits), ", "),
+						"creating new file(s) matching bar.blocked_new_globs (%s) blocked; obtain owner approval and run '%s'",
+						strings.Join(prescreens.RedactStringSlice(blockedHits), ", "), formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionProtectedFile),
 					),
 				})
 			}
@@ -3652,14 +3516,14 @@ func collectRequiredAllowOnceActions(
 			required = append(required, requiredAllowOnce{
 				action: sweepreceipt.AllowActionLeadEdit,
 				rule:   "hard_ban_1_lead_edit",
-				reason: "Hard Ban #1: Lead session cannot edit repository files while subagents are active; delegate to a matched specialist or grant a single-use exception via 'stewardkit hooks allow-once --action lead-edit --reason \"...\"'",
+				reason: fmt.Sprintf("Hard Ban #1: Lead session cannot edit repository files while subagents are active; delegate to a matched specialist or grant a single-use exception via '%s'", formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionLeadEdit)),
 			})
 		}
 		if hasMutatingGit || hasMutatingGhPR {
 			required = append(required, requiredAllowOnce{
 				action: sweepreceipt.AllowActionGitMutate,
 				rule:   "hard_ban_1_lead_git",
-				reason: "Hard Ban #1: Lead session cannot run mutating git/PR commands while subagents are active; delegate to a git-workflow specialist or grant a single-use exception via 'stewardkit hooks allow-once --action git-mutate --reason \"...\"'",
+				reason: fmt.Sprintf("Hard Ban #1: Lead session cannot run mutating git/PR commands while subagents are active; delegate to a git-workflow specialist or grant a single-use exception via '%s'", formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionGitMutate)),
 			})
 		}
 	}
@@ -3755,21 +3619,18 @@ func evaluatePreToolUse(
 	resolvedRoot, effectiveCwd string,
 	gitRoots guardGitControlRoots,
 	cfg *config.Config,
-	event string,
+	event, effectiveFormat string,
 	input GuardInput,
 	opts GuardOptions,
 	caseInsensitive, nonGitGlobal bool,
 ) (*GuardDecision, error) {
 	toolLower := strings.ToLower(strings.TrimSpace(input.ToolName))
 	if subagentSpawnTools[toolLower] {
-		return checkPreToolUseSubagentSpawn(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, nonGitGlobal)
+		return checkPreToolUseSubagentSpawn(ctx, resolvedRoot, effectiveCwd, cfg, event, effectiveFormat, input, opts, nonGitGlobal)
 	}
 	isFileWrite := fileWriteTools[toolLower]
 	isShell := shellExecTools[toolLower]
 	if !isFileWrite && !isShell {
-		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
-	}
-	if nonGitGlobal && !isShell {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
 
@@ -3780,6 +3641,12 @@ func evaluatePreToolUse(
 	var targetLimitExceeded bool
 	if isFileWrite {
 		writeTargets, patchLim, patchInvalid := extractFileWriteTargetsForTool(toolLower, input.ToolInput)
+		if dec := checkConfigAntiTamperTargets(writeTargets, resolvedRoot, effectiveCwd, tildeHome, cfg, event, opts); dec != nil {
+			return dec, nil
+		}
+		if nonGitGlobal {
+			return allowGuardDecision(cfg.Mode, event, "", "", false), nil
+		}
 		if patchInvalid != "" && !nonGitGlobal && resolvedRoot != "" {
 			return denyGuardDecision(
 				cfg.Mode,
@@ -3828,6 +3695,9 @@ func evaluatePreToolUse(
 		}
 	}
 
+	if dec := checkConfigAntiTamperTargets(parsedShell.configTamperTargets, resolvedRoot, effectiveCwd, tildeHome, cfg, event, opts); dec != nil {
+		return dec, nil
+	}
 	if dec := checkPreToolUseShellHardBans(parsedShell.cmds, resolvedRoot, effectiveCwd, tildeHome, cfg, event, opts, &resolvedCount, &resolvedBytes); dec != nil {
 		return dec, nil
 	}
@@ -3883,8 +3753,8 @@ func evaluatePreToolUse(
 		}
 	}
 
-	// Active sweep freeze (ALL sessions): block repo writes, mutating git/stewardkit, and mutating gh pr while frozen.
-	if !nonGitGlobal && resolvedRoot != "" && (len(insideRepoPaths) > 0 || hasRepoWriteCmd || hasMutatingGit || hasMutatingGhPR) {
+	// Active sweep freeze (ALL sessions): block repo writes, mutating git/stewardkit, user-config set-tier, and mutating gh pr while frozen.
+	if !nonGitGlobal && resolvedRoot != "" && (len(insideRepoPaths) > 0 || hasRepoWriteCmd || hasMutatingGit || hasMutatingGhPR || hasMutatingUserConfigSetTier(parsedShell.cmds)) {
 		if dec, err := checkPreToolUseFreeze(ctx, resolvedRoot, cfg, event, opts); err != nil || dec != nil {
 			return dec, err
 		}
@@ -3948,6 +3818,8 @@ func evaluatePreToolUse(
 		caseInsensitive,
 		nonGitGlobal,
 	)
+	required = append(required, checkSubagentExecutionWriteAuthority(insideRepoPaths, parsedShell.cmds, hasRepoWriteCmd, hasMutatingGit, hasMutatingGhPR, resolvedRoot, cfg, input, opts, caseInsensitive, nonGitGlobal)...)
+	required = append(required, checkEveryCommitPRReceipt(ctx, parsedShell.cmds, resolvedRoot, cfg, opts, nonGitGlobal)...)
 
 	return resolveRequiredAllowOnce(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, required, "delegate to a matched specialist or grant")
 }
@@ -4318,7 +4190,7 @@ func EvaluateGuard(
 		return dec, nil
 	}
 
-	dec, err := evaluatePreToolUse(ctx, resolvedRoot, effectiveCwd, gitRoots, cfg, event, input, opts, caseInsensitive, nonGitGlobal)
+	dec, err := evaluatePreToolUse(ctx, resolvedRoot, effectiveCwd, gitRoots, cfg, event, effectiveFormat, input, opts, caseInsensitive, nonGitGlobal)
 	if dec != nil {
 		dec.EffectiveFormat = effectiveFormat
 	}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
@@ -19,7 +20,7 @@ import (
 const (
 	allowOnceFileName      = "allow_once.json"
 	allowOnceLockFileName  = "allow_once.lock"
-	allowOnceLockTimeout   = 2 * time.Second
+	allowOnceLockTimeout   = 10 * time.Second
 	allowOnceLockStaleAge  = 15 * time.Second
 	allowOnceLockSleepBase = 2 * time.Millisecond
 	allowOnceLockSleepMax  = 25 * time.Millisecond
@@ -35,6 +36,7 @@ const (
 	AllowActionLeadEdit      = "lead-edit"
 	AllowActionGitMutate     = "git-mutate"
 	AllowActionProtectedFile = "protected-file"
+	AllowActionModelInherit  = "model-inherit"
 	AllowActionAll           = "all"
 
 	// Default and maximum TTL bounds for single-use escape-hatch tokens.
@@ -54,6 +56,7 @@ var (
 		AllowActionLeadEdit,
 		AllowActionGitMutate,
 		AllowActionProtectedFile,
+		AllowActionModelInherit,
 		AllowActionAll,
 	}
 
@@ -61,6 +64,7 @@ var (
 		AllowActionLeadEdit:      true,
 		AllowActionGitMutate:     true,
 		AllowActionProtectedFile: true,
+		AllowActionModelInherit:  true,
 		AllowActionAll:           true,
 	}
 )
@@ -96,10 +100,11 @@ func (t *AllowOnceToken) RedactedCopy() AllowOnceToken {
 	}
 }
 
+type allowOnceTokenAlias AllowOnceToken
+
 // MarshalJSON serializes AllowOnceToken using SetEscapeHTML(false) and
 // defense-in-depth secret redaction.
 func (t AllowOnceToken) MarshalJSON() ([]byte, error) {
-	type allowOnceTokenAlias AllowOnceToken
 	return prescreens.MarshalJSONNoEscape(allowOnceTokenAlias(t.RedactedCopy()))
 }
 
@@ -175,10 +180,30 @@ func (r *AllowOnceResult) RedactedCopy() AllowOnceResult {
 }
 
 // MarshalJSON serializes AllowOnceResult using SetEscapeHTML(false) and
-// defense-in-depth secret redaction.
+// single-pass defense-in-depth secret redaction.
 func (r AllowOnceResult) MarshalJSON() ([]byte, error) {
-	type allowOnceResultAlias AllowOnceResult
-	return prescreens.MarshalJSONNoEscape(allowOnceResultAlias(r.RedactedCopy()))
+	rc := r.RedactedCopy()
+	var token *allowOnceTokenAlias
+	if rc.Token != nil {
+		tk := allowOnceTokenAlias(*rc.Token)
+		token = &tk
+	}
+	wire := struct {
+		OK        bool                 `json:"ok"`
+		Mode      string               `json:"mode"`
+		Granted   bool                 `json:"granted"`
+		Consumed  bool                 `json:"consumed"`
+		TokenPath string               `json:"token_path,omitempty"`
+		Token     *allowOnceTokenAlias `json:"token,omitempty"`
+	}{
+		OK:        rc.OK,
+		Mode:      rc.Mode,
+		Granted:   rc.Granted,
+		Consumed:  rc.Consumed,
+		TokenPath: rc.TokenPath,
+		Token:     token,
+	}
+	return prescreens.MarshalJSONNoEscape(wire)
 }
 
 // GrantAllowOnce creates and atomically persists a single-use, time-bounded
@@ -199,6 +224,9 @@ func GrantAllowOnce(ctx context.Context, repoRoot string, opts AllowOnceOptions)
 	reason := strings.TrimSpace(opts.Reason)
 	if reason == "" {
 		return nil, newReceiptError("allow-once reason must be non-empty")
+	}
+	if utf8.RuneCountInString(reason) > maxReasonRunes {
+		return nil, newReceiptError("allow-once reason exceeds maximum length of %d characters", maxReasonRunes)
 	}
 
 	action := strings.TrimSpace(opts.Action)
@@ -436,10 +464,10 @@ func waitForAllowOnceLockRetry(ctx context.Context, deadline time.Time, sleep *t
 	return true, nil
 }
 
-func releaseAllowOnceLock(sweepsRoot *os.Root, lockFullPath string, isTransientErr func(error) bool) {
+func releaseStoreLock(sweepsRoot *os.Root, lockFileName, lockFullPath, label string, isTransientErr func(error) bool) {
 	sleep := allowOnceLockSleepBase
 	for attempt := 0; ; attempt++ {
-		_, rmErr := removeRegularFileInOpenRoot(sweepsRoot, allowOnceLockFileName, lockFullPath, "allow-once lock")
+		_, rmErr := removeRegularFileInOpenRoot(sweepsRoot, lockFileName, lockFullPath, label)
 		if rmErr == nil || attempt >= allowOnceUnlockRetries || isTransientErr == nil || !isTransientErr(rmErr) {
 			return
 		}
@@ -451,16 +479,55 @@ func releaseAllowOnceLock(sweepsRoot *os.Root, lockFullPath string, isTransientE
 	}
 }
 
+func releaseAllowOnceLock(sweepsRoot *os.Root, lockFullPath string, isTransientErr func(error) bool) {
+	releaseStoreLock(sweepsRoot, allowOnceLockFileName, lockFullPath, "allow-once lock", isTransientErr)
+}
+
+func acquireStoreLock(
+	ctx context.Context,
+	loc storeLocation,
+	lockFileName, label string,
+	nowFn func() time.Time,
+) (func(), error) {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	sweepsRoot, sweepsAbs, err := ensureSweepsStore(loc)
+	if err != nil {
+		return nil, err
+	}
+	rawUnlock, err := acquireStoreLockWithOptions(
+		ctx,
+		sweepsRoot,
+		sweepsAbs,
+		lockFileName,
+		label,
+		nowFn,
+		allowOnceLockTimeout,
+		func(err error) bool { return isTransientWindowsLockErr(runtime.GOOS, err) },
+	)
+	if err != nil {
+		_ = sweepsRoot.Close()
+		return nil, err
+	}
+	return func() {
+		rawUnlock()
+		_ = sweepsRoot.Close()
+	}, nil
+}
+
 func acquireAllowOnceLock(
 	ctx context.Context,
 	sweepsRoot *os.Root,
 	sweepsAbs string,
 	nowFn func() time.Time,
 ) (func(), error) {
-	return acquireAllowOnceLockWithOptions(
+	return acquireStoreLockWithOptions(
 		ctx,
 		sweepsRoot,
 		sweepsAbs,
+		allowOnceLockFileName,
+		"allow-once lock",
 		nowFn,
 		allowOnceLockTimeout,
 		func(err error) bool { return isTransientWindowsLockErr(runtime.GOOS, err) },
@@ -480,9 +547,9 @@ func retryTransientAllowOnceLockErr(
 	return waitForAllowOnceLockRetry(ctx, deadline, sleep)
 }
 
-func retryOrWrapAllowOnceLockErr(
+func retryOrWrapStoreLockErr(
 	ctx context.Context,
-	lockFullPath, op string,
+	lockFullPath, label, op string,
 	opErr error,
 	deadline time.Time,
 	sleep *time.Duration,
@@ -497,57 +564,60 @@ func retryOrWrapAllowOnceLockErr(
 	}
 	return false, wrapReceiptError(
 		opErr,
-		"unable to %s allow-once lock %s: %s",
+		"unable to %s %s %s: %s",
 		op,
+		label,
 		prescreens.RedactSecretsInText(lockFullPath),
 		prescreens.RedactSecretsInText(opErr.Error()),
 	)
 }
 
-func handleAllowOnceOpenErr(
+func handleStoreLockOpenErr(
 	ctx context.Context,
 	sweepsRoot *os.Root,
-	lockFullPath string,
+	lockFileName, lockFullPath, label string,
 	openErr error,
 	deadline time.Time,
 	sleep *time.Duration,
 	isTransientErr func(error) bool,
 ) (bool, error) {
-	if info, lerr := sweepsRoot.Lstat(allowOnceLockFileName); lerr == nil && (fsutil.IsInfoSymlinkOrJunction(info) || !info.Mode().IsRegular()) {
+	if info, lerr := sweepsRoot.Lstat(lockFileName); lerr == nil && (fsutil.IsInfoSymlinkOrJunction(info) || !info.Mode().IsRegular()) {
 		return false, newReceiptError(
-			"refusing non-regular or symlinked allow-once lock at %s",
+			"refusing non-regular or symlinked %s at %s",
+			label,
 			prescreens.RedactSecretsInText(lockFullPath),
 		)
 	}
-	return retryOrWrapAllowOnceLockErr(ctx, lockFullPath, "acquire", openErr, deadline, sleep, isTransientErr)
+	return retryOrWrapStoreLockErr(ctx, lockFullPath, label, "acquire", openErr, deadline, sleep, isTransientErr)
 }
 
-func handleContendedAllowOnceLock(
+func handleContendedStoreLock(
 	ctx context.Context,
 	sweepsRoot *os.Root,
-	lockFullPath string,
+	lockFileName, lockFullPath, label string,
 	nowFn func() time.Time,
 	deadline time.Time,
 	sleep *time.Duration,
 	reapedStale *bool,
 	isTransientErr func(error) bool,
 ) (bool, error) {
-	info, lerr := sweepsRoot.Lstat(allowOnceLockFileName)
+	info, lerr := sweepsRoot.Lstat(lockFileName)
 	if lerr != nil {
 		if errors.Is(lerr, os.ErrNotExist) {
 			return true, nil
 		}
-		return retryOrWrapAllowOnceLockErr(ctx, lockFullPath, "inspect", lerr, deadline, sleep, isTransientErr)
+		return retryOrWrapStoreLockErr(ctx, lockFullPath, label, "inspect", lerr, deadline, sleep, isTransientErr)
 	}
 	if fsutil.IsInfoSymlinkOrJunction(info) || !info.Mode().IsRegular() {
 		return false, newReceiptError(
-			"refusing non-regular or symlinked allow-once lock at %s",
+			"refusing non-regular or symlinked %s at %s",
+			label,
 			prescreens.RedactSecretsInText(lockFullPath),
 		)
 	}
 	if !*reapedStale && nowFn().Sub(info.ModTime()) > allowOnceLockStaleAge {
 		*reapedStale = true
-		_, rmErr := removeRegularFileInOpenRoot(sweepsRoot, allowOnceLockFileName, lockFullPath, "stale allow-once lock")
+		_, rmErr := removeRegularFileInOpenRoot(sweepsRoot, lockFileName, lockFullPath, "stale "+label)
 		if rmErr == nil {
 			return true, nil
 		}
@@ -564,10 +634,10 @@ func handleContendedAllowOnceLock(
 	return waitForAllowOnceLockRetry(ctx, deadline, sleep)
 }
 
-func acquireAllowOnceLockWithOptions(
+func acquireStoreLockWithOptions(
 	ctx context.Context,
 	sweepsRoot *os.Root,
-	sweepsAbs string,
+	sweepsAbs, lockFileName, label string,
 	nowFn func() time.Time,
 	timeout time.Duration,
 	isTransientErr func(error) bool,
@@ -575,7 +645,7 @@ func acquireAllowOnceLockWithOptions(
 	if isTransientErr == nil {
 		isTransientErr = func(error) bool { return false }
 	}
-	lockFullPath := filepath.Join(sweepsAbs, allowOnceLockFileName)
+	lockFullPath := filepath.Join(sweepsAbs, lockFileName)
 	deadline := time.Now().Add(timeout)
 	sleep := allowOnceLockSleepBase
 	reapedStale := false
@@ -586,12 +656,12 @@ func acquireAllowOnceLockWithOptions(
 				return nil, err
 			}
 		}
-		f, err := sweepsRoot.OpenFile(allowOnceLockFileName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, receiptStoreFilePerm)
+		f, err := sweepsRoot.OpenFile(lockFileName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, receiptStoreFilePerm)
 		if err == nil {
 			// Close handle immediately so Windows never hits ERROR_SHARING_VIOLATION on unlock.
 			_ = f.Close()
 			return func() {
-				releaseAllowOnceLock(sweepsRoot, lockFullPath, isTransientErr)
+				releaseStoreLock(sweepsRoot, lockFileName, lockFullPath, label, isTransientErr)
 			}, nil
 		}
 
@@ -600,20 +670,41 @@ func acquireAllowOnceLockWithOptions(
 			stepErr error
 		)
 		if !errors.Is(err, os.ErrExist) {
-			retry, stepErr = handleAllowOnceOpenErr(ctx, sweepsRoot, lockFullPath, err, deadline, &sleep, isTransientErr)
+			retry, stepErr = handleStoreLockOpenErr(ctx, sweepsRoot, lockFileName, lockFullPath, label, err, deadline, &sleep, isTransientErr)
 		} else {
-			retry, stepErr = handleContendedAllowOnceLock(ctx, sweepsRoot, lockFullPath, nowFn, deadline, &sleep, &reapedStale, isTransientErr)
+			retry, stepErr = handleContendedStoreLock(ctx, sweepsRoot, lockFileName, lockFullPath, label, nowFn, deadline, &sleep, &reapedStale, isTransientErr)
 		}
 		if stepErr != nil {
 			return nil, stepErr
 		}
 		if !retry {
 			return nil, newReceiptError(
-				"timed out waiting for allow-once lock %s",
+				"timed out waiting for %s %s",
+				label,
 				prescreens.RedactSecretsInText(lockFullPath),
 			)
 		}
 	}
+}
+
+func acquireAllowOnceLockWithOptions(
+	ctx context.Context,
+	sweepsRoot *os.Root,
+	sweepsAbs string,
+	nowFn func() time.Time,
+	timeout time.Duration,
+	isTransientErr func(error) bool,
+) (func(), error) {
+	return acquireStoreLockWithOptions(
+		ctx,
+		sweepsRoot,
+		sweepsAbs,
+		allowOnceLockFileName,
+		"allow-once lock",
+		nowFn,
+		timeout,
+		isTransientErr,
+	)
 }
 
 func readAndValidateAllowOnceToken(sweepsRoot *os.Root, fullPath string) (*AllowOnceToken, time.Time, bool, error) {

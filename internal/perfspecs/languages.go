@@ -72,7 +72,7 @@ var LanguagePerfSpecList = []LanguagePerfSpec{
 	{
 		Name:         "Go",
 		Extensions:   []string{".go"},
-		SkillsDomain: "backend",
+		SkillsDomain: "systems-cli",
 		PerfDomains: []string{
 			"api_network_realtime",
 			"database_cache_search",
@@ -100,7 +100,7 @@ var LanguagePerfSpecList = []LanguagePerfSpec{
 	{
 		Name:         "Rust",
 		Extensions:   []string{".rs"},
-		SkillsDomain: "backend",
+		SkillsDomain: "systems-cli",
 		PerfDomains: []string{
 			"systems_memory_build",
 			"desktop_ipc_runtime",
@@ -245,7 +245,7 @@ var LanguagePerfSpecList = []LanguagePerfSpec{
 	{
 		Name:         "Zig",
 		Extensions:   []string{".zig"},
-		SkillsDomain: "backend",
+		SkillsDomain: "systems-cli",
 		PerfDomains:  []string{"systems_memory_build", "game_engine_realtime"},
 		HunkRules: []PerfHunkRule{
 			hr("systems_memory_runtime", "added line matches Zig .readToEndAlloc()", "readToEndAlloc", `\.readToEndAlloc\s*\(`),
@@ -260,7 +260,7 @@ var LanguagePerfSpecList = []LanguagePerfSpec{
 	{
 		Name:         "C/C++",
 		Extensions:   []string{".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"},
-		SkillsDomain: "backend",
+		SkillsDomain: "systems-cli",
 		PerfDomains:  []string{"systems_memory_build", "game_engine_realtime"},
 		HunkRules: []PerfHunkRule{
 			hr("game_frame_loop_gc", "added line matches Unreal Tick(float) per-frame hook", "Tick", `\bTick\s*\(\s*float\b`),
@@ -405,7 +405,7 @@ var LanguagePerfSpecList = []LanguagePerfSpec{
 	{
 		Name:         "Bats",
 		Extensions:   []string{".bats", ".sh", ".bash", ".zsh"},
-		SkillsDomain: "backend",
+		SkillsDomain: "systems-cli",
 		PerfDomains:  []string{"systems_memory_build"},
 		HunkRules: []PerfHunkRule{
 			hr("systems_memory_runtime", "added line matches shell while read loop", "read", `\bwhile\s+(?:IFS=[^\s]*\s+)?read\b`),
@@ -419,7 +419,7 @@ var LanguagePerfSpecList = []LanguagePerfSpec{
 	{
 		Name:         "PowerShell",
 		Extensions:   []string{".ps1", ".psm1", ".psd1"},
-		SkillsDomain: "backend",
+		SkillsDomain: "systems-cli",
 		PerfDomains:  []string{"systems_memory_build", "api_network_realtime"},
 		HunkRules: []PerfHunkRule{
 			hr("systems_memory_runtime", "added line matches PowerShell += array/string reallocation", "+=", `\$[A-Za-z_][A-Za-z0-9_]*\s*\+=`),
@@ -440,7 +440,7 @@ var LanguagePerfSpecList = []LanguagePerfSpec{
 	{
 		Name:         "R",
 		Extensions:   []string{".r", ".R", ".Rmd"},
-		SkillsDomain: "backend",
+		SkillsDomain: "ai-ml",
 		PerfDomains:  []string{"ai_ml_data_pipeline", "systems_memory_build"},
 		HunkRules: []PerfHunkRule{
 			hr("ai_ml_data_pipeline", "added line matches R rbind() row-bind copy", "rbind", `\brbind\s*\(`),

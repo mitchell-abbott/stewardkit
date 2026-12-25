@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/hooks"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
@@ -271,6 +274,14 @@ type hookStdinMeta struct {
 	Event               string         `json:"event"`
 	HookName            string         `json:"hookName"`
 	AgentActionName     string         `json:"agent_action_name"`
+	SessionID           string         `json:"session_id"`
+	CamelSessionID      string         `json:"sessionId"`
+	ConversationID      string         `json:"conversation_id"`
+	CamelConversationID string         `json:"conversationId"`
+	TrajectoryID        string         `json:"trajectory_id"`
+	CamelTrajectoryID   string         `json:"trajectoryId"`
+	AgentType           string         `json:"agent_type"`
+	CamelAgentType      string         `json:"agentType"`
 	WorkspacePaths      []string       `json:"workspacePaths"`
 	SnakeWorkspacePaths []string       `json:"workspace_paths"`
 	WorkspaceRoots      []string       `json:"workspace_roots"`
@@ -330,6 +341,36 @@ func extractHookStdinMeta(raw []byte) hookStdinMeta {
 	} {
 		if trimmed := strings.TrimSpace(cand); trimmed != "" {
 			probe.HookEventName = normalizeCompactStdinEvent(trimmed)
+			break
+		}
+	}
+	for _, cand := range []string{
+		probe.SessionID,
+		probe.CamelSessionID,
+		probe.TrajectoryID,
+		probe.CamelTrajectoryID,
+	} {
+		if trimmed := strings.TrimSpace(cand); trimmed != "" {
+			probe.SessionID = trimmed
+			break
+		}
+	}
+	for _, cand := range []string{
+		probe.ConversationID,
+		probe.CamelConversationID,
+		probe.SessionID,
+	} {
+		if trimmed := strings.TrimSpace(cand); trimmed != "" {
+			probe.ConversationID = trimmed
+			break
+		}
+	}
+	for _, cand := range []string{
+		probe.AgentType,
+		probe.CamelAgentType,
+	} {
+		if trimmed := strings.TrimSpace(cand); trimmed != "" {
+			probe.AgentType = trimmed
 			break
 		}
 	}
@@ -459,11 +500,12 @@ func (a *App) newHooksGuardCommand() *cobra.Command {
 
 func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 	var (
-		repoFlag   string
-		eventFlag  string
-		baseFlag   string
-		formatFlag string
-		common     homeJSONFlags
+		repoFlag     string
+		eventFlag    string
+		baseFlag     string
+		formatFlag   string
+		harnessFlags []string
+		common       homeJSONFlags
 	)
 
 	cmd := &cobra.Command{
@@ -476,9 +518,18 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 				return a.emitError("hooks compact-reminder", err, common.asJSON)
 			}
 
+			selectedHarnesses, err := resolveOptionalHarnessesWithEnv(cmd.Flags(), harnessFlags)
+			if err != nil {
+				return a.emitError("hooks compact-reminder", err, common.asJSON)
+			}
+			if len(selectedHarnesses) == 0 && normFormat != "" && slices.Contains(config.ValidHarnesses, normFormat) {
+				selectedHarnesses = []string{normFormat}
+			}
+
 			effectiveRepo := repoFlag
 			cleanEvent := strings.TrimSpace(eventFlag)
 			var rawStdin []byte
+			var meta hookStdinMeta
 			if r := a.stdinReader(); !isTerminalReader(r) {
 				var readErr error
 				rawStdin, readErr = io.ReadAll(io.LimitReader(r, maxGuardStdinBytes+1))
@@ -488,7 +539,7 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 				if int64(len(rawStdin)) > maxGuardStdinBytes {
 					return a.emitError("hooks compact-reminder", fmt.Errorf("compact-reminder stdin exceeds %d byte limit", maxGuardStdinBytes), common.asJSON)
 				}
-				meta := extractHookStdinMeta(rawStdin)
+				meta = extractHookStdinMeta(rawStdin)
 				if len(args) == 0 && !cmd.Flags().Changed("repo") && meta.Cwd != "" {
 					effectiveRepo = meta.Cwd
 				}
@@ -499,6 +550,10 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 			effectiveFormat, err := hooks.DetectHookPayloadFormat(rawStdin, normFormat)
 			if err != nil {
 				return a.emitError("hooks compact-reminder", err, common.asJSON)
+			}
+			compactFormat := normFormat
+			if compactFormat == "" && len(bytes.TrimSpace(rawStdin)) > 0 {
+				compactFormat = effectiveFormat
 			}
 
 			homeDir, repo, err := a.resolveOptionalRepoAndHome(cmd, args, effectiveRepo, common, "hooks compact-reminder")
@@ -514,15 +569,20 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 			}
 
 			res, err := hooks.BuildCompactReminder(cmd.Context(), repo, hooks.CompactReminderOptions{
-				Event:   cleanEvent,
-				BaseRef: baseFlag,
-				HomeDir: homeDir,
+				Event:          cleanEvent,
+				BaseRef:        baseFlag,
+				HomeDir:        homeDir,
+				Harnesses:      selectedHarnesses,
+				Format:         compactFormat,
+				SessionID:      meta.SessionID,
+				ConversationID: meta.ConversationID,
+				AgentType:      meta.AgentType,
 			})
 			if err != nil {
 				return a.emitError("hooks compact-reminder", err, common.asJSON)
 			}
 
-			if effectiveFormat != hooks.HookFormatClaude {
+			if normFormat != "" || effectiveFormat != hooks.HookFormatClaude {
 				wire, ferr := hooks.FormatCompactReminderOutput(*res, effectiveFormat)
 				if ferr != nil {
 					return a.emitError("hooks compact-reminder", ferr, common.asJSON)
@@ -549,6 +609,7 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 	cmd.Flags().StringVar(&eventFlag, "event", "", "Hook event name (PreCompact or SessionStart).")
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to check sweep receipt against (default: configured git.default_branch).")
 	cmd.Flags().StringVar(&formatFlag, "format", "", fmt.Sprintf("Hook wire format (%s; default: auto-detect from stdin).", supportedFormats))
+	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, fmt.Sprintf("Filter rendered tier_map entries to specific harness ID(s) (%s; repeatable or comma-separated; falls back to STEWARDKIT_HARNESS).", strings.Join(config.ValidHarnesses, ", ")))
 	common.bind(cmd.Flags(), "Output compact-reminder payload as JSON (including hookSpecificOutput, additionalContext, and reminder_markdown).")
 	return cmd
 }
@@ -799,8 +860,22 @@ func (a *App) newHooksAllowOnceCommand() *cobra.Command {
 				actionLabel = redacted.Token.Action
 				expiresAt = redacted.Token.ExpiresAt
 			}
-			rows := make([][3]string, 0, 3)
+			rows := make([][3]string, 0, 5)
 			rows = append(rows, [3]string{"PASS", "hooks_allow_once", fmt.Sprintf("granted single-use token for action=%s", actionLabel)})
+			displayRepo := repo
+			if absRepo, aerr := filepath.Abs(repo); aerr == nil && absRepo != "" {
+				displayRepo = absRepo
+			}
+			rows = append(rows, [3]string{"INFO", "repo", sanitizeTerminalPath(prescreens.RedactSecretsInText(displayRepo))})
+			hasProjectConfig := false
+			if projectRoot, rerr := config.FindRepoRoot(displayRepo); rerr == nil && projectRoot != "" {
+				if _, serr := os.Stat(filepath.Join(projectRoot, config.ConfigFilename)); serr == nil {
+					hasProjectConfig = true
+				}
+			}
+			if !hasProjectConfig && gitutil.FindGitRootPureFS(displayRepo) == "" {
+				rows = append(rows, [3]string{"WARN", "repo_target", "target directory is not a git repo or StewardKit project; pass --repo <path> if you meant a specific repository"})
+			}
 			if redacted.TokenPath != "" {
 				rows = append(rows, [3]string{"INFO", "token_path", sanitizeTerminalPath(redacted.TokenPath)})
 			}
@@ -813,7 +888,7 @@ func (a *App) newHooksAllowOnceCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
-	cmd.Flags().StringVar(&actionFlag, "action", sweepreceipt.AllowActionAll, "Single-use exception action (lead-edit, git-mutate, protected-file, all).")
+	cmd.Flags().StringVar(&actionFlag, "action", sweepreceipt.AllowActionAll, "Single-use exception action (lead-edit, git-mutate, protected-file, model-inherit, all).")
 	cmd.Flags().StringVar(&reasonFlag, "reason", "", "Required human-readable reason for the owner-approved exception.")
 	cmd.Flags().DurationVar(&ttlFlag, "ttl", sweepreceipt.DefaultAllowOnceTTL, "Token time-to-live (default: 10m, max: 60m).")
 	common.bind(cmd.Flags(), "Output hooks allow-once results as JSON.")

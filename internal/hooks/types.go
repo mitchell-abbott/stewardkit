@@ -12,6 +12,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
 
 const (
@@ -356,6 +357,7 @@ type GuardInput struct {
 	FullyIdle          *bool          `json:"fully_idle,omitempty"`
 	Cwd                string         `json:"cwd,omitempty"`
 	antigravityFormat  bool
+	isSubagentStop     bool
 }
 
 // RedactedCopy returns a deep, non-mutating copy of GuardInput with defense-in-depth
@@ -388,6 +390,7 @@ func (g *GuardInput) RedactedCopy() GuardInput {
 		FullyIdle:          fullyIdleCopy,
 		Cwd:                prescreens.RedactSecretsInText(g.Cwd),
 		antigravityFormat:  g.antigravityFormat,
+		isSubagentStop:     g.isSubagentStop,
 	}
 }
 
@@ -471,26 +474,36 @@ func (d GuardDecision) MarshalJSON() ([]byte, error) {
 
 // CompactReminderOptions configures BuildCompactReminder.
 type CompactReminderOptions struct {
-	Event    string            `json:"event,omitempty"`
-	BaseRef  string            `json:"base_ref,omitempty"`
-	HomeDir  string            `json:"home_dir,omitempty"`
-	Config   *config.Config    `json:"-"`
-	Env      map[string]string `json:"-"`
-	Platform string            `json:"-"`
+	Event          string            `json:"event,omitempty"`
+	BaseRef        string            `json:"base_ref,omitempty"`
+	HomeDir        string            `json:"home_dir,omitempty"`
+	Harnesses      []string          `json:"harnesses,omitempty"`
+	Format         string            `json:"format,omitempty"`
+	SessionID      string            `json:"session_id,omitempty"`
+	ConversationID string            `json:"conversation_id,omitempty"`
+	AgentType      string            `json:"agent_type,omitempty"`
+	Config         *config.Config    `json:"-"`
+	Env            map[string]string `json:"-"`
+	Platform       string            `json:"-"`
 }
 
 // RedactedCopy returns a copy of CompactReminderOptions with defense-in-depth secret redaction.
 func (o *CompactReminderOptions) RedactedCopy() CompactReminderOptions {
 	if o == nil {
-		return CompactReminderOptions{}
+		return CompactReminderOptions{Harnesses: []string{}}
 	}
 	return CompactReminderOptions{
-		Event:    prescreens.RedactSecretsInText(o.Event),
-		BaseRef:  prescreens.RedactSecretsInText(o.BaseRef),
-		HomeDir:  prescreens.RedactSecretsInText(o.HomeDir),
-		Config:   o.Config,
-		Env:      o.Env,
-		Platform: o.Platform,
+		Event:          prescreens.RedactSecretsInText(o.Event),
+		BaseRef:        prescreens.RedactSecretsInText(o.BaseRef),
+		HomeDir:        prescreens.RedactSecretsInText(o.HomeDir),
+		Harnesses:      prescreens.RedactStringSlice(o.Harnesses),
+		Format:         prescreens.RedactSecretsInText(o.Format),
+		SessionID:      prescreens.RedactSecretsInText(o.SessionID),
+		ConversationID: prescreens.RedactSecretsInText(o.ConversationID),
+		AgentType:      prescreens.RedactSecretsInText(o.AgentType),
+		Config:         o.Config,
+		Env:            o.Env,
+		Platform:       o.Platform,
 	}
 }
 
@@ -502,22 +515,27 @@ func (o CompactReminderOptions) MarshalJSON() ([]byte, error) {
 
 // CompactReminderResult is returned by BuildCompactReminder.
 type CompactReminderResult struct {
-	OK                 bool                      `json:"ok"`
-	Mode               string                    `json:"mode"`
-	Event              string                    `json:"event"`
-	Profile            string                    `json:"profile"`
-	OrchestrationMode  string                    `json:"orchestration_mode"`
-	PushPolicy         string                    `json:"push_policy"`
-	DeliveryMode       string                    `json:"delivery_mode"`
-	Branch             string                    `json:"branch"`
-	HeadSHA            string                    `json:"head_sha"`
-	FreezeActive       bool                      `json:"freeze_active"`
-	ReceiptStatus      string                    `json:"receipt_status"`
-	OpenFindingsCount  int                       `json:"open_findings_count"`
-	RequiredReads      []string                  `json:"required_reads"`
-	ReminderMarkdown   string                    `json:"reminder_markdown"`
-	AdditionalContext  string                    `json:"additionalContext"`
-	HookSpecificOutput *ClaudeHookSpecificOutput `json:"hookSpecificOutput,omitempty"`
+	OK                        bool                              `json:"ok"`
+	Mode                      string                            `json:"mode"`
+	Event                     string                            `json:"event"`
+	Profile                   string                            `json:"profile"`
+	OrchestrationMode         string                            `json:"orchestration_mode"`
+	PushPolicy                string                            `json:"push_policy"`
+	DeliveryMode              string                            `json:"delivery_mode"`
+	ModelRouting              string                            `json:"model_routing,omitempty"`
+	CoordinatorModelRouting   string                            `json:"coordinator_model_routing,omitempty"`
+	CoordinatorSkillPath      string                            `json:"coordinator_skill_path,omitempty"`
+	CoordinatorRecommendation *skills.CoordinatorRecommendation `json:"coordinator_recommendation,omitempty"`
+	TierMap                   map[string]config.HarnessTierMap  `json:"tier_map,omitempty"`
+	Branch                    string                            `json:"branch"`
+	HeadSHA                   string                            `json:"head_sha"`
+	FreezeActive              bool                              `json:"freeze_active"`
+	ReceiptStatus             string                            `json:"receipt_status"`
+	OpenFindingsCount         int                               `json:"open_findings_count"`
+	RequiredReads             []string                          `json:"required_reads"`
+	ReminderMarkdown          string                            `json:"reminder_markdown"`
+	AdditionalContext         string                            `json:"additionalContext"`
+	HookSpecificOutput        *ClaudeHookSpecificOutput         `json:"hookSpecificOutput,omitempty"`
 }
 
 // RedactedCopy returns a deep, non-mutating copy of CompactReminderResult with
@@ -533,23 +551,33 @@ func (r *CompactReminderResult) RedactedCopy() CompactReminderResult {
 		cp := r.HookSpecificOutput.RedactedCopy()
 		hookOut = &cp
 	}
+	var coordRecOut *skills.CoordinatorRecommendation
+	if r.CoordinatorRecommendation != nil {
+		cp := r.CoordinatorRecommendation.RedactedCopy()
+		coordRecOut = &cp
+	}
 	return CompactReminderResult{
-		OK:                 r.OK,
-		Mode:               prescreens.RedactSecretsInText(r.Mode),
-		Event:              prescreens.RedactSecretsInText(r.Event),
-		Profile:            prescreens.RedactSecretsInText(r.Profile),
-		OrchestrationMode:  prescreens.RedactSecretsInText(r.OrchestrationMode),
-		PushPolicy:         prescreens.RedactSecretsInText(r.PushPolicy),
-		DeliveryMode:       prescreens.RedactSecretsInText(r.DeliveryMode),
-		Branch:             prescreens.RedactSecretsInText(r.Branch),
-		HeadSHA:            prescreens.RedactSecretsInText(r.HeadSHA),
-		FreezeActive:       r.FreezeActive,
-		ReceiptStatus:      prescreens.RedactSecretsInText(r.ReceiptStatus),
-		OpenFindingsCount:  r.OpenFindingsCount,
-		RequiredReads:      prescreens.RedactStringSlice(r.RequiredReads),
-		ReminderMarkdown:   prescreens.RedactSecretsInText(r.ReminderMarkdown),
-		AdditionalContext:  prescreens.RedactSecretsInText(r.AdditionalContext),
-		HookSpecificOutput: hookOut,
+		OK:                        r.OK,
+		Mode:                      prescreens.RedactSecretsInText(r.Mode),
+		Event:                     prescreens.RedactSecretsInText(r.Event),
+		Profile:                   prescreens.RedactSecretsInText(r.Profile),
+		OrchestrationMode:         prescreens.RedactSecretsInText(r.OrchestrationMode),
+		PushPolicy:                prescreens.RedactSecretsInText(r.PushPolicy),
+		DeliveryMode:              prescreens.RedactSecretsInText(r.DeliveryMode),
+		ModelRouting:              prescreens.RedactSecretsInText(r.ModelRouting),
+		CoordinatorModelRouting:   prescreens.RedactSecretsInText(r.CoordinatorModelRouting),
+		CoordinatorSkillPath:      prescreens.RedactSecretsInText(r.CoordinatorSkillPath),
+		CoordinatorRecommendation: coordRecOut,
+		TierMap:                   config.RedactedTierMap(r.TierMap),
+		Branch:                    prescreens.RedactSecretsInText(r.Branch),
+		HeadSHA:                   prescreens.RedactSecretsInText(r.HeadSHA),
+		FreezeActive:              r.FreezeActive,
+		ReceiptStatus:             prescreens.RedactSecretsInText(r.ReceiptStatus),
+		OpenFindingsCount:         r.OpenFindingsCount,
+		RequiredReads:             prescreens.RedactStringSlice(r.RequiredReads),
+		ReminderMarkdown:          prescreens.RedactSecretsInText(r.ReminderMarkdown),
+		AdditionalContext:         prescreens.RedactSecretsInText(r.AdditionalContext),
+		HookSpecificOutput:        hookOut,
 	}
 }
 

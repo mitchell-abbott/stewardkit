@@ -50,6 +50,8 @@ var (
 		{key: "min_match_score", tomlVal: FormatFloat(DefaultSpecialistsMinMatchScore), expected: DefaultSpecialistsMinMatchScore},
 		{key: "ttl_days", tomlVal: fmt.Sprintf("%d", DefaultSpecialistsTTLDays), expected: int64(DefaultSpecialistsTTLDays)},
 		{key: "installed_stale_days", tomlVal: fmt.Sprintf("%d", DefaultSpecialistsInstalledStaleDays), expected: int64(DefaultSpecialistsInstalledStaleDays)},
+		{key: "model_routing", tomlVal: tomlStr(DefaultSpecialistsModelRouting), expected: DefaultSpecialistsModelRouting},
+		{key: "coordinator_model_routing", tomlVal: tomlStr(DefaultSpecialistsCoordinatorModelRouting), expected: DefaultSpecialistsCoordinatorModelRouting},
 	}
 )
 
@@ -82,11 +84,19 @@ func barAuditBackfillSpecs(origParsed map[string]any) []backfillKeySpec {
 			}
 		}
 	}
+	pdef, ok := ProfileDefaults[resolveBackfillProfile(origParsed)]
+	if !ok {
+		pdef = ProfileDefaults["standard"]
+	}
 	return []backfillKeySpec{
 		{key: "security_audit_mode", tomlVal: tomlStr(secMode), expected: secMode},
 		{key: "security_audit_paths", tomlVal: tomlStrList([]string{}), expected: []any{}},
 		{key: "performance_audit_mode", tomlVal: tomlStr(perfMode), expected: perfMode},
 		{key: "performance_audit_paths", tomlVal: tomlStrList([]string{}), expected: []any{}},
+		{key: "verifier_audit_mode", tomlVal: tomlStr(pdef.BarVerifierAuditMode), expected: pdef.BarVerifierAuditMode},
+		{key: "verifier_audit_paths", tomlVal: tomlStrList([]string{}), expected: []any{}},
+		{key: "release_audit_mode", tomlVal: tomlStr(pdef.BarReleaseAuditMode), expected: pdef.BarReleaseAuditMode},
+		{key: "release_audit_paths", tomlVal: tomlStrList([]string{}), expected: []any{}},
 	}
 }
 
@@ -587,9 +597,10 @@ func copyWithoutKeys(m map[string]any, excludes ...string) map[string]any {
 // to "" in project .stewardkit.toml text, validating the rewritten config in memory
 // before returning.
 //
-// Note: [stewardkit.git].push_policy is intentionally NOT backfilled into shared
-// .stewardkit.toml because writing it into .stewardkit.toml (shared) would shadow
-// personal ~/.config/stewardkit/config.toml (user) preferences under
+// Note: [stewardkit.git].push_policy, [stewardkit.specialists].model_routing, and
+// [stewardkit.specialists].coordinator_model_routing are intentionally NOT
+// backfilled into shared .stewardkit.toml because writing them into shared config
+// would shadow personal ~/.config/stewardkit/config.toml (user) preferences under
 // profile -> user -> shared -> local precedence.
 func BackfillProjectConfigTOML(text, label string) (*BackfillResult, error) {
 	if label == "" {

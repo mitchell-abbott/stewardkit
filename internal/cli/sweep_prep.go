@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
@@ -91,14 +92,14 @@ func simplifySummaryRow(scope string, ownerCheckin bool, sr *simplify.SimplifyRe
 	}
 }
 
-func auditStatusRow(name, modeKey, boolKey string, enabled, required bool, requiredDetail func() string) [3]string {
+func auditStatusRow(name, disabledDetail, cleanDetail string, enabled, required bool, requiredDetail func() string) [3]string {
 	if !enabled {
-		return [3]string{"INFO", name, fmt.Sprintf(`disabled (%s = "off" / %s = false)`, modeKey, boolKey)}
+		return [3]string{"INFO", name, disabledDetail}
 	}
 	if required {
 		return [3]string{"WARN", name, requiredDetail()}
 	}
-	return [3]string{"INFO", name, fmt.Sprintf("no %s-sensitive surfaces detected", name)}
+	return [3]string{"INFO", name, cleanDetail}
 }
 
 func auditStatusPairRows(
@@ -108,8 +109,8 @@ func auditStatusPairRows(
 	perfDetail func() string,
 ) [][3]string {
 	return [][3]string{
-		auditStatusRow("security", "bar.security_audit_mode", "bar.security_audit", secEnabled, secRequired, secDetail),
-		auditStatusRow("performance", "bar.performance_audit_mode", "bar.performance_audit", perfEnabled, perfRequired, perfDetail),
+		auditStatusRow("security", `disabled (bar.security_audit_mode = "off" / bar.security_audit = false)`, "no security-sensitive surfaces detected", secEnabled, secRequired, secDetail),
+		auditStatusRow("performance", `disabled (bar.performance_audit_mode = "off" / bar.performance_audit = false)`, "no performance-sensitive surfaces detected", perfEnabled, perfRequired, perfDetail),
 	}
 }
 
@@ -153,19 +154,37 @@ func triggerAuditDetail[T any](triggers []T, category func(T) string) func() str
 }
 
 func sweepAuditStatusRows(report *sweepprep.SweepPrepReport) [][3]string {
-	return auditStatusPairRows(
-		report.SecurityAuditEnabled,
-		report.SecurityAuditRequired,
-		triggerAuditDetail(report.SecurityTriggers, func(t skills.SecurityTrigger) string { return t.Category }),
-		report.PerformanceAuditEnabled,
-		report.PerformanceAuditRequired,
-		triggerAuditDetail(report.PerformanceTriggers, func(t skills.PerformanceTrigger) string { return t.Category }),
+	return append(
+		auditStatusPairRows(
+			report.SecurityAuditEnabled,
+			report.SecurityAuditRequired,
+			triggerAuditDetail(report.SecurityTriggers, func(t skills.SecurityTrigger) string { return t.Category }),
+			report.PerformanceAuditEnabled,
+			report.PerformanceAuditRequired,
+			triggerAuditDetail(report.PerformanceTriggers, func(t skills.PerformanceTrigger) string { return t.Category }),
+		),
+		auditStatusRow(
+			"verifier",
+			`disabled (bar.verifier_audit_mode = "off")`,
+			"no CLI/UI/E2E verification surfaces detected",
+			report.VerifierAuditEnabled,
+			report.VerifierAuditRequired,
+			triggerAuditDetail(report.VerifierTriggers, func(t skills.VerifierTrigger) string { return t.Category }),
+		),
+		auditStatusRow(
+			"release",
+			`disabled (bar.release_audit_mode = "off")`,
+			"no release/packaging surfaces detected",
+			report.ReleaseAuditEnabled,
+			report.ReleaseAuditRequired,
+			triggerAuditDetail(report.ReleaseTriggers, func(t skills.ReleaseTrigger) string { return t.Category }),
+		),
 	)
 }
 
 func validateSweepPrepFlagConflicts(
 	flags *pflag.FlagSet,
-	freezeFlag, unfreezeFlag, preCommit, baseline, simplifyMode, noAutoRefs, noPrescreens bool,
+	freezeFlag, unfreezeFlag, preCommit, baseline, simplifyMode, noAutoRefs, noPrescreens, forceVerifierAudit, forceReleaseAudit bool,
 	scopePaths, grepPatterns []string,
 ) error {
 	hasScope := len(scopePaths) > 0
@@ -195,6 +214,8 @@ func validateSweepPrepFlagConflicts(
 		{baseline && len(grepPatterns) > 0, "cannot combine --baseline with --grep"},
 		{baseline && noAutoRefs, "cannot combine --baseline with --no-auto-refs"},
 		{baseline && noPrescreens, "cannot combine --baseline with --no-prescreens"},
+		{baseline && forceVerifierAudit, "cannot combine --baseline with --force-verifier-audit"},
+		{baseline && forceReleaseAudit, "cannot combine --baseline with --force-release-audit"},
 	}
 	for _, r := range rules {
 		if r.conflict {
@@ -229,6 +250,10 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 		unfreezeFlag          bool
 		forceSecurityAudit    bool
 		forcePerformanceAudit bool
+		forceVerifierAudit    bool
+		forceReleaseAudit     bool
+		sameSpotConflict      bool
+		harnessFlags          []string
 		cacheDirFlag          string
 		common                homeJSONFlags
 	)
@@ -241,7 +266,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 			flags := cmd.Flags()
 			if err := validateSweepPrepFlagConflicts(
 				flags,
-				freezeFlag, unfreezeFlag, preCommit, baseline, simplifyMode, noAutoRefs, noPrescreens,
+				freezeFlag, unfreezeFlag, preCommit, baseline, simplifyMode, noAutoRefs, noPrescreens, forceVerifierAudit, forceReleaseAudit,
 				scopePaths, grepPatterns,
 			); err != nil {
 				return a.emitError("sweep-prep", err, common.asJSON)
@@ -285,6 +310,11 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 			applyChangedFlag(flags, "base", baseFlag, &basePtr)
 			applyChangedFlag(flags, "test-cmd", testCmdFlag, &testCmdPtr)
 
+			selectedHarnesses, err := resolveOptionalHarnessesWithEnv(flags, harnessFlags)
+			if err != nil {
+				return a.emitError("sweep-prep", err, common.asJSON)
+			}
+
 			if baseline {
 				effectiveMaxBytes := 100_000
 				if flags.Changed("max-bytes") {
@@ -307,6 +337,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 					ScopePaths:            scopePaths,
 					ForceSecurityAudit:    forceSecurityAudit,
 					ForcePerformanceAudit: forcePerformanceAudit,
+					Harnesses:             selectedHarnesses,
 				})
 				if err != nil {
 					return a.emitError("sweep-prep", err, common.asJSON)
@@ -395,6 +426,10 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 				Freeze:                freezeFlag,
 				ForceSecurityAudit:    forceSecurityAudit,
 				ForcePerformanceAudit: forcePerformanceAudit,
+				ForceVerifierAudit:    forceVerifierAudit,
+				ForceReleaseAudit:     forceReleaseAudit,
+				SameSpotConflict:      sameSpotConflict,
+				Harnesses:             selectedHarnesses,
 				CacheDirOverride:      strings.TrimSpace(cacheDirFlag),
 			})
 			if err != nil {
@@ -620,6 +655,10 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&unfreezeFlag, "unfreeze", false, "Release the external sweep freeze lockfile for the repository.")
 	cmd.Flags().BoolVar(&forceSecurityAudit, "force-security-audit", false, "Force the security audit pass regardless of detected surfaces or bar.security_audit_mode.")
 	cmd.Flags().BoolVar(&forcePerformanceAudit, "force-performance-audit", false, "Force the performance audit pass regardless of detected surfaces or bar.performance_audit_mode.")
+	cmd.Flags().BoolVar(&forceVerifierAudit, "force-verifier-audit", false, "Force the verifier pass regardless of detected surfaces or bar.verifier_audit_mode.")
+	cmd.Flags().BoolVar(&forceReleaseAudit, "force-release-audit", false, "Force the release-manager pass regardless of detected surfaces or bar.release_audit_mode.")
+	cmd.Flags().BoolVar(&sameSpotConflict, "same-spot-conflict", false, "Signal that multiple review passes or findings conflict on the same code spot, escalating coordinator model tier.")
+	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, fmt.Sprintf("Filter rendered tier_map and installed-skill discovery to specific harness ID(s) (%s; repeatable or comma-separated; falls back to STEWARDKIT_HARNESS).", strings.Join(config.ValidHarnesses, ", ")))
 	cmd.Flags().StringVar(&cacheDirFlag, "cache-dir", "", "Override tailored-specialist cache root directory.")
 	common.bind(cmd.Flags(), "Output sweep-prep summary as JSON.")
 	return cmd

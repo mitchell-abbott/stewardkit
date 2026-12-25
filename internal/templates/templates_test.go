@@ -16,10 +16,10 @@ import (
 const (
 	// Exact byte counts and SHA-256 digests of synced CLAUDE.md/GEMINI.md
 	// and .github/instructions/stewardkit.instructions.md.
-	expectedRulesFileBytes   = 3498
-	expectedRulesFileSHA256  = "9e04172c5128b358f5093baac418b5f54b1dc0e82045d9fbff3559231ec5434c"
-	expectedCopilotFileBytes = 3645
-	expectedCopilotSHA256    = "9320601fc834fc828390ac5e2f209bd1c31aa5e78a5e734fc3c7a03b0cd9ddf9"
+	expectedRulesFileBytes   = 3440
+	expectedRulesFileSHA256  = "020d30ca3f04f615b51a8e359d0f27b5601cb8db9688f7e884794c0e2875a99e"
+	expectedCopilotFileBytes = 3587
+	expectedCopilotSHA256    = "aad7389f012c6c1fb9bfd2f90d6c4d880403770e5b305001ec1a8cd05fd448a6"
 )
 
 func sha256Hex(s string) string {
@@ -47,7 +47,7 @@ func TestRenderedRulesBlockByteExactParityAndConfigPointers(t *testing.T) {
 		t.Errorf("rules block is %d bytes, expected < %d", len(baseBlock), harnesses.AntigravityMaxRuleBytes)
 	}
 	if len(wrapped) != expectedRulesFileBytes {
-		t.Errorf("wrapped rules block len = %d bytes, want exact v1.2.0 parity %d bytes", len(wrapped), expectedRulesFileBytes)
+		t.Errorf("wrapped rules block len = %d bytes, want exact v2.1.0 parity %d bytes", len(wrapped), expectedRulesFileBytes)
 	}
 	if gotHash := sha256Hex(wrapped); gotHash != expectedRulesFileSHA256 {
 		t.Errorf("wrapped rules block SHA-256 = %s, want %s", gotHash, expectedRulesFileSHA256)
@@ -72,12 +72,12 @@ func TestRenderedRulesBlockByteExactParityAndConfigPointers(t *testing.T) {
 
 	// Required hard-ban and generic config key pointers.
 	for _, needle := range []string{
-		"**Hard Bans (all turns, incl. post-compaction):**",
+		"**Hard Bans (all turns, Turn 0 & post-compaction):**",
 		"lead NEVER edits repo files",
 		"NEVER push any post-sweep code/test edit without a fresh re-sweep",
 		"ALWAYS run independent triage",
 		"pre-commit fix-verification triage",
-		"Re-read `steward-orchestrate` + `steward-sweep` after compaction",
+		"Re-read `steward-orchestrate` + `steward-sweep` + active `coordinator` `SKILL.md` (repo/cache; re-cite `Loaded skill:`) + fresh `model_routing`/`tier_map` on Turn 0 (incl. existing branches), new branch, & compaction.",
 		"profile",
 		"orchestration_mode",
 		"require_specialist_skills",
@@ -86,6 +86,11 @@ func TestRenderedRulesBlockByteExactParityAndConfigPointers(t *testing.T) {
 		"specialists.min_match_score",
 		"specialists.tailor_missing",
 		"specialists.storage",
+		"specialists.model_routing",
+		"coordinator_model_routing",
+		"tier_map",
+		"coordinator pause-and-verify (Strict: Turn 0+escalation, Standard: escalation, Light: 1-line note)",
+		"report launched worker model/effort in chat",
 		"skills tailor-brief",
 		"skills validate",
 		"invalid_repo_skill",
@@ -101,8 +106,12 @@ func TestRenderedRulesBlockByteExactParityAndConfigPointers(t *testing.T) {
 		"bar.real_cases_only",
 		"bar.no_test_figures_in_docs",
 		"bar.require_tests_doc_parity",
+		"bar.verifier_audit_mode",
+		"bar.release_audit_mode",
 		"bar.protected_files",
 		"bar.exempt_review_files",
+		"verifier",
+		"release-manager",
 		"docs.intent",
 		"docs.how_it_works",
 		"docs.tests",
@@ -115,6 +124,9 @@ func TestRenderedRulesBlockByteExactParityAndConfigPointers(t *testing.T) {
 		"tests.ignore_globs",
 		"steward-simplify",
 		"simplify.auto_sweep",
+		"enumerate all sibling sinks",
+		"--siblings-checked",
+		"fail-closed on partial fix",
 	} {
 		if !strings.Contains(baseBlock, needle) {
 			t.Errorf("rules block missing expected pointer/clause %q", needle)
@@ -142,6 +154,11 @@ func TestRenderedRulesBlockByteExactParityAndConfigPointers(t *testing.T) {
 		"docs/nits",
 		"`12h`",
 		".env.*",
+		"pstack",
+		"Gemini",
+		"Claude",
+		"Opus",
+		"GPT-5",
 	} {
 		if strings.Contains(baseBlock, forbidden) {
 			t.Errorf("rules block unexpectedly contains baked literal %q", forbidden)

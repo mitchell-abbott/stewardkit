@@ -161,9 +161,11 @@ func splitRawFrontmatterStrict(relPath, content string) (*splitFrontmatterRaw, e
 	}, nil
 }
 
-// planFrontmatterMetadataSync surgically updates ONLY stewardkit_version,
-// stack_manifest_hash, and rules_hash inside YAML frontmatter while strictly
-// preserving generated_at, all other frontmatter keys/comments, original line
+// planFrontmatterMetadataSync surgically updates stewardkit_version,
+// stack_manifest_hash, and rules_hash AND inserts missing recommended_model_tier
+// and recommended_effort lines from the domain's canonical blueprint inside YAML
+// frontmatter, while strictly preserving existing repo-customized tier/effort
+// values, generated_at, all other frontmatter keys/comments, original line
 // endings (LF/CRLF), and the Markdown body verbatim.
 func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerprint) (string, bool, error) {
 	safeRel := prescreens.RedactSecretsInText(relPath)
@@ -178,9 +180,11 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 		"rules_hash":          live.RulesHash,
 	}
 	counts := map[string]int{
-		"stewardkit_version":  0,
-		"stack_manifest_hash": 0,
-		"rules_hash":          0,
+		"stewardkit_version":     0,
+		"stack_manifest_hash":    0,
+		"rules_hash":             0,
+		"recommended_model_tier": 0,
+		"recommended_effort":     0,
 	}
 
 	rebuiltFM := make([]rawTextLine, len(split.fmLines))
@@ -188,6 +192,9 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 		prevKey      string
 		oldGenAtLine string
 		genAtCount   int
+		domainIdx    = -1
+		tierIdx      = -1
+		domainVal    string
 		changed      bool
 	)
 
@@ -204,7 +211,7 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 			continue
 		}
 		if isIndented {
-			if _, isTarget := targets[prevKey]; isTarget || prevKey == "generated_at" {
+			if _, isTarget := targets[prevKey]; isTarget || prevKey == "generated_at" || prevKey == "recommended_model_tier" || prevKey == "recommended_effort" {
 				return "", false, newSkillsError(
 					"specialist %q frontmatter key %q must not use multiline continuation (line %d)",
 					safeRel,
@@ -237,6 +244,34 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 				return "", false, newSkillsError("specialist %q has duplicate frontmatter key %q (line %d)", safeRel, "generated_at", lineNo)
 			}
 			oldGenAtLine = raw
+			rebuiltFM[idx] = ln
+			continue
+		}
+
+		if lowerKey == "domain" {
+			domainIdx = idx
+			rebuiltFM[idx] = ln
+			continue
+		}
+
+		if lowerKey == "recommended_model_tier" || lowerKey == "recommended_effort" {
+			if rawKey != lowerKey {
+				return "", false, newSkillsError(
+					"specialist %q frontmatter key %q must use canonical lowercase %q (line %d)",
+					safeRel,
+					prescreens.RedactSecretsInText(sanitizeFact(rawKey)),
+					prescreens.RedactSecretsInText(lowerKey),
+					lineNo,
+				)
+			}
+			counts[lowerKey]++
+			if counts[lowerKey] > 1 {
+				return "", false, newSkillsError("specialist %q has duplicate frontmatter key %q (line %d)", safeRel, prescreens.RedactSecretsInText(lowerKey), lineNo)
+			}
+			if lowerKey == "recommended_model_tier" {
+				tierIdx = idx
+			}
+			// Preserve existing repo-customized tier/effort values untouched.
 			rebuiltFM[idx] = ln
 			continue
 		}
@@ -279,6 +314,47 @@ func planFrontmatterMetadataSync(relPath, rawContent string, live TailorFingerpr
 			// ok
 		default:
 			return "", false, newSkillsError("specialist %q has duplicate frontmatter key %q (%d occurrences)", safeRel, prescreens.RedactSecretsInText(reqKey), counts[reqKey])
+		}
+	}
+
+	// Backfill missing recommended_model_tier / recommended_effort from canonical
+	// blueprint defaults without overwriting existing valid repo-customized values.
+	if counts["recommended_model_tier"] == 0 || counts["recommended_effort"] == 0 {
+		if parsedOld := ParseFrontmatter(rawContent); parsedOld != nil {
+			domainVal = strings.TrimSpace(parsedOld["domain"])
+		}
+		defTier, defEffort := DefaultModelRecommendation(domainVal)
+		eol := split.openLine.eol
+		if eol == "" {
+			eol = "\n"
+		}
+		var insertLines []rawTextLine
+		if counts["recommended_model_tier"] == 0 {
+			insertLines = append(insertLines, rawTextLine{
+				text: "recommended_model_tier: " + defTier,
+				eol:  eol,
+			})
+		}
+		if counts["recommended_effort"] == 0 {
+			insertLines = append(insertLines, rawTextLine{
+				text: "recommended_effort: " + defEffort,
+				eol:  eol,
+			})
+		}
+		if len(insertLines) > 0 {
+			insertAfter := len(rebuiltFM) - 1
+			switch {
+			case counts["recommended_model_tier"] == 1 && counts["recommended_effort"] == 0 && tierIdx >= 0:
+				insertAfter = tierIdx
+			case domainIdx >= 0:
+				insertAfter = domainIdx
+			}
+			withInserted := make([]rawTextLine, 0, len(rebuiltFM)+len(insertLines))
+			withInserted = append(withInserted, rebuiltFM[:insertAfter+1]...)
+			withInserted = append(withInserted, insertLines...)
+			withInserted = append(withInserted, rebuiltFM[insertAfter+1:]...)
+			rebuiltFM = withInserted
+			changed = true
 		}
 	}
 
@@ -480,6 +556,7 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 
 	// Discover, read, and plan all surgical frontmatter edits in memory BEFORE writing anything.
 	// Descend each domain via a per-iteration pinned os.Root handle closed immediately on return.
+	allPlanned := make([]syncPlanItem, 0, len(entries))
 	toWrite := make([]syncPlanItem, 0, len(entries))
 
 	planEntry := func(entry os.DirEntry) (syncPlanItem, error) {
@@ -571,6 +648,7 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 		if pErr != nil {
 			return nil, pErr
 		}
+		allPlanned = append(allPlanned, item)
 		if item.changed {
 			res.UpdatedFiles = append(res.UpdatedFiles, item.relPath)
 			toWrite = append(toWrite, item)
@@ -581,6 +659,50 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 
 	// Close specRoot before returning or performing atomic writes (Windows-safe).
 	closeSpecRoot()
+
+	// Validate EVERY planned specialist's resulting content (both changed and unchanged,
+	// including under --dry-run) against live pkt BEFORE early return or disk writes.
+	for _, item := range allPlanned {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		plannedContent := string(item.oldBytes)
+		if item.changed {
+			plannedContent = string(item.newBytes)
+		}
+		valRes, valErr := ValidateTailoredSkillContent(ctx, item.relPath, plannedContent, ValidateTailoredOptions{
+			Domain:  item.domain,
+			Config:  cfg,
+			Context: pkt,
+			Now:     opts.Now,
+		})
+		if valErr != nil {
+			return nil, wrapSkillsError(
+				valErr,
+				"validation error for specialist %q: %s",
+				prescreens.RedactSecretsInText(item.relPath),
+				prescreens.RedactSecretsInText(valErr.Error()),
+			)
+		}
+		if !valRes.OK {
+			return nil, formatPreWriteSyncValidationError(item.relPath, valRes)
+		}
+		switch valRes.Freshness {
+		case FreshnessStaleVersion, FreshnessStaleFingerprint, FreshnessInvalid:
+			return nil, newSkillsError(
+				"validation reported unexpected freshness %q for %q",
+				prescreens.RedactSecretsInText(string(valRes.Freshness)),
+				prescreens.RedactSecretsInText(item.relPath),
+			)
+		case FreshnessStaleTTL:
+			if opts.DryRun || !item.changed {
+				res.Warnings = append(res.Warnings, fmt.Sprintf(
+					"specialist %q exceeds ttl_days (generated_at preserved during metadata-only sync)",
+					prescreens.RedactSecretsInText(item.relPath),
+				))
+			}
+		}
+	}
 
 	if opts.DryRun || len(toWrite) == 0 {
 		return res, nil
@@ -760,6 +882,32 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 	}
 
 	return res, nil
+}
+
+func formatPreWriteSyncValidationError(relPath string, res *TailoredValidationResult) error {
+	safeRel := prescreens.RedactSecretsInText(relPath)
+	if res == nil || len(res.Errors) == 0 {
+		return newSkillsError("validation failed for synced specialist %q", safeRel)
+	}
+	limit := len(res.Errors)
+	if limit > 3 {
+		limit = 3
+	}
+	parts := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		e := res.Errors[i]
+		parts = append(parts, fmt.Sprintf("[%s] %s", e.Code, prescreens.RedactSecretsInText(e.Message)))
+	}
+	suffix := ""
+	if len(res.Errors) > limit {
+		suffix = fmt.Sprintf(" (+%d more)", len(res.Errors)-limit)
+	}
+	return newSkillsError(
+		"validation failed for synced specialist %q: %s%s",
+		safeRel,
+		strings.Join(parts, "; "),
+		suffix,
+	)
 }
 
 func formatSyncValidationError(relPath string, res *TailoredValidationResult) error {

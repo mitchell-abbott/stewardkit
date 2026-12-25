@@ -149,15 +149,15 @@ func TestSkillsDomainsAndCompanionFormatLookupParity(t *testing.T) {
 	expectedLangDomains := map[string]string{
 		"Python":             "backend",
 		"JS/TS/TSX":          "backend",
-		"Go":                 "backend",
-		"Rust":               "backend",
+		"Go":                 "systems-cli",
+		"Rust":               "systems-cli",
 		"Java":               "backend",
 		"Kotlin":             "mobile",
 		"C#":                 "backend",
 		"Swift":              "mobile",
 		"PHP":                "backend",
-		"Zig":                "backend",
-		"C/C++":              "backend",
+		"Zig":                "systems-cli",
+		"C/C++":              "systems-cli",
 		"Dart":               "mobile",
 		"Gleam":              "backend",
 		"Elixir":             "backend",
@@ -165,9 +165,9 @@ func TestSkillsDomainsAndCompanionFormatLookupParity(t *testing.T) {
 		"Ruby":               "backend",
 		"Lua":                "backend",
 		"Perl":               "backend",
-		"Bats":               "backend",
-		"PowerShell":         "backend",
-		"R":                  "backend",
+		"Bats":               "systems-cli",
+		"PowerShell":         "systems-cli",
+		"R":                  "ai-ml",
 		"VB.NET":             "backend",
 		"SQL":                "database",
 		"COBOL":              "backend",
@@ -185,6 +185,30 @@ func TestSkillsDomainsAndCompanionFormatLookupParity(t *testing.T) {
 		}
 		if spec.SkillsDomain != wantDom {
 			t.Errorf("LanguagePerfSpecs[%q].SkillsDomain = %q, want %q", lang, spec.SkillsDomain, wantDom)
+		}
+	}
+
+	expectedCompanionDomains := map[string]string{
+		"Web Markup & Components":  "frontend",
+		"Web Stylesheets":          "frontend",
+		"GDScript":                 "game-dev",
+		"Game Engine & Shaders":    "game-dev",
+		"Mobile Layout & Apple UI": "mobile",
+		"Desktop UI":               "desktop",
+		"Notebooks":                "ai-ml",
+		"Web & App Bundlers":       "frontend",
+		"Containers & Serverless":  "devops",
+	}
+	if len(expectedCompanionDomains) != len(ExtraSurfacePerfSpecs) {
+		t.Fatalf("companion sample count %d != ExtraSurfacePerfSpecs count %d", len(expectedCompanionDomains), len(ExtraSurfacePerfSpecs))
+	}
+	for _, spec := range ExtraSurfacePerfSpecs {
+		wantDom, ok := expectedCompanionDomains[spec.Name]
+		if !ok {
+			t.Fatalf("missing expectedCompanionDomains[%q]", spec.Name)
+		}
+		if spec.SkillsDomain != wantDom {
+			t.Errorf("ExtraSurfacePerfSpecs[%q].SkillsDomain = %q, want %q", spec.Name, spec.SkillsDomain, wantDom)
 		}
 	}
 

@@ -33,6 +33,8 @@ type InitOptions struct {
 	RealCasesOnly                *bool
 	SecurityAudit                *bool // nil -> true
 	PerformanceAudit             *bool // nil -> true
+	VerifierAudit                *bool // nil -> profile default ("off" in light, "auto" in standard/strict)
+	ReleaseAudit                 *bool // nil -> profile default ("off" in light, "auto" in standard/strict)
 	DefaultBranch                *string
 	MergeStrategy                *string
 	PushPolicy                   *string
@@ -191,6 +193,14 @@ func buildInitConfig(opts InitOptions) (*config.Config, error) {
 	if !perfAudit {
 		perfMode = "off"
 	}
+	verMode := base.Bar.VerifierAuditMode
+	if opts.VerifierAudit != nil && !*opts.VerifierAudit {
+		verMode = "off"
+	}
+	relMode := base.Bar.ReleaseAuditMode
+	if opts.ReleaseAudit != nil && !*opts.ReleaseAudit {
+		relMode = "off"
+	}
 
 	cfg := &config.Config{
 		SchemaVersion:                config.CurrentSchemaVersion,
@@ -222,8 +232,14 @@ func buildInitConfig(opts InitOptions) (*config.Config, error) {
 			RequireTestsDocParity: optOrDefault(opts.RequireTestsDocParity, base.Bar.RequireTestsDocParity),
 			SecurityAudit:         secAudit,
 			SecurityAuditMode:     secMode,
+			SecurityAuditPaths:    []string{},
 			PerformanceAudit:      perfAudit,
 			PerformanceAuditMode:  perfMode,
+			PerformanceAuditPaths: []string{},
+			VerifierAuditMode:     verMode,
+			VerifierAuditPaths:    []string{},
+			ReleaseAuditMode:      relMode,
+			ReleaseAuditPaths:     []string{},
 			ProtectedFiles:        []string{docsCfg.Intent},
 			ExemptReviewFiles:     exemptFiles,
 		},

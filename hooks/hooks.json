@@ -31,7 +31,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "stewardkit hooks compact-reminder --event PreCompact --json",
+            "command": "stewardkit hooks compact-reminder --event PreCompact --format claude --harness claude",
             "timeout": 10
           }
         ]
@@ -39,11 +39,11 @@
     ],
     "SessionStart": [
       {
-        "matcher": "compact",
+        "matcher": "",
         "hooks": [
           {
             "type": "command",
-            "command": "stewardkit hooks compact-reminder --event SessionStart --json",
+            "command": "stewardkit hooks compact-reminder --event SessionStart --format claude --harness claude",
             "timeout": 10
           }
         ]

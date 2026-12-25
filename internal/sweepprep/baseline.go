@@ -75,6 +75,7 @@ type BaselineOptions struct {
 	ScopePaths            []string
 	ForceSecurityAudit    bool
 	ForcePerformanceAudit bool
+	Harnesses             []string
 }
 
 // BaselineSweepReport is the structured result returned by PrepareBaselineSweep.
@@ -751,6 +752,7 @@ func enrichBaselineChunksAndAudits(
 	cfg *config.Config,
 	caseInsensitive bool,
 	skillsHome string,
+	filterHarnesses []string,
 	rawChunks []rawBaselineChunk,
 	symlinkTriggersByPath map[string][]string,
 	inventory *skills.SkillsInventory,
@@ -811,14 +813,21 @@ func enrichBaselineChunksAndAudits(
 				IncludeCodeReview:    skills.Bool(true),
 				IncludeGitWorkflow:   false,
 				IncludeTriage:        false,
-				Limit:                3,
-				RepoRoot:             root,
-				Config:               cfg,
-				ContextPacket:        liveCtx,
-				CacheDirOverride:     opts.CacheDirOverride,
-				Now:                  opts.Now,
-				HomeDir:              skillsHome,
-				Cache:                routingCache,
+				IncludeCoordinator:   cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
+				CoordinatorSignals: skills.CoordinatorEscalationSignals{
+					IsBaseline:            len(rawChunks) > 1,
+					SecurityAuditRequired: chunkSecRequired,
+					StrictProfile:         cfg.Profile == "strict",
+				},
+				Harnesses:        filterHarnesses,
+				Limit:            3,
+				RepoRoot:         root,
+				Config:           cfg,
+				ContextPacket:    liveCtx,
+				CacheDirOverride: opts.CacheDirOverride,
+				Now:              opts.Now,
+				HomeDir:          skillsHome,
+				Cache:            routingCache,
 			})
 			if merr != nil {
 				return baselineEnrichedChunks{}, merr
@@ -877,6 +886,7 @@ func runBaselineSimplifyPhase(
 	caseInsensitive bool,
 	validatedBaseRef *string,
 	skillsHome string,
+	filterHarnesses []string,
 	inventory *skills.SkillsInventory,
 	liveCtx *skills.RepoContextPacket,
 	routingCache *skills.RoutingCache,
@@ -911,6 +921,7 @@ func runBaselineSimplifyPhase(
 			opts.CacheDirOverride,
 			opts.Now,
 			routingCache,
+			filterHarnesses,
 		)
 		if err != nil {
 			return baselineSimplifyResult{}, err
@@ -965,6 +976,11 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		return nil, err
 	}
 
+	filterHarnesses, err := skills.ResolveHarnessFilter(opts.Harnesses, len(opts.Harnesses) > 0, nil)
+	if err != nil {
+		return nil, &SweepPrepError{Msg: err.Error(), Err: err}
+	}
+
 	var validatedBaseRef *string
 	if opts.BaseRef != nil {
 		vb, berr := validateBaseRef(*opts.BaseRef, "base ref")
@@ -1004,6 +1020,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		}
 		inventory, err = skills.DiscoverSkills(ctx, skills.DiscoverOptions{
 			RepoRoot:       root,
+			Harnesses:      filterHarnesses,
 			HomeDir:        skillsHome,
 			IncludeManaged: false,
 		})
@@ -1013,12 +1030,12 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 	}
 
 	rawChunks := partitionBaselineChunks(fileInv.bySubsystem, maxBytes)
-	enriched, err := enrichBaselineChunksAndAudits(root, cfg, caseInsensitive, skillsHome, rawChunks, fileInv.symlinkTriggersByPath, inventory, liveCtx, opts)
+	enriched, err := enrichBaselineChunksAndAudits(root, cfg, caseInsensitive, skillsHome, filterHarnesses, rawChunks, fileInv.symlinkTriggersByPath, inventory, liveCtx, opts)
 	if err != nil {
 		return nil, err
 	}
 
-	simp, err := runBaselineSimplifyPhase(root, cfg, caseInsensitive, validatedBaseRef, skillsHome, inventory, liveCtx, enriched.routingCache, opts)
+	simp, err := runBaselineSimplifyPhase(root, cfg, caseInsensitive, validatedBaseRef, skillsHome, filterHarnesses, inventory, liveCtx, enriched.routingCache, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -1049,6 +1066,7 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		OwnerCheckinRequired:     simp.ownerCheckin,
 		SimplifyReport:           simp.report,
 		SpecialistRouting:        simp.routing,
+		ConfigWarnings:           cfg.ConfigWarnings,
 	})
 
 	var bundlePath *string

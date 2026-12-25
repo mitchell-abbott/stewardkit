@@ -136,7 +136,27 @@ func readFileFromStore(loc storeLocation, fileName, label string) (string, strin
 	return rawText, fullPath, true, nil
 }
 
-func writeJSONToStore(loc storeLocation, fileName, label string, value any) (string, error) {
+func writeRawJSONToStore(loc storeLocation, fileName, label string, payload []byte) (string, error) {
+	needsNewline := len(payload) == 0 || payload[len(payload)-1] != '\n'
+	finalLen := int64(len(payload))
+	if needsNewline {
+		finalLen++
+	}
+	if finalLen > maxReceiptBytes {
+		return "", newReceiptError(
+			"%s JSON exceeds maximum size of %d bytes (got %d bytes)",
+			label,
+			maxReceiptBytes,
+			finalLen,
+		)
+	}
+	if needsNewline {
+		withNL := make([]byte, len(payload)+1)
+		copy(withNL, payload)
+		withNL[len(payload)] = '\n'
+		payload = withNL
+	}
+
 	resolvedBase, err := fsutil.ValidateDirPathNoSymlinkLeaf(loc.stateBase)
 	if err != nil {
 		return "", wrapReceiptError(
@@ -161,17 +181,19 @@ func writeJSONToStore(loc storeLocation, fileName, label string, value any) (str
 	}
 	_ = sweepsRoot.Close()
 
-	payload, merr := prescreens.MarshalJSONNoEscape(value)
-	if merr != nil {
-		return "", wrapReceiptError(merr, "unable to encode %s JSON: %s", label, prescreens.RedactSecretsInText(merr.Error()))
-	}
-	payload = append(payload, '\n')
-
 	relPath := path.Join("stewardkit", "repos", loc.repoID, "sweeps", fileName)
 	if werr := fsutil.WriteFileAtomicInRoot(resolvedBase, relPath, payload, receiptStoreFilePerm); werr != nil {
 		return "", wrapReceiptError(werr, "unable to persist %s: %s", label, prescreens.RedactSecretsInText(werr.Error()))
 	}
 	return filepath.Join(sweepsAbs, fileName), nil
+}
+
+func writeJSONToStore(loc storeLocation, fileName, label string, value any) (string, error) {
+	payload, merr := prescreens.MarshalJSONNoEscape(value)
+	if merr != nil {
+		return "", wrapReceiptError(merr, "unable to encode %s JSON: %s", label, prescreens.RedactSecretsInText(merr.Error()))
+	}
+	return writeRawJSONToStore(loc, fileName, label, payload)
 }
 
 func removeRegularFileInOpenRoot(sweepsRoot *os.Root, fileName, fullPath, label string) (bool, error) {

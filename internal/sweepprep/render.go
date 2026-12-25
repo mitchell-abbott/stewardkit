@@ -2,10 +2,13 @@ package sweepprep
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
+	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -17,6 +20,10 @@ import (
 const (
 	disabledSecurityAuditMD    = "disabled (`bar.security_audit_mode = \"off\"` / `bar.security_audit = false`)"
 	disabledPerformanceAuditMD = "disabled (`bar.performance_audit_mode = \"off\"` / `bar.performance_audit = false`)"
+	disabledVerifierAuditMD    = "disabled (`bar.verifier_audit_mode = \"off\"`)"
+	disabledReleaseAuditMD     = "disabled (`bar.release_audit_mode = \"off\"`)"
+
+	wholeClassSiblingEnumerationMandateLine = "- **Whole-Class Sibling Enumeration Mandate:** For any class-level finding, every reviewer (`code-review`, `security-audit`, `performance-audit`, `refactoring`, `verifier`) MUST inspect and list all affected sibling sinks/callers in the same package/surface rather than reporting a single hunk instance."
 )
 
 // renderInlineCode renders value as a safe CommonMark §6.1 inline code span.
@@ -153,7 +160,7 @@ func renderLightProfileSimplifyAdvisory(orchMode string) string {
 	return "_Light profile (`profile = light`): independent triage is skipped by policy; refactoring specialist binding remains available._"
 }
 
-func renderPerTaskOverlayLines(mode, profile, orchMode, branch, baseRef, headSHA string, sr *skills.DiffSkillRouting, secRequired, perfRequired, simplifyRequired bool) []string {
+func renderPerTaskOverlayLines(mode, profile, orchMode, branch, baseRef, headSHA string, sr *skills.DiffSkillRouting, secRequired, perfRequired, simplifyRequired, verifierRequired, releaseRequired bool) []string {
 	if sr == nil {
 		return nil
 	}
@@ -165,11 +172,12 @@ func renderPerTaskOverlayLines(mode, profile, orchMode, branch, baseRef, headSHA
 	}
 	out := []string{
 		fmt.Sprintf("- **Active Context:** branch=%s, mode=%s, range=%s", renderInlineCode(branch), renderInlineCode(mode), renderInlineCode(rangeLabel)),
-		fmt.Sprintf("- **Audit Triggers:** security_audit=%t, performance_audit=%t, simplification=%t", secRequired, perfRequired, simplifyRequired),
+		fmt.Sprintf("- **Audit Triggers:** security_audit=%t, performance_audit=%t, simplification=%t, verifier_audit=%t, release_audit=%t", secRequired, perfRequired, simplifyRequired, verifierRequired, releaseRequired),
 	}
 	if simplifyRequired {
 		out = append(out, renderSimplifyFocusLine(profile, orchMode))
 	}
+	out = append(out, wholeClassSiblingEnumerationMandateLine)
 	out = append(out, "- **Binding Citation Format:** Cite installed specialists as `Loaded skill: <name> (<path>)` and repo/cache tailored specialists as `Loaded skill: <name> (<path>) [tailored]`.")
 	if len(sr.Domains) > 0 {
 		domParts := make([]string, 0, len(sr.Domains))
@@ -177,6 +185,204 @@ func renderPerTaskOverlayLines(mode, profile, orchMode, branch, baseRef, headSHA
 			domParts = append(domParts, fmt.Sprintf("%s (%d file(s))", renderInlineCode(d.Domain), len(d.Files)))
 		}
 		out = append(out, fmt.Sprintf("- **Inferred Domains:** %s", strings.Join(domParts, ", ")))
+	}
+	return out
+}
+
+func resolvePassStampTierEffort(pass string, sr *skills.DiffSkillRouting) (tier, effort string) {
+	lookupDomain := pass
+	if pass == sweepreceipt.PassFixVerify {
+		lookupDomain = sweepreceipt.PassTriage
+	}
+	if sr != nil {
+		for _, dom := range sr.Domains {
+			if dom.Domain == lookupDomain {
+				if config.IsValidModelTier(dom.RecommendedModelTier) {
+					tier = dom.RecommendedModelTier
+				}
+				if config.IsValidEffortLevel(dom.RecommendedEffort) {
+					effort = dom.RecommendedEffort
+				}
+				break
+			}
+		}
+	}
+	defTier, defEffort := skills.DefaultModelRecommendation(lookupDomain)
+	if tier == "" {
+		tier = defTier
+	}
+	if effort == "" {
+		effort = defEffort
+	}
+	return tier, effort
+}
+
+func renderCompactTierMapLines(tierMap map[string]config.HarnessTierMap) []string {
+	if len(tierMap) == 0 {
+		return nil
+	}
+	var harnessIDs []string
+	for _, h := range harnesses.CanonicalIDs() {
+		if hm, ok := tierMap[h]; ok && !hm.IsEmpty() {
+			harnessIDs = append(harnessIDs, h)
+		}
+	}
+	if len(harnessIDs) == 0 {
+		return nil
+	}
+	out := []string{
+		"| Harness | lightweight | standard | flagship | frontier | Domain Overrides |",
+		"| --- | --- | --- | --- | --- | --- |",
+	}
+	formatModels := func(models []string) string {
+		if len(models) == 0 {
+			return "-"
+		}
+		parts := make([]string, len(models))
+		for i, m := range models {
+			parts[i] = renderInlineCode(prescreens.RedactSecretsInText(m))
+		}
+		return mdutil.EscapeTableCell(strings.Join(parts, " -> "))
+	}
+	for _, h := range harnessIDs {
+		hm := tierMap[h]
+		domCell := "-"
+		if len(hm.Domains) > 0 {
+			domKeys := make([]string, 0, len(hm.Domains))
+			for k := range hm.Domains {
+				domKeys = append(domKeys, k)
+			}
+			sort.Strings(domKeys)
+			domParts := make([]string, 0, len(domKeys))
+			for _, dk := range domKeys {
+				models := hm.Domains[dk]
+				if len(models) == 0 {
+					continue
+				}
+				mParts := make([]string, len(models))
+				for i, m := range models {
+					mParts[i] = renderInlineCode(prescreens.RedactSecretsInText(m))
+				}
+				domParts = append(domParts, fmt.Sprintf("%s=%s", renderInlineCode(prescreens.RedactSecretsInText(dk)), strings.Join(mParts, " -> ")))
+			}
+			if len(domParts) > 0 {
+				domCell = mdutil.EscapeTableCell(strings.Join(domParts, "; "))
+			}
+		}
+		out = append(out, fmt.Sprintf(
+			"| %s | %s | %s | %s | %s | %s |",
+			mdutil.EscapeTableCell(renderInlineCode(h)),
+			formatModels(hm.Lightweight),
+			formatModels(hm.Standard),
+			formatModels(hm.Flagship),
+			formatModels(hm.Frontier),
+			domCell,
+		))
+	}
+	return out
+}
+
+func formatInlineTierMapModelsMD(tierMapModels map[string][]string) string {
+	if len(tierMapModels) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(tierMapModels))
+	for _, h := range harnesses.CanonicalIDs() {
+		models, ok := tierMapModels[h]
+		if !ok || len(models) == 0 {
+			continue
+		}
+		mParts := make([]string, len(models))
+		for i, m := range models {
+			mParts[i] = renderInlineCode(prescreens.RedactSecretsInText(m))
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s", renderInlineCode(h), strings.Join(mParts, " -> ")))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func coordinatorActionGuidanceMD(profile, phase, coordModelRouting string) string {
+	normProfile := strings.ToLower(strings.TrimSpace(profile))
+	if normProfile == "" {
+		normProfile = "standard"
+	}
+	switch strings.ToLower(strings.TrimSpace(coordModelRouting)) {
+	case "off":
+		return ""
+	case "auto":
+		switch normProfile {
+		case "light":
+			return "State a concise 1-line model/effort note only (advisory only; never pause under `light` profile)."
+		case "strict":
+			return "Switch your active model/effort losslessly where natively supported by the harness (stating the reason) whenever your active model/effort does not match the recommended tier/effort above on Turn 0 or phase escalation; when native lossless self-switching is unavailable, degrade to **pausing and verifying with the user** (stating current vs. recommended tier/effort and reason) before proceeding."
+		default:
+			if strings.EqualFold(strings.TrimSpace(phase), "escalated") {
+				return "Phase escalated — switch your active model/effort losslessly where natively supported by the harness (stating the reason) when your active model/effort does not match the recommended tier/effort above; when native lossless self-switching is unavailable, degrade to **pausing and verifying with the user** (stating current vs. recommended tier/effort and reason) before proceeding."
+			}
+			return "Switch your active model/effort losslessly where natively supported by the harness (stating the reason) when helpful; when native lossless self-switching is unavailable, degrade to stating a concise 1-line self-recommendation on routine Turn 0 (and pausing and verifying with the user on phase escalation)."
+		}
+	default:
+		switch normProfile {
+		case "strict":
+			return "If your active model/effort does not match the recommended tier/effort above, **pause and verify with the user** (stating current vs. recommended tier/effort and reason) before proceeding on both Turn 0 and phase escalation."
+		case "light":
+			return "State a concise 1-line self-recommendation noting current vs. recommended tier/effort (advisory only; never pause under `light` profile)."
+		default:
+			if strings.EqualFold(strings.TrimSpace(phase), "escalated") {
+				return "Phase escalated — if your active model/effort does not match the recommended tier/effort above, **pause and verify with the user** (stating current vs. recommended tier/effort and reason) before proceeding."
+			}
+			return "State a concise 1-line self-recommendation noting current vs. recommended tier/effort on routine Turn 0 (pause and verify with the user on phase escalation)."
+		}
+	}
+}
+
+func renderCoordinatorRecommendationLines(sr *skills.DiffSkillRouting, profile string) []string {
+	if sr == nil || sr.CoordinatorRecommendation == nil {
+		return nil
+	}
+	rec := sr.CoordinatorRecommendation.RedactedCopy()
+	out := []string{
+		fmt.Sprintf("- **Phase:** %s | **Recommended Tier / Effort:** %s / %s", renderInlineCode(rec.Phase), renderInlineCode(rec.Tier), renderInlineCode(rec.Effort)),
+		fmt.Sprintf("- **Reason:** %s", mdutil.SanitizeInlineControlChars(rec.Reason)),
+	}
+	if rec.Binding != nil {
+		b := rec.Binding
+		switch {
+		case b.Matched && b.TailoredSkill != nil:
+			safeName := prescreens.SanitizeSubprocessErrorText(b.TailoredSkill.Name)
+			safePath := prescreens.SanitizeSubprocessErrorText(b.TailoredSkill.Path)
+			citeSpan := fmt.Sprintf("Loaded skill: %s (%s) [tailored]", safeName, safePath)
+			out = append(out, fmt.Sprintf(
+				"- **Coordinator Skill:** %s (%s [tailored]) — cite %s",
+				renderInlineCode(safeName),
+				renderInlineCode(b.TailoredSkill.Storage),
+				renderInlineCode(citeSpan),
+			))
+		case b.Matched && len(b.Matches) > 0:
+			top := b.Matches[0]
+			safeName := prescreens.SanitizeSubprocessErrorText(top.Name)
+			safePath := prescreens.SanitizeSubprocessErrorText(top.Path)
+			citeSpan := fmt.Sprintf("Loaded skill: %s (%s)", safeName, safePath)
+			out = append(out, fmt.Sprintf(
+				"- **Coordinator Skill:** %s (`installed`) — cite %s",
+				renderInlineCode(safeName),
+				renderInlineCode(citeSpan),
+			))
+		case b.Source == "tailor_required":
+			out = append(out, fmt.Sprintf("- **Coordinator Skill:** _tailor required_ (%s)", renderInlineCode(b.TailorReason)))
+		}
+	}
+	if modelsText := formatInlineTierMapModelsMD(rec.TierMapModels); modelsText != "" {
+		out = append(out, fmt.Sprintf("- **Configured Coordinator Models (`tier_map`):** %s", modelsText))
+	}
+	if actionGuidance := coordinatorActionGuidanceMD(profile, rec.Phase, sr.CoordinatorModelRouting); actionGuidance != "" {
+		out = append(out, fmt.Sprintf("- **Coordinator Action:** %s", actionGuidance))
+	}
+	if len(rec.TierMapModels) == 0 && len(sr.TierMap) == 0 {
+		out = append(out, "- **Optional Model Mapping:** `specialists.tier_map` is not configured (optional); map abstract tiers to your preferred harness models anytime via `stewardkit user-config set-tier --harness <id> --tier <tier> --model <model>`.")
+	}
+	if rec.Binding == nil || (!rec.Binding.Matched && rec.Binding.Source != "tailor_required") {
+		out = append(out, "- **Optional Coordinator Skill:** No repo/cache `coordinator` skill bound yet; tailor one anytime via `stewardkit skills tailor-brief --domain coordinator`.")
 	}
 	return out
 }
@@ -192,8 +398,8 @@ func renderSpecialistBindingsLines(sr *skills.DiffSkillRouting) []string {
 	}
 	if len(sr.Domains) > 0 {
 		out = append(out,
-			"| Domain | Matched Specialist | Source | Path | Score / Freshness |",
-			"| --- | --- | --- | --- | --- |",
+			"| Domain | Matched Specialist | Source | Path | Score / Freshness | Model Tier | Effort | Min Floor | Resolved Models |",
+			"| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
 		)
 		for _, dom := range sr.Domains {
 			var specCell, sourceCell, pathCell, scoreCell string
@@ -214,6 +420,11 @@ func renderSpecialistBindingsLines(sr *skills.DiffSkillRouting) []string {
 				sourceCell = "`installed`"
 				pathCell = mdutil.EscapeTableCell(renderInlineCode(prescreens.SanitizeSubprocessErrorText(top.Skill.Path)))
 				scoreCell = fmt.Sprintf("%.2f", top.Score)
+			case dom.Source == "blueprint":
+				specCell = "_embedded blueprint_"
+				sourceCell = "`blueprint`"
+				pathCell = "_embedded_"
+				scoreCell = "-"
 			case dom.Source == "tailor_required":
 				specCell = "_tailor required_"
 				sourceCell = fmt.Sprintf("`tailor_required` (%s)", mdutil.EscapeTableCell(renderInlineCode(dom.TailorReason)))
@@ -229,13 +440,35 @@ func renderSpecialistBindingsLines(sr *skills.DiffSkillRouting) []string {
 				pathCell = "_none_"
 				scoreCell = "-"
 			}
+			tierVal, effortVal := dom.RecommendedModelTier, dom.RecommendedEffort
+			if tierVal == "" || effortVal == "" {
+				defTier, defEffort := skills.DefaultModelRecommendation(dom.Domain)
+				if tierVal == "" {
+					tierVal = defTier
+				}
+				if effortVal == "" {
+					effortVal = defEffort
+				}
+			}
+			tierCell := mdutil.EscapeTableCell(renderInlineCode(prescreens.RedactSecretsInText(tierVal)))
+			effortCell := mdutil.EscapeTableCell(renderInlineCode(prescreens.RedactSecretsInText(effortVal)))
+			minTier, minEffort := skills.DomainMinFloor(dom.Domain)
+			minFloorCell := mdutil.EscapeTableCell(renderInlineCode(minTier + "/" + minEffort))
+			resolvedModelsCell := "-"
+			if modelsText := formatInlineTierMapModelsMD(dom.TierMapModels); modelsText != "" {
+				resolvedModelsCell = mdutil.EscapeTableCell(modelsText)
+			}
 			out = append(out, fmt.Sprintf(
-				"| %s | %s | %s | %s | %s |",
+				"| %s | %s | %s | %s | %s | %s | %s | %s | %s |",
 				mdutil.EscapeTableCell(renderInlineCode(dom.Domain)),
 				specCell,
 				sourceCell,
 				pathCell,
 				scoreCell,
+				tierCell,
+				effortCell,
+				minFloorCell,
+				resolvedModelsCell,
 			))
 		}
 		if len(sr.UnmatchedDomains) > 0 {
@@ -419,6 +652,36 @@ func toSecTriggerInputs(triggers []skills.SecurityTrigger) []perfspecs.TriggerIn
 	return inputs
 }
 
+func toVerifierTriggerInputs(triggers []skills.VerifierTrigger) []perfspecs.TriggerInput {
+	if len(triggers) == 0 {
+		return nil
+	}
+	inputs := make([]perfspecs.TriggerInput, len(triggers))
+	for i, t := range triggers {
+		inputs[i] = perfspecs.TriggerInput{
+			Category: t.Category,
+			Path:     t.Path,
+			Reasons:  t.Reasons,
+		}
+	}
+	return inputs
+}
+
+func toReleaseTriggerInputs(triggers []skills.ReleaseTrigger) []perfspecs.TriggerInput {
+	if len(triggers) == 0 {
+		return nil
+	}
+	inputs := make([]perfspecs.TriggerInput, len(triggers))
+	for i, t := range triggers {
+		inputs[i] = perfspecs.TriggerInput{
+			Category: t.Category,
+			Path:     t.Path,
+			Reasons:  t.Reasons,
+		}
+	}
+	return inputs
+}
+
 func defaultOrchMode(mode string) string {
 	if mode == "" {
 		return "auto"
@@ -528,6 +791,30 @@ func renderPerformanceAuditSection(enabled, required bool, triggers []skills.Per
 	return append(out, renderAuditTriggerTable(toPerfTriggerInputs(triggers))...)
 }
 
+func renderVerifierAuditSection(enabled, required bool, triggers []skills.VerifierTrigger) []string {
+	out := []string{"", "## Verifier Audit Trigger", ""}
+	if !enabled {
+		return append(out, "**Verifier Audit Required:** "+disabledVerifierAuditMD)
+	}
+	if !required || len(triggers) == 0 {
+		return append(out, "**Verifier Audit Required:** no (no CLI/UI/E2E verification surfaces detected)")
+	}
+	out = append(out, fmt.Sprintf("**Verifier Audit Required:** yes (%d trigger(s) detected)", len(triggers)), "")
+	return append(out, renderAuditTriggerTable(toVerifierTriggerInputs(triggers))...)
+}
+
+func renderReleaseAuditSection(enabled, required bool, triggers []skills.ReleaseTrigger) []string {
+	out := []string{"", "## Release Audit Trigger", ""}
+	if !enabled {
+		return append(out, "**Release Audit Required:** "+disabledReleaseAuditMD)
+	}
+	if !required || len(triggers) == 0 {
+		return append(out, "**Release Audit Required:** no (no release/packaging surfaces detected)")
+	}
+	out = append(out, fmt.Sprintf("**Release Audit Required:** yes (%d trigger(s) detected)", len(triggers)), "")
+	return append(out, renderAuditTriggerTable(toReleaseTriggerInputs(triggers))...)
+}
+
 func renderPrescreensSection(chks []checks.CheckResult, findings []prescreens.PrescreenFinding) []string {
 	prescreensRan := len(findings) > 0
 	if !prescreensRan {
@@ -618,14 +905,95 @@ func renderInteractionRefsSection(refs []InteractionRef) []string {
 	return out
 }
 
+func filterUserConfigWarnings(warnings []string) []string {
+	if len(warnings) == 0 {
+		return nil
+	}
+	var out []string
+	for _, w := range warnings {
+		low := strings.ToLower(w)
+		if strings.Contains(low, "user_config_masked") || strings.Contains(low, "user_config_inaccessible") {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func renderUserConfigWarningsLines(warnings []string) []string {
+	matched := filterUserConfigWarnings(warnings)
+	if len(matched) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(matched))
+	for _, w := range matched {
+		out = append(out, fmt.Sprintf(
+			"> **Warning (User Config):** %s",
+			mdutil.SanitizeInlineControlChars(prescreens.RedactSecretsInText(w)),
+		))
+	}
+	return out
+}
+
+func appendCoordinatorAndTierMapBlock(
+	lines []string,
+	headingPrefix string,
+	routing *skills.DiffSkillRouting,
+	profile string,
+	configWarnings ...[]string,
+) []string {
+	var allWarnings []string
+	for _, ws := range configWarnings {
+		allWarnings = append(allWarnings, ws...)
+	}
+	userCfgWarningLines := renderUserConfigWarningsLines(allWarnings)
+	if routing == nil {
+		if len(userCfgWarningLines) > 0 {
+			lines = append(lines, "", headingPrefix+" User Config Warnings", "")
+			lines = append(lines, userCfgWarningLines...)
+		}
+		return lines
+	}
+	if coordLines := renderCoordinatorRecommendationLines(routing, profile); len(coordLines) > 0 {
+		lines = append(lines, "", headingPrefix+" Coordinator Binding & Self-Recommendation", "")
+		if len(userCfgWarningLines) > 0 {
+			lines = append(lines, userCfgWarningLines...)
+			lines = append(lines, "")
+			userCfgWarningLines = nil
+		}
+		lines = append(lines, coordLines...)
+	}
+	if tierMapLines := renderCompactTierMapLines(routing.TierMap); len(tierMapLines) > 0 {
+		lines = append(lines, "", headingPrefix+"# Configured Harness Model Tier Map", "")
+		if len(userCfgWarningLines) > 0 {
+			lines = append(lines, userCfgWarningLines...)
+			lines = append(lines, "")
+			userCfgWarningLines = nil
+		}
+		lines = append(lines, tierMapLines...)
+	} else if len(userCfgWarningLines) > 0 {
+		lines = append(lines, "", headingPrefix+"# Configured Harness Model Tier Map", "")
+		lines = append(lines, userCfgWarningLines...)
+	}
+	return lines
+}
+
 func appendSpecialistBindingsBlock(
 	lines []string,
 	headingPrefix, title string,
 	routing *skills.DiffSkillRouting,
 	advisoryLines []string,
+	profile string,
+	includeCoordinatorAndTierMap bool,
+	configWarnings ...[]string,
 ) []string {
 	if routing == nil {
+		if includeCoordinatorAndTierMap {
+			lines = appendCoordinatorAndTierMapBlock(lines, headingPrefix, nil, profile, configWarnings...)
+		}
 		return lines
+	}
+	if includeCoordinatorAndTierMap {
+		lines = appendCoordinatorAndTierMapBlock(lines, headingPrefix, routing, profile, configWarnings...)
 	}
 	lines = append(lines, "", headingPrefix+" "+title, "")
 	lines = append(lines, advisoryLines...)
@@ -671,6 +1039,12 @@ type HandoffRenderInput struct {
 	PerformanceAuditEnabled  bool
 	PerformanceAuditRequired bool
 	PerformanceTriggers      []skills.PerformanceTrigger
+	VerifierAuditEnabled     bool
+	VerifierAuditRequired    bool
+	VerifierTriggers         []skills.VerifierTrigger
+	ReleaseAuditEnabled      bool
+	ReleaseAuditRequired     bool
+	ReleaseTriggers          []skills.ReleaseTrigger
 	InteractionRefs          []InteractionRef
 	SpecialistRouting        *skills.DiffSkillRouting
 	LiveRepoContext          *skills.RepoContextPacket
@@ -684,6 +1058,7 @@ type HandoffRenderInput struct {
 	SimplifyScope            string
 	OwnerCheckinRequired     bool
 	SimplifyReport           *simplify.SimplifyReport
+	ConfigWarnings           []string
 }
 
 func renderRequiredReviewPassesLines(in HandoffRenderInput) []string {
@@ -732,6 +1107,8 @@ func renderRequiredReviewPassesLines(in HandoffRenderInput) []string {
 			in.SecurityAuditRequired,
 			in.PerformanceAuditRequired,
 			in.SimplifyRequired,
+			in.VerifierAuditRequired,
+			in.ReleaseAuditRequired,
 			in.Profile,
 		)
 	}
@@ -759,14 +1136,16 @@ func renderRequiredReviewPassesLines(in HandoffRenderInput) []string {
 	)
 	for i, pass := range passes {
 		safePass := prescreens.RedactSecretsInText(pass)
+		recTier, recEffort := resolvePassStampTierEffort(pass, in.SpecialistRouting)
+		tierEffortArgs := fmt.Sprintf(" --model-tier %s --effort %s", recTier, recEffort)
 		var stampCmd string
 		switch pass {
 		case sweepreceipt.PassSecurityAudit, sweepreceipt.PassPerformanceAudit:
-			stampCmd = fmt.Sprintf("stewardkit sweep-stamp --pass %s%s --agent-id <agent-id> --loaded-skill <skill> --findings 0 --severity-tally 0/0/0/0", safePass, baseArg)
+			stampCmd = fmt.Sprintf("stewardkit sweep-stamp --pass %s%s --agent-id <agent-id> --loaded-skill <skill>%s --findings 0 --severity-tally 0/0/0/0", safePass, baseArg, tierEffortArgs)
 		case sweepreceipt.PassTriage:
-			stampCmd = fmt.Sprintf("stewardkit sweep-stamp --pass %s%s --agent-id <distinct-triager-id> --loaded-skill <skill> --findings 0", safePass, baseArg)
+			stampCmd = fmt.Sprintf("stewardkit sweep-stamp --pass %s%s --agent-id <distinct-triager-id> --loaded-skill <skill>%s --findings 0", safePass, baseArg, tierEffortArgs)
 		default:
-			stampCmd = fmt.Sprintf("stewardkit sweep-stamp --pass %s%s --agent-id <agent-id> --loaded-skill <skill> --findings 0", safePass, baseArg)
+			stampCmd = fmt.Sprintf("stewardkit sweep-stamp --pass %s%s --agent-id <agent-id> --loaded-skill <skill>%s --findings 0", safePass, baseArg, tierEffortArgs)
 		}
 		lines = append(lines, fmt.Sprintf(
 			"| %d | %s | %s |",
@@ -777,6 +1156,7 @@ func renderRequiredReviewPassesLines(in HandoffRenderInput) []string {
 	}
 	lines = append(lines,
 		"",
+		wholeClassSiblingEnumerationMandateLine,
 		fmt.Sprintf("- **Verify All Required Passes:** %s", renderInlineCode(verifyCmd)),
 	)
 	return lines
@@ -887,6 +1267,8 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 	lines = append(lines, renderChecksSection(in.Checks, in.SkipChecks)...)
 	lines = append(lines, renderSecurityAuditSection(in.SecurityAuditEnabled, in.SecurityAuditRequired, in.SecurityTriggers)...)
 	lines = append(lines, renderPerformanceAuditSection(in.PerformanceAuditEnabled, in.PerformanceAuditRequired, in.PerformanceTriggers)...)
+	lines = append(lines, renderVerifierAuditSection(in.VerifierAuditEnabled, in.VerifierAuditRequired, in.VerifierTriggers)...)
+	lines = append(lines, renderReleaseAuditSection(in.ReleaseAuditEnabled, in.ReleaseAuditRequired, in.ReleaseTriggers)...)
 
 	if in.SimplifyRequired && !in.SimplifyMode {
 		trigSummary := "diff candidates detected"
@@ -913,12 +1295,14 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 	}
 	if in.SpecialistRouting != nil {
 		lines = append(lines, "", "## Per-Task Focus Overlay", "")
-		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Profile, orchMode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired, in.SimplifyRequired)...)
+		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Profile, orchMode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired, in.SimplifyRequired, in.VerifierAuditRequired, in.ReleaseAuditRequired)...)
 		var advisory []string
 		if (in.SimplifyMode || in.SimplifyRequired) && in.Profile == "light" {
 			advisory = []string{renderLightProfileSimplifyAdvisory(orchMode), ""}
 		}
-		lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory)
+		lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory, in.Profile, true, in.ConfigWarnings)
+	} else if len(filterUserConfigWarnings(in.ConfigWarnings)) > 0 {
+		lines = appendCoordinatorAndTierMapBlock(lines, "##", nil, in.Profile, in.ConfigWarnings)
 	}
 	if in.TestResult != nil {
 		lines = append(lines, "", "## Verification & Test Run", "")
@@ -1002,6 +1386,7 @@ type BaselineRenderInput struct {
 	OwnerCheckinRequired     bool
 	SimplifyReport           *simplify.SimplifyReport
 	SpecialistRouting        *skills.DiffSkillRouting
+	ConfigWarnings           []string
 }
 
 func renderBaselineChunkPlan(in BaselineRenderInput) []string {
@@ -1047,7 +1432,7 @@ func renderBaselineChunkPlan(in BaselineRenderInput) []string {
 			lines = append(lines, "", "#### Performance Triggers", "")
 			lines = append(lines, renderAuditTriggerTable(toPerfTriggerInputs(chunk.PerformanceTriggers))...)
 		}
-		lines = appendSpecialistBindingsBlock(lines, "####", "Recommended Specialist Bindings", chunk.SpecialistRouting, nil)
+		lines = appendSpecialistBindingsBlock(lines, "####", "Recommended Specialist Bindings", chunk.SpecialistRouting, nil, in.Profile, false)
 		lines = append(lines, "", "#### Assigned Files", "")
 		for _, relPath := range chunk.Files {
 			lines = append(lines, fmt.Sprintf("- %s", renderInlineCode(prescreens.RedactSecretsInText(relPath))))
@@ -1094,6 +1479,28 @@ func renderBaselineAuditSummary(in BaselineRenderInput) []string {
 	return lines
 }
 
+func selectBaselineTopCoordinatorRouting(in BaselineRenderInput) *skills.DiffSkillRouting {
+	if in.SecurityAuditRequired {
+		for _, ch := range in.Chunks {
+			if ch.SecurityAuditRequired && ch.SpecialistRouting != nil &&
+				(ch.SpecialistRouting.CoordinatorRecommendation != nil || len(ch.SpecialistRouting.TierMap) > 0) {
+				return ch.SpecialistRouting
+			}
+		}
+	}
+	for _, ch := range in.Chunks {
+		if ch.SpecialistRouting != nil &&
+			(ch.SpecialistRouting.CoordinatorRecommendation != nil || len(ch.SpecialistRouting.TierMap) > 0) {
+			return ch.SpecialistRouting
+		}
+	}
+	if in.SpecialistRouting != nil &&
+		(in.SpecialistRouting.CoordinatorRecommendation != nil || len(in.SpecialistRouting.TierMap) > 0) {
+		return in.SpecialistRouting
+	}
+	return nil
+}
+
 // RenderBaselineBundle renders the self-contained Baseline Whole-Repo Sweep Bundle Markdown document.
 func RenderBaselineBundle(in BaselineRenderInput) string {
 	orchMode := defaultOrchMode(in.OrchestrationMode)
@@ -1134,6 +1541,12 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 	lines = append(lines, renderChecksSection(in.Checks, in.SkipChecks)...)
 	lines = append(lines, renderBaselineAuditSummary(in)...)
 
+	if topRouting := selectBaselineTopCoordinatorRouting(in); topRouting != nil {
+		lines = appendCoordinatorAndTierMapBlock(lines, "##", topRouting, in.Profile, in.ConfigWarnings)
+	} else if len(filterUserConfigWarnings(in.ConfigWarnings)) > 0 {
+		lines = appendCoordinatorAndTierMapBlock(lines, "##", nil, in.Profile, in.ConfigWarnings)
+	}
+
 	if in.SimplifyMode {
 		lines = append(lines, "", "## Simplification & Deduplication Candidates", "")
 		lines = append(lines, renderSimplifyCandidatesSection(in.SimplifyReport)...)
@@ -1141,7 +1554,7 @@ func RenderBaselineBundle(in BaselineRenderInput) string {
 		if in.Profile == "light" {
 			advisory = []string{renderLightProfileSimplifyAdvisory(orchMode), ""}
 		}
-		lines = appendSpecialistBindingsBlock(lines, "##", "Simplification Specialist Bindings", in.SpecialistRouting, advisory)
+		lines = appendSpecialistBindingsBlock(lines, "##", "Simplification Specialist Bindings", in.SpecialistRouting, advisory, in.Profile, false)
 		lines = append(lines, "", "## Lossless Simplification Guardrails", "")
 		lines = append(lines, renderLosslessGuardrailsSection(in.OwnerCheckinRequired)...)
 	}
@@ -1184,6 +1597,12 @@ type PreCommitRenderInput struct {
 	PerformanceAuditEnabled  bool
 	PerformanceAuditRequired bool
 	PerformanceTriggers      []skills.PerformanceTrigger
+	VerifierAuditEnabled     bool
+	VerifierAuditRequired    bool
+	VerifierTriggers         []skills.VerifierTrigger
+	ReleaseAuditEnabled      bool
+	ReleaseAuditRequired     bool
+	ReleaseTriggers          []skills.ReleaseTrigger
 	InteractionRefs          []InteractionRef
 	SpecialistRouting        *skills.DiffSkillRouting
 	LiveRepoContext          *skills.RepoContextPacket
@@ -1192,6 +1611,8 @@ type PreCommitRenderInput struct {
 	OrchestrationMode        string
 	PriorFindings            *PreCommitPriorFindings
 	PriorFindingsError       string
+	SiblingSurface           []SiblingSurfaceDir
+	ConfigWarnings           []string
 }
 
 func renderPriorFindingsSection(pf *PreCommitPriorFindings, errNote string, alreadyRedacted bool) []string {
@@ -1325,6 +1746,68 @@ func renderPreCommitHeader(in PreCommitRenderInput, orchMode string) []string {
 	)
 }
 
+func renderPreCommitSiblingGateSection(in PreCommitRenderInput) []string {
+	baseArg := ""
+	if strings.TrimSpace(in.BaseRef) != "" {
+		baseArg = " --base " + skills.ShellQuotePOSIXArg(prescreens.RedactSecretsInText(in.BaseRef))
+	}
+	fixTier, fixEffort := resolvePassStampTierEffort(sweepreceipt.PassFixVerify, in.SpecialistRouting)
+	fixStampCmd := fmt.Sprintf(
+		"stewardkit sweep-stamp --pre-commit --pass fix-verify%s --agent-id <distinct-triager-id> --loaded-skill <skill> --model-tier %s --effort %s --siblings-checked <N> --findings 0",
+		baseArg,
+		fixTier,
+		fixEffort,
+	)
+
+	lines := []string{
+		"",
+		"## Mandatory Sibling-Class Verification Gate",
+		"",
+		"- **Fail-Closed Pre-Commit Rejection Rule:** Pre-Commit Fix-Verification Triage MUST verify a `Sibling-Class Coverage Table` covering every sibling sink/caller in the touched package/surface and return **`FAIL`** if the fix patched only 1 site of a multi-site class.",
+		fmt.Sprintf("- **Required Stamp Command:** %s (if `--siblings-checked 0`, also pass `--sibling-scope-note \"<reason>\"`).", renderInlineCode(fixStampCmd)),
+	}
+
+	if len(in.SiblingSurface) > 0 {
+		lines = append(lines, "", "### Touched Directories & Sibling Files", "")
+		for _, entry := range in.SiblingSurface {
+			safeDir := prescreens.RedactSecretsInText(entry.Directory)
+			lines = append(lines, fmt.Sprintf("- **Directory %s** (touched: %s):", renderInlineCode(safeDir), renderInlineCodeList(entry.TouchedFiles)))
+			if len(entry.SiblingFiles) == 0 {
+				lines = append(lines, "  - _No other tracked regular sibling files in this directory._")
+				continue
+			}
+			for _, sib := range entry.SiblingFiles {
+				lines = append(lines, fmt.Sprintf("  - %s", renderInlineCode(prescreens.RedactSecretsInText(sib))))
+			}
+			if entry.Truncated {
+				lines = append(lines, "  - _(sibling list truncated to bounded cap)_")
+			}
+		}
+	}
+
+	lines = append(lines,
+		"",
+		"## Pre-Commit Fix-Verification Stamp",
+		"",
+		fmt.Sprintf("- **Stamp Command:** %s", renderInlineCode(fixStampCmd)),
+	)
+	return lines
+}
+
+func renderPreCommitSpecContractDriftSection(reviewable []ChangedFile) []string {
+	driftPaths := collectSpecContractDriftPaths(reviewable)
+	if len(driftPaths) == 0 {
+		return nil
+	}
+	return []string{
+		"",
+		"## Spec & Skill-Contract Drift Alert",
+		"",
+		fmt.Sprintf("- **Contract-Sensitive Files Touched:** %s", renderInlineCodeList(driftPaths)),
+		"- **Fail-Closed Pre-Commit Rejection Rule:** Pre-Commit Fix-Verification Triage MUST return **`FAIL`** if any documented CLI command, hook guardrail contract, or skill workflow was restricted, blocked, or downgraded without explicit owner approval. Never resolve a sweep finding by disabling or downgrading a documented user flow without owner sign-off.",
+	}
+}
+
 func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string {
 	orchMode := defaultOrchMode(in.OrchestrationMode)
 	safeDiffStat, safeDiffText := in.DiffStat, in.DiffText
@@ -1340,7 +1823,14 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 	lines = append(lines, renderPriorFindingsSection(in.PriorFindings, in.PriorFindingsError, alreadyRedacted)...)
 	lines = append(lines, renderSecurityAuditSection(in.SecurityAuditEnabled, in.SecurityAuditRequired, in.SecurityTriggers)...)
 	lines = append(lines, renderPerformanceAuditSection(in.PerformanceAuditEnabled, in.PerformanceAuditRequired, in.PerformanceTriggers)...)
+	lines = append(lines, renderVerifierAuditSection(in.VerifierAuditEnabled, in.VerifierAuditRequired, in.VerifierTriggers)...)
+	lines = append(lines, renderReleaseAuditSection(in.ReleaseAuditEnabled, in.ReleaseAuditRequired, in.ReleaseTriggers)...)
 	lines = append(lines, renderPrescreensSection(in.Checks, in.PrescreenFindings)...)
+
+	if !in.ZeroChangeExit {
+		lines = append(lines, renderPreCommitSiblingGateSection(in)...)
+		lines = append(lines, renderPreCommitSpecContractDriftSection(in.ReviewableFiles)...)
+	}
 
 	if in.LiveRepoContext != nil {
 		lines = append(lines, "", "## Live Repo-Context Packet", "")
@@ -1348,14 +1838,16 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 	}
 	if in.SpecialistRouting != nil {
 		lines = append(lines, "", "## Per-Task Focus Overlay", "")
-		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Profile, orchMode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired, false)...)
+		lines = append(lines, renderPerTaskOverlayLines(in.Mode, in.Profile, orchMode, in.Branch, in.BaseRef, in.HeadSHA, in.SpecialistRouting, in.SecurityAuditRequired, in.PerformanceAuditRequired, false, in.VerifierAuditRequired, in.ReleaseAuditRequired)...)
 		var advisory []string
 		if in.Profile == "light" {
 			advisory = []string{"_Light profile (`profile = light`): independent triage is skipped by policy; specialist bindings below remain available for review._", ""}
 		} else if orchMode == "single-agent" {
 			advisory = []string{"- **Single-Agent Triage Hat:** `orchestration_mode = single-agent` — perform pre-commit fix-verification triage sequentially against the Prior Findings Regression Checklist without subagent delegation.", ""}
 		}
-		lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory)
+		lines = appendSpecialistBindingsBlock(lines, "##", "Recommended Specialist Bindings", in.SpecialistRouting, advisory, in.Profile, true, in.ConfigWarnings)
+	} else if len(filterUserConfigWarnings(in.ConfigWarnings)) > 0 {
+		lines = appendCoordinatorAndTierMapBlock(lines, "##", nil, in.Profile, in.ConfigWarnings)
 	}
 	if in.TestResult != nil {
 		lines = append(lines, "", "## Verification & Test Run", "")
