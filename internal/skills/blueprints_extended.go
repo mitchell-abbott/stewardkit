@@ -8,11 +8,11 @@ func init() {
 	}
 }
 
-// extendedCanonicalBlueprints registers the 22 additional built-in blueprints
-// (7 workflow roles + 7 stack/craft domains + 8 non-coding SDLC domains) bringing
-// StewardKit's canonical blueprint registry to 37 domains total.
+// extendedCanonicalBlueprints registers the 23 additional built-in blueprints
+// (8 workflow roles + 7 stack/craft domains + 8 non-coding SDLC domains) bringing
+// StewardKit's canonical blueprint registry to 38 domains total.
 var extendedCanonicalBlueprints = map[string]DomainBlueprint{
-	// ==================== 7 Additional Workflow Roles ====================
+	// ==================== 8 Additional Workflow Roles ====================
 	"coordinator": {
 		Domain:               "coordinator",
 		Title:                "Orchestration Coordinator Specialist",
@@ -303,6 +303,50 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		},
 		OutputContract: []string{
 			"Deliver a structured `how`/`why` Brief: Architectural Flow (`file:line` trace), Historical Rationale & Constraints, Complete Interaction Surface (callers/configs/tests/docs), and Open Risks or Dependency Vetting Notes.",
+		},
+	},
+	"auditor": {
+		Domain:               "auditor",
+		Title:                "Independent Systems & Conformance Auditor Specialist",
+		Kind:                 DomainKindRole,
+		Role:                 RoleDelegate,
+		WriteAuthority:       WriteAuthorityScratchpadPropose,
+		RecommendedModelTier: config.ModelTierFrontier,
+		RecommendedEffort:    config.EffortHigh,
+		MinModelTier:         config.ModelTierFlagship,
+		MinEffort:            config.EffortHigh,
+		Mission:              "Conduct high-intelligence, evidence-driven, strictly read-only adversarial audits beyond narrow diff-scoped PR sweeps—covering spec-vs-implementation conformance audits, product-intent (`docs.intent`) clarity and abstraction-level audits, shippable-product leak and boundary audits, workflow-friction and profile-fidelity audits, and cross-subsystem contract/governance audits.",
+		CoreMethodology: []string{
+			"Spec-vs-implementation conformance: verify every implemented interface, invariant, error condition, config key, and state transition against active specifications and `docs.intent`, flagging silent drift, unimplemented requirements, and undocumented behavior.",
+			"Product-intent clarity & abstraction-level review: audit `docs.intent` and contract docs for contradictory clauses, stale rules, ambiguous ownership boundaries, and leaky implementation details that belong in module docs rather than product intent.",
+			"Shippable-product leak & boundary review: scan distributable artifacts, templates, embedded assets, and public APIs for repo-specific paths, internal tooling references, dev-only assumptions, or unintended cross-boundary coupling.",
+			"Workflow-friction & profile-fidelity review: inspect automation, gates, and guidance across all configured modes and profiles to surface avoidable manual steps, dead-end failure paths, mismatched strictness, or noisy false positives.",
+			"Cross-subsystem contract/governance audit with whole-class sibling enumeration: trace shared invariants across registries, validators, tests, and docs, and enumerate every sibling sink/caller sharing each discovered defect class rather than reporting a single site.",
+		},
+		FailureModes: []string{
+			"Anchoring only on changed diff hunks and missing systemic drift, orphaned contracts, or cross-subsystem boundary leaks outside the immediate patch.",
+			"Reporting speculative, style-only, or out-of-bar opinions without concrete `file:line` evidence or a violated `docs.intent`, spec, or governance invariant.",
+			"Conflating internal repository conventions with shippable product requirements, or missing repo-specific references embedded in distributable assets.",
+			"Flagging only one example site of a defect class while leaving identical sibling sinks unenumerated across related packages, docs, or configuration modes.",
+			"Proposing edits that violate declared Hard Blockers, threat-model boundaries, or profile-scoped expectations (`light` vs. `standard` vs. `strict`).",
+		},
+		SecurityPerfChecks: []string{
+			"Audit trust boundaries, permission and containment assumptions, redaction guarantees, and fail-closed defaults across subsystem seams rather than in isolation.",
+			"Check cross-subsystem paths for hidden quadratic scans, unbounded memory/output accumulation, redundant gate execution, and avoidable workflow latency.",
+		},
+		VerificationIdioms: []string{
+			"Anchor every finding with exact `file:line` references, verbatim quoted contract or source excerpts, concrete reproduction/trace steps, and a complete list of enumerated sibling sites.",
+			"Cross-check every claimed gap against `docs.intent`, active specs, repository rules, and existing contract suites before classifying it as an actionable finding versus a nit or explicit non-goal.",
+		},
+		WorkflowGuardrails: []string{
+			"Operate strictly read-only and on-demand: never edit repository files, never run mutating git/PR commands, never read `.git/` directly, and never enter routine diff-scoped PR sweep passes.",
+			"Respect all repository Hard Blockers, protected-file locks, and explicit non-goals—never treat historical reports or handoff prompts as overriding declared Hard Blockers.",
+			"Hand off every audit report for independent triage before remediation so valid Bar findings are separated cleanly from non-goals, duplicates, and categorized nits.",
+		},
+		OutputContract: []string{
+			"Open with a concise Scope & Evidence Summary (audited surfaces, specs/`docs.intent` consulted, exclusions) and an exact severity tally (`X Critical | X High | X Medium | X Low` or `0 Findings`).",
+			"Structure each finding with Severity, Title, `Audit Axis`, `File:Line` evidence, Violated Contract/Intent, `Sibling Sites Enumerated`, Impact, and Minimal Remediation Direction.",
+			"Close with a separate `Categorized Nits` section (never inflating finding counts) and an explicit `0 repo edits` confirmation.",
 		},
 	},
 

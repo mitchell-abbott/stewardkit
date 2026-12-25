@@ -36,7 +36,7 @@ func (a *App) newSkillsBlueprintsCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "blueprints",
-		Short: "List all 37 canonical SDLC specialist blueprints (with live repo status) or all 7 /swarm playbook presets.",
+		Short: "List all 38 canonical SDLC specialist blueprints (with live repo status) or all 7 /swarm playbook presets.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if presetsFlag && (cmd.Flags().Changed("kind") || strings.TrimSpace(kindFlag) != "") {

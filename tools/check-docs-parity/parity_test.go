@@ -498,8 +498,8 @@ func TestCheckDocsParity_Item5InventoryCounts(t *testing.T) {
 		}
 	}
 
-	if len(skills.CanonicalDomains) != 37 {
-		t.Errorf("skills.CanonicalDomains len = %d, want 37", len(skills.CanonicalDomains))
+	if len(skills.CanonicalDomains) != 38 {
+		t.Errorf("skills.CanonicalDomains len = %d, want 38", len(skills.CanonicalDomains))
 	}
 
 	topGroups, allPaths := collectCLICommands()

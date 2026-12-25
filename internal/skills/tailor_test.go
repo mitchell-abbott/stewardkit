@@ -2255,8 +2255,8 @@ func TestPromoteTailoredSkillGlobalRepoDryRunForceAndSafety(t *testing.T) {
 }
 
 func TestDomainBlueprintsAllCanonicalAndCustom(t *testing.T) {
-	if len(CanonicalDomains) != 37 {
-		t.Fatalf("expected 37 canonical domains, got %d", len(CanonicalDomains))
+	if len(CanonicalDomains) != 38 {
+		t.Fatalf("expected 38 canonical domains, got %d", len(CanonicalDomains))
 	}
 	if len(RequiredTailoredSections) != 6 {
 		t.Fatalf("expected 6 required tailored sections, got %d", len(RequiredTailoredSections))
@@ -2309,8 +2309,8 @@ func TestDomainBlueprintsAllCanonicalAndCustom(t *testing.T) {
 			t.Errorf("canonical domain %q has unexpected kind %q", dom, bp.Kind)
 		}
 	}
-	if roleCount != 14 || stackCount != 15 || sdlcCount != 8 {
-		t.Fatalf("expected 14 roles, 15 stack, and 8 SDLC domains, got roles=%d stack=%d sdlc=%d", roleCount, stackCount, sdlcCount)
+	if roleCount != 15 || stackCount != 15 || sdlcCount != 8 {
+		t.Fatalf("expected 15 roles, 15 stack, and 8 SDLC domains, got roles=%d stack=%d sdlc=%d", roleCount, stackCount, sdlcCount)
 	}
 
 	// Verify key embedded craft contracts on workflow roles.
@@ -2335,6 +2335,19 @@ func TestDomainBlueprintsAllCanonicalAndCustom(t *testing.T) {
 		!strings.Contains(strings.Join(refactorBP.CoreMethodology, "\n"), "Rule-of-Three") ||
 		!strings.Contains(strings.Join(refactorBP.WorkflowGuardrails, "\n"), "steward-sweep") {
 		t.Fatalf("refactoring blueprint missing lossless / Rule-of-Three / steward-sweep guardrails: %+v", refactorBP)
+	}
+	auditorBP := BlueprintForDomain("auditor")
+	if auditorBP.Kind != DomainKindRole ||
+		auditorBP.Role != RoleDelegate ||
+		auditorBP.WriteAuthority != WriteAuthorityScratchpadPropose ||
+		auditorBP.RecommendedModelTier != config.ModelTierFrontier ||
+		auditorBP.RecommendedEffort != config.EffortHigh ||
+		auditorBP.MinModelTier != config.ModelTierFlagship ||
+		auditorBP.MinEffort != config.EffortHigh ||
+		!strings.Contains(strings.Join(auditorBP.OutputContract, "\n"), "X Critical | X High | X Medium | X Low") ||
+		!strings.Contains(strings.Join(auditorBP.OutputContract, "\n"), "0 repo edits") ||
+		!strings.Contains(strings.Join(auditorBP.CoreMethodology, "\n"), "sibling") {
+		t.Fatalf("auditor blueprint missing contract invariants: %+v", auditorBP)
 	}
 	gitBP := BlueprintForDomain("git-workflow")
 	if !strings.Contains(strings.Join(gitBP.CoreMethodology, "\n"), "git.push_policy") ||

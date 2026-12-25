@@ -60,6 +60,7 @@ var roleDomainQueries = map[string]string{
 	"specialist-author": "specialist author skill authoring validation frontmatter",
 	"debugger":          "debugger root cause diagnostics race condition flaky incident",
 	"researcher":        "researcher codebase exploration architecture dependency vetting",
+	"auditor":           "auditor holistic conformance intent boundary leak workflow friction governance audit",
 }
 
 var sdlcDomainQueries = map[string]string{

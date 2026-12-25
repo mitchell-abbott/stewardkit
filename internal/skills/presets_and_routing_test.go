@@ -26,7 +26,7 @@ func TestCanonicalBlueprintsExactTableAndCraftMethodologies(t *testing.T) {
 		minEffort      string
 	}
 	expected := map[string]wantSpec{
-		// 14 Workflow Roles
+		// 15 Workflow Roles
 		"coordinator":       {DomainKindRole, RoleLead, WriteAuthorityScratchpadPropose, "standard", "medium", "standard", "medium"},
 		"security-audit":    {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "frontier", "high", "flagship", "high"},
 		"triage":            {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "flagship", "high", "standard", "high"},
@@ -41,6 +41,7 @@ func TestCanonicalBlueprintsExactTableAndCraftMethodologies(t *testing.T) {
 		"researcher":        {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "standard", "medium", "lightweight", "low"},
 		"documentation":     {DomainKindRole, RoleDelegate, WriteAuthorityDocsOnly, "lightweight", "medium", "lightweight", "low"},
 		"git-workflow":      {DomainKindRole, RoleDelegate, WriteAuthorityRepo, "lightweight", "low", "lightweight", "low"},
+		"auditor":           {DomainKindRole, RoleDelegate, WriteAuthorityScratchpadPropose, "frontier", "high", "flagship", "high"},
 		// 15 Stack Domains
 		"systems-cli":        {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
 		"ai-ml":              {DomainKindStack, RoleDelegate, WriteAuthorityRepo, "standard", "medium", "lightweight", "low"},
@@ -207,7 +208,7 @@ func TestCanonicalBlueprintsExactTableAndCraftMethodologies(t *testing.T) {
 		t.Errorf("RenderTailorBrief must never contain third-party branding")
 	}
 
-	t.Run("all_37_blueprints_free_of_stewardkit_and_go_leaks", func(t *testing.T) {
+	t.Run("all_38_blueprints_free_of_stewardkit_and_go_leaks", func(t *testing.T) {
 		forbidden := []string{
 			"os.Root",
 			"CGO_ENABLED=0",
@@ -263,6 +264,14 @@ func TestMultiDomainPathClassificationAndSDLCIsolation(t *testing.T) {
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("classifyPathDomains(%q) = %v, want %v", tc.path, got, tc.want)
 		}
+		if slices.Contains(got, "auditor") {
+			t.Errorf("classifyPathDomains(%q) must NEVER return auditor, got %v", tc.path, got)
+		}
+	}
+	for _, extraPath := range []string{"docs/intent.md", ".stewardkit.toml", "AGENTS.md", ".github/workflows/ci.yml", "internal/skills/blueprints.go"} {
+		if got := classifyPathDomains(extraPath); slices.Contains(got, "auditor") {
+			t.Errorf("classifyPathDomains(%q) must NEVER return auditor, got %v", extraPath, got)
+		}
 	}
 
 	// Multi-subsystem + dependency manifest auto-routing triggers architect + researcher,
@@ -275,10 +284,13 @@ func TestMultiDomainPathClassificationAndSDLCIsolation(t *testing.T) {
 		},
 	)
 	domSet := make(map[string]bool, len(inferred))
-	for _, d := range inferred {
-		domSet[d.Domain] = true
-		if IsSDLCOnlyDomain(d.Domain) {
-			t.Errorf("SDLC domain %q must NEVER be auto-routed from code diffs", d.Domain)
+	for _, dom := range inferred {
+		domSet[dom.Domain] = true
+		if IsSDLCOnlyDomain(dom.Domain) {
+			t.Errorf("SDLC domain %q must NEVER be auto-routed from code diffs", dom.Domain)
+		}
+		if dom.Domain == "auditor" {
+			t.Errorf("auditor must NEVER be auto-routed from code diffs")
 		}
 	}
 	for _, want := range []string{"systems-cli", "frontend", "documentation", "architect", "researcher", "code-review"} {
@@ -777,13 +789,13 @@ func TestGateADEValidationFloorsHardBlockersReadOnlyAndRealisticUnslopSkills(t *
 		})
 	}
 
-	// 4. Gate D HardBlockerRequiredDomains covers all 12 core domains.
+	// 4. Gate D HardBlockerRequiredDomains covers all 13 core domains.
 	wantHB := []string{
 		"backend", "systems-cli", "coordinator", "architect", "verifier", "specialist-author",
-		"debugger", "code-review", "security-audit", "triage", "refactoring", "testing",
+		"debugger", "code-review", "security-audit", "triage", "refactoring", "testing", "auditor",
 	}
-	if len(HardBlockerRequiredDomains) != 12 {
-		t.Fatalf("HardBlockerRequiredDomains count = %d, want 12", len(HardBlockerRequiredDomains))
+	if len(HardBlockerRequiredDomains) != 13 {
+		t.Fatalf("HardBlockerRequiredDomains count = %d, want 13", len(HardBlockerRequiredDomains))
 	}
 	for _, dom := range wantHB {
 		if !HardBlockerRequiredDomains[dom] {
@@ -796,9 +808,13 @@ func TestGateADEValidationFloorsHardBlockersReadOnlyAndRealisticUnslopSkills(t *
 		}
 	}
 
-	// 5. Gate E readOnlyWorkflowDomains includes all 10 new repo-read-only roles and excludes coordinator.
+	// 5. Gate E readOnlyWorkflowDomains includes all 15 repo-read-only roles (including auditor) and excludes coordinator.
+	if len(readOnlyWorkflowDomains) != 15 {
+		t.Fatalf("readOnlyWorkflowDomains count = %d, want 15", len(readOnlyWorkflowDomains))
+	}
 	for _, roDom := range []string{
-		"verifier", "release-manager", "researcher", "architect",
+		"code-review", "security-audit", "performance-audit", "triage",
+		"verifier", "release-manager", "researcher", "architect", "auditor",
 		"product-owner", "business-analyst", "compliance-privacy", "ux-designer", "project-manager", "data-analyst",
 	} {
 		if !readOnlyWorkflowDomains[roDom] {
@@ -979,8 +995,8 @@ func TestListBlueprintsAllFiveStatesAndSecurityBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListBlueprints failed: %v", err)
 	}
-	if res.Count != 37 || len(res.Blueprints) != 37 {
-		t.Fatalf("expected 37 blueprints, got %d", res.Count)
+	if res.Count != 38 || len(res.Blueprints) != 38 {
+		t.Fatalf("expected 38 blueprints, got %d", res.Count)
 	}
 	byDom := make(map[string]BlueprintStatusEntry, len(res.Blueprints))
 	for _, b := range res.Blueprints {
@@ -1007,7 +1023,7 @@ func TestListBlueprintsAllFiveStatesAndSecurityBoundaries(t *testing.T) {
 		kind string
 		want int
 	}{
-		{"role", 14},
+		{"role", 15},
 		{"stack", 15},
 		{"sdlc", 8},
 	} {
@@ -1118,6 +1134,9 @@ func TestMatchSkillsForPresetOrDomainsAllSevenPresetsAndSingleAgentParity(t *tes
 		if !domSet["coordinator"] {
 			t.Errorf("preset %s missing coordinator", p.Name)
 		}
+		if domSet["auditor"] {
+			t.Errorf("preset %s must NOT include on-demand auditor", p.Name)
+		}
 		if p.Mutating && !domSet["git-workflow"] {
 			t.Errorf("mutating preset %s should auto-append git-workflow when delegating", p.Name)
 		}
@@ -1169,19 +1188,19 @@ func TestMatchSkillsForPresetOrDomainsAllSevenPresetsAndSingleAgentParity(t *tes
 		}
 	}
 
-	// Fail-closed validation checks: unknown preset, empty domain, > 37 domains, nonexistent repo, ModeExcluded.
+	// Fail-closed validation checks: unknown preset, empty domain, > len(CanonicalDomains) domains, nonexistent repo, ModeExcluded.
 	if _, err := MatchSkillsForPresetOrDomains(ctx, singleRepo, PresetOrDomainsMatchOptions{Preset: "nonexistent"}); err == nil {
 		t.Fatal("expected unknown preset to fail closed")
 	}
 	if _, err := MatchSkillsForPresetOrDomains(ctx, singleRepo, PresetOrDomainsMatchOptions{Domains: []string{""}}); err == nil {
 		t.Fatal("expected blank domain to fail closed")
 	}
-	tooMany := make([]string, 38)
+	tooMany := make([]string, len(CanonicalDomains)+1)
 	for i := range tooMany {
 		tooMany[i] = "custom-" + strings.Repeat("a", 1) + string(rune('a'+(i%26))) + string(rune('0'+(i/26)))
 	}
 	if _, err := NormalizeRequestedDomains(tooMany); err == nil {
-		t.Fatal("expected > 37 distinct domains to fail closed")
+		t.Fatalf("expected > %d distinct domains to fail closed", len(CanonicalDomains))
 	}
 	if _, err := MatchSkillsForPresetOrDomains(ctx, filepath.Join(t.TempDir(), "missing"), PresetOrDomainsMatchOptions{Preset: "discovery"}); err == nil {
 		t.Fatal("expected nonexistent repo to fail closed")
@@ -1494,7 +1513,7 @@ func TestItem5CoordinatorEscalationSurfacesSubtreesAndStackDeps(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 
-	// 1. Coordinator escalation on compliance-review, incident-response, --domain architect, --domain security-audit.
+	// 1. Coordinator escalation on compliance-review, incident-response, --domain architect, --domain security-audit, --domain auditor.
 	repo := t.TempDir()
 	homeDir := t.TempDir()
 	cacheDir := t.TempDir()
@@ -1507,6 +1526,7 @@ func TestItem5CoordinatorEscalationSurfacesSubtreesAndStackDeps(t *testing.T) {
 		{name: "incident-response", preset: "incident-response"},
 		{name: "explicit_architect", domains: []string{"architect"}},
 		{name: "explicit_security_audit", domains: []string{"security-audit"}},
+		{name: "explicit_auditor", domains: []string{"auditor"}},
 	} {
 		t.Run("escalate_"+tc.name, func(t *testing.T) {
 			res, err := MatchSkillsForPresetOrDomains(ctx, repo, PresetOrDomainsMatchOptions{

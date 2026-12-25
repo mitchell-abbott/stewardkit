@@ -7703,6 +7703,51 @@ code-review = ["Domain-Only (Low)", "Domain-Only (Medium)"]
 			})
 		}
 	})
+
+	t.Run("auditor_model_floor_enforcement", func(t *testing.T) {
+		aRepo, aHome, aEnv := initTestGitRepo(t, strictTOML)
+		writeTestFile(t, filepath.Join(aRepo, ".stewardkit", "specialists", "auditor", "SKILL.md"),
+			makeValidGuardSpecialistSkill("auditor", "", "frontier", "high"), 0o644)
+		writeTestFile(t, filepath.Join(aRepo, ".stewardkit.local.toml"), `[stewardkit.specialists]
+model_routing = "recommended"
+
+[stewardkit.specialists.tier_map.antigravity]
+standard = ["Gemini Helium (Medium)", "Gemini Helium (High)"]
+flagship = ["Gemini Neon (Medium)", "Gemini Neon (High)"]
+frontier = ["Gemini Neon (High)", "Gemini Neon (XHigh)"]
+`, 0o644)
+		aOpts := GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatAntigravity, HomeDir: aHome, Env: aEnv}
+		audPrompt := "Read .stewardkit/specialists/auditor/SKILL.md and cite Loaded skill: stewardkit-tailored-auditor (.stewardkit/specialists/auditor/SKILL.md) [tailored]."
+
+		for _, tc := range []struct {
+			name     string
+			model    string
+			wantDeny bool
+		}{
+			{"standard_medium_denied", "Gemini Helium (Medium)", true},
+			{"flagship_medium_denied", "Gemini Neon (Medium)", true},
+			{"flagship_high_allowed", "Gemini Neon (High)", false},
+			{"frontier_xhigh_allowed", "Gemini Neon (XHigh)", false},
+		} {
+			dec, err := EvaluateGuard(ctx, aRepo, mustJSON(t, GuardInput{
+				Cwd:      aRepo,
+				ToolName: "invoke_subagent",
+				ToolInput: map[string]any{
+					"prompt": audPrompt,
+					"model":  tc.model,
+				},
+			}), aOpts)
+			if tc.wantDeny {
+				if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "model_below_floor" {
+					t.Errorf("%s (%q) = (%+v, %v), want deny/model_below_floor", tc.name, tc.model, dec, err)
+				}
+			} else {
+				if err != nil || dec.Decision != GuardDecisionAllow {
+					t.Errorf("%s (%q) = (%+v, %v), want allow", tc.name, tc.model, dec, err)
+				}
+			}
+		}
+	})
 }
 
 func TestBatch2AConfigAntiTamperAndEveryCommitPRReceipt(t *testing.T) {
@@ -10937,6 +10982,75 @@ state_mode = "external"
 			}
 		}
 	})
+
+	t.Run("auditor_subagent_type_write_authority_and_hard_blocker", func(t *testing.T) {
+		aRepo, aHome, aEnv := initTestGitRepo(t, strictTOML)
+		audPath := filepath.Join(aRepo, ".stewardkit", "specialists", "auditor", "SKILL.md")
+		writeTestFile(t, audPath, makeValidGuardSpecialistSkill("auditor", "", "frontier", "high"), 0o644)
+		aOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: aHome, Env: aEnv}
+		audPrompt := "Read .stewardkit/specialists/auditor/SKILL.md and cite Loaded skill: stewardkit-tailored-auditor (.stewardkit/specialists/auditor/SKILL.md) [tailored]."
+
+		// subagent_type compatibility: research & Explore allowed; Plan denied with subagent_domain_mismatch.
+		for _, st := range []string{"research", "Explore"} {
+			if dec, err := EvaluateGuard(ctx, aRepo, mustJSON(t, GuardInput{
+				Cwd:      aRepo,
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"subagent_type": st,
+					"model":         "flagship",
+					"prompt":        audPrompt,
+				},
+			}), aOpts); err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("%s+auditor = (%+v, %v), want allow", st, dec, err)
+			}
+		}
+		if dec, err := EvaluateGuard(ctx, aRepo, mustJSON(t, GuardInput{
+			Cwd:      aRepo,
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"subagent_type": "Plan",
+				"model":         "flagship",
+				"prompt":        audPrompt,
+			},
+		}), aOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_domain_mismatch" {
+			t.Errorf("Plan+auditor = (%+v, %v), want deny/subagent_domain_mismatch", dec, err)
+		}
+
+		// subagent_write_authority: repo edit, repo-write command, mutating git, and user-config set-tier denied.
+		for _, tc := range []struct {
+			name  string
+			tool  string
+			input map[string]any
+		}{
+			{"repo_edit", "Write", map[string]any{"file_path": filepath.Join(aRepo, "a.go")}},
+			{"repo_write_cmd", "Bash", map[string]any{"command": "stewardkit init"}},
+			{"mutating_git", "Bash", map[string]any{"command": "git commit -m audit"}},
+			{"user_config_set_tier", "Bash", map[string]any{"command": "stewardkit user-config set-tier --harness claude --tier flagship --model opus"}},
+		} {
+			if dec, err := EvaluateGuard(ctx, aRepo, mustJSON(t, GuardInput{
+				Cwd:       aRepo,
+				AgentType: "auditor",
+				ToolName:  tc.tool,
+				ToolInput: tc.input,
+			}), aOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "subagent_write_authority" {
+				t.Errorf("auditor %s = (%+v, %v), want deny/subagent_write_authority", tc.name, dec, err)
+			}
+		}
+
+		// missing_hard_blocker enforcement (invalid_specialist_skill) when repo auditor/SKILL.md omits an AGENTS.md Hard Blocker.
+		writeTestFile(t, filepath.Join(aRepo, "AGENTS.md"), "# Repo Rules\n\n## Gate E Static Guardrail Non-Goal (Hard Blocker)\nNo NLP heuristics.\n", 0o644)
+		if dec, err := EvaluateGuard(ctx, aRepo, mustJSON(t, GuardInput{
+			Cwd:      aRepo,
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"subagent_type": "research",
+				"model":         "flagship",
+				"prompt":        audPrompt,
+			},
+		}), aOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" || !strings.Contains(dec.Reason, "missing_hard_blocker") {
+			t.Errorf("auditor missing AGENTS.md hard blocker = (%+v, %v), want deny/invalid_specialist_skill citing missing_hard_blocker", dec, err)
+		}
+	})
 }
 
 func TestEvaluateGuard_CoordinatorAckLatchLifecycleC2(t *testing.T) {
@@ -12824,6 +12938,34 @@ security_audit_paths = ["internal/crypto/**"]
 			}
 			if decAll, err := EvaluateGuard(ctx, r, swarmPayload, gOpts); err != nil || decAll.Decision != GuardDecisionAllow || !decAll.AllowOnceConsumed {
 				t.Fatalf("action=all = (%+v, %v), want allow+consumed", decAll, err)
+			}
+		})
+
+		t.Run("auditor_never_triggers_architect_spec_missing", func(t *testing.T) {
+			r, _, _, gOpts := setupR8(t)
+			writeTestFile(t, filepath.Join(r, ".stewardkit", "specialists", "auditor", "SKILL.md"),
+				makeValidGuardSpecialistSkill("auditor", "stewardkit-tailored-auditor", "frontier", "high"), 0o644)
+			audPrompt := "Read .stewardkit/specialists/auditor/SKILL.md and cite Loaded skill: stewardkit-tailored-auditor (.stewardkit/specialists/auditor/SKILL.md) [tailored]. Audit internal/a/one.go and internal/b/two.go."
+			if decSpawn, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+				Cwd:      r,
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"subagent_type": "research",
+					"model":         "opus-high",
+					"prompt":        audPrompt,
+				},
+			}), gOpts); err != nil || decSpawn.Decision != GuardDecisionAllow {
+				t.Fatalf("auditor spawn without spec = (%+v, %v), want allow", decSpawn, err)
+			}
+			// Also ensure Lead send_message bound to auditor passes without architect_spec_missing.
+			if decMsg, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+				Cwd:      r,
+				ToolName: "send_message",
+				ToolInput: map[string]any{
+					"Message": audPrompt,
+				},
+			}), gOpts); err != nil || decMsg.Decision != GuardDecisionAllow {
+				t.Fatalf("Lead send_message bound to auditor without spec = (%+v, %v), want allow", decMsg, err)
 			}
 		})
 	})
