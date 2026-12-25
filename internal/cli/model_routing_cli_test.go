@@ -956,12 +956,15 @@ func TestSkillsMatchCoordinatorModelRoutingModesAndFindingsEscalationCLI(t *test
 			// Intentionally NOT a git repo and has a symlink/corrupt docs/findings.md;
 			// ModeExcluded must fail closed cleanly before spawning git or reading findings.
 			writeFixtureFile(t, repo, "docs/findings.md", "# Findings\n| `SEC-1` | Keep | Bar #3 | Open | Secret |\n")
-			cfgDir := filepath.Join(home, ".config", "stewardkit")
-			if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+			ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+			if err != nil {
+				t.Fatalf("UserConfigPath: %v", err)
+			}
+			if err := os.MkdirAll(filepath.Dir(ucPath), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			userTOML := "[stewardkit.projectless]\nexclude_paths = [" + mustJSONString(t, repo) + "]\n"
-			if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(userTOML), 0o600); err != nil {
+			if err := os.WriteFile(ucPath, []byte(userTOML), 0o600); err != nil {
 				t.Fatal(err)
 			}
 

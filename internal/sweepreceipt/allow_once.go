@@ -20,7 +20,7 @@ import (
 const (
 	allowOnceFileName      = "allow_once.json"
 	allowOnceLockFileName  = "allow_once.lock"
-	allowOnceLockTimeout   = 2 * time.Second
+	allowOnceLockTimeout   = 10 * time.Second
 	allowOnceLockStaleAge  = 15 * time.Second
 	allowOnceLockSleepBase = 2 * time.Millisecond
 	allowOnceLockSleepMax  = 25 * time.Millisecond
