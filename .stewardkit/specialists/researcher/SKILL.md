@@ -8,7 +8,7 @@ recommended_effort: medium
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "46824f854f2e39a44c163b51c8efa5d1d6261edb861a77e5083660066754b3eb"
-generated_at: "2026-12-25T18:42:00Z"
+generated_at: "2026-12-25T18:56:00Z"
 ---
 
 # Codebase & Dependency Research Specialist (`researcher`) — StewardKit
@@ -61,7 +61,7 @@ generated_at: "2026-12-25T18:42:00Z"
   - `internal/cli/language_parity_contract_test.go` (`TestUniversalLanguageParityContract`) and `internal/cli/harness_parity_contract_test.go` (`TestUniversalHarnessParityContract`).
   - `internal/cli/security_invariants_contract_test.go` (`TestSecurityAndGitInvariantsContract`), `embed_test.go`, and `docs/tests.md` 1:1 parity (`stewardkit check-tests --json`, `tests.check_doc_readers = true`).
 - **Read-Only Discovery & Verification Commands (only when shell is available; never run mutating commands):**
-  - `stewardkit config --json` / `stewardkit spec show --meta-only --json` / `stewardkit skills match --json` — inspect active policy, existing branch spec revisions, and specialist routing.
+  - `stewardkit config --json` / `stewardkit spec show --meta-only --json` / `stewardkit skills match --from-diff --json` — inspect active policy, existing branch spec revisions, and specialist routing.
   - `stewardkit check-tests --json` / `stewardkit check-bar --json` / `stewardkit doctor --json` — inspect current baseline health without mutating files.
   - `go test -race -count=1 ./...` — baseline verification reference for downstream test matrices (note when cross-OS `*_unix.go`/`*_windows.go` coverage requires build-tag review).
 
