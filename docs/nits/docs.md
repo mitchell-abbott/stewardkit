@@ -22,3 +22,4 @@ Out-of-bar items in the `docs` category (sweep-exempt; addressed strictly on the
 | `Open` |  | `docs/intent.md:40` | Optionally append /set-tier after user-config init/backfill on the next owner-approved docs/intent.md update. (feat/sdlc-specialists-routing-playbooks, logged Dec 24, 2026, 1:00 AM CST) |
 | `Open` |  | `README.md:444` | Update pre-existing README count drift: "All 17 CLI subcommands support --json" (feat/sdlc-specialists-routing-playbooks, logged Dec 24, 2026, 9:10 PM CST) |
 | `Open` |  | `docs/tests.md:692` | TestReadSpecFileBoundedSecurity bullet could optionally mention non-blocking POSIX FIFO rejection (spec_fifo_unix_test.go). (feat/architect-first-spec-handoff, logged Dec 25, 2026, 12:56 PM CST) |
+| `Open` |  | `docs/configuration.md:1414-1429` | Optionally add an architect_spec_missing / architect_handoff row to the Profile-Calibrated Enforcement Matrix summary table. (feat/architect-first-spec-handoff, logged Dec 25, 2026, 2:02 PM CST) |

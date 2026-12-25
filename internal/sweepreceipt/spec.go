@@ -1155,20 +1155,43 @@ func detectNewPackagesOrSubsystemsForOS(
 	}
 	sort.Strings(keys)
 
-	containerExists := make(map[string]bool, len(canonicalPackageContainerRoots))
+	type containerCheckState uint8
+	const (
+		containerAbsent containerCheckState = iota + 1
+		containerDir
+		containerUnsafe
+	)
+	containerStates := make(map[string]containerCheckState, len(canonicalPackageContainerRoots))
 	var reasons []string
 	for _, k := range keys {
 		cand := pkgMap[k]
-		exists, checked := containerExists[cand.container]
+		state, checked := containerStates[cand.container]
 		if !checked {
+			safeContainer := prescreens.RedactSecretsInText(cand.container)
 			cInfo, cErr := root.Lstat(cand.container)
-			if cErr == nil && !fsutil.IsInfoSymlinkOrJunction(cInfo) && cInfo.IsDir() {
-				exists = true
+			switch {
+			case errors.Is(cErr, os.ErrNotExist):
+				state = containerAbsent
+			case cErr != nil:
+				state = containerUnsafe
+				reasons = append(reasons, fmt.Sprintf(
+					"unable to verify package/subsystem container directory %q (%s)",
+					safeContainer,
+					prescreens.SanitizeSubprocessErrorText(cErr.Error()),
+				))
+			case fsutil.IsInfoSymlinkOrJunction(cInfo) || !cInfo.IsDir():
+				state = containerUnsafe
+				reasons = append(reasons, fmt.Sprintf(
+					"proposed package/subsystem container path %q is a symlink or non-directory",
+					safeContainer,
+				))
+			default:
+				state = containerDir
 			}
-			containerExists[cand.container] = exists
+			containerStates[cand.container] = state
 		}
-		// Only flag <container>/<pkg> when <container> already exists as a directory in the repo.
-		if !exists {
+		// Only check <container>/<pkg> when <container> is a verified real directory.
+		if state != containerDir {
 			continue
 		}
 		rel := cand.container + "/" + cand.pkgName

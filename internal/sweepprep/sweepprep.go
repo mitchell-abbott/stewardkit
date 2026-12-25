@@ -337,12 +337,7 @@ func (s *ArchitectSpecSummary) RedactedCopy() ArchitectSpecSummary {
 	}
 	revs := make([]sweepreceipt.SpecRevisionEntry, len(s.Revisions))
 	for i := range s.Revisions {
-		revs[i] = sweepreceipt.SpecRevisionEntry{
-			Revision:   s.Revisions[i].Revision,
-			UpdatedAt:  sanitizeArchSpecInline(s.Revisions[i].UpdatedAt),
-			Reason:     sanitizeArchSpecInline(s.Revisions[i].Reason),
-			SpecSHA256: sanitizeArchSpecInline(s.Revisions[i].SpecSHA256),
-		}
+		revs[i] = s.Revisions[i].RedactedCopy()
 	}
 	return ArchitectSpecSummary{
 		Present:              s.Present,

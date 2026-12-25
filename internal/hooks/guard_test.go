@@ -12382,4 +12382,154 @@ ratchet_no_growth_globs = ["internal/hooks/guard.go"]
 			t.Errorf("symlinked spec under blocking policy = (%+v, %v), want deny/architect_spec_missing", decCorruptBlock, err)
 		}
 	})
+
+	t.Run("r7_1_blocked_new_globs_plus_architect_spec_requires_all_action", func(t *testing.T) {
+		autoTOML := `[stewardkit]
+schema_version = 1
+profile = "strict"
+orchestration_mode = "subagents"
+
+[stewardkit.specialists]
+architect_handoff = "auto"
+model_routing = "recommended"
+
+[stewardkit.bar]
+protected_files = ["docs/intent.md"]
+blocked_new_globs = ["internal/blocked/**"]
+`
+		for _, tc := range []struct {
+			name string
+			call func(r string) []byte
+		}{
+			{
+				name: "coding_subagent_spawn",
+				call: func(r string) []byte {
+					return mustJSON(GuardInput{
+						Cwd:      r,
+						ToolName: "Agent",
+						ToolInput: map[string]any{
+							"model":  "sonnet-medium",
+							"prompt": "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored]. Create internal/blocked/new_file.go.",
+						},
+					})
+				},
+			},
+			{
+				name: "lead_send_message",
+				call: func(r string) []byte {
+					return mustJSON(GuardInput{
+						Cwd:      r,
+						ToolName: "send_message",
+						ToolInput: map[string]any{
+							"Message": "Create internal/blocked/new_file.go.",
+						},
+					})
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r, h, e := initTestGitRepo(t, autoTOML)
+				writeTestFile(t, filepath.Join(r, ".stewardkit", "specialists", "backend", "SKILL.md"),
+					makeValidGuardSpecialistSkill("backend", "stewardkit-tailored-backend", "standard", "medium"), 0o644)
+				runTestGit(t, r, "checkout", "-b", "feat/r7-1-action-isolation")
+				nowFn := func() time.Time { return time.Date(2026, 12, 25, 20, 0, 0, 123456789, time.UTC) }
+				gOpts := GuardOptions{
+					Event:   GuardEventPreToolUse,
+					Format:  HookFormatClaude,
+					HomeDir: h,
+					Env:     e,
+					Now:     nowFn,
+				}
+				payload := tc.call(r)
+
+				// 0. Baseline deny reports blocked_new_globs first and mentions multiple guards / --action all.
+				decBase, err := EvaluateGuard(ctx, r, payload, gOpts)
+				if err != nil || decBase.Decision != GuardDecisionDeny || decBase.Rule != "blocked_new_globs" {
+					t.Fatalf("baseline = (%+v, %v), want deny/blocked_new_globs", decBase, err)
+				}
+				if !strings.Contains(decBase.Reason, "architect_spec_missing") || !strings.Contains(decBase.Reason, "--action all") {
+					t.Errorf("baseline reason missing multi-rule architect_spec_missing/--action all: %q", decBase.Reason)
+				}
+
+				// 1. --action protected-file alone MUST STILL DENY.
+				if _, err := sweepreceipt.GrantAllowOnce(ctx, r, sweepreceipt.AllowOnceOptions{
+					Action:  sweepreceipt.AllowActionProtectedFile,
+					Reason:  "only protected-file",
+					HomeDir: h,
+					Env:     e,
+					Now:     nowFn,
+				}); err != nil {
+					t.Fatalf("GrantAllowOnce(protected-file): %v", err)
+				}
+				decPF, err := EvaluateGuard(ctx, r, payload, gOpts)
+				if err != nil || decPF.Decision != GuardDecisionDeny {
+					t.Fatalf("protected-file alone = (%+v, %v), want deny", decPF, err)
+				}
+
+				// 2. --action architect-spec alone MUST STILL DENY.
+				if _, err := sweepreceipt.GrantAllowOnce(ctx, r, sweepreceipt.AllowOnceOptions{
+					Action:  sweepreceipt.AllowActionArchitectSpec,
+					Reason:  "only architect-spec",
+					HomeDir: h,
+					Env:     e,
+					Now:     nowFn,
+				}); err != nil {
+					t.Fatalf("GrantAllowOnce(architect-spec): %v", err)
+				}
+				decAS, err := EvaluateGuard(ctx, r, payload, gOpts)
+				if err != nil || decAS.Decision != GuardDecisionDeny {
+					t.Fatalf("architect-spec alone = (%+v, %v), want deny", decAS, err)
+				}
+
+				// 3. --action all ALLOWS (and consumes token).
+				if _, err := sweepreceipt.GrantAllowOnce(ctx, r, sweepreceipt.AllowOnceOptions{
+					Action:  sweepreceipt.AllowActionAll,
+					Reason:  "owner approved both",
+					HomeDir: h,
+					Env:     e,
+					Now:     nowFn,
+				}); err != nil {
+					t.Fatalf("GrantAllowOnce(all): %v", err)
+				}
+				decAll, err := EvaluateGuard(ctx, r, payload, gOpts)
+				if err != nil || decAll.Decision != GuardDecisionAllow || !decAll.AllowOnceConsumed {
+					t.Fatalf("action=all = (%+v, %v), want allow+consumed", decAll, err)
+				}
+
+				// 4. Saving a branch spec + --action protected-file ALLOWS cleanly.
+				cfg, err := config.Load(ctx, r, config.LoadOptions{HomeDir: h, Env: e})
+				if err != nil {
+					t.Fatalf("config.Load: %v", err)
+				}
+				if err := sweepreceipt.RecordObservedSpawn(r, cfg.Mode, sweepreceipt.ObservedSpawnEntry{
+					Timestamp:      nowFn().UTC().Format(time.RFC3339Nano),
+					Domain:         "architect",
+					Model:          "opus-high",
+					ResolvedTier:   config.ModelTierFlagship,
+					ResolvedEffort: config.EffortHigh,
+				}, config.ResolveOptions{HomeDir: h, Env: e}); err != nil {
+					t.Fatalf("RecordObservedSpawn(architect): %v", err)
+				}
+				if _, err := sweepreceipt.SaveBranchSpec(ctx, r, cfg, "feat/r7-1-action-isolation", sampleValidCompactArchitectSpec, sweepreceipt.SaveSpecOptions{
+					ResolveOpts: config.ResolveOptions{HomeDir: h, Env: e},
+					Now:         nowFn,
+				}); err != nil {
+					t.Fatalf("SaveBranchSpec: %v", err)
+				}
+				if _, err := sweepreceipt.GrantAllowOnce(ctx, r, sweepreceipt.AllowOnceOptions{
+					Action:  sweepreceipt.AllowActionProtectedFile,
+					Reason:  "owner approved new blocked file with spec",
+					HomeDir: h,
+					Env:     e,
+					Now:     nowFn,
+				}); err != nil {
+					t.Fatalf("GrantAllowOnce(protected-file after spec): %v", err)
+				}
+				decWithSpec, err := EvaluateGuard(ctx, r, payload, gOpts)
+				if err != nil || decWithSpec.Decision != GuardDecisionAllow || !decWithSpec.AllowOnceConsumed {
+					t.Fatalf("spec + protected-file = (%+v, %v), want allow+consumed", decWithSpec, err)
+				}
+			})
+		}
+	})
 }

@@ -1491,6 +1491,72 @@ func TestArchitectSpecRound2Regressions(t *testing.T) {
 		}
 	})
 
+	t.Run("R7_2_container_lstat_fail_closed_symlink_file_dedup_and_absent", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		minTier, minEffort := skills.DomainMinFloor("architect")
+
+		// (a) Symlinked container root triggers owner_checkin_required with single deduplicated reason.
+		t.Run("symlink_container_root", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("symlink creation requires elevated privileges on Windows")
+			}
+			repoRoot, _, _ := makeSpecTestRepo(t)
+			targetDir := t.TempDir()
+			if err := os.Symlink(targetDir, filepath.Join(repoRoot, "src")); err != nil {
+				t.Fatalf("symlink src: %v", err)
+			}
+			md := validArchitectSpecMarkdown("- `src/alpha/a.ts`\n- `src/beta/b.ts`\n", "")
+			res, err := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+			if err != nil || !res.OK {
+				t.Fatalf("ValidateArchitectSpec failed: res=%+v err=%v", res, err)
+			}
+			if !res.OwnerCheckinRequired {
+				t.Fatalf("expected owner_checkin_required=true for symlinked container root")
+			}
+			want := `proposed package/subsystem container path "src" is a symlink or non-directory`
+			if len(res.OwnerCheckinReasons) != 1 || res.OwnerCheckinReasons[0] != want {
+				t.Errorf("OwnerCheckinReasons = %v, want single [%q]", res.OwnerCheckinReasons, want)
+			}
+		})
+
+		// (b) & (c) Non-directory regular file at container root with multiple proposed paths emits ONE deduplicated reason.
+		t.Run("regular_file_container_root_deduplicated", func(t *testing.T) {
+			repoRoot, _, _ := makeSpecTestRepo(t)
+			if err := os.WriteFile(filepath.Join(repoRoot, "src"), []byte("not a dir"), 0o600); err != nil {
+				t.Fatalf("write src file: %v", err)
+			}
+			md := validArchitectSpecMarkdown("- `src/alpha/a.ts`\n- `src/beta/b.ts`\n", "")
+			res, err := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+			if err != nil || !res.OK {
+				t.Fatalf("ValidateArchitectSpec failed: res=%+v err=%v", res, err)
+			}
+			if !res.OwnerCheckinRequired {
+				t.Fatalf("expected owner_checkin_required=true for non-directory container root")
+			}
+			want := `proposed package/subsystem container path "src" is a symlink or non-directory`
+			if len(res.OwnerCheckinReasons) != 1 || res.OwnerCheckinReasons[0] != want {
+				t.Errorf("OwnerCheckinReasons = %v, want single [%q]", res.OwnerCheckinReasons, want)
+			}
+		})
+
+		// (d) Genuinely absent container root still returns owner_checkin_required=false.
+		t.Run("absent_container_root_allowed", func(t *testing.T) {
+			repoRoot, _, _ := makeSpecTestRepo(t)
+			md := validArchitectSpecMarkdown("- `crates/newcrate/lib.rs`\n", "")
+			res, err := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+			if err != nil || !res.OK {
+				t.Fatalf("ValidateArchitectSpec failed: res=%+v err=%v", res, err)
+			}
+			if res.OwnerCheckinRequired || len(res.OwnerCheckinReasons) != 0 {
+				t.Errorf("expected owner_checkin_required=false for absent container root, got %v", res.OwnerCheckinReasons)
+			}
+		})
+	})
+
 	t.Run("T2_9_clear_all_on_empty_existing_specs_dir_succeeds_without_eof", func(t *testing.T) {
 		t.Parallel()
 		repoRoot, _, resolveOpts := makeSpecTestRepo(t)

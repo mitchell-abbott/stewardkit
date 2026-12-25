@@ -3991,11 +3991,11 @@ func checkPreToolUseSubagentSpawn(
 	}
 
 	var (
-		required        []requiredAllowOnce
-		advisoryLines   []string
-		observedSpawns  []resolvedWorkerModelTelemetry
-		blockedNewFired bool
-		blockedNewReq   *requiredAllowOnce
+		required       []requiredAllowOnce
+		archSpecReqs   []requiredAllowOnce
+		advisoryLines  []string
+		observedSpawns []resolvedWorkerModelTelemetry
+		blockedNewReq  *requiredAllowOnce
 	)
 	if blockedNewActive {
 		var scanTexts []string
@@ -4006,7 +4006,6 @@ func checkPreToolUseSubagentSpawn(
 			scanTexts = append(scanTexts, w.taskTexts...)
 		}
 		if blockedHits := matchSubagentBlockedNewPaths(scanTexts, resolvedRoot, effectiveCwd, cfg.Bar.BlockedNewGlobs, opts); len(blockedHits) > 0 {
-			blockedNewFired = true
 			blockedNewReq = &requiredAllowOnce{
 				action: sweepreceipt.AllowActionProtectedFile,
 				rule:   "blocked_new_globs",
@@ -4030,9 +4029,6 @@ func checkPreToolUseSubagentSpawn(
 		archSpecErr     error
 	)
 	maybeCheckArchitectSpec := func(boundDomain string, unitTexts []string) {
-		if blockedNewFired {
-			return
-		}
 		active, archHandoff := isArchitectSpecGateActive(resolvedRoot, cfg, nonGitGlobal)
 		if !active || !isArchitectSpecCodingDomain(boundDomain) {
 			return
@@ -4049,7 +4045,7 @@ func checkPreToolUseSubagentSpawn(
 			unitTexts, resolvedRoot, effectiveCwd, cfg, opts,
 		)
 		if reqAllow != nil {
-			required = append(required, *reqAllow)
+			archSpecReqs = append(archSpecReqs, *reqAllow)
 		} else {
 			appendAdvisory(adv)
 		}
@@ -4243,6 +4239,9 @@ func checkPreToolUseSubagentSpawn(
 
 	if blockedNewReq != nil {
 		required = append(required, *blockedNewReq)
+	}
+	if len(archSpecReqs) > 0 {
+		required = append(required, archSpecReqs...)
 	}
 
 	if len(required) == 0 {
@@ -5243,13 +5242,9 @@ func checkPreToolUseSubagentMessage(
 	blockedNewActive := cfg.Mode == config.ModeProject && !nonGitGlobal && resolvedRoot != "" && len(cfg.Bar.BlockedNewGlobs) > 0
 	archActive, archHandoff := isArchitectSpecGateActive(resolvedRoot, cfg, nonGitGlobal)
 
-	var (
-		required        []requiredAllowOnce
-		blockedNewFired bool
-	)
+	var required []requiredAllowOnce
 	if blockedNewActive {
 		if blockedHits := matchSubagentBlockedNewPaths(scanTexts, resolvedRoot, effectiveCwd, cfg.Bar.BlockedNewGlobs, opts); len(blockedHits) > 0 {
-			blockedNewFired = true
 			required = append(required, requiredAllowOnce{
 				action: sweepreceipt.AllowActionProtectedFile,
 				rule:   "blocked_new_globs",
@@ -5262,7 +5257,7 @@ func checkPreToolUseSubagentMessage(
 		}
 	}
 
-	if archActive && !blockedNewFired && len(scanTexts) > 0 {
+	if archActive && len(scanTexts) > 0 {
 		skipSpecGate := strings.TrimSpace(input.AgentType) != ""
 		if !skipSpecGate && input.antigravityFormat {
 			leadConvID := strings.TrimSpace(lookupEnv(opts.Env, "STEWARDKIT_LEAD_CONVERSATION_ID"))

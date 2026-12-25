@@ -9680,22 +9680,29 @@ func TestSweepPrepArchitectSpecAttachment(t *testing.T) {
 			OwnerCheckinRequired: true,
 			OwnerCheckinReasons:  []string{"reason " + bidiToken, "reason " + ansiToken},
 			Revisions: []sweepreceipt.SpecRevisionEntry{
-				{Revision: 1, UpdatedAt: "2026-12-25T00:00:00Z", Reason: "rev " + ansiToken, SpecSHA256: bidiToken},
+				{
+					Revision:      1,
+					UpdatedAt:     "2026-12-25T00:00:00Z",
+					Reason:        "rev " + ansiToken,
+					SpecSHA256:    bidiToken,
+					AuthorAgentID: "arch-1 " + bidiToken,
+				},
 			},
 			Content: "line1: " + bidiToken + "\nline2: " + ansiToken + "\n",
 		}
 		rc := rawSummary.RedactedCopy()
 		for fieldName, val := range map[string]string{
-			"Source":               rc.Source,
-			"Path":                 rc.Path,
-			"Branch":               rc.Branch,
-			"UpdatedAt":            rc.UpdatedAt,
-			"SpecSHA256":           rc.SpecSHA256,
-			"OwnerCheckinReasons0": rc.OwnerCheckinReasons[0],
-			"OwnerCheckinReasons1": rc.OwnerCheckinReasons[1],
-			"RevisionReason":       rc.Revisions[0].Reason,
-			"RevisionSHA":          rc.Revisions[0].SpecSHA256,
-			"Content":              rc.Content,
+			"Source":                rc.Source,
+			"Path":                  rc.Path,
+			"Branch":                rc.Branch,
+			"UpdatedAt":             rc.UpdatedAt,
+			"SpecSHA256":            rc.SpecSHA256,
+			"OwnerCheckinReasons0":  rc.OwnerCheckinReasons[0],
+			"OwnerCheckinReasons1":  rc.OwnerCheckinReasons[1],
+			"RevisionReason":        rc.Revisions[0].Reason,
+			"RevisionSHA":           rc.Revisions[0].SpecSHA256,
+			"RevisionAuthorAgentID": rc.Revisions[0].AuthorAgentID,
+			"Content":               rc.Content,
 		} {
 			if !strings.Contains(val, "REDACTED") {
 				t.Errorf("RedactedCopy.%s missing REDACTED marker: %q", fieldName, val)
@@ -9706,6 +9713,20 @@ func TestSweepPrepArchitectSpecAttachment(t *testing.T) {
 			if strings.Contains(val, "\u202e") || strings.Contains(val, "\x1b[31m") {
 				t.Errorf("RedactedCopy.%s leaked BiDi/ANSI control sequence: %q", fieldName, val)
 			}
+		}
+		if !strings.Contains(rc.Revisions[0].AuthorAgentID, "arch-1 ") {
+			t.Errorf("RedactedCopy.Revisions[0].AuthorAgentID did not preserve prefix: %q", rc.Revisions[0].AuthorAgentID)
+		}
+		marshaledBytes, err := json.Marshal(rawSummary)
+		if err != nil {
+			t.Fatalf("json.Marshal(rawSummary): %v", err)
+		}
+		marshaled := string(marshaledBytes)
+		if !strings.Contains(marshaled, `"author_agent_id":"arch-1 `) {
+			t.Errorf("json.Marshal(rawSummary) did not preserve author_agent_id: %s", marshaled)
+		}
+		if strings.Contains(marshaled, bodyFragA) || strings.Contains(marshaled, bodyFragB) || strings.Contains(marshaled, "\u202e") || strings.Contains(marshaled, "\x1b[31m") {
+			t.Errorf("json.Marshal(rawSummary) leaked secret or BiDi/ANSI control sequence: %s", marshaled)
 		}
 
 		// 2. --arch-spec flag path redacts BiDi-split and ANSI-split secrets before 16 KiB truncation & bundling.
