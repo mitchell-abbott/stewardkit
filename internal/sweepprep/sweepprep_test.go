@@ -6580,13 +6580,13 @@ func TestSweepPrepRequiredReviewPassesAndPendingReceipt(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveReceiptStoreDir: %v", err)
 		}
-		// Block the `stewardkit` parent segment with a regular file so
-		// RecordPendingReceipt deterministically fails across all OSes.
-		stewardkitSegment := filepath.Dir(filepath.Dir(filepath.Dir(storeDir)))
-		if err := os.MkdirAll(filepath.Dir(stewardkitSegment), 0o700); err != nil {
+		// Block the `sweeps` leaf segment with a regular file so
+		// RecordPendingReceipt deterministically fails across all OSes
+		// without corrupting the sibling `specs/` store.
+		if err := os.MkdirAll(filepath.Dir(storeDir), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(stewardkitSegment, []byte("not-a-dir"), 0o600); err != nil {
+		if err := os.WriteFile(storeDir, []byte("not-a-dir"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
@@ -9463,6 +9463,154 @@ func TestSweepPrepArchitectSpecAttachment(t *testing.T) {
 		}
 		if strings.Contains(baseRep.BundleMarkdown, "## Architect Spec Contract") {
 			t.Errorf("expected Architect Spec skipped on --baseline")
+		}
+	})
+
+	t.Run("corrupt_and_symlink_branch_spec_store_fails_closed", func(t *testing.T) {
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		runGitTest(t, repo, "checkout", "-b", "feat/corrupt-spec-store")
+		writeFile(t, filepath.Join(repo, "pkg", "x.go"), "package pkg\nfunc X() int { return 1 }\n")
+		runGitTest(t, repo, "add", "pkg/x.go")
+		runGitTest(t, repo, "commit", "-m", "add x")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		saveRes, err := sweepreceipt.SaveBranchSpec(ctx, repo, cfg, "feat/corrupt-spec-store", makeValidArchitectSpecMarkdown(""), sweepreceipt.SaveSpecOptions{
+			ResolveOpts: config.ResolveOptions{HomeDir: home},
+		})
+		if err != nil {
+			t.Fatalf("SaveBranchSpec: %v", err)
+		}
+
+		// 1. Corrupt metadata JSON must fail closed in both diff and --pre-commit sweeps.
+		if err := os.WriteFile(saveRes.MetaPath, []byte("{corrupt-json"), 0o600); err != nil {
+			t.Fatalf("corrupt MetaPath: %v", err)
+		}
+		if _, err := PrepareSweep(ctx, repo, SweepOptions{
+			SkipChecks:    true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "corrupt") {
+			t.Errorf("PrepareSweep with corrupt spec JSON: expected fail-closed error, got %v", err)
+		}
+
+		writeFile(t, filepath.Join(repo, "pkg", "x.go"), "package pkg\nfunc X() int { return 2 }\n")
+		if _, err := PrepareSweep(ctx, repo, SweepOptions{
+			PreCommit:     true,
+			SkipChecks:    true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "corrupt") {
+			t.Errorf("PrepareSweep(--pre-commit) with corrupt spec JSON: expected fail-closed error, got %v", err)
+		}
+
+		// 2. Restore valid metadata JSON and replace SpecPath with a symlink -> must fail closed in both diff and --pre-commit.
+		if err := os.Remove(saveRes.MetaPath); err != nil {
+			t.Fatalf("remove corrupt MetaPath: %v", err)
+		}
+		if _, err := sweepreceipt.SaveBranchSpec(ctx, repo, cfg, "feat/corrupt-spec-store", makeValidArchitectSpecMarkdown(""), sweepreceipt.SaveSpecOptions{
+			ResolveOpts: config.ResolveOptions{HomeDir: home},
+		}); err != nil {
+			t.Fatalf("SaveBranchSpec(restore): %v", err)
+		}
+		outsideTarget := filepath.Join(t.TempDir(), "outside.md")
+		writeFile(t, outsideTarget, makeValidArchitectSpecMarkdown(""))
+		if err := os.Remove(saveRes.SpecPath); err != nil {
+			t.Fatalf("remove SpecPath: %v", err)
+		}
+		if err := os.Symlink(outsideTarget, saveRes.SpecPath); err == nil {
+			if _, err := PrepareSweep(ctx, repo, SweepOptions{
+				SkipChecks:    true,
+				IncludeSkills: Bool(false),
+				HomeDir:       home,
+				DiskUsageFn:   ampleDisk,
+			}); err == nil {
+				t.Errorf("PrepareSweep with symlinked branch spec .md: expected fail-closed error, got nil")
+			}
+			if _, err := PrepareSweep(ctx, repo, SweepOptions{
+				PreCommit:     true,
+				SkipChecks:    true,
+				IncludeSkills: Bool(false),
+				HomeDir:       home,
+				DiskUsageFn:   ampleDisk,
+			}); err == nil {
+				t.Errorf("PrepareSweep(--pre-commit) with symlinked branch spec .md: expected fail-closed error, got nil")
+			}
+		}
+	})
+
+	t.Run("freeze_not_leaked_on_arch_spec_error", func(t *testing.T) {
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		runGitTest(t, repo, "checkout", "-b", "feat/freeze-no-leak")
+		writeFile(t, filepath.Join(repo, "pkg", "z.go"), "package pkg\nfunc Z() int { return 1 }\n")
+		runGitTest(t, repo, "add", "pkg/z.go")
+		runGitTest(t, repo, "commit", "-m", "add z")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+
+		// Case A: Freeze: true + symlinked --arch-spec -> fails closed AND leaves no active_freeze.json.
+		tmpDir := t.TempDir()
+		realTarget := filepath.Join(tmpDir, "real.md")
+		writeFile(t, realTarget, makeValidArchitectSpecMarkdown(""))
+		linkPath := filepath.Join(tmpDir, "link.md")
+		if err := os.Symlink(realTarget, linkPath); err == nil {
+			if _, err := PrepareSweep(ctx, repo, SweepOptions{
+				Freeze:        true,
+				ArchSpecPath:  linkPath,
+				SkipChecks:    true,
+				IncludeSkills: Bool(false),
+				HomeDir:       home,
+				DiskUsageFn:   ampleDisk,
+			}); err == nil {
+				t.Fatalf("expected error for Freeze:true + symlink --arch-spec")
+			}
+			freezeState, ferr := sweepreceipt.ReadFreezeState(ctx, repo, sweepreceipt.FreezeOptions{
+				HomeDir: home,
+				Config:  cfg,
+			})
+			if ferr != nil {
+				t.Fatalf("ReadFreezeState: %v", ferr)
+			}
+			if freezeState.Active {
+				t.Errorf("expected no active freeze lockfile after --arch-spec error, got active=%v path=%s", freezeState.Active, freezeState.FreezePath)
+			}
+		}
+
+		// Case B: Freeze: true + corrupt external branch spec JSON -> fails closed AND leaves no active_freeze.json.
+		saveRes, err := sweepreceipt.SaveBranchSpec(ctx, repo, cfg, "feat/freeze-no-leak", makeValidArchitectSpecMarkdown(""), sweepreceipt.SaveSpecOptions{
+			ResolveOpts: config.ResolveOptions{HomeDir: home},
+		})
+		if err != nil {
+			t.Fatalf("SaveBranchSpec: %v", err)
+		}
+		if err := os.WriteFile(saveRes.MetaPath, []byte("{corrupt"), 0o600); err != nil {
+			t.Fatalf("corrupt MetaPath: %v", err)
+		}
+		if _, err := PrepareSweep(ctx, repo, SweepOptions{
+			Freeze:        true,
+			SkipChecks:    true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		}); err == nil {
+			t.Fatalf("expected error for Freeze:true + corrupt external branch spec")
+		}
+		freezeState, ferr := sweepreceipt.ReadFreezeState(ctx, repo, sweepreceipt.FreezeOptions{
+			HomeDir: home,
+			Config:  cfg,
+		})
+		if ferr != nil {
+			t.Fatalf("ReadFreezeState: %v", ferr)
+		}
+		if freezeState.Active {
+			t.Errorf("expected no active freeze lockfile after corrupt branch spec error, got active=%v path=%s", freezeState.Active, freezeState.FreezePath)
 		}
 	})
 }

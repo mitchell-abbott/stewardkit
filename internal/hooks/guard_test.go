@@ -11776,4 +11776,184 @@ flagship = ["opus-medium", "opus-high"]
 			}
 		}
 	})
+
+	t.Run("pure_fs_zero_git_subprocess_and_sec_regressions", func(t *testing.T) {
+		noPathEnv := map[string]string{
+			"PATH":            "",
+			"HOME":            home,
+			"XDG_CONFIG_HOME": env["XDG_CONFIG_HOME"],
+			"XDG_STATE_HOME":  env["XDG_STATE_HOME"],
+		}
+		noPathOpts := GuardOptions{
+			Event:   GuardEventPreToolUse,
+			Format:  HookFormatClaude,
+			HomeDir: home,
+			Env:     noPathEnv,
+		}
+		backendSpawn := func(cwd string) []byte {
+			return mustJSON(GuardInput{
+				Cwd:      cwd,
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"model":  "sonnet-medium",
+					"prompt": "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored].",
+				},
+			})
+		}
+
+		// 1. Project Mode with PATH="" (zero git subprocesses): missing spec emits advisory.
+		projRepo, projHome, projEnv := initTestGitRepo(t, strictTOML)
+		writeTestFile(t, filepath.Join(projRepo, ".stewardkit", "specialists", "backend", "SKILL.md"),
+			makeValidGuardSpecialistSkill("backend", "stewardkit-tailored-backend", "standard", "medium"), 0o644)
+		runTestGit(t, projRepo, "checkout", "-b", "feat/pure-fs-proj")
+		projNoPathOpts := GuardOptions{
+			Event:   GuardEventPreToolUse,
+			Format:  HookFormatClaude,
+			HomeDir: projHome,
+			Env: map[string]string{
+				"PATH":            "",
+				"HOME":            projHome,
+				"XDG_CONFIG_HOME": projEnv["XDG_CONFIG_HOME"],
+				"XDG_STATE_HOME":  projEnv["XDG_STATE_HOME"],
+			},
+		}
+		decProj, err := EvaluateGuard(ctx, projRepo, backendSpawn(projRepo), projNoPathOpts)
+		if err != nil || decProj.Decision != GuardDecisionAllow {
+			t.Fatalf("Project Mode PATH='' spawn = (%+v, %v), want allow", decProj, err)
+		}
+		if !strings.Contains(decProj.AdditionalContext, "Architect Spec advisory:") ||
+			!strings.Contains(decProj.AdditionalContext, "feat/pure-fs-proj") {
+			t.Errorf("Project Mode PATH='' expected advisory for feat/pure-fs-proj, got: %q", decProj.AdditionalContext)
+		}
+
+		// 2. Global Mode subdir with PATH="": resolves gitRoot pure-FS and matches saved spec at gitRoot.
+		globalRepo, globalHome, globalEnv := initTestGitRepo(t, "")
+		runTestGit(t, globalRepo, "checkout", "-b", "feat/pure-fs-global")
+		subDir := filepath.Join(globalRepo, "pkg", "sub")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(subDir): %v", err)
+		}
+		globalSkillPath := filepath.Join(globalHome, ".claude", "skills", "backend", "SKILL.md")
+		writeTestFile(t, globalSkillPath, makeValidGuardSpecialistSkill("backend", "backend", "standard", "medium"), 0o644)
+		globalSpawn := mustJSON(GuardInput{
+			Cwd:      subDir,
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"prompt": "Read " + globalSkillPath + " and cite Loaded skill: backend (" + globalSkillPath + ").",
+			},
+		})
+		globalNoPathOpts := GuardOptions{
+			Event:   GuardEventPreToolUse,
+			Format:  HookFormatClaude,
+			HomeDir: globalHome,
+			Env: map[string]string{
+				"PATH":            "",
+				"HOME":            globalHome,
+				"XDG_CONFIG_HOME": globalEnv["XDG_CONFIG_HOME"],
+				"XDG_STATE_HOME":  globalEnv["XDG_STATE_HOME"],
+			},
+		}
+		decGlobal, err := EvaluateGuard(ctx, subDir, globalSpawn, globalNoPathOpts)
+		if err != nil || decGlobal.Decision != GuardDecisionAllow {
+			t.Fatalf("Global Mode subdir PATH='' spawn = (%+v, %v), want allow", decGlobal, err)
+		}
+		if !strings.Contains(decGlobal.AdditionalContext, "Architect Spec advisory:") ||
+			!strings.Contains(decGlobal.AdditionalContext, "feat/pure-fs-global") {
+			t.Errorf("Global Mode subdir PATH='' expected advisory for feat/pure-fs-global, got: %q", decGlobal.AdditionalContext)
+		}
+		globalCfg, err := config.Load(ctx, globalRepo, config.LoadOptions{HomeDir: globalHome, Env: globalEnv})
+		if err != nil {
+			t.Fatalf("config.Load(globalRepo): %v", err)
+		}
+		if _, err := sweepreceipt.SaveBranchSpec(ctx, globalRepo, globalCfg, "feat/pure-fs-global", sampleValidCompactArchitectSpec, sweepreceipt.SaveSpecOptions{
+			ResolveOpts: config.ResolveOptions{HomeDir: globalHome, Env: globalEnv},
+		}); err != nil {
+			t.Fatalf("SaveBranchSpec(globalRepo): %v", err)
+		}
+		decGlobalAfter, err := EvaluateGuard(ctx, subDir, globalSpawn, globalNoPathOpts)
+		if err != nil || decGlobalAfter.Decision != GuardDecisionAllow || strings.Contains(decGlobalAfter.AdditionalContext, "Architect Spec advisory:") {
+			t.Errorf("Global Mode subdir PATH='' after SaveBranchSpec = (%+v, %v), want silent allow", decGlobalAfter, err)
+		}
+
+		// 3. Unborn HEAD with PATH="": pure-FS reads symbolic ref from .git/HEAD.
+		unbornRepo := t.TempDir()
+		writeTestFile(t, filepath.Join(unbornRepo, ".git", "HEAD"), "ref: refs/heads/feat/unborn-branch\n", 0o644)
+		writeTestFile(t, filepath.Join(unbornRepo, ".stewardkit.toml"), strictTOML, 0o644)
+		writeTestFile(t, filepath.Join(unbornRepo, ".stewardkit", "specialists", "backend", "SKILL.md"),
+			makeValidGuardSpecialistSkill("backend", "stewardkit-tailored-backend", "standard", "medium"), 0o644)
+		decUnborn, err := EvaluateGuard(ctx, unbornRepo, backendSpawn(unbornRepo), noPathOpts)
+		if err != nil || decUnborn.Decision != GuardDecisionAllow {
+			t.Fatalf("Unborn HEAD PATH='' spawn = (%+v, %v), want allow", decUnborn, err)
+		}
+		if !strings.Contains(decUnborn.AdditionalContext, "feat/unborn-branch") {
+			t.Errorf("Unborn HEAD PATH='' expected advisory for feat/unborn-branch, got: %q", decUnborn.AdditionalContext)
+		}
+
+		// 4. Linked worktree `.git` pointer file with PATH="".
+		wtRepo := t.TempDir()
+		wtGitDir := filepath.Join(t.TempDir(), "worktrees", "wt-1")
+		writeTestFile(t, filepath.Join(wtGitDir, "HEAD"), "ref: refs/heads/feat/worktree-branch\n", 0o644)
+		writeTestFile(t, filepath.Join(wtRepo, ".git"), "gitdir: "+wtGitDir+"\n", 0o644)
+		writeTestFile(t, filepath.Join(wtRepo, ".stewardkit.toml"), strictTOML, 0o644)
+		writeTestFile(t, filepath.Join(wtRepo, ".stewardkit", "specialists", "backend", "SKILL.md"),
+			makeValidGuardSpecialistSkill("backend", "stewardkit-tailored-backend", "standard", "medium"), 0o644)
+		decWT, err := EvaluateGuard(ctx, wtRepo, backendSpawn(wtRepo), noPathOpts)
+		if err != nil || decWT.Decision != GuardDecisionAllow {
+			t.Fatalf("Linked worktree PATH='' spawn = (%+v, %v), want allow", decWT, err)
+		}
+		if !strings.Contains(decWT.AdditionalContext, "feat/worktree-branch") {
+			t.Errorf("Linked worktree PATH='' expected advisory for feat/worktree-branch, got: %q", decWT.AdditionalContext)
+		}
+
+		// 5. Detached HEAD with PATH="": returns silent allow without advisory.
+		detRepo := t.TempDir()
+		writeTestFile(t, filepath.Join(detRepo, ".git", "HEAD"), "0123456789abcdef0123456789abcdef01234567\n", 0o644)
+		writeTestFile(t, filepath.Join(detRepo, ".stewardkit.toml"), strictTOML, 0o644)
+		writeTestFile(t, filepath.Join(detRepo, ".stewardkit", "specialists", "backend", "SKILL.md"),
+			makeValidGuardSpecialistSkill("backend", "stewardkit-tailored-backend", "standard", "medium"), 0o644)
+		decDet, err := EvaluateGuard(ctx, detRepo, backendSpawn(detRepo), noPathOpts)
+		if err != nil || decDet.Decision != GuardDecisionAllow || strings.Contains(decDet.AdditionalContext, "Architect Spec advisory:") {
+			t.Errorf("Detached HEAD PATH='' = (%+v, %v), want silent allow", decDet, err)
+		}
+
+		// 6. T-5(3) SEC-4: BiDi-split synthetic dynamic token in branch name must be redacted after BiDi stripping.
+		reassembledSecret := "ghp_" + "1234567890abcdef" + "1234567890abcdef" + "1234"
+		bidiBranch := "feat/" + "ghp_" + "\u202e" + "1234567890abcdef" + "1234567890abcdef" + "1234"
+		bidiRepo := t.TempDir()
+		writeTestFile(t, filepath.Join(bidiRepo, ".git", "HEAD"), "ref: refs/heads/"+bidiBranch+"\n", 0o644)
+		writeTestFile(t, filepath.Join(bidiRepo, ".stewardkit.toml"), strictTOML, 0o644)
+		writeTestFile(t, filepath.Join(bidiRepo, ".stewardkit", "specialists", "backend", "SKILL.md"),
+			makeValidGuardSpecialistSkill("backend", "stewardkit-tailored-backend", "standard", "medium"), 0o644)
+		decBidi, err := EvaluateGuard(ctx, bidiRepo, backendSpawn(bidiRepo), noPathOpts)
+		if err != nil || decBidi.Decision != GuardDecisionAllow {
+			t.Fatalf("BiDi branch spawn = (%+v, %v), want allow", decBidi, err)
+		}
+		if !strings.Contains(decBidi.AdditionalContext, "Architect Spec advisory:") {
+			t.Errorf("BiDi branch expected advisory, got: %q", decBidi.AdditionalContext)
+		}
+		if strings.Contains(decBidi.AdditionalContext, "\u202e") || strings.Contains(decBidi.AdditionalContext, reassembledSecret) {
+			t.Errorf("BiDi-split secret leaked in AdditionalContext: %q", decBidi.AdditionalContext)
+		}
+
+		// 7. T-3(d) SEC-3: Corrupt/symlinked spec store emits non-blocking advisory warning.
+		symSpecDir, err := sweepreceipt.ResolveSpecStoreDir(projRepo, config.ResolveOptions{HomeDir: projHome, Env: projEnv})
+		if err != nil {
+			t.Fatalf("ResolveSpecStoreDir: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(symSpecDir), 0o700); err != nil {
+			t.Fatalf("MkdirAll(parent): %v", err)
+		}
+		symTarget := t.TempDir()
+		if err := os.Symlink(symTarget, symSpecDir); err != nil {
+			t.Fatalf("os.Symlink(specs): %v", err)
+		}
+		decSym, err := EvaluateGuard(ctx, projRepo, backendSpawn(projRepo), projNoPathOpts)
+		if err != nil || decSym.Decision != GuardDecisionAllow {
+			t.Fatalf("Symlinked spec store spawn = (%+v, %v), want non-blocking allow", decSym, err)
+		}
+		if !strings.Contains(decSym.AdditionalContext, "Architect Spec warning:") ||
+			!strings.Contains(decSym.AdditionalContext, "unable to inspect external Architect Spec store") {
+			t.Errorf("Symlinked spec store expected non-blocking warning advisory, got: %q", decSym.AdditionalContext)
+		}
+	})
 }

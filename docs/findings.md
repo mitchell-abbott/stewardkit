@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Completed (Dec 24, 2026, 9:58 PM CST) | Closed all 14 v2 spec audit gaps (F1-F14, Option 1 for F12), Round 1 sweep findings (CR-1..CR-3, SEC-1, SEC-2, SIMP-1), and Round 2 PERF-1; final 7-pass frozen sweep clean (0/0/0/0) at 11a0198. |
+| `feat/architect-first-spec-handoff` | Dec 25, 2026 | In Progress (Round 2 fixes verified) | Pre-Commit Fix-Verification Triage & Round 2 Fresh Re-Review |
 
 ## Active Branch Steps & Kept Findings
 
@@ -35,6 +35,23 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `W2A-R1-D1` | Dropped | — | Dropped | Security SEC-2A-2 — Dropped: Duplicate of W2A-R1-2 (PERF-R1-1). (Dec 21, 2026, 11:57 PM CST) |
 | `W2A-R1-D2` | Dropped | — | Dropped | Code Review coverage.md note — Dropped: Out-of-bar — expected consequence of owner-approved Wave 2A D-A1/D-A3 purge unifying Python onto statement-level DocReaderModeLexer. (Dec 21, 2026, 11:57 PM CST) |
 | `R3-REF-D1` | Dropped | — | Dropped | Intentional PassStamp field parity across StampPass, VerifyReceipt, and VerifyPreCommitFixVerify prevents caller drift (Dec 24, 2026, 7:32 PM CST) |
+| `T-1` | Keep | Bug | Fixed | Round 1 kept finding T-1 fixed |
+| `T-2` | Keep | Bug | Fixed | Round 1 kept finding T-2 fixed |
+| `T-3` | Keep | Safety | Fixed | Round 1 kept finding T-3 fixed (consolidated CR-2 / SEC-3) |
+| `T-4` | Keep | Bug | Fixed | Round 1 kept finding T-4 fixed |
+| `T-5` | Keep | Bug | Fixed | Round 1 kept finding T-5 fixed |
+| `T-6` | Keep | Bug | Fixed | Round 1 kept finding T-6 fixed |
+| `T-7` | Keep | Safety | Fixed | Round 1 kept finding T-7 fixed (consolidated CR-4 / SEC-6) |
+| `T-8` | Keep | Bug | Fixed | Round 1 kept finding T-8 fixed |
+| `T-9` | Keep | Bug | Fixed | Round 1 kept finding T-9 fixed |
+| `T-10` | Keep | Docs | Fixed | Updated non-protected docs/configuration.md, docs/how-it-works.md, README.md, CHANGELOG.md, and skills/steward-init/SKILL.md for Architect-First Spec Handoff (consolidated RM-1 subset) |
+| `T-11` | Keep | Docs | Fixed | Updated protected docs/intent.md (1.12 locked list, 1.17 sync-metadata floor auto-bump, 1.32 version-agnostic wording; consolidated RM-1 subset) |
+| `T-12` | Keep | Docs | Fixed | Round 1 kept finding T-12 fixed (.stewardkit/specialists/*) |
+| `D-1` | Dropped | — | Dropped | SEC-2(c) — Dropped: Verified false positive: gitutil.CompileBlockedStagedGlobs already folds pattern and path segments via strings.ToLower on all platforms. (Dec 25, 2026, 1:16 AM CST) |
+| `D-2` | Dropped | — | Dropped | REF-4 — Dropped: Fails Rule-of-Three (<3 sites): sync_metadata.go has only 2 distinct validator/floor branches. (Dec 25, 2026, 1:16 AM CST) |
+| `D-3` | Dropped | — | Dropped | CR-2 — Dropped: Duplicate of SEC-3, consolidated into T-3. (Dec 25, 2026, 1:16 AM CST) |
+| `D-4` | Dropped | — | Dropped | CR-4 — Dropped: Duplicate of SEC-6, consolidated into T-7. (Dec 25, 2026, 1:16 AM CST) |
+| `D-5` | Dropped | — | Dropped | RM-1 — Dropped: Duplicate/subset of CR-6, consolidated into T-10 and T-11. (Dec 25, 2026, 1:16 AM CST) |
 
 ## Completed Branches
 

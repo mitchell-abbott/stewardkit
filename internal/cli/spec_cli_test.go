@@ -2,6 +2,8 @@ package cli_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -395,10 +397,15 @@ func TestSpecRelatedCLIFlagsWiring(t *testing.T) {
 		if err := os.MkdirAll(repo, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		// Mutex with --detect -> exit 2
+		// Conflicts with --detect flow uniformly through findDetectConflicts -> exit 1
 		code, out, _ := runCLI(t, nil, "init", repo, "--detect", "--no-architect-handoff", "--json")
-		if code != 2 || !strings.Contains(out, "--no-architect-handoff") {
+		if code != 1 || !strings.Contains(out, "--no-architect-handoff") {
 			t.Errorf("init --detect --no-architect-handoff: code=%d out=%s", code, out)
+		}
+		// Multi-flag conflict reports both conflicting flags together -> exit 1
+		code, out, _ = runCLI(t, nil, "init", repo, "--detect", "--no-architect-handoff", "--no-hooks", "--json")
+		if code != 1 || !strings.Contains(out, "--no-architect-handoff") || !strings.Contains(out, "--no-hooks") {
+			t.Errorf("init --detect --no-architect-handoff --no-hooks: code=%d out=%s", code, out)
 		}
 		// Actual init sets architect_handoff = "off"
 		code, out, errOut := runCLI(t, nil, "init", repo, "--profile", "strict", "--harnesses", "claude", "--no-hooks", "--no-architect-handoff")
@@ -477,6 +484,142 @@ func TestSpecRelatedCLIFlagsWiring(t *testing.T) {
 		}
 		if strings.Contains(out, `"architect_spec"`) {
 			t.Errorf("expected --no-arch-spec to omit architect_spec, got:\n%s", out)
+		}
+	})
+}
+
+func TestSpecCLIRound2Regressions(t *testing.T) {
+	t.Parallel()
+	tmp := makeTempDirResolved(t)
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	specPath := filepath.Join(tmp, "valid_r2.md")
+	if err := os.WriteFile(specPath, []byte(testValidArchitectSpec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("T5_2_spec_show_two_pass_redacts_ansi_bidi_split_secret", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(tmp, "t5_repo")
+		setupSpecGitRepo(t, repo, "feat/t5-redact", true)
+
+		code, out, errOut := runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--model-tier", "flagship", "--effort", "high", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("spec save failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		var saved struct {
+			SpecPath string `json:"spec_path"`
+			MetaPath string `json:"meta_path"`
+		}
+		if err := json.Unmarshal([]byte(out), &saved); err != nil {
+			t.Fatalf("unmarshal save output: %v", err)
+		}
+
+		// Dynamically construct a high-entropy ANSI/BiDi-split synthetic token (never a literal token in source).
+		tokPrefix := "gh" + "p_"
+		tokBody := "9xK2mP7qR4vT" + "8wZ1cB5nL3fH" + "6jD0sY2eU9aW"
+		fullToken := tokPrefix + tokBody
+		splitToken := tokPrefix[:2] + "\x1b[31m" + tokPrefix[2:] + "\u202e" + tokBody
+
+		injected := testValidArchitectSpec + "\nNote: " + splitToken + "\n"
+		if err := os.WriteFile(saved.SpecPath, []byte(injected), 0o600); err != nil {
+			t.Fatalf("write injected spec: %v", err)
+		}
+		// Keep metadata spec_sha256 consistent with the injected body so LoadBranchSpec integrity passes.
+		rawMeta, err := os.ReadFile(saved.MetaPath)
+		if err != nil {
+			t.Fatalf("read meta sidecar: %v", err)
+		}
+		var metaObj map[string]any
+		if err := json.Unmarshal(rawMeta, &metaObj); err != nil {
+			t.Fatalf("unmarshal meta sidecar: %v", err)
+		}
+		sum := sha256.Sum256([]byte(injected))
+		metaObj["spec_sha256"] = hex.EncodeToString(sum[:])
+		updatedMeta, err := json.MarshalIndent(metaObj, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal updated meta: %v", err)
+		}
+		if err := os.WriteFile(saved.MetaPath, updatedMeta, 0o600); err != nil {
+			t.Fatalf("write updated meta: %v", err)
+		}
+
+		code, showOut, showErr := runCLI(t, nil, "spec", "show", repo, "--home", home)
+		if code != 0 {
+			t.Fatalf("spec show failed (%d): out=%s err=%s", code, showOut, showErr)
+		}
+		if strings.Contains(showOut, fullToken) {
+			t.Errorf("spec show leaked reassembled secret after ANSI/BiDi stripping:\n%s", showOut)
+		}
+		if !strings.Contains(showOut, "REDACTED") {
+			t.Errorf("expected redacted marker in spec show output:\n%s", showOut)
+		}
+	})
+
+	t.Run("T6_spec_validate_propagates_persisted_tier_and_effort", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(tmp, "t6_repo")
+		setupSpecGitRepo(t, repo, "feat/t6-tier", true)
+
+		// Save with valid architect floor tier/effort -> spec validate emits 0 warnings.
+		code, out, errOut := runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--model-tier", "flagship", "--effort", "high", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("spec save failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		var saved struct {
+			MetaPath string `json:"meta_path"`
+		}
+		if err := json.Unmarshal([]byte(out), &saved); err != nil {
+			t.Fatalf("unmarshal save output: %v", err)
+		}
+
+		code, valOut, valErr := runCLI(t, nil, "spec", "validate", repo, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("spec validate valid saved spec failed (%d): out=%s err=%s", code, valOut, valErr)
+		}
+		var valRes struct {
+			OK       bool     `json:"ok"`
+			Errors   []string `json:"errors"`
+			Warnings []string `json:"warnings"`
+		}
+		if err := json.Unmarshal([]byte(valOut), &valRes); err != nil {
+			t.Fatalf("unmarshal validate output: %v", err)
+		}
+		if !valRes.OK || len(valRes.Errors) != 0 || len(valRes.Warnings) != 0 {
+			t.Errorf("expected ok=true, 0 errors, 0 warnings for valid saved tier/effort, got %+v", valRes)
+		}
+
+		// Tamper sidecar JSON to below-floor tier/effort -> spec validate fails closed (exit 1).
+		rawMeta, err := os.ReadFile(saved.MetaPath)
+		if err != nil {
+			t.Fatalf("read meta sidecar: %v", err)
+		}
+		var metaObj map[string]any
+		if err := json.Unmarshal(rawMeta, &metaObj); err != nil {
+			t.Fatalf("unmarshal meta sidecar: %v", err)
+		}
+		metaObj["author_model_tier"] = "standard"
+		metaObj["author_effort"] = "low"
+		tamperedBytes, err := json.MarshalIndent(metaObj, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal tampered meta: %v", err)
+		}
+		if err := os.WriteFile(saved.MetaPath, tamperedBytes, 0o600); err != nil {
+			t.Fatalf("write tampered meta: %v", err)
+		}
+
+		code, valOut, _ = runCLI(t, nil, "spec", "validate", repo, "--home", home, "--json")
+		if code != 1 {
+			t.Fatalf("expected exit 1 on tampered below-floor sidecar, got %d (out=%s)", code, valOut)
+		}
+		if err := json.Unmarshal([]byte(valOut), &valRes); err != nil {
+			t.Fatalf("unmarshal tampered validate output: %v", err)
+		}
+		if valRes.OK || len(valRes.Errors) == 0 {
+			t.Errorf("expected ok=false with floor errors on tampered sidecar, got %+v", valRes)
 		}
 	})
 }

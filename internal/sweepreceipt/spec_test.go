@@ -796,3 +796,288 @@ func TestSpecStoreSaveLoadHasClearAndConcurrency(t *testing.T) {
 		}
 	})
 }
+
+func TestArchitectSpecRound2Regressions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("T2_global_mode_subdir_normalizes_to_git_root_project_mode_does_not", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, _ := makeSpecTestRepo(t)
+		if err := os.Mkdir(filepath.Join(repoRoot, ".git"), 0o755); err != nil {
+			t.Fatalf("mkdir .git: %v", err)
+		}
+		subDir := filepath.Join(repoRoot, "cmd", "app")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatalf("mkdir subDir: %v", err)
+		}
+		md := validArchitectSpecMarkdown("- Edit `internal/mdutil/mdutil.go`\n- New internal/ packages: None\n", "")
+		minTier, minEffort := skills.DomainMinFloor("architect")
+
+		// Global Mode: normalizes subDir -> repoRoot, sees existing internal/mdutil.
+		globalCfg, err := config.DefaultConfigForProfile("standard")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		globalCfg.Mode = config.ModeGlobal
+		resGlobal, err := ValidateArchitectSpec(subDir, globalCfg, md, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+		if err != nil || !resGlobal.OK {
+			t.Fatalf("Global Mode ValidateArchitectSpec failed: res=%+v err=%v", resGlobal, err)
+		}
+		if resGlobal.OwnerCheckinRequired {
+			t.Errorf("Global Mode falsely flagged existing internal/mdutil as new: %v", resGlobal.OwnerCheckinReasons)
+		}
+
+		// Project Mode: NEVER walks above subDir, so internal/mdutil is not under subDir.
+		projCfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		projCfg.Mode = config.ModeProject
+		resProj, err := ValidateArchitectSpec(subDir, projCfg, md, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+		if err != nil || !resProj.OK {
+			t.Fatalf("Project Mode ValidateArchitectSpec failed: res=%+v err=%v", resProj, err)
+		}
+		if !resProj.OwnerCheckinRequired {
+			t.Errorf("Project Mode should not walk above subDir to repoRoot")
+		}
+	})
+
+	t.Run("T3b_load_branch_spec_fails_closed_on_sha_or_branch_mismatch", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, resolveOpts := makeSpecTestRepo(t)
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.Mode = config.ModeProject
+		branch := "feat/integrity-check"
+		minTier, minEffort := skills.DomainMinFloor("architect")
+
+		saved, err := SaveBranchSpec(context.Background(), repoRoot, cfg, branch, validArchitectSpecMarkdown("", ""), SaveSpecOptions{
+			ModelTier:   minTier,
+			Effort:      minEffort,
+			ResolveOpts: resolveOpts,
+		})
+		if err != nil {
+			t.Fatalf("SaveBranchSpec: %v", err)
+		}
+
+		// 1. Tamper markdown content -> SHA mismatch must fail closed.
+		if err := os.WriteFile(saved.SpecPath, []byte(validArchitectSpecMarkdown("- Tampered\n", "")), 0o600); err != nil {
+			t.Fatalf("tamper md: %v", err)
+		}
+		if _, err := LoadBranchSpec(repoRoot, cfg.Mode, branch, resolveOpts); err == nil || !strings.Contains(err.Error(), "integrity mismatch") {
+			t.Fatalf("expected integrity mismatch error, got %v", err)
+		}
+
+		// Re-save clean, then tamper metadata branch field -> branch mismatch must fail closed.
+		saved, err = SaveBranchSpec(context.Background(), repoRoot, cfg, branch, validArchitectSpecMarkdown("", ""), SaveSpecOptions{
+			ModelTier:   minTier,
+			Effort:      minEffort,
+			ResolveOpts: resolveOpts,
+		})
+		if err != nil {
+			t.Fatalf("re-save: %v", err)
+		}
+		rawMeta, err := os.ReadFile(saved.MetaPath)
+		if err != nil {
+			t.Fatalf("read meta: %v", err)
+		}
+		tamperedMeta := strings.Replace(string(rawMeta), `"branch":"`+branch+`"`, `"branch":"feat/other-branch"`, 1)
+		if err := os.WriteFile(saved.MetaPath, []byte(tamperedMeta), 0o600); err != nil {
+			t.Fatalf("write tampered meta: %v", err)
+		}
+		if _, err := LoadBranchSpec(repoRoot, cfg.Mode, branch, resolveOpts); err == nil || !strings.Contains(err.Error(), "branch mismatch") {
+			t.Fatalf("expected branch mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("T4_protected_dir_prefix_case_insensitive_bare_dirs_and_fail_closed_root", func(t *testing.T) {
+		t.Parallel()
+		// Direct unit test for canonical literal + dir-prefix matcher (both case-sensitive and case-insensitive).
+		ciMatcher := newSpecProtectedPathMatcher([]string{"docs/decisions", "docs/intent.md"}, true)
+		if !ciMatcher.matches("DOCS/DECISIONS/adr-01.md") || !ciMatcher.matches("docs/decisions") || !ciMatcher.matches("Docs/Intent.MD") {
+			t.Errorf("case-insensitive protected matcher missed expected matches")
+		}
+		if ciMatcher.matches("docs/decisions-extra/adr.md") {
+			t.Errorf("protected matcher falsely matched sibling prefix docs/decisions-extra")
+		}
+		csMatcher := newSpecProtectedPathMatcher([]string{"docs/decisions"}, false)
+		if !csMatcher.matches("docs/decisions/adr-01.md") || csMatcher.matches("DOCS/decisions/adr-01.md") {
+			t.Errorf("case-sensitive protected matcher behaved unexpectedly")
+		}
+
+		repoRoot, _, _ := makeSpecTestRepo(t)
+		// Create a non-directory file and a symlink inside internal/ to test fail-closed detection.
+		if err := os.WriteFile(filepath.Join(repoRoot, "internal", "filepkg"), []byte("not a dir"), 0o600); err != nil {
+			t.Fatalf("write filepkg: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(repoRoot, "internal", "mdutil"), filepath.Join(repoRoot, "internal", "linkpkg")); err != nil && runtime.GOOS != "windows" {
+			t.Fatalf("symlink linkpkg: %v", err)
+		}
+
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.Bar.ProtectedFiles = []string{"docs/decisions", "secretdir"}
+		cfg.Bar.BlockedNewGlobs = []string{"internal/*lex*/**"}
+		minTier, minEffort := skills.DomainMinFloor("architect")
+
+		md := validArchitectSpecMarkdown(
+			strings.Join([]string{
+				"- `docs/decisions/adr-001.md`",
+				"- `secretdir/`",
+				"- `internal/newpkg/`",
+				"- `internal/mylexer/`",
+				"- `internal/filepkg/x.go`",
+				"- `internal/linkpkg/x.go`",
+				"- New internal/ packages: None",
+			}, "\n"),
+			"",
+		)
+		res, err := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+		if err != nil || !res.OK {
+			t.Fatalf("ValidateArchitectSpec failed: res=%+v err=%v", res, err)
+		}
+		joined := strings.Join(res.OwnerCheckinReasons, "\n")
+		for _, want := range []string{
+			`proposed path "docs/decisions/adr-001.md" matches bar.protected_files`,
+			`proposed path "secretdir" matches bar.protected_files`,
+			`proposed path "internal/mylexer" matches bar.blocked_new_globs`,
+			`proposed new internal/ package "internal/newpkg"`,
+			`proposed internal/ package path "internal/filepkg" is a symlink or non-directory`,
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("missing expected reason %q in:\n%s", want, joined)
+			}
+		}
+		if runtime.GOOS != "windows" && !strings.Contains(joined, `proposed internal/ package path "internal/linkpkg" is a symlink or non-directory`) {
+			t.Errorf("missing symlink fail-closed reason in:\n%s", joined)
+		}
+
+		// Nonexistent repoRoot must fail closed with owner_checkin_required when internal/ paths are proposed.
+		missingRoot := filepath.Join(t.TempDir(), "nonexistent-root")
+		resMissing, err := ValidateArchitectSpec(missingRoot, cfg, validArchitectSpecMarkdown("- `internal/mdutil/mdutil.go`\n", ""), ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+		if err != nil || !resMissing.OK {
+			t.Fatalf("ValidateArchitectSpec(missingRoot) failed: res=%+v err=%v", resMissing, err)
+		}
+		if !resMissing.OwnerCheckinRequired {
+			t.Errorf("expected fail-closed owner_checkin_required on unreadable/missing repoRoot")
+		}
+	})
+
+	t.Run("T5_1_split_secret_with_ansi_and_bidi_fails_validation", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, _ := makeSpecTestRepo(t)
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		// Construct synthetic token dynamically with ANSI escape and BiDi override inserted mid-token.
+		prefix := "gh" + "p_"
+		partA := strings.Repeat("Ab12", 4)
+		partB := strings.Repeat("Cd34", 5)
+		ansiSplit := prefix + "\x1b[31m" + partA + "\u202e" + partB
+		md := validArchitectSpecMarkdown("- Note: "+ansiSplit+"\n", "")
+
+		res, err := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.OK {
+			t.Fatalf("expected ANSI/BiDi-split secret to fail validation")
+		}
+		for _, e := range res.Errors {
+			if strings.Contains(e, partA) || strings.Contains(e, partB) {
+				t.Fatalf("error leaked secret fragment: %s", e)
+			}
+		}
+	})
+
+	t.Run("T7_setext_h2_rejected_and_comment_fence_safe_label_extraction", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, _ := makeSpecTestRepo(t)
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		minTier, minEffort := skills.DomainMinFloor("architect")
+
+		// Setext H2 (`---`) must be rejected.
+		setextMD := strings.Join([]string{
+			"Component & File Map",
+			"---",
+			"- `internal/mdutil/mdutil.go`",
+			"## Interface & Invariant Contracts", "ok",
+			"## Statechart & Failure Modes", "ok",
+			"## Sibling-Sink Inventory", "ok",
+			"## Hard-Blocker & Trust-Boundary Check", "- Open Decisions / Unvetted Dependencies: None",
+			"## Work Slices & Test Matrix", "ok",
+		}, "\n")
+		resSetext, err := ValidateArchitectSpec(repoRoot, cfg, setextMD, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+		if err != nil || resSetext.OK {
+			t.Fatalf("expected Setext H2 to be rejected, got ok=%v errs=%v err=%v", resSetext.OK, resSetext.Errors, err)
+		}
+
+		// HTML-commented `None` and fenced `None` before a real open decision must still detect the real open decision.
+		evasionMD := validArchitectSpecMarkdown(
+			strings.Join([]string{
+				"<!-- New internal/ packages: None -->",
+				"```markdown",
+				"- New internal/ packages: None",
+				"```",
+				"- New internal/ packages: None",
+				"- New internal/ packages: `internal/sneaky`",
+			}, "\n"),
+			strings.Join([]string{
+				"<!-- Open Decisions / Unvetted Dependencies: None -->",
+				"```markdown",
+				"- Open Decisions / Unvetted Dependencies: None",
+				"```",
+				"- Open Decisions / Unvetted Dependencies: None",
+				"- Open Decisions / Unvetted Dependencies: Need owner sign-off on dep X",
+			}, "\n"),
+		)
+		resEvasion, err := ValidateArchitectSpec(repoRoot, cfg, evasionMD, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+		if err != nil || !resEvasion.OK {
+			t.Fatalf("ValidateArchitectSpec failed: res=%+v err=%v", resEvasion, err)
+		}
+		if !resEvasion.HasOpenDecisions || !resEvasion.OwnerCheckinRequired {
+			t.Fatalf("expected HasOpenDecisions=true and OwnerCheckinRequired=true, got open=%v req=%v reasons=%v",
+				resEvasion.HasOpenDecisions, resEvasion.OwnerCheckinRequired, resEvasion.OwnerCheckinReasons)
+		}
+		joined := strings.Join(resEvasion.OwnerCheckinReasons, "\n")
+		if !strings.Contains(joined, "internal/sneaky") {
+			t.Errorf("expected second non-None New internal/ packages declaration to trigger, got:\n%s", joined)
+		}
+	})
+
+	t.Run("T8_clear_all_fails_closed_above_max_dir_entries", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, resolveOpts := makeSpecTestRepo(t)
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.Mode = config.ModeProject
+
+		storeDir, err := ResolveSpecStoreDir(repoRoot, resolveOpts)
+		if err != nil {
+			t.Fatalf("ResolveSpecStoreDir: %v", err)
+		}
+		if err := os.MkdirAll(storeDir, 0o700); err != nil {
+			t.Fatalf("mkdir storeDir: %v", err)
+		}
+		for i := 0; i <= maxSpecStoreDirEntries; i++ {
+			p := filepath.Join(storeDir, fmt.Sprintf("f-%04d.txt", i))
+			if err := os.WriteFile(p, nil, 0o600); err != nil {
+				t.Fatalf("write dummy entry %d: %v", i, err)
+			}
+		}
+
+		if _, err := ClearBranchSpec(context.Background(), repoRoot, cfg.Mode, "", true, false, resolveOpts); err == nil || !strings.Contains(err.Error(), "exceeds maximum entry limit") {
+			t.Fatalf("expected bounded ReadDir failure, got %v", err)
+		}
+	})
+}

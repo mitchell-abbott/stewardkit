@@ -157,13 +157,6 @@ func (a *App) newInitCommand() *cobra.Command {
 			}
 
 			if detectOnly {
-				if flags.Changed("no-architect-handoff") {
-					return a.emitUsageError(
-						"init",
-						fmt.Errorf("cannot combine --detect with --no-architect-handoff"),
-						asJSON,
-					)
-				}
 				if conflicts := findDetectConflicts(flags); len(conflicts) > 0 {
 					return a.emitError(
 						"init",

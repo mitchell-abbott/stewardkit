@@ -143,6 +143,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestSpecCLILifecycleProjectAndGlobalZeroFootprint`: Verifies the full `stewardkit spec {save,validate,show,clear}` lifecycle in both Project Mode and Global Mode while keeping repository working trees untouched and free of kit artifacts.
 - `TestSpecCLIEdgeCasesAndExitCodes`: Verifies fail-closed error envelopes and CLI exit statuses for detached `HEAD`, non-git directories without explicit `--branch`, excluded mode, invalid specs, and mutually exclusive `clear` flags.
 - `TestSpecRelatedCLIFlagsWiring`: Verifies CLI flag wiring for `init --no-architect-handoff`, `user-config init --architect-handoff`, `sweep-prep --arch-spec` / `--no-arch-spec` mutual exclusion, and `config` layer-attribution display.
+- `TestSpecCLIRound2Regressions`: Verifies Round 2 CLI regression fixes across `stewardkit spec` validation, error envelopes, and edge-case handling.
 
 ### internal/cli/stage3_cli_test.go
 
@@ -691,6 +692,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestValidateArchitectSpec`: Verifies deterministic Goldmark-based validation of the ordered canonical sections, non-empty content outside HTML comments, secret scanning, normalized proposed-path checks against protected/blocked/ratchet globs and new `internal/` packages, open-decisions detection, and model/effort floor validation.
 - `TestSpecBranchKey`: Verifies deterministic branch-key derivation rejects invalid ref names and prevents path-separator, traversal, Unicode, and case-collision conflicts.
 - `TestSpecStoreSaveLoadHasClearAndConcurrency`: Verifies zero-footprint external spec store persistence, monotonic revisions with bounded history retention, excluded-mode fail-closed writes and zero-I/O reads, idempotent clearing, and concurrent lock safety.
+- `TestArchitectSpecRound2Regressions`: Verifies Round 2 regression fixes across Architect Spec validation, normalization, containment, and external store handling.
 
 ### internal/templates/templates_test.go
 

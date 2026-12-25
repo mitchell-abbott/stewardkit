@@ -3965,7 +3965,7 @@ func checkPreToolUseSubagentSpawn(
 		}
 		if !archSpecChecked {
 			archSpecChecked = true
-			archSpecAdvisory = computeMissingArchitectSpecAdvisory(ctx, resolvedRoot, cfg, opts)
+			archSpecAdvisory = computeMissingArchitectSpecAdvisory(resolvedRoot, cfg, opts)
 		}
 		appendAdvisory(archSpecAdvisory)
 	}
@@ -4876,35 +4876,72 @@ func isArchitectSpecCodingDomain(domain string) bool {
 	return skills.BlueprintForDomain(dom).Kind == skills.DomainKindStack
 }
 
+func sanitizeGuardAdvisoryInline(s string) string {
+	return prescreens.RedactSecretsInText(
+		skills.SanitizeTerminalText(
+			prescreens.RedactSecretsInText(s),
+		),
+	)
+}
+
+func resolveBranchPureFS(resolvedRoot string) (gitRoot, branch string) {
+	gitTop := gitutil.FindGitRootPureFS(resolvedRoot)
+	if strings.TrimSpace(gitTop) == "" {
+		return "", ""
+	}
+	gitRoots := resolveGuardGitControlRoots(gitTop)
+	if strings.TrimSpace(gitRoots.gitRoot) == "" {
+		return "", ""
+	}
+	gitDir := gitRoots.gitDir
+	if gitDir == "" {
+		gitDir = filepath.Join(gitRoots.gitRoot, ".git")
+	}
+	headLine, ok := readBoundedGitPointerLine(gitDir, "HEAD")
+	if !ok || len(headLine) < 4 || !strings.EqualFold(headLine[:4], "ref:") {
+		return gitRoots.gitRoot, ""
+	}
+	target := strings.TrimLeft(headLine[4:], " \t")
+	const headsPrefix = "refs/heads/"
+	if !strings.HasPrefix(target, headsPrefix) {
+		return gitRoots.gitRoot, ""
+	}
+	branchName := strings.TrimRight(target[len(headsPrefix):], " \t")
+	if branchName == "" || gitutil.ValidateGitRef(branchName) != nil {
+		return gitRoots.gitRoot, ""
+	}
+	return gitRoots.gitRoot, branchName
+}
+
 func computeMissingArchitectSpecAdvisory(
-	ctx context.Context,
 	resolvedRoot string,
 	cfg *config.Config,
 	opts GuardOptions,
 ) string {
-	gitTop, err := gitutil.RepoRoot(ctx, resolvedRoot)
-	if err != nil || strings.TrimSpace(gitTop) == "" {
-		return ""
-	}
-	branch := currentBranchOrUnborn(ctx, gitTop)
-	if strings.TrimSpace(branch) == "" {
+	gitRoot, branch := resolveBranchPureFS(resolvedRoot)
+	if branch == "" {
 		return ""
 	}
 	storeRepo := resolvedRoot
-	if cfg.Mode == config.ModeGlobal {
-		if resolvedTop, _ := gitutil.ResolveRepoSubpath(gitTop, resolvedRoot); resolvedTop != "" {
-			storeRepo = resolvedTop
-		}
+	if cfg.Mode == config.ModeGlobal && gitRoot != "" {
+		storeRepo = gitRoot
 	}
 	hasSpec, herr := sweepreceipt.HasBranchSpec(storeRepo, cfg.Mode, branch, config.ResolveOptions{
 		HomeDir:  opts.HomeDir,
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	})
-	if herr != nil || hasSpec {
+	if herr != nil {
+		safeErr := sanitizeGuardAdvisoryInline(herr.Error())
+		return fmt.Sprintf(
+			"Architect Spec warning: unable to inspect external Architect Spec store (%s); continuing without blocking.",
+			safeErr,
+		)
+	}
+	if hasSpec {
 		return ""
 	}
-	safeBranch := skills.SanitizeTerminalText(prescreens.RedactSecretsInText(branch))
+	safeBranch := sanitizeGuardAdvisoryInline(branch)
 	return fmt.Sprintf(
 		"Architect Spec advisory: no Architect Spec is registered on branch %q; for multi-file/feature work, run 'stewardkit spec save --file <scratchpad>' first (ignore for trivial 1-file fixes).",
 		safeBranch,

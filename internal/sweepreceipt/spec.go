@@ -578,29 +578,24 @@ func ValidateArchitectSpec(
 	sum := sha256.Sum256([]byte(rawMarkdown))
 	res.SpecSHA256 = hex.EncodeToString(sum[:])
 
-	// 1. Secret scan via prescreens (zero-trust, redacting matches in errors).
-	for _, f := range prescreens.ScanDiffSecrets(buildSyntheticSpecDiff(rawMarkdown), "", nil) {
-		lineNo := 0
-		if f.Line != nil {
-			lineNo = *f.Line
-		}
-		res.Errors = append(res.Errors, fmt.Sprintf(
-			"embedded secret detected on line %d (%s: %s)",
-			lineNo,
-			f.RuleID,
-			prescreens.RedactSecretsInText(f.Snippet),
-		))
-	}
+	// 1. Secret scan via prescreens on both raw and ANSI/BiDi-sanitized text
+	// (zero-trust, redacting matches in errors, preventing split-secret evasion).
+	res.Errors = append(res.Errors, scanSpecSecrets(rawMarkdown)...)
 
-	// 2. Parse Markdown via goldmark GFM AST and validate the 6 canonical H2s.
+	// 2. Parse Markdown via goldmark GFM AST and validate the 6 canonical ATX H2s.
 	doc := mdutil.ParseGFM(rawMarkdown, mdutil.ParseOptions{StripFrontmatter: true})
 	sectionBodies, headingErrors := extractCanonicalSpecSections(doc)
 	res.Errors = append(res.Errors, headingErrors...)
 
 	// 3. Extract & validate candidate repo-relative paths from Component & File Map.
+	var proposedEntries []proposedPathEntry
 	if compBody, ok := sectionBodies[CanonicalArchitectSpecSections[0]]; ok {
-		paths, pathErrs := extractAndValidateSpecPaths(compBody)
-		res.ProposedPaths = paths
+		entries, pathErrs := extractAndValidateSpecPaths(compBody)
+		proposedEntries = entries
+		res.ProposedPaths = make([]string, len(entries))
+		for i, entry := range entries {
+			res.ProposedPaths[i] = entry.path
+		}
 		res.Errors = append(res.Errors, pathErrs...)
 
 		// Check explicit "New internal/ packages:" declaration.
@@ -612,27 +607,29 @@ func ValidateArchitectSpec(
 		}
 	}
 
-	// 4. Policy glob checks (protected_files, blocked_new_globs, ratchet_no_growth_globs).
-	if cfg != nil && len(res.ProposedPaths) > 0 {
-		protMatcher := gitutil.CompileBlockedStagedGlobs(cfg.Bar.ProtectedFiles)
+	// 4. Policy checks (canonical literal/dir-prefix protected_files + ordered globs).
+	if cfg != nil && len(proposedEntries) > 0 {
+		protPatterns := prescreens.NormalizeExemptPatterns(cfg.Bar.ProtectedFiles)
+		protMatcher := newSpecProtectedPathMatcher(protPatterns, runtime.GOOS == "darwin" || runtime.GOOS == "windows")
 		blockedNewMatcher := gitutil.CompileBlockedStagedGlobs(cfg.Bar.BlockedNewGlobs)
 		ratchetMatcher := gitutil.CompileBlockedStagedGlobs(cfg.Bar.RatchetNoGrowthGlobs)
 
-		for _, p := range res.ProposedPaths {
+		for _, entry := range proposedEntries {
+			p := entry.path
 			safePath := prescreens.RedactSecretsInText(p)
-			if protMatcher != nil && protMatcher.Match(p) {
+			if protMatcher.matches(p) {
 				res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, fmt.Sprintf(
 					"proposed path %q matches bar.protected_files",
 					safePath,
 				))
 			}
-			if blockedNewMatcher != nil && blockedNewMatcher.Match(p) {
+			if blockedNewMatcher != nil && (blockedNewMatcher.Match(p) || (entry.isDir && blockedNewMatcher.Match(p+"/__probe__"))) {
 				res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, fmt.Sprintf(
 					"proposed path %q matches bar.blocked_new_globs",
 					safePath,
 				))
 			}
-			if ratchetMatcher != nil && ratchetMatcher.Match(p) {
+			if ratchetMatcher != nil && (ratchetMatcher.Match(p) || (entry.isDir && ratchetMatcher.Match(p+"/__probe__"))) {
 				res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, fmt.Sprintf(
 					"proposed path %q matches bar.ratchet_no_growth_globs",
 					safePath,
@@ -642,14 +639,8 @@ func ValidateArchitectSpec(
 	}
 
 	// 5. New internal/<pkg>/ package detection via os.Root (gracefully skipped if repoRoot == "").
-	if strings.TrimSpace(repoRoot) != "" && len(res.ProposedPaths) > 0 {
-		newPkgs := detectNewInternalPackages(repoRoot, res.ProposedPaths)
-		for _, pkg := range newPkgs {
-			res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, fmt.Sprintf(
-				"proposed new internal/ package %q",
-				prescreens.RedactSecretsInText(pkg),
-			))
-		}
+	if strings.TrimSpace(repoRoot) != "" && len(proposedEntries) > 0 {
+		res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, detectNewInternalPackages(repoRoot, cfg, proposedEntries)...)
 	}
 
 	// 6. Open Decisions / Unvetted Dependencies detection under Hard-Blocker & Trust-Boundary Check.
@@ -670,6 +661,41 @@ func ValidateArchitectSpec(
 
 	res.OK = len(res.Errors) == 0
 	return res, nil
+}
+
+func scanSpecSecrets(rawMarkdown string) []string {
+	type secretKey struct {
+		line    int
+		ruleID  string
+		snippet string
+	}
+	seen := make(map[secretKey]bool)
+	var errs []string
+	candidates := []string{rawMarkdown}
+	if sanitized := skills.SanitizeMultilineTerminalText(rawMarkdown); sanitized != rawMarkdown {
+		candidates = append(candidates, sanitized)
+	}
+	for _, candidate := range candidates {
+		for _, f := range prescreens.ScanDiffSecrets(buildSyntheticSpecDiff(candidate), "", nil) {
+			lineNo := 0
+			if f.Line != nil {
+				lineNo = *f.Line
+			}
+			snippet := prescreens.RedactSecretsInText(f.Snippet)
+			key := secretKey{line: lineNo, ruleID: f.RuleID, snippet: snippet}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			errs = append(errs, fmt.Sprintf(
+				"embedded secret detected on line %d (%s: %s)",
+				lineNo,
+				f.RuleID,
+				snippet,
+			))
+		}
+	}
+	return errs
 }
 
 func buildSyntheticSpecDiff(rawMarkdown string) string {
@@ -698,6 +724,7 @@ func extractCanonicalSpecSections(doc *mdutil.Document) (map[string]string, []st
 		level int
 		text  string
 		line  int
+		isATX bool
 	}
 	var topHeadings []topHeading
 	for _, h := range doc.Headings() {
@@ -706,6 +733,7 @@ func extractCanonicalSpecSections(doc *mdutil.Document) (map[string]string, []st
 				level: h.Level,
 				text:  strings.TrimSpace(h.Text),
 				line:  h.Line,
+				isATX: h.IsATX,
 			})
 		}
 	}
@@ -716,7 +744,7 @@ func extractCanonicalSpecSections(doc *mdutil.Document) (map[string]string, []st
 	var errs []string
 
 	for i, h := range topHeadings {
-		if h.level != 2 {
+		if h.level != 2 || !h.isATX {
 			continue
 		}
 		cIdx, isCanonical := canonicalIdx[h.text]
@@ -792,10 +820,74 @@ func stripHTMLComments(s string) string {
 	return b.String()
 }
 
-func extractAndValidateSpecPaths(sectionBody string) ([]string, []string) {
+type proposedPathEntry struct {
+	path  string
+	isDir bool
+}
+
+type specProtectedPathMatcher struct {
+	caseInsensitive bool
+	patterns        []string
+	patternSegs     [][]string
+}
+
+func newSpecProtectedPathMatcher(protectedPatterns []string, caseInsensitive bool) specProtectedPathMatcher {
+	m := specProtectedPathMatcher{
+		caseInsensitive: caseInsensitive,
+		patterns:        protectedPatterns,
+	}
+	if caseInsensitive {
+		m.patternSegs = make([][]string, len(protectedPatterns))
+		for i, prot := range protectedPatterns {
+			m.patternSegs[i] = strings.Split(prot, "/")
+		}
+	}
+	return m
+}
+
+func (m specProtectedPathMatcher) matches(relPath string) bool {
+	if len(m.patterns) == 0 {
+		return false
+	}
+	norm := relPath
+	for strings.HasPrefix(norm, "./") {
+		norm = norm[2:]
+	}
+	norm = strings.Trim(norm, "/")
+	if norm == "" {
+		return false
+	}
+	if m.caseInsensitive {
+		normSegs := strings.Split(norm, "/")
+		for _, protSegs := range m.patternSegs {
+			if len(normSegs) < len(protSegs) {
+				continue
+			}
+			matched := true
+			for i := range protSegs {
+				if !strings.EqualFold(normSegs[i], protSegs[i]) {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return true
+			}
+		}
+		return false
+	}
+	for _, prot := range m.patterns {
+		if norm == prot || strings.HasPrefix(norm, prot+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func extractAndValidateSpecPaths(sectionBody string) ([]proposedPathEntry, []string) {
 	spans := mdutil.ExtractInlineCodeSpans(sectionBody)
 	seen := make(map[string]bool)
-	paths := make([]string, 0, len(spans))
+	dirByPath := make(map[string]bool)
 	var errs []string
 
 	for _, rawSpan := range spans {
@@ -836,14 +928,15 @@ func extractAndValidateSpecPaths(sectionBody string) ([]string, []string) {
 		for strings.HasPrefix(norm, "./") {
 			norm = norm[2:]
 		}
-		norm = strings.TrimSuffix(norm, "/")
+		isDir := strings.HasSuffix(norm, "/")
+		norm = strings.TrimRight(norm, "/")
 		if norm == "" || norm == "." {
 			continue
 		}
 
 		// Skip obvious non-path code tokens (e.g. bare function/type names with no `/`
-		// and not a known root filename or lowercase file extension).
-		if !looksLikeRepoRelativePath(norm) {
+		// and not a known root filename, lowercase file extension, or explicit trailing-slash dir).
+		if !isDir && !looksLikeRepoRelativePath(norm) {
 			continue
 		}
 
@@ -855,24 +948,29 @@ func extractAndValidateSpecPaths(sectionBody string) ([]string, []string) {
 			))
 			continue
 		}
-		if !seen[norm] {
-			seen[norm] = true
-			paths = append(paths, norm)
+		seen[norm] = true
+		if isDir {
+			dirByPath[norm] = true
 		}
 	}
 
-	sort.Strings(paths)
-	return paths, errs
+	keys := make([]string, 0, len(seen))
+	for k := range seen {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	entries := make([]proposedPathEntry, len(keys))
+	for i, k := range keys {
+		entries[i] = proposedPathEntry{path: k, isDir: dirByPath[k]}
+	}
+	return entries, errs
 }
 
 func isAbsoluteOrDrivePathToken(tok string) bool {
-	if strings.HasPrefix(tok, "/") || strings.HasPrefix(tok, `\`) {
-		return true
-	}
-	if len(tok) >= 2 && isASCIIAlphaByte(tok[0]) && tok[1] == ':' {
-		return true
-	}
-	return false
+	return strings.HasPrefix(tok, "/") ||
+		strings.HasPrefix(tok, `\`) ||
+		(len(tok) >= 2 && isASCIIAlphaByte(tok[0]) && tok[1] == ':')
 }
 
 func isASCIIAlphaByte(b byte) bool {
@@ -902,18 +1000,39 @@ func looksLikeRepoRelativePath(norm string) bool {
 	return false
 }
 
-func detectNewInternalPackages(repoRoot string, proposedPaths []string) []string {
+func resolveEffectiveSpecRepoRoot(repoRoot string, cfg *config.Config) (string, error) {
+	expandedRepo, err := config.ExpandUser(repoRoot)
+	if err != nil {
+		return "", err
+	}
+	resolvedRepo, err := fsutil.ResolveDirStrictCycles(expandedRepo)
+	if err != nil {
+		return "", err
+	}
+	if cfg != nil && cfg.Mode == config.ModeGlobal {
+		if gitRoot := gitutil.FindGitRootPureFS(resolvedRepo); gitRoot != "" {
+			return gitRoot, nil
+		}
+	}
+	return resolvedRepo, nil
+}
+
+func detectNewInternalPackages(repoRoot string, cfg *config.Config, proposedEntries []proposedPathEntry) []string {
 	pkgSet := make(map[string]bool)
-	for _, p := range proposedPaths {
+	for _, entry := range proposedEntries {
+		p := entry.path
 		if !strings.HasPrefix(p, "internal/") {
 			continue
 		}
 		rest := strings.TrimPrefix(p, "internal/")
-		slashIdx := strings.IndexByte(rest, '/')
-		if slashIdx <= 0 {
+		var pkgName string
+		if slashIdx := strings.IndexByte(rest, '/'); slashIdx > 0 {
+			pkgName = rest[:slashIdx]
+		} else if entry.isDir && rest != "" && rest != "." && rest != ".." {
+			pkgName = rest
+		} else {
 			continue
 		}
-		pkgName := rest[:slashIdx]
 		if pkgName == "" || pkgName == "." || pkgName == ".." {
 			continue
 		}
@@ -923,9 +1042,20 @@ func detectNewInternalPackages(repoRoot string, proposedPaths []string) []string
 		return nil
 	}
 
-	root, err := fsutil.OpenVerifiedDirRoot(repoRoot)
+	effectiveRoot, err := resolveEffectiveSpecRepoRoot(repoRoot, cfg)
 	if err != nil {
-		return nil
+		return []string{fmt.Sprintf(
+			"unable to inspect repository root for proposed internal/ packages (%s)",
+			prescreens.RedactSecretsInText(err.Error()),
+		)}
+	}
+
+	root, err := fsutil.OpenVerifiedDirRoot(effectiveRoot)
+	if err != nil {
+		return []string{fmt.Sprintf(
+			"unable to open repository root for proposed internal/ packages (%s)",
+			prescreens.RedactSecretsInText(err.Error()),
+		)}
 	}
 	defer root.Close()
 
@@ -935,24 +1065,47 @@ func detectNewInternalPackages(repoRoot string, proposedPaths []string) []string
 	}
 	sort.Strings(pkgs)
 
-	var newPkgs []string
+	var reasons []string
 	for _, pkg := range pkgs {
 		rel := "internal/" + pkg
-		_, statErr := root.Lstat(rel)
-		if errors.Is(statErr, os.ErrNotExist) {
-			newPkgs = append(newPkgs, rel)
+		safeRel := prescreens.RedactSecretsInText(rel)
+		info, statErr := root.Lstat(rel)
+		switch {
+		case errors.Is(statErr, os.ErrNotExist):
+			reasons = append(reasons, fmt.Sprintf("proposed new internal/ package %q", safeRel))
+		case statErr != nil:
+			reasons = append(reasons, fmt.Sprintf(
+				"unable to verify existing internal/ package %q (%s)",
+				safeRel,
+				prescreens.RedactSecretsInText(statErr.Error()),
+			))
+		case fsutil.IsInfoSymlinkOrJunction(info) || !info.IsDir():
+			reasons = append(reasons, fmt.Sprintf(
+				"proposed internal/ package path %q is a symlink or non-directory",
+				safeRel,
+			))
 		}
 	}
-	return newPkgs
+	return reasons
 }
 
-// extractLabeledSectionValue searches sectionBody for a line containing label
-// (case-insensitive, stripping leading bullet/emphasis markers) followed by `:`
-// and returns the remaining text on that line (or following indented sub-bullets
-// when the value starts on subsequent lines).
+// extractLabeledSectionValue searches sectionBody (after stripping HTML
+// comments and skipping fenced/indented code blocks via goldmark ParseGFM) for
+// all lines matching labelLower followed by `:` / `—` / `-`, returning the
+// first non-"None" value (or "None" only if every matching line is "None").
 func extractLabeledSectionValue(sectionBody, labelLower string) (string, bool) {
-	lines := mdutil.SplitLFLines(sectionBody)
+	cleaned := stripHTMLComments(sectionBody)
+	doc := mdutil.ParseGFM(cleaned, mdutil.ParseOptions{})
+	codeMask := doc.AllCodeLineMask()
+	lines := doc.Lines
+
+	foundAny := false
+	firstMatchVal := ""
+
 	for i, rawLine := range lines {
+		if i < len(codeMask) && codeMask[i] {
+			continue
+		}
 		trimmed := strings.TrimSpace(rawLine)
 		if trimmed == "" {
 			continue
@@ -981,44 +1134,55 @@ func extractLabeledSectionValue(sectionBody, labelLower string) (string, bool) {
 			continue
 		}
 
-		if rest != "" {
-			return rest, true
+		val := rest
+		if val == "" {
+			// Collect indented sub-bullets if the value is listed below the header line.
+			var sub []string
+			for j := i + 1; j < len(lines); j++ {
+				if j < len(codeMask) && codeMask[j] {
+					break
+				}
+				subLine := lines[j]
+				if strings.TrimSpace(subLine) == "" {
+					break
+				}
+				if !strings.HasPrefix(subLine, " ") && !strings.HasPrefix(subLine, "\t") {
+					break
+				}
+				subTrim := strings.TrimSpace(subLine)
+				if len(subTrim) >= 2 && (subTrim[0] == '-' || subTrim[0] == '*' || subTrim[0] == '+') && (subTrim[1] == ' ' || subTrim[1] == '\t') {
+					subTrim = strings.TrimSpace(subTrim[2:])
+				}
+				if subTrim != "" {
+					sub = append(sub, subTrim)
+				}
+			}
+			val = strings.Join(sub, "; ")
 		}
-		// Collect indented sub-bullets if the value is listed below the header line.
-		var sub []string
-		for j := i + 1; j < len(lines); j++ {
-			subLine := lines[j]
-			if strings.TrimSpace(subLine) == "" {
-				break
-			}
-			if !strings.HasPrefix(subLine, " ") && !strings.HasPrefix(subLine, "\t") {
-				break
-			}
-			subTrim := strings.TrimSpace(subLine)
-			if len(subTrim) >= 2 && (subTrim[0] == '-' || subTrim[0] == '*' || subTrim[0] == '+') && (subTrim[1] == ' ' || subTrim[1] == '\t') {
-				subTrim = strings.TrimSpace(subTrim[2:])
-			}
-			if subTrim != "" {
-				sub = append(sub, subTrim)
-			}
+
+		if !foundAny {
+			foundAny = true
+			firstMatchVal = val
 		}
-		return strings.Join(sub, "; "), true
+		if !isNoneValue(val) {
+			return val, true
+		}
+	}
+	if foundAny {
+		return firstMatchVal, true
 	}
 	return "", false
 }
 
 func isNoneValue(val string) bool {
-	s := strings.TrimSpace(val)
-	s = strings.Trim(s, "`*_.")
-	s = strings.TrimSpace(s)
+	s := strings.TrimSpace(strings.Trim(strings.TrimSpace(val), "`*_."))
 	lower := strings.ToLower(s)
-	if lower == "" || lower == "none" || lower == "n/a" || lower == "na" {
-		return true
-	}
-	if strings.HasPrefix(lower, "none ") || strings.HasPrefix(lower, "none(") || strings.HasPrefix(lower, "none—") || strings.HasPrefix(lower, "none-") || strings.HasPrefix(lower, "none.") {
-		return true
-	}
-	return false
+	return lower == "" || lower == "none" || lower == "n/a" || lower == "na" ||
+		strings.HasPrefix(lower, "none ") ||
+		strings.HasPrefix(lower, "none(") ||
+		strings.HasPrefix(lower, "none—") ||
+		strings.HasPrefix(lower, "none-") ||
+		strings.HasPrefix(lower, "none.")
 }
 
 func validateArchitectModelFloor(rawTier, rawEffort string) (errs []string, warns []string) {

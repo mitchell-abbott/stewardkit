@@ -3210,7 +3210,13 @@ func resolveArchitectSpecForSweep(
 		return nil, nil
 	}
 	showRes, err := sweepreceipt.LoadBranchSpec(repoRoot, mode, branch, config.ResolveOptions{HomeDir: resolvedHome})
-	if err != nil || showRes == nil || !showRes.Exists || showRes.Metadata == nil {
+	if err != nil {
+		return nil, &SweepPrepError{
+			Msg: prescreens.RedactSecretsInText(err.Error()),
+			Err: err,
+		}
+	}
+	if showRes == nil || !showRes.Exists || showRes.Metadata == nil {
 		return nil, nil
 	}
 	meta := showRes.Metadata.RedactedCopy()
@@ -3514,6 +3520,11 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		specialistRouting.PauseRequired &&
 		effectiveOrch != "single-agent"
 
+	archSpec, err := resolveArchitectSpecForSweep(root, cfg.Mode, gitState.branch, resolvedHome, effectiveZeroChange, opts)
+	if err != nil {
+		return nil, err
+	}
+
 	freezeActive := false
 	freezePath := ""
 	var freezeOpts sweepreceipt.FreezeOptions
@@ -3542,11 +3553,6 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 		}
 		freezeActive = freezeRes.Active
 		freezePath = freezeRes.FreezePath
-	}
-
-	archSpec, err := resolveArchitectSpecForSweep(root, cfg.Mode, gitState.branch, resolvedHome, effectiveZeroChange, opts)
-	if err != nil {
-		return nil, err
 	}
 
 	bundleMarkdown := renderHandoffBundle(HandoffRenderInput{

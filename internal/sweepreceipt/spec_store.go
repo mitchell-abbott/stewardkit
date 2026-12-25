@@ -22,9 +22,10 @@ import (
 )
 
 const (
-	specLockFileName = "spec.lock"
-	maxBranchLen     = 255
-	maxBranchSlugLen = 32
+	specLockFileName       = "spec.lock"
+	maxBranchLen           = 255
+	maxBranchSlugLen       = 32
+	maxSpecStoreDirEntries = 2048
 )
 
 // SpecBranchKey validates branch fail-closed against empty, >255 bytes,
@@ -478,6 +479,22 @@ func LoadBranchSpec(
 	if strings.IndexByte(mdText, 0) >= 0 {
 		return nil, newReceiptError("architect spec %s contains NUL byte", prescreens.RedactSecretsInText(specPath))
 	}
+	mdSum := sha256.Sum256([]byte(mdText))
+	actualSHA := hex.EncodeToString(mdSum[:])
+	if meta.SpecSHA256 != actualSHA {
+		return nil, newReceiptError(
+			"architect spec integrity mismatch at %s: metadata spec_sha256 does not match markdown content",
+			prescreens.RedactSecretsInText(specPath),
+		)
+	}
+	if meta.Branch != sanitizeSpecInline(branch) {
+		return nil, newReceiptError(
+			"architect spec branch mismatch at %s: metadata branch %q does not match requested branch %q",
+			prescreens.RedactSecretsInText(metaPath),
+			prescreens.RedactSecretsInText(meta.Branch),
+			prescreens.RedactSecretsInText(branch),
+		)
+	}
 
 	return &ShowSpecResult{
 		OK:        true,
@@ -610,10 +627,17 @@ func ClearBranchSpec(
 		if openErr != nil {
 			return nil, wrapReceiptError(openErr, "unable to list architect spec store: %s", prescreens.RedactSecretsInText(openErr.Error()))
 		}
-		entries, readErr := dirFile.ReadDir(-1)
+		entries, readErr := dirFile.ReadDir(maxSpecStoreDirEntries + 1)
 		_ = dirFile.Close()
 		if readErr != nil {
 			return nil, wrapReceiptError(readErr, "unable to read architect spec store: %s", prescreens.RedactSecretsInText(readErr.Error()))
+		}
+		if len(entries) > maxSpecStoreDirEntries {
+			return nil, newReceiptError(
+				"architect spec store %s exceeds maximum entry limit of %d",
+				prescreens.RedactSecretsInText(specsAbs),
+				maxSpecStoreDirEntries,
+			)
 		}
 		for _, entry := range entries {
 			name := entry.Name()

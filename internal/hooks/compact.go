@@ -185,6 +185,10 @@ func syncCoordinatorAckLatch(
 }
 
 func formatCompactReminderMarkdown(res *CompactReminderResult, userConfigWarnings []string) string {
+	return formatCompactReminderMarkdownWithSpecWarning(res, userConfigWarnings, "")
+}
+
+func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, userConfigWarnings []string, archSpecWarning string) string {
 	var b strings.Builder
 	safeEvent := skills.SanitizeTerminalText(res.Event)
 	safeMode := skills.SanitizeTerminalText(res.Mode)
@@ -262,6 +266,9 @@ func formatCompactReminderMarkdown(res *CompactReminderResult, userConfigWarning
 		} else {
 			fmt.Fprintf(&b, "- **Architect Handoff:** %s\n", mdutil.FormatInlineCode(safeArchHandoff))
 		}
+	}
+	if safeSpecWarn := sanitizeCompactSpecInline(archSpecWarning); safeSpecWarn != "" {
+		fmt.Fprintf(&b, "- **WARNING (Architect Spec):** %s\n", safeSpecWarn)
 	}
 	b.WriteString("\n")
 
@@ -427,7 +434,13 @@ func formatCompactReminderMarkdown(res *CompactReminderResult, userConfigWarning
 }
 
 func sanitizeCompactSpecInline(s string) string {
-	return skills.SanitizeTerminalText(mdutil.SanitizeInlineControlChars(prescreens.RedactSecretsInText(s)))
+	return prescreens.RedactSecretsInText(
+		skills.SanitizeTerminalText(
+			mdutil.SanitizeInlineControlChars(
+				prescreens.RedactSecretsInText(s),
+			),
+		),
+	)
 }
 
 func buildCompactPreResolvedGit(
@@ -679,9 +692,15 @@ func BuildCompactReminder(
 		archHandoff = config.ProfileDefaultsFor(cfg.Profile).SpecialistsArchitectHandoff
 	}
 	var archSpec *CompactArchitectSpec
+	archSpecWarning := ""
 	if gitTop != "" && strings.TrimSpace(branch) != "" {
 		archSpec = &CompactArchitectSpec{Present: false}
-		if specRes, serr := sweepreceipt.LoadBranchSpec(storeRepo, cfg.Mode, branch, resolveOpts); serr == nil && specRes != nil && specRes.Exists {
+		specRes, serr := sweepreceipt.LoadBranchSpec(storeRepo, cfg.Mode, branch, resolveOpts)
+		if serr != nil {
+			safeBranch := sanitizeCompactSpecInline(branch)
+			safeErr := sanitizeCompactSpecInline(serr.Error())
+			archSpecWarning = fmt.Sprintf("unable to load external Architect Spec for branch %q (%s)", safeBranch, safeErr)
+		} else if specRes != nil && specRes.Exists {
 			archSpec.Present = true
 			archSpec.Path = specRes.SpecPath
 			if specRes.Metadata != nil {
@@ -714,7 +733,7 @@ func BuildCompactReminder(
 		OpenFindingsCount:         openFindingsCount,
 		RequiredReads:             requiredReads,
 	}
-	md := formatCompactReminderMarkdown(res, userConfigWarnings)
+	md := formatCompactReminderMarkdownWithSpecWarning(res, userConfigWarnings, archSpecWarning)
 	res.ReminderMarkdown = md
 	res.AdditionalContext = md
 	if md != "" {

@@ -73,6 +73,17 @@ func resolveSpecRepoContext(
 	return homeDir, repo, cfg, branch, nil
 }
 
+func ownerCheckinRow(required bool, reasons []string) [3]string {
+	if required {
+		return [3]string{
+			"WARN",
+			"owner_checkin",
+			fmt.Sprintf("required: %s", strings.Join(reasons, "; ")),
+		}
+	}
+	return [3]string{"INFO", "owner_checkin", "not required"}
+}
+
 func (a *App) newSpecSaveCommand() *cobra.Command {
 	var (
 		fileFlag      string
@@ -138,15 +149,7 @@ func (a *App) newSpecSaveCommand() *cobra.Command {
 				},
 				{"INFO", "spec_path", sanitizeTerminalPath(redacted.SpecPath)},
 				{"INFO", "proposed_paths", fmt.Sprintf("%d path(s)", len(redacted.ProposedPaths))},
-			}
-			if redacted.OwnerCheckinRequired {
-				rows = append(rows, [3]string{
-					"WARN",
-					"owner_checkin",
-					fmt.Sprintf("required: %s", strings.Join(redacted.OwnerCheckinReasons, "; ")),
-				})
-			} else {
-				rows = append(rows, [3]string{"INFO", "owner_checkin", "not required"})
+				ownerCheckinRow(redacted.OwnerCheckinRequired, redacted.OwnerCheckinReasons),
 			}
 			for _, w := range redacted.Warnings {
 				rows = append(rows, [3]string{"WARN", "warning", w})
@@ -192,6 +195,7 @@ func (a *App) newSpecValidateCommand() *cobra.Command {
 			}
 
 			var rawMarkdown string
+			var valOpts sweepreceipt.ValidateSpecOptions
 			if fromFile {
 				expandedFile, expandErr := config.ExpandUser(fileFlag)
 				if expandErr != nil {
@@ -210,9 +214,13 @@ func (a *App) newSpecValidateCommand() *cobra.Command {
 					return a.emitError("spec validate", fmt.Errorf("no saved architect spec found for branch %q", prescreens.RedactSecretsInText(branch)), common.asJSON)
 				}
 				rawMarkdown = loaded.Content
+				if loaded.Metadata != nil {
+					valOpts.ModelTier = loaded.Metadata.AuthorModelTier
+					valOpts.Effort = loaded.Metadata.AuthorEffort
+				}
 			}
 
-			valRes, err := sweepreceipt.ValidateArchitectSpec(repo, cfg, rawMarkdown, sweepreceipt.ValidateSpecOptions{})
+			valRes, err := sweepreceipt.ValidateArchitectSpec(repo, cfg, rawMarkdown, valOpts)
 			if err != nil {
 				return a.emitError("spec validate", err, common.asJSON)
 			}
@@ -230,15 +238,7 @@ func (a *App) newSpecValidateCommand() *cobra.Command {
 			}
 			rows := [][3]string{
 				{status, "spec_validate", detail},
-			}
-			if redacted.OwnerCheckinRequired {
-				rows = append(rows, [3]string{
-					"WARN",
-					"owner_checkin",
-					fmt.Sprintf("required: %s", strings.Join(redacted.OwnerCheckinReasons, "; ")),
-				})
-			} else {
-				rows = append(rows, [3]string{"INFO", "owner_checkin", "not required"})
+				ownerCheckinRow(redacted.OwnerCheckinRequired, redacted.OwnerCheckinReasons),
 			}
 			for _, e := range redacted.Errors {
 				rows = append(rows, [3]string{"FAIL", "error", e})
@@ -308,16 +308,8 @@ func (a *App) newSpecShowCommand() *cobra.Command {
 				rows = append(rows,
 					[3]string{"INFO", "revision", fmt.Sprintf("v%d (updated %s)", m.Revision, m.UpdatedAt)},
 					[3]string{"INFO", "spec_sha256", shortSHA(m.SpecSHA256)},
+					ownerCheckinRow(m.OwnerCheckinRequired, m.OwnerCheckinReasons),
 				)
-				if m.OwnerCheckinRequired {
-					rows = append(rows, [3]string{
-						"WARN",
-						"owner_checkin",
-						fmt.Sprintf("required: %s", strings.Join(m.OwnerCheckinReasons, "; ")),
-					})
-				} else {
-					rows = append(rows, [3]string{"INFO", "owner_checkin", "not required"})
-				}
 				for _, rev := range m.Revisions {
 					revDetail := fmt.Sprintf("v%d @ %s (%s)", rev.Revision, rev.UpdatedAt, shortSHA(rev.SpecSHA256))
 					if rev.Reason != "" {
@@ -329,7 +321,7 @@ func (a *App) newSpecShowCommand() *cobra.Command {
 			printTable(a.Stdout, rows)
 			if !metaOnly && redacted.Content != "" {
 				fmt.Fprintln(a.Stdout)
-				fmt.Fprintln(a.Stdout, sanitizeMultilineTerminalText(prescreens.RedactSecretsInText(redacted.Content)))
+				fmt.Fprintln(a.Stdout, prescreens.RedactSecretsInText(sanitizeMultilineTerminalText(prescreens.RedactSecretsInText(redacted.Content))))
 			}
 			return nil
 		},

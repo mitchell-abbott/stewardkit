@@ -1667,6 +1667,48 @@ func TestBuildCompactReminder_ArchitectSpecReinjection(t *testing.T) {
 		if !strings.Contains(md, wantFenced) {
 			t.Errorf("formatCompactReminderMarkdown missing backtick-fenced path %q:\n%s", wantFenced, md)
 		}
+
+		// Two-pass redaction: a BiDi-split token that only reassembles after BiDi stripping must still be redacted.
+		bidiSplitSecret := "ghp_" + "\u202e" + "1234567890abcdef" + "1234567890abcdef" + "1234"
+		sanitizedSplit := sanitizeCompactSpecInline("/tmp/spec-" + bidiSplitSecret + ".md")
+		if strings.Contains(sanitizedSplit, "\u202e") || strings.Contains(sanitizedSplit, secret) {
+			t.Errorf("sanitizeCompactSpecInline leaked BiDi-split secret: %q", sanitizedSplit)
+		}
+	})
+
+	t.Run("corrupt_or_symlinked_spec_store_surfaces_non_blocking_warning", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, repo, "checkout", "-b", "feat/compact-corrupt-spec")
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		saved, err := sweepreceipt.SaveBranchSpec(ctx, repo, cfg, "feat/compact-corrupt-spec", sampleValidCompactArchitectSpec, sweepreceipt.SaveSpecOptions{
+			ResolveOpts: config.ResolveOptions{HomeDir: home, Env: env},
+		})
+		if err != nil {
+			t.Fatalf("SaveBranchSpec: %v", err)
+		}
+		// Corrupt the metadata JSON so LoadBranchSpec returns a real error.
+		writeTestFile(t, saved.MetaPath, "{not-valid-json", 0o600)
+
+		rem, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventPreCompact,
+			BaseRef: "main",
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder should not crash on corrupt spec store: %v", err)
+		}
+		if rem.ArchitectSpec == nil || rem.ArchitectSpec.Present {
+			t.Errorf("expected ArchitectSpec.Present=false on corrupt spec store, got %+v", rem.ArchitectSpec)
+		}
+		if !strings.Contains(rem.ReminderMarkdown, "**WARNING (Architect Spec):**") ||
+			!strings.Contains(rem.ReminderMarkdown, "unable to load external Architect Spec") {
+			t.Errorf("expected non-blocking Architect Spec warning in ReminderMarkdown:\n%s", rem.ReminderMarkdown)
+		}
 	})
 
 	t.Run("mode_excluded_and_non_git_passthrough", func(t *testing.T) {
