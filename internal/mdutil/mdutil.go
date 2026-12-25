@@ -100,20 +100,22 @@ var (
 	)
 
 	// inlineCodeAndHTMLParser parses inline CommonMark §6.1 code spans (higher
-	// priority) and CommonMark §6.6 raw HTML spans (including HTML comments)
-	// over non-code prose chunks so code spans protect embedded `<!--` text.
+	// priority) and CommonMark §6.6 HTML comments (via htmlCommentDelegate
+	// delegating to goldmark's NewRawHTMLParser) over non-code prose chunks so
+	// code spans protect embedded `<!--` text while staying strictly O(N).
 	inlineCodeAndHTMLParser = parser.NewParser(
 		parser.WithBlockParsers(
 			util.Prioritized(&rawLineBlockParser{}, 100),
 		),
 		parser.WithInlineParsers(
 			util.Prioritized(&linearCodeSpanParser{}, 100),
-			util.Prioritized(parser.NewRawHTMLParser(), 200),
+			util.Prioritized(&htmlCommentDelegate{raw: parser.NewRawHTMLParser()}, 200),
 		),
 	)
 
-	codeSpanIndexKey  = parser.NewContextKey()
-	codeSpanBoundsKey = []byte("mdutil_codespan_bounds")
+	codeSpanIndexKey        = parser.NewContextKey()
+	htmlCommentLastCloseKey = parser.NewContextKey()
+	codeSpanBoundsKey       = []byte("mdutil_codespan_bounds")
 )
 
 // StripYAMLFrontmatter strips a valid leading YAML frontmatter block (`---` on
@@ -691,7 +693,7 @@ func StripHTMLCommentsOutsideCode(markdown string) string {
 
 func stripInlineHTMLCommentsInChunk(chunkLines []string) []string {
 	chunk := strings.Join(chunkLines, "\n")
-	if !strings.Contains(chunk, "<!--") {
+	if !strings.Contains(chunk, "<!--") || !strings.Contains(chunk, "-->") {
 		return chunkLines
 	}
 
@@ -1018,4 +1020,29 @@ func allASCIIByte(b []byte, ch byte) bool {
 		}
 	}
 	return true
+}
+
+// htmlCommentDelegate wraps goldmark's parser.NewRawHTMLParser() so only
+// `<!--` openers preceding the chunk's final `-->` invoke goldmark's raw HTML
+// inline parsing, avoiding quadratic EOF rescans on unmatched `<` triggers.
+type htmlCommentDelegate struct {
+	raw parser.InlineParser
+}
+
+func (d *htmlCommentDelegate) Trigger() []byte {
+	return []byte{'<'}
+}
+
+func (d *htmlCommentDelegate) Parse(parent ast.Node, block text.Reader, pc parser.Context) ast.Node {
+	line, seg := block.PeekLine()
+	if !bytes.HasPrefix(line, []byte("<!--")) {
+		return nil
+	}
+	lastClose := pc.ComputeIfAbsent(htmlCommentLastCloseKey, func() any {
+		return bytes.LastIndex(block.Source(), []byte("-->"))
+	}).(int)
+	if lastClose < 0 || seg.Start >= lastClose {
+		return nil
+	}
+	return d.raw.Parse(parent, block, pc)
 }

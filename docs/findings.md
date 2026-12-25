@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/architect-first-spec-handoff` | Dec 25, 2026 | In Progress (Round 2 fixes verified) | Pre-Commit Fix-Verification Triage & Round 2 Fresh Re-Review |
+| `feat/architect-first-spec-handoff` | Dec 25, 2026 | In Progress (Round 4 fixes verified) | Pre-Commit Fix-Verification Triage & Round 4 Fresh Re-Review |
 
 ## Active Branch Steps & Kept Findings
 
@@ -62,6 +62,8 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `T2-8` | Keep | Safety | Fixed | SEC-R2-5: Round 2 security finding fixed |
 | `T2-9` | Keep | Safety | Fixed | SEC-R2-6: Round 2 security finding fixed |
 | `RM2-1` | Keep | Docs | Open Follow-Up | SECURITY.md:37 — main-only non-releasable maintenance PR after v2.1.0 ships to update 6 -> 7 locked [stewardkit.specialists] keys adding architect_handoff |
+| `T3-1` | Keep | Perf | Fixed | PERF-R3-1: Short-circuited missing --> in stripInlineHTMLCommentsInChunk and wrapped Goldmark RawHTMLParser in htmlCommentDelegate to eliminate O(N^2) scanning on unclosed HTML triggers in internal/mdutil/mdutil.go. |
+| `T3-2` | Keep | Docs | Fixed | CR3-1: Added specialists.architect_handoff to README.md Workflow Profiles table and minimal-TOML/omitted-key lists in README.md and docs/how-it-works.md. |
 
 ## Completed Branches
 

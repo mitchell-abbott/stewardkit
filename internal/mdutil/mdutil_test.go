@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func TestParseGFMAndFrontmatter(t *testing.T) {
@@ -721,12 +723,68 @@ func TestInlineCodeHelpers(t *testing.T) {
 					"",
 				}, "\n"),
 			},
+			{
+				name: "commonmark_short_and_boundary_comments",
+				in:   "a<!-->b<!--->c<!-- normal -->d`<!-- keep -->`e",
+				want: "abcd`<!-- keep -->`e",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				if got := StripHTMLCommentsOutsideCode(tc.in); got != tc.want {
 					t.Errorf("StripHTMLCommentsOutsideCode() =\n%q\nwant:\n%q", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("strip_html_comments_outside_code_linear_stress", func(t *testing.T) {
+		t.Parallel()
+		budget := testutil.LinearBudget(2 * time.Second)
+		cases := []struct {
+			name string
+			in   string
+		}{
+			{
+				name: "repeated_unclosed_comment_without_close",
+				in:   "lead " + strings.Repeat("<!-- ", 4000),
+			},
+			{
+				name: "valid_comment_then_repeated_unclosed_comments",
+				in:   "lead <!-- ok --> " + strings.Repeat("<!-- ", 4000),
+			},
+			{
+				name: "repeated_comment_openers_with_single_trailing_close",
+				in:   "lead " + strings.Repeat("<!-- ", 4000) + "-->",
+			},
+			{
+				name: "valid_comment_with_repeated_pi_openers",
+				in:   "lead <!-- ok --> " + strings.Repeat("<? ", 4000),
+			},
+			{
+				name: "valid_comment_with_repeated_decl_openers",
+				in:   "lead <!-- ok --> " + strings.Repeat("<!A ", 4000),
+			},
+			{
+				name: "valid_comment_with_repeated_cdata_openers",
+				in:   "lead <!-- ok --> " + strings.Repeat("<![CDATA[ ", 4000),
+			},
+			{
+				name: "valid_comment_with_repeated_unclosed_tags",
+				in:   "lead <!-- ok --> " + strings.Repeat(`<a x="`, 4000),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				t0 := time.Now()
+				got := StripHTMLCommentsOutsideCode(tc.in)
+				if dt := time.Since(t0); dt > budget {
+					t.Fatalf("%s took %v (budget %v; non-linear blowup)", tc.name, dt, budget)
+				}
+				if strings.Contains(got, "<!-- ok -->") {
+					t.Errorf("%s failed to strip valid comment", tc.name)
 				}
 			})
 		}
